@@ -11,11 +11,9 @@ func FuzzOpenReplicatedCommand(f *testing.F) {
 		f.Fatal(err)
 	}
 	f.Add(target)
-	inline, err := AppendReplicatedCommand(nil, fencedReplicatedTestCommand(ReplicatedCommand{
-		Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageCoordinator,
-		ID: testID(), PayloadKind: ReplicatedPayloadCoordinator,
-		Payload: replicatedTestCoordinator(f),
-	}))
+	inline, err := AppendReplicatedCommand(
+		nil, replicatedTestInlineBegin(f, replicatedTestCoordinator(f)),
+	)
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -28,11 +26,9 @@ func FuzzOpenReplicatedCommand(f *testing.F) {
 	if err != nil {
 		f.Fatal(err)
 	}
-	manifestStart, err := AppendReplicatedCommand(nil, fencedReplicatedTestCommand(ReplicatedCommand{
-		Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageManifestCoordinator,
-		ID: testID(), PayloadKind: ReplicatedPayloadManifestCoordinator,
-		Payload: append(manifestCoordinator, pages[0]...),
-	}))
+	manifestStart, err := AppendReplicatedCommand(
+		nil, replicatedTestManifestBegin(f, manifestCoordinator, pages),
+	)
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -101,7 +97,7 @@ func FuzzOpenManifestSegmentSequence(f *testing.F) {
 		iterator := sequence.Iterator()
 		for iterator.Next() {
 			page := iterator.Segment()
-			if !canonicalManifestSegment(page.Raw) {
+			if _, ok := openCanonicalManifestSegment(page.Raw); !ok {
 				t.Fatal("accepted sequence contains a noncanonical page")
 			}
 			rebuilt = append(rebuilt, page.Raw...)

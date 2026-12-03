@@ -121,16 +121,9 @@ func TestReplicatedTransactionCommandEncoderIsCanonical(t *testing.T) {
 func replicatedTransactionEncoderFixture(t testing.TB) (ReplicatedRoute, distributedtxn.ReplicatedCommand) {
 	t.Helper()
 	id := distributedtxn.ID{1}
-	payload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
-		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: 1, RecoveryDeadline: 1,
-		Targets: []distributedtxn.TransactionTargetRef{{
-			Distribution: []byte("docs"), Shard: []byte("-80"), RoutingVersion: 1,
-			AllocationGeneration: 1, OwnershipEpoch: 1,
-			AuthorityWitness: distributedtxn.AuthorityWitness{1},
-			MutationDigest:   distributedtxn.Digest{1}, State: distributedtxn.TargetStaged,
-		}},
-	})
+	summary, err := distributedtxn.AppendReplicatedRetirementSummary(
+		nil, distributedtxn.ReplicatedRetirementSummary{AffectedRows: 3, AffectedRowsValid: true},
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,8 +141,9 @@ func replicatedTransactionEncoderFixture(t testing.TB) (ReplicatedRoute, distrib
 		},
 	}, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleCoordinator,
-		Operation: distributedtxn.ReplicatedStageCoordinator,
-		ID:        id, PayloadKind: distributedtxn.ReplicatedPayloadCoordinator, Payload: payload,
+		Operation: distributedtxn.ReplicatedRetireCoordinator,
+		ID:        id, ExpectedRevision: 2,
+		PayloadKind: distributedtxn.ReplicatedPayloadRetirement, Payload: summary,
 		ControllerEpoch: 1, ExecutionPinDigest: distributedtxn.Digest{1},
 	}
 }

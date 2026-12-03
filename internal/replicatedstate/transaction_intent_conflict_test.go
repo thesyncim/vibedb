@@ -285,25 +285,6 @@ func TestTransactionFusedBeginMeetingForeignIntentVotesNo(t *testing.T) {
 		}, nil))
 }
 
-// TestTransactionUnfusedStageMeetingForeignIntentStillConflicts keeps the
-// unfused stage unchanged: staging is not a vote, so it has nothing to reject
-// and still loses the control CAS without persisting anything.
-func TestTransactionUnfusedStageMeetingForeignIntentStillConflicts(t *testing.T) {
-	fixture := newRelationBundleFixture(t, true)
-	key := []byte("intent-collision-stage")
-	applyTransactionCommand(t, fixture.machine, 3, fusedPrepareCommand(
-		t, fixture, transactionCodecID(205), intentConflictPutBatches(key, `{"email":"holder@example.com"}`),
-	))
-	stage := transactionTargetStageCommand(t, fixture, transactionCodecID(206),
-		intentConflictPutBatches(key, `{"email":"loser@example.com"}`))
-	if code, _, err := applyTransactionCommandCode(t, fixture.machine, 4, stage); !errors.Is(err, ErrCompletionNotFound) {
-		t.Fatalf("unfused foreign-intent stage completion=%d err=%v", code, err)
-	}
-	if _, found := transactionControlFound(t, fixture, distributedtxn.ReplicatedRoleTarget, transactionCodecID(206)); found {
-		t.Fatal("unfused foreign-intent stage persisted a control")
-	}
-}
-
 func seedRelationDocument(t testing.TB, fixture relationBundleFixture, index, sequence uint64, key []byte, document string) []byte {
 	t.Helper()
 	seed := fixture.command(t, sequence, replication.RelationMutationBatch{

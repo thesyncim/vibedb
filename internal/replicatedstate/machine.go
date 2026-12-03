@@ -1336,15 +1336,15 @@ func scanSessionSystemSnapshot(
 				view.FirstTarget != summary.manifestNextTarget {
 				return errors.Join(openErr, keyErr, ErrTransactionStateCorrupt)
 			}
-			// Stage starts with exactly one page; fused begin/prepare starts with
-			// exactly min(total pages, MaxManifestSegmentsPerCommand). Later appends
-			// must not change the immutable creation/retry digest. Pages are ordered
-			// by transaction and ordinal, allowing one streaming hash for the scan.
-			initialPages := uint32(1)
-			if summary.control.FusedPath {
-				initialPages = min(summary.manifestDescriptor.SegmentCount,
-					distributedtxn.MaxManifestSegmentsPerCommand)
+			// A manifest begin starts with exactly min(total pages,
+			// MaxManifestSegmentsPerCommand). Later appends must not change the
+			// immutable creation/retry digest. Pages are ordered by transaction
+			// and ordinal, allowing one streaming hash for the scan.
+			if !summary.control.FusedPath {
+				return ErrTransactionStateCorrupt
 			}
+			initialPages := min(summary.manifestDescriptor.SegmentCount,
+				distributedtxn.MaxManifestSegmentsPerCommand)
 			if view.Index < initialPages {
 				if view.Index == 0 {
 					manifestCreationControl = summary

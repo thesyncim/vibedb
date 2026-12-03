@@ -53,7 +53,7 @@ func testTargetStageCommand(t testing.TB) Command {
 	id := transactionControlID(0xd1)
 	control := distributedtxn.ReplicatedCommand{
 		Role:        distributedtxn.ReplicatedRoleTarget,
-		Operation:   distributedtxn.ReplicatedStageTarget,
+		Operation:   distributedtxn.ReplicatedStagePrepareTarget,
 		ID:          id,
 		PayloadKind: distributedtxn.ReplicatedPayloadTargetStage,
 		Target: distributedtxn.TransactionTargetStage{
@@ -135,7 +135,7 @@ func TestTransactionTargetStageRoundTripBorrowedAndZeroAllocation(t *testing.T) 
 	}
 	role, operation, ok := view.TransactionIdentity()
 	if !ok || role != distributedtxn.ReplicatedRoleTarget ||
-		operation != distributedtxn.ReplicatedStageTarget {
+		operation != distributedtxn.ReplicatedStagePrepareTarget {
 		t.Fatalf("transaction identity = (%d,%d,%t)", role, operation, ok)
 	}
 	var scopes [distributedtxn.MaxIntentScopes]distributedtxn.IntentScope
@@ -143,7 +143,7 @@ func TestTransactionTargetStageRoundTripBorrowedAndZeroAllocation(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if control.Operation != distributedtxn.ReplicatedStageTarget ||
+	if control.Operation != distributedtxn.ReplicatedStagePrepareTarget ||
 		control.Target.MutationDigest == (distributedtxn.Digest{}) {
 		t.Fatalf("unexpected control: %+v", control.ReplicatedCommand)
 	}
@@ -152,7 +152,7 @@ func TestTransactionTargetStageRoundTripBorrowedAndZeroAllocation(t *testing.T) 
 		openedRole, openedOperation, openedOK := opened.TransactionIdentity()
 		if openErr != nil || len(opened.TransactionBytes()) == 0 || !openedOK ||
 			openedRole != distributedtxn.ReplicatedRoleTarget ||
-			openedOperation != distributedtxn.ReplicatedStageTarget {
+			openedOperation != distributedtxn.ReplicatedStagePrepareTarget {
 			panic(openErr)
 		}
 	}); got != 0 {
@@ -235,8 +235,8 @@ func TestFusedTransactionRelationBatchShapeAndDigestAreExact(t *testing.T) {
 func TestTransactionTransitionsCarryNoRelationBatches(t *testing.T) {
 	id := transactionControlID(0xe1)
 	cases := []distributedtxn.ReplicatedCommand{
-		{Role: distributedtxn.ReplicatedRoleTarget,
-			Operation: distributedtxn.ReplicatedPrepareTarget, ID: id,
+		{Role: distributedtxn.ReplicatedRoleCoordinator,
+			Operation: distributedtxn.ReplicatedAbortCoordinator, ID: id,
 			ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone},
 		{Role: distributedtxn.ReplicatedRoleCoordinator,
 			Operation: distributedtxn.ReplicatedCommitCoordinator, ID: id,
@@ -358,7 +358,7 @@ func TestTransactionClientIdentityIsCanonical(t *testing.T) {
 	targetID := transactionControlID(0xf1)
 	prepare := distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedPrepareTarget, ID: targetID,
+		Operation: distributedtxn.ReplicatedApplyReleaseTarget, ID: targetID,
 		ExpectedRevision: 8, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}
 	target := testTransactionTransitionCommand(t, prepare)
@@ -431,38 +431,11 @@ func TestFusedTransactionClientSequencesAreCanonicalAndNonAliasing(t *testing.T)
 		t.Fatalf("fused participant tuple=(%d,%d)", fused.ClientEpoch, fused.ClientSequence)
 	}
 
-	split := fusedView.Command()
-	split.Operation = distributedtxn.ReplicatedStageTarget
-	split.Target.TargetOrdinal = 0
-	splitBytes := encodeTransactionControl(t, split)
-	splitSequence, err := TransactionClientSequence(splitBytes)
-	if err != nil || splitSequence != fused.ClientSequence || bytes.Equal(splitBytes, fused.Transaction) {
-		t.Fatalf("split/fused identity sequence=%d/%d equal=%t err=%v",
-			splitSequence, fused.ClientSequence, bytes.Equal(splitBytes, fused.Transaction), err)
-	}
-	// The shared creation sequence deliberately makes an old split command and
-	// a fused command competing work under one participant retry identity. Their
-	// fresh operation codes and exact envelope digests prevent either command
-	// from being mistaken for the other's retry.
-	splitOuter := fused
-	splitOuter.Transaction = splitBytes
 	fusedEncoded := encodeCommand(t, fused)
-	splitEncoded := encodeCommand(t, splitOuter)
-	if bytes.Equal(splitEncoded, fusedEncoded) {
-		t.Fatal("split and fused participant commands aliased exact retry bytes")
-	}
 	fusedOpened, err := OpenCommand(fusedEncoded)
 	if err != nil {
 		t.Fatal(err)
 	}
-	splitOpened, err := OpenCommand(splitEncoded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sha256.Sum256(fusedOpened.Bytes()) == sha256.Sum256(splitOpened.Bytes()) {
-		t.Fatal("split and fused participant commands aliased logical command digest")
-	}
-
 	otherOrdinal := fusedView.Command()
 	otherOrdinal.Target.TargetOrdinal++
 	otherOrdinalBytes := encodeTransactionControl(t, otherOrdinal)
@@ -542,43 +515,6 @@ func TestFusedTransactionClientSequencesAreCanonicalAndNonAliasing(t *testing.T)
 	}
 }
 
-func TestFusedFinishCommandsDoNotAliasSplitFinishCommands(t *testing.T) {
-	id := transactionControlID(0xc9)
-	for _, test := range []struct {
-		name  string
-		split distributedtxn.ReplicatedOperation
-		fused distributedtxn.ReplicatedOperation
-	}{
-		{name: "apply", split: distributedtxn.ReplicatedApplyTarget,
-			fused: distributedtxn.ReplicatedApplyReleaseTarget},
-		{name: "abort", split: distributedtxn.ReplicatedAbortTarget,
-			fused: distributedtxn.ReplicatedAbortReleaseTarget},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			split := testTransactionTransitionCommand(t, distributedtxn.ReplicatedCommand{
-				Role: distributedtxn.ReplicatedRoleTarget, Operation: test.split,
-				ID: id, ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadNone,
-			})
-			fused := testTransactionTransitionCommand(t, distributedtxn.ReplicatedCommand{
-				Role: distributedtxn.ReplicatedRoleTarget, Operation: test.fused,
-				ID: id, ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadNone,
-			})
-			if split.ClientSequence != fused.ClientSequence {
-				t.Fatalf("competing retry sequence=%d/%d", split.ClientSequence, fused.ClientSequence)
-			}
-			if bytes.Equal(split.Transaction, fused.Transaction) {
-				t.Fatal("split and fused control bytes aliased")
-			}
-			splitEnvelope := encodeCommand(t, split)
-			fusedEnvelope := encodeCommand(t, fused)
-			if bytes.Equal(splitEnvelope, fusedEnvelope) ||
-				sha256.Sum256(splitEnvelope) == sha256.Sum256(fusedEnvelope) {
-				t.Fatal("split and fused finish envelopes aliased")
-			}
-		})
-	}
-}
-
 func TestPackedManifestClientSequenceBindsFirstPageOrdinal(t *testing.T) {
 	digest := distributedtxn.Digest{1}
 	refs := transactionPerformanceTargets(2048, digest)
@@ -626,16 +562,6 @@ func TestPackedManifestClientSequenceBindsFirstPageOrdinal(t *testing.T) {
 	if err != nil || singleSequence != sequence || bytes.Equal(singlePackedBytes, packedBytes) {
 		t.Fatalf("packed retry namespace sequence=%d/%d equal=%t err=%v",
 			singleSequence, sequence, bytes.Equal(singlePackedBytes, packedBytes), err)
-	}
-
-	legacy := control
-	legacy.Operation = distributedtxn.ReplicatedStageManifestSegment
-	legacy.PayloadKind = distributedtxn.ReplicatedPayloadManifestSegment
-	legacyBytes := encodeTransactionControl(t, legacy)
-	legacySequence, err := TransactionClientSequence(legacyBytes)
-	if err != nil || legacySequence != sequence || bytes.Equal(legacyBytes, singlePackedBytes) {
-		t.Fatalf("legacy/packed sequence=%d/%d equal=%t err=%v",
-			legacySequence, sequence, bytes.Equal(legacyBytes, singlePackedBytes), err)
 	}
 }
 
@@ -807,8 +733,8 @@ func FuzzOpenTransactionCommand(f *testing.F) {
 	f.Add(checksRaw)
 	f.Add(encodeCommand(f, testTransactionTransitionCommand(f, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedPrepareTarget,
-		ID:        transactionControlID(0xb1), ExpectedRevision: 1,
+		Operation: distributedtxn.ReplicatedApplyReleaseTarget,
+		ID:        transactionControlID(0xb1), ExpectedRevision: 2,
 		PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	})))
 	f.Fuzz(func(t *testing.T, raw []byte) {

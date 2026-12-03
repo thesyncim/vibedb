@@ -92,8 +92,12 @@ func transactionCodecControl(t testing.TB) TransactionControl {
 		MutationDigest:              transactionCodecDigest(70), BucketBits: 8, IntentScopes: scopes,
 		ResidentControlBytes: controlBytes, ResidentMutationBytes: mutationBytes,
 		ResidentIntentBytes:  intentBytes,
-		LastOperation:        distributedtxn.ReplicatedPrepareTarget,
-		LastExpectedRevision: 1, LastCommandDigest: transactionCodecCommandDigest(110),
+		PrepareResultCode:    ResultApplied,
+		PrepareCommandDigest: transactionCodecCommandDigest(110),
+		PrepareTimestamp:     hlc.Timestamp{WallTime: 1_000_000_001},
+		FusedPath:            true,
+		LastOperation:        distributedtxn.ReplicatedStagePrepareTarget,
+		LastExpectedRevision: 0, LastCommandDigest: transactionCodecCommandDigest(110),
 		LastResultCode: 1, LastAppliedIndex: 91,
 	}
 }
@@ -240,8 +244,8 @@ func TestTransactionControlRoundTripRetryWitnessAndTombstone(t *testing.T) {
 	tombstone.ResidentIntentBytes = 0
 	tombstone.AffectedRowsValid = true
 	tombstone.AffectedRows = 7
-	tombstone.LastOperation = distributedtxn.ReplicatedReleaseTarget
-	tombstone.LastExpectedRevision = 3
+	tombstone.LastOperation = distributedtxn.ReplicatedApplyReleaseTarget
+	tombstone.LastExpectedRevision = 2
 	tombstone.LastCommandDigest = transactionCodecCommandDigest(120)
 	tombstone.LastAppliedIndex = 101
 	retired, err := AppendTransactionControl(nil, tombstone)
@@ -259,11 +263,6 @@ func TestTransactionControlRoundTripRetryWitnessAndTombstone(t *testing.T) {
 
 func TestTransactionControlFusedPathBitIsDurableAndOperationBound(t *testing.T) {
 	fused := transactionCodecControl(t)
-	fused.FusedPath = true
-	fused.LastOperation = distributedtxn.ReplicatedStagePrepareTarget
-	fused.LastExpectedRevision = 0
-	fused.PrepareResultCode = ResultApplied
-	fused.PrepareCommandDigest = fused.LastCommandDigest
 	encoded, err := AppendTransactionControl(nil, fused)
 	if err != nil {
 		t.Fatal(err)
@@ -274,15 +273,10 @@ func TestTransactionControlFusedPathBitIsDurableAndOperationBound(t *testing.T) 
 		t.Fatalf("fused control = %+v err=%v", opened.TransactionControl, err)
 	}
 
-	legacyOperation := fused
-	legacyOperation.LastOperation = distributedtxn.ReplicatedPrepareTarget
-	if _, err := AppendTransactionControl(nil, legacyOperation); err == nil {
-		t.Fatal("fused control accepted a legacy prepare witness")
-	}
-	legacyControl := fused
-	legacyControl.FusedPath = false
-	if _, err := AppendTransactionControl(nil, legacyControl); err == nil {
-		t.Fatal("legacy control accepted a fused prepare witness")
+	withoutFusedBit := fused
+	withoutFusedBit.FusedPath = false
+	if _, err := AppendTransactionControl(nil, withoutFusedBit); err == nil {
+		t.Fatal("control without the fused bit accepted a fused prepare witness")
 	}
 
 	id, payload := transactionCodecCoordinatorPayload(t)
@@ -400,7 +394,9 @@ func TestTransactionManifestControlRoundTripIncrementalSealWitness(t *testing.T)
 		ResidentControlBytes:        controlBytes,
 		ResidentPayloadBytes:        payloadBytes,
 		ResidentManifestBytes:       manifestBytes,
-		LastOperation:               distributedtxn.ReplicatedStageManifestSegment,
+		PrepareResultCode:           ResultApplied,
+		FusedPath:                   true,
+		LastOperation:               distributedtxn.ReplicatedAppendManifestSegments,
 		LastExpectedRevision:        1,
 		LastCommandDigest:           transactionCodecCommandDigest(97),
 		LastResultCode:              1,
@@ -728,7 +724,7 @@ func TestTransactionSystemRowsRejectCorruptionReservedAndExhaustion(t *testing.T
 		reserved int
 		open     func([]byte) error
 	}{
-		{"control", control, 268, func(raw []byte) error {
+		{"control", control, 280, func(raw []byte) error {
 			var scopes [distributedtxn.MaxIntentScopes]distributedtxn.IntentScope
 			_, err := OpenTransactionControlInto(raw, scopes[:])
 			return err

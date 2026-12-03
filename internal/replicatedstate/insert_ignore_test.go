@@ -41,9 +41,8 @@ func TestInsertIgnoreValidatesSkipsAndRetainsExactCompletion(t *testing.T) {
 	}
 	id := transactionCodecID(0xd2)
 	batches := []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{{Kind: replication.MutationPutIfAbsent, Key: key, Value: []byte(`{"n":3}`)}}}}
-	applyTransactionCommand(t, fixture.machine, 9, transactionTargetStageCommand(t, fixture, id, batches))
-	applyTransactionCommand(t, fixture.machine, 10, transactionTargetTransitionCommand(t, fixture, id, distributedtxn.ReplicatedPrepareTarget, 1))
-	result := applyTransactionCommand(t, fixture.machine, 11, transactionTargetTransitionCommand(t, fixture, id, distributedtxn.ReplicatedApplyTarget, 2))
+	applyTransactionCommand(t, fixture.machine, 9, transactionTargetStagePrepareCommand(t, fixture, id, batches))
+	result := applyTransactionCommand(t, fixture.machine, 10, transactionTargetTransitionCommand(t, fixture, id, distributedtxn.ReplicatedApplyReleaseTarget, 2))
 	if !result.AffectedRowsValid || result.AffectedRows != 0 {
 		t.Fatalf("transaction skip=%+v", result)
 	}

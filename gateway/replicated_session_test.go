@@ -889,7 +889,7 @@ func TestNativeTransactionCompletionBindsValidatedRoleOperationAndFixedResult(t 
 
 	wrongIdentity := result
 	wrongIdentity[0] = byte(distributedtxn.ReplicatedRoleTarget)
-	wrongIdentity[1] = byte(distributedtxn.ReplicatedPrepareTarget)
+	wrongIdentity[1] = byte(distributedtxn.ReplicatedStagePrepareTarget)
 	if nativeCompletionMatches(view, appendNativeTransactionCompletion(
 		t, view, replicatedstate.ResultApplied, wrongIdentity[:],
 	)) {

@@ -311,9 +311,9 @@ func testTransactionCommand(
 	id := distributedtxn.ID{0xc1, 0x55, 0x81}
 	control, err := distributedtxn.AppendReplicatedCommand(nil, distributedtxn.ReplicatedCommand{
 		Role:               distributedtxn.ReplicatedRoleTarget,
-		Operation:          distributedtxn.ReplicatedPrepareTarget,
+		Operation:          distributedtxn.ReplicatedAbortReleaseTarget,
 		ID:                 id,
-		ExpectedRevision:   1,
+		ExpectedRevision:   2,
 		PayloadKind:        distributedtxn.ReplicatedPayloadNone,
 		ControllerEpoch:    7,
 		ExecutionPinDigest: distributedtxn.Digest(sha256.Sum256([]byte("raftserve/test-execution-pin"))),
@@ -437,7 +437,7 @@ func TestRegistrySettlementValidatesTransactionResultIdentityWithoutAllocations(
 	lookup := testTransactionCompletion(
 		t, group, command, applied,
 		distributedtxn.ReplicatedRoleTarget,
-		distributedtxn.ReplicatedPrepareTarget,
+		distributedtxn.ReplicatedAbortReleaseTarget,
 	)
 	identity, err := openCommandIdentity(group, command)
 	if err != nil {
@@ -473,7 +473,7 @@ func TestRegistrySettlementValidatesTransactionResultIdentityWithoutAllocations(
 		role      distributedtxn.ReplicatedRole
 		operation distributedtxn.ReplicatedOperation
 	}{
-		{distributedtxn.ReplicatedRoleTarget, distributedtxn.ReplicatedAbortTarget},
+		{distributedtxn.ReplicatedRoleTarget, distributedtxn.ReplicatedStagePrepareTarget},
 		{distributedtxn.ReplicatedRoleCoordinator, distributedtxn.ReplicatedCommitCoordinator},
 	} {
 		candidate := testTransactionCompletion(

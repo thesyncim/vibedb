@@ -127,7 +127,7 @@ func TestPointReadBatchRejectsWholeCutOnAnyActiveIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	blockedKey := []byte("blocked")
-	stage := transactionTargetStageCommand(t, fixture, transactionCodecID(199),
+	stage := transactionTargetStagePrepareCommand(t, fixture, transactionCodecID(199),
 		[]replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{{
 			Kind: replication.MutationPutAbsentOrEqual, Key: blockedKey,
 			Value: []byte(`{"email":"blocked"}`),

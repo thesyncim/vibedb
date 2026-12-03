@@ -1121,8 +1121,7 @@ func transactionOperationCarriesRelationBatches(
 	operation distributedtxn.ReplicatedOperation,
 ) bool {
 	switch operation {
-	case distributedtxn.ReplicatedStageTarget,
-		distributedtxn.ReplicatedBeginPrepareCoordinator,
+	case distributedtxn.ReplicatedBeginPrepareCoordinator,
 		distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
 		distributedtxn.ReplicatedStagePrepareTarget,
 		distributedtxn.ReplicatedApplySingleTarget:
@@ -1383,11 +1382,7 @@ func validatedTransactionControl(raw []byte) (transactionControlMetadata, error)
 	copy(control.id[:], raw[32:48])
 	copy(control.mutationDigest[:], raw[88:120])
 	headerBytes := int(binary.LittleEndian.Uint16(raw[8:10]))
-	if control.operation == distributedtxn.ReplicatedStageManifestSegment {
-		// Validated VTRC metadata guarantees this operation has no scopes and a
-		// canonical VTM1 payload beginning at the authenticated header boundary.
-		control.manifestIndex = binary.LittleEndian.Uint32(raw[headerBytes+8 : headerBytes+12])
-	} else if control.operation == distributedtxn.ReplicatedAppendManifestSegments {
+	if control.operation == distributedtxn.ReplicatedAppendManifestSegments {
 		segments, openErr := distributedtxn.OpenManifestSegmentSequence(
 			raw[headerBytes : len(raw)-4],
 		)
@@ -1413,10 +1408,7 @@ func TransactionClientSequence(control []byte) (uint64, error) {
 
 func transactionClientSequence(control transactionControlMetadata) (uint64, error) {
 	switch control.operation {
-	case distributedtxn.ReplicatedStageCoordinator,
-		distributedtxn.ReplicatedStageManifestCoordinator,
-		distributedtxn.ReplicatedStageTarget,
-		distributedtxn.ReplicatedBeginPrepareCoordinator,
+	case distributedtxn.ReplicatedBeginPrepareCoordinator,
 		distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
 		distributedtxn.ReplicatedStagePrepareTarget:
 		return 1, nil
@@ -1425,8 +1417,7 @@ func transactionClientSequence(control transactionControlMetadata) (uint64, erro
 			return 0, semantic("direct participant issuer sequence")
 		}
 		return control.expectedRevision, nil
-	case distributedtxn.ReplicatedStageManifestSegment,
-		distributedtxn.ReplicatedAppendManifestSegments:
+	case distributedtxn.ReplicatedAppendManifestSegments:
 		// Page zero follows the atomic coordinator begin at sequence two.
 		return 2 + uint64(control.manifestIndex), nil
 	case distributedtxn.ReplicatedCommitCoordinator,
@@ -1442,11 +1433,7 @@ func transactionClientSequence(control transactionControlMetadata) (uint64, erro
 			return 0, semantic("transaction coordinator revision")
 		}
 		return transactionCoordinatorRetireTag | control.expectedRevision, nil
-	case distributedtxn.ReplicatedPrepareTarget,
-		distributedtxn.ReplicatedApplyTarget,
-		distributedtxn.ReplicatedAbortTarget,
-		distributedtxn.ReplicatedReleaseTarget,
-		distributedtxn.ReplicatedApplyReleaseTarget,
+	case distributedtxn.ReplicatedApplyReleaseTarget,
 		distributedtxn.ReplicatedAbortReleaseTarget:
 		if control.expectedRevision == ^uint64(0) {
 			return 0, semantic("transaction participant revision")

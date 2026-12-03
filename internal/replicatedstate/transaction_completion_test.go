@@ -119,14 +119,11 @@ func transactionCompletionTargetControl(
 	if state == distributedtxn.TargetReleased {
 		control.ResidentMutationBytes = 0
 		control.ResidentIntentBytes = 0
-		control.LastOperation = distributedtxn.ReplicatedReleaseTarget
-		control.LastExpectedRevision = revision - 1
-	} else if state == distributedtxn.TargetApplied {
-		control.LastOperation = distributedtxn.ReplicatedApplyTarget
-		control.LastExpectedRevision = 2
-	} else if state == distributedtxn.TargetAborted {
-		control.LastOperation = distributedtxn.ReplicatedAbortTarget
-		control.LastExpectedRevision = revision - 1
+		control.LastOperation = distributedtxn.ReplicatedAbortReleaseTarget
+		if affected {
+			control.LastOperation = distributedtxn.ReplicatedApplyReleaseTarget
+		}
+		control.LastExpectedRevision = revision - 2
 	}
 	return control
 }
@@ -139,11 +136,11 @@ func TestTransactionCompletionExactHistoricalConflictAndUnknown(t *testing.T) {
 	id := transactionCodecID(140)
 	apply := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedApplyTarget, ID: id,
+		Operation: distributedtxn.ReplicatedApplyReleaseTarget, ID: id,
 		ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}, nil)
 	control := transactionCompletionTargetControl(
-		t, id, distributedtxn.TargetApplied, 3, true,
+		t, id, distributedtxn.TargetReleased, 4, true,
 	)
 	view, err := replication.OpenCommand(apply)
 	if err != nil {
@@ -154,41 +151,31 @@ func TestTransactionCompletionExactHistoricalConflictAndUnknown(t *testing.T) {
 
 	completion, result := openTransactionCompletion(t, fixture.machine, apply)
 	if completion.ResultCode != ResultApplied || !result.AffectedRowsValid ||
-		result.AffectedRows != 7 || result.Revision != 3 ||
-		result.Operation != distributedtxn.ReplicatedApplyTarget {
+		result.AffectedRows != 7 || result.Revision != 4 ||
+		result.Operation != distributedtxn.ReplicatedApplyReleaseTarget {
 		t.Fatalf("exact completion=%+v result=%+v", completion, result)
-	}
-	prepare := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedPrepareTarget, ID: id,
-		ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
-	}, nil)
-	completion, result = openTransactionCompletion(t, fixture.machine, prepare)
-	if completion.ResultCode != ResultApplied || result.AffectedRowsValid ||
-		completion.AppliedSequence != control.LastAppliedIndex {
-		t.Fatalf("historical completion=%+v result=%+v", completion, result)
 	}
 	abort := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedAbortTarget, ID: id,
+		Operation: distributedtxn.ReplicatedAbortReleaseTarget, ID: id,
 		ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}, nil)
 	completion, result = openTransactionCompletion(t, fixture.machine, abort)
 	if completion.ResultCode != ResultTransactionConflict || result.AffectedRowsValid {
 		t.Fatalf("conflict completion=%+v result=%+v", completion, result)
 	}
-	release := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
+	future := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedReleaseTarget, ID: id,
-		ExpectedRevision: 3, PayloadKind: distributedtxn.ReplicatedPayloadNone,
+		Operation: distributedtxn.ReplicatedApplyReleaseTarget, ID: id,
+		ExpectedRevision: 4, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}, nil)
-	if _, err := fixture.machine.LookupCompletion(release); !errors.Is(err, ErrCompletionNotFound) {
+	if _, err := fixture.machine.LookupCompletion(future); !errors.Is(err, ErrCompletionNotFound) {
 		t.Fatalf("future completion err=%v", err)
 	}
 	missing := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedPrepareTarget, ID: transactionCodecID(180),
-		ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
+		Operation: distributedtxn.ReplicatedApplyReleaseTarget, ID: transactionCodecID(180),
+		ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}, nil)
 	if _, err := fixture.machine.LookupCompletion(missing); !errors.Is(err, ErrCompletionNotFound) {
 		t.Fatalf("missing completion err=%v", err)
@@ -198,8 +185,8 @@ func TestTransactionCompletionExactHistoricalConflictAndUnknown(t *testing.T) {
 	staleBinding.RouteGeneration++
 	staleMissing := transactionCompletionCommand(t, staleBinding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedPrepareTarget, ID: transactionCodecID(181),
-		ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
+		Operation: distributedtxn.ReplicatedApplyReleaseTarget, ID: transactionCodecID(181),
+		ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}, nil)
 	completion, result = openTransactionCompletion(t, fixture.machine, staleMissing)
 	if completion.ResultCode != ResultStaleFence || result.RevisionValid ||
@@ -208,8 +195,8 @@ func TestTransactionCompletionExactHistoricalConflictAndUnknown(t *testing.T) {
 	}
 	staleUnknown := transactionCompletionCommand(t, staleBinding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedReleaseTarget, ID: id,
-		ExpectedRevision: 3, PayloadKind: distributedtxn.ReplicatedPayloadNone,
+		Operation: distributedtxn.ReplicatedApplyReleaseTarget, ID: id,
+		ExpectedRevision: 4, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}, nil)
 	completion, result = openTransactionCompletion(t, fixture.machine, staleUnknown)
 	if completion.ResultCode != ResultStaleFence || !result.RevisionValid ||
@@ -219,12 +206,14 @@ func TestTransactionCompletionExactHistoricalConflictAndUnknown(t *testing.T) {
 	}
 	staleExact := transactionCompletionCommand(t, staleBinding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedPrepareTarget, ID: id,
-		ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
+		Operation: distributedtxn.ReplicatedApplyReleaseTarget, ID: id,
+		ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}, nil)
-	completion, _ = openTransactionCompletion(t, fixture.machine, staleExact)
-	if completion.ResultCode != ResultApplied {
-		t.Fatalf("historical exact overridden by stale fence: %d", completion.ResultCode)
+	completion, result = openTransactionCompletion(t, fixture.machine, staleExact)
+	if completion.ResultCode != ResultApplied || !result.AffectedRowsValid ||
+		completion.AppliedSequence != control.LastAppliedIndex {
+		t.Fatalf("historical exact overridden by stale fence: completion=%+v result=%+v",
+			completion, result)
 	}
 }
 
@@ -238,18 +227,13 @@ func TestTransactionCompletionReleasedOutcomeAndCreationRetention(t *testing.T) 
 	}{
 		{
 			name: "applied", revision: 4, affected: true,
-			exact:    distributedtxn.ReplicatedCommand{Operation: distributedtxn.ReplicatedApplyTarget, ExpectedRevision: 2},
-			conflict: distributedtxn.ReplicatedCommand{Operation: distributedtxn.ReplicatedAbortTarget, ExpectedRevision: 2},
-		},
-		{
-			name: "direct_abort", revision: 3,
-			exact:    distributedtxn.ReplicatedCommand{Operation: distributedtxn.ReplicatedAbortTarget, ExpectedRevision: 1},
-			conflict: distributedtxn.ReplicatedCommand{Operation: distributedtxn.ReplicatedPrepareTarget, ExpectedRevision: 1},
+			exact:    distributedtxn.ReplicatedCommand{Operation: distributedtxn.ReplicatedApplyReleaseTarget, ExpectedRevision: 2},
+			conflict: distributedtxn.ReplicatedCommand{Operation: distributedtxn.ReplicatedAbortReleaseTarget, ExpectedRevision: 2},
 		},
 		{
 			name: "prepared_abort", revision: 4,
-			exact:    distributedtxn.ReplicatedCommand{Operation: distributedtxn.ReplicatedPrepareTarget, ExpectedRevision: 1},
-			conflict: distributedtxn.ReplicatedCommand{Operation: distributedtxn.ReplicatedApplyTarget, ExpectedRevision: 2},
+			exact:    distributedtxn.ReplicatedCommand{Operation: distributedtxn.ReplicatedAbortReleaseTarget, ExpectedRevision: 2},
+			conflict: distributedtxn.ReplicatedCommand{Operation: distributedtxn.ReplicatedApplyReleaseTarget, ExpectedRevision: 2},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -257,17 +241,22 @@ func TestTransactionCompletionReleasedOutcomeAndCreationRetention(t *testing.T) 
 			if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 				t.Fatal(err)
 			}
-			id := transactionCodecID(byte(190 + test.revision))
+			id := transactionCodecID(byte(190 + len(test.name)))
 			control := transactionCompletionTargetControl(
 				t, id, distributedtxn.TargetReleased, test.revision, test.affected,
 			)
-			putTransactionCompletionControl(t, fixture, control)
 			for _, candidate := range []*distributedtxn.ReplicatedCommand{&test.exact, &test.conflict} {
 				candidate.Role = distributedtxn.ReplicatedRoleTarget
 				candidate.ID = id
 				candidate.PayloadKind = distributedtxn.ReplicatedPayloadNone
 			}
 			exact := transactionCompletionCommand(t, fixture.binding, test.exact, nil)
+			exactView, err := replication.OpenCommand(exact)
+			if err != nil {
+				t.Fatal(err)
+			}
+			control.LastCommandDigest = LogicalCommandDigest(exactView)
+			putTransactionCompletionControl(t, fixture, control)
 			completion, _ := openTransactionCompletion(t, fixture.machine, exact)
 			if completion.ResultCode != ResultApplied {
 				t.Fatalf("exact result=%d", completion.ResultCode)
@@ -302,7 +291,7 @@ func TestTransactionCompletionTargetStageSurvivesRelease(t *testing.T) {
 	)
 	stage := distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedStageTarget, ID: id,
+		Operation: distributedtxn.ReplicatedStagePrepareTarget, ID: id,
 		PayloadKind: distributedtxn.ReplicatedPayloadTargetStage,
 		Target: distributedtxn.TransactionTargetStage{
 			CoordinatorGroup:            distributedtxn.ID(control.CoordinatorGroup),
@@ -318,8 +307,13 @@ func TestTransactionCompletionTargetStageSurvivesRelease(t *testing.T) {
 	control.PayloadBytes = 512
 	control.PayloadCount = 1
 	control.PayloadRelationCount = 1
-	putTransactionCompletionControl(t, fixture, control)
 	exact := transactionCompletionCommand(t, fixture.binding, stage, batches)
+	exactView, err := replication.OpenCommand(exact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	control.PrepareCommandDigest = LogicalCommandDigest(exactView)
+	putTransactionCompletionControl(t, fixture, control)
 	completion, _ := openTransactionCompletion(t, fixture.machine, exact)
 	if completion.ResultCode != ResultApplied {
 		t.Fatalf("released stage result=%d", completion.ResultCode)
@@ -343,7 +337,7 @@ func TestTransactionCompletionTargetStageSurvivesRelease(t *testing.T) {
 	}
 }
 
-func TestTransactionCompletionCoordinatorDecisionAndStageSurviveRetire(t *testing.T) {
+func TestTransactionCompletionCoordinatorDecisionSurvivesRetire(t *testing.T) {
 	for _, decision := range []distributedtxn.CoordinatorState{
 		distributedtxn.CoordinatorCommitted, distributedtxn.CoordinatorAborted,
 	} {
@@ -353,12 +347,6 @@ func TestTransactionCompletionCoordinatorDecisionAndStageSurviveRetire(t *testin
 				t.Fatal(err)
 			}
 			id, payload := transactionCodecCoordinatorPayload(t)
-			stageControl := distributedtxn.ReplicatedCommand{
-				Role:      distributedtxn.ReplicatedRoleCoordinator,
-				Operation: distributedtxn.ReplicatedStageCoordinator, ID: id,
-				PayloadKind: distributedtxn.ReplicatedPayloadCoordinator, Payload: payload,
-			}
-			stage := transactionCompletionCommand(t, fixture.binding, stageControl, nil)
 			controlBytes, _ := TransactionControlResidentBytes(0)
 			control := TransactionControl{
 				ID: id, Role: distributedtxn.ReplicatedRoleCoordinator,
@@ -383,10 +371,6 @@ func TestTransactionCompletionCoordinatorDecisionAndStageSurviveRetire(t *testin
 				control.CommitTimestamp = hlc.Timestamp{WallTime: 1_000_000_007}
 			}
 			putTransactionCompletionControl(t, fixture, control)
-			completion, _ := openTransactionCompletion(t, fixture.machine, stage)
-			if completion.ResultCode != ResultApplied {
-				t.Fatalf("stage result=%d", completion.ResultCode)
-			}
 			for _, operation := range []distributedtxn.ReplicatedOperation{
 				distributedtxn.ReplicatedCommitCoordinator,
 				distributedtxn.ReplicatedAbortCoordinator,
@@ -395,7 +379,7 @@ func TestTransactionCompletionCoordinatorDecisionAndStageSurviveRetire(t *testin
 					Role: distributedtxn.ReplicatedRoleCoordinator, Operation: operation, ID: id,
 					ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 				}, nil)
-				completion, _ = openTransactionCompletion(t, fixture.machine, command)
+				completion, _ := openTransactionCompletion(t, fixture.machine, command)
 				want := ResultTransactionConflict
 				if operation == distributedtxn.ReplicatedCommitCoordinator && decision == distributedtxn.CoordinatorCommitted ||
 					operation == distributedtxn.ReplicatedAbortCoordinator && decision == distributedtxn.CoordinatorAborted {
@@ -409,10 +393,34 @@ func TestTransactionCompletionCoordinatorDecisionAndStageSurviveRetire(t *testin
 	}
 }
 
+// transactionCompletionManifestPage is a canonical later page (index 1, first
+// target 1) whose one target carries a route authority witness, as every
+// appended manifest page must.
 func transactionCompletionManifestPage(t testing.TB) distributedtxn.ManifestSegment {
 	t.Helper()
-	_, segment, _ := transactionCodecManifestSegment(t)
-	raw := bytes.Clone(segment.Raw)
+	var raw []byte
+	builder, err := distributedtxn.NewManifestBuilder(
+		make([]byte, distributedtxn.ManifestSegmentBytes),
+		func(segment distributedtxn.ManifestSegment) error {
+			raw = bytes.Clone(segment.Raw)
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness := transactionCodecDigest(16)
+	if err := builder.Append(distributedtxn.TransactionTargetRef{
+		Distribution: []byte("dist"), Shard: []byte("shard-b"),
+		RoutingVersion: 12, AllocationGeneration: 13, OwnershipEpoch: 14,
+		AuthorityWitness: distributedtxn.AuthorityWitness(witness[:16]),
+		MutationDigest:   transactionCodecDigest(15), State: distributedtxn.TargetStaged,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := builder.Seal(); err != nil {
+		t.Fatal(err)
+	}
 	binary.LittleEndian.PutUint32(raw[8:12], 1)
 	binary.LittleEndian.PutUint64(raw[16:24], 1)
 	binary.LittleEndian.PutUint32(
@@ -437,8 +445,8 @@ func TestTransactionCompletionManifestPageWitnessAndCorruption(t *testing.T) {
 	page := transactionCompletionManifestPage(t)
 	command := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleCoordinator,
-		Operation: distributedtxn.ReplicatedStageManifestSegment, ID: id,
-		ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadManifestSegment,
+		Operation: distributedtxn.ReplicatedAppendManifestSegments, ID: id,
+		ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadManifestSegments,
 		Payload: page.Raw,
 	}, nil)
 	controlBytes, _ := TransactionControlResidentBytes(0)
@@ -456,7 +464,9 @@ func TestTransactionCompletionManifestPageWitnessAndCorruption(t *testing.T) {
 		ResidentControlBytes:        controlBytes,
 		ResidentPayloadBytes:        payloadBytes,
 		ResidentManifestBytes:       manifestBytes,
-		LastOperation:               distributedtxn.ReplicatedStageManifestSegment,
+		PrepareResultCode:           ResultApplied,
+		FusedPath:                   true,
+		LastOperation:               distributedtxn.ReplicatedAppendManifestSegments,
 		LastExpectedRevision:        1,
 		LastCommandDigest:           transactionCodecCommandDigest(87),
 		LastResultCode:              ResultApplied,
@@ -487,8 +497,8 @@ func TestTransactionCompletionManifestPageWitnessAndCorruption(t *testing.T) {
 	)
 	conflict := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleCoordinator,
-		Operation: distributedtxn.ReplicatedStageManifestSegment, ID: id,
-		ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadManifestSegment,
+		Operation: distributedtxn.ReplicatedAppendManifestSegments, ID: id,
+		ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadManifestSegments,
 		Payload: other,
 	}, nil)
 	completion, _ = openTransactionCompletion(t, fixture.machine, conflict)
@@ -523,11 +533,11 @@ func TestTransactionCompletionWorkspaceIsAllocationFreeAndBounded(t *testing.T) 
 	id := transactionCodecID(230)
 	command := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedApplyTarget, ID: id,
+		Operation: distributedtxn.ReplicatedApplyReleaseTarget, ID: id,
 		ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}, nil)
 	control := transactionCompletionTargetControl(
-		t, id, distributedtxn.TargetApplied, 3, true,
+		t, id, distributedtxn.TargetReleased, 4, true,
 	)
 	putTransactionCompletionControl(t, fixture, control)
 	short := make([]byte, 0, replication.MaxEmptyResultCompletionEnvelopeBytes)
@@ -561,50 +571,12 @@ func TestTransactionCompletionWorkspaceIsAllocationFreeAndBounded(t *testing.T) 
 	}
 }
 
-func TestTransactionCompletionRetainsFailedPrepareWitness(t *testing.T) {
-	fixture := newMachineFixture(t)
-	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
-		t.Fatal(err)
-	}
-	id := transactionCodecID(235)
-	command := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedPrepareTarget, ID: id,
-		ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
-	}, nil)
-	view, err := replication.OpenCommand(command)
-	if err != nil {
-		t.Fatal(err)
-	}
-	control := transactionCompletionTargetControl(
-		t, id, distributedtxn.TargetStaged, 1, false,
-	)
-	control.LastOperation = distributedtxn.ReplicatedPrepareTarget
-	control.LastExpectedRevision = 1
-	control.LastCommandDigest = LogicalCommandDigest(view)
-	control.LastResultCode = ResultIndexConflict
-	putTransactionCompletionControl(t, fixture, control)
-
-	completion, result := openTransactionCompletion(t, fixture.machine, command)
-	if completion.ResultCode != ResultIndexConflict || result.Revision != 1 ||
-		result.AffectedRowsValid ||
-		result.Operation != distributedtxn.ReplicatedPrepareTarget {
-		t.Fatalf("completion=%+v result=%+v", completion, result)
-	}
-	control.LastCommandDigest = transactionCodecCommandDigest(241)
-	putTransactionCompletionControl(t, fixture, control)
-	completion, _ = openTransactionCompletion(t, fixture.machine, command)
-	if completion.ResultCode != ResultTransactionConflict {
-		t.Fatalf("competing prepare result=%d", completion.ResultCode)
-	}
-}
-
 func TestTransactionCompletionResultRejectsDamage(t *testing.T) {
 	raw := make([]byte, transactionCompletionResultBytes)
 	raw[0] = byte(distributedtxn.ReplicatedRoleTarget)
-	raw[1] = byte(distributedtxn.ReplicatedApplyTarget)
+	raw[1] = byte(distributedtxn.ReplicatedApplyReleaseTarget)
 	raw[2] = transactionCompletionAffectedRows | transactionCompletionControlRevision
-	binary.LittleEndian.PutUint64(raw[8:16], 3)
+	binary.LittleEndian.PutUint64(raw[8:16], 4)
 	binary.LittleEndian.PutUint64(raw[16:24], 7)
 	if _, err := OpenTransactionCompletionResult(ResultApplied, raw); err != nil {
 		t.Fatal(err)
@@ -613,7 +585,7 @@ func TestTransactionCompletionResultRejectsDamage(t *testing.T) {
 		func(candidate []byte) { candidate[3] = 1 },
 		func(candidate []byte) { candidate[4] = 1 },
 		func(candidate []byte) { candidate[2] = 2 },
-		func(candidate []byte) { candidate[1] = byte(distributedtxn.ReplicatedPrepareTarget) },
+		func(candidate []byte) { candidate[1] = byte(distributedtxn.ReplicatedStagePrepareTarget) },
 		func(candidate []byte) { binary.LittleEndian.PutUint64(candidate[8:16], 0) },
 	} {
 		candidate := bytes.Clone(raw)
@@ -624,13 +596,13 @@ func TestTransactionCompletionResultRejectsDamage(t *testing.T) {
 	}
 	prepare := make([]byte, transactionCompletionResultBytes)
 	prepare[0] = byte(distributedtxn.ReplicatedRoleTarget)
-	prepare[1] = byte(distributedtxn.ReplicatedPrepareTarget)
+	prepare[1] = byte(distributedtxn.ReplicatedStagePrepareTarget)
 	prepare[2] = transactionCompletionControlRevision
-	binary.LittleEndian.PutUint64(prepare[8:16], 1)
+	binary.LittleEndian.PutUint64(prepare[8:16], 3)
 	if _, err := OpenTransactionCompletionResult(ResultIndexConflict, prepare); err != nil {
 		t.Fatal(err)
 	}
-	prepare[1] = byte(distributedtxn.ReplicatedAbortTarget)
+	prepare[1] = byte(distributedtxn.ReplicatedAbortReleaseTarget)
 	if _, err := OpenTransactionCompletionResult(ResultIndexConflict, prepare); !errors.Is(err, ErrCompletionCorrupt) {
 		t.Fatalf("non-prepare index conflict err=%v", err)
 	}

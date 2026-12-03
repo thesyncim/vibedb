@@ -151,8 +151,8 @@ func TestTransactionRelationCountMatrixRemainsClosed(t *testing.T) {
 	withRelations := encodeCommand(t, testTargetStageCommand(t))
 	withoutRelationsCommand := testTransactionTransitionCommand(t, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedPrepareTarget,
-		ID:        transactionControlID(0xd7), ExpectedRevision: 1,
+		Operation: distributedtxn.ReplicatedApplyReleaseTarget,
+		ID:        transactionControlID(0xd7), ExpectedRevision: 2,
 		PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	})
 	withoutRelations := encodeCommand(t, withoutRelationsCommand)

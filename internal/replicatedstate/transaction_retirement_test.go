@@ -4,8 +4,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 func transactionRetirementPayload(
@@ -27,33 +26,35 @@ func TestTransactionRetirementAffectedRowsReopenRecoveryAndExactRetry(t *testing
 			name = "committed"
 		}
 		t.Run(name, func(t *testing.T) {
-			fixture := newMachineFixture(t)
-			if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
-				t.Fatal(err)
-			}
-			id, coordinatorPayload := transactionCodecCoordinatorPayload(t)
-			stage := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-				Role:      distributedtxn.ReplicatedRoleCoordinator,
-				Operation: distributedtxn.ReplicatedStageCoordinator, ID: id,
-				PayloadKind: distributedtxn.ReplicatedPayloadCoordinator,
-				Payload:     coordinatorPayload,
-			}, nil)
-			applyTransactionCommand(t, fixture.machine, 2, stage)
+			fixture := newRelationBundleFixture(t, true)
+			id := transactionCodecID(0xe4)
+			batches := []replication.RelationMutationBatch{{
+				Relation: 1,
+				Mutations: []replication.Mutation{{
+					Kind: replication.MutationPutAbsentOrEqual,
+					Key:  []byte("retired-" + name), Value: []byte(`{"n":1}`),
+				}},
+			}}
+			begin := transactionCompletionCommand(
+				t, fixture.binding, fusedLocalBeginControl(
+					t, fixture.binding, fixture.machine.manifestDigest, id, batches,
+				), batches,
+			)
+			applyTransactionCommand(t, fixture.machine, 3, begin)
 			decision := distributedtxn.ReplicatedAbortCoordinator
+			finish := distributedtxn.ReplicatedAbortReleaseTarget
 			if committed {
 				decision = distributedtxn.ReplicatedCommitCoordinator
+				finish = distributedtxn.ReplicatedApplyReleaseTarget
 			}
-			decideControl := distributedtxn.ReplicatedCommand{
+			decide := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 				Role: distributedtxn.ReplicatedRoleCoordinator, Operation: decision, ID: id,
 				ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
-			}
-			if committed {
-				// This split coordinator has no participant in its own group,
-				// so the carried timestamp is the whole decision input.
-				decideControl.CommitTimestamp = hlc.Timestamp{WallTime: 1_000_000_007}
-			}
-			decide := transactionCompletionCommand(t, fixture.binding, decideControl, nil)
-			applyTransactionCommand(t, fixture.machine, 3, decide)
+			}, nil)
+			applyTransactionCommand(t, fixture.machine, 4, decide)
+			applyTransactionCommand(t, fixture.machine, 5, transactionCompletionCommand(
+				t, fixture.binding, fusedTargetControl(t, fixture, id, finish, 2, nil), nil,
+			))
 
 			summary := distributedtxn.ReplicatedRetirementSummary{}
 			if committed {
@@ -66,7 +67,7 @@ func TestTransactionRetirementAffectedRowsReopenRecoveryAndExactRetry(t *testing
 				Payload: transactionRetirementPayload(t, summary),
 			}
 			retire := transactionCompletionCommand(t, fixture.binding, retireControl, nil)
-			result := applyTransactionCommand(t, fixture.machine, 4, retire)
+			result := applyTransactionCommand(t, fixture.machine, 6, retire)
 			if result.AffectedRowsValid != summary.AffectedRowsValid ||
 				result.AffectedRows != summary.AffectedRows || result.Revision != 3 {
 				t.Fatalf("retirement completion=%+v want=%+v", result, summary)
@@ -76,7 +77,7 @@ func TestTransactionRetirementAffectedRowsReopenRecoveryAndExactRetry(t *testing
 				t.Helper()
 				var records [1]TransactionRecoveryRecord
 				recovery, err := machine.TransactionRecoveryReadInto(TransactionRecoveryReadRequest{
-					Kind: TransactionRecoveryLookupCoordinator, ID: id, MinimumApplied: 4,
+					Kind: TransactionRecoveryLookupCoordinator, ID: id, MinimumApplied: 6,
 					MaxRows: 1, MaxBytes: TransactionRecoverySummaryBytes,
 				}, records[:0], make([]byte, 0, MaxTransactionRecoveryPayloadArenaBytes))
 				if err != nil || len(recovery.Records) != 1 ||
@@ -88,19 +89,11 @@ func TestTransactionRetirementAffectedRowsReopenRecoveryAndExactRetry(t *testing
 			}
 			assertRecovery(fixture.machine)
 
-			reopened, err := Open(
-				fixture.binding, fixture.bootstrap, fixture.system,
-				UserCollection{Name: "docs", Target: fixture.user}, fixture.log,
-				Options{TxnLimits: durable.TxnLimits{
-					MaxCollections: 2,
-					MaxDocuments:   fixture.user.Limits.MaxDistinctMutations + 4,
-					MaxBytes:       64 << 20,
-				}, MaxSessions: 128, RetryWindow: 8},
-			)
-			if err != nil {
-				t.Fatalf("reopen retired coordinator: %v", err)
-			}
+			reopened := reopenRelationBundleFixture(t, fixture)
 			assertRecovery(reopened)
+			if beginRetry, _ := openTransactionCompletion(t, reopened, begin); beginRetry.ResultCode != ResultApplied {
+				t.Fatalf("retired begin retry result=%d", beginRetry.ResultCode)
+			}
 			_, retry := openTransactionCompletion(t, reopened, retire)
 			if retry.AffectedRowsValid != summary.AffectedRowsValid ||
 				retry.AffectedRows != summary.AffectedRows || retry.Revision != 3 {

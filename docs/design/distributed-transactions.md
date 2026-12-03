@@ -69,9 +69,7 @@ lane).
   (`PrepareResultCode` = `ResultIndexConflict`, revision 3), takes no intent,
   and never waits. Its coordinator then aborts like any failed condition. Two
   requests that collide on one key commit one and abort the other; requests
-  whose coordinators each meet the other's intent can both abort. The unfused
-  `StageTarget` is not a vote and still loses the control CAS without
-  persisting anything. The read-only `MutationCheckDigestEqual` (key present
+  whose coordinators each meet the other's intent can both abort. The read-only `MutationCheckDigestEqual` (key present
   with the expected length and SHA-256) and `MutationCheckAbsent` (key absent)
   run the ownership fence, change no row, count no affected row, and hold an
   intent until the decision; a failed check is the same rejected vote.

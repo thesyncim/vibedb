@@ -65,7 +65,7 @@ func TestRF3OwnershipTransitionRacedByTransactionStageIsRefusedNotPoisoned(t *te
 	id := distributedtxn.ID{0x6f, 0x77, 0x6e, 0x2d, 0x72, 0x61, 0x63, 0x65}
 	binding := base.Binding
 	stage := rf3TransactionCommand(t, base, distributedtxn.ReplicatedCommand{
-		Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedStageTarget,
+		Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedStagePrepareTarget,
 		ID: id, PayloadKind: distributedtxn.ReplicatedPayloadTargetStage,
 		Target: distributedtxn.TransactionTargetStage{
 			CoordinatorGroup:            distributedtxn.ID(binding.GroupID),
@@ -130,8 +130,7 @@ func TestRF3OwnershipTransitionRacedByTransactionStageIsRefusedNotPoisoned(t *te
 	// The group keeps serving on every replica: the leader admits the
 	// transaction's own resolution, which the stale latch must not refuse.
 	for _, step := range [][]byte{
-		targetStep(distributedtxn.ReplicatedAbortTarget, 1),
-		targetStep(distributedtxn.ReplicatedReleaseTarget, 2),
+		targetStep(distributedtxn.ReplicatedAbortReleaseTarget, 2),
 	} {
 		result, err := cluster.submit(ctx, group, leader, step, multiGroupRF3NoFault)
 		if err != nil {

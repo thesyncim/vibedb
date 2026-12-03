@@ -104,7 +104,7 @@ func TestDataReadCutAdmission(t *testing.T) {
 func TestDataReadCutRefusesActiveIntentsUntilRelease(t *testing.T) {
 	fixture := newRelationBundleFixture(t, true)
 	id := transactionCodecID(231)
-	stage := transactionTargetStageCommand(t, fixture, id, []replication.RelationMutationBatch{{
+	stage := transactionTargetStagePrepareCommand(t, fixture, id, []replication.RelationMutationBatch{{
 		Relation: 1, Mutations: []replication.Mutation{{
 			Kind: replication.MutationPutAbsentOrEqual, Key: []byte("pending"), Value: []byte(`{"n":1}`),
 		}},
@@ -117,20 +117,11 @@ func TestDataReadCutRefusesActiveIntentsUntilRelease(t *testing.T) {
 			t.Fatalf("intersecting relations %v err=%v open=%v", ids, err, cut.open)
 		}
 	}
-	for step, op := range []distributedtxn.ReplicatedOperation{
-		distributedtxn.ReplicatedPrepareTarget,
-		distributedtxn.ReplicatedApplyTarget,
-		distributedtxn.ReplicatedReleaseTarget,
-	} {
-		command := transactionTargetTransitionCommand(t, fixture, id, op, uint64(step+1))
-		applyTransactionCommand(t, fixture.machine, uint64(step+4), command)
-		if step < 2 {
-			if err := fixture.machine.DataReadCutInto([]replication.RelationID{1}, uint64(step+4), &cut); !errors.Is(err, ErrTransactionIntentActive) {
-				t.Fatalf("read before release, step=%d err=%v", step, err)
-			}
-		}
-	}
-	if err := fixture.machine.DataReadCutInto([]replication.RelationID{1, 2}, 6, &cut); err != nil {
+	release := transactionTargetTransitionCommand(
+		t, fixture, id, distributedtxn.ReplicatedApplyReleaseTarget, 2,
+	)
+	applyTransactionCommand(t, fixture.machine, 4, release)
+	if err := fixture.machine.DataReadCutInto([]replication.RelationID{1, 2}, 4, &cut); err != nil {
 		t.Fatalf("released intent=%v", err)
 	}
 }

@@ -48,8 +48,11 @@ func TestTransactionImageReopenAccountingIntentOwnershipAndTopologyFence(t *test
 		BucketBits: 8, IntentScopes: []distributedtxn.IntentScope{{Start: 1, End: 3}},
 		ResidentControlBytes: controlBytes, ResidentMutationBytes: mutationBytes,
 		ResidentIntentBytes:  intentBytes,
-		LastOperation:        distributedtxn.ReplicatedPrepareTarget,
-		LastExpectedRevision: 1, LastCommandDigest: transactionCodecCommandDigest(110),
+		PrepareResultCode:    ResultApplied,
+		PrepareCommandDigest: transactionCodecCommandDigest(110),
+		FusedPath:            true,
+		LastOperation:        distributedtxn.ReplicatedStagePrepareTarget,
+		LastExpectedRevision: 0, LastCommandDigest: transactionCodecCommandDigest(110),
 		LastResultCode: ResultApplied, LastAppliedIndex: 2,
 	}
 	controlValue, err := AppendTransactionControl(nil, fencedTransactionTestControl(control))

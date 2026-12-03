@@ -865,9 +865,9 @@ func TestReplicatedProposalResponseBoundCarriesTransactionCompletion(t *testing.
 
 	var result [36]byte
 	result[0] = byte(distributedtxn.ReplicatedRoleTarget)
-	result[1] = byte(distributedtxn.ReplicatedPrepareTarget)
+	result[1] = byte(distributedtxn.ReplicatedAbortReleaseTarget)
 	result[2] = 2
-	binary.LittleEndian.PutUint64(result[8:16], 2)
+	binary.LittleEndian.PutUint64(result[8:16], 4)
 	if _, err := replicatedstate.OpenTransactionCompletionResult(
 		replicatedstate.ResultApplied, result[:],
 	); err != nil {
