@@ -43,13 +43,13 @@ func testExecutionPinNested(t testing.TB) []byte {
 
 func TestExecutionPinCommandKindAuthorityAndNestedBytesAreFrozen(t *testing.T) {
 	if CommandExecutionPin != 10 || commandWireExecutionPin != 10 ||
-		CommandAuthorityExecutionPin != 3 {
+		CommandAuthorityExecutionSession != 5 || validCommandAuthorityClass(commandAuthorityReserved3) {
 		t.Fatalf("frozen assignments kind=%d wire=%d authority=%d",
-			CommandExecutionPin, commandWireExecutionPin, CommandAuthorityExecutionPin)
+			CommandExecutionPin, commandWireExecutionPin, CommandAuthorityExecutionSession)
 	}
 	command := testCommand()
 	command.Kind = CommandExecutionPin
-	command.AuthorityClass = CommandAuthorityExecutionPin
+	command.AuthorityClass = CommandAuthorityExecutionSession
 	command.Transaction = nil
 	command.Batches = nil
 	command.ExecutionPin = testExecutionPinNested(t)
@@ -59,7 +59,7 @@ func TestExecutionPinCommandKindAuthorityAndNestedBytesAreFrozen(t *testing.T) {
 	}
 	view, err := OpenCommand(encoded)
 	if err != nil || view.Kind() != CommandExecutionPin ||
-		view.AuthorityClass != CommandAuthorityExecutionPin ||
+		view.AuthorityClass != CommandAuthorityExecutionSession ||
 		!bytes.Equal(view.ExecutionPinBytes(), command.ExecutionPin) ||
 		view.RelationCount() != 0 || view.MutationCount() != 0 {
 		t.Fatalf("execution-pin view = %+v, %v", view, err)

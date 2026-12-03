@@ -343,6 +343,7 @@ func TestRequestLedgerCreateAcquireMatchesItsSequence(t *testing.T) {
 		sequencePin.AcquireApplied, sequencePin.LeaseApplied, sequencePin.LastApplied
 	normalized.AcquireAuthorityDigest, normalized.CurrentAuthorityDigest, normalized.LastCommandDigest =
 		sequencePin.AcquireAuthorityDigest, sequencePin.CurrentAuthorityDigest, sequencePin.LastCommandDigest
+	normalized.HolderSession, normalized.HolderEpoch = sequencePin.HolderSession, sequencePin.HolderEpoch
 	if normalized != sequencePin {
 		t.Fatalf("fused pin %+v differs from the sequence's %+v beyond the named fields", fusedPin, sequencePin)
 	}

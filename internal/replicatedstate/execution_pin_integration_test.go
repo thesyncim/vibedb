@@ -99,7 +99,7 @@ func executionPinCommand(
 	}
 	fingerprint := sha256.Sum256(append([]byte("execution-pin-test"), raw...))
 	encoded, err := replication.AppendCommand(nil, replication.Command{
-		Kind: replication.CommandExecutionPin, AuthorityClass: replication.CommandAuthorityExecutionPin,
+		Kind: replication.CommandExecutionPin, AuthorityClass: replication.CommandAuthorityExecutionSession,
 		ClusterID: binding.ClusterID, ClusterIncarnation: binding.ClusterIncarnation,
 		TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch,
 		Distribution:          binding.Distribution, Shard: binding.Shard,
@@ -121,7 +121,7 @@ func executionPinCommand(
 
 func executionPinSessionPrototype(binding Binding, client replication.ID128) replication.Command {
 	return replication.Command{
-		AuthorityClass: replication.CommandAuthorityExecutionPin,
+		AuthorityClass: replication.CommandAuthorityExecutionSession,
 		ClusterID:      binding.ClusterID, ClusterIncarnation: binding.ClusterIncarnation,
 		TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch,
 		Distribution:          binding.Distribution, Shard: binding.Shard,

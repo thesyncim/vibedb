@@ -93,9 +93,10 @@ const (
 	// with at most 64 ten-byte member IDs fit below 1.6 KiB; 2 KiB retains a
 	// format margin without inflating every hidden collection. Session metadata
 	// and completion slots are independently bounded by their compact codecs.
-	// MaxRetainedSessions independently caps both live sessions and durable
-	// stable-identity authority bindings. The retry ring is additionally bounded
-	// by RetryWindow; neither structure grows with operation count.
+	// MaxRetainedSessions caps live sessions, and so their authority
+	// bindings: a binding lives exactly as long as its session. The retry ring
+	// is additionally bounded by RetryWindow; neither structure grows with
+	// operation count.
 	MaxStateEnvelopeBytes   = 2 << 10
 	MaxRetainedSessions     = 1 << 20
 	MaxRetainedTransactions = 1 << 20

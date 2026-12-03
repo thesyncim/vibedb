@@ -215,6 +215,15 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   that one proposal, and the request is read again (finding it terminal).
   The group holds at most 1,048,576 pins at once (a bound on requests in
   flight); an Acquire over it is refused until requests finish.
+- **Session identities end with their sessions:** a session's authority
+  binding records the class its identity is bound to and is deleted in the
+  entry that releases or reclaims the session, so a client that churns
+  identities leaves nothing behind. Every session epoch is its Open's applied
+  index and the group's session-epoch high-water covers every epoch it ever
+  issued, so a command of a released session is refused as retry-retired
+  whether or not its identity was bound again, and a later Open of the
+  identity gets a later epoch. While a session lives its identity cannot
+  open a session of another class.
 - **Route-session cleanup once per drive:** a wave ends by retiring and
   releasing its route session, and its released route-pin row stays the
   cleanup witness until the next wave replaces it. The next wave of the same

@@ -23,7 +23,8 @@ const sessionLifecycleChurnFileCeiling = uint64(4 << 20)
 // releases it, closes every durable handle, and reconstructs the machine from
 // disk repeatedly. Operation count and reopen count never become retained-row
 // dimensions: a live identity owns exactly state+authority+header+R rows, and an exact
-// release leaves only the state row and its epoch high-water fence.
+// release leaves only the state row, whose epoch high-water fences the
+// released epoch.
 func TestSessionLifecycleChurnRetainsOnlyTheConfiguredRing(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -95,7 +96,7 @@ func TestSessionLifecycleChurnRetainsOnlyTheConfiguredRing(t *testing.T) {
 				}
 				if capacity.SessionCount != 0 || capacity.SessionSlotCount != 0 ||
 					capacity.SessionEpochHighWater != token ||
-					store.system.Collection.Len() != 2 {
+					store.system.Collection.Len() != 1 {
 					t.Fatalf("released cycle %d = %+v rows=%d, want fence-only image",
 						cycle, capacity, store.system.Collection.Len())
 				}
@@ -135,7 +136,7 @@ func TestSessionLifecycleChurnRetainsOnlyTheConfiguredRing(t *testing.T) {
 				if capacity.Applied != releaseIndex || capacity.SessionCount != 0 ||
 					capacity.SessionSlotCount != 0 ||
 					capacity.SessionEpochHighWater != token ||
-					store.system.Collection.Len() != 2 {
+					store.system.Collection.Len() != 1 {
 					t.Fatalf("reopened cycle %d = %+v rows=%d, want exact released cut",
 						cycle, capacity, store.system.Collection.Len())
 				}

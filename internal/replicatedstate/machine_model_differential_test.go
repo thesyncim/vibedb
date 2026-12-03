@@ -293,7 +293,10 @@ type machineModelDriver struct {
 	pinHolds bool
 	jumps    []uint64
 	orphanID byte
-	pins     []*machineModelPin
+	// churnID numbers the data identities churnDataIdentity opened and
+	// released.
+	churnID byte
+	pins    []*machineModelPin
 	// refusedPins are the pins whose acquire named a request never created;
 	// no record of them may exist.
 	refusedPins []executionpin.PinID
@@ -1388,6 +1391,26 @@ func (d *machineModelDriver) learnPins() {
 	}
 }
 
+// churnDataIdentity opens a data session under a fresh client identity,
+// retires it and releases it: the release deletes the session and its
+// authority binding, so the identity leaves nothing behind.
+func (d *machineModelDriver) churnDataIdentity() {
+	if d.churnID == 50 {
+		return
+	}
+	d.churnID++
+	session := d.openSession(commandValue(d.fixture.binding, 1), 200+d.churnID)
+	d.sessions = d.sessions[:len(d.sessions)-1]
+	retirement := sessionRetirement(session.prototype)
+	retirement.ClientSequence, retirement.AckThrough = 2, 1
+	d.append(encodeCommand(d.t, retirement), machineModelExpect{})
+	d.model.sessions--
+	d.append(encodeCommand(d.t, sessionRelease(retirement)), machineModelExpect{})
+	d.counters["identity-churn"]++
+	d.note("data identity churn ending at %d", d.next-1)
+	d.applyPending(false)
+}
+
 // abandonExecutionSession opens an execution session that never proposes,
 // as a gateway lost right after opening one, and sometimes first moves the
 // clock one lapse forward so the Open reclaims the lapsed ones.
@@ -1439,8 +1462,10 @@ func (d *machineModelDriver) runStep() {
 		d.openSession(commandValue(d.fixture.binding, 1), byte(102+len(d.sessions)))
 		d.note("session open at %d", d.next-1)
 		d.applyPending(false)
-	case roll == 58 || roll == 59:
+	case roll == 58:
 		d.abandonExecutionSession()
+	case roll == 59:
+		d.churnDataIdentity()
 	case roll < 64:
 		d.generatePin()
 		d.note("pin command at %d", d.next-1)
@@ -1629,6 +1654,11 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 	if machine.state.SessionCount != want.sessions {
 		check.fail("sessions", "machine %d live sessions; model %d (%d lapsing)",
 			machine.state.SessionCount, want.sessions, len(want.orphans))
+	}
+	// Lane: authority bindings, one per live session.
+	if machine.state.AuthorityBindingCount != want.sessions {
+		check.fail("authority bindings", "machine %d bindings; model %d live sessions",
+			machine.state.AuthorityBindingCount, want.sessions)
 	}
 	// Lane: the serving fence.
 	if machine.state.Binding != want.binding || machine.Published().ReplicaSetVersion != want.replicaSetVersion {

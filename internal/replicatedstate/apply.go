@@ -1343,10 +1343,6 @@ func (m *Machine) planBundleCommandUnaccounted(
 		return plan, nil
 	}
 	if command.Kind() == replication.CommandSessionOpen {
-		if !authorityFound && !replication.IsScopedSessionAuthority(command.AuthorityClass) && state.AuthorityBindingCount >= m.options.MaxSessions {
-			plan.refusal = ErrAdmissionBound
-			return plan, nil
-		}
 		plan, err = m.planSessionOpen(
 			command, applied, clock, state, systemSnapshot, plan, session, found, scratch,
 		)
@@ -2058,15 +2054,19 @@ func (m *Machine) planSessionRelease(
 		return plan, nil
 	}
 	plan.deleteSession = true
-	plan.deleteAuthority = replication.IsScopedSessionAuthority(command.AuthorityClass)
+	// A binding lives exactly as long as its session: the identity's next
+	// Open binds it again, and the session-epoch high-water, not the
+	// binding, refuses every command of the released epoch.
+	plan.deleteAuthority = true
 	plan.deleteSlots = session.PhysicalSlotCount
 	if executionSessionLapses(session.AuthorityClass, session.LeaseDeadlineUnixNano) {
 		lapse := executionSessionLapseKey(session.LeaseDeadlineUnixNano, plan.sessionDigest)
 		plan.systemRows = append(plan.systemRows, newTransactionDelete(bytes.Clone(lapse[:])))
 	}
-	if replication.IsRouteSessionAuthority(command.AuthorityClass) {
-		// Route outcomes live beside the retry ring. They are no longer
-		// reachable after exact release and must not outlive its scoped binding.
+	{
+		// Route outcomes live beside the retry ring, for every class that
+		// orders route gates. They are no longer reachable after exact
+		// release and end with the session and its binding.
 		for slot := uint16(0); slot < session.RetryWindow; slot++ {
 			key, err := routeGateResultStorageKey(plan.sessionDigest, slot)
 			if err != nil {
@@ -2808,7 +2808,6 @@ func ensureNoAuthoritySessionRows(snapshot pointSnapshot, tenant []byte,
 	}
 	for _, class := range [...]replication.CommandAuthorityClass{
 		replication.CommandAuthorityData, replication.CommandAuthorityTopology,
-		replication.CommandAuthorityExecutionPin,
 		replication.CommandAuthorityMembershipStableData,
 	} {
 		digest := SessionKey(class, tenant, clientID)

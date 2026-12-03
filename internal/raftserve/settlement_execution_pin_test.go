@@ -29,7 +29,7 @@ func settlementPinAcquire(t testing.TB) executionpin.Command {
 func settlementPinCommand(t testing.TB, outer replication.Command, pin executionpin.Command) []byte {
 	t.Helper()
 	var err error
-	outer.Kind, outer.AuthorityClass, outer.Batches = replication.CommandExecutionPin, replication.CommandAuthorityExecutionPin, nil
+	outer.Kind, outer.AuthorityClass, outer.Batches = replication.CommandExecutionPin, replication.CommandAuthorityExecutionSession, nil
 	outer.ExecutionPin, err = executionpin.AppendCommand(nil, pin)
 	if err != nil {
 		t.Fatal(err)
@@ -278,7 +278,7 @@ func TestServingRuntimeRefusesUnsealedExecutionPinWithoutPoisoning(t *testing.T)
 	}
 	driveServingHostIdle(t, host)
 	open := servingCommand(base, 0, 1)
-	open.Kind, open.AuthorityClass, open.Batches = replication.CommandSessionOpen, replication.CommandAuthorityExecutionPin, nil
+	open.Kind, open.AuthorityClass, open.Batches = replication.CommandSessionOpen, replication.CommandAuthorityExecutionSession, nil
 	open.NextDeadlineUnixNano = 2_000_000_000_000_000_000
 	waiter, err := registry.Enqueue(host, runtime.Identity().Group, encodeTestCommand(t, open))
 	if err != nil {
