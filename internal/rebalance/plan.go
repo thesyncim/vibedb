@@ -72,11 +72,14 @@ type Plan struct {
 	voterConf             *pb.ConfState
 	removedConf           *pb.ConfState
 	baseBound             bool
-	baseDigest            [32]byte
-	baseState             replicatedstate.State
-	certificate           replicatedstate.SnapshotBaseCertificate
-	failureAuthorization  []byte
-	operation             OperationID
+	// baseRecorded: the bound base came from the move record, which holds
+	// it only from the step that observed the target install it.
+	baseRecorded         bool
+	baseDigest           [32]byte
+	baseState            replicatedstate.State
+	certificate          replicatedstate.SnapshotBaseCertificate
+	failureAuthorization []byte
+	operation            OperationID
 	// transition is present when the detached catalog carries the RF3
 	// descriptor. Legacy unit fixtures without replicated metadata still use
 	// the original plan surface; production admission requires this provenance
