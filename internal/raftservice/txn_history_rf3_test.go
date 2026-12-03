@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -359,6 +360,8 @@ type txnHistoryRun struct {
 	// lost-reply fault cut off during the round.
 	unresolved []txnHistoryUnresolved
 	isolated   []int
+	// keyOps names the write each request identity belongs to.
+	keyOps map[requestledger.RequestID]int
 }
 
 func TestRF3MultiGroupTransactionHistory(t *testing.T) {
@@ -759,6 +762,12 @@ func (run *txnHistoryRun) write(
 		op.Complete = txnHistoryNever
 	}
 	id := run.record(op)
+	run.mu.Lock()
+	if run.keyOps == nil {
+		run.keyOps = make(map[requestledger.RequestID]int)
+	}
+	run.keyOps[key.Request] = id
+	run.mu.Unlock()
 	if op.Outcome == txnHistoryUnknown {
 		run.mu.Lock()
 		run.unresolved = append(run.unresolved, txnHistoryUnresolved{
@@ -780,32 +789,183 @@ type txnHistoryUnresolved struct {
 
 // resolve re-executes every unknown write by its own request identity
 // through the recovery gateway until the ledger gives a definite outcome.
+//
+// A write that was never admitted re-plans on every re-execution, and its
+// planning read refuses on another unknown write's prepared intent until that
+// write is itself re-executed: no recovery driver runs here. So resolution
+// goes in passes, each re-executing every still-unknown write a few times,
+// until a pass resolves nothing. A write that needed a later pass, or never
+// resolves, has its state dumped.
 func (run *txnHistoryRun) resolve() {
 	run.mu.Lock()
 	pending := run.unresolved
 	run.unresolved = nil
 	run.mu.Unlock()
-	for _, unknown := range pending {
-		var outcome txnHistoryOutcome
-		var err error
-		for attempt := 0; attempt < 20 && run.ctx.Err() == nil; attempt++ {
-			_, err = run.recovery.sql.Execute(unknown.ctx, unknown.key, run.tenant, unknown.queries)
-			if outcome = txnHistoryClassify(err, true); outcome != txnHistoryUnknown {
-				break
+	for pass := 1; len(pending) != 0 && run.ctx.Err() == nil; pass++ {
+		var still []txnHistoryUnresolved
+		for _, unknown := range pending {
+			var outcome txnHistoryOutcome
+			var err error
+			for attempt := 0; attempt < 8 && run.ctx.Err() == nil; attempt++ {
+				_, err = run.recovery.sql.Execute(unknown.ctx, unknown.key, run.tenant, unknown.queries)
+				if outcome = txnHistoryClassify(err, true); outcome != txnHistoryUnknown {
+					break
+				}
+				time.Sleep(250 * time.Millisecond)
 			}
-			time.Sleep(250 * time.Millisecond)
+			run.mu.Lock()
+			op := &run.ops[unknown.op]
+			op.Err = fmt.Sprint(err)
+			if outcome != txnHistoryUnknown {
+				op.Outcome, op.Resolved, op.Complete = outcome, true, run.clock.Add(1)
+			}
+			run.mu.Unlock()
+			if outcome != txnHistoryUnknown {
+				if pass > 1 {
+					run.t.Logf("seed %d: op %d resolved %s in pass %d", run.seed, unknown.op, outcome, pass)
+				}
+				continue
+			}
+			if pass == 1 {
+				run.diagnose(unknown, err)
+			}
+			still = append(still, unknown)
 		}
+		if len(still) == len(pending) {
+			for _, unknown := range still {
+				run.t.Logf("seed %d: op %d stays unknown after %d passes", run.seed, unknown.op, pass)
+				run.diagnose(unknown, nil)
+			}
+			return
+		}
+		pending = still
+	}
+}
+
+// diagnose logs, through existing read APIs, why a write's re-execution
+// did not resolve it: the full error chain; the ledger head, outstanding
+// route gate and execution pin (holder, epoch, lease expiry against the
+// ledger-home commit clock) of the write and of every open request in the
+// ledger range, named by the write they belong to; each written cell's intent
+// and committed value on its group leader; and every member's leader, term,
+// applied and commit index for each group.
+func (run *txnHistoryRun) diagnose(unknown txnHistoryUnresolved, err error) {
+	t, ctx, cluster := run.t, run.ctx, run.cluster
+	var lines []string
+	if err != nil {
+		lines = append(lines, fmt.Sprintf("error chain %q", err.Error()))
+	}
+	ledgerGroup := cluster.groups[multiGroupRF3LedgerGroup].key
+	lines = append(lines, "this write: "+run.describeRequest(unknown.key))
+	leader := waitRF3Leader(t, ctx, cluster.owners[:], nil, ledgerGroup)
+	state := mustRF3State(t, ctx, cluster.owners[leader], ledgerGroup)
+	scan := raftservice.OpenRequestScanRequest{
+		Fence: state.Fence(), Capability: serviceauthz.CapabilityTransactionRecovery,
+		RangeIdentity: requestledger.Digest(cluster.route(multiGroupRF3LedgerGroup).RangeIdentity),
+		Limit:         replicatedstate.MaxOpenRequestScanRows, MinimumApplied: state.Status.Applied,
+	}
+	if result, lease, scanErr := cluster.owners[leader].ScanOpenRequests(ctx, scan); scanErr != nil {
+		lines = append(lines, fmt.Sprintf("open requests: %v", scanErr))
+	} else {
+		lease.Release()
+		var open []string
 		run.mu.Lock()
-		op := &run.ops[unknown.op]
-		op.Err = fmt.Sprint(err)
-		if outcome != txnHistoryUnknown {
-			op.Outcome, op.Resolved, op.Complete = outcome, true, run.clock.Add(1)
+		for _, request := range result.Requests {
+			owner, known := run.keyOps[request.Key.Request]
+			name := "setup or lane"
+			if known {
+				name = fmt.Sprintf("op %d", owner)
+			}
+			open = append(open, name)
 		}
 		run.mu.Unlock()
-		if outcome == txnHistoryUnknown {
-			run.t.Logf("seed %d: op %d stays unknown after re-execution: %q", run.seed, unknown.op, fmt.Sprint(err))
+		for i, request := range result.Requests {
+			lines = append(lines, fmt.Sprintf("open request %s: %s", open[i], run.describeRequest(request.Key)))
 		}
 	}
+	run.mu.Lock()
+	cells := run.ops[unknown.op].Writes
+	run.mu.Unlock()
+	for _, cell := range cells {
+		group := slices.Index(txnHistoryTables[:], cell.Table)
+		key, _ := orderedkey.AppendString(nil, []byte(cell.Key), orderedkey.Ascending)
+		groupKey := cluster.groups[group].key
+		member := waitRF3Leader(t, ctx, cluster.owners[:], nil, groupKey)
+		groupState := mustRF3State(t, ctx, cluster.owners[member], groupKey)
+		row, lease, readErr := cluster.owners[member].ReadPoint(ctx, raftservice.PointReadRequest{
+			Fence: groupState.Fence(), Relation: 1, Key: key, MinimumApplied: groupState.Status.Applied,
+			MaxValueBytes: replication.MaxMutationValueBytes,
+		})
+		if lease != nil {
+			lease.Release()
+		}
+		lines = append(lines, fmt.Sprintf("%s: intent=%t found=%t value=%q err=%v", cell,
+			errors.Is(readErr, replicatedstate.ErrTransactionIntentActive), row.Found, row.Value, readErr))
+	}
+	for group := 0; group < cluster.groupCount; group++ {
+		groupKey := cluster.groups[group].key
+		for member := 0; member < multiGroupRF3Voters; member++ {
+			probe, probeErr := cluster.owners[member].Probe(ctx, groupKey)
+			lines = append(lines, fmt.Sprintf("group %d member %d leader=%d term=%d applied=%d commit=%d err=%v",
+				group, member, probe.Status.LeaderID, probe.Status.Term, probe.Status.Applied, probe.Status.Commit, probeErr))
+		}
+	}
+	t.Logf("seed %d: op %d unresolved by its identity:\n  %s", run.seed, unknown.op, strings.Join(lines, "\n  "))
+}
+
+// describeRequest reads one request's ledger head, its outstanding route-gate
+// pin, and its execution pin with the lease measured against the ledger-home
+// group's commit clock, all through the read APIs recovery uses.
+func (run *txnHistoryRun) describeRequest(key requestledger.RequestKey) string {
+	t, ctx, cluster := run.t, run.ctx, run.cluster
+	point, err := requestledger.Home(key)
+	if err != nil {
+		return fmt.Sprintf("home: %v", err)
+	}
+	home, _, ok := run.recovery.topology.Lookup(point)
+	if !ok {
+		return "home: no ledger range"
+	}
+	ledgerGroup := cluster.groups[multiGroupRF3LedgerGroup].key
+	leader := waitRF3Leader(t, ctx, cluster.owners[:], nil, ledgerGroup)
+	state := mustRF3State(t, ctx, cluster.owners[leader], ledgerGroup)
+	row, err := run.recovery.ledger.ReadRow(ctx, home, gateway.DurableRequestLifecycleRead{
+		Key: key, Kind: replicatedstate.RequestLedgerReadHead, MinimumApplied: state.Status.Applied,
+	})
+	if err != nil || !row.Found {
+		return fmt.Sprintf("no ledger head (found=%t err=%v): never admitted", row.Found, err)
+	}
+	head := row.Head
+	out := fmt.Sprintf("head phase=%d revision=%d next-step=%d planning-lease-expiry=%d at applied %d",
+		head.Phase, head.Revision, head.NextStepOrdinal, head.PlanningLeaseExpiryIndex, row.Applied)
+	if head.OutstandingRoutePinDigest != (requestledger.Digest{}) {
+		gate, gateErr := run.recovery.ledger.ReadRow(ctx, home, gateway.DurableRequestLifecycleRead{
+			Key: key, Kind: replicatedstate.RequestLedgerReadRoutePin,
+			ContentRoot: head.OutstandingRoutePinDigest, MinimumApplied: state.Status.Applied,
+		})
+		out += fmt.Sprintf("; route gate found=%t phase=%d wave=%d err=%v",
+			gate.Found, gate.RoutePin.Phase, gate.RoutePin.WaveOrdinal, gateErr)
+	} else {
+		out += "; no outstanding route gate"
+	}
+	pinID, err := executionpin.DerivePinIDFromBindingDigest(executionpin.Digest(head.PinDigest))
+	if err != nil {
+		return out + fmt.Sprintf("; execution pin: %v", err)
+	}
+	pin, lease, err := cluster.owners[leader].ReadExecutionPin(ctx, raftservice.ExecutionPinReadRequest{
+		Fence: state.Fence(), Capability: serviceauthz.CapabilityExecutionPin,
+		Pin: pinID, MinimumApplied: state.Status.Applied,
+	})
+	if lease != nil {
+		lease.Release()
+	}
+	if err != nil || !pin.Found {
+		return out + fmt.Sprintf("; execution pin found=%t err=%v", pin.Found, err)
+	}
+	record := pin.Record
+	return out + fmt.Sprintf("; execution pin status=%d controller=%x epoch=%d lease-expiry=%d commit-clock=%d live=%t",
+		record.Status, record.Controller[:4], record.ControllerEpoch, record.LeaseExpiry,
+		pin.CommitClock.WallTime, executionpin.LeaseLive(pin.CommitClock, record.LeaseExpiry))
 }
 
 // read reads one or two cells through the gateway reader. A two-group read
@@ -968,4 +1128,68 @@ func (run *txnHistoryRun) finish() {
 	}
 	t.Fatalf("seed %d (VIBEDB_TXN_HISTORY_SEED=%d reproduces the schedule): %d violations:\n  %s\nhistory:\n%s",
 		run.seed, run.seed, len(violations), strings.Join(violations, "\n  "), history.String())
+}
+
+// TestRF3UnadmittedWriteWaitsForTheIntentHolder is the smallest schedule
+// behind an unknown write that its own identity could not resolve in the
+// history harness. Write A updates a row in each data group and its gateway
+// is lost with the commit decision staged, so A's prepared intents stay.
+// Write B updates one of those rows. B is never admitted: an UPDATE plans
+// against the current row before the ledger Create, its planning read is
+// refused by A's intent, and with no ledger record for B there is nothing to
+// replay. Every re-execution of B is refused the same way, for as long as A
+// is not driven on. Re-executing A by its own identity commits it and
+// releases the intents; B's next re-execution is admitted and applies.
+func TestRF3UnadmittedWriteWaitsForTheIntentHolder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	fixture := newIntentConflictRF3(t, ctx)
+	seedKey := fixture.requestKey(0x90, 1)
+	fixture.openLane(t, ctx, seedKey)
+	if _, err := fixture.insertBoth(t, ctx, seedKey, "held-a", "held-b"); err != nil {
+		t.Fatalf("seed rows: %v", err)
+	}
+	update := func(table, id, value string) gateway.Query {
+		return gateway.Query{SQL: `UPDATE ` + table + ` SET v = ? WHERE id = ?`, Class: gateway.ClassInteractive,
+			Params: []shardservice.Param{shardservice.StringParam(value), shardservice.StringParam(id)}}
+	}
+	queriesA := []gateway.Query{update("orders_a", "held-a", "a"), update("orders_b", "held-b", "a")}
+	queriesB := []gateway.Query{update("orders_a", "held-a", "b")}
+	keyA, keyB := fixture.requestKey(0x91, 1), fixture.requestKey(0x92, 1)
+	fixture.openLane(t, ctx, keyA)
+	fixture.openLane(t, ctx, keyB)
+	cluster := fixture.cluster
+	snapshot := multiGroupRF3DurableCatalog(t, cluster)
+	newGateway := func(node byte) multiGroupRF3DurableGateway {
+		return newMultiGroupRF3DurableGatewayWithAttempts(t, cluster, snapshot.Snapshot, snapshot.AckKey,
+			serviceauthz.Authority{Node: [16]byte{node}, Generation: 1}, 8)
+	}
+
+	lost := newGateway(0xa1)
+	lost.client.armLostBeforeDecision()
+	if _, err := lost.sql.Execute(fixture.callerContext(t, ctx, keyA), keyA, fixture.tenant, queriesA); err == nil {
+		t.Fatal("write A finished although its gateway was lost before the decision")
+	}
+	if intent, _ := fixture.pointIntent(t, ctx, 0, "held-a"); !intent {
+		t.Fatal("write A left no intent on held-a")
+	}
+
+	other := newGateway(0xa2)
+	for attempt := 0; attempt < 3; attempt++ {
+		_, err := other.sql.Execute(fixture.callerContext(t, ctx, keyB), keyB, fixture.tenant, queriesB)
+		if !errors.Is(err, gateway.ErrDurableSQLNotAdmitted) || !errors.Is(err, gateway.ErrReplicatedReadIntentActive) {
+			t.Fatalf("write B attempt %d while A holds its intent: %v", attempt, err)
+		}
+	}
+
+	if _, err := other.sql.Execute(fixture.callerContext(t, ctx, keyA), keyA, fixture.tenant, queriesA); err != nil {
+		t.Fatalf("re-executing write A by its identity: %v", err)
+	}
+	if intent, _ := fixture.pointIntent(t, ctx, 0, "held-a"); intent {
+		t.Fatal("write A kept its intent after it was driven on")
+	}
+	result, err := other.sql.Execute(fixture.callerContext(t, ctx, keyB), keyB, fixture.tenant, queriesB)
+	if err != nil || result.Result == nil || result.Result.RowsAffected != 1 {
+		t.Fatalf("write B after A was driven on: %+v %v", result, err)
+	}
 }
