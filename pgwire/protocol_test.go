@@ -2280,7 +2280,8 @@ func TestNewServerRequiresAuthenticationAndAppliesFiniteDefaults(t *testing.T) {
 	if srv.opts.MaxConnections != DefaultMaxConnections ||
 		srv.opts.ReadTimeout != DefaultReadTimeout ||
 		srv.opts.WriteTimeout != DefaultWriteTimeout ||
-		srv.opts.IdleTimeout != DefaultIdleTimeout ||
+		srv.opts.MessageReadTimeout != DefaultMessageReadTimeout ||
+		srv.opts.IdleSessionTimeout != 0 ||
 		srv.opts.MaxResultRows != DefaultMaxResultRows ||
 		srv.opts.MaxResultBytes != DefaultMaxResultBytes ||
 		srv.opts.MaxIntermediateBytes != DefaultMaxIntermediateBytes {
@@ -2292,7 +2293,6 @@ func TestNewServerRequiresAuthenticationAndAppliesFiniteDefaults(t *testing.T) {
 		MaxConnections:       UnlimitedConnections,
 		ReadTimeout:          -1,
 		WriteTimeout:         -1,
-		IdleTimeout:          -1,
 		MaxResultRows:        UnlimitedResults,
 		MaxResultBytes:       UnlimitedResults,
 		MaxIntermediateBytes: UnlimitedResults,
@@ -2304,7 +2304,6 @@ func TestNewServerRequiresAuthenticationAndAppliesFiniteDefaults(t *testing.T) {
 	if unbounded.opts.MaxConnections != UnlimitedConnections ||
 		unbounded.opts.ReadTimeout != 0 ||
 		unbounded.opts.WriteTimeout != 0 ||
-		unbounded.opts.IdleTimeout != 0 ||
 		unbounded.opts.MaxIntermediateBytes != UnlimitedResults {
 		t.Fatalf("explicit unbounded settings were not preserved: %+v", unbounded.opts)
 	}
@@ -2312,6 +2311,14 @@ func TestNewServerRequiresAuthenticationAndAppliesFiniteDefaults(t *testing.T) {
 		Auth: Trust(), MaxIntermediateBytes: -2,
 	}); err == nil || invalid != nil {
 		t.Fatalf("invalid intermediate limit = (%v, %v), want (nil, error)", invalid, err)
+	}
+	for _, opts := range []Options{
+		{Auth: Trust(), IdleSessionTimeout: -time.Second},
+		{Auth: Trust(), MessageReadTimeout: -time.Second},
+	} {
+		if invalid, err := NewServer(database, opts); err == nil || invalid != nil {
+			t.Fatalf("negative timeout %+v = (%v, %v), want (nil, error)", opts, invalid, err)
+		}
 	}
 }
 
@@ -2434,9 +2441,9 @@ func TestLargeWriteRefreshesAnExpiredPreviousWriteDeadline(t *testing.T) {
 	blob := strings.Repeat("x", 32<<10)
 	doc := `{"blob":"` + blob + `"}`
 	srv, err := NewServer(testDatabase(t, "docs", []string{doc}), Options{
-		Auth:         Trust(),
-		WriteTimeout: 250 * time.Millisecond,
-		IdleTimeout:  2 * time.Second,
+		Auth:               Trust(),
+		WriteTimeout:       250 * time.Millisecond,
+		MessageReadTimeout: 2 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)

@@ -351,6 +351,8 @@ def load(path, engine):
             require("diagnostics" not in trial, "unexpected diagnostic data")
         if "io_stats" in trial:
             validate_io_bracket(trial["io_stats"], "trial.io_stats")
+        if trial.get("host_contention") is not None:
+            validate_host_contention(trial["host_contention"])
         throughput = (count-errors) * 1e9 / elapsed
         reported_throughput = trial.get("successful_ops_per_second")
         require(isinstance(reported_throughput, (int, float)) and
@@ -366,6 +368,53 @@ def load(path, engine):
     if "seed_io" in report:
         validate_io_bracket(report["seed_io"], "seed_io")
     return report, samples_checked
+
+
+def validate_host_contention(contention):
+    require(isinstance(contention, dict), "invalid host_contention object")
+    source = contention.get("source")
+    require(source in ("cgroup_v2", "unavailable"), "invalid host_contention source")
+    require(isinstance(contention.get("contended"), bool), "invalid host_contention flag")
+    for key in ("cpu_throttled_periods", "cpu_throttled_usec"):
+        require(is_integer(contention.get(key)) and contention[key] >= 0, f"invalid host_contention {key}")
+    for key in ("cpu_pressure_some_usec", "io_pressure_some_usec", "io_pressure_full_usec"):
+        if key in contention:
+            require(is_integer(contention[key]) and contention[key] >= 0, f"invalid host_contention {key}")
+    if source == "unavailable":
+        require(isinstance(contention.get("unavailable"), str) and contention["unavailable"],
+                "unavailable host_contention names no reason")
+        require(not contention["contended"], "unavailable host_contention marked contended")
+    else:
+        throttled = contention["cpu_throttled_periods"] > 0 or contention["cpu_throttled_usec"] > 0
+        require(contention["contended"] == throttled, "host_contention flag disagrees with throttling")
+
+
+def contended(trials):
+    return any((t.get("host_contention") or {}).get("contended") for t in trials)
+
+
+def render_host_contention(vibe, crdb):
+    """Name every contended trial, and say when contention was not measured."""
+    lines = ["", "### Host Contention", ""]
+    for label, report in (("VibeDB", vibe), ("CRDB", crdb)):
+        trials = report["results"]
+        measured = [t for t in trials if (t.get("host_contention") or {}).get("source") == "cgroup_v2"]
+        if not measured:
+            reasons = sorted({(t.get("host_contention") or {}).get("unavailable", "not recorded") for t in trials})
+            lines.append(f"- {label}: not measured ({'; '.join(reasons) or 'no trials'}).")
+            continue
+        hit = [t for t in measured if t["host_contention"]["contended"]]
+        if not hit:
+            lines.append(f"- {label}: no CPU throttling in {len(measured)} measured trials.")
+            continue
+        names = ", ".join(
+            f"{t['workload']} c={t['clients']} rep={t['repetition']} "
+            f"({t['host_contention']['cpu_throttled_usec'] / 1e3:,.1f} ms throttled)" for t in hit)
+        lines.append(f"- {label}: {len(hit)} of {len(measured)} trials contended: {names}.")
+    lines.append("")
+    lines.append("A contended trial ran while its cgroup was CPU-throttled; its throughput describes the "
+                 "host as much as the engine. Rates marked * include one.")
+    return lines
 
 
 def validate_io_bracket(bracket, label):
@@ -514,10 +563,13 @@ def main():
         for clients in map(int, vibe["config"]["Clients"].split(",")):
             trials = [complete_trials(r, workload, clients) for r in (vibe, crdb)]
             rates = [median(t["successful_ops_per_second"] for t in group) if group else None for group in trials]
-            cells = [f"{rate:,.1f}" if rate is not None else "Incomplete/failed" for rate in rates]
+            cells = [(f"{rate:,.1f}" + ("*" if contended(group) else "")) if rate is not None else "Incomplete/failed"
+                     for rate, group in zip(rates, trials)]
             ratio = f"{rates[0]/rates[1]:.3f}×" if all(rate is not None and rate > 0 for rate in rates) else "N/A"
             print(f"| {workload} | {clients} | {cells[0]} | {cells[1]} | {ratio} |")
     for line in render_io_summary(vibe, args.vibedb, crdb, args.cockroachdb):
+        print(line)
+    for line in render_host_contention(vibe, crdb):
         print(line)
     for engine, report in (("VibeDB", vibe), ("CRDB", crdb)):
         if report.get("verification_error"):

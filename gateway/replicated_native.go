@@ -646,7 +646,10 @@ func (executor *ReplicatedExecutor) ValidateExecutionPinFence(
 		lease, result.Record, result.Applied, result.CommitClock,
 	) != nil {
 		if result.Found && executionPinLeaseAdvanced(lease, result.Record, result.Applied, result.CommitClock) {
-			return ReplicatedExecutionPinReadResult{}, &durableExecutionPinAdvancedError{}
+			// The read is returned with the marker so a caller holding the
+			// renewal's own proof can admit the renewed lease without
+			// reading again; it never admits the stale lease.
+			return result, &durableExecutionPinAdvancedError{}
 		}
 		return ReplicatedExecutionPinReadResult{}, ErrDurableRequestConflict
 	}

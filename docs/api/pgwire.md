@@ -48,10 +48,10 @@ psql 'postgresql://app@127.0.0.1:PORT/app?sslmode=disable' -c 'SELECT 1'
 | Simple & extended query | Bounded multi-statement simple batches; `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`; named/unnamed statements & portals; `$1`..`$32767` params (do not mix `$n` and `?`) |
 | Embedded transactions | `BEGIN`/`COMMIT`/`ROLLBACK`, `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`; Read Committed, Repeatable Read, Serializable; `READ ONLY`/`WRITE` |
 | Transaction modes | `BEGIN`, `SET TRANSACTION` (before the block's first statement; `25001` after it, `25P01` outside a block), and `SET SESSION CHARACTERISTICS AS TRANSACTION` (sets `default_transaction_*`) take the same modes: `ISOLATION LEVEL READ COMMITTED / REPEATABLE READ / SERIALIZABLE`, `READ ONLY / READ WRITE`. `READ UNCOMMITTED`, `DEFERRABLE`, and `SET TRANSACTION SNAPSHOT` are `0A000`; the backend may refuse a level it does not run |
-| Timeouts & cancellation | `statement_timeout`, `idle_in_transaction_session_timeout`, out-of-band `CancelRequest`, `pg_cancel_backend(pid)`, `pg_terminate_backend(pid)` |
+| Timeouts & cancellation | `statement_timeout`, `idle_in_transaction_session_timeout` (FATAL `25P03`), `idle_session_timeout` (FATAL `57P05`), out-of-band `CancelRequest`, `pg_cancel_backend(pid)`, `pg_terminate_backend(pid)` |
 | Virtual catalog tables | `pg_stat_activity`, `pg_stat_statements` (+ `pg_stat_statements_reset()`), `pg_tables`, `pg_views`, `pg_indexes`, `pg_sequences`, `information_schema.{tables,columns,views,sequences,table_constraints,key_column_usage,referential_constraints}` |
 | Pub/sub notifications | `LISTEN`, `UNLISTEN`, `NOTIFY`, and `pg_notify(channel, payload)` (`pgwire`-only) |
-| Session settings (`SET`/`SHOW`/`RESET`/`DISCARD ALL`) | Enforced: `search_path` (`public`), `client_encoding` and `server_encoding` (`UTF8`), `standard_conforming_strings` and `integer_datetimes` (`on`), `statement_timeout`, `idle_in_transaction_session_timeout`, `default_transaction_isolation`, `default_transaction_read_only`, `vibedb.read_policy`, `vibedb.read_staleness`. Accepted and reported with no effect on results: `application_name`, `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `bytea_output`, `lock_timeout`, `client_min_messages`, `synchronous_commit`, `work_mem`. Any other name is `0A000` |
+| Session settings (`SET`/`SHOW`/`RESET`/`DISCARD ALL`) | Enforced: `search_path` (`public`), `client_encoding` and `server_encoding` (`UTF8`), `standard_conforming_strings` and `integer_datetimes` (`on`), `statement_timeout`, `idle_in_transaction_session_timeout`, `idle_session_timeout`, `default_transaction_isolation`, `default_transaction_read_only`, `vibedb.read_policy`, `vibedb.read_staleness`. Accepted and reported with no effect on results: `application_name`, `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `bytea_output`, `lock_timeout`, `client_min_messages`, `synchronous_commit`, `work_mem`. Any other name is `0A000` |
 | Discovery shims | Exact captured queries for `psql` 18.4 (`\l`, `\dn`, `\dt`, `\di`, `\d`, `\df`, `\du`, `\dv`), GoLand, and JDBC |
 
 Live inspection examples:
@@ -168,8 +168,20 @@ SELECT pg_stat_statements_reset();
   return `int8`; expressions with a SQL scalar type, such as `CAST(x AS TEXT)`
   or a comparison, return native `text`/`bool`. Complete results are
   preflighted before sending the first `DataRow`.
-- **Bounds:** 128 connections (`-1` disables); 10 s startup / 30 s write / 5 min
-  idle timeouts; 100,000 rows & 64 MiB result / 64 MiB intermediates; 16 MiB
+- **Idle sessions:** as in PostgreSQL, a session waiting for its next
+  statement is never closed unless it sets `idle_session_timeout` (outside a
+  transaction block, FATAL `57P05`) or `idle_in_transaction_session_timeout`
+  (inside one, FATAL `25P03`); both default to `0`, take
+  `statement_timeout`'s syntax, and the FATAL is sent before the connection
+  closes. `Options.IdleSessionTimeout` sets the value a session starts with and
+  `RESET` restores; the cluster endpoint leaves it at `0`. A dead peer on an
+  idle session is found by TCP keepalive, which pgwire enables on every TCP
+  connection (15 s idle, 15 s interval, 9 probes: at most 150 s).
+- **Bounds:** 128 connections (`-1` disables); 10 s startup / 30 s write
+  timeouts; once the first byte of a message arrives the rest must arrive
+  within 5 min (`Options.MessageReadTimeout`), which also bounds each wait for
+  the next `CopyData` in `COPY FROM STDIN`, and expiry is FATAL `08P01`;
+  100,000 rows & 64 MiB result / 64 MiB intermediates; 16 MiB
   message/DataRow/RowDescription; 1,024 statements/portals/columns; 32,767 Bind
   params. Configure `Options.MaxStatementStats` (`-1` disables) for
   `pg_stat_statements`.

@@ -1,6 +1,6 @@
 // Package manifestgen derives opaque build-compatibility identities from the
-// sole canonical wire/disk manifest. It is cold generator and verification
-// machinery, never part of a serving codec.
+// sole canonical wire/disk manifest. It runs once during buildgate package
+// initialization and in verification tests, never in a serving codec.
 package manifestgen
 
 import (

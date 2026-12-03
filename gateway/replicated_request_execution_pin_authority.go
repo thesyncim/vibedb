@@ -190,13 +190,18 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 		return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{},
 			errors.Join(err, pinErr, ErrDurableRequestConflict)
 	}
+	// prior is the pin read the sessionless check already made, if any; the
+	// first transition reuses it instead of reading the pin again.
+	var prior *ReplicatedExecutionPinReadResult
 	if !renewOnly {
 		// A request this gateway acquired through its ledger Create has no
 		// pin session: its live lease is used as read, with no session to
 		// open, and any later transition opens one.
-		if acquire, lease, held := authority.heldWithoutSession(ctx, execution, route, binding, pin); held {
+		acquire, lease, held, read := authority.heldWithoutSession(ctx, execution, route, binding, pin)
+		if held {
 			return route, acquire, lease, nil
 		}
+		prior = read
 	}
 	session, principal, releaseSession, openErr := authority.sessions.OpenExecutionPinSession(ctx, execution, route)
 	if releaseSession != nil {
@@ -241,12 +246,22 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, retryErr
 			}
 		}
-		read, readErr := authority.executor.ReadExecutionPin(authorizedCtx, route, ReplicatedExecutionPinRead{
-			Pin: pin, MinimumApplied: 1,
-		})
-		if readErr != nil {
-			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, readErr
+		var read ReplicatedExecutionPinReadResult
+		if attempt == 0 && prior != nil && !session.pending {
+			// A fresh session holds no pending command, so the leader read the
+			// sessionless check made moments ago is as good as a new one: the
+			// transition built from it is a compare-and-set apply checks.
+			read = *prior
+		} else {
+			var readErr error
+			read, readErr = authority.executor.ReadExecutionPin(authorizedCtx, route, ReplicatedExecutionPinRead{
+				Pin: pin, MinimumApplied: 1,
+			})
+			if readErr != nil {
+				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, readErr
+			}
 		}
+		prior = nil
 		now := authority.now()
 		// The first Acquire asks for the initial term; a renewal or a takeover
 		// asks for the full term.
@@ -350,32 +365,33 @@ type durableRequestPinSessionlessFactory interface {
 // heldWithoutSession returns this controller's live, not yet due lease when
 // the gateway has no pin session for the request, so there is no pending pin
 // command whose later apply could change the lease. Every other case opens
-// the session and decides there.
+// the session and decides there; a found pin read is returned for that
+// decision to reuse.
 func (authority *NativeDurableRequestExecutionPinAuthority) heldWithoutSession(
 	ctx context.Context,
 	execution DurableRequestTypedExecutionContext,
 	route ReplicatedRoute,
 	binding executionpin.Binding,
 	pin executionpin.PinID,
-) (executionpin.AcquireCertificate, executionpin.LeaseCertificate, bool) {
+) (executionpin.AcquireCertificate, executionpin.LeaseCertificate, bool, *ReplicatedExecutionPinReadResult) {
 	factory, ok := authority.sessions.(durableRequestPinSessionlessFactory)
 	if !ok {
-		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false, nil
 	}
 	principal := factory.ExecutionPinPrincipal()
 	present, err := factory.ExecutionPinSessionPresent(execution)
 	if err != nil || present || !principal.Valid() {
-		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false, nil
 	}
 	authorizedCtx, err := serviceauthz.WithAuthority(ctx, principal)
 	if err != nil {
-		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false, nil
 	}
 	read, err := authority.executor.ReadExecutionPin(authorizedCtx, route, ReplicatedExecutionPinRead{
 		Pin: pin, MinimumApplied: 1,
 	})
 	if err != nil || !read.Found || read.Record.Binding != binding {
-		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false, nil
 	}
 	acquire, acquireOK := read.Record.AcquireCertificate()
 	lease, leaseOK := read.Record.LeaseCertificate()
@@ -386,9 +402,9 @@ func (authority *NativeDurableRequestExecutionPinAuthority) heldWithoutSession(
 	if !acquireOK || !leaseOK ||
 		executionpin.ValidateSideEffectFence(lease, read.Record, read.Applied, read.CommitClock) != nil ||
 		!durableRequestPinControllerMatches(lease, principal) || durableRequestPinNeedsRenewal(lease, renewClock) {
-		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false, &read
 	}
-	return acquire, lease, true
+	return acquire, lease, true, nil
 }
 
 // ledgerAcquireCommand is the exact pin Acquire a fused Create-and-Acquire

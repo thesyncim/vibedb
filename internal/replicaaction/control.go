@@ -223,6 +223,10 @@ func (service *Service) Execute(ctx context.Context, request Request) (Record, e
 			}
 		}
 	case SourceRetirement:
+		// The journaled fence is the authority: a tombstone can answer a retry
+		// naming an older runtime incarnation, which must never reach the owner.
+		// Discovery locators stay the caller's refreshed routing hints.
+		request.Fence = record.Request.Fence
 		retirement := raftservice.ReplicaRetirementRequest{
 			Operation: request.Operation, Step: request.Step, Fence: request.Fence,
 			SourceMember: request.SourceMember, TargetMember: request.TargetMember,
@@ -290,16 +294,23 @@ func (service *Service) loadOrCreate(ctx context.Context, request Request) (Reco
 			// incarnation while its operation journal survives the process
 			// restart. Rebind only source-retirement records for the same
 			// persistent store and immutable operation identity; the owner still
-			// validates the fresh fence before any close. Older, foreign, or
-			// otherwise changed requests remain conflicts.
-			if record.Request.Kind != SourceRetirement ||
-				!restartRetirementRequest(record.Request, request) {
-				return Record{}, ErrConflict
-			}
-			if record.State == Complete {
+			// validates the fresh fence before any close.
+			if record.Request.Kind == SourceRetirement && restartRetirementRequest(record.Request, request) {
+				if record.State == Complete {
+					return record, nil
+				}
+				record.Request = cloneRequest(request)
 				return record, nil
 			}
-			record.Request = cloneRequest(request)
+			// A durable tombstone already names this storage identity. A retry
+			// carrying an older runtime incarnation (the catalog endpoint's,
+			// after the controller lost the refreshed attempt's reply) is the
+			// same retirement: settle it with the journaled fence, never the
+			// caller's. Without a tombstone, older, foreign, or otherwise changed
+			// requests remain conflicts.
+			if !RetirementTombstoneAnswers(record, request) {
+				return Record{}, ErrConflict
+			}
 		}
 		return record, nil
 	}
@@ -630,8 +641,22 @@ func replicaActionJournalKey(operation [32]byte, kind Kind) [32]byte {
 	return sha256.Sum256(input[:])
 }
 
-// SameRequestAuthority excludes retirement discovery addresses from identity.
-// Addresses are independently authenticated routing hints, refreshed on retry.
-func SameRequestAuthority(a, b Request) bool {
-	return validRequest(a) && validRequest(b) && equalRequest(a, b)
+// RetirementTombstoneAnswers reports whether a durably authorized or completed
+// source retirement is the authority for request. Retirement discovery
+// addresses are refreshed routing hints, and the source runtime incarnation is
+// not storage identity: a controller retries with the catalog endpoint's
+// incarnation, which can trail the refreshed incarnation the tombstone holds,
+// and an unhosted source can no longer be observed to refresh it. The request
+// may name the stored incarnation or an older one; every other field,
+// including the store, command fence, term, and operation step, must match
+// exactly.
+func RetirementTombstoneAnswers(record Record, request Request) bool {
+	if !validRecord(record) || !validRequest(request) || record.Request.Kind != SourceRetirement ||
+		(record.State != RetirementAuthorized && record.State != Complete) ||
+		request.Fence.NodeIncarnation > record.Request.Fence.NodeIncarnation {
+		return false
+	}
+	stored := record.Request
+	stored.Fence.NodeIncarnation, request.Fence.NodeIncarnation = 0, 0
+	return equalRequest(stored, request)
 }

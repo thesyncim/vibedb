@@ -57,7 +57,7 @@ const (
 	DefaultMaxConnections       = 128
 	DefaultReadTimeout          = 10 * time.Second
 	DefaultWriteTimeout         = 30 * time.Second
-	DefaultIdleTimeout          = 5 * time.Minute
+	DefaultMessageReadTimeout   = 5 * time.Minute
 	DefaultMaxResultRows        = query.DefaultResultRows
 	DefaultMaxResultBytes       = query.DefaultResultBytes
 	DefaultMaxIntermediateBytes = query.DefaultIntermediateBytes
@@ -125,13 +125,22 @@ type Options struct {
 	// indefinitely.
 	WriteTimeout time.Duration
 
-	// IdleTimeout bounds reading one message in the main loop, which is the
-	// wait between statements plus the transfer of the message itself: it is
-	// applied before the header is read and covers the body too. A client
-	// sending a multi-megabyte statement over a slow link therefore needs an
-	// IdleTimeout longer than that transfer. Zero selects DefaultIdleTimeout; a
-	// negative value explicitly disables it.
-	IdleTimeout time.Duration
+	// IdleSessionTimeout is the server default of the idle_session_timeout
+	// session parameter: how long a session outside a transaction block may
+	// wait for its next message before it is terminated with FATAL 57P05.
+	// Zero, the default, never closes an idle session, as in PostgreSQL; a
+	// dead peer on an idle session is found by TCP keepalive instead. A
+	// session can change its own value with SET.
+	IdleSessionTimeout time.Duration
+
+	// MessageReadTimeout bounds the transfer of one frontend message once its
+	// first byte has arrived, and the wait for the next message inside a COPY
+	// FROM STDIN stream. It is what cuts off a client that sends half a
+	// message and stops; it never applies to the wait between statements. It
+	// must cover the slowest legitimate transfer of a maximum-size (16 MiB)
+	// message such as a large Bind or CopyData. Zero selects
+	// DefaultMessageReadTimeout.
+	MessageReadTimeout time.Duration
 
 	// MaxResultRows and MaxResultBytes bound one materialized SELECT result
 	// before pgwire begins encoding it. Zero selects the finite defaults above;
@@ -277,10 +286,14 @@ func NewServerWithBackend(backend Backend, opts Options) (*Server, error) {
 	} else if opts.WriteTimeout < 0 {
 		opts.WriteTimeout = 0
 	}
-	if opts.IdleTimeout == 0 {
-		opts.IdleTimeout = DefaultIdleTimeout
-	} else if opts.IdleTimeout < 0 {
-		opts.IdleTimeout = 0
+	if opts.IdleSessionTimeout < 0 {
+		return nil, errors.New("pgwire: IdleSessionTimeout must be >= 0")
+	}
+	if opts.MessageReadTimeout < 0 {
+		return nil, errors.New("pgwire: MessageReadTimeout must be >= 0")
+	}
+	if opts.MessageReadTimeout == 0 {
+		opts.MessageReadTimeout = DefaultMessageReadTimeout
 	}
 	if opts.MaxResultRows == 0 {
 		opts.MaxResultRows = DefaultMaxResultRows
@@ -479,8 +492,30 @@ func (s *Server) serveConn(conn net.Conn) error {
 	defer s.wg.Done()
 	defer s.releaseConnection(conn)
 	defer conn.Close()
+	enableKeepAlive(conn)
 	sess := newSession(s, conn)
 	return sess.serve()
+}
+
+// TCP keepalive is what detects a dead peer on a session that waits
+// indefinitely for its next statement. With these values a peer that vanished
+// without a FIN or RST is found after at most KeepAliveIdle + KeepAliveCount *
+// KeepAliveInterval = 150 s. Setting it per connection makes the guarantee
+// independent of how the caller built its listener.
+const (
+	KeepAliveIdle     = 15 * time.Second
+	KeepAliveInterval = 15 * time.Second
+	KeepAliveCount    = 9
+)
+
+func enableKeepAlive(conn net.Conn) {
+	if tcp, ok := conn.(interface {
+		SetKeepAliveConfig(net.KeepAliveConfig) error
+	}); ok {
+		_ = tcp.SetKeepAliveConfig(net.KeepAliveConfig{
+			Enable: true, Idle: KeepAliveIdle, Interval: KeepAliveInterval, Count: KeepAliveCount,
+		})
+	}
 }
 
 // Close stops accepting, cancels every registered execution, closes every open

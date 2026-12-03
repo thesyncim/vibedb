@@ -22,9 +22,9 @@ func TestThreeRealHostsStaleEchoCannotCompleteNewOffer(t *testing.T) {
 		staleMarker raftmember.QuiescenceMarker
 	)
 	h.drop = func(from, to int, outbound raftmember.OutboundMessage) bool {
-		if from == 2 && to == 0 && outbound.Quiescence != nil && staleEcho == nil {
+		if from == 2 && to == 0 && outbound.Quiescence.Present() && staleEcho == nil {
 			staleEcho = proto.Clone(outbound.Message).(*pb.Message)
-			staleMarker = *outbound.Quiescence
+			staleMarker = outbound.Quiescence
 		}
 		return false
 	}

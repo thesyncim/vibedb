@@ -56,10 +56,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          go generate ./internal/buildgate ./internal/featurestate
+          go generate ./internal/featurestate
           (cd bench/competitive && go generate .)
           git diff --exit-code -- \
-            internal/buildgate/manifest_generated.go \
             docs/distributed-feature-state.md \
             bench/competitive/COVERAGE.md
       - name: Require complete competitive evidence matrix
