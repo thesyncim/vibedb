@@ -178,11 +178,12 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   recorded controller is that node; any other is refused as an index
   conflict and moves neither the lease nor its holder. The shard service
   admits a pin command only when its authority node and generation equal
-  the request's authority, which its authorization policy must allow the
-  execution-pin capability; the connection's peer is authenticated and may
-  name another authority only as an allowed delegate. The session rows bind
-  no principal of their own, so this check is what ties a holder session to
-  its controller. An execution session holds at most one pin: a session that
+  the request's authority, and that authority must hold the execution-pin
+  capability under the service's authorization policy; the request's
+  authenticated peer is either that authority itself or holds the delegate
+  capability. The session rows bind no principal of their own, so this
+  check, against a node the shard service authorized for the request, is
+  what ties a holder session to its controller. An execution session holds at most one pin: a session that
   already holds one is refused as an index conflict when it commands any pin
   that does not name it as holder, so it never becomes the holder of a
   second. The entry that installs a lease through another session (a
