@@ -1,6 +1,8 @@
 package replicatedstate
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -89,6 +91,16 @@ type machineModelState struct {
 	// binding and replicaSetVersion are the serving fence commands carry.
 	binding           Binding
 	replicaSetVersion uint64
+	// sessions counts the live sessions; orphans are the execution sessions
+	// opened and never used, which lapse on the replicated clock.
+	sessions uint64
+	orphans  []machineModelOrphan
+}
+
+// machineModelOrphan is an execution session that holds no pin.
+type machineModelOrphan struct {
+	digest   [sha256.Size]byte
+	deadline int64
 }
 
 func newMachineModelState() machineModelState {
@@ -109,6 +121,7 @@ func (s machineModelState) clone() machineModelState {
 	out.pins = maps.Clone(s.pins)
 	out.intents = maps.Clone(s.intents)
 	out.binding, out.replicaSetVersion = s.binding, s.replicaSetVersion
+	out.sessions, out.orphans = s.sessions, slices.Clone(s.orphans)
 	return out
 }
 
@@ -272,6 +285,12 @@ type machineModelDriver struct {
 	next     uint64
 	sessions []*machineModelSession
 	pinOwner *machineModelSession
+	// pinHolds says the pin owner's session holds a pin, so it no longer
+	// lapses; jumps are the entries from which the clock jumps forward by
+	// one execution-session lapse.
+	pinHolds bool
+	jumps    []uint64
+	orphanID byte
 	pins     []*machineModelPin
 	expects  map[uint64]machineModelExpect
 	held     []machineModelHeld
@@ -349,7 +368,19 @@ func (d *machineModelDriver) meta(index uint64) raftmodel.ApplyMeta {
 	if index <= 2 {
 		return normalMeta(index)
 	}
-	return wallStampedMeta(index, machineModelBaseWall+int64(index)*machineModelTick)
+	return wallStampedMeta(index, d.wall(index))
+}
+
+// wall is the leader stamp of entry index: one tick per entry plus every
+// clock jump taken at or before it.
+func (d *machineModelDriver) wall(index uint64) int64 {
+	wall := machineModelBaseWall + int64(index)*machineModelTick
+	for _, jump := range d.jumps {
+		if jump <= index {
+			wall += ExecutionSessionLapse
+		}
+	}
+	return wall
 }
 
 // newMachineModelDriver runs odd seeds on two JSON relations and even seeds
@@ -376,6 +407,7 @@ func newMachineModelDriver(t *testing.T, seed int64) *machineModelDriver {
 	initial := commandValue(fixture.binding, 1)
 	driver.entries[2] = encodeCommand(t, sessionOpenFor(initial))
 	driver.history[1] = driver.model.clone()
+	driver.model.sessions = 1
 	driver.history[2] = driver.model.clone()
 	// A second voter, so ownership transitions have a source and a target.
 	driver.appendConf(&pb.ConfState{Voters: []uint64{1, 2}})
@@ -384,7 +416,9 @@ func newMachineModelDriver(t *testing.T, seed int64) *machineModelDriver {
 	// One more data session and the execution-pin controller session.
 	driver.openSession(commandValue(fixture.binding, 1), 101)
 	pinClient := id128(0xd0)
-	driver.pinOwner = driver.openSession(executionPinSessionPrototype(fixture.binding, pinClient), 0)
+	pinPrototype := executionPinSessionPrototype(fixture.binding, pinClient)
+	pinPrototype.AuthorityClass = replication.CommandAuthorityExecutionSession
+	driver.pinOwner = driver.openSession(pinPrototype, 0)
 	driver.applyPending(false)
 	return driver
 }
@@ -644,11 +678,38 @@ func (d *machineModelDriver) openSession(prototype replication.Command, client b
 		prototype.ClientID = id128(client)
 	}
 	prototype = d.fence(prototype)
+	// Every Open first reclaims up to two lapsed execution sessions, in
+	// (deadline, digest) order, at its own entry's clock.
+	wall := d.wall(d.next)
+	digest := SessionKey(prototype.AuthorityClass, prototype.Tenant, prototype.ClientID)
+	slices.SortFunc(d.model.orphans, func(left, right machineModelOrphan) int {
+		if left.deadline != right.deadline {
+			return cmp.Compare(left.deadline, right.deadline)
+		}
+		return bytes.Compare(left.digest[:], right.digest[:])
+	})
+	reaped := 0
+	d.model.orphans = slices.DeleteFunc(d.model.orphans, func(orphan machineModelOrphan) bool {
+		if reaped == maxLapsedReclaimsPerOpen || orphan.deadline > wall || orphan.digest == digest {
+			return false
+		}
+		reaped++
+		return true
+	})
+	d.model.sessions = d.model.sessions - uint64(reaped) + 1
+	if prototype.AuthorityClass == replication.CommandAuthorityExecutionSession && client != 0 {
+		d.model.orphans = append(d.model.orphans, machineModelOrphan{
+			digest: digest, deadline: wall + ExecutionSessionLapse,
+		})
+	}
 	index := d.append(encodeCommand(d.t, sessionOpenFor(prototype)), machineModelExpect{})
 	prototype.ClientEpoch = index
 	session := &machineModelSession{prototype: prototype, next: 2}
-	if prototype.AuthorityClass != replication.CommandAuthorityExecutionPin {
+	if prototype.AuthorityClass != replication.CommandAuthorityExecutionSession {
 		d.sessions = append(d.sessions, session)
+	}
+	if reaped != 0 {
+		d.counters["session-lapse-reclaim"] += reaped
 	}
 	d.counters["session-open"]++
 	return session
@@ -907,6 +968,7 @@ func (d *machineModelDriver) generatePin() {
 		NextLeaseExpiry: uint64(d.fixture.machine.CommitClock().WallTime) + machineModelPinTerm,
 	}
 	command := d.pinCommand(acquire)
+	d.pinHolds = true
 	d.pins = append(d.pins, &machineModelPin{binding: binding, id: id, acquire: command})
 	d.model.pins[id] = machineModelPinActive
 	d.append(command, machineModelExpect{command: command, applied: true, label: "pin acquire"})
@@ -1241,6 +1303,25 @@ func (d *machineModelDriver) learnPins() {
 	}
 }
 
+// abandonExecutionSession opens an execution session that never proposes,
+// as a gateway lost right after opening one, and sometimes first moves the
+// clock one lapse forward so the Open reclaims the lapsed ones.
+func (d *machineModelDriver) abandonExecutionSession() {
+	if d.orphanID == 64 {
+		return
+	}
+	if d.pinHolds && len(d.model.orphans) != 0 && d.random.Intn(2) == 0 {
+		d.jumps = append(d.jumps, d.next)
+		d.counters["clock-jump"]++
+	}
+	prototype := executionPinSessionPrototype(d.fixture.binding, id128(0))
+	prototype.AuthorityClass = replication.CommandAuthorityExecutionSession
+	d.orphanID++
+	d.openSession(prototype, 0x40+d.orphanID)
+	d.note("abandoned execution session open at %d", d.next-1)
+	d.applyPending(false)
+}
+
 func (d *machineModelDriver) runStep() {
 	switch roll := d.random.Intn(100); {
 	case roll < 40:
@@ -1273,6 +1354,8 @@ func (d *machineModelDriver) runStep() {
 		d.openSession(commandValue(d.fixture.binding, 1), byte(102+len(d.sessions)))
 		d.note("session open at %d", d.next-1)
 		d.applyPending(false)
+	case roll == 58 || roll == 59:
+		d.abandonExecutionSession()
 	case roll < 64:
 		d.generatePin()
 		d.note("pin command at %d", d.next-1)
@@ -1457,6 +1540,11 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 	var check machineModelCheck
 	machine := fixture.machine
 	d.checkClosure(&check, machine, applied)
+	// Lane: live sessions, after every lapse reclaim.
+	if machine.state.SessionCount != want.sessions {
+		check.fail("sessions", "machine %d live sessions; model %d (%d lapsing)",
+			machine.state.SessionCount, want.sessions, len(want.orphans))
+	}
 	// Lane: the serving fence.
 	if machine.state.Binding != want.binding || machine.Published().ReplicaSetVersion != want.replicaSetVersion {
 		check.fail("serving fence", "binding ownership %d routing %d route %d, replica set %d; model %d %d %d, %d",

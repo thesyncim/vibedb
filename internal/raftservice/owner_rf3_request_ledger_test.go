@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -132,13 +132,22 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	// its first commit decision: the decision wave is staged in the ledger and
 	// never reaches the coordinator group.
 	dropBeforeDecision bool
-	hidden             bool
-	hiddenMember       int
-	disconnected       bool
-	trace              []multiGroupRequestLedgerRF3Trace
-	nativeTrace        [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
-	nativeNext         int
-	nativeCount        int
+	// renewBeforeLoss, when set with dropBeforeDecision, holds the lost
+	// decision until this gateway's pin renewer has renewed the request's
+	// lease through its pin session; renewed is closed on the first answered
+	// Renew. The lost gateway then leaves an active pin session behind.
+	renewBeforeLoss bool
+	renewed         chan struct{}
+	// onLost, when set, is called the moment this gateway is lost, as its
+	// client giving up on the call.
+	onLost       func()
+	hidden       bool
+	hiddenMember int
+	disconnected bool
+	trace        []multiGroupRequestLedgerRF3Trace
+	nativeTrace  [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
+	nativeNext   int
+	nativeCount  int
 	// roundTrips counts, by operation, the round trips this caller made that
 	// a member answered for itself: a NotLeader redirect, an outcome-unknown
 	// reply or a transport failure is not counted.
@@ -193,6 +202,13 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) countPinOperation(
 	client.mu.Lock()
 	client.pinOperations[int(nested.Operation)%len(client.pinOperations)]++
 	client.pinCommands = append(client.pinCommands, nested)
+	if nested.Operation == executionpin.OperationRenew && client.renewed != nil {
+		select {
+		case <-client.renewed:
+		default:
+			close(client.renewed)
+		}
+	}
 	client.mu.Unlock()
 }
 
@@ -251,6 +267,46 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) armLostAfterDecision() {
 	client.dropAfterDecision = true
 }
 
+// armLostAfterRenewal loses this gateway for good at its first commit
+// decision, once its pin renewer has renewed the request's lease through a
+// pin session.
+func (client *multiGroupRequestLedgerRF3RoundTripper) armLostAfterRenewal() {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.renewBeforeLoss = true
+	client.renewed = make(chan struct{})
+}
+
+// holdDecisionForRenewal blocks the commit decision an armed renewal loss
+// targets until the renewal is answered, then loses this gateway.
+func (client *multiGroupRequestLedgerRF3RoundTripper) holdDecisionForRenewal(ctx context.Context, command []byte) bool {
+	outer, err := replication.OpenCommand(command)
+	if err != nil || outer.Kind() != replication.CommandTransaction {
+		return false
+	}
+	control, err := distributedtxn.OpenReplicatedCommand(outer.TransactionBytes())
+	if err != nil || control.Operation != distributedtxn.ReplicatedCommitCoordinator {
+		return false
+	}
+	client.mu.Lock()
+	armed, renewed := client.renewBeforeLoss, client.renewed
+	client.mu.Unlock()
+	if !armed {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+	case <-renewed:
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.renewBeforeLoss, client.disconnected = false, true
+	if client.onLost != nil {
+		client.onLost()
+	}
+	return true
+}
+
 func (client *multiGroupRequestLedgerRF3RoundTripper) armLostBeforeDecision() {
 	client.mu.Lock()
 	defer client.mu.Unlock()
@@ -279,6 +335,9 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) takeLostDecision(command [
 		return false
 	}
 	*armed, client.disconnected = false, true
+	if client.onLost != nil {
+		client.onLost()
+	}
 	return true
 }
 
@@ -358,6 +417,9 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 	}
 
 	if request.Operation == shardservice.ReplicatedPropose && client.takeLostDecision(request.Command, true) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if request.Operation == shardservice.ReplicatedPropose && client.holdDecisionForRenewal(ctx, request.Command) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	var trace multiGroupRequestLedgerRF3Trace
@@ -520,9 +582,14 @@ func newMultiGroupRF3DurableLedger(
 
 type multiGroupRF3DurableGateway struct {
 	sql      *gateway.DurableSQLRequestExecutor
+	requests *gateway.DurableRequestService
+	native   *gateway.ReplicatedExecutor
 	ledger   *gateway.DurableRequestLedgerRF3
 	topology *gateway.DurableRequestLedgerTopologyHolder
 	client   *multiGroupRequestLedgerRF3RoundTripper
+	// pinSessions is the directory of the gateway's execution-pin session
+	// journals.
+	pinSessions string
 }
 
 func multiGroupRF3DurableCallerContext(t testing.TB, parent context.Context,
@@ -619,8 +686,9 @@ func newMultiGroupRF3DurableGatewayWithAttempts(
 	if err != nil {
 		t.Fatal(err)
 	}
+	pinSessions := t.TempDir()
 	sessions, err := gateway.NewJournaledDurableRequestExecutionPinSessionFactory(
-		native, t.TempDir(), principal,
+		native, pinSessions, principal,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -678,7 +746,8 @@ func newMultiGroupRF3DurableGatewayWithAttempts(
 		t.Fatal(err)
 	}
 	return multiGroupRF3DurableGateway{
-		sql: sql, ledger: ledger, topology: topology, client: client,
+		sql: sql, requests: requests, native: native, ledger: ledger, topology: topology, client: client,
+		pinSessions: pinSessions,
 	}
 }
 

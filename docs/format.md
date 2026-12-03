@@ -138,7 +138,15 @@ builds fail closed.
   (scope, principal, request ID, tenant digest, big-endian issuer epoch and
   sequence, issuer lane) followed by the request digest, catalog generation,
   manifest and authority digests, target count, contract digest, and
-  ledger-home group. The pin command is 493 bytes and the pin record 649.
+  ledger-home group. The pin command is 493 bytes and the pin record 681;
+  an active record names its lease's holder session, the 32-byte session
+  digest and little-endian epoch of the execution session whose command
+  installed the lease (both zero for a ledger-borne Acquire and on every
+  terminal record). An execution session that holds no pin has a lapse row:
+  key `0x00 0x02`, big-endian lapse deadline (commit-clock nanoseconds),
+  32-byte session digest; value its little-endian epoch. Lapse rows are not
+  counted by the state document; reopen and snapshot install match each to
+  its session header.
   The request ledger's open-request index (prefix `0x46`) holds one row per
   head that is not yet Terminal (Planning, Expired or Sealed; a head passes
   through Prepared only inside the one PrepareReleaseComplete entry): a
@@ -178,11 +186,11 @@ builds fail closed.
   authority digest is SHA-256 over `vibedb/execution-pin/ledger-acquire\x00`
   and the pin command, and its last command digest is the SHA-256 of the pin
   command. That pin record therefore differs from the one Create followed by
-  a pin-session Acquire would leave in exactly six fields, by design: its
+  a pin-session Acquire would leave in exactly eight fields, by design: its
   acquire, lease and last applied indexes are the one entry's index (the
-  sequence has two entries), and its acquire authority, current authority and
+  sequence has two entries), its acquire authority, current authority and
   last command digests are taken over the pin command (there is no session
-  envelope to take them over). Its ledger records equal the sequence's. An
+  envelope to take them over), and it names no holder session. Its ledger records equal the sequence's. An
   Acquire it refuses writes nothing; over a head that already matches the
   Create, it answers as Create's exact duplicate and writes nothing. PrepareReleaseComplete
   (ledger operation 30, head revision CAS to revision plus three) carries a

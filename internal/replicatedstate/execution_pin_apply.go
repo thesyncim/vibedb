@@ -102,6 +102,10 @@ func (m *Machine) planExecutionPinCommand(
 	if !transition.Mutated {
 		return plan, nil
 	}
+	plan, err = planExecutionPinHolder(systemSnapshot, plan, command, current, found, &transition.Record)
+	if err != nil {
+		return commandPlan{}, err
+	}
 	encoded, err := executionpin.AppendRecord(nil, transition.Record)
 	if err != nil {
 		return commandPlan{}, errors.Join(err, ErrExecutionPinStateCorrupt)

@@ -28,6 +28,19 @@ type requestLedgerCommandPlan struct {
 	delta      requestLedgerStateDelta
 	completion RequestLedgerCompletionResult
 	pinDelta   executionPinStateDelta
+	// sessions and sessionFence account the execution session a released
+	// pin's holder used, which the release reclaims in the same entry.
+	sessions     sessionReclaimCounts
+	sessionFence sessionFenceDelta
+}
+
+// applyRequestLedgerSessionReclaim applies a ledger entry's session reclaim to
+// next.
+func applyRequestLedgerSessionReclaim(next *State, plan requestLedgerCommandPlan) error {
+	if err := applySessionReclaimCounts(next, plan.sessions); err != nil {
+		return err
+	}
+	return applySessionFenceDelta(next, plan.sessionFence)
 }
 
 type requestLedgerRows struct {
@@ -210,7 +223,7 @@ func (m *Machine) planRequestLedgerCommand(
 	case requestledger.OperationPrepareTerminal:
 		return planRequestLedgerPrepareTerminal(plan, command, rows)
 	case requestledger.OperationReleaseSchemaPin:
-		return planRequestLedgerReleaseSchemaPin(plan, outer, command, rows, snapshot, applied)
+		return planRequestLedgerReleaseSchemaPin(plan, outer, command, rows, state, snapshot, applied)
 	case requestledger.OperationBeginRoutePinAcquire,
 		requestledger.OperationRecordRoutePinAcquired,
 		requestledger.OperationBeginRoutePinRelease,
@@ -228,7 +241,7 @@ func (m *Machine) planRequestLedgerCommand(
 		requestledger.OperationReleaseRoutePinCleanupPayload:
 		return planRequestLedgerFused(plan, command, rows, snapshot)
 	case requestledger.OperationPrepareReleaseComplete:
-		return planRequestLedgerPrepareReleaseComplete(plan, outer, command, rows, snapshot, applied)
+		return planRequestLedgerPrepareReleaseComplete(plan, outer, command, rows, state, snapshot, applied)
 	default:
 		// The inner decoder has already accepted the canonical operation. A
 		// newer-but-not-yet-integrated lifecycle operation must fail closed as
@@ -1300,6 +1313,7 @@ func planRequestLedgerReleaseSchemaPin(
 	outer replication.CommandView,
 	command requestledger.CommandView,
 	rows requestLedgerRows,
+	state State,
 	snapshot pointSnapshot,
 	applied uint64,
 ) (requestLedgerCommandPlan, error) {
@@ -1375,6 +1389,14 @@ func planRequestLedgerReleaseSchemaPin(
 	key := requestledger.AppendSchemaPinReleaseKey(nil, command.Home, command.KeyDigest)
 	pinKey, activeKey := executionPinRecordStorageKey(pin.PinID), executionPinActiveStorageKey(pin)
 	plan.rows = append(plan.rows, newTransactionPut(key, encodedRelease), newTransactionPut(pinKey[:], encodedPin), newTransactionDelete(activeKey[:]))
+	// The released pin no longer needs the session its lease was installed
+	// through; reclaim it in this entry.
+	plan.rows, err = appendReleasedPinHolderReclaim(
+		state, snapshot, pin.HolderSession, pin.HolderEpoch, plan.rows, &plan.sessions, &plan.sessionFence,
+	)
+	if err != nil {
+		return plan, err
+	}
 	plan.pinDelta.active = -1
 	plan.pinDelta.resident = -int64(executionPinActiveStorageKeyBytes + executionPinActiveValueBytes)
 	plan.delta.rows++

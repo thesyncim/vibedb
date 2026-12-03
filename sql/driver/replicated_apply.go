@@ -1679,6 +1679,20 @@ func (a *ReplicatedApply) Applied() uint64 {
 	return a.machine.Applied()
 }
 
+// SessionCapacityState returns the replicated session counters of the
+// published state; see replicatedstate.Machine.SessionCapacityState.
+func (a *ReplicatedApply) SessionCapacityState() (replicatedstate.SessionCapacityState, error) {
+	if a == nil || a.database == nil {
+		return replicatedstate.SessionCapacityState{}, replicatedstate.ErrApplyPoisoned
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return replicatedstate.SessionCapacityState{}, err
+	}
+	return a.machine.SessionCapacityState()
+}
+
 // BeginRangeSplitCapture installs or recovers the exact source transition log
 // in the capture target reserved at first apply activation. The database
 // lock orders this cold control operation before subsequent committed apply.

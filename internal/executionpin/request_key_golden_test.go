@@ -12,7 +12,7 @@ import (
 // embeds it grows by exactly the key-minus-digest delta.
 func TestBindingCarriesRequestKeyGoldenAndGeometry(t *testing.T) {
 	if RequestKeyBytes != 89 || bindingBytes != 281 || CommandBytes != 493 ||
-		AcquireCertificateBytes != 425 || RecordBytes != 649 || CompletionBytes != 945 ||
+		AcquireCertificateBytes != 425 || RecordBytes != 681 || CompletionBytes != 945 ||
 		TerminalCertificateBytes != 288 || LeaseCertificateBytes != 184 {
 		t.Fatalf("geometry key=%d binding=%d command=%d acquire=%d record=%d completion=%d",
 			RequestKeyBytes, bindingBytes, CommandBytes, AcquireCertificateBytes, RecordBytes, CompletionBytes)

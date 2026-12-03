@@ -26,6 +26,7 @@ var (
 	normalEntryDigestDomain = []byte("vibedb/replicated-state/normal-entry\x00")
 	configEntryDigestDomain = []byte("vibedb/replicated-state/config-entry\x00")
 	errStopSessionPrefix    = errors.New("replicatedstate: stop session-prefix probe")
+	errPastRangePrefix      = errors.New("replicatedstate: past range prefix")
 )
 
 type commandPlan struct {
@@ -68,6 +69,14 @@ type commandPlan struct {
 	release            bool
 	exactDuplicate     bool
 	conflict           bool
+	// holdsExecutionPin marks an applied pin command whose lease names the
+	// proposing execution session as holder.
+	holdsExecutionPin bool
+	// reclaimVictims are other sessions this entry deletes whole: the
+	// previous holder of a pin, or lapsed sessions an Open reclaims.
+	reclaimVictims     [maxLapsedReclaimsPerOpen]sessionReclaimVictim
+	reclaimVictimCount int
+	reclaimCounts      sessionReclaimCounts
 }
 
 type routeGateRowMutation struct {
@@ -469,7 +478,7 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 			return raftmodel.Publication{}, m.fail(err)
 		}
 		next := m.nextState(meta, RecordNormal, digest)
-		if err := errors.Join(applyRequestLedgerStateDelta(&next, ledgerPlan.delta), applyExecutionPinStateDelta(&next, ledgerPlan.pinDelta)); err != nil {
+		if err := errors.Join(applyRequestLedgerStateDelta(&next, ledgerPlan.delta), applyExecutionPinStateDelta(&next, ledgerPlan.pinDelta), applyRequestLedgerSessionReclaim(&next, ledgerPlan)); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
 		if err := m.persistTransitionRows(
@@ -919,7 +928,7 @@ func (m *Machine) AdmitCommand(data []byte) error {
 				command.Bytes(),
 			),
 		)
-		if stateErr := errors.Join(applyRequestLedgerStateDelta(&next, ledgerPlan.delta), applyExecutionPinStateDelta(&next, ledgerPlan.pinDelta)); stateErr != nil {
+		if stateErr := errors.Join(applyRequestLedgerStateDelta(&next, ledgerPlan.delta), applyExecutionPinStateDelta(&next, ledgerPlan.pinDelta), applyRequestLedgerSessionReclaim(&next, ledgerPlan)); stateErr != nil {
 			return m.fail(stateErr)
 		}
 		return m.checkTransitionCapacityWithCaptureRows(
@@ -958,11 +967,13 @@ func (m *Machine) AdmitCommand(data []byte) error {
 			transactionPlan.rows,
 		)
 	}
+	m.admitting = true
 	plan, planErr := m.planBundleCommand(
 		command, m.state.Applied+1, m.state.CommitClock.Next(), m.state,
 		systemBase, relationSnapshots,
 		&m.commandPlanScratch,
 	)
+	m.admitting = false
 	if planErr != nil {
 		if errors.Is(planErr, ErrAdmissionBound) {
 			return planErr
@@ -1062,6 +1073,9 @@ func applyCommandPlanToState(next *State, plan commandPlan) error {
 		}
 		next.SessionCount--
 		next.SessionSlotCount -= uint64(plan.deleteSlots)
+	}
+	if err := applySessionReclaimCounts(next, plan.reclaimCounts); err != nil {
+		return err
 	}
 	return applySessionFenceDelta(next, plan.fenceDelta)
 }
@@ -1334,7 +1348,7 @@ func (m *Machine) planBundleCommandUnaccounted(
 			return plan, nil
 		}
 		plan, err = m.planSessionOpen(
-			command, applied, state, systemSnapshot, plan, session, found, scratch,
+			command, applied, clock, state, systemSnapshot, plan, session, found, scratch,
 		)
 		if err != nil || plan.resultCode != ResultSessionOpened || authorityFound {
 			return plan, err
@@ -1493,7 +1507,10 @@ func (m *Machine) planBundleCommandUnaccounted(
 			plan.resultCode = ResultSessionRetired
 		}
 	case replication.CommandSessionRenew:
-		if command.ExpectedDeadlineUnixNano != next.LeaseDeadlineUnixNano ||
+		// An execution session's deadline is the replicated lapse rule's
+		// alone; a proposer can neither extend nor clear it.
+		if command.AuthorityClass == replication.CommandAuthorityExecutionSession ||
+			command.ExpectedDeadlineUnixNano != next.LeaseDeadlineUnixNano ||
 			command.NextDeadlineUnixNano <= command.ExpectedDeadlineUnixNano {
 			plan.refusal = ErrSessionLeaseDeadline
 			return plan, nil
@@ -1509,7 +1526,8 @@ func (m *Machine) planBundleCommandUnaccounted(
 			plan.refusal = ErrSessionAck
 			return plan, nil
 		}
-		if command.ExpectedDeadlineUnixNano != next.LeaseDeadlineUnixNano {
+		if command.AuthorityClass == replication.CommandAuthorityExecutionSession ||
+			command.ExpectedDeadlineUnixNano != next.LeaseDeadlineUnixNano {
 			plan.refusal = ErrSessionLeaseDeadline
 			return plan, nil
 		}
@@ -1700,6 +1718,13 @@ func (m *Machine) planBundleCommandUnaccounted(
 	}
 	next.HighSequence = command.ClientSequence
 	next.AckThrough = command.AckThrough
+	if plan.holdsExecutionPin && next.LeaseDeadlineUnixNano != executionSessionHeldDeadline {
+		// The session now holds a pin: its lifetime is the pin's, and it no
+		// longer lapses on the clock.
+		lapse := executionSessionLapseKey(next.LeaseDeadlineUnixNano, plan.sessionDigest)
+		plan.systemRows = append(plan.systemRows, newTransactionDelete(bytes.Clone(lapse[:])))
+		next.LeaseDeadlineUnixNano = executionSessionHeldDeadline
+	}
 	if isSessionTerminalResult(plan.resultCode) {
 		next.Status = SessionRetired
 	}
@@ -1739,6 +1764,7 @@ func (m *Machine) planBundleCommandUnaccounted(
 func (m *Machine) planSessionOpen(
 	command replication.CommandView,
 	applied uint64,
+	clock hlc.Timestamp,
 	state State,
 	systemSnapshot pointSnapshot,
 	plan commandPlan,
@@ -1810,9 +1836,26 @@ func (m *Machine) planSessionOpen(
 		); err != nil {
 			return commandPlan{}, err
 		}
-		if state.SessionCount >= m.options.MaxSessions {
-			plan.refusal = ErrAdmissionBound
-			return plan, nil
+		// Every Open first reclaims execution sessions whose lapse deadline
+		// this entry's clock has reached, so the bound counts live sessions.
+		var reapErr error
+		plan, reapErr = m.planLapsedExecutionSessionReclaim(systemSnapshot, clock, plan.sessionDigest, plan)
+		if reapErr != nil {
+			return commandPlan{}, reapErr
+		}
+		if state.SessionCount-plan.reclaimCounts.sessions >= m.options.MaxSessions {
+			// Admission plans on the last applied clock, which lags the clock
+			// the entry applies at. While a lapse row exists the Open is
+			// proposed and apply decides on its own clock; a refused entry
+			// still advances that clock for the next attempt.
+			lapsing, lapseErr := systemSnapshot.hasRawPrefix(executionSessionLapsePrefix[:])
+			if lapseErr != nil {
+				return commandPlan{}, lapseErr
+			}
+			if !m.admitting || !lapsing {
+				plan.refusal = ErrAdmissionBound
+				return plan, nil
+			}
 		}
 	}
 	if !m.mutableBindingMatchesState(command, state) {
@@ -1842,6 +1885,19 @@ func (m *Machine) planSessionOpen(
 		AckThrough: 0, HighSequence: 1, Status: SessionActive,
 		LeaseDeadlineUnixNano: command.NextDeadlineUnixNano,
 		RetryWindow:           m.options.RetryWindow, PhysicalSlotCount: 1,
+	}
+	if command.AuthorityClass == replication.CommandAuthorityExecutionSession {
+		// An execution session lapses on the replicated clock until a pin
+		// names it as holder; apply, not the proposer, sets the deadline.
+		deadline, ok := executionSessionLapseDeadline(clock)
+		if !ok {
+			plan.refusal = ErrSessionLeaseDeadline
+			return plan, nil
+		}
+		next.LeaseDeadlineUnixNano = deadline
+		lapse := executionSessionLapseKey(deadline, plan.sessionDigest)
+		plan.systemRows = append(plan.systemRows,
+			newTransactionPut(bytes.Clone(lapse[:]), appendExecutionSessionLapseValue(applied)))
 	}
 	plan.newSession = true
 	plan.slotKey, _ = SessionSlotStorageKey(plan.sessionDigest, 0)
@@ -2004,6 +2060,10 @@ func (m *Machine) planSessionRelease(
 	plan.deleteSession = true
 	plan.deleteAuthority = replication.IsScopedSessionAuthority(command.AuthorityClass)
 	plan.deleteSlots = session.PhysicalSlotCount
+	if executionSessionLapses(session.AuthorityClass, session.LeaseDeadlineUnixNano) {
+		lapse := executionSessionLapseKey(session.LeaseDeadlineUnixNano, plan.sessionDigest)
+		plan.systemRows = append(plan.systemRows, newTransactionDelete(bytes.Clone(lapse[:])))
+	}
 	if replication.IsRouteSessionAuthority(command.AuthorityClass) {
 		// Route outcomes live beside the retry ring. They are no longer
 		// reachable after exact release and must not outlive its scoped binding.
@@ -2651,12 +2711,21 @@ func (s pointSnapshot) rangePrefixRaw(
 		return s.overlay.rangePrefixRaw(prefix, visit)
 	}
 	if s.live != nil {
-		return s.live.RangeRawCurrent(func(key, value []byte) error {
+		// The current range is ordered: stop at the first key past the
+		// prefix instead of walking the rest of the collection.
+		err := s.live.RangeRawCurrent(func(key, value []byte) error {
 			if bytes.HasPrefix(key, prefix) {
 				return visit(key, value)
 			}
+			if bytes.Compare(key, prefix) > 0 {
+				return errPastRangePrefix
+			}
 			return nil
 		})
+		if errors.Is(err, errPastRangePrefix) {
+			return nil
+		}
+		return err
 	}
 	if s.value == nil {
 		return ErrInconsistentSnapshot

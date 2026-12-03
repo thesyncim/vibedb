@@ -53,9 +53,17 @@ func RequiredSystemCollectionLimits(
 		len(routeGateHeadKey) + routegate.HeadBytes +
 		routeGatePinKeyBytes + routegate.StoredPinBytes +
 		routeGateResultKeyBytes + routeGateResultBytes + fenceRowBytes
-	maxDocuments := max(7, 3*int(retryWindow)+3)
+	// A pin transition or a pin release reclaims the previous holder's whole
+	// session in its own entry, and an Open reclaims at least one lapsed
+	// session; executionSessionReclaimFloor bounds those entries.
+	reclaimBatchBytes := max(
+		executionPinBatchBytes+executionSessionLapseKeyBytes,
+		sessionOpenBaseBytes(),
+	) + executionSessionReclaimBytes(retryWindow)
+	maxDocuments := max(7, 3*int(retryWindow)+3, executionSessionReclaimFloor(retryWindow))
 	maxBatchBytes := max(
 		hotBatchBytes, releaseBatchBytes, executionPinBatchBytes, routeGateBatchBytes,
+		reclaimBatchBytes,
 	)
 	if requestLedger {
 		maxKeyBytes = max(

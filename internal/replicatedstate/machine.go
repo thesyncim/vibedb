@@ -59,6 +59,10 @@ type Machine struct {
 	mutationPlan           []finalMutation
 	canonicalMutations     canonicalMutationScratch
 	commandPlanScratch     commandPlanScratch
+	// admitting is set, under mu, while AdmitCommand plans a command: an
+	// Open at capacity is then proposed when a lapse row exists, for apply
+	// to decide on the entry's own clock.
+	admitting bool
 	mutationInline         [8]finalMutation
 	bundlePlan             []finalMutation
 	bundleRelations        []plannedRelationChanges
@@ -940,6 +944,15 @@ func scanSessionSystemSnapshot(
 	var routeGateHeadPresent bool
 	var routeGateRecords []routegate.PinRecord
 	var routeGateResultCount uint64
+	// Lapse rows sort before the session headers they index; each is checked
+	// against its header once the scan has seen every header.
+	type scannedLapse struct {
+		deadline int64
+		digest   [sha256.Size]byte
+		epoch    uint64
+	}
+	var lapses []scannedLapse
+	var lapsingSessions uint64
 	var activeIdentities map[[sha256.Size]byte][sha256.Size]byte
 	var tenantArena []byte
 	var sessionEpochs []uint64
@@ -1055,6 +1068,20 @@ func scanSessionSystemSnapshot(
 			historicalFences[want] = f
 			return nil
 
+		case isExecutionSessionLapseKey(key):
+			if !statePresent || uint64(len(lapses)) >= state.SessionCount {
+				return fmt.Errorf("%w: execution-session lapse row", ErrSessionCorrupt)
+			}
+			deadline, digest, epoch, err := openExecutionSessionLapseRow(key, value)
+			if err != nil {
+				return err
+			}
+			if lapses == nil {
+				lapses = make([]scannedLapse, 0, int(min(state.SessionCount, uint64(1024))))
+			}
+			lapses = append(lapses, scannedLapse{deadline: deadline, digest: digest, epoch: epoch})
+			return nil
+
 		case len(key) == 1+sha256.Size && key[0] == 1:
 			if !statePresent {
 				return fmt.Errorf("%w: session before state", ErrSessionCorrupt)
@@ -1094,6 +1121,9 @@ func scanSessionSystemSnapshot(
 			activeIdentities[stableDigest] = view.Digest
 			sessionEpochs = append(sessionEpochs, view.ClientEpoch)
 			sessionCount++
+			if executionSessionLapses(view.AuthorityClass, view.LeaseDeadlineUnixNano) {
+				lapsingSessions++
+			}
 			return nil
 
 		case len(key) == 1+sha256.Size+2 && key[0] == 2:
@@ -1607,6 +1637,18 @@ func scanSessionSystemSnapshot(
 	if sessionCount != state.SessionCount || slotCount != state.SessionSlotCount ||
 		authorityCount != state.AuthorityBindingCount {
 		return State{}, false, 0, 0, 0, nil, fmt.Errorf("%w: session row counts", ErrStateCorrupt)
+	}
+	// Every execution session that holds no pin has exactly one lapse row,
+	// naming its own deadline and epoch; no other row exists.
+	if uint64(len(lapses)) != lapsingSessions {
+		return State{}, false, 0, 0, 0, nil, fmt.Errorf("%w: execution-session lapse rows", ErrSessionCorrupt)
+	}
+	for _, lapse := range lapses {
+		summary, ok := sessions[lapse.digest]
+		if !ok || summary.epoch != lapse.epoch || summary.leaseDeadline != lapse.deadline ||
+			!executionSessionLapses(summary.authorityClass, summary.leaseDeadline) {
+			return State{}, false, 0, 0, 0, nil, fmt.Errorf("%w: execution-session lapse row", ErrSessionCorrupt)
+		}
 	}
 	var historicalSlots uint64
 	for key, f := range historicalFences {

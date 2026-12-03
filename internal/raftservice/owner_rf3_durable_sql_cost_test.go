@@ -50,9 +50,11 @@ const (
 	// the Renew proposal and at most two pin reads, by path.
 	durableSQLPinRenewalMinRoundTrips = 1
 	durableSQLPinRenewalMaxRoundTrips = 3
-	// durableSQLPinSessionProposals is the pin session a write's first
-	// renewal opens and its terminal retires and releases.
-	durableSQLPinSessionProposals = 3
+	// durableSQLPinSessionProposals is the Open of the pin session a write's
+	// first renewal opens, and its terminal cleanup's Retire, which the shard
+	// refuses before Raft as retry-retired: the terminal entry already
+	// reclaimed the session.
+	durableSQLPinSessionProposals = 2
 )
 
 // durableSQLRenewalRoundTripsWithin reports whether total, the round trips of
