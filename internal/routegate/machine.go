@@ -83,9 +83,10 @@ type DrainRecord struct {
 }
 
 // Status is a constant-size state cut returned after every transition.
-// HeldTransactions is the owning group's count of transactions prepared as a
-// participant; Drain.State reports a stored active drain as pending while it
-// is nonzero, so a drain is active only once pins and holds are both zero.
+// HeldTransactions is the owning group's count of active transactions
+// (prepared participants and unretired coordinators); Drain.State reports a
+// stored active drain as pending while it is nonzero, so a drain is active
+// only once pins and holds are both zero.
 // ActivePins, ReleasedPins, and RetainedRecords are fixed fields of the
 // status, outcome, and head formats; no command creates a pin, so they are
 // zero.
@@ -113,12 +114,13 @@ type Outcome struct {
 //
 // The stored drain record tracks pins alone: it is pending while a pin is
 // held and active once none is, and since no command creates a pin a stored
-// drain is active from BeginExclusive on. held is the owner's count of prepared
-// participant transactions, which the owner derives from its own replicated
+// drain is active from BeginExclusive on. held is the owner's count of active
+// transactions, which the owner derives from its own replicated
 // state and keeps current with SetHeldTransactions; it is never stored here.
 // A stored active drain is reported, and behaves, as pending while held is
 // nonzero, so the entry that releases the last hold activates the drain
-// without writing a gate row.
+// without writing a gate row. A held drain can still be released by its
+// owner.
 type Machine struct {
 	revision     uint64
 	epoch        uint64
@@ -162,8 +164,8 @@ func (machine *Machine) Status() Status {
 	}
 }
 
-// SetHeldTransactions records the owner's current count of transactions
-// prepared as a participant. The owner calls it whenever that count changes
+// SetHeldTransactions records the owner's current count of active
+// transactions. The owner calls it whenever that count changes
 // and after every open, so the gate is a function of replicated state alone.
 // It writes nothing the gate stores.
 func (machine *Machine) SetHeldTransactions(held uint64) {

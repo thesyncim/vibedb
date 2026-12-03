@@ -1,6 +1,6 @@
 // Package routegate implements the compact replicated gate that orders one
-// exclusive topology drain on one shard against the transactions the shard
-// holds prepared as a participant. Commands are fixed-size, canonical byte
+// exclusive topology drain on one shard against the transactions active on the
+// shard. Commands are fixed-size, canonical byte
 // records so callers can place them directly in a Raft entry.
 package routegate
 
