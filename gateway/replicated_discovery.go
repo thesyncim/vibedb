@@ -145,6 +145,11 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 			pending--
 			answered |= 1 << result.index
 			if result.err != nil {
+				if !catalog && provesCatalogBehind(result.err) {
+					// The replica applied a newer committed route than this
+					// catalog names; no member can serve the old one.
+					return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, result.err
+				}
 				if catalog {
 					joined = errors.Join(joined, catalogProbeResultError(result.endpoint, result.response, result.err))
 				} else {

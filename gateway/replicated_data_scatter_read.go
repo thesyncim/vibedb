@@ -112,6 +112,17 @@ func (reader *ReplicatedDataReader) ReadScatterBatch(
 		result, _, err = reader.readScatterBatchPinned(ctx, request)
 		return result, err
 	}
+	for provesCatalogBehind(err) {
+		// The replica applied a route this catalog does not publish yet; the
+		// read executed nowhere. Wait for the covering publication, re-resolve.
+		if _, waitErr := awaitReplicatedRouteConvergence(ctx, reader.catalog, reader.refresh, err); waitErr != nil {
+			return ReplicatedTableScatterReadResult{}, waitErr
+		}
+		result, generation, err = reader.readScatterBatchPinned(ctx, request)
+		if err == nil {
+			return result, nil
+		}
+	}
 	if !errors.Is(err, raftservice.ErrServingFence) {
 		return result, err
 	}

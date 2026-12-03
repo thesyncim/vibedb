@@ -908,7 +908,7 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 		if !replicatedObservedCommandMatches(route, response.State.Fence.Command) {
 			executor.leaderHints.invalidate(route, endpoint, state)
 			if validReplicatedReadRefusal(response, shardservice.ReplicatedRefusalStaleFence) {
-				return ReplicatedBatchPointResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+				return ReplicatedBatchPointResult{}, replicatedStaleFenceRefusal(route, response)
 			}
 			joined = errors.Join(joined, ErrReplicatedRoute)
 			preferred = 0
@@ -1113,7 +1113,7 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 			if validReplicatedReadRefusal(
 				response, shardservice.ReplicatedRefusalStaleFence,
 			) {
-				return ReplicatedPointResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+				return ReplicatedPointResult{}, replicatedStaleFenceRefusal(route, response)
 			}
 			joined = errors.Join(joined, ErrReplicatedRoute)
 			preferred = 0
@@ -1944,9 +1944,7 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 				response, shardservice.ReplicatedRefusalStaleFence, false,
 			) {
 				if lastUnknown == nil {
-					return ReplicatedResult{}, &ReplicatedRefusalError{
-						Code: response.Refusal, Outcome: response.Outcome,
-					}
+					return ReplicatedResult{}, replicatedStaleFenceRefusal(route, response)
 				}
 				// An earlier proposal may have committed, but this authenticated
 				// refusal proves the recovery attempt itself was not admitted. Keep
@@ -2358,6 +2356,11 @@ func (executor *ReplicatedExecutor) discoverLeaderOnce(
 		visited |= uint64(1) << ordinal
 		response, observedEndpoint, err := executor.probeReplicated(ctx, route, endpoint, capability)
 		if err != nil {
+			if provesCatalogBehind(err) {
+				// The replica applied a newer committed route than this
+				// catalog names; no member can serve the old one.
+				return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, err
+			}
 			joined = errors.Join(joined, err)
 			member = 0
 			continue
