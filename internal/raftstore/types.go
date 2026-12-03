@@ -65,6 +65,13 @@ var (
 	ErrUnsupportedSnapshot    = errors.New("raftstore: Ready snapshots are not supported")
 )
 
+// ErrGroupSuperseded refuses a node-log group checkpoint built from group
+// state the store has since moved past: a retired or replaced log key, a
+// published base above it, or a ConfState that no longer contains the local
+// member. Nothing was written. The requester's view is stale; the store is not
+// damaged.
+var ErrGroupSuperseded = errors.New("raftstore: group state superseded")
+
 // Identity is the complete immutable placement identity sealed into a WAL.
 // Every field is compared on Open. Fixed-width IDs are opaque binary values;
 // Distribution and Shard are canonical caller-owned names.

@@ -168,11 +168,12 @@ func ExecuteReplicatedMoveStep(
 		if !validReplicaMoveRecord(record, operation) {
 			return Action{}, ErrReplicatedMove
 		}
-		plan, err = OpenReplicaMoveIntent(
-			record.Intent, cut.Catalog, cut.Publication, cut.SnapshotBase,
-		)
+		plan, err = OpenReplicaMoveRecord(record, cut.Catalog, cut.Publication, cut.SnapshotBase)
 		if err != nil || plan.OperationID() != operation {
-			return Action{}, fmt.Errorf("rebalance: recover move intent: %w", errors.Join(err, ErrReplicatedMove))
+			return Action{}, fmt.Errorf("rebalance: recover move intent: state=%d revision=%d cursor=%v catalog=%d receipt=%t certificate=%t recorded_base=%t target_member=%d target_checkpoint=%d target_base=%x: %w",
+				record.State, record.Revision, record.Cursor, cut.Catalog.Generation(), cut.TransitionReceiptFound,
+				cut.SnapshotBase != nil, len(record.MoveBase) != 0, cut.TargetStatus.MemberID,
+				cut.TargetStatus.CheckpointApplied, cut.TargetState.SnapshotBaseDigest[:8], errors.Join(err, ErrReplicatedMove))
 		}
 	}
 	action, err := Reconcile(plan, cut.Observation)
@@ -344,7 +345,7 @@ func ExecuteReplicatedMoveStep(
 		next.CatalogGeneration = cut.Catalog.Generation()
 		next.Cursor = wanted
 		next.Proof = wantedProof
-		if err = settleReplicaMovePublish(ctx, journal, record.Revision, next); err != nil {
+		if err = publishReplicaMoveRecord(ctx, journal, plan, record.Revision, &next); err != nil {
 			return Action{}, err
 		}
 		record = next
@@ -356,7 +357,7 @@ func ExecuteReplicatedMoveStep(
 		next.Cursor, next.Proof = replicaMoveActionWitness(
 			operation, next.IntentDigest, plan, cut, action, replicaMoveCursorApplied,
 		)
-		if err = settleReplicaMovePublish(ctx, journal, record.Revision, next); err != nil {
+		if err = publishReplicaMoveRecord(ctx, journal, plan, record.Revision, &next); err != nil {
 			return Action{}, err
 		}
 		if err = settleReplicaMoveDelete(ctx, journal, next); err != nil {
@@ -383,7 +384,7 @@ func ExecuteReplicatedMoveStep(
 		next.Cursor, next.Proof = replicaMoveActionWitness(
 			operation, next.IntentDigest, plan, cut, action, replicaMoveCursorExecuting,
 		)
-		if err = settleReplicaMovePublish(ctx, journal, record.Revision, next); err != nil {
+		if err = publishReplicaMoveRecord(ctx, journal, plan, record.Revision, &next); err != nil {
 			return Action{}, err
 		}
 		record = next
@@ -410,10 +411,41 @@ func ExecuteReplicatedMoveStep(
 	next.Proof = replicaMoveActionProof(
 		operation, next.IntentDigest, execution.SnapshotBaseDigest, next.Cursor,
 	)
-	if err = settleReplicaMovePublish(ctx, journal, record.Revision, next); err != nil {
+	if err = publishReplicaMoveRecord(ctx, journal, plan, record.Revision, &next); err != nil {
 		return action, err
 	}
 	return action, nil
+}
+
+// publishReplicaMoveRecord publishes the next revision of a move record. The
+// first revision written after the plan binds its snapshot base also retains
+// that base, so the base becomes durable with the first witness that commits
+// to its digest. A replica serves the certificate only while it is the
+// replica's current WAL base, and a checkpoint can replace it at any time;
+// from this write on, recovery reads the base from the record instead.
+func publishReplicaMoveRecord(
+	ctx context.Context,
+	journal ReplicatedOperationJournal,
+	plan *Plan,
+	expected uint64,
+	next *gateway.ReplicatedOperationRecord,
+) error {
+	if err := retainReplicaMoveBase(next, plan); err != nil {
+		return err
+	}
+	return settleReplicaMovePublish(ctx, journal, expected, *next)
+}
+
+func retainReplicaMoveBase(record *gateway.ReplicatedOperationRecord, plan *Plan) error {
+	if plan == nil || !plan.baseBound || len(record.MoveBase) != 0 {
+		return nil
+	}
+	base, err := appendReplicaMoveBase(nil, plan)
+	if err != nil {
+		return errors.Join(err, ErrReplicatedMove)
+	}
+	record.MoveBase = base
+	return nil
 }
 
 // PrepareReplicatedMoveRecord observes and freezes revision one without

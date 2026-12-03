@@ -2584,6 +2584,50 @@ func testReplicatedOperation(record ReplicatedOperationRecord) ReplicatedOperati
 	return record
 }
 
+func TestReplicatedOperationMoveBaseIsWriteOnce(t *testing.T) {
+	authority, _, _ := newCatalogAuthorityFixture(t)
+	record := testReplicatedOperation(ReplicatedOperationRecord{ID: [32]byte{57}, Kind: ReplicatedOperationMove,
+		State: ReplicatedOperationRunning, Revision: 1, CatalogGeneration: 1, Proof: [32]byte{58}})
+	if err := authority.PublishOperation(t.Context(), 0, record); err != nil {
+		t.Fatal(err)
+	}
+	bound := record
+	bound.Revision++
+	bound.Cursor[0]++
+	bound.MoveBase = []byte("digest-and-state")
+	if err := authority.PublishOperation(t.Context(), record.Revision, bound); err != nil {
+		t.Fatalf("first bound witness could not record its base: %v", err)
+	}
+	recovered, err := authority.ReadOperation(t.Context(), record.ID)
+	if err != nil || !recovered.Equal(bound) {
+		t.Fatalf("move base did not survive catalog read: %v", err)
+	}
+	for name, base := range map[string][]byte{"dropped": nil, "replaced": []byte("another-base")} {
+		next := bound
+		next.Revision++
+		next.Cursor[0]++
+		next.MoveBase = base
+		if err := authority.PublishOperation(t.Context(), bound.Revision, next); !errors.Is(err, ErrReplicatedCatalogConflict) {
+			t.Fatalf("%s move base accepted: %v", name, err)
+		}
+	}
+	advanced := bound
+	advanced.Revision++
+	advanced.Cursor[0]++
+	if err := authority.PublishOperation(t.Context(), bound.Revision, advanced); err != nil {
+		t.Fatalf("a later witness could not keep the base: %v", err)
+	}
+	split := testReplicatedOperation(ReplicatedOperationRecord{ID: [32]byte{59}, Kind: ReplicatedOperationSplit,
+		State: ReplicatedOperationRunning, Revision: 1, CatalogGeneration: 1, Proof: [32]byte{60}, MoveBase: []byte("base")})
+	oversized := bound
+	oversized.MoveBase = make([]byte, MaxReplicatedOperationMoveBaseBytes+1)
+	for _, invalid := range []ReplicatedOperationRecord{split, oversized} {
+		if invalid.Valid() {
+			t.Fatalf("invalid move base accepted on kind %d with %d bytes", invalid.Kind, len(invalid.MoveBase))
+		}
+	}
+}
+
 func TestReplicatedOperationRetainsExactPendingExecutionWithinOriginalBound(t *testing.T) {
 	authority, _, _ := newCatalogAuthorityFixture(t)
 	record := testReplicatedOperation(ReplicatedOperationRecord{ID: [32]byte{47}, Kind: ReplicatedOperationSplit,

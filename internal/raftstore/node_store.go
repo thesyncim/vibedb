@@ -564,7 +564,9 @@ func (s *NodeStore) flushCommitHintsDecoupledLocked(groups []uint64) error {
 		state, ok := s.engine.Summary(group)
 		if !ok || state.NodeIncarnation != hint.incarnation || hint.readyID <= state.ReadyID || hint.readyID-state.ReadyID >= seglog.MaximumReadySpan {
 			s.stateMu.RUnlock()
-			return ErrInvalid
+			return groupRefusal("flush commit hints", group, ErrInvalid,
+				"hint incarnation %d ready %d against durable incarnation %d ready %d (summary %t)",
+				hint.incarnation, hint.readyID, state.NodeIncarnation, state.ReadyID, ok)
 		}
 		hard[count] = hint.hard
 		batches[count] = seglog.ReadyBatch{GroupID: group, NodeIncarnation: hint.incarnation, ReadyID: hint.readyID, ReadySpan: hint.readyID - state.ReadyID, ReadyDigest: hint.digest, Hard: &hard[count]}
@@ -945,20 +947,36 @@ func (s *NodeStore) publishGroupCheckpointSequenced(group uint64, snapshot *pb.S
 		s.poisonWithStateLock(err)
 		return errors.Join(ErrPersistenceUnknown, err)
 	}
-	descriptor, registered := s.descriptorForLogKey(group)
-	if !registered || validateSnapshotBase(snapshot, descriptor.MemberID) != nil {
-		return ErrInvalid
+	const op = "publish group checkpoint"
+	index, term := snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetTerm()
+	descriptor, err := s.activeGroupLocked(op, group, ErrGroupSuperseded)
+	if err != nil {
+		return err
+	}
+	if err = validateSnapshotBase(snapshot, 0); err != nil {
+		return groupRefusal(op, group, err, "checkpoint %d/%d", index, term)
+	}
+	if conf := snapshot.GetMetadata().GetConfState(); !slices.Contains(conf.GetVoters(), descriptor.MemberID) &&
+		!slices.Contains(conf.GetLearners(), descriptor.MemberID) {
+		// The applied state removed this replica; its node base must keep
+		// naming the local member, and the replica is awaiting retirement.
+		return groupRefusal(op, group, ErrGroupSuperseded,
+			"checkpoint %d/%d ConfState %v excludes local member %d", index, term, conf, descriptor.MemberID)
 	}
 	if flushErr := s.flushCommitHintsDecoupledLocked([]uint64{group}); flushErr != nil {
 		return flushErr
 	}
 	metadata, ok := s.engine.Metadata(group)
 	if !ok {
-		return ErrInvalid
+		return groupRefusal(op, group, ErrInvalid, "registered group has no log metadata")
 	}
-	index, term := snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetTerm()
-	if index < metadata.Checkpoint.Index || index > metadata.Hard.Commit {
-		return ErrInvalid
+	if index < metadata.Checkpoint.Index {
+		return groupRefusal(op, group, ErrGroupSuperseded,
+			"checkpoint %d/%d is below the published base %d/%d", index, term, metadata.Checkpoint.Index, metadata.Checkpoint.Term)
+	}
+	if index > metadata.Hard.Commit {
+		return groupRefusal(op, group, ErrInvalid,
+			"checkpoint %d/%d is above the durable commit %d", index, term, metadata.Hard.Commit)
 	}
 	if index == metadata.Checkpoint.Index {
 		if term != metadata.Checkpoint.Term {
@@ -986,7 +1004,11 @@ func (s *NodeStore) publishGroupCheckpointSequenced(group uint64, snapshot *pb.S
 		return err
 	}
 	if compacted || !found || storedTerm != term {
-		return ErrInvalid
+		// The index is committed and above the published base, so the log
+		// must hold it at the checkpoint's term.
+		return groupRefusal(op, group, ErrInvalid,
+			"checkpoint %d/%d does not match the log (found=%t compacted=%t term=%d, base %d, commit %d)",
+			index, term, found, compacted, storedTerm, metadata.Checkpoint.Index, metadata.Hard.Commit)
 	}
 	checkpoint, err := s.publishCheckpoint(group, snapshot)
 	if err != nil {
@@ -1762,14 +1784,20 @@ func (s *NodeStore) beginIncarnationsLocked(groups []uint64, requests []GroupInc
 	if len(groups) == 0 || len(groups) > MaxPersistGroupBatches || len(requests) != len(groups) {
 		return ErrInvalid
 	}
+	const op = "begin group incarnation"
 	for i, group := range groups {
-		_, registered := s.descriptorForLogKey(group)
-		if !registered || i > 0 && groups[i-1] >= group {
-			return ErrInvalid
+		if i > 0 && groups[i-1] >= group {
+			return groupRefusal(op, group, ErrInvalid, "log keys not ascending after %d", groups[i-1])
+		}
+		if _, err := s.activeGroupLocked(op, group, ErrInvalid); err != nil {
+			return err
 		}
 		state, ok := s.engine.Summary(group)
-		if !ok || state.NodeIncarnation == math.MaxUint64 {
-			return ErrInvalid
+		if !ok {
+			return groupRefusal(op, group, ErrInvalid, "registered group has no log summary")
+		}
+		if state.NodeIncarnation == math.MaxUint64 {
+			return groupRefusal(op, group, ErrInvalid, "incarnation %d is exhausted", state.NodeIncarnation)
 		}
 		requests[i] = GroupIncarnation{GroupID: group, Incarnation: state.NodeIncarnation + 1}
 	}
@@ -1818,20 +1846,24 @@ func (s *NodeStore) persistIncarnationsLocked(requests []GroupIncarnation) error
 	}
 	mapped := 0
 	var canonical [MaxPersistGroupBatches * 16]byte
+	const op = "persist group incarnation"
 	for i, request := range requests {
-		_, registered := s.descriptorForLogKey(request.GroupID)
-		if !registered || request.Incarnation == 0 || i > 0 && requests[i-1].GroupID >= request.GroupID {
-			return ErrInvalid
+		if request.Incarnation == 0 || i > 0 && requests[i-1].GroupID >= request.GroupID {
+			return groupRefusal(op, request.GroupID, ErrInvalid, "incarnation %d or log key order is invalid", request.Incarnation)
+		}
+		if _, err := s.activeGroupLocked(op, request.GroupID, ErrInvalid); err != nil {
+			return err
 		}
 		state, ok := s.engine.Summary(request.GroupID)
 		if !ok {
-			return ErrInvalid
+			return groupRefusal(op, request.GroupID, ErrInvalid, "registered group has no log summary")
 		}
 		if request.Incarnation == state.NodeIncarnation && state.ReadyID == 0 {
 			continue
 		}
 		if request.Incarnation != state.NodeIncarnation+1 {
-			return ErrInvalid
+			return groupRefusal(op, request.GroupID, ErrInvalid,
+				"incarnation %d does not follow durable incarnation %d (ready %d)", request.Incarnation, state.NodeIncarnation, state.ReadyID)
 		}
 		binary.LittleEndian.PutUint64(canonical[mapped*16:mapped*16+8], request.GroupID)
 		binary.LittleEndian.PutUint64(canonical[mapped*16+8:mapped*16+16], request.Incarnation)
@@ -1849,6 +1881,9 @@ func (s *NodeStore) persistIncarnationsLocked(requests []GroupIncarnation) error
 		if fatal := s.engine.FatalError(); fatal != nil {
 			s.poisonWithStateLock(fatal)
 			return errors.Join(ErrPersistenceUnknown, err, fatal)
+		}
+		if errors.Is(err, seglog.ErrBackpressure) {
+			return errors.Join(ErrDurabilityBackpressure, err)
 		}
 		return s.rejectedWave("persist group incarnations", wave, err)
 	}
@@ -2179,10 +2214,11 @@ func (s *NodeStore) retireGroupLocked(groupID [16]byte) error {
 	existing := s.descriptors[s.descriptorOrder[position]]
 	state, ok := s.engine.Summary(existing.LogKey)
 	if !ok || state.NodeIncarnation == math.MaxUint64 {
-		return ErrCorrupt
+		return groupRefusal("retire group", existing.LogKey, ErrCorrupt, "log summary present=%t incarnation %d", ok, state.NodeIncarnation)
 	}
 	if len(s.descriptors) == cap(s.descriptors) || s.nextLogKey == 0 || s.nextLogKey >= nodeDescriptorGroup {
-		return ErrBounds
+		return groupRefusal("retire group", existing.LogKey, ErrBounds,
+			"descriptor slots %d/%d, next log key %d", len(s.descriptors), cap(s.descriptors), s.nextLogKey)
 	}
 	retiredIncarnation := state.NodeIncarnation + 1
 	tombstone := makeRetiredGroupDescriptor(s.nextLogKey, existing)
@@ -2283,6 +2319,15 @@ func (s *NodeStore) GroupDescriptors() ([]GroupDescriptor, error) {
 	return active, nil
 }
 
+// SetCheckpointPhaseHookForTesting installs a seam at each group checkpoint
+// publication phase; a non-nil return ends that attempt with the error. Nil
+// removes it.
+func (s *NodeStore) SetCheckpointPhaseHookForTesting(hook func(CheckpointPhase) error) {
+	s.mu.Lock()
+	s.checkpointHookTest = hook
+	s.mu.Unlock()
+}
+
 func (s *NodeStore) SetDataSyncForTesting(sync func(*os.File) error) {
 	s.engine.SetDataSyncForTesting(sync)
 }
@@ -2299,6 +2344,34 @@ func (s *NodeStore) descriptorForLogKey(group uint64) (GroupDescriptor, bool) {
 		return GroupDescriptor{}, false
 	}
 	return d, d.LogKey == group
+}
+
+// activeGroupLocked returns the descriptor op may act on for log key group.
+// A log key that was retired, or whose group was since registered under a new
+// log key, is superseded; a log key the store never issued is invalid.
+// superseded is the refusal class for the first two: a checkpoint is merely
+// declined, while an incarnation on a fenced log key is invalid.
+func (s *NodeStore) activeGroupLocked(op string, group uint64, superseded error) (GroupDescriptor, error) {
+	descriptor, registered := s.descriptorForLogKey(group)
+	if registered {
+		position, found := slices.BinarySearchFunc(s.descriptorOrder, descriptor.GroupID, func(index uint32, target [16]byte) int {
+			return bytes.Compare(s.descriptors[index].GroupID[:], target[:])
+		})
+		if found && s.descriptors[s.descriptorOrder[position]].LogKey == group {
+			return descriptor, nil
+		}
+		return GroupDescriptor{}, groupRefusal(op, group, superseded, "log key was replaced")
+	}
+	if _, retired := s.retiredLogKeys[group]; retired {
+		return GroupDescriptor{}, groupRefusal(op, group, superseded, "log key was retired")
+	}
+	return GroupDescriptor{}, groupRefusal(op, group, ErrInvalid, "log key is not registered (next %d)", s.nextLogKey)
+}
+
+// groupRefusal names the refused store operation, the group log key and the
+// state that refused it, keeping class as the error's identity.
+func groupRefusal(op string, group uint64, class error, format string, args ...any) error {
+	return fmt.Errorf("raftstore: %s: log key %d: %s: %w", op, group, fmt.Sprintf(format, args...), class)
 }
 
 func (s *NodeStore) GroupByID(groupID [16]byte) (*GroupView, bool) {

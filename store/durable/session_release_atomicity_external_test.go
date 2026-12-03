@@ -387,7 +387,8 @@ func assertSessionReleaseCrashImage(
 		return "pre"
 	case capacity.Applied == 4 && capacity.SessionCount == 0 &&
 		capacity.SessionSlotCount == 0 && capacity.SessionEpochHighWater == 2 &&
-		systemRows == 2 && (!withCapture || captureRows == 4):
+		systemRows == 1 && capacity.AuthorityBindingCount == 0 &&
+		(!withCapture || captureRows == 4):
 		_, lookupErr := machine.LookupCompletion(sessionCrashReleaseBytes(t))
 		if !errors.Is(lookupErr, replicatedstate.ErrSessionReleased) {
 			t.Fatalf("post-image release lookup = %v, want ErrSessionReleased", lookupErr)
