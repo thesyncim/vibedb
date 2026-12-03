@@ -36,9 +36,10 @@ import (
 // makes it safe.
 //
 // Other namespaces are refused: public is the only wire namespace, resolving
-// directly to the stored catalog. statement_timeout and
-// idle_in_transaction_session_timeout are enforced per statement and per idle
-// transaction window, respectively. Silent acceptance of an unenforced
+// directly to the stored catalog. statement_timeout,
+// idle_in_transaction_session_timeout and idle_session_timeout are enforced
+// per statement, per idle transaction window and per idle wait outside a
+// transaction, respectively. Silent acceptance of an unenforced
 // parameter would make a client misread its own configuration, which is
 // exactly the outcome a silent accept is worse than an error for.
 
@@ -1044,6 +1045,10 @@ var parameters = map[string]*parameter{
 	"idle_in_transaction_session_timeout": {
 		initial: "0", check: requireDurationGUC,
 		why: "enforced on idle open transactions via socket read deadline and FATAL 25P03 termination when > 0",
+	},
+	"idle_session_timeout": {
+		initial: "0", check: requireDurationGUC,
+		why: "enforced on idle sessions outside a transaction block via socket read deadline and FATAL 57P05 termination when > 0; a session starts at the server's IdleSessionTimeout",
 	},
 	"default_transaction_isolation": {
 		initial: "read committed", check: requireIsolationGUC,

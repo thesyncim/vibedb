@@ -509,6 +509,11 @@ func (w *postgresDurableWriter) Write(ctx context.Context, authority serviceauth
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			if w.record.Query != nil {
+				// A refused attempt's recipe is retained because a racing path
+				// may have admitted it; the statement's outcome is unknown.
+				return nil, w.outcomeError(w.record.Identity.RequestID, errors.Join(err, ctx.Err()), false)
+			}
 			return nil, ctx.Err()
 		case <-timer.C:
 		}
@@ -623,7 +628,10 @@ func (w *postgresDurableWriter) writeFresh(ctx context.Context, authority servic
 	if reference.GrantDigest == (replication.Digest{}) {
 		grant, err := w.service.OpenIssuer(ctx, authority, gateway.ReplicatedIssuerOpen{Installation: *installation, Epoch: 1})
 		if err != nil {
-			return nil, err
+			// The lane is opened before this statement has an identity or an
+			// outbox recipe and before ExecBatch, the only call that creates
+			// its ledger request: nothing of the statement was admitted.
+			return nil, errors.Join(gateway.ErrDurableSQLNotAdmitted, err)
 		}
 		*reference = gateway.ReplicatedIssuerReference{Installation: grant.Installation, Epoch: grant.Epoch, LaneOrdinal: grant.LaneOrdinal, GrantDigest: grant.GrantDigest}
 	}

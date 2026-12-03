@@ -147,7 +147,7 @@ func (registry *StaticRegistry) preflightOutbound(
 	if !ok {
 		return outboundFramePlan{}, fmt.Errorf("%w: missing committed authority", ErrUnauthorized)
 	}
-	if outbound.Quiescence != nil && outbound.Message == nil {
+	if outbound.Quiescence.Present() && outbound.Message == nil {
 		return outboundFramePlan{}, fmt.Errorf("%w: quiescence marker without a heartbeat", ErrInvalidFrame)
 	}
 	if outbound.Authority != nil {
@@ -173,8 +173,8 @@ func (registry *StaticRegistry) preflightOutbound(
 	if size > raftmodel.MaxInboundMessageBytes {
 		return outboundFramePlan{}, fmt.Errorf("%w: payload bytes %d", ErrFrameTooLarge, size)
 	}
-	if outbound.Quiescence != nil {
-		if err := validateQuiescenceMarker(*outbound.Quiescence, outbound.Message); err != nil {
+	if outbound.Quiescence.Present() {
+		if err := validateQuiescenceMarker(outbound.Quiescence, outbound.Message); err != nil {
 			return outboundFramePlan{}, err
 		}
 		return outboundFramePlan{
@@ -268,11 +268,11 @@ func (registry *StaticRegistry) appendOutbound(
 		headerBytes = AuthorityFrameHeaderBytes
 	}
 	if plan.flags == frameFlagQuiescence {
-		if plan.kind != frameKindOrdinary || outbound.Quiescence == nil {
+		if plan.kind != frameKindOrdinary || !outbound.Quiescence.Present() {
 			return dst, ErrUnsupportedFrame
 		}
 		headerBytes = QuiescenceFrameHeaderBytes
-	} else if plan.flags != 0 || outbound.Quiescence != nil {
+	} else if plan.flags != 0 || outbound.Quiescence.Present() {
 		return dst, ErrUnsupportedFrame
 	}
 	if plan.frameSize < headerBytes || plan.payloadSize != plan.frameSize-headerBytes ||
@@ -324,7 +324,7 @@ func (registry *StaticRegistry) appendOutbound(
 		binary.BigEndian.PutUint64(header[132:140], plan.version)
 	}
 	if plan.flags == frameFlagQuiescence {
-		putQuiescenceMarker(header[100:132], *outbound.Quiescence)
+		putQuiescenceMarker(header[100:132], outbound.Quiescence)
 	}
 	return dst, nil
 }

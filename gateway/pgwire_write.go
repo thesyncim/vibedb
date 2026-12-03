@@ -645,8 +645,13 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 	result, err := s.backend.Write(ctx, s.authority, Query{
 		SQL: p.text, Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
 	})
+	// Only the one durable request of the direct path can prove that nothing
+	// was admitted. The read-then-write fallbacks issue a read and then one or
+	// more requests, so none of their errors is such proof.
+	singleRequest := true
 	if !errors.Is(err, durable.ErrCommitOutcomeUnknown) &&
 		errors.Is(err, ErrReplicatedSQLTransactionUnsupported) {
+		singleRequest = false
 		if p.insertSelectSQL != "" {
 			result, err = p.execInsertSelect(ctx, params)
 		} else if p.kind == sqlast.KindDelete || p.kind == sqlast.KindUpdate {
@@ -670,7 +675,7 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		return nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "RF3 writes require INSERT VALUES (optional primary-key ON CONFLICT without global indexes), primary-key UPDATE, or primary-key equality/IN DELETE")
 	}
 	if err != nil {
-		return nil, err
+		return nil, postgresWriteFailure(ctx, err, singleRequest)
 	}
 	if result == nil || result.Kind != shardservice.ResponseCompletion {
 		return nil, ErrDurableSQLRequest

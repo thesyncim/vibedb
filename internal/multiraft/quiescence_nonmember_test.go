@@ -59,7 +59,7 @@ func TestHostWokenNonMemberDoesNotProbe(t *testing.T) {
 	member.publication.ConfState.Voters = append(member.publication.ConfState.Voters, 2)
 	host.probeLeader(group, agreed)
 	out, ok := host.PopOutbound()
-	if !ok || out.Message.GetType() != pb.MsgHeartbeatResp || out.To != 1 || out.Quiescence != nil {
+	if !ok || out.Message.GetType() != pb.MsgHeartbeatResp || out.To != 1 || out.Quiescence.Present() {
 		t.Fatalf("member's probe = %+v ok=%v, want one plain heartbeat response to the leader", out, ok)
 	}
 }

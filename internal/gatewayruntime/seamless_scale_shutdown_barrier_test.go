@@ -148,7 +148,7 @@ func startScaleShutdownTestServer(t *testing.T) (string, *scaleShutdownReadGate,
 	}
 	server, err := pgwire.NewServer(database, pgwire.Options{
 		Auth: pgwire.Trust(), Database: "vibedb", MaxConnections: 1,
-		ReadTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second,
+		ReadTimeout: 5 * time.Second, MessageReadTimeout: 5 * time.Second,
 	})
 	if err != nil {
 		_ = database.Close()

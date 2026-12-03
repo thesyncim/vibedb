@@ -148,7 +148,7 @@ func TestThreeRealHostsAsymmetricPartitionCannotKeepStaleQuiescence(t *testing.T
 	// Lost echoes: follower 2 agrees, but every response carrying its echo
 	// is dropped on the way back.
 	h.drop = func(from, to int, outbound raftmember.OutboundMessage) bool {
-		return from == 2 && to == 0 && outbound.Quiescence != nil
+		return from == 2 && to == 0 && outbound.Quiescence.Present()
 	}
 	for tick := range 10 * raftmodel.ElectionTick {
 		h.tickAll()

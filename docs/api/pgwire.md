@@ -48,10 +48,10 @@ psql 'postgresql://app@127.0.0.1:PORT/app?sslmode=disable' -c 'SELECT 1'
 | Simple & extended query | Bounded multi-statement simple batches; `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`; named/unnamed statements & portals; `$1`..`$32767` params (do not mix `$n` and `?`) |
 | Embedded transactions | `BEGIN`/`COMMIT`/`ROLLBACK`, `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`; Read Committed, Repeatable Read, Serializable; `READ ONLY`/`WRITE` |
 | Transaction modes | `BEGIN`, `SET TRANSACTION` (before the block's first statement; `25001` after it, `25P01` outside a block), and `SET SESSION CHARACTERISTICS AS TRANSACTION` (sets `default_transaction_*`) take the same modes: `ISOLATION LEVEL READ COMMITTED / REPEATABLE READ / SERIALIZABLE`, `READ ONLY / READ WRITE`. `READ UNCOMMITTED`, `DEFERRABLE`, and `SET TRANSACTION SNAPSHOT` are `0A000`; the backend may refuse a level it does not run |
-| Timeouts & cancellation | `statement_timeout`, `idle_in_transaction_session_timeout`, out-of-band `CancelRequest`, `pg_cancel_backend(pid)`, `pg_terminate_backend(pid)` |
+| Timeouts & cancellation | `statement_timeout`, `idle_in_transaction_session_timeout` (FATAL `25P03`), `idle_session_timeout` (FATAL `57P05`), out-of-band `CancelRequest`, `pg_cancel_backend(pid)`, `pg_terminate_backend(pid)` |
 | Virtual catalog tables | `pg_stat_activity`, `pg_stat_statements` (+ `pg_stat_statements_reset()`), `pg_tables`, `pg_views`, `pg_indexes`, `pg_sequences`, `information_schema.{tables,columns,views,sequences,table_constraints,key_column_usage,referential_constraints}` |
 | Pub/sub notifications | `LISTEN`, `UNLISTEN`, `NOTIFY`, and `pg_notify(channel, payload)` (`pgwire`-only) |
-| Session settings (`SET`/`SHOW`/`RESET`/`DISCARD ALL`) | Enforced: `search_path` (`public`), `client_encoding` and `server_encoding` (`UTF8`), `standard_conforming_strings` and `integer_datetimes` (`on`), `statement_timeout`, `idle_in_transaction_session_timeout`, `default_transaction_isolation`, `default_transaction_read_only`, `vibedb.read_policy`, `vibedb.read_staleness`. Accepted and reported with no effect on results: `application_name`, `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `bytea_output`, `lock_timeout`, `client_min_messages`, `synchronous_commit`, `work_mem`. Any other name is `0A000` |
+| Session settings (`SET`/`SHOW`/`RESET`/`DISCARD ALL`) | Enforced: `search_path` (`public`), `client_encoding` and `server_encoding` (`UTF8`), `standard_conforming_strings` and `integer_datetimes` (`on`), `statement_timeout`, `idle_in_transaction_session_timeout`, `idle_session_timeout`, `default_transaction_isolation`, `default_transaction_read_only`, `vibedb.read_policy`, `vibedb.read_staleness`. Accepted and reported with no effect on results: `application_name`, `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `bytea_output`, `lock_timeout`, `client_min_messages`, `synchronous_commit`, `work_mem`. Any other name is `0A000` |
 | Discovery shims | Exact captured queries for `psql` 18.4 (`\l`, `\dn`, `\dt`, `\di`, `\d`, `\df`, `\du`, `\dv`), GoLand, and JDBC |
 
 Live inspection examples:
@@ -118,7 +118,7 @@ SELECT pg_stat_statements_reset();
   single-copy, or distributed-snapshot reads) refuses `follower` and `stale`
   with `0A000`. A `follower` read, or a `stale` read whose cut no replica has
   closed, needs a leader barrier; while its group has no reachable leader it
-  fails with `XX000` (`gateway: replicated shard has no reachable leader`),
+  fails with `40001` (`gateway: replicated shard has no reachable leader`),
   never with a read-cut-not-closed error.
 - **Read staleness:** `SET vibedb.read_staleness = '3s'` is the bound `stale`
   reads use (default `3s`, minimum `700ms`). The syntax is
@@ -154,7 +154,20 @@ SELECT pg_stat_statements_reset();
   and a value of the wrong type `23514`. Such a write fails identically on
   every retry and is never retried by the gateway. `40001` stays the code for
   concurrency: a block that lost a write-write race, a row held by another
-  transaction's intent, or a failed compare-and-set.
+  transaction's intent, or a failed compare-and-set. When a replica group
+  stays unavailable through the gateway's own retries (no reachable leader,
+  a stale serving fence, or a replica below the requested applied index),
+  the class states what is proven: `40001` means proven not applied, so the
+  same statement can be retried unchanged; `40003` means it may have
+  applied. A read is always `40001`, since a read applies nothing; inside a
+  transaction block that buffers its writes the block's writes are only sent
+  at `COMMIT`, so the `40001` aborts the block with nothing applied and the
+  whole block can be retried. An autocommit write is `40001` only when its
+  one durable request reports it was never admitted (including a request
+  lane that could not be opened); a write that lost its group after the
+  request was sent, a read-then-write rewrite, and a block's `COMMIT` are
+  `40003`. A statement whose own `statement_timeout` or cancellation fired
+  keeps `57014`, except a write that may have applied, which is `40003`.
 
 ## Parameters, results, and default bounds
 
@@ -168,8 +181,20 @@ SELECT pg_stat_statements_reset();
   return `int8`; expressions with a SQL scalar type, such as `CAST(x AS TEXT)`
   or a comparison, return native `text`/`bool`. Complete results are
   preflighted before sending the first `DataRow`.
-- **Bounds:** 128 connections (`-1` disables); 10 s startup / 30 s write / 5 min
-  idle timeouts; 100,000 rows & 64 MiB result / 64 MiB intermediates; 16 MiB
+- **Idle sessions:** as in PostgreSQL, a session waiting for its next
+  statement is never closed unless it sets `idle_session_timeout` (outside a
+  transaction block, FATAL `57P05`) or `idle_in_transaction_session_timeout`
+  (inside one, FATAL `25P03`); both default to `0`, take
+  `statement_timeout`'s syntax, and the FATAL is sent before the connection
+  closes. `Options.IdleSessionTimeout` sets the value a session starts with and
+  `RESET` restores; the cluster endpoint leaves it at `0`. A dead peer on an
+  idle session is found by TCP keepalive, which pgwire enables on every TCP
+  connection (15 s idle, 15 s interval, 9 probes: at most 150 s).
+- **Bounds:** 128 connections (`-1` disables); 10 s startup / 30 s write
+  timeouts; once the first byte of a message arrives the rest must arrive
+  within 5 min (`Options.MessageReadTimeout`), which also bounds each wait for
+  the next `CopyData` in `COPY FROM STDIN`, and expiry is FATAL `08P01`;
+  100,000 rows & 64 MiB result / 64 MiB intermediates; 16 MiB
   message/DataRow/RowDescription; 1,024 statements/portals/columns; 32,767 Bind
   params. Configure `Options.MaxStatementStats` (`-1` disables) for
   `pg_stat_statements`.

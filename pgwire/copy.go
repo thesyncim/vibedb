@@ -776,7 +776,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 	}
 
 	for {
-		tag, body, readErr := s.r.next(maxMessageBody)
+		tag, body, readErr := s.nextMessage(maxMessageBody, s.server.opts.MessageReadTimeout, waitCopyData)
 		if readErr != nil {
 			rollbackIfNeeded()
 			return readErr

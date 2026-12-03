@@ -26,6 +26,25 @@ def output(args):
     return subprocess.check_output([str(x) for x in args], text=True).strip()
 
 
+def contention_summary(report):
+    """One line naming how many trials ran while the container was CPU-throttled.
+
+    rf3-sqlbench brackets every measured trial with the container's cgroup v2
+    cpu.stat, cpu.pressure and io.pressure; a host without them is reported
+    as not measured rather than as uncontended.
+    """
+    trials = report.get("results", [])
+    measured = [t for t in trials if (t.get("host_contention") or {}).get("source") == "cgroup_v2"]
+    if not measured:
+        reasons = sorted({(t.get("host_contention") or {}).get("unavailable", "not recorded") for t in trials})
+        return "host contention not measured" + (f" ({'; '.join(reasons)})" if reasons else "")
+    hit = [t for t in measured if t["host_contention"]["contended"]]
+    if not hit:
+        return f"no CPU throttling in {len(measured)} measured trials"
+    names = ", ".join(f"{t['workload']} c={t['clients']} rep={t['repetition']}" for t in hit)
+    return f"{len(hit)} of {len(measured)} trials contended (CPU-throttled): {names}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -82,7 +101,7 @@ def main():
             "limits": {"shared_cpus": 12, "shared_memory_bytes": 24 << 30},
             "options": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
             "binary_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in bins.iterdir()},
-            "method": "single Linux container; shared disk volume; engines run sequentially; SQL loopback trust/plaintext; inter-node TLS; no durability settings disabled",
+            "method": "single Linux container; shared disk volume; engines run sequentially; SQL loopback trust/plaintext; inter-node TLS; no durability settings disabled; each trial records the container's cgroup v2 CPU throttling and CPU/I/O pressure as host_contention",
         }
         (dest / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         (dest / "source.patch").write_bytes(subprocess.check_output(["git", "-C", ROOT, "diff", "HEAD"]))
@@ -185,6 +204,11 @@ def main():
             shell(f"du -ak {storage_roots} > /evidence/{engine}-storage-detail.txt")
             stop(processes)
             print(f"{engine}: exit={completed.returncode}; raw log: {dest / (engine + '-client.log')}", flush=True)
+            try:
+                report = json.loads(output(["docker", "exec", name, "cat", f"/evidence/{engine}.json"]))
+                print(f"{engine}: {contention_summary(report)}", flush=True)
+            except (subprocess.CalledProcessError, json.JSONDecodeError) as err:
+                print(f"{engine}: host contention unreadable: {err}", flush=True)
     finally:
         if created:
             run(["docker", "cp", name + ":/evidence", dest / "raw"], check=False)
