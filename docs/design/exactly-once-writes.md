@@ -173,12 +173,20 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   answer an exact retry of the pin Acquire, Renew or Recover its gateway
   proposed. The ledger-home group ends it without that gateway. An applied
   Acquire, Renew or Recover names its session and epoch in the pin record as
-  the lease's holder. The entry that installs a lease through another session
+  the lease's holder. Through an execution session, an Acquire or Recover
+  must install its own authenticated proposer (the command's authority node)
+  as controller and a Renew must renew a lease that proposer holds; any
+  other is refused as an index conflict and moves neither the lease nor its
+  holder. The session rows bind no principal of their own, so this check on
+  the wire-authenticated authority node is what ties a holder session to
+  its controller. The entry that installs a lease through another session
   (a takeover), and the terminal entry that releases the pin, delete the
   previous holder's session: header, retry slots, authority binding and
   their fence references, in that same entry, with no extra proposal or
-  scan. A session that never holds a pin (its gateway died after opening it,
-  or its Recover lost) gets a lapse deadline 120 s after its Open on the
+  scan. A Release or Expire proposed through the holder's own session
+  instead returns that session to the non-holder state, with a lapse
+  deadline 120 s after that entry's clock. A session that never holds a pin
+  (its gateway died after opening it, or its Recover lost) gets a lapse deadline 120 s after its Open on the
   commit clock, kept in a deadline-ordered lapse row. Nothing deletes it at
   its deadline: the next accepted session Open does, lazily. Every accepted
   Open first deletes the sessions whose deadline its own entry's clock has

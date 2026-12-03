@@ -72,6 +72,9 @@ type commandPlan struct {
 	// holdsExecutionPin marks an applied pin command whose lease names the
 	// proposing execution session as holder.
 	holdsExecutionPin bool
+	// leavesExecutionPin marks an applied terminal pin command proposed
+	// through the session the pin named as holder: the session lapses again.
+	leavesExecutionPin bool
 	// reclaimVictims are other sessions this entry deletes whole: the
 	// previous holder of a pin, or lapsed sessions an Open reclaims.
 	reclaimVictims     [maxLapsedReclaimsPerOpen]sessionReclaimVictim
@@ -1753,6 +1756,14 @@ func (m *Machine) planBundleCommandUnaccounted(
 		plan.systemRows = append(plan.systemRows, newTransactionDelete(bytes.Clone(lapse[:])))
 		plan.lapseRows = -1
 		next.LeaseDeadlineUnixNano = executionSessionHeldDeadline
+	} else if plan.leavesExecutionPin && next.LeaseDeadlineUnixNano == executionSessionHeldDeadline {
+		// The session ended the pin it held: it is a non-holder again, and
+		// lapses ExecutionSessionLapse after this entry's clock.
+		next.LeaseDeadlineUnixNano = executionSessionReturnDeadline(clock)
+		lapse := executionSessionLapseKey(next.LeaseDeadlineUnixNano, plan.sessionDigest)
+		plan.systemRows = append(plan.systemRows,
+			newTransactionPut(bytes.Clone(lapse[:]), appendExecutionSessionLapseValue(next.ClientEpoch)))
+		plan.lapseRows = 1
 	}
 	if isSessionTerminalResult(plan.resultCode) {
 		next.Status = SessionRetired

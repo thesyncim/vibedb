@@ -100,6 +100,16 @@ func executionSessionLapses(class replication.CommandAuthorityClass, deadline in
 	return class == replication.CommandAuthorityExecutionSession && deadline != executionSessionHeldDeadline
 }
 
+// executionSessionReturnDeadline is the lapse deadline of a holder session
+// whose pin a terminal transition through that same session ended at clock:
+// ExecutionSessionLapse later, saturated below the held deadline.
+func executionSessionReturnDeadline(clock hlc.Timestamp) int64 {
+	if deadline, ok := executionSessionLapseDeadline(clock); ok {
+		return deadline
+	}
+	return executionSessionHeldDeadline - 1
+}
+
 // executionSessionLapseDeadline is the deadline an execution session opened
 // by an entry at clock receives.
 func executionSessionLapseDeadline(clock hlc.Timestamp) (int64, bool) {
@@ -340,8 +350,11 @@ func (m *Machine) admitOpenAtCapacity(snapshot pointSnapshot) (bool, error) {
 // planExecutionPinHolder names the session that proposed an applied
 // Acquire, Renew or Recover as the pin's holder, and reclaims the session the
 // record named before when it is another one; a terminal transition names no
-// holder and reclaims the last one. Only an execution session can hold; a
-// lease installed through any other class names no holder.
+// holder and reclaims the last one. A terminal transition through the
+// holder's own session instead returns that session to the non-holder state
+// (leavesExecutionPin): it lapses on the clock again. Only an execution
+// session can hold; a lease installed through any other class names no
+// holder.
 func planExecutionPinHolder(
 	snapshot pointSnapshot,
 	plan commandPlan,
@@ -355,6 +368,11 @@ func planExecutionPinHolder(
 		command.AuthorityClass == replication.CommandAuthorityExecutionSession {
 		next.HolderSession, next.HolderEpoch = executionpin.Digest(plan.sessionDigest), command.ClientEpoch
 		plan.holdsExecutionPin = true
+	}
+	if found && current.HolderEpoch != 0 && next.HolderEpoch == 0 &&
+		[sha256.Size]byte(current.HolderSession) == plan.sessionDigest &&
+		current.HolderEpoch == command.ClientEpoch {
+		plan.leavesExecutionPin = true
 	}
 	if !found || current.HolderEpoch == 0 ||
 		current.HolderSession == next.HolderSession && current.HolderEpoch == next.HolderEpoch ||

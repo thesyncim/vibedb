@@ -81,6 +81,10 @@ func (m *Machine) planExecutionPinCommand(
 		plan.resultCode = ResultTargetBound
 		return plan, nil
 	}
+	if !executionSessionNamesItsPrincipal(command, nested, current, found) {
+		plan.resultCode = ResultIndexConflict
+		return plan, nil
+	}
 	authority := executionPinAuthorityDigest(command)
 	transition := executionpin.Apply(
 		current, found, nested, applied, clock, authority,
@@ -135,6 +139,34 @@ func (m *Machine) planExecutionPinCommand(
 		plan.executionPinDelta.resident -= activeResident
 	}
 	return plan, nil
+}
+
+// executionSessionNamesItsPrincipal reports whether a pin transition proposed
+// through an execution session names its proposer as the controller. The
+// session rows bind no principal; the command's AuthorityNode is the
+// principal the shard wire authenticated, and the pin record names the
+// session that proposed its lease as holder. So an Acquire or Recover must
+// install AuthorityNode as controller, and a Renew must renew a lease whose
+// recorded controller is AuthorityNode; otherwise the command is refused
+// before the pin kernel sees it, and moves neither the lease nor its holder.
+func executionSessionNamesItsPrincipal(
+	command replication.CommandView,
+	nested executionpin.Command,
+	current executionpin.Record,
+	found bool,
+) bool {
+	if command.AuthorityClass != replication.CommandAuthorityExecutionSession {
+		return true
+	}
+	switch nested.Operation {
+	case executionpin.OperationAcquire, executionpin.OperationRecover:
+		return nested.NextController == nested.AuthorityNode
+	case executionpin.OperationRenew:
+		return nested.ExpectedController == nested.AuthorityNode &&
+			(!found || current.Controller == nested.AuthorityNode)
+	default:
+		return true
+	}
 }
 
 func executionPinAuthorityDigest(command replication.CommandView) executionpin.Digest {

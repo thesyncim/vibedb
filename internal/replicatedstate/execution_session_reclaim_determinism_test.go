@@ -183,3 +183,140 @@ func TestRefusedOpenReclaimsNothing(t *testing.T) {
 		r.reopen()
 	}
 }
+
+// TestTerminalPinTransitionThroughTheHolderReturnsItToTheLapseClock ends a
+// pin with Release, and with Expire, proposed through the very session the
+// pin names as holder. That entry returns the session to the non-holder
+// state: a lapse deadline ExecutionSessionLapse after the entry's clock and
+// its lapse row. Reopen validates it, and the first Open at that deadline
+// reclaims it.
+func TestTerminalPinTransitionThroughTheHolderReturnsItToTheLapseClock(t *testing.T) {
+	for _, operation := range []executionpin.Operation{executionpin.OperationRelease, executionpin.OperationExpire} {
+		t.Run(map[executionpin.Operation]string{
+			executionpin.OperationRelease: "release", executionpin.OperationExpire: "expire",
+		}[operation], func(t *testing.T) {
+			r := newExecutionSessionReclaim(t)
+			machine := r.fixture.machine
+			holder := id128(0xd0)
+			binding := executionPinTestBinding()
+			pin, err := executionpin.DerivePinID(binding)
+			if err != nil {
+				t.Fatal(err)
+			}
+			epoch := r.open(1_000, holder)
+			acquire := executionpin.Command{
+				Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
+				AuthorityNode: executionpin.ID(holder), AuthorityGeneration: 7,
+				NextController: executionpin.ID(holder), NextControllerEpoch: 1, NextLeaseExpiry: 5_000,
+			}
+			r.apply(1_100, executionSessionPinCommand(r.fixture.binding, holder, epoch, 2, acquire))
+			if view, _ := r.session(holder); view.LeaseDeadlineUnixNano != executionSessionHeldDeadline ||
+				machine.state.ExecutionSessionLapseCount != 0 {
+				t.Fatalf("holder deadline %d lapse rows %d", view.LeaseDeadlineUnixNano, machine.state.ExecutionSessionLapseCount)
+			}
+			record, _, _ := machine.LookupExecutionPin(pin)
+			terminal := executionpin.Command{
+				Operation: operation, Binding: binding, PinID: pin,
+				AuthorityNode: executionpin.ID(holder), AuthorityGeneration: 7,
+				ExpectedController: executionpin.ID(holder), ExpectedControllerEpoch: 1,
+				ExpectedLeaseExpiry: record.LeaseExpiry, ExpectedLeaseRevision: record.LeaseRevision,
+			}
+			wall := int64(1_200)
+			if operation == executionpin.OperationRelease {
+				certificate, _ := record.AcquireCertificate()
+				terminal.AcquireCertificateDigest, err = executionpin.AcquireCertificateDigest(certificate)
+				if err != nil {
+					t.Fatal(err)
+				}
+				terminal.PrepareTerminalDigest = executionpin.Digest{1}
+			} else {
+				wall = int64(record.LeaseExpiry) + 1
+			}
+			r.apply(wall, executionSessionPinCommand(r.fixture.binding, holder, epoch, 3, terminal))
+			ended, _, _ := machine.LookupExecutionPin(pin)
+			if ended.Status == executionpin.StatusActive || ended.HolderEpoch != 0 {
+				t.Fatalf("terminal pin %+v", ended)
+			}
+			view, found := r.session(holder)
+			if !found || view.LeaseDeadlineUnixNano != wall+ExecutionSessionLapse ||
+				r.rowsFor(holder) != 1+3+1+1 || machine.state.ExecutionSessionLapseCount != 1 {
+				t.Fatalf("holder after its own %d: found=%t deadline %d rows %d lapse rows %d",
+					operation, found, view.LeaseDeadlineUnixNano, r.rowsFor(holder), machine.state.ExecutionSessionLapseCount)
+			}
+			r.reopen()
+			r.open(wall+ExecutionSessionLapse, id128(0x20))
+			if _, found := r.session(holder); found || r.rowsFor(holder) != 0 {
+				t.Fatal("the returned holder session did not lapse")
+			}
+			r.reopen()
+		})
+	}
+}
+
+// TestPinTransitionThroughAnotherPrincipalsSessionIsRefused proposes, through
+// G3's own session, a Renew of G1's live lease and an Acquire and a Recover
+// that install someone other than their proposer. Each is refused with an
+// index conflict: the lease, its revision and its holder are unchanged, and
+// G1's session survives.
+func TestPinTransitionThroughAnotherPrincipalsSessionIsRefused(t *testing.T) {
+	r := newExecutionSessionReclaim(t)
+	machine := r.fixture.machine
+	binding := executionPinTestBinding()
+	pin, err := executionpin.DerivePinID(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g1, g3 := id128(0xd0), id128(0xd8)
+	e1 := r.open(1_000, g1)
+	e3 := r.open(1_000, g3)
+	acquire := executionpin.Command{
+		Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
+		AuthorityNode: executionpin.ID(g1), AuthorityGeneration: 7,
+		NextController: executionpin.ID(g1), NextControllerEpoch: 1, NextLeaseExpiry: 50_000,
+	}
+	r.apply(1_100, executionSessionPinCommand(r.fixture.binding, g1, e1, 2, acquire))
+	held, _, _ := machine.LookupExecutionPin(pin)
+	certificate, _ := held.AcquireCertificate()
+	certificateDigest, err := executionpin.AcquireCertificateDigest(certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renew := executionpin.Command{
+		Operation: executionpin.OperationRenew, Binding: binding, PinID: pin,
+		AuthorityNode: executionpin.ID(g3), AuthorityGeneration: 7,
+		ExpectedController: executionpin.ID(g1), ExpectedControllerEpoch: 1,
+		ExpectedLeaseExpiry: held.LeaseExpiry, ExpectedLeaseRevision: held.LeaseRevision,
+		NextController: executionpin.ID(g1), NextControllerEpoch: 1, NextLeaseExpiry: held.LeaseExpiry + 1_000,
+		AcquireCertificateDigest: certificateDigest,
+	}
+	recoverForG1 := renew
+	recoverForG1.Operation = executionpin.OperationRecover
+	recoverForG1.NextControllerEpoch = 2
+	acquireForG1 := acquire
+	acquireForG1.AuthorityNode = executionpin.ID(g3)
+	for sequence, step := range []struct {
+		wall    int64
+		command executionpin.Command
+	}{
+		{1_200, renew},
+		{int64(held.LeaseExpiry), recoverForG1},
+		{int64(held.LeaseExpiry) + 1, acquireForG1},
+	} {
+		misaddressed := executionSessionPinCommand(r.fixture.binding, g3, e3, uint64(sequence)+2, step.command)
+		before := machine.state
+		r.apply(step.wall, misaddressed)
+		if completion := r.completion(misaddressed); completion.ResultCode != ResultIndexConflict {
+			t.Fatalf("misaddressed %d = %+v, want an index conflict", step.command.Operation, completion)
+		}
+		after, _, _ := machine.LookupExecutionPin(pin)
+		if after != held {
+			t.Fatalf("misaddressed %d moved the pin: %+v, was %+v", step.command.Operation, after, held)
+		}
+		if _, found := r.session(g1); !found || machine.state.SessionCount != before.SessionCount ||
+			machine.state.ExecutionSessionLapseCount != before.ExecutionSessionLapseCount {
+			t.Fatalf("misaddressed %d reclaimed the holder: found=%t sessions %d", step.command.Operation,
+				found, machine.state.SessionCount)
+		}
+	}
+	r.reopen()
+}
