@@ -139,6 +139,18 @@ builds fail closed.
   sequence, issuer lane) followed by the request digest, catalog generation,
   manifest and authority digests, target count, contract digest, and
   ledger-home group. The pin command is 493 bytes and the pin record 649.
+  A route gate is one exclusive drain per group, driven by BeginExclusive
+  (route-gate operation 1), ReleaseExclusive (2) and CompactReleased (3)
+  under topology authority. Its status, every transition outcome and its
+  head row are 132 bytes each and carry the group's prepared-participant
+  count (`HeldTransactions`, at byte 120); the drain is active only once that
+  count and the pin counters are zero, and no command creates a pin. A
+  route-gate result row is 232 bytes. Request-ledger rows use storage
+  kinds head (1), plan page (2), pending wave (3), terminal (4), ACK (5),
+  continuation (6), payload chunk (7), payload build (8), prepared terminal
+  (9) and schema-pin release (10). A pending-wave record has a 224-byte
+  header, a continuation record a 312-byte header and a head record an
+  856-byte header; a wave carries no route-gate pin.
   The request ledger's open-request index (prefix `0x46`) holds one row per
   head that is not yet Terminal (Planning, Expired or Sealed; a head passes
   through Prepared only inside the one PrepareReleaseComplete entry): a
@@ -149,7 +161,7 @@ builds fail closed.
   123 bytes against the ledger's resident budget. A scan entry is 178
   bytes: request key, request digest, phase, then big-endian revision, next
   step ordinal, and planning-lease expiry index, then the 32-byte
-  execution-pin binding digest. RetireExpiredPlanning (ledger operation 20,
+  execution-pin binding digest. RetireExpiredPlanning (ledger operation 26,
   no payload, revision CAS from the head revision to revision plus two)
   requires a cleaned Expired head; it deletes the head and open-request rows
   and writes the request's ordinary 640-byte ACK record as a collected
@@ -157,11 +169,11 @@ builds fail closed.
   terminal-result length zero, and result, ACK-token and release certificate
   digests all equal to SHA-256 over the domain
   `vibedb/request-ledger/not-executed\x00` and the SHA-256 of the key digest.
-  StageSinglePayload (ledger operation 21, payload-build revision CAS from
+  StageSinglePayload (ledger operation 27, payload-build revision CAS from
   absent to 3) carries the 392-byte Staging build record at revision 1
   followed by its only chunk record. It applies as the commands it replaces
   (BeginPayloadBuild, StagePayloadChunk and SealPayload), in order and in one
-  entry, and leaves the same records. CreateAcquireExecutionPin (ledger operation 22, head revision
+  entry, and leaves the same records. CreateAcquireExecutionPin (ledger operation 29, head revision
   from absent to 1, as Create) carries a Sealed Create head followed by the
   493-byte execution-pin Acquire command; its subject is SHA-256 over the
   domain `vibedb/request-ledger/create-acquire-execution-pin\x00`, the
@@ -178,7 +190,7 @@ builds fail closed.
   envelope to take them over). Its ledger records equal the sequence's. An
   Acquire it refuses writes nothing; over a head that already matches the
   Create, it answers as Create's exact duplicate and writes nothing. PrepareReleaseComplete
-  (ledger operation 23, head revision CAS to revision plus three) carries a
+  (ledger operation 30, head revision CAS to revision plus three) carries a
   little-endian 4-byte length, the prepared terminal record and the
   schema-pin release proposal; its subject is SHA-256 over the domain
   `vibedb/request-ledger/prepare-release-complete\x00`, the prepared digest

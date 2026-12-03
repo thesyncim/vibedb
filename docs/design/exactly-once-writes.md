@@ -62,7 +62,10 @@ stateDiagram-v2
 Once **Sealed**, recovery replays immutable plan pages without re-planning SQL.
 Work executes in **waves** (≤256 steps/wave) fenced by:
 - **Participant fences:** a wave is PutPending,
-  the participant command, then Advance; it takes no route-gate pin. Every
+  the participant command, then Advance; it takes no route-gate pin. A
+  fault-free coordinated write of one row into each of two groups takes 32
+  proposals and 53 round trips, and a write of one row into one group 22
+  and 39 (`owner_rf3_durable_sql_cost_test.go`). Every
   participant command carries its group's schema, ownership, routing and
   membership fences, so a command routed before a schema change, split or
   ownership step is refused as stale at admission and applies nothing.
@@ -73,15 +76,17 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   arrives while the drain is pending or active votes no (SQLSTATE 40001 to
   the client), so new transactions never starve a drain and no wave of a
   prepared transaction waits behind one. Release-direction commands are
-  never refused. An online `ALTER TABLE ... ADD COLUMN` meets a prepared
-  transaction before its drain: the shadow copy it builds on every replica
-  ahead of `BeginExclusive` is refused while the group holds a transaction
-  intent, and is retried until none remains, so the gate is not drained
-  until the transaction settles
+  never refused. A schema DDL that copies rows (`ADD COLUMN`,
+  `CREATE INDEX`) meets a prepared transaction before its drain: the shadow
+  copy it builds on every replica ahead of `BeginExclusive` is refused while
+  the group holds a transaction intent and is retried until none remains
   (`TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite` abandons a
-  prepared two-group write through `VIBEDB_QUALIFICATION_ABANDON_DECISION`
-  and checks the ALTER waits while it is prepared and completes once the
-  recovery driver has settled it). A committed table retirement keeps its drains active until
+  prepared two-group write through `VIBEDB_QUALIFICATION_ABANDON_DECISION`;
+  the `ALTER TABLE` waits while it is prepared and completes once the
+  recovery driver has settled it). A write that reaches the group while an
+  `ADD COLUMN` holds its drain can make that `ALTER TABLE` fail with
+  `XX000` (its target build reports `schemainstall: request conflicts with
+  durable state`). A committed table retirement keeps its drains active until
   the group is reclaimed. Splits and replica moves take no route gate: a
   split waits at its seal while the source holds exactly-once sessions
   (`sessions_held`), and both a split's seal and a move's ownership step

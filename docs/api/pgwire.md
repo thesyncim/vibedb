@@ -102,7 +102,12 @@ SELECT pg_stat_statements_reset();
   `REFERENCES`/`FOREIGN KEY`, `SERIAL`, `GENERATED ... AS IDENTITY`,
   `GENERATED ALWAYS AS (...) STORED`, composite or missing primary keys,
   `USING`, every `ALTER TABLE` action except `ADD COLUMN`, sequences, and DDL
-  inside a block. The embedded engine implements all of these.
+  inside a block. The embedded engine implements all of these. A schema DDL
+  or `DROP TABLE` returns only after every transaction prepared on the
+  table's groups has settled; while it drains a group, a write that would
+  prepare or apply there fails with `40001` and succeeds when retried after
+  the DDL returns
+  ([exactly-once writes](../design/exactly-once-writes.md)).
 - **Read policy:** `SET vibedb.read_policy = 'strong' | 'follower' | 'stale'`
   (case-insensitive, default `strong`; also `SHOW`, `RESET`, `RESET ALL`,
   `DISCARD ALL`, and the startup packet). `follower` serves the session's

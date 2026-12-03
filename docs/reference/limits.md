@@ -143,6 +143,7 @@ killer and `EMFILE` remain the hard ceilings.
 | RF3 SQL point-read charge | the tier reservation (first tier 1 MiB); the located row's value bytes are added before it is copied, never the relation's document bound. A reservation larger than the SQL budget is refused as a buffer bound; a full budget as an admission bound | invariant |
 | RF3 frame-budget refusal | a request frame the in-flight frame budget cannot hold is read and discarded unparsed and answered with a state-free `FrameBudget` refusal; the connection stays open | invariant |
 | Replicated command / result / user relations / mutations | 16 MiB / 16 MiB / 59 / 65,536 | hard |
+| Request-ledger admission per request | head + open-request row + plan + largest wave command + fixed future rows: 11,301 B for the two-target test write, so the development budget (64 MiB capacity, 8 MiB cleanup reserve) admits 5,195 concurrent requests | derived |
 | Frontend client conns / shard pool conns / RF3 control / retired-source control | 1,024 (64 hs) / 4,096 (64 hs) / 256 (32 hs) / 32 (8 hs) | default |
 | Control req/resp / `--wait` / rebalance defaults | 1 MiB / 4 MiB / 24 h / 4,096 moves & 1 GiB | hard / default |
 | Migration rates: CPU & disk / net / active / workspace | 64 MiB/s (4 MiB) / 32 MiB/s (2 MiB) / 2 / 16 MiB | default |
