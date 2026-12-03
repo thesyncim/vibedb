@@ -90,6 +90,12 @@ type session struct {
 	activityState    string
 	activityQuery    string
 
+	// idleSessionTimeout and idleInTxTimeout cache idle_session_timeout and
+	// idle_in_transaction_session_timeout so the message loop never parses a
+	// setting per message.
+	idleSessionTimeout time.Duration
+	idleInTxTimeout    time.Duration
+
 	// implicitExtended records the transaction opened for an extended-query
 	// batch. An explicit BEGIN leaves it false and therefore survives Sync.
 	implicitExtended bool
@@ -752,19 +758,34 @@ func (s *session) wasStatementTimeout() bool {
 }
 
 func (s *session) updateCachedParam(name, value string) {
-	if name != "statement_timeout" {
+	var target *time.Duration
+	switch name {
+	case "statement_timeout":
+		target = &s.statementTimeout
+	case "idle_session_timeout":
+		target = &s.idleSessionTimeout
+	case "idle_in_transaction_session_timeout":
+		target = &s.idleInTxTimeout
+	default:
 		return
 	}
+	*target = 0
 	if value == "" || value == "0" {
-		s.statementTimeout = 0
 		return
 	}
-	ms, err := parsePGDurationMillis(value)
-	if err != nil || ms <= 0 {
-		s.statementTimeout = 0
-		return
+	if ms, err := parsePGDurationMillis(value); err == nil && ms > 0 {
+		*target = time.Duration(ms) * time.Millisecond
 	}
-	s.statementTimeout = time.Duration(ms) * time.Millisecond
+}
+
+// initialParam is the value a fresh session has and RESET restores. Every
+// setting starts at its fixed initial value except idle_session_timeout,
+// whose initial value is the server's IdleSessionTimeout.
+func (s *session) initialParam(name string, p *parameter) string {
+	if name == "idle_session_timeout" && s.server.opts.IdleSessionTimeout > 0 {
+		return strconv.FormatInt(s.server.opts.IdleSessionTimeout.Milliseconds(), 10) + "ms"
+	}
+	return p.initial
 }
 
 func (s *session) durationParam(name string) time.Duration {
@@ -1036,8 +1057,9 @@ func (s *session) startup() error {
 // negotiate consumes the startup packet's parameter list and authenticates.
 func (s *session) negotiate(body []byte) error {
 	for name, p := range parameters {
-		s.params[name] = p.initial
-		s.updateCachedParam(name, p.initial)
+		initial := s.initialParam(name, p)
+		s.params[name] = initial
+		s.updateCachedParam(name, initial)
 	}
 	f := fields{b: body}
 	for {
@@ -1280,6 +1302,12 @@ func (s *session) nextAuthReply() ([]byte, error) {
 	deadline(s.conn, s.conn.SetReadDeadline, s.server.opts.ReadTimeout)
 	tag, body, err := s.r.next(maxStartupPacket)
 	if err != nil {
+		if isTimeout(err) {
+			// The startup packet named a protocol the client speaks, so it
+			// is told why it is being closed.
+			return nil, fatal(sqlstateProtocolViolation, fmt.Sprintf(
+				"terminating connection: authentication did not complete within %s", s.server.opts.ReadTimeout))
+		}
 		return nil, err
 	}
 	if tag != msgPasswordOrSASL {
@@ -1300,20 +1328,19 @@ func (s *session) loop() error {
 				return err
 			}
 		}
-		readTimeout := s.server.opts.IdleTimeout
-		idleInTx := false
+		// The wait for the next message is bounded only by the session's own
+		// idle settings, as in PostgreSQL: idle_in_transaction_session_timeout
+		// inside a transaction block and idle_session_timeout outside one.
+		// With both at zero a session waits indefinitely and TCP keepalive
+		// finds a dead peer.
+		wait, waitKind := s.idleSessionTimeout, waitIdleSession
 		if txStatus != statusIdle {
-			if txTimeout := s.durationParam("idle_in_transaction_session_timeout"); txTimeout > 0 {
-				if readTimeout <= 0 || txTimeout < readTimeout {
-					readTimeout = txTimeout
-					idleInTx = true
-				}
-			}
+			wait, waitKind = s.idleInTxTimeout, waitIdleInTransaction
 		}
 		if idleClean && s.notifyListenCount > 0 && s.r.buffered() == 0 {
 			var idleDeadline time.Time
-			if readTimeout > 0 {
-				idleDeadline = time.Now().Add(readTimeout)
+			if wait > 0 {
+				idleDeadline = time.Now().Add(wait)
 			}
 			for s.r.buffered() == 0 {
 				s.notifyMu.Lock()
@@ -1340,15 +1367,18 @@ func (s *session) loop() error {
 				if peekErr == nil {
 					break
 				}
-				var ne net.Error
-				if woken && errors.As(peekErr, &ne) && ne.Timeout() {
-					if err := s.flushNotifications(); err != nil {
-						return err
+				if isTimeout(peekErr) {
+					if woken {
+						if err := s.flushNotifications(); err != nil {
+							return err
+						}
 					}
 					if !idleDeadline.IsZero() && !time.Now().Before(idleDeadline) {
-						return peekErr
+						return s.die(s.timeoutError(waitKind))
 					}
-					continue
+					if woken {
+						continue
+					}
 				}
 				if s.terminated || errors.Is(peekErr, io.EOF) {
 					return nil
@@ -1356,19 +1386,14 @@ func (s *session) loop() error {
 				return peekErr
 			}
 		}
-		deadline(s.conn, s.conn.SetReadDeadline, readTimeout)
-		tag, body, err := s.r.next(maxMessageBody)
+		tag, body, err := s.nextMessage(maxMessageBody, wait, waitKind)
 		if err != nil {
 			if s.terminated || errors.Is(err, io.EOF) {
 				return nil
 			}
-			var ne net.Error
-			if idleInTx && errors.As(err, &ne) && ne.Timeout() {
-				// Clear read deadline before writing the FATAL ErrorResponse so
-				// the client receives SQLSTATE 25P03 before EOF.
-				deadline(s.conn, s.conn.SetReadDeadline, 0)
-				return s.die(fatal(sqlstateIdleInTransactionTimeout,
-					"terminating connection due to idle-in-transaction timeout"))
+			var expired *pgError
+			if errors.As(err, &expired) {
+				return s.die(expired)
 			}
 			return err
 		}
@@ -1379,6 +1404,66 @@ func (s *session) loop() error {
 			return nil
 		}
 	}
+}
+
+// waitKind names the bound on the wait for a frontend message, and so the
+// FATAL a session sends when that wait expires.
+type waitKind uint8
+
+const (
+	waitIdleSession waitKind = iota
+	waitIdleInTransaction
+	waitCopyData
+)
+
+// nextMessage reads one frontend message. wait bounds the wait for its first
+// byte, zero meaning no bound; once that byte has arrived the rest of the
+// message must arrive within the server's MessageReadTimeout. Splitting the
+// two is what lets an idle session wait indefinitely while a client that sends
+// half a message and stops is still cut off. An expiry returns the FATAL
+// *pgError the caller sends before closing, never a bare transport error, so
+// no timeout ends a session silently.
+func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte, []byte, error) {
+	if s.r.buffered() == 0 {
+		deadline(s.conn, s.conn.SetReadDeadline, wait)
+		if _, err := s.r.br.Peek(1); err != nil {
+			if wait > 0 && isTimeout(err) {
+				return 0, nil, s.timeoutError(kind)
+			}
+			return 0, nil, err
+		}
+	}
+	deadline(s.conn, s.conn.SetReadDeadline, s.server.opts.MessageReadTimeout)
+	tag, body, err := s.r.next(max)
+	if err != nil && isTimeout(err) {
+		deadline(s.conn, s.conn.SetReadDeadline, 0)
+		return 0, nil, fatal(sqlstateProtocolViolation, fmt.Sprintf(
+			"terminating connection: a frontend message did not arrive within %s of its first byte",
+			s.server.opts.MessageReadTimeout))
+	}
+	return tag, body, err
+}
+
+// timeoutError is the FATAL for an expired wait. It clears the expired read
+// deadline so nothing else on the connection inherits it.
+func (s *session) timeoutError(kind waitKind) *pgError {
+	deadline(s.conn, s.conn.SetReadDeadline, 0)
+	switch kind {
+	case waitIdleInTransaction:
+		return fatal(sqlstateIdleInTransactionTimeout,
+			"terminating connection due to idle-in-transaction timeout")
+	case waitCopyData:
+		return fatal(sqlstateProtocolViolation, fmt.Sprintf(
+			"terminating connection: no COPY data arrived within %s", s.server.opts.MessageReadTimeout))
+	default:
+		return fatal(sqlstateIdleSessionTimeout,
+			"terminating connection due to idle-session timeout")
+	}
+}
+
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // dispatch decodes and handles one frontend message.
@@ -3207,7 +3292,7 @@ func (s *session) applySet(cmd setCommand) error {
 				continue
 			}
 			s.saveTxParam(name, inTx, cmd.local)
-			s.setParameter(name, p, p.initial)
+			s.setParameter(name, p, s.initialParam(name, p))
 		}
 		return nil
 	}
@@ -3217,7 +3302,7 @@ func (s *session) applySet(cmd setCommand) error {
 	}
 	value := cmd.value
 	if cmd.reset {
-		value = p.initial
+		value = s.initialParam(canonical, p)
 	} else if p.check != nil {
 		if err := p.check(value); err != nil {
 			return newError(sqlstateInvalidParameterValue, err.Error())

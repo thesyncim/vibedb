@@ -92,6 +92,7 @@ const (
 	sqlstateNoActiveTransaction           = "25P01"
 	sqlstateFailedTransaction             = "25P02"
 	sqlstateIdleInTransactionTimeout      = "25P03"
+	sqlstateIdleSessionTimeout            = "57P05"
 	sqlstateInvalidSavepointSpecification = "3B001"
 	sqlstateActiveSQLTransaction          = "25001"
 	sqlstateReadOnlyTransaction           = "25006"
