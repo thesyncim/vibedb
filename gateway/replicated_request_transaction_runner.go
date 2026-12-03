@@ -311,6 +311,10 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 		return DurableRequestTerminalResult{}, err
 	}
 	stage = "coordinator decision"
+	if execution.Recipe.TargetCount > 1 && !progress.state.conflict && progress.state.refusal == 0 &&
+		qualificationAbandonDecision() {
+		return DurableRequestTerminalResult{}, errDurableRequestQualificationAbandoned
+	}
 	if err = progress.decide(ctx, coordinator, coordinatorRoute, uint64(descriptor.SegmentCount)); err != nil {
 		return DurableRequestTerminalResult{}, err
 	}

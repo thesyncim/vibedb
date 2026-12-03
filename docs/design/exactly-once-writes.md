@@ -73,7 +73,15 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   arrives while the drain is pending or active votes no (SQLSTATE 40001 to
   the client), so new transactions never starve a drain and no wave of a
   prepared transaction waits behind one. Release-direction commands are
-  never refused. A committed table retirement keeps its drains active until
+  never refused. An online `ALTER TABLE ... ADD COLUMN` meets a prepared
+  transaction before its drain: the shadow copy it builds on every replica
+  ahead of `BeginExclusive` is refused while the group holds a transaction
+  intent, and is retried until none remains, so the gate is not drained
+  until the transaction settles
+  (`TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite` abandons a
+  prepared two-group write through `VIBEDB_QUALIFICATION_ABANDON_DECISION`
+  and checks the ALTER completes only after the recovery driver settles
+  it). A committed table retirement keeps its drains active until
   the group is reclaimed. Splits and replica moves take no route gate: a
   split waits at its seal while the source holds exactly-once sessions
   (`sessions_held`), and both a split's seal and a move's ownership step
