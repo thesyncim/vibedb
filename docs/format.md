@@ -140,7 +140,8 @@ builds fail closed.
   manifest and authority digests, target count, contract digest, and
   ledger-home group. The pin command is 493 bytes and the pin record 649.
   The request ledger's open-request index (prefix `0x46`) holds one row per
-  head that is not yet Terminal (Planning, Expired, Sealed or Prepared): a
+  head that is not yet Terminal (Planning, Expired or Sealed; a head passes
+  through Prepared only inside the one PrepareReleaseComplete entry): a
   122-byte key (prefix, 32-byte
   ledger home, 89-byte canonical request key) and a 1-byte constant value. It
   is written in the Create batch and deleted in the Complete or
@@ -167,7 +168,30 @@ builds fail closed.
   budgets. Each applies as the commands it replaces (BeginPayloadBuild,
   StagePayloadChunk and SealPayload; RecordRoutePinReleased and the first
   CleanupPayload chunk), in order and in one entry, and leaves the same
-  records.
+  records. CreateAcquireExecutionPin (ledger operation 29, head revision
+  from absent to 1, as Create) carries a Sealed Create head followed by the
+  493-byte execution-pin Acquire command; its subject is SHA-256 over the
+  domain `vibedb/request-ledger/create-acquire-execution-pin\x00`, the
+  terminal contract digest and the SHA-256 of the pin command. It applies
+  Create and then the Acquire, which must name the proposing gateway as
+  authority and controller and the ledger-home group; the pin record's
+  authority digest is SHA-256 over `vibedb/execution-pin/ledger-acquire\x00`
+  and the pin command, and its last command digest is the SHA-256 of the pin
+  command. That pin record therefore differs from the one Create followed by
+  a pin-session Acquire would leave in exactly six fields, by design: its
+  acquire, lease and last applied indexes are the one entry's index (the
+  sequence has two entries), and its acquire authority, current authority and
+  last command digests are taken over the pin command (there is no session
+  envelope to take them over). Its ledger records equal the sequence's. An
+  Acquire it refuses writes nothing; over a head that already matches the
+  Create, it answers as Create's exact duplicate and writes nothing. PrepareReleaseComplete
+  (ledger operation 30, head revision CAS to revision plus three) carries a
+  little-endian 4-byte length, the prepared terminal record and the
+  schema-pin release proposal; its subject is SHA-256 over the domain
+  `vibedb/request-ledger/prepare-release-complete\x00`, the prepared digest
+  and the release record digest. It applies PrepareTerminal,
+  ReleaseSchemaPin and Complete in order, Complete with the terminal record
+  derived from the release proof the same entry installs.
 - **Golden fixtures:** `internal/storeio/testdata/format0` holds byte-exact
   current-grammar fixtures (test oracles only, not backward-compatibility
   guarantees).

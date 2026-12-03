@@ -46,11 +46,13 @@ const (
 	OperationRetireExpiredPlanning
 	OperationStageSinglePayload
 	OperationReleaseRoutePinCleanupPayload
+	OperationCreateAcquireExecutionPin
+	OperationPrepareReleaseComplete
 
 	// LastOperation is the sole inclusive admission bound for the current
 	// request-ledger command grammar. Integrations must not duplicate a numeric
 	// operation ceiling in completion or apply validation.
-	LastOperation = OperationReleaseRoutePinCleanupPayload
+	LastOperation = OperationPrepareReleaseComplete
 )
 
 type Command struct {
@@ -136,6 +138,9 @@ type CommandView struct {
 	advanceRelease  AdvanceReleaseView
 	singlePayload   SinglePayloadView
 	releaseCleanup  ReleaseCleanupView
+	createAcquire   CreateAcquireView
+	// prepareReleaseComplete is the fused terminal payload.
+	prepareReleaseComplete PrepareReleaseCompleteView
 }
 
 func (view CommandView) Bytes() []byte { return view.raw[:len(view.raw):len(view.raw)] }
@@ -459,6 +464,34 @@ func OpenCommandInto(raw []byte, stepScratch []StepRef) (CommandView, error) {
 				err = ErrCorrupt
 			}
 		}
+	case OperationCreateAcquireExecutionPin:
+		view.createAcquire, err = openCreateAcquire(payload)
+		if err == nil {
+			head := view.createAcquire.Head
+			home, homeErr := Home(head.Key)
+			if homeErr != nil || home != command.Home || head.Revision != command.Revision ||
+				head.KeyDigest != command.KeyDigest || head.RequestDigest != command.RequestDigest ||
+				head.PlanRoot != command.PlanRoot ||
+				CreateAcquireDigest(head, view.createAcquire.PinCommand) != command.SubjectDigest {
+				err = ErrCorrupt
+			}
+		}
+	case OperationPrepareReleaseComplete:
+		view.prepareReleaseComplete, err = openPrepareReleaseComplete(payload)
+		if err == nil {
+			fused := view.prepareReleaseComplete
+			subject, digestErr := PrepareReleaseCompleteDigest(fused.Prepared, fused.Release)
+			if digestErr != nil || subject != command.SubjectDigest ||
+				fused.Prepared.KeyDigest != command.KeyDigest ||
+				fused.Prepared.RequestDigest != command.RequestDigest ||
+				fused.Prepared.PlanRoot != command.PlanRoot ||
+				fused.Release.KeyDigest != command.KeyDigest ||
+				fused.Release.RequestDigest != command.RequestDigest ||
+				fused.Release.PlanRoot != command.PlanRoot ||
+				fused.Prepared.Revision != command.ExpectedRevision+1 {
+				err = ErrCorrupt
+			}
+		}
 	case OperationAdvanceBeginRoutePinRelease:
 		view.advanceRelease, err = OpenAdvanceRelease(payload)
 		if err == nil {
@@ -495,12 +528,16 @@ func validateCommandShape(command Command) error {
 		return ErrCorrupt
 	}
 	if command.Operation == OperationCreate || command.Operation == OperationBeginPayloadBuild ||
-		command.Operation == OperationOpenIssuerLane {
+		command.Operation == OperationOpenIssuerLane || command.Operation == OperationCreateAcquireExecutionPin {
 		if command.ExpectedRevision != 0 || command.Revision != 1 {
 			return ErrRevision
 		}
 	} else if command.Operation == OperationStageSinglePayload {
 		if command.ExpectedRevision != 0 || command.Revision != 3 {
+			return ErrRevision
+		}
+	} else if command.Operation == OperationPrepareReleaseComplete {
+		if command.ExpectedRevision >= ^uint64(0)-2 || command.Revision != command.ExpectedRevision+3 {
 			return ErrRevision
 		}
 	} else if command.Operation == OperationRecordRoutePinAcquiredPutPending ||
@@ -539,6 +576,7 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 	_, _ = hash.Write([]byte("restart-admits-planning-expiry-row;resident-inline-plan-once;"))
 	_, _ = hash.Write([]byte("retire-cleaned-expired-planning-deletes-head-installs-collected-not-executed-ack-releases-reservation;"))
 	_, _ = hash.Write([]byte("fused-single-chunk-payload-build-stage-seal;fused-route-release-first-payload-cleanup;"))
+	_, _ = hash.Write([]byte("fused-inline-create-execution-pin-acquire;fused-prepare-terminal-pin-release-complete;"))
 	_, _ = hash.Write(notExecutedDomain)
 	for _, magic := range [...][4]byte{
 		commandMagic, headMagic, pageMagic, planMagic, pageBatchMagic,
@@ -610,6 +648,7 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		uint64(OperationAdvanceBeginRoutePinRelease),
 		uint64(OperationRetireExpiredPlanning), RetireExpiredRequestBytes,
 		uint64(OperationStageSinglePayload), uint64(OperationReleaseRoutePinCleanupPayload),
+		uint64(OperationCreateAcquireExecutionPin), uint64(OperationPrepareReleaseComplete),
 		uint64(RoutePinAcquiring), uint64(RoutePinAcquired),
 		uint64(RoutePinReleasing), uint64(RoutePinReleased),
 		uint64(SchemaPinReleaseProposal), uint64(SchemaPinReleased),

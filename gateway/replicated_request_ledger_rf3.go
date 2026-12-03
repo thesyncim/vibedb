@@ -65,7 +65,8 @@ func (client *ReplicatedRequestLedgerRF3) Apply(
 	}
 	route := home.borrowedRoute()
 	var attempt [32]byte
-	if view.Operation == requestledger.OperationCreate {
+	if view.Operation == requestledger.OperationCreate ||
+		view.Operation == requestledger.OperationCreateAcquireExecutionPin {
 		// A new caller must reach the inner Create CAS, not join a previous
 		// caller's outer proposal waiter and inherit its Created=true result.
 		// Transport retries below retain this same envelope byte-for-byte.

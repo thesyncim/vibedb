@@ -38,13 +38,18 @@ type DurableRequestWave struct {
 	// Observation is the head and payload-build rows this wave's admission
 	// read; staging reuses them instead of reading them again.
 	Observation *DurableRequestPayloadObservation
-	Build       requestledger.PayloadBuildRecord
-	Step        requestledger.StepRef
-	Ordinal     uint64
-	Target      []byte
-	Command     []byte
-	Transition  uint32
-	Cursor      []byte
+	// SettledRoutePin is the record digest of the released route pin whose
+	// session this same drive already retired and released at the end of the
+	// previous wave. Only that exact record skips the previous-wave cleanup;
+	// any other drive (a takeover, a replay) carries none and cleans it.
+	SettledRoutePin requestledger.Digest
+	Build           requestledger.PayloadBuildRecord
+	Step            requestledger.StepRef
+	Ordinal         uint64
+	Target          []byte
+	Command         []byte
+	Transition      uint32
+	Cursor          []byte
 	// Settle derives result-dependent protocol state only after Command has an
 	// authenticated completion. Exactly one of Settle or the fixed
 	// Transition/Cursor pair is accepted.
@@ -64,6 +69,10 @@ type DurableRequestWaveResult struct {
 	// PayloadBuildDeleted reports that the release CAS also ran the final
 	// payload-cleanup chunk, deleting the wave's build row.
 	PayloadBuildDeleted bool
+	// SettledRoutePin is the record digest of the released route pin whose
+	// session cleanup this call completed; the next wave of the same drive
+	// passes it back as DurableRequestWave.SettledRoutePin.
+	SettledRoutePin requestledger.Digest
 }
 
 type durableRequestWaveProposer interface {
@@ -305,7 +314,9 @@ func (runner *DurableRequestLifecycleRunner) runAdmittedWave(ctx context.Context
 				return DurableRequestWaveResult{}, err
 			}
 			observation, readErr := runner.readWaveObservation(ctx, wave, routePin, readApplied)
-			return DurableRequestWaveResult{Observation: observation, Revision: head.Revision}, readErr
+			return DurableRequestWaveResult{
+				Observation: observation, Revision: head.Revision, SettledRoutePin: routePin.RecordDigest,
+			}, readErr
 		}
 		beforeAdvance = head.NextStepOrdinal == wave.Ordinal
 		afterAdvance = wave.Ordinal != ^uint64(0) && head.NextStepOrdinal == wave.Ordinal+1 &&
@@ -320,9 +331,13 @@ func (runner *DurableRequestLifecycleRunner) runAdmittedWave(ctx context.Context
 			head.OutstandingRoutePinDigest == (requestledger.Digest{}) {
 			stage = "prior session cleanup"
 			// The released row remains the exact session-cleanup witness. Never
-			// replace it until a replayable retirement/release has settled.
-			if err := runner.cleanupRouteGateSession(ctx, wave, routePin); err != nil {
-				return DurableRequestWaveResult{}, err
+			// replace it until a replayable retirement/release has settled. The
+			// drive that ran the previous wave already settled it for exactly
+			// this record; every other drive retires and releases it here.
+			if !durableRequestRoutePinCleanupSettled(wave, routePin) {
+				if err := runner.cleanupRouteGateSession(ctx, wave, routePin); err != nil {
+					return DurableRequestWaveResult{}, err
+				}
 			}
 			routePin = requestledger.RoutePinRecord{}
 		}
@@ -652,8 +667,19 @@ func (runner *DurableRequestLifecycleRunner) runAdmittedWave(ctx context.Context
 	}
 	return DurableRequestWaveResult{
 		Observation: observation, Revision: head.Revision, Head: releasedHead,
-		PayloadBuildDeleted: payloadBuildDeleted,
+		PayloadBuildDeleted: payloadBuildDeleted, SettledRoutePin: routePin.RecordDigest,
 	}, nil
+}
+
+// durableRequestRoutePinCleanupSettled reports that this drive's previous
+// wave returned only after retiring and releasing the session of exactly this
+// released route-pin record. The record digest binds the session (its command
+// and completion) and the wave ordinal, so a replaced or different record
+// never matches.
+func durableRequestRoutePinCleanupSettled(wave DurableRequestWave, routePin requestledger.RoutePinRecord) bool {
+	return wave.SettledRoutePin != (requestledger.Digest{}) &&
+		routePin.Phase == requestledger.RoutePinReleased &&
+		routePin.RecordDigest == wave.SettledRoutePin
 }
 
 // releaseRoutePin records the released route pin. When the wave staged a

@@ -462,7 +462,7 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 	systemSnapshot, relationSnapshots := m.liveBundleApplyCutLocked()
 	if command.Kind() == replication.CommandRequestLedger {
 		ledgerPlan, planErr := m.planRequestLedgerCommand(
-			command, meta.Index, m.state, systemSnapshot,
+			command, meta.Index, entryCommitClock(m.state.CommitClock, meta), m.state, systemSnapshot,
 		)
 		err = planErr
 		if err != nil {
@@ -904,7 +904,7 @@ func (m *Machine) AdmitCommand(data []byte) error {
 	systemBase, relationSnapshots := m.liveBundleApplyCutLocked()
 	if command.Kind() == replication.CommandRequestLedger {
 		ledgerPlan, planErr := m.planRequestLedgerCommand(
-			command, m.state.Applied+1, m.state, systemBase,
+			command, m.state.Applied+1, m.state.CommitClock, m.state, systemBase,
 		)
 		if planErr != nil {
 			if errors.Is(planErr, ErrAdmissionBound) {
