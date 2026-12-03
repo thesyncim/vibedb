@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -388,5 +389,105 @@ func TestRF3OvertakenFirstWaveCompletesOnRetry(t *testing.T) {
 	}
 	if fixture.requestOpen(t, ctx, key) {
 		t.Fatal("the committed request is still open")
+	}
+}
+
+// TestRF3RecoverySettlesAnAbandonedOvertakenRequest: a write's first wave on
+// a group is overtaken by an ownership step and its client gives up; nobody
+// executes it again. The production recovery driver, under the catalog that
+// names the step, settles the request within the recovery bound of the pin
+// lease its gateway held: the request closes and its rows agree. Each case
+// overtakes a different first wave: a single-group write's fused
+// coordinator begin, and a two-group write's participant stage-prepare.
+func TestRF3RecoverySettlesAnAbandonedOvertakenRequest(t *testing.T) {
+	for _, shape := range []struct {
+		name      string
+		groups    []int
+		overtaken func(coordinator, group int, operation distributedtxn.ReplicatedOperation) bool
+	}{
+		{name: "single-group-begin", groups: []int{0},
+			overtaken: func(_, group int, operation distributedtxn.ReplicatedOperation) bool {
+				return group == 0 && slices.Contains(overtakenBegin, operation)
+			}},
+		{name: "two-group-participant-prepare", groups: []int{0, 1},
+			overtaken: func(coordinator, group int, operation distributedtxn.ReplicatedOperation) bool {
+				return operation == distributedtxn.ReplicatedStagePrepareTarget && group != coordinator
+			}},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			fixture := newOvertakenWaveRF3(t, ctx)
+			fixture.recovery = startRF3RecoveryDriver(t, ctx, fixture.cluster, fixture.snapshot, fixture.ackKey)
+			rows := make(map[int]string, len(shape.groups))
+			query := make([]gateway.Query, 0, len(shape.groups))
+			for _, group := range shape.groups {
+				rows[group] = fmt.Sprintf("abandoned-%d", group)
+				query = append(query, overtakenWaveUpdate(group, rows[group], "a"))
+			}
+			fixture.seed(t, ctx, rows)
+
+			lost := fixture.newGateway(t)
+			coordinator := -1
+			fired := make(chan struct{})
+			var once sync.Once
+			lost.client.mu.Lock()
+			lost.client.beforeTransaction = func(group int, operation distributedtxn.ReplicatedOperation) {
+				if slices.Contains(overtakenBegin, operation) && coordinator < 0 {
+					coordinator = group
+				}
+				if !shape.overtaken(coordinator, group, operation) {
+					return
+				}
+				once.Do(func() {
+					fixture.step(t, ctx, group, nil)
+					close(fired)
+				})
+			}
+			lost.client.mu.Unlock()
+			key := fixture.freshKey(t, ctx)
+			_, err := lost.sql.Execute(fixture.callerContext(t, ctx, key), key, fixture.tenant, query)
+			gaveUp := time.Now()
+			select {
+			case <-fired:
+			default:
+				t.Fatalf("no first wave was overtaken; the write returned %v", err)
+			}
+			if err == nil {
+				t.Fatal("a wave sent under replaced fences applied")
+			}
+			// The client never retries. The driver learns the step's catalog
+			// the way every gateway does.
+			fixture.publish(t, fixture.recovery.gateway)
+			record, found := fixture.pinRecord(t, ctx, key)
+			if !found || record.Status != executionpin.StatusActive {
+				t.Fatalf("abandoned request's pin found=%t record %+v, want it active", found, record)
+			}
+			renewed := record.LeaseRevision >= 2 && record.LeaseExpiry > record.AcquireLeaseExpiry
+			bound := rf3RecoveryBound(renewed)
+			deadline := gaveUp.Add(2 * bound)
+			for fixture.requestOpen(t, ctx, key) {
+				if time.Now().After(deadline) {
+					t.Fatalf("the abandoned request is still open %v after its client gave up (bound %v); recovery %+v; last attempt: %s",
+						time.Since(gaveUp), bound, fixture.recovery.Snapshot(), fixture.recovery.lastAttempt(key))
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			settled := time.Since(gaveUp)
+			committed := 0
+			for _, group := range shape.groups {
+				value, err := fixture.pointValue(t, ctx, group, rows[group])
+				if err != nil {
+					t.Fatalf("read %s: %v", rows[group], err)
+				}
+				if strings.Contains(value, `"v":"a"`) {
+					committed++
+				}
+			}
+			if committed != 0 && committed != len(shape.groups) {
+				t.Fatalf("settled rows disagree: %d of %d committed", committed, len(shape.groups))
+			}
+			t.Logf("settled in %v (bound %v), committed=%t", settled, bound, committed != 0)
+		})
 	}
 }

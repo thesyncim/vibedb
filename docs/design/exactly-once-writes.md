@@ -133,8 +133,9 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   (`TestDurableRequestPrepareWrongShardAbortsTheRequest`). The fault-free
   write is unchanged in proposals and round trips. The end-to-end tests are
   `TestRF3OvertakenFirstWaveCompletesOnRetry`,
-  `TestRF3AppliedWaveWithLostReplyIsAnsweredAfterOwnershipStep`
-  and `TestRF3RacingDriversSettleAnOvertakenWaveOnce`.
+  `TestRF3AppliedWaveWithLostReplyIsAnsweredAfterOwnershipStep`,
+  `TestRF3RacingDriversSettleAnOvertakenWaveOnce` and, with no client
+  retry, `TestRF3RecoverySettlesAnAbandonedOvertakenRequest`.
   Schema DDL and table retirement drain each group with the exclusive gate
   (`BeginExclusive`/`ReleaseExclusive`). Every active transaction control
   on the group holds that drain pending (`HeldTransactions` is the group's
