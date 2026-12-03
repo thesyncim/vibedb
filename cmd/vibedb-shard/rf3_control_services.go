@@ -95,9 +95,8 @@ func newRF3ReplicaActionControl(journal replicaaction.Journal, owner replicaacti
 				return true
 			}
 			// A fenced source is deliberately omitted from runtime/transport
-			// admission on restart. Only its durable retirement tombstone may
-			// answer a retry; the retry may name the catalog's older runtime
-			// incarnation because an unhosted source cannot be observed.
+			// admission on restart. Only its durable retirement tombstone for
+			// the identical request identity may answer a retry.
 			if request.Kind != replicaaction.SourceRetirement {
 				return false
 			}

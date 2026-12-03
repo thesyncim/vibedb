@@ -761,11 +761,12 @@ func TestGatewayReplicaRemoteActionsBuildExactOwnershipAndRetirementFences(t *te
 	if err = remote.ProposeReplicaMoveOwnership(t.Context(), operation, step, route, command); err != nil {
 		t.Fatal(err)
 	}
+	// The leader is named by durable identity; its incarnation and term are
+	// observations it binds itself, so neither is in the request.
 	if actions.node != leader.Node || actions.request.Kind != replicaaction.OwnershipTransition ||
-		actions.request.Fence.Term != 17 || actions.request.SourceMember != 1 ||
+		actions.request.Fence.Term != 0 || actions.request.SourceMember != 1 ||
 		actions.request.TargetMember != 4 || actions.request.Fence.MemberID != leader.Member ||
-		actions.request.Fence.StoreID != leader.StoreID ||
-		actions.request.Fence.NodeIncarnation != leader.NodeIncarnation+1 {
+		actions.request.Fence.StoreID != leader.StoreID || actions.request.Fence.NodeIncarnation != 0 {
 		t.Fatalf("ownership request=%+v node=%x", actions.request, actions.node)
 	}
 	staleLeader := &raftservice.NotLeaderError{Status: raftmember.RuntimeStatus{
@@ -787,82 +788,47 @@ func TestGatewayReplicaRemoteActionsBuildExactOwnershipAndRetirementFences(t *te
 		t.Fatal(err)
 	}
 	if actions.node != source.Node || actions.request.Kind != replicaaction.SourceRetirement ||
-		actions.request.Fence.Command != commandFence || actions.request.Fence.Term != 22 {
+		actions.request.Fence.Command != commandFence || actions.request.Fence.Term != 22 ||
+		actions.request.Fence.StoreID != source.StoreID || actions.request.Fence.NodeIncarnation != 0 {
 		t.Fatalf("retirement request=%+v node=%x", actions.request, actions.node)
 	}
 	locators, locatorErr := replicaaction.OpenRetirementLocators(actions.request.Command)
 	if locatorErr != nil || len(locators) != 3 || locators[0].Member != 2 || locators[1].Member != 3 || locators[2].Member != 4 || locators[2].Address != "127.0.0.1:14004" {
 		t.Fatalf("retirement discovery locators=%+v err=%v", locators, locatorErr)
 	}
-
 }
 
-func TestGatewayRetirementRefreshesSourceOnlyAfterUnknownAction(t *testing.T) {
+// Retire-source is one action round trip per attempt. The request carries no
+// catalog runtime incarnation that a source restart could make stale, so the
+// controller never observes the source to refresh one, and a retry after an
+// unknown outcome resends the identical request.
+func TestGatewayRetirementIsOneIdenticalActionPerAttempt(t *testing.T) {
 	group := raftmember.GroupKey{ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
 		TopologyRecoveryEpoch: 3, ShardIncarnation: [16]byte{4}, GroupID: [16]byte{5}}
-	store := [16]byte{9}
 	command := raftservice.CommandFence{ReplicaSetVersion: 11, ActivePolicyGeneration: 2,
 		ProtectionEpoch: 3, OwnershipEpoch: 4, SchemaGeneration: 5, RoutingVersion: 6,
 		RouteGeneration: 7, RelationManifestDigest: [32]byte{8}}
-	source := gateway.ReplicatedEndpoint{Member: 1, Node: [16]byte{1}, StoreID: store, NodeIncarnation: 1}
+	source := gateway.ReplicatedEndpoint{Member: 1, Node: [16]byte{1}, StoreID: [16]byte{9}, NodeIncarnation: 1}
 	target := gateway.ReplicatedEndpoint{Member: 4, Node: [16]byte{4}}
-	state := replicatedstate.State{Binding: replicatedstate.Binding{
-		ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
-		TopologyRecoveryEpoch: group.TopologyRecoveryEpoch, ShardIncarnation: group.ShardIncarnation,
-		GroupID: group.GroupID, AllocationGeneration: 6,
-	}}
-	observation := replicacontrol.Observation{Status: raftmember.RuntimeStatus{MemberID: source.Member},
-		StoreID: store, NodeIncarnation: 2,
-		Publication: raftmodel.Publication{ReplicaSetVersion: command.ReplicaSetVersion - 1}, State: state}
 	actions := &gatewayTestActionClient{queued: []error{replicaaction.ErrOutcomeUnknown}}
-	var observedRequest replicacontrol.Request
-	remote := gatewayReplicaRemoteActions{actions: actions,
-		observer: gatewayTestObservationClient{observation: observation, request: &observedRequest}}
+	remote := gatewayReplicaRemoteActions{actions: actions}
 	request := rebalanceexec.SourceRetirementRequest{Operation: rebalance.OperationID{10}, Step: [32]byte{11},
-		Group: group, AllocationGeneration: state.Binding.AllocationGeneration, Command: command,
-		Source: source, Target: target, Term: 12}
+		Group: group, AllocationGeneration: 6, Command: command, Source: source, Target: target, Term: 12}
+	if err := remote.RetireReplicaSource(t.Context(), request); !errors.Is(err, replicaaction.ErrOutcomeUnknown) {
+		t.Fatalf("unknown attempt err=%v", err)
+	}
+	first := actions.request
+	if actions.calls != 1 || first.Fence.NodeIncarnation != 0 || first.Fence.StoreID != source.StoreID ||
+		first.Fence.MemberID != source.Member || first.Fence.Term != request.Term {
+		t.Fatalf("calls=%d request fence=%+v", actions.calls, first.Fence)
+	}
 	if err := remote.RetireReplicaSource(t.Context(), request); err != nil {
-		t.Fatalf("newer source incarnation retry: %v", err)
+		t.Fatalf("retry: %v", err)
 	}
-	if actions.calls != 2 || actions.request.Fence.NodeIncarnation != observation.NodeIncarnation {
-		t.Fatalf("action calls=%d final fence incarnation=%d", actions.calls, actions.request.Fence.NodeIncarnation)
-	}
-	if observedRequest.ExpectedReplicaSetVersion != 0 {
-		t.Fatalf("identity refresh requested membership version %d; want discovery", observedRequest.ExpectedReplicaSetVersion)
-	}
-
-	for name, mutate := range map[string]func(*replicacontrol.Observation){
-		"foreign store":     func(candidate *replicacontrol.Observation) { candidate.StoreID[0]++ },
-		"older incarnation": func(candidate *replicacontrol.Observation) { candidate.NodeIncarnation = source.NodeIncarnation },
-		"wrong member":      func(candidate *replicacontrol.Observation) { candidate.Status.MemberID++ },
-		"future publication": func(candidate *replicacontrol.Observation) {
-			candidate.Publication.ReplicaSetVersion = command.ReplicaSetVersion + 1
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			candidate := observation
-			mutate(&candidate)
-			candidateActions := &gatewayTestActionClient{queued: []error{replicaaction.ErrOutcomeUnknown}}
-			candidateRemote := gatewayReplicaRemoteActions{actions: candidateActions,
-				observer: gatewayTestObservationClient{observation: candidate}}
-			if err := candidateRemote.RetireReplicaSource(t.Context(), request); !errors.Is(err, rebalanceexec.ErrExecutionFence) {
-				t.Fatalf("mismatched source identity err=%v", err)
-			}
-			if candidateActions.calls != 1 {
-				t.Fatalf("mismatched source retried action calls=%d", candidateActions.calls)
-			}
-		})
-	}
-
-	// A source that already completed retirement may expose only the retired
-	// control mux, which has no observation handler. The exact first action
-	// attempt must still settle its durable completion.
-	completed := &gatewayTestActionClient{}
-	if err := (gatewayReplicaRemoteActions{actions: completed}).RetireReplicaSource(t.Context(), request); err != nil {
-		t.Fatalf("completed source replay: %v", err)
-	}
-	if completed.calls != 1 {
-		t.Fatalf("completed source replay calls=%d", completed.calls)
+	retry := actions.request
+	if actions.calls != 2 || retry.Fence != first.Fence || retry.Operation != first.Operation ||
+		retry.Step != first.Step || retry.SourceMember != first.SourceMember || retry.TargetMember != first.TargetMember {
+		t.Fatalf("retry calls=%d changed request %+v -> %+v", actions.calls, first, actions.request)
 	}
 }
 

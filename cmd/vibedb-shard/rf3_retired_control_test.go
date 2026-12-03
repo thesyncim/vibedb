@@ -108,15 +108,12 @@ func TestRF3RetiredControlSettlesOnlyDurablyAuthorizedRetry(t *testing.T) {
 	}
 }
 
-// The controller's retirement fence names the catalog endpoint's source
-// runtime incarnation, which trails the live runtime after any source restart:
-// its first attempt is rejected and the refreshed retry journals the live
-// incarnation. When the controller loses that retry's reply (here the source
-// restarts after the tombstone), the source is no longer hosted, so the
-// controller cannot observe it to refresh again and resends the catalog
-// incarnation. The tombstone must answer that resend, or the move never leaves
-// retire-source.
-func TestRF3RetiredControlAnswersCatalogIncarnationAfterRefreshedRetirement(t *testing.T) {
+// The controller names the source by store and member and its journaled
+// removal term, never a runtime incarnation. When it loses the reply of the
+// attempt that authorized the close and the source process then restarts
+// without adopting the retired group, the controller resends the identical
+// request; the tombstone answers it, and only it.
+func TestRF3RetiredControlAnswersIdenticalRetryAfterSourceRestart(t *testing.T) {
 	for _, state := range []replicaaction.State{replicaaction.RetirementAuthorized, replicaaction.Complete} {
 		t.Run(map[replicaaction.State]string{replicaaction.RetirementAuthorized: "authorized", replicaaction.Complete: "complete"}[state], func(t *testing.T) {
 			path := t.TempDir()
@@ -124,24 +121,17 @@ func TestRF3RetiredControlAnswersCatalogIncarnationAfterRefreshedRetirement(t *t
 			if err != nil {
 				t.Fatal(err)
 			}
-			catalog := rf3RetirementRecoveryRecord(rf3RecoveryEnrollmentIntent())
-			catalog.Request.Fence.NodeIncarnation = 1
-			// First attempt: Running at the catalog incarnation, then rejected
-			// by the owner's exact-runtime fence.
-			if err = journal.PublishReplicaAction(t.Context(), 0, catalog); err != nil {
+			record := rf3RetirementRecoveryRecord(rf3RecoveryEnrollmentIntent())
+			if err = journal.PublishReplicaAction(t.Context(), 0, record); err != nil {
 				t.Fatal(err)
 			}
-			// Refreshed attempt: rebinds to the observed live incarnation and
-			// durably authorizes the close.
-			refreshed := catalog
-			refreshed.Request.Fence.NodeIncarnation = 3
-			refreshed.Revision, refreshed.State = 2, replicaaction.RetirementAuthorized
-			if err = journal.PublishReplicaAction(t.Context(), 1, refreshed); err != nil {
+			record.Revision, record.State = 2, replicaaction.RetirementAuthorized
+			if err = journal.PublishReplicaAction(t.Context(), 1, record); err != nil {
 				t.Fatal(err)
 			}
 			if state == replicaaction.Complete {
-				refreshed.Revision, refreshed.State = 3, replicaaction.Complete
-				if err = journal.PublishReplicaAction(t.Context(), 2, refreshed); err != nil {
+				record.Revision, record.State = 3, replicaaction.Complete
+				if err = journal.PublishReplicaAction(t.Context(), 2, record); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -157,7 +147,7 @@ func TestRF3RetiredControlAnswersCatalogIncarnationAfterRefreshedRetirement(t *t
 			}
 			defer journal.Close()
 			peer := rafttransport.PeerIdentity{Node: rafttransport.NodeID{81}, TrustDomain: rafttransport.TrustDomain{
-				ClusterID: catalog.Request.Fence.Group.ClusterID, ClusterIncarnation: catalog.Request.Fence.Group.ClusterIncarnation}}
+				ClusterID: record.Request.Fence.Group.ClusterID, ClusterIncarnation: record.Request.Fence.Group.ClusterIncarnation}}
 			registry, err := rafttransport.NewEmptyRegistry(rafttransport.NodeID{82}, peer.TrustDomain, rf3TransportRegistryLimits())
 			if err != nil {
 				t.Fatal(err)
@@ -184,23 +174,20 @@ func TestRF3RetiredControlAnswersCatalogIncarnationAfterRefreshedRetirement(t *t
 				"different command": func(r *replicaaction.Request) { r.Fence.Command.OwnershipEpoch++ },
 				"different store":   func(r *replicaaction.Request) { r.Fence.StoreID[0]++ },
 			} {
-				request := catalog.Request
+				request := record.Request
 				mutate(&request)
 				if conn, err := serve(request); !errors.Is(err, replicaaction.ErrUnauthorized) || conn.output.Len() != 0 {
 					t.Fatalf("%s: unauthorized retry=%v ack=%d", name, err, conn.output.Len())
 				}
 			}
-			for _, incarnation := range []uint64{1, 3} {
-				request := catalog.Request
-				request.Fence.NodeIncarnation = incarnation
-				conn, err := serve(request)
+			for attempt := range 2 {
+				conn, err := serve(record.Request)
 				if err != nil || conn.output.Len() != replicaaction.ResponseBytes {
-					t.Fatalf("retry at incarnation %d: err=%v ack=%d", incarnation, err, conn.output.Len())
+					t.Fatalf("identical retry %d: err=%v ack=%d", attempt, err, conn.output.Len())
 				}
 			}
-			stored, err := journal.ReadReplicaAction(t.Context(), catalog.Request.Operation, catalog.Request.Kind)
-			if err != nil || stored.State != replicaaction.Complete || stored.Revision != 3 ||
-				stored.Request.Fence.NodeIncarnation != 3 {
+			stored, err := journal.ReadReplicaAction(t.Context(), record.Request.Operation, record.Request.Kind)
+			if err != nil || stored.State != replicaaction.Complete || stored.Revision != 3 {
 				t.Fatalf("settled tombstone=%+v err=%v", stored, err)
 			}
 		})

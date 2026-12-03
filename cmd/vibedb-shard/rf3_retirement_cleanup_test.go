@@ -81,6 +81,31 @@ func TestRF3RetirementCleanupWithdrawsOnlyExactLiveInventory(t *testing.T) {
 	}
 }
 
+// A retry after the Owner already closed the source (cleanup was interrupted)
+// carries no live incarnation: the tombstone names the replica by store and
+// member, and the registered runtime of exactly that replica is withdrawn.
+func TestRF3RetirementCleanupAfterClosedSourceMatchesStorageIdentity(t *testing.T) {
+	identity := raftmember.RuntimeIdentity{Group: raftmember.GroupKey{GroupID: [16]byte{1}}, MemberID: 2,
+		StoreID: [16]byte{3}, AllocationGeneration: 4, NodeIncarnation: 5}
+	schemas := &rf3SchemaActivator{groups: map[raftmember.GroupKey]*rf3SchemaGeneration{identity.Group: {identity: identity}}}
+	var serving atomic.Int64
+	serving.Store(1)
+	cleanup := rf3ReplicaRetirementCleanup(schemas, nil, &serving)
+	request := replicaaction.Request{Kind: replicaaction.SourceRetirement, Fence: raftservice.ServingFence{
+		Group: identity.Group, MemberID: 2, StoreID: identity.StoreID, AllocationGeneration: 4}}
+	foreign := request
+	foreign.Fence.StoreID[0]++
+	if err := cleanup(context.Background(), foreign); !errors.Is(err, raftservice.ErrServingFence) {
+		t.Fatalf("foreign store accepted: %v", err)
+	}
+	if err := cleanup(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	if len(schemas.groups) != 0 || serving.Load() != 0 {
+		t.Fatalf("closed-source cleanup groups=%d serving=%d", len(schemas.groups), serving.Load())
+	}
+}
+
 func TestRF3RetirementCleanupRetriesFailedDonorClose(t *testing.T) {
 	identity := raftmember.RuntimeIdentity{Group: raftmember.GroupKey{GroupID: [16]byte{1}}, MemberID: 2, StoreID: [16]byte{3}, AllocationGeneration: 4, NodeIncarnation: 5}
 	schemas := &rf3SchemaActivator{groups: map[raftmember.GroupKey]*rf3SchemaGeneration{identity.Group: {identity: identity}}}

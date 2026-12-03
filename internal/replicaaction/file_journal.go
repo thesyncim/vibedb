@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"io/fs"
@@ -120,14 +121,21 @@ func (journal *FileJournal) PublishReplicaAction(ctx context.Context, expected u
 	operation := replicaActionJournalKey(record.Request.Operation, record.Request.Kind)
 	current, found := journal.records[operation]
 	if expected == 0 && found || expected != 0 && (!found || current.Revision != expected) {
-		return ErrConflict
+		return fmt.Errorf("%w: expected revision %d, journal has revision %d (present=%t)",
+			ErrConflict, expected, current.Revision, found)
 	}
 	if expected == ^uint64(0) || record.Revision != expected+1 ||
-		!found && (record.State != Running || record.Revision != 1) ||
-		found && ((!equalRequest(current.Request, record.Request) &&
-			!restartRetirementRequest(current.Request, record.Request)) ||
-			!replicaActionJournalTransition(current, record)) {
-		return ErrConflict
+		!found && (record.State != Running || record.Revision != 1) {
+		return fmt.Errorf("%w: revision %d state %d does not follow revision %d", ErrConflict,
+			record.Revision, record.State, expected)
+	}
+	if found {
+		if field := requestIdentityDifference(current.Request, record.Request); field != "" {
+			return fmt.Errorf("%w: request %s differs from the journaled %s", ErrConflict, field, field)
+		}
+		if !replicaActionJournalTransition(current, record) {
+			return fmt.Errorf("%w: state %d cannot follow state %d", ErrConflict, record.State, current.State)
+		}
 	}
 	if !found && len(journal.records) == journal.maxRecords {
 		return ErrBound
