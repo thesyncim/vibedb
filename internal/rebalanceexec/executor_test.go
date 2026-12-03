@@ -41,8 +41,11 @@ type executorFixture struct {
 	releaseErr          error
 	retirementErr       error
 	membershipHook      func()
-	drainRequests       []gateway.ClusterCatalogDrainRequest
-	drainCertificate    func(gateway.ClusterCatalogDrainRequest) gateway.ClusterCatalogDrainCertificate
+	// bootstrapHook runs after a bootstrap completes, as the target
+	// installs the base.
+	bootstrapHook    func()
+	drainRequests    []gateway.ClusterCatalogDrainRequest
+	drainCertificate func(gateway.ClusterCatalogDrainRequest) gateway.ClusterCatalogDrainCertificate
 }
 
 func (fixture *executorFixture) ReleaseReplicaMoveSnapshot(
@@ -104,6 +107,9 @@ func (fixture *executorFixture) Execute(
 	state := fixture.bootstrapState
 	if state == 0 {
 		state = snapshottransfer.BootstrapComplete
+	}
+	if state == snapshottransfer.BootstrapComplete && fixture.bootstrapHook != nil {
+		fixture.bootstrapHook()
 	}
 	return snapshottransfer.BootstrapRecord{
 		Request: request, Revision: 2, State: state,
@@ -550,6 +556,7 @@ func TestExecutorOutcomeUnknownAdvancesOnlyFromNewObservation(t *testing.T) {
 		observer.cut.LeaderStatus.Commit = 6
 		observer.cut.LeaderStatus.Applied = 6
 	}
+	fixture.bootstrapHook = func() { installTestSnapshotBase(t, &observer.cut, plan, fixture.cut.Catalog) }
 	journal := new(controllerJournal)
 	action, err := rebalance.ExecuteReplicatedMoveStep(
 		context.Background(), plan.OperationID(), plan, journal, observer, executor,

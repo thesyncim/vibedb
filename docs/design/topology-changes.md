@@ -42,11 +42,24 @@ controller memory. For commands, see [scaling](../operations/scaling.md),
   target briefly behind the leader's publication on a busy group) does not
   replace that step. A replica serves the move's snapshot-base certificate
   only while it is that replica's current WAL base, and a node checkpoint can
-  replace it while the move is still running. The first journal write after
-  the controller binds the base therefore also records the base digest and
-  the learner state it certifies in the move's catalog operation record,
-  write-once, and recovery binds the move from that record from then on.
-  Before that write, recovery still needs a replica to serve the certificate.
+  replace it while the move is still running. The controller therefore
+  acknowledges the snapshot step only together with its base: right after
+  the target bootstraps, it observes the target again, binds the certificate
+  the target now serves, and records the base digest and the learner state it
+  certifies in the move's catalog operation record in the same
+  compare-and-set that marks the step applied (write-once). Recovery binds
+  the move from that record from then on. If the target has already replaced
+  the installed base by then, the step stays executing and the pass fails
+  with `ErrReplicaMoveBaseUnavailable` and `ErrReplicaMoveBaseReplaced`,
+  naming the target's installed and served digests; a target that reports
+  no installed state yields `ErrReplicaMoveTargetUnobserved` instead. The
+  step is acknowledged on the first later pass whose observation binds the
+  target's installed base; until then nothing durable holds it. Once the base
+  is recorded, the record, not the target's current installed-base digest,
+  proves the install: a restart that replays the target's checkpoint through
+  `InstallSnapshot` re-certifies the same state under a new digest, so the
+  installed check then needs only the move's binding, an installed base, and
+  the target's applied index and term at or past the base.
 
 ## Online scale-out, scale-in, and frontend drain
 

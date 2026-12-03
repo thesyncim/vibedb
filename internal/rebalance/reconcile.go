@@ -400,8 +400,16 @@ func isLeaderObservation(status raftmember.RuntimeStatus) bool {
 		status.Applied <= status.Commit
 }
 
+// snapshotInstalled reports that the target's state descends from the move's
+// base. Until the base is recorded, only the digest of the base the target
+// installed proves it. Once recorded, the record itself is that proof: the
+// target can replace the digest without changing its data (a restart that
+// reconciles a later checkpoint through InstallSnapshot re-certifies the
+// same state), so the target's applied index and term at or past the base,
+// under the move's binding and with some certified base, suffice.
 func (p *Plan) snapshotInstalled(state replicatedstate.State) bool {
-	if !p.baseBound || state.SnapshotBaseDigest != p.baseDigest ||
+	if !p.baseBound || state.SnapshotBaseDigest == ([32]byte{}) ||
+		!p.baseRecorded && state.SnapshotBaseDigest != p.baseDigest ||
 		state.Applied < p.baseState.Applied || state.LastTerm < p.baseState.LastTerm ||
 		!sameImmutableBinding(state.Binding, p.baseState.Binding) {
 		return false

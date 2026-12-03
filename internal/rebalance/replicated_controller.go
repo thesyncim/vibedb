@@ -13,6 +13,21 @@ import (
 
 var ErrReplicatedMove = errors.New("rebalance: replicated replica move conflicts with durable evidence")
 
+// ErrReplicaMoveBaseUnavailable refuses to acknowledge a snapshot step whose
+// base the controller could not bind right after the step. The step stays
+// executing and its completion is not journaled: an acknowledged step without
+// its base would leave nothing durable that holds the base. Exactly one of
+// the two causes below accompanies it.
+var ErrReplicaMoveBaseUnavailable = errors.New("rebalance: replica move snapshot base is not served by its target")
+
+// ErrReplicaMoveTargetUnobserved: the target reported no installed state, as
+// when it is unreachable. A later observation can bind the base.
+var ErrReplicaMoveTargetUnobserved = errors.New("rebalance: replica move target reported no installed state")
+
+// ErrReplicaMoveBaseReplaced: the target reports an installed base but serves
+// no certificate of it, because a checkpoint already replaced its WAL base.
+var ErrReplicaMoveBaseReplaced = errors.New("rebalance: replica move target no longer serves its installed base")
+
 const (
 	replicaMoveCursorReady uint64 = iota + 1
 	replicaMoveCursorExecuting
@@ -405,6 +420,14 @@ func ExecuteReplicatedMoveStep(
 	if err = executor.ExecuteReplicaMove(ctx, operation, plan, execution); err != nil {
 		return action, fmt.Errorf("rebalance: execute %s for group %x: %w", action.Kind, plan.Group().GroupID, err)
 	}
+	if action.Kind == ActionCreateSnapshotBase && !plan.baseBound {
+		// The step has just installed the base on the target, which serves
+		// its certificate only until its next checkpoint. Bind it now so the
+		// completion below records it in the same compare-and-set.
+		if plan, err = bindCreatedReplicaMoveBase(ctx, operation, record, observer); err != nil {
+			return action, err
+		}
+	}
 	next := record
 	next.Revision++
 	next.Cursor[3] = replicaMoveCursorApplied
@@ -415,6 +438,41 @@ func ExecuteReplicatedMoveStep(
 		return action, err
 	}
 	return action, nil
+}
+
+// bindCreatedReplicaMoveBase re-observes a move right after its snapshot step
+// and returns the plan bound to the base the target installed. The target
+// serves that certificate only while it is the target's current base, so a
+// target that already checkpointed it away yields ErrReplicaMoveBaseUnavailable
+// and the step is not acknowledged.
+func bindCreatedReplicaMoveBase(
+	ctx context.Context,
+	operation OperationID,
+	record gateway.ReplicatedOperationRecord,
+	observer ReplicatedMoveObserver,
+) (*Plan, error) {
+	cut, err := observer.ObserveReplicaMove(ctx, operation, record, nil)
+	if err != nil || cut.Catalog == nil {
+		return nil, fmt.Errorf("rebalance: observe snapshot base after bootstrap: %w", errors.Join(err, ErrReplicatedMove))
+	}
+	plan, err := OpenReplicaMoveRecord(record, cut.Catalog, cut.Publication, cut.SnapshotBase)
+	if err != nil || plan.OperationID() != operation {
+		return nil, fmt.Errorf("rebalance: bind snapshot base after bootstrap: %w", errors.Join(err, ErrReplicatedMove))
+	}
+	if !plan.baseBound || !plan.snapshotInstalled(cut.TargetState) {
+		served := [8]byte{}
+		if cut.SnapshotBase != nil {
+			copy(served[:], cut.SnapshotBase.Digest[:8])
+		}
+		cause := ErrReplicaMoveBaseReplaced
+		if cut.TargetState.SnapshotBaseDigest == ([32]byte{}) {
+			cause = ErrReplicaMoveTargetUnobserved
+		}
+		return nil, fmt.Errorf("%w: %w: target member %d applied %d checkpoint %d installed base %x served certificate %x",
+			ErrReplicaMoveBaseUnavailable, cause, cut.TargetStatus.MemberID, cut.TargetState.Applied,
+			cut.TargetStatus.CheckpointApplied, cut.TargetState.SnapshotBaseDigest[:8], served)
+	}
+	return plan, nil
 }
 
 // publishReplicaMoveRecord publishes the next revision of a move record. The

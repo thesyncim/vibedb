@@ -63,11 +63,18 @@ func rf3RecoveryBound(renewed bool) time.Duration {
 	if renewed {
 		term = gateway.DurableRequestExecutionPinTerm
 	}
-	return term + 2*rf3RecoveryInterval + rf3RecoveryAttempt
+	attempt := rf3RecoveryAttempt
+	if raceDetectorEnabled {
+		attempt *= 3
+	}
+	return term + 2*rf3RecoveryInterval + attempt
 }
 
 // rf3RecoveryAttempt bounds one recovery attempt's proposals on this
-// in-process fixture; measured attempts take about one second.
+// in-process fixture; measured attempts take about one second. The race
+// detector slows the fixture's five parallel clusters several times over, so
+// the bound allows three times as long there; the lease term and the driver
+// intervals, which are what the test checks, are not scaled.
 const rf3RecoveryAttempt = 3 * time.Second
 
 // rf3RecoveryDriver is the production recovery driver running against the
