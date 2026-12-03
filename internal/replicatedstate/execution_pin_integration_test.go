@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 )
 
 func executionPinTestBinding() executionpin.Binding {
@@ -28,6 +30,63 @@ func executionPinTestBinding() executionpin.Binding {
 	}
 }
 
+// sealExecutionPinRequest applies, at index, the ledger Create of a Sealed
+// inline request head for the request binding names, on a machine whose
+// request ledger is enabled. It returns binding homed on the machine's group:
+// the pin a session may then acquire.
+func sealExecutionPinRequest(t testing.TB, machine *Machine, fixture Binding, index uint64, binding executionpin.Binding) executionpin.Binding {
+	t.Helper()
+	return sealExecutionPinRequestAt(t, machine, fixture, normalMeta(index), binding)
+}
+
+// sealExecutionPinRequestAt is sealExecutionPinRequest at an explicit entry.
+func sealExecutionPinRequestAt(t testing.TB, machine *Machine, fixture Binding, meta raftmodel.ApplyMeta, binding executionpin.Binding) executionpin.Binding {
+	t.Helper()
+	binding.LedgerHomeGroup = executionpin.ID(fixture.GroupID)
+	key, _, err := replication.ExecutionPinRequestKey(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyLedgerCreate(t, machine, fixture, meta,
+		inlineSealedPinHead(t, key, requestledger.Digest(binding.RequestDigest), binding, binding.RequestKey[0]))
+	return binding
+}
+
+// applyLedgerCreate applies the ledger Create of head at meta and requires it
+// to apply.
+func applyLedgerCreate(t testing.TB, machine *Machine, fixture Binding, meta raftmodel.ApplyMeta, head requestledger.HeadRecord) {
+	t.Helper()
+	headRaw, err := requestledger.AppendHead(nil, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, err := requestledger.Home(head.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner, err := requestledger.AppendCommand(nil, requestledger.Command{
+		Operation: requestledger.OperationCreate, Revision: 1,
+		SubjectDigest: head.TerminalContractDigest, Payload: headRaw,
+		KeyDigest: head.KeyDigest, RequestDigest: head.RequestDigest, PlanRoot: head.PlanRoot,
+		ExpectedRangeIdentity: machine.options.RequestLedgerRange.Identity, Home: home,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer := commandValue(fixture, meta.Index)
+	outer.ClientID = id128(0x5e)
+	outer.Kind, outer.AuthorityClass, outer.Batches, outer.RequestLedger =
+		replication.CommandRequestLedger, replication.CommandAuthorityRequestLedger, nil, inner
+	outer.Fingerprint = sha256.Sum256(inner)
+	raw := encodeCommand(t, outer)
+	if _, err := machine.ApplyNormal(meta, raw); err != nil {
+		t.Fatal(err)
+	}
+	if result := requestLedgerCompletionForCommand(t, machine, raw); result.ResultCode != ResultApplied {
+		t.Fatalf("seal request head: %+v", result)
+	}
+}
+
 func executionPinCommand(
 	binding Binding,
 	client replication.ID128,
@@ -40,7 +99,7 @@ func executionPinCommand(
 	}
 	fingerprint := sha256.Sum256(append([]byte("execution-pin-test"), raw...))
 	encoded, err := replication.AppendCommand(nil, replication.Command{
-		Kind: replication.CommandExecutionPin, AuthorityClass: replication.CommandAuthorityExecutionPin,
+		Kind: replication.CommandExecutionPin, AuthorityClass: replication.CommandAuthorityExecutionSession,
 		ClusterID: binding.ClusterID, ClusterIncarnation: binding.ClusterIncarnation,
 		TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch,
 		Distribution:          binding.Distribution, Shard: binding.Shard,
@@ -62,7 +121,7 @@ func executionPinCommand(
 
 func executionPinSessionPrototype(binding Binding, client replication.ID128) replication.Command {
 	return replication.Command{
-		AuthorityClass: replication.CommandAuthorityExecutionPin,
+		AuthorityClass: replication.CommandAuthorityExecutionSession,
 		ClusterID:      binding.ClusterID, ClusterIncarnation: binding.ClusterIncarnation,
 		TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch,
 		Distribution:          binding.Distribution, Shard: binding.Shard,
@@ -97,19 +156,23 @@ func openExecutionPinProof(t testing.TB, machine *Machine, command []byte) (
 	return outer, proof
 }
 
-func TestExecutionPinAcquirePrepareTerminalReleaseRetryAndReopen(t *testing.T) {
-	fixture := newMachineFixture(t)
+// A session acquires the pin of a Sealed request and indexes it as active; a
+// session cannot release it (only the request's terminal ledger entry does),
+// and a session's Release or Expire is refused and writes nothing. The
+// record, its active row and the acquisition's proof survive reopen.
+func TestExecutionPinAcquireIsSessionReleaseIsLedgerAndReopen(t *testing.T) {
+	fixture := newRequestLedgerMachineFixture(t, 64<<20)
 	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 		t.Fatal(err)
 	}
 	client := id128(0xd0)
 	applySessionOpen(t, fixture.machine, 2, executionPinSessionPrototype(fixture.binding, client))
-	binding := executionPinTestBinding()
+	binding := sealExecutionPinRequest(t, fixture.machine, fixture.binding, 3, executionPinTestBinding())
 	pin, err := executionpin.DerivePinID(binding)
 	if err != nil {
 		t.Fatal(err)
 	}
-	controller := executionpin.ID(id128(0xe0))
+	controller := executionpin.ID(client)
 	acquire := executionpin.Command{
 		Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
 		AuthorityNode: executionpin.ID(client), AuthorityGeneration: 7,
@@ -119,7 +182,7 @@ func TestExecutionPinAcquirePrepareTerminalReleaseRetryAndReopen(t *testing.T) {
 	if err := fixture.machine.AdmitCommand(acquireBytes); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.machine.ApplyNormal(normalMeta(3), acquireBytes); err != nil {
+	if _, err := fixture.machine.ApplyNormal(normalMeta(4), acquireBytes); err != nil {
 		t.Fatal(err)
 	}
 	outer, acquireProof := openExecutionPinProof(t, fixture.machine, acquireBytes)
@@ -151,31 +214,23 @@ func TestExecutionPinAcquirePrepareTerminalReleaseRetryAndReopen(t *testing.T) {
 		PrepareTerminalDigest:    executionpin.Digest(sha256.Sum256([]byte("prepared-terminal"))),
 		AcquireCertificateDigest: acquireDigest,
 	}
-	releaseBytes := executionPinCommand(fixture.binding, client, 2, 3, release)
-	if _, err := fixture.machine.ApplyNormal(normalMeta(4), releaseBytes); err != nil {
-		t.Fatal(err)
+	expire := release
+	expire.Operation, expire.PrepareTerminalDigest, expire.AcquireCertificateDigest =
+		executionpin.OperationExpire, executionpin.Digest{}, executionpin.Digest{}
+	before := fixture.machine.state
+	for sequence, refused := range []executionpin.Command{release, expire} {
+		command := executionPinCommand(fixture.binding, client, 2, uint64(sequence)+3, refused)
+		if _, err := fixture.machine.ApplyNormal(normalMeta(uint64(sequence)+5), command); err != nil {
+			t.Fatal(err)
+		}
+		refusedOuter, proof := openExecutionPinProof(t, fixture.machine, command)
+		if refusedOuter.ResultCode != ResultIndexConflict || proof.Found {
+			t.Fatalf("session operation %d = outer=%+v proof=%+v", refused.Operation, refusedOuter, proof)
+		}
 	}
-	firstOuter, firstProof := openExecutionPinProof(t, fixture.machine, releaseBytes)
-	if firstOuter.ResultCode != ResultApplied || firstProof.Status != executionpin.StatusReleased ||
-		firstProof.Terminal.PrepareTerminalDigest != release.PrepareTerminalDigest {
-		t.Fatalf("release proof = outer=%+v proof=%+v", firstOuter, firstProof)
-	}
-	if _, found, readErr := fixture.system.Collection.AppendRaw(nil, activeKey[:]); readErr != nil || found {
-		t.Fatalf("terminal active scope index = found %v err %v", found, readErr)
-	}
-	active, err = fixture.machine.ScanActiveExecutionPins(
-		binding.LedgerHomeGroup, executionpin.PinID{}, 1, 1,
-	)
-	if err != nil || len(active.Records) != 0 || active.Next != (executionpin.PinID{}) {
-		t.Fatalf("terminal recovery scan = %+v, %v", active, err)
-	}
-	if _, err := fixture.machine.ApplyNormal(normalMeta(5), releaseBytes); err != nil {
-		t.Fatal(err)
-	}
-	retryOuter, retryProof := openExecutionPinProof(t, fixture.machine, releaseBytes)
-	if retryOuter.AppliedSequence != firstOuter.AppliedSequence || retryProof != firstProof {
-		t.Fatalf("retry changed certificate: first=%+v/%+v retry=%+v/%+v",
-			firstOuter, firstProof, retryOuter, retryProof)
+	if state := fixture.machine.state; state.ExecutionPinRecordCount != before.ExecutionPinRecordCount ||
+		state.ActiveExecutionPinCount != 1 || state.ExecutionPinResidentBytes != before.ExecutionPinResidentBytes {
+		t.Fatalf("refused session operations changed the pin counters: %+v", state)
 	}
 	reopened, err := Open(
 		fixture.binding, fixture.bootstrap, fixture.system,
@@ -184,13 +239,9 @@ func TestExecutionPinAcquirePrepareTerminalReleaseRetryAndReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reopenOuter, reopenProof := openExecutionPinProof(t, reopened, releaseBytes)
-	if reopenOuter.AppliedSequence != firstOuter.AppliedSequence || reopenProof != firstProof ||
-		reopened.state.ExecutionPinRecordCount != 1 || reopened.state.ActiveExecutionPinCount != 0 {
+	reopenOuter, reopenProof := openExecutionPinProof(t, reopened, acquireBytes)
+	if reopenOuter.AppliedSequence != outer.AppliedSequence || reopenProof != acquireProof ||
+		reopened.state.ExecutionPinRecordCount != 1 || reopened.state.ActiveExecutionPinCount != 1 {
 		t.Fatalf("reopen = state=%+v outer=%+v proof=%+v", reopened.state, reopenOuter, reopenProof)
-	}
-	if reopened.state.ExecutionPinResidentBytes !=
-		uint64(executionPinRecordStorageKeyBytes+executionpin.RecordBytes) {
-		t.Fatalf("terminal resident bytes = %d", reopened.state.ExecutionPinResidentBytes)
 	}
 }

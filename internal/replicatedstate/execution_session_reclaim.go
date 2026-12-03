@@ -100,16 +100,6 @@ func executionSessionLapses(class replication.CommandAuthorityClass, deadline in
 	return class == replication.CommandAuthorityExecutionSession && deadline != executionSessionHeldDeadline
 }
 
-// executionSessionReturnDeadline is the lapse deadline of a holder session
-// whose pin a terminal transition through that same session ended at clock:
-// ExecutionSessionLapse later, saturated below the held deadline.
-func executionSessionReturnDeadline(clock hlc.Timestamp) int64 {
-	if deadline, ok := executionSessionLapseDeadline(clock); ok {
-		return deadline
-	}
-	return executionSessionHeldDeadline - 1
-}
-
 // executionSessionLapseDeadline is the deadline an execution session opened
 // by an entry at clock receives.
 func executionSessionLapseDeadline(clock hlc.Timestamp) (int64, bool) {
@@ -229,18 +219,22 @@ func sessionOpenBaseBytes() int {
 const executionSessionApplySemantics = "execution-session-lapse-rows-counted-by-state;" +
 	"lapse-deadline-from-open-entry-commit-clock;holder-session-never-lapses;" +
 	"takeover-and-terminal-reclaim-the-previous-holder-session;" +
-	"terminal-through-holder-returns-it-to-the-lapse-clock;" +
 	"accepted-open-reclaims-lapsed-in-deadline-digest-order;refused-open-reclaims-nothing;" +
 	"lapse-reclaim-budget-is-the-compact-system-profile-of-the-retry-window;" +
-	"execution-session-pin-transition-controller-is-its-authority-node"
+	"execution-session-pin-transition-controller-is-its-authority-node;" +
+	"pin-session-commands-acquire-renew-recover-only;execution-session-holds-at-most-one-pin;" +
+	"unchanged-pin-transition-applies-only-as-a-replay-of-the-records-last-command"
 
 var executionSessionApplySemanticsDigest = sha256.Sum256([]byte(executionSessionApplySemantics))
 
-const executionSessionContractFrameBytes = sha256.Size + 8 + 2 + 8 + 8
+const executionSessionContractFrameBytes = sha256.Size + 8 + 2 + 8 + 8 + 4*8
 
 // executionSessionContractFrame is the apply-contract frame of the
 // execution-session rules at retryWindow: the semantics digest, the lapse
-// term, the per-Open reclaim count and the lapse-reclaim budget.
+// term, the per-Open reclaim count, the lapse-reclaim budget, and the
+// per-victim cost the budget is spent in (executionSessionReclaimDocuments
+// and executionSessionReclaimBytes at zero slots and at a full ring), which
+// decides how many sessions a budget reclaims.
 func executionSessionContractFrame(retryWindow uint16) ([executionSessionContractFrameBytes]byte, bool) {
 	var frame [executionSessionContractFrameBytes]byte
 	documents, budgetBytes, ok := lapsedReclaimBudget(retryWindow)
@@ -252,6 +246,10 @@ func executionSessionContractFrame(retryWindow uint16) ([executionSessionContrac
 	binary.LittleEndian.PutUint16(frame[40:42], maxLapsedReclaimsPerOpen)
 	binary.LittleEndian.PutUint64(frame[42:50], uint64(documents))
 	binary.LittleEndian.PutUint64(frame[50:58], uint64(budgetBytes))
+	binary.LittleEndian.PutUint64(frame[58:66], uint64(executionSessionReclaimDocuments(0)))
+	binary.LittleEndian.PutUint64(frame[66:74], uint64(executionSessionReclaimDocuments(retryWindow)))
+	binary.LittleEndian.PutUint64(frame[74:82], uint64(executionSessionReclaimBytes(0)))
+	binary.LittleEndian.PutUint64(frame[82:90], uint64(executionSessionReclaimBytes(retryWindow)))
 	return frame, true
 }
 
@@ -380,14 +378,11 @@ func (m *Machine) admitOpenAtCapacity(snapshot pointSnapshot) (bool, error) {
 	return deadline <= m.admissionClock.WallTime, nil
 }
 
-// planExecutionPinHolder names the session that proposed an applied
-// Acquire, Renew or Recover as the pin's holder, and reclaims the session the
-// record named before when it is another one; a terminal transition names no
-// holder and reclaims the last one. A terminal transition through the
-// holder's own session instead returns that session to the non-holder state
-// (leavesExecutionPin): it lapses on the clock again. Only an execution
-// session can hold; a lease installed through any other class names no
-// holder.
+// planExecutionPinHolder names the execution session that proposed an
+// applied Acquire, Renew or Recover as the pin's holder, and reclaims the
+// session the record named before when it is another one (a takeover). The
+// terminal ledger entry that releases a pin reclaims its last holder
+// (appendReleasedPinHolderReclaim); a pin session never ends a pin.
 func planExecutionPinHolder(
 	snapshot pointSnapshot,
 	plan commandPlan,
@@ -396,17 +391,8 @@ func planExecutionPinHolder(
 	found bool,
 	next *executionpin.Record,
 ) (commandPlan, error) {
-	next.HolderSession, next.HolderEpoch = executionpin.Digest{}, 0
-	if next.Status == executionpin.StatusActive &&
-		command.AuthorityClass == replication.CommandAuthorityExecutionSession {
-		next.HolderSession, next.HolderEpoch = executionpin.Digest(plan.sessionDigest), command.ClientEpoch
-		plan.holdsExecutionPin = true
-	}
-	if found && current.HolderEpoch != 0 && next.HolderEpoch == 0 &&
-		[sha256.Size]byte(current.HolderSession) == plan.sessionDigest &&
-		current.HolderEpoch == command.ClientEpoch {
-		plan.leavesExecutionPin = true
-	}
+	next.HolderSession, next.HolderEpoch = executionpin.Digest(plan.sessionDigest), command.ClientEpoch
+	plan.holdsExecutionPin = true
 	if !found || current.HolderEpoch == 0 ||
 		current.HolderSession == next.HolderSession && current.HolderEpoch == next.HolderEpoch ||
 		[sha256.Size]byte(current.HolderSession) == plan.sessionDigest {

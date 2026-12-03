@@ -68,9 +68,10 @@ func AuthorityIdentityKey(tenant []byte, clientID replication.ID128) [sha256.Siz
 	return digest
 }
 
-// Ordinary clients retain the original cross-class fence forever. Internal
+// Ordinary clients share one identity namespace across their classes, so
+// while an identity is bound to one class it cannot open another. Internal
 // coordination sessions occupy a separate, class-bound namespace; no scoped
-// identity can authorize a data mutation or topology command after release.
+// identity can authorize a data mutation or topology command.
 func sessionAuthorityIdentityKey(class replication.CommandAuthorityClass, tenant []byte, clientID replication.ID128) [sha256.Size]byte {
 	digest := AuthorityIdentityKey(tenant, clientID)
 	if !replication.IsScopedSessionAuthority(class) {
@@ -550,7 +551,7 @@ func validateSessionSlotView(view SessionSlotView) error {
 func validSessionAuthorityClass(class replication.CommandAuthorityClass) bool {
 	return replication.IsDataAuthority(class) ||
 		class == replication.CommandAuthorityTopology ||
-		class == replication.CommandAuthorityExecutionPin || replication.IsScopedSessionAuthority(class)
+		replication.IsScopedSessionAuthority(class)
 }
 
 // verifySessionChecksum is verifyRecord's allocation-free borrowed-decode

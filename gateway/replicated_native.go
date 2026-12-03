@@ -1317,6 +1317,9 @@ func (e *ReplicatedRefusalError) Unwrap() error {
 	if e.Code == shardservice.ReplicatedRefusalAdmissionBound {
 		return raftmodel.ErrAdmissionBound
 	}
+	if e.Code == shardservice.ReplicatedRefusalExecutionPinRefused {
+		return replicatedstate.ErrExecutionPinRefused
+	}
 	if e.Code == shardservice.ReplicatedRefusalStaleFence {
 		return raftservice.ErrServingFence
 	}
@@ -2083,7 +2086,11 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 				lastUnknown = errors.Join(lastUnknown, ErrReplicatedRoute)
 				continue
 			}
-			executor.leaderHints.invalidate(route, endpoint, state)
+			// A refused pin transition is the leader's answer from the pin's
+			// state, not a sign the leader moved: its hint stays.
+			if response.Refusal != shardservice.ReplicatedRefusalExecutionPinRefused {
+				executor.leaderHints.invalidate(route, endpoint, state)
+			}
 			if lastUnknown != nil {
 				continue
 			}
@@ -2561,7 +2568,8 @@ func validReplicatedWritePreAdmissionRefusal(
 		shardservice.ReplicatedRefusalAdmissionBound,
 		shardservice.ReplicatedRefusalProposalRefused,
 		shardservice.ReplicatedRefusalUnavailable,
-		shardservice.ReplicatedRefusalUnauthorized:
+		shardservice.ReplicatedRefusalUnauthorized,
+		shardservice.ReplicatedRefusalExecutionPinRefused:
 		return true
 	default:
 		return false

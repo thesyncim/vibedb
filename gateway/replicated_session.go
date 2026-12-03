@@ -445,6 +445,10 @@ func NewNativeSession(options NativeSessionOptions) (*NativeSession, error) {
 	if options.ScopedCoordination && options.ProposalCapability != serviceauthz.CapabilityDataWrite && options.ProposalCapability != serviceauthz.CapabilityExecutionPin {
 		return nil, ErrNativeSession
 	}
+	// Execution-pin commands travel only in scoped execution sessions.
+	if options.ProposalCapability == serviceauthz.CapabilityExecutionPin && !options.ScopedCoordination {
+		return nil, ErrNativeSession
+	}
 	if options.MaxRelationBatches == 0 {
 		options.MaxRelationBatches = 16
 	}
@@ -1052,8 +1056,6 @@ func (session *NativeSession) commandHeader(
 	authorityClass := replication.CommandAuthorityData
 	if session.proposalCapability == serviceauthz.CapabilityTopology {
 		authorityClass = replication.CommandAuthorityTopology
-	} else if session.proposalCapability == serviceauthz.CapabilityExecutionPin {
-		authorityClass = replication.CommandAuthorityExecutionPin
 	}
 	if session.scopedCoordination {
 		if session.proposalCapability == serviceauthz.CapabilityExecutionPin {
@@ -1544,8 +1546,7 @@ func validNativeTextIdentity(value string) bool {
 
 var (
 	nativeFingerprintDomain           = []byte("vibedb/gateway/native-command\x00")
-	nativeTopologyAuthorityMarker     = []byte{byte(replication.CommandAuthorityTopology)}
-	nativeExecutionPinAuthorityMarker = []byte{byte(replication.CommandAuthorityExecutionPin)}
+	nativeTopologyAuthorityMarker = []byte{byte(replication.CommandAuthorityTopology)}
 )
 
 func nativeCommandFingerprint(command replication.Command) replication.Digest {
@@ -1556,8 +1557,6 @@ func nativeCommandFingerprint(command replication.Command) replication.Digest {
 	_, _ = hasher.Write(scalar[:])
 	if command.AuthorityClass == replication.CommandAuthorityTopology {
 		_, _ = hasher.Write(nativeTopologyAuthorityMarker)
-	} else if command.AuthorityClass == replication.CommandAuthorityExecutionPin {
-		_, _ = hasher.Write(nativeExecutionPinAuthorityMarker)
 	}
 	if replication.IsScopedSessionAuthority(command.AuthorityClass) {
 		scalar[0] = byte(command.AuthorityClass)
@@ -1662,8 +1661,6 @@ func nativeCommandViewFingerprint(command replication.CommandView) replication.D
 	_, _ = hasher.Write(scalar[:])
 	if command.AuthorityClass == replication.CommandAuthorityTopology {
 		_, _ = hasher.Write(nativeTopologyAuthorityMarker)
-	} else if command.AuthorityClass == replication.CommandAuthorityExecutionPin {
-		_, _ = hasher.Write(nativeExecutionPinAuthorityMarker)
 	}
 	if replication.IsScopedSessionAuthority(command.AuthorityClass) {
 		scalar[0] = byte(command.AuthorityClass)

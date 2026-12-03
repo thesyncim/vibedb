@@ -7,37 +7,52 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// acquireScanPins acquires count active pins homed on group plus one pin on
-// a second group, and returns the first group's records in PinID order.
-func acquireScanPins(
-	t *testing.T,
-	machine *Machine,
-	binding Binding,
-	group executionpin.ID,
-	count int,
-) (records []executionpin.Record, other executionpin.Record, next uint64) {
+// scanPin is one Create-acquired pin and the head its request was created
+// with.
+type scanPin struct {
+	record executionpin.Record
+	head   requestledger.HeadRecord
+}
+
+// acquireScanPins creates count Sealed requests on m's ledger-home group, each
+// acquiring its pin in its Create entry, and returns them in PinID order.
+func acquireScanPins(t *testing.T, m *homeLedgerMachine, count int) []scanPin {
 	t.Helper()
-	sequence := uint64(2)
+	var pins []scanPin
 	for index := 0; index < count; index++ {
-		pinBinding := executionPinTestBinding()
-		pinBinding.LedgerHomeGroup = group
-		pinBinding.RequestKey = testExecutionPinRequestKey(byte(0x40 + index))
-		_, record := acquireActivePinForReopen(t, machine, binding, sequence, pinBinding)
-		records = append(records, record)
-		sequence++
+		head, binding := lifetimeLedgerHead(t, m.fixture, uint16(0x40+index))
+		code, pinID := m.createAcquire(head, binding, 1_000_000_000)
+		record, found, err := m.fixture.machine.LookupExecutionPin(pinID)
+		if code != ResultApplied || err != nil || !found {
+			t.Fatalf("pin %d: create-acquire %d found=%t err=%v", index, code, found, err)
+		}
+		pins = append(pins, scanPin{record: record, head: head})
 	}
-	otherBinding := executionPinTestBinding()
-	otherBinding.LedgerHomeGroup = group
-	otherBinding.LedgerHomeGroup[1] ^= 0xff
-	_, other = acquireActivePinForReopen(t, machine, binding, sequence, otherBinding)
-	slices.SortFunc(records, func(left, right executionpin.Record) int {
-		return bytes.Compare(left.PinID[:], right.PinID[:])
+	slices.SortFunc(pins, func(left, right scanPin) int {
+		return bytes.Compare(left.record.PinID[:], right.record.PinID[:])
 	})
-	return records, other, sequence + 1
+	return pins
+}
+
+func scanPinRecords(pins []scanPin) []executionpin.Record {
+	records := make([]executionpin.Record, len(pins))
+	for index, pin := range pins {
+		records[index] = pin.record
+	}
+	return records
+}
+
+// otherScanGroup is a ledger-home group no pin of the fixture is homed on.
+func otherScanGroup(m *homeLedgerMachine) executionpin.ID {
+	group := executionpin.ID(m.fixture.binding.GroupID)
+	group[1] ^= 0xff
+	return group
 }
 
 // drainActivePinScan pages one group to completion with limit and checks
@@ -98,55 +113,38 @@ func assertActivePinScan(
 }
 
 func TestActiveExecutionPinScanIsBoundedResumableExactAndDurable(t *testing.T) {
-	store := newPersistentSessionLifecycleStore(t, 16)
-	defer store.close(t)
-	if _, err := store.machine.InstallSnapshot(store.bootstrap); err != nil {
-		t.Fatal(err)
-	}
-	applySessionOpen(t, store.machine, 2, executionPinSessionPrototype(store.binding, id128(0xd0)))
-	group := executionPinTestBinding().LedgerHomeGroup
-	records, other, sequence := acquireScanPins(t, store.machine, store.binding, group, 5)
-	assertActivePinScan(t, store.machine, group, records)
-	assertActivePinScan(t, store.machine, other.Binding.LedgerHomeGroup, []executionpin.Record{other})
+	m := newHomeLedgerMachineWithCapacity(t, 1<<40)
+	pins := acquireScanPins(t, m, 5)
+	group := pins[0].record.Binding.LedgerHomeGroup
+	records := scanPinRecords(pins)
+	assertActivePinScan(t, m.fixture.machine, group, records)
+	assertActivePinScan(t, m.fixture.machine, otherScanGroup(m), nil)
 
-	// Release the middle pin. The scan must skip it and still resume across
-	// its former position.
-	released := records[2]
-	acquire, ok := released.AcquireCertificate()
-	if !ok {
-		t.Fatal("released pin has no acquire certificate")
+	// The middle request ends: its terminal entry releases and deletes its
+	// pin. The scan must skip it and still resume across its former
+	// position.
+	released := pins[2]
+	head, continuation := m.advanceToTerminalStage(released.head)
+	script := newTerminalScript(t, m, head, continuation, released.record, m.next)
+	terminal := homeLedgerOuter(t, m.fixture, m.next, homeLedgerPinNode, script.fused)
+	m.applyAt(m.next, raftmodel.EntryStamp{}, terminal)
+	if result := m.completion(terminal); result.ResultCode != ResultApplied {
+		t.Fatalf("terminal %+v", result)
 	}
-	acquireDigest, err := executionpin.AcquireCertificateDigest(acquire)
-	if err != nil {
-		t.Fatal(err)
-	}
-	release := executionPinCommand(store.binding, id128(0xd0), 2, sequence, executionpin.Command{
-		Operation: executionpin.OperationRelease, Binding: released.Binding, PinID: released.PinID,
-		AuthorityNode: executionpin.ID(id128(0xd0)), AuthorityGeneration: 7,
-		ExpectedController: released.Controller, ExpectedControllerEpoch: released.ControllerEpoch,
-		ExpectedLeaseExpiry:      released.LeaseExpiry,
-		ExpectedLeaseRevision:    released.LeaseRevision,
-		PrepareTerminalDigest:    executionpin.Digest{0x77},
-		AcquireCertificateDigest: acquireDigest,
-	})
-	if _, err = store.machine.ApplyNormal(normalMeta(sequence+1), release); err != nil {
-		t.Fatal(err)
-	}
-	if outer, proof := openExecutionPinProof(t, store.machine, release); outer.ResultCode != ResultApplied ||
-		proof.Status != executionpin.StatusReleased {
-		t.Fatalf("release outcome=%+v proof=%+v", outer, proof)
+	if _, found, err := m.fixture.machine.LookupExecutionPin(released.record.PinID); err != nil || found {
+		t.Fatalf("released pin found=%t err=%v", found, err)
 	}
 	active := slices.Delete(slices.Clone(records), 2, 3)
-	assertActivePinScan(t, store.machine, group, active)
-	if page, err := store.machine.ScanActiveExecutionPins(group, released.PinID, 1, 1); err != nil ||
+	assertActivePinScan(t, m.fixture.machine, group, active)
+	if page, err := m.fixture.machine.ScanActiveExecutionPins(group, released.record.PinID, 1, 1); err != nil ||
 		len(page.Records) != 1 || page.Records[0] != active[2] {
 		t.Fatalf("resume from a released cursor = %+v, %v", page, err)
 	}
 
 	for restart := 0; restart < 2; restart++ {
-		store.reopen(t)
-		assertActivePinScan(t, store.machine, group, active)
-		assertActivePinScan(t, store.machine, other.Binding.LedgerHomeGroup, []executionpin.Record{other})
+		reopened := m.reopened()
+		assertActivePinScan(t, reopened, group, active)
+		assertActivePinScan(t, reopened, otherScanGroup(m), nil)
 	}
 }
 
@@ -188,13 +186,11 @@ func TestActiveExecutionPinScanRejectsOutOfBoundRequests(t *testing.T) {
 }
 
 func TestActiveExecutionPinScanSurvivesSnapshotTransfer(t *testing.T) {
-	fixture := newMachineFixture(t)
-	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
-		t.Fatal(err)
-	}
-	applySessionOpen(t, fixture.machine, 2, executionPinSessionPrototype(fixture.binding, id128(0xd0)))
-	group := executionPinTestBinding().LedgerHomeGroup
-	records, other, _ := acquireScanPins(t, fixture.machine, fixture.binding, group, 3)
+	m := newHomeLedgerMachineWithCapacity(t, 1<<40)
+	fixture := m.fixture
+	pins := acquireScanPins(t, m, 3)
+	group := pins[0].record.Binding.LedgerHomeGroup
+	records := scanPinRecords(pins)
 
 	readSnapshot, err := fixture.machine.Snapshot("docs")
 	if err != nil {
@@ -209,7 +205,11 @@ func TestActiveExecutionPinScanSurvivesSnapshotTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 	stageRoot := t.TempDir()
-	system := systemTargetOf(createTargetAt(t, stageRoot, "system", durable.Options{}).Collection)
+	system := systemTargetOf(createTargetAt(t, stageRoot, "ledger-system", durable.Options{
+		OpaqueValues: true, MaxDocumentBytes: requestledger.MaxCommandBytes,
+		MaxBatchDocuments: requestledger.MaxAckGCDeleteRows + 8,
+		MaxBatchBytes:     128 << 20, ResidentBytes: 192 << 20,
+	}).Collection)
 	user := createTargetAt(t, stageRoot, "user", durable.Options{})
 	stage, err := NewSnapshotArtifactStage(manifest, system, user, nil)
 	if err != nil {
@@ -223,10 +223,10 @@ func TestActiveExecutionPinScanSurvivesSnapshotTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = stageLog.Close() })
-	staged, err := stage.OpenCandidate(fixture.bootstrap, stageLog, machineOptionsFor(user))
+	staged, err := stage.OpenCandidate(fixture.bootstrap, stageLog, fixture.machine.options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertActivePinScan(t, staged, group, records)
-	assertActivePinScan(t, staged, other.Binding.LedgerHomeGroup, []executionpin.Record{other})
+	assertActivePinScan(t, staged, otherScanGroup(m), nil)
 }

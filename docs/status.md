@@ -154,9 +154,7 @@ See [durability](durability.md) for per-platform sync barriers.
   its own Open on the commit clock. A group whose session bound is full of
   live sessions, or of ones not yet 120 s old, refuses new pin sessions, and
   so durable writes homed there, until one is released, taken over or
-  lapses. Execution-pin records themselves are
-  never collected: a ledger-home group that retains 1,048,576 of them refuses
-  every further pin Acquire.
+  lapses.
   A replica move whose target checkpoints away the base it just installed
   before the controller observes it again stays at its snapshot step: each
   pass fails with `ErrReplicaMoveBaseReplaced` while the target serves no

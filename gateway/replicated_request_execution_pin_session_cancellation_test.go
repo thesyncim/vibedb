@@ -103,7 +103,7 @@ func newExecutionPinSessionFactoryFixture(
 	release()
 	identity := durableExecutionPinSessionIdentity(execution.ExecutionPinLease.PinID, principal)
 	base := filepath.Join(factory.directory, hex.EncodeToString(identity[:]))
-	journalPath, _, present, err := executionPinJournalPath(base)
+	journalPath, present, err := executionPinJournalPath(base)
 	if err != nil || !present {
 		t.Fatalf("execution-pin journal path=%q present=%v err=%v", journalPath, present, err)
 	}

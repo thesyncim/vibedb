@@ -56,7 +56,7 @@ func TestMembershipStableAuthorityHasDistinctBoundedWireIdentity(t *testing.T) {
 func TestCommandMembershipMatchesRequiresExplicitStableAuthority(t *testing.T) {
 	for _, class := range []CommandAuthorityClass{
 		CommandAuthorityData, CommandAuthorityTopology, CommandAuthorityRequestLedger,
-		CommandAuthorityExecutionPin, CommandAuthorityRouteSession, CommandAuthorityExecutionSession,
+		CommandAuthorityRouteSession, CommandAuthorityExecutionSession,
 		CommandAuthorityMembershipStableData, CommandAuthorityMembershipStableRouteSession,
 	} {
 		if !CommandMembershipMatches(class, 3, 3) {

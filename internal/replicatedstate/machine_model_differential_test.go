@@ -20,6 +20,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -39,7 +40,13 @@ import (
 // Steps: data commands from several sessions (blind puts and deletes, and the
 // conditional kinds; claims, digest replaces and deletes on the global
 // index) over overlapping key windows, exact retries, empty entries, session
-// opens, execution-pin acquire and release, fused single-group transactions
+// opens, execution-pin acquires each after its request's ledger Create (the
+// bundle is a request-ledger home group) through a fresh execution session
+// that becomes the holder, takeovers (the clock passes the lease and a
+// Recover through a fresh session reclaims the holder), refused pin-session
+// releases, refused acquires of requests never created and refused acquires
+// of a second pin through a session that holds one, data identity churn
+// (open, retire, release), fused single-group transactions
 // (begin-prepare, commit decision at a carried timestamp below or above the
 // prepare, apply-release, abort-release), ownership transitions from voter 1
 // to voter 2 (after a membership change at the start) and schema transitions
@@ -55,7 +62,8 @@ import (
 // Read lanes: point reads (refused with ErrTransactionIntentActive on a key
 // under a prepared intent), one batch point read and a current data cut
 // (both refused while any intent is live), a snapshot, the base relation's
-// local index, execution-pin lookups and the active-pin scan, the serving
+// local index, execution-pin lookups (every acquired pin active, every refused
+// one absent), the pin record counters and the active-pin scan, the serving
 // binding and replica-set version, and the point reads again. The closed
 // timestamp never passes the commit clock, never regresses along the log, is
 // the same whenever an index is reached again, stays below every live
@@ -74,17 +82,12 @@ const (
 	machineModelPinTerm   = executionpin.MaxLeaseTermNanos / 2
 )
 
-type machineModelPinStatus uint8
-
-const (
-	machineModelPinActive machineModelPinStatus = iota + 1
-	machineModelPinReleased
-)
-
 // machineModelState is the expected replicated contents at one applied index.
 type machineModelState struct {
 	rows [machineModelRelations]map[string]string
-	pins map[executionpin.PinID]machineModelPinStatus
+	// pins are the held execution pins: a pin record lives only while its
+	// pin is held, and the driver never reaches a terminal release.
+	pins map[executionpin.PinID]bool
 	// intents are the base-relation keys a prepared, not yet released
 	// transaction holds.
 	intents map[string]bool
@@ -108,7 +111,7 @@ func newMachineModelState() machineModelState {
 	for relation := range state.rows {
 		state.rows[relation] = make(map[string]string)
 	}
-	state.pins = make(map[executionpin.PinID]machineModelPinStatus)
+	state.pins = make(map[executionpin.PinID]bool)
 	state.intents = make(map[string]bool)
 	return state
 }
@@ -214,10 +217,9 @@ type machineModelSession struct {
 }
 
 type machineModelPin struct {
-	binding  executionpin.Binding
-	id       executionpin.PinID
-	acquire  []byte
-	released bool
+	binding executionpin.Binding
+	id      executionpin.PinID
+	acquire []byte
 	// holder is the execution session the lease was installed through, one
 	// per pin as a gateway opens it.
 	holder *machineModelSession
@@ -239,6 +241,13 @@ type machineModelExpect struct {
 	// supersededAt is a later entry of the same transaction role, after
 	// which the completion lookup answers for that entry instead.
 	supersededAt uint64
+	// ledgerCreate says the command is a request-ledger Create, whose
+	// completion is recomputed against the cut the lookup reads.
+	ledgerCreate bool
+	// reclaimable says the command's execution session may already be
+	// reclaimed (it lapsed or was taken over) when the completion is read;
+	// its lookup is then refused as retry-retired.
+	reclaimable bool
 }
 
 type machineModelTxnState uint8
@@ -296,10 +305,16 @@ type machineModelDriver struct {
 	jumps     []uint64
 	orphanID  byte
 	pinClient byte
-	pins      []*machineModelPin
-	expects   map[uint64]machineModelExpect
-	held      []machineModelHeld
-	txns      []*machineModelTxn
+	// churnID numbers the data identities churnDataIdentity opened and
+	// released.
+	churnID byte
+	pins    []*machineModelPin
+	// refusedPins are the pins whose acquire named a request never created;
+	// no record of them may exist.
+	refusedPins []executionpin.PinID
+	expects     map[uint64]machineModelExpect
+	held        []machineModelHeld
+	txns        []*machineModelTxn
 	// closures is the closed timestamp the machine published at each
 	// applied index, the first time it was observed there.
 	closures map[uint64]hlc.Timestamp
@@ -398,10 +413,11 @@ func (d *machineModelDriver) wall(index uint64) int64 {
 // newRelationBundleFixture.
 func newMachineModelDriver(t *testing.T, seed int64) *machineModelDriver {
 	global := seed%2 == 0
-	fixture := newMultiJSONRelationBundleFixture(t, true)
+	second := RelationJSON
 	if global {
-		fixture = newRelationBundleFixture(t, true)
+		second = RelationGlobalIndex
 	}
+	fixture := newMachineModelBundle(t, second)
 	driver := &machineModelDriver{
 		t: t, seed: seed, random: rand.New(rand.NewSource(seed)), fixture: fixture, global: global,
 		model: newMachineModelState(), history: make(map[uint64]machineModelState),
@@ -552,6 +568,9 @@ func (d *machineModelDriver) generateSchema() bool {
 	proof := audit.Certificate()
 	contract, err := RelationBundleApplyContractDigest(to, specs, BundleApplyContractOptions{
 		MaxSessions: d.fixture.options.MaxSessions, RetryWindow: d.fixture.options.RetryWindow,
+		RequestLedgerCapacityBytes:       d.fixture.options.RequestLedgerCapacityBytes,
+		RequestLedgerCleanupReserveBytes: d.fixture.options.RequestLedgerCleanupReserveBytes,
+		RequestLedgerRange:               d.fixture.options.RequestLedgerRange,
 	})
 	if err != nil {
 		d.fatalf("schema apply contract: %v", err)
@@ -925,11 +944,54 @@ func machineModelDescribe(batches []replication.RelationMutationBatch, before ma
 	return "[" + strings.Join(parts, " ") + "]"
 }
 
+// pinBinding is the binding of the pin for request ordinal, homed on this
+// group's request ledger. Acquired pins use ordinals below
+// machineModelRefusedPinBase, refused ones at and above it.
 func (d *machineModelDriver) pinBinding(ordinal int) executionpin.Binding {
 	binding := executionPinTestBinding()
 	binding.RequestKey = testExecutionPinRequestKey(byte(ordinal + 1))
 	binding.RequestDigest[1] = byte(ordinal + 1)
+	binding.LedgerHomeGroup = executionpin.ID(d.model.binding.GroupID)
 	return binding
+}
+
+const (
+	machineModelMaxPins        = 32
+	machineModelRefusedPinBase = 0x80
+)
+
+// ledgerCreate is the request-ledger Create, at the current fence, of a
+// Sealed inline head for binding's request: the request an execution-pin
+// acquire of binding requires on its ledger-home group.
+func (d *machineModelDriver) ledgerCreate(binding executionpin.Binding, seed byte) []byte {
+	key, _, err := replication.ExecutionPinRequestKey(binding)
+	if err != nil {
+		d.fatalf("pin request key: %v", err)
+	}
+	head := inlineSealedPinHead(d.t, key, requestledger.Digest(binding.RequestDigest), binding, seed)
+	headRaw, err := requestledger.AppendHead(nil, head)
+	if err != nil {
+		d.fatalf("ledger head: %v", err)
+	}
+	home, err := requestledger.Home(head.Key)
+	if err != nil {
+		d.fatalf("ledger home: %v", err)
+	}
+	inner, err := requestledger.AppendCommand(nil, requestledger.Command{
+		Operation: requestledger.OperationCreate, Revision: 1,
+		SubjectDigest: head.TerminalContractDigest, Payload: headRaw,
+		KeyDigest: head.KeyDigest, RequestDigest: head.RequestDigest, PlanRoot: head.PlanRoot,
+		ExpectedRangeIdentity: d.fixture.options.RequestLedgerRange.Identity, Home: home,
+	})
+	if err != nil {
+		d.fatalf("ledger create: %v", err)
+	}
+	command := d.fence(commandValue(d.model.binding, d.next))
+	command.ClientID = id128(0x5e)
+	command.Kind, command.AuthorityClass, command.Batches, command.RequestLedger =
+		replication.CommandRequestLedger, replication.CommandAuthorityRequestLedger, nil, inner
+	command.Fingerprint = sha256.Sum256(inner)
+	return encodeCommand(d.t, command)
 }
 
 // pinSession opens a fresh execution session for one pin transition, as a
@@ -959,89 +1021,101 @@ func (d *machineModelDriver) holds(session *machineModelSession) {
 	})
 }
 
-// generatePin takes one execution-pin step: an Acquire through a fresh
-// session, which becomes the holder; or, on an active pin, a Release through
-// its holder (the holder lapses again from that entry's clock), a Release
-// through a fresh session (it reclaims the holder), or a takeover (the clock
-// passes the lease, and a Recover through a fresh session reclaims the
-// holder and becomes it).
-func (d *machineModelDriver) generatePin() {
-	var active []*machineModelPin
-	for _, pin := range d.pins {
-		if !pin.released && pin.certificate != (executionpin.Digest{}) {
-			active = append(active, pin)
-		}
-	}
-	if roll := d.random.Intn(4); len(active) != 0 && roll < 3 {
-		pin := active[d.random.Intn(len(active))]
-		switch roll {
-		case 0:
-			d.releasePin(pin, pin.holder)
-		case 1:
-			if via, ok := d.pinSession(); ok {
-				d.releasePin(pin, via)
-			}
-		default:
-			d.takeOverPin(pin)
-		}
-		return
-	}
-	if len(d.pins) >= 32 {
-		return
-	}
-	session, ok := d.pinSession()
-	if !ok {
-		return
-	}
-	client := executionpin.ID(session.prototype.ClientID)
-	binding := d.pinBinding(len(d.pins))
+// pinAcquire is an acquire of binding through session, which names itself
+// controller, at the entry's commit clock.
+func (d *machineModelDriver) pinAcquire(session *machineModelSession, binding executionpin.Binding) (executionpin.PinID, []byte) {
 	id, err := executionpin.DerivePinID(binding)
 	if err != nil {
 		d.fatalf("derive pin: %v", err)
 	}
-	acquire := executionpin.Command{
+	client := executionpin.ID(session.prototype.ClientID)
+	return id, d.pinCommand(session, executionpin.Command{
 		Operation: executionpin.OperationAcquire, Binding: binding, PinID: id,
 		AuthorityNode: client, AuthorityGeneration: 7,
 		NextController: client, NextControllerEpoch: 1,
 		// The expiry is on the replicated commit clock at the entry's stamp:
 		// the run stays a function of the seed.
 		NextLeaseExpiry: uint64(d.wall(d.next)) + machineModelPinTerm,
-	}
-	command := d.pinCommand(session, acquire)
-	d.holds(session)
-	d.pins = append(d.pins, &machineModelPin{binding: binding, id: id, acquire: command, holder: session})
-	d.model.pins[id] = machineModelPinActive
-	d.append(command, machineModelExpect{command: command, applied: true, label: "pin acquire"})
-	d.counters["pin-acquire"]++
+	})
 }
 
-// releasePin releases pin through via. Through its holder the session lapses
-// again from the entry's clock; through any other session the entry reclaims
-// the holder.
-func (d *machineModelDriver) releasePin(pin *machineModelPin, via *machineModelSession) {
-	release := executionpin.Command{
-		Operation: executionpin.OperationRelease, Binding: pin.binding, PinID: pin.id,
-		AuthorityNode: executionpin.ID(via.prototype.ClientID), AuthorityGeneration: 7,
-		ExpectedController: pin.controller, ExpectedControllerEpoch: pin.controllerEpoch,
-		ExpectedLeaseExpiry: pin.leaseExpiry, ExpectedLeaseRevision: pin.revision,
-		PrepareTerminalDigest:    executionpin.Digest(sha256.Sum256([]byte(fmt.Sprintf("terminal-%x", pin.id)))),
-		AcquireCertificateDigest: pin.certificate,
+// generatePin takes one execution-pin step. On an active pin: a takeover
+// (the clock passes the lease, and a Recover through a fresh session
+// reclaims the holder and becomes it), or a Release through its holder,
+// refused because only the terminal ledger entry ends a pin. Otherwise a new
+// pin: its request's ledger Create, then sometimes a refused Acquire of it
+// through another pin's holder, which holds a pin already, then the Acquire
+// through a fresh session that becomes the holder. Or an Acquire of a
+// request never created, refused. A pin is held from its Acquire on: a
+// terminal release needs request waves the driver does not produce.
+func (d *machineModelDriver) generatePin() {
+	var active []*machineModelPin
+	for _, pin := range d.pins {
+		if pin.certificate != (executionpin.Digest{}) {
+			active = append(active, pin)
+		}
 	}
-	wall := d.wall(d.next)
-	command := d.pinCommand(via, release)
-	pin.released = true
-	d.model.pins[pin.id] = machineModelPinReleased
-	if via == pin.holder {
-		d.model.orphans = append(d.model.orphans, machineModelOrphan{
-			digest: machineModelSessionDigest(via), deadline: wall + ExecutionSessionLapse,
+	refused := []uint32{ResultIndexConflict}
+	switch roll := d.random.Intn(5); {
+	case roll < 2 && len(active) != 0:
+		pin := active[d.random.Intn(len(active))]
+		if roll == 0 {
+			d.takeOverPin(pin)
+			return
+		}
+		command := d.pinCommand(pin.holder, executionpin.Command{
+			Operation: executionpin.OperationRelease, Binding: pin.binding, PinID: pin.id,
+			AuthorityNode: pin.controller, AuthorityGeneration: 7,
+			ExpectedController: pin.controller, ExpectedControllerEpoch: pin.controllerEpoch,
+			ExpectedLeaseExpiry: pin.leaseExpiry, ExpectedLeaseRevision: pin.revision,
+			PrepareTerminalDigest:    executionpin.Digest(sha256.Sum256([]byte(fmt.Sprintf("terminal-%x", pin.id)))),
+			AcquireCertificateDigest: pin.certificate,
 		})
-		d.counters["pin-release-by-holder"]++
-	} else {
-		d.model.sessions--
-		d.counters["pin-release-reclaims-holder"]++
+		d.append(command, machineModelExpect{command: command, codes: refused, reclaimable: true,
+			label: fmt.Sprintf("pin %x release through its holder", pin.id[:4])})
+		d.counters["pin-release-refused"]++
+	case roll == 2 && len(d.refusedPins) < machineModelMaxPins:
+		session, ok := d.pinSession()
+		if !ok {
+			return
+		}
+		id, command := d.pinAcquire(session, d.pinBinding(machineModelRefusedPinBase+len(d.refusedPins)))
+		d.refusedPins = append(d.refusedPins, id)
+		d.append(command, machineModelExpect{command: command, codes: refused, reclaimable: true,
+			label: fmt.Sprintf("pin %x acquire without a request", id[:4])})
+		d.counters["pin-acquire-refused"]++
+	case len(d.pins) < machineModelMaxPins:
+		session, ok := d.pinSession()
+		if !ok {
+			return
+		}
+		binding := d.pinBinding(len(d.pins))
+		create := d.ledgerCreate(binding, byte(len(d.pins)+1))
+		label := fmt.Sprintf("ledger create of pin request %d", len(d.pins))
+		d.append(create, machineModelExpect{command: create, applied: true, ledgerCreate: true, label: label})
+		if len(active) != 0 && d.random.Intn(2) == 0 {
+			// A session that holds a pin commands only that pin.
+			other := active[d.random.Intn(len(active))]
+			id, second := d.pinAcquire(other.holder, binding)
+			d.append(second, machineModelExpect{command: second, codes: refused, reclaimable: true,
+				label: fmt.Sprintf("pin %x acquire through pin %x's holder", id[:4], other.id[:4])})
+			d.counters["pin-second-acquire-refused"]++
+		}
+		id, command := d.pinAcquire(session, binding)
+		d.holds(session)
+		d.pins = append(d.pins, &machineModelPin{binding: binding, id: id, acquire: command, holder: session})
+		d.model.pins[id] = true
+		d.append(command, machineModelExpect{command: command, applied: true,
+			label: fmt.Sprintf("pin %x acquire", id[:4])})
+		d.counters["pin-acquire"]++
+		if d.random.Intn(3) == 0 {
+			// The exact Create again, as a retried proposal: an exact
+			// duplicate that changes nothing.
+			d.append(create, machineModelExpect{command: create, applied: true, ledgerCreate: true,
+				label: label + " retried"})
+			d.counters["ledger-create-retry"]++
+		}
 	}
-	pin.holder = nil
-	d.append(command, machineModelExpect{command: command, applied: true, label: "pin release"})
 }
 
 // takeOverPin moves the clock past pin's lease and recovers it through a
@@ -1360,6 +1434,9 @@ func (d *machineModelDriver) checkCompletions(machine *Machine, from, to uint64)
 			continue
 		}
 		lookup, err := machine.LookupCompletion(expect.command)
+		if expect.reclaimable && errors.Is(err, ErrRetryRetired) {
+			continue
+		}
 		if err != nil {
 			d.fatalf("index %d %s: completion lookup: %v", index, expect.label, err)
 		}
@@ -1367,7 +1444,17 @@ func (d *machineModelDriver) checkCompletions(machine *Machine, from, to uint64)
 		if err != nil {
 			d.fatalf("index %d %s: open completion: %v", index, expect.label, err)
 		}
-		if completion.AppliedSequence != index {
+		if expect.ledgerCreate {
+			// A ledger completion is the command's answer against the current
+			// cut: an applied Create answers as an exact duplicate there.
+			result, err := OpenRequestLedgerCompletionResult(completion.ResultCode, completion.InlineResult)
+			if err != nil || completion.AppliedSequence != machine.Applied() ||
+				result.ResultCode != ResultApplied || result.Operation != requestledger.OperationCreate ||
+				result.Phase != requestledger.PhaseSealed || !result.ExactDuplicate {
+				d.fatalf("index %d %s: completion at %d result %+v err %v; model applied it",
+					index, expect.label, completion.AppliedSequence, result, err)
+			}
+		} else if completion.AppliedSequence != index {
 			d.fatalf("index %d %s: completion applied sequence %d", index, expect.label, completion.AppliedSequence)
 		}
 		code := completion.ResultCode
@@ -1401,6 +1488,26 @@ func (d *machineModelDriver) learnPins() {
 		pin.controller, pin.controllerEpoch = record.Controller, record.ControllerEpoch
 		pin.leaseExpiry, pin.revision = record.LeaseExpiry, record.LeaseRevision
 	}
+}
+
+// churnDataIdentity opens a data session under a fresh client identity,
+// retires it and releases it: the release deletes the session and its
+// authority binding, so the identity leaves nothing behind.
+func (d *machineModelDriver) churnDataIdentity() {
+	if d.churnID == 50 {
+		return
+	}
+	d.churnID++
+	session := d.openSession(commandValue(d.fixture.binding, 1), 200+d.churnID)
+	d.sessions = d.sessions[:len(d.sessions)-1]
+	retirement := sessionRetirement(session.prototype)
+	retirement.ClientSequence, retirement.AckThrough = 2, 1
+	d.append(encodeCommand(d.t, retirement), machineModelExpect{})
+	d.model.sessions--
+	d.append(encodeCommand(d.t, sessionRelease(retirement)), machineModelExpect{})
+	d.counters["identity-churn"]++
+	d.note("data identity churn ending at %d", d.next-1)
+	d.applyPending(false)
 }
 
 // abandonExecutionSession opens an execution session that never proposes,
@@ -1454,8 +1561,10 @@ func (d *machineModelDriver) runStep() {
 		d.openSession(commandValue(d.fixture.binding, 1), byte(102+len(d.sessions)))
 		d.note("session open at %d", d.next-1)
 		d.applyPending(false)
-	case roll == 58 || roll == 59:
+	case roll == 58:
 		d.abandonExecutionSession()
+	case roll == 59:
+		d.churnDataIdentity()
 	case roll < 64:
 		d.generatePin()
 		d.note("pin command at %d", d.next-1)
@@ -1645,6 +1754,11 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 		check.fail("sessions", "machine %d live sessions; model %d (%d lapsing)",
 			machine.state.SessionCount, want.sessions, len(want.orphans))
 	}
+	// Lane: authority bindings, one per live session.
+	if machine.state.AuthorityBindingCount != want.sessions {
+		check.fail("authority bindings", "machine %d bindings; model %d live sessions",
+			machine.state.AuthorityBindingCount, want.sessions)
+	}
 	// Lane: the serving fence.
 	if machine.state.Binding != want.binding || machine.Published().ReplicaSetVersion != want.replicaSetVersion {
 		check.fail("serving fence", "binding ownership %d routing %d route %d, replica set %d; model %d %d %d, %d",
@@ -1772,27 +1886,41 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 			check.fail("local index", "%s = %q, model %q", needle, gotKeys, wantKeys)
 		}
 	}
-	// Lane: execution pins.
-	active := 0
-	for id, status := range want.pins {
+	// Lane: execution pins. A record lives only while its pin is held: every
+	// model pin is active, nothing else has a record, and the record and
+	// active counters both equal the model's pin count.
+	for id := range want.pins {
 		record, found, err := machine.LookupExecutionPin(id)
-		wantStatus := executionpin.StatusActive
-		if status == machineModelPinReleased {
-			wantStatus = executionpin.StatusReleased
-		} else {
-			active++
-		}
-		if err != nil || !found || record.Status != wantStatus {
-			check.fail("execution pin", "%x = found %v status %d err %v; model status %d",
-				id[:4], found, record.Status, err, wantStatus)
+		if err != nil || !found || record.Status != executionpin.StatusActive {
+			check.fail("execution pin", "%x = found %v status %d err %v; model holds it",
+				id[:4], found, record.Status, err)
 		}
 	}
-	if len(d.pins) != 0 {
-		scan, err := machine.ScanActiveExecutionPins(d.pins[0].binding.LedgerHomeGroup,
-			executionpin.PinID{}, len(d.pins)+1, applied)
-		if err != nil || len(scan.Records) != active {
-			check.fail("active pin scan", "%d records err %v; model %d active", len(scan.Records), err, active)
+	for _, pin := range d.pins {
+		if want.pins[pin.id] {
+			continue
 		}
+		// Acquired later in the log than this cut.
+		if _, found, err := machine.LookupExecutionPin(pin.id); err != nil || found {
+			check.fail("execution pin", "%x = found %v err %v; model has not acquired it yet", pin.id[:4], found, err)
+		}
+	}
+	for _, id := range d.refusedPins {
+		if _, found, err := machine.LookupExecutionPin(id); err != nil || found {
+			check.fail("refused execution pin", "%x = found %v err %v; its acquire was refused", id[:4], found, err)
+		}
+	}
+	if records, active := machine.state.ExecutionPinRecordCount, machine.state.ActiveExecutionPinCount; records != uint64(len(want.pins)) || active != records {
+		check.fail("execution pin counts", "%d records, %d active; model %d pins", records, active, len(want.pins))
+	}
+	scan, err := machine.ScanActiveExecutionPins(executionpin.ID(want.binding.GroupID),
+		executionpin.PinID{}, machineModelMaxPins+1, applied)
+	scanned := make(map[executionpin.PinID]bool, len(scan.Records))
+	for _, record := range scan.Records {
+		scanned[record.PinID] = record.Status == executionpin.StatusActive
+	}
+	if err != nil || !maps.Equal(scanned, want.pins) {
+		check.fail("active pin scan", "%d records err %v; model %d pins", len(scan.Records), err, len(want.pins))
 	}
 	// Lane: the point reads again. Opening and closing the cuts above must
 	// not change what a live point read returns.
@@ -1826,8 +1954,85 @@ func (d *machineModelDriver) closeFixtureFunc(fixture relationBundleFixture) fun
 	}
 }
 
-// openMachineModelBundle opens the multi-JSON bundle's files in dir with the
-// creating fixture's options; only the checkpoint group is new.
+// machineModelSystemOptions are the system collection's options: a request
+// ledger needs room for its largest command and its widest delete batch.
+var machineModelSystemOptions = durable.Options{
+	OpaqueValues: true, MaxDocumentBytes: requestledger.MaxCommandBytes,
+	MaxBatchDocuments: requestledger.MaxAckGCDeleteRows + 8,
+	MaxBatchBytes:     128 << 20, ResidentBytes: 192 << 20,
+}
+
+// newMachineModelBundle is the checkpointed relation bundle fixture with
+// relation 2 of kind second, on a request-ledger home group: the ledger is
+// part of the apply contract, so it is enabled when the bundle is created.
+// It installs the bootstrap at index 1 and opens the stable session at 2.
+func newMachineModelBundle(t *testing.T, second RelationKind) relationBundleFixture {
+	t.Helper()
+	dir := t.TempDir()
+	create := func(name string, options durable.Options) CollectionTarget {
+		file, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		collection, err := durable.Create(file, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = collection.Close() })
+		return targetOf(collection)
+	}
+	index := store.IndexDefinition{Name: "by_email", Paths: []string{"/email"}}
+	system := systemTargetOf(create("system", machineModelSystemOptions).Collection)
+	base := create("base", durable.Options{Indexes: []store.IndexDefinition{index}})
+	global := create("global", durable.Options{})
+	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.Close() })
+	group, err := durable.NewCheckpointGroup(log, []durable.NamedCollection{
+		{Name: systemCollectionName, Collection: system.Collection},
+		{Name: "base", Collection: base.Collection},
+		{Name: "global", Collection: global.Collection},
+	}, durable.CheckpointGroupOptions{CheckpointEvery: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = group.Close() })
+	documents, err := RequiredBundleTransactionDocuments(min(
+		base.Limits.MaxDistinctMutations+global.Limits.MaxDistinctMutations, replication.MaxMutations,
+	), 8, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := Options{
+		TxnLimits: durable.TxnLimits{
+			MaxCollections: 3, MaxDocuments: max(documents, system.Limits.MaxDistinctMutations),
+			MaxBytes: 128 << 20,
+		},
+		MaxSessions: 128, RetryWindow: 8, CheckpointGroup: group,
+		RequestLedgerCapacityBytes: 1 << 40, RequestLedgerCleanupReserveBytes: 1 << 20,
+		RequestLedgerRange: RequestLedgerRange{Identity: requestledger.Digest{0x91}},
+	}
+	binding := testBinding()
+	machine, err := OpenBundle(binding, testBootstrap(), system,
+		relationBundleCollections(base, global, index, second), log, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := machine.InstallSnapshot(testBootstrap()); err != nil {
+		t.Fatal(err)
+	}
+	applySessionOpen(t, machine, 2, commandValue(binding, 1))
+	return relationBundleFixture{
+		machine: machine, binding: binding, system: system, base: base, global: global,
+		log: log, group: group, index: index, second: second, dir: dir, options: options,
+	}
+}
+
+// openMachineModelBundle opens the bundle's files in dir with the creating
+// fixture's options; only the checkpoint group is new.
 func openMachineModelBundle(t testing.TB, template relationBundleFixture, dir string) (relationBundleFixture, error) {
 	t.Helper()
 	open := func(name string) *os.File {
@@ -1841,7 +2046,7 @@ func openMachineModelBundle(t testing.TB, template relationBundleFixture, dir st
 	collections, log, group, err := durable.OpenCollectionsWithCheckpointGroup(
 		dir, durable.TxnLogOptions{},
 		[]durable.TransactionCollectionOpen{
-			{File: open("system"), Options: durable.Options{OpaqueValues: true, MaxBatchDocuments: 32}},
+			{File: open("system"), Options: machineModelSystemOptions},
 			{File: open("base"), Options: durable.Options{Indexes: []store.IndexDefinition{template.index}}},
 			{File: open("global"), Options: durable.Options{}},
 		},

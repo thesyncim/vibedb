@@ -12,7 +12,7 @@ import (
 
 const (
 	snapshotArtifactCursorFormat              = uint16(1)
-	snapshotArtifactCursorFixedBytes          = 440
+	snapshotArtifactCursorFixedBytes          = 448
 	snapshotArtifactCursorRelationHeaderBytes = 40
 	snapshotArtifactCursorRelationFixedBytes  = 48
 	maxSnapshotArtifactCursorBytes            = snapshotArtifactCursorFixedBytes +
@@ -92,6 +92,7 @@ func AppendSnapshotArtifactCursor(
 	copy(frame[120:152], cursor.previousDigest[:])
 	copy(frame[152:152+int(cursor.previousKeyBytes)], cursor.previousKey[:cursor.previousKeyBytes])
 	copy(frame[408:440], cursor.captureImageDigest[:])
+	binary.LittleEndian.PutUint64(frame[440:448], cursor.uncountedSystemRows)
 	at := snapshotArtifactCursorFixedBytes
 	at += copy(frame[at:], stateEnvelope)
 	at += copy(frame[at:], cursor.manifest.UserCollection)
@@ -183,13 +184,11 @@ func OpenSnapshotArtifactCursor(src []byte) (*SnapshotArtifactCursor, error) {
 	copy(cursor.previousDigest[:], src[120:152])
 	copy(cursor.previousKey[:], src[152:152+int(previousKeyBytes)])
 	copy(cursor.captureImageDigest[:], src[408:440])
-	if cursor.currentCollection != SnapshotArtifactSystem ||
-		cursor.previousKeyBytes != 0 && cursor.previousKey[0] >= routeGateHeadPrefix {
-		baseRows, ok := stateSystemRowCount(cursor.manifest.State)
-		if !ok || cursor.manifest.SystemRows < baseRows {
-			return nil, fmt.Errorf("%w: cursor uncounted system rows", ErrSnapshotArtifact)
-		}
-		cursor.uncountedSystemRows = cursor.manifest.SystemRows - baseRows
+	// The uncounted-row tally is persisted, not rebuilt from the previous
+	// key: counted and uncounted system rows interleave in key order.
+	cursor.uncountedSystemRows = binary.LittleEndian.Uint64(src[440:448])
+	if !snapshotSystemRowsWithinState(cursor.manifest.State, cursor.manifest.SystemRows, cursor.uncountedSystemRows) {
+		return nil, fmt.Errorf("%w: cursor uncounted system rows", ErrSnapshotArtifact)
 	}
 	if nextRelation == 0 {
 		if relationStart != relationEnd {

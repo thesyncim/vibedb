@@ -93,13 +93,19 @@ const (
 	// with at most 64 ten-byte member IDs fit below 1.6 KiB; 2 KiB retains a
 	// format margin without inflating every hidden collection. Session metadata
 	// and completion slots are independently bounded by their compact codecs.
-	// MaxRetainedSessions independently caps both live sessions and durable
-	// stable-identity authority bindings. The retry ring is additionally bounded
-	// by RetryWindow; neither structure grows with operation count.
-	MaxStateEnvelopeBytes           = 2 << 10
-	MaxRetainedSessions             = 1 << 20
-	MaxRetainedTransactions         = 1 << 20
-	MaxRetainedExecutionPins        = 1 << 20
+	// MaxRetainedSessions caps live sessions, and so their authority
+	// bindings: a binding lives exactly as long as its session. The retry ring
+	// is additionally bounded by RetryWindow; neither structure grows with
+	// operation count.
+	MaxStateEnvelopeBytes   = 2 << 10
+	MaxRetainedSessions     = 1 << 20
+	MaxRetainedTransactions = 1 << 20
+	// MaxActiveExecutionPins caps the pins a ledger-home group holds at
+	// once. A pin record exists only from its request's acquisition to the
+	// terminal entry that releases it, so the cap bounds requests in flight.
+	// An Acquire over it is refused at admission as ErrAdmissionBound, a
+	// bound its proposer retries, and applies once requests finish.
+	MaxActiveExecutionPins          = 1 << 20
 	MaxSessionRetryWindow           = 256
 	MaxStaticBootstrapBytes         = 1 << 20
 	MaxStaticBootstrapEnvelopeBytes = MaxStaticBootstrapBytes + MaxStateEnvelopeBytes
@@ -146,6 +152,14 @@ var (
 	ErrSchemaTransition            = errors.New("replicatedstate: invalid schema transition")
 	ErrSchemaTransitionPending     = errors.New("replicatedstate: schema transition requires target activation")
 )
+
+// ErrExecutionPinRefused is the admission refusal of an execution-pin
+// transition the pin's replicated state refuses: the pin is absent and no
+// Sealed request names its binding, or the record no longer matches the
+// transition's expected controller, epoch, lease or holder. Nothing was
+// proposed. It is distinct from ErrAdmissionBound, a capacity or profile
+// bound, so a proposer tells a refused transition from backpressure.
+var ErrExecutionPinRefused = errors.New("replicatedstate: execution-pin transition refused by the pin's replicated state")
 
 // Binding is the exact shard and recovery lineage owned by one Machine.
 // ReplicaSetVersion is intentionally absent: it is applied publication state.
@@ -445,6 +459,9 @@ type Options struct {
 	// beforeImagePool replaces the process-wide before-image pool; only
 	// tests set it.
 	beforeImagePool *beforeImagePool
+	// executionPinBound replaces MaxActiveExecutionPins when nonzero; only
+	// tests set it.
+	executionPinBound uint64
 	// TransitionCaptureTarget reserves an authenticated target in the
 	// fixed checkpoint membership before capture begins. A non-nil capture must
 	// name this exact target. It may be installed later under the Machine lock.

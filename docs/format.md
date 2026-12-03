@@ -141,15 +141,38 @@ builds fail closed.
   ledger-home group. The pin command is 493 bytes and the pin record 681;
   an active record names its lease's holder session, the 32-byte session
   digest and little-endian epoch of the execution session whose command
-  installed the lease (both zero for a ledger-borne Acquire and on every
-  terminal record). An execution session that holds no pin has a lapse row:
+  installed the lease (both zero for a ledger-borne Acquire). A pin record
+  exists only while its pin is held: the ledger's ReleaseSchemaPin step
+  (alone or inside PrepareReleaseComplete) deletes the record and its
+  active-index row in the entry that releases the pin, so every stored
+  record is active, and reopen and snapshot install refuse any other. An
+  execution session that holds no pin has a lapse row:
   key `0x00 0x02`, big-endian lapse deadline (commit-clock nanoseconds),
   32-byte session digest; value its little-endian epoch. The state document
   counts lapse rows in its execution-session extension (header 672, the
   little-endian count at bytes 664-672, present only when the count is
-  nonzero), and that count is part of the system-row total every snapshot
-  chunk and resume cursor is checked against; reopen and snapshot install
-  also match each lapse row to its session header.
+  nonzero), and that count is part of the system-row total a snapshot is
+  checked against; reopen and snapshot install also match each lapse row to
+  its session header, and check that every held execution session (one with
+  no lapse row) is named, digest and epoch, by exactly one pin record and
+  that a pin record whose holder session exists at the epoch it names names
+  a held one. Route-gate rows (prefix `0x20`) and the split-capture
+  activation row are the system rows the state document does not count. A
+  snapshot artifact's verifier tallies them wherever they sort (route-gate
+  rows sort before the counted ledger and pin rows), checks after every
+  chunk that the counted rows seen do not exceed the state's total, and
+  requires the exact total (counted plus tallied) once the system collection
+  ends and at the footer. A persisted resume cursor (448 fixed bytes) keeps
+  the tally as a little-endian u64 at bytes 440-448. An authority binding (key
+  `0x03`, identity digest) names the class an identity's session was opened
+  under; it exists exactly while that session does, so the state document's
+  binding and session counts are equal and reopen refuses a binding without
+  its session. A session's route-gate results, kept beside its retry ring for
+  any class that orders route gates, are deleted with it.
+  Execution-pin commands and their sessions use only the execution-session
+  class. Class value 3 is a retired code: a command naming it is refused at
+  decode, and the value is never assigned to another class, so no later
+  meaning can alias an old command.
   The request ledger's open-request index (prefix `0x46`) holds one row per
   head that is not yet Terminal (Planning, Expired or Sealed; a head passes
   through Prepared only inside the one PrepareReleaseComplete entry): a
@@ -202,7 +225,8 @@ builds fail closed.
   `vibedb/request-ledger/prepare-release-complete\x00`, the prepared digest
   and the release record digest. It applies PrepareTerminal,
   ReleaseSchemaPin and Complete in order, Complete with the terminal record
-  derived from the release proof the same entry installs.
+  derived from the release proof the same entry installs; the release proof
+  is kept in the schema-pin release row, and the pin record is deleted.
 - **Golden fixtures:** `internal/storeio/testdata/format0` holds byte-exact
   current-grammar fixtures (test oracles only, not backward-compatibility
   guarantees).
