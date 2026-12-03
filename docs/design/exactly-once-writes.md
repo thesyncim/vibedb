@@ -182,8 +182,11 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   only a stale fence refuses one, and no schema transition can apply while
   one is pending. If a coordinating gateway dies, the recovery driver of
   any gateway re-drives its open ledger request through the remaining
-  waves (the abandoned-write cases in the testing strategy), which bounds
-  how long its coordinator holds the drain. `ADD COLUMN` meets a prepared transaction before its
+  waves (the abandoned-write cases in the testing strategy), which ends its
+  coordinator's hold on the drain once the request's remaining waves
+  resolve; a request stuck on `route_mismatch`, `descriptor_mismatch` or
+  `payload_mismatch` after its coordinator began holds that group's drain
+  until an operator intervenes ([limitations](#limitations)). `ADD COLUMN` meets a prepared transaction before its
   drain: the shadow copy it builds on every replica ahead of
   `BeginExclusive` is refused while the group holds a transaction intent
   and is retried until none remains
@@ -669,6 +672,15 @@ writer's single statement exit (`statementError` in
   held drain, and its split's seal or replica move's ownership step waits on
   `source_transactions_active`. The driver tries the request again only when
   its head or the catalog generation changes, and neither makes it resolve.
+
+  One reachable sequence: a write to two tables begins its coordinator on
+  table A's group, and its gateway is lost before the request's waves for
+  table B's group. A schema change or `DROP TABLE` on table B then
+  completes; its drain on B's group is not held, because nothing of the
+  request was prepared there. The request's remaining waves for B no longer
+  resolve (`route_mismatch`), so it never retires, and group A's schema
+  changes, table retirement, split seal and replica moves wait until an
+  operator intervenes. No automatic abort exists for this yet.
 
   Interactive `BEGIN` transactions are not ledger-bound and the driver does
   not recover them. The planning lease limits above apply.

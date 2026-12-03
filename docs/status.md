@@ -151,7 +151,14 @@ See [durability](durability.md) for per-platform sync barriers.
   first wave, a dropped table) stays stuck with its intents held, as do the
   two rarer cases in the
   [limitations](design/exactly-once-writes.md#limitations) (exported as
-  `vibedb_txn_recovery_stuck`); interactive `BEGIN` transactions are not
+  `vibedb_txn_recovery_stuck`). A stuck request whose coordinator already
+  began keeps that group's drain and transaction barrier: a write to two
+  tables whose gateway is lost after its coordinator began on table A's
+  group and before its waves for table B, followed by a completed schema
+  change or `DROP TABLE` on B, leaves schema changes, table retirement,
+  split seals and replica moves on A's group waiting until an operator
+  intervenes. No automatic abort exists for this yet. Interactive `BEGIN`
+  transactions are not
   recovered
   ([exactly-once writes](design/exactly-once-writes.md#abandoned-requests)).
   The ledger-home group deletes a lost gateway's pin session in the entry
