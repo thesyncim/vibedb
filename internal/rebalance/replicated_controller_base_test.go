@@ -447,3 +447,100 @@ func TestReplicatedMoveSurvivesTargetRecertifyingItsBase(t *testing.T) {
 		t.Fatal("recorded base accepted a target under another allocation generation")
 	}
 }
+
+type baseReplacementMoveWorld struct {
+	*ownedMoveWorld
+	appliedBoost uint64
+	proofs       [][32]byte
+	replacements int
+}
+
+func (w *baseReplacementMoveWorld) ObserveReplicaMove(
+	ctx context.Context, op OperationID, record gateway.ReplicatedOperationRecord, initial *Plan,
+) (ReplicatedMoveCut, error) {
+	cut, err := w.ownedMoveWorld.ObserveReplicaMove(ctx, op, record, initial)
+	if err != nil {
+		return cut, err
+	}
+	if w.appliedBoost != 0 && w.stage == ownedStagePromote {
+		cut.Publication.Applied += w.appliedBoost
+		if cut.TargetStatus.MemberID != 0 {
+			cut.TargetState.Applied += w.appliedBoost
+			cut.TargetStatus.Applied += w.appliedBoost
+			cut.TargetProgress.Match += w.appliedBoost
+			cut.TargetProgress.Next += w.appliedBoost
+		}
+	}
+	return cut, nil
+}
+
+func (w *baseReplacementMoveWorld) ExecuteReplicaMove(
+	ctx context.Context, op OperationID, plan *Plan, execution ReplicatedMoveExecution,
+) error {
+	if execution.Action.Kind == ActionCreateSnapshotBase {
+		w.proofs = append(w.proofs, execution.Proof)
+		if execution.BaseReplacement {
+			w.replacements++
+			// Target re-installs a fresh snapshot base and now serves its certificate.
+			w.installed = true
+			w.certificate = !w.checkpointInStep
+			return nil
+		}
+	}
+	return w.ownedMoveWorld.ExecuteReplicaMove(ctx, op, plan, execution)
+}
+
+func TestReplicatedMoveRecoversFromBaseReplacementOnRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		advanceApplied uint64
+		wantNewProof   bool
+	}{
+		{name: "advanced_applied_reissues_fresh_witness", advanceApplied: 5, wantNewProof: true},
+		{name: "same_applied_signals_base_replacement", advanceApplied: 0, wantNewProof: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseWorld, record := newSnapshotStepMoveWorld(t)
+			baseWorld.checkpointInStep = true
+			world := &baseReplacementMoveWorld{ownedMoveWorld: baseWorld}
+			journal := &crashingMoveJournal{memoryMoveJournal: memoryMoveJournal{record: record, present: true}}
+			op := baseWorld.plan.OperationID()
+
+			// Pass 1: target checkpoints away the snapshot base before binding -> ErrReplicaMoveBaseReplaced.
+			action, err := ExecuteReplicatedMoveStep(t.Context(), op, nil, journal, world, world)
+			if !errors.Is(err, ErrReplicaMoveBaseReplaced) || action.Kind != ActionCreateSnapshotBase {
+				t.Fatalf("pass 1: action=%+v err=%v, want ErrReplicaMoveBaseReplaced", action, err)
+			}
+			if len(journal.record.MoveBase) != 0 {
+				t.Fatal("pass 1 must not persist MoveBase when binding failed")
+			}
+
+			// Now the checkpoint storm subsides (and optionally applied index advances).
+			world.checkpointInStep = false
+			world.appliedBoost = tc.advanceApplied
+
+			// Retry must cleanly re-dispatch ActionCreateSnapshotBase, bind the fresh base,
+			// and drive the move all the way to completion instead of stranding!
+			for pass := 2; journal.present; pass++ {
+				if pass > 32 {
+					t.Fatalf("move stranded after base replacement: stage=%d record=%+v", world.stage, journal.record)
+				}
+				if _, stepErr := ExecuteReplicatedMoveStep(t.Context(), op, nil, journal, world, world); stepErr != nil {
+					t.Fatalf("pass %d at stage %d: %v", pass, world.stage, stepErr)
+				}
+			}
+			if world.stage != ownedStageRetired {
+				t.Fatalf("final stage = %d, want ownedStageRetired", world.stage)
+			}
+			if world.replacements != 1 {
+				t.Fatalf("BaseReplacement dispatches = %d, want 1", world.replacements)
+			}
+			if len(world.proofs) != 2 {
+				t.Fatalf("snapshot dispatches = %d, want 2", len(world.proofs))
+			}
+			if tc.wantNewProof && world.proofs[0] == world.proofs[1] {
+				t.Fatalf("expected fresh execution Proof on base replacement retry, got identical %x", world.proofs[0][:8])
+			}
+		})
+	}
+}

@@ -59,7 +59,7 @@ func (m *Machine) planRequestLedgerCreateAcquire(
 		return plan, err
 	}
 	start := plan
-	plan, err = m.planRequestLedgerCreate(plan, create, state, rows, snapshot)
+	plan, err = m.planRequestLedgerCreate(plan, create, state, clock, rows, snapshot)
 	if err != nil {
 		return start, err
 	}

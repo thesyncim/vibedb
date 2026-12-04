@@ -7,14 +7,29 @@ import "bytes"
 // applied entries, so no wall clock or caller-observed absolute index enters
 // the immutable execution contract.
 func MaterializeCreate(template HeadRecord, appliedIndex uint64) (HeadRecord, error) {
+	return MaterializeCreateAt(template, appliedIndex, 0)
+}
+
+// MaterializeCreateAt converts the canonical Create template into the
+// operational head persisted by replicated apply, materializing both the
+// applied-index expiry and (when PlanningLeaseDurationNanos and commitClockNanos
+// are nonzero) the commit-clock wall expiry.
+func MaterializeCreateAt(template HeadRecord, appliedIndex, commitClockNanos uint64) (HeadRecord, error) {
 	if err := validateHead(template); err != nil ||
 		template.PlanningLeaseExpiryIndex != UnmaterializedPlanningLeaseExpiryIndex ||
+		template.PlanningLeaseExpiryNanos != 0 ||
 		appliedIndex == 0 || template.PlanningLeaseSpan == 0 ||
 		template.PlanningLeaseSpan > MaxPlanningLeaseSpan ||
 		appliedIndex > ^uint64(0)-template.PlanningLeaseSpan {
 		return HeadRecord{}, ErrInvalidState
 	}
 	template.PlanningLeaseExpiryIndex = appliedIndex + template.PlanningLeaseSpan
+	if template.PlanningLeaseDurationNanos != 0 && commitClockNanos != 0 {
+		if commitClockNanos > ^uint64(0)-template.PlanningLeaseDurationNanos {
+			return HeadRecord{}, ErrInvalidState
+		}
+		template.PlanningLeaseExpiryNanos = commitClockNanos + template.PlanningLeaseDurationNanos
+	}
 	return template, validateHead(template)
 }
 
@@ -44,7 +59,10 @@ func SameCreateBytes(persistedRaw, templateRaw []byte) bool {
 	return persistedErr == nil && templateErr == nil &&
 		persisted.PlanningLeaseExpiryIndex > persisted.PlanningLeaseSpan &&
 		template.PlanningLeaseExpiryIndex == UnmaterializedPlanningLeaseExpiryIndex &&
+		template.PlanningLeaseExpiryNanos == 0 &&
+		(persisted.PlanningLeaseExpiryNanos == 0 || persisted.PlanningLeaseExpiryNanos > persisted.PlanningLeaseDurationNanos) &&
 		bytes.Equal(persistedRaw[:640], templateRaw[:640]) &&
-		bytes.Equal(persistedRaw[648:len(persistedRaw)-checksumBytes],
-			templateRaw[648:len(templateRaw)-checksumBytes])
+		bytes.Equal(persistedRaw[648:864], templateRaw[648:864]) &&
+		bytes.Equal(persistedRaw[872:len(persistedRaw)-checksumBytes],
+			templateRaw[872:len(templateRaw)-checksumBytes])
 }

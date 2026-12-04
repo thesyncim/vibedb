@@ -510,6 +510,7 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 			m.recordFailedPersistFault(transactionPlan.command, next, meta.Index)
 			return raftmodel.Publication{}, m.fail(err)
 		}
+		m.applyRetiredTransactionRows(transactionPlan.rows)
 		if window := m.beforeImages; window != nil {
 			// A release publishes at its commit timestamp, which may be below
 			// the entry's commit clock; every other entry at that clock.
@@ -645,6 +646,7 @@ func (m *Machine) InstallSnapshot(snapshot *pb.Snapshot) (raftmodel.Publication,
 		if err := m.persistTransition(next, nil, commandPlan{}); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
+		m.retiredTransactions.reset(nil)
 		return clonePublication(m.publication), nil
 	}
 

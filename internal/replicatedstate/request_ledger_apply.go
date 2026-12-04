@@ -175,7 +175,7 @@ func (m *Machine) planRequestLedgerCommand(
 		return witnessedRequestLedgerConflict(plan, rows.ack.Revision, requestledger.PhaseAcked, rows.ackRaw), nil
 	}
 	if command.Operation == requestledger.OperationCreate {
-		return m.planRequestLedgerCreate(plan, command, state, rows, snapshot)
+		return m.planRequestLedgerCreate(plan, command, state, clock, rows, snapshot)
 	}
 	if command.Operation == requestledger.OperationCreateAcquireExecutionPin {
 		return m.planRequestLedgerCreateAcquire(plan, outer, command, state, rows, snapshot, applied, clock)
@@ -190,7 +190,7 @@ func (m *Machine) planRequestLedgerCommand(
 
 	switch command.Operation {
 	case requestledger.OperationAppendPages:
-		return planRequestLedgerAppendPages(plan, command, rows, snapshot)
+		return planRequestLedgerAppendPages(plan, command, rows, applied, clock, snapshot)
 	case requestledger.OperationSeal:
 		return planRequestLedgerSeal(plan, command, rows, snapshot)
 	case requestledger.OperationPutPending:
@@ -216,9 +216,9 @@ func (m *Machine) planRequestLedgerCommand(
 	case requestledger.OperationReleaseSchemaPin:
 		return planRequestLedgerReleaseSchemaPin(plan, outer, command, rows, state, snapshot, applied)
 	case requestledger.OperationExpirePlanning:
-		return planRequestLedgerExpirePlanning(plan, command, rows, state, snapshot)
+		return planRequestLedgerExpirePlanning(plan, command, rows, state, clock, snapshot)
 	case requestledger.OperationRestartPlanning:
-		return m.planRequestLedgerRestartPlanning(plan, command, rows, state, snapshot)
+		return m.planRequestLedgerRestartPlanning(plan, command, rows, state, clock, snapshot)
 	case requestledger.OperationCleanupPlanning:
 		return planRequestLedgerCleanupPlanning(plan, command, rows, snapshot)
 	case requestledger.OperationRetireExpiredPlanning:
@@ -238,11 +238,19 @@ func (m *Machine) planRequestLedgerCommand(
 	}
 }
 
+func requestLedgerCommitClockNanos(clock hlc.Timestamp) uint64 {
+	if clock.WallTime <= 0 {
+		return 0
+	}
+	return uint64(clock.WallTime)
+}
+
 func planRequestLedgerExpirePlanning(
 	plan requestLedgerCommandPlan,
 	command requestledger.CommandView,
 	rows requestLedgerRows,
 	state State,
+	clock hlc.Timestamp,
 	snapshot pointSnapshot,
 ) (requestLedgerCommandPlan, error) {
 	request, _ := command.PlanningExpiry()
@@ -252,8 +260,17 @@ func planRequestLedgerExpirePlanning(
 		return witnessedRequestLedgerApplied(plan, rows.head.Revision, rows.head.Phase, rows.headRaw, true), nil
 	}
 	if rows.head.Revision != command.ExpectedRevision || rows.head.Phase != requestledger.PhasePlanning ||
-		state.Applied == math.MaxUint64 || request.ObservedAppliedIndex > state.Applied+1 ||
-		state.Applied+1 < rows.head.PlanningLeaseExpiryIndex {
+		state.Applied == math.MaxUint64 || request.ObservedAppliedIndex > state.Applied+1 {
+		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+	}
+	commitNanos := requestLedgerCommitClockNanos(clock)
+	indexExpired := state.Applied+1 >= rows.head.PlanningLeaseExpiryIndex &&
+		request.ObservedAppliedIndex >= rows.head.PlanningLeaseExpiryIndex
+	clockExpired := rows.head.PlanningLeaseExpiryNanos != 0 &&
+		commitNanos != 0 &&
+		request.ObservedClockNanos >= rows.head.PlanningLeaseExpiryNanos &&
+		request.ObservedClockNanos <= commitNanos
+	if !indexExpired && !clockExpired {
 		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
 	}
 	next, err := requestledger.MarkPlanningExpired(rows.head, request, command.Revision)
@@ -344,6 +361,7 @@ func (m *Machine) planRequestLedgerRestartPlanning(
 	command requestledger.CommandView,
 	rows requestLedgerRows,
 	state State,
+	clock hlc.Timestamp,
 	snapshot pointSnapshot,
 ) (requestLedgerCommandPlan, error) {
 	request, _ := command.PlanningRestart()
@@ -359,7 +377,7 @@ func (m *Machine) planRequestLedgerRestartPlanning(
 		request.NextLeaseExpiryIndex != state.Applied+1+rows.head.PlanningLeaseSpan {
 		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
 	}
-	next, err := requestledger.RestartPlanning(rows.head, request, command.Revision)
+	next, err := requestledger.RestartPlanningAt(rows.head, request, command.Revision, requestLedgerCommitClockNanos(clock))
 	if err != nil {
 		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
 	}
@@ -450,6 +468,7 @@ func (m *Machine) planRequestLedgerCreate(
 	plan requestLedgerCommandPlan,
 	command requestledger.CommandView,
 	state State,
+	clock hlc.Timestamp,
 	rows requestLedgerRows,
 	snapshot pointSnapshot,
 ) (requestLedgerCommandPlan, error) {
@@ -469,7 +488,7 @@ func (m *Machine) planRequestLedgerCreate(
 		plan.completion.Phase = requestledger.PhaseInvalid
 		return plan, nil
 	}
-	materialized, materializeErr := requestledger.MaterializeCreate(head, state.Applied+1)
+	materialized, materializeErr := requestledger.MaterializeCreateAt(head, state.Applied+1, requestLedgerCommitClockNanos(clock))
 	if materializeErr != nil || materialized.PlanningLeaseGeneration != materialized.PlanBuildGeneration {
 		plan.completion.ResultCode = ResultRequestLedgerCapacity
 		plan.completion.Phase = requestledger.PhaseInvalid
@@ -530,6 +549,8 @@ func planRequestLedgerAppendPages(
 	plan requestLedgerCommandPlan,
 	command requestledger.CommandView,
 	rows requestLedgerRows,
+	applied uint64,
+	clock hlc.Timestamp,
 	snapshot pointSnapshot,
 ) (requestLedgerCommandPlan, error) {
 	pages, _ := command.Pages()
@@ -564,7 +585,9 @@ func planRequestLedgerAppendPages(
 	if rows.head.Revision != command.ExpectedRevision || rows.head.Phase != requestledger.PhasePlanning {
 		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
 	}
-	next, err := requestledger.AdvanceHeadPageBatch(rows.head, pages, command.Revision, command.Seal)
+	next, err := requestledger.AdvanceHeadPageBatchWithLease(
+		rows.head, pages, command.Revision, command.Seal, applied, requestLedgerCommitClockNanos(clock),
+	)
 	if err != nil {
 		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
 	}
@@ -599,6 +622,21 @@ func planRequestLedgerAppendPages(
 		plan.delta.residentBytes += int64(len(key) + len(encoded))
 	}
 	plan.delta.reservedBytes += int64(afterReserved) - int64(beforeReserved)
+	if command.Seal {
+		plan, err = deleteRequestLedgerPlanningExpiry(plan, rows.head, rows.home, snapshot)
+		if err != nil {
+			return plan, err
+		}
+	} else if next.PlanningLeaseExpiryIndex != rows.head.PlanningLeaseExpiryIndex {
+		plan, err = deleteRequestLedgerPlanningExpiry(plan, rows.head, rows.home, snapshot)
+		if err != nil {
+			return plan, err
+		}
+		plan, err = putRequestLedgerPlanningExpiry(plan, next, rows.home, snapshot, false)
+		if err != nil {
+			return plan, err
+		}
+	}
 	return replaceRequestLedgerHead(plan, rows, next)
 }
 

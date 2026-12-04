@@ -77,6 +77,9 @@ type Machine struct {
 	// preparedHolds holds the prepare timestamps that keep the closed
 	// timestamp below them; see closed_timestamp.go.
 	preparedHolds preparedHolds
+	// retiredTransactions tracks terminal/retired TransactionControl records in
+	// deterministic (LastAppliedIndex, StorageKey) order for bounded reclamation.
+	retiredTransactions retiredTransactionControls
 	// beforeImages is the as-of window, nil while disarmed; see
 	// before_images.go.
 	beforeImages           *beforeImageWindow
@@ -478,6 +481,7 @@ func OpenBundle(
 	m.shard = []byte(state.Binding.Shard)
 	m.initialized = true
 	m.preparedHolds.reset(openedTransactions.prepared)
+	m.retiredTransactions.reset(openedTransactions.retired)
 	m.publication = m.publicationFromState(state)
 	m.transactionIntents = openedTransactions.intents
 	m.transactionIntentKeys = openedTransactions.intentKeys
@@ -917,6 +921,8 @@ type scannedTransactions struct {
 	activation *SplitCaptureActivation
 	// prepared lists the prepare timestamp of every prepared target.
 	prepared []hlc.Timestamp
+	// retired lists every terminal/retired TransactionControl for reclamation.
+	retired []retiredTransactionEntry
 }
 
 type scannedExecutionPin struct {
@@ -1010,6 +1016,7 @@ func scanSessionSystemSnapshot(
 	var tenantArena []byte
 	var sessionEpochs []uint64
 	var transactionControls map[scannedTransactionKey]*scannedTransactionControl
+	var retiredTransactionControlsList []retiredTransactionEntry
 	var transactionControlCount, activeTransactionCount uint64
 	var transactionPayloadRows, transactionIntentRows, transactionResidentBytes uint64
 	var activeTransactionIntents map[transactionIntentIdentity]reopenedTransactionIntentOwner
@@ -1343,6 +1350,12 @@ func scanSessionSystemSnapshot(
 				activeTransactionCount++
 			} else if uint64(len(key)+len(value)) != control.ResidentControlBytes {
 				return fmt.Errorf("%w: terminal transaction control bytes", ErrTransactionStateCorrupt)
+			} else {
+				retiredTransactionControlsList = append(retiredTransactionControlsList, retiredTransactionEntry{
+					lastApplied:   control.LastAppliedIndex,
+					key:           want,
+					residentBytes: control.ResidentControlBytes,
+				})
 			}
 			return addTransactionResidentBytes(&transactionResidentBytes, len(key), len(value))
 
@@ -1857,6 +1870,7 @@ func scanSessionSystemSnapshot(
 			}
 		}
 		transactionResult[0].prepared = prepared
+		transactionResult[0].retired = retiredTransactionControlsList
 	}
 	return state, true, sessionCount, slotCount, authorityCount, openedRouteGate, nil
 }

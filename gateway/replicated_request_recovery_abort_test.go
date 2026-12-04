@@ -1,0 +1,549 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
+)
+
+type abortableRecoveryRequests struct {
+	staticRecoveryRequests
+	abortMu    sync.Mutex
+	abortCalls int
+	abortFn    func(context.Context, DurableRequestLedgerKey, DurableRequestStallReason) (DurableRequestOutcome, bool, error)
+}
+
+func (requests *abortableRecoveryRequests) AbortStuckRequest(
+	ctx context.Context,
+	key DurableRequestLedgerKey,
+	reason DurableRequestStallReason,
+) (DurableRequestOutcome, bool, error) {
+	requests.abortMu.Lock()
+	requests.abortCalls++
+	fn := requests.abortFn
+	requests.abortMu.Unlock()
+	if fn != nil {
+		return fn(ctx, key, reason)
+	}
+	return DurableRequestOutcome{Committed: false}, true, nil
+}
+
+func TestDurableRequestRecoveryAutoAbortsDeterministicStuckStalls(t *testing.T) {
+	deterministicReasons := []DurableRequestStallReason{
+		DurableRequestStallRouteMismatch,
+		DurableRequestStallDescriptorMismatch,
+		DurableRequestStallPayloadMismatch,
+		DurableRequestStallParticipantRefused,
+	}
+	for _, reason := range deterministicReasons {
+		t.Run(reason.String(), func(t *testing.T) {
+			if !reason.DeterministicPreCommit() {
+				t.Fatalf("expected %s to be deterministic pre-commit", reason)
+			}
+			targets := durableFaultTargets(t)
+			topology := durableFaultTopology(t, targets)
+			entries := recoveryTestEntries(t, targets, 1, requestledger.PhaseSealed)
+			var mu sync.Mutex
+			requests := &abortableRecoveryRequests{
+				staticRecoveryRequests: staticRecoveryRequests{
+					replay: func(DurableRequestLedgerKey) (DurableRequestOutcome, bool, error) {
+						return DurableRequestOutcome{}, true, fmt.Errorf("replay: %w", reason.Sentinel())
+					},
+					head: func(DurableRequestLedgerKey) DurableRequestRecoveryHead {
+						return DurableRequestRecoveryHead{Found: true, Phase: requestledger.PhaseSealed, Revision: 5}
+					},
+				},
+				abortFn: func(_ context.Context, _ DurableRequestLedgerKey, gotReason DurableRequestStallReason) (DurableRequestOutcome, bool, error) {
+					if gotReason != reason {
+						t.Errorf("abort reason = %s, want %s", gotReason, reason)
+					}
+					mu.Lock()
+					entries = nil // reclaimed from open-request index
+					mu.Unlock()
+					return DurableRequestOutcome{Committed: false}, true, nil
+				},
+			}
+			scanner := &recoveryListScanner{list: func(identity requestledger.Digest) []requestledger.OpenRequest {
+				mu.Lock()
+				defer mu.Unlock()
+				return recoveryEntriesIn(topology, identity, entries)
+			}}
+			recovery, err := NewDurableRequestRecovery(DurableRequestRecoveryOptions{
+				Topology: topology, Requests: requests, Scanner: scanner, PageSize: 8,
+				AttemptTimeout: 5 * time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for pass := 0; pass < 4; pass++ {
+				if err := recovery.Pass(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			snap := recovery.Snapshot()
+			if requests.abortCalls != 1 {
+				t.Fatalf("abortCalls = %d, want 1", requests.abortCalls)
+			}
+			if snap.Resolved[DurableRequestRecoveryAborted] != 1 {
+				t.Fatalf("Resolved[Aborted] = %d, want 1", snap.Resolved[DurableRequestRecoveryAborted])
+			}
+			if snap.StuckAborted[reason] != 1 {
+				t.Fatalf("StuckAborted[%s] = %d, want 1", reason, snap.StuckAborted[reason])
+			}
+			if snap.Stuck[reason] != 0 {
+				t.Fatalf("Stuck[%s] = %d, want 0 (must be cleared)", reason, snap.Stuck[reason])
+			}
+		})
+	}
+}
+
+func TestDurableRequestRecoveryExplicitAbortClearsStuckState(t *testing.T) {
+	targets := durableFaultTargets(t)
+	topology := durableFaultTopology(t, targets)
+	entries := recoveryTestEntries(t, targets, 1, requestledger.PhaseSealed)
+	var mu sync.Mutex
+	requests := &abortableRecoveryRequests{
+		staticRecoveryRequests: staticRecoveryRequests{
+			replay: func(DurableRequestLedgerKey) (DurableRequestOutcome, bool, error) {
+				return DurableRequestOutcome{}, true, fmt.Errorf("replay: %w", ErrDurableRequestRouteMismatch)
+			},
+			head: func(DurableRequestLedgerKey) DurableRequestRecoveryHead {
+				return DurableRequestRecoveryHead{Found: true, Phase: requestledger.PhaseSealed, Revision: 5}
+			},
+		},
+		abortFn: func(_ context.Context, _ DurableRequestLedgerKey, _ DurableRequestStallReason) (DurableRequestOutcome, bool, error) {
+			mu.Lock()
+			entries = nil
+			mu.Unlock()
+			return DurableRequestOutcome{Committed: false}, true, nil
+		},
+	}
+	scanner := &recoveryListScanner{list: func(identity requestledger.Digest) []requestledger.OpenRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		return recoveryEntriesIn(topology, identity, entries)
+	}}
+	// Disable auto-abort first so it parks in state.stuck.
+	recovery, err := NewDurableRequestRecovery(DurableRequestRecoveryOptions{
+		Topology: topology, Requests: requests, Scanner: scanner, PageSize: 8,
+		DisableAutoAbortStuck: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pass := 0; pass < 3; pass++ {
+		if err := recovery.Pass(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := recovery.Snapshot()
+	if snap.Stuck[DurableRequestStallRouteMismatch] != 1 || requests.abortCalls != 0 {
+		t.Fatalf("expected stuck=1 abortCalls=0, got stuck=%d abortCalls=%d", snap.Stuck[DurableRequestStallRouteMismatch], requests.abortCalls)
+	}
+
+	// Non-deterministic reason must be rejected.
+	key, err := DurableRequestLedgerKeyFromOpenRequest(recoveryTestEntries(t, targets, 1, requestledger.PhaseSealed)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := recovery.AbortStuckRequest(t.Context(), key, DurableRequestStallIdentityConflict); !errors.Is(err, ErrDurableRequest) {
+		t.Fatalf("non-deterministic stall should fail with ErrDurableRequest, got %v", err)
+	}
+
+	// Explicit abort clears state.stuck and resolves as aborted.
+	outcome, found, err := recovery.AbortStuckRequest(t.Context(), key, DurableRequestStallRouteMismatch)
+	if err != nil || !found || outcome.Committed {
+		t.Fatalf("AbortStuckRequest = (%+v, %v, %v)", outcome, found, err)
+	}
+	snap = recovery.Snapshot()
+	if snap.Stuck[DurableRequestStallRouteMismatch] != 0 {
+		t.Fatalf("Stuck[RouteMismatch] = %d after explicit abort, want 0", snap.Stuck[DurableRequestStallRouteMismatch])
+	}
+	if snap.StuckAborted[DurableRequestStallRouteMismatch] != 1 || snap.Resolved[DurableRequestRecoveryAborted] != 1 {
+		t.Fatalf("unexpected snapshot after explicit abort: %+v", snap)
+	}
+}
+
+func TestDurableRequestRecoveryAbortStuckPreservesCommittedCoordinator(t *testing.T) {
+	targets := durableFaultTargets(t)
+	topology := durableFaultTopology(t, targets)
+	entries := recoveryTestEntries(t, targets, 1, requestledger.PhaseSealed)
+	requests := &abortableRecoveryRequests{
+		staticRecoveryRequests: staticRecoveryRequests{
+			replay: func(DurableRequestLedgerKey) (DurableRequestOutcome, bool, error) {
+				return DurableRequestOutcome{}, true, fmt.Errorf("replay: %w", ErrDurableRequestParticipantRefused)
+			},
+			head: func(DurableRequestLedgerKey) DurableRequestRecoveryHead {
+				return DurableRequestRecoveryHead{Found: true, Phase: requestledger.PhaseSealed, Revision: 5}
+			},
+		},
+		abortFn: func(_ context.Context, _ DurableRequestLedgerKey, _ DurableRequestStallReason) (DurableRequestOutcome, bool, error) {
+			// Simulate coordinator already committed -> refuse abort!
+			return DurableRequestOutcome{}, true, ErrDurableRequestConflict
+		},
+	}
+	scanner := &recoveryListScanner{list: func(identity requestledger.Digest) []requestledger.OpenRequest {
+		return recoveryEntriesIn(topology, identity, entries)
+	}}
+	recovery, err := NewDurableRequestRecovery(DurableRequestRecoveryOptions{
+		Topology: topology, Requests: requests, Scanner: scanner, PageSize: 8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pass := 0; pass < 4; pass++ {
+		if err := recovery.Pass(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := recovery.Snapshot()
+	if snap.Resolved[DurableRequestRecoveryAborted] != 0 || snap.StuckAborted[DurableRequestStallParticipantRefused] != 0 {
+		t.Fatalf("must not record abort when coordinator committed: %+v", snap)
+	}
+	if snap.Stuck[DurableRequestStallParticipantRefused] != 1 {
+		t.Fatalf("expected request to remain in stuck when abort refused: %+v", snap)
+	}
+}
+
+type fakeStuckAbortRecoveryReader struct {
+	state distributedtxn.CoordinatorState
+}
+
+func (reader fakeStuckAbortRecoveryReader) ReadTransactionRecovery(
+	_ context.Context,
+	_ ReplicatedRoute,
+	req replicatedstate.TransactionRecoveryReadRequest,
+) (ReplicatedTransactionRecoveryResult, error) {
+	return ReplicatedTransactionRecoveryResult{
+		Records: []replicatedstate.TransactionRecoveryRecord{
+			{
+				ID:          req.ID,
+				Role:        distributedtxn.ReplicatedRoleCoordinator,
+				State:       uint8(reader.state),
+				Revision:    2,
+				PayloadKind: distributedtxn.ReplicatedPayloadManifestCoordinator,
+			},
+		},
+	}, nil
+}
+
+type fakeStuckAbortProposer struct {
+	mu      sync.Mutex
+	aborted atomic.Int64
+}
+
+func (proposer *fakeStuckAbortProposer) Propose(_ context.Context, _ ReplicatedRoute, cmd []byte) (ReplicatedResult, error) {
+	proposer.mu.Lock()
+	defer proposer.mu.Unlock()
+	if outer, err := replication.OpenCommand(cmd); err == nil && outer.Kind() == replication.CommandTransaction {
+		if ctrl, ctrlErr := distributedtxn.OpenReplicatedCommand(outer.TransactionBytes()); ctrlErr == nil {
+			if ctrl.Operation == distributedtxn.ReplicatedAbortReleaseTarget || ctrl.Operation == distributedtxn.ReplicatedAbortCoordinator {
+				proposer.aborted.Add(1)
+			}
+		}
+	}
+	return ReplicatedResult{}, nil
+}
+
+type fakeStuckAbortPins struct {
+	route   ReplicatedRoute
+	acquire executionpin.AcquireCertificate
+	lease   executionpin.LeaseCertificate
+	retired atomic.Int64
+}
+
+func (pins *fakeStuckAbortPins) AcquireOrRecover(context.Context, DurableRequestTypedExecutionContext) (ReplicatedRoute, executionpin.AcquireCertificate, executionpin.LeaseCertificate, error) {
+	return pins.route, pins.acquire, pins.lease, nil
+}
+
+func (pins *fakeStuckAbortPins) RetireTerminal(context.Context, DurableRequestTypedExecutionContext) error {
+	pins.retired.Add(1)
+	return nil
+}
+
+type abortTestLedger struct {
+	mu           sync.Mutex
+	head         requestledger.HeadRecord
+	pending      requestledger.PendingWaveRecord
+	continuation requestledger.ContinuationRecord
+	applied      uint64
+}
+
+func (l *abortTestLedger) ReadRow(_ context.Context, _ DurableRequestLedgerHome, read DurableRequestLifecycleRead) (DurableRequestLifecycleRow, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	applied := max(uint64(1), l.applied)
+	switch read.Kind {
+	case replicatedstate.RequestLedgerReadHead:
+		return DurableRequestLifecycleRow{Applied: applied, Found: l.head.Revision != 0, Kind: read.Kind, Head: l.head}, nil
+	case replicatedstate.RequestLedgerReadPending:
+		return DurableRequestLifecycleRow{Applied: applied, Found: l.pending.Revision != 0, Kind: read.Kind, Pending: l.pending}, nil
+	case replicatedstate.RequestLedgerReadContinuation:
+		return DurableRequestLifecycleRow{Applied: applied, Found: l.continuation.Revision != 0, Kind: read.Kind, Continuation: l.continuation}, nil
+	default:
+		return DurableRequestLifecycleRow{}, ErrDurableRequest
+	}
+}
+
+func (l *abortTestLedger) ApplyCAS(_ context.Context, _ DurableRequestLedgerHome, _ requestledger.RequestKey, cas DurableRequestLifecycleCAS) (DurableRequestLifecycleCASResult, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.head.Revision != cas.ExpectedRevision {
+		return DurableRequestLifecycleCASResult{
+			Ledger:  replicatedstate.RequestLedgerCompletionResult{ResultCode: replicatedstate.ResultRequestLedgerConflict, Phase: l.head.Phase, Revision: l.head.Revision},
+			Applied: l.applied,
+		}, nil
+	}
+	l.applied++
+	switch cas.Operation {
+	case requestledger.OperationPutPending:
+		next, err := requestledger.InstallPendingWave(l.head, cas.Pending, requestledger.PayloadBuildRecord{})
+		if err != nil {
+			return DurableRequestLifecycleCASResult{}, err
+		}
+		l.head = next
+		l.pending = cas.Pending
+	case requestledger.OperationAdvance:
+		next, err := requestledger.AdvancePending(l.head, l.pending, cas.Continuation)
+		if err != nil {
+			return DurableRequestLifecycleCASResult{}, err
+		}
+		l.head = next
+		l.pending = requestledger.PendingWaveRecord{}
+		l.continuation = cas.Continuation
+	default:
+		return DurableRequestLifecycleCASResult{}, ErrDurableRequest
+	}
+	return DurableRequestLifecycleCASResult{
+		Ledger:  replicatedstate.RequestLedgerCompletionResult{ResultCode: replicatedstate.ResultApplied, Phase: l.head.Phase, Revision: l.head.Revision},
+		Applied: l.applied,
+	}, nil
+}
+
+type fakeStuckAbortTerminal struct {
+	calls int
+	plan  DurableRequestTerminalPlan
+}
+
+func (terminal *fakeStuckAbortTerminal) Complete(_ context.Context, plan DurableRequestTerminalPlan) (DurableRequestTerminalResult, error) {
+	terminal.plan = plan
+	terminal.calls++
+	rec := requestledger.TerminalRecord{
+		Revision:               1,
+		Outcome:                plan.Outcome,
+		AffectedRows:           plan.AffectedRows,
+		AffectedRowsValid:      plan.AffectedRowsValid,
+		Result:                 append([]byte(nil), plan.Result...),
+		ResultDigest:           requestledger.ResultDigest(plan.Result),
+		CatalogGeneration:      plan.Execution.Recipe.CatalogGeneration,
+		TerminalContractDigest: requestledger.Digest(plan.Execution.Recipe.Contract.TerminalContractDigest),
+		AckToken:               plan.AckToken,
+	}
+	return DurableRequestTerminalResult{
+		Revision: 1,
+		Applied:  1,
+		Terminal: rec,
+	}, nil
+}
+
+func TestDurableRequestServiceAbortStuckEndToEnd(t *testing.T) {
+	key, program := durableLogicalStreamFixture(t, 2, 1)
+	program.Contract.CommitFinalWaveCount = 5
+	program.Contract.AbortFinalWaveCount = 7
+	commitCursor, abortCursor := []byte("terminal-commit"), []byte("terminal-abort")
+	program.Contract.CommitTerminalStateDigest = replication.Digest(
+		requestledger.NextStateDigest(program.Contract.CommitTransitionTag, commitCursor),
+	)
+	program.Contract.AbortTerminalStateDigest = replication.Digest(
+		requestledger.NextStateDigest(program.Contract.AbortTransitionTag, abortCursor),
+	)
+	homePoint, err := requestledger.Home(key.RequestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, route := lifecycleRunnerFixture(t)
+	home := DurableRequestLedgerHome{
+		Identity: replication.Digest{1},
+		Point:    homePoint,
+		route:    route,
+	}
+	// Pre-compute the exact PinDigest for this (home, key, catalog) before sealing the plan bytes.
+	program.Contract.ProtocolProgramDigest = durableRequestProtocolProgramDigest(program.Contract)
+	probeExec := DurableRequestTypedExecutionContext{
+		Home: home,
+		Key:  key,
+		Recipe: DurableRequestRecipe{
+			CatalogGeneration: program.Identity.CatalogGeneration,
+			Identity:          program.Identity,
+			Contract:          program.Contract,
+			Tenant:            program.Tenant,
+			KeyDigest:         program.KeyDigest,
+			RequestID:         program.RequestID,
+			RequestDigest:     program.RequestDigest,
+			TargetCount:       program.Contract.TargetCount,
+		},
+	}
+	pinBinding, err := BuildDurableRequestExecutionPinBinding(probeExec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinBindingDigest, err := executionpin.BindingDigest(pinBinding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	program.Contract.PinDigest = replication.Digest(pinBindingDigest)
+	program.Contract.ProtocolProgramDigest = replication.Digest{}
+	program.Contract.TerminalContractDigest = replication.Digest{}
+	program, err = SealDurableRequestLogicalProgram(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	measurement, _ := durableLogicalStreamBuild(t, key, program)
+	if len(measurement.Inline) == 0 {
+		t.Fatal("expected inline plan in end-to-end abort test")
+	}
+	reader, err := openDurableRequestRecipeStream(key, measurement.descriptor(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execution, err := NewDurableRequestTypedExecutionContext(home, key, DurableRequestRecipe{
+		CatalogGeneration: reader.CatalogGeneration,
+		Identity:          reader.Identity,
+		Contract:          reader.Contract,
+		Tenant:            append([]byte(nil), reader.Tenant...),
+		KeyDigest:         reader.KeyDigest,
+		RequestID:         reader.RequestID,
+		RequestDigest:     reader.RequestDigest,
+		TargetCount:       reader.TargetCount,
+		TargetStream:      reader,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execution, release := bindTypedExecutionPin(t, execution, route)
+	contract := requestledger.ExecutionContract{
+		CatalogGeneration:            reader.CatalogGeneration,
+		PinID:                        program.Contract.PinID,
+		PinDigest:                    requestledger.Digest(program.Contract.PinDigest),
+		RouteSchemaCertificateDigest: requestledger.Digest(program.Contract.RouteSchemaCertificateDigest),
+		MaxPendingWaveBytes:          program.Contract.MaxPendingWaveBytes,
+		MaxContinuationBytes:         program.Contract.MaxContinuationBytes,
+		MaxTerminalBytes:             program.Contract.MaxTerminalBytes,
+		MaxActivePayloadBytes:        program.Contract.MaxActivePayloadBytes,
+		MaxActivePayloadChunks:       program.Contract.MaxActivePayloadChunks,
+		PlanBuildID:                  requestledger.Digest(measurement.Root),
+		PlanBuildGeneration:          1,
+		PlanningLeaseSpan:            program.Contract.PlanningLeaseSpan,
+		PlanningLeaseGeneration:      1,
+		TerminalTransitionTag:        program.Contract.CommitTransitionTag,
+		FinalWaveCount:               program.Contract.CommitFinalWaveCount,
+		TerminalStateDigest:          requestledger.Digest(program.Contract.CommitTerminalStateDigest),
+		TerminalSummaryDigest:        requestledger.Digest(program.Contract.RetirementWitnessDigest),
+		AbortTerminalTransitionTag:   program.Contract.AbortTransitionTag,
+		AbortFinalWaveCount:          program.Contract.AbortFinalWaveCount,
+		AbortTerminalStateDigest:     requestledger.Digest(program.Contract.AbortTerminalStateDigest),
+	}
+	head, err := requestledger.NewHeadWithExecutionContract(
+		key.RequestKey,
+		requestledger.Digest(key.Digest),
+		requestledger.Digest(program.Contract.TerminalContractDigest),
+		contract,
+		measurement.Inline,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err = requestledger.MaterializeCreate(head, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger := &abortTestLedger{head: head, applied: 1}
+	authority := DurableRequestTerminalAuthority{
+		CommitCursor: commitCursor,
+		AbortCursor:  abortCursor,
+		AckToken:     requestledger.AckToken{1},
+		Release:      release,
+	}
+
+	proposer := &fakeStuckAbortProposer{}
+	waves := &DurableRequestLifecycleRunner{
+		ledger:   ledger,
+		resolver: distributedRunnerResolver{base: route},
+		proposer: proposer,
+	}
+	terminal := &fakeStuckAbortTerminal{}
+	runner, err := newDurableRequestDistributedRunner(
+		ledger,
+		distributedRunnerResolver{base: route},
+		waves,
+		distributedRunnerPayloads{},
+		terminal,
+		distributedRunnerAuthority{value: authority},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a service whose topology resolves home.
+	topologyHolder, err := NewDurableRequestLedgerTopologyHolder(DurableRequestLedgerTopology{
+		Generation: 1,
+		Ranges: []DurableRequestLedgerRange{
+			{
+				Identity: home.Identity,
+				Route:    route,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := &fakeStuckAbortPins{
+		route:   route,
+		acquire: execution.ExecutionPinAcquire,
+		lease:   execution.ExecutionPinLease,
+	}
+	service := &DurableRequestService{
+		topology: topologyHolder,
+		ledger:   ledger,
+		runner:   runner,
+		pins:     pins,
+	}
+
+	// 1. If coordinator already committed, AbortStuckRequest MUST refuse with ErrDurableRequestConflict!
+	runner.recovery = fakeStuckAbortRecoveryReader{state: distributedtxn.CoordinatorCommitted}
+	if _, _, err := service.AbortStuckRequest(t.Context(), execution.Key, DurableRequestStallRouteMismatch); !errors.Is(err, ErrDurableRequestConflict) {
+		t.Fatalf("AbortStuckRequest on committed coordinator = %v, want ErrDurableRequestConflict", err)
+	}
+	if terminal.calls != 0 || proposer.aborted.Load() != 0 {
+		t.Fatalf("committed coordinator must not be aborted: terminal=%d proposer=%d", terminal.calls, proposer.aborted.Load())
+	}
+
+	// 2. When coordinator is pre-commit (Staging), AbortStuckRequest drives abort-release and settles OutcomeAborted!
+	runner.recovery = fakeStuckAbortRecoveryReader{state: distributedtxn.CoordinatorStaging}
+	outcome, found, err := service.AbortStuckRequest(t.Context(), execution.Key, DurableRequestStallRouteMismatch)
+	if err != nil || !found || outcome.Committed {
+		t.Fatalf("AbortStuckRequest pre-commit = (%+v, %v, %v)", outcome, found, err)
+	}
+	if proposer.aborted.Load() == 0 {
+		t.Fatal("expected AbortStuckRequest to propose coordinator abort and target abort-release commands")
+	}
+	if terminal.calls != 1 || terminal.plan.Outcome != requestledger.OutcomeAborted || terminal.plan.AffectedRowsValid {
+		t.Fatalf("unexpected terminal settlement: calls=%d plan=%+v", terminal.calls, terminal.plan)
+	}
+	if ledger.head.NextStepOrdinal != program.Contract.AbortFinalWaveCount {
+		t.Fatalf("head NextStepOrdinal = %d, want %d", ledger.head.NextStepOrdinal, program.Contract.AbortFinalWaveCount)
+	}
+	if pins.retired.Load() != 1 {
+		t.Fatalf("expected execution pin terminal retirement, got %d", pins.retired.Load())
+	}
+}

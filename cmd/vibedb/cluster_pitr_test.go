@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/xml"
 	"io"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/pitr"
+	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -477,4 +480,191 @@ func containsValue(m map[string]string, want string) bool {
 		}
 	}
 	return false
+}
+
+func pitrCLITestMutationCommand(t *testing.T, seq uint64, muts ...replication.Mutation) []byte {
+	t.Helper()
+	cmd := replication.Command{
+		Kind:                   replication.CommandMutationBatch,
+		ClusterID:              replication.ID128{1},
+		ClusterIncarnation:     replication.ID128{2},
+		TopologyRecoveryEpoch:  1,
+		GroupID:                replication.ID128{3},
+		ShardIncarnation:       replication.ID128{4},
+		ReplicaSetVersion:      1,
+		Distribution:           "users",
+		Shard:                  "s0",
+		AllocationGeneration:   1,
+		OwnershipEpoch:         1,
+		RoutingVersion:         1,
+		RouteGeneration:        1,
+		ActivePolicyGeneration: 1,
+		ProtectionEpoch:        1,
+		SchemaGeneration:       1,
+		ClientID:               replication.ID128{0xcc},
+		ClientEpoch:            1,
+		ClientSequence:         seq,
+		Tenant:                 []byte("tenant-cli"),
+		Fingerprint:            sha256.Sum256([]byte{byte(seq), 0x77}),
+		Batches:                []replication.RelationMutationBatch{{Relation: 1, Mutations: muts}},
+	}
+	raw, err := replication.AppendCommand(nil, cmd)
+	if err != nil {
+		t.Fatalf("AppendCommand: %v", err)
+	}
+	return raw
+}
+
+func TestClusterPITRRestoreCLI(t *testing.T) {
+	ctx := context.Background()
+	archiveDir := t.TempDir()
+	store, err := pitr.NewFileStore(archiveDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiver := pitr.NewArchiver(store)
+	t0 := time.Date(2026, 7, 1, 9, 0, 0, 0, time.UTC)
+
+	enc := pitr.NewSegmentEncoder()
+	enc.Reset(1, [32]byte{}, pitr.DefaultCompression)
+	entries := []struct {
+		lsn   uint64
+		index uint64
+		ts    time.Time
+		data  []byte
+	}{
+		{
+			lsn: 1, index: 2, ts: t0.Add(1 * time.Second),
+			data: pitrCLITestMutationCommand(t, 1,
+				replication.Mutation{Kind: replication.MutationPut, Key: []byte("k1"), Value: []byte(`{"v":1}`)}),
+		},
+		{
+			lsn: 2, index: 3, ts: t0.Add(2 * time.Second),
+			data: pitrCLITestMutationCommand(t, 2,
+				replication.Mutation{Kind: replication.MutationPut, Key: []byte("k2"), Value: []byte(`{"v":2}`)}),
+		},
+		{
+			// Accidental drop at index 4 that PITR restore must stop before!
+			lsn: 3, index: 4, ts: t0.Add(3 * time.Second),
+			data: pitrCLITestMutationCommand(t, 3,
+				replication.Mutation{Kind: replication.MutationDelete, Key: []byte("k1")},
+				replication.Mutation{Kind: replication.MutationDelete, Key: []byte("k2")}),
+		},
+	}
+	for _, e := range entries {
+		if err := enc.AppendRecord(pitr.WALRecord{
+			LSN:               e.lsn,
+			TimestampUnixNano: e.ts.UnixNano(),
+			Kind:              pitr.RecordPut,
+			Key:               pitr.EntryKey("shard-0", e.index),
+			Value:             e.data,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	segRaw, _, err := enc.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := archiver.ArchiveWALSegment(ctx, segRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Restore via --archive-dir / --output-dir / --group-id / --until-index=3 --json.
+	outByIndex := filepath.Join(t.TempDir(), "restore-index")
+	var stdout, stderr bytes.Buffer
+	code := runClusterPITRWithWriters([]string{
+		"restore",
+		"--archive-dir", archiveDir,
+		"--output-dir", outByIndex,
+		"--group-id", "shard-0",
+		"--until-index", "3",
+		"--json",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("restore --until-index exit=%d stderr=%s", code, stderr.String())
+	}
+	var out pitrRestoreCLIOutput
+	if err := vibejson.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal restore output: %v (raw=%s)", err, stdout.String())
+	}
+	if out.Group != "shard-0" || out.AppliedCount != 2 || out.FirstIndex != 2 || out.FinalIndex != 3 || out.RestoredKeys != 2 {
+		t.Fatalf("unexpected restore output: %+v", out)
+	}
+	// Open the restored durable database and verify k1 and k2 survived (index 4 drop was excluded)!
+	dbFile, err := os.OpenFile(out.RestoredDBPath, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dbFile.Close() }()
+	col, err := durable.Open(dbFile, pitr.RestoredDBOptions())
+	if err != nil {
+		t.Fatalf("open restored db: %v", err)
+	}
+	defer func() { _ = col.Close() }()
+	if got, found, err := col.AppendRaw(nil, []byte("k1")); err != nil || !found || string(got) != `{"v":1}` {
+		t.Fatalf("restored k1 = (%q, %v, %v)", got, found, err)
+	}
+	if got, found, err := col.AppendRaw(nil, []byte("k2")); err != nil || !found || string(got) != `{"v":2}` {
+		t.Fatalf("restored k2 = (%q, %v, %v)", got, found, err)
+	}
+
+	// 2. Restore via --target-dir alias and --until-time stopping before the index 4 drop.
+	outByTime := filepath.Join(t.TempDir(), "restore-time")
+	stdout.Reset()
+	stderr.Reset()
+	code = runClusterPITRWithWriters([]string{
+		"restore",
+		"--archive-dir", archiveDir,
+		"--target-dir", outByTime,
+		"--group-id", "shard-0",
+		"--until-time", t0.Add(2 * time.Second).Format(time.RFC3339),
+		"--json",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("restore --until-time exit=%d stderr=%s", code, stderr.String())
+	}
+	var outTime pitrRestoreCLIOutput
+	if err := vibejson.Unmarshal(stdout.Bytes(), &outTime); err != nil {
+		t.Fatalf("unmarshal restore time output: %v", err)
+	}
+	if outTime.AppliedCount != 2 || outTime.FinalIndex != 3 || outTime.RestoredKeys != 2 {
+		t.Fatalf("unexpected time restore output: %+v", outTime)
+	}
+
+	// 3. Reject archive with an unbridged gap when restore is unbounded.
+	gapArchive := t.TempDir()
+	gapStore, err := pitr.NewFileStore(gapArchive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gapArchiver := pitr.NewArchiver(gapStore)
+	gapEnc := pitr.NewSegmentEncoder()
+	gapEnc.Reset(1, [32]byte{}, pitr.DefaultCompression)
+	_ = gapEnc.AppendRecord(pitr.WALRecord{LSN: 1, TimestampUnixNano: t0.Add(1 * time.Second).UnixNano(), Kind: pitr.RecordPut, Key: pitr.EntryKey("shard-0", 2), Value: entries[0].data})
+	_ = gapEnc.AppendRecord(pitr.WALRecord{LSN: 2, TimestampUnixNano: t0.Add(2 * time.Second).UnixNano(), Kind: pitr.RecordGap, Key: pitr.GapKey("shard-0"), Value: pitr.EncodeGap(3, 4)})
+	_ = gapEnc.AppendRecord(pitr.WALRecord{LSN: 3, TimestampUnixNano: t0.Add(3 * time.Second).UnixNano(), Kind: pitr.RecordPut, Key: pitr.EntryKey("shard-0", 5), Value: entries[1].data})
+	gapSeg, _, err := gapEnc.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gapArchiver.ArchiveWALSegment(ctx, gapSeg); err != nil {
+		t.Fatal(err)
+	}
+
+	gapOut := filepath.Join(t.TempDir(), "restore-gap")
+	stdout.Reset()
+	stderr.Reset()
+	code = runClusterPITRWithWriters([]string{
+		"restore",
+		"--archive-dir", gapArchive,
+		"--output-dir", gapOut,
+		"--group-id", "shard-0",
+	}, &stdout, &stderr)
+	if code == 0 || !strings.Contains(stderr.String(), "not continuous") {
+		t.Fatalf("expected gap rejection, got code=%d stderr=%s", code, stderr.String())
+	}
+	if _, statErr := os.Stat(filepath.Join(gapOut, "restore_manifest.vibejson")); !os.IsNotExist(statErr) {
+		t.Fatalf("gap failure must not write restore_manifest.vibejson: statErr=%v", statErr)
+	}
 }

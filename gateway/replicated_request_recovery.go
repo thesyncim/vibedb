@@ -159,6 +159,20 @@ type DurableRequestRecoveryRequests interface {
 	SettleUnplanned(context.Context, DurableRequestLedgerKey, uint64) (DurableRequestRecoveryHead, error)
 }
 
+// DurableRequestRecoveryStuckAborter aborts a deterministically stalled
+// PhaseSealed request when its coordinator has not committed, driving target
+// abort-release and settling the ledger record as aborted so ledger
+// reservations and target intents are released.
+type DurableRequestRecoveryStuckAborter interface {
+	AbortStuckRequest(
+		ctx context.Context,
+		key DurableRequestLedgerKey,
+		reason DurableRequestStallReason,
+	) (DurableRequestOutcome, bool, error)
+}
+
+var _ DurableRequestRecoveryStuckAborter = (*DurableRequestService)(nil)
+
 // durableRequestLocalDriver reports the requests this process is driving
 // itself; DurableRequestService implements it.
 type durableRequestLocalDriver interface {
@@ -254,7 +268,10 @@ type DurableRequestRecoveryOptions struct {
 	// RoutingVersion names the routing and catalog state a stuck request is
 	// judged against; a change makes every stuck request eligible again.
 	RoutingVersion func() uint64
-	Logf           func(string, ...any)
+	// DisableAutoAbortStuck keeps deterministically stuck PhaseSealed requests
+	// in state.stuck instead of automatically driving AbortStuckRequest.
+	DisableAutoAbortStuck bool
+	Logf                  func(string, ...any)
 }
 
 // DurableRequestRecoverySnapshot is a copy of the driver's counters. Stuck is
@@ -268,6 +285,7 @@ type DurableRequestRecoverySnapshot struct {
 	Live         uint64
 	Waiting      [DurableRequestRecoveryWaitCount]uint64
 	Stuck        [DurableRequestStallReasonCount]uint64
+	StuckAborted [DurableRequestStallReasonCount]uint64
 	OpenRequests uint64
 	// SkippedLocal counts candidates not attempted because a call in this
 	// process was driving them.
@@ -337,6 +355,7 @@ type DurableRequestRecovery struct {
 	resolved                                                    [DurableRequestRecoveryOutcomeCount]atomic.Uint64
 	waiting                                                     [DurableRequestRecoveryWaitCount]atomic.Uint64
 	stuckCount                                                  [DurableRequestStallReasonCount]atomic.Uint64
+	stuckAborted                                                [DurableRequestStallReasonCount]atomic.Uint64
 }
 
 func NewDurableRequestRecovery(options DurableRequestRecoveryOptions) (*DurableRequestRecovery, error) {
@@ -388,6 +407,53 @@ func (recovery *DurableRequestRecovery) Demand(ctx context.Context, identity rep
 // controller pass and the second demand acts.
 func (recovery *DurableRequestRecovery) DemandTopology(ctx context.Context) error {
 	return recovery.run(ctx, DurableRequestRecoveryTopologyDemand, nil)
+}
+
+// AbortStuckRequest explicitly aborts and reclaims a deterministically stalled
+// PhaseSealed request when its coordinator has not committed, clearing any
+// tracked entry from state.stuck once settled.
+func (recovery *DurableRequestRecovery) AbortStuckRequest(
+	ctx context.Context,
+	key DurableRequestLedgerKey,
+	reason DurableRequestStallReason,
+) (DurableRequestOutcome, bool, error) {
+	if recovery == nil || ctx == nil || !validDurableRequestLedgerKey(key) || !reason.DeterministicPreCommit() {
+		return DurableRequestOutcome{}, false, ErrDurableRequest
+	}
+	aborter, ok := recovery.options.Requests.(DurableRequestRecoveryStuckAborter)
+	if !ok {
+		return DurableRequestOutcome{}, false, ErrDurableRequestUnavailable
+	}
+	abortCtx, cancel := context.WithTimeout(withDurableRequestRecoveryAttempt(ctx), recovery.options.AttemptTimeout)
+	outcome, found, err := aborter.AbortStuckRequest(abortCtx, key, reason)
+	cancel()
+	if err == nil && found {
+		recovery.clearStuckKey(key.RequestKey)
+		if outcome.Committed {
+			recovery.resolved[DurableRequestRecoveryCommitted].Add(1)
+		} else {
+			recovery.stuckAborted[reason].Add(1)
+			recovery.resolved[DurableRequestRecoveryAborted].Add(1)
+		}
+		return outcome, true, nil
+	}
+	if errors.Is(err, ErrDurableRequestExpired) {
+		recovery.clearStuckKey(key.RequestKey)
+		recovery.resolved[DurableRequestRecoveryExpired].Add(1)
+	} else if errors.Is(err, ErrDurableRequestAcknowledged) {
+		recovery.clearStuckKey(key.RequestKey)
+	}
+	return outcome, found, err
+}
+
+func (recovery *DurableRequestRecovery) clearStuckKey(key requestledger.RequestKey) {
+	recovery.mu.Lock()
+	defer recovery.mu.Unlock()
+	for _, state := range recovery.ranges {
+		if stuck, ok := state.stuck[key]; ok {
+			recovery.unstick(state, key, stuck)
+		}
+	}
 }
 
 func (recovery *DurableRequestRecovery) run(
@@ -733,6 +799,53 @@ func (recovery *DurableRequestRecovery) attempt(
 			cancelRead()
 		}
 		class = classifyDurableRequestReplayAttempt(observation, outcome, found, replayErr, after, afterErr)
+		if class.Class == DurableRequestRecoveryStuck &&
+			class.Stall.DeterministicPreCommit() &&
+			!recovery.options.DisableAutoAbortStuck {
+			if aborter, ok := recovery.options.Requests.(DurableRequestRecoveryStuckAborter); ok {
+				stallReason := class.Stall
+				abortCtx, cancelAbort := context.WithTimeout(withDurableRequestRecoveryAttempt(ctx), recovery.options.AttemptTimeout)
+				abortOutcome, abortFound, abortErr := aborter.AbortStuckRequest(abortCtx, key, stallReason)
+				cancelAbort()
+				switch {
+				case abortErr == nil && abortFound:
+					recovery.mu.Lock()
+					if prior, ok := state.stuck[entry.Key]; ok {
+						recovery.unstick(state, entry.Key, prior)
+					}
+					recovery.mu.Unlock()
+					if abortOutcome.Committed {
+						class = DurableRequestRecoveryAttempt{
+							Class:   DurableRequestRecoveryResolved,
+							Outcome: DurableRequestRecoveryCommitted,
+						}
+					} else {
+						recovery.stuckAborted[stallReason].Add(1)
+						class = DurableRequestRecoveryAttempt{
+							Class:   DurableRequestRecoveryResolved,
+							Outcome: DurableRequestRecoveryAborted,
+						}
+					}
+				case errors.Is(abortErr, ErrDurableRequestExpired):
+					recovery.mu.Lock()
+					if prior, ok := state.stuck[entry.Key]; ok {
+						recovery.unstick(state, entry.Key, prior)
+					}
+					recovery.mu.Unlock()
+					class = DurableRequestRecoveryAttempt{
+						Class:   DurableRequestRecoveryResolved,
+						Outcome: DurableRequestRecoveryExpired,
+					}
+				case errors.Is(abortErr, ErrDurableRequestAcknowledged):
+					recovery.mu.Lock()
+					if prior, ok := state.stuck[entry.Key]; ok {
+						recovery.unstick(state, entry.Key, prior)
+					}
+					recovery.mu.Unlock()
+					class = DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryLive}
+				}
+			}
+		}
 	default:
 		return 0
 	}
@@ -846,6 +959,9 @@ func (recovery *DurableRequestRecovery) Snapshot() DurableRequestRecoverySnapsho
 	}
 	for index := range snapshot.Stuck {
 		snapshot.Stuck[index] = recovery.stuckCount[index].Load()
+	}
+	for index := range snapshot.StuckAborted {
+		snapshot.StuckAborted[index] = recovery.stuckAborted[index].Load()
 	}
 	return snapshot
 }

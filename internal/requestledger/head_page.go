@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	headHeaderBytes             = 856
+	headHeaderBytes             = 872
 	pageHeaderBytes             = 208
 	PlanPageRecordOverheadBytes = pageHeaderBytes + checksumBytes
 	MaxHeadRecordBytes          = headHeaderBytes + MaxInlinePlanBytes + checksumBytes
@@ -15,6 +15,11 @@ const (
 	// by a Create. The absolute expiry is materialized by replicated apply and
 	// is deliberately not part of the caller-authored execution contract.
 	MaxPlanningLeaseSpan uint64 = 1 << 20
+	// MaxPlanningLeaseDurationNanos bounds the optional immutable commit-clock
+	// duration (24 hours in nanoseconds) selected by a Create. When nonzero,
+	// replicated apply materializes PlanningLeaseExpiryNanos from the commit
+	// clock so an abandoned PhasePlanning head expires even on an idle group.
+	MaxPlanningLeaseDurationNanos uint64 = 24 * 60 * 60 * 1_000_000_000
 	// UnmaterializedPlanningLeaseExpiryIndex is the sole canonical marker in a
 	// Create payload. It is never persisted for a Planning head.
 	UnmaterializedPlanningLeaseExpiryIndex uint64 = 1
@@ -60,6 +65,8 @@ type HeadRecord struct {
 	PlanningLeaseSpan                 uint64
 	PlanningLeaseExpiryIndex          uint64
 	PlanningLeaseGeneration           uint64
+	PlanningLeaseDurationNanos        uint64
+	PlanningLeaseExpiryNanos          uint64
 	PlanCRC32C                        uint32
 	PlanCRCBytes                      uint64
 	PlanFramingValid                  bool
@@ -95,6 +102,7 @@ type ExecutionContract struct {
 	PlanBuildGeneration          uint64
 	PlanningLeaseSpan            uint64
 	PlanningLeaseGeneration      uint64
+	PlanningLeaseDurationNanos   uint64
 	TerminalTransitionTag        uint32
 	FinalWaveCount               uint64
 	TerminalStateDigest          Digest
@@ -203,6 +211,7 @@ func NewHeadWithExecutionContract(
 		PlanningLeaseSpan:            contract.PlanningLeaseSpan,
 		PlanningLeaseExpiryIndex:     UnmaterializedPlanningLeaseExpiryIndex,
 		PlanningLeaseGeneration:      contract.PlanningLeaseGeneration,
+		PlanningLeaseDurationNanos:   contract.PlanningLeaseDurationNanos,
 		TerminalTransitionTag:        contract.TerminalTransitionTag,
 		FinalWaveCount:               contract.FinalWaveCount,
 		TerminalStateDigest:          contract.TerminalStateDigest,
@@ -272,6 +281,7 @@ func NewPagedHeadWithExecutionContract(
 		PlanningLeaseSpan:            contract.PlanningLeaseSpan,
 		PlanningLeaseExpiryIndex:     UnmaterializedPlanningLeaseExpiryIndex,
 		PlanningLeaseGeneration:      contract.PlanningLeaseGeneration,
+		PlanningLeaseDurationNanos:   contract.PlanningLeaseDurationNanos,
 		TerminalTransitionTag:        contract.TerminalTransitionTag,
 		FinalWaveCount:               contract.FinalWaveCount,
 		TerminalStateDigest:          contract.TerminalStateDigest,
@@ -349,6 +359,8 @@ func AppendHead(dst []byte, head HeadRecord) ([]byte, error) {
 	binary.LittleEndian.PutUint64(out[832:840], head.PlanBuildGeneration)
 	binary.LittleEndian.PutUint64(out[840:848], head.ExpiredCleanupNextPage)
 	binary.LittleEndian.PutUint64(out[848:856], head.PlanningLeaseSpan)
+	binary.LittleEndian.PutUint64(out[856:864], head.PlanningLeaseDurationNanos)
+	binary.LittleEndian.PutUint64(out[864:872], head.PlanningLeaseExpiryNanos)
 	dst = append(dst, head.InlinePlan...)
 	dst = appendChecksum(dst, start)
 	return dst, nil
@@ -416,6 +428,8 @@ func OpenHead(raw []byte) (HeadRecord, error) {
 		PlanBuildGeneration:               binary.LittleEndian.Uint64(raw[832:840]),
 		ExpiredCleanupNextPage:            binary.LittleEndian.Uint64(raw[840:848]),
 		PlanningLeaseSpan:                 binary.LittleEndian.Uint64(raw[848:856]),
+		PlanningLeaseDurationNanos:        binary.LittleEndian.Uint64(raw[856:864]),
+		PlanningLeaseExpiryNanos:          binary.LittleEndian.Uint64(raw[864:872]),
 	}
 	copy(head.Key.Principal[:], raw[128:144])
 	copy(head.Key.Request[:], raw[144:160])
@@ -446,6 +460,8 @@ func validateHead(head HeadRecord) error {
 		head.MaxActivePayloadChunks > MaxDynamicWavePayloadChunks ||
 		!nonzeroDigest(head.PlanBuildID) || head.PlanBuildGeneration == 0 ||
 		head.PlanningLeaseSpan == 0 || head.PlanningLeaseSpan > MaxPlanningLeaseSpan ||
+		head.PlanningLeaseDurationNanos > MaxPlanningLeaseDurationNanos ||
+		(head.PlanningLeaseDurationNanos == 0 && head.PlanningLeaseExpiryNanos != 0) ||
 		head.PlanningLeaseExpiryIndex == 0 ||
 		head.PlanningLeaseGeneration == 0 ||
 		head.AbortTerminalTransitionTag == 0 || head.AbortFinalWaveCount == 0 ||
@@ -778,6 +794,55 @@ func AdvanceHeadPageBatch(
 		head.Phase = PhaseSealed
 	}
 	return head, nil
+}
+
+// RenewPlanningLease extends a PhasePlanning head's applied-index lease (and
+// optional commit-clock wall lease) forward from appliedIndex / commitClockNanos
+// using the immutable lease span and duration. It never shortens an existing
+// expiry and is a no-op for non-planning heads.
+func RenewPlanningLease(head HeadRecord, appliedIndex, commitClockNanos uint64) (HeadRecord, error) {
+	if err := validateHead(head); err != nil || head.Phase != PhasePlanning || appliedIndex == 0 {
+		return HeadRecord{}, ErrInvalidState
+	}
+	if appliedIndex <= ^uint64(0)-head.PlanningLeaseSpan {
+		nextExpiry := appliedIndex + head.PlanningLeaseSpan
+		if nextExpiry > head.PlanningLeaseExpiryIndex {
+			head.PlanningLeaseExpiryIndex = nextExpiry
+		}
+	}
+	if head.PlanningLeaseDurationNanos != 0 && commitClockNanos != 0 {
+		if commitClockNanos <= ^uint64(0)-head.PlanningLeaseDurationNanos {
+			nextNanos := commitClockNanos + head.PlanningLeaseDurationNanos
+			if nextNanos > head.PlanningLeaseExpiryNanos {
+				head.PlanningLeaseExpiryNanos = nextNanos
+			}
+		}
+	}
+	return head, validateHead(head)
+}
+
+// AdvanceHeadPageBatchWithLease applies one packed page batch and, when the
+// head remains in PhasePlanning, renews its planning lease from the applying
+// Raft index and commit clock so live uploads do not expire on busy groups.
+func AdvanceHeadPageBatchWithLease(
+	head HeadRecord,
+	batch PlanPageBatchView,
+	revision uint64,
+	seal bool,
+	appliedIndex uint64,
+	commitClockNanos uint64,
+) (HeadRecord, error) {
+	next, err := AdvanceHeadPageBatch(head, batch, revision, seal)
+	if err != nil {
+		return HeadRecord{}, err
+	}
+	if !seal && appliedIndex != 0 {
+		next, err = RenewPlanningLease(next, appliedIndex, commitClockNanos)
+		if err != nil {
+			return HeadRecord{}, err
+		}
+	}
+	return next, nil
 }
 
 func zeroBytes(raw []byte) bool {
