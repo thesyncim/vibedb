@@ -719,9 +719,18 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 		}
 	}
 
+	chunkLimit := 0
+	if startedTx && s.copyChunkRows > 0 {
+		chunkLimit = s.copyChunkRows
+		if rowLimit > 0 && chunkLimit > rowLimit {
+			chunkLimit = rowLimit
+		}
+	}
+
 	var (
 		pending   []byte
 		rowCount  int64
+		chunkRows int
 		lineNum   int64
 		eofMarker bool
 		copyErr   error
@@ -746,11 +755,23 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 		if parseErr := parser.parseLine(line, cmd, forceNull, forceNotNull); parseErr != nil {
 			return parseErr
 		}
-		if rowLimit > 0 && rowCount >= int64(rowLimit) {
+		if chunkLimit > 0 && chunkRows >= chunkLimit {
+			if commitErr := s.sql.Commit(ctx); commitErr != nil {
+				startedTx = false
+				return asPGError(commitErr)
+			}
+			startedTx = false
+			if beginErr := s.sql.Begin(ctx, sqldriver.TxOptions{}); beginErr != nil {
+				return asPGError(beginErr)
+			}
+			startedTx = true
+			chunkRows = 0
+		}
+		if chunkLimit == 0 && rowLimit > 0 && rowCount >= int64(rowLimit) {
 			return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
 				"COPY FROM on this endpoint is atomic and carries at most %d rows in one transaction; "+
-					"the load was rolled back with nothing written: split it into loads of at most %d rows",
-				rowLimit, rowLimit))
+					"the load was rolled back with nothing written: split it into loads of at most %d rows or SET vibedb.copy_chunk_rows = %d",
+				rowLimit, rowLimit, rowLimit))
 		}
 		if len(parser.fields) != len(cols) {
 			return newError(sqlstateCopyDataException,
@@ -772,6 +793,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 			return asPGError(execErr)
 		}
 		rowCount++
+		chunkRows++
 		return nil
 	}
 

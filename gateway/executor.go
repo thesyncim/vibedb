@@ -128,6 +128,7 @@ type Executor struct {
 	slowQueryThreshold time.Duration
 	slowQueryObserver  SlowQueryObserver
 	clock              atomic.Pointer[hlc.Clock]
+	idGen              atomic.Pointer[sqldriver.ClusterIDGenerator]
 	// planSnap serves lock-free concurrent reads from an immutable COW map
 	// snapshot; planMu serializes cold publications and evictions only.
 	planSnap  atomic.Pointer[executorPlanSnapshot]
@@ -189,6 +190,17 @@ func (e *Executor) hlcClock() *hlc.Clock {
 		return fresh
 	}
 	return e.clock.Load()
+}
+
+func (e *Executor) clusterIDGen() *sqldriver.ClusterIDGenerator {
+	if g := e.idGen.Load(); g != nil {
+		return g
+	}
+	fresh := sqldriver.NewClusterIDGenerator(-1)
+	if e.idGen.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	return e.idGen.Load()
 }
 
 func (e *Executor) observeShardTimestamp(ts hlc.Timestamp) {

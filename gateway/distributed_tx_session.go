@@ -581,7 +581,7 @@ func (s *DistributedTxSession) execInsert(
 				return driver.Result{}, nil, err
 			}
 			if constraints.HasDefaults() {
-				doc, err = constraints.ApplyDefaults(doc, maxDocBytes)
+				doc, err = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, s.executor.clusterIDGen())
 				if err != nil {
 					return driver.Result{}, nil, err
 				}
@@ -612,7 +612,7 @@ func (s *DistributedTxSession) execInsert(
 				return driver.Result{}, nil, err
 			}
 			if constraints.HasDefaults() {
-				doc, err = constraints.ApplyDefaults(doc, maxDocBytes)
+				doc, err = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, s.executor.clusterIDGen())
 				if err != nil {
 					return driver.Result{}, nil, err
 				}
@@ -627,6 +627,11 @@ func (s *DistributedTxSession) execInsert(
 				}
 			}
 			docs = append(docs, doc)
+		}
+	}
+	if len(constraints.ForeignKeys()) != 0 {
+		if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, docs); err != nil {
+			return driver.Result{}, nil, err
 		}
 	}
 
@@ -823,6 +828,11 @@ func (s *DistributedTxSession) execUpdate(
 				return driver.Result{}, nil, err
 			}
 		}
+		if len(constraints.ForeignKeys()) != 0 {
+			if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, [][]byte{newDoc}); err != nil {
+				return driver.Result{}, nil, err
+			}
+		}
 		if err := s.txn.Put(ctx, row.groupID, row.key, newDoc); err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)
 		}
@@ -871,14 +881,21 @@ func (s *DistributedTxSession) execDelete(
 		returningDocs [][]byte
 	)
 	wantReturning := parsed.ReturnsRows()
+	deletedPKs := make([]string, 0, len(matched))
 	for _, row := range matched {
 		if err := s.txn.Delete(ctx, row.groupID, row.key); err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)
 		}
+		deletedPKs = append(deletedPKs, row.pk)
 		if wantReturning {
 			returningDocs = append(returningDocs, row.doc)
 		}
 		affected++
+	}
+	if len(deletedPKs) > 0 {
+		if err := s.enforceClusterForeignKeysOnDeleteInteractive(ctx, snap, table, deletedPKs, 0); err != nil {
+			return driver.Result{}, nil, err
+		}
 	}
 	return driver.Result{RowsAffected: affected}, returningDocs, nil
 }

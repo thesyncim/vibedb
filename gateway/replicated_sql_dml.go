@@ -387,7 +387,7 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 			return 0, matErr
 		}
 		if constraints.HasDefaults() {
-			doc, matErr = constraints.ApplyDefaults(doc, maxBytes)
+			doc, matErr = constraints.ApplyDefaultsWithIdentity(doc, maxBytes, insert.Overriding, executor.clusterIDGen())
 			if matErr != nil {
 				return 0, matErr
 			}

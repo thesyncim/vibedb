@@ -161,6 +161,9 @@ type session struct {
 	// emit native PostgreSQL column OIDs (text, int8, float8, bool) instead of
 	// json (OID 114). Controlled by SET vibedb.typed_results = on|off.
 	typedResults bool
+	// copyChunkRows > 0 commits autocommit COPY FROM in streaming chunks of
+	// at most copyChunkRows rows. Controlled by SET vibedb.copy_chunk_rows = N.
+	copyChunkRows int
 
 	// msg is the decoded frontend message, reused so a session that serves a
 	// million messages allocates one set of parameter slices.
@@ -831,6 +834,14 @@ func (s *session) updateCachedParam(name, value string) {
 			s.typedResults = next
 			s.clearSimpleCache()
 		}
+		return
+	}
+	if name == copyChunkRowsParameter {
+		n, _ := strconv.Atoi(strings.TrimSpace(strings.Trim(value, "'\"")))
+		if n < 0 {
+			n = 0
+		}
+		s.copyChunkRows = n
 		return
 	}
 	var target *time.Duration

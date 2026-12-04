@@ -308,9 +308,9 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 		plan.writeKeyPointers = pointers
 	}
 	// A flat insert supplies each shard-key ordinal from one named top-level
-	// column. Build one byte-native ordinal index for both shard and global-index
-	// routing. Repeated columns are ambiguous and fail before binding. A missing
-	// shard ordinal means the row cannot be proven single-shard.
+	// column, or relies on a declared DEFAULT/SERIAL/IDENTITY generator for an
+	// omitted shard-key column. Build one byte-native ordinal index for both
+	// shard and global-index routing.
 	var insertColumns flatInsertColumnIndex
 	if stmt.Kind == sqlast.KindInsert && !wholeDocIns {
 		ins := stmt.Insert
@@ -323,10 +323,17 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 				cause:  ErrDistributedWriteUnsupported,
 			}
 		}
+		constraints := s.declaredTableConstraints(plan.table)
 		keyColumns := make([]int, len(placement.Columns))
+		needPointers := false
 		for ordinal, col := range placement.Columns {
 			i, ok := insertColumns.find(col)
 			if !ok {
+				if constraints != nil && constraints.HasAutoValueFor(col) {
+					keyColumns[ordinal] = -1
+					needPointers = true
+					continue
+				}
 				plan.alwaysReason = "shard-key column " + col + " is not a top-level insert column"
 				break
 			}
@@ -334,6 +341,20 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 		}
 		if plan.alwaysReason == "" {
 			plan.writeKeyColumns = keyColumns
+			if needPointers && len(plan.writeKeyPointers) == 0 {
+				pointers := make([]vibejson.CompiledPointer, len(placement.Columns))
+				for i, col := range placement.Columns {
+					p, err := vibejson.CompilePointer(col)
+					if err != nil {
+						return &PlanError{
+							Table: plan.table, Reason: "shard-key column " + col + " is not a compilable JSON pointer",
+							cause: ErrDistributedWriteUnsupported,
+						}
+					}
+					pointers[i] = p
+				}
+				plan.writeKeyPointers = pointers
+			}
 		}
 	}
 	if err := s.prepareGlobalIndexWrites(plan, wholeDocIns, insertColumns); err != nil {
@@ -615,6 +636,12 @@ func (p *PreparedPlan) bindGlobalIndexInserts(
 		bound.spec.Arity, bound.spec.EffectiveBucketBits(),
 	)
 	for rowOrdinal := range rows {
+		if len(bound.rowKeys[rowOrdinal]) == 0 {
+			// Auto-generated PK will populate rowKeys and global index mutations
+			// after ApplyDefaultsWithIdentity runs in replicated_sql_transaction.
+			bound.globalIndexes = bound.globalIndexes[:0]
+			return nil
+		}
 		row := &rows[rowOrdinal]
 		basePoint, err := baseMapper.PointFor(bound.rowKeys[rowOrdinal])
 		if err != nil {
@@ -971,7 +998,12 @@ func (p *PreparedPlan) bindInsertRowKeys(
 			key = scalarArena[start:len(scalarArena):len(scalarArena)]
 		} else {
 			start := len(scalarArena)
+			deferredAutoKey := false
 			for ordinal, colIdx := range p.writeKeyColumns {
+				if colIdx < 0 || row.Values[colIdx].Kind == sqlast.OperandDefault {
+					deferredAutoKey = true
+					break
+				}
 				value := writeOperandValue(row.Values[colIdx], args)
 				scalar, err := writeScalarFromValue(value)
 				if err != nil {
@@ -979,7 +1011,9 @@ func (p *PreparedPlan) bindInsertRowKeys(
 				}
 				scalarArena = append(scalarArena, scalar)
 			}
-			key = scalarArena[start:len(scalarArena):len(scalarArena)]
+			if !deferredAutoKey {
+				key = scalarArena[start:len(scalarArena):len(scalarArena)]
+			}
 		}
 		keys[i] = key
 	}

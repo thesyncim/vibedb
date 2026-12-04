@@ -125,3 +125,32 @@ func (s *Snapshot) declaredTableConstraints(table string) *driver.ClusterTableCo
 	}
 	return s.replicatedTableDeclarations[i].constraints
 }
+
+type referencingClusterFK struct {
+	childTable string
+	childPK    string
+	fk         driver.ClusterForeignKey
+}
+
+func (s *Snapshot) referencingForeignKeys(parentTable string) []referencingClusterFK {
+	if s == nil || len(s.replicatedTableDeclarations) == 0 {
+		return nil
+	}
+	var refs []referencingClusterFK
+	for i := range s.replicatedTableDeclarations {
+		decl := &s.replicatedTableDeclarations[i]
+		if decl.constraints == nil {
+			continue
+		}
+		for _, fk := range decl.constraints.ForeignKeys() {
+			if strings.EqualFold(fk.RefTable, parentTable) {
+				refs = append(refs, referencingClusterFK{
+					childTable: decl.declaration.Table,
+					childPK:    decl.info.PrimaryKey,
+					fk:         fk,
+				})
+			}
+		}
+	}
+	return refs
+}

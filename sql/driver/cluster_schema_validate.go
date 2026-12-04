@@ -72,8 +72,10 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 				return refuse(create.Pos, "CHECK constraints without raw SQL text are not supported on the cluster endpoint")
 			}
 		}
-		if len(create.ForeignKeys) != 0 {
-			return refuse(create.Pos, "FOREIGN KEY constraints are not supported on the cluster endpoint: references across tables are not enforced")
+		for i := range create.ForeignKeys {
+			if err := validateClusterForeignKeyDef(text, &create.ForeignKeys[i]); err != nil {
+				return err
+			}
 		}
 		if err := validateGeneratedColumnDefs(create.Columns); err != nil {
 			return refuse(create.Pos, err.Error())
@@ -121,14 +123,28 @@ func clusterColumnRefusal(text string, column *vibesql.ColumnDef, added bool) er
 			what+" is not supported on the cluster endpoint: cluster writes do not apply or enforce it")
 	}
 	switch {
-	case column.Serial != vibesql.SerialNone:
-		return refuse("SERIAL (a sequence-backed default)")
-	case column.Identity != vibesql.IdentityNone:
-		return refuse("GENERATED AS IDENTITY")
-	case column.ForeignKey != nil || column.References != "":
-		return refuse("REFERENCES (a foreign key)")
 	case column.Unique:
 		return refuse("a column UNIQUE constraint")
+	}
+	if column.Serial != vibesql.SerialNone {
+		if added {
+			return refuse("SERIAL (a sequence-backed default) on ALTER TABLE ADD COLUMN")
+		}
+	}
+	if column.Identity != vibesql.IdentityNone {
+		if added {
+			return refuse("GENERATED AS IDENTITY on ALTER TABLE ADD COLUMN")
+		}
+	}
+	if column.ForeignKey != nil || column.References != "" {
+		if added {
+			return refuse("REFERENCES (a foreign key) on ALTER TABLE ADD COLUMN")
+		}
+		if column.ForeignKey != nil {
+			if err := validateClusterForeignKeyDef(text, column.ForeignKey); err != nil {
+				return err
+			}
+		}
 	}
 	if column.HasGenerated {
 		if added {

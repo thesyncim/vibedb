@@ -159,6 +159,34 @@ func TestPGWireClusterCopyFromIsAtomic(t *testing.T) {
 	}
 }
 
+// TestPGWireClusterCopyFromStreamingChunks proves that opting into
+// `SET vibedb.copy_chunk_rows = N` streams arbitrarily large COPY FROM loads
+// past the 64-row single-transaction cap in bounded chunks while leaving
+// default COPY strictly atomic.
+func TestPGWireClusterCopyFromStreamingChunks(t *testing.T) {
+	h, server, _ := newTxBoundaryServer(t)
+	client := openSQLDiagnosticWireSession(t, server)
+
+	wireRequireOK(t, client.query(t, `SET vibedb.copy_chunk_rows = 32`), 'I')
+	const totalRows = 150
+	var data strings.Builder
+	for i := 0; i < totalRows; i++ {
+		fmt.Fprintf(&data, "chunk-%04d\t%d\n", i, i)
+	}
+	res := copyIn(t, client, `COPY messages (id, n) FROM STDIN`, data.String())
+	wireRequireOK(t, res, 'I')
+
+	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+	rows := wireRows(t, client.query(t, `SELECT id FROM messages`))
+	wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
+	if len(rows) != totalRows {
+		t.Fatalf("chunked COPY committed %d rows, want %d", len(rows), totalRows)
+	}
+	if h.participants.PendingIntentCount(h.leftGroup) != 0 || h.participants.PendingIntentCount(h.rightGroup) != 0 {
+		t.Fatal("chunked COPY left intents behind")
+	}
+}
+
 // A statement the interactive transaction cannot stage must fail inside the
 // block, leave it failed until ROLLBACK, and never reach the autocommit path:
 // an autocommit side effect would survive the ROLLBACK the client issues.
