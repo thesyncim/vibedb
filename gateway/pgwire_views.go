@@ -4,8 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -26,7 +25,7 @@ type DistributedViewStore interface {
 	Save(ctx context.Context, views []driver.ViewInfo) error
 }
 
-// FileViewStore is a crash-safe, SHA-256-checksummed JSON file store for
+// FileViewStore is a crash-safe, SHA-256-checksummed canonical binary store for
 // distributed SQL view definitions. Writes use temp-file + fsync + atomic rename.
 type FileViewStore struct {
 	path string
@@ -45,10 +44,107 @@ func NewFileViewStore(path string) (*FileViewStore, error) {
 	return &FileViewStore{path: clean}, nil
 }
 
-type persistedViewEnvelope struct {
-	Version int               `json:"version"`
-	SHA256  string            `json:"sha256"`
-	Views   []driver.ViewInfo `json:"views"`
+var viewStoreMagic = [8]byte{'V', 'D', 'B', 'V', 'I', 'E', 'W', 0}
+
+const viewStoreFormatVersion uint16 = 1
+
+func encodeViewStoreFrame(views []driver.ViewInfo) []byte {
+	sorted := make([]driver.ViewInfo, len(views))
+	for i, v := range views {
+		sorted[i] = driver.ViewInfo{
+			Name:    v.Name,
+			Query:   v.Query,
+			Columns: slices.Clone(v.Columns),
+			Outputs: slices.Clone(v.Outputs),
+		}
+	}
+	slices.SortFunc(sorted, func(a, b driver.ViewInfo) int { return strings.Compare(a.Name, b.Name) })
+
+	var buf []byte
+	buf = append(buf, viewStoreMagic[:]...)
+	buf = binary.LittleEndian.AppendUint16(buf, viewStoreFormatVersion)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(sorted)))
+	appendStr := func(s string) {
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(s)))
+		buf = append(buf, s...)
+	}
+	for _, v := range sorted {
+		appendStr(v.Name)
+		appendStr(v.Query)
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v.Columns)))
+		for _, c := range v.Columns {
+			appendStr(c)
+		}
+	}
+	sum := sha256.Sum256(buf)
+	buf = append(buf, sum[:]...)
+	return buf
+}
+
+func decodeViewStoreFrame(raw []byte) ([]driver.ViewInfo, error) {
+	const headerLen = 8 + 2 + 4
+	if len(raw) < headerLen+sha256.Size {
+		return nil, fmt.Errorf("gateway: truncated view store frame (%d bytes)", len(raw))
+	}
+	payload := raw[:len(raw)-sha256.Size]
+	trailer := raw[len(raw)-sha256.Size:]
+	sum := sha256.Sum256(payload)
+	if !bytes.Equal(sum[:], trailer) {
+		return nil, fmt.Errorf("gateway: view store checksum mismatch")
+	}
+	if !bytes.Equal(payload[:8], viewStoreMagic[:]) {
+		return nil, fmt.Errorf("gateway: invalid view store magic")
+	}
+	if ver := binary.LittleEndian.Uint16(payload[8:10]); ver != viewStoreFormatVersion {
+		return nil, fmt.Errorf("gateway: unsupported view store version %d", ver)
+	}
+	count := binary.LittleEndian.Uint32(payload[10:14])
+	pos := 14
+	readStr := func() (string, error) {
+		if pos+4 > len(payload) {
+			return "", fmt.Errorf("gateway: truncated view store string length")
+		}
+		n := int(binary.LittleEndian.Uint32(payload[pos : pos+4]))
+		pos += 4
+		if n < 0 || pos+n > len(payload) {
+			return "", fmt.Errorf("gateway: truncated view store string payload")
+		}
+		s := string(payload[pos : pos+n])
+		pos += n
+		return s, nil
+	}
+	out := make([]driver.ViewInfo, 0, min(int(count), 1024))
+	for i := uint32(0); i < count; i++ {
+		name, err := readStr()
+		if err != nil {
+			return nil, err
+		}
+		q, err := readStr()
+		if err != nil {
+			return nil, err
+		}
+		if pos+4 > len(payload) {
+			return nil, fmt.Errorf("gateway: truncated view store column count")
+		}
+		colCount := binary.LittleEndian.Uint32(payload[pos : pos+4])
+		pos += 4
+		var cols []string
+		if colCount > 0 {
+			cols = make([]string, 0, min(int(colCount), 1024))
+			for j := uint32(0); j < colCount; j++ {
+				col, err := readStr()
+				if err != nil {
+					return nil, err
+				}
+				cols = append(cols, col)
+			}
+		}
+		out = append(out, driver.ViewInfo{Name: name, Query: q, Columns: cols})
+	}
+	if pos != len(payload) {
+		return nil, fmt.Errorf("gateway: trailing bytes in view store frame")
+	}
+	return out, nil
 }
 
 func (s *FileViewStore) Load(ctx context.Context) ([]driver.ViewInfo, error) {
@@ -64,22 +160,7 @@ func (s *FileViewStore) Load(ctx context.Context) ([]driver.ViewInfo, error) {
 		}
 		return nil, err
 	}
-	var env persistedViewEnvelope
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("gateway: decode view store %q: %w", s.path, err)
-	}
-	if env.Version != 1 {
-		return nil, fmt.Errorf("gateway: unsupported view store version %d", env.Version)
-	}
-	payload, err := json.Marshal(env.Views)
-	if err != nil {
-		return nil, err
-	}
-	sum := sha256.Sum256(payload)
-	if !bytes.Equal([]byte(env.SHA256), []byte(hex.EncodeToString(sum[:]))) {
-		return nil, fmt.Errorf("gateway: view store %q checksum mismatch", s.path)
-	}
-	return env.Views, nil
+	return decodeViewStoreFrame(raw)
 }
 
 func (s *FileViewStore) Save(ctx context.Context, views []driver.ViewInfo) error {
@@ -88,30 +169,7 @@ func (s *FileViewStore) Save(ctx context.Context, views []driver.ViewInfo) error
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sorted := make([]driver.ViewInfo, len(views))
-	for i, v := range views {
-		sorted[i] = driver.ViewInfo{
-			Name:    v.Name,
-			Query:   v.Query,
-			Columns: slices.Clone(v.Columns),
-			Outputs: slices.Clone(v.Outputs),
-		}
-	}
-	slices.SortFunc(sorted, func(a, b driver.ViewInfo) int { return strings.Compare(a.Name, b.Name) })
-	payload, err := json.Marshal(sorted)
-	if err != nil {
-		return err
-	}
-	sum := sha256.Sum256(payload)
-	env := persistedViewEnvelope{
-		Version: 1,
-		SHA256:  hex.EncodeToString(sum[:]),
-		Views:   sorted,
-	}
-	raw, err := json.Marshal(env)
-	if err != nil {
-		return err
-	}
+	raw := encodeViewStoreFrame(views)
 	dir := filepath.Dir(s.path)
 	tmp, err := os.CreateTemp(dir, ".views-*.tmp")
 	if err != nil {
