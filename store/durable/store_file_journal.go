@@ -483,6 +483,53 @@ func (c *Collection) growJournalForRecordLocked(recordBytes int) error {
 	return c.journal.GrowCapacity(minimum, c.journalPowerSafe)
 }
 
+// nominalRecoveryJournalCapacityLocked computes the collection's steady-state
+// preallocated journal capacity. Temporary outlier growth above this size is
+// shrunk back on clean checkpoint/recycle.
+func (c *Collection) nominalRecoveryJournalCapacityLocked() uint64 {
+	if c == nil || c.journal == nil {
+		return 0
+	}
+	header := c.journal.Header()
+	if header.SealedCapacity || c.options.SealedRecoveryJournalBytes != 0 {
+		return header.Capacity
+	}
+	deltaOverlayBytes := 0
+	if c.buffered() && !c.options.RecoveryJournal {
+		deltaOverlayBytes = c.options.primaryUnifiedOverlayBytes
+	}
+	return recoveryJournalCapacityBytesFor(
+		header.SectorSize,
+		c.options.MaxKeyBytes,
+		c.options.InlineValueBytes,
+		recoveryJournalInitialDocumentBytes(
+			c.options.Durability,
+			c.options.InlineValueBytes,
+			c.options.MaxDocumentBytes,
+		),
+		deltaOverlayBytes,
+	)
+}
+
+// shrinkRecoveryJournalIfGrownLocked truncates an empty, non-sealed journal
+// back to its nominal initial capacity after a clean checkpoint/recycle folds
+// an outlier record that previously required GrowCapacity.
+func (c *Collection) shrinkRecoveryJournalIfGrownLocked() error {
+	if c == nil || !c.journalEnabled() || c.journalReplaying ||
+		c.journal.Cursor() != 0 {
+		return nil
+	}
+	header := c.journal.Header()
+	if header.SealedCapacity || header.RecycleCount == ^uint64(0) {
+		return nil
+	}
+	nominal := c.nominalRecoveryJournalCapacityLocked()
+	if nominal == 0 || header.Capacity <= nominal {
+		return nil
+	}
+	return c.journal.ShrinkCapacity(nominal, c.journalPowerSafe)
+}
+
 // recoveryJournalHeaderFor builds the header identity and geometry for a store
 // paired at baseGeneration.
 func recoveryJournalHeaderFor(
@@ -810,9 +857,12 @@ func (c *Collection) replayRecoveryJournalResolvedPolicyLocked(
 	// second capacity-sized read when that authoritative scan found no record.
 	if c.journal.Cursor() == 0 {
 		if c.journal.BaseGeneration() < rootGeneration {
-			return c.journal.Recycle(rootGeneration, c.journalPowerSafe)
+			if err := c.journal.Recycle(rootGeneration, c.journalPowerSafe); err != nil {
+				return err
+			}
 		}
-		return nil
+		c.journalReplaying = false
+		return c.shrinkRecoveryJournalIfGrownLocked()
 	}
 	replayAfter := c.journal.BaseGeneration()
 	conditionalOutcomes := make(map[uint64]bool)
@@ -1294,6 +1344,11 @@ func (c *Collection) finishRecoveryJournalRecycleLocked(
 		// Poison die-don't-retry and fail the shared group fence so no deposited
 		// waiter is acknowledged out of a journal whose head can no longer move.
 		poisoned := c.poisonJournal(recycleErr)
+		c.journalGroup.fail(poisoned)
+		return poisoned
+	}
+	if shrinkErr := c.shrinkRecoveryJournalIfGrownLocked(); shrinkErr != nil {
+		poisoned := c.poisonJournal(shrinkErr)
 		c.journalGroup.fail(poisoned)
 		return poisoned
 	}

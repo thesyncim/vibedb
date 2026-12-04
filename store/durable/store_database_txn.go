@@ -921,25 +921,13 @@ func closeDatabaseBatch(batch *DatabaseBatch) {
 }
 
 func applyWriteBatchViaUpdate(c *Collection, src *WriteBatch) error {
-	entries := append([]writeBatchEntry(nil), src.entries...)
-	keys := append([]byte(nil), src.keys...)
-	values := append([]byte(nil), src.values...)
-	return c.updatePrimaryBatchPrivate(func(dst *WriteBatch) error {
-		for _, entry := range entries {
-			key := keys[entry.keyOffset : entry.keyOffset+entry.keyLength]
-			if entry.remove {
-				if err := dst.Delete(key); err != nil {
-					return err
-				}
-				continue
-			}
-			value := values[entry.valueOffset : entry.valueOffset+entry.valueLength]
-			if err := dst.Put(key, value); err != nil {
-				return err
-			}
-		}
+	if c == nil {
+		return ErrClosed
+	}
+	if src == nil || len(src.entries) == 0 {
 		return nil
-	})
+	}
+	return c.applyPreparedPrimaryBatch(src)
 }
 
 func databaseTxnLaneSupported(c *Collection) bool {

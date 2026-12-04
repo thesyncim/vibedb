@@ -344,9 +344,27 @@ func (c *Collection) relocateTailLeavesLocked() {
 	if c.freeNonResident != 0 {
 		return
 	}
+	pendingFlush := 0
+	defer func() {
+		if pendingFlush > 0 && !c.closed {
+			_ = c.flushPublishedPhysicalLocked()
+		}
+	}()
 	for range tailRelocateMaxLeaves {
 		if c.closed || c.leases.AnyActive() {
 			return
+		}
+		if pendingFlush > 0 {
+			retired := c.reclaimer.Stats()
+			if c.committer.NeedsFrameCheckpointFor(c.options.maxTransactionPages) ||
+				c.cache.DirtyCapacityAvailable() < c.options.maxTransactionBytes ||
+				retired.Pending+64 >= retired.Capacity {
+				if err := c.flushPublishedPhysicalLocked(); err != nil {
+					pendingFlush = 0
+					return
+				}
+				pendingFlush = 0
+			}
 		}
 		state := c.state.Load()
 		if state == nil || state.root.MigrationManifestOffset != 0 ||
@@ -361,6 +379,7 @@ func (c *Collection) relocateTailLeavesLocked() {
 		if err != nil || !moved {
 			return
 		}
+		pendingFlush++
 	}
 }
 
@@ -1013,9 +1032,6 @@ stageTailRelocateState:
 	c.finalizeReusable()
 	c.commitFreeLog(freeLog)
 	c.inlineFree = nextInline
-	if err = c.flushPublishedPhysicalLocked(); err != nil {
-		return false, err
-	}
 	return true, nil
 }
 

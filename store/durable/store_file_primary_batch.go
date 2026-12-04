@@ -173,6 +173,49 @@ func (c *Collection) updatePrimaryBatchPrivate(fn func(*WriteBatch) error) error
 	return c.updatePrimaryBatchWithHandle(fn, true)
 }
 
+// applyPreparedPrimaryBatch commits an already-staged, caller-owned WriteBatch
+// (for example a single-collection Database.Update / UpdateCollections) without
+// cloning its entries, keys, or values into the collection's scratch batch.
+func (c *Collection) applyPreparedPrimaryBatch(batch *WriteBatch) (err error) {
+	if c == nil {
+		return ErrClosed
+	}
+	c.writer.Lock()
+	var journalTarget uint64
+	defer func() {
+		groupWait := journalTarget != 0
+		if groupWait {
+			c.durabilityWait.Add(1)
+		}
+		c.writer.Unlock()
+		if groupWait {
+			err = errors.Join(err, c.journalGroupAwait(journalTarget))
+			c.durabilityWait.Done()
+		}
+	}()
+	if err := c.rejectCheckpointGroupOwner(); err != nil {
+		return err
+	}
+	if c.closed {
+		return ErrClosed
+	}
+	if failure := c.PersistenceError(); failure != nil {
+		return failure
+	}
+	if !c.deferredCanonicalLane() {
+		return ErrPrimaryBatchUnsupportedLane
+	}
+	if batch == nil || len(batch.entries) == 0 {
+		return nil
+	}
+	if err := c.ensureOrdinaryBufferedRecoveryJournalLocked(); err != nil {
+		return err
+	}
+	_, target, applyErr := c.applyPrimaryBatch(batch)
+	journalTarget = target
+	return applyErr
+}
+
 func (c *Collection) updatePrimaryBatchWithHandle(
 	fn func(*WriteBatch) error,
 	private bool,
@@ -389,7 +432,7 @@ func (c *Collection) stagePrimaryBatchConditionalOverlayLocked(
 func (c *Collection) primaryBatchShouldSkipInsertOverlay(
 	state *fileStoreState, batch *WriteBatch,
 ) (bool, error) {
-	if c == nil || batch == nil || state == nil {
+	if c == nil || batch == nil || state == nil || len(batch.entries) == 0 {
 		return false, nil
 	}
 	router := c.primaryRouter.Load()
@@ -397,10 +440,32 @@ func (c *Collection) primaryBatchShouldSkipInsertOverlay(
 	if router == nil || overlay == nil {
 		return false, nil
 	}
-	for ei := range batch.entries {
+	// Sample evenly across the batch (or inspect every entry for batches up to
+	// 64 entries) and skip the overlay only when a strict majority of sampled
+	// entries are new-key inserts. Checking only entry 0 mistakenly bypassed
+	// the overlay for update-heavy batches that happened to begin with one new
+	// key.
+	n := len(batch.entries)
+	sampleCount := n
+	if sampleCount > 64 {
+		sampleCount = 32
+	}
+	majority := sampleCount / 2
+	nonInsertCutoff := (sampleCount + 1) / 2
+	newInserts := 0
+	nonInserts := 0
+	for si := 0; si < sampleCount; si++ {
+		ei := si
+		if sampleCount < n {
+			ei = (si * n) / sampleCount
+		}
 		entry := batch.entries[ei]
 		if entry.remove {
-			return false, nil
+			nonInserts++
+			if nonInserts >= nonInsertCutoff {
+				return false, nil
+			}
+			continue
 		}
 		key := batch.key(entry)
 		resident, err := c.currentPrimaryResidentRoute(state, key)
@@ -422,21 +487,20 @@ func (c *Collection) primaryBatchShouldSkipInsertOverlay(
 		_, disposition, _ := overlay.lookup(
 			resident.Bucket, resident.Hash, key, state.root.Generation,
 		)
-		switch disposition {
-		case primaryUnifiedOverlayValue:
-			return false, nil
-		case primaryUnifiedOverlayDeleted:
-			return false, nil
-		case primaryUnifiedOverlayMissing:
-			if baseFound {
+		isNewInsert := disposition == primaryUnifiedOverlayMissing && !baseFound
+		if isNewInsert {
+			newInserts++
+			if newInserts > majority {
+				return true, nil
+			}
+		} else {
+			nonInserts++
+			if nonInserts >= nonInsertCutoff {
 				return false, nil
 			}
-			return true, nil
-		default:
-			return false, nil
 		}
 	}
-	return false, nil
+	return newInserts > majority, nil
 }
 
 func (c *Collection) tryStagePrimaryBatchOrdinaryOverlayLocked(

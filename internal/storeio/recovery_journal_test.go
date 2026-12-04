@@ -1085,3 +1085,66 @@ func TestRecoveryJournalRecoveryTimeBound(t *testing.T) {
 		t.Fatalf("filled journal replayed %d records, want the full %d", len(all), bound)
 	}
 }
+
+func TestRecoveryJournalShrinkCapacity(t *testing.T) {
+	initial := uint64(16 * RecoveryJournalMinSectorSize)
+	grown := uint64(64 * RecoveryJournalMinSectorSize)
+	rj, path := createTestJournal(t, initial)
+	if err := rj.GrowCapacity(grown, true); err != nil {
+		t.Fatalf("GrowCapacity: %v", err)
+	}
+	appendPut(t, rj, 2, "k1", "val1")
+	if err := rj.ShrinkCapacity(initial, true); !errors.Is(err, ErrInvalidWrite) {
+		t.Fatalf("ShrinkCapacity on non-empty journal = %v, want ErrInvalidWrite", err)
+	}
+	if err := rj.Recycle(2, true); err != nil {
+		t.Fatalf("Recycle: %v", err)
+	}
+	if err := rj.ShrinkCapacity(initial, true); err != nil {
+		t.Fatalf("ShrinkCapacity: %v", err)
+	}
+	if got := rj.Header().Capacity; got != initial {
+		t.Fatalf("Header().Capacity = %d, want %d", got, initial)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSize := int64(recoveryJournalRegionStart) + int64(initial)
+	if info.Size() != wantSize {
+		t.Fatalf("file size after ShrinkCapacity = %d, want %d", info.Size(), wantSize)
+	}
+	if err := rj.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened := reopenTestJournal(t, path)
+	defer reopened.Close()
+	if reopened.Header().Capacity != initial || reopened.BaseGeneration() != 2 || reopened.Cursor() != 0 {
+		t.Fatalf("reopened header=%+v cursor=%d", reopened.Header(), reopened.Cursor())
+	}
+	appendPut(t, reopened, 3, "k2", "val2")
+	all := replayAll(t, reopened, 2)
+	if len(all) != 1 || string(all[0].Key) != "k2" || string(all[0].Value) != "val2" {
+		t.Fatalf("post-shrink replay = %+v", all)
+	}
+
+	// Sealed journals must refuse ShrinkCapacity.
+	sealedPath := filepath.Join(t.TempDir(), "sealed.rjournal")
+	sf, err := os.OpenFile(sealedPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := testJournalHeader(t, grown)
+	sh.SealedCapacity = true
+	sh.PortableCapacity = true
+	srj, err := CreateRecoveryJournal(sf, sh)
+	if err != nil {
+		_ = sf.Close()
+		t.Fatalf("CreateRecoveryJournal sealed: %v", err)
+	}
+	defer srj.Close()
+	if err := srj.ShrinkCapacity(initial, true); !errors.Is(err, ErrSealedCapacityMismatch) {
+		t.Fatalf("sealed ShrinkCapacity = %v, want ErrSealedCapacityMismatch", err)
+	}
+}

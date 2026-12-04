@@ -130,7 +130,10 @@ func TestCompactOnlineHardAmplificationGates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peakDelta := uint64(info.Size()) - report.SourceFileEnd
+	peakDelta := uint64(0)
+	if uint64(info.Size()) > report.SourceFileEnd {
+		peakDelta = uint64(info.Size()) - report.SourceFileEnd
+	}
 	allocated := onlineCompactionAllocatedBytes(file)
 	allocatedDelta := uint64(0)
 	if allocated > beforeAllocated {

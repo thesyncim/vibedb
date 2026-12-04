@@ -1537,6 +1537,14 @@ catalogAddsName:
 	c.finalizeReusable()
 	c.commitFreeLog(freeLog)
 	c.inlineFree = nextInline
+	if len(c.options.tinIndexes) != 0 && c.file != nil && c.file.Name() != "" {
+		c.tinMu.Lock()
+		needsPath := c.tinSidecarPath == ""
+		c.tinMu.Unlock()
+		if needsPath {
+			c.setTinSidecarPath(tinSidecarPath(c.file.Name()))
+		}
+	}
 
 	if c.deferredCanonicalLane() {
 		return c.flushPublishedPhysicalLocked()

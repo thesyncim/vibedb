@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
 	vibejson "github.com/thesyncim/vibejson"
@@ -160,21 +161,48 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 		streams = make([]func(io.Writer) (int64, error), len(build.paths))
 	)
 	if len(build.layers) == 0 && len(build.readers) > 0 {
-		layers := make(map[string]*tin.Layered, len(build.readers))
-		for name, sr := range build.readers {
-			layers[name] = tin.NewLayered(sr)
+		rawCopyOK := build.base != nil && build.base.f != nil && len(build.readerSections) == len(build.paths)
+		if rawCopyOK {
+			for _, p := range build.paths {
+				sec, ok := build.readerSections[p.name]
+				if !ok || sec.off < 0 || sec.length < 0 {
+					rawCopyOK = false
+					break
+				}
+			}
 		}
-		build = &tinSnapshotBuild{
-			generation:   build.generation,
-			layers:       layers,
-			baseEpoch:    build.baseEpoch,
-			keys:         build.keys,
-			slots:        build.slots,
-			paths:        build.paths,
-			keyToOrdinal: build.keyToOrdinal,
-			leafRefs:     build.leafRefs,
-			bucketKeys:   build.bucketKeys,
-			liveRows:     build.liveRows,
+		if rawCopyOK {
+			baseFile := build.base.f
+			for i, p := range build.paths {
+				sec := build.readerSections[p.name]
+				streams[i] = func(w io.Writer) (int64, error) {
+					n, err := io.Copy(w, io.NewSectionReader(baseFile, sec.off, sec.length))
+					if err != nil {
+						return n, err
+					}
+					if n != sec.length {
+						return n, io.ErrUnexpectedEOF
+					}
+					return n, nil
+				}
+			}
+		} else {
+			layers := make(map[string]*tin.Layered, len(build.readers))
+			for name, sr := range build.readers {
+				layers[name] = tin.NewLayered(sr)
+			}
+			build = &tinSnapshotBuild{
+				generation:   build.generation,
+				layers:       layers,
+				baseEpoch:    build.baseEpoch,
+				keys:         build.keys,
+				slots:        build.slots,
+				paths:        build.paths,
+				keyToOrdinal: build.keyToOrdinal,
+				leafRefs:     build.leafRefs,
+				bucketKeys:   build.bucketKeys,
+				liveRows:     build.liveRows,
+			}
 		}
 	}
 	if len(build.layers) > 0 {
@@ -194,7 +222,7 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 			}
 			streams[i] = func(w io.Writer) (int64, error) { return tin.WriteLayeredStream(l, remapID, w) }
 		}
-	} else {
+	} else if len(build.readers) == 0 {
 		build.materializeMu.Lock()
 		for i, p := range build.paths {
 			if ix := build.indexes[p.name]; ix != nil {
@@ -472,6 +500,34 @@ func openTinSnapshotBuild(
 		return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad liveRows %d > nKeys %d", liveRowsU32, nKeys))
 	}
 	liveRows := int(liveRowsU32)
+	// Pre-scan the key table to size one contiguous arena so opening a sidecar
+	// performs O(1) key-byte allocations instead of one heap slice per row.
+	scan := *r
+	totalKeyBytes := 0
+	for i := 0; i < nKeys; i++ {
+		present := scan.byte()
+		if scan.err != nil {
+			return closeOnErr(scan.err)
+		}
+		if present == 0 {
+			continue
+		}
+		if present != 1 {
+			return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad presence flag %d", present))
+		}
+		kLen := int(scan.u32())
+		if scan.err != nil || kLen < 0 || kLen > len(scan.b) {
+			return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad key len"))
+		}
+		scan.bytes(kLen)
+		scan.bytes(5) // chunk(4) + bit(1)
+		if scan.err != nil {
+			return closeOnErr(scan.err)
+		}
+		totalKeyBytes += kLen
+	}
+	keyArena := make([]byte, totalKeyBytes)
+	keyOff := 0
 	keys := make([][]byte, nKeys)
 	slots := make([]TinSlotHit, nKeys)
 	keyToOrdinal := make(map[string]uint64, liveRows)
@@ -484,22 +540,19 @@ func openTinSnapshotBuild(
 		if present == 0 {
 			continue
 		}
-		if present != 1 {
-			return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad presence flag %d", present))
-		}
 		kLen := int(r.u32())
-		if r.err != nil || kLen < 0 || kLen > len(r.b) {
-			return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad key len"))
-		}
-		k := append([]byte(nil), r.bytes(kLen)...)
+		rawKey := r.bytes(kLen)
 		chunk := r.u32()
 		bit := r.byte()
 		if r.err != nil {
 			return closeOnErr(r.err)
 		}
+		k := keyArena[keyOff : keyOff+kLen : keyOff+kLen]
+		copy(k, rawKey)
+		keyOff += kLen
 		keys[i] = k
 		slots[i] = TinSlotHit{Chunk: chunk, Bit: bit}
-		keyToOrdinal[string(k)] = uint64(i)
+		keyToOrdinal[byteview.String(k)] = uint64(i)
 		liveCount++
 	}
 	if liveCount != liveRows {
@@ -539,6 +592,7 @@ func openTinSnapshotBuild(
 
 	minStreamOff := metaLen + tinSidecarCRCSize
 	readers := make(map[string]*tin.SealedReader, len(paths))
+	readerSections := make(map[string]tinStreamSection, len(paths))
 	for _, p := range paths {
 		sOff := r.u64()
 		sLen := r.u64()
@@ -554,22 +608,24 @@ func openTinSnapshotBuild(
 			return closeOnErr(fmt.Errorf("vibedb: tin sidecar open stream %q: %w", p.name, err))
 		}
 		readers[p.name] = sr
+		readerSections[p.name] = tinStreamSection{off: int64(sOff), length: int64(sLen)}
 	}
 	if r.err != nil || len(r.b) != 0 {
 		return closeOnErr(fmt.Errorf("vibedb: tin sidecar trailing metadata bytes"))
 	}
 
 	return &tinSnapshotBuild{
-		generation:   generation,
-		indexes:      make(map[string]*tin.Index, len(paths)),
-		readers:      readers,
-		keys:         keys,
-		slots:        &tinSlotMap{slots: slots, rows: liveRows},
-		paths:        paths,
-		keyToOrdinal: keyToOrdinal,
-		leafRefs:     leafRefs,
-		bucketKeys:   bucketKeys,
-		liveRows:     liveRows,
+		generation:     generation,
+		indexes:        make(map[string]*tin.Index, len(paths)),
+		readers:        readers,
+		readerSections: readerSections,
+		keys:           keys,
+		slots:          &tinSlotMap{slots: slots, rows: liveRows},
+		paths:          paths,
+		keyToOrdinal:   keyToOrdinal,
+		leafRefs:       leafRefs,
+		bucketKeys:     bucketKeys,
+		liveRows:       liveRows,
 	}, f, nil
 }
 

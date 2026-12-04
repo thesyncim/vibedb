@@ -168,6 +168,14 @@ func (c *Collection) stepOnlineMigrationRetirement() (onlineRetirementStep, uint
 		if err := c.publishOnlineMigrationRetirementLocked(state, owned, true, nil); err != nil {
 			return 0, 0, err
 		}
+		// Now that the manifest locator is cleared and all pre-compaction
+		// source extents plus migration list extents are freed, run bounded
+		// tail reclamation for a published compaction so apparent file size
+		// does not stay permanently inflated at ~2x. Skip on abandonment since
+		// CompactOnline immediately starts the next attempt or exits.
+		if manifest.Phase == storeio.GenerationMigrationPublished {
+			c.reclaimTrailingSpaceLocked()
+		}
 		return onlineRetirementCleared, c.reclaimer.Stats().Pending, nil
 	}
 	// Ordinary writes keep their own retirements pending until the recovery

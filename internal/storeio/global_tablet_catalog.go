@@ -987,11 +987,28 @@ func (v *GlobalTabletCatalogNodeView) RewriteHandle(
 	dst []byte, generation uint64, bounds GlobalTabletCatalogBounds,
 	id uint32, replacement PageRef,
 ) ([]byte, error) {
-	return v.RewriteHandles(
+	return v.rewriteHandles(
 		dst, generation, bounds,
 		[]GlobalTabletCatalogNodeHandleRewrite{{
 			ID: id, Ref: replacement,
 		}},
+		false,
+	)
+}
+
+// RewriteHandleSameGeneration rewrites one handle within an unrooted staged
+// generation (such as online compaction dirty-leaf catchup) where the
+// replacement pages carry the same build generation as the source staged view.
+func (v *GlobalTabletCatalogNodeView) RewriteHandleSameGeneration(
+	dst []byte, generation uint64, bounds GlobalTabletCatalogBounds,
+	id uint32, replacement PageRef,
+) ([]byte, error) {
+	return v.rewriteHandles(
+		dst, generation, bounds,
+		[]GlobalTabletCatalogNodeHandleRewrite{{
+			ID: id, Ref: replacement,
+		}},
+		true,
 	)
 }
 
@@ -1337,7 +1354,21 @@ func (v *GlobalTabletCatalogNodeView) RewriteHandles(
 	bounds GlobalTabletCatalogBounds,
 	rewrites []GlobalTabletCatalogNodeHandleRewrite,
 ) ([]byte, error) {
-	if v == nil || len(v.image) == 0 || generation <= v.header.Generation ||
+	return v.rewriteHandles(dst, generation, bounds, rewrites, false)
+}
+
+func (v *GlobalTabletCatalogNodeView) rewriteHandles(
+	dst []byte,
+	generation uint64,
+	bounds GlobalTabletCatalogBounds,
+	rewrites []GlobalTabletCatalogNodeHandleRewrite,
+	allowSameGeneration bool,
+) ([]byte, error) {
+	genInvalid := generation <= v.header.Generation
+	if allowSameGeneration {
+		genInvalid = generation < v.header.Generation
+	}
+	if v == nil || len(v.image) == 0 || genInvalid ||
 		generation >= uint64(1)<<48 || len(dst) < len(v.image) ||
 		!bounds.extends(v.bounds) || len(rewrites) == 0 ||
 		len(rewrites) > v.Count() {
@@ -1910,6 +1941,33 @@ func (v *GlobalTabletCatalogTabletRootView) RewriteHandle(
 	anchorRef PageRef,
 	anchor *GlobalTabletCatalogAnchorView,
 ) (SegmentedTabletRouterCOWResult, error) {
+	return v.rewriteHandle(rootDst, pageDst, generation, route, leafRef, zone, anchorRef, anchor, false)
+}
+
+// RewriteHandleSameGeneration rewrites one leaf handle inside an unrooted
+// staged generation where replacement pages share the build generation.
+func (v *GlobalTabletCatalogTabletRootView) RewriteHandleSameGeneration(
+	rootDst, pageDst []byte,
+	generation uint64,
+	route SegmentedTabletRouterRoute,
+	leafRef PageRef,
+	zone BucketZone,
+	anchorRef PageRef,
+	anchor *GlobalTabletCatalogAnchorView,
+) (SegmentedTabletRouterCOWResult, error) {
+	return v.rewriteHandle(rootDst, pageDst, generation, route, leafRef, zone, anchorRef, anchor, true)
+}
+
+func (v *GlobalTabletCatalogTabletRootView) rewriteHandle(
+	rootDst, pageDst []byte,
+	generation uint64,
+	route SegmentedTabletRouterRoute,
+	leafRef PageRef,
+	zone BucketZone,
+	anchorRef PageRef,
+	anchor *GlobalTabletCatalogAnchorView,
+	allowSameGeneration bool,
+) (SegmentedTabletRouterCOWResult, error) {
 	if v == nil || anchor == nil || len(v.image) == 0 ||
 		len(anchor.page.image) == 0 ||
 		anchor.tabletID != v.inner.tabletID ||
@@ -1928,6 +1986,7 @@ func (v *GlobalTabletCatalogTabletRootView) RewriteHandle(
 	return router.rewriteHandleAt(
 		rootDst, pageDst, generation, route.Bucket,
 		route.PageID, route.RowSlot, leafRef, zone, anchorRef,
+		allowSameGeneration,
 	)
 }
 

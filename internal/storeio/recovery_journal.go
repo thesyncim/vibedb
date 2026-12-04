@@ -1987,6 +1987,82 @@ func (rj *RecoveryJournal) GrowCapacity(
 	return nil
 }
 
+// ShrinkCapacity lowers an empty, non-sealed recovery journal's record-region
+// capacity back to at least target (sector-aligned) and truncates the
+// underlying file once the smaller header is durable. It is a no-op when
+// target >= the current capacity, and refuses non-empty or sealed journals.
+//
+// Crash safety: the smaller capacity is written to the alternate header slot
+// and synced BEFORE truncating the file. A crash before the header sync leaves
+// the larger file under the older header; a crash after the header sync selects
+// the newer header whose smaller capacity fits within the file whether or not
+// Truncate reached disk.
+func (rj *RecoveryJournal) ShrinkCapacity(
+	target uint64,
+	powerSafe bool,
+) error {
+	if rj == nil || rj.file == nil {
+		return fmt.Errorf("%w: nil recovery journal", ErrInvalidWrite)
+	}
+	if rj.header.SealedCapacity {
+		return fmt.Errorf("%w: recovery journal is sealed", ErrSealedCapacityMismatch)
+	}
+	if rj.cursor != 0 {
+		return fmt.Errorf("%w: cannot shrink non-empty recovery journal", ErrInvalidWrite)
+	}
+	sector := uint64(rj.header.SectorSize)
+	if sector == 0 || target == 0 || target > RecoveryJournalMaxCapacityBytes {
+		return fmt.Errorf("%w: journal shrink capacity", ErrInvalidWrite)
+	}
+	if remainder := target % sector; remainder != 0 {
+		var ok bool
+		target, ok = checkedSizeAdd(
+			target,
+			sector-remainder,
+			RecoveryJournalMaxCapacityBytes,
+		)
+		if !ok {
+			return fmt.Errorf("%w: journal shrink capacity", ErrInvalidWrite)
+		}
+	}
+	if target >= rj.header.Capacity {
+		return nil
+	}
+	if rj.header.RecycleCount == ^uint64(0) {
+		return fmt.Errorf("%w: recycle count exhausted", ErrInvalidWrite)
+	}
+	if err := rj.Flush(); err != nil {
+		return err
+	}
+	next := rj.header
+	next.Capacity = target
+	next.RecycleCount++
+	slot := rj.headerSlot ^ 1
+	if err := rj.writeHeader(slot, next); err != nil {
+		return err
+	}
+	sync := rj.journalSync
+	if powerSafe {
+		sync = rj.journalDataSync
+	}
+	if rj.syncs != nil {
+		rj.syncs.JournalHeaderSyncs.Add(1)
+	}
+	if err := sync(rj.file); err != nil {
+		return err
+	}
+	rj.header = next
+	rj.headerSlot = slot
+	if cap(rj.scratch) > max(int(target), 64<<10) {
+		rj.scratch = make([]byte, RecoveryJournalHeaderSize)
+	}
+	total := int64(recoveryJournalRegionStart) + int64(target)
+	if err := rj.file.Truncate(total); err == nil {
+		_ = rj.file.Sync()
+	}
+	return nil
+}
+
 // FitsBatch reports whether one batch record carrying entries would fit in the
 // remaining preallocated capacity without a recycle.
 func (rj *RecoveryJournal) FitsBatch(entries []RecoveryBatchEntry) bool {
