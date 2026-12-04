@@ -105,6 +105,9 @@ type PostgreSQLBackend struct {
 	// DDL is a cold, coordinated schema operation. It must return success only
 	// after the serving catalog is durable; it is never a replica-local Exec.
 	DDL func(context.Context, serviceauthz.Authority, string) error
+	// ViewStore optionally persists CREATE VIEW / DROP VIEW definitions durably
+	// (e.g. a crash-safe file or replicated catalog store) across gateway restarts.
+	ViewStore DistributedViewStore
 
 	viewsOnce sync.Once
 	views     *distributedViewRegistry
@@ -174,7 +177,9 @@ type postgresSession struct {
 	intermediate        int64
 	statements          map[pgwire.BackendStatement]struct{}
 	readCache           postgresReadCache
+	readCacheExtra      [15]postgresReadCache
 	writeCache          postgresWriteCache
+	writeCacheExtra     [15]postgresWriteCache
 	params              []shardservice.Param
 	paramTextBuf        []byte
 	materialized        query.Result
@@ -575,6 +580,7 @@ func (s *postgresSession) Close() error {
 	}
 	s.releaseReadCache()
 	s.writeCache = postgresWriteCache{}
+	s.writeCacheExtra = [15]postgresWriteCache{}
 	s.params = nil
 	s.materialized.Release()
 	s.materializedArena = nil
@@ -586,33 +592,53 @@ func (s *postgresSession) releaseReadCache() {
 		s.readCache.compiled.Release()
 	}
 	s.readCache = postgresReadCache{}
+	for i := range s.readCacheExtra {
+		if s.readCacheExtra[i].compiled != nil {
+			s.readCacheExtra[i].compiled.Release()
+		}
+		s.readCacheExtra[i] = postgresReadCache{}
+	}
 }
 
 func (s *postgresSession) takeCachedRead(
 	text string,
 	parameterTypes []driver.ParamType,
 ) *postgresStatement {
-	cache := &s.readCache
-	if cache.compiled == nil || cache.text != text ||
-		!slices.Equal(cache.parameterTypes, parameterTypes) {
+	if s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
 		return nil
 	}
 	snapshot := s.backend.Executor.catalog.Current()
-	if snapshot == nil || snapshot.Generation() != cache.catalogGeneration {
+	if snapshot == nil {
 		return nil
 	}
-	statement := &postgresStatement{
-		session: s, compiled: cache.compiled, tree: cache.tree,
-		explain:             cache.explain,
-		analyze:             cache.analyze,
-		paramTypes:          cache.resultParamTypes,
-		cacheParameterTypes: cache.parameterTypes,
-		catalogGeneration:   cache.catalogGeneration,
-		execution:           cache.execution,
+	gen := snapshot.Generation()
+	matches := func(c *postgresReadCache) bool {
+		return c.compiled != nil && c.catalogGeneration == gen &&
+			c.text == text && slices.Equal(c.parameterTypes, parameterTypes)
 	}
-	*cache = postgresReadCache{}
-	s.statements[statement] = struct{}{}
-	return statement
+	materialize := func(c *postgresReadCache) *postgresStatement {
+		statement := &postgresStatement{
+			session: s, compiled: c.compiled, tree: c.tree,
+			explain:             c.explain,
+			analyze:             c.analyze,
+			paramTypes:          c.resultParamTypes,
+			cacheParameterTypes: c.parameterTypes,
+			catalogGeneration:   c.catalogGeneration,
+			execution:           c.execution,
+		}
+		*c = postgresReadCache{}
+		s.statements[statement] = struct{}{}
+		return statement
+	}
+	if matches(&s.readCache) {
+		return materialize(&s.readCache)
+	}
+	for i := range s.readCacheExtra {
+		if matches(&s.readCacheExtra[i]) {
+			return materialize(&s.readCacheExtra[i])
+		}
+	}
+	return nil
 }
 
 func (s *postgresSession) retainRead(statement *postgresStatement) bool {
@@ -622,7 +648,15 @@ func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 		statement.compiled.NumParams() > maxPostgresReadCacheParameters {
 		return false
 	}
-	s.releaseReadCache()
+	if s.readCache.compiled != nil {
+		// Evict the oldest extra entry if full, then shift MRU slot 0 into extra[0].
+		last := len(s.readCacheExtra) - 1
+		if s.readCacheExtra[last].compiled != nil {
+			s.readCacheExtra[last].compiled.Release()
+		}
+		copy(s.readCacheExtra[1:], s.readCacheExtra[:last])
+		s.readCacheExtra[0] = s.readCache
+	}
 	s.readCache = postgresReadCache{
 		text:              statement.compiled.SQL(),
 		parameterTypes:    statement.cacheParameterTypes,
@@ -1141,7 +1175,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		// from Staleness when this execution routes.
 		profile.ReadPolicy, profile.Staleness = s.readPolicy, s.staleness
 	}
-	profile.MaxConcurrency = min(profile.MaxConcurrency, 4)
+	profile.MaxConcurrency = min(profile.MaxConcurrency, 16)
 	if profile.PerShardDeadline > 0 && (profile.GlobalDeadline <= 0 || profile.PerShardDeadline < profile.GlobalDeadline) {
 		profile.GlobalDeadline = profile.PerShardDeadline
 	}

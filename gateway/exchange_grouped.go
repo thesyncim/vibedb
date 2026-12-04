@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -377,4 +378,216 @@ func cancelExchangeStages(stages ...*exchangeStage) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// fanoutReplicatedRepartitionGrouped executes OpRepartition grouped queries
+// over RF3 ReplicatedSQLTransport. Every shard computes its partial aggregates
+// locally and streams partial-aggregate batches; the gateway hash-partitions
+// incoming group rows across len(pl.calls) parallel distributedagg.Merger
+// workers (each bounded by MaxWorkerAggregateBytes) so high-cardinality GROUP
+// BY stays parallel and never falls back to raw-row coordinator scans.
+func (e *Executor) fanoutReplicatedRepartitionGrouped(
+	ctx context.Context,
+	pl *plan,
+	profile Profile,
+) (*Result, error) {
+	if pl == nil || len(pl.calls) < 2 || len(pl.aggregates) == 0 || len(pl.groupKeys) == 0 {
+		return nil, ErrExchangeProducer
+	}
+	program, keys, err := distributedAggregateProgram(pl.aggregates, pl.groupKeys)
+	if err != nil {
+		return nil, err
+	}
+	defaults := profile.withDefaults()
+	partitions := len(pl.calls)
+	mergers := make([]*distributedagg.Merger, partitions)
+	for i := range mergers {
+		mergers[i], err = distributedagg.NewMerger(program, keys, defaults.MaxWorkerAggregateBytes)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	opctx, cancel := tightenTimeoutSignal(ctx, defaults.GlobalDeadline)
+	defer cancel()
+
+	// Each partition owns a buffered channel of small row batches so producers
+	// can hash-route without per-row channel contention.
+	partCh := make([]chan [][]shardservice.Cell, partitions)
+	for i := range partCh {
+		partCh[i] = make(chan [][]shardservice.Cell, 16)
+	}
+
+	var (
+		errMu         sync.Mutex
+		firstErr      error
+		tsMu          sync.Mutex
+		maxObservedTS hlc.Timestamp
+		columnsMu     sync.Mutex
+		columns       []shardservice.Column
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		errMu.Unlock()
+	}
+
+	// Start parallel hash-partition reducer workers.
+	rowsByPartition := make([][][]shardservice.Cell, partitions)
+	var reducerWG sync.WaitGroup
+	for p := range partitions {
+		reducerWG.Go(func() {
+			m := mergers[p]
+			for batch := range partCh[p] {
+				for _, row := range batch {
+					if err := m.Add(row); err != nil {
+						recordErr(err)
+						return
+					}
+				}
+			}
+			out, err := m.Finish()
+			if err != nil {
+				recordErr(err)
+				return
+			}
+			rowsByPartition[p] = out
+		})
+	}
+
+	// Stream partial-aggregate batches from every RF3 shard concurrently and
+	// hash-repartition rows across the parallel reducer workers.
+	prodErr := runExchangePartitions(opctx, len(pl.calls), defaults.MaxConcurrency,
+		func(pctx context.Context, idx int) error {
+			req := *pl.calls[idx].req
+			req.PartialAggregate = true
+			req.RowBatch = shardservice.RowBatchRequest{
+				BatchRows:  distributedBatchRows,
+				BatchBytes: distributedBatchBytes,
+			}
+			sctx, stop := tightenTimeout(pctx, defaults.PerShardDeadline)
+			defer stop()
+			return e.client.DoBatches(sctx, pl.calls[idx].address, &req, func(batch *shardservice.ShardResponse) error {
+				if batch == nil {
+					return nil
+				}
+				if obsTS := batch.ObservedTimestamp(); !obsTS.IsEmpty() {
+					e.observeShardTimestamp(obsTS)
+					tsMu.Lock()
+					if maxObservedTS.Less(obsTS) {
+						maxObservedTS = obsTS
+					}
+					tsMu.Unlock()
+				}
+				if len(batch.Columns) > 0 {
+					columnsMu.Lock()
+					if len(columns) == 0 {
+						columns = batch.Columns
+					}
+					columnsMu.Unlock()
+				}
+				if len(batch.Rows) == 0 {
+					return nil
+				}
+				buckets := make([][][]shardservice.Cell, partitions)
+				for _, row := range batch.Rows {
+					if len(row) != len(program) {
+						return ErrMergeSchema
+					}
+					part := hashGroupedRowPartition(row, keys, uint32(partitions))
+					buckets[part] = append(buckets[part], row)
+				}
+				for part, rows := range buckets {
+					if len(rows) == 0 {
+						continue
+					}
+					select {
+					case partCh[part] <- rows:
+					case <-pctx.Done():
+						return pctx.Err()
+					}
+				}
+				return nil
+			})
+		})
+	recordErr(prodErr)
+	for i := range partCh {
+		close(partCh[i])
+	}
+	reducerWG.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	var totalRows, totalBytes uint64
+	for _, partRows := range rowsByPartition {
+		for _, row := range partRows {
+			totalRows++
+			for _, cell := range row {
+				totalBytes += uint64(len(cell.Bytes))
+			}
+		}
+	}
+	if err := checkAggregate(defaults, totalRows, totalBytes); err != nil {
+		return nil, err
+	}
+	rows := make([][]shardservice.Cell, 0, totalRows)
+	for _, partRows := range rowsByPartition {
+		rows = append(rows, partRows...)
+	}
+	rows, err = finalizeGroupedRowsWindow(
+		rows, pl.order, pl.offset, pl.limit, pl.hasLimit, defaults.MaxAggregateBytes,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if len(columns) == 0 {
+		columns = make([]shardservice.Column, len(pl.aggHeaders))
+		for i := range columns {
+			columns[i] = shardservice.Column{Name: pl.aggHeaders[i], TypeOID: exchangeJSONOID}
+		}
+	}
+	e.metrics.observeResult(totalRows, totalBytes)
+	return &Result{
+		Kind:              shardservice.ResponseRows,
+		ReadCut:           pl.readCut,
+		ObservedTimestamp: maxObservedTS,
+		Columns:           columns,
+		Rows:              rows,
+	}, nil
+}
+
+func hashGroupedRowPartition(row []shardservice.Cell, keys []uint16, partitions uint32) uint32 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for _, col := range keys {
+		c := row[col]
+		if c.Null {
+			h ^= 0xff
+			h *= prime64
+			continue
+		}
+		h ^= 0x01
+		h *= prime64
+		for _, b := range c.Bytes {
+			h ^= uint64(b)
+			h *= prime64
+		}
+		h ^= 0x00
+		h *= prime64
+	}
+	return uint32(h % uint64(partitions))
 }

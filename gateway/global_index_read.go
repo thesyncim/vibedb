@@ -166,6 +166,9 @@ func (e *Executor) queryGlobalIndex(
 	if err != nil {
 		return globalIndexExecution{}, err
 	}
+	if _, native := e.client.(*ReplicatedSQLTransport); native {
+		return e.queryGlobalIndexReplicated(ctx, q, bound, profile, indexCalls, indexKind, staleCut)
+	}
 	for attempt := 0; ; attempt++ {
 		id, err := newTransactionID(cryptorand.Reader)
 		if err != nil {
@@ -283,6 +286,91 @@ func (e *Executor) queryGlobalIndex(
 			routeKind: baseKind, candidateRows: len(response.Rows),
 		}, nil
 	}
+}
+
+// queryGlobalIndexReplicated runs the two-level global-index lookup path over
+// RF3 ReplicatedSQLTransport. Each index and base group executes against its
+// quorum-fenced ReadIndex cut (or the shared ReadStale cut) without legacy
+// transaction read fences.
+func (e *Executor) queryGlobalIndexReplicated(
+	ctx context.Context,
+	q *Query,
+	bound *BoundPlan,
+	profile Profile,
+	indexCalls []shardCall,
+	indexKind distribution.RouteKind,
+	staleCut hlc.Timestamp,
+) (globalIndexExecution, error) {
+	response, lookupErr := e.globalIndexRoundTrip(ctx, indexCalls, profile)
+	if lookupErr != nil {
+		return globalIndexExecution{}, lookupErr
+	}
+	baseCalls, targets, locatorErr := globalIndexBaseCalls(
+		bound.globalIndex.program, response, q, profile,
+	)
+	if locatorErr != nil {
+		return globalIndexExecution{}, locatorErr
+	}
+	if !staleCut.IsEmpty() {
+		for i := range baseCalls {
+			baseCalls[i].req.ReadCut = staleCut
+		}
+	}
+	baseKind, admissionErr := admitGlobalIndexTargets(
+		len(baseCalls), bound.manifest.ShardCount(), profile,
+	)
+	if admissionErr != nil {
+		return globalIndexExecution{}, admissionErr
+	}
+	if len(baseCalls) > 1 && len(bound.groupKeys) != 0 {
+		for i := range baseCalls {
+			baseCalls[i].req.PartialAggregate = true
+		}
+	}
+	if len(baseCalls) > 1 && bound.multiReason != "" {
+		return globalIndexExecution{}, &PlanError{
+			Table: bound.table, Reason: bound.multiReason,
+			cause: ErrDistributedPlanUnsupported,
+		}
+	}
+	if len(baseCalls) == 0 {
+		if bound.emptyReason != "" {
+			return globalIndexExecution{}, &PlanError{
+				Table: bound.table, Reason: bound.emptyReason,
+				cause: ErrDistributedPlanUnsupported,
+			}
+		}
+		pl := &plan{aggregates: bound.aggregates, groupKeys: bound.groupKeys,
+			aggHeaders: bound.aggHeaders}
+		result := &Result{Kind: shardservice.ResponseRows}
+		if len(bound.aggregates) != 0 {
+			result = emptyAggregateResult(pl)
+		}
+		return globalIndexExecution{
+			result: result, shardsFanned: len(indexCalls), routeKind: indexKind,
+			candidateRows: 0,
+		}, nil
+	}
+	basePlan := &plan{
+		calls: baseCalls, order: bound.order, limit: bound.limit,
+		offset: bound.offset, hasLimit: bound.hasLimit,
+		aggregates: bound.aggregates, groupKeys: bound.groupKeys, aggHeaders: bound.aggHeaders,
+		readCut: staleCut,
+	}
+	var result *Result
+	var queryErr error
+	if len(baseCalls) == 1 {
+		result, queryErr = e.single(ctx, baseCalls[0], profile)
+	} else {
+		result, queryErr = e.fanout(ctx, basePlan, profile)
+	}
+	if queryErr != nil {
+		return globalIndexExecution{}, queryErr
+	}
+	return globalIndexExecution{
+		result: result, baseTargets: targets, shardsFanned: len(baseCalls) + len(indexCalls),
+		routeKind: baseKind, candidateRows: len(response.Rows),
+	}, nil
 }
 
 // globalIndexReadError preserves retry classification only when every held

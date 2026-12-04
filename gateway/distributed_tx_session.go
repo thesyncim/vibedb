@@ -607,11 +607,12 @@ func (s *DistributedTxSession) execInsert(
 		}
 	}
 
-	var (
-		affected      int64
-		returningDocs [][]byte
-	)
-	wantReturning := parsed.ReturnsRows()
+	type preparedInsertRow struct {
+		groupID uint64
+		key     []byte
+		doc     []byte
+	}
+	preparedRows := make([]preparedInsertRow, 0, len(docs))
 	for _, doc := range docs {
 		scalar, pkStr, err := extractDistributedPrimaryKey(doc, pkPointer)
 		if err != nil {
@@ -621,22 +622,67 @@ func (s *DistributedTxSession) execInsert(
 		if err != nil {
 			return driver.Result{}, nil, err
 		}
-		key := EncodeDistributedKey(table, pkStr)
-		_, found, err := s.txn.Read(ctx, groupID, key)
+		preparedRows = append(preparedRows, preparedInsertRow{
+			groupID: groupID,
+			key:     EncodeDistributedKey(table, pkStr),
+			doc:     doc,
+		})
+	}
+	// Pre-check existing keys in batched per-group RPCs when inserting multiple
+	// rows instead of issuing N sequential ReadPoint RPCs.
+	existsBefore := make([]bool, len(preparedRows))
+	if len(preparedRows) == 1 {
+		_, found, err := s.txn.Read(ctx, preparedRows[0].groupID, preparedRows[0].key)
 		if err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)
 		}
-		if found {
+		existsBefore[0] = found
+	} else if len(preparedRows) > 1 {
+		byGroup := make(map[uint64][]int)
+		groupOrder := make([]uint64, 0, 4)
+		for i, r := range preparedRows {
+			if _, seen := byGroup[r.groupID]; !seen {
+				groupOrder = append(groupOrder, r.groupID)
+			}
+			byGroup[r.groupID] = append(byGroup[r.groupID], i)
+		}
+		for _, gid := range groupOrder {
+			idxs := byGroup[gid]
+			keys := make([][]byte, len(idxs))
+			for j, rowIdx := range idxs {
+				keys[j] = preparedRows[rowIdx].key
+			}
+			_, founds, err := s.txn.ReadBatch(ctx, gid, keys)
+			if err != nil {
+				return driver.Result{}, nil, wrapDistributedTxError(err)
+			}
+			for j, rowIdx := range idxs {
+				existsBefore[rowIdx] = founds[j]
+			}
+		}
+	}
+
+	var (
+		affected      int64
+		returningDocs [][]byte
+	)
+	wantReturning := parsed.ReturnsRows()
+	insertedKeys := make(map[string]struct{}, len(preparedRows))
+	for i, r := range preparedRows {
+		kstr := string(r.key)
+		_, dupInBatch := insertedKeys[kstr]
+		if existsBefore[i] || dupInBatch {
 			if insert.OnConflictDoNothing {
 				continue
 			}
 			return driver.Result{}, nil, driver.ErrDuplicatePrimaryKey
 		}
-		if err := s.txn.Put(ctx, groupID, key, doc); err != nil {
+		if err := s.txn.Put(ctx, r.groupID, r.key, r.doc); err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)
 		}
+		insertedKeys[kstr] = struct{}{}
 		if wantReturning {
-			returningDocs = append(returningDocs, doc)
+			returningDocs = append(returningDocs, r.doc)
 		}
 		affected++
 	}

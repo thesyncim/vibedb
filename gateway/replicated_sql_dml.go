@@ -66,15 +66,24 @@ func (executor *Executor) executeReplicatedDMLRead(
 	if !hasOffsetOrGrouping && readProfile.PerShardBytes > readByteCap {
 		readProfile.PerShardBytes = readByteCap
 	}
-	readExec := NewExecutor(
-		&ReplicatedSQLTransport{Executor: data},
-		NewCatalogHolder(snapshot),
-		Options{
-			MaxRetries:        -1,
-			InternalAuthority: executor.internalAuthority,
-			ResourceGuard:     executor.resourceGuard,
-		},
-	)
+	var readExec *Executor
+	if transport, ok := executor.client.(*ReplicatedSQLTransport); ok &&
+		transport != nil && transport.Executor == data &&
+		executor.catalog != nil && executor.catalog.Current() == snapshot {
+		// Fast path: reuse the existing Executor (its plan cache, router pool,
+		// and HLC clock) when its transport and catalog snapshot already match.
+		readExec = executor
+	} else {
+		readExec = NewExecutor(
+			&ReplicatedSQLTransport{Executor: data},
+			NewCatalogHolder(snapshot),
+			Options{
+				MaxRetries:        -1,
+				InternalAuthority: executor.internalAuthority,
+				ResourceGuard:     executor.resourceGuard,
+			},
+		)
+	}
 	res, err := readExec.queryWithProfile(ctx, readQuery, readProfile)
 	if err != nil {
 		if errors.Is(err, ErrResultLimit) {

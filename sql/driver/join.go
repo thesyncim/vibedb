@@ -49,7 +49,21 @@ func (c *conn) materializeDurableJoinSource(
 	driving string,
 	dependencies []physicalDependency,
 ) (query.Source, error) {
+	return c.materializeDurableJoinSourceFiltered(ctx, catalog, driving, dependencies, nil)
+}
+
+// materializeDurableJoinSourceFiltered narrows durable join materialization
+// using primary-key point predicates (pointKeys) pushed down from top-level
+// WHERE conjuncts before rows are copied into the 16x-charged heap builders.
+func (c *conn) materializeDurableJoinSourceFiltered(
+	ctx context.Context,
+	catalog *durable.DatabaseSnapshot,
+	driving string,
+	dependencies []physicalDependency,
+	pointKeys map[string][]string,
+) (query.Source, error) {
 	rows := func(visit joinRowVisitor) error {
+		var pointBuf []byte
 		for _, dependency := range dependencies {
 			snapshot, ok := catalog.Collection(dependency.name)
 			if !ok {
@@ -58,6 +72,30 @@ func (c *conn) materializeDurableJoinSource(
 					ErrTableNotFound, dependency.name)
 			}
 			if snapshot == nil {
+				continue
+			}
+			if keys, filtered := pointKeys[dependency.name]; filtered {
+				// Point-lookup only the primary keys admitted by top-level
+				// WHERE predicates, avoiding an O(N) scan and 16x heap copy
+				// of filtered-out rows.
+				for _, k := range keys {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					keyBytes := byteview.Bytes(k)
+					var found bool
+					var err error
+					pointBuf, found, err = snapshot.AppendRaw(pointBuf[:0], keyBytes)
+					if err != nil {
+						return err
+					}
+					if !found {
+						continue
+					}
+					if err := visit(dependency.name, keyBytes, pointBuf); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 			var colSeq uint64
@@ -95,6 +133,123 @@ func (c *conn) materializeDurableJoinSource(
 		return nil
 	}
 	return c.materializeJoinRows(dependencies, driving, rows)
+}
+
+type joinTableKeyMeta struct {
+	primaryKey  string
+	maxKeyBytes int
+	columnar    bool
+}
+
+// extractJoinPrimaryPointKeys inspects top-level AND conjuncts in a simple
+// inner/cross multi-table SELECT for primary-key equality/IN filters that can
+// be executed as O(log N) durable point lookups before heap join materialization.
+func (s *stmt) extractJoinPrimaryPointKeys(
+	meta map[string]joinTableKeyMeta,
+	args []any,
+) map[string][]string {
+	if s == nil || s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil ||
+		len(meta) == 0 {
+		return nil
+	}
+	sel := s.tree.Select
+	if sel.Where == nil || sel.With != nil || sel.Set != nil || len(sel.From) < 2 {
+		return nil
+	}
+	// Restrict to plain unique collection references joined via INNER/CROSS
+	// so outer-join NULL-extension semantics and self-join aliases stay exact.
+	seen := make(map[string]struct{}, len(sel.From))
+	for i := range sel.From {
+		ref := &sel.From[i]
+		if ref.Kind != sqlast.RelationCollection || ref.Name == "" {
+			return nil
+		}
+		if ref.Join != sqlast.JoinNone && ref.Join != sqlast.JoinInner && ref.Join != sqlast.JoinCross {
+			return nil
+		}
+		if _, dup := seen[ref.Name]; dup {
+			return nil
+		}
+		seen[ref.Name] = struct{}{}
+	}
+	// Collect best primary-key point predicate per From index from top-level ANDs.
+	type candidate struct {
+		expr *sqlast.Expr
+		rank int
+		keys int
+	}
+	best := make([]candidate, len(sel.From))
+	for i := range best {
+		best[i].rank = 99
+	}
+	var walk func(e *sqlast.Expr)
+	walk = func(e *sqlast.Expr) {
+		if e == nil {
+			return
+		}
+		if e.Kind == sqlast.ExprAnd {
+			for _, kid := range e.Kids {
+				walk(kid)
+			}
+			return
+		}
+		if e.Path == nil || e.RightPath != nil || e.Agg != sqlast.AggNone || e.Path.MergedUsing != 0 {
+			return
+		}
+		src := e.Path.Source
+		if src < 0 || src >= len(sel.From) {
+			return
+		}
+		tbl := sel.From[src].Name
+		km, ok := meta[tbl]
+		if !ok || km.columnar || km.primaryKey == "" || km.maxKeyBytes <= 0 {
+			return
+		}
+		if !isPrimaryPredicateMatch(e, km.primaryKey) {
+			return
+		}
+		rank, count := 0, 1
+		if e.Kind == sqlast.ExprIn {
+			rank = 1
+			count = len(e.List)
+		}
+		if rank < best[src].rank || (rank == best[src].rank && count < best[src].keys) {
+			best[src] = candidate{expr: e, rank: rank, keys: count}
+		}
+	}
+	walk(sel.Where)
+
+	var out map[string][]string
+	for src, cand := range best {
+		if cand.expr == nil {
+			continue
+		}
+		tbl := sel.From[src].Name
+		km := meta[tbl]
+		rawKeys, err := bindPrimaryPredicateKeys(cand.expr, args, nil, km.maxKeyBytes)
+		if err != nil {
+			continue
+		}
+		// Deduplicate keys so repeated IN-list values never emit duplicate rows.
+		dedup := make([]string, 0, len(rawKeys))
+		if len(rawKeys) > 1 {
+			seenKey := make(map[string]struct{}, len(rawKeys))
+			for _, k := range rawKeys {
+				if _, dup := seenKey[k]; dup {
+					continue
+				}
+				seenKey[k] = struct{}{}
+				dedup = append(dedup, k)
+			}
+		} else {
+			dedup = append(dedup, rawKeys...)
+		}
+		if out == nil {
+			out = make(map[string][]string, 2)
+		}
+		out[tbl] = dedup
+	}
+	return out
 }
 
 // materializeTransactionJoinSource is the transactional twin. Every base
