@@ -569,6 +569,7 @@ func (s *DistributedTxSession) execInsert(
 	pkPointer, _, maxDocBytes := s.tableMeta(snap, table)
 
 	docs := make([][]byte, 0, len(insert.Rows))
+	constraints := snap.declaredTableConstraints(table)
 	if len(insert.Columns) != 0 {
 		encoder, err := driver.PrepareFlatInsertEncoder(insert)
 		if err != nil {
@@ -579,9 +580,20 @@ func (s *DistributedTxSession) execInsert(
 			if err != nil {
 				return driver.Result{}, nil, err
 			}
+			if constraints.HasDefaults() {
+				doc, err = constraints.ApplyDefaults(doc, maxDocBytes)
+				if err != nil {
+					return driver.Result{}, nil, err
+				}
+			}
 			doc, err = vibejson.AppendCanonicalize(nil, doc)
 			if err != nil {
 				return driver.Result{}, nil, err
+			}
+			if constraints.HasChecks() {
+				if err := constraints.ValidateCheck(doc); err != nil {
+					return driver.Result{}, nil, err
+				}
 			}
 			docs = append(docs, doc)
 		}
@@ -599,9 +611,20 @@ func (s *DistributedTxSession) execInsert(
 			if err != nil {
 				return driver.Result{}, nil, err
 			}
+			if constraints.HasDefaults() {
+				doc, err = constraints.ApplyDefaults(doc, maxDocBytes)
+				if err != nil {
+					return driver.Result{}, nil, err
+				}
+			}
 			doc, err = vibejson.AppendCanonicalize(nil, doc)
 			if err != nil {
 				return driver.Result{}, nil, err
+			}
+			if constraints.HasChecks() {
+				if err := constraints.ValidateCheck(doc); err != nil {
+					return driver.Result{}, nil, err
+				}
 			}
 			docs = append(docs, doc)
 		}
@@ -772,6 +795,11 @@ func (s *DistributedTxSession) execUpdate(
 		}
 		if newPK != row.pk {
 			return driver.Result{}, nil, driver.ErrUpdatePrimaryKey
+		}
+		if constraints := snap.declaredTableConstraints(table); constraints.HasChecks() {
+			if err := constraints.ValidateCheck(newDoc); err != nil {
+				return driver.Result{}, nil, err
+			}
 		}
 		if err := s.txn.Put(ctx, row.groupID, row.key, newDoc); err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)

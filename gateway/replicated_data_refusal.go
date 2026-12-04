@@ -35,7 +35,7 @@ func (err *ReplicatedDataRefusalError) Error() string {
 	case replicatedstate.ResultNotNullViolation:
 		return "null value violates a NOT NULL column of " + table
 	case replicatedstate.ResultTypeViolation:
-		return "a value does not match its declared column type in " + table
+		return "a value does not match its declared column type or CHECK constraint in " + table
 	}
 	return fmt.Sprintf("the shard refused the written data (result %d)", err.Code)
 }

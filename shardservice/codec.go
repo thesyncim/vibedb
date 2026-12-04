@@ -65,6 +65,8 @@ const (
 	// readAppliedFloorMarker carries the u64 leader-barrier floor of a
 	// ReadFollower request, after any read cut.
 	readAppliedFloorMarker = 0xea
+	// readAsOfMarker marks an exact historical AS OF SYSTEM TIME snapshot cut.
+	readAsOfMarker = 0xeb
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
@@ -1254,6 +1256,11 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 			return 0, err
 		}
 	}
+	if req.ReadAsOf {
+		if err := add(1); err != nil {
+			return 0, err
+		}
+	}
 	return total + 5, nil // tag and four-byte length are included in the frame header
 }
 
@@ -1915,6 +1922,9 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 		e.u8(readAppliedFloorMarker)
 		e.u64(req.ReadAppliedFloor)
 	}
+	if req.ReadAsOf {
+		e.u8(readAsOfMarker)
+	}
 	return e.err
 }
 
@@ -2197,6 +2207,13 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 			return errBadReadAppliedFloor
 		}
 		req.ReadAppliedFloor = floor
+	}
+	if len(d.b) != 0 && d.b[0] == readAsOfMarker {
+		d.u8()
+		if req.ReadCut.IsEmpty() {
+			return errBadReadCut
+		}
+		req.ReadAsOf = true
 	}
 	if req.MutationCapture && req.MutationImageCapture {
 		return errBadMutationCapture

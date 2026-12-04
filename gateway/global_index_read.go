@@ -163,6 +163,7 @@ func (e *Executor) queryGlobalIndex(
 		}
 		for i := range indexCalls {
 			indexCalls[i].req.ReadCut = staleCut
+			indexCalls[i].req.ReadAsOf = q.ReadAsOf
 		}
 	}
 	indexKind, err := admitGlobalIndexTargets(
@@ -210,6 +211,7 @@ func (e *Executor) queryGlobalIndex(
 		if !staleCut.IsEmpty() {
 			for i := range baseCalls {
 				baseCalls[i].req.ReadCut = staleCut
+				baseCalls[i].req.ReadAsOf = q.ReadAsOf
 			}
 		}
 		baseKind, admissionErr := admitGlobalIndexTargets(
@@ -319,6 +321,7 @@ func (e *Executor) queryGlobalIndexReplicated(
 	if !staleCut.IsEmpty() {
 		for i := range baseCalls {
 			baseCalls[i].req.ReadCut = staleCut
+			baseCalls[i].req.ReadAsOf = q.ReadAsOf
 		}
 	}
 	baseKind, admissionErr := admitGlobalIndexTargets(

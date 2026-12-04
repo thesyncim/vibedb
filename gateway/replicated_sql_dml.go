@@ -372,6 +372,7 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 			colNames[i] = col.Segments[0].Key
 		}
 	}
+	constraints := snapshot.declaredTableConstraints(statement.profile.Table)
 	rowCount := len(sourceRes.Rows)
 	rowKeys := make([][]distribution.Scalar, rowCount)
 	docs := make([][]byte, rowCount)
@@ -384,6 +385,12 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 		doc, matErr := materializeInsertSelectRow(colNames, row, maxBytes)
 		if matErr != nil {
 			return 0, matErr
+		}
+		if constraints.HasDefaults() {
+			doc, matErr = constraints.ApplyDefaults(doc, maxBytes)
+			if matErr != nil {
+				return 0, matErr
+			}
 		}
 		if uint64(len(doc)) > remainingBytes-materializedBytes {
 			return 0, ErrTransactionByteLimit

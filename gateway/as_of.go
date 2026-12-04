@@ -38,6 +38,7 @@ func applyAsOfSystemTime(
 		profile.Staleness = staleness
 		q.ReadCut = hlc.Timestamp{WallTime: now.WallTime - int64(staleness)}
 		q.ReadCutPinned = true
+		q.ReadAsOf = true
 		return nil
 	}
 	raw := strings.TrimSpace(asOf.Raw)
@@ -58,6 +59,7 @@ func applyAsOfSystemTime(
 		profile.Staleness = staleness
 		q.ReadCut = hlc.Timestamp{WallTime: now.WallTime - int64(staleness)}
 		q.ReadCutPinned = true
+		q.ReadAsOf = true
 		return nil
 	}
 	// 2. Absolute RFC3339 / RFC3339Nano timestamp.
@@ -84,6 +86,7 @@ func applyAsOfSystemTime(
 			profile.Staleness = staleness
 			q.ReadCut = target
 			q.ReadCutPinned = true
+			q.ReadAsOf = true
 			return nil
 		}
 	}
@@ -91,5 +94,6 @@ func applyAsOfSystemTime(
 	// stamp ReadCut cleanly under the caller's policy without weakening reads.
 	q.ReadCut = target
 	q.ReadCutPinned = true
+	q.ReadAsOf = true
 	return nil
 }

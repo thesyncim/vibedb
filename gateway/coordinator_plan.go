@@ -86,6 +86,7 @@ func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query,
 				Class:         q.Class,
 				ReadCut:       scanReadCut,
 				ReadCutPinned: scanReadCutPinned,
+				ReadAsOf:      q.ReadAsOf,
 			}
 			scanPrepared, prepareErr := snap.Prepare(ctx, scan.SQL)
 			if prepareErr != nil {

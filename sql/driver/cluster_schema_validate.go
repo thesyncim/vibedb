@@ -61,7 +61,14 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 			return refuse(create.Pos, "UNIQUE constraints are not supported on the cluster endpoint: uniqueness across shards is not enforced")
 		}
 		if len(create.CheckConstraints) != 0 {
-			return refuse(create.Pos, "CHECK constraints are not supported on the cluster endpoint: cluster writes do not evaluate them")
+			for i := range create.CheckSQLs {
+				if err := validateClusterCheckExpression(text, create.Pos, create.CheckSQLs[i]); err != nil {
+					return err
+				}
+			}
+			if len(create.CheckSQLs) != len(create.CheckConstraints) {
+				return refuse(create.Pos, "CHECK constraints without raw SQL text are not supported on the cluster endpoint")
+			}
 		}
 		if len(create.ForeignKeys) != 0 {
 			return refuse(create.Pos, "FOREIGN KEY constraints are not supported on the cluster endpoint: references across tables are not enforced")
@@ -115,14 +122,26 @@ func clusterColumnRefusal(text string, column *vibesql.ColumnDef, added bool) er
 		return refuse("GENERATED AS IDENTITY")
 	case column.HasGenerated:
 		return refuse("a GENERATED ALWAYS AS (...) STORED column")
-	case column.HasDefault:
-		return refuse("a column DEFAULT")
-	case column.CheckExpr != nil:
-		return refuse("a column CHECK constraint")
 	case column.ForeignKey != nil || column.References != "":
 		return refuse("REFERENCES (a foreign key)")
 	case column.Unique:
 		return refuse("a column UNIQUE constraint")
+	}
+	if column.HasDefault {
+		if added {
+			return refuse("a column DEFAULT on ALTER TABLE ADD COLUMN")
+		}
+		if err := validateClusterDefaultExpression(text, column.Pos, column); err != nil {
+			return err
+		}
+	}
+	if column.CheckExpr != nil {
+		if added {
+			return refuse("a column CHECK constraint on ALTER TABLE ADD COLUMN")
+		}
+		if err := validateClusterCheckExpression(text, column.Pos, column.CheckSQL); err != nil {
+			return err
+		}
 	}
 	if added && (column.PrimaryKey || column.Required) {
 		return vibesql.NewFeatureNotSupportedError(text, column.Pos,

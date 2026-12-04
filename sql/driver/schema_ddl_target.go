@@ -284,13 +284,18 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 		if definition.Table != name {
 			return false, false, ErrTableNotFound
 		}
+		prevSchema := meta.Schema
 		schema, noOp, err := compileAddedColumnSchema(
 			meta, definition.Field, definition.IfNotExists,
 		)
 		if err != nil || noOp {
 			return false, noOp, err
 		}
-		meta.Schema = schemaMetaFrom(schema)
+		nextSchema := schemaMetaFrom(schema)
+		if prevSchema != nil && nextSchema != nil {
+			preservePreviousFieldMetadata(prevSchema, nextSchema)
+		}
+		meta.Schema = nextSchema
 	case sqlast.KindCreateIndex:
 		definition, err := statement.LowerIndex()
 		if err != nil {
@@ -395,4 +400,25 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 		err = flush()
 	}
 	return err
+}
+
+func preservePreviousFieldMetadata(prev, next *schemaMeta) {
+	if prev == nil || next == nil || len(prev.Fields) == 0 || len(next.Fields) == 0 {
+		return
+	}
+	byPath := make(map[string]schemaFieldMeta, len(prev.Fields))
+	for _, f := range prev.Fields {
+		if f.DefaultSQL != "" || f.ExactNumeric {
+			byPath[f.Path] = f
+		}
+	}
+	if len(byPath) == 0 {
+		return
+	}
+	for i := range next.Fields {
+		if old, ok := byPath[next.Fields[i].Path]; ok {
+			next.Fields[i].DefaultSQL = old.DefaultSQL
+			next.Fields[i].ExactNumeric = old.ExactNumeric
+		}
+	}
 }

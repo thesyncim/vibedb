@@ -530,6 +530,15 @@ func renderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
 		if column.Required {
 			b.WriteString(" NOT NULL")
 		}
+		if column.HasDefault && strings.TrimSpace(column.DefaultSQL) != "" {
+			b.WriteString(" DEFAULT ")
+			b.WriteString(strings.TrimSpace(column.DefaultSQL))
+		}
+		if strings.TrimSpace(column.CheckSQL) != "" {
+			b.WriteString(" CHECK (")
+			b.WriteString(strings.TrimSpace(column.CheckSQL))
+			b.WriteByte(')')
+		}
 	}
 	if len(table.PrimaryKey) != 0 {
 		if len(table.Columns) != 0 {
@@ -543,6 +552,13 @@ func renderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
 			appendDDLPath(&b, path)
 		}
 		b.WriteByte(')')
+	}
+	for _, chkSQL := range table.CheckSQLs {
+		if trimmed := strings.TrimSpace(chkSQL); trimmed != "" {
+			b.WriteString(", CHECK (")
+			b.WriteString(trimmed)
+			b.WriteByte(')')
+		}
 	}
 	b.WriteByte(')')
 	return b.String()
