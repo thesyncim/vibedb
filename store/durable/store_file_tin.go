@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/store"
@@ -589,6 +590,17 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 			build.keys = make([][]byte, 0, n)
 		}
 	}
+	var mem nodemem.Reservation
+	var memMark int64
+	mem.Begin(nodemem.Installed())
+	defer mem.Release()
+	var workedBytes int64
+	if mem.Active() && len(paths) > 0 && snap.Len() > 0 {
+		workedBytes = int64(snap.Len()) * 32
+		if err := mem.RaiseOwned(&memMark, workedBytes); err != nil {
+			return nil, err
+		}
+	}
 	var parser tinRowParser
 	var keyArena []byte
 	ordinal := uint64(0)
@@ -597,6 +609,12 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 		ordinal++
 		if len(paths) == 0 {
 			return nil
+		}
+		if mem.Active() {
+			workedBytes += int64(len(key) + len(value) + 64)
+			if err := mem.RaiseOwned(&memMark, workedBytes); err != nil {
+				return err
+			}
 		}
 		if len(key) == 0 {
 			build.keys = append(build.keys, nil)

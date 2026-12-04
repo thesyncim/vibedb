@@ -66,13 +66,27 @@ func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query,
 		fmt.Fprintf(&description, "\n  JoinPlan algorithm=%s est_rows=%.1f strategy=%s pairs=%d",
 			jp.Algorithm, jp.Root.EstimatedRows, jp.Root.Strategy, jp.CsgCmpPairs)
 	}
+	scanReadCut := q.ReadCut
+	scanReadCutPinned := q.ReadCutPinned
+	if profile.ReadPolicy == shardservice.ReadStale && (!scanReadCutPinned || scanReadCut.IsEmpty()) {
+		var cutErr error
+		if scanReadCut, cutErr = profile.staleReadCut(e.hlcClock(), q.ReadCut); cutErr != nil {
+			return nil, cutErr
+		}
+		scanReadCutPinned = true
+	}
 	var explanation Explanation
 	available := 0
 	for _, name := range distributions {
 		byShard := make(map[distribution.ShardID]int)
 		countedManifest := false
 		for _, index := range groups[name] {
-			scan := Query{SQL: "SELECT * FROM " + quoteSQLIdentifier(tables[index]), Class: q.Class}
+			scan := Query{
+				SQL:           "SELECT * FROM " + quoteSQLIdentifier(tables[index]),
+				Class:         q.Class,
+				ReadCut:       scanReadCut,
+				ReadCutPinned: scanReadCutPinned,
+			}
 			scanPrepared, prepareErr := snap.Prepare(ctx, scan.SQL)
 			if prepareErr != nil {
 				return nil, prepareErr

@@ -1086,16 +1086,18 @@ var parameters = map[string]*parameter{
 		initial: "3s", check: requireReadStaleness,
 		why: "the bound vibedb.read_policy = stale reads at; validated and applied by the backend, which refuses a bound below its servable minimum",
 	},
+	typedResultsParameter: {
+		initial: "off", check: requireBoolGUC,
+		why: "when on, plain column projections on declared tables emit native PostgreSQL column OIDs (text, int8, float8, bool) instead of json",
+	},
 }
 
-// readPolicyParameter and readStalenessParameter are the only dot-qualified
-// names this server accepts. Their values are applied through
-// BackendSessionReadPolicySetter, never just stored, and neither can change
-// inside a transaction block: a transaction's reads all run strong, and a
-// setting that changed mid-block would describe none of them.
+// readPolicyParameter, readStalenessParameter, and typedResultsParameter are
+// the dot-qualified VibeDB session parameters.
 const (
 	readPolicyParameter    = "vibedb.read_policy"
 	readStalenessParameter = "vibedb.read_staleness"
+	typedResultsParameter  = "vibedb.typed_results"
 )
 
 // parseReadPolicy decodes a vibedb.read_policy value case-insensitively.

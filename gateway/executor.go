@@ -219,6 +219,11 @@ type Query struct {
 	// closed-timestamp follower reads. When zero, multi-group scatter-gather
 	// reads mint a single shared ReadCut from the executor's HLC clock.
 	ReadCut hlc.Timestamp `json:",omitzero"`
+
+	// ReadCutPinned marks ReadCut as an exact historical snapshot cut (e.g.
+	// from AS OF SYSTEM TIME or a coordinator-level ReadStale cut) that must
+	// not be re-minted or advanced to now - Staleness during per-shard routing.
+	ReadCutPinned bool `json:",omitempty"`
 }
 
 // Result is a distributed read's merged outcome plus the routing metadata a

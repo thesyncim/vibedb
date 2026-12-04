@@ -188,10 +188,17 @@ func (e *Executor) routeContextCached(
 	partialAggregate := len(route.Targets) > 1 && len(bound.groupKeys) != 0
 	readCut := q.ReadCut
 	if p.ReadPolicy == shardservice.ReadStale {
-		// One cut for every target, single or many: an empty cut would let
-		// each replica serve whatever it last closed, an unbounded staleness.
-		if readCut, err = p.staleReadCut(e.hlcClock(), q.ReadCut); err != nil {
-			return nil, err
+		if q.ReadCutPinned && !q.ReadCut.IsEmpty() {
+			if err = p.ValidateReadStaleness(); err != nil {
+				return nil, err
+			}
+			readCut = q.ReadCut
+		} else {
+			// One cut for every target, single or many: an empty cut would let
+			// each replica serve whatever it last closed, an unbounded staleness.
+			if readCut, err = p.staleReadCut(e.hlcClock(), q.ReadCut); err != nil {
+				return nil, err
+			}
 		}
 	} else if readCut.IsEmpty() && (len(route.Targets) > 1 || p.ReadPolicy == shardservice.ReadSession) {
 		readCut = e.hlcClock().Now()

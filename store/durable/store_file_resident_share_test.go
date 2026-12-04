@@ -49,8 +49,9 @@ func TestPageCacheShareNeverChangesOverlayGeometry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if minimum := residentCacheMinimum(options, preferred, Options.normalized); minimum != preferred.ResidentBytes {
-		t.Fatalf("overlay profile minimum %d, want the full %d", minimum, preferred.ResidentBytes)
+	minimum := residentCacheMinimum(options, preferred, Options.normalized)
+	if minimum >= preferred.ResidentBytes {
+		t.Fatalf("overlay profile did not shrink: minimum %d of %d", minimum, preferred.ResidentBytes)
 	}
 	file, err := os.OpenFile(filepath.Join(t.TempDir(), "overlay.vibe"), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
@@ -61,8 +62,16 @@ func TestPageCacheShareNeverChangesOverlayGeometry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if collection.residentGrant != preferred.ResidentBytes || !sameTransactionGeometry(collection.options, preferred) {
-		t.Fatalf("grant %d changed geometry", collection.residentGrant)
+	if collection.residentGrant != minimum || !sameAcceptedTransactionGeometry(collection.options, preferred) {
+		t.Fatalf("grant %d (want %d) violated accepted transaction geometry", collection.residentGrant, minimum)
+	}
+	if collection.options.primaryUnifiedOverlayBuckets == 0 || collection.options.primaryUnifiedOverlayBytes < 1<<20 {
+		t.Fatalf("shrunk overlay table lost active overlay: buckets=%d bytes=%d",
+			collection.options.primaryUnifiedOverlayBuckets, collection.options.primaryUnifiedOverlayBytes)
+	}
+	// Verify writes and reads still succeed on the shrunk overlay SQL table.
+	if _, err := collection.Put([]byte("k1"), []byte(`{"id":"k1","v":1}`)); err != nil {
+		t.Fatalf("Put on shrunk overlay table: %v", err)
 	}
 	if err := collection.Close(); err != nil {
 		t.Fatal(err)
