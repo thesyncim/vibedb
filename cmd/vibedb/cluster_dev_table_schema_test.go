@@ -140,6 +140,10 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x')",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER CHECK (n > 0))",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER DEFAULT 10, CHECK (n > 0))",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER, g INTEGER GENERATED ALWAYS AS (n * 2) STORED)",
+		"CREATE TABLE t (id SERIAL PRIMARY KEY, v TEXT)",
+		"CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT)",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT REFERENCES other (id) ON DELETE CASCADE)",
 	} {
 		if _, err := declareDevTableSchema(accepted, nil); err != nil {
 			t.Fatalf("expected %q to be accepted, got %v", accepted, err)
@@ -153,11 +157,8 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		reason string
 	}{
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a INTEGER DEFAULT nextval('s'))", "sequence-backed column DEFAULT"},
-		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT REFERENCES other (id))", "FOREIGN KEY"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT UNIQUE)", "a column UNIQUE constraint"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, UNIQUE (a))", "UNIQUE constraints"},
-		{"CREATE TABLE t (id SERIAL PRIMARY KEY)", "SERIAL"},
-		{"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER GENERATED ALWAYS AS IDENTITY)", "GENERATED AS IDENTITY"},
 		{"CREATE TABLE t (a TEXT, b TEXT, PRIMARY KEY (a, b))", "exactly one single-column PRIMARY KEY"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT); CREATE UNIQUE INDEX i ON t (a) WHERE a IS NOT NULL", "no access method, WHERE, or INCLUDE"},
 	} {

@@ -483,10 +483,23 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 						return nil, true, encodeErr
 					}
 					if constraints.HasDefaults() {
-						document, encodeErr = constraints.ApplyDefaults(document, maxBytes)
+						document, encodeErr = constraints.ApplyDefaultsWithIdentity(document, maxBytes, insert.Overriding, executor.clusterIDGen())
 						if encodeErr != nil {
 							return nil, true, encodeErr
 						}
+					}
+					if len(bound.rowKeys[row]) == 0 {
+						pointers, ptrErr := ensureReplicatedKeyPointers(bound, tableProfile.PrimaryKey)
+						if ptrErr != nil {
+							return nil, true, ptrErr
+						}
+						ws := acquireReplicatedSQLDocumentWorkspace()
+						scalar, scalarErr := replicatedSQLDocumentPrimaryScalar(document, pointers, ws)
+						releaseReplicatedSQLDocumentWorkspace(ws)
+						if scalarErr != nil {
+							return nil, true, scalarErr
+						}
+						bound.rowKeys[row] = []distribution.Scalar{scalar}
 					}
 					encodedFlatBytes += uint64(len(document))
 					if len(insert.Rows) == 1 {
@@ -508,7 +521,7 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 				if len(bound.insertDocs) > 0 {
 					for row := range bound.insertDocs {
 						maxBytes := int(min(uint64(tableProfile.MaxDocumentBytes), profile.MaxTransactionBytes-encodedFlatBytes))
-						document, defErr := constraints.ApplyDefaults(bound.insertDocs[row], maxBytes)
+						document, defErr := constraints.ApplyDefaultsWithIdentity(bound.insertDocs[row], maxBytes, prepared.statement.Insert.Overriding, executor.clusterIDGen())
 						if defErr != nil {
 							return nil, true, defErr
 						}
@@ -521,7 +534,7 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 					}
 				} else if len(bound.insertDoc) > 0 {
 					maxBytes := int(min(uint64(tableProfile.MaxDocumentBytes), profile.MaxTransactionBytes-encodedFlatBytes))
-					document, defErr := constraints.ApplyDefaults(bound.insertDoc, maxBytes)
+					document, defErr := constraints.ApplyDefaultsWithIdentity(bound.insertDoc, maxBytes, prepared.statement.Insert.Overriding, executor.clusterIDGen())
 					if defErr != nil {
 						return nil, true, defErr
 					}
@@ -834,6 +847,19 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 				encodedReplacement, replacementOK := appendReplicatedSQLScalarKey(replacementKey[:0], replacement)
 				if !replacementOK || !bytes.Equal(key, encodedReplacement) {
 					return nil, true, ErrWriteShardKeyMove
+				}
+				if fkErr := executor.validateClusterForeignKeysAutocommit(ctx, snapshot, data, statement.profile.Table, [][]byte{document}, profile); fkErr != nil {
+					return nil, true, fkErr
+				}
+			}
+			if statement.bound.kind == sqlast.KindInsert && len(document) > 0 {
+				if fkErr := executor.validateClusterForeignKeysAutocommit(ctx, snapshot, data, statement.profile.Table, [][]byte{document}, profile); fkErr != nil {
+					return nil, true, fkErr
+				}
+			}
+			if statement.bound.kind == sqlast.KindDelete {
+				if fkErr := executor.validateClusterForeignKeysOnDeleteAutocommit(ctx, snapshot, data, statement.profile.Table, []distribution.Scalar{scalar}, profile); fkErr != nil {
+					return nil, true, fkErr
 				}
 			}
 

@@ -1088,17 +1088,32 @@ var parameters = map[string]*parameter{
 	},
 	typedResultsParameter: {
 		initial: "off", check: requireBoolGUC,
-		why: "when on, plain column projections on declared tables emit native PostgreSQL column OIDs (text, int8, float8, bool) instead of json",
+		why: "when on, plain column projections on declared tables emit native PostgreSQL column OIDs (text, int8, float8, bool, date, time, timestamp, timestamptz, uuid, bytea, numeric) instead of json",
+	},
+	copyChunkRowsParameter: {
+		initial: "0", check: requireCopyChunkRows,
+		why: "when positive and outside an explicit transaction block, COPY FROM commits in streaming chunks of at most this many rows instead of one atomic transaction",
 	},
 }
 
-// readPolicyParameter, readStalenessParameter, and typedResultsParameter are
-// the dot-qualified VibeDB session parameters.
+// readPolicyParameter, readStalenessParameter, typedResultsParameter, and
+// copyChunkRowsParameter are the dot-qualified VibeDB session parameters.
 const (
 	readPolicyParameter    = "vibedb.read_policy"
 	readStalenessParameter = "vibedb.read_staleness"
 	typedResultsParameter  = "vibedb.typed_results"
+	copyChunkRowsParameter = "vibedb.copy_chunk_rows"
 )
+
+func requireCopyChunkRows(v string) error {
+	s := strings.TrimSpace(strings.Trim(v, "'\""))
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 || n > 100000 {
+		return newError(sqlstateInvalidParameterValue,
+			"vibedb.copy_chunk_rows must be an integer between 0 and 100000")
+	}
+	return nil
+}
 
 // parseReadPolicy decodes a vibedb.read_policy value case-insensitively.
 func parseReadPolicy(v string) (ReadPolicy, bool) {

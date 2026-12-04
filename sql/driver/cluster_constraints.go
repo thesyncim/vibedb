@@ -8,21 +8,35 @@ import (
 	vibesql "github.com/thesyncim/vibedb/sql"
 )
 
-// ClusterTableConstraints holds compiled DEFAULT and CHECK evaluators for a
-// replicated cluster table's CREATE TABLE declaration. It reuses the embedded
-// engine's zero-allocation compiled constraints so gateway write preparation
-// and replicated apply evaluate identical SQL semantics.
+// ClusterForeignKey describes a single-column FOREIGN KEY declared on a
+// replicated cluster table.
+type ClusterForeignKey struct {
+	Name      string
+	Column    string
+	Pointer   string
+	RefTable  string
+	RefColumn string
+	OnDelete  vibesql.ReferentialAction
+	OnUpdate  vibesql.ReferentialAction
+}
+
+// ClusterTableConstraints holds compiled DEFAULT, SERIAL/IDENTITY, GENERATED
+// ALWAYS AS (...) STORED, CHECK, and FOREIGN KEY metadata for a replicated
+// cluster table's CREATE TABLE declaration.
 type ClusterTableConstraints struct {
 	meta         *tableMeta
 	hasDefault   bool
+	hasIdentity  bool
 	hasGenerated bool
 	hasCheck     bool
+	fks          []ClusterForeignKey
+	autoPaths    map[string]struct{} // JSON pointers with DEFAULT or SERIAL/IDENTITY
 }
 
-// CompileClusterTableConstraints compiles all column DEFAULT, GENERATED ALWAYS
-// AS (...) STORED, and column/table CHECK constraints declared in
-// createTableSQL. Tables without these clauses return (nil, nil) so callers
-// incur zero overhead on the fast path.
+// CompileClusterTableConstraints compiles all column DEFAULT, SERIAL/IDENTITY,
+// GENERATED ALWAYS AS (...) STORED, column/table CHECK, and FOREIGN KEY
+// constraints declared in createTableSQL. Tables without these clauses return
+// (nil, nil) so callers incur zero overhead on the fast path.
 func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstraints, error) {
 	if strings.TrimSpace(createTableSQL) == "" {
 		return nil, nil
@@ -37,14 +51,45 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	ct := stmt.CreateTable
 	var fields []schemaFieldMeta
 	var checks []string
+	var fks []ClusterForeignKey
+	var autoPaths map[string]struct{}
 	hasGenerated := false
+	hasIdentity := false
+	markAuto := func(ptr string) {
+		if autoPaths == nil {
+			autoPaths = make(map[string]struct{}, 2)
+		}
+		autoPaths[ptr] = struct{}{}
+	}
 	for _, col := range ct.Columns {
 		if col.Path != nil {
+			ptr := string(col.Path.AppendPointer(nil))
+			colName := strings.TrimPrefix(ptr, "/")
 			var f schemaFieldMeta
-			f.Path = string(col.Path.AppendPointer(nil))
+			f.Path = ptr
 			include := false
 			if col.HasDefault && strings.TrimSpace(col.DefaultSQL) != "" {
 				f.DefaultSQL = col.DefaultSQL
+				markAuto(ptr)
+				include = true
+			}
+			if col.Serial != vibesql.SerialNone {
+				seqName := ct.Table + "_" + colName + "_seq"
+				f.IdentitySequence = seqName
+				f.DefaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
+				hasIdentity = true
+				markAuto(ptr)
+				include = true
+			} else if col.Identity != vibesql.IdentityNone {
+				seqName := ct.Table + "_" + colName + "_seq"
+				f.IdentitySequence = seqName
+				if col.Identity == vibesql.IdentityAlways {
+					f.Identity = "always"
+				} else {
+					f.Identity = "by_default"
+				}
+				hasIdentity = true
+				markAuto(ptr)
 				include = true
 			}
 			if col.HasGenerated && strings.TrimSpace(col.GeneratedSQL) != "" {
@@ -55,9 +100,28 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 			if include {
 				fields = append(fields, f)
 			}
+			if col.ForeignKey != nil {
+				fk := clusterFKFromDef(ct.Table, colName, ptr, col.ForeignKey)
+				fks = append(fks, fk)
+			} else if col.References != "" {
+				fks = append(fks, ClusterForeignKey{
+					Name:      ct.Table + "_" + colName + "_fkey",
+					Column:    colName,
+					Pointer:   ptr,
+					RefTable:  col.References,
+					RefColumn: "id",
+				})
+			}
 		}
 		if strings.TrimSpace(col.CheckSQL) != "" {
 			checks = append(checks, col.CheckSQL)
+		}
+	}
+	for _, fkDef := range ct.ForeignKeys {
+		if len(fkDef.Columns) == 1 && fkDef.Columns[0] != nil {
+			ptr := string(fkDef.Columns[0].AppendPointer(nil))
+			colName := strings.TrimPrefix(ptr, "/")
+			fks = append(fks, clusterFKFromDef(ct.Table, colName, ptr, &fkDef))
 		}
 	}
 	for _, chkSQL := range ct.CheckSQLs {
@@ -65,7 +129,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 			checks = append(checks, chkSQL)
 		}
 	}
-	if len(fields) == 0 && len(checks) == 0 {
+	if len(fields) == 0 && len(checks) == 0 && len(fks) == 0 {
 		return nil, nil
 	}
 	meta := &tableMeta{Checks: checks}
@@ -87,15 +151,62 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	return &ClusterTableConstraints{
 		meta:         meta,
 		hasDefault:   len(cc.defaults) != 0,
+		hasIdentity:  hasIdentity,
 		hasGenerated: hasGenerated,
 		hasCheck:     len(cc.checks) != 0,
+		fks:          fks,
+		autoPaths:    autoPaths,
 	}, nil
 }
 
-// HasDefaults reports whether the table declares at least one column DEFAULT or
-// GENERATED ALWAYS AS (...) STORED column that must be materialized on INSERT.
+func clusterFKFromDef(table, colName, ptr string, def *vibesql.ForeignKeyDef) ClusterForeignKey {
+	name := def.Name
+	if name == "" {
+		name = table + "_" + colName + "_fkey"
+	}
+	refCol := ""
+	if len(def.RefColumns) == 1 && def.RefColumns[0] != nil {
+		refCol = strings.TrimPrefix(string(def.RefColumns[0].AppendPointer(nil)), "/")
+	}
+	return ClusterForeignKey{
+		Name:      name,
+		Column:    colName,
+		Pointer:   ptr,
+		RefTable:  def.RefTable,
+		RefColumn: refCol,
+		OnDelete:  def.OnDelete,
+		OnUpdate:  def.OnUpdate,
+	}
+}
+
+// HasDefaults reports whether the table declares at least one column DEFAULT,
+// SERIAL/IDENTITY, or GENERATED ALWAYS AS (...) STORED column that must be
+// materialized on INSERT.
 func (c *ClusterTableConstraints) HasDefaults() bool {
-	return c != nil && (c.hasDefault || c.hasGenerated)
+	return c != nil && (c.hasDefault || c.hasIdentity || c.hasGenerated)
+}
+
+// HasIdentity reports whether the table declares a SERIAL or IDENTITY column.
+func (c *ClusterTableConstraints) HasIdentity() bool {
+	return c != nil && c.hasIdentity
+}
+
+// HasAutoValueFor reports whether the given RFC 6901 pointer (e.g. "/id") has
+// a DEFAULT, SERIAL, or IDENTITY value that can populate an omitted column.
+func (c *ClusterTableConstraints) HasAutoValueFor(pointer string) bool {
+	if c == nil || len(c.autoPaths) == 0 {
+		return false
+	}
+	_, ok := c.autoPaths[pointer]
+	return ok
+}
+
+// ForeignKeys returns all declared single-column FOREIGN KEY constraints.
+func (c *ClusterTableConstraints) ForeignKeys() []ClusterForeignKey {
+	if c == nil {
+		return nil
+	}
+	return c.fks
 }
 
 // HasGenerated reports whether the table declares at least one GENERATED ALWAYS
@@ -110,13 +221,24 @@ func (c *ClusterTableConstraints) HasChecks() bool {
 }
 
 // ApplyDefaults injects declared column DEFAULT values and computes GENERATED
-// ALWAYS AS (...) STORED columns into document on INSERT. Rejects explicit
-// values supplied for generated columns with ErrGeneratedColumnWrite.
+// ALWAYS AS (...) STORED columns into document on INSERT.
 func (c *ClusterTableConstraints) ApplyDefaults(document []byte, maxDocumentBytes int) ([]byte, error) {
-	if c == nil || (!c.hasDefault && !c.hasGenerated) {
+	return c.ApplyDefaultsWithIdentity(document, maxDocumentBytes, vibesql.InsertOverridingNone, nil)
+}
+
+// ApplyDefaultsWithIdentity injects DEFAULT, SERIAL/IDENTITY (using
+// seqProvider), and GENERATED ALWAYS AS (...) STORED values on INSERT,
+// enforcing OVERRIDING SYSTEM VALUE on GENERATED ALWAYS AS IDENTITY columns.
+func (c *ClusterTableConstraints) ApplyDefaultsWithIdentity(
+	document []byte,
+	maxDocumentBytes int,
+	overriding vibesql.InsertOverriding,
+	seqProvider query.SequenceProvider,
+) ([]byte, error) {
+	if c == nil || (!c.hasDefault && !c.hasIdentity && !c.hasGenerated) {
 		return document, nil
 	}
-	return applyColumnDefaults(document, c.meta, maxDocumentBytes)
+	return applyColumnDefaultsAndIdentity(document, c.meta, maxDocumentBytes, overriding, seqProvider)
 }
 
 // ApplyGenerated recomputes all GENERATED ALWAYS AS (...) STORED columns on
@@ -187,5 +309,24 @@ func validateClusterCheckExpression(text string, pos int, checkSQL string) error
 		return vibesql.NewFeatureNotSupportedError(text, pos, "CHECK constraint ("+trimmed+") cannot be evaluated on the cluster endpoint: "+err.Error())
 	}
 	stmt.Release()
+	return nil
+}
+
+func validateClusterForeignKeyDef(text string, fk *vibesql.ForeignKeyDef) error {
+	if fk == nil {
+		return nil
+	}
+	refuse := func(reason string) error {
+		return vibesql.NewFeatureNotSupportedError(text, fk.Pos, reason)
+	}
+	if len(fk.Columns) > 1 || len(fk.RefColumns) > 1 {
+		return refuse("composite FOREIGN KEY constraints are not supported on the cluster endpoint: only single-column foreign keys are supported")
+	}
+	if fk.OnDelete == vibesql.ReferentialSetDefault {
+		return refuse("FOREIGN KEY ... ON DELETE SET DEFAULT is not supported on the cluster endpoint")
+	}
+	if fk.OnUpdate != vibesql.ReferentialNoAction && fk.OnUpdate != vibesql.ReferentialRestrict {
+		return refuse("FOREIGN KEY ... ON UPDATE " + fk.OnUpdate.String() + " is not supported on the cluster endpoint")
+	}
 	return nil
 }
