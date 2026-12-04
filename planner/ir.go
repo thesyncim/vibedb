@@ -1,0 +1,1310 @@
+package planner
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// JoinType classifies logical and physical join semantics.
+type JoinType uint8
+
+const (
+	JoinInner JoinType = iota
+	JoinLeft
+	JoinRight
+	JoinFull
+	JoinSemi
+	JoinAnti
+	JoinMark
+	JoinCross
+)
+
+func (j JoinType) String() string {
+	switch j {
+	case JoinInner:
+		return "inner"
+	case JoinLeft:
+		return "left"
+	case JoinRight:
+		return "right"
+	case JoinFull:
+		return "full"
+	case JoinSemi:
+		return "semi"
+	case JoinAnti:
+		return "anti"
+	case JoinMark:
+		return "mark"
+	case JoinCross:
+		return "cross"
+	default:
+		return "unknown"
+	}
+}
+
+// AggFunc classifies aggregate functions for decomposability and pushdown.
+type AggFunc uint8
+
+const (
+	AggCount AggFunc = iota
+	AggSum
+	AggMin
+	AggMax
+	AggAvg
+	AggCountDistinct
+	AggCustom
+)
+
+// Decomposable reports whether the aggregate can be split into two-phase
+// partial + final aggregation across distributed partitions.
+func (a AggFunc) Decomposable() bool {
+	switch a {
+	case AggCount, AggSum, AggMin, AggMax, AggAvg:
+		return true
+	default:
+		return false
+	}
+}
+
+// PredKind identifies a logical predicate node kind.
+type PredKind uint8
+
+const (
+	PredTrue PredKind = iota
+	PredFalse
+	PredAnd
+	PredOr
+	PredNot
+	PredEq
+	PredNeq
+	PredLt
+	PredLte
+	PredGt
+	PredGte
+	PredIn
+	PredIsNull
+	PredIsNotNull
+	PredColEq
+	PredColCmp
+	PredExists
+	PredNotExists
+	PredInSubquery
+	PredNotInSubquery
+	PredCustom
+)
+
+// Pred is a structured logical predicate used by the Cascades transformation
+// suite for constant folding, equivalence-class derivation, predicate pushdown,
+// and subquery decorrelation.
+type Pred struct {
+	Kind PredKind
+	// Kids holds operands for PredAnd, PredOr, PredNot.
+	Kids []*Pred
+	// Col and RightCol name bound columns.
+	Col      ColumnID
+	RightCol ColumnID
+	// RightOp is the comparison operator for PredColCmp (PredLt/Lte/Gt/Gte/Neq).
+	RightOp PredKind
+	// ValueJSON is the canonical JSON scalar for single-value comparisons.
+	ValueJSON string
+	// ValuesJSON holds canonical JSON scalars for PredIn.
+	ValuesJSON []string
+	// Subquery is set for PredExists / PredNotExists / PredInSubquery / PredNotInSubquery.
+	Subquery *RelNode
+	// InnerCol is the subquery's output column for IN / NOT IN subqueries.
+	InnerCol ColumnID
+	// CustomCols records referenced columns for opaque PredCustom expressions.
+	CustomCols ColSet
+	// CustomStrict indicates whether PredCustom returns NULL/FALSE when any
+	// referenced column is NULL (enabling outer-to-inner join simplification).
+	CustomStrict bool
+	// Label is an optional human-readable description for PredCustom.
+	Label string
+}
+
+// Constructors for ergonomic predicate building.
+func TruePred() *Pred                        { return &Pred{Kind: PredTrue} }
+func FalsePred() *Pred                       { return &Pred{Kind: PredFalse} }
+func AndPred(kids ...*Pred) *Pred            { return &Pred{Kind: PredAnd, Kids: kids} }
+func OrPred(kids ...*Pred) *Pred             { return &Pred{Kind: PredOr, Kids: kids} }
+func NotPred(kid *Pred) *Pred                { return &Pred{Kind: PredNot, Kids: []*Pred{kid}} }
+func ColEqConst(col ColumnID, val string) *Pred {
+	if c, err := CanonicalScalarJSON(val); err == nil {
+		val = c
+	}
+	return &Pred{Kind: PredEq, Col: col, ValueJSON: val}
+}
+func ColCmpConst(kind PredKind, col ColumnID, val string) *Pred {
+	if c, err := CanonicalScalarJSON(val); err == nil {
+		val = c
+	}
+	return &Pred{Kind: kind, Col: col, ValueJSON: val}
+}
+func ColInConsts(col ColumnID, vals ...string) *Pred {
+	norm := make([]string, len(vals))
+	for i, v := range vals {
+		if c, err := CanonicalScalarJSON(v); err == nil {
+			norm[i] = c
+		} else {
+			norm[i] = v
+		}
+	}
+	return &Pred{Kind: PredIn, Col: col, ValuesJSON: norm}
+}
+func ColEqCol(left, right ColumnID) *Pred {
+	return &Pred{Kind: PredColEq, Col: left, RightCol: right}
+}
+func ColIsNull(col ColumnID) *Pred    { return &Pred{Kind: PredIsNull, Col: col} }
+func ColIsNotNull(col ColumnID) *Pred { return &Pred{Kind: PredIsNotNull, Col: col} }
+
+// Clone returns a deep copy of p.
+func (p *Pred) Clone() *Pred {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if len(p.Kids) > 0 {
+		cp.Kids = make([]*Pred, len(p.Kids))
+		for i, k := range p.Kids {
+			cp.Kids[i] = k.Clone()
+		}
+	}
+	cp.ValuesJSON = slices.Clone(p.ValuesJSON)
+	cp.CustomCols = p.CustomCols.Clone()
+	if p.Subquery != nil {
+		cp.Subquery = p.Subquery.Clone()
+	}
+	return &cp
+}
+
+// UsedCols returns all columns referenced directly by p (excluding inner-only
+// columns of nested subqueries, but including outer correlations).
+func (p *Pred) UsedCols() ColSet {
+	var out ColSet
+	if p == nil {
+		return out
+	}
+	switch p.Kind {
+	case PredTrue, PredFalse:
+	case PredAnd, PredOr, PredNot:
+		for _, k := range p.Kids {
+			out.UnionWith(k.UsedCols())
+		}
+	case PredEq, PredNeq, PredLt, PredLte, PredGt, PredGte, PredIn, PredIsNull, PredIsNotNull:
+		out.Add(p.Col)
+	case PredColEq, PredColCmp:
+		out.Add(p.Col)
+		out.Add(p.RightCol)
+	case PredInSubquery, PredNotInSubquery:
+		out.Add(p.Col)
+		if p.Subquery != nil {
+			out.UnionWith(p.Subquery.OuterRefs())
+		}
+	case PredExists, PredNotExists:
+		if p.Subquery != nil {
+			out.UnionWith(p.Subquery.OuterRefs())
+		}
+	case PredCustom:
+		out.UnionWith(p.CustomCols)
+	}
+	return out
+}
+
+// HasSubquery reports whether p contains any subquery predicate.
+func (p *Pred) HasSubquery() bool {
+	if p == nil {
+		return false
+	}
+	switch p.Kind {
+	case PredExists, PredNotExists, PredInSubquery, PredNotInSubquery:
+		return true
+	case PredAnd, PredOr, PredNot:
+		for _, k := range p.Kids {
+			if k.HasSubquery() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// RejectsNulls reports whether p definitely evaluates to FALSE or UNKNOWN
+// whenever every column in cols is NULL (used for outer-to-inner join
+// simplification: e.g. LEFT JOIN followed by WHERE right.x = 5 => INNER JOIN).
+func (p *Pred) RejectsNulls(cols ColSet) bool {
+	if p == nil || cols.Empty() {
+		return false
+	}
+	switch p.Kind {
+	case PredAnd:
+		for _, k := range p.Kids {
+			if k.RejectsNulls(cols) {
+				return true
+			}
+		}
+		return false
+	case PredOr:
+		if len(p.Kids) == 0 {
+			return false
+		}
+		for _, k := range p.Kids {
+			if !k.RejectsNulls(cols) {
+				return false
+			}
+		}
+		return true
+	case PredEq, PredNeq, PredLt, PredLte, PredGt, PredGte, PredIn, PredIsNotNull:
+		return cols.Contains(p.Col)
+	case PredColEq, PredColCmp:
+		return cols.Contains(p.Col) || cols.Contains(p.RightCol)
+	case PredInSubquery:
+		return cols.Contains(p.Col)
+	case PredCustom:
+		return p.CustomStrict && p.CustomCols.Overlaps(cols)
+	default:
+		return false
+	}
+}
+
+// RemapCols rewrites column references in p according to mapping. Returns nil
+// if any referenced column is not in mapping.
+func (p *Pred) RemapCols(mapping map[ColumnID]ColumnID) *Pred {
+	if p == nil {
+		return nil
+	}
+	switch p.Kind {
+	case PredTrue, PredFalse:
+		return p.Clone()
+	case PredAnd, PredOr, PredNot:
+		kids := make([]*Pred, len(p.Kids))
+		for i, k := range p.Kids {
+			mapped := k.RemapCols(mapping)
+			if mapped == nil {
+				return nil
+			}
+			kids[i] = mapped
+		}
+		return &Pred{Kind: p.Kind, Kids: kids}
+	case PredEq, PredNeq, PredLt, PredLte, PredGt, PredGte, PredIn, PredIsNull, PredIsNotNull:
+		dst, ok := mapping[p.Col]
+		if !ok {
+			return nil
+		}
+		cp := p.Clone()
+		cp.Col = dst
+		return cp
+	case PredColEq, PredColCmp:
+		l, okL := mapping[p.Col]
+		r, okR := mapping[p.RightCol]
+		if !okL || !okR {
+			return nil
+		}
+		cp := p.Clone()
+		cp.Col = l
+		cp.RightCol = r
+		return cp
+	case PredCustom:
+		if p.CustomCols.Empty() {
+			return p.Clone()
+		}
+		var newCols ColSet
+		okAll := true
+		p.CustomCols.ForEach(func(c ColumnID) bool {
+			dst, ok := mapping[c]
+			if !ok {
+				okAll = false
+				return false
+			}
+			newCols.Add(dst)
+			return true
+		})
+		if !okAll {
+			return nil
+		}
+		cp := p.Clone()
+		cp.CustomCols = newCols
+		return cp
+	default:
+		return nil
+	}
+}
+
+// Equal reports exact structural equality of two predicates.
+func (p *Pred) Equal(other *Pred) bool {
+	if p == nil && other == nil {
+		return true
+	}
+	if p == nil || other == nil {
+		return false
+	}
+	if p.Kind != other.Kind || p.Col != other.Col || p.RightCol != other.RightCol ||
+		p.RightOp != other.RightOp || p.ValueJSON != other.ValueJSON ||
+		p.InnerCol != other.InnerCol || p.Label != other.Label ||
+		p.CustomStrict != other.CustomStrict || !p.CustomCols.Equal(other.CustomCols) ||
+		!slices.Equal(p.ValuesJSON, other.ValuesJSON) || len(p.Kids) != len(other.Kids) {
+		return false
+	}
+	for i := range p.Kids {
+		if !p.Kids[i].Equal(other.Kids[i]) {
+			return false
+		}
+	}
+	return p.Subquery == other.Subquery
+}
+
+// SplitConjuncts decomposes nested AND predicates into a flat slice of
+// conjuncts. A nil or PredTrue predicate returns nil.
+func SplitConjuncts(p *Pred) []*Pred {
+	if p == nil || p.Kind == PredTrue {
+		return nil
+	}
+	if p.Kind != PredAnd {
+		return []*Pred{p}
+	}
+	var out []*Pred
+	for _, k := range p.Kids {
+		out = append(out, SplitConjuncts(k)...)
+	}
+	return out
+}
+
+// CombineConjuncts builds a canonical conjunction from preds, deduplicating
+// identical conjuncts and folding TRUE / FALSE constants.
+func CombineConjuncts(preds []*Pred) *Pred {
+	var unique []*Pred
+	for _, raw := range preds {
+		for _, p := range SplitConjuncts(raw) {
+			p = FoldPredicate(p)
+			if p == nil || p.Kind == PredTrue {
+				continue
+			}
+			if p.Kind == PredFalse {
+				return FalsePred()
+			}
+			dup := false
+			for _, existing := range unique {
+				if existing.Equal(p) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				unique = append(unique, p)
+			}
+		}
+	}
+	switch len(unique) {
+	case 0:
+		return TruePred()
+	case 1:
+		return unique[0]
+	default:
+		return &Pred{Kind: PredAnd, Kids: unique}
+	}
+}
+
+// FoldPredicate simplifies boolean constants, double negations, tautologies,
+// and trivial contradictions within p.
+func FoldPredicate(p *Pred) *Pred {
+	if p == nil {
+		return nil
+	}
+	switch p.Kind {
+	case PredNot:
+		if len(p.Kids) != 1 {
+			return p
+		}
+		inner := FoldPredicate(p.Kids[0])
+		if inner.Kind == PredTrue {
+			return FalsePred()
+		}
+		if inner.Kind == PredFalse {
+			return TruePred()
+		}
+		if inner.Kind == PredNot && len(inner.Kids) == 1 {
+			return inner.Kids[0]
+		}
+		return NotPred(inner)
+	case PredAnd:
+		var kept []*Pred
+		for _, kid := range p.Kids {
+			f := FoldPredicate(kid)
+			if f == nil || f.Kind == PredTrue {
+				continue
+			}
+			if f.Kind == PredFalse {
+				return FalsePred()
+			}
+			if f.Kind == PredAnd {
+				kept = append(kept, f.Kids...)
+			} else {
+				kept = append(kept, f)
+			}
+		}
+		if len(kept) == 0 {
+			return TruePred()
+		}
+		if len(kept) == 1 {
+			return kept[0]
+		}
+		return &Pred{Kind: PredAnd, Kids: kept}
+	case PredOr:
+		var kept []*Pred
+		for _, kid := range p.Kids {
+			f := FoldPredicate(kid)
+			if f == nil || f.Kind == PredFalse {
+				continue
+			}
+			if f.Kind == PredTrue {
+				return TruePred()
+			}
+			if f.Kind == PredOr {
+				kept = append(kept, f.Kids...)
+			} else {
+				kept = append(kept, f)
+			}
+		}
+		if len(kept) == 0 {
+			return FalsePred()
+		}
+		if len(kept) == 1 {
+			return kept[0]
+		}
+		return &Pred{Kind: PredOr, Kids: kept}
+	case PredIn:
+		if len(p.ValuesJSON) == 0 {
+			return FalsePred()
+		}
+		if len(p.ValuesJSON) == 1 {
+			return ColEqConst(p.Col, p.ValuesJSON[0])
+		}
+		return p
+	default:
+		return p
+	}
+}
+
+// ProjectItem describes one output column produced by OpLogicalProject.
+type ProjectItem struct {
+	OutputCol     ColumnID
+	InputCol      ColumnID
+	IsPassThrough bool
+	ExprCols      ColSet
+	IsConstant    bool
+	ConstantJSON  string
+}
+
+// AggItem describes one aggregate function in OpLogicalAggregate.
+type AggItem struct {
+	OutputCol ColumnID
+	Func      AggFunc
+	InputCol  ColumnID
+	HasInput  bool
+	Distinct  bool
+}
+
+// RelIndex describes an index available on a base table scan.
+type RelIndex struct {
+	Name       string
+	Columns    []ColumnID
+	Unique     bool
+	Ordering   []OrderingColumn
+	IsCovering bool
+}
+
+// RelNode is a structured relational algebra node that carries logical
+// operator payloads, derives full Cascades LogicalProperties, supports
+// algebraic transformations, and lowers cleanly into a Cascades Memo.
+type RelNode struct {
+	Op       Operator
+	Children []*RelNode
+
+	// Scan metadata.
+	Table         string
+	Alias         string
+	Columns       []ColumnID
+	ColNames      map[ColumnID]string
+	UniqueKeys    [][]ColumnID
+	NotNullCols   ColSet
+	Distribution  Distribution
+	Ordering      []OrderingColumn
+	Indexes       []RelIndex
+	TableStats    TableStatistic
+	HasTableStats bool
+	EstRows       float64
+	RowBytes      float64
+	PushedFilters []*Pred
+	PushedLimit   int64
+	HasPushedLim  bool
+
+	// Filter / Join / Apply metadata.
+	Predicate       *Pred
+	JoinType        JoinType
+	MarkCol         ColumnID
+	CorrelatedPreds []*Pred
+	IsLateral       bool
+
+	// Project metadata.
+	Projections []ProjectItem
+
+	// Aggregate / Distinct metadata.
+	GroupKeys     []ColumnID
+	Aggs          []AggItem
+	IsPartial     bool
+	IsFinal       bool
+	IsSinglePhase bool
+
+	// Sort / Limit / TopN metadata.
+	OrderBy  []OrderingColumn
+	Limit    int64
+	Offset   int64
+	HasLimit bool
+
+	// Union metadata: BranchColMaps[branchIdx][outColIdx] is the column ID in
+	// branchIdx that maps to Columns[outColIdx].
+	BranchColMaps [][]ColumnID
+
+	// Derived logical properties populated by DeriveProperties.
+	Props LogicalProperties
+}
+
+// Clone creates a deep structural copy of n.
+func (n *RelNode) Clone() *RelNode {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	if len(n.Children) > 0 {
+		cp.Children = make([]*RelNode, len(n.Children))
+		for i, c := range n.Children {
+			cp.Children[i] = c.Clone()
+		}
+	}
+	cp.Columns = slices.Clone(n.Columns)
+	if len(n.ColNames) > 0 {
+		cp.ColNames = make(map[ColumnID]string, len(n.ColNames))
+		for k, v := range n.ColNames {
+			cp.ColNames[k] = v
+		}
+	}
+	if len(n.UniqueKeys) > 0 {
+		cp.UniqueKeys = make([][]ColumnID, len(n.UniqueKeys))
+		for i, k := range n.UniqueKeys {
+			cp.UniqueKeys[i] = slices.Clone(k)
+		}
+	}
+	cp.NotNullCols = n.NotNullCols.Clone()
+	cp.Distribution.Keys = slices.Clone(n.Distribution.Keys)
+	cp.Ordering = slices.Clone(n.Ordering)
+	cp.Indexes = slices.Clone(n.Indexes)
+	if len(n.PushedFilters) > 0 {
+		cp.PushedFilters = make([]*Pred, len(n.PushedFilters))
+		for i, f := range n.PushedFilters {
+			cp.PushedFilters[i] = f.Clone()
+		}
+	}
+	cp.Predicate = n.Predicate.Clone()
+	if len(n.CorrelatedPreds) > 0 {
+		cp.CorrelatedPreds = make([]*Pred, len(n.CorrelatedPreds))
+		for i, f := range n.CorrelatedPreds {
+			cp.CorrelatedPreds[i] = f.Clone()
+		}
+	}
+	if len(n.Projections) > 0 {
+		cp.Projections = make([]ProjectItem, len(n.Projections))
+		for i, p := range n.Projections {
+			p.ExprCols = p.ExprCols.Clone()
+			cp.Projections[i] = p
+		}
+	}
+	cp.GroupKeys = slices.Clone(n.GroupKeys)
+	cp.Aggs = slices.Clone(n.Aggs)
+	cp.OrderBy = slices.Clone(n.OrderBy)
+	if len(n.BranchColMaps) > 0 {
+		cp.BranchColMaps = make([][]ColumnID, len(n.BranchColMaps))
+		for i, m := range n.BranchColMaps {
+			cp.BranchColMaps[i] = slices.Clone(m)
+		}
+	}
+	cp.Props = cloneLogicalProperties(n.Props)
+	return &cp
+}
+
+// OuterRefs computes all columns referenced inside n that are not provided by
+// n's own inputs (i.e. correlated outer references).
+func (n *RelNode) OuterRefs() ColSet {
+	if n == nil {
+		return ColSet{}
+	}
+	n.DeriveProperties()
+	return n.Props.OuterRefs
+}
+
+// DeriveProperties computes bottom-up LogicalProperties (OutputCols,
+// NotNullCols, OuterRefs, UniqueKeys, FDs, EquivClasses, Rows, RowBytes) for n
+// and its entire subtree.
+func (n *RelNode) DeriveProperties() LogicalProperties {
+	if n == nil {
+		return LogicalProperties{}
+	}
+	for _, c := range n.Children {
+		c.DeriveProperties()
+	}
+	var p LogicalProperties
+	switch n.Op {
+	case OpLogicalEmpty:
+		p.Columns = slices.Clone(n.Columns)
+		p.OutputCols = NewColSet(n.Columns...)
+		p.Rows = ExactEstimate(0)
+		p.RowBytes = ExactEstimate(max(1, n.RowBytes))
+		p.Equiv = NewEquivClasses()
+
+	case OpLogicalScan, OpTableScan, OpIndexScan, OpRemoteQuery, OpLogicalRemoteQuery:
+		p.Columns = slices.Clone(n.Columns)
+		p.OutputCols = NewColSet(n.Columns...)
+		p.NotNullCols = n.NotNullCols.Clone()
+		p.UniqueKeys = cloneUniqueKeys(n.UniqueKeys)
+		rows := n.EstRows
+		if rows <= 0 && n.HasTableStats {
+			rows = n.TableStats.Rows().Normalize(1000).Value
+		}
+		if rows <= 0 {
+			rows = 1000
+		}
+		width := n.RowBytes
+		if width <= 0 && n.HasTableStats {
+			width = n.TableStats.RowBytes().Normalize(128).Value
+		}
+		if width <= 0 {
+			width = max(16, float64(len(n.Columns))*16)
+		}
+		p.Equiv = NewEquivClasses()
+		sel := 1.0
+		if len(n.PushedFilters) > 0 {
+			sel = estimatePredListSelectivity(n, n.PushedFilters, p.Equiv, &p.NotNullCols)
+			if p.Equiv.Contradictory() {
+				rows = 0
+			} else {
+				rows = max(1, rows*sel)
+			}
+		}
+		if n.HasPushedLim && float64(n.PushedLimit) < rows {
+			rows = float64(n.PushedLimit)
+		}
+		p.Rows = ExactEstimate(rows)
+		p.RowBytes = ExactEstimate(width)
+		p.FDs = p.EffectiveFDs()
+
+	case OpLogicalFilter:
+		if len(n.Children) == 0 {
+			break
+		}
+		cp := n.Children[0].Props
+		p = cloneLogicalProperties(cp)
+		if p.Equiv == nil {
+			p.Equiv = NewEquivClasses()
+		}
+		conjuncts := SplitConjuncts(n.Predicate)
+		sel := estimatePredListSelectivity(n.Children[0], conjuncts, p.Equiv, &p.NotNullCols)
+		if p.Equiv.Contradictory() || (n.Predicate != nil && n.Predicate.Kind == PredFalse) {
+			p.Rows = ExactEstimate(0)
+		} else {
+			p.Rows = ExactEstimate(max(1, cp.Rows.Value*sel))
+		}
+		// Compute outer references: columns used in predicate that are not in child output.
+		used := n.Predicate.UsedCols()
+		p.OuterRefs = cp.OuterRefs.Union(used.Difference(cp.EffectiveOutputCols()))
+		p.FDs = p.EffectiveFDs()
+
+	case OpLogicalProject:
+		if len(n.Children) == 0 {
+			break
+		}
+		cp := n.Children[0].Props
+		p.Rows = cp.Rows
+		p.Columns = make([]ColumnID, len(n.Projections))
+		var outCols ColSet
+		var notNull ColSet
+		var usedFromChild ColSet
+		inToOut := make(map[ColumnID]ColumnID, len(n.Projections))
+		var fds FDSet
+		equiv := NewEquivClasses()
+		for i, item := range n.Projections {
+			p.Columns[i] = item.OutputCol
+			outCols.Add(item.OutputCol)
+			if item.IsConstant {
+				fds.AddConstant(item.OutputCol)
+				equiv.AddConstant(item.OutputCol, item.ConstantJSON)
+				if item.ConstantJSON != "null" {
+					notNull.Add(item.OutputCol)
+				}
+			} else if item.IsPassThrough {
+				usedFromChild.Add(item.InputCol)
+				inToOut[item.InputCol] = item.OutputCol
+				if cp.NotNullCols.Contains(item.InputCol) {
+					notNull.Add(item.OutputCol)
+				}
+			} else {
+				usedFromChild.UnionWith(item.ExprCols)
+			}
+		}
+		// Propagate unique keys whose columns are all preserved via pass-through.
+		for _, key := range cp.UniqueKeys {
+			remapped := make([]ColumnID, 0, len(key))
+			ok := true
+			for _, k := range key {
+				if outC, exists := inToOut[k]; exists {
+					remapped = append(remapped, outC)
+				} else {
+					ok = false
+					break
+				}
+			}
+			if ok && len(remapped) > 0 {
+				p.UniqueKeys = append(p.UniqueKeys, remapped)
+			}
+		}
+		if cp.Equiv != nil {
+			projected := cp.Equiv.Project(usedFromChild)
+			for _, cls := range projected.Classes() {
+				var first ColumnID
+				hasFirst := false
+				cls.Members.ForEach(func(inC ColumnID) bool {
+					if outC, ok := inToOut[inC]; ok {
+						if !hasFirst {
+							first = outC
+							hasFirst = true
+							if cls.HasConstant {
+								equiv.AddConstant(outC, cls.ConstantJSON)
+							}
+						} else {
+							equiv.AddEquality(first, outC)
+						}
+					}
+					return true
+				})
+			}
+		}
+		childColCount := max(1, cp.EffectiveOutputCols().Len())
+		widthRatio := float64(max(1, len(n.Projections))) / float64(childColCount)
+		if widthRatio > 1 {
+			widthRatio = 1
+		}
+		p.RowBytes = ExactEstimate(max(8, cp.RowBytes.Value*widthRatio))
+		p.OutputCols = outCols
+		p.NotNullCols = notNull
+		p.OuterRefs = cp.OuterRefs.Union(usedFromChild.Difference(cp.EffectiveOutputCols()))
+		p.Equiv = equiv
+		p.FDs = fds
+		p.FDs = p.EffectiveFDs()
+
+	case OpLogicalJoin, OpLogicalSemiJoin, OpLogicalAntiJoin, OpLogicalMarkJoin, OpLogicalApply:
+		if len(n.Children) < 2 {
+			break
+		}
+		lp, rp := n.Children[0].Props, n.Children[1].Props
+		lCols := lp.EffectiveOutputCols()
+		rCols := rp.EffectiveOutputCols()
+		jt := n.JoinType
+		if n.Op == OpLogicalSemiJoin {
+			jt = JoinSemi
+		} else if n.Op == OpLogicalAntiJoin {
+			jt = JoinAnti
+		} else if n.Op == OpLogicalMarkJoin {
+			jt = JoinMark
+		}
+		p.Equiv = NewEquivClasses()
+		switch jt {
+		case JoinSemi, JoinAnti:
+			p.Columns = slices.Clone(lp.Columns)
+			p.OutputCols = lCols.Clone()
+			p.NotNullCols = lp.NotNullCols.Clone()
+			p.UniqueKeys = cloneUniqueKeys(lp.UniqueKeys)
+			p.RowBytes = lp.RowBytes
+			p.Equiv.Merge(lp.Equiv)
+			if jt == JoinSemi {
+				p.Rows = ExactEstimate(min(lp.Rows.Value, max(1, lp.Rows.Value*0.5)))
+			} else {
+				p.Rows = ExactEstimate(max(1, lp.Rows.Value*0.5))
+			}
+		case JoinMark:
+			p.Columns = append(slices.Clone(lp.Columns), n.MarkCol)
+			p.OutputCols = lCols.Union(NewColSet(n.MarkCol))
+			p.NotNullCols = lp.NotNullCols.Clone()
+			p.UniqueKeys = cloneUniqueKeys(lp.UniqueKeys)
+			p.RowBytes = ExactEstimate(lp.RowBytes.Value + 8)
+			p.Equiv.Merge(lp.Equiv)
+			p.Rows = lp.Rows
+		default:
+			p.Columns = append(slices.Clone(lp.Columns), rp.Columns...)
+			p.OutputCols = lCols.Union(rCols)
+			p.RowBytes = ExactEstimate(lp.RowBytes.Value + rp.RowBytes.Value)
+			switch jt {
+			case JoinInner, JoinCross:
+				p.NotNullCols = lp.NotNullCols.Union(rp.NotNullCols)
+				p.Equiv.Merge(lp.Equiv)
+				p.Equiv.Merge(rp.Equiv)
+				extractEquivalencesFromPred(n.Predicate, p.Equiv, &p.NotNullCols)
+			case JoinLeft:
+				p.NotNullCols = lp.NotNullCols.Clone()
+				p.Equiv.Merge(lp.Equiv)
+			case JoinRight:
+				p.NotNullCols = rp.NotNullCols.Clone()
+				p.Equiv.Merge(rp.Equiv)
+			case JoinFull:
+				// Neither side is guaranteed non-null or equivalent.
+			}
+			// Unique key propagation through joins:
+			// If right join key is unique on right, left's unique keys remain unique!
+			leftJoinCols, rightJoinCols := extractJoinKeyCols(n.Predicate, lCols, rCols)
+			rightKeyUnique := rp.HasUniqueKey(rightJoinCols)
+			leftKeyUnique := lp.HasUniqueKey(leftJoinCols)
+			if rightKeyUnique && (jt == JoinInner || jt == JoinLeft) {
+				p.UniqueKeys = append(p.UniqueKeys, cloneUniqueKeys(lp.UniqueKeys)...)
+			}
+			if leftKeyUnique && (jt == JoinInner || jt == JoinRight) {
+				p.UniqueKeys = append(p.UniqueKeys, cloneUniqueKeys(rp.UniqueKeys)...)
+			}
+			if len(p.UniqueKeys) == 0 && len(lp.UniqueKeys) > 0 && len(rp.UniqueKeys) > 0 && jt == JoinInner {
+				// Composite key (leftKey ∪ rightKey) is always a unique key of inner join.
+				combined := append(slices.Clone(lp.UniqueKeys[0]), rp.UniqueKeys[0]...)
+				p.UniqueKeys = append(p.UniqueKeys, combined)
+			}
+			// Cardinality estimation respecting PK-FK unique keys.
+			estRows := lp.Rows.Value * rp.Rows.Value
+			if jt == JoinInner || jt == JoinLeft || jt == JoinRight || jt == JoinFull {
+				switch {
+				case rightKeyUnique && !leftJoinCols.Empty():
+					estRows = lp.Rows.Value
+				case leftKeyUnique && !rightJoinCols.Empty():
+					estRows = rp.Rows.Value
+				case !leftJoinCols.Empty() && !rightJoinCols.Empty():
+					estRows = max(1, (lp.Rows.Value*rp.Rows.Value)/max(1, max(lp.Rows.Value, rp.Rows.Value)))
+				}
+				if jt == JoinLeft {
+					estRows = max(lp.Rows.Value, estRows)
+				} else if jt == JoinRight {
+					estRows = max(rp.Rows.Value, estRows)
+				} else if jt == JoinFull {
+					estRows = max(lp.Rows.Value+rp.Rows.Value-min(lp.Rows.Value, rp.Rows.Value), estRows)
+				}
+			}
+			if p.Equiv.Contradictory() && jt == JoinInner {
+				estRows = 0
+			}
+			p.Rows = ExactEstimate(estRows)
+		}
+		used := n.Predicate.UsedCols()
+		for _, cpPred := range n.CorrelatedPreds {
+			used.UnionWith(cpPred.UsedCols())
+		}
+		avail := lCols.Union(rCols)
+		p.OuterRefs = lp.OuterRefs.Union(rp.OuterRefs).Union(used.Difference(avail))
+		if n.Op == OpLogicalApply {
+			// Apply binds left columns for the right child's outer references.
+			p.OuterRefs = p.OuterRefs.Difference(lCols)
+		}
+		p.FDs = p.EffectiveFDs()
+
+	case OpLogicalAggregate:
+		if len(n.Children) == 0 {
+			break
+		}
+		cp := n.Children[0].Props
+		p.Columns = make([]ColumnID, 0, len(n.GroupKeys)+len(n.Aggs))
+		for _, gk := range n.GroupKeys {
+			p.Columns = append(p.Columns, gk)
+			p.OutputCols.Add(gk)
+			if cp.NotNullCols.Contains(gk) {
+				p.NotNullCols.Add(gk)
+			}
+		}
+		for _, agg := range n.Aggs {
+			p.Columns = append(p.Columns, agg.OutputCol)
+			p.OutputCols.Add(agg.OutputCol)
+			if agg.Func == AggCount || agg.Func == AggCountDistinct {
+				p.NotNullCols.Add(agg.OutputCol)
+			}
+		}
+		if len(n.GroupKeys) == 0 {
+			p.Rows = ExactEstimate(1)
+		} else {
+			p.UniqueKeys = [][]ColumnID{slices.Clone(n.GroupKeys)}
+			estGroups := cp.Rows.Value
+			if !cp.HasUniqueKey(NewColSet(n.GroupKeys...)) {
+				estGroups = max(1, cp.Rows.Value*0.2)
+			}
+			p.Rows = ExactEstimate(estGroups)
+		}
+		p.RowBytes = ExactEstimate(max(16, float64(len(p.Columns))*16))
+		if cp.Equiv != nil {
+			p.Equiv = cp.Equiv.Project(NewColSet(n.GroupKeys...))
+		}
+		p.OuterRefs = cp.OuterRefs.Clone()
+		p.FDs = p.EffectiveFDs()
+
+	case OpLogicalDistinct:
+		if len(n.Children) == 0 {
+			break
+		}
+		cp := n.Children[0].Props
+		p = cloneLogicalProperties(cp)
+		cols := n.Columns
+		if len(cols) == 0 {
+			cols = cp.Columns
+		}
+		p.Columns = slices.Clone(cols)
+		p.OutputCols = NewColSet(cols...)
+		if !cp.HasUniqueKey(p.OutputCols) {
+			p.UniqueKeys = append(p.UniqueKeys, slices.Clone(cols))
+			p.Rows = ExactEstimate(max(1, cp.Rows.Value*0.5))
+		}
+		p.FDs = p.EffectiveFDs()
+
+	case OpLogicalSort, OpGather, OpMergeGather, OpRepartition, OpBroadcast, OpExchange:
+		if len(n.Children) > 0 {
+			p = cloneLogicalProperties(n.Children[0].Props)
+		}
+
+	case OpLogicalLimit, OpLogicalTopN, OpLimit, OpTopK:
+		if len(n.Children) > 0 {
+			p = cloneLogicalProperties(n.Children[0].Props)
+			if n.HasLimit || n.Op == OpLogicalTopN || n.Op == OpTopK {
+				if float64(n.Limit) < p.Rows.Value {
+					p.Rows = ExactEstimate(float64(n.Limit))
+				}
+			}
+		}
+
+	case OpLogicalUnion, OpLogicalUnionAll, OpUnionAll:
+		if len(n.Children) == 0 {
+			break
+		}
+		p.Columns = slices.Clone(n.Columns)
+		if len(p.Columns) == 0 {
+			p.Columns = slices.Clone(n.Children[0].Props.Columns)
+		}
+		p.OutputCols = NewColSet(p.Columns...)
+		totalRows := 0.0
+		maxBytes := 0.0
+		for i, c := range n.Children {
+			totalRows += c.Props.Rows.Value
+			if c.Props.RowBytes.Value > maxBytes {
+				maxBytes = c.Props.RowBytes.Value
+			}
+			p.OuterRefs.UnionWith(c.Props.OuterRefs)
+			if i == 0 {
+				p.NotNullCols = c.Props.NotNullCols.Intersect(p.OutputCols)
+			} else {
+				p.NotNullCols = p.NotNullCols.Intersect(c.Props.NotNullCols)
+			}
+		}
+		if n.Op == OpLogicalUnion {
+			totalRows = max(1, totalRows*0.8)
+			p.UniqueKeys = [][]ColumnID{slices.Clone(p.Columns)}
+		}
+		p.Rows = ExactEstimate(totalRows)
+		p.RowBytes = ExactEstimate(max(16, maxBytes))
+		p.FDs = p.EffectiveFDs()
+	}
+	n.Props = p
+	return p
+}
+
+func cloneUniqueKeys(keys [][]ColumnID) [][]ColumnID {
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([][]ColumnID, len(keys))
+	for i, k := range keys {
+		out[i] = slices.Clone(k)
+	}
+	return out
+}
+
+func extractEquivalencesFromPred(p *Pred, eq *EquivClasses, notNull *ColSet) {
+	if p == nil {
+		return
+	}
+	for _, c := range SplitConjuncts(p) {
+		switch c.Kind {
+		case PredEq:
+			if c.ValueJSON != "null" {
+				eq.AddConstant(c.Col, c.ValueJSON)
+				notNull.Add(c.Col)
+			}
+		case PredColEq:
+			eq.AddEquality(c.Col, c.RightCol)
+			notNull.Add(c.Col)
+			notNull.Add(c.RightCol)
+		case PredIsNotNull:
+			notNull.Add(c.Col)
+		case PredNeq, PredLt, PredLte, PredGt, PredGte, PredIn:
+			notNull.Add(c.Col)
+		case PredColCmp:
+			notNull.Add(c.Col)
+			notNull.Add(c.RightCol)
+		}
+	}
+}
+
+func extractJoinKeyCols(p *Pred, lCols, rCols ColSet) (ColSet, ColSet) {
+	var leftKeys, rightKeys ColSet
+	for _, c := range SplitConjuncts(p) {
+		if c.Kind != PredColEq {
+			continue
+		}
+		if lCols.Contains(c.Col) && rCols.Contains(c.RightCol) {
+			leftKeys.Add(c.Col)
+			rightKeys.Add(c.RightCol)
+		} else if rCols.Contains(c.Col) && lCols.Contains(c.RightCol) {
+			rightKeys.Add(c.Col)
+			leftKeys.Add(c.RightCol)
+		}
+	}
+	return leftKeys, rightKeys
+}
+
+func estimatePredListSelectivity(child *RelNode, conjuncts []*Pred, eq *EquivClasses, notNull *ColSet) float64 {
+	if len(conjuncts) == 0 {
+		return 1.0
+	}
+	sels := make([]float64, 0, len(conjuncts))
+	for _, c := range conjuncts {
+		extractEquivalencesFromPred(c, eq, notNull)
+		switch c.Kind {
+		case PredTrue:
+			continue
+		case PredFalse:
+			return 0
+		case PredEq:
+			s := 0.1
+			if child != nil && child.HasTableStats {
+				if name, ok := child.ColNames[c.Col]; ok {
+					if cs, exists := child.TableStats.Column(name); exists {
+						s = cs.EqualitySelectivity(c.ValueJSON)
+					}
+				}
+			}
+			sels = append(sels, clampSelectivity(s, 1e-6, 1.0))
+		case PredIn:
+			s := min(0.9, 0.1*float64(len(c.ValuesJSON)))
+			if child != nil && child.HasTableStats {
+				if name, ok := child.ColNames[c.Col]; ok {
+					if cs, exists := child.TableStats.Column(name); exists {
+						sum := 0.0
+						for _, v := range c.ValuesJSON {
+							sum += cs.EqualitySelectivity(v)
+						}
+						s = min(1.0, sum)
+					}
+				}
+			}
+			sels = append(sels, clampSelectivity(s, 1e-6, 1.0))
+		case PredLt, PredLte:
+			s := 0.33
+			if child != nil && child.HasTableStats {
+				if name, ok := child.ColNames[c.Col]; ok {
+					if cs, exists := child.TableStats.Column(name); exists {
+						s = cs.LessThanSelectivityEstimate(c.ValueJSON, c.Kind == PredLte).Value
+					}
+				}
+			}
+			sels = append(sels, clampSelectivity(s, 1e-4, 1.0))
+		case PredGt, PredGte:
+			s := 0.33
+			if child != nil && child.HasTableStats {
+				if name, ok := child.ColNames[c.Col]; ok {
+					if cs, exists := child.TableStats.Column(name); exists {
+						lt := cs.LessThanSelectivityEstimate(c.ValueJSON, c.Kind == PredGt).Value
+						s = max(0, 1-cs.NullFraction()-lt)
+					}
+				}
+			}
+			sels = append(sels, clampSelectivity(s, 1e-4, 1.0))
+		case PredNeq:
+			sels = append(sels, 0.9)
+		case PredIsNull:
+			s := 0.05
+			if child != nil && child.HasTableStats {
+				if name, ok := child.ColNames[c.Col]; ok {
+					if cs, exists := child.TableStats.Column(name); exists {
+						s = cs.NullFraction()
+					}
+				}
+			}
+			sels = append(sels, clampSelectivity(s, 1e-4, 1.0))
+		case PredIsNotNull:
+			s := 0.95
+			if child != nil && child.HasTableStats {
+				if name, ok := child.ColNames[c.Col]; ok {
+					if cs, exists := child.TableStats.Column(name); exists {
+						s = 1 - cs.NullFraction()
+					}
+				}
+			}
+			sels = append(sels, clampSelectivity(s, 1e-4, 1.0))
+		default:
+			sels = append(sels, 0.5)
+		}
+	}
+	return CombineSelectivitiesBackoff(sels)
+}
+
+// CombineSelectivitiesBackoff combines independent/partially-correlated
+// predicate selectivities using exponential backoff (s_1 * s_2^(1/2) * s_3^(1/4)...)
+// sorted from most selective to least selective to prevent cardinality collapse.
+func CombineSelectivitiesBackoff(selectivities []float64) float64 {
+	if len(selectivities) == 0 {
+		return 1.0
+	}
+	sorted := slices.Clone(selectivities)
+	slices.Sort(sorted)
+	combined := 1.0
+	exp := 1.0
+	for _, s := range sorted {
+		if s <= 0 {
+			return 0
+		}
+		if s >= 1 {
+			continue
+		}
+		combined *= powApprox(s, exp)
+		exp *= 0.5
+	}
+	return combined
+}
+
+func powApprox(base, exp float64) float64 {
+	if exp == 1.0 {
+		return base
+	}
+	// Fast exact powers for 0.5, 0.25, 0.125 using sqrt.
+	res := base
+	for e := exp; e < 1.0; e *= 2.0 {
+		res = sqrt64(res)
+	}
+	return res
+}
+
+func sqrt64(x float64) float64 {
+	if x <= 0 {
+		return 0
+	}
+	// Newton's method (avoids math import churn and stays fast/exact).
+	z := x
+	if z < 1 {
+		z = 1
+	}
+	for range 12 {
+		z = 0.5 * (z + x/z)
+	}
+	return z
+}
+
+// FormatTree renders a concise multi-line representation of n for EXPLAIN and tests.
+func (n *RelNode) FormatTree() string {
+	var b strings.Builder
+	n.formatTree(&b, 0)
+	return b.String()
+}
+
+func (n *RelNode) formatTree(b *strings.Builder, depth int) {
+	if n == nil {
+		return
+	}
+	b.WriteString(strings.Repeat("  ", depth))
+	b.WriteString(n.Op.String())
+	switch n.Op {
+	case OpLogicalScan:
+		fmt.Fprintf(b, " %s cols=%v filters=%d", n.Table, n.Columns, len(n.PushedFilters))
+		if n.HasPushedLim {
+			fmt.Fprintf(b, " limit=%d", n.PushedLimit)
+		}
+	case OpLogicalJoin, OpLogicalSemiJoin, OpLogicalAntiJoin, OpLogicalMarkJoin, OpLogicalApply:
+		fmt.Fprintf(b, " (%s)", n.JoinType)
+	case OpLogicalAggregate:
+		fmt.Fprintf(b, " keys=%v aggs=%d", n.GroupKeys, len(n.Aggs))
+		if n.IsSinglePhase {
+			b.WriteString(" [single-phase]")
+		} else if n.IsPartial {
+			b.WriteString(" [partial]")
+		} else if n.IsFinal {
+			b.WriteString(" [final]")
+		}
+	case OpLogicalTopN:
+		fmt.Fprintf(b, " limit=%d offset=%d order=%d", n.Limit, n.Offset, len(n.OrderBy))
+	case OpLogicalLimit:
+		fmt.Fprintf(b, " limit=%d offset=%d", n.Limit, n.Offset)
+	}
+	for _, c := range n.Children {
+		b.WriteByte('\n')
+		c.formatTree(b, depth+1)
+	}
+}
+
+// RelMemoCatalog owns immutable operator payloads keyed by PrivateID when
+// lowering a RelNode tree into a Cascades Memo.
+type RelMemoCatalog struct {
+	nodes map[PrivateID]*RelNode
+	next  PrivateID
+}
+
+// NewRelMemoCatalog creates an empty catalog for memo lowering.
+func NewRelMemoCatalog() *RelMemoCatalog {
+	return &RelMemoCatalog{
+		nodes: make(map[PrivateID]*RelNode),
+		next:  1,
+	}
+}
+
+// Register stores a copy of node metadata and returns its PrivateID.
+func (c *RelMemoCatalog) Register(node *RelNode) PrivateID {
+	id := c.next
+	c.next++
+	cp := *node
+	cp.Children = nil
+	c.nodes[id] = &cp
+	return id
+}
+
+// Get returns the metadata associated with id.
+func (c *RelMemoCatalog) Get(id PrivateID) (*RelNode, bool) {
+	if c == nil {
+		return nil, false
+	}
+	n, ok := c.nodes[id]
+	return n, ok
+}
+
+// LowerToMemo converts a RelNode tree into hash-consed equivalence groups in memo.
+func LowerToMemo(root *RelNode, memo *Memo, catalog *RelMemoCatalog) (GroupID, error) {
+	if root == nil || memo == nil {
+		return NoGroup, ErrInvalidMemo
+	}
+	root.DeriveProperties()
+	return lowerNodeToMemo(root, memo, catalog)
+}
+
+func lowerNodeToMemo(node *RelNode, memo *Memo, catalog *RelMemoCatalog) (GroupID, error) {
+	childGroups := make([]GroupID, len(node.Children))
+	for i, c := range node.Children {
+		gid, err := lowerNodeToMemo(c, memo, catalog)
+		if err != nil {
+			return NoGroup, err
+		}
+		childGroups[i] = gid
+	}
+	var priv PrivateID
+	if catalog != nil {
+		priv = catalog.Register(node)
+	}
+	expr := Expression{
+		Op:       node.Op,
+		Children: childGroups,
+		Private:  priv,
+	}
+	gid, _, err := memo.Intern(expr, node.Props)
+	return gid, err
+}

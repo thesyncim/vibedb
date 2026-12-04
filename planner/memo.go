@@ -89,9 +89,36 @@ type memoGroup struct {
 }
 
 type memoExpression struct {
-	group GroupID
-	expr  Expression
-	next  ExprID
+	group        GroupID
+	expr         Expression
+	next         ExprID
+	appliedRules uint64
+	appliedExtra []uint64
+}
+
+func (e *memoExpression) isRuleApplied(ruleIdx int) bool {
+	if ruleIdx < 64 {
+		return e.appliedRules&(uint64(1)<<uint(ruleIdx)) != 0
+	}
+	w := ruleIdx/64 - 1
+	if w >= len(e.appliedExtra) {
+		return false
+	}
+	return e.appliedExtra[w]&(uint64(1)<<uint(ruleIdx&63)) != 0
+}
+
+func (e *memoExpression) markRuleApplied(ruleIdx int) {
+	if ruleIdx < 64 {
+		e.appliedRules |= uint64(1) << uint(ruleIdx)
+		return
+	}
+	w := ruleIdx/64 - 1
+	if w >= len(e.appliedExtra) {
+		grown := make([]uint64, w+1)
+		copy(grown, e.appliedExtra)
+		e.appliedExtra = grown
+	}
+	e.appliedExtra[w] |= uint64(1) << uint(ruleIdx&63)
 }
 
 type expressionIndexEntry struct {
@@ -321,6 +348,8 @@ func (m *Memo) rollbackExploration(groups, expressions int, payload uint64, rule
 		id := ExprID(i)
 		record := &m.expressions[i]
 		record.next = NoExpr
+		record.appliedRules = 0
+		record.appliedExtra = nil
 		owner := &m.groups[record.group]
 		if owner.firstExpression == NoExpr {
 			owner.firstExpression = id
@@ -357,6 +386,36 @@ func groupPayloadBytes(logical LogicalProperties) (uint64, bool) {
 	}
 	for _, key := range logical.UniqueKeys {
 		if total, ok = addMemoRun(total, len(key), unsafe.Sizeof(ColumnID(0))); !ok {
+			return 0, false
+		}
+	}
+	if len(logical.OutputCols.extra) > 0 {
+		if total, ok = addMemoRun(total, len(logical.OutputCols.extra), unsafe.Sizeof(uint64(0))); !ok {
+			return 0, false
+		}
+	}
+	if len(logical.NotNullCols.extra) > 0 {
+		if total, ok = addMemoRun(total, len(logical.NotNullCols.extra), unsafe.Sizeof(uint64(0))); !ok {
+			return 0, false
+		}
+	}
+	if len(logical.OuterRefs.extra) > 0 {
+		if total, ok = addMemoRun(total, len(logical.OuterRefs.extra), unsafe.Sizeof(uint64(0))); !ok {
+			return 0, false
+		}
+	}
+	if len(logical.FDs.Deps) > 0 {
+		if total, ok = addMemoRun(total, len(logical.FDs.Deps), unsafe.Sizeof(FunctionalDep{})); !ok {
+			return 0, false
+		}
+	}
+	if logical.Equiv != nil && len(logical.Equiv.classes) > 0 {
+		if total, ok = addMemoRun(total, len(logical.Equiv.classes), unsafe.Sizeof(EquivClass{})); !ok {
+			return 0, false
+		}
+	}
+	if logical.Stats != nil && len(logical.Stats.Columns) > 0 {
+		if total, ok = addMemoRun(total, len(logical.Stats.Columns), unsafe.Sizeof(ColumnGroupStat{})); !ok {
 			return 0, false
 		}
 	}
@@ -456,6 +515,14 @@ func internExpressionHash(salt uint64, expr Expression, logical LogicalPropertie
 			hash = indexHashAdd(hash, salt, uint64(column))
 		}
 	}
+	if !logical.OutputCols.Empty() || !logical.NotNullCols.Empty() || !logical.OuterRefs.Empty() ||
+		!logical.FDs.Empty() || !logical.Equiv.Empty() {
+		hash = logical.OutputCols.hash(hash, salt)
+		hash = logical.NotNullCols.hash(hash, salt)
+		hash = logical.OuterRefs.hash(hash, salt)
+		hash = logical.FDs.hash(hash, salt)
+		hash = logical.Equiv.hash(hash, salt)
+	}
 	return indexHashFinish(hash)
 }
 
@@ -509,6 +576,11 @@ func logicalEqual(a, b LogicalProperties) bool {
 		if !slices.Equal(a.UniqueKeys[i], b.UniqueKeys[i]) {
 			return false
 		}
+	}
+	if !a.OutputCols.Equal(b.OutputCols) || !a.NotNullCols.Equal(b.NotNullCols) ||
+		!a.OuterRefs.Equal(b.OuterRefs) || !a.FDs.Equal(b.FDs) ||
+		!a.Equiv.Equal(b.Equiv) || !a.Stats.Equal(b.Stats) {
+		return false
 	}
 	return true
 }

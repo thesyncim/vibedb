@@ -442,6 +442,7 @@ type Collection struct {
 	// canonical cuts with equal-weight cuts.
 	primaryLeafSplits               atomic.Uint64
 	primaryBalancedTopologyCuts     atomic.Uint64
+	tailOverflowScanCursor          int
 	primaryEmptyReclaims            atomic.Uint64
 	primaryLeafMerges               atomic.Uint64
 	primaryUnderfilledKeys          [primaryLeafMergeBudgetPerFold][]byte

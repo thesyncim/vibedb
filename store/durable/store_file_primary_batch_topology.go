@@ -724,11 +724,7 @@ func (c *Collection) balancePrimaryBatchTopologyCuts(
 	current, prospective []storeio.CommonPrimaryLeafRecord,
 	canonical, unionKeys [][]byte, maintainSlots bool,
 ) (cuts [][]byte, ok bool) {
-	// The 256-slot unified planner packs each span into the extent with the
-	// best bytes per row rather than the largest prefix that fits, so a
-	// half-full range of a capped slot leaf plans as several canonical spans
-	// and could never pass the verification below. Keep its canonical cuts.
-	if maintainSlots || len(canonical) == 0 || len(current) == 0 ||
+	if len(canonical) == 0 || len(current) == 0 ||
 		len(unionKeys) < 2 {
 		return nil, false
 	}
@@ -811,11 +807,7 @@ func (c *Collection) balancePrimaryBatchTopologyCuts(
 				end = primaryBatchTopologyLowerBound(rows, first, cuts[rangeIndex])
 			}
 			if end > first {
-				starts, err := c.primaryBatchTopologyStarts(
-					c.topologyStarts[:0], rows[first:end], maintainSlots,
-				)
-				c.topologyStarts = starts
-				if err != nil || len(starts) != 1 {
+				if !c.fitsSinglePrimaryLeaf(rows[first:end], maintainSlots) {
 					return nil, false
 				}
 			}
@@ -823,6 +815,37 @@ func (c *Collection) balancePrimaryBatchTopologyCuts(
 		}
 	}
 	return cuts, true
+}
+
+func (c *Collection) fitsSinglePrimaryLeaf(
+	rows []storeio.CommonPrimaryLeafRecord, maintainSlots bool,
+) bool {
+	if len(rows) == 0 {
+		return true
+	}
+	if !maintainSlots {
+		starts, err := c.primaryBatchTopologyStarts(
+			c.topologyStarts[:0], rows, false,
+		)
+		c.topologyStarts = starts
+		return err == nil && len(starts) == 1
+	}
+	if len(rows) > storeio.CommonPrimaryLeafWideSlots {
+		return false
+	}
+	if err := storeio.PlaceCommonPrimaryLeafRecords(
+		storeio.CommonPrimaryLeafWide, c.storeID, rows,
+	); err != nil {
+		return false
+	}
+	_, err := storeio.EncodeBestCompactPrimaryStripe(
+		c.primaryLeafScratch,
+		storeio.CommonPrimaryLeafHeader{
+			StoreID: c.storeID, Generation: 1, Bucket: 1,
+		},
+		c.storeID, rows, c.primaryUnifiedBuilder,
+	)
+	return err == nil
 }
 
 func primaryBatchTopologyLowerBound(

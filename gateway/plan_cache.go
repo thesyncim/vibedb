@@ -1,39 +1,61 @@
 package gateway
 
 import (
-	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/distribution"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 )
 
-// executorPlanCacheMax bounds the shared physical-plan cache. Entries retain
-// one cloned SQL key plus pointers to immutable plans, so the table stays
-// small while covering an application's whole query set.
-const executorPlanCacheMax = 128
+// executorPlanCacheMax bounds the shared physical-plan cache. The cache is
+// organized as a 4-way set-associative lock-free Clock-LRU table (256 buckets
+// x 4 ways = 1024 entries), eliminating full map copies on miss/update while
+// keeping reads completely lock-free and zero-allocation.
+const (
+	executorPlanCacheBuckets = 256
+	executorPlanCacheWays    = 4
+	executorPlanCacheMax     = executorPlanCacheBuckets * executorPlanCacheWays
+)
 
-// executorPlanSnapshot is an immutable map snapshot published via
-// Executor.planSnap for lock-free, zero-allocation concurrent reads across all
-// CPU cores without RWMutex cache-line bouncing.
+// executorPlanSlot is one immutable slot entry published into
+// executorPlanSnapshot. Readers load the slot pointer atomically without
+// locks or allocations; the used bit drives Clock-LRU eviction without
+// cache-line bouncing on repeated warm hits.
+type executorPlanSlot struct {
+	hash  uint64
+	key   string
+	entry executorPlanEntry
+	used  atomic.Uint32
+}
+
+// executorPlanSnapshot is a fixed-size, lock-free 4-way set-associative
+// Clock-LRU table published once into Executor.planSnap. Updates mutate only a
+// single atomic slot pointer under Executor.planMu, eliminating O(N) maps.Copy
+// allocations on cache miss or replacement.
 type executorPlanSnapshot struct {
-	entries map[string]executorPlanEntry
+	buckets [executorPlanCacheBuckets][executorPlanCacheWays]atomic.Pointer[executorPlanSlot]
+	hands   [executorPlanCacheBuckets]uint8 // mutated only under Executor.planMu
 }
 
 // executorPlanEntry is one cached physical planning outcome. The prepared
 // statement itself stays in the snapshot's own plan cache; only the
 // distribution-dependent physical selection is shared here. The target
-// identities and effective optimizer memory cap certify that the cost context
-// used to admit the plan is unchanged. Plans are immutable, so entries are
-// safe for concurrent reads once published.
+// identities, effective optimizer memory caps, and aggregate/stat digest
+// certify that the cost context used to admit the plan is unchanged. Plans are
+// immutable, so entries are safe for concurrent reads once published.
 type executorPlanEntry struct {
-	generation        uint64
-	routeKind         distribution.RouteKind
-	targets           []distribution.Target
-	maxAggregateBytes uint64
-	physical          *queryplanner.Plan
-	planning          queryplanner.OptimizerStatistics
+	generation              uint64
+	routeKind               distribution.RouteKind
+	targets                 []distribution.Target
+	maxAggregateBytes       uint64
+	maxWorkerAggregateBytes uint64
+	groupLocal              bool
+	hasAggregates           bool
+	statDigest              uint64
+	physical                *queryplanner.Plan
+	planning                queryplanner.OptimizerStatistics
 }
 
 func (e executorPlanEntry) matchesPublished(generation uint64, cache *preparedQueryExecution) bool {
@@ -44,9 +66,99 @@ func (e executorPlanEntry) matchesPublished(generation uint64, cache *preparedQu
 		slices.Equal(e.targets, cache.targets)
 }
 
+func planCacheHashString(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h
+}
+
+func boundPlanStatDigest(bound *BoundPlan) uint64 {
+	if bound == nil {
+		return 0
+	}
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	mix := func(h, v uint64) uint64 {
+		return (h ^ v) * prime64
+	}
+	h := uint64(offset64)
+	h = mix(h, uint64(len(bound.aggregates)))
+	for _, a := range bound.aggregates {
+		h = mix(h, uint64(a))
+	}
+	h = mix(h, uint64(len(bound.groupKeys)))
+	for _, k := range bound.groupKeys {
+		h = mix(h, uint64(k))
+	}
+	if bound.groupLocal {
+		h = mix(h, 1)
+	}
+	if bound.hasLimit {
+		h = mix(h, 2)
+		h = mix(h, uint64(bound.limit))
+		h = mix(h, uint64(bound.offset))
+	}
+	for _, ord := range bound.order {
+		h = mix(h, uint64(ord.Column))
+		if ord.Desc {
+			h = mix(h, 1)
+		}
+		h = mix(h, uint64(ord.Nulls))
+	}
+	// Incorporate stat constraint domains so aggregate/group memory admission
+	// never conflates selective vs unconstrained predicate bindings.
+	domains := bound.statConstraints
+	if len(domains) == 0 {
+		domains = bound.constraints
+	}
+	h = mix(h, uint64(len(domains)))
+	for _, d := range domains {
+		h = mix(h, uint64(d.Kind))
+		h = mix(h, uint64(len(d.Values)))
+		for _, v := range d.Values {
+			h = mix(h, uint64(v.Kind()))
+			if s, ok := v.StringValue(); ok {
+				h = mix(h, planCacheHashString(s))
+			} else if n, ok := v.NumberSpelling(); ok {
+				h = mix(h, planCacheHashString(n))
+			}
+		}
+	}
+	return h
+}
+
+func (s *executorPlanSnapshot) lookup(sqlText string, hash uint64) (*executorPlanSlot, bool) {
+	if s == nil {
+		return nil, false
+	}
+	bucket := &s.buckets[hash&(executorPlanCacheBuckets-1)]
+	for i := range executorPlanCacheWays {
+		slot := bucket[i].Load()
+		if slot != nil && slot.hash == hash && slot.key == sqlText {
+			if slot.used.Load() == 0 {
+				slot.used.Store(1)
+			}
+			return slot, true
+		}
+	}
+	return nil, false
+}
+
 // cachedPhysical returns the physical plan cached for sqlText at generation,
-// or false. Reads are completely lock-free via the immutable COW snapshot; the
-// caller copies the entry into its per-call working state.
+// or false. Reads are completely lock-free via the 4-way set-associative
+// atomic table with zero heap allocations.
 func (e *Executor) cachedPhysical(sqlText string, generation uint64) (executorPlanEntry, bool) {
 	if e == nil || len(sqlText) > maxCachedSQLBytes {
 		return executorPlanEntry{}, false
@@ -55,17 +167,18 @@ func (e *Executor) cachedPhysical(sqlText string, generation uint64) (executorPl
 	if snap == nil {
 		return executorPlanEntry{}, false
 	}
-	entry, ok := snap.entries[sqlText]
-	if !ok || entry.generation != generation || entry.physical == nil {
+	hash := planCacheHashString(sqlText)
+	slot, ok := snap.lookup(sqlText, hash)
+	if !ok || slot.entry.generation != generation || slot.entry.physical == nil {
 		return executorPlanEntry{}, false
 	}
-	return entry, true
+	return slot.entry, true
 }
 
-// publishPhysical records a working copy's physical plan for reuse. Only the
-// shapes routeContextCached itself deems cacheable (no aggregates or grouping
-// keys) are published, and overlong SQL bypasses the cache instead of pinning
-// unbounded request bytes.
+// publishPhysical records a working copy's physical plan for reuse, supporting
+// both ordinary SELECT and aggregate/GROUP BY physical plans when cache.physical
+// is populated. Overlong SQL bypasses the cache instead of pinning unbounded
+// request bytes. Updates touch only a single atomic slot (no maps.Copy).
 func (e *Executor) publishPhysical(
 	sqlText string,
 	generation uint64,
@@ -73,73 +186,247 @@ func (e *Executor) publishPhysical(
 	cache *preparedQueryExecution,
 ) {
 	if e == nil || cache == nil || cache.physical == nil || bound == nil ||
-		len(bound.aggregates) != 0 || len(bound.groupKeys) != 0 ||
 		len(sqlText) > maxCachedSQLBytes {
 		return
 	}
-	// Lock-free fast path: on a warm hit the immutable snapshot already carries
-	// this exact plan, so avoid acquiring planMu or allocating anything.
+	hash := planCacheHashString(sqlText)
+	hasAggs := len(bound.aggregates) != 0 || len(bound.groupKeys) != 0
+	var statDigest uint64
+	if hasAggs {
+		statDigest = boundPlanStatDigest(bound)
+	}
+
+	// Lock-free fast path: on a warm hit the atomic slot already carries this
+	// exact plan, so avoid acquiring planMu or allocating anything.
 	if snap := e.planSnap.Load(); snap != nil {
-		if existing, exists := snap.entries[sqlText]; exists && existing.matchesPublished(generation, cache) {
+		if slot, exists := snap.lookup(sqlText, hash); exists &&
+			slot.entry.matchesPublished(generation, cache) &&
+			slot.entry.hasAggregates == hasAggs &&
+			slot.entry.groupLocal == bound.groupLocal &&
+			(!hasAggs || slot.entry.statDigest == statDigest) {
 			return
 		}
 	}
 
 	// Cold publication or replacement: serialize mutations under planMu and
-	// publish a fresh immutable snapshot for lock-free readers.
+	// update a single slot in the lock-free Clock-LRU table (O(1), no maps.Copy).
 	e.planMu.Lock()
 	defer e.planMu.Unlock()
 	if e.planCache == nil {
-		e.planCache = make(map[string]executorPlanEntry, executorPlanCacheMax)
+		e.planCache = make(map[string]executorPlanEntry, 64)
 	}
-	if existing, exists := e.planCache[sqlText]; exists {
-		if existing.matchesPublished(generation, cache) {
-			return
-		}
-		// A replacement is a cold publication. Re-own the request SQL before
-		// replacing the old map key; ingress SQL may alias a reused message
-		// buffer, and a map assignment must never make that alias observable.
-		key := strings.Clone(sqlText)
-		delete(e.planCache, sqlText)
-		for i := range e.planOrder {
-			if e.planOrder[i] == sqlText {
-				e.planOrder[i] = key
-				break
-			}
-		}
-		e.planCache[key] = executorPlanEntry{
-			generation:        generation,
-			routeKind:         cache.routeKind,
-			targets:           slices.Clone(cache.targets),
-			maxAggregateBytes: cache.maxAggregateBytes,
-			physical:          cache.physical,
-			planning:          cache.planning,
-		}
-		e.storePlanSnapshotLocked()
+	snap := e.planSnap.Load()
+	if snap == nil {
+		snap = &executorPlanSnapshot{}
+		e.planSnap.Store(snap)
+	}
+
+	// Re-check under lock to avoid duplicate allocations on concurrent cold misses.
+	if existing, exists := e.planCache[sqlText]; exists &&
+		existing.matchesPublished(generation, cache) &&
+		existing.hasAggregates == hasAggs &&
+		existing.groupLocal == bound.groupLocal &&
+		(!hasAggs || existing.statDigest == statDigest) {
 		return
 	}
-	// New entries own both the SQL key and target slice. Ingress SQL may alias
-	// a much larger caller buffer, and the entry outlives the request.
+
+	// Own both the SQL key and target slice: ingress SQL may alias a reused
+	// message buffer that must never outlive the request.
 	key := strings.Clone(sqlText)
 	entry := executorPlanEntry{
 		generation:        generation,
 		routeKind:         cache.routeKind,
 		targets:           slices.Clone(cache.targets),
 		maxAggregateBytes: cache.maxAggregateBytes,
+		groupLocal:        bound.groupLocal,
+		hasAggregates:     hasAggs,
+		statDigest:        statDigest,
 		physical:          cache.physical,
 		planning:          cache.planning,
 	}
-	for len(e.planOrder) >= executorPlanCacheMax {
-		delete(e.planCache, e.planOrder[0])
-		e.planOrder = append(e.planOrder[:0], e.planOrder[1:]...)
+	newSlot := &executorPlanSlot{
+		hash:  hash,
+		key:   key,
+		entry: entry,
 	}
-	e.planOrder = append(e.planOrder, key)
+	newSlot.used.Store(1)
+
+	bucketIdx := hash & (executorPlanCacheBuckets - 1)
+	bucket := &snap.buckets[bucketIdx]
+
+	// 1. Replace existing slot for the same key or claim an empty slot.
+	targetWay := -1
+	for i := range executorPlanCacheWays {
+		cur := bucket[i].Load()
+		if cur == nil {
+			if targetWay < 0 {
+				targetWay = i
+			}
+			continue
+		}
+		if cur.hash == hash && cur.key == sqlText {
+			targetWay = i
+			delete(e.planCache, cur.key)
+			break
+		}
+	}
+
+	// 2. Bucket is full: run 2-pass Clock-LRU sweep to evict a cold slot.
+	if targetWay < 0 {
+		hand := int(snap.hands[bucketIdx])
+		for step := 0; step < executorPlanCacheWays*2; step++ {
+			way := (hand + step) & (executorPlanCacheWays - 1)
+			cur := bucket[way].Load()
+			if cur == nil {
+				targetWay = way
+				break
+			}
+			if cur.used.Swap(0) == 0 {
+				targetWay = way
+				delete(e.planCache, cur.key)
+				break
+			}
+		}
+		if targetWay < 0 {
+			targetWay = hand
+			if cur := bucket[targetWay].Load(); cur != nil {
+				delete(e.planCache, cur.key)
+			}
+		}
+		snap.hands[bucketIdx] = uint8((targetWay + 1) & (executorPlanCacheWays - 1))
+	}
+
 	e.planCache[key] = entry
-	e.storePlanSnapshotLocked()
+	bucket[targetWay].Store(newSlot)
 }
 
-func (e *Executor) storePlanSnapshotLocked() {
-	cloned := make(map[string]executorPlanEntry, len(e.planCache))
-	maps.Copy(cloned, e.planCache)
-	e.planSnap.Store(&executorPlanSnapshot{entries: cloned})
+// distributedPlanCacheKey uniquely identifies a distributed physical plan
+// optimization context, including aggregate/GROUP BY shapes, target shards,
+// memory budgets, and stat constraints.
+type distributedPlanCacheKey struct {
+	generation              uint64
+	table                   string
+	tablesDigest            uint64
+	routeKind               distribution.RouteKind
+	targetsDigest           uint64
+	targetCount             int
+	maxAggregateBytes       uint64
+	maxWorkerAggregateBytes uint64
+	statDigest              uint64
+	logicalAccess           queryplanner.Operator
+	physicalAccess          queryplanner.Operator
+	indexLookup             bool
+	candidateRows           int
+}
+
+type distributedPlanCacheSlot struct {
+	key      distributedPlanCacheKey
+	physical *queryplanner.Plan
+	planning queryplanner.OptimizerStatistics
+	used     atomic.Uint32
+}
+
+// distributedPlanCache is a lock-free 4-way Clock-LRU cache used by
+// optimizeDistributedAccessPlan to cache physical plans for aggregate and
+// GROUP BY queries (as well as general distributed access plans) without
+// risking cross-profile or cross-partition admission leaks.
+type distributedPlanCache struct {
+	buckets [executorPlanCacheBuckets][executorPlanCacheWays]atomic.Pointer[distributedPlanCacheSlot]
+}
+
+var sharedAggregatePlanCache distributedPlanCache
+
+func (k distributedPlanCacheKey) hash() uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	mix := func(h, v uint64) uint64 { return (h ^ v) * prime64 }
+	h := uint64(offset64)
+	h = mix(h, k.generation)
+	h = mix(h, planCacheHashString(k.table))
+	h = mix(h, k.tablesDigest)
+	h = mix(h, uint64(k.routeKind))
+	h = mix(h, k.targetsDigest)
+	h = mix(h, uint64(k.targetCount))
+	h = mix(h, k.maxAggregateBytes)
+	h = mix(h, k.maxWorkerAggregateBytes)
+	h = mix(h, k.statDigest)
+	h = mix(h, uint64(k.logicalAccess))
+	h = mix(h, uint64(k.physicalAccess))
+	if k.indexLookup {
+		h = mix(h, 1)
+	}
+	h = mix(h, uint64(k.candidateRows))
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h
+}
+
+func (c *distributedPlanCache) get(key distributedPlanCacheKey) (*queryplanner.Plan, queryplanner.OptimizerStatistics, bool) {
+	bucket := &c.buckets[key.hash()&(executorPlanCacheBuckets-1)]
+	for i := range executorPlanCacheWays {
+		slot := bucket[i].Load()
+		if slot != nil && slot.key == key && slot.physical != nil {
+			if slot.used.Load() == 0 {
+				slot.used.Store(1)
+			}
+			return slot.physical, slot.planning, true
+		}
+	}
+	return nil, queryplanner.OptimizerStatistics{}, false
+}
+
+func (c *distributedPlanCache) put(key distributedPlanCacheKey, physical *queryplanner.Plan, planning queryplanner.OptimizerStatistics) {
+	if physical == nil {
+		return
+	}
+	key.table = strings.Clone(key.table)
+	bucket := &c.buckets[key.hash()&(executorPlanCacheBuckets-1)]
+	ns := &distributedPlanCacheSlot{key: key, physical: physical, planning: planning}
+	ns.used.Store(1)
+	for i := range executorPlanCacheWays {
+		cur := bucket[i].Load()
+		if cur == nil || cur.key == key {
+			bucket[i].Store(ns)
+			return
+		}
+	}
+	// Clock sweep over 4 ways.
+	for step := 0; step < executorPlanCacheWays*2; step++ {
+		way := step & (executorPlanCacheWays - 1)
+		cur := bucket[way].Load()
+		if cur == nil || cur.used.Swap(0) == 0 {
+			bucket[way].Store(ns)
+			return
+		}
+	}
+	bucket[0].Store(ns)
+}
+
+func targetsDigest(targets []distribution.Target) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := range targets {
+		h = (h ^ planCacheHashString(string(targets[i].Shard))) * prime64
+		h = (h ^ uint64(targets[i].AllocationGeneration)) * prime64
+		h = (h ^ uint64(targets[i].OwnershipEpoch)) * prime64
+	}
+	return h
+}
+
+func tablesDigest(tables []string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, t := range tables {
+		h = (h ^ planCacheHashString(t)) * prime64
+	}
+	return h
 }

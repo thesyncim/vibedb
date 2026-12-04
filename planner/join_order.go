@@ -183,7 +183,8 @@ const (
 
 // EstimateRelationCardinality estimates the surviving row count of rel after
 // applying its local Filters, using ANALYZE HLL NDV / null fraction / min-max
-// bounds when available and falling back gracefully to standard selectivities.
+// bounds when available, merging paired same-column range bounds, and applying
+// exponential backoff across distinct columns to prevent cardinality collapse.
 func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 	base := defaultUnknownRelationRows
 	if rel.HasStats {
@@ -195,10 +196,74 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 	if len(rel.Filters) == 0 {
 		return base
 	}
-	sel := 1.0
-	for i := range rel.Filters {
-		sel *= estimateFilterSelectivity(rel, rel.Filters[i], base)
+	if len(rel.Filters) == 1 {
+		est := base * estimateFilterSelectivity(rel, rel.Filters[0], base)
+		if est < 1.0 {
+			est = 1.0
+		}
+		if est > base {
+			est = base
+		}
+		return est
 	}
+	// Merge paired lower+upper range bounds on the same column into a single
+	// BETWEEN interval, then combine distinct-column selectivities via
+	// exponential backoff (s1 * s2^(1/2) * s3^(1/4)...).
+	used := make([]bool, len(rel.Filters))
+	sels := make([]float64, 0, len(rel.Filters))
+	for i := range rel.Filters {
+		if used[i] {
+			continue
+		}
+		f := rel.Filters[i]
+		if f.Op == JoinFilterGt || f.Op == JoinFilterGte {
+			// Look for matching upper bound on the same column.
+			for j := i + 1; j < len(rel.Filters); j++ {
+				if used[j] || rel.Filters[j].Column != f.Column {
+					continue
+				}
+				if rel.Filters[j].Op == JoinFilterLt || rel.Filters[j].Op == JoinFilterLte {
+					used[j] = true
+					merged := JoinFilterHint{
+						Column:    f.Column,
+						Op:        JoinFilterBetween,
+						LowerJSON: f.LowerJSON,
+						UpperJSON: rel.Filters[j].UpperJSON,
+					}
+					sels = append(sels, estimateFilterSelectivity(rel, merged, base))
+					used[i] = true
+					break
+				}
+			}
+			if used[i] {
+				continue
+			}
+		} else if f.Op == JoinFilterLt || f.Op == JoinFilterLte {
+			for j := i + 1; j < len(rel.Filters); j++ {
+				if used[j] || rel.Filters[j].Column != f.Column {
+					continue
+				}
+				if rel.Filters[j].Op == JoinFilterGt || rel.Filters[j].Op == JoinFilterGte {
+					used[j] = true
+					merged := JoinFilterHint{
+						Column:    f.Column,
+						Op:        JoinFilterBetween,
+						LowerJSON: rel.Filters[j].LowerJSON,
+						UpperJSON: f.UpperJSON,
+					}
+					sels = append(sels, estimateFilterSelectivity(rel, merged, base))
+					used[i] = true
+					break
+				}
+			}
+			if used[i] {
+				continue
+			}
+		}
+		used[i] = true
+		sels = append(sels, estimateFilterSelectivity(rel, f, base))
+	}
+	sel := CombineSelectivitiesBackoff(sels)
 	est := base * sel
 	if est < 1.0 {
 		est = 1.0

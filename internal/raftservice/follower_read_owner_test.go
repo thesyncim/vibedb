@@ -65,6 +65,44 @@ func TestClosedTimestampFollowerReadAdmitsAgainstThePublishedClosure(t *testing.
 	}
 }
 
+func TestClosedTimestampFollowerReadRefusesFutureSkewedClosure(t *testing.T) {
+	fixture := newReadAuthorityOwnerFixture(t)
+	defer fixture.close()
+	baseWall := int64(1_700_000_000_000_000_000)
+	fixture.owner.wallNowFn = func() int64 { return baseWall }
+
+	read := func(cut hlc.Timestamp) (ownerReply, error) {
+		reply := newOwnerReplySlot()
+		err := fixture.owner.handle(ownerRequest{
+			kind: requestReadFollower, group: fixture.group, reply: reply,
+			read: readRequest{fence: fixture.fence, checkClosedTimestamp: true, readCut: cut},
+		})
+		return reply.recv(), err
+	}
+
+	// Closure within DefaultMaxOffset (+500ms) is admitted.
+	within := hlc.Timestamp{WallTime: baseWall + int64(hlc.DefaultMaxOffset)}
+	fixture.host.mu.Lock()
+	fixture.host.status.CommitClock = within.Next()
+	fixture.host.status.ClosedTimestamp = within
+	fixture.host.mu.Unlock()
+	if r, err := read(within); err != nil || r.err != nil {
+		t.Fatalf("closure at +MaxOffset = %+v (%v), want admitted", r, err)
+	} else {
+		r.read.generation.release()
+	}
+
+	// Closure pushed past +DefaultMaxOffset by a fast leader must be refused.
+	skewed := hlc.Timestamp{WallTime: baseWall + int64(hlc.DefaultMaxOffset) + int64(time.Millisecond)}
+	fixture.host.mu.Lock()
+	fixture.host.status.CommitClock = skewed.Next()
+	fixture.host.status.ClosedTimestamp = skewed
+	fixture.host.mu.Unlock()
+	if r, _ := read(within); !errors.Is(r.err, ErrReadCutNotClosed) {
+		t.Fatalf("future-skewed closure = %+v, want ErrReadCutNotClosed", r)
+	}
+}
+
 // parkAppliedFloorRead admits one applied-floor follower read directly on the
 // serialized owner, exactly as ReadFollowerDataInto would publish it.
 func parkAppliedFloorRead(owner *Owner, fence ServingFence, floor uint64, delivery *readDelivery) error {

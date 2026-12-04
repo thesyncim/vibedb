@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"unsafe"
@@ -48,6 +49,13 @@ type Model interface {
 // ComposeCost must include local and every child cost exactly once.
 type CostComposer interface {
 	ComposeCost(*Memo, GroupID, ExprID, Expression, Cost, []*Plan) (Cost, error)
+}
+
+// PropertySatisfier is an optional Model extension that enables functional-
+// dependency and equivalence-class aware satisfaction checks during top-down
+// Cascades search.
+type PropertySatisfier interface {
+	Satisfies(*Memo, GroupID, PhysicalProperties, PhysicalProperties) bool
 }
 
 // Plan is one immutable winning physical tree.
@@ -126,6 +134,7 @@ type Optimizer struct {
 	stats         OptimizerStatistics
 	depth         uint32
 	composer      CostComposer
+	satisfier     PropertySatisfier
 	// exploredMemo makes rule exploration a one-time transition while allowing
 	// this optimizer to search the sealed memo for multiple root requirements.
 	exploredMemo  *Memo
@@ -146,6 +155,7 @@ type OptimizerStatistics struct {
 	PlanNodes            uint32
 	SearchPayloadBytes   uint64
 	MemoryRejected       uint32
+	PrunedBranches       uint32
 	PeakSearchDepth      uint32
 }
 
@@ -163,9 +173,10 @@ type bestKey struct {
 }
 
 type bestEntry struct {
-	required PhysicalProperties
-	plan     *Plan
-	next     uint32
+	required    PhysicalProperties
+	plan        *Plan
+	prunedBound float64
+	next        uint32
 }
 
 type activeEntry struct {
@@ -224,8 +235,9 @@ func (o *Optimizer) Optimize(ctx context.Context, root GroupID, required Physica
 	clear(o.activeEntries)
 	o.activeEntries = o.activeEntries[:0]
 	o.composer, _ = o.Model.(CostComposer)
+	o.satisfier, _ = o.Model.(PropertySatisfier)
 	o.depth = 0
-	plan, err := o.optimizeGroup(root, required)
+	plan, err := o.optimizeGroup(root, required, math.Inf(1))
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +247,16 @@ func (o *Optimizer) Optimize(ctx context.Context, root GroupID, required Physica
 	return plan, nil
 }
 
-func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties) (*Plan, error) {
+var errBranchPruned = errors.New("planner: branch pruned by cost upper bound")
+
+func (o *Optimizer) satisfiesProperties(group GroupID, provided, required PhysicalProperties) bool {
+	if o.satisfier != nil {
+		return o.satisfier.Satisfies(o.Memo, group, provided, required)
+	}
+	return provided.Satisfies(required)
+}
+
+func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties, upperBound float64) (*Plan, error) {
 	if o.depth >= o.Memo.limits.MaxSearchDepth {
 		return nil, fmt.Errorf("%w: search depth reached %d", ErrSearchBudget, o.Memo.limits.MaxSearchDepth)
 	}
@@ -249,11 +270,23 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties) (*
 	for index, exists := o.cache[key]; exists; {
 		entry := o.cacheEntries[index]
 		if entry.required.Equal(required) {
-			o.stats.PropertyCacheHits++
-			if entry.plan == nil {
+			if entry.plan != nil {
+				o.stats.PropertyCacheHits++
+				return entry.plan, nil
+			}
+			// Permanent failure (searched at +Inf) or previously pruned at a
+			// higher-or-equal upper bound.
+			if math.IsInf(entry.prunedBound, 1) {
+				o.stats.PropertyCacheHits++
 				return nil, noPlanFor(group, required)
 			}
-			return entry.plan, nil
+			if upperBound <= entry.prunedBound {
+				o.stats.PropertyCacheHits++
+				o.stats.PrunedBranches++
+				return nil, errBranchPruned
+			}
+			// Need to re-explore with a looser upper bound.
+			break
 		}
 		if entry.next == noPropertyEntry {
 			break
@@ -302,6 +335,11 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties) (*
 	}()
 
 	var best *Plan
+	localBound := upperBound
+	anyPruned := false
+	// Additive monotonic cost composition (Cost.Plus with non-negative weights)
+	// guarantees that sum of child scores is a sound lower bound on total score.
+	canPrune := o.composer == nil
 	for id := o.Memo.groups[group].firstExpression; id != NoExpr; id = o.Memo.expressions[id].next {
 		record := o.Memo.expression(id)
 		if !o.Model.IsPhysical(record.expr) {
@@ -339,9 +377,29 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties) (*
 			}
 			children := make([]*Plan, len(record.expr.Children))
 			eligible := true
+			accumCost := Cost{}
 			for i, childGroup := range record.expr.Children {
-				child, childErr := o.optimizeGroup(childGroup, childRequired[i])
+				childBound := math.Inf(1)
+				if canPrune && !math.IsInf(localBound, 1) {
+					// Keep a small epsilon above exact localBound so exact ties
+					// still reach deterministic fingerprint/structure tie-breaking.
+					accumNonMem := o.nonMemoryScore(accumCost)
+					rem := localBound - accumNonMem
+					if rem < 0 {
+						eligible = false
+						anyPruned = true
+						o.stats.PrunedBranches++
+						break
+					}
+					childBound = rem + math.Max(1e-9, math.Abs(localBound)*1e-12)
+				}
+				child, childErr := o.optimizeGroup(childGroup, childRequired[i], childBound)
 				if childErr != nil {
+					if errors.Is(childErr, errBranchPruned) {
+						eligible = false
+						anyPruned = true
+						break
+					}
 					if errors.Is(childErr, ErrNoPlan) {
 						eligible = false
 						break
@@ -349,6 +407,15 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties) (*
 					return nil, childErr
 				}
 				children[i] = child
+				accumCost = accumCost.Plus(child.Cost)
+				if canPrune && !math.IsInf(localBound, 1) {
+					if o.Objective.Score(accumCost) > localBound+math.Max(1e-9, math.Abs(localBound)*1e-12) {
+						eligible = false
+						anyPruned = true
+						o.stats.PrunedBranches++
+						break
+					}
+				}
 			}
 			if !eligible {
 				continue
@@ -357,27 +424,67 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties) (*
 			if err != nil {
 				return nil, err
 			}
+			if candidate != nil && canPrune && !math.IsInf(localBound, 1) {
+				if o.Objective.Score(candidate.Cost) > localBound+math.Max(1e-9, math.Abs(localBound)*1e-12) {
+					anyPruned = true
+					o.stats.PrunedBranches++
+					continue
+				}
+			}
 			if betterPlan(candidate, best, o.Objective) {
 				best = candidate
+				if canPrune {
+					score := o.Objective.Score(best.Cost)
+					if score < localBound {
+						localBound = score
+					}
+				}
 			}
 		}
 	}
 	if best == nil {
-		o.addCacheEntry(key, required, nil)
+		if anyPruned && !math.IsInf(upperBound, 1) {
+			o.upsertCacheEntry(key, required, nil, upperBound)
+			return nil, errBranchPruned
+		}
+		o.upsertCacheEntry(key, required, nil, math.Inf(1))
 		return nil, noPlanFor(group, required)
 	}
-	o.addCacheEntry(key, required, best)
+	o.upsertCacheEntry(key, required, best, math.Inf(1))
 	return best, nil
 }
 
-func (o *Optimizer) addCacheEntry(key bestKey, required PhysicalProperties, plan *Plan) {
+func (o *Optimizer) nonMemoryScore(cost Cost) float64 {
+	return cost.Startup*o.Objective.StartupWeight +
+		cost.CPU*o.Objective.CPUWeight +
+		cost.IO*o.Objective.IOWeight +
+		cost.Network*o.Objective.NetworkWeight
+}
+
+func (o *Optimizer) upsertCacheEntry(key bestKey, required PhysicalProperties, plan *Plan, prunedBound float64) {
+	for index, exists := o.cache[key]; exists; {
+		entry := &o.cacheEntries[index]
+		if entry.required.Equal(required) {
+			if plan != nil {
+				entry.plan = plan
+				entry.prunedBound = math.Inf(1)
+			} else if prunedBound > entry.prunedBound {
+				entry.prunedBound = prunedBound
+			}
+			return
+		}
+		if entry.next == noPropertyEntry {
+			break
+		}
+		index = entry.next
+	}
 	next := noPropertyEntry
 	if head, exists := o.cache[key]; exists {
 		next = head
 	}
 	index := uint32(len(o.cacheEntries))
 	o.cacheEntries = append(o.cacheEntries, bestEntry{
-		required: clonePhysicalProperties(required), plan: plan, next: next,
+		required: clonePhysicalProperties(required), plan: plan, prunedBound: prunedBound, next: next,
 	})
 	o.cache[key] = index
 	o.stats.PropertyCacheEntries++
@@ -430,7 +537,7 @@ func (o *Optimizer) buildCandidate(
 		Children: slices.Clone(children), Provided: clonePhysicalProperties(provided), Cost: cost,
 	}
 	base.fingerprint = planFingerprint(base)
-	if provided.Satisfies(required) {
+	if o.satisfiesProperties(group, provided, required) {
 		if !o.Objective.feasible(cost) {
 			o.stats.MemoryRejected++
 			return nil, nil
@@ -489,7 +596,7 @@ func (o *Optimizer) buildCandidate(
 			o.stats.MemoryRejected++
 			continue
 		}
-		if candidate.Provided.Satisfies(required) &&
+		if o.satisfiesProperties(group, candidate.Provided, required) &&
 			betterPlan(candidate, best, o.Objective) {
 			best = candidate
 		}

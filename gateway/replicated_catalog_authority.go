@@ -22,7 +22,7 @@ var (
 	ErrReplicatedCatalog          = errors.New("gateway: invalid replicated catalog authority")
 	ErrReplicatedCatalogMissing   = errors.New("gateway: replicated catalog head is missing")
 	ErrReplicatedCatalogConflict  = errors.New("gateway: replicated catalog compare-and-publish conflict")
-	ErrReplicatedCatalogPending   = errors.New("gateway: replicated catalog publication remains outcome-unknown")
+	ErrReplicatedCatalogPending   = sqlStateError{code: "40003", msg: "gateway: replicated catalog publication remains outcome-unknown"}
 	ErrReplicatedOperationMissing = errors.New("gateway: replicated operation record is missing")
 )
 

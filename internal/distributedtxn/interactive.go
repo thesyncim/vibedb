@@ -1360,11 +1360,12 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 				// Leave intents intact for RecoverTransaction to resolve deterministically.
 				t.clearLocalStateLocked()
 				t.state = txnAborted
-				return hlc.Timestamp{}, err
+				return hlc.Timestamp{}, errors.Join(ErrCommitOutcomeUnknown, err)
 			}
 		}
 
 		// A conflicting terminal decision already exists; consult the authoritative state.
+		confirmedAborted := false
 		if existing, found, getErr := t.coord.cfg.Decisions.GetDecision(cleanupCtx, t.id); getErr == nil && found {
 			switch existing.Status {
 			case TxnDecisionCommitted:
@@ -1375,6 +1376,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 				t.state = txnCommitted
 				return existing.CommitTS, nil
 			case TxnDecisionAborted:
+				confirmedAborted = true
 				if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false); resolveErr == nil {
 					t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
 				}
@@ -1383,6 +1385,9 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		// If GetDecision failed or status was not terminal, leave intents intact for RecoverTransaction.
 		t.clearLocalStateLocked()
 		t.state = txnAborted
+		if !confirmedAborted {
+			return hlc.Timestamp{}, errors.Join(ErrCommitOutcomeUnknown, err)
+		}
 		return hlc.Timestamp{}, err
 	}
 

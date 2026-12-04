@@ -311,6 +311,9 @@ func (s *session) handleParse() error {
 	s.statements[ownedName] = stmt
 	s.statementBytes = retained
 	stmt.pipelineDeferred = directPipelineEligible(s.sql, stmt)
+	if stmt.pipelineDeferred {
+		stmt.pipelineSpec = analyzeDirectPipelineSpec(stmt.lowered)
+	}
 	return s.answerOrDefer(s.canDeferPipeline(stmt), pendingDirectParseComplete, s.w.parseComplete)
 }
 

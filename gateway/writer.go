@@ -71,7 +71,10 @@ var ErrExecRequiresMutation = errors.New("gateway: Exec requires a mutating stat
 // and new rows cannot yet be proven before target staging. Refusing it is
 // a correctness fence: a READY global index is never allowed to drift behind
 // its base table.
-var ErrGlobalIndexMaintenanceUnsupported = errors.New("gateway: global index maintenance for this mutation shape is unsupported")
+var ErrGlobalIndexMaintenanceUnsupported = sqlStateError{
+	code: "0A000",
+	msg:  "gateway: global index maintenance for this mutation shape is unsupported",
+}
 
 type preparedGlobalIndex struct {
 	program        GlobalIndexProgram

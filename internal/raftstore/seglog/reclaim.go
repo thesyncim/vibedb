@@ -265,14 +265,16 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 	for i := range removed {
 		cutA.Retired[i] = retiredDescriptor{ID: removed[i].ID, Generation: removed[i].Generation, FileID: removed[i].FileID, Bytes: removed[i].Bytes, PreviousHash: removed[i].PreviousHash, Hash: removed[i].Hash}
 	}
-	e.metaMu.Lock()
-	err = e.log.metadata.publish(cutA, &record)
+	e.metadataMu.Lock()
+	publishedA, err := e.publishMetadataLocked(cutA, &record, nil)
+	e.metadataMu.Unlock()
 	if err == nil {
-		cutA = e.log.metadata.slot
+		cutA = publishedA
 	} else {
+		e.metaMu.Lock()
 		e.log.poison(err)
+		e.metaMu.Unlock()
 	}
-	e.metaMu.Unlock()
 	if err != nil {
 		cleanupUnpublishedCheckpoint(e.log.dir, checkpointA, checkpointAHash, e.authKey)
 		return nil, fmt.Errorf("reclaim cut A: %w", err)
@@ -299,12 +301,14 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 		cleanupUnpublishedCheckpoint(e.log.dir, checkpointB, checkpointBHash, e.authKey)
 		return nil, fmt.Errorf("reclaim cut B slot: %w", validateErr)
 	}
-	e.metaMu.Lock()
-	err = e.log.metadata.publish(cutB, nil)
+	e.metadataMu.Lock()
+	_, err = e.publishMetadataLocked(cutB, nil, nil)
+	e.metadataMu.Unlock()
 	if err != nil {
+		e.metaMu.Lock()
 		e.log.poison(err)
+		e.metaMu.Unlock()
 	}
-	e.metaMu.Unlock()
 	if err != nil {
 		cleanupUnpublishedCheckpoint(e.log.dir, checkpointB, checkpointBHash, e.authKey)
 		return nil, fmt.Errorf("reclaim cut B: %w", err)
@@ -617,16 +621,15 @@ func (e *Engine) finishRetiredFiles(ticket *reclaimTicket) error {
 	// The ticket owns only the segment retirement. Start the paired clear from
 	// the latest slot so rotations and checkpoint-queue additions survive.
 	e.metadataMu.Lock()
-	e.metaMu.Lock()
+	e.metaMu.RLock()
 	latest := e.log.metadata.slot
+	e.metaMu.RUnlock()
 	if latest.ReclaimPhase != reclaimDurable || latest.RetiredCount != uint8(len(ticket.retired)) {
-		e.metaMu.Unlock()
 		e.metadataMu.Unlock()
 		return ErrCorrupt
 	}
 	for i, retired := range ticket.retired {
 		if latest.Retired[i] != retired {
-			e.metaMu.Unlock()
 			e.metadataMu.Unlock()
 			return ErrCorrupt
 		}
@@ -635,30 +638,27 @@ func (e *Engine) finishRetiredFiles(ticket *reclaimTicket) error {
 	clearA.Generation++
 	clearA.ReclaimPhase, clearA.RetiredCount, clearA.RetiredReserveMask = reclaimNone, 0, 0
 	clear(clearA.Retired[:])
-	if err := e.log.metadata.publish(clearA, nil); err != nil {
-		e.metaMu.Unlock()
+	publishedA, err := e.publishMetadataLocked(clearA, nil, nil)
+	if err != nil {
 		e.metadataMu.Unlock()
 		return err
 	}
 	if err := runReclaimHook(reclaimQueueClearFirst); err != nil {
-		e.metaMu.Unlock()
 		e.metadataMu.Unlock()
 		return err
 	}
-	clearB := e.log.metadata.slot
+	clearB := publishedA
 	clearB.Generation++
-	if err := e.log.metadata.publish(clearB, nil); err != nil {
-		e.metaMu.Unlock()
+	if _, err := e.publishMetadataLocked(clearB, nil, func(s metadataSlot) {
+		e.log.state.Generation = s.Generation
+	}); err != nil {
 		e.metadataMu.Unlock()
 		return err
 	}
 	if err := runReclaimHook(reclaimQueueClearSecond); err != nil {
-		e.metaMu.Unlock()
 		e.metadataMu.Unlock()
 		return err
 	}
-	e.log.state.Generation = clearB.Generation
-	e.metaMu.Unlock()
 	e.metadataMu.Unlock()
 	return e.finishCheckpointRetirements()
 }
@@ -712,15 +712,15 @@ func (e *Engine) finishCheckpointRetirements() error {
 	// banks before any unlink is attempted.
 	for attempt := 0; attempt < len(e.log.metadata.bankSlots); attempt++ {
 		e.metadataMu.Lock()
-		e.metaMu.Lock()
+		e.metaMu.RLock()
 		if err := e.log.usable(); err != nil {
-			e.metaMu.Unlock()
+			e.metaMu.RUnlock()
 			e.metadataMu.Unlock()
 			return err
 		}
 		slot := e.log.metadata.slot
 		if slot.RetiredCheckpointCount == 0 {
-			e.metaMu.Unlock()
+			e.metaMu.RUnlock()
 			e.metadataMu.Unlock()
 			return nil
 		}
@@ -728,7 +728,7 @@ func (e *Engine) finishCheckpointRetirements() error {
 		for i := 0; i < int(slot.RetiredCheckpointCount); i++ {
 			referenced, needsHealing, err := checkpointRetirementBankState(e.log.metadata, slot.RetiredCheckpoints[i])
 			if err != nil {
-				e.metaMu.Unlock()
+				e.metaMu.RUnlock()
 				e.metadataMu.Unlock()
 				return err
 			}
@@ -737,19 +737,19 @@ func (e *Engine) finishCheckpointRetirements() error {
 		if !needsClone {
 			ticket := make([]retiredCheckpointDescriptor, slot.RetiredCheckpointCount)
 			copy(ticket, slot.RetiredCheckpoints[:slot.RetiredCheckpointCount])
-			e.metaMu.Unlock()
+			e.metaMu.RUnlock()
 			e.metadataMu.Unlock()
 			return e.removeCheckpointRetirementTicket(ticket)
 		}
+		e.metaMu.RUnlock()
 		next := slot
 		next.Generation++
-		if err := e.log.metadata.publish(next, nil); err != nil {
-			e.metaMu.Unlock()
+		if _, err := e.publishMetadataLocked(next, nil, func(s metadataSlot) {
+			e.log.state.Generation = s.Generation
+		}); err != nil {
 			e.metadataMu.Unlock()
 			return err
 		}
-		e.log.state.Generation = next.Generation
-		e.metaMu.Unlock()
 		e.metadataMu.Unlock()
 	}
 	return ErrBounds
@@ -801,12 +801,10 @@ func (e *Engine) removeCheckpointRetirementTicket(ticket []retiredCheckpointDesc
 	// appended by an intervening rotation remain in place and are carried by
 	// both paired publications.
 	e.metadataMu.Lock()
-	e.metaMu.Lock()
-	defer func() {
-		e.metaMu.Unlock()
-		e.metadataMu.Unlock()
-	}()
+	defer e.metadataMu.Unlock()
+	e.metaMu.RLock()
 	latest := e.log.metadata.slot
+	e.metaMu.RUnlock()
 	if latest.RetiredCheckpointCount == 0 {
 		return ErrCorrupt
 	}
@@ -833,14 +831,16 @@ func (e *Engine) removeCheckpointRetirementTicket(ticket []retiredCheckpointDesc
 	clearA.RetiredCheckpointCount = remainingCount
 	clear(clearA.RetiredCheckpoints[:])
 	copy(clearA.RetiredCheckpoints[:], remaining[:remainingCount])
-	if err := e.log.metadata.publish(clearA, nil); err != nil {
+	publishedA, err := e.publishMetadataLocked(clearA, nil, nil)
+	if err != nil {
 		return err
 	}
-	clearB := e.log.metadata.slot
+	clearB := publishedA
 	clearB.Generation++
-	if err := e.log.metadata.publish(clearB, nil); err != nil {
+	if _, err := e.publishMetadataLocked(clearB, nil, func(s metadataSlot) {
+		e.log.state.Generation = s.Generation
+	}); err != nil {
 		return err
 	}
-	e.log.state.Generation = clearB.Generation
 	return nil
 }

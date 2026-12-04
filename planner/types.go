@@ -64,8 +64,63 @@ const (
 	OpRepartition
 	OpBroadcast
 
+	// Extended logical operators.
+	OpLogicalUnion
+	OpLogicalUnionAll
+	OpLogicalSemiJoin
+	OpLogicalAntiJoin
+	OpLogicalMarkJoin
+	OpLogicalApply
+	OpLogicalTopN
+	OpLogicalValues
+	OpLogicalEmpty
+	OpLogicalDistinct
+
+	// Extended physical operators.
+	OpIndexNestedLoopJoin
+	OpBroadcastJoin
+	OpShuffleJoin
+	OpColocatedJoin
+	OpUnionAll
+	OpSemiHashJoin
+	OpAntiHashJoin
+	OpLimit
+	OpSinglePhaseAggregate
+	OpExchange
+	OpEmpty
+	OpValues
+
 	FirstUserOperator Operator = 1024
 )
+
+// IsLogical reports whether o is a built-in logical operator.
+func (o Operator) IsLogical() bool {
+	switch o {
+	case OpLogicalScan, OpLogicalFilter, OpLogicalProject, OpLogicalJoin,
+		OpLogicalAggregate, OpLogicalSort, OpLogicalLimit, OpLogicalRemoteQuery,
+		OpLogicalUnion, OpLogicalUnionAll, OpLogicalSemiJoin, OpLogicalAntiJoin,
+		OpLogicalMarkJoin, OpLogicalApply, OpLogicalTopN, OpLogicalValues,
+		OpLogicalEmpty, OpLogicalDistinct:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsBuiltInPhysical reports whether o is a built-in physical operator.
+func (o Operator) IsBuiltInPhysical() bool {
+	switch o {
+	case OpTableScan, OpIndexScan, OpFilter, OpProject, OpHashJoin, OpMergeJoin,
+		OpNestedLoopJoin, OpPartialAggregate, OpFinalAggregate, OpSort, OpTopK,
+		OpRemoteQuery, OpGather, OpMergeGather, OpRepartition, OpBroadcast,
+		OpIndexNestedLoopJoin, OpBroadcastJoin, OpShuffleJoin, OpColocatedJoin,
+		OpUnionAll, OpSemiHashJoin, OpAntiHashJoin, OpLimit,
+		OpSinglePhaseAggregate, OpExchange, OpEmpty, OpValues:
+		return true
+	default:
+		return false
+	}
+}
 
 func (o Operator) String() string {
 	switch o {
@@ -117,6 +172,50 @@ func (o Operator) String() string {
 		return "repartition"
 	case OpBroadcast:
 		return "broadcast"
+	case OpLogicalUnion:
+		return "logical-union"
+	case OpLogicalUnionAll:
+		return "logical-union-all"
+	case OpLogicalSemiJoin:
+		return "logical-semi-join"
+	case OpLogicalAntiJoin:
+		return "logical-anti-join"
+	case OpLogicalMarkJoin:
+		return "logical-mark-join"
+	case OpLogicalApply:
+		return "logical-apply"
+	case OpLogicalTopN:
+		return "logical-top-n"
+	case OpLogicalValues:
+		return "logical-values"
+	case OpLogicalEmpty:
+		return "logical-empty"
+	case OpLogicalDistinct:
+		return "logical-distinct"
+	case OpIndexNestedLoopJoin:
+		return "index-nested-loop-join"
+	case OpBroadcastJoin:
+		return "broadcast-join"
+	case OpShuffleJoin:
+		return "shuffle-join"
+	case OpColocatedJoin:
+		return "colocated-join"
+	case OpUnionAll:
+		return "union-all"
+	case OpSemiHashJoin:
+		return "semi-hash-join"
+	case OpAntiHashJoin:
+		return "anti-hash-join"
+	case OpLimit:
+		return "limit"
+	case OpSinglePhaseAggregate:
+		return "single-phase-aggregate"
+	case OpExchange:
+		return "exchange"
+	case OpEmpty:
+		return "empty"
+	case OpValues:
+		return "values"
 	default:
 		return "operator(" + strconv.FormatUint(uint64(o), 10) + ")"
 	}
@@ -184,13 +283,127 @@ func (e Estimate) Normalize(fallback float64) Estimate {
 	return e
 }
 
+// ColumnGroupStat holds compact per-column NDV, null fraction, and optional
+// MCV/histogram summary attached to a memo group.
+type ColumnGroupStat struct {
+	Column        ColumnID
+	Distinct      Estimate
+	NullFraction  float64
+	AvgValueBytes float64
+	MostCommon    []ValueFrequency
+}
+
+// GroupStats holds optional column-level statistics carried by a memo group.
+type GroupStats struct {
+	Columns []ColumnGroupStat
+}
+
+// Column looks up stats for col.
+func (g *GroupStats) Column(col ColumnID) (ColumnGroupStat, bool) {
+	if g == nil {
+		return ColumnGroupStat{}, false
+	}
+	for i := range g.Columns {
+		if g.Columns[i].Column == col {
+			return g.Columns[i], true
+		}
+	}
+	return ColumnGroupStat{}, false
+}
+
+// Clone returns a deep copy of g.
+func (g *GroupStats) Clone() *GroupStats {
+	if g == nil {
+		return nil
+	}
+	out := &GroupStats{Columns: make([]ColumnGroupStat, len(g.Columns))}
+	for i, c := range g.Columns {
+		c.MostCommon = slices.Clone(c.MostCommon)
+		out.Columns[i] = c
+	}
+	return out
+}
+
+// Equal reports whether g and other hold identical column statistics.
+func (g *GroupStats) Equal(other *GroupStats) bool {
+	if (g == nil || len(g.Columns) == 0) && (other == nil || len(other.Columns) == 0) {
+		return true
+	}
+	if g == nil || other == nil || len(g.Columns) != len(other.Columns) {
+		return false
+	}
+	for i := range g.Columns {
+		a, b := g.Columns[i], other.Columns[i]
+		if a.Column != b.Column || a.Distinct != b.Distinct ||
+			a.NullFraction != b.NullFraction || a.AvgValueBytes != b.AvgValueBytes ||
+			!slices.Equal(a.MostCommon, b.MostCommon) {
+			return false
+		}
+	}
+	return true
+}
+
 // LogicalProperties are facts shared by every expression in one equivalence
 // group. Columns and UniqueKeys use binder identities, not display names.
+// Extended Cascades properties (OutputCols, NotNullCols, OuterRefs, FDs,
+// Equiv, Stats) are optional and zero-cost when omitted.
 type LogicalProperties struct {
-	Rows       Estimate
-	RowBytes   Estimate
-	Columns    []ColumnID
-	UniqueKeys [][]ColumnID
+	Rows        Estimate
+	RowBytes    Estimate
+	Columns     []ColumnID
+	UniqueKeys  [][]ColumnID
+	OutputCols  ColSet
+	NotNullCols ColSet
+	OuterRefs   ColSet
+	FDs         FDSet
+	Equiv       *EquivClasses
+	Stats       *GroupStats
+}
+
+// EffectiveOutputCols returns the output column bitset, synthesizing it from
+// Columns when OutputCols was not explicitly populated.
+func (p LogicalProperties) EffectiveOutputCols() ColSet {
+	if !p.OutputCols.Empty() {
+		return p.OutputCols
+	}
+	return NewColSet(p.Columns...)
+}
+
+// EffectiveFDs returns the complete functional dependency set combining FDs,
+// UniqueKeys, and Equiv.
+func (p LogicalProperties) EffectiveFDs() FDSet {
+	out := p.FDs.Clone()
+	allCols := p.EffectiveOutputCols()
+	for _, key := range p.UniqueKeys {
+		if len(key) == 0 {
+			continue
+		}
+		ks := NewColSet(key...)
+		if ks.SubsetOf(p.NotNullCols) || p.NotNullCols.Empty() {
+			out.AddStrictKey(ks, allCols)
+		} else {
+			out.AddLaxKey(ks, allCols)
+		}
+	}
+	out.AddFromEquivClasses(p.Equiv)
+	return out
+}
+
+// HasUniqueKey reports whether cols is a superkey of the group's output.
+func (p LogicalProperties) HasUniqueKey(cols ColSet) bool {
+	allCols := p.EffectiveOutputCols()
+	if allCols.Empty() {
+		return false
+	}
+	for _, key := range p.UniqueKeys {
+		if len(key) > 0 && NewColSet(key...).SubsetOf(cols) {
+			return true
+		}
+	}
+	if p.FDs.Empty() && p.Equiv.Empty() {
+		return false
+	}
+	return p.EffectiveFDs().ImpliesKey(cols, allCols, p.NotNullCols)
 }
 
 func cloneLogicalProperties(p LogicalProperties) LogicalProperties {
@@ -199,6 +412,12 @@ func cloneLogicalProperties(p LogicalProperties) LogicalProperties {
 	for i := range p.UniqueKeys {
 		p.UniqueKeys[i] = slices.Clone(p.UniqueKeys[i])
 	}
+	p.OutputCols = p.OutputCols.Clone()
+	p.NotNullCols = p.NotNullCols.Clone()
+	p.OuterRefs = p.OuterRefs.Clone()
+	p.FDs = p.FDs.Clone()
+	p.Equiv = p.Equiv.Clone()
+	p.Stats = p.Stats.Clone()
 	return p
 }
 
@@ -337,6 +556,67 @@ func (provided PhysicalProperties) Satisfies(required PhysicalProperties) bool {
 	return slices.Equal(provided.Ordering[:len(required.Ordering)], required.Ordering)
 }
 
+// SatisfiesWithLogical reports whether provided satisfies required when taking
+// functional dependencies, constant columns, and column equivalence classes
+// from logical into account.
+func (provided PhysicalProperties) SatisfiesWithLogical(required PhysicalProperties, logical LogicalProperties) bool {
+	if !distributionSatisfiesEquiv(provided.Distribution, required.Distribution, logical.Equiv) {
+		return false
+	}
+	if len(required.Ordering) == 0 {
+		return true
+	}
+	fds := logical.EffectiveFDs()
+	simplifiedReq := fds.SimplifyOrdering(required.Ordering, logical.NotNullCols)
+	if len(simplifiedReq) == 0 {
+		return true
+	}
+	simplifiedProv := fds.SimplifyOrdering(provided.Ordering, logical.NotNullCols)
+	if len(simplifiedReq) > len(simplifiedProv) {
+		return false
+	}
+	for i, req := range simplifiedReq {
+		prov := simplifiedProv[i]
+		if prov.Direction != req.Direction || prov.NullsFirst != req.NullsFirst {
+			return false
+		}
+		if prov.Column != req.Column && !logical.Equiv.Equivalent(prov.Column, req.Column) {
+			return false
+		}
+	}
+	return true
+}
+
+// CoversGroupKeys reports whether a distributed stream with this Distribution
+// guarantees that all rows sharing the same groupKeys reside on the same
+// partition, allowing single-phase local aggregation without final re-agg.
+func (d Distribution) CoversGroupKeys(groupKeys []ColumnID, equiv *EquivClasses) bool {
+	switch d.Kind {
+	case DistributionSingleton:
+		return true
+	case DistributionHash, DistributionRange:
+		if len(d.Keys) == 0 {
+			return false
+		}
+		// Every distribution key must be covered by groupKeys (distKeys ⊆ groupKeys).
+		for _, dk := range d.Keys {
+			covered := false
+			for _, gk := range groupKeys {
+				if dk == gk || equiv.Equivalent(dk, gk) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 func distributionSatisfies(provided, required Distribution) bool {
 	if required.Kind == DistributionAny {
 		return true
@@ -348,6 +628,27 @@ func distributionSatisfies(provided, required Distribution) bool {
 		return false
 	}
 	return slices.Equal(provided.Keys, required.Keys)
+}
+
+func distributionSatisfiesEquiv(provided, required Distribution, equiv *EquivClasses) bool {
+	if required.Kind == DistributionAny {
+		return true
+	}
+	if provided.Kind != required.Kind {
+		return false
+	}
+	if required.Partitions != 0 && provided.Partitions != required.Partitions {
+		return false
+	}
+	if len(provided.Keys) != len(required.Keys) {
+		return false
+	}
+	for i := range provided.Keys {
+		if provided.Keys[i] != required.Keys[i] && !equiv.Equivalent(provided.Keys[i], required.Keys[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func (p PhysicalProperties) hash(salt uint64) uint64 {

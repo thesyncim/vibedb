@@ -1336,7 +1336,6 @@ func (c *PageCache) scoreWindowLocked(start, span int) (pageCacheWindowScore, bo
 			}
 			if frame.referenced.Load() {
 				score.referenced++
-				frame.referenced.Store(false)
 			}
 			if ^uint64(0)-score.hits < uint64(frame.hits.Load()) {
 				score.hits = ^uint64(0)
@@ -1349,6 +1348,24 @@ func (c *PageCache) scoreWindowLocked(start, span int) (pageCacheWindowScore, bo
 			// A tail reached without its ready head belongs to an extent that
 			// crosses the window. Loading extents are likewise ineligible.
 			return pageCacheWindowScore{}, false
+		}
+	}
+	if score.referenced > 0 {
+		// Decay referenced bits only after confirming the entire window is
+		// eligible (clean and unpinned), so failed probes never strip
+		// second-chance protection from hot frames adjacent to pinned pages.
+		for index := start; index < end; {
+			frame := &c.frames[index]
+			if frame.state.Load() == pageCacheReady {
+				frame.referenced.Store(false)
+				step := int(frame.reservationSpan)
+				if step <= 0 {
+					step = 1
+				}
+				index += step
+			} else {
+				index++
+			}
 		}
 	}
 	return score, true

@@ -47,6 +47,10 @@ var (
 	// ErrSerializationFailure is returned when serializable read-set validation
 	// detects that a read key was concurrently modified before commit.
 	ErrSerializationFailure = errors.New("distributed transaction serialization failure")
+
+	// ErrCommitOutcomeUnknown is returned when a commit decision or 1PC apply
+	// could not be confirmed committed or aborted after submission.
+	ErrCommitOutcomeUnknown = errors.New("distributed transaction commit outcome unknown")
 )
 
 // TxnDecisionStatus represents the durable coordinator decision state of an

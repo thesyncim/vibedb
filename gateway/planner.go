@@ -34,7 +34,7 @@ var ErrDistributedPlanUnsupported = errors.New("gateway: distributed query plan 
 
 // ErrPlanParameters reports a mismatch or invalid value while binding a
 // compiled distributed plan.
-var ErrPlanParameters = errors.New("gateway: invalid distributed plan parameters")
+var ErrPlanParameters = sqlStateError{code: "22023", msg: "gateway: invalid distributed plan parameters"}
 
 // PlanError is a typed planner refusal. It wraps one of the planner sentinels
 // above and carries a stable diagnostic without exposing parser internals.

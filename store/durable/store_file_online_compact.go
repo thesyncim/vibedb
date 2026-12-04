@@ -745,7 +745,7 @@ func (c *Collection) buildOnlineCompactionGeneration(
 	}
 	var exactBuilder *storeio.GenerationMigrationExactRunBuilder
 	var exactRuns *storeio.GenerationMigrationExactRunSet
-	live := make(map[uint32]*[storeio.TermPostingTileChunks]uint64)
+	live := make(map[uint32]uint64)
 	if len(c.options.indexes) != 0 {
 		exactRuns, err = storeio.NewGenerationMigrationExactRunSet(sink, readRun, uint32(c.options.MaxPageSize))
 		if err != nil {
@@ -798,12 +798,7 @@ func (c *Collection) buildOnlineCompactionGeneration(
 				)
 				placement := windowPlacements[index]
 				tile := uint32(placement.Bucket)<<2 | uint32(placement.Slot>>6)
-				mask := live[tile]
-				if mask == nil {
-					mask = new([storeio.TermPostingTileChunks]uint64)
-					live[tile] = mask
-				}
-				mask[0] |= uint64(1) << uint(placement.Slot&63)
+				live[tile] |= uint64(1) << uint(placement.Slot&63)
 			}
 			if err := stagePrimaryExactRunWindow(exactBuilder, windowExact, windowPlacements, c.options.indexes); err != nil {
 				return err
@@ -864,10 +859,18 @@ func (c *Collection) buildOnlineCompactionGeneration(
 			}
 			result.exact = rootPage.Ref()
 		} else {
+			var liveTileMask [storeio.TermPostingTileChunks]uint64
 			result.exact, err = buildPrimaryExactIndexesFromMergedRun(
 				sink, readRun, merged, uint32(len(c.options.indexes)),
 				uint32(c.options.PageSize), uint32(c.options.MaxPageSize),
-				func(tile uint32) *[storeio.TermPostingTileChunks]uint64 { return live[tile] },
+				func(tile uint32) *[storeio.TermPostingTileChunks]uint64 {
+					bits, ok := live[tile]
+					if !ok {
+						return nil
+					}
+					liveTileMask[0] = bits
+					return &liveTileMask
+				},
 			)
 			if err != nil {
 				return result, err

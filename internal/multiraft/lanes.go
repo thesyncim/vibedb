@@ -56,11 +56,12 @@ type laneGroupSnapshotEntry struct {
 	ok         bool
 }
 
-// laneGroupSnapshot is an immutable copy-on-write snapshot of one lane's active
-// groups, published under executionLane.mu and read lock-free via atomic.Pointer.
+// laneGroupSnapshot is an immutable map of active groups in one lane whose
+// per-group entries update lock-free in O(1) via atomic.Pointer without
+// cloning the whole lane map on every epoch change.
 type laneGroupSnapshot struct {
 	closed bool
-	groups map[raftmember.GroupKey]laneGroupSnapshotEntry
+	groups map[raftmember.GroupKey]*atomic.Pointer[laneGroupSnapshotEntry]
 }
 
 // laneReadAuthorityEntry is an immutable per-group value cut published for
@@ -223,10 +224,13 @@ func (lane *executionLane) syncSnapshotLocked() {
 	if lane.host.snapshotRev == lane.snapshotRev && lane.snapshot.Load() != nil {
 		return
 	}
-	groups := make(map[raftmember.GroupKey]laneGroupSnapshotEntry, len(lane.host.groups))
+	groups := make(map[raftmember.GroupKey]*atomic.Pointer[laneGroupSnapshotEntry], len(lane.host.groups))
 	for key, group := range lane.host.groups {
 		if entry, ok := captureGroupSnapshotEntry(group); ok {
-			groups[key] = entry
+			slot := new(atomic.Pointer[laneGroupSnapshotEntry])
+			copyEntry := entry
+			slot.Store(&copyEntry)
+			groups[key] = slot
 		}
 	}
 	lane.snapshot.Store(&laneGroupSnapshot{groups: groups})
@@ -243,19 +247,31 @@ func (lane *executionLane) syncGroupEpochsLocked(key raftmember.GroupKey) {
 		return
 	}
 	nextEntry, nextOK := captureGroupSnapshotEntry(lane.host.groups[key])
-	prevEntry, prevOK := snap.groups[key]
-	if nextOK == prevOK && (!nextOK || nextEntry == prevEntry) {
+	if slot, exists := snap.groups[key]; exists && slot != nil {
+		prev := slot.Load()
+		prevOK := prev != nil && prev.ok
+		if nextOK == prevOK && (!nextOK || nextEntry == *prev) {
+			return
+		}
+		if nextOK {
+			copyEntry := nextEntry
+			slot.Store(&copyEntry)
+		} else {
+			slot.Store(nil)
+		}
 		return
 	}
-	groups := make(map[raftmember.GroupKey]laneGroupSnapshotEntry, len(snap.groups)+1)
+	if !nextOK {
+		return
+	}
+	groups := make(map[raftmember.GroupKey]*atomic.Pointer[laneGroupSnapshotEntry], len(snap.groups)+1)
 	for k, v := range snap.groups {
 		groups[k] = v
 	}
-	if nextOK {
-		groups[key] = nextEntry
-	} else {
-		delete(groups, key)
-	}
+	slot := new(atomic.Pointer[laneGroupSnapshotEntry])
+	copyEntry := nextEntry
+	slot.Store(&copyEntry)
+	groups[key] = slot
 	lane.snapshot.Store(&laneGroupSnapshot{groups: groups})
 }
 
@@ -1559,8 +1575,12 @@ func (set *ExecutionLanes) PublishedLogicalEpochs(
 	if snap == nil || snap.closed {
 		return 0, 0, 0, 0, 0, 0, false
 	}
-	entry, found := snap.groups[key]
-	if !found || !entry.ok {
+	slot, found := snap.groups[key]
+	if !found || slot == nil {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	entry := slot.Load()
+	if entry == nil || !entry.ok {
 		return 0, 0, 0, 0, 0, 0, false
 	}
 	return entry.policy, entry.protection, entry.ownership, entry.schema, entry.routing, entry.generation, true

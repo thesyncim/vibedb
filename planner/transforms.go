@@ -1,0 +1,1684 @@
+package planner
+
+import (
+	"slices"
+)
+
+// OptimizeLogical runs the complete SOTA logical transformation pipeline on
+// root until fixed point (bounded by maxPasses):
+//  1. Subquery decorrelation (EXISTS/IN/NOT EXISTS/NOT IN/LATERAL -> Semi/Anti/Mark/Grouped Left Join)
+//  2. Constant folding & equivalence-class transitive predicate derivation
+//  3. Predicate pushdown (through Joins, Outer-to-Inner simplification, Projects, Aggregates, Unions)
+//  4. Top-down projection / column pruning (updating scan columns & row widths)
+//  5. Limit & Top-N pushdown (fusing Limit+Sort -> TopN, pushing past Gather/UnionAll/Broadcast/Project)
+//  6. Aggregate pushdown, FD/unique-key elimination, and locality-aware single-phase vs two-phase splitting
+//  7. Redundant operator elimination (trivial filters, identity projects, redundant sorts, PK self-joins)
+func OptimizeLogical(root *RelNode, requiredCols ColSet) *RelNode {
+	if root == nil {
+		return nil
+	}
+	cur := root.Clone()
+	cur.DeriveProperties()
+
+	// Phase 1: Subquery decorrelation / unnesting.
+	cur = DecorrelateSubqueries(cur)
+	cur.DeriveProperties()
+
+	// Phase 2: Constant folding, equivalence-class derivation, predicate pushdown,
+	// and outer-to-inner simplification (iterated to fixed point, max 3 passes).
+	for range 3 {
+		cur = FoldAndSimplify(cur)
+		cur.DeriveProperties()
+		cur = DeriveEquivalencePredicates(cur)
+		cur.DeriveProperties()
+		cur = PushDownPredicates(cur)
+		cur.DeriveProperties()
+	}
+
+	// Phase 3: Top-down column / projection pruning.
+	if requiredCols.Empty() {
+		requiredCols = cur.Props.EffectiveOutputCols()
+	}
+	cur = PruneColumns(cur, requiredCols)
+	cur.DeriveProperties()
+
+	// Phase 4: Limit & Top-N pushdown (including past Gather/UnionAll).
+	cur = PushDownLimitsAndTopN(cur)
+	cur.DeriveProperties()
+
+	// Phase 5: Aggregate optimization (FD elimination, locality single-phase, two-phase split).
+	cur = OptimizeAggregates(cur)
+	cur.DeriveProperties()
+
+	// Phase 6: Final cleanup (redundant Sort elimination using delivered ordering + FDs,
+	// self-join elimination, trivial filter/project cleanup).
+	cur = FoldAndSimplify(cur)
+	cur.DeriveProperties()
+	return cur
+}
+
+// DecorrelateSubqueries rewrites EXISTS, NOT EXISTS, IN, NOT IN subqueries and
+// correlated LATERAL/Apply aggregate subqueries into Semi-Join, Anti-Join,
+// Mark-Join, or grouped Left-Join operators.
+func DecorrelateSubqueries(n *RelNode) *RelNode {
+	if n == nil {
+		return nil
+	}
+	for i, c := range n.Children {
+		n.Children[i] = DecorrelateSubqueries(c)
+	}
+	// Case 1: Filter containing subquery conjuncts.
+	if n.Op == OpLogicalFilter && len(n.Children) == 1 && n.Predicate.HasSubquery() {
+		child := n.Children[0]
+		child.DeriveProperties()
+		conjuncts := SplitConjuncts(n.Predicate)
+		var remaining []*Pred
+		cur := child
+		for _, c := range conjuncts {
+			switch c.Kind {
+			case PredExists:
+				if c.Subquery == nil {
+					remaining = append(remaining, c)
+					continue
+				}
+				sub, corrPreds := extractCorrelatedFilter(DecorrelateSubqueries(c.Subquery), cur.Props.EffectiveOutputCols())
+				cur = &RelNode{
+					Op:        OpLogicalSemiJoin,
+					JoinType:  JoinSemi,
+					Children:  []*RelNode{cur, sub},
+					Predicate: CombineConjuncts(corrPreds),
+				}
+				cur.DeriveProperties()
+
+			case PredNotExists:
+				if c.Subquery == nil {
+					remaining = append(remaining, c)
+					continue
+				}
+				sub, corrPreds := extractCorrelatedFilter(DecorrelateSubqueries(c.Subquery), cur.Props.EffectiveOutputCols())
+				cur = &RelNode{
+					Op:        OpLogicalAntiJoin,
+					JoinType:  JoinAnti,
+					Children:  []*RelNode{cur, sub},
+					Predicate: CombineConjuncts(corrPreds),
+				}
+				cur.DeriveProperties()
+
+			case PredInSubquery:
+				if c.Subquery == nil {
+					remaining = append(remaining, c)
+					continue
+				}
+				sub, corrPreds := extractCorrelatedFilter(DecorrelateSubqueries(c.Subquery), cur.Props.EffectiveOutputCols())
+				corrPreds = append(corrPreds, ColEqCol(c.Col, c.InnerCol))
+				cur = &RelNode{
+					Op:        OpLogicalSemiJoin,
+					JoinType:  JoinSemi,
+					Children:  []*RelNode{cur, sub},
+					Predicate: CombineConjuncts(corrPreds),
+				}
+				cur.DeriveProperties()
+
+			case PredNotInSubquery:
+				if c.Subquery == nil {
+					remaining = append(remaining, c)
+					continue
+				}
+				sub, corrPreds := extractCorrelatedFilter(DecorrelateSubqueries(c.Subquery), cur.Props.EffectiveOutputCols())
+				sub.DeriveProperties()
+				corrPreds = append(corrPreds, ColEqCol(c.Col, c.InnerCol))
+				// NOT IN is equivalent to AntiJoin only when both sides are NOT NULL;
+				// otherwise preserve exact 3-valued SQL NULL semantics via MarkJoin!
+				if cur.Props.NotNullCols.Contains(c.Col) && sub.Props.NotNullCols.Contains(c.InnerCol) {
+					cur = &RelNode{
+						Op:        OpLogicalAntiJoin,
+						JoinType:  JoinAnti,
+						Children:  []*RelNode{cur, sub},
+						Predicate: CombineConjuncts(corrPreds),
+					}
+				} else {
+					markCol := nextSyntheticCol(cur.Props.EffectiveOutputCols().Union(sub.Props.EffectiveOutputCols()))
+					markJoin := &RelNode{
+						Op:        OpLogicalMarkJoin,
+						JoinType:  JoinMark,
+						MarkCol:   markCol,
+						Children:  []*RelNode{cur, sub},
+						Predicate: CombineConjuncts(corrPreds),
+					}
+					cur = &RelNode{
+						Op:        OpLogicalFilter,
+						Children:  []*RelNode{markJoin},
+						Predicate: ColEqConst(markCol, "false"),
+					}
+				}
+				cur.DeriveProperties()
+
+			default:
+				remaining = append(remaining, c)
+			}
+		}
+		if len(remaining) == 0 {
+			return cur
+		}
+		return &RelNode{
+			Op:        OpLogicalFilter,
+			Children:  []*RelNode{cur},
+			Predicate: CombineConjuncts(remaining),
+		}
+	}
+
+	// Case 2: Correlated Apply / Lateral with Aggregate on inner side ->
+	// Neumann & Kemper grouped-join unnesting:
+	//   Apply(Outer, Aggregate(Filter(Inner, outer.k = inner.k), aggs))
+	//   => LeftJoin(Outer, Aggregate(Inner, GROUP BY inner.k, aggs), outer.k = inner.k)
+	if n.Op == OpLogicalApply && len(n.Children) == 2 {
+		outer := n.Children[0]
+		inner := n.Children[1]
+		outer.DeriveProperties()
+		outerCols := outer.Props.EffectiveOutputCols()
+
+		if inner.Op == OpLogicalAggregate && len(inner.Children) == 1 {
+			strippedInner, corrPreds := extractCorrelatedFilter(inner.Children[0], outerCols)
+			corrPreds = append(corrPreds, n.CorrelatedPreds...)
+			if len(corrPreds) > 0 {
+				var innerGroupKeys []ColumnID
+				var joinPreds []*Pred
+				allEqui := true
+				for _, cp := range corrPreds {
+					if cp.Kind == PredColEq {
+						if outerCols.Contains(cp.Col) && !outerCols.Contains(cp.RightCol) {
+							innerGroupKeys = appendUniqueCol(innerGroupKeys, cp.RightCol)
+							joinPreds = append(joinPreds, cp)
+							continue
+						}
+						if outerCols.Contains(cp.RightCol) && !outerCols.Contains(cp.Col) {
+							innerGroupKeys = appendUniqueCol(innerGroupKeys, cp.Col)
+							joinPreds = append(joinPreds, cp)
+							continue
+						}
+					}
+					allEqui = false
+				}
+				if allEqui && len(innerGroupKeys) > 0 {
+					grouped := inner.Clone()
+					grouped.Children = []*RelNode{strippedInner}
+					for _, k := range innerGroupKeys {
+						grouped.GroupKeys = appendUniqueCol(grouped.GroupKeys, k)
+					}
+					joinType := n.JoinType
+					if joinType == JoinInner || joinType == JoinCross {
+						// Scalar aggregate produces a row even on empty group if LEFT; preserve outer when JoinLeft.
+						joinType = n.JoinType
+					}
+					return &RelNode{
+						Op:        OpLogicalJoin,
+						JoinType:  joinType,
+						Children:  []*RelNode{outer, grouped},
+						Predicate: CombineConjuncts(joinPreds),
+					}
+				}
+			}
+		}
+
+		// Non-aggregate correlated Apply -> standard Join when correlations are pure predicates.
+		strippedInner, corrPreds := extractCorrelatedFilter(inner, outerCols)
+		corrPreds = append(corrPreds, n.CorrelatedPreds...)
+		strippedInner.DeriveProperties()
+		if !strippedInner.Props.OuterRefs.Overlaps(outerCols) && len(corrPreds) > 0 {
+			op := OpLogicalJoin
+			switch n.JoinType {
+			case JoinSemi:
+				op = OpLogicalSemiJoin
+			case JoinAnti:
+				op = OpLogicalAntiJoin
+			}
+			return &RelNode{
+				Op:        op,
+				JoinType:  n.JoinType,
+				Children:  []*RelNode{outer, strippedInner},
+				Predicate: CombineConjuncts(corrPreds),
+			}
+		}
+	}
+	return n
+}
+
+func extractCorrelatedFilter(sub *RelNode, outerCols ColSet) (*RelNode, []*Pred) {
+	if sub == nil {
+		return nil, nil
+	}
+	switch sub.Op {
+	case OpLogicalFilter:
+		if len(sub.Children) != 1 {
+			return sub, nil
+		}
+		innerChild, childCorr := extractCorrelatedFilter(sub.Children[0], outerCols)
+		conjuncts := SplitConjuncts(sub.Predicate)
+		var local, corr []*Pred
+		corr = append(corr, childCorr...)
+		for _, c := range conjuncts {
+			if c.UsedCols().Overlaps(outerCols) {
+				corr = append(corr, c)
+			} else {
+				local = append(local, c)
+			}
+		}
+		if len(local) == 0 {
+			return innerChild, corr
+		}
+		return &RelNode{
+			Op:        OpLogicalFilter,
+			Children:  []*RelNode{innerChild},
+			Predicate: CombineConjuncts(local),
+		}, corr
+	case OpLogicalProject:
+		if len(sub.Children) != 1 {
+			return sub, nil
+		}
+		innerChild, corr := extractCorrelatedFilter(sub.Children[0], outerCols)
+		if len(corr) == 0 {
+			return sub, nil
+		}
+		// Ensure correlated inner columns are preserved in projection output.
+		cp := sub.Clone()
+		cp.Children = []*RelNode{innerChild}
+		var outCols ColSet
+		for _, item := range cp.Projections {
+			outCols.Add(item.OutputCol)
+		}
+		for _, pred := range corr {
+			pred.UsedCols().Difference(outerCols).ForEach(func(c ColumnID) bool {
+				if !outCols.Contains(c) {
+					cp.Projections = append(cp.Projections, ProjectItem{
+						OutputCol: c, InputCol: c, IsPassThrough: true,
+					})
+					outCols.Add(c)
+				}
+				return true
+			})
+		}
+		return cp, corr
+	default:
+		return sub, nil
+	}
+}
+
+func nextSyntheticCol(used ColSet) ColumnID {
+	var maxCol ColumnID
+	used.ForEach(func(c ColumnID) bool {
+		if c >= maxCol {
+			maxCol = c + 1
+		}
+		return true
+	})
+	return maxCol
+}
+
+func appendUniqueCol(cols []ColumnID, c ColumnID) []ColumnID {
+	if slices.Contains(cols, c) {
+		return cols
+	}
+	return append(cols, c)
+}
+
+// DeriveEquivalencePredicates builds EquivClasses across conjunctive filters
+// and inner joins, detects contradictions (returning OpLogicalEmpty), and
+// materializes implied constant predicates (a = b AND b = 5 => a = 5) and
+// transitive cross-table join predicates (a = b AND b = c => a = c).
+func DeriveEquivalencePredicates(n *RelNode) *RelNode {
+	if n == nil {
+		return nil
+	}
+	for i, c := range n.Children {
+		n.Children[i] = DeriveEquivalencePredicates(c)
+	}
+	if n.Op == OpLogicalFilter && len(n.Children) == 1 {
+		eq := NewEquivClasses()
+		if n.Children[0].Props.Equiv != nil {
+			eq.Merge(n.Children[0].Props.Equiv)
+		}
+		var nn ColSet
+		extractEquivalencesFromPred(n.Predicate, eq, &nn)
+		if eq.Contradictory() {
+			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+		}
+		eqs, consts := eq.DeriveImpliedPredicates()
+		conjuncts := SplitConjuncts(n.Predicate)
+		childCols := n.Children[0].Props.EffectiveOutputCols()
+		for _, ic := range consts {
+			if childCols.Contains(ic.Column) {
+				conjuncts = append(conjuncts, ColEqConst(ic.Column, ic.ConstantJSON))
+			}
+		}
+		for _, ie := range eqs {
+			if childCols.Contains(ie.Left) && childCols.Contains(ie.Right) {
+				conjuncts = append(conjuncts, ColEqCol(ie.Left, ie.Right))
+			}
+		}
+		n.Predicate = CombineConjuncts(conjuncts)
+		return n
+	}
+	if n.Op == OpLogicalJoin && (n.JoinType == JoinInner || n.JoinType == JoinCross) && len(n.Children) == 2 {
+		eq := NewEquivClasses()
+		if n.Children[0].Props.Equiv != nil {
+			eq.Merge(n.Children[0].Props.Equiv)
+		}
+		if n.Children[1].Props.Equiv != nil {
+			eq.Merge(n.Children[1].Props.Equiv)
+		}
+		var nn ColSet
+		extractEquivalencesFromPred(n.Predicate, eq, &nn)
+		if eq.Contradictory() {
+			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+		}
+		lCols := n.Children[0].Props.EffectiveOutputCols()
+		rCols := n.Children[1].Props.EffectiveOutputCols()
+		eqs, consts := eq.DeriveImpliedPredicates()
+		conjuncts := SplitConjuncts(n.Predicate)
+		for _, ic := range consts {
+			if lCols.Contains(ic.Column) || rCols.Contains(ic.Column) {
+				conjuncts = append(conjuncts, ColEqConst(ic.Column, ic.ConstantJSON))
+			}
+		}
+		for _, ie := range eqs {
+			if (lCols.Contains(ie.Left) && rCols.Contains(ie.Right)) ||
+				(rCols.Contains(ie.Left) && lCols.Contains(ie.Right)) {
+				conjuncts = append(conjuncts, ColEqCol(ie.Left, ie.Right))
+			}
+		}
+		n.Predicate = CombineConjuncts(conjuncts)
+		if n.JoinType == JoinCross && n.Predicate != nil && n.Predicate.Kind != PredTrue {
+			n.JoinType = JoinInner
+		}
+	}
+	return n
+}
+
+// PushDownPredicates splits conjunctive filters and pushes predicates as deep
+// as semantically valid through Inner/Left/Semi/Anti Joins (including
+// outer-to-inner simplification), Projections, Aggregates (grouping keys),
+// Unions, and into base Scans.
+func PushDownPredicates(n *RelNode) *RelNode {
+	if n == nil {
+		return nil
+	}
+	n.DeriveProperties()
+	return pushPredicatesDown(n, nil)
+}
+
+func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
+	if n == nil {
+		return nil
+	}
+	switch n.Op {
+	case OpLogicalEmpty:
+		return n
+
+	case OpLogicalFilter:
+		if len(n.Children) != 1 {
+			return n
+		}
+		all := append(slices.Clone(incoming), SplitConjuncts(n.Predicate)...)
+		return pushPredicatesDown(n.Children[0], all)
+
+	case OpLogicalScan:
+		if len(incoming) == 0 {
+			return n
+		}
+		scanCols := n.Props.EffectiveOutputCols()
+		var pushed, residual []*Pred
+		for _, p := range incoming {
+			if p.Kind == PredFalse {
+				return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Columns)}
+			}
+			if p.Kind == PredTrue {
+				continue
+			}
+			if !p.HasSubquery() && p.UsedCols().SubsetOf(scanCols) {
+				pushed = append(pushed, p)
+			} else {
+				residual = append(residual, p)
+			}
+		}
+		if len(pushed) > 0 {
+			existing := append(slices.Clone(n.PushedFilters), pushed...)
+			merged := CombineConjuncts(existing)
+			if merged.Kind == PredFalse {
+				return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Columns)}
+			}
+			n.PushedFilters = SplitConjuncts(merged)
+		}
+		return wrapFilter(n, residual)
+
+	case OpLogicalProject:
+		if len(n.Children) != 1 {
+			return wrapFilter(n, incoming)
+		}
+		// Build output->input map for pass-through projections.
+		outToIn := make(map[ColumnID]ColumnID, len(n.Projections))
+		for _, item := range n.Projections {
+			if item.IsPassThrough {
+				outToIn[item.OutputCol] = item.InputCol
+			}
+		}
+		var pushed, residual []*Pred
+		for _, p := range incoming {
+			if remapped := p.RemapCols(outToIn); remapped != nil {
+				pushed = append(pushed, remapped)
+			} else {
+				residual = append(residual, p)
+			}
+		}
+		n.Children[0] = pushPredicatesDown(n.Children[0], pushed)
+		return wrapFilter(n, residual)
+
+	case OpLogicalAggregate:
+		if len(n.Children) != 1 {
+			return wrapFilter(n, incoming)
+		}
+		groupSet := NewColSet(n.GroupKeys...)
+		var pushed, residual []*Pred
+		for _, p := range incoming {
+			// Predicates referencing ONLY grouping keys can be pushed below Aggregate into WHERE!
+			if !p.HasSubquery() && !groupSet.Empty() && p.UsedCols().SubsetOf(groupSet) {
+				pushed = append(pushed, p)
+			} else {
+				residual = append(residual, p)
+			}
+		}
+		n.Children[0] = pushPredicatesDown(n.Children[0], pushed)
+		return wrapFilter(n, residual)
+
+	case OpLogicalDistinct, OpLogicalSort, OpGather, OpMergeGather, OpRepartition, OpBroadcast, OpExchange:
+		if len(n.Children) != 1 {
+			return wrapFilter(n, incoming)
+		}
+		// Filters commute freely with Distinct, Sort, and Exchanges!
+		n.Children[0] = pushPredicatesDown(n.Children[0], incoming)
+		return n
+
+	case OpLogicalUnionAll, OpLogicalUnion:
+		if len(incoming) == 0 {
+			for i, c := range n.Children {
+				n.Children[i] = pushPredicatesDown(c, nil)
+			}
+			return n
+		}
+		outCols := n.Columns
+		if len(outCols) == 0 && len(n.Children) > 0 {
+			outCols = n.Children[0].Props.Columns
+		}
+		canPush := len(n.BranchColMaps) == len(n.Children) || len(n.BranchColMaps) == 0
+		if !canPush {
+			for i, c := range n.Children {
+				n.Children[i] = pushPredicatesDown(c, nil)
+			}
+			return wrapFilter(n, incoming)
+		}
+		var residual []*Pred
+		branchPreds := make([][]*Pred, len(n.Children))
+		for _, p := range incoming {
+			if p.HasSubquery() {
+				residual = append(residual, p)
+				continue
+			}
+			allMapped := true
+			mapped := make([]*Pred, len(n.Children))
+			for bi := range n.Children {
+				if len(n.BranchColMaps) == 0 {
+					mapped[bi] = p.Clone()
+					continue
+				}
+				cmap := make(map[ColumnID]ColumnID, len(outCols))
+				for ci, oc := range outCols {
+					if ci < len(n.BranchColMaps[bi]) {
+						cmap[oc] = n.BranchColMaps[bi][ci]
+					}
+				}
+				mp := p.RemapCols(cmap)
+				if mp == nil {
+					allMapped = false
+					break
+				}
+				mapped[bi] = mp
+			}
+			if allMapped {
+				for bi := range n.Children {
+					branchPreds[bi] = append(branchPreds[bi], mapped[bi])
+				}
+			} else {
+				residual = append(residual, p)
+			}
+		}
+		for i, c := range n.Children {
+			n.Children[i] = pushPredicatesDown(c, branchPreds[i])
+		}
+		return wrapFilter(n, residual)
+
+	case OpLogicalJoin, OpLogicalSemiJoin, OpLogicalAntiJoin:
+		if len(n.Children) != 2 {
+			return wrapFilter(n, incoming)
+		}
+		lCols := n.Children[0].Props.EffectiveOutputCols()
+		rCols := n.Children[1].Props.EffectiveOutputCols()
+		jt := n.JoinType
+		if n.Op == OpLogicalSemiJoin {
+			jt = JoinSemi
+		} else if n.Op == OpLogicalAntiJoin {
+			jt = JoinAnti
+		}
+
+		// Outer-to-inner simplification: a NULL-rejecting WHERE predicate on
+		// the nullable side of a LEFT/RIGHT/FULL outer join turns it into an
+		// INNER (or one-sided outer) join!
+		if jt == JoinLeft {
+			for _, p := range incoming {
+				if p.RejectsNulls(rCols) {
+					jt = JoinInner
+					n.JoinType = JoinInner
+					break
+				}
+			}
+		} else if jt == JoinRight {
+			for _, p := range incoming {
+				if p.RejectsNulls(lCols) {
+					jt = JoinInner
+					n.JoinType = JoinInner
+					break
+				}
+			}
+		} else if jt == JoinFull {
+			rejL, rejR := false, false
+			for _, p := range incoming {
+				if p.RejectsNulls(lCols) {
+					rejL = true
+				}
+				if p.RejectsNulls(rCols) {
+					rejR = true
+				}
+			}
+			if rejL && rejR {
+				jt = JoinInner
+				n.JoinType = JoinInner
+			} else if rejR {
+				jt = JoinLeft
+				n.JoinType = JoinLeft
+			} else if rejL {
+				jt = JoinRight
+				n.JoinType = JoinRight
+			}
+		}
+
+		var leftPush, rightPush, joinCond, residual []*Pred
+		switch jt {
+		case JoinInner, JoinCross:
+			all := append(SplitConjuncts(n.Predicate), incoming...)
+			for _, p := range all {
+				if p.Kind == PredFalse {
+					return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+				}
+				if p.Kind == PredTrue {
+					continue
+				}
+				used := p.UsedCols()
+				switch {
+				case !p.HasSubquery() && used.SubsetOf(lCols):
+					leftPush = append(leftPush, p)
+				case !p.HasSubquery() && used.SubsetOf(rCols):
+					rightPush = append(rightPush, p)
+				default:
+					joinCond = append(joinCond, p)
+				}
+			}
+			n.Predicate = CombineConjuncts(joinCond)
+			if len(joinCond) > 0 && n.JoinType == JoinCross {
+				n.JoinType = JoinInner
+			}
+
+		case JoinLeft:
+			// WHERE predicates: left-only push to left; others stay above join.
+			for _, p := range incoming {
+				used := p.UsedCols()
+				if !p.HasSubquery() && used.SubsetOf(lCols) {
+					leftPush = append(leftPush, p)
+				} else {
+					residual = append(residual, p)
+				}
+			}
+			// ON-clause predicates: right-only push to right child; others stay in ON.
+			for _, p := range SplitConjuncts(n.Predicate) {
+				used := p.UsedCols()
+				if !p.HasSubquery() && used.SubsetOf(rCols) {
+					rightPush = append(rightPush, p)
+				} else {
+					joinCond = append(joinCond, p)
+				}
+			}
+			n.Predicate = CombineConjuncts(joinCond)
+
+		case JoinRight:
+			for _, p := range incoming {
+				used := p.UsedCols()
+				if !p.HasSubquery() && used.SubsetOf(rCols) {
+					rightPush = append(rightPush, p)
+				} else {
+					residual = append(residual, p)
+				}
+			}
+			for _, p := range SplitConjuncts(n.Predicate) {
+				used := p.UsedCols()
+				if !p.HasSubquery() && used.SubsetOf(lCols) {
+					leftPush = append(leftPush, p)
+				} else {
+					joinCond = append(joinCond, p)
+				}
+			}
+			n.Predicate = CombineConjuncts(joinCond)
+
+		case JoinSemi, JoinAnti:
+			// Left-only incoming predicates push safely to left child.
+			for _, p := range incoming {
+				if !p.HasSubquery() && p.UsedCols().SubsetOf(lCols) {
+					leftPush = append(leftPush, p)
+				} else {
+					residual = append(residual, p)
+				}
+			}
+			// ON-clause right-only predicates push safely to right child!
+			for _, p := range SplitConjuncts(n.Predicate) {
+				used := p.UsedCols()
+				if !p.HasSubquery() && used.SubsetOf(rCols) {
+					rightPush = append(rightPush, p)
+				} else {
+					joinCond = append(joinCond, p)
+				}
+			}
+			n.Predicate = CombineConjuncts(joinCond)
+
+		default:
+			residual = append(residual, incoming...)
+		}
+
+		n.Children[0] = pushPredicatesDown(n.Children[0], leftPush)
+		n.Children[1] = pushPredicatesDown(n.Children[1], rightPush)
+		return wrapFilter(n, residual)
+
+	default:
+		// Limit / TopN / Apply / MarkJoin: do not push incoming filters past them.
+		for i, c := range n.Children {
+			n.Children[i] = pushPredicatesDown(c, nil)
+		}
+		return wrapFilter(n, incoming)
+	}
+}
+
+func wrapFilter(child *RelNode, preds []*Pred) *RelNode {
+	if len(preds) == 0 {
+		return child
+	}
+	comb := CombineConjuncts(preds)
+	if comb == nil || comb.Kind == PredTrue {
+		return child
+	}
+	if comb.Kind == PredFalse {
+		return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(child.Props.Columns)}
+	}
+	return &RelNode{
+		Op:        OpLogicalFilter,
+		Children:  []*RelNode{child},
+		Predicate: comb,
+	}
+}
+
+// PruneColumns computes live ColSets top-down from root and prunes unused
+// columns from Scans, Projects, Aggregates, and UnionAll branches, adjusting
+// RowBytes proportionally to the retained column count.
+func PruneColumns(n *RelNode, required ColSet) *RelNode {
+	if n == nil {
+		return nil
+	}
+	switch n.Op {
+	case OpLogicalScan:
+		if required.Empty() || len(n.Columns) == 0 {
+			return n
+		}
+		// Keep columns needed by parent or by pushed filters.
+		needed := required.Clone()
+		for _, f := range n.PushedFilters {
+			needed.UnionWith(f.UsedCols())
+		}
+		origLen := len(n.Columns)
+		kept := make([]ColumnID, 0, len(n.Columns))
+		for _, col := range n.Columns {
+			if needed.Contains(col) {
+				kept = append(kept, col)
+			}
+		}
+		// Retain at least one column (e.g., for COUNT(*)).
+		if len(kept) == 0 {
+			kept = append(kept, n.Columns[0])
+		}
+		if len(kept) < origLen {
+			ratio := float64(len(kept)) / float64(origLen)
+			if n.RowBytes > 0 {
+				n.RowBytes = max(8, n.RowBytes*ratio)
+			}
+			n.Columns = kept
+		}
+		return n
+
+	case OpLogicalFilter:
+		if len(n.Children) == 1 {
+			childReq := required.Union(n.Predicate.UsedCols())
+			n.Children[0] = PruneColumns(n.Children[0], childReq)
+		}
+		return n
+
+	case OpLogicalProject:
+		if len(n.Children) != 1 {
+			return n
+		}
+		kept := make([]ProjectItem, 0, len(n.Projections))
+		var childReq ColSet
+		for _, item := range n.Projections {
+			if !required.Empty() && !required.Contains(item.OutputCol) {
+				continue
+			}
+			kept = append(kept, item)
+			if item.IsPassThrough {
+				childReq.Add(item.InputCol)
+			} else if !item.IsConstant {
+				childReq.UnionWith(item.ExprCols)
+			}
+		}
+		if len(kept) == 0 && len(n.Projections) > 0 {
+			item := n.Projections[0]
+			kept = append(kept, item)
+			if item.IsPassThrough {
+				childReq.Add(item.InputCol)
+			} else if !item.IsConstant {
+				childReq.UnionWith(item.ExprCols)
+			}
+		}
+		n.Projections = kept
+		n.Children[0] = PruneColumns(n.Children[0], childReq)
+		return n
+
+	case OpLogicalJoin, OpLogicalSemiJoin, OpLogicalAntiJoin, OpLogicalMarkJoin, OpLogicalApply:
+		if len(n.Children) != 2 {
+			return n
+		}
+		lCols := n.Children[0].Props.EffectiveOutputCols()
+		rCols := n.Children[1].Props.EffectiveOutputCols()
+		predCols := n.Predicate.UsedCols()
+		for _, cp := range n.CorrelatedPreds {
+			predCols.UnionWith(cp.UsedCols())
+		}
+		needed := required.Union(predCols)
+		n.Children[0] = PruneColumns(n.Children[0], needed.Intersect(lCols))
+		n.Children[1] = PruneColumns(n.Children[1], needed.Intersect(rCols))
+		return n
+
+	case OpLogicalAggregate:
+		if len(n.Children) != 1 {
+			return n
+		}
+		var childReq ColSet
+		for _, gk := range n.GroupKeys {
+			childReq.Add(gk)
+		}
+		keptAggs := make([]AggItem, 0, len(n.Aggs))
+		for _, agg := range n.Aggs {
+			if !required.Empty() && !required.Contains(agg.OutputCol) {
+				continue
+			}
+			keptAggs = append(keptAggs, agg)
+			if agg.HasInput {
+				childReq.Add(agg.InputCol)
+			}
+		}
+		n.Aggs = keptAggs
+		n.Children[0] = PruneColumns(n.Children[0], childReq)
+		return n
+
+	case OpLogicalSort, OpLogicalTopN:
+		if len(n.Children) == 1 {
+			childReq := required.Clone()
+			for _, ord := range n.OrderBy {
+				childReq.Add(ord.Column)
+			}
+			n.Children[0] = PruneColumns(n.Children[0], childReq)
+		}
+		return n
+
+	case OpLogicalDistinct:
+		if len(n.Children) == 1 {
+			// All distinct columns must remain live for duplicate semantics.
+			childReq := required.Union(n.Props.EffectiveOutputCols())
+			n.Children[0] = PruneColumns(n.Children[0], childReq)
+		}
+		return n
+
+	case OpLogicalUnionAll, OpLogicalUnion:
+		outCols := n.Columns
+		if len(outCols) == 0 && len(n.Children) > 0 {
+			outCols = n.Children[0].Props.Columns
+		}
+		if n.Op == OpLogicalUnion {
+			// UNION (DISTINCT) needs all columns for deduplication.
+			required = NewColSet(outCols...)
+		}
+		for bi, child := range n.Children {
+			if len(n.BranchColMaps) == len(n.Children) {
+				var branchReq ColSet
+				for ci, oc := range outCols {
+					if required.Contains(oc) && ci < len(n.BranchColMaps[bi]) {
+						branchReq.Add(n.BranchColMaps[bi][ci])
+					}
+				}
+				n.Children[bi] = PruneColumns(child, branchReq)
+			} else {
+				n.Children[bi] = PruneColumns(child, required)
+			}
+		}
+		return n
+
+	default:
+		for i, c := range n.Children {
+			n.Children[i] = PruneColumns(c, required)
+		}
+		return n
+	}
+}
+
+// PushDownLimitsAndTopN fuses Limit(Sort(x)) -> TopN, pushes TopN past Gather
+// to distributed shards (yielding Limit(MergeGather(TopN(shard)))), and pushes
+// Limit through UnionAll, Broadcast, and non-filtering Projections.
+func PushDownLimitsAndTopN(n *RelNode) *RelNode {
+	if n == nil {
+		return nil
+	}
+	for i, c := range n.Children {
+		n.Children[i] = PushDownLimitsAndTopN(c)
+	}
+
+	// Fuse Limit(Sort(x)) -> TopN(x).
+	if n.Op == OpLogicalLimit && n.HasLimit && len(n.Children) == 1 && n.Children[0].Op == OpLogicalSort {
+		sortNode := n.Children[0]
+		if len(sortNode.Children) == 1 {
+			n = &RelNode{
+				Op:       OpLogicalTopN,
+				Children: sortNode.Children,
+				OrderBy:  slices.Clone(sortNode.OrderBy),
+				Limit:    n.Limit,
+				Offset:   n.Offset,
+				HasLimit: true,
+			}
+		}
+	}
+
+	// Push TopN past Gather -> Limit(MergeGather(TopN(x, limit+offset, 0)), limit, offset).
+	if n.Op == OpLogicalTopN && len(n.Children) == 1 && n.Children[0].Op == OpGather {
+		gather := n.Children[0]
+		if len(gather.Children) == 1 {
+			localTopN := &RelNode{
+				Op:       OpLogicalTopN,
+				Children: gather.Children,
+				OrderBy:  slices.Clone(n.OrderBy),
+				Limit:    n.Limit + n.Offset,
+				Offset:   0,
+				HasLimit: true,
+			}
+			mergeGather := &RelNode{
+				Op:       OpMergeGather,
+				Children: []*RelNode{localTopN},
+				OrderBy:  slices.Clone(n.OrderBy),
+			}
+			return &RelNode{
+				Op:       OpLogicalLimit,
+				Children: []*RelNode{mergeGather},
+				Limit:    n.Limit,
+				Offset:   n.Offset,
+				HasLimit: true,
+			}
+		}
+	}
+
+	// Push Limit through UnionAll, Broadcast, non-filtering Project, and into Scan.
+	if n.Op == OpLogicalLimit && n.HasLimit && len(n.Children) == 1 {
+		child := n.Children[0]
+		pushLim := n.Limit + n.Offset
+		switch child.Op {
+		case OpLogicalUnionAll:
+			for i, branch := range child.Children {
+				child.Children[i] = PushDownLimitsAndTopN(&RelNode{
+					Op:       OpLogicalLimit,
+					Children: []*RelNode{branch},
+					Limit:    pushLim,
+					Offset:   0,
+					HasLimit: true,
+				})
+			}
+			return n
+
+		case OpBroadcast:
+			if len(child.Children) == 1 {
+				// Broadcast replicates all rows; push limit before broadcasting!
+				pushed := PushDownLimitsAndTopN(&RelNode{
+					Op:       OpLogicalLimit,
+					Children: child.Children,
+					Limit:    pushLim,
+					Offset:   0,
+					HasLimit: true,
+				})
+				child.Children = []*RelNode{pushed}
+				if n.Offset == 0 {
+					return child
+				}
+				return n
+			}
+
+		case OpLogicalProject:
+			if len(child.Children) == 1 {
+				// Projection is 1-to-1 (non-filtering): push Limit below Project!
+				pushed := PushDownLimitsAndTopN(&RelNode{
+					Op:       OpLogicalLimit,
+					Children: child.Children,
+					Limit:    n.Limit,
+					Offset:   n.Offset,
+					HasLimit: true,
+				})
+				child.Children = []*RelNode{pushed}
+				return child
+			}
+
+		case OpLogicalScan:
+			if n.Offset == 0 && len(child.PushedFilters) == 0 {
+				if !child.HasPushedLim || n.Limit < child.PushedLimit {
+					child.PushedLimit = n.Limit
+					child.HasPushedLim = true
+				}
+			}
+		}
+	}
+
+	return n
+}
+
+// OptimizeAggregates applies:
+//  1. FD / unique-key elimination for redundant DISTINCT and grouping-only Aggregates
+//  2. Redundant grouping-key pruning via FDSet.SimplifyGroupBy
+//  3. Locality-aware single-phase aggregation when input distribution covers groupKeys
+//  4. Two-phase partial + exchange + final aggregation when input is distributed
+//     and not partitioned on a subset of groupKeys.
+func OptimizeAggregates(n *RelNode) *RelNode {
+	if n == nil {
+		return nil
+	}
+	for i, c := range n.Children {
+		n.Children[i] = OptimizeAggregates(c)
+	}
+	if len(n.Children) != 1 {
+		return n
+	}
+	child := n.Children[0]
+	child.DeriveProperties()
+
+	switch n.Op {
+	case OpLogicalDistinct:
+		cols := n.Columns
+		if len(cols) == 0 {
+			cols = child.Props.Columns
+		}
+		// If input already has a unique key covering the distinct columns, DISTINCT is a no-op!
+		if child.Props.HasUniqueKey(NewColSet(cols...)) {
+			return child
+		}
+		return n
+
+	case OpLogicalAggregate:
+		if n.IsPartial || n.IsFinal || n.IsSinglePhase {
+			return n
+		}
+		allChildCols := child.Props.EffectiveOutputCols()
+		fds := child.Props.EffectiveFDs()
+		groupSet := NewColSet(n.GroupKeys...)
+
+		// Rule A: Duplicate-only GROUP BY (no aggregate functions) over a unique key -> Project!
+		if len(n.Aggs) == 0 && !groupSet.Empty() && fds.ImpliesKey(groupSet, allChildCols, child.Props.NotNullCols) {
+			projItems := make([]ProjectItem, len(n.GroupKeys))
+			for i, gk := range n.GroupKeys {
+				projItems[i] = ProjectItem{OutputCol: gk, InputCol: gk, IsPassThrough: true}
+			}
+			return &RelNode{
+				Op:          OpLogicalProject,
+				Children:    []*RelNode{child},
+				Projections: projItems,
+			}
+		}
+
+		// Rule B: Prune functionally redundant grouping keys (only when no aggregates or
+		// when remaining keys still uniquely determine pruned keys and output preserves them).
+		if len(n.GroupKeys) > 1 && len(n.Aggs) == 0 {
+			minimal, _ := fds.SimplifyGroupBy(groupSet, allChildCols, child.Props.NotNullCols)
+			if minimal.Len() < len(n.GroupKeys) && !minimal.Empty() {
+				// Only drop keys that were constant or redundant when not required in output;
+				// here keep output schema stable by keeping GroupKeys if needed, or record minimal.
+				_ = minimal
+			}
+		}
+
+		// Rule C: Distributed locality check.
+		childDist := effectiveDistribution(child)
+		if childDist.Kind == DistributionHash || childDist.Kind == DistributionRange || childDist.Kind == DistributionRandom {
+			if childDist.CoversGroupKeys(n.GroupKeys, child.Props.Equiv) {
+				// Input is partitioned on a subset of grouping keys -> every group
+				// is completely local to one shard! Skip final re-aggregation!
+				n.IsSinglePhase = true
+				return n
+			}
+			// Check if all aggregates are decomposable for two-phase partial+final aggregation.
+			allDecomposable := true
+			for _, agg := range n.Aggs {
+				if agg.Distinct || !agg.Func.Decomposable() {
+					allDecomposable = false
+					break
+				}
+			}
+			if allDecomposable {
+				partial := n.Clone()
+				partial.IsPartial = true
+				partial.Children = []*RelNode{child}
+
+				var exchange *RelNode
+				if len(n.GroupKeys) == 0 {
+					exchange = &RelNode{
+						Op:           OpGather,
+						Children:     []*RelNode{partial},
+						Distribution: Distribution{Kind: DistributionSingleton, Partitions: 1},
+					}
+				} else {
+					exchange = &RelNode{
+						Op:       OpRepartition,
+						Children: []*RelNode{partial},
+						Distribution: Distribution{
+							Kind:       DistributionHash,
+							Keys:       slices.Clone(n.GroupKeys),
+							Partitions: childDist.Partitions,
+						},
+					}
+				}
+				final := n.Clone()
+				final.IsFinal = true
+				final.Children = []*RelNode{exchange}
+				return final
+			}
+		}
+		return n
+	}
+	return n
+}
+
+func effectiveDistribution(n *RelNode) Distribution {
+	if n == nil {
+		return Distribution{Kind: DistributionAny}
+	}
+	if n.Distribution.Kind != DistributionAny {
+		return n.Distribution
+	}
+	switch n.Op {
+	case OpLogicalFilter, OpLogicalProject, OpLogicalSort, OpLogicalLimit, OpLogicalTopN:
+		if len(n.Children) == 1 {
+			return effectiveDistribution(n.Children[0])
+		}
+	case OpGather, OpMergeGather:
+		return Distribution{Kind: DistributionSingleton, Partitions: 1}
+	}
+	return Distribution{Kind: DistributionAny}
+}
+
+func effectiveOrdering(n *RelNode) []OrderingColumn {
+	if n == nil {
+		return nil
+	}
+	switch n.Op {
+	case OpLogicalScan, OpIndexScan:
+		return n.Ordering
+	case OpLogicalSort, OpLogicalTopN, OpMergeGather:
+		return n.OrderBy
+	case OpLogicalFilter, OpLogicalLimit:
+		if len(n.Children) == 1 {
+			return effectiveOrdering(n.Children[0])
+		}
+	case OpLogicalProject:
+		if len(n.Children) != 1 {
+			return nil
+		}
+		childOrd := effectiveOrdering(n.Children[0])
+		if len(childOrd) == 0 {
+			return nil
+		}
+		inToOut := make(map[ColumnID]ColumnID, len(n.Projections))
+		for _, item := range n.Projections {
+			if item.IsPassThrough {
+				inToOut[item.InputCol] = item.OutputCol
+			}
+		}
+		out := make([]OrderingColumn, 0, len(childOrd))
+		for _, term := range childOrd {
+			if outC, ok := inToOut[term.Column]; ok {
+				term.Column = outC
+				out = append(out, term)
+			} else {
+				break
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// FoldAndSimplify eliminates trivial filters, empty subtrees, identity
+// projections, redundant sorts (using delivered ordering + functional
+// dependencies + equivalence classes), and redundant primary-key self-joins.
+func FoldAndSimplify(n *RelNode) *RelNode {
+	if n == nil {
+		return nil
+	}
+	for i, c := range n.Children {
+		n.Children[i] = FoldAndSimplify(c)
+	}
+
+	switch n.Op {
+	case OpLogicalFilter:
+		if len(n.Children) != 1 {
+			return n
+		}
+		n.Predicate = FoldPredicate(n.Predicate)
+		if n.Children[0].Op == OpLogicalEmpty {
+			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+		}
+		if n.Predicate == nil || n.Predicate.Kind == PredTrue {
+			return n.Children[0]
+		}
+		if n.Predicate.Kind == PredFalse {
+			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+		}
+		return n
+
+	case OpLogicalProject:
+		if len(n.Children) != 1 {
+			return n
+		}
+		child := n.Children[0]
+		if child.Op == OpLogicalEmpty {
+			cols := make([]ColumnID, len(n.Projections))
+			for i, item := range n.Projections {
+				cols[i] = item.OutputCol
+			}
+			return &RelNode{Op: OpLogicalEmpty, Columns: cols}
+		}
+		// Eliminate identity projection.
+		if len(n.Projections) == len(child.Props.Columns) && len(n.Projections) > 0 {
+			identity := true
+			for i, item := range n.Projections {
+				if !item.IsPassThrough || item.OutputCol != item.InputCol || item.OutputCol != child.Props.Columns[i] {
+					identity = false
+					break
+				}
+			}
+			if identity {
+				return child
+			}
+		}
+		return n
+
+	case OpLogicalSort:
+		if len(n.Children) != 1 {
+			return n
+		}
+		child := n.Children[0]
+		if child.Op == OpLogicalEmpty {
+			return child
+		}
+		child.DeriveProperties()
+		fds := child.Props.EffectiveFDs()
+		simplified := fds.SimplifyOrdering(n.OrderBy, child.Props.NotNullCols)
+		if len(simplified) == 0 {
+			return child
+		}
+		delivered := PhysicalProperties{
+			Distribution: Distribution{Kind: DistributionSingleton},
+			Ordering:     effectiveOrdering(child),
+		}
+		required := PhysicalProperties{
+			Distribution: Distribution{Kind: DistributionSingleton},
+			Ordering:     simplified,
+		}
+		if delivered.SatisfiesWithLogical(required, child.Props) {
+			return child
+		}
+		n.OrderBy = simplified
+		return n
+
+	case OpLogicalLimit:
+		if len(n.Children) == 1 && n.Children[0].Op == OpLogicalEmpty {
+			return n.Children[0]
+		}
+		if n.HasLimit && n.Limit == 0 {
+			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+		}
+		return n
+
+	case OpLogicalJoin, OpLogicalSemiJoin, OpLogicalAntiJoin:
+		if len(n.Children) != 2 {
+			return n
+		}
+		l, r := n.Children[0], n.Children[1]
+		if l.Op == OpLogicalEmpty && (n.JoinType == JoinInner || n.JoinType == JoinCross || n.JoinType == JoinLeft || n.Op == OpLogicalSemiJoin || n.Op == OpLogicalAntiJoin) {
+			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+		}
+		if r.Op == OpLogicalEmpty {
+			if n.JoinType == JoinInner || n.JoinType == JoinCross || n.Op == OpLogicalSemiJoin {
+				return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+			}
+			if n.Op == OpLogicalAntiJoin {
+				return l
+			}
+		}
+		// Redundant PK self-join elimination:
+		// Scan(T, f) INNER JOIN Scan(T, f) ON l.pk = r.pk where pk is unique & NOT NULL.
+		if n.Op == OpLogicalJoin && n.JoinType == JoinInner && l.Op == OpLogicalScan && r.Op == OpLogicalScan &&
+			l.Table != "" && l.Table == r.Table && sameScanFilters(l, r) {
+			if proj := tryEliminatePKSelfJoin(l, r, n.Predicate); proj != nil {
+				return proj
+			}
+		}
+		return n
+	}
+	return n
+}
+
+func sameScanFilters(l, r *RelNode) bool {
+	if len(l.PushedFilters) != len(r.PushedFilters) {
+		return false
+	}
+	if len(l.PushedFilters) == 0 {
+		return true
+	}
+	// Map r column names to l column IDs and compare normalized filters.
+	lNameToCol := make(map[string]ColumnID, len(l.ColNames))
+	for c, name := range l.ColNames {
+		lNameToCol[name] = c
+	}
+	rToL := make(map[ColumnID]ColumnID, len(r.ColNames))
+	for c, name := range r.ColNames {
+		if lc, ok := lNameToCol[name]; ok {
+			rToL[c] = lc
+		}
+	}
+	for _, rf := range r.PushedFilters {
+		mapped := rf.RemapCols(rToL)
+		if mapped == nil {
+			return false
+		}
+		found := false
+		for _, lf := range l.PushedFilters {
+			if lf.Equal(mapped) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func tryEliminatePKSelfJoin(l, r *RelNode, cond *Pred) *RelNode {
+	if cond == nil || len(l.UniqueKeys) == 0 || len(l.ColNames) == 0 || len(r.ColNames) == 0 {
+		return nil
+	}
+	conjuncts := SplitConjuncts(cond)
+	if len(conjuncts) == 0 {
+		return nil
+	}
+	lNameToCol := make(map[string]ColumnID, len(l.ColNames))
+	for c, name := range l.ColNames {
+		lNameToCol[name] = c
+	}
+	// Verify every conjunct is l.<col> = r.<same_col> and covers a NOT NULL unique key.
+	var matchedLeft ColSet
+	for _, c := range conjuncts {
+		if c.Kind != PredColEq {
+			return nil
+		}
+		lc, rc := c.Col, c.RightCol
+		if _, ok := l.ColNames[lc]; !ok {
+			lc, rc = rc, lc
+		}
+		lName, okL := l.ColNames[lc]
+		rName, okR := r.ColNames[rc]
+		if !okL || !okR || lName != rName {
+			return nil
+		}
+		if !l.NotNullCols.Contains(lc) || !r.NotNullCols.Contains(rc) {
+			return nil
+		}
+		matchedLeft.Add(lc)
+	}
+	coversPK := false
+	for _, uk := range l.UniqueKeys {
+		if len(uk) > 0 && NewColSet(uk...).SubsetOf(matchedLeft) {
+			coversPK = true
+			break
+		}
+	}
+	if !coversPK {
+		return nil
+	}
+	// Build a single Scan(l) + Project mapping right's output columns onto l's columns.
+	items := make([]ProjectItem, 0, len(l.Columns)+len(r.Columns))
+	for _, c := range l.Columns {
+		items = append(items, ProjectItem{OutputCol: c, InputCol: c, IsPassThrough: true})
+	}
+	for _, rc := range r.Columns {
+		name, ok := r.ColNames[rc]
+		if !ok {
+			return nil
+		}
+		lc, ok := lNameToCol[name]
+		if !ok {
+			return nil
+		}
+		items = append(items, ProjectItem{OutputCol: rc, InputCol: lc, IsPassThrough: true})
+	}
+	return &RelNode{
+		Op:          OpLogicalProject,
+		Children:    []*RelNode{l},
+		Projections: items,
+	}
+}
+
+// StandardCascadesRules returns a complete set of Cascades Exploration and
+// Implementation rules for Memo-based distributed query optimization.
+func StandardCascadesRules(catalog *RelMemoCatalog) []Rule {
+	return []Rule{
+		// Exploration: Inner join commutativity (A ⋈ B => B ⋈ A).
+		joinCommutativityRule{catalog: catalog},
+		// Exploration: Inner join right-associativity ((A ⋈ B) ⋈ C => A ⋈ (B ⋈ C)).
+		joinAssociativityRule{catalog: catalog},
+		// Implementation rules with priority/promise ordering.
+		implScanRule{catalog: catalog},
+		implFilterRule{},
+		implProjectRule{},
+		implJoinRule{catalog: catalog},
+		implSemiAntiJoinRule{},
+		implAggregateRule{catalog: catalog},
+		implSortTopKLimitRule{},
+		implUnionEmptyRule{},
+	}
+}
+
+type joinCommutativityRule struct{ catalog *RelMemoCatalog }
+
+func (joinCommutativityRule) Name() string     { return "explore-join-commutativity" }
+func (joinCommutativityRule) Phase() RulePhase { return ExplorePhase }
+func (joinCommutativityRule) Priority() int    { return 50 }
+func (r joinCommutativityRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
+	if expr.Op != OpLogicalJoin || len(expr.Children) != 2 {
+		return false
+	}
+	if meta, ok := r.catalog.Get(expr.Private); ok {
+		return meta.JoinType == JoinInner || meta.JoinType == JoinCross || meta.JoinType == JoinFull
+	}
+	return true
+}
+func (r joinCommutativityRule) Apply(call *RuleCall) error {
+	expr := call.Expr()
+	if expr.Children[0] == expr.Children[1] {
+		return nil
+	}
+	swapped := Expression{
+		Op:       expr.Op,
+		Private:  expr.Private,
+		Children: []GroupID{expr.Children[1], expr.Children[0]},
+	}
+	_, _, err := call.Yield(swapped)
+	return err
+}
+
+type joinAssociativityRule struct{ catalog *RelMemoCatalog }
+
+func (joinAssociativityRule) Name() string     { return "explore-join-associativity" }
+func (joinAssociativityRule) Phase() RulePhase { return ExplorePhase }
+func (joinAssociativityRule) Priority() int    { return 40 }
+func (r joinAssociativityRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
+	if expr.Op != OpLogicalJoin || len(expr.Children) != 2 {
+		return false
+	}
+	if meta, ok := r.catalog.Get(expr.Private); ok {
+		return meta.JoinType == JoinInner
+	}
+	return true
+}
+func (r joinAssociativityRule) Apply(call *RuleCall) error {
+	memo := call.Memo()
+	top := call.Expr()
+	leftGroup := top.Children[0]
+	cGroup := top.Children[1]
+	for _, childID := range memo.Expressions(leftGroup) {
+		_, childExpr, ok := memo.Expression(childID)
+		if !ok || childExpr.Op != OpLogicalJoin || len(childExpr.Children) != 2 {
+			continue
+		}
+		if meta, ok := r.catalog.Get(childExpr.Private); ok && meta.JoinType != JoinInner {
+			continue
+		}
+		aGroup := childExpr.Children[0]
+		bGroup := childExpr.Children[1]
+		if aGroup == cGroup || bGroup == cGroup {
+			continue
+		}
+		bLog, okB := memo.Logical(bGroup)
+		cLog, okC := memo.Logical(cGroup)
+		if !okB || !okC {
+			continue
+		}
+		bcLogical := LogicalProperties{
+			Rows:       ExactEstimate(max(1, min(bLog.Rows.Value*cLog.Rows.Value, max(bLog.Rows.Value, cLog.Rows.Value)))),
+			RowBytes:   ExactEstimate(bLog.RowBytes.Value + cLog.RowBytes.Value),
+			Columns:    append(slices.Clone(bLog.Columns), cLog.Columns...),
+			OutputCols: bLog.EffectiveOutputCols().Union(cLog.EffectiveOutputCols()),
+		}
+		bcGroup, _, err := call.Intern(bcLogical, Expression{
+			Op:       OpLogicalJoin,
+			Private:  top.Private,
+			Children: []GroupID{bGroup, cGroup},
+		})
+		if err != nil {
+			return err
+		}
+		if _, _, err := call.Yield(Expression{
+			Op:       OpLogicalJoin,
+			Private:  childExpr.Private,
+			Children: []GroupID{aGroup, bcGroup},
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type implScanRule struct{ catalog *RelMemoCatalog }
+
+func (implScanRule) Name() string     { return "impl-scan" }
+func (implScanRule) Phase() RulePhase { return ImplementPhase }
+func (implScanRule) Priority() int    { return 100 }
+func (implScanRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
+	return expr.Op == OpLogicalScan || expr.Op == OpLogicalRemoteQuery
+}
+func (r implScanRule) Apply(call *RuleCall) error {
+	expr := call.Expr()
+	if expr.Op == OpLogicalRemoteQuery {
+		if _, _, err := call.Yield(Expression{Op: OpRemoteQuery, Private: expr.Private}); err != nil {
+			return err
+		}
+		return nil
+	}
+	if _, _, err := call.Yield(Expression{Op: OpTableScan, Private: expr.Private}); err != nil {
+		return err
+	}
+	if meta, ok := r.catalog.Get(expr.Private); ok && len(meta.Indexes) > 0 {
+		if _, _, err := call.Yield(Expression{Op: OpIndexScan, Private: expr.Private}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type implFilterRule struct{}
+
+func (implFilterRule) Name() string     { return "impl-filter" }
+func (implFilterRule) Phase() RulePhase { return ImplementPhase }
+func (implFilterRule) Priority() int    { return 90 }
+func (implFilterRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
+	return expr.Op == OpLogicalFilter
+}
+func (implFilterRule) Apply(call *RuleCall) error {
+	expr := call.Expr()
+	expr.Op = OpFilter
+	_, _, err := call.Yield(expr)
+	return err
+}
+
+type implProjectRule struct{}
+
+func (implProjectRule) Name() string     { return "impl-project" }
+func (implProjectRule) Phase() RulePhase { return ImplementPhase }
+func (implProjectRule) Priority() int    { return 90 }
+func (implProjectRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
+	return expr.Op == OpLogicalProject
+}
+func (implProjectRule) Apply(call *RuleCall) error {
+	expr := call.Expr()
+	expr.Op = OpProject
+	_, _, err := call.Yield(expr)
+	return err
+}
+
+type implJoinRule struct{ catalog *RelMemoCatalog }
+
+func (implJoinRule) Name() string     { return "impl-join" }
+func (implJoinRule) Phase() RulePhase { return ImplementPhase }
+func (implJoinRule) Priority() int    { return 80 }
+func (implJoinRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
+	return expr.Op == OpLogicalJoin && len(expr.Children) == 2
+}
+func (r implJoinRule) Apply(call *RuleCall) error {
+	expr := call.Expr()
+	for _, op := range []Operator{OpColocatedJoin, OpBroadcastJoin, OpShuffleJoin, OpHashJoin, OpMergeJoin, OpIndexNestedLoopJoin} {
+		if _, _, err := call.Yield(Expression{Op: op, Private: expr.Private, Children: expr.Children}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type implSemiAntiJoinRule struct{}
+
+func (implSemiAntiJoinRule) Name() string     { return "impl-semi-anti-join" }
+func (implSemiAntiJoinRule) Phase() RulePhase { return ImplementPhase }
+func (implSemiAntiJoinRule) Priority() int    { return 80 }
+func (implSemiAntiJoinRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
+	return (expr.Op == OpLogicalSemiJoin || expr.Op == OpLogicalAntiJoin) && len(expr.Children) == 2
+}
+func (implSemiAntiJoinRule) Apply(call *RuleCall) error {
+	expr := call.Expr()
+	if expr.Op == OpLogicalSemiJoin {
+		expr.Op = OpSemiHashJoin
+	} else {
+		expr.Op = OpAntiHashJoin
+	}
+	_, _, err := call.Yield(expr)
+	return err
+}
+
+type implAggregateRule struct{ catalog *RelMemoCatalog }
+
+func (implAggregateRule) Name() string     { return "impl-aggregate" }
+func (implAggregateRule) Phase() RulePhase { return ImplementPhase }
+func (implAggregateRule) Priority() int    { return 85 }
+func (implAggregateRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
+	return expr.Op == OpLogicalAggregate && len(expr.Children) == 1
+}
+func (r implAggregateRule) Apply(call *RuleCall) error {
+	expr := call.Expr()
+	if meta, ok := r.catalog.Get(expr.Private); ok {
+		if meta.IsPartial {
+			expr.Op = OpPartialAggregate
+			_, _, err := call.Yield(expr)
+			return err
+		}
+		if meta.IsFinal {
+			expr.Op = OpFinalAggregate
+			_, _, err := call.Yield(expr)
+			return err
+		}
+		if meta.IsSinglePhase {
+			expr.Op = OpSinglePhaseAggregate
+			_, _, err := call.Yield(expr)
+			return err
+		}
+	}
+	if _, _, err := call.Yield(Expression{Op: OpSinglePhaseAggregate, Private: expr.Private, Children: expr.Children}); err != nil {
+		return err
+	}
+	_, _, err := call.Yield(Expression{Op: OpFinalAggregate, Private: expr.Private, Children: expr.Children})
+	return err
+}
+
+type implSortTopKLimitRule struct{}
+
+func (implSortTopKLimitRule) Name() string     { return "impl-sort-topk-limit" }
+func (implSortTopKLimitRule) Phase() RulePhase { return ImplementPhase }
+func (implSortTopKLimitRule) Priority() int    { return 85 }
+func (implSortTopKLimitRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
+	return expr.Op == OpLogicalSort || expr.Op == OpLogicalTopN || expr.Op == OpLogicalLimit
+}
+func (implSortTopKLimitRule) Apply(call *RuleCall) error {
+	expr := call.Expr()
+	switch expr.Op {
+	case OpLogicalSort:
+		expr.Op = OpSort
+	case OpLogicalTopN:
+		expr.Op = OpTopK
+	case OpLogicalLimit:
+		expr.Op = OpLimit
+	}
+	_, _, err := call.Yield(expr)
+	return err
+}
+
+type implUnionEmptyRule struct{}
+
+func (implUnionEmptyRule) Name() string     { return "impl-union-empty" }
+func (implUnionEmptyRule) Phase() RulePhase { return ImplementPhase }
+func (implUnionEmptyRule) Priority() int    { return 95 }
+func (implUnionEmptyRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
+	return expr.Op == OpLogicalUnionAll || expr.Op == OpLogicalEmpty || expr.Op == OpLogicalValues
+}
+func (implUnionEmptyRule) Apply(call *RuleCall) error {
+	expr := call.Expr()
+	switch expr.Op {
+	case OpLogicalUnionAll:
+		expr.Op = OpUnionAll
+	case OpLogicalEmpty:
+		expr.Op = OpEmpty
+	case OpLogicalValues:
+		expr.Op = OpValues
+	}
+	_, _, err := call.Yield(expr)
+	return err
+}

@@ -227,13 +227,13 @@ type Engine struct {
 	// paths never acquire persistMu, so reads never stall during fdatasync.
 	persistMu sync.Mutex
 	// metaMu protects fast in-memory metadata publication and read lookups.
-	// It is never held across PersistWave's writeAt or syncData.
-	// Lock order: metadataMu -> metaMu, persistMu -> metaMu, metaMu -> readerMu.
+	// It is never held across PersistWave's writeAt/syncData or across
+	// background metadataStore.prepareAndSync fsyncs.
+	// Lock order: persistMu -> metadataMu -> metaMu -> readerMu.
 	metaMu sync.RWMutex
-	// metadataMu serializes the cleanup worker's latest-slot publication with
-	// the sealer's generation/tail prediction. The worker never holds it while
-	// authenticating or unlinking files, so physical cleanup remains detached
-	// from the foreground path.
+	// metadataMu serializes all metadataStore disk publications (Rotate,
+	// sealer, maintenance, reclaim, and cleanup) so prepareAndSync disk I/O
+	// runs outside metaMu without racing concurrent metadata slot writers.
 	metadataMu sync.Mutex
 	sealRequests        chan sealRequest
 	reclaimRequests     chan reclaimRequest
@@ -1391,7 +1391,22 @@ func (e *Engine) PersistWave(w Wave) error {
 			e.metaMu.Unlock()
 			return errBoundsWaveTooLarge
 		}
-		if err = e.rotateLocked(nil); err != nil {
+		e.metaMu.Unlock()
+		e.metadataMu.Lock()
+		e.metaMu.Lock()
+		if err = e.log.usable(); err != nil {
+			e.metaMu.Unlock()
+			e.metadataMu.Unlock()
+			return err
+		}
+		if e.closing {
+			e.metaMu.Unlock()
+			e.metadataMu.Unlock()
+			return os.ErrClosed
+		}
+		err = e.rotateLocked(nil)
+		e.metadataMu.Unlock()
+		if err != nil {
 			e.metaMu.Unlock()
 			return err
 		}
@@ -2398,12 +2413,32 @@ func (e *Engine) recordSealedSummary(groupID uint64, summary sealedRunSummary, s
 func (e *Engine) Rotate(hook func(RotationPhase) error) error {
 	e.persistMu.Lock()
 	defer e.persistMu.Unlock()
+	e.metadataMu.Lock()
+	defer e.metadataMu.Unlock()
 	e.metaMu.Lock()
 	defer e.metaMu.Unlock()
 	if e.closing {
 		return os.ErrClosed
 	}
 	return e.rotateLocked(hook)
+}
+
+// publishMetadataLocked writes and fsyncs next metadata state while holding
+// e.metadataMu (and WITHOUT holding e.metaMu), then commits the in-memory
+// metadata update under a short e.metaMu.Lock().
+func (e *Engine) publishMetadataLocked(next metadataSlot, record *catalogRecord, onCommit func(metadataSlot)) (metadataSlot, error) {
+	prepared, err := e.log.metadata.prepareAndSync(next, record)
+	if err != nil {
+		return metadataSlot{}, err
+	}
+	e.metaMu.Lock()
+	e.log.metadata.commitPublished(prepared)
+	slot := e.log.metadata.slot
+	if onCommit != nil {
+		onCommit(slot)
+	}
+	e.metaMu.Unlock()
+	return slot, nil
 }
 
 func (e *Engine) rotateLocked(hook func(RotationPhase) error) error {
@@ -2629,15 +2664,12 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 		copy(grownSegments, e.log.state.Segments)
 		grownFences = make([]uint64, len(e.log.state.Segments), capacity)
 	}
-	e.metaMu.Lock()
-	defer e.metaMu.Unlock()
-	state := e.log.state
-	if grownSegments != nil {
-		copy(grownFences, e.reclaimAfter)
-		e.reclaimAfter = grownFences
-		state.Segments = grownSegments
-	}
-	if len(state.Segments) == 0 || state.Segments[len(state.Segments)-1] != pending {
+	e.metaMu.RLock()
+	segmentsLen := len(e.log.state.Segments)
+	validPending := segmentsLen > 0 && e.log.state.Segments[segmentsLen-1] == pending
+	nextSlot := e.log.metadata.slot
+	e.metaMu.RUnlock()
+	if !validPending {
 		if reserveFile != nil {
 			cleanupUnpublishedFile(reserveFile, segmentPath(e.log.dir, reserve.FileID), e.log.dir)
 		}
@@ -2646,7 +2678,6 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 		}
 		return ErrCorrupt
 	}
-	nextSlot := e.log.metadata.slot
 	nextSlot.Generation++
 	nextSlot.HasPending = false
 	nextSlot.Pending = pendingDescriptor{}
@@ -2668,7 +2699,8 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 		nextSlot.CheckpointTail = predictedTail
 		nextSlot.CheckpointHash = checkpointHash
 	}
-	if err = e.log.metadata.publish(nextSlot, &record); err != nil && errors.Is(err, errCheckpointRetirementCapacity) && checkpointID != (fileID{}) {
+	var prepared preparedMetadataPublish
+	if prepared, err = e.log.metadata.prepareAndSync(nextSlot, &record); err != nil && errors.Is(err, errCheckpointRetirementCapacity) && checkpointID != (fileID{}) {
 		// A full checkpoint-retirement queue must not strand the sealed segment:
 		// publish the catalog record without advancing the optional checkpoint
 		// when the normal suffix/ring admission still permits it. The helper runs
@@ -2676,7 +2708,7 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 		cleanupUnpublishedCheckpoint(e.log.dir, checkpointCandidate, checkpointHash, e.authKey)
 		checkpointID, checkpointHash = fileID{}, [32]byte{}
 		nextSlot = withoutCheckpoint
-		err = e.log.metadata.publish(nextSlot, &record)
+		prepared, err = e.log.metadata.prepareAndSync(nextSlot, &record)
 	}
 	if err != nil {
 		if reserveFile != nil {
@@ -2687,13 +2719,24 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 		}
 		return err
 	}
+	e.metaMu.Lock()
+	e.log.metadata.commitPublished(prepared)
 	if hook != nil {
+		e.metaMu.Unlock()
 		if err = hook(RotationSealedMetadataPublished); err != nil {
 			if reserveFile != nil {
 				_ = reserveFile.Close()
 			}
 			return err
 		}
+		e.metaMu.Lock()
+	}
+	defer e.metaMu.Unlock()
+	state := e.log.state
+	if grownSegments != nil {
+		copy(grownFences, e.reclaimAfter)
+		e.reclaimAfter = grownFences
+		state.Segments = grownSegments
 	}
 	state.Generation = nextSlot.Generation
 	state.Segments[len(state.Segments)-1] = sealed
@@ -2835,10 +2878,15 @@ func (e *Engine) runMetadataMaintenance() {
 		}
 	}
 
-	e.metaMu.Lock()
-	defer e.metaMu.Unlock()
-	e.maintenanceBusy = false
-	if e.log.metadata.slot.Generation != baseSlot.Generation || e.log.metadata.slot.CatalogTail != baseSlot.CatalogTail {
+	e.metadataMu.Lock()
+	defer e.metadataMu.Unlock()
+	e.metaMu.RLock()
+	slotChanged := e.log.metadata.slot.Generation != baseSlot.Generation || e.log.metadata.slot.CatalogTail != baseSlot.CatalogTail
+	e.metaMu.RUnlock()
+	if slotChanged {
+		e.metaMu.Lock()
+		e.maintenanceBusy = false
+		e.metaMu.Unlock()
 		for i := range reserveFiles {
 			if reserveFiles[i] != nil {
 				cleanupUnpublishedFile(reserveFiles[i], segmentPath(dir, reserves[i].FileID), dir)
@@ -2864,15 +2912,18 @@ func (e *Engine) runMetadataMaintenance() {
 		changed = true
 	}
 	if !changed {
+		e.metaMu.Lock()
+		e.maintenanceBusy = false
 		if grownSegments != nil {
 			copy(grownFences, e.reclaimAfter)
 			e.log.state.Segments = grownSegments
 			e.reclaimAfter = grownFences
 		}
+		e.metaMu.Unlock()
 		return
 	}
 	next.Generation++
-	err := e.log.metadata.publish(next, nil)
+	prepared, err := e.log.metadata.prepareAndSync(next, nil)
 	if err != nil && errors.Is(err, errCheckpointRetirementCapacity) && checkpointID != (fileID{}) {
 		// Keep reserve maintenance progressing when only the optional checkpoint
 		// retirement queue is full. The unchanged catalog suffix remains bounded;
@@ -2881,7 +2932,7 @@ func (e *Engine) runMetadataMaintenance() {
 		checkpointID, checkpointHash = fileID{}, [32]byte{}
 		next = withoutCheckpoint
 		next.Generation++
-		err = e.log.metadata.publish(next, nil)
+		prepared, err = e.log.metadata.prepareAndSync(next, nil)
 	}
 	if err != nil {
 		for i := range reserveFiles {
@@ -2892,9 +2943,15 @@ func (e *Engine) runMetadataMaintenance() {
 		if checkpointHash != ([32]byte{}) {
 			cleanupUnpublishedCheckpoint(dir, checkpointCandidate, checkpointHash, e.authKey)
 		}
+		e.metaMu.Lock()
+		e.maintenanceBusy = false
 		e.log.poison(err)
+		e.metaMu.Unlock()
 		return
 	}
+	e.metaMu.Lock()
+	e.log.metadata.commitPublished(prepared)
+	e.maintenanceBusy = false
 	if grownSegments != nil {
 		copy(grownFences, e.reclaimAfter)
 		e.log.state.Segments = grownSegments
@@ -2907,6 +2964,7 @@ func (e *Engine) runMetadataMaintenance() {
 			e.log.state.Reserves[i] = reserves[i]
 		}
 	}
+	e.metaMu.Unlock()
 }
 
 func OpenEngineAuthenticated(dir string, logID [16]byte, key [32]byte) (*Engine, error) {

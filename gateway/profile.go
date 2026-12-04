@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"errors"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -24,7 +23,7 @@ const (
 
 // ErrReadStaleness reports a ReadStale profile whose staleness bound is below
 // MinReadStaleness, or whose cut cannot be represented.
-var ErrReadStaleness = errors.New("gateway: ReadStale staleness is below the servable minimum")
+var ErrReadStaleness = sqlStateError{code: "22023", msg: "gateway: ReadStale staleness is below the servable minimum"}
 
 // The operational profiles that layer a workload class over the core
 // distribution.RouteAdmission contract. The router itself carries no workload

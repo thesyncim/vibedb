@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"slices"
 	"strconv"
@@ -78,6 +79,8 @@ type session struct {
 	cancelActive      bool
 	cancelShutdown    bool
 	cancelBackend     func()
+	directCancel      context.CancelFunc
+	directCtx         context.Context
 	statementTimeout  time.Duration
 	statementDeadline time.Time
 	statementTimer    *time.Timer
@@ -235,6 +238,8 @@ const directPreparedCacheMaxEntries = 32
 // (layoutEpoch). Each pooled session is owned by at most one goroutine at a
 // time, so its cache needs no lock.
 type directExecWork struct {
+	ctx      context.Context
+	timeout  time.Duration
 	text     string
 	rawSQL   string
 	kind     sqlast.Kind
@@ -280,23 +285,35 @@ func (p *directPooledSession) workerLoop() {
 		p.resKind = 0
 		p.resRows = 0
 		p.resErr = nil
+		execCtx := job.ctx
+		if execCtx == nil {
+			execCtx = context.Background()
+		}
+		var cancelTimeout context.CancelFunc
+		if job.timeout > 0 {
+			execCtx, cancelTimeout = context.WithTimeout(execCtx, job.timeout)
+		}
 		for attempt := 0; ; attempt++ {
+			if err := execCtx.Err(); err != nil {
+				p.resErr = err
+				break
+			}
 			var (
 				prepared BackendStatement
 				cached   bool
 				prepErr  error
 			)
 			if attempt == 0 {
-				prepared, cached, prepErr = p.getOrPrepare(context.Background(), job.text)
+				prepared, cached, prepErr = p.getOrPrepare(execCtx, job.text)
 			} else {
 				p.evict(job.text)
-				prepared, prepErr = p.sess.Prepare(context.Background(), job.text)
+				prepared, prepErr = p.sess.Prepare(execCtx, job.text)
 			}
 			if prepErr != nil {
 				p.resErr = prepErr
 				break
 			}
-			result, execErr := prepared.Exec(context.Background(), job.args)
+			result, execErr := prepared.Exec(execCtx, job.args)
 			if execErr == nil {
 				if !cached {
 					if reuser, ok := prepared.(BackendStatementParseReuser); ok && reuser.ReusableForParse() {
@@ -315,12 +332,19 @@ func (p *directPooledSession) workerLoop() {
 			} else {
 				_ = prepared.Close()
 			}
+			if execCtx.Err() != nil {
+				p.resErr = execCtx.Err()
+				break
+			}
 			if pg, ok := classifiedProtocolError(asPGErrorIn(execErr, job.text)); ok &&
 				pg.code == sqlstateSerializationFailure && attempt < maxSerializationRetries {
 				continue
 			}
 			p.resErr = execErr
 			break
+		}
+		if cancelTimeout != nil {
+			cancelTimeout()
 		}
 		p.doneCh <- struct{}{}
 	}
@@ -428,8 +452,33 @@ type pendingDirectExec struct {
 	// pooled and text apply only to pendingDirectExecResult.
 	pooled *directPooledSession
 	text   string
+	// conflict metadata prevents out-of-order execution of dependent writes
+	// across pooled backend sessions while preserving parallelism for
+	// provably disjoint single-key operations.
+	conflictTable  string
+	conflictKind   sqlast.Kind
+	conflictKeyCol string
+	conflictKeyVal string
+	conflictHasKey bool
 	// txStatus applies only to pendingDirectReadyForQuery.
 	txStatus byte
+}
+
+type directPipelineKeySource uint8
+
+const (
+	directPipelineKeyUnknown directPipelineKeySource = iota
+	directPipelineKeyParam
+	directPipelineKeyLiteral
+)
+
+type directPipelineSpec struct {
+	table      string
+	kind       sqlast.Kind
+	keyCol     string
+	keySource  directPipelineKeySource
+	keyParam   int
+	keyLiteral string
 }
 
 // A prepared is one prepared statement.
@@ -454,6 +503,7 @@ type prepared struct {
 	// reporting the error, so the deferred and immediate paths always answer
 	// every message in the order it arrived.
 	pipelineDeferred bool
+	pipelineSpec     directPipelineSpec
 	// retainedBytes is this statement's charge against the session-wide
 	// prepared-input bound: its statement name, SQL text, parameter OIDs,
 	// PostgreSQL placeholder mappings/roles/types, and conservative retained
@@ -686,6 +736,9 @@ func (s *session) cancel() {
 	if s.cancelBackend != nil {
 		s.cancelBackend()
 	}
+	if s.directCancel != nil {
+		s.directCancel()
+	}
 }
 
 // shutdownCancel is stronger than a protocol CancelRequest: Close must also
@@ -698,6 +751,9 @@ func (s *session) shutdownCancel() {
 	s.queryCancel.Cancel()
 	if s.cancelBackend != nil {
 		s.cancelBackend()
+	}
+	if s.directCancel != nil {
+		s.directCancel()
 	}
 	s.cancelMu.Unlock()
 }
@@ -747,6 +803,9 @@ func (s *session) triggerStatementTimeout() {
 	s.queryCancel.Cancel()
 	if s.cancelBackend != nil {
 		s.cancelBackend()
+	}
+	if s.directCancel != nil {
+		s.directCancel()
 	}
 }
 
@@ -897,6 +956,11 @@ func (s *session) release() {
 	if s.statementTimer != nil {
 		s.statementTimer.Stop()
 		s.statementTimer = nil
+	}
+	if s.directCancel != nil {
+		s.directCancel()
+		s.directCancel = nil
+		s.directCtx = nil
 	}
 	s.cancelMu.Unlock()
 
@@ -2634,12 +2698,176 @@ func (s *session) acquireDirectSession() (*directPooledSession, error) {
 	if s.directCreated >= directPipelineDepth {
 		return nil, nil
 	}
-	sess, err := s.server.backend.NewSession(context.Background(), SessionIdentity{User: s.user, Database: s.database})
+	sess, err := s.server.backend.NewSession(s.operationContext(), SessionIdentity{User: s.user, Database: s.database})
 	if err != nil {
 		return nil, err
 	}
 	s.directCreated++
 	return &directPooledSession{sess: sess}, nil
+}
+
+func analyzeDirectPipelineSpec(lowered string) directPipelineSpec {
+	parsed, err := sqlast.ParseStatement(lowered)
+	if err != nil || parsed == nil {
+		return directPipelineSpec{}
+	}
+	extractOperand := func(op sqlast.Operand) (directPipelineKeySource, int, string) {
+		switch op.Kind {
+		case sqlast.OperandParam:
+			return directPipelineKeyParam, op.Ordinal, ""
+		case sqlast.OperandString:
+			return directPipelineKeyLiteral, 0, "s:" + op.Text
+		case sqlast.OperandNumber:
+			return directPipelineKeyLiteral, 0, "n:" + op.Text
+		case sqlast.OperandBool:
+			if op.Bool {
+				return directPipelineKeyLiteral, 0, "b:1"
+			}
+			return directPipelineKeyLiteral, 0, "b:0"
+		default:
+			return directPipelineKeyUnknown, 0, ""
+		}
+	}
+	extractWhereEq := func(sel *sqlast.SelectStmt) (string, directPipelineKeySource, int, string) {
+		if sel == nil || sel.Where == nil || len(sel.From) != 1 || sel.Where.Kind != sqlast.ExprCompare || sel.Where.Op != sqlast.OpEq || sel.Where.RightPath != nil || sel.Where.Subquery != nil || sel.Where.Path == nil || len(sel.Where.Path.Segments) != 1 || sel.Where.Path.Segments[0].IsIndex {
+			return "", directPipelineKeyUnknown, 0, ""
+		}
+		src, param, lit := extractOperand(sel.Where.Value)
+		if src == directPipelineKeyUnknown {
+			return "", directPipelineKeyUnknown, 0, ""
+		}
+		return strings.ToLower(sel.Where.Path.Segments[0].Key), src, param, lit
+	}
+	switch parsed.Kind {
+	case sqlast.KindInsert:
+		ins := parsed.Insert
+		if ins == nil || ins.Source != nil || len(ins.Rows) != 1 || ins.HasConflictAction() || len(ins.Columns) == 0 || len(ins.Rows[0].Values) != len(ins.Columns) || len(ins.Rows[0].Exprs) != 0 {
+			return directPipelineSpec{table: strings.ToLower(parsed.Table()), kind: parsed.Kind}
+		}
+		if ins.Columns[0] == nil || len(ins.Columns[0].Segments) != 1 || ins.Columns[0].Segments[0].IsIndex {
+			return directPipelineSpec{table: strings.ToLower(ins.Table), kind: parsed.Kind}
+		}
+		src, param, lit := extractOperand(ins.Rows[0].Values[0])
+		return directPipelineSpec{
+			table:      strings.ToLower(ins.Table),
+			kind:       sqlast.KindInsert,
+			keyCol:     strings.ToLower(ins.Columns[0].Segments[0].Key),
+			keySource:  src,
+			keyParam:   param,
+			keyLiteral: lit,
+		}
+	case sqlast.KindUpdate:
+		upd := parsed.Update
+		if upd == nil {
+			return directPipelineSpec{}
+		}
+		col, src, param, lit := extractWhereEq(upd.Filter)
+		return directPipelineSpec{
+			table:      strings.ToLower(upd.Table),
+			kind:       sqlast.KindUpdate,
+			keyCol:     col,
+			keySource:  src,
+			keyParam:   param,
+			keyLiteral: lit,
+		}
+	case sqlast.KindDelete:
+		del := parsed.Delete
+		if del == nil {
+			return directPipelineSpec{}
+		}
+		col, src, param, lit := extractWhereEq(del.Filter)
+		return directPipelineSpec{
+			table:      strings.ToLower(del.Table),
+			kind:       sqlast.KindDelete,
+			keyCol:     col,
+			keySource:  src,
+			keyParam:   param,
+			keyLiteral: lit,
+		}
+	default:
+		return directPipelineSpec{table: strings.ToLower(parsed.Table()), kind: parsed.Kind}
+	}
+}
+
+func resolveDirectPipelineKey(spec directPipelineSpec, args []any) (string, bool) {
+	if spec.table == "" || spec.keyCol == "" {
+		return "", false
+	}
+	switch spec.keySource {
+	case directPipelineKeyLiteral:
+		return spec.keyLiteral, true
+	case directPipelineKeyParam:
+		if spec.keyParam < 0 || spec.keyParam >= len(args) {
+			return "", false
+		}
+		switch v := args[spec.keyParam].(type) {
+		case string:
+			return "s:" + v, true
+		case []byte:
+			return "b:" + string(v), true
+		case int64:
+			return "i:" + strconv.FormatInt(v, 10), true
+		case int32:
+			return "i:" + strconv.FormatInt(int64(v), 10), true
+		case int:
+			return "i:" + strconv.Itoa(v), true
+		case uint64:
+			return "u:" + strconv.FormatUint(v, 10), true
+		case float64:
+			return "f:" + strconv.FormatUint(math.Float64bits(v), 16), true
+		case bool:
+			if v {
+				return "B:1", true
+			}
+			return "B:0", true
+		default:
+			return fmt.Sprintf("v:%T:%v", v, v), true
+		}
+	default:
+		return "", false
+	}
+}
+
+func (s *session) directPipelineConflicts(spec directPipelineSpec, keyVal string, hasKey bool) bool {
+	hasInFlight := false
+	for i := range s.directPending {
+		item := &s.directPending[i]
+		if item.kind != pendingDirectExecResult {
+			continue
+		}
+		hasInFlight = true
+		if !hasKey || !item.conflictHasKey {
+			return true
+		}
+		if item.conflictTable == spec.table {
+			if item.conflictKind != spec.kind || item.conflictKeyCol != spec.keyCol || item.conflictKeyVal == keyVal {
+				return true
+			}
+		}
+	}
+	return !hasKey && hasInFlight
+}
+
+func (s *session) ensureDirectPipelineContext() context.Context {
+	s.cancelMu.Lock()
+	defer s.cancelMu.Unlock()
+	if s.directCtx == nil {
+		s.directCtx, s.directCancel = context.WithCancel(s.operationContext())
+		if s.cancelShutdown || s.queryCancel.Canceled() {
+			s.directCancel()
+		}
+	}
+	return s.directCtx
+}
+
+func (s *session) resetDirectPipelineContext() {
+	s.cancelMu.Lock()
+	if s.directCancel != nil {
+		s.directCancel()
+		s.directCancel = nil
+		s.directCtx = nil
+	}
+	s.cancelMu.Unlock()
 }
 
 // executeRuntimeExecAsync submits an eligible autocommit mutation on a
@@ -2673,6 +2901,12 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 	if s.takeCancel() {
 		return true, s.queryCanceledError()
 	}
+	keyVal, hasKey := resolveDirectPipelineKey(stmt.pipelineSpec, p.args)
+	if s.directPipelineConflicts(stmt.pipelineSpec, keyVal, hasKey) {
+		if err := s.drainDirectPendingIfAny(); err != nil {
+			return true, err
+		}
+	}
 	pooled, err := s.acquireDirectSession()
 	if err != nil {
 		return true, err
@@ -2690,6 +2924,8 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 	// parameters and schema-qualification already rewritten, see prepare);
 	// stmt.sql is the original client text, kept only for error messages.
 	pooled.workCh <- directExecWork{
+		ctx:      s.ensureDirectPipelineContext(),
+		timeout:  s.statementTimeout,
 		text:     stmt.lowered,
 		rawSQL:   stmt.sql,
 		kind:     stmt.runtime.Kind(),
@@ -2700,9 +2936,14 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 	}
 	p.state = portalExhausted
 	s.directPending = append(s.directPending, pendingDirectExec{
-		kind:   pendingDirectExecResult,
-		pooled: pooled,
-		text:   stmt.sql,
+		kind:           pendingDirectExecResult,
+		pooled:         pooled,
+		text:           stmt.sql,
+		conflictTable:  stmt.pipelineSpec.table,
+		conflictKind:   stmt.pipelineSpec.kind,
+		conflictKeyCol: stmt.pipelineSpec.keyCol,
+		conflictKeyVal: keyVal,
+		conflictHasKey: hasKey,
 	})
 	return true, nil
 }
@@ -2904,6 +3145,11 @@ func (s *session) drainDirectPending() error {
 			resErr := item.pooled.resErr
 			s.directPool <- item.pooled
 			if resErr != nil {
+				if errors.Is(resErr, context.DeadlineExceeded) {
+					resErr = statementTimeoutCanceled()
+				} else if errors.Is(resErr, context.Canceled) {
+					resErr = s.queryCanceledError()
+				}
 				pg, ok := classifiedProtocolError(asPGErrorIn(resErr, item.text))
 				if !ok {
 					// Drain remaining in-flight pooled workers back to directPool
@@ -2916,6 +3162,7 @@ func (s *session) drainDirectPending() error {
 					}
 					clear(s.directPending)
 					s.directPending = s.directPending[:0]
+					s.resetDirectPipelineContext()
 					return resErr
 				}
 				s.w.errorResponse(pg)
@@ -2931,6 +3178,7 @@ func (s *session) drainDirectPending() error {
 	}
 	clear(s.directPending)
 	s.directPending = s.directPending[:0]
+	s.resetDirectPipelineContext()
 	return s.flush()
 }
 

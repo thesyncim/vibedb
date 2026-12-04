@@ -120,27 +120,169 @@ func (r *distributedViewRegistry) hasAny() bool {
 	return n > 0
 }
 
+// sqlContainsIdentifier reports whether sql references ident as an unquoted or
+// double-quoted SQL identifier outside single-quoted literals and comments.
+func sqlContainsIdentifier(sql, ident string) bool {
+	if ident == "" || len(sql) < len(ident) {
+		return false
+	}
+	n := len(sql)
+	for i := 0; i < n; {
+		c := sql[i]
+		// Skip single-quoted string literals.
+		if c == '\'' {
+			i++
+			for i < n {
+				if sql[i] == '\'' {
+					i++
+					if i < n && sql[i] == '\'' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Skip -- line comments.
+		if c == '-' && i+1 < n && sql[i+1] == '-' {
+			i += 2
+			for i < n && sql[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Skip /* block comments */.
+		if c == '/' && i+1 < n && sql[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(sql[i] == '*' && sql[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			} else {
+				break
+			}
+			continue
+		}
+		// Double-quoted identifier: decode "" escapes and compare exact/fold.
+		if c == '"' {
+			i++
+			start := i
+			var unescaped []byte
+			for i < n {
+				if sql[i] == '"' {
+					if i+1 < n && sql[i+1] == '"' {
+						if unescaped == nil {
+							unescaped = append(unescaped, sql[start:i]...)
+						}
+						unescaped = append(unescaped, '"')
+						i += 2
+						continue
+					}
+					var got string
+					if unescaped != nil {
+						got = string(unescaped)
+					} else {
+						got = sql[start:i]
+					}
+					i++
+					if strings.EqualFold(got, ident) {
+						return true
+					}
+					break
+				}
+				if unescaped != nil {
+					unescaped = append(unescaped, sql[i])
+				}
+				i++
+			}
+			continue
+		}
+		// Unquoted identifier token.
+		if isIdentByte(c) {
+			start := i
+			i++
+			for i < n && isIdentByte(sql[i]) {
+				i++
+			}
+			if strings.EqualFold(sql[start:i], ident) {
+				return true
+			}
+			continue
+		}
+		i++
+	}
+	return false
+}
+
 // expandViewSQL rewrites any FROM/JOIN references to registered distributed
-// views as CTEs prefixed onto the query so both local semantic prepare and
-// distributed catalog routing resolve only physical tables.
+// views as CTEs prefixed onto the query in topological dependency order so
+// nested views resolve cleanly and string literals / substrings are untouched.
 func (r *distributedViewRegistry) expandViewSQL(text string) (string, bool) {
 	if !r.hasAny() {
 		return text, false
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	var referenced []driver.ViewInfo
+	// Discover direct and transitive view dependencies.
+	needed := make(map[string]driver.ViewInfo)
+	queue := make([]driver.ViewInfo, 0, len(r.views))
 	for _, info := range r.views {
-		if strings.Contains(text, info.Name) {
-			referenced = append(referenced, info)
+		if sqlContainsIdentifier(text, info.Name) {
+			needed[info.Name] = info
+			queue = append(queue, info)
 		}
 	}
-	if len(referenced) == 0 {
+	if len(needed) == 0 {
 		return text, false
 	}
-	slices.SortFunc(referenced, func(a, b driver.ViewInfo) int {
-		return strings.Compare(a.Name, b.Name)
-	})
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		for _, candidate := range r.views {
+			if candidate.Name == cur.Name {
+				continue
+			}
+			if _, seen := needed[candidate.Name]; seen {
+				continue
+			}
+			if sqlContainsIdentifier(cur.Query, candidate.Name) {
+				needed[candidate.Name] = candidate
+				queue = append(queue, candidate)
+			}
+		}
+	}
+	// Topological sort (dependencies before dependents) with deterministic
+	// alphabetical tie-breaking; cycles break deterministically via visit state.
+	names := make([]string, 0, len(needed))
+	for name := range needed {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	state := make(map[string]uint8, len(needed)) // 0=unvisited, 1=visiting, 2=done
+	referenced := make([]driver.ViewInfo, 0, len(needed))
+	var visit func(name string)
+	visit = func(name string) {
+		if state[name] != 0 {
+			return
+		}
+		state[name] = 1
+		info := needed[name]
+		for _, dep := range names {
+			if dep == name {
+				continue
+			}
+			if sqlContainsIdentifier(info.Query, dep) {
+				visit(dep)
+			}
+		}
+		state[name] = 2
+		referenced = append(referenced, info)
+	}
+	for _, name := range names {
+		visit(name)
+	}
 	var b strings.Builder
 	trimmed := strings.TrimSpace(text)
 	hasExplain := false
