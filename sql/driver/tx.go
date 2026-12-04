@@ -1019,7 +1019,13 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 			return query.FromSegment(&state.emptyDocs), nil
 		}
 		if state.readCut != nil && !state.readCut.FullOwnership() {
-			return query.FromFileFiltered(state.snapshot, &state.filterSource), nil
+			if len(state.pending) == 0 {
+				return query.FromFileFiltered(state.snapshot, &state.filterSource), nil
+			}
+			if err := materializeFilteredOverlayInto(&state.emptyDocs, state); err != nil {
+				return query.Source{}, err
+			}
+			return query.FromSegment(&state.emptyDocs), nil
 		}
 		if len(state.pending) == 0 {
 			return query.FromFile(state.snapshot), nil
@@ -2935,4 +2941,32 @@ func (t *tx) releaseSnapshots() {
 // transactions have no cut and preserve their existing source fast paths.
 func (s *txTable) Keep(key []byte) bool {
 	return s.readCut == nil || s.readCut.OwnsKey(s.readRelation, key)
+}
+
+func materializeFilteredOverlayInto(seg *store.Segment, state *txTable) error {
+	seg.Reset()
+	if state.snapshot != nil && state.snapshot.Len() > 0 {
+		err := state.snapshot.RangeRaw(func(key, doc []byte) error {
+			if !state.Keep(key) {
+				return nil
+			}
+			val, present, shadowed := state.Lookup(key)
+			if shadowed {
+				if !present {
+					return nil
+				}
+				_, err := seg.Append(val)
+				return err
+			}
+			_, err := seg.Append(doc)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return state.RangeInserts(func(doc []byte) error {
+		_, err := seg.Append(doc)
+		return err
+	})
 }

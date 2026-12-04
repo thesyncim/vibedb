@@ -178,6 +178,82 @@ func (cut *AsOfReadCut) AppendRaw(
 	return snapshot.AppendRaw(dst, key)
 }
 
+// OwnsAsOfReadCut prevents binding an as-of cut to a different SQL owner.
+func (m *Machine) OwnsAsOfReadCut(cut *AsOfReadCut) bool {
+	if m == nil || cut == nil {
+		return false
+	}
+	return m.OwnsDataReadCut(&cut.data)
+}
+
+// BaseDataCut returns the pinned applied DataReadCut underlying this as-of cut.
+// Callers reading from BaseDataCut MUST overlay ForEachUndoAbove for every
+// relation they read so rows mutated after Timestamp() are rolled back to their
+// exact state at Timestamp().
+func (cut *AsOfReadCut) BaseDataCut() *DataReadCut {
+	if cut == nil || !cut.data.open {
+		return nil
+	}
+	return &cut.data
+}
+
+// ForEachUndoAbove visits the earliest before-image record strictly above
+// Timestamp() for every key modified in relation id after Timestamp().
+// For each visited key:
+//   - existed == true: at Timestamp() the key existed with value before.
+//   - existed == false: at Timestamp() the key did not exist (it was inserted
+//     after Timestamp()).
+//
+// Keys not visited were untouched after Timestamp() and match BaseDataCut().
+// Enforces the cut's undo byte bound, returning *AsOfUndoBoundError if exceeded.
+func (cut *AsOfReadCut) ForEachUndoAbove(
+	id replication.RelationID,
+	visit func(key, before []byte, existed bool) error,
+) error {
+	if cut == nil || !cut.data.open || visit == nil {
+		return ErrInvalidCollection
+	}
+	if _, ok := cut.data.Relation(id); !ok {
+		return ErrInvalidCollection
+	}
+	if beforeImageFaultInjected == beforeImageFaultNoUndo || len(cut.views) == 0 {
+		return nil
+	}
+	limit := cut.undoLimit
+	if limit == 0 {
+		limit = MaxAsOfUndoBytes
+	}
+	var seen map[string]struct{}
+	for i := range cut.views {
+		data := cut.views[i].data
+		for offset := 0; offset < len(data); {
+			record := decodeBeforeImageRecord(data, offset)
+			offset += record.size
+			if record.relation != id || !cut.at.Less(record.ts) {
+				continue
+			}
+			keyStr := string(record.key)
+			if seen != nil {
+				if _, already := seen[keyStr]; already {
+					continue
+				}
+			}
+			if cut.undoBytes+uint64(record.size) > limit {
+				return &AsOfUndoBoundError{Limit: limit}
+			}
+			cut.undoBytes += uint64(record.size)
+			if seen == nil {
+				seen = make(map[string]struct{}, 16)
+			}
+			seen[keyStr] = struct{}{}
+			if err := visit(record.key, record.before, record.found); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // Close releases the pinned segments and the data cut.
 func (cut *AsOfReadCut) Close() error {
 	if cut == nil || !cut.data.open {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -16,6 +17,14 @@ import (
 // the supplied quorum floor into reusable caller-owned storage.
 type DataReadSource interface {
 	DataReadCutInto([]replication.RelationID, uint64, *replicatedstate.DataReadCut) error
+}
+
+// AsOfDataReadSource is an optional extension of DataReadSource that can pin
+// a timestamped historical cut using the replica's before-image window.
+type AsOfDataReadSource interface {
+	DataReadSource
+	AsOfFloor() (hlc.Timestamp, bool)
+	DataReadCutAsOfInto([]replication.RelationID, hlc.Timestamp, uint64, *replicatedstate.AsOfReadCut) error
 }
 
 // ConcurrentReadAuthorization is the narrow authorization contract used by
@@ -43,6 +52,8 @@ type LinearizableDataReadRequest struct {
 type LinearizableDataReadCut struct {
 	source     DataReadSource
 	data       replicatedstate.DataReadCut
+	asOf       replicatedstate.AsOfReadCut
+	isAsOf     bool
 	state      ServingState
 	generation *ownerGeneration
 	owner      *Owner
@@ -250,10 +261,23 @@ func (cut *LinearizableDataReadCut) Source() DataReadSource {
 // Data borrows the admitted cut. Its physical rows still require the ownership
 // filtering documented by DataReadCut; this is not a backup/export capability.
 func (cut *LinearizableDataReadCut) Data() *replicatedstate.DataReadCut {
-	if cut == nil || cut.owner == nil {
+	if cut == nil || cut.owner == nil || cut.isAsOf {
 		return nil
 	}
 	return &cut.data
+}
+
+// IsAsOf reports whether this cut holds a timestamped historical snapshot.
+func (cut *LinearizableDataReadCut) IsAsOf() bool {
+	return cut != nil && cut.owner != nil && cut.isAsOf
+}
+
+// AsOf borrows the admitted timestamped historical cut when IsAsOf() is true.
+func (cut *LinearizableDataReadCut) AsOf() *replicatedstate.AsOfReadCut {
+	if cut == nil || cut.owner == nil || !cut.isAsOf {
+		return nil
+	}
+	return &cut.asOf
 }
 
 // State returns the serving state that admitted this cut. It is valid only
@@ -269,7 +293,13 @@ func (cut *LinearizableDataReadCut) Close() error {
 	if cut == nil || cut.owner == nil {
 		return nil
 	}
-	err := cut.data.Close()
+	var err error
+	if cut.isAsOf {
+		err = cut.asOf.Close()
+		cut.isAsOf = false
+	} else {
+		err = cut.data.Close()
+	}
 	cut.generation.release()
 	cut.owner.releasePendingRead(1)
 	cut.generation, cut.owner = nil, nil

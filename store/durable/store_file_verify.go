@@ -58,7 +58,13 @@ type VerifyReport struct {
 	// checked store the two are equal.
 	IndexRowTerms int64
 	IndexPostings int64
-	Findings      []VerifyFinding
+	// SkipSummariesChecked counts compact primary stripes whose data-skipping
+	// summary tables were validated during the walk.
+	SkipSummariesChecked int
+	// TinSidecarCheck states the status of an adjacent `.tin` streaming
+	// sidecar: "checked", "absent", "corrupt", or empty when unavailable.
+	TinSidecarCheck string
+	Findings        []VerifyFinding
 	// UnlistedFindings counts per-posting index findings detected beyond the
 	// per-index listing cap. Each index with any has one
 	// index-findings-truncated finding stating its share, so the listed
@@ -156,6 +162,7 @@ func Verify(file *os.File) (VerifyReport, error) {
 	}
 
 	w.walkStateRefs()
+	w.initSkipIndexCheck()
 	if root.ExactIndexRoot != (storeio.PageRef{}) {
 		w.idx = newVerifyIndexCheck(w)
 	} else if root.IndexCount != 0 {
@@ -203,6 +210,7 @@ func Verify(file *os.File) (VerifyReport, error) {
 	w.checkReachableOverlap()
 	w.walkFreeSet(&inline.FreeDelta)
 	w.checkSpaceAccounting()
+	w.verifyTinSidecar()
 	return report, nil
 }
 
@@ -233,6 +241,10 @@ type verifyWalker struct {
 
 	// idx is the exact-index posting cross-check, nil for an unindexed store.
 	idx *verifyIndexCheck
+	// skipIndexCount is the persisted skip-index path count loaded from the
+	// page catalog when skipCountKnown is true.
+	skipCountKnown bool
+	skipIndexCount int
 	// quiet suppresses findings, extent records, and page counts while the
 	// cross-check re-walks an already validated index to name postings.
 	quiet bool
@@ -874,6 +886,7 @@ func (w *verifyWalker) walkLeaf(route storeio.SegmentedTabletRouterRoute) {
 			return
 		}
 		w.count("primary-leaf")
+		w.verifyCompactStripeSummaries(route, &stripe)
 		var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
 		for rank := 0; rank < stripe.Len(); rank++ {
 			key, ok := stripe.AppendKey(keyScratch[:0], rank)

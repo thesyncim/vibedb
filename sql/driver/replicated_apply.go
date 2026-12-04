@@ -1922,6 +1922,59 @@ func (a *ReplicatedApply) DataReadCutInto(
 	return a.machine.DataReadCutInto(relations, minimumApplied, dst)
 }
 
+// ArmAsOf arms the underlying replicated state machine's before-image history
+// window and returns its history floor timestamp.
+func (a *ReplicatedApply) ArmAsOf() (hlc.Timestamp, error) {
+	if a == nil || a.database == nil {
+		return hlc.Timestamp{}, ErrReplicatedApplyClosed
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return hlc.Timestamp{}, err
+	}
+	if err := a.checkActivationBaseLocked(); err != nil {
+		return hlc.Timestamp{}, err
+	}
+	return a.machine.ArmAsOf()
+}
+
+// AsOfFloor reports the underlying state machine's before-image history floor
+// and whether the before-image window is currently armed.
+func (a *ReplicatedApply) AsOfFloor() (hlc.Timestamp, bool) {
+	if a == nil || a.database == nil {
+		return hlc.Timestamp{}, false
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return hlc.Timestamp{}, false
+	}
+	if err := a.checkActivationBaseLocked(); err != nil {
+		return hlc.Timestamp{}, false
+	}
+	return a.machine.AsOfFloor()
+}
+
+// DataReadCutAsOfInto captures a timestamped historical cut at at under the
+// live apply and catalog activation fences.
+func (a *ReplicatedApply) DataReadCutAsOfInto(
+	relations []replication.RelationID, at hlc.Timestamp, minimumApplied uint64, dst *replicatedstate.AsOfReadCut,
+) error {
+	if a == nil || a.database == nil {
+		return ErrReplicatedApplyClosed
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return err
+	}
+	if err := a.checkActivationBaseLocked(); err != nil {
+		return err
+	}
+	return a.machine.DataReadCutAsOfInto(relations, at, minimumApplied, dst)
+}
+
 // SnapshotArtifactCut captures one coherent, read-only system/relation/capture
 // cut for streaming snapshot export. The returned handle owns every durable
 // collection snapshot until Close; it carries no SQL session or serving authority.

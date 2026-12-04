@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 
@@ -26,6 +27,109 @@ func (a *ReplicatedApply) NewDataReadSession(
 	ctx context.Context, cut *replicatedstate.DataReadCut, options query.ExecOptions,
 ) (*ReplicatedReadSession, error) {
 	return a.newDataReadSessionInto(ctx, cut, options, nil)
+}
+
+// NewAsOfReadSession creates a read-only SQL session answering every query at
+// the historical timestamp pinned by cut. Rows modified, inserted, or deleted
+// after cut.Timestamp() are reconstructed from cut's bounded before-image
+// window and overlaid onto the base snapshot.
+func (a *ReplicatedApply) NewAsOfReadSession(
+	ctx context.Context, cut *replicatedstate.AsOfReadCut, options query.ExecOptions,
+) (*ReplicatedReadSession, error) {
+	if a == nil || a.database == nil || ctx == nil {
+		return nil, ErrReplicatedApplyClosed
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return nil, err
+	}
+	if err := a.checkActivationBaseLocked(); err != nil {
+		return nil, err
+	}
+	base := a.database.catalog.ReplicatedShardStore
+	baseCut := cut.BaseDataCut()
+	if base == nil || baseCut == nil || !a.machine.OwnsAsOfReadCut(cut) ||
+		cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
+		return nil, ErrReplicatedApplyMismatch
+	}
+	if options.Workers == 0 {
+		options.Workers = driverQueryWorkers
+	}
+	reader := &ReplicatedReadSession{}
+	transaction := &tx{
+		conn: &reader.conn, readOnly: true, isolation: IsolationRepeatableRead,
+		borrowedSnapshots: true, layoutEpoch: a.database.layoutEpoch.Load(),
+		tables: make(map[string]*txTable, int(base.RelationCount)),
+	}
+	transaction.views = transaction.layoutEpoch.views
+	for ordinal := uint16(0); ordinal < base.RelationCount; ordinal++ {
+		id := replication.RelationID(ordinal + 1)
+		snapshot, admitted := baseCut.Relation(id)
+		if !admitted {
+			continue
+		}
+		name := base.Relations[ordinal].Table
+		layout, exists := transaction.layoutEpoch.tables[name]
+		if !exists || snapshot == nil {
+			return nil, ErrReplicatedApplyMismatch
+		}
+		state, err := newTransactionTableState(name, layout, true)
+		if err != nil {
+			return nil, err
+		}
+		state.snapshot, state.readCut, state.readRelation = snapshot, baseCut, id
+		state.filterSource = query.NewFileFilterSource(state)
+		if err := cut.ForEachUndoAbove(id, func(key, before []byte, existedAtT bool) error {
+			if !cut.OwnsKey(id, key) {
+				return nil
+			}
+			var currentlyExists bool
+			var checkErr error
+			if state.incarnation.isColumnar() {
+				currentlyExists, checkErr = hasColumnarKeyInSnapshot(snapshot, key)
+			} else {
+				currentlyExists, checkErr = snapshot.ContainsKey(key)
+			}
+			if checkErr != nil {
+				return checkErr
+			}
+			if !currentlyExists && !existedAtT {
+				return nil
+			}
+			keyStr := string(key)
+			var mutation *txMutation
+			if !existedAtT {
+				// Inserted after cut.Timestamp(): hide from historical view.
+				mutation = &txMutation{remove: true, existed: true}
+			} else {
+				// Updated or deleted after cut.Timestamp(): restore pre-change image.
+				mutation = &txMutation{
+					document: bytes.Clone(before),
+					remove:   false,
+					existed:  currentlyExists,
+				}
+			}
+			state.pending[keyStr] = mutation
+			state.order = append(state.order, keyStr)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		transaction.tables[name] = state
+	}
+	reader.conn.db = a.database
+	reader.conn.directWritesFenced = true
+	reader.conn.exec.Options = options
+	transaction.conn = &reader.conn
+	reader.conn.tx = transaction
+	reader.session = Session{
+		conn: &reader.conn, state: SessionInTransaction,
+	}
+	return reader, nil
 }
 
 // newDataReadSessionInto is the constructor used by both the public cold path

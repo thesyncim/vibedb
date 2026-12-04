@@ -675,9 +675,15 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 	}
 	quorum.End()
 	if err != nil {
+		var asOfUnavail *replicatedstate.AsOfHistoryUnavailableError
+		var asOfBound *replicatedstate.AsOfUndoBoundError
 		switch {
-		case errors.Is(err, raftservice.ErrReadCutNotClosed):
+		case errors.Is(err, raftservice.ErrReadCutNotClosed), errors.Is(err, replicatedstate.ErrAsOfNotClosed):
 			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, ErrReadCutNotClosed.Error()))
+		case errors.As(err, &asOfUnavail):
+			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, err.Error()))
+		case errors.As(err, &asOfBound):
+			return refuse(ReplicatedRefusalReadBufferBound)
 		case errors.Is(err, raftmodel.ErrNotLeader), errors.Is(err, raftmodel.ErrReadLeadershipLost):
 			return server.fusedPointRefusalResponse(ctx, request, fusedPoint, &wireState,
 				ReplicatedNotLeader, ReplicatedRefusalNone), false
@@ -701,6 +707,8 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 		source interface {
 			NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
 		}
+		asOfSource  replicatedSQLAsOfReadSource
+		asOfCut     *replicatedstate.AsOfReadCut
 		dataCut     *replicatedstate.DataReadCut
 		readApplied uint64
 	)
@@ -732,18 +740,33 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 				return refuse(ReplicatedRefusalStaleFence)
 			}
 		}
-		var sourceOK bool
-		source, sourceOK = cut.Source().(interface {
-			NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
-		})
-		if !sourceOK {
-			return refuse(ReplicatedRefusalUnavailable)
+		if cut.IsAsOf() {
+			var asOfOK bool
+			asOfSource, asOfOK = cut.Source().(replicatedSQLAsOfReadSource)
+			if !asOfOK {
+				return refuse(ReplicatedRefusalUnavailable)
+			}
+			asOfCut = cut.AsOf()
+			readApplied = asOfCut.Fence().Applied
+		} else {
+			var sourceOK bool
+			source, sourceOK = cut.Source().(interface {
+				NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
+			})
+			if !sourceOK {
+				return refuse(ReplicatedRefusalUnavailable)
+			}
+			dataCut = cut.Data()
+			readApplied = dataCut.Fence().Applied
 		}
-		dataCut = cut.Data()
-		readApplied = dataCut.Fence().Applied
 	}
 	execution := trace.StartRegion(ctx, "sql.read.execute")
-	res, err := executeFencedSQLBudget(ctx, source, dataCut, inner, budget, lease, semanticDirect)
+	var res fencedSQLResult
+	if asOfCut != nil {
+		res, err = executeFencedSQLBudgetAsOf(ctx, asOfSource, asOfCut, inner, budget, lease, semanticDirect)
+	} else {
+		res, err = executeFencedSQLBudget(ctx, source, dataCut, inner, budget, lease, semanticDirect)
+	}
 	execution.End()
 	if err != nil {
 		if ctx.Err() == nil && (budget.canGrow(err, maximum) ||
