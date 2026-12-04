@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -469,7 +470,16 @@ func prepareRF3EmbeddedGateway(
 	}
 	var leaseElector *controllerlease.Elector
 	if encoded.RuntimeOps.ControllerLeaseDir != "" {
-		store, lerr := controllerlease.NewFileStore(encoded.RuntimeOps.ControllerLeaseDir)
+		var (
+			store controllerlease.Store
+			lerr  error
+		)
+		if strings.HasPrefix(encoded.RuntimeOps.ControllerLeaseDir, "http://") ||
+			strings.HasPrefix(encoded.RuntimeOps.ControllerLeaseDir, "https://") {
+			store, lerr = controllerlease.NewHTTPStore(encoded.RuntimeOps.ControllerLeaseDir, nil)
+		} else {
+			store, lerr = controllerlease.NewFileStore(encoded.RuntimeOps.ControllerLeaseDir)
+		}
 		if lerr != nil {
 			_ = remote.Close()
 			return nil, fmt.Errorf("%w: controller lease store: %v", errRF3Serving, lerr)

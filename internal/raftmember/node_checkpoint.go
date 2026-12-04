@@ -43,6 +43,10 @@ type NodeCheckpointCoordinator struct {
 	release        sync.Once
 	maintenanceErr error
 	hold           atomic.Pointer[NodeCheckpointHold]
+	// stragglerMu guards urgentStragglers: log keys pinning an old sealed
+	// segment while newer dead segments are trapped behind it.
+	stragglerMu      sync.RWMutex
+	urgentStragglers map[uint64]struct{}
 }
 
 // NodeCheckpointHold reports whether a captured application checkpoint of
@@ -196,6 +200,7 @@ func (c *NodeCheckpointCoordinator) maintain(retryTimer **time.Timer, retry *<-c
 	err := c.sequencer.MaintainNodeLog()
 	deferred := nodeMaintenanceDeferred(err)
 	if err == nil {
+		c.clearUrgentStragglers()
 		if *retryTimer != nil {
 			(*retryTimer).Stop()
 			*retryTimer = nil
@@ -204,6 +209,9 @@ func (c *NodeCheckpointCoordinator) maintain(retryTimer **time.Timer, retry *<-c
 		return
 	}
 	if deferred {
+		if errors.Is(err, seglog.ErrBounds) {
+			c.refreshUrgentStragglers()
+		}
 		if c.sequencer.NodeMaintenanceRetryNeeded() && *retryTimer == nil {
 			*retryTimer = time.NewTimer(time.Second)
 			*retry = (*retryTimer).C
@@ -220,6 +228,55 @@ func (c *NodeCheckpointCoordinator) maintain(retryTimer **time.Timer, retry *<-c
 		c.maintenanceErr = err
 	}
 	c.mu.Unlock()
+}
+
+func (c *NodeCheckpointCoordinator) refreshUrgentStragglers() {
+	if c == nil || c.sequencer == nil {
+		return
+	}
+	pins, blockedDead := c.sequencer.OldestSealedStragglers(2)
+	c.stragglerMu.Lock()
+	defer c.stragglerMu.Unlock()
+	if blockedDead == 0 || len(pins) == 0 {
+		clear(c.urgentStragglers)
+		return
+	}
+	if c.urgentStragglers == nil {
+		c.urgentStragglers = make(map[uint64]struct{}, len(pins))
+	} else {
+		clear(c.urgentStragglers)
+	}
+	for _, pin := range pins {
+		c.urgentStragglers[pin.GroupID] = struct{}{}
+	}
+}
+
+func (c *NodeCheckpointCoordinator) clearUrgentStragglers() {
+	if c == nil {
+		return
+	}
+	c.stragglerMu.Lock()
+	clear(c.urgentStragglers)
+	c.stragglerMu.Unlock()
+}
+
+func (c *NodeCheckpointCoordinator) consumeStragglerUrgent(logKey uint64) bool {
+	if c == nil || logKey == 0 {
+		return false
+	}
+	c.stragglerMu.RLock()
+	_, urgent := c.urgentStragglers[logKey]
+	c.stragglerMu.RUnlock()
+	if !urgent {
+		return false
+	}
+	c.stragglerMu.Lock()
+	_, urgent = c.urgentStragglers[logKey]
+	if urgent {
+		delete(c.urgentStragglers, logKey)
+	}
+	c.stragglerMu.Unlock()
+	return urgent
 }
 
 // MaintenanceError returns the first non-deferred error observed by the
@@ -452,7 +509,7 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 		return nil
 	}
 	driver.ticks++
-	if driver.ticks < driver.interval {
+	if driver.ticks < driver.interval && !driver.coordinator.consumeStragglerUrgent(runtime.nodePersistence.group) {
 		return nil
 	}
 	driver.ticks = 0

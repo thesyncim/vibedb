@@ -817,6 +817,10 @@ func (s *session) wasStatementTimeout() bool {
 }
 
 func (s *session) updateCachedParam(name, value string) {
+	if name == "work_mem" {
+		s.applyWorkMem(value)
+		return
+	}
 	var target *time.Duration
 	switch name {
 	case "statement_timeout":
@@ -835,6 +839,58 @@ func (s *session) updateCachedParam(name, value string) {
 	if ms, err := parsePGDurationMillis(value); err == nil && ms > 0 {
 		*target = time.Duration(ms) * time.Millisecond
 	}
+}
+
+func (s *session) applyWorkMem(value string) {
+	if s == nil || s.sql == nil {
+		return
+	}
+	limit, ok := parsePGMemoryBytes(value)
+	if !ok || limit <= 0 {
+		return
+	}
+	if s.server != nil && s.server.opts.MaxIntermediateBytes > 0 && limit > s.server.opts.MaxIntermediateBytes {
+		limit = s.server.opts.MaxIntermediateBytes
+	}
+	_ = s.sql.SetIntermediateLimit(limit)
+}
+
+func parsePGMemoryBytes(raw string) (int64, bool) {
+	v := strings.TrimSpace(strings.Trim(raw, "'\""))
+	if v == "" {
+		return 0, false
+	}
+	split := 0
+	for split < len(v) && v[split] >= '0' && v[split] <= '9' {
+		split++
+	}
+	if split == 0 {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(v[:split], 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	unit := strings.ToLower(strings.TrimSpace(v[split:]))
+	var mult int64
+	switch unit {
+	case "", "kb":
+		mult = 1024
+	case "b":
+		mult = 1
+	case "mb":
+		mult = 1024 * 1024
+	case "gb":
+		mult = 1024 * 1024 * 1024
+	case "tb":
+		mult = 1024 * 1024 * 1024 * 1024
+	default:
+		return 0, false
+	}
+	if n > math.MaxInt64/mult {
+		return math.MaxInt64, true
+	}
+	return n * mult, true
 }
 
 // initialParam is the value a fresh session has and RESET restores. Every

@@ -1,10 +1,12 @@
 package seglog
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 var reclaimMinSegments = 8
@@ -843,4 +845,100 @@ func (e *Engine) removeCheckpointRetirementTicket(ticket []retiredCheckpointDesc
 		return err
 	}
 	return nil
+}
+
+// StragglerPin identifies one group whose live sealed run is blocking
+// prefix reclamation of an older sealed segment while newer dead sealed
+// segments accumulate behind it.
+type StragglerPin struct {
+	GroupID     uint64
+	SegmentID   uint64
+	FirstIndex  uint64
+	LastIndex   uint64
+	CommitIndex uint64
+	EntryCount  uint64
+}
+
+// OldestSealedStragglers reports groups holding live sealed runs in the oldest
+// up to maxSegments live-pinned sealed segments whenever head-of-line prefix
+// reclamation is blocked behind those segments. It also returns the count of
+// newer sealed segments that are already dead (liveSealed == 0) behind the
+// first pinned segment, so callers can prioritize straggler checkpointing only
+// when disk space is genuinely trapped by quiet groups.
+func (e *Engine) OldestSealedStragglers(maxSegments int) ([]StragglerPin, int) {
+	if e == nil {
+		return nil, 0
+	}
+	if maxSegments <= 0 {
+		maxSegments = 1
+	}
+	e.metaMu.RLock()
+	defer e.metaMu.RUnlock()
+	if e.closing || e.log == nil || len(e.log.state.Segments) == 0 {
+		return nil, 0
+	}
+	firstPinned := -1
+	for i, seg := range e.log.state.Segments {
+		if seg.State != SegmentSealed {
+			break
+		}
+		if e.liveSealed[seg.ID] != 0 {
+			firstPinned = i
+			break
+		}
+	}
+	if firstPinned < 0 {
+		return nil, 0
+	}
+	targetSegs := make(map[uint64]struct{}, maxSegments)
+	blockedDead := 0
+	for i := firstPinned; i < len(e.log.state.Segments); i++ {
+		seg := e.log.state.Segments[i]
+		if seg.State != SegmentSealed {
+			break
+		}
+		if e.liveSealed[seg.ID] == 0 {
+			blockedDead++
+			continue
+		}
+		if len(targetSegs) < maxSegments {
+			targetSegs[seg.ID] = struct{}{}
+		}
+	}
+	if len(targetSegs) == 0 {
+		return nil, blockedDead
+	}
+	var pins []StragglerPin
+	for groupID, g := range e.groups {
+		if g == nil || len(g.sealed) == 0 {
+			continue
+		}
+		for _, run := range g.sealed {
+			if _, wanted := targetSegs[run.SegmentID]; !wanted {
+				continue
+			}
+			var count uint64
+			if run.Last >= run.First {
+				count = run.Last - run.First + 1
+			}
+			pins = append(pins, StragglerPin{
+				GroupID:     groupID,
+				SegmentID:   run.SegmentID,
+				FirstIndex:  run.First,
+				LastIndex:   run.Last,
+				CommitIndex: g.Hard.Commit,
+				EntryCount:  count,
+			})
+		}
+	}
+	slices.SortFunc(pins, func(a, b StragglerPin) int {
+		if c := cmp.Compare(a.SegmentID, b.SegmentID); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.GroupID, b.GroupID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.FirstIndex, b.FirstIndex)
+	})
+	return pins, blockedDead
 }

@@ -1,8 +1,15 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -12,16 +19,164 @@ import (
 	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
+// DistributedViewStore persists SQL view definitions across gateway restarts
+// or shares them across multiple frontends.
+type DistributedViewStore interface {
+	Load(ctx context.Context) ([]driver.ViewInfo, error)
+	Save(ctx context.Context, views []driver.ViewInfo) error
+}
+
+// FileViewStore is a crash-safe, SHA-256-checksummed JSON file store for
+// distributed SQL view definitions. Writes use temp-file + fsync + atomic rename.
+type FileViewStore struct {
+	path string
+	mu   sync.Mutex
+}
+
+// NewFileViewStore creates a FileViewStore persisted at path.
+func NewFileViewStore(path string) (*FileViewStore, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, fmt.Errorf("gateway: empty view store path")
+	}
+	clean := filepath.Clean(path)
+	if err := os.MkdirAll(filepath.Dir(clean), 0o700); err != nil {
+		return nil, fmt.Errorf("gateway: create view store dir: %w", err)
+	}
+	return &FileViewStore{path: clean}, nil
+}
+
+type persistedViewEnvelope struct {
+	Version int               `json:"version"`
+	SHA256  string            `json:"sha256"`
+	Views   []driver.ViewInfo `json:"views"`
+}
+
+func (s *FileViewStore) Load(ctx context.Context) ([]driver.ViewInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var env persistedViewEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, fmt.Errorf("gateway: decode view store %q: %w", s.path, err)
+	}
+	if env.Version != 1 {
+		return nil, fmt.Errorf("gateway: unsupported view store version %d", env.Version)
+	}
+	payload, err := json.Marshal(env.Views)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(payload)
+	if !bytes.Equal([]byte(env.SHA256), []byte(hex.EncodeToString(sum[:]))) {
+		return nil, fmt.Errorf("gateway: view store %q checksum mismatch", s.path)
+	}
+	return env.Views, nil
+}
+
+func (s *FileViewStore) Save(ctx context.Context, views []driver.ViewInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sorted := make([]driver.ViewInfo, len(views))
+	for i, v := range views {
+		sorted[i] = driver.ViewInfo{
+			Name:    v.Name,
+			Query:   v.Query,
+			Columns: slices.Clone(v.Columns),
+			Outputs: slices.Clone(v.Outputs),
+		}
+	}
+	slices.SortFunc(sorted, func(a, b driver.ViewInfo) int { return strings.Compare(a.Name, b.Name) })
+	payload, err := json.Marshal(sorted)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(payload)
+	env := persistedViewEnvelope{
+		Version: 1,
+		SHA256:  hex.EncodeToString(sum[:]),
+		Views:   sorted,
+	}
+	raw, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(s.path)
+	tmp, err := os.CreateTemp(dir, ".views-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, s.path); err != nil {
+		return err
+	}
+	cleanup = false
+	if df, derr := os.Open(dir); derr == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
+	return nil
+}
+
 type distributedViewRegistry struct {
-	mu    sync.RWMutex
-	views map[string]driver.ViewInfo
+	mu      sync.RWMutex
+	views   map[string]driver.ViewInfo
+	store   DistributedViewStore
+	loadErr error
 }
 
 func (b *PostgreSQLBackend) viewRegistry() *distributedViewRegistry {
 	b.viewsOnce.Do(func() {
-		b.views = &distributedViewRegistry{
+		reg := &distributedViewRegistry{
 			views: make(map[string]driver.ViewInfo),
+			store: b.ViewStore,
 		}
+		if b.ViewStore != nil {
+			loaded, err := b.ViewStore.Load(context.Background())
+			if err != nil {
+				reg.loadErr = err
+			} else {
+				for _, info := range loaded {
+					if info.Name != "" {
+						reg.views[info.Name] = driver.ViewInfo{
+							Name:    info.Name,
+							Query:   info.Query,
+							Columns: slices.Clone(info.Columns),
+							Outputs: slices.Clone(info.Outputs),
+						}
+					}
+				}
+			}
+		}
+		b.views = reg
 	})
 	return b.views
 }
@@ -67,12 +222,31 @@ func (r *distributedViewRegistry) ResolveSQLView(name string) (query.SQLViewDefi
 	}, true, nil
 }
 
+func (r *distributedViewRegistry) snapshotLocked() []driver.ViewInfo {
+	out := make([]driver.ViewInfo, 0, len(r.views))
+	for _, info := range r.views {
+		out = append(out, driver.ViewInfo{
+			Name:    info.Name,
+			Query:   info.Query,
+			Columns: slices.Clone(info.Columns),
+			Outputs: slices.Clone(info.Outputs),
+		})
+	}
+	slices.SortFunc(out, func(a, b driver.ViewInfo) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
 func (r *distributedViewRegistry) createView(stmt *sqlast.CreateViewStmt, text string, hasTable func(string) bool) error {
 	if stmt == nil {
 		return ErrMalformedRequest
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.loadErr != nil {
+		return r.loadErr
+	}
 	if hasTable != nil && hasTable(stmt.Name) {
 		return fmt.Errorf("%w: %q", driver.ErrTableExists, stmt.Name)
 	}
@@ -83,10 +257,17 @@ func (r *distributedViewRegistry) createView(stmt *sqlast.CreateViewStmt, text s
 	if querySQL == "" {
 		return ErrMalformedRequest
 	}
-	r.views[stmt.Name] = driver.ViewInfo{
+	info := driver.ViewInfo{
 		Name:    stmt.Name,
 		Query:   querySQL,
 		Columns: slices.Clone(stmt.Columns),
+	}
+	r.views[stmt.Name] = info
+	if r.store != nil {
+		if err := r.store.Save(context.Background(), r.snapshotLocked()); err != nil {
+			delete(r.views, stmt.Name)
+			return err
+		}
 	}
 	return nil
 }
@@ -97,7 +278,11 @@ func (r *distributedViewRegistry) dropView(stmt *sqlast.DropViewStmt, hasTable f
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, exists := r.views[stmt.Name]; !exists {
+	if r.loadErr != nil {
+		return r.loadErr
+	}
+	prev, exists := r.views[stmt.Name]
+	if !exists {
 		if hasTable != nil && hasTable(stmt.Name) {
 			return fmt.Errorf("%w: %q is a table, not a view", driver.ErrWrongObjectType, stmt.Name)
 		}
@@ -107,6 +292,12 @@ func (r *distributedViewRegistry) dropView(stmt *sqlast.DropViewStmt, hasTable f
 		return fmt.Errorf("%w: %q", driver.ErrViewNotFound, stmt.Name)
 	}
 	delete(r.views, stmt.Name)
+	if r.store != nil {
+		if err := r.store.Save(context.Background(), r.snapshotLocked()); err != nil {
+			r.views[stmt.Name] = prev
+			return err
+		}
+	}
 	return nil
 }
 

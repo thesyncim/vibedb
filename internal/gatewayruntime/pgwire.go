@@ -53,6 +53,7 @@ type PGEndpointOptions struct {
 	Database       string
 	MaxConnections int
 	DistributedTxn *distributedtxn.InteractiveCoordinator
+	ViewStore      gateway.DistributedViewStore
 }
 
 func validatePGEndpointOptions(opts PGEndpointOptions) error {
@@ -137,6 +138,7 @@ func startGatewayPostgreSQLWithOptions(
 		Executor:       executor,
 		Write:          write,
 		DistributedTxn: opts.DistributedTxn,
+		ViewStore:      opts.ViewStore,
 	}
 	if len(ddl) == 1 {
 		backend.DDL = ddl[0]

@@ -329,6 +329,33 @@ func (s *NodeStore) StartReclaimDeadNodeLogPrefix() error {
 	return engine.StartReclaimDeadPrefix()
 }
 
+// OldestSealedStragglers reports groups pinning the oldest sealed segments in
+// the shared node log along with the number of dead sealed segments trapped
+// behind them.
+func (s *NodeStore) OldestSealedStragglers(maxSegments int) ([]seglog.StragglerPin, int) {
+	if s == nil {
+		return nil, 0
+	}
+	s.mu.Lock()
+	if s.usable() != nil || s.engine == nil {
+		s.mu.Unlock()
+		return nil, 0
+	}
+	engine := s.engine
+	s.mu.Unlock()
+	return engine.OldestSealedStragglers(maxSegments)
+}
+
+// OldestSealedStragglers reports groups pinning the oldest sealed segments in
+// the underlying node log along with the number of dead sealed segments
+// trapped behind them.
+func (q *NodeSubmissionSequencer) OldestSealedStragglers(maxSegments int) ([]seglog.StragglerPin, int) {
+	if q == nil || q.store == nil || q.closed.Load() {
+		return nil, 0
+	}
+	return q.store.OldestSealedStragglers(maxSegments)
+}
+
 // MaintainNodeLog checkpoints a changed descriptor catalog, then queues one
 // bounded node-log reclamation pass. The checkpoint coordinator owns this
 // call; the submission worker cannot wait for a catalog wave it submits, and
