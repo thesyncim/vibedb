@@ -784,19 +784,34 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 					document = []byte("{}")
 					missingPartial = true
 				} else if statement.assignmentExpression != nil {
-					document, err = sqldriver.MaterializePreparedUpdateAssignments(
-						statement.assignmentExpression, statement.updateExec,
-						oldDocument, statement.bound.updateArgs,
-						int(statement.profile.MaxDocumentBytes),
-					)
-					if err == nil {
-						document, err = vibejson.AppendCanonicalize(nil, document)
+					constraints := snapshot.declaredTableConstraints(statement.profile.Table)
+					if err = constraints.ValidateUpdateAssignments(statement.bound.updateAssignments); err == nil {
+						document, err = sqldriver.MaterializePreparedUpdateAssignments(
+							statement.assignmentExpression, statement.updateExec,
+							oldDocument, statement.bound.updateArgs,
+							int(statement.profile.MaxDocumentBytes),
+						)
+						if err == nil && constraints.HasGenerated() {
+							document, err = constraints.ApplyGenerated(document, int(statement.profile.MaxDocumentBytes))
+						}
+						if err == nil {
+							document, err = vibejson.AppendCanonicalize(nil, document)
+						}
 					}
 				} else {
-					document, err = sqldriver.ApplyColumnAssignments(
-						oldDocument, statement.bound.updateAssignments,
-						statement.bound.updateArgs, int(statement.profile.MaxDocumentBytes),
-					)
+					constraints := snapshot.declaredTableConstraints(statement.profile.Table)
+					if err = constraints.ValidateUpdateAssignments(statement.bound.updateAssignments); err == nil {
+						document, err = sqldriver.ApplyColumnAssignments(
+							oldDocument, statement.bound.updateAssignments,
+							statement.bound.updateArgs, int(statement.profile.MaxDocumentBytes),
+						)
+						if err == nil && constraints.HasGenerated() {
+							document, err = constraints.ApplyGenerated(document, int(statement.profile.MaxDocumentBytes))
+							if err == nil {
+								document, err = vibejson.AppendCanonicalize(nil, document)
+							}
+						}
+					}
 				}
 				if err != nil {
 					return nil, true, err

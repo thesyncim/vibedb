@@ -601,6 +601,7 @@ func (d *database) createTableLockedContext(
 			identitySeqByPath := make(map[string]string)
 			generatedByPath := make(map[string]string)
 			exactNumericByPath := make(map[string]bool)
+			sqlTypeByPath := make(map[string]string)
 			for _, col := range ct.Columns {
 				if col.Path != nil {
 					colPath := string(col.Path.AppendPointer(nil))
@@ -613,6 +614,9 @@ func (d *database) createTableLockedContext(
 					}
 					if col.ExactNumeric {
 						exactNumericByPath[colPath] = true
+					}
+					if col.SQLType != "" {
+						sqlTypeByPath[colPath] = col.SQLType
 					}
 					if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
 						if createdSequences == nil {
@@ -664,6 +668,9 @@ func (d *database) createTableLockedContext(
 				}
 				if exactNumericByPath[p] {
 					schemaMetaVal.Fields[i].ExactNumeric = true
+				}
+				if st, ok := sqlTypeByPath[p]; ok {
+					schemaMetaVal.Fields[i].SQLType = st
 				}
 			}
 		} else {

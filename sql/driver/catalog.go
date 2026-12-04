@@ -176,6 +176,7 @@ type schemaFieldMeta struct {
 	IdentitySequence string `json:"identity_sequence,omitempty"`
 	GeneratedExpr    string `json:"generated_expr,omitempty"`
 	ExactNumeric     bool   `json:"exact_numeric,omitempty"`
+	SQLType          string `json:"sql_type,omitempty"`
 }
 
 type indexMeta struct {
@@ -1943,7 +1944,7 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 				f := &meta.Schema.Fields[i]
 				part := encodedJSONStringBytes(f.Path) + encodedJSONStringBytes(f.DefaultSQL) +
 					encodedJSONStringBytes(f.Identity) + encodedJSONStringBytes(f.IdentitySequence) +
-					encodedJSONStringBytes(f.GeneratedExpr) + 256
+					encodedJSONStringBytes(f.GeneratedExpr) + encodedJSONStringBytes(f.SQLType) + 256
 				if !add(part) {
 					return size, catalogSizeError(size)
 				}

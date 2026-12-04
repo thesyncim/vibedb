@@ -30,6 +30,7 @@ type TableInfo struct {
 	PrimaryKey       string
 	Columns          []ColumnInfo
 	Indexes          []IndexInfo
+	Checks           []string
 	MaterializedView *MaterializedViewInfo
 }
 
@@ -52,6 +53,11 @@ type ColumnInfo struct {
 	// Required reports whether the path must be present in every document.
 	// NOT NULL in this dialect is Required together with an absent TypeNull.
 	Required bool
+	// SQLType records specialized PostgreSQL type names (DATE, TIME, TIMESTAMP,
+	// TIMESTAMPTZ, UUID, BYTEA, NUMERIC) when declared.
+	SQLType       string
+	DefaultSQL    string
+	GeneratedExpr string
 }
 
 // An IndexInfo describes one declared exact index.
@@ -129,11 +135,18 @@ func (s *Session) Tables(ctx context.Context) ([]TableInfo, error) {
 }
 
 func tableInfoFromMeta(name string, meta *tableMeta) TableInfo {
-	info := TableInfo{Name: name, PrimaryKey: meta.PrimaryKey}
+	info := TableInfo{Name: name, PrimaryKey: meta.PrimaryKey, Checks: slices.Clone(meta.Checks)}
 	if meta.Schema != nil {
 		info.Columns = make([]ColumnInfo, 0, len(meta.Schema.Fields))
 		for _, field := range meta.Schema.Fields {
-			info.Columns = append(info.Columns, ColumnInfo{Path: field.Path, Types: jsonTypeFromStore(store.SchemaType(field.Types)), Required: field.Required})
+			info.Columns = append(info.Columns, ColumnInfo{
+				Path:          field.Path,
+				Types:         jsonTypeFromStore(store.SchemaType(field.Types)),
+				Required:      field.Required,
+				SQLType:       field.SQLType,
+				DefaultSQL:    field.DefaultSQL,
+				GeneratedExpr: field.GeneratedExpr,
+			})
 		}
 	}
 	for _, index := range meta.Indexes {

@@ -213,6 +213,10 @@ type ColumnDef struct {
 	// precision decimal SQL type (NUMERIC, DECIMAL, MONEY) rather than binary
 	// floating-point (DOUBLE PRECISION, FLOAT, REAL).
 	ExactNumeric bool
+	// SQLType records specialized PostgreSQL type names (DATE, TIME, TIMESTAMP,
+	// TIMESTAMPTZ, UUID, BYTEA, NUMERIC) for native pgwire OID emission and
+	// pg_catalog introspection. Empty for ordinary JSON/TEXT/INTEGER/BOOL/FLOAT.
+	SQLType string
 	// Required makes the path's absence a violation. It comes from NOT NULL and
 	// from PRIMARY KEY. Note that absence and null are one value in this
 	// engine, so Required means "present and not null" and a column declared

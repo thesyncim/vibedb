@@ -303,6 +303,9 @@ func (v *replicatedSQLMutationValidator) MaterializeConflict(key, candidate, pro
 		return candidate, true, replicatedstate.MutationValidationAccept
 	}
 	value, matched, err := materializeConflictUpdate(plan.statement, &plan.exec, current, candidate, plan.args, v.maxDocumentBytes)
+	if err == nil && matched && v.meta != nil {
+		value, err = applyGeneratedColumns(value, v.meta, v.maxDocumentBytes, false)
+	}
 	if err == nil && matched {
 		value, err = canonicalMutationCapturePostimage(value, v.maxDocumentBytes)
 	}

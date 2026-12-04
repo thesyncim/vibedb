@@ -40,6 +40,9 @@ func preparedDirectInt64Delta(
 		replicatedSQLUpdateAssignsPrimary(update, profile.PrimaryKey) {
 		return nil, false
 	}
+	if snapshot.declaredTableConstraints(profile.Table).HasGenerated() {
+		return nil, false
+	}
 	info, ok := snapshot.declaredTableInfo(profile.Table)
 	if !ok {
 		return nil, false

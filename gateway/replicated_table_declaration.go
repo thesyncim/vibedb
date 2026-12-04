@@ -61,9 +61,23 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 		if err != nil {
 			return err
 		}
-		info := driver.TableInfo{Name: strings.Clone(input.Table), PrimaryKey: profile.PrimaryKey}
+		info := driver.TableInfo{
+			Name:       strings.Clone(input.Table),
+			PrimaryKey: profile.PrimaryKey,
+			Checks:     slices.Clone(tree.CreateTable.CheckSQLs),
+		}
 		for _, column := range tree.CreateTable.Columns {
-			info.Columns = append(info.Columns, driver.ColumnInfo{Path: string(column.Path.AppendPointer(nil)), Types: column.Type, Required: column.Required})
+			info.Columns = append(info.Columns, driver.ColumnInfo{
+				Path:          string(column.Path.AppendPointer(nil)),
+				Types:         column.Type,
+				Required:      column.Required,
+				SQLType:       column.SQLType,
+				DefaultSQL:    column.DefaultSQL,
+				GeneratedExpr: column.GeneratedSQL,
+			})
+			if strings.TrimSpace(column.CheckSQL) != "" {
+				info.Checks = append(info.Checks, column.CheckSQL)
+			}
 		}
 		s.replicatedTableDeclarations = append(s.replicatedTableDeclarations, replicatedTableDeclaration{
 			declaration: ReplicatedTableDeclaration{Table: info.Name, CreateTable: strings.Clone(input.CreateTable)}, info: info, constraints: constraints,

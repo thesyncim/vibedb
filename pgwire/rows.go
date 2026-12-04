@@ -115,15 +115,22 @@ type columnType struct {
 }
 
 var (
-	typeJSON    = columnType{oid: oidJSON, size: -1}
-	typeInt8    = columnType{oid: oidInt8, size: 8}
-	typeFloat8  = columnType{oid: oidFloat8, size: 8}
-	typeBool    = columnType{oid: oidBool, size: 1}
-	typeText    = columnType{oid: oidText, size: -1}
-	typeVarchar = columnType{oid: oidVarchar, size: -1}
-	typeName    = columnType{oid: oidName, size: 64}
-	typeBPChar  = columnType{oid: oidBPChar, size: -1}
-	typeVoid    = columnType{oid: oidVoid, size: 4}
+	typeJSON        = columnType{oid: oidJSON, size: -1}
+	typeInt8        = columnType{oid: oidInt8, size: 8}
+	typeFloat8      = columnType{oid: oidFloat8, size: 8}
+	typeBool        = columnType{oid: oidBool, size: 1}
+	typeText        = columnType{oid: oidText, size: -1}
+	typeVarchar     = columnType{oid: oidVarchar, size: -1}
+	typeName        = columnType{oid: oidName, size: 64}
+	typeBPChar      = columnType{oid: oidBPChar, size: -1}
+	typeDate        = columnType{oid: oidDate, size: 4}
+	typeTime        = columnType{oid: oidTime, size: 8}
+	typeTimestamp   = columnType{oid: oidTimestamp, size: 8}
+	typeTimestamptz = columnType{oid: oidTimestamptz, size: 8}
+	typeUUID        = columnType{oid: oidUUID, size: 16}
+	typeBytea       = columnType{oid: oidBytea, size: -1}
+	typeNumeric     = columnType{oid: oidNumeric, size: -1}
+	typeVoid        = columnType{oid: oidVoid, size: 4}
 )
 
 // A column is one entry in a RowDescription.
@@ -551,6 +558,13 @@ func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int1
 			rem -= len(text)
 			dst = appendUint32(dst, uint32(len(text)))
 			dst = append(dst, text...)
+
+		case oidDate, oidTime, oidTimestamp, oidTimestamptz, oidUUID, oidBytea, oidNumeric:
+			var err error
+			dst, rem, err = appendNativeTypedCell(dst, cell, cols[i].typ.oid, format, rem)
+			if err != nil {
+				return dst[:msgStart], err
+			}
 
 		default:
 			return dst[:msgStart], newError(sqlstateInternalError, "unhandled result column type")

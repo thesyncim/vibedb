@@ -408,7 +408,7 @@ func preservePreviousFieldMetadata(prev, next *schemaMeta) {
 	}
 	byPath := make(map[string]schemaFieldMeta, len(prev.Fields))
 	for _, f := range prev.Fields {
-		if f.DefaultSQL != "" || f.ExactNumeric {
+		if f.DefaultSQL != "" || f.GeneratedExpr != "" || f.ExactNumeric || f.SQLType != "" {
 			byPath[f.Path] = f
 		}
 	}
@@ -418,7 +418,9 @@ func preservePreviousFieldMetadata(prev, next *schemaMeta) {
 	for i := range next.Fields {
 		if old, ok := byPath[next.Fields[i].Path]; ok {
 			next.Fields[i].DefaultSQL = old.DefaultSQL
+			next.Fields[i].GeneratedExpr = old.GeneratedExpr
 			next.Fields[i].ExactNumeric = old.ExactNumeric
+			next.Fields[i].SQLType = old.SQLType
 		}
 	}
 }

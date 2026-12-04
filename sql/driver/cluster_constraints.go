@@ -13,15 +13,16 @@ import (
 // engine's zero-allocation compiled constraints so gateway write preparation
 // and replicated apply evaluate identical SQL semantics.
 type ClusterTableConstraints struct {
-	meta       *tableMeta
-	hasDefault bool
-	hasCheck   bool
+	meta         *tableMeta
+	hasDefault   bool
+	hasGenerated bool
+	hasCheck     bool
 }
 
-// CompileClusterTableConstraints compiles all column DEFAULT and column/table
-// CHECK constraints declared in createTableSQL. Tables without DEFAULT or
-// CHECK clauses return (nil, nil) so callers incur zero overhead on the fast
-// path.
+// CompileClusterTableConstraints compiles all column DEFAULT, GENERATED ALWAYS
+// AS (...) STORED, and column/table CHECK constraints declared in
+// createTableSQL. Tables without these clauses return (nil, nil) so callers
+// incur zero overhead on the fast path.
 func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstraints, error) {
 	if strings.TrimSpace(createTableSQL) == "" {
 		return nil, nil
@@ -36,12 +37,24 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	ct := stmt.CreateTable
 	var fields []schemaFieldMeta
 	var checks []string
+	hasGenerated := false
 	for _, col := range ct.Columns {
-		if col.HasDefault && strings.TrimSpace(col.DefaultSQL) != "" && col.Path != nil {
-			fields = append(fields, schemaFieldMeta{
-				Path:       string(col.Path.AppendPointer(nil)),
-				DefaultSQL: col.DefaultSQL,
-			})
+		if col.Path != nil {
+			var f schemaFieldMeta
+			f.Path = string(col.Path.AppendPointer(nil))
+			include := false
+			if col.HasDefault && strings.TrimSpace(col.DefaultSQL) != "" {
+				f.DefaultSQL = col.DefaultSQL
+				include = true
+			}
+			if col.HasGenerated && strings.TrimSpace(col.GeneratedSQL) != "" {
+				f.GeneratedExpr = col.GeneratedSQL
+				hasGenerated = true
+				include = true
+			}
+			if include {
+				fields = append(fields, f)
+			}
 		}
 		if strings.TrimSpace(col.CheckSQL) != "" {
 			checks = append(checks, col.CheckSQL)
@@ -72,15 +85,23 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		}
 	}
 	return &ClusterTableConstraints{
-		meta:       meta,
-		hasDefault: len(cc.defaults) != 0,
-		hasCheck:   len(cc.checks) != 0,
+		meta:         meta,
+		hasDefault:   len(cc.defaults) != 0,
+		hasGenerated: hasGenerated,
+		hasCheck:     len(cc.checks) != 0,
 	}, nil
 }
 
-// HasDefaults reports whether the table declares at least one column DEFAULT.
+// HasDefaults reports whether the table declares at least one column DEFAULT or
+// GENERATED ALWAYS AS (...) STORED column that must be materialized on INSERT.
 func (c *ClusterTableConstraints) HasDefaults() bool {
-	return c != nil && c.hasDefault
+	return c != nil && (c.hasDefault || c.hasGenerated)
+}
+
+// HasGenerated reports whether the table declares at least one GENERATED ALWAYS
+// AS (...) STORED column.
+func (c *ClusterTableConstraints) HasGenerated() bool {
+	return c != nil && c.hasGenerated
 }
 
 // HasChecks reports whether the table declares at least one CHECK constraint.
@@ -88,14 +109,37 @@ func (c *ClusterTableConstraints) HasChecks() bool {
 	return c != nil && c.hasCheck
 }
 
-// ApplyDefaults injects declared column DEFAULT values into document for any
-// omitted top-level column. When no default applies, document is returned
-// unchanged without allocating.
+// ApplyDefaults injects declared column DEFAULT values and computes GENERATED
+// ALWAYS AS (...) STORED columns into document on INSERT. Rejects explicit
+// values supplied for generated columns with ErrGeneratedColumnWrite.
 func (c *ClusterTableConstraints) ApplyDefaults(document []byte, maxDocumentBytes int) ([]byte, error) {
-	if c == nil || !c.hasDefault {
+	if c == nil || (!c.hasDefault && !c.hasGenerated) {
 		return document, nil
 	}
 	return applyColumnDefaults(document, c.meta, maxDocumentBytes)
+}
+
+// ApplyGenerated recomputes all GENERATED ALWAYS AS (...) STORED columns on
+// document after an UPDATE.
+func (c *ClusterTableConstraints) ApplyGenerated(document []byte, maxDocumentBytes int) ([]byte, error) {
+	if c == nil || !c.hasGenerated {
+		return document, nil
+	}
+	return applyGeneratedColumns(document, c.meta, maxDocumentBytes, false)
+}
+
+// ValidateUpdateAssignments rejects explicit non-DEFAULT assignments to
+// GENERATED ALWAYS AS (...) STORED columns with ErrGeneratedColumnWrite.
+func (c *ClusterTableConstraints) ValidateUpdateAssignments(assignments []vibesql.UpdateAssignment) error {
+	if c == nil || !c.hasGenerated {
+		return nil
+	}
+	for i := range assignments {
+		if isGeneratedColumn(c.meta, assignments[i].Column) && assignments[i].Value.Kind != vibesql.OperandDefault {
+			return fmt.Errorf("%w: column %q", ErrGeneratedColumnWrite, assignments[i].Column)
+		}
+	}
+	return nil
 }
 
 // ValidateCheck evaluates every declared CHECK constraint against document,
