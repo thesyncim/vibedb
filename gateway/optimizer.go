@@ -326,8 +326,9 @@ func optimizeDistributedAccessPlan(
 		indexLookup: indexLookup,
 	}
 	if bound.hasLimit && len(bound.aggregates) == 0 {
+		perShardCap := boundedAdd(float64(bound.limit), float64(bound.offset))
 		metadata.outputRows = min(outputRows,
-			float64(bound.limit)*float64(max(1, len(route.Targets))))
+			boundedProduct(perShardCap, float64(max(1, len(route.Targets)))))
 	}
 	if len(bound.aggregates) != 0 {
 		if len(bound.groupKeys) == 0 {
@@ -344,6 +345,33 @@ func optimizeDistributedAccessPlan(
 				metadata.disableExchange = true
 				break
 			}
+		}
+	}
+	// Lock-free Clock-LRU cache for aggregate / GROUP BY physical plans.
+	// The cache key includes exact targets, memory budgets, and the computed
+	// cardinality/width/group estimates so admission decisions can never bleed
+	// across profiles, partitions, or statistics catalogs.
+	isAggregateShape := len(bound.aggregates) != 0 || len(bound.groupKeys) != 0
+	var aggCacheKey distributedPlanCacheKey
+	if isAggregateShape && snap != nil {
+		effProfile := profile.withDefaults()
+		aggCacheKey = distributedPlanCacheKey{
+			generation:              snap.Generation(),
+			table:                   bound.table,
+			tablesDigest:            tablesDigest(bound.tables),
+			routeKind:               route.Kind,
+			targetsDigest:           targetsDigest(route.Targets),
+			targetCount:             len(route.Targets),
+			maxAggregateBytes:       effProfile.MaxAggregateBytes,
+			maxWorkerAggregateBytes: effProfile.MaxWorkerAggregateBytes,
+			statDigest:              distributedMetadataDigest(bound, metadata),
+			logicalAccess:           logicalAccess,
+			physicalAccess:          physicalAccess,
+			indexLookup:             indexLookup,
+			candidateRows:           candidateRows,
+		}
+		if cachedPlan, cachedStats, hit := sharedAggregatePlanCache.get(aggCacheKey); hit {
+			return cachedPlan, cachedStats, nil
 		}
 	}
 	memo := queryplanner.NewMemo(queryplanner.Limits{})
@@ -418,7 +446,247 @@ func optimizeDistributedAccessPlan(
 		Objective: queryplanner.Objective{MaxMemory: float64(profile.withDefaults().MaxAggregateBytes)},
 	}
 	plan, err := optimizer.Optimize(ctx, root, required)
+	if err == nil && isAggregateShape && snap != nil && plan != nil {
+		sharedAggregatePlanCache.put(aggCacheKey, plan, optimizer.Statistics())
+	}
 	return plan, optimizer.Statistics(), err
+}
+
+func distributedMetadataDigest(bound *BoundPlan, m distributedPrivate) uint64 {
+	const prime64 = 1099511628211
+	h := boundPlanStatDigest(bound)
+	mix := func(v uint64) { h = (h ^ v) * prime64 }
+	mix(math.Float64bits(m.scanRows))
+	mix(math.Float64bits(m.scanBytes))
+	mix(math.Float64bits(m.outputRows))
+	mix(math.Float64bits(m.finalRows))
+	mix(math.Float64bits(m.reducerGroups))
+	mix(math.Float64bits(m.rowBytes))
+	mix(uint64(m.shards))
+	if m.disableExchange {
+		mix(1)
+	}
+	return h
+}
+
+// optimizeCoordinatorJoinPlan builds a JoinHypergraph from a multi-table
+// SELECT statement using Snapshot placements, shard counts, global indexes,
+// and StatisticsCatalog metadata, then runs DPhyp (or GOO fallback for >16
+// tables) to produce a costed bushy distributed join plan.
+func optimizeCoordinatorJoinPlan(
+	snap *Snapshot,
+	stmt *bootstrap.SelectStmt,
+	profile Profile,
+) (queryplanner.JoinTreePlan, bool) {
+	if snap == nil || stmt == nil || stmt.Set != nil || len(stmt.From) < 2 {
+		return queryplanner.JoinTreePlan{}, false
+	}
+	n := len(stmt.From)
+	rels := make([]queryplanner.JoinRelationSpec, n)
+	for i, ref := range stmt.From {
+		if ref.Kind != bootstrap.RelationCollection || ref.Name == "" {
+			return queryplanner.JoinTreePlan{}, false
+		}
+		spec := queryplanner.JoinRelationSpec{
+			Name:     ref.Name,
+			RowBytes: 128,
+		}
+		if placement, _, manifest, ok := snap.plannerTableFor(ref.Name); ok {
+			shards := uint32(max(1, manifest.ShardCount()))
+			spec.ShardCount = shards
+			distCols := make([]string, 0, len(placement.Columns))
+			for _, p := range placement.Columns {
+				distCols = append(distCols, stripLeadingSlash(p))
+			}
+			spec.DistKeyCols = distCols
+			if shards > 1 && len(distCols) > 0 {
+				spec.Distribution = queryplanner.Distribution{
+					Kind:       queryplanner.DistributionHash,
+					Partitions: shards,
+				}
+			} else if shards > 1 {
+				spec.Distribution = queryplanner.Distribution{
+					Kind:       queryplanner.DistributionRandom,
+					Partitions: shards,
+				}
+			} else {
+				spec.Distribution = queryplanner.Distribution{
+					Kind:       queryplanner.DistributionSingleton,
+					Partitions: 1,
+				}
+			}
+		}
+		if ts, ok := snap.Statistics(ref.Name); ok {
+			spec.TableStat = ts
+			spec.HasTableStat = true
+			spec.RowBytes = max(16, ts.RowBytes().Normalize(128).Value)
+			colPaths := ts.AppendColumnPaths(nil)
+			jts := queryplanner.BuildJoinTableStatsFromCatalog(ts, colPaths)
+			// Also normalize column names without leading "/" for AST path matching.
+			for ci := range jts.Columns {
+				jts.Columns[ci].Name = stripLeadingSlash(jts.Columns[ci].Name)
+			}
+			spec.Stats = jts
+			spec.HasStats = true
+		}
+		// Attach local single-table filter hints from WHERE for cardinality estimation.
+		spec.Filters = extractCoordinatorFilterHints(stmt.Where, i)
+		rels[i] = spec
+	}
+
+	// Build initial operator tree from FROM[0] left-associated with FROM[1..N-1],
+	// then convert via Moerkotte & Neumann CD-C into a conflict-aware hypergraph.
+	tree := &queryplanner.JoinInputTree{IsLeaf: true, RelIdx: 0}
+	for i := 1; i < n; i++ {
+		ref := stmt.From[i]
+		jt := mapSQLJoinType(ref.Join)
+		var preds []queryplanner.JoinEdgeInput
+		if ref.On != nil {
+			for _, key := range ref.On.Keys {
+				if key.Left == nil || key.Right == nil || len(key.Left.Segments) == 0 || len(key.Right.Segments) == 0 {
+					continue
+				}
+				preds = append(preds, queryplanner.JoinEdgeInput{
+					Left:     key.Left.Source,
+					Right:    key.Right.Source,
+					LeftCol:  key.Left.Segments[0].Key,
+					RightCol: key.Right.Segments[0].Key,
+				})
+			}
+		}
+		// Also extract equijoin predicates from WHERE for INNER/CROSS joins.
+		if jt == queryplanner.JoinInner || jt == queryplanner.JoinCross {
+			whereEdges := extractCoordinatorJoinEdgesForSource(stmt.Where, i)
+			if len(whereEdges) > 0 {
+				preds = append(preds, whereEdges...)
+				jt = queryplanner.JoinInner
+			}
+		}
+		tree = &queryplanner.JoinInputTree{
+			JoinType:           jt,
+			Left:               tree,
+			Right:              &queryplanner.JoinInputTree{IsLeaf: true, RelIdx: i},
+			Predicates:         preds,
+			NullRejectingLeft:  len(preds) > 0,
+			NullRejectingRight: len(preds) > 0,
+		}
+	}
+
+	hg := queryplanner.BuildHypergraphFromTree(rels, tree)
+	effProfile := profile.withDefaults()
+	hg.Objective = queryplanner.DefaultObjective()
+	hg.Objective.MaxMemory = float64(effProfile.MaxAggregateBytes)
+	return queryplanner.PlanJoinTree(hg), true
+}
+
+func stripLeadingSlash(path string) string {
+	if len(path) > 0 && path[0] == '/' {
+		return path[1:]
+	}
+	return path
+}
+
+func mapSQLJoinType(j bootstrap.JoinKind) queryplanner.JoinType {
+	switch j {
+	case bootstrap.JoinInner:
+		return queryplanner.JoinInner
+	case bootstrap.JoinLeft:
+		return queryplanner.JoinLeft
+	case bootstrap.JoinRight:
+		return queryplanner.JoinRight
+	case bootstrap.JoinFull:
+		return queryplanner.JoinFull
+	case bootstrap.JoinCross:
+		return queryplanner.JoinCross
+	default:
+		return queryplanner.JoinInner
+	}
+}
+
+func extractCoordinatorFilterHints(expr *bootstrap.Expr, source int) []queryplanner.JoinFilterHint {
+	if expr == nil {
+		return nil
+	}
+	if expr.Kind == bootstrap.ExprAnd {
+		var out []queryplanner.JoinFilterHint
+		for _, k := range expr.Kids {
+			out = append(out, extractCoordinatorFilterHints(k, source)...)
+		}
+		return out
+	}
+	if expr.Path == nil || expr.Path.Source != source || len(expr.Path.Segments) != 1 || expr.RightPath != nil || expr.Subquery != nil {
+		return nil
+	}
+	col := expr.Path.Segments[0].Key
+	switch expr.Kind {
+	case bootstrap.ExprCompare:
+		valJSON := operandHintJSON(expr.Value)
+		switch expr.Op {
+		case bootstrap.OpEq:
+			return []queryplanner.JoinFilterHint{{Column: col, Op: queryplanner.JoinFilterEq, LowerJSON: valJSON}}
+		case bootstrap.OpNe:
+			return []queryplanner.JoinFilterHint{{Column: col, Op: queryplanner.JoinFilterNeq}}
+		case bootstrap.OpLt:
+			return []queryplanner.JoinFilterHint{{Column: col, Op: queryplanner.JoinFilterLt, UpperJSON: valJSON}}
+		case bootstrap.OpLe:
+			return []queryplanner.JoinFilterHint{{Column: col, Op: queryplanner.JoinFilterLte, UpperJSON: valJSON}}
+		case bootstrap.OpGt:
+			return []queryplanner.JoinFilterHint{{Column: col, Op: queryplanner.JoinFilterGt, LowerJSON: valJSON}}
+		case bootstrap.OpGe:
+			return []queryplanner.JoinFilterHint{{Column: col, Op: queryplanner.JoinFilterGte, LowerJSON: valJSON}}
+		}
+	case bootstrap.ExprIn:
+		if !expr.Negated {
+			return []queryplanner.JoinFilterHint{{Column: col, Op: queryplanner.JoinFilterIn, InCount: len(expr.List)}}
+		}
+	case bootstrap.ExprIsNull:
+		if expr.Negated {
+			return []queryplanner.JoinFilterHint{{Column: col, Op: queryplanner.JoinFilterIsNotNull}}
+		}
+		return []queryplanner.JoinFilterHint{{Column: col, Op: queryplanner.JoinFilterIsNull}}
+	}
+	return nil
+}
+
+func operandHintJSON(op bootstrap.Operand) string {
+	switch op.Kind {
+	case bootstrap.OperandString:
+		return `"` + op.Text + `"`
+	case bootstrap.OperandNumber:
+		return op.Text
+	default:
+		return ""
+	}
+}
+
+func extractCoordinatorJoinEdgesForSource(expr *bootstrap.Expr, rightSource int) []queryplanner.JoinEdgeInput {
+	if expr == nil {
+		return nil
+	}
+	if expr.Kind == bootstrap.ExprAnd {
+		var out []queryplanner.JoinEdgeInput
+		for _, k := range expr.Kids {
+			out = append(out, extractCoordinatorJoinEdgesForSource(k, rightSource)...)
+		}
+		return out
+	}
+	if expr.Kind == bootstrap.ExprCompare && expr.Op == bootstrap.OpEq &&
+		expr.Path != nil && expr.RightPath != nil &&
+		len(expr.Path.Segments) == 1 && len(expr.RightPath.Segments) == 1 {
+		l, r := expr.Path, expr.RightPath
+		if l.Source == rightSource && r.Source < rightSource {
+			l, r = r, l
+		}
+		if l.Source < rightSource && r.Source == rightSource {
+			return []queryplanner.JoinEdgeInput{{
+				Left:     l.Source,
+				Right:    r.Source,
+				LeftCol:  l.Segments[0].Key,
+				RightCol: r.Segments[0].Key,
+			}}
+		}
+	}
+	return nil
 }
 
 func distributedEstimates(

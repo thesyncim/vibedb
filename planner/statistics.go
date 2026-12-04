@@ -1452,6 +1452,120 @@ func (s ColumnStatistic) LessThanSelectivityEstimate(canonicalUpper string, incl
 	}.Normalize(nonNull)
 }
 
+// MostCommonCount returns the number of heavy hitters published for this column.
+func (s ColumnStatistic) MostCommonCount() int {
+	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+		return 0
+	}
+	return int(s.catalog.columns[s.index].commonCount)
+}
+
+// MostCommonAt returns the i-th heavy hitter value and frequency without allocating.
+func (s ColumnStatistic) MostCommonAt(i int) (value string, frequency float64, ok bool) {
+	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+		return "", 0, false
+	}
+	entry := s.catalog.columns[s.index]
+	if i < 0 || uint32(i) >= entry.commonCount {
+		return "", 0, false
+	}
+	vf := s.catalog.common[entry.commonBase+uint32(i)]
+	return s.catalog.string(vf.value), vf.frequency, true
+}
+
+// MostCommonTotal returns the summed frequency of all published heavy hitters.
+func (s ColumnStatistic) MostCommonTotal() float64 {
+	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+		return 0
+	}
+	return s.catalog.columns[s.index].commonTotal
+}
+
+// HistogramCount returns the number of equi-depth histogram buckets for this column.
+func (s ColumnStatistic) HistogramCount() int {
+	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+		return 0
+	}
+	return int(s.catalog.columns[s.index].histCount)
+}
+
+// EquiJoinSelectivity computes skew-aware equijoin selectivity between s and
+// other in zero allocations using sorted MCV matching + containment assumption
+// on the residual non-MCV tails.
+func (s ColumnStatistic) EquiJoinSelectivity(other ColumnStatistic) Estimate {
+	if s.catalog == nil || other.catalog == nil ||
+		int(s.index) >= len(s.catalog.columns) || int(other.index) >= len(other.catalog.columns) {
+		return unknownEqualitySelectivity()
+	}
+	le := s.catalog.columns[s.index]
+	re := other.catalog.columns[other.index]
+
+	lNonNull := max(0, 1-float64(le.nullFraction))
+	rNonNull := max(0, 1-float64(re.nullFraction))
+	if lNonNull == 0 || rNonNull == 0 {
+		return ExactEstimate(0)
+	}
+
+	lTailMass := max(0, lNonNull-le.commonTotal)
+	rTailMass := max(0, rNonNull-re.commonTotal)
+	lTailNDV := max(1, le.distinct.value-float64(le.commonCount))
+	rTailNDV := max(1, re.distinct.value-float64(re.commonCount))
+
+	// Two-pointer merge over sorted heavy-hitter lists (0 allocations).
+	mcvMatch := 0.0
+	lUnmatchedMass := 0.0
+	rUnmatchedMass := 0.0
+	i, j := uint32(0), uint32(0)
+	for i < le.commonCount && j < re.commonCount {
+		lv := s.catalog.common[le.commonBase+i]
+		rv := other.catalog.common[re.commonBase+j]
+		ls := s.catalog.string(lv.value)
+		rs := other.catalog.string(rv.value)
+		switch {
+		case ls == rs:
+			mcvMatch += lv.frequency * rv.frequency
+			i++
+			j++
+		case ls < rs:
+			lUnmatchedMass += lv.frequency
+			i++
+		default:
+			rUnmatchedMass += rv.frequency
+			j++
+		}
+	}
+	for ; i < le.commonCount; i++ {
+		lUnmatchedMass += s.catalog.common[le.commonBase+i].frequency
+	}
+	for ; j < re.commonCount; j++ {
+		rUnmatchedMass += other.catalog.common[re.commonBase+j].frequency
+	}
+
+	// Cross terms: unmatched heavy hitters from one side can still match the
+	// residual non-MCV tail of the other side under uniform tail distribution.
+	crossLR := lUnmatchedMass * (rTailMass / rTailNDV)
+	crossRL := rUnmatchedMass * (lTailMass / lTailNDV)
+
+	// Tail-to-tail containment assumption: smaller NDV domain is contained in larger.
+	tailTerm := (lTailMass * rTailMass) / max(lTailNDV, rTailNDV)
+
+	sel := min(1.0, mcvMatch+crossLR+crossRL+tailTerm)
+	// Conservative uncertainty bounds using NDV upper/lower bounds.
+	lTailNDVLo := max(1, le.distinct.lower()-float64(le.commonCount))
+	rTailNDVLo := max(1, re.distinct.lower()-float64(re.commonCount))
+	lTailNDVHi := max(1, le.distinct.upper-float64(le.commonCount))
+	rTailNDVHi := max(1, re.distinct.upper-float64(re.commonCount))
+	lo := min(sel, mcvMatch+(lTailMass*rTailMass)/max(lTailNDVHi, rTailNDVHi))
+	hi := min(1.0, mcvMatch+lUnmatchedMass*(rTailMass/rTailNDVLo)+rUnmatchedMass*(lTailMass/lTailNDVLo)+(lTailMass*rTailMass)/max(lTailNDVLo, rTailNDVLo))
+	conf := min(float64(le.distinct.confidence), float64(re.distinct.confidence))
+	return Estimate{
+		Value:      sel,
+		Lower:      lo,
+		Upper:      max(sel, hi),
+		Confidence: conf,
+	}.Normalize(sel)
+}
+
 func (c *StatisticsCatalog) string(ref statisticStringRef) string {
 	end := ref.offset + ref.length
 	if end < ref.offset || int(end) > len(c.arena) {
