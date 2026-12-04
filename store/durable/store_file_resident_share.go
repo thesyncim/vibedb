@@ -24,18 +24,13 @@ func residentShareFor(options Options) *nodemem.Share {
 // granted from the node page-cache share. The preferred budget is the
 // configured (or default) ResidentBytes. When the share cannot grant it, the
 // collection gets the largest budget the share can grant down to its
-// read-cache minimum (residentCacheMinimum): the smallest budget whose whole
-// transaction geometry (page and byte bounds, overlay arena and dirty-bucket
-// window, buffer count, free folding) is identical to the preferred
-// budget's. A smaller grant therefore shrinks only the read cache; it never
-// changes which transactions the collection accepts. The minimum is always
-// granted, even past the share: that excess is recorded as a page-cache
-// grant past the share, never an open failure. Everything above the minimum stays
-// within the share.
-//
-// Grants are fixed for the collection's lifetime: a collection opened while
-// the share is full gets its minimum even though earlier collections keep
-// their full budget. Open caches are not shrunk to rebalance.
+// read-cache minimum (residentCacheMinimum): the smallest budget that preserves
+// all accepted single-document and batch transactions (and keeps the primary
+// unified overlay active when configured). A smaller grant shrinks excess read
+// cache frames and the overlay fold trigger window without rejecting any
+// transaction the collection accepts. The minimum is always granted, even past
+// the share: that excess is recorded as a page-cache grant past the share,
+// never an open failure. Everything above the minimum stays within the share.
 //
 // The returned grant must be released to share once the collection's cache
 // is closed, or immediately when construction fails.
@@ -59,7 +54,7 @@ func reserveResidentAndNormalize(
 	}
 	options.ResidentBytes = grant
 	shrunk, err := normalize(options)
-	if err != nil || !sameTransactionGeometry(shrunk, normalized) {
+	if err != nil || !sameAcceptedTransactionGeometry(shrunk, normalized) {
 		share.Release(grant)
 		if err == nil {
 			err = errors.New("vibedb: shrunk resident budget changed the collection's transaction geometry")
@@ -70,10 +65,11 @@ func reserveResidentAndNormalize(
 }
 
 // residentCacheMinimum is the smallest resident budget, in whole pages, whose
-// normalized transaction geometry equals preferred's, found by bisection
-// between the exact dirty-transaction residency and the preferred budget.
-// Larger budgets only add read-cache frames, so the predicate is monotone.
-// It runs once per collection open.
+// normalized transaction geometry accepts the same transactions as preferred,
+// found by bisection between the exact dirty-transaction residency and the
+// preferred budget. Larger budgets only add read-cache frames (and overlay
+// dirty headroom), so the predicate is monotone. It runs once per collection
+// open.
 func residentCacheMinimum(
 	options Options,
 	preferred normalizedFileStoreOptions,
@@ -91,7 +87,7 @@ func residentCacheMinimum(
 	fits := func(budget int64) bool {
 		probe.ResidentBytes = budget
 		candidate, err := normalize(probe)
-		return err == nil && sameTransactionGeometry(candidate, preferred) &&
+		return err == nil && sameAcceptedTransactionGeometry(candidate, preferred) &&
 			budget-int64(candidate.primaryUnifiedOverlayBytes) >= int64(candidate.MaxPageSize)
 	}
 	// Invariant: fits(high); low is known not to fit (or is the floor).
@@ -111,6 +107,33 @@ func residentCacheMinimum(
 		}
 	}
 	return high
+}
+
+// sameAcceptedTransactionGeometry reports whether candidate accepts every
+// single-document and batch transaction that preferred accepts. For
+// non-overlay collections it requires full equality (sameTransactionGeometry).
+// For overlay-backed SQL tables, the overlay fold window
+// (primaryUnifiedOverlayDirtyBytes) and excess read-cache frames may shrink to
+// fit the node page-cache share while preserving single-document transaction
+// bounds, free-folding limits, and an active primary overlay arena (at least
+// 1 MiB when preferred has >= 1 MiB).
+func sameAcceptedTransactionGeometry(candidate, preferred normalizedFileStoreOptions) bool {
+	if preferred.primaryUnifiedOverlayBuckets == 0 {
+		return sameTransactionGeometry(candidate, preferred)
+	}
+	minOverlayBytes := min(preferred.primaryUnifiedOverlayBytes, 1<<20)
+	return candidate.singleDocumentTransactionPages == preferred.singleDocumentTransactionPages &&
+		candidate.singleDocumentTransactionBytes == preferred.singleDocumentTransactionBytes &&
+		candidate.singleDocumentTransactionPhysicalBytes == preferred.singleDocumentTransactionPhysicalBytes &&
+		candidate.singleDocumentFreeFoldLimit == preferred.singleDocumentFreeFoldLimit &&
+		candidate.freeFoldLimit == preferred.freeFoldLimit &&
+		candidate.primaryUnifiedOverlayParentBytes == preferred.primaryUnifiedOverlayParentBytes &&
+		candidate.primaryUnifiedOverlayBuckets > 0 &&
+		candidate.primaryUnifiedOverlayBytes >= minOverlayBytes &&
+		candidate.primaryUnifiedOverlayDirtyBytes >= uint64(preferred.PageSize)+uint64(preferred.primaryUnifiedOverlayParentBytes) &&
+		candidate.maxTransactionPages >= candidate.singleDocumentTransactionPages &&
+		candidate.BufferCount > candidate.maxTransactionPages &&
+		candidate.MaxRetiredExtents >= candidate.maxTransactionPages
 }
 
 // sameTransactionGeometry reports whether two normalizations of one

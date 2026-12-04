@@ -157,6 +157,10 @@ type session struct {
 	// returns.
 	readStaleness        time.Duration
 	appliedReadStaleness time.Duration
+	// typedResults controls whether plain column projections on declared tables
+	// emit native PostgreSQL column OIDs (text, int8, float8, bool) instead of
+	// json (OID 114). Controlled by SET vibedb.typed_results = on|off.
+	typedResults bool
 
 	// msg is the decoded frontend message, reused so a session that serves a
 	// million messages allocates one set of parameter slices.
@@ -819,6 +823,14 @@ func (s *session) wasStatementTimeout() bool {
 func (s *session) updateCachedParam(name, value string) {
 	if name == "work_mem" {
 		s.applyWorkMem(value)
+		return
+	}
+	if name == typedResultsParameter {
+		next := parseBoolGUC(value)
+		if next != s.typedResults {
+			s.typedResults = next
+			s.clearSimpleCache()
+		}
 		return
 	}
 	var target *time.Duration
@@ -2217,6 +2229,9 @@ func (s *session) prepare(
 	}
 	if runtime.ReturnsRows() {
 		p.cols = columnsFor(nil, runtime.Columns(), runtime.AppendSchema(nil))
+		if s.typedResults {
+			s.applyTypedResultColumns(p.cols, text)
+		}
 	}
 	return p, nil
 }

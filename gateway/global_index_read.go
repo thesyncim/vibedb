@@ -153,7 +153,12 @@ func (e *Executor) queryGlobalIndex(
 	// Both legs of a ReadStale read carry the one cut minted for it.
 	var staleCut hlc.Timestamp
 	if profile.ReadPolicy == shardservice.ReadStale {
-		if staleCut, err = profile.staleReadCut(e.hlcClock(), q.ReadCut); err != nil {
+		if q.ReadCutPinned && !q.ReadCut.IsEmpty() {
+			if err = profile.ValidateReadStaleness(); err != nil {
+				return globalIndexExecution{}, err
+			}
+			staleCut = q.ReadCut
+		} else if staleCut, err = profile.staleReadCut(e.hlcClock(), q.ReadCut); err != nil {
 			return globalIndexExecution{}, err
 		}
 		for i := range indexCalls {

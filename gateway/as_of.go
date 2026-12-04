@@ -37,6 +37,7 @@ func applyAsOfSystemTime(
 		profile.ReadPolicy = shardservice.ReadStale
 		profile.Staleness = staleness
 		q.ReadCut = hlc.Timestamp{WallTime: now.WallTime - int64(staleness)}
+		q.ReadCutPinned = true
 		return nil
 	}
 	raw := strings.TrimSpace(asOf.Raw)
@@ -56,6 +57,7 @@ func applyAsOfSystemTime(
 		profile.ReadPolicy = shardservice.ReadStale
 		profile.Staleness = staleness
 		q.ReadCut = hlc.Timestamp{WallTime: now.WallTime - int64(staleness)}
+		q.ReadCutPinned = true
 		return nil
 	}
 	// 2. Absolute RFC3339 / RFC3339Nano timestamp.
@@ -81,11 +83,13 @@ func applyAsOfSystemTime(
 			profile.ReadPolicy = shardservice.ReadStale
 			profile.Staleness = staleness
 			q.ReadCut = target
+			q.ReadCutPinned = true
 			return nil
 		}
 	}
 	// Within MinReadStaleness of now (or slightly ahead within clock offset):
 	// stamp ReadCut cleanly under the caller's policy without weakening reads.
 	q.ReadCut = target
+	q.ReadCutPinned = true
 	return nil
 }
