@@ -412,10 +412,6 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		return newError(sqlstateDiskFull, err.Error())
 	case errors.Is(err, query.ErrCanceled):
 		return queryCanceled()
-	case errors.Is(err, context.DeadlineExceeded):
-		return statementTimeoutCanceled()
-	case errors.Is(err, context.Canceled):
-		return queryCanceled()
 	case errors.Is(err, query.ErrCardinalityViolation),
 		errors.Is(err, sqldriver.ErrMergeCardinality):
 		return newError(sqlstateCardinalityViolation, err.Error())
@@ -619,6 +615,12 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		e := newError(sqlstateSyntaxError, parse.Msg)
 		e.position = 0
 		return e
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return statementTimeoutCanceled()
+	}
+	if errors.Is(err, context.Canceled) {
+		return queryCanceled()
 	}
 	return newError(sqlstateInternalError, err.Error())
 }
