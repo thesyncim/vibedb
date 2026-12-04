@@ -35,6 +35,7 @@ type postgresWriteStatement struct {
 	documents                 map[int]int
 	compiled                  *query.DMLStatement
 	returning                 *query.Statement
+	directReturningLoses      bool
 	paramTypes                []driver.ParamType
 	catalogGeneration         uint64
 	closed                    bool
@@ -167,8 +168,12 @@ func (s *postgresSession) prepareWrite(
 		return nil, err
 	}
 	var catalogGeneration uint64
+	directReturningLoses := false
 	if snapshot := s.backend.Executor.catalog.Current(); snapshot != nil {
 		catalogGeneration = snapshot.Generation()
+		if returningStmt != nil {
+			directReturningLoses = computeDirectReturningLosesRows(parsed, snapshot)
+		}
 	}
 	p := &postgresWriteStatement{
 		session: s, text: strings.Clone(text), kind: parsed.Kind,
@@ -177,10 +182,11 @@ func (s *postgresSession) prepareWrite(
 		insertColumns:             insertColumns,
 		insertOnConflictDoNothing: insertOnConflictDoNothing,
 		params:                    parsed.Params(), compiled: compiled,
-		returning:         returningStmt,
-		documents:         documents,
-		paramTypes:        resolvedParameterTypes,
-		catalogGeneration: catalogGeneration,
+		returning:            returningStmt,
+		directReturningLoses: directReturningLoses,
+		documents:            documents,
+		paramTypes:           resolvedParameterTypes,
+		catalogGeneration:    catalogGeneration,
 	}
 	s.statements[p] = struct{}{}
 	return p, nil
@@ -595,19 +601,18 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 // path would commit without returning its rows: INSERT ... VALUES, and UPDATE
 // whose condition is one exact primary-key equality.
 func (p *postgresWriteStatement) directReturningLosesRows() bool {
-	statement, err := sqlast.ParseStatement(p.text)
-	if err != nil {
+	return p.directReturningLoses
+}
+
+func computeDirectReturningLosesRows(statement *sqlast.Statement, snapshot *Snapshot) bool {
+	if statement == nil {
 		return false
 	}
 	switch statement.Kind {
 	case sqlast.KindInsert:
 		return statement.Insert != nil && statement.Insert.Source == nil
 	case sqlast.KindUpdate:
-		if statement.Update == nil {
-			return false
-		}
-		snapshot := p.session.backend.Executor.catalog.Current()
-		if snapshot == nil {
+		if statement.Update == nil || snapshot == nil {
 			return false
 		}
 		entry, ok := snapshot.replicatedTableAtBytes(byteview.Bytes(statement.Update.Table))

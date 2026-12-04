@@ -785,12 +785,20 @@ func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) 
 		scratch, err = storeio.VisitPrimaryLeafPostingRows(
 			lease.Page(), state.root.StoreID, route.Bucket, bounds, scratch,
 			func(slot uint8, key, value []byte, overflow bool) error {
+				var valCopy []byte
 				if overflow {
-					declined = true
-					return errTinSlotSkew
+					var ovErr error
+					valCopy, ovErr = c.appendPrimaryOverflowValue(
+						nil, storeio.DecodePrimaryOverflowRef(value), bounds,
+					)
+					if ovErr != nil {
+						declined = true
+						return errTinSlotSkew
+					}
+				} else {
+					valCopy = append([]byte(nil), value...)
 				}
 				keyCopy := append([]byte(nil), key...)
-				valCopy := append([]byte(nil), value...)
 				bKeys = append(bKeys, keyCopy)
 				diff.newKeySet[string(keyCopy)] = struct{}{}
 				diff.updatedRows = append(diff.updatedRows, tinUpdatedRow{

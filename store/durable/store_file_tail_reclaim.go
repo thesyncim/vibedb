@@ -421,8 +421,15 @@ func (c *Collection) relocateHighestTailLeafLocked(state *fileStoreState) (moved
 		bounds := c.primaryLeafBounds(state)
 		var maxOverflowEnd uint64
 		var overflowTarget storeio.ResidentPrimaryRoute
-		scanLimit := min(router.Len(), tailOverflowScanMaxLeaves)
-		for rank := range scanLimit {
+		nLeaves := router.Len()
+		scanLimit := min(nLeaves, tailOverflowScanMaxLeaves)
+		startRank := 0
+		if nLeaves > 0 {
+			startRank = c.tailOverflowScanCursor % nLeaves
+			c.tailOverflowScanCursor = (startRank + scanLimit) % nLeaves
+		}
+		for step := range scanLimit {
+			rank := (startRank + step) % nLeaves
 			route, ok := router.RouteAtRank(rank)
 			if !ok {
 				continue

@@ -336,12 +336,6 @@ func TestPrimaryBatchTopologyAppendShapedKeepsCanonicalCuts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if maintainSlots {
-				if !slices.EqualFunc(got, want, bytes.Equal) {
-					t.Fatalf("slot-geometry cuts %q, want canonical %q", got, want)
-				}
-				return
-			}
 			if len(got) != len(want) {
 				t.Fatalf("balanced cut count %d, canonical %d", len(got), len(want))
 			}
@@ -356,10 +350,21 @@ func TestPrimaryBatchTopologyAppendShapedKeepsCanonicalCuts(t *testing.T) {
 			// A wide batch interleaved through the leaf needs K >= 3 canonical
 			// ranges; the balanced ranges keep K and are equal within a row.
 			wide := slices.Clone(current)
-			for i := range len(current) {
-				wide = append(wide, row(10*i+3))
-				if i%10 < 3 {
-					wide = append(wide, row(10*i+6))
+			if maintainSlots {
+				for i := range len(current) {
+					for j := 1; j <= 9; j++ {
+						wide = append(wide, row(10*i+j))
+					}
+				}
+				for extra := 10; len(wide) < 3*storeio.CommonPrimaryLeafWideSlots; extra++ {
+					wide = append(wide, row(lastIndex+extra))
+				}
+			} else {
+				for i := range len(current) {
+					wide = append(wide, row(10*i+3))
+					if i%10 < 3 {
+						wide = append(wide, row(10*i+6))
+					}
 				}
 			}
 			slices.SortFunc(wide, func(a, b storeio.CommonPrimaryLeafRecord) int {

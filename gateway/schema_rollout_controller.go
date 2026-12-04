@@ -407,6 +407,15 @@ func (controller *SchemaRolloutController) Execute(
 		return controller.authority.AuthorizeSchemaRollout(ctx, id, target)
 	})
 	if err != nil {
+		// If authorization failed before crossing the no-return boundary,
+		// forward-safely cancel the Planned rollout record so it does not
+		// wedge subsequent DDL. AbortSchemaRollout refuses if Running was
+		// already published.
+		if !errors.Is(err, ErrReplicatedCatalogPending) {
+			abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_, _ = controller.authority.AbortSchemaRollout(abortCtx, id)
+			cancel()
+		}
 		return SchemaRolloutResult{}, fmt.Errorf("schema rollout authorize intent: %w", err)
 	}
 	intent, err := openSchemaRolloutOperation(running)

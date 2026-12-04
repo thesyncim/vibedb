@@ -84,8 +84,25 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 	if minDocLen == math.MaxUint32 {
 		minDocLen = 0
 	}
+	denseDocIDs := len(docIDs) > 0 && docIDs[0] == 0 && docIDs[len(docIDs)-1] == DocID(len(docIDs)-1)
+	lenCursor := 0
 	newLen := func(nid DocID) uint32 {
+		if denseDocIDs {
+			if int(nid) < len(docLens) {
+				return docLens[nid]
+			}
+			return 0
+		}
+		if lenCursor < len(docIDs) && docIDs[lenCursor] <= nid {
+			for lenCursor < len(docIDs) && docIDs[lenCursor] < nid {
+				lenCursor++
+			}
+			if lenCursor < len(docIDs) && docIDs[lenCursor] == nid {
+				return docLens[lenCursor]
+			}
+		}
 		if i, ok := slices.BinarySearch(docIDs, nid); ok {
+			lenCursor = i
 			return docLens[i]
 		}
 		return 0
@@ -158,6 +175,7 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 		if uint64(len(entries)) >= math.MaxUint32 {
 			return sw.n, fmt.Errorf("tin stream: terms exceed the directory")
 		}
+		lenCursor = 0
 		if err := enc.encodeOpen(ids, off, pos, newLen); err != nil {
 			return sw.n, err
 		}
