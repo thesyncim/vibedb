@@ -104,6 +104,7 @@ func createCollection(
 		return nil, err
 	}
 	collection.residentShare, collection.residentGrant = share, grant
+	collection.registerResidentHolder()
 	collection.writerLocked = true
 	locked = false
 	if err := collection.createInitialState(); err != nil {
@@ -275,6 +276,7 @@ func openCollection(
 		return nil, err
 	}
 	collection.residentShare, collection.residentGrant = share, grant
+	collection.registerResidentHolder()
 	granted = true
 	collection.physicalHighWater = physicalHighWater
 	if cfg.exactRecoveryFloor != 0 {

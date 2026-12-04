@@ -1,12 +1,15 @@
 package durable
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 )
 
 func residentShareTestLedger(t *testing.T, bound uint64) *nodemem.Ledger {
@@ -209,5 +212,89 @@ func TestPageCacheShareReopensAtMinimumGrant(t *testing.T) {
 	}
 	if share.Used() != hold {
 		t.Fatalf("close left %d charged beyond the hold", share.Used()-hold)
+	}
+}
+
+func TestPageCacheReclaimCleanUnderPressureAndWatermark(t *testing.T) {
+	ledger := residentShareTestLedger(t, 500<<20)
+	share := ledger.PageCache
+	options := shrinkableResidentOptions()
+	options.ResidentShare = share
+	path := filepath.Join(t.TempDir(), "reclaim.vibe")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	collection, err := Create(file, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collection.Close()
+
+	for i := range 200 {
+		if _, err := collection.Put([]byte(fmt.Sprintf("k-%05d", i)), benchDocument(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	checkReads := func(label string, count int) {
+		t.Helper()
+		snap, err := collection.Snapshot()
+		if err != nil {
+			t.Fatalf("%s Snapshot: %v", label, err)
+		}
+		defer snap.Close()
+		var buf []byte
+		for i := range count {
+			var found bool
+			buf, found, err = snap.AppendRaw(buf[:0], []byte(fmt.Sprintf("k-%05d", i)))
+			if err != nil || !found {
+				t.Fatalf("%s AppendRaw(%d) found=%v err=%v", label, i, found, err)
+			}
+		}
+	}
+	// Warm clean read pages in the cache.
+	checkReads("warm", 200)
+	reclaimed := ReclaimCleanPageCaches(share, 4<<20)
+	if reclaimed <= 0 {
+		t.Fatalf("ReclaimCleanPageCaches reclaimed %d bytes, want > 0", reclaimed)
+	}
+	// Data must remain 100% readable after clean-page eviction.
+	checkReads("post-reclaim", 200)
+	// Triggering a memory watermark trip via ledger.Observe must invoke the reclaimer.
+	ledger.Observe(ledger.Plan().TripBytes() + (1 << 20))
+	checkReads("post-watermark", 50)
+}
+
+func TestCompactOnlineRefusedOnDiskWatermark(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "compact-disk.vibe")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	collection, err := Create(file, shrinkableResidentOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collection.Close()
+	if _, err := collection.Put([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	guard := resourceguard.New(resourceguard.Options{
+		DiskPath:         t.TempDir(),
+		MinFreeDiskBytes: math.MaxUint64,
+	})
+	guard.Refresh()
+	prev := resourceguard.InstalledGuard()
+	resourceguard.InstallGuard(guard)
+	defer resourceguard.InstallGuard(prev)
+
+	if _, err := collection.CompactOnline(); !errors.Is(err, resourceguard.ErrDiskWatermarkExceeded) {
+		t.Fatalf("CompactOnline() err = %v, want ErrDiskWatermarkExceeded", err)
 	}
 }

@@ -1006,6 +1006,7 @@ driveDirect:
 	}
 	runtime.proposalBatchEntries = 0
 	runtime.proposalBatchBytes = 0
+	runtime.releaseProposalMemory()
 	result := DriveResult{Kind: DriveCaptured, ReadOutcomes: ready.ReadOutcomes,
 		ProposalCount: proposalCount, ProposalBytes: proposalBytes}
 	if len(ready.ReadOutcomes) != 0 {

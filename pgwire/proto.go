@@ -186,6 +186,11 @@ const (
 	maxDataRowBytes        = maxMessageBody
 	maxRowDescriptionBytes = maxMessageBody
 
+	// SessionBaseBytes is the baseline per-connection memory reserved from
+	// nodemem.ShareConnections when a PostgreSQL session starts. Dynamic
+	// statement and portal retention additionally charges ShareConnections.
+	SessionBaseBytes = 256 << 10
+
 	// SessionWorstCaseBytes is the most input and output one session can
 	// retain at once under these limits: one maximum message body being read,
 	// the prepared-input, bind, and portal retention bounds, and one maximum

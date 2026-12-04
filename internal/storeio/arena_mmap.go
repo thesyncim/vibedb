@@ -2,7 +2,11 @@
 
 package storeio
 
-import "syscall"
+import (
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
 
 // allocateArena charges the mapping only after Mmap succeeds and releaseArena
 // uncharges it only after Munmap succeeds, both by cap: a failed unmap leaves
@@ -24,4 +28,13 @@ func releaseArena(arena []byte) error {
 	}
 	arenaMappedBytes.Add(-int64(cap(arena)))
 	return nil
+}
+
+// reclaimArena advises the OS kernel to discard physical backing pages for an
+// evicted clean slice of an anonymous mmap arena, returning RSS immediately.
+func reclaimArena(region []byte) {
+	if len(region) == 0 {
+		return
+	}
+	_ = unix.Madvise(region, unix.MADV_DONTNEED)
 }

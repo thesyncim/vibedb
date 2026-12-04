@@ -301,15 +301,22 @@ func (s *session) handleParse() error {
 		stmt.release()
 		return err
 	}
+	prevStatementBytes := s.statementBytes
+	s.statementBytes = retained
+	if err := s.syncConnMem(); err != nil {
+		s.statementBytes = prevStatementBytes
+		stmt.release()
+		return err
+	}
 	if old != nil {
 		// Replacing the unnamed statement. Every portal built from it is
 		// invalidated, because its plan is about to be released.
 		s.closePortalsOf(old)
 		old.release()
 		s.statementBindBytes -= old.bindBytes
+		_ = s.syncConnMem()
 	}
 	s.statements[ownedName] = stmt
-	s.statementBytes = retained
 	stmt.pipelineDeferred = directPipelineEligible(s.sql, stmt)
 	if stmt.pipelineDeferred {
 		stmt.pipelineSpec = analyzeDirectPipelineSpec(stmt.lowered)
@@ -532,9 +539,13 @@ func (s *session) handleBind() error {
 	if err := s.cancellationError(); err != nil {
 		return asPGError(err)
 	}
+	s.portalBytes += p.retainedBytes
+	if err := s.syncConnMem(); err != nil {
+		s.portalBytes -= p.retainedBytes
+		return err
+	}
 	p.name = strings.Clone(p.name)
 	s.portals[p.name] = p
-	s.portalBytes += p.retainedBytes
 	s.statementBindBytes += bindBytes - stmt.bindBytes
 	stmt.bindBytes = bindBytes
 	return s.answerOrDefer(s.canDeferPipeline(stmt), pendingDirectBindComplete, s.w.bindComplete)
@@ -931,6 +942,7 @@ func (s *session) handleClose() error {
 		delete(s.portals, m.portal)
 		s.portalBytes -= p.retainedBytes
 	}
+	_ = s.syncConnMem()
 	// Close of something that does not exist is not an error; the protocol says
 	// so explicitly, and a client closing a statement it is not sure it created
 	// is an ordinary shape.

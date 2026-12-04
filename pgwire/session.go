@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -161,6 +162,12 @@ type session struct {
 	// emit native PostgreSQL column OIDs (text, int8, float8, bool) instead of
 	// json (OID 114). Controlled by SET vibedb.typed_results = on|off.
 	typedResults bool
+	// connMemShare/connMemReserved track enforced reservations against
+	// nodemem.ShareConnections for this session's baseline and retained
+	// prepared-statement/portal buffers.
+	connMemShare    *nodemem.Share
+	connMemReserved int64
+
 	// copyChunkRows > 0 commits autocommit COPY FROM in streaming chunks of
 	// at most copyChunkRows rows. Controlled by SET vibedb.copy_chunk_rows = N.
 	copyChunkRows int
@@ -1068,6 +1075,11 @@ func (s *session) release() {
 	}
 	s.statements = nil
 	s.statementBytes = 0
+	if s.connMemShare != nil && s.connMemReserved > 0 {
+		s.connMemShare.Release(s.connMemReserved)
+		s.connMemReserved = 0
+		s.connMemShare = nil
+	}
 	s.statementBindBytes = 0
 	s.clearSimpleCache()
 	if s.sql != nil {
@@ -1197,8 +1209,51 @@ func (s *session) startup() error {
 	}
 }
 
+// reserveConnMem reserves this session's baseline connection memory from the
+// node connection share. CancelRequest never enters negotiate and is therefore
+// never blocked by connection memory exhaustion.
+func (s *session) reserveConnMem() error {
+	ledger := nodemem.Installed()
+	if ledger == nil {
+		return nil
+	}
+	if !ledger.Connections.TryReserve(SessionBaseBytes) {
+		return fatal(sqlstateOutOfMemory, nodemem.ErrConnectionMemory.Error())
+	}
+	s.connMemShare = ledger.Connections
+	s.connMemReserved = SessionBaseBytes
+	return nil
+}
+
+// syncConnMem reconciles the session's dynamic statement + portal buffer charge
+// with the node connection share, refusing growth with SQLSTATE 53200 when the
+// share is full.
+func (s *session) syncConnMem() error {
+	if s.connMemShare == nil {
+		return nil
+	}
+	desired := int64(SessionBaseBytes) + int64(s.statementBytes) + int64(s.portalBytes)
+	if desired < int64(SessionBaseBytes) {
+		desired = int64(SessionBaseBytes)
+	}
+	delta := desired - s.connMemReserved
+	if delta > 0 {
+		if !s.connMemShare.TryReserve(delta) {
+			return asPGError(nodemem.ErrConnectionMemory)
+		}
+		s.connMemReserved = desired
+	} else if delta < 0 {
+		s.connMemShare.Release(-delta)
+		s.connMemReserved = desired
+	}
+	return nil
+}
+
 // negotiate consumes the startup packet's parameter list and authenticates.
 func (s *session) negotiate(body []byte) error {
+	if err := s.reserveConnMem(); err != nil {
+		return err
+	}
 	for name, p := range parameters {
 		initial := s.initialParam(name, p)
 		s.params[name] = initial
