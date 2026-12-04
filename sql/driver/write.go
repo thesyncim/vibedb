@@ -714,11 +714,42 @@ func (d *database) createTableLockedContext(
 		Columnar:    columnar,
 	}
 	if ct := statement.Tree().CreateTable; ct != nil && len(ct.ForeignKeys) > 0 {
-		fks, fkErr := d.buildForeignKeysMetaLocked(definition.Name, meta, ct.ForeignKeys)
-		if fkErr != nil {
-			return nil, fkErr
+		if d.catalog.ShardStore != nil || d.catalog.ReplicatedShardStore != nil {
+			fks := make([]foreignKeyMeta, 0, len(ct.ForeignKeys))
+			for idx, fk := range ct.ForeignKeys {
+				name := fk.Name
+				if name == "" {
+					name = fmt.Sprintf("%s_fkey_%d", definition.Name, idx+1)
+				}
+				cols := make([]string, 0, len(fk.Columns))
+				for _, p := range fk.Columns {
+					if p != nil {
+						cols = append(cols, string(p.AppendPointer(nil)))
+					}
+				}
+				refCols := make([]string, 0, len(fk.RefColumns))
+				for _, p := range fk.RefColumns {
+					if p != nil {
+						refCols = append(refCols, string(p.AppendPointer(nil)))
+					}
+				}
+				fks = append(fks, foreignKeyMeta{
+					Name:       name,
+					Columns:    cols,
+					RefTable:   fk.RefTable,
+					RefColumns: refCols,
+					OnDelete:   referentialActionToMeta(fk.OnDelete),
+					OnUpdate:   referentialActionToMeta(fk.OnUpdate),
+				})
+			}
+			meta.ForeignKeys = fks
+		} else {
+			fks, fkErr := d.buildForeignKeysMetaLocked(definition.Name, meta, ct.ForeignKeys)
+			if fkErr != nil {
+				return nil, fkErr
+			}
+			meta.ForeignKeys = fks
 		}
-		meta.ForeignKeys = fks
 	}
 	candidate := &table{
 		meta: meta, schema: definition.Schema, primary: primary, primaries: tablePrimaries,

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
@@ -148,10 +149,76 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 	if name == devDataTable || name == devLedgerTable || name == gateway.ReplicatedCatalogTable || !validDevTableIdentifier(name) {
 		return devTableProvision{}, errDevCluster
 	}
-	table := devTableProvision{Table: name, PrimaryKey: string(tree.CreateTable.PrimaryKey[0].AppendPointer(nil)),
-		CreateTable: createTable, Indexes: slices.Clone(indexes)}
-	declared := make(map[string]bool, len(indexes))
-	for _, source := range indexes {
+	primaryKey := string(tree.CreateTable.PrimaryKey[0].AppendPointer(nil))
+	effectiveIndexes := slices.Clone(indexes)
+	effectiveCreateTable := createTable
+
+	// Lower single-column inline/table UNIQUE constraints into colocated global
+	// unique indexes so cluster writes enforce uniqueness globally across shards
+	// (SQLSTATE 23505) without emitting untracked local unique indexes in shards.
+	var uniquePaths []string
+	hasInlineUnique := len(tree.CreateTable.UniqueConstraints) != 0
+	for i := range tree.CreateTable.Columns {
+		if tree.CreateTable.Columns[i].Unique {
+			hasInlineUnique = true
+			if tree.CreateTable.Columns[i].Path != nil {
+				ptr := string(tree.CreateTable.Columns[i].Path.AppendPointer(nil))
+				if ptr != primaryKey && !slices.Contains(uniquePaths, ptr) {
+					uniquePaths = append(uniquePaths, ptr)
+				}
+			}
+			tree.CreateTable.Columns[i].Unique = false
+		}
+	}
+	for _, uq := range tree.CreateTable.UniqueConstraints {
+		if len(uq) == 1 && uq[0] != nil {
+			ptr := string(uq[0].AppendPointer(nil))
+			if ptr != primaryKey && !slices.Contains(uniquePaths, ptr) {
+				uniquePaths = append(uniquePaths, ptr)
+			}
+		}
+	}
+	if hasInlineUnique {
+		tree.CreateTable.UniqueConstraints = nil
+		effectiveCreateTable = gateway.RenderReplicatedCreateTable(tree.CreateTable)
+	}
+	if len(uniquePaths) != 0 {
+		existingUniquePaths := make(map[string]bool)
+		usedNames := make(map[string]bool)
+		for _, source := range effectiveIndexes {
+			if st, pErr := sqlast.ParseStatement(source); pErr == nil && st.CreateIndex != nil {
+				usedNames[st.CreateIndex.Name] = true
+				if st.CreateIndex.Unique && len(st.CreateIndex.Paths) == 1 && st.CreateIndex.Paths[0] != nil {
+					existingUniquePaths[string(st.CreateIndex.Paths[0].AppendPointer(nil))] = true
+				}
+			}
+		}
+		ordinal := 0
+		for _, ptr := range uniquePaths {
+			if existingUniquePaths[ptr] {
+				continue
+			}
+			colIdent := strings.TrimPrefix(ptr, "/")
+			candidate := "uq_" + strings.ToLower(colIdent)
+			if !validDevTableIdentifier(candidate) || len(name)+2+len(candidate) > 63 || usedNames[candidate] {
+				for {
+					ordinal++
+					candidate = fmt.Sprintf("uq_%d", ordinal)
+					if !usedNames[candidate] {
+						break
+					}
+				}
+			}
+			usedNames[candidate] = true
+			effectiveIndexes = append(effectiveIndexes,
+				fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s)", candidate, name, colIdent))
+		}
+	}
+
+	table := devTableProvision{Table: name, PrimaryKey: primaryKey,
+		CreateTable: effectiveCreateTable, Indexes: effectiveIndexes}
+	declared := make(map[string]bool, len(effectiveIndexes))
+	for _, source := range effectiveIndexes {
 		statement, err := sqlast.ParseStatement(source)
 		if err != nil || statement.CreateIndex == nil {
 			return devTableProvision{}, fmt.Errorf("%w: table %q: only CREATE [UNIQUE] INDEX may follow CREATE TABLE", errDevCluster, name)
@@ -184,7 +251,7 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 	}
 	// Persist the selection in declaration order so flag order cannot make
 	// two otherwise identical declarations differ.
-	for _, source := range indexes {
+	for _, source := range effectiveIndexes {
 		statement, _ := sqlast.ParseStatement(source)
 		if slices.Contains(globals, statement.CreateIndex.Name) {
 			table.GlobalIndexes = append(table.GlobalIndexes, statement.CreateIndex.Name)

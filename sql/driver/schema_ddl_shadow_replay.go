@@ -106,7 +106,14 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 				}
 				c, err := open(entry.Mutations[first].Relation)
 				if err == nil {
-					err = replaySchemaDDLShadowRelation(ctx, c, entry.Mutations[first:end])
+					var checkMeta *tableMeta
+					if entry.Mutations[first].Relation == 1 {
+						relation := catalog.ReplicatedShardStore.Relations[0]
+						if m := catalog.Tables[relation.Table]; m != nil && len(m.Checks) != 0 {
+							checkMeta = m
+						}
+					}
+					err = replaySchemaDDLShadowRelation(ctx, c, entry.Mutations[first:end], checkMeta)
 				}
 				if err != nil {
 					return result, err
@@ -227,7 +234,7 @@ func (a *ReplicatedApply) FinalizeReplicatedSchemaDDLShadow(
 	return result, nil
 }
 
-func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collection, mutations []schemachange.Mutation) (resultErr error) {
+func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collection, mutations []schemachange.Mutation, checkMeta *tableMeta) (resultErr error) {
 	if len(mutations) > target.MaxBatchDocuments() {
 		return durable.ErrBatchTooLarge
 	}
@@ -252,6 +259,11 @@ func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collecti
 		}
 		if !mutation.MatchesBefore(value, found) {
 			return ErrReplicatedSchemaDDLConflict
+		}
+		if mutation.AfterPresent && checkMeta != nil && len(checkMeta.Checks) != 0 {
+			if err := validateCheckConstraints(checkMeta, mutation.After); err != nil {
+				return err
+			}
 		}
 		pending = append(pending, mutation)
 	}

@@ -420,9 +420,10 @@ func validateSchemaDDLDescription(current *Snapshot, descriptor ReplicatedShardD
 	if d.Placement.Range != shard.Range || d.Placement.ShardKey != profile.PrimaryKey {
 		return ErrSchemaRollout
 	}
-	slices.SortFunc(declared.Columns, func(a, b sqldriver.ColumnInfo) int { return strings.Compare(a.Path, b.Path) })
-	slices.SortFunc(d.Table.Columns, func(a, b sqldriver.ColumnInfo) int { return strings.Compare(a.Path, b.Path) })
-	if !slices.Equal(declared.Columns, d.Table.Columns) {
+	if !replicatedSchemaColumnsMatch(declared.Columns, d.Table.Columns) {
+		return ErrSchemaRollout
+	}
+	if !replicatedSchemaChecksMatch(declared.Checks, d.Table.Checks) {
 		return ErrSchemaRollout
 	}
 	count := 0
@@ -449,6 +450,53 @@ func validateSchemaDDLDescription(current *Snapshot, descriptor ReplicatedShardD
 	return nil
 }
 
+func replicatedSchemaColumnsMatch(declared, actual []sqldriver.ColumnInfo) bool {
+	if len(declared) != len(actual) {
+		return false
+	}
+	left := slices.Clone(declared)
+	right := slices.Clone(actual)
+	slices.SortFunc(left, func(a, b sqldriver.ColumnInfo) int { return strings.Compare(a.Path, b.Path) })
+	slices.SortFunc(right, func(a, b sqldriver.ColumnInfo) int { return strings.Compare(a.Path, b.Path) })
+	for i := range left {
+		a, b := left[i], right[i]
+		if a.Path != b.Path || a.Types != b.Types || a.Required != b.Required ||
+			strings.TrimSpace(a.GeneratedExpr) != strings.TrimSpace(b.GeneratedExpr) {
+			return false
+		}
+		if a.SQLType != "" && b.SQLType != "" && !strings.EqualFold(a.SQLType, b.SQLType) {
+			return false
+		}
+		da, db := strings.TrimSpace(a.DefaultSQL), strings.TrimSpace(b.DefaultSQL)
+		if da != db {
+			// SERIAL columns carry a shard-local nextval(...) default in tableMeta
+			// while the portable declaration renders SERIAL without explicit DEFAULT.
+			if !(da == "" && strings.HasPrefix(strings.ToLower(db), "nextval(")) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func replicatedSchemaChecksMatch(declared, actual []string) bool {
+	if len(declared) != len(actual) {
+		return false
+	}
+	if len(declared) == 0 {
+		return true
+	}
+	left := make([]string, len(declared))
+	right := make([]string, len(actual))
+	for i := range declared {
+		left[i] = strings.TrimSpace(declared[i])
+		right[i] = strings.TrimSpace(actual[i])
+	}
+	slices.Sort(left)
+	slices.Sort(right)
+	return slices.Equal(left, right)
+}
+
 func declaredTableInfoFromDeclarations(declarations []ReplicatedTableDeclaration, table, primaryKey string) (sqldriver.TableInfo, bool) {
 	for _, declaration := range declarations {
 		if declaration.Table != table {
@@ -461,8 +509,21 @@ func declaredTableInfoFromDeclarations(declarations []ReplicatedTableDeclaration
 		info := sqldriver.TableInfo{Name: table, PrimaryKey: primaryKey}
 		for _, column := range tree.CreateTable.Columns {
 			info.Columns = append(info.Columns, sqldriver.ColumnInfo{
-				Path: string(column.Path.AppendPointer(nil)), Types: column.Type, Required: column.Required,
+				Path:          string(column.Path.AppendPointer(nil)),
+				Types:         column.Type,
+				Required:      column.Required,
+				SQLType:       column.SQLType,
+				DefaultSQL:    strings.TrimSpace(column.DefaultSQL),
+				GeneratedExpr: strings.TrimSpace(column.GeneratedSQL),
 			})
+			if chk := strings.TrimSpace(column.CheckSQL); chk != "" {
+				info.Checks = append(info.Checks, chk)
+			}
+		}
+		for _, chk := range tree.CreateTable.CheckSQLs {
+			if trimmed := strings.TrimSpace(chk); trimmed != "" {
+				info.Checks = append(info.Checks, trimmed)
+			}
 		}
 		return info, true
 	}
@@ -478,13 +539,12 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 	if statement.Kind != sqlast.KindAlterTable {
 		return declarations, false, nil
 	}
-	// The declaration is re-rendered below with only path, type (NUMERIC
-	// exactness included), NOT NULL and PRIMARY KEY. ValidateClusterDDL keeps
-	// any other column attribute out of a declaration created through SQL, and
-	// it refuses every ALTER action other than ADD COLUMN, which this function
-	// would misread as one.
 	if err := ValidateClusterDDL(text, statement); err != nil {
 		return nil, false, err
+	}
+	alt := statement.AlterTable
+	if alt == nil {
+		return nil, false, ErrSchemaRollout
 	}
 	for i := range declarations {
 		if declarations[i].Table != table {
@@ -494,19 +554,174 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 		if err != nil || created.CreateTable == nil {
 			return nil, false, errors.Join(err, ErrSchemaRollout)
 		}
-		for _, column := range created.CreateTable.Columns {
-			if string(column.Path.AppendPointer(nil)) == string(statement.AlterTable.Column.Path.AppendPointer(nil)) {
-				if statement.AlterTable.IfNotExists {
+		ct := created.CreateTable
+		pkPath := ""
+		if len(ct.PrimaryKey) == 1 && ct.PrimaryKey[0] != nil {
+			pkPath = string(ct.PrimaryKey[0].AppendPointer(nil))
+		}
+		findCol := func(ptr string) int {
+			for j := range ct.Columns {
+				if ct.Columns[j].Path != nil && string(ct.Columns[j].Path.AppendPointer(nil)) == ptr {
+					return j
+				}
+			}
+			return -1
+		}
+		switch alt.Action {
+		case sqlast.AlterAddColumn:
+			ptr := string(alt.Column.Path.AppendPointer(nil))
+			if findCol(ptr) >= 0 {
+				if alt.IfNotExists {
 					return declarations, true, nil
 				}
 				return nil, false, ErrSchemaRollout
 			}
+			ct.Columns = append(ct.Columns, alt.Column)
+		case sqlast.AlterDropColumn:
+			ptr := string(alt.Column.Path.AppendPointer(nil))
+			if ptr == pkPath {
+				return nil, false, fmt.Errorf("vibedb: ALTER TABLE cannot drop primary key column %q", ptr)
+			}
+			idx := findCol(ptr)
+			if idx < 0 {
+				if alt.IfExists {
+					return declarations, true, nil
+				}
+				return nil, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
+			}
+			for _, index := range current.indexDescriptors() {
+				if index.Table == table && slices.Contains(index.Paths, ptr) {
+					return nil, false, fmt.Errorf("%w: cannot drop indexed column %q of table %q", sqldriver.ErrDependentObjects, strings.TrimPrefix(ptr, "/"), table)
+				}
+			}
+			for _, fk := range ct.ForeignKeys {
+				for _, p := range fk.Columns {
+					if p != nil && string(p.AppendPointer(nil)) == ptr {
+						return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, strings.TrimPrefix(ptr, "/"), table)
+					}
+				}
+			}
+			if ct.Columns[idx].ForeignKey != nil || ct.Columns[idx].References != "" {
+				return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, strings.TrimPrefix(ptr, "/"), table)
+			}
+			for _, other := range declarations {
+				if other.Table == table {
+					continue
+				}
+				otherParsed, pErr := sqlast.ParseStatement(other.CreateTable)
+				if pErr != nil || otherParsed.CreateTable == nil {
+					continue
+				}
+				for _, fk := range otherParsed.CreateTable.ForeignKeys {
+					if fk.RefTable == table {
+						for _, p := range fk.RefColumns {
+							if p != nil && string(p.AppendPointer(nil)) == ptr {
+								return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because table %q references it", sqldriver.ErrDependentObjects, strings.TrimPrefix(ptr, "/"), table, other.Table)
+							}
+						}
+					}
+				}
+				for _, c := range otherParsed.CreateTable.Columns {
+					if c.ForeignKey != nil && c.ForeignKey.RefTable == table {
+						for _, p := range c.ForeignKey.RefColumns {
+							if p != nil && string(p.AppendPointer(nil)) == ptr {
+								return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because table %q references it", sqldriver.ErrDependentObjects, strings.TrimPrefix(ptr, "/"), table, other.Table)
+							}
+						}
+					}
+				}
+			}
+			ct.Columns = append(ct.Columns[:idx], ct.Columns[idx+1:]...)
+		case sqlast.AlterSetNotNull:
+			ptr := string(alt.Column.Path.AppendPointer(nil))
+			idx := findCol(ptr)
+			if idx < 0 {
+				return nil, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
+			}
+			ct.Columns[idx].Required = true
+			ct.Columns[idx].Type &^= sqlast.TypeNull
+		case sqlast.AlterDropNotNull:
+			ptr := string(alt.Column.Path.AppendPointer(nil))
+			if ptr == pkPath {
+				return nil, false, fmt.Errorf("vibedb: ALTER TABLE cannot drop NOT NULL on primary key column %q", ptr)
+			}
+			idx := findCol(ptr)
+			if idx < 0 {
+				return nil, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
+			}
+			ct.Columns[idx].Required = false
+			ct.Columns[idx].Type |= sqlast.TypeNull
+		case sqlast.AlterSetDefault:
+			ptr := string(alt.Column.Path.AppendPointer(nil))
+			idx := findCol(ptr)
+			if idx < 0 {
+				return nil, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
+			}
+			if ct.Columns[idx].HasGenerated {
+				return nil, false, fmt.Errorf("vibedb: column %q is a generated column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
+			}
+			if ct.Columns[idx].Identity != sqlast.IdentityNone || ct.Columns[idx].Serial != sqlast.SerialNone {
+				return nil, false, fmt.Errorf("vibedb: column %q is an identity column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
+			}
+			ct.Columns[idx].HasDefault = true
+			ct.Columns[idx].DefaultExpr = alt.Column.DefaultExpr
+			ct.Columns[idx].DefaultSQL = strings.TrimSpace(alt.Column.DefaultSQL)
+		case sqlast.AlterDropDefault:
+			ptr := string(alt.Column.Path.AppendPointer(nil))
+			idx := findCol(ptr)
+			if idx < 0 {
+				return nil, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
+			}
+			ct.Columns[idx].HasDefault = false
+			ct.Columns[idx].DefaultExpr = nil
+			ct.Columns[idx].DefaultSQL = ""
+		case sqlast.AlterAddConstraint:
+			chkSQL := strings.TrimSpace(alt.Column.CheckSQL)
+			if chkSQL == "" {
+				return nil, false, ErrSchemaRollout
+			}
+			ct.CheckConstraints = append(ct.CheckConstraints, alt.Column.CheckExpr)
+			ct.CheckSQLs = append(ct.CheckSQLs, chkSQL)
+		case sqlast.AlterDropConstraint:
+			cname := alt.NewName
+			removed := false
+			for j := range ct.ForeignKeys {
+				if ct.ForeignKeys[j].Name == cname {
+					ct.ForeignKeys = append(ct.ForeignKeys[:j], ct.ForeignKeys[j+1:]...)
+					removed = true
+					break
+				}
+			}
+			if !removed {
+				for j := range ct.Columns {
+					if ct.Columns[j].ForeignKey != nil && ct.Columns[j].ForeignKey.Name == cname {
+						ct.Columns[j].ForeignKey = nil
+						ct.Columns[j].References = ""
+						removed = true
+						break
+					}
+				}
+			}
+			if !removed {
+				if alt.IfExists {
+					return declarations, true, nil
+				}
+				return nil, false, fmt.Errorf("%w: constraint %q of relation %q does not exist", sqldriver.ErrConstraintNotFound, cname, table)
+			}
+		default:
+			return nil, false, ErrSchemaRollout
 		}
-		created.CreateTable.Columns = append(created.CreateTable.Columns, statement.AlterTable.Column)
-		declarations[i].CreateTable = renderReplicatedCreateTable(created.CreateTable)
+		declarations[i].CreateTable = renderReplicatedCreateTable(ct)
 		return declarations, false, nil
 	}
 	return nil, false, ErrSchemaRollout
+}
+
+// RenderReplicatedCreateTable renders a canonical single-statement CREATE TABLE
+// declaration for cluster catalog and shard provisioning, omitting inline UNIQUE
+// clauses (which are lowered to global unique index relations).
+func RenderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
+	return renderReplicatedCreateTable(table)
 }
 
 func renderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
