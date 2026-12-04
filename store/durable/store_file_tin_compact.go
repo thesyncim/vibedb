@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/tin"
 )
 
@@ -193,6 +194,16 @@ func (c *Collection) tinCompactStats() (runs, errs uint64, err error) {
 // compactTinBuild streams build's layered views into one scratch base and
 // installs a reader build over it.
 func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
+	var mem nodemem.Reservation
+	var memMark int64
+	mem.Begin(nodemem.Installed())
+	defer mem.Release()
+	if mem.Active() {
+		est := int64(tinSidecarWriteBuffer) + int64(len(build.keys))*16
+		if err := mem.RaiseOwned(&memMark, est); err != nil {
+			return err
+		}
+	}
 	f, err := createTinScratchFile(filepath.Dir(sidecar), filepath.Base(sidecar)+tinCompactInfix+"*")
 	if err != nil {
 		return err

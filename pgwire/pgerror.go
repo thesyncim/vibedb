@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/internal/schemainstall"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -352,7 +353,8 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	// nested *pgError is essential: errors.Join(queryCanceled(), unknownOutcome)
 	// must never invite the client to assume that no publication occurred.
 	if errors.Is(err, durable.ErrCommitOutcomeUnknown) ||
-		errors.Is(err, distributedtxn.ErrCommitOutcomeUnknown) {
+		errors.Is(err, distributedtxn.ErrCommitOutcomeUnknown) ||
+		errors.Is(err, schemainstall.ErrOutcomeUnknown) {
 		return newError(sqlstateStatementCompletionUnknown, err.Error()).
 			withCause(err)
 	}
@@ -400,7 +402,8 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		errors.Is(err, store.ErrCheckpointTooLarge) ||
 		errors.Is(err, durable.ErrBatchTooLarge) ||
 		errors.Is(err, durable.ErrDocumentTooLarge) ||
-		errors.Is(err, durable.ErrKeyTooLarge) {
+		errors.Is(err, durable.ErrKeyTooLarge) ||
+		errors.Is(err, schemainstall.ErrBound) {
 		return newError(sqlstateProgramLimitExceeded, err.Error())
 	}
 	switch {
@@ -410,6 +413,8 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		return newError(sqlstateOutOfMemory, err.Error())
 	case errors.Is(err, resourceguard.ErrDiskWatermarkExceeded):
 		return newError(sqlstateDiskFull, err.Error())
+	case errors.Is(err, schemainstall.ErrConflict):
+		return newError(sqlstateSerializationFailure, err.Error())
 	case errors.Is(err, query.ErrCanceled):
 		return queryCanceled()
 	case errors.Is(err, query.ErrCardinalityViolation),

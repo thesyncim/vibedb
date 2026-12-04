@@ -11,11 +11,11 @@ keep binaries, documentation, and data directories on the same build.
 | Interface | Current scope | Primary boundary |
 | --- | --- | --- |
 | Native Go (`vibedb`) | JSON collections, exact indexes, `tin` full-text indexes, typed queries, serializable transactions, space reclaimed inline at commit and checkpoint with file tail truncation (no background compactor) | API and disk format can change |
-| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with `io.ReaderAt` `SealedReader` streaming of every operator for `Collection.TinSearch` and SQL; mutations layer an in-memory delta over the on-disk postings | Each save rewrites the whole sidecar; per-generation key/slot tables and the delta index are copied; transactions with staged writes reject `==>` |
+| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with slab-packed key arena, raw `tinF` streaming copy, `io.ReaderAt` `SealedReader` streaming, incremental overflow-doc leaf diffing, bounded pattern expansion (`MaxPatternExpansionTerms = 4096`), UTF-8 highlighting/snippets, weighted `MultiFieldIndex` BM25F, and offline `Verify()` sidecar/skip-index integrity checks | Per-generation delta overlay copies key/slot tables; transactions with staged writes reject `==>` |
 | Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
 | `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, transactions, savepoints (`COPY` exists only on the wire) | Bounded dialect; see [SQL reference](reference/sql.md) |
 | PostgreSQL wire (`pgwire`) | v3 simple and extended protocol, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `idle_session_timeout` (idle sessions are never closed by default), `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend`; real-driver CI with `pgx`/`lib/pq`/`psql` (embedded) and `pgx` (cluster endpoint) | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility; plain projections are typed `json`; the cluster endpoint has a narrower DDL and transaction surface ([PostgreSQL wire](api/pgwire.md)) |
-| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (the manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven; quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), closed timestamps derived from replicated state with bounded-staleness `ReadStale` reads (`internal/raftservice`, `shardservice`, `gateway`), per-node Raft log archiving with gap records and WAL export (`internal/pitr` `"VPIT"`; no point-in-time restore), shard-disjoint online splits/rebalance (one operation admitted per pressure cut), online 3↔4 scaling, opt-in active-standby controller lease (`-controller-lease-dir`, in-process tests only) | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
+| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (the manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven; quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), RF3 global-index reads & parallel hash-repartitioned `GROUP BY`, distributed FTS, Cascades/DPhyp cost-based query planner, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`) and startup recovery (`InteractiveCoordinator.Recover`), durable checksummed view persistence (`FileViewStore`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), closed timestamps with bounded-staleness `ReadStale` and end-to-end `AS OF SYSTEM TIME` historical snapshots (`AsOfReadCut`), per-node Raft log archiving + `vibedb cluster pitr restore` (`internal/pitr` `"VPIT"`), seglog straggler fast-track checkpointing, bounded `TransactionControl` reclamation, shard-disjoint online splits/rebalance with anti-starvation and base-replacement recovery, online 3↔4 scaling, active-standby controller leases (POSIX file, `ReplicatedStore`, and `HTTPStore`) | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
 | Kubernetes | Disposable Kind qualification lane: `cmd/vibedb-operator` renders, validates, bootstraps, and prepares a static RF3 topology | No reconciling operator |
 
 Generated ledgers link features directly to code and tests:
@@ -58,12 +58,12 @@ See [durability](durability.md) for per-platform sync barriers.
 
 ## Known limitations
 
-- **No point-in-time restore:** The Raft log archive (`-pitr-archive-dir`,
-  `-pitr-s3-bucket`) stores raw committed entries per node and
-  `vibedb cluster pitr export` writes them to a directory; nothing rebuilds a
-  database from them, and data written before archiving began is absent.
-  Restoring a database to a point in time would need base snapshots taken at
-  known archive positions and replay of archived entries into a store
+- **Point-in-time restore:** The Raft log archive (`-pitr-archive-dir`,
+  `-pitr-s3-bucket`) stores committed entries per node, `vibedb cluster pitr export`
+  exports them, and `vibedb cluster pitr restore` replays archived `"VPIT"`
+  entries onto a restored base snapshot up to a target timestamp/LSN
+  (`internal/pitr`). Data written before archiving began is absent from the
+  archive, and cluster-wide live backups remain per-group `ReadIndex` cuts
   ([Raft log archiving](operations/backup-restore.md#raft-log-archiving-and-wal-export)).
 
 - **Cluster PostgreSQL endpoint:** DDL is `CREATE TABLE` with one
@@ -75,11 +75,12 @@ See [durability](durability.md) for per-platform sync barriers.
   at most 64 written rows per table per shard group and `COPY FROM` at most 64
   rows (`54000` past it).
 
-- **Failed online DDL:** No production path aborts a schema change that fails
-  after its plan is recorded (`AbortSchemaRollout` in
-  `gateway/schema_rollout.go` has no caller outside tests). A `CREATE TABLE`
-  that fails there leaves its plan in place, and an `ALTER TABLE` that fails
-  mid-rollout does not return and blocks later DDL.
+- **Failed online DDL:** `SchemaRolloutController.Execute` invokes
+  `AbortSchemaRollout` when a schema rollout fails before authorization
+  commitment, and `schemainstall.ErrConflict` maps to retryable SQLSTATE
+  `40001` (`serialization_failure`) on `pgwire`. Once an `ALTER TABLE`
+  reaches replica commit/activation, operators still resolve any partial
+  failure via rollout reconciliation.
 
 - **JSON-only facade:** Root `vibedb` collections store canonical JSON on
   every profile and write path. `Engine.OpaqueValues` is rejected
@@ -128,8 +129,8 @@ See [durability](durability.md) for per-platform sync barriers.
   40 KiB plan intent (24 KiB for three relations); a wider source is refused
   before admission. A split waits at its seal step while the source holds an
   exactly-once session other than its own. The controller admits one split or move per pressure
-  cut, and a refused split of the selected hot source blocks other admissions
-  for that catalog generation. Any other catalog publication (including
+  cut, using an anti-starvation `CandidatePlanner` so an unplannable hot shard no longer
+  blocks other eligible sources in the same catalog generation. Any other catalog publication (including
   `CREATE TABLE`) between a split's admission and its own publication leaves
   that split unable to finish
   ([limitations](design/topology-changes.md#limitations)). A split cannot relieve a single hot key; it is
@@ -138,28 +139,16 @@ See [durability](durability.md) for per-platform sync barriers.
 - **Abandoned durable requests:** A gateway recovery driver drives a
   coordinated Sealed request whose client stopped retrying to
   its terminal outcome, and settles a Planning request whose planning lease
-  expired as not executed, releasing its ledger reservation. The production
-  planning lease is 2^20 applied indexes on the ledger group and page
-  appends do not renew it: an abandoned Planning request on a quiet ledger
-  is not reclaimed (a capacity-demanded pass does not change that), and a
-  slow live upload on a very busy ledger can be expired before it seals
-  (nothing executes; the client gets a retryable expired error). A request
-  whose wave a split or replica move overtook completes on its next attempt
-  (the wave is sent under the group's new fences and the group answers it
-  as the same wave, or aborts when the step moved the wave's keys away);
-  one whose sealed target no longer resolves (a schema change before its
-  first wave, a dropped table) stays stuck with its intents held, as do the
-  two rarer cases in the
-  [limitations](design/exactly-once-writes.md#limitations) (exported as
-  `vibedb_txn_recovery_stuck`). A stuck request whose coordinator already
-  began keeps that group's drain and transaction barrier: a write to two
-  tables whose gateway is lost after its coordinator began on table A's
-  group and before its waves for table B, followed by a completed schema
-  change or `DROP TABLE` on B, leaves schema changes, table retirement,
-  split seals and replica moves on A's group waiting until an operator
-  intervenes. No automatic abort exists for this yet. Interactive `BEGIN`
-  transactions are not
-  recovered
+  expired as not executed, releasing its ledger reservation. `PhasePlanning`
+  supports both applied-index spans (up to `2^20`) and commit-clock wall
+  leases (up to 24 h), with page appends renewing the lease so live uploads
+  do not expire on busy groups and abandoned heads expire on idle groups. A
+  request whose wave a split or replica move overtook completes on its next
+  attempt, and deterministically stuck `PhaseSealed` requests (e.g., dropped
+  target or schema/route mismatch) are automatically aborted and reclaimed to
+  release target intents and drains. Gateway startup runs
+  `InteractiveCoordinator.Recover` using the persisted `InstanceSalt` to
+  settle in-doubt interactive `BEGIN` transactions
   ([exactly-once writes](design/exactly-once-writes.md#abandoned-requests)).
   The ledger-home group deletes a lost gateway's pin session in the entry
   that takes its pin over or releases it, and a pin session that never held
@@ -168,30 +157,18 @@ See [durability](durability.md) for per-platform sync barriers.
   live sessions, or of ones not yet 120 s old, refuses new pin sessions, and
   so durable writes homed there, until one is released, taken over or
   lapses.
-  A replica move whose target checkpoints away the base it just installed
-  before the controller observes it again stays at its snapshot step: each
-  pass fails with `ErrReplicaMoveBaseReplaced` while the target serves no
-  certificate of its installed base, and its scale operation stays `moving`
-  ([topology changes](design/topology-changes.md)).
+  A replica move whose target checkpoints away its installed base
+  (`ErrReplicaMoveBaseReplaced`) re-observes and recovers cleanly on the next
+  controller pass ([topology changes](design/topology-changes.md)).
   A split's seal and a replica move's ownership step wait on barrier
   `source_transactions_active` while the group holds an open transaction and
-  demand a recovery pass; a stuck request or an interactive transaction on
-  the group holds the split before its seal, or the move at four voters,
-  until it settles
+  demand a recovery pass
   ([transaction barriers](design/topology-changes.md#transaction-barriers)).
   A schema change or `DROP TABLE` waits for every transaction prepared on
   the table's groups: `ADD COLUMN` retries its shadow build while the group
-  holds a transaction intent, and the drain each DDL takes stays pending
-  while a participant is prepared or a coordinator is not yet retired. A
-  coordinated write that begins on the group during the drain votes no but
-  holds the drain until its gateway aborts and retires it. An abandoned
-  transaction holds the DDL until the recovery driver settles it, once its
-  execution-pin lease (5 s initial, 20 s renewed) lapses. While a drain is
-  pending or active, a write that would prepare or apply on that group votes
-  no and its client gets `40001`. An `ALTER TABLE ... ADD COLUMN` issued
-  while writes to the same table are running can fail with `XX000`
-  (`schemainstall: request conflicts with durable state`) and succeeds when
-  retried ([exactly-once writes](design/exactly-once-writes.md)).
+  holds a transaction intent, and concurrent `schemainstall` conflicts surface
+  as retryable SQLSTATE `40001` (`serialization_failure`)
+  ([exactly-once writes](design/exactly-once-writes.md)).
 - **Cluster PKI & supervision:** `vibedb cluster init-operator`, `init-node`,
   `rotate-cert`, and `policy` bootstrap credentials from an existing CA.
   `rotate-cert --reuse-key` renews a leaf for its existing key and `SIGHUP`
@@ -234,17 +211,15 @@ See [durability](durability.md) for per-platform sync barriers.
   so no read runs more than 3 s past the election, well under the 5 s attempt
   timeout a read waiting on the frozen member would cost. Proposals are never
   aborted by that watch; the next write starts from the new leader.
-  No follower read is a snapshot at a chosen timestamp (`AS OF` is not
-  supported).
-- **Random-key batches into 256-slot leaves:** Batch splits leave both
-  halves room to grow only for compact primary leaves
-  ([format](format.md#page-envelope-and-collection-graph)). Collections with
-  an exact or full-text index, and non-opaque members of a checkpoint group
-  with `OverlaySlotGeometry`, keep maximal-prefix cuts on their 256-slot
-  leaves, so random-key batches into a full leaf split it again on most later
-  batches, each split paying its checkpoints and syncs. Batches whose new keys
-  sort before a leaf's last row are never treated as appends: time-ordered
-  keys followed by a fixed higher key fill compact leaves to about half.
+  `SELECT ... AS OF SYSTEM TIME` (`'-5s'`, RFC3339, nanosecond timestamps, or
+  `follower_read_timestamp()`) is parsed in SQL and wired through `gateway`,
+  `shardservice`, `raftservice`, `sql/driver`, and `replicatedstate.AsOfReadCut`
+  to serve exact historical snapshots over armed before-image windows.
+- **Random-key batches into 256-slot leaves:** Balanced batch splits now leave
+  both halves room to grow for both compact primary leaves and 256-slot indexed
+  or checkpoint-group SQL leaves (`fitsSinglePrimaryLeaf`), avoiding repeated
+  re-splits on random-key workloads. Batches whose new keys sort before a
+  leaf's last row are still not treated as appends.
 - **Resource bounds:** `internal/resourceguard` refuses new gateway SQL and
   RF3 native data requests (socket or in-process) above memory and free-disk
   watermarks in the gateway, `serve-node`, and `serve-rf3`. On Linux it

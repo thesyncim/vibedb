@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // cgroupUnlimitedFloor treats any limit at or above 1 EiB as unlimited. cgroup
@@ -12,16 +13,35 @@ import (
 // and some runtimes write other near-max sentinels; no real host is that large.
 const cgroupUnlimitedFloor = 1 << 60
 
-var cgroupMemoryOnce = sync.OnceValue(readCgroupMemoryLimit)
+var (
+	cgroupMemoryOnce   sync.Once
+	cgroupMemoryCached atomic.Uint64
+)
 
 // CgroupMemoryLimit returns the effective cgroup memory limit of this process
 // in bytes, or 0 when none is finite or it cannot be determined. On Linux it
 // is the minimum finite value of cgroup v2 memory.max and cgroup v1
 // memory.limit_in_bytes over the process's own cgroup and every ancestor up to
 // the controller mount, resolved through /proc/self/cgroup and
-// /proc/self/mountinfo. It is read once per process and cached: limits changed
-// after the first call are not observed. Other platforms always return 0.
-func CgroupMemoryLimit() uint64 { return cgroupMemoryOnce() }
+// /proc/self/mountinfo. Cached after the first call; call
+// RefreshCgroupMemoryLimit to observe live container cgroup limit changes.
+// Other platforms always return 0.
+func CgroupMemoryLimit() uint64 {
+	cgroupMemoryOnce.Do(func() {
+		cgroupMemoryCached.Store(readCgroupMemoryLimit())
+	})
+	return cgroupMemoryCached.Load()
+}
+
+// RefreshCgroupMemoryLimit re-reads the process's live cgroup v2/v1 memory
+// limit, updates the cached limit returned by CgroupMemoryLimit, and returns
+// the newly observed limit in bytes (0 when unlimited or off-Linux).
+func RefreshCgroupMemoryLimit() uint64 {
+	cgroupMemoryOnce.Do(func() {})
+	limit := readCgroupMemoryLimit()
+	cgroupMemoryCached.Store(limit)
+	return limit
+}
 
 // cgroupMount is one cgroup filesystem mount from /proc/self/mountinfo: Root is
 // the cgroup path that appears at Point (non-"/" under a host-namespace bind).

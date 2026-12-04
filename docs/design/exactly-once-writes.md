@@ -468,12 +468,12 @@ protocol and terminal contract digests bind it. A program with a wave above
 above the reservation is refused before any ledger write with
 `ErrDurableRequestPayloadOverReservation`; apply also refuses it.
 
-For the two-target test write, one request admits 11,301 bytes: its 1,670-byte
-inline plan, an 880-byte live payload, and 8,751 bytes of head, open-request
+For the two-target test write, one request admits 11,317 bytes: its 1,670-byte
+inline plan, an 880-byte live payload, and 8,767 bytes of head, open-request
 and fixed-size rows. The development budget (64 MiB capacity, 8 MiB cleanup reserve) admits
-⌊(58,720,256 − 545) / 11,301⌋ = 5,195 concurrent requests; 545 bytes is the
+⌊(58,720,256 − 545) / 11,317⌋ = 5,188 concurrent requests; 545 bytes is the
 issuer lane's one-time high-water row. Under a 16 MiB live-payload reservation
-the same request admitted 16,798,853 bytes, so three fit.
+the same request admitted 16,798,869 bytes, so three fit.
 
 ### Stalled requests
 
