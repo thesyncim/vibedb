@@ -40,6 +40,11 @@ type FollowerDataReadRequest struct {
 	// owner until it applies it; ctx must carry a deadline, which is the only
 	// bound on that wait.
 	AppliedFloor bool
+	// AsOf requires an exact historical snapshot at ReadCut backed by the
+	// replica's before-image window. Requires non-empty ReadCut and
+	// AppliedFloor == false. Fails closed with *replicatedstate.AsOfHistoryUnavailableError
+	// or replicatedstate.ErrAsOfNotClosed if exact history at ReadCut is unavailable.
+	AsOf bool
 	// Authorize runs on the serialized owner cut immediately before the read
 	// is admitted.
 	Authorize ProposalAuthorization
@@ -69,12 +74,15 @@ func (owner *Owner) ReadFollowerDataInto(
 		// A zero floor would admit any local state as "linearizable"; a cut
 		// would silently mix the closed-timestamp contract back in. A wait
 		// with no deadline has no bound at all.
-		if request.MinimumApplied == 0 || !request.ReadCut.IsEmpty() {
+		if request.MinimumApplied == 0 || !request.ReadCut.IsEmpty() || request.AsOf {
 			return ErrInvalidOwner
 		}
 		if _, ok := ctx.Deadline(); !ok {
 			return ErrInvalidOwner
 		}
+	}
+	if request.AsOf && request.ReadCut.IsEmpty() {
+		return ErrInvalidOwner
 	}
 	if dst.owner != nil {
 		return replicatedstate.ErrDataReadOpen
@@ -115,20 +123,68 @@ func (owner *Owner) ReadFollowerDataInto(
 		reply.read.generation.release()
 		return err
 	}
-	if err := source.DataReadCutInto(request.Relations, reply.read.minimumApplied, &dst.data); err != nil {
-		reply.read.generation.release()
-		return err
+	useAsOf := false
+	if request.AsOf {
+		asOfSource, ok := source.(AsOfDataReadSource)
+		if !ok {
+			reply.read.generation.release()
+			return ErrServingFence
+		}
+		if err := asOfSource.DataReadCutAsOfInto(request.Relations, request.ReadCut, reply.read.minimumApplied, &dst.asOf); err != nil {
+			reply.read.generation.release()
+			return err
+		}
+		useAsOf = true
+	} else if !request.AppliedFloor && !request.ReadCut.IsEmpty() {
+		// When the replica's before-image window is armed and covers ReadCut,
+		// transparently serve an exact historical snapshot at ReadCut. If a
+		// concurrent eviction advances the floor before pinning, fall back to
+		// the latest applied cut as permitted by non-strict ReadStale.
+		if asOfSource, ok := source.(AsOfDataReadSource); ok {
+			if floor, armed := asOfSource.AsOfFloor(); armed && !request.ReadCut.Less(floor) {
+				err := asOfSource.DataReadCutAsOfInto(request.Relations, request.ReadCut, reply.read.minimumApplied, &dst.asOf)
+				if err == nil {
+					useAsOf = true
+				} else {
+					var unavail *replicatedstate.AsOfHistoryUnavailableError
+					if !errors.As(err, &unavail) {
+						reply.read.generation.release()
+						return err
+					}
+				}
+			}
+		}
+	}
+	if !useAsOf {
+		if err := source.DataReadCutInto(request.Relations, reply.read.minimumApplied, &dst.data); err != nil {
+			reply.read.generation.release()
+			return err
+		}
 	}
 	if err := context.Cause(ctx); err != nil {
 		reply.read.generation.release()
+		if useAsOf {
+			return errors.Join(err, dst.asOf.Close())
+		}
 		return errors.Join(err, dst.data.Close())
 	}
-	fence := dst.data.Fence()
+	var fence replicatedstate.SnapshotFence
+	if useAsOf {
+		fence = dst.asOf.Fence()
+	} else {
+		fence = dst.data.Fence()
+	}
 	if !pointReadFenceMatches(fence, request.Fence) || fence.Applied < reply.read.minimumApplied {
-		closeErr := dst.data.Close()
+		var closeErr error
+		if useAsOf {
+			closeErr = dst.asOf.Close()
+		} else {
+			closeErr = dst.data.Close()
+		}
 		reply.read.generation.release()
 		return errors.Join(ErrServingFence, closeErr)
 	}
+	dst.isAsOf = useAsOf
 	dst.generation, dst.owner = reply.read.generation, owner
 	dst.source = source
 	dst.state = reply.read.state
