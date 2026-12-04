@@ -56,11 +56,20 @@ type tinDefSpec struct {
 // derivation over a sidecar base: postings on disk, a small delta, and one
 // tombstone set dead shared by every index of the build). Disk-backed
 // builds never hydrate on the query or derivation path.
+// tinStreamSection locates one embedded "tinF" section inside a build's base
+// file so saving a clean reader-only build can copy its raw bytes directly
+// without decoding and re-encoding every term's postings.
+type tinStreamSection struct {
+	off    int64
+	length int64
+}
+
 type tinSnapshotBuild struct {
-	generation uint64
-	indexes    map[string]*tin.Index
-	readers    map[string]*tin.SealedReader
-	layers     map[string]*tin.Layered
+	generation     uint64
+	indexes        map[string]*tin.Index
+	readers        map[string]*tin.SealedReader
+	readerSections map[string]tinStreamSection
+	layers         map[string]*tin.Layered
 	dead       *tin.Tombstones
 	// baseEpoch orders the on-disk base the build reads by the generation
 	// that base represents (tinBaseEpoch; 0 for heap builds), whatever

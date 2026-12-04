@@ -3,6 +3,7 @@ package durable
 import (
 	"bytes"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -565,4 +566,83 @@ func testCheckpointOverlayKey(row int) string {
 		}
 	}
 	return "checkpoint-overlay-" + string(suffix[at:])
+}
+
+func TestPrimaryBatchShouldSkipInsertOverlayUsesMajority(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "batch-overlay-skip-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	opts := testBatchOptions(128)
+	opts.ResidentBytes = 32 << 20
+	c, err := Create(file, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// Seed 40 existing keys and flush so they live in the compact base stripe.
+	if err := c.Update(func(b *WriteBatch) error {
+		for i := 0; i < 40; i++ {
+			if err := b.Put([]byte(testCheckpointOverlayKey(i)), []byte(`{"v":1}`)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	c.writer.Lock()
+	state := c.state.Load()
+
+	// Case 1: entry 0 is a new insert, entries 1..39 are updates to existing keys.
+	// Majority (39/40) are updates, so overlay must NOT be skipped.
+	updateHeavy := newOwnedWriteBatch(c, 64)
+	if err := updateHeavy.Put([]byte("brand-new-entry-0"), []byte(`{"v":2}`)); err != nil {
+		c.writer.Unlock()
+		t.Fatal(err)
+	}
+	for i := 0; i < 39; i++ {
+		if err := updateHeavy.Put([]byte(testCheckpointOverlayKey(i)), []byte(`{"v":2}`)); err != nil {
+			c.writer.Unlock()
+			t.Fatal(err)
+		}
+	}
+	skip, err := c.primaryBatchShouldSkipInsertOverlay(state, updateHeavy)
+	if err != nil {
+		c.writer.Unlock()
+		t.Fatal(err)
+	}
+	if skip {
+		c.writer.Unlock()
+		t.Fatal("primaryBatchShouldSkipInsertOverlay skipped overlay for update-heavy batch (1 insert + 39 updates)")
+	}
+
+	// Case 2: entry 0 is an update, entries 1..39 are new inserts.
+	// Majority (39/40) are new inserts, so overlay SHOULD be skipped.
+	insertHeavy := newOwnedWriteBatch(c, 64)
+	if err := insertHeavy.Put([]byte(testCheckpointOverlayKey(0)), []byte(`{"v":3}`)); err != nil {
+		c.writer.Unlock()
+		t.Fatal(err)
+	}
+	for i := 100; i < 139; i++ {
+		if err := insertHeavy.Put([]byte(testCheckpointOverlayKey(i)), []byte(`{"v":3}`)); err != nil {
+			c.writer.Unlock()
+			t.Fatal(err)
+		}
+	}
+	skip, err = c.primaryBatchShouldSkipInsertOverlay(state, insertHeavy)
+	c.writer.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !skip {
+		t.Fatal("primaryBatchShouldSkipInsertOverlay did not skip overlay for insert-heavy batch (39 inserts + 1 update)")
+	}
 }

@@ -595,3 +595,177 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 		}
 	}
 }
+
+func TestStandaloneCreateOpenTinSidecarZeroScanReopen(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "standalone.vibe")
+	opts := testDatabaseOptions()
+	opts.Indexes = []store.IndexDefinition{
+		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
+	}
+
+	f1, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, err := Create(f1, opts)
+	if err != nil {
+		_ = f1.Close()
+		t.Fatal(err)
+	}
+	if c1.tinSidecarPath != tinSidecarPath(path) {
+		_ = c1.Close()
+		_ = f1.Close()
+		t.Fatalf("standalone Create tinSidecarPath = %q, want %q", c1.tinSidecarPath, tinSidecarPath(path))
+	}
+	for i := 0; i < 200; i++ {
+		body := fmt.Sprintf("ordinary standalone document %04d", i)
+		if i%25 == 0 {
+			body = fmt.Sprintf("obsidian chronometer %04d", i)
+		}
+		mustPut(t, c1, fmt.Sprintf("doc-%04d", i), fmt.Sprintf(`{"body":%q}`, body))
+	}
+	snap1, err := c1.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits1, err := c1.TinSearch(snap1, "/body", "obsidian", 20)
+	_ = snap1.Close()
+	if err != nil || len(hits1) != 8 {
+		t.Fatalf("initial TinSearch: hits=%d err=%v", len(hits1), err)
+	}
+	if err := c1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f1.Close()
+
+	if _, err := os.Stat(tinSidecarPath(path)); err != nil {
+		t.Fatalf("expected standalone .tin sidecar at %q: %v", tinSidecarPath(path), err)
+	}
+
+	f2, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	c2, err := Open(f2, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	if c2.tinSidecarPath != tinSidecarPath(path) {
+		t.Fatalf("standalone Open tinSidecarPath = %q, want %q", c2.tinSidecarPath, tinSidecarPath(path))
+	}
+	snap2, err := c2.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits2, err := c2.TinSearch(snap2, "/body", "obsidian", 20)
+	_ = snap2.Close()
+	if err != nil || len(hits2) != len(hits1) {
+		t.Fatalf("reopened standalone TinSearch: hits=%d want=%d err=%v", len(hits2), len(hits1), err)
+	}
+	if c2.tinPersistedLoads != 1 || c2.tinFullBuilds != 0 || c2.snapshotFullScanCalls.Load() != 0 {
+		t.Fatalf("standalone reopen expected zero-scan sidecar load: persisted=%d full=%d scans=%d",
+			c2.tinPersistedLoads, c2.tinFullBuilds, c2.snapshotFullScanCalls.Load())
+	}
+}
+
+func TestTinSaveReaderBuildRawCopyAndSlabPackedKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rawcopy.vibe")
+	opts := testDatabaseOptions()
+	opts.Indexes = []store.IndexDefinition{
+		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
+	}
+
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Create(f, opts)
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = c.Close()
+		_ = f.Close()
+	}()
+	for i := 0; i < 120; i++ {
+		body := fmt.Sprintf("common filler text %04d", i)
+		if i%20 == 0 {
+			body = fmt.Sprintf("celestial astrolabe %04d", i)
+		}
+		mustPut(t, c, fmt.Sprintf("k-%04d", i), fmt.Sprintf(`{"body":%q}`, body))
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := c.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	build, err := c.tinBuild(snap)
+	if err != nil {
+		_ = snap.Close()
+		t.Fatal(err)
+	}
+	// Compact heap build into a clean reader-only scratch base with readerSections.
+	if err := c.compactTinBuild(c.tinSidecarPath, build); err != nil {
+		_ = snap.Close()
+		t.Fatal(err)
+	}
+	c.tinMu.Lock()
+	compacted := c.tinBuilds[build.generation]
+	if compacted != nil {
+		compacted.acquire()
+	}
+	c.tinMu.Unlock()
+	_ = snap.Close()
+	if compacted == nil {
+		t.Fatal("expected compacted reader build in cache")
+	}
+	defer compacted.release()
+	if len(compacted.layers) != 0 || len(compacted.readers) == 0 || len(compacted.readerSections) != len(compacted.paths) {
+		t.Fatalf("unexpected compacted build state: layers=%d readers=%d sections=%d",
+			len(compacted.layers), len(compacted.readers), len(compacted.readerSections))
+	}
+
+	// Save the clean reader-only build to a fresh path via the raw-copy fast path.
+	copyPath := filepath.Join(dir, "copied.tin")
+	if err := saveTinSnapshotBuild(copyPath, c.storeID, compacted); err != nil {
+		t.Fatalf("saveTinSnapshotBuild raw copy: %v", err)
+	}
+	opened, openedFile, err := openTinSnapshotBuild(copyPath, c.storeID, compacted.paths)
+	if err != nil {
+		t.Fatalf("openTinSnapshotBuild: %v", err)
+	}
+	defer openedFile.Close()
+	if len(opened.keys) != 120 || opened.liveRows != 120 || len(opened.readerSections) != len(compacted.paths) {
+		t.Fatalf("opened build mismatch: keys=%d live=%d sections=%d",
+			len(opened.keys), opened.liveRows, len(opened.readerSections))
+	}
+	// Verify keys are slab-packed (cap == len, non-empty, exact values).
+	for i, k := range opened.keys {
+		if len(k) == 0 || cap(k) != len(k) {
+			t.Fatalf("key[%d] len=%d cap=%d want exact slab sub-slice", i, len(k), cap(k))
+		}
+		if ord, ok := opened.keyToOrdinal[string(k)]; !ok || ord != uint64(i) {
+			t.Fatalf("keyToOrdinal[%q] = %d/%v want %d", k, ord, ok, i)
+		}
+	}
+	sr := opened.readers["body_tin"]
+	if sr == nil {
+		t.Fatal("missing body_tin SealedReader after raw copy")
+	}
+	q, err := sr.ParseTINQL("celestial")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scratch tin.SealedReadScratch
+	hits, _, err := sr.Score(q, 20, &scratch, nil)
+	if err != nil || len(hits) != 6 {
+		t.Fatalf("SealedReader.Score after raw copy: hits=%d err=%v", len(hits), err)
+	}
+}

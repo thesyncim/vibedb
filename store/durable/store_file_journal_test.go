@@ -823,3 +823,94 @@ func TestRecoveryJournalMissingFailsClosed(t *testing.T) {
 		t.Fatalf("expected ErrRecoveryJournalMissing, got %v", err)
 	}
 }
+
+func TestSyncJournalShrinksBackToNominalAfterCheckpoint(t *testing.T) {
+	options := syncPrimaryJournalTestOptions()
+	options.InlineValueBytes = 512
+	options.MaxDocumentBytes = 4 << 20
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.vibe")
+
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := Create(file, options)
+	if err != nil {
+		_ = file.Close()
+		t.Fatalf("Create: %v", err)
+	}
+
+	header := collection.journal.Header()
+	nominalCapacity := recoveryJournalCapacityBytesFor(
+		header.SectorSize,
+		options.MaxKeyBytes,
+		options.InlineValueBytes,
+		options.InlineValueBytes,
+		0,
+	)
+	nominalSize := int64(2*storeio.RecoveryJournalHeaderSize) + int64(nominalCapacity)
+	journalPath := RecoveryJournalPath(path)
+
+	// Write an outlier 3 MiB document that forces temporary .rjournal growth.
+	outlier := []byte(`{"pad":"` + strings.Repeat("z", 3<<20) + `"}`)
+	if _, err := collection.Put([]byte("outlier"), outlier); err != nil {
+		t.Fatalf("outlier Put: %v", err)
+	}
+	grownCap := collection.journal.Header().Capacity
+	if grownCap <= nominalCapacity {
+		t.Fatalf("outlier Put did not grow journal: cap=%d nominal=%d", grownCap, nominalCapacity)
+	}
+	grownInfo, err := os.Stat(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grownInfo.Size() <= nominalSize {
+		t.Fatalf("grown journal size=%d want > %d", grownInfo.Size(), nominalSize)
+	}
+
+	// Clean checkpoint must fold the outlier and shrink .rjournal back to nominal.
+	if err := collection.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if got := collection.journal.Header().Capacity; got != nominalCapacity {
+		t.Fatalf("post-checkpoint journal capacity = %d, want nominal %d", got, nominalCapacity)
+	}
+	shrunkInfo, err := os.Stat(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shrunkInfo.Size() != nominalSize {
+		t.Fatalf("post-checkpoint journal size = %d, want nominal %d (was %d)",
+			shrunkInfo.Size(), nominalSize, grownInfo.Size())
+	}
+
+	// Follow-up small write and reopen must succeed cleanly on the shrunk journal.
+	const followUp = `{"ok":true}`
+	if _, err := collection.Put([]byte("after-shrink"), []byte(followUp)); err != nil {
+		t.Fatalf("follow-up Put: %v", err)
+	}
+	if err := collection.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	_ = file.Close()
+
+	reopenedFile, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopenedFile.Close()
+	reopened, err := Open(reopenedFile, options)
+	if err != nil {
+		t.Fatalf("Open after shrink: %v", err)
+	}
+	defer reopened.Close()
+	gotOutlier, found, err := reopened.AppendRaw(nil, []byte("outlier"))
+	if err != nil || !found || string(gotOutlier) != string(outlier) {
+		t.Fatalf("outlier after reopen: len=%d found=%v err=%v", len(gotOutlier), found, err)
+	}
+	gotFollow, found, err := reopened.AppendRaw(nil, []byte("after-shrink"))
+	if err != nil || !found || string(gotFollow) != followUp {
+		t.Fatalf("follow-up after reopen: got=%q found=%v err=%v", gotFollow, found, err)
+	}
+}

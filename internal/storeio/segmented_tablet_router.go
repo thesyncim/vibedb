@@ -1186,7 +1186,7 @@ func (v *SegmentedTabletRouterView) RewriteHandle(
 	pageID, slot := uint8(code>>8), uint8(code)
 	return v.rewriteHandleAt(
 		rootDst, pageDst, generation, bucket, pageID, slot,
-		leafRef, zone, anchorRef,
+		leafRef, zone, anchorRef, false,
 	)
 }
 
@@ -1198,11 +1198,16 @@ func (v *SegmentedTabletRouterView) rewriteHandleAt(
 	leafRef PageRef,
 	zone BucketZone,
 	anchorRef PageRef,
+	allowSameGeneration bool,
 ) (SegmentedTabletRouterCOWResult, error) {
 	var result SegmentedTabletRouterCOWResult
+	genInvalid := generation <= v.generation
+	if allowSameGeneration {
+		genInvalid = generation < v.generation
+	}
 	if v == nil || len(rootDst) < SegmentedTabletRouterRootBytes ||
 		len(pageDst) < SegmentedTabletRouterAnchorPageBytes ||
-		generation <= v.generation || generation >= uint64(1)<<48 {
+		genInvalid || generation >= uint64(1)<<48 {
 		return result, fmt.Errorf("%w: ordinary COW geometry", ErrInvalidWrite)
 	}
 	tabletID, localID, ok := SplitTabletLocalIdentityBucket(uint32(bucket))

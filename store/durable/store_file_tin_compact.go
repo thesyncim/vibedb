@@ -270,12 +270,14 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 	c.tinCompactor.written += uint64(off)
 	c.tinCompactor.mu.Unlock()
 	readers := make(map[string]*tin.SealedReader, len(build.paths))
+	readerSections := make(map[string]tinStreamSection, len(build.paths))
 	for i, p := range build.paths {
 		sr, err := tin.OpenSealedAt(io.NewSectionReader(f, sections[i].off, sections[i].n), sections[i].n)
 		if err != nil {
 			return fail(fmt.Errorf("vibedb: tin compaction open stream %q: %w", p.name, err))
 		}
 		readers[p.name] = sr
+		readerSections[p.name] = tinStreamSection{off: sections[i].off, length: sections[i].n}
 	}
 	if tinCompactHook != nil {
 		tinCompactHook(tinCompactWritten, build.generation)
@@ -285,15 +287,16 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 		linked = name
 	}
 	compacted := sealTinBuild(&tinSnapshotBuild{
-		generation:   build.generation,
-		readers:      readers,
-		keys:         ord.keys,
-		slots:        &tinSlotMap{slots: ord.slots, rows: ord.liveRows},
-		paths:        build.paths,
-		keyToOrdinal: ord.keyToOrdinal,
-		leafRefs:     build.leafRefs,
-		bucketKeys:   ord.bucketKeys,
-		liveRows:     ord.liveRows,
+		generation:     build.generation,
+		readers:        readers,
+		readerSections: readerSections,
+		keys:           ord.keys,
+		slots:          &tinSlotMap{slots: ord.slots, rows: ord.liveRows},
+		paths:          build.paths,
+		keyToOrdinal:   ord.keyToOrdinal,
+		leafRefs:       build.leafRefs,
+		bucketKeys:     ord.bucketKeys,
+		liveRows:       ord.liveRows,
 	}, c.tinBases.adopt(f, linked))
 	// The creator's reference: a redundant base closes with it (and loses
 	// any name it kept); an installed one stays open while the cache, a

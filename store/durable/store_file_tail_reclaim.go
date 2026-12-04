@@ -278,10 +278,18 @@ func (c *Collection) reclaimTrailingSpaceLocked() {
 	c.primaryStructuralActive = true
 	defer func() { c.primaryStructuralActive = prev }()
 
-	// First lift any heavy pending retirements into c.reusable (at most 2
-	// passes: 1 to advance FallbackGeneration past RetiredGeneration and 1 to
-	// promote the unpinned extents into c.reusable) so low holes are visible
-	// before deciding whether tail leaves should relocate.
+	// First promote any already-unpinned pending retirements into c.reusable
+	// without issuing an extra root advance. If heavy pending retirements are
+	// still pinned behind FallbackGeneration, advance at most 2 roots and
+	// refresh immediately after each advance so a single advance suffices
+	// whenever FallbackGeneration crosses RetiredGeneration.
+	if state := c.state.Load(); state != nil &&
+		state.fileEnd >= tailReclaimMinFileBytes &&
+		c.reclaimer.Stats().PendingBytes > 0 {
+		_ = c.refreshReusableFor(
+			state, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit,
+		)
+	}
 	for range 2 {
 		if c.closed || c.leases.AnyActive() {
 			return
@@ -300,6 +308,12 @@ func (c *Collection) reclaimTrailingSpaceLocked() {
 		beforeFallback := c.committer.FallbackGeneration()
 		if err := c.advanceFreeReclaimRootLocked(); err != nil {
 			break
+		}
+		if afterState := c.state.Load(); afterState != nil &&
+			c.reclaimer.Stats().PendingBytes > 0 {
+			_ = c.refreshReusableFor(
+				afterState, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit,
+			)
 		}
 		if c.reclaimer.Stats().PendingBytes == beforePending &&
 			c.committer.FallbackGeneration() == beforeFallback {
@@ -331,6 +345,11 @@ func (c *Collection) reclaimTrailingSpaceLocked() {
 		if afterState == nil {
 			return
 		}
+		if c.reclaimer.Stats().PendingBytes > 0 {
+			_ = c.refreshReusableFor(
+				afterState, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit,
+			)
+		}
 		if afterState.fileEnd == beforeFileEnd &&
 			c.committer.MaxDurableFileEnd() == beforeMaxDurable &&
 			c.reclaimer.Stats().PendingBytes == beforePending &&
@@ -344,9 +363,27 @@ func (c *Collection) relocateTailLeavesLocked() {
 	if c.freeNonResident != 0 {
 		return
 	}
+	pendingFlush := 0
+	defer func() {
+		if pendingFlush > 0 && !c.closed {
+			_ = c.flushPublishedPhysicalLocked()
+		}
+	}()
 	for range tailRelocateMaxLeaves {
 		if c.closed || c.leases.AnyActive() {
 			return
+		}
+		if pendingFlush > 0 {
+			retired := c.reclaimer.Stats()
+			if c.committer.NeedsFrameCheckpointFor(c.options.maxTransactionPages) ||
+				c.cache.DirtyCapacityAvailable() < c.options.maxTransactionBytes ||
+				retired.Pending+64 >= retired.Capacity {
+				if err := c.flushPublishedPhysicalLocked(); err != nil {
+					pendingFlush = 0
+					return
+				}
+				pendingFlush = 0
+			}
 		}
 		state := c.state.Load()
 		if state == nil || state.root.MigrationManifestOffset != 0 ||
@@ -361,6 +398,7 @@ func (c *Collection) relocateTailLeavesLocked() {
 		if err != nil || !moved {
 			return
 		}
+		pendingFlush++
 	}
 }
 
@@ -1013,9 +1051,6 @@ stageTailRelocateState:
 	c.finalizeReusable()
 	c.commitFreeLog(freeLog)
 	c.inlineFree = nextInline
-	if err = c.flushPublishedPhysicalLocked(); err != nil {
-		return false, err
-	}
 	return true, nil
 }
 

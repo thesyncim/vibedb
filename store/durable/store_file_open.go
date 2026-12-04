@@ -110,6 +110,9 @@ func createCollection(
 		_ = collection.closeResources()
 		return nil, err
 	}
+	if len(collection.options.tinIndexes) != 0 && file.Name() != "" {
+		collection.setTinSidecarPath(tinSidecarPath(file.Name()))
+	}
 	return collection, nil
 }
 
@@ -375,6 +378,9 @@ func openCollection(
 			_ = collection.closeResources()
 			return nil, err
 		}
+	}
+	if len(collection.options.tinIndexes) != 0 && file.Name() != "" {
+		collection.setTinSidecarPath(tinSidecarPath(file.Name()))
 	}
 	return collection, nil
 }

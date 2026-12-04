@@ -1334,3 +1334,50 @@ func TestDatabaseTxnHappyPathPublish(t *testing.T) {
 		t.Fatalf("customers=%q,%v", doc, ok)
 	}
 }
+
+func TestApplyWriteBatchViaUpdateNoScratchCopy(t *testing.T) {
+	db := newTxnTestDatabase(t, "orders", "customers")
+	orders, _ := db.Collection("orders")
+	// Before any direct Collection.Update call, orders.batch is nil.
+	// Committing a single-collection Database.Update must apply the prepared
+	// WriteBatch directly without allocating or replaying into orders.batch.
+	if err := db.Update(func(batch *DatabaseBatch) error {
+		ob, err := batch.Collection("orders")
+		if err != nil {
+			return err
+		}
+		if err := ob.Put([]byte("o1"), []byte(`{"n":1}`)); err != nil {
+			return err
+		}
+		if err := ob.Put([]byte("o2"), []byte(`{"n":2}`)); err != nil {
+			return err
+		}
+		return ob.Delete([]byte("missing"))
+	}); err != nil {
+		t.Fatalf("first single-collection db.Update: %v", err)
+	}
+	if orders.batch != nil {
+		t.Fatal("applyWriteBatchViaUpdate allocated/replayed into Collection.batch instead of applying src directly")
+	}
+	if err := db.Update(func(batch *DatabaseBatch) error {
+		ob, err := batch.Collection("orders")
+		if err != nil {
+			return err
+		}
+		if err := ob.Put([]byte("o1"), []byte(`{"n":10}`)); err != nil {
+			return err
+		}
+		return ob.Delete([]byte("o2"))
+	}); err != nil {
+		t.Fatalf("second single-collection db.Update: %v", err)
+	}
+	if orders.batch != nil {
+		t.Fatal("second applyWriteBatchViaUpdate allocated Collection.batch")
+	}
+	if doc, ok := collectionDoc(t, orders, "o1"); !ok || doc != `{"n":10}` {
+		t.Fatalf("o1 = %q/%v, want {\"n\":10}", doc, ok)
+	}
+	if doc, ok := collectionDoc(t, orders, "o2"); ok {
+		t.Fatalf("o2 still present: %q", doc)
+	}
+}
