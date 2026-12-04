@@ -53,6 +53,10 @@ func ValidatePlanningRestart(head HeadRecord, request PlanningRestartRequest) er
 }
 
 func RestartPlanning(head HeadRecord, request PlanningRestartRequest, revision uint64) (HeadRecord, error) {
+	return RestartPlanningAt(head, request, revision, 0)
+}
+
+func RestartPlanningAt(head HeadRecord, request PlanningRestartRequest, revision, commitClockNanos uint64) (HeadRecord, error) {
 	if err := ValidatePlanningRestart(head, request); err != nil || !nextRevision(head.Revision, revision) {
 		return HeadRecord{}, ErrInvalidState
 	}
@@ -62,6 +66,14 @@ func RestartPlanning(head HeadRecord, request PlanningRestartRequest, revision u
 	head.PlanBuildGeneration = request.NextGeneration
 	head.PlanningLeaseGeneration = request.NextGeneration
 	head.PlanningLeaseExpiryIndex = request.NextLeaseExpiryIndex
+	if head.PlanningLeaseDurationNanos != 0 && commitClockNanos != 0 {
+		if commitClockNanos > ^uint64(0)-head.PlanningLeaseDurationNanos {
+			return HeadRecord{}, ErrInvalidState
+		}
+		head.PlanningLeaseExpiryNanos = commitClockNanos + head.PlanningLeaseDurationNanos
+	} else {
+		head.PlanningLeaseExpiryNanos = 0
+	}
 	return head, validateHead(head)
 }
 

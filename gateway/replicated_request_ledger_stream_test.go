@@ -437,10 +437,10 @@ func TestDurableRequestLogicalContractGolden(t *testing.T) {
 	}{
 		{"transaction_manifest", program.Contract.TransactionManifestDigest, "51e7388c9e85977a405006ea2d4b44fe374a9f8336f534d63bb2fdfd33082eb3"},
 		// The protocol binds the required persisted command epoch and atomic
-		// atomic terminal pin release via KernelSemanticsDigest; terminal binds protocol.
+		// terminal pin release via KernelSemanticsDigest; terminal binds protocol.
 		// Both bind MaxActivePayloadBytes, derived from the program's own waves.
-		{"protocol_program", program.Contract.ProtocolProgramDigest, "9b7739e87af30f746667e43a09d15fcc3603fae44b1c78ff09bfd88704712dde"},
-		{"terminal_contract", program.Contract.TerminalContractDigest, "de504edb6528b7fd90307a32b965cb2a3025f458dc0caa87b14ce3a0da0f9509"},
+		{"protocol_program", program.Contract.ProtocolProgramDigest, "4b6158185be460f26b7e3674cd7893c3ede369b9661ad9d1f0771923c65af31c"},
+		{"terminal_contract", program.Contract.TerminalContractDigest, "5f1afd40290e6864b2c97de409a5f798d85bb18015da6b02b97f47eb6252ac13"},
 		{"retry_home", program.Contract.RetryHomeDerivationDigest, "f8d18eb29f23cf552f4f74ab86fdf1717bcb18c8599c08692941e2dd2163f7a3"},
 		{"plan_build", program.Contract.PlanBuildID, "cd61dffcc1b2288c743473b7fac0ac8fcbdf2bffb64d214ef6a58cf857a24325"},
 	} {

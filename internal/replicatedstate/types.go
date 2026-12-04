@@ -462,6 +462,14 @@ type Options struct {
 	// executionPinBound replaces MaxActiveExecutionPins when nonzero; only
 	// tests set it.
 	executionPinBound uint64
+	// TransactionRetentionWindow overrides DefaultTransactionRetentionWindow
+	// (in applied Raft entries) before retired TransactionControl records become
+	// eligible for bounded reclamation. Zero uses DefaultTransactionRetentionWindow.
+	TransactionRetentionWindow uint64
+	// MaxRetainedTransactions optionally lowers the retained TransactionControl
+	// ceiling below the package constant MaxRetainedTransactions (1<<20). Zero
+	// uses MaxRetainedTransactions.
+	MaxRetainedTransactions uint64
 	// TransitionCaptureTarget reserves an authenticated target in the
 	// fixed checkpoint membership before capture begins. A non-nil capture must
 	// name this exact target. It may be installed later under the Machine lock.
@@ -542,6 +550,7 @@ func (o Options) validate() error {
 	}
 	if o.MaxSessions == 0 || o.MaxSessions > MaxRetainedSessions ||
 		o.RetryWindow == 0 || o.RetryWindow > MaxSessionRetryWindow ||
+		(o.MaxRetainedTransactions != 0 && (o.MaxRetainedTransactions < 4 || o.MaxRetainedTransactions > MaxRetainedTransactions)) ||
 		o.TxnLimits.MaxCollections < 2 ||
 		o.TxnLimits.MaxDocuments < 4 || o.TxnLimits.MaxBytes <= 0 {
 		return ErrInvalidOptions

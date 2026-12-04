@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
 // RecoveryHead reads the request's head, or its tombstone, at a leader cut.
@@ -102,11 +105,22 @@ func (service *DurableRequestService) SettleUnplanned(
 		}
 		switch {
 		case head.Phase == requestledger.PhasePlanning:
-			if applied < head.PlanningLeaseExpiryIndex {
+			if applied >= head.PlanningLeaseExpiryIndex {
+				cas.Operation = requestledger.OperationExpirePlanning
+				cas.PlanningExpiry, err = requestledger.NewPlanningExpiryRequest(head, applied)
+			} else if head.PlanningLeaseExpiryNanos != 0 {
+				nowNanos := uint64(0)
+				if wall := durableRequestPinWallNow(); wall > 0 {
+					nowNanos = uint64(wall)
+				}
+				if nowNanos < head.PlanningLeaseExpiryNanos {
+					return durableRequestRecoveryHeadOf(head, ack, applied), nil
+				}
+				cas.Operation = requestledger.OperationExpirePlanning
+				cas.PlanningExpiry, err = requestledger.NewPlanningExpiryRequestAt(head, applied, nowNanos)
+			} else {
 				return durableRequestRecoveryHeadOf(head, ack, applied), nil
 			}
-			cas.Operation = requestledger.OperationExpirePlanning
-			cas.PlanningExpiry, err = requestledger.NewPlanningExpiryRequest(head, applied)
 		case head.Phase == requestledger.PhaseExpired && head.AppendedPageCount != 0:
 			cas.Operation = requestledger.OperationCleanupPlanning
 			cas.PlanningCleanup, err = requestledger.NewPlanningCleanupRequest(
@@ -155,4 +169,419 @@ func (service *DurableRequestService) SettleUnplanned(
 		head, ack, applied = next, nextAck, nextApplied
 		expectRevision = head.Revision
 	}
+}
+
+// AbortStuckRequest reclaims a deterministically stalled PhaseSealed request
+// when its coordinator has not committed. It verifies coordinator commit
+// safety, drives best-effort coordinator abort and target abort-release to
+// drop held intents, advances any remaining pre-terminal ledger waves to the
+// abort branch, and settles the ledger record as OutcomeAborted (releasing the
+// execution pin and removing the open-request index entry).
+func (service *DurableRequestService) AbortStuckRequest(
+	ctx context.Context,
+	key DurableRequestLedgerKey,
+	reason DurableRequestStallReason,
+) (DurableRequestOutcome, bool, error) {
+	if service == nil || ctx == nil || !key.RequestKey.Valid() || key.Digest == (replication.Digest{}) || !reason.DeterministicPreCommit() {
+		return DurableRequestOutcome{}, false, ErrDurableRequest
+	}
+	service.inflight.enter(key.RequestKey)
+	defer service.inflight.leave(key.RequestKey)
+
+	home, err := service.home(key)
+	if err != nil {
+		return DurableRequestOutcome{}, false, err
+	}
+	head, ack, applied, err := service.openHead(ctx, home, key.RequestKey, 1)
+	if err != nil {
+		return DurableRequestOutcome{}, false, err
+	}
+	if ack.Revision != 0 {
+		outcome, ackErr := durableRequestAckOutcome(ack)
+		return outcome, true, ackErr
+	}
+	if head.Revision == 0 {
+		return DurableRequestOutcome{}, false, nil
+	}
+	if head.RequestDigest != requestledger.Digest(key.Digest) {
+		return DurableRequestOutcome{}, true, ErrDurableRequestConflict
+	}
+	if head.Phase == requestledger.PhaseTerminal {
+		outcome, driveErr := service.drive(ctx, home, key, head, applied)
+		return outcome, true, driveErr
+	}
+	if head.Phase != requestledger.PhaseSealed {
+		return DurableRequestOutcome{}, true, ErrDurableRequestConflict
+	}
+	if head.NextStepOrdinal > head.AbortFinalWaveCount {
+		// Already past the abort branch (commit path in progress); never abort.
+		return DurableRequestOutcome{}, true, ErrDurableRequestConflict
+	}
+
+	runner, ok := service.runner.(*DurableRequestDistributedRunner)
+	if !ok || runner == nil {
+		return DurableRequestOutcome{}, true, ErrDurableRequestUnavailable
+	}
+
+	execution, err := service.openTerminalExecution(ctx, home, key, head, applied)
+	if err != nil {
+		return DurableRequestOutcome{}, true, err
+	}
+	route, acquire, lease, err := service.pins.AcquireOrRecover(ctx, execution)
+	if err != nil {
+		return DurableRequestOutcome{}, true, fmt.Errorf("gateway: abort stuck execution pin acquire/recover: %w", err)
+	}
+	execution, err = BindDurableRequestExecutionPin(execution, route, acquire, lease)
+	if err != nil {
+		return DurableRequestOutcome{}, true, fmt.Errorf("gateway: abort stuck execution pin binding: %w", err)
+	}
+
+	// Verify coordinator has not committed, and drive best-effort coordinator
+	// abort + target abort-release so held intents do not block topology changes.
+	if err := service.abortStuckParticipants(ctx, runner, execution); err != nil {
+		return DurableRequestOutcome{}, true, err
+	}
+
+	// Clean up any lingering dynamic payload build before advancing ledger waves.
+	if _, err := runner.payloads.Cleanup(ctx, home, key.RequestKey); err != nil {
+		return DurableRequestOutcome{}, true, err
+	}
+
+	authority, err := runner.authority.TerminalAuthority(ctx, execution)
+	if err != nil {
+		return DurableRequestOutcome{}, true, err
+	}
+
+	head, applied, err = service.advanceStuckToAbortTerminal(ctx, runner, home, key, execution, authority, reason, applied)
+	if err != nil {
+		return DurableRequestOutcome{}, true, err
+	}
+
+	// Refresh pin & authority and settle the ledger terminal as OutcomeAborted.
+	execution, err = runner.refreshExecutionPin(ctx, execution)
+	if err != nil {
+		return DurableRequestOutcome{}, true, err
+	}
+	authority, err = runner.authority.TerminalAuthority(ctx, execution)
+	if err != nil {
+		return DurableRequestOutcome{}, true, err
+	}
+	resultBytes, err := AppendDurableRequestResult(nil, DurableRequestResult{
+		Committed:               false,
+		AffectedRows:            0,
+		Transaction:             execution.Recipe.Identity.ID,
+		CatalogGeneration:       execution.Recipe.CatalogGeneration,
+		ShardsFanned:            execution.Recipe.TargetCount,
+		TransitionTag:           execution.Recipe.Contract.AbortTransitionTag,
+		TerminalStateDigest:     execution.Recipe.Contract.AbortTerminalStateDigest,
+		TerminalContractDigest:  execution.Recipe.Contract.TerminalContractDigest,
+		RetirementWitnessDigest: execution.Recipe.Contract.RetirementWitnessDigest,
+	})
+	if err != nil {
+		return DurableRequestOutcome{}, true, err
+	}
+	terminal, err := runner.terminal.Complete(ctx, DurableRequestTerminalPlan{
+		Execution:         execution,
+		Home:              home,
+		Key:               key.RequestKey,
+		Outcome:           requestledger.OutcomeAborted,
+		AffectedRows:      0,
+		AffectedRowsValid: false,
+		Result:            resultBytes,
+		RetirementWitness: requestledger.Digest(execution.Recipe.Contract.RetirementWitnessDigest),
+		AckToken:          authority.AckToken,
+		Release:           authority.Release,
+		Lease:             execution.ExecutionPinLease,
+	})
+	if err != nil {
+		return DurableRequestOutcome{}, true, err
+	}
+	if retirer, ok := service.pins.(DurableRequestExecutionPinRetirer); ok {
+		if retireErr := retirer.RetireTerminal(ctx, execution); retireErr != nil {
+			return DurableRequestOutcome{}, true, errors.Join(retireErr, ErrDurableRequestUnresolved)
+		}
+	}
+	outcome, err := durableRequestTypedOutcome(terminal.Terminal)
+	return outcome, true, err
+}
+
+func (service *DurableRequestService) abortStuckParticipants(
+	ctx context.Context,
+	runner *DurableRequestDistributedRunner,
+	execution DurableRequestTypedExecutionContext,
+) error {
+	if err := execution.Targets.Reset(); err != nil {
+		return err
+	}
+	var (
+		coordLogical       DurableRequestLogicalTarget
+		coordFound         bool
+		coordRoute         ReplicatedRoute
+		coordRouteResolved bool
+	)
+	var ordinal uint32
+	for execution.Targets.Next() {
+		logical := execution.Targets.Current()
+		if ordinal == execution.Recipe.Identity.CoordinatorOrdinal {
+			coordLogical = logical
+			coordFound = true
+			break
+		}
+		ordinal++
+	}
+	if err := execution.Targets.Err(); err != nil {
+		return err
+	}
+
+	var coordRecord replicatedstate.TransactionRecoveryRecord
+	var coordRecordFound bool
+	if coordFound && runner.resolver != nil {
+		if route, err := runner.resolver.ResolveDurableRequestTarget(ctx, coordLogical); err == nil {
+			coordRoute = route
+			coordRouteResolved = true
+			if runner.recovery != nil {
+				recRes, recErr := runner.recovery.ReadTransactionRecovery(ctx, coordRoute,
+					replicatedstate.TransactionRecoveryReadRequest{
+						Kind:           replicatedstate.TransactionRecoveryLookupCoordinator,
+						ID:             execution.Recipe.Identity.ID,
+						MinimumApplied: 1,
+						MaxRows:        1,
+						MaxBytes:       uint32(replicatedstate.TransactionRecoverySummaryBytes + distributedtxn.MaxCoordinatorRecordBytes),
+					})
+				if recErr == nil && len(recRes.Records) == 1 {
+					coordRecord = recRes.Records[0]
+					coordRecordFound = true
+					state := distributedtxn.CoordinatorState(coordRecord.State)
+					if state == distributedtxn.CoordinatorCommitted {
+						return ErrDurableRequestConflict
+					}
+					if state == distributedtxn.CoordinatorRetired {
+						if summary, openErr := distributedtxn.OpenReplicatedRetirementSummary(coordRecord.Payload); openErr == nil && summary.AffectedRowsValid {
+							return ErrDurableRequestConflict
+						}
+					}
+				}
+			}
+		}
+	}
+
+	waves, hasProposer := runner.waves.(*DurableRequestLifecycleRunner)
+	if !hasProposer || waves == nil || waves.proposer == nil || runner.resolver == nil {
+		return nil
+	}
+	proposeCtx := ctx
+	if waves.pinAuthority.Valid() {
+		if authCtx, err := serviceauthz.WithAuthority(ctx, waves.pinAuthority); err == nil {
+			proposeCtx = authCtx
+		}
+	}
+	encoder := replicatedTransactionCommandEncoder{tenant: execution.Recipe.Tenant}
+	proposeControl := func(route ReplicatedRoute, control distributedtxn.ReplicatedCommand) {
+		control.ControllerEpoch = execution.ExecutionPinLease.ControllerEpoch
+		control.ExecutionPinDigest = distributedtxn.Digest(execution.Recipe.Contract.PinDigest)
+		raw, encErr := encoder.appendExact(nil, execution.Recipe.Identity.RetryHome, route, control, nil)
+		if encErr != nil {
+			return
+		}
+		_, _ = waves.proposer.Propose(proposeCtx, route, raw)
+	}
+
+	// Best-effort abort of pre-commit coordinator record so it cannot commit later.
+	var coordDecisionRevision uint64
+	if coordRouteResolved && coordRecordFound {
+		state := distributedtxn.CoordinatorState(coordRecord.State)
+		if state == distributedtxn.CoordinatorStaging {
+			proposeControl(coordRoute, distributedtxn.ReplicatedCommand{
+				Role:             distributedtxn.ReplicatedRoleCoordinator,
+				Operation:        distributedtxn.ReplicatedAbortCoordinator,
+				ID:               execution.Recipe.Identity.ID,
+				ExpectedRevision: coordRecord.Revision,
+				PayloadKind:      distributedtxn.ReplicatedPayloadNone,
+			})
+			coordDecisionRevision = coordRecord.Revision + 1
+		} else if state == distributedtxn.CoordinatorAborted {
+			coordDecisionRevision = coordRecord.Revision
+		}
+	}
+
+	// Best-effort target abort-release (fence + release) across all reachable targets.
+	if err := execution.Targets.Reset(); err != nil {
+		return err
+	}
+	ordinal = 0
+	for execution.Targets.Next() {
+		logical := execution.Targets.Current()
+		if targetRoute, resolveErr := runner.resolver.ResolveDurableRequestTarget(ctx, logical); resolveErr == nil {
+			if coordRouteResolved {
+				proposeControl(targetRoute, distributedtxn.ReplicatedCommand{
+					Role:             distributedtxn.ReplicatedRoleTarget,
+					Operation:        distributedtxn.ReplicatedAbortReleaseTarget,
+					ID:               execution.Recipe.Identity.ID,
+					ExpectedRevision: 0,
+					PayloadKind:      distributedtxn.ReplicatedPayloadTargetStage,
+					Target: distributedtxn.TransactionTargetStage{
+						CoordinatorGroup:            distributedtxn.ID(coordRoute.Group.GroupID),
+						CoordinatorShardIncarnation: distributedtxn.ID(coordRoute.Group.ShardIncarnation),
+						CoordinatorAllocation:       coordRoute.AllocationGeneration,
+						MutationDigest:              logical.MutationDigest,
+						TargetOrdinal:               ordinal,
+					},
+				})
+			}
+			proposeControl(targetRoute, distributedtxn.ReplicatedCommand{
+				Role:             distributedtxn.ReplicatedRoleTarget,
+				Operation:        distributedtxn.ReplicatedAbortReleaseTarget,
+				ID:               execution.Recipe.Identity.ID,
+				ExpectedRevision: 2,
+				PayloadKind:      distributedtxn.ReplicatedPayloadNone,
+			})
+		}
+		ordinal++
+	}
+
+	// Best-effort coordinator retirement if we aborted it.
+	if coordRouteResolved && coordDecisionRevision != 0 {
+		var storage [distributedtxn.ReplicatedRetirementSummaryBytes]byte
+		if payload, encErr := distributedtxn.AppendReplicatedRetirementSummary(storage[:0], distributedtxn.ReplicatedRetirementSummary{}); encErr == nil {
+			proposeControl(coordRoute, distributedtxn.ReplicatedCommand{
+				Role:             distributedtxn.ReplicatedRoleCoordinator,
+				Operation:        distributedtxn.ReplicatedRetireCoordinator,
+				ID:               execution.Recipe.Identity.ID,
+				ExpectedRevision: coordDecisionRevision,
+				PayloadKind:      distributedtxn.ReplicatedPayloadRetirement,
+				Payload:          payload,
+			})
+		}
+	}
+	return execution.Targets.Err()
+}
+
+func (service *DurableRequestService) advanceStuckToAbortTerminal(
+	ctx context.Context,
+	runner *DurableRequestDistributedRunner,
+	home DurableRequestLedgerHome,
+	key DurableRequestLedgerKey,
+	execution DurableRequestTypedExecutionContext,
+	authority DurableRequestTerminalAuthority,
+	reason DurableRequestStallReason,
+	applied uint64,
+) (requestledger.HeadRecord, uint64, error) {
+	obs := []byte("abort-stuck:" + reason.String())
+	readWave := func(minApplied uint64) (requestledger.HeadRecord, requestledger.PendingWaveRecord, uint64, error) {
+		var scratch [requestledger.MaxPendingWaveSteps]requestledger.StepRef
+		if reader, ok := service.ledger.(durableRequestWaveCutReader); ok {
+			cut, err := reader.ReadWaveCut(ctx, home, key.RequestKey, scratch[:])
+			if err != nil {
+				return requestledger.HeadRecord{}, requestledger.PendingWaveRecord{}, 0, err
+			}
+			return cut.Head, cut.Pending, max(minApplied, cut.Applied), nil
+		}
+		head, _, nextApplied, err := service.openHead(ctx, home, key.RequestKey, minApplied)
+		if err != nil {
+			return requestledger.HeadRecord{}, requestledger.PendingWaveRecord{}, 0, err
+		}
+		pendingRow, err := service.ledger.ReadRow(ctx, home, DurableRequestLifecycleRead{
+			Key: key.RequestKey, Kind: replicatedstate.RequestLedgerReadPending,
+			MinimumApplied: max(uint64(1), nextApplied), PendingSteps: scratch[:],
+		})
+		if err != nil {
+			return requestledger.HeadRecord{}, requestledger.PendingWaveRecord{}, 0, err
+		}
+		var pending requestledger.PendingWaveRecord
+		if pendingRow.Found && pendingRow.Kind == replicatedstate.RequestLedgerReadPending {
+			pending = pendingRow.Pending
+		}
+		return head, pending, max(nextApplied, pendingRow.Applied), nil
+	}
+
+	head, pending, applied, err := readWave(applied)
+	if err != nil {
+		return requestledger.HeadRecord{}, applied, err
+	}
+	if head.Phase != requestledger.PhaseSealed || head.NextStepOrdinal > head.AbortFinalWaveCount {
+		return requestledger.HeadRecord{}, applied, ErrDurableRequestConflict
+	}
+
+	advancePending := func(h requestledger.HeadRecord, p requestledger.PendingWaveRecord) (requestledger.HeadRecord, uint64, error) {
+		finalWave := h.NextStepOrdinal+1 == h.AbortFinalWaveCount
+		transitionTag := execution.Recipe.Contract.CommitTransitionTag
+		cursor := appendDurableDistributedState(nil, durableDistributedState{
+			branch: durableDistributedAborted, conflict: true,
+		})
+		if finalWave {
+			transitionTag = h.AbortTerminalTransitionTag
+			cursor = authority.AbortCursor
+		}
+		cont, contErr := requestledger.NewContinuation(h, p, h.Revision+1, transitionTag, cursor, obs)
+		if contErr != nil {
+			return requestledger.HeadRecord{}, applied, contErr
+		}
+		casRes, casErr := service.ledger.ApplyCAS(ctx, home, key.RequestKey, DurableRequestLifecycleCAS{
+			Operation:        requestledger.OperationAdvance,
+			ExpectedRevision: h.Revision,
+			Revision:         cont.Revision,
+			Continuation:     cont,
+		})
+		if casErr != nil {
+			return requestledger.HeadRecord{}, applied, casErr
+		}
+		if casRes.Ledger.ResultCode != replicatedstate.ResultApplied {
+			return requestledger.HeadRecord{}, applied, durableRequestLedgerRefusal(casRes.Ledger.ResultCode)
+		}
+		nextApplied := max(applied, casRes.Applied)
+		if _, cleanErr := runner.payloads.Cleanup(ctx, home, key.RequestKey); cleanErr != nil {
+			return requestledger.HeadRecord{}, nextApplied, cleanErr
+		}
+		nextHead, _, readApplied, readErr := service.openHead(ctx, home, key.RequestKey, nextApplied)
+		return nextHead, max(nextApplied, readApplied), readErr
+	}
+
+	// If a pending wave is already staged on the ledger, advance and clean it up first.
+	if pending.Revision != 0 {
+		head, applied, err = advancePending(head, pending)
+		if err != nil {
+			return requestledger.HeadRecord{}, applied, err
+		}
+	}
+
+	// Advance any remaining waves up to AbortFinalWaveCount using lightweight
+	// plan-backed synthetic waves so ValidateTerminalContinuation is satisfied.
+	for head.NextStepOrdinal < head.AbortFinalWaveCount {
+		if err := ctx.Err(); err != nil {
+			return requestledger.HeadRecord{}, applied, err
+		}
+		step := requestledger.StepRef{
+			TargetSource:  requestledger.PayloadSourcePlan,
+			CommandSource: requestledger.PayloadSourcePlan,
+			TargetOffset:  0,
+			TargetLength:  1,
+			CommandOffset: 0,
+			CommandLength: 1,
+			TargetDigest:  head.KeyDigest,
+			CommandDigest: head.PlanRoot,
+		}
+		pw, pwErr := requestledger.NewPendingWave(head, requestledger.PayloadBuildRecord{}, head.Revision+1, []requestledger.StepRef{step})
+		if pwErr != nil {
+			return requestledger.HeadRecord{}, applied, pwErr
+		}
+		casRes, casErr := service.ledger.ApplyCAS(ctx, home, key.RequestKey, DurableRequestLifecycleCAS{
+			Operation:        requestledger.OperationPutPending,
+			ExpectedRevision: head.Revision,
+			Revision:         pw.Revision,
+			Pending:          pw,
+		})
+		if casErr != nil {
+			return requestledger.HeadRecord{}, applied, casErr
+		}
+		if casRes.Ledger.ResultCode != replicatedstate.ResultApplied {
+			return requestledger.HeadRecord{}, applied, durableRequestLedgerRefusal(casRes.Ledger.ResultCode)
+		}
+		applied = max(applied, casRes.Applied)
+		head.Revision = pw.Revision
+		head, applied, err = advancePending(head, pw)
+		if err != nil {
+			return requestledger.HeadRecord{}, applied, err
+		}
+	}
+	return head, applied, nil
 }

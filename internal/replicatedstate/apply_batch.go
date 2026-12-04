@@ -345,6 +345,8 @@ func (m *Machine) applyNormalBatch(
 	batch.plan.hybridClassificationPasses = 0
 	batch.plan.hybridDescriptorRereads = 0
 	var deferredErr error
+	var batchExcluded map[[transactionControlStorageKeyBytes]byte]struct{}
+	var batchControlUpdates []transactionRowMutation
 	for index := range entries {
 		entry := entries[index]
 		meta, data := entry.Meta, entry.Data
@@ -423,10 +425,14 @@ func (m *Machine) applyNormalBatch(
 			selectedSessions++
 			var transactionDelta transactionStateDelta
 			if transaction {
+				if batchExcluded == nil {
+					batchExcluded = make(map[[transactionControlStorageKeyBytes]byte]struct{})
+				}
 				transactionPlan, planErr := m.planTransactionCommand(
 					command, meta.Index, working,
 					pointSnapshot{overlay: &batch.system},
 					planningSnapshots, entryCommitClock(working.CommitClock, meta), &batch.plan,
+					batchExcluded,
 				)
 				plan, transactionRows, transactionDelta =
 					transactionPlan.command, transactionPlan.rows, transactionPlan.delta
@@ -436,7 +442,7 @@ func (m *Machine) applyNormalBatch(
 					// prepared state; the batch path has no hold publication.
 					deferredErr = ErrTransactionStateCorrupt
 				}
-				if deferredErr == nil && completions != nil && len(transactionRows) == 1 &&
+				if deferredErr == nil && completions != nil && len(transactionRows) >= 1 &&
 					!transactionRows[0].delete && len(transactionRows[0].value) != 0 {
 					controlView, controlErr := OpenTransactionControl(transactionRows[0].value)
 					if controlErr != nil {
@@ -549,6 +555,16 @@ func (m *Machine) applyNormalBatch(
 			}
 		}
 		batch.system.commit(systemMark)
+		for i := range transactionRows {
+			row := transactionRows[i]
+			if len(row.key) == transactionControlStorageKeyBytes && row.key[0] == transactionControlPrefix {
+				batchControlUpdates = append(batchControlUpdates, transactionRowMutation{
+					key:    append([]byte(nil), row.key...),
+					value:  append([]byte(nil), row.value...),
+					delete: row.delete,
+				})
+			}
+		}
 		for ordinal := range m.relations {
 			batch.relationOverlay(ordinal).commit(batch.relationMarks[ordinal])
 			batch.attemptedOverlay(ordinal).commit(batch.attemptedMarks[ordinal])
@@ -715,6 +731,7 @@ func (m *Machine) applyNormalBatch(
 			m.relations[ordinal].target.Collection.Generation()
 	}
 	m.state = working
+	m.applyRetiredTransactionRows(batchControlUpdates)
 	firstState := !m.initialized
 	m.initialized = true
 	m.publication = m.publicationFromState(working)

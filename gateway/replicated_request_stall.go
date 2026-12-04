@@ -109,6 +109,22 @@ func (reason DurableRequestStallReason) Sentinel() error {
 	return durableRequestStallSentinels[reason]
 }
 
+// DeterministicPreCommit reports whether reason is a deterministic pre-commit
+// stall that cannot progress by retrying the same sealed program and is
+// eligible for abort-release and ledger reclamation once the coordinator is
+// verified not to have committed.
+func (reason DurableRequestStallReason) DeterministicPreCommit() bool {
+	switch reason {
+	case DurableRequestStallRouteMismatch,
+		DurableRequestStallDescriptorMismatch,
+		DurableRequestStallPayloadMismatch,
+		DurableRequestStallParticipantRefused:
+		return true
+	default:
+		return false
+	}
+}
+
 // ClassifyDurableRequestStall names the stall reason an error carries. A
 // specific refusal takes precedence over an identity conflict joined beside
 // it; an error that carries none is DurableRequestStallNone.

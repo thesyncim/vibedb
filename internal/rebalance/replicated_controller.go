@@ -92,7 +92,11 @@ type ReplicatedMoveExecution struct {
 	// before a receipt-aware publication. It is zero only for the first
 	// publication of an operation.
 	TransitionReceiptDigest [32]byte
-	Proof                   [32]byte
+	// BaseReplacement is true when ActionCreateSnapshotBase is re-dispatched
+	// because the target checkpointed away a prior snapshot base before the
+	// controller could bind its certificate.
+	BaseReplacement bool
+	Proof           [32]byte
 }
 
 // OpenReplicatedMoveExecution verifies the already-journaled execution cut.
@@ -239,13 +243,24 @@ func ExecuteReplicatedMoveStep(
 		(record.Cursor[5] > cut.Publication.Applied || record.Cursor[6] > cut.LeaderStatus.Term) {
 		return Action{}, fmt.Errorf("%w: executing evidence regressed at cursor %v publication=%d term=%d", ErrReplicatedMove, record.Cursor, cut.Publication.Applied, cut.LeaderStatus.Term)
 	}
+	// baseReplaced is true when ActionCreateSnapshotBase previously installed a
+	// base on the target (TargetState.SnapshotBaseDigest is nonzero), yet the
+	// move still has no bound base because a target checkpoint replaced the WAL
+	// base before binding. In that case we must not pin the witness forever to
+	// the stale (Applied, Term) tuple; allowing a fresh snapshot step lets the
+	// controller re-dispatch and re-bind cleanly on retry instead of stranding.
+	baseReplaced := action.Kind == ActionCreateSnapshotBase &&
+		!plan.baseBound &&
+		cut.TargetState.SnapshotBaseDigest != ([32]byte{})
 	// A prepared snapshot export and its target bootstrap share one exact Step.
 	// In particular, a catalog self-move advances Publication.Applied just by
-	// journaling this action. Keep its admitted witness across retries; making a
-	// new proof would strand the already prepared source export or bootstrap.
-	// Reconcile above still proves the current membership/catalog stage, and no
-	// replica-set, snapshot-base, or catalog authority change is accepted here.
-	if action.Kind == ActionCreateSnapshotBase &&
+	// journaling this action. Keep its admitted witness across retries unless
+	// the target replaced the prior snapshot base before binding; making a new
+	// proof otherwise would strand the already prepared source export or
+	// bootstrap. Reconcile above still proves the current membership/catalog
+	// stage, and no replica-set, snapshot-base, or catalog authority change is
+	// accepted here.
+	if action.Kind == ActionCreateSnapshotBase && !baseReplaced &&
 		(record.State == gateway.ReplicatedOperationPlanned && record.Cursor[3] == replicaMoveCursorReady ||
 			record.State == gateway.ReplicatedOperationRunning && record.Cursor[3] == replicaMoveCursorExecuting) &&
 		sameReplicaMoveAction(record.Cursor, replicaMoveActionCursor(action, record.Cursor[3], plan, cut)) {
@@ -325,7 +340,11 @@ func ExecuteReplicatedMoveStep(
 	if executingEvidenceOK && action.Kind == ActionAwaitLeader && !sameAction {
 		return action, nil
 	}
-	if (record.Cursor != currentCursor || record.Proof != currentProof) && !(executingEvidenceOK && sameAction) {
+	replanReplacedBase := baseReplaced &&
+		record.State == gateway.ReplicatedOperationRunning &&
+		record.Cursor[3] == replicaMoveCursorExecuting &&
+		(cut.Publication.Applied > record.Cursor[5] || cut.LeaderStatus.Term > record.Cursor[6])
+	if (record.Cursor != currentCursor || record.Proof != currentProof) && (!(executingEvidenceOK && sameAction) || replanReplacedBase) {
 		if record.State == gateway.ReplicatedOperationRunning &&
 			record.Cursor[3] == replicaMoveCursorApplied &&
 			sameReplicaMoveAction(record.Cursor, wanted) {
@@ -416,6 +435,9 @@ func ExecuteReplicatedMoveStep(
 		}
 	} else {
 		execution = replicaMoveExecution(operation, record.IntentDigest, plan, cut, action)
+	}
+	if baseReplaced {
+		execution.BaseReplacement = true
 	}
 	if err = executor.ExecuteReplicaMove(ctx, operation, plan, execution); err != nil {
 		return action, fmt.Errorf("rebalance: execute %s for group %x: %w", action.Kind, plan.Group().GroupID, err)

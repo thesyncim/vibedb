@@ -30,6 +30,8 @@ func runClusterPITRWithWriters(args []string, stdout, stderr io.Writer) int {
 		return runClusterPITRPrune(args[1:], stdout, stderr)
 	case "export":
 		return runClusterPITRExport(args[1:], stdout, stderr)
+	case "restore":
+		return runClusterPITRRestore(args[1:], stdout, stderr)
 	default:
 		clusterPITRUsage(stderr)
 		return 2
@@ -41,7 +43,8 @@ func clusterPITRUsage(w io.Writer) {
 	fmt.Fprintln(w, "  vibedb cluster pitr status --archive <path|s3://...> [--json] [--s3-endpoint <url>] [--s3-region <region>] [--s3-path-style]")
 	fmt.Fprintln(w, "  vibedb cluster pitr prune --archive <path|s3://...> --before <RFC3339|LSN> [--json] [--s3-endpoint <url>] [--s3-region <region>] [--s3-path-style]")
 	fmt.Fprintln(w, "  vibedb cluster pitr export --archive <path|s3://...> (--to-timestamp <RFC3339> | --to-lsn <n> | --latest) --out <dir> [--json] [--s3-endpoint <url>] [--s3-region <region>] [--s3-path-style]")
-	fmt.Fprintln(w, "export writes verified archived Raft log entries to a directory; it does not restore or rebuild a database.")
+	fmt.Fprintln(w, "  vibedb cluster pitr restore --archive-dir <path|s3://...> --output-dir <dir> [--group-id <group>] [--until-index <n>] [--until-time <RFC3339>] [--json] [--s3-endpoint <url>] [--s3-region <region>] [--s3-path-style]")
+	fmt.Fprintln(w, "export writes verified archived Raft log entries to a directory; restore validates continuity and replays committed entries up to the requested point in time.")
 }
 
 type pitrCLIStoreFlags struct {
@@ -306,6 +309,129 @@ func runClusterPITRExport(args []string, stdout, stderr io.Writer) int {
 		out.ExportedThroughLSN, formatUnixNanoRFC3339(out.ExportedThroughTimestampUnixNano), out.Records,
 		out.BackupID, out.BaseLSN, out.ManifestPath)
 	fmt.Fprintln(stdout, "note: this is an export of archived Raft log entries; it is not a database and cannot be restored into one")
+	return 0
+}
+
+type pitrRestoreCLIOutput struct {
+	Group                  string `json:"group"`
+	BackupID               string `json:"backup_id,omitempty"`
+	BaseLSN                uint64 `json:"base_lsn,omitempty"`
+	AppliedCount           uint64 `json:"applied_count"`
+	FirstIndex             uint64 `json:"first_index"`
+	FinalIndex             uint64 `json:"final_index"`
+	FinalLSN               uint64 `json:"final_lsn"`
+	FinalTimestampUnixNano int64  `json:"final_timestamp_unix_nano"`
+	RestoredKeys           uint64 `json:"restored_keys"`
+	StoppedBeforeGap       bool   `json:"stopped_before_gap,omitempty"`
+	OutputDir              string `json:"output_dir"`
+	ManifestPath           string `json:"manifest_path"`
+	RestoredDBPath         string `json:"restored_db_path"`
+	ReplayedSegmentPath    string `json:"replayed_segment_path,omitempty"`
+}
+
+func runClusterPITRRestore(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cluster pitr restore", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	storeFlags := registerPITRCLIStoreFlags(fs)
+	archiveDir := fs.String("archive-dir", "", "PITR archive location (alias for --archive)")
+	targetDir := fs.String("target-dir", "", "output directory for restored state (alias for --output-dir)")
+	outputDir := fs.String("output-dir", "", "output directory for restored state")
+	groupID := fs.String("group-id", "", "Raft group name/ID to replay (required when archive contains multiple groups)")
+	untilIndexStr := fs.String("until-index", "", "replay committed entries up to and including this Raft index (uint64)")
+	untilTimeStr := fs.String("until-time", "", "replay committed entries at or before this RFC3339 timestamp")
+	asJSON := fs.Bool("json", false, "emit machine-readable JSON output")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		clusterPITRUsage(stderr)
+		return 2
+	}
+
+	archiveURI := strings.TrimSpace(*storeFlags.archive)
+	if alt := strings.TrimSpace(*archiveDir); alt != "" {
+		if archiveURI != "" && archiveURI != alt {
+			fmt.Fprintln(stderr, "cluster pitr restore: --archive and --archive-dir disagree")
+			return 2
+		}
+		archiveURI = alt
+	}
+	outDir := strings.TrimSpace(*outputDir)
+	if alt := strings.TrimSpace(*targetDir); alt != "" {
+		if outDir != "" && outDir != alt {
+			fmt.Fprintln(stderr, "cluster pitr restore: --output-dir and --target-dir disagree")
+			return 2
+		}
+		outDir = alt
+	}
+	if archiveURI == "" || outDir == "" {
+		clusterPITRUsage(stderr)
+		return 2
+	}
+	*storeFlags.archive = archiveURI
+
+	var untilIndex uint64
+	if raw := strings.TrimSpace(*untilIndexStr); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || parsed == 0 {
+			fmt.Fprintf(stderr, "cluster pitr restore: invalid --until-index %q: expected positive uint64\n", raw)
+			return 2
+		}
+		untilIndex = parsed
+	}
+	var untilTime int64
+	if raw := strings.TrimSpace(*untilTimeStr); raw != "" {
+		ts, err := parseRFC3339Timestamp(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "cluster pitr restore: invalid --until-time %q: %v\n", raw, err)
+			return 2
+		}
+		untilTime = ts.UnixNano()
+	}
+
+	store, err := storeFlags.openStore()
+	if err != nil {
+		fmt.Fprintf(stderr, "cluster pitr restore: open archive: %v\n", err)
+		return 1
+	}
+
+	res, err := pitr.RestoreToPointInTime(context.Background(), store, pitr.RestoreOptions{
+		Group:             strings.TrimSpace(*groupID),
+		UntilIndex:        untilIndex,
+		UntilTimeUnixNano: untilTime,
+		OutputDir:         outDir,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "cluster pitr restore: %v\n", err)
+		return 1
+	}
+
+	out := pitrRestoreCLIOutput{
+		Group:                  res.Replay.Group,
+		BackupID:               res.Replay.BackupID,
+		BaseLSN:                res.Replay.BaseLSN,
+		AppliedCount:           res.Replay.AppliedCount,
+		FirstIndex:             res.Replay.FirstIndex,
+		FinalIndex:             res.Replay.FinalIndex,
+		FinalLSN:               res.Replay.FinalLSN,
+		FinalTimestampUnixNano: res.Replay.FinalTimestampUnixNano,
+		RestoredKeys:           res.RestoredKeys,
+		StoppedBeforeGap:       res.Replay.StoppedBeforeGap,
+		OutputDir:              res.OutputDir,
+		ManifestPath:           res.ManifestPath,
+		RestoredDBPath:         res.RestoredDBPath,
+		ReplayedSegmentPath:    res.ReplayedSegmentPath,
+	}
+	if *asJSON {
+		raw, err := vibejson.Marshal(&out)
+		if err != nil {
+			fmt.Fprintf(stderr, "cluster pitr restore: encode json: %v\n", err)
+			return 1
+		}
+		_, _ = stdout.Write(append(raw, '\n'))
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "group=%s applied_count=%d final_index=%d final_lsn=%d final_time=%s restored_keys=%d db=%s manifest=%s\n",
+		out.Group, out.AppliedCount, out.FinalIndex, out.FinalLSN,
+		formatUnixNanoRFC3339(out.FinalTimestampUnixNano), out.RestoredKeys, out.RestoredDBPath, out.ManifestPath)
 	return 0
 }
 

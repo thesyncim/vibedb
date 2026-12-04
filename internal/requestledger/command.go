@@ -539,7 +539,7 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		MaxSchemaPinReleaseRecordBytes,
 		PlanningExpiryRequestBytes, PlanningRestartRequestBytes, PlanningCleanupRequestBytes,
 		PlanningExpiryKeyBytes, PlanningExpiryRecordBytes,
-		MaxPlanningLeaseSpan, UnmaterializedPlanningLeaseExpiryIndex,
+		MaxPlanningLeaseSpan, MaxPlanningLeaseDurationNanos, UnmaterializedPlanningLeaseExpiryIndex,
 		ReadyStorageKeyBytes, ReadyRecordBytes, PrincipalQuotaKeyBytes, PrincipalQuotaRecordBytes,
 		IssuerHighwaterKeyBytes, IssuerHighwaterRecordBytes,
 		IssuerSequenceKeyBytes, IssuerSequenceRecordBytes, IssuerAdvanceRequestBytes,

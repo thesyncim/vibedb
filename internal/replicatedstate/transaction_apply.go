@@ -57,7 +57,12 @@ func (m *Machine) planTransactionCommand(
 	relationSnapshots relationPointSnapshots,
 	entryClock hlc.Timestamp,
 	scratch *commandPlanScratch,
+	batchExcluded ...map[[transactionControlStorageKeyBytes]byte]struct{},
 ) (transactionCommandPlan, error) {
+	var excluded map[[transactionControlStorageKeyBytes]byte]struct{}
+	if len(batchExcluded) != 0 {
+		excluded = batchExcluded[0]
+	}
 	plan := transactionCommandPlan{command: commandPlan{
 		command: command, dataChainDigest: state.DataChainDigest,
 	}, entryClock: entryClock}
@@ -83,7 +88,7 @@ func (m *Machine) planTransactionCommand(
 		control.Operation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator {
 		return m.planCoordinatorBeginPrepare(
 			plan, command, control, applied, state, commandDigest,
-			systemSnapshot, relationSnapshots,
+			systemSnapshot, relationSnapshots, excluded,
 		)
 	}
 	storageKey, err := TransactionControlStorageKey(control.Role, control.ID)
@@ -138,56 +143,86 @@ func (m *Machine) planTransactionCommand(
 		plan.command.conflict = true
 		return plan, nil
 	}
-	if state.TransactionControlCount >= MaxRetainedTransactions && !found && (creation || direct) {
-		plan.command.refusal = ErrAdmissionBound
-		return plan, nil
+	ceiling := m.maxRetainedTransactions()
+	neededSlots := uint64(0)
+	if !found && (creation || direct) {
+		neededSlots = 1
+	}
+	if neededSlots != 0 && state.TransactionControlCount >= ceiling {
+		preview := m.selectRetiredTransactionReclaimCandidates(
+			applied, state, neededSlots, storageKey, [transactionControlStorageKeyBytes]byte{}, excluded, maxRetiredTransactionReclaimPerApply,
+		)
+		if state.TransactionControlCount-uint64(len(preview)) >= ceiling {
+			plan.command.refusal = ErrAdmissionBound
+			return plan, nil
+		}
 	}
 
+	var planned transactionCommandPlan
 	switch control.Operation {
 	case distributedtxn.ReplicatedAppendManifestSegments:
-		return m.planManifestSegmentsStage(
+		planned, err = m.planManifestSegmentsStage(
 			plan, command, control, existing.TransactionControl, applied, commandDigest,
 			storageKey, systemSnapshot,
 		)
 	case distributedtxn.ReplicatedCommitCoordinator,
 		distributedtxn.ReplicatedAbortCoordinator,
 		distributedtxn.ReplicatedRetireCoordinator:
-		return m.planCoordinatorTransition(
+		planned, err = m.planCoordinatorTransition(
 			plan, control, existing.TransactionControl, applied, commandDigest,
 			storageKey, systemSnapshot,
 		)
 	case distributedtxn.ReplicatedPulseCoordinator:
-		return m.planCoordinatorRecoveryPulse(
+		planned, err = m.planCoordinatorRecoveryPulse(
 			plan, control, existing.TransactionControl, applied, commandDigest, storageKey,
 		)
 	case distributedtxn.ReplicatedStagePrepareTarget:
-		return m.planTargetStagePrepared(
+		planned, err = m.planTargetStagePrepared(
 			plan, command, control, applied, commandDigest, storageKey,
 			systemSnapshot, relationSnapshots,
 		)
 	case distributedtxn.ReplicatedApplySingleTarget:
-		return m.planSingleTargetApply(
+		planned, err = m.planSingleTargetApply(
 			plan, command, control, applied, commandDigest, storageKey,
 			systemSnapshot, relationSnapshots, existing.TransactionControl, found, scratch,
 		)
 	case distributedtxn.ReplicatedAbortReleaseTarget:
 		if control.ExpectedRevision == 0 {
-			return m.planTargetAbortFence(
+			planned, err = m.planTargetAbortFence(
 				plan, control, applied, commandDigest, storageKey,
 			)
+		} else {
+			planned, err = m.planTargetTransition(
+				plan, command, control, existing.TransactionControl, applied,
+				commandDigest, storageKey, systemSnapshot, relationSnapshots,
+			)
 		}
-		return m.planTargetTransition(
-			plan, command, control, existing.TransactionControl, applied,
-			commandDigest, storageKey, systemSnapshot, relationSnapshots,
-		)
 	case distributedtxn.ReplicatedApplyReleaseTarget:
-		return m.planTargetTransition(
+		planned, err = m.planTargetTransition(
 			plan, command, control, existing.TransactionControl, applied,
 			commandDigest, storageKey, systemSnapshot, relationSnapshots,
 		)
 	default:
 		return transactionCommandPlan{}, ErrTransactionStateCorrupt
 	}
+	if err != nil {
+		return transactionCommandPlan{}, err
+	}
+	if err := m.attachRetiredTransactionReclaim(
+		&planned, applied, state, neededSlots, storageKey, [transactionControlStorageKeyBytes]byte{}, systemSnapshot, excluded,
+	); err != nil {
+		return transactionCommandPlan{}, err
+	}
+	if neededSlots != 0 && planned.command.refusal == nil && !planned.command.conflict &&
+		!planned.command.exactDuplicate && planned.command.resultCode != ResultStaleFence {
+		if int64(state.TransactionControlCount)+planned.delta.controls > int64(ceiling) {
+			planned.command.refusal = ErrAdmissionBound
+			planned.rows = nil
+			planned.delta = transactionStateDelta{}
+			return planned, nil
+		}
+	}
+	return planned, nil
 }
 
 func (m *Machine) planCoordinatorRecoveryPulse(
@@ -284,6 +319,7 @@ func (m *Machine) planCoordinatorBeginPrepare(
 	commandDigest replication.Digest,
 	systemSnapshot pointSnapshot,
 	relationSnapshots relationPointSnapshots,
+	batchExcluded map[[transactionControlStorageKeyBytes]byte]struct{},
 ) (transactionCommandPlan, error) {
 	if replication.ID128(control.Target.CoordinatorGroup) != command.GroupID ||
 		replication.ID128(control.Target.CoordinatorShardIncarnation) != command.ShardIncarnation ||
@@ -330,9 +366,15 @@ func (m *Machine) planCoordinatorBeginPrepare(
 		}
 		return transactionConflict(plan), nil
 	}
-	if state.TransactionControlCount > MaxRetainedTransactions-2 {
-		plan.command.refusal = ErrAdmissionBound
-		return plan, nil
+	ceiling := m.maxRetainedTransactions()
+	if state.TransactionControlCount > ceiling-2 {
+		preview := m.selectRetiredTransactionReclaimCandidates(
+			applied, state, 2, coordinatorKey, targetKey, batchExcluded, maxRetiredTransactionReclaimPerApply,
+		)
+		if state.TransactionControlCount-uint64(len(preview)) > ceiling-2 {
+			plan.command.refusal = ErrAdmissionBound
+			return plan, nil
+		}
 	}
 	wantTarget := distributedtxn.TransactionTargetRef{
 		Distribution:         command.Distribution,
@@ -416,6 +458,17 @@ func (m *Machine) planCoordinatorBeginPrepare(
 		return transactionCommandPlan{}, ErrTransactionStateCorrupt
 	}
 	coordinatorPlan.command.resultCode = prepareResult
+	if err := m.attachRetiredTransactionReclaim(
+		&coordinatorPlan, applied, state, 2, coordinatorKey, targetKey, systemSnapshot, batchExcluded,
+	); err != nil {
+		return transactionCommandPlan{}, err
+	}
+	if int64(state.TransactionControlCount)+coordinatorPlan.delta.controls > int64(ceiling) {
+		coordinatorPlan.command.refusal = ErrAdmissionBound
+		coordinatorPlan.rows = nil
+		coordinatorPlan.delta = transactionStateDelta{}
+		return coordinatorPlan, nil
+	}
 	return coordinatorPlan, nil
 }
 
