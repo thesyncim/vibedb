@@ -61,8 +61,8 @@ manifest pages, not the 16 MiB command ceiling), and fixed-size future rows.
 Per-request admission therefore grows with the bytes a request writes, and
 the number of concurrent requests a budget admits is the ordinary budget
 divided by that admission. For the two-target write in the gateway tests one
-request admits 11,301 bytes (1,670 plan, 880 live payload, 8,751 head,
-open-request and fixed rows), and the local dev budget admits 5,195 of them;
+request admits 11,317 bytes (1,670 plan, 880 live payload, 8,767 head,
+open-request and fixed rows), and the local dev budget admits 5,188 of them;
 `TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic` (`gateway`) asserts
 both figures.
 Size the budget for the concurrency of your largest writes. Refusals surface as SQLSTATE `53000` and

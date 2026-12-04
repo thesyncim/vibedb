@@ -92,8 +92,10 @@ LIMIT 10;
 Expansions (`*`, `~`, `MATCHES`, `TO`) resolve against the searched
 generation's vocabulary. Fuzzy `word~N` anchors on `word` being present in the
 vocabulary (byte-wise Levenshtein; `word~P:N` sets shared prefix `P`, default
-1). Wildcards/`MATCHES` use Go RE2 across the full vocabulary with no expansion
-cap.
+1). Wildcards/`MATCHES` use Go RE2 across the vocabulary bounded by
+`MaxPatternExpansionTerms` (4,096 terms) to prevent unbounded expansion.
+`internal/tin` also provides UTF-8/accent-preserving `Highlight` /
+`ExtractSnippets` and weighted `MultiFieldIndex` BM25F search.
 
 ## Ranking and execution
 
