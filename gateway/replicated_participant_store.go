@@ -107,16 +107,76 @@ type replicatedStagedTxn struct {
 	scalarKind map[string]replicatedKeyKind
 }
 
+type observedKeySnapshot struct {
+	found bool
+	hash  [32]byte
+}
+
+func makeObservedKeySnapshot(found bool, val []byte) observedKeySnapshot {
+	if !found {
+		return observedKeySnapshot{found: false}
+	}
+	return observedKeySnapshot{found: true, hash: sha256.Sum256(val)}
+}
+
+func (o observedKeySnapshot) matches(found bool, val []byte) bool {
+	if o.found != found {
+		return false
+	}
+	if !found {
+		return true
+	}
+	return o.hash == sha256.Sum256(val)
+}
+
 type replicatedParticipantGroup struct {
 	mu            sync.RWMutex
 	keyIdx        map[string]uint32
 	keyStates     []replicatedMVCCKeyState
 	freeKeySlots  []uint32
 	stagedTxns    map[uint64]*replicatedStagedTxn
+	txnReads      map[uint64]map[string]observedKeySnapshot
 	resolvedTxns  map[uint64]bool
 	resolvedRing  [maxRetainedResolvedTxns]uint64
 	resolvedHead  int
 	resolvedCount int
+}
+
+func (g *replicatedParticipantGroup) recordTxnReadLocked(txnID uint64, key []byte, found bool, val []byte) {
+	if txnID == 0 {
+		return
+	}
+	if g.txnReads == nil {
+		g.txnReads = make(map[uint64]map[string]observedKeySnapshot)
+	}
+	reads := g.txnReads[txnID]
+	if reads == nil {
+		reads = make(map[string]observedKeySnapshot)
+		g.txnReads[txnID] = reads
+	}
+	kstr := string(key)
+	if _, exists := reads[kstr]; !exists {
+		reads[kstr] = makeObservedKeySnapshot(found, val)
+	}
+}
+
+func (g *replicatedParticipantGroup) txnReadLocked(txnID uint64, key []byte) (observedKeySnapshot, bool) {
+	if txnID == 0 || g.txnReads == nil {
+		return observedKeySnapshot{}, false
+	}
+	reads := g.txnReads[txnID]
+	if reads == nil {
+		return observedKeySnapshot{}, false
+	}
+	obs, ok := reads[string(key)]
+	return obs, ok
+}
+
+func (g *replicatedParticipantGroup) clearTxnReadsLocked(txnID uint64) {
+	if txnID == 0 || g.txnReads == nil {
+		return
+	}
+	delete(g.txnReads, txnID)
 }
 
 func (g *replicatedParticipantGroup) lookupKey(key []byte) *replicatedMVCCKeyState {
@@ -597,12 +657,14 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 				}, nil
 			}
 			if !res.Found {
+				g.recordTxnReadLocked(readerTxnID, key, false, nil)
 				return distributedtxn.ParticipantReadResult{
 					Decision:  hlc.ReadVisible,
 					Found:     false,
 					VersionTS: res.Entry.TS,
 				}, nil
 			}
+			g.recordTxnReadLocked(readerTxnID, key, true, res.Entry.Value)
 			return distributedtxn.ParticipantReadResult{
 				Decision:  hlc.ReadVisible,
 				Found:     true,
@@ -612,11 +674,13 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 		}
 	}
 	if !pt.Found {
+		g.recordTxnReadLocked(readerTxnID, key, false, nil)
 		return distributedtxn.ParticipantReadResult{
 			Decision: hlc.ReadVisible,
 			Found:    false,
 		}, nil
 	}
+	g.recordTxnReadLocked(readerTxnID, key, true, pt.Value)
 	return distributedtxn.ParticipantReadResult{
 		Decision: hlc.ReadVisible,
 		Found:    true,
@@ -795,6 +859,16 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		profile, spec, manifest, err := s.resolveTableProfile(snap, table)
 		if err != nil {
 			return nil, nil, 0, nil, err
+		}
+		if indexes := snap.Indexes(table); indexes.Len() > 0 {
+			for ordinal := range indexes.Len() {
+				if idxMeta, ok := indexes.At(ordinal); ok && idxMeta.Global() {
+					return nil, nil, 0, nil, fmt.Errorf(
+						"gateway: interactive transaction write to table %q with global index %q: %w",
+						table, idxMeta.Name, ErrGlobalIndexMaintenanceUnsupported,
+					)
+				}
+			}
 		}
 		bits := spec.EffectiveBucketBits()
 		if !haveBits {
@@ -1081,6 +1155,23 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 	}
 
 	preImages := s.capturePreImages(authCtx, groupID, g, intents)
+	// Detect external writes (e.g., from another gateway or autocommit) that
+	// modified a key between this transaction's read and its write stage.
+	g.mu.RLock()
+	for _, intent := range intents {
+		if obs, hasObs := g.txnReadLocked(txnID, intent.Key); hasObs {
+			if pre, hasPre := preImages[string(intent.Key)]; hasPre && !obs.matches(pre.found, pre.value) {
+				g.mu.RUnlock()
+				abortLocalStage()
+				return &distributedtxn.WriteConflictError{
+					GroupID:    groupID,
+					Key:        bytes.Clone(intent.Key),
+					ConflictTS: commitTS,
+				}
+			}
+		}
+	}
+	g.mu.RUnlock()
 
 	snap := s.catalog.Current()
 	if snap == nil {
@@ -1265,19 +1356,28 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 			continue
 		}
 		var hint replicatedKeyKind
+		var obs observedKeySnapshot
+		var hasObs bool
 		g.mu.RLock()
 		if ks := g.lookupKey(key); ks != nil {
 			hint = ks.scalarKind
 		}
+		obs, hasObs = g.txnReadLocked(txnID, key)
 		g.mu.RUnlock()
-		_, _, err := s.readPointFromShard(ctx, groupID, table, pk, hint)
+		pt, _, err := s.readPointFromShard(ctx, groupID, table, pk, hint)
 		if err != nil {
 			if errors.Is(err, ErrReplicatedReadIntentActive) {
 				return distributedtxn.ErrSerializationFailure
 			}
 			return err
 		}
+		if hasObs && !obs.matches(pt.Found, pt.Value) {
+			return distributedtxn.ErrSerializationFailure
+		}
 	}
+	g.mu.Lock()
+	g.clearTxnReadsLocked(txnID)
+	g.mu.Unlock()
 	return nil
 }
 
@@ -1413,6 +1513,7 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 			delete(g.stagedTxns, txnID)
 		}
 		s.recordResolvedLocked(g, txnID, commit)
+		g.clearTxnReadsLocked(txnID)
 		g.mu.Unlock()
 		return nil
 	}
@@ -1453,10 +1554,14 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 		if !committed {
 			releaseLocalIntents(g, txnID, intents)
 		}
+		g.mu.Lock()
+		g.clearTxnReadsLocked(txnID)
+		g.mu.Unlock()
 	}()
 
 	// Validate remote read keys that are not in the write set against live RF3
-	// active intents (e.g., staged by another gateway).
+	// active intents and externally committed modifications (e.g., from another
+	// gateway or an autocommit write).
 	if len(readKeys) > 0 {
 		writeSet := make(map[string]struct{}, len(intents))
 		for _, intent := range intents {
@@ -1472,21 +1577,42 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 				continue
 			}
 			var hint replicatedKeyKind
+			var obs observedKeySnapshot
+			var hasObs bool
 			g.mu.RLock()
 			if ks := g.lookupKey(rk); ks != nil {
 				hint = ks.scalarKind
 			}
+			obs, hasObs = g.txnReadLocked(txnID, rk)
 			g.mu.RUnlock()
-			if _, _, rErr := s.readPointFromShard(authCtx, groupID, table, pk, hint); rErr != nil {
+			pt, _, rErr := s.readPointFromShard(authCtx, groupID, table, pk, hint)
+			if rErr != nil {
 				if errors.Is(rErr, ErrReplicatedReadIntentActive) {
 					return distributedtxn.ErrSerializationFailure
 				}
 				return rErr
 			}
+			if hasObs && !obs.matches(pt.Found, pt.Value) {
+				return distributedtxn.ErrSerializationFailure
+			}
 		}
 	}
 
 	preImages := s.capturePreImages(authCtx, groupID, g, intents)
+	g.mu.RLock()
+	for _, intent := range intents {
+		if obs, hasObs := g.txnReadLocked(txnID, intent.Key); hasObs {
+			if pre, hasPre := preImages[string(intent.Key)]; hasPre && !obs.matches(pre.found, pre.value) {
+				g.mu.RUnlock()
+				return &distributedtxn.WriteConflictError{
+					GroupID:    groupID,
+					Key:        bytes.Clone(intent.Key),
+					ConflictTS: commitTS,
+				}
+			}
+		}
+	}
+	g.mu.RUnlock()
 
 	snap := s.catalog.Current()
 	if snap == nil {
@@ -1543,6 +1669,12 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 					Key:        bytes.Clone(intents[0].Key),
 					ConflictTS: commitTS,
 				}
+			}
+			if !errors.Is(propErr, ErrReplicatedUnauthorized) &&
+				!errors.Is(propErr, ErrUnauthorized) &&
+				!errors.Is(propErr, ErrReplicatedRoute) &&
+				!errors.Is(propErr, ErrStaleGeneration) {
+				return errors.Join(distributedtxn.ErrCommitOutcomeUnknown, propErr)
 			}
 			return propErr
 		}

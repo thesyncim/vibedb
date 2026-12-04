@@ -18,7 +18,7 @@ import (
 
 var (
 	ErrSchemaRollout         = errors.New("gateway: invalid replicated schema rollout")
-	ErrSchemaRolloutConflict = errors.New("gateway: replicated schema rollout conflict")
+	ErrSchemaRolloutConflict = sqlStateError{code: "40001", msg: "gateway: replicated schema rollout conflict"}
 )
 
 const maxSchemaRolloutIntentBytes = 4 << 10

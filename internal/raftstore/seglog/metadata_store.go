@@ -419,31 +419,41 @@ func (store *metadataStore) previewRecord(record catalogRecord, generation uint6
 	return store.slot.CatalogTail + catalogRecordBytes, digest, err
 }
 
-func (store *metadataStore) publish(next metadataSlot, record *catalogRecord) error {
+type preparedMetadataPublish struct {
+	next      metadataSlot
+	nextIndex uint8
+}
+
+// prepareAndSync validates next, writes any catalog record and the next
+// metadata slot to disk, and syncs store.file without mutating any
+// reader-visible in-memory fields on store. Callers must serialize
+// prepareAndSync + commitPublished under Engine.metadataMu (without holding
+// Engine.metaMu during disk I/O), then call commitPublished under Engine.metaMu.
+func (store *metadataStore) prepareAndSync(next metadataSlot, record *catalogRecord) (preparedMetadataPublish, error) {
 	if store == nil || store.file == nil || next.Generation != store.slot.Generation+1 {
-		return ErrCorrupt
+		return preparedMetadataPublish{}, ErrCorrupt
 	}
 	// Calculate checkpoint ownership before touching the catalog or metadata
 	// file. The local next value is intentionally mutated only in this call, so
 	// a queue-capacity or validation failure cannot partially publish an intent.
 	if err := store.carryCheckpointRetirements(&next); err != nil {
-		return err
+		return preparedMetadataPublish{}, err
 	}
 	if record != nil {
 		ringBytes := catalogRingRecords * catalogRecordBytes
 		if catalogRingRecords == 0 || catalogRingRecords > metadataCatalogRecords || ringBytes/catalogRecordBytes != catalogRingRecords {
-			return ErrBounds
+			return preparedMetadataPublish{}, ErrBounds
 		}
 		if store.slot.CatalogTail >= metadataCatalogStart+ringBytes {
 			overwrite := store.slot.CatalogTail - ringBytes
 			for i := range store.bankUsable {
 				if !store.bankUsable[i] {
-					return ErrBounds
+					return preparedMetadataPublish{}, ErrBounds
 				}
 				bank := store.bankSlots[i]
 				floor := store.bankRecoveryFloor[i]
 				if overwrite >= floor && overwrite < bank.CatalogTail {
-					return ErrBounds
+					return preparedMetadataPublish{}, ErrBounds
 				}
 			}
 		}
@@ -452,22 +462,22 @@ func (store *metadataStore) publish(next metadataSlot, record *catalogRecord) er
 		record.PreviousHash = store.slot.CatalogHash
 		digest, err := marshalCatalogRecord(store.recordBuf[:], *record, store.key)
 		if err != nil {
-			return err
+			return preparedMetadataPublish{}, err
 		}
 		offset, offsetErr := catalogPhysicalOffset(store.slot.CatalogTail)
 		if offsetErr != nil {
-			return offsetErr
+			return preparedMetadataPublish{}, offsetErr
 		}
 		if err = writeFullAt(store.file, store.recordBuf[:], offset); err != nil {
-			return err
+			return preparedMetadataPublish{}, err
 		}
 		next.CatalogTail = store.slot.CatalogTail + catalogRecordBytes
 		next.CatalogHash = digest
 	} else if next.CatalogTail != store.slot.CatalogTail || next.CatalogHash != store.slot.CatalogHash {
-		return ErrCorrupt
+		return preparedMetadataPublish{}, ErrCorrupt
 	}
 	if err := marshalMetadataSlot(store.slotBuffer[:], next, store.key); err != nil {
-		return err
+		return preparedMetadataPublish{}, err
 	}
 	nextIndex := store.slotIndex ^ 1
 	offset := int64(metadataSlot0Offset)
@@ -475,19 +485,33 @@ func (store *metadataStore) publish(next metadataSlot, record *catalogRecord) er
 		offset = metadataSlot1Offset
 	}
 	if err := writeFullAt(store.file, store.slotBuffer[:], offset); err != nil {
-		return err
+		return preparedMetadataPublish{}, err
 	}
 	if err := store.file.Sync(); err != nil {
+		return preparedMetadataPublish{}, err
+	}
+	return preparedMetadataPublish{next: next, nextIndex: nextIndex}, nil
+}
+
+// commitPublished installs a synced publication into in-memory metadata state.
+// Must be called under Engine.metaMu.Lock() while holding Engine.metadataMu.
+func (store *metadataStore) commitPublished(p preparedMetadataPublish) {
+	store.slot, store.slotIndex = p.next, p.nextIndex
+	store.bankSlots[p.nextIndex], store.bankUsable[p.nextIndex] = p.next, true
+	store.bankHealthy[p.nextIndex] = true
+	store.needsHealing = !store.bankHealthy[0] || !store.bankHealthy[1]
+	store.bankRecoveryFloor[p.nextIndex] = metadataCatalogStart
+	if p.next.CheckpointID != ([16]byte{}) {
+		store.bankRecoveryFloor[p.nextIndex] = p.next.CheckpointTail
+	}
+}
+
+func (store *metadataStore) publish(next metadataSlot, record *catalogRecord) error {
+	prepared, err := store.prepareAndSync(next, record)
+	if err != nil {
 		return err
 	}
-	store.slot, store.slotIndex = next, nextIndex
-	store.bankSlots[nextIndex], store.bankUsable[nextIndex] = next, true
-	store.bankHealthy[nextIndex] = true
-	store.needsHealing = !store.bankHealthy[0] || !store.bankHealthy[1]
-	store.bankRecoveryFloor[nextIndex] = metadataCatalogStart
-	if next.CheckpointID != ([16]byte{}) {
-		store.bankRecoveryFloor[nextIndex] = next.CheckpointTail
-	}
+	store.commitPublished(prepared)
 	return nil
 }
 

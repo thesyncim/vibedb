@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"strconv"
@@ -350,7 +351,8 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	// classification in the same error tree. Checking it before an existing
 	// nested *pgError is essential: errors.Join(queryCanceled(), unknownOutcome)
 	// must never invite the client to assume that no publication occurred.
-	if errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+	if errors.Is(err, durable.ErrCommitOutcomeUnknown) ||
+		errors.Is(err, distributedtxn.ErrCommitOutcomeUnknown) {
 		return newError(sqlstateStatementCompletionUnknown, err.Error()).
 			withCause(err)
 	}
@@ -409,6 +411,10 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	case errors.Is(err, resourceguard.ErrDiskWatermarkExceeded):
 		return newError(sqlstateDiskFull, err.Error())
 	case errors.Is(err, query.ErrCanceled):
+		return queryCanceled()
+	case errors.Is(err, context.DeadlineExceeded):
+		return statementTimeoutCanceled()
+	case errors.Is(err, context.Canceled):
 		return queryCanceled()
 	case errors.Is(err, query.ErrCardinalityViolation),
 		errors.Is(err, sqldriver.ErrMergeCardinality):

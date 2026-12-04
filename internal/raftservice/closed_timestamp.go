@@ -103,6 +103,26 @@ func (owner *Owner) noteStaleReadDemand(group raftmember.GroupKey, status raftme
 	owner.storeClosedTimestampMember(group, had, member)
 }
 
+// closedTimestampAheadOfWall reports whether a replicated closed timestamp
+// exceeds this replica's wall clock by more than the tolerated clock-skew
+// bound (hlc.DefaultMaxOffset unless overridden in tests).
+func (owner *Owner) closedTimestampAheadOfWall(closed hlc.Timestamp) bool {
+	if closed.WallTime <= 0 {
+		return false
+	}
+	maxOffset := owner.closedTimestampMaxOffsetOverride
+	if maxOffset <= 0 {
+		maxOffset = hlc.DefaultMaxOffset
+	}
+	var now int64
+	if owner.wallNowFn != nil {
+		now = owner.wallNowFn()
+	} else {
+		now = time.Now().UnixNano()
+	}
+	return closed.WallTime > now+int64(maxOffset)
+}
+
 // observeClosedTimestampTurn retires the group's tick once it applied or its
 // term ended. It runs only while some member has a tick in flight.
 func (owner *Owner) observeClosedTimestampTurn(group raftmember.GroupKey) {

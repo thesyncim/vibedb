@@ -41,7 +41,7 @@ var (
 	ErrReplicatedReadBehind       = errors.New("gateway: replica is below the requested applied index")
 	ErrReplicatedReadBufferBound  = errors.New("gateway: point-read response bound is below the relation limit")
 	ErrReplicatedReadIntentActive = errors.New("gateway: replicated read intersects an active transaction intent")
-	ErrReplicatedUnauthorized     = errors.New("gateway: replicated authorization denied")
+	ErrReplicatedUnauthorized     = sqlStateError{code: "42501", msg: "gateway: replicated authorization denied"}
 	errReplicatedLeaderUnobserved = errors.New("gateway: no authenticated replica reported itself as leader")
 	errReplicatedNotAdmitted      = errors.New("gateway: replicated command was not admitted by this invocation")
 )

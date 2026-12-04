@@ -152,12 +152,15 @@ type primaryUnifiedOverlay struct {
 	// base. Records remain readable until a reader-free publication can recycle
 	// the arena; generations above folded are the next checkpoint's dirty set.
 	folded atomic.Uint64
-	// foldedBelow is the fold boundary that preceded folded. Records at or
-	// below it were folded by an earlier fold, so later publications may have
-	// superseded them in the leaves; a reader at exactly the folded generation
-	// needs only the records the latest fold consumed, those in
-	// (foldedBelow, folded].
-	foldedBelow atomic.Uint64
+	// foldCount, foldInline, and foldOverflow record the strictly increasing
+	// sequence of non-recycled fold boundaries since the last recycle. Only
+	// folds that consumed at least one newer overlay record append a boundary,
+	// so at most primaryUnifiedOverlayRecords boundaries accumulate between
+	// recycles. A reader at generation G <= folded skips records at or below
+	// the largest recorded boundary strictly less than G.
+	foldCount    atomic.Uint32
+	foldInline   [64]atomic.Uint64
+	foldOverflow atomic.Pointer[[]uint64]
 
 	// Writer-owned prepareBatch scratch. One unpublished batch is live at a
 	// time; abortBatch/publishBatch drop the prepared view, and the backing
@@ -579,17 +582,14 @@ func (o *primaryUnifiedOverlay) lookup(
 	// A fold that keeps the visible generation leaves the pre-fold and the
 	// post-fold route indistinguishable to a reader at that generation, so such
 	// a reader keeps the records that fold consumed: applied over either route
-	// they give the same rows. It must not see records an earlier fold
+	// they give the same rows. It must not see records any earlier fold
 	// consumed, which later publications may have replaced or deleted in the
 	// leaves. Later generations resolve against the new base and ignore every
 	// folded record; this also lets a writer fall back structurally when an
 	// in-flight old reader temporarily prevents arena recycling.
 	stale := o.folded.Load()
 	if generation <= stale {
-		stale = o.foldedBelow.Load()
-		if generation <= stale {
-			stale = 0
-		}
+		stale = o.staleBoundaryBefore(generation)
 	}
 	head := o.heads[hash&(primaryUnifiedOverlayTable-1)].Load()
 	for head != 0 {
@@ -1927,15 +1927,92 @@ func (o *primaryUnifiedOverlay) checkpointEntries(
 	return dst, expected == targetGeneration+1, nil
 }
 
+func (o *primaryUnifiedOverlay) staleBoundaryBefore(generation uint64) uint64 {
+	n := int(o.foldCount.Load())
+	if n == 0 {
+		return 0
+	}
+	if n <= len(o.foldInline) {
+		lo, hi := 0, n
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			if o.foldInline[mid].Load() < generation {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo == 0 {
+			return 0
+		}
+		return o.foldInline[lo-1].Load()
+	}
+	ovPtr := o.foldOverflow.Load()
+	if ovPtr == nil {
+		return 0
+	}
+	ov := *ovPtr
+	if len(ov) < n {
+		n = len(ov)
+	}
+	lo, hi := 0, n
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if ov[mid] < generation {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return 0
+	}
+	return ov[lo-1]
+}
+
+func (o *primaryUnifiedOverlay) recordFoldBoundary(generation uint64) {
+	count := o.count.Load()
+	if count == 0 {
+		return
+	}
+	lastRecordGen := o.records[count-1].generation
+	n := int(o.foldCount.Load())
+	var lastBoundary uint64
+	if n > 0 {
+		if n <= len(o.foldInline) {
+			lastBoundary = o.foldInline[n-1].Load()
+		} else if ov := o.foldOverflow.Load(); ov != nil && len(*ov) >= n {
+			lastBoundary = (*ov)[n-1]
+		}
+	}
+	if lastRecordGen <= lastBoundary || generation <= lastBoundary {
+		return
+	}
+	if n < len(o.foldInline) {
+		o.foldInline[n].Store(generation)
+	} else {
+		next := make([]uint64, n+1)
+		if n == len(o.foldInline) {
+			for i := range len(o.foldInline) {
+				next[i] = o.foldInline[i].Load()
+			}
+		} else if ov := o.foldOverflow.Load(); ov != nil {
+			copy(next, (*ov)[:n])
+		}
+		next[n] = generation
+		o.foldOverflow.Store(&next)
+	}
+	o.foldCount.Store(uint32(n + 1))
+}
+
 func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	if o == nil {
 		return
 	}
-	if previous := o.folded.Load(); generation > previous {
-		// Publish the lower boundary first: a reader that pairs the old folded
-		// with the new foldedBelow still skips exactly the records older folds
-		// consumed.
-		o.foldedBelow.Store(previous)
+	if !recycle {
+		// Publish the fold boundary before advancing folded: any reader that
+		// observes the new folded value also observes the full boundary prefix.
+		o.recordFoldBoundary(generation)
 	}
 	o.folded.Store(generation)
 	// The directory describes only records newer than folded. Clear it even
@@ -1987,7 +2064,8 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	o.count.Store(0)
 	o.used.Store(0)
 	o.folded.Store(0)
-	o.foldedBelow.Store(0)
+	o.foldCount.Store(0)
+	o.foldOverflow.Store(nil)
 }
 
 func (c *Collection) recyclePrimaryUnifiedOverlayIfSafe() {

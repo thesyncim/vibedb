@@ -151,8 +151,13 @@ func (e *Executor) releaseReadFences(
 	profile Profile,
 	id distributedtxn.ID,
 ) error {
+	// Always release acquired shard read fences even when the caller's query
+	// context was canceled or timed out; otherwise fences linger on shards
+	// until server-side lease expiry.
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
 	return errors.Join(e.readFencePhase(
-		ctx, calls, profile, id, shardservice.TransactionReleaseReadFence,
+		releaseCtx, calls, profile, id, shardservice.TransactionReleaseReadFence,
 	)...)
 }
 

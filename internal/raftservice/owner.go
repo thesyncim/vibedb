@@ -1032,6 +1032,12 @@ type Owner struct {
 	// owned by the serialized lane and lets a completed Host turn skip all
 	// closed-timestamp bookkeeping when it is zero.
 	closedTimestampWork int
+	// wallNowFn and closedTimestampMaxOffsetOverride allow tests to inject a
+	// deterministic wall clock and skew bound for the closed-timestamp guard.
+	// In production both are zero, defaulting to time.Now().UnixNano() and
+	// hlc.DefaultMaxOffset.
+	wallNowFn                        func() int64
+	closedTimestampMaxOffsetOverride time.Duration
 }
 
 type ownerLifecycleState uint8
@@ -2872,7 +2878,11 @@ func (owner *Owner) handle(request ownerRequest) error {
 			if request.read.checkClosedTimestamp {
 				// The replicated closure and Applied come from one published
 				// cut: every write at or below the closure is applied there.
+				// Also refuse a closure pushed more than MaxOffset ahead of
+				// this replica's own wall clock (e.g., by a fast-skewed leader)
+				// so ReadStale cannot trust a future-dated closure.
 				if status.ClosedTimestamp.IsEmpty() ||
+					owner.closedTimestampAheadOfWall(status.ClosedTimestamp) ||
 					!request.read.readCut.IsEmpty() && !request.read.readCut.LessEq(status.ClosedTimestamp) {
 					reply.err = ErrReadCutNotClosed
 					break

@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -191,10 +192,12 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 		targetRef := extractTargetAliasOrTable(strings.TrimSpace(p.text[len("UPDATE"):findTopLevelKeyword(strings.ToUpper(p.text), "SET")]), p.table)
 		selectSQL := `SELECT ` + targetRef + `."$doc" FROM ` + whereTail
 		filterParams := params[setParamCount:]
-		var filterParamTypes []shardservice.Param
-		_ = filterParamTypes
+		var filterParamTypes []driver.ParamType
+		if setParamCount < len(p.paramTypes) {
+			filterParamTypes = p.paramTypes[setParamCount:]
+		}
 		matched, err := s.backend.Executor.queryForMutation(ctx, Query{
-			SQL: selectSQL, Params: filterParams, Class: ClassBatch,
+			SQL: selectSQL, Params: filterParams, ParamTypes: filterParamTypes, Class: ClassBatch,
 		})
 		if err != nil {
 			return nil, err
@@ -202,12 +205,47 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 		if len(matched.Rows) == 0 {
 			return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 0}, nil
 		}
-		total := &Result{Kind: shardservice.ResponseCompletion}
 		updateSQL := setPrefix + " WHERE " + pkPath + " = ?"
 		if p.returning != nil {
 			updateSQL += ` RETURNING "$doc"`
 		}
 		setParams := params[:setParamCount]
+		var setParamTypes []driver.ParamType
+		if len(p.paramTypes) > 0 {
+			limit := min(setParamCount, len(p.paramTypes))
+			setParamTypes = p.paramTypes[:limit]
+		}
+		// When updating multiple matched rows without RETURNING, execute as one
+		// atomic batch via WriteBatch so a mid-update failure never leaves a
+		// partial commit.
+		if p.returning == nil && s.backend.WriteBatch != nil && len(matched.Rows) > 1 {
+			batch := make([]Query, 0, len(matched.Rows))
+			for _, row := range matched.Rows {
+				if len(row) != 1 || row[0].Null {
+					return nil, ErrMalformedRequest
+				}
+				pkParam, err := extractPrimaryKeyParam(row[0].Bytes, tableProfile.PrimaryKey)
+				if err != nil {
+					return nil, err
+				}
+				callParams := make([]shardservice.Param, 0, len(setParams)+1)
+				callParams = append(callParams, setParams...)
+				callParams = append(callParams, pkParam)
+				var callTypes []driver.ParamType
+				if len(setParamTypes) > 0 {
+					callTypes = make([]driver.ParamType, len(setParamTypes)+1)
+					copy(callTypes, setParamTypes)
+				}
+				batch = append(batch, Query{
+					SQL:        updateSQL,
+					Params:     callParams,
+					ParamTypes: callTypes,
+					Class:      ClassBatch,
+				})
+			}
+			return s.backend.WriteBatch(ctx, s.authority, batch)
+		}
+		total := &Result{Kind: shardservice.ResponseCompletion}
 		for _, row := range matched.Rows {
 			if len(row) != 1 || row[0].Null {
 				return nil, ErrMalformedRequest
@@ -219,8 +257,13 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 			callParams := make([]shardservice.Param, 0, len(setParams)+1)
 			callParams = append(callParams, setParams...)
 			callParams = append(callParams, pkParam)
+			var callTypes []driver.ParamType
+			if len(setParamTypes) > 0 {
+				callTypes = make([]driver.ParamType, len(setParamTypes)+1)
+				copy(callTypes, setParamTypes)
+			}
 			res, err := s.backend.Write(ctx, s.authority, Query{
-				SQL: updateSQL, Params: callParams, Class: ClassBatch,
+				SQL: updateSQL, Params: callParams, ParamTypes: callTypes, Class: ClassBatch,
 			})
 			if err != nil {
 				return nil, err

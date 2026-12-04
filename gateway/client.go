@@ -35,7 +35,7 @@ var (
 	ErrMalformedRequest = errors.New("gateway: shard rejected the request as malformed")
 	// ErrReadPolicyUnsupported reports a consistency policy the shard cannot
 	// currently prove.
-	ErrReadPolicyUnsupported = errors.New("gateway: shard does not support the requested read policy")
+	ErrReadPolicyUnsupported = sqlStateError{code: "0A000", msg: "gateway: shard does not support the requested read policy"}
 	// ErrReadCutNotClosed reports a closed-timestamp follower read whose
 	// requested HLC ReadCut exceeds the target replica's closed timestamp.
 	ErrReadCutNotClosed = errors.New("gateway: read cut exceeds replica closed timestamp")
@@ -70,7 +70,7 @@ var (
 	ErrExchangeConflict = exchange.ErrSpecConflict
 	ErrExchangeSequence = exchange.ErrSequence
 	ErrExchangeClosed   = exchange.ErrClosed
-	ErrUnauthorized     = errors.New("gateway: shard authorization denied")
+	ErrUnauthorized     = sqlStateError{code: "42501", msg: "gateway: shard authorization denied"}
 )
 
 // ShardError is a typed failure a shard reported in an error frame. Kind is the
