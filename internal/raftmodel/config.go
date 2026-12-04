@@ -16,12 +16,16 @@ const (
 	MaxInflightMsgs           = 64
 	MaxInflightBytes          = 8 << 20
 
+	// GroupBaseBytes is the baseline Raft group state reservation charged when
+	// a group opens on a node with a finite memory plan (recovery-safe via
+	// ReserveAtLeast). Dynamic inflight proposal batches are additionally
+	// reserved from ShareRaft via TryReserve while buffered in Raft.
+	GroupBaseBytes = 512 << 10
+
 	// GroupWorstCaseBytes is the memory one RF3 group's Raft buffers can hold
 	// at once under these limits, as its leader: the uncommitted log tail,
 	// one committed Ready batch, and a full inflight window to each of two
-	// followers. The node memory plan reports hosted groups times this
-	// constant against its raft share; it is not reserved, because refusing a
-	// replica for a worst case the group rarely reaches would break placement.
+	// followers.
 	GroupWorstCaseBytes = MaxUncommittedEntriesSize + MaxCommittedSizePerReady + 2*MaxInflightBytes
 )
 

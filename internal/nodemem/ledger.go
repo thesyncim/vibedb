@@ -11,6 +11,23 @@ import (
 // ErrQueryMemory is the sentinel of every query-share refusal.
 var ErrQueryMemory = errors.New("vibedb: node query memory share exhausted")
 
+// ErrConnectionMemory reports a PostgreSQL connection or session buffer
+// allocation refused because the node connection memory share is full.
+var ErrConnectionMemory error = &shareExhaustedError{
+	msg: "vibedb: node connection memory share exhausted",
+}
+
+// ErrRaftMemory reports a Raft proposal admission refused because the node
+// Raft memory share is full.
+var ErrRaftMemory error = &shareExhaustedError{
+	msg: "vibedb: node raft memory share exhausted",
+}
+
+type shareExhaustedError struct{ msg string }
+
+func (e *shareExhaustedError) Error() string    { return e.msg }
+func (e *shareExhaustedError) SQLState() string { return SQLStateOutOfMemory }
+
 // ErrQueryShed reports a statement the node cancelled to shed memory after
 // the process memory sample crossed the watermark. It does not wrap any query
 // cancellation sentinel: it is a resource failure, not a client cancel, and
@@ -61,6 +78,32 @@ type Share struct {
 	// ReserveAtLeast); a new line is written only when it doubles.
 	overShareLogged atomic.Int64
 	logf            func(format string, args ...any)
+	reclaimer       atomic.Pointer[func(int64) int64]
+}
+
+// SetReclaimer registers a best-effort clean-memory reclaimer invoked when the
+// share or node memory is under pressure.
+func (s *Share) SetReclaimer(fn func(targetBytes int64) int64) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.reclaimer.Store(nil)
+		return
+	}
+	s.reclaimer.Store(&fn)
+}
+
+// Reclaim invokes the registered clean-memory reclaimer, returning the bytes
+// reclaimed (0 when no reclaimer is registered).
+func (s *Share) Reclaim(targetBytes int64) int64 {
+	if s == nil || targetBytes <= 0 {
+		return 0
+	}
+	if fn := s.reclaimer.Load(); fn != nil && *fn != nil {
+		return (*fn)(targetBytes)
+	}
+	return 0
 }
 
 func (s *Share) init(limit uint64) {
@@ -318,6 +361,9 @@ func (l *Ledger) Observe(sample uint64) int {
 	}
 	if !l.shedding.Load() {
 		return 0
+	}
+	if sample > l.plan.ClearBytes() {
+		l.PageCache.Reclaim(int64(sample - l.plan.ClearBytes()))
 	}
 	return l.shed()
 }

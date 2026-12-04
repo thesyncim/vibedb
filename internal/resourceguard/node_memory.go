@@ -3,9 +3,34 @@ package resourceguard
 import (
 	"fmt"
 	"os"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
 )
+
+var installedGuard atomic.Pointer[Guard]
+
+// InstallGuard sets the process-wide resource guard checked by mid-operation
+// free-disk watermarks (COPY FROM chunks, online compaction). Pass nil to clear.
+func InstallGuard(g *Guard) { installedGuard.Store(g) }
+
+// InstalledGuard returns the active process-wide resource guard, or nil.
+func InstalledGuard() *Guard { return installedGuard.Load() }
+
+// CheckDiskWatermark refreshes the installed resource guard (when due) and
+// returns ErrDiskWatermarkExceeded if free disk space is below the configured
+// watermark. Returns nil when no process guard or disk watermark is installed.
+func CheckDiskWatermark() error {
+	g := installedGuard.Load()
+	if g == nil || g.minFreeDiskBytes == 0 {
+		return nil
+	}
+	g.MaybeRefresh()
+	if g.diskTripped.Load() {
+		return ErrDiskWatermarkExceeded
+	}
+	return nil
+}
 
 // StartNode is the serving-node counterpart of New. It builds the node
 // memory ledger from plan.Node, binds it to the guard (every memory sample
@@ -30,6 +55,7 @@ func StartNode(plan MemoryPlan, opts Options) *Guard {
 		})
 		nodemem.Install(ledger)
 	}
+	InstallGuard(guard)
 	return guard
 }
 

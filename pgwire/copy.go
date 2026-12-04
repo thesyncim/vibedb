@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -756,6 +757,9 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 			return parseErr
 		}
 		if chunkLimit > 0 && chunkRows >= chunkLimit {
+			if diskErr := resourceguard.CheckDiskWatermark(); diskErr != nil {
+				return asPGError(diskErr)
+			}
 			if commitErr := s.sql.Commit(ctx); commitErr != nil {
 				startedTx = false
 				return asPGError(commitErr)
@@ -766,6 +770,10 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 			}
 			startedTx = true
 			chunkRows = 0
+		} else if rowCount > 0 && rowCount%64 == 0 {
+			if diskErr := resourceguard.CheckDiskWatermark(); diskErr != nil {
+				return asPGError(diskErr)
+			}
 		}
 		if chunkLimit == 0 && rowLimit > 0 && rowCount >= int64(rowLimit) {
 			return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(

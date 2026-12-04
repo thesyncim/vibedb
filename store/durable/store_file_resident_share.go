@@ -2,9 +2,81 @@ package durable
 
 import (
 	"errors"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
 )
+
+var (
+	residentHoldersMu sync.Mutex
+	residentHolders   = make(map[*nodemem.Share]map[*Collection]struct{})
+)
+
+// registerResidentHolder tracks c under its page-cache share and binds the
+// share's clean-page reclaimer so memory-watermark trips and tight peer opens
+// can reclaim clean resident RSS across all open collections.
+func (c *Collection) registerResidentHolder() {
+	if c == nil || c.residentShare == nil {
+		return
+	}
+	share := c.residentShare
+	residentHoldersMu.Lock()
+	set := residentHolders[share]
+	if set == nil {
+		set = make(map[*Collection]struct{})
+		residentHolders[share] = set
+		share.SetReclaimer(func(target int64) int64 {
+			return ReclaimCleanPageCaches(share, target)
+		})
+	}
+	set[c] = struct{}{}
+	residentHoldersMu.Unlock()
+}
+
+func (c *Collection) unregisterResidentHolder() {
+	if c == nil || c.residentShare == nil {
+		return
+	}
+	share := c.residentShare
+	residentHoldersMu.Lock()
+	if set := residentHolders[share]; set != nil {
+		delete(set, c)
+		if len(set) == 0 {
+			delete(residentHolders, share)
+		}
+	}
+	residentHoldersMu.Unlock()
+}
+
+// ReclaimCleanPageCaches evicts clean, unpinned pages from open collections
+// registered on share until targetBytes have been released back to the OS.
+func ReclaimCleanPageCaches(share *nodemem.Share, targetBytes int64) int64 {
+	if share == nil || targetBytes <= 0 {
+		return 0
+	}
+	residentHoldersMu.Lock()
+	set := residentHolders[share]
+	if len(set) == 0 {
+		residentHoldersMu.Unlock()
+		return 0
+	}
+	peers := make([]*Collection, 0, len(set))
+	for c := range set {
+		peers = append(peers, c)
+	}
+	residentHoldersMu.Unlock()
+
+	var total int64
+	for _, c := range peers {
+		if total >= targetBytes {
+			break
+		}
+		if c.cache != nil {
+			total += c.cache.ReclaimClean(targetBytes - total)
+		}
+	}
+	return total
+}
 
 // residentShareFor selects the node page-cache share a collection's resident
 // budget is granted from: the explicit Options.ResidentShare, else the
@@ -45,6 +117,9 @@ func reserveResidentAndNormalize(
 	}
 	want := normalized.ResidentBytes
 	minimum := residentCacheMinimum(options, normalized, normalize)
+	if remaining := share.Limit() - share.Used(); remaining < want {
+		ReclaimCleanPageCaches(share, want-max(remaining, 0))
+	}
 	grant, err := share.ReserveAtLeast(want, minimum)
 	if err != nil {
 		return normalizedFileStoreOptions{}, nil, 0, err
@@ -160,6 +235,7 @@ func sameTransactionGeometry(a, b normalizedFileStoreOptions) bool {
 // once, after the page cache has released its arena.
 func (c *Collection) releaseResidentShare() {
 	if c.residentShare != nil {
+		c.unregisterResidentHolder()
 		c.residentShare.Release(c.residentGrant)
 		c.residentShare, c.residentGrant = nil, 0
 	}

@@ -536,9 +536,11 @@ func (result DriveResult) Progressed() bool { return result.Kind != DriveIdle }
 // Runtime is a non-serving kernel. Proposal success means only local core
 // admission. It does not certify leadership, commit, apply, or a client result.
 type Runtime struct {
-	// memory is the node ledger this group's raftmodel.GroupWorstCaseBytes is
-	// reported to, from construction until Close completes.
-	memory          *nodemem.Ledger
+	// memory is the node ledger this group's baseline and inflight proposal
+	// buffers are reserved against, from construction until Close completes.
+	memory                 *nodemem.Ledger
+	memoryBaseGrant        int64
+	proposalMemoryReserved int64
 	wal             *raftstore.Store
 	stable          runtimeStableStore
 	database        *sqldriver.Database
@@ -721,12 +723,35 @@ func AdoptNodeRuntime(
 	return runtime, nil
 }
 
-// reportRaftMemory reports this group's raftmodel.GroupWorstCaseBytes to the
-// installed node ledger until Close completes.
+// reportRaftMemory reserves this group's baseline raftmodel.GroupBaseBytes
+// from the installed node ledger until Close completes. ReserveAtLeast ensures
+// opening committed groups on restart never fails, while recording oversubscription
+// and enforcing dynamic inflight proposal reservations against ShareRaft.
 func (runtime *Runtime) reportRaftMemory() {
 	if ledger := nodemem.Installed(); ledger != nil {
-		ledger.Raft.Add(raftmodel.GroupWorstCaseBytes)
-		runtime.memory = ledger
+		grant, err := ledger.Raft.ReserveAtLeast(raftmodel.GroupBaseBytes, raftmodel.GroupBaseBytes)
+		if err == nil {
+			runtime.memory = ledger
+			runtime.memoryBaseGrant = grant
+		}
+	}
+}
+
+func (runtime *Runtime) reserveProposalMemory(n int64) error {
+	if runtime.memory == nil || n <= 0 {
+		return nil
+	}
+	if !runtime.memory.Raft.TryReserve(n) {
+		return nodemem.ErrRaftMemory
+	}
+	runtime.proposalMemoryReserved += n
+	return nil
+}
+
+func (runtime *Runtime) releaseProposalMemory() {
+	if runtime.memory != nil && runtime.proposalMemoryReserved > 0 {
+		runtime.memory.Raft.Release(runtime.proposalMemoryReserved)
+		runtime.proposalMemoryReserved = 0
 	}
 }
 
@@ -1063,6 +1088,7 @@ func (runtime *Runtime) fail(cause error) error {
 	}
 	runtime.proposalBatchEntries = 0
 	runtime.proposalBatchBytes = 0
+	runtime.releaseProposalMemory()
 	if runtime.failure == nil {
 		runtime.failure = errors.Join(ErrRuntimeFailed, cause)
 	}
@@ -1161,8 +1187,15 @@ func (runtime *Runtime) Propose(data []byte) error {
 			return err
 		}
 	}
+	if err := runtime.reserveProposalMemory(dataBytes); err != nil {
+		return err
+	}
 	runtime.node.AbsorbStampFloor(replication.CommandCommitTimestampFloor(data))
 	if err := runtime.node.Propose(data); err != nil {
+		if runtime.memory != nil && dataBytes > 0 {
+			runtime.memory.Raft.Release(dataBytes)
+			runtime.proposalMemoryReserved -= dataBytes
+		}
 		return err
 	}
 	runtime.proposalBatchEntries++
@@ -1242,7 +1275,14 @@ func (runtime *Runtime) ProposeBatch(commands [][]byte) error {
 		}
 		return err
 	}
+	if err := runtime.reserveProposalMemory(total); err != nil {
+		return err
+	}
 	if err := runtime.node.ProposeBatch(commands); err != nil {
+		if runtime.memory != nil && total > 0 {
+			runtime.memory.Raft.Release(total)
+			runtime.proposalMemoryReserved -= total
+		}
 		return err
 	}
 	runtime.proposalBatchEntries = len(commands)
@@ -1864,6 +1904,7 @@ func (runtime *Runtime) DriveReady(
 		}
 		runtime.proposalBatchEntries = 0
 		runtime.proposalBatchBytes = 0
+		runtime.releaseProposalMemory()
 		progress, ok := runtime.node.CurrentReady()
 		if !ok {
 			return DriveResult{}, runtime.fail(errors.New("captured Ready has no progress record"))
@@ -2241,7 +2282,9 @@ func (runtime *Runtime) Close() error {
 	runtime.nodePersistence = nil
 	runtime.state = runtimeClosed
 	if runtime.memory != nil {
-		runtime.memory.Raft.Add(-raftmodel.GroupWorstCaseBytes)
+		runtime.releaseProposalMemory()
+		runtime.memory.Raft.Release(runtime.memoryBaseGrant)
+		runtime.memoryBaseGrant = 0
 		runtime.memory = nil
 	}
 	return checkpointErr

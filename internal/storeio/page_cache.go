@@ -2295,6 +2295,41 @@ func (c *PageCache) Stats() PageCacheStats {
 	return stats
 }
 
+// ReclaimClean evicts up to targetBytes of clean, unpinned cached extents and
+// advises the kernel to release their physical backing pages (MADV_DONTNEED),
+// returning the number of bytes reclaimed. Dirty, pinned, or loading frames
+// are never touched, so ongoing transactions and readers are unaffected.
+func (c *PageCache) ReclaimClean(targetBytes int64) int64 {
+	if c == nil || targetBytes <= 0 {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return 0
+	}
+	pageSize := c.options.PageSize
+	var reclaimed int64
+	for i := 0; i < len(c.frames) && reclaimed < targetBytes; {
+		frame := &c.frames[i]
+		span := max(int(frame.reservationSpan), 1)
+		if frame.state.Load() == pageCacheReady && frame.dirty == 0 && frame.pins.Load() == 0 {
+			extentBytes := span * pageSize
+			if c.resetExtentLocked(i) {
+				start := i * pageSize
+				end := start + extentBytes
+				if end <= len(c.arena) {
+					reclaimArena(c.arena[start:end])
+				}
+				c.evictions++
+				reclaimed += int64(extentBytes)
+			}
+		}
+		i += span
+	}
+	return reclaimed
+}
+
 // DirtyCapacityAvailable reports the bytes of the fixed frame arena not
 // currently held by pages awaiting their durability fence. It is the one
 // question the writer asks before every mutation, and it is answered from a

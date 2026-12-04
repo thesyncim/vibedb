@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -413,6 +414,9 @@ func (c *Collection) CompactOnline() (OnlineCompactionReport, error) {
 	var total OnlineCompactionReport
 	if c == nil {
 		return total, ErrClosed
+	}
+	if err := resourceguard.CheckDiskWatermark(); err != nil {
+		return total, err
 	}
 	if !c.onlineCompactionFlight.CompareAndSwap(false, true) {
 		return total, storeio.ErrQueueFull

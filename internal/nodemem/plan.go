@@ -78,8 +78,8 @@ type ShareSpec struct {
 var shareSpecs = [numShares]ShareSpec{
 	SharePageCache:   {Name: "page_cache", Percent: 30, Mode: ShareEnforced},
 	ShareQuery:       {Name: "query", Percent: 35, Mode: ShareEnforced},
-	ShareRaft:        {Name: "raft", Percent: 15, Mode: ShareReported},
-	ShareConnections: {Name: "connections", Percent: 10, Mode: ShareReported},
+	ShareRaft:        {Name: "raft", Percent: 15, Mode: ShareEnforced},
+	ShareConnections: {Name: "connections", Percent: 10, Mode: ShareEnforced},
 }
 
 // Shares returns every share id in table order.
