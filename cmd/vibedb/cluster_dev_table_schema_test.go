@@ -134,13 +134,25 @@ func TestDevTableSchemaGrammarRefusesPreciseShapes(t *testing.T) {
 // refused here by the same name, and only the provisioning-only UNIQUE index
 // (a unique global relation every write checks) is accepted beyond it.
 func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
+	// Cluster tables accept literal/expression DEFAULT and CHECK constraints,
+	// enforcing defaults on gateway inserts and CHECK predicates on replicated apply.
+	for _, accepted := range []string{
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x')",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER CHECK (n > 0))",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER DEFAULT 10, CHECK (n > 0))",
+	} {
+		if _, err := declareDevTableSchema(accepted, nil); err != nil {
+			t.Fatalf("expected %q to be accepted, got %v", accepted, err)
+		}
+		if _, _, err := parseDevTableDDL(accepted); err != nil {
+			t.Fatalf("live /create-table %q err=%v", accepted, err)
+		}
+	}
 	for _, tc := range []struct {
 		source string
 		reason string
 	}{
-		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x')", "a column DEFAULT"},
-		{"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER CHECK (n > 0))", "a column CHECK constraint"},
-		{"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER, CHECK (n > 0))", "CHECK constraints"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, a INTEGER DEFAULT nextval('s'))", "sequence-backed column DEFAULT"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT REFERENCES other (id))", "FOREIGN KEY"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT UNIQUE)", "a column UNIQUE constraint"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, UNIQUE (a))", "UNIQUE constraints"},
@@ -163,9 +175,13 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 	// The shard preparer, which every provisioning path (dev, serve manifests,
 	// the operator) reaches, applies the same profile to its CREATE TABLE.
 	err := sqldriver.ValidateReplicatedChildSchemaDefinition("t", "/id",
-		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x')", nil, nil)
-	if err == nil || !errors.Is(err, sqldriver.ErrReplicatedShardStoreProfile) || !strings.Contains(err.Error(), "a column DEFAULT") {
-		t.Fatalf("preparer accepted an unenforced DEFAULT: %v", err)
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT UNIQUE)", nil, nil)
+	if err == nil || !errors.Is(err, sqldriver.ErrReplicatedShardStoreProfile) || !strings.Contains(err.Error(), "a column UNIQUE constraint") {
+		t.Fatalf("preparer accepted an unenforced UNIQUE constraint: %v", err)
+	}
+	if err := sqldriver.ValidateReplicatedChildSchemaDefinition("t", "/id",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x', n INTEGER CHECK (n > 0))", nil, nil); err != nil {
+		t.Fatalf("preparer refused enforced DEFAULT/CHECK: %v", err)
 	}
 	// Online DDL refuses CREATE UNIQUE INDEX; provisioning accepts it.
 	unique, err := sqlast.ParseStatement("CREATE UNIQUE INDEX i ON t (a)")

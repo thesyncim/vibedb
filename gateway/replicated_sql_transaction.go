@@ -462,28 +462,75 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 				statements[index].updateExec = updateExec
 			}
 		}
-		if prepared.statement.Kind == sqlast.KindInsert && !isInsertSelect && len(prepared.statement.Insert.Columns) != 0 {
-			insert := prepared.statement.Insert
-			if uint64(len(insert.Rows)) > profile.MaxTransactionMutations {
-				return nil, true, ErrTransactionMutationLimit
-			}
-			encoder, encodeErr := sqldriver.PrepareFlatInsertEncoder(insert)
-			if encodeErr != nil {
-				return nil, true, encodeErr
-			}
-			if len(insert.Rows) > 1 {
-				bound.insertDocs = make([][]byte, len(insert.Rows))
-			}
-			for row := range insert.Rows {
-				document, encodeErr := encoder.Encode(&insert.Rows[row], args, int(min(uint64(tableProfile.MaxDocumentBytes), profile.MaxTransactionBytes-encodedFlatBytes)))
+		if prepared.statement.Kind == sqlast.KindInsert && !isInsertSelect {
+			constraints := snapshot.declaredTableConstraints(tableProfile.Table)
+			if len(prepared.statement.Insert.Columns) != 0 {
+				insert := prepared.statement.Insert
+				if uint64(len(insert.Rows)) > profile.MaxTransactionMutations {
+					return nil, true, ErrTransactionMutationLimit
+				}
+				encoder, encodeErr := sqldriver.PrepareFlatInsertEncoder(insert)
 				if encodeErr != nil {
 					return nil, true, encodeErr
 				}
-				encodedFlatBytes += uint64(len(document))
-				if len(insert.Rows) == 1 {
+				if len(insert.Rows) > 1 {
+					bound.insertDocs = make([][]byte, len(insert.Rows))
+				}
+				for row := range insert.Rows {
+					maxBytes := int(min(uint64(tableProfile.MaxDocumentBytes), profile.MaxTransactionBytes-encodedFlatBytes))
+					document, encodeErr := encoder.Encode(&insert.Rows[row], args, maxBytes)
+					if encodeErr != nil {
+						return nil, true, encodeErr
+					}
+					if constraints.HasDefaults() {
+						document, encodeErr = constraints.ApplyDefaults(document, maxBytes)
+						if encodeErr != nil {
+							return nil, true, encodeErr
+						}
+					}
+					encodedFlatBytes += uint64(len(document))
+					if len(insert.Rows) == 1 {
+						bound.insertDoc = document
+					} else {
+						bound.insertDocs[row] = document
+					}
+				}
+				if constraints.HasDefaults() && len(prepared.writeGlobalIndexes) != 0 {
+					docs := bound.insertDocs
+					if len(docs) == 0 {
+						docs = [][]byte{bound.insertDoc}
+					}
+					if idxErr := prepared.bindGlobalIndexInsertDocuments(bound, docs); idxErr != nil {
+						return nil, true, idxErr
+					}
+				}
+			} else if constraints.HasDefaults() {
+				if len(bound.insertDocs) > 0 {
+					for row := range bound.insertDocs {
+						maxBytes := int(min(uint64(tableProfile.MaxDocumentBytes), profile.MaxTransactionBytes-encodedFlatBytes))
+						document, defErr := constraints.ApplyDefaults(bound.insertDocs[row], maxBytes)
+						if defErr != nil {
+							return nil, true, defErr
+						}
+						bound.insertDocs[row] = document
+					}
+					if len(prepared.writeGlobalIndexes) != 0 {
+						if idxErr := prepared.bindGlobalIndexInsertDocuments(bound, bound.insertDocs); idxErr != nil {
+							return nil, true, idxErr
+						}
+					}
+				} else if len(bound.insertDoc) > 0 {
+					maxBytes := int(min(uint64(tableProfile.MaxDocumentBytes), profile.MaxTransactionBytes-encodedFlatBytes))
+					document, defErr := constraints.ApplyDefaults(bound.insertDoc, maxBytes)
+					if defErr != nil {
+						return nil, true, defErr
+					}
 					bound.insertDoc = document
-				} else {
-					bound.insertDocs[row] = document
+					if len(prepared.writeGlobalIndexes) != 0 {
+						if idxErr := prepared.bindGlobalIndexInsertDocuments(bound, [][]byte{bound.insertDoc}); idxErr != nil {
+							return nil, true, idxErr
+						}
+					}
 				}
 			}
 		}

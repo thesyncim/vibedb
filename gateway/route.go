@@ -229,6 +229,7 @@ func (e *Executor) routeContextCached(
 			OwnershipEpoch:       t.OwnershipEpoch,
 			ReadPolicy:           p.ReadPolicy,
 			ReadCut:              readCut,
+			ReadAsOf:             q.ReadAsOf,
 			ExecutionMode:        shardservice.ExecutionReadOnly,
 			Deadline:             p.PerShardDeadline,
 			MaxRows:              p.PerShardRows,

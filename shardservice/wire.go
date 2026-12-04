@@ -651,6 +651,10 @@ type ShardRequest struct {
 	// multi-group snapshot reads, causal session reads, and closed-timestamp
 	// follower reads. Its zero value is absent and emits 0 bytes on the wire.
 	ReadCut hlc.Timestamp `json:",omitzero"`
+	// ReadAsOf requires an exact historical snapshot at ReadCut backed by the
+	// replica's before-image window (AS OF SYSTEM TIME). Absent on the wire
+	// when false; fails closed instead of falling back to latest applied state.
+	ReadAsOf bool `json:",omitempty"`
 	// ExecutionMode fences mutation authority. Its zero value is read-only;
 	// direct shard writers must opt into ExecutionReadWrite explicitly.
 	ExecutionMode ExecutionMode

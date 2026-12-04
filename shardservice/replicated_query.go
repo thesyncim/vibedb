@@ -650,6 +650,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 				Fence:      dataFence,
 				Capability: request.Capability,
 				ReadCut:    observedTS,
+				AsOf:       inner.ReadAsOf,
 				Authorize:  authorize,
 			}, cut)
 		} else {

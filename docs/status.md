@@ -67,13 +67,18 @@ See [durability](durability.md) for per-platform sync barriers.
   ([Raft log archiving](operations/backup-restore.md#raft-log-archiving-and-wal-export)).
 
 - **Cluster PostgreSQL endpoint:** DDL is `CREATE TABLE` with one
-  single-column primary key, types, and `NOT NULL`, plus `ADD COLUMN`,
-  non-unique indexes, `DROP`, and `TRUNCATE`; `DEFAULT`, `CHECK`, `UNIQUE`,
-  foreign keys, `SERIAL`/identity/generated columns, sequences, unique indexes,
-  and other `ALTER TABLE` actions are refused with `0A000`, and only virtual
-  `pg_catalog` tables and discovery shims exist. A transaction block commits
-  at most 64 written rows per table per shard group and `COPY FROM` at most 64
-  rows (`54000` past it).
+  single-column primary key, types, `NOT NULL`, literal/expression `DEFAULT`,
+  and column/table `CHECK` constraints, plus `ADD COLUMN`, non-unique indexes,
+  durable views, `DROP`, and `TRUNCATE`; `UNIQUE`, foreign keys,
+  `SERIAL`/identity/generated columns, sequences, online unique indexes, and
+  other `ALTER TABLE` actions are refused with `0A000`, and only virtual
+  `pg_catalog` tables and discovery shims exist. Interactive multi-shard
+  `BEGIN ... COMMIT` / `ROLLBACK` transactions are covered by process-level
+  restart fault testing (`TestPostgreSQLDevInteractiveMultiShardTxnProcessFault`).
+  Plain projections default to `json` (`OID 114`) or emit native PostgreSQL
+  OIDs (`text`, `int8`, `float8`, `bool`) under `SET vibedb.typed_results = on`.
+  A transaction block commits at most 64 written rows per table per shard group
+  and `COPY FROM` at most 64 rows (`54000` past it).
 
 - **Failed online DDL:** `SchemaRolloutController.Execute` invokes
   `AbortSchemaRollout` when a schema rollout fails before authorization
@@ -212,9 +217,11 @@ See [durability](durability.md) for per-platform sync barriers.
   timeout a read waiting on the frozen member would cost. Proposals are never
   aborted by that watch; the next write starts from the new leader.
   `SELECT ... AS OF SYSTEM TIME` (`'-5s'`, RFC3339, nanosecond timestamps, or
-  `follower_read_timestamp()`) is parsed in SQL and wired through `gateway`,
-  `shardservice`, `raftservice`, `sql/driver`, and `replicatedstate.AsOfReadCut`
-  to serve exact historical snapshots over armed before-image windows.
+  `follower_read_timestamp()`) is parsed in SQL and wired end-to-end with
+  `ReadCutPinned` and `ReadAsOf` through `gateway`, `shardservice`,
+  `raftservice`, `sql/driver`, and `replicatedstate.AsOfReadCut` to serve exact
+  historical snapshots over armed before-image windows across multi-group joins
+  (`TestPostgreSQLDevClusterConstraintsAndMultiGroupAsOf`).
 - **Random-key batches into 256-slot leaves:** Balanced batch splits now leave
   both halves room to grow for both compact primary leaves and 256-slot indexed
   or checkpoint-group SQL leaves (`fitsSinglePrimaryLeaf`), avoiding repeated
@@ -231,14 +238,15 @@ See [durability](durability.md) for per-platform sync barriers.
   `53200` when it is full, and a sample above the watermark cancels the
   largest running statements that hold at least 1 MiB; watermark refusals
   reach PostgreSQL clients as `53200` (memory) or `53100` (free disk) whether
-  the gateway or an RF3 shard refused. The page-cache share is a reporting
-  upper bound, not a reservation, for SQL tables: a collection with a primary
-  overlay always takes its full 64 MiB arena (resident only as pages are
-  cached), only RF3 system and capture collections shrink to fit the share,
-  and grants are not rebalanced while collections stay open. Raft and connection buffers are only reported against
-  the plan; Go runtime overhead, full-text index builds, and the other items
-  listed in the limits reference are not accounted. Free-disk limits remain
-  admission control only and outbound connection pools are not budgeted. The
+  the gateway or an RF3 shard refused. Both RF3 system/capture collections and
+  overlay-backed SQL tables shrink their read-cache arena and overlay fold
+  window down to their bounded minimum to fit `SharePageCache` (grants are not
+  rebalanced while collections stay open), and `.tin` full-text index builds
+  and compactions reserve from `ShareQuery` in `nodemem.Installed()`. Live
+  container limit resizes are picked up via `RefreshCgroupMemoryLimit()`. Raft
+  and connection buffers are reported against the plan, and Go runtime overhead
+  remains covered by headroom. Free-disk limits remain admission control only
+  and outbound connection pools are not budgeted. The
   [node memory qualification](../.github/workflows/node-memory.yml) boots
   `cluster dev` with 50 tables under a container memory limit and, under a
   bound calibrated on the runner from its own idle and loaded memory, writes

@@ -20,6 +20,7 @@ type ReplicatedTableDeclaration struct {
 type replicatedTableDeclaration struct {
 	declaration ReplicatedTableDeclaration
 	info        driver.TableInfo
+	constraints *driver.ClusterTableConstraints
 }
 
 func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDeclaration) error {
@@ -56,12 +57,16 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 			string(tree.CreateTable.PrimaryKey[0].AppendPointer(nil)) != profile.PrimaryKey {
 			return &CatalogError{Reason: "replicated table declaration has no matching routing profile"}
 		}
+		constraints, err := driver.CompileClusterTableConstraints(input.CreateTable)
+		if err != nil {
+			return err
+		}
 		info := driver.TableInfo{Name: strings.Clone(input.Table), PrimaryKey: profile.PrimaryKey}
 		for _, column := range tree.CreateTable.Columns {
 			info.Columns = append(info.Columns, driver.ColumnInfo{Path: string(column.Path.AppendPointer(nil)), Types: column.Type, Required: column.Required})
 		}
 		s.replicatedTableDeclarations = append(s.replicatedTableDeclarations, replicatedTableDeclaration{
-			declaration: ReplicatedTableDeclaration{Table: info.Name, CreateTable: strings.Clone(input.CreateTable)}, info: info,
+			declaration: ReplicatedTableDeclaration{Table: info.Name, CreateTable: strings.Clone(input.CreateTable)}, info: info, constraints: constraints,
 		})
 	}
 	slices.SortFunc(s.replicatedTableDeclarations, func(a, b replicatedTableDeclaration) int {
@@ -94,4 +99,15 @@ func (s *Snapshot) declaredTableInfo(table string) (driver.TableInfo, bool) {
 	info := s.replicatedTableDeclarations[i].info
 	info.Columns = slices.Clone(info.Columns)
 	return info, true
+}
+
+func (s *Snapshot) declaredTableConstraints(table string) *driver.ClusterTableConstraints {
+	if s == nil || len(s.replicatedTableDeclarations) == 0 {
+		return nil
+	}
+	i, found := slices.BinarySearchFunc(s.replicatedTableDeclarations, table, func(a replicatedTableDeclaration, b string) int { return strings.Compare(a.declaration.Table, b) })
+	if !found {
+		return nil
+	}
+	return s.replicatedTableDeclarations[i].constraints
 }

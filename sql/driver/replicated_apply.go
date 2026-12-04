@@ -1278,6 +1278,7 @@ type replicatedSQLMutationValidator struct {
 	keyScratch       []byte
 	decodeScratch    []byte
 	schema           *store.Schema
+	meta             *tableMeta
 	schemaTape       []vibejson.IndexEntry
 	maxDocumentBytes int
 }
@@ -1300,7 +1301,7 @@ func newReplicatedSQLMutationValidator(
 	validator := &replicatedSQLMutationValidator{
 		primaryKey: identity.UserPrimaryKey, primary: table.primary,
 		maxKeyBytes: identity.UserLimits.MaxKeyBytes,
-		schema:      table.schema, maxDocumentBytes: identity.UserLimits.MaxDocumentBytes,
+		schema:      table.schema, meta: table.meta, maxDocumentBytes: identity.UserLimits.MaxDocumentBytes,
 	}
 	mapper := distribution.NewNativeMapper(1)
 	validator.placement = replicatedSQLPlacementValidator{
@@ -1334,6 +1335,14 @@ func (v *replicatedSQLMutationValidator) ValidatePut(
 	if v.schema != nil {
 		if err := validateDocument(v.schema, value, v.maxDocumentBytes, &v.schemaTape); err != nil {
 			return replicatedSchemaValidation(err)
+		}
+	}
+	if v.meta != nil && len(v.meta.Checks) != 0 {
+		if err := validateCheckConstraints(v.meta, value); err != nil {
+			if errors.Is(err, ErrCheckViolation) {
+				return replicatedstate.MutationValidationType
+			}
+			return replicatedstate.MutationValidationInvalid
 		}
 	}
 	encoded, _, err := appendDocumentKey(
@@ -1386,6 +1395,14 @@ func (v *replicatedSQLMutationValidator) ValidatePutOwnership(
 	if v.schema != nil {
 		if err := validateDocument(v.schema, value, v.maxDocumentBytes, &v.schemaTape); err != nil {
 			return replicatedSchemaValidation(err)
+		}
+	}
+	if v.meta != nil && len(v.meta.Checks) != 0 {
+		if err := validateCheckConstraints(v.meta, value); err != nil {
+			if errors.Is(err, ErrCheckViolation) {
+				return replicatedstate.MutationValidationType
+			}
+			return replicatedstate.MutationValidationInvalid
 		}
 	}
 	encoded, _, err := appendDocumentKey(

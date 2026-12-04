@@ -224,6 +224,11 @@ type Query struct {
 	// from AS OF SYSTEM TIME or a coordinator-level ReadStale cut) that must
 	// not be re-minted or advanced to now - Staleness during per-shard routing.
 	ReadCutPinned bool `json:",omitempty"`
+
+	// ReadAsOf marks an explicit AS OF SYSTEM TIME historical snapshot read
+	// that must arm/use the replica's before-image window and fail closed
+	// rather than falling back to latest applied state.
+	ReadAsOf bool `json:",omitempty"`
 }
 
 // Result is a distributed read's merged outcome plus the routing metadata a

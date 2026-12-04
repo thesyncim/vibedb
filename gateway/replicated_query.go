@@ -307,6 +307,18 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 						joined = errors.Join(joined, shardError(result))
 						continue
 					}
+					if req.ReadAsOf {
+						// Strict AS OF SYSTEM TIME: try the leader replica's before-image
+						// window once if we haven't yet, otherwise fail closed instead of
+						// falling back to a latest-state ReadStrong query.
+						if !fallbackToLeader && attempt+1 < executor.maxAttempts {
+							fallbackToLeader = true
+							preferred = response.State.LeaderID
+							joined = errors.Join(joined, shardError(result))
+							continue
+						}
+						return nil, nil, shardError(result)
+					}
 					// The last candidate, follower or leader replica, has not
 					// closed the cut: an idle group's watermark is frozen.
 					return executor.queryStaleThroughLeader(ctx, route, req, directTarget)
@@ -356,6 +368,15 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 				continue
 			}
 			if response.Refusal == shardservice.ReplicatedRefusalReadBehind && req.ReadPolicy == shardservice.ReadStale {
+				if req.ReadAsOf {
+					if !fallbackToLeader && attempt+1 < executor.maxAttempts {
+						fallbackToLeader = true
+						preferred = response.State.LeaderID
+						joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+						continue
+					}
+					return nil, nil, &ReplicatedRefusalError{Code: response.Refusal}
+				}
 				// Follower lag on the last attempt is never surfaced while a
 				// leader can answer.
 				return executor.queryStaleThroughLeader(ctx, route, req, directTarget)
