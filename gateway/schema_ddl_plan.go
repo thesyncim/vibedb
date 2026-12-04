@@ -522,6 +522,8 @@ func renderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
 		b.WriteByte(' ')
 		if column.Type == sqlast.TypeAny {
 			b.WriteString("ANY")
+		} else if column.SQLType != "" {
+			b.WriteString(column.SQLType)
 		} else if column.ExactNumeric && column.Type&^sqlast.TypeNull == sqlast.TypeNumber {
 			b.WriteString("NUMERIC")
 		} else {
@@ -533,6 +535,11 @@ func renderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
 		if column.HasDefault && strings.TrimSpace(column.DefaultSQL) != "" {
 			b.WriteString(" DEFAULT ")
 			b.WriteString(strings.TrimSpace(column.DefaultSQL))
+		}
+		if column.HasGenerated && strings.TrimSpace(column.GeneratedSQL) != "" {
+			b.WriteString(" GENERATED ALWAYS AS (")
+			b.WriteString(strings.TrimSpace(column.GeneratedSQL))
+			b.WriteString(") STORED")
 		}
 		if strings.TrimSpace(column.CheckSQL) != "" {
 			b.WriteString(" CHECK (")

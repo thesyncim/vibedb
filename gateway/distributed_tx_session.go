@@ -760,11 +760,21 @@ func (s *DistributedTxSession) execUpdate(
 	)
 	wantReturning := parsed.ReturnsRows()
 	for _, row := range matched {
+		constraints := snap.declaredTableConstraints(table)
+		if err := constraints.ValidateUpdateAssignments(update.Assignments); err != nil {
+			return driver.Result{}, nil, err
+		}
 		var newDoc []byte
 		if len(update.Assignments) == 0 {
 			doc, err := dml.Document(update.Doc, args)
 			if err != nil {
 				return driver.Result{}, nil, err
+			}
+			if constraints.HasGenerated() {
+				doc, err = constraints.ApplyGenerated(doc, maxDocBytes)
+				if err != nil {
+					return driver.Result{}, nil, err
+				}
 			}
 			newDoc, err = vibejson.AppendCanonicalize(nil, doc)
 			if err != nil {
@@ -775,6 +785,12 @@ func (s *DistributedTxSession) execUpdate(
 			if err != nil {
 				return driver.Result{}, nil, err
 			}
+			if constraints.HasGenerated() {
+				doc, err = constraints.ApplyGenerated(doc, maxDocBytes)
+				if err != nil {
+					return driver.Result{}, nil, err
+				}
+			}
 			newDoc, err = vibejson.AppendCanonicalize(nil, doc)
 			if err != nil {
 				return driver.Result{}, nil, err
@@ -783,6 +799,12 @@ func (s *DistributedTxSession) execUpdate(
 			doc, err := driver.ApplyColumnAssignments(row.doc, update.Assignments, args, maxDocBytes)
 			if err != nil {
 				return driver.Result{}, nil, err
+			}
+			if constraints.HasGenerated() {
+				doc, err = constraints.ApplyGenerated(doc, maxDocBytes)
+				if err != nil {
+					return driver.Result{}, nil, err
+				}
 			}
 			newDoc, err = vibejson.AppendCanonicalize(nil, doc)
 			if err != nil {
@@ -796,7 +818,7 @@ func (s *DistributedTxSession) execUpdate(
 		if newPK != row.pk {
 			return driver.Result{}, nil, driver.ErrUpdatePrimaryKey
 		}
-		if constraints := snap.declaredTableConstraints(table); constraints.HasChecks() {
+		if constraints.HasChecks() {
 			if err := constraints.ValidateCheck(newDoc); err != nil {
 				return driver.Result{}, nil, err
 			}

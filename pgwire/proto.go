@@ -104,13 +104,18 @@ const (
 // PostgreSQL type OIDs this server declares in RowDescription. See rows.go for
 // why the schemaless projection is json and not text, numeric, or jsonb.
 const (
-	oidBool    = 16
-	oidInt8    = 20
-	oidText    = 25
-	oidJSON    = 114
-	oidJSONB   = 3802
-	oidNumeric = 1700
-	oidVoid    = 2278
+	oidBool        = 16
+	oidInt8        = 20
+	oidText        = 25
+	oidJSON        = 114
+	oidDate        = 1082
+	oidTime        = 1083
+	oidTimestamp   = 1114
+	oidTimestamptz = 1184
+	oidNumeric     = 1700
+	oidVoid        = 2278
+	oidUUID        = 2950
+	oidJSONB       = 3802
 )
 
 // Limits. Every one of these bounds an allocation that a remote peer would

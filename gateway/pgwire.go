@@ -643,7 +643,7 @@ func (s *postgresSession) takeCachedRead(
 
 func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 	if s == nil || s.state == driver.SessionClosed || statement == nil ||
-		statement.compiled == nil || statement.local ||
+		statement.compiled == nil || statement.local || len(statement.virtualCatalogDeps) != 0 ||
 		len(statement.compiled.SQL()) > maxPostgresReadCacheSQLBytes ||
 		statement.compiled.NumParams() > maxPostgresReadCacheParameters {
 		return false
@@ -792,6 +792,19 @@ func (s *postgresSession) prepare(
 		// sole semantic prepare and already consumed the declared type hints.
 		generation, routing, prepareErr := s.backend.Executor.prepareCatalogWithRefresh(ctx, text)
 		if prepareErr != nil {
+			if virtualDeps, ok := virtualPGCatalogDeps(tree); ok {
+				statement := &postgresStatement{
+					session:            s,
+					compiled:           compiled,
+					tree:               tree,
+					virtualCatalogDeps: virtualDeps,
+					explain:            parsed.Explain,
+					analyze:            parsed.Analyze,
+					paramTypes:         postgresSelectParameterTypes(compiled),
+				}
+				s.statements[statement] = struct{}{}
+				return statement, nil
+			}
 			compiled.Release()
 			return nil, prepareErr
 		}
@@ -901,12 +914,13 @@ func postgresSelectParameterTypes(statement *query.Statement) []driver.ParamType
 }
 
 type postgresStatement struct {
-	session  *postgresSession
-	compiled *query.Statement
-	tree     *sqlast.SelectStmt
-	local    bool
-	explain  bool
-	analyze  bool
+	session            *postgresSession
+	compiled           *query.Statement
+	tree               *sqlast.SelectStmt
+	local              bool
+	virtualCatalogDeps []string
+	explain            bool
+	analyze            bool
 	// paramTypes is absent on the ordinary schemaless path. Distributed
 	// execution forwards a present vector so the shard's independent prepare
 	// observes the same analyzed input domains as this gateway prepare.
@@ -1021,6 +1035,39 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		err = s.statementError(err)
 		s.endStatement()
 	}()
+	if len(p.virtualCatalogDeps) != 0 {
+		tables, tErr := s.Tables(ctx)
+		if tErr != nil {
+			return tErr
+		}
+		views, _ := s.Views(ctx)
+		virtualDB, dbErr := driver.BuildVirtualPGCatalogDB(tables, views, p.virtualCatalogDeps)
+		if dbErr != nil {
+			return dbErr
+		}
+		driving := p.compiled.Collection()
+		if driving == "" {
+			driving = p.virtualCatalogDeps[0]
+		}
+		if p.explain && !p.analyze {
+			plan, planErr := p.compiled.ExplainBoundWith(args, query.ExplainOptions{})
+			if planErr != nil {
+				return planErr
+			}
+			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
+		}
+		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate}}
+		cursor, runErr := p.compiled.RunInto(exec, query.FromDatabase(virtualDB.Snapshot(), driving), args)
+		if runErr != nil {
+			exec.Release()
+			return runErr
+		}
+		if setErr := rows.SetMaterialized(cursor, func() error { exec.Release(); return nil }); setErr != nil {
+			exec.Release()
+			return setErr
+		}
+		return nil
+	}
 	if p.local {
 		if p.explain && !p.analyze {
 			plan, err := p.compiled.ExplainBoundWith(args, query.ExplainOptions{})

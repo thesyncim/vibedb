@@ -1,6 +1,8 @@
 package driver
 
 import (
+	"strings"
+
 	vibesql "github.com/thesyncim/vibedb/sql"
 )
 
@@ -73,6 +75,9 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		if len(create.ForeignKeys) != 0 {
 			return refuse(create.Pos, "FOREIGN KEY constraints are not supported on the cluster endpoint: references across tables are not enforced")
 		}
+		if err := validateGeneratedColumnDefs(create.Columns); err != nil {
+			return refuse(create.Pos, err.Error())
+		}
 		for i := range create.Columns {
 			if err := clusterColumnRefusal(text, &create.Columns[i], false); err != nil {
 				return err
@@ -120,12 +125,20 @@ func clusterColumnRefusal(text string, column *vibesql.ColumnDef, added bool) er
 		return refuse("SERIAL (a sequence-backed default)")
 	case column.Identity != vibesql.IdentityNone:
 		return refuse("GENERATED AS IDENTITY")
-	case column.HasGenerated:
-		return refuse("a GENERATED ALWAYS AS (...) STORED column")
 	case column.ForeignKey != nil || column.References != "":
 		return refuse("REFERENCES (a foreign key)")
 	case column.Unique:
 		return refuse("a column UNIQUE constraint")
+	}
+	if column.HasGenerated {
+		if added {
+			return refuse("a GENERATED ALWAYS AS (...) STORED column on ALTER TABLE ADD COLUMN")
+		}
+		lowerGen := strings.ToLower(column.GeneratedSQL)
+		if strings.Contains(lowerGen, "nextval(") || strings.Contains(lowerGen, "currval(") ||
+			strings.Contains(lowerGen, "lastval(") || strings.Contains(lowerGen, "setval(") {
+			return refuse("sequence-backed GENERATED column")
+		}
 	}
 	if column.HasDefault {
 		if added {

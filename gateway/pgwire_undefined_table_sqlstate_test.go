@@ -25,9 +25,9 @@ func TestPostgreSQLGatewayUnknownTableIsUndefinedTable(t *testing.T) {
 		"cte_dormant":  `WITH unused AS (SELECT * FROM missing_table) SELECT id FROM messages`,
 		"subquery_in":  `SELECT id FROM messages WHERE id IN (SELECT id FROM missing_table)`,
 		"insert_query": `INSERT INTO messages (id, n) SELECT id, n FROM missing_table`,
-		// The cluster endpoint serves only its virtual pg_catalog tables;
-		// any other catalog relation is not there either.
-		"pg_catalog": `SELECT * FROM pg_class`,
+		// The cluster endpoint serves its built-in virtual pg_catalog tables;
+		// any nonexistent catalog relation still reports undefined_table (42P01).
+		"pg_catalog": `SELECT * FROM pg_catalog.pg_nonexistent_catalog`,
 	}
 	type protocol struct {
 		name   string
