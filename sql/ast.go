@@ -126,9 +126,25 @@ type SelectStmt struct {
 
 // SelectExtensions holds cold optional SELECT clauses that are absent from
 // ordinary queries. Owned by the Parser's reusable slab for zero warm allocs.
+// AsOfSystemTime records a SELECT ... AS OF SYSTEM TIME clause, which pins a
+// historical or bounded-stale HLC read cut across distributed shards.
+type AsOfSystemTime struct {
+	// Raw is the string literal or numeric timestamp argument (for example
+	// "-5s", "2026-05-01T12:00:00Z", or an epoch nanosecond integer). Empty
+	// when FollowerRead is true.
+	Raw string
+	// FollowerRead is true when the clause uses follower_read_timestamp().
+	FollowerRead bool
+	// Pos is the byte offset of the AS keyword in the source SQL.
+	Pos int
+	// EndPos is the byte offset immediately after the clause in the source SQL.
+	EndPos int
+}
+
 type SelectExtensions struct {
 	DistinctOn     []*PathExpr
 	GroupByScalars []*ScalarExpr
+	AsOf           *AsOfSystemTime
 }
 
 // DistinctOnPaths returns the DISTINCT ON key paths, or nil when absent.
@@ -145,6 +161,14 @@ func (s *SelectStmt) GroupByScalarExprs() []*ScalarExpr {
 		return nil
 	}
 	return s.Extensions.GroupByScalars
+}
+
+// AsOfSystemTimeClause returns the AS OF SYSTEM TIME specification, or nil.
+func (s *SelectStmt) AsOfSystemTimeClause() *AsOfSystemTime {
+	if s == nil || s.Extensions == nil {
+		return nil
+	}
+	return s.Extensions.AsOf
 }
 
 // A WithClause owns the common table expressions declared for one SELECT. Its

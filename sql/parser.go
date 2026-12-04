@@ -545,6 +545,7 @@ func (p *Parser) reset(src string) {
 	p.returning = SelectStmt{}
 	p.selectExt.DistinctOn = p.selectExt.DistinctOn[:0]
 	p.selectExt.GroupByScalars = p.selectExt.GroupByScalars[:0]
+	p.selectExt.AsOf = nil
 	p.conflict = InsertConflictUpdate{}
 	p.with = WithClause{}
 	p.filterColumns = p.filterColumns[:0]
@@ -824,6 +825,9 @@ func (p *Parser) parseStatement() error {
 			return err
 		}
 		p.discardExistsLiteralProjection()
+		if err := p.parseAsOfSystemTime(); err != nil {
+			return err
+		}
 	} else if err := p.validateSourceIndependentColumns(); err != nil {
 		return err
 	}
@@ -3128,13 +3132,84 @@ func (p *Parser) rejectDuplicateRangeAlias(ref TableRef) error {
 // with. A bare alias may not be a keyword, so the clause keyword that follows a
 // table reference is never eaten as its name.
 func (p *Parser) parseTableAlias() (string, error) {
-	if p.acceptKeyword(kwAs) {
+	if p.atKeyword(kwAs) {
+		savedLx, savedTok := p.lx, p.tok
+		p.advance()
+		if tokenTextEqual(p.tok, "OF") {
+			p.lx, p.tok = savedLx, savedTok
+			return "", nil
+		}
 		return p.parseAliasName("an alias after AS")
 	}
 	if p.tok.kind == tokQuotedIdent || (p.tok.kind == tokIdent && !reserved(p.tok.kw) && !tokenTextEqual(p.tok, "FOR")) {
 		return p.parseAliasName("an alias")
 	}
 	return "", nil
+}
+
+// parseAsOfSystemTime parses an optional `AS OF SYSTEM TIME <expr>` clause
+// immediately following the FROM clause. Supported expressions:
+//   - string literal (e.g. '-5s', '-500ms', '2026-05-01T12:00:00Z')
+//   - numeric literal (optional leading '-' plus integer/decimal)
+//   - follower_read_timestamp()
+func (p *Parser) parseAsOfSystemTime() error {
+	if !p.atKeyword(kwAs) {
+		return nil
+	}
+	startPos := p.tok.pos
+	savedLx, savedTok := p.lx, p.tok
+	p.advance()
+	if !tokenTextEqual(p.tok, "OF") {
+		p.lx, p.tok = savedLx, savedTok
+		return nil
+	}
+	p.advance()
+	if !tokenTextEqual(p.tok, "SYSTEM") {
+		return p.errHere("expected SYSTEM after AS OF")
+	}
+	p.advance()
+	if !tokenTextEqual(p.tok, "TIME") {
+		return p.errHere("expected TIME after AS OF SYSTEM")
+	}
+	p.advance()
+	clause := AsOfSystemTime{Pos: startPos}
+	switch p.tok.kind {
+	case tokString:
+		clause.Raw = p.internToken(p.tok)
+		p.advance()
+	case tokMinus:
+		p.advance()
+		if p.tok.kind != tokNumber {
+			return p.errHere("expected number after '-' in AS OF SYSTEM TIME")
+		}
+		clause.Raw = "-" + p.internToken(p.tok)
+		p.advance()
+	case tokNumber:
+		clause.Raw = p.internToken(p.tok)
+		p.advance()
+	case tokIdent:
+		if !tokenTextEqual(p.tok, "FOLLOWER_READ_TIMESTAMP") {
+			return p.errHere("AS OF SYSTEM TIME expects a timestamp/duration literal or follower_read_timestamp()")
+		}
+		p.advance()
+		if p.tok.kind != tokLParen {
+			return p.errHere("expected '(' after follower_read_timestamp")
+		}
+		p.advance()
+		if p.tok.kind != tokRParen {
+			return p.errHere("expected ')' after follower_read_timestamp(")
+		}
+		p.advance()
+		clause.FollowerRead = true
+	default:
+		return p.errHere("AS OF SYSTEM TIME expects a timestamp/duration literal or follower_read_timestamp()")
+	}
+	clause.EndPos = p.tok.pos
+	if p.tok.kind == tokEOF {
+		clause.EndPos = len(p.lx.src)
+	}
+	p.extensions().AsOf = &clause
+	return nil
 }
 
 // parseJoinCond parses the complete ON predicate. Resolution later extracts

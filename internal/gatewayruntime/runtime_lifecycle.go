@@ -73,6 +73,14 @@ func (runtime *Runtime) runServe() {
 				return
 			}
 		}
+		var viewStore gateway.DistributedViewStore
+		if runtime.config.CatalogSessionJournal != "" {
+			viewStore, err = gateway.NewFileViewStore(runtime.config.CatalogSessionJournal + ".views")
+			if err != nil {
+				runtime.setServeError(err)
+				return
+			}
+		}
 		pg, err := startGatewayPostgreSQLWithOptions(runtime.ctx, PGEndpointOptions{
 			Address:        runtime.config.PGListenAddress,
 			TLSConfig:      runtime.config.PGTLSConfig,
@@ -80,6 +88,7 @@ func (runtime *Runtime) runServe() {
 			Database:       runtime.config.PGDatabase,
 			MaxConnections: runtime.config.PGMaxConnections,
 			DistributedTxn: distCoord,
+			ViewStore:      viewStore,
 		}, runtime.exec, runtime.config.InternalAuthority, writer.Write, logf, runtime.frontend, runtime.pgDDL)
 		if err != nil {
 			runtime.setServeError(err)

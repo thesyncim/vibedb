@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -1108,10 +1109,12 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 		}
 	}()
 	maxBytes := budget.resultBytes
+	globalLookup := req.GlobalIndexLookup.present()
 	if req.ExecutionMode != ExecutionReadOnly || !req.ReadPolicy.valid() ||
 		req.Transaction.Operation != 0 || req.Exchange.Operation != 0 || req.Repartition.present() ||
-		req.DocumentScan.present() || req.GlobalIndexLookup.present() || req.mutationCapturePresent() ||
-		!req.ReadFenceID.IsZero() || req.HasMinPosition || req.RowBatch.present() {
+		req.DocumentScan.present() || req.mutationCapturePresent() ||
+		!req.ReadFenceID.IsZero() || req.HasMinPosition || req.RowBatch.present() ||
+		(globalLookup && (req.SQL != "" || len(req.Params) != 0 || req.PrimaryKeyRead.present() || !req.GlobalIndexLookup.canonical())) {
 		errResp := NewErrorResponse(ErrorMalformedRequest, "RF3 SQL read does not support this execution mode")
 		if semanticDirect {
 			if !replicatedSQLResponseFits(errResp, budget.resultBytes) {
@@ -1141,6 +1144,43 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 	}
 	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
 	defer func() { err = endReplicatedSQLMemory(&frame.memory, flag, err) }()
+	if globalLookup {
+		session, sessErr := source.NewDataReadSession(ctx, cut, options)
+		if sessErr != nil {
+			return fencedSQLResult{}, sessErr
+		}
+		defer session.Close()
+		lookup := req.GlobalIndexLookup
+		capacity := rows
+		if capacity < 0 || capacity > 256 {
+			capacity = 16
+		}
+		outRows := make([][]Cell, 0, capacity)
+		lookupErr := session.LookupGlobalIndexKeys(
+			ctx, byteview.String(lookup.Relation), lookup.IndexID,
+			lookup.Incarnation, lookup.KeyTuples, lookup.LocatorCount,
+			lookup.Unique, rows, int64(maxBytes),
+			func(locator []byte) error {
+				owned := append([]byte(nil), locator...)
+				outRows = append(outRows, []Cell{{Bytes: owned}})
+				return nil
+			},
+		)
+		var resp *ShardResponse
+		if lookupErr != nil {
+			resp = classifyError(lookupErr)
+		} else {
+			resp = RowsResponse([]Column{{Name: "locator", TypeOID: pgOIDJSON}}, outRows)
+		}
+		if semanticDirect {
+			if !replicatedSQLResponseFits(resp, budget.resultBytes) {
+				return fencedSQLResult{}, errSQLReadFrameBound
+			}
+			return fencedSQLResult{semantic: resp}, nil
+		}
+		encoded, encErr := encodeSQLReadError(resp, budget.resultBytes)
+		return fencedSQLResult{encoded: encoded}, encErr
+	}
 	if reusable, ok := source.(replicatedSQLDataReadReuseSource); ok {
 		lease, acquireErr := reusable.AcquireReplicatedDataRead(
 			ctx, cut, req.SQL, req.ParamTypes, req.PartialAggregate, options,

@@ -1032,10 +1032,10 @@ func (sr *SealedReader) expandWildcard(folded string) ([]uint64, error) {
 	if err != nil {
 		return nil, err
 	}
-	return sr.expandRegexp(re), nil
+	return sr.expandRegexp(re)
 }
 
-func (sr *SealedReader) expandRegexp(re *regexp.Regexp) []uint64 {
+func (sr *SealedReader) expandRegexp(re *regexp.Regexp) ([]uint64, error) {
 	type matched struct {
 		idx  uint32
 		hash uint64
@@ -1045,6 +1045,9 @@ func (sr *SealedReader) expandRegexp(re *regexp.Regexp) []uint64 {
 	for i, h := range sr.dict.Hashes {
 		sp := sr.dict.Arena[sr.dict.Offsets[i]:sr.dict.Offsets[i+1]]
 		if re.Match(sp) && sr.posted(h) {
+			if len(hits) >= MaxPatternExpansionTerms {
+				return nil, ErrPatternExpansionLimit
+			}
 			hits = append(hits, matched{idx: uint32(i), hash: h})
 		}
 	}
@@ -1057,7 +1060,7 @@ func (sr *SealedReader) expandRegexp(re *regexp.Regexp) []uint64 {
 	for i, m := range hits {
 		out[i] = m.hash
 	}
-	return out
+	return out, nil
 }
 
 func (sr *SealedReader) expandFuzzy(spell string, prefix, dist int) []uint64 {

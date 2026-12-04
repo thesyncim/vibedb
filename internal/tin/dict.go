@@ -2,6 +2,7 @@ package tin
 
 import (
 	"bytes"
+	"errors"
 	"regexp"
 	"sort"
 	"unicode"
@@ -73,6 +74,15 @@ func foldPattern(pat string) string {
 	return string(out)
 }
 
+// MaxPatternExpansionTerms caps the number of distinct vocabulary terms a
+// single wildcard or regex query may expand into, preventing unbounded CPU and
+// heap usage on high-cardinality vocabularies.
+const MaxPatternExpansionTerms = 4096
+
+// ErrPatternExpansionLimit is returned when a wildcard or regex query matches
+// more than MaxPatternExpansionTerms posted terms.
+var ErrPatternExpansionLimit = errors.New("tin: wildcard/regex pattern exceeds maximum term expansion limit")
+
 // dictExpander abstracts the read-only dictionary lookup and expansion surface
 // needed by ParseTINQL so both in-memory Index and on-disk SealedReader share
 // the exact same TINQL parser.
@@ -81,7 +91,7 @@ type dictExpander interface {
 	expandWildcard(folded string) ([]uint64, error)
 	expandFuzzy(spell string, prefix, dist int) []uint64
 	expandRange(lo, hi *string) []uint64
-	expandRegexp(re *regexp.Regexp) []uint64
+	expandRegexp(re *regexp.Regexp) ([]uint64, error)
 }
 
 // dictLookup returns term's spelling only while term is posted: spellings
@@ -109,7 +119,7 @@ func (ix *Index) expandWildcard(folded string) ([]uint64, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ix.expandRegexp(re), nil
+	return ix.expandRegexp(re)
 }
 
 // globToRegexp translates a folded glob to an anchored regular expression.
@@ -141,15 +151,18 @@ func globToRegexp(folded string) (*regexp.Regexp, error) {
 }
 
 // expandRegexp returns hashes of posted terms fully matched by re.
-func (ix *Index) expandRegexp(re *regexp.Regexp) []uint64 {
+func (ix *Index) expandRegexp(re *regexp.Regexp) ([]uint64, error) {
 	var out []uint64
 	for _, e := range ix.spellIdx {
 		sp := ix.spellArena[e.off : e.off+e.length]
 		if re.Match(sp) && ix.posted(e.hash) {
+			if len(out) >= MaxPatternExpansionTerms {
+				return nil, ErrPatternExpansionLimit
+			}
 			out = append(out, e.hash)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // expandFuzzy returns hashes of posted terms within edit distance dist of

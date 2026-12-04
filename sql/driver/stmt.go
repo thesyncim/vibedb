@@ -598,10 +598,29 @@ func (s *stmt) queryRowsCandidates(
 			return nil, errors.New("vibedb: candidate keys do not support catalog joins")
 		}
 		hasColumnarDep := false
+		var depKeyMeta map[string]joinTableKeyMeta
+		collectJoinMeta := !s.usesDirectDurableCatalog() && s.tree != nil &&
+			s.tree.Kind == sqlast.KindSelect && s.tree.Select != nil && s.tree.Select.Where != nil
+		if collectJoinMeta {
+			depKeyMeta = make(map[string]joinTableKeyMeta, len(s.dependencies))
+		}
 		for _, dep := range s.dependencies {
-			if dt, ok := s.conn.db.tables[dep.name]; ok && dt.isColumnar() {
+			dt, ok := s.conn.db.tables[dep.name]
+			if !ok {
+				continue
+			}
+			if dt.isColumnar() {
 				hasColumnarDep = true
-				break
+			}
+			if collectJoinMeta {
+				km := joinTableKeyMeta{columnar: dt.isColumnar()}
+				if dt.meta != nil {
+					km.primaryKey = dt.meta.PrimaryKey
+				}
+				if limits, lerr := tableMutationLimits(dt); lerr == nil {
+					km.maxKeyBytes = limits.MaxKeyBytes
+				}
+				depKeyMeta[dep.name] = km
 			}
 		}
 		catalog, snapshotErr := s.snapshotCatalogDependenciesLocked(ctx)
@@ -644,8 +663,9 @@ func (s *stmt) queryRowsCandidates(
 			return s.conn.resetRows(s, cursor, nil), nil
 		}
 		catalogRows := maxCatalogDependencyRows(catalog, s.dependencies)
-		source, materializeErr := s.conn.materializeDurableJoinSource(
-			ctx, catalog, s.query.Collection(), s.dependencies)
+		pointKeys := s.extractJoinPrimaryPointKeys(depKeyMeta, args)
+		source, materializeErr := s.conn.materializeDurableJoinSourceFiltered(
+			ctx, catalog, s.query.Collection(), s.dependencies, pointKeys)
 		closeErr := catalog.Close()
 		if err := errors.Join(materializeErr, closeErr); err != nil {
 			return nil, err

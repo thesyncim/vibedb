@@ -323,6 +323,109 @@ func (s *Session) LookupGlobalIndexKeys(
 		s.conn.pointRaw = scratch[:0]
 	}
 
+	return lookupGlobalIndexSnapshotKeys(
+		ctx, snapshot, &s.conn.pointRaw, keyTuples, locatorCount, unique, maxRows, maxBytes, visit,
+	)
+}
+
+// LookupGlobalIndexKeys serves the raw byte-native global-index lookup lane
+// directly from the borrowed, quorum-fenced RF3 data read cut pinned by this
+// session. It enforces the same incarnation fence, key limits, and result caps
+// as Session.LookupGlobalIndexKeys without opening an independent snapshot.
+func (reader *ReplicatedReadSession) LookupGlobalIndexKeys(
+	ctx context.Context,
+	relation string,
+	indexID, incarnation uint64,
+	keyTuples [][]byte,
+	locatorCount uint8,
+	unique bool,
+	maxRows int,
+	maxBytes int64,
+	visit func(locator []byte) error,
+) error {
+	if reader == nil || reader.conn.db == nil || reader.conn.tx == nil {
+		return ErrSessionClosed
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return err
+	}
+	if relation == "" || indexID == 0 || incarnation == 0 ||
+		len(keyTuples) == 0 ||
+		locatorCount == 0 || locatorCount > 8 ||
+		maxRows < -1 || maxBytes < -1 || visit == nil {
+		return ErrGlobalIndexRelation
+	}
+	for i := range keyTuples {
+		if len(keyTuples[i]) == 0 || keyTuples[i][0] == 0 ||
+			i != 0 && bytes.Compare(keyTuples[i-1], keyTuples[i]) >= 0 {
+			return ErrGlobalIndexRelation
+		}
+	}
+
+	core := reader.conn.db
+	if err := rlockContext(ctx, &core.mu); err != nil {
+		return err
+	}
+	if core.closed {
+		core.mu.RUnlock()
+		return sqldriver.ErrBadConn
+	}
+	table := core.tables[relation]
+	if table == nil {
+		core.mu.RUnlock()
+		return fmt.Errorf("%w: %q", ErrTableNotFound, relation)
+	}
+	if table.schema != nil || len(table.meta.Indexes) != 0 {
+		core.mu.RUnlock()
+		return fmt.Errorf(
+			"%w: relation %q must be schemaless and locally unindexed",
+			ErrGlobalIndexRelation, relation,
+		)
+	}
+	replicatedRelation, replicated := replicatedGlobalIndexRelation(
+		core.catalog.ReplicatedShardStore, relation,
+	)
+	if !replicated || replicatedRelation.Kind != ReplicatedShardRelationGlobalIndex {
+		core.mu.RUnlock()
+		return fmt.Errorf("%w: relation %q", ErrGlobalIndexRelation, relation)
+	}
+	if replicatedRelation.IndexID != indexID ||
+		replicatedRelation.Incarnation != incarnation ||
+		replicatedRelation.LocatorCount != locatorCount ||
+		replicatedRelation.Unique != unique {
+		core.mu.RUnlock()
+		return fmt.Errorf("%w: relation %q", ErrGlobalIndexFence, relation)
+	}
+	limits, limitsErr := tableMutationLimits(table)
+	core.mu.RUnlock()
+	if limitsErr != nil {
+		return limitsErr
+	}
+	for i := range keyTuples {
+		if len(keyTuples[i]) > limits.MaxKeyBytes {
+			return durable.ErrKeyTooLarge
+		}
+	}
+	state := reader.conn.tx.tables[relation]
+	if state == nil || state.snapshot == nil {
+		return nil
+	}
+	return lookupGlobalIndexSnapshotKeys(
+		ctx, state.snapshot, &reader.conn.pointRaw, keyTuples, locatorCount, unique, maxRows, maxBytes, visit,
+	)
+}
+
+func lookupGlobalIndexSnapshotKeys(
+	ctx context.Context,
+	snapshot *durable.Snapshot,
+	pointRaw *[]byte,
+	keyTuples [][]byte,
+	locatorCount uint8,
+	unique bool,
+	maxRows int,
+	maxBytes int64,
+	visit func(locator []byte) error,
+) error {
 	rows := 0
 	var resultBytes int64
 	emit := func(locator []byte) error {
@@ -353,14 +456,17 @@ func (s *Session) LookupGlobalIndexKeys(
 		return nil
 	}
 
+	var scratch []byte
+	var found bool
+	var err error
 	for i := range keyTuples {
 		keyTuple := keyTuples[i]
 		if unique {
-			scratch, found, err = snapshot.AppendRaw(s.conn.pointRaw[:0], keyTuple)
+			scratch, found, err = snapshot.AppendRaw((*pointRaw)[:0], keyTuple)
 			if err == nil && found {
 				err = emit(scratch)
 			}
-			s.conn.pointRaw = scratch[:0]
+			*pointRaw = scratch[:0]
 		} else {
 			err = snapshot.RangePrefixRaw(keyTuple, func(_ []byte, locator []byte) error {
 				return emit(locator)

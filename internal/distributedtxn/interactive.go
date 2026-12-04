@@ -884,11 +884,117 @@ type KeyValue struct {
 	Value []byte
 }
 
+// ReadBatch reads keys from groupID under the transaction's global MVCC
+// ReadCut, using ParticipantBatchReader when supported to avoid N+1 point RPCs.
+// Any key hitting an intent conflict or uncertainty restart falls back to Read.
+func (t *InteractiveTxn) ReadBatch(ctx context.Context, groupID uint64, keys [][]byte) ([][]byte, []bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if len(keys) == 0 {
+		return nil, nil, nil
+	}
+	if len(keys) == 1 {
+		val, found, err := t.Read(ctx, groupID, keys[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		return [][]byte{val}, []bool{found}, nil
+	}
+	vals := make([][]byte, len(keys))
+	founds := make([]bool, len(keys))
+
+	t.mu.Lock()
+	if t.state != txnActive {
+		t.mu.Unlock()
+		return nil, nil, ErrTxnClosed
+	}
+	var remoteIdx []int
+	var remoteKeys [][]byte
+	for i, key := range keys {
+		if t.ws != nil {
+			if gidx := t.ws.findGroup(groupID); gidx >= 0 {
+				g := &t.ws.groups[gidx]
+				if widx := t.ws.findWrite(g, key); widx >= 0 {
+					staged := g.writes[widx]
+					if staged.op != WriteOpDelete {
+						vals[i] = bytes.Clone(t.ws.slice(staged.value))
+						founds[i] = true
+					}
+					continue
+				}
+			}
+		}
+		remoteIdx = append(remoteIdx, i)
+		remoteKeys = append(remoteKeys, key)
+	}
+	batchReader, hasBatch := t.coord.cfg.Participants.(ParticipantBatchReader)
+	cut := t.readCut
+	txnID := t.id
+	t.mu.Unlock()
+
+	if len(remoteKeys) == 0 {
+		return vals, founds, nil
+	}
+	if !hasBatch || len(remoteKeys) == 1 {
+		for j, idx := range remoteIdx {
+			val, found, err := t.Read(ctx, groupID, remoteKeys[j])
+			if err != nil {
+				return nil, nil, err
+			}
+			vals[idx] = val
+			founds[idx] = found
+		}
+		return vals, founds, nil
+	}
+
+	batchRes, err := batchReader.ReadMVCCBatch(ctx, groupID, remoteKeys, cut, txnID)
+	if err != nil || len(batchRes) != len(remoteKeys) {
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, ErrTxnClosed
+	}
+	var fallback []int
+	t.mu.Lock()
+	if t.state != txnActive {
+		t.mu.Unlock()
+		return nil, nil, ErrTxnClosed
+	}
+	for j, res := range batchRes {
+		if res.IntentConflict || res.Decision != hlc.ReadVisible {
+			fallback = append(fallback, j)
+			continue
+		}
+		idx := remoteIdx[j]
+		if err := t.recordReadLocked(groupID, remoteKeys[j]); err != nil {
+			t.mu.Unlock()
+			return nil, nil, err
+		}
+		if res.Found {
+			vals[idx] = bytes.Clone(res.Value)
+			founds[idx] = true
+		}
+	}
+	t.mu.Unlock()
+
+	for _, j := range fallback {
+		idx := remoteIdx[j]
+		val, found, err := t.Read(ctx, groupID, remoteKeys[j])
+		if err != nil {
+			return nil, nil, err
+		}
+		vals[idx] = val
+		founds[idx] = found
+	}
+	return vals, founds, nil
+}
+
 // ScanPrefix returns all live key-value pairs in groupID whose keys begin with
 // prefix, visible at the transaction's global MVCC ReadCut merged with own
-// staged writes. Every candidate key is read through Read so MVCC visibility,
-// intent resolution, uncertainty restarts, and Serializable read-set tracking
-// are enforced uniformly.
+// staged writes. Every candidate key is read through ReadBatch/Read so MVCC
+// visibility, intent resolution, uncertainty restarts, and Serializable
+// read-set tracking are enforced uniformly.
 func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix []byte) ([]KeyValue, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -934,19 +1040,23 @@ func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix 
 	}
 	slices.SortFunc(allKeys, bytes.Compare)
 
-	results := make([]KeyValue, 0, len(allKeys))
+	dedup := make([][]byte, 0, len(allKeys))
 	var prev []byte
 	for i, key := range allKeys {
 		if i > 0 && bytes.Equal(prev, key) {
 			continue
 		}
 		prev = key
-		val, found, err := t.Read(ctx, groupID, key)
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			results = append(results, KeyValue{Key: bytes.Clone(key), Value: val})
+		dedup = append(dedup, key)
+	}
+	vals, founds, err := t.ReadBatch(ctx, groupID, dedup)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]KeyValue, 0, len(dedup))
+	for i, key := range dedup {
+		if founds[i] {
+			results = append(results, KeyValue{Key: bytes.Clone(key), Value: vals[i]})
 		}
 	}
 	return results, nil

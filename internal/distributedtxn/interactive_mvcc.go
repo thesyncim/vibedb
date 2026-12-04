@@ -458,6 +458,13 @@ type ParticipantKeyScanner interface {
 	ScanKeys(ctx context.Context, groupID uint64, prefix []byte) ([][]byte, error)
 }
 
+// ParticipantBatchReader is an optional ParticipantStore extension that reads
+// multiple keys from a single shard group in one batched RPC instead of N+1
+// sequential point reads.
+type ParticipantBatchReader interface {
+	ReadMVCCBatch(ctx context.Context, groupID uint64, keys [][]byte, cut hlc.ReadCut, readerTxnID uint64) ([]ParticipantReadResult, error)
+}
+
 // MemoryDecisionStore is a thread-safe in-memory DecisionStore backed by the compact
 // binary DecisionRecord codec to enforce strict durable invariants.
 type MemoryDecisionStore struct {

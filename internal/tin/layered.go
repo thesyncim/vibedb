@@ -1060,8 +1060,12 @@ func (d *layeredDict) expand(keep func(sp []byte) bool) []uint64 {
 	return out
 }
 
-func (d *layeredDict) expandRegexp(re *regexp.Regexp) []uint64 {
-	return d.expand(re.Match)
+func (d *layeredDict) expandRegexp(re *regexp.Regexp) ([]uint64, error) {
+	out := d.expand(re.Match)
+	if len(out) > MaxPatternExpansionTerms {
+		return nil, ErrPatternExpansionLimit
+	}
+	return out, nil
 }
 
 func (d *layeredDict) expandWildcard(folded string) ([]uint64, error) {
@@ -1069,7 +1073,7 @@ func (d *layeredDict) expandWildcard(folded string) ([]uint64, error) {
 	if err != nil {
 		return nil, err
 	}
-	return d.expandRegexp(re), nil
+	return d.expandRegexp(re)
 }
 
 func (d *layeredDict) expandFuzzy(spell string, prefix, dist int) []uint64 {

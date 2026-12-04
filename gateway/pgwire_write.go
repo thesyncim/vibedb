@@ -442,28 +442,36 @@ func (s *postgresSession) takeCachedWrite(
 	text string,
 	parameterTypes []driver.ParamType,
 ) *postgresWriteStatement {
-	if len(parameterTypes) != 0 {
-		return nil
-	}
-	cache := &s.writeCache
-	if cache.text == "" || cache.text != text {
+	if len(parameterTypes) != 0 || s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
 		return nil
 	}
 	snapshot := s.backend.Executor.catalog.Current()
-	if snapshot == nil || snapshot.Generation() != cache.catalogGeneration {
+	if snapshot == nil {
 		return nil
 	}
-	statement := &postgresWriteStatement{
-		session:           s,
-		text:              cache.text,
-		kind:              cache.kind,
-		table:             cache.table,
-		params:            cache.params,
-		catalogGeneration: cache.catalogGeneration,
+	gen := snapshot.Generation()
+	materialize := func(c *postgresWriteCache) *postgresWriteStatement {
+		statement := &postgresWriteStatement{
+			session:           s,
+			text:              c.text,
+			kind:              c.kind,
+			table:             c.table,
+			params:            c.params,
+			catalogGeneration: c.catalogGeneration,
+		}
+		*c = postgresWriteCache{}
+		s.statements[statement] = struct{}{}
+		return statement
 	}
-	*cache = postgresWriteCache{}
-	s.statements[statement] = struct{}{}
-	return statement
+	if s.writeCache.text == text && s.writeCache.text != "" && s.writeCache.catalogGeneration == gen {
+		return materialize(&s.writeCache)
+	}
+	for i := range s.writeCacheExtra {
+		if s.writeCacheExtra[i].text == text && s.writeCacheExtra[i].text != "" && s.writeCacheExtra[i].catalogGeneration == gen {
+			return materialize(&s.writeCacheExtra[i])
+		}
+	}
+	return nil
 }
 
 func (s *postgresSession) retainWrite(statement *postgresWriteStatement) {
@@ -475,6 +483,11 @@ func (s *postgresSession) retainWrite(statement *postgresWriteStatement) {
 		len(statement.text) > maxPostgresReadCacheSQLBytes ||
 		statement.params > maxPostgresReadCacheParameters {
 		return
+	}
+	if s.writeCache.text != "" {
+		last := len(s.writeCacheExtra) - 1
+		copy(s.writeCacheExtra[1:], s.writeCacheExtra[:last])
+		s.writeCacheExtra[0] = s.writeCache
 	}
 	s.writeCache = postgresWriteCache{
 		text:              statement.text,

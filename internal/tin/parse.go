@@ -1273,7 +1273,11 @@ done:
 	if err != nil {
 		return Query{}, p.errorf("bad pattern: %v", err)
 	}
-	return orOf(p.ix.expandRegexp(re)), nil
+	hashes, err := p.ix.expandRegexp(re)
+	if err != nil {
+		return Query{}, err
+	}
+	return orOf(hashes), nil
 }
 
 // parseContains parses CONTAINS <term>: a plain single term.

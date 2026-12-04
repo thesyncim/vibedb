@@ -382,7 +382,7 @@ func TestPrimaryBatchIndexedSplitProperty(t *testing.T) {
 	}{
 		{
 			name: "buffered", configure: func(*Options) {},
-			kinds: indexedSplitKinds, batches: every, rows: 640, splits: 2,
+			kinds: indexedSplitKinds, batches: every, rows: 1280, splits: 2,
 		},
 		{
 			name:      "buffered-journal",
