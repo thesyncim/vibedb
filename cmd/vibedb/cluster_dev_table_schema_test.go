@@ -144,6 +144,8 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		"CREATE TABLE t (id SERIAL PRIMARY KEY, v TEXT)",
 		"CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT)",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT REFERENCES other (id) ON DELETE CASCADE)",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT UNIQUE)",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, UNIQUE (a))",
 	} {
 		if _, err := declareDevTableSchema(accepted, nil); err != nil {
 			t.Fatalf("expected %q to be accepted, got %v", accepted, err)
@@ -157,8 +159,7 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		reason string
 	}{
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a INTEGER DEFAULT nextval('s'))", "sequence-backed column DEFAULT"},
-		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT UNIQUE)", "a column UNIQUE constraint"},
-		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, UNIQUE (a))", "UNIQUE constraints"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))", "multi-column UNIQUE constraints"},
 		{"CREATE TABLE t (a TEXT, b TEXT, PRIMARY KEY (a, b))", "exactly one single-column PRIMARY KEY"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT); CREATE UNIQUE INDEX i ON t (a) WHERE a IS NOT NULL", "no access method, WHERE, or INCLUDE"},
 	} {
@@ -174,11 +175,12 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		}
 	}
 	// The shard preparer, which every provisioning path (dev, serve manifests,
-	// the operator) reaches, applies the same profile to its CREATE TABLE.
+	// the operator) reaches, requires UNIQUE to be lowered into global index
+	// relations rather than passed raw to a shard's local CREATE TABLE.
 	err := sqldriver.ValidateReplicatedChildSchemaDefinition("t", "/id",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT UNIQUE)", nil, nil)
-	if err == nil || !errors.Is(err, sqldriver.ErrReplicatedShardStoreProfile) || !strings.Contains(err.Error(), "a column UNIQUE constraint") {
-		t.Fatalf("preparer accepted an unenforced UNIQUE constraint: %v", err)
+	if err == nil || !errors.Is(err, sqldriver.ErrReplicatedShardStoreProfile) || !strings.Contains(err.Error(), "global index relation") {
+		t.Fatalf("preparer accepted an unlowered inline UNIQUE constraint: %v", err)
 	}
 	if err := sqldriver.ValidateReplicatedChildSchemaDefinition("t", "/id",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x', n INTEGER CHECK (n > 0))", nil, nil); err != nil {
@@ -194,6 +196,47 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 	}
 	if err := sqldriver.ValidateClusterSchemaStatement("CREATE UNIQUE INDEX i ON t (a)", unique, sqldriver.ClusterSchemaProvisioning); err != nil {
 		t.Fatalf("provisioning refused a single-column UNIQUE index: %v", err)
+	}
+}
+
+func TestDevTableSchemaInlineUniqueLowersToGlobalUniqueIndex(t *testing.T) {
+	source := `CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT UNIQUE, handle TEXT, UNIQUE (handle))`
+	table, err := declareDevTableSchema(source, nil)
+	if err != nil {
+		t.Fatalf("declareDevTableSchema: %v", err)
+	}
+	if len(table.Indexes) != 2 {
+		t.Fatalf("expected 2 synthesized unique indexes, got %q", table.Indexes)
+	}
+	// Re-declaring the lowered declaration must be strictly idempotent.
+	again, err := declareDevTable(table.CreateTable, table.Indexes, table.GlobalIndexes)
+	if err != nil || !sameDevTableDeclaration(table, again) {
+		t.Fatalf("redeclaration not idempotent: err=%v first=%+v second=%+v", err, table, again)
+	}
+	table.PlacementOrdinal = 7
+	schema, err := devTableSchemaOf(table)
+	if err != nil {
+		t.Fatalf("devTableSchemaOf: %v", err)
+	}
+	if len(schema.globals) != 2 || !schema.globals[0].Unique || !schema.globals[1].Unique {
+		t.Fatalf("expected 2 unique global relations, got %+v", schema.globals)
+	}
+	descriptors := schema.indexDescriptors(table)
+	if len(descriptors) != 2 ||
+		descriptors[0].Flags != gateway.IndexGlobal|gateway.IndexOrdered|gateway.IndexUnique ||
+		descriptors[1].Flags != gateway.IndexGlobal|gateway.IndexOrdered|gateway.IndexUnique {
+		t.Fatalf("descriptors = %+v", descriptors)
+	}
+	// Explicit CREATE UNIQUE INDEX on the same column must not duplicate.
+	dedup, err := declareDevTableSchema(
+		`CREATE TABLE accounts (id TEXT PRIMARY KEY, email TEXT UNIQUE); CREATE UNIQUE INDEX by_email ON accounts (email);`,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("dedup declareDevTableSchema: %v", err)
+	}
+	if len(dedup.Indexes) != 1 {
+		t.Fatalf("expected deduplicated 1 index, got %q", dedup.Indexes)
 	}
 }
 

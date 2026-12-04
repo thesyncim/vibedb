@@ -49,13 +49,24 @@ func rf3RenderRetainedCreateTable(table sqldriver.TableInfo) (string, error) {
 		b.WriteString(path)
 		b.WriteByte(' ')
 		types := column.Types &^ sqlast.TypeNull
-		if types == sqlast.TypeAny {
+		if column.SQLType != "" {
+			b.WriteString(column.SQLType)
+		} else if types == sqlast.TypeAny {
 			b.WriteString("ANY")
 		} else {
 			b.WriteString(types.String())
 		}
 		if column.Required {
 			b.WriteString(" NOT NULL")
+		}
+		if def := strings.TrimSpace(column.DefaultSQL); def != "" && !strings.HasPrefix(strings.ToLower(def), "nextval(") {
+			b.WriteString(" DEFAULT ")
+			b.WriteString(def)
+		}
+		if gen := strings.TrimSpace(column.GeneratedExpr); gen != "" {
+			b.WriteString(" GENERATED ALWAYS AS (")
+			b.WriteString(gen)
+			b.WriteString(") STORED")
 		}
 	}
 	primary, err := rf3IndexPath(table.PrimaryKey)
@@ -64,7 +75,15 @@ func rf3RenderRetainedCreateTable(table sqldriver.TableInfo) (string, error) {
 	}
 	b.WriteString(", PRIMARY KEY (")
 	b.WriteString(primary)
-	b.WriteString("))")
+	b.WriteByte(')')
+	for _, chk := range table.Checks {
+		if trimmed := strings.TrimSpace(chk); trimmed != "" {
+			b.WriteString(", CHECK (")
+			b.WriteString(trimmed)
+			b.WriteByte(')')
+		}
+	}
+	b.WriteByte(')')
 	return b.String(), nil
 }
 
@@ -77,15 +96,58 @@ func rf3RetainedCreateTableMatches(text string, table sqldriver.TableInfo) bool 
 	if len(statement.CreateTable.PrimaryKey) == 1 {
 		primary = string(statement.CreateTable.PrimaryKey[0].AppendPointer(nil))
 	}
+	if primary != table.PrimaryKey || len(statement.CreateTable.Columns) != len(table.Columns) {
+		return false
+	}
 	columns := make([]sqldriver.ColumnInfo, 0, len(statement.CreateTable.Columns))
+	var gotChecks []string
 	for _, column := range statement.CreateTable.Columns {
-		columns = append(columns, sqldriver.ColumnInfo{Path: string(column.Path.AppendPointer(nil)),
-			Types: column.Type, Required: column.Required})
+		columns = append(columns, sqldriver.ColumnInfo{
+			Path:          string(column.Path.AppendPointer(nil)),
+			Types:         column.Type,
+			Required:      column.Required,
+			SQLType:       column.SQLType,
+			DefaultSQL:    strings.TrimSpace(column.DefaultSQL),
+			GeneratedExpr: strings.TrimSpace(column.GeneratedSQL),
+		})
+		if chk := strings.TrimSpace(column.CheckSQL); chk != "" {
+			gotChecks = append(gotChecks, chk)
+		}
+	}
+	for _, chk := range statement.CreateTable.CheckSQLs {
+		if trimmed := strings.TrimSpace(chk); trimmed != "" {
+			gotChecks = append(gotChecks, trimmed)
+		}
+	}
+	wantChecks := make([]string, 0, len(table.Checks))
+	for _, chk := range table.Checks {
+		if trimmed := strings.TrimSpace(chk); trimmed != "" {
+			wantChecks = append(wantChecks, trimmed)
+		}
+	}
+	slices.Sort(gotChecks)
+	slices.Sort(wantChecks)
+	if !slices.Equal(gotChecks, wantChecks) {
+		return false
 	}
 	want := slices.Clone(table.Columns)
 	slices.SortFunc(columns, func(a, b sqldriver.ColumnInfo) int { return strings.Compare(a.Path, b.Path) })
 	slices.SortFunc(want, func(a, b sqldriver.ColumnInfo) int { return strings.Compare(a.Path, b.Path) })
-	return primary == table.PrimaryKey && slices.Equal(columns, want)
+	for i := range columns {
+		a, b := columns[i], want[i]
+		if a.Path != b.Path || a.Types != b.Types || a.Required != b.Required ||
+			strings.TrimSpace(a.GeneratedExpr) != strings.TrimSpace(b.GeneratedExpr) {
+			return false
+		}
+		if a.SQLType != "" && b.SQLType != "" && !strings.EqualFold(a.SQLType, b.SQLType) {
+			return false
+		}
+		da, db := strings.TrimSpace(a.DefaultSQL), strings.TrimSpace(b.DefaultSQL)
+		if da != db && !(da == "" && strings.HasPrefix(strings.ToLower(db), "nextval(")) {
+			return false
+		}
+	}
+	return true
 }
 
 // The persisted startup manifest is the generation-zero provisioning input.

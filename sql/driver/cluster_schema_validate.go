@@ -60,7 +60,11 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 			return refuse(create.Pos, "a cluster table requires exactly one single-column PRIMARY KEY, which is its placement key")
 		}
 		if len(create.UniqueConstraints) != 0 {
-			return refuse(create.Pos, "UNIQUE constraints are not supported on the cluster endpoint: uniqueness across shards is not enforced")
+			for _, uq := range create.UniqueConstraints {
+				if len(uq) != 1 {
+					return refuse(create.Pos, "multi-column UNIQUE constraints are not supported on the cluster endpoint: a colocated unique global index is keyed by one column")
+				}
+			}
 		}
 		if len(create.CheckConstraints) != 0 {
 			for i := range create.CheckSQLs {
@@ -93,11 +97,24 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		if path == ClusterSchemaProvisioning {
 			return refuse(alter.Pos, "ALTER TABLE cannot be part of a provisioned table declaration")
 		}
-		if alter.Action != vibesql.AlterAddColumn {
-			return refuse(alter.Pos, "ALTER TABLE on the cluster endpoint supports only ADD COLUMN; "+
-				"DROP COLUMN, RENAME, ALTER COLUMN (TYPE, SET/DROP NOT NULL, SET/DROP DEFAULT), and ADD/DROP CONSTRAINT are not supported")
+		switch alter.Action {
+		case vibesql.AlterAddColumn:
+			return clusterColumnRefusal(text, &alter.Column, true)
+		case vibesql.AlterDropColumn, vibesql.AlterSetNotNull, vibesql.AlterDropNotNull, vibesql.AlterDropDefault, vibesql.AlterDropConstraint:
+			return nil
+		case vibesql.AlterSetDefault:
+			return validateClusterDefaultExpression(text, alter.Pos, &alter.Column)
+		case vibesql.AlterAddConstraint:
+			if alter.ForeignKey != nil {
+				return refuse(alter.Pos, "ALTER TABLE ADD CONSTRAINT FOREIGN KEY is not supported on the cluster endpoint: declare FOREIGN KEY on CREATE TABLE")
+			}
+			if alter.Column.CheckExpr == nil || strings.TrimSpace(alter.Column.CheckSQL) == "" {
+				return refuse(alter.Pos, "ALTER TABLE ADD CONSTRAINT on the cluster endpoint supports only CHECK constraints")
+			}
+			return validateClusterCheckExpression(text, alter.Pos, alter.Column.CheckSQL)
+		default:
+			return refuse(alter.Pos, "ALTER TABLE on the cluster endpoint supports ADD/DROP COLUMN, ALTER COLUMN (SET/DROP NOT NULL, SET/DROP DEFAULT), and ADD CHECK / DROP CONSTRAINT; RENAME and ALTER COLUMN TYPE are not supported")
 		}
-		return clusterColumnRefusal(text, &alter.Column, true)
 	case vibesql.KindCreateIndex:
 		index := statement.CreateIndex
 		if index == nil || !index.Unique {
@@ -122,9 +139,8 @@ func clusterColumnRefusal(text string, column *vibesql.ColumnDef, added bool) er
 		return vibesql.NewFeatureNotSupportedError(text, column.Pos,
 			what+" is not supported on the cluster endpoint: cluster writes do not apply or enforce it")
 	}
-	switch {
-	case column.Unique:
-		return refuse("a column UNIQUE constraint")
+	if column.Unique && added {
+		return refuse("a column UNIQUE constraint on ALTER TABLE ADD COLUMN")
 	}
 	if column.Serial != vibesql.SerialNone {
 		if added {

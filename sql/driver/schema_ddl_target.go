@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/schemachange"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -202,7 +205,11 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		created = append(created, path)
 		collection, err := durable.Create(file, durableOptions(candidate))
 		if err == nil && !truncate {
-			err = copyReplicatedSchemaRelation(ctx, &cut, replication.RelationID(ordinal+1), collection)
+			var checkMeta *tableMeta
+			if ordinal == 0 && len(meta.Checks) != 0 {
+				checkMeta = meta
+			}
+			err = copyReplicatedSchemaRelation(ctx, &cut, replication.RelationID(ordinal+1), collection, checkMeta)
 		}
 		if collection != nil {
 			err = errors.Join(err, collection.Close())
@@ -284,18 +291,165 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 		if definition.Table != name {
 			return false, false, ErrTableNotFound
 		}
+		alt := tree.AlterTable
+		if alt == nil {
+			return false, false, ErrReplicatedSchemaCatalogImage
+		}
+		if err := ValidateClusterSchemaStatement(statement.SQL(), tree, ClusterSchemaOnline); err != nil {
+			return false, false, err
+		}
 		prevSchema := meta.Schema
-		schema, noOp, err := compileAddedColumnSchema(
-			meta, definition.Field, definition.IfNotExists,
-		)
-		if err != nil || noOp {
-			return false, noOp, err
+		switch alt.Action {
+		case sqlast.AlterAddColumn:
+			schema, noOp, err := compileAddedColumnSchema(
+				meta, definition.Field, definition.IfNotExists,
+			)
+			if err != nil || noOp {
+				return false, noOp, err
+			}
+			nextSchema := schemaMetaFrom(schema)
+			if prevSchema != nil && nextSchema != nil {
+				preservePreviousFieldMetadata(prevSchema, nextSchema)
+			}
+			if nextSchema != nil && alt.Column.Path != nil {
+				colPtr := string(alt.Column.Path.AppendPointer(nil))
+				for i := range nextSchema.Fields {
+					if nextSchema.Fields[i].Path == colPtr {
+						nextSchema.Fields[i].ExactNumeric = alt.Column.ExactNumeric
+						nextSchema.Fields[i].SQLType = alt.Column.SQLType
+						break
+					}
+				}
+			}
+			meta.Schema = nextSchema
+		case sqlast.AlterDropColumn:
+			colPtr := definition.Field.Path
+			if colPtr == meta.PrimaryKey {
+				return false, false, fmt.Errorf("vibedb: ALTER TABLE cannot drop primary key column %q", colPtr)
+			}
+			for _, idx := range meta.Indexes {
+				if slices.Contains(idx.Paths, colPtr) {
+					return false, false, fmt.Errorf("%w: cannot drop indexed column %q of table %q", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name)
+				}
+			}
+			if genCol := columnReferencedByGenerated(meta, colPtr); genCol != "" {
+				return false, false, fmt.Errorf("%w: cannot drop column %q of table %q because generated column %q depends on it", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name, genCol)
+			}
+			for _, fk := range meta.ForeignKeys {
+				if slices.Contains(fk.Columns, colPtr) {
+					return false, false, fmt.Errorf("%w: cannot drop column %q of table %q because foreign key constraint %q depends on it", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name, fk.Name)
+				}
+			}
+			schema, noOp, err := compileMutatedColumnSchema(meta, colPtr, definition.IfExists, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+				return append(fields[:idx], fields[idx+1:]...), nil
+			})
+			if err != nil || noOp {
+				return false, noOp, err
+			}
+			nextSchema := schemaMetaFrom(schema)
+			if prevSchema != nil && nextSchema != nil {
+				preservePreviousFieldMetadata(prevSchema, nextSchema)
+			}
+			meta.Schema = nextSchema
+		case sqlast.AlterSetNotNull:
+			schema, noOp, err := compileMutatedColumnSchema(meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+				fields[idx].Required = true
+				fields[idx].Types &^= store.SchemaNull
+				return fields, nil
+			})
+			if err != nil || noOp {
+				return false, noOp, err
+			}
+			nextSchema := schemaMetaFrom(schema)
+			if prevSchema != nil && nextSchema != nil {
+				preservePreviousFieldMetadata(prevSchema, nextSchema)
+			}
+			meta.Schema = nextSchema
+		case sqlast.AlterDropNotNull:
+			if definition.Field.Path == meta.PrimaryKey {
+				return false, false, fmt.Errorf("vibedb: ALTER TABLE cannot drop NOT NULL on primary key column %q", definition.Field.Path)
+			}
+			schema, noOp, err := compileMutatedColumnSchema(meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+				fields[idx].Required = false
+				fields[idx].Types |= store.SchemaNull
+				return fields, nil
+			})
+			if err != nil || noOp {
+				return false, noOp, err
+			}
+			nextSchema := schemaMetaFrom(schema)
+			if prevSchema != nil && nextSchema != nil {
+				preservePreviousFieldMetadata(prevSchema, nextSchema)
+			}
+			meta.Schema = nextSchema
+		case sqlast.AlterSetDefault:
+			if meta.Schema == nil || alt.Column.Path == nil {
+				return false, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, definition.Field.Path)
+			}
+			ptr := string(alt.Column.Path.AppendPointer(nil))
+			found := false
+			for i := range meta.Schema.Fields {
+				if meta.Schema.Fields[i].Path != ptr {
+					continue
+				}
+				if meta.Schema.Fields[i].GeneratedExpr != "" {
+					return false, false, fmt.Errorf("vibedb: column %q is a generated column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
+				}
+				if meta.Schema.Fields[i].Identity != "" {
+					return false, false, fmt.Errorf("vibedb: column %q is an identity column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
+				}
+				meta.Schema.Fields[i].DefaultSQL = strings.TrimSpace(alt.Column.DefaultSQL)
+				meta.invalidateCompiledConstraints()
+				found = true
+				break
+			}
+			if !found {
+				return false, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
+			}
+		case sqlast.AlterDropDefault:
+			if meta.Schema == nil || alt.Column.Path == nil {
+				return false, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, definition.Field.Path)
+			}
+			ptr := string(alt.Column.Path.AppendPointer(nil))
+			found := false
+			for i := range meta.Schema.Fields {
+				if meta.Schema.Fields[i].Path != ptr {
+					continue
+				}
+				meta.Schema.Fields[i].DefaultSQL = ""
+				meta.invalidateCompiledConstraints()
+				found = true
+				break
+			}
+			if !found {
+				return false, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
+			}
+		case sqlast.AlterAddConstraint:
+			chkSQL := strings.TrimSpace(alt.Column.CheckSQL)
+			if chkSQL == "" {
+				return false, false, ErrReplicatedSchemaCatalogImage
+			}
+			meta.Checks = append(meta.Checks, chkSQL)
+			meta.invalidateCompiledConstraints()
+		case sqlast.AlterDropConstraint:
+			cname := alt.NewName
+			idx := -1
+			for i := range meta.ForeignKeys {
+				if meta.ForeignKeys[i].Name == cname {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				if definition.IfExists || alt.IfExists {
+					return false, true, nil
+				}
+				return false, false, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, cname, name)
+			}
+			meta.ForeignKeys = append(meta.ForeignKeys[:idx], meta.ForeignKeys[idx+1:]...)
+		default:
+			return false, false, ErrReplicatedSchemaCatalogImage
 		}
-		nextSchema := schemaMetaFrom(schema)
-		if prevSchema != nil && nextSchema != nil {
-			preservePreviousFieldMetadata(prevSchema, nextSchema)
-		}
-		meta.Schema = nextSchema
 	case sqlast.KindCreateIndex:
 		definition, err := statement.LowerIndex()
 		if err != nil {
@@ -348,7 +502,7 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 	return false, false, nil
 }
 
-func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.DataReadCut, id replication.RelationID, target *durable.Collection) error {
+func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.DataReadCut, id replication.RelationID, target *durable.Collection, checkMeta *tableMeta) error {
 	snapshot, ok := cut.Relation(id)
 	if !ok {
 		return ErrReplicatedSchemaCatalogImage
@@ -382,6 +536,11 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 		}
 		if !cut.OwnsKey(id, key) {
 			return nil
+		}
+		if checkMeta != nil && len(checkMeta.Checks) != 0 {
+			if err := validateCheckConstraints(checkMeta, value); err != nil {
+				return err
+			}
 		}
 		size := len(key) + len(value)
 		if size > target.MaxBatchBytes() {

@@ -15,8 +15,10 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -318,6 +320,7 @@ func gatewayDDLForwardResult(err error) gatewayDDLForwardResponse {
 	}
 	var unsupported *sqlast.FeatureNotSupportedError
 	var parse *sqlast.ParseError
+	var schemaViolation *store.SchemaViolationError
 	var diagnostic interface{ SQLState() string }
 	switch {
 	case errors.Is(err, durable.ErrCommitOutcomeUnknown):
@@ -327,6 +330,18 @@ func gatewayDDLForwardResult(err error) gatewayDDLForwardResponse {
 		if response.State == "40003" {
 			response.Status = "unknown"
 		}
+	case errors.As(err, &schemaViolation) && schemaViolation != nil:
+		if schemaViolation.NotNull() {
+			response.State = "23502"
+		} else {
+			response.State = "22P02"
+		}
+	case errors.Is(err, sqldriver.ErrCheckViolation):
+		response.State = "23514"
+	case errors.Is(err, query.ErrUndefinedColumn):
+		response.State = "42703"
+	case errors.Is(err, sqldriver.ErrConstraintNotFound):
+		response.State = "42704"
 	case errors.Is(err, gateway.ErrReplicatedUnauthorized):
 		response.State = "42501"
 	case errors.Is(err, sqldriver.ErrTableExists):

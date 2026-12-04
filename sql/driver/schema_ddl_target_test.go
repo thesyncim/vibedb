@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -373,4 +374,167 @@ func TestReplicatedSchemaDDLTargetCleansFailedBuildAndRejectsConcurrentApply(t *
 			}
 		})
 	}
+}
+
+func TestReplicatedSchemaDDLTargetExpandedAlterTable(t *testing.T) {
+	openSeeded := func(t *testing.T, createDDL string, docs []string) (*Database, ReplicatedShardStoreIdentity, *ReplicatedApply) {
+		t.Helper()
+		dir := t.TempDir()
+		path := filepath.Join(dir, "catalog.vdb")
+		binding := testReplicatedBinding(31)
+		db, err := InitializeShardStore(path, ShardStoreBinding{
+			Distribution:         distribution.DistributionName(binding.Distribution),
+			Shard:                distribution.ShardID(binding.Shard),
+			AllocationGeneration: distribution.ShardAllocationGeneration(binding.AllocationGeneration),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		sess, err := db.NewSession(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := testRuntimeExec(sess, createDDL, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := sess.Close(); err != nil {
+			t.Fatal(err)
+		}
+		base := requireReplicatedShardStoreBind(t, db, binding, "docs")
+		claim, _, err := db.OpenReplicatedApply(base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = claim.Close() })
+		if _, err := claim.InstallSnapshot(testReplicatedApplyBootstrap()); err != nil {
+			t.Fatal(err)
+		}
+		epoch := applyReplicatedApplySessionOpen(t, claim, base, 2)
+		var mutations []replication.Mutation
+		for _, doc := range docs {
+			raw := []byte(doc)
+			mutations = append(mutations, replication.Mutation{
+				Kind:  replication.MutationPut,
+				Key:   testReplicatedApplyKey(t, db, raw),
+				Value: raw,
+			})
+		}
+		if len(mutations) > 0 {
+			cmd, err := replication.AppendCommand(nil, testReplicatedApplyCommandValue(base, epoch, 2, mutations))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := claim.ApplyNormal(testReplicatedApplyMeta(3), cmd); err != nil {
+				t.Fatal(err)
+			}
+			if result := completionResultCode(t, claim, cmd); result != replicatedstate.ResultApplied {
+				t.Fatalf("seed result=%d", result)
+			}
+		}
+		return db, base, claim
+	}
+
+	t.Run("set-drop-default-and-drop-not-null", func(t *testing.T) {
+		_, _, claim := openSeeded(t,
+			`CREATE TABLE docs (id TEXT PRIMARY KEY, score INTEGER NOT NULL, note TEXT)`,
+			[]string{`{"id":"1","score":10,"note":"ok"}`},
+		)
+		target, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs ALTER COLUMN note SET DEFAULT 'none'`)
+		if err != nil {
+			t.Fatalf("SET DEFAULT failed: %v", err)
+		}
+		cat, _, err := openReplicatedSchemaCatalogImage(target.Catalog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotDefault string
+		for _, f := range cat.Tables["docs"].Schema.Fields {
+			if f.Path == "/note" {
+				gotDefault = f.DefaultSQL
+			}
+		}
+		if gotDefault != "'none'" {
+			t.Fatalf("DefaultSQL = %q, want 'none'", gotDefault)
+		}
+		target2, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs ALTER COLUMN score DROP NOT NULL`)
+		if err != nil {
+			t.Fatalf("DROP NOT NULL failed: %v", err)
+		}
+		cat2, _, err := openReplicatedSchemaCatalogImage(target2.Catalog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range cat2.Tables["docs"].Schema.Fields {
+			if f.Path == "/score" && f.Required {
+				t.Fatalf("DROP NOT NULL left score Required=true")
+			}
+		}
+	})
+
+	t.Run("set-not-null-validates-existing-rows", func(t *testing.T) {
+		_, _, claim := openSeeded(t,
+			`CREATE TABLE docs (id TEXT PRIMARY KEY, note TEXT)`,
+			[]string{`{"id":"1","note":null}`},
+		)
+		if _, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs ALTER COLUMN note SET NOT NULL`); err == nil {
+			t.Fatal("SET NOT NULL succeeded despite existing NULL row")
+		}
+		_, _, claimOK := openSeeded(t,
+			`CREATE TABLE docs (id TEXT PRIMARY KEY, note TEXT)`,
+			[]string{`{"id":"1","note":"present"}`},
+		)
+		if _, err := claimOK.BuildReplicatedSchemaDDLTarget(t.Context(), claimOK.Applied(), `ALTER TABLE docs ALTER COLUMN note SET NOT NULL`); err != nil {
+			t.Fatalf("SET NOT NULL failed on valid rows: %v", err)
+		}
+	})
+
+	t.Run("add-check-validates-existing-rows", func(t *testing.T) {
+		_, _, claimBad := openSeeded(t,
+			`CREATE TABLE docs (id TEXT PRIMARY KEY, score INTEGER NOT NULL)`,
+			[]string{`{"id":"1","score":-5}`},
+		)
+		_, err := claimBad.BuildReplicatedSchemaDDLTarget(t.Context(), claimBad.Applied(), `ALTER TABLE docs ADD CONSTRAINT pos CHECK (score > 0)`)
+		if !errors.Is(err, ErrCheckViolation) {
+			t.Fatalf("ADD CONSTRAINT CHECK on bad row = %v, want ErrCheckViolation", err)
+		}
+		_, _, claimGood := openSeeded(t,
+			`CREATE TABLE docs (id TEXT PRIMARY KEY, score INTEGER NOT NULL)`,
+			[]string{`{"id":"1","score":5}`},
+		)
+		target, err := claimGood.BuildReplicatedSchemaDDLTarget(t.Context(), claimGood.Applied(), `ALTER TABLE docs ADD CONSTRAINT pos CHECK (score > 0)`)
+		if err != nil {
+			t.Fatalf("ADD CONSTRAINT CHECK on good row failed: %v", err)
+		}
+		cat, _, err := openReplicatedSchemaCatalogImage(target.Catalog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cat.Tables["docs"].Checks) != 1 || cat.Tables["docs"].Checks[0] != "score > 0" {
+			t.Fatalf("Checks = %q, want [score > 0]", cat.Tables["docs"].Checks)
+		}
+	})
+
+	t.Run("drop-column", func(t *testing.T) {
+		_, _, claim := openSeeded(t,
+			`CREATE TABLE docs (id TEXT PRIMARY KEY, score INTEGER, extra TEXT)`,
+			[]string{`{"id":"1","score":1,"extra":"bye"}`},
+		)
+		if _, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs DROP COLUMN id`); err == nil {
+			t.Fatal("DROP COLUMN primary key succeeded")
+		}
+		target, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs DROP COLUMN extra`)
+		if err != nil {
+			t.Fatalf("DROP COLUMN extra failed: %v", err)
+		}
+		cat, _, err := openReplicatedSchemaCatalogImage(target.Catalog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range cat.Tables["docs"].Schema.Fields {
+			if f.Path == "/extra" {
+				t.Fatal("DROP COLUMN left /extra in schema")
+			}
+		}
+	})
 }

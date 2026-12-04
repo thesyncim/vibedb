@@ -75,6 +75,14 @@ func validateReplicatedChildSchemaDefinition(table, primaryKey, createTable stri
 	if err := ValidateClusterSchemaStatement(createTable, base, ClusterSchemaProvisioning); err != nil {
 		return fmt.Errorf("%w: %w", ErrReplicatedShardStoreProfile, err)
 	}
+	if len(base.CreateTable.UniqueConstraints) != 0 {
+		return fmt.Errorf("%w: shard base CREATE TABLE must lower UNIQUE constraints into global index relations", ErrReplicatedShardStoreProfile)
+	}
+	for i := range base.CreateTable.Columns {
+		if base.CreateTable.Columns[i].Unique {
+			return fmt.Errorf("%w: shard base CREATE TABLE must lower column UNIQUE constraint into a global index relation", ErrReplicatedShardStoreProfile)
+		}
+	}
 	prepared, err := query.PrepareParsedDML(createTable, base)
 	if err != nil {
 		return fail()
