@@ -11,7 +11,7 @@ keep binaries, documentation, and data directories on the same build.
 | Interface | Current scope | Primary boundary |
 | --- | --- | --- |
 | Native Go (`vibedb`) | JSON collections, exact indexes, `tin` full-text indexes, typed queries, serializable transactions, space reclaimed inline at commit and checkpoint with file tail truncation (no background compactor) | API and disk format can change |
-| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with slab-packed key arena, raw `tinF` streaming copy, `io.ReaderAt` `SealedReader` streaming, incremental overflow-doc leaf diffing, bounded pattern expansion (`MaxPatternExpansionTerms = 4096`), UTF-8 highlighting/snippets, weighted `MultiFieldIndex` BM25F, and offline `Verify()` sidecar/skip-index integrity checks | Per-generation delta overlay copies key/slot tables; transactions with staged writes reject `==>` |
+| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with slab-packed key arena, COW immutable base key/slot tables across derived generations, raw `tinF` streaming copy, `io.ReaderAt` `SealedReader` streaming, incremental overflow-doc leaf diffing, staged-transaction overlay `==>` search (`ParseTINQLWithOverlay`), bounded pattern expansion (`MaxPatternExpansionTerms = 4096`), UTF-8 highlighting/snippets, weighted `MultiFieldIndex` BM25F, and offline `Verify()` sidecar/skip-index integrity checks | Durable saves rewrite the sidecar; old snapshots older than later writes rebuild by scan |
 | Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
 | `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, transactions, savepoints (`COPY` exists only on the wire) | Bounded dialect; see [SQL reference](reference/sql.md) |
 | PostgreSQL wire (`pgwire`) | v3 simple and extended protocol, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `idle_session_timeout` (idle sessions are never closed by default), `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend`; real-driver CI with `pgx`/`lib/pq`/`psql` (embedded) and `pgx` (cluster endpoint) | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility; plain projections are typed `json`; the cluster endpoint has a narrower DDL and transaction surface ([PostgreSQL wire](api/pgwire.md)) |
@@ -58,27 +58,40 @@ See [durability](durability.md) for per-platform sync barriers.
 
 ## Known limitations
 
-- **Point-in-time restore:** The Raft log archive (`-pitr-archive-dir`,
+- **Point-in-time restore & HLC-consistent backups:** The Raft log archive (`-pitr-archive-dir`,
   `-pitr-s3-bucket`) stores committed entries per node, `vibedb cluster pitr export`
   exports them, and `vibedb cluster pitr restore` replays archived `"VPIT"`
   entries onto a restored base snapshot up to a target timestamp/LSN
-  (`internal/pitr`). Data written before archiving began is absent from the
-  archive, and cluster-wide live backups remain per-group `ReadIndex` cuts
+  (`internal/pitr`). `internal/clusterbackup` additionally supports HLC-coordinated
+  consistent live snapshots (`ChooseConsistentTimestamp`, `CollectConsistentLive`,
+  `ConsistentCertificate`) that pin all shard groups to one shared HLC timestamp
+  with a cryptographically chained consistency sidecar. Data written before
+  archiving began is absent from the archive
   ([Raft log archiving](operations/backup-restore.md#raft-log-archiving-and-wal-export)).
 
-- **Cluster PostgreSQL endpoint:** DDL is `CREATE TABLE` with one
-  single-column primary key, types, `NOT NULL`, literal/expression `DEFAULT`,
-  and column/table `CHECK` constraints, plus `ADD COLUMN`, non-unique indexes,
-  durable views, `DROP`, and `TRUNCATE`; `UNIQUE`, foreign keys,
-  `SERIAL`/identity/generated columns, sequences, online unique indexes, and
-  other `ALTER TABLE` actions are refused with `0A000`, and only virtual
-  `pg_catalog` tables and discovery shims exist. Interactive multi-shard
-  `BEGIN ... COMMIT` / `ROLLBACK` transactions are covered by process-level
-  restart fault testing (`TestPostgreSQLDevInteractiveMultiShardTxnProcessFault`).
-  Plain projections default to `json` (`OID 114`) or emit native PostgreSQL
-  OIDs (`text`, `int8`, `float8`, `bool`) under `SET vibedb.typed_results = on`.
-  A transaction block commits at most 64 written rows per table per shard group
-  and `COPY FROM` at most 64 rows (`54000` past it).
+- **Cluster PostgreSQL endpoint:** DDL supports `CREATE TABLE` with one
+  single-column primary key, column types, `NOT NULL`, literal/expression `DEFAULT`,
+  column/table `CHECK` constraints, `GENERATED ALWAYS AS (...) STORED`,
+  `SERIAL`/`BIGSERIAL`/`SMALLSERIAL` and `GENERATED ALWAYS/BY DEFAULT AS IDENTITY`
+  (HLC-64 monotonic ID generator), single-column `UNIQUE` (lowered to colocated
+  global unique index relations), single-column `FOREIGN KEY`
+  (`RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`), expanded `ALTER TABLE`
+  (`ADD/DROP COLUMN`, `SET/DROP NOT NULL`, `SET/DROP DEFAULT`, `ADD CHECK`,
+  `DROP CONSTRAINT`), non-unique indexes, durable views, `DROP`, and `TRUNCATE`,
+  plus queryable `pg_catalog.*` virtual tables. Standalone sequences,
+  multi-column PK/UNIQUE/FK, online `CREATE UNIQUE INDEX` on populated tables,
+  `ALTER TABLE RENAME`, and `ALTER COLUMN TYPE` are refused with `0A000`.
+  Interactive multi-shard `BEGIN ... COMMIT` / `ROLLBACK` transactions are
+  covered by process-level restart fault testing
+  (`TestPostgreSQLDevInteractiveMultiShardTxnProcessFault`). Plain projections
+  default to `json` (`OID 114`) or emit native PostgreSQL text and binary wire
+  OIDs (`text`, `int8`, `float8`, `bool`, `date`, `time`, `timestamp`,
+  `timestamptz`, `uuid`, `bytea`, `numeric`) under
+  `SET vibedb.typed_results = on`. A transaction block commits at most 64
+  written rows per table per shard group; default autocommit `COPY FROM` stays
+  strictly atomic at 64 rows (`54000` past it), while
+  `SET vibedb.copy_chunk_rows = N` streams and commits multi-chunk loads past
+  64 rows in O(1) memory.
 
 - **Failed online DDL:** `SchemaRolloutController.Execute` invokes
   `AbortSchemaRollout` when a schema rollout fails before authorization
@@ -102,12 +115,13 @@ See [durability](durability.md) for per-platform sync barriers.
   a tombstone bitset, and background compaction folds them back to disk
   (sampled peak heap per compaction at 100,000 documents: 44.4 MB for a
   3,356-row delta, 57.8 MB for 50,188 rows; `BenchmarkTinCompactionPeakHeap`,
-  Apple M4 Max, see [search](api/search.md)). Every
-  durable save still rewrites the whole sidecar; each derived generation
-  copies the key, slot, and key-to-ordinal tables and its parent's delta
-  index and df memo; a query on a snapshot older than a later write builds
-  by full scan; and a superseded base file stays open until the last
-  cache entry, snapshot, or pending save or compaction holding a build
+  Apple M4 Max, see [search](api/search.md)). Every durable save still rewrites
+  the whole sidecar; derived generations share immutable base key/slot slices
+  via copy-on-write overlays (O(delta) per derivation) and flatten on
+  compaction; `==>` full-text search works inside uncommitted transactions with
+  staged writes via dictionary-union overlays; a query on a snapshot older than
+  a later write builds by full scan; and a superseded base file stays open until
+  the last cache entry, snapshot, or pending save or compaction holding a build
   over it releases it ([search](api/search.md#limitations)).
 - **Online splits:** Linux launcher-qualified (`dev-hot-split.yml`): one
   split of a PK-only base relation; on the default table, a split, a split
@@ -135,9 +149,12 @@ See [durability](durability.md) for per-platform sync barriers.
   before admission. A split waits at its seal step while the source holds an
   exactly-once session other than its own. The controller admits one split or move per pressure
   cut, using an anti-starvation `CandidatePlanner` so an unplannable hot shard no longer
-  blocks other eligible sources in the same catalog generation. Any other catalog publication (including
-  `CREATE TABLE`) between a split's admission and its own publication leaves
-  that split unable to finish
+  blocks other eligible sources in the same catalog generation.
+  `splitcontroller.Plan.RebaseUnrelatedCatalog` allows in-flight splits to
+  rebase across unrelated catalog publications (including `CREATE TABLE` on
+  another distribution) when the split's own distribution manifest is
+  unchanged, and `SelectSourceLeaderReplica` follows the highest-term elected
+  leader across source leadership handoffs
   ([limitations](design/topology-changes.md#limitations)). A split cannot relieve a single hot key; it is
   reported by `vibedb_hot_shard_unsplittable_sources` and no action is
   admitted ([topology changes](design/topology-changes.md#limitations)).
@@ -232,20 +249,23 @@ See [durability](durability.md) for per-platform sync barriers.
   watermarks in the gateway, `serve-node`, and `serve-rf3`. On Linux it
   samples resident anonymous memory, derives its watermark and the Go soft
   memory limit from the cgroup limit, and fails startup when listener caps
-  cannot fit in `RLIMIT_NOFILE`. With a finite memory bound the node also
-  enforces one memory plan on admitted work: SQL reads reserve their result
-  and workspace growth from a query share and fail with SQLSTATE
-  `53200` when it is full, and a sample above the watermark cancels the
-  largest running statements that hold at least 1 MiB; watermark refusals
-  reach PostgreSQL clients as `53200` (memory) or `53100` (free disk) whether
-  the gateway or an RF3 shard refused. Both RF3 system/capture collections and
-  overlay-backed SQL tables shrink their read-cache arena and overlay fold
-  window down to their bounded minimum to fit `SharePageCache` (grants are not
-  rebalanced while collections stay open), and `.tin` full-text index builds
-  and compactions reserve from `ShareQuery` in `nodemem.Installed()`. Live
-  container limit resizes are picked up via `RefreshCgroupMemoryLimit()`. Raft
-  and connection buffers are reported against the plan, and Go runtime overhead
-  remains covered by headroom. Free-disk limits remain admission control only
+  cannot fit in `RLIMIT_NOFILE`. With a finite memory bound the node enforces
+  all four shares of one memory plan (`SharePageCache`, `ShareQuery`,
+  `ShareRaft`, `ShareConnections`): SQL reads and `.tin` full-text index
+  builds/compactions reserve from `ShareQuery` and fail with SQLSTATE `53200`
+  when full; PostgreSQL sessions reserve `SessionBaseBytes` (256 KiB) plus
+  retained prepared-statement and portal buffers from `ShareConnections`
+  (leaving `CancelRequest` unblocked); Raft groups reserve baseline state via
+  recovery-safe `ReserveAtLeast` and dynamic inflight proposal batches via
+  `TryReserve` against `ShareRaft`; and both RF3 system/capture collections and
+  overlay-backed SQL tables shrink to fit `SharePageCache` while evicting clean
+  unpinned pages back to the OS (`MADV_DONTNEED`) under share pressure or
+  watermark trips alongside cancelling the largest running SQL reads that hold
+  at least 1 MiB. Watermark refusals reach PostgreSQL clients as `53200`
+  (memory) or `53100` (free disk, checked at admission, before streaming
+  `COPY FROM` chunks, and before online compaction) whether the gateway or an
+  RF3 shard refused. Live container limit resizes are picked up via
+  `RefreshCgroupMemoryLimit()`. Go runtime overhead remains covered by headroom,
   and outbound connection pools are not budgeted. The
   [node memory qualification](../.github/workflows/node-memory.yml) boots
   `cluster dev` with 50 tables under a container memory limit and, under a

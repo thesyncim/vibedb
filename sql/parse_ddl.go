@@ -976,9 +976,8 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 		}
 		return 0, SerialNone, false, "", p.errfAt(pos, "unknown type %q: the types are NULL, BOOL, NUMBER, INTEGER, STRING, ARRAY, OBJECT, and ANY", p.tok.text)
 	}
-	upperName := string(name)
 	var serial SerialKind
-	switch upperName {
+	switch string(name) {
 	case "SMALLSERIAL", "SERIAL2":
 		serial = SerialSmall
 	case "SERIAL", "SERIAL4":
@@ -986,26 +985,37 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 	case "BIGSERIAL", "SERIAL8":
 		serial = SerialBig
 	}
-	exactNumeric := upperName == "NUMERIC" || upperName == "DECIMAL" || upperName == "MONEY"
+	exactNumeric := string(name) == "NUMERIC" || string(name) == "DECIMAL" || string(name) == "MONEY"
 	var sqlType string
-	switch upperName {
-	case "DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "UUID", "BYTEA":
-		sqlType = upperName
-	case "DATETIME":
+	switch string(name) {
+	case "DATE":
+		sqlType = "DATE"
+	case "TIME":
+		sqlType = "TIME"
+	case "TIMESTAMP", "DATETIME":
 		sqlType = "TIMESTAMP"
+	case "TIMESTAMPTZ":
+		sqlType = "TIMESTAMPTZ"
+	case "UUID":
+		sqlType = "UUID"
+	case "BYTEA":
+		sqlType = "BYTEA"
 	case "NUMERIC", "DECIMAL", "MONEY":
 		sqlType = "NUMERIC"
 	}
+	isDouble := string(name) == "DOUBLE"
+	isCharacter := string(name) == "CHARACTER"
+	isTimestampOrTime := string(name) == "TIMESTAMP" || string(name) == "TIME"
+	isTimestamp := string(name) == "TIMESTAMP"
 	p.advance()
 	// Handle standard PostgreSQL multi-word type spellings:
 	// DOUBLE PRECISION, CHARACTER VARYING, BIT VARYING,
 	// TIMESTAMP/TIME [WITH|WITHOUT TIME ZONE].
-	switch upperName {
-	case "DOUBLE":
+	if isDouble {
 		if tokenTextEqual(p.tok, "PRECISION") {
 			p.advance()
 		}
-	case "CHARACTER":
+	} else if isCharacter {
 		if tokenTextEqual(p.tok, "VARYING") {
 			p.advance()
 		}
@@ -1028,7 +1038,7 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 			return 0, SerialNone, false, "", err
 		}
 	}
-	if upperName == "TIMESTAMP" || upperName == "TIME" {
+	if isTimestampOrTime {
 		if tokenTextEqual(p.tok, "WITH") || tokenTextEqual(p.tok, "WITHOUT") {
 			withTZ := tokenTextEqual(p.tok, "WITH")
 			p.advance()
@@ -1040,7 +1050,7 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 				return 0, SerialNone, false, "", p.errHere("expected ZONE after TIME")
 			}
 			p.advance()
-			if upperName == "TIMESTAMP" && withTZ {
+			if isTimestamp && withTZ {
 				sqlType = "TIMESTAMPTZ"
 			}
 		}
