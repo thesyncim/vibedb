@@ -145,7 +145,7 @@ func freshTinSearchKeys(t *testing.T, c *Collection, query string) []string {
 	}
 	var keys []string
 	for _, hit := range ix.Score(q, 1000, nil) {
-		keys = append(keys, string(build.keys[hit.Doc]))
+		keys = append(keys, string(build.keyAt(uint64(hit.Doc))))
 	}
 	slices.Sort(keys)
 	return keys

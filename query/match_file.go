@@ -7,6 +7,9 @@ import (
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Full-text (==>) binding for durable snapshots.
@@ -190,11 +193,12 @@ func (p *plan) bindFileMatches(
 	return nil
 }
 
-// bindFileOverlayMatches binds ==> over the driving snapshot only. The
-// overlay path carries no database cut and rejects joins, so join and mark
-// inner plans with ==> stay statement errors here. A non-empty overlay
-// would hide staged terms from parse-time wildcard and fuzzy expansions —
-// a recall gap, not a slowdown — so it refuses loudly instead.
+// bindFileOverlayMatches binds ==> over the driving snapshot plus any staged
+// transaction writes in overlay. When overlay has pending rows, each matched
+// path's staged text is indexed into a small temporary tin.Index so parse-time
+// wildcard/fuzzy/range/regex expansions see uncommitted terms, while base-only
+// candidate mask pruning is bypassed (matchTinRouter = nil) so per-row matching
+// evaluates every committed and staged row accurately.
 func (p *plan) bindFileOverlayMatches(
 	w *Workspace,
 	snapshot *durable.Snapshot,
@@ -213,11 +217,7 @@ func (p *plan) bindFileOverlayMatches(
 	if snapshot == nil {
 		return fmt.Errorf("query: ==> full-text match needs a durable snapshot")
 	}
-	if overlay != nil && fileOverlayHasContent(overlay) {
-		return fmt.Errorf(
-			"query: ==> full-text match is not supported over a staged-write overlay with pending writes; flush it first",
-		)
-	}
+	hasPending := overlay != nil && fileOverlayHasContent(overlay)
 	// Overlays never serve segments either; see bindFileMatches.
 	w.matchShards = w.matchShards[:0]
 	w.matchPatterns = w.matchPatterns[:0]
@@ -246,15 +246,154 @@ func (p *plan) bindFileOverlayMatches(
 	// Same cross-backend hygiene as bindFileMatches: no stale heap index
 	// may survive on a Workspace the file path reuses.
 	w.matchIndexes = w.matchIndexes[:0]
-	w.matchTinRouter = snapshot.PrimaryRouter()
+	if hasPending {
+		// Disable base-only candidate mask pruning when staged rows exist so
+		// staged inserts/updates are never skipped; SCORE() still reads matchTinBuilds.
+		w.matchTinRouter = nil
+	} else {
+		w.matchTinRouter = snapshot.PrimaryRouter()
+	}
 	queries := w.matchQueries
-	if err := bindFilePredMatches(
-		p.where, p, fileTinResolver(snapshot), queries, w.matchTinBuilds,
+	var stagedByPath map[string]*tin.Index
+	if hasPending {
+		stagedByPath = buildStagedOverlayTinIndexes(p.where, p, overlay)
+	}
+	if err := bindFilePredMatchesWithOverlay(
+		p.where, p, fileTinResolver(snapshot), stagedByPath, queries, w.matchTinBuilds,
 	); err != nil {
 		return err
 	}
 	w.eval.bindMatches(queries)
 	return nil
+}
+
+func bindFilePredMatchesWithOverlay(
+	pd *compiledPredicate,
+	owner *plan,
+	resolve func(path string) (*durable.TinBuild, error),
+	stagedByPath map[string]*tin.Index,
+	queries []tin.Query,
+	builds []*durable.TinBuild,
+) error {
+	if pd == nil {
+		return nil
+	}
+	if pd.kind == predMatch {
+		if pd.col < 0 || pd.col >= len(owner.valuePaths) || pd.slot < 0 || pd.slot >= len(queries) ||
+			pd.slot >= len(builds) {
+			return fmt.Errorf("query: ==> node names an uncompiled path or slot")
+		}
+		path := owner.valuePaths[pd.col].indexPath()
+		build, err := resolve(path)
+		if err != nil {
+			if errors.Is(err, store.ErrIndexNotFound) {
+				return fmt.Errorf(
+					"query: ==> over %s requires a tin index over that path (CREATE INDEX ... USING tin)",
+					path,
+				)
+			}
+			return err
+		}
+		if !build.Ready() {
+			return fmt.Errorf(
+				"query: ==> over %s requires a tin index over that path (CREATE INDEX ... USING tin)",
+				path,
+			)
+		}
+		var extra *tin.Index
+		if stagedByPath != nil {
+			extra = stagedByPath[path]
+		}
+		q, err := build.ParseTINQLWithOverlay(pd.pattern, extra)
+		if err != nil {
+			return fmt.Errorf("query: ==> over %s: invalid TINQL query: %v", path, err)
+		}
+		queries[pd.slot] = q
+		builds[pd.slot] = build
+	}
+	for _, kid := range pd.kids {
+		if err := bindFilePredMatchesWithOverlay(kid, owner, resolve, stagedByPath, queries, builds); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// buildStagedOverlayTinIndexes builds small in-memory tin indexes over staged
+// overlay documents for every ==> path referenced by pd so dictionary-expanded
+// queries (wildcard, fuzzy, range, regex) include terms introduced by pending
+// transaction writes.
+func buildStagedOverlayTinIndexes(pd *compiledPredicate, owner *plan, overlay FileOverlay) map[string]*tin.Index {
+	type target struct {
+		path string
+		ptr  vibejson.CompiledPointer
+		ix   *tin.Index
+	}
+	var targets []target
+	seen := make(map[string]struct{})
+	var collect func(node *compiledPredicate)
+	collect = func(node *compiledPredicate) {
+		if node == nil {
+			return
+		}
+		if node.kind == predMatch && node.col >= 0 && node.col < len(owner.valuePaths) {
+			path := owner.valuePaths[node.col].indexPath()
+			if _, ok := seen[path]; !ok {
+				seen[path] = struct{}{}
+				if ptr, err := vibejson.CompilePointer(path); err == nil {
+					targets = append(targets, target{path: path, ptr: ptr, ix: tin.NewIndex()})
+				}
+			}
+		}
+		for _, kid := range node.kids {
+			collect(kid)
+		}
+	}
+	collect(pd)
+	if len(targets) == 0 {
+		return nil
+	}
+	var nextDoc tin.DocID
+	entries := make([]vibejson.IndexEntry, 64)
+	var textBuf []byte
+	indexDoc := func(raw []byte) error {
+		doc, err := vibejson.BuildIndex(raw, entries[:cap(entries)])
+		if errors.Is(err, document.ErrIndexFull) {
+			need, reqErr := vibejson.RequiredIndexEntries(raw)
+			if reqErr != nil {
+				return nil
+			}
+			entries = make([]vibejson.IndexEntry, need)
+			doc, err = vibejson.BuildIndex(raw, entries)
+		}
+		if err != nil {
+			return nil
+		}
+		docID := nextDoc
+		nextDoc++
+		for i := range targets {
+			cell, found, err := doc.PointerCompiled(targets[i].ptr)
+			if err != nil || !found {
+				continue
+			}
+			if rawText, ok := cell.StringBytes(); ok {
+				targets[i].ix.Add(docID, byteview.String(rawText))
+			} else if buf, ok := cell.AppendText(textBuf[:0]); ok {
+				textBuf = buf
+				targets[i].ix.Add(docID, byteview.String(textBuf))
+			}
+		}
+		return nil
+	}
+	_ = overlay.RangeInserts(indexDoc)
+	_ = overlay.RangePresent(indexDoc)
+	out := make(map[string]*tin.Index, len(targets))
+	for _, t := range targets {
+		if t.ix.Docs() > 0 {
+			out[t.path] = t.ix
+		}
+	}
+	return out
 }
 
 // planHasMatch reports whether any ==> node sits under pl.

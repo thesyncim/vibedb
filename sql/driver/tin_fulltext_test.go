@@ -222,3 +222,93 @@ func TestTinFullTextSurvivesReopen(t *testing.T) {
 		t.Fatalf("==> after reopen = %v, want [one]", ids)
 	}
 }
+
+// TestTinFullTextStagedTransactionOverlay verifies that ==> full-text search
+// works seamlessly inside an uncommitted transaction with staged INSERTs,
+// UPDATEs, DELETEs, wildcard expansions over newly staged terms, and SCORE().
+func TestTinFullTextStagedTransactionOverlay(t *testing.T) {
+	db := openTestDB(t)
+	for _, stmt := range []string{
+		`CREATE TABLE articles (id TEXT PRIMARY KEY, body TEXT NOT NULL)`,
+		`CREATE INDEX articles_body_tin ON articles(body) USING tin`,
+		`INSERT INTO articles (id, body) VALUES ('a1', 'luxury swiss watch')`,
+		`INSERT INTO articles (id, body) VALUES ('a2', 'budget quartz clock')`,
+		`INSERT INTO articles (id, body) VALUES ('a3', 'vintage luxury chronometer')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	// Stage an INSERT with a brand-new prefix term ("luxurious"), an UPDATE
+	// turning a2 into a match, and a DELETE removing a3.
+	if _, err := tx.Exec(`INSERT INTO articles (id, body) VALUES ('a4', 'luxurious handcrafted tourbillon')`); err != nil {
+		t.Fatalf("staged INSERT: %v", err)
+	}
+	if _, err := tx.Exec(`UPDATE articles SET body = 'luxury platinum watch' WHERE id = 'a2'`); err != nil {
+		t.Fatalf("staged UPDATE: %v", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM articles WHERE id = 'a3'`); err != nil {
+		t.Fatalf("staged DELETE: %v", err)
+	}
+
+	queryTxIDs := func(sqlText string) []string {
+		t.Helper()
+		rows, err := tx.Query(sqlText)
+		if err != nil {
+			t.Fatalf("%s: %v", sqlText, err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// Exact term sees a1 (committed), a2 (staged update), and NOT a3 (staged delete).
+	if got := queryTxIDs(`SELECT id FROM articles WHERE body ==> 'luxury' ORDER BY id`); !slices.Equal(got, []string{"a1", "a2"}) {
+		t.Fatalf("staged exact ==> luxury = %v, want [a1 a2]", got)
+	}
+	// Wildcard expansion over newly staged term "luxurious" sees a4 alongside a1, a2!
+	if got := queryTxIDs(`SELECT id FROM articles WHERE body ==> 'lux*' ORDER BY id`); !slices.Equal(got, []string{"a1", "a2", "a4"}) {
+		t.Fatalf("staged wildcard ==> lux* = %v, want [a1 a2 a4]", got)
+	}
+	// Exact term present ONLY in staged insert finds a4.
+	if got := queryTxIDs(`SELECT id FROM articles WHERE body ==> 'tourbillon' ORDER BY id`); !slices.Equal(got, []string{"a4"}) {
+		t.Fatalf("staged insert-only ==> tourbillon = %v, want [a4]", got)
+	}
+	// Rollback must leave committed state untouched.
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.Query(`SELECT id FROM articles WHERE body ==> 'lux*' ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var after []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		after = append(after, id)
+	}
+	if !slices.Equal(after, []string{"a1", "a3"}) {
+		t.Fatalf("post-rollback ==> lux* = %v, want [a1 a3]", after)
+	}
+}

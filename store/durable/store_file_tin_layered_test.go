@@ -238,24 +238,25 @@ func assertLayeredDurableParity(t *testing.T, c *Collection, snap *Snapshot, lab
 			}
 			gotMatch := make([]string, 0, len(ids))
 			for _, id := range ids {
-				gotMatch = append(gotMatch, string(build.keys[id]))
+				gotMatch = append(gotMatch, string(build.keyAt(uint64(id))))
 			}
 			var wantMatch []string
 			for _, id := range freshIx.Match(qf, nil) {
-				wantMatch = append(wantMatch, string(fresh.keys[id]))
+				wantMatch = append(wantMatch, string(fresh.keyAt(uint64(id))))
 			}
 			sort.Strings(gotMatch)
 			sort.Strings(wantMatch)
 			if !slices.Equal(gotMatch, wantMatch) && !(len(gotMatch) == 0 && len(wantMatch) == 0) {
 				t.Fatalf("%s: Match %d keys, want %d", ql, len(gotMatch), len(wantMatch))
 			}
-			full := scoredByKey(fresh.keys, freshIx.Score(qf, 0, nil))
+			full := scoredByKey(fresh.flattenKeys(), freshIx.Score(qf, 0, nil))
+			buildFlatKeys := build.flattenKeys()
 			for _, k := range []int{0, 1, 3, 10, len(full) + 1} {
 				scored, err := handle.Score(qh, k, &scratch, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				assertTieAwareRanking(t, ql, scoredByKey(build.keys, scored), full, k)
+				assertTieAwareRanking(t, ql, scoredByKey(buildFlatKeys, scored), full, k)
 			}
 			st, err := handle.RefreshScoreStats(qh, nil, &scratch)
 			if err != nil {

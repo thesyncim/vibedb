@@ -199,7 +199,7 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 	mem.Begin(nodemem.Installed())
 	defer mem.Release()
 	if mem.Active() {
-		est := int64(tinSidecarWriteBuffer) + int64(len(build.keys))*16
+		est := int64(tinSidecarWriteBuffer) + int64(build.numOrdinals())*16
 		if err := mem.RaiseOwned(&memMark, est); err != nil {
 			return err
 		}
@@ -226,28 +226,33 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 	// monotone (the merge still streams) and reclaims every ordinal dead
 	// documents and deleted keys vacated; the ordinal metadata is rebuilt
 	// under it below. A heap build streams its indexes as they are.
-	ord := tinOrdinalTable{
-		keys: build.keys, slots: build.slots.slots, keyToOrdinal: build.keyToOrdinal,
-		bucketKeys: build.bucketKeys, liveRows: build.liveRows,
-	}
-	var remapID func(tin.DocID) tin.DocID
-	if len(build.layers) > 0 && len(build.keys) != build.liveRows {
-		remap := make([]uint64, len(build.keys))
-		ord = tinOrdinalTable{
-			keys:         make([][]byte, 0, build.liveRows),
-			slots:        make([]TinSlotHit, 0, build.liveRows),
-			keyToOrdinal: make(map[string]uint64, build.liveRows),
-			bucketKeys:   build.bucketKeys,
-			liveRows:     build.liveRows,
+	nOrds := build.numOrdinals()
+	flatKeys := build.keys
+	flatSlots := build.slots.flatten()
+	if len(build.keyOverrides) > 0 || len(build.keyAppended) > 0 {
+		flatKeys = make([][]byte, nOrds)
+		for o := 0; o < nOrds; o++ {
+			flatKeys[o] = build.keyAt(uint64(o))
 		}
-		for o, k := range build.keys {
+	}
+	ordKeys := flatKeys
+	ordSlots := flatSlots
+	ordKeyToOrd := build.keyToOrdinal
+	var remapID func(tin.DocID) tin.DocID
+	if len(build.layers) > 0 && nOrds != build.liveRows {
+		remap := make([]uint64, nOrds)
+		ordKeys = make([][]byte, 0, build.liveRows)
+		ordSlots = make([]TinSlotHit, 0, build.liveRows)
+		ordKeyToOrd = make(map[string]uint64, build.liveRows)
+		for o := 0; o < nOrds; o++ {
+			k := flatKeys[o]
 			if k == nil {
 				continue
 			}
-			remap[o] = uint64(len(ord.keys))
-			ord.keyToOrdinal[string(k)] = uint64(len(ord.keys))
-			ord.keys = append(ord.keys, k)
-			ord.slots = append(ord.slots, build.slots.slots[o])
+			remap[o] = uint64(len(ordKeys))
+			ordKeyToOrd[string(k)] = uint64(len(ordKeys))
+			ordKeys = append(ordKeys, k)
+			ordSlots = append(ordSlots, flatSlots[o])
 		}
 		remapID = func(id tin.DocID) tin.DocID { return tin.DocID(remap[id]) }
 	}
@@ -301,13 +306,13 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 		generation:     build.generation,
 		readers:        readers,
 		readerSections: readerSections,
-		keys:           ord.keys,
-		slots:          &tinSlotMap{slots: ord.slots, rows: ord.liveRows},
+		keys:           ordKeys,
+		slots:          &tinSlotMap{slots: ordSlots, rows: build.liveRows},
 		paths:          build.paths,
-		keyToOrdinal:   ord.keyToOrdinal,
+		keyToOrdinal:   ordKeyToOrd,
 		leafRefs:       build.leafRefs,
-		bucketKeys:     ord.bucketKeys,
-		liveRows:       ord.liveRows,
+		bucketKeys:     build.bucketKeys,
+		liveRows:       build.liveRows,
 	}, c.tinBases.adopt(f, linked))
 	// The creator's reference: a redundant base closes with it (and loses
 	// any name it kept); an installed one stays open while the cache, a
