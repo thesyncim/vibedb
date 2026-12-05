@@ -226,10 +226,15 @@ SELECT pg_stat_statements_reset();
   extensions, holdable cursors, or arbitrary `pg_catalog` joins. The embedded
   server also supports `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, materialized
   views, sequences, foreign keys, generated columns, `MERGE INTO`, and RBAC.
-- `pg_catalog`: the embedded engine has SQL-queryable `pg_catalog` tables. The
-  cluster endpoint answers only the virtual tables above and the captured
-  discovery shims; another `pg_catalog` relation (such as `pg_class`) does
-  not exist there and fails with `42P01`.
+- `pg_catalog`: both the embedded engine and the cluster endpoint expose
+  SQL-queryable `pg_catalog.*` virtual tables (`pg_class`, `pg_namespace`,
+  `pg_attribute`, `pg_index`, `pg_constraint`, `pg_type`, `pg_tables`,
+  `pg_views`, etc.) alongside the captured `psql` discovery shims.
+- Native wire OIDs & streaming `COPY`: `SET vibedb.typed_results = on` emits
+  native PostgreSQL text and binary wire OIDs (`text`, `int8`, `float8`, `bool`,
+  `date`, `time`, `timestamp`, `timestamptz`, `uuid`, `bytea`, `numeric`), and
+  `SET vibedb.copy_chunk_rows = N` enables streaming multi-chunk `COPY FROM`
+  past the 64-row atomic cap on cluster endpoints.
 - `RowDescription` reports zero table OID and attribute number.
 - CI runs `pgx` v5, `lib/pq`, and `psql` 18.4 against the embedded server, and
   `pgx` v5 against the cluster endpoint started by `vibedb cluster dev
