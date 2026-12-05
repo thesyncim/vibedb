@@ -733,7 +733,7 @@ func matchCandidateMasks(
 	// ordinals to stable-slot masks through its live table. Every decline
 	// below — no build, no router, skew, dense hits, dropped buckets —
 	// falls back to the exact full scan plus the per-row recheck.
-	if p.slot < len(w.matchTinBuilds) && w.matchTinBuilds[p.slot] != nil {
+	if w.matchTinRouter != nil && p.slot < len(w.matchTinBuilds) && w.matchTinBuilds[p.slot] != nil {
 		build := w.matchTinBuilds[p.slot]
 		if !build.Ready() {
 			return nil, false, false, nil

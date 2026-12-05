@@ -52,7 +52,7 @@ var catalogVibeEncoder = func() vibejson.Encoder[catalogFileVibe] {
 }()
 
 var (
-	catalogRootFields        = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences", "roles", "grants")
+	catalogRootFields        = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences", "roles", "grants", "format_version")
 	roleMetaFields           = vibejson.MakeFieldSet("superuser", "login", "createdb", "in_roles")
 	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats", "columnar")
 	materializedViewMetaFields = vibejson.MakeFieldSet("query", "columns", "outputs", "populated")
@@ -322,6 +322,9 @@ func (c *catalogFileVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.T
 		w = w.RawUnchecked(`,"replicated_child_apply":`)
 		encoded := replicatedApplyMetaVibe(*catalog.ReplicatedChildApply)
 		w = encoded.MarshalVibeJSON(w)
+	}
+	if catalog.FormatVersion != "" {
+		w = w.RawUnchecked(`,"format_version":`).String(catalog.FormatVersion)
 	}
 	return w.RawByteUnchecked('}')
 }
@@ -701,6 +704,16 @@ func decodeCatalogFile(c *vibejson.DecodeCursor, dst *catalogFile) error {
 			err = decodeCatalogRoles(c, &decoded.Roles)
 		case 10:
 			err = decodeCatalogGrants(c, &decoded.Grants)
+		case 11:
+			var fv string
+			err = c.String(&fv)
+			if err == nil {
+				if len(fv) > 32 {
+					err = errors.New("vibedb: SQL catalog format_version exceeds its byte bound")
+				} else {
+					decoded.FormatVersion = strings.Clone(fv)
+				}
+			}
 		}
 		if err != nil {
 			return err

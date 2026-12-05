@@ -82,11 +82,59 @@ type TinBuild struct {
 }
 
 // tinSlotMap is one generation's ordinal-to-stable-slot table in indexed
-// (RangeRaw) order: slots[o] addresses the oth indexed row. rows is that
-// row count. The table prunes only when the key join proved it exact.
+// (RangeRaw) order: slotAt(o) addresses the oth indexed row. On derived
+// generations, slots is shared read-only with the base build while sparse
+// updates live in overrides and new ordinals live in appended (COW).
 type tinSlotMap struct {
-	slots []TinSlotHit
-	rows  int
+	slots     []TinSlotHit
+	overrides map[uint64]TinSlotHit
+	appended  []TinSlotHit
+	rows      int
+}
+
+func (m *tinSlotMap) count() int {
+	if m == nil {
+		return 0
+	}
+	return len(m.slots) + len(m.appended)
+}
+
+func (m *tinSlotMap) slotAt(ord uint64) (TinSlotHit, bool) {
+	if m == nil {
+		return TinSlotHit{}, false
+	}
+	baseLen := uint64(len(m.slots))
+	if ord < baseLen {
+		if m.overrides != nil {
+			if hit, ok := m.overrides[ord]; ok {
+				return hit, true
+			}
+		}
+		return m.slots[ord], true
+	}
+	idx := ord - baseLen
+	if idx >= uint64(len(m.appended)) {
+		return TinSlotHit{}, false
+	}
+	return m.appended[idx], true
+}
+
+func (m *tinSlotMap) flatten() []TinSlotHit {
+	if m == nil {
+		return nil
+	}
+	if len(m.overrides) == 0 && len(m.appended) == 0 {
+		return m.slots
+	}
+	out := make([]TinSlotHit, len(m.slots)+len(m.appended))
+	copy(out, m.slots)
+	for ord, hit := range m.overrides {
+		if ord < uint64(len(m.slots)) {
+			out[ord] = hit
+		}
+	}
+	copy(out[len(m.slots):], m.appended)
+	return out
 }
 
 // Ready reports whether the build holds postings to query and its snapshot
@@ -121,17 +169,24 @@ func (b *TinBuild) Streams() bool {
 // ParseTINQL compiles input against the build's dictionary: wildcard,
 // fuzzy, range, and MATCHES expansions pin to the generation's vocabulary.
 func (b *TinBuild) ParseTINQL(input string) (tin.Query, error) {
+	return b.ParseTINQLWithOverlay(input, nil)
+}
+
+// ParseTINQLWithOverlay compiles input against the union of b's dictionary and
+// an optional in-memory staged overlay index (used for uncommitted transaction
+// writes).
+func (b *TinBuild) ParseTINQLWithOverlay(input string, extra *tin.Index) (tin.Query, error) {
 	if err := b.enter(); err != nil {
 		return tin.Query{}, err
 	}
 	defer b.pin.release()
 	switch {
 	case b.layered != nil:
-		return b.layered.ParseTINQL(input)
+		return b.layered.ParseTINQLWithOverlay(input, extra)
 	case b.reader != nil:
-		return b.reader.ParseTINQL(input)
+		return b.reader.ParseTINQLWithOverlay(input, extra)
 	}
-	return b.index.ParseTINQL(input)
+	return b.index.ParseTINQLWithOverlay(input, extra)
 }
 
 // Match appends q's matching ordinals, ascending. scratch (nil borrows a
@@ -422,10 +477,11 @@ func (b *TinBuild) AppendCandidateMasks(
 		if i > 0 && ord < prev {
 			return dst, scratch, false
 		}
-		if ord >= uint64(len(m.slots)) {
+		hit, ok := m.slotAt(ord)
+		if !ok {
 			return dst, scratch, false
 		}
-		scratch = append(scratch, m.slots[ord])
+		scratch = append(scratch, hit)
 		prev = ord
 	}
 	dst, ok := foldSlotMasks(router, scratch, dst)

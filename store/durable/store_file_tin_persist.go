@@ -196,6 +196,8 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 				layers:       layers,
 				baseEpoch:    build.baseEpoch,
 				keys:         build.keys,
+				keyOverrides: build.keyOverrides,
+				keyAppended:  build.keyAppended,
 				slots:        build.slots,
 				paths:        build.paths,
 				keyToOrdinal: build.keyToOrdinal,
@@ -206,10 +208,11 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 		}
 	}
 	if len(build.layers) > 0 {
-		remap = make([]uint64, len(build.keys))
+		nOrds := build.numOrdinals()
+		remap = make([]uint64, nOrds)
 		rank := uint64(0)
-		for ord, k := range build.keys {
-			if k != nil {
+		for ord := 0; ord < nOrds; ord++ {
+			if build.keyAt(uint64(ord)) != nil {
 				remap[ord] = rank
 				rank++
 			}
@@ -330,12 +333,14 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, remap []ui
 
 	// Ordinal keys & slots (nil keys encode presence byte 0; a remapped
 	// table has none).
-	nKeys := len(build.keys)
+	nOrds := build.numOrdinals()
+	nKeys := nOrds
 	if remap != nil {
 		nKeys = build.liveRows
 	}
 	out = binary.LittleEndian.AppendUint32(out, uint32(nKeys))
-	for i, k := range build.keys {
+	for i := 0; i < nOrds; i++ {
+		k := build.keyAt(uint64(i))
 		if k == nil {
 			if remap == nil {
 				out = append(out, 0)
@@ -345,7 +350,7 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, remap []ui
 		out = append(out, 1)
 		out = binary.LittleEndian.AppendUint32(out, uint32(len(k)))
 		out = append(out, k...)
-		slot := build.slots.slots[i]
+		slot, _ := build.slots.slotAt(uint64(i))
 		out = binary.LittleEndian.AppendUint32(out, slot.Chunk)
 		out = append(out, slot.Bit)
 	}

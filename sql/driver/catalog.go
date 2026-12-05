@@ -53,6 +53,7 @@ const maxCatalogBytes = 16 << 20
 
 type catalogFile struct {
 	Version              int                           `json:"version"`
+	FormatVersion        string                        `json:"format_version,omitempty"`
 	Tables               map[string]*tableMeta         `json:"tables"`
 	Views                map[string]*viewMeta          `json:"views,omitempty"`
 	Sequences            map[string]*sequenceMeta      `json:"sequences,omitempty"`
@@ -494,6 +495,9 @@ func openDatabaseWithShardStorePolicy(
 		}
 		if d.catalog.Version != catalogVersion || d.catalog.Tables == nil {
 			return nil, fmt.Errorf("vibedb: unsupported SQL catalog version %d", d.catalog.Version)
+		}
+		if _, err := migrateCatalogFormatOnOpen(&d.catalog); err != nil {
+			return nil, fmt.Errorf("vibedb: SQL catalog %s: %w", absolute, err)
 		}
 		if d.catalog.Views == nil {
 			d.catalog.Views = make(map[string]*viewMeta)
