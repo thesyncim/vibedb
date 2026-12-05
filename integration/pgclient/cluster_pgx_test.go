@@ -52,16 +52,30 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	// DDL the cluster cannot enforce is refused by name before provisioning,
 	// so it neither half-creates a table nor blocks the DDL that follows.
 	for _, refused := range []string{
-		`CREATE TABLE bad (id TEXT PRIMARY KEY, email TEXT UNIQUE)`,
-		`CREATE TABLE bad (id TEXT PRIMARY KEY, account TEXT REFERENCES accounts (id))`,
-		`CREATE TABLE bad (id TEXT PRIMARY KEY, note TEXT DEFAULT 'x')`,
-		`CREATE TABLE bad (id TEXT PRIMARY KEY, n INTEGER CHECK (n > 0))`,
-		`ALTER TABLE accounts DROP COLUMN owner`,
+		`CREATE TABLE bad (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))`,
+		`CREATE TABLE bad (id TEXT PRIMARY KEY, s INTEGER DEFAULT nextval('s'))`,
+		`CREATE TABLE bad (a TEXT, b TEXT, PRIMARY KEY (a, b))`,
+		`ALTER TABLE accounts RENAME COLUMN owner TO holder`,
+		`ALTER TABLE accounts ALTER COLUMN balance TYPE TEXT`,
 		`ALTER TABLE accounts ADD COLUMN region TEXT NOT NULL`,
 	} {
 		_, err := conn.Exec(ctx, refused)
 		expectCode(t, refused, "0A000", err)
 	}
+	// Newly supported cluster DDL: single-column UNIQUE (lowered to a global
+	// unique index), literal DEFAULT, and CHECK constraints enforce end-to-end
+	// over pgx across the RF3 cluster.
+	mustExec(t, ctx, conn, `CREATE TABLE uq_profiles (id TEXT PRIMARY KEY, email TEXT UNIQUE, note TEXT DEFAULT 'hi', age INTEGER CHECK (age > 0))`)
+	mustExec(t, ctx, conn, `INSERT INTO uq_profiles (id, email, age) VALUES ($1, $2, $3)`, "u-1", "a@example.com", int64(30))
+	var defaultNote string
+	if err := conn.QueryRow(ctx, `SELECT note FROM uq_profiles WHERE id = $1`, "u-1").Scan(&defaultNote); err != nil || defaultNote != `"hi"` {
+		t.Fatalf("DEFAULT note = %q, %v; want \"hi\"", defaultNote, err)
+	}
+	_, err = conn.Exec(ctx, `INSERT INTO uq_profiles (id, email, age) VALUES ($1, $2, $3)`, "u-2", "a@example.com", int64(25))
+	expectCode(t, "duplicate UNIQUE email", "23505", err)
+	_, err = conn.Exec(ctx, `INSERT INTO uq_profiles (id, email, age) VALUES ($1, $2, $3)`, "u-3", "b@example.com", int64(-1))
+	expectCode(t, "CHECK violation", "23514", err)
+
 	mustExec(t, ctx, conn, `ALTER TABLE accounts ADD COLUMN region TEXT`)
 	_, err = conn.Exec(ctx, `ALTER TABLE accounts ADD COLUMN region TEXT`)
 	expectCode(t, "duplicate ADD COLUMN", "42701", err)
@@ -73,7 +87,7 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM accounts`, 0)
 	// A refused DDL statement leaves no table behind and does not block the
 	// next one on the same connection.
-	_, err = conn.Exec(ctx, `CREATE TABLE bad (id TEXT PRIMARY KEY, account TEXT REFERENCES accounts (id))`)
+	_, err = conn.Exec(ctx, `CREATE TABLE bad (a TEXT, b TEXT, PRIMARY KEY (a, b))`)
 	expectCode(t, "refused CREATE TABLE", "0A000", err)
 	mustExec(t, ctx, conn, `CREATE TABLE audit (id TEXT PRIMARY KEY, note TEXT)`)
 	mustExec(t, ctx, conn, `INSERT INTO audit (id, note) VALUES ($1, $2)`, "a-1", "after a refused DDL")
