@@ -121,6 +121,11 @@ type Snapshot struct {
 	catalogLineagePresent     bool
 	planSeed                  maphash.Seed
 	planCache                 atomic.Pointer[preparedPlanCache]
+	// liveStatistics and liveStatsEpoch optionally point to the owning
+	// CatalogHolder's lock-free ANALYZE overlay. They are never serialized by
+	// AppendSnapshotDocument so canonical catalog generation digests stay exact.
+	liveStatistics *atomic.Pointer[queryplanner.StatisticsCatalog]
+	liveStatsEpoch *atomic.Uint64
 }
 
 // plannerTable is the compact, cache-friendly table directory used only by the
@@ -630,6 +635,12 @@ type CatalogHolder struct {
 	// only while a route-convergence barrier waits, so publication allocates
 	// nothing when no request is waiting.
 	published chan struct{}
+
+	// liveStats overlays ANALYZE-collected statistics across catalog
+	// generations without disturbing authoritative topology generation numbers.
+	liveStatsMu sync.Mutex
+	liveStats   atomic.Pointer[queryplanner.StatisticsCatalog]
+	statsEpoch  atomic.Uint64
 }
 
 // publication returns a channel closed by the next published generation.
@@ -659,17 +670,61 @@ func NewCatalogHolder(initial *Snapshot) *CatalogHolder {
 }
 
 func (h *CatalogHolder) installSnapshotLocked(s *Snapshot) {
+	installed := snapshotWithLiveStatistics(s, &h.liveStats, &h.statsEpoch)
 	slot := &catalogGenerationSlot{
-		snapshot:   s,
-		generation: s.Generation(),
+		snapshot:   installed,
+		generation: installed.Generation(),
 	}
 	h.leaseSlots = append(h.leaseSlots, slot)
-	h.ptr.Store(s)
+	h.ptr.Store(installed)
 	h.currentSlot.Store(slot)
 	if h.published != nil {
 		close(h.published)
 		h.published = nil
 	}
+}
+
+// snapshotWithLiveStatistics returns a shallow Snapshot copy bound to one
+// CatalogHolder's live statistics overlay without mutating the caller's copy.
+func snapshotWithLiveStatistics(
+	snapshot *Snapshot,
+	liveStats *atomic.Pointer[queryplanner.StatisticsCatalog],
+	statsEpoch *atomic.Uint64,
+) *Snapshot {
+	if snapshot == nil {
+		return nil
+	}
+	out := &Snapshot{
+		config:                         snapshot.config,
+		endpoints:                      snapshot.endpoints,
+		generation:                     snapshot.generation,
+		planner:                        snapshot.planner,
+		plannerIndexes:                 snapshot.plannerIndexes,
+		plannerIndexPaths:              snapshot.plannerIndexPaths,
+		plannerIndexRelations:          snapshot.plannerIndexRelations,
+		plannerGlobalIndexPrograms:     snapshot.plannerGlobalIndexPrograms,
+		plannerGlobalIndexPointers:     snapshot.plannerGlobalIndexPointers,
+		plannerGlobalPointerExtraBytes: snapshot.plannerGlobalPointerExtraBytes,
+		plannerIndexSpans:              snapshot.plannerIndexSpans,
+		plannerIndexStrings:            snapshot.plannerIndexStrings,
+		statistics:                     snapshot.statistics,
+		replicatedShards:               snapshot.replicatedShards,
+		replicatedReplicas:             snapshot.replicatedReplicas,
+		replicatedTables:               snapshot.replicatedTables,
+		replicatedTableDeclarations:    snapshot.replicatedTableDeclarations,
+		tableRetirement:                snapshot.tableRetirement,
+		durableRequestLedgerTopology:   snapshot.durableRequestLedgerTopology,
+		indexLineage:                   snapshot.indexLineage,
+		shardLineage:                   snapshot.shardLineage,
+		indexIDHighWater:               snapshot.indexIDHighWater,
+		shardGenerationHighWaters:      snapshot.shardGenerationHighWaters,
+		catalogLineagePresent:          snapshot.catalogLineagePresent,
+		planSeed:                       snapshot.planSeed,
+		liveStatistics:                 liveStats,
+		liveStatsEpoch:                 statsEpoch,
+	}
+	out.planCache.Store(snapshot.planCache.Load())
+	return out
 }
 
 // Publish atomically installs s only when its generation is strictly newer

@@ -1489,6 +1489,19 @@ func (s ColumnStatistic) HistogramCount() int {
 	return int(s.catalog.columns[s.index].histCount)
 }
 
+// HistogramAt returns the i-th cumulative histogram bucket without allocating.
+func (s ColumnStatistic) HistogramAt(i int) (upper string, frequency, distinct float64, ok bool) {
+	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+		return "", 0, 0, false
+	}
+	entry := s.catalog.columns[s.index]
+	if i < 0 || uint32(i) >= entry.histCount {
+		return "", 0, 0, false
+	}
+	bucket := s.catalog.histogram[entry.histBase+uint32(i)]
+	return s.catalog.string(bucket.upper), bucket.frequency, bucket.distinct, true
+}
+
 // EquiJoinSelectivity computes skew-aware equijoin selectivity between s and
 // other in zero allocations using sorted MCV matching + containment assumption
 // on the residual non-MCV tails.

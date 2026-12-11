@@ -759,6 +759,92 @@ func TestAnalyzeEscapedJSONAndAbsentColumns(t *testing.T) {
 	}
 }
 
+func TestAnalyzeColumnSubsetAndEmptyTableReusedConnection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "analyze_cols_empty.vdb")
+	ctx := context.Background()
+	dbHandle, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dbHandle.Close()
+
+	session, err := dbHandle.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	execSQL := func(q string, args ...any) {
+		t.Helper()
+		stmt, err := session.Prepare(ctx, q)
+		if err != nil {
+			t.Fatalf("prepare %q: %v", q, err)
+		}
+		defer stmt.Close()
+		if _, err := stmt.Exec(ctx, args); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+
+	execSQL(`CREATE TABLE partial (id STRING PRIMARY KEY, a STRING, b NUMBER)`)
+	execSQL(`CREATE TABLE empty_tbl (id STRING PRIMARY KEY, v STRING)`)
+	execSQL(`INSERT INTO partial VALUES (?)`, `{"id":"1","a":"x","b":10}`)
+	execSQL(`INSERT INTO partial VALUES (?)`, `{"id":"2","a":"y","b":20}`)
+
+	// Query non-empty table then unmaterialized empty table on the same session
+	// to verify borrowed txTable shells clear closed snapshots.
+	for _, q := range []string{`SELECT COUNT(*) FROM partial`, `SELECT COUNT(*) FROM empty_tbl`} {
+		stmt, err := session.Prepare(ctx, q)
+		if err != nil {
+			t.Fatalf("prepare %q: %v", q, err)
+		}
+		rows, err := stmt.Query(ctx, nil)
+		if err != nil {
+			_ = stmt.Close()
+			t.Fatalf("query %q: %v", q, err)
+		}
+		if err := rows.Close(); err != nil {
+			_ = stmt.Close()
+			t.Fatalf("close rows %q: %v", q, err)
+		}
+		if err := stmt.Close(); err != nil {
+			t.Fatalf("close stmt %q: %v", q, err)
+		}
+	}
+
+	execSQL(`ANALYZE partial`)
+	execSQL(`INSERT INTO partial VALUES (?)`, `{"id":"3","a":"z","b":30}`)
+	execSQL(`ANALYZE partial (a)`)
+
+	st, err := session.TableStats(ctx, "partial")
+	if err != nil || st == nil {
+		t.Fatalf("TableStats(partial) = (%+v, %v)", st, err)
+	}
+	if st.RowCount != 3 {
+		t.Fatalf("RowCount = %d, want 3", st.RowCount)
+	}
+	cols := make(map[string]ColumnStats, len(st.Columns))
+	for _, c := range st.Columns {
+		cols[c.Name] = c
+	}
+	if cols["a"].MaxJSON != `"z"` || cols["a"].NonNullCount != 3 {
+		t.Fatalf("updated column a = %+v, want max=\"z\" nonNull=3", cols["a"])
+	}
+	if cols["b"].MaxJSON != `20` || cols["b"].NonNullCount != 2 {
+		t.Fatalf("untouched column b = %+v, want preserved max=20 nonNull=2", cols["b"])
+	}
+
+	// Unknown column on a declared table must fail with ErrUndefinedColumn.
+	badStmt, err := session.Prepare(ctx, `ANALYZE partial (no_such_col)`)
+	if err == nil {
+		defer badStmt.Close()
+		_, err = badStmt.Exec(ctx, nil)
+	}
+	if !errors.Is(err, query.ErrUndefinedColumn) {
+		t.Fatalf("ANALYZE partial (no_such_col) err = %v, want ErrUndefinedColumn", err)
+	}
+}
+
 func BenchmarkAnalyzeTable(b *testing.B) {
 	path := filepath.Join(b.TempDir(), "bench_analyze.vdb")
 	ctx := context.Background()

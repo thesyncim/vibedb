@@ -221,7 +221,47 @@ func (p *Parser) parseAnalyze() error {
 		return err
 	}
 	p.analyze.Table, p.analyze.Pos = name, pos
+	if p.tok.kind == tokLParen {
+		if err := p.parseAnalyzeColumnNames(); err != nil {
+			return err
+		}
+	}
 	return p.expectEnd()
+}
+
+func (p *Parser) parseAnalyzeColumnNames() error {
+	p.advance() // '('
+	if p.tok.kind == tokRParen {
+		return p.errHere("an ANALYZE column list may not be empty")
+	}
+	names := p.cteNameScratch[:0]
+	positions := p.cteAliasPosScratch[:0]
+	for {
+		position := p.tok.pos
+		name, err := p.parseAliasName("a column name")
+		if err != nil {
+			return err
+		}
+		names = append(names, name)
+		positions = append(positions, position)
+		if len(names) > maxClauseItems {
+			return p.errfAt(position, "ANALYZE may list at most %d columns", maxClauseItems)
+		}
+		if p.tok.kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+	if err := p.expect(tokRParen, "')'"); err != nil {
+		return err
+	}
+	ownedNames := p.names.allocDirty(len(names))
+	copy(ownedNames, names)
+	ownedPositions := p.ints.allocDirty(len(positions))
+	copy(ownedPositions, positions)
+	p.cteNameScratch, p.cteAliasPosScratch = names, positions
+	p.analyze.Columns, p.analyze.ColumnPos = ownedNames, ownedPositions
+	return nil
 }
 
 func (p *Parser) parseViewName() (string, int, error) {

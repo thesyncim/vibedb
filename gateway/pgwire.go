@@ -114,11 +114,15 @@ type PostgreSQLBackend struct {
 	// .sequences file store is opened automatically; otherwise sequences run in
 	// memory.
 	SequenceStore DistributedSequenceStore
+	// StatsStore optionally persists ANALYZE statistics durably across gateway
+	// restarts.
+	StatsStore DistributedStatisticsStore
 
 	viewsOnce     sync.Once
 	views         *distributedViewRegistry
 	sequencesOnce sync.Once
 	sequences     *clusterSequenceManager
+	statsOnce     sync.Once
 }
 
 func (b *PostgreSQLBackend) NewSession(ctx context.Context, identity pgwire.SessionIdentity) (pgwire.BackendSession, error) {
@@ -146,6 +150,7 @@ func (b *PostgreSQLBackend) NewSession(ctx context.Context, identity pgwire.Sess
 	// cluster ID generator so DEFAULT nextval('seq') resolves even on the very
 	// first INSERT after a gateway restart.
 	b.sequenceManager()
+	b.loadPersistedStatistics()
 	session := &postgresSession{
 		backend:      b,
 		authority:    authority,
@@ -205,6 +210,7 @@ type postgresSession struct {
 	stmtCtx             *statementContext
 	stmtCtxActive       bool
 	txWrites            []Query
+	txReadOnly          bool
 	savepoints          []postgresSavepoint
 	distTx              *DistributedTxSession
 	seqSession          *clusterSequenceSession
@@ -248,6 +254,7 @@ type postgresReadCache struct {
 	analyze           bool
 	resultParamTypes  []driver.ParamType
 	catalogGeneration uint64
+	statsEpoch        uint64
 	execution         preparedQueryExecution
 }
 
@@ -431,6 +438,7 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 			return err
 		}
 		s.distTx = dtx
+		s.txReadOnly = options.ReadOnly
 		s.txWrites = s.txWrites[:0]
 		s.savepoints = s.savepoints[:0]
 		s.state = driver.SessionInTransaction
@@ -439,6 +447,7 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 	if options.Isolation != driver.IsolationDefault && options.Isolation != driver.IsolationReadCommitted {
 		return fmt.Errorf("%w: gateway RF3 PostgreSQL supports per-statement quorum reads, not repeatable-read or serializable snapshots", driver.ErrUnsupportedIsolation)
 	}
+	s.txReadOnly = options.ReadOnly
 	s.txWrites = s.txWrites[:0]
 	s.savepoints = s.savepoints[:0]
 	s.state = driver.SessionInTransaction
@@ -452,6 +461,7 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 		dtx := s.distTx
 		s.distTx = nil
 		failed := s.state == driver.SessionFailedTransaction
+		s.txReadOnly = false
 		s.txWrites = nil
 		s.savepoints = nil
 		s.state = driver.SessionIdle
@@ -481,6 +491,7 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 	}
 	failed := s.state == driver.SessionFailedTransaction
 	pending := s.txWrites
+	s.txReadOnly = false
 	s.txWrites = nil
 	s.savepoints = nil
 	s.state = driver.SessionIdle
@@ -528,6 +539,7 @@ func (s *postgresSession) Rollback(ctx context.Context) error {
 	if s.distTx != nil {
 		dtx := s.distTx
 		s.distTx = nil
+		s.txReadOnly = false
 		s.txWrites = nil
 		s.savepoints = nil
 		s.state = driver.SessionIdle
@@ -536,6 +548,7 @@ func (s *postgresSession) Rollback(ctx context.Context) error {
 		}
 		return dtx.Rollback(ctx)
 	}
+	s.txReadOnly = false
 	s.txWrites = nil
 	s.savepoints = nil
 	s.state = driver.SessionIdle
@@ -665,8 +678,9 @@ func (s *postgresSession) takeCachedRead(
 		return nil
 	}
 	gen := snapshot.Generation()
+	statsEpoch := snapshot.StatsEpoch()
 	matches := func(c *postgresReadCache) bool {
-		return c.compiled != nil && c.catalogGeneration == gen &&
+		return c.compiled != nil && c.catalogGeneration == gen && c.statsEpoch == statsEpoch &&
 			c.text == text && slices.Equal(c.parameterTypes, parameterTypes)
 	}
 	materialize := func(c *postgresReadCache) *postgresStatement {
@@ -677,6 +691,7 @@ func (s *postgresSession) takeCachedRead(
 			paramTypes:          c.resultParamTypes,
 			cacheParameterTypes: c.parameterTypes,
 			catalogGeneration:   c.catalogGeneration,
+			statsEpoch:          c.statsEpoch,
 			execution:           c.execution,
 		}
 		*c = postgresReadCache{}
@@ -719,6 +734,7 @@ func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 		analyze:           statement.analyze,
 		resultParamTypes:  statement.paramTypes,
 		catalogGeneration: statement.catalogGeneration,
+		statsEpoch:        statement.statsEpoch,
 		execution:         statement.execution,
 	}
 	statement.compiled = nil
@@ -810,6 +826,9 @@ func (s *postgresSession) prepare(
 	if err != nil {
 		return nil, err
 	}
+	if parsed.Kind == sqlast.KindAnalyze {
+		return s.prepareAnalyze(ctx, text, parsed.AnalyzeStmt)
+	}
 	if parsed.Kind != sqlast.KindSelect {
 		return s.prepareWrite(ctx, text, &parsed, queryParameterTypes)
 	}
@@ -840,6 +859,7 @@ func (s *postgresSession) prepare(
 	}
 	local := !coordinatorHasPhysicalReferences(tree)
 	var catalogGeneration uint64
+	var statsEpoch uint64
 	var execution preparedQueryExecution
 	if !local {
 		// Snapshot.Prepare is the catalog-pinned physical routing compiler. It
@@ -865,8 +885,11 @@ func (s *postgresSession) prepare(
 			return nil, prepareErr
 		}
 		catalogGeneration = generation
+		if curSnap := s.backend.Executor.catalog.Current(); curSnap != nil {
+			statsEpoch = curSnap.StatsEpoch()
+		}
 		execution = preparedQueryExecution{
-			generation: catalogGeneration, prepared: routing,
+			generation: catalogGeneration, statsEpoch: statsEpoch, prepared: routing,
 		}
 	}
 	statement := &postgresStatement{
@@ -875,6 +898,7 @@ func (s *postgresSession) prepare(
 		analyze:           parsed.Analyze,
 		paramTypes:        postgresSelectParameterTypes(compiled),
 		catalogGeneration: catalogGeneration,
+		statsEpoch:        statsEpoch,
 		execution:         execution,
 	}
 	if !local && len(text) <= maxPostgresReadCacheSQLBytes &&
@@ -986,6 +1010,7 @@ type postgresStatement struct {
 	// cache and is reused without allocating on an exact hit.
 	cacheParameterTypes []driver.ParamType
 	catalogGeneration   uint64
+	statsEpoch          uint64
 	execution           preparedQueryExecution
 }
 
@@ -1025,7 +1050,7 @@ func (p *postgresStatement) ReusableForParse() bool {
 		return false
 	}
 	snapshot := p.session.backend.Executor.catalog.Current()
-	return snapshot != nil && snapshot.Generation() == p.catalogGeneration
+	return snapshot != nil && snapshot.Generation() == p.catalogGeneration && snapshot.StatsEpoch() == p.statsEpoch
 }
 func (p *postgresStatement) Columns() []string {
 	if p.explain {

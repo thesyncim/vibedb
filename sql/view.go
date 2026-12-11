@@ -41,8 +41,11 @@ type RefreshMaterializedViewStmt struct {
 }
 
 // AnalyzeStmt collects compact table and column statistics for one named table
-// or for every table in the catalog when Table is empty.
+// (optionally restricted to an explicit column list) or for every table in the
+// catalog when Table is empty.
 type AnalyzeStmt struct {
-	Table string
-	Pos   int
+	Table     string
+	Columns   []string
+	ColumnPos []int
+	Pos       int
 }

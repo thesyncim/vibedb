@@ -279,11 +279,15 @@ func TestMaterializedViewAndAnalyzeAST(t *testing.T) {
 		for _, tc := range []struct {
 			src   string
 			table string
+			cols  []string
 		}{
-			{`ANALYZE`, ""},
-			{`ANALYSE;`, ""},
-			{`ANALYZE docs`, "docs"},
-			{`ANALYSE "my docs"`, "my docs"},
+			{`ANALYZE`, "", nil},
+			{`ANALYSE;`, "", nil},
+			{`ANALYZE docs`, "docs", nil},
+			{`ANALYSE "my docs"`, "my docs", nil},
+			{`ANALYZE docs (id)`, "docs", []string{"id"}},
+			{`ANALYZE docs (id, score, "full name");`, "docs", []string{"id", "score", "full name"}},
+			{`ANALYSE "my docs" (c1, c2)`, "my docs", []string{"c1", "c2"}},
 		} {
 			stmt, err := ParseStatement(tc.src)
 			if err != nil {
@@ -292,11 +296,28 @@ func TestMaterializedViewAndAnalyzeAST(t *testing.T) {
 			if stmt.Kind != KindAnalyze || stmt.AnalyzeStmt == nil || stmt.AnalyzeStmt.Table != tc.table {
 				t.Fatalf("%q: stmt = %#v", tc.src, stmt)
 			}
+			if len(stmt.AnalyzeStmt.Columns) != len(tc.cols) {
+				t.Fatalf("%q: cols = %v, want %v", tc.src, stmt.AnalyzeStmt.Columns, tc.cols)
+			}
+			for i := range tc.cols {
+				if stmt.AnalyzeStmt.Columns[i] != tc.cols[i] {
+					t.Fatalf("%q: col[%d] = %q, want %q", tc.src, i, stmt.AnalyzeStmt.Columns[i], tc.cols[i])
+				}
+			}
 			if KindOf(tc.src) != KindAnalyze {
 				t.Fatalf("KindOf(%q) = %v, want KindAnalyze", tc.src, KindOf(tc.src))
 			}
 			if stmt.ReturnsRows() || stmt.Params() != 0 {
 				t.Fatalf("%q: unexpected ReturnsRows/Params", tc.src)
+			}
+		}
+		for _, bad := range []string{
+			`ANALYZE docs ()`,
+			`ANALYZE docs (id,)`,
+			`ANALYZE (id)`,
+		} {
+			if _, err := ParseStatement(bad); err == nil {
+				t.Fatalf("%q: expected parse error, got nil", bad)
 			}
 		}
 	})

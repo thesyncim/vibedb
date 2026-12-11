@@ -123,11 +123,22 @@ func BuildJoinTableStatsFromCatalog(stat TableStatistic, columns []string) JoinT
 		if ndv < 0 || math.IsNaN(ndv) || math.IsInf(ndv, 0) {
 			ndv = 0
 		}
+		var minJSON, maxJSON string
+		if hc := cs.HistogramCount(); hc > 0 {
+			if upper, _, _, ok := cs.HistogramAt(0); ok {
+				minJSON = upper
+			}
+			if upper, _, _, ok := cs.HistogramAt(hc - 1); ok {
+				maxJSON = upper
+			}
+		}
 		out.Columns = append(out.Columns, JoinColumnStats{
 			Name:             col,
 			NullCount:        nulls,
 			NonNullCount:     nonNulls,
 			DistinctEstimate: uint64(math.Round(ndv)),
+			MinJSON:          minJSON,
+			MaxJSON:          maxJSON,
 		})
 	}
 	return out

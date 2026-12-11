@@ -102,8 +102,14 @@ func (runtime *Runtime) runServe() {
 			}
 		}
 		var viewStore gateway.DistributedViewStore
+		var statsStore gateway.DistributedStatisticsStore
 		if runtime.config.CatalogSessionJournal != "" {
 			viewStore, err = gateway.NewFileViewStore(runtime.config.CatalogSessionJournal + ".views")
+			if err != nil {
+				runtime.setServeError(err)
+				return
+			}
+			statsStore, err = gateway.NewFileStatisticsStore(runtime.config.CatalogSessionJournal + ".stats")
 			if err != nil {
 				runtime.setServeError(err)
 				return
@@ -119,6 +125,7 @@ func (runtime *Runtime) runServe() {
 			StatementTimeout:                runtime.config.PGStatementTimeout,
 			DistributedTxn:                  distCoord,
 			ViewStore:                       viewStore,
+			StatsStore:                      statsStore,
 		}, runtime.exec, runtime.config.InternalAuthority, writer.Write, logf, runtime.frontend, runtime.pgDDL)
 		if err != nil {
 			runtime.setServeError(err)
