@@ -15,11 +15,11 @@ the workflow checks, not that its latest run passed.
 | Process kills, partitions, exact replay | Linux process gate | `durable-rf3-external.yml`, `durable-rf3-multirelation.yml` | [Node failure](node-failure.md) |
 | Online 3 → 4 → 3 node scaling | Linux process gate (`shared-runner` bounds) | `seamless-scale-in-out.yml` | [Scaling](scaling.md) |
 | Automatic hot-shard split | Linux process gates for one split (PK-only base relation; base relation with local and remote unique global index) for repeated splits of the default table across a restart (child, retained root again, and two levels down), and for a split, child split, and restart of a table with local and global indexes | `dev-hot-split.yml`, `ci.yml` (`hot-shard-mutation`), `internal/splitcontroller`, `internal/rangesplit`, `internal/replicatedstate`, `sql/driver` | [Hot-shard splits](hot-shard-splits.md) |
-| Live backup & fresh-identity restore | Linux process gate (restore serving and failover) | `restore-rf3-external.yml` | [Backup & restore](backup-restore.md) |
-| Raft log archiving & WAL export (no point-in-time restore) | Development | `internal/pitr` tests (`"VPIT"` LZ4, SHA-256 chain, gap records, S3 SigV4 / filesystem stores), `cmd/vibedb-shard` archiver tests, `internal/raftmember` checkpoint-hold test; no process test | [Backup & restore](backup-restore.md#raft-log-archiving-and-wal-export) |
-| Interactive multi-shard 2PC, HLC global MVCC & RF3 follower reads | Development | `internal/hlc`, `internal/distributedtxn`, `internal/raftservice`, `shardservice`, `gateway`, `pgwire` tests (`ReadFollower` and `ReadStale` reads, replicated closed timestamps); `stale-read-rf3.yml` (`TestStaleReadRF3ProcessQualification`) runs bounded-staleness and follower reads through the shipped `vibedb cluster dev` binary over PostgreSQL wire, Linux | [Distributed transactions](../design/distributed-transactions.md) |
-| Distributed FTS & RF3 distributed DML | Development | `gateway`, `shardservice`, `internal/tin` tests (global BM25, CAS-fenced DML) | [Search](../api/search.md) |
-| Single schema generation rollout | Development | Unit & process tests | [Schema rollouts](schema-rollouts.md) |
+| Live backup & fresh-identity restore | Linux process gate (restore serving and failover) + HLC-consistent live backup | `restore-rf3-external.yml`, `internal/clusterbackup`, `internal/clusterbackupservice`, `internal/gatewayruntime` (`vibedb cluster backup --consistent`, LZ4, parallel collect, streaming SHA-256 verify) | [Backup & restore](backup-restore.md) |
+| Raft log archiving & point-in-time restore | Development | `internal/pitr` tests (`"VPIT"` LZ4, SHA-256 chain, gap records, chunked >64 MiB replay, batched `restored.vdb` commits, S3 SigV4 / filesystem stores), `cmd/vibedb` `cluster pitr` (`status`/`prune`/`export`/`restore`) & `cmd/vibedb-shard` archiver tests, `internal/raftmember` checkpoint-hold test; no end-to-end process test | [Backup & restore](backup-restore.md#raft-log-archiving-and-wal-export) |
+| Interactive multi-shard 2PC, HLC global MVCC & RF3 follower reads | Development | `internal/hlc`, `internal/distributedtxn`, `internal/raftservice`, `shardservice`, `gateway`, `pgwire` tests (atomic shard-side SSI validation under `IsolationSerializable`, idle/lifetime transaction reaper `25P03`, `ReadFollower`/`ReadStale` with EWMA-band follower load balancing, `AS OF SYSTEM TIME`, replicated closed timestamps); `stale-read-rf3.yml` (`TestStaleReadRF3ProcessQualification`) runs bounded-staleness and follower reads through the shipped `vibedb cluster dev` binary over PostgreSQL wire, Linux | [Distributed transactions](../design/distributed-transactions.md) |
+| Distributed FTS, DML & cluster SQL | Development | `gateway`, `shardservice`, `pgwire`, `internal/tin` tests (global BM25, CAS-fenced DML, `MERGE INTO ... RETURNING`, `ON CONFLICT ... RETURNING`, `UPDATE ... FROM`, `DELETE ... USING`, transactional `EXPLAIN ANALYZE SELECT`, standalone sequences, transparent view inlining, materialized views, `ANALYZE`, cross-gateway `LISTEN`/`NOTIFY`) | [Search](../api/search.md) |
+| Single schema generation rollout & online DDL | Development | Unit & process tests (`gateway`, `sql/driver`, `internal/gatewayruntime`: full RF3 `ALTER TABLE` parity and online single-column `CREATE UNIQUE INDEX`) | [Schema rollouts](schema-rollouts.md) |
 | Kubernetes Kind topology | Kind gate (static topology); no reconciling operator exists | `ci.yml` (`kubernetes-rf3`) | [Kubernetes](kubernetes.md) |
 | Ground-truth & differential verification | Development / Nightly CI | `internal/sqloracle`, `internal/sqllogictest`, `internal/tpch` test harnesses (CI `unit (core)` shard), `integration/pgcompat` (`vibedb-pgdiff`), `internal/raftsim`, `internal/histcheck`, `internal/snapshotmodel` | [Testing strategy](../development/testing-strategy.md) |
 | Embedded backup, verify, salvage, repack | Development | `cmd/vibedb-verify` tests | [Embedded backup](embedded-backup.md), [Verification](verification.md) |
@@ -37,11 +37,12 @@ process test serves is seven, in `TestGatewayDevRepeatedSplitsOnDefaultTable`
 - **Six mTLS endpoints per node:** Raft peer, RF3 native, snapshot transfer,
   replica control, gateway control, and frontend native client listener.
 - **PostgreSQL wire & SQL RBAC:** Loopback Trust by default, or remote TLS +
-  SCRAM-SHA-256 (`PGTLSConfig` + `PGUsers` with SQL-only capabilities), plus
+  SCRAM-SHA-256 (`PGTLSConfig` + `PGUsers` with SQL-only capabilities);
   durable SQL roles and lock-free COW table-level RBAC (`CREATE`/`ALTER`/
-  `DROP ROLE`, `GRANT`/`REVOKE`, `SET ROLE`).
+  `DROP ROLE`, `GRANT`/`REVOKE`, `SET ROLE`) are embedded-only.
 - **Storage space reclamation:** Durable files reclaim space inline at commit
-  and checkpoint and truncate the file tail (no background compactor thread).
+  and checkpoint and truncate the file tail, including safe WAL-backed tail
+  `ftruncate` reclamation on RF3 shards (no background compactor thread).
 - **Controller HA (opt-in):** a CAS-fenced active-standby controller lease
   (`internal/controllerlease`) runs only when `-controller-lease-dir` names a
   directory shared by every frontend; the flag defaults to empty and
@@ -67,11 +68,13 @@ process test serves is seven, in `TestGatewayDevRepeatedSplitsOnDefaultTable`
    WAL/ACK keys securely.
 3. **Exact-build rollouts:** Keep every process on the same commit.
 4. **Off-host backups & alerting:** Copy server-local backups off-host; scrape
-   `/metrics`. With a finite memory bound the node reserves statement and
-   page-cache memory and sheds the largest statements above the watermark,
-   but Raft and connection buffers, Go runtime overhead, and full-text builds
-   are not reserved; the kernel OOM killer and `RLIMIT_NOFILE` remain the
-   hard ceilings
+   `/metrics`. With a finite memory bound the node enforces all four shares of
+   one memory plan (`SharePageCache`, `ShareQuery` including `.tin` full-text
+   builds/compactions, `ShareRaft`, and `ShareConnections`), evicts clean
+   unpinned page-cache pages (`MADV_DONTNEED`), and sheds the largest SQL reads
+   above the watermark; Go runtime overhead (covered by headroom) and outbound
+   connection pools are not reserved, and the kernel OOM killer and
+   `RLIMIT_NOFILE` remain the hard ceilings
    ([defaults and limits](../reference/limits.md#process-memory-and-file-descriptors)).
 
 ## Source map

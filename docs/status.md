@@ -11,11 +11,11 @@ keep binaries, documentation, and data directories on the same build.
 | Interface | Current scope | Primary boundary |
 | --- | --- | --- |
 | Native Go (`vibedb`) | JSON collections, exact indexes, `tin` full-text indexes, typed queries, serializable transactions, space reclaimed inline at commit and checkpoint with file tail truncation (no background compactor) | API and disk format can change |
-| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with slab-packed key arena, COW immutable base key/slot tables across derived generations, raw `tinF` streaming copy, `io.ReaderAt` `SealedReader` streaming, incremental overflow-doc leaf diffing, staged-transaction overlay `==>` search (`ParseTINQLWithOverlay`), bounded pattern expansion (`MaxPatternExpansionTerms = 4096`), UTF-8 highlighting/snippets, weighted `MultiFieldIndex` BM25F, and offline `Verify()` sidecar/skip-index integrity checks | Durable saves rewrite the sidecar; old snapshots older than later writes rebuild by scan |
+| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with slab-packed key arena, COW layered key/slot tables across derived generations, inline hapax postings, raw `tinF` streaming passthrough, self-written reopen fast-path skipping redundant full-file CRC, `io.ReaderAt` `SealedReader` streaming, incremental overflow-doc leaf diffing, staged-transaction overlay `==>` search (`ParseTINQLWithOverlay`), bounded pattern expansion (`MaxPatternExpansionTerms = 4096`), UTF-8 highlighting/snippets, weighted `MultiFieldIndex` BM25F, and offline `Verify()` sidecar/skip-index integrity checks | Durable saves rewrite the sidecar; old snapshots older than later writes rebuild by scan |
 | Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
 | `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, transactions, savepoints (`COPY` exists only on the wire) | Bounded dialect; see [SQL reference](reference/sql.md) |
-| PostgreSQL wire (`pgwire`) | v3 simple and extended protocol, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `idle_session_timeout` (idle sessions are never closed by default), `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend`; real-driver CI with `pgx`/`lib/pq`/`psql` (embedded) and `pgx` (cluster endpoint) | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility; plain projections are typed `json`; the cluster endpoint has a narrower DDL and transaction surface ([PostgreSQL wire](api/pgwire.md)) |
-| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (the manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven; quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), RF3 global-index reads & parallel hash-repartitioned `GROUP BY`, distributed FTS, Cascades/DPhyp cost-based query planner, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`) and startup recovery (`InteractiveCoordinator.Recover`), durable checksummed view persistence (`FileViewStore`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), closed timestamps with bounded-staleness `ReadStale` and end-to-end `AS OF SYSTEM TIME` historical snapshots (`AsOfReadCut`), per-node Raft log archiving + `vibedb cluster pitr restore` (`internal/pitr` `"VPIT"`), seglog straggler fast-track checkpointing, bounded `TransactionControl` reclamation, shard-disjoint online splits/rebalance with anti-starvation and base-replacement recovery, online 3↔4 scaling, active-standby controller leases (POSIX file, `ReplicatedStore`, and `HTTPStore`) | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
+| PostgreSQL wire (`pgwire`) | v3 simple and extended protocol, TLS + SCRAM, text & binary typed parameter binding (`numeric`, `date`, `time`, `timestamp`, `timestamptz`, `uuid`, `bytea`), real `RowDescription` `pg_class.oid`/`attnum`, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify` (including cross-gateway RF3 peer fanout), `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `idle_session_timeout` (idle sessions are never closed by default), `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend`; real-driver CI with `pgx`/`lib/pq`/`psql` (embedded) and `pgx` (cluster endpoint) | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility; plain projections default to `json` (`OID 114`); cluster endpoint limits are listed in [PostgreSQL wire](api/pgwire.md) |
+| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (the manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven; quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `UPDATE ... FROM`, `DELETE ... USING`, `INSERT ... SELECT`, `ON CONFLICT ... RETURNING`, `MERGE INTO ... RETURNING`, transactional `EXPLAIN ANALYZE SELECT`), full RF3 `ALTER TABLE` parity and online single-column `CREATE UNIQUE INDEX`, standalone distributed sequences, transparent view inlining and distributed materialized views (`REFRESH [CONCURRENTLY]`), distributed `ANALYZE` and live planner statistics, cross-gateway `LISTEN`/`NOTIFY`, RF3 global-index reads, parallel hash-repartitioned `GROUP BY`, coordinator projection pushdown, distributed `LIMIT+OFFSET` top-N & `AVG` pushdown, distributed FTS, Cascades/DPhyp cost-based query planner, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), atomic shard-side SSI validation (`IsolationSerializable`), idle/lifetime transaction reaping (`25P03`), and startup recovery (`InteractiveCoordinator.Recover`), durable checksummed view/sequence/stats persistence, linearizable follower reads (`SET vibedb.read_policy = 'follower'`) with EWMA-band round-robin follower balancing, closed timestamps with bounded-staleness `ReadStale` and end-to-end `AS OF SYSTEM TIME` historical snapshots (`AsOfReadCut`), end-to-end HLC-consistent live backups (`vibedb cluster backup --consistent`, LZ4, parallel collect, streaming verify), per-node Raft log archiving + `vibedb cluster pitr restore` (`internal/pitr` `"VPIT"`), seglog straggler fast-track checkpointing, lazy split-capture collections and WAL-backed tail `ftruncate` reclamation, online split catalog rebase & highest-term source leader failover, bounded `TransactionControl` reclamation, online splits/rebalance with base-replacement recovery, online 3↔4 scaling, active-standby controller leases (POSIX file, `ReplicatedStore`, and `HTTPStore`) | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
 | Kubernetes | Disposable Kind qualification lane: `cmd/vibedb-operator` renders, validates, bootstraps, and prepares a static RF3 topology | No reconciling operator |
 
 Generated ledgers link features directly to code and tests:
@@ -61,37 +61,57 @@ See [durability](durability.md) for per-platform sync barriers.
 - **Point-in-time restore & HLC-consistent backups:** The Raft log archive (`-pitr-archive-dir`,
   `-pitr-s3-bucket`) stores committed entries per node, `vibedb cluster pitr export`
   exports them, and `vibedb cluster pitr restore` replays archived `"VPIT"`
-  entries onto a restored base snapshot up to a target timestamp/LSN
-  (`internal/pitr`). `internal/clusterbackup` additionally supports HLC-coordinated
-  consistent live snapshots (`ChooseConsistentTimestamp`, `CollectConsistentLive`,
-  `ConsistentCertificate`) that pin all shard groups to one shared HLC timestamp
-  with a cryptographically chained consistency sidecar. Data written before
+  entries (chunking >64 MiB outputs and batching `restored.vdb` commits) onto a
+  restored base snapshot up to a target timestamp/LSN (`internal/pitr`).
+  End-to-end HLC-coordinated live snapshots (`vibedb cluster backup --consistent`,
+  `internal/clusterbackup`, `internal/clusterbackupservice`) pin all shard
+  groups to one shared HLC timestamp with LZ4-compressed artifacts, parallel
+  shard collection, fail-closed streaming SHA-256 verification, and an
+  atomically committed consistency certificate sidecar. Data written before
   archiving began is absent from the archive
   ([Raft log archiving](operations/backup-restore.md#raft-log-archiving-and-wal-export)).
 
 - **Cluster PostgreSQL endpoint:** DDL supports `CREATE TABLE` with one
-  single-column primary key, column types, `NOT NULL`, literal/expression `DEFAULT`,
-  column/table `CHECK` constraints, `GENERATED ALWAYS AS (...) STORED`,
-  `SERIAL`/`BIGSERIAL`/`SMALLSERIAL` and `GENERATED ALWAYS/BY DEFAULT AS IDENTITY`
-  (HLC-64 monotonic ID generator), single-column `UNIQUE` (lowered to colocated
-  global unique index relations), single-column `FOREIGN KEY`
-  (`RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`), expanded `ALTER TABLE`
-  (`ADD/DROP COLUMN`, `SET/DROP NOT NULL`, `SET/DROP DEFAULT`, `ADD CHECK`,
-  `DROP CONSTRAINT`), non-unique indexes, durable views, `DROP`, and `TRUNCATE`,
-  plus queryable `pg_catalog.*` virtual tables. Standalone sequences,
-  multi-column PK/UNIQUE/FK, online `CREATE UNIQUE INDEX` on populated tables,
-  `ALTER TABLE RENAME`, and `ALTER COLUMN TYPE` are refused with `0A000`.
+  single-column primary key, column types, `NOT NULL`, literal/expression `DEFAULT`
+  (including `DEFAULT nextval(...)`), column/table `CHECK` constraints,
+  `GENERATED ALWAYS AS (...) STORED`, `SERIAL`/`BIGSERIAL`/`SMALLSERIAL` and
+  `GENERATED ALWAYS/BY DEFAULT AS IDENTITY` (HLC-64 monotonic ID generator),
+  single-column `UNIQUE` (lowered to colocated global unique index relations),
+  single-column `FOREIGN KEY` (`RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`),
+  online single-column `CREATE UNIQUE INDEX` on populated tables (with
+  SQL-standard multiple `NULL`s), full `ALTER TABLE` (`ADD`/`DROP COLUMN`,
+  `RENAME TO`, `RENAME COLUMN`, `RENAME CONSTRAINT`, `SET`/`DROP NOT NULL`,
+  `SET`/`DROP DEFAULT`, `ADD CHECK`, `DROP CONSTRAINT`,
+  `ALTER COLUMN TYPE [USING ...]`), standalone distributed sequences
+  (`CREATE`/`ALTER`/`DROP SEQUENCE`, `nextval`/`currval`/`lastval`/`setval`,
+  `pg_sequences`), non-unique indexes, durable views (with transparent
+  single-table view inlining for shard pruning), distributed materialized views
+  (`CREATE`/`REFRESH [CONCURRENTLY]`/`DROP MATERIALIZED VIEW`, `pg_matviews`),
+  distributed `ANALYZE`, cross-gateway `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`,
+  `DROP`, and `TRUNCATE`, plus queryable `pg_catalog.*` virtual tables.
+  Standalone and interactive DML support `INSERT VALUES`, `INSERT ... SELECT`,
+  `ON CONFLICT DO NOTHING/UPDATE` (including `RETURNING`), `UPDATE ... FROM`,
+  `DELETE ... USING`, `MERGE INTO ... RETURNING`, subqueries, CTEs,
+  `ORDER BY`/`LIMIT`, `EXPLAIN ANALYZE SELECT`, global `UNIQUE` index
+  maintenance, atomic shard-side SSI validation (`IsolationSerializable`), and
+  coordinator idle/lifetime reaping (`25P03`). Refused with `0A000`: composite
+  or missing primary keys, multi-column `UNIQUE`/`FOREIGN KEY` or
+  multi-column/partial/`INCLUDE` `CREATE UNIQUE INDEX`, `CREATE TABLE ... USING`,
+  `ALTER TABLE ADD CONSTRAINT FOREIGN KEY`, `ALTER TABLE ADD COLUMN` with
+  `NOT NULL`/defaults/constraints, `INSERT ... SELECT ... ON CONFLICT DO UPDATE`,
+  `SELECT ... FOR UPDATE/SHARE`, and DDL inside a transaction block.
   Interactive multi-shard `BEGIN ... COMMIT` / `ROLLBACK` transactions are
   covered by process-level restart fault testing
   (`TestPostgreSQLDevInteractiveMultiShardTxnProcessFault`). Plain projections
   default to `json` (`OID 114`) or emit native PostgreSQL text and binary wire
   OIDs (`text`, `int8`, `float8`, `bool`, `date`, `time`, `timestamp`,
   `timestamptz`, `uuid`, `bytea`, `numeric`) under
-  `SET vibedb.typed_results = on`. A transaction block commits at most 64
-  written rows per table per shard group; default autocommit `COPY FROM` stays
-  strictly atomic at 64 rows (`54000` past it), while
-  `SET vibedb.copy_chunk_rows = N` streams and commits multi-chunk loads past
-  64 rows in O(1) memory.
+  `SET vibedb.typed_results = on`, with `RowDescription` populating real
+  `pg_class.oid` and 1-based `pg_attribute.attnum` for resolved columns. A
+  transaction block commits at most 64 written rows per table per shard group;
+  default autocommit `COPY FROM` stays strictly atomic at 64 rows (`54000` past
+  it), while `SET vibedb.copy_chunk_rows = N` streams and commits multi-chunk
+  loads past 64 rows in O(1) memory.
 
 - **Failed online DDL:** `SchemaRolloutController.Execute` invokes
   `AbortSchemaRollout` when a schema rollout fails before authorization
@@ -147,14 +167,17 @@ See [durability](durability.md) for per-platform sync barriers.
   fit one
   40 KiB plan intent (24 KiB for three relations); a wider source is refused
   before admission. A split waits at its seal step while the source holds an
-  exactly-once session other than its own. The controller admits one split or move per pressure
-  cut, using an anti-starvation `CandidatePlanner` so an unplannable hot shard no longer
-  blocks other eligible sources in the same catalog generation.
-  `splitcontroller.Plan.RebaseUnrelatedCatalog` allows in-flight splits to
-  rebase across unrelated catalog publications (including `CREATE TABLE` on
-  another distribution) when the split's own distribution manifest is
-  unchanged, and `SelectSourceLeaderReplica` follows the highest-term elected
-  leader across source leadership handoffs
+  exactly-once session other than its own. The runtime operation sink admits one
+  split or move per pressure cut (while `hotshard.DefaultPolicy()` supports
+  bounded parallel cuts and `splitcontroller.CandidatePlanner` provides
+  anti-starvation skipping for unplannable hot shards). Split-capture
+  collections are created lazily on first capture activation (and skip
+  `.rjournal` on WAL-backed shards). `splitcontroller.Plan.RebaseUnrelatedCatalog`
+  is wired end-to-end so in-flight splits rebase across unrelated catalog
+  publications (including `CREATE TABLE` on another distribution) when the
+  split's own distribution manifest, placement, and source route are unchanged,
+  and `SelectSourceLeaderReplica` follows the highest-term elected leader across
+  source leadership handoffs
   ([limitations](design/topology-changes.md#limitations)). A split cannot relieve a single hot key; it is
   reported by `vibedb_hot_shard_unsplittable_sources` and no action is
   admitted ([topology changes](design/topology-changes.md#limitations)).
@@ -211,8 +234,9 @@ See [durability](durability.md) for per-platform sync barriers.
   statements outside transactions from a follower, linearizably and without a
   clock assumption (leader barrier plus applied floor;
   [reads](design/reads-and-time.md#linearizable-follower-reads)); it costs one
-  extra leader round trip without data, reads from the healthiest responsive
-  follower, and falls back to the leader when that follower cannot serve. Bounded-staleness `ReadStale` reads need no leader
+  extra leader round trip without data, rotates across equivalently healthy
+  responsive followers within `max(2 ms, 25% of minEWMA)` to balance read load,
+  and falls back to the leader when followers cannot serve. Bounded-staleness `ReadStale` reads need no leader
   contact: each group publishes a closed timestamp with every applied index,
   derived from its replicated commit clock and prepared transactions
   ([reads](design/reads-and-time.md#bounded-staleness-follower-reads)). A
