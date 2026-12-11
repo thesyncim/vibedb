@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // errTinSlotSkew fails the key join closed: a visited key the build never
@@ -363,23 +364,25 @@ func joinTinSlotsWithLeaves(
 	generation := snap.Generation()
 	routerStable := router.Generation() == generation
 	slots := make([]TinSlotHit, len(keys))
-	pos := make(map[string]int, len(keys))
+	keyToOrdinal := make(map[string]uint64, len(keys))
 	for o, key := range keys {
-		s := string(key)
-		if _, dup := pos[s]; dup {
+		s := byteview.String(key)
+		if _, dup := keyToOrdinal[s]; dup {
 			return nil, nil, nil, nil
 		}
-		pos[s] = o
+		keyToOrdinal[s] = uint64(o)
 	}
 	found := make([]bool, len(keys))
 	seen := 0
 	var (
-		leafRefs   map[storeio.BucketID]storeio.PageRef
-		bucketKeys map[storeio.BucketID][][]byte
+		leafRefs         map[storeio.BucketID]storeio.PageRef
+		bucketKeys       map[storeio.BucketID][][]byte
+		bucketKeyBacking [][]byte
 	)
 	if routerStable {
 		leafRefs = make(map[storeio.BucketID]storeio.PageRef, router.Len())
 		bucketKeys = make(map[storeio.BucketID][][]byte, router.Len())
+		bucketKeyBacking = make([][]byte, 0, len(keys))
 	}
 	c := snap.collection
 	state := snap.state
@@ -398,10 +401,11 @@ func joinTinSlotsWithLeaves(
 			return nil, nil, nil, nil
 		}
 		bucket := uint32(route.Bucket)
+		bStart := len(bucketKeyBacking)
 		scratch, err = storeio.VisitPrimaryLeafPostingRows(
 			lease.Page(), state.root.StoreID, route.Bucket, bounds, scratch,
 			func(slot uint8, key, _ []byte, _ bool) error {
-				o, ok := pos[string(key)]
+				o, ok := keyToOrdinal[byteview.String(key)]
 				if !ok || found[o] {
 					return errTinSlotSkew
 				}
@@ -409,7 +413,7 @@ func joinTinSlotsWithLeaves(
 				slots[o] = TinSlotHit{Chunk: bucket<<2 | uint32(slot>>6), Bit: slot & 63}
 				seen++
 				if routerStable {
-					bucketKeys[route.Bucket] = append(bucketKeys[route.Bucket], keys[o])
+					bucketKeyBacking = append(bucketKeyBacking, keys[o])
 				}
 				return nil
 			},
@@ -418,6 +422,10 @@ func joinTinSlotsWithLeaves(
 		if err != nil {
 			return nil, nil, nil, nil
 		}
+		if routerStable && len(bucketKeyBacking) > bStart {
+			end := len(bucketKeyBacking)
+			bucketKeys[route.Bucket] = bucketKeyBacking[bStart:end:end]
+		}
 	}
 	if seen != len(keys) {
 		return nil, nil, nil, nil
@@ -425,10 +433,6 @@ func joinTinSlotsWithLeaves(
 	slotMap := &tinSlotMap{slots: slots, rows: len(keys)}
 	if !routerStable || router.Generation() != generation {
 		return slotMap, nil, nil, nil
-	}
-	keyToOrdinal := make(map[string]uint64, len(keys))
-	for k, o := range pos {
-		keyToOrdinal[k] = uint64(o)
 	}
 	return slotMap, keyToOrdinal, leafRefs, bucketKeys
 }

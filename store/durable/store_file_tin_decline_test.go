@@ -25,9 +25,10 @@ func TestTinCompactRetryRowsDoublesPerFailure(t *testing.T) {
 	}
 }
 
-// Given a layered derivation, then the derived generation holds its own
-// copies of the key, slot, key-to-ordinal, and per-bucket key tables, so a
-// later derivation never writes into its base's.
+// Given a layered derivation, then the derived generation shares its base's
+// immutable key, slot, key-to-ordinal, leaf-ref, and per-bucket key tables COW
+// while routing per-derivation mutations solely into its own delta overlays so
+// a later derivation never writes into its base's.
 func TestTinDerivationCopiesOrdinalTables(t *testing.T) {
 	_, c := openReopenedLayeredFixture(t, t.TempDir(), 1200)
 	old, err := c.Snapshot()
@@ -59,9 +60,16 @@ func TestTinDerivationCopiesOrdinalTables(t *testing.T) {
 	if baseSlot, ok := base.slots.slotAt(42); !ok || base.keyAt(42) == nil {
 		t.Fatalf("base ordinal 42 corrupted: slot=%+v ok=%v", baseSlot, ok)
 	}
-	if reflect.ValueOf(derived.keyToOrdinal).UnsafePointer() == reflect.ValueOf(base.keyToOrdinal).UnsafePointer() ||
-		reflect.ValueOf(derived.bucketKeys).UnsafePointer() == reflect.ValueOf(base.bucketKeys).UnsafePointer() {
-		t.Fatal("the derived build shares its base's key-to-ordinal or bucket key map")
+	if reflect.ValueOf(derived.baseKeyToOrdinal).UnsafePointer() != reflect.ValueOf(base.baseKeyToOrdinal).UnsafePointer() ||
+		reflect.ValueOf(derived.baseBucketKeys).UnsafePointer() != reflect.ValueOf(base.baseBucketKeys).UnsafePointer() ||
+		reflect.ValueOf(derived.leafRefs).UnsafePointer() != reflect.ValueOf(base.leafRefs).UnsafePointer() {
+		t.Fatal("expected COW derived build to share immutable base key-to-ordinal, bucket-key, and leaf-ref maps")
+	}
+	if len(derived.deltaBucketKeys) == 0 || len(derived.deltaBucketKeys) >= len(base.baseBucketKeys) {
+		t.Fatalf("expected O(delta) bucket overrides, got %d of %d", len(derived.deltaBucketKeys), len(base.baseBucketKeys))
+	}
+	if base.deltaBucketKeys != nil || base.deltaKeyToOrdinal != nil || base.deltaLeafRefs != nil {
+		t.Fatal("derived update mutated base build delta overlays")
 	}
 }
 

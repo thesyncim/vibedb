@@ -11,10 +11,10 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Durable streaming sidecar persistence for Tin full-text builds ("vdbT").
@@ -209,29 +209,35 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 				layers[name] = tin.NewLayered(sr)
 			}
 			build = &tinSnapshotBuild{
-				generation:   build.generation,
-				layers:       layers,
-				baseEpoch:    build.baseEpoch,
-				keys:         build.keys,
-				keyOverrides: build.keyOverrides,
-				keyAppended:  build.keyAppended,
-				slots:        build.slots,
-				paths:        build.paths,
-				keyToOrdinal: build.keyToOrdinal,
-				leafRefs:     build.leafRefs,
-				bucketKeys:   build.bucketKeys,
-				liveRows:     build.liveRows,
+				generation:        build.generation,
+				layers:            layers,
+				baseEpoch:         build.baseEpoch,
+				keys:              build.keys,
+				keyOverrides:      build.keyOverrides,
+				keyAppended:       build.keyAppended,
+				slots:             build.slots,
+				paths:             build.paths,
+				baseKeyToOrdinal:  build.baseKeyToOrdinal,
+				deltaKeyToOrdinal: build.deltaKeyToOrdinal,
+				leafRefs:          build.leafRefs,
+				deltaLeafRefs:     build.deltaLeafRefs,
+				leafRefCount:      build.numLeafRefs(),
+				baseBucketKeys:    build.baseBucketKeys,
+				deltaBucketKeys:   build.deltaBucketKeys,
+				liveRows:          build.liveRows,
 			}
 		}
 	}
 	if len(build.layers) > 0 {
 		nOrds := build.numOrdinals()
-		remap = make([]uint64, nOrds)
-		rank := uint64(0)
-		for ord := 0; ord < nOrds; ord++ {
-			if build.keyAt(uint64(ord)) != nil {
-				remap[ord] = rank
-				rank++
+		if nOrds != build.liveRows {
+			remap = make([]uint64, nOrds)
+			rank := uint64(0)
+			for ord := 0; ord < nOrds; ord++ {
+				if build.keyAt(uint64(ord)) != nil {
+					remap[ord] = rank
+					rank++
+				}
 			}
 		}
 		for i, p := range build.paths {
@@ -240,10 +246,18 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 				return fmt.Errorf("vibedb: tin sidecar index %q has no layered view", p.name)
 			}
 			streams[i] = func(w io.Writer) (int64, error) {
-				remapID, remapErr := tinOrdinalRemap(remap)
+				var (
+					remapID  func(tin.DocID) tin.DocID
+					remapErr func() error
+				)
+				if remap != nil {
+					remapID, remapErr = tinOrdinalRemap(remap)
+				}
 				n, err := tin.WriteLayeredStream(l, remapID, w)
-				if rerr := remapErr(); rerr != nil {
-					return n, rerr
+				if remapErr != nil {
+					if rerr := remapErr(); rerr != nil {
+						return n, rerr
+					}
 				}
 				return n, err
 			}
@@ -336,7 +350,7 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 // table is written without holes and bucket ordinals through it, matching
 // the remapped streams.
 func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, remap []uint64) ([]byte, error) {
-	out := make([]byte, 0, 256+len(build.keys)*32)
+	out := make([]byte, 0, 256+build.numOrdinals()*32)
 	out = append(out, tinSidecarMagic...)
 	out = append(out, tinSidecarVersion)
 	// Placeholder for metaLen (4 bytes at [5:9]), filled once metadata is complete.
@@ -379,14 +393,14 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, remap []ui
 	}
 
 	// Leaf PageRefs + per-bucket key ordinals in deterministic BucketID order.
-	buckets := make([]storeio.BucketID, 0, len(build.leafRefs))
-	for b := range build.leafRefs {
+	buckets := make([]storeio.BucketID, 0, build.numLeafRefs())
+	build.forEachLeafRef(func(b storeio.BucketID, _ storeio.PageRef) {
 		buckets = append(buckets, b)
-	}
+	})
 	sort.Slice(buckets, func(i, j int) bool { return buckets[i] < buckets[j] })
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(buckets)))
 	for _, b := range buckets {
-		ref := build.leafRefs[b]
+		ref, _ := build.leafRefAt(b)
 		out = binary.LittleEndian.AppendUint32(out, uint32(b))
 		out = binary.LittleEndian.AppendUint64(out, ref.Offset)
 		out = binary.LittleEndian.AppendUint64(out, ref.LogicalID)
@@ -394,10 +408,10 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, remap []ui
 		out = binary.LittleEndian.AppendUint32(out, ref.Length)
 		out = append(out, byte(ref.Kind))
 
-		bKeys := build.bucketKeys[b]
+		bKeys := build.bucketKeysAt(b)
 		out = binary.LittleEndian.AppendUint32(out, uint32(len(bKeys)))
 		for _, k := range bKeys {
-			ord, ok := build.keyToOrdinal[string(k)]
+			ord, ok := build.ordinalOf(k)
 			if !ok {
 				return nil, fmt.Errorf("vibedb: tin sidecar missing ordinal for bucket key")
 			}
@@ -596,6 +610,7 @@ func openTinSnapshotBuild(
 	}
 	leafRefs := make(map[storeio.BucketID]storeio.PageRef, nBuckets)
 	bucketKeys := make(map[storeio.BucketID][][]byte, nBuckets)
+	bucketKeyBacking := make([][]byte, 0, liveRows)
 	for i := 0; i < nBuckets; i++ {
 		b := storeio.BucketID(r.u32())
 		ref := storeio.PageRef{
@@ -609,7 +624,16 @@ func openTinSnapshotBuild(
 		if r.err != nil || nBKeys < 0 || nBKeys > len(r.b)/8 {
 			return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad bucket key count %d", nBKeys))
 		}
-		bKeys := make([][]byte, nBKeys)
+		var bKeys [][]byte
+		if nBKeys > 0 {
+			if cap(bucketKeyBacking)-len(bucketKeyBacking) >= nBKeys {
+				start := len(bucketKeyBacking)
+				bucketKeyBacking = bucketKeyBacking[:start+nBKeys]
+				bKeys = bucketKeyBacking[start : start+nBKeys : start+nBKeys]
+			} else {
+				bKeys = make([][]byte, nBKeys)
+			}
+		}
 		for j := 0; j < nBKeys; j++ {
 			ord := r.u64()
 			if r.err != nil || ord >= uint64(len(keys)) || keys[ord] == nil {
@@ -646,17 +670,18 @@ func openTinSnapshotBuild(
 	}
 
 	return &tinSnapshotBuild{
-		generation:     generation,
-		indexes:        make(map[string]*tin.Index, len(paths)),
-		readers:        readers,
-		readerSections: readerSections,
-		keys:           keys,
-		slots:          &tinSlotMap{slots: slots, rows: liveRows},
-		paths:          paths,
-		keyToOrdinal:   keyToOrdinal,
-		leafRefs:       leafRefs,
-		bucketKeys:     bucketKeys,
-		liveRows:       liveRows,
+		generation:       generation,
+		indexes:          make(map[string]*tin.Index, len(paths)),
+		readers:          readers,
+		readerSections:   readerSections,
+		keys:             keys,
+		slots:            &tinSlotMap{slots: slots, rows: liveRows},
+		paths:            paths,
+		baseKeyToOrdinal: keyToOrdinal,
+		leafRefs:         leafRefs,
+		leafRefCount:     len(leafRefs),
+		baseBucketKeys:   bucketKeys,
+		liveRows:         liveRows,
 	}, f, nil
 }
 

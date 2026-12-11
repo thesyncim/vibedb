@@ -65,13 +65,24 @@ type tinStreamSection struct {
 	length int64
 }
 
+// tinOrdinalDeleted marks a key in deltaKeyToOrdinal that existed in
+// baseKeyToOrdinal and was deleted in a derived generation.
+const tinOrdinalDeleted = ^uint64(0)
+
+// tinLeafRefDelta records one bucket's leaf PageRef override (or deletion)
+// in a derived generation's deltaLeafRefs overlay.
+type tinLeafRefDelta struct {
+	ref     storeio.PageRef
+	deleted bool
+}
+
 type tinSnapshotBuild struct {
 	generation     uint64
 	indexes        map[string]*tin.Index
 	readers        map[string]*tin.SealedReader
 	readerSections map[string]tinStreamSection
 	layers         map[string]*tin.Layered
-	dead       *tin.Tombstones
+	dead           *tin.Tombstones
 	// baseEpoch orders the on-disk base the build reads by the generation
 	// that base represents (tinBaseEpoch; 0 for heap builds), whatever
 	// order sidecar loads, save installs, and compaction installs finish
@@ -86,10 +97,17 @@ type tinSnapshotBuild struct {
 	keyAppended  [][]byte
 	slots        *tinSlotMap
 	paths        []tinDefSpec
-	keyToOrdinal  map[string]uint64
-	leafRefs      map[storeio.BucketID]storeio.PageRef
-	bucketKeys    map[storeio.BucketID][][]byte
-	liveRows      int
+	// baseKeyToOrdinal, leafRefs, and baseBucketKeys are immutable base maps
+	// shared read-only (COW) across derived generations; their delta* overlays
+	// hold sparse O(delta) per-derivation modifications and tombstones.
+	baseKeyToOrdinal  map[string]uint64
+	deltaKeyToOrdinal map[string]uint64
+	leafRefs          map[storeio.BucketID]storeio.PageRef
+	deltaLeafRefs     map[storeio.BucketID]tinLeafRefDelta
+	leafRefCount      int
+	baseBucketKeys    map[storeio.BucketID][][]byte
+	deltaBucketKeys   map[storeio.BucketID][][]byte
+	liveRows          int
 	// sharesBase marks a no-leaf-change build: every field is its base's
 	// content under a new generation stamp.
 	sharesBase bool
@@ -102,6 +120,89 @@ type tinSnapshotBuild struct {
 	// (store_file_tin_ref.go).
 	refs tinRefs
 	base *tinBaseFile
+}
+
+func (b *tinSnapshotBuild) ordinalOf(key []byte) (uint64, bool) {
+	return b.ordinalOfString(byteview.String(key))
+}
+
+func (b *tinSnapshotBuild) ordinalOfString(k string) (uint64, bool) {
+	if b == nil {
+		return 0, false
+	}
+	if b.deltaKeyToOrdinal != nil {
+		if ord, ok := b.deltaKeyToOrdinal[k]; ok {
+			if ord == tinOrdinalDeleted {
+				return 0, false
+			}
+			return ord, true
+		}
+	}
+	ord, ok := b.baseKeyToOrdinal[k]
+	return ord, ok
+}
+
+func (b *tinSnapshotBuild) bucketKeysAt(bucket storeio.BucketID) [][]byte {
+	if b == nil {
+		return nil
+	}
+	if b.deltaBucketKeys != nil {
+		if ks, ok := b.deltaBucketKeys[bucket]; ok {
+			return ks
+		}
+	}
+	return b.baseBucketKeys[bucket]
+}
+
+func (b *tinSnapshotBuild) numLeafRefs() int {
+	if b == nil {
+		return 0
+	}
+	if b.deltaLeafRefs != nil {
+		return b.leafRefCount
+	}
+	return len(b.leafRefs)
+}
+
+func (b *tinSnapshotBuild) leafRefAt(bucket storeio.BucketID) (storeio.PageRef, bool) {
+	if b == nil {
+		return storeio.PageRef{}, false
+	}
+	if b.deltaLeafRefs != nil {
+		if d, ok := b.deltaLeafRefs[bucket]; ok {
+			if d.deleted {
+				return storeio.PageRef{}, false
+			}
+			return d.ref, true
+		}
+	}
+	ref, ok := b.leafRefs[bucket]
+	return ref, ok
+}
+
+func (b *tinSnapshotBuild) forEachLeafRef(fn func(storeio.BucketID, storeio.PageRef)) {
+	if b == nil || b.leafRefs == nil {
+		return
+	}
+	for bucket, ref := range b.leafRefs {
+		if b.deltaLeafRefs != nil {
+			if d, ok := b.deltaLeafRefs[bucket]; ok {
+				if !d.deleted {
+					fn(bucket, d.ref)
+				}
+				continue
+			}
+		}
+		fn(bucket, ref)
+	}
+	for bucket, d := range b.deltaLeafRefs {
+		if d.deleted {
+			continue
+		}
+		if _, inBase := b.leafRefs[bucket]; !inBase {
+			fn(bucket, d.ref)
+		}
+	}
 }
 
 func (b *tinSnapshotBuild) numOrdinals() int {
@@ -708,8 +809,9 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 	}
 	// The slot map joins the leaf walk against the indexed keys and only
 	// publishes when the join proves itself exact.
-	build.slots, build.keyToOrdinal, build.leafRefs, build.bucketKeys =
+	build.slots, build.baseKeyToOrdinal, build.leafRefs, build.baseBucketKeys =
 		joinTinSlotsWithLeaves(build.keys, snap)
+	build.leafRefCount = len(build.leafRefs)
 	build.liveRows = len(build.keys)
 	return build, nil
 }
@@ -764,22 +866,27 @@ func buildTinSnapshotIncremental(
 			return nil, false, nil
 		}
 		return sealTinBuild(&tinSnapshotBuild{
-			generation:   generation,
-			indexes:      indexesCopy,
-			readers:      base.readers,
-			layers:       base.layers,
-			dead:         base.dead,
-			baseEpoch:    base.baseEpoch,
-			keys:         base.keys,
-			keyOverrides: base.keyOverrides,
-			keyAppended:  base.keyAppended,
-			slots:        base.slots,
-			paths:        paths,
-			keyToOrdinal: base.keyToOrdinal,
-			leafRefs:     base.leafRefs,
-			bucketKeys:   base.bucketKeys,
-			liveRows:     base.liveRows,
-			sharesBase:   true,
+			generation:        generation,
+			indexes:           indexesCopy,
+			readers:           base.readers,
+			readerSections:    base.readerSections,
+			layers:            base.layers,
+			dead:              base.dead,
+			baseEpoch:         base.baseEpoch,
+			keys:              base.keys,
+			keyOverrides:      base.keyOverrides,
+			keyAppended:       base.keyAppended,
+			slots:             base.slots,
+			paths:             paths,
+			baseKeyToOrdinal:  base.baseKeyToOrdinal,
+			deltaKeyToOrdinal: base.deltaKeyToOrdinal,
+			leafRefs:          base.leafRefs,
+			deltaLeafRefs:     base.deltaLeafRefs,
+			leafRefCount:      base.numLeafRefs(),
+			baseBucketKeys:    base.baseBucketKeys,
+			deltaBucketKeys:   base.deltaBucketKeys,
+			liveRows:          base.liveRows,
+			sharesBase:        true,
 		}, file), true, nil
 	}
 	if base.diskBacked() {
@@ -799,7 +906,7 @@ type tinUpdatedRow struct {
 // whose PageRef changed, the buckets that vanished, every live row of the
 // changed leaves, and the new per-bucket key sets.
 type tinLeafDiff struct {
-	curLeafRefs    map[storeio.BucketID]storeio.PageRef
+	curLeafCount   int
 	changedRoutes  []storeio.ResidentPrimaryRoute
 	removedBuckets []storeio.BucketID
 	updatedRows    []tinUpdatedRow
@@ -817,24 +924,44 @@ func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) 
 		return nil, false
 	}
 	nLeaves := router.Len()
-	diff := &tinLeafDiff{curLeafRefs: make(map[storeio.BucketID]storeio.PageRef, nLeaves)}
+	baseLeafCount := base.numLeafRefs()
+	diff := &tinLeafDiff{curLeafCount: nLeaves}
+	seenInBase := 0
 	for rank := 0; rank < nLeaves; rank++ {
 		route, ok := router.RouteAtRank(rank)
 		if !ok {
 			return nil, false
 		}
-		diff.curLeafRefs[route.Bucket] = route.Ref
-		if prevRef, existed := base.leafRefs[route.Bucket]; !existed || prevRef != route.Ref {
+		prevRef, existed := base.leafRefAt(route.Bucket)
+		if existed {
+			seenInBase++
+			if prevRef != route.Ref {
+				diff.changedRoutes = append(diff.changedRoutes, route)
+			}
+		} else {
 			diff.changedRoutes = append(diff.changedRoutes, route)
-		}
-	}
-	for bucket := range base.leafRefs {
-		if _, exists := diff.curLeafRefs[bucket]; !exists {
-			diff.removedBuckets = append(diff.removedBuckets, bucket)
 		}
 	}
 	if router.Generation() != generation {
 		return nil, false
+	}
+	if seenInBase != baseLeafCount {
+		present := make(map[storeio.BucketID]struct{}, nLeaves)
+		for rank := 0; rank < nLeaves; rank++ {
+			route, ok := router.RouteAtRank(rank)
+			if !ok {
+				return nil, false
+			}
+			present[route.Bucket] = struct{}{}
+		}
+		if router.Generation() != generation {
+			return nil, false
+		}
+		base.forEachLeafRef(func(bucket storeio.BucketID, _ storeio.PageRef) {
+			if _, exists := present[bucket]; !exists {
+				diff.removedBuckets = append(diff.removedBuckets, bucket)
+			}
+		})
 	}
 	if len(diff.changedRoutes) == 0 && len(diff.removedBuckets) == 0 {
 		return diff, true
@@ -842,13 +969,21 @@ func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) 
 	if nLeaves > 2 && len(diff.changedRoutes)+len(diff.removedBuckets) > nLeaves/2 {
 		return nil, false
 	}
-	diff.newKeySet = make(map[string]struct{}, len(diff.changedRoutes)*32)
+	expectedRows := 0
+	for _, route := range diff.changedRoutes {
+		expectedRows += len(base.bucketKeysAt(route.Bucket)) + 1
+	}
+	expectedRows = max(expectedRows, len(diff.changedRoutes)*32)
+	diff.newKeySet = make(map[string]struct{}, expectedRows)
+	diff.updatedRows = make([]tinUpdatedRow, 0, expectedRows)
 	diff.newBucketKeys = make(map[storeio.BucketID][][]byte, len(diff.changedRoutes))
 	var (
 		c        = snap.collection
 		state    = snap.state
 		bounds   = c.primaryLeafBounds(state)
 		scratch  []byte
+		keyArena []byte
+		valArena []byte
 		declined bool
 	)
 	for _, route := range diff.changedRoutes {
@@ -857,7 +992,7 @@ func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) 
 			return nil, false
 		}
 		bucket := uint32(route.Bucket)
-		var bKeys [][]byte
+		bKeys := make([][]byte, 0, max(len(base.bucketKeysAt(route.Bucket))+1, 16))
 		scratch, err = storeio.VisitPrimaryLeafPostingRows(
 			lease.Page(), state.root.StoreID, route.Bucket, bounds, scratch,
 			func(slot uint8, key, value []byte, overflow bool) error {
@@ -871,12 +1006,27 @@ func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) 
 						declined = true
 						return errTinSlotSkew
 					}
-				} else {
-					valCopy = append([]byte(nil), value...)
+				} else if len(value) > 0 {
+					if cap(valArena)-len(valArena) < len(value) {
+						slabSize := max(8192, len(value))
+						valArena = make([]byte, 0, slabSize)
+					}
+					start := len(valArena)
+					valArena = append(valArena, value...)
+					valCopy = valArena[start:len(valArena):len(valArena)]
 				}
-				keyCopy := append([]byte(nil), key...)
+				var keyCopy []byte
+				if len(key) > 0 {
+					if cap(keyArena)-len(keyArena) < len(key) {
+						slabSize := max(2048, len(key))
+						keyArena = make([]byte, 0, slabSize)
+					}
+					start := len(keyArena)
+					keyArena = append(keyArena, key...)
+					keyCopy = keyArena[start:len(keyArena):len(keyArena)]
+				}
 				bKeys = append(bKeys, keyCopy)
-				diff.newKeySet[string(keyCopy)] = struct{}{}
+				diff.newKeySet[byteview.String(keyCopy)] = struct{}{}
 				diff.updatedRows = append(diff.updatedRows, tinUpdatedRow{
 					key:   keyCopy,
 					value: valCopy,
@@ -898,61 +1048,261 @@ func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) 
 }
 
 // tinOrdinalTable is a derivation's copy-on-write view of the ordinal metadata:
-// baseKeys and baseSlots are shared read-only with the ancestor build, while
-// sparse modifications and appends live in per-derivation overlay tables (O(delta)).
+// baseKeys, baseSlots, baseKeyToOrdinal, baseLeafRefs, and baseBucketKeys are
+// shared read-only with the ancestor build, while sparse modifications and
+// appends live in per-derivation overlay tables (O(delta)).
 type tinOrdinalTable struct {
-	baseKeys      [][]byte
-	keyOverrides  map[uint64][]byte
-	keyAppended   [][]byte
-	baseSlots     []TinSlotHit
-	slotOverrides map[uint64]TinSlotHit
-	slotAppended  []TinSlotHit
-	keyToOrdinal  map[string]uint64
-	bucketKeys    map[storeio.BucketID][][]byte
-	liveRows      int
+	baseKeys            [][]byte
+	keyOverrides        map[uint64][]byte
+	keyOverridesShared  bool
+	keyAppended         [][]byte
+	keyAppendedShared   bool
+	baseSlots           []TinSlotHit
+	slotOverrides       map[uint64]TinSlotHit
+	slotOverridesShared bool
+	slotAppended        []TinSlotHit
+	slotAppendedShared  bool
+	baseKeyToOrdinal    map[string]uint64
+	deltaKeyToOrdinal   map[string]uint64
+	deltaKeyToOrdShared bool
+	baseLeafRefs        map[storeio.BucketID]storeio.PageRef
+	deltaLeafRefs       map[storeio.BucketID]tinLeafRefDelta
+	deltaLeafRefsShared bool
+	leafRefCount        int
+	baseBucketKeys      map[storeio.BucketID][][]byte
+	deltaBucketKeys     map[storeio.BucketID][][]byte
+	deltaBucketShared   bool
+	liveRows            int
 }
 
-// copyTinOrdinals creates a COW derivation table sharing base's immutable key
-// and slot arrays without copying O(N) slices.
-func copyTinOrdinals(base *tinSnapshotBuild, extra int) *tinOrdinalTable {
+// copyTinOrdinals creates a COW derivation table sharing base's immutable key,
+// slot, key-to-ordinal, leaf-ref, and bucket-key base tables without copying
+// O(N) structures. When an uncompacted delta grows past half its base plus a
+// small floor, it flattens once to keep amortized derivation cost O(1).
+func copyTinOrdinals(base *tinSnapshotBuild) *tinOrdinalTable {
 	t := &tinOrdinalTable{
-		baseKeys:      base.keys,
-		baseSlots:     base.slots.slots,
-		keyToOrdinal:  make(map[string]uint64, len(base.keyToOrdinal)+extra),
-		bucketKeys:    make(map[storeio.BucketID][][]byte, len(base.bucketKeys)),
-		liveRows:      base.liveRows,
+		liveRows: base.liveRows,
 	}
-	if len(base.keyOverrides) > 0 {
-		t.keyOverrides = make(map[uint64][]byte, len(base.keyOverrides))
-		for ord, k := range base.keyOverrides {
-			t.keyOverrides[ord] = k
+	flattenOrdinals := len(base.deltaKeyToOrdinal) > len(base.baseKeyToOrdinal)/2+1024 ||
+		len(base.keyAppended) > len(base.keys)/2+1024 ||
+		len(base.keyOverrides) > len(base.keys)/2+1024 ||
+		len(base.slots.overrides) > len(base.slots.slots)/2+1024
+	if !flattenOrdinals {
+		t.baseKeys = base.keys
+		t.keyOverrides = base.keyOverrides
+		t.keyOverridesShared = len(base.keyOverrides) > 0
+		t.keyAppended = base.keyAppended
+		t.keyAppendedShared = len(base.keyAppended) > 0
+		t.baseSlots = base.slots.slots
+		t.slotOverrides = base.slots.overrides
+		t.slotOverridesShared = len(base.slots.overrides) > 0
+		t.slotAppended = base.slots.appended
+		t.slotAppendedShared = len(base.slots.appended) > 0
+		t.baseKeyToOrdinal = base.baseKeyToOrdinal
+		t.deltaKeyToOrdinal = base.deltaKeyToOrdinal
+		t.deltaKeyToOrdShared = len(base.deltaKeyToOrdinal) > 0
+	} else {
+		flatKeys := base.flattenKeys()
+		t.baseKeys = flatKeys
+		t.baseSlots = base.slots.flatten()
+		if len(base.deltaKeyToOrdinal) == 0 {
+			t.baseKeyToOrdinal = base.baseKeyToOrdinal
+		} else {
+			flatKeyToOrd := make(map[string]uint64, base.liveRows)
+			for o, k := range flatKeys {
+				if k != nil {
+					flatKeyToOrd[byteview.String(k)] = uint64(o)
+				}
+			}
+			t.baseKeyToOrdinal = flatKeyToOrd
 		}
 	}
-	if len(base.keyAppended) > 0 || extra > 0 {
-		t.keyAppended = make([][]byte, len(base.keyAppended), len(base.keyAppended)+extra)
-		copy(t.keyAppended, base.keyAppended)
-	}
-	if len(base.slots.overrides) > 0 {
-		t.slotOverrides = make(map[uint64]TinSlotHit, len(base.slots.overrides))
-		for ord, hit := range base.slots.overrides {
-			t.slotOverrides[ord] = hit
+
+	flattenBuckets := len(base.deltaBucketKeys) > len(base.baseBucketKeys)/2+256 ||
+		len(base.deltaLeafRefs) > len(base.leafRefs)/2+256
+	if !flattenBuckets {
+		t.baseLeafRefs = base.leafRefs
+		t.deltaLeafRefs = base.deltaLeafRefs
+		t.deltaLeafRefsShared = len(base.deltaLeafRefs) > 0
+		t.leafRefCount = base.numLeafRefs()
+		t.baseBucketKeys = base.baseBucketKeys
+		t.deltaBucketKeys = base.deltaBucketKeys
+		t.deltaBucketShared = len(base.deltaBucketKeys) > 0
+	} else {
+		flatLeafRefs := base.leafRefs
+		if len(base.deltaLeafRefs) > 0 {
+			flatLeafRefs = make(map[storeio.BucketID]storeio.PageRef, base.numLeafRefs())
+			base.forEachLeafRef(func(b storeio.BucketID, ref storeio.PageRef) {
+				flatLeafRefs[b] = ref
+			})
 		}
-	}
-	if len(base.slots.appended) > 0 || extra > 0 {
-		t.slotAppended = make([]TinSlotHit, len(base.slots.appended), len(base.slots.appended)+extra)
-		copy(t.slotAppended, base.slots.appended)
-	}
-	for k, ord := range base.keyToOrdinal {
-		t.keyToOrdinal[k] = ord
-	}
-	for b, ks := range base.bucketKeys {
-		t.bucketKeys[b] = ks
+		flatBucketKeys := base.baseBucketKeys
+		if len(base.deltaBucketKeys) > 0 {
+			flatBucketKeys = make(map[storeio.BucketID][][]byte, len(flatLeafRefs))
+			for b := range flatLeafRefs {
+				flatBucketKeys[b] = base.bucketKeysAt(b)
+			}
+		}
+		t.baseLeafRefs = flatLeafRefs
+		t.leafRefCount = len(flatLeafRefs)
+		t.baseBucketKeys = flatBucketKeys
 	}
 	return t
 }
 
 func (t *tinOrdinalTable) numOrdinals() int {
 	return len(t.baseKeys) + len(t.keyAppended)
+}
+
+func (t *tinOrdinalTable) slotAt(ord uint64) (TinSlotHit, bool) {
+	baseLen := uint64(len(t.baseSlots))
+	if ord < baseLen {
+		if t.slotOverrides != nil {
+			if hit, ok := t.slotOverrides[ord]; ok {
+				return hit, true
+			}
+		}
+		return t.baseSlots[ord], true
+	}
+	idx := ord - baseLen
+	if idx >= uint64(len(t.slotAppended)) {
+		return TinSlotHit{}, false
+	}
+	return t.slotAppended[idx], true
+}
+
+func (t *tinOrdinalTable) ordinalOf(ks string) (uint64, bool) {
+	if t.deltaKeyToOrdinal != nil {
+		if ord, ok := t.deltaKeyToOrdinal[ks]; ok {
+			if ord == tinOrdinalDeleted {
+				return 0, false
+			}
+			return ord, true
+		}
+	}
+	ord, ok := t.baseKeyToOrdinal[ks]
+	return ord, ok
+}
+
+func (t *tinOrdinalTable) unshareKeyOverrides(extra int) {
+	if !t.keyOverridesShared && t.keyOverrides != nil {
+		return
+	}
+	cp := make(map[uint64][]byte, len(t.keyOverrides)+extra)
+	for ord, k := range t.keyOverrides {
+		cp[ord] = k
+	}
+	t.keyOverrides = cp
+	t.keyOverridesShared = false
+}
+
+func (t *tinOrdinalTable) unshareKeyAppended(extra int) {
+	if !t.keyAppendedShared {
+		return
+	}
+	cp := make([][]byte, len(t.keyAppended), len(t.keyAppended)+extra)
+	copy(cp, t.keyAppended)
+	t.keyAppended = cp
+	t.keyAppendedShared = false
+}
+
+func (t *tinOrdinalTable) unshareSlotOverrides(extra int) {
+	if !t.slotOverridesShared && t.slotOverrides != nil {
+		return
+	}
+	cp := make(map[uint64]TinSlotHit, len(t.slotOverrides)+extra)
+	for ord, hit := range t.slotOverrides {
+		cp[ord] = hit
+	}
+	t.slotOverrides = cp
+	t.slotOverridesShared = false
+}
+
+func (t *tinOrdinalTable) unshareSlotAppended(extra int) {
+	if !t.slotAppendedShared {
+		return
+	}
+	cp := make([]TinSlotHit, len(t.slotAppended), len(t.slotAppended)+extra)
+	copy(cp, t.slotAppended)
+	t.slotAppended = cp
+	t.slotAppendedShared = false
+}
+
+func (t *tinOrdinalTable) unshareDeltaKeyToOrdinal(extra int) {
+	if !t.deltaKeyToOrdShared && t.deltaKeyToOrdinal != nil {
+		return
+	}
+	cp := make(map[string]uint64, len(t.deltaKeyToOrdinal)+extra)
+	for k, ord := range t.deltaKeyToOrdinal {
+		cp[k] = ord
+	}
+	t.deltaKeyToOrdinal = cp
+	t.deltaKeyToOrdShared = false
+}
+
+func (t *tinOrdinalTable) unshareDeltaLeafRefs(extra int) {
+	if !t.deltaLeafRefsShared && t.deltaLeafRefs != nil {
+		return
+	}
+	cp := make(map[storeio.BucketID]tinLeafRefDelta, len(t.deltaLeafRefs)+extra)
+	for b, d := range t.deltaLeafRefs {
+		cp[b] = d
+	}
+	t.deltaLeafRefs = cp
+	t.deltaLeafRefsShared = false
+}
+
+func (t *tinOrdinalTable) unshareDeltaBucketKeys(extra int) {
+	if !t.deltaBucketShared && t.deltaBucketKeys != nil {
+		return
+	}
+	cp := make(map[storeio.BucketID][][]byte, len(t.deltaBucketKeys)+extra)
+	for b, ks := range t.deltaBucketKeys {
+		cp[b] = ks
+	}
+	t.deltaBucketKeys = cp
+	t.deltaBucketShared = false
+}
+
+func (t *tinOrdinalTable) deleteOrdinal(ks string) {
+	if _, inBase := t.baseKeyToOrdinal[ks]; inBase {
+		t.unshareDeltaKeyToOrdinal(1)
+		t.deltaKeyToOrdinal[ks] = tinOrdinalDeleted
+		return
+	}
+	if _, inDelta := t.deltaKeyToOrdinal[ks]; inDelta {
+		t.unshareDeltaKeyToOrdinal(0)
+		delete(t.deltaKeyToOrdinal, ks)
+	}
+}
+
+func (t *tinOrdinalTable) setOrdinal(ks string, ord uint64) {
+	t.unshareDeltaKeyToOrdinal(1)
+	t.deltaKeyToOrdinal[ks] = ord
+}
+
+func (t *tinOrdinalTable) finalize() {
+	if !t.keyOverridesShared && len(t.keyOverrides) == 0 {
+		t.keyOverrides = nil
+	}
+	if !t.slotOverridesShared && len(t.slotOverrides) == 0 {
+		t.slotOverrides = nil
+	}
+	if !t.deltaKeyToOrdShared && len(t.deltaKeyToOrdinal) == 0 {
+		t.deltaKeyToOrdinal = nil
+	}
+	if !t.deltaLeafRefsShared && len(t.deltaLeafRefs) == 0 {
+		t.deltaLeafRefs = nil
+	}
+	if !t.deltaBucketShared && len(t.deltaBucketKeys) == 0 {
+		t.deltaBucketKeys = nil
+	}
+	if !t.keyAppendedShared && len(t.keyAppended) > 0 {
+		t.keyAppended = t.keyAppended[:len(t.keyAppended):len(t.keyAppended)]
+	}
+	if !t.slotAppendedShared && len(t.slotAppended) > 0 {
+		t.slotAppended = t.slotAppended[:len(t.slotAppended):len(t.slotAppended)]
+	}
 }
 
 func (t *tinOrdinalTable) slotMap() *tinSlotMap {
@@ -979,54 +1329,83 @@ func (t *tinOrdinalTable) applyKeys(
 ) error {
 	baseLen := uint64(len(t.baseKeys))
 	removeKey := func(k []byte) {
-		ks := string(k)
+		ks := byteview.String(k)
 		if _, stillPresent := diff.newKeySet[ks]; stillPresent {
 			return
 		}
-		ord, ok := t.keyToOrdinal[ks]
+		ord, ok := t.ordinalOf(ks)
 		if !ok {
 			return
 		}
-		delete(t.keyToOrdinal, ks)
+		t.deleteOrdinal(ks)
 		if ord < baseLen {
-			if t.keyOverrides == nil {
-				t.keyOverrides = make(map[uint64][]byte)
-			}
+			t.unshareKeyOverrides(1)
 			t.keyOverrides[ord] = nil
 		} else if idx := ord - baseLen; idx < uint64(len(t.keyAppended)) {
+			t.unshareKeyAppended(0)
 			t.keyAppended[idx] = nil
 		}
 		t.liveRows--
 		kill(ord)
 	}
+	if len(diff.removedBuckets) > 0 || len(diff.changedRoutes) > 0 {
+		t.unshareDeltaBucketKeys(len(diff.removedBuckets) + len(diff.changedRoutes))
+		t.unshareDeltaLeafRefs(len(diff.removedBuckets) + len(diff.changedRoutes))
+	}
 	for _, bucket := range diff.removedBuckets {
-		for _, k := range base.bucketKeys[bucket] {
+		for _, k := range base.bucketKeysAt(bucket) {
 			removeKey(k)
 		}
-		delete(t.bucketKeys, bucket)
+		if _, inBase := t.baseBucketKeys[bucket]; inBase {
+			t.deltaBucketKeys[bucket] = nil
+		} else {
+			delete(t.deltaBucketKeys, bucket)
+		}
+		if _, inBase := t.baseLeafRefs[bucket]; inBase {
+			t.deltaLeafRefs[bucket] = tinLeafRefDelta{deleted: true}
+		} else {
+			delete(t.deltaLeafRefs, bucket)
+		}
 	}
 	for _, route := range diff.changedRoutes {
-		for _, k := range base.bucketKeys[route.Bucket] {
+		for _, k := range base.bucketKeysAt(route.Bucket) {
 			removeKey(k)
 		}
-		t.bucketKeys[route.Bucket] = diff.newBucketKeys[route.Bucket]
+		t.deltaBucketKeys[route.Bucket] = diff.newBucketKeys[route.Bucket]
+		if baseRef, inBase := t.baseLeafRefs[route.Bucket]; inBase && baseRef == route.Ref {
+			delete(t.deltaLeafRefs, route.Bucket)
+		} else {
+			t.deltaLeafRefs[route.Bucket] = tinLeafRefDelta{ref: route.Ref}
+		}
+	}
+	if len(diff.removedBuckets) > 0 || len(diff.changedRoutes) > 0 {
+		t.leafRefCount = diff.curLeafCount
 	}
 	for i := range diff.updatedRows {
 		row := &diff.updatedRows[i]
-		ord, existed := t.keyToOrdinal[byteview.String(row.key)]
+		ks := byteview.String(row.key)
+		ord, existed := t.ordinalOf(ks)
 		if !existed {
 			ord = uint64(t.numOrdinals())
+			t.unshareKeyAppended(1)
 			t.keyAppended = append(t.keyAppended, row.key)
+			t.unshareSlotAppended(1)
 			t.slotAppended = append(t.slotAppended, row.slot)
-			t.keyToOrdinal[string(row.key)] = ord
+			t.setOrdinal(ks, ord)
 			t.liveRows++
-		} else {
+		} else if curSlot, _ := t.slotAt(ord); curSlot != row.slot {
 			if ord < baseLen {
-				if t.slotOverrides == nil {
-					t.slotOverrides = make(map[uint64]TinSlotHit)
+				if t.baseSlots[ord] == row.slot {
+					if _, inOverrides := t.slotOverrides[ord]; inOverrides {
+						t.unshareSlotOverrides(0)
+						delete(t.slotOverrides, ord)
+					}
+				} else {
+					t.unshareSlotOverrides(1)
+					t.slotOverrides[ord] = row.slot
 				}
-				t.slotOverrides[ord] = row.slot
 			} else if idx := ord - baseLen; idx < uint64(len(t.slotAppended)) {
+				t.unshareSlotAppended(0)
 				t.slotAppended[idx] = row.slot
 			}
 		}
@@ -1034,6 +1413,7 @@ func (t *tinOrdinalTable) applyKeys(
 			return err
 		}
 	}
+	t.finalize()
 	return nil
 }
 
@@ -1082,7 +1462,7 @@ func applyTinDiffHeap(
 		idxSlice[i] = prevIx.Clone()
 		indexes[p.name] = idxSlice[i]
 	}
-	t := copyTinOrdinals(base, len(diff.updatedRows))
+	t := copyTinOrdinals(base)
 	var parser tinRowParser
 	err := t.applyKeys(base, diff,
 		func(ord uint64) {
@@ -1108,17 +1488,21 @@ func applyTinDiffHeap(
 		ix.Seal()
 	}
 	return sealTinBuild(&tinSnapshotBuild{
-		generation:   generation,
-		indexes:      indexes,
-		keys:         t.baseKeys,
-		keyOverrides: t.keyOverrides,
-		keyAppended:  t.keyAppended,
-		slots:        t.slotMap(),
-		paths:        paths,
-		keyToOrdinal: t.keyToOrdinal,
-		leafRefs:     diff.curLeafRefs,
-		bucketKeys:   t.bucketKeys,
-		liveRows:     t.liveRows,
+		generation:        generation,
+		indexes:           indexes,
+		keys:              t.baseKeys,
+		keyOverrides:      t.keyOverrides,
+		keyAppended:       t.keyAppended,
+		slots:             t.slotMap(),
+		paths:             paths,
+		baseKeyToOrdinal:  t.baseKeyToOrdinal,
+		deltaKeyToOrdinal: t.deltaKeyToOrdinal,
+		leafRefs:          t.baseLeafRefs,
+		deltaLeafRefs:     t.deltaLeafRefs,
+		leafRefCount:      t.leafRefCount,
+		baseBucketKeys:    t.baseBucketKeys,
+		deltaBucketKeys:   t.deltaBucketKeys,
+		liveRows:          t.liveRows,
 	}, nil), true, nil
 }
 
@@ -1238,7 +1622,7 @@ func applyTinDiffLayered(
 		}
 		tin.TombstoneLayers(dead, lays, tin.DocID(ord))
 	}
-	t := copyTinOrdinals(base, len(diff.updatedRows))
+	t := copyTinOrdinals(base)
 	var parser tinRowParser
 	err := t.applyKeys(base, diff, kill,
 		func(row *tinUpdatedRow, ord uint64, existed bool) error {
@@ -1269,19 +1653,23 @@ func applyTinDiffLayered(
 		return nil, false, nil
 	}
 	return sealTinBuild(&tinSnapshotBuild{
-		generation:   generation,
-		layers:       layers,
-		dead:         dead,
-		baseEpoch:    base.baseEpoch,
-		keys:         t.baseKeys,
-		keyOverrides: t.keyOverrides,
-		keyAppended:  t.keyAppended,
-		slots:        t.slotMap(),
-		paths:        paths,
-		keyToOrdinal: t.keyToOrdinal,
-		leafRefs:     diff.curLeafRefs,
-		bucketKeys:   t.bucketKeys,
-		liveRows:     t.liveRows,
+		generation:        generation,
+		layers:            layers,
+		dead:              dead,
+		baseEpoch:         base.baseEpoch,
+		keys:              t.baseKeys,
+		keyOverrides:      t.keyOverrides,
+		keyAppended:       t.keyAppended,
+		slots:             t.slotMap(),
+		paths:             paths,
+		baseKeyToOrdinal:  t.baseKeyToOrdinal,
+		deltaKeyToOrdinal: t.deltaKeyToOrdinal,
+		leafRefs:          t.baseLeafRefs,
+		deltaLeafRefs:     t.deltaLeafRefs,
+		leafRefCount:      t.leafRefCount,
+		baseBucketKeys:    t.baseBucketKeys,
+		deltaBucketKeys:   t.deltaBucketKeys,
+		liveRows:          t.liveRows,
 	}, file), true, nil
 }
 
