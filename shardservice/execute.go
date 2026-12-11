@@ -1403,7 +1403,7 @@ func (c *shardConn) prepareTarget(req *ShardRequest) *ShardResponse {
 		return classifyError(err)
 	}
 	defer c.sess.Rollback(context.Background())
-	if _, response := c.executeTargetStatements(ctx, batch); response != nil {
+	if _, _, response := c.executeTargetStatements(ctx, batch); response != nil {
 		return response
 	}
 	if err := c.sess.Rollback(ctx); err != nil {
@@ -1453,14 +1453,14 @@ func (c *shardConn) executeTargetMutation(
 		return classifyError(err)
 	}
 	defer c.sess.Rollback(context.Background())
-	rowsAffected, response := c.executeTargetStatements(ctx, batch)
+	rowsAffected, invalidation, response := c.executeTargetStatements(ctx, batch)
 	if response != nil {
 		return response
 	}
 	affected, err := c.sess.CommitDistributedTarget(
 		ctx, outer.Transaction.ID, outer.Transaction.Revision, rowsAffected,
 	)
-	c.server.invalidateFTSCache()
+	invalidation.apply(c.server)
 	if err != nil {
 		return classifyError(err)
 	}
@@ -1484,45 +1484,46 @@ func (c *shardConn) executeTargetMutation(
 func (c *shardConn) executeTargetStatements(
 	ctx context.Context,
 	batch MutationBatch,
-) (int64, *ShardResponse) {
+) (int64, ftsInvalidationSet, *ShardResponse) {
 	var rowsAffected int64
+	var invalidation ftsInvalidationSet
 	guardPending := false
 	for {
 		mutation, ok, err := batch.Next()
 		if err != nil {
-			return 0, transactionError(err)
+			return 0, ftsInvalidationSet{}, transactionError(err)
 		}
 		if !ok {
 			break
 		}
 		if mutation.Kind == MutationPrimaryPrecondition {
 			if guardPending {
-				return 0, transactionError(ErrMutationBatch)
+				return 0, ftsInvalidationSet{}, transactionError(ErrMutationBatch)
 			}
 			if err := c.sess.ValidatePrimaryDocumentDigests(
 				ctx, mutation.Relation, mutation.PrimaryPath,
 				mutation.ExpectedKeys, mutation.ExpectedDigests,
 			); err != nil {
-				return 0, transactionError(err)
+				return 0, ftsInvalidationSet{}, transactionError(err)
 			}
 			guardPending = true
 			continue
 		}
 		if mutation.Kind == MutationPrimaryCheck {
 			if guardPending {
-				return 0, transactionError(ErrMutationBatch)
+				return 0, ftsInvalidationSet{}, transactionError(ErrMutationBatch)
 			}
 			if err := c.sess.CheckPrimaryDocumentDigests(
 				ctx, mutation.Relation, mutation.PrimaryPath,
 				mutation.ExpectedKeys, mutation.ExpectedDigests,
 			); err != nil {
-				return 0, transactionError(err)
+				return 0, ftsInvalidationSet{}, transactionError(err)
 			}
 			continue
 		}
 		if mutation.Kind != MutationSQL {
 			if guardPending {
-				return 0, transactionError(ErrMutationBatch)
+				return 0, ftsInvalidationSet{}, transactionError(ErrMutationBatch)
 			}
 			_, mutationErr := c.sess.ApplyGlobalIndexMutation(
 				ctx, mutation.Relation, mutation.IndexID, mutation.Incarnation,
@@ -1530,38 +1531,45 @@ func (c *shardConn) executeTargetStatements(
 				mutation.Unique, mutation.Kind == MutationGlobalIndexDelete,
 			)
 			if mutationErr != nil {
-				return 0, transactionError(mutationErr)
+				return 0, ftsInvalidationSet{}, transactionError(mutationErr)
 			}
+			invalidation.addTable(mutation.Relation)
 			continue
 		}
 		prep, _, release, err := c.prepareCached(
 			ctx, mutation.SQL, mutation.ParamTypes, false,
 		)
 		if err != nil {
-			return 0, classifyError(err)
+			return 0, ftsInvalidationSet{}, classifyError(err)
 		}
-		if prep.Kind() == sqlast.KindSelect || prep.ReturnsRows() ||
-			(guardPending && prep.Kind() != sqlast.KindUpdate && prep.Kind() != sqlast.KindDelete) {
+		prepKind := prep.Kind()
+		if prepKind == sqlast.KindSelect || prep.ReturnsRows() ||
+			(guardPending && prepKind != sqlast.KindUpdate && prepKind != sqlast.KindDelete) {
 			release()
-			return 0, NewErrorResponse(ErrorMalformedRequest,
+			return 0, ftsInvalidationSet{}, NewErrorResponse(ErrorMalformedRequest,
 				"shardservice: a distributed participant mutation must be non-row-returning DML")
 		}
 		result, execErr := prep.Exec(ctx, runtimeArgs(mutation.Params))
 		release()
 		if execErr != nil {
-			return 0, classifyError(execErr)
+			return 0, ftsInvalidationSet{}, classifyError(execErr)
+		}
+		if table, ok := ftsMutationTargetTable(prepKind, mutation.SQL); ok {
+			invalidation.addTable(table)
+		} else {
+			invalidation.markAll()
 		}
 		if result.RowsAffected < 0 || result.RowsAffected > math.MaxInt64-rowsAffected {
-			return 0, NewErrorResponse(ErrorResourceLimit,
+			return 0, ftsInvalidationSet{}, NewErrorResponse(ErrorResourceLimit,
 				"shardservice: participant affected-row count overflow")
 		}
 		rowsAffected += result.RowsAffected
 		guardPending = false
 	}
 	if guardPending {
-		return 0, transactionError(ErrMutationBatch)
+		return 0, ftsInvalidationSet{}, transactionError(ErrMutationBatch)
 	}
-	return rowsAffected, nil
+	return rowsAffected, invalidation, nil
 }
 
 func transactionStatusResponse(status distributedtxn.Status) *ShardResponse {
@@ -1647,15 +1655,15 @@ func (c *shardConn) execute(
 			columns = responseColumns(prep)
 		}
 		if req.RowBatch.present() {
-			return c.executeQueryBatches(ctx, prep, columns, args, req.PrimaryKeyRead, req.RowBatch, write)
+			return c.executeQueryBatches(ctx, req.SQL, prep, columns, args, req.PrimaryKeyRead, req.RowBatch, write)
 		}
-		resp := c.executeQuery(ctx, prep, columns, args, req.PrimaryKeyRead)
+		resp := c.executeQuery(ctx, req.SQL, prep, columns, args, req.PrimaryKeyRead)
 		if req.FTSGlobalScore.present() && resp.Kind == ResponseRows {
 			resp = c.applyFTSGlobalScore(req, resp)
 		}
 		return write(resp)
 	}
-	return write(c.executeExec(ctx, prep, args))
+	return write(c.executeExec(ctx, req.SQL, prep, args))
 }
 
 // executeQuery pins a read-only snapshot for the request, runs the SELECT against
@@ -1663,6 +1671,7 @@ func (c *shardConn) execute(
 // leader-only strong read is served from the shard's current snapshot.
 func (c *shardConn) executeQuery(
 	ctx context.Context,
+	sqlText string,
 	prep *sqldriver.Prepared,
 	columns []Column,
 	args []any,
@@ -1699,7 +1708,7 @@ func (c *shardConn) executeQuery(
 		err = prep.QueryInto(ctx, args, &cur)
 	}
 	if prep.Kind() != sqlast.KindSelect {
-		c.server.invalidateFTSCache()
+		c.invalidateFTSForSQL(prep.Kind(), sqlText)
 	}
 	if err != nil {
 		return classifyError(err)
@@ -1716,6 +1725,7 @@ func (c *shardConn) executeQuery(
 // copy. The SQL executor's own total row/byte budget remains authoritative.
 func (c *shardConn) executeQueryBatches(
 	ctx context.Context,
+	sqlText string,
 	prep *sqldriver.Prepared,
 	columns []Column,
 	args []any,
@@ -1744,7 +1754,7 @@ func (c *shardConn) executeQueryBatches(
 		err = prep.QueryInto(ctx, args, &cur)
 	}
 	if prep.Kind() != sqlast.KindSelect {
-		c.server.invalidateFTSCache()
+		c.invalidateFTSForSQL(prep.Kind(), sqlText)
 	}
 	if err != nil {
 		return write(classifyError(err))
@@ -1857,15 +1867,233 @@ func streamCursorBatches(
 // read-only snapshot transaction reads use.
 func (c *shardConn) executeExec(
 	ctx context.Context,
+	sqlText string,
 	prep *sqldriver.Prepared,
 	args []any,
 ) *ShardResponse {
 	result, err := prep.Exec(ctx, args)
-	c.server.invalidateFTSCache()
+	c.invalidateFTSForSQL(prep.Kind(), sqlText)
 	if err != nil {
 		return classifyError(err)
 	}
 	return CompletionResponse(result.RowsAffected)
+}
+
+// ftsInvalidationSet records distinct mutated tables across a distributed
+// target batch, falling back to full shard-wide invalidation when any statement
+// targets multiple tables, performs DDL, or has an unrecognized target.
+type ftsInvalidationSet struct {
+	invalidateAll bool
+	tables        [8]string
+	count         int
+	overflow      []string
+}
+
+func (set *ftsInvalidationSet) markAll() {
+	set.invalidateAll = true
+}
+
+func (set *ftsInvalidationSet) addTable(table string) {
+	if set.invalidateAll {
+		return
+	}
+	if table == "" {
+		set.invalidateAll = true
+		return
+	}
+	for i := 0; i < set.count; i++ {
+		if set.tables[i] == table {
+			return
+		}
+	}
+	for _, existing := range set.overflow {
+		if existing == table {
+			return
+		}
+	}
+	// Clone before storing so long-lived cache generation map keys never pin
+	// borrowed request frames or durable transaction journal records.
+	owned := strings.Clone(table)
+	if set.count < len(set.tables) {
+		set.tables[set.count] = owned
+		set.count++
+		return
+	}
+	set.overflow = append(set.overflow, owned)
+}
+
+func (set *ftsInvalidationSet) apply(s *Server) {
+	if s == nil {
+		return
+	}
+	if set.invalidateAll {
+		s.invalidateFTSCache()
+		return
+	}
+	for i := 0; i < set.count; i++ {
+		s.invalidateFTSCacheTable(set.tables[i])
+	}
+	for _, table := range set.overflow {
+		s.invalidateFTSCacheTable(table)
+	}
+}
+
+// invalidateFTSForSQL invalidates cached FTS indexes after a SQL mutation.
+// Single-table DML (INSERT, UPDATE, DELETE, MERGE) invalidates only its target
+// table so unrelated tables stay warm; DDL, multi-table operations, and
+// unknown targets fall back to full shard-wide invalidation.
+func (c *shardConn) invalidateFTSForSQL(kind sqlast.Kind, sqlText string) {
+	if table, ok := ftsMutationTargetTable(kind, sqlText); ok {
+		c.server.invalidateFTSCacheTable(strings.Clone(table))
+		return
+	}
+	c.server.invalidateFTSCache()
+}
+
+// ftsMutationTargetTable extracts the target collection name of a single-table
+// DML statement (INSERT, UPDATE, DELETE, MERGE) matching VibeDB's SQL lexer.
+// Returns ("", false) for DDL, multi-table statements, or unrecognized syntax
+// so callers safely fall back to full FTS cache invalidation.
+func ftsMutationTargetTable(kind sqlast.Kind, sqlText string) (string, bool) {
+	switch kind {
+	case sqlast.KindInsert, sqlast.KindUpdate, sqlast.KindDelete, sqlast.KindMerge:
+	default:
+		return "", false
+	}
+	verb, pos, quoted, ok := readSQLIdentToken(sqlText, 0)
+	if !ok || quoted {
+		return "", false
+	}
+	switch kind {
+	case sqlast.KindInsert:
+		if !strings.EqualFold(verb, "INSERT") {
+			return "", false
+		}
+		kw, next, kwQuoted, kwOK := readSQLIdentToken(sqlText, pos)
+		if !kwOK || kwQuoted || !strings.EqualFold(kw, "INTO") {
+			return "", false
+		}
+		pos = next
+	case sqlast.KindUpdate:
+		if !strings.EqualFold(verb, "UPDATE") {
+			return "", false
+		}
+	case sqlast.KindDelete:
+		if !strings.EqualFold(verb, "DELETE") {
+			return "", false
+		}
+		kw, next, kwQuoted, kwOK := readSQLIdentToken(sqlText, pos)
+		if !kwOK || kwQuoted || !strings.EqualFold(kw, "FROM") {
+			return "", false
+		}
+		pos = next
+	case sqlast.KindMerge:
+		if !strings.EqualFold(verb, "MERGE") {
+			return "", false
+		}
+		kw, next, kwQuoted, kwOK := readSQLIdentToken(sqlText, pos)
+		if !kwOK || kwQuoted || !strings.EqualFold(kw, "INTO") {
+			return "", false
+		}
+		pos = next
+	}
+	table, next, _, ok := readSQLIdentToken(sqlText, pos)
+	if !ok || table == "" {
+		return "", false
+	}
+	// Reject qualified names (schema.table) conservatively so callers fall back
+	// to global invalidation.
+	if after, ok := skipSQLSpaceAndComments(sqlText, next); !ok || (after < len(sqlText) && sqlText[after] == '.') {
+		return "", false
+	}
+	return table, true
+}
+
+func skipSQLSpaceAndComments(src string, pos int) (int, bool) {
+	n := len(src)
+	for pos < n {
+		switch src[pos] {
+		case ' ', '\t', '\n', '\r', '\v', '\f':
+			pos++
+			continue
+		case '-':
+			if pos+1 < n && src[pos+1] == '-' {
+				pos += 2
+				for pos < n && src[pos] != '\n' {
+					pos++
+				}
+				continue
+			}
+		case '/':
+			if pos+1 < n && src[pos+1] == '*' {
+				pos += 2
+				closed := false
+				for pos+1 < n {
+					if src[pos] == '*' && src[pos+1] == '/' {
+						pos += 2
+						closed = true
+						break
+					}
+					pos++
+				}
+				if !closed {
+					return n, false
+				}
+				continue
+			}
+		}
+		return pos, true
+	}
+	return pos, true
+}
+
+func readSQLIdentToken(src string, pos int) (ident string, next int, quoted bool, ok bool) {
+	pos, ok = skipSQLSpaceAndComments(src, pos)
+	if !ok || pos >= len(src) {
+		return "", pos, false, false
+	}
+	n := len(src)
+	if src[pos] == '"' {
+		pos++
+		start := pos
+		hasEscaped := false
+		for pos < n {
+			if src[pos] == '"' {
+				if pos+1 < n && src[pos+1] == '"' {
+					hasEscaped = true
+					pos += 2
+					continue
+				}
+				raw := src[start:pos]
+				if len(raw) == 0 {
+					return "", pos + 1, true, false
+				}
+				if !hasEscaped {
+					return raw, pos + 1, true, true
+				}
+				return strings.ReplaceAll(raw, `""`, `"`), pos + 1, true, true
+			}
+			pos++
+		}
+		return "", n, true, false
+	}
+	if !sqlIdentStartByte(src[pos]) {
+		return "", pos, false, false
+	}
+	start := pos
+	pos++
+	for pos < n && sqlIdentPartByte(src[pos]) {
+		pos++
+	}
+	return src[start:pos], pos, false, true
+}
+
+func sqlIdentStartByte(b byte) bool {
+	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b >= 0x80
+}
+
+func sqlIdentPartByte(b byte) bool {
+	return sqlIdentStartByte(b) || (b >= '0' && b <= '9')
 }
 
 // responseColumns copies the prepared statement's output names into owned wire

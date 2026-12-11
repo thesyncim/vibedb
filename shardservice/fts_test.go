@@ -15,6 +15,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/tin"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -1051,7 +1052,7 @@ func benchmarkFTSGlobalScoreTopK(b *testing.B, warmCache bool) {
 	}
 	b.Cleanup(func() { _ = prep.Close() })
 	cols := responseColumns(prep)
-	baseResp := sc.executeQuery(context.Background(), prep, cols, nil, PrimaryKeyReadRequest{})
+	baseResp := sc.executeQuery(context.Background(), sqlText, prep, cols, nil, PrimaryKeyReadRequest{})
 	if baseResp.Kind != ResponseRows || len(baseResp.Rows) == 0 {
 		b.Fatalf("expected matching rows, got %d", len(baseResp.Rows))
 	}
@@ -1406,5 +1407,226 @@ func TestFTSCacheSingleflightDeduplicationAndCancellation(t *testing.T) {
 	}
 	if cached, _ := cache3.get(key); cached != newEntry {
 		t.Fatalf("cache was poisoned by stale flight: got %p, want %p", cached, newEntry)
+	}
+}
+
+func TestFTSMutationTargetTableParsing(t *testing.T) {
+	cases := []struct {
+		name  string
+		kind  sqlast.Kind
+		sql   string
+		want  string
+		match bool
+	}{
+		{"insert_plain", sqlast.KindInsert, `INSERT INTO docs (id, body) VALUES (?, ?)`, "docs", true},
+		{"insert_comments_and_quotes", sqlast.KindInsert, "-- lead\n/* c */ insert /* x */ into \"docs\" (id) VALUES (?)", "docs", true},
+		{"insert_escaped_quote", sqlast.KindInsert, `INSERT INTO "my""table" (id) VALUES (?)`, `my"table`, true},
+		{"update_plain", sqlast.KindUpdate, `UPDATE docs SET body = ? WHERE id = ?`, "docs", true},
+		{"update_alias", sqlast.KindUpdate, `UPDATE docs AS d SET body = ? WHERE d.id = ? RETURNING id`, "docs", true},
+		{"delete_plain", sqlast.KindDelete, `DELETE FROM docs WHERE id = ?`, "docs", true},
+		{"delete_returning", sqlast.KindDelete, `DELETE /* c */ FROM "docs" WHERE id = ? RETURNING id`, "docs", true},
+		{"merge_plain", sqlast.KindMerge, `MERGE INTO docs USING src ON docs.id = src.id WHEN MATCHED THEN DELETE`, "docs", true},
+		{"qualified_rejected", sqlast.KindInsert, `INSERT INTO public.docs (id) VALUES (?)`, "", false},
+		{"ddl_create_fallback", sqlast.KindCreateTable, `CREATE TABLE docs (id STRING PRIMARY KEY)`, "", false},
+		{"ddl_drop_fallback", sqlast.KindDropTable, `DROP TABLE docs`, "", false},
+		{"ddl_truncate_fallback", sqlast.KindTruncate, `TRUNCATE TABLE docs`, "", false},
+		{"ddl_alter_fallback", sqlast.KindAlterTable, `ALTER TABLE docs RENAME TO docs2`, "", false},
+		{"select_fallback", sqlast.KindSelect, `SELECT * FROM docs`, "", false},
+		{"unterminated_comment", sqlast.KindInsert, `/* unterminated INSERT INTO docs VALUES (?)`, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ftsMutationTargetTable(tc.kind, tc.sql)
+			if ok != tc.match || got != tc.want {
+				t.Fatalf("ftsMutationTargetTable(%v, %q) = (%q, %v), want (%q, %v)",
+					tc.kind, tc.sql, got, ok, tc.want, tc.match)
+			}
+		})
+	}
+}
+
+func TestFTSPerTableWriteInvalidationKeepsUnrelatedTableWarm(t *testing.T) {
+	srv, _ := newServer(t, Options{})
+	conn := dial(t, srv)
+
+	exec(t, conn, ownedRequest(`CREATE TABLE table_a (id STRING PRIMARY KEY, body STRING NOT NULL)`))
+	exec(t, conn, ownedRequest(`CREATE INDEX table_a_body_tin ON table_a (body) USING tin`))
+	exec(t, conn, ownedRequest(`INSERT INTO table_a (id, body) VALUES (?, ?)`,
+		StringParam("a1"), StringParam("quantum lattice dynamics")))
+	exec(t, conn, ownedRequest(`INSERT INTO table_a (id, body) VALUES (?, ?)`,
+		StringParam("a2"), StringParam("classical optics")))
+
+	exec(t, conn, ownedRequest(`CREATE TABLE table_b (id STRING PRIMARY KEY, body STRING NOT NULL)`))
+	exec(t, conn, ownedRequest(`CREATE INDEX table_b_body_tin ON table_b (body) USING tin`))
+	exec(t, conn, ownedRequest(`INSERT INTO table_b (id, body) VALUES (?, ?)`,
+		StringParam("b1"), StringParam("quantum photonics waveguide")))
+	exec(t, conn, ownedRequest(`INSERT INTO table_b (id, body) VALUES (?, ?)`,
+		StringParam("b2"), StringParam("distributed consensus protocol")))
+
+	// Warm both table_a and table_b FTS caches.
+	ssA0 := decodeFTSStatsResp(t, roundTrip(t, conn, ftsStatsReq("table_a", "/body", "quantum", 0)))
+	if ssA0.DocCount != 2 || len(ssA0.TermDFs) != 1 || ssA0.TermDFs[0].DF != 1 {
+		t.Fatalf("initial table_a stats = %+v, want DocCount=2 DF=1", ssA0)
+	}
+	ssB0 := decodeFTSStatsResp(t, roundTrip(t, conn, ftsStatsReq("table_b", "/body", "quantum", 0)))
+	if ssB0.DocCount != 2 || len(ssB0.TermDFs) != 1 || ssB0.TermDFs[0].DF != 1 {
+		t.Fatalf("initial table_b stats = %+v, want DocCount=2 DF=1", ssB0)
+	}
+	if builds := srv.ftsCache.buildCount(); builds != 2 {
+		t.Fatalf("initial buildCount = %d, want 2", builds)
+	}
+	genBInitial := srv.ftsCache.tableGeneration("table_b")
+
+	verifyTableBWarmAndTableARebuilt := func(step string, wantADocs, wantADF uint64) {
+		t.Helper()
+		if gotGenB := srv.ftsCache.tableGeneration("table_b"); gotGenB != genBInitial {
+			t.Fatalf("%s: table_b generation changed: got %d, want %d", step, gotGenB, genBInitial)
+		}
+		// Querying table_b MUST hit the warm cache with zero rebuilds.
+		buildsBeforeB := srv.ftsCache.buildCount()
+		ssB := decodeFTSStatsResp(t, roundTrip(t, conn, ftsStatsReq("table_b", "/body", "quantum", 0)))
+		assertShardStatsEqual(t, step+" table_b", ssB, ssB0)
+		if got := srv.ftsCache.buildCount(); got != buildsBeforeB {
+			t.Fatalf("%s: table_b triggered unexpected FTS rebuild: before=%d after=%d", step, buildsBeforeB, got)
+		}
+		// Querying table_a MUST rebuild exactly once and reflect the new data.
+		buildsBeforeA := srv.ftsCache.buildCount()
+		ssA := decodeFTSStatsResp(t, roundTrip(t, conn, ftsStatsReq("table_a", "/body", "quantum", 0)))
+		if ssA.DocCount != wantADocs || len(ssA.TermDFs) != 1 || ssA.TermDFs[0].DF != wantADF {
+			t.Fatalf("%s: table_a stats = %+v, want DocCount=%d DF=%d", step, ssA, wantADocs, wantADF)
+		}
+		if got := srv.ftsCache.buildCount(); got != buildsBeforeA+1 {
+			t.Fatalf("%s: table_a buildCount delta = %d, want 1", step, got-buildsBeforeA)
+		}
+	}
+
+	// 1. INSERT into table_a (executeExec)
+	exec(t, conn, ownedRequest(`INSERT INTO table_a (id, body) VALUES (?, ?)`,
+		StringParam("a3"), StringParam("quantum entanglement")))
+	verifyTableBWarmAndTableARebuilt("INSERT", 3, 2)
+
+	// 2. UPDATE on table_a (executeExec)
+	exec(t, conn, ownedRequest(`UPDATE table_a SET body = ? WHERE id = ?`,
+		StringParam("classical mechanics"), StringParam("a1")))
+	verifyTableBWarmAndTableARebuilt("UPDATE", 3, 1)
+
+	// 3. DELETE from table_a (executeExec)
+	exec(t, conn, ownedRequest(`DELETE FROM table_a WHERE id = ?`, StringParam("a2")))
+	verifyTableBWarmAndTableARebuilt("DELETE", 2, 1)
+
+	// 4. INSERT ... RETURNING on table_a (executeQuery)
+	retIns := exec(t, conn, ownedRequest(`INSERT INTO table_a (id, body) VALUES (?, ?) RETURNING id`,
+		StringParam("a4"), StringParam("quantum optics")))
+	if retIns.Kind != ResponseRows || len(retIns.Rows) != 1 {
+		t.Fatalf("INSERT RETURNING: got %+v", retIns)
+	}
+	verifyTableBWarmAndTableARebuilt("INSERT RETURNING", 3, 2)
+
+	// 5. UPDATE ... RETURNING on table_a with comment and quoted identifier (executeQuery)
+	retUpd := exec(t, conn, ownedRequest(`/* c */ UPDATE "table_a" SET body = ? WHERE id = ? RETURNING id`,
+		StringParam("classical only"), StringParam("a3")))
+	if retUpd.Kind != ResponseRows || len(retUpd.Rows) != 1 {
+		t.Fatalf("UPDATE RETURNING: got %+v", retUpd)
+	}
+	verifyTableBWarmAndTableARebuilt("UPDATE RETURNING", 3, 1)
+
+	// 6. DELETE ... RETURNING on table_a (executeQuery)
+	retDel := exec(t, conn, ownedRequest(`DELETE FROM table_a WHERE id = ? RETURNING id`, StringParam("a4")))
+	if retDel.Kind != ResponseRows || len(retDel.Rows) != 1 {
+		t.Fatalf("DELETE RETURNING: got %+v", retDel)
+	}
+	verifyTableBWarmAndTableARebuilt("DELETE RETURNING", 2, 0)
+
+	// 7. Distributed target apply (executeTargetMutation) writing only to table_a.
+	owner := testOwner()
+	txID := testTransactionID(91)
+	mutation, err := AppendMutationBatch(nil, []MutationStatement{{
+		SQL:    `INSERT INTO table_a (id, body) VALUES (?, ?)`,
+		Params: []Param{StringParam("a5"), StringParam("quantum distributed write")},
+	}})
+	if err != nil {
+		t.Fatalf("AppendMutationBatch: %v", err)
+	}
+	digest := distributedtxn.TargetDigest(0, nil, mutation)
+	record, err := distributedtxn.AppendTarget(nil, distributedtxn.TargetRecord{
+		ID: txID, State: distributedtxn.TargetStaged, Revision: 1,
+		RoutingVersion:            uint64(owner.RoutingVersion),
+		AllocationGeneration:      uint64(owner.AllocationGeneration),
+		OwnershipEpoch:            uint64(owner.Epoch),
+		CoordinatorDistribution:   []byte(owner.Distribution),
+		CoordinatorShard:          []byte(owner.Shard),
+		CoordinatorAllocation:     uint64(owner.AllocationGeneration),
+		CoordinatorRoutingVersion: uint64(owner.RoutingVersion),
+		CoordinatorOwnershipEpoch: uint64(owner.Epoch),
+		MutationDigest:            digest,
+		Mutation:                  mutation,
+	})
+	if err != nil {
+		t.Fatalf("AppendTarget: %v", err)
+	}
+	stage := ownedRequest("")
+	stage.Transaction = TransactionRequest{Operation: TransactionStageTarget, Record: record}
+	exec(t, conn, stage)
+	prepare := ownedRequest("")
+	prepare.Transaction = TransactionRequest{Operation: TransactionPrepareTarget, ID: txID, Revision: 1}
+	exec(t, conn, prepare)
+	apply := ownedRequest("")
+	apply.Transaction = TransactionRequest{Operation: TransactionApplyTarget, ID: txID, Revision: 2}
+	exec(t, conn, apply)
+	release := ownedRequest("")
+	release.Transaction = TransactionRequest{Operation: TransactionReleaseTarget, ID: txID, Revision: 3}
+	exec(t, conn, release)
+	verifyTableBWarmAndTableARebuilt("TransactionApplyTarget", 3, 1)
+
+	// 8. Concurrent -race stress: repeated writes to table_a must never evict or
+	// force redundant rebuilds of warm table_b under concurrent FTS readers.
+	buildsBeforeRace := srv.ftsCache.buildCount()
+	const readerCount = 4
+	const writeIters = 30
+	stopReaders := make(chan struct{})
+	var readerWG sync.WaitGroup
+	for range readerCount {
+		rConn := dial(t, srv)
+		readerWG.Add(1)
+		go func(c net.Conn) {
+			defer readerWG.Done()
+			req := ftsStatsReq("table_b", "/body", "quantum", 0)
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				resp, err := roundTripErr(c, req)
+				if err != nil {
+					t.Errorf("concurrent table_b read error: %v", err)
+					return
+				}
+				ss := decodeFTSStatsResp(t, resp)
+				if ss.DocCount != 2 || len(ss.TermDFs) != 1 || ss.TermDFs[0].DF != 1 {
+					t.Errorf("concurrent table_b stats mismatch: %+v", ss)
+					return
+				}
+			}
+		}(rConn)
+	}
+	for i := range writeIters {
+		exec(t, conn, ownedRequest(`UPDATE table_a SET body = ? WHERE id = ?`,
+			StringParam(fmt.Sprintf("quantum revision %d", i)), StringParam("a5")))
+	}
+	close(stopReaders)
+	readerWG.Wait()
+
+	if got := srv.ftsCache.buildCount(); got != buildsBeforeRace {
+		t.Fatalf("concurrent table_a writes forced table_b rebuilds: before=%d after=%d", buildsBeforeRace, got)
+	}
+	if gotGenB := srv.ftsCache.tableGeneration("table_b"); gotGenB != genBInitial {
+		t.Fatalf("table_b generation changed during concurrent table_a writes: got %d, want %d", gotGenB, genBInitial)
+	}
+
+	// 9. DDL falls back safely to global invalidation (advancing table_b too).
+	exec(t, conn, ownedRequest(`CREATE TABLE table_c (id STRING PRIMARY KEY, body STRING NOT NULL)`))
+	if srv.ftsCache.tableGeneration("table_b") <= genBInitial {
+		t.Fatalf("expected DDL to fall back to global invalidation and advance table_b generation")
 	}
 }

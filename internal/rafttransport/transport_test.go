@@ -1456,3 +1456,90 @@ func TestBoundedFrameBufferCacheConcurrentPackedReserve(t *testing.T) {
 		t.Fatalf("after close: owned=%d/%d free=%d closed=%t", ownedFrames, ownedBytes, freeFrames, closed)
 	}
 }
+
+func TestOrdinaryTransportRunShutdownAddPeerRace(t *testing.T) {
+	fixture := newTransportTestFixture(t)
+	dialer := ordinaryDialFunc(func(ctx context.Context, _ NodeID) (PeerConnection, error) {
+		<-ctx.Done()
+		return nil, context.Cause(ctx)
+	})
+	baseOpts := transportTestOptions(fixture, dialer)
+	baseOpts.Peers = nil
+
+	const iterations = 300
+	for iter := range iterations {
+		transport, err := NewOrdinaryTransport(baseOpts)
+		if err != nil {
+			t.Fatalf("iter %d NewOrdinaryTransport: %v", iter, err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		mode := iter % 4
+		if mode == 3 {
+			cancel()
+		}
+
+		runDone := make(chan error, 1)
+		start := make(chan struct{})
+		if mode != 3 {
+			go func() { runDone <- transport.Run(ctx) }()
+			<-transport.Started()
+		}
+
+		var wg sync.WaitGroup
+		if mode == 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				runDone <- transport.Run(ctx)
+			}()
+		} else {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				switch mode {
+				case 0:
+					cancel()
+				case 1:
+					_ = transport.Close()
+				case 2:
+					go cancel()
+					_ = transport.Close()
+				}
+			}()
+		}
+
+		// Hammer AddPeer directly and lazily via Send concurrently with shutdown.
+		for peerIdx := range fixture.remote {
+			node := fixture.remote[peerIdx].Node
+			wg.Add(1)
+			go func(idx int, n NodeID) {
+				defer wg.Done()
+				<-start
+				if (iter+idx)%2 == 0 {
+					if addErr := transport.AddPeer(n); addErr != nil && !errors.Is(addErr, ErrTransportClosed) {
+						t.Errorf("iter %d AddPeer(%v): unexpected error %v", iter, n, addErr)
+					}
+				} else {
+					if sendErr := transport.Send(fixture.outbound(idx, uint64(iter+1))); sendErr != nil &&
+						!errors.Is(sendErr, ErrTransportClosed) {
+						t.Errorf("iter %d Send(%v): unexpected error %v", iter, n, sendErr)
+					}
+				}
+			}(peerIdx, node)
+		}
+
+		close(start)
+		wg.Wait()
+		cancel()
+		_ = transport.Close()
+
+		select {
+		case <-runDone:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iter %d Run did not exit after shutdown", iter)
+		}
+		assertTransportOwnershipInvariants(t, transport)
+	}
+}

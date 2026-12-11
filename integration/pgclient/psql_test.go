@@ -3,6 +3,7 @@ package pgclient_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -205,10 +206,115 @@ func dockerPSQLVersion(ctx context.Context, image string) (string, error) {
 	return string(output), err
 }
 
+const dockerPullMaxAttempts = 3
+
+var dockerPullRetryBackoffs = [...]time.Duration{
+	2 * time.Second,
+	5 * time.Second,
+}
+
 func dockerPullPSQL(ctx context.Context, image string) (string, error) {
-	command := exec.CommandContext(ctx, "docker", "pull", image)
-	output, err := command.CombinedOutput()
-	return string(output), err
+	return dockerPullWithRetry(
+		ctx,
+		dockerPullMaxAttempts,
+		dockerPullRetryBackoffs[:],
+		func(attemptCtx context.Context) (string, error) {
+			command := exec.CommandContext(attemptCtx, "docker", "pull", image)
+			output, err := command.CombinedOutput()
+			return string(output), err
+		},
+	)
+}
+
+func dockerPullWithRetry(
+	ctx context.Context,
+	maxAttempts int,
+	backoffs []time.Duration,
+	pull func(context.Context) (string, error),
+) (string, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var (
+		lastOutput string
+		lastErr    error
+	)
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return lastOutput, errors.Join(lastErr, ctxErr)
+		}
+		output, err := pull(ctx)
+		if err == nil {
+			return output, nil
+		}
+		lastOutput, lastErr = output, err
+		if attempt == maxAttempts || ctx.Err() != nil || !isTransientDockerPullFailure(output, err) {
+			if attempt > 1 {
+				return lastOutput, fmt.Errorf("attempt %d/%d: %w", attempt, maxAttempts, lastErr)
+			}
+			return lastOutput, lastErr
+		}
+		var delay time.Duration
+		if len(backoffs) > 0 {
+			idx := attempt - 1
+			if idx >= len(backoffs) {
+				idx = len(backoffs) - 1
+			}
+			delay = backoffs[idx]
+		}
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return lastOutput, errors.Join(lastErr, ctx.Err())
+			case <-timer.C:
+			}
+		}
+	}
+	return lastOutput, lastErr
+}
+
+func isTransientDockerPullFailure(output string, err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(output + "\n" + err.Error())
+	for _, marker := range []string{
+		"internal server error",
+		"bad gateway",
+		"service unavailable",
+		"gateway timeout",
+		"too many requests",
+		"toomanyrequests",
+		": 500",
+		": 502",
+		": 503",
+		": 504",
+		": 429",
+		"status: 50",
+		"status: 52",
+		"http 50",
+		"http 52",
+		"http 429",
+		"unexpected eof",
+		"i/o timeout",
+		"tls handshake timeout",
+		"client.timeout",
+		"connection reset",
+		"broken pipe",
+		"temporary failure",
+		"try again",
+		"server misbehaving",
+		"stream error",
+		"download failed",
+		"context deadline exceeded",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func dockerPSQL(ctx context.Context, invocation psqlInvocation) (string, error) {
@@ -264,4 +370,74 @@ func assertOutputContains(t *testing.T, output string, fragments ...string) {
 			t.Errorf("psql output missing %q:\n%s", fragment, output)
 		}
 	}
+}
+
+func TestDockerPullWithRetry(t *testing.T) {
+	t.Run("retries_transient_http_500_until_success", func(t *testing.T) {
+		attempts := 0
+		out, err := dockerPullWithRetry(context.Background(), 3, []time.Duration{time.Millisecond, time.Millisecond}, func(context.Context) (string, error) {
+			attempts++
+			if attempts < 3 {
+				return `Error response from daemon: Get "https://registry-1.docker.io/v2/": POST https://auth.docker.io/token: 500 Internal Server Error`, errors.New("exit status 1")
+			}
+			return "Status: Downloaded newer image", nil
+		})
+		if err != nil {
+			t.Fatalf("expected success on attempt 3, got %v (%q)", err, out)
+		}
+		if attempts != 3 || !strings.Contains(out, "Downloaded") {
+			t.Fatalf("attempts=%d out=%q, want 3 and Downloaded", attempts, out)
+		}
+	})
+
+	t.Run("fails_fast_on_non_transient_error", func(t *testing.T) {
+		attempts := 0
+		_, err := dockerPullWithRetry(context.Background(), 3, []time.Duration{time.Millisecond, time.Millisecond}, func(context.Context) (string, error) {
+			attempts++
+			// Digest intentionally contains "500" to prove we don't false-match bare digits.
+			return `Error response from daemon: manifest for postgres@sha256:500500500 not found: manifest unknown`, errors.New("exit status 1")
+		})
+		if err == nil {
+			t.Fatal("expected error for manifest unknown")
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts = %d, want 1 (no retry on non-transient error)", attempts)
+		}
+	})
+
+	t.Run("exhausts_bounded_retries_on_persistent_5xx", func(t *testing.T) {
+		attempts := 0
+		out, err := dockerPullWithRetry(context.Background(), 3, []time.Duration{time.Millisecond, time.Millisecond}, func(context.Context) (string, error) {
+			attempts++
+			return `Error response from daemon: received unexpected HTTP status: 503 Service Unavailable`, errors.New("exit status 1")
+		})
+		if err == nil {
+			t.Fatal("expected error after exhausting retries")
+		}
+		if attempts != 3 {
+			t.Fatalf("attempts = %d, want 3", attempts)
+		}
+		if !strings.Contains(out, "503 Service Unavailable") || !strings.Contains(err.Error(), "attempt 3/3") {
+			t.Fatalf("unexpected final error=%v out=%q", err, out)
+		}
+	})
+
+	t.Run("honors_context_cancellation_during_backoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		attempts := 0
+		_, err := dockerPullWithRetry(ctx, 3, []time.Duration{time.Minute}, func(context.Context) (string, error) {
+			attempts++
+			go func() {
+				time.Sleep(10 * time.Millisecond)
+				cancel()
+			}()
+			return `POST https://auth.docker.io/token: 500 Internal Server Error`, errors.New("exit status 1")
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts = %d, want 1", attempts)
+		}
+	})
 }
