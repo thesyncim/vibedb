@@ -1120,3 +1120,291 @@ func BenchmarkFTSStatsHandlerWarmDirect(b *testing.B) {
 		}
 	}
 }
+
+func TestFTSCacheLRUEvictionEntryCountAndBytes(t *testing.T) {
+	// 1. Entry-count LRU eviction: touching an older entry promotes it so the
+	// least recently used entry is evicted when capacity is exceeded.
+	cache := newFTSIndexCacheWithLimits(3, 1<<30)
+	gen := cache.tableGeneration("docs")
+	kA := ftsCacheKey{table: "docs", path: "/a"}
+	kB := ftsCacheKey{table: "docs", path: "/b"}
+	kC := ftsCacheKey{table: "docs", path: "/c"}
+	kD := ftsCacheKey{table: "docs", path: "/d"}
+
+	eA := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 1000}
+	eB := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 1000}
+	eC := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 1000}
+	eD := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 1000}
+
+	cache.putIfGen(kA, gen, eA)
+	cache.putIfGen(kB, gen, eB)
+	cache.putIfGen(kC, gen, eC)
+	if cache.entryCount() != 3 {
+		t.Fatalf("entryCount = %d, want 3", cache.entryCount())
+	}
+	// Access A so B becomes the LRU victim.
+	if got, _ := cache.get(kA); got != eA {
+		t.Fatalf("expected hit for A")
+	}
+	cache.putIfGen(kD, gen, eD)
+	if cache.entryCount() != 3 {
+		t.Fatalf("entryCount after eviction = %d, want 3", cache.entryCount())
+	}
+	if got, _ := cache.get(kB); got != nil {
+		t.Fatalf("expected LRU entry B to be evicted")
+	}
+	for name, k := range map[string]ftsCacheKey{"A": kA, "C": kC, "D": kD} {
+		if got, _ := cache.get(k); got == nil {
+			t.Fatalf("expected %s to remain cached", name)
+		}
+	}
+
+	// 2. Byte-cap LRU eviction and oversized-entry guard.
+	byteCache := newFTSIndexCacheWithLimits(64, 25_000)
+	bGen := byteCache.tableGeneration("docs")
+	bA := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 10_000}
+	bB := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 10_000}
+	bC := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 10_000}
+	bOversized := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 30_000}
+
+	byteCache.putIfGen(kA, bGen, bA)
+	byteCache.putIfGen(kB, bGen, bB)
+	if byteCache.approxBytes() != 20_000 {
+		t.Fatalf("approxBytes = %d, want 20000", byteCache.approxBytes())
+	}
+	// Promote A so B is evicted when C pushes total to 30_000 > 25_000.
+	if got, _ := byteCache.get(kA); got != bA {
+		t.Fatalf("expected hit for bA")
+	}
+	byteCache.putIfGen(kC, bGen, bC)
+	if byteCache.approxBytes() > 25_000 || byteCache.entryCount() != 2 {
+		t.Fatalf("byte-cap eviction failed: count=%d bytes=%d", byteCache.entryCount(), byteCache.approxBytes())
+	}
+	if got, _ := byteCache.get(kB); got != nil {
+		t.Fatalf("expected bB to be evicted by byte cap")
+	}
+	if got, _ := byteCache.get(kA); got != bA {
+		t.Fatalf("expected bA to stay cached")
+	}
+	if got, _ := byteCache.get(kC); got != bC {
+		t.Fatalf("expected bC to stay cached")
+	}
+
+	// Oversized entry (> maxBytes) returns uncached without evicting A or C.
+	if got := byteCache.putIfGen(kD, bGen, bOversized); got != bOversized {
+		t.Fatalf("oversized putIfGen did not return entry")
+	}
+	if got, _ := byteCache.get(kD); got != nil {
+		t.Fatalf("oversized entry must not be cached")
+	}
+	if byteCache.entryCount() != 2 || byteCache.approxBytes() != 20_000 {
+		t.Fatalf("oversized entry disturbed existing cache: count=%d bytes=%d",
+			byteCache.entryCount(), byteCache.approxBytes())
+	}
+}
+
+func TestFTSCachePerTableInvalidation(t *testing.T) {
+	cache := newFTSIndexCache()
+	kDocsBody := ftsCacheKey{table: "docs", path: "/body"}
+	kDocsTitle := ftsCacheKey{table: "docs", path: "/title"}
+	kArtBody := ftsCacheKey{table: "articles", path: "/body"}
+	kArtTitle := ftsCacheKey{table: "articles", path: "/title"}
+
+	_, genDocs := cache.get(kDocsBody)
+	_, genArt := cache.get(kArtBody)
+
+	eDocsBody := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 5_000}
+	eDocsTitle := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 5_000}
+	eArtBody := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 7_000}
+	eArtTitle := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 6_000}
+
+	cache.putIfGen(kDocsBody, genDocs, eDocsBody)
+	cache.putIfGen(kDocsTitle, genDocs, eDocsTitle)
+	cache.putIfGen(kArtBody, genArt, eArtBody)
+
+	// Invalidating only "docs" must drop docs entries while preserving "articles"
+	// entries AND allowing an in-flight build of "articles" at genArt to publish.
+	cache.invalidateTable("docs")
+
+	if got, _ := cache.get(kDocsBody); got != nil {
+		t.Fatalf("expected docs/body to be invalidated")
+	}
+	if got, _ := cache.get(kDocsTitle); got != nil {
+		t.Fatalf("expected docs/title to be invalidated")
+	}
+	if got, newGenArt := cache.get(kArtBody); got != eArtBody || newGenArt != genArt {
+		t.Fatalf("articles/body affected by docs invalidation: got=%v gen=%d wantGen=%d", got, newGenArt, genArt)
+	}
+	if cache.tableGeneration("docs") <= genDocs {
+		t.Fatalf("docs generation did not advance: before=%d after=%d", genDocs, cache.tableGeneration("docs"))
+	}
+	if cache.approxBytes() != 7_000 {
+		t.Fatalf("approxBytes after docs invalidation = %d, want 7000", cache.approxBytes())
+	}
+
+	// A stale build for docs at genDocs must NOT poison the cache.
+	staleDocs := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 4_000}
+	cache.putIfGen(kDocsBody, genDocs, staleDocs)
+	if got, _ := cache.get(kDocsBody); got != nil {
+		t.Fatalf("stale docs build poisoned cache after invalidateTable")
+	}
+
+	// An in-flight build for articles at genArt MUST still publish cleanly.
+	cache.putIfGen(kArtTitle, genArt, eArtTitle)
+	if got, _ := cache.get(kArtTitle); got != eArtTitle {
+		t.Fatalf("in-flight articles build was rejected after unrelated docs invalidation")
+	}
+	if cache.entryCount() != 2 || cache.approxBytes() != 13_000 {
+		t.Fatalf("unexpected cache state: count=%d bytes=%d", cache.entryCount(), cache.approxBytes())
+	}
+
+	// Full invalidation drops all tables and advances all table generations.
+	genArtBeforeFull := cache.tableGeneration("articles")
+	cache.invalidate()
+	if cache.entryCount() != 0 || cache.approxBytes() != 0 {
+		t.Fatalf("full invalidate did not clear cache: count=%d bytes=%d", cache.entryCount(), cache.approxBytes())
+	}
+	if cache.tableGeneration("articles") <= genArtBeforeFull {
+		t.Fatalf("full invalidate did not advance articles generation")
+	}
+}
+
+func TestFTSCacheSingleflightDeduplicationAndCancellation(t *testing.T) {
+	// 1. N concurrent cold queries on the same (table, path, gen) run exactly 1 build.
+	cache := newFTSIndexCache()
+	key := ftsCacheKey{table: "docs", path: "/body"}
+	const workers = 16
+
+	var buildCalls atomic.Int32
+	buildStarted := make(chan struct{})
+	releaseBuild := make(chan struct{})
+	builtEntry := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 4_096}
+
+	results := make([]*ftsCacheEntry, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		go func(idx int) {
+			defer wg.Done()
+			entry, errResp := cache.getOrBuild(context.Background(), key, func(context.Context) (*ftsCacheEntry, *ShardResponse) {
+				if buildCalls.Add(1) == 1 {
+					close(buildStarted)
+				}
+				<-releaseBuild
+				return builtEntry, nil
+			})
+			if errResp != nil {
+				t.Errorf("worker %d unexpected error: %s", idx, errResp.ErrorMessage)
+				return
+			}
+			results[idx] = entry
+		}(i)
+	}
+
+	<-buildStarted
+	// Give remaining goroutines a brief moment to join the inflight call.
+	time.Sleep(15 * time.Millisecond)
+	close(releaseBuild)
+	wg.Wait()
+
+	if got := buildCalls.Load(); got != 1 {
+		t.Fatalf("singleflight build calls = %d, want 1", got)
+	}
+	for i, got := range results {
+		if got != builtEntry {
+			t.Fatalf("worker %d got %p, want shared %p", i, got, builtEntry)
+		}
+	}
+
+	// 2. Waiter cancellation does not cancel leader; leader cancellation lets a
+	// still-active waiter take over and succeed cleanly.
+	cache2 := newFTSIndexCache()
+	leaderStarted := make(chan struct{})
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	waiterCanceledCtx, cancelWaiter := context.WithCancel(context.Background())
+	var attempts atomic.Int32
+	freshEntry := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 4_096}
+
+	buildFn := func(ctx context.Context) (*ftsCacheEntry, *ShardResponse) {
+		n := attempts.Add(1)
+		if n == 1 {
+			close(leaderStarted)
+			<-ctx.Done()
+			return nil, classifyError(ctx.Err())
+		}
+		return freshEntry, nil
+	}
+
+	leaderDone := make(chan *ShardResponse, 1)
+	go func() {
+		_, errResp := cache2.getOrBuild(leaderCtx, key, buildFn)
+		leaderDone <- errResp
+	}()
+	<-leaderStarted
+
+	// Start a waiter that cancels its own context immediately while leader is blocked.
+	waiter1Done := make(chan *ShardResponse, 1)
+	go func() {
+		_, errResp := cache2.getOrBuild(waiterCanceledCtx, key, buildFn)
+		waiter1Done <- errResp
+	}()
+	// Start an active waiter that must take over after the leader cancels.
+	waiter2Done := make(chan *ftsCacheEntry, 1)
+	go func() {
+		entry, errResp := cache2.getOrBuild(context.Background(), key, buildFn)
+		if errResp != nil {
+			t.Errorf("active waiter failed after leader cancel: %s", errResp.ErrorMessage)
+		}
+		waiter2Done <- entry
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	cancelWaiter()
+	if errResp := <-waiter1Done; errResp == nil || errResp.ErrorKind != ErrorDeadlineExceeded {
+		t.Fatalf("canceled waiter resp = %+v, want ErrorDeadlineExceeded", errResp)
+	}
+	cancelLeader()
+	if errResp := <-leaderDone; errResp == nil || errResp.ErrorKind != ErrorDeadlineExceeded {
+		t.Fatalf("canceled leader resp = %+v, want ErrorDeadlineExceeded", errResp)
+	}
+	if got := <-waiter2Done; got != freshEntry {
+		t.Fatalf("active waiter got %p, want %p", got, freshEntry)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2 (1 canceled leader + 1 takeover)", attempts.Load())
+	}
+
+	// 3. Concurrent invalidation during a cold build starts an independent flight
+	// at the new generation without allowing the stale flight to poison the cache.
+	cache3 := newFTSIndexCache()
+	staleStarted := make(chan struct{})
+	releaseStale := make(chan struct{})
+	staleEntry := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 4_096}
+	newEntry := &ftsCacheEntry{ix: tin.NewIndex(), approxBytes: 4_096}
+
+	staleDone := make(chan *ftsCacheEntry, 1)
+	go func() {
+		entry, _ := cache3.getOrBuild(context.Background(), key, func(context.Context) (*ftsCacheEntry, *ShardResponse) {
+			close(staleStarted)
+			<-releaseStale
+			return staleEntry, nil
+		})
+		staleDone <- entry
+	}()
+	<-staleStarted
+
+	cache3.invalidateTable("docs")
+	gotNew, errResp := cache3.getOrBuild(context.Background(), key, func(context.Context) (*ftsCacheEntry, *ShardResponse) {
+		return newEntry, nil
+	})
+	if errResp != nil || gotNew != newEntry {
+		t.Fatalf("post-invalidation build = (%p, %v), want %p", gotNew, errResp, newEntry)
+	}
+	close(releaseStale)
+	if gotStale := <-staleDone; gotStale != staleEntry {
+		t.Fatalf("stale caller got %p, want %p", gotStale, staleEntry)
+	}
+	if cached, _ := cache3.get(key); cached != newEntry {
+		t.Fatalf("cache was poisoned by stale flight: got %p, want %p", cached, newEntry)
+	}
+}

@@ -9,6 +9,8 @@ import (
 	"math/bits"
 	"strconv"
 	"unsafe"
+
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // windowFunctionKind is independent of the SQL AST. Lowering supplies only
@@ -190,9 +192,11 @@ type windowExecutionShape struct {
 	workCharge        int64
 }
 
-// execute computes every function without exposing partially populated
-// output. Workspace admission precedes workspace growth, exact output
-// admission precedes result growth, and all reservations unwind on failure.
+// execute computes every function in a single walk without exposing partially
+// populated output. Workspace admission precedes workspace growth, fixed cell
+// matrix admission precedes result allocation, payload bytes are reserved in
+// amortized quanta before result data grows (with unused slack released on
+// completion), and all reservations unwind on failure.
 // The returned charge remains in frame until the caller finishes consuming
 // result and releases it, matching relationSpool.materialize and setExecutor.
 // errWindowAlias is rejected before reset so an aliased input is preserved.
@@ -208,6 +212,7 @@ func (e *windowExecutor) execute(
 	if input == &e.result {
 		return 0, errWindowAlias
 	}
+	resultWasEmpty := cap(e.result.columns) == 0 && cap(e.result.data) == 0
 	e.result.reset()
 	e.resetTransient()
 	if err := cancellationError(cancel); err != nil {
@@ -221,14 +226,19 @@ func (e *windowExecutor) execute(
 		return 0, err
 	}
 	workReserved := true
-	resultReserved := false
+	baseReserved := int64(0)
+	var writer windowOutputWriter
 	defer func() {
 		if err != nil {
-			e.result.reset()
+			if resultWasEmpty {
+				e.result.release()
+			} else {
+				e.result.reset()
+			}
 			e.resetTransient()
-		}
-		if resultReserved {
-			frame.intermediate.release(charge)
+			if held := baseReserved + writer.reservedPayload; held > 0 {
+				frame.intermediate.release(held)
+			}
 		}
 		if workReserved {
 			frame.intermediate.release(shape.workCharge)
@@ -241,40 +251,49 @@ func (e *windowExecutor) execute(
 	if err = e.sortRows(input, plan, cancel); err != nil {
 		return 0, err
 	}
-	measure := windowOutputWriter{measure: true, cancel: cancel}
-	if err = e.walk(input, plan, shape, &measure, cancel); err != nil {
-		return 0, err
-	}
-	charge = relationSpoolRetainedBytes(
-		shape.rows, shape.functions, measure.payload,
-	)
-	if charge == math.MaxInt64 || measure.payload > int64(math.MaxInt) {
+	baseCharge := relationSpoolRetainedBytes(shape.rows, shape.functions, 0)
+	if baseCharge == math.MaxInt64 {
 		return 0, errWindowSize
 	}
-	if err = frame.intermediate.reserve("window result", charge); err != nil {
+	if err = frame.intermediate.reserve("window result", baseCharge); err != nil {
 		return 0, err
 	}
-	resultReserved = true
-	if err = e.result.begin(shape.rows, shape.functions, measure.payload); err != nil {
+	baseReserved = baseCharge
+	if err = e.result.beginGrow(shape.rows, shape.functions); err != nil {
 		return 0, err
 	}
-	writer := windowOutputWriter{dst: &e.result, cancel: cancel}
+	writer = windowOutputWriter{
+		dst:        &e.result,
+		frame:      frame,
+		cancel:     cancel,
+		baseCharge: baseCharge,
+		initialCap: windowInitialDataHint(shape.rows, shape.functions),
+	}
 	if err = e.walk(input, plan, shape, &writer, cancel); err != nil {
 		return 0, err
 	}
-	if writer.payload != measure.payload || len(e.result.data) != e.result.plannedData {
+	if slack := writer.reservedPayload - writer.payload; slack > 0 {
+		frame.intermediate.release(slack)
+		writer.reservedPayload -= slack
+	}
+	if int64(len(e.result.data)) != writer.payload {
 		return 0, fmt.Errorf(
-			"%w: measured payload %d, published %d/%d",
-			errWindowSize, measure.payload, writer.payload, len(e.result.data),
+			"%w: published payload %d, data %d",
+			errWindowSize, writer.payload, len(e.result.data),
 		)
+	}
+	charge = relationSpoolRetainedBytes(shape.rows, shape.functions, writer.payload)
+	if charge == math.MaxInt64 || charge != baseReserved+writer.reservedPayload {
+		return 0, errWindowSize
 	}
 	if err = cancellationError(cancel); err != nil {
 		return 0, err
 	}
 
+	e.result.rows = shape.rows
+	e.result.plannedData = len(e.result.data)
 	frame.intermediate.release(shape.workCharge)
 	workReserved = false
-	resultReserved = false
 	e.resetTransient()
 	return charge, nil
 }
@@ -990,30 +1009,295 @@ func windowPeers(
 	return true, cancellationError(cancel)
 }
 
+const windowPayloadReserveQuantum int64 = 64 << 10
+
 type windowOutputWriter struct {
-	dst     *relationSpool
-	payload int64
-	measure bool
-	cancel  *CancelFlag
+	dst             *relationSpool
+	frame           *statementFrame
+	cancel          *CancelFlag
+	baseCharge      int64
+	payload         int64
+	reservedPayload int64
+	initialCap      int
+}
+
+func windowInitialDataHint(rows, functions int) int {
+	if rows <= 0 || functions <= 0 {
+		return 0
+	}
+	cells := saturatedProduct(int64(rows), int64(functions))
+	est := saturatedProduct(cells, 4)
+	if est > windowPayloadReserveQuantum {
+		return int(windowPayloadReserveQuantum)
+	}
+	return int(est)
+}
+
+func (w *windowOutputWriter) reservePayload(additional int64) error {
+	if additional < 0 {
+		return errWindowSize
+	}
+	if additional == 0 {
+		return nil
+	}
+	nextPayload := saturatedBytes(w.payload, additional)
+	if nextPayload == math.MaxInt64 || nextPayload > int64(math.MaxInt) ||
+		saturatedBytes(w.baseCharge, nextPayload) == math.MaxInt64 {
+		return errWindowSize
+	}
+	if nextPayload <= w.reservedPayload {
+		w.payload = nextPayload
+		return nil
+	}
+	deficit := nextPayload - w.reservedPayload
+	grant := deficit
+	if grant < windowPayloadReserveQuantum {
+		grant = windowPayloadReserveQuantum
+	}
+	if w.frame.intermediate.limit >= 0 {
+		rem := w.frame.intermediate.remaining()
+		if deficit > rem {
+			grant = deficit
+		} else if grant > rem {
+			grant = rem
+		}
+	}
+	if err := w.frame.intermediate.reserve("window result", grant); err != nil {
+		return err
+	}
+	w.reservedPayload += grant
+	w.payload = nextPayload
+	return nil
+}
+
+func (w *windowOutputWriter) ensureDataCapacity(need int) {
+	s := w.dst
+	required := len(s.data) + need
+	if cap(s.data) >= required {
+		return
+	}
+	target := cap(s.data) * 2
+	if target == 0 {
+		target = w.initialCap
+	}
+	if target < required {
+		target = required
+	}
+	if maxCap := int(w.reservedPayload); maxCap > 0 && target > maxCap {
+		target = maxCap
+	}
+	if target < required {
+		target = required
+	}
+	buf := make([]byte, len(s.data), target)
+	copy(buf, s.data)
+	s.data = buf
+}
+
+func (w *windowOutputWriter) appendRawBytes(src []byte) error {
+	s := w.dst
+	if w.cancel == nil {
+		s.data = append(s.data, src...)
+		return nil
+	}
+	const chunk = 32 << 10
+	for len(src) != 0 {
+		if err := cancellationError(w.cancel); err != nil {
+			return err
+		}
+		n := min(len(src), chunk)
+		s.data = append(s.data, src[:n]...)
+		src = src[n:]
+	}
+	return cancellationError(w.cancel)
+}
+
+func (w *windowOutputWriter) appendJSONString(text string) error {
+	s := w.dst
+	s.data = append(s.data, '"')
+	const hex = "0123456789abcdef"
+	for i := 0; i < len(text); i++ {
+		if err := cancellationCheckpoint(w.cancel, i); err != nil {
+			return err
+		}
+		switch b := text[i]; b {
+		case '"', '\\':
+			s.data = append(s.data, '\\', b)
+		case '\b':
+			s.data = append(s.data, '\\', 'b')
+		case '\f':
+			s.data = append(s.data, '\\', 'f')
+		case '\n':
+			s.data = append(s.data, '\\', 'n')
+		case '\r':
+			s.data = append(s.data, '\\', 'r')
+		case '\t':
+			s.data = append(s.data, '\\', 't')
+		default:
+			if b < 0x20 {
+				s.data = append(
+					s.data, '\\', 'u', '0', '0', hex[b>>4], hex[b&0x0f],
+				)
+				continue
+			}
+			s.data = append(s.data, b)
+		}
+	}
+	s.data = append(s.data, '"')
+	return cancellationError(w.cancel)
 }
 
 func (w *windowOutputWriter) put(column, row int, cell Cell) error {
-	bytes, err := relationCellOwnedBytesCancelable(cell, w.cancel)
-	if err != nil {
-		return err
-	}
-	w.payload = saturatedBytes(w.payload, int64(bytes))
-	if w.payload == math.MaxInt64 {
-		return errWindowSize
-	}
-	if w.measure {
+	s := w.dst
+	if cell.kind == TypeNull && cell.flag&cellMissing != 0 {
+		s.columns[column][row] = scalar{kind: kindNull}
 		return nil
 	}
-	owned, err := w.dst.ownCell(cell, w.cancel)
-	if err != nil {
+	if len(cell.raw) == 0 {
+		switch cell.kind {
+		case TypeNull:
+			s.columns[column][row] = scalar{kind: kindNull}
+			return nil
+		case TypeBool:
+			value, _ := cell.Bool()
+			s.columns[column][row] = scalar{kind: kindBool, bval: value}
+			return nil
+		case TypeNumber:
+			need := encodedCellJSONBytes(cell)
+			if err := w.reservePayload(int64(need)); err != nil {
+				return err
+			}
+			w.ensureDataCapacity(need)
+			start := len(s.data)
+			s.data = cell.AppendJSON(s.data)
+			if len(s.data)-start != need {
+				return s.sizingError(0)
+			}
+			raw := s.data[start:len(s.data):len(s.data)]
+			value := scalar{kind: kindNumber, num: raw, raw: raw}
+			if integer, ok := cell.Int64(); ok {
+				value.isInt, value.ival = true, integer
+			}
+			s.columns[column][row] = value
+			return nil
+		case TypeString:
+			text, _ := cell.Text()
+			encoded, escaped, err := relationEncodedStringBytesCancelable(text, w.cancel)
+			if err != nil {
+				return err
+			}
+			if encoded == math.MaxInt {
+				return errWindowSize
+			}
+			totalNeed := encoded
+			if escaped {
+				if len(text) > math.MaxInt-encoded {
+					return errWindowSize
+				}
+				totalNeed = encoded + len(text)
+			}
+			if err := w.reservePayload(int64(totalNeed)); err != nil {
+				return err
+			}
+			w.ensureDataCapacity(totalNeed)
+			start := len(s.data)
+			if err := w.appendJSONString(text); err != nil {
+				return err
+			}
+			raw := s.data[start:len(s.data):len(s.data)]
+			if !escaped && len(raw) >= 2 {
+				s.columns[column][row] = scalar{
+					kind: kindString,
+					sval: byteview.String(raw[1 : len(raw)-1]),
+					raw:  raw,
+				}
+				return nil
+			}
+			textStart := len(s.data)
+			if err := w.appendRawBytes(byteview.Bytes(text)); err != nil {
+				return err
+			}
+			s.columns[column][row] = scalar{
+				kind: kindString,
+				sval: byteview.String(s.data[textStart:len(s.data):len(s.data)]),
+				raw:  raw,
+			}
+			return nil
+		default:
+			s.columns[column][row] = scalar{kind: kindContainer}
+			return nil
+		}
+	}
+
+	if cell.kind == TypeString {
+		escaped, err := relationJSONStringEscapedCancelable(cell.raw, w.cancel)
+		if err != nil {
+			return err
+		}
+		needsDecoded := escaped || len(cell.raw) < 2
+		totalNeed := len(cell.raw)
+		var text string
+		if needsDecoded {
+			text, _ = cell.Text()
+			if len(text) > math.MaxInt-totalNeed {
+				return errWindowSize
+			}
+			totalNeed += len(text)
+		}
+		if err := w.reservePayload(int64(totalNeed)); err != nil {
+			return err
+		}
+		w.ensureDataCapacity(totalNeed)
+		start := len(s.data)
+		if err := w.appendRawBytes(cell.raw); err != nil {
+			return err
+		}
+		raw := s.data[start:len(s.data):len(s.data)]
+		if !needsDecoded {
+			s.columns[column][row] = scalar{
+				kind: kindString,
+				sval: byteview.String(raw[1 : len(raw)-1]),
+				raw:  raw,
+			}
+			return nil
+		}
+		textStart := len(s.data)
+		if err := w.appendRawBytes(byteview.Bytes(text)); err != nil {
+			return err
+		}
+		s.columns[column][row] = scalar{
+			kind: kindString,
+			sval: byteview.String(s.data[textStart:len(s.data):len(s.data)]),
+			raw:  raw,
+		}
+		return nil
+	}
+
+	need := len(cell.raw)
+	if err := w.reservePayload(int64(need)); err != nil {
 		return err
 	}
-	w.dst.columns[column][row] = owned
+	w.ensureDataCapacity(need)
+	start := len(s.data)
+	if err := w.appendRawBytes(cell.raw); err != nil {
+		return err
+	}
+	raw := s.data[start:len(s.data):len(s.data)]
+	switch cell.kind {
+	case TypeNull:
+		s.columns[column][row] = scalar{kind: kindNull, raw: raw}
+	case TypeBool:
+		value, _ := cell.Bool()
+		s.columns[column][row] = scalar{kind: kindBool, bval: value, raw: raw}
+	case TypeNumber:
+		value := scalar{kind: kindNumber, num: raw, raw: raw}
+		if integer, ok := cell.Int64(); ok {
+			value.isInt, value.ival = true, integer
+		}
+		s.columns[column][row] = value
+	default:
+		s.columns[column][row] = scalar{kind: kindContainer, raw: raw}
+	}
 	return nil
 }
 

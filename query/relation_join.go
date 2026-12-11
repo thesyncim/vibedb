@@ -132,6 +132,7 @@ type relationJoinComparison struct {
 	left, right *sqlast.PathExpr
 	op          Op
 	pos         int
+	keyCovered  bool
 }
 
 type relationJoinStage struct {
@@ -370,6 +371,24 @@ func (s *Statement) prepareRelationJoin(
 		if cond.Expr != nil {
 			if err := j.prepareExpr(cond.Expr, stage); err != nil {
 				return err
+			}
+			if len(stage.keys) != 0 && len(stage.comparisons) != 0 && !cond.Using {
+				for at := range stage.comparisons {
+					c := &stage.comparisons[at]
+					if c.op != Eq {
+						continue
+					}
+					for k := range cond.Keys {
+						if c.pos != stage.keyPositions[k] {
+							continue
+						}
+						if (!stage.keyReversed[k] && c.left == cond.Keys[k].Left && c.right == cond.Keys[k].Right) ||
+							(stage.keyReversed[k] && c.left == cond.Keys[k].Right && c.right == cond.Keys[k].Left) {
+							c.keyCovered = true
+							break
+						}
+					}
+				}
 			}
 		}
 	}
@@ -996,41 +1015,83 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 // already resolved its operator by then. Runtime-typed relations approximate
 // that static step from every live domain on each operand, without retaining
 // source text or allocating per execution.
+//
+// Comparisons already covered by hash equijoin keys (keyCovered) are validated
+// in a single pass during hashStageRow build+probe instead of rescanning both
+// spools upfront. If a later non-key comparison fails here, any skipped earlier
+// key-covered comparisons are checked before returning so authored first-error
+// precedence stays identical.
 func (j *statementRelationJoin) validateStageComparisonDomains(
 	stage *relationJoinStage,
 	left, right *relationSpool,
 	cancel *CancelFlag,
 ) error {
+	skipKeyCovered := len(stage.keys) != 0
 	for at := range stage.comparisons {
 		if err := cancellationCheckpoint(cancel, at); err != nil {
 			return err
 		}
 		comparison := &stage.comparisons[at]
-		leftKinds, leftCount, err := j.stagePathKinds(
-			stage, comparison.left, left, right, -1, cancel,
-		)
-		if err != nil {
-			return err
+		if skipKeyCovered && comparison.keyCovered {
+			continue
 		}
-		rightKinds, rightCount, err := j.stagePathKinds(
-			stage, comparison.right, left, right, -1, cancel,
-		)
-		if err != nil {
-			return err
-		}
-		for l := 0; l < leftCount; l++ {
-			for r := 0; r < rightCount; r++ {
-				if _, err := compareSQLPathScalars(
-					comparison.pos,
-					scalar{kind: leftKinds[l]}, comparison.op,
-					scalar{kind: rightKinds[r]},
-				); err != nil {
-					return err
+		if err := j.validateSingleStageComparison(
+			stage, comparison, left, right, cancel,
+		); err != nil {
+			if skipKeyCovered {
+				for prev := 0; prev < at; prev++ {
+					earlier := &stage.comparisons[prev]
+					if !earlier.keyCovered {
+						continue
+					}
+					if earlierErr := j.validateSingleStageComparison(
+						stage, earlier, left, right, cancel,
+					); earlierErr != nil {
+						return earlierErr
+					}
 				}
 			}
+			return err
 		}
 	}
 	return cancellationError(cancel)
+}
+
+func (j *statementRelationJoin) validateSingleStageComparison(
+	stage *relationJoinStage,
+	comparison *relationJoinComparison,
+	left, right *relationSpool,
+	cancel *CancelFlag,
+) error {
+	leftKinds, leftCount, err := j.stagePathKinds(
+		stage, comparison.left, left, right, -1, cancel,
+	)
+	if err != nil {
+		return err
+	}
+	rightKinds, rightCount, err := j.stagePathKinds(
+		stage, comparison.right, left, right, -1, cancel,
+	)
+	if err != nil {
+		return err
+	}
+	for l := 0; l < leftCount; l++ {
+		lk := leftKinds[l]
+		for r := 0; r < rightCount; r++ {
+			rk := rightKinds[r]
+			if lk == rk && lk != kindContainer {
+				continue
+			}
+			if _, err := compareSQLPathScalars(
+				comparison.pos,
+				scalar{kind: lk}, comparison.op,
+				scalar{kind: rk},
+			); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // validateLateralStageComparisonDomains is the APPLY counterpart of
@@ -1111,6 +1172,26 @@ func (j *statementRelationJoin) stagePathKinds(
 		lo, hi = leftRow, leftRow+1
 	}
 	count := 0
+	var seenMask uint8
+	if prepared.root && prepared.column < len(spool.columns) {
+		col := spool.columns[prepared.column]
+		for row := lo; row < hi; row++ {
+			if err := cancellationCheckpoint(cancel, row-lo); err != nil {
+				return kinds, count, err
+			}
+			kind := col[row].kind
+			if kind == kindNull {
+				continue
+			}
+			bit := uint8(1) << kind
+			if seenMask&bit == 0 {
+				seenMask |= bit
+				kinds[count] = kind
+				count++
+			}
+		}
+		return kinds, count, cancellationError(cancel)
+	}
 	for row := lo; row < hi; row++ {
 		if err := cancellationCheckpoint(cancel, row-lo); err != nil {
 			return kinds, count, err
@@ -1125,14 +1206,9 @@ func (j *statementRelationJoin) stagePathKinds(
 		if value.kind == kindNull {
 			continue
 		}
-		seen := false
-		for i := 0; i < count; i++ {
-			if kinds[i] == value.kind {
-				seen = true
-				break
-			}
-		}
-		if !seen {
+		bit := uint8(1) << value.kind
+		if seenMask&bit == 0 {
+			seenMask |= bit
 			kinds[count] = value.kind
 			count++
 		}
@@ -1187,6 +1263,9 @@ func validateRelationJoinKeyDomains(
 	probe scalar,
 	probeRight bool,
 ) error {
+	if buildKinds == 0 || (probe.kind != kindContainer && buildKinds == uint8(1)<<probe.kind) {
+		return nil
+	}
 	for kind := kindBool; kind <= kindContainer; kind++ {
 		if buildKinds&(uint8(1)<<kind) == 0 {
 			continue

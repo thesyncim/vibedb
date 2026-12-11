@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"hash/maphash"
+	"math"
 
 	"github.com/thesyncim/vibedb/store"
 )
@@ -230,11 +231,13 @@ func (b *joinBuild) has(cell scalar) bool {
 // hashJoinValue hashes a join value so that two values compareScalar reports
 // equal always hash equal.
 //
-// Numbers hash their canonical exact-decimal decomposition rather than either
-// their spelling or a float64 image. Thus 1, 1.0, and 10e-1 share a hash while
-// adjacent integers beyond 2^53 and arbitrarily wide exponents still spread
-// across buckets. Containers hash their source bytes, which is exactly what
-// compareScalar orders them by.
+// Numbers canonicalize every exact int64 value (whether stored with isInt, as a
+// plain JSON integer, or as a decimal/exponent spelling like 1.0 or 10e-1) to a
+// single keyed int64 hash without allocating or initializing a maphash.Hash.
+// Fractional and out-of-int64-range numbers fall back to hashing their
+// canonical exact-decimal decomposition so adjacent integers beyond 2^53 and
+// arbitrarily wide exponents still spread across buckets. Containers hash their
+// source bytes, which is exactly what compareScalar orders them by.
 func hashJoinValue(seed maphash.Seed, cell scalar) uint64 {
 	switch cell.kind {
 	case kindBool:
@@ -243,6 +246,9 @@ func hashJoinValue(seed maphash.Seed, cell scalar) uint64 {
 		}
 		return 0xbf58476d1ce4e5b9
 	case kindNumber:
+		if cell.isInt {
+			return hashExactJoinInt64(seed, cell.ival)
+		}
 		return hashExactJoinNumber(seed, cell.num)
 	case kindString:
 		return maphash.String(seed, cell.sval)
@@ -251,18 +257,136 @@ func hashJoinValue(seed maphash.Seed, cell scalar) uint64 {
 	}
 }
 
-// hashExactJoinNumber streams the same canonical fields appendNumberKey
-// encodes, but never materializes the key. maphash supplies a keyed bucket
-// hash, while writing each field directly keeps the path allocation-free even
-// for exponent spellings whose adjusted weight is wider than an int64.
+var joinPow10Uint64 = [19]uint64{
+	1,
+	10,
+	100,
+	1_000,
+	10_000,
+	100_000,
+	1_000_000,
+	10_000_000,
+	100_000_000,
+	1_000_000_000,
+	10_000_000_000,
+	100_000_000_000,
+	1_000_000_000_000,
+	10_000_000_000_000,
+	100_000_000_000_000,
+	1_000_000_000_000_000,
+	10_000_000_000_000_000,
+	100_000_000_000_000_000,
+	1_000_000_000_000_000_000,
+}
+
+func hashExactJoinInt64(seed maphash.Seed, v int64) uint64 {
+	return maphash.Comparable(seed, v)
+}
+
+// parseExactInt64JSON parses a validated plain JSON integer spelling (no '.',
+// 'e', or 'E') into an exact int64. Zero spellings ("0", "-0") normalize to 0.
+func parseExactInt64JSON(num []byte) (int64, bool) {
+	if len(num) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if num[0] == '-' {
+		neg = true
+		i = 1
+		if i == len(num) {
+			return 0, false
+		}
+	}
+	if len(num)-i > 19 {
+		return 0, false
+	}
+	var mag uint64
+	for ; i < len(num); i++ {
+		c := num[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		mag = mag*10 + uint64(c-'0')
+	}
+	if mag == 0 {
+		return 0, true
+	}
+	if neg {
+		if mag > 1<<63 {
+			return 0, false
+		}
+		return int64(-mag), true
+	}
+	if mag > math.MaxInt64 {
+		return 0, false
+	}
+	return int64(mag), true
+}
+
+// decimalToExactInt64 converts a canonical parsed decimal into its exact int64
+// value when it represents an integer in [math.MinInt64, math.MaxInt64].
+func decimalToExactInt64(d *decimal) (int64, bool) {
+	if d.zero {
+		return 0, true
+	}
+	var weight int64
+	if !d.weight.wide {
+		weight = d.weight.compact
+	} else {
+		if d.weight.neg {
+			return 0, false
+		}
+		wlen := weightMagnitudeLen(&d.weight)
+		if wlen > 2 {
+			return 0, false
+		}
+		for i := 0; i < wlen; i++ {
+			weight = weight*10 + int64(weightMagnitudeDigit(&d.weight, i)-'0')
+		}
+	}
+	if weight < 0 || weight > 18 {
+		return 0, false
+	}
+	sigLen := len(d.intDigits) + len(d.fracDigits)
+	if sigLen == 0 || int64(sigLen-1) > weight {
+		return 0, false
+	}
+	var mag uint64
+	for _, c := range d.intDigits {
+		mag = mag*10 + uint64(c-'0')
+	}
+	for _, c := range d.fracDigits {
+		mag = mag*10 + uint64(c-'0')
+	}
+	mag *= joinPow10Uint64[int(weight)-(sigLen-1)]
+	if d.neg {
+		if mag > 1<<63 {
+			return 0, false
+		}
+		return int64(-mag), true
+	}
+	if mag > math.MaxInt64 {
+		return 0, false
+	}
+	return int64(mag), true
+}
+
+// hashExactJoinNumber hashes any validated JSON number spelling so that all
+// mathematically equal values produce the exact same hash. Every value that
+// normalizes to an exact int64 (including 0, -0, 1, 1.0, 10e-1) routes through
+// hashExactJoinInt64; fractional and out-of-int64-range values stream their
+// canonical decimal fields directly without allocating.
 func hashExactJoinNumber(seed maphash.Seed, num []byte) uint64 {
+	if v, ok := parseExactInt64JSON(num); ok {
+		return hashExactJoinInt64(seed, v)
+	}
 	d := parseDecimal(num)
+	if v, ok := decimalToExactInt64(&d); ok {
+		return hashExactJoinInt64(seed, v)
+	}
 	var h maphash.Hash
 	h.SetSeed(seed)
-	if d.zero {
-		_ = h.WriteByte(0)
-		return h.Sum64()
-	}
 
 	_ = h.WriteByte(1)
 	if d.neg {
@@ -271,21 +395,39 @@ func hashExactJoinNumber(seed maphash.Seed, num []byte) uint64 {
 		_ = h.WriteByte(0)
 	}
 
-	weight := &d.weight
-	var compact decimalWeight
-	if !weight.wide {
-		compact = wideWeightFromInt64(weight.compact)
-		weight = &compact
-	}
-	if weight.neg {
-		_ = h.WriteByte(1)
+	if !d.weight.wide {
+		if d.weight.compact < 0 {
+			_ = h.WriteByte(1)
+		} else {
+			_ = h.WriteByte(0)
+		}
+		if d.weight.compact == 0 {
+			hashJoinUint(&h, 0)
+		} else {
+			var buf [20]byte
+			u := absInt64(d.weight.compact)
+			i := len(buf)
+			for u > 0 {
+				i--
+				buf[i] = byte(u%10) + '0'
+				u /= 10
+			}
+			digits := buf[i:]
+			hashJoinUint(&h, uint64(len(digits)))
+			_, _ = h.Write(digits)
+		}
 	} else {
-		_ = h.WriteByte(0)
-	}
-	weightLen := weightMagnitudeLen(weight)
-	hashJoinUint(&h, uint64(weightLen))
-	for i := 0; i < weightLen; i++ {
-		_ = h.WriteByte(weightMagnitudeDigit(weight, i))
+		weight := &d.weight
+		if weight.neg {
+			_ = h.WriteByte(1)
+		} else {
+			_ = h.WriteByte(0)
+		}
+		weightLen := weightMagnitudeLen(weight)
+		hashJoinUint(&h, uint64(weightLen))
+		for i := 0; i < weightLen; i++ {
+			_ = h.WriteByte(weightMagnitudeDigit(weight, i))
+		}
 	}
 
 	hashJoinUint(&h, uint64(len(d.intDigits)+len(d.fracDigits)))
@@ -295,8 +437,14 @@ func hashExactJoinNumber(seed maphash.Seed, num []byte) uint64 {
 }
 
 func hashJoinUint(h *maphash.Hash, value uint64) {
-	for range 8 {
-		_ = h.WriteByte(byte(value))
-		value >>= 8
-	}
+	var buf [8]byte
+	buf[0] = byte(value)
+	buf[1] = byte(value >> 8)
+	buf[2] = byte(value >> 16)
+	buf[3] = byte(value >> 24)
+	buf[4] = byte(value >> 32)
+	buf[5] = byte(value >> 40)
+	buf[6] = byte(value >> 48)
+	buf[7] = byte(value >> 56)
+	_, _ = h.Write(buf[:])
 }

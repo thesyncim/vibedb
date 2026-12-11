@@ -267,6 +267,33 @@ func (b *heapWorkBudget) admitGroupKeyScratch(bytes int64) error {
 	)
 }
 
+// canAdmitGroupKeyScratch reports whether admitting upper bytes into the
+// group-key scratch high-water is guaranteed to succeed without exceeding the
+// heap budget or tripping a node-memory quantum check.
+func (b *heapWorkBudget) canAdmitGroupKeyScratch(upper int64) bool {
+	if !b.active {
+		return true
+	}
+	if upper < 0 || upper == math.MaxInt64 {
+		return false
+	}
+	required := saturatedProduct(upper, 2)
+	if required == math.MaxInt64 {
+		return false
+	}
+	if required <= b.groupKeyScratch {
+		return true
+	}
+	next := saturatedBytes(b.used.Load(), required-b.groupKeyScratch)
+	if next == math.MaxInt64 || next > b.limit {
+		return false
+	}
+	if b.node.res != nil && next > b.node.mark.Load() {
+		return false
+	}
+	return true
+}
+
 func (b *heapWorkBudget) admitJoinMember() error {
 	fixed := saturatedProduct(int64(unsafe.Sizeof(scalar{})), 2)
 	return b.admit("heap join membership workspace", fixed)

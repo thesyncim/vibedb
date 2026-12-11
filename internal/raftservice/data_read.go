@@ -3,6 +3,7 @@ package raftservice
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -11,6 +12,47 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
+
+const (
+	defaultAuthorityReadScratchBytes = 512
+	maxAuthorityReadScratchBytes     = 64 << 10
+)
+
+var authorityReadScratchPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, defaultAuthorityReadScratchBytes)
+		return &buf
+	},
+}
+
+func acquireAuthorityReadScratch(hintCap int) *[]byte {
+	buf := authorityReadScratchPool.Get().(*[]byte)
+	need := hintCap
+	if need < defaultAuthorityReadScratchBytes {
+		need = defaultAuthorityReadScratchBytes
+	}
+	if need > maxAuthorityReadScratchBytes {
+		need = maxAuthorityReadScratchBytes
+	}
+	if cap(*buf) < need {
+		*buf = make([]byte, 0, need)
+	} else {
+		*buf = (*buf)[:0]
+	}
+	return buf
+}
+
+func releaseAuthorityReadScratch(buf *[]byte) {
+	if buf == nil {
+		return
+	}
+	if cap(*buf) > maxAuthorityReadScratchBytes {
+		*buf = nil
+	} else {
+		*buf = (*buf)[:0]
+	}
+	authorityReadScratchPool.Put(buf)
+}
 
 // DataReadSource is separate from the privileged backup snapshot source.
 // Implementations check live intents and capture an immutable publication at
@@ -155,13 +197,30 @@ func (cut *LinearizablePointReadCut) PointReadAdmittedInto(
 	if err := context.Cause(ctx); err != nil {
 		return replicatedstate.PointReadResult{}, err
 	}
+	var scratchPtr *[]byte
+	defer func() {
+		if scratchPtr != nil {
+			releaseAuthorityReadScratch(scratchPtr)
+		}
+	}()
 	for attempt := 0; attempt < 2; attempt++ {
+		if scratchPtr != nil {
+			releaseAuthorityReadScratch(scratchPtr)
+			scratchPtr = nil
+		}
 		readDst := dst
 		if cut.authorityFast {
 			// Do not let a source write caller-owned bytes before the final
-			// serialized authority check. A failed check discards this local
-			// result and retries via ReadIndex without mutating dst.
-			readDst = nil
+			// serialized authority check. When the caller supplied dst, stage
+			// the read into a bounded pooled scratch buffer so the hot path
+			// avoids per-read heap allocations while keeping dst untouched if
+			// authority validation fails.
+			if dst != nil {
+				scratchPtr = acquireAuthorityReadScratch(cap(dst))
+				readDst = (*scratchPtr)[:0]
+			} else {
+				readDst = nil
+			}
 		}
 		value, err := cut.source.PointReadAdmittedInto(
 			relation, key, cut.minimumApplied, maxValueBytes, readDst, admission,

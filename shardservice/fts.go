@@ -28,6 +28,13 @@ const (
 	// (table, path) entry so huge corpora still cache the compressed tin.Index
 	// for O(terms) Phase-1 stats without unbounded heap retention.
 	ftsMaxCachedTextBytes = 64 << 20
+
+	// ftsDefaultMaxCacheEntries and ftsDefaultMaxCacheBytes bound the shard
+	// FTS index cache by entry count and approximate retained memory under LRU
+	// eviction so distinct (table, path) queries cannot grow RAM unboundedly.
+	ftsDefaultMaxCacheEntries = 64
+	ftsDefaultMaxCacheBytes   = 256 << 20
+	ftsEntryBaseApproxBytes   = 4 << 10
 )
 
 // ftsCacheKey identifies one cached per-shard tin.Index.
@@ -36,43 +43,117 @@ type ftsCacheKey struct {
 	path  string
 }
 
+// ftsFlightKey deduplicates concurrent cold builds for one (table, path) at a
+// specific table mutation generation.
+type ftsFlightKey struct {
+	table string
+	path  string
+	gen   uint64
+}
+
+type ftsFlightCall struct {
+	done           chan struct{}
+	entry          *ftsCacheEntry
+	errResp        *ShardResponse
+	leaderCanceled bool
+}
+
 // ftsCacheEntry holds a compiled, sealed tin.Index for (table, path) at a
 // specific shard mutation generation, plus an optional text->DocID lookup table
 // mapping each distinct document text to its smallest DocID in ix.
 type ftsCacheEntry struct {
-	ix        *tin.Index
-	textToDoc map[string]tin.DocID
+	ix          *tin.Index
+	textToDoc   map[string]tin.DocID
+	approxBytes int64
+	lastAccess  atomic.Uint64
+}
+
+func (e *ftsCacheEntry) touch(clock *atomic.Uint64) {
+	if e == nil || clock == nil {
+		return
+	}
+	// Only bump the shared LRU clock when this entry is not already the most
+	// recently accessed one; steady-state hot hits remain read-only atomics.
+	cur := clock.Load()
+	if e.lastAccess.Load() != cur {
+		e.lastAccess.Store(clock.Add(1))
+	}
+}
+
+func estimateFTSEntryBytes(entry *ftsCacheEntry) int64 {
+	if entry == nil {
+		return 0
+	}
+	if entry.approxBytes > 0 {
+		return entry.approxBytes
+	}
+	bytes := int64(ftsEntryBaseApproxBytes)
+	if entry.ix != nil {
+		bytes += int64(entry.ix.Docs()) * 32
+	}
+	for text := range entry.textToDoc {
+		bytes += int64(len(text)) + 48
+	}
+	return bytes
 }
 
 // ftsCacheSnapshot is an immutable copy-on-write snapshot of cached FTS indexes
-// valid for a single shard mutation generation.
+// plus global and per-table mutation generations.
 type ftsCacheSnapshot struct {
-	gen     uint64
-	entries map[ftsCacheKey]*ftsCacheEntry
+	gen        uint64
+	allGen     uint64
+	tableGen   map[string]uint64
+	entries    map[ftsCacheKey]*ftsCacheEntry
+	totalBytes int64
 }
 
-// ftsIndexCache is a generation-invalidated, lock-free-read atomic COW cache of
-// compiled tin.Index instances per (table, path).
+func (s *ftsCacheSnapshot) effectiveGen(table string) uint64 {
+	if s == nil {
+		return 0
+	}
+	if len(s.tableGen) != 0 {
+		if g, ok := s.tableGen[table]; ok && g > s.allGen {
+			return g
+		}
+	}
+	return s.allGen
+}
+
+// ftsIndexCache is a bounded, generation-invalidated, lock-free-read atomic COW
+// cache of compiled tin.Index instances per (table, path) with LRU eviction,
+// per-table invalidation, and per-(table, path, generation) singleflight build
+// deduplication.
 //
 // Warm reads perform a single atomic pointer load and map lookup with zero
-// locks and zero allocations. Mutations call invalidate() after committing to
-// the shard database and before replying to the client, bumping gen and
-// dropping all cached entries so stale reads are impossible.
+// locks and zero allocations. Mutations call invalidate() or invalidateTable()
+// after committing to the shard database and before replying to the client so
+// stale reads are impossible.
 type ftsIndexCache struct {
-	// builds is first to guarantee 8-byte alignment on 32-bit targets.
-	builds atomic.Uint64
-	mu     sync.Mutex
-	snap   atomic.Pointer[ftsCacheSnapshot]
+	// builds and clock are first to guarantee 8-byte alignment on 32-bit targets.
+	builds     atomic.Uint64
+	clock      atomic.Uint64
+	mu         sync.Mutex
+	snap       atomic.Pointer[ftsCacheSnapshot]
+	maxEntries int
+	maxBytes   int64
+	inflight   map[ftsFlightKey]*ftsFlightCall
 }
 
 func newFTSIndexCache() *ftsIndexCache {
-	c := &ftsIndexCache{}
-	c.snap.Store(&ftsCacheSnapshot{gen: 1})
+	return newFTSIndexCacheWithLimits(ftsDefaultMaxCacheEntries, ftsDefaultMaxCacheBytes)
+}
+
+func newFTSIndexCacheWithLimits(maxEntries int, maxBytes int64) *ftsIndexCache {
+	c := &ftsIndexCache{
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+	}
+	c.snap.Store(&ftsCacheSnapshot{gen: 1, allGen: 1})
 	return c
 }
 
 // get returns the cached entry for key (or nil on miss) together with the
-// mutation generation observed by this lookup.
+// effective mutation generation for key.table observed by this lookup.
 func (c *ftsIndexCache) get(key ftsCacheKey) (*ftsCacheEntry, uint64) {
 	if c == nil {
 		return nil, 0
@@ -81,35 +162,186 @@ func (c *ftsIndexCache) get(key ftsCacheKey) (*ftsCacheEntry, uint64) {
 	if snap == nil {
 		return nil, 0
 	}
-	return snap.entries[key], snap.gen
+	entry := snap.entries[key]
+	if entry != nil {
+		entry.touch(&c.clock)
+	}
+	return entry, snap.effectiveGen(key.table)
 }
 
-// putIfGen publishes entry under key only if the cache is still at gen.
-// If a concurrent write advanced the generation while entry was being built,
-// entry is returned uncached so a stale snapshot can never poison the cache.
+// putIfGen publishes entry under key only if key.table is still at gen.
+// If a concurrent write advanced the table or global generation while entry was
+// being built, entry is returned uncached so a stale snapshot can never poison
+// the cache. When publishing exceeds maxEntries or maxBytes, least-recently-used
+// entries are evicted.
 func (c *ftsIndexCache) putIfGen(key ftsCacheKey, gen uint64, entry *ftsCacheEntry) *ftsCacheEntry {
 	if c == nil {
 		return entry
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.putIfGenLocked(key, gen, entry)
+}
+
+func (c *ftsIndexCache) putIfGenLocked(key ftsCacheKey, gen uint64, entry *ftsCacheEntry) *ftsCacheEntry {
 	cur := c.snap.Load()
-	if cur == nil || cur.gen != gen {
+	if cur == nil || cur.effectiveGen(key.table) != gen {
 		return entry
 	}
 	if existing := cur.entries[key]; existing != nil {
+		existing.touch(&c.clock)
 		return existing
 	}
+	if entry == nil {
+		return nil
+	}
+	entryBytes := estimateFTSEntryBytes(entry)
+	entry.approxBytes = entryBytes
+	maxEntries := c.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = ftsDefaultMaxCacheEntries
+	}
+	maxBytes := c.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = ftsDefaultMaxCacheBytes
+	}
+	if entryBytes > maxBytes {
+		return entry
+	}
+	entry.lastAccess.Store(c.clock.Add(1))
+
 	next := make(map[ftsCacheKey]*ftsCacheEntry, len(cur.entries)+1)
+	var totalBytes int64
 	for k, v := range cur.entries {
 		next[k] = v
+		totalBytes += v.approxBytes
 	}
 	next[key] = entry
-	c.snap.Store(&ftsCacheSnapshot{gen: cur.gen, entries: next})
+	totalBytes += entryBytes
+
+	for len(next) > maxEntries || totalBytes > maxBytes {
+		var (
+			victimKey ftsCacheKey
+			victim    *ftsCacheEntry
+			victimTS  uint64
+			found     bool
+		)
+		for k, v := range next {
+			if k == key {
+				continue
+			}
+			ts := v.lastAccess.Load()
+			if !found || ts < victimTS ||
+				(ts == victimTS && (k.table < victimKey.table || (k.table == victimKey.table && k.path < victimKey.path))) {
+				victimKey = k
+				victim = v
+				victimTS = ts
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(next, victimKey)
+		totalBytes -= victim.approxBytes
+	}
+
+	c.snap.Store(&ftsCacheSnapshot{
+		gen:        cur.gen,
+		allGen:     cur.allGen,
+		tableGen:   cur.tableGen,
+		entries:    next,
+		totalBytes: totalBytes,
+	})
 	return entry
 }
 
-// invalidate advances the mutation generation and drops all cached entries.
+// getOrBuild returns the cached entry for key or deduplicates concurrent cold
+// builds for the same (table, path, table-generation) so N simultaneous cold
+// queries execute a single document scan and tin.Index build.
+func (c *ftsIndexCache) getOrBuild(
+	ctx context.Context,
+	key ftsCacheKey,
+	build func(context.Context) (*ftsCacheEntry, *ShardResponse),
+) (*ftsCacheEntry, *ShardResponse) {
+	if c == nil {
+		return build(ctx)
+	}
+	for {
+		if entry, _ := c.get(key); entry != nil {
+			return entry, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, classifyError(err)
+		}
+
+		c.mu.Lock()
+		cur := c.snap.Load()
+		if cur != nil {
+			if existing := cur.entries[key]; existing != nil {
+				c.mu.Unlock()
+				existing.touch(&c.clock)
+				return existing, nil
+			}
+		}
+		gen := cur.effectiveGen(key.table)
+		fk := ftsFlightKey{table: key.table, path: key.path, gen: gen}
+		if call, exists := c.inflight[fk]; exists {
+			c.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.entry != nil {
+					return call.entry, nil
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, classifyError(err)
+				}
+				if call.leaderCanceled {
+					continue
+				}
+				return nil, call.errResp
+			case <-ctx.Done():
+				return nil, classifyError(ctx.Err())
+			}
+		}
+		call := &ftsFlightCall{done: make(chan struct{})}
+		if c.inflight == nil {
+			c.inflight = make(map[ftsFlightKey]*ftsFlightCall)
+		}
+		c.inflight[fk] = call
+		c.mu.Unlock()
+
+		var (
+			built   *ftsCacheEntry
+			errResp *ShardResponse
+		)
+		completed := false
+		func() {
+			defer func() {
+				c.mu.Lock()
+				if !completed {
+					call.leaderCanceled = true
+				} else if errResp == nil {
+					call.entry = c.putIfGenLocked(key, gen, built)
+				} else {
+					call.errResp = errResp
+					call.leaderCanceled = ctx.Err() != nil
+				}
+				delete(c.inflight, fk)
+				close(call.done)
+				c.mu.Unlock()
+			}()
+			built, errResp = build(ctx)
+			completed = true
+		}()
+		if errResp != nil {
+			return nil, errResp
+		}
+		return call.entry, nil
+	}
+}
+
+// invalidate advances the global mutation generation and drops all cached entries.
 func (c *ftsIndexCache) invalidate() {
 	if c == nil {
 		return
@@ -120,7 +352,63 @@ func (c *ftsIndexCache) invalidate() {
 	if cur != nil {
 		nextGen = cur.gen + 1
 	}
-	c.snap.Store(&ftsCacheSnapshot{gen: nextGen})
+	c.snap.Store(&ftsCacheSnapshot{gen: nextGen, allGen: nextGen})
+	c.mu.Unlock()
+}
+
+// invalidateTable advances the mutation generation for table and drops only
+// cached entries belonging to table, keeping entries for all other tables warm.
+// An empty table name falls back to full invalidation.
+func (c *ftsIndexCache) invalidateTable(table string) {
+	if c == nil {
+		return
+	}
+	if table == "" {
+		c.invalidate()
+		return
+	}
+	c.mu.Lock()
+	cur := c.snap.Load()
+	var nextGen uint64 = 1
+	var allGen uint64 = 1
+	prevTableGenLen := 0
+	if cur != nil {
+		nextGen = cur.gen + 1
+		allGen = cur.allGen
+		prevTableGenLen = len(cur.tableGen)
+	}
+	var (
+		nextEntries map[ftsCacheKey]*ftsCacheEntry
+		totalBytes  int64
+	)
+	if cur != nil && len(cur.entries) != 0 {
+		for k, v := range cur.entries {
+			if k.table == table {
+				continue
+			}
+			if nextEntries == nil {
+				nextEntries = make(map[ftsCacheKey]*ftsCacheEntry, len(cur.entries))
+			}
+			nextEntries[k] = v
+			totalBytes += v.approxBytes
+		}
+	}
+	nextTableGen := make(map[string]uint64, prevTableGenLen+1)
+	if cur != nil {
+		for t, g := range cur.tableGen {
+			if g > allGen {
+				nextTableGen[t] = g
+			}
+		}
+	}
+	nextTableGen[table] = nextGen
+	c.snap.Store(&ftsCacheSnapshot{
+		gen:        nextGen,
+		allGen:     allGen,
+		tableGen:   nextTableGen,
+		entries:    nextEntries,
+		totalBytes: totalBytes,
+	})
 	c.mu.Unlock()
 }
 
@@ -131,6 +419,36 @@ func (c *ftsIndexCache) generation() uint64 {
 	}
 	if snap := c.snap.Load(); snap != nil {
 		return snap.gen
+	}
+	return 0
+}
+
+// tableGeneration returns the effective mutation generation for table.
+func (c *ftsIndexCache) tableGeneration(table string) uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.snap.Load().effectiveGen(table)
+}
+
+// entryCount returns the number of currently cached FTS entries.
+func (c *ftsIndexCache) entryCount() int {
+	if c == nil {
+		return 0
+	}
+	if snap := c.snap.Load(); snap != nil {
+		return len(snap.entries)
+	}
+	return 0
+}
+
+// approxBytes returns the approximate retained byte footprint of cached entries.
+func (c *ftsIndexCache) approxBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	if snap := c.snap.Load(); snap != nil {
+		return snap.totalBytes
 	}
 	return 0
 }
@@ -164,6 +482,7 @@ func (c *ftsIndexCache) matchSQL(sqlText, textColName string) *ftsCacheEntry {
 	if matchPath := ftsExtractMatchPath(sqlText); matchPath != "" {
 		for k, v := range snap.entries {
 			if k.table == table && ftsPathMatchesJSONPointer(matchPath, table, alias, k.path) {
+				v.touch(&c.clock)
 				return v
 			}
 		}
@@ -173,6 +492,7 @@ func (c *ftsIndexCache) matchSQL(sqlText, textColName string) *ftsCacheEntry {
 	if textColName != "" && textColName != "__fts_text" {
 		for k, v := range snap.entries {
 			if k.table == table && ftsPathMatchesJSONPointer(textColName, table, alias, k.path) {
+				v.touch(&c.clock)
 				return v
 			}
 		}
@@ -189,16 +509,25 @@ func (c *ftsIndexCache) matchSQL(sqlText, textColName string) *ftsCacheEntry {
 		}
 	}
 	if count == 1 {
+		matched.touch(&c.clock)
 		return matched
 	}
 	return nil
 }
 
-// invalidateFTSCache invalidates the server's cached FTS indexes after a
-// committed mutation. Safe on nil server or cache.
+// invalidateFTSCache invalidates all of the server's cached FTS indexes after a
+// committed mutation or server shutdown. Safe on nil server or cache.
 func (s *Server) invalidateFTSCache() {
 	if s != nil && s.ftsCache != nil {
 		s.ftsCache.invalidate()
+	}
+}
+
+// invalidateFTSCacheTable invalidates only the server's cached FTS indexes for
+// table, leaving indexes for unrelated tables warm. Safe on nil server or cache.
+func (s *Server) invalidateFTSCacheTable(table string) {
+	if s != nil && s.ftsCache != nil {
+		s.ftsCache.invalidateTable(table)
 	}
 }
 
@@ -231,6 +560,7 @@ func (c *shardConn) buildFTSCacheEntry(
 	ix := tin.NewIndex()
 	textToDoc := make(map[string]tin.DocID)
 	textBytes := 0
+	var indexedBytes int64
 	trackText := true
 
 	var (
@@ -264,6 +594,7 @@ func (c *shardConn) buildFTSCacheEntry(
 					return nil
 				}
 				ix.AddBytes(docID, byteview.Bytes(text))
+				indexedBytes += int64(len(text))
 				if trackText {
 					if _, exists := textToDoc[text]; !exists {
 						if textBytes+len(text) > ftsMaxCachedTextBytes {
@@ -295,9 +626,14 @@ func (c *shardConn) buildFTSCacheEntry(
 	if c.server != nil && c.server.ftsCache != nil {
 		c.server.ftsCache.builds.Add(1)
 	}
+	approxBytes := int64(ftsEntryBaseApproxBytes) + indexedBytes + int64(docID)*24
+	if textToDoc != nil {
+		approxBytes += int64(textBytes) + int64(len(textToDoc))*48
+	}
 	return &ftsCacheEntry{
-		ix:        ix,
-		textToDoc: textToDoc,
+		ix:          ix,
+		textToDoc:   textToDoc,
+		approxBytes: approxBytes,
 	}, nil
 }
 
@@ -306,7 +642,8 @@ func (c *shardConn) buildFTSCacheEntry(
 // returns the compact binary wire encoding in resp.Rows[0][0].Bytes.
 //
 // On warm reads, stats are served directly from the generation-invalidated
-// cached tin.Index in O(query terms) with zero document scans.
+// cached tin.Index in O(query terms) with zero document scans. Concurrent cold
+// queries for the same (table, path, generation) share a single index build.
 func (c *shardConn) executeFTSStats(req *ShardRequest) *ShardResponse {
 	if req.ExecutionMode != ExecutionReadOnly || req.SQL != "" || len(req.Params) != 0 ||
 		!req.FTSStats.present() || !req.FTSStats.canonical() {
@@ -317,19 +654,24 @@ func (c *shardConn) executeFTSStats(req *ShardRequest) *ShardResponse {
 	}
 
 	key := ftsCacheKey{table: req.FTSStats.Table, path: req.FTSStats.Path}
-	entry, gen := c.server.ftsCache.get(key)
+	entry, _ := c.server.ftsCache.get(key)
 	if entry == nil {
 		ptr, err := vibejson.CompilePointer(req.FTSStats.Path)
 		if err != nil {
 			return NewErrorResponse(ErrorMalformedRequest, "shardservice: invalid FTS JSON pointer: "+err.Error())
 		}
 		ctx, cancel := c.server.requestContext(req)
-		built, errResp := c.buildFTSCacheEntry(ctx, req.FTSStats.Table, ptr)
+		var errResp *ShardResponse
+		entry, errResp = c.server.ftsCache.getOrBuild(
+			ctx, key,
+			func(buildCtx context.Context) (*ftsCacheEntry, *ShardResponse) {
+				return c.buildFTSCacheEntry(buildCtx, req.FTSStats.Table, ptr)
+			},
+		)
 		cancel()
 		if errResp != nil {
 			return errResp
 		}
-		entry = c.server.ftsCache.putIfGen(key, gen, built)
 	}
 
 	q, err := entry.ix.ParseTINQL(req.FTSStats.Query)
