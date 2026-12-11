@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -799,12 +800,16 @@ func (p *plan) runSnapshotInto(e *Exec, snapshot store.Snapshot, catalog heapCat
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return err
 	}
-	err := p.runSnapshotRows(&e.Result, snapshot, catalog, &e.Workspace, e.Options.Workers)
+	err := p.runSnapshotRowsWithStats(&e.Result, snapshot, catalog, &e.Workspace, e.Options.Workers, e.Options.TableStats)
 	e.Workspace.collectJoinStats(p, &e.Stats)
 	return err
 }
 
 func (p *plan) runSnapshotRows(dst *Result, snapshot store.Snapshot, catalog heapCatalog, w *Workspace, workers int) error {
+	return p.runSnapshotRowsWithStats(dst, snapshot, catalog, w, workers, planner.TableStatistic{})
+}
+
+func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, catalog heapCatalog, w *Workspace, workers int, tableStats planner.TableStatistic) error {
 	if err := w.checkCanceled(); err != nil {
 		return err
 	}
@@ -848,7 +853,7 @@ func (p *plan) runSnapshotRows(dst *Result, snapshot store.Snapshot, catalog hea
 		// rows. A fan-out plan's row count is its pairs, which those lanes have
 		// no way to reach, so they decline rather than answer confidently about
 		// the wrong cardinality.
-		if handled, err := p.runDirectSnapshotIndexedCount(dst, snapshot, w); err != nil {
+		if handled, err := p.runDirectSnapshotIndexedCountWithStats(dst, snapshot, w, tableStats); err != nil {
 			return err
 		} else if handled {
 			return nil
@@ -875,7 +880,7 @@ func (p *plan) runSnapshotRows(dst *Result, snapshot store.Snapshot, catalog hea
 	var maskExact bool
 	if !topK {
 		var err error
-		masks, maskExact, err = p.storeCandidateMasksMode(snapshot, w, false)
+		masks, maskExact, err = p.storeCandidateMasksModeWithStats(snapshot, w, false, tableStats)
 		if err != nil {
 			return err
 		}

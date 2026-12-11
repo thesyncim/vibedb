@@ -61,7 +61,7 @@ func (s *Statement) OptimizeJoins(
 					}
 				}
 			}
-			j.optimizeInnerJoinPrefix(s.tree, resolve)
+			j.optimizeInnerJoinPrefix(s.tree, s.correlation, resolve)
 			return nil
 		}
 	}
@@ -165,43 +165,61 @@ func (s *Statement) refreshLegacyJoinSpecs() {
 	}
 }
 
-// optimizeInnerJoinPrefix reorders the maximal leading contiguous prefix of
-// pure inner equijoins in j using planner.PlanInnerJoinOrder.
+// optimizeInnerJoinPrefix optimizes the maximal leading contiguous prefix of
+// pure inner equijoins and comma-style / CROSS joins (with conjunctive WHERE
+// equijoin predicates) in j using planner.PlanInnerJoinOrder.
+//
+// It handles 2-way composite-key equijoins, 2+ way comma-style joins
+// (`FROM huge, tiny WHERE huge.id = tiny.id`), N-way inner-join reordering
+// before any outer-join barrier, and accurate EXPLAIN build-side selection
+// (`execPlan.buildRight`) even when the authored operand order is already
+// optimal (`!plan.Reordered`).
 func (j *statementRelationJoin) optimizeInnerJoinPrefix(
 	tree *sqlast.SelectStmt,
+	corr *statementCorrelationPlan,
 	resolve func(table string) (planner.JoinTableStats, bool),
 ) {
-	if j == nil || tree == nil || len(j.operands) < 3 {
+	if j == nil || tree == nil || len(j.operands) < 2 {
 		return
 	}
 	// Find maximal leading contiguous prefix [0..prefixLen-1] of pure inner
-	// equijoins (no USING, no residual ON predicates, no LATERAL).
+	// equijoins and comma/CROSS joins (no outer joins, no USING, no residual
+	// ON predicates, no LATERAL).
 	prefixLen := 1
+	hasCross := false
+prefixLoop:
 	for i := 1; i < len(j.operands); i++ {
 		ref := j.operands[i].ref
-		if ref == nil || ref.Join != sqlast.JoinInner ||
-			ref.Lateral != nil || j.operands[i].lateral != nil ||
-			ref.On == nil || ref.On.Using || ref.On.Residual || len(ref.On.Keys) == 0 {
+		if ref == nil || ref.Lateral != nil || j.operands[i].lateral != nil {
 			break
 		}
-		// Ensure all join keys stay within [0..i].
-		valid := true
-		for k := range ref.On.Keys {
-			key := &ref.On.Keys[k]
-			if key.Left == nil || key.Right == nil ||
-				key.Left.Source < 0 || key.Left.Source > i ||
-				key.Right.Source < 0 || key.Right.Source > i ||
-				key.Left.Source == key.Right.Source {
-				valid = false
-				break
+		switch ref.Join {
+		case sqlast.JoinInner:
+			if ref.On == nil || ref.On.Using || ref.On.Residual || len(ref.On.Keys) == 0 {
+				break prefixLoop
 			}
+			// Ensure all join keys stay within [0..i].
+			for k := range ref.On.Keys {
+				key := &ref.On.Keys[k]
+				if key.Left == nil || key.Right == nil ||
+					key.Left.Source < 0 || key.Left.Source > i ||
+					key.Right.Source < 0 || key.Right.Source > i ||
+					key.Left.Source == key.Right.Source {
+					break prefixLoop
+				}
+			}
+			prefixLen = i + 1
+		case sqlast.JoinCross:
+			// Comma-style joins (FROM a, b WHERE a.id = b.id) and explicit CROSS
+			// JOINs have no outer-join barrier and can participate in inner-join
+			// optimization when top-level conjunctive WHERE equalities connect them.
+			hasCross = true
+			prefixLen = i + 1
+		default:
+			break prefixLoop
 		}
-		if !valid {
-			break
-		}
-		prefixLen = i + 1
 	}
-	if prefixLen < 3 {
+	if prefixLen < 2 {
 		return
 	}
 
@@ -220,9 +238,6 @@ func (j *statementRelationJoin) optimizeInnerJoinPrefix(
 			}
 		}
 	}
-	if !anyStats {
-		return
-	}
 
 	type origKeyInfo struct {
 		leftSrc  int
@@ -238,6 +253,9 @@ func (j *statementRelationJoin) optimizeInnerJoinPrefix(
 	var edges []planner.JoinEdgeInput
 	for stageIdx := 0; stageIdx < prefixLen-1; stageIdx++ {
 		origStage := &j.stages[stageIdx]
+		if origStage.ref.Join == sqlast.JoinCross {
+			continue
+		}
 		cond := origStage.ref.On
 		for k := range origStage.keys {
 			key := origStage.keys[k]
@@ -272,7 +290,92 @@ func (j *statementRelationJoin) optimizeInnerJoinPrefix(
 			})
 		}
 	}
+
+	// Extract top-level non-negated conjunctive WHERE equijoin predicates whose
+	// operands both lie within the leading inner-join prefix [0..prefixLen-1].
+	addedWhereKeys := false
+	if tree.Where != nil {
+		var whereConjuncts []*sqlast.Expr
+		collectWhereConjuncts(tree.Where, &whereConjuncts)
+		for _, c := range whereConjuncts {
+			if c == nil || c.Kind != sqlast.ExprCompare || c.Op != sqlast.OpEq || c.Negated ||
+				c.Path == nil || c.RightPath == nil ||
+				c.Subquery != nil || c.ScalarLeft != nil || c.ScalarRight != nil ||
+				c.Agg != sqlast.AggNone {
+				continue
+			}
+			if c.Path.MergedUsing != 0 || c.RightPath.MergedUsing != 0 {
+				continue
+			}
+			if corr != nil {
+				if _, isCorr := corr.reference(c); isCorr {
+					continue
+				}
+			}
+			if tree.Correlation != nil &&
+				(correlationReference(tree.Correlation, c.Path) ||
+					correlationReference(tree.Correlation, c.RightPath)) {
+				continue
+			}
+			lSrc := c.Path.Source
+			rSrc := c.RightPath.Source
+			if lSrc < 0 || lSrc >= prefixLen || rSrc < 0 || rSrc >= prefixLen || lSrc == rSrc {
+				continue
+			}
+			lPrepared, err := j.preparePath(c.Path)
+			if err != nil {
+				continue
+			}
+			rPrepared, err := j.preparePath(c.RightPath)
+			if err != nil {
+				continue
+			}
+			lLocal := lPrepared
+			lLocal.column -= j.sources[lSrc].offset
+			rLocal := rPrepared
+			rLocal.column -= j.sources[rSrc].offset
+			if lLocal.column < 0 || rLocal.column < 0 {
+				continue
+			}
+			duplicate := false
+			for _, existing := range allKeys {
+				if (existing.leftSrc == lSrc && existing.rightSrc == rSrc &&
+					relationJoinPathsEqual(existing.left, lLocal) &&
+					relationJoinPathsEqual(existing.right, rLocal)) ||
+					(existing.leftSrc == rSrc && existing.rightSrc == lSrc &&
+						relationJoinPathsEqual(existing.left, rLocal) &&
+						relationJoinPathsEqual(existing.right, lLocal)) {
+					duplicate = true
+					break
+				}
+			}
+			if duplicate {
+				continue
+			}
+			allKeys = append(allKeys, origKeyInfo{
+				leftSrc:  lSrc,
+				rightSrc: rSrc,
+				left:     lLocal,
+				right:    rLocal,
+				leftAST:  c.Path,
+				rightAST: c.RightPath,
+				pos:      c.Value.Pos,
+				reversed: false,
+			})
+			edges = append(edges, planner.JoinEdgeInput{
+				Left:     lSrc,
+				Right:    rSrc,
+				LeftCol:  pathTopLevelColumn(c.Path),
+				RightCol: pathTopLevelColumn(c.RightPath),
+			})
+			addedWhereKeys = true
+		}
+	}
+
 	if len(edges) == 0 {
+		return
+	}
+	if !anyStats && !(hasCross && addedWhereKeys) {
 		return
 	}
 
@@ -280,11 +383,23 @@ func (j *statementRelationJoin) optimizeInnerJoinPrefix(
 		Relations: rels,
 		Edges:     edges,
 	})
-	if !plan.Reordered || len(plan.Order) != prefixLen {
+	if len(plan.Order) != prefixLen {
 		return
 	}
 
-	// Build reordered execution stages for [0..prefixLen-2].
+	// When the authored order is already optimal and no WHERE equijoin predicates
+	// were promoted onto the join stages, keep the existing stages untouched and
+	// still record buildRight so EXPLAIN accurately reports build-side selection.
+	if !plan.Reordered && !addedWhereKeys {
+		j.execPlan = &relationJoinExecPlan{
+			prefixLen:    prefixLen,
+			firstOperand: 0,
+			buildRight:   append([]bool(nil), plan.BuildRight...),
+		}
+		return
+	}
+
+	// Build optimized execution stages for [0..prefixLen-2].
 	execPlan := &relationJoinExecPlan{
 		prefixLen:    prefixLen,
 		firstOperand: plan.Order[0],
@@ -312,9 +427,9 @@ func (j *statementRelationJoin) optimizeInnerJoinPrefix(
 		rightCols := j.operands[rightSrc].columns
 		execPlan.rightOperand[step] = rightSrc
 
-		// Synthesize a TableRef with JoinInner and non-residual On so runStage /
-		// walkStage execute it as a pure inner equijoin regardless of whether
-		// rightSrc was originally From[0].
+		// Synthesize a TableRef with JoinInner and non-residual On when equijoin
+		// keys connect rightSrc to the joined prefix, or JoinCross when no key
+		// connects it (genuine cross product).
 		refCopy := *j.operands[rightSrc].ref
 		refCopy.Join = sqlast.JoinInner
 		refCopy.On = &sqlast.JoinCond{}
@@ -346,9 +461,12 @@ func (j *statementRelationJoin) optimizeInnerJoinPrefix(
 			}
 		}
 
-		algo := "bounded-nested-loop"
+		algo := "nested-loop-cross"
 		if len(stageKeys) != 0 {
 			algo = "composite-hash"
+		} else {
+			refCopy.Join = sqlast.JoinCross
+			refCopy.On = nil
 		}
 		outCols := leftCols + rightCols
 		stage := relationJoinStage{
@@ -363,8 +481,8 @@ func (j *statementRelationJoin) optimizeInnerJoinPrefix(
 			algorithm:     algo,
 		}
 
-		if step == prefixLen-2 {
-			// Final stage of the reordered prefix: scatter columns directly into
+		if plan.Reordered && step == prefixLen-2 {
+			// Final stage of a reordered prefix: scatter columns directly into
 			// their exact authored j.sources[src].offset positions so downstream
 			// SELECT/WHERE/GROUP BY/ORDER BY and any subsequent outer joins see
 			// the exact expected tuple layout with zero extra copy.
@@ -392,6 +510,23 @@ func (j *statementRelationJoin) optimizeInnerJoinPrefix(
 	j.execPlan = execPlan
 }
 
+func collectWhereConjuncts(e *sqlast.Expr, dst *[]*sqlast.Expr) {
+	if e == nil {
+		return
+	}
+	if e.Kind == sqlast.ExprAnd && !e.Negated {
+		for _, kid := range e.Kids {
+			collectWhereConjuncts(kid, dst)
+		}
+		return
+	}
+	*dst = append(*dst, e)
+}
+
+func relationJoinPathsEqual(a, b relationJoinPath) bool {
+	return a.source == b.source && a.column == b.column && a.root == b.root && a.spec == b.spec
+}
+
 // extractLocalWhereFilters pulls single-table top-level AND conjuncts from
 // where into per-source planner.JoinFilterHint slices.
 func extractLocalWhereFilters(where *sqlast.Expr, numSources int) [][]planner.JoinFilterHint {
@@ -399,10 +534,8 @@ func extractLocalWhereFilters(where *sqlast.Expr, numSources int) [][]planner.Jo
 		return make([][]planner.JoinFilterHint, numSources)
 	}
 	out := make([][]planner.JoinFilterHint, numSources)
-	conjuncts := []*sqlast.Expr{where}
-	if where.Kind == sqlast.ExprAnd {
-		conjuncts = where.Kids
-	}
+	var conjuncts []*sqlast.Expr
+	collectWhereConjuncts(where, &conjuncts)
 	for _, c := range conjuncts {
 		if c == nil {
 			continue

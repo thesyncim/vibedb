@@ -1,9 +1,15 @@
 package query
 
 import (
+	"math"
+	"math/bits"
+	"strconv"
+
 	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Declared index binding is deliberately late. A Query is immutable and may
@@ -80,6 +86,7 @@ type sourceCaps struct {
 	hasLive      bool
 	ranges       store.RangeIndexSource
 	prefixRanges prefixRangeIndexSource
+	stats        planner.TableStatistic
 }
 
 func snapshotCandidateMasks[S store.IndexSource](p *plan, snapshot S, caps sourceCaps, w *Workspace, requireExact bool) ([]store.Mask, bool, error) {
@@ -313,6 +320,454 @@ func candidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps s
 	}
 }
 
+const (
+	candTierUniqueExact uint8 = iota
+	candTierCompoundExact
+	candTierSingleExact
+	candTierCompoundPrefixRange
+	candTierSmallIn
+	candTierClosedRange
+	candTierCompoundOpenRange
+	candTierOpenRange
+	candTierBroad
+	candTierComplement
+)
+
+const (
+	candSmallInMax               = 8
+	andIntersectShortCircuitRows = 16
+	selectivityTieEpsilon        = 1e-12
+)
+
+type candidateScore struct {
+	selectivity float64
+	tier        uint8
+	distinct    float64
+	mcvFreq     float64
+	inCount     int
+	prefixLen   int
+	colCount    uint8
+	indexName   string
+}
+
+func betterCandidateScore(a, b candidateScore) bool {
+	if math.Abs(a.selectivity-b.selectivity) > selectivityTieEpsilon {
+		return a.selectivity < b.selectivity
+	}
+	if a.tier != b.tier {
+		return a.tier < b.tier
+	}
+	if math.Abs(a.distinct-b.distinct) > selectivityTieEpsilon {
+		return a.distinct > b.distinct
+	}
+	if math.Abs(a.mcvFreq-b.mcvFreq) > selectivityTieEpsilon {
+		return a.mcvFreq < b.mcvFreq
+	}
+	if a.inCount != b.inCount {
+		return a.inCount < b.inCount
+	}
+	if a.prefixLen != b.prefixLen {
+		return a.prefixLen > b.prefixLen
+	}
+	if a.colCount != b.colCount {
+		return a.colCount < b.colCount
+	}
+	return a.indexName < b.indexName
+}
+
+func lookupColumnStat(stats planner.TableStatistic, indexPath string) (planner.ColumnStatistic, bool) {
+	if indexPath == "" {
+		return planner.ColumnStatistic{}, false
+	}
+	if col, ok := stats.Column(indexPath); ok {
+		return col, true
+	}
+	if len(indexPath) > 1 && indexPath[0] == '/' {
+		if col, ok := stats.Column(indexPath[1:]); ok {
+			return col, true
+		}
+	}
+	return planner.ColumnStatistic{}, false
+}
+
+func columnMaxMCVFreq(col planner.ColumnStatistic) float64 {
+	n := col.MostCommonCount()
+	if n == 0 {
+		return 0
+	}
+	maxFreq := 0.0
+	for i := 0; i < n; i++ {
+		if _, freq, ok := col.MostCommonAt(i); ok && freq > maxFreq {
+			maxFreq = freq
+		}
+	}
+	return maxFreq
+}
+
+func appendCanonicalStatInt64(dst []byte, v int64) []byte {
+	if v == 0 {
+		return append(dst, '0')
+	}
+	var mag uint64
+	if v < 0 {
+		dst = append(dst, '-')
+		mag = uint64(-(v + 1)) + 1
+	} else {
+		mag = uint64(v)
+	}
+	var digits [20]byte
+	buf := strconv.AppendUint(digits[:0], mag, 10)
+	exp := len(buf) - 1
+	last := len(buf) - 1
+	for last > 0 && buf[last] == '0' {
+		last--
+	}
+	dst = append(dst, buf[0])
+	if last > 0 {
+		dst = append(dst, '.')
+		dst = append(dst, buf[1:last+1]...)
+	}
+	if exp != 0 {
+		dst = append(dst, 'e')
+		dst = strconv.AppendInt(dst, int64(exp), 10)
+	}
+	return dst
+}
+
+func appendCanonicalStatScalar(dst []byte, v scalar) ([]byte, bool) {
+	switch v.kind {
+	case kindBool:
+		if v.bval {
+			return append(dst, "true"...), true
+		}
+		return append(dst, "false"...), true
+	case kindNumber:
+		if v.isInt {
+			return appendCanonicalStatInt64(dst, v.ival), true
+		}
+		if len(v.num) == 0 {
+			return dst, false
+		}
+		out, err := planner.AppendCanonicalStatisticNumber(dst, v.num)
+		if err != nil {
+			return dst, false
+		}
+		return out, true
+	case kindString:
+		out, err := planner.AppendCanonicalStatisticStringBytes(dst, byteview.Bytes(v.sval))
+		if err != nil {
+			return dst, false
+		}
+		return out, true
+	default:
+		return dst, false
+	}
+}
+
+func columnEqualitySelectivity(col planner.ColumnStatistic, val scalar, present bool) (sel, mcvFreq float64) {
+	distinct := col.Distinct().Value
+	mcvFreq = columnMaxMCVFreq(col)
+	if col.MostCommonCount() == 0 || !present {
+		nonNull := max(0.0, 1.0-col.NullFraction())
+		if nonNull == 0 {
+			return 0, mcvFreq
+		}
+		return min(1.0, nonNull/max(1.0, distinct)), mcvFreq
+	}
+	var buf [128]byte
+	canonical, ok := appendCanonicalStatScalar(buf[:0], val)
+	if !ok {
+		nonNull := max(0.0, 1.0-col.NullFraction())
+		if nonNull == 0 {
+			return 0, mcvFreq
+		}
+		return min(1.0, nonNull/max(1.0, distinct)), mcvFreq
+	}
+	est := col.EqualitySelectivityEstimateBytes(canonical)
+	if est.Lower == est.Upper && est.Value > 0 {
+		mcvFreq = est.Value
+	}
+	return min(1.0, max(0.0, est.Value)), mcvFreq
+}
+
+func columnRangeSelectivity(
+	col planner.ColumnStatistic,
+	span store.IndexRange,
+	lowerScalar, upperScalar scalar,
+) float64 {
+	closed := span.HasLower && span.HasUpper
+	defaultSel := 0.33
+	if closed {
+		defaultSel = 0.25
+	}
+	nonNull := max(0.0, 1.0-col.NullFraction())
+	if nonNull == 0 {
+		return 0
+	}
+	if col.HistogramCount() == 0 {
+		if closed {
+			cmp := compareScalar(lowerScalar, upperScalar)
+			if cmp > 0 || (cmp == 0 && (!span.LowerInclusive || !span.UpperInclusive)) {
+				return 1e-9
+			}
+		}
+		return defaultSel * nonNull
+	}
+
+	var loSel, hiSel float64
+	hasLo, hasHi := false, false
+	if span.HasLower {
+		var buf [128]byte
+		if canonical, ok := appendCanonicalStatScalar(buf[:0], lowerScalar); ok {
+			loSel = col.LessThanSelectivityEstimate(byteview.String(canonical), !span.LowerInclusive).Value
+			hasLo = true
+		}
+	}
+	if span.HasUpper {
+		var buf [128]byte
+		if canonical, ok := appendCanonicalStatScalar(buf[:0], upperScalar); ok {
+			hiSel = col.LessThanSelectivityEstimate(byteview.String(canonical), span.UpperInclusive).Value
+			hasHi = true
+		}
+	}
+
+	switch {
+	case closed && hasLo && hasHi:
+		cmp := compareScalar(lowerScalar, upperScalar)
+		if cmp > 0 || (cmp == 0 && (!span.LowerInclusive || !span.UpperInclusive)) {
+			return 1e-9
+		}
+		sel := hiSel - loSel
+		if sel <= 0 {
+			distinct := max(1.0, col.Distinct().Value)
+			floor := min(0.25, max(1.0/distinct, 0.5/float64(col.HistogramCount())))
+			return min(1.0, max(1e-9, floor))
+		}
+		return min(1.0, max(1e-9, sel))
+	case span.HasUpper && hasHi:
+		return min(1.0, max(1e-9, hiSel))
+	case span.HasLower && hasLo:
+		return min(1.0, max(1e-9, nonNull-loSel))
+	default:
+		return defaultSel * nonNull
+	}
+}
+
+func scoreSingleEquality(index store.IndexInfo, val scalar, present bool, stats planner.TableStatistic) candidateScore {
+	score := candidateScore{
+		selectivity: 0.05,
+		tier:        candTierSingleExact,
+		prefixLen:   1,
+		colCount:    1,
+		indexName:   index.Name,
+	}
+	tableRows := stats.Rows().Value
+	col, hasCol := lookupColumnStat(stats, index.Columns[0])
+	if hasCol {
+		score.distinct = col.Distinct().Value
+		score.mcvFreq = columnMaxMCVFreq(col)
+	}
+	if index.Unique {
+		score.tier = candTierUniqueExact
+		score.selectivity = 1e-9
+		if tableRows > 0 {
+			score.selectivity = min(1e-6, 1.0/tableRows)
+		}
+		return score
+	}
+	if hasCol {
+		score.selectivity, score.mcvFreq = columnEqualitySelectivity(col, val, present)
+	}
+	return score
+}
+
+func scoreMembership(index store.IndexInfo, lits []scalar, needleCount int, stats planner.TableStatistic) candidateScore {
+	tier := candTierSmallIn
+	defaultSel := 0.08 + 0.015*float64(needleCount)
+	if needleCount > candSmallInMax {
+		tier = candTierBroad
+		defaultSel = min(0.85, 0.40+0.01*float64(needleCount))
+	}
+	score := candidateScore{
+		selectivity: defaultSel,
+		tier:        tier,
+		inCount:     needleCount,
+		prefixLen:   1,
+		colCount:    1,
+		indexName:   index.Name,
+	}
+	tableRows := stats.Rows().Value
+	col, hasCol := lookupColumnStat(stats, index.Columns[0])
+	if hasCol {
+		score.distinct = col.Distinct().Value
+		score.mcvFreq = columnMaxMCVFreq(col)
+	}
+	if index.Unique {
+		if tableRows > 0 {
+			score.selectivity = min(1.0, float64(needleCount)/tableRows)
+		} else if needleCount <= candSmallInMax {
+			score.selectivity = min(0.04, 1e-6*float64(needleCount))
+		}
+		return score
+	}
+	if !hasCol {
+		return score
+	}
+	if col.MostCommonCount() == 0 {
+		nonNull := max(0.0, 1.0-col.NullFraction())
+		perVal := nonNull / max(1.0, col.Distinct().Value)
+		score.selectivity = min(1.0, perVal*float64(needleCount))
+		return score
+	}
+	limit := min(len(lits), 32)
+	sum := 0.0
+	for i := 0; i < limit; i++ {
+		s, _ := columnEqualitySelectivity(col, lits[i], lits[i].kind != kindNull)
+		sum += s
+	}
+	if limit > 0 && len(lits) > limit {
+		sum *= float64(len(lits)) / float64(limit)
+	}
+	score.selectivity = min(1.0, max(0.0, sum))
+	return score
+}
+
+func scoreRange(
+	index store.IndexInfo,
+	span store.IndexRange,
+	lowerScalar, upperScalar scalar,
+	stats planner.TableStatistic,
+) candidateScore {
+	closed := span.HasLower && span.HasUpper
+	tier := candTierOpenRange
+	defaultSel := 0.33
+	if closed {
+		tier = candTierClosedRange
+		defaultSel = 0.25
+	}
+	score := candidateScore{
+		selectivity: defaultSel,
+		tier:        tier,
+		colCount:    1,
+		indexName:   index.Name,
+	}
+	if col, ok := lookupColumnStat(stats, index.Columns[0]); ok {
+		score.distinct = col.Distinct().Value
+		score.mcvFreq = columnMaxMCVFreq(col)
+		score.selectivity = columnRangeSelectivity(col, span, lowerScalar, upperScalar)
+	} else if closed {
+		cmp := compareScalar(lowerScalar, upperScalar)
+		if cmp > 0 || (cmp == 0 && (!span.LowerInclusive || !span.UpperInclusive)) {
+			score.selectivity = 1e-9
+		}
+	}
+	return score
+}
+
+func scoreCompoundPlan(
+	plan compoundPlan,
+	p *compiledPredicate,
+	paths []compiledPath,
+	w *Workspace,
+	stats planner.TableStatistic,
+) candidateScore {
+	score := candidateScore{
+		prefixLen: plan.prefixLen,
+		colCount:  plan.index.ColumnCount,
+		indexName: plan.index.Name,
+	}
+	tableRows := stats.Rows().Value
+	switch {
+	case plan.fullExact && plan.index.Unique:
+		score.tier = candTierUniqueExact
+		score.selectivity = 1e-9
+		if tableRows > 0 {
+			score.selectivity = min(1e-6, 1.0/tableRows)
+		}
+	case plan.fullExact:
+		score.tier = candTierCompoundExact
+		score.selectivity = 0.01 / float64(max(plan.prefixLen, 2))
+	case plan.hasRange && plan.span.HasLower && plan.span.HasUpper:
+		score.tier = candTierCompoundPrefixRange
+		score.selectivity = 0.07 / float64(max(plan.prefixLen, 1))
+	case plan.hasRange:
+		score.tier = candTierCompoundOpenRange
+		score.selectivity = 0.28 / float64(max(plan.prefixLen, 1))
+	default:
+		score.tier = candTierBroad
+		score.selectivity = 0.40
+	}
+
+	anyStat := false
+	prodSel := 1.0
+	distinctProd := 1.0
+	maxMCV := 0.0
+	for i := 0; i < plan.prefixLen; i++ {
+		col, ok := lookupColumnStat(stats, plan.index.Columns[i])
+		if !ok {
+			prodSel *= 0.05
+			continue
+		}
+		anyStat = true
+		distinctProd *= max(1.0, col.Distinct().Value)
+		val, present, bindable := plan.eqLeaves[i].comparisonScalar(w)
+		s, mcv := columnEqualitySelectivity(col, val, bindable && present)
+		prodSel *= s
+		if mcv > maxMCV {
+			maxMCV = mcv
+		}
+	}
+	if plan.hasRange && plan.prefixLen < int(plan.index.ColumnCount) {
+		rangePath := plan.index.Columns[plan.prefixLen]
+		if col, ok := lookupColumnStat(stats, rangePath); ok {
+			anyStat = true
+			distinctProd *= max(1.0, col.Distinct().Value)
+			if mcv := columnMaxMCVFreq(col); mcv > maxMCV {
+				maxMCV = mcv
+			}
+			_, loScalar, hiScalar, okBounds := p.findRangeBoundsWithScalars(rangePath, paths, w)
+			if okBounds {
+				prodSel *= columnRangeSelectivity(col, plan.span, loScalar, hiScalar)
+			} else if plan.span.HasLower && plan.span.HasUpper {
+				prodSel *= 0.25
+			} else {
+				prodSel *= 0.33
+			}
+		} else if plan.span.HasLower && plan.span.HasUpper {
+			prodSel *= 0.25
+		} else {
+			prodSel *= 0.33
+		}
+	}
+	if anyStat {
+		score.distinct = distinctProd
+		score.mcvFreq = maxMCV
+		if !(plan.fullExact && plan.index.Unique) {
+			floor := 1e-7
+			if tableRows > 0 {
+				floor = min(floor, 1.0/tableRows)
+			}
+			if prodSel == 0 {
+				score.selectivity = 0
+			} else {
+				score.selectivity = min(1.0, max(floor, prodSel))
+			}
+		}
+	}
+	return score
+}
+
+func maskRowCountUpTo(masks []store.Mask, limit int) int {
+	count := 0
+	for _, mask := range masks {
+		count += bits.OnesCount64(mask.Bits)
+		if count > limit {
+			return count
+		}
+	}
+	return count
+}
+
 type compoundPlan struct {
 	index     store.IndexInfo
 	prefixLen int
@@ -335,9 +790,20 @@ func compoundPlanTier(plan compoundPlan) int {
 	}
 }
 
-func betterCompoundPlan(cand, best compoundPlan) bool {
+func betterCompoundPlan(
+	cand, best compoundPlan,
+	p *compiledPredicate,
+	paths []compiledPath,
+	w *Workspace,
+	stats planner.TableStatistic,
+) bool {
 	if best.index.ColumnCount == 0 {
 		return true
+	}
+	candUnique := cand.fullExact && cand.index.Unique
+	bestUnique := best.fullExact && best.index.Unique
+	if candUnique != bestUnique {
+		return candUnique
 	}
 	if cand.prefixLen != best.prefixLen {
 		return cand.prefixLen > best.prefixLen
@@ -346,109 +812,147 @@ func betterCompoundPlan(cand, best compoundPlan) bool {
 	if candTier != bestTier {
 		return candTier > bestTier
 	}
-	return cand.index.ColumnCount < best.index.ColumnCount
+	if cand.index.ColumnCount != best.index.ColumnCount {
+		return cand.index.ColumnCount < best.index.ColumnCount
+	}
+	candScore := scoreCompoundPlan(cand, p, paths, w, stats)
+	bestScore := scoreCompoundPlan(best, p, paths, w, stats)
+	return betterCandidateScore(candScore, bestScore)
 }
 
-func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps sourceCaps, paths []compiledPath, indexes []store.IndexInfo, w *Workspace, requireExact bool) ([]store.Mask, bool, bool, error) {
-	if p.hasEmptyConjunct(w) {
-		return nil, true, true, nil
-	}
+type andTaskKind uint8
 
-	var acc []store.Mask
-	have := false
-	allExact := true
+const (
+	andTaskCompound andTaskKind = iota
+	andTaskRange
+	andTaskLeaf
+)
 
-	var compound compoundPlan
-	haveCompound := false
-	allowPrefixRange := !requireExact && caps.prefixRanges != nil
-	if plan, ok := p.bestCompoundPlanInto(paths, indexes, w, allowPrefixRange, &w.needleScratch); ok {
-		compoundMasks := w.nextStoreMasks()
-		var bounded bool
-		var err error
-		switch {
-		case plan.fullExact:
-			if requireExact {
-				compoundMasks, err = snapshot.AppendIndexMasks(compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...)
-			} else {
-				compoundMasks, err = snapshot.AppendIndexCandidateMasks(compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...)
-			}
-			bounded = true
-		case plan.hasRange:
-			var prefix []vibejson.Index
-			if plan.prefixLen > 0 {
-				prefix = w.needleScratch[:plan.prefixLen]
-			}
-			compoundMasks, bounded, err = caps.prefixRanges.AppendIndexPrefixRangeCandidateMasks(
-				compoundMasks, plan.index.Name, prefix, plan.span,
-			)
-		default:
-			compoundMasks, bounded, err = caps.prefixRanges.AppendIndexPrefixCandidateMasks(
-				compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...,
-			)
-		}
-		if err != nil {
-			return nil, false, false, err
-		}
-		if bounded {
-			w.storeIndexProbes++
-			w.keepStoreMasks(compoundMasks)
-			acc, have = compoundMasks, true
-			haveCompound = true
-			compound = plan
-			allExact = plan.fullExact && requireExact
-		} else {
-			allExact = false
-		}
-	}
-
-	var rangePath string
-	haveRange := false
-	if !requireExact && caps.ranges != nil {
-		if index, span, ok := p.bestRangeIndex(
-			paths, indexes, w, compound, haveCompound,
-		); ok {
-			candidate := w.nextStoreMasks()
-			var bounded bool
-			var err error
-			candidate, bounded, err = caps.ranges.AppendIndexRangeCandidateMasks(
-				candidate, index.Name, span,
-			)
-			if err != nil {
-				return nil, false, false, err
-			}
-			if bounded {
-				w.storeIndexProbes++
-				w.keepStoreMasks(candidate)
-				if have {
-					acc = intersectStoreMasks(w.nextStoreMasks(), acc, candidate)
-					w.keepStoreMasks(acc)
-				} else {
-					acc, have = candidate, true
-				}
-				allExact = false
-				rangePath, haveRange = index.Columns[0], true
-			}
-		}
-	}
-
-	var err error
-	acc, have, allExact, err = evalAndLeaves(
-		p, snapshot, caps, paths, indexes, w, requireExact,
-		compound, haveCompound, rangePath, haveRange,
-		acc, have, allExact,
-	)
-	if err != nil {
-		return nil, false, false, err
-	}
-	if !have {
-		return nil, false, false, nil
-	}
-	return acc, true, allExact, nil
+type andCandidateTask struct {
+	kind     andTaskKind
+	score    candidateScore
+	pred     *compiledPredicate
+	indexIdx int
+	span     store.IndexRange
 }
 
-func evalAndLeaves[S store.IndexSource](
+func scoreAndLeaf(
+	kid *compiledPredicate,
+	caps sourceCaps,
+	paths []compiledPath,
+	indexes []store.IndexInfo,
+	w *Workspace,
+) (candidateScore, bool) {
+	switch kid.kind {
+	case predCmp, predCmpBound:
+		if kid.op != Eq {
+			return candidateScore{}, false
+		}
+		_, present, bindable := kid.comparisonNeedle(w)
+		if !bindable || !present {
+			return candidateScore{}, false
+		}
+		index, ok := singleColumnIndex(kid.indexPath(paths), indexes)
+		if !ok {
+			return candidateScore{}, false
+		}
+		val, valPresent, valBindable := kid.comparisonScalar(w)
+		return scoreSingleEquality(index, val, valBindable && valPresent, caps.stats), true
+	case predIn, predInBound, predSQLInBound:
+		lits, needles, bindable := kid.membership(w)
+		if !bindable || len(needles) == 0 {
+			return candidateScore{}, false
+		}
+		index, ok := singleColumnIndex(kid.indexPath(paths), indexes)
+		if !ok {
+			return candidateScore{}, false
+		}
+		return scoreMembership(index, lits, len(needles), caps.stats), true
+	case predContains:
+		if kid.containPlan == nil {
+			return candidateScore{}, false
+		}
+		return scoreContainsPlan(kid.containPlan, caps, paths, indexes, w)
+	case predMatch:
+		if kid.slot < 0 || kid.slot >= len(w.matchQueries) {
+			return candidateScore{}, false
+		}
+		return candidateScore{
+			selectivity: 0.45,
+			tier:        candTierBroad,
+			colCount:    1,
+			indexName:   kid.indexPath(paths),
+		}, true
+	case predOr:
+		if len(kid.kids) == 0 {
+			return candidateScore{}, false
+		}
+		for _, branch := range kid.kids {
+			if !branch.canBoundWithRanges(paths, indexes, w, caps.ranges != nil) {
+				return candidateScore{}, false
+			}
+		}
+		return candidateScore{
+			selectivity: 0.55,
+			tier:        candTierBroad,
+			inCount:     len(kid.kids),
+		}, true
+	case predNot:
+		if !caps.hasLive || len(kid.kids) != 1 {
+			return candidateScore{}, false
+		}
+		return candidateScore{
+			selectivity: 0.90,
+			tier:        candTierComplement,
+		}, true
+	case predAntiBound, predSQLAntiBound:
+		if !caps.hasLive {
+			return candidateScore{}, false
+		}
+		return candidateScore{
+			selectivity: 0.90,
+			tier:        candTierComplement,
+		}, true
+	default:
+		return candidateScore{}, false
+	}
+}
+
+func scoreContainsPlan(
 	p *compiledPredicate,
-	snapshot S,
+	caps sourceCaps,
+	paths []compiledPath,
+	indexes []store.IndexInfo,
+	w *Workspace,
+) (candidateScore, bool) {
+	if p == nil {
+		return candidateScore{}, false
+	}
+	if p.kind != predAnd {
+		return scoreAndLeaf(p, caps, paths, indexes, w)
+	}
+	var best candidateScore
+	have := false
+	var scratch [store.MaxIndexColumns]vibejson.Index
+	if plan, ok := p.bestCompoundPlanIntoWithStats(paths, indexes, w, false, &scratch, caps.stats); ok {
+		best = scoreCompoundPlan(plan, p, paths, w, caps.stats)
+		have = true
+	}
+	for _, kid := range p.kids {
+		sc, ok := scoreContainsPlan(kid, caps, paths, indexes, w)
+		if !ok {
+			continue
+		}
+		if !have || betterCandidateScore(sc, best) {
+			best, have = sc, true
+		}
+	}
+	return best, have
+}
+
+func collectAndTasks(
+	root *compiledPredicate,
+	cur *compiledPredicate,
 	caps sourceCaps,
 	paths []compiledPath,
 	indexes []store.IndexInfo,
@@ -456,38 +960,139 @@ func evalAndLeaves[S store.IndexSource](
 	requireExact bool,
 	compound compoundPlan,
 	haveCompound bool,
-	rangePath string,
-	haveRange bool,
-	acc []store.Mask,
-	have bool,
-	allExact bool,
-) ([]store.Mask, bool, bool, error) {
-	for _, kid := range p.kids {
+	tasks []andCandidateTask,
+	hasUnbounded *bool,
+) []andCandidateTask {
+	for _, kid := range cur.kids {
 		if kid == nil {
 			continue
 		}
 		if kid.kind == predAnd {
-			var err error
-			acc, have, allExact, err = evalAndLeaves(
-				kid, snapshot, caps, paths, indexes, w, requireExact,
-				compound, haveCompound, rangePath, haveRange,
-				acc, have, allExact,
+			tasks = collectAndTasks(
+				root, kid, caps, paths, indexes, w, requireExact,
+				compound, haveCompound, tasks, hasUnbounded,
 			)
-			if err != nil {
-				return nil, false, false, err
-			}
 			continue
-		}
-		if haveRange && (kid.kind == predCmp || kid.kind == predCmpBound) &&
-			orderedRangeOp(kid.op) && kid.indexPath(paths) == rangePath {
-			if _, present, bindable := kid.comparisonNeedle(w); bindable && present {
-				continue
-			}
 		}
 		if haveCompound && kid.coveredByCompoundPlan(paths, compound, w) {
 			continue
 		}
-		rows, bounded, exact, err := candidatesFor(kid, snapshot, caps, paths, indexes, w, requireExact)
+		if (kid.kind == predCmp || kid.kind == predCmpBound) && orderedRangeOp(kid.op) {
+			if requireExact || caps.ranges == nil {
+				*hasUnbounded = true
+				continue
+			}
+			_, present, bindable := kid.comparisonNeedle(w)
+			if !bindable || !present {
+				*hasUnbounded = true
+				continue
+			}
+			path := kid.indexPath(paths)
+			alreadyFolded := false
+			for i := range tasks {
+				if tasks[i].kind == andTaskRange && indexes[tasks[i].indexIdx].Columns[0] == path {
+					alreadyFolded = true
+					break
+				}
+			}
+			if alreadyFolded {
+				continue
+			}
+			idxPos, ok := singleColumnIndexPos(path, indexes)
+			if !ok {
+				*hasUnbounded = true
+				continue
+			}
+			span, loScalar, hiScalar, ok := root.findRangeBoundsWithScalars(path, paths, w)
+			if !ok {
+				*hasUnbounded = true
+				continue
+			}
+			tasks = append(tasks, andCandidateTask{
+				kind:     andTaskRange,
+				score:    scoreRange(indexes[idxPos], span, loScalar, hiScalar, caps.stats),
+				indexIdx: idxPos,
+				span:     span,
+			})
+			continue
+		}
+		score, ok := scoreAndLeaf(kid, caps, paths, indexes, w)
+		if !ok {
+			*hasUnbounded = true
+			continue
+		}
+		tasks = append(tasks, andCandidateTask{
+			kind:  andTaskLeaf,
+			score: score,
+			pred:  kid,
+		})
+	}
+	return tasks
+}
+
+func evalCompoundPlan[S store.IndexSource](
+	plan compoundPlan,
+	values *[store.MaxIndexColumns]vibejson.Index,
+	snapshot S,
+	caps sourceCaps,
+	w *Workspace,
+	requireExact bool,
+) ([]store.Mask, bool, bool, error) {
+	w.needleScratch = *values
+	compoundMasks := w.nextStoreMasks()
+	var bounded bool
+	var err error
+	switch {
+	case plan.fullExact:
+		if requireExact {
+			compoundMasks, err = snapshot.AppendIndexMasks(compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...)
+		} else {
+			compoundMasks, err = snapshot.AppendIndexCandidateMasks(compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...)
+		}
+		bounded = true
+	case plan.hasRange:
+		var prefix []vibejson.Index
+		if plan.prefixLen > 0 {
+			prefix = w.needleScratch[:plan.prefixLen]
+		}
+		compoundMasks, bounded, err = caps.prefixRanges.AppendIndexPrefixRangeCandidateMasks(
+			compoundMasks, plan.index.Name, prefix, plan.span,
+		)
+	default:
+		compoundMasks, bounded, err = caps.prefixRanges.AppendIndexPrefixCandidateMasks(
+			compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...,
+		)
+	}
+	if err != nil {
+		return nil, false, false, err
+	}
+	if !bounded {
+		return nil, false, false, nil
+	}
+	w.storeIndexProbes++
+	w.keepStoreMasks(compoundMasks)
+	return compoundMasks, true, plan.fullExact && requireExact, nil
+}
+
+func evalCompoundFallbackLeaves[S store.IndexSource](
+	root *compiledPredicate,
+	compound compoundPlan,
+	snapshot S,
+	caps sourceCaps,
+	paths []compiledPath,
+	indexes []store.IndexInfo,
+	w *Workspace,
+	requireExact bool,
+	acc []store.Mask,
+	have bool,
+	allExact bool,
+) ([]store.Mask, bool, bool, error) {
+	for i := 0; i < compound.prefixLen; i++ {
+		leaf := compound.eqLeaves[i]
+		if leaf == nil {
+			continue
+		}
+		rows, bounded, exact, err := candidatesFor(leaf, snapshot, caps, paths, indexes, w, requireExact)
 		if err != nil {
 			return nil, false, false, err
 		}
@@ -498,24 +1103,200 @@ func evalAndLeaves[S store.IndexSource](
 		allExact = allExact && exact
 		if !have {
 			acc, have = rows, true
-			continue
+		} else {
+			acc = intersectStoreMasks(w.nextStoreMasks(), acc, rows)
+			w.keepStoreMasks(acc)
 		}
-		acc = intersectStoreMasks(w.nextStoreMasks(), acc, rows)
-		w.keepStoreMasks(acc)
+		if maskRowCountUpTo(acc, 0) == 0 {
+			return nil, true, true, nil
+		}
+		if !requireExact && maskRowCountUpTo(acc, andIntersectShortCircuitRows) <= andIntersectShortCircuitRows {
+			return acc, true, false, nil
+		}
+	}
+	if compound.hasRange && !requireExact && caps.ranges != nil &&
+		compound.prefixLen < int(compound.index.ColumnCount) {
+		rangePath := compound.index.Columns[compound.prefixLen]
+		if index, ok := singleColumnIndex(rangePath, indexes); ok {
+			if span, ok := root.findRangeBounds(rangePath, paths, w); ok {
+				out := w.nextStoreMasks()
+				out, bounded, err := caps.ranges.AppendIndexRangeCandidateMasks(out, index.Name, span)
+				if err != nil {
+					return nil, false, false, err
+				}
+				if bounded {
+					w.storeIndexProbes++
+					w.keepStoreMasks(out)
+					allExact = false
+					if !have {
+						acc, have = out, true
+					} else {
+						acc = intersectStoreMasks(w.nextStoreMasks(), acc, out)
+						w.keepStoreMasks(acc)
+					}
+				}
+			}
+		}
 	}
 	return acc, have, allExact, nil
 }
 
-// bestRangeIndex folds the tightest lower and upper conjuncts over one ready
-// single-column index into one physical span. BETWEEN and authored
-// `x >= a AND x < b` therefore walk and union the selected term run once,
-// rather than materializing two broad posting unions and intersecting them.
+func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps sourceCaps, paths []compiledPath, indexes []store.IndexInfo, w *Workspace, requireExact bool) ([]store.Mask, bool, bool, error) {
+	if p.hasEmptyConjunct(w) {
+		return nil, true, true, nil
+	}
+
+	var compound compoundPlan
+	var compoundValues [store.MaxIndexColumns]vibejson.Index
+	haveCompoundPlan := false
+	allowPrefixRange := !requireExact && caps.prefixRanges != nil
+	if plan, ok := p.bestCompoundPlanIntoWithStats(paths, indexes, w, allowPrefixRange, &compoundValues, caps.stats); ok {
+		compound = plan
+		haveCompoundPlan = true
+	}
+
+	var stackTasks [8]andCandidateTask
+	tasks := stackTasks[:0]
+	if haveCompoundPlan {
+		tasks = append(tasks, andCandidateTask{
+			kind:  andTaskCompound,
+			score: scoreCompoundPlan(compound, p, paths, w, caps.stats),
+		})
+	}
+	hasUnbounded := false
+	tasks = collectAndTasks(
+		p, p, caps, paths, indexes, w, requireExact,
+		compound, haveCompoundPlan, tasks, &hasUnbounded,
+	)
+	if len(tasks) == 0 {
+		return nil, false, false, nil
+	}
+
+	// Sort candidate tasks most-selective-first (stable insertion sort, zero allocs).
+	for i := 1; i < len(tasks); i++ {
+		cur := tasks[i]
+		j := i - 1
+		for j >= 0 && betterCandidateScore(cur.score, tasks[j].score) {
+			tasks[j+1] = tasks[j]
+			j--
+		}
+		tasks[j+1] = cur
+	}
+
+	var acc []store.Mask
+	have := false
+	allExact := !hasUnbounded
+	compoundFailed := false
+	shortCircuited := false
+
+	for i := range tasks {
+		task := &tasks[i]
+		var rows []store.Mask
+		var bounded bool
+		var exact bool
+		var err error
+		switch task.kind {
+		case andTaskCompound:
+			rows, bounded, exact, err = evalCompoundPlan(
+				compound, &compoundValues, snapshot, caps, w, requireExact,
+			)
+			if err != nil {
+				return nil, false, false, err
+			}
+			if !bounded {
+				compoundFailed = true
+				allExact = false
+				continue
+			}
+		case andTaskRange:
+			out := w.nextStoreMasks()
+			out, bounded, err = caps.ranges.AppendIndexRangeCandidateMasks(
+				out, indexes[task.indexIdx].Name, task.span,
+			)
+			if err != nil {
+				return nil, false, false, err
+			}
+			if !bounded {
+				allExact = false
+				continue
+			}
+			w.storeIndexProbes++
+			w.keepStoreMasks(out)
+			rows, exact = out, false
+		case andTaskLeaf:
+			rows, bounded, exact, err = candidatesFor(
+				task.pred, snapshot, caps, paths, indexes, w, requireExact,
+			)
+			if err != nil {
+				return nil, false, false, err
+			}
+			if !bounded {
+				allExact = false
+				continue
+			}
+		}
+
+		allExact = allExact && exact
+		if !have {
+			acc, have = rows, true
+		} else {
+			acc = intersectStoreMasks(w.nextStoreMasks(), acc, rows)
+			w.keepStoreMasks(acc)
+		}
+
+		// An empty intersection is exact regardless of remaining conjuncts
+		// (0 AND X = 0), even when requireExact is true.
+		if maskRowCountUpTo(acc, 0) == 0 {
+			return nil, true, true, nil
+		}
+
+		// When full predicate recheck is guaranteed (!requireExact) and the
+		// current candidate set is already tiny, skip remaining index probes
+		// and let the per-row WHERE recheck evaluate skipped conjuncts directly.
+		if !requireExact && i+1 < len(tasks) &&
+			maskRowCountUpTo(acc, andIntersectShortCircuitRows) <= andIntersectShortCircuitRows {
+			allExact = false
+			shortCircuited = true
+			break
+		}
+	}
+
+	if compoundFailed && !shortCircuited {
+		if !requireExact && have &&
+			maskRowCountUpTo(acc, andIntersectShortCircuitRows) <= andIntersectShortCircuitRows {
+			allExact = false
+		} else {
+			var err error
+			acc, have, allExact, err = evalCompoundFallbackLeaves(
+				p, compound, snapshot, caps, paths, indexes, w, requireExact,
+				acc, have, allExact,
+			)
+			if err != nil {
+				return nil, false, false, err
+			}
+			if have && maskRowCountUpTo(acc, 0) == 0 {
+				return nil, true, true, nil
+			}
+		}
+	}
+
+	if !have {
+		return nil, false, false, nil
+	}
+	return acc, true, allExact, nil
+}
+
+// bestRangeIndex folds the tightest lower and upper conjuncts over ready
+// single-column indexes and selects the most selective closed range using
+// table/column statistics when available, breaking ties deterministically by
+// distinct count, MCV skew, and index name.
 func (p *compiledPredicate) bestRangeIndex(
 	paths []compiledPath,
 	indexes []store.IndexInfo,
 	w *Workspace,
 	compound compoundPlan,
 	haveCompound bool,
+	stats planner.TableStatistic,
 ) (
 	store.IndexInfo,
 	store.IndexRange,
@@ -524,6 +1305,10 @@ func (p *compiledPredicate) bestRangeIndex(
 	if p == nil || p.kind != predAnd {
 		return store.IndexInfo{}, store.IndexRange{}, false
 	}
+	var bestIdx store.IndexInfo
+	var bestSpan store.IndexRange
+	var bestScore candidateScore
+	have := false
 	for _, index := range indexes {
 		if index.Kind != store.IndexExact || index.State != store.IndexReady ||
 			index.ColumnCount != 1 {
@@ -534,13 +1319,19 @@ func (p *compiledPredicate) bestRangeIndex(
 			compound.index.Columns[compound.prefixLen] == index.Columns[0] {
 			continue
 		}
-		span, ok := p.findRangeBounds(index.Columns[0], paths, w)
+		span, loScalar, hiScalar, ok := p.findRangeBoundsWithScalars(index.Columns[0], paths, w)
 		if !ok || !span.HasLower || !span.HasUpper {
 			continue
 		}
-		return index, span, true
+		candScore := scoreRange(index, span, loScalar, hiScalar, stats)
+		if !have || betterCandidateScore(candScore, bestScore) {
+			bestIdx, bestSpan, bestScore, have = index, span, candScore, true
+		}
 	}
-	return store.IndexInfo{}, store.IndexRange{}, false
+	if !have {
+		return store.IndexInfo{}, store.IndexRange{}, false
+	}
+	return bestIdx, bestSpan, true
 }
 
 func orCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps sourceCaps, paths []compiledPath, indexes []store.IndexInfo, w *Workspace, requireExact bool) ([]store.Mask, bool, bool, error) {
@@ -565,18 +1356,36 @@ func orCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps
 	return acc, true, allExact, nil
 }
 
-// singleColumnIndex finds a ready exact index whose only column is path. It is
-// the one lookup shared by candidate generation and by both no-I/O planner
-// passes, so a leaf's "is this indexable" answer cannot drift from what
-// candidate generation would actually probe.
-func singleColumnIndex(path string, indexes []store.IndexInfo) (store.IndexInfo, bool) {
-	for _, index := range indexes {
-		if index.Kind == store.IndexExact && index.State == store.IndexReady &&
-			index.ColumnCount == 1 && index.Columns[0] == path {
-			return index, true
+// singleColumnIndexPos finds the best ready exact index whose only column is
+// path, preferring unique indexes and breaking ties deterministically by index
+// name.
+func singleColumnIndexPos(path string, indexes []store.IndexInfo) (int, bool) {
+	best := -1
+	for i := range indexes {
+		index := &indexes[i]
+		if index.Kind != store.IndexExact || index.State != store.IndexReady ||
+			index.ColumnCount != 1 || index.Columns[0] != path {
+			continue
+		}
+		if best < 0 ||
+			(index.Unique && !indexes[best].Unique) ||
+			(index.Unique == indexes[best].Unique && index.Name < indexes[best].Name) {
+			best = i
 		}
 	}
-	return store.IndexInfo{}, false
+	return best, best >= 0
+}
+
+// singleColumnIndex finds the best ready exact index whose only column is path.
+// It is the one lookup shared by candidate generation and by both no-I/O
+// planner passes, so a leaf's "is this indexable" answer cannot drift from what
+// candidate generation would actually probe.
+func singleColumnIndex(path string, indexes []store.IndexInfo) (store.IndexInfo, bool) {
+	pos, ok := singleColumnIndexPos(path, indexes)
+	if !ok {
+		return store.IndexInfo{}, false
+	}
+	return indexes[pos], true
 }
 
 func (p *compiledPredicate) usesPrefixRangeWorkspace(
@@ -1118,6 +1927,17 @@ func (p *compiledPredicate) bestCompoundPlanInto(
 	allowPrefixRange bool,
 	dst *[store.MaxIndexColumns]vibejson.Index,
 ) (compoundPlan, bool) {
+	return p.bestCompoundPlanIntoWithStats(paths, indexes, w, allowPrefixRange, dst, planner.TableStatistic{})
+}
+
+func (p *compiledPredicate) bestCompoundPlanIntoWithStats(
+	paths []compiledPath,
+	indexes []store.IndexInfo,
+	w *Workspace,
+	allowPrefixRange bool,
+	dst *[store.MaxIndexColumns]vibejson.Index,
+	stats planner.TableStatistic,
+) (compoundPlan, bool) {
 	var best compoundPlan
 	var bestValues [store.MaxIndexColumns]vibejson.Index
 	for _, index := range indexes {
@@ -1147,7 +1967,7 @@ func (p *compiledPredicate) bestCompoundPlanInto(
 				eqLeaves:  eqLeaves,
 				fullExact: true,
 			}
-			if betterCompoundPlan(cand, best) {
+			if betterCompoundPlan(cand, best, p, paths, w, stats) {
 				best, bestValues = cand, values
 			}
 			continue
@@ -1215,7 +2035,7 @@ func (p *compiledPredicate) bestCompoundPlanInto(
 			hasRange:  hasRange,
 			fullExact: fullExact,
 		}
-		if betterCompoundPlan(cand, best) {
+		if betterCompoundPlan(cand, best, p, paths, w, stats) {
 			best, bestValues = cand, values
 		}
 	}
@@ -1284,17 +2104,26 @@ func (p *compiledPredicate) findRangeBounds(
 	paths []compiledPath,
 	w *Workspace,
 ) (store.IndexRange, bool) {
+	span, _, _, ok := p.findRangeBoundsWithScalars(path, paths, w)
+	return span, ok
+}
+
+func (p *compiledPredicate) findRangeBoundsWithScalars(
+	path string,
+	paths []compiledPath,
+	w *Workspace,
+) (store.IndexRange, scalar, scalar, bool) {
 	var lower, upper *compiledPredicate
 	var lowerValue, upperValue scalar
 	p.collectRangeBounds(path, paths, w, &lower, &lowerValue, &upper, &upperValue)
 	if lower == nil && upper == nil {
-		return store.IndexRange{}, false
+		return store.IndexRange{}, scalar{}, scalar{}, false
 	}
 	var span store.IndexRange
 	if lower != nil {
 		needle, present, bindable := lower.comparisonNeedle(w)
 		if !bindable || !present {
-			return store.IndexRange{}, false
+			return store.IndexRange{}, scalar{}, scalar{}, false
 		}
 		span.Lower = needle
 		span.HasLower = true
@@ -1303,13 +2132,13 @@ func (p *compiledPredicate) findRangeBounds(
 	if upper != nil {
 		needle, present, bindable := upper.comparisonNeedle(w)
 		if !bindable || !present {
-			return store.IndexRange{}, false
+			return store.IndexRange{}, scalar{}, scalar{}, false
 		}
 		span.Upper = needle
 		span.HasUpper = true
 		span.UpperInclusive = upper.op == Le
 	}
-	return span, span.HasLower || span.HasUpper
+	return span, lowerValue, upperValue, span.HasLower || span.HasUpper
 }
 
 func (p *compiledPredicate) collectRangeBounds(
