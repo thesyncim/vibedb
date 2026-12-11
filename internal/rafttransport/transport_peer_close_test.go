@@ -46,7 +46,10 @@ func TestOrdinaryTransportReconnectsAfterPeerReadEOF(t *testing.T) {
 	if err := transport.Send(fixture.outbound(0, 1)); err != nil {
 		t.Fatal(err)
 	}
-	transportTestEventually(t, func() bool { return first.writeCallCount() != 0 })
+	transportTestEventually(t, func() bool {
+		stats, err := transport.Stats(fixture.remote[0].Node)
+		return err == nil && first.writeCallCount() != 0 && stats.SentFrames == 1
+	})
 	close(first.remoteClosed)
 	transportTestEventually(t, func() bool {
 		select {
@@ -108,13 +111,30 @@ func TestOrdinaryTransportOnPeerDisconnectFiresOnRemoteCloseAndDialFailureAndSki
 	if err := transport.Send(fixture.outbound(0, 1)); err != nil {
 		t.Fatal(err)
 	}
-	transportTestEventually(t, func() bool { return first.writeCallCount() != 0 })
+	transportTestEventually(t, func() bool {
+		stats, err := transport.Stats(fixture.remote[0].Node)
+		return err == nil && first.writeCallCount() != 0 && stats.SentFrames == 1
+	})
 
-	// 1) Remote EOF while idle must fire OnPeerDisconnect with the remote NodeID.
+	// 1) Remote EOF while idle must fire OnPeerDisconnect with the remote NodeID
+	// after recording the read failure and closing the connection.
 	close(first.remoteClosed)
 	transportTestEventually(t, func() bool { return disconnectCount.Load() == 1 })
 	if got := lastNode.Load(); got == nil || *got != fixture.remote[0].Node {
 		t.Fatalf("OnPeerDisconnect node = %v, want %v", got, fixture.remote[0].Node)
+	}
+	select {
+	case <-first.closed:
+	default:
+		t.Fatal("first connection was not closed before OnPeerDisconnect")
+	}
+	stats, err := transport.Stats(fixture.remote[0].Node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failure := stats.LastFailure; failure.Node != fixture.remote[0].Node ||
+		failure.Phase != peerFailurePhaseRead || failure.Cause != "eof" {
+		t.Fatalf("peer read failure snapshot on disconnect = %+v", failure)
 	}
 
 	// 2) Next send hits dial failure (attempt 2), firing OnPeerDisconnect again,

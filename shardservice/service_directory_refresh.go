@@ -72,6 +72,14 @@ func (server *ReplicatedServer) authorizeReplicatedPeerWithDirectoryRefresh(
 	if server.authorizeReplicatedPeerWithDirectory(directory, peer, request) {
 		return true
 	}
+	// Record the cut coordinates on the miss path before re-checking so a
+	// concurrent refresh that already advanced the cut between this miss and
+	// refreshServiceDirectoryCut does not trigger a redundant canonical read.
+	seenFloor, seenFloorOK := server.ServiceCutCoordinates()
+	if current := server.directory.Load(); current != nil &&
+		server.authorizeReplicatedPeerWithDirectory(current, peer, request) {
+		return true
+	}
 	scope, scoped := FrontendContinuationScopeForReplicatedRequest(request)
 	if scoped && request.Continuation != nil {
 		var scopeOK bool
@@ -96,7 +104,7 @@ func (server *ReplicatedServer) authorizeReplicatedPeerWithDirectoryRefresh(
 		// this reads no source and so exposes nothing beyond a normal check.
 		return server.authorizeReplicatedPeerWithDirectory(server.directory.Load(), peer, request)
 	}
-	if err := server.refreshServiceDirectoryCut(ctx); err != nil {
+	if err := server.refreshServiceDirectoryCut(ctx, seenFloor, seenFloorOK); err != nil {
 		return false
 	}
 	current := server.directory.Load()
@@ -108,13 +116,19 @@ func (server *ReplicatedServer) authorizeReplicatedPeerWithDirectoryRefresh(
 // authorization against the retained gate, while an unsuccessful source read
 // leaves the request denied. A source response is installed only when its
 // complete floor is at least the receiver's currently retained floor.
-func (server *ReplicatedServer) refreshServiceDirectoryCut(ctx context.Context) error {
+func (server *ReplicatedServer) refreshServiceDirectoryCut(
+	ctx context.Context,
+	seenFloor frontenddrain.PreparedAckCutReadFloor,
+	seenFloorOK bool,
+) error {
 	if server == nil || ctx == nil {
 		return errServiceDirectoryRefreshUnavailable
 	}
 	server.serviceDirectoryRefreshMu.Lock()
 	if flight := server.serviceDirectoryRefreshFlight; flight != nil {
+		server.serviceDirectoryRefreshWaiters.Add(1)
 		server.serviceDirectoryRefreshMu.Unlock()
+		defer server.serviceDirectoryRefreshWaiters.Add(-1)
 		select {
 		case <-flight:
 			return nil
@@ -123,6 +137,15 @@ func (server *ReplicatedServer) refreshServiceDirectoryCut(ctx context.Context) 
 				return cause
 			}
 			return context.Canceled
+		}
+	}
+	// If another refresh already advanced the installed service cut after this
+	// caller observed the miss, skip launching a redundant canonical source read
+	// and let the caller re-authorize immediately against the newer cut.
+	if seenFloorOK {
+		if currentFloor, ok := server.ServiceCutCoordinates(); ok && currentFloor != seenFloor {
+			server.serviceDirectoryRefreshMu.Unlock()
+			return nil
 		}
 	}
 	reader := server.serviceDirectoryRefreshReader

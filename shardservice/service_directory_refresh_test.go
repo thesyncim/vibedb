@@ -188,6 +188,15 @@ func TestReplicatedServerServiceDirectoryMissCoalescesSocketRefresh(t *testing.T
 	case <-time.After(time.Second):
 		t.Fatal("socket refresh did not reach canonical source")
 	}
+	// Wait until the second socket request has actually joined the in-flight
+	// singleflight refresh before releasing the canonical reader.
+	waitDeadline := time.Now().Add(time.Second)
+	for fixture.server.serviceDirectoryRefreshWaiters.Load() < 1 {
+		if time.Now().After(waitDeadline) {
+			t.Fatal("second socket request did not coalesce onto the in-flight refresh")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	close(reader.release)
 	for range 2 {
 		if err := <-errorsCh; err != nil {
@@ -203,6 +212,31 @@ func TestReplicatedServerServiceDirectoryMissCoalescesSocketRefresh(t *testing.T
 	}
 	if fixture.owner.readCalled == nil {
 		t.Fatal("socket owner read witness was not configured")
+	}
+}
+
+func TestReplicatedServerServiceDirectoryRefreshSkipsRedundantReadAfterCutAdvance(t *testing.T) {
+	fixture, initial, next, _ := newServiceDirectoryRefreshFixture(t)
+	if _, err := fixture.server.InstallFrontendDrainServiceCut(t.Context(), initial); err != nil {
+		t.Fatal(err)
+	}
+	reader := &serviceDirectoryRefreshTestReader{cut: next}
+	if err := fixture.server.BindServiceDirectoryRefresh(reader, fixture.storage.LocalIdentity().Node,
+		7, fixture.storage.LocalServiceKeyDigest()); err != nil {
+		t.Fatal(err)
+	}
+	seenFloor, ok := fixture.server.ServiceCutCoordinates()
+	if !ok {
+		t.Fatal("missing initial service-cut coordinates")
+	}
+	if _, err := fixture.server.InstallFrontendDrainServiceCut(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.server.refreshServiceDirectoryCut(t.Context(), seenFloor, true); err != nil {
+		t.Fatalf("refreshServiceDirectoryCut after concurrent cut advance: %v", err)
+	}
+	if got := reader.calls.Load(); got != 0 {
+		t.Fatalf("redundant canonical refresh calls=%d, want 0", got)
 	}
 }
 

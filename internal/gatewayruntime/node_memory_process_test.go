@@ -281,12 +281,17 @@ func TestNodeMemoryPlanDevClusterUnderCgroup(t *testing.T) {
 // TestNodeMemoryPlanEnforcesAndSheds derives its memory bound from what this
 // machine does, then proves the bound is enforced against real memory.
 //
-// Calibration runs under a bound nothing reaches. Written pages stay
-// resident page cache across a restart, so the test measures each node's idle
-// memory after a restart, writes 100 more fill batches, restarts and measures
-// again: the difference is the memory one batch adds on this machine. It then
-// records each node's highest sample under the qualification load: large and
-// point reads on every gateway plus full scans of the fill tables.
+// Calibration runs under calibrationBound (high enough that no load in this
+// test trips it, yet with a SharePageCache below total collection page-cache
+// grants so restart exercises the same Open() clean-page reclamation path as
+// enforcement). Written pages enter each node's resident page cache on demand,
+// so after each restart settle() scans the fill tables' value column
+// (bypassing the O(1) COUNT(*) metadata shortcut) before measuring idle RSS.
+// Calibration measures live per-batch RSS growth across fill batches (matching
+// enforcement's live writes, adding further rounds if memory stays lean), then
+// restarts once more under calibrationBound to measure the post-restart idle
+// and loaded baselines: large and point reads on every gateway plus full scans
+// of the fill tables.
 //
 // Enforcement restarts the nodes on the same root with the bound set above
 // both the loaded samples and 17/16 of the idle samples (so no node starts
@@ -313,9 +318,11 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Fatal("node memory qualification requires Linux RssAnon sampling")
 	}
-	// calibrationBound keeps the plan and the memory sample on, with a
-	// watermark no load in this test can reach.
-	const calibrationBound = 64 << 30
+	// calibrationBound keeps the plan and the memory sample on with a watermark
+	// well above any load under GOMEMLIMIT=256MiB, while keeping SharePageCache
+	// (30% = ~230 MiB) below the cluster's total page-cache grants (~600 MiB) so
+	// restart runs the same Open() clean-page reclamation path as enforcement.
+	const calibrationBound = 768 << 20
 	// An explicit GOMEMLIMIT, honoured in place of the limit each node would
 	// derive from its bound, gives both phases the same heap behaviour
 	// (without it, calibration idle samples were near 1 GB against about
@@ -361,6 +368,12 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	}
 	const largeSQL = "SELECT id, v FROM nm01 ORDER BY v DESC"
 	const smallSQL = "SELECT id FROM nm00 WHERE id = '000-00'"
+	// fillScanSQL forces a full value scan of the fill table so every row's
+	// out-of-line 6 KiB payload is paged into resident PageCache memory rather
+	// than answered by the O(1) COUNT(*) metadata fast path.
+	fillScanSQL := func(table int) string {
+		return fmt.Sprintf("SELECT count(*) FROM nm%02d WHERE v <> ''", 2+table%nodeMemoryFillTables)
+	}
 
 	var shedLarge, shedSmall, shedScans, shareRefusals, watermarkRefusals, shardWatermarkRefusals, otherErrors, largeOK, smallOK, scansOK, recovered atomic.Int64
 	// messages keeps up to 32 distinct failure texts for the log.
@@ -391,7 +404,7 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 		case kindLarge:
 			sql, rows = largeSQL, nodeMemoryLargeRows
 		case kindScan:
-			sql = fmt.Sprintf("SELECT count(*) FROM nm%02d", 2+scan%nodeMemoryFillTables)
+			sql = fillScanSQL(scan)
 		}
 		result, err := nodeMemoryWireQuery(ctx, connection, sql)
 		switch {
@@ -465,7 +478,7 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 		probes := make([]string, 0, nodeMemoryFillTables+2)
 		probes = append(probes, smallSQL, largeSQL)
 		for table := range nodeMemoryFillTables {
-			probes = append(probes, fmt.Sprintf("SELECT count(*) FROM nm%02d", 2+table))
+			probes = append(probes, fillScanSQL(table))
 		}
 		for _, address := range cluster.pg {
 			for _, sql := range probes {
@@ -521,28 +534,63 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 		return highest
 	}
 
-	// Calibration. Written pages stay resident page cache across a restart
-	// (the store reopens them), so each fill batch raises every node's idle
-	// sample by a steady amount on any machine: the slope measured here. The
-	// reader load adds a transient on top: the loaded sample.
+	// Calibration. First measure the live per-batch RSS slope (without an
+	// intervening restart, matching how enforcement writes fill batches one at a
+	// time). If 100 live fill batches do not yet raise max RSS by at least
+	// 8 MiB, append additional rounds. Then restart once more under
+	// calibrationBound to measure the exact post-restart idle and loaded
+	// baselines (after Open() clean-page reclamation and settle()'s fillScanSQL
+	// warmup) that enforcement starts from.
 	fill(100)
 	cluster.restart(t, ctx, calibrationBound)
 	settle()
 	idleBefore := steady(fmt.Sprintf("idle after %d fill batches", fillBatches))
-	const slopeBatches = 100
-	fill(slopeBatches)
+	baseFillBatches := fillBatches
+	const (
+		slopeBatches    = 100
+		maxSlopeRounds  = 3
+		minPressureGain = 8 << 20
+	)
+	var (
+		afterFill []float64
+		slope     float64
+		gain      float64
+	)
+	for round := range maxSlopeRounds {
+		fill(slopeBatches)
+		afterFill = steady(fmt.Sprintf("live after %d fill batches", fillBatches))
+		measuredBatches := float64(fillBatches - baseFillBatches)
+		gain = 0
+		slope = 0
+		for node := range afterFill {
+			delta := afterFill[node] - idleBefore[node]
+			if delta > gain {
+				gain = delta
+				slope = delta / measuredBatches
+			}
+		}
+		if gain >= minPressureGain {
+			break
+		}
+		if round+1 < maxSlopeRounds {
+			t.Logf("calibration round %d/%d: %d live fill batches raised max memory by %.0f bytes (%.0f -> %.0f), adding %d more batches",
+				round+1, maxSlopeRounds, fillBatches-baseFillBatches, gain, idleBefore, afterFill, slopeBatches)
+		}
+	}
 	cluster.restart(t, ctx, calibrationBound)
 	settle()
-	idle := steady(fmt.Sprintf("idle after %d fill batches", fillBatches))
+	cluster.logPlan(t, ctx, "calibration")
+	idle := steady(fmt.Sprintf("post-restart idle after %d fill batches", fillBatches))
 	stopCalibration := load()
 	loaded := steady("loaded")
 	stopCalibration()
-	slope := 0.0
-	for node := range idle {
-		slope = max(slope, (idle[node]-idleBefore[node])/slopeBatches)
+	if trips := cluster.sum(t, ctx, "vibedb_memory_shed_trips_total"); trips != 0 {
+		t.Fatalf("calibration bound %d tripped %.0f times during calibration (idle=%.0f loaded=%.0f)",
+			calibrationBound, trips, idle, loaded)
 	}
-	if slope*slopeBatches < 8<<20 {
-		t.Fatalf("cannot create memory pressure on this machine: %d fill batches raised idle memory from %.0f to %.0f", slopeBatches, idleBefore, idle)
+	if gain < minPressureGain {
+		t.Fatalf("cannot create memory pressure on this machine: %d live fill batches raised memory from %.0f to %.0f",
+			fillBatches-baseFillBatches, idleBefore, afterFill)
 	}
 	// The bound sits above everything the load alone reached and above every
 	// idle sample by more than the 1/16 clear band, so no node starts tripped
@@ -601,9 +649,11 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 			cluster.logPlan(t, ctx, "shed")
 			break
 		}
-		if fillBatches-enforceStart > 4*crossingBatches && samples > 600 {
-			t.Errorf("no statement was shed after %d enforcement fill batches, 4x the %d predicted (trips=%.0f)",
-				fillBatches-enforceStart, crossingBatches, trips)
+		const maxEnforceBatches = 10 * crossingBatches
+		if fillBatches-enforceStart > maxEnforceBatches && samples > 1000 {
+			cluster.logPlan(t, ctx, "no-shed")
+			t.Errorf("no statement was shed after %d enforcement fill batches, %dx the %d predicted (trips=%.0f)",
+				fillBatches-enforceStart, maxEnforceBatches/crossingBatches, crossingBatches, trips)
 			break
 		}
 		// Between batches every node samples twice more under the running

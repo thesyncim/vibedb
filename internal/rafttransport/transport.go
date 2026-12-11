@@ -1449,11 +1449,18 @@ func (peer *ordinaryPeer) notify() {
 	}
 }
 
+type peerConnectionReader struct {
+	mu      sync.Mutex
+	writing bool
+	closed  bool
+	err     error
+	done    chan struct{}
+}
+
 func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 	var connection PeerConnection
 	var stopConnection func() bool
-	var connectionDone <-chan struct{}
-	var connectionReadErr error
+	var connectionReader *peerConnectionReader
 	failures := uint32(0)
 	closeConnection := func() {
 		if stopConnection != nil {
@@ -1464,10 +1471,23 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 			_ = connection.Close()
 			// Close interrupts the reader. Join it before replacing the stream,
 			// keeping at most one reader and one writer per peer.
-			<-connectionDone
+			<-connectionReader.done
 			transport.clearConnection(peer)
-			connection, connectionDone = nil, nil
+			connection, connectionReader = nil, nil
 		}
+	}
+	handleReadClose := func() {
+		<-connectionReader.done
+		readErr := connectionReader.err
+		readFailed := context.Cause(peer.ctx) == nil
+		if readFailed {
+			transport.recordPeerFailure(peer, peerFailurePhaseRead, nil, readErr)
+		}
+		closeConnection()
+		if readFailed {
+			transport.notifyPeerDisconnect(peer)
+		}
+		failures = saturatingIncrement(failures)
 	}
 	defer closeConnection()
 
@@ -1475,17 +1495,18 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 		if context.Cause(peer.ctx) != nil {
 			return
 		}
-		select {
-		case <-connectionDone:
-			if context.Cause(peer.ctx) == nil {
-				transport.recordPeerFailure(peer, peerFailurePhaseRead, nil, connectionReadErr)
-				transport.notifyPeerDisconnect(peer)
+		if connectionReader != nil {
+			select {
+			case <-connectionReader.done:
+				handleReadClose()
+			default:
 			}
-			closeConnection()
-			failures = saturatingIncrement(failures)
-		default:
 		}
 		if !transport.peerHasFrames(peer) {
+			var connectionDone <-chan struct{}
+			if connectionReader != nil {
+				connectionDone = connectionReader.done
+			}
 			select {
 			case <-peer.ctx.Done():
 				return
@@ -1571,11 +1592,10 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 			stopConnection = context.AfterFunc(
 				peer.ctx, func() { _ = active.Close() },
 			)
-			done := make(chan struct{})
-			connectionDone = done
-			connectionReadErr = nil
+			reader := &peerConnectionReader{done: make(chan struct{})}
+			connectionReader = reader
 			go func() {
-				defer close(done)
+				defer close(reader.done)
 				// Ordinary streams are unidirectional. Read the unused return
 				// lane to observe TLS close_notify/EOF even when buffered TCP
 				// writes still succeed. Any return data is also invalid here.
@@ -1586,8 +1606,18 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 						if err == nil {
 							err = io.ErrUnexpectedEOF
 						}
-						connectionReadErr = err
-						_ = active.Close()
+						reader.mu.Lock()
+						reader.err = err
+						reader.closed = true
+						interruptWrite := reader.writing
+						reader.mu.Unlock()
+						// Only close from the reader goroutine while a write is
+						// actively in flight to interrupt it; when idle, runPeer
+						// records the read failure before closing the stream so
+						// close/disconnect observers always see Stats().LastFailure.
+						if interruptWrite {
+							_ = active.Close()
+						}
 						return
 					}
 				}
@@ -1632,10 +1662,24 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 			transport.cancel(ErrInvalidTransport)
 			return
 		}
+		connectionReader.mu.Lock()
+		readClosed := connectionReader.closed
+		if !readClosed {
+			connectionReader.writing = true
+		}
+		connectionReader.mu.Unlock()
+		if readClosed {
+			transport.releasePeerBatch(peer)
+			handleReadClose()
+			continue
+		}
 		writeErr := connection.SetWriteDeadline(deadline)
 		if writeErr == nil {
 			writeErr = writeFull(connection, batch)
 		}
+		connectionReader.mu.Lock()
+		connectionReader.writing = false
+		connectionReader.mu.Unlock()
 		if writeErr != nil {
 			transport.recordPeerFailure(peer, peerFailurePhaseWrite, batch, writeErr)
 		}

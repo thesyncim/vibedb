@@ -67,6 +67,7 @@ type ReplicatedServer struct {
 	directoryCoordinatesSet            bool
 	serviceDirectoryRefreshMu          sync.Mutex
 	serviceDirectoryRefreshFlight      chan struct{}
+	serviceDirectoryRefreshWaiters     atomic.Int64
 	serviceDirectoryRefreshReader      FrontendDrainServiceCutReader
 	serviceDirectoryRefreshNode        rafttransport.NodeID
 	serviceDirectoryRefreshIncarnation uint64
