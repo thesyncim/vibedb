@@ -308,6 +308,7 @@ type Explanation struct {
 // selected.
 type preparedQueryExecution struct {
 	generation        uint64
+	statsEpoch        uint64
 	prepared          *PreparedPlan
 	routeKind         distribution.RouteKind
 	targets           []distribution.Target
@@ -457,7 +458,7 @@ func (e *Executor) queryWithProfileValidation(
 			cache = &preparedQueryExecution{}
 		}
 		prepared := (*PreparedPlan)(nil)
-		if cache != nil && cache.generation == snap.Generation() {
+		if cache != nil && cache.generation == snap.Generation() && cache.statsEpoch == snap.StatsEpoch() {
 			prepared = cache.prepared
 		}
 		if prepared == nil {
@@ -476,7 +477,7 @@ func (e *Executor) queryWithProfileValidation(
 			}
 			if cache != nil {
 				*cache = preparedQueryExecution{
-					generation: snap.Generation(), prepared: prepared,
+					generation: snap.Generation(), statsEpoch: snap.StatsEpoch(), prepared: prepared,
 				}
 			}
 		}
@@ -536,6 +537,7 @@ func (e *Executor) queryWithProfileValidation(
 			// cached route shape before reuse.
 			if entry, ok := e.cachedPhysical(q.SQL, snap.Generation()); ok {
 				cache.generation = snap.Generation()
+				cache.statsEpoch = entry.statsEpoch
 				cache.routeKind = entry.routeKind
 				cache.targets = entry.targets
 				cache.maxAggregateBytes = entry.maxAggregateBytes

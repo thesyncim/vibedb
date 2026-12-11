@@ -49,6 +49,7 @@ type executorPlanSnapshot struct {
 // immutable, so entries are safe for concurrent reads once published.
 type executorPlanEntry struct {
 	generation              uint64
+	statsEpoch              uint64
 	routeKind               distribution.RouteKind
 	targets                 []distribution.Target
 	maxAggregateBytes       uint64
@@ -60,8 +61,9 @@ type executorPlanEntry struct {
 	planning                queryplanner.OptimizerStatistics
 }
 
-func (e executorPlanEntry) matchesPublished(generation uint64, cache *preparedQueryExecution) bool {
+func (e executorPlanEntry) matchesPublished(generation, statsEpoch uint64, cache *preparedQueryExecution) bool {
 	return e.generation == generation &&
+		e.statsEpoch == statsEpoch &&
 		e.routeKind == cache.routeKind &&
 		e.maxAggregateBytes == cache.maxAggregateBytes &&
 		e.physical == cache.physical &&
@@ -158,6 +160,26 @@ func (s *executorPlanSnapshot) lookup(sqlText string, hash uint64) (*executorPla
 	return nil, false
 }
 
+func (e *Executor) currentStatsEpoch() uint64 {
+	if e == nil || e.catalog == nil {
+		return 0
+	}
+	return e.catalog.statsEpoch.Load()
+}
+
+// InvalidatePlanCache drops cached physical plans on this Executor so
+// subsequent queries and EXPLAINs re-optimize against newly published statistics.
+func (e *Executor) InvalidatePlanCache() {
+	if e == nil {
+		return
+	}
+	e.planMu.Lock()
+	e.planSnap.Store(nil)
+	clear(e.planCache)
+	e.planOrder = e.planOrder[:0]
+	e.planMu.Unlock()
+}
+
 // cachedPhysical returns the physical plan cached for sqlText at generation,
 // or false. Reads are completely lock-free via the 4-way set-associative
 // atomic table with zero heap allocations.
@@ -171,7 +193,7 @@ func (e *Executor) cachedPhysical(sqlText string, generation uint64) (executorPl
 	}
 	hash := planCacheHashString(sqlText)
 	slot, ok := snap.lookup(sqlText, hash)
-	if !ok || slot.entry.generation != generation || slot.entry.physical == nil {
+	if !ok || slot.entry.generation != generation || slot.entry.statsEpoch != e.currentStatsEpoch() || slot.entry.physical == nil {
 		return executorPlanEntry{}, false
 	}
 	return slot.entry, true
@@ -191,6 +213,7 @@ func (e *Executor) publishPhysical(
 		len(sqlText) > maxCachedSQLBytes {
 		return
 	}
+	statsEpoch := e.currentStatsEpoch()
 	hash := planCacheHashString(sqlText)
 	hasAggs := len(bound.aggregates) != 0 || len(bound.groupKeys) != 0
 	var statDigest uint64
@@ -202,7 +225,7 @@ func (e *Executor) publishPhysical(
 	// exact plan, so avoid acquiring planMu or allocating anything.
 	if snap := e.planSnap.Load(); snap != nil {
 		if slot, exists := snap.lookup(sqlText, hash); exists &&
-			slot.entry.matchesPublished(generation, cache) &&
+			slot.entry.matchesPublished(generation, statsEpoch, cache) &&
 			slot.entry.hasAggregates == hasAggs &&
 			slot.entry.groupLocal == bound.groupLocal &&
 			(!hasAggs || slot.entry.statDigest == statDigest) {
@@ -225,7 +248,7 @@ func (e *Executor) publishPhysical(
 
 	// Re-check under lock to avoid duplicate allocations on concurrent cold misses.
 	if existing, exists := e.planCache[sqlText]; exists &&
-		existing.matchesPublished(generation, cache) &&
+		existing.matchesPublished(generation, statsEpoch, cache) &&
 		existing.hasAggregates == hasAggs &&
 		existing.groupLocal == bound.groupLocal &&
 		(!hasAggs || existing.statDigest == statDigest) {
@@ -237,6 +260,7 @@ func (e *Executor) publishPhysical(
 	key := strings.Clone(sqlText)
 	entry := executorPlanEntry{
 		generation:        generation,
+		statsEpoch:        statsEpoch,
 		routeKind:         cache.routeKind,
 		targets:           slices.Clone(cache.targets),
 		maxAggregateBytes: cache.maxAggregateBytes,
@@ -384,6 +408,7 @@ func snapshotCatalogDigest(snap *Snapshot, route distribution.Route) uint64 {
 	h := uint64(offset64)
 	mix := func(v uint64) { h = (h ^ v) * prime64 }
 	if snap != nil {
+		mix(snap.StatsEpoch())
 		var zeroSeed maphash.Seed
 		if snap.planSeed != zeroSeed {
 			mix(maphash.String(snap.planSeed, string(route.Distribution)))

@@ -289,7 +289,7 @@ func (e *Executor) routeContextCached(
 	// match. Aggregate and grouped shapes remain per-query because their memory
 	// admission also depends on grouping state.
 	cacheable := cache != nil && len(bound.aggregates) == 0 && len(bound.groupKeys) == 0
-	if cacheable && cache.generation == snap.Generation() && cache.physical != nil &&
+	if cacheable && cache.generation == snap.Generation() && cache.statsEpoch == snap.StatsEpoch() && cache.physical != nil &&
 		cache.routeKind == route.Kind && cache.maxAggregateBytes == maxAggregateBytes &&
 		slices.Equal(cache.targets, route.Targets) {
 		physical, planning = cache.physical, cache.planning
@@ -299,6 +299,7 @@ func (e *Executor) routeContextCached(
 			return nil, err
 		}
 		if cacheable {
+			cache.statsEpoch = snap.StatsEpoch()
 			cache.routeKind = route.Kind
 			cache.targets = slices.Clone(route.Targets)
 			cache.maxAggregateBytes = maxAggregateBytes

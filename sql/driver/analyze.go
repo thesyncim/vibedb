@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -231,13 +232,44 @@ func (c *colStatsAccumulator) observeValue(raw []byte, kind byte) {
 	}
 }
 
+func validateAnalyzeColumns(table string, meta *tableMeta, cols []string) error {
+	if len(cols) == 0 || meta == nil {
+		return nil
+	}
+	declared := make(map[string]struct{})
+	if meta.Schema != nil {
+		for i := range meta.Schema.Fields {
+			p := meta.Schema.Fields[i].Path
+			if len(p) > 1 && p[0] == '/' && strings.IndexByte(p[1:], '/') < 0 {
+				declared[p[1:]] = struct{}{}
+			}
+		}
+	}
+	if meta.MaterializedView != nil {
+		for _, out := range meta.MaterializedView.Outputs {
+			declared[out] = struct{}{}
+		}
+	}
+	if len(declared) == 0 {
+		return nil
+	}
+	for _, col := range cols {
+		if _, ok := declared[col]; !ok {
+			return fmt.Errorf("%w: column %q of relation %q does not exist", query.ErrUndefinedColumn, col, table)
+		}
+	}
+	return nil
+}
+
 func computeTableStats(
 	ctx context.Context,
 	meta *tableMeta,
 	snapshot *durable.Snapshot,
+	selectedColumns ...string,
 ) (*TableStats, error) {
 	var cols []colStatsAccumulator
 	colIndex := make(map[string]int, 16)
+	restrictCols := len(selectedColumns) > 0
 
 	addCol := func(name string, priorRows uint64) int {
 		if idx, ok := colIndex[name]; ok {
@@ -256,8 +288,12 @@ func computeTableStats(
 		return idx
 	}
 
-	// Pre-seed declared top-level columns from schema or materialized view outputs.
-	if meta != nil {
+	if restrictCols {
+		for _, col := range selectedColumns {
+			addCol(col, 0)
+		}
+	} else if meta != nil {
+		// Pre-seed declared top-level columns from schema or materialized view outputs.
 		if meta.Schema != nil {
 			for i := range meta.Schema.Fields {
 				p := meta.Schema.Fields[i].Path
@@ -286,6 +322,9 @@ func computeTableStats(
 			scanTopLevelJSONObject(doc, func(key, rawVal []byte, kind byte) {
 				idx, ok := colIndex[string(key)]
 				if !ok {
+					if restrictCols {
+						return
+					}
 					idx = addCol(string(key), rowCount)
 					if idx < 0 {
 						return
@@ -524,6 +563,10 @@ func (c *conn) execAnalyze(
 				ErrMaterializedViewNotPopulated, analyze.Table,
 			)
 		}
+		if err := validateAnalyzeColumns(analyze.Table, t.meta, analyze.Columns); err != nil {
+			c.db.mu.RUnlock()
+			return nil, err
+		}
 		targetNames = []string{analyze.Table}
 	} else {
 		targetNames = make([]string, 0, len(c.db.tables))
@@ -560,7 +603,7 @@ func (c *conn) execAnalyze(
 		if snapErr != nil {
 			return nil, snapErr
 		}
-		stats, statsErr := computeTableStats(ctx, metaCopy, snapshot)
+		stats, statsErr := computeTableStats(ctx, metaCopy, snapshot, analyze.Columns...)
 		if snapshot != nil {
 			if closeErr := snapshot.Close(); closeErr != nil && statsErr == nil {
 				statsErr = closeErr
@@ -568,6 +611,9 @@ func (c *conn) execAnalyze(
 		}
 		if statsErr != nil {
 			return nil, statsErr
+		}
+		if len(analyze.Columns) > 0 && metaCopy != nil && metaCopy.Stats != nil {
+			stats = mergePartialEmbeddedTableStats(metaCopy.Stats, stats)
 		}
 		computed[name] = stats
 	}
@@ -612,6 +658,31 @@ func (c *conn) execAnalyze(
 		return nil, persistErr
 	}
 	return result{}, nil
+}
+
+func mergePartialEmbeddedTableStats(existing, updated *TableStats) *TableStats {
+	if existing == nil || len(existing.Columns) == 0 {
+		return updated
+	}
+	byName := make(map[string]ColumnStats, len(existing.Columns)+len(updated.Columns))
+	for _, c := range existing.Columns {
+		byName[c.Name] = c
+	}
+	for _, c := range updated.Columns {
+		byName[c.Name] = c
+	}
+	mergedCols := make([]ColumnStats, 0, len(byName))
+	for _, c := range byName {
+		mergedCols = append(mergedCols, c)
+	}
+	sort.Slice(mergedCols, func(i, j int) bool {
+		return mergedCols[i].Name < mergedCols[j].Name
+	})
+	return &TableStats{
+		RowCount:        updated.RowCount,
+		UpdatedUnixNano: updated.UpdatedUnixNano,
+		Columns:         mergedCols,
+	}
 }
 
 // TableStats returns a snapshot copy of the persisted ANALYZE statistics for

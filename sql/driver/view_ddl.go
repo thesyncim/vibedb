@@ -145,7 +145,11 @@ func (c *conn) prepareViewDDL(
 				return nil, err
 			}
 			_, viewExists := c.db.catalog.Views[tree.AnalyzeStmt.Table]
-			_, tableExists := c.db.tables[tree.AnalyzeStmt.Table]
+			tbl, tableExists := c.db.tables[tree.AnalyzeStmt.Table]
+			var metaCopy *tableMeta
+			if tableExists && tbl != nil {
+				metaCopy = cloneTableMeta(tbl.meta)
+			}
 			c.db.mu.RUnlock()
 			if viewExists {
 				return nil, &wrongObjectTypeError{
@@ -159,6 +163,9 @@ func (c *conn) prepareViewDDL(
 			}
 			if !tableExists {
 				return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.AnalyzeStmt.Table)
+			}
+			if err := validateAnalyzeColumns(tree.AnalyzeStmt.Table, metaCopy, tree.AnalyzeStmt.Columns); err != nil {
+				return nil, err
 			}
 		}
 	default:

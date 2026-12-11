@@ -244,6 +244,11 @@ func (transaction *tx) materializeTable(
 		if err != nil {
 			return err
 		}
+	} else {
+		// A borrowed spare shell may retain a closed snapshot handle from a
+		// previous table; clear it so an unmaterialized empty table never
+		// masquerades as a live durable snapshot.
+		state.snapshot = nil
 	}
 	if transaction.readOnly {
 		transaction.tables[name] = state

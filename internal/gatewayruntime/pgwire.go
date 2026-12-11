@@ -57,6 +57,7 @@ type PGEndpointOptions struct {
 	StatementTimeout                time.Duration
 	DistributedTxn                  *distributedtxn.InteractiveCoordinator
 	ViewStore                       gateway.DistributedViewStore
+	StatsStore                      gateway.DistributedStatisticsStore
 }
 
 func validatePGEndpointOptions(opts PGEndpointOptions) error {
@@ -148,6 +149,7 @@ func startGatewayPostgreSQLWithOptions(
 		Write:          write,
 		DistributedTxn: opts.DistributedTxn,
 		ViewStore:      opts.ViewStore,
+		StatsStore:     opts.StatsStore,
 	}
 	if len(ddl) == 1 {
 		backend.DDL = ddl[0]
