@@ -192,13 +192,7 @@ func TestPGWireClusterCopyFromStreamingChunks(t *testing.T) {
 // an autocommit side effect would survive the ROLLBACK the client issues.
 func TestPGWireTransactionRefusesUnstageableStatementWithoutAutocommit(t *testing.T) {
 	statements := []string{
-		`INSERT INTO messages (id, n) SELECT id, n FROM messages`,
-		`INSERT INTO messages (id, n) VALUES ('%s', 1) ON CONFLICT (id) DO UPDATE SET "$doc" = EXCLUDED."$doc"`,
-		`DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE n > 0)`,
-		`DELETE FROM messages WHERE n = (SELECT MAX(n) FROM messages)`,
-		`DELETE FROM messages USING messages other WHERE messages.id = other.id`,
-		`UPDATE messages SET n = other.n FROM messages other WHERE messages.id = other.id`,
-		`UPDATE messages SET n = 1 WHERE EXISTS (SELECT 1 FROM messages other WHERE other.n > 0)`,
+		`INSERT INTO messages (id, n) SELECT id, n FROM messages ON CONFLICT (id) DO UPDATE SET n = 1`,
 		`EXPLAIN ANALYZE SELECT id FROM messages`,
 	}
 	for _, first := range []bool{true, false} {
@@ -211,26 +205,69 @@ func TestPGWireTransactionRefusesUnstageableStatementWithoutAutocommit(t *testin
 				if !first {
 					wireRequireOK(t, client.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 7)`, h.rightKey)), 'T')
 				}
-				text := statement
-				if strings.Contains(text, "%s") {
-					text = fmt.Sprintf(text, h.leftKey)
-				}
-				refused := client.query(t, text)
+				refused := client.query(t, statement)
 				if got := wireErrorSQLState(t, refused); got != "0A000" {
-					t.Fatalf("%s: SQLSTATE %s, want 0A000: %q", text, got, refused['E'])
+					t.Fatalf("%s: SQLSTATE %s, want 0A000: %q", statement, got, refused['E'])
 				}
 				if got := wireReadyStatus(t, refused); got != 'E' {
-					t.Fatalf("%s: ReadyForQuery %q, want failed transaction", text, got)
+					t.Fatalf("%s: ReadyForQuery %q, want failed transaction", statement, got)
 				}
 				if got := wireErrorSQLState(t, client.query(t, `SELECT id FROM messages`)); got != "25P02" {
 					t.Fatalf("statement after refusal: SQLSTATE %s, want 25P02", got)
 				}
 				wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
 				if got := writes.Load(); got != 0 {
+					t.Fatalf("%s reached the autocommit write path %d times inside BEGIN", statement, got)
+				}
+				if h.participants.PendingIntentCount(h.leftGroup) != 0 || h.participants.PendingIntentCount(h.rightGroup) != 0 {
+					t.Fatalf("%s left intents behind after ROLLBACK", statement)
+				}
+			})
+		}
+	}
+}
+
+// Complex DML shapes (INSERT...SELECT, ON CONFLICT DO UPDATE, UPDATE...FROM,
+// DELETE...USING, subquery WHERE) must stage inside the interactive
+// transaction, never leak to the autocommit write path, and vanish completely
+// on ROLLBACK.
+func TestPGWireTransactionStagesComplexDMLWithoutAutocommit(t *testing.T) {
+	statements := []string{
+		`INSERT INTO messages (id, n) SELECT id, n FROM messages WHERE n > 100`,
+		`INSERT INTO messages (id, n) VALUES ('%s', 1) ON CONFLICT (id) DO UPDATE SET "$doc" = EXCLUDED."$doc"`,
+		`DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE n > 0)`,
+		`DELETE FROM messages WHERE n = (SELECT MAX(n) FROM messages)`,
+		`DELETE FROM messages USING messages other WHERE messages.id = other.id`,
+		`UPDATE messages SET n = other.n FROM messages other WHERE messages.id = other.id`,
+		`UPDATE messages SET n = 1 WHERE EXISTS (SELECT 1 FROM messages other WHERE other.n > 0)`,
+	}
+	for _, first := range []bool{true, false} {
+		for idx, statement := range statements {
+			name := fmt.Sprintf("first=%v/%d-%s", first, idx, strings.Fields(statement)[0])
+			t.Run(name, func(t *testing.T) {
+				h, server, writes := newTxBoundaryServer(t)
+				client := openSQLDiagnosticWireSession(t, server)
+				wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+				if !first {
+					wireRequireOK(t, client.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 7)`, h.rightKey)), 'T')
+				}
+				text := statement
+				if strings.Contains(text, "%s") {
+					text = fmt.Sprintf(text, h.leftKey)
+				}
+				wireRequireOK(t, client.query(t, text), 'T')
+				wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
+				if got := writes.Load(); got != 0 {
 					t.Fatalf("%s reached the autocommit write path %d times inside BEGIN", text, got)
 				}
 				if h.participants.PendingIntentCount(h.leftGroup) != 0 || h.participants.PendingIntentCount(h.rightGroup) != 0 {
 					t.Fatalf("%s left intents behind after ROLLBACK", text)
+				}
+				wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+				rows := wireRows(t, client.query(t, `SELECT id FROM messages`))
+				wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
+				if len(rows) != 0 {
+					t.Fatalf("%s leaked %d rows past ROLLBACK: %v", text, len(rows), rows)
 				}
 			})
 		}

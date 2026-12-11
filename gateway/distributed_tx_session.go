@@ -567,152 +567,399 @@ func (s *DistributedTxSession) execInsert(
 	}
 	table := parsed.Table()
 	pkPointer, _, maxDocBytes := s.tableMeta(snap, table)
-
-	docs := make([][]byte, 0, len(insert.Rows))
 	constraints := snap.declaredTableConstraints(table)
-	if len(insert.Columns) != 0 {
-		encoder, err := driver.PrepareFlatInsertEncoder(insert)
-		if err != nil {
-			return driver.Result{}, nil, err
-		}
-		for i := range insert.Rows {
-			doc, err := encoder.Encode(&insert.Rows[i], args, maxDocBytes)
-			if err != nil {
-				return driver.Result{}, nil, err
-			}
-			if constraints.HasDefaults() {
-				doc, err = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, s.executor.clusterIDGen())
-				if err != nil {
-					return driver.Result{}, nil, err
-				}
-			}
-			doc, err = vibejson.AppendCanonicalize(nil, doc)
-			if err != nil {
-				return driver.Result{}, nil, err
-			}
-			if constraints.HasChecks() {
-				if err := constraints.ValidateCheck(doc); err != nil {
-					return driver.Result{}, nil, err
-				}
-			}
-			docs = append(docs, doc)
-		}
-	} else {
-		dml, err := query.PrepareParsedDML(text, parsed)
+
+	globalIndexes, err := compileTableGlobalIndexes(snap, table)
+	if err != nil {
+		return driver.Result{}, nil, err
+	}
+	conflictTarget, err := resolveDistributedConflictTarget(table, pkPointer, insert, globalIndexes)
+	if err != nil {
+		return driver.Result{}, nil, err
+	}
+
+	var dml *query.DMLStatement
+	if insert.Source != nil || len(insert.Columns) == 0 || insert.OnConflictUpdate != nil {
+		dml, err = query.PrepareParsedDML(text, parsed)
 		if err != nil {
 			return driver.Result{}, nil, err
 		}
 		defer dml.Release()
+	}
+	if insert.OnConflictUpdate != nil {
+		if err := constraints.ValidateUpdateAssignments(insert.OnConflictUpdate.Assignments); err != nil {
+			return driver.Result{}, nil, err
+		}
+		if err := dml.ValidateConflictUpdateExpressionBindings(args); err != nil {
+			return driver.Result{}, nil, err
+		}
+	}
+
+	var docs [][]byte
+	switch {
+	case insert.Source != nil:
+		docs, err = s.materializeInteractiveInsertSelectDocs(ctx, dml, insert, args, maxDocBytes, constraints)
+		if err != nil {
+			return driver.Result{}, nil, err
+		}
+	case len(insert.Columns) != 0:
+		docs = make([][]byte, 0, len(insert.Rows))
+		encoder, encErr := driver.PrepareFlatInsertEncoder(insert)
+		if encErr != nil {
+			return driver.Result{}, nil, encErr
+		}
+		for i := range insert.Rows {
+			doc, rowErr := encoder.Encode(&insert.Rows[i], args, maxDocBytes)
+			if rowErr != nil {
+				return driver.Result{}, nil, rowErr
+			}
+			if constraints.HasDefaults() {
+				doc, rowErr = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, s.executor.clusterIDGen())
+				if rowErr != nil {
+					return driver.Result{}, nil, rowErr
+				}
+			}
+			doc, rowErr = vibejson.AppendCanonicalize(nil, doc)
+			if rowErr != nil {
+				return driver.Result{}, nil, rowErr
+			}
+			if constraints.HasChecks() {
+				if chkErr := constraints.ValidateCheck(doc); chkErr != nil {
+					return driver.Result{}, nil, chkErr
+				}
+			}
+			docs = append(docs, doc)
+		}
+	default:
+		docs = make([][]byte, 0, len(insert.Rows))
 		for i := range insert.Rows {
 			if len(insert.Rows[i].Values) != 1 {
 				return driver.Result{}, nil, ErrPlanParameters
 			}
-			doc, err := dml.Document(insert.Rows[i].Values[0], args)
-			if err != nil {
-				return driver.Result{}, nil, err
+			doc, rowErr := dml.Document(insert.Rows[i].Values[0], args)
+			if rowErr != nil {
+				return driver.Result{}, nil, rowErr
 			}
 			if constraints.HasDefaults() {
-				doc, err = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, s.executor.clusterIDGen())
-				if err != nil {
-					return driver.Result{}, nil, err
+				doc, rowErr = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, s.executor.clusterIDGen())
+				if rowErr != nil {
+					return driver.Result{}, nil, rowErr
 				}
 			}
-			doc, err = vibejson.AppendCanonicalize(nil, doc)
-			if err != nil {
-				return driver.Result{}, nil, err
+			doc, rowErr = vibejson.AppendCanonicalize(nil, doc)
+			if rowErr != nil {
+				return driver.Result{}, nil, rowErr
 			}
 			if constraints.HasChecks() {
-				if err := constraints.ValidateCheck(doc); err != nil {
-					return driver.Result{}, nil, err
+				if chkErr := constraints.ValidateCheck(doc); chkErr != nil {
+					return driver.Result{}, nil, chkErr
 				}
 			}
 			docs = append(docs, doc)
 		}
 	}
-	if len(constraints.ForeignKeys()) != 0 {
-		if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, docs); err != nil {
-			return driver.Result{}, nil, err
-		}
+	if len(docs) == 0 {
+		return driver.Result{}, nil, nil
 	}
 
 	type preparedInsertRow struct {
 		groupID uint64
 		key     []byte
+		pk      string
 		doc     []byte
 	}
 	preparedRows := make([]preparedInsertRow, 0, len(docs))
 	for _, doc := range docs {
-		scalar, pkStr, err := extractDistributedPrimaryKey(doc, pkPointer)
-		if err != nil {
-			return driver.Result{}, nil, err
+		scalar, pkStr, pkErr := extractDistributedPrimaryKey(doc, pkPointer)
+		if pkErr != nil {
+			return driver.Result{}, nil, pkErr
 		}
-		groupID, _, err := s.routeTableScalar(snap, table, scalar)
-		if err != nil {
-			return driver.Result{}, nil, err
+		groupID, _, routeErr := s.routeTableScalar(snap, table, scalar)
+		if routeErr != nil {
+			return driver.Result{}, nil, routeErr
 		}
 		preparedRows = append(preparedRows, preparedInsertRow{
 			groupID: groupID,
 			key:     EncodeDistributedKey(table, pkStr),
+			pk:      pkStr,
 			doc:     doc,
 		})
 	}
-	// Pre-check existing keys in batched per-group RPCs when inserting multiple
-	// rows instead of issuing N sequential ReadPoint RPCs.
-	existsBefore := make([]bool, len(preparedRows))
-	if len(preparedRows) == 1 {
-		_, found, err := s.txn.Read(ctx, preparedRows[0].groupID, preparedRows[0].key)
-		if err != nil {
-			return driver.Result{}, nil, wrapDistributedTxError(err)
+
+	var (
+		affected          int64
+		returningDocs     [][]byte
+		fkCheckDocs       [][]byte
+		parentUpdates     []parentUpdateDocs
+		gidxWS            GlobalIndexWorkspace
+		wantReturning     = parsed.ReturnsRows()
+		hasOutgoingFKs    = len(constraints.ForeignKeys()) != 0
+		hasReferencingFKs = len(snap.referencingForeignKeys(table)) != 0
+	)
+
+	if !insert.HasConflictAction() {
+		// Pre-check existing keys in batched per-group RPCs when inserting
+		// multiple rows instead of issuing N sequential ReadPoint RPCs.
+		existsBefore := make([]bool, len(preparedRows))
+		if len(preparedRows) == 1 {
+			_, found, readErr := s.txn.Read(ctx, preparedRows[0].groupID, preparedRows[0].key)
+			if readErr != nil {
+				return driver.Result{}, nil, wrapDistributedTxError(readErr)
+			}
+			existsBefore[0] = found
+		} else if len(preparedRows) > 1 {
+			byGroup := make(map[uint64][]int)
+			groupOrder := make([]uint64, 0, 4)
+			for i, r := range preparedRows {
+				if _, seen := byGroup[r.groupID]; !seen {
+					groupOrder = append(groupOrder, r.groupID)
+				}
+				byGroup[r.groupID] = append(byGroup[r.groupID], i)
+			}
+			for _, gid := range groupOrder {
+				idxs := byGroup[gid]
+				keys := make([][]byte, len(idxs))
+				for j, rowIdx := range idxs {
+					keys[j] = preparedRows[rowIdx].key
+				}
+				_, founds, readErr := s.txn.ReadBatch(ctx, gid, keys)
+				if readErr != nil {
+					return driver.Result{}, nil, wrapDistributedTxError(readErr)
+				}
+				for j, rowIdx := range idxs {
+					existsBefore[rowIdx] = founds[j]
+				}
+			}
 		}
-		existsBefore[0] = found
-	} else if len(preparedRows) > 1 {
-		byGroup := make(map[uint64][]int)
-		groupOrder := make([]uint64, 0, 4)
+
+		insertedKeys := make(map[string]struct{}, len(preparedRows))
 		for i, r := range preparedRows {
-			if _, seen := byGroup[r.groupID]; !seen {
-				groupOrder = append(groupOrder, r.groupID)
+			kstr := string(r.key)
+			_, dupInBatch := insertedKeys[kstr]
+			if existsBefore[i] || dupInBatch {
+				return driver.Result{}, nil, driver.ErrDuplicatePrimaryKey
 			}
-			byGroup[r.groupID] = append(byGroup[r.groupID], i)
+			if len(globalIndexes) > 0 {
+				if gErr := s.stageGlobalIndexInsert(ctx, table, globalIndexes, r.doc, &gidxWS); gErr != nil {
+					return driver.Result{}, nil, gErr
+				}
+			}
+			if putErr := s.txn.Put(ctx, r.groupID, r.key, r.doc); putErr != nil {
+				return driver.Result{}, nil, wrapDistributedTxError(putErr)
+			}
+			insertedKeys[kstr] = struct{}{}
+			if hasOutgoingFKs {
+				fkCheckDocs = append(fkCheckDocs, r.doc)
+			}
+			if wantReturning {
+				returningDocs = append(returningDocs, r.doc)
+			}
+			affected++
 		}
-		for _, gid := range groupOrder {
-			idxs := byGroup[gid]
-			keys := make([][]byte, len(idxs))
-			for j, rowIdx := range idxs {
-				keys[j] = preparedRows[rowIdx].key
+	} else if insert.OnConflictDoNothing {
+		for _, r := range preparedRows {
+			switch conflictTarget.kind {
+			case distributedConflictTargetImplicit:
+				_, pkExists, readErr := s.txn.Read(ctx, r.groupID, r.key)
+				if readErr != nil {
+					return driver.Result{}, nil, wrapDistributedTxError(readErr)
+				}
+				if pkExists {
+					continue
+				}
+				if len(globalIndexes) > 0 {
+					uqConflict, uqErr := s.anyUniqueGlobalIndexConflict(ctx, table, globalIndexes, r.doc, &gidxWS)
+					if uqErr != nil {
+						return driver.Result{}, nil, uqErr
+					}
+					if uqConflict {
+						continue
+					}
+				}
+			case distributedConflictTargetPrimaryKey:
+				_, pkExists, readErr := s.txn.Read(ctx, r.groupID, r.key)
+				if readErr != nil {
+					return driver.Result{}, nil, wrapDistributedTxError(readErr)
+				}
+				if pkExists {
+					continue
+				}
+			case distributedConflictTargetUniqueIndex:
+				_, _, uqConflict, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, &gidxWS)
+				if uqErr != nil {
+					return driver.Result{}, nil, uqErr
+				}
+				if uqConflict {
+					continue
+				}
+				_, pkExists, readErr := s.txn.Read(ctx, r.groupID, r.key)
+				if readErr != nil {
+					return driver.Result{}, nil, wrapDistributedTxError(readErr)
+				}
+				if pkExists {
+					return driver.Result{}, nil, driver.ErrDuplicatePrimaryKey
+				}
 			}
-			_, founds, err := s.txn.ReadBatch(ctx, gid, keys)
-			if err != nil {
-				return driver.Result{}, nil, wrapDistributedTxError(err)
+			if len(globalIndexes) > 0 {
+				if gErr := s.stageGlobalIndexInsert(ctx, table, globalIndexes, r.doc, &gidxWS); gErr != nil {
+					return driver.Result{}, nil, gErr
+				}
 			}
-			for j, rowIdx := range idxs {
-				existsBefore[rowIdx] = founds[j]
+			if putErr := s.txn.Put(ctx, r.groupID, r.key, r.doc); putErr != nil {
+				return driver.Result{}, nil, wrapDistributedTxError(putErr)
+			}
+			if hasOutgoingFKs {
+				fkCheckDocs = append(fkCheckDocs, r.doc)
+			}
+			if wantReturning {
+				returningDocs = append(returningDocs, r.doc)
+			}
+			affected++
+		}
+	} else if insert.OnConflictUpdate != nil {
+		var exprExec *query.Exec
+		if dml != nil && dml.HasConflictUpdateExpressions() {
+			exprExec = &query.Exec{}
+			defer exprExec.Release()
+		}
+		touchedPKs := make(map[string]struct{}, len(preparedRows))
+		for _, r := range preparedRows {
+			var (
+				isConflict    bool
+				targetGroupID uint64
+				targetKey     []byte
+				targetPK      string
+				existingDoc   []byte
+			)
+			if conflictTarget.kind == distributedConflictTargetUniqueIndex {
+				existScalar, existPK, uqHit, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, &gidxWS)
+				if uqErr != nil {
+					return driver.Result{}, nil, uqErr
+				}
+				if uqHit {
+					existGroupID, _, routeErr := s.routeTableScalar(snap, table, existScalar)
+					if routeErr != nil {
+						return driver.Result{}, nil, routeErr
+					}
+					existKey := EncodeDistributedKey(table, existPK)
+					existDoc, existFound, readErr := s.txn.Read(ctx, existGroupID, existKey)
+					if readErr != nil {
+						return driver.Result{}, nil, wrapDistributedTxError(readErr)
+					}
+					if existFound {
+						isConflict = true
+						targetGroupID = existGroupID
+						targetKey = existKey
+						targetPK = existPK
+						existingDoc = existDoc
+					}
+				}
+				if !isConflict {
+					_, pkExists, readErr := s.txn.Read(ctx, r.groupID, r.key)
+					if readErr != nil {
+						return driver.Result{}, nil, wrapDistributedTxError(readErr)
+					}
+					if pkExists {
+						return driver.Result{}, nil, driver.ErrDuplicatePrimaryKey
+					}
+				}
+			} else {
+				existDoc, pkExists, readErr := s.txn.Read(ctx, r.groupID, r.key)
+				if readErr != nil {
+					return driver.Result{}, nil, wrapDistributedTxError(readErr)
+				}
+				if pkExists {
+					isConflict = true
+					targetGroupID = r.groupID
+					targetKey = r.key
+					targetPK = r.pk
+					existingDoc = existDoc
+				}
+			}
+
+			if isConflict {
+				if _, dup := touchedPKs[targetPK]; dup {
+					return driver.Result{}, nil, driver.ErrUpsertCardinality
+				}
+				updatedDoc, matched, matErr := materializeInteractiveConflictUpdate(
+					dml, exprExec, insert.OnConflictUpdate,
+					existingDoc, r.doc, args, maxDocBytes,
+					constraints, s.executor.clusterIDGen(),
+				)
+				if matErr != nil {
+					return driver.Result{}, nil, matErr
+				}
+				if !matched {
+					continue
+				}
+				_, updatedPK, pkErr := extractDistributedPrimaryKey(updatedDoc, pkPointer)
+				if pkErr != nil {
+					return driver.Result{}, nil, pkErr
+				}
+				if updatedPK != targetPK {
+					return driver.Result{}, nil, driver.ErrUpdatePrimaryKey
+				}
+				if len(globalIndexes) > 0 {
+					updRow := stagedRowUpdate{
+						row: distributedCandidateRow{
+							groupID: targetGroupID,
+							key:     targetKey,
+							pk:      targetPK,
+							doc:     existingDoc,
+						},
+						newDoc: updatedDoc,
+					}
+					if gErr := s.stageGlobalIndexUpdates(ctx, table, globalIndexes, []stagedRowUpdate{updRow}); gErr != nil {
+						return driver.Result{}, nil, gErr
+					}
+				}
+				if putErr := s.txn.Put(ctx, targetGroupID, targetKey, updatedDoc); putErr != nil {
+					return driver.Result{}, nil, wrapDistributedTxError(putErr)
+				}
+				touchedPKs[targetPK] = struct{}{}
+				if hasOutgoingFKs {
+					fkCheckDocs = append(fkCheckDocs, updatedDoc)
+				}
+				if hasReferencingFKs {
+					parentUpdates = append(parentUpdates, parentUpdateDocs{oldDoc: existingDoc, newDoc: updatedDoc})
+				}
+				if wantReturning {
+					returningDocs = append(returningDocs, updatedDoc)
+				}
+				affected++
+			} else {
+				if _, dup := touchedPKs[r.pk]; dup {
+					return driver.Result{}, nil, driver.ErrUpsertCardinality
+				}
+				if len(globalIndexes) > 0 {
+					if gErr := s.stageGlobalIndexInsert(ctx, table, globalIndexes, r.doc, &gidxWS); gErr != nil {
+						return driver.Result{}, nil, gErr
+					}
+				}
+				if putErr := s.txn.Put(ctx, r.groupID, r.key, r.doc); putErr != nil {
+					return driver.Result{}, nil, wrapDistributedTxError(putErr)
+				}
+				touchedPKs[r.pk] = struct{}{}
+				if hasOutgoingFKs {
+					fkCheckDocs = append(fkCheckDocs, r.doc)
+				}
+				if wantReturning {
+					returningDocs = append(returningDocs, r.doc)
+				}
+				affected++
 			}
 		}
 	}
 
-	var (
-		affected      int64
-		returningDocs [][]byte
-	)
-	wantReturning := parsed.ReturnsRows()
-	insertedKeys := make(map[string]struct{}, len(preparedRows))
-	for i, r := range preparedRows {
-		kstr := string(r.key)
-		_, dupInBatch := insertedKeys[kstr]
-		if existsBefore[i] || dupInBatch {
-			if insert.OnConflictDoNothing {
-				continue
-			}
-			return driver.Result{}, nil, driver.ErrDuplicatePrimaryKey
+	if len(fkCheckDocs) > 0 {
+		if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, fkCheckDocs); err != nil {
+			return driver.Result{}, nil, err
 		}
-		if err := s.txn.Put(ctx, r.groupID, r.key, r.doc); err != nil {
-			return driver.Result{}, nil, wrapDistributedTxError(err)
+	}
+	if len(parentUpdates) > 0 {
+		if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, table, parentUpdates, 0); err != nil {
+			return driver.Result{}, nil, err
 		}
-		insertedKeys[kstr] = struct{}{}
-		if wantReturning {
-			returningDocs = append(returningDocs, r.doc)
-		}
-		affected++
 	}
 	return driver.Result{RowsAffected: affected}, returningDocs, nil
 }
@@ -730,119 +977,163 @@ func (s *DistributedTxSession) execUpdate(
 	}
 	table := parsed.Table()
 	pkPointer, pkCol, maxDocBytes := s.tableMeta(snap, table)
-
-	candidates, err := s.selectDMLCandidates(ctx, snap, table, pkPointer, pkCol, update.Filter, args)
-	if err != nil {
-		return driver.Result{}, nil, err
-	}
-	if len(candidates) == 0 {
-		return driver.Result{}, nil, nil
-	}
-
-	dml, err := query.PrepareParsedDML(text, parsed)
-	if err != nil {
-		return driver.Result{}, nil, err
-	}
-	defer dml.Release()
-
-	matched, err := filterDistributedCandidates(dml, candidates, args)
-	if err != nil {
-		return driver.Result{}, nil, err
-	}
-	if len(matched) == 0 {
-		return driver.Result{}, nil, nil
-	}
-
-	var exprExec *query.Exec
-	if dml.HasUpdateExpressions() {
-		exprExec = &query.Exec{}
-		defer exprExec.Release()
-	}
-
-	var (
-		affected      int64
-		returningDocs [][]byte
-		updatedDocs   [][]byte
-		parentUpdates []parentUpdateDocs
-	)
 	constraints := snap.declaredTableConstraints(table)
-	hasOutgoingFKs := len(constraints.ForeignKeys()) != 0
-	hasReferencingFKs := len(snap.referencingForeignKeys(table)) != 0
-	wantReturning := parsed.ReturnsRows()
-	for _, row := range matched {
-		if err := constraints.ValidateUpdateAssignments(update.Assignments); err != nil {
+	if err := constraints.ValidateUpdateAssignments(update.Assignments); err != nil {
+		return driver.Result{}, nil, err
+	}
+	globalIndexes, err := compileTableGlobalIndexes(snap, table)
+	if err != nil {
+		return driver.Result{}, nil, err
+	}
+
+	var stagedUpdates []stagedRowUpdate
+	isJoinUpdate := update.Filter != nil && (len(update.Filter.From) > 1 || update.Filter.With != nil)
+	if isJoinUpdate && len(update.Assignments) > 0 {
+		stagedUpdates, err = s.evalDistributedUpdateFromJoin(
+			ctx, snap, table, pkPointer, maxDocBytes, update, text, args, constraints,
+		)
+		if err != nil {
 			return driver.Result{}, nil, err
 		}
-		var newDoc []byte
-		if len(update.Assignments) == 0 {
-			doc, err := dml.Document(update.Doc, args)
-			if err != nil {
-				return driver.Result{}, nil, err
-			}
-			if constraints.HasGenerated() {
-				doc, err = constraints.ApplyGenerated(doc, maxDocBytes)
-				if err != nil {
-					return driver.Result{}, nil, err
-				}
-			}
-			newDoc, err = vibejson.AppendCanonicalize(nil, doc)
-			if err != nil {
-				return driver.Result{}, nil, err
-			}
-		} else if exprExec != nil {
-			doc, err := driver.MaterializePreparedUpdateAssignmentsWithDefaults(dml, exprExec, row.doc, args, maxDocBytes, constraints, s.executor.clusterIDGen())
-			if err != nil {
-				return driver.Result{}, nil, err
-			}
-			if constraints.HasGenerated() {
-				doc, err = constraints.ApplyGenerated(doc, maxDocBytes)
-				if err != nil {
-					return driver.Result{}, nil, err
-				}
-			}
-			newDoc, err = vibejson.AppendCanonicalize(nil, doc)
+	} else {
+		var matched []distributedCandidateRow
+		if updateNeedsSelectEvaluation(update) {
+			matched, err = s.selectDistributedMutationCandidates(
+				ctx, snap, table, pkPointer, text, update.Pos,
+				update.Filter, update.OrderBy, update.Limit, args,
+			)
 			if err != nil {
 				return driver.Result{}, nil, err
 			}
 		} else {
-			doc, err := driver.ApplyColumnAssignmentsWithDefaults(row.doc, update.Assignments, args, maxDocBytes, constraints, s.executor.clusterIDGen())
+			candidates, candErr := s.selectDMLCandidates(ctx, snap, table, pkPointer, pkCol, update.Filter, args)
+			if candErr != nil {
+				return driver.Result{}, nil, candErr
+			}
+			if len(candidates) == 0 {
+				return driver.Result{}, nil, nil
+			}
+			filterDML, prepErr := query.PrepareParsedDML(text, parsed)
+			if prepErr != nil {
+				return driver.Result{}, nil, prepErr
+			}
+			defer filterDML.Release()
+			matched, err = filterDistributedCandidates(filterDML, candidates, args)
 			if err != nil {
 				return driver.Result{}, nil, err
 			}
-			if constraints.HasGenerated() {
-				doc, err = constraints.ApplyGenerated(doc, maxDocBytes)
-				if err != nil {
-					return driver.Result{}, nil, err
+		}
+		if len(matched) == 0 {
+			return driver.Result{}, nil, nil
+		}
+
+		dml, prepErr := query.PrepareParsedDML(text, parsed)
+		if prepErr != nil {
+			return driver.Result{}, nil, prepErr
+		}
+		defer dml.Release()
+
+		var exprExec *query.Exec
+		if dml.HasUpdateExpressions() {
+			exprExec = &query.Exec{}
+			defer exprExec.Release()
+		}
+
+		stagedUpdates = make([]stagedRowUpdate, 0, len(matched))
+		for _, row := range matched {
+			var newDoc []byte
+			if len(update.Assignments) == 0 {
+				doc, docErr := dml.Document(update.Doc, args)
+				if docErr != nil {
+					return driver.Result{}, nil, docErr
+				}
+				if constraints.HasGenerated() {
+					doc, docErr = constraints.ApplyGenerated(doc, maxDocBytes)
+					if docErr != nil {
+						return driver.Result{}, nil, docErr
+					}
+				}
+				newDoc, docErr = vibejson.AppendCanonicalize(nil, doc)
+				if docErr != nil {
+					return driver.Result{}, nil, docErr
+				}
+			} else if exprExec != nil {
+				doc, docErr := driver.MaterializePreparedUpdateAssignmentsWithDefaults(dml, exprExec, row.doc, args, maxDocBytes, constraints, s.executor.clusterIDGen())
+				if docErr != nil {
+					return driver.Result{}, nil, docErr
+				}
+				if constraints.HasGenerated() {
+					doc, docErr = constraints.ApplyGenerated(doc, maxDocBytes)
+					if docErr != nil {
+						return driver.Result{}, nil, docErr
+					}
+				}
+				newDoc, docErr = vibejson.AppendCanonicalize(nil, doc)
+				if docErr != nil {
+					return driver.Result{}, nil, docErr
+				}
+			} else {
+				doc, docErr := driver.ApplyColumnAssignmentsWithDefaults(row.doc, update.Assignments, args, maxDocBytes, constraints, s.executor.clusterIDGen())
+				if docErr != nil {
+					return driver.Result{}, nil, docErr
+				}
+				if constraints.HasGenerated() {
+					doc, docErr = constraints.ApplyGenerated(doc, maxDocBytes)
+					if docErr != nil {
+						return driver.Result{}, nil, docErr
+					}
+				}
+				newDoc, docErr = vibejson.AppendCanonicalize(nil, doc)
+				if docErr != nil {
+					return driver.Result{}, nil, docErr
 				}
 			}
-			newDoc, err = vibejson.AppendCanonicalize(nil, doc)
-			if err != nil {
-				return driver.Result{}, nil, err
+			_, newPK, pkErr := extractDistributedPrimaryKey(newDoc, pkPointer)
+			if pkErr != nil {
+				return driver.Result{}, nil, pkErr
 			}
+			if newPK != row.pk {
+				return driver.Result{}, nil, driver.ErrUpdatePrimaryKey
+			}
+			if constraints.HasChecks() {
+				if chkErr := constraints.ValidateCheck(newDoc); chkErr != nil {
+					return driver.Result{}, nil, chkErr
+				}
+			}
+			stagedUpdates = append(stagedUpdates, stagedRowUpdate{row: row, newDoc: newDoc})
 		}
-		_, newPK, err := extractDistributedPrimaryKey(newDoc, pkPointer)
-		if err != nil {
+	}
+
+	if len(stagedUpdates) == 0 {
+		return driver.Result{}, nil, nil
+	}
+	if len(globalIndexes) > 0 {
+		if err := s.stageGlobalIndexUpdates(ctx, table, globalIndexes, stagedUpdates); err != nil {
 			return driver.Result{}, nil, err
 		}
-		if newPK != row.pk {
-			return driver.Result{}, nil, driver.ErrUpdatePrimaryKey
-		}
-		if constraints.HasChecks() {
-			if err := constraints.ValidateCheck(newDoc); err != nil {
-				return driver.Result{}, nil, err
-			}
-		}
-		if err := s.txn.Put(ctx, row.groupID, row.key, newDoc); err != nil {
+	}
+
+	var (
+		affected          int64
+		returningDocs     [][]byte
+		updatedDocs       [][]byte
+		parentUpdates     []parentUpdateDocs
+		hasOutgoingFKs    = len(constraints.ForeignKeys()) != 0
+		hasReferencingFKs = len(snap.referencingForeignKeys(table)) != 0
+		wantReturning     = parsed.ReturnsRows()
+	)
+	for _, u := range stagedUpdates {
+		if err := s.txn.Put(ctx, u.row.groupID, u.row.key, u.newDoc); err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)
 		}
 		if hasOutgoingFKs {
-			updatedDocs = append(updatedDocs, newDoc)
+			updatedDocs = append(updatedDocs, u.newDoc)
 		}
 		if hasReferencingFKs {
-			parentUpdates = append(parentUpdates, parentUpdateDocs{oldDoc: row.doc, newDoc: newDoc})
+			parentUpdates = append(parentUpdates, parentUpdateDocs{oldDoc: u.row.doc, newDoc: u.newDoc})
 		}
 		if wantReturning {
-			returningDocs = append(returningDocs, newDoc)
+			returningDocs = append(returningDocs, u.newDoc)
 		}
 		affected++
 	}
@@ -872,32 +1163,52 @@ func (s *DistributedTxSession) execDelete(
 	}
 	table := parsed.Table()
 	pkPointer, pkCol, _ := s.tableMeta(snap, table)
-
-	candidates, err := s.selectDMLCandidates(ctx, snap, table, pkPointer, pkCol, del.Filter, args)
+	globalIndexes, err := compileTableGlobalIndexes(snap, table)
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
-	if len(candidates) == 0 {
-		return driver.Result{}, nil, nil
+
+	var matched []distributedCandidateRow
+	if deleteNeedsSelectEvaluation(del) {
+		matched, err = s.selectDistributedMutationCandidates(
+			ctx, snap, table, pkPointer, text, del.Pos,
+			del.Filter, del.OrderBy, del.Limit, args,
+		)
+		if err != nil {
+			return driver.Result{}, nil, err
+		}
+	} else {
+		candidates, candErr := s.selectDMLCandidates(ctx, snap, table, pkPointer, pkCol, del.Filter, args)
+		if candErr != nil {
+			return driver.Result{}, nil, candErr
+		}
+		if len(candidates) == 0 {
+			return driver.Result{}, nil, nil
+		}
+		dml, prepErr := query.PrepareParsedDML(text, parsed)
+		if prepErr != nil {
+			return driver.Result{}, nil, prepErr
+		}
+		defer dml.Release()
+		matched, err = filterDistributedCandidates(dml, candidates, args)
+		if err != nil {
+			return driver.Result{}, nil, err
+		}
 	}
 
-	dml, err := query.PrepareParsedDML(text, parsed)
-	if err != nil {
-		return driver.Result{}, nil, err
-	}
-	defer dml.Release()
-
-	matched, err := filterDistributedCandidates(dml, candidates, args)
-	if err != nil {
-		return driver.Result{}, nil, err
-	}
 	var (
 		affected      int64
 		returningDocs [][]byte
+		gidxWS        GlobalIndexWorkspace
 	)
 	wantReturning := parsed.ReturnsRows()
 	deletedDocs := make([][]byte, 0, len(matched))
 	for _, row := range matched {
+		if len(globalIndexes) > 0 {
+			if gErr := s.stageGlobalIndexDelete(ctx, table, globalIndexes, row.doc, &gidxWS); gErr != nil {
+				return driver.Result{}, nil, gErr
+			}
+		}
 		if err := s.txn.Delete(ctx, row.groupID, row.key); err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)
 		}
@@ -1025,7 +1336,8 @@ func (s *DistributedTxSession) QueryPrepared(
 		pkPointer, pkCol, _ := s.tableMeta(snap, table)
 		var rows []distributedCandidateRow
 		if len(tables) == 1 && tree != nil && tree.With == nil && tree.Set == nil &&
-			!exprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointer) {
+			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationCollection &&
+			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointer) {
 			if scalar, pkStr, ok := extractExactPKFromExpr(tree.Where, pkCol, args); ok {
 				groupID, _, routeErr := s.routeTableScalar(snap, table, scalar)
 				if routeErr != nil {
@@ -1102,12 +1414,33 @@ func collectSelectPhysicalTables(tree *sqlast.SelectStmt) []string {
 				if n.Select != nil {
 					walk(n.Select, localCTEs)
 				}
+				if n.First != nil {
+					walk(n.First, localCTEs)
+				}
+				if n.Table != nil && n.Table.Ref.Query != nil {
+					walk(n.Table.Ref.Query, localCTEs)
+				}
 				walkSet(n.Left)
 				walkSet(n.Right)
+				walkSet(n.Child)
 			}
 			walkSet(s.Set.Root)
 		}
 		var walkExpr func(e *sqlast.Expr)
+		var walkScalar func(se *sqlast.ScalarExpr)
+		walkScalar = func(se *sqlast.ScalarExpr) {
+			if se == nil {
+				return
+			}
+			walkScalar(se.Left)
+			walkScalar(se.Right)
+			walkScalar(se.Else)
+			for i := range se.Whens {
+				walkExpr(se.Whens[i].Predicate)
+				walkScalar(se.Whens[i].Match)
+				walkScalar(se.Whens[i].Result)
+			}
+		}
 		walkExpr = func(e *sqlast.Expr) {
 			if e == nil {
 				return
@@ -1115,6 +1448,8 @@ func collectSelectPhysicalTables(tree *sqlast.SelectStmt) []string {
 			if e.Subquery != nil {
 				walk(e.Subquery, localCTEs)
 			}
+			walkScalar(e.ScalarLeft)
+			walkScalar(e.ScalarRight)
 			for _, kid := range e.Kids {
 				walkExpr(kid)
 			}
@@ -1139,67 +1474,48 @@ func collectSelectPhysicalTables(tree *sqlast.SelectStmt) []string {
 		}
 		walkExpr(s.Where)
 		walkExpr(s.Having)
+		for i := range s.Columns {
+			walkScalar(s.Columns[i].Scalar)
+		}
+		for i := range s.OrderBy {
+			walkScalar(s.OrderBy[i].Scalar)
+		}
 	}
 	walk(tree, nil)
 	return tables
 }
 
-// distributedTxDMLShape refuses, by name, every write the interactive
-// transaction cannot stage exactly. It stages INSERT ... VALUES (optionally ON
-// CONFLICT DO NOTHING) and UPDATE/DELETE whose condition reads only the target
-// table's own row. A subquery, a second relation, or a bounded selection would
-// be evaluated against nothing or ignored, so such a statement would silently
-// write the wrong rows; it fails instead and leaves the block failed.
+// distributedTxDMLShape validates that a parsed mutation can be staged by
+// DistributedTxSession. Interactive distributed transactions now support
+// INSERT VALUES / INSERT SELECT, ON CONFLICT DO NOTHING / DO UPDATE,
+// UPDATE ... FROM, DELETE ... USING, subqueries in WHERE, CTEs, ORDER BY / LIMIT,
+// and RETURNING with global index maintenance.
 func distributedTxDMLShape(parsed *sqlast.Statement, text string) error {
-	refuse := func(what string) error {
-		return sqlast.NewFeatureNotSupportedError(text, 0,
-			what+" is not supported inside a transaction block on the cluster endpoint; run it as a standalone statement")
-	}
-	var (
-		filter  *sqlast.SelectStmt
-		ordered bool
-		limited bool
-	)
 	switch parsed.Kind {
 	case sqlast.KindInsert:
 		if parsed.Insert == nil {
 			return ErrPlanParameters
 		}
-		if parsed.Insert.Source != nil {
-			return refuse("INSERT ... SELECT")
-		}
-		if parsed.Insert.OnConflictUpdate != nil {
-			return refuse("INSERT ... ON CONFLICT DO UPDATE")
+		if parsed.Insert.Source != nil && parsed.Insert.OnConflictUpdate != nil {
+			return sqlast.NewFeatureNotSupportedError(
+				text, parsed.Insert.OnConflictUpdate.Pos,
+				"INSERT ... SELECT with ON CONFLICT DO UPDATE is not supported",
+			)
 		}
 		return nil
 	case sqlast.KindUpdate:
 		if parsed.Update == nil {
 			return ErrPlanParameters
 		}
-		filter = parsed.Update.Filter
-		ordered, limited = len(parsed.Update.OrderBy) != 0, parsed.Update.Limit != nil
+		return nil
 	case sqlast.KindDelete:
 		if parsed.Delete == nil {
 			return ErrPlanParameters
 		}
-		filter = parsed.Delete.Filter
-		ordered, limited = len(parsed.Delete.OrderBy) != 0, parsed.Delete.Limit != nil
+		return nil
 	default:
 		return nil
 	}
-	if ordered || limited {
-		return refuse("UPDATE or DELETE with ORDER BY or LIMIT")
-	}
-	if filter == nil {
-		return nil
-	}
-	if len(filter.From) != 1 || filter.From[0].Kind != sqlast.RelationCollection || filter.With != nil {
-		return refuse("UPDATE ... FROM or DELETE ... USING")
-	}
-	if dmlExprHasSubquery(filter.Where) {
-		return refuse("a subquery in an UPDATE or DELETE condition")
-	}
-	return nil
 }
 
 func dmlExprHasSubquery(expr *sqlast.Expr) bool {

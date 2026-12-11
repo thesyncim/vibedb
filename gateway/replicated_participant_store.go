@@ -695,8 +695,9 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 	if err := ctx.Err(); err != nil {
 		return distributedtxn.ParticipantReadResult{}, err
 	}
+	isGidx := isDistributedGlobalIndexKey(key)
 	table, pk, ok := DecodeDistributedKey(key)
-	if !ok {
+	if !ok && !isGidx {
 		return distributedtxn.ParticipantReadResult{}, fmt.Errorf("gateway: invalid distributed key %q", key)
 	}
 	g := s.getOrCreateGroup(groupID)
@@ -720,7 +721,16 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 	}
 	g.mu.RUnlock()
 
-	pt, discoveredKind, err := s.readPointFromShard(ctx, groupID, table, pk, hint)
+	var (
+		pt             ReplicatedPointResult
+		discoveredKind replicatedKeyKind
+		err            error
+	)
+	if isGidx {
+		pt, err = s.readPointGlobalIndexFromShard(ctx, groupID, key)
+	} else {
+		pt, discoveredKind, err = s.readPointFromShard(ctx, groupID, table, pk, hint)
+	}
 	if err != nil {
 		if errors.Is(err, ErrReplicatedReadIntentActive) {
 			var conflictTxn uint64
@@ -838,7 +848,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 	g.mu.RLock()
 	for i, key := range keys {
 		table, pk, ok := DecodeDistributedKey(key)
-		if !ok {
+		if !ok && !isDistributedGlobalIndexKey(key) {
 			g.mu.RUnlock()
 			return nil, fmt.Errorf("gateway: invalid distributed key %q", key)
 		}
@@ -1050,6 +1060,9 @@ func (s *ReplicatedShardParticipantStore) ScanKeys(
 	// that remain visible to an older REPEATABLE READ snapshot).
 	prefixStr := string(prefix)
 	for kstr := range g.keyIdx {
+		if len(prefixStr) == 0 && strings.HasPrefix(kstr, distributedGlobalIndexKeyPrefix) {
+			continue
+		}
 		if len(prefixStr) == 0 || strings.HasPrefix(kstr, prefixStr) {
 			if _, dup := seen[kstr]; !dup {
 				seen[kstr] = struct{}{}
@@ -1165,6 +1178,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	readKeys [][]byte,
 	txnReads map[string]observedKeySnapshot,
 	g *replicatedParticipantGroup,
+	preImages map[string]replicatedPreImage,
 ) ([]replication.RelationMutationBatch, []distributedtxn.IntentScope, uint8, map[string]replicatedKeyKind, targetMutationBuildMeta, error) {
 	byRelation := make(map[replication.RelationID][]replication.Mutation)
 	scopes := make([]distributedtxn.IntentScope, 0, len(intents)+len(readKeys))
@@ -1184,6 +1198,28 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	)
 
 	for _, intent := range intents {
+		if isDistributedGlobalIndexKey(intent.Key) {
+			rel, mut, b32, bits, observedCheck, gErr := s.buildGlobalIndexTargetMutation(snap, intent, txnReads, preImages)
+			if gErr != nil {
+				return nil, nil, 0, nil, targetMutationBuildMeta{}, gErr
+			}
+			if !haveBits {
+				bucketBits = bits
+				haveBits = true
+			} else if bucketBits != bits {
+				return nil, nil, 0, nil, targetMutationBuildMeta{}, ErrReplicatedTransaction
+			}
+			scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
+			seenBuckets[b32] = struct{}{}
+			byRelation[rel] = append(byRelation[rel], mut)
+			seenRelKeys[relationBatchKey{rel: rel, key: string(mut.Key)}] = struct{}{}
+			totalMutations++
+			estimatedBytes += estimatedMutationWireBytes(mut)
+			if observedCheck {
+				meta.hasObservedWriteChecks = true
+			}
+			continue
+		}
 		table, pk, ok := DecodeDistributedKey(intent.Key)
 		if !ok {
 			return nil, nil, 0, nil, targetMutationBuildMeta{}, fmt.Errorf("gateway: invalid distributed intent key %q", intent.Key)
@@ -1191,16 +1227,6 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		profile, spec, manifest, err := s.resolveTableProfile(snap, table)
 		if err != nil {
 			return nil, nil, 0, nil, targetMutationBuildMeta{}, err
-		}
-		if indexes := snap.Indexes(table); indexes.Len() > 0 {
-			for ordinal := range indexes.Len() {
-				if idxMeta, ok := indexes.At(ordinal); ok && idxMeta.Global() {
-					return nil, nil, 0, nil, targetMutationBuildMeta{}, fmt.Errorf(
-						"gateway: interactive transaction write to table %q with global index %q: %w",
-						table, idxMeta.Name, ErrGlobalIndexMaintenanceUnsupported,
-					)
-				}
-			}
 		}
 		bits := spec.EffectiveBucketBits()
 		if !haveBits {
@@ -1344,6 +1370,38 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			obs, hasObs := txnReads[rkStr]
 			if !hasObs || (obs.found && !obs.canUseDigestCheck()) {
 				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
+				continue
+			}
+			if isDistributedGlobalIndexKey(rk) {
+				rel, mut, b32, bits, ok := s.buildGlobalIndexReadCheckMutation(snap, rk, obs)
+				if !ok || (haveBits && bits != bucketBits) {
+					meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
+					continue
+				}
+				if _, exists := seenRelKeys[relationBatchKey{rel: rel, key: string(mut.Key)}]; exists {
+					continue
+				}
+				candBytes := estimatedMutationWireBytes(mut)
+				relMuts, relExists := byRelation[rel]
+				if (!relExists && len(byRelation) >= replication.MaxRelationsPerBundle) ||
+					len(relMuts)+1 > replicatedstate.MaxDistinctMutations ||
+					totalMutations+1 > replication.MaxMutations ||
+					estimatedBytes+candBytes > maxTargetBatchEstimatedBytes ||
+					!canAddIntentBuckets(scopes, seenBuckets, []uint32{b32}) {
+					meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
+					continue
+				}
+				if !haveBits {
+					bucketBits = bits
+					haveBits = true
+				}
+				byRelation[rel] = append(byRelation[rel], mut)
+				seenRelKeys[relationBatchKey{rel: rel, key: string(mut.Key)}] = struct{}{}
+				scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
+				seenBuckets[b32] = struct{}{}
+				totalMutations++
+				estimatedBytes += candBytes
+				meta.hasReadChecks = true
 				continue
 			}
 			table, pk, ok := DecodeDistributedKey(rk)
@@ -1512,7 +1570,7 @@ func (s *ReplicatedShardParticipantStore) validateFallbackReadKeys(
 	g.mu.RLock()
 	for _, key := range keys {
 		table, pk, ok := DecodeDistributedKey(key)
-		if !ok {
+		if !ok && !isDistributedGlobalIndexKey(key) {
 			continue
 		}
 		obs, hasObs := txnReads[string(key)]
@@ -1582,6 +1640,13 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 		return nil, nil
 	}
 	if len(queries) == 1 {
+		if isDistributedGlobalIndexKey(queries[0].key) {
+			pt, err := s.readPointGlobalIndexFromShard(ctx, groupID, queries[0].key)
+			if err != nil {
+				return nil, err
+			}
+			return []replicatedPointBatchAnswer{{pt: pt}}, nil
+		}
 		pt, kind, err := s.readPointFromShard(ctx, groupID, queries[0].table, queries[0].pk, queries[0].hint)
 		if err != nil {
 			return nil, err
@@ -1611,6 +1676,15 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 			fallbacks := make([]*distribution.Scalar, len(chunk))
 			relations := make([]replication.RelationID, len(chunk))
 			for i, q := range chunk {
+				if isDistributedGlobalIndexKey(q.key) {
+					_, profile, _, entryKey, relErr := s.resolveGlobalIndexRelation(snap, q.key)
+					if relErr != nil {
+						return nil, relErr
+					}
+					points[i] = ReplicatedBatchPointRead{Relation: profile.Relation, Key: entryKey}
+					relations[i] = profile.Relation
+					continue
+				}
 				profile, spec, manifest, profErr := s.resolveTableProfile(snap, q.table)
 				if profErr != nil {
 					return nil, profErr
@@ -1650,9 +1724,12 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 					return nil, ErrReplicatedRoute
 				}
 				if found {
-					kind := replicatedKeyKindString
-					if primaries[i].Kind() == distribution.KindNumber {
-						kind = replicatedKeyKindNumber
+					var kind replicatedKeyKind
+					if !isDistributedGlobalIndexKey(q.key) {
+						kind = replicatedKeyKindString
+						if primaries[i].Kind() == distribution.KindNumber {
+							kind = replicatedKeyKindNumber
+						}
 					}
 					answers[offset+i] = replicatedPointBatchAnswer{
 						pt:             ReplicatedPointResult{Found: true, Value: bytes.Clone(val), Applied: res.Applied},
@@ -1713,6 +1790,7 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 	needSeed := make([]bool, 0, len(intents))
 	g.mu.RLock()
 	for _, intent := range intents {
+		isGidx := isDistributedGlobalIndexKey(intent.Key)
 		ks := g.lookupKey(intent.Key)
 		alreadySeeded := ks != nil && ks.seeded
 		var hint replicatedKeyKind
@@ -1720,7 +1798,12 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 			hint = ks.scalarKind
 		}
 		_, hasObs := g.txnReadLocked(txnID, intent.Key)
-		if alreadySeeded && hint != replicatedKeyKindUnknown && !hasObs {
+		if !isGidx && alreadySeeded && hint != replicatedKeyKindUnknown && !hasObs {
+			continue
+		}
+		if isGidx {
+			queries = append(queries, replicatedPointBatchQuery{key: intent.Key})
+			needSeed = append(needSeed, true)
 			continue
 		}
 		table, pk, ok := DecodeDistributedKey(intent.Key)
@@ -1740,7 +1823,16 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 	if err != nil {
 		// Fall back to best-effort per-key capture if batch read hits an error.
 		for i, q := range queries {
-			pt, discoveredKind, rErr := s.readPointFromShard(ctx, groupID, q.table, q.pk, q.hint)
+			var (
+				pt             ReplicatedPointResult
+				discoveredKind replicatedKeyKind
+				rErr           error
+			)
+			if isDistributedGlobalIndexKey(q.key) {
+				pt, rErr = s.readPointGlobalIndexFromShard(ctx, groupID, q.key)
+			} else {
+				pt, discoveredKind, rErr = s.readPointFromShard(ctx, groupID, q.table, q.pk, q.hint)
+			}
 			if rErr != nil {
 				continue
 			}
@@ -1794,6 +1886,7 @@ func cloneWriteIntents(intents []distributedtxn.WriteIntent) []distributedtxn.Wr
 }
 
 func reserveLocalIntents(
+	snap *Snapshot,
 	g *replicatedParticipantGroup,
 	groupID uint64,
 	txnID uint64,
@@ -1810,6 +1903,9 @@ func reserveLocalIntents(
 				return distributedtxn.ErrSerializationFailure
 			}
 			if !ks.latestCommitted.IsEmpty() && readTS.Less(ks.latestCommitted) {
+				if uqErr := checkLocalUniqueGlobalIndexConflictForIntents(snap, g, ks, txnID, rk, intents); uqErr != nil {
+					return uqErr
+				}
 				return distributedtxn.ErrSerializationFailure
 			}
 		}
@@ -1825,6 +1921,9 @@ func reserveLocalIntents(
 				}
 			}
 			if !ks.latestCommitted.IsEmpty() && readTS.Less(ks.latestCommitted) {
+				if uqErr := checkLocalUniqueGlobalIndexConflict(snap, g, ks, txnID, intent); uqErr != nil {
+					return uqErr
+				}
 				return &distributedtxn.WriteConflictError{
 					GroupID:    groupID,
 					Key:        bytes.Clone(intent.Key),
@@ -1874,10 +1973,11 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 		return err
 	}
 	g := s.getOrCreateGroup(groupID)
+	snap := s.catalog.Current()
 
 	// Atomically validate local MVCC write-write conflicts and reserve local
 	// in-flight intents before network round-trips to eliminate TOCTOU races.
-	if err := reserveLocalIntents(g, groupID, txnID, readTS, commitTS, nil, intents); err != nil {
+	if err := reserveLocalIntents(snap, g, groupID, txnID, readTS, commitTS, nil, intents); err != nil {
 		g.mu.Lock()
 		g.stagedTxns[txnID] = &replicatedStagedTxn{txnID: txnID, stagedRPC: false}
 		g.mu.Unlock()
@@ -1900,6 +2000,9 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			if pre, hasPre := preImages[string(intent.Key)]; hasPre && !obs.matches(pre.found, pre.value) {
 				g.mu.RUnlock()
 				abortLocalStage()
+				if uqErr := checkPreImageUniqueGlobalIndexConflict(snap, intent, obs, pre); uqErr != nil {
+					return uqErr
+				}
 				return &distributedtxn.WriteConflictError{
 					GroupID:    groupID,
 					Key:        bytes.Clone(intent.Key),
@@ -1911,7 +2014,6 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 	txnReads := g.snapshotTxnReadsLocked(txnID)
 	g.mu.RUnlock()
 
-	snap := s.catalog.Current()
 	if snap == nil {
 		abortLocalStage()
 		return ErrNoCatalog
@@ -1926,7 +2028,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			abortLocalStage()
 			return routeErr
 		}
-		batches, scopes, bucketBits, kinds, meta, buildErr := s.buildTargetMutations(snap, groupID, route, intents, nil, txnReads, g)
+		batches, scopes, bucketBits, kinds, meta, buildErr := s.buildTargetMutations(snap, groupID, route, intents, nil, txnReads, g, preImages)
 		if buildErr != nil {
 			abortLocalStage()
 			return buildErr
@@ -2048,7 +2150,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 		case replicatedstate.ResultUniqueIndexViolation,
 			replicatedstate.ResultNotNullViolation, replicatedstate.ResultTypeViolation:
 			abortLocalStage()
-			return replicatedParticipantDataRefusal(code)
+			return replicatedParticipantDataRefusalForIntents(code, snap, intents)
 		default:
 			abortLocalStage()
 			return fmt.Errorf("%w: unexpected stage result code %d", ErrReplicatedTransaction, code)
@@ -2129,7 +2231,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 		if routeErr != nil {
 			return routeErr
 		}
-		batches, scopes, bucketBits, _, meta, buildErr := s.buildTargetMutations(snap, groupID, route, nil, remoteCheck, txnReads, g)
+		batches, scopes, bucketBits, _, meta, buildErr := s.buildTargetMutations(snap, groupID, route, nil, remoteCheck, txnReads, g, nil)
 		if buildErr != nil {
 			return buildErr
 		}
@@ -2360,10 +2462,11 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 		return err
 	}
 	g := s.getOrCreateGroup(groupID)
+	snap := s.catalog.Current()
 
 	// Atomically validate local MVCC conflicts and reserve local in-flight
 	// intents before network round-trips to eliminate TOCTOU lost-update races.
-	if err := reserveLocalIntents(g, groupID, txnID, readTS, commitTS, readKeys, intents); err != nil {
+	if err := reserveLocalIntents(snap, g, groupID, txnID, readTS, commitTS, readKeys, intents); err != nil {
 		return err
 	}
 	committed := false
@@ -2382,6 +2485,9 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 		if obs, hasObs := g.txnReadLocked(txnID, intent.Key); hasObs {
 			if pre, hasPre := preImages[string(intent.Key)]; hasPre && !obs.matches(pre.found, pre.value) {
 				g.mu.RUnlock()
+				if uqErr := checkPreImageUniqueGlobalIndexConflict(snap, intent, obs, pre); uqErr != nil {
+					return uqErr
+				}
 				if len(readKeys) > 0 {
 					return distributedtxn.ErrSerializationFailure
 				}
@@ -2396,7 +2502,6 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 	txnReads := g.snapshotTxnReadsLocked(txnID)
 	g.mu.RUnlock()
 
-	snap := s.catalog.Current()
 	if snap == nil {
 		return ErrNoCatalog
 	}
@@ -2409,7 +2514,7 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 		if routeErr != nil {
 			return routeErr
 		}
-		batches, scopes, bucketBits, kinds, meta, buildErr := s.buildTargetMutations(snap, groupID, route, intents, readKeys, txnReads, g)
+		batches, scopes, bucketBits, kinds, meta, buildErr := s.buildTargetMutations(snap, groupID, route, intents, readKeys, txnReads, g, preImages)
 		if buildErr != nil {
 			return buildErr
 		}
@@ -2532,7 +2637,7 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 			return replicatedParticipantDataRefusal(code)
 		case replicatedstate.ResultUniqueIndexViolation,
 			replicatedstate.ResultNotNullViolation, replicatedstate.ResultTypeViolation:
-			return replicatedParticipantDataRefusal(code)
+			return replicatedParticipantDataRefusalForIntents(code, snap, intents)
 		default:
 			return fmt.Errorf("%w: unexpected single-group commit result code %d", ErrReplicatedTransaction, code)
 		}
@@ -2582,6 +2687,7 @@ func (s *ReplicatedShardParticipantStore) InvalidateTable(table string) {
 		return
 	}
 	prefix := string(EncodeDistributedTablePrefix(table))
+	gidxPrefix := string(EncodeDistributedGlobalIndexTablePrefix(table))
 	s.mu.RLock()
 	if len(s.groups) == 0 {
 		s.mu.RUnlock()
@@ -2597,7 +2703,7 @@ func (s *ReplicatedShardParticipantStore) InvalidateTable(table string) {
 		g.mu.Lock()
 		for kstr, idx := range g.keyIdx {
 			ks := &g.keyStates[idx]
-			if ks.activeIntentTxn == 0 && len(kstr) >= len(prefix) && kstr[:len(prefix)] == prefix {
+			if ks.activeIntentTxn == 0 && (strings.HasPrefix(kstr, prefix) || strings.HasPrefix(kstr, gidxPrefix)) {
 				g.deleteKeyLocked(kstr, idx)
 			}
 		}
