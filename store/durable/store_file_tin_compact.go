@@ -11,7 +11,9 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Background compaction of layered tin builds.
@@ -198,8 +200,22 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 	var memMark int64
 	mem.Begin(nodemem.Installed())
 	defer mem.Release()
+	nOrds := build.numOrdinals()
 	if mem.Active() {
-		est := int64(tinSidecarWriteBuffer) + int64(build.numOrdinals())*16
+		est := int64(tinSidecarWriteBuffer)
+		if len(build.layers) > 0 && nOrds != build.liveRows {
+			est += int64(nOrds)*8 + int64(build.liveRows)*32
+		} else {
+			if len(build.keyOverrides) > 0 || len(build.keyAppended) > 0 {
+				est += int64(nOrds) * 24
+			}
+			if len(build.slots.overrides) > 0 || len(build.slots.appended) > 0 {
+				est += int64(nOrds) * 8
+			}
+			if len(build.deltaKeyToOrdinal) > 0 {
+				est += int64(build.liveRows) * 32
+			}
+		}
 		if err := mem.RaiseOwned(&memMark, est); err != nil {
 			return err
 		}
@@ -226,33 +242,55 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 	// monotone (the merge still streams) and reclaims every ordinal dead
 	// documents and deleted keys vacated; the ordinal metadata is rebuilt
 	// under it below. A heap build streams its indexes as they are.
-	nOrds := build.numOrdinals()
-	flatKeys := build.keys
-	flatSlots := build.slots.flatten()
-	if len(build.keyOverrides) > 0 || len(build.keyAppended) > 0 {
-		flatKeys = make([][]byte, nOrds)
-		for o := 0; o < nOrds; o++ {
-			flatKeys[o] = build.keyAt(uint64(o))
-		}
-	}
-	ordKeys := flatKeys
-	ordSlots := flatSlots
-	ordKeyToOrd := build.keyToOrdinal
-	var remap []uint64
+	var (
+		ordKeys     [][]byte
+		ordSlots    []TinSlotHit
+		ordKeyToOrd map[string]uint64
+		remap       []uint64
+	)
 	if len(build.layers) > 0 && nOrds != build.liveRows {
 		remap = make([]uint64, nOrds)
 		ordKeys = make([][]byte, 0, build.liveRows)
 		ordSlots = make([]TinSlotHit, 0, build.liveRows)
 		ordKeyToOrd = make(map[string]uint64, build.liveRows)
 		for o := 0; o < nOrds; o++ {
-			k := flatKeys[o]
+			k := build.keyAt(uint64(o))
 			if k == nil {
 				continue
 			}
-			remap[o] = uint64(len(ordKeys))
-			ordKeyToOrd[string(k)] = uint64(len(ordKeys))
+			rank := uint64(len(ordKeys))
+			remap[o] = rank
+			ordKeyToOrd[byteview.String(k)] = rank
 			ordKeys = append(ordKeys, k)
-			ordSlots = append(ordSlots, flatSlots[o])
+			slot, _ := build.slots.slotAt(uint64(o))
+			ordSlots = append(ordSlots, slot)
+		}
+	} else {
+		ordKeys = build.flattenKeys()
+		ordSlots = build.slots.flatten()
+		if len(build.deltaKeyToOrdinal) == 0 {
+			ordKeyToOrd = build.baseKeyToOrdinal
+		} else {
+			ordKeyToOrd = make(map[string]uint64, build.liveRows)
+			for o, k := range ordKeys {
+				if k != nil {
+					ordKeyToOrd[byteview.String(k)] = uint64(o)
+				}
+			}
+		}
+	}
+	ordLeafRefs := build.leafRefs
+	if len(build.deltaLeafRefs) > 0 {
+		ordLeafRefs = make(map[storeio.BucketID]storeio.PageRef, build.numLeafRefs())
+		build.forEachLeafRef(func(b storeio.BucketID, ref storeio.PageRef) {
+			ordLeafRefs[b] = ref
+		})
+	}
+	ordBucketKeys := build.baseBucketKeys
+	if len(build.deltaBucketKeys) > 0 {
+		ordBucketKeys = make(map[storeio.BucketID][][]byte, len(ordLeafRefs))
+		for b := range ordLeafRefs {
+			ordBucketKeys[b] = build.bucketKeysAt(b)
 		}
 	}
 	w := bufio.NewWriterSize(f, tinSidecarWriteBuffer)
@@ -314,16 +352,17 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 		linked = name
 	}
 	compacted := sealTinBuild(&tinSnapshotBuild{
-		generation:     build.generation,
-		readers:        readers,
-		readerSections: readerSections,
-		keys:           ordKeys,
-		slots:          &tinSlotMap{slots: ordSlots, rows: build.liveRows},
-		paths:          build.paths,
-		keyToOrdinal:   ordKeyToOrd,
-		leafRefs:       build.leafRefs,
-		bucketKeys:     build.bucketKeys,
-		liveRows:       build.liveRows,
+		generation:       build.generation,
+		readers:          readers,
+		readerSections:   readerSections,
+		keys:             ordKeys,
+		slots:            &tinSlotMap{slots: ordSlots, rows: build.liveRows},
+		paths:            build.paths,
+		baseKeyToOrdinal: ordKeyToOrd,
+		leafRefs:         ordLeafRefs,
+		leafRefCount:     len(ordLeafRefs),
+		baseBucketKeys:   ordBucketKeys,
+		liveRows:         build.liveRows,
 	}, c.tinBases.adopt(f, linked))
 	// The creator's reference: a redundant base closes with it (and loses
 	// any name it kept); an installed one stays open while the cache, a

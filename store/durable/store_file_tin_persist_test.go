@@ -751,8 +751,8 @@ func TestTinSaveReaderBuildRawCopyAndSlabPackedKeys(t *testing.T) {
 		if len(k) == 0 || cap(k) != len(k) {
 			t.Fatalf("key[%d] len=%d cap=%d want exact slab sub-slice", i, len(k), cap(k))
 		}
-		if ord, ok := opened.keyToOrdinal[string(k)]; !ok || ord != uint64(i) {
-			t.Fatalf("keyToOrdinal[%q] = %d/%v want %d", k, ord, ok, i)
+		if ord, ok := opened.ordinalOf(k); !ok || ord != uint64(i) {
+			t.Fatalf("ordinalOf(%q) = %d/%v want %d", k, ord, ok, i)
 		}
 	}
 	sr := opened.readers["body_tin"]
