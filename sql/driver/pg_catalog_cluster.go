@@ -4,13 +4,38 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/query"
+	vibesql "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
 
+// SequenceInfo describes a standalone or cluster sequence exposed through
+// virtual PostgreSQL catalog tables (pg_catalog.pg_sequences, pg_class, and
+// information_schema.sequences).
+type SequenceInfo struct {
+	Catalog   string // optional database/catalog name; defaults to "vibedb"
+	Name      string
+	DataType  string // "SMALLINT", "INTEGER", or "BIGINT"
+	Start     int64
+	MinValue  int64
+	MaxValue  int64
+	Increment int64
+	Cycle     bool
+	Cache     int64
+	HasLast   bool
+	LastValue int64
+}
+
 // IsVirtualPGCatalogTable reports whether name refers to one of the built-in
-// PostgreSQL virtual catalog tables (qualified with pg_catalog. or unqualified).
+// PostgreSQL virtual catalog tables (qualified with pg_catalog. or unqualified,
+// plus information_schema.sequences).
 func IsVirtualPGCatalogTable(name string) bool {
-	return isVirtualCatalogTable(name)
+	return isVirtualCatalogTable(name) || isInfoSchemaSequencesTable(name)
+}
+
+func isInfoSchemaSequencesTable(name string) bool {
+	return strings.EqualFold(name, "information_schema.sequences") ||
+		strings.EqualFold(name, "pg_catalog.information_schema_sequences")
 }
 
 // BuildVirtualPGCatalogDB constructs an ephemeral in-memory store.Database
@@ -18,7 +43,20 @@ func IsVirtualPGCatalogTable(name string) bool {
 // caller's catalog metadata (tables and views). Both embedded and distributed
 // cluster endpoints share the exact same pg_catalog table layout and OID rules.
 func BuildVirtualPGCatalogDB(tables []TableInfo, views []ViewInfo, depNames []string) (*store.Database, error) {
-	snap := snapshotPGCatalogFromInfo(tables, views)
+	return BuildVirtualPGCatalogDBWithSequences(tables, views, nil, depNames)
+}
+
+// BuildVirtualPGCatalogDBWithSequences constructs an ephemeral in-memory
+// store.Database populated with the requested virtual pg_catalog and
+// information_schema.sequences collections derived from tables, views, and
+// cluster sequences.
+func BuildVirtualPGCatalogDBWithSequences(
+	tables []TableInfo,
+	views []ViewInfo,
+	sequences []SequenceInfo,
+	depNames []string,
+) (*store.Database, error) {
+	snap := snapshotPGCatalogFromInfoWithSequences(tables, views, sequences)
 	var db store.Database
 	seen := make(map[string]struct{}, len(depNames))
 	for _, depName := range depNames {
@@ -26,6 +64,16 @@ func BuildVirtualPGCatalogDB(tables []TableInfo, views []ViewInfo, depNames []st
 			continue
 		}
 		seen[depName] = struct{}{}
+		if isInfoSchemaSequencesTable(depName) {
+			col, err := db.CreateCollection(depName, store.Options{})
+			if err != nil {
+				return nil, err
+			}
+			if err := populateInfoSchemaSequences(col, snap, sequences); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		canonical := canonicalVirtualCatalogTable(depName)
 		if canonical == "" {
 			continue
@@ -41,7 +89,86 @@ func BuildVirtualPGCatalogDB(tables []TableInfo, views []ViewInfo, depNames []st
 	return &db, nil
 }
 
-func snapshotPGCatalogFromInfo(tables []TableInfo, views []ViewInfo) *pgCatalogSnapshot {
+// ApplyVirtualPGCatalogOutputSchema marks text/name output columns projected
+// from virtual pg_catalog and information_schema.sequences tables with
+// query.OutputSQLText so pgwire emits unquoted text (OID 25) matching
+// PostgreSQL and the embedded VibeDB endpoint.
+func ApplyVirtualPGCatalogOutputSchema(tree *vibesql.SelectStmt, cols []query.OutputColumn) {
+	for i := range cols {
+		if cols[i].Representation != 0 || cols[i].Reduction != query.ReductionNone {
+			continue
+		}
+		name := cols[i].Header
+		if tree != nil && i < len(tree.Columns) {
+			if path := tree.Columns[i].Path; path != nil && len(path.Segments) > 0 {
+				if seg := path.Segments[len(path.Segments)-1]; !seg.IsIndex {
+					name = seg.Key
+				}
+			}
+		}
+		if isVirtualCatalogTextColumn(name) || isInfoSchemaSequenceTextColumn(name) {
+			cols[i].Representation = query.OutputSQLText
+		}
+	}
+}
+
+func isInfoSchemaSequenceTextColumn(col string) bool {
+	switch strings.ToLower(col) {
+	case "sequence_catalog", "sequence_schema", "sequence_name", "cycle_option":
+		return true
+	default:
+		return false
+	}
+}
+
+func populateInfoSchemaSequences(col *store.Collection, snap *pgCatalogSnapshot, rawSeqs []SequenceInfo) error {
+	catalogByName := make(map[string]string, len(rawSeqs))
+	for _, s := range rawSeqs {
+		if s.Catalog != "" {
+			catalogByName[s.Name] = s.Catalog
+		}
+	}
+	var buf []byte
+	for i, s := range snap.sequences {
+		catalogName := catalogByName[s.name]
+		if catalogName == "" {
+			catalogName = "vibedb"
+		}
+		dataType := strings.ToLower(s.meta.DataType)
+		if dataType == "" {
+			dataType = "bigint"
+		}
+		var precision int64 = 64
+		switch dataType {
+		case "smallint":
+			precision = 16
+		case "integer":
+			precision = 32
+		}
+		cycleOpt := "NO"
+		if s.meta.Cycle {
+			cycleOpt = "YES"
+		}
+		w := newPGJSONBuilder(buf[:0])
+		w = w.RawUnchecked(`{"sequence_catalog":`).String(catalogName).
+			RawUnchecked(`,"sequence_schema":"public","sequence_name":`).String(s.name).
+			RawUnchecked(`,"data_type":`).String(dataType).
+			RawUnchecked(`,"numeric_precision":`).Int(precision).
+			RawUnchecked(`,"numeric_precision_radix":2,"numeric_scale":0,"start_value":`).Int(s.meta.Start).
+			RawUnchecked(`,"minimum_value":`).Int(s.meta.MinValue).
+			RawUnchecked(`,"maximum_value":`).Int(s.meta.MaxValue).
+			RawUnchecked(`,"increment":`).Int(s.meta.Increment).
+			RawUnchecked(`,"cycle_option":`).String(cycleOpt).
+			RawByteUnchecked('}')
+		buf = w.Bytes()
+		if err := putCatalogRow(col, i+1, buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo, sequences []SequenceInfo) *pgCatalogSnapshot {
 	snap := &pgCatalogSnapshot{
 		oids:       newPGCatalogOIDAllocator(),
 		tableByNam: make(map[string]*pgCatalogTableSnap, len(tables)),
@@ -172,6 +299,39 @@ func snapshotPGCatalogFromInfo(tables []TableInfo, views []ViewInfo) *pgCatalogS
 				Outputs: slices.Clone(v.Outputs),
 			},
 		})
+	}
+
+	if len(sequences) != 0 {
+		sortedSeqs := slices.Clone(sequences)
+		slices.SortFunc(sortedSeqs, func(a, b SequenceInfo) int { return strings.Compare(a.Name, b.Name) })
+		snap.sequences = make([]pgCatalogSeqSnap, 0, len(sortedSeqs))
+		for _, seq := range sortedSeqs {
+			dt := seq.DataType
+			if dt == "" {
+				dt = "BIGINT"
+			}
+			cache := seq.Cache
+			if cache < 1 {
+				cache = 1
+			}
+			snap.sequences = append(snap.sequences, pgCatalogSeqSnap{
+				name: seq.Name,
+				oid:  snap.oids.oidFor("seq:" + seq.Name),
+				meta: sequenceMeta{
+					DataType:       dt,
+					Increment:      seq.Increment,
+					MinValue:       seq.MinValue,
+					MaxValue:       seq.MaxValue,
+					Start:          seq.Start,
+					Cache:          cache,
+					Cycle:          seq.Cycle,
+					IsCalled:       seq.HasLast,
+					PersistedValue: seq.LastValue,
+				},
+				hasLast:   seq.HasLast,
+				lastValue: seq.LastValue,
+			})
+		}
 	}
 	return snap
 }

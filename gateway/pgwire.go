@@ -108,9 +108,17 @@ type PostgreSQLBackend struct {
 	// ViewStore optionally persists CREATE VIEW / DROP VIEW definitions durably
 	// (e.g. a crash-safe file or replicated catalog store) across gateway restarts.
 	ViewStore DistributedViewStore
+	// SequenceStore optionally persists CREATE SEQUENCE / ALTER SEQUENCE /
+	// DROP SEQUENCE metadata and durable high-water marks across gateway
+	// restarts. When nil and ViewStore is a *FileViewStore, a sibling
+	// .sequences file store is opened automatically; otherwise sequences run in
+	// memory.
+	SequenceStore DistributedSequenceStore
 
-	viewsOnce sync.Once
-	views     *distributedViewRegistry
+	viewsOnce     sync.Once
+	views         *distributedViewRegistry
+	sequencesOnce sync.Once
+	sequences     *clusterSequenceManager
 }
 
 func (b *PostgreSQLBackend) NewSession(ctx context.Context, identity pgwire.SessionIdentity) (pgwire.BackendSession, error) {
@@ -134,10 +142,15 @@ func (b *PostgreSQLBackend) NewSession(ctx context.Context, identity pgwire.Sess
 	if _, err := serviceauthz.WithAuthority(ctx, authority); err != nil {
 		return nil, err
 	}
+	// Ensure durable cluster sequences are loaded and bound to the executor's
+	// cluster ID generator so DEFAULT nextval('seq') resolves even on the very
+	// first INSERT after a gateway restart.
+	b.sequenceManager()
 	session := &postgresSession{
 		backend:      b,
 		authority:    authority,
 		capabilities: capabilities,
+		database:     identity.Database,
 		state:        driver.SessionIdle,
 		statements:   make(map[pgwire.BackendStatement]struct{}),
 		rows:         100000,
@@ -170,6 +183,7 @@ type postgresSession struct {
 	backend             *PostgreSQLBackend
 	authority           serviceauthz.Authority
 	capabilities        serviceauthz.Capability
+	database            string
 	state               driver.SessionState
 	flag                *query.CancelFlag
 	rows                int
@@ -193,6 +207,7 @@ type postgresSession struct {
 	txWrites            []Query
 	savepoints          []postgresSavepoint
 	distTx              *DistributedTxSession
+	seqSession          *clusterSequenceSession
 	// readPolicy is the session's pgwire read policy, ReadStrong, ReadFollower,
 	// or ReadStale, and staleness its vibedb.read_staleness. They reach only
 	// the per-execute profile of a standalone SELECT, never a shared Executor
@@ -745,6 +760,9 @@ func (s *postgresSession) prepare(
 	// retained routing must share an owned, immutable SQL identity. Cache hits
 	// above already own their text and need no additional copy.
 	text = strings.Clone(text)
+	if rewritten, ok := rewriteInfoSchemaSequencesSQL(text); ok {
+		text = rewritten
+	}
 	var parser sqlast.Parser
 	var parsed sqlast.Statement
 	err := parser.ParseStatement(&parsed, text)
@@ -986,7 +1004,12 @@ func (p *postgresStatement) AppendSchema(dst []query.OutputColumn) []query.Outpu
 			Representation: query.OutputSQLText,
 		})
 	}
-	return p.compiled.AppendSchema(dst)
+	base := len(dst)
+	out := p.compiled.AppendSchema(dst)
+	if len(p.virtualCatalogDeps) != 0 {
+		driver.ApplyVirtualPGCatalogOutputSchema(p.tree, out[base:])
+	}
+	return out
 }
 func (p *postgresStatement) Close() error {
 	if p.compiled != nil && !p.session.retainRead(p) {
@@ -1042,7 +1065,11 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			return tErr
 		}
 		views, _ := s.Views(ctx)
-		virtualDB, dbErr := driver.BuildVirtualPGCatalogDB(tables, views, p.virtualCatalogDeps)
+		sequences, seqErr := s.Sequences(ctx)
+		if seqErr != nil {
+			return seqErr
+		}
+		virtualDB, dbErr := driver.BuildVirtualPGCatalogDBWithSequences(tables, views, sequences, p.virtualCatalogDeps)
 		if dbErr != nil {
 			return dbErr
 		}
@@ -1057,7 +1084,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			}
 			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 		}
-		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate}}
+		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession()}}
 		cursor, runErr := p.compiled.RunInto(exec, query.FromDatabase(virtualDB.Snapshot(), driving), args)
 		if runErr != nil {
 			exec.Release()
@@ -1078,7 +1105,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 		}
 		started := time.Now()
-		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate}}
+		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession()}}
 		cursor, err := p.compiled.RunInto(exec, query.Source{}, args)
 		if err != nil {
 			exec.Release()
