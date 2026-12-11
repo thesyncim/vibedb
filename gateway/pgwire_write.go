@@ -68,6 +68,9 @@ func (s *postgresSession) prepareWrite(
 	if postgresDDLKind(parsed.Kind) {
 		return s.prepareDDL(text, parsed)
 	}
+	if parsed.Kind == sqlast.KindMerge {
+		return s.prepareMerge(ctx, text, parsed, parameterTypes)
+	}
 	if err := s.requireCapability(serviceauthz.CapabilityDataWrite); err != nil {
 		return nil, err
 	}

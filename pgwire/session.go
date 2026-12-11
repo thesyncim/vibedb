@@ -2812,7 +2812,7 @@ func directPipelineEligible(sqlSession BackendSession, stmt *prepared) bool {
 		return false
 	}
 	kind := stmt.runtime.Kind()
-	if runtimeKindIsDDL(kind) || kind == sqlast.KindSetRole || kind == sqlast.KindResetRole {
+	if runtimeKindIsDDL(kind) || kind == sqlast.KindMerge || kind == sqlast.KindSetRole || kind == sqlast.KindResetRole {
 		return false
 	}
 	return true

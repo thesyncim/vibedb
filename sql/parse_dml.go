@@ -150,10 +150,14 @@ func (p *Parser) parseAnyStatement(dst *Statement) error {
 		if analyze {
 			p.advance()
 		}
+		if tokenTextEqual(p.tok, "MERGE") {
+			dst.Kind, dst.Explain, dst.Analyze, dst.Merge = KindMerge, true, analyze, &p.merge
+			return p.parseMerge()
+		}
 		if !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) &&
 			!p.atKeyword(kwValues) && !p.atKeyword(kwTable) &&
 			p.tok.kind != tokLParen {
-			return p.errHere("EXPLAIN accepts SELECT, VALUES, TABLE, WITH query expressions, parenthesized query expressions, or their ANALYZE forms only")
+			return p.errHere("EXPLAIN accepts SELECT, VALUES, TABLE, WITH query expressions, parenthesized query expressions, MERGE, or their ANALYZE forms only")
 		}
 		dst.Kind, dst.Explain, dst.Analyze, dst.Select = KindSelect, true, analyze, &p.sel
 		p.out = &p.sel

@@ -186,7 +186,10 @@ func (s *stmt) preflightExec(got int) error {
 	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil {
 		return errors.New("vibedb: SELECT returns rows; use Query")
 	}
-	if s.query != nil || (s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil) {
+	if s.query != nil || s.explain || (s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil) {
+		if s.explain {
+			return errors.New("vibedb: EXPLAIN returns rows; use Query")
+		}
 		return fmt.Errorf("vibedb: %s RETURNING returns rows; use Query", s.tree.Kind)
 	}
 	return s.checkArgumentCount(got)
@@ -256,7 +259,7 @@ func (s *stmt) Query(values []sqldriver.Value) (sqldriver.Rows, error) {
 		}
 		return s.conn.queryMutationCTE(backgroundContext, s.text, s.tree.Select, named)
 	}
-	if s.query == nil {
+	if s.query == nil && !s.explain {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
 	if err := s.checkArgumentCount(len(values)); err != nil {
@@ -285,7 +288,7 @@ func (s *stmt) QueryContext(
 		}
 		return s.conn.queryMutationCTE(ctx, s.text, s.tree.Select, values)
 	}
-	if s.query == nil {
+	if s.query == nil && !s.explain {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
 	if err := s.checkArgumentCount(len(values)); err != nil {
@@ -328,7 +331,7 @@ func (s *stmt) queryRowsCandidates(
 	if s.closed {
 		return nil, errors.New("vibedb: statement is closed")
 	}
-	if s.query == nil {
+	if s.query == nil && !s.explain {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
 	if err := s.checkArgumentCount(len(args)); err != nil {
@@ -352,6 +355,23 @@ func (s *stmt) queryRowsCandidates(
 	if s.explain {
 		if candidateRead {
 			return nil, errors.New("vibedb: candidate keys cannot execute EXPLAIN")
+		}
+		if s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil {
+			m := s.tree.Merge
+			plan := fmt.Sprintf("Merge on %s (clauses=%d)", m.TargetTable, len(m.Clauses))
+			if s.analyze {
+				if err := s.conn.requireDirectWriteAllowed(); err != nil {
+					return nil, err
+				}
+				started := time.Now()
+				affected, _, _, err := s.conn.runMergeInternal(ctx, m, args, false)
+				if err != nil {
+					return nil, err
+				}
+				plan = fmt.Sprintf("%s (actual rows=%d time=%s)", plan, affected, time.Since(started))
+			}
+			s.conn.open = true
+			return s.conn.resetRows(s, query.NewTextCursor("QUERY PLAN", plan), nil), nil
 		}
 		if s.analyze {
 			return s.analyzeRows(ctx, args)

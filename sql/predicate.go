@@ -1661,7 +1661,11 @@ func (p *Parser) beginPredicateCorrelation() *correlationCapture {
 // whole tree. Child parsers retain and refill their arenas, so after a warm-up
 // the shape remains allocation-free.
 func (p *Parser) parseSubquery(exists bool) (*SelectStmt, error) {
-	return p.parseSubqueryScoped(exists, nil, nil)
+	return p.parseSubqueryScopedInternal(exists, nil, nil, false)
+}
+
+func (p *Parser) parseSubqueryAllowValues(exists bool) (*SelectStmt, error) {
+	return p.parseSubqueryScopedInternal(exists, nil, nil, true)
 }
 
 // parseSubqueryScoped is the correlation-aware form shared by LATERAL derived
@@ -1671,8 +1675,18 @@ func (p *Parser) parseSubqueryScoped(
 	outerRanges *correlationRangeScope,
 	capture *correlationCapture,
 ) (*SelectStmt, error) {
+	return p.parseSubqueryScopedInternal(exists, outerRanges, capture, false)
+}
+
+func (p *Parser) parseSubqueryScopedInternal(
+	exists bool,
+	outerRanges *correlationRangeScope,
+	capture *correlationCapture,
+	allowValues bool,
+) (*SelectStmt, error) {
 	start := p.tok.pos
-	if !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) && p.tok.kind != tokLParen {
+	if !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) && p.tok.kind != tokLParen &&
+		(!allowValues || !p.atKeyword(kwValues)) {
 		return nil, p.errHere("expected SELECT, WITH ... SELECT, or a parenthesized query expression in a subquery")
 	}
 	if p.nesting >= maxSubqueryDepth {

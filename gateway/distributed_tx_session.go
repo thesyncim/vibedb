@@ -438,8 +438,10 @@ func (s *DistributedTxSession) execParsedWithReturning(
 		res, returningDocs, execErr = s.execUpdate(ctx, snap, parsed, text, args)
 	case sqlast.KindDelete:
 		res, returningDocs, execErr = s.execDelete(ctx, snap, parsed, text, args)
+	case sqlast.KindMerge:
+		res, returningDocs, execErr = s.execMergeSQL(ctx, snap, parsed, text, args)
 	default:
-		execErr = sqlast.NewFeatureNotSupportedError(text, 0, "distributed interactive transactions support SELECT, INSERT, UPDATE, and DELETE")
+		execErr = sqlast.NewFeatureNotSupportedError(text, 0, "distributed interactive transactions support SELECT, INSERT, UPDATE, DELETE, and MERGE")
 	}
 	if execErr != nil {
 		_ = s.txn.RollbackTo(distributedStmtSavepointName)

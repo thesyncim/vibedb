@@ -675,9 +675,28 @@ func (c *conn) materializeMergeSource(
 	}
 	defer r.Close()
 	cols := append([]string(nil), r.Columns()...)
+	if len(m.SourceColumns) > 0 {
+		if len(cols) != len(m.SourceColumns) {
+			return nil, fmt.Errorf("vibedb: MERGE USING source has %d columns but alias lists %d columns", len(cols), len(m.SourceColumns))
+		}
+		cols = m.SourceColumns
+	}
+	unwrapDoc := len(m.SourceColumns) == 0 && len(cols) == 1 && (cols[0] == "*" || cols[0] == sqlast.DocumentColumn)
 	var docs [][]byte
 	if vr, ok := r.(*rows); ok {
 		for !vr.closed && vr.cursor.Next() {
+			if unwrapDoc {
+				cell := vr.cursor.Cell(0)
+				if !cell.IsNull() {
+					raw := cell.JSON()
+					if len(raw) > 0 && raw[0] == '{' {
+						cp := make([]byte, len(raw))
+						copy(cp, raw)
+						docs = append(docs, cp)
+						continue
+					}
+				}
+			}
 			out := make([]byte, 0, 128)
 			out = append(out, '{')
 			for i, col := range cols {
