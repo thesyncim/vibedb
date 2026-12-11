@@ -108,7 +108,7 @@ func TestNodeEntryCacheBoundsEvictionLargeEntriesAndReadLimit(t *testing.T) {
 	if _, err := view.FirstIndex(); err != nil {
 		t.Fatal(err)
 	}
-	entries := []*pb.Entry{typedEntry(2, 2, pb.EntryNormal, "small"), typedEntry(3, 2, pb.EntryNormal, ""), typedEntry(4, 2, pb.EntryNormal, string(bytes.Repeat([]byte{'z'}, nodeEntryCacheSlotBytes+1)))}
+	entries := []*pb.Entry{typedEntry(2, 2, pb.EntryNormal, "small"), typedEntry(3, 2, pb.EntryNormal, ""), typedEntry(4, 2, pb.EntryNormal, string(bytes.Repeat([]byte{'z'}, nodeEntryCacheMaxPayloadBytes+1)))}
 	if err := view.Persist(raftmodel.PersistBatch{NodeIncarnation: 1, ReadyID: 1, Entries: entries, HardState: hard(2, 4), MustSync: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -137,15 +137,17 @@ func TestNodeEntryCacheBoundsEvictionLargeEntriesAndReadLimit(t *testing.T) {
 	if _, err := view.Entries(4, 6, 0); !errors.Is(err, raft.ErrUnavailable) {
 		t.Fatal(err)
 	}
-	// Force a full physical-arena eviction without publishing any new group
-	// references. A stale per-group reference must become a storage miss.
+	// Force a full physical-arena eviction (> 8 MiB written) without publishing
+	// any new group references. A stale per-group reference must become a
+	// storage miss.
+	evictChunk := bytes.Repeat([]byte{'e'}, nodeEntryCacheMaxPayloadBytes)
 	store.coordinateMu.Lock()
-	for i := 0; i < nodeEntryCacheSlots; i++ {
+	for written := 0; written <= nodeEntryCacheArenaBytes; written += len(evictChunk) {
 		var staged nodeTermCoordinate
-		store.cacheEntryPayloadLocked(&staged, []byte("evict"))
+		store.cacheEntryPayloadLocked(&staged, evictChunk)
 	}
 	store.coordinateMu.Unlock()
-	if len(store.entryCacheArena) != 8<<20 {
+	if len(store.entryCacheArena) != nodeEntryCacheArenaBytes {
 		t.Fatal("payload arena grew")
 	}
 	if _, found, err := view.cachedEntries(2, 3, math.MaxUint64); err != nil || found {
@@ -157,17 +159,21 @@ func TestNodeEntryCacheBoundsEvictionLargeEntriesAndReadLimit(t *testing.T) {
 }
 
 func TestNodeEntryCacheWireSizeMatchesProtobuf(t *testing.T) {
-	for _, index := range []uint64{1, 127, 128, 16383, 16384, math.MaxUint64} {
+	for _, index := range []uint64{0, 1, 127, 128, 16383, 16384, 2097151, 2097152, math.MaxUint32, math.MaxUint64} {
 		for _, kind := range []pb.EntryType{pb.EntryNormal, pb.EntryConfChange, pb.EntryConfChangeV2} {
-			for _, length := range []int{0, 1, 127, 128, nodeEntryCacheSlotBytes} {
+			for _, length := range []int{0, 1, 127, 128, 4096, 16384, nodeEntryCacheMaxPayloadBytes, nodeEntryCacheMaxPayloadBytes + 1} {
 				term := index
 				entry := &pb.Entry{Index: &index, Term: &term, Type: &kind}
 				if length != 0 {
 					entry.Data = make([]byte, length)
 				}
+				want := uint64(proto.Size(entry))
+				if got := entryWireBytes(kind, term, index, length); got != want {
+					t.Fatalf("entryWireBytes index=%d kind=%v len=%d size=%d want=%d", index, kind, length, got, want)
+				}
 				cached := nodeTermCoordinate{index: index, term: term, kind: kind, payloadBytes: uint32(length)}
-				if got, want := cachedEntryWireBytes(cached), uint64(proto.Size(entry)); got != want {
-					t.Fatalf("index=%d kind=%v len=%d size=%d want=%d", index, kind, length, got, want)
+				if got := cachedEntryWireBytes(cached); got != want {
+					t.Fatalf("cachedEntryWireBytes index=%d kind=%v len=%d size=%d want=%d", index, kind, length, got, want)
 				}
 			}
 		}
@@ -228,5 +234,219 @@ func TestNodeEntryCachePublishesSeriesAndSharedExtentPayloads(t *testing.T) {
 	got, found, err := store.Group(1).cachedEntries(3, 5, math.MaxUint64)
 	if err != nil || !found || len(got) != 2 || string(got[0].Data) != "series-a" || string(got[1].Data) != "series-b" {
 		t.Fatalf("series found=%v err=%v", found, err)
+	}
+}
+
+func TestNodeEntryCacheRingLargeEntriesWrapAroundAndDensity(t *testing.T) {
+	store, _, _ := coordinateFixture(t)
+	view := store.Group(1)
+	if _, err := view.FirstIndex(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Entries > 4 KiB up to 64 KiB must be cached; > 64 KiB falls back cleanly.
+	sizes := []int{4097, 8 << 10, 32 << 10, nodeEntryCacheMaxPayloadBytes, nodeEntryCacheMaxPayloadBytes + 1}
+	entries := make([]*pb.Entry, len(sizes))
+	for i, sz := range sizes {
+		buf := make([]byte, sz)
+		for j := range buf {
+			buf[j] = byte((i*37 + j) & 0xff)
+		}
+		entries[i] = typedEntry(uint64(i+2), 2, pb.EntryNormal, string(buf))
+	}
+	if err := view.Persist(raftmodel.PersistBatch{
+		NodeIncarnation: 1,
+		ReadyID:         1,
+		Entries:         entries,
+		HardState:       hard(2, uint64(len(sizes)+1)),
+		MustSync:        true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < len(sizes)-1; i++ {
+		idx := uint64(i + 2)
+		got, found, err := view.cachedEntries(idx, idx+1, math.MaxUint64)
+		if err != nil || !found || len(got) != 1 || !bytes.Equal(got[0].Data, entries[i].Data) {
+			t.Fatalf("size=%d cached hit failed: found=%v err=%v", sizes[i], found, err)
+		}
+	}
+	if _, found, err := view.cachedEntries(uint64(len(sizes)+1), uint64(len(sizes)+2), math.MaxUint64); err != nil || found {
+		t.Fatalf("entry > 64KiB unexpectedly cached: found=%v err=%v", found, err)
+	}
+	if got, err := view.Entries(uint64(len(sizes)+1), uint64(len(sizes)+2), math.MaxUint64); err != nil || len(got) != 1 || !bytes.Equal(got[0].Data, entries[len(entries)-1].Data) {
+		t.Fatalf("entry > 64KiB cold fallback failed: err=%v", err)
+	}
+
+	// 2. Small-entry density: pack 40,000 x 128-byte entries (~5 MiB) into the
+	// 8 MiB ring (nearly 20x the old 2,048 fixed-slot limit) and verify every
+	// single entry remains valid and byte-exact simultaneously.
+	const smallCount = 40000
+	const smallBytes = 128
+	coords := make([]nodeTermCoordinate, smallCount)
+	payload := make([]byte, smallBytes)
+	store.coordinateMu.Lock()
+	store.entryCacheWriteCursor = 0
+	for i := 0; i < smallCount; i++ {
+		payload[0] = byte(i)
+		payload[1] = byte(i >> 8)
+		payload[smallBytes-1] = byte(i ^ 0x5a)
+		coords[i] = nodeTermCoordinate{index: uint64(i + 1), term: 2, kind: pb.EntryNormal}
+		store.cacheEntryPayloadLocked(&coords[i], payload)
+	}
+	if len(store.entryCacheArena) != nodeEntryCacheArenaBytes {
+		store.coordinateMu.Unlock()
+		t.Fatalf("arena grew to %d", len(store.entryCacheArena))
+	}
+	arenaLen := uint64(len(store.entryCacheArena))
+	for i := 0; i < smallCount; i++ {
+		if !store.cachedEntryValidLocked(coords[i]) {
+			store.coordinateMu.Unlock()
+			t.Fatalf("small entry %d prematurely evicted", i)
+		}
+		off := (coords[i].payloadGeneration - 1) % arenaLen
+		got := store.entryCacheArena[off : off+smallBytes]
+		if got[0] != byte(i) || got[1] != byte(i>>8) || got[smallBytes-1] != byte(i^0x5a) {
+			store.coordinateMu.Unlock()
+			t.Fatalf("small entry %d corrupted in ring", i)
+		}
+	}
+
+	// 3. Exact wrap-around and tail-skip boundary invalidation across multiple generations.
+	store.entryCacheWriteCursor = 0
+	var first, second nodeTermCoordinate
+	store.cacheEntryPayloadLocked(&first, bytes.Repeat([]byte{'A'}, 100))
+	store.cacheEntryPayloadLocked(&second, bytes.Repeat([]byte{'B'}, 100))
+	// Advance to 50 bytes before the end of the 8 MiB arena.
+	filler := bytes.Repeat([]byte{'F'}, nodeEntryCacheMaxPayloadBytes)
+	for store.entryCacheWriteCursor+uint64(len(filler)) <= arenaLen-50 {
+		var tmp nodeTermCoordinate
+		store.cacheEntryPayloadLocked(&tmp, filler)
+	}
+	rem := int(arenaLen - 50 - store.entryCacheWriteCursor)
+	if rem > 0 {
+		var tmp nodeTermCoordinate
+		store.cacheEntryPayloadLocked(&tmp, bytes.Repeat([]byte{'R'}, rem))
+	}
+	if !store.cachedEntryValidLocked(first) || !store.cachedEntryValidLocked(second) {
+		store.coordinateMu.Unlock()
+		t.Fatal("entries invalidated before wrap overwrite")
+	}
+	// Writing a 100-byte entry when 50 bytes remain must tail-skip to offset 0,
+	// overwriting [0,100) (first) while leaving [100,200) (second) intact!
+	var wrapped nodeTermCoordinate
+	store.cacheEntryPayloadLocked(&wrapped, bytes.Repeat([]byte{'W'}, 100))
+	if store.cachedEntryValidLocked(first) {
+		store.coordinateMu.Unlock()
+		t.Fatal("overwritten first entry remained valid after tail-skip wrap")
+	}
+	if !store.cachedEntryValidLocked(second) {
+		store.coordinateMu.Unlock()
+		t.Fatal("untouched second entry was erroneously invalidated")
+	}
+	if !store.cachedEntryValidLocked(wrapped) {
+		store.coordinateMu.Unlock()
+		t.Fatal("newly wrapped entry not valid")
+	}
+	offSecond := (second.payloadGeneration - 1) % arenaLen
+	if !bytes.Equal(store.entryCacheArena[offSecond:offSecond+100], bytes.Repeat([]byte{'B'}, 100)) {
+		store.coordinateMu.Unlock()
+		t.Fatal("second entry bytes corrupted across wrap")
+	}
+	offWrapped := (wrapped.payloadGeneration - 1) % arenaLen
+	if offWrapped != 0 || !bytes.Equal(store.entryCacheArena[offWrapped:offWrapped+100], bytes.Repeat([]byte{'W'}, 100)) {
+		store.coordinateMu.Unlock()
+		t.Fatalf("wrapped entry offset=%d bytes corrupted", offWrapped)
+	}
+	// One more byte overwrites byte 100 (start of second), invalidating second.
+	var oneByte nodeTermCoordinate
+	store.cacheEntryPayloadLocked(&oneByte, []byte{'Z'})
+	if store.cachedEntryValidLocked(second) {
+		store.coordinateMu.Unlock()
+		t.Fatal("second entry remained valid after byte 100 was overwritten")
+	}
+	store.coordinateMu.Unlock()
+}
+
+func TestNodeEntryCacheRingConcurrentPersistAndRead(t *testing.T) {
+	store, _, _ := coordinateFixture(t)
+	store.SetDataSyncForTesting(func(*os.File) error { return nil })
+	for _, g := range []uint64{1, 2} {
+		if _, err := store.Group(g).FirstIndex(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop := make(chan struct{})
+	errCh := make(chan error, 8)
+	var wg sync.WaitGroup
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			view := store.Group(uint64(1 + id%2))
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				first, err := view.FirstIndex()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				last, err := view.LastIndex()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if last < first {
+					continue
+				}
+				lo := first
+				if last-first > 32 {
+					lo = last - 32
+				}
+				got, err := view.Entries(lo, last+1, math.MaxUint64)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				for _, e := range got {
+					if len(e.Data) == 0 || e.Data[0] != byte(e.GetIndex()) {
+						errCh <- errors.New("concurrent ring read payload mismatch")
+						return
+					}
+				}
+			}
+		}(r)
+	}
+
+	// Write enough 32 KiB entries across 2 groups to wrap the 8 MiB ring cleanly.
+	payload := make([]byte, 32<<10)
+	for step := uint64(1); step <= 140; step++ {
+		idx := step + 1
+		payload[0] = byte(idx)
+		if err := store.PersistWave([]NodeReady{
+			{GroupID: 1, Batch: raftmodel.PersistBatch{
+				NodeIncarnation: 1, ReadyID: step, MustSync: true,
+				Entries:   []*pb.Entry{typedEntry(idx, 2, pb.EntryNormal, string(payload))},
+				HardState: hard(2, idx),
+			}},
+			{GroupID: 2, Batch: raftmodel.PersistBatch{
+				NodeIncarnation: 1, ReadyID: step, MustSync: true,
+				Entries:   []*pb.Entry{typedEntry(idx, 2, pb.EntryNormal, string(payload))},
+				HardState: hard(2, idx),
+			}},
+		}); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("PersistWave step=%d: %v", step, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
 	}
 }

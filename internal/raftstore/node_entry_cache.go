@@ -9,37 +9,76 @@ import (
 )
 
 const (
-	// The physical node owns one 8 MiB payload arena, independent of group count.
-	// Large entries and ring misses retain the ordinary authenticated log path.
-	nodeEntryCacheSlotBytes = 4 << 10
-	nodeEntryCacheSlots     = 2048
+	// The physical node owns one 8 MiB byte-packed circular payload ring,
+	// independent of group count. Entries up to 64 KiB are packed contiguously;
+	// larger entries and ring misses fall back to the authenticated log path.
+	nodeEntryCacheArenaBytes      = 8 << 20
+	nodeEntryCacheMaxPayloadBytes = 64 << 10
 )
 
-// cacheEntryPayloadLocked stages a private copy while coordinateMu is held.
-// Slot generations make eviction independent of per-group window lifetimes.
-// Staged references are not attached to a serving cut until sync and namespace
-// proof succeed. Evicting an older slot early causes only a storage fallback.
+// cacheEntryPayloadLocked stages a private copy into the byte-packed circular
+// ring while coordinateMu is held. The monotonic logical cursor stored in
+// payloadGeneration (start+1) encodes both physical offset and wrap generation
+// without any per-slot metadata array. Staged references are not attached to a
+// serving cut until sync and namespace proof succeed. Evicting an older entry
+// early causes only a clean storage fallback.
 func (s *NodeStore) cacheEntryPayloadLocked(entry *nodeTermCoordinate, data []byte) {
-	if len(s.entryCacheArena) == 0 || len(data) > nodeEntryCacheSlotBytes || s.entryCacheGeneration == math.MaxUint64 {
+	arenaLen := uint64(len(s.entryCacheArena))
+	n := uint64(len(data))
+	if arenaLen == 0 || n > nodeEntryCacheMaxPayloadBytes || n > arenaLen {
 		return
 	}
-	s.entryCacheGeneration++
-	generation := s.entryCacheGeneration
-	slot := generation % nodeEntryCacheSlots
-	copy(s.entryCacheArena[slot*nodeEntryCacheSlotBytes:], data)
-	s.entryCacheGenerations[slot] = generation
-	entry.payloadGeneration = generation
-	entry.payloadBytes = uint32(len(data))
+	ringOff := s.entryCacheWriteCursor % arenaLen
+	skip := uint64(0)
+	if n != 0 && ringOff+n > arenaLen {
+		// Keep every cached payload contiguous in the ring so reads copy in
+		// one slice operation.
+		skip = arenaLen - ringOff
+	}
+	if s.entryCacheWriteCursor > math.MaxUint64-skip-n-1 {
+		return
+	}
+	start := s.entryCacheWriteCursor + skip
+	if n != 0 {
+		copy(s.entryCacheArena[start%arenaLen:], data)
+	}
+	s.entryCacheWriteCursor = start + n
+	entry.payloadGeneration = start + 1
+	entry.payloadBytes = uint32(n)
+}
+
+func (s *NodeStore) cachedEntryValidLocked(entry nodeTermCoordinate) bool {
+	arenaLen := uint64(len(s.entryCacheArena))
+	if arenaLen == 0 || entry.payloadGeneration == 0 {
+		return false
+	}
+	pos := entry.payloadGeneration - 1
+	n := uint64(entry.payloadBytes)
+	if pos > s.entryCacheWriteCursor {
+		return false
+	}
+	age := s.entryCacheWriteCursor - pos
+	if age > arenaLen || n > age {
+		return false
+	}
+	if n != 0 && (pos%arenaLen)+n > arenaLen {
+		return false
+	}
+	return true
+}
+
+func entryWireBytes(kind pb.EntryType, term, index uint64, dataLen int) uint64 {
+	// The storage projection always materializes Type, Term and Index; data is
+	// omitted only when empty, matching readEntry's protobuf representation.
+	size := 3 + protowire.SizeVarint(uint64(kind)) + protowire.SizeVarint(term) + protowire.SizeVarint(index)
+	if dataLen != 0 {
+		size += 1 + protowire.SizeVarint(uint64(dataLen)) + dataLen
+	}
+	return uint64(size)
 }
 
 func cachedEntryWireBytes(entry nodeTermCoordinate) uint64 {
-	// The storage projection always materializes Type, Term and Index; data is
-	// omitted only when empty, matching readEntry's protobuf representation.
-	size := 3 + protowire.SizeVarint(uint64(entry.kind)) + protowire.SizeVarint(entry.term) + protowire.SizeVarint(entry.index)
-	if entry.payloadBytes != 0 {
-		size += 1 + protowire.SizeVarint(uint64(entry.payloadBytes)) + int(entry.payloadBytes)
-	}
-	return uint64(size)
+	return entryWireBytes(entry.kind, entry.term, entry.index, int(entry.payloadBytes))
 }
 
 func (v *GroupView) cachedEntries(lo, hi, maxSize uint64) ([]*pb.Entry, bool, error) {
@@ -59,11 +98,12 @@ func (v *GroupView) cachedEntries(lo, hi, maxSize uint64) ([]*pb.Entry, bool, er
 	if hi < lo || hi > cut.last+1 {
 		return nil, true, raft.ErrUnavailable
 	}
+	arenaLen := uint64(len(s.entryCacheArena))
 	count := 0
 	size := uint64(0)
 	for index := lo; index < hi; index++ {
 		entry := cut.terms[index%nodeRecentTerms]
-		if entry.index != index || entry.payloadGeneration == 0 || s.entryCacheGenerations[entry.payloadGeneration%nodeEntryCacheSlots] != entry.payloadGeneration {
+		if entry.index != index || !s.cachedEntryValidLocked(entry) {
 			return nil, false, nil
 		}
 		bytes := cachedEntryWireBytes(entry)
@@ -100,7 +140,7 @@ func (v *GroupView) cachedEntries(lo, hi, maxSize uint64) ([]*pb.Entry, bool, er
 		slab.entry.Index = &slab.index
 		slab.entry.Type = &slab.entryType
 		if cached.payloadBytes > 0 {
-			offset := (cached.payloadGeneration % nodeEntryCacheSlots) * nodeEntryCacheSlotBytes
+			offset := (cached.payloadGeneration - 1) % arenaLen
 			n := copy(payloadArena[off:off+int(cached.payloadBytes)], s.entryCacheArena[offset:offset+uint64(cached.payloadBytes)])
 			slab.entry.Data = payloadArena[off : off+n : off+n]
 			off += n
