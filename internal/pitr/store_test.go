@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -478,13 +481,14 @@ func TestS3StoreVirtualHostAndPathStyle(t *testing.T) {
 		ctx := context.Background()
 		tr := newMockS3Transport("bkt", true, 2)
 		store, err := NewS3Store(S3Config{
-			Endpoint:        "http://127.0.0.1:9000",
-			Region:          "us-east-1",
-			Bucket:          "bkt",
-			AccessKeyID:     "ak",
-			SecretAccessKey: "sk",
-			UsePathStyle:    true,
-			Transport:       tr,
+			Endpoint:         "http://127.0.0.1:9000",
+			Region:           "us-east-1",
+			Bucket:           "bkt",
+			AccessKeyID:      "ak",
+			SecretAccessKey:  "sk",
+			UsePathStyle:     true,
+			Transport:        tr,
+			RetryBaseBackoff: time.Millisecond,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -504,10 +508,16 @@ func TestS3StoreVirtualHostAndPathStyle(t *testing.T) {
 			t.Fatalf("paginated List: got %d, want 5", len(list))
 		}
 
-		// Injected 500 error propagates cleanly.
+		// Single transient 500 recovers automatically via retry.
 		tr.failNextStatus = http.StatusInternalServerError
+		if got, err := store.Get(ctx, "wal/seg-00.wal"); err != nil || string(got) != "data" {
+			t.Fatalf("expected transient 500 to recover via retry, got (%q, %v)", got, err)
+		}
+
+		// Non-retryable 403 error propagates immediately without retry.
+		tr.failNextStatus = http.StatusForbidden
 		if _, err := store.Get(ctx, "wal/seg-00.wal"); err == nil || errors.Is(err, ErrNotFound) {
-			t.Fatalf("expected 500 error, got %v", err)
+			t.Fatalf("expected 403 error, got %v", err)
 		}
 
 		// Special URL characters in keys (+, %, space, $) round-trip cleanly.
@@ -713,6 +723,10 @@ func TestS3StoreBoundsAndTimeouts(t *testing.T) {
 			t.Fatalf("default transport missing timeouts: respHdr=%v tls=%v idle=%v",
 				tr.ResponseHeaderTimeout, tr.TLSHandshakeTimeout, tr.IdleConnTimeout)
 		}
+		if tr.MaxIdleConns != DefaultS3MaxIdleConns || tr.MaxIdleConnsPerHost != DefaultS3MaxIdleConnsPerHost {
+			t.Fatalf("default transport idle conn limits: MaxIdleConns=%d MaxIdleConnsPerHost=%d, want %d/%d",
+				tr.MaxIdleConns, tr.MaxIdleConnsPerHost, DefaultS3MaxIdleConns, DefaultS3MaxIdleConnsPerHost)
+		}
 	})
 
 	t.Run("RejectsOversizedGetByContentLength", func(t *testing.T) {
@@ -811,6 +825,7 @@ func TestS3StoreBoundsAndTimeouts(t *testing.T) {
 			AccessKeyID:     "AKIA",
 			SecretAccessKey: "SECRET",
 			UsePathStyle:    true,
+			MaxAttempts:     1,
 			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode:    http.StatusInternalServerError,
@@ -856,6 +871,503 @@ func TestS3StoreBoundsAndTimeouts(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > 2*time.Second {
 			t.Fatalf("request timeout took %v, want prompt failure around 50ms", elapsed)
 		}
+	})
+}
+
+func TestS3StoreRetryResilience(t *testing.T) {
+	t.Run("RetriesTransientStatusesAndResignsSigV4", func(t *testing.T) {
+		ctx := context.Background()
+		baseTr := newMockS3Transport("retry-bkt", true, 2)
+
+		var (
+			mu         sync.Mutex
+			clock      = time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+			failCodes  []int
+			seenDates  []string
+			seenAuths  []string
+			sleepCalls []time.Duration
+		)
+
+		wrappedTr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
+			seenDates = append(seenDates, req.Header.Get("X-Amz-Date"))
+			seenAuths = append(seenAuths, req.Header.Get("Authorization"))
+			var injected int
+			if len(failCodes) > 0 {
+				injected = failCodes[0]
+				failCodes = failCodes[1:]
+			}
+			mu.Unlock()
+			if injected != 0 {
+				return mockHTTPResp(injected, nil, fmt.Sprintf("transient-%d", injected)), nil
+			}
+			return baseTr.RoundTrip(req)
+		})
+
+		store, err := NewS3Store(S3Config{
+			Endpoint:         "http://127.0.0.1:9000",
+			Region:           "us-east-1",
+			Bucket:           "retry-bkt",
+			AccessKeyID:      "AKIA",
+			SecretAccessKey:  "SECRET",
+			UsePathStyle:     true,
+			Transport:        wrappedTr,
+			MaxAttempts:      4,
+			RetryBaseBackoff: 10 * time.Millisecond,
+			RetryMaxBackoff:  1 * time.Second,
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				clock = clock.Add(time.Second)
+				return clock
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.sleep = func(ctx context.Context, d time.Duration) error {
+			mu.Lock()
+			sleepCalls = append(sleepCalls, d)
+			mu.Unlock()
+			return ctx.Err()
+		}
+
+		resetObs := func(codes ...int) {
+			mu.Lock()
+			failCodes = append([]int(nil), codes...)
+			seenDates = nil
+			seenAuths = nil
+			sleepCalls = nil
+			mu.Unlock()
+		}
+
+		// 1. PUT recovers after 429 -> 503 -> 500 with rewound body and fresh SigV4 timestamp per attempt.
+		resetObs(http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusInternalServerError)
+		payload := []byte("important-wal-segment-bytes")
+		if err := store.Put(ctx, "wal/seg-1.wal", payload); err != nil {
+			t.Fatalf("Put retry failed: %v", err)
+		}
+		if len(seenDates) != 4 || len(sleepCalls) != 3 {
+			t.Fatalf("Put attempts=%d sleeps=%d, want 4/3", len(seenDates), len(sleepCalls))
+		}
+		for i := 1; i < len(seenDates); i++ {
+			if seenDates[i] == seenDates[i-1] || seenAuths[i] == seenAuths[i-1] {
+				t.Fatalf("attempt %d did not re-sign SigV4 with fresh timestamp: dates=%v", i, seenDates)
+			}
+		}
+
+		// 2. GET recovers after 502 -> 504.
+		resetObs(http.StatusBadGateway, http.StatusGatewayTimeout)
+		got, err := store.Get(ctx, "wal/seg-1.wal")
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("Get retry = (%q, %v), want %q", got, err, payload)
+		}
+		if len(seenDates) != 3 {
+			t.Fatalf("Get attempts = %d, want 3", len(seenDates))
+		}
+
+		// 3. HEAD recovers after 503.
+		resetObs(http.StatusServiceUnavailable)
+		info, err := store.Head(ctx, "wal/seg-1.wal")
+		if err != nil || info.Size != int64(len(payload)) {
+			t.Fatalf("Head retry = (%+v, %v)", info, err)
+		}
+		if len(seenDates) != 2 {
+			t.Fatalf("Head attempts = %d, want 2", len(seenDates))
+		}
+
+		// 4. Paginated LIST recovers when page 2 fails with 429 then 503.
+		resetObs()
+		for i := 2; i <= 4; i++ {
+			if err := store.Put(ctx, fmt.Sprintf("wal/seg-%d.wal", i), payload); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 0 means pass page 1; then page 2 fails 429, 503, then succeeds.
+		resetObs(0, http.StatusTooManyRequests, http.StatusServiceUnavailable)
+		objs, err := store.List(ctx, "wal/")
+		if err != nil || len(objs) != 4 {
+			t.Fatalf("List retry = (%d objs, %v), want 4", len(objs), err)
+		}
+		if len(seenDates) != 4 {
+			t.Fatalf("List total HTTP attempts = %d, want 4", len(seenDates))
+		}
+
+		// 5. DELETE recovers after 500.
+		resetObs(http.StatusInternalServerError)
+		if err := store.Delete(ctx, "wal/seg-1.wal"); err != nil {
+			t.Fatalf("Delete retry failed: %v", err)
+		}
+		if len(seenDates) != 2 {
+			t.Fatalf("Delete attempts = %d, want 2", len(seenDates))
+		}
+	})
+
+	t.Run("HonorsRetryAfterSecondsHTTPDateAndCap", func(t *testing.T) {
+		ctx := context.Background()
+		fixedNow := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+
+		var (
+			attempt    int
+			sleepCalls []time.Duration
+		)
+		headers := []http.Header{
+			{"Retry-After": {"2"}},
+			{"Retry-After": {fixedNow.Add(3 * time.Second).Format(http.TimeFormat)}},
+			{"Retry-After": {"99999"}}, // must be capped at RetryMaxBackoff (4s)
+		}
+		store, err := NewS3Store(S3Config{
+			Endpoint:         "http://127.0.0.1:9000",
+			Region:           "us-east-1",
+			Bucket:           "bkt",
+			AccessKeyID:      "AKIA",
+			SecretAccessKey:  "SECRET",
+			UsePathStyle:     true,
+			MaxAttempts:      4,
+			RetryBaseBackoff: 10 * time.Millisecond,
+			RetryMaxBackoff:  4 * time.Second,
+			Now:              func() time.Time { return fixedNow },
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				idx := attempt
+				attempt++
+				if idx < len(headers) {
+					return mockHTTPResp(http.StatusTooManyRequests, headers[idx], "slow down"), nil
+				}
+				return mockHTTPResp(http.StatusOK, nil, "ok-after-retry-after"), nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.sleep = func(ctx context.Context, d time.Duration) error {
+			sleepCalls = append(sleepCalls, d)
+			return ctx.Err()
+		}
+
+		got, err := store.Get(ctx, "wal/ra.wal")
+		if err != nil || string(got) != "ok-after-retry-after" {
+			t.Fatalf("Get = (%q, %v)", got, err)
+		}
+		wantSleeps := []time.Duration{2 * time.Second, 3 * time.Second, 4 * time.Second}
+		if len(sleepCalls) != len(wantSleeps) {
+			t.Fatalf("sleeps = %v, want %v", sleepCalls, wantSleeps)
+		}
+		for i := range wantSleeps {
+			if sleepCalls[i] != wantSleeps[i] {
+				t.Fatalf("sleep[%d] = %v, want %v", i, sleepCalls[i], wantSleeps[i])
+			}
+		}
+	})
+
+	t.Run("NeverRetries4xxClientErrors", func(t *testing.T) {
+		ctx := context.Background()
+		for _, status := range []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound} {
+			var attempts atomic.Int32
+			store, err := NewS3Store(S3Config{
+				Endpoint:         "http://127.0.0.1:9000",
+				Region:           "us-east-1",
+				Bucket:           "bkt",
+				AccessKeyID:      "AKIA",
+				SecretAccessKey:  "SECRET",
+				UsePathStyle:     true,
+				MaxAttempts:      4,
+				RetryBaseBackoff: time.Millisecond,
+				Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					attempts.Add(1)
+					return mockHTTPResp(status, nil, "client-error"), nil
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = store.Get(ctx, "wal/client-err.wal")
+			if err == nil {
+				t.Fatalf("status %d: expected error", status)
+			}
+			if status == http.StatusNotFound && !errors.Is(err, ErrNotFound) {
+				t.Fatalf("404 err = %v, want ErrNotFound", err)
+			}
+			if got := attempts.Load(); got != 1 {
+				t.Fatalf("status %d made %d attempts, want exactly 1 (no retry on 4xx)", status, got)
+			}
+		}
+	})
+
+	t.Run("RetriesTransientNetworkErrorsNotTLS", func(t *testing.T) {
+		ctx := context.Background()
+
+		// Transient ECONNRESET and mid-stream UnexpectedEOF both recover.
+		var attempts atomic.Int32
+		store, err := NewS3Store(S3Config{
+			Endpoint:         "http://127.0.0.1:9000",
+			Region:           "us-east-1",
+			Bucket:           "bkt",
+			AccessKeyID:      "AKIA",
+			SecretAccessKey:  "SECRET",
+			UsePathStyle:     true,
+			MaxAttempts:      4,
+			RetryBaseBackoff: time.Millisecond,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				n := attempts.Add(1)
+				switch n {
+				case 1:
+					return nil, syscall.ECONNRESET
+				case 2:
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						ContentLength: -1,
+						Header:        http.Header{},
+						Body: io.NopCloser(errReader{
+							err: io.ErrUnexpectedEOF,
+						}),
+					}, nil
+				default:
+					return mockHTTPResp(http.StatusOK, nil, "recovered-net"), nil
+				}
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.Get(ctx, "wal/net.wal")
+		if err != nil || string(got) != "recovered-net" {
+			t.Fatalf("transient network retry = (%q, %v)", got, err)
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("transient network attempts = %d, want 3", attempts.Load())
+		}
+
+		// Permanent TLS x509 error must NOT be retried.
+		var tlsAttempts atomic.Int32
+		tlsStore, err := NewS3Store(S3Config{
+			Endpoint:         "https://127.0.0.1:9000",
+			Region:           "us-east-1",
+			Bucket:           "bkt",
+			AccessKeyID:      "AKIA",
+			SecretAccessKey:  "SECRET",
+			UsePathStyle:     true,
+			MaxAttempts:      4,
+			RetryBaseBackoff: time.Millisecond,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				tlsAttempts.Add(1)
+				return nil, x509.UnknownAuthorityError{}
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tlsStore.Get(ctx, "wal/tls.wal"); err == nil {
+			t.Fatal("expected TLS error")
+		}
+		if tlsAttempts.Load() != 1 {
+			t.Fatalf("TLS error attempts = %d, want 1", tlsAttempts.Load())
+		}
+	})
+
+	t.Run("RespectsContextCancelDuringBackoffAndExhaustsAttempts", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var attempts atomic.Int32
+		store, err := NewS3Store(S3Config{
+			Endpoint:         "http://127.0.0.1:9000",
+			Region:           "us-east-1",
+			Bucket:           "bkt",
+			AccessKeyID:      "AKIA",
+			SecretAccessKey:  "SECRET",
+			UsePathStyle:     true,
+			MaxAttempts:      4,
+			RetryBaseBackoff: 5 * time.Second,
+			RetryMaxBackoff:  5 * time.Second,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				if attempts.Add(1) == 1 {
+					go func() {
+						time.Sleep(15 * time.Millisecond)
+						cancel()
+					}()
+				}
+				return mockHTTPResp(http.StatusServiceUnavailable, nil, "busy"), nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = store.Get(ctx, "wal/cancel.wal")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled backoff err = %v, want context.Canceled", err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("canceled backoff waited too long: %v", time.Since(start))
+		}
+
+		// Exhausting all 4 attempts returns the HTTP 503 error.
+		var exhaustAttempts atomic.Int32
+		exhaustStore, err := NewS3Store(S3Config{
+			Endpoint:         "http://127.0.0.1:9000",
+			Region:           "us-east-1",
+			Bucket:           "bkt",
+			AccessKeyID:      "AKIA",
+			SecretAccessKey:  "SECRET",
+			UsePathStyle:     true,
+			MaxAttempts:      4,
+			RetryBaseBackoff: time.Millisecond,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				exhaustAttempts.Add(1)
+				return mockHTTPResp(http.StatusServiceUnavailable, nil, "still-down"), nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := exhaustStore.Get(context.Background(), "wal/down.wal"); err == nil || !strings.Contains(err.Error(), "503") {
+			t.Fatalf("exhausted attempts err = %v, want HTTP 503", err)
+		}
+		if exhaustAttempts.Load() != 4 {
+			t.Fatalf("exhausted attempts = %d, want 4", exhaustAttempts.Load())
+		}
+	})
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func TestFileStoreMaxGetBytesAndOrphanTempCleanup(t *testing.T) {
+	t.Run("RejectsOversizedFile", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		fs, err := NewFileStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fs.MaxGetBytes != DefaultFileMaxGetBytes {
+			t.Fatalf("default FileStore.MaxGetBytes = %d, want %d", fs.MaxGetBytes, DefaultFileMaxGetBytes)
+		}
+		fs.MaxGetBytes = 512
+
+		exact := bytes.Repeat([]byte("a"), 512)
+		if err := fs.Put(ctx, "wal/exact.wal", exact); err != nil {
+			t.Fatal(err)
+		}
+		got, err := fs.Get(ctx, "wal/exact.wal")
+		if err != nil || !bytes.Equal(got, exact) {
+			t.Fatalf("exact-limit Get failed: len=%d err=%v", len(got), err)
+		}
+
+		oversized := bytes.Repeat([]byte("b"), 513)
+		if err := fs.Put(ctx, "wal/oversized.wal", oversized); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fs.Get(ctx, "wal/oversized.wal"); !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("oversized FileStore.Get err = %v, want ErrCorrupted", err)
+		}
+	})
+
+	t.Run("OrphanTempCleanupAndPruneIntegration", func(t *testing.T) {
+		ctx := context.Background()
+		dir := t.TempDir()
+		fs, err := NewFileStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Store a real object so nested wal/ directory exists.
+		if err := fs.Put(ctx, "wal/real.wal", []byte("real-data")); err != nil {
+			t.Fatal(err)
+		}
+		stale1 := filepath.Join(dir, fileStoreTempPrefix+"stale-root")
+		stale2 := filepath.Join(dir, "wal", fileStoreTempPrefix+"stale-nested")
+		fresh := filepath.Join(dir, "wal", fileStoreTempPrefix+"fresh-writer")
+		for _, p := range []string{stale1, stale2, fresh} {
+			if err := os.WriteFile(p, []byte("partial"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		oldTime := time.Now().Add(-2 * time.Hour)
+		if err := os.Chtimes(stale1, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(stale2, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+
+		// PruneBefore sweeps stale orphan temp files while sparing fresh ones and real objects.
+		pruneRes, err := PruneBefore(ctx, fs, 0)
+		if err != nil {
+			t.Fatalf("PruneBefore: %v", err)
+		}
+		if pruneRes.DeletedTempFiles != 2 {
+			t.Fatalf("PruneBefore DeletedTempFiles = %d, want 2", pruneRes.DeletedTempFiles)
+		}
+		for _, gone := range []string{stale1, stale2} {
+			if _, statErr := os.Stat(gone); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("expected stale orphan %q to be deleted, statErr=%v", gone, statErr)
+			}
+		}
+		if _, statErr := os.Stat(fresh); statErr != nil {
+			t.Fatalf("expected fresh temp file %q to survive, statErr=%v", fresh, statErr)
+		}
+		if got, err := fs.Get(ctx, "wal/real.wal"); err != nil || string(got) != "real-data" {
+			t.Fatalf("real object damaged: got=%q err=%v", got, err)
+		}
+
+		// Explicit CleanOrphanTempFiles(ctx, 0) removes remaining non-active temp file.
+		removed, err := fs.CleanOrphanTempFiles(ctx, 0)
+		if err != nil || removed != 1 {
+			t.Fatalf("CleanOrphanTempFiles(0) = (%d, %v), want (1, nil)", removed, err)
+		}
+		if _, statErr := os.Stat(fresh); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected %q to be removed by minAge=0 cleanup, statErr=%v", fresh, statErr)
+		}
+	})
+
+	t.Run("ConcurrentPutSafeAgainstOrphanCleanup", func(t *testing.T) {
+		ctx := context.Background()
+		fs, err := NewFileStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if _, err := fs.CleanOrphanTempFiles(ctx, 0); err != nil {
+						t.Errorf("CleanOrphanTempFiles(0): %v", err)
+						return
+					}
+				}
+			}
+		}()
+
+		var writers sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			g := g
+			writers.Add(1)
+			go func() {
+				defer writers.Done()
+				for i := 0; i < 25; i++ {
+					key := fmt.Sprintf("wal/g%d-%03d.wal", g, i)
+					val := bytes.Repeat([]byte{byte(g + i)}, 256)
+					if err := fs.Put(ctx, key, val); err != nil {
+						t.Errorf("Put(%q) raced with orphan cleanup: %v", key, err)
+						return
+					}
+					got, err := fs.Get(ctx, key)
+					if err != nil || !bytes.Equal(got, val) {
+						t.Errorf("Get(%q) mismatch after Put: err=%v", key, err)
+						return
+					}
+				}
+			}()
+		}
+		writers.Wait()
+		close(stop)
+		wg.Wait()
 	})
 }
 

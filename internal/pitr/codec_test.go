@@ -401,6 +401,128 @@ func TestSegmentCodecCorruptionAndValidation(t *testing.T) {
 	}
 }
 
+func TestSegmentDecoderDecodeStreamChainingAndValidation(t *testing.T) {
+	dec := NewSegmentDecoder()
+	enc := NewSegmentEncoder()
+
+	for _, comp := range []CompressionKind{CompressionNone, CompressionLZ4} {
+		var (
+			streamBuf bytes.Buffer
+			prevSHA   [32]byte
+			want      []WALRecord
+		)
+		for segID := uint64(1); segID <= 3; segID++ {
+			enc.Reset(segID, prevSHA, comp)
+			for j := uint64(0); j < 2; j++ {
+				lsn := (segID-1)*2 + j + 1
+				rec := WALRecord{
+					LSN:               lsn,
+					TimestampUnixNano: int64(lsn) * 1000,
+					Kind:              RecordPut,
+					Key:               []byte(fmt.Sprintf("k-%d", lsn)),
+					Value:             bytes.Repeat([]byte(fmt.Sprintf("val-%d-", lsn)), 16),
+				}
+				if err := enc.AppendRecord(rec); err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, rec)
+			}
+			raw, sum, err := enc.Finalize()
+			if err != nil {
+				t.Fatal(err)
+			}
+			streamBuf.Write(raw)
+			prevSHA = sum
+		}
+
+		var got []WALRecord
+		hdrs, finalSum, err := dec.DecodeStream(bytes.NewReader(streamBuf.Bytes()), func(rec WALRecord) error {
+			got = append(got, WALRecord{
+				LSN:               rec.LSN,
+				TimestampUnixNano: rec.TimestampUnixNano,
+				Kind:              rec.Kind,
+				Key:               append([]byte(nil), rec.Key...),
+				Value:             append([]byte(nil), rec.Value...),
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("DecodeStream(comp=%d): %v", comp, err)
+		}
+		if len(hdrs) != 3 || finalSum != prevSHA || len(got) != len(want) {
+			t.Fatalf("DecodeStream(comp=%d): hdrs=%d recs=%d sumMatch=%v", comp, len(hdrs), len(got), finalSum == prevSHA)
+		}
+		for i := range want {
+			if got[i].LSN != want[i].LSN || !bytes.Equal(got[i].Key, want[i].Key) || !bytes.Equal(got[i].Value, want[i].Value) {
+				t.Fatalf("record %d mismatch", i)
+			}
+		}
+
+		// Trailing garbage byte after a valid stream must fail closed.
+		withGarbage := append(append([]byte(nil), streamBuf.Bytes()...), 0xFF)
+		if _, _, err := dec.DecodeStream(bytes.NewReader(withGarbage), nil); !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("trailing garbage err = %v, want ErrCorrupted", err)
+		}
+		// Truncated payload must fail closed.
+		truncated := streamBuf.Bytes()[:streamBuf.Len()-5]
+		if _, _, err := dec.DecodeStream(bytes.NewReader(truncated), nil); !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("truncated stream err = %v, want ErrCorrupted", err)
+		}
+	}
+
+	// Empty stream must fail closed.
+	if _, _, err := dec.DecodeStream(bytes.NewReader(nil), nil); !errors.Is(err, ErrCorrupted) {
+		t.Fatalf("empty stream err = %v, want ErrCorrupted", err)
+	}
+
+	// Broken PrevSegmentSHA256 chain across segments must return ErrChainBroken.
+	enc.Reset(1, [32]byte{}, CompressionNone)
+	_ = enc.AppendRecord(WALRecord{LSN: 1, TimestampUnixNano: 10, Kind: RecordPut, Key: []byte("a"), Value: []byte("1")})
+	seg1, sum1, err := enc.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg1Copy := append([]byte(nil), seg1...)
+
+	var wrongPrev [32]byte
+	wrongPrev[0] = 0xAA
+	enc.Reset(2, wrongPrev, CompressionNone)
+	_ = enc.AppendRecord(WALRecord{LSN: 2, TimestampUnixNano: 20, Kind: RecordPut, Key: []byte("b"), Value: []byte("2")})
+	seg2Broken, _, err := enc.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokenStream := append(append([]byte(nil), seg1Copy...), seg2Broken...)
+	if _, _, err := dec.DecodeStream(bytes.NewReader(brokenStream), nil); !errors.Is(err, ErrChainBroken) {
+		t.Fatalf("broken chain err = %v, want ErrChainBroken", err)
+	}
+
+	// LSN gap across segments must return ErrLSNGap.
+	enc.Reset(2, sum1, CompressionNone)
+	_ = enc.AppendRecord(WALRecord{LSN: 5, TimestampUnixNano: 50, Kind: RecordPut, Key: []byte("c"), Value: []byte("5")})
+	seg2Gap, _, err := enc.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gapStream := append(append([]byte(nil), seg1Copy...), seg2Gap...)
+	if _, _, err := dec.DecodeStream(bytes.NewReader(gapStream), nil); !errors.Is(err, ErrLSNGap) {
+		t.Fatalf("LSN gap across stream err = %v, want ErrLSNGap", err)
+	}
+
+	// Exceeding MaxDecompressedSize in a stream segment must fail closed.
+	enc.Reset(1, [32]byte{}, CompressionLZ4)
+	_ = enc.AppendRecord(WALRecord{LSN: 1, TimestampUnixNano: 10, Kind: RecordPut, Key: []byte("big"), Value: bytes.Repeat([]byte("Z"), 4096)})
+	bigSeg, _, err := enc.Finalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallDec := NewSegmentDecoder()
+	smallDec.MaxDecompressedSize = 512
+	if _, _, err := smallDec.DecodeStream(bytes.NewReader(bigSeg), nil); !errors.Is(err, ErrCorrupted) {
+		t.Fatalf("oversized stream segment err = %v, want ErrCorrupted", err)
+	}
+}
+
 func FuzzPITRSegmentCodec(f *testing.F) {
 	enc := NewSegmentEncoder()
 	for _, comp := range []CompressionKind{CompressionNone, CompressionLZ4} {

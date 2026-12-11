@@ -157,6 +157,16 @@ func ReplayArchive(
 	opts ReplayOptions,
 	sink RestoreSink,
 ) (ReplayResult, error) {
+	return replayArchive(ctx, store, opts, sink, false)
+}
+
+func replayArchive(
+	ctx context.Context,
+	store ObjectStore,
+	opts ReplayOptions,
+	sink RestoreSink,
+	singlePass bool,
+) (ReplayResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ReplayResult{}, err
 	}
@@ -423,12 +433,35 @@ func ReplayArchive(
 			lastPlannedIndex = index
 			segEntryCount++
 			segMaxLSN = rec.LSN
+			if singlePass {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				entry := ArchivedEntry{
+					Group:             group,
+					Index:             index,
+					LSN:               rec.LSN,
+					TimestampUnixNano: rec.TimestampUnixNano,
+					Data:              rec.Value,
+				}
+				if applyErr := sink.ApplyArchivedEntry(ctx, entry); applyErr != nil {
+					return fmt.Errorf("pitr: replay group %q index %d (lsn %d): %w",
+						entry.Group, entry.Index, entry.LSN, applyErr)
+				}
+				if res.FirstIndex == 0 {
+					res.FirstIndex = entry.Index
+				}
+				res.FinalIndex = entry.Index
+				res.FinalLSN = entry.LSN
+				res.FinalTimestampUnixNano = entry.TimestampUnixNano
+				res.AppliedCount++
+			}
 			return nil
 		})
 		if err != nil {
 			return ReplayResult{}, err
 		}
-		if segEntryCount > 0 {
+		if !singlePass && segEntryCount > 0 {
 			validatedSegments = append(validatedSegments, validatedSegment{
 				key:        obj.Key,
 				sha256:     sum,
@@ -465,6 +498,9 @@ func ReplayArchive(
 	if opts.UntilTimeUnixNano > 0 && plannedCount == 0 && selected == nil {
 		return ReplayResult{}, fmt.Errorf("%w: no archived entries at or before %s for group %q",
 			ErrTargetOutOfRange, formatRecoveryTime(opts.UntilTimeUnixNano), selectedGroup)
+	}
+	if singlePass {
+		return res, nil
 	}
 
 	// Pass 2: stream records directly from each validated segment into sink
@@ -565,6 +601,11 @@ type RestoreOptions struct {
 	Machine *replicatedstate.Machine
 	// Term optionally overrides the Raft term passed to MachineRestoreSink.
 	Term uint64
+	// MaxOutputSegmentBytes optionally overrides the uncompressed byte threshold
+	// at which replayed.vpit flushes a new chained VPIT segment. Zero defaults to
+	// DefaultOutputSegmentBytes (32 MiB). Values exceeding DefaultMaxDecompressedSize
+	// are rejected fail-closed with ErrInvalidTarget.
+	MaxOutputSegmentBytes int
 }
 
 // RestoreManifest is written atomically as restore_manifest.vibejson into
@@ -583,6 +624,7 @@ type RestoreManifest struct {
 	RestoredKeys           uint64 `json:"restored_keys"`
 	StoppedBeforeGap       bool   `json:"stopped_before_gap,omitempty"`
 	ReplayedSHA256         string `json:"replayed_sha256,omitempty"`
+	ReplayedSegments       int    `json:"replayed_segments,omitempty"`
 	RestoredAtUnixNano     int64  `json:"restored_at_unix_nano"`
 }
 
@@ -596,6 +638,7 @@ type RestoreResult struct {
 	BaseDir             string       `json:"base_dir,omitempty"`
 	RestoredKeys        uint64       `json:"restored_keys"`
 	ReplayedSHA256      string       `json:"replayed_sha256,omitempty"`
+	ReplayedSegments    int          `json:"replayed_segments,omitempty"`
 }
 
 // RestoreToPointInTime validates archive continuity, filters archived entries
@@ -616,6 +659,10 @@ func RestoreToPointInTime(
 	outDir := strings.TrimSpace(opts.OutputDir)
 	if opts.Machine == nil && outDir == "" {
 		return RestoreResult{}, fmt.Errorf("%w: specify either Machine or OutputDir", ErrInvalidTarget)
+	}
+	if opts.MaxOutputSegmentBytes > DefaultMaxDecompressedSize {
+		return RestoreResult{}, fmt.Errorf("%w: max output segment size %d exceeds decoder limit %d",
+			ErrInvalidTarget, opts.MaxOutputSegmentBytes, DefaultMaxDecompressedSize)
 	}
 
 	// Direct machine-only replay.
@@ -694,8 +741,12 @@ func RestoreToPointInTime(
 		_ = closeDB()
 	}()
 
-	segEnc := NewSegmentEncoder()
-	segEnc.Reset(1, [32]byte{}, DefaultCompression)
+	segWriter := newSegmentStreamWriter(filepath.Join(stageDir, "replayed.vpit"), opts.MaxOutputSegmentBytes, DefaultCompression)
+	defer func() {
+		_ = segWriter.Close()
+	}()
+	batcher := newRestoreCollectionBatcher(restoredCol)
+
 	var replayedLSN uint64
 	var machineSink *MachineRestoreSink
 	if opts.Machine != nil {
@@ -709,7 +760,7 @@ func RestoreToPointInTime(
 			}
 		}
 		replayedLSN++
-		if err := segEnc.AppendRecord(WALRecord{
+		if err := segWriter.AppendRecord(WALRecord{
 			LSN:               replayedLSN,
 			TimestampUnixNano: entry.TimestampUnixNano,
 			Kind:              RecordPut,
@@ -718,19 +769,27 @@ func RestoreToPointInTime(
 		}); err != nil {
 			return err
 		}
-		return applyEntryToRestoredCollection(restoredCol, entry)
+		return batcher.ApplyEntry(entry)
 	})
 
-	replayRes, err := ReplayArchive(ctx, store, ReplayOptions{
+	// When restoring exclusively to OutputDir (no live Machine), every output
+	// artifact is isolated inside stageDir and discarded atomically on any
+	// verification, continuity, or target error. Stream in a single pass to
+	// avoid downloading every archive segment twice from remote stores like S3.
+	singlePass := opts.Machine == nil
+	replayRes, err := replayArchive(ctx, store, ReplayOptions{
 		Group:             opts.Group,
 		UntilIndex:        opts.UntilIndex,
 		UntilTimeUnixNano: opts.UntilTimeUnixNano,
 		BaseHandler:       baseHandler,
-	}, sink)
+	}, sink, singlePass)
 	if err != nil {
 		return RestoreResult{}, err
 	}
 
+	if err := batcher.Flush(); err != nil {
+		return RestoreResult{}, fmt.Errorf("pitr: flush restore batch to staged db: %w", err)
+	}
 	restoredKeys := uint64(restoredCol.Len())
 	if err := restoredCol.Flush(); err != nil {
 		return RestoreResult{}, fmt.Errorf("pitr: flush staged restore db: %w", err)
@@ -761,17 +820,19 @@ func RestoreToPointInTime(
 		return RestoreResult{}, fmt.Errorf("pitr: commit restored db: %w", err)
 	}
 
-	var replayedPath, replayedSHA string
+	var (
+		replayedPath     string
+		replayedSHA      string
+		replayedSegments int
+	)
 	if replayedLSN > 0 {
-		segBytes, segSum, encErr := segEnc.Finalize()
-		if encErr != nil {
-			return RestoreResult{}, fmt.Errorf("pitr: encode replayed segment: %w", encErr)
-		}
 		replayedPath = filepath.Join(absOut, "replayed.vpit")
-		if err := writeFileAtomic(replayedPath, segBytes); err != nil {
-			return RestoreResult{}, err
+		segs, lastSegSum, _, commitErr := segWriter.Commit(replayedPath)
+		if commitErr != nil {
+			return RestoreResult{}, fmt.Errorf("pitr: encode replayed segment: %w", commitErr)
 		}
-		replayedSHA = hex.EncodeToString(segSum[:])
+		replayedSegments = segs
+		replayedSHA = hex.EncodeToString(lastSegSum[:])
 	}
 
 	manifest := RestoreManifest{
@@ -788,6 +849,7 @@ func RestoreToPointInTime(
 		RestoredKeys:           restoredKeys,
 		StoppedBeforeGap:       replayRes.StoppedBeforeGap,
 		ReplayedSHA256:         replayedSHA,
+		ReplayedSegments:       replayedSegments,
 		RestoredAtUnixNano:     time.Now().UTC().UnixNano(),
 	}
 	manifestRaw, err := vibejson.Marshal(&manifest)
@@ -810,6 +872,7 @@ func RestoreToPointInTime(
 		BaseDir:             baseDir,
 		RestoredKeys:        restoredKeys,
 		ReplayedSHA256:      replayedSHA,
+		ReplayedSegments:    replayedSegments,
 	}, nil
 }
 
@@ -836,6 +899,199 @@ func openStagedRestoreDB(stageDBPath string) (*os.File, *durable.Collection, err
 		return nil, nil, fmt.Errorf("pitr: initialize staged restore db: %w", err)
 	}
 	return dbFile, restoredCol, nil
+}
+
+type restorePendingMutation struct {
+	keyOff   int
+	keyLen   int
+	valOff   int
+	valLen   int
+	isDelete bool
+}
+
+// restoreCollectionBatcher buffers mutations replayed into restored.vdb up to
+// MaxBatchDocuments / MaxBatchBytes before committing them in a single
+// col.Update call. Same-key mutations within a batch coalesce in exact LSN
+// order (last-write-wins, retaining explicit tombstones for keys that may
+// already exist in earlier flushed batches) so ordering semantics are identical
+// to per-entry Update commits while reducing fsync overhead by up to 1024x.
+type restoreCollectionBatcher struct {
+	col          *durable.Collection
+	maxDocs      int
+	maxBytes     int
+	maxKeyBytes  int
+	maxDocBytes  int
+	entries      []restorePendingMutation
+	posByKey     map[string]int
+	keys         []byte
+	vals         []byte
+	logicalBytes int
+	flushCount   int
+}
+
+func newRestoreCollectionBatcher(col *durable.Collection) *restoreCollectionBatcher {
+	return newRestoreCollectionBatcherWithLimits(col, col.MaxBatchDocuments(), col.MaxBatchBytes())
+}
+
+func newRestoreCollectionBatcherWithLimits(col *durable.Collection, maxDocs, maxBytes int) *restoreCollectionBatcher {
+	if maxDocs <= 0 || maxDocs > col.MaxBatchDocuments() {
+		maxDocs = col.MaxBatchDocuments()
+	}
+	if maxBytes <= 0 || maxBytes > col.MaxBatchBytes() {
+		maxBytes = col.MaxBatchBytes()
+	}
+	return &restoreCollectionBatcher{
+		col:         col,
+		maxDocs:     maxDocs,
+		maxBytes:    maxBytes,
+		maxKeyBytes: col.MaxKeyBytes(),
+		maxDocBytes: col.MaxDocumentBytes(),
+		entries:     make([]restorePendingMutation, 0, min(maxDocs, 256)),
+		posByKey:    make(map[string]int, min(maxDocs, 256)),
+	}
+}
+
+func (b *restoreCollectionBatcher) add(key, val []byte, isDelete bool) error {
+	if len(key) > b.maxKeyBytes {
+		return durable.ErrKeyTooLarge
+	}
+	if !isDelete && len(val) > b.maxDocBytes {
+		return durable.ErrDocumentTooLarge
+	}
+	newValLen := 0
+	if !isDelete {
+		newValLen = len(val)
+	}
+
+	if at, exists := b.posByKey[string(key)]; exists {
+		oldValLen := b.entries[at].valLen
+		newLogical := b.logicalBytes - oldValLen + newValLen
+		newArena := len(b.keys) + len(b.vals) + newValLen
+		if (newLogical > b.maxBytes || newArena > b.maxBytes) && len(b.entries) > 0 {
+			if err := b.Flush(); err != nil {
+				return err
+			}
+		} else {
+			if isDelete {
+				b.entries[at].valOff = 0
+				b.entries[at].valLen = 0
+				b.entries[at].isDelete = true
+			} else {
+				valOff := len(b.vals)
+				b.vals = append(b.vals, val...)
+				b.entries[at].valOff = valOff
+				b.entries[at].valLen = len(val)
+				b.entries[at].isDelete = false
+			}
+			b.logicalBytes = newLogical
+			return nil
+		}
+	}
+
+	addBytes := len(key) + newValLen
+	newArena := len(b.keys) + len(b.vals) + addBytes
+	if len(b.entries) > 0 && (len(b.entries) >= b.maxDocs || b.logicalBytes+addBytes > b.maxBytes || newArena > b.maxBytes) {
+		if err := b.Flush(); err != nil {
+			return err
+		}
+	}
+
+	keyOff := len(b.keys)
+	b.keys = append(b.keys, key...)
+	var valOff int
+	if !isDelete {
+		valOff = len(b.vals)
+		b.vals = append(b.vals, val...)
+	}
+	b.entries = append(b.entries, restorePendingMutation{
+		keyOff:   keyOff,
+		keyLen:   len(key),
+		valOff:   valOff,
+		valLen:   newValLen,
+		isDelete: isDelete,
+	})
+	b.posByKey[string(key)] = len(b.entries) - 1
+	b.logicalBytes += addBytes
+	return nil
+}
+
+func (b *restoreCollectionBatcher) ApplyEntry(entry ArchivedEntry) error {
+	if len(entry.Data) == 0 {
+		return nil
+	}
+	payload := entry.Data
+	cmd, err := replication.OpenCommand(payload)
+	if err != nil {
+		if _, stripped, splitErr := raftmodel.SplitEntryData(entry.Data); splitErr == nil {
+			if strippedCmd, openErr := replication.OpenCommand(stripped); openErr == nil {
+				payload = stripped
+				cmd = strippedCmd
+				err = nil
+			}
+		}
+	}
+	if err == nil && cmd.Kind() == replication.CommandMutationBatch {
+		if cmd.MutationCount() == 0 {
+			return nil
+		}
+		relBatches := cmd.RelationBatches()
+		for relBatches.Next() {
+			muts := relBatches.Batch().Mutations()
+			for muts.Next() {
+				m := muts.Mutation()
+				switch m.Kind {
+				case replication.MutationPut,
+					replication.MutationPutIfAbsent,
+					replication.MutationPutAbsent,
+					replication.MutationPutPresent,
+					replication.MutationPutAbsentOrEqual,
+					replication.MutationPutDigestEqual:
+					if err := b.add(m.Key, m.Value, false); err != nil {
+						return err
+					}
+				case replication.MutationDelete,
+					replication.MutationDeleteDigestEqual:
+					if err := b.add(m.Key, nil, true); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	// Non-mutation Raft command (or opaque archived command): preserve raw bytes under its entry key.
+	return b.add(EntryKey(entry.Group, entry.Index), payload, false)
+}
+
+func (b *restoreCollectionBatcher) Flush() error {
+	if len(b.entries) == 0 {
+		return nil
+	}
+	if err := b.col.Update(func(batch *durable.WriteBatch) error {
+		for _, e := range b.entries {
+			k := b.keys[e.keyOff : e.keyOff+e.keyLen]
+			if e.isDelete {
+				if err := batch.Delete(k); err != nil {
+					return err
+				}
+				continue
+			}
+			v := b.vals[e.valOff : e.valOff+e.valLen]
+			if err := batch.Put(k, v); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	b.entries = b.entries[:0]
+	b.keys = b.keys[:0]
+	b.vals = b.vals[:0]
+	clear(b.posByKey)
+	b.logicalBytes = 0
+	b.flushCount++
+	return nil
 }
 
 func applyEntryToRestoredCollection(col *durable.Collection, entry ArchivedEntry) error {

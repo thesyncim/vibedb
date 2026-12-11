@@ -650,10 +650,15 @@ func (r *Replayer) Recover(
 
 // PruneResult reports objects removed by PruneBefore.
 type PruneResult struct {
-	DeletedBackups  int
-	DeletedBlobs    int
-	DeletedSegments int
-	RetainedBackups int
+	DeletedBackups   int
+	DeletedBlobs     int
+	DeletedSegments  int
+	RetainedBackups  int
+	DeletedTempFiles int
+}
+
+type orphanTempCleaner interface {
+	CleanOrphanTempFiles(ctx context.Context, minAge time.Duration) (int, error)
 }
 
 // Pruner reclaims obsolete backups, unreferenced blobs, and obsolete WAL segments.
@@ -685,7 +690,15 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 		return PruneResult{}, err
 	}
 	if len(manifests) == 0 {
-		return PruneResult{}, nil
+		var res PruneResult
+		if cleaner, ok := store.(orphanTempCleaner); ok {
+			cleaned, cleanErr := cleaner.CleanOrphanTempFiles(ctx, DefaultFileOrphanTempMaxAge)
+			if cleanErr != nil {
+				return res, cleanErr
+			}
+			res.DeletedTempFiles = cleaned
+		}
+		return res, nil
 	}
 
 	// Find the latest backup with BaseLSN <= cutoffLSN (anchor needed to recover to cutoffLSN).
@@ -788,6 +801,14 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 			}
 			res.DeletedSegments++
 		}
+	}
+
+	if cleaner, ok := store.(orphanTempCleaner); ok {
+		cleaned, cleanErr := cleaner.CleanOrphanTempFiles(ctx, DefaultFileOrphanTempMaxAge)
+		if cleanErr != nil {
+			return res, cleanErr
+		}
+		res.DeletedTempFiles = cleaned
 	}
 
 	return res, nil

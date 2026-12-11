@@ -9,14 +9,33 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
-const fileStoreTempPrefix = ".pitr-tmp-"
+const (
+	fileStoreTempPrefix = ".pitr-tmp-"
+
+	// DefaultFileMaxGetBytes caps FileStore.Get reads to match S3Store's
+	// DefaultS3MaxGetBytes safety margin (DefaultMaxDecompressedSize + 1 MiB).
+	DefaultFileMaxGetBytes int64 = DefaultS3MaxGetBytes
+
+	// DefaultFileOrphanTempMaxAge is the minimum age an orphaned .pitr-tmp-*
+	// file must reach before automatic cleanup removes it, preventing races
+	// with concurrent writers in other processes.
+	DefaultFileOrphanTempMaxAge = 1 * time.Hour
+)
 
 // FileStore is a crash-safe local filesystem ObjectStore using atomic
 // temp-file write + fsync + rename + parent directory fsync.
 type FileStore struct {
 	root string
+	// MaxGetBytes caps the maximum object size FileStore.Get will read into
+	// memory. Zero defaults to DefaultFileMaxGetBytes.
+	MaxGetBytes int64
+
+	activeMu    sync.Mutex
+	activeTemps map[string]struct{}
 }
 
 // NewFileStore creates a FileStore rooted at rootDir, creating the directory if needed.
@@ -31,7 +50,61 @@ func NewFileStore(rootDir string) (*FileStore, error) {
 	if err := os.MkdirAll(absRoot, 0o750); err != nil {
 		return nil, fmt.Errorf("pitr: create file store root: %w", err)
 	}
-	return &FileStore{root: absRoot}, nil
+	return &FileStore{
+		root:        absRoot,
+		MaxGetBytes: DefaultFileMaxGetBytes,
+		activeTemps: make(map[string]struct{}),
+	}, nil
+}
+
+func (f *FileStore) maxGetBytes() int64 {
+	if f.MaxGetBytes > 0 {
+		return f.MaxGetBytes
+	}
+	return DefaultFileMaxGetBytes
+}
+
+func (f *FileStore) createActiveTemp(parent string) (*os.File, string, error) {
+	f.activeMu.Lock()
+	defer f.activeMu.Unlock()
+	tmp, err := os.CreateTemp(parent, fileStoreTempPrefix)
+	if err != nil {
+		return nil, "", err
+	}
+	tmpPath := tmp.Name()
+	if f.activeTemps == nil {
+		f.activeTemps = make(map[string]struct{})
+	}
+	f.activeTemps[tmpPath] = struct{}{}
+	return tmp, tmpPath, nil
+}
+
+func (f *FileStore) unregisterActiveTemp(path string) {
+	f.activeMu.Lock()
+	delete(f.activeTemps, path)
+	f.activeMu.Unlock()
+}
+
+func (f *FileStore) isActiveTemp(path string) bool {
+	f.activeMu.Lock()
+	_, ok := f.activeTemps[path]
+	f.activeMu.Unlock()
+	return ok
+}
+
+func (f *FileStore) removeIfNotActive(path string) (bool, error) {
+	f.activeMu.Lock()
+	defer f.activeMu.Unlock()
+	if _, active := f.activeTemps[path]; active {
+		return false, nil
+	}
+	if err := os.Remove(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func (f *FileStore) resolveKey(key string) (string, error) {
@@ -59,16 +132,16 @@ func (f *FileStore) Put(ctx context.Context, key string, data []byte) error {
 		return fmt.Errorf("pitr: create parent directory: %w", err)
 	}
 
-	tmp, err := os.CreateTemp(parent, fileStoreTempPrefix)
+	tmp, tmpPath, err := f.createActiveTemp(parent)
 	if err != nil {
 		return fmt.Errorf("pitr: create temp file: %w", err)
 	}
-	tmpPath := tmp.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
 			_ = os.Remove(tmpPath)
 		}
+		f.unregisterActiveTemp(tmpPath)
 	}()
 
 	if len(data) > 0 {
@@ -108,21 +181,29 @@ func (f *FileStore) Get(ctx context.Context, key string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(target)
+	file, err := os.Open(target)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, ErrNotFound
 		}
+		return nil, fmt.Errorf("pitr: open object %q: %w", key, err)
+	}
+	defer func() {
+		_ = file.Close()
+	}()
+	info, err := file.Stat()
+	if err != nil {
 		return nil, fmt.Errorf("pitr: stat object %q: %w", key, err)
 	}
 	if info.IsDir() {
 		return nil, ErrNotFound
 	}
-	data, err := os.ReadFile(target)
+	limit := f.maxGetBytes()
+	if info.Size() > limit {
+		return nil, fmt.Errorf("%w: file object %q size %d exceeds limit %d bytes", ErrCorrupted, key, info.Size(), limit)
+	}
+	data, err := readBoundedBody(file, info.Size(), limit)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, ErrNotFound
-		}
 		return nil, fmt.Errorf("pitr: read object %q: %w", key, err)
 	}
 	return data, nil
@@ -238,6 +319,76 @@ func (f *FileStore) List(ctx context.Context, prefix string) ([]ObjectInfo, erro
 		return results[i].Key < results[j].Key
 	})
 	return results, nil
+}
+
+// CleanOrphanTempFiles removes stale .pitr-tmp-* files left behind by crashed
+// writers under the store root. Files actively written by this FileStore are
+// always skipped; when minAge > 0, only temp files whose modification time is
+// strictly older than time.Now().Add(-minAge) are removed so concurrent writers
+// in other processes are never raced. A negative minAge defaults to
+// DefaultFileOrphanTempMaxAge.
+func (f *FileStore) CleanOrphanTempFiles(ctx context.Context, minAge time.Duration) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if minAge < 0 {
+		minAge = DefaultFileOrphanTempMaxAge
+	}
+	var cutoff time.Time
+	if minAge > 0 {
+		cutoff = time.Now().Add(-minAge)
+	}
+
+	removed := 0
+	touchedDirs := make(map[string]struct{})
+	err := filepath.WalkDir(f.root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, fs.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasPrefix(d.Name(), fileStoreTempPrefix) {
+			return nil
+		}
+		if f.isActiveTemp(path) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		if minAge > 0 && !info.ModTime().Before(cutoff) {
+			return nil
+		}
+		// Atomically check activeTemps and unlink under activeMu so a concurrent
+		// Put creating a new temp file can never be raced.
+		deleted, err := f.removeIfNotActive(path)
+		if err != nil {
+			return fmt.Errorf("pitr: remove orphan temp file %q: %w", path, err)
+		}
+		if deleted {
+			removed++
+			touchedDirs[filepath.Dir(path)] = struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		return removed, fmt.Errorf("pitr: clean orphan temp files: %w", err)
+	}
+	for dir := range touchedDirs {
+		_ = syncDir(dir)
+	}
+	return removed, nil
 }
 
 func syncDir(dirPath string) error {
