@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"strings"
 	"unsafe"
 )
@@ -375,7 +374,10 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties, up
 			if err := o.reserveSearchPayload(childWorkspace); err != nil {
 				return nil, err
 			}
-			children := make([]*Plan, len(record.expr.Children))
+			var children []*Plan
+			if len(record.expr.Children) > 0 {
+				children = make([]*Plan, len(record.expr.Children))
+			}
 			eligible := true
 			accumCost := Cost{}
 			for i, childGroup := range record.expr.Children {
@@ -420,16 +422,15 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties, up
 			if !eligible {
 				continue
 			}
-			candidate, err := o.buildCandidate(group, id, record.expr, children, required)
+			candidate, pruned, err := o.buildCandidate(group, id, record.expr, children, required, best, localBound, canPrune)
 			if err != nil {
 				return nil, err
 			}
-			if candidate != nil && canPrune && !math.IsInf(localBound, 1) {
-				if o.Objective.Score(candidate.Cost) > localBound+math.Max(1e-9, math.Abs(localBound)*1e-12) {
-					anyPruned = true
-					o.stats.PrunedBranches++
-					continue
-				}
+			if pruned {
+				anyPruned = true
+			}
+			if candidate == nil {
+				continue
 			}
 			if betterPlan(candidate, best, o.Objective) {
 				best = candidate
@@ -500,26 +501,29 @@ func (o *Optimizer) buildCandidate(
 	expr Expression,
 	children []*Plan,
 	required PhysicalProperties,
-) (*Plan, error) {
+	best *Plan,
+	localBound float64,
+	canPrune bool,
+) (*Plan, bool, error) {
 	provided, err := o.Model.Provided(o.Memo, group, id, expr, children)
 	if err != nil {
-		return nil, fmt.Errorf("planner: properties for %s: %w", expr.Op, err)
+		return nil, false, fmt.Errorf("planner: properties for %s: %w", expr.Op, err)
 	}
 	if err := provided.validateProvided(); err != nil {
-		return nil, fmt.Errorf("planner: properties for %s: %w", expr.Op, err)
+		return nil, false, fmt.Errorf("planner: properties for %s: %w", expr.Op, err)
 	}
 	local, err := o.Model.LocalCost(o.Memo, group, id, expr, children)
 	if err != nil {
-		return nil, fmt.Errorf("planner: cost for %s: %w", expr.Op, err)
+		return nil, false, fmt.Errorf("planner: cost for %s: %w", expr.Op, err)
 	}
 	if !local.valid() {
-		return nil, fmt.Errorf("%w: %s returned %+v", ErrInvalidCost, expr.Op, local)
+		return nil, false, fmt.Errorf("%w: %s returned %+v", ErrInvalidCost, expr.Op, local)
 	}
 	cost := local
 	if o.composer != nil {
 		cost, err = o.composer.ComposeCost(o.Memo, group, id, expr, local, children)
 		if err != nil {
-			return nil, fmt.Errorf("planner: compose cost for %s: %w", expr.Op, err)
+			return nil, false, fmt.Errorf("planner: compose cost for %s: %w", expr.Op, err)
 		}
 	} else {
 		for _, child := range children {
@@ -527,81 +531,176 @@ func (o *Optimizer) buildCandidate(
 		}
 	}
 	if !cost.valid() {
-		return nil, fmt.Errorf("%w: composed %s returned %+v", ErrInvalidCost, expr.Op, cost)
+		return nil, false, fmt.Errorf("%w: composed %s returned %+v", ErrInvalidCost, expr.Op, cost)
 	}
-	if err := o.reservePlanNode(planPayloadBytes(len(expr.Children), len(children), provided)); err != nil {
-		return nil, err
+
+	boundLimit := math.Inf(1)
+	if canPrune && !math.IsInf(localBound, 1) {
+		boundLimit = localBound + math.Max(1e-9, math.Abs(localBound)*1e-12)
 	}
-	base := &Plan{
-		Group: group, Expr: id, Expression: cloneExpression(expr),
-		Children: slices.Clone(children), Provided: clonePhysicalProperties(provided), Cost: cost,
-	}
-	base.fingerprint = planFingerprint(base)
+
+	// Check feasibility, branch-and-bound pruning, and dominance BEFORE
+	// allocating &Plan{}, cloning Expression/Children/Provided, or computing
+	// planFingerprint.
 	if o.satisfiesProperties(group, provided, required) {
 		if !o.Objective.feasible(cost) {
 			o.stats.MemoryRejected++
-			return nil, nil
+			return nil, false, nil
 		}
-		return base, nil
+		if canPrune && !math.IsInf(localBound, 1) && o.Objective.Score(cost) > boundLimit {
+			o.stats.PrunedBranches++
+			return nil, true, nil
+		}
+		if best != nil && costStrictlyWorse(cost, best.Cost, o.Objective) {
+			return nil, false, nil
+		}
+		if err := o.reservePlanNode(planPayloadBytes(len(expr.Children), len(children), provided)); err != nil {
+			return nil, false, err
+		}
+		base := &Plan{
+			Group: group, Expr: id, Expression: cloneExpression(expr),
+			Children: children, Provided: clonePhysicalProperties(provided), Cost: cost,
+		}
+		base.fingerprint = planFingerprint(base)
+		return base, false, nil
 	}
+
+	// Enforcers compose monotonically via Cost.Plus; if base already exceeds
+	// MaxMemory, localBound, or best, no enforcer chain can win.
+	if !o.Objective.feasible(cost) {
+		o.stats.MemoryRejected++
+		return nil, false, nil
+	}
+	if canPrune && !math.IsInf(localBound, 1) && o.Objective.Score(cost) > boundLimit {
+		o.stats.PrunedBranches++
+		return nil, true, nil
+	}
+	if best != nil && costStrictlyWorse(cost, best.Cost, o.Objective) {
+		return nil, false, nil
+	}
+
 	chains, err := o.Model.Enforcers(o.Memo, group, provided, required)
 	if err != nil {
-		return nil, fmt.Errorf("planner: enforcers for group %d: %w", group, err)
+		return nil, false, fmt.Errorf("planner: enforcers for group %d: %w", group, err)
 	}
-	var best *Plan
+	if len(chains) == 0 {
+		return nil, false, nil
+	}
+
+	var base *Plan
+	var chainBest *Plan
+	effectiveBest := best
+	pruned := false
 	for _, chain := range chains {
 		if o.stats.EnforcerPlans >= o.Memo.limits.MaxPlans {
-			return nil, fmt.Errorf("%w: enforcer alternatives reached %d", ErrSearchBudget, o.Memo.limits.MaxPlans)
+			return nil, false, fmt.Errorf("%w: enforcer alternatives reached %d", ErrSearchBudget, o.Memo.limits.MaxPlans)
 		}
 		o.stats.EnforcerPlans++
 		if o.stats.EnforcerPlans&63 == 0 {
 			if err := o.ctx.Err(); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 		}
-		candidate := base
+		composedCost := cost
+		finalProvided := provided
 		for _, step := range chain {
 			if o.stats.EnforcerSteps >= o.Memo.limits.MaxEnforcerSteps {
-				return nil, fmt.Errorf("%w: enforcer steps reached %d", ErrSearchBudget, o.Memo.limits.MaxEnforcerSteps)
+				return nil, false, fmt.Errorf("%w: enforcer steps reached %d", ErrSearchBudget, o.Memo.limits.MaxEnforcerSteps)
 			}
 			o.stats.EnforcerSteps++
 			if o.stats.EnforcerSteps&63 == 0 {
 				if err := o.ctx.Err(); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 			}
 			if step.Op == OpInvalid || !step.Cost.valid() {
-				return nil, fmt.Errorf("%w: invalid enforcer for group %d", ErrInvalidCost, group)
+				return nil, false, fmt.Errorf("%w: invalid enforcer for group %d", ErrInvalidCost, group)
 			}
 			if err := step.Provided.validateProvided(); err != nil {
-				return nil, fmt.Errorf("planner: enforcer properties for group %d: %w", group, err)
+				return nil, false, fmt.Errorf("planner: enforcer properties for group %d: %w", group, err)
 			}
-			if err := o.reservePlanNode(planPayloadBytes(1, 1, step.Provided)); err != nil {
-				return nil, err
-			}
-			enforcerExpr := Expression{Op: step.Op, Private: step.Private, Children: []GroupID{group}}
-			composedCost := candidate.Cost.Plus(step.Cost)
+			composedCost = composedCost.Plus(step.Cost)
 			if !composedCost.valid() {
-				return nil, fmt.Errorf("%w: enforcer %s produced %+v", ErrInvalidCost, step.Op, composedCost)
+				return nil, false, fmt.Errorf("%w: enforcer %s produced %+v", ErrInvalidCost, step.Op, composedCost)
 			}
+			finalProvided = step.Provided
+		}
+		if !o.Objective.feasible(composedCost) {
+			o.stats.MemoryRejected++
+			continue
+		}
+		if !o.satisfiesProperties(group, finalProvided, required) {
+			continue
+		}
+		if canPrune && !math.IsInf(localBound, 1) && o.Objective.Score(composedCost) > boundLimit {
+			pruned = true
+			o.stats.PrunedBranches++
+			continue
+		}
+		if effectiveBest != nil && costStrictlyWorse(composedCost, effectiveBest.Cost, o.Objective) {
+			continue
+		}
+		if base == nil {
+			if err := o.reservePlanNode(planPayloadBytes(len(expr.Children), len(children), provided)); err != nil {
+				return nil, false, err
+			}
+			base = &Plan{
+				Group: group, Expr: id, Expression: cloneExpression(expr),
+				Children: children, Provided: clonePhysicalProperties(provided), Cost: cost,
+			}
+			base.fingerprint = planFingerprint(base)
+		}
+		candidate := base
+		stepCost := cost
+		for _, step := range chain {
+			if err := o.reservePlanNode(planPayloadBytes(1, 1, step.Provided)); err != nil {
+				return nil, false, err
+			}
+			stepCost = stepCost.Plus(step.Cost)
+			enforcerExpr := Expression{Op: step.Op, Private: step.Private, Children: []GroupID{group}}
 			candidate = &Plan{
 				Group: group, Expr: NoExpr,
 				Expression: enforcerExpr,
 				Children:   []*Plan{candidate}, Provided: clonePhysicalProperties(step.Provided),
-				Cost: composedCost,
+				Cost: stepCost,
 			}
 			candidate.fingerprint = planFingerprint(candidate)
 		}
-		if !o.Objective.feasible(candidate.Cost) {
-			o.stats.MemoryRejected++
-			continue
-		}
-		if o.satisfiesProperties(group, candidate.Provided, required) &&
-			betterPlan(candidate, best, o.Objective) {
-			best = candidate
+		if betterPlan(candidate, chainBest, o.Objective) {
+			chainBest = candidate
+			if betterPlan(chainBest, effectiveBest, o.Objective) {
+				effectiveBest = chainBest
+				if canPrune {
+					score := o.Objective.Score(effectiveBest.Cost)
+					if score < localBound {
+						localBound = score
+						boundLimit = localBound + math.Max(1e-9, math.Abs(localBound)*1e-12)
+					}
+				}
+			}
 		}
 	}
-	return best, nil
+	return chainBest, pruned, nil
+}
+
+func costStrictlyWorse(candidate, current Cost, objective Objective) bool {
+	a, b := objective.Score(candidate), objective.Score(current)
+	if a != b {
+		return a > b
+	}
+	if candidate.Network != current.Network {
+		return candidate.Network > current.Network
+	}
+	if candidate.IO != current.IO {
+		return candidate.IO > current.IO
+	}
+	if candidate.CPU != current.CPU {
+		return candidate.CPU > current.CPU
+	}
+	if candidate.Startup != current.Startup {
+		return candidate.Startup > current.Startup
+	}
+	return candidate.Memory > current.Memory
 }
 
 func betterPlan(candidate, current *Plan, objective Objective) bool {

@@ -463,6 +463,13 @@ func (m *Memo) Logical(group GroupID) (LogicalProperties, bool) {
 
 func (m *Memo) logical(group GroupID) LogicalProperties { return m.groups[group].logical }
 
+func (m *Memo) logicalOK(group GroupID) (LogicalProperties, bool) {
+	if m == nil || int(group) >= len(m.groups) {
+		return LogicalProperties{}, false
+	}
+	return m.groups[group].logical, true
+}
+
 // Expression returns an expression and its owning equivalence group. The
 // returned expression owns its Children slice.
 func (m *Memo) Expression(id ExprID) (GroupID, Expression, bool) {
