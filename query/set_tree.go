@@ -742,12 +742,12 @@ func (e *SetTreeExecutor) executeFrameLeaf(
 	}
 	wantCharge := relationSpoolRetainedBytes(
 		rows, len(e.slots[slot].leaf.columns),
-		int64(len(e.slots[slot].leaf.data)),
+		int64(e.slots[slot].leaf.dataBytes()),
 	)
 	consistent := false
 	if rows >= 0 && e.slots[slot].leaf.rows == rows &&
 		len(e.slots[slot].leaf.columns) == node.Columns &&
-		len(e.slots[slot].leaf.data) == e.slots[slot].leaf.plannedData {
+		e.slots[slot].leaf.dataBytes() == e.slots[slot].leaf.plannedData {
 		consistent = true
 		for column := range e.slots[slot].leaf.columns {
 			if len(e.slots[slot].leaf.columns[column]) != rows {
@@ -899,7 +899,7 @@ func materializeSetTreeLeaf(
 			dst.columns[column][row] = owned
 		}
 	}
-	if len(dst.data) != dst.plannedData {
+	if dst.dataBytes() != dst.plannedData {
 		return 0, fmt.Errorf(
 			"query: set-expression leaf changed during materialization: %w",
 			ErrSetTreeSource,

@@ -366,7 +366,7 @@ func materializeRecursiveDefinitionResult(
 			}
 		}
 	}
-	if len(destination.data) != destination.plannedData {
+	if destination.dataBytes() != destination.plannedData {
 		return 0, destination.sizingError(0)
 	}
 	return charge, cancellationError(cancel)

@@ -2,10 +2,14 @@ package exchange
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
+
+	"github.com/pierrec/lz4/v4"
 )
 
 func TestBlockRoundTripBorrowedDecodeAndReuse(t *testing.T) {
@@ -1112,5 +1116,497 @@ func BenchmarkExchangeBlockCodec(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// referenceEncodeVBXB implements the canonical VBXB v1 wire format directly as
+// an independent oracle to verify byte-for-byte wire compatibility across all
+// BlockBuilder paths.
+func referenceEncodeVBXB(cols uint32, rows [][]Cell) []byte {
+	var payload []byte
+	for c := range cols {
+		bitset := make([]byte, (len(rows)+7)>>3)
+		var lengths []byte
+		var data []byte
+		for r := range rows {
+			cell := rows[r][c]
+			if cell.Null {
+				continue
+			}
+			bitset[r>>3] |= 1 << (r & 7)
+			lengths = binary.AppendUvarint(lengths, uint64(len(cell.Bytes)))
+			data = append(data, cell.Bytes...)
+		}
+		payload = append(payload, bitset...)
+		payload = append(payload, lengths...)
+		payload = append(payload, data...)
+	}
+	out := make([]byte, blockHeader+len(payload))
+	binary.BigEndian.PutUint32(out[0:4], blockMagic)
+	binary.BigEndian.PutUint32(out[4:8], cols)
+	binary.BigEndian.PutUint32(out[8:12], uint32(len(rows)))
+	out[12] = 0
+	out[13] = blockVersion
+	if len(rows) == 0 || len(payload) == 0 {
+		return out[:blockHeader]
+	}
+	copy(out[blockHeader:], payload)
+	if len(payload) >= minLZ4CompressSize {
+		var comp lz4.Compressor
+		maxComp := len(payload) - 4
+		dst := make([]byte, maxComp)
+		n, err := comp.CompressBlock(payload, dst)
+		if err == nil && n > 0 && n < maxComp {
+			out[12] = blockFlagLZ4
+			binary.BigEndian.PutUint32(out[16:20], uint32(len(payload)))
+			copy(out[20:20+n], dst[:n])
+			out = out[:20+n]
+		}
+	}
+	return out
+}
+
+func TestBlockBuilderWireCompatibilityAcrossAllStoragePaths(t *testing.T) {
+	incompressible := make([]byte, 512)
+	rng := uint64(0x2545f4914f6cdd1d)
+	for i := range incompressible {
+		rng ^= rng >> 12
+		rng ^= rng << 25
+		rng ^= rng >> 27
+		incompressible[i] = byte((rng * 0x2545f4914f6cdd1d) >> 56)
+	}
+	compRows, _ := makeBenchmarkRows(128, 6, 4, false)
+	wideRows, _ := makeBenchmarkRows(32, 24, 3, false)
+
+	cases := []struct {
+		name string
+		cols uint32
+		rows [][]Cell
+	}{
+		{"empty_rows", 3, nil},
+		{"tiny_uncompressed", 2, [][]Cell{
+			{{Bytes: []byte(`"a"`)}, {Null: true}},
+			{{Bytes: []byte{}}, {Bytes: []byte(`42`)}},
+		}},
+		{"incompressible_large", 1, [][]Cell{{{Bytes: incompressible}}}},
+		{"compressible_realistic", 6, compRows},
+		{"compressible_wide_24cols", 24, wideRows},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := referenceEncodeVBXB(tc.cols, tc.rows)
+			maxRows := uint32(max(len(tc.rows), 1))
+
+			// Path 1: Reset(nil, ...) exact-sizing path.
+			var bNil BlockBuilder
+			if err := bNil.Reset(nil, tc.cols, maxRows, MaxBatchBytes); err != nil {
+				t.Fatal(err)
+			}
+			for r := range tc.rows {
+				if err := bNil.AppendRow(tc.rows[r]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gotNil, rowsNil := bNil.Bytes()
+			if int(rowsNil) != len(tc.rows) || !bytes.Equal(gotNil, want) {
+				t.Fatalf("nil-storage path mismatch: rows=%d len=%d want=%d", rowsNil, len(gotNil), len(want))
+			}
+
+			// Path 2: Pre-sized storage >= totalUncompressed (direct LZ4 into b.out).
+			var bBig BlockBuilder
+			bigStorage := make([]byte, 0, MaxBatchBytes)
+			if err := bBig.Reset(bigStorage, tc.cols, maxRows, MaxBatchBytes); err != nil {
+				t.Fatal(err)
+			}
+			for r := range tc.rows {
+				if err := bBig.AppendRow(tc.rows[r]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gotBig, rowsBig := bBig.Bytes()
+			if int(rowsBig) != len(tc.rows) || !bytes.Equal(gotBig, want) {
+				t.Fatalf("pre-sized direct path mismatch: rows=%d len=%d want=%d", rowsBig, len(gotBig), len(want))
+			}
+			if cap(gotBig) != cap(bigStorage) {
+				t.Fatalf("direct path did not reuse storage: cap=%d want=%d", cap(gotBig), cap(bigStorage))
+			}
+
+			// Path 3: Storage sized to len(want) (< totalUncompressed for compressed blocks)
+			// must reuse storage without reallocating.
+			var bExact BlockBuilder
+			exactStorage := make([]byte, 0, len(want))
+			if err := bExact.Reset(exactStorage, tc.cols, maxRows, MaxBatchBytes); err != nil {
+				t.Fatal(err)
+			}
+			for r := range tc.rows {
+				if err := bExact.AppendRow(tc.rows[r]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gotExact, _ := bExact.Bytes()
+			if !bytes.Equal(gotExact, want) {
+				t.Fatalf("wire-sized storage path mismatch: len=%d want=%d", len(gotExact), len(want))
+			}
+			if cap(gotExact) != cap(exactStorage) {
+				t.Fatalf("wire-sized storage was not reused: cap=%d want=%d", cap(gotExact), cap(exactStorage))
+			}
+		})
+	}
+}
+
+func TestBlockBuilderExactOutputSizingAndResetShrinking(t *testing.T) {
+	// 1. Reset(nil, ...) defers output allocation and Bytes() sizes to actual
+	// wire length instead of reserving maxBytes (4 MiB).
+	rows, _ := makeBenchmarkRows(256, 6, 4, false)
+	var b BlockBuilder
+	if err := b.Reset(nil, 6, 256, MaxBatchBytes); err != nil {
+		t.Fatal(err)
+	}
+	if cap(b.out) != 0 {
+		t.Fatalf("Reset(nil) eagerly allocated b.out cap=%d, want 0", cap(b.out))
+	}
+	for i := range rows {
+		if err := b.AppendRow(rows[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	encoded, _ := b.Bytes()
+	if cap(encoded) != len(encoded) {
+		t.Fatalf("cold Bytes() cap=%d, want exact len=%d (must not pin maxBytes=%d)",
+			cap(encoded), len(encoded), MaxBatchBytes)
+	}
+	if cap(encoded) > 8<<10 {
+		t.Fatalf("compressed block cap=%d unexpectedly large", cap(encoded))
+	}
+
+	// 2. Cross-column skew across resets must not accumulate columns*maxBytes.
+	const maxBytes = 64 << 10
+	const numCols = 8
+	var skewed BlockBuilder
+	bigCell := bytes.Repeat([]byte("S"), 48<<10)
+	for col := range numCols {
+		if err := skewed.Reset(nil, numCols, 16, maxBytes); err != nil {
+			t.Fatal(err)
+		}
+		row := make([]Cell, numCols)
+		for c := range numCols {
+			if c == col {
+				row[c] = Cell{Bytes: bigCell}
+			} else {
+				row[c] = Cell{Null: true}
+			}
+		}
+		if err := skewed.AppendRow(row); err != nil {
+			t.Fatalf("skewed col %d AppendRow: %v", col, err)
+		}
+		if _, rows := skewed.Bytes(); rows != 1 {
+			t.Fatalf("skewed col %d rows=%d", col, rows)
+		}
+		if retained := skewed.retainedBytes(); retained > maxBytes*2 {
+			t.Fatalf("skewed col %d retained=%d bytes (> 2*maxBytes=%d)", col, retained, maxBytes*2)
+		}
+	}
+
+	// 3. Shrinking maxBytes / columns releases oversized buffers.
+	if err := skewed.Reset(nil, 2, 4, 256); err != nil {
+		t.Fatal(err)
+	}
+	if retained := skewed.retainedBytes(); retained > 256 {
+		t.Fatalf("shrunk Reset retained=%d bytes, want <= 256", retained)
+	}
+}
+
+func TestPartitionedBlocksPeakMemoryComplianceAndNonAliasing(t *testing.T) {
+	const (
+		partitions = 16
+		cols       = 4
+		maxRows    = 4096
+		maxBytes   = 64 << 10
+		maxMemory  = uint64(partitions) * uint64(maxBytes) // 1 MiB
+	)
+	blocks, err := NewPartitionedBlocks(partitions, cols, maxRows, maxBytes, maxMemory)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var dec BlockDecoder
+	decoded := make([]Cell, cols)
+	row := make([]Cell, cols)
+	peakRetained := 0
+
+	// Stream rows across all 16 partitions to trigger multiple flushes per
+	// partition and verify retained capacity stays near 1x maxMemory (well
+	// below the old >2x double-retention ceiling).
+	val0 := []byte(`"partitioned-key-000001"`)
+	val1 := bytes.Repeat([]byte("a"), 96)
+	val2 := []byte(`{"tier":"hot","region":"us-east-1","ok":true}`)
+	val3 := []byte(`1234567890`)
+	row[0], row[1], row[2], row[3] = Cell{Bytes: val0}, Cell{Bytes: val1}, Cell{Bytes: val2}, Cell{Bytes: val3}
+
+	flushes := 0
+	for i := range 20000 {
+		part := uint32(i % partitions)
+		flush, err := blocks.Append(part, row)
+		if err != nil {
+			t.Fatalf("Append %d: %v", i, err)
+		}
+		if flush {
+			data, nRows, err := blocks.Block(part)
+			if err != nil || nRows == 0 {
+				t.Fatalf("Block(%d) = rows %d, err %v", part, nRows, err)
+			}
+			if r := blocks.retainedBytes(); r > peakRetained {
+				peakRetained = r
+			}
+			blk, err := dec.Open(data)
+			if err != nil || blk.Rows() != nRows {
+				t.Fatalf("Open flushed block: rows=%d err=%v", blk.Rows(), err)
+			}
+			if !blk.NextInto(decoded) || !bytes.Equal(decoded[1].Bytes, val1) {
+				t.Fatalf("flushed block decode mismatch")
+			}
+			if err := blocks.ResetPartition(part); err != nil {
+				t.Fatal(err)
+			}
+			if r := blocks.retainedBytes(); r > peakRetained {
+				peakRetained = r
+			}
+			flush2, err := blocks.Append(part, row)
+			if err != nil || flush2 {
+				t.Fatalf("retry Append after reset: flush=%v err=%v", flush2, err)
+			}
+			flushes++
+		}
+	}
+	if flushes < partitions*2 {
+		t.Fatalf("flushes = %d, want >= %d", flushes, partitions*2)
+	}
+	// Old design retained 16*maxBytes in cols + 16*maxBytes in b.out (>= 2x maxMemory).
+	// Shared freeOut keeps peak retained near 1x maxMemory (+ bounded column slack + 1 output buf).
+	maxAllowed := int(maxMemory) + int(maxMemory)/3 + int(maxBytes)
+	if peakRetained > maxAllowed {
+		t.Fatalf("PartitionedBlocks peak retained=%d bytes exceeds %d (maxMemory=%d)",
+			peakRetained, maxAllowed, maxMemory)
+	}
+
+	// Calling Block(0) and Block(1) concurrently before ResetPartition(0) must
+	// not alias or corrupt Block(0)'s returned slice.
+	b0, r0, err := blocks.Block(0)
+	if err != nil || r0 == 0 {
+		t.Fatalf("Block(0) = %d, %v", r0, err)
+	}
+	snap0 := bytes.Clone(b0)
+	b1, r1, err := blocks.Block(1)
+	if err != nil || r1 == 0 {
+		t.Fatalf("Block(1) = %d, %v", r1, err)
+	}
+	if !bytes.Equal(b0, snap0) {
+		t.Fatalf("Block(1) clobbered Block(0) bytes")
+	}
+	if _, err := OpenBlock(b0); err != nil {
+		t.Fatalf("OpenBlock(b0): %v", err)
+	}
+	if _, err := OpenBlock(b1); err != nil {
+		t.Fatalf("OpenBlock(b1): %v", err)
+	}
+}
+
+type noopPartitioner struct{ n uint32 }
+
+func (p noopPartitioner) Partition(row []Cell) (uint32, error) {
+	if len(row) == 0 || len(row[0].Bytes) == 0 {
+		return 0, nil
+	}
+	return uint32(row[0].Bytes[0]) % p.n, nil
+}
+
+type verifyingSink struct {
+	mu      sync.Mutex
+	batches int
+	rows    uint64
+}
+
+func (s *verifyingSink) Push(_ context.Context, _ uint32, batch Batch) error {
+	if batch.Rows > 0 {
+		blk, err := OpenBlock(batch.Data)
+		if err != nil {
+			return err
+		}
+		if blk.Rows() != batch.Rows {
+			return fmt.Errorf("row count mismatch %d vs %d", blk.Rows(), batch.Rows)
+		}
+	}
+	s.mu.Lock()
+	s.batches++
+	s.rows += uint64(batch.Rows)
+	s.mu.Unlock()
+	return nil
+}
+
+func TestProducerFinishRecyclesOutputBuffer(t *testing.T) {
+	const parts = 16
+	const maxBytes = 16 << 10
+	sink := &verifyingSink{}
+	prod, err := NewProducer(
+		noopPartitioner{n: parts}, parts, 2, 1024, maxBytes, uint64(parts)*maxBytes, 0, sink,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 500 {
+		row := []Cell{
+			{Bytes: []byte{byte(i % parts), 'k', 'e', 'y'}},
+			{Bytes: bytes.Repeat([]byte("payload-"), 12)},
+		}
+		if err := prod.Add(context.Background(), row); err != nil {
+			t.Fatalf("Add %d: %v", i, err)
+		}
+	}
+	if err := prod.Finish(context.Background()); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if sink.rows != 500 {
+		t.Fatalf("sink rows = %d, want 500", sink.rows)
+	}
+	for p := range parts {
+		if cap(prod.blocks.builders[p].out) != 0 {
+			t.Fatalf("partition %d retained out cap=%d after Finish", p, cap(prod.blocks.builders[p].out))
+		}
+	}
+}
+
+func TestBlockBuilderConcurrentEncodeRace(t *testing.T) {
+	compRows, _ := makeBenchmarkRows(64, 6, 3, false)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var builder BlockBuilder
+			var dec BlockDecoder
+			var storage []byte
+			if id%2 == 0 {
+				storage = make([]byte, 0, 64<<10)
+			}
+			decoded := make([]Cell, 6)
+			for iter := range 40 {
+				var st []byte
+				if storage != nil {
+					st = storage
+				}
+				if err := builder.Reset(st, 6, 64, 64<<10); err != nil {
+					t.Errorf("Reset: %v", err)
+					return
+				}
+				limit := (iter%len(compRows) + 1)
+				for r := range limit {
+					if err := builder.AppendRow(compRows[r]); err != nil {
+						t.Errorf("AppendRow: %v", err)
+						return
+					}
+				}
+				encoded, rows := builder.Bytes()
+				if int(rows) != limit {
+					t.Errorf("rows=%d want=%d", rows, limit)
+					return
+				}
+				blk, err := dec.Open(encoded)
+				if err != nil || int(blk.Rows()) != limit {
+					t.Errorf("Open: rows=%d err=%v", blk.Rows(), err)
+					return
+				}
+				for r := range limit {
+					if !blk.NextInto(decoded) {
+						t.Errorf("NextInto %d false", r)
+						return
+					}
+					for c := range decoded {
+						if decoded[c].Null != compRows[r][c].Null || !bytes.Equal(decoded[c].Bytes, compRows[r][c].Bytes) {
+							t.Errorf("mismatch (%d,%d)", r, c)
+							return
+						}
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func BenchmarkBlockBuilderColdResetNil(b *testing.B) {
+	rows, rawCellBytes := makeBenchmarkRows(256, 6, 4, false)
+	var builder BlockBuilder
+	b.ReportAllocs()
+	b.SetBytes(rawCellBytes)
+	b.ResetTimer()
+	var sink int
+	for range b.N {
+		if err := builder.Reset(nil, 6, 256, MaxBatchBytes); err != nil {
+			b.Fatal(err)
+		}
+		for i := range rows {
+			if err := builder.AppendRow(rows[i]); err != nil {
+				b.Fatal(err)
+			}
+		}
+		data, _ := builder.Bytes()
+		sink += len(data)
+	}
+	if sink == 0 {
+		b.Fatal("empty sink")
+	}
+}
+
+func BenchmarkPartitionedBlocksFlush(b *testing.B) {
+	const (
+		partitions = 16
+		cols       = 6
+		maxRows    = 256
+		maxBytes   = 64 << 10
+		maxMemory  = uint64(partitions) * uint64(maxBytes)
+	)
+	rows, rawCellBytes := makeBenchmarkRows(maxRows, cols, 4, false)
+	blocks, err := NewPartitionedBlocks(partitions, cols, maxRows, maxBytes, maxMemory)
+	if err != nil {
+		b.Fatal(err)
+	}
+	// Warm all partitions once.
+	for p := range uint32(partitions) {
+		for i := range rows {
+			if _, err := blocks.Append(p, rows[i]); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if _, _, err := blocks.Block(p); err != nil {
+			b.Fatal(err)
+		}
+		if err := blocks.ResetPartition(p); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	b.SetBytes(rawCellBytes)
+	b.ResetTimer()
+	var sink int
+	for iter := range b.N {
+		part := uint32(iter % partitions)
+		for i := range rows {
+			if _, err := blocks.Append(part, rows[i]); err != nil {
+				b.Fatal(err)
+			}
+		}
+		data, _, err := blocks.Block(part)
+		if err != nil {
+			b.Fatal(err)
+		}
+		sink += len(data)
+		if err := blocks.ResetPartition(part); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(blocks.retainedBytes()), "retained_B")
+	if sink == 0 {
+		b.Fatal("empty sink")
 	}
 }

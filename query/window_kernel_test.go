@@ -1075,7 +1075,7 @@ func TestWindowKernelBudgetAdmissionPrecedesGrowth(t *testing.T) {
 	if _, err := executor.execute(&input, &plan, &frame, nil); !errors.Is(err, ErrIntermediateBudget) {
 		t.Fatalf("result budget error = %v, want %v", err, ErrIntermediateBudget)
 	}
-	if cap(executor.result.columns) != 0 || cap(executor.result.data) != 0 {
+	if cap(executor.result.columns) != 0 || executor.result.dataCapacity() != 0 {
 		t.Fatal("failed result admission grew result storage")
 	}
 	if frame.intermediate.used != 0 {
@@ -1110,7 +1110,7 @@ func TestWindowKernelSinglePassPayloadBudgetExact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := relationSpoolRetainedBytes(shape.rows, shape.functions, int64(len(probe.result.data))); exactCharge != got {
+	if got := relationSpoolRetainedBytes(shape.rows, shape.functions, int64(probe.result.dataBytes())); exactCharge != got {
 		t.Fatalf("exact charge = %d, want %d", exactCharge, got)
 	}
 	unbounded.intermediate.release(exactCharge)
@@ -1126,10 +1126,10 @@ func TestWindowKernelSinglePassPayloadBudgetExact(t *testing.T) {
 		t.Fatalf("exact-1 budget error = %v, want %v", err, ErrIntermediateBudget)
 	}
 	if tight.intermediate.used != 0 || failExec.result.rows != 0 ||
-		cap(failExec.result.columns) != 0 || cap(failExec.result.data) != 0 {
+		cap(failExec.result.columns) != 0 || failExec.result.dataCapacity() != 0 {
 		t.Fatalf("mid-walk budget failure retained state: used=%d rows=%d cap=%d/%d",
 			tight.intermediate.used, failExec.result.rows,
-			cap(failExec.result.columns), cap(failExec.result.data))
+			cap(failExec.result.columns), failExec.result.dataCapacity())
 	}
 
 	// Exact workCharge + exactCharge must succeed despite quantum reservation
@@ -1512,7 +1512,7 @@ func windowExecutorCapacities(e *windowExecutor) windowTestCapacities {
 		nonNull:       cap(e.nonNull),
 		distinctSlots: cap(e.distinctSlots), distinctEntries: cap(e.distinctEntries),
 		number: cap(e.numberOut), negative: cap(e.negative),
-		columns: cap(e.result.columns), data: cap(e.result.data),
+		columns: cap(e.result.columns), data: e.result.dataCapacity(),
 	}
 }
 

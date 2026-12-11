@@ -1600,7 +1600,7 @@ func (l *statementLateral) fillRight(
 			return err
 		}
 		if !next {
-			if row != rows || len(spool.data) != spool.plannedData {
+			if row != rows || spool.dataBytes() != spool.plannedData {
 				return fmt.Errorf("query: LATERAL right relation changed during publication")
 			}
 			return nil

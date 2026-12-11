@@ -242,7 +242,7 @@ func TestSetKernelNonUnionBudgetExcludesRightPayload(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantOutputCharge := relationSpoolRetainedBytes(
-				shape.maxOutput, len(left.columns), int64(len(left.data)),
+				shape.maxOutput, len(left.columns), int64(left.dataBytes()),
 			)
 			if shape.outputCharge != wantOutputCharge {
 				t.Fatalf("output bound = %d, want left-only %d",
@@ -273,7 +273,7 @@ func TestSetKernelUnionBudgetIncludesBothPayloads(t *testing.T) {
 		want := relationSpoolRetainedBytes(
 			left.rows+right.rows,
 			len(left.columns),
-			int64(len(left.data)+len(right.data)),
+			int64(left.dataBytes()+right.dataBytes()),
 		)
 		if shape.outputCharge != want {
 			t.Fatalf("op %d output bound = %d, want two-input %d",
@@ -574,7 +574,7 @@ func setExecutorCapacities(e *setExecutor) setTestCapacities {
 	return setTestCapacities{
 		slots: cap(e.workspace.slots), entries: cap(e.workspace.entries),
 		selected: cap(e.workspace.selected), columns: cap(e.result.columns),
-		data: cap(e.result.data),
+		data: e.result.dataCapacity(),
 	}
 }
 
@@ -637,8 +637,8 @@ func buildSetTestSpoolColumns(
 			spool.columns[column][row] = owned
 		}
 	}
-	if len(spool.data) != spool.plannedData {
-		t.Fatalf("test spool data = %d, planned %d", len(spool.data), spool.plannedData)
+	if spool.dataBytes() != spool.plannedData {
+		t.Fatalf("test spool data = %d, planned %d", spool.dataBytes(), spool.plannedData)
 	}
 	return spool
 }

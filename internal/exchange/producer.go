@@ -87,6 +87,9 @@ func (p *Producer) Finish(ctx context.Context) error {
 		if err := p.push(ctx, partition, true); err != nil {
 			return err
 		}
+		if err := p.blocks.ResetPartition(partition); err != nil {
+			return errors.Join(ErrProducerState, err)
+		}
 	}
 	p.finished = true
 	return nil

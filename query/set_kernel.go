@@ -238,7 +238,7 @@ func (e *setExecutor) execute(
 	); err != nil {
 		return 0, err
 	}
-	if len(e.result.data) != e.result.plannedData {
+	if e.result.dataBytes() != e.result.plannedData {
 		return 0, e.result.sizingError(0)
 	}
 	if err = cancellationError(cancel); err != nil {
@@ -259,8 +259,8 @@ func validateSetInputs(left, right *relationSpool) (int, error) {
 		return 0, fmt.Errorf("%w: nil input", errSetInput)
 	}
 	if left.rows < 0 || right.rows < 0 || left.plannedData < 0 ||
-		right.plannedData < 0 || len(left.data) != left.plannedData ||
-		len(right.data) != right.plannedData {
+		right.plannedData < 0 || left.dataBytes() != left.plannedData ||
+		right.dataBytes() != right.plannedData {
 		return 0, errSetInput
 	}
 	if len(left.columns) != len(right.columns) {
@@ -319,9 +319,9 @@ func measureSetExecution(
 	if err != nil {
 		return setExecutionShape{}, err
 	}
-	payload := int64(len(left.data))
+	payload := int64(left.dataBytes())
 	if op == setUnionAll || op == setUnionDistinct {
-		payload = saturatedBytes(payload, int64(len(right.data)))
+		payload = saturatedBytes(payload, int64(right.dataBytes()))
 	}
 	if payload > int64(math.MaxInt) {
 		return setExecutionShape{}, errSetSize

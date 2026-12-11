@@ -100,7 +100,7 @@ func benchmarkWindowPlan(b *testing.B, input *relationSpool, plan *windowPlan) {
 	}
 	frame.intermediate.release(charge)
 	b.ReportAllocs()
-	b.SetBytes(int64(len(input.data)))
+	b.SetBytes(int64(input.dataBytes()))
 	b.ResetTimer()
 	for range b.N {
 		charge, err = executor.execute(input, plan, &frame, nil)

@@ -1623,11 +1623,11 @@ func (j *statementRelationJoin) writePair(
 			return err
 		}
 		if relationJoinOwnsDecodedText(value) {
-			start := len(out.data)
-			if err := out.appendOwnedBytes(byteview.Bytes(value.sval), nil); err != nil {
+			owned, err := out.appendOwnedBytes(byteview.Bytes(value.sval), nil)
+			if err != nil {
 				return err
 			}
-			value.sval = byteview.String(out.data[start:len(out.data):len(out.data)])
+			value.sval = byteview.String(owned)
 		}
 		out.columns[stage.using[i].ordinal][row] = value
 	}

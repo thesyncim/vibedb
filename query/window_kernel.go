@@ -212,7 +212,7 @@ func (e *windowExecutor) execute(
 	if input == &e.result {
 		return 0, errWindowAlias
 	}
-	resultWasEmpty := cap(e.result.columns) == 0 && cap(e.result.data) == 0
+	resultWasEmpty := cap(e.result.columns) == 0 && e.result.dataCapacity() == 0
 	e.result.reset()
 	e.resetTransient()
 	if err := cancellationError(cancel); err != nil {
@@ -276,10 +276,10 @@ func (e *windowExecutor) execute(
 		frame.intermediate.release(slack)
 		writer.reservedPayload -= slack
 	}
-	if int64(len(e.result.data)) != writer.payload {
+	if int64(e.result.dataBytes()) != writer.payload {
 		return 0, fmt.Errorf(
 			"%w: published payload %d, data %d",
-			errWindowSize, writer.payload, len(e.result.data),
+			errWindowSize, writer.payload, e.result.dataBytes(),
 		)
 	}
 	charge = relationSpoolRetainedBytes(shape.rows, shape.functions, writer.payload)
@@ -291,7 +291,7 @@ func (e *windowExecutor) execute(
 	}
 
 	e.result.rows = shape.rows
-	e.result.plannedData = len(e.result.data)
+	e.result.plannedData = e.result.dataBytes()
 	frame.intermediate.release(shape.workCharge)
 	workReserved = false
 	e.resetTransient()
@@ -324,7 +324,7 @@ func measureWindowExecution(
 	if input == nil || plan == nil {
 		return windowExecutionShape{}, fmt.Errorf("%w: nil input or plan", errWindowInput)
 	}
-	if input.rows < 0 || input.plannedData < 0 || len(input.data) != input.plannedData {
+	if input.rows < 0 || input.plannedData < 0 || input.dataBytes() != input.plannedData {
 		return windowExecutionShape{}, errWindowInput
 	}
 	for column := range input.columns {
@@ -585,7 +585,7 @@ func measureWindowExecution(
 	}
 	if needsExact && sawNumber {
 		base := saturatedBytes(
-			int64(len(input.data)),
+			int64(input.dataBytes()),
 			saturatedBytes(int64(shape.rows), maxCompactWeight),
 		)
 		base = saturatedBytes(
@@ -1070,81 +1070,17 @@ func (w *windowOutputWriter) reservePayload(additional int64) error {
 	return nil
 }
 
-func (w *windowOutputWriter) ensureDataCapacity(need int) {
-	s := w.dst
-	required := len(s.data) + need
-	if cap(s.data) >= required {
-		return
+func (w *windowOutputWriter) remainingBudget() int64 {
+	if w.frame == nil || w.frame.intermediate.limit < 0 {
+		return -1
 	}
-	target := cap(s.data) * 2
-	if target == 0 {
-		target = w.initialCap
-	}
-	if target < required {
-		target = required
-	}
-	if maxCap := int(w.reservedPayload); maxCap > 0 && target > maxCap {
-		target = maxCap
-	}
-	if target < required {
-		target = required
-	}
-	buf := make([]byte, len(s.data), target)
-	copy(buf, s.data)
-	s.data = buf
+	slack := w.reservedPayload - w.payload
+	rem := w.frame.intermediate.remaining()
+	return saturatedBytes(slack, rem)
 }
 
-func (w *windowOutputWriter) appendRawBytes(src []byte) error {
-	s := w.dst
-	if w.cancel == nil {
-		s.data = append(s.data, src...)
-		return nil
-	}
-	const chunk = 32 << 10
-	for len(src) != 0 {
-		if err := cancellationError(w.cancel); err != nil {
-			return err
-		}
-		n := min(len(src), chunk)
-		s.data = append(s.data, src[:n]...)
-		src = src[n:]
-	}
-	return cancellationError(w.cancel)
-}
-
-func (w *windowOutputWriter) appendJSONString(text string) error {
-	s := w.dst
-	s.data = append(s.data, '"')
-	const hex = "0123456789abcdef"
-	for i := 0; i < len(text); i++ {
-		if err := cancellationCheckpoint(w.cancel, i); err != nil {
-			return err
-		}
-		switch b := text[i]; b {
-		case '"', '\\':
-			s.data = append(s.data, '\\', b)
-		case '\b':
-			s.data = append(s.data, '\\', 'b')
-		case '\f':
-			s.data = append(s.data, '\\', 'f')
-		case '\n':
-			s.data = append(s.data, '\\', 'n')
-		case '\r':
-			s.data = append(s.data, '\\', 'r')
-		case '\t':
-			s.data = append(s.data, '\\', 't')
-		default:
-			if b < 0x20 {
-				s.data = append(
-					s.data, '\\', 'u', '0', '0', hex[b>>4], hex[b&0x0f],
-				)
-				continue
-			}
-			s.data = append(s.data, b)
-		}
-	}
-	s.data = append(s.data, '"')
-	return cancellationError(w.cancel)
+func (w *windowOutputWriter) alloc(need int) []byte {
+	return w.dst.allocGrowHint(need, w.initialCap, w.remainingBudget())
 }
 
 func (w *windowOutputWriter) put(column, row int, cell Cell) error {
@@ -1167,13 +1103,12 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 			if err := w.reservePayload(int64(need)); err != nil {
 				return err
 			}
-			w.ensureDataCapacity(need)
-			start := len(s.data)
-			s.data = cell.AppendJSON(s.data)
-			if len(s.data)-start != need {
+			dst := w.alloc(need)
+			written := cell.AppendJSON(dst[:0])
+			if len(written) != need {
 				return s.sizingError(0)
 			}
-			raw := s.data[start:len(s.data):len(s.data)]
+			raw := written[:need:need]
 			value := scalar{kind: kindNumber, num: raw, raw: raw}
 			if integer, ok := cell.Int64(); ok {
 				value.isInt, value.ival = true, integer
@@ -1199,12 +1134,10 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 			if err := w.reservePayload(int64(totalNeed)); err != nil {
 				return err
 			}
-			w.ensureDataCapacity(totalNeed)
-			start := len(s.data)
-			if err := w.appendJSONString(text); err != nil {
+			raw := w.alloc(encoded)
+			if err := encodeJSONStringInto(raw, text, escaped, w.cancel); err != nil {
 				return err
 			}
-			raw := s.data[start:len(s.data):len(s.data)]
 			if !escaped && len(raw) >= 2 {
 				s.columns[column][row] = scalar{
 					kind: kindString,
@@ -1213,13 +1146,13 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 				}
 				return nil
 			}
-			textStart := len(s.data)
-			if err := w.appendRawBytes(byteview.Bytes(text)); err != nil {
+			decoded := w.alloc(len(text))
+			if err := copyStringCancelable(decoded, text, w.cancel); err != nil {
 				return err
 			}
 			s.columns[column][row] = scalar{
 				kind: kindString,
-				sval: byteview.String(s.data[textStart:len(s.data):len(s.data)]),
+				sval: byteview.String(decoded),
 				raw:  raw,
 			}
 			return nil
@@ -1247,12 +1180,10 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 		if err := w.reservePayload(int64(totalNeed)); err != nil {
 			return err
 		}
-		w.ensureDataCapacity(totalNeed)
-		start := len(s.data)
-		if err := w.appendRawBytes(cell.raw); err != nil {
+		raw := w.alloc(len(cell.raw))
+		if err := copyBytesCancelable(raw, cell.raw, w.cancel); err != nil {
 			return err
 		}
-		raw := s.data[start:len(s.data):len(s.data)]
 		if !needsDecoded {
 			s.columns[column][row] = scalar{
 				kind: kindString,
@@ -1261,13 +1192,13 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 			}
 			return nil
 		}
-		textStart := len(s.data)
-		if err := w.appendRawBytes(byteview.Bytes(text)); err != nil {
+		decoded := w.alloc(len(text))
+		if err := copyStringCancelable(decoded, text, w.cancel); err != nil {
 			return err
 		}
 		s.columns[column][row] = scalar{
 			kind: kindString,
-			sval: byteview.String(s.data[textStart:len(s.data):len(s.data)]),
+			sval: byteview.String(decoded),
 			raw:  raw,
 		}
 		return nil
@@ -1277,12 +1208,10 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 	if err := w.reservePayload(int64(need)); err != nil {
 		return err
 	}
-	w.ensureDataCapacity(need)
-	start := len(s.data)
-	if err := w.appendRawBytes(cell.raw); err != nil {
+	raw := w.alloc(need)
+	if err := copyBytesCancelable(raw, cell.raw, w.cancel); err != nil {
 		return err
 	}
-	raw := s.data[start:len(s.data):len(s.data)]
 	switch cell.kind {
 	case TypeNull:
 		s.columns[column][row] = scalar{kind: kindNull, raw: raw}

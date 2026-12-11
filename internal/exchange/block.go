@@ -28,8 +28,9 @@ var (
 )
 
 type lz4CompState struct {
-	comp lz4.Compressor
-	buf  []byte
+	comp    lz4.Compressor
+	rawBuf  []byte
+	compBuf []byte
 }
 
 var lz4CompPool = sync.Pool{
@@ -39,12 +40,13 @@ var lz4CompPool = sync.Pool{
 }
 
 // PartitionedBlocks owns one reusable block builder per output partition. It
-// reserves a worst-case memory promise at construction but grows each arena
-// lazily, so sparse repartition stages do not immediately allocate degree times
-// block size.
+// reserves a worst-case memory promise at construction, grows each column
+// arena lazily, and recycles a single output buffer across flushes so active
+// partitions do not retain both column streams and full output buffers.
 type PartitionedBlocks struct {
 	builders []BlockBuilder
 	active   []bool
+	freeOut  []byte
 	columns  uint32
 	maxRows  uint32
 	maxBytes uint32
@@ -99,12 +101,18 @@ func (p *PartitionedBlocks) Block(partition uint32) ([]byte, uint32, error) {
 	if !p.active[partition] {
 		return nil, 0, nil
 	}
-	data, rows := p.builders[partition].Bytes()
+	b := &p.builders[partition]
+	if !b.finalized && b.out == nil && cap(p.freeOut) > 0 {
+		b.out = p.freeOut[:0]
+		p.freeOut = nil
+	}
+	data, rows := b.Bytes()
 	return data, rows, nil
 }
 
 // ResetPartition releases the logical contents after a synchronous push while
-// retaining its arena capacity for the next block.
+// retaining its column arena capacity and recycling the output buffer across
+// partitions.
 func (p *PartitionedBlocks) ResetPartition(partition uint32) error {
 	if p == nil || int(partition) >= len(p.builders) {
 		return ErrPartitions
@@ -112,8 +120,22 @@ func (p *PartitionedBlocks) ResetPartition(partition uint32) error {
 	if !p.active[partition] {
 		return nil
 	}
-	storage := p.builders[partition].out
-	return p.builders[partition].Reset(storage, p.columns, p.maxRows, p.maxBytes)
+	b := &p.builders[partition]
+	if out := b.out; cap(out) > cap(p.freeOut) && cap(out) <= int(p.maxBytes) {
+		p.freeOut = out[:0]
+	}
+	return b.Reset(nil, p.columns, p.maxRows, p.maxBytes)
+}
+
+func (p *PartitionedBlocks) retainedBytes() int {
+	if p == nil {
+		return 0
+	}
+	total := cap(p.freeOut)
+	for i := range p.builders {
+		total += p.builders[i].retainedBytes()
+	}
+	return total
 }
 
 func (p *PartitionedBlocks) Partitions() uint32 {
@@ -147,8 +169,8 @@ type colBuilder struct {
 // BlockBuilder appends rows into reusable column-major streams and emits
 // compact "VBXB" blocks (packed null bitsets, uvarint lengths, contiguous
 // column data, and optional LZ4 block compression). Reset retains caller
-// output storage and internal column buffers so warm-path encoding performs
-// zero allocations.
+// output storage and bounded internal column buffers so warm-path encoding
+// performs zero allocations without retaining oversized scratch buffers.
 type BlockBuilder struct {
 	out             []byte
 	cols            []colBuilder
@@ -157,28 +179,96 @@ type BlockBuilder struct {
 	maxRows         uint32
 	maxBytes        uint32
 	rawPayloadBytes int
+	colCapBytes     int
 	finalized       bool
 }
 
+func (b *BlockBuilder) retainedBytes() int {
+	if b == nil {
+		return 0
+	}
+	total := cap(b.out)
+	for i := range b.cols {
+		total += cap(b.cols[i].bitset) + cap(b.cols[i].lengths) + cap(b.cols[i].data)
+	}
+	return total
+}
+
+//go:noinline
+func (b *BlockBuilder) trimColBuffers(maxBitset, maxPayload, colCapBudget int) {
+	maxBitsetKeep := max(maxBitset, 16)
+	maxPayloadKeep := max(maxPayload, 16)
+	var totalColCap int
+	for i := range b.cols {
+		cb := &b.cols[i]
+		if cap(cb.bitset) > maxBitsetKeep {
+			cb.bitset = nil
+		} else {
+			cb.bitset = cb.bitset[:0]
+		}
+		if cap(cb.lengths) > maxPayloadKeep {
+			cb.lengths = nil
+		} else {
+			cb.lengths = cb.lengths[:0]
+		}
+		if cap(cb.data) > maxPayloadKeep {
+			cb.data = nil
+		} else {
+			cb.data = cb.data[:0]
+		}
+		totalColCap += cap(cb.bitset) + cap(cb.lengths) + cap(cb.data)
+	}
+	// If cross-column skew across resets caused aggregate column capacity to
+	// outgrow the block's payload budget, release column buffers so retained
+	// memory stays bounded near maxBytes instead of growing to columns*maxBytes.
+	if totalColCap > colCapBudget {
+		for i := range b.cols {
+			b.cols[i].bitset = nil
+			b.cols[i].lengths = nil
+			b.cols[i].data = nil
+		}
+		totalColCap = 0
+	}
+	b.colCapBytes = totalColCap
+}
+
 // Reset starts one block. storage may be the result of a previous Bytes call;
-// its capacity is reused. Limits cannot exceed the exchange wire bounds.
+// its capacity is reused. Passing nil defers output allocation until Bytes so
+// accumulating builders do not retain idle maxBytes output buffers. Limits
+// cannot exceed the exchange wire bounds.
 func (b *BlockBuilder) Reset(storage []byte, columns, maxRows, maxBytes uint32) error {
 	if b == nil || !validBlockLimits(columns, maxRows, maxBytes) {
 		return ErrBlockLimit
 	}
 	b.out = storage[:0]
-	if cap(b.out) < blockHeader {
-		b.out = make([]byte, 0, min(int(maxBytes), 4<<10))
-	}
+	colsShrank := false
 	if cap(b.cols) < int(columns) {
 		b.cols = make([]colBuilder, columns)
+		b.colCapBytes = 0
 	} else {
-		b.cols = b.cols[:columns]
+		if oldLen := len(b.cols); oldLen > int(columns) {
+			clear(b.cols[columns:oldLen])
+			colsShrank = true
+		}
+		if cap(b.cols) > int(columns)*2 && cap(b.cols) > 64 {
+			b.cols = make([]colBuilder, columns)
+			b.colCapBytes = 0
+			colsShrank = false
+		} else {
+			b.cols = b.cols[:columns]
+		}
 	}
-	for i := range b.cols {
-		b.cols[i].bitset = b.cols[i].bitset[:0]
-		b.cols[i].lengths = b.cols[i].lengths[:0]
-		b.cols[i].data = b.cols[i].data[:0]
+	maxPayload := int(maxBytes) - blockHeader
+	colCapBudget := max(maxPayload+maxPayload/4, int(columns)*64)
+	if colsShrank || maxBytes < b.maxBytes || maxRows < b.maxRows || b.colCapBytes > colCapBudget {
+		maxBitset := min((int(maxRows)+7)>>3, maxPayload)
+		b.trimColBuffers(maxBitset, maxPayload, colCapBudget)
+	} else {
+		for i := range b.cols {
+			b.cols[i].bitset = b.cols[i].bitset[:0]
+			b.cols[i].lengths = b.cols[i].lengths[:0]
+			b.cols[i].data = b.cols[i].data[:0]
+		}
 	}
 	b.columns, b.rows, b.maxRows, b.maxBytes = columns, 0, maxRows, maxBytes
 	b.rawPayloadBytes = 0
@@ -212,6 +302,76 @@ func uvarintLen(v uint64) int {
 		var buf [binary.MaxVarintLen64]byte
 		return binary.PutUvarint(buf[:], v)
 	}
+}
+
+func growBoundedCap(curCap, need, maxCap int) int {
+	var next int
+	if curCap < 4<<10 {
+		next = curCap * 2
+	} else {
+		next = curCap + curCap/4
+	}
+	if next < need {
+		next = need
+	}
+	if next > maxCap {
+		next = maxCap
+	}
+	if next < need {
+		next = need
+	}
+	return next
+}
+
+func growOutCap(curCap, need, maxCap int) int {
+	if curCap == 0 {
+		return need
+	}
+	return growBoundedCap(curCap, need, maxCap)
+}
+
+//go:noinline
+func (b *BlockBuilder) growColBitset(cb *colBuilder, maxCap int) {
+	oldCap := cap(cb.bitset)
+	need := len(cb.bitset) + 1
+	next := make([]byte, need, growBoundedCap(oldCap, need, maxCap))
+	copy(next, cb.bitset)
+	cb.bitset = next
+	b.colCapBytes += cap(next) - oldCap
+}
+
+//go:noinline
+func (b *BlockBuilder) growColLengthByte(cb *colBuilder, v byte, maxCap int) {
+	oldCap := cap(cb.lengths)
+	need := len(cb.lengths) + 1
+	next := make([]byte, len(cb.lengths), growBoundedCap(oldCap, need, maxCap))
+	copy(next, cb.lengths)
+	cb.lengths = append(next, v)
+	b.colCapBytes += cap(cb.lengths) - oldCap
+}
+
+//go:noinline
+func (b *BlockBuilder) appendColLengthUvarint(cb *colBuilder, v uint64, maxCap int) {
+	need := len(cb.lengths) + uvarintLen(v)
+	if need > cap(cb.lengths) {
+		oldCap := cap(cb.lengths)
+		next := make([]byte, len(cb.lengths), growBoundedCap(oldCap, need, maxCap))
+		copy(next, cb.lengths)
+		cb.lengths = next
+		b.colCapBytes += cap(next) - oldCap
+	}
+	cb.lengths = binary.AppendUvarint(cb.lengths, v)
+}
+
+//go:noinline
+func (b *BlockBuilder) growColData(cb *colBuilder, src []byte, maxCap int) {
+	oldCap := cap(cb.data)
+	need := len(cb.data) + len(src)
+	next := make([]byte, need, growBoundedCap(oldCap, need, maxCap))
+	copy(next, cb.data)
+	copy(next[len(cb.data):], src)
+	cb.data = next
+	b.colCapBytes += cap(next) - oldCap
 }
 
 // AppendRow appends one exact-width row. It is atomic with respect to a limit
@@ -256,12 +416,19 @@ func (b *BlockBuilder) AppendRow(row []Cell) error {
 		return ErrBlockLimit
 	}
 
+	maxPayload := int(b.maxBytes) - blockHeader
+	maxBitset := min((int(b.maxRows)+7)>>3, maxPayload)
 	byteIdx := int(b.rows >> 3)
 	bitMask := byte(1 << (b.rows & 7))
 	for i := range row {
 		cb := &b.cols[i]
 		if needNewBitsetByte {
-			cb.bitset = append(cb.bitset, 0)
+			if len(cb.bitset) < cap(cb.bitset) {
+				cb.bitset = cb.bitset[:len(cb.bitset)+1]
+				cb.bitset[byteIdx] = 0
+			} else {
+				b.growColBitset(cb, maxBitset)
+			}
 		}
 		if row[i].Null {
 			continue
@@ -269,16 +436,48 @@ func (b *BlockBuilder) AppendRow(row []Cell) error {
 		cb.bitset[byteIdx] |= bitMask
 		vlen := len(row[i].Bytes)
 		if vlen < 0x80 {
-			cb.lengths = append(cb.lengths, byte(vlen))
+			if len(cb.lengths) < cap(cb.lengths) {
+				n := len(cb.lengths)
+				cb.lengths = cb.lengths[:n+1]
+				cb.lengths[n] = byte(vlen)
+			} else {
+				b.growColLengthByte(cb, byte(vlen), maxPayload)
+			}
 		} else {
-			cb.lengths = binary.AppendUvarint(cb.lengths, uint64(vlen))
+			b.appendColLengthUvarint(cb, uint64(vlen), maxPayload)
 		}
-		cb.data = append(cb.data, row[i].Bytes...)
+		if len(cb.data)+vlen <= cap(cb.data) {
+			n := len(cb.data)
+			cb.data = cb.data[:n+vlen]
+			copy(cb.data[n:], row[i].Bytes)
+		} else {
+			b.growColData(cb, row[i].Bytes, maxPayload)
+		}
 	}
 	b.rows++
 	b.rawPayloadBytes += int(rowDelta)
 	b.finalized = false
 	return nil
+}
+
+func (b *BlockBuilder) writeHeader(flags uint8) {
+	binary.BigEndian.PutUint32(b.out[0:4], blockMagic)
+	binary.BigEndian.PutUint32(b.out[4:8], b.columns)
+	binary.BigEndian.PutUint32(b.out[8:12], b.rows)
+	b.out[12] = flags
+	b.out[13] = blockVersion
+	b.out[14] = 0
+	b.out[15] = 0
+}
+
+func (b *BlockBuilder) copyPayloadTo(dst []byte) {
+	off := 0
+	for i := range b.cols {
+		cb := &b.cols[i]
+		off += copy(dst[off:], cb.bitset)
+		off += copy(dst[off:], cb.lengths)
+		off += copy(dst[off:], cb.data)
+	}
 }
 
 // Bytes returns the complete "VBXB" block and its row count. The bytes remain
@@ -291,57 +490,86 @@ func (b *BlockBuilder) Bytes() ([]byte, uint32) {
 	if b.finalized {
 		return b.out, b.rows
 	}
-	totalUncompressed := blockHeader + b.rawPayloadBytes
-	if cap(b.out) < totalUncompressed {
-		// Grow once to the admitted ceiling instead of relying on append's
-		// geometric policy, whose spare capacity could exceed the reservation.
-		b.out = make([]byte, totalUncompressed, b.maxBytes)
-	} else {
-		b.out = b.out[:totalUncompressed]
-	}
-
-	binary.BigEndian.PutUint32(b.out[0:4], blockMagic)
-	binary.BigEndian.PutUint32(b.out[4:8], b.columns)
-	binary.BigEndian.PutUint32(b.out[8:12], b.rows)
-	b.out[12] = 0
-	b.out[13] = blockVersion
-	b.out[14] = 0
-	b.out[15] = 0
-
 	if b.rows == 0 || b.rawPayloadBytes == 0 {
+		if cap(b.out) < blockHeader {
+			b.out = make([]byte, blockHeader)
+		} else {
+			b.out = b.out[:blockHeader]
+		}
+		b.writeHeader(0)
 		b.finalized = true
-		return b.out[:blockHeader], b.rows
+		return b.out, b.rows
 	}
 
-	payload := b.out[blockHeader:totalUncompressed]
-	off := 0
-	for i := range b.cols {
-		cb := &b.cols[i]
-		off += copy(payload[off:], cb.bitset)
-		off += copy(payload[off:], cb.lengths)
-		off += copy(payload[off:], cb.data)
-	}
-
-	if len(payload) >= minLZ4CompressSize {
-		state := lz4CompPool.Get().(*lz4CompState)
-		// Only accept LZ4 when 4 (uncompressedLen) + compressedLen < len(payload).
-		maxComp := len(payload) - 4
-		if cap(state.buf) < maxComp {
-			state.buf = make([]byte, maxComp)
+	totalUncompressed := blockHeader + b.rawPayloadBytes
+	if b.rawPayloadBytes < minLZ4CompressSize {
+		if cap(b.out) < totalUncompressed {
+			b.out = make([]byte, totalUncompressed, growOutCap(cap(b.out), totalUncompressed, int(b.maxBytes)))
+		} else {
+			b.out = b.out[:totalUncompressed]
 		}
-		dst := state.buf[:maxComp]
-		n, err := state.comp.CompressBlock(payload, dst)
+		b.writeHeader(0)
+		b.copyPayloadTo(b.out[blockHeader:totalUncompressed])
+		b.finalized = true
+		return b.out, b.rows
+	}
+
+	// LZ4-eligible path: stage contiguous columnar payload into a pooled
+	// scratch buffer. When b.out already has room for totalUncompressed,
+	// compress directly into b.out[20:] (eliminating the copy-back pass).
+	// Otherwise compress into pooled compBuf first so b.out is allocated to
+	// the exact compressed wire size instead of maxBytes.
+	state := lz4CompPool.Get().(*lz4CompState)
+	if cap(state.rawBuf) < b.rawPayloadBytes {
+		state.rawBuf = make([]byte, b.rawPayloadBytes, growBoundedCap(cap(state.rawBuf), b.rawPayloadBytes, int(MaxBatchBytes)))
+	}
+	raw := state.rawBuf[:b.rawPayloadBytes]
+	b.copyPayloadTo(raw)
+
+	// Only accept LZ4 when 4 (uncompressedLen) + compressedLen < len(raw).
+	// Note blockHeader + 4 + maxComp == totalUncompressed.
+	maxComp := b.rawPayloadBytes - 4
+	if cap(b.out) >= totalUncompressed {
+		b.out = b.out[:totalUncompressed]
+		n, err := state.comp.CompressBlock(raw, b.out[blockHeader+4:totalUncompressed])
 		if err == nil && n > 0 && n < maxComp {
-			b.out[12] = blockFlagLZ4
-			binary.BigEndian.PutUint32(b.out[16:20], uint32(len(payload)))
-			copy(b.out[20:20+n], dst[:n])
-			b.out = b.out[:20+n]
+			b.writeHeader(blockFlagLZ4)
+			binary.BigEndian.PutUint32(b.out[blockHeader:blockHeader+4], uint32(len(raw)))
+			b.out = b.out[:blockHeader+4+n]
+		} else {
+			b.writeHeader(0)
+			copy(b.out[blockHeader:totalUncompressed], raw)
 		}
-		if cap(state.buf) > int(MaxBatchBytes) {
-			state.buf = nil
+	} else {
+		if cap(state.compBuf) < maxComp {
+			state.compBuf = make([]byte, maxComp, growBoundedCap(cap(state.compBuf), maxComp, int(MaxBatchBytes)))
 		}
-		lz4CompPool.Put(state)
+		dst := state.compBuf[:maxComp]
+		n, err := state.comp.CompressBlock(raw, dst)
+		if err == nil && n > 0 && n < maxComp {
+			wireLen := blockHeader + 4 + n
+			if cap(b.out) < wireLen {
+				b.out = make([]byte, wireLen, growOutCap(cap(b.out), wireLen, int(b.maxBytes)))
+			} else {
+				b.out = b.out[:wireLen]
+			}
+			b.writeHeader(blockFlagLZ4)
+			binary.BigEndian.PutUint32(b.out[blockHeader:blockHeader+4], uint32(len(raw)))
+			copy(b.out[blockHeader+4:wireLen], dst[:n])
+		} else {
+			b.out = make([]byte, totalUncompressed, growOutCap(cap(b.out), totalUncompressed, int(b.maxBytes)))
+			b.writeHeader(0)
+			copy(b.out[blockHeader:totalUncompressed], raw)
+		}
 	}
+
+	if cap(state.rawBuf) > int(MaxBatchBytes) {
+		state.rawBuf = nil
+	}
+	if cap(state.compBuf) > int(MaxBatchBytes) {
+		state.compBuf = nil
+	}
+	lz4CompPool.Put(state)
 
 	b.finalized = true
 	return b.out, b.rows
