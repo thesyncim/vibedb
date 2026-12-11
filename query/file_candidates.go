@@ -4,6 +4,7 @@ import (
 	"math"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -16,6 +17,10 @@ import (
 // public API.
 
 func (p *plan) fileCandidateMasks(snapshot *durable.Snapshot, index *durable.IndexSession, w *Workspace) ([]store.Mask, error) {
+	return p.fileCandidateMasksWithStats(snapshot, index, w, planner.TableStatistic{})
+}
+
+func (p *plan) fileCandidateMasksWithStats(snapshot *durable.Snapshot, index *durable.IndexSession, w *Workspace, stats planner.TableStatistic) ([]store.Mask, error) {
 	if err := w.checkCanceled(); err != nil {
 		return nil, err
 	}
@@ -25,7 +30,7 @@ func (p *plan) fileCandidateMasks(snapshot *durable.Snapshot, index *durable.Ind
 	// would read every primary page, so durable declines NOT rather than hiding
 	// a full scan behind a metadata capability.
 	masks, _, err := snapshotCandidateMasks(
-		p, index, sourceCaps{ranges: index, prefixRanges: index}, w, false,
+		p, index, sourceCaps{ranges: index, prefixRanges: index, stats: stats}, w, false,
 	)
 	if err == nil {
 		err = w.checkCanceled()
@@ -43,6 +48,19 @@ func (p *plan) fileCandidateMasksBounded(
 	w *Workspace,
 	memoryBytes int64,
 	growOnDecline bool,
+) ([]store.Mask, int64, error) {
+	return p.fileCandidateMasksBoundedWithStats(
+		snapshot, index, w, memoryBytes, growOnDecline, planner.TableStatistic{},
+	)
+}
+
+func (p *plan) fileCandidateMasksBoundedWithStats(
+	snapshot *durable.Snapshot,
+	index *durable.IndexSession,
+	w *Workspace,
+	memoryBytes int64,
+	growOnDecline bool,
+	stats planner.TableStatistic,
 ) ([]store.Mask, int64, error) {
 	if err := w.checkCanceled(); err != nil {
 		return nil, 0, err
@@ -80,7 +98,7 @@ func (p *plan) fileCandidateMasksBounded(
 		}
 		return nil, 0, nil
 	}
-	masks, err := p.fileCandidateMasks(snapshot, index, w)
+	masks, err := p.fileCandidateMasksWithStats(snapshot, index, w, stats)
 	return masks, planned, err
 }
 
@@ -94,6 +112,18 @@ func (p *plan) fileExactCandidateMasksBounded(
 	index *durable.IndexSession,
 	w *Workspace,
 	memoryBytes int64,
+) ([]store.Mask, uint64, uint64, int, bool, error) {
+	return p.fileExactCandidateMasksBoundedWithStats(
+		snapshot, index, w, memoryBytes, planner.TableStatistic{},
+	)
+}
+
+func (p *plan) fileExactCandidateMasksBoundedWithStats(
+	snapshot *durable.Snapshot,
+	index *durable.IndexSession,
+	w *Workspace,
+	memoryBytes int64,
+	stats planner.TableStatistic,
 ) ([]store.Mask, uint64, uint64, int, bool, error) {
 	if err := w.checkCanceled(); err != nil {
 		return nil, 0, 0, 0, true, err
@@ -137,19 +167,27 @@ func (p *plan) fileExactCandidateMasksBounded(
 	if p.fileIndexPlanMemoryBytes(bound, workspaceBytes) > memoryBytes {
 		return nil, 0, 0, 0, false, nil
 	}
-	return p.fileExactCandidateMasksLoaded(index, w)
+	return p.fileExactCandidateMasksLoadedWithStats(index, w, stats)
 }
 
 func (p *plan) fileExactCandidateMasksLoaded(
 	index *durable.IndexSession,
 	w *Workspace,
 ) ([]store.Mask, uint64, uint64, int, bool, error) {
+	return p.fileExactCandidateMasksLoadedWithStats(index, w, planner.TableStatistic{})
+}
+
+func (p *plan) fileExactCandidateMasksLoadedWithStats(
+	index *durable.IndexSession,
+	w *Workspace,
+	stats planner.TableStatistic,
+) ([]store.Mask, uint64, uint64, int, bool, error) {
 	if err := w.checkCanceled(); err != nil {
 		return nil, 0, 0, 0, true, err
 	}
 	// This lane consumes masks as final answers, and durable has no live-mask
 	// source, so no capabilities are offered here at all.
-	masks, bounded, exact, err := candidatesFor(p.where, index, sourceCaps{}, p.valuePaths, w.storeIndexes, w, true)
+	masks, bounded, exact, err := candidatesFor(p.where, index, sourceCaps{stats: stats}, p.valuePaths, w.storeIndexes, w, true)
 	metrics := index.Metrics()
 	rechecks := metrics.DocumentRecheckRows
 	certificates := metrics.CertificateRows

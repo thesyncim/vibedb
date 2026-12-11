@@ -152,23 +152,96 @@ func (pp postProbe) run(s *store.Segment, dst []int) ([]int, bool) {
 	}
 }
 
-// andCandidates intersects the candidate sets of the postable conjuncts. An
-// unpostable conjunct is "every row" and is skipped; with no postable conjunct
-// the conjunction cannot be bounded and reports ok false (full scan).
+type postAndItem struct {
+	kid   *compiledPredicate
+	rank  uint8
+	width int
+}
+
+func postingSelectivityRank(p *compiledPredicate) (rank uint8, width int, ok bool) {
+	if p == nil {
+		return 0, 0, false
+	}
+	switch p.kind {
+	case predCmp, predContains:
+		if p.probe.kind == postNone {
+			return 0, 0, false
+		}
+		return 0, 1, true
+	case predCmpBound:
+		if p.op != Eq || p.probe.kind != postEq {
+			return 0, 0, false
+		}
+		return 0, 1, true
+	case predIn:
+		if len(p.lits) == 0 {
+			return 0, 0, true
+		}
+		if p.probe.kind != postIn {
+			return 0, 0, false
+		}
+		if len(p.needles) <= candSmallInMax {
+			return 1, len(p.needles), true
+		}
+		return 2, len(p.needles), true
+	case predExists:
+		if p.probe.kind != postExists {
+			return 0, 0, false
+		}
+		return 3, 0, true
+	case predAnd, predOr:
+		return 2, len(p.kids), true
+	default:
+		return 0, 0, false
+	}
+}
+
+// andCandidates intersects the candidate sets of the postable conjuncts in
+// selectivity order (exact equality/containment before small IN before large IN
+// and EXISTS), short-circuiting once the candidate slice is empty or already
+// tiny enough that per-row recheck beats scanning further posting lists.
 func andCandidates(kids []*compiledPredicate, s *store.Segment, w *Workspace) ([]int, bool) {
+	var stackItems [8]postAndItem
+	items := stackItems[:0]
+	for _, kid := range kids {
+		rank, width, ok := postingSelectivityRank(kid)
+		if !ok {
+			continue
+		}
+		items = append(items, postAndItem{kid: kid, rank: rank, width: width})
+	}
+	if len(items) == 0 {
+		return nil, false
+	}
+	for i := 1; i < len(items); i++ {
+		cur := items[i]
+		j := i - 1
+		for j >= 0 && (cur.rank < items[j].rank || (cur.rank == items[j].rank && cur.width < items[j].width)) {
+			items[j+1] = items[j]
+			j--
+		}
+		items[j+1] = cur
+	}
+
 	var acc []int
 	have := false
-	for _, kid := range kids {
-		rows, ok := kid.candidates(s, w)
+	for i := range items {
+		rows, ok := items[i].kid.candidates(s, w)
 		if !ok {
 			continue
 		}
 		if !have {
 			acc, have = rows, true
-			continue
+		} else {
+			acc = intersectSortedInto(w.nextCandidates(), acc, rows)
+			w.keepCandidates(acc)
 		}
-		acc = intersectSortedInto(w.nextCandidates(), acc, rows)
-		w.keepCandidates(acc)
+		if len(acc) == 0 {
+			return nil, true
+		}
+		if len(acc) <= andIntersectShortCircuitRows {
+			break
+		}
 	}
 	if !have {
 		return nil, false

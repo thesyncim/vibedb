@@ -56,8 +56,9 @@ func (p *plan) runDirectFileIndexedCount(
 		return directFileIndexStats{}, true, prepareResult(&e.Result, p, 0)
 	}
 	masks, rechecks, certificates, postingPages, exact, err :=
-		p.fileExactCandidateMasksBounded(
+		p.fileExactCandidateMasksBoundedWithStats(
 			snapshot, &e.file.index, &e.Workspace, memoryBytes,
+			e.Options.TableStats,
 		)
 	if err != nil {
 		return directFileIndexStats{

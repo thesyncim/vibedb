@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -142,6 +143,13 @@ type ExecOptions struct {
 	// shard reads on non-final tiers) can then escalate to a larger tier and
 	// cache the hint instead of scanning the full table.
 	GrowWorkBudgetOnIndexDecline bool
+
+	// TableStats is an optional immutable statistics handle for the scanned
+	// collection (from planner.StatisticsCatalog.Table). When present, the
+	// candidate-index planner combines column distinct counts, MCV frequencies,
+	// and histograms with structural index metadata to order multi-index probes;
+	// the zero value falls back cleanly to structural selectivity heuristics.
+	TableStats planner.TableStatistic
 }
 
 // fileWorkspace owns the reusable storage one durable execution needs beyond
@@ -897,9 +905,9 @@ func (p *plan) runFileSnapshotBatched(
 	if !work.active {
 		work.begin(n.memoryBytes)
 	}
-	candidateMasks, plannerBytes, err := p.fileCandidateMasksBounded(
+	candidateMasks, plannerBytes, err := p.fileCandidateMasksBoundedWithStats(
 		snapshot, &e.file.index, &e.Workspace, work.remaining()/2,
-		e.Options.GrowWorkBudgetOnIndexDecline,
+		e.Options.GrowWorkBudgetOnIndexDecline, e.Options.TableStats,
 	)
 	if err != nil {
 		return result, stats, err

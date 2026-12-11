@@ -1,6 +1,9 @@
 package query
 
-import "github.com/thesyncim/vibedb/store"
+import (
+	"github.com/thesyncim/vibedb/planner"
+	"github.com/thesyncim/vibedb/store"
+)
 
 // storeCandidateMasks and storeCandidateMasksMode are the heap-Snapshot
 // entry points into the shared generic planner (candidates_mask.go).
@@ -16,6 +19,10 @@ func (p *plan) storeCandidateMasks(snapshot store.Snapshot, w *Workspace) ([]sto
 }
 
 func (p *plan) storeCandidateMasksMode(snapshot store.Snapshot, w *Workspace, requireExact bool) ([]store.Mask, bool, error) {
+	return p.storeCandidateMasksModeWithStats(snapshot, w, requireExact, planner.TableStatistic{})
+}
+
+func (p *plan) storeCandidateMasksModeWithStats(snapshot store.Snapshot, w *Workspace, requireExact bool, stats planner.TableStatistic) ([]store.Mask, bool, error) {
 	// A heap Snapshot can materialize its live-row universe, so it is its own
 	// live-mask source. The capability is stated here, where the type is concrete
 	// and the compiler checks it, rather than discovered by assertion inside the
@@ -23,5 +30,5 @@ func (p *plan) storeCandidateMasksMode(snapshot store.Snapshot, w *Workspace, re
 	// two words, and copying it into the concrete caps field allocates
 	// nothing, unlike boxing it into an interface.
 	return snapshotCandidateMasks(
-		p, snapshot, sourceCaps{live: snapshot, hasLive: true}, w, requireExact)
+		p, snapshot, sourceCaps{live: snapshot, hasLive: true, stats: stats}, w, requireExact)
 }

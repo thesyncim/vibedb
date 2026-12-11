@@ -4,6 +4,7 @@ import (
 	"math/bits"
 	"slices"
 
+	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -58,6 +59,10 @@ func (p *plan) runDirectSnapshotAggregate(dst *Result, snapshot store.Snapshot, 
 // rechecked masks: unlike the generic executor there is no later JSON
 // predicate pass to remove candidate false positives.
 func (p *plan) runDirectSnapshotIndexedCount(dst *Result, snapshot store.Snapshot, w *Workspace) (bool, error) {
+	return p.runDirectSnapshotIndexedCountWithStats(dst, snapshot, w, planner.TableStatistic{})
+}
+
+func (p *plan) runDirectSnapshotIndexedCountWithStats(dst *Result, snapshot store.Snapshot, w *Workspace, tableStats planner.TableStatistic) (bool, error) {
 	if err := w.checkCanceled(); err != nil {
 		return true, err
 	}
@@ -69,7 +74,7 @@ func (p *plan) runDirectSnapshotIndexedCount(dst *Result, snapshot store.Snapsho
 			return false, nil
 		}
 	}
-	masks, exact, err := p.storeCandidateMasksMode(snapshot, w, true)
+	masks, exact, err := p.storeCandidateMasksModeWithStats(snapshot, w, true, tableStats)
 	if err != nil {
 		return true, err
 	}
