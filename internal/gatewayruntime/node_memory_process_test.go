@@ -281,12 +281,15 @@ func TestNodeMemoryPlanDevClusterUnderCgroup(t *testing.T) {
 // TestNodeMemoryPlanEnforcesAndSheds derives its memory bound from what this
 // machine does, then proves the bound is enforced against real memory.
 //
-// Calibration runs under a bound nothing reaches. Written pages stay
-// resident page cache across a restart, so the test measures each node's idle
-// memory after a restart, writes 100 more fill batches, restarts and measures
-// again: the difference is the memory one batch adds on this machine. It then
-// records each node's highest sample under the qualification load: large and
-// point reads on every gateway plus full scans of the fill tables.
+// Calibration runs under a bound nothing reaches. Written pages enter each
+// node's resident page cache on demand, so after each restart settle() scans
+// the fill tables' value column (bypassing the O(1) COUNT(*) metadata shortcut)
+// before measuring idle RSS. Calibration measures idle memory after 100 fill
+// batches, writes 100 more fill batches (adding further rounds if idle memory
+// stays lean), restarts and measures again: the difference is the memory one
+// batch adds on this machine. It then records each node's highest sample under
+// the qualification load: large and point reads on every gateway plus full
+// scans of the fill tables.
 //
 // Enforcement restarts the nodes on the same root with the bound set above
 // both the loaded samples and 17/16 of the idle samples (so no node starts
@@ -361,6 +364,12 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	}
 	const largeSQL = "SELECT id, v FROM nm01 ORDER BY v DESC"
 	const smallSQL = "SELECT id FROM nm00 WHERE id = '000-00'"
+	// fillScanSQL forces a full value scan of the fill table so every row's
+	// out-of-line 6 KiB payload is paged into resident PageCache memory rather
+	// than answered by the O(1) COUNT(*) metadata fast path.
+	fillScanSQL := func(table int) string {
+		return fmt.Sprintf("SELECT count(*) FROM nm%02d WHERE v <> ''", 2+table%nodeMemoryFillTables)
+	}
 
 	var shedLarge, shedSmall, shedScans, shareRefusals, watermarkRefusals, shardWatermarkRefusals, otherErrors, largeOK, smallOK, scansOK, recovered atomic.Int64
 	// messages keeps up to 32 distinct failure texts for the log.
@@ -391,7 +400,7 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 		case kindLarge:
 			sql, rows = largeSQL, nodeMemoryLargeRows
 		case kindScan:
-			sql = fmt.Sprintf("SELECT count(*) FROM nm%02d", 2+scan%nodeMemoryFillTables)
+			sql = fillScanSQL(scan)
 		}
 		result, err := nodeMemoryWireQuery(ctx, connection, sql)
 		switch {
@@ -465,7 +474,7 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 		probes := make([]string, 0, nodeMemoryFillTables+2)
 		probes = append(probes, smallSQL, largeSQL)
 		for table := range nodeMemoryFillTables {
-			probes = append(probes, fmt.Sprintf("SELECT count(*) FROM nm%02d", 2+table))
+			probes = append(probes, fillScanSQL(table))
 		}
 		for _, address := range cluster.pg {
 			for _, sql := range probes {
@@ -521,28 +530,56 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 		return highest
 	}
 
-	// Calibration. Written pages stay resident page cache across a restart
-	// (the store reopens them), so each fill batch raises every node's idle
-	// sample by a steady amount on any machine: the slope measured here. The
-	// reader load adds a transient on top: the loaded sample.
+	// Calibration. After each restart settle() runs fillScanSQL over every fill
+	// table so its written overflow pages are faulted into resident PageCache
+	// memory, giving a steady per-batch RSS slope across restarts. If 100
+	// batches do not yet raise max idle RSS by at least 8 MiB (for example due
+	// to leaner memory use or startup heap variance), calibration appends
+	// additional fill rounds before measuring loaded RSS.
 	fill(100)
 	cluster.restart(t, ctx, calibrationBound)
 	settle()
 	idleBefore := steady(fmt.Sprintf("idle after %d fill batches", fillBatches))
-	const slopeBatches = 100
-	fill(slopeBatches)
-	cluster.restart(t, ctx, calibrationBound)
-	settle()
-	idle := steady(fmt.Sprintf("idle after %d fill batches", fillBatches))
+	baseFillBatches := fillBatches
+	const (
+		slopeBatches    = 100
+		maxSlopeRounds  = 3
+		minPressureGain = 8 << 20
+	)
+	var (
+		idle  []float64
+		slope float64
+		gain  float64
+	)
+	for round := range maxSlopeRounds {
+		fill(slopeBatches)
+		cluster.restart(t, ctx, calibrationBound)
+		settle()
+		idle = steady(fmt.Sprintf("idle after %d fill batches", fillBatches))
+		measuredBatches := float64(fillBatches - baseFillBatches)
+		gain = 0
+		slope = 0
+		for node := range idle {
+			delta := idle[node] - idleBefore[node]
+			if delta > gain {
+				gain = delta
+				slope = delta / measuredBatches
+			}
+		}
+		if gain >= minPressureGain {
+			break
+		}
+		if round+1 < maxSlopeRounds {
+			t.Logf("calibration round %d/%d: %d fill batches raised max idle memory by %.0f bytes (%.0f -> %.0f), adding %d more batches",
+				round+1, maxSlopeRounds, fillBatches-baseFillBatches, gain, idleBefore, idle, slopeBatches)
+		}
+	}
 	stopCalibration := load()
 	loaded := steady("loaded")
 	stopCalibration()
-	slope := 0.0
-	for node := range idle {
-		slope = max(slope, (idle[node]-idleBefore[node])/slopeBatches)
-	}
-	if slope*slopeBatches < 8<<20 {
-		t.Fatalf("cannot create memory pressure on this machine: %d fill batches raised idle memory from %.0f to %.0f", slopeBatches, idleBefore, idle)
+	if gain < minPressureGain {
+		t.Fatalf("cannot create memory pressure on this machine: %d fill batches raised idle memory from %.0f to %.0f",
+			fillBatches-baseFillBatches, idleBefore, idle)
 	}
 	// The bound sits above everything the load alone reached and above every
 	// idle sample by more than the 1/16 clear band, so no node starts tripped
