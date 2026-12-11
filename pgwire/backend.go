@@ -146,6 +146,16 @@ type BackendSessionReadPolicySetter interface {
 	SetReadStaleness(time.Duration) error
 }
 
+// BackendSessionTransactionChecker is optionally implemented by a
+// BackendSession whose active transaction may be asynchronously aborted by a
+// background coordinator reaper (for example IdleTimeout / MaxLifetime).
+// pgwire calls CheckTransaction before executing non-COMMIT/non-ROLLBACK
+// statements inside an open transaction block so even wire-handled statements
+// such as SELECT 1 or SHOW report expiration promptly.
+type BackendSessionTransactionChecker interface {
+	CheckTransaction() error
+}
+
 // DefaultReadStaleness is the vibedb.read_staleness a session starts with.
 const DefaultReadStaleness = 3 * time.Second
 

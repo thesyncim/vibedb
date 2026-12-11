@@ -31,6 +31,14 @@ const (
 	observabilityShutdownTimeout   = 5 * time.Second
 )
 
+// InteractiveTxnMetricsSnapshot reports live interactive distributed
+// transaction coordinator counters for Prometheus exposition.
+type InteractiveTxnMetricsSnapshot struct {
+	Active int
+	Begun  uint64
+	Reaped uint64
+}
+
 // ObservabilitySource provides live gateway state to the HTTP observability
 // handler (/healthz, /readyz, /metrics). All callbacks must be safe for
 // concurrent invocation and non-blocking.
@@ -44,6 +52,7 @@ type ObservabilitySource struct {
 	ControllerLease func() controllerlease.Status
 	ResourceGuard   func() resourceguard.Snapshot
 	PGWire          func() pgwire.MetricsSnapshot
+	InteractiveTxn  func() InteractiveTxnMetricsSnapshot
 	DurableRequests func() gateway.DurableRequestStallSnapshot
 	TxnRecovery     func() gateway.DurableRequestRecoverySnapshot
 	// NodeMetrics appends node-owned metric families (for example the Raft
@@ -152,6 +161,9 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 		writePrometheusNodeMemoryMetrics(&buf, nodemem.Installed(), pgSessions)
 		if src.PGWire != nil {
 			writePrometheusPGWireMetrics(&buf, src.PGWire())
+		}
+		if src.InteractiveTxn != nil {
+			writePrometheusInteractiveTxnMetrics(&buf, src.InteractiveTxn())
 		}
 		writePrometheusClusterVersionMetrics(&buf, clusterversion.LocalNodeVersion())
 		writePrometheusTLSMetrics(&buf, src.TLS)
@@ -486,6 +498,20 @@ func writePrometheusPGWireMetrics(buf *bytes.Buffer, m pgwire.MetricsSnapshot) {
 	buf.WriteString("# HELP vibedb_pgwire_statement_exec_seconds_total Cumulative SQL statement execution time in seconds recorded by pg_stat_statements.\n")
 	buf.WriteString("# TYPE vibedb_pgwire_statement_exec_seconds_total counter\n")
 	fmt.Fprintf(buf, "vibedb_pgwire_statement_exec_seconds_total %s\n", strconv.FormatFloat(float64(m.StatementExecNanosTotal)/1e9, 'f', -1, 64))
+}
+
+func writePrometheusInteractiveTxnMetrics(buf *bytes.Buffer, m InteractiveTxnMetricsSnapshot) {
+	buf.WriteString("# HELP vibedb_distributed_txn_active Currently active interactive distributed transactions.\n")
+	buf.WriteString("# TYPE vibedb_distributed_txn_active gauge\n")
+	fmt.Fprintf(buf, "vibedb_distributed_txn_active %d\n", m.Active)
+
+	buf.WriteString("# HELP vibedb_distributed_txn_begun_total Cumulative interactive distributed transactions started.\n")
+	buf.WriteString("# TYPE vibedb_distributed_txn_begun_total counter\n")
+	fmt.Fprintf(buf, "vibedb_distributed_txn_begun_total %d\n", m.Begun)
+
+	buf.WriteString("# HELP vibedb_distributed_txn_reaped_total Cumulative interactive distributed transactions aborted by the expiration reaper.\n")
+	buf.WriteString("# TYPE vibedb_distributed_txn_reaped_total counter\n")
+	fmt.Fprintf(buf, "vibedb_distributed_txn_reaped_total %d\n", m.Reaped)
 }
 
 func startGatewayObservabilityHTTP(

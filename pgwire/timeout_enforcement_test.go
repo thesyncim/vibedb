@@ -80,3 +80,116 @@ func TestIdleInTransactionSessionTimeoutEnforced(t *testing.T) {
 		t.Fatalf("expected idle-in-transaction timeout message, got %q", body)
 	}
 }
+
+func TestIdleInTransactionSessionTimeoutGUCFormatsAndValidation(t *testing.T) {
+	c := connect(t)
+
+	if got := rowsOf(t, c.query(`SHOW idle_in_transaction_session_timeout`)); len(got) != 1 || string(got[0][0]) != "0" {
+		t.Fatalf("initial SHOW idle_in_transaction_session_timeout = %v, want [[0]]", got)
+	}
+
+	// Accept standard PostgreSQL duration units, bare milliseconds, and zero forms.
+	for _, tc := range []struct {
+		set  string
+		show string
+	}{
+		{`'5s'`, "5s"},
+		{`5000`, "5000"},
+		{`'5000ms'`, "5000ms"},
+		{`'2min'`, "2min"},
+		{`'1h'`, "1h"},
+		{`'1d'`, "1d"},
+		{`0`, "0"},
+		{`'0ms'`, "0ms"},
+		{`'0s'`, "0s"},
+	} {
+		if got := commandTagOf(t, c.query(`SET idle_in_transaction_session_timeout = `+tc.set)); got != "SET" {
+			t.Fatalf("SET %s: tag = %q, want SET", tc.set, got)
+		}
+		if got := rowsOf(t, c.query(`SHOW idle_in_transaction_session_timeout`)); len(got) != 1 || string(got[0][0]) != tc.show {
+			t.Fatalf("SHOW after SET %s = %q, want %q", tc.set, got, tc.show)
+		}
+	}
+
+	// SET LOCAL reverts at transaction end (COMMIT or ROLLBACK).
+	if got := commandTagOf(t, c.query(`SET idle_in_transaction_session_timeout = '30s'`)); got != "SET" {
+		t.Fatalf("SET 30s: %q", got)
+	}
+	if got := commandTagOf(t, c.query(`BEGIN`)); got != "BEGIN" {
+		t.Fatalf("BEGIN: %q", got)
+	}
+	if got := commandTagOf(t, c.query(`SET LOCAL idle_in_transaction_session_timeout = '2s'`)); got != "SET" {
+		t.Fatalf("SET LOCAL: %q", got)
+	}
+	if got := rowsOf(t, c.query(`SHOW idle_in_transaction_session_timeout`)); len(got) != 1 || string(got[0][0]) != "2s" {
+		t.Fatalf("SHOW inside tx = %q, want 2s", got)
+	}
+	if got := commandTagOf(t, c.query(`COMMIT`)); got != "COMMIT" {
+		t.Fatalf("COMMIT: %q", got)
+	}
+	if got := rowsOf(t, c.query(`SHOW idle_in_transaction_session_timeout`)); len(got) != 1 || string(got[0][0]) != "30s" {
+		t.Fatalf("SHOW after COMMIT = %q, want 30s", got)
+	}
+
+	if got := commandTagOf(t, c.query(`RESET idle_in_transaction_session_timeout`)); got != "RESET" && got != "SET" {
+		t.Fatalf("RESET: %q", got)
+	}
+	if got := rowsOf(t, c.query(`SHOW idle_in_transaction_session_timeout`)); len(got) != 1 || string(got[0][0]) != "0" {
+		t.Fatalf("SHOW after RESET = %q, want 0", got)
+	}
+
+	// Invalid and int64-Duration-overflowing values fail closed with SQLSTATE 22023.
+	invalidValues := []string{
+		`'-1s'`, `-10`, `'abc'`, `'1.5s'`, `''`, `'5sec'`,
+		`'9223372036854775807'`, `'9223372036854775s'`, `'106751991167301d'`,
+	}
+	for _, val := range invalidValues {
+		expectError(t, c.query(`SET idle_in_transaction_session_timeout = `+val), sqlstateInvalidParameterValue)
+		expectError(t, c.query(`SET statement_timeout = `+val), sqlstateInvalidParameterValue)
+	}
+}
+
+func TestServerDefaultIdleInTxAndStatementTimeouts(t *testing.T) {
+	// Negative server defaults are rejected by NewServer.
+	db := testDatabase(t, "users", corpus)
+	for _, opts := range []Options{
+		{Auth: Trust(), IdleInTransactionSessionTimeout: -time.Millisecond},
+		{Auth: Trust(), StatementTimeout: -time.Millisecond},
+	} {
+		if _, err := NewServer(db, opts); err == nil {
+			t.Fatalf("NewServer accepted negative timeout %+v", opts)
+		}
+	}
+
+	srv := newTestServer(t, Options{
+		IdleInTransactionSessionTimeout: 40 * time.Millisecond,
+		StatementTimeout:                15 * time.Millisecond,
+	})
+	c := dial(t, srv)
+	c.startup(map[string]string{"user": "alice", "database": "appdb"})
+
+	if got := rowsOf(t, c.query(`SHOW idle_in_transaction_session_timeout`)); len(got) != 1 || string(got[0][0]) != "40ms" {
+		t.Fatalf("SHOW idle_in_transaction_session_timeout = %q, want 40ms", got)
+	}
+	if got := rowsOf(t, c.query(`SHOW statement_timeout`)); len(got) != 1 || string(got[0][0]) != "15ms" {
+		t.Fatalf("SHOW statement_timeout = %q, want 15ms", got)
+	}
+
+	// Override with 0, then RESET restores server defaults.
+	if got := commandTagOf(t, c.query(`SET idle_in_transaction_session_timeout = 0`)); got != "SET" {
+		t.Fatalf("SET 0: %q", got)
+	}
+	if got := commandTagOf(t, c.query(`RESET idle_in_transaction_session_timeout`)); got != "RESET" && got != "SET" {
+		t.Fatalf("RESET: %q", got)
+	}
+	if got := rowsOf(t, c.query(`SHOW idle_in_transaction_session_timeout`)); len(got) != 1 || string(got[0][0]) != "40ms" {
+		t.Fatalf("SHOW after RESET = %q, want 40ms", got)
+	}
+
+	// Server default idle_in_transaction_session_timeout applies without explicit SET.
+	if got := commandTagOf(t, c.query(`BEGIN`)); got != "BEGIN" {
+		t.Fatalf("BEGIN: %q", got)
+	}
+	time.Sleep(80 * time.Millisecond)
+	expectFatalThenEOF(t, c, sqlstateIdleInTransactionTimeout, "idle-in-transaction timeout")
+}

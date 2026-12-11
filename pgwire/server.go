@@ -134,6 +134,20 @@ type Options struct {
 	// session can change its own value with SET.
 	IdleSessionTimeout time.Duration
 
+	// IdleInTransactionSessionTimeout is the server default of the
+	// idle_in_transaction_session_timeout session parameter: how long a
+	// session inside a transaction block may wait for its next message before
+	// its open transaction is rolled back and the session is terminated with
+	// FATAL 25P03. Zero, the default, disables the per-session idle limit, as
+	// in PostgreSQL. A session can change its own value with SET.
+	IdleInTransactionSessionTimeout time.Duration
+
+	// StatementTimeout is the server default of the statement_timeout session
+	// parameter: how long a single statement may run before it is canceled
+	// with SQLSTATE 57014. Zero, the default, imposes no statement deadline,
+	// as in PostgreSQL. A session can change its own value with SET.
+	StatementTimeout time.Duration
+
 	// MessageReadTimeout bounds the transfer of one frontend message once its
 	// first byte has arrived, and the wait for the next message inside a COPY
 	// FROM STDIN stream. It is what cuts off a client that sends half a
@@ -289,6 +303,12 @@ func NewServerWithBackend(backend Backend, opts Options) (*Server, error) {
 	}
 	if opts.IdleSessionTimeout < 0 {
 		return nil, errors.New("pgwire: IdleSessionTimeout must be >= 0")
+	}
+	if opts.IdleInTransactionSessionTimeout < 0 {
+		return nil, errors.New("pgwire: IdleInTransactionSessionTimeout must be >= 0")
+	}
+	if opts.StatementTimeout < 0 {
+		return nil, errors.New("pgwire: StatementTimeout must be >= 0")
 	}
 	if opts.MessageReadTimeout < 0 {
 		return nil, errors.New("pgwire: MessageReadTimeout must be >= 0")

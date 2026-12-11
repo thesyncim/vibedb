@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -571,6 +572,9 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	if s.state == driver.SessionFailedTransaction {
 		return nil, driver.ErrTransactionFailed
 	}
+	if s.distTx != nil && s.distTx.Expired() {
+		return nil, distributedtxn.ErrTransactionExpired
+	}
 	// Inside an explicit transaction every write is staged in the interactive
 	// transaction or refused there. Nothing falls back to the autocommit path:
 	// a statement committed by itself would survive the block's ROLLBACK.
@@ -685,7 +689,7 @@ func computeDirectReturningLosesRows(statement *sqlast.Statement, snapshot *Snap
 	return false
 }
 
-func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args []any) (*Result, error) {
+func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args []any) (out *Result, err error) {
 	s := p.session
 	if len(args) != p.params {
 		return nil, ErrPlanParameters
@@ -696,17 +700,20 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 	s.paramTextBuf = s.paramTextBuf[:0]
 	params := make([]shardservice.Param, len(args))
 	for i, value := range args {
-		var err error
-		params[i], err = postgresWriteParamInto(value, p.ParamKind(i) == driver.ParamDocument, &s.paramTextBuf)
-		if err != nil {
-			return nil, err
+		var perr error
+		params[i], perr = postgresWriteParamInto(value, p.ParamKind(i) == driver.ParamDocument, &s.paramTextBuf)
+		if perr != nil {
+			return nil, perr
 		}
 	}
-	ctx, err := s.beginStatement(ctx)
+	ctx, err = s.beginStatement(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer s.endStatement()
+	defer func() {
+		err = s.statementError(err)
+		s.endStatement()
+	}()
 	result, err := s.backend.Write(ctx, s.authority, Query{
 		SQL: p.text, Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
 	})
@@ -755,7 +762,7 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 	return result, nil
 }
 
-func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any) (*Result, error) {
+func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any) (out *Result, err error) {
 	s := p.session
 	if len(args) != p.params {
 		return nil, ErrPlanParameters
@@ -763,12 +770,14 @@ func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args 
 	if s.flag.Canceled() {
 		return nil, query.ErrCanceled
 	}
-	var err error
 	ctx, err = s.beginStatement(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer s.endStatement()
+	defer func() {
+		err = s.statementError(err)
+		s.endStatement()
+	}()
 	if s.state == driver.SessionInTransaction && s.distTx != nil {
 		res, returningDocs, err := s.distTx.ExecSQLWithReturning(ctx, p.text, args)
 		if err != nil {

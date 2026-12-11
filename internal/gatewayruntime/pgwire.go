@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -47,13 +48,15 @@ type PGUserCredential struct {
 //     RequireTLS unconditionally enforced) AND len(Users) > 0; plaintext or
 //     Trust auth on a non-loopback address fails closed.
 type PGEndpointOptions struct {
-	Address        string
-	TLSConfig      *tls.Config
-	Users          []PGUserCredential
-	Database       string
-	MaxConnections int
-	DistributedTxn *distributedtxn.InteractiveCoordinator
-	ViewStore      gateway.DistributedViewStore
+	Address                         string
+	TLSConfig                       *tls.Config
+	Users                           []PGUserCredential
+	Database                        string
+	MaxConnections                  int
+	IdleInTransactionSessionTimeout time.Duration
+	StatementTimeout                time.Duration
+	DistributedTxn                  *distributedtxn.InteractiveCoordinator
+	ViewStore                       gateway.DistributedViewStore
 }
 
 func validatePGEndpointOptions(opts PGEndpointOptions) error {
@@ -71,6 +74,12 @@ func validatePGEndpointOptions(opts PGEndpointOptions) error {
 	}
 	if opts.MaxConnections < 0 || opts.MaxConnections > maxPGMaxConnections {
 		return fmt.Errorf("PostgreSQL MaxConnections %d out of range [0,%d]", opts.MaxConnections, maxPGMaxConnections)
+	}
+	if opts.IdleInTransactionSessionTimeout < 0 {
+		return fmt.Errorf("PostgreSQL IdleInTransactionSessionTimeout %v must be >= 0", opts.IdleInTransactionSessionTimeout)
+	}
+	if opts.StatementTimeout < 0 {
+		return fmt.Errorf("PostgreSQL StatementTimeout %v must be >= 0", opts.StatementTimeout)
 	}
 	seen := make(map[string]struct{}, len(opts.Users))
 	for i, u := range opts.Users {
@@ -145,10 +154,12 @@ func startGatewayPostgreSQLWithOptions(
 	}
 
 	pgOpts := pgwire.Options{
-		Database:       database,
-		MaxConnections: maxConns,
-		MaxResultRows:  100000,
-		MaxResultBytes: shardservice.MaxReplicatedSQLResultBytes,
+		Database:                        database,
+		MaxConnections:                  maxConns,
+		IdleInTransactionSessionTimeout: opts.IdleInTransactionSessionTimeout,
+		StatementTimeout:                opts.StatementTimeout,
+		MaxResultRows:                   100000,
+		MaxResultBytes:                  shardservice.MaxReplicatedSQLResultBytes,
 	}
 	if opts.TLSConfig != nil {
 		pgOpts.TLSConfig = opts.TLSConfig.Clone()

@@ -28,6 +28,10 @@ type standaloneOpsFlags struct {
 	controllerLeaseDir string
 	controllerLeaseKey string
 	controllerLeaseTTL time.Duration
+	distTxnIdleTimeout time.Duration
+	distTxnMaxLifetime time.Duration
+	pgIdleInTxTimeout  time.Duration
+	pgStatementTimeout time.Duration
 }
 
 // runServeThroughRuntime is the sole standalone serving entry point. It keeps
@@ -114,11 +118,15 @@ func runServeThroughRuntime(
 	}
 	config := Config{
 		InitialNodeDirectory:     initialNodes,
-		MetricsHTTPListenAddress: ops.metricsHTTPListen,
-		FrontendDrainGracePeriod: ops.frontendDrainGrace,
-		ResourceGuard:            guard,
-		SlowQueryThreshold:       ops.slowQueryThreshold,
-		ControllerLease:          leaseElector,
+		MetricsHTTPListenAddress:          ops.metricsHTTPListen,
+		FrontendDrainGracePeriod:          ops.frontendDrainGrace,
+		ResourceGuard:                     guard,
+		SlowQueryThreshold:                ops.slowQueryThreshold,
+		ControllerLease:                   leaseElector,
+		DistributedTxnIdleTimeout:         ops.distTxnIdleTimeout,
+		DistributedTxnMaxLifetime:         ops.distTxnMaxLifetime,
+		PGIdleInTransactionSessionTimeout: ops.pgIdleInTxTimeout,
+		PGStatementTimeout:                ops.pgStatementTimeout,
 		CatalogPath:          catalog, CatalogRouteSeedPath: routeSeed,
 		DevStaticCatalog: static, DevPlaintext: plaintext,
 		CatalogBootstrapIfMissing: bootstrap,

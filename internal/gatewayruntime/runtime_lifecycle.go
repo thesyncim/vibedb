@@ -17,7 +17,35 @@ import (
 	"github.com/thesyncim/vibedb/pgwire"
 )
 
-const defaultDistributedTxnGCInterval = 5 * time.Second
+const (
+	defaultDistributedTxnGCInterval = 5 * time.Second
+
+	// DefaultDistributedTxnIdleTimeout is the safe production default for
+	// InteractiveCoordinator.IdleTimeout when Config.DistributedTxnIdleTimeout
+	// is zero. It ensures abandoned interactive transactions cannot hold
+	// participant intents, pin SafeGCTimestamp, or stall split/move barriers
+	// indefinitely without disrupting normal interactive clients.
+	DefaultDistributedTxnIdleTimeout = 5 * time.Minute
+
+	// DefaultDistributedTxnMaxLifetime is the safe production default for
+	// InteractiveCoordinator.MaxLifetime when Config.DistributedTxnMaxLifetime
+	// is zero.
+	DefaultDistributedTxnMaxLifetime = 30 * time.Minute
+
+	// DisableDistributedTxnTimeout explicitly disables coordinator-level
+	// IdleTimeout or MaxLifetime expiration in Config.
+	DisableDistributedTxnTimeout = -1
+)
+
+func resolveDistributedTxnTimeout(configured, fallback time.Duration) time.Duration {
+	if configured < 0 {
+		return 0
+	}
+	if configured == 0 {
+		return fallback
+	}
+	return configured
+}
 
 func (runtime *Runtime) runServe() {
 	// Every exit, including partial optional-service startup, cancels and joins
@@ -82,13 +110,15 @@ func (runtime *Runtime) runServe() {
 			}
 		}
 		pg, err := startGatewayPostgreSQLWithOptions(runtime.ctx, PGEndpointOptions{
-			Address:        runtime.config.PGListenAddress,
-			TLSConfig:      runtime.config.PGTLSConfig,
-			Users:          runtime.config.PGUsers,
-			Database:       runtime.config.PGDatabase,
-			MaxConnections: runtime.config.PGMaxConnections,
-			DistributedTxn: distCoord,
-			ViewStore:      viewStore,
+			Address:                         runtime.config.PGListenAddress,
+			TLSConfig:                       runtime.config.PGTLSConfig,
+			Users:                           runtime.config.PGUsers,
+			Database:                        runtime.config.PGDatabase,
+			MaxConnections:                  runtime.config.PGMaxConnections,
+			IdleInTransactionSessionTimeout: runtime.config.PGIdleInTransactionSessionTimeout,
+			StatementTimeout:                runtime.config.PGStatementTimeout,
+			DistributedTxn:                  distCoord,
+			ViewStore:                       viewStore,
 		}, runtime.exec, runtime.config.InternalAuthority, writer.Write, logf, runtime.frontend, runtime.pgDDL)
 		if err != nil {
 			runtime.setServeError(err)
@@ -157,6 +187,16 @@ func (runtime *Runtime) runServe() {
 		obsSrc.NodeMetrics = runtime.config.NodeMetrics
 		if pgMetrics, ok := runtime.pg.(interface{ MetricsSnapshot() pgwire.MetricsSnapshot }); ok {
 			obsSrc.PGWire = pgMetrics.MetricsSnapshot
+		}
+		if runtime.distCoord != nil {
+			coord := runtime.distCoord
+			obsSrc.InteractiveTxn = func() InteractiveTxnMetricsSnapshot {
+				return InteractiveTxnMetricsSnapshot{
+					Active: coord.ActiveTxnCount(),
+					Begun:  coord.BegunTxnCount(),
+					Reaped: coord.ReapedCount(),
+				}
+			}
 		}
 		obsHandler := NewObservabilityHandler(obsSrc)
 		obsSrv, obsLn, obsDone, err := startGatewayObservabilityHTTP(
@@ -241,11 +281,16 @@ func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.Interac
 		return nil, err
 	}
 
+	idleTimeout := resolveDistributedTxnTimeout(runtime.config.DistributedTxnIdleTimeout, DefaultDistributedTxnIdleTimeout)
+	maxLifetime := resolveDistributedTxnTimeout(runtime.config.DistributedTxnMaxLifetime, DefaultDistributedTxnMaxLifetime)
 	distCoord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
 		Clock:        runtime.exec.HLCClock(),
 		Decisions:    decisions,
 		Participants: participantStore,
 		Isolation:    distributedtxn.IsolationSerializable,
+		IdleTimeout:  idleTimeout,
+		MaxLifetime:  maxLifetime,
+		ReapInterval: runtime.config.DistributedTxnReapInterval,
 	})
 	if err != nil {
 		closeOnErr()
@@ -262,6 +307,7 @@ func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.Interac
 	runtime.distDecisionJournal = openedJournal
 	runtime.distParticipants = participantStore
 	runtime.distCoord = distCoord
+	distCoord.StartReaper(runtime.ctx)
 
 	gcInterval := runtime.config.DistributedTxnGCInterval
 	if gcInterval <= 0 {
@@ -340,6 +386,9 @@ func (runtime *Runtime) waitOptionalServices() {
 	if runtime.pg != nil {
 		runtime.setDrainError(runtime.pg.Close())
 	}
+	if runtime.distCoord != nil {
+		runtime.setDrainError(runtime.distCoord.Close())
+	}
 	if runtime.distMVCCGCDone != nil {
 		<-runtime.distMVCCGCDone
 	}
@@ -415,6 +464,9 @@ func (runtime *Runtime) closeResources() error {
 	}
 	if runtime.ddlForwardTLS != nil {
 		err = errors.Join(err, runtime.ddlForwardTLS.Close())
+	}
+	if runtime.distCoord != nil {
+		err = errors.Join(err, runtime.distCoord.Close())
 	}
 	if runtime.distDecisionJournal != nil {
 		err = errors.Join(err, runtime.distDecisionJournal.Close())

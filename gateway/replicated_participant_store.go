@@ -2634,10 +2634,37 @@ func (s *ReplicatedShardParticipantStore) recordResolvedLocked(g *replicatedPart
 	}
 }
 
+// CleanupTxn releases any retained per-transaction SSI read-tracking state for
+// txnID across all tracked shard groups. It is invoked when a transaction
+// finishes without calling ResolveIntent or CommitSingleGroup (for example on
+// read-only commit, rollback, or coordinator expiration reaping).
+func (s *ReplicatedShardParticipantStore) CleanupTxn(txnID uint64) {
+	if s == nil || txnID == 0 {
+		return
+	}
+	s.mu.RLock()
+	if len(s.groups) == 0 {
+		s.mu.RUnlock()
+		return
+	}
+	groups := make([]*replicatedParticipantGroup, 0, len(s.groups))
+	for _, g := range s.groups {
+		groups = append(groups, g)
+	}
+	s.mu.RUnlock()
+
+	for _, g := range groups {
+		g.mu.Lock()
+		g.clearTxnReadsLocked(txnID)
+		g.mu.Unlock()
+	}
+}
+
 // Ensure interface conformance at compile time.
 var (
 	_ distributedtxn.ParticipantStore       = (*ReplicatedShardParticipantStore)(nil)
 	_ distributedtxn.SingleGroupCommitter   = (*ReplicatedShardParticipantStore)(nil)
 	_ distributedtxn.ParticipantKeyScanner  = (*ReplicatedShardParticipantStore)(nil)
 	_ distributedtxn.ParticipantBatchReader = (*ReplicatedShardParticipantStore)(nil)
+	_ distributedtxn.ParticipantTxnCleaner  = (*ReplicatedShardParticipantStore)(nil)
 )

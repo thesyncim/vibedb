@@ -21,7 +21,6 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
-	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -923,19 +922,43 @@ func parsePGMemoryBytes(raw string) (int64, bool) {
 	return n * mult, true
 }
 
+func formatDurationGUCParam(d time.Duration) string {
+	ms := d.Milliseconds()
+	if ms <= 0 && d > 0 {
+		ms = 1
+	}
+	return strconv.FormatInt(ms, 10) + "ms"
+}
+
 // initialParam is the value a fresh session has and RESET restores. Every
-// setting starts at its fixed initial value except idle_session_timeout,
-// whose initial value is the server's IdleSessionTimeout.
+// setting starts at its fixed initial value except the timeout GUCs whose
+// server-level defaults are configured on Server Options.
 func (s *session) initialParam(name string, p *parameter) string {
-	if name == "idle_session_timeout" && s.server.opts.IdleSessionTimeout > 0 {
-		return strconv.FormatInt(s.server.opts.IdleSessionTimeout.Milliseconds(), 10) + "ms"
+	switch name {
+	case "idle_session_timeout":
+		if s.server.opts.IdleSessionTimeout > 0 {
+			return formatDurationGUCParam(s.server.opts.IdleSessionTimeout)
+		}
+	case "idle_in_transaction_session_timeout":
+		if s.server.opts.IdleInTransactionSessionTimeout > 0 {
+			return formatDurationGUCParam(s.server.opts.IdleInTransactionSessionTimeout)
+		}
+	case "statement_timeout":
+		if s.server.opts.StatementTimeout > 0 {
+			return formatDurationGUCParam(s.server.opts.StatementTimeout)
+		}
 	}
 	return p.initial
 }
 
 func (s *session) durationParam(name string) time.Duration {
-	if name == "statement_timeout" {
+	switch name {
+	case "statement_timeout":
 		return s.statementTimeout
+	case "idle_session_timeout":
+		return s.idleSessionTimeout
+	case "idle_in_transaction_session_timeout":
+		return s.idleInTxTimeout
 	}
 	raw, ok := s.params[name]
 	if !ok || raw == "" || raw == "0" {
@@ -1412,6 +1435,19 @@ func (s *session) queryCanceledError() *pgError {
 	return queryCanceled()
 }
 
+// backendError maps a runtime/backend error to a pgError while ensuring a
+// cancellation triggered by statement_timeout (whether surfaced as
+// query.ErrCanceled or context.Canceled from a remote backend) always carries
+// the statement-timeout message, without ever overriding an authoritative
+// non-57014 classification such as 40003 (unknown commit outcome) or 40001.
+func (s *session) backendError(err error, sql string) *pgError {
+	pg := asPGErrorIn(err, sql)
+	if pg != nil && pg.code == sqlstateQueryCanceled && s.wasStatementTimeout() {
+		return statementTimeoutCanceled()
+	}
+	return pg
+}
+
 // startupParameter applies one startup-packet parameter.
 //
 // The four protocol-level names are handled here; everything else goes through
@@ -1591,6 +1627,15 @@ func (s *session) loop() error {
 			}
 			var expired *pgError
 			if errors.As(err, &expired) {
+				if expired.code == sqlstateIdleInTransactionTimeout && s.sql != nil && s.sql.State() != sqldriver.SessionIdle {
+					// Release open transaction state, participant intents, and
+					// MVCC pins immediately before flushing FATAL to a peer
+					// that may no longer be reading.
+					s.closeRuntimePortals()
+					_ = s.sql.Rollback(s.operationContext())
+					s.restoreTxParams(true)
+					s.discardTxNotifications()
+				}
 				return s.die(expired)
 			}
 			return err
@@ -2050,7 +2095,7 @@ func (s *session) prepare(
 ) (*prepared, error) {
 	valid, err := validUTF8Cancelable(text, s.cancelCheck)
 	if err != nil {
-		return nil, asPGErrorIn(err, text)
+		return nil, s.backendError(err, text)
 	}
 	if !valid {
 		return nil, newError(sqlstateCharacterNotInRepertoire,
@@ -2058,7 +2103,7 @@ func (s *session) prepare(
 	}
 	kind, reason, err := classifyCancelable(text, s.cancelCheck)
 	if err != nil {
-		return nil, asPGErrorIn(err, text)
+		return nil, s.backendError(err, text)
 	}
 	p := &prepared{name: name, sql: text, kind: kind}
 	switch kind {
@@ -2072,7 +2117,7 @@ func (s *session) prepare(
 			text, kind, s.cancelCheck,
 		)
 		if err != nil {
-			return nil, asPGErrorIn(err, text)
+			return nil, s.backendError(err, text)
 		}
 		p.txOptions = sqldriver.TxOptions{
 			ReadOnly: mode.readOnly, Isolation: mode.isolation,
@@ -2092,7 +2137,7 @@ func (s *session) prepare(
 			text, kind, s.cancelCheck,
 		)
 		if err != nil {
-			return nil, asPGErrorIn(err, text)
+			return nil, s.backendError(err, text)
 		}
 		p.savepointName = name
 		switch kind {
@@ -2124,7 +2169,7 @@ func (s *session) prepare(
 			cmd, err = parseResetCancelable(text, s.cancelCheck)
 		}
 		if err != nil {
-			return nil, asPGErrorIn(err, text)
+			return nil, s.backendError(err, text)
 		}
 		if !cmd.all && cmd.transaction == nil {
 			if _, _, ok := lookupParameter(cmd.name); !ok {
@@ -2137,7 +2182,7 @@ func (s *session) prepare(
 	case kindShow:
 		name, err := parseShowCancelable(text, s.cancelCheck)
 		if err != nil {
-			return nil, asPGErrorIn(err, text)
+			return nil, s.backendError(err, text)
 		}
 		fixed, err := s.showResult(name)
 		if err != nil {
@@ -2149,7 +2194,7 @@ func (s *session) prepare(
 
 	case kindDiscard:
 		if err := parseDiscardCancelable(text, s.cancelCheck); err != nil {
-			return nil, asPGErrorIn(err, text)
+			return nil, s.backendError(err, text)
 		}
 		p.tag = "DISCARD"
 		return p, nil
@@ -2165,7 +2210,7 @@ func (s *session) prepare(
 	case kindListen:
 		cmd, err := parseListenCancelable(text, s.cancelCheck)
 		if err != nil {
-			return nil, asPGErrorIn(err, text)
+			return nil, s.backendError(err, text)
 		}
 		p.notify = cmd
 		p.tag = "LISTEN"
@@ -2174,7 +2219,7 @@ func (s *session) prepare(
 	case kindUnlisten:
 		cmd, err := parseUnlistenCancelable(text, s.cancelCheck)
 		if err != nil {
-			return nil, asPGErrorIn(err, text)
+			return nil, s.backendError(err, text)
 		}
 		p.notify = cmd
 		p.tag = "UNLISTEN"
@@ -2183,7 +2228,7 @@ func (s *session) prepare(
 	case kindNotify:
 		cmd, err := parseNotifyCancelable(text, s.cancelCheck)
 		if err != nil {
-			return nil, asPGErrorIn(err, text)
+			return nil, s.backendError(err, text)
 		}
 		p.notify = cmd
 		p.tag = "NOTIFY"
@@ -2193,7 +2238,7 @@ func (s *session) prepare(
 	// A SELECT tries pg_notify() and the compatibility shim before the stored-row front end.
 	if kind == kindSelect {
 		if pgCmd, wireParams, ok, err := parsePGNotifySelectCancelable(text, s.cancelCheck); err != nil {
-			return nil, asPGErrorIn(err, text)
+			return nil, s.backendError(err, text)
 		} else if ok {
 			p.kind = kindPGNotify
 			p.pgNotify = pgCmd
@@ -2213,7 +2258,7 @@ func (s *session) prepare(
 			text, s.cancelCheck,
 		)
 		if err != nil {
-			return nil, asPGErrorIn(err, text)
+			return nil, s.backendError(err, text)
 		}
 		if ok {
 			p.fixed, p.cols, p.tag = &fixed, fixed.cols, fixed.tag
@@ -2228,7 +2273,7 @@ func (s *session) prepare(
 		text, s.cancelCheck,
 	)
 	if err != nil {
-		return nil, asPGErrorIn(err, text)
+		return nil, s.backendError(err, text)
 	}
 	// Resolve the one wire namespace before Prepare: a failed Prepare can
 	// poison an embedded transaction and must never be retried in that state.
@@ -2270,7 +2315,7 @@ func (s *session) prepare(
 			}
 			return p, nil
 		}
-		return nil, asPGErrorIn(err, text)
+		return nil, s.backendError(err, text)
 	}
 	p.runtime = runtime
 	p.paramOrder = order
@@ -2564,6 +2609,14 @@ func (s *session) execute(p *portal, limit int32) error {
 		stmt.kind != kindRollbackToSavepoint {
 		return asPGError(sqldriver.ErrTransactionFailed)
 	}
+	if s.sql != nil && s.sql.State() == sqldriver.SessionInTransaction &&
+		stmt.kind != kindCommit && stmt.kind != kindRollback {
+		if checker, ok := s.sql.(BackendSessionTransactionChecker); ok {
+			if err := checker.CheckTransaction(); err != nil {
+				return s.backendError(err, stmt.sql)
+			}
+		}
+	}
 	if s.takeCancel() {
 		return s.queryCanceledError()
 	}
@@ -2683,6 +2736,9 @@ func (s *session) executeTransaction(stmt *prepared) error {
 			s.restoreTxParams(false)
 			s.commitTxNotifications()
 		} else {
+			if s.sql.State() == sqldriver.SessionIdle {
+				s.restoreTxParams(true)
+			}
 			s.discardTxNotifications()
 		}
 		s.implicitExtended = false
@@ -2695,7 +2751,7 @@ func (s *session) executeTransaction(stmt *prepared) error {
 	}
 	pendingCancel := s.takeCancel()
 	if err != nil {
-		return asPGErrorIn(err, stmt.sql)
+		return s.backendError(err, stmt.sql)
 	}
 	if pendingCancel && stmt.kind == kindBegin {
 		return s.cancelSuccessfulBegin(stmt)
@@ -2744,7 +2800,7 @@ func (s *session) executeSavepoint(stmt *prepared) error {
 	}
 	_ = s.takeCancel()
 	if err != nil {
-		return asPGErrorIn(err, stmt.sql)
+		return s.backendError(err, stmt.sql)
 	}
 	s.w.commandComplete(stmt.tag)
 	return nil
@@ -2764,10 +2820,7 @@ func (s *session) executeRuntimeExec(p *portal) error {
 	result, err := p.stmt.runtime.Exec(p.operationContext(), p.args)
 	if err != nil {
 		_ = s.takeCancel()
-		if errors.Is(err, query.ErrCanceled) && !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
-			return s.queryCanceledError()
-		}
-		return asPGErrorIn(err, p.stmt.sql)
+		return s.backendError(err, p.stmt.sql)
 	}
 	if s.takeCancel() {
 		if !runtimeKindIsDDL(kind) && !autocommitWrites(s.sql) &&
@@ -3282,10 +3335,12 @@ func (s *session) drainDirectPending() error {
 			resErr := item.pooled.resErr
 			s.directPool <- item.pooled
 			if resErr != nil {
-				if errors.Is(resErr, context.DeadlineExceeded) {
-					resErr = statementTimeoutCanceled()
-				} else if errors.Is(resErr, context.Canceled) {
-					resErr = s.queryCanceledError()
+				if !isUnknownOutcomeError(resErr) {
+					if errors.Is(resErr, context.DeadlineExceeded) {
+						resErr = statementTimeoutCanceled()
+					} else if errors.Is(resErr, context.Canceled) {
+						resErr = s.queryCanceledError()
+					}
 				}
 				pg, ok := classifiedProtocolError(asPGErrorIn(resErr, item.text))
 				if !ok {
@@ -3439,10 +3494,7 @@ func (s *session) executeRuntimeQuery(p *portal, limit int32) error {
 		p.execStart = time.Now()
 		if err := s.startRuntime(p); err != nil {
 			_ = s.takeCancel()
-			if errors.Is(err, query.ErrCanceled) {
-				return s.queryCanceledError()
-			}
-			return asPGErrorIn(err, p.stmt.sql)
+			return s.backendError(err, p.stmt.sql)
 		}
 		if s.takeCancel() {
 			cancelPortal(p)

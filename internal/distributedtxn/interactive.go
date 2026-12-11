@@ -306,6 +306,31 @@ func (c *InteractiveCoordinator) ReapedCount() uint64 {
 	return c.reapedCount.Load()
 }
 
+// IdleTimeout returns the configured interactive transaction idle timeout (0 if disabled).
+func (c *InteractiveCoordinator) IdleTimeout() time.Duration {
+	if c == nil {
+		return 0
+	}
+	return c.cfg.IdleTimeout
+}
+
+// MaxLifetime returns the configured interactive transaction maximum lifetime (0 if disabled).
+func (c *InteractiveCoordinator) MaxLifetime() time.Duration {
+	if c == nil {
+		return 0
+	}
+	return c.cfg.MaxLifetime
+}
+
+func (c *InteractiveCoordinator) cleanupParticipantTxn(txnID uint64) {
+	if c == nil || txnID == 0 {
+		return
+	}
+	if cleaner, ok := c.cfg.Participants.(ParticipantTxnCleaner); ok {
+		cleaner.CleanupTxn(txnID)
+	}
+}
+
 // StartReaper starts an optional background goroutine that periodically sweeps
 // expired transactions via ReapExpiredContext until ctx is canceled or Close is
 // called. Calling StartReaper when neither IdleTimeout nor MaxLifetime is
@@ -444,6 +469,7 @@ func (c *InteractiveCoordinator) ReapExpiredContext(ctx context.Context, now tim
 		if len(dirtyGroups) > 0 {
 			_ = c.resolveAllParticipants(ctx, dirtyGroups, tx.id, hlc.Timestamp{}, false)
 		}
+		c.cleanupParticipantTxn(tx.id)
 		c.reapedCount.Add(1)
 		reaped++
 	}
@@ -919,6 +945,12 @@ type InteractiveTxn struct {
 	writeKeys  int
 	readKeys   int
 	writeBytes int64
+}
+
+// Expired reports whether the transaction was aborted by the coordinator
+// reaper after exceeding IdleTimeout or MaxLifetime.
+func (t *InteractiveTxn) Expired() bool {
+	return t != nil && txnLifecycleState(t.state.Load()) == txnExpired
 }
 
 func (t *InteractiveTxn) checkActiveLocked() error {
@@ -1633,6 +1665,7 @@ func (t *InteractiveTxn) Rollback(ctx context.Context) error {
 		t.clearLocalStateLocked()
 		t.state.Store(uint32(txnAborted))
 		t.coord.unregisterActive(t.id)
+		t.coord.cleanupParticipantTxn(t.id)
 		return nil
 	}
 }
@@ -1670,6 +1703,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	if t.writeKeys == 0 || t.ws == nil {
 		t.clearLocalStateLocked()
 		t.state.Store(uint32(txnCommitted))
+		t.coord.cleanupParticipantTxn(t.id)
 		return t.readCut.ReadTS, nil
 	}
 
@@ -1732,6 +1766,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	if err := t.coord.cfg.Decisions.PutDecision(ctx, pendingRec); err != nil {
 		t.clearLocalStateLocked()
 		t.state.Store(uint32(txnAborted))
+		t.coord.cleanupParticipantTxn(t.id)
 		return hlc.Timestamp{}, err
 	}
 

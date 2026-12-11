@@ -119,12 +119,14 @@ type Config struct {
 	// is empty; non-loopback addresses require both PGTLSConfig and PGUsers
 	// (SCRAM-SHA-256 with explicit per-user SQL capability subsets). Its
 	// journals are derived from CatalogSessionJournal.
-	PGListenAddress  string
-	PGDDLSocket      string
-	PGTLSConfig      *tls.Config
-	PGUsers          []PGUserCredential
-	PGDatabase       string
-	PGMaxConnections int
+	PGListenAddress                   string
+	PGDDLSocket                       string
+	PGTLSConfig                       *tls.Config
+	PGUsers                           []PGUserCredential
+	PGDatabase                        string
+	PGMaxConnections                  int
+	PGIdleInTransactionSessionTimeout time.Duration
+	PGStatementTimeout                time.Duration
 	// Optional HTTP observability endpoint serving /healthz, /readyz, and
 	// Prometheus /metrics. Loopback-only unless MetricsHTTPTLSConfig is set.
 	MetricsHTTPListenAddress string
@@ -210,11 +212,14 @@ type Config struct {
 	BackupMaxArtifacts     int
 	BackupMaxArtifactBytes uint64
 	BackupMaxDiskBytes     uint64
-	ControllerInterval        time.Duration
-	FrontendDrainGracePeriod  time.Duration
-	DistributedTxnGCInterval  time.Duration
-	DistributedTxnGCRetention time.Duration
-	SchemaRolloutPlan         string
+	ControllerInterval         time.Duration
+	FrontendDrainGracePeriod   time.Duration
+	DistributedTxnGCInterval   time.Duration
+	DistributedTxnGCRetention  time.Duration
+	DistributedTxnIdleTimeout  time.Duration
+	DistributedTxnMaxLifetime  time.Duration
+	DistributedTxnReapInterval time.Duration
+	SchemaRolloutPlan          string
 	SchemaRolloutOnce         bool
 
 	Logf func(format string, args ...any)
@@ -581,6 +586,15 @@ func (config Config) validate() error {
 	if config.FrontendDrainGracePeriod < 0 {
 		return fmt.Errorf("%w: FrontendDrainGracePeriod cannot be negative", ErrInvalidConfig)
 	}
+	if config.DistributedTxnReapInterval < 0 {
+		return fmt.Errorf("%w: DistributedTxnReapInterval cannot be negative", ErrInvalidConfig)
+	}
+	if config.PGIdleInTransactionSessionTimeout < 0 {
+		return fmt.Errorf("%w: PGIdleInTransactionSessionTimeout cannot be negative", ErrInvalidConfig)
+	}
+	if config.PGStatementTimeout < 0 {
+		return fmt.Errorf("%w: PGStatementTimeout cannot be negative", ErrInvalidConfig)
+	}
 	if config.MaxNativeReadConcurrency <= 0 || config.MaxNativeReadConcurrency > gateway.AbsoluteMaxReplicatedReadConcurrency ||
 		config.MaxNativeReadBytes == 0 || config.MaxNativeReadBytes > gateway.AbsoluteMaxReplicatedReadInFlight ||
 		config.MaxNativeScatterConcurrency <= 0 || config.MaxNativeScatterConcurrency > gateway.AbsoluteMaxReplicatedScatterConcurrency {
@@ -588,11 +602,13 @@ func (config Config) validate() error {
 	}
 	if config.PGListenAddress != "" {
 		if err := validatePGEndpointOptions(PGEndpointOptions{
-			Address:        config.PGListenAddress,
-			TLSConfig:      config.PGTLSConfig,
-			Users:          config.PGUsers,
-			Database:       config.PGDatabase,
-			MaxConnections: config.PGMaxConnections,
+			Address:                         config.PGListenAddress,
+			TLSConfig:                       config.PGTLSConfig,
+			Users:                           config.PGUsers,
+			Database:                        config.PGDatabase,
+			MaxConnections:                  config.PGMaxConnections,
+			IdleInTransactionSessionTimeout: config.PGIdleInTransactionSessionTimeout,
+			StatementTimeout:                config.PGStatementTimeout,
 		}); err != nil {
 			return fmt.Errorf("%w: PostgreSQL endpoint: %v", ErrInvalidConfig, err)
 		}
