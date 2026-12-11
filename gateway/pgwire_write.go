@@ -37,6 +37,7 @@ type postgresWriteStatement struct {
 	returning                 *query.Statement
 	directReturningLoses      bool
 	distributedTxCompatible   bool
+	requireDistributedTx      bool
 	paramTypes                []driver.ParamType
 	catalogGeneration         uint64
 	closed                    bool
@@ -49,7 +50,7 @@ type postgresWriteStatement struct {
 // type sidecar. Any future path that adds one of those fields must return
 // false, preserving pgwire's conservative prepared-shape charge.
 func (p *postgresWriteStatement) RetainedBytes() (bytes int, ok bool) {
-	if p == nil || p.closed || p.compiled != nil || p.returning != nil || p.documents != nil || p.paramTypes != nil {
+	if p == nil || p.closed || p.compiled != nil || p.returning != nil || p.documents != nil || p.paramTypes != nil || p.requireDistributedTx {
 		return 0, false
 	}
 	if len(p.text) > int(^uint(0)>>1)-int(unsafe.Sizeof(*p)) {
@@ -81,9 +82,13 @@ func (s *postgresSession) prepareWrite(
 	if parsed.Kind != sqlast.KindInsert && parsed.Kind != sqlast.KindUpdate && parsed.Kind != sqlast.KindDelete {
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "RF3 PostgreSQL supports INSERT, UPDATE and DELETE")
 	}
+	requireDistributedTx := false
 	if parsed.Kind == sqlast.KindInsert && parsed.ReturnsRows() &&
 		(parsed.Insert.OnConflictDoNothing || parsed.Insert.OnConflictUpdate != nil) {
-		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "RF3 PostgreSQL ON CONFLICT with RETURNING is not supported")
+		if s.backend.DistributedTxn == nil {
+			return nil, sqlast.NewFeatureNotSupportedError(text, 0, "RF3 PostgreSQL ON CONFLICT with RETURNING is not supported")
+		}
+		requireDistributedTx = true
 	}
 	var insertSelectSQL string
 	var insertColumns []string
@@ -105,17 +110,14 @@ func (s *postgresSession) prepareWrite(
 			}
 		}
 	}
-	if s.backend.DistributedTxn != nil && s.backend.Write == nil && parsed.Kind == sqlast.KindInsert && parsed.Insert.OnConflictUpdate != nil {
-		return nil, sqlast.NewFeatureNotSupportedError(
-			text, replicatedSQLConflictActionPosition(parsed.Insert),
-			"distributed interactive INSERT does not support ON CONFLICT DO UPDATE",
-		)
-	}
 	if parsed.Kind == sqlast.KindInsert && !replicatedConflictActionSupported(parsed.Insert.OnConflictUpdate) {
-		return nil, sqlast.NewFeatureNotSupportedError(
-			text, replicatedSQLConflictActionPosition(parsed.Insert),
-			"RF3 PostgreSQL ON CONFLICT requires branch-aware replicated writes",
-		)
+		if s.backend.DistributedTxn == nil {
+			return nil, sqlast.NewFeatureNotSupportedError(
+				text, replicatedSQLConflictActionPosition(parsed.Insert),
+				"RF3 PostgreSQL ON CONFLICT requires branch-aware replicated writes",
+			)
+		}
+		requireDistributedTx = true
 	}
 	var returningStmt *query.Statement
 	if parsed.ReturnsRows() {
@@ -150,7 +152,18 @@ func (s *postgresSession) prepareWrite(
 	// The catalog prepare below compiles routing only and never analyzes scalar
 	// input types. The typed DML compile above is the sole semantic authority.
 	if insertSelectSQL != "" {
-		if _, _, err := s.backend.Executor.prepareCatalogWithRefresh(ctx, insertSelectSQL); err != nil {
+		if coordinatorHasPhysicalReferences(parsed.Insert.Source) {
+			if _, _, err := s.backend.Executor.prepareCatalogWithRefresh(ctx, insertSelectSQL); err != nil {
+				if compiled != nil {
+					compiled.Release()
+				}
+				if returningStmt != nil {
+					returningStmt.Release()
+				}
+				return nil, err
+			}
+		}
+		if err := s.backend.Executor.validateDistributedWriteTables(ctx, parsed); err != nil {
 			if compiled != nil {
 				compiled.Release()
 			}
@@ -160,13 +173,26 @@ func (s *postgresSession) prepareWrite(
 			return nil, err
 		}
 	} else if _, err := s.backend.Executor.validateCatalogPrepare(ctx, text); err != nil {
-		if compiled != nil {
-			compiled.Release()
+		if s.backend.DistributedTxn != nil && distributedWriteCanBypassCatalogPrepareErr(parsed, err) {
+			if tableErr := s.backend.Executor.validateDistributedWriteTables(ctx, parsed); tableErr != nil {
+				if compiled != nil {
+					compiled.Release()
+				}
+				if returningStmt != nil {
+					returningStmt.Release()
+				}
+				return nil, tableErr
+			}
+			requireDistributedTx = true
+		} else {
+			if compiled != nil {
+				compiled.Release()
+			}
+			if returningStmt != nil {
+				returningStmt.Release()
+			}
+			return nil, err
 		}
-		if returningStmt != nil {
-			returningStmt.Release()
-		}
-		return nil, err
 	}
 	var catalogGeneration uint64
 	directReturningLoses := false
@@ -174,6 +200,10 @@ func (s *postgresSession) prepareWrite(
 		catalogGeneration = snapshot.Generation()
 		if returningStmt != nil {
 			directReturningLoses = computeDirectReturningLosesRows(parsed, snapshot)
+		}
+		if s.backend.DistributedTxn != nil && parsed.Kind == sqlast.KindInsert &&
+			parsed.Insert != nil && parsed.Insert.HasConflictAction() && snapshot.tableHasGlobalIndex(parsed.Table()) {
+			requireDistributedTx = true
 		}
 	}
 	p := &postgresWriteStatement{
@@ -186,9 +216,10 @@ func (s *postgresSession) prepareWrite(
 		returning:               returningStmt,
 		directReturningLoses:    directReturningLoses,
 		distributedTxCompatible: distributedTxDMLShape(parsed, text) == nil,
+		requireDistributedTx:    requireDistributedTx,
 		documents:               documents,
-		paramTypes:           resolvedParameterTypes,
-		catalogGeneration:    catalogGeneration,
+		paramTypes:              resolvedParameterTypes,
+		catalogGeneration:       catalogGeneration,
 	}
 	s.statements[p] = struct{}{}
 	return p, nil
@@ -482,7 +513,7 @@ func (s *postgresSession) retainWrite(statement *postgresWriteStatement) {
 		statement.text == "" || statement.compiled != nil || statement.returning != nil ||
 		statement.documents != nil || statement.paramTypes != nil ||
 		statement.insertSelectSQL != "" || statement.insertColumns != nil ||
-		statement.insertOnConflictDoNothing ||
+		statement.insertOnConflictDoNothing || statement.requireDistributedTx ||
 		len(statement.text) > maxPostgresReadCacheSQLBytes ||
 		statement.params > maxPostgresReadCacheParameters {
 		return
@@ -575,6 +606,10 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	// transaction or refused there. Nothing falls back to the autocommit path:
 	// a statement committed by itself would survive the block's ROLLBACK.
 	if s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil) {
+		return p.execDistributedWrite(ctx, args)
+	}
+	if s.state == driver.SessionIdle && s.backend != nil &&
+		s.backend.DistributedTxn != nil && p.requireDistributedTx {
 		return p.execDistributedWrite(ctx, args)
 	}
 	// The durable autocommit path commits INSERT ... VALUES and exact
@@ -901,4 +936,114 @@ func postgresParameterValue[T any](pointer *T) any {
 		return nil
 	}
 	return *pointer
+}
+
+// distributedWriteCanBypassCatalogPrepareErr reports whether err from the
+// single-shard autocommit catalog prepare is strictly an autocommit-only
+// restriction that DistributedTxSession handles natively (such as omitting a
+// nullable global-index column on INSERT, targeting a UNIQUE global index in
+// ON CONFLICT, or running general ON CONFLICT DO UPDATE assignments).
+func distributedWriteCanBypassCatalogPrepareErr(parsed *sqlast.Statement, err error) bool {
+	if parsed == nil || err == nil {
+		return false
+	}
+	if errors.Is(err, ErrGlobalIndexMaintenanceUnsupported) {
+		return true
+	}
+	if parsed.Kind == sqlast.KindInsert && parsed.Insert != nil {
+		if parsed.Insert.ConflictTarget != nil {
+			var fns *sqlast.FeatureNotSupportedError
+			if errors.As(err, &fns) {
+				return true
+			}
+		}
+		if parsed.Insert.OnConflictUpdate != nil && errors.Is(err, ErrDistributedWriteUnsupported) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Executor) validateDistributedWriteTables(ctx context.Context, parsed *sqlast.Statement) error {
+	if e == nil || e.catalog == nil {
+		return ErrNoCatalog
+	}
+	if parsed == nil {
+		return nil
+	}
+	tables := collectDistributedWritePhysicalTables(parsed)
+	if len(tables) == 0 {
+		return nil
+	}
+	check := func(snapshot *Snapshot) error {
+		if snapshot == nil {
+			return ErrNoCatalog
+		}
+		for _, table := range tables {
+			if _, _, _, ok := snapshot.plannerTableFor(table); !ok {
+				return &PlanError{
+					Table:  table,
+					Reason: "no placement in pinned catalog generation",
+					cause:  ErrTableNotPlaced,
+				}
+			}
+		}
+		return nil
+	}
+	snapshot := e.catalog.Current()
+	err := check(snapshot)
+	if err == nil || !errors.Is(err, ErrTableNotPlaced) {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	staleGeneration := snapshot.Generation()
+	profile := e.profileFor(ClassInteractive)
+	opctx, cancel := context.WithTimeout(ctx, profile.GlobalDeadline)
+	defer cancel()
+	if refreshErr := e.refreshAfterCatalogMiss(opctx, staleGeneration); refreshErr != nil {
+		return preserveCatalogMiss(err, refreshErr)
+	}
+	return check(e.catalog.Current())
+}
+
+func collectDistributedWritePhysicalTables(parsed *sqlast.Statement) []string {
+	if parsed == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, 4)
+	var tables []string
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		tables = append(tables, name)
+	}
+	add(parsed.Table())
+	switch parsed.Kind {
+	case sqlast.KindInsert:
+		if parsed.Insert != nil && parsed.Insert.Source != nil {
+			for _, t := range collectSelectPhysicalTables(parsed.Insert.Source) {
+				add(t)
+			}
+		}
+	case sqlast.KindUpdate:
+		if parsed.Update != nil && parsed.Update.Filter != nil {
+			for _, t := range collectSelectPhysicalTables(parsed.Update.Filter) {
+				add(t)
+			}
+		}
+	case sqlast.KindDelete:
+		if parsed.Delete != nil && parsed.Delete.Filter != nil {
+			for _, t := range collectSelectPhysicalTables(parsed.Delete.Filter) {
+				add(t)
+			}
+		}
+	}
+	return tables
 }

@@ -663,19 +663,22 @@ func TestDistributedPGWireExtendedQueryAndReturning(t *testing.T) {
 }
 
 func TestDistributedPGWireEdgeCases(t *testing.T) {
-	t.Run("OnConflictDoUpdateRejectedCleanly", func(t *testing.T) {
+	t.Run("OnConflictDoUpdateStagedCleanly", func(t *testing.T) {
 		h := newDistributedPGWireTestHarness(t)
 		client := openSQLDiagnosticWireSession(t, h.server)
 
 		wireRequireOK(t, client.query(t, `BEGIN`), 'T')
-		msg := client.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 10) ON CONFLICT (id) DO UPDATE SET n = 20`, h.leftKey))
-		if state := wireErrorSQLState(t, msg); state != "0A000" {
-			t.Fatalf("ON CONFLICT DO UPDATE SQLSTATE = %q, want 0A000", state)
-		}
-		if got := wireReadyStatus(t, msg); got != 'E' {
-			t.Fatalf("ReadyForQuery = %q, want 'E'", got)
+		wireRequireOK(t, client.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 10) ON CONFLICT (id) DO UPDATE SET n = 20`, h.leftKey)), 'T')
+		wireRequireOK(t, client.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 10) ON CONFLICT (id) DO UPDATE SET n = 20`, h.leftKey)), 'T')
+		rows := wireRows(t, client.query(t, fmt.Sprintf(`SELECT id, n FROM messages WHERE id = '%s'`, h.leftKey)))
+		if len(rows) != 1 || rows[0][1] != "20" {
+			t.Fatalf("ON CONFLICT DO UPDATE RYOW rows = %v, want [[%q 20]]", rows, h.leftKey)
 		}
 		wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
+		after := wireRows(t, client.query(t, fmt.Sprintf(`SELECT id, n FROM messages WHERE id = '%s'`, h.leftKey)))
+		if len(after) != 0 {
+			t.Fatalf("rolled back ON CONFLICT DO UPDATE leaked rows: %v", after)
+		}
 	})
 
 	t.Run("StatementAtomicityOnMultiRowInsertFailure", func(t *testing.T) {
