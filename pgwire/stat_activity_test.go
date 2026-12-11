@@ -59,8 +59,12 @@ type readyForQueryHoldConn struct {
 }
 
 func (c *readyForQueryHoldConn) Write(p []byte) (int, error) {
+	// Snapshot armed before Write: net.Pipe delivers ReadyForQuery to the peer
+	// before Write returns, so checking armed afterwards can observe a later
+	// armed.Store(true) from the test goroutine and park startup's write.
+	hold := c.armed.Load() && endsWithReadyForQuery(p)
 	n, err := c.Conn.Write(p)
-	if err == nil && c.armed.Load() && endsWithReadyForQuery(p) {
+	if err == nil && hold {
 		select {
 		case <-c.release:
 		case <-c.stop:
