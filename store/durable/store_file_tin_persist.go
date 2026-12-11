@@ -437,13 +437,28 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, remap []ui
 }
 
 // openTinBase opens the sidecar at path as a reader build that owns its
-// file: the build's last release closes it.
+// file: the build's last release closes it. All embedded "tinF" streams are
+// verified with a full-file CRC32C scan (cold-start / untrusted on-disk open).
 func (c *Collection) openTinBase(
 	path string,
 	expectedStoreID [16]byte,
 	expectedPaths []tinDefSpec,
 ) (*tinSnapshotBuild, error) {
-	build, f, err := openTinSnapshotBuild(path, expectedStoreID, expectedPaths)
+	return c.openTinBaseWithOptions(path, expectedStoreID, expectedPaths, tin.OpenSealedOptions{})
+}
+
+// openTinBaseWithOptions opens the sidecar at path as a reader build with
+// explicit SealedReader open options. Callers must only set SkipFileCRC when
+// reopening a sidecar freshly streamed and fsynced in-process; sidecar
+// metadata CRC32C, StoreID, generation, and declared path validation always
+// remain active.
+func (c *Collection) openTinBaseWithOptions(
+	path string,
+	expectedStoreID [16]byte,
+	expectedPaths []tinDefSpec,
+	opts tin.OpenSealedOptions,
+) (*tinSnapshotBuild, error) {
+	build, f, err := openTinSnapshotBuildWithOptions(path, expectedStoreID, expectedPaths, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -451,12 +466,27 @@ func (c *Collection) openTinBase(
 }
 
 // openTinSnapshotBuild opens a streaming "vdbT" sidecar file without
-// hydrating any posting lists into Go heap. The caller owns the returned
-// *os.File; openTinBase hands it to the reference-counted build.
+// hydrating any posting lists into Go heap, verifying both the sidecar
+// metadata CRC32C and every embedded "tinF" stream's full-file CRC32C. The
+// caller owns the returned *os.File; openTinBase hands it to the
+// reference-counted build.
 func openTinSnapshotBuild(
 	path string,
 	expectedStoreID [16]byte,
 	expectedPaths []tinDefSpec,
+) (*tinSnapshotBuild, *os.File, error) {
+	return openTinSnapshotBuildWithOptions(path, expectedStoreID, expectedPaths, tin.OpenSealedOptions{})
+}
+
+// openTinSnapshotBuildWithOptions opens a streaming "vdbT" sidecar file with
+// explicit SealedReader open options. Sidecar metadata CRC32C, StoreID,
+// generation, path specs, ordinal tables, and stream bounds are always
+// verified regardless of opts.
+func openTinSnapshotBuildWithOptions(
+	path string,
+	expectedStoreID [16]byte,
+	expectedPaths []tinDefSpec,
+	opts tin.OpenSealedOptions,
 ) (*tinSnapshotBuild, *os.File, error) {
 	if path == "" || len(expectedPaths) == 0 {
 		return nil, nil, fmt.Errorf("vibedb: tin sidecar unavailable")
@@ -658,7 +688,7 @@ func openTinSnapshotBuild(
 			return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad stream bounds for %q", p.name))
 		}
 		sec := io.NewSectionReader(f, int64(sOff), int64(sLen))
-		sr, err := tin.OpenSealedAt(sec, int64(sLen))
+		sr, err := tin.OpenSealedAtWithOptions(sec, int64(sLen), opts)
 		if err != nil {
 			return closeOnErr(fmt.Errorf("vibedb: tin sidecar open stream %q: %w", p.name, err))
 		}

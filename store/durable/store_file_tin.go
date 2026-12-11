@@ -270,12 +270,18 @@ func (b *tinSnapshotBuild) ensureIndex(name string) (*tin.Index, error) {
 	sr, ok := b.readers[name]
 	if l := b.layers[name]; l != nil {
 		// A layered view hydrates through its merged stream: the same
-		// documents under the same ordinals, materialized once.
+		// documents under the same ordinals, materialized once. Skip the
+		// full-buffer CRC scan since WriteLayeredStream just produced buf
+		// in-process and MaterializeIndex verifies every block's payloadCRC.
 		var buf bytes.Buffer
 		if _, err := tin.WriteLayeredStream(l, nil, &buf); err != nil {
 			return nil, err
 		}
-		merged, err := tin.OpenSealedAt(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+		merged, err := tin.OpenSealedAtWithOptions(
+			bytes.NewReader(buf.Bytes()),
+			int64(buf.Len()),
+			tin.OpenSealedOptions{SkipFileCRC: true},
+		)
 		if err != nil {
 			return nil, err
 		}
