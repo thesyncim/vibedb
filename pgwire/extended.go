@@ -317,6 +317,9 @@ func (s *session) handleParse() error {
 		_ = s.syncConnMem()
 	}
 	s.statements[ownedName] = stmt
+	if s.typedResults && len(stmt.cols) > 0 && stmt.lowered != "" && stmt.lowered != stmt.sql {
+		s.applyTypedResultColumns(stmt.cols, stmt.lowered)
+	}
 	stmt.pipelineDeferred = directPipelineEligible(s.sql, stmt)
 	if stmt.pipelineDeferred {
 		stmt.pipelineSpec = analyzeDirectPipelineSpec(stmt.lowered)
@@ -637,7 +640,7 @@ func portalCharge(p *portal, m *frontendMessage, stmt *prepared) int {
 		rawBytes += len(raw)
 	}
 	storeBytes = max(storeBytes, rawBytes)
-	decodeBytes := max(cap(p.decodeStore), jsonDecodeReserve(m, stmt))
+	decodeBytes := max(cap(p.decodeStore), paramDecodeReserve(m, stmt))
 	wireArgs := max(len(m.params), cap(p.wireArgs))
 	valueSlots := max(len(m.params), cap(p.valueSlots))
 	args := len(m.params)
@@ -1021,10 +1024,10 @@ func bindArgs(
 	if cap(store) < total {
 		store = make([]byte, 0, total)
 	}
-	// A decoded JSON string is never larger than its wire spelling. Reserve one
-	// contiguous destination before taking any string views, so a later append
-	// cannot move the backing array out from under an earlier argument.
-	decoded := jsonDecodeReserve(m, stmt)
+	// Reserve one contiguous destination before taking any string or Number
+	// views into decodeStore, so a later append cannot move the backing array
+	// out from under an earlier argument.
+	decoded := paramDecodeReserve(m, stmt)
 	if cap(decodeStore) < decoded {
 		decodeStore = make([]byte, 0, decoded)
 	}
@@ -1085,25 +1088,6 @@ func bindArgs(
 		args = append(args, wireArgs[wire-1])
 	}
 	return args, wireArgs, valueSlots, store, decodeStore, nil
-}
-
-// jsonDecodeReserve is an allocation-free upper bound for storage needed to
-// decode declared JSON string parameters. It deliberately reserves for every
-// declared JSON value, not only values that currently begin with a quote: the
-// preflight portal charge must be independent of validation and must reject
-// oversized input before conversion allocates.
-func jsonDecodeReserve(m *frontendMessage, stmt *prepared) int {
-	total := 0
-	for i, raw := range m.params {
-		if stmt.paramKind(i) == sqldriver.ParamDocument {
-			continue
-		}
-		switch stmt.parameterOID(i) {
-		case oidJSON, oidJSONB:
-			total += len(raw)
-		}
-	}
-	return total
 }
 
 func oidAt(oids []int32, i int) int32 {
@@ -1485,6 +1469,18 @@ func bindValue(
 	case oidText, oidVarchar, oidName, oidBPChar:
 		slot.text = text
 		return &slot.text, nil
+	case oidDate:
+		return bindTextDate(raw, slot, decodeStore)
+	case oidTime:
+		return bindTextTime(raw, slot, decodeStore)
+	case oidTimestamp:
+		return bindTextTimestamp(raw, false, slot, decodeStore)
+	case oidTimestamptz:
+		return bindTextTimestamp(raw, true, slot, decodeStore)
+	case oidUUID:
+		return bindTextUUID(raw, slot, decodeStore)
+	case oidBytea:
+		return bindTextBytea(raw, slot, decodeStore)
 	case oidJSON, oidJSONB:
 		return bindJSONScalar(raw, slot, decodeStore)
 	case 0, oidUnknown:
@@ -1638,6 +1634,20 @@ func bindBinary(
 		}
 		slot.text = byteview.String(raw)
 		return &slot.text, nil
+	case oidNumeric:
+		return bindBinaryNumeric(raw, slot, decodeStore)
+	case oidDate:
+		return bindBinaryDate(raw, slot, decodeStore)
+	case oidTime:
+		return bindBinaryTime(raw, slot, decodeStore)
+	case oidTimestamp:
+		return bindBinaryTimestamp(raw, false, slot, decodeStore)
+	case oidTimestamptz:
+		return bindBinaryTimestamp(raw, true, slot, decodeStore)
+	case oidUUID:
+		return bindBinaryUUID(raw, slot, decodeStore)
+	case oidBytea:
+		return bindBinaryBytea(raw, slot, decodeStore)
 	case oidJSON:
 		// json's binary encoding is its text bytes unchanged.
 		return bindJSONScalar(raw, slot, decodeStore)
@@ -1653,7 +1663,7 @@ func bindBinary(
 	return nil, newError(sqlstateFeatureNotSupported, fmt.Sprintf(
 		"this server cannot decode a binary parameter of type OID %d", oid)).
 		withHint("send the parameter in text format, or declare a type this server decodes: " +
-			"bool, int2, int4, int8, float4, float8, text, varchar, json, or jsonb")
+			"bool, int2, int4, int8, float4, float8, numeric, date, time, timestamp, timestamptz, uuid, bytea, text, varchar, json, or jsonb")
 }
 
 func badBinary(name string, size, expected int) error {
