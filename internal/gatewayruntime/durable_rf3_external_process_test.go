@@ -54,11 +54,12 @@ const (
 	durableRF3ExternalForegroundGrace      = 100 * time.Millisecond
 	durableRF3ExternalRetryBackoff         = 10 * time.Millisecond
 	durableRF3ExternalRetryDiagnosticBytes = 4 << 10
-	// The multi-relation profile owns 18 sealed user journals, 12 sealed system
-	// journals, and 12 bounded capture journals. Keep their strict allocation
-	// independently bounded so adding a relation or growing journal geometry
-	// cannot hide inside the whole-tree ceiling.
-	durableRF3ExternalRecoveryFiles         = 42
+	// The multi-relation profile owns 18 sealed user journals and 12 sealed
+	// system journals; split/schema capture collections are lazily materialized
+	// only on capture activation, so idle groups create zero capture journals.
+	// Keep their strict allocation independently bounded so adding a relation
+	// or growing journal geometry cannot hide inside the whole-tree ceiling.
+	durableRF3ExternalRecoveryFiles         = 30
 	durableRF3ExternalRecoveryBudget uint64 = 506 << 20
 	// Node-directory and frontend-drain files at genesis sit ~290MiB above the
 	// original 2188MiB ceiling measured before physical-node scaling.

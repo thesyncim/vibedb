@@ -146,7 +146,7 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	expectedEnvelope, expectedErr := replicatedstate.AppendState(nil, manifest.State)
 	if writeErr != nil || closeErr != nil || currentErr != nil || expectedErr != nil ||
 		!bytes.Equal(currentEnvelope, expectedEnvelope) ||
-		!equalReplicatedActivatedSnapshotImage(current, manifest) {
+		!equalReplicatedActivatedSnapshotImage(current, manifest, core.replicatedCaptureCollection != nil) {
 		return activation, false, errors.Join(
 			fmt.Errorf("%w: durable activation image", ErrReplicatedSnapshotStageProof),
 			writeErr, closeErr, currentErr, expectedErr,
@@ -369,10 +369,15 @@ func equalReplicatedSnapshotImage(
 // A compact singleton seed certifies the fresh user image before its one
 // imported State row is materialized. Its authenticated grammar requires
 // SystemRows=0; a streamed export of the activated image must contain exactly
-// that one row. All other image fields remain exact, and the caller separately
-// compares the canonical State against the authenticated snapshot base.
+// that one row. Similarly, a non-streamed bundle certificate without a
+// materialized capture member represents that absent capture as zero rows plus
+// a zero CaptureImageDigest, whereas a streamed export always authenticates an
+// empty/absent capture with EmptyCaptureImageDigest. All other image fields
+// remain exact, and the caller separately compares the canonical State against
+// the authenticated snapshot base.
 func equalReplicatedActivatedSnapshotImage(
 	current, certified replicatedstate.SnapshotArtifactManifest,
+	hasCapture bool,
 ) bool {
 	if certified.Seeded {
 		if certified.Bundle || current.Seeded || current.Bundle ||
@@ -380,6 +385,19 @@ func equalReplicatedActivatedSnapshotImage(
 			return false
 		}
 		certified.SystemRows = 1
+	}
+	if certified.Bundle && certified.TargetChunkBytes == 0 {
+		if !hasCapture {
+			if certified.CaptureRows != 0 ||
+				certified.CaptureImageDigest != ([32]byte{}) ||
+				current.CaptureRows != 0 ||
+				current.CaptureImageDigest != replicatedstate.EmptyCaptureImageDigest() {
+				return false
+			}
+			certified.CaptureImageDigest = replicatedstate.EmptyCaptureImageDigest()
+		} else if certified.CaptureImageDigest == ([32]byte{}) {
+			return false
+		}
 	}
 	return equalReplicatedSnapshotImage(current, certified)
 }

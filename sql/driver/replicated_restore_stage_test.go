@@ -171,6 +171,47 @@ func TestReplicatedRestoreStageDiscardsAuthorityAndResumesBundle(t *testing.T) {
 	if err := activation.Apply.Close(); err != nil {
 		t.Fatal(err)
 	}
+	targetPath := target.connector.db.path
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Regression: adopt-restored-rf3 reopens a restored multi-relation bundle
+	// (with lazy, unmaterialized capture) via OpenReplicatedShardStoreWithApplyForSettlement,
+	// resumes via ResumeReplicatedSnapshotActivation, and installs the certified
+	// SnapshotBase.
+	reopened, actualApply, err := OpenReplicatedShardStoreWithApplyForSettlement(
+		targetPath, targetIdentity, testReplicatedApplyOptions(),
+	)
+	if err != nil || actualApply != activation.ApplyIdentity {
+		t.Fatalf("OpenReplicatedShardStoreWithApplyForSettlement: apply=%+v want=%+v err=%v", actualApply, activation.ApplyIdentity, err)
+	}
+	defer reopened.Close()
+	certificate, err := replicatedstate.OpenSnapshotBase(activation.SnapshotBase)
+	if err != nil {
+		t.Fatalf("OpenSnapshotBase: %v", err)
+	}
+	restoredStatic, err := replicatedstate.StaticBootstrapForSnapshot(activation.SnapshotBase)
+	if err != nil {
+		t.Fatalf("StaticBootstrapForSnapshot: %v", err)
+	}
+	resumedActivation, resumed, err := reopened.ResumeReplicatedSnapshotActivation(
+		targetIdentity, certificate.Manifest, restoredStatic, testReplicatedApplyOptions(),
+	)
+	if err != nil || !resumed || resumedActivation.ApplyIdentity != activation.ApplyIdentity {
+		t.Fatalf("ResumeReplicatedSnapshotActivation(bundle): resumed=%v apply=%+v err=%v", resumed, resumedActivation.ApplyIdentity, err)
+	}
+	defer resumedActivation.Apply.Close()
+	if _, err := resumedActivation.Apply.InstallSnapshot(activation.SnapshotBase); err != nil {
+		t.Fatalf("resumed bundle InstallSnapshot: %v", err)
+	}
+	reopenedCore := reopened.connector.db
+	reopenedCore.mu.RLock()
+	capCol := reopenedCore.replicatedCaptureCollection
+	reopenedCore.mu.RUnlock()
+	if capCol != nil {
+		t.Fatalf("resumed restored bundle unexpectedly materialized capture collection %p", capCol)
+	}
 }
 
 func TestReplicatedRestoreStageRejectsCorruptArtifact(t *testing.T) {
