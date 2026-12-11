@@ -386,13 +386,19 @@ func (runtime *ShardActionRuntimeDispatcher) ExecuteWitnessedAction(
 	}
 	operation := OperationID(request.Operation)
 	grant, ok := runtime.grants.resolve(operation, request.PlanDigest, payload.Target)
+	catalogMatch := grant.Admission.CatalogGeneration == payload.Catalog &&
+		grant.Admission.CatalogDigest == payload.CatalogDigest &&
+		payload.AdmissionRevision == grant.Admission.CatalogGeneration
+	rebasedReplay := grant.Plan != nil &&
+		payload.Catalog < grant.Admission.CatalogGeneration &&
+		payload.Catalog >= grant.Plan.planSourceGeneration() &&
+		payload.AdmissionRevision == payload.Catalog &&
+		payload.CatalogDigest != ([32]byte{})
 	if !ok || grant.Plan == nil || grant.Plan.OperationID() != operation ||
 		grant.Actions&actionBit(ActionKind(request.Action)) == 0 ||
 		!validPlanAdmission(grant.Admission) || grant.Admission.Operation != operation ||
 		grant.Admission.PlanDigest != request.PlanDigest ||
-		grant.Admission.CatalogGeneration != payload.Catalog ||
-		grant.Admission.CatalogDigest != payload.CatalogDigest ||
-		payload.AdmissionRevision != grant.Admission.CatalogGeneration || len(grant.Leases) == 0 {
+		(!catalogMatch && !rebasedReplay) || len(grant.Leases) == 0 {
 		return fmt.Errorf("%w: action %d admission grant found=%t catalog=%d/%d admission=%d leases=%d", ErrRemoteExecution, request.Action, ok, payload.Catalog, grant.Admission.CatalogGeneration, payload.AdmissionRevision, len(grant.Leases))
 	}
 	action := Action{Kind: ActionKind(request.Action), Child: request.Child}
@@ -424,8 +430,19 @@ func (runtime *ShardActionRuntimeDispatcher) ExecuteWitnessedAction(
 			return ErrRemoteExecution
 		}
 		certificate, err := gateway.OpenRetainedPruneCertificate(payload.RetainedPrune)
-		if err != nil || !validRetainedPruneCertificate(grant.Plan, grant.Catalog, *observed.Certificate, certificate) {
+		if err != nil {
 			return errors.Join(ErrRemoteExecution, err)
+		}
+		if payload.Catalog == grant.Admission.CatalogGeneration {
+			if !validRetainedPruneCertificate(grant.Plan, grant.Catalog, *observed.Certificate, certificate) {
+				return ErrRemoteExecution
+			}
+		} else {
+			stage, stageErr := grant.Plan.catalogStage(grant.Catalog)
+			if stageErr != nil || stage != catalogTarget ||
+				!validSourceTopologyPruneCertificate(grant.Plan, payload, observed, certificate) {
+				return errors.Join(ErrRemoteExecution, stageErr)
+			}
 		}
 		observed.OlderCatalogDrained = true
 		observed.CatalogDrainCertificate = certificate.CatalogDrain()

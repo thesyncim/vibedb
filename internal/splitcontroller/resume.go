@@ -311,6 +311,14 @@ func Resume(plan *Plan, row gateway.ReplicatedOperationRecord, view SourceView) 
 	case err != nil:
 		return Decision{}, err
 	}
+	if actionNeedsSourceLeader(action.Kind) && view.Leader != view.Member {
+		if view.Leader != 0 {
+			return wait(BarrierSourceOwnerNotLeader, fmt.Errorf(
+				"member %d holds %v; leader is member %d", view.Member, evidence, view.Leader))
+		}
+		return wait(BarrierSourceLeaderUnknown, fmt.Errorf(
+			"member %d holds %v; no member answered as leader", view.Member, evidence))
+	}
 	if action.Kind == ActionAwaitSourceLeader {
 		if view.Leader != 0 && view.Leader != view.Member {
 			return wait(BarrierSourceOwnerNotLeader, fmt.Errorf(
@@ -334,4 +342,13 @@ func Resume(plan *Plan, row gateway.ReplicatedOperationRecord, view SourceView) 
 			view.Member, view.Leader, evidence, action.Kind, phase, rowPhase))
 	}
 	return Decision{Action: action, Phase: phase}, nil
+}
+
+func actionNeedsSourceLeader(kind ActionKind) bool {
+	switch kind {
+	case ActionStartCapture, ActionSealSource, ActionPruneRetained:
+		return true
+	default:
+		return false
+	}
 }

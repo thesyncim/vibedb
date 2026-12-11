@@ -46,7 +46,7 @@ func (p *Plan) sourceCapturePlanDigest() [32]byte {
 	_, _ = planHash.Write([]byte("vibedb/splitcontroller/activation-plan\x00"))
 	_, _ = planHash.Write(p.operation[:])
 	var fixed [8]byte
-	binary.LittleEndian.PutUint64(fixed[:], p.current)
+	binary.LittleEndian.PutUint64(fixed[:], p.planSourceGeneration())
 	_, _ = planHash.Write(fixed[:])
 	_, _ = planHash.Write(p.relationDigest[:])
 	var planDigest [32]byte

@@ -121,7 +121,7 @@ func (grants *DynamicShardActionGrants) resolve(
 			sealed := source
 			sealed.Authority.OwnershipEpoch = uint64(candidate.Plan.children[candidate.Plan.retained].OwnershipEpoch)
 			sealed.Authority.RoutingVersion = uint64(candidate.Plan.targetManifest.Version())
-			sealed.Authority.RouteGeneration = candidate.Plan.next
+			sealed.Authority.RouteGeneration = candidate.Plan.planTargetRouteGeneration()
 			if sealed == target {
 				grant, found = candidate, true
 				grant.Target, grant.Actions = target, candidate.Actions&sourceSealedActionMask()
@@ -219,7 +219,6 @@ func (binder *BoundPlanAdmissionBinder) BindPlanAdmission(
 	if current, found := binder.active[admission.Operation]; found {
 		if current.digest != admission.PlanDigest ||
 			admission.CatalogGeneration < current.catalogGeneration ||
-			admission.CatalogGeneration > current.catalogGeneration+1 ||
 			admission.CatalogGeneration == current.catalogGeneration &&
 				admission.CatalogDigest != current.catalogDigest {
 			return ErrRemoteExecution

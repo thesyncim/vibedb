@@ -177,6 +177,22 @@ func (service *ControllerService) ExecuteReplicatedOperation(
 	if err != nil {
 		return Decision{}, err
 	}
+	if view.Observed.Catalog != nil && view.Observed.Catalog.Generation() > catalog.Generation() {
+		if rebased, changed, rebaseErr := plan.RebaseUnrelatedCatalog(view.Observed.Catalog); rebaseErr != nil {
+			return Decision{}, rebaseErr
+		} else if changed {
+			plan = rebased
+		}
+		if service.admission != nil {
+			admission, admissionErr := NewPlanAdmission(view.Observed.Catalog, plan)
+			if admissionErr != nil {
+				return Decision{}, admissionErr
+			}
+			if admissionErr = service.admission.AdmitPlan(ctx, view.Observed.Catalog, plan, admission); admissionErr != nil {
+				return Decision{}, admissionErr
+			}
+		}
+	}
 	if service.gateway != nil {
 		return ExecuteCoordinatedReplicatedStep(
 			ctx, service.catalog, plan, view, service.router, service.gateway,

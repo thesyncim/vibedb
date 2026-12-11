@@ -32,6 +32,11 @@ func ExecutePublishCatalog(
 		observed.Certificate == nil {
 		return ErrInvalidPlan
 	}
+	if rebased, changed, err := plan.RebaseUnrelatedCatalog(observed.Catalog); err != nil {
+		return err
+	} else if changed {
+		plan = rebased
+	}
 	action, err := Reconcile(plan, observed)
 	if err != nil || action.Kind != ActionPublishCatalog ||
 		action.CatalogGeneration != plan.next {
@@ -54,11 +59,18 @@ func ExecutePublishCatalog(
 	settled, readErr := authority.Read(ctx)
 	wantDigest, wantErr := gateway.CatalogSnapshotDigest(next)
 	gotDigest, gotErr := gateway.CatalogSnapshotDigest(settled)
-	if readErr != nil || wantErr != nil || gotErr != nil || settled == nil ||
-		settled.Generation() != plan.next || gotDigest != wantDigest {
+	if readErr != nil || wantErr != nil || gotErr != nil || settled == nil {
 		return errors.Join(ErrTopologyConflict, err, readErr, wantErr, gotErr)
 	}
-	return nil
+	if settled.Generation() == plan.next && gotDigest == wantDigest {
+		return nil
+	}
+	if settled.Generation() > plan.next {
+		if stage, stageErr := plan.catalogStage(settled); stageErr == nil && stage == catalogTarget {
+			return nil
+		}
+	}
+	return errors.Join(ErrTopologyConflict, err, readErr, wantErr, gotErr)
 }
 
 // RetainedPruneAuthoritySource mints the sealed destructive capability only
@@ -126,7 +138,7 @@ func (a *LocalSourceActions) ExecuteCertifiedPruneRetained(
 	}
 	certificate := *observed.Certificate
 	proof, err := rangesplit.NewRetainedPruneAuthorityProof(
-		plan.partitioner, certificate, manifest, observed.Catalog.Generation(), [32]byte(plan.operation),
+		plan.partitioner, certificate, manifest, plan.planTargetRouteGeneration(), [32]byte(plan.operation),
 	)
 	if err != nil {
 		return errors.Join(ErrTopologyConflict, err)

@@ -175,8 +175,17 @@ func (observer *CoherentPlanObserver) observeCut(
 	if err != nil || catalog == nil {
 		return Observation{}, 0, 0, false, err
 	}
-	if _, err = plan.catalogStage(catalog); err != nil {
-		return Observation{}, 0, 0, false, fmt.Errorf("catalog stage generation=%d source=%d target=%d: %w", catalog.Generation(), plan.current, plan.next, err)
+	stage, err := plan.catalogStage(catalog)
+	if err != nil {
+		rebased, changed, rebaseErr := plan.RebaseUnrelatedCatalog(catalog)
+		if rebaseErr != nil || !changed {
+			return Observation{}, 0, 0, false, fmt.Errorf("catalog stage generation=%d source=%d target=%d: %w", catalog.Generation(), plan.current, plan.next, err)
+		}
+		plan = rebased
+		stage, err = plan.catalogStage(catalog)
+		if err != nil {
+			return Observation{}, 0, 0, false, fmt.Errorf("catalog stage generation=%d source=%d target=%d: %w", catalog.Generation(), plan.current, plan.next, err)
+		}
 	}
 	catalogDigest, err := gateway.CatalogSnapshotDigest(catalog)
 	if err != nil {
@@ -268,8 +277,8 @@ func (observer *CoherentPlanObserver) observeCut(
 	if after.Generation() != catalog.Generation() || afterDigest != catalogDigest {
 		return Observation{}, 0, 0, true, fmt.Errorf("%w: catalog moved during observation", ErrPlanObservation)
 	}
-	if after.Generation() == plan.next {
-		drainRequest := planCatalogDrainRequest(plan, catalogDigest)
+	if stage == catalogTarget {
+		drainRequest := planCatalogDrainRequestAt(plan, after.Generation(), catalogDigest)
 		proof, proofErr := observer.drain.ObservePlanCatalogDrain(ctx, drainRequest)
 		if proofErr != nil {
 			return Observation{}, 0, 0, false, proofErr
@@ -313,17 +322,25 @@ func selectSourceCut(
 		return SourcePlanObservation{}, 0, 0, false
 	}
 	phase := selection.Phase
-	leaderIndex := -1
-	for index := range cuts {
-		status := sourceCutStatus(cuts[index])
-		if status.MemberID != 0 && status.MemberID == status.LeaderID && status.RaftState == raft.StateLeader {
-			leaderIndex = index
-			break
-		}
+	var stackStatuses [gateway.ServingReplicaCount]raftmember.RuntimeStatus
+	statuses := stackStatuses[:0]
+	if len(cuts) > len(stackStatuses) {
+		statuses = make([]raftmember.RuntimeStatus, 0, len(cuts))
 	}
-	var leader uint64
-	if leaderIndex >= 0 {
-		leader = sourceCutStatus(cuts[leaderIndex]).MemberID
+	for index := range cuts {
+		statuses = append(statuses, sourceCutStatus(cuts[index]))
+	}
+	leader, hasLeader := SelectSourceLeaderReplica(statuses)
+	leaderIndex := -1
+	if hasLeader {
+		var bestTerm uint64
+		for index, status := range statuses {
+			if status.MemberID == leader && status.LeaderID == leader &&
+				status.RaftState == raft.StateLeader && status.Term > bestTerm {
+				leaderIndex = index
+				bestTerm = status.Term
+			}
+		}
 	}
 	chosen := leaderIndex
 	if selection.Owner != 0 {
@@ -412,12 +429,12 @@ func (plan *Plan) observationRequests(
 		} else {
 			from.OwnershipEpoch = uint64(plan.source.OwnershipEpoch)
 			from.RoutingVersion = uint64(plan.source.RoutingVersion)
-			from.RouteGeneration = plan.current
+			from.RouteGeneration = plan.planSourceGeneration()
 		}
 		to := from
 		to.OwnershipEpoch = uint64(plan.children[plan.retained].OwnershipEpoch)
 		to.RoutingVersion = uint64(plan.targetManifest.Version())
-		to.RouteGeneration = plan.next
+		to.RouteGeneration = plan.planTargetRouteGeneration()
 		requests[0].SourceTransition = &PlanObservationSourceTransition{
 			From: from, To: to, Range: plan.children[plan.retained].Range,
 		}
@@ -560,9 +577,15 @@ func writeObservationString(hash observationHashWriter, value string, scalar *[8
 func planCatalogDrainRequest(
 	plan *Plan, catalogDigest [sha256.Size]byte,
 ) PlanCatalogDrainRequest {
+	return planCatalogDrainRequestAt(plan, plan.next, catalogDigest)
+}
+
+func planCatalogDrainRequestAt(
+	plan *Plan, generation uint64, catalogDigest [sha256.Size]byte,
+) PlanCatalogDrainRequest {
 	request := PlanCatalogDrainRequest{
-		Operation: plan.operation, CurrentGeneration: plan.current,
-		NextGeneration: plan.next, CatalogDigest: catalogDigest,
+		Operation: plan.operation, CurrentGeneration: plan.planSourceGeneration(),
+		NextGeneration: generation, CatalogDigest: catalogDigest,
 	}
 	hash := sha256.New()
 	_, _ = hash.Write([]byte("vibedb/splitcontroller/catalog-drain\x00"))

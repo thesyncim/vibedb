@@ -53,7 +53,8 @@ func (service *ControllerService) prepareCommittedPlan(ctx context.Context, reco
 		}
 		return nil
 	}
-	if catalog == nil || catalog.Generation() != plan.current || record.CatalogGeneration != plan.current {
+	if catalog == nil || catalog.Generation() != plan.current ||
+		record.CatalogGeneration < plan.planSourceGeneration() || record.CatalogGeneration > plan.current {
 		return ErrReplicatedExecution
 	}
 	if record.Cursor == preparationCursor(preparationPending) && record.Proof == preparationProof(record.ID, record.IntentDigest, preparationPending) && record.State == gateway.ReplicatedOperationPlanned {

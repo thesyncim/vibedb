@@ -27,7 +27,7 @@ func openSourceTopologyPlan(raw []byte, current *gateway.Snapshot, payload remot
 	canonical, err := appendCanonicalVibeJSON(nil, &intent)
 	if err != nil || !bytes.Equal(raw, canonical) || intent.SourceAuthority == nil || intent.SourceGeneration == 0 || intent.SourceGeneration == math.MaxUint64 ||
 		len(intent.Children) < 2 || len(intent.Children) > autosplit.MaxSplitChildren || len(intent.Targets) != len(intent.Children)-1 ||
-		(payload.Catalog != intent.SourceGeneration && payload.Catalog != intent.SourceGeneration+1) || current.Generation() < payload.Catalog {
+		payload.Catalog < intent.SourceGeneration || current.Generation() < payload.Catalog {
 		return nil, ErrSourceTopology
 	}
 	placement, ok := current.Placement(intent.Collection)
@@ -39,11 +39,16 @@ func openSourceTopologyPlan(raw []byte, current *gateway.Snapshot, payload remot
 		return nil, ErrSourceTopology
 	}
 	sourceManifest := manifest
-	if payload.Catalog == intent.SourceGeneration+1 {
+	published := false
+	if manifest.Version() != intent.Source.RoutingVersion {
+		if payload.Catalog < intent.SourceGeneration+1 {
+			return nil, ErrSourceTopology
+		}
 		sourceManifest, err = reconstructPersistedSourceManifest(manifest, intent.Source, intent.Children)
 		if err != nil {
 			return nil, ErrSourceTopology
 		}
+		published = true
 	}
 	if sourceManifest.Version() != intent.Source.RoutingVersion {
 		return nil, ErrSourceTopology
@@ -80,19 +85,19 @@ func openSourceTopologyPlan(raw []byte, current *gateway.Snapshot, payload remot
 		route.Command.SchemaGeneration != authority.Command.SchemaGeneration || route.Command.RelationManifestDigest != authority.Command.RelationManifestDigest {
 		return nil, ErrSourceTopology
 	}
-	if payload.Catalog == intent.SourceGeneration {
+	if !published {
 		if route.Command != authority.Command {
 			return nil, ErrSourceTopology
 		}
-	} else if route.Command.OwnershipEpoch != uint64(plan.children[plan.retained].OwnershipEpoch) || route.Command.RoutingVersion != uint64(plan.targetManifest.Version()) || route.Command.RouteGeneration != plan.next {
+	} else if route.Command.OwnershipEpoch != uint64(plan.children[plan.retained].OwnershipEpoch) || route.Command.RoutingVersion != uint64(plan.targetManifest.Version()) || route.Command.RouteGeneration != plan.planTargetRouteGeneration() {
 		return nil, ErrSourceTopology
 	}
 	return plan, nil
 }
 
 func validSourceTopologyPruneCertificate(plan *Plan, payload remoteStepPayload, observed Observation, certificate gateway.RetainedPruneCertificate) bool {
-	if observed.Certificate == nil || payload.Catalog != plan.next || plan.partitioner.VerifyCutoverCertificate(*observed.Certificate) != nil ||
-		plan.partitioner.ValidateRetainedPruneAuthority(plan.targetManifest, plan.next, *observed.Certificate) != nil {
+	if observed.Certificate == nil || payload.Catalog < plan.planTargetRouteGeneration() || plan.partitioner.VerifyCutoverCertificate(*observed.Certificate) != nil ||
+		plan.partitioner.ValidateRetainedPruneAuthority(plan.targetManifest, plan.planTargetRouteGeneration(), *observed.Certificate) != nil {
 		return false
 	}
 	manifestDigest, err := gateway.DistributionManifestDigest(plan.targetManifest)
@@ -100,7 +105,7 @@ func validSourceTopologyPruneCertificate(plan *Plan, payload remoteStepPayload, 
 		return false
 	}
 	retained := plan.children[plan.retained].Range
-	binding := gateway.RetainedPruneCertificateBinding{Generation: plan.next, Operation: [32]byte(plan.operation), PlanDigest: plan.partitioner.Digest(), CutoverDigest: observed.Certificate.Digest(), TargetManifestDigest: manifestDigest,
+	binding := gateway.RetainedPruneCertificateBinding{Generation: payload.Catalog, Operation: [32]byte(plan.operation), PlanDigest: plan.partitioner.Digest(), CutoverDigest: observed.Certificate.Digest(), TargetManifestDigest: manifestDigest,
 		RetainedRange: retained, RetainedRangeLineage: gateway.RetainedRangeLineageDigest(manifestDigest, retained)}
-	return certificate.ValidFor(binding) && certificate.CatalogDrain().ValidFor(clusterPlanCatalogDrainRequest(planCatalogDrainRequest(plan, payload.CatalogDigest)))
+	return certificate.ValidFor(binding) && certificate.CatalogDrain().ValidFor(clusterPlanCatalogDrainRequest(planCatalogDrainRequestAt(plan, payload.Catalog, payload.CatalogDigest)))
 }

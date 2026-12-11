@@ -12,7 +12,7 @@ import (
 )
 
 func (p *Plan) buildCertifiedReplicatedCatalogTransition(current *gateway.Snapshot, certificate rangesplit.CutoverCertificate) (*gateway.Snapshot, error) {
-	if err := p.partitioner.ValidatePublicationTransition(p.sourceManifest, p.targetManifest, current.Generation(), p.next, certificate); err != nil {
+	if err := p.partitioner.ValidatePublicationTransition(p.sourceManifest, p.targetManifest, p.planSourceGeneration(), p.planTargetRouteGeneration(), certificate); err != nil {
 		return nil, err
 	}
 	descriptors, err := p.projectReplicatedSplitDescriptors(current, certificate.Digest())
@@ -20,7 +20,7 @@ func (p *Plan) buildCertifiedReplicatedCatalogTransition(current *gateway.Snapsh
 		return nil, err
 	}
 	if descriptors == nil {
-		return BuildCertifiedRangeSplitTransition(current, p.targetManifest, p.next, p.partitioner, certificate)
+		return gateway.BuildManifestTransition(current, p.targetManifest, p.next)
 	}
 	return gateway.BuildManifestTransitionsWithReplicatedMetadata(current, []*distribution.Manifest{p.targetManifest}, p.next, descriptors)
 }
@@ -60,7 +60,7 @@ func (p *Plan) projectReplicatedSplitDescriptors(current *gateway.Snapshot, cuto
 	}
 	retained := &descriptors[sourceIndex]
 	retained.Command.OwnershipEpoch = uint64(p.children[p.retained].OwnershipEpoch)
-	retained.Command.RoutingVersion, retained.Command.RouteGeneration = uint64(p.targetManifest.Version()), p.next
+	retained.Command.RoutingVersion, retained.Command.RouteGeneration = uint64(p.targetManifest.Version()), p.planTargetRouteGeneration()
 	for child := uint8(0); child < p.childCount; child++ {
 		if child == p.retained {
 			continue

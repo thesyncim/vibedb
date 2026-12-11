@@ -62,7 +62,7 @@ func (directory *DynamicShardActionRoutes) InstallPlanRoutes(
 	sealed := cloneReplicatedRoute(routes[0])
 	sealed.Command.OwnershipEpoch = uint64(plan.children[plan.retained].OwnershipEpoch)
 	sealed.Command.RoutingVersion = uint64(plan.targetManifest.Version())
-	sealed.Command.RouteGeneration = plan.next
+	sealed.Command.RouteGeneration = plan.planTargetRouteGeneration()
 	key := admittedPlanRouteKey{operation: admission.Operation, digest: admission.PlanDigest}
 	directory.mu.Lock()
 	defer directory.mu.Unlock()
