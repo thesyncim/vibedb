@@ -237,6 +237,18 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	}
 	expectCode(t, "conflicting COMMIT", "40001", second.Commit(ctx))
 
+	// Interactive INSERT ... SELECT inside BEGIN stages rows atomically and
+	// discards them cleanly on ROLLBACK.
+	tx, err = conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustTxExec(t, ctx, tx, `INSERT INTO ledger (id, account, amount) SELECT id, id, balance FROM accounts`)
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 1)
+
 	// 0A000 inside BEGIN: the block fails, nothing commits, and the next
 	// statement reports 25P02 until ROLLBACK.
 	tx, err = conn.Begin(ctx)
@@ -244,8 +256,8 @@ func TestPGXClusterEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustTxExec(t, ctx, tx, `INSERT INTO ledger (id, account, amount) VALUES ($1, $2, $3)`, "entry-3", "acct-1", int64(7))
-	_, err = tx.Exec(ctx, `INSERT INTO ledger (id, account, amount) SELECT id, id, balance FROM accounts`)
-	expectCode(t, "INSERT ... SELECT inside BEGIN", "0A000", err)
+	_, err = tx.Exec(ctx, `CREATE TABLE tx_bad (id TEXT PRIMARY KEY)`)
+	expectCode(t, "DDL inside BEGIN", "0A000", err)
 	_, err = tx.Exec(ctx, `SELECT 1 FROM accounts`)
 	expectCode(t, "statement after a refused one", "25P02", err)
 	if err := tx.Rollback(ctx); err != nil {
