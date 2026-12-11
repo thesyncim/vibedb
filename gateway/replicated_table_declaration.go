@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store"
 )
 
 // ReplicatedTableDeclaration is cold discovery metadata, supplied by the
@@ -18,9 +19,11 @@ type ReplicatedTableDeclaration struct {
 }
 
 type replicatedTableDeclaration struct {
-	declaration ReplicatedTableDeclaration
-	info        driver.TableInfo
-	constraints *driver.ClusterTableConstraints
+	declaration       ReplicatedTableDeclaration
+	info              driver.TableInfo
+	constraints       *driver.ClusterTableConstraints
+	schema            *store.Schema
+	uniqueConstraints [][]string
 }
 
 func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDeclaration) error {
@@ -39,7 +42,7 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 		if err != nil {
 			return err
 		}
-		_, err = prepared.LowerTable()
+		tableDef, err := prepared.LowerTable()
 		prepared.Release()
 		if err != nil {
 			return err
@@ -74,6 +77,7 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 			info.Checks = append(info.Checks, trimmed)
 			checkNames = append(checkNames, name)
 		}
+		var uniqueConstraints [][]string
 		for _, column := range tree.CreateTable.Columns {
 			ptr := string(column.Path.AppendPointer(nil))
 			colInfo := driver.ColumnInfo{
@@ -90,8 +94,28 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 				colInfo.Identity = "by_default"
 			}
 			info.Columns = append(info.Columns, colInfo)
+			if column.Unique && ptr != profile.PrimaryKey {
+				uniqueConstraints = append(uniqueConstraints, []string{ptr})
+			}
 			if strings.TrimSpace(column.CheckSQL) != "" {
 				addCheck(column.CheckName, column.CheckSQL)
+			}
+		}
+		for _, uc := range tree.CreateTable.UniqueConstraints {
+			if len(uc) == 0 {
+				continue
+			}
+			ptrs := make([]string, 0, len(uc))
+			for _, p := range uc {
+				if p != nil {
+					ptrs = append(ptrs, string(p.AppendPointer(nil)))
+				}
+			}
+			if len(ptrs) == 1 && ptrs[0] == profile.PrimaryKey {
+				continue
+			}
+			if len(ptrs) > 0 {
+				uniqueConstraints = append(uniqueConstraints, ptrs)
 			}
 		}
 		for i, chkSQL := range tree.CreateTable.CheckSQLs {
@@ -124,7 +148,11 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 			}
 		}
 		s.replicatedTableDeclarations = append(s.replicatedTableDeclarations, replicatedTableDeclaration{
-			declaration: ReplicatedTableDeclaration{Table: info.Name, CreateTable: strings.Clone(input.CreateTable)}, info: info, constraints: constraints,
+			declaration:       ReplicatedTableDeclaration{Table: info.Name, CreateTable: strings.Clone(input.CreateTable)},
+			info:              info,
+			constraints:       constraints,
+			schema:            tableDef.Schema,
+			uniqueConstraints: uniqueConstraints,
 		})
 	}
 	slices.SortFunc(s.replicatedTableDeclarations, func(a, b replicatedTableDeclaration) int {
@@ -168,6 +196,28 @@ func (s *Snapshot) declaredTableConstraints(table string) *driver.ClusterTableCo
 		return nil
 	}
 	return s.replicatedTableDeclarations[i].constraints
+}
+
+func (s *Snapshot) declaredTableSchema(table string) *store.Schema {
+	if s == nil || len(s.replicatedTableDeclarations) == 0 {
+		return nil
+	}
+	i, found := slices.BinarySearchFunc(s.replicatedTableDeclarations, table, func(a replicatedTableDeclaration, b string) int { return strings.Compare(a.declaration.Table, b) })
+	if !found {
+		return nil
+	}
+	return s.replicatedTableDeclarations[i].schema
+}
+
+func (s *Snapshot) declaredTableUniqueConstraints(table string) [][]string {
+	if s == nil || len(s.replicatedTableDeclarations) == 0 {
+		return nil
+	}
+	i, found := slices.BinarySearchFunc(s.replicatedTableDeclarations, table, func(a replicatedTableDeclaration, b string) int { return strings.Compare(a.declaration.Table, b) })
+	if !found {
+		return nil
+	}
+	return s.replicatedTableDeclarations[i].uniqueConstraints
 }
 
 type referencingClusterFK struct {

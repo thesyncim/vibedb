@@ -823,9 +823,12 @@ func (c *conn) prepareContextMode(
 			s.query, err = query.PrepareParsedStatement(
 				src, tree.Delete.Returning,
 			)
-		} else if err == nil && tree.Kind == sqlast.KindMerge &&
-			tree.Merge != nil && tree.Merge.Returning != nil {
-			s.query, err = prepareMergeReturningQuery(tree.Merge)
+		} else if err == nil && tree.Kind == sqlast.KindMerge && tree.Merge != nil {
+			s.explain = tree.Explain
+			s.analyze = tree.Explain && tree.Analyze
+			if !tree.Explain && tree.Merge.Returning != nil {
+				s.query, err = prepareMergeReturningQuery(tree.Merge)
+			}
 		}
 		if err == nil {
 			s.serialMutationSafe = serializableDirectMutationShape(tree) &&

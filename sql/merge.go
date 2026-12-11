@@ -44,23 +44,26 @@ type MergeWhenClause struct {
 
 // MergeStmt is one parsed SQL:2003 / PostgreSQL 15+ MERGE INTO statement.
 type MergeStmt struct {
-	TargetTable      string
-	TargetAlias      string
-	SourceTable      string
-	SourceQuery      *SelectStmt
-	SourceSQL        string
-	SourceParamBase  int
-	SourceParamCount int
-	SourceAlias      string
-	OnCond           *Expr
-	OnCondSQL        string
-	OnParamBase      int
-	OnParamCount     int
-	Clauses          []MergeWhenClause
-	Returning        *SelectStmt
-	ReturningSQL     string
-	Params           int
-	Pos              int
+	TargetTable         string
+	TargetAlias         string
+	SourceTable         string
+	SourceQuery         *SelectStmt
+	SourceSQL           string
+	SourceParamBase     int
+	SourceParamCount    int
+	SourceAlias         string
+	SourceColumns       []string
+	OnCond              *Expr
+	OnCondSQL           string
+	OnParamBase         int
+	OnParamCount        int
+	Clauses             []MergeWhenClause
+	Returning           *SelectStmt
+	ReturningSQL        string
+	ReturningParamBase  int
+	ReturningParamCount int
+	Params              int
+	Pos                 int
 }
 
 func (p *Parser) parseMerge() error {
@@ -99,11 +102,11 @@ func (p *Parser) parseMerge() error {
 	if p.tok.kind == tokLParen {
 		p.advance() // '('
 		srcStart := p.tok.pos
-		if !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) && !p.atKeyword(kwValues) {
+		if !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) && !p.atKeyword(kwValues) && p.tok.kind != tokLParen {
 			return p.errHere("expected SELECT, VALUES, or WITH inside MERGE USING (...)")
 		}
 		srcParamBase := p.params
-		subq, err := p.parseSubquery(false)
+		subq, err := p.parseSubqueryAllowValues(false)
 		if err != nil {
 			return err
 		}
@@ -122,7 +125,7 @@ func (p *Parser) parseMerge() error {
 		p.merge.SourceTable = srcName
 	}
 
-	// Optional source alias: [[AS] src_alias]
+	// Optional source alias: [[AS] src_alias [(col1, col2, ...)]]
 	if p.atKeyword(kwAs) {
 		p.advance()
 		alias, err := p.parseAliasName("a MERGE source alias")
@@ -136,6 +139,23 @@ func (p *Parser) parseMerge() error {
 			return err
 		}
 		p.merge.SourceAlias = alias
+	}
+	if p.merge.SourceAlias != "" && p.tok.kind == tokLParen {
+		p.advance()
+		for {
+			col, err := p.parseAliasName("a column alias in MERGE USING")
+			if err != nil {
+				return err
+			}
+			p.merge.SourceColumns = append(p.merge.SourceColumns, col)
+			if p.tok.kind != tokComma {
+				break
+			}
+			p.advance()
+		}
+		if err := p.expect(tokRParen, "')' after MERGE USING column alias list"); err != nil {
+			return err
+		}
 	}
 
 	if p.merge.SourceQuery != nil && p.merge.SourceAlias == "" {
@@ -176,17 +196,23 @@ func (p *Parser) parseMerge() error {
 		retPos := p.tok.pos
 		p.advance()
 		retStart := p.tok.pos
+		retParamBase := p.params
 		retStmt, err := p.parseMergeReturning(retPos)
 		if err != nil {
 			return err
 		}
 		retEnd := p.tok.pos
 		p.merge.Returning = retStmt
+		p.merge.ReturningParamBase = retParamBase
+		p.merge.ReturningParamCount = p.params - retParamBase
 		if retStart >= 0 && retEnd >= retStart && retEnd <= len(p.lx.src) {
 			p.merge.ReturningSQL = strings.TrimSpace(p.lx.src[retStart:retEnd])
 		}
 	}
 
+	if err := p.expectEnd(); err != nil {
+		return err
+	}
 	p.merge.Params = p.params
 	return nil
 }

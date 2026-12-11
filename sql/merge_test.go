@@ -72,6 +72,30 @@ func TestParseMergeStatements(t *testing.T) {
 		t.Fatalf("ReturnsRows() = true, want false without RETURNING")
 	}
 
+	// VALUES source with column alias list + EXPLAIN [ANALYZE] MERGE.
+	valSrc := `MERGE INTO t AS dst
+		USING (VALUES (1, 'a'), (2, 'b')) AS src(id, tag)
+		ON dst.id = src.id
+		WHEN MATCHED THEN UPDATE SET tag = src.tag
+		WHEN NOT MATCHED THEN INSERT (id, tag) VALUES (src.id, src.tag)`
+	stmt3, err := ParseStatement(valSrc)
+	if err != nil {
+		t.Fatalf("ParseStatement VALUES source: %v", err)
+	}
+	if stmt3.Kind != KindMerge || stmt3.Merge == nil || stmt3.Merge.SourceQuery == nil ||
+		stmt3.Merge.SourceAlias != "src" || len(stmt3.Merge.SourceColumns) != 2 ||
+		stmt3.Merge.SourceColumns[0] != "id" || stmt3.Merge.SourceColumns[1] != "tag" {
+		t.Fatalf("VALUES merge = %+v", stmt3.Merge)
+	}
+
+	expStmt, err := ParseStatement(`EXPLAIN ANALYZE ` + valSrc)
+	if err != nil {
+		t.Fatalf("ParseStatement EXPLAIN ANALYZE MERGE: %v", err)
+	}
+	if expStmt.Kind != KindMerge || !expStmt.Explain || !expStmt.Analyze || !expStmt.ReturnsRows() || expStmt.Merge == nil {
+		t.Fatalf("EXPLAIN ANALYZE MERGE = %+v", expStmt)
+	}
+
 	// Invalid MERGE forms.
 	invalid := []string{
 		`MERGE INTO t USING s ON t.id = s.id`,

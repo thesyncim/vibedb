@@ -715,13 +715,16 @@ func (p *Prepared) Kind() sqlast.Kind {
 	if p == nil || p.statement == nil || p.statement.tree == nil {
 		return sqlast.KindSelect
 	}
+	if p.statement.explain {
+		return sqlast.KindSelect
+	}
 	return p.statement.tree.Kind
 }
 
 // ReturnsRows reports whether this statement must be executed through Query.
-// It is true for SELECT and for a mutation with a RETURNING projection.
+// It is true for SELECT, EXPLAIN, and for a mutation with a RETURNING projection.
 func (p *Prepared) ReturnsRows() bool {
-	return p != nil && p.statement != nil && p.statement.query != nil
+	return p != nil && p.statement != nil && (p.statement.query != nil || p.statement.explain)
 }
 
 // NumParams reports the statement's placeholder count.
@@ -795,24 +798,30 @@ func (p *Prepared) ParamPosition(index int) int {
 // Columns returns immutable borrowed output names for a SELECT. It returns nil
 // for statements that do not return rows and after Close.
 func (p *Prepared) Columns() []string {
-	if p == nil || p.statement == nil || p.statement.query == nil {
+	if p == nil || p.statement == nil {
 		return nil
 	}
 	if p.statement.explain {
 		return []string{"QUERY PLAN"}
+	}
+	if p.statement.query == nil {
+		return nil
 	}
 	return p.statement.query.Columns()
 }
 
 // AppendSchema appends the typed SELECT output schema to dst.
 func (p *Prepared) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
-	if p == nil || p.statement == nil || p.statement.query == nil {
+	if p == nil || p.statement == nil {
 		return dst
 	}
 	if p.statement.explain {
 		return append(dst, query.OutputColumn{
 			Header: "QUERY PLAN", Ordinal: 0, Type: query.TypeString,
 		})
+	}
+	if p.statement.query == nil {
+		return dst
 	}
 	start := len(dst)
 	dst = p.statement.query.AppendSchema(dst)

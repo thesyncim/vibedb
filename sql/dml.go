@@ -200,7 +200,7 @@ type Statement struct {
 // ReturnsRows reports whether this parsed statement must execute through a
 // query path.
 func (s *Statement) ReturnsRows() bool {
-	return s != nil && (s.Kind == KindSelect ||
+	return s != nil && (s.Kind == KindSelect || s.Explain ||
 		s.Kind == KindInsert && s.Insert != nil && s.Insert.Returning != nil ||
 		s.Kind == KindUpdate && s.Update != nil && s.Update.Returning != nil ||
 		s.Kind == KindDelete && s.Delete != nil && s.Delete.Returning != nil ||
