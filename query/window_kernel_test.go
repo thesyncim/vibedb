@@ -1083,6 +1083,74 @@ func TestWindowKernelBudgetAdmissionPrecedesGrowth(t *testing.T) {
 	}
 }
 
+func TestWindowKernelSinglePassPayloadBudgetExact(t *testing.T) {
+	input := buildWindowRows(t, 64)
+	plan := windowPlan{
+		partition: []int{0},
+		order:     []windowOrderKey{{column: 1, nulls: windowNullsLast}},
+		functions: []windowFunctionSpec{
+			{kind: windowRowNumber, column: -1},
+			{kind: windowSum, column: 2, frame: windowRowsFrame{
+				start: windowFrameBound{kind: windowUnboundedPreceding},
+				end:   windowFrameBound{kind: windowCurrentRow},
+			}},
+		},
+	}
+	shape, err := measureWindowExecution(&input, &plan, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First measure exact charge with an unbounded frame.
+	var probe windowExecutor
+	var unbounded statementFrame
+	if err := unbounded.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+		t.Fatal(err)
+	}
+	exactCharge, err := probe.execute(&input, &plan, &unbounded, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := relationSpoolRetainedBytes(shape.rows, shape.functions, int64(len(probe.result.data))); exactCharge != got {
+		t.Fatalf("exact charge = %d, want %d", exactCharge, got)
+	}
+	unbounded.intermediate.release(exactCharge)
+
+	// One byte below workCharge + exactCharge must fail mid-walk with
+	// ErrIntermediateBudget and unwind both budget and newly grown storage.
+	var failExec windowExecutor
+	var tight statementFrame
+	if err := tight.begin(ExecOptions{IntermediateBytes: shape.workCharge + exactCharge - 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := failExec.execute(&input, &plan, &tight, nil); !errors.Is(err, ErrIntermediateBudget) {
+		t.Fatalf("exact-1 budget error = %v, want %v", err, ErrIntermediateBudget)
+	}
+	if tight.intermediate.used != 0 || failExec.result.rows != 0 ||
+		cap(failExec.result.columns) != 0 || cap(failExec.result.data) != 0 {
+		t.Fatalf("mid-walk budget failure retained state: used=%d rows=%d cap=%d/%d",
+			tight.intermediate.used, failExec.result.rows,
+			cap(failExec.result.columns), cap(failExec.result.data))
+	}
+
+	// Exact workCharge + exactCharge must succeed despite quantum reservation
+	// clamping and leave only exactCharge retained after workspace release.
+	var okExec windowExecutor
+	if err := tight.begin(ExecOptions{IntermediateBytes: shape.workCharge + exactCharge}); err != nil {
+		t.Fatal(err)
+	}
+	gotCharge, err := okExec.execute(&input, &plan, &tight, nil)
+	if err != nil {
+		t.Fatalf("exact budget execution failed: %v", err)
+	}
+	if gotCharge != exactCharge || tight.intermediate.used != exactCharge {
+		t.Fatalf("charge/used = %d/%d, want %d", gotCharge, tight.intermediate.used, exactCharge)
+	}
+	tight.intermediate.release(gotCharge)
+	if tight.intermediate.used != 0 {
+		t.Fatalf("budget leaked %d bytes after release", tight.intermediate.used)
+	}
+}
+
 func TestWindowKernelRangeWideExponentBudgetFailureIsAtomic(t *testing.T) {
 	input := buildSetTestSpool(t, [][]string{{`1`}, {`2`}})
 	offset := windowTestScalar(t, `1e999999999999999999999999999999999999`)

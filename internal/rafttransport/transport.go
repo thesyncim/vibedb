@@ -373,12 +373,13 @@ func (cache *boundedFrameBufferCache) put(buffer *pooledFrameBuffer) {
 	capacity := buffer.ownedCapacity()
 	cacheable := capacity <= cache.retain
 	if cacheable {
+		// Frame payloads are pure non-pointer []byte buffers overwritten in
+		// full on reuse (appendOutbound + record length header / AppendPing),
+		// so reslicing to [:0] avoids redundant full-payload memsets.
 		if buffer.framed {
-			clear(buffer.record)
 			buffer.record = buffer.record[:0]
 			buffer.bytes = nil
 		} else {
-			clear(buffer.bytes)
 			buffer.bytes = buffer.bytes[:0]
 		}
 	}
@@ -1767,7 +1768,6 @@ func (transport *OrdinaryTransport) releasePeerBatch(peer *ordinaryPeer) {
 		if cap(peer.writeBuffer) > transport.coalesce.RetainedBytes {
 			peer.writeBuffer = nil
 		} else {
-			clear(peer.writeBuffer)
 			peer.writeBuffer = peer.writeBuffer[:0]
 		}
 	}

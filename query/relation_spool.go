@@ -395,6 +395,32 @@ func (s *relationSpool) begin(rows, columns int, payload int64) error {
 	return nil
 }
 
+// beginGrow prepares fixed-shape columnar cell slots while allowing s.data to
+// grow dynamically during a single-pass writer walk. rows and plannedData are
+// published by the caller only after the pass completes.
+func (s *relationSpool) beginGrow(rows, columns int) error {
+	if rows < 0 || columns < 0 {
+		return fmt.Errorf("query: invalid relation spool dimensions %d x %d", rows, columns)
+	}
+	if cap(s.columns) < columns {
+		s.columns = make([][]scalar, columns)
+	} else {
+		s.columns = s.columns[:columns]
+	}
+	for i := range s.columns {
+		if cap(s.columns[i]) < rows {
+			s.columns[i] = make([]scalar, rows)
+		} else {
+			s.columns[i] = s.columns[i][:rows]
+			clear(s.columns[i])
+		}
+	}
+	s.data = s.data[:0]
+	s.rows = 0
+	s.plannedData = 0
+	return nil
+}
+
 func (s *relationSpool) ownCellGrow(
 	cell Cell,
 	cancel *CancelFlag,

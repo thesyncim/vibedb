@@ -1934,13 +1934,23 @@ func (p *plan) runGroupedInto(dst *Result, ctx *execCtx, selected []int, w *Work
 			w.groups = w.groups[:groupCount]
 			return err
 		}
-		keyBytes := p.groupKeyBytes(ctx, row)
-		if err := w.activeHeapWorkBudget().admitGroupKeyScratch(keyBytes); err != nil {
-			clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
-			w.groups = w.groups[:groupCount]
-			return err
+		budget := w.activeHeapWorkBudget()
+		if budget.canAdmitGroupKeyScratch(p.groupKeyUpperBound(ctx, row)) {
+			w.groupKey = p.groupKey(w.groupKey[:0], ctx, row)
+			if err := budget.admitGroupKeyScratch(int64(len(w.groupKey))); err != nil {
+				clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
+				w.groups = w.groups[:groupCount]
+				return err
+			}
+		} else {
+			keyBytes := p.groupKeyBytes(ctx, row)
+			if err := budget.admitGroupKeyScratch(keyBytes); err != nil {
+				clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
+				w.groups = w.groups[:groupCount]
+				return err
+			}
+			w.groupKey = p.groupKey(w.groupKey[:0], ctx, row)
 		}
-		w.groupKey = p.groupKey(w.groupKey[:0], ctx, row)
 		id, exists := w.interner.Lookup(w.groupKey)
 		if !exists {
 			if err := w.activeHeapWorkBudget().admitGroupKey(len(w.groupKey)); err != nil {
@@ -2039,6 +2049,14 @@ func (p *plan) groupKeyBytes(ctx *execCtx, row int) int64 {
 	var bytes int64
 	for _, gc := range p.groupCols {
 		bytes = saturatedBytes(bytes, scalarGroupKeyBytes(ctx.values[gc][row]))
+	}
+	return bytes
+}
+
+func (p *plan) groupKeyUpperBound(ctx *execCtx, row int) int64 {
+	var bytes int64
+	for _, gc := range p.groupCols {
+		bytes = saturatedBytes(bytes, scalarGroupKeyUpperBound(ctx.values[gc][row]))
 	}
 	return bytes
 }

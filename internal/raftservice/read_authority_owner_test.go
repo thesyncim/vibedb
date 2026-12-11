@@ -847,3 +847,168 @@ func TestOwnerPointBatchAuthorityFastPathFinalValidationAndCancelCleanup(t *test
 			fixture.generation.pinCount())
 	}
 }
+
+type concurrentAuthorityBenchHost struct {
+	*authorityTestHost
+}
+
+func (h *concurrentAuthorityBenchHost) TryValidateReadAuthorityToken(
+	_ raftmember.GroupKey, _ uint64, _ uint64, _ uint64, _ raftauthority.AuthorityToken,
+) (bool, error) {
+	return true, nil
+}
+
+func newConcurrentAuthorityFastCut(
+	t testing.TB,
+	payload []byte,
+) (*readAuthorityOwnerFixture, *LinearizablePointReadCut) {
+	t.Helper()
+	fixture := newReadAuthorityOwnerFixture(t)
+	fixture.owner.host = &concurrentAuthorityBenchHost{authorityTestHost: fixture.host}
+	fixture.source.point.Value = payload
+	var cut LinearizablePointReadCut
+	if err := fixture.owner.ReadLinearizablePointInto(t.Context(), LinearizablePointReadRequest{
+		Fence: fixture.fence, Capability: serviceauthz.CapabilityDataRead,
+	}, &cut); err != nil {
+		fixture.close()
+		t.Fatalf("ReadLinearizablePointInto: %v", err)
+	}
+	<-fixture.handled
+	if !cut.authorityFast {
+		_ = cut.Close()
+		fixture.close()
+		t.Fatal("expected authorityFast cut")
+	}
+	return &fixture, &cut
+}
+
+func BenchmarkLinearizablePointReadCutAuthorityFastInto4KiB(b *testing.B) {
+	payload := make([]byte, 4096)
+	for i := range payload {
+		payload[i] = byte('a' + i%26)
+	}
+	fixture, cut := newConcurrentAuthorityFastCut(b, payload)
+	defer func() {
+		_ = cut.Close()
+		fixture.close()
+	}()
+	ctx := b.Context()
+	key := []byte("key")
+	dst := make([]byte, 0, len(payload))
+	// Warm once.
+	res, err := cut.PointReadInto(ctx, 1, key, len(payload), dst)
+	if err != nil || !res.Found || len(res.Value) != len(payload) {
+		b.Fatalf("warm PointReadInto: res=%+v err=%v", res, err)
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for range b.N {
+		res, err = cut.PointReadInto(ctx, 1, key, len(payload), dst)
+		if err != nil || !res.Found || len(res.Value) != len(payload) {
+			b.Fatalf("PointReadInto: res=%+v err=%v", res, err)
+		}
+	}
+}
+
+type zeroAllocAuthorityPointSource struct {
+	result replicatedstate.PointReadResult
+}
+
+func (s *zeroAllocAuthorityPointSource) PointReadAdmittedInto(
+	_ replication.RelationID, _ []byte, _ uint64, _ int, dst []byte,
+	admission replicatedstate.PointReadAdmission,
+) (replicatedstate.PointReadResult, error) {
+	if s.result.Found && admission != nil && !admission.AdmitRead(len(s.result.Value)) {
+		return replicatedstate.PointReadResult{}, replicatedstate.ErrPointReadNotAdmitted
+	}
+	res := s.result
+	res.Value = append(dst[:0], res.Value...)
+	return res, nil
+}
+
+func (s *zeroAllocAuthorityPointSource) PointReadBatchAdmittedInto(
+	_ []byte, _ uint64, _ int, _ []byte, _ replicatedstate.PointReadBatchAdmission,
+) (replicatedstate.PointReadBatchResult, error) {
+	return replicatedstate.PointReadBatchResult{}, nil
+}
+
+func TestLinearizablePointReadCutAuthorityFastScratchReuseAndFailureSafety(t *testing.T) {
+	payload := make([]byte, 4096)
+	for i := range payload {
+		payload[i] = byte('A' + i%26)
+	}
+	fixture := newReadAuthorityOwnerFixture(t)
+	defer fixture.close()
+
+	src := &zeroAllocAuthorityPointSource{
+		result: replicatedstate.PointReadResult{
+			Fence: testLinearizablePointSnapshotFence(fixture.fence, 19),
+			Found: true,
+			Value: payload,
+		},
+	}
+	member := fixture.owner.members[fixture.group]
+	member.read = src
+	fixture.owner.members[fixture.group] = member
+	fixture.owner.host = &concurrentAuthorityBenchHost{authorityTestHost: fixture.host}
+
+	var cut LinearizablePointReadCut
+	if err := fixture.owner.ReadLinearizablePointInto(t.Context(), LinearizablePointReadRequest{
+		Fence: fixture.fence, Capability: serviceauthz.CapabilityDataRead,
+	}, &cut); err != nil {
+		t.Fatalf("ReadLinearizablePointInto: %v", err)
+	}
+	<-fixture.handled
+	defer func() { _ = cut.Close() }()
+
+	ctx := t.Context()
+	key := []byte("key")
+	dst := make([]byte, 0, len(payload))
+	// Warm the scratch pool.
+	res, err := cut.PointReadInto(ctx, 1, key, len(payload), dst)
+	if err != nil || !res.Found || string(res.Value) != string(payload) {
+		t.Fatalf("warm PointReadInto: res=%+v err=%v", res, err)
+	}
+
+	// Verify warm authority-fast point reads allocate 0 times per call.
+	allocs := testing.AllocsPerRun(200, func() {
+		r, readErr := cut.PointReadInto(ctx, 1, key, len(payload), dst)
+		if readErr != nil || !r.Found || len(r.Value) != len(payload) {
+			panic("unexpected authority fast point read failure")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("warm authority-fast PointReadInto allocated %.2f times/run, want 0", allocs)
+	}
+
+	// Giant values (> maxAuthorityReadScratchBytes) still succeed without
+	// pinning oversized buffers in the scratch pool.
+	giant := make([]byte, maxAuthorityReadScratchBytes+8192)
+	for i := range giant {
+		giant[i] = byte('z' - i%26)
+	}
+	src.result.Value = giant
+	giantDst := make([]byte, 0, len(giant))
+	giantRes, err := cut.PointReadInto(ctx, 1, key, len(giant), giantDst)
+	if err != nil || !giantRes.Found || len(giantRes.Value) != len(giant) ||
+		giantRes.Value[0] != giant[0] || giantRes.Value[len(giant)-1] != giant[len(giant)-1] {
+		t.Fatalf("giant PointReadInto: found=%v len=%d err=%v", giantRes.Found, len(giantRes.Value), err)
+	}
+	pooled := acquireAuthorityReadScratch(defaultAuthorityReadScratchBytes)
+	if cap(*pooled) > maxAuthorityReadScratchBytes {
+		t.Fatalf("scratch pool retained oversized cap=%d > %d", cap(*pooled), maxAuthorityReadScratchBytes)
+	}
+	releaseAuthorityReadScratch(pooled)
+
+	// Authority validation failure must leave caller dst completely untouched.
+	src.result.Value = payload
+	fixture.generation.fence()
+	sentinel := []byte("sentinel-must-stay-untouched")
+	if _, err := cut.PointReadInto(ctx, 1, key, len(payload), sentinel); !errors.Is(err, ErrServingFence) {
+		t.Fatalf("fenced authority read error = %v, want %v", err, ErrServingFence)
+	}
+	if string(sentinel) != "sentinel-must-stay-untouched" {
+		t.Fatalf("fenced authority read mutated caller dst: %q", sentinel)
+	}
+}
