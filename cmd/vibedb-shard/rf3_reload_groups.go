@@ -416,6 +416,23 @@ func reloadPreparedRF3Groups(ctx context.Context, current *rf3Manifest, profile 
 			go func(group raftmember.GroupKey, rt *raftmember.Runtime) {
 				campaignCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				defer cancel()
+				timer := time.NewTimer(0)
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				defer timer.Stop()
+				resetTimer := func(d time.Duration) {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(d)
+				}
 				for {
 					ev := rt.ReadAuthorityEvidence()
 					if ev.ObservationAvailable && ev.Observation.Leader != 0 {
@@ -426,18 +443,20 @@ func reloadPreparedRF3Groups(ctx context.Context, current *rf3Manifest, profile 
 						if rem := ev.Promise.QuarantineUntil - ev.Clock.Sample + 15*time.Millisecond; rem < wait {
 							wait = rem
 						}
+						resetTimer(wait)
 						select {
 						case <-campaignCtx.Done():
 							return
-						case <-time.After(wait):
+						case <-timer.C:
 						}
 						continue
 					}
 					_ = peer.Owners().Campaign(campaignCtx, group)
+					resetTimer(50 * time.Millisecond)
 					select {
 					case <-campaignCtx.Done():
 						return
-					case <-time.After(50 * time.Millisecond):
+					case <-timer.C:
 					}
 				}
 			}(identity.Group, runtime)

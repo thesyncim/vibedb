@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
@@ -486,14 +487,40 @@ func (s *Server) serveAdmittedConnection(conn net.Conn) {
 	}
 }
 
-func (s *Server) serveConn(conn net.Conn) error {
+func (s *Server) serveConn(conn net.Conn) (err error) {
 	// Done was added by admitConnection. Declare it before the resource
 	// defers so LIFO ordering removes and closes the connection first.
 	defer s.wg.Done()
 	defer s.releaseConnection(conn)
 	defer conn.Close()
+	var sess *session
+	defer func() {
+		if r := recover(); r != nil {
+			stack := debug.Stack()
+			err = fmt.Errorf("pgwire: panic in session: %v\n%s", r, stack)
+			// Best-effort FATAL XX000 notification while conn is still open.
+			// Run inside a nested recover so a broken writer/conn cannot re-panic.
+			func() {
+				defer func() { _ = recover() }()
+				if sess != nil && sess.w != nil && sess.w.bw != nil && sess.w.err == nil {
+					writeConn := sess.conn
+					if writeConn == nil {
+						writeConn = conn
+					}
+					writeTimeout := time.Second
+					if s.opts.WriteTimeout > 0 && s.opts.WriteTimeout < writeTimeout {
+						writeTimeout = s.opts.WriteTimeout
+					}
+					sess.w.beforeWrite = nil
+					_ = writeConn.SetWriteDeadline(time.Now().Add(writeTimeout))
+					sess.w.errorResponse(fatal(sqlstateInternalError, "internal server error"))
+					_ = sess.w.flush()
+				}
+			}()
+		}
+	}()
 	enableKeepAlive(conn)
-	sess := newSession(s, conn)
+	sess = newSession(s, conn)
 	return sess.serve()
 }
 

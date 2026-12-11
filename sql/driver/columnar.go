@@ -450,6 +450,12 @@ func (c *conn) tryInsertColumnarValuesDirect(
 					pkBool = bv
 				}
 			case columnbatch.TypeBytes:
+				if len(sv) > columnbatch.MaxCellLen {
+					return nil, true, fmt.Errorf(
+						"vibedb: columnar column %q value of %d bytes exceeds the %d-byte cell limit: %w",
+						spec.Name, len(sv), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge,
+					)
+				}
 				rowBytes += len(sv)
 				curBatch.Cols[pi].AppendBytes(byteview.Bytes(sv))
 				if pi == pkPhysIdx {
@@ -765,6 +771,12 @@ func appendNodeToColumn(col *columnbatch.Column, node vibejson.Node, textBuf []b
 			return textBuf, fmt.Errorf("vibedb: columnar string column %q got non-string", col.Name)
 		}
 		if raw, clean := node.StringBytes(); clean {
+			if len(raw) > columnbatch.MaxCellLen {
+				return textBuf, fmt.Errorf(
+					"vibedb: columnar string column %q value of %d bytes exceeds the %d-byte cell limit: %w",
+					col.Name, len(raw), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge,
+				)
+			}
 			col.AppendBytes(raw)
 			return textBuf, nil
 		}
@@ -773,9 +785,22 @@ func appendNodeToColumn(col *columnbatch.Column, node vibejson.Node, textBuf []b
 		if !ok {
 			return textBuf, fmt.Errorf("vibedb: columnar string column %q decode failed", col.Name)
 		}
+		if len(textBuf) > columnbatch.MaxCellLen {
+			return textBuf, fmt.Errorf(
+				"vibedb: columnar string column %q value of %d bytes exceeds the %d-byte cell limit: %w",
+				col.Name, len(textBuf), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge,
+			)
+		}
 		col.AppendBytes(textBuf)
 	case columnbatch.TypeDynamic:
-		col.AppendDynamicJSON(node.Raw().Src)
+		raw := node.Raw().Src
+		if len(raw) > columnbatch.MaxCellLen {
+			return textBuf, fmt.Errorf(
+				"vibedb: columnar dynamic column %q value of %d bytes exceeds the %d-byte cell limit: %w",
+				col.Name, len(raw), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge,
+			)
+		}
+		col.AppendDynamicJSON(raw)
 	default:
 		return textBuf, fmt.Errorf("vibedb: unsupported columnar type %v", col.Type)
 	}

@@ -137,11 +137,13 @@ func startDevDDLAt(ctx context.Context, cluster devClusterManifest, binary strin
 						return
 					}
 				}
+				timer := time.NewTimer(30 * time.Millisecond)
+				defer timer.Stop()
 				select {
 				case <-ctx.Done():
 					http.Error(w, ctx.Err().Error(), http.StatusServiceUnavailable)
 					return
-				case <-time.After(30 * time.Millisecond):
+				case <-timer.C:
 				}
 				if err := children[0].command.Process.Signal(syscall.SIGHUP); err != nil {
 					http.Error(w, err.Error(), http.StatusServiceUnavailable)

@@ -296,11 +296,14 @@ func observeClusterControlStatus(ctx context.Context, wait time.Duration, observ
 	}
 	waitContext, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	const pollInterval = 25 * time.Millisecond
+	timer := time.NewTimer(pollInterval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-waitContext.Done():
 			return last
-		case <-time.After(25 * time.Millisecond):
+		case <-timer.C:
 		}
 		observed := observe(waitContext)
 		if !observed.OK || observed.Error != "" {
@@ -313,6 +316,7 @@ func observeClusterControlStatus(ctx context.Context, wait time.Duration, observ
 		if terminal(last) {
 			return last
 		}
+		timer.Reset(pollInterval)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -467,12 +468,17 @@ func (s *Server) serveConn(nc net.Conn, peer rafttransport.NodeID,
 
 func (s *Server) serveConnWithDirectory(nc net.Conn, peer rafttransport.NodeID,
 	gate *serviceauthz.Gate, directory *serviceauthz.ServiceDirectoryGate,
-	servicePeer serviceauthz.AuthenticatedPeer, audit serviceauthz.AuditSink) error {
+	servicePeer serviceauthz.AuthenticatedPeer, audit serviceauthz.AuditSink) (err error) {
 	// Done was added by admitConnection. Declare it before the resource defers
 	// so LIFO ordering removes and closes the connection first.
 	defer s.wg.Done()
 	defer s.releaseConnection(nc)
 	defer nc.Close()
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("shardservice: panic in connection handler: %v\n%s", r, debug.Stack())
+		}
+	}()
 	c := &shardConn{server: s, nc: nc, peer: peer, servicePeer: servicePeer,
 		directory: directory, authorization: gate, audit: audit}
 	defer func() {

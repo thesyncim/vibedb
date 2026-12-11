@@ -238,9 +238,9 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 	ordKeys := flatKeys
 	ordSlots := flatSlots
 	ordKeyToOrd := build.keyToOrdinal
-	var remapID func(tin.DocID) tin.DocID
+	var remap []uint64
 	if len(build.layers) > 0 && nOrds != build.liveRows {
-		remap := make([]uint64, nOrds)
+		remap = make([]uint64, nOrds)
 		ordKeys = make([][]byte, 0, build.liveRows)
 		ordSlots = make([]TinSlotHit, 0, build.liveRows)
 		ordKeyToOrd = make(map[string]uint64, build.liveRows)
@@ -254,7 +254,6 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 			ordKeys = append(ordKeys, k)
 			ordSlots = append(ordSlots, flatSlots[o])
 		}
-		remapID = func(id tin.DocID) tin.DocID { return tin.DocID(remap[id]) }
 	}
 	w := bufio.NewWriterSize(f, tinSidecarWriteBuffer)
 	type section struct{ off, n int64 }
@@ -263,7 +262,19 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 	for i, p := range build.paths {
 		var n int64
 		if l := build.layers[p.name]; l != nil {
+			var (
+				remapID  func(tin.DocID) tin.DocID
+				remapErr func() error
+			)
+			if remap != nil {
+				remapID, remapErr = tinOrdinalRemap(remap)
+			}
 			n, err = tin.WriteLayeredStream(l, remapID, w)
+			if remapErr != nil {
+				if rerr := remapErr(); rerr != nil {
+					err = rerr
+				}
+			}
 		} else {
 			build.materializeMu.Lock()
 			ix := build.indexes[p.name]

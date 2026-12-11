@@ -89,13 +89,18 @@ func (w *writer) raw(b []byte)       { w.buf = append(w.buf, b...) }
 func (w *writer) rawString(s string) { w.buf = append(w.buf, s...) }
 
 // flush pushes buffered messages onto the connection and reports the first
-// error seen since the last flush.
+// error seen since the last flush. Oversized scratch buffers are released once
+// flushed so an idle connection does not retain a multi-megabyte write buffer
+// after a large DataRow or staged batch.
 func (w *writer) flush() error {
 	if w.err == nil {
 		if w.beforeWrite != nil {
 			w.beforeWrite()
 		}
 		w.err = w.bw.Flush()
+	}
+	if cap(w.buf) > retainedBuffer {
+		w.buf = nil
 	}
 	return w.err
 }

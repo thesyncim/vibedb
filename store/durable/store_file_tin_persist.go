@@ -137,6 +137,23 @@ var tinSidecarSaveHook func(stage tinSidecarSaveStage)
 // stream's term directory, never the postings.
 const tinSidecarWriteBuffer = 64 << 10
 
+// tinOrdinalRemap wraps a dense-rank ordinal remap table with bounds checking
+// so a corrupt tinF docID outside [0, len(remap)) latches a corruption error
+// instead of panicking with index-out-of-range.
+func tinOrdinalRemap(remap []uint64) (remapID func(tin.DocID) tin.DocID, errFn func() error) {
+	var firstErr error
+	remapID = func(id tin.DocID) tin.DocID {
+		if uint64(id) >= uint64(len(remap)) {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("vibedb: corrupt tin docID %d out of ordinal remap bounds %d", id, len(remap))
+			}
+			return 0
+		}
+		return tin.DocID(remap[id])
+	}
+	return remapID, func() error { return firstErr }
+}
+
 // saveTinSnapshotBuild writes build to path via a fixed temp name, fsync, and
 // rename. The temp name is fixed so a crash leaves at most one stray temp per
 // collection, which the next save truncates. The metadata is written first
@@ -217,13 +234,19 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 				rank++
 			}
 		}
-		remapID := func(id tin.DocID) tin.DocID { return tin.DocID(remap[id]) }
 		for i, p := range build.paths {
 			l := build.layers[p.name]
 			if l == nil {
 				return fmt.Errorf("vibedb: tin sidecar index %q has no layered view", p.name)
 			}
-			streams[i] = func(w io.Writer) (int64, error) { return tin.WriteLayeredStream(l, remapID, w) }
+			streams[i] = func(w io.Writer) (int64, error) {
+				remapID, remapErr := tinOrdinalRemap(remap)
+				n, err := tin.WriteLayeredStream(l, remapID, w)
+				if rerr := remapErr(); rerr != nil {
+					return n, rerr
+				}
+				return n, err
+			}
 		}
 	} else if len(build.readers) == 0 {
 		build.materializeMu.Lock()
@@ -379,6 +402,9 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, remap []ui
 				return nil, fmt.Errorf("vibedb: tin sidecar missing ordinal for bucket key")
 			}
 			if remap != nil {
+				if ord >= uint64(len(remap)) {
+					return nil, fmt.Errorf("vibedb: corrupt tin bucket ordinal %d out of remap bounds %d", ord, len(remap))
+				}
 				ord = remap[ord]
 			}
 			out = binary.LittleEndian.AppendUint64(out, ord)

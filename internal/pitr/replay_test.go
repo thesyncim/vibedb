@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -437,5 +439,140 @@ func TestReplayArchiveMultiGroupRequiresGroupSelection(t *testing.T) {
 	}
 	if res.AppliedCount != 2 || res.FinalIndex != 3 || len(got) != 2 || got[0] != "b2" || got[1] != "b3" {
 		t.Fatalf("unexpected gB replay: res=%+v got=%v", res, got)
+	}
+}
+
+type mutateOnSecondGetStore struct {
+	ObjectStore
+	mu        sync.Mutex
+	targetKey string
+	gets      map[string]int
+}
+
+func (s *mutateOnSecondGetStore) Get(ctx context.Context, key string) ([]byte, error) {
+	data, err := s.ObjectStore.Get(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.gets[key]++
+	count := s.gets[key]
+	s.mu.Unlock()
+	if key == s.targetKey && count == 2 && len(data) > 0 {
+		tampered := append([]byte(nil), data...)
+		tampered[len(tampered)-1] ^= 0xff
+		return tampered, nil
+	}
+	return data, nil
+}
+
+func TestReplayArchiveStreamingFailBeforeApplyAndCutoffs(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	archiver := NewArchiver(store)
+	baseTS := time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC).UnixNano()
+
+	// Write 3 chained segments, 3 records each (Raft indexes 2..10, LSNs 1..9).
+	var (
+		prevSHA [32]byte
+		segKeys []string
+		lsn     uint64 = 1
+		raftIdx uint64 = 2
+	)
+	for segID := uint64(1); segID <= 3; segID++ {
+		enc := NewSegmentEncoder()
+		enc.Reset(segID, prevSHA, DefaultCompression)
+		for j := 0; j < 3; j++ {
+			ts := baseTS + int64(lsn)*int64(time.Second)
+			val := []byte(fmt.Sprintf("payload-idx-%d", raftIdx))
+			if err := enc.AppendRecord(WALRecord{
+				LSN:               lsn,
+				TimestampUnixNano: ts,
+				Kind:              RecordPut,
+				Key:               EntryKey("g1", raftIdx),
+				Value:             val,
+			}); err != nil {
+				t.Fatalf("AppendRecord: %v", err)
+			}
+			lsn++
+			raftIdx++
+		}
+		seg, sum, err := enc.Finalize()
+		if err != nil {
+			t.Fatalf("Finalize seg %d: %v", segID, err)
+		}
+		hdr, _, err := archiver.ArchiveWALSegment(ctx, seg)
+		if err != nil {
+			t.Fatalf("ArchiveWALSegment %d: %v", segID, err)
+		}
+		segKeys = append(segKeys, walSegmentObjectKey(hdr.FirstLSN, hdr.LastLSN, hdr.SegmentID))
+		prevSHA = sum
+	}
+
+	// 1. Mid-segment UntilIndex cutoff (index 6 lies inside segment 2: indexes 5,6,7).
+	var gotIdx []uint64
+	var gotData []string
+	res, err := ReplayArchive(ctx, store, ReplayOptions{Group: "g1", UntilIndex: 6}, RestoreSinkFunc(func(_ context.Context, e ArchivedEntry) error {
+		gotIdx = append(gotIdx, e.Index)
+		gotData = append(gotData, string(e.Data))
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("UntilIndex=6 replay: %v", err)
+	}
+	if res.AppliedCount != 5 || res.FirstIndex != 2 || res.FinalIndex != 6 || res.FinalLSN != 5 {
+		t.Fatalf("UntilIndex=6 result = %+v", res)
+	}
+	if len(gotIdx) != 5 || gotIdx[0] != 2 || gotIdx[4] != 6 || gotData[4] != "payload-idx-6" {
+		t.Fatalf("UntilIndex=6 entries = %v %v", gotIdx, gotData)
+	}
+
+	// 2. Mid-segment UntilTimeUnixNano cutoff (LSN 4 -> index 5).
+	gotIdx = nil
+	resTime, err := ReplayArchive(ctx, store, ReplayOptions{
+		Group:             "g1",
+		UntilTimeUnixNano: baseTS + 4*int64(time.Second),
+	}, RestoreSinkFunc(func(_ context.Context, e ArchivedEntry) error {
+		gotIdx = append(gotIdx, e.Index)
+		return nil
+	}))
+	if err != nil {
+		t.Fatalf("UntilTime replay: %v", err)
+	}
+	if resTime.AppliedCount != 4 || resTime.FinalIndex != 5 || resTime.FinalLSN != 4 {
+		t.Fatalf("UntilTime result = %+v", resTime)
+	}
+
+	// 3. Mutation between Pass 1 and Pass 2 must be caught via SHA-256 verification.
+	mutStore := &mutateOnSecondGetStore{
+		ObjectStore: store,
+		targetKey:   segKeys[1],
+		gets:        map[string]int{},
+	}
+	if _, err := ReplayArchive(ctx, mutStore, ReplayOptions{Group: "g1"}, RestoreSinkFunc(func(context.Context, ArchivedEntry) error {
+		return nil
+	})); !errors.Is(err, ErrCorrupted) {
+		t.Fatalf("mutated pass-2 segment err = %v, want ErrCorrupted", err)
+	}
+
+	// 4. Corrupting segment 3 must fail atomically in Pass 1 BEFORE applying a single entry!
+	raw3, err := store.Get(ctx, segKeys[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt3 := append([]byte(nil), raw3...)
+	corrupt3[len(corrupt3)-1] ^= 0xff
+	if err := store.Put(ctx, segKeys[2], corrupt3); err != nil {
+		t.Fatal(err)
+	}
+	appliedCalls := 0
+	if _, err := ReplayArchive(ctx, store, ReplayOptions{Group: "g1"}, RestoreSinkFunc(func(context.Context, ArchivedEntry) error {
+		appliedCalls++
+		return nil
+	})); !errors.Is(err, ErrCorrupted) {
+		t.Fatalf("corrupt segment 3 err = %v, want ErrCorrupted", err)
+	}
+	if appliedCalls != 0 {
+		t.Fatalf("corrupt later segment applied %d entries before failing, want 0 (fail-before-apply)", appliedCalls)
 	}
 }

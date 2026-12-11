@@ -277,9 +277,23 @@ func (r *BackupRepository) CollectConsistentLive(
 	if r.closed || r.failed {
 		return ConsistentCertificate{}, ErrRepository
 	}
+	record, exists := r.records[cert.Digest]
+	if !exists {
+		return ConsistentCertificate{}, ErrRepository
+	}
+	newSidecarBytes := uint64(len(encoded))
+	if newSidecarBytes > record.sidecarBytes && newSidecarBytes-record.sidecarBytes > r.limits.MaxDiskBytes-r.diskBytes {
+		return ConsistentCertificate{}, ErrBound
+	}
 	sidecar := consistentSidecarName(cert.Digest)
 	if err := writeBackupSidecarAtomic(r.root, sidecar, encoded); err != nil {
 		return ConsistentCertificate{}, err
+	}
+	if record.sidecarBytes != newSidecarBytes {
+		r.diskBytes = r.diskBytes - record.sidecarBytes + newSidecarBytes
+		record.rawBytes = record.rawBytes - record.sidecarBytes + newSidecarBytes
+		record.sidecarBytes = newSidecarBytes
+		r.records[cert.Digest] = record
 	}
 	return cc, nil
 }

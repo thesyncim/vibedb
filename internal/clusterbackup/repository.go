@@ -45,8 +45,9 @@ type RepositoryStats struct {
 }
 
 type backupRecord struct {
-	certificate Certificate
-	rawBytes    uint64
+	certificate  Certificate
+	rawBytes     uint64
+	sidecarBytes uint64
 }
 
 type BackupRepository struct {
@@ -182,6 +183,18 @@ func parseArtifactName(name string, prefix string) (digest [sha256.Size]byte, in
 		strconv.FormatUint(value, 16) == name[base+1:]
 }
 
+func parseConsistentSidecarName(name string, suffix string) (digest [sha256.Size]byte, ok bool) {
+	const prefix = "consistent-"
+	if len(name) != len(prefix)+sha256.Size*2+len(suffix) ||
+		name[:len(prefix)] != prefix ||
+		name[len(name)-len(suffix):] != suffix {
+		return digest, false
+	}
+	hexPart := name[len(prefix) : len(name)-len(suffix)]
+	n, err := hex.Decode(digest[:], []byte(hexPart))
+	return digest, err == nil && n == sha256.Size && digestText(digest) == hexPart
+}
+
 func (r *BackupRepository) recover() error {
 	entries, err := fs.ReadDir(r.root.FS(), ".")
 	if err != nil {
@@ -224,6 +237,15 @@ func (r *BackupRepository) recover() error {
 			}
 			continue
 		}
+		if _, ok := parseConsistentSidecarName(entry.Name(), ".cert.tmp"); ok {
+			if err := r.root.Remove(entry.Name()); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, ok := parseConsistentSidecarName(entry.Name(), ".cert"); ok {
+			continue
+		}
 		if _, _, ok := parseArtifactName(entry.Name(), "a-"); !ok {
 			return ErrRepository
 		}
@@ -234,17 +256,18 @@ func (r *BackupRepository) recover() error {
 		}
 		delete(certificates, digest)
 	}
-	// Orphan artifacts are incomplete publication state. For a live
-	// certificate, retain the exact observed index set so loadCertificate can
-	// remove every out-of-vector file before accounting the committed cut.
+	// Orphan artifacts and consistent backup sidecars are incomplete
+	// publication state. For a live certificate, retain the exact observed
+	// artifact index set and sidecar presence so loadCertificate can remove
+	// out-of-vector files and account the full committed cut.
 	liveArtifacts := make(map[[sha256.Size]byte]map[int]struct{}, len(certificates))
+	liveSidecars := make(map[[sha256.Size]byte]struct{}, len(certificates))
 	entries, err = fs.ReadDir(r.root.FS(), ".")
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
-		digest, index, ok := parseArtifactName(entry.Name(), "a-")
-		if ok {
+		if digest, index, ok := parseArtifactName(entry.Name(), "a-"); ok {
 			if _, live := certificates[digest]; !live {
 				if err := r.root.Remove(entry.Name()); err != nil {
 					return err
@@ -257,20 +280,31 @@ func (r *BackupRepository) recover() error {
 				}
 				indices[index] = struct{}{}
 			}
+			continue
+		}
+		if digest, ok := parseConsistentSidecarName(entry.Name(), ".cert"); ok {
+			if _, live := certificates[digest]; !live {
+				if err := r.root.Remove(entry.Name()); err != nil {
+					return err
+				}
+			} else {
+				liveSidecars[digest] = struct{}{}
+			}
 		}
 	}
 	if err := syncBackupRoot(r.root); err != nil {
 		return err
 	}
 	for digest := range certificates {
-		if err := r.loadCertificate(digest, liveArtifacts[digest]); err != nil {
+		_, hasSidecar := liveSidecars[digest]
+		if err := r.loadCertificate(digest, liveArtifacts[digest], hasSidecar); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *BackupRepository) loadCertificate(digest [sha256.Size]byte, observed map[int]struct{}) error {
+func (r *BackupRepository) loadCertificate(digest [sha256.Size]byte, observed map[int]struct{}, hasSidecar bool) error {
 	file, err := openBackupRegular(r.root, certificateName(digest), os.O_RDONLY, 0)
 	if err != nil {
 		return err
@@ -329,10 +363,31 @@ func (r *BackupRepository) loadCertificate(digest [sha256.Size]byte, observed ma
 		}
 		bytes += actual
 	}
+	var sidecarBytes uint64
+	if hasSidecar {
+		sidecarFile, sidecarErr := openBackupRegular(r.root, consistentSidecarName(digest), os.O_RDONLY, 0)
+		if sidecarErr != nil {
+			return errors.Join(ErrRepository, sidecarErr)
+		}
+		sidecarInfo, sidecarStatErr := sidecarFile.Stat()
+		if sidecarStatErr != nil || sidecarInfo.Size() < 0 || sidecarInfo.Size() > AbsoluteMaxCertificateBytes {
+			_ = sidecarFile.Close()
+			return errors.Join(ErrRepository, sidecarStatErr)
+		}
+		sidecarRaw := make([]byte, sidecarInfo.Size())
+		_, sidecarReadErr := io.ReadFull(sidecarFile, sidecarRaw)
+		sidecarCloseErr := sidecarFile.Close()
+		_, sidecarOpenErr := OpenConsistentCertificate(sidecarRaw, certificate)
+		if sidecarReadErr != nil || sidecarCloseErr != nil || sidecarOpenErr != nil {
+			return errors.Join(ErrRepository, sidecarReadErr, sidecarCloseErr, sidecarOpenErr)
+		}
+		sidecarBytes = uint64(len(sidecarRaw))
+		bytes += sidecarBytes
+	}
 	if r.artifacts > r.limits.MaxArtifacts-len(certificate.Groups) || bytes > r.limits.MaxDiskBytes-r.diskBytes {
 		return ErrBound
 	}
-	r.records[digest] = backupRecord{certificate: certificate, rawBytes: bytes}
+	r.records[digest] = backupRecord{certificate: certificate, rawBytes: bytes, sidecarBytes: sidecarBytes}
 	r.artifacts += len(certificate.Groups)
 	r.diskBytes += bytes
 	return nil
@@ -672,6 +727,12 @@ func (r *BackupRepository) finishDelete(digest [sha256.Size]byte) error {
 				return err
 			}
 		}
+	}
+	if err := r.root.Remove(consistentSidecarName(digest)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := r.root.Remove(consistentSidecarName(digest) + ".tmp"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	if err := r.root.Remove(deletingName(digest)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
