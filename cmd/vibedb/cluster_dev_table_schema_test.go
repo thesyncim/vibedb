@@ -102,7 +102,7 @@ func TestDevTableSchemaGrammarRefusesPreciseShapes(t *testing.T) {
 		{base + "CREATE INDEX i ON other (a)", nil, `names table "other"`},
 		{base + "CREATE INDEX i ON t (a); CREATE INDEX i ON t (b)", nil, "declared twice"},
 		{base + "CREATE INDEX i ON t USING tin (a)", nil, `access method "tin"`},
-		{base + "CREATE UNIQUE INDEX i ON t (a, b)", nil, "keyed by exactly one column"},
+		{base + "CREATE UNIQUE INDEX i ON t (a, b)", nil, "only single-column unique indexes"},
 		{base + "CREATE INDEX i ON t (a, b)", []string{"i"}, "has 2 columns"},
 		{base + "CREATE UNIQUE INDEX i ON t (id)", nil, "repeats the primary key"},
 		{base + "CREATE INDEX i ON t (a)", []string{"j"}, `--global-index "j" names no index`},
@@ -187,16 +187,24 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x', n INTEGER CHECK (n > 0))", nil, nil); err != nil {
 		t.Fatalf("preparer refused enforced DEFAULT/CHECK: %v", err)
 	}
-	// Online DDL refuses CREATE UNIQUE INDEX; provisioning accepts it.
+	// Both online DDL and provisioning accept single-column CREATE UNIQUE INDEX
+	// and refuse composite CREATE UNIQUE INDEX.
 	unique, err := sqlast.ParseStatement("CREATE UNIQUE INDEX i ON t (a)")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := gateway.ValidateClusterDDL("CREATE UNIQUE INDEX i ON t (a)", unique); err == nil {
-		t.Fatal("online DDL accepted CREATE UNIQUE INDEX")
+	if err := gateway.ValidateClusterDDL("CREATE UNIQUE INDEX i ON t (a)", unique); err != nil {
+		t.Fatalf("online DDL refused a single-column UNIQUE index: %v", err)
 	}
 	if err := sqldriver.ValidateClusterSchemaStatement("CREATE UNIQUE INDEX i ON t (a)", unique, sqldriver.ClusterSchemaProvisioning); err != nil {
 		t.Fatalf("provisioning refused a single-column UNIQUE index: %v", err)
+	}
+	compositeUnique, err := sqlast.ParseStatement("CREATE UNIQUE INDEX i ON t (a, b)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.ValidateClusterDDL("CREATE UNIQUE INDEX i ON t (a, b)", compositeUnique); err == nil {
+		t.Fatal("online DDL accepted composite CREATE UNIQUE INDEX")
 	}
 }
 
