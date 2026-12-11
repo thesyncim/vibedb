@@ -2,6 +2,7 @@ package gatewayruntime
 
 import (
 	"errors"
+	"math"
 	"unsafe"
 
 	vibejson "github.com/thesyncim/vibejson"
@@ -57,6 +58,7 @@ var serveRequestFields = vibejson.MakeFieldSet(
 	"op", "request_id", "installation_id", "issuer_epoch", "lane_ordinal",
 	"grant_digest", "issuer_sequence", "issuer_lane", "issuer_authenticator",
 	"sql", "class", "max_result_bytes", "backup_id", "params", "statements",
+	"consistent", "snapshot_timestamp", "snapshot_logical",
 )
 
 var serveStatementFields = vibejson.MakeFieldSet("sql", "params")
@@ -194,6 +196,26 @@ func (target *serveRequestDecodeTarget) UnmarshalVibeJSON(
 			request.Params = target.scratch.topParams
 		case 14:
 			cursor, err = decodeServeStatements(cursor, request, target.scratch)
+		case 15:
+			var raw vibejson.RawValue
+			raw, err = cursor.Raw()
+			if err == nil {
+				var ok bool
+				request.Consistent, ok = raw.Bool()
+				if !ok {
+					err = errInvalidServeRequest
+				}
+			}
+		case 16:
+			cursor, request.SnapshotTimestamp, err = decodeServeUint64(cursor)
+		case 17:
+			var value uint64
+			cursor, value, err = decodeServeUint64(cursor)
+			if err == nil && value <= math.MaxInt32 {
+				request.SnapshotLogical = int32(value)
+			} else if err == nil {
+				err = errInvalidServeRequest
+			}
 		}
 		if err != nil {
 			return cursor, errInvalidServeRequest

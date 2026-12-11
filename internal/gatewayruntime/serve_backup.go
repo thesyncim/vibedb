@@ -6,17 +6,20 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"math"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
-const maxGatewayBackupRequestBytes = 112
+const maxGatewayBackupRequestBytes = 256
 
 var (
 	errInvalidGatewayBackupRequest = errors.New("vibedb-gateway: invalid backup request")
-	gatewayBackupRequestFields     = vibejson.MakeFieldSet("op", "backup_id")
+	gatewayBackupRequestFields     = vibejson.MakeFieldSet("op", "backup_id", "consistent", "snapshot_timestamp", "snapshot_logical")
 	gatewayBackupRequestDecoder    = func() vibejson.Decoder[gatewayBackupWireRequest] {
 		decoder, err := vibejson.CompileDecoder[gatewayBackupWireRequest](vibejson.DecoderOptions{
 			MaxDepth: 2, ZeroCopy: true, CaseSensitive: true, Replace: true,
@@ -28,7 +31,11 @@ var (
 	}()
 )
 
-type gatewayBackupWireRequest struct{ request serveRequest }
+type gatewayBackupWireRequest struct {
+	request                serveRequest
+	consistentPresent      bool
+	snapshotLogicalPresent bool
+}
 
 type gatewayBackupOperator interface {
 	Run(context.Context, [sha256.Size]byte) (gateway.ReplicatedOperationRecord, clusterbackup.Certificate, error)
@@ -38,6 +45,18 @@ type gatewayBackupOperator interface {
 	// Release crash-safely removes the published backup of one operation and
 	// returns its certificate digest.
 	Release(context.Context, [sha256.Size]byte) ([sha256.Size]byte, error)
+}
+
+type gatewayConsistentBackupOperator interface {
+	RunConsistent(context.Context, [sha256.Size]byte, hlc.Timestamp) (
+		gateway.ReplicatedOperationRecord, clusterbackup.ConsistentCertificate, error,
+	)
+}
+
+type gatewayBackupStatusMetadataOperator interface {
+	ConsistentMetadata(context.Context, gateway.ReplicatedOperationRecord) (
+		clusterbackup.ConsistentCertificate, bool, error,
+	)
 }
 
 // gatewayBackupOperation reports whether op is one of the backup lifecycle
@@ -62,8 +81,26 @@ func gatewayBackupOperatorFromContext(ctx context.Context) gatewayBackupOperator
 
 func validGatewayBackupRequest(request serveRequest) bool {
 	identified := request.Op == "backup" || request.Op == "backup_status" || request.Op == "backup_release"
-	return (identified && len(request.BackupID) == sha256.Size*2 ||
-		request.Op == "backup_list" && request.BackupID == "") && request.RequestID == "" &&
+	if !(identified && len(request.BackupID) == sha256.Size*2 ||
+		request.Op == "backup_list" && request.BackupID == "") {
+		return false
+	}
+	if request.Op != "backup" {
+		if request.Consistent || request.SnapshotTimestamp != 0 || request.SnapshotLogical != 0 {
+			return false
+		}
+	} else {
+		if !request.Consistent && (request.SnapshotTimestamp != 0 || request.SnapshotLogical != 0) {
+			return false
+		}
+		if request.SnapshotTimestamp > math.MaxInt64 || request.SnapshotLogical < 0 {
+			return false
+		}
+		if request.SnapshotLogical != 0 && request.SnapshotTimestamp == 0 {
+			return false
+		}
+	}
+	return request.RequestID == "" &&
 		request.InstallationID == "" && request.IssuerEpoch == 0 && request.LaneOrdinal == 0 &&
 		request.GrantDigest == "" && request.IssuerSequence == 0 && request.IssuerLane == "" &&
 		request.IssuerAuthenticator == "" && !request.hasSQL() && request.Class == "" &&
@@ -85,11 +122,47 @@ func validateGatewayBackupEnvelope(raw []byte) error {
 	if gatewayBackupRequestDecoder.Decode(raw, &request) != nil || !validGatewayBackupRequest(request.request) {
 		return errInvalidGatewayBackupRequest
 	}
+	var canonical [maxGatewayBackupRequestBytes]byte
+	encoded := appendCanonicalGatewayBackupRequest(canonical[:0], request)
+	if !bytes.Equal(raw, encoded) {
+		return errInvalidGatewayBackupRequest
+	}
 	return nil
+}
+
+func appendCanonicalGatewayBackupRequest(dst []byte, wire gatewayBackupWireRequest) []byte {
+	dst = append(dst, `{"op":"`...)
+	dst = append(dst, wire.request.Op...)
+	dst = append(dst, '"')
+	if wire.request.Op != "backup_list" {
+		dst = append(dst, `,"backup_id":"`...)
+		dst = append(dst, wire.request.BackupID...)
+		dst = append(dst, '"')
+	}
+	if wire.request.Op == "backup" && wire.consistentPresent {
+		dst = append(dst, `,"consistent":`...)
+		if wire.request.Consistent {
+			dst = append(dst, "true"...)
+		} else {
+			dst = append(dst, "false"...)
+		}
+		if wire.request.SnapshotTimestamp != 0 {
+			dst = append(dst, `,"snapshot_timestamp":`...)
+			dst = strconv.AppendUint(dst, wire.request.SnapshotTimestamp, 10)
+			if wire.snapshotLogicalPresent {
+				dst = append(dst, `,"snapshot_logical":`...)
+				dst = strconv.AppendInt(dst, int64(wire.request.SnapshotLogical), 10)
+			}
+		}
+	}
+	dst = append(dst, '}')
+	return dst
 }
 
 func (wire *gatewayBackupWireRequest) UnmarshalVibeJSON(cursor vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
 	wire.request = serveRequest{}
+	wire.consistentPresent = false
+	wire.snapshotLogicalPresent = false
 	if cursor.BeginObject("gateway backup") != nil || !cursor.Field(true, gatewayBackupRequestFields.Field(0)) {
 		return cursor, errInvalidGatewayBackupRequest
 	}
@@ -120,10 +193,82 @@ func (wire *gatewayBackupWireRequest) UnmarshalVibeJSON(cursor vibejson.DecodeCu
 	}
 	var operationID [sha256.Size]byte
 	if cursor, err = decodeDurableExecBatchAckFixedHex(cursor, operationID[:]); err != nil ||
-		operationID == ([sha256.Size]byte{}) || !cursor.ExpectObjectClose() {
+		operationID == ([sha256.Size]byte{}) {
 		return cursor, errInvalidGatewayBackupRequest
 	}
 	wire.request.BackupID = hex.EncodeToString(operationID[:])
+	if wire.request.Op != "backup" {
+		if !cursor.ExpectObjectClose() {
+			return cursor, errInvalidGatewayBackupRequest
+		}
+		return cursor, nil
+	}
+	key, more, err := cursor.NextField(false)
+	if err != nil {
+		return cursor, errInvalidGatewayBackupRequest
+	}
+	if !more {
+		return cursor, nil
+	}
+	if key != "consistent" {
+		return cursor, errInvalidGatewayBackupRequest
+	}
+	raw, rawErr := cursor.Raw()
+	if rawErr != nil {
+		return cursor, errInvalidGatewayBackupRequest
+	}
+	consistent, ok := raw.Bool()
+	if !ok {
+		return cursor, errInvalidGatewayBackupRequest
+	}
+	wire.request.Consistent = consistent
+	wire.consistentPresent = true
+
+	key, more, err = cursor.NextField(false)
+	if err != nil {
+		return cursor, errInvalidGatewayBackupRequest
+	}
+	if !more {
+		return cursor, nil
+	}
+	if !consistent || key != "snapshot_timestamp" {
+		return cursor, errInvalidGatewayBackupRequest
+	}
+	raw, rawErr = cursor.Raw()
+	if rawErr != nil {
+		return cursor, errInvalidGatewayBackupRequest
+	}
+	snapTS, ok := raw.Uint64()
+	if !ok || snapTS == 0 || snapTS > math.MaxInt64 {
+		return cursor, errInvalidGatewayBackupRequest
+	}
+	wire.request.SnapshotTimestamp = snapTS
+
+	key, more, err = cursor.NextField(false)
+	if err != nil {
+		return cursor, errInvalidGatewayBackupRequest
+	}
+	if !more {
+		return cursor, nil
+	}
+	if key != "snapshot_logical" {
+		return cursor, errInvalidGatewayBackupRequest
+	}
+	raw, rawErr = cursor.Raw()
+	if rawErr != nil {
+		return cursor, errInvalidGatewayBackupRequest
+	}
+	snapLogical, ok := raw.Uint64()
+	if !ok || snapLogical > math.MaxInt32 {
+		return cursor, errInvalidGatewayBackupRequest
+	}
+	wire.request.SnapshotLogical = int32(snapLogical)
+	wire.snapshotLogicalPresent = true
+
+	_, more, err = cursor.NextField(false)
+	if err != nil || more {
+		return cursor, errInvalidGatewayBackupRequest
+	}
 	return cursor, nil
 }
 
@@ -155,7 +300,40 @@ func executeGatewayBackup(ctx context.Context, operator gatewayBackupOperator, r
 		if err != nil {
 			return &serveResponse{Error: err.Error()}
 		}
-		return backupServeResponse(operation, record)
+		response := backupServeResponse(operation, record)
+		if metaOp, ok := operator.(gatewayBackupStatusMetadataOperator); ok {
+			cc, consistent, metaErr := metaOp.ConsistentMetadata(ctx, record)
+			if metaErr != nil {
+				return &serveResponse{Error: metaErr.Error()}
+			}
+			if consistent {
+				response.BackupConsistent = true
+				response.BackupSnapshotTimestamp = cc.SnapshotTimestamp
+			}
+		}
+		return response
+	}
+	if request.Consistent {
+		consistentOp, ok := operator.(gatewayConsistentBackupOperator)
+		if !ok {
+			return &serveResponse{Error: errGatewayBackupOperator.Error()}
+		}
+		var snapTS hlc.Timestamp
+		if request.SnapshotTimestamp != 0 {
+			snapTS = hlc.Timestamp{
+				WallTime: int64(request.SnapshotTimestamp),
+				Logical:  request.SnapshotLogical,
+			}
+		}
+		record, cc, err := consistentOp.RunConsistent(ctx, operation, snapTS)
+		if err != nil {
+			return &serveResponse{Error: err.Error()}
+		}
+		response := backupServeResponse(operation, record)
+		response.BackupProof = cc.Certificate.Digest
+		response.BackupConsistent = true
+		response.BackupSnapshotTimestamp = cc.SnapshotTimestamp
+		return response
 	}
 	record, certificate, err := operator.Run(ctx, operation)
 	if err != nil {
@@ -168,6 +346,71 @@ func executeGatewayBackup(ctx context.Context, operator gatewayBackupOperator, r
 
 func backupServeResponse(operation [sha256.Size]byte, record gateway.ReplicatedOperationRecord) *serveResponse {
 	return &serveResponse{BackupID: operation, BackupStage: record.Cursor[0], BackupProof: record.Proof}
+}
+
+func writeGatewayBackupResponseFields(w *vibejson.Writer, resp *serveResponse) error {
+	if resp.BackupID != ([32]byte{}) {
+		if err := w.Key("backup_id"); err != nil {
+			return err
+		}
+		if err := writeNativeHex(w, resp.BackupID[:]); err != nil {
+			return err
+		}
+	}
+	if resp.BackupStage != 0 {
+		if err := w.Key("backup_stage"); err != nil {
+			return err
+		}
+		if err := w.Uint(resp.BackupStage); err != nil {
+			return err
+		}
+	}
+	if resp.BackupProof != ([32]byte{}) {
+		if err := w.Key("backup_proof"); err != nil {
+			return err
+		}
+		if err := writeNativeHex(w, resp.BackupProof[:]); err != nil {
+			return err
+		}
+	}
+	if resp.BackupConsistent {
+		if err := w.Key("consistent"); err != nil {
+			return err
+		}
+		if err := w.Bool(true); err != nil {
+			return err
+		}
+		if !resp.BackupSnapshotTimestamp.IsEmpty() {
+			if err := w.Key("snapshot_timestamp"); err != nil {
+				return err
+			}
+			if err := w.Uint(uint64(resp.BackupSnapshotTimestamp.WallTime)); err != nil {
+				return err
+			}
+			if resp.BackupSnapshotTimestamp.Logical != 0 {
+				if err := w.Key("snapshot_logical"); err != nil {
+					return err
+				}
+				if err := w.Uint(uint64(resp.BackupSnapshotTimestamp.Logical)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if resp.BackupReleased {
+		if err := w.Key("backup_released"); err != nil {
+			return err
+		}
+		if err := w.Bool(true); err != nil {
+			return err
+		}
+	}
+	if resp.BackupListed {
+		if err := writeGatewayBackupList(w, resp.BackupList); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writeGatewayBackupList emits the published backups as one canonical array.
@@ -211,6 +454,28 @@ func writeGatewayBackupList(w *vibejson.Writer, backups []clusterbackup.BackupSu
 		}
 		if err := w.Uint(backup.Bytes); err != nil {
 			return err
+		}
+		if err := w.Key("consistent"); err != nil {
+			return err
+		}
+		if err := w.Bool(backup.Consistent); err != nil {
+			return err
+		}
+		if backup.Consistent && !backup.SnapshotTimestamp.IsEmpty() {
+			if err := w.Key("snapshot_timestamp"); err != nil {
+				return err
+			}
+			if err := w.Uint(uint64(backup.SnapshotTimestamp.WallTime)); err != nil {
+				return err
+			}
+			if backup.SnapshotTimestamp.Logical != 0 {
+				if err := w.Key("snapshot_logical"); err != nil {
+					return err
+				}
+				if err := w.Uint(uint64(backup.SnapshotTimestamp.Logical)); err != nil {
+					return err
+				}
+			}
 		}
 		if err := w.EndObject(); err != nil {
 			return err

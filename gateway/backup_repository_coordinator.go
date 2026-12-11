@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 )
 
@@ -35,6 +36,14 @@ type RestoreStagingOptions struct {
 
 type BackupLeaderResolver interface {
 	ResolveBackupLeader(context.Context, raftmember.GroupKey) (uint64, clusterbackup.LiveArtifactExporter, error)
+}
+
+// ConsistentBackupLeaderResolver resolves each group's serving leader to an
+// HLC-consistent backup exporter and HLC clock probe function.
+type ConsistentBackupLeaderResolver interface {
+	ResolveConsistentBackupLeader(context.Context, raftmember.GroupKey) (
+		uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (hlc.Timestamp, error), error,
+	)
 }
 
 func NewBackupRepositoryCoordinator(lifecycle *BackupOperationController,
@@ -123,6 +132,33 @@ func (coordinator *BackupRepositoryCoordinator) CollectLive(ctx context.Context,
 	return exported, certificate, nil
 }
 
+// CollectConsistentLive coordinates one cluster-wide HLC-consistent backup
+// across the complete catalog inventory, durably publishes the certificate and
+// cryptographic consistency sidecar in the repository, and advances the
+// replicated lifecycle.
+func (coordinator *BackupRepositoryCoordinator) CollectConsistentLive(ctx context.Context,
+	record ReplicatedOperationRecord, cut clusterbackup.CatalogCut,
+	snapshotTimestamp hlc.Timestamp, sources []clusterbackup.ConsistentArtifactSource,
+	certify clusterbackup.CertifyCuts,
+) (ReplicatedOperationRecord, clusterbackup.ConsistentCertificate, error) {
+	if coordinator == nil || ctx == nil || certify == nil || !validBackupRecord(record, backupStageCollecting) ||
+		len(sources) != int(record.Cursor[1]) {
+		return ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, ErrBackupOperation
+	}
+	consistentCert, err := coordinator.repository.CollectConsistentLive(
+		ctx, record.ID, cut, snapshotTimestamp, sources, certify,
+	)
+	if err != nil {
+		return ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
+	}
+	artifacts := make([]clusterbackup.ArtifactInput, len(consistentCert.Certificate.Groups))
+	exported, err := coordinator.Publish(ctx, record, consistentCert.Certificate, artifacts...)
+	if err != nil {
+		return ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
+	}
+	return exported, consistentCert, nil
+}
+
 // ErrBackupCatalogDrift reports a backup collection whose exported group cuts
 // no longer match the catalog inventory they were read from: a split, merge,
 // move, ownership transfer, or schema change committed during collection.
@@ -182,6 +218,36 @@ func (coordinator *BackupRepositoryCoordinator) CollectFromLeaders(ctx context.C
 	return coordinator.CollectLive(ctx, record, cut, sources, certify)
 }
 
+// CollectConsistentFromLeaders resolves every group in the immutable catalog
+// inventory to its HLC-consistent exporter and clock probe reader, then
+// collects a cluster-wide HLC-consistent backup at one shared timestamp.
+func (coordinator *BackupRepositoryCoordinator) CollectConsistentFromLeaders(ctx context.Context,
+	record ReplicatedOperationRecord, cut clusterbackup.CatalogCut,
+	snapshotTimestamp hlc.Timestamp, resolver ConsistentBackupLeaderResolver,
+	certify clusterbackup.CertifyCuts,
+) (ReplicatedOperationRecord, clusterbackup.ConsistentCertificate, error) {
+	if ctx == nil || resolver == nil || len(cut.Groups) == 0 || len(cut.Groups) != int(record.Cursor[1]) {
+		return ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, ErrBackupOperation
+	}
+	sources := make([]clusterbackup.ConsistentArtifactSource, len(cut.Groups))
+	for index, group := range cut.Groups {
+		if cause := context.Cause(ctx); cause != nil {
+			return ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, cause
+		}
+		member, exporter, currentHLC, err := resolver.ResolveConsistentBackupLeader(ctx, group)
+		if err != nil || member == 0 || exporter == nil || (snapshotTimestamp.IsEmpty() && currentHLC == nil) {
+			return ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, errors.Join(ErrBackupOperation, err)
+		}
+		sources[index] = clusterbackup.ConsistentArtifactSource{
+			Group:        group,
+			SourceMember: member,
+			Exporter:     exporter,
+			CurrentHLC:   currentHLC,
+		}
+	}
+	return coordinator.CollectConsistentLive(ctx, record, cut, snapshotTimestamp, sources, certify)
+}
+
 // ResumeExport settles a certificate-last repository publication after a
 // gateway restart without reading or copying any shard artifact again.
 func (coordinator *BackupRepositoryCoordinator) ResumeExport(ctx context.Context,
@@ -197,6 +263,9 @@ func (coordinator *BackupRepositoryCoordinator) ResumeExport(ctx context.Context
 	if err != nil || certificate.Operation != record.ID ||
 		!backupCertificateMatchesIntent(record, certificate) {
 		return ReplicatedOperationRecord{}, clusterbackup.Certificate{}, errors.Join(ErrBackupOperation, err)
+	}
+	if _, _, sidecarErr := coordinator.repository.VerifyConsistentSidecarIfPresent(certificate); sidecarErr != nil {
+		return ReplicatedOperationRecord{}, clusterbackup.Certificate{}, errors.Join(ErrBackupOperation, sidecarErr)
 	}
 	if validBackupRecord(record, backupStageCertified) {
 		record, err = coordinator.Publish(ctx, record, certificate)
@@ -240,6 +309,9 @@ func (coordinator *BackupRepositoryCoordinator) StageRestore(ctx context.Context
 	published, err := coordinator.repository.Certificate(certificate.Digest)
 	if err != nil || published.Digest != certificate.Digest {
 		return nil, ReplicatedOperationRecord{}, errors.Join(ErrBackupOperation, err)
+	}
+	if _, _, sidecarErr := coordinator.repository.VerifyConsistentSidecarIfPresent(published); sidecarErr != nil {
+		return nil, ReplicatedOperationRecord{}, errors.Join(clusterbackup.ErrRestoreVerify, sidecarErr)
 	}
 	permit, err := clusterbackup.VerifyRestoreArtifacts(ctx, published, options.Restore,
 		options.TargetClusterID, options.TargetClusterIncarnation, clusterbackup.RestoreVerifyOptions{

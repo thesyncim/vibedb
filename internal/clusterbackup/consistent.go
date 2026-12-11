@@ -115,14 +115,14 @@ func computeConsistentCertificateDigest(certDigest [sha256.Size]byte, snapTS hlc
 // base backup Certificate, the coordinated SnapshotTimestamp, and every shard
 // group's verified CutTimestamp (requiring CutTimestamp >= SnapshotTimestamp).
 func VerifyConsistentCertificate(cc ConsistentCertificate) error {
-	if cc.SnapshotTimestamp == (hlc.Timestamp{}) {
-		return fmt.Errorf("%w: zero snapshot timestamp", ErrConsistentTimestamp)
+	if cc.SnapshotTimestamp == (hlc.Timestamp{}) || !validHLC(cc.SnapshotTimestamp, false) {
+		return fmt.Errorf("%w: invalid snapshot timestamp", ErrConsistentTimestamp)
 	}
 	if len(cc.GroupTimestamps) != len(cc.Certificate.Groups) || len(cc.GroupTimestamps) == 0 {
 		return fmt.Errorf("%w: group timestamp count mismatch", ErrConsistentTimestamp)
 	}
 	for i, ts := range cc.GroupTimestamps {
-		if ts == (hlc.Timestamp{}) || ts.Less(cc.SnapshotTimestamp) {
+		if ts == (hlc.Timestamp{}) || !validHLC(ts, false) || ts.Less(cc.SnapshotTimestamp) {
 			return fmt.Errorf("%w: group %d cut timestamp %v precedes snapshot timestamp %v",
 				ErrConsistentTimestamp, i, ts, cc.SnapshotTimestamp)
 		}
@@ -213,10 +213,20 @@ func (r *BackupRepository) CollectConsistentLive(
 	sources []ConsistentArtifactSource,
 	certify CertifyCuts,
 ) (ConsistentCertificate, error) {
-	if r == nil || ctx == nil || certify == nil || len(sources) == 0 || len(sources) != len(authority.Groups) {
+	if r == nil || ctx == nil || certify == nil || operation == ([sha256.Size]byte{}) ||
+		len(sources) == 0 || len(sources) != len(authority.Groups) {
 		return ConsistentCertificate{}, ErrCatalogCut
 	}
-	if snapshotTimestamp == (hlc.Timestamp{}) {
+	if !validHLC(snapshotTimestamp, true) {
+		return ConsistentCertificate{}, ErrConsistentTimestamp
+	}
+	explicitTimestamp := !snapshotTimestamp.IsEmpty()
+	if existing, found, err := r.findPublishedConsistent(operation, authority, snapshotTimestamp, explicitTimestamp); err != nil {
+		return ConsistentCertificate{}, err
+	} else if found {
+		return existing, nil
+	}
+	if !explicitTimestamp {
 		var err error
 		snapshotTimestamp, err = ChooseConsistentTimestamp(ctx, sources)
 		if err != nil {
@@ -225,6 +235,7 @@ func (r *BackupRepository) CollectConsistentLive(
 	}
 	var tsMu sync.Mutex
 	groupTimestamps := make([]hlc.Timestamp, len(sources))
+	exportedCount := 0
 	liveSources := make([]LiveArtifactSource, len(sources))
 	for i, src := range sources {
 		if src.Exporter == nil {
@@ -250,6 +261,7 @@ func (r *BackupRepository) CollectConsistentLive(
 				}
 				tsMu.Lock()
 				groupTimestamps[idx] = ccut.CutTimestamp
+				exportedCount++
 				tsMu.Unlock()
 				return ccut.Cut, nil
 			}},
@@ -258,6 +270,16 @@ func (r *BackupRepository) CollectConsistentLive(
 	cert, err := r.CollectLive(ctx, operation, authority, liveSources, certify)
 	if err != nil {
 		return ConsistentCertificate{}, err
+	}
+	if exportedCount == 0 {
+		existing, ok, readErr := r.VerifyConsistentSidecarIfPresent(cert)
+		if readErr != nil {
+			return ConsistentCertificate{}, readErr
+		}
+		if !ok || (explicitTimestamp && existing.SnapshotTimestamp != snapshotTimestamp) {
+			return ConsistentCertificate{}, ErrConsistentTimestamp
+		}
+		return existing, nil
 	}
 	cc := ConsistentCertificate{
 		Certificate:       cert,
@@ -293,9 +315,96 @@ func (r *BackupRepository) CollectConsistentLive(
 		r.diskBytes = r.diskBytes - record.sidecarBytes + newSidecarBytes
 		record.rawBytes = record.rawBytes - record.sidecarBytes + newSidecarBytes
 		record.sidecarBytes = newSidecarBytes
-		r.records[cert.Digest] = record
 	}
+	record.consistent = true
+	record.snapshotTimestamp = cc.SnapshotTimestamp
+	r.records[cert.Digest] = record
 	return cc, nil
+}
+
+func (r *BackupRepository) findPublishedConsistent(
+	operation [sha256.Size]byte,
+	authority CatalogCut,
+	snapshotTimestamp hlc.Timestamp,
+	explicitTimestamp bool,
+) (ConsistentCertificate, bool, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.failed {
+		return ConsistentCertificate{}, false, ErrRepository
+	}
+	for _, record := range r.records {
+		if record.certificate.Operation != operation {
+			continue
+		}
+		if record.certificate.CatalogGeneration != authority.Generation ||
+			record.certificate.CatalogDigest != authority.Digest ||
+			record.certificate.PolicyGeneration != authority.PolicyGeneration {
+			return ConsistentCertificate{}, false, ErrCatalogCut
+		}
+		cc, ok, err := r.verifyConsistentSidecarLocked(record)
+		if err != nil {
+			return ConsistentCertificate{}, false, err
+		}
+		if !ok || (explicitTimestamp && cc.SnapshotTimestamp != snapshotTimestamp) {
+			return ConsistentCertificate{}, false, ErrConsistentTimestamp
+		}
+		return cc, true, nil
+	}
+	return ConsistentCertificate{}, false, nil
+}
+
+// VerifyConsistentSidecarIfPresent verifies the persisted consistent-<hex>.cert
+// sidecar for base whenever the backup is consistent or a sidecar file exists
+// on disk. It returns (zero, false, nil) for an ordinary non-consistent backup
+// with no sidecar, (cc, true, nil) for a verified consistent backup, and an
+// error wrapping ErrConsistentTimestamp if the sidecar is missing, corrupted,
+// or tampered with.
+func (r *BackupRepository) VerifyConsistentSidecarIfPresent(base Certificate) (ConsistentCertificate, bool, error) {
+	if r == nil {
+		return ConsistentCertificate{}, false, ErrRepository
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.failed {
+		return ConsistentCertificate{}, false, ErrRepository
+	}
+	record, exists := r.records[base.Digest]
+	if !exists {
+		return ConsistentCertificate{}, false, ErrNotFound
+	}
+	return r.verifyConsistentSidecarLocked(record)
+}
+
+func (r *BackupRepository) verifyConsistentSidecarLocked(record backupRecord) (ConsistentCertificate, bool, error) {
+	name := consistentSidecarName(record.certificate.Digest)
+	info, statErr := r.root.Lstat(name)
+	if errors.Is(statErr, os.ErrNotExist) {
+		if record.consistent || record.sidecarBytes != 0 {
+			return ConsistentCertificate{}, false, fmt.Errorf("%w: consistent sidecar missing", ErrConsistentTimestamp)
+		}
+		return ConsistentCertificate{}, false, nil
+	}
+	if statErr != nil || !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > AbsoluteMaxCertificateBytes {
+		return ConsistentCertificate{}, false, errors.Join(ErrConsistentTimestamp, statErr)
+	}
+	f, err := openBackupRegular(r.root, name, os.O_RDONLY, 0)
+	if err != nil {
+		return ConsistentCertificate{}, false, errors.Join(ErrConsistentTimestamp, err)
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, AbsoluteMaxCertificateBytes+1))
+	closeErr := f.Close()
+	if readErr != nil || closeErr != nil || len(raw) > AbsoluteMaxCertificateBytes {
+		return ConsistentCertificate{}, false, errors.Join(ErrConsistentTimestamp, readErr, closeErr)
+	}
+	cc, openErr := OpenConsistentCertificate(raw, record.certificate)
+	if openErr != nil {
+		return ConsistentCertificate{}, false, openErr
+	}
+	if record.consistent && cc.SnapshotTimestamp != record.snapshotTimestamp {
+		return ConsistentCertificate{}, false, fmt.Errorf("%w: consistent sidecar snapshot timestamp mismatch", ErrConsistentTimestamp)
+	}
+	return cc, true, nil
 }
 
 // ReadConsistentCertificate loads and verifies the persisted consistency

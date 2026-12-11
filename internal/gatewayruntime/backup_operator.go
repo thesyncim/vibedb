@@ -9,7 +9,10 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
+	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/replicacontrol"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
@@ -63,6 +66,82 @@ func (runtime *gatewayBackupOperatorRuntime) Run(ctx context.Context, operation 
 				runtime.read, runtime.write, routes)
 		})
 }
+
+// RunConsistent coordinates a cluster-wide HLC-consistent live backup across
+// the complete catalog inventory. When snapshotTimestamp is zero, every group's
+// serving leader clock is probed and the maximum HLC timestamp is selected.
+func (runtime *gatewayBackupOperatorRuntime) RunConsistent(
+	ctx context.Context,
+	operation [sha256.Size]byte,
+	snapshotTimestamp hlc.Timestamp,
+) (gateway.ReplicatedOperationRecord, clusterbackup.ConsistentCertificate, error) {
+	if runtime == nil || ctx == nil || operation == ([sha256.Size]byte{}) || runtime.authority == nil ||
+		runtime.gate == nil || runtime.repository == nil || runtime.opener == nil || runtime.observer == nil {
+		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, errGatewayBackupOperator
+	}
+	adapter := gatewayBackupCatalogAuthority{authority: runtime.authority}
+	lifecycle, err := gateway.NewBackupOperationController(adapter, runtime.gate, runtime.principal)
+	if err != nil {
+		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
+	}
+	coordinator, err := gateway.NewBackupRepositoryCoordinator(lifecycle, runtime.repository)
+	if err != nil {
+		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
+	}
+	return runGatewayConsistentBackupAttempts(ctx, operation, snapshotTimestamp,
+		runtime.authority, runtime.repository, lifecycle, coordinator,
+		func(routes []gateway.ReplicatedRoute) (gateway.ConsistentBackupLeaderResolver, error) {
+			return newGatewayBackupLeaderResolver(operation, runtime.opener, runtime.observer,
+				runtime.read, runtime.write, routes)
+		})
+}
+
+// ResolveConsistentBackupLeader resolves a group's serving leader to a v2
+// HLC-consistent live backup client and clock probe reader.
+func (resolver *gatewayBackupLeaderResolver) ResolveConsistentBackupLeader(
+	ctx context.Context,
+	group raftmember.GroupKey,
+) (uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (hlc.Timestamp, error), error) {
+	if resolver == nil || ctx == nil {
+		return 0, nil, nil, errGatewayBackupRemote
+	}
+	route, found := resolver.routes[group]
+	if !found {
+		return 0, nil, nil, errGatewayBackupRemote
+	}
+	step := gatewayBackupObservationStep(resolver.operation, group)
+	var observed error
+	for _, endpoint := range route.replicas {
+		request := replicacontrol.Request{Operation: resolver.operation, Step: step, Group: group,
+			TargetMember: endpoint.Member, ExpectedReplicaSetVersion: route.replicaSetVersion}
+		observation, err := resolver.observer.Observe(ctx, endpoint.Node, request)
+		if err == nil && observation.Status.MemberID == endpoint.Member &&
+			observation.Status.LeaderID == endpoint.Member && observation.Status.Term != 0 {
+			node := endpoint.Node
+			member := endpoint.Member
+			operation := resolver.operation
+			client := clusterbackup.LiveClient{Open: func(openCtx context.Context) (rafttransport.PeerConnection, error) {
+				return resolver.opener.OpenShardControl(openCtx, node)
+			}, ReadDeadline: resolver.read, WriteDeadline: resolver.write}
+			probeClock := func(probeCtx context.Context) (hlc.Timestamp, error) {
+				res, probeErr := client.ProbeClock(probeCtx, clusterbackup.LiveRequest{
+					Operation:    operation,
+					Group:        group,
+					SourceMember: member,
+				})
+				if probeErr != nil {
+					return hlc.Timestamp{}, probeErr
+				}
+				return res.CommitClock, nil
+			}
+			return member, client, probeClock, nil
+		}
+		observed = errors.Join(observed, err)
+	}
+	return 0, nil, nil, errors.Join(errGatewayBackupRemote, observed)
+}
+
+var _ gateway.ConsistentBackupLeaderResolver = (*gatewayBackupLeaderResolver)(nil)
 
 // gatewayBackupCatalogAttempts bounds how many fresh catalog inventories one
 // backup request collects before it reports ErrBackupCatalogDrift.
@@ -159,6 +238,118 @@ func runGatewayBackupAttempts(ctx context.Context, operation [sha256.Size]byte,
 		fmt.Errorf("%w: %d attempts exhausted: %w", gateway.ErrBackupCatalogDrift, gatewayBackupCatalogAttempts, drift)
 }
 
+// runGatewayConsistentBackupAttempts collects one HLC-consistent backup across
+// a catalog inventory with the same catalog-drift retry discipline as
+// runGatewayBackupAttempts.
+func runGatewayConsistentBackupAttempts(
+	ctx context.Context,
+	operation [sha256.Size]byte,
+	snapshotTimestamp hlc.Timestamp,
+	catalog gatewayBackupCatalogReader,
+	repository *clusterbackup.BackupRepository,
+	lifecycle *gateway.BackupOperationController,
+	coordinator *gateway.BackupRepositoryCoordinator,
+	resolve func([]gateway.ReplicatedRoute) (gateway.ConsistentBackupLeaderResolver, error),
+) (gateway.ReplicatedOperationRecord, clusterbackup.ConsistentCertificate, error) {
+	var drift error
+	explicitTimestamp := !snapshotTimestamp.IsEmpty()
+	for attempt := 0; attempt < gatewayBackupCatalogAttempts; attempt++ {
+		snapshot, err := catalog.Read(ctx)
+		if err != nil {
+			return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
+		}
+		cut, routes, err := gateway.BackupCatalogCut(snapshot)
+		if err != nil {
+			return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
+		}
+		record, err := gateway.NewBackupOperation(operation, cut)
+		if err != nil {
+			return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
+		}
+		submitted := false
+		stored, readErr := catalog.ReadOperation(ctx, operation)
+		switch {
+		case readErr == nil:
+			if stored.ID != record.ID || stored.Kind != record.Kind {
+				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, gateway.ErrBackupOperation
+			}
+			if !stored.Equal(record) && (stored.CatalogGeneration != record.CatalogGeneration ||
+				stored.IntentDigest != record.IntentDigest || !bytes.Equal(stored.Intent, record.Intent)) {
+				if stored.Cursor[0] != record.Cursor[0] {
+					return resumeConsistentGatewayExport(ctx, coordinator, repository, stored, snapshotTimestamp, explicitTimestamp)
+				}
+				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{},
+					fmt.Errorf("%w: backup %x was submitted at catalog generation %d, now %d; use a new backup_id",
+						gateway.ErrBackupCatalogDrift, operation[:], stored.CatalogGeneration, record.CatalogGeneration)
+			}
+			if !stored.Equal(record) {
+				return resumeConsistentGatewayExport(ctx, coordinator, repository, stored, snapshotTimestamp, explicitTimestamp)
+			}
+			record, submitted = stored, true
+		case errors.Is(readErr, gateway.ErrReplicatedOperationMissing):
+		default:
+			return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, readErr
+		}
+		resolver, err := resolve(routes)
+		if err != nil {
+			return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
+		}
+		certify := func(ctx context.Context, cuts []clusterbackup.GroupCut) error {
+			if err := gateway.CheckBackupCutFences(snapshot, routes, cuts); err != nil {
+				return err
+			}
+			again, err := catalog.Read(ctx)
+			if err != nil {
+				return err
+			}
+			digest, err := gateway.CatalogSnapshotDigest(again)
+			if err != nil {
+				return err
+			}
+			if again.Generation() != cut.Generation || digest != cut.Digest {
+				return fmt.Errorf("%w: catalog generation %d became %d during collection",
+					gateway.ErrBackupCatalogDrift, cut.Generation, again.Generation())
+			}
+			if submitted {
+				return nil
+			}
+			return lifecycle.Submit(ctx, record)
+		}
+		result, cc, err := coordinator.CollectConsistentFromLeaders(ctx, record, cut, snapshotTimestamp, resolver, certify)
+		if !errors.Is(err, gateway.ErrBackupCatalogDrift) || submitted {
+			return result, cc, err
+		}
+		drift = errors.Join(drift, err)
+	}
+	return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{},
+		fmt.Errorf("%w: %d attempts exhausted: %w", gateway.ErrBackupCatalogDrift, gatewayBackupCatalogAttempts, drift)
+}
+
+func resumeConsistentGatewayExport(
+	ctx context.Context,
+	coordinator *gateway.BackupRepositoryCoordinator,
+	repository *clusterbackup.BackupRepository,
+	stored gateway.ReplicatedOperationRecord,
+	snapshotTimestamp hlc.Timestamp,
+	explicitTimestamp bool,
+) (gateway.ReplicatedOperationRecord, clusterbackup.ConsistentCertificate, error) {
+	resumed, cert, err := coordinator.ResumeExport(ctx, stored)
+	if err != nil {
+		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
+	}
+	if repository == nil {
+		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, clusterbackup.ErrConsistentTimestamp
+	}
+	cc, ok, err := repository.VerifyConsistentSidecarIfPresent(cert)
+	if err != nil {
+		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
+	}
+	if !ok || (explicitTimestamp && cc.SnapshotTimestamp != snapshotTimestamp) {
+		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, clusterbackup.ErrConsistentTimestamp
+	}
+	return resumed, cc, nil
+}
+
 func (runtime *gatewayBackupOperatorRuntime) Status(ctx context.Context, operation [sha256.Size]byte) (gateway.ReplicatedOperationRecord, error) {
 	if runtime == nil || ctx == nil || operation == ([sha256.Size]byte{}) || runtime.authority == nil ||
 		runtime.gate == nil ||
@@ -173,12 +364,90 @@ func (runtime *gatewayBackupOperatorRuntime) authorized() bool {
 		runtime.gate.CheckAuthority(runtime.principal, serviceauthz.CapabilityBackup) == serviceauthz.DecisionAllow
 }
 
-// List reports every backup published in the server-local repository.
+// ConsistentMetadata loads and verifies the persisted consistency sidecar for
+// record when present in the server-local backup repository.
+func (runtime *gatewayBackupOperatorRuntime) ConsistentMetadata(
+	ctx context.Context,
+	record gateway.ReplicatedOperationRecord,
+) (clusterbackup.ConsistentCertificate, bool, error) {
+	if ctx == nil || !runtime.authorized() || record.ID == ([sha256.Size]byte{}) {
+		return clusterbackup.ConsistentCertificate{}, false, nil
+	}
+	summaries, err := runtime.repository.List()
+	if err != nil {
+		return clusterbackup.ConsistentCertificate{}, false, err
+	}
+	for _, summary := range summaries {
+		if summary.Operation != record.ID {
+			continue
+		}
+		cert, certErr := runtime.repository.Certificate(summary.Certificate)
+		if certErr != nil {
+			return clusterbackup.ConsistentCertificate{}, false, certErr
+		}
+		return runtime.repository.VerifyConsistentSidecarIfPresent(cert)
+	}
+	return clusterbackup.ConsistentCertificate{}, false, nil
+}
+
+// VerifyOperation verifies the published certificate and, when present, the
+// cryptographic consistency sidecar for operation.
+func (runtime *gatewayBackupOperatorRuntime) VerifyOperation(
+	ctx context.Context,
+	operation [sha256.Size]byte,
+) (clusterbackup.Certificate, *clusterbackup.ConsistentCertificate, error) {
+	if ctx == nil || operation == ([sha256.Size]byte{}) || !runtime.authorized() {
+		return clusterbackup.Certificate{}, nil, errGatewayBackupOperator
+	}
+	summaries, err := runtime.repository.List()
+	if err != nil {
+		return clusterbackup.Certificate{}, nil, err
+	}
+	for _, summary := range summaries {
+		if summary.Operation != operation {
+			continue
+		}
+		cert, certErr := runtime.repository.Certificate(summary.Certificate)
+		if certErr != nil {
+			return clusterbackup.Certificate{}, nil, certErr
+		}
+		cc, ok, sidecarErr := runtime.repository.VerifyConsistentSidecarIfPresent(cert)
+		if sidecarErr != nil {
+			return clusterbackup.Certificate{}, nil, sidecarErr
+		}
+		if ok {
+			return cert, &cc, nil
+		}
+		return cert, nil, nil
+	}
+	return clusterbackup.Certificate{}, nil, clusterbackup.ErrNotFound
+}
+
+// List reports every backup published in the server-local repository, enriching
+// each entry with verified HLC consistency metadata when a sidecar is present.
 func (runtime *gatewayBackupOperatorRuntime) List(ctx context.Context) ([]clusterbackup.BackupSummary, error) {
 	if ctx == nil || !runtime.authorized() {
 		return nil, errGatewayBackupOperator
 	}
-	return runtime.repository.List()
+	summaries, err := runtime.repository.List()
+	if err != nil {
+		return nil, err
+	}
+	for index := range summaries {
+		cert, certErr := runtime.repository.Certificate(summaries[index].Certificate)
+		if certErr != nil {
+			return nil, certErr
+		}
+		cc, ok, sidecarErr := runtime.repository.VerifyConsistentSidecarIfPresent(cert)
+		if sidecarErr != nil {
+			return nil, sidecarErr
+		}
+		summaries[index].Consistent = ok
+		if ok {
+			summaries[index].SnapshotTimestamp = cc.SnapshotTimestamp
+		}
+	}
+	return summaries, nil
 }
 
 // Release removes one published backup through the repository's crash-safe

@@ -5,12 +5,14 @@ package clusterbackupservice
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -25,10 +27,59 @@ type Owner interface {
 	ReadLinearizableSnapshot(context.Context, raftservice.LinearizableSnapshotRequest) (*raftservice.LinearizableSnapshotCut, error)
 }
 
+// AsOfSnapshotRequest requests one immutable target-free backup snapshot cut
+// consistent at SnapshotTimestamp.
+type AsOfSnapshotRequest struct {
+	Fence             raftservice.ServingFence
+	Capability        serviceauthz.Capability
+	SnapshotTimestamp hlc.Timestamp
+}
+
+// AsOfSnapshotCut owns a pinned ReadSnapshot captured at SnapshotTimestamp
+// together with its verified CutTimestamp (>= SnapshotTimestamp).
+type AsOfSnapshotCut struct {
+	Snapshot     *replicatedstate.ReadSnapshot
+	CutTimestamp hlc.Timestamp
+	CloseFunc    func() error
+}
+
+// Close releases resources owned by cut. It is safe to call on a nil receiver.
+func (cut *AsOfSnapshotCut) Close() error {
+	if cut == nil || cut.CloseFunc == nil {
+		return nil
+	}
+	return cut.CloseFunc()
+}
+
+// AsOfSnapshotOwner is an optional extension of Owner for capturing an exact
+// historical snapshot at a coordinated HLC SnapshotTimestamp. Implementations
+// must fail closed when history at SnapshotTimestamp is unavailable/pruned or
+// not yet closed, and must never silently fall back to latest state.
+type AsOfSnapshotOwner interface {
+	ReadSnapshotAsOf(context.Context, AsOfSnapshotRequest) (*AsOfSnapshotCut, error)
+}
+
+// ClockOwner is an optional extension of Owner for reporting a group's
+// replicated HLC clock and AS OF history floor during clock probes.
+type ClockOwner interface {
+	ReadBackupClock(context.Context, raftmember.GroupKey, raftservice.ServingState) (clusterbackup.ClockProbeResult, error)
+}
+
 type AuthorizeFunc func(rafttransport.PeerIdentity, clusterbackup.LiveRequest) bool
 
 type Options struct {
-	Owner                       Owner
+	Owner Owner
+	// ReadSnapshotAsOf optionally supplies the historical snapshot reader for
+	// v2 consistent backup requests with a non-zero SnapshotTimestamp. When
+	// nil, Service checks whether Owner implements AsOfSnapshotOwner. If
+	// neither is available, non-zero SnapshotTimestamp requests fail closed
+	// with clusterbackup.ErrConsistentHistoryUnavailable.
+	ReadSnapshotAsOf func(context.Context, AsOfSnapshotRequest) (*AsOfSnapshotCut, error)
+	// ReadClock optionally supplies the HLC clock reader for VBBACKCK clock
+	// probes and v2 CutTimestamp reporting. When nil, Service checks whether
+	// Owner implements ClockOwner and otherwise reads CommitClock and
+	// ClosedTimestamp from Owner.Probe.
+	ReadClock                   func(context.Context, raftmember.GroupKey, raftservice.ServingState) (clusterbackup.ClockProbeResult, error)
 	Authorize                   AuthorizeFunc
 	ReadDeadline, WriteDeadline rafttransport.DeadlineFunc
 	ChunkBytes                  int
@@ -39,14 +90,30 @@ type Metrics struct {
 	Requests, Faults, LogicalArtifactBytes, SnapshotScanBytes uint64
 }
 
+type linearizableSnapshotCut interface {
+	Snapshot() *replicatedstate.ReadSnapshot
+	Close() error
+}
+
 type Service struct {
-	options Options
-	tokens  chan struct{}
-	pool    sync.Pool
-	request atomic.Uint64
-	faults  atomic.Uint64
-	logical atomic.Uint64
-	scanned atomic.Uint64
+	options              Options
+	readLinearizableHook func(context.Context, raftservice.LinearizableSnapshotRequest) (linearizableSnapshotCut, error)
+	tokens               chan struct{}
+	pool                 sync.Pool
+	request              atomic.Uint64
+	faults               atomic.Uint64
+	logical              atomic.Uint64
+	scanned              atomic.Uint64
+}
+
+func (service *Service) readLinearizableSnapshot(
+	ctx context.Context,
+	request raftservice.LinearizableSnapshotRequest,
+) (linearizableSnapshotCut, error) {
+	if service.readLinearizableHook != nil {
+		return service.readLinearizableHook(ctx, request)
+	}
+	return service.options.Owner.ReadLinearizableSnapshot(ctx, request)
 }
 
 func New(options Options) (*Service, error) {
@@ -88,8 +155,30 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 	if err := connection.SetReadDeadline(service.options.ReadDeadline()); err != nil {
 		return err
 	}
+	var discriminator [8]byte
+	if _, err := io.ReadFull(connection, discriminator[:]); err != nil {
+		return errors.Join(clusterbackup.ErrLiveBackup, err)
+	}
+	switch discriminator {
+	case clusterbackup.LiveRequestDiscriminator():
+		return service.serveLiveV1(ctx, connection, discriminator)
+	case clusterbackup.ConsistentLiveRequestDiscriminator():
+		return service.serveConsistentV2(ctx, connection, discriminator)
+	case clusterbackup.ClockProbeRequestDiscriminator():
+		return service.serveClockProbe(ctx, connection, discriminator)
+	default:
+		return clusterbackup.ErrLiveBackup
+	}
+}
+
+func (service *Service) serveLiveV1(
+	ctx context.Context,
+	connection rafttransport.PeerConnection,
+	discriminator [8]byte,
+) error {
 	var raw [clusterbackup.LiveRequestBytes]byte
-	if _, err := io.ReadFull(connection, raw[:]); err != nil {
+	copy(raw[:8], discriminator[:])
+	if _, err := io.ReadFull(connection, raw[8:]); err != nil {
 		return errors.Join(clusterbackup.ErrLiveBackup, err)
 	}
 	request, err := clusterbackup.OpenLiveRequest(raw[:])
@@ -102,24 +191,13 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 	default:
 		return clusterbackup.ErrBound
 	}
-	// The pool holds *[]byte so retrieved headers never box on Put: the
-	// pointer cycles pool-to-pool while only the header bytes copy.
-	pooled, _ := service.pool.Get().(*[]byte)
-	if pooled == nil {
-		pooled = new([]byte)
-	}
-	workspace := *pooled
-	if cap(workspace) < service.options.ChunkBytes {
-		workspace = make([]byte, 0, service.options.ChunkBytes)
-	}
-	workspace = workspace[:0]
-	*pooled = workspace
+	pooled, workspace := service.acquireWorkspace()
 	defer service.pool.Put(pooled)
 	state, err := service.options.Owner.Probe(ctx, request.Group)
 	if err != nil || state.Identity.MemberID != request.SourceMember {
 		return errors.Join(clusterbackup.ErrLiveBackup, err)
 	}
-	cut, err := service.options.Owner.ReadLinearizableSnapshot(ctx, raftservice.LinearizableSnapshotRequest{
+	cut, err := service.readLinearizableSnapshot(ctx, raftservice.LinearizableSnapshotRequest{
 		Fence: state.Fence(), Capability: serviceauthz.CapabilityBackup})
 	if err != nil {
 		return errors.Join(clusterbackup.ErrLiveBackup, err)
@@ -143,6 +221,239 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 	service.logical.Add(groupCut.ArtifactBytes)
 	service.scanned.Add(groupCut.ArtifactBytes * 2)
 	return nil
+}
+
+func (service *Service) serveClockProbe(
+	ctx context.Context,
+	connection rafttransport.PeerConnection,
+	discriminator [8]byte,
+) error {
+	var raw [clusterbackup.ClockProbeRequestBytes]byte
+	copy(raw[:8], discriminator[:])
+	if _, err := io.ReadFull(connection, raw[8:]); err != nil {
+		return errors.Join(clusterbackup.ErrLiveBackup, err)
+	}
+	request, err := clusterbackup.OpenClockProbeRequest(raw[:])
+	if err != nil || !service.options.Authorize(connection.PeerIdentity(), request) {
+		return clusterbackup.ErrLiveBackup
+	}
+	select {
+	case service.tokens <- struct{}{}:
+		defer func() { <-service.tokens }()
+	default:
+		return clusterbackup.ErrBound
+	}
+	writer := deadlineWriter{connection: connection, deadline: service.options.WriteDeadline}
+	state, err := service.options.Owner.Probe(ctx, request.Group)
+	if err != nil || state.Identity.MemberID != request.SourceMember {
+		service.writeConsistentRefusal(&writer, request.Operation, clusterbackup.ConsistentErrorSnapshotUnavailable, hlc.Timestamp{})
+		return errors.Join(clusterbackup.ErrLiveBackup, err)
+	}
+	result, err := service.readClock(ctx, request.Group, state)
+	if err != nil || !result.Valid() {
+		service.writeConsistentRefusal(&writer, request.Operation, clusterbackup.ConsistentErrorSnapshotUnavailable, hlc.Timestamp{})
+		return errors.Join(clusterbackup.ErrConsistentTimestamp, err)
+	}
+	response, err := clusterbackup.AppendClockProbeResponse(request.Operation, result)
+	if err != nil {
+		return errors.Join(clusterbackup.ErrLiveBackup, err)
+	}
+	if _, err = writer.Write(response[:]); err != nil {
+		return errors.Join(clusterbackup.ErrLiveBackup, err)
+	}
+	return nil
+}
+
+func (service *Service) serveConsistentV2(
+	ctx context.Context,
+	connection rafttransport.PeerConnection,
+	discriminator [8]byte,
+) error {
+	var raw [clusterbackup.ConsistentLiveRequestBytes]byte
+	copy(raw[:8], discriminator[:])
+	if _, err := io.ReadFull(connection, raw[8:]); err != nil {
+		return errors.Join(clusterbackup.ErrLiveBackup, err)
+	}
+	request, err := clusterbackup.OpenConsistentLiveRequest(raw[:])
+	if err != nil || !service.options.Authorize(connection.PeerIdentity(), request.LiveRequest) {
+		return clusterbackup.ErrLiveBackup
+	}
+	select {
+	case service.tokens <- struct{}{}:
+		defer func() { <-service.tokens }()
+	default:
+		return clusterbackup.ErrBound
+	}
+	pooled, workspace := service.acquireWorkspace()
+	defer service.pool.Put(pooled)
+	writer := deadlineWriter{connection: connection, deadline: service.options.WriteDeadline}
+	state, err := service.options.Owner.Probe(ctx, request.Group)
+	if err != nil || state.Identity.MemberID != request.SourceMember {
+		service.writeConsistentRefusal(&writer, request.Operation, clusterbackup.ConsistentErrorSnapshotUnavailable, hlc.Timestamp{})
+		return errors.Join(clusterbackup.ErrLiveBackup, err)
+	}
+
+	var snapshot *replicatedstate.ReadSnapshot
+	var cutTimestamp hlc.Timestamp
+	var closeCut func() error
+
+	if request.SnapshotTimestamp.IsEmpty() {
+		cut, snapErr := service.readLinearizableSnapshot(ctx, raftservice.LinearizableSnapshotRequest{
+			Fence: state.Fence(), Capability: serviceauthz.CapabilityBackup})
+		if snapErr != nil {
+			service.writeConsistentRefusal(&writer, request.Operation, clusterbackup.ConsistentErrorSnapshotUnavailable, hlc.Timestamp{})
+			return errors.Join(clusterbackup.ErrLiveBackup, snapErr)
+		}
+		snapshot = cut.Snapshot()
+		closeCut = cut.Close
+		cutTimestamp = snapshot.Publication().CommitClock
+		if cutTimestamp.IsEmpty() {
+			cutTimestamp = state.Status.CommitClock
+		}
+		if cutTimestamp.IsEmpty() {
+			if clockResult, clockErr := service.readClock(ctx, request.Group, state); clockErr == nil && clockResult.Valid() {
+				cutTimestamp = clockResult.CommitClock
+			}
+		}
+		if cutTimestamp.IsEmpty() {
+			_ = closeCut()
+			service.writeConsistentRefusal(&writer, request.Operation, clusterbackup.ConsistentErrorSnapshotUnavailable, hlc.Timestamp{})
+			return clusterbackup.ErrConsistentTimestamp
+		}
+	} else {
+		asOfReader := service.resolveAsOfReader()
+		if asOfReader == nil {
+			service.writeConsistentRefusal(&writer, request.Operation, clusterbackup.ConsistentErrorHistoryUnavailable, hlc.Timestamp{})
+			return clusterbackup.ErrConsistentHistoryUnavailable
+		}
+		asOfCut, asOfErr := asOfReader(ctx, AsOfSnapshotRequest{
+			Fence:             state.Fence(),
+			Capability:        serviceauthz.CapabilityBackup,
+			SnapshotTimestamp: request.SnapshotTimestamp,
+		})
+		if asOfErr != nil {
+			code, floor := classifyConsistentError(asOfErr)
+			service.writeConsistentRefusal(&writer, request.Operation, code, floor)
+			return errors.Join(clusterbackup.ErrConsistentTimestamp, asOfErr)
+		}
+		if asOfCut == nil || asOfCut.Snapshot == nil || asOfCut.CutTimestamp.IsEmpty() ||
+			asOfCut.CutTimestamp.Less(request.SnapshotTimestamp) {
+			if asOfCut != nil {
+				_ = asOfCut.Close()
+			}
+			service.writeConsistentRefusal(&writer, request.Operation, clusterbackup.ConsistentErrorTimestampNotClosed, hlc.Timestamp{})
+			return clusterbackup.ErrConsistentTimestamp
+		}
+		snapshot = asOfCut.Snapshot
+		cutTimestamp = asOfCut.CutTimestamp
+		closeCut = asOfCut.Close
+	}
+	defer func() {
+		if closeCut != nil {
+			_ = closeCut()
+		}
+	}()
+
+	groupCut, _, err := clusterbackup.ExportLinearizableGroupCut(io.Discard, snapshot, request.Group,
+		request.SourceMember, service.options.ChunkBytes, workspace)
+	if err != nil {
+		service.writeConsistentRefusal(&writer, request.Operation, clusterbackup.ConsistentErrorSnapshotUnavailable, hlc.Timestamp{})
+		return errors.Join(clusterbackup.ErrLiveBackup, err)
+	}
+	consistentCut := clusterbackup.ConsistentGroupCut{
+		Cut:               groupCut,
+		SnapshotTimestamp: request.SnapshotTimestamp,
+		CutTimestamp:      cutTimestamp,
+	}
+	response, err := clusterbackup.AppendConsistentLiveResponse(request.Operation, consistentCut)
+	if err != nil {
+		service.writeConsistentRefusal(&writer, request.Operation, clusterbackup.ConsistentErrorSnapshotUnavailable, hlc.Timestamp{})
+		return errors.Join(clusterbackup.ErrLiveBackup, err)
+	}
+	if _, err = writer.Write(response[:]); err != nil {
+		return errors.Join(clusterbackup.ErrLiveBackup, err)
+	}
+	replayed, _, err := clusterbackup.ExportLinearizableGroupCut(&writer, snapshot, request.Group,
+		request.SourceMember, service.options.ChunkBytes, workspace)
+	if err != nil || replayed != groupCut {
+		return errors.Join(clusterbackup.ErrLiveBackup, err)
+	}
+	service.logical.Add(groupCut.ArtifactBytes)
+	service.scanned.Add(groupCut.ArtifactBytes * 2)
+	return nil
+}
+
+func (service *Service) acquireWorkspace() (*[]byte, []byte) {
+	// The pool holds *[]byte so retrieved headers never box on Put: the
+	// pointer cycles pool-to-pool while only the header bytes copy.
+	pooled, _ := service.pool.Get().(*[]byte)
+	if pooled == nil {
+		pooled = new([]byte)
+	}
+	workspace := *pooled
+	if cap(workspace) < service.options.ChunkBytes {
+		workspace = make([]byte, 0, service.options.ChunkBytes)
+	}
+	workspace = workspace[:0]
+	*pooled = workspace
+	return pooled, workspace
+}
+
+func (service *Service) resolveAsOfReader() func(context.Context, AsOfSnapshotRequest) (*AsOfSnapshotCut, error) {
+	if service.options.ReadSnapshotAsOf != nil {
+		return service.options.ReadSnapshotAsOf
+	}
+	if owner, ok := service.options.Owner.(AsOfSnapshotOwner); ok {
+		return owner.ReadSnapshotAsOf
+	}
+	return nil
+}
+
+func (service *Service) readClock(
+	ctx context.Context,
+	group raftmember.GroupKey,
+	state raftservice.ServingState,
+) (clusterbackup.ClockProbeResult, error) {
+	if service.options.ReadClock != nil {
+		return service.options.ReadClock(ctx, group, state)
+	}
+	if owner, ok := service.options.Owner.(ClockOwner); ok {
+		return owner.ReadBackupClock(ctx, group, state)
+	}
+	return clusterbackup.ClockProbeResult{
+		CommitClock:     state.Status.CommitClock,
+		ClosedTimestamp: state.Status.ClosedTimestamp,
+	}, nil
+}
+
+func (service *Service) writeConsistentRefusal(
+	writer *deadlineWriter,
+	operation [sha256.Size]byte,
+	code clusterbackup.ConsistentErrorCode,
+	floor hlc.Timestamp,
+) {
+	frame, err := clusterbackup.AppendConsistentLiveErrorResponse(operation, code, floor)
+	if err != nil {
+		return
+	}
+	_, _ = writer.Write(frame[:])
+}
+
+func classifyConsistentError(err error) (clusterbackup.ConsistentErrorCode, hlc.Timestamp) {
+	var unavail *replicatedstate.AsOfHistoryUnavailableError
+	if errors.As(err, &unavail) {
+		return clusterbackup.ConsistentErrorHistoryUnavailable, unavail.Floor
+	}
+	if errors.Is(err, replicatedstate.ErrAsOfHistoryUnavailable) ||
+		errors.Is(err, clusterbackup.ErrConsistentHistoryUnavailable) {
+		return clusterbackup.ConsistentErrorHistoryUnavailable, hlc.Timestamp{}
+	}
+	if errors.Is(err, replicatedstate.ErrAsOfNotClosed) ||
+		errors.Is(err, raftservice.ErrReadCutNotClosed) ||
+		errors.Is(err, clusterbackup.ErrConsistentTimestampNotClosed) {
+		return clusterbackup.ConsistentErrorTimestampNotClosed, hlc.Timestamp{}
+	}
+	return clusterbackup.ConsistentErrorSnapshotUnavailable, hlc.Timestamp{}
 }
 
 type deadlineWriter struct {

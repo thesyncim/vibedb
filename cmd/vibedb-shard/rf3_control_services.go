@@ -53,6 +53,8 @@ func (services rf3ControlServices) mux() (*shardcontrol.Mux, error) {
 	add(rafttransport.EnrollmentRequestDiscriminator(), services.enrollment)
 	if services.backup != nil {
 		add(clusterbackup.LiveRequestDiscriminator(), rf3CloseAfterRequestHandler{inner: services.backup})
+		add(clusterbackup.ConsistentLiveRequestDiscriminator(), rf3CloseAfterRequestHandler{inner: services.backup})
+		add(clusterbackup.ClockProbeRequestDiscriminator(), rf3CloseAfterRequestHandler{inner: services.backup})
 	}
 	add(snapshottransfer.SourceControlRequestDiscriminator(), services.source)
 	add(replicaaction.RequestDiscriminator(), services.action)
