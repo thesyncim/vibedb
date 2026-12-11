@@ -5,12 +5,14 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
+	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -103,6 +105,15 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 		setNode(e.Right)
 		setNode(e.Child)
 	}
+	var windowSpec func(sqlast.WindowSpec)
+	windowSpec = func(spec sqlast.WindowSpec) {
+		for _, p := range spec.PartitionScalars {
+			scalar(p)
+		}
+		for _, o := range spec.OrderBy {
+			scalar(o.Scalar)
+		}
+	}
 	selectNode = func(s *sqlast.SelectStmt) {
 		if s == nil || seen[s] {
 			return
@@ -125,9 +136,20 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 		predicate(s.Having)
 		for _, column := range s.Columns {
 			scalar(column.Scalar)
+			predicate(column.AggFilter)
+			if column.Window != nil {
+				scalar(column.Window.ArgumentScalar)
+				windowSpec(column.Window.Spec)
+			}
+		}
+		for _, w := range s.Windows {
+			windowSpec(w.Spec)
 		}
 		for _, order := range s.OrderBy {
 			scalar(order.Scalar)
+		}
+		for _, gs := range s.GroupByScalarExprs() {
+			scalar(gs)
 		}
 	}
 	selectNode(root)
@@ -195,7 +217,7 @@ func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query
 	if memory.Active() {
 		memPtr = &memory
 	}
-	rows, err := evalCoordinatorRows(ctx, compiled, prepared.statement.Select, tables, inputRows, profile, memPtr, &cancel, args)
+	rows, err := evalCoordinatorRowsWithStats(ctx, compiled, prepared.statement.Select, snap, tables, sourcePlan.fullyFiltered, inputRows, profile, memPtr, &cancel, args)
 	if err != nil {
 		return nil, err
 	}
@@ -259,6 +281,22 @@ func evalCoordinatorRows(
 	compiled *query.Statement,
 	root *sqlast.SelectStmt,
 	tables []string,
+	inputRows [][]shardservice.Cell,
+	profile Profile,
+	memory *nodemem.Reservation,
+	cancel *query.CancelFlag,
+	args []any,
+) ([][]shardservice.Cell, error) {
+	return evalCoordinatorRowsWithStats(ctx, compiled, root, nil, tables, nil, inputRows, profile, memory, cancel, args)
+}
+
+func evalCoordinatorRowsWithStats(
+	ctx context.Context,
+	compiled *query.Statement,
+	root *sqlast.SelectStmt,
+	snap *Snapshot,
+	tables []string,
+	fullyFiltered map[string]bool,
 	inputRows [][]shardservice.Cell,
 	profile Profile,
 	memory *nodemem.Reservation,
@@ -342,6 +380,15 @@ func evalCoordinatorRows(
 				return nil, ErrMalformedRequest
 			}
 			tableCounts[idx]++
+		}
+
+		// Apply cost-based join ordering and build-side selection using catalog
+		// column statistics refined with exact materialized shard row counts
+		// before selecting compiled.Collection() as the driving relation.
+		if compiled.RequiresCatalog() {
+			if err := optimizeCoordinatorStatementJoins(compiled, snap, tables, tableCounts, fullyFiltered); err != nil {
+				return nil, err
+			}
 		}
 
 		builders := make([]*store.Builder, len(tables))
@@ -432,6 +479,11 @@ func evalCoordinatorRows(
 		return nil, err
 	}
 	rows, err := materializeCoordinatorRows(&cursor, cancel, len(compiled.Columns()), exec.Result.RowCount)
+	// Keep src (and any storeMappedDocs-backed snapshots it holds) alive until
+	// materializeCoordinatorRows has copied all borrowed cell views into the
+	// owned output arena; otherwise GC could finalize off-heap mapped blocks
+	// while the cursor still points into them.
+	runtime.KeepAlive(src)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -683,4 +735,97 @@ func coordinatorHasPhysicalReferences(root *sqlast.SelectStmt) bool {
 		return nil
 	})
 	return found
+}
+
+// optimizeCoordinatorStatementJoins wires gateway catalog column statistics
+// refined with exact materialized shard row counts into compiled's cost-based
+// join ordering and hash build-side optimizer.
+func optimizeCoordinatorStatementJoins(
+	compiled *query.Statement,
+	snap *Snapshot,
+	tables []string,
+	tableCounts []int,
+	fullyFiltered map[string]bool,
+) error {
+	if compiled == nil {
+		return nil
+	}
+	return compiled.OptimizeJoinsWithFilterStatus(func(table string) (queryplanner.JoinTableStats, bool, bool) {
+		actualRows := 0
+		hasActual := false
+		if len(tableCounts) == len(tables) {
+			if idx := slices.Index(tables, table); idx >= 0 {
+				actualRows = tableCounts[idx]
+				hasActual = true
+			}
+		}
+		stats, ok := coordinatorJoinTableStats(snap, table, actualRows, hasActual)
+		if !ok {
+			return queryplanner.JoinTableStats{}, false, false
+		}
+		return stats, hasActual && fullyFiltered[table], true
+	})
+}
+
+func coordinatorJoinTableStats(
+	snap *Snapshot,
+	table string,
+	actualRows int,
+	hasActual bool,
+) (queryplanner.JoinTableStats, bool) {
+	var (
+		jts      queryplanner.JoinTableStats
+		hasStats bool
+	)
+	if snap != nil {
+		if ts, ok := snap.Statistics(table); ok {
+			colPaths := ts.AppendColumnPaths(nil)
+			jts = queryplanner.BuildJoinTableStatsFromCatalog(ts, colPaths)
+			for ci := range jts.Columns {
+				if col, ok := pointerTopLevelColumn(jts.Columns[ci].Name); ok {
+					jts.Columns[ci].Name = col
+				} else {
+					jts.Columns[ci].Name = stripLeadingSlash(jts.Columns[ci].Name)
+				}
+			}
+			slices.SortFunc(jts.Columns, func(a, b queryplanner.JoinColumnStats) int {
+				return strings.Compare(a.Name, b.Name)
+			})
+			hasStats = true
+		}
+	}
+	if hasActual {
+		rows := uint64(max(0, actualRows))
+		if !hasStats {
+			return queryplanner.JoinTableStats{
+				RowCount: rows,
+				Analyzed: false,
+			}, true
+		}
+		if rows != jts.RowCount {
+			oldRows := jts.RowCount
+			jts.RowCount = rows
+			for ci := range jts.Columns {
+				c := &jts.Columns[ci]
+				if rows == 0 {
+					c.NullCount = 0
+					c.NonNullCount = 0
+					c.DistinctEstimate = 0
+					continue
+				}
+				nf := c.NullFraction()
+				nulls := uint64(math.Round(float64(rows) * nf))
+				if nulls > rows {
+					nulls = rows
+				}
+				c.NullCount = nulls
+				c.NonNullCount = rows - nulls
+				if oldRows > 0 && c.DistinctEstimate > rows {
+					c.DistinctEstimate = rows
+				}
+			}
+		}
+		return jts, true
+	}
+	return jts, hasStats
 }

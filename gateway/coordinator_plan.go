@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/distribution"
 	queryplanner "github.com/thesyncim/vibedb/planner"
@@ -21,11 +22,12 @@ import (
 )
 
 type coordinatorSourcePlan struct {
-	tables      []string
-	dispatch    *plan
-	explanation Explanation
-	joinPlan    *queryplanner.JoinTreePlan
-	liveColumns map[string][]string
+	tables        []string
+	dispatch      *plan
+	explanation   Explanation
+	joinPlan      *queryplanner.JoinTreePlan
+	liveColumns   map[string][]string
+	fullyFiltered map[string]bool
 }
 
 // planCoordinator is shared by execution and EXPLAIN. Every physical source is
@@ -59,7 +61,7 @@ func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query,
 			}
 		}
 	}
-	localFilters := coordinatorLocalSourceFilters(prepared.statement.Select, args)
+	localFilters, fullyFiltered := coordinatorLocalSourceFiltersWithStatus(prepared.statement.Select, args)
 	liveCols := coordinatorLiveColumns(prepared.statement.Select)
 	all := &plan{generation: snap.Generation()}
 	var description strings.Builder
@@ -67,8 +69,19 @@ func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query,
 	var joinPlanPtr *queryplanner.JoinTreePlan
 	if jp, ok := optimizeCoordinatorJoinPlan(snap, prepared.statement.Select, profile); ok && jp.Root != nil {
 		joinPlanPtr = &jp
-		fmt.Fprintf(&description, "\n  JoinPlan algorithm=%s est_rows=%.1f strategy=%s pairs=%d",
-			jp.Algorithm, jp.Root.EstimatedRows, jp.Root.Strategy, jp.CsgCmpPairs)
+		leaves := jp.Root.Leaves()
+		orderNames := make([]string, 0, len(leaves))
+		for _, idx := range leaves {
+			if idx >= 0 && idx < len(prepared.statement.Select.From) {
+				name := prepared.statement.Select.From[idx].Alias
+				if name == "" {
+					name = prepared.statement.Select.From[idx].Name
+				}
+				orderNames = append(orderNames, name)
+			}
+		}
+		fmt.Fprintf(&description, "\n  JoinPlan algorithm=%s est_rows=%.1f strategy=%s pairs=%d order=[%s]",
+			jp.Algorithm, jp.Root.EstimatedRows, jp.Root.Strategy, jp.CsgCmpPairs, strings.Join(orderNames, ","))
 	}
 	scanReadCut := q.ReadCut
 	scanReadCutPinned := q.ReadCutPinned
@@ -112,10 +125,14 @@ func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query,
 			if routed.scatter > all.scatter {
 				all.scatter = routed.scatter
 			}
-			fmt.Fprintf(&description, "\n  Source %q distribution=%q shards=%d/%d route=%s reason=%s", tables[index], name, len(routed.calls), bound.manifest.ShardCount(), routed.kind, routed.scatter)
+			fragment, projectedCols, isProjected := coordinatorSourceFragment(tables[index], index, liveCols)
+			if isProjected {
+				fmt.Fprintf(&description, "\n  Source %q distribution=%q shards=%d/%d route=%s reason=%s projection=[%s]", tables[index], name, len(routed.calls), bound.manifest.ShardCount(), routed.kind, routed.scatter, strings.Join(projectedCols, ","))
+			} else {
+				fmt.Fprintf(&description, "\n  Source %q distribution=%q shards=%d/%d route=%s reason=%s projection=*", tables[index], name, len(routed.calls), bound.manifest.ShardCount(), routed.kind, routed.scatter)
+			}
 			explanation.Cost = explanation.Cost.Plus(routed.physical.Cost)
 			explanation.Planning.PlanNodes += routed.planning.PlanNodes
-			fragment := fmt.Sprintf("SELECT *, %d AS __source FROM %s", index, quoteSQLIdentifier(tables[index]))
 			placement, _, _, _ := snap.plannerTableFor(tables[index])
 			filter, params := coordinatorSourceFilter(placement.Columns, bound.constraints)
 			if lf, ok := localFilters[tables[index]]; ok && lf.sql != "" {
@@ -175,11 +192,12 @@ func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query,
 	explanation.Shards, explanation.Generation = len(all.calls), snap.Generation()
 	explanation.Planning.PlanNodes++
 	return &coordinatorSourcePlan{
-		tables:      tables,
-		dispatch:    all,
-		explanation: explanation,
-		joinPlan:    joinPlanPtr,
-		liveColumns: liveCols,
+		tables:        tables,
+		dispatch:      all,
+		explanation:   explanation,
+		joinPlan:      joinPlanPtr,
+		liveColumns:   liveCols,
+		fullyFiltered: fullyFiltered,
 	}, nil
 }
 
@@ -576,32 +594,41 @@ func coordinatorCountTableRefs(root *sqlast.SelectStmt) map[string]int {
 }
 
 // coordinatorLocalSourceFilters extracts provably safe single-table conjunctive
-// local predicates (including range, inequality, IN, and IS NULL / IS NOT NULL)
-// for direct shard pushdown. Tables that appear more than once anywhere in the
-// statement (including self-joins and nested subqueries), sit on the nullable
-// side of an outer join, or participate in CTEs/set ops/correlations are
-// conservatively skipped.
+// local predicates (including range, inequality, IN, IS NULL / IS NOT NULL, and
+// equivalence-class / directional LEFT JOIN constant equalities) for direct
+// shard pushdown. Tables that appear more than once anywhere in the statement
+// (including self-joins and nested subqueries), sit on the nullable side of an
+// outer join, or participate in CTEs/set ops/correlations are conservatively
+// skipped.
 func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) map[string]coordinatorLocalFilter {
+	filters, _ := coordinatorLocalSourceFiltersWithStatus(stmt, args)
+	return filters
+}
+
+func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any) (map[string]coordinatorLocalFilter, map[string]bool) {
 	if stmt == nil || stmt.Set != nil || stmt.With != nil || stmt.Correlation != nil || stmt.Where == nil || len(stmt.From) == 0 {
-		return nil
+		return nil, nil
 	}
 	// Count occurrences of every physical table across the entire statement
 	// (including nested subqueries) and identify outer-nullable sources.
 	tableCount := coordinatorCountTableRefs(stmt)
 	nullable := make([]bool, len(stmt.From))
+	hasRightOrFull := false
 	for i, ref := range stmt.From {
 		if ref.Kind != sqlast.RelationCollection || ref.Query != nil {
-			return nil
+			return nil, nil
 		}
 		if i > 0 {
 			switch ref.Join {
 			case sqlast.JoinLeft:
 				nullable[i] = true
 			case sqlast.JoinRight:
+				hasRightOrFull = true
 				for prev := 0; prev < i; prev++ {
 					nullable[prev] = true
 				}
 			case sqlast.JoinFull:
+				hasRightOrFull = true
 				for prev := 0; prev <= i; prev++ {
 					nullable[prev] = true
 				}
@@ -613,7 +640,63 @@ func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) map[stri
 		clauses []string
 		params  []shardservice.Param
 	}
+	type eqKey struct {
+		table string
+		col   string
+		kind  shardservice.ParamKind
+		text  string
+		bval  bool
+	}
+	type srcCol struct {
+		src int
+		col string
+	}
 	byTable := make(map[string]*builder)
+	seenEq := make(map[eqKey]bool)
+	propagatedConsts := make(map[srcCol]shardservice.Param)
+	hasPushedDirect := make([]bool, len(stmt.From))
+	unpushedLocal := make([]bool, len(stmt.From))
+
+	addClause := func(table, clause string, params []shardservice.Param) {
+		b, ok := byTable[table]
+		if !ok {
+			b = &builder{}
+			byTable[table] = b
+		}
+		b.clauses = append(b.clauses, clause)
+		b.params = append(b.params, params...)
+	}
+	addEqConst := func(src int, colKey string, param shardservice.Param, recordDirect bool) {
+		if src < 0 || src >= len(stmt.From) || !isSafeProjectedColumnName(colKey) {
+			return
+		}
+		table := stmt.From[src].Name
+		if tableCount[table] != 1 {
+			return
+		}
+		ek := eqKey{
+			table: table,
+			col:   colKey,
+			kind:  param.Kind,
+			text:  string(param.Bytes),
+			bval:  param.Bool,
+		}
+		if seenEq[ek] {
+			return
+		}
+		seenEq[ek] = true
+		addClause(table, quoteSQLIdentifier(colKey)+" = ?", []shardservice.Param{param})
+		if recordDirect {
+			hasPushedDirect[src] = true
+		}
+	}
+
+	markUnpushed := func(e *sqlast.Expr) {
+		if s, ok := coordinatorExprSingleSource(e, len(stmt.From)); ok {
+			unpushedLocal[s] = true
+		}
+	}
+
 	var visit func(*sqlast.Expr)
 	visit = func(e *sqlast.Expr) {
 		if e == nil {
@@ -625,33 +708,49 @@ func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) map[stri
 			}
 			return
 		}
-		if e.Path == nil || e.Path.MergedUsing != 0 || len(e.Path.Segments) != 1 ||
+		if e.Path == nil || e.Path.MergedUsing != 0 || len(e.Path.Segments) != 1 || e.Path.Segments[0].IsIndex ||
 			e.RightPath != nil || e.Subquery != nil || e.ScalarLeft != nil || e.ScalarRight != nil {
+			markUnpushed(e)
 			return
 		}
 		src := e.Path.Source
 		if src < 0 || src >= len(stmt.From) || nullable[src] {
+			markUnpushed(e)
+			return
+		}
+		colKey := e.Path.Segments[0].Key
+		if !isSafeProjectedColumnName(colKey) {
+			markUnpushed(e)
 			return
 		}
 		table := stmt.From[src].Name
 		if tableCount[table] != 1 {
+			markUnpushed(e)
 			return
 		}
-		col := quoteSQLIdentifier(e.Path.Segments[0].Key)
+		col := quoteSQLIdentifier(colKey)
 		var clause string
 		var params []shardservice.Param
 
 		switch e.Kind {
 		case sqlast.ExprCompare:
 			if e.Negated {
+				markUnpushed(e)
 				return
 			}
 			opSQL, ok := sqlCmpOpText(e.Op)
 			if !ok {
+				markUnpushed(e)
 				return
 			}
 			param, ok := operandToShardParam(e.Value, args)
 			if !ok {
+				markUnpushed(e)
+				return
+			}
+			if e.Op == sqlast.OpEq {
+				propagatedConsts[srcCol{src: src, col: colKey}] = param
+				addEqConst(src, colKey, param, true)
 				return
 			}
 			clause = col + " " + opSQL + " ?"
@@ -664,6 +763,7 @@ func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) map[stri
 			}
 		case sqlast.ExprIn:
 			if e.Negated || len(e.List) == 0 {
+				markUnpushed(e)
 				return
 			}
 			var sb strings.Builder
@@ -672,6 +772,7 @@ func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) map[stri
 			for i, item := range e.List {
 				param, ok := operandToShardParam(item, args)
 				if !ok {
+					markUnpushed(e)
 					return
 				}
 				if i > 0 {
@@ -683,20 +784,62 @@ func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) map[stri
 			sb.WriteByte(')')
 			clause = sb.String()
 		default:
+			markUnpushed(e)
 			return
 		}
-		b, ok := byTable[table]
-		if !ok {
-			b = &builder{}
-			byTable[table] = b
-		}
-		b.clauses = append(b.clauses, clause)
-		b.params = append(b.params, params...)
+		addClause(table, clause, params)
+		hasPushedDirect[src] = true
 	}
 	visit(stmt.Where)
 
+	// Propagate conjunctive constant equalities across INNER equijoins (via
+	// EquivClasses) and directionally across LEFT JOIN ON keys (from preserved
+	// non-nullable left inputs to right inputs when no RIGHT/FULL join follows).
+	if len(stmt.From) > 1 {
+		implied := coordinatorImpliedConstantPredicates(stmt, []coordinatorPredicate{{expr: stmt.Where, base: 0}}, args)
+		for _, ic := range implied {
+			e := ic.expr
+			if e == nil || e.Path == nil || e.Path.MergedUsing != 0 ||
+				len(e.Path.Segments) != 1 || e.Path.Segments[0].IsIndex {
+				continue
+			}
+			src := e.Path.Source
+			if src < 0 || src >= len(stmt.From) || nullable[src] {
+				continue
+			}
+			param, ok := operandToShardParam(e.Value, args)
+			if !ok {
+				continue
+			}
+			colKey := e.Path.Segments[0].Key
+			propagatedConsts[srcCol{src: src, col: colKey}] = param
+			addEqConst(src, colKey, param, false)
+		}
+		if !hasRightOrFull && len(propagatedConsts) > 0 {
+			for i := 1; i < len(stmt.From); i++ {
+				ref := stmt.From[i]
+				if (ref.Join != sqlast.JoinInner && ref.Join != sqlast.JoinLeft) || ref.On == nil {
+					continue
+				}
+				for _, k := range ref.On.Keys {
+					if k.Left == nil || k.Right == nil ||
+						k.Left.MergedUsing != 0 || k.Right.MergedUsing != 0 ||
+						len(k.Left.Segments) != 1 || len(k.Right.Segments) != 1 ||
+						k.Left.Segments[0].IsIndex || k.Right.Segments[0].IsIndex {
+						continue
+					}
+					if param, ok := propagatedConsts[srcCol{src: k.Left.Source, col: k.Left.Segments[0].Key}]; ok {
+						rCol := k.Right.Segments[0].Key
+						propagatedConsts[srcCol{src: k.Right.Source, col: rCol}] = param
+						addEqConst(k.Right.Source, rCol, param, false)
+					}
+				}
+			}
+		}
+	}
+
 	if len(byTable) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make(map[string]coordinatorLocalFilter, len(byTable))
 	for table, b := range byTable {
@@ -705,7 +848,77 @@ func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) map[stri
 			params: b.params,
 		}
 	}
-	return out
+	var fullyFiltered map[string]bool
+	for i, ref := range stmt.From {
+		if !nullable[i] && tableCount[ref.Name] == 1 && hasPushedDirect[i] && !unpushedLocal[i] {
+			if fullyFiltered == nil {
+				fullyFiltered = make(map[string]bool)
+			}
+			fullyFiltered[ref.Name] = true
+		}
+	}
+	return out, fullyFiltered
+}
+
+// coordinatorExprSingleSource reports whether e references paths from exactly
+// one FROM source (and contains no subqueries).
+func coordinatorExprSingleSource(e *sqlast.Expr, numSources int) (int, bool) {
+	if e == nil || numSources <= 0 {
+		return -1, false
+	}
+	found := -1
+	valid := true
+	var walkExpr func(*sqlast.Expr)
+	var walkScalar func(*sqlast.ScalarExpr)
+	notePath := func(p *sqlast.PathExpr) {
+		if p == nil || !valid {
+			return
+		}
+		if p.MergedUsing != 0 || p.Source < 0 || p.Source >= numSources {
+			valid = false
+			return
+		}
+		if found == -1 {
+			found = p.Source
+		} else if found != p.Source {
+			valid = false
+		}
+	}
+	walkScalar = func(s *sqlast.ScalarExpr) {
+		if s == nil || !valid {
+			return
+		}
+		notePath(s.Path)
+		walkScalar(s.Left)
+		walkScalar(s.Right)
+		walkScalar(s.Else)
+		for _, arm := range s.Whens {
+			walkExpr(arm.Predicate)
+			walkScalar(arm.Match)
+			walkScalar(arm.Result)
+		}
+	}
+	walkExpr = func(x *sqlast.Expr) {
+		if x == nil || !valid {
+			return
+		}
+		if x.Subquery != nil {
+			valid = false
+			return
+		}
+		notePath(x.Path)
+		notePath(x.RightPath)
+		walkScalar(x.ScalarLeft)
+		walkScalar(x.ScalarRight)
+		for _, kid := range x.Kids {
+			walkExpr(kid)
+		}
+	}
+	walkExpr(e)
+	if !valid || found < 0 {
+		return -1, false
+	}
+	return found, true
 }
 
 func sqlCmpOpText(op sqlast.CmpOp) (string, bool) {
@@ -838,99 +1051,452 @@ func operandToShardParam(op sqlast.Operand, args []any) (shardservice.Param, boo
 	return shardservice.Param{}, false
 }
 
+// coordinatorMaxProjectedColumns caps the number of top-level columns packed
+// into a shard-side json_build_object(...) call, keeping well below the SQL
+// parser's 1024-argument scalar function limit.
+const coordinatorMaxProjectedColumns = 256
+
+func quoteSQLStringLiteral(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+func isSafeProjectedColumnName(col string) bool {
+	if col == "" || col == "$doc" || col == "$key" {
+		return false
+	}
+	return !strings.ContainsRune(col, 0) && utf8.ValidString(col)
+}
+
+// coordinatorSourceFragment builds the shard-side SQL fragment for reading one
+// coordinator physical source relation. When liveCols proves a finite set of
+// top-level columns suffices for the entire outer query, the shard packs only
+// those columns via json_build_object(...) so unused wide payload columns never
+// cross the wire or enter coordinator JSON indexing. Whenever any construct
+// requires the full document (or cannot be proven safe), it falls back cleanly
+// to SELECT *.
+func coordinatorSourceFragment(table string, index int, liveCols map[string][]string) (sqlText string, projected []string, isProjected bool) {
+	quotedTable := quoteSQLIdentifier(table)
+	if liveCols != nil {
+		if cols, ok := liveCols[table]; ok && len(cols) <= coordinatorMaxProjectedColumns {
+			var b strings.Builder
+			b.WriteString("SELECT json_build_object(")
+			for i, col := range cols {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(quoteSQLStringLiteral(col))
+				b.WriteByte(',')
+				b.WriteString(quoteSQLIdentifier(col))
+			}
+			fmt.Fprintf(&b, ") AS __doc, %d AS __source FROM %s", index, quotedTable)
+			return b.String(), cols, true
+		}
+	}
+	return fmt.Sprintf("SELECT *, %d AS __source FROM %s", index, quotedTable), nil, false
+}
+
 // coordinatorLiveColumns computes the sorted list of top-level column names
-// actually referenced per source table across SELECT, WHERE, JOIN ON, GROUP BY,
-// HAVING, and ORDER BY (returning nil for tables accessed via SELECT *).
-func coordinatorLiveColumns(stmt *sqlast.SelectStmt) map[string][]string {
-	if stmt == nil || stmt.Set != nil || len(stmt.From) == 0 {
+// actually referenced per physical source table across the entire statement
+// graph (SELECT, scalar/func/CASE/aggregate FILTER/window expressions, WHERE,
+// JOIN ON/USING, GROUP BY paths & scalars, HAVING, ORDER BY, DISTINCT ON,
+// CTEs, derived tables, LATERAL, correlated/uncorrelated subqueries, and set
+// operations).
+//
+// A table present in the returned map is strictly proven safe to project to
+// exactly those top-level columns (including []string{} when zero columns are
+// needed, e.g. SELECT COUNT(*)). Any table omitted from the map (or nil return)
+// must fall back to full-document SELECT *.
+func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
+	if root == nil {
 		return nil
 	}
-	colsBySource := make([]map[string]bool, len(stmt.From))
-	wildcard := make([]bool, len(stmt.From))
-	for i := range colsBySource {
-		colsBySource[i] = make(map[string]bool)
+
+	tableCols := make(map[string]map[string]struct{})
+	wildcardTable := make(map[string]bool)
+	visitedCTE := make(map[*sqlast.SelectStmt]bool)
+	visitedStmt := make(map[*sqlast.SelectStmt]bool)
+	failClosed := false
+
+	ensureTable := func(name string) map[string]struct{} {
+		cols, ok := tableCols[name]
+		if !ok {
+			cols = make(map[string]struct{})
+			tableCols[name] = cols
+		}
+		return cols
 	}
-	addPath := func(p *sqlast.PathExpr) {
-		if p == nil || p.Source < 0 || p.Source >= len(stmt.From) {
+
+	markSourceTargetWildcard := func(stmt *sqlast.SelectStmt, source int) {
+		if stmt == nil || source < 0 || source >= len(stmt.From) {
+			failClosed = true
 			return
 		}
-		if len(p.Segments) == 0 {
-			wildcard[p.Source] = true
+		ref := stmt.From[source]
+		if ref.Kind == sqlast.RelationCollection {
+			ensureTable(ref.Name)
+			wildcardTable[ref.Name] = true
 			return
 		}
-		colsBySource[p.Source][p.Segments[0].Key] = true
+		// Missingness / containment semantics on a derived/CTE column can
+		// depend on underlying missing keys; conservatively keep all rows full.
+		failClosed = true
 	}
-	var walkExpr func(*sqlast.Expr)
-	var walkScalar func(*sqlast.ScalarExpr)
-	walkScalar = func(s *sqlast.ScalarExpr) {
-		if s == nil {
+
+	recordColumn := func(stmt *sqlast.SelectStmt, source int, segments []sqlast.Segment) {
+		if stmt == nil || source < 0 || source >= len(stmt.From) {
+			failClosed = true
 			return
 		}
-		addPath(s.Path)
-		walkScalar(s.Left)
-		walkScalar(s.Right)
-		walkScalar(s.Else)
-		for _, arm := range s.Whens {
-			walkExpr(arm.Predicate)
-			walkScalar(arm.Match)
-			walkScalar(arm.Result)
-		}
-	}
-	walkExpr = func(e *sqlast.Expr) {
-		if e == nil {
+		ref := stmt.From[source]
+		if ref.Kind != sqlast.RelationCollection {
+			// Derived tables and CTEs are walked independently; any column they
+			// expose is already recorded against the base collections they read.
 			return
 		}
-		addPath(e.Path)
-		addPath(e.RightPath)
-		walkScalar(e.ScalarLeft)
-		walkScalar(e.ScalarRight)
-		for _, k := range e.Kids {
-			walkExpr(k)
+		cols := ensureTable(ref.Name)
+		if len(segments) == 0 || segments[0].IsIndex {
+			wildcardTable[ref.Name] = true
+			return
+		}
+		key := segments[0].Key
+		if !isSafeProjectedColumnName(key) {
+			wildcardTable[ref.Name] = true
+			return
+		}
+		cols[key] = struct{}{}
+	}
+
+	var walkSelect func(s *sqlast.SelectStmt, ancestors []*sqlast.SelectStmt, extraCorr *sqlast.CorrelationSpec, inExists bool)
+	var walkCTE func(cteQuery *sqlast.SelectStmt)
+	var walkSet func(e *sqlast.SetExpr, ancestors []*sqlast.SelectStmt, extraCorr *sqlast.CorrelationSpec)
+
+	walkCTE = func(cteQuery *sqlast.SelectStmt) {
+		if cteQuery == nil || visitedCTE[cteQuery] || failClosed {
+			return
+		}
+		visitedCTE[cteQuery] = true
+		walkSelect(cteQuery, nil, nil, false)
+	}
+
+	walkSet = func(e *sqlast.SetExpr, ancestors []*sqlast.SelectStmt, extraCorr *sqlast.CorrelationSpec) {
+		if e == nil || failClosed {
+			return
+		}
+		switch e.Kind {
+		case sqlast.SetSelectExpr:
+			walkSelect(e.Select, ancestors, extraCorr, false)
+		case sqlast.SetValuesExpr:
+			// Literal VALUES rows read no base collections.
+		case sqlast.SetTableExpr:
+			if e.Table == nil {
+				failClosed = true
+				return
+			}
+			ref := e.Table.Ref
+			switch ref.Kind {
+			case sqlast.RelationCollection:
+				ensureTable(ref.Name)
+				wildcardTable[ref.Name] = true
+			case sqlast.RelationCTE:
+				walkCTE(ref.Query)
+			case sqlast.RelationDerived:
+				walkSelect(ref.Query, ancestors, ref.Lateral, false)
+			default:
+				failClosed = true
+			}
+		case sqlast.SetBinaryExpr:
+			walkSet(e.Left, ancestors, extraCorr)
+			walkSet(e.Right, ancestors, extraCorr)
+		case sqlast.SetGroupExpr:
+			walkSet(e.Child, ancestors, extraCorr)
+		default:
+			failClosed = true
 		}
 	}
-	for _, c := range stmt.Columns {
-		addPath(c.Path)
-		walkScalar(c.Scalar)
-	}
-	walkExpr(stmt.Where)
-	walkExpr(stmt.Having)
-	for _, g := range stmt.GroupBy {
-		addPath(g)
-	}
-	for _, o := range stmt.OrderBy {
-		addPath(o.Path)
-		walkScalar(o.Scalar)
-	}
-	for _, ref := range stmt.From {
-		if ref.On != nil {
-			walkExpr(ref.On.Expr)
-			for _, k := range ref.On.Keys {
-				addPath(k.Left)
-				addPath(k.Right)
+
+	walkSelect = func(s *sqlast.SelectStmt, ancestors []*sqlast.SelectStmt, extraCorr *sqlast.CorrelationSpec, inExists bool) {
+		if s == nil || failClosed {
+			return
+		}
+		if visitedStmt[s] {
+			return
+		}
+		visitedStmt[s] = true
+
+		if s.With != nil {
+			for _, cte := range s.With.CTEs {
+				if cte.MutationSQL != "" {
+					failClosed = true
+					return
+				}
 			}
 		}
+
+		// Record all correlated ancestor bindings and index correlated PathExpr
+		// pointers so local scope walking does not misinterpret outer Source indices.
+		var corrMap map[*sqlast.PathExpr]sqlast.CorrelationBinding
+		registerCorr := func(spec *sqlast.CorrelationSpec) {
+			if spec == nil || failClosed {
+				return
+			}
+			for _, b := range spec.Bindings {
+				if b.Depth <= 0 || b.Depth > len(ancestors) {
+					failClosed = true
+					return
+				}
+				anc := ancestors[len(ancestors)-b.Depth]
+				recordColumn(anc, b.Source, b.Segments)
+			}
+			if len(spec.References) > 0 && corrMap == nil {
+				corrMap = make(map[*sqlast.PathExpr]sqlast.CorrelationBinding, len(spec.References))
+			}
+			for _, r := range spec.References {
+				if r.Binding < 0 || r.Binding >= len(spec.Bindings) {
+					failClosed = true
+					return
+				}
+				corrMap[r.Path] = spec.Bindings[r.Binding]
+			}
+		}
+		registerCorr(s.Correlation)
+		registerCorr(extraCorr)
+		if failClosed {
+			return
+		}
+
+		if s.Set != nil {
+			walkSet(s.Set.Root, ancestors, extraCorr)
+			return
+		}
+
+		addPath := func(p *sqlast.PathExpr) {
+			if p == nil || failClosed {
+				return
+			}
+			if corrMap != nil {
+				if _, ok := corrMap[p]; ok {
+					// Already recorded against its ancestor scope via registerCorr.
+					return
+				}
+			}
+			if p.MergedUsing != 0 {
+				if len(p.Segments) == 0 {
+					limit := min(p.MergedUsing, len(s.From))
+					for prev := 0; prev < limit; prev++ {
+						markSourceTargetWildcard(s, prev)
+					}
+					return
+				}
+				// Merged USING columns are also recorded for both join sides via
+				// From[i].On.Keys; record p.Source defensively as well.
+				recordColumn(s, p.Source, p.Segments)
+				return
+			}
+			recordColumn(s, p.Source, p.Segments)
+		}
+
+		markPathWildcard := func(p *sqlast.PathExpr) {
+			if p == nil || failClosed {
+				failClosed = true
+				return
+			}
+			if corrMap != nil {
+				if b, ok := corrMap[p]; ok {
+					if b.Depth <= 0 || b.Depth > len(ancestors) {
+						failClosed = true
+						return
+					}
+					markSourceTargetWildcard(ancestors[len(ancestors)-b.Depth], b.Source)
+					return
+				}
+			}
+			if p.MergedUsing != 0 {
+				failClosed = true
+				return
+			}
+			markSourceTargetWildcard(s, p.Source)
+		}
+
+		childAncestors := append(ancestors, s)
+		var walkExpr func(*sqlast.Expr)
+		var walkScalar func(*sqlast.ScalarExpr)
+		var walkWindowSpec func(sqlast.WindowSpec)
+
+		walkScalar = func(sc *sqlast.ScalarExpr) {
+			if sc == nil || failClosed {
+				return
+			}
+			switch sc.Kind {
+			case sqlast.ScalarPath:
+				addPath(sc.Path)
+			case sqlast.ScalarLiteral, sqlast.ScalarNull:
+				// Source-independent constant.
+			case sqlast.ScalarUnary, sqlast.ScalarBinary, sqlast.ScalarCast:
+				addPath(sc.Path)
+				walkScalar(sc.Left)
+				walkScalar(sc.Right)
+			case sqlast.ScalarAggregate:
+				addPath(sc.Path)
+				walkScalar(sc.Left)
+			case sqlast.ScalarCase:
+				walkScalar(sc.Left)
+				walkScalar(sc.Else)
+				for _, arm := range sc.Whens {
+					walkExpr(arm.Predicate)
+					walkScalar(arm.Match)
+					walkScalar(arm.Result)
+				}
+			case sqlast.ScalarPredicate:
+				for _, arm := range sc.Whens {
+					walkExpr(arm.Predicate)
+				}
+			case sqlast.ScalarFunc:
+				for _, arm := range sc.Whens {
+					walkExpr(arm.Predicate)
+					walkScalar(arm.Match)
+					walkScalar(arm.Result)
+				}
+			case sqlast.ScalarScore:
+				failClosed = true
+			default:
+				failClosed = true
+			}
+		}
+
+		walkWindowSpec = func(spec sqlast.WindowSpec) {
+			for _, p := range spec.PartitionBy {
+				addPath(p)
+			}
+			for _, sc := range spec.PartitionScalars {
+				walkScalar(sc)
+			}
+			for _, o := range spec.OrderBy {
+				addPath(o.Path)
+				walkScalar(o.Scalar)
+			}
+		}
+
+		walkExpr = func(e *sqlast.Expr) {
+			if e == nil || failClosed {
+				return
+			}
+			switch e.Kind {
+			case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:
+				for _, kid := range e.Kids {
+					walkExpr(kid)
+				}
+			case sqlast.ExprConstant:
+				// Source-independent boolean literal.
+			case sqlast.ExprExists:
+				walkSelect(e.Subquery, childAncestors, nil, true)
+			case sqlast.ExprCompare, sqlast.ExprIn, sqlast.ExprBetween, sqlast.ExprIsNull,
+				sqlast.ExprLike, sqlast.ExprRegex, sqlast.ExprJSONExists, sqlast.ExprArrayQuant,
+				sqlast.ExprScalarCompare, sqlast.ExprScalarIsNull, sqlast.ExprScalarTruth:
+				addPath(e.Path)
+				addPath(e.RightPath)
+				walkScalar(e.ScalarLeft)
+				walkScalar(e.ScalarRight)
+				if e.Subquery != nil {
+					walkSelect(e.Subquery, childAncestors, nil, false)
+				}
+			case sqlast.ExprIsMissing:
+				// json_build_object encodes absent top-level fields as explicit
+				// JSON null, which alters IS [NOT] MISSING semantics.
+				markPathWildcard(e.Path)
+			case sqlast.ExprContains:
+				addPath(e.Path)
+				// Top-level containment against JSON null (or an opaque bound
+				// parameter that may be JSON null) distinguishes absent vs null.
+				if e.Path == nil || len(e.Path.Segments) <= 1 {
+					if e.Value.Kind != sqlast.OperandJSON || strings.TrimSpace(e.Value.Text) == "null" {
+						markPathWildcard(e.Path)
+					}
+				}
+			case sqlast.ExprMatch:
+				markPathWildcard(e.Path)
+			default:
+				failClosed = true
+			}
+		}
+
+		for i, ref := range s.From {
+			switch ref.Kind {
+			case sqlast.RelationCollection:
+				ensureTable(ref.Name)
+			case sqlast.RelationCTE:
+				walkCTE(ref.Query)
+			case sqlast.RelationDerived:
+				walkSelect(ref.Query, childAncestors, ref.Lateral, false)
+			default:
+				failClosed = true
+			}
+			if ref.On != nil {
+				walkExpr(ref.On.Expr)
+				for _, k := range ref.On.Keys {
+					addPath(k.Left)
+					addPath(k.Right)
+				}
+				if ref.On.Using && len(ref.On.Keys) < len(ref.On.UsingColumns) {
+					for prev := 0; prev <= i; prev++ {
+						markSourceTargetWildcard(s, prev)
+					}
+				}
+			}
+		}
+
+		// EXISTS never observes its SELECT-list values when there is no
+		// DISTINCT/OFFSET deduplication; the SQL parser even lowers EXISTS
+		// (SELECT 1 FROM ...) to a dummy empty-segment path. Skipping bare
+		// whole-doc projections here keeps EXISTS subqueries prunable while
+		// still walking any expressions/aggregates/filters that can affect rows.
+		discardExistsWholeDoc := inExists && !s.Distinct && len(s.DistinctOnPaths()) == 0 && s.Offset == nil
+		for _, c := range s.Columns {
+			if !(discardExistsWholeDoc && c.Agg == sqlast.AggNone && c.Path != nil && len(c.Path.Segments) == 0 && c.Scalar == nil && c.Window == nil) {
+				addPath(c.Path)
+			}
+			walkScalar(c.Scalar)
+			walkExpr(c.AggFilter)
+			if c.Window != nil {
+				addPath(c.Window.Argument)
+				walkScalar(c.Window.ArgumentScalar)
+				walkWindowSpec(c.Window.Spec)
+			}
+		}
+		for _, w := range s.Windows {
+			walkWindowSpec(w.Spec)
+		}
+		walkExpr(s.Where)
+		walkExpr(s.Having)
+		for _, d := range s.DistinctOnPaths() {
+			addPath(d)
+		}
+		for _, g := range s.GroupBy {
+			addPath(g)
+		}
+		for _, gs := range s.GroupByScalarExprs() {
+			walkScalar(gs)
+		}
+		for _, o := range s.OrderBy {
+			addPath(o.Path)
+			walkScalar(o.Scalar)
+		}
 	}
-	out := make(map[string][]string, len(stmt.From))
-	for i, ref := range stmt.From {
-		if ref.Kind != sqlast.RelationCollection || wildcard[i] {
+
+	walkSelect(root, nil, nil, false)
+	if failClosed || len(tableCols) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(tableCols))
+	for table, colSet := range tableCols {
+		if wildcardTable[table] || len(colSet) > coordinatorMaxProjectedColumns {
 			continue
 		}
-		cols := make([]string, 0, len(colsBySource[i]))
-		for c := range colsBySource[i] {
+		cols := make([]string, 0, len(colSet))
+		for c := range colSet {
 			cols = append(cols, c)
 		}
 		slices.Sort(cols)
-		if existing, ok := out[ref.Name]; ok {
-			for _, c := range cols {
-				if !slices.Contains(existing, c) {
-					existing = append(existing, c)
-				}
-			}
-			slices.Sort(existing)
-			out[ref.Name] = existing
-		} else {
-			out[ref.Name] = cols
-		}
+		out[table] = cols
 	}
 	return out
 }
