@@ -195,6 +195,11 @@ type Collection struct {
 	// exact-root opener exposes allocator state and is consulted by every free,
 	// pressure, epoch, and hole-punch path.
 	exactRootRecoveryFloor atomic.Uint64
+	// exactRootProtectedFileEnd is the maximum FileEnd named by every complete
+	// exact-root checkpoint bank still selectable for this member. Zero while
+	// exactRootRecoveryFloor is non-zero fails closed (disables tail trim and
+	// ftruncate). ftruncate must never shrink the backing file below this bound.
+	exactRootProtectedFileEnd atomic.Uint64
 	cache                  *storeio.PageCache
 	// residentShare/residentGrant are the node page-cache share grant backing
 	// ResidentBytes, released after the cache closes.

@@ -28,13 +28,17 @@ func replicatedSnapshotLedgerOptions(identity ReplicatedApplyIdentity, options r
 // factory fails the moment it applies one; no minting path may omit it.
 func (a *ReplicatedApply) servingMachineOptions(base ReplicatedShardStoreIdentity) replicatedstate.Options {
 	core, identity := a.database, a.identity
+	var captureTarget replicatedstate.TransitionCaptureTarget
+	if core.replicatedCaptureCollection != nil {
+		captureTarget = replicatedstate.TransitionCaptureTarget{
+			Name:       replicatedstate.TransitionCaptureCollectionName,
+			Collection: core.replicatedCaptureCollection,
+		}
+	}
 	return replicatedSnapshotLedgerOptions(identity, replicatedstate.Options{
 		TxnLimits: identity.TxnLimits, MaxSessions: identity.MaxSessions,
 		RetryWindow: identity.RetryWindow, CheckpointGroup: core.checkpointGroup,
-		TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
-			Name:       replicatedstate.TransitionCaptureCollectionName,
-			Collection: core.replicatedCaptureCollection,
-		},
+		TransitionCaptureTarget:  captureTarget,
 		TransitionCaptureFactory: a.splitCaptureFactory(base),
 		SplitCaptureHeader:       rangesplit.RecognizesSourceCaptureHeader,
 	})
@@ -56,9 +60,13 @@ func (a *ReplicatedApply) splitCaptureFactory(
 		); err != nil {
 			return nil, err
 		}
+		captureCollection, err := a.database.ensureReplicatedCaptureStorageLocked()
+		if err != nil {
+			return nil, errors.Join(err, replicatedstate.ErrSplitCaptureActivation)
+		}
 		capture, err := rangesplit.NewSourceCapture(
 			partitioner, replicatedstate.TransitionCaptureCollectionName,
-			a.database.replicatedCaptureCollection,
+			captureCollection,
 		)
 		if err != nil {
 			return nil, err

@@ -68,12 +68,13 @@ type RootVector struct {
 	Members  []RootVectorMember
 }
 
-// RootVectorMemberFloor is the minimum exact-root generation retained for one
-// member across all still-selectable banks.
+// RootVectorMemberFloor is the minimum exact-root generation and maximum
+// FileEnd retained for one member across all still-selectable banks.
 type RootVectorMemberFloor struct {
 	NameDigest [sha256.Size]byte
 	StoreID    [16]byte
 	Generation uint64
+	MaxFileEnd uint64
 }
 
 const (
@@ -310,6 +311,7 @@ func RootVectorMemberFloors(first, second []byte) ([]RootVectorMemberFloor, erro
 			NameDigest: member.NameDigest,
 			StoreID:    member.StoreID,
 			Generation: member.Root.Generation,
+			MaxFileEnd: member.Root.FileEnd,
 		}
 	}
 	if len(vectors) == 2 {
@@ -319,6 +321,9 @@ func RootVectorMemberFloors(first, second []byte) ([]RootVectorMemberFloor, erro
 			}
 			if member.Root.Generation < result[i].Generation {
 				result[i].Generation = member.Root.Generation
+			}
+			if member.Root.FileEnd > result[i].MaxFileEnd {
+				result[i].MaxFileEnd = member.Root.FileEnd
 			}
 		}
 	}

@@ -34,16 +34,15 @@ func TestReplicatedApplyBatch64StructuralCertification(t *testing.T) {
 	}
 	user := userTable.collection
 	core.mu.RUnlock()
-	if system == nil || capture == nil || user == nil {
-		t.Fatal("replicated checkpoint members are unavailable")
+	if system == nil || capture != nil || user == nil {
+		t.Fatal("replicated checkpoint members are unavailable or capture was created eagerly")
 	}
 	members := []durable.NamedCollection{
 		{Name: replicatedstate.SystemCollectionName, Collection: system},
 		{Name: identity.UserTable, Collection: user},
-		{Name: replicatedstate.TransitionCaptureCollectionName, Collection: capture},
 	}
 	if !group.Owns(members) {
-		t.Fatal("replicated checkpoint group does not own all three members")
+		t.Fatal("replicated checkpoint group does not own system and user members")
 	}
 	beforeSnapshot := group.Stats()
 	snapshot, err := user.Snapshot()
@@ -231,7 +230,7 @@ func TestReplicatedApplyBatch64StructuralCertification(t *testing.T) {
 	}
 	finalStats := group.Stats()
 	if finalStats.CheckpointAppliedIndex != afterSplit.AppliedIndex ||
-		finalStats.PhysicalCheckpoints != afterSplit.PhysicalCheckpoints+3 {
+		finalStats.PhysicalCheckpoints != afterSplit.PhysicalCheckpoints+uint64(len(members)) {
 		t.Fatalf("final checkpoint state before=%+v after=%+v", afterSplit, finalStats)
 	}
 	finalPhysical := [3]uint64{

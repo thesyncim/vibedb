@@ -184,7 +184,11 @@ func TestReplicatedApplyCaptureWALBaseSealsOneScanWithoutArtifact(t *testing.T) 
 	members := []durable.NamedCollection{
 		{Name: replicatedstate.SystemCollectionName, Collection: core.replicatedApplyCollection},
 		{Name: "docs", Collection: core.tables["docs"].collection},
-		{Name: replicatedstate.TransitionCaptureCollectionName, Collection: core.replicatedCaptureCollection},
+	}
+	if core.replicatedCaptureCollection != nil {
+		members = append(members, durable.NamedCollection{
+			Name: replicatedstate.TransitionCaptureCollectionName, Collection: core.replicatedCaptureCollection,
+		})
 	}
 	core.mu.RUnlock()
 	if group == nil || !group.Owns(members) {

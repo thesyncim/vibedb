@@ -520,6 +520,13 @@ func OpenBundle(
 		if captureErr != nil || capture == nil {
 			return nil, errors.Join(captureErr, ErrSplitCaptureActivation)
 		}
+		if m.reservedCaptureTarget.Collection == nil &&
+			capture.Target().Collection != nil &&
+			capture.Target().Name == TransitionCaptureCollectionName {
+			if err := m.attachTransitionCaptureTargetLocked(capture.Target()); err != nil {
+				return nil, err
+			}
+		}
 		if err := m.beginTransitionCapture(capture); err != nil {
 			return nil, err
 		}
@@ -531,6 +538,13 @@ func OpenBundle(
 		capture, captureErr := options.TransitionCaptureFactory(*retiredCaptureActivation)
 		if captureErr != nil || capture == nil {
 			return nil, errors.Join(captureErr, ErrSplitCaptureActivation)
+		}
+		if m.reservedCaptureTarget.Collection == nil &&
+			capture.Target().Collection != nil &&
+			capture.Target().Name == TransitionCaptureCollectionName {
+			if err := m.attachTransitionCaptureTargetLocked(capture.Target()); err != nil {
+				return nil, err
+			}
 		}
 		// Match retireSplitCaptureOnOwnershipEpochLocked: only finishable
 		// captures stay attached past ownership-epoch seal.

@@ -129,10 +129,15 @@ func prepareStagedSnapshot(
 	)
 	_, artifactErr := normalizeSnapshotArtifactOptions(artifactOptions)
 	auditValid := (cut.ImageAudit.Visit == nil) == (cut.ImageAudit.Finish == nil)
+	captureTarget := prepared.options.TransitionCaptureTarget
+	hasCapture := captureTarget.Collection != nil || captureTarget.Name != ""
+	wantMembers := 2
+	if hasCapture {
+		wantMembers = 3
+	}
 	if err != nil || options.TransitionCapture != nil ||
-		prepared.options.TransitionCaptureTarget.Collection == nil ||
-		prepared.options.TransitionCaptureTarget.Name != TransitionCaptureCollectionName ||
-		len(prepared.members) != 3 || cut.Applied <= 1 ||
+		(hasCapture && (captureTarget.Collection == nil || captureTarget.Name != TransitionCaptureCollectionName)) ||
+		len(prepared.members) != wantMembers || cut.Applied <= 1 ||
 		cut.Applied == math.MaxUint64 || cut.Term == 0 || cut.Term == math.MaxUint64 ||
 		cut.EntryDigest == ([32]byte{}) ||
 		len(bootstrap.GetMetadata().GetConfState().GetVoters()) == 0 || artifactErr != nil ||
@@ -146,20 +151,28 @@ func prepareStagedSnapshot(
 	}
 	userSnapshot, userOK := cutSnapshot.Collection(prepared.userName)
 	systemSnapshot, systemOK := cutSnapshot.Collection(systemCollectionName)
-	captureTarget := prepared.options.TransitionCaptureTarget
-	captureSnapshot, captureOK := cutSnapshot.Collection(captureTarget.Name)
-	if !userOK || userSnapshot == nil || !systemOK || systemSnapshot == nil ||
-		!captureOK || captureSnapshot == nil {
+	if !userOK || userSnapshot == nil || !systemOK || systemSnapshot == nil {
 		return nil, errors.Join(ErrStagedSnapshot, cutSnapshot.Close())
 	}
 	userGeneration := userSnapshot.Generation()
-	captureGeneration := captureSnapshot.Generation()
-	if userGeneration == 0 || captureGeneration == 0 || captureSnapshot.Len() != 0 {
+	if userGeneration == 0 {
 		return nil, errors.Join(ErrStagedSnapshot, cutSnapshot.Close())
 	}
-	captureDigest, err := snapshotArtifactOpaqueImageDigest(captureSnapshot)
-	if err != nil || captureDigest != snapshotArtifactEmptyCaptureImageDigest() {
-		return nil, errors.Join(ErrStagedSnapshot, err, cutSnapshot.Close())
+	var captureGeneration uint64
+	captureDigest := snapshotArtifactEmptyCaptureImageDigest()
+	if hasCapture {
+		captureSnapshot, captureOK := cutSnapshot.Collection(captureTarget.Name)
+		if !captureOK || captureSnapshot == nil {
+			return nil, errors.Join(ErrStagedSnapshot, cutSnapshot.Close())
+		}
+		captureGeneration = captureSnapshot.Generation()
+		if captureGeneration == 0 || captureSnapshot.Len() != 0 {
+			return nil, errors.Join(ErrStagedSnapshot, cutSnapshot.Close())
+		}
+		captureDigest, err = snapshotArtifactOpaqueImageDigest(captureSnapshot)
+		if err != nil || captureDigest != snapshotArtifactEmptyCaptureImageDigest() {
+			return nil, errors.Join(ErrStagedSnapshot, err, cutSnapshot.Close())
+		}
 	}
 
 	var imageDigest [sha256.Size]byte
@@ -442,18 +455,22 @@ func (p *StagedSnapshotPreparation) Finish(
 		}
 	}
 	capture := p.prepared.options.TransitionCaptureTarget.Collection
-	captureSnapshot, err := capture.Snapshot()
-	if err != nil {
-		return nil, nil, SnapshotArtifactManifest{}, err
-	}
-	captureGeneration, captureRows := captureSnapshot.Generation(), captureSnapshot.Len()
-	captureDigest, captureErr := snapshotArtifactOpaqueImageDigest(captureSnapshot)
-	captureCloseErr := captureSnapshot.Close()
-	if captureErr != nil || captureCloseErr != nil || captureGeneration != p.captureGeneration ||
-		captureRows != 0 || captureDigest != p.manifest.CaptureImageDigest {
-		return nil, nil, SnapshotArtifactManifest{}, errors.Join(
-			ErrStagedSnapshot, captureErr, captureCloseErr,
-		)
+	if capture != nil {
+		captureSnapshot, err := capture.Snapshot()
+		if err != nil {
+			return nil, nil, SnapshotArtifactManifest{}, err
+		}
+		captureGeneration, captureRows := captureSnapshot.Generation(), captureSnapshot.Len()
+		captureDigest, captureErr := snapshotArtifactOpaqueImageDigest(captureSnapshot)
+		captureCloseErr := captureSnapshot.Close()
+		if captureErr != nil || captureCloseErr != nil || captureGeneration != p.captureGeneration ||
+			captureRows != 0 || captureDigest != p.manifest.CaptureImageDigest {
+			return nil, nil, SnapshotArtifactManifest{}, errors.Join(
+				ErrStagedSnapshot, captureErr, captureCloseErr,
+			)
+		}
+	} else if p.captureGeneration != 0 {
+		return nil, nil, SnapshotArtifactManifest{}, ErrStagedSnapshot
 	}
 
 	// A seeded state starts with no transaction, so the machine below holds

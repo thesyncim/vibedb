@@ -86,15 +86,25 @@ func (a *ReplicatedApply) BeginReplicatedSchemaCapture(ctx context.Context, oper
 		}
 		return d, nil
 	}
-	if a.machine.ActiveTransitionCapture() != nil || a.database.replicatedCaptureCollection == nil {
+	if a.machine.ActiveTransitionCapture() != nil {
 		return schemachange.CaptureDescriptor{}, ErrReplicatedSchemaDDLConflict
+	}
+	captureCollection, err := a.database.ensureReplicatedCaptureStorageLocked()
+	if err != nil {
+		return schemachange.CaptureDescriptor{}, err
+	}
+	if err := a.machine.AttachTransitionCaptureTarget(replicatedstate.TransitionCaptureTarget{
+		Name:       replicatedstate.TransitionCaptureCollectionName,
+		Collection: captureCollection,
+	}); err != nil {
+		return schemachange.CaptureDescriptor{}, err
 	}
 	// A retired split capture's records drain through apply; a schema build
 	// waits for none of them.
 	if err := a.machine.DrainRetiredCaptureBacklog(); err != nil {
 		return schemachange.CaptureDescriptor{}, err
 	}
-	if a.database.replicatedCaptureCollection.Len() != 0 {
+	if captureCollection.Len() != 0 {
 		return schemachange.CaptureDescriptor{}, ErrReplicatedSchemaDDLConflict
 	}
 	fence, err := a.machine.SnapshotAuthorizationFence()
@@ -105,7 +115,7 @@ func (a *ReplicatedApply) BeginReplicatedSchemaCapture(ctx context.Context, oper
 		BindingDigest: replicatedstate.SplitCaptureBindingDigest(fence.Binding), ManifestDigest: fence.RelationManifestDigest,
 		SchemaGeneration: fence.Binding.SchemaGeneration, MaxRecords: maxRecords, MaxBytes: maxBytes}
 	capture, err := schemachange.NewSourceCapture(config, replicatedstate.TransitionCaptureTarget{
-		Name: replicatedstate.TransitionCaptureCollectionName, Collection: a.database.replicatedCaptureCollection,
+		Name: replicatedstate.TransitionCaptureCollectionName, Collection: captureCollection,
 	})
 	if err != nil {
 		return schemachange.CaptureDescriptor{}, err

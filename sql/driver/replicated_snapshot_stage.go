@@ -92,8 +92,7 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 		return activation, false, err
 	}
 	table := core.tables[expected.UserTable]
-	if table == nil || table.collection == nil || core.replicatedApplyCollection == nil ||
-		core.replicatedCaptureCollection == nil {
+	if table == nil || table.collection == nil || core.replicatedApplyCollection == nil {
 		return activation, false, fmt.Errorf("%w: durable activation collections", ErrReplicatedSnapshotStageProof)
 	}
 	members, err := replicatedApplyCheckpointMembers(expected, core)
@@ -284,23 +283,30 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	if err != nil {
 		return nil, identity, err
 	}
-	if core.replicatedApplyCollection == nil || core.replicatedCaptureCollection == nil {
+	if core.replicatedApplyCollection == nil {
 		return nil, identity, ErrReplicatedApplyMismatch
+	}
+	if manifest.CaptureRows > 0 && core.replicatedCaptureCollection == nil {
+		if _, err := core.ensureReplicatedCaptureStorageLocked(); err != nil {
+			return nil, identity, err
+		}
 	}
 	validatorClaim := &ReplicatedApply{owner: connector, database: core, table: t, identity: identity}
 	relations, err := replicatedApplyRelations(expected, identity, core, validatorClaim)
 	if err != nil {
 		return nil, identity, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
-	stageOptions.Capture = replicatedstate.CollectionTarget{
-		Collection: core.replicatedCaptureCollection,
-		Validation: replicatedstate.ValidationOpaqueBinary,
-		Limits: replicatedstate.CollectionLimits{
-			MaxKeyBytes:          core.replicatedCaptureCollection.MaxKeyBytes(),
-			MaxDocumentBytes:     core.replicatedCaptureCollection.MaxDocumentBytes(),
-			MaxDistinctMutations: core.replicatedCaptureCollection.MaxBatchDocuments(),
-			MaxBatchBytes:        core.replicatedCaptureCollection.MaxBatchBytes(),
-		},
+	if core.replicatedCaptureCollection != nil {
+		stageOptions.Capture = replicatedstate.CollectionTarget{
+			Collection: core.replicatedCaptureCollection,
+			Validation: replicatedstate.ValidationOpaqueBinary,
+			Limits: replicatedstate.CollectionLimits{
+				MaxKeyBytes:          core.replicatedCaptureCollection.MaxKeyBytes(),
+				MaxDocumentBytes:     core.replicatedCaptureCollection.MaxDocumentBytes(),
+				MaxDistinctMutations: core.replicatedCaptureCollection.MaxBatchDocuments(),
+				MaxBatchBytes:        core.replicatedCaptureCollection.MaxBatchBytes(),
+			},
+		}
 	}
 	systemTarget := replicatedstate.CollectionTarget{
 		Collection: core.replicatedApplyCollection,
@@ -451,13 +457,17 @@ func (s *ReplicatedSnapshotStage) Activate(
 		}
 	}
 	if s.state < snapshotStageCandidateProved && core.checkpointGroup == nil {
-		candidateOptions := replicatedSnapshotLedgerOptions(s.identity, replicatedstate.Options{
-			TxnLimits: s.identity.TxnLimits, MaxSessions: s.identity.MaxSessions,
-			RetryWindow: s.identity.RetryWindow,
-			TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
+		var captureTarget replicatedstate.TransitionCaptureTarget
+		if core.replicatedCaptureCollection != nil {
+			captureTarget = replicatedstate.TransitionCaptureTarget{
 				Name:       replicatedstate.TransitionCaptureCollectionName,
 				Collection: core.replicatedCaptureCollection,
-			},
+			}
+		}
+		candidateOptions := replicatedSnapshotLedgerOptions(s.identity, replicatedstate.Options{
+			TxnLimits: s.identity.TxnLimits, MaxSessions: s.identity.MaxSessions,
+			RetryWindow:             s.identity.RetryWindow,
+			TransitionCaptureTarget: captureTarget,
 		})
 		if s.base.RelationCount == 1 {
 			_, err = s.stage.OpenCandidate(staticBootstrap, core.txnLog, candidateOptions)

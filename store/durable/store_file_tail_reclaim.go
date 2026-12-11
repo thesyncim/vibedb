@@ -45,7 +45,7 @@ func (c *Collection) canTrimTailFreeExtent(
 	if c == nil || tx == nil || state == nil ||
 		c.options.PhysicalCapacityBytes != 0 ||
 		c.options.MaterializationDamageGranule != 0 ||
-		c.exactRootRecoveryFloor.Load() != 0 ||
+		!c.exactRootTailReclaimEnabled() ||
 		c.freeNonResident != 0 ||
 		state.root.MigrationManifestOffset != 0 ||
 		len(c.reusable) == 0 {
@@ -92,10 +92,11 @@ func (c *Collection) tailTrimFloorLocked(state *fileStoreState) uint64 {
 	return floor
 }
 
-// truncateTailIfSafeLocked shrinks the underlying OS file to MaxDurableFileEnd
-// once BOTH physical superblock slots are durable at or below that offset, the
-// recovery journal is recycled past the durable generation, and no active
-// reader or snapshot can address bytes beyond it.
+// truncateTailIfSafeLocked shrinks the underlying OS file to the highest file
+// end still required by either physical superblock slot or any selectable
+// exact-root checkpoint bank, once the recovery journal is recycled past the
+// durable generation and no active reader or snapshot can address bytes beyond
+// that bound.
 //
 // The caller holds c.writer.Lock(). Because c.observedFileSize tracks the
 // highest known file size, the common steady-state path performs zero syscalls.
@@ -108,19 +109,19 @@ func (c *Collection) truncateTailIfSafeLocked() error {
 		c.observedFileSize = state.fileEnd
 	}
 	maxDurable := c.committer.MaxDurableFileEnd()
-	if maxDurable == 0 {
+	target, ok := c.safeTruncateFileEnd(maxDurable)
+	if !ok {
 		return nil
 	}
-	if maxDurable > c.observedFileSize {
-		c.observedFileSize = maxDurable
+	if target > c.observedFileSize {
+		c.observedFileSize = target
 		return nil
 	}
-	if maxDurable == c.observedFileSize {
+	if target == c.observedFileSize {
 		return nil
 	}
 	if c.options.PhysicalCapacityBytes != 0 ||
-		c.options.MaterializationDamageGranule != 0 ||
-		c.exactRootRecoveryFloor.Load() != 0 {
+		c.options.MaterializationDamageGranule != 0 {
 		return nil
 	}
 	durableGen := c.committer.DurableGeneration()
@@ -134,26 +135,26 @@ func (c *Collection) truncateTailIfSafeLocked() error {
 	activeReaders := c.anyActiveReaders()
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
-	if activeReaders || logical == nil || logical.fileEnd > maxDurable {
+	if activeReaders || logical == nil || logical.fileEnd > target {
 		return nil
 	}
 	info, err := c.file.Stat()
 	if err != nil {
 		return err
 	}
-	if info.Size() < 0 || uint64(info.Size()) <= maxDurable {
+	if info.Size() < 0 || uint64(info.Size()) <= target {
 		if info.Size() >= 0 {
 			c.observedFileSize = uint64(info.Size())
 		}
 		return nil
 	}
-	if err := c.file.Truncate(int64(maxDurable)); err != nil {
+	if err := c.file.Truncate(int64(target)); err != nil {
 		return err
 	}
 	if err := c.file.Sync(); err != nil {
 		return err
 	}
-	c.observedFileSize = maxDurable
+	c.observedFileSize = target
 	return nil
 }
 
@@ -233,6 +234,16 @@ func tailRelocateThresholdMet(reusableBytes, fileEnd uint64) bool {
 		reusableBytes >= fileEnd/4
 }
 
+func (c *Collection) canLiftPendingRetirementsLocked(stats storeio.ExtentReclaimerStats) bool {
+	if stats.Pending == 0 || stats.PendingBytes == 0 {
+		return false
+	}
+	if exactFloor := c.exactRootRecoveryFloor.Load(); exactFloor != 0 && stats.OldestRetired >= exactFloor {
+		return false
+	}
+	return true
+}
+
 func (c *Collection) shouldAdvanceTailReclaimLocked(state *fileStoreState) bool {
 	if state == nil || state.root.MigrationManifestOffset != 0 {
 		return false
@@ -250,15 +261,39 @@ func (c *Collection) shouldAdvanceTailReclaimLocked(state *fileStoreState) bool 
 	if c.hasHighFreeLogPagesLocked(state.fileEnd) {
 		return true
 	}
-	pendingBytes := c.reclaimer.Stats().PendingBytes
-	if pendingBytes >= tailRelocateMinFreeBytes && pendingBytes >= state.fileEnd/4 {
-		return true
-	}
-	if pendingBytes > 0 &&
-		tailRelocateThresholdMet(c.totalReusableBytesLocked()+pendingBytes, state.fileEnd) {
-		return true
+	stats := c.reclaimer.Stats()
+	if c.canLiftPendingRetirementsLocked(stats) {
+		pendingBytes := stats.PendingBytes
+		if pendingBytes >= tailRelocateMinFreeBytes && pendingBytes >= state.fileEnd/4 {
+			return true
+		}
+		if pendingBytes > 0 &&
+			tailRelocateThresholdMet(c.totalReusableBytesLocked()+pendingBytes, state.fileEnd) {
+			return true
+		}
 	}
 	return false
+}
+
+func (c *Collection) hasWALBackedTailReclaimWorkLocked() bool {
+	if c == nil || c.closed || c.journalReplaying || c.file == nil || c.committer == nil ||
+		c.onlineMigrationObserver != nil || c.primaryStructuralActive ||
+		c.options.PhysicalCapacityBytes != 0 ||
+		c.options.MaterializationDamageGranule != 0 ||
+		!c.exactRootTailReclaimEnabled() ||
+		c.leases.AnyActive() || c.readEpochs.AnyActive() {
+		return false
+	}
+	state := c.state.Load()
+	if state == nil || state.root.MigrationManifestOffset != 0 {
+		return false
+	}
+	if c.shouldAdvanceTailReclaimLocked(state) {
+		return true
+	}
+	return c.freeNonResident == 0 &&
+		state.root.PrimaryRoot != (storeio.PageRef{}) &&
+		tailRelocateThresholdMet(c.totalReusableBytesLocked(), state.fileEnd)
 }
 
 // reclaimTrailingSpaceLocked performs up to tailReclaimMaxRootAdvances bounded
@@ -271,7 +306,7 @@ func (c *Collection) reclaimTrailingSpaceLocked() {
 		c.onlineMigrationObserver != nil ||
 		c.options.PhysicalCapacityBytes != 0 ||
 		c.options.MaterializationDamageGranule != 0 ||
-		c.exactRootRecoveryFloor.Load() != 0 {
+		!c.exactRootTailReclaimEnabled() {
 		return
 	}
 	prev := c.primaryStructuralActive
@@ -290,19 +325,27 @@ func (c *Collection) reclaimTrailingSpaceLocked() {
 		if state == nil || state.fileEnd < tailReclaimMinFileBytes {
 			break
 		}
-		pendingBytes := c.reclaimer.Stats().PendingBytes
+		stats := c.reclaimer.Stats()
+		if !c.canLiftPendingRetirementsLocked(stats) {
+			break
+		}
+		pendingBytes := stats.PendingBytes
 		if !((pendingBytes >= tailRelocateMinFreeBytes && pendingBytes >= state.fileEnd/4) ||
 			(pendingBytes > 0 &&
 				tailRelocateThresholdMet(c.totalReusableBytesLocked()+pendingBytes, state.fileEnd))) {
 			break
 		}
-		beforePending := c.reclaimer.Stats().PendingBytes
-		beforeFallback := c.committer.FallbackGeneration()
+		beforePending := pendingBytes
+		beforeFloor := c.effectiveRecoveryFloor(state.root.Generation)
 		if err := c.advanceFreeReclaimRootLocked(); err != nil {
 			break
 		}
+		afterState := c.state.Load()
+		if afterState == nil {
+			break
+		}
 		if c.reclaimer.Stats().PendingBytes == beforePending &&
-			c.committer.FallbackGeneration() == beforeFallback {
+			c.effectiveRecoveryFloor(afterState.root.Generation) == beforeFloor {
 			break
 		}
 	}
@@ -323,7 +366,7 @@ func (c *Collection) reclaimTrailingSpaceLocked() {
 		beforeFileEnd := state.fileEnd
 		beforeMaxDurable := c.committer.MaxDurableFileEnd()
 		beforePending := c.reclaimer.Stats().PendingBytes
-		beforeFallback := c.committer.FallbackGeneration()
+		beforeFloor := c.effectiveRecoveryFloor(state.root.Generation)
 		if err := c.advanceFreeReclaimRootLocked(); err != nil {
 			return
 		}
@@ -334,7 +377,7 @@ func (c *Collection) reclaimTrailingSpaceLocked() {
 		if afterState.fileEnd == beforeFileEnd &&
 			c.committer.MaxDurableFileEnd() == beforeMaxDurable &&
 			c.reclaimer.Stats().PendingBytes == beforePending &&
-			c.committer.FallbackGeneration() == beforeFallback {
+			c.effectiveRecoveryFloor(afterState.root.Generation) == beforeFloor {
 			return
 		}
 	}

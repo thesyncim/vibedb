@@ -33,9 +33,10 @@ func PrepareStagedSnapshotBundle(
 		txnLog, options, true,
 	)
 	_, artifactErr := normalizeSnapshotArtifactOptions(artifactOptions)
+	capture := prepared.options.TransitionCaptureTarget
+	hasCapture := capture.Collection != nil || capture.Name != ""
 	if err != nil || options.TransitionCapture != nil ||
-		prepared.options.TransitionCaptureTarget.Collection == nil ||
-		prepared.options.TransitionCaptureTarget.Name != TransitionCaptureCollectionName ||
+		(hasCapture && (capture.Collection == nil || capture.Name != TransitionCaptureCollectionName)) ||
 		cut.Applied <= 1 || cut.Applied == math.MaxUint64 || cut.Term == 0 ||
 		cut.Term == math.MaxUint64 || cut.EntryDigest == ([sha256.Size]byte{}) ||
 		len(bootstrap.GetMetadata().GetConfState().GetVoters()) == 0 || artifactErr != nil {
@@ -64,13 +65,14 @@ func PrepareStagedSnapshotBundle(
 			Name: preparedRelations[i].name, Collection: preparedRelations[i].target.Collection,
 		})
 	}
-	capture := prepared.options.TransitionCaptureTarget
-	if !validReservedTransitionCaptureTarget(capture, system, preparedRelations) {
-		return nil, ErrStagedSnapshot
+	if hasCapture {
+		if !validReservedTransitionCaptureTarget(capture, system, preparedRelations) {
+			return nil, ErrStagedSnapshot
+		}
+		prepared.members = append(prepared.members, durable.NamedCollection{
+			Name: capture.Name, Collection: capture.Collection,
+		})
 	}
-	prepared.members = append(prepared.members, durable.NamedCollection{
-		Name: capture.Name, Collection: capture.Collection,
-	})
 	if options.CheckpointGroup != nil && !options.CheckpointGroup.Owns(prepared.members) {
 		return nil, ErrStagedSnapshot
 	}
@@ -87,14 +89,22 @@ func PrepareStagedSnapshotBundle(
 	}
 	defer func() { _ = snapshots.Close() }()
 	systemSnapshot, systemOK := snapshots.Collection(systemCollectionName)
-	captureSnapshot, captureOK := snapshots.Collection(capture.Name)
-	if !systemOK || systemSnapshot == nil || !captureOK || captureSnapshot == nil ||
-		captureSnapshot.Generation() == 0 || captureSnapshot.Len() != 0 {
+	if !systemOK || systemSnapshot == nil {
 		return nil, ErrStagedSnapshot
 	}
-	captureDigest, err := snapshotArtifactOpaqueImageDigest(captureSnapshot)
-	if err != nil || captureDigest != snapshotArtifactEmptyCaptureImageDigest() {
-		return nil, errors.Join(ErrStagedSnapshot, err)
+	var captureGeneration uint64
+	var captureDigest [sha256.Size]byte
+	if hasCapture {
+		captureSnapshot, captureOK := snapshots.Collection(capture.Name)
+		if !captureOK || captureSnapshot == nil ||
+			captureSnapshot.Generation() == 0 || captureSnapshot.Len() != 0 {
+			return nil, ErrStagedSnapshot
+		}
+		captureGeneration = captureSnapshot.Generation()
+		captureDigest, err = snapshotArtifactOpaqueImageDigest(captureSnapshot)
+		if err != nil || captureDigest != snapshotArtifactEmptyCaptureImageDigest() {
+			return nil, errors.Join(ErrStagedSnapshot, err)
+		}
 	}
 
 	relationRows := make([]uint64, len(preparedRelations))
@@ -178,7 +188,7 @@ func PrepareStagedSnapshotBundle(
 	return &StagedSnapshotPreparation{
 		prepared: prepared, staticBootstrap: proto.Clone(bootstrap).(*pb.Snapshot), state: cloneState(state),
 		stateEnvelope: stateEnvelope, imageDigest: imageDigest, userRows: relationRows[0],
-		userGeneration: relationGenerations[0], captureGeneration: captureSnapshot.Generation(),
+		userGeneration: relationGenerations[0], captureGeneration: captureGeneration,
 		statePresent: present, manifest: manifest, relationRows: relationRows,
 		relationGenerations: relationGenerations, relationImages: relationImages,
 		relationPlacements: relationPlacements,

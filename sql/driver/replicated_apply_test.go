@@ -85,13 +85,9 @@ func corruptReplicatedApplyCollectionForTest(
 		table == nil || table.collection == nil {
 		t.Fatal("replicated apply checkpoint group is unavailable")
 	}
-	members := []durable.NamedCollection{
-		{Name: replicatedstate.SystemCollectionName, Collection: core.replicatedApplyCollection},
-		{Name: identity.UserTable, Collection: table.collection},
-		{Name: replicatedstate.TransitionCaptureCollectionName, Collection: core.replicatedCaptureCollection},
-	}
-	if !core.checkpointGroup.Owns(members) {
-		t.Fatal("replicated apply checkpoint group has unexpected membership")
+	members, err := replicatedApplyCheckpointMembers(identity, core)
+	if err != nil || !core.checkpointGroup.Owns(members) {
+		t.Fatalf("replicated apply checkpoint group has unexpected membership: %v", err)
 	}
 	if err := core.checkpointGroup.Update(
 		core.checkpointGroup.AppliedIndex(), members, limits,
@@ -243,10 +239,12 @@ func TestReplicatedApplyUsesReplayBackedCheckpointGroup(t *testing.T) {
 	if group == nil {
 		t.Fatal("replicated apply did not attach a checkpoint group")
 	}
+	if capture != nil {
+		t.Fatal("fresh replicated apply eagerly materialized capture collection")
+	}
 	members := []durable.NamedCollection{
 		{Name: replicatedstate.SystemCollectionName, Collection: system},
 		{Name: base.UserTable, Collection: user},
-		{Name: replicatedstate.TransitionCaptureCollectionName, Collection: capture},
 	}
 	if !group.Owns(members) {
 		t.Fatal("replicated apply checkpoint group has unexpected membership")
@@ -1794,13 +1792,25 @@ func TestReplicatedApplySettlementAndStrictIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := claim2.InstallSnapshot(testReplicatedApplyBootstrap()); err != nil {
+		t.Fatal(err)
+	}
+	// Before split capture activates, the capture file must not exist on disk.
+	capturePath := filepath.Join(path2+".tables", identity2.CaptureStorage+".vjc")
+	if _, statErr := os.Stat(capturePath); !os.IsNotExist(statErr) {
+		t.Fatalf("fresh replicated apply created capture file eagerly: %v", statErr)
+	}
+	// Once split capture is activated, the capture file becomes a required
+	// checkpoint-group member and deleting it must fail closed on reopen.
+	if _, err := claim2.BeginRangeSplitCapture(replicatedApplyCapturePartitioner(t, base2)); err != nil {
+		t.Fatal(err)
+	}
 	if err = claim2.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err = database2.Close(); err != nil {
 		t.Fatal(err)
 	}
-	capturePath := filepath.Join(path2+".tables", identity2.CaptureStorage+".vjc")
 	if err = os.Remove(capturePath); err != nil {
 		t.Fatalf("remove hidden capture store: %v", err)
 	}
@@ -1903,7 +1913,7 @@ func TestReplicatedApplyActivationPublicationSettlement(t *testing.T) {
 }
 
 func TestReplicatedApplyTwoStorePublicationFencesFailClosed(t *testing.T) {
-	for failAt := 1; failAt <= 4; failAt++ {
+	for failAt := 1; failAt <= 2; failAt++ {
 		t.Run(fmt.Sprintf("table_directory_fence_%d", failAt), func(t *testing.T) {
 			_, db, base := bindReplicatedApplyTestRoot(t, fmt.Sprintf("two-store-fence-%d", failAt))
 			core := db.connector.db
@@ -1951,54 +1961,38 @@ func TestReplicatedApplyTwoStorePublicationFencesFailClosed(t *testing.T) {
 }
 
 func TestReplicatedApplySecondAdoptionFailureDetachesAndRecovers(t *testing.T) {
-	for _, detachFault := range []bool{false, true} {
-		t.Run(fmt.Sprintf("detach-fault-%t", detachFault), func(t *testing.T) {
-			_, database, base := bindReplicatedApplyTestRoot(t, "capture-partial-adoption")
-			core := database.connector.db
-			adoptFault := errors.New("injected capture adoption failure")
-			detachError := errors.New("injected adopted-base detach failure")
-			adoptions := 0
-			core.adoptCollection = func(collection *durable.Collection) error {
-				adoptions++
-				if adoptions == 2 {
-					return adoptFault
-				}
-				return core.txnLog.AdoptCollection(collection)
-			}
-			if detachFault {
-				core.detachCollection = func(*durable.Collection) error { return detachError }
-			}
-			claim, identity, err := database.OpenReplicatedApply(
-				base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
-			)
-			if claim != nil || identity != (ReplicatedApplyIdentity{}) ||
-				!errors.Is(err, adoptFault) || (detachFault && !errors.Is(err, detachError)) {
-				t.Fatalf("partial adoption = %p,%+v,%v", claim, identity, err)
-			}
-			core.mu.RLock()
-			published := core.catalog.ReplicatedApply != nil
-			retained := core.replicatedApplyCollection != nil || core.replicatedApplyFile != nil ||
-				core.replicatedCaptureCollection != nil || core.replicatedCaptureFile != nil
-			core.mu.RUnlock()
-			if published || retained != detachFault {
-				t.Fatalf("failure ownership: published=%t retained=%t, want retained=%t",
-					published, retained, detachFault)
-			}
-			core.adoptCollection = nil
-			core.detachCollection = nil
-			claim, identity, err = database.OpenReplicatedApply(
-				base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
-			)
-			if err != nil || claim == nil || identity.Storage == "" || identity.CaptureStorage == "" {
-				t.Fatalf("retry after partial adoption = %p,%+v,%v", claim, identity, err)
-			}
-			if err = claim.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if err = database.Close(); err != nil {
-				t.Fatal(err)
-			}
-		})
+	_, database, base := bindReplicatedApplyTestRoot(t, "apply-adoption-fault")
+	core := database.connector.db
+	adoptFault := errors.New("injected apply adoption failure")
+	core.adoptCollection = func(*durable.Collection) error {
+		return adoptFault
+	}
+	claim, identity, err := database.OpenReplicatedApply(
+		base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
+	)
+	if claim != nil || identity != (ReplicatedApplyIdentity{}) || !errors.Is(err, adoptFault) {
+		t.Fatalf("failed adoption = %p,%+v,%v", claim, identity, err)
+	}
+	core.mu.RLock()
+	published := core.catalog.ReplicatedApply != nil
+	retained := core.replicatedApplyCollection != nil || core.replicatedApplyFile != nil ||
+		core.replicatedCaptureCollection != nil || core.replicatedCaptureFile != nil
+	core.mu.RUnlock()
+	if published || retained {
+		t.Fatalf("failure ownership: published=%t retained=%t, want both false", published, retained)
+	}
+	core.adoptCollection = nil
+	claim, identity, err = database.OpenReplicatedApply(
+		base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
+	)
+	if err != nil || claim == nil || identity.Storage == "" || identity.CaptureStorage == "" {
+		t.Fatalf("retry after adoption failure = %p,%+v,%v", claim, identity, err)
+	}
+	if err = claim.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = database.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -2009,6 +2003,12 @@ func TestReplicatedApplyRejectsForeignCaptureStore(t *testing.T) {
 		base, testReplicatedApplyBootstrap(), options,
 	)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := claim.InstallSnapshot(testReplicatedApplyBootstrap()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := claim.BeginRangeSplitCapture(replicatedApplyCapturePartitioner(t, base)); err != nil {
 		t.Fatal(err)
 	}
 	if err = claim.Close(); err != nil {
@@ -2023,6 +2023,12 @@ func TestReplicatedApplyRejectsForeignCaptureStore(t *testing.T) {
 		foreignBase, testReplicatedApplyBootstrap(), options,
 	)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := foreignClaim.InstallSnapshot(testReplicatedApplyBootstrap()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := foreignClaim.BeginRangeSplitCapture(replicatedApplyCapturePartitioner(t, foreignBase)); err != nil {
 		t.Fatal(err)
 	}
 	if err = foreignClaim.Close(); err != nil {
@@ -2058,7 +2064,7 @@ func TestReplicatedApplyActivationAdoptsWithoutReopen(t *testing.T) {
 	_, database, base := bindReplicatedApplyTestRoot(t, "adopt-without-reopen")
 	core := database.connector.db
 	closeCalls := 0
-	var temporary [2]*durable.Collection
+	var temporary [1]*durable.Collection
 	core.closeCollection = func(collection *durable.Collection) error {
 		if closeCalls >= len(temporary) {
 			return errors.New("activation closed a post-publication hidden collection")
@@ -2073,19 +2079,16 @@ func TestReplicatedApplyActivationAdoptsWithoutReopen(t *testing.T) {
 	if err != nil || claim == nil || identity.Storage == "" {
 		t.Fatalf("activation = %p,%+v,%v", claim, identity, err)
 	}
-	if closeCalls != 2 {
-		t.Fatalf("activation close calls = %d, want two temporary closes", closeCalls)
+	if closeCalls != 1 {
+		t.Fatalf("activation close calls = %d, want one temporary close", closeCalls)
 	}
 	core.mu.RLock()
 	if core.replicatedApplyCollection == nil || core.replicatedApplyFile == nil ||
-		core.replicatedCaptureCollection == nil || core.replicatedCaptureFile == nil ||
+		core.replicatedCaptureCollection != nil || core.replicatedCaptureFile != nil ||
 		core.replicatedApplyCollection == temporary[0] ||
-		core.replicatedApplyCollection == temporary[1] ||
-		core.replicatedCaptureCollection == temporary[0] ||
-		core.replicatedCaptureCollection == temporary[1] ||
 		core.catalog.ReplicatedApply == nil || len(core.retired) != 0 {
 		core.mu.RUnlock()
-		t.Fatal("activation did not directly adopt the published hidden collection")
+		t.Fatal("activation did not directly adopt the published hidden collection with lazy capture")
 	}
 	core.mu.RUnlock()
 	core.closeCollection = nil

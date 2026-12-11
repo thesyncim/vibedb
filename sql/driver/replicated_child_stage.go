@@ -157,7 +157,7 @@ func (d *Database) OpenReplicatedChildStage(
 		if !ok || cursor.Phase() != rangesplit.ChildStageSealed ||
 			!replicatedApplyMetaMatchesOptions(
 				core.catalog.ReplicatedApply, expected, applyOptions,
-			) || core.replicatedApplyCollection == nil || core.replicatedCaptureCollection == nil {
+			) || core.replicatedApplyCollection == nil {
 			return nil, ErrReplicatedChildStageProof
 		}
 	}
@@ -368,10 +368,9 @@ func (s *ReplicatedChildStage) activate(
 		validator := newReplicatedSQLMutationValidator(
 			s.base, s.table, identity.Placement,
 		)
-		groupMembers = []durable.NamedCollection{
-			{Name: replicatedstate.SystemCollectionName, Collection: core.replicatedApplyCollection},
-			{Name: s.base.UserTable, Collection: s.table.collection},
-			{Name: replicatedstate.TransitionCaptureCollectionName, Collection: core.replicatedCaptureCollection},
+		groupMembers, err = replicatedApplyCheckpointMembers(s.base, core)
+		if err != nil {
+			return result, err
 		}
 		prepared, err = s.stage.PrepareReplicatedChild(
 			certificate,
@@ -398,10 +397,13 @@ func (s *ReplicatedChildStage) activate(
 		}
 		seedImages = []durable.CheckpointGroupSeedImage{{
 			Collection: s.table.collection, Generation: prepared.UserGeneration(),
-		}, {
-			Collection: core.replicatedCaptureCollection,
-			Generation: prepared.CaptureGeneration(),
 		}}
+		if core.replicatedCaptureCollection != nil {
+			seedImages = append(seedImages, durable.CheckpointGroupSeedImage{
+				Collection: core.replicatedCaptureCollection,
+				Generation: prepared.CaptureGeneration(),
+			})
+		}
 	} else {
 		groupMembers, err = replicatedApplyCheckpointMembers(s.base, core)
 		if err != nil {
@@ -435,10 +437,12 @@ func (s *ReplicatedChildStage) activate(
 				Collection: relations[ordinal].Target.Collection, Generation: generation,
 			})
 		}
-		seedImages = append(seedImages, durable.CheckpointGroupSeedImage{
-			Collection: core.replicatedCaptureCollection,
-			Generation: prepared.CaptureGeneration(),
-		})
+		if core.replicatedCaptureCollection != nil {
+			seedImages = append(seedImages, durable.CheckpointGroupSeedImage{
+				Collection: core.replicatedCaptureCollection,
+				Generation: prepared.CaptureGeneration(),
+			})
+		}
 	}
 	seedEnvelope := prepared.AppendSeedEnvelope(nil)
 	seedKey := prepared.AppendSeedKey(nil)

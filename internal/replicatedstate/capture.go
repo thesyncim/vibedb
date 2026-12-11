@@ -311,6 +311,49 @@ func validReservedTransitionCaptureTarget(
 	return true
 }
 
+// AttachTransitionCaptureTarget binds a lazily materialized capture target to
+// a running Machine that opened without one. The target must already be owned
+// by the Machine's CheckpointGroup (if any) and validated under its TxnLog.
+func (m *Machine) AttachTransitionCaptureTarget(target TransitionCaptureTarget) error {
+	if m == nil {
+		return ErrTransitionCapture
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkUsable(); err != nil {
+		return err
+	}
+	return m.attachTransitionCaptureTargetLocked(target)
+}
+
+func (m *Machine) attachTransitionCaptureTargetLocked(target TransitionCaptureTarget) error {
+	if m.reservedCaptureTarget == target && target.Collection != nil {
+		return nil
+	}
+	if m.reservedCaptureTarget.Collection != nil || m.reservedCaptureTarget.Name != "" {
+		return ErrTransitionCapture
+	}
+	if target.Name != TransitionCaptureCollectionName ||
+		!validReservedTransitionCaptureTarget(target, m.system, m.relations) {
+		return ErrTransitionCapture
+	}
+	nextMembers := make([]durable.NamedCollection, len(m.members)+1)
+	copy(nextMembers, m.members)
+	nextMembers[len(m.members)] = durable.NamedCollection{
+		Name: target.Name, Collection: target.Collection,
+	}
+	if m.checkpointGroup != nil && !m.checkpointGroup.Owns(nextMembers) {
+		return ErrTransitionCapture
+	}
+	if err := m.txnLog.ValidateCollections(nextMembers); err != nil {
+		return errors.Join(ErrTransitionCapture, err)
+	}
+	m.reservedCaptureTarget = target
+	m.options.TransitionCaptureTarget = target
+	m.members = nextMembers
+	return nil
+}
+
 // ActiveTransitionCapture returns the currently attached transition capture, if any.
 func (m *Machine) ActiveTransitionCapture() TransitionCapture {
 	if m == nil {

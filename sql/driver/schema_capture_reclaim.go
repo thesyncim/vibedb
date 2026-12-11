@@ -64,11 +64,7 @@ func (a *ReplicatedApply) ObserveReclaimedReplicatedSchemaCapture(ctx context.Co
 	if err != nil || found {
 		return false, err
 	}
-	collection := a.database.replicatedCaptureCollection
-	if collection == nil {
-		return false, ErrReplicatedSchemaDDLConflict
-	}
-	if collection.Len() != 0 {
+	if collection := a.database.replicatedCaptureCollection; collection != nil && collection.Len() != 0 {
 		return false, nil
 	}
 	if err := syncSchemaNamespaceDirectory(root, "."); err != nil {
@@ -110,11 +106,7 @@ func (a *ReplicatedApply) ReclaimReplicatedSchemaCapture(ctx context.Context, co
 	if shadowFound && !schemaShadowMatchesRetiredLineage(shadow, lineage) {
 		return false, ErrReplicatedSchemaDDLConflict
 	}
-	collection := a.database.replicatedCaptureCollection
-	if collection == nil {
-		return false, ErrReplicatedSchemaDDLConflict
-	}
-	if collection.Len() != 0 {
+	if collection := a.database.replicatedCaptureCollection; collection != nil && collection.Len() != 0 {
 		target := replicatedstate.TransitionCaptureTarget{Name: replicatedstate.TransitionCaptureCollectionName, Collection: collection}
 		capture, found, err := schemachange.RestoreSourceCapture(target)
 		if err != nil || !found || !schemaCaptureMatchesRetiredLineage(capture.Configuration(), lineage) {

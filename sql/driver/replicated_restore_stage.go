@@ -159,8 +159,8 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	if err != nil {
 		return nil, identity, err
 	}
-	if core.replicatedApplyCollection == nil || core.replicatedCaptureCollection == nil ||
-		core.replicatedCaptureCollection.Len() != 0 {
+	if core.replicatedApplyCollection == nil ||
+		(core.replicatedCaptureCollection != nil && core.replicatedCaptureCollection.Len() != 0) {
 		return nil, identity, ErrReplicatedRestoreStageProof
 	}
 	if core.checkpointGroup == nil && core.replicatedApplyCollection.Len() != 0 {

@@ -697,9 +697,6 @@ func (m *Machine) InstallSnapshot(snapshot *pb.Snapshot) (raftmodel.Publication,
 func (m *Machine) verifySnapshotBaseCapture(manifest SnapshotArtifactManifest) error {
 	capture := m.reservedCaptureTarget.Collection
 	if capture == nil {
-		if manifest.Seeded {
-			return ErrSnapshotBase
-		}
 		wantDigest := snapshotArtifactEmptyCaptureImageDigest()
 		if manifest.Bundle && manifest.TargetChunkBytes == 0 {
 			wantDigest = [sha256.Size]byte{}

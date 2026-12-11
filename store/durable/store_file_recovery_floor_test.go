@@ -50,4 +50,54 @@ func TestEffectiveRecoveryFloorIncludesExactRootBanksAndReaders(t *testing.T) {
 	if got := collection.effectiveRecoveryFloor(12); got != 12 {
 		t.Fatalf("ordinary floor = %d, want 12", got)
 	}
+	if !collection.exactRootTailReclaimEnabled() {
+		t.Fatal("ordinary store without exact-root floor should allow tail reclaim")
+	}
+	if got, ok := collection.safeTruncateFileEnd(4 << 20); !ok || got != 4<<20 {
+		t.Fatalf("ordinary safeTruncateFileEnd = (%d, %v), want (4MiB, true)", got, ok)
+	}
+
+	// Installing only a generation floor without a protected FileEnd must fail
+	// closed for both tail trimming and ftruncate.
+	if err := collection.installExactRootRecoveryFloor(9); err != nil {
+		t.Fatal(err)
+	}
+	if collection.exactRootTailReclaimEnabled() {
+		t.Fatal("exact-root floor without protected FileEnd must fail closed")
+	}
+	if _, ok := collection.safeTruncateFileEnd(4 << 20); ok {
+		t.Fatal("safeTruncateFileEnd succeeded without protected FileEnd")
+	}
+
+	// Installing floor + MaxFileEnd enables safe truncation down to max(maxDurable, protected).
+	if err := collection.installExactRootRecoveryFloorAndFileEnd(9, 10<<20); err != nil {
+		t.Fatal(err)
+	}
+	if !collection.exactRootTailReclaimEnabled() {
+		t.Fatal("exact-root floor with protected FileEnd should enable tail reclaim")
+	}
+	if got, ok := collection.safeTruncateFileEnd(2 << 20); !ok || got != 10<<20 {
+		t.Fatalf("safeTruncateFileEnd below protected = (%d, %v), want (10MiB, true)", got, ok)
+	}
+	if got, ok := collection.safeTruncateFileEnd(12 << 20); !ok || got != 12<<20 {
+		t.Fatalf("safeTruncateFileEnd above protected = (%d, %v), want (12MiB, true)", got, ok)
+	}
+	// Regression on generation floor must still be rejected without lowering protection.
+	if err := collection.installExactRootRecoveryFloorAndFileEnd(8, 1<<20); err == nil {
+		t.Fatal("accepted exact-root floor regression with FileEnd")
+	}
+	if got, ok := collection.safeTruncateFileEnd(2 << 20); !ok || got != 10<<20 {
+		t.Fatalf("failed regression mutated protected FileEnd: (%d, %v)", got, ok)
+	}
+	// Advancing floor allows lowering protected FileEnd once old roots are retired.
+	if err := collection.installExactRootRecoveryFloorAndFileEnd(11, 2<<20); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := collection.safeTruncateFileEnd(2 << 20); !ok || got != 2<<20 {
+		t.Fatalf("advanced safeTruncateFileEnd = (%d, %v), want (2MiB, true)", got, ok)
+	}
+	collection.clearExactRootRecoveryFloor()
+	if collection.exactRootProtectedFileEnd.Load() != 0 {
+		t.Fatal("clearExactRootRecoveryFloor did not clear protected FileEnd")
+	}
 }

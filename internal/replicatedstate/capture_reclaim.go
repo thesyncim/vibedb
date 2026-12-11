@@ -44,12 +44,12 @@ func (m *Machine) ReclaimRetiredSplitCapture(header [32]byte, sourceOwnershipEpo
 	if err := m.checkUsable(); err != nil {
 		return false, err
 	}
-	if !m.initialized || m.capture != nil || m.reservedCaptureTarget.Collection == nil || sourceOwnershipEpoch >= m.binding.OwnershipEpoch {
+	if !m.initialized || m.capture != nil || sourceOwnershipEpoch >= m.binding.OwnershipEpoch {
 		return false, ErrTransitionCapture
 	}
-	// Apply drains the same backlog one batch per entry, so the collection may
-	// already be empty when the executor's own loop reaches it.
-	if m.reservedCaptureTarget.Collection.Len() == 0 {
+	// Apply drains the same backlog one batch per entry, and shards without a
+	// materialized capture collection have no backlog to reclaim.
+	if m.reservedCaptureTarget.Collection == nil || m.reservedCaptureTarget.Collection.Len() == 0 {
 		m.retiredCaptureBacklog = false
 		return true, nil
 	}
