@@ -135,8 +135,10 @@ var (
 
 // A column is one entry in a RowDescription.
 type column struct {
-	name string
-	typ  columnType
+	name     string
+	tableOID uint32
+	attrNum  int16
+	typ      columnType
 }
 
 // columnsFor maps a statement's output schema onto wire columns.
@@ -168,11 +170,12 @@ func columnsFor(dst []column, names []string, schema []query.OutputColumn) []col
 
 // rowDescription writes the result schema.
 //
-// The table OID and column attribute number are zero because these columns do
-// not come from a table in the sense the fields mean: a projection is a path
-// into a document, and claiming an attnum would be claiming a catalog entry
-// that does not exist. The type modifier is -1, which is "no modifier" for
-// every type here.
+// Columns identified as direct projections of a cataloged table or view carry
+// that relation's deterministic pg_class.oid and 1-based pg_attribute.attnum
+// (or attnum 0 for a whole-document projection); computed expressions,
+// aggregates, literals, and set operations carry zero for both, matching the
+// PostgreSQL wire specification. The type modifier is -1, which is "no
+// modifier" for every type here.
 //
 // The format code in each field must be the format the DataRow will actually
 // use. Sending a description that says text and rows that are binary is the
@@ -187,8 +190,8 @@ func (w *writer) rowDescription(cols []column, formats []int16) error {
 	w.int16(len(cols))
 	for i, c := range cols {
 		w.str(c.name)
-		w.int32(0) // table OID: not from a table
-		w.int16(0) // column attribute number: not from a table
+		w.int32(int32(c.tableOID))
+		w.int16(int(c.attrNum))
 		w.int32(c.typ.oid)
 		w.int16(int(c.typ.size))
 		w.int32(-1) // type modifier
