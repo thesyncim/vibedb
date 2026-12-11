@@ -204,14 +204,14 @@ func TestClusterSequencesFunctionsSessionIsolationBoundsAndCycle(t *testing.T) {
 	}
 
 	// Extreme int64 bounds without signed overflow.
-	wireRequireOK(t, s1.query(t, fmt.Sprintf(`CREATE SEQUENCE seq_max64 START WITH %d MAXVALUE %d NO CYCLE`, math.MaxInt64-1, math.MaxInt64)), 'I')
+	wireRequireOK(t, s1.query(t, fmt.Sprintf(`CREATE SEQUENCE seq_max64 START WITH %d MAXVALUE %d NO CYCLE`, int64(math.MaxInt64-1), int64(math.MaxInt64))), 'I')
 	if rows := wireRows(t, s1.query(t, `SELECT nextval('seq_max64'), nextval('seq_max64')`)); len(rows) != 1 ||
 		rows[0][0] != strconv.FormatInt(math.MaxInt64-1, 10) || rows[0][1] != strconv.FormatInt(math.MaxInt64, 10) {
 		t.Fatalf("seq_max64 = %v", rows)
 	}
 	requireWireSQLState(t, "seq_max64 exhausted", s1.query(t, `SELECT nextval('seq_max64')`), "2200H")
 
-	wireRequireOK(t, s1.query(t, fmt.Sprintf(`CREATE SEQUENCE seq_min64 INCREMENT BY -1 MINVALUE %d START WITH %d NO CYCLE`, math.MinInt64, math.MinInt64+1)), 'I')
+	wireRequireOK(t, s1.query(t, fmt.Sprintf(`CREATE SEQUENCE seq_min64 INCREMENT BY -1 MINVALUE %d START WITH %d NO CYCLE`, int64(math.MinInt64), int64(math.MinInt64+1))), 'I')
 	if rows := wireRows(t, s1.query(t, `SELECT nextval('seq_min64'), nextval('seq_min64')`)); len(rows) != 1 ||
 		rows[0][0] != strconv.FormatInt(math.MinInt64+1, 10) || rows[0][1] != strconv.FormatInt(math.MinInt64, 10) {
 		t.Fatalf("seq_min64 = %v", rows)

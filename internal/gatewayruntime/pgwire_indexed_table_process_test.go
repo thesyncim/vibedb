@@ -163,9 +163,11 @@ func TestPostgreSQLDevIndexedTableSchemaMaintainsIndexesAcrossRestart(t *testing
 	exec(connection, `INSERT INTO dev_indexed (id,email,team,kind) VALUES ('u-6','three@example.com','green','c')`, "INSERT 0 1")
 	rows(connection, `SELECT id FROM dev_indexed WHERE email='moved@example.com'`, `"u-3"`)
 	rows(connection, `SELECT id FROM dev_indexed WHERE email='three@example.com'`, `"u-6"`)
-	// Creation-time uniqueness is the only unique build: online it still
-	// requires a coordinated build and is refused.
-	refuse(connection, `CREATE UNIQUE INDEX by_kind_unique ON dev_indexed (kind)`, "0A000")
+	// Online CREATE UNIQUE INDEX validates existing rows before publishing the
+	// index: duplicate kind='a' values (u-1, u-3) fail deterministically with
+	// 23505, while composite unique indexes remain refused with 0A000.
+	refuse(connection, `CREATE UNIQUE INDEX by_kind_unique ON dev_indexed (kind)`, "23505")
+	refuse(connection, `CREATE UNIQUE INDEX by_kind_team_unique ON dev_indexed (kind, team)`, "0A000")
 	// The table's distribution also holds its global relations, which table
 	// retirement refuses to remove; the table and its inventory survive.
 	if result := ddlWireQuery(t, connection, `DROP TABLE dev_indexed`, true); result.code == "" {

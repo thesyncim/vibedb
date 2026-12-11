@@ -1298,9 +1298,11 @@ func TestDistributedTxDMLParityLiveRF3InsertSelectUpdateFromDeleteUsingSubqueryO
 		t.Fatalf("after ROLLBACK of complex DML, rows = %v, want scores [45, 120, 1025]", afterRollback)
 	}
 
-	// 8. Standalone autocommit ON CONFLICT (email) DO UPDATE ... RETURNING and omitted
-	//    nullable UNIQUE column INSERT route through DistributedTxn cleanly even when
-	//    PostgreSQLBackend.Write is configured alongside DistributedTxn.
+	// 8. Standalone autocommit ON CONFLICT (email) DO UPDATE ... RETURNING and
+	//    COPY with omitted nullable UNIQUE column route through DistributedTxn
+	//    even when PostgreSQLBackend.Write is configured alongside DistributedTxn,
+	//    while plain INSERT omitting a nullable UNIQUE column (SQL-standard NULL
+	//    uniqueness) plans cleanly on the fast direct autocommit Write path.
 	autocommitWriteCalls := 0
 	mixedSrv, err := pgwire.NewServerWithBackend(
 		&PostgreSQLBackend{
@@ -1308,7 +1310,23 @@ func TestDistributedTxDMLParityLiveRF3InsertSelectUpdateFromDeleteUsingSubqueryO
 			Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
 				return h.userAuth, nil
 			},
-			Write: func(_ context.Context, _ serviceauthz.Authority, q Query) (*Result, error) {
+			Write: func(ctx context.Context, _ serviceauthz.Authority, q Query) (*Result, error) {
+				if strings.Contains(q.SQL, "'omit-standalone'") {
+					autocommitWriteCalls++
+					dtx, err := h.executor.BeginDistributedTx(ctx, h.coord, sqldriver.TxOptions{})
+					if err != nil {
+						return nil, err
+					}
+					res, _, err := dtx.ExecSQLWithReturning(ctx, q.SQL, nil)
+					if err != nil {
+						_ = dtx.Rollback(ctx)
+						return nil, err
+					}
+					if _, err := dtx.Commit(ctx); err != nil {
+						return nil, err
+					}
+					return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: res.RowsAffected}, nil
+				}
 				autocommitWriteCalls++
 				return nil, fmt.Errorf("unexpected direct autocommit Write call for %s", q.SQL)
 			},
@@ -1331,13 +1349,19 @@ func TestDistributedTxDMLParityLiveRF3InsertSelectUpdateFromDeleteUsingSubqueryO
 		t.Fatalf("standalone ON CONFLICT (email) DO UPDATE RETURNING = %v, want id=%d score=125", rows, h.leftIDs[0])
 	}
 
+	wireRequireOK(t, copyIn(t, mixedClient, `COPY users (id, name, score) FROM STDIN`, fmt.Sprintf("%d\tcopy-omit-mixed\t9\n", h.rightIDs[8])), 'I')
+	if autocommitWriteCalls != 0 {
+		t.Fatalf("ON CONFLICT / COPY unexpectedly invoked direct autocommit Write %d times", autocommitWriteCalls)
+	}
+
 	standaloneOmit := mixedClient.query(t, fmt.Sprintf(`INSERT INTO users (id, name, score) VALUES (%d, 'omit-standalone', 7)`, h.leftIDs[7]))
 	wireRequireOK(t, standaloneOmit, 'I')
-
-	wireRequireOK(t, copyIn(t, mixedClient, `COPY users (id, name, score) FROM STDIN`, fmt.Sprintf("%d\tcopy-omit-mixed\t9\n", h.rightIDs[8])), 'I')
-
-	if autocommitWriteCalls != 0 {
-		t.Fatalf("autocommit Write was unexpectedly invoked %d times", autocommitWriteCalls)
+	if autocommitWriteCalls != 1 {
+		t.Fatalf("omitted nullable UNIQUE INSERT autocommit Write calls = %d, want 1", autocommitWriteCalls)
+	}
+	omitCheck := wireRows(t, client.query(t, fmt.Sprintf(`SELECT id, email, name, score FROM users WHERE id = %d`, h.leftIDs[7])))
+	if len(omitCheck) != 1 || omitCheck[0][0] != strconv.Itoa(h.leftIDs[7]) || omitCheck[0][1] != "<NULL>" || omitCheck[0][2] != `"omit-standalone"` || omitCheck[0][3] != "7" {
+		t.Fatalf("omitted nullable UNIQUE INSERT row = %v, want [[%d <NULL> \"omit-standalone\" 7]]", omitCheck, h.leftIDs[7])
 	}
 }
 
