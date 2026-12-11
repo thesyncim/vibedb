@@ -413,3 +413,208 @@ func TestRepositoryEnforcesResourceBoundsBeforeWriting(t *testing.T) {
 	}
 	_ = repository.Close()
 }
+
+func TestPublishedArtifactStreamsVerificationOffLockAndFailsClosedOnTamper(t *testing.T) {
+	dir := t.TempDir()
+	payload := bytes.Repeat([]byte("stream-verify-payload-"), 4096) // ~90 KiB
+	cert := repositoryCertificate(t, payload)
+	repo, err := OpenBackupRepository(dir, repositoryLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	if err := repo.Publish(cert, artifactInputs(payload)...); err != nil {
+		t.Fatal(err)
+	}
+
+	// OpenArtifact and OpenBackupArtifact must NOT eagerly read/hash the entire
+	// file under r.mu.RLock(): readBytes starts at 0 and verified is false until
+	// streaming reaches EOF.
+	view, err := repo.OpenBackupArtifact(t.Context(), cert.Operation, cert.Groups[0].Group)
+	if err != nil {
+		t.Fatalf("OpenBackupArtifact: %v", err)
+	}
+	pa, ok := view.(*PublishedArtifact)
+	if !ok {
+		t.Fatalf("expected *PublishedArtifact, got %T", view)
+	}
+	if pa.readBytes != 0 || pa.verified {
+		t.Fatalf("OpenBackupArtifact eagerly hashed file under lock: readBytes=%d verified=%v", pa.readBytes, pa.verified)
+	}
+
+	// Read first half, then exercise concurrent repo mutations (Publish + Release)
+	// and reads (List + Stats) to prove an open streaming view never stalls r.mu.
+	half := make([]byte, len(payload)/2)
+	if _, err := io.ReadFull(pa, half); err != nil {
+		t.Fatalf("ReadFull half: %v", err)
+	}
+	otherPayload := bytes.Repeat([]byte("concurrent-backup"), 512)
+	otherCert := func() Certificate {
+		cut := backupCut(2)
+		cut.ArtifactHash = sha256.Sum256(otherPayload)
+		cut.ArtifactBytes = uint64(len(otherPayload))
+		c, cErr := Certify(filled32(71), CatalogCut{Generation: 17, Digest: filled32(62), PolicyGeneration: 18, Groups: []raftmember.GroupKey{cut.Group}}, []GroupCut{cut})
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		return c
+	}()
+	if err := repo.Publish(otherCert, artifactInputs(otherPayload)...); err != nil {
+		t.Fatalf("concurrent Publish while artifact open: %v", err)
+	}
+	if summaries, err := repo.List(); err != nil || len(summaries) != 2 {
+		t.Fatalf("concurrent List=%+v err=%v", summaries, err)
+	}
+	if err := repo.Release(otherCert.Digest); err != nil {
+		t.Fatalf("concurrent Release: %v", err)
+	}
+	rest, err := io.ReadAll(pa)
+	if err != nil || !bytes.Equal(append(half, rest...), payload) || !pa.verified || pa.readBytes != uint64(len(payload)) {
+		t.Fatalf("streaming completion err=%v verified=%v readBytes=%d", err, pa.verified, pa.readBytes)
+	}
+	if err := pa.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	artifactPath := filepath.Join(dir, artifactName(cert.Digest, 0))
+
+	// 1. Same-size in-place bit flip must fail closed across io.ReadAll, io.ReadFull,
+	//    and io.CopyN (verifying terminal read errors cannot be discarded).
+	corrupt := bytes.Clone(payload)
+	corrupt[len(corrupt)/3] ^= 0xff
+	if err := os.WriteFile(artifactPath, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		read func(io.Reader) error
+	}{
+		{name: "ReadAll", read: func(r io.Reader) error { _, err := io.ReadAll(r); return err }},
+		{name: "ReadFull", read: func(r io.Reader) error { _, err := io.ReadFull(r, make([]byte, len(payload))); return err }},
+		{name: "CopyN", read: func(r io.Reader) error { _, err := io.CopyN(io.Discard, r, int64(len(payload))); return err }},
+	} {
+		t.Run("same-size-flip/"+tc.name, func(t *testing.T) {
+			art, openErr := repo.OpenArtifact(cert.Digest, 0)
+			if openErr != nil {
+				t.Fatalf("OpenArtifact: %v", openErr)
+			}
+			readErr := tc.read(art)
+			closeErr := art.Close()
+			if !errors.Is(readErr, ErrRepository) || !errors.Is(readErr, ErrArtifactEvidence) {
+				t.Fatalf("readErr=%v, want ErrRepository+ErrArtifactEvidence", readErr)
+			}
+			if !errors.Is(closeErr, ErrArtifactEvidence) {
+				t.Fatalf("closeErr=%v, want ErrArtifactEvidence", closeErr)
+			}
+			if _, _, ok := art.verifiedDigest(); ok {
+				t.Fatal("tampered artifact reported verifiedDigest ok=true")
+			}
+		})
+	}
+
+	// Restore valid bytes, then verify mid-stream truncation and append after open.
+	if err := os.WriteFile(artifactPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("truncate-after-open", func(t *testing.T) {
+		art, openErr := repo.OpenArtifact(cert.Digest, 0)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		if _, err := io.ReadFull(art, make([]byte, 1024)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(artifactPath, int64(len(payload)-100)); err != nil {
+			t.Fatal(err)
+		}
+		_, readErr := io.ReadAll(art)
+		_ = art.Close()
+		if !errors.Is(readErr, ErrArtifactEvidence) || !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			t.Fatalf("truncate-after-open err=%v, want ErrArtifactEvidence+ErrUnexpectedEOF", readErr)
+		}
+	})
+
+	if err := os.WriteFile(artifactPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("append-after-open", func(t *testing.T) {
+		art, openErr := repo.OpenArtifact(cert.Digest, 0)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		f, err := os.OpenFile(artifactPath, os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("X")); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		_, readErr := io.ReadAll(art)
+		_ = art.Close()
+		if !errors.Is(readErr, ErrArtifactEvidence) {
+			t.Fatalf("append-after-open err=%v, want ErrArtifactEvidence", readErr)
+		}
+	})
+
+	// Size tamper before open is caught immediately at OpenArtifact/OpenBackupArtifact.
+	if err := os.WriteFile(artifactPath, payload[:len(payload)-1], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.OpenArtifact(cert.Digest, 0); !errors.Is(err, ErrArtifactEvidence) {
+		t.Fatalf("truncated OpenArtifact err=%v, want ErrArtifactEvidence", err)
+	}
+	if _, err := repo.OpenBackupArtifact(t.Context(), cert.Operation, cert.Groups[0].Group); !errors.Is(err, ErrArtifactEvidence) {
+		t.Fatalf("truncated OpenBackupArtifact err=%v, want ErrArtifactEvidence", err)
+	}
+}
+
+func BenchmarkOpenBackupArtifactAndStreamRead1MiB(b *testing.B) {
+	payload := bytes.Repeat([]byte("vibedb-benchmark-artifact-bytes-"), 32768) // 1 MiB
+	cut := backupCut(1)
+	cut.ArtifactHash = sha256.Sum256(payload)
+	cut.ArtifactBytes = uint64(len(payload))
+	cert, err := Certify(filled32(81), CatalogCut{Generation: 17, Digest: filled32(82), PolicyGeneration: 18,
+		Groups: []raftmember.GroupKey{cut.Group}}, []GroupCut{cut})
+	if err != nil {
+		b.Fatal(err)
+	}
+	repo, err := OpenBackupRepository(b.TempDir(), RepositoryLimits{
+		MaxBackups: 4, MaxArtifacts: 16, MaxArtifactBytes: 4 << 20, MaxDiskBytes: 16 << 20,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer repo.Close()
+	if err := repo.Publish(cert, ArtifactInput{Reader: bytes.NewReader(payload)}); err != nil {
+		b.Fatal(err)
+	}
+	buf := make([]byte, 64<<10)
+	b.Run("open-only", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			art, oErr := repo.OpenBackupArtifact(b.Context(), cert.Operation, cert.Groups[0].Group)
+			if oErr != nil {
+				b.Fatal(oErr)
+			}
+			_ = art.Close()
+		}
+	})
+	b.Run("open-and-stream-verify", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(payload)))
+		for b.Loop() {
+			art, oErr := repo.OpenBackupArtifact(b.Context(), cert.Operation, cert.Groups[0].Group)
+			if oErr != nil {
+				b.Fatal(oErr)
+			}
+			if _, cErr := io.CopyBuffer(io.Discard, art, buf); cErr != nil {
+				b.Fatal(cErr)
+			}
+			if cErr := art.Close(); cErr != nil {
+				b.Fatal(cErr)
+			}
+		}
+	})
+}

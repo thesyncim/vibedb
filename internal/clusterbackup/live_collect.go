@@ -6,10 +6,16 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"math"
 	"os"
+	"sync"
+	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 )
+
+const liveCollectMaxWorkers = 8
 
 type LiveArtifactExporter interface {
 	Export(context.Context, LiveRequest, io.Writer) (GroupCut, error)
@@ -21,21 +27,41 @@ type LiveArtifactSource struct {
 	Exporter     LiveArtifactExporter
 }
 
-type boundedArtifactWriter struct {
-	destination io.Writer
-	digest      hash.Hash
-	written     uint64
-	maximum     uint64
+type sharedBoundedArtifactWriter struct {
+	repo          *BackupRepository
+	destination   io.Writer
+	digest        hash.Hash
+	written       uint64
+	maxArtifact   uint64
+	reservedTotal *atomic.Int64
+	boundErr      error
 }
 
-func (writer *boundedArtifactWriter) Write(raw []byte) (int, error) {
-	if uint64(len(raw)) > writer.maximum-writer.written {
+func (writer *sharedBoundedArtifactWriter) Write(raw []byte) (int, error) {
+	if len(raw) == 0 {
+		return 0, nil
+	}
+	want := uint64(len(raw))
+	if want > writer.maxArtifact-writer.written {
+		writer.boundErr = ErrBound
 		return 0, ErrBound
 	}
+	if err := writer.repo.reserveStagedBytes(want); err != nil {
+		if errors.Is(err, ErrBound) {
+			writer.boundErr = err
+		}
+		return 0, err
+	}
+	writer.reservedTotal.Add(int64(want))
 	n, err := writer.destination.Write(raw)
 	if n > 0 {
 		writer.written += uint64(n)
 		_, _ = writer.digest.Write(raw[:n])
+	}
+	if uint64(n) < want {
+		unused := want - uint64(n)
+		writer.reservedTotal.Add(-int64(unused))
+		writer.repo.releaseStagedBytes(unused)
 	}
 	return n, err
 }
@@ -45,21 +71,52 @@ func (writer *boundedArtifactWriter) Write(raw []byte) (int, error) {
 // every draft and publishes nothing.
 type CertifyCuts func(context.Context, []GroupCut) error
 
-// CollectLive streams a complete catalog inventory directly into repository
-// drafts, avoiding a second staging copy. Certificate publication remains the
-// only commit point. A crash before it leaves drafts that recover removes; a
-// crash after it is handled by the ordinary exact artifact-set recovery.
-// certify runs once over the complete exported vector before certification.
+type liveCollectCommitOptions struct {
+	// extraReservedBytes reserves deterministic metadata bytes (such as the
+	// consistent HLC sidecar) upfront before any shard export begins.
+	extraReservedBytes uint64
+
+	// checkExisting validates an already-published record matching operation
+	// (invoked with r.mu held).
+	checkExisting func(record backupRecord) error
+
+	// prepareSidecar builds and verifies the consistency sidecar bytes outside
+	// r.mu after all shards are exported, certified, and Certify() succeeds.
+	prepareSidecar func(cert Certificate) (raw []byte, snapshotTimestamp hlc.Timestamp, err error)
+}
+
+// CollectLive streams a complete catalog inventory directly into isolated
+// repository drafts concurrently outside the repository write lock, avoiding a
+// second staging copy and keeping List/Stats/OpenBackupArtifact unblocked while
+// shards stream. Certificate publication remains the only commit point. A crash
+// before it leaves drafts that recover removes; a crash after it is handled by
+// the ordinary exact artifact-set recovery. certify runs once over the complete
+// exported vector in deterministic catalog order before certification.
 func (r *BackupRepository) CollectLive(ctx context.Context, operation [sha256.Size]byte,
 	authority CatalogCut, sources []LiveArtifactSource, certify CertifyCuts,
+) (Certificate, error) {
+	return r.collectLiveInternal(ctx, operation, authority, sources, certify, liveCollectCommitOptions{})
+}
+
+func (r *BackupRepository) collectLiveInternal(ctx context.Context, operation [sha256.Size]byte,
+	authority CatalogCut, sources []LiveArtifactSource, certify CertifyCuts,
+	opts liveCollectCommitOptions,
 ) (Certificate, error) {
 	if r == nil || ctx == nil || certify == nil || operation == ([sha256.Size]byte{}) || len(sources) == 0 ||
 		len(sources) != len(authority.Groups) || len(sources) > AbsoluteMaxGroupCuts {
 		return Certificate{}, ErrCatalogCut
 	}
+	certificateBytes := uint64(HeaderBytes + len(sources)*GroupCutBytes + TrailerBytes)
+	if opts.extraReservedBytes > math.MaxUint64-certificateBytes {
+		return Certificate{}, ErrBound
+	}
+	fixedOverhead := certificateBytes + opts.extraReservedBytes
+
+	// Phase 1: check repository state, idempotent existing publication, source
+	// validity, and reserve fixed metadata overhead under brief r.mu.Lock().
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed || r.failed {
+		r.mu.Unlock()
 		return Certificate{}, ErrRepository
 	}
 	for _, record := range r.records {
@@ -67,66 +124,152 @@ func (r *BackupRepository) CollectLive(ctx context.Context, operation [sha256.Si
 			if record.certificate.CatalogGeneration == authority.Generation &&
 				record.certificate.CatalogDigest == authority.Digest &&
 				record.certificate.PolicyGeneration == authority.PolicyGeneration {
-				return record.certificate, nil
+				if opts.checkExisting != nil {
+					if err := opts.checkExisting(record); err != nil {
+						r.mu.Unlock()
+						return Certificate{}, err
+					}
+				}
+				existing := cloneCertificate(record.certificate)
+				r.mu.Unlock()
+				return existing, nil
 			}
+			r.mu.Unlock()
+			return Certificate{}, ErrCatalogCut
+		}
+	}
+	for index, source := range sources {
+		if source.Exporter == nil || source.SourceMember == 0 || source.Group != authority.Groups[index] {
+			r.mu.Unlock()
 			return Certificate{}, ErrCatalogCut
 		}
 	}
 	if len(r.records) >= r.limits.MaxBackups || len(sources) > r.limits.MaxArtifacts-r.artifacts {
+		r.mu.Unlock()
 		return Certificate{}, ErrBound
 	}
-	certificateBytes := uint64(HeaderBytes + len(sources)*GroupCutBytes + TrailerBytes)
-	if certificateBytes > r.limits.MaxDiskBytes-r.diskBytes {
+	usedDisk := r.diskBytes + r.stagedDiskBytes
+	if usedDisk > r.limits.MaxDiskBytes || fixedOverhead > r.limits.MaxDiskBytes-usedDisk ||
+		r.limits.MaxDiskBytes-usedDisk-fixedOverhead < uint64(len(sources)) {
+		r.mu.Unlock()
 		return Certificate{}, ErrBound
 	}
+	r.stagedDiskBytes += fixedOverhead
+	r.mu.Unlock()
+
+	draftID := r.nextDraftID(operation)
+	var reservedBytes atomic.Int64
+	reservedBytes.Store(int64(fixedOverhead))
 	cleanup := true
-	var publicationDigest [sha256.Size]byte
 	defer func() {
 		if cleanup {
-			for index := range sources {
-				_ = r.root.Remove(liveDraftName(operation, index))
-				if publicationDigest != ([sha256.Size]byte{}) {
-					_ = r.root.Remove(artifactName(publicationDigest, index))
-				}
+			r.cleanupLiveDrafts(draftID, len(sources))
+			if rem := reservedBytes.Swap(0); rem > 0 {
+				r.releaseStagedBytes(uint64(rem))
 			}
-			_ = syncBackupRoot(r.root)
 		}
 	}()
+
+	if cause := context.Cause(ctx); cause != nil {
+		return Certificate{}, cause
+	}
+
+	// Phase 2: stream every shard into its own isolated draft file concurrently
+	// outside r.mu.Lock(), preserving deterministic manifest index ordering.
+	exportCtx, cancelExport := context.WithCancel(ctx)
+	defer cancelExport()
+
 	cuts := make([]GroupCut, len(sources))
-	remainingDisk := r.limits.MaxDiskBytes - r.diskBytes - certificateBytes
-	var artifactBytes uint64
-	for index, source := range sources {
-		if cause := context.Cause(ctx); cause != nil {
-			return Certificate{}, cause
+	var (
+		artifactBytes atomic.Uint64
+		firstErrMu    sync.Mutex
+		firstErr      error
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
 		}
-		if source.Exporter == nil || source.SourceMember == 0 || source.Group != authority.Groups[index] {
-			return Certificate{}, ErrCatalogCut
+		firstErrMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancelExport()
 		}
-		maximum := min(r.limits.MaxArtifactBytes, remainingDisk)
-		if maximum == 0 {
-			return Certificate{}, ErrBound
+		firstErrMu.Unlock()
+	}
+
+	exportOne := func(index int) {
+		if exportCtx.Err() != nil {
+			if parentCause := context.Cause(ctx); parentCause != nil {
+				recordErr(parentCause)
+			}
+			return
 		}
-		file, err := openBackupRegular(r.root, liveDraftName(operation, index),
-			os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		source := sources[index]
+		file, err := r.openLiveDraft(draftID, index)
 		if err != nil {
-			return Certificate{}, err
+			recordErr(err)
+			return
 		}
-		writer := boundedArtifactWriter{destination: file, digest: sha256.New(), maximum: maximum}
-		cut, exportErr := source.Exporter.Export(ctx, LiveRequest{Operation: operation,
-			Group: source.Group, SourceMember: source.SourceMember}, &writer)
+		writer := &sharedBoundedArtifactWriter{
+			repo:          r,
+			destination:   file,
+			digest:        sha256.New(),
+			maxArtifact:   r.limits.MaxArtifactBytes,
+			reservedTotal: &reservedBytes,
+		}
+		cut, exportErr := source.Exporter.Export(exportCtx, LiveRequest{
+			Operation:    operation,
+			Group:        source.Group,
+			SourceMember: source.SourceMember,
+		}, writer)
 		syncErr := file.Sync()
 		closeErr := file.Close()
 		var digest [sha256.Size]byte
 		copy(digest[:], writer.digest.Sum(nil))
-		if exportErr != nil || syncErr != nil || closeErr != nil || cut.Group != source.Group ||
-			cut.SourceMember != source.SourceMember || cut.ArtifactBytes != writer.written ||
-			cut.ArtifactHash != digest || !cut.Valid() {
-			return Certificate{}, errors.Join(ErrArtifactEvidence, exportErr, syncErr, closeErr)
+		if exportErr != nil || writer.boundErr != nil || syncErr != nil || closeErr != nil ||
+			cut.Group != source.Group || cut.SourceMember != source.SourceMember ||
+			cut.ArtifactBytes != writer.written || cut.ArtifactHash != digest || !cut.Valid() {
+			recordErr(errors.Join(ErrArtifactEvidence, writer.boundErr, exportErr, syncErr, closeErr))
+			return
 		}
 		cuts[index] = cut
-		artifactBytes += writer.written
-		remainingDisk -= writer.written
+		artifactBytes.Add(writer.written)
 	}
+
+	workers := min(len(sources), liveCollectMaxWorkers)
+	if workers <= 1 {
+		exportOne(0)
+	} else {
+		jobs := make(chan int, len(sources))
+		for index := range sources {
+			jobs <- index
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for index := range jobs {
+					if exportCtx.Err() != nil {
+						if parentCause := context.Cause(ctx); parentCause != nil {
+							recordErr(parentCause)
+						}
+						return
+					}
+					exportOne(index)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	if firstErr != nil {
+		return Certificate{}, firstErr
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return Certificate{}, cause
+	}
+
 	if err := certify(ctx, cuts); err != nil {
 		return Certificate{}, err
 	}
@@ -134,47 +277,200 @@ func (r *BackupRepository) CollectLive(ctx context.Context, operation [sha256.Si
 	if err != nil {
 		return Certificate{}, err
 	}
-	publicationDigest = certificate.Digest
-	for index := range sources {
-		if err = replaceBackupEntry(r.root, liveDraftName(operation, index),
-			artifactName(certificate.Digest, index)); err != nil {
-			return Certificate{}, err
-		}
-	}
-	if err = syncBackupRoot(r.root); err != nil {
-		return Certificate{}, err
-	}
-	if r.fault != nil {
-		if err = r.fault(faultAfterArtifactsSync); err != nil {
-			return Certificate{}, err
-		}
-	}
 	raw, err := AppendCertificate(nil, certificate)
 	if err != nil {
 		return Certificate{}, err
 	}
+	var (
+		sidecarRaw        []byte
+		sidecarSnapshotTS hlc.Timestamp
+	)
+	if opts.prepareSidecar != nil {
+		sidecarRaw, sidecarSnapshotTS, err = opts.prepareSidecar(certificate)
+		if err != nil {
+			return Certificate{}, err
+		}
+		if uint64(len(sidecarRaw)) != opts.extraReservedBytes {
+			return Certificate{}, ErrRepository
+		}
+	}
+
+	// Phase 3: atomically promote staged drafts, write/fsync any consistency
+	// sidecar BEFORE certificate rename, and commit c-<digest> under r.mu.Lock().
+	committedCert, committed, err := r.commitLiveCollection(
+		draftID, operation, authority, certificate, raw,
+		artifactBytes.Load(), sidecarRaw, sidecarSnapshotTS,
+		&reservedBytes, opts.checkExisting,
+	)
+	if committed {
+		cleanup = false
+	}
+	if err != nil {
+		return Certificate{}, err
+	}
+	return committedCert, nil
+}
+
+func (r *BackupRepository) openLiveDraft(draftID [sha256.Size]byte, index int) (*os.File, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.failed {
+		return nil, ErrRepository
+	}
+	return openBackupRegular(r.root, liveDraftName(draftID, index),
+		os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+}
+
+func (r *BackupRepository) cleanupLiveDrafts(draftID [sha256.Size]byte, count int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.root == nil {
+		return
+	}
+	removed := false
+	for index := range count {
+		if err := r.root.Remove(liveDraftName(draftID, index)); err == nil {
+			removed = true
+		}
+	}
+	if removed {
+		_ = syncBackupRoot(r.root)
+	}
+}
+
+func (r *BackupRepository) commitLiveCollection(
+	draftID [sha256.Size]byte,
+	operation [sha256.Size]byte,
+	authority CatalogCut,
+	certificate Certificate,
+	raw []byte,
+	artifactBytes uint64,
+	sidecarRaw []byte,
+	sidecarSnapshotTS hlc.Timestamp,
+	reservedBytes *atomic.Int64,
+	checkExisting func(backupRecord) error,
+) (Certificate, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.failed {
+		return Certificate{}, false, ErrRepository
+	}
+	for _, record := range r.records {
+		if record.certificate.Operation == operation {
+			if record.certificate.CatalogGeneration == authority.Generation &&
+				record.certificate.CatalogDigest == authority.Digest &&
+				record.certificate.PolicyGeneration == authority.PolicyGeneration {
+				if checkExisting != nil {
+					if err := checkExisting(record); err != nil {
+						return Certificate{}, false, err
+					}
+				}
+				return cloneCertificate(record.certificate), false, nil
+			}
+			return Certificate{}, false, ErrCatalogCut
+		}
+	}
+	if _, exists := r.records[certificate.Digest]; exists {
+		return Certificate{}, false, ErrRepository
+	}
+	groupCount := len(certificate.Groups)
+	if len(r.records) >= r.limits.MaxBackups || groupCount > r.limits.MaxArtifacts-r.artifacts {
+		return Certificate{}, false, ErrBound
+	}
+	totalBytes := artifactBytes + uint64(len(raw)) + uint64(len(sidecarRaw))
+	if totalBytes > r.limits.MaxDiskBytes-r.diskBytes {
+		return Certificate{}, false, ErrBound
+	}
+
+	innerCleanup := true
+	committedDigest := certificate.Digest
+	defer func() {
+		if innerCleanup {
+			for index := range groupCount {
+				_ = r.root.Remove(liveDraftName(draftID, index))
+				_ = r.root.Remove(artifactName(committedDigest, index))
+			}
+			if len(sidecarRaw) != 0 {
+				sidecarName := consistentSidecarName(committedDigest)
+				_ = r.root.Remove(sidecarName + ".tmp")
+				_ = r.root.Remove(sidecarName)
+			}
+			_ = r.root.Remove(certificateTempName(committedDigest))
+			_ = syncBackupRoot(r.root)
+		}
+	}()
+
+	for index := range groupCount {
+		if err := replaceBackupEntry(r.root, liveDraftName(draftID, index),
+			artifactName(certificate.Digest, index)); err != nil {
+			return Certificate{}, false, err
+		}
+	}
+	if len(sidecarRaw) != 0 {
+		if r.fault != nil {
+			if err := r.fault(faultBeforeSidecarWrite); err != nil {
+				return Certificate{}, false, err
+			}
+		}
+		if err := writeBackupSidecarStage(r.root, consistentSidecarName(certificate.Digest), sidecarRaw); err != nil {
+			return Certificate{}, false, err
+		}
+	}
+	if err := syncBackupRoot(r.root); err != nil {
+		return Certificate{}, false, err
+	}
+	if len(sidecarRaw) != 0 && r.fault != nil {
+		if err := r.fault(faultAfterSidecarBeforeCertificate); err != nil {
+			return Certificate{}, false, err
+		}
+	}
+	if r.fault != nil {
+		if err := r.fault(faultAfterArtifactsSync); err != nil {
+			return Certificate{}, false, err
+		}
+	}
 	temporary := certificateTempName(certificate.Digest)
 	file, err := openBackupRegular(r.root, temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return Certificate{}, err
+		return Certificate{}, false, err
 	}
 	writeErr := writeBackupFull(file, raw)
 	syncErr := file.Sync()
 	closeErr := file.Close()
 	if writeErr != nil || syncErr != nil || closeErr != nil {
-		return Certificate{}, errors.Join(writeErr, syncErr, closeErr)
+		return Certificate{}, false, errors.Join(writeErr, syncErr, closeErr)
 	}
 	if err = replaceBackupEntry(r.root, temporary, certificateName(certificate.Digest)); err != nil {
-		return Certificate{}, err
+		return Certificate{}, false, err
 	}
-	cleanup = false
+	innerCleanup = false
+	if rem := reservedBytes.Swap(0); rem > 0 {
+		u := uint64(rem)
+		if u >= r.stagedDiskBytes {
+			r.stagedDiskBytes = 0
+		} else {
+			r.stagedDiskBytes -= u
+		}
+	}
+	if r.fault != nil {
+		if err = r.fault(faultAfterCertificateRename); err != nil {
+			r.failed = true
+			return Certificate{}, true, err
+		}
+	}
 	if err = syncBackupRoot(r.root); err != nil {
 		r.failed = true
-		return Certificate{}, err
+		return Certificate{}, true, err
 	}
-	rawBytes := artifactBytes + uint64(len(raw))
-	r.records[certificate.Digest] = backupRecord{certificate: certificate, rawBytes: rawBytes}
-	r.artifacts += len(cuts)
-	r.diskBytes += rawBytes
-	return certificate, nil
+	stored := cloneCertificate(certificate)
+	r.records[certificate.Digest] = backupRecord{
+		certificate:       stored,
+		rawBytes:          totalBytes,
+		sidecarBytes:      uint64(len(sidecarRaw)),
+		consistent:        len(sidecarRaw) != 0,
+		snapshotTimestamp: sidecarSnapshotTS,
+	}
+	r.artifacts += groupCount
+	r.diskBytes += totalBytes
+	return cloneCertificate(stored), true, nil
 }
