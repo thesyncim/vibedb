@@ -8,6 +8,7 @@ import (
 	"hash/crc32"
 	"math"
 	"math/bits"
+	"sync"
 
 	"github.com/pierrec/lz4/v4"
 )
@@ -16,9 +17,13 @@ import (
 const (
 	StripeVersion uint8 = 1
 
-	stripeHeaderSize   = 16
-	stripeMaxColName   = 256
-	stripeMaxArenaSize = 64 << 20 // 64 MiB fail-closed cap per column
+	stripeHeaderSize        = 16
+	stripeMaxColName        = 256
+	stripeMaxArenaSize      = 64 << 20 // 64 MiB fail-closed cap per column
+	maxDictEntries          = 2048
+	dictHashTableSize       = 4096 // power of 2, load factor <= 0.5 for maxDictEntries
+	dictHashTableMask       = dictHashTableSize - 1
+	stripeEncoderPoolMaxCap = 1 << 20 // 1 MiB scratch cap retained in sync.Pool
 
 	colFlagAllValid uint8 = 1 << 0
 	colFlagAllNull  uint8 = 1 << 1
@@ -83,9 +88,93 @@ func computeStripeCRC(buf []byte) uint32 {
 	return crc32.Update(h, crc32cTable, buf[stripeHeaderSize:])
 }
 
+// dictEntry stores a unique dictionary entry's Arena ref along with inline
+// head/tail byte words for zero-pointer, memequal-free matching of <=16B cells.
+type dictEntry struct {
+	ref  uint64 // packed (off<<24)|len into col.Arena (0 for empty/NULL)
+	head uint64 // first 8 bytes (or all bytes when len < 8)
+	tail uint64 // last 8 bytes (when len >= 8)
+}
+
+// StripeEncoder owns reusable scratch buffers, an LZ4 block compressor, and
+// zero-allocation dictionary tables for encoding canonical VCSB stripes.
+// A StripeEncoder is not safe for concurrent use by multiple goroutines.
+type StripeEncoder struct {
+	rawScratch  []byte
+	lz4Scratch  []byte
+	lz4Comp     *lz4.Compressor
+	dictTable   []uint64    // open-addressed slots: [gen:16 | hashTag:32 | dictIdx:16]
+	dictGen     uint16
+	dictEntries []dictEntry // unique entries (zero Go pointers)
+	dictIndices []uint32    // per-row dictionary codes
+}
+
+var stripeEncoderPool = sync.Pool{
+	New: func() any {
+		return &StripeEncoder{}
+	},
+}
+
+func putStripeEncoder(e *StripeEncoder) {
+	if cap(e.rawScratch) > stripeEncoderPoolMaxCap {
+		e.rawScratch = nil
+	} else {
+		e.rawScratch = e.rawScratch[:0]
+	}
+	if cap(e.lz4Scratch) > stripeEncoderPoolMaxCap {
+		e.lz4Scratch = nil
+	} else {
+		e.lz4Scratch = e.lz4Scratch[:0]
+	}
+	e.dictEntries = e.dictEntries[:0]
+	e.dictIndices = e.dictIndices[:0]
+	stripeEncoderPool.Put(e)
+}
+
+func (e *StripeEncoder) resizeRawScratch(n int) []byte {
+	if cap(e.rawScratch) >= n {
+		e.rawScratch = e.rawScratch[:n]
+	} else {
+		e.rawScratch = make([]byte, n)
+	}
+	return e.rawScratch
+}
+
+func (e *StripeEncoder) resetDictTable() {
+	if len(e.dictTable) != dictHashTableSize {
+		e.dictTable = make([]uint64, dictHashTableSize)
+		e.dictGen = 1
+		return
+	}
+	e.dictGen++
+	if e.dictGen == 0 {
+		clear(e.dictTable)
+		e.dictGen = 1
+	}
+}
+
+func (e *StripeEncoder) resizeDictIndices(rows int) []uint32 {
+	if cap(e.dictIndices) >= rows {
+		e.dictIndices = e.dictIndices[:rows]
+	} else {
+		e.dictIndices = make([]uint32, rows)
+	}
+	return e.dictIndices
+}
+
 // EncodeBatch encodes b into the canonical binary stripe format, appending to dst
 // and returning the extended slice. Callers may pass dst[:0] to reuse buffers.
 func EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
+	enc := stripeEncoderPool.Get().(*StripeEncoder)
+	out, err := enc.EncodeBatch(dst, b)
+	putStripeEncoder(enc)
+	return out, err
+}
+
+// EncodeBatch encodes b into the canonical binary stripe format using e's
+// reusable scratch buffers, appending to dst and returning the extended slice.
+// Warm reuse with dst[:0] achieves 0 allocs/op.
+func (e *StripeEncoder) EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
 	if b == nil {
 		return nil, ErrInvalidBatch
 	}
@@ -95,6 +184,7 @@ func EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
 	if len(b.Cols) > MaxBatchCols {
 		return nil, fmt.Errorf("%w: cols=%d", ErrInvalidBatch, len(b.Cols))
 	}
+	nw := NullWords(b.Rows)
 	for i := range b.Cols {
 		col := &b.Cols[i]
 		if !col.Type.Valid() {
@@ -106,22 +196,23 @@ func EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
 		if len(col.Name) > stripeMaxColName {
 			return nil, fmt.Errorf("%w: col %d name too long", ErrInvalidColumn, i)
 		}
+		if col.hasNulls && len(col.Nulls) < nw {
+			return nil, fmt.Errorf("%w: col %d nulls len=%d want >=%d", ErrInvalidColumn, i, len(col.Nulls), nw)
+		}
 	}
 
+	var hdr [stripeHeaderSize]byte
+	copy(hdr[0:4], StripeMagic[:])
+	hdr[4] = StripeVersion
+	hdr[5] = 0 // flags
+	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(b.Cols)))
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(b.Rows))
 	start := len(dst)
-	dst = append(dst, make([]byte, stripeHeaderSize)...)
-	copy(dst[start:start+4], StripeMagic[:])
-	dst[start+4] = StripeVersion
-	dst[start+5] = 0 // flags
-	binary.LittleEndian.PutUint16(dst[start+6:start+8], uint16(len(b.Cols)))
-	binary.LittleEndian.PutUint32(dst[start+8:start+12], uint32(b.Rows))
-
-	var rawScratch []byte
-	var lz4Scratch []byte
+	dst = append(dst, hdr[:]...)
 
 	for i := range b.Cols {
 		var err error
-		dst, rawScratch, lz4Scratch, err = encodeColumn(dst, &b.Cols[i], b.Rows, rawScratch, lz4Scratch)
+		dst, err = e.encodeColumn(dst, &b.Cols[i], b.Rows)
 		if err != nil {
 			return nil, err
 		}
@@ -132,7 +223,7 @@ func EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
 	return dst, nil
 }
 
-func encodeColumn(dst []byte, col *Column, rows int, rawScratch, lz4Scratch []byte) ([]byte, []byte, []byte, error) {
+func (e *StripeEncoder) encodeColumn(dst []byte, col *Column, rows int) ([]byte, error) {
 	nullCount := col.NullCount()
 	var colFlags uint8
 	if rows == 0 || nullCount == 0 {
@@ -165,129 +256,176 @@ func encodeColumn(dst []byte, col *Column, rows int, rawScratch, lz4Scratch []by
 	}
 
 	if rows == 0 || colFlags == colFlagAllNull {
+		payloadLen := len(dst) - payloadStart
+		if uint64(payloadLen) > math.MaxUint32 {
+			return nil, ErrBoundsExceeded
+		}
 		dst[encPos] = uint8(EncAllNull)
-		binary.LittleEndian.PutUint32(dst[lenPos:lenPos+4], uint32(len(dst)-payloadStart))
-		return dst, rawScratch, lz4Scratch, nil
+		binary.LittleEndian.PutUint32(dst[lenPos:lenPos+4], uint32(payloadLen))
+		return dst, nil
 	}
 
 	var enc Encoding
 	var err error
-	dst, enc, rawScratch, lz4Scratch, err = encodeColumnData(dst, col, rows, rawScratch, lz4Scratch)
+	dst, enc, err = e.encodeColumnData(dst, col, rows)
 	if err != nil {
-		return nil, rawScratch, lz4Scratch, err
+		return nil, err
 	}
 
+	payloadLen := len(dst) - payloadStart
+	if uint64(payloadLen) > math.MaxUint32 {
+		return nil, ErrBoundsExceeded
+	}
 	dst[encPos] = uint8(enc)
-	binary.LittleEndian.PutUint32(dst[lenPos:lenPos+4], uint32(len(dst)-payloadStart))
-	return dst, rawScratch, lz4Scratch, nil
+	binary.LittleEndian.PutUint32(dst[lenPos:lenPos+4], uint32(payloadLen))
+	return dst, nil
 }
 
-func encodeColumnData(dst []byte, col *Column, rows int, rawScratch, lz4Scratch []byte) ([]byte, Encoding, []byte, []byte, error) {
+func (e *StripeEncoder) encodeColumnData(dst []byte, col *Column, rows int) ([]byte, Encoding, error) {
 	switch col.Type {
 	case TypeInt64, TypeDecimal:
-		return encodeInt64Column(dst, col, rows, rawScratch, lz4Scratch)
+		return e.encodeInt64Column(dst, col, rows)
 	case TypeFloat64:
-		return encodeFloat64Column(dst, col, rows, rawScratch, lz4Scratch)
+		return e.encodeFloat64Column(dst, col, rows)
 	case TypeBool:
 		return encodeBoolColumn(dst, col, rows)
 	case TypeBytes:
-		return encodeBytesColumn(dst, col, rows, rawScratch, lz4Scratch)
+		return e.encodeBytesColumn(dst, col, rows)
 	case TypeDynamic:
-		return encodeDynamicColumn(dst, col, rows, rawScratch, lz4Scratch)
+		return e.encodeDynamicColumn(dst, col, rows)
 	default:
-		return nil, 0, rawScratch, lz4Scratch, ErrInvalidColumn
+		return nil, 0, ErrInvalidColumn
 	}
 }
 
-func encodeInt64Column(dst []byte, col *Column, rows int, rawScratch, lz4Scratch []byte) ([]byte, Encoding, []byte, []byte, error) {
+func (e *StripeEncoder) encodeInt64Column(dst []byte, col *Column, rows int) ([]byte, Encoding, error) {
+	if len(col.I64) < rows {
+		return nil, 0, ErrInvalidColumn
+	}
 	vals := col.I64[:rows]
-
-	// 1. Check EncConst (all non-null values identical).
-	firstSet := false
-	var firstVal int64
-	allSame := true
-	for i := 0; i < rows; i++ {
-		if col.IsNull(i) {
-			continue
-		}
-		if !firstSet {
-			firstVal = vals[i]
-			firstSet = true
-		} else if vals[i] != firstVal {
-			allSame = false
-			break
-		}
-	}
-	if allSame && firstSet {
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(firstVal))
-		return dst, EncConst, rawScratch, lz4Scratch, nil
-	}
-
-	// 2. Evaluate DeltaFOR vs FOR vs RLE vs Raw.
-	// When the column has NULLs, carry forward the previous non-null value (or
-	// firstVal for leading NULLs) so dummy 0s in NULL slots do not inflate
-	// FOR/DeltaFOR bit-widths.
 	hasNulls := col.hasNulls
-	effectiveAt := func(i int, prev int64) int64 {
-		if hasNulls && col.IsNull(i) {
-			return prev
-		}
-		return vals[i]
-	}
 
-	// Compute FOR bit-width.
-	v0 := effectiveAt(0, firstVal)
-	minV, maxV := v0, v0
-	prev := v0
-	for i := 1; i < rows; i++ {
-		v := effectiveAt(i, prev)
-		prev = v
-		if v < minV {
-			minV = v
-		}
-		if v > maxV {
-			maxV = v
-		}
-	}
-	forSpan := uint64(maxV) - uint64(minV)
-	forBW := bits.Len64(forSpan)
-	forBytes := 2 + 8 + packedByteLen(rows, forBW)
-
-	// Compute DeltaFOR bit-width.
-	var deltaMin, deltaMax int64
+	var firstVal, v0, minV, maxV, deltaMin, deltaMax int64
+	runs := 1
 	deltaBW := 64
 	deltaBytes := math.MaxInt
-	if rows >= 2 {
-		v1 := effectiveAt(1, v0)
+
+	if !hasNulls {
+		v0 = vals[0]
+		firstVal = v0
+		if rows == 1 {
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(v0))
+			return dst, EncConst, nil
+		}
+		v1 := vals[1]
+		minV, maxV = v0, v0
+		if v1 < minV {
+			minV = v1
+		} else if v1 > maxV {
+			maxV = v1
+		}
 		d0 := int64(uint64(v1) - uint64(v0))
 		deltaMin, deltaMax = d0, d0
-		prev = v1
-		for i := 2; i < rows; i++ {
-			v := effectiveAt(i, prev)
+		if v1 != v0 {
+			runs = 2
+		}
+		prev := v1
+		for _, v := range vals[2:] {
+			if v < minV {
+				minV = v
+			} else if v > maxV {
+				maxV = v
+			}
 			d := int64(uint64(v) - uint64(prev))
-			prev = v
 			if d < deltaMin {
 				deltaMin = d
-			}
-			if d > deltaMax {
+			} else if d > deltaMax {
 				deltaMax = d
 			}
+			if v != prev {
+				runs++
+				prev = v
+			}
+		}
+		if minV == maxV {
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(v0))
+			return dst, EncConst, nil
+		}
+		deltaSpan := uint64(deltaMax) - uint64(deltaMin)
+		deltaBW = bits.Len64(deltaSpan)
+		deltaBytes = 2 + 8 + 8 + packedByteLen(rows-1, deltaBW)
+	} else {
+		nulls := col.Nulls
+		// Find first non-null value so leading NULLs carry it forward instead of dummy 0s.
+		firstSet := false
+		for i := 0; i < rows; i++ {
+			if (nulls[i>>6]>>(uint(i)&63))&1 == 0 {
+				firstVal = vals[i]
+				firstSet = true
+				break
+			}
+		}
+		if !firstSet {
+			dst = binary.LittleEndian.AppendUint64(dst, 0)
+			return dst, EncConst, nil
+		}
+		v0 = vals[0]
+		if (nulls[0] & 1) != 0 {
+			v0 = firstVal
+		}
+		if rows == 1 {
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(v0))
+			return dst, EncConst, nil
+		}
+		v1 := vals[1]
+		if (nulls[0]>>1)&1 != 0 {
+			v1 = v0
+		}
+		minV, maxV = v0, v0
+		if v1 < minV {
+			minV = v1
+		} else if v1 > maxV {
+			maxV = v1
+		}
+		d0 := int64(uint64(v1) - uint64(v0))
+		deltaMin, deltaMax = d0, d0
+		if v1 != v0 {
+			runs = 2
+		}
+		prev := v1
+		for i := 2; i < rows; i++ {
+			v := vals[i]
+			if (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+				v = prev
+			}
+			if v < minV {
+				minV = v
+			} else if v > maxV {
+				maxV = v
+			}
+			d := int64(uint64(v) - uint64(prev))
+			if d < deltaMin {
+				deltaMin = d
+			} else if d > deltaMax {
+				deltaMax = d
+			}
+			if v != prev {
+				runs++
+				prev = v
+			}
+		}
+		if minV == maxV {
+			dst = binary.LittleEndian.AppendUint64(dst, uint64(firstVal))
+			return dst, EncConst, nil
 		}
 		deltaSpan := uint64(deltaMax) - uint64(deltaMin)
 		deltaBW = bits.Len64(deltaSpan)
 		deltaBytes = 2 + 8 + 8 + packedByteLen(rows-1, deltaBW)
 	}
 
-	// Compute RLE size.
-	runs := 1
-	prev = v0
-	for i := 1; i < rows; i++ {
-		v := effectiveAt(i, prev)
-		if v != prev {
-			runs++
-			prev = v
-		}
-	}
+	forSpan := uint64(maxV) - uint64(minV)
+	forBW := bits.Len64(forSpan)
+	forBytes := 2 + 8 + packedByteLen(rows, forBW)
 	rleBytes := 4 + runs*10
 	rawBytes := rows * 8
 
@@ -321,14 +459,18 @@ func encodeInt64Column(dst []byte, col *Column, rows int, rawScratch, lz4Scratch
 			dst = binary.LittleEndian.AppendUint64(dst, uint64(minV))
 			dst = packFORInt64(dst, col, vals, firstVal, minV, forBW)
 		}
-		return dst, EncDeltaFOR, rawScratch, lz4Scratch, nil
+		return dst, EncDeltaFOR, nil
 
 	case EncRLE:
+		nulls := col.Nulls
 		dst = binary.LittleEndian.AppendUint32(dst, uint32(runs))
 		runVal := v0
 		runLen := uint16(1)
 		for i := 1; i < rows; i++ {
-			v := effectiveAt(i, runVal)
+			v := vals[i]
+			if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+				v = runVal
+			}
 			if v == runVal {
 				runLen++
 			} else {
@@ -340,20 +482,26 @@ func encodeInt64Column(dst []byte, col *Column, rows int, rawScratch, lz4Scratch
 		}
 		dst = binary.LittleEndian.AppendUint16(dst, runLen)
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(runVal))
-		return dst, EncRLE, rawScratch, lz4Scratch, nil
+		return dst, EncRLE, nil
 
 	default:
 		// Try LZ4 over raw if raw is selected.
-		rawScratch = encodeRawInt64(rawScratch[:0], vals)
-		if out, lz4Out, ok := tryLZ4(dst, rawScratch, lz4Scratch); ok {
-			return out, EncLZ4, rawScratch, lz4Out, nil
+		rawScratch := e.resizeRawScratch(rows * 8)
+		for i, v := range vals {
+			binary.LittleEndian.PutUint64(rawScratch[i*8:i*8+8], uint64(v))
+		}
+		if out, ok := e.tryLZ4(dst, rawScratch); ok {
+			return out, EncLZ4, nil
 		}
 		dst = append(dst, rawScratch...)
-		return dst, EncRaw, rawScratch, lz4Scratch, nil
+		return dst, EncRaw, nil
 	}
 }
 
-func encodeFloat64Column(dst []byte, col *Column, rows int, rawScratch, lz4Scratch []byte) ([]byte, Encoding, []byte, []byte, error) {
+func (e *StripeEncoder) encodeFloat64Column(dst []byte, col *Column, rows int) ([]byte, Encoding, error) {
+	if len(col.F64) < rows {
+		return nil, 0, ErrInvalidColumn
+	}
 	vals := col.F64[:rows]
 
 	// 1. Check EncConst (bitwise equal so NaN/-0.0 preserve exact bits).
@@ -375,7 +523,7 @@ func encodeFloat64Column(dst []byte, col *Column, rows int, rawScratch, lz4Scrat
 	}
 	if allSame && firstSet {
 		dst = binary.LittleEndian.AppendUint64(dst, firstBits)
-		return dst, EncConst, rawScratch, lz4Scratch, nil
+		return dst, EncConst, nil
 	}
 
 	// 2. Check RLE.
@@ -405,21 +553,25 @@ func encodeFloat64Column(dst []byte, col *Column, rows int, rawScratch, lz4Scrat
 		}
 		dst = binary.LittleEndian.AppendUint16(dst, runLen)
 		dst = binary.LittleEndian.AppendUint64(dst, runBits)
-		return dst, EncRLE, rawScratch, lz4Scratch, nil
+		return dst, EncRLE, nil
 	}
 
-	rawScratch = rawScratch[:0]
-	for _, v := range vals {
-		rawScratch = binary.LittleEndian.AppendUint64(rawScratch, math.Float64bits(v))
+	rawScratch := e.resizeRawScratch(rows * 8)
+	for i, v := range vals {
+		binary.LittleEndian.PutUint64(rawScratch[i*8:i*8+8], math.Float64bits(v))
 	}
-	if out, lz4Out, ok := tryLZ4(dst, rawScratch, lz4Scratch); ok {
-		return out, EncLZ4, rawScratch, lz4Out, nil
+	if out, ok := e.tryLZ4(dst, rawScratch); ok {
+		return out, EncLZ4, nil
 	}
 	dst = append(dst, rawScratch...)
-	return dst, EncRaw, rawScratch, lz4Scratch, nil
+	return dst, EncRaw, nil
 }
 
-func encodeBoolColumn(dst []byte, col *Column, rows int) ([]byte, Encoding, []byte, []byte, error) {
+func encodeBoolColumn(dst []byte, col *Column, rows int) ([]byte, Encoding, error) {
+	nw := NullWords(rows)
+	if len(col.Bools) < nw {
+		return nil, 0, ErrInvalidColumn
+	}
 	// Check EncConst.
 	firstSet := false
 	var firstVal bool
@@ -443,10 +595,9 @@ func encodeBoolColumn(dst []byte, col *Column, rows int) ([]byte, Encoding, []by
 			b = 1
 		}
 		dst = append(dst, b)
-		return dst, EncConst, nil, nil, nil
+		return dst, EncConst, nil
 	}
 
-	nw := NullWords(rows)
 	for w := 0; w < nw; w++ {
 		word := col.Bools[w]
 		if w == nw-1 && (rows&63) != 0 {
@@ -454,23 +605,160 @@ func encodeBoolColumn(dst []byte, col *Column, rows int) ([]byte, Encoding, []by
 		}
 		dst = binary.LittleEndian.AppendUint64(dst, word)
 	}
-	return dst, EncRaw, nil, nil, nil
+	return dst, EncRaw, nil
 }
 
-func encodeBytesColumn(dst []byte, col *Column, rows int, rawScratch, lz4Scratch []byte) ([]byte, Encoding, []byte, []byte, error) {
+// dictKeyShort extracts inline head/tail words covering every byte for len <= 16
+// and computes a fast ephemeral 64-bit hash for dictionary encoding.
+// Kept compact so the >=8B fast path inlines directly into encodeBytesColumn.
+func dictKeyShort(s []byte) (head, tail, h uint64) {
+	const (
+		p1 uint64 = 0x9e3779b185ebca87
+		p3 uint64 = 0x165667b19e3779f9
+	)
+	n := len(s)
+	if n >= 8 {
+		head = binary.LittleEndian.Uint64(s[0:8])
+		tail = binary.LittleEndian.Uint64(s[n-8 : n])
+		h = (head ^ bits.RotateLeft64(tail, 31) ^ uint64(n)*p3) * p1
+		return head, tail, h ^ (h >> 33)
+	}
+	return dictKeyTiny(s)
+}
+
+func dictKeyTiny(s []byte) (head, tail, h uint64) {
+	const (
+		p1 uint64 = 0x9e3779b185ebca87
+		p2 uint64 = 0xc2b2ae3d27d4eb4f
+		p3 uint64 = 0x165667b19e3779f9
+	)
+	n := len(s)
+	if n == 0 {
+		return 0, 0, p3
+	}
+	if n >= 4 {
+		head = uint64(binary.LittleEndian.Uint32(s[0:4])) | (uint64(binary.LittleEndian.Uint32(s[n-4:n])) << 32)
+	} else {
+		head = uint64(s[0]) | (uint64(s[n>>1]) << 8) | (uint64(s[n-1]) << 16)
+	}
+	h = (head ^ uint64(n)*p2) * p1
+	return head, 0, h ^ (h >> 33)
+}
+
+func dictHashBytesTail(s []byte, h uint64) uint64 {
+	const (
+		p1 uint64 = 0x9e3779b185ebca87
+		p2 uint64 = 0xc2b2ae3d27d4eb4f
+	)
+	n := len(s)
+	step := 8
+	if n > 128 {
+		step = n >> 3
+	}
+	for i := 8; i+8 <= n-8; i += step {
+		h = bits.RotateLeft64(h^binary.LittleEndian.Uint64(s[i:i+8])*p2, 31) * p1
+	}
+	return h ^ (h >> 33)
+}
+
+func (e *StripeEncoder) dictProbeHasRepeat(
+	col *Column,
+	refs []uint64,
+	arena []byte,
+	arenaLenU64 uint64,
+	entries []dictEntry,
+	rows, start int,
+) bool {
+	const maxProbes = 32
+	rem := rows - start
+	step := rem / maxProbes
+	if step < 1 {
+		step = 1
+	} else if step > 1 {
+		step |= 1 // keep odd to avoid lockstep with power-of-two periods
+	}
+	table := (*[dictHashTableSize]uint64)(e.dictTable)
+	gen := uint64(e.dictGen)
+	genPrefix := gen << 48
+	hasNulls := col.hasNulls
+	nulls := col.Nulls
+	var prevSlice []byte
+	hasPrev := false
+
+	for p := start; p < rows; p += step {
+		var s []byte
+		if !hasNulls || (nulls[p>>6]>>(uint(p)&63))&1 == 0 {
+			rawRef := refs[p]
+			uOff := rawRef >> refOffBits
+			uLen := rawRef & refLenMask
+			if uOff > arenaLenU64 || uLen > arenaLenU64-uOff {
+				return false
+			}
+			if uLen > 0 {
+				s = arena[int(uOff) : int(uOff+uLen)]
+			}
+		}
+		if hasPrev && bytes.Equal(s, prevSlice) {
+			return true
+		}
+		prevSlice = s
+		hasPrev = true
+
+		head, tail, h := dictKeyShort(s)
+		if len(s) > 16 {
+			h = dictHashBytesTail(s, h)
+		}
+		genTag := genPrefix | (uint64(uint32(h>>32)) << 16)
+		pos := int(h) & dictHashTableMask
+		for {
+			slot := table[pos]
+			if slot>>48 != gen {
+				break
+			}
+			if slot&^uint64(0xffff) == genTag {
+				cand := entries[slot&0xffff]
+				candLen := int(cand.ref & refLenMask)
+				if candLen == len(s) && cand.head == head && cand.tail == tail {
+					if candLen <= 16 {
+						return true
+					}
+					candOff := int(cand.ref >> refOffBits)
+					if bytes.Equal(arena[candOff+8:candOff+candLen-8], s[8:candLen-8]) {
+						return true
+					}
+				}
+			}
+			pos = (pos + 1) & dictHashTableMask
+		}
+	}
+	return false
+}
+
+func (e *StripeEncoder) encodeBytesColumn(dst []byte, col *Column, rows int) ([]byte, Encoding, error) {
+	if len(col.Refs) < rows {
+		return nil, 0, ErrInvalidColumn
+	}
 	refs := col.Refs[:rows]
 	arena := col.Arena
+	arenaLenU64 := uint64(len(arena))
+	hasNulls := col.hasNulls
+	nulls := col.Nulls
 
 	// 1. Check EncConst.
 	firstSet := false
 	var firstSlice []byte
 	allSame := true
 	for i := 0; i < rows; i++ {
-		if col.IsNull(i) {
+		if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
 			continue
 		}
-		off, length := UnpackRef(refs[i])
-		s := arena[off : off+length]
+		ref := refs[i]
+		uOff := ref >> refOffBits
+		uLen := ref & refLenMask
+		if uOff > arenaLenU64 || uLen > arenaLenU64-uOff {
+			return nil, 0, ErrBoundsExceeded
+		}
+		s := arena[int(uOff) : int(uOff+uLen)]
 		if !firstSet {
 			firstSlice = s
 			firstSet = true
@@ -480,171 +768,267 @@ func encodeBytesColumn(dst []byte, col *Column, rows int, rawScratch, lz4Scratch
 		}
 	}
 	if allSame && firstSet {
+		if uint64(len(firstSlice)) > MaxCellLen || uint64(len(firstSlice)) > stripeMaxArenaSize {
+			return nil, 0, ErrBoundsExceeded
+		}
 		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(firstSlice)))
 		dst = append(dst, firstSlice...)
-		return dst, EncConst, rawScratch, lz4Scratch, nil
+		return dst, EncConst, nil
 	}
 
-	// 2. Try Dictionary encoding for low-cardinality columns.
-	const maxDictEntries = 2048
+	// 2. Try Dictionary encoding for low-cardinality columns using zero-alloc
+	// open-addressed hash table keyed by Arena refs + inline head/tail words.
 	dictLimit := rows / 2
 	if dictLimit > maxDictEntries {
 		dictLimit = maxDictEntries
 	}
 	if dictLimit >= 1 && rows >= 4 {
-		dictMap := make(map[string]uint32, min(dictLimit, 64))
-		dictEntries := make([][]byte, 0, min(dictLimit, 64))
-		indices := make([]uint32, rows)
-		dictArenaLen := 0
+		e.resetDictTable()
+		table := (*[dictHashTableSize]uint64)(e.dictTable)
+		gen := uint64(e.dictGen)
+		genPrefix := gen << 48
+		entries := e.dictEntries[:0]
+		indices := e.resizeDictIndices(rows)
+		_ = indices[rows-1]
+		var dictArenaLen uint64
 		dictOK := true
 
-		for i := 0; i < rows; i++ {
+		for i, rawRef := range refs {
 			var s []byte
-			if !col.IsNull(i) {
-				off, length := UnpackRef(refs[i])
-				s = arena[off : off+length]
+			var ref uint64
+			if !hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0 {
+				uOff := rawRef >> refOffBits
+				uLen := rawRef & refLenMask
+				if uOff > arenaLenU64 || uLen > arenaLenU64-uOff {
+					e.dictEntries = entries[:0]
+					return nil, 0, ErrBoundsExceeded
+				}
+				if uLen > 0 {
+					s = arena[int(uOff) : int(uOff+uLen)]
+					ref = rawRef
+				}
 			}
-			idx, ok := dictMap[string(s)]
-			if !ok {
-				if len(dictEntries) >= dictLimit {
+
+			var head, tail, h uint64
+			if n := len(s); n >= 8 {
+				head = binary.LittleEndian.Uint64(s[0:8])
+				tail = binary.LittleEndian.Uint64(s[n-8 : n])
+				h = (head ^ bits.RotateLeft64(tail, 31) ^ uint64(n)*0x165667b19e3779f9) * 0x9e3779b185ebca87
+				h ^= h >> 33
+				if n > 16 {
+					h = dictHashBytesTail(s, h)
+				}
+			} else {
+				head, tail, h = dictKeyTiny(s)
+			}
+			genTag := genPrefix | (uint64(uint32(h>>32)) << 16)
+			pos := int(h) & dictHashTableMask
+			var idx uint32
+			for {
+				slot := table[pos]
+				if slot>>48 != gen {
+					if len(entries) >= dictLimit {
+						dictOK = false
+						break
+					}
+					idx = uint32(len(entries))
+					dictArenaLen += uint64(len(s))
+					if dictArenaLen > stripeMaxArenaSize {
+						e.dictEntries = entries[:0]
+						return nil, 0, ErrBoundsExceeded
+					}
+					table[pos] = genTag | uint64(idx)
+					entries = append(entries, dictEntry{ref: ref, head: head, tail: tail})
+					break
+				}
+				if slot&^uint64(0xffff) == genTag {
+					candIdx := uint32(slot & 0xffff)
+					cand := entries[candIdx]
+					candLen := int(cand.ref & refLenMask)
+					if candLen == len(s) && cand.head == head && cand.tail == tail {
+						if candLen <= 16 {
+							idx = candIdx
+							break
+						}
+						candOff := int(cand.ref >> refOffBits)
+						if bytes.Equal(arena[candOff+8:candOff+candLen-8], s[8:candLen-8]) {
+							idx = candIdx
+							break
+						}
+					}
+				}
+				pos = (pos + 1) & dictHashTableMask
+			}
+			if !dictOK {
+				break
+			}
+			indices[i] = idx
+
+			if i == 127 && rows >= 256 && len(entries) >= 120 {
+				if !e.dictProbeHasRepeat(col, refs, arena, arenaLenU64, entries, rows, 128) {
 					dictOK = false
 					break
 				}
-				idx = uint32(len(dictEntries))
-				dictMap[string(s)] = idx
-				dictEntries = append(dictEntries, s)
-				dictArenaLen += len(s)
 			}
-			indices[i] = idx
 		}
+		e.dictEntries = entries
 
-		if dictOK && len(dictEntries) > 0 {
-			bw := bits.Len32(uint32(len(dictEntries) - 1))
-			dictEst := 8 + len(dictEntries)*4 + dictArenaLen + 1 + packedByteLen(rows, bw)
-			rawEst := 4 + rows*4 + len(arena)
+		if dictOK && len(entries) > 0 {
+			bw := bits.Len32(uint32(len(entries) - 1))
+			dictEst := uint64(8) + uint64(len(entries))*4 + dictArenaLen + 1 + uint64(packedByteLen(rows, bw))
+			rawEst := uint64(4) + uint64(rows)*4 + arenaLenU64
 			if dictEst < rawEst {
-				dst = binary.LittleEndian.AppendUint32(dst, uint32(len(dictEntries)))
+				dst = binary.LittleEndian.AppendUint32(dst, uint32(len(entries)))
 				dst = binary.LittleEndian.AppendUint32(dst, uint32(dictArenaLen))
-				for _, e := range dictEntries {
-					dst = binary.LittleEndian.AppendUint32(dst, uint32(len(e)))
+				for _, entry := range entries {
+					dst = binary.LittleEndian.AppendUint32(dst, uint32(entry.ref&refLenMask))
 				}
-				for _, e := range dictEntries {
-					dst = append(dst, e...)
+				for _, entry := range entries {
+					uLen := entry.ref & refLenMask
+					if uLen > 0 {
+						off := int(entry.ref >> refOffBits)
+						dst = append(dst, arena[off:off+int(uLen)]...)
+					}
 				}
 				dst = append(dst, uint8(bw))
 				dst = packUint32(dst, indices, bw)
-				return dst, EncDict, rawScratch, lz4Scratch, nil
+				return dst, EncDict, nil
 			}
 		}
 	}
 
-	// 3. Build Raw payload and try LZ4.
-	rawScratch = rawScratch[:0]
-	totalBytes := 0
+	// 3. Build Raw payload (enforcing stripeMaxArenaSize and arena ref bounds) and try LZ4.
+	var totalBytes uint64
 	for i := 0; i < rows; i++ {
-		if !col.IsNull(i) {
-			_, length := UnpackRef(refs[i])
-			totalBytes += length
+		if !hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0 {
+			ref := refs[i]
+			uOff := ref >> refOffBits
+			uLen := ref & refLenMask
+			if uOff > arenaLenU64 || uLen > arenaLenU64-uOff {
+				return nil, 0, ErrBoundsExceeded
+			}
+			totalBytes += uLen
+			if totalBytes > stripeMaxArenaSize {
+				return nil, 0, ErrBoundsExceeded
+			}
 		}
 	}
-	rawScratch = binary.LittleEndian.AppendUint32(rawScratch, uint32(totalBytes))
+	rawNeed := 4 + rows*4 + int(totalBytes)
+	rawScratch := e.resizeRawScratch(rawNeed)
+	binary.LittleEndian.PutUint32(rawScratch[0:4], uint32(totalBytes))
+	lenOff := 4
+	dataOff := 4 + rows*4
 	for i := 0; i < rows; i++ {
-		if col.IsNull(i) {
-			rawScratch = binary.LittleEndian.AppendUint32(rawScratch, 0)
+		if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+			binary.LittleEndian.PutUint32(rawScratch[lenOff:lenOff+4], 0)
+			lenOff += 4
 		} else {
-			_, length := UnpackRef(refs[i])
-			rawScratch = binary.LittleEndian.AppendUint32(rawScratch, uint32(length))
-		}
-	}
-	for i := 0; i < rows; i++ {
-		if !col.IsNull(i) {
-			off, length := UnpackRef(refs[i])
-			rawScratch = append(rawScratch, arena[off:off+length]...)
+			ref := refs[i]
+			off := int(ref >> refOffBits)
+			length := int(ref & refLenMask)
+			binary.LittleEndian.PutUint32(rawScratch[lenOff:lenOff+4], uint32(length))
+			lenOff += 4
+			copy(rawScratch[dataOff:dataOff+length], arena[off:off+length])
+			dataOff += length
 		}
 	}
 
-	if out, lz4Out, ok := tryLZ4(dst, rawScratch, lz4Scratch); ok {
-		return out, EncLZ4, rawScratch, lz4Out, nil
+	if out, ok := e.tryLZ4(dst, rawScratch); ok {
+		return out, EncLZ4, nil
 	}
 	dst = append(dst, rawScratch...)
-	return dst, EncRaw, rawScratch, lz4Scratch, nil
+	return dst, EncRaw, nil
 }
 
-func encodeDynamicColumn(dst []byte, col *Column, rows int, rawScratch, lz4Scratch []byte) ([]byte, Encoding, []byte, []byte, error) {
+func (e *StripeEncoder) encodeDynamicColumn(dst []byte, col *Column, rows int) ([]byte, Encoding, error) {
+	if len(col.Kinds) < rows || len(col.Words) < rows {
+		return nil, 0, ErrInvalidColumn
+	}
 	kinds := col.Kinds[:rows]
 	words := col.Words[:rows]
 	arena := col.Arena
+	arenaLenU64 := uint64(len(arena))
+	hasNulls := col.hasNulls
+	nulls := col.Nulls
 
-	// Compact arena bytes so only live rows' bytes are written.
-	rawScratch = rawScratch[:0]
-	totalArena := 0
+	// Compact arena bytes so only live rows' bytes are written, enforcing bounds.
+	var totalArena uint64
 	for i := 0; i < rows; i++ {
+		if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+			continue
+		}
 		k := DynamicKind(kinds[i])
-		if !col.IsNull(i) && (k == DynBytes || k == DynJSON) {
-			_, length := UnpackRef(words[i])
-			totalArena += length
+		if !k.Valid() || k == DynNull {
+			return nil, 0, ErrInvalidColumn
+		}
+		if k == DynBytes || k == DynJSON {
+			w := words[i]
+			uOff := w >> refOffBits
+			uLen := w & refLenMask
+			if uOff > arenaLenU64 || uLen > arenaLenU64-uOff {
+				return nil, 0, ErrBoundsExceeded
+			}
+			totalArena += uLen
+			if totalArena > stripeMaxArenaSize {
+				return nil, 0, ErrBoundsExceeded
+			}
 		}
 	}
-	rawScratch = binary.LittleEndian.AppendUint32(rawScratch, uint32(totalArena))
-	for i := 0; i < rows; i++ {
-		if col.IsNull(i) {
-			rawScratch = append(rawScratch, uint8(DynNull))
-		} else {
-			rawScratch = append(rawScratch, kinds[i])
-		}
-	}
+	rawNeed := 4 + rows + rows*8 + int(totalArena)
+	rawScratch := e.resizeRawScratch(rawNeed)
+	binary.LittleEndian.PutUint32(rawScratch[0:4], uint32(totalArena))
+	kindBase := 4
+	wordBase := 4 + rows
+	dataOff := 4 + rows + rows*8
 	curOff := 0
 	for i := 0; i < rows; i++ {
-		k := DynamicKind(kinds[i])
-		if col.IsNull(i) || k == DynNull {
-			rawScratch = binary.LittleEndian.AppendUint64(rawScratch, 0)
-		} else if k == DynBytes || k == DynJSON {
-			_, length := UnpackRef(words[i])
-			rawScratch = binary.LittleEndian.AppendUint64(rawScratch, PackRef(curOff, length))
-			curOff += length
-		} else {
-			rawScratch = binary.LittleEndian.AppendUint64(rawScratch, words[i])
+		if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+			rawScratch[kindBase+i] = uint8(DynNull)
+			binary.LittleEndian.PutUint64(rawScratch[wordBase+i*8:wordBase+i*8+8], 0)
+			continue
 		}
-	}
-	for i := 0; i < rows; i++ {
 		k := DynamicKind(kinds[i])
-		if !col.IsNull(i) && (k == DynBytes || k == DynJSON) {
-			off, length := UnpackRef(words[i])
-			rawScratch = append(rawScratch, arena[off:off+length]...)
+		rawScratch[kindBase+i] = uint8(k)
+		if k == DynBytes || k == DynJSON {
+			w := words[i]
+			off := int(w >> refOffBits)
+			length := int(w & refLenMask)
+			binary.LittleEndian.PutUint64(rawScratch[wordBase+i*8:wordBase+i*8+8], PackRef(curOff, length))
+			copy(rawScratch[dataOff:dataOff+length], arena[off:off+length])
+			curOff += length
+			dataOff += length
+		} else {
+			binary.LittleEndian.PutUint64(rawScratch[wordBase+i*8:wordBase+i*8+8], words[i])
 		}
 	}
 
-	if out, lz4Out, ok := tryLZ4(dst, rawScratch, lz4Scratch); ok {
-		return out, EncLZ4, rawScratch, lz4Out, nil
+	if out, ok := e.tryLZ4(dst, rawScratch); ok {
+		return out, EncLZ4, nil
 	}
 	dst = append(dst, rawScratch...)
-	return dst, EncRaw, rawScratch, lz4Scratch, nil
+	return dst, EncRaw, nil
 }
 
-func encodeRawInt64(dst []byte, vals []int64) []byte {
-	for _, v := range vals {
-		dst = binary.LittleEndian.AppendUint64(dst, uint64(v))
-	}
-	return dst
-}
-
-func tryLZ4(dst, raw, lz4Scratch []byte) ([]byte, []byte, bool) {
-	if len(raw) < 32 {
-		return dst, lz4Scratch, false
+func (e *StripeEncoder) tryLZ4(dst, raw []byte) ([]byte, bool) {
+	if len(raw) < 32 || len(raw) > stripeMaxArenaSize {
+		return dst, false
 	}
 	bound := lz4.CompressBlockBound(len(raw))
-	if cap(lz4Scratch) < bound {
-		lz4Scratch = make([]byte, bound)
+	if cap(e.lz4Scratch) < bound {
+		e.lz4Scratch = make([]byte, bound)
 	} else {
-		lz4Scratch = lz4Scratch[:bound]
+		e.lz4Scratch = e.lz4Scratch[:bound]
 	}
-	n, err := lz4.CompressBlock(raw, lz4Scratch, nil)
+	if e.lz4Comp == nil {
+		e.lz4Comp = &lz4.Compressor{}
+	}
+	n, err := e.lz4Comp.CompressBlock(raw, e.lz4Scratch)
 	if err != nil || n == 0 || n+4 >= len(raw) {
-		return dst, lz4Scratch, false
+		return dst, false
 	}
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(raw)))
-	dst = append(dst, lz4Scratch[:n]...)
-	return dst, lz4Scratch, true
+	dst = append(dst, e.lz4Scratch[:n]...)
+	return dst, true
 }
 
 // packedByteLen returns the exact byte length to pack count values of bitWidth bits.
@@ -687,6 +1071,29 @@ func packFORInt64(dst []byte, col *Column, vals []int64, firstVal, base int64, b
 	need := packedByteLen(len(vals), bw)
 	var out []byte
 	dst, out = extendZero(dst, need)
+	if !hasNulls {
+		baseU := uint64(base)
+		switch bw {
+		case 8:
+			_ = out[len(vals)-1]
+			for i, v := range vals {
+				out[i] = byte(uint64(v) - baseU)
+			}
+			return dst
+		case 16:
+			_ = out[len(vals)*2-1]
+			for i, v := range vals {
+				binary.LittleEndian.PutUint16(out[i*2:i*2+2], uint16(uint64(v)-baseU))
+			}
+			return dst
+		case 32:
+			_ = out[len(vals)*4-1]
+			for i, v := range vals {
+				binary.LittleEndian.PutUint32(out[i*4:i*4+4], uint32(uint64(v)-baseU))
+			}
+			return dst
+		}
+	}
 	var acc uint64
 	var accBits uint
 	pos := 0
@@ -749,6 +1156,37 @@ func packDeltaInt64(dst []byte, col *Column, vals []int64, firstVal, minDelta in
 	need := packedByteLen(len(vals)-1, bw)
 	var out []byte
 	dst, out = extendZero(dst, need)
+	if !hasNulls {
+		minU := uint64(minDelta)
+		prevU := uint64(vals[0])
+		tail := vals[1:]
+		switch bw {
+		case 8:
+			_ = out[len(tail)-1]
+			for i, v := range tail {
+				cur := uint64(v)
+				out[i] = byte(cur - prevU - minU)
+				prevU = cur
+			}
+			return dst
+		case 16:
+			_ = out[len(tail)*2-1]
+			for i, v := range tail {
+				cur := uint64(v)
+				binary.LittleEndian.PutUint16(out[i*2:i*2+2], uint16(cur-prevU-minU))
+				prevU = cur
+			}
+			return dst
+		case 32:
+			_ = out[len(tail)*4-1]
+			for i, v := range tail {
+				cur := uint64(v)
+				binary.LittleEndian.PutUint32(out[i*4:i*4+4], uint32(cur-prevU-minU))
+				prevU = cur
+			}
+			return dst
+		}
+	}
 	var acc uint64
 	var accBits uint
 	pos := 0
@@ -789,12 +1227,68 @@ func packDeltaInt64(dst []byte, col *Column, vals []int64, firstVal, minDelta in
 }
 
 func packUint32(dst []byte, vals []uint32, bw int) []byte {
-	if bw == 0 || len(vals) == 0 {
+	n := len(vals)
+	if bw == 0 || n == 0 {
 		return dst
 	}
-	need := packedByteLen(len(vals), bw)
+	need := packedByteLen(n, bw)
 	var out []byte
 	dst, out = extendZero(dst, need)
+	switch bw {
+	case 1:
+		fullBytes := n >> 3
+		for bi := 0; bi < fullBytes; bi++ {
+			v := vals[bi<<3 : (bi<<3)+8]
+			out[bi] = byte((v[0] & 1) | ((v[1] & 1) << 1) | ((v[2] & 1) << 2) | ((v[3] & 1) << 3) |
+				((v[4] & 1) << 4) | ((v[5] & 1) << 5) | ((v[6] & 1) << 6) | ((v[7] & 1) << 7))
+		}
+		if rem := n & 7; rem != 0 {
+			var b byte
+			base := fullBytes << 3
+			for k := 0; k < rem; k++ {
+				b |= byte((vals[base+k] & 1) << uint(k))
+			}
+			out[fullBytes] = b
+		}
+		return dst
+	case 2:
+		fullBytes := n >> 2
+		for bi := 0; bi < fullBytes; bi++ {
+			v := vals[bi<<2 : (bi<<2)+4]
+			out[bi] = byte((v[0] & 3) | ((v[1] & 3) << 2) | ((v[2] & 3) << 4) | ((v[3] & 3) << 6))
+		}
+		if rem := n & 3; rem != 0 {
+			var b byte
+			base := fullBytes << 2
+			for k := 0; k < rem; k++ {
+				b |= byte((vals[base+k] & 3) << uint(k*2))
+			}
+			out[fullBytes] = b
+		}
+		return dst
+	case 4:
+		fullBytes := n >> 1
+		for bi := 0; bi < fullBytes; bi++ {
+			j := bi << 1
+			out[bi] = byte((vals[j] & 0x0f) | ((vals[j+1] & 0x0f) << 4))
+		}
+		if n&1 != 0 {
+			out[fullBytes] = byte(vals[n-1] & 0x0f)
+		}
+		return dst
+	case 8:
+		_ = out[n-1]
+		for i, v := range vals {
+			out[i] = byte(v)
+		}
+		return dst
+	case 16:
+		_ = out[n*2-1]
+		for i, v := range vals {
+			binary.LittleEndian.PutUint16(out[i*2:i*2+2], uint16(v))
+		}
+		return dst
+	}
 	var acc uint64
 	var accBits uint
 	pos := 0
@@ -1496,6 +1990,111 @@ func decodeInt64Column(col *Column, enc Encoding, rows int, data []byte) error {
 }
 
 func unpackFORInt64(dst []int64, packed []byte, base int64, bw int) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	baseU := uint64(base)
+	switch bw {
+	case 0:
+		for i := range dst {
+			dst[i] = base
+		}
+		return
+	case 1:
+		fullBytes := n >> 3
+		if fullBytes > 0 {
+			_ = packed[fullBytes-1]
+			for bi := 0; bi < fullBytes; bi++ {
+				b := uint64(packed[bi])
+				j := bi << 3
+				d := dst[j : j+8 : j+8]
+				d[0] = int64(baseU + (b & 1))
+				d[1] = int64(baseU + ((b >> 1) & 1))
+				d[2] = int64(baseU + ((b >> 2) & 1))
+				d[3] = int64(baseU + ((b >> 3) & 1))
+				d[4] = int64(baseU + ((b >> 4) & 1))
+				d[5] = int64(baseU + ((b >> 5) & 1))
+				d[6] = int64(baseU + ((b >> 6) & 1))
+				d[7] = int64(baseU + ((b >> 7) & 1))
+			}
+		}
+		if rem := n & 7; rem != 0 {
+			b := uint64(packed[fullBytes])
+			j := fullBytes << 3
+			for k := 0; k < rem; k++ {
+				dst[j+k] = int64(baseU + ((b >> uint(k)) & 1))
+			}
+		}
+		return
+	case 2:
+		fullBytes := n >> 2
+		if fullBytes > 0 {
+			_ = packed[fullBytes-1]
+			for bi := 0; bi < fullBytes; bi++ {
+				b := uint64(packed[bi])
+				j := bi << 2
+				d := dst[j : j+4 : j+4]
+				d[0] = int64(baseU + (b & 3))
+				d[1] = int64(baseU + ((b >> 2) & 3))
+				d[2] = int64(baseU + ((b >> 4) & 3))
+				d[3] = int64(baseU + ((b >> 6) & 3))
+			}
+		}
+		if rem := n & 3; rem != 0 {
+			b := uint64(packed[fullBytes])
+			j := fullBytes << 2
+			for k := 0; k < rem; k++ {
+				dst[j+k] = int64(baseU + ((b >> uint(k*2)) & 3))
+			}
+		}
+		return
+	case 4:
+		fullBytes := n >> 1
+		if fullBytes > 0 {
+			_ = packed[fullBytes-1]
+			for bi := 0; bi < fullBytes; bi++ {
+				b := uint64(packed[bi])
+				j := bi << 1
+				d := dst[j : j+2 : j+2]
+				d[0] = int64(baseU + (b & 0x0f))
+				d[1] = int64(baseU + (b >> 4))
+			}
+		}
+		if n&1 != 0 {
+			dst[n-1] = int64(baseU + uint64(packed[fullBytes]&0x0f))
+		}
+		return
+	case 8:
+		_ = dst[n-1]
+		for i, b := range packed[:n] {
+			dst[i] = int64(baseU + uint64(b))
+		}
+		return
+	case 16:
+		_ = packed[n*2-1]
+		for i := range dst {
+			dst[i] = int64(baseU + uint64(binary.LittleEndian.Uint16(packed[i*2:i*2+2])))
+		}
+		return
+	case 32:
+		_ = packed[n*4-1]
+		for i := range dst {
+			dst[i] = int64(baseU + uint64(binary.LittleEndian.Uint32(packed[i*4:i*4+4])))
+		}
+		return
+	case 64:
+		_ = packed[n*8-1]
+		for i := range dst {
+			u := binary.LittleEndian.Uint64(packed[i*8 : i*8+8])
+			dst[i] = int64(baseU + u)
+		}
+		return
+	}
+	unpackFORInt64General(dst, packed, base, bw)
+}
+
+func unpackFORInt64General(dst []int64, packed []byte, base int64, bw int) {
 	if bw == 0 {
 		for i := range dst {
 			dst[i] = base
@@ -1538,6 +2137,141 @@ func unpackFORInt64(dst []int64, packed []byte, base int64, bw int) {
 }
 
 func unpackDeltaInt64(dst []int64, packed []byte, first, minDelta int64, bw int) {
+	if len(dst) == 0 {
+		return
+	}
+	dst[0] = first
+	if len(dst) <= 1 {
+		return
+	}
+	out := dst[1:]
+	m := len(out)
+	prev := uint64(first)
+	step := uint64(minDelta)
+	switch bw {
+	case 0:
+		for i := range out {
+			prev += step
+			out[i] = int64(prev)
+		}
+		return
+	case 1:
+		fullBytes := m >> 3
+		if fullBytes > 0 {
+			_ = packed[fullBytes-1]
+			for bi := 0; bi < fullBytes; bi++ {
+				b := uint64(packed[bi])
+				j := bi << 3
+				d := out[j : j+8 : j+8]
+				prev += step + (b & 1)
+				d[0] = int64(prev)
+				prev += step + ((b >> 1) & 1)
+				d[1] = int64(prev)
+				prev += step + ((b >> 2) & 1)
+				d[2] = int64(prev)
+				prev += step + ((b >> 3) & 1)
+				d[3] = int64(prev)
+				prev += step + ((b >> 4) & 1)
+				d[4] = int64(prev)
+				prev += step + ((b >> 5) & 1)
+				d[5] = int64(prev)
+				prev += step + ((b >> 6) & 1)
+				d[6] = int64(prev)
+				prev += step + ((b >> 7) & 1)
+				d[7] = int64(prev)
+			}
+		}
+		if rem := m & 7; rem != 0 {
+			b := uint64(packed[fullBytes])
+			j := fullBytes << 3
+			for k := 0; k < rem; k++ {
+				prev += step + ((b >> uint(k)) & 1)
+				out[j+k] = int64(prev)
+			}
+		}
+		return
+	case 2:
+		fullBytes := m >> 2
+		if fullBytes > 0 {
+			_ = packed[fullBytes-1]
+			for bi := 0; bi < fullBytes; bi++ {
+				b := uint64(packed[bi])
+				j := bi << 2
+				d := out[j : j+4 : j+4]
+				prev += step + (b & 3)
+				d[0] = int64(prev)
+				prev += step + ((b >> 2) & 3)
+				d[1] = int64(prev)
+				prev += step + ((b >> 4) & 3)
+				d[2] = int64(prev)
+				prev += step + ((b >> 6) & 3)
+				d[3] = int64(prev)
+			}
+		}
+		if rem := m & 3; rem != 0 {
+			b := uint64(packed[fullBytes])
+			j := fullBytes << 2
+			for k := 0; k < rem; k++ {
+				prev += step + ((b >> uint(k*2)) & 3)
+				out[j+k] = int64(prev)
+			}
+		}
+		return
+	case 4:
+		fullBytes := m >> 1
+		if fullBytes > 0 {
+			_ = packed[fullBytes-1]
+			for bi := 0; bi < fullBytes; bi++ {
+				b := uint64(packed[bi])
+				j := bi << 1
+				d := out[j : j+2 : j+2]
+				prev += step + (b & 0x0f)
+				d[0] = int64(prev)
+				prev += step + (b >> 4)
+				d[1] = int64(prev)
+			}
+		}
+		if m&1 != 0 {
+			prev += step + uint64(packed[fullBytes]&0x0f)
+			out[m-1] = int64(prev)
+		}
+		return
+	case 8:
+		_ = out[m-1]
+		for i, b := range packed[:m] {
+			prev += step + uint64(b)
+			out[i] = int64(prev)
+		}
+		return
+	case 16:
+		_ = packed[m*2-1]
+		for i := range out {
+			prev += step + uint64(binary.LittleEndian.Uint16(packed[i*2:i*2+2]))
+			out[i] = int64(prev)
+		}
+		return
+	case 32:
+		_ = packed[m*4-1]
+		for i := range out {
+			prev += step + uint64(binary.LittleEndian.Uint32(packed[i*4:i*4+4]))
+			out[i] = int64(prev)
+		}
+		return
+	case 64:
+		_ = packed[m*8-1]
+		for i := range out {
+			prev += step + binary.LittleEndian.Uint64(packed[i*8:i*8+8])
+			out[i] = int64(prev)
+		}
+		return
+	}
+	unpackDeltaInt64General(dst, packed, first, minDelta, bw)
+}
+
+func unpackDeltaInt64General(dst []int64, packed []byte, first, minDelta int64, bw int) {
+	if len(dst) == 0 {
+		return
+	}
 	dst[0] = first
 	if len(dst) <= 1 {
 		return
@@ -1589,6 +2323,114 @@ func unpackDeltaInt64(dst []int64, packed []byte, first, minDelta int64, bw int)
 }
 
 func unpackUint32(dst []uint32, packed []byte, bw int) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	switch bw {
+	case 0:
+		clear(dst)
+		return
+	case 1:
+		fullBytes := n >> 3
+		if fullBytes > 0 {
+			_ = packed[fullBytes-1]
+			for bi := 0; bi < fullBytes; bi++ {
+				b := uint32(packed[bi])
+				j := bi << 3
+				d := dst[j : j+8 : j+8]
+				d[0] = b & 1
+				d[1] = (b >> 1) & 1
+				d[2] = (b >> 2) & 1
+				d[3] = (b >> 3) & 1
+				d[4] = (b >> 4) & 1
+				d[5] = (b >> 5) & 1
+				d[6] = (b >> 6) & 1
+				d[7] = (b >> 7) & 1
+			}
+		}
+		if rem := n & 7; rem != 0 {
+			b := uint32(packed[fullBytes])
+			j := fullBytes << 3
+			for k := 0; k < rem; k++ {
+				dst[j+k] = (b >> uint(k)) & 1
+			}
+		}
+		return
+	case 2:
+		fullBytes := n >> 2
+		if fullBytes > 0 {
+			_ = packed[fullBytes-1]
+			for bi := 0; bi < fullBytes; bi++ {
+				b := uint32(packed[bi])
+				j := bi << 2
+				d := dst[j : j+4 : j+4]
+				d[0] = b & 3
+				d[1] = (b >> 2) & 3
+				d[2] = (b >> 4) & 3
+				d[3] = (b >> 6) & 3
+			}
+		}
+		if rem := n & 3; rem != 0 {
+			b := uint32(packed[fullBytes])
+			j := fullBytes << 2
+			for k := 0; k < rem; k++ {
+				dst[j+k] = (b >> uint(k*2)) & 3
+			}
+		}
+		return
+	case 4:
+		fullBytes := n >> 1
+		if fullBytes > 0 {
+			_ = packed[fullBytes-1]
+			for bi := 0; bi < fullBytes; bi++ {
+				b := uint32(packed[bi])
+				j := bi << 1
+				d := dst[j : j+2 : j+2]
+				d[0] = b & 0x0f
+				d[1] = b >> 4
+			}
+		}
+		if n&1 != 0 {
+			dst[n-1] = uint32(packed[fullBytes] & 0x0f)
+		}
+		return
+	case 8:
+		_ = dst[n-1]
+		p := packed[:n]
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			d := dst[i : i+4 : i+4]
+			s := p[i : i+4 : i+4]
+			d[0] = uint32(s[0])
+			d[1] = uint32(s[1])
+			d[2] = uint32(s[2])
+			d[3] = uint32(s[3])
+		}
+		for ; i < n; i++ {
+			dst[i] = uint32(p[i])
+		}
+		return
+	case 16:
+		_ = packed[n*2-1]
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			d := dst[i : i+4 : i+4]
+			s := packed[i*2 : i*2+8 : i*2+8]
+			d[0] = uint32(binary.LittleEndian.Uint16(s[0:2]))
+			d[1] = uint32(binary.LittleEndian.Uint16(s[2:4]))
+			d[2] = uint32(binary.LittleEndian.Uint16(s[4:6]))
+			d[3] = uint32(binary.LittleEndian.Uint16(s[6:8]))
+		}
+		for ; i < n; i++ {
+			dst[i] = uint32(binary.LittleEndian.Uint16(packed[i*2 : i*2+2]))
+		}
+		return
+	}
+	unpackUint32General(dst, packed, bw)
+}
+
+func unpackUint32General(dst []uint32, packed []byte, bw int) {
 	if bw == 0 {
 		clear(dst)
 		return

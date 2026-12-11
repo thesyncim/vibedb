@@ -23,6 +23,7 @@ type ColumnarPrimaryLeafBuilder struct {
 	payload   []byte
 	keyBlock  []byte
 	stripeBuf []byte
+	encoder   columnbatch.StripeEncoder
 }
 
 // ColumnarPrimaryLeafExtentClass returns the 4 KiB-aligned extent class
@@ -62,7 +63,7 @@ func BuildColumnarPrimaryLeafPayload(
 	keyBlock := encodeColumnarKeyBlock(builder.keyBlock[:0], keys)
 	builder.keyBlock = keyBlock
 
-	stripeData, err := columnbatch.EncodeBatch(builder.stripeBuf[:0], batch)
+	stripeData, err := builder.encoder.EncodeBatch(builder.stripeBuf[:0], batch)
 	if err != nil {
 		return nil, fmt.Errorf("%w: columnar stripe encode: %w", ErrInvalidWrite, err)
 	}

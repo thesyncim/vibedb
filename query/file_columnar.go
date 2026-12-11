@@ -6729,23 +6729,81 @@ func allRowsSel(rows int, selIn, dst []uint16) []uint16 {
 
 func filterBoolCol(col *columnbatch.Column, want bool, selIn, selOut []uint16) []uint16 {
 	out := selOut[:0]
+	if col == nil || col.Rows == 0 {
+		return out
+	}
+	bools := col.Bools
+	hasNulls := col.HasNulls()
+	nulls := col.Nulls
+
 	if selIn == nil {
-		for i := 0; i < col.Rows; i++ {
-			if col.IsNull(i) {
+		var invert uint64
+		if !want {
+			invert = ^uint64(0)
+		}
+		fullWords := col.Rows >> 6
+		for w := 0; w < fullWords; w++ {
+			word := bools[w] ^ invert
+			if hasNulls {
+				word &^= nulls[w]
+			}
+			if word == 0 {
 				continue
 			}
-			if col.Bool(i) == want {
-				out = append(out, uint16(i))
+			base := uint16(w << 6)
+			if word == ^uint64(0) {
+				start := len(out)
+				if cap(out) < start+64 {
+					next := make([]uint16, start+64, (start+64)*2)
+					copy(next, out)
+					out = next
+				} else {
+					out = out[:start+64]
+				}
+				dst := out[start : start+64]
+				for k := uint16(0); k < 64; k++ {
+					dst[k] = base + k
+				}
+				continue
+			}
+			for word != 0 {
+				tz := uint16(bits.TrailingZeros64(word))
+				out = append(out, base+tz)
+				word &= word - 1
+			}
+		}
+		if rem := col.Rows & 63; rem != 0 {
+			mask := (uint64(1) << uint(rem)) - 1
+			word := (bools[fullWords] ^ invert) & mask
+			if hasNulls {
+				word &^= nulls[fullWords]
+			}
+			base := uint16(fullWords << 6)
+			for word != 0 {
+				tz := uint16(bits.TrailingZeros64(word))
+				out = append(out, base+tz)
+				word &= word - 1
+			}
+		}
+		return out
+	}
+
+	var wantBit uint64
+	if want {
+		wantBit = 1
+	}
+	if !hasNulls {
+		for _, r := range selIn {
+			if (bools[r>>6]>>(uint(r)&63))&1 == wantBit {
+				out = append(out, r)
 			}
 		}
 		return out
 	}
 	for _, r := range selIn {
-		i := int(r)
-		if col.IsNull(i) {
-			continue
-		}
-		if col.Bool(i) == want {
+		w := r >> 6
+		s := uint(r) & 63
+		if (nulls[w]>>s)&1 == 0 && (bools[w]>>s)&1 == wantBit {
 			out = append(out, r)
 		}
 	}
@@ -6754,11 +6812,18 @@ func filterBoolCol(col *columnbatch.Column, want bool, selIn, selOut []uint16) [
 
 func filterBytesCmp(op Op, col *columnbatch.Column, target []byte, selIn, selOut []uint16) []uint16 {
 	out := selOut[:0]
+	if col == nil || col.Rows == 0 {
+		return out
+	}
+	if selIn != nil && len(selIn) == 0 {
+		return out
+	}
 	match := func(b []byte) bool {
+		if op == Ne {
+			return len(b) != len(target) || !bytes.Equal(b, target)
+		}
 		c := bytes.Compare(b, target)
 		switch op {
-		case Ne:
-			return c != 0
 		case Lt:
 			return c < 0
 		case Le:
@@ -6770,6 +6835,22 @@ func filterBytesCmp(op Op, col *columnbatch.Column, target []byte, selIn, selOut
 		default:
 			return false
 		}
+	}
+	if col.HasDict() && len(col.DictRefs) <= columnbatch.MaxDictFilterEntries &&
+		(len(col.DictRefs) == 1 || selIn == nil || len(col.DictRefs) <= len(selIn)) {
+		arena := col.Arena
+		var matchBits [32]uint64
+		matchCount := 0
+		var singleCode uint32
+		for d, ref := range col.DictRefs {
+			off, length := columnbatch.UnpackRef(ref)
+			if match(arena[off : off+length]) {
+				matchBits[d>>6] |= uint64(1) << (uint(d) & 63)
+				matchCount++
+				singleCode = uint32(d)
+			}
+		}
+		return columnbatch.FilterDictCodes(col, &matchBits, matchCount, singleCode, selIn, selOut)
 	}
 	if selIn == nil {
 		for i := 0; i < col.Rows; i++ {
@@ -6885,13 +6966,32 @@ func filterColumnarIn(col *columnbatch.Column, lits []scalar, selIn, selOut []ui
 				return nil, false
 			}
 		}
+		if col.Rows == 0 || len(lits) == 0 || (selIn != nil && len(selIn) == 0) {
+			return out, true
+		}
 		match := func(b []byte) bool {
 			for i := range lits {
-				if bytes.Equal(b, byteview.Bytes(lits[i].sval)) {
+				if len(b) == len(lits[i].sval) && bytes.Equal(b, byteview.Bytes(lits[i].sval)) {
 					return true
 				}
 			}
 			return false
+		}
+		if col.HasDict() && len(col.DictRefs) <= columnbatch.MaxDictFilterEntries &&
+			(len(col.DictRefs) == 1 || selIn == nil || len(col.DictRefs) <= len(selIn)) {
+			arena := col.Arena
+			var matchBits [32]uint64
+			matchCount := 0
+			var singleCode uint32
+			for d, ref := range col.DictRefs {
+				off, length := columnbatch.UnpackRef(ref)
+				if match(arena[off : off+length]) {
+					matchBits[d>>6] |= uint64(1) << (uint(d) & 63)
+					matchCount++
+					singleCode = uint32(d)
+				}
+			}
+			return columnbatch.FilterDictCodes(col, &matchBits, matchCount, singleCode, selIn, selOut), true
 		}
 		if selIn == nil {
 			for i := 0; i < col.Rows; i++ {
