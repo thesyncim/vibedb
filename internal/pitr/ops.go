@@ -495,14 +495,16 @@ type ExportManifest struct {
 	TargetTimestampUnixNano          int64  `json:"target_timestamp_unix_nano,omitempty"`
 	ExportedAtUnixNano               int64  `json:"exported_at_unix_nano"`
 	RecordsSHA256                    string `json:"records_sha256,omitempty"`
+	RecordsSegments                  int    `json:"records_segments,omitempty"`
 }
 
 // ExportDirResult reports the outputs written by ExportToDir.
 type ExportDirResult struct {
-	Recovery     RecoveryResult
-	ManifestPath string
-	RecordsPath  string
-	BaseDir      string
+	Recovery        RecoveryResult
+	ManifestPath    string
+	RecordsPath     string
+	RecordsSegments int
+	BaseDir         string
 }
 
 func targetKindName(k RecoveryTargetKind) string {
@@ -520,10 +522,18 @@ func targetKindName(k RecoveryTargetKind) string {
 
 // ExportToDir verifies the archive from the selected base backup up to target
 // and writes the verified base artifacts (base/), the verified records
-// re-encoded as one VPIT segment (wal_export.vpit), and export_manifest.vibejson
-// into outDir. It fails closed, writing no manifest, on any integrity, chain,
-// continuity or target error.
+// re-encoded as one or more SHA-256-chained VPIT segments (wal_export.vpit),
+// and export_manifest.vibejson into outDir. When the exported uncompressed
+// payload fits within DefaultOutputSegmentBytes (32 MiB), wal_export.vpit is a
+// single VPIT segment readable by both SegmentDecoder.Decode and DecodeStream;
+// larger exports stream chunked segments in O(1) memory, all decodable via
+// SegmentDecoder.DecodeStream / DecodeFile. It fails closed, writing no
+// manifest, on any integrity, chain, continuity or target error.
 func ExportToDir(ctx context.Context, store ObjectStore, target RecoveryTarget, outDir string) (ExportDirResult, error) {
+	return exportToDirWithChunkSize(ctx, store, target, outDir, DefaultOutputSegmentBytes)
+}
+
+func exportToDirWithChunkSize(ctx context.Context, store ObjectStore, target RecoveryTarget, outDir string, maxSegmentBytes int) (ExportDirResult, error) {
 	if err := ctx.Err(); err != nil {
 		return ExportDirResult{}, err
 	}
@@ -532,6 +542,9 @@ func ExportToDir(ctx context.Context, store ObjectStore, target RecoveryTarget, 
 	}
 	if strings.TrimSpace(outDir) == "" {
 		return ExportDirResult{}, fmt.Errorf("%w: empty output directory", ErrInvalidKey)
+	}
+	if maxSegmentBytes > DefaultMaxDecompressedSize {
+		return ExportDirResult{}, fmt.Errorf("%w: max output segment size %d exceeds decoder limit %d", ErrInvalidTarget, maxSegmentBytes, DefaultMaxDecompressedSize)
 	}
 	absOut, err := filepath.Abs(outDir)
 	if err != nil {
@@ -560,8 +573,10 @@ func ExportToDir(ctx context.Context, store ObjectStore, target RecoveryTarget, 
 	stageBaseDir := filepath.Join(stageDir, "base")
 	baseDir := filepath.Join(absOut, "base")
 	wroteBaseArtifact := false
-	exportEnc := NewSegmentEncoder()
-	exportEnc.Reset(1, [32]byte{}, DefaultCompression)
+	segWriter := newSegmentStreamWriter(filepath.Join(stageDir, "wal_export.vpit"), maxSegmentBytes, DefaultCompression)
+	defer func() {
+		_ = segWriter.Close()
+	}()
 
 	recRes, err := NewReplayer(store).Recover(ctx, target,
 		func(art BackupArtifact, data []byte) error {
@@ -580,7 +595,7 @@ func ExportToDir(ctx context.Context, store ObjectStore, target RecoveryTarget, 
 			return nil
 		},
 		func(rec WALRecord) error {
-			return exportEnc.AppendRecord(rec)
+			return segWriter.AppendRecord(rec)
 		},
 	)
 	if err != nil {
@@ -597,17 +612,19 @@ func ExportToDir(ctx context.Context, store ObjectStore, target RecoveryTarget, 
 		_ = syncDir(absOut)
 	}
 
-	var recordsPath, recordsSHA string
+	var (
+		recordsPath     string
+		recordsSHA      string
+		recordsSegments int
+	)
 	if recRes.RecordsReplayed > 0 {
-		segBytes, _, encErr := exportEnc.Finalize()
-		if encErr != nil {
-			return ExportDirResult{}, fmt.Errorf("pitr: encode exported WAL segment: %w", encErr)
-		}
 		recordsPath = filepath.Join(absOut, "wal_export.vpit")
-		if err := writeFileAtomic(recordsPath, segBytes); err != nil {
-			return ExportDirResult{}, err
+		segs, _, fileSHA, commitErr := segWriter.Commit(recordsPath)
+		if commitErr != nil {
+			return ExportDirResult{}, fmt.Errorf("pitr: encode exported WAL segment: %w", commitErr)
 		}
-		recordsSHA = sha256Hex(segBytes)
+		recordsSegments = segs
+		recordsSHA = hex.EncodeToString(fileSHA[:])
 	}
 
 	manifest := ExportManifest{
@@ -623,6 +640,7 @@ func ExportToDir(ctx context.Context, store ObjectStore, target RecoveryTarget, 
 		TargetTimestampUnixNano:          target.TimestampUnixNano,
 		ExportedAtUnixNano:               time.Now().UTC().UnixNano(),
 		RecordsSHA256:                    recordsSHA,
+		RecordsSegments:                  recordsSegments,
 	}
 	manifestRaw, err := vibejson.Marshal(&manifest)
 	if err != nil {
@@ -635,10 +653,11 @@ func ExportToDir(ctx context.Context, store ObjectStore, target RecoveryTarget, 
 	committed = true
 
 	return ExportDirResult{
-		Recovery:     recRes,
-		ManifestPath: manifestPath,
-		RecordsPath:  recordsPath,
-		BaseDir:      baseDir,
+		Recovery:        recRes,
+		ManifestPath:    manifestPath,
+		RecordsPath:     recordsPath,
+		RecordsSegments: recordsSegments,
+		BaseDir:         baseDir,
 	}, nil
 }
 

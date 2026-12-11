@@ -1,8 +1,10 @@
 package pitr
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -312,4 +314,200 @@ func TestInspectArchiveRejectsDeletedEarlySegmentMaskedByNewerBackup(t *testing.
 	if _, err := InspectArchive(ctx, store); !errors.Is(err, ErrLSNGap) {
 		t.Fatalf("expected ErrLSNGap when early segment deleted while older base backup exists, got %v", err)
 	}
+}
+
+func TestExportToDirChunkedSmallThresholdAndOver64MiB(t *testing.T) {
+	t.Run("SmallChunkThreshold", func(t *testing.T) {
+		ctx := context.Background()
+		store := NewMemoryStore()
+		archiver := NewArchiver(store)
+		t0 := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+
+		if _, err := archiver.ArchiveBaseBackup(ctx, "base-000", 0, t0.UnixNano(), []ArtifactInput{
+			{Path: "meta/node.txt", Data: []byte("v0")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		enc := NewSegmentEncoder()
+		var prevSHA [32]byte
+		const totalRecs = 30
+		for seg := uint64(1); seg <= 3; seg++ {
+			enc.Reset(seg, prevSHA, CompressionLZ4)
+			for j := uint64(0); j < 10; j++ {
+				lsn := (seg-1)*10 + j + 1
+				if err := enc.AppendRecord(WALRecord{
+					LSN:               lsn,
+					TimestampUnixNano: t0.Add(time.Duration(lsn) * time.Second).UnixNano(),
+					Kind:              RecordPut,
+					Key:               []byte(fmt.Sprintf("k/%04d", lsn)),
+					Value:             bytes.Repeat([]byte(fmt.Sprintf("v%04d-", lsn)), 32),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw, sum, err := enc.Finalize()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := archiver.ArchiveWALSegment(ctx, raw); err != nil {
+				t.Fatal(err)
+			}
+			prevSHA = sum
+		}
+
+		outDir := filepath.Join(t.TempDir(), "export-chunked")
+		res, err := exportToDirWithChunkSize(ctx, store, TargetLatest(), outDir, 1024)
+		if err != nil {
+			t.Fatalf("exportToDirWithChunkSize: %v", err)
+		}
+		if res.RecordsSegments < 3 {
+			t.Fatalf("RecordsSegments = %d, want >= 3", res.RecordsSegments)
+		}
+
+		rawManifest, err := os.ReadFile(res.ManifestPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var manifest ExportManifest
+		if err := vibejson.Unmarshal(rawManifest, &manifest); err != nil {
+			t.Fatal(err)
+		}
+		if manifest.RecordsSegments != res.RecordsSegments || manifest.Records != totalRecs {
+			t.Fatalf("unexpected manifest: %+v", manifest)
+		}
+		fileBytes, err := os.ReadFile(res.RecordsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotSHA := ComputeSHA256Hex(fileBytes); gotSHA != manifest.RecordsSHA256 {
+			t.Fatalf("RecordsSHA256 mismatch: manifest=%s actual=%s", manifest.RecordsSHA256, gotSHA)
+		}
+
+		var decoded uint64
+		hdrs, _, err := NewSegmentDecoder().DecodeFile(res.RecordsPath, func(rec WALRecord) error {
+			decoded++
+			if rec.LSN != decoded {
+				return fmt.Errorf("got LSN %d, want %d", rec.LSN, decoded)
+			}
+			wantKey := fmt.Sprintf("k/%04d", decoded)
+			if string(rec.Key) != wantKey {
+				return fmt.Errorf("got key %q, want %q", rec.Key, wantKey)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("DecodeFile(wal_export.vpit): %v", err)
+		}
+		if len(hdrs) != res.RecordsSegments || decoded != totalRecs {
+			t.Fatalf("DecodeFile: hdrs=%d decoded=%d, want %d/%d", len(hdrs), decoded, res.RecordsSegments, totalRecs)
+		}
+		for i, h := range hdrs {
+			if h.UncompressedLen > 1024 {
+				t.Fatalf("chunk %d UncompressedLen=%d exceeds chunk cap 1024", i, h.UncompressedLen)
+			}
+		}
+	})
+
+	t.Run("Over64MiBDefaultChunkCap", func(t *testing.T) {
+		ctx := context.Background()
+		store := NewMemoryStore()
+		archiver := NewArchiver(store)
+		t0 := time.Date(2026, 11, 29, 11, 0, 0, 0, time.UTC)
+
+		if _, err := archiver.ArchiveBaseBackup(ctx, "base-000", 0, t0.UnixNano(), []ArtifactInput{
+			{Path: "meta/node.txt", Data: []byte("genesis")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Archive 70 records of 1 MiB each (~70 MiB total uncompressed > 64 MiB DefaultMaxDecompressedSize).
+		const (
+			segs        = 10
+			recsPerSeg  = 7
+			totalRecs   = segs * recsPerSeg
+			payloadSize = 1 << 20
+		)
+		valBuf := bytes.Repeat([]byte("A"), payloadSize)
+		enc := NewSegmentEncoder()
+		var prevSHA [32]byte
+		var lsn uint64
+		for s := uint64(1); s <= segs; s++ {
+			enc.Reset(s, prevSHA, CompressionLZ4)
+			for j := 0; j < recsPerSeg; j++ {
+				lsn++
+				// Tag first and last byte uniquely per LSN while keeping payload highly compressible.
+				tag := byte(lsn)
+				valBuf[0] = tag
+				valBuf[len(valBuf)-1] = ^tag
+				if err := enc.AppendRecord(WALRecord{
+					LSN:               lsn,
+					TimestampUnixNano: t0.Add(time.Duration(lsn) * time.Millisecond).UnixNano(),
+					Kind:              RecordPut,
+					Key:               []byte(fmt.Sprintf("big/%04d", lsn)),
+					Value:             valBuf,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw, sum, err := enc.Finalize()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := archiver.ArchiveWALSegment(ctx, raw); err != nil {
+				t.Fatal(err)
+			}
+			prevSHA = sum
+		}
+
+		outDir := filepath.Join(t.TempDir(), "export-over-64mib")
+		res, err := ExportToDir(ctx, store, TargetLatest(), outDir)
+		if err != nil {
+			t.Fatalf("ExportToDir(>64 MiB): %v", err)
+		}
+		if res.RecordsSegments < 3 {
+			t.Fatalf("expected >= 3 chained segments for 70 MiB export, got %d", res.RecordsSegments)
+		}
+
+		// Default SegmentDecoder (64 MiB cap) MUST decode the entire >64 MiB output cleanly via DecodeFile!
+		var (
+			decoded           uint64
+			totalUncompressed uint64
+		)
+		hdrs, _, err := NewSegmentDecoder().DecodeFile(res.RecordsPath, func(rec WALRecord) error {
+			decoded++
+			if rec.LSN != decoded {
+				return fmt.Errorf("LSN=%d, want %d", rec.LSN, decoded)
+			}
+			if len(rec.Value) != payloadSize {
+				return fmt.Errorf("LSN %d payload len=%d, want %d", rec.LSN, len(rec.Value), payloadSize)
+			}
+			tag := byte(decoded)
+			if rec.Value[0] != tag || rec.Value[len(rec.Value)-1] != ^tag {
+				return fmt.Errorf("LSN %d payload tag mismatch", rec.LSN)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("DecodeFile(>64 MiB wal_export.vpit): %v", err)
+		}
+		if decoded != totalRecs || len(hdrs) != res.RecordsSegments {
+			t.Fatalf("decoded=%d hdrs=%d, want %d/%d", decoded, len(hdrs), totalRecs, res.RecordsSegments)
+		}
+		for i, h := range hdrs {
+			totalUncompressed += uint64(h.UncompressedLen)
+			if int(h.UncompressedLen) > DefaultOutputSegmentBytes {
+				t.Fatalf("segment %d UncompressedLen=%d exceeds DefaultOutputSegmentBytes=%d",
+					i, h.UncompressedLen, DefaultOutputSegmentBytes)
+			}
+			if int(h.UncompressedLen) > DefaultMaxDecompressedSize {
+				t.Fatalf("segment %d UncompressedLen=%d exceeds DefaultMaxDecompressedSize=%d",
+					i, h.UncompressedLen, DefaultMaxDecompressedSize)
+			}
+		}
+		if totalUncompressed <= DefaultMaxDecompressedSize {
+			t.Fatalf("total uncompressed %d did not exceed DefaultMaxDecompressedSize %d",
+				totalUncompressed, DefaultMaxDecompressedSize)
+		}
+	})
 }

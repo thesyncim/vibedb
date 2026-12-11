@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash"
+	"io"
+	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/pierrec/lz4/v4"
@@ -23,6 +27,16 @@ const (
 
 	// DefaultMaxDecompressedSize caps LZ4 decompression to prevent decompression-bomb OOM.
 	DefaultMaxDecompressedSize = 64 * 1024 * 1024
+
+	// DefaultOutputSegmentBytes caps the uncompressed payload size of each VPIT
+	// segment emitted by ExportToDir and RestoreToPointInTime so multi-gigabyte
+	// restores/exports run in O(1) memory and every output segment stays safely
+	// below DefaultMaxDecompressedSize (<= DefaultMaxDecompressedSize/2).
+	DefaultOutputSegmentBytes = 32 * 1024 * 1024
+
+	// maxRecordFramingBytes is the worst-case delta-varint framing overhead for one
+	// WALRecord: 4 varints (<= 10B each) + 1B kind = 41 bytes.
+	maxRecordFramingBytes = 41
 
 	maxPooledDecompressBuf = 4 * 1024 * 1024
 )
@@ -120,6 +134,20 @@ func (e *SegmentEncoder) Reset(segmentID uint64, prevSHA256 [32]byte, compressio
 	e.rawBuf = e.rawBuf[:0]
 	e.outBuf = e.outBuf[:0]
 	e.compBuf = e.compBuf[:0]
+}
+
+// RecordCount returns the number of records buffered in the current segment.
+func (e *SegmentEncoder) RecordCount() uint32 {
+	return e.recordCount
+}
+
+// UncompressedSize returns the current buffered uncompressed payload size in bytes.
+func (e *SegmentEncoder) UncompressedSize() int {
+	return len(e.rawBuf)
+}
+
+func recordEncodedSizeUpperBound(rec WALRecord) int {
+	return maxRecordFramingBytes + len(rec.Key) + len(rec.Value)
 }
 
 // AppendRecord appends a single WAL record to the segment buffer using delta-varint
@@ -259,6 +287,7 @@ type SegmentDecoder struct {
 	MaxDecompressedSize int
 
 	decompressBuf []byte
+	streamBuf     []byte
 }
 
 // NewSegmentDecoder creates a reusable SegmentDecoder with DefaultMaxDecompressedSize.
@@ -284,6 +313,9 @@ func putPooledDecoder(d *SegmentDecoder) {
 	if cap(d.decompressBuf) > maxPooledDecompressBuf {
 		d.decompressBuf = nil
 	}
+	if cap(d.streamBuf) > maxPooledDecompressBuf {
+		d.streamBuf = nil
+	}
 	decoderPool.Put(d)
 }
 
@@ -300,9 +332,9 @@ func (d *SegmentDecoder) maxDecompressed() int {
 	return DefaultMaxDecompressedSize
 }
 
-func parseSegmentHeaderFields(data []byte) (SegmentHeader, error) {
-	if len(data) < MinSegmentSize {
-		return SegmentHeader{}, fmt.Errorf("%w: segment too short (%d bytes)", ErrCorrupted, len(data))
+func parseSegmentHeaderRaw(data []byte) (SegmentHeader, error) {
+	if len(data) < SegmentHeaderSize {
+		return SegmentHeader{}, fmt.Errorf("%w: segment header too short (%d bytes)", ErrCorrupted, len(data))
 	}
 	if data[0] != segmentMagic[0] || data[1] != segmentMagic[1] || data[2] != segmentMagic[2] || data[3] != segmentMagic[3] {
 		return SegmentHeader{}, fmt.Errorf("%w: bad segment magic", ErrCorrupted)
@@ -349,11 +381,6 @@ func parseSegmentHeaderFields(data []byte) (SegmentHeader, error) {
 	if hdr.MaxTimestamp < hdr.MinTimestamp {
 		return SegmentHeader{}, fmt.Errorf("%w: invalid timestamp range [%d, %d]", ErrCorrupted, hdr.MinTimestamp, hdr.MaxTimestamp)
 	}
-
-	actualPayloadLen := uint64(len(data) - MinSegmentSize)
-	if uint64(hdr.PayloadLen) != actualPayloadLen {
-		return SegmentHeader{}, fmt.Errorf("%w: payload length mismatch: header=%d actual=%d", ErrCorrupted, hdr.PayloadLen, actualPayloadLen)
-	}
 	if hdr.UncompressedLen == 0 {
 		return SegmentHeader{}, fmt.Errorf("%w: zero uncompressed payload length", ErrCorrupted)
 	}
@@ -362,6 +389,21 @@ func parseSegmentHeaderFields(data []byte) (SegmentHeader, error) {
 	}
 	if hdr.Compression == CompressionLZ4 && hdr.PayloadLen == 0 {
 		return SegmentHeader{}, fmt.Errorf("%w: empty lz4 payload", ErrCorrupted)
+	}
+	return hdr, nil
+}
+
+func parseSegmentHeaderFields(data []byte) (SegmentHeader, error) {
+	if len(data) < MinSegmentSize {
+		return SegmentHeader{}, fmt.Errorf("%w: segment too short (%d bytes)", ErrCorrupted, len(data))
+	}
+	hdr, err := parseSegmentHeaderRaw(data[:SegmentHeaderSize])
+	if err != nil {
+		return SegmentHeader{}, err
+	}
+	actualPayloadLen := uint64(len(data) - MinSegmentSize)
+	if uint64(hdr.PayloadLen) != actualPayloadLen {
+		return SegmentHeader{}, fmt.Errorf("%w: payload length mismatch: header=%d actual=%d", ErrCorrupted, hdr.PayloadLen, actualPayloadLen)
 	}
 	return hdr, nil
 }
@@ -424,6 +466,104 @@ func (d *SegmentDecoder) Decode(data []byte, fn func(WALRecord) error) (SegmentH
 		return hdr, sum, err
 	}
 	return hdr, sum, nil
+}
+
+// DecodeStream decodes and cryptographically verifies a stream of one or more
+// concatenated, SHA-256-chained VPIT segments from r in O(segment) memory.
+// It handles both single-segment and chunked multi-segment .vpit files, enforcing
+// PrevSegmentSHA256 chaining and contiguous FirstLSN == prev.LastLSN + 1 across
+// segments. Returns every decoded SegmentHeader and the final segment's SHA-256.
+func (d *SegmentDecoder) DecodeStream(r io.Reader, fn func(WALRecord) error) ([]SegmentHeader, [32]byte, error) {
+	if r == nil {
+		return nil, [32]byte{}, fmt.Errorf("%w: nil segment stream reader", ErrCorrupted)
+	}
+	var (
+		hdrRaw  [SegmentHeaderSize]byte
+		headers []SegmentHeader
+		lastSum [32]byte
+	)
+	maxSize := d.maxDecompressed()
+	maxLZ4Payload := uint64(maxSize)
+	if bound := lz4.CompressBlockBound(maxSize); bound > 0 && uint64(bound) > maxLZ4Payload {
+		maxLZ4Payload = uint64(bound)
+	}
+
+	for {
+		_, err := io.ReadFull(r, hdrRaw[:])
+		if errors.Is(err, io.EOF) {
+			if len(headers) == 0 {
+				return nil, [32]byte{}, fmt.Errorf("%w: empty vpit stream", ErrCorrupted)
+			}
+			return headers, lastSum, nil
+		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return headers, lastSum, fmt.Errorf("%w: truncated segment header", ErrCorrupted)
+		}
+		if err != nil {
+			return headers, lastSum, err
+		}
+
+		hdr, err := parseSegmentHeaderRaw(hdrRaw[:])
+		if err != nil {
+			return headers, lastSum, err
+		}
+		if uint64(hdr.UncompressedLen) > uint64(maxSize) {
+			return headers, lastSum, fmt.Errorf("%w: decompressed segment length %d exceeds limit %d", ErrCorrupted, hdr.UncompressedLen, maxSize)
+		}
+		maxPayload := uint64(maxSize)
+		if hdr.Compression == CompressionLZ4 {
+			maxPayload = maxLZ4Payload
+		}
+		if uint64(hdr.PayloadLen) > maxPayload {
+			return headers, lastSum, fmt.Errorf("%w: encoded segment payload length %d exceeds limit %d", ErrCorrupted, hdr.PayloadLen, maxPayload)
+		}
+
+		totalLen := SegmentHeaderSize + int(hdr.PayloadLen) + SegmentChecksumSize
+		if cap(d.streamBuf) < totalLen {
+			d.streamBuf = make([]byte, totalLen)
+		} else {
+			d.streamBuf = d.streamBuf[:totalLen]
+		}
+		copy(d.streamBuf[:SegmentHeaderSize], hdrRaw[:])
+		if _, err := io.ReadFull(r, d.streamBuf[SegmentHeaderSize:totalLen]); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return headers, lastSum, fmt.Errorf("%w: truncated segment payload", ErrCorrupted)
+			}
+			return headers, lastSum, err
+		}
+
+		checksumOffset := totalLen - SegmentChecksumSize
+		sum := sha256.Sum256(d.streamBuf[:checksumOffset])
+		if !bytes.Equal(sum[:], d.streamBuf[checksumOffset:totalLen]) {
+			return headers, lastSum, fmt.Errorf("%w: segment sha256 checksum mismatch", ErrCorrupted)
+		}
+
+		if len(headers) > 0 {
+			prevHdr := headers[len(headers)-1]
+			if hdr.FirstLSN != prevHdr.LastLSN+1 {
+				return headers, lastSum, fmt.Errorf("%w: segment %d FirstLSN=%d != prev LastLSN+1=%d", ErrLSNGap, hdr.SegmentID, hdr.FirstLSN, prevHdr.LastLSN+1)
+			}
+			if hdr.PrevSegmentSHA256 != lastSum {
+				return headers, lastSum, fmt.Errorf("%w: segment %d PrevSegmentSHA256 mismatch", ErrChainBroken, hdr.SegmentID)
+			}
+		}
+
+		if err := d.decodePayload(d.streamBuf[:totalLen], hdr, fn); err != nil {
+			return headers, lastSum, err
+		}
+		headers = append(headers, hdr)
+		lastSum = sum
+	}
+}
+
+// DecodeFile opens path and decodes all single or chained VPIT segments via DecodeStream.
+func (d *SegmentDecoder) DecodeFile(path string, fn func(WALRecord) error) ([]SegmentHeader, [32]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	defer func() { _ = f.Close() }()
+	return d.DecodeStream(f, fn)
 }
 
 // decodePayload decompresses (if needed) and decodes records from an already-verified segment.
@@ -576,4 +716,114 @@ func (d *SegmentDecoder) decompressLZ4(src []byte, uncompressedLen uint32) ([]by
 		return nil, fmt.Errorf("%w: lz4 decompressed length %d != header %d", ErrCorrupted, n, targetLen)
 	}
 	return d.decompressBuf[:n], nil
+}
+
+// segmentStreamWriter streams WAL records into one or more SHA-256-chained VPIT
+// segments inside a staged file, flushing whenever the buffered uncompressed
+// payload would exceed maxSegmentBytes so memory stays O(maxSegmentBytes) and
+// every emitted segment remains safely decodable under DefaultMaxDecompressedSize.
+// When the entire output fits in one segment, the file is a single standard VPIT
+// segment (100% compatible with SegmentDecoder.Decode and DecodeStream).
+type segmentStreamWriter struct {
+	stagePath       string
+	maxSegmentBytes int
+	compression     CompressionKind
+
+	enc       *SegmentEncoder
+	file      *os.File
+	fileHash  hash.Hash
+	nextSegID uint64
+	prevSHA   [32]byte
+	segments  int
+	closed    bool
+}
+
+func newSegmentStreamWriter(stagePath string, maxSegmentBytes int, compression CompressionKind) *segmentStreamWriter {
+	if maxSegmentBytes <= 0 {
+		maxSegmentBytes = DefaultOutputSegmentBytes
+	}
+	enc := NewSegmentEncoder()
+	enc.Reset(1, [32]byte{}, compression)
+	return &segmentStreamWriter{
+		stagePath:       stagePath,
+		maxSegmentBytes: maxSegmentBytes,
+		compression:     compression,
+		enc:             enc,
+		fileHash:        sha256.New(),
+		nextSegID:       1,
+	}
+}
+
+func (w *segmentStreamWriter) AppendRecord(rec WALRecord) error {
+	if w.enc.RecordCount() > 0 && w.enc.UncompressedSize()+recordEncodedSizeUpperBound(rec) > w.maxSegmentBytes {
+		if err := w.flushSegment(); err != nil {
+			return err
+		}
+	}
+	return w.enc.AppendRecord(rec)
+}
+
+func (w *segmentStreamWriter) flushSegment() error {
+	segBytes, segSum, err := w.enc.Finalize()
+	if err != nil {
+		return err
+	}
+	if w.file == nil {
+		if err := os.MkdirAll(filepath.Dir(w.stagePath), 0o750); err != nil {
+			return fmt.Errorf("pitr: create staged vpit directory: %w", err)
+		}
+		f, err := os.OpenFile(w.stagePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return fmt.Errorf("pitr: create staged vpit file: %w", err)
+		}
+		w.file = f
+	}
+	n, err := w.file.Write(segBytes)
+	if err != nil {
+		return fmt.Errorf("pitr: write staged vpit segment: %w", err)
+	}
+	if n != len(segBytes) {
+		return fmt.Errorf("pitr: short write on staged vpit segment: %d != %d", n, len(segBytes))
+	}
+	_, _ = w.fileHash.Write(segBytes)
+	w.segments++
+	w.prevSHA = segSum
+	w.nextSegID++
+	w.enc.Reset(w.nextSegID, w.prevSHA, w.compression)
+	return nil
+}
+
+func (w *segmentStreamWriter) Commit(targetPath string) (segments int, lastSegSHA [32]byte, fileSHA [32]byte, err error) {
+	if w.enc.RecordCount() > 0 {
+		if err := w.flushSegment(); err != nil {
+			return 0, [32]byte{}, [32]byte{}, err
+		}
+	}
+	if w.segments == 0 {
+		return 0, [32]byte{}, [32]byte{}, nil
+	}
+	if err := w.file.Sync(); err != nil {
+		_ = w.Close()
+		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: fsync staged vpit file: %w", err)
+	}
+	if err := w.Close(); err != nil {
+		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: close staged vpit file: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o750); err != nil {
+		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: create parent directory for %q: %w", targetPath, err)
+	}
+	if err := os.Rename(w.stagePath, targetPath); err != nil {
+		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: rename %q -> %q: %w", w.stagePath, targetPath, err)
+	}
+	_ = syncDir(filepath.Dir(targetPath))
+	w.fileHash.Sum(fileSHA[:0])
+	return w.segments, w.prevSHA, fileSHA, nil
+}
+
+func (w *segmentStreamWriter) Close() error {
+	if w.file == nil || w.closed {
+		return nil
+	}
+	w.closed = true
+	return w.file.Close()
 }
