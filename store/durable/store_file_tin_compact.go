@@ -336,8 +336,16 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 	c.tinCompactor.mu.Unlock()
 	readers := make(map[string]*tin.SealedReader, len(build.paths))
 	readerSections := make(map[string]tinStreamSection, len(build.paths))
+	// Reopen each freshly written section on the private scratch fd. Skipping
+	// the full-file CRC scan avoids a redundant pass over bytes just streamed
+	// and flushed in-process; structural footer/directory/doclen/dict checks
+	// and per-block payloadCRC checks on every ReadAt remain active.
 	for i, p := range build.paths {
-		sr, err := tin.OpenSealedAt(io.NewSectionReader(f, sections[i].off, sections[i].n), sections[i].n)
+		sr, err := tin.OpenSealedAtWithOptions(
+			io.NewSectionReader(f, sections[i].off, sections[i].n),
+			sections[i].n,
+			tin.OpenSealedOptions{SkipFileCRC: true},
+		)
 		if err != nil {
 			return fail(fmt.Errorf("vibedb: tin compaction open stream %q: %w", p.name, err))
 		}

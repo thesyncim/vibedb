@@ -2,6 +2,8 @@ package durable
 
 import (
 	"sync"
+
+	"github.com/thesyncim/vibedb/internal/tin"
 )
 
 // Off-query-path persistence of generation-pinned tin builds.
@@ -186,7 +188,16 @@ func (c *Collection) installTinSidecar(save *tinSidecarSave) {
 	if tinSidecarInstallHook != nil {
 		tinSidecarInstallHook(save.build.generation)
 	}
-	persisted, err := c.openTinBase(save.path, save.storeID, save.build.paths)
+	// The saver just wrote, fsynced, and atomically renamed save.path in-process,
+	// so skip the redundant full-file CRC32C scan over the embedded "tinF"
+	// streams while keeping sidecar metadata CRC32C, StoreID/generation/path
+	// checks, stream structural checks, and per-block payloadCRC checks active.
+	persisted, err := c.openTinBaseWithOptions(
+		save.path,
+		save.storeID,
+		save.build.paths,
+		tin.OpenSealedOptions{SkipFileCRC: true},
+	)
 	if err != nil {
 		return
 	}
