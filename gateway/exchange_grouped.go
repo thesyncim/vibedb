@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/exchange"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -473,6 +474,8 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 			}
 			sctx, stop := tightenTimeout(pctx, defaults.PerShardDeadline)
 			defer stop()
+			var keyEnc query.JSONGroupKeyEncoder
+			var keyBuf []byte
 			return e.client.DoBatches(sctx, pl.calls[idx].address, &req, func(batch *shardservice.ShardResponse) error {
 				if batch == nil {
 					return nil
@@ -495,12 +498,19 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 				if len(batch.Rows) == 0 {
 					return nil
 				}
+				// Detach batch cells before handing rows to concurrent reducer goroutines.
+				ownedRows := appendGroupedBatch(nil, batch.Rows)
 				buckets := make([][][]shardservice.Cell, partitions)
-				for _, row := range batch.Rows {
+				for _, row := range ownedRows {
 					if len(row) != len(program) {
 						return ErrMergeSchema
 					}
-					part := hashGroupedRowPartition(row, keys, uint32(partitions))
+					var part uint32
+					var partErr error
+					part, keyBuf, partErr = partitionGroupedRow(&keyEnc, keyBuf, row, keys, uint32(partitions))
+					if partErr != nil {
+						return partErr
+					}
 					buckets[part] = append(buckets[part], row)
 				}
 				for part, rows := range buckets {
@@ -567,27 +577,38 @@ func (e *Executor) fanoutReplicatedRepartitionGrouped(
 	}, nil
 }
 
-func hashGroupedRowPartition(row []shardservice.Cell, keys []uint16, partitions uint32) uint32 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	var h uint64 = offset64
+var repartitionNullCellJSON = [...]byte{'n', 'u', 'l', 'l'}
+
+// partitionGroupedRow hashes a partial-aggregate row using the canonical JSON
+// group key encoding (identical to shardservice/repartition.go and
+// distributedagg.Merger) so semantically equal keys such as 1 and 1.0 always
+// land on the same reducer partition.
+func partitionGroupedRow(
+	enc *query.JSONGroupKeyEncoder,
+	keyBuf []byte,
+	row []shardservice.Cell,
+	keys []uint16,
+	partitions uint32,
+) (uint32, []byte, error) {
+	keyBuf = keyBuf[:0]
 	for _, col := range keys {
+		if int(col) >= len(row) {
+			return 0, keyBuf, ErrMergeSchema
+		}
 		c := row[col]
+		val := c.Bytes
 		if c.Null {
-			h ^= 0xff
-			h *= prime64
-			continue
+			val = repartitionNullCellJSON[:]
 		}
-		h ^= 0x01
-		h *= prime64
-		for _, b := range c.Bytes {
-			h ^= uint64(b)
-			h *= prime64
+		var ok bool
+		keyBuf, ok = enc.Append(keyBuf, val)
+		if !ok {
+			return 0, keyBuf, ErrMergeSchema
 		}
-		h ^= 0x00
-		h *= prime64
 	}
-	return uint32(h % uint64(partitions))
+	part, err := exchange.PartitionForKey(keyBuf, partitions)
+	if err != nil {
+		return 0, keyBuf, err
+	}
+	return part, keyBuf, nil
 }

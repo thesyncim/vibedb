@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
 	queryplanner "github.com/thesyncim/vibedb/planner"
@@ -340,28 +341,37 @@ func optimizeDistributedAccessPlan(
 	if len(bound.groupKeys) != 0 {
 		metadata.outputRows, metadata.finalRows, _, _ = distributedGroupEstimates(snap, bound, route, outputRows)
 		metadata.reducerGroups = hashPartitionGroupUpper(metadata.finalRows, max(1, metadata.targets))
+		// Homogeneous RF3 distributions execute OpRepartition through
+		// fanoutReplicatedRepartitionGrouped; keep exchange disabled only if a
+		// route mixes replicated and non-replicated shards.
+		replicatedCount := 0
 		for _, target := range route.Targets {
 			if _, ok := snap.replicatedShardAt(route.Distribution, target.Shard); ok {
-				metadata.disableExchange = true
-				break
+				replicatedCount++
 			}
 		}
+		if replicatedCount > 0 && replicatedCount < len(route.Targets) {
+			metadata.disableExchange = true
+		}
 	}
-	// Lock-free Clock-LRU cache for aggregate / GROUP BY physical plans.
-	// The cache key includes exact targets, memory budgets, and the computed
-	// cardinality/width/group estimates so admission decisions can never bleed
-	// across profiles, partitions, or statistics catalogs.
+	// Lock-free-read Clock-LRU cache for aggregate / GROUP BY physical plans.
+	// The cache key includes cluster/catalog identity, exact targets, row and
+	// memory budgets, and the computed cardinality/width/group estimates so
+	// admission decisions can never bleed across clusters, profiles,
+	// partitions, or statistics catalogs.
 	isAggregateShape := len(bound.aggregates) != 0 || len(bound.groupKeys) != 0
 	var aggCacheKey distributedPlanCacheKey
 	if isAggregateShape && snap != nil {
 		effProfile := profile.withDefaults()
 		aggCacheKey = distributedPlanCacheKey{
+			catalogDigest:           snapshotCatalogDigest(snap, route),
 			generation:              snap.Generation(),
 			table:                   bound.table,
 			tablesDigest:            tablesDigest(bound.tables),
 			routeKind:               route.Kind,
 			targetsDigest:           targetsDigest(route.Targets),
 			targetCount:             len(route.Targets),
+			maxAggregateRows:        effProfile.MaxAggregateRows,
 			maxAggregateBytes:       effProfile.MaxAggregateBytes,
 			maxWorkerAggregateBytes: effProfile.MaxWorkerAggregateBytes,
 			statDigest:              distributedMetadataDigest(bound, metadata),
@@ -372,6 +382,14 @@ func optimizeDistributedAccessPlan(
 		}
 		if cachedPlan, cachedStats, hit := sharedAggregatePlanCache.get(aggCacheKey); hit {
 			return cachedPlan, cachedStats, nil
+		}
+	}
+	// Fast path for 1-group non-aggregate queries without exchange choices:
+	// compute the exact physical access plan directly without allocating a
+	// Cascades Memo, maphash seed, or search maps.
+	if !isAggregateShape {
+		if plan, stats, err, handled := optimizeSingleGroupAccessFastPath(ctx, physicalAccess, privateID, metadata, profile); handled {
+			return plan, stats, err
 		}
 	}
 	memo := queryplanner.NewMemo(queryplanner.Limits{})
@@ -452,6 +470,157 @@ func optimizeDistributedAccessPlan(
 	return plan, optimizer.Statistics(), err
 }
 
+func finiteNonNegativeFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
+}
+
+func validDistributedCost(c queryplanner.Cost) bool {
+	return finiteNonNegativeFloat(c.Startup) &&
+		finiteNonNegativeFloat(c.CPU) &&
+		finiteNonNegativeFloat(c.IO) &&
+		finiteNonNegativeFloat(c.Network) &&
+		finiteNonNegativeFloat(c.Memory)
+}
+
+// optimizeSingleGroupAccessFastPath selects the exact same physical plan, cost,
+// memory admission outcome, and planning statistics as the full Cascades Memo
+// path for 1-group non-aggregate queries (OpRemoteQuery / OpIndexScan,
+// optionally wrapped by OpGather / OpMergeGather), without allocating a Memo,
+// maphash seed, rule slices, or search maps. Any invalid float/property input
+// falls back to the full Memo path so planner error types remain identical.
+func optimizeSingleGroupAccessFastPath(
+	ctx context.Context,
+	physicalAccess queryplanner.Operator,
+	privateID queryplanner.PrivateID,
+	metadata distributedPrivate,
+	profile Profile,
+) (*queryplanner.Plan, queryplanner.OptimizerStatistics, error, bool) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, queryplanner.OptimizerStatistics{}, err, true
+		}
+	}
+	rows := queryplanner.ExactEstimate(metadata.outputRows).Normalize(1000).Upper
+	width := queryplanner.ExactEstimate(metadata.rowBytes).Normalize(128).Upper
+	if !finiteNonNegativeFloat(rows) || !finiteNonNegativeFloat(width) {
+		return nil, queryplanner.OptimizerStatistics{}, nil, false
+	}
+
+	ordering := plannerOrdering(metadata.order)
+	required := queryplanner.PhysicalProperties{
+		Distribution: queryplanner.Distribution{Kind: queryplanner.DistributionSingleton, Partitions: 1},
+		Ordering:     ordering,
+	}
+	if err := required.Validate(); err != nil {
+		return nil, queryplanner.OptimizerStatistics{}, nil, false
+	}
+
+	distProp := queryplanner.Distribution{Kind: queryplanner.DistributionSingleton, Partitions: 1}
+	if metadata.targets > 1 {
+		distProp = queryplanner.Distribution{
+			Kind:       queryplanner.DistributionRandom,
+			Partitions: uint32(metadata.targets),
+		}
+	}
+	provided := queryplanner.PhysicalProperties{
+		Distribution: distProp,
+		Ordering:     ordering,
+	}
+
+	startup := float64(metadata.targets)
+	network := 0.0
+	if metadata.indexLookup {
+		startup++
+		network = boundedProduct(max(1, metadata.outputRows), max(16, metadata.rowBytes))
+	}
+	baseCost := queryplanner.Cost{
+		Startup: startup,
+		CPU:     metadata.scanRows,
+		IO:      metadata.scanBytes,
+		Network: network,
+		Memory:  min(metadata.scanBytes, 1<<20),
+	}
+	if !validDistributedCost(baseCost) {
+		return nil, queryplanner.OptimizerStatistics{}, nil, false
+	}
+
+	maxMemory := float64(profile.withDefaults().MaxAggregateBytes)
+	stats := queryplanner.OptimizerStatistics{
+		Memo: queryplanner.MemoStatistics{
+			Groups:           1,
+			Expressions:      2,
+			RuleApplications: 1,
+		},
+		PhysicalAlternatives: 1,
+		PropertyStates:       1,
+		PropertyCacheEntries: 1,
+		PlanNodes:            1,
+		PeakSearchDepth:      1,
+	}
+
+	base := &queryplanner.Plan{
+		Group:      0,
+		Expr:       1,
+		Expression: queryplanner.Expression{Op: physicalAccess, Private: privateID},
+		Provided:   provided,
+		Cost:       baseCost,
+	}
+
+	// Single-target (or 0-target) route already provides DistributionSingleton
+	// and exact ordering, so no enforcer is needed.
+	if provided.Distribution.Kind == queryplanner.DistributionSingleton {
+		if maxMemory > 0 && baseCost.Memory > maxMemory {
+			stats.MemoryRejected = 1
+			return nil, stats, fmt.Errorf("%w: group 0 requires %s", queryplanner.ErrNoPlan, required.String()), true
+		}
+		return base, stats, nil, true
+	}
+
+	// Multi-target route: wrap in OpMergeGather when ordered or OpGather when unordered.
+	var (
+		enforcerOp       queryplanner.Operator
+		enforcerProvided queryplanner.PhysicalProperties
+		enforcerCost     queryplanner.Cost
+	)
+	if len(required.Ordering) != 0 {
+		enforcerOp = queryplanner.OpMergeGather
+		enforcerProvided = required
+		enforcerCost = queryplanner.Cost{
+			CPU:     boundedProduct(rows, math.Log2(max(2, float64(provided.Distribution.Partitions)))),
+			Network: boundedProduct(rows, width),
+			Memory:  boundedProduct(width, max(1, float64(provided.Distribution.Partitions))),
+		}
+	} else {
+		enforcerOp = queryplanner.OpGather
+		enforcerProvided = queryplanner.PhysicalProperties{Distribution: required.Distribution}
+		enforcerCost = queryplanner.Cost{
+			CPU:     rows,
+			Network: boundedProduct(rows, width),
+			Memory:  width,
+		}
+	}
+	composedCost := baseCost.Plus(enforcerCost)
+	if !validDistributedCost(enforcerCost) || !validDistributedCost(composedCost) {
+		return nil, queryplanner.OptimizerStatistics{}, nil, false
+	}
+	stats.EnforcerPlans = 1
+	stats.EnforcerSteps = 1
+	stats.PlanNodes = 2
+	if maxMemory > 0 && composedCost.Memory > maxMemory {
+		stats.MemoryRejected = 1
+		return nil, stats, fmt.Errorf("%w: group 0 requires %s", queryplanner.ErrNoPlan, required.String()), true
+	}
+	plan := &queryplanner.Plan{
+		Group:      0,
+		Expr:       queryplanner.NoExpr,
+		Expression: queryplanner.Expression{Op: enforcerOp, Children: []queryplanner.GroupID{0}},
+		Children:   []*queryplanner.Plan{base},
+		Provided:   enforcerProvided,
+		Cost:       composedCost,
+	}
+	return plan, stats, nil, true
+}
+
 func distributedMetadataDigest(bound *BoundPlan, m distributedPrivate) uint64 {
 	const prime64 = 1099511628211
 	h := boundPlanStatDigest(bound)
@@ -529,6 +698,9 @@ func optimizeCoordinatorJoinPlan(
 			spec.Stats = jts
 			spec.HasStats = true
 		}
+		// Populate primary-key / unique-key constraints and ready indexes so
+		// DPhyp recognizes PK-FK cardinality bounds and index nested-loop joins.
+		populateCoordinatorJoinRelationMetadata(snap, ref.Name, &spec)
 		// Attach local single-table filter hints from WHERE for cardinality estimation.
 		spec.Filters = extractCoordinatorFilterHints(stmt.Where, i)
 		rels[i] = spec
@@ -577,6 +749,122 @@ func optimizeCoordinatorJoinPlan(
 	hg.Objective = queryplanner.DefaultObjective()
 	hg.Objective.MaxMemory = float64(effProfile.MaxAggregateBytes)
 	return queryplanner.PlanJoinTree(hg), true
+}
+
+func pointerTopLevelColumn(pointer string) (string, bool) {
+	if !strings.HasPrefix(pointer, "/") || strings.Contains(pointer[1:], "/") {
+		return "", false
+	}
+	col := strings.ReplaceAll(strings.ReplaceAll(pointer[1:], "~1", "/"), "~0", "~")
+	return col, col != ""
+}
+
+func populateCoordinatorJoinRelationMetadata(snap *Snapshot, table string, spec *queryplanner.JoinRelationSpec) {
+	if snap == nil || spec == nil || table == "" {
+		return
+	}
+	addUniqueKey := func(cols []string) {
+		if len(cols) == 0 {
+			return
+		}
+		for _, existing := range spec.UniqueKeys {
+			if slices.Equal(existing, cols) {
+				return
+			}
+		}
+		spec.UniqueKeys = append(spec.UniqueKeys, slices.Clone(cols))
+	}
+	indexSelectivity := func(cols []string, unique bool) float64 {
+		if unique && spec.HasStats && spec.Stats.RowCount > 0 {
+			return 1.0 / float64(spec.Stats.RowCount)
+		}
+		if len(cols) > 0 && spec.HasStats {
+			if cs, ok := spec.Stats.Column(cols[0]); ok && cs.DistinctEstimate > 0 {
+				return 1.0 / float64(cs.DistinctEstimate)
+			}
+		}
+		return 0
+	}
+	addIndex := func(name string, cols []string, unique bool) {
+		if len(cols) == 0 {
+			return
+		}
+		for i := range spec.Indexes {
+			if slices.Equal(spec.Indexes[i].Columns, cols) {
+				if unique && !spec.Indexes[i].Unique {
+					spec.Indexes[i].Unique = true
+					spec.Indexes[i].Selectivity = indexSelectivity(cols, true)
+				}
+				return
+			}
+		}
+		spec.Indexes = append(spec.Indexes, queryplanner.JoinIndexInfo{
+			Name:        name,
+			Columns:     slices.Clone(cols),
+			Unique:      unique,
+			Selectivity: indexSelectivity(cols, unique),
+		})
+	}
+	extractTopLevelPaths := func(paths []string) (cols []string, allTopLevel bool) {
+		if len(paths) == 0 {
+			return nil, false
+		}
+		cols = make([]string, 0, len(paths))
+		for _, p := range paths {
+			col, ok := pointerTopLevelColumn(p)
+			if !ok {
+				return cols, false
+			}
+			cols = append(cols, col)
+		}
+		return cols, len(cols) == len(paths)
+	}
+
+	// 1. Replicated table primary key.
+	if entry, replicated := snap.replicatedTableAtBytes(byteview.Bytes(table)); replicated {
+		if profile, ok := snap.replicatedTableProfileAt(entry); ok && profile.PrimaryKey != "" {
+			if pkCol, ok := pointerTopLevelColumn(profile.PrimaryKey); ok {
+				addUniqueKey([]string{pkCol})
+				addIndex("primary_key", []string{pkCol}, true)
+			}
+		}
+	}
+
+	// 2. Declared SQL table schema (primary key and declared unique/secondary indexes).
+	if info, ok := snap.declaredTableInfo(table); ok {
+		if pkCol, ok := pointerTopLevelColumn(info.PrimaryKey); ok {
+			addUniqueKey([]string{pkCol})
+			addIndex("primary_key", []string{pkCol}, true)
+		}
+		for _, idx := range info.Indexes {
+			cols, allTop := extractTopLevelPaths(idx.Paths)
+			if len(cols) == 0 {
+				continue
+			}
+			addIndex(idx.Name, cols, idx.Unique && allTop)
+			if idx.Unique && allTop {
+				addUniqueKey(cols)
+			}
+		}
+	}
+
+	// 3. Ready catalog indexes (local and global).
+	indexes := snap.Indexes(table)
+	for ordinal := 0; ordinal < indexes.Len(); ordinal++ {
+		meta, ok := indexes.At(ordinal)
+		if !ok || !meta.Ready() || meta.PathCount == 0 {
+			continue
+		}
+		cols, allTop := extractTopLevelPaths(meta.Paths[:meta.PathCount])
+		if len(cols) == 0 {
+			continue
+		}
+		isUnique := meta.Flags&IndexUnique != 0
+		addIndex(meta.Name, cols, isUnique && allTop)
+		if isUnique && allTop {
+			addUniqueKey(cols)
+		}
+	}
 }
 
 func stripLeadingSlash(path string) string {
@@ -651,7 +939,11 @@ func extractCoordinatorFilterHints(expr *bootstrap.Expr, source int) []queryplan
 func operandHintJSON(op bootstrap.Operand) string {
 	switch op.Kind {
 	case bootstrap.OperandString:
-		return `"` + op.Text + `"`
+		s, err := queryplanner.CanonicalStatisticString(op.Text)
+		if err != nil {
+			return ""
+		}
+		return s
 	case bootstrap.OperandNumber:
 		return op.Text
 	default:

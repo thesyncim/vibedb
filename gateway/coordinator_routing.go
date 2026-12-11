@@ -1,9 +1,14 @@
 package gateway
 
 import (
+	"strconv"
+
 	"github.com/thesyncim/vibedb/distribution"
+	queryplanner "github.com/thesyncim/vibedb/planner"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 type coordinatorPredicate struct {
@@ -112,8 +117,10 @@ func coordinatorConstraints(snap *Snapshot, root *sqlast.SelectStmt, args []any)
 		defer delete(active, s)
 		predicates := append([]coordinatorPredicate(nil), inherited...)
 		predicates = append(predicates, coordinatorPredicate{s.Where, bases[s]})
-		if s.Correlation != nil || coordinatorHasPathComparison(s.Where) {
+		if s.Correlation != nil {
 			predicates = nil
+		} else if implied := coordinatorImpliedConstantPredicates(s, predicates, args); len(implied) > 0 {
+			predicates = append(predicates, implied...)
 		}
 		for source, ref := range s.From {
 			var mapped []coordinatorPredicate
@@ -331,7 +338,9 @@ func coordinatorMapPredicate(e *sqlast.Expr, base int, path func(*sqlast.PathExp
 		}
 		return &clone
 	}
-	if e.Kind != sqlast.ExprCompare && e.Kind != sqlast.ExprIn || e.Subquery != nil || e.RightPath != nil || e.Negated || e.Kind == sqlast.ExprCompare && e.Op != sqlast.OpEq {
+	if e.Kind != sqlast.ExprCompare && e.Kind != sqlast.ExprIn ||
+		e.Subquery != nil || e.RightPath != nil || e.ScalarLeft != nil || e.ScalarRight != nil ||
+		e.Negated || e.Kind == sqlast.ExprCompare && e.Op != sqlast.OpEq {
 		return nil
 	}
 	mapped := path(e.Path)
@@ -363,40 +372,161 @@ func coordinatorCombineDomain(a, b distribution.ValueDomain, union bool) (distri
 	return distribution.IntersectDomains(a, b)
 }
 
-func coordinatorHasPathComparison(e *sqlast.Expr) bool {
-	if e == nil {
-		return false
+// coordinatorImpliedConstantPredicates uses planner.EquivClasses to propagate
+// conjunctive column-equality constants across sources (for example
+// `WHERE a.id = b.id AND a.id = 42` => `b.id = 42`) so both sides prune shards.
+// Only top-level AND conjuncts and INNER JOIN ON equalities enter the
+// undirected equivalence graph; outer-join ON keys remain directional through
+// coordinatorEquivalentPath.
+func coordinatorImpliedConstantPredicates(
+	s *sqlast.SelectStmt,
+	predicates []coordinatorPredicate,
+	args []any,
+) []coordinatorPredicate {
+	if s == nil || len(s.From) == 0 || len(predicates) == 0 {
+		return nil
 	}
-	if e.RightPath != nil {
-		return true
+	eq := queryplanner.NewEquivClasses()
+	colIDs := make(map[string]queryplanner.ColumnID)
+	pathsByID := []*sqlast.PathExpr{nil}
+	internCol := func(path *sqlast.PathExpr) (queryplanner.ColumnID, bool) {
+		if path == nil || path.MergedUsing != 0 || len(path.Segments) == 0 ||
+			path.Source < 0 || path.Source >= len(s.From) {
+			return 0, false
+		}
+		key := strconv.Itoa(path.Source) + ":" + string(path.AppendPointer(nil))
+		if id, ok := colIDs[key]; ok {
+			return id, true
+		}
+		id := queryplanner.ColumnID(len(pathsByID))
+		pathsByID = append(pathsByID, path)
+		colIDs[key] = id
+		return id, true
 	}
-	if sqlast.NullSafePathComparison(e.ScalarLeft) != nil || sqlast.NullSafePathComparison(e.ScalarRight) != nil {
-		return true
-	}
-	if e.Subquery != nil {
-		found := false
-		_ = sqlast.WalkSelectStatements(e.Subquery, func(s *sqlast.SelectStmt) error {
-			// The graph walker owns recursion through child statements.
-			for _, expression := range []*sqlast.Expr{s.Where, s.Having} {
-				found = found || coordinatorLocalPathComparison(expression)
+
+	hasEquality := false
+	for i := 1; i < len(s.From); i++ {
+		if s.From[i].Join != sqlast.JoinInner || s.From[i].On == nil {
+			continue
+		}
+		for _, k := range s.From[i].On.Keys {
+			l, okL := internCol(k.Left)
+			r, okR := internCol(k.Right)
+			if okL && okR && l != r {
+				eq.AddEquality(l, r)
+				hasEquality = true
 			}
-			for _, ref := range s.From {
-				if ref.On != nil {
-					found = found || coordinatorLocalPathComparison(ref.On.Expr)
-				}
+		}
+	}
+
+	hasConstant := false
+	var walk func(*sqlast.Expr, int)
+	walk = func(e *sqlast.Expr, base int) {
+		if e == nil {
+			return
+		}
+		if e.Kind == sqlast.ExprAnd {
+			for _, kid := range e.Kids {
+				walk(kid, base)
 			}
-			return nil
+			return
+		}
+		if key, val, ok := sqlast.NullSafeEqualityPathOperand(e); ok {
+			if val.Kind == sqlast.OperandNull {
+				return
+			}
+			id, ok := internCol(key)
+			if !ok {
+				return
+			}
+			if val.Kind == sqlast.OperandParam {
+				val.Ordinal += base
+			}
+			if valJSON, ok := operandCanonicalJSON(val, args); ok {
+				eq.AddConstant(id, valJSON)
+				hasConstant = true
+			}
+			return
+		}
+		if e.Kind != sqlast.ExprCompare || e.Op != sqlast.OpEq || e.Negated ||
+			e.Subquery != nil || e.ScalarLeft != nil || e.ScalarRight != nil {
+			return
+		}
+		if e.RightPath != nil {
+			l, okL := internCol(e.Path)
+			r, okR := internCol(e.RightPath)
+			if okL && okR && l != r {
+				eq.AddEquality(l, r)
+				hasEquality = true
+			}
+			return
+		}
+		id, ok := internCol(e.Path)
+		if !ok {
+			return
+		}
+		val := e.Value
+		if val.Kind == sqlast.OperandParam {
+			val.Ordinal += base
+		}
+		if valJSON, ok := operandCanonicalJSON(val, args); ok {
+			eq.AddConstant(id, valJSON)
+			hasConstant = true
+		}
+	}
+	for _, p := range predicates {
+		walk(p.expr, p.base)
+	}
+	if !hasEquality || !hasConstant {
+		return nil
+	}
+
+	_, consts := eq.DeriveImpliedPredicates()
+	if len(consts) == 0 {
+		return nil
+	}
+	implied := make([]coordinatorPredicate, 0, len(consts))
+	for _, ic := range consts {
+		colIdx := int(ic.Column)
+		if colIdx <= 0 || colIdx >= len(pathsByID) || pathsByID[colIdx] == nil {
+			continue
+		}
+		operand, ok := canonicalJSONToOperand(ic.ConstantJSON)
+		if !ok {
+			continue
+		}
+		implied = append(implied, coordinatorPredicate{
+			expr: &sqlast.Expr{
+				Kind:   sqlast.ExprCompare,
+				Op:     sqlast.OpEq,
+				Path:   pathsByID[colIdx],
+				Value:  operand,
+				Column: -1,
+			},
+			base: 0,
 		})
-		if found {
-			return true
-		}
 	}
-	for _, child := range e.Kids {
-		if coordinatorHasPathComparison(child) {
-			return true
-		}
+	return implied
+}
+
+func canonicalJSONToOperand(canonical string) (sqlast.Operand, bool) {
+	if len(canonical) == 0 || canonical == "null" {
+		return sqlast.Operand{}, false
 	}
-	return false
+	switch canonical {
+	case "true":
+		return sqlast.Operand{Kind: sqlast.OperandBool, Bool: true}, true
+	case "false":
+		return sqlast.Operand{Kind: sqlast.OperandBool, Bool: false}, true
+	}
+	if canonical[0] == '"' {
+		var text string
+		if err := vibejson.Unmarshal(byteview.Bytes(canonical), &text); err != nil {
+			return sqlast.Operand{}, false
+		}
+		return sqlast.Operand{Kind: sqlast.OperandString, Text: text}, true
+	}
+	return sqlast.Operand{Kind: sqlast.OperandNumber, Text: canonical}, true
 }
 
 // Join equalities transfer finite key domains along legal null-preserving
@@ -455,21 +585,6 @@ func coordinatorExpressionBarrier(e *sqlast.Expr) bool {
 	}
 	for _, kid := range e.Kids {
 		if coordinatorExpressionBarrier(kid) {
-			return true
-		}
-	}
-	return false
-}
-
-func coordinatorLocalPathComparison(e *sqlast.Expr) bool {
-	if e == nil {
-		return false
-	}
-	if e.RightPath != nil {
-		return true
-	}
-	for _, kid := range e.Kids {
-		if coordinatorLocalPathComparison(kid) {
 			return true
 		}
 	}

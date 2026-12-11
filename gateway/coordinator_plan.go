@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +16,8 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 type coordinatorSourcePlan struct {
@@ -259,10 +263,10 @@ func coordinatorEquivContradictory(stmt *sqlast.SelectStmt, args []any) bool {
 	colIDs := make(map[string]queryplanner.ColumnID)
 	nextID := queryplanner.ColumnID(1)
 	internCol := func(path *sqlast.PathExpr) (queryplanner.ColumnID, bool) {
-		if path == nil || path.MergedUsing != 0 || len(path.Segments) != 1 {
+		if path == nil || path.MergedUsing != 0 || len(path.Segments) == 0 {
 			return 0, false
 		}
-		key := strconv.Itoa(path.Source) + ":" + path.Segments[0].Key
+		key := strconv.Itoa(path.Source) + ":" + string(path.AppendPointer(nil))
 		if id, ok := colIDs[key]; ok {
 			return id, true
 		}
@@ -291,6 +295,19 @@ func coordinatorEquivContradictory(stmt *sqlast.SelectStmt, args []any) bool {
 		if e.Kind == sqlast.ExprAnd {
 			for _, kid := range e.Kids {
 				walk(kid)
+			}
+			return
+		}
+		if key, val, ok := sqlast.NullSafeEqualityPathOperand(e); ok {
+			if val.Kind == sqlast.OperandNull {
+				return
+			}
+			id, ok := internCol(key)
+			if !ok {
+				return
+			}
+			if valJSON, ok := operandCanonicalJSON(val, args); ok {
+				eq.AddConstant(id, valJSON)
 			}
 			return
 		}
@@ -332,11 +349,11 @@ func coordinatorSelectHasAggregate(stmt *sqlast.SelectStmt) bool {
 func operandCanonicalJSON(op sqlast.Operand, args []any) (string, bool) {
 	switch op.Kind {
 	case sqlast.OperandString:
-		s, err := queryplanner.CanonicalScalarJSON(`"` + strings.ReplaceAll(strings.ReplaceAll(op.Text, `\`, `\\`), `"`, `\"`) + `"`)
+		s, err := queryplanner.CanonicalStatisticString(op.Text)
 		return s, err == nil
 	case sqlast.OperandNumber:
 		s, err := queryplanner.CanonicalScalarJSON(op.Text)
-		return s, err == nil
+		return s, err == nil && s != "null"
 	case sqlast.OperandBool:
 		if op.Bool {
 			return "true", true
@@ -348,44 +365,234 @@ func operandCanonicalJSON(op sqlast.Operand, args []any) (string, bool) {
 		}
 		switch v := args[op.Ordinal].(type) {
 		case string:
-			s, err := queryplanner.CanonicalScalarJSON(`"` + strings.ReplaceAll(strings.ReplaceAll(v, `\`, `\\`), `"`, `\"`) + `"`)
+			s, err := queryplanner.CanonicalStatisticString(v)
 			return s, err == nil
-		case int64:
-			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatInt(v, 10))
+		case *string:
+			if v == nil {
+				return "", false
+			}
+			s, err := queryplanner.CanonicalStatisticString(*v)
 			return s, err == nil
-		case int:
-			s, err := queryplanner.CanonicalScalarJSON(strconv.Itoa(v))
-			return s, err == nil
-		case float64:
-			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatFloat(v, 'g', -1, 64))
-			return s, err == nil
+		case []byte:
+			encoded, err := queryplanner.AppendCanonicalStatisticStringBytes(nil, v)
+			return string(encoded), err == nil
 		case bool:
 			if v {
 				return "true", true
 			}
 			return "false", true
+		case *bool:
+			if v == nil {
+				return "", false
+			}
+			if *v {
+				return "true", true
+			}
+			return "false", true
+		case query.Number:
+			s, err := queryplanner.CanonicalScalarJSON(string(v))
+			return s, err == nil && s != "null"
+		case *query.Number:
+			if v == nil {
+				return "", false
+			}
+			s, err := queryplanner.CanonicalScalarJSON(string(*v))
+			return s, err == nil && s != "null"
+		case vibejson.RawValue:
+			encoded, err := queryplanner.AppendCanonicalScalarJSON(nil, v.Src)
+			if err != nil || bytes.Equal(encoded, []byte("null")) {
+				return "", false
+			}
+			return string(encoded), true
+		case int:
+			s, err := queryplanner.CanonicalScalarJSON(strconv.Itoa(v))
+			return s, err == nil
+		case int8:
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatInt(int64(v), 10))
+			return s, err == nil
+		case int16:
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatInt(int64(v), 10))
+			return s, err == nil
+		case int32:
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatInt(int64(v), 10))
+			return s, err == nil
+		case int64:
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatInt(v, 10))
+			return s, err == nil
+		case *int64:
+			if v == nil {
+				return "", false
+			}
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatInt(*v, 10))
+			return s, err == nil
+		case uint:
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatUint(uint64(v), 10))
+			return s, err == nil
+		case uint8:
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatUint(uint64(v), 10))
+			return s, err == nil
+		case uint16:
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatUint(uint64(v), 10))
+			return s, err == nil
+		case uint32:
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatUint(uint64(v), 10))
+			return s, err == nil
+		case uint64:
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatUint(v, 10))
+			return s, err == nil
+		case float32:
+			f := float64(v)
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return "", false
+			}
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatFloat(f, 'g', -1, 32))
+			return s, err == nil
+		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return "", false
+			}
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatFloat(v, 'g', -1, 64))
+			return s, err == nil
+		case *float64:
+			if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
+				return "", false
+			}
+			s, err := queryplanner.CanonicalScalarJSON(strconv.FormatFloat(*v, 'g', -1, 64))
+			return s, err == nil
 		}
 	}
 	return "", false
 }
 
+// coordinatorCountTableRefs counts every physical collection reference across
+// the entire SelectStmt graph, including nested subqueries in WHERE, HAVING,
+// SELECT scalar/window/FILTER expressions, JOIN ON, ORDER BY, GROUP BY scalars,
+// CTEs, derived tables, and UNION/set branches.
+func coordinatorCountTableRefs(root *sqlast.SelectStmt) map[string]int {
+	counts := make(map[string]int)
+	seen := make(map[*sqlast.SelectStmt]bool)
+	var walkSelect func(*sqlast.SelectStmt)
+	var walkSet func(*sqlast.SetExpr)
+	var walkExpr func(*sqlast.Expr)
+	var walkScalar func(*sqlast.ScalarExpr)
+	var walkWindowSpec func(sqlast.WindowSpec)
+
+	walkScalar = func(s *sqlast.ScalarExpr) {
+		if s == nil {
+			return
+		}
+		walkScalar(s.Left)
+		walkScalar(s.Right)
+		walkScalar(s.Else)
+		for _, arm := range s.Whens {
+			walkExpr(arm.Predicate)
+			walkScalar(arm.Match)
+			walkScalar(arm.Result)
+		}
+	}
+	walkWindowSpec = func(spec sqlast.WindowSpec) {
+		for _, p := range spec.PartitionScalars {
+			walkScalar(p)
+		}
+		for _, o := range spec.OrderBy {
+			walkScalar(o.Scalar)
+		}
+	}
+	walkExpr = func(e *sqlast.Expr) {
+		if e == nil {
+			return
+		}
+		walkSelect(e.Subquery)
+		walkScalar(e.ScalarLeft)
+		walkScalar(e.ScalarRight)
+		for _, kid := range e.Kids {
+			walkExpr(kid)
+		}
+	}
+	walkSet = func(e *sqlast.SetExpr) {
+		if e == nil {
+			return
+		}
+		walkSelect(e.Select)
+		walkSelect(e.First)
+		if e.Table != nil {
+			ref := e.Table.Ref
+			if ref.Kind == sqlast.RelationCollection {
+				counts[ref.Name]++
+			} else {
+				walkSelect(ref.Query)
+			}
+		}
+		walkSet(e.Left)
+		walkSet(e.Right)
+		walkSet(e.Child)
+	}
+	walkSelect = func(s *sqlast.SelectStmt) {
+		if s == nil || seen[s] {
+			return
+		}
+		seen[s] = true
+		if s.With != nil {
+			for _, cte := range s.With.CTEs {
+				walkSelect(cte.Query)
+			}
+		}
+		if s.Set != nil {
+			walkSet(s.Set.Root)
+			return
+		}
+		for _, ref := range s.From {
+			if ref.Kind == sqlast.RelationCollection {
+				counts[ref.Name]++
+			} else {
+				walkSelect(ref.Query)
+			}
+			if ref.On != nil {
+				walkExpr(ref.On.Expr)
+			}
+		}
+		walkExpr(s.Where)
+		walkExpr(s.Having)
+		for _, c := range s.Columns {
+			walkScalar(c.Scalar)
+			walkExpr(c.AggFilter)
+			if c.Window != nil {
+				walkScalar(c.Window.ArgumentScalar)
+				walkWindowSpec(c.Window.Spec)
+			}
+		}
+		for _, w := range s.Windows {
+			walkWindowSpec(w.Spec)
+		}
+		for _, o := range s.OrderBy {
+			walkScalar(o.Scalar)
+		}
+		for _, gs := range s.GroupByScalarExprs() {
+			walkScalar(gs)
+		}
+	}
+	walkSelect(root)
+	return counts
+}
+
 // coordinatorLocalSourceFilters extracts provably safe single-table conjunctive
 // local predicates (including range, inequality, IN, and IS NULL / IS NOT NULL)
-// for direct shard pushdown. Tables that appear more than once (self-joins),
-// sit on the nullable side of an outer join, or participate in CTEs/set ops/
-// correlations are conservatively skipped.
+// for direct shard pushdown. Tables that appear more than once anywhere in the
+// statement (including self-joins and nested subqueries), sit on the nullable
+// side of an outer join, or participate in CTEs/set ops/correlations are
+// conservatively skipped.
 func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) map[string]coordinatorLocalFilter {
 	if stmt == nil || stmt.Set != nil || stmt.With != nil || stmt.Correlation != nil || stmt.Where == nil || len(stmt.From) == 0 {
 		return nil
 	}
-	// Count occurrences of every physical table and identify outer-nullable sources.
-	tableCount := make(map[string]int, len(stmt.From))
+	// Count occurrences of every physical table across the entire statement
+	// (including nested subqueries) and identify outer-nullable sources.
+	tableCount := coordinatorCountTableRefs(stmt)
 	nullable := make([]bool, len(stmt.From))
 	for i, ref := range stmt.From {
 		if ref.Kind != sqlast.RelationCollection || ref.Query != nil {
 			return nil
 		}
-		tableCount[ref.Name]++
 		if i > 0 {
 			switch ref.Join {
 			case sqlast.JoinLeft:
@@ -526,6 +733,8 @@ func operandToShardParam(op sqlast.Operand, args []any) (shardservice.Param, boo
 		return shardservice.StringParam(op.Text), true
 	case sqlast.OperandNumber:
 		return shardservice.NumberParam(op.Text), true
+	case sqlast.OperandBool:
+		return shardservice.BoolParam(op.Bool), true
 	case sqlast.OperandParam:
 		if op.Ordinal < 0 || op.Ordinal >= len(args) {
 			return shardservice.Param{}, false
@@ -533,12 +742,97 @@ func operandToShardParam(op sqlast.Operand, args []any) (shardservice.Param, boo
 		switch v := args[op.Ordinal].(type) {
 		case string:
 			return shardservice.StringParam(v), true
-		case int64:
-			return shardservice.NumberParam(strconv.FormatInt(v, 10)), true
+		case *string:
+			if v == nil {
+				return shardservice.Param{}, false
+			}
+			return shardservice.StringParam(*v), true
+		case []byte:
+			return shardservice.StringParam(string(v)), true
+		case bool:
+			return shardservice.BoolParam(v), true
+		case *bool:
+			if v == nil {
+				return shardservice.Param{}, false
+			}
+			return shardservice.BoolParam(*v), true
+		case query.Number:
+			raw := vibejson.RawValue{Src: byteview.Bytes(string(v))}
+			spelling, ok := raw.NumberBytes()
+			if !ok {
+				return shardservice.Param{}, false
+			}
+			return shardservice.NumberParam(string(spelling)), true
+		case *query.Number:
+			if v == nil {
+				return shardservice.Param{}, false
+			}
+			raw := vibejson.RawValue{Src: byteview.Bytes(string(*v))}
+			spelling, ok := raw.NumberBytes()
+			if !ok {
+				return shardservice.Param{}, false
+			}
+			return shardservice.NumberParam(string(spelling)), true
+		case vibejson.RawValue:
+			if spelling, ok := v.NumberBytes(); ok {
+				return shardservice.NumberParam(string(spelling)), true
+			}
+			canonical, err := queryplanner.AppendCanonicalScalarJSON(nil, v.Src)
+			if err != nil {
+				return shardservice.Param{}, false
+			}
+			switch {
+			case bytes.Equal(canonical, []byte("true")):
+				return shardservice.BoolParam(true), true
+			case bytes.Equal(canonical, []byte("false")):
+				return shardservice.BoolParam(false), true
+			case len(canonical) >= 2 && canonical[0] == '"':
+				var text string
+				if err := vibejson.Unmarshal(canonical, &text); err == nil {
+					return shardservice.StringParam(text), true
+				}
+			}
 		case int:
 			return shardservice.NumberParam(strconv.Itoa(v)), true
+		case int8:
+			return shardservice.NumberParam(strconv.FormatInt(int64(v), 10)), true
+		case int16:
+			return shardservice.NumberParam(strconv.FormatInt(int64(v), 10)), true
+		case int32:
+			return shardservice.NumberParam(strconv.FormatInt(int64(v), 10)), true
+		case int64:
+			return shardservice.NumberParam(strconv.FormatInt(v, 10)), true
+		case *int64:
+			if v == nil {
+				return shardservice.Param{}, false
+			}
+			return shardservice.NumberParam(strconv.FormatInt(*v, 10)), true
+		case uint:
+			return shardservice.NumberParam(strconv.FormatUint(uint64(v), 10)), true
+		case uint8:
+			return shardservice.NumberParam(strconv.FormatUint(uint64(v), 10)), true
+		case uint16:
+			return shardservice.NumberParam(strconv.FormatUint(uint64(v), 10)), true
+		case uint32:
+			return shardservice.NumberParam(strconv.FormatUint(uint64(v), 10)), true
+		case uint64:
+			return shardservice.NumberParam(strconv.FormatUint(v, 10)), true
+		case float32:
+			f := float64(v)
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return shardservice.Param{}, false
+			}
+			return shardservice.NumberParam(strconv.FormatFloat(f, 'g', -1, 32)), true
 		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return shardservice.Param{}, false
+			}
 			return shardservice.NumberParam(strconv.FormatFloat(v, 'g', -1, 64)), true
+		case *float64:
+			if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
+				return shardservice.Param{}, false
+			}
+			return shardservice.NumberParam(strconv.FormatFloat(*v, 'g', -1, 64)), true
 		}
 	}
 	return shardservice.Param{}, false

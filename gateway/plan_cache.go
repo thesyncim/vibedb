@@ -1,8 +1,10 @@
 package gateway
 
 import (
+	"hash/maphash"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -301,15 +303,17 @@ func (e *Executor) publishPhysical(
 }
 
 // distributedPlanCacheKey uniquely identifies a distributed physical plan
-// optimization context, including aggregate/GROUP BY shapes, target shards,
-// memory budgets, and stat constraints.
+// optimization context, including cluster/catalog identity, aggregate/GROUP BY
+// shapes, target shards, row/memory budgets, and stat constraints.
 type distributedPlanCacheKey struct {
+	catalogDigest           uint64
 	generation              uint64
 	table                   string
 	tablesDigest            uint64
 	routeKind               distribution.RouteKind
 	targetsDigest           uint64
 	targetCount             int
+	maxAggregateRows        uint64
 	maxAggregateBytes       uint64
 	maxWorkerAggregateBytes uint64
 	statDigest              uint64
@@ -326,12 +330,15 @@ type distributedPlanCacheSlot struct {
 	used     atomic.Uint32
 }
 
-// distributedPlanCache is a lock-free 4-way Clock-LRU cache used by
+// distributedPlanCache is a 4-way set-associative Clock-LRU cache used by
 // optimizeDistributedAccessPlan to cache physical plans for aggregate and
-// GROUP BY queries (as well as general distributed access plans) without
-// risking cross-profile or cross-partition admission leaks.
+// GROUP BY queries. Reads (get) are completely lock-free and zero-allocation;
+// cold writes (put) serialize per bucket so concurrent misses never insert
+// duplicate slots for the same key across ways.
 type distributedPlanCache struct {
-	buckets [executorPlanCacheBuckets][executorPlanCacheWays]atomic.Pointer[distributedPlanCacheSlot]
+	buckets  [executorPlanCacheBuckets][executorPlanCacheWays]atomic.Pointer[distributedPlanCacheSlot]
+	bucketMu [executorPlanCacheBuckets]sync.Mutex
+	hands    [executorPlanCacheBuckets]uint8 // guarded by bucketMu[bucketIdx]
 }
 
 var sharedAggregatePlanCache distributedPlanCache
@@ -343,12 +350,14 @@ func (k distributedPlanCacheKey) hash() uint64 {
 	)
 	mix := func(h, v uint64) uint64 { return (h ^ v) * prime64 }
 	h := uint64(offset64)
+	h = mix(h, k.catalogDigest)
 	h = mix(h, k.generation)
 	h = mix(h, planCacheHashString(k.table))
 	h = mix(h, k.tablesDigest)
 	h = mix(h, uint64(k.routeKind))
 	h = mix(h, k.targetsDigest)
 	h = mix(h, uint64(k.targetCount))
+	h = mix(h, k.maxAggregateRows)
 	h = mix(h, k.maxAggregateBytes)
 	h = mix(h, k.maxWorkerAggregateBytes)
 	h = mix(h, k.statDigest)
@@ -361,6 +370,44 @@ func (k distributedPlanCacheKey) hash() uint64 {
 	h ^= h >> 33
 	h *= 0xff51afd7ed558ccd
 	h ^= h >> 33
+	return h
+}
+
+// snapshotCatalogDigest derives an immutable, allocation-free cluster and
+// distribution identity digest without retaining *Snapshot pointers in the
+// process-global aggregate plan cache.
+func snapshotCatalogDigest(snap *Snapshot, route distribution.Route) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	mix := func(v uint64) { h = (h ^ v) * prime64 }
+	if snap != nil {
+		var zeroSeed maphash.Seed
+		if snap.planSeed != zeroSeed {
+			mix(maphash.String(snap.planSeed, string(route.Distribution)))
+			mix(maphash.String(snap.planSeed, "catalog"))
+		}
+		mix(uint64(len(snap.config.Distributions)))
+		mix(uint64(len(snap.replicatedShards)))
+		for i := range route.Targets {
+			if rs, ok := snap.replicatedShardAt(route.Distribution, route.Targets[i].Shard); ok {
+				mix(1)
+				for _, b := range rs.group.GroupID {
+					mix(uint64(b))
+				}
+				for _, b := range rs.group.ShardIncarnation {
+					mix(uint64(b))
+				}
+				mix(uint64(rs.allocation))
+			} else {
+				mix(0)
+			}
+		}
+	}
+	mix(planCacheHashString(string(route.Distribution)))
+	mix(uint64(route.RoutingVersion))
 	return h
 }
 
@@ -383,26 +430,45 @@ func (c *distributedPlanCache) put(key distributedPlanCacheKey, physical *queryp
 		return
 	}
 	key.table = strings.Clone(key.table)
-	bucket := &c.buckets[key.hash()&(executorPlanCacheBuckets-1)]
+	bucketIdx := key.hash() & (executorPlanCacheBuckets - 1)
 	ns := &distributedPlanCacheSlot{key: key, physical: physical, planning: planning}
 	ns.used.Store(1)
+
+	c.bucketMu[bucketIdx].Lock()
+	defer c.bucketMu[bucketIdx].Unlock()
+
+	bucket := &c.buckets[bucketIdx]
+	targetWay := -1
 	for i := range executorPlanCacheWays {
 		cur := bucket[i].Load()
-		if cur == nil || cur.key == key {
-			bucket[i].Store(ns)
-			return
+		if cur == nil {
+			if targetWay < 0 {
+				targetWay = i
+			}
+			continue
+		}
+		if cur.key == key {
+			targetWay = i
+			break
 		}
 	}
-	// Clock sweep over 4 ways.
-	for step := 0; step < executorPlanCacheWays*2; step++ {
-		way := step & (executorPlanCacheWays - 1)
-		cur := bucket[way].Load()
-		if cur == nil || cur.used.Swap(0) == 0 {
-			bucket[way].Store(ns)
-			return
+	if targetWay < 0 {
+		// Bucket is full: 2-pass Clock-LRU sweep starting from the bucket hand.
+		hand := int(c.hands[bucketIdx])
+		for step := 0; step < executorPlanCacheWays*2; step++ {
+			way := (hand + step) & (executorPlanCacheWays - 1)
+			cur := bucket[way].Load()
+			if cur == nil || cur.used.Swap(0) == 0 {
+				targetWay = way
+				break
+			}
 		}
+		if targetWay < 0 {
+			targetWay = hand
+		}
+		c.hands[bucketIdx] = uint8((targetWay + 1) & (executorPlanCacheWays - 1))
 	}
-	bucket[0].Store(ns)
+	bucket[targetWay].Store(ns)
 }
 
 func targetsDigest(targets []distribution.Target) uint64 {
