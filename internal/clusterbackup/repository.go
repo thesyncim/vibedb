@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
 	"io/fs"
 	"math"
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -54,16 +57,18 @@ type backupRecord struct {
 }
 
 type BackupRepository struct {
-	mu        sync.RWMutex
-	root      *os.Root
-	lock      *os.File
-	limits    RepositoryLimits
-	records   map[[sha256.Size]byte]backupRecord
-	artifacts int
-	diskBytes uint64
-	closed    bool
-	failed    bool
-	fault     func(repositoryFault) error
+	mu              sync.RWMutex
+	root            *os.Root
+	lock            *os.File
+	limits          RepositoryLimits
+	records         map[[sha256.Size]byte]backupRecord
+	artifacts       int
+	diskBytes       uint64
+	stagedDiskBytes uint64
+	draftSeq        atomic.Uint64
+	closed          bool
+	failed          bool
+	fault           func(repositoryFault) error
 }
 
 type repositoryFault uint8
@@ -72,38 +77,174 @@ const (
 	faultAfterArtifactsSync repositoryFault = iota + 1
 	faultAfterCertificateRename
 	faultAfterReleaseRename
+	faultBeforeSidecarWrite
+	faultAfterSidecarBeforeCertificate
 )
 
 // PublishedArtifact is an independently opened exact artifact view. Closing
-// the repository does not invalidate an already opened view.
+// the repository does not invalidate an already opened view. Bytes are
+// streamed directly from the file descriptor and authenticated with SHA-256
+// and exact length/EOF verification; any corruption, truncation, or trailing
+// bytes fail closed before EOF is reported.
 type PublishedArtifact struct {
-	file      *os.File
-	remaining uint64
+	file          *os.File
+	hash          hash.Hash
+	expectedHash  [sha256.Size]byte
+	expectedBytes uint64
+	readBytes     uint64
+	remaining     uint64
+	digest        [sha256.Size]byte
+	verified      bool
+	verifyErr     error
+}
+
+func newPublishedArtifact(file *os.File, cut GroupCut) *PublishedArtifact {
+	return &PublishedArtifact{
+		file:          file,
+		hash:          sha256.New(),
+		expectedHash:  cut.ArtifactHash,
+		expectedBytes: cut.ArtifactBytes,
+		remaining:     cut.ArtifactBytes,
+	}
+}
+
+func (a *PublishedArtifact) verifiedDigest() ([sha256.Size]byte, uint64, bool) {
+	if a == nil || !a.verified || a.verifyErr != nil {
+		return [sha256.Size]byte{}, 0, false
+	}
+	return a.digest, a.readBytes, true
 }
 
 func (a *PublishedArtifact) Read(dst []byte) (int, error) {
-	if a == nil || a.file == nil || a.remaining == 0 {
+	if a == nil {
 		return 0, io.EOF
+	}
+	if a.verifyErr != nil {
+		return 0, a.verifyErr
+	}
+	if a.file == nil {
+		return 0, io.EOF
+	}
+	if a.remaining == 0 {
+		if a.verified {
+			return 0, io.EOF
+		}
+		if err := a.finalizeVerification(false); err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	if len(dst) == 0 {
+		return 0, nil
 	}
 	if uint64(len(dst)) > a.remaining {
 		dst = dst[:a.remaining]
 	}
 	n, err := a.file.Read(dst)
-	a.remaining -= uint64(n)
-	if err == nil && a.remaining == 0 {
-		err = io.EOF
+	if n > 0 {
+		a.remaining -= uint64(n)
+		a.readBytes += uint64(n)
+		if a.hash != nil {
+			_, _ = a.hash.Write(dst[:n])
+		}
 	}
-	return n, err
+	if err != nil && !errors.Is(err, io.EOF) {
+		a.verifyErr = errors.Join(ErrRepository, ErrArtifactEvidence, err)
+		return 0, a.verifyErr
+	}
+	if a.remaining > 0 {
+		if errors.Is(err, io.EOF) {
+			a.verifyErr = errors.Join(ErrRepository, ErrArtifactEvidence, io.ErrUnexpectedEOF)
+			return 0, a.verifyErr
+		}
+		return n, nil
+	}
+	if verifyErr := a.finalizeVerification(errors.Is(err, io.EOF)); verifyErr != nil {
+		return 0, verifyErr
+	}
+	return n, io.EOF
+}
+
+func (a *PublishedArtifact) finalizeVerification(sawEOF bool) error {
+	if a.verifyErr != nil {
+		return a.verifyErr
+	}
+	if a.verified {
+		return nil
+	}
+	if a.hash == nil || a.readBytes != a.expectedBytes {
+		a.verifyErr = errors.Join(ErrRepository, ErrArtifactEvidence)
+		return a.verifyErr
+	}
+	if !sawEOF {
+		var probe [1]byte
+		extraN, extraErr := a.file.Read(probe[:])
+		if extraN != 0 || !errors.Is(extraErr, io.EOF) {
+			a.verifyErr = errors.Join(ErrRepository, ErrArtifactEvidence, extraErr)
+			return a.verifyErr
+		}
+	}
+	copy(a.digest[:], a.hash.Sum(nil))
+	if a.digest != a.expectedHash {
+		a.verifyErr = errors.Join(ErrRepository, ErrArtifactEvidence)
+		return a.verifyErr
+	}
+	a.verified = true
+	return nil
 }
 
 func (a *PublishedArtifact) Close() error {
-	if a == nil || a.file == nil {
+	if a == nil {
 		return nil
+	}
+	if a.file == nil {
+		return a.verifyErr
 	}
 	err := a.file.Close()
 	a.file = nil
 	a.remaining = 0
-	return err
+	return errors.Join(err, a.verifyErr)
+}
+
+func cloneCertificate(certificate Certificate) Certificate {
+	result := certificate
+	result.Groups = append([]GroupCut(nil), result.Groups...)
+	return result
+}
+
+func (r *BackupRepository) nextDraftID(operation [sha256.Size]byte) [sha256.Size]byte {
+	seq := r.draftSeq.Add(1)
+	var input [sha256.Size + 8]byte
+	copy(input[:sha256.Size], operation[:])
+	binary.BigEndian.PutUint64(input[sha256.Size:], seq)
+	return sha256.Sum256(input[:])
+}
+
+func (r *BackupRepository) reserveStagedBytes(n uint64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.failed {
+		return ErrRepository
+	}
+	used := r.diskBytes + r.stagedDiskBytes
+	if used > r.limits.MaxDiskBytes || n > r.limits.MaxDiskBytes-used {
+		return ErrBound
+	}
+	r.stagedDiskBytes += n
+	return nil
+}
+
+func (r *BackupRepository) releaseStagedBytes(n uint64) {
+	if n == 0 {
+		return
+	}
+	r.mu.Lock()
+	if n >= r.stagedDiskBytes {
+		r.stagedDiskBytes = 0
+	} else {
+		r.stagedDiskBytes -= n
+	}
+	r.mu.Unlock()
 }
 
 func OpenBackupRepository(path string, limits RepositoryLimits) (*BackupRepository, error) {
@@ -454,7 +595,8 @@ func (r *BackupRepository) Publish(certificate Certificate, artifacts ...Artifac
 		}
 		need += cut.ArtifactBytes
 	}
-	if need > r.limits.MaxDiskBytes-r.diskBytes {
+	usedDisk := r.diskBytes + r.stagedDiskBytes
+	if usedDisk > r.limits.MaxDiskBytes || need > r.limits.MaxDiskBytes-usedDisk {
 		return ErrBound
 	}
 	cleanup := true
@@ -522,7 +664,7 @@ func (r *BackupRepository) Publish(certificate Certificate, artifacts ...Artifac
 		r.failed = true
 		return err
 	}
-	r.records[certificate.Digest] = backupRecord{certificate: certificate, rawBytes: need}
+	r.records[certificate.Digest] = backupRecord{certificate: cloneCertificate(certificate), rawBytes: need}
 	r.artifacts += len(artifacts)
 	r.diskBytes += need
 	return nil
@@ -554,9 +696,7 @@ func (r *BackupRepository) Certificate(digest [sha256.Size]byte) (Certificate, e
 	if r.closed || r.failed || !ok {
 		return Certificate{}, ErrNotFound
 	}
-	result := record.certificate
-	result.Groups = append([]GroupCut(nil), result.Groups...)
-	return result, nil
+	return cloneCertificate(record.certificate), nil
 }
 
 func (r *BackupRepository) OpenArtifact(digest [sha256.Size]byte, index int) (*PublishedArtifact, error) {
@@ -564,24 +704,23 @@ func (r *BackupRepository) OpenArtifact(digest [sha256.Size]byte, index int) (*P
 		return nil, ErrRepository
 	}
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	record, ok := r.records[digest]
 	if r.closed || r.failed || !ok || index < 0 || index >= len(record.certificate.Groups) {
+		r.mu.RUnlock()
 		return nil, ErrNotFound
 	}
+	cut := record.certificate.Groups[index]
 	file, err := openBackupRegular(r.root, artifactName(digest, index), os.O_RDONLY, 0)
+	r.mu.RUnlock()
 	if err != nil {
 		return nil, errors.Join(ErrRepository, err)
 	}
-	if _, err = verifyArtifact(file, record.certificate.Groups[index]); err != nil {
+	info, statErr := file.Stat()
+	if statErr != nil || !info.Mode().IsRegular() || info.Size() < 0 || uint64(info.Size()) != cut.ArtifactBytes {
 		_ = file.Close()
-		return nil, errors.Join(ErrRepository, err)
+		return nil, errors.Join(ErrRepository, ErrArtifactEvidence, statErr)
 	}
-	if _, err = file.Seek(0, io.SeekStart); err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	return &PublishedArtifact{file: file, remaining: record.certificate.Groups[index].ArtifactBytes}, nil
+	return newPublishedArtifact(file, cut), nil
 }
 
 // OpenBackupArtifact implements ArtifactSource without allowing a restore
@@ -598,8 +737,8 @@ func (r *BackupRepository) OpenBackupArtifact(ctx context.Context, operation [sh
 		return nil, cause
 	}
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	if r.closed || r.failed {
+		r.mu.RUnlock()
 		return nil, ErrRepository
 	}
 	var digest [sha256.Size]byte
@@ -616,25 +755,36 @@ func (r *BackupRepository) OpenBackupArtifact(ctx context.Context, operation [sh
 		}
 	}
 	if matches != 1 {
+		r.mu.RUnlock()
 		return nil, ErrNotFound
 	}
 	record := r.records[digest]
-	if _, _, sidecarErr := r.verifyConsistentSidecarLocked(record); sidecarErr != nil {
+	cut := record.certificate.Groups[index]
+	sidecarFile, sidecarMissing, sidecarOpenErr := openBackupSidecarOptional(r.root, consistentSidecarName(digest))
+	var file *os.File
+	var openErr error
+	if sidecarOpenErr == nil {
+		file, openErr = openBackupRegular(r.root, artifactName(digest, index), os.O_RDONLY, 0)
+	}
+	r.mu.RUnlock()
+	if sidecarOpenErr != nil {
+		return nil, errors.Join(ErrRepository, sidecarOpenErr)
+	}
+	if _, _, sidecarErr := verifyOpenedConsistentSidecar(sidecarFile, sidecarMissing, record); sidecarErr != nil {
+		if file != nil {
+			_ = file.Close()
+		}
 		return nil, errors.Join(ErrRepository, sidecarErr)
 	}
-	file, err := openBackupRegular(r.root, artifactName(digest, index), os.O_RDONLY, 0)
-	if err != nil {
-		return nil, errors.Join(ErrRepository, err)
+	if openErr != nil {
+		return nil, errors.Join(ErrRepository, openErr)
 	}
-	if _, err = verifyArtifact(file, record.certificate.Groups[index]); err != nil {
+	info, statErr := file.Stat()
+	if statErr != nil || !info.Mode().IsRegular() || info.Size() < 0 || uint64(info.Size()) != cut.ArtifactBytes {
 		_ = file.Close()
-		return nil, errors.Join(ErrRepository, err)
+		return nil, errors.Join(ErrRepository, ErrArtifactEvidence, statErr)
 	}
-	if _, err = file.Seek(0, io.SeekStart); err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	return &PublishedArtifact{file: file, remaining: record.certificate.Groups[index].ArtifactBytes}, nil
+	return newPublishedArtifact(file, cut), nil
 }
 
 // BackupSummary describes one published backup without exposing a path.

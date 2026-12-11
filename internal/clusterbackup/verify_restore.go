@@ -52,7 +52,9 @@ func (reader *countedHashReader) Read(dst []byte) (int, error) {
 	count, err := reader.source.Read(dst)
 	if count > 0 {
 		reader.bytes += uint64(count)
-		_, _ = reader.hash.Write(dst[:count])
+		if reader.hash != nil {
+			_, _ = reader.hash.Write(dst[:count])
+		}
 		if reader.bytes > reader.maximum {
 			return count, ErrRestoreVerify
 		}
@@ -90,7 +92,15 @@ func VerifyRestoreArtifacts(ctx context.Context, certificate Certificate,
 		if err != nil || artifact == nil {
 			return RestoreStagingPermit{}, errors.Join(ErrRestoreVerify, err)
 		}
-		digest := sha256.New()
+		var (
+			digest    hash.Hash
+			published *PublishedArtifact
+		)
+		if pa, ok := artifact.(*PublishedArtifact); ok {
+			published = pa
+		} else {
+			digest = sha256.New()
+		}
 		reader := &countedHashReader{source: artifact, hash: digest, maximum: options.MaxArtifactBytes}
 		manifest, verifyErr := verifySnapshotArtifact(reader,
 			replicatedstate.SnapshotArtifactCallbacks{PayloadBuffer: options.PayloadBuffer})
@@ -99,7 +109,15 @@ func VerifyRestoreArtifacts(ctx context.Context, certificate Certificate,
 			return RestoreStagingPermit{}, errors.Join(ErrRestoreVerify, verifyErr, closeErr)
 		}
 		var artifactHash [sha256.Size]byte
-		copy(artifactHash[:], digest.Sum(nil))
+		if published != nil {
+			verifiedHash, verifiedBytes, ok := published.verifiedDigest()
+			if !ok || verifiedBytes != expected.ArtifactBytes {
+				return RestoreStagingPermit{}, ErrRestoreVerify
+			}
+			artifactHash = verifiedHash
+		} else {
+			copy(artifactHash[:], digest.Sum(nil))
+		}
 		cut, err := GroupCutFromVerifiedArtifact(expected.SourceMember, manifest, artifactHash, reader.bytes)
 		if err != nil || cut != expected {
 			return RestoreStagingPermit{}, errors.Join(ErrRestoreVerify, err)

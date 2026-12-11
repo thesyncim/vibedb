@@ -43,8 +43,11 @@ func ExportLinearizableGroupCut(destination io.Writer, snapshot *replicatedstate
 		publication.Applied != fence.Applied || !slices.Contains(publication.ConfState.GetVoters(), sourceMember) {
 		return GroupCut{}, replicatedstate.SnapshotArtifactManifest{}, ErrArtifactEvidence
 	}
-	options := replicatedstate.SnapshotArtifactOptions{TargetChunkBytes: chunkBytes,
-		PayloadBuffer: payloadBuffer[:0]}
+	options := replicatedstate.SnapshotArtifactOptions{
+		TargetChunkBytes: chunkBytes,
+		PayloadBuffer:    payloadBuffer[:0],
+		CompressLZ4:      true,
+	}
 	if err := replicatedstate.ValidateSnapshotArtifactOptions(options); err != nil {
 		return GroupCut{}, replicatedstate.SnapshotArtifactManifest{}, err
 	}
