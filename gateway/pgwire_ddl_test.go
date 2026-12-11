@@ -154,6 +154,7 @@ func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
 		`CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER NOT NULL, s TEXT, amount NUMERIC)`,
 		`CREATE TABLE t (id TEXT, n INTEGER, PRIMARY KEY (id))`,
 		`CREATE TABLE t (id TEXT PRIMARY KEY, s TEXT DEFAULT 'x')`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, s INTEGER DEFAULT nextval('t_s_seq'))`,
 		`CREATE TABLE t (id TEXT PRIMARY KEY, c INTEGER CHECK (c > 0))`,
 		`CREATE TABLE t (id TEXT PRIMARY KEY, c INTEGER DEFAULT 10, CHECK (c > 0))`,
 		`CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER, g INTEGER GENERATED ALWAYS AS (n * 2) STORED)`,
@@ -175,7 +176,7 @@ func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
 		`ALTER TABLE t DROP CONSTRAINT k`,
 	}
 	refused := []string{
-		`CREATE TABLE t (id TEXT PRIMARY KEY, s INTEGER DEFAULT nextval('t_s_seq'))`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, s INTEGER DEFAULT currval('t_s_seq'))`,
 		`CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))`,
 		`CREATE TABLE t (a TEXT, b INTEGER, PRIMARY KEY (a, b))`,
 		`CREATE TABLE t (id TEXT)`,

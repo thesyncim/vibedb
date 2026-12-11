@@ -2,7 +2,10 @@ package driver
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
+	"sync"
+	"weak"
 
 	"github.com/thesyncim/vibedb/query"
 	vibesql "github.com/thesyncim/vibedb/sql"
@@ -24,13 +27,15 @@ type ClusterForeignKey struct {
 // ALWAYS AS (...) STORED, CHECK, and FOREIGN KEY metadata for a replicated
 // cluster table's CREATE TABLE declaration.
 type ClusterTableConstraints struct {
-	meta         *tableMeta
-	hasDefault   bool
-	hasIdentity  bool
-	hasGenerated bool
-	hasCheck     bool
-	fks          []ClusterForeignKey
-	autoPaths    map[string]struct{} // JSON pointers with DEFAULT or SERIAL/IDENTITY
+	meta          *tableMeta
+	hasDefault    bool
+	hasIdentity   bool
+	hasGenerated  bool
+	hasCheck      bool
+	hasSeqDefault bool                // explicit DEFAULT calling nextval(...)
+	identitySeqs  map[string]struct{} // SERIAL/IDENTITY implicit sequence names
+	fks           []ClusterForeignKey
+	autoPaths     map[string]struct{} // JSON pointers with DEFAULT or SERIAL/IDENTITY
 }
 
 // CompileClusterTableConstraints compiles all column DEFAULT, SERIAL/IDENTITY,
@@ -61,13 +66,21 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		fks = append(fks, fk)
 	}
 	var autoPaths map[string]struct{}
+	var identitySeqs map[string]struct{}
 	hasGenerated := false
 	hasIdentity := false
+	hasSeqDefault := false
 	markAuto := func(ptr string) {
 		if autoPaths == nil {
 			autoPaths = make(map[string]struct{}, 2)
 		}
 		autoPaths[ptr] = struct{}{}
+	}
+	markIdentitySeq := func(seqName string) {
+		if identitySeqs == nil {
+			identitySeqs = make(map[string]struct{}, 1)
+		}
+		identitySeqs[seqName] = struct{}{}
 	}
 	for _, col := range ct.Columns {
 		if col.Path != nil {
@@ -78,6 +91,9 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 			include := false
 			if col.HasDefault && strings.TrimSpace(col.DefaultSQL) != "" {
 				f.DefaultSQL = col.DefaultSQL
+				if containsSQLFuncCall(strings.ToLower(col.DefaultSQL), "nextval") {
+					hasSeqDefault = true
+				}
 				markAuto(ptr)
 				include = true
 			}
@@ -85,12 +101,14 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 				seqName := ct.Table + "_" + colName + "_seq"
 				f.IdentitySequence = seqName
 				f.DefaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
+				markIdentitySeq(seqName)
 				hasIdentity = true
 				markAuto(ptr)
 				include = true
 			} else if col.Identity != vibesql.IdentityNone {
 				seqName := ct.Table + "_" + colName + "_seq"
 				f.IdentitySequence = seqName
+				markIdentitySeq(seqName)
 				if col.Identity == vibesql.IdentityAlways {
 					f.Identity = "always"
 				} else {
@@ -156,13 +174,15 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		}
 	}
 	return &ClusterTableConstraints{
-		meta:         meta,
-		hasDefault:   len(cc.defaults) != 0,
-		hasIdentity:  hasIdentity,
-		hasGenerated: hasGenerated,
-		hasCheck:     len(cc.checks) != 0,
-		fks:          fks,
-		autoPaths:    autoPaths,
+		meta:          meta,
+		hasDefault:    len(cc.defaults) != 0,
+		hasIdentity:   hasIdentity,
+		hasGenerated:  hasGenerated,
+		hasCheck:      len(cc.checks) != 0,
+		hasSeqDefault: hasSeqDefault,
+		identitySeqs:  identitySeqs,
+		fks:           fks,
+		autoPaths:     autoPaths,
 	}, nil
 }
 
@@ -233,6 +253,103 @@ func (c *ClusterTableConstraints) ApplyDefaults(document []byte, maxDocumentByte
 	return c.ApplyDefaultsWithIdentity(document, maxDocumentBytes, vibesql.InsertOverridingNone, nil)
 }
 
+var (
+	clusterSeqMu        sync.RWMutex
+	clusterSeqProviders = make(map[weak.Pointer[ClusterIDGenerator]]query.SequenceProvider)
+)
+
+// BindClusterSequenceProvider associates a distributed cluster sequence
+// provider with idGen so explicit DEFAULT nextval('seq') expressions evaluated
+// through ApplyDefaultsWithIdentity resolve against standalone cluster
+// sequences while SERIAL and IDENTITY columns continue using idGen. Passing a
+// nil provider clears the binding. Entries are automatically removed when
+// idGen is garbage-collected.
+func BindClusterSequenceProvider(idGen *ClusterIDGenerator, provider query.SequenceProvider) {
+	if idGen == nil {
+		return
+	}
+	key := weak.Make(idGen)
+	clusterSeqMu.Lock()
+	if provider == nil {
+		delete(clusterSeqProviders, key)
+		clusterSeqMu.Unlock()
+		return
+	}
+	_, existed := clusterSeqProviders[key]
+	clusterSeqProviders[key] = provider
+	clusterSeqMu.Unlock()
+	if !existed {
+		runtime.AddCleanup(idGen, func(k weak.Pointer[ClusterIDGenerator]) {
+			clusterSeqMu.Lock()
+			delete(clusterSeqProviders, k)
+			clusterSeqMu.Unlock()
+		}, key)
+	}
+}
+
+func lookupClusterSequenceProvider(idGen *ClusterIDGenerator) query.SequenceProvider {
+	if idGen == nil {
+		return nil
+	}
+	key := weak.Make(idGen)
+	clusterSeqMu.RLock()
+	provider := clusterSeqProviders[key]
+	clusterSeqMu.RUnlock()
+	return provider
+}
+
+type clusterSeqDispatchProvider struct {
+	identitySeqs map[string]struct{}
+	idGen        query.SequenceProvider
+	sequences    query.SequenceProvider
+}
+
+func (p *clusterSeqDispatchProvider) NextVal(name string) (int64, error) {
+	if _, isIdentity := p.identitySeqs[name]; isIdentity && p.idGen != nil {
+		return p.idGen.NextVal(name)
+	}
+	if p.sequences != nil {
+		return p.sequences.NextVal(name)
+	}
+	return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
+}
+
+func (p *clusterSeqDispatchProvider) CurrVal(name string) (int64, error) {
+	if p.sequences != nil {
+		return p.sequences.CurrVal(name)
+	}
+	return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
+}
+
+func (p *clusterSeqDispatchProvider) SetVal(name string, value int64, isCalled bool) (int64, error) {
+	if p.sequences != nil {
+		return p.sequences.SetVal(name, value, isCalled)
+	}
+	return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
+}
+
+func (p *clusterSeqDispatchProvider) LastVal() (int64, error) {
+	if p.sequences != nil {
+		return p.sequences.LastVal()
+	}
+	return 0, fmt.Errorf("%w: lastval is not yet defined in this session", ErrSequenceStateNotInitialized)
+}
+
+func (c *ClusterTableConstraints) resolveSequenceProvider(seqProvider query.SequenceProvider) query.SequenceProvider {
+	if !c.hasSeqDefault {
+		return seqProvider
+	}
+	idGen, ok := seqProvider.(*ClusterIDGenerator)
+	if !ok || idGen == nil {
+		return seqProvider
+	}
+	return &clusterSeqDispatchProvider{
+		identitySeqs: c.identitySeqs,
+		idGen:        idGen,
+		sequences:    lookupClusterSequenceProvider(idGen),
+	}
+}
+
 // ApplyDefaultsWithIdentity injects DEFAULT, SERIAL/IDENTITY (using
 // seqProvider), and GENERATED ALWAYS AS (...) STORED values on INSERT,
 // enforcing OVERRIDING SYSTEM VALUE on GENERATED ALWAYS AS IDENTITY columns.
@@ -245,7 +362,8 @@ func (c *ClusterTableConstraints) ApplyDefaultsWithIdentity(
 	if c == nil || (!c.hasDefault && !c.hasIdentity && !c.hasGenerated) {
 		return document, nil
 	}
-	return applyColumnDefaultsAndIdentity(document, c.meta, maxDocumentBytes, overriding, seqProvider)
+	resolved := c.resolveSequenceProvider(seqProvider)
+	return applyColumnDefaultsAndIdentity(document, c.meta, maxDocumentBytes, overriding, resolved)
 }
 
 // ApplyGenerated recomputes all GENERATED ALWAYS AS (...) STORED columns on
@@ -281,6 +399,51 @@ func (c *ClusterTableConstraints) ValidateCheck(document []byte) error {
 	return validateCheckConstraints(c.meta, document)
 }
 
+type dryRunSequenceProvider struct{}
+
+func (dryRunSequenceProvider) NextVal(name string) (int64, error) {
+	if strings.TrimSpace(name) == "" {
+		return 0, fmt.Errorf("%w: empty sequence name", ErrInvalidSequenceDefinition)
+	}
+	return 1, nil
+}
+
+func (dryRunSequenceProvider) CurrVal(string) (int64, error) {
+	return 0, fmt.Errorf("currval() is not supported in column DEFAULT")
+}
+
+func (dryRunSequenceProvider) SetVal(string, int64, bool) (int64, error) {
+	return 0, fmt.Errorf("setval() is not supported in column DEFAULT")
+}
+
+func (dryRunSequenceProvider) LastVal() (int64, error) {
+	return 0, fmt.Errorf("lastval() is not supported in column DEFAULT")
+}
+
+func isSeqFuncIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func containsSQLFuncCall(lower, name string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(lower[offset:], name)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		beforeOK := pos == 0 || !isSeqFuncIdentByte(lower[pos-1])
+		after := pos + len(name)
+		for after < len(lower) && (lower[after] == ' ' || lower[after] == '\t' || lower[after] == '\n' || lower[after] == '\r') {
+			after++
+		}
+		if beforeOK && after < len(lower) && lower[after] == '(' {
+			return true
+		}
+		offset = pos + len(name)
+	}
+}
+
 func validateClusterDefaultExpression(text string, pos int, column *vibesql.ColumnDef) error {
 	refuse := func(reason string) error {
 		return vibesql.NewFeatureNotSupportedError(text, pos, reason)
@@ -293,14 +456,19 @@ func validateClusterDefaultExpression(text string, pos int, column *vibesql.Colu
 		return refuse("empty column DEFAULT is not supported on the cluster endpoint")
 	}
 	lower := strings.ToLower(defaultSQL)
-	if strings.Contains(lower, "nextval(") || strings.Contains(lower, "currval(") ||
-		strings.Contains(lower, "lastval(") || strings.Contains(lower, "setval(") {
-		return refuse("sequence-backed column DEFAULT is not supported on the cluster endpoint: distributed sequences are not supported")
+	if containsSQLFuncCall(lower, "currval") ||
+		containsSQLFuncCall(lower, "lastval") ||
+		containsSQLFuncCall(lower, "setval") {
+		return refuse("sequence-backed column DEFAULT (" + defaultSQL + ") is not supported on the cluster endpoint: only nextval() is supported in DEFAULT")
 	}
 	if _, ok := parseStaticDefaultLiteralJSON(defaultSQL); ok {
 		return nil
 	}
-	if _, err := evalDefaultExpressionJSON(defaultSQL, 64*1024, nil); err != nil {
+	var seqProvider query.SequenceProvider
+	if containsSQLFuncCall(lower, "nextval") {
+		seqProvider = dryRunSequenceProvider{}
+	}
+	if _, err := evalDefaultExpressionJSON(defaultSQL, 64*1024, seqProvider); err != nil {
 		return refuse("column DEFAULT (" + defaultSQL + ") is not supported on the cluster endpoint: " + err.Error())
 	}
 	return nil

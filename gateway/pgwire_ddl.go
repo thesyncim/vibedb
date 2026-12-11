@@ -18,7 +18,8 @@ import (
 func postgresDDLKind(kind sqlast.Kind) bool {
 	switch kind {
 	case sqlast.KindCreateTable, sqlast.KindDropTable, sqlast.KindCreateIndex, sqlast.KindAlterTable,
-		sqlast.KindDropIndex, sqlast.KindTruncate, sqlast.KindCreateView, sqlast.KindDropView:
+		sqlast.KindDropIndex, sqlast.KindTruncate, sqlast.KindCreateView, sqlast.KindDropView,
+		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence:
 		return true
 	}
 	return false
@@ -74,7 +75,10 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 		return nil, err
 	}
 	isViewDDL := parsed.Kind == sqlast.KindCreateView || parsed.Kind == sqlast.KindDropView
-	if !isViewDDL && s.backend.DDL == nil {
+	isSequenceDDL := parsed.Kind == sqlast.KindCreateSequence ||
+		parsed.Kind == sqlast.KindAlterSequence ||
+		parsed.Kind == sqlast.KindDropSequence
+	if !isViewDDL && !isSequenceDDL && s.backend.DDL == nil {
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "coordinated SQL DDL is not configured for this endpoint")
 	}
 	p := &postgresDDLStatement{postgresWriteStatement: postgresWriteStatement{
@@ -148,6 +152,29 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (driver.Res
 			}
 		} else {
 			if err := s.backend.viewRegistry().dropView(parsed.DropView, hasTable); err != nil {
+				return driver.Result{}, err
+			}
+		}
+		return driver.Result{}, nil
+	}
+	if p.kind == sqlast.KindCreateSequence || p.kind == sqlast.KindAlterSequence || p.kind == sqlast.KindDropSequence {
+		var parser sqlast.Parser
+		var parsed sqlast.Statement
+		if err := parser.ParseStatement(&parsed, p.text); err != nil {
+			return driver.Result{}, err
+		}
+		mgr := s.backend.sequenceManager()
+		switch p.kind {
+		case sqlast.KindCreateSequence:
+			if err := mgr.CreateSequence(ctx, parsed.CreateSequence, s.hasClusterRelation); err != nil {
+				return driver.Result{}, err
+			}
+		case sqlast.KindAlterSequence:
+			if err := mgr.AlterSequence(ctx, parsed.AlterSequence); err != nil {
+				return driver.Result{}, err
+			}
+		case sqlast.KindDropSequence:
+			if err := mgr.DropSequence(ctx, parsed.DropSequence); err != nil {
 				return driver.Result{}, err
 			}
 		}
