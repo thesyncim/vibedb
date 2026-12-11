@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -28,6 +29,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
+	"github.com/thesyncim/vibedb/pgwire"
 )
 
 // SemanticTransport is the transport-neutral RF3 boundary used by an
@@ -127,6 +129,11 @@ type Config struct {
 	PGMaxConnections                  int
 	PGIdleInTransactionSessionTimeout time.Duration
 	PGStatementTimeout                time.Duration
+	// NotificationBus optionally overrides the cluster LISTEN/NOTIFY broker
+	// attached to the PostgreSQL endpoint. When nil, multi-gateway runtimes
+	// with authenticated gateway-control peers automatically attach a
+	// ClusterNotificationBus; standalone gateways leave it nil for zero overhead.
+	NotificationBus pgwire.NotificationBroker
 	// Optional HTTP observability endpoint serving /healthz, /readyz, and
 	// Prometheus /metrics. Loopback-only unless MetricsHTTPTLSConfig is set.
 	MetricsHTTPListenAddress string
@@ -250,6 +257,7 @@ type Runtime struct {
 
 	routeSeedControl      *gateway.ReplicatedCatalogRouteSeedControl
 	pg                    interface{ Close() error }
+	notifyBus             atomic.Pointer[gateway.ClusterNotificationBus]
 	pgWriter              interface{ Close() error }
 	pgWriterDone          <-chan struct{}
 	pgDDL                 func(context.Context, serviceauthz.Authority, string) error

@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 
+	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -76,6 +77,9 @@ func (runtime *Runtime) serveGatewayControlConnection(
 	}
 	if bytes.Equal(discriminator[:], frontenddrain.PreparedAckCutReadDiscriminator[:]) {
 		return runtime.serveFrontendDrainPreparedAckCutReadConnection(ctx, wrapped)
+	}
+	if bytes.Equal(discriminator[:], gateway.ClusterNotifyWireDiscriminator[:]) {
+		return runtime.serveClusterNotifyConnection(ctx, wrapped)
 	}
 	if runtime.controlService == nil {
 		return errGatewayControlDirectory

@@ -58,6 +58,7 @@ type PGEndpointOptions struct {
 	DistributedTxn                  *distributedtxn.InteractiveCoordinator
 	ViewStore                       gateway.DistributedViewStore
 	StatsStore                      gateway.DistributedStatisticsStore
+	NotificationBus                 pgwire.NotificationBroker
 }
 
 func validatePGEndpointOptions(opts PGEndpointOptions) error {
@@ -145,11 +146,12 @@ func startGatewayPostgreSQLWithOptions(
 	}
 
 	backend := &gateway.PostgreSQLBackend{
-		Executor:       executor,
-		Write:          write,
-		DistributedTxn: opts.DistributedTxn,
-		ViewStore:      opts.ViewStore,
-		StatsStore:     opts.StatsStore,
+		Executor:        executor,
+		Write:           write,
+		DistributedTxn:  opts.DistributedTxn,
+		ViewStore:       opts.ViewStore,
+		StatsStore:      opts.StatsStore,
+		NotificationBus: opts.NotificationBus,
 	}
 	if len(ddl) == 1 {
 		backend.DDL = ddl[0]

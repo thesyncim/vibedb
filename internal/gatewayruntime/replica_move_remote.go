@@ -899,6 +899,33 @@ func (opener *gatewayClusterControlOpener) DirectoryRevision() uint64 {
 	return opener.revision
 }
 
+func (opener *gatewayClusterControlOpener) peerNodes(exclude rafttransport.NodeID) []rafttransport.NodeID {
+	if opener == nil {
+		return nil
+	}
+	opener.mu.RLock()
+	nodes := make([]rafttransport.NodeID, 0, len(opener.addresses))
+	for node := range opener.addresses {
+		if node == (rafttransport.NodeID{}) || node == exclude {
+			continue
+		}
+		nodes = append(nodes, node)
+	}
+	opener.mu.RUnlock()
+	slices.SortFunc(nodes, func(a, b rafttransport.NodeID) int {
+		for i := range a {
+			if a[i] < b[i] {
+				return -1
+			}
+			if a[i] > b[i] {
+				return 1
+			}
+		}
+		return 0
+	})
+	return nodes
+}
+
 func (opener *gatewayClusterControlOpener) OpenGatewayControl(
 	ctx context.Context, node rafttransport.NodeID,
 ) (rafttransport.PeerConnection, error) {

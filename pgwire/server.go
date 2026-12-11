@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/query"
@@ -183,6 +184,13 @@ type Options struct {
 	// session and connection are fully released before the hook runs, so the
 	// hook may synchronously call Close.
 	OnError func(err error)
+
+	// NotificationBroker optionally distributes committed LISTEN / UNLISTEN /
+	// NOTIFY / pg_notify() notifications across multiple Server instances (for
+	// example, gateways in a cluster). When nil, Server checks whether Backend
+	// implements BackendNotificationBroker; if neither provides one,
+	// notifications remain purely local to this Server with zero overhead.
+	NotificationBroker NotificationBroker
 }
 
 type serverLifecycleState uint8
@@ -199,17 +207,22 @@ const (
 // A Server is an experimental PostgreSQL wire-protocol endpoint supporting a documented SQL subset over one database.
 type Server struct {
 	// Cold-path metadata identities are shared by IDE discovery connections.
-	catalogMu        sync.Mutex
-	catalogIDs       map[string]uint32
-	catalogNext      uint32
-	catalogNameBytes int
-	started          time.Time
-	db               *sqldriver.Database
-	backend          Backend
-	opts             Options
-	stmtStats        *stmtStatsRegistry
-	notifyHub        *notifyHub
-	catalogMeta      *catalogMetadataRegistry
+	catalogMu         sync.Mutex
+	catalogIDs        map[string]uint32
+	catalogNext       uint32
+	catalogNameBytes  int
+	started           time.Time
+	db                *sqldriver.Database
+	backend           Backend
+	opts              Options
+	stmtStats         *stmtStatsRegistry
+	notifyHub         *notifyHub
+	notifyBroker      NotificationBroker
+	notifyOrigin      string
+	notifyUnsubscribe func()
+	notifyUnsubOnce   sync.Once
+	notifyClosed      atomic.Bool
+	catalogMeta       *catalogMetadataRegistry
 
 	mu            sync.Mutex
 	sessions      map[int32]*session
@@ -330,17 +343,37 @@ func NewServerWithBackend(backend Backend, opts Options) (*Server, error) {
 	} else if opts.MaxStatementStats < 0 {
 		opts.MaxStatementStats = 0
 	}
-	return &Server{
-		started:   time.Now(),
-		backend:   backend,
-		opts:      opts,
-		stmtStats:   newStmtStatsRegistry(opts.MaxStatementStats),
-		notifyHub:   newNotifyHub(),
-		catalogMeta: newCatalogMetadataRegistry(),
-		sessions:  map[int32]*session{},
-		conns:     map[net.Conn]struct{}{},
-		listeners: map[net.Listener]struct{}{},
-	}, nil
+	broker := opts.NotificationBroker
+	if broker == nil {
+		if provider, ok := backend.(BackendNotificationBroker); ok {
+			broker = provider.NotificationBroker()
+		}
+	}
+	var origin string
+	if broker != nil {
+		var err error
+		origin, err = newNotifyOrigin()
+		if err != nil {
+			return nil, err
+		}
+	}
+	srv := &Server{
+		started:      time.Now(),
+		backend:      backend,
+		opts:         opts,
+		stmtStats:    newStmtStatsRegistry(opts.MaxStatementStats),
+		notifyHub:    newNotifyHub(),
+		notifyBroker: broker,
+		notifyOrigin: origin,
+		catalogMeta:  newCatalogMetadataRegistry(),
+		sessions:     map[int32]*session{},
+		conns:        map[net.Conn]struct{}{},
+		listeners:    map[net.Listener]struct{}{},
+	}
+	if broker != nil {
+		srv.notifyUnsubscribe = broker.Subscribe(srv.deliverExternalNotification)
+	}
+	return srv, nil
 }
 
 var (
@@ -577,10 +610,12 @@ func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.state == serverClosed {
 		s.mu.Unlock()
+		s.unsubscribeNotifications()
 		s.wg.Wait()
 		return nil
 	}
 	s.state = serverClosed
+	s.notifyClosed.Store(true)
 	listeners := make([]net.Listener, 0, len(s.listeners))
 	for l := range s.listeners {
 		listeners = append(listeners, l)
@@ -607,6 +642,7 @@ func (s *Server) Close() error {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	s.unsubscribeNotifications()
 	s.wg.Wait()
 	return err
 }
