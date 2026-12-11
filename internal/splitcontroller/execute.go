@@ -37,7 +37,7 @@ func (p *Plan) AppendSourceSeal(
 			SourceMember: sourceMember, TargetMember: targetMember,
 			ToOwnershipEpoch:  uint64(retained.OwnershipEpoch),
 			ToRoutingVersion:  uint64(p.targetManifest.Version()),
-			ToRouteGeneration: p.next,
+			ToRouteGeneration: p.planTargetRouteGeneration(),
 			ToOwnedRange:      retained.Range,
 		},
 	)
@@ -62,6 +62,14 @@ func (p *Plan) BuildCatalogTransition(
 		return nil, ErrInvalidPlan
 	}
 	stage, err := p.catalogStage(current)
+	if err != nil {
+		rebased, changed, rebaseErr := p.RebaseUnrelatedCatalog(current)
+		if rebaseErr != nil || !changed {
+			return nil, errors.Join(ErrTopologyConflict, err)
+		}
+		p = rebased
+		stage, err = p.catalogStage(current)
+	}
 	if err != nil || stage != catalogSource {
 		return nil, errors.Join(ErrTopologyConflict, err)
 	}

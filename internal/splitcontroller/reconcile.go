@@ -136,6 +136,8 @@ type Plan struct {
 	retained        uint8
 	current         uint64
 	next            uint64
+	originCurrent   uint64
+	originNext      uint64
 	targets         [autosplit.MaxSplitChildren]ChildTarget
 	indexRelations  []sqldriver.ReplicatedShardRelationIdentity
 	relationDigest  [sha256.Size]byte
@@ -320,6 +322,7 @@ func newPlan(
 		source:     cloneSourceIdentity(split.Source),
 		childCount: split.ChildCount, retained: split.RetainedChild,
 		current: sourceGeneration, next: sourceGeneration + 1,
+		originCurrent: sourceGeneration, originNext: sourceGeneration + 1,
 	}
 	if authority != nil {
 		copy := *authority
@@ -500,8 +503,8 @@ func splitOperationID(plan *Plan) OperationID {
 	_, _ = digestWriter.Write([]byte("vibedb/splitcontroller/operation\x00"))
 	digest := plan.partitioner.GeometryDigest()
 	_, _ = digestWriter.Write(digest[:])
-	writeSplitOperationUint64(digestWriter, plan.current)
-	writeSplitOperationUint64(digestWriter, plan.next)
+	writeSplitOperationUint64(digestWriter, plan.planSourceGeneration())
+	writeSplitOperationUint64(digestWriter, plan.planTargetRouteGeneration())
 	_, _ = digestWriter.Write([]byte{plan.childCount, plan.retained})
 	var result OperationID
 	copy(result[:], digestWriter.Sum(nil))
@@ -595,6 +598,36 @@ func (p *Plan) CatalogGeneration() (current, next uint64) {
 		return 0, 0
 	}
 	return p.current, p.next
+}
+
+func (p *Plan) planSourceGeneration() uint64 {
+	if p == nil {
+		return 0
+	}
+	if p.originCurrent != 0 {
+		return p.originCurrent
+	}
+	return p.current
+}
+
+func (p *Plan) planTargetRouteGeneration() uint64 {
+	if p == nil {
+		return 0
+	}
+	if p.originNext != 0 {
+		return p.originNext
+	}
+	return p.next
+}
+
+func (p *Plan) sourceRouteGeneration() uint64 {
+	if p == nil {
+		return 0
+	}
+	if p.sourceAuthority != nil {
+		return p.sourceAuthority.Command.RouteGeneration
+	}
+	return p.planSourceGeneration()
 }
 
 // Target returns a detached child target.
@@ -706,14 +739,22 @@ func Reconcile(plan *Plan, observed Observation) (Action, error) {
 	}
 	catalog, err := plan.catalogStage(observed.Catalog)
 	if err != nil {
-		return Action{}, err
+		rebased, changed, rebaseErr := plan.RebaseUnrelatedCatalog(observed.Catalog)
+		if rebaseErr != nil || !changed {
+			return Action{}, err
+		}
+		plan = rebased
+		catalog, err = plan.catalogStage(observed.Catalog)
+		if err != nil {
+			return Action{}, err
+		}
 	}
 	if catalog == catalogTarget {
 		if err := plan.validatePublishedPreparation(observed); err != nil {
 			return Action{}, err
 		}
 		if !observed.OlderCatalogDrained {
-			return Action{Kind: ActionAwaitCatalogDrain, CatalogGeneration: plan.next}, nil
+			return Action{Kind: ActionAwaitCatalogDrain, CatalogGeneration: observed.Catalog.Generation()}, nil
 		}
 		if err := plan.validateSourceObservation(observed); err != nil {
 			return Action{}, err
@@ -752,7 +793,7 @@ func Reconcile(plan *Plan, observed Observation) (Action, error) {
 		}
 		manifest, ok := observed.Catalog.Manifest(plan.source.Distribution)
 		if !ok || plan.partitioner.ValidateRetainedPruneAuthority(
-			manifest, plan.next, certificate,
+			manifest, plan.planTargetRouteGeneration(), certificate,
 		) != nil {
 			return Action{}, ErrTopologyConflict
 		}
@@ -784,10 +825,7 @@ func Reconcile(plan *Plan, observed Observation) (Action, error) {
 		return Action{Kind: ActionBuildArtifacts}, nil
 	}
 	initial, err := plan.partitioner.InitialTailCursor(*observed.Artifacts)
-	sourceGeneration := plan.current
-	if plan.sourceAuthority != nil {
-		sourceGeneration = plan.sourceAuthority.Command.RouteGeneration
-	}
+	sourceGeneration := plan.sourceRouteGeneration()
 	if err != nil || initial.SourceCoordinates().RouteGeneration != sourceGeneration {
 		return Action{}, fmt.Errorf("%w: artifact source generation=%d expected=%d: %w", ErrTopologyConflict, initial.SourceCoordinates().RouteGeneration, sourceGeneration, err)
 	}
@@ -845,7 +883,7 @@ func Reconcile(plan *Plan, observed Observation) (Action, error) {
 		return action, err
 	}
 	if plan.partitioner.ValidatePublicationTransition(
-		plan.sourceManifest, plan.targetManifest, plan.current, plan.next,
+		plan.sourceManifest, plan.targetManifest, plan.planSourceGeneration(), plan.planTargetRouteGeneration(),
 		certificate,
 	) != nil {
 		return Action{}, ErrTopologyConflict
@@ -890,22 +928,48 @@ func (p *Plan) catalogStage(snapshot *gateway.Snapshot) (catalogStage, error) {
 	if !ok {
 		return 0, ErrTopologyConflict
 	}
-	switch snapshot.Generation() {
-	case p.current:
+	gen := snapshot.Generation()
+	if gen == p.current {
 		if !manifest.Equal(p.sourceManifest) {
 			return 0, ErrTopologyConflict
 		}
 		return catalogSource, nil
-	case p.next:
-		if p.partitioner.ValidatePublishedManifestTransition(
-			p.sourceManifest, manifest,
-		) != nil {
-			return 0, ErrTopologyConflict
-		}
-		return catalogTarget, nil
-	default:
-		return 0, ErrTopologyConflict
 	}
+	if gen >= p.planTargetRouteGeneration() &&
+		p.partitioner.ValidatePublishedManifestTransition(p.sourceManifest, manifest) == nil &&
+		p.publishedSourceRouteMatches(snapshot) {
+		return catalogTarget, nil
+	}
+	return 0, ErrTopologyConflict
+}
+
+func (p *Plan) publishedSourceRouteMatches(snapshot *gateway.Snapshot) bool {
+	if p == nil || snapshot == nil {
+		return false
+	}
+	if p.sourceAuthority == nil {
+		return true
+	}
+	var endpoints [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
+	route, replicated := snapshot.ResolveReplicatedRoute(
+		p.source.Distribution, p.source.Shard, endpoints[:0],
+	)
+	if !replicated {
+		return false
+	}
+	retained := p.children[p.retained]
+	auth := p.sourceAuthority
+	return route.Group == auth.Group &&
+		route.AllocationGeneration == uint64(retained.AllocationGeneration) &&
+		route.LogicalSchemaDigest == auth.LogicalSchemaDigest &&
+		route.Command.ReplicaSetVersion == auth.Command.ReplicaSetVersion &&
+		route.Command.ActivePolicyGeneration == auth.Command.ActivePolicyGeneration &&
+		route.Command.ProtectionEpoch == auth.Command.ProtectionEpoch &&
+		route.Command.SchemaGeneration == auth.Command.SchemaGeneration &&
+		route.Command.RelationManifestDigest == auth.Command.RelationManifestDigest &&
+		route.Command.OwnershipEpoch == uint64(retained.OwnershipEpoch) &&
+		route.Command.RoutingVersion == uint64(p.targetManifest.Version()) &&
+		route.Command.RouteGeneration == p.planTargetRouteGeneration()
 }
 
 func (p *Plan) validateSourceObservation(observed Observation) error {
@@ -935,7 +999,7 @@ func (p *Plan) sourceBindingInitial(binding replicatedstate.Binding) bool {
 	if p == nil {
 		return false
 	}
-	routing, generation := uint64(p.source.RoutingVersion), p.current
+	routing, generation := uint64(p.source.RoutingVersion), p.planSourceGeneration()
 	if p.sourceAuthority != nil {
 		if !p.sourceBindingAuthorityMatches(binding) {
 			return false
@@ -956,7 +1020,7 @@ func (p *Plan) sourceBindingSealed(binding replicatedstate.Binding) bool {
 	retained := p.children[p.retained]
 	return binding.OwnershipEpoch == uint64(retained.OwnershipEpoch) &&
 		binding.RoutingVersion == uint64(p.targetManifest.Version()) &&
-		binding.RouteGeneration == p.next && binding.OwnedRange == retained.Range
+		binding.RouteGeneration == p.planTargetRouteGeneration() && binding.OwnedRange == retained.Range
 }
 
 func (p *Plan) sourceStateMatchesCut(state replicatedstate.State, tail rangesplit.TailCursor) bool {
@@ -1333,7 +1397,7 @@ func (p *Plan) validatePublishedPreparation(observed Observation) error {
 	}
 	certificate := *observed.Certificate
 	if p.partitioner.ValidatePublicationTransition(
-		p.sourceManifest, p.targetManifest, p.current, p.next, certificate,
+		p.sourceManifest, p.targetManifest, p.planSourceGeneration(), p.planTargetRouteGeneration(), certificate,
 	) != nil {
 		return ErrTopologyConflict
 	}

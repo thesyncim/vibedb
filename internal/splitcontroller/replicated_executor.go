@@ -71,7 +71,6 @@ func AdmitReplicatedPlan(
 	case existing.ID == record.ID && existing.Kind == record.Kind &&
 		existing.Revision >= record.Revision &&
 		existing.CatalogGeneration >= record.CatalogGeneration &&
-		existing.CatalogGeneration <= record.CatalogGeneration+1 &&
 		existing.IntentDigest == record.IntentDigest && bytes.Equal(existing.Intent, record.Intent) &&
 		existing.State >= gateway.ReplicatedOperationPlanned &&
 		existing.State <= gateway.ReplicatedOperationComplete:

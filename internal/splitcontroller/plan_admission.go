@@ -154,7 +154,7 @@ func PersistPlanAdmission(lease *RuntimeStoreLease, admission PlanAdmission) err
 		if openErr != nil || current.Revision == ^uint64(0) ||
 			prior.Operation != admission.Operation || prior.PlanDigest != admission.PlanDigest ||
 			!bytes.Equal(prior.Intent, admission.Intent) ||
-			admission.CatalogGeneration != prior.CatalogGeneration+1 {
+			admission.CatalogGeneration <= prior.CatalogGeneration {
 			return errors.Join(ErrPlanAdmission, openErr)
 		}
 		if err = lease.Persist(RuntimeStatePlanAdmission, 0, current.Revision+1, raw); err == nil {

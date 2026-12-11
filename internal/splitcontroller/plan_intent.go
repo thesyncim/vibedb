@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"math"
 	"slices"
 
 	"github.com/thesyncim/vibedb/autosplit"
@@ -126,16 +127,20 @@ type persistedChildReplica struct {
 // split authority. This is a cold operator/controller boundary; the serving
 // route remains scalar and allocation-free.
 func AppendPlanIntent(dst []byte, catalog *gateway.Snapshot, plan *Plan) ([]byte, error) {
-	if catalog == nil || plan == nil || plan.sourceManifest == nil || plan.partitioner == nil ||
-		(catalog.Generation() != plan.current && catalog.Generation() != plan.next) {
+	if catalog == nil || plan == nil || plan.sourceManifest == nil || plan.partitioner == nil {
 		return dst, ErrPlanIntent
+	}
+	if _, err := plan.catalogStage(catalog); err != nil {
+		if _, changed, rebaseErr := plan.RebaseUnrelatedCatalog(catalog); rebaseErr != nil || !changed {
+			return dst, ErrPlanIntent
+		}
 	}
 	placement, ok := catalog.Placement(plan.partitioner.CollectionName())
 	if !ok || placement.Distribution != plan.source.Distribution {
 		return dst, ErrPlanIntent
 	}
 	intent := persistedPlanIntent{
-		Operation: [32]byte(plan.operation), SourceGeneration: plan.current,
+		Operation: [32]byte(plan.operation), SourceGeneration: plan.planSourceGeneration(),
 		Collection: plan.partitioner.CollectionName(), Columns: placement.Columns,
 		Source: plan.source, Retained: plan.retained,
 		Children: make([]autosplit.SplitChild, plan.childCount),
@@ -211,19 +216,26 @@ func OpenPlanIntent(raw []byte, catalog *gateway.Snapshot) (*Plan, error) {
 		return nil, errors.Join(err, ErrPlanIntent)
 	}
 	targetManifest, ok := catalog.Manifest(intent.Source.Distribution)
-	if !ok {
+	if !ok || catalog.Generation() < intent.SourceGeneration {
 		return nil, ErrPlanIntent
 	}
 	var sourceManifest *distribution.Manifest
+	published := false
 	switch catalog.Generation() {
 	case intent.SourceGeneration:
 		sourceManifest = targetManifest
-	case intent.SourceGeneration + 1:
-		sourceManifest, err = reconstructPersistedSourceManifest(
-			targetManifest, intent.Source, intent.Children,
-		)
 	default:
-		return nil, ErrPlanIntent
+		if targetManifest.Version() == intent.Source.RoutingVersion {
+			if catalog.Generation() == math.MaxUint64 {
+				return nil, ErrPlanIntent
+			}
+			sourceManifest = targetManifest
+		} else {
+			sourceManifest, err = reconstructPersistedSourceManifest(
+				targetManifest, intent.Source, intent.Children,
+			)
+			published = true
+		}
 	}
 	if err != nil || sourceManifest.Version() != intent.Source.RoutingVersion {
 		return nil, errors.Join(err, ErrPlanIntent)
@@ -264,11 +276,61 @@ func OpenPlanIntent(raw []byte, catalog *gateway.Snapshot) (*Plan, error) {
 		source = []PlanSourceAuthority{{Group: authority.Group, Command: authority.Command, LogicalSchemaDigest: authority.LogicalSchemaDigest, Schema: PlanSourceSchema{
 			SQL: openPersistedSQLIdentity(authority.SQL), Placement: sqldriver.ReplicatedPlacementProfile(authority.Placement), LocalIndexes: cloneSplitLocalIndexes(authority.LocalIndexes)}}}
 	}
-	plan, err := RecoverPlan(catalog, intent.SourceGeneration, split, partitioner, targets, source...)
+	if catalog.Generation() == intent.SourceGeneration ||
+		(published && catalog.Generation() == intent.SourceGeneration+1) {
+		plan, err := RecoverPlan(catalog, intent.SourceGeneration, split, partitioner, targets, source...)
+		if err != nil || [32]byte(plan.OperationID()) != intent.Operation {
+			return nil, errors.Join(err, ErrPlanIntent)
+		}
+		return plan, nil
+	}
+	placement, placed := catalog.Placement(intent.Collection)
+	if !placed || placement.Distribution != intent.Source.Distribution ||
+		!slices.Equal(placement.Columns, intent.Columns) {
+		return nil, ErrPlanIntent
+	}
+	var authority *PlanSourceAuthority
+	if len(source) == 1 {
+		copyAuth := source[0]
+		authority = &copyAuth
+	}
+	if published {
+		if partitioner.ValidatePublishedManifestTransition(sourceManifest, targetManifest) != nil {
+			return nil, ErrPlanIntent
+		}
+		var endpoints [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
+		_, replicated := catalog.ResolveReplicatedRoute(intent.Source.Distribution, intent.Source.Shard, endpoints[:0])
+		if replicated != (authority != nil) {
+			return nil, ErrPlanIntent
+		}
+		plan, err := newPlan(sourceManifest, intent.SourceGeneration, split, partitioner, targets, authority)
+		if err != nil || [32]byte(plan.OperationID()) != intent.Operation ||
+			!plan.publishedSourceRouteMatches(catalog) {
+			return nil, errors.Join(err, ErrPlanIntent)
+		}
+		return plan, nil
+	}
+	var endpoints [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
+	if route, replicated := catalog.ResolveReplicatedRoute(intent.Source.Distribution, intent.Source.Shard, endpoints[:0]); replicated {
+		if authority == nil || len(route.Replicas) != gateway.ServingReplicaCount ||
+			route.Group != authority.Group ||
+			route.AllocationGeneration != uint64(intent.Source.AllocationGeneration) ||
+			route.LogicalSchemaDigest != authority.LogicalSchemaDigest ||
+			route.Command != authority.Command {
+			return nil, ErrPlanIntent
+		}
+	} else if authority != nil {
+		return nil, ErrPlanIntent
+	}
+	plan, err := newPlan(sourceManifest, intent.SourceGeneration, split, partitioner, targets, authority)
 	if err != nil || [32]byte(plan.OperationID()) != intent.Operation {
 		return nil, errors.Join(err, ErrPlanIntent)
 	}
-	return plan, nil
+	rebased, _, err := plan.RebaseUnrelatedCatalog(catalog)
+	if err != nil {
+		return nil, errors.Join(err, ErrPlanIntent)
+	}
+	return rebased, nil
 }
 
 func persistChildReplicas(input []ChildReplicaTarget) []persistedChildReplica {
