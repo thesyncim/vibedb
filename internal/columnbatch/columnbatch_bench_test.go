@@ -174,7 +174,7 @@ func makeBenchHighCardBatch() *Batch {
 	b.Rows = MaxBatchRows
 	for i := 0; i < MaxBatchRows; i++ {
 		b.Cols[0].AppendInt64(int64(i))
-		b.Cols[1].AppendString(fmt.Sprintf("user-%08x-%04d", i*2654435761, i))
+		b.Cols[1].AppendString(fmt.Sprintf("user-%08x-%04d", uint32(i)*2654435761, i))
 		b.Cols[2].AppendString(fmt.Sprintf(`{"event":"click","seq":%d,"path":"/items/%d","ok":true}`, i, i*7))
 	}
 	return b
