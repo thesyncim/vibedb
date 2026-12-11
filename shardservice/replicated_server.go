@@ -13,6 +13,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -1573,6 +1574,12 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 		return &ReplicatedResponse{
 			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable,
 			HasState: true, State: wireState,
+		}
+	case result.Outcome.Code == raftserve.OutcomeMemoryPressure ||
+		errors.Is(err, nodemem.ErrRaftMemory):
+		server.resourceRejected.Add(1)
+		return &ReplicatedResponse{
+			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalMemoryPressure,
 		}
 	case result.Outcome.Code == raftserve.OutcomeProposalRefused ||
 		errors.Is(err, raftserve.ErrProposalRefused):

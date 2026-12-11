@@ -15,7 +15,10 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
-const frontendDrainSameCutRetryBackoff = 100 * time.Millisecond
+const (
+	frontendDrainSameCutRetryBackoff  = 100 * time.Millisecond
+	frontendDrainMovedCutRetryBackoff = 25 * time.Millisecond
+)
 
 func frontendDrainPreparedAckSameCutRetryable(ctx context.Context, err error) bool {
 	if ctx == nil || ctx.Err() != nil || err == nil {
@@ -49,7 +52,11 @@ func (runtime *Runtime) publishCanonicalFrontendDrainCut(
 		return [32]byte{}, fmt.Errorf("%w: invalid canonical publication input", gateway.ErrScalingRevision)
 	}
 	currentNodes, currentCut, currentCatalog := nodeCut, sourceCut, catalog
-	const maxPublicationRounds = 5
+	const (
+		maxPublicationRounds = 16
+		maxSameCutRetries    = 4
+	)
+	sameCutRetries := 0
 	var lastPublishErr error
 	for round := 0; round < maxPublicationRounds; round++ {
 		publishErr := runtime.publishCanonicalFrontendDrainCutOnce(ctx, currentNodes, currentCut, currentCatalog)
@@ -64,6 +71,20 @@ func (runtime *Runtime) publishCanonicalFrontendDrainCut(
 		}
 		if round+1 == maxPublicationRounds {
 			return [32]byte{}, publishErr
+		}
+		if err := ctx.Err(); err != nil {
+			return [32]byte{}, errors.Join(publishErr, err)
+		}
+		if round >= 4 && sameCutRetries == 0 {
+			// Under sustained concurrent replica moves advancing CatalogGeneration,
+			// yield briefly before re-reading so back-to-back moves coalesce.
+			timer := time.NewTimer(frontendDrainMovedCutRetryBackoff)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return [32]byte{}, errors.Join(publishErr, ctx.Err())
+			}
 		}
 		projection, readErr := runtime.readLiveControlDirectoryProjection(ctx)
 		if readErr != nil {
@@ -80,9 +101,10 @@ func (runtime *Runtime) publishCanonicalFrontendDrainCut(
 			// context still has budget is safe to retry for the outstanding
 			// receivers because InstallFrontendDrainServiceCut is idempotent
 			// and frontendDrainAckedReceivers skips already-acked peers.
-			if !frontendDrainPreparedAckSameCutRetryable(ctx, publishErr) {
+			if !frontendDrainPreparedAckSameCutRetryable(ctx, publishErr) || sameCutRetries >= maxSameCutRetries {
 				return [32]byte{}, publishErr
 			}
+			sameCutRetries++
 			timer := time.NewTimer(frontendDrainSameCutRetryBackoff)
 			select {
 			case <-timer.C:
@@ -92,6 +114,7 @@ func (runtime *Runtime) publishCanonicalFrontendDrainCut(
 			}
 			continue
 		}
+		sameCutRetries = 0
 		// Keep the local semantic receiver at the same complete cut that the
 		// next physical round will install. This call is intentionally below
 		// refreshLiveControlDirectory's gate; the caller already owns it.

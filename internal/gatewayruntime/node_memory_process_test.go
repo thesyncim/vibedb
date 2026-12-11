@@ -462,8 +462,13 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	// generation being republished (40001 after the gateway's own retries),
 	// which is not what this test measures.
 	settle := func() {
+		probes := make([]string, 0, nodeMemoryFillTables+2)
+		probes = append(probes, smallSQL, largeSQL)
+		for table := range nodeMemoryFillTables {
+			probes = append(probes, fmt.Sprintf("SELECT count(*) FROM nm%02d", 2+table))
+		}
 		for _, address := range cluster.pg {
-			for _, sql := range []string{smallSQL, largeSQL, fmt.Sprintf("SELECT count(*) FROM nm%02d", 2)} {
+			for _, sql := range probes {
 				for attempt := 0; ; attempt++ {
 					var result nodeMemoryWireResult
 					connection, err := fusedOpenDDLWire(ctx, address)
@@ -578,7 +583,9 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 			count("ok")
 		default:
 			count(result.code)
-			if result.code != "53200" || !strings.Contains(result.message, "memory ceiling exceeded") {
+			if result.code != "53200" ||
+				(!strings.Contains(result.message, "memory ceiling exceeded") &&
+					!strings.Contains(result.message, "node raft memory share")) {
 				otherErrors.Add(1)
 				note("fill " + result.code + " " + result.message)
 			}

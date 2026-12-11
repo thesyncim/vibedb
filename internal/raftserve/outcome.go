@@ -3,6 +3,7 @@ package raftserve
 import (
 	"errors"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
@@ -36,6 +37,9 @@ const (
 	OutcomeProposalRefused
 	OutcomeNotLeader
 	OutcomeProposalAbandoned
+	// OutcomeMemoryPressure is a pre-admission refusal when the node's Raft
+	// memory share cannot hold the proposal. Nothing entered Raft.
+	OutcomeMemoryPressure
 )
 
 // Outcome is detached fixed-width result metadata for one exact proposal
@@ -85,6 +89,8 @@ func (outcome Outcome) Err() error {
 		return raftmodel.ErrNotLeader
 	case OutcomeProposalAbandoned:
 		return ErrProposalAbandoned
+	case OutcomeMemoryPressure:
+		return nodemem.ErrRaftMemory
 	default:
 		return ErrWaiterPending
 	}
@@ -92,7 +98,7 @@ func (outcome Outcome) Err() error {
 
 func infrastructureOutcome(outcome OutcomeCode) bool {
 	switch outcome {
-	case OutcomeProposalRefused, OutcomeNotLeader, OutcomeProposalAbandoned:
+	case OutcomeProposalRefused, OutcomeNotLeader, OutcomeProposalAbandoned, OutcomeMemoryPressure:
 		return true
 	default:
 		return false

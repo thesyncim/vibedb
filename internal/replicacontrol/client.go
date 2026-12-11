@@ -37,6 +37,16 @@ func NewClient(options ClientOptions) (*Client, error) {
 		writeDeadline: options.WriteDeadline}, nil
 }
 
+type taintableConnection interface {
+	Taint()
+}
+
+func taintConnection(connection rafttransport.PeerConnection) {
+	if taintable, ok := connection.(taintableConnection); ok {
+		taintable.Taint()
+	}
+}
+
 // Observe performs one attempt. Once request writing begins, any failure is
 // outcome-unknown only in the transport sense; the operation is read-only and
 // the caller may safely replay the exact request.
@@ -54,6 +64,7 @@ func (client *Client) Observe(
 	connection, err := client.opener.OpenShardControl(ctx, node)
 	if err != nil {
 		if connection != nil {
+			taintConnection(connection)
 			_ = connection.Close()
 		}
 		return Observation{}, err
@@ -61,7 +72,13 @@ func (client *Client) Observe(
 	if connection == nil {
 		return Observation{}, ErrControl
 	}
-	defer connection.Close()
+	clean := false
+	defer func() {
+		if !clean {
+			taintConnection(connection)
+		}
+		_ = connection.Close()
+	}()
 	peer := connection.PeerIdentity()
 	wantDomain := rafttransport.TrustDomain{ClusterID: request.Group.ClusterID,
 		ClusterIncarnation: request.Group.ClusterIncarnation}
@@ -69,7 +86,10 @@ func (client *Client) Observe(
 		peer.Node != node || peer.TrustDomain != wantDomain {
 		return Observation{}, ErrUnauthorized
 	}
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	stop := context.AfterFunc(ctx, func() {
+		taintConnection(connection)
+		_ = connection.Close()
+	})
 	defer stop()
 	if deadline := boundedDeadline(ctx, client.writeDeadline()); deadline.IsZero() {
 		return Observation{}, ErrControl
@@ -97,6 +117,7 @@ func (client *Client) Observe(
 	if observation.Request != expected {
 		return Observation{}, errors.Join(ErrStale, ErrControl)
 	}
+	clean = true
 	return observation, nil
 }
 
@@ -118,6 +139,7 @@ func (client *Client) ObserveHealth(
 	connection, err := client.opener.OpenShardControl(ctx, node)
 	if err != nil {
 		if connection != nil {
+			taintConnection(connection)
 			_ = connection.Close()
 		}
 		return HealthObservation{}, err
@@ -132,6 +154,12 @@ func (client *Client) ObserveHealth(
 func (client *Client) observeHealthConnection(ctx context.Context, node rafttransport.NodeID,
 	request Request, connection rafttransport.PeerConnection) (HealthObservation, error) {
 	var err error
+	clean := false
+	defer func() {
+		if !clean {
+			taintConnection(connection)
+		}
+	}()
 	peer := connection.PeerIdentity()
 	wantDomain := rafttransport.TrustDomain{ClusterID: request.Group.ClusterID,
 		ClusterIncarnation: request.Group.ClusterIncarnation}
@@ -139,7 +167,10 @@ func (client *Client) observeHealthConnection(ctx context.Context, node rafttran
 		peer.Node != node || peer.TrustDomain != wantDomain {
 		return HealthObservation{}, ErrUnauthorized
 	}
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	stop := context.AfterFunc(ctx, func() {
+		taintConnection(connection)
+		_ = connection.Close()
+	})
 	defer stop()
 	if deadline := boundedDeadline(ctx, client.writeDeadline()); deadline.IsZero() {
 		return HealthObservation{}, ErrControl
@@ -161,5 +192,6 @@ func (client *Client) observeHealthConnection(ctx context.Context, node rafttran
 	if observation.Request != request {
 		return HealthObservation{}, errors.Join(ErrStale, ErrControl)
 	}
+	clean = true
 	return observation, nil
 }

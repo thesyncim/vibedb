@@ -536,6 +536,15 @@ func (c *gatewayPooledPeerConnection) Write(p []byte) (int, error) {
 	}
 	conn := c.conn
 	c.ioActive++
+	if c.read {
+		// Starting a new outbound request after an earlier response resets
+		// c.read so the stream cannot be re-pooled unless a matching response
+		// Read completes cleanly, and disables stale-idle replay because this
+		// checkout has already carried an earlier RPC.
+		c.read = false
+		c.canRetry = false
+		c.reqBuf = nil
+	}
 	canRetry := c.canRetry
 	if canRetry {
 		if len(c.reqBuf)+len(p) <= maxShardControlRetryBufferBytes {
@@ -551,7 +560,11 @@ func (c *gatewayPooledPeerConnection) Write(p []byte) (int, error) {
 	n, err := conn.Write(p)
 	if err == nil {
 		c.mu.Lock()
-		c.wrote = true
+		if n < len(p) {
+			c.tainted = true
+		} else {
+			c.wrote = true
+		}
 		c.ioActive--
 		closeNow := c.closed && c.ioActive == 0
 		c.mu.Unlock()
@@ -817,6 +830,19 @@ func (c *gatewayPooledPeerConnection) redialAndReplay(
 	c.wrote = true
 	c.mu.Unlock()
 	return freshConn, nil
+}
+
+// Taint marks this checked-out connection as unpoolable so Close discards the
+// underlying authenticated transport instead of returning it to the idle pool.
+func (c *gatewayPooledPeerConnection) Taint() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.tainted = true
+	c.canRetry = false
+	c.reqBuf = nil
+	c.mu.Unlock()
 }
 
 func (c *gatewayPooledPeerConnection) Close() error {

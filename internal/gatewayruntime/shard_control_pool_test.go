@@ -710,6 +710,96 @@ func TestGatewayShardControlOpenerSlotContentionReusesReturnedConn(t *testing.T)
 	}
 }
 
+func TestGatewayShardControlOpenerDiscardsDesyncedConnectionAfterSecondWriteWithoutRead(t *testing.T) {
+	clientProfile, _, serverProfile, clientNode, serverNode := makeShardControlPoolTestProfiles(t)
+	srv := startTestPersistentShardControlServer(t, "127.0.0.1:0", serverProfile, []rafttransport.NodeID{clientNode}, false)
+	defer srv.Close()
+
+	dial := func(ctx context.Context, address string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	}
+	deadline := func() time.Time { return time.Now().Add(5 * time.Second) }
+	opener, err := newGatewayShardControlOpener(
+		clientProfile, deadline, dial,
+		[]gateway.ReplicatedEndpoint{{Node: serverNode, NodeIncarnation: 1, ControlAddress: srv.Addr()}},
+		8,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opener.Close()
+
+	// Check out one pooled connection, complete Call #1 (Write + Read), then
+	// start Call #2 (Write) and Close WITHOUT reading Call #2's response.
+	// The connection has unread response bytes in flight and MUST be closed
+	// rather than returned to opener.pool.
+	conn, err := opener.OpenShardControl(t.Context(), serverNode)
+	if err != nil {
+		t.Fatalf("open pooled shard control: %v", err)
+	}
+	disc := servicemetrics.RequestDiscriminator()
+	var req [servicemetrics.RequestBytes]byte
+	copy(req[:8], disc[:])
+	if _, err := conn.Write(req[:]); err != nil {
+		t.Fatalf("call 1 write: %v", err)
+	}
+	var resp [servicemetrics.ResponseBytes]byte
+	if _, err := io.ReadFull(conn, resp[:]); err != nil {
+		t.Fatalf("call 1 read: %v", err)
+	}
+	if _, err := conn.Write(req[:]); err != nil {
+		t.Fatalf("call 2 write: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("close after call 2 write without read: %v", err)
+	}
+	if got := opener.IdleCount(); got != 0 {
+		t.Fatalf("idle pooled connections=%d want=0 (desynchronized stream was re-pooled)", got)
+	}
+
+	// Next caller must dial a fresh connection cleanly without reading stale
+	// response bytes from Call #2.
+	client := servicemetrics.Client{
+		Open: func(ctx context.Context) (rafttransport.PeerConnection, error) {
+			return opener.OpenShardControl(ctx, serverNode)
+		},
+	}
+	snap, err := client.ReadNode(t.Context())
+	if err != nil {
+		t.Fatalf("subsequent ReadNode failed after discarded desynced stream: %v", err)
+	}
+	if snap.Metrics.ProposalCommands == 0 {
+		t.Fatalf("unexpected metrics snapshot: %+v", snap)
+	}
+	if got := opener.Handshakes(); got != 2 {
+		t.Fatalf("client mTLS handshakes=%d want=2", got)
+	}
+
+	// Explicit Taint() must also prevent an otherwise clean connection from
+	// returning to the idle pool on Close().
+	taintedConn, err := opener.OpenShardControl(t.Context(), serverNode)
+	if err != nil {
+		t.Fatalf("open for taint check: %v", err)
+	}
+	if _, err := taintedConn.Write(req[:]); err != nil {
+		t.Fatalf("taint check write: %v", err)
+	}
+	if _, err := io.ReadFull(taintedConn, resp[:]); err != nil {
+		t.Fatalf("taint check read: %v", err)
+	}
+	taintable, ok := taintedConn.(interface{ Taint() })
+	if !ok {
+		t.Fatal("pooled connection does not implement Taint()")
+	}
+	taintable.Taint()
+	if err := taintedConn.Close(); err != nil {
+		t.Fatalf("close tainted connection: %v", err)
+	}
+	if got := opener.IdleCount(); got != 0 {
+		t.Fatalf("idle pooled connections after Taint=%d want=0", got)
+	}
+}
+
 func BenchmarkGatewayShardControlOpenerPolls(b *testing.B) {
 	clientProfile, _, serverProfile, clientNode, serverNode := makeShardControlPoolTestProfiles(b)
 	srv := startTestPersistentShardControlServer(b, "127.0.0.1:0", serverProfile, []rafttransport.NodeID{clientNode}, false)

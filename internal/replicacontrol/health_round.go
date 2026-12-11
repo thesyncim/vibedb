@@ -110,6 +110,7 @@ func (round *HealthRound) ObserveHealth(ctx context.Context, node rafttransport.
 			connection, err := round.client.opener.OpenShardControl(ctx, node)
 			if err != nil {
 				if connection != nil {
+					taintConnection(connection)
 					_ = connection.Close()
 				}
 				return HealthObservation{}, err
@@ -123,6 +124,7 @@ func (round *HealthRound) ObserveHealth(ctx context.Context, node rafttransport.
 		if err == nil {
 			return observation, nil
 		}
+		taintConnection(entry.connection)
 		_ = entry.connection.Close()
 		entry.connection = nil
 		// Older peers close after one response; bounded servers also rotate streams.

@@ -230,11 +230,8 @@ func serveFrontendDrainPreparedAckCutReadConnectionWithOptions(
 	if !node.Valid() || node.NodeID != request.ReceiverNode ||
 		node.Incarnation != request.ReceiverIncarnation ||
 		node.ServiceKeyDigest != replication.Digest(request.ReceiverServiceKeyDigest) ||
-		node.Roles&gateway.NodeRoleStorage == 0 || node.Lifecycle == gateway.NodeDecommissioned ||
-		!frontendDrainPreparedAckSourceLifecycleAllows(operation, node.Lifecycle, request.DrainID) ||
-		(operation == frontenddrain.CutOperationInstallExact &&
-			(request.ReceiverNodeRevision == 0 || node.Revision != request.ReceiverNodeRevision)) {
-		return fmt.Errorf("%w: receiver binding operation=%d lifecycle=%d revision=%d requested=%d",
+		node.Roles&gateway.NodeRoleStorage == 0 {
+		return fmt.Errorf("%w: receiver identity operation=%d lifecycle=%d revision=%d requested=%d",
 			errFrontendDrainPreparedAckSourceState, operation, node.Lifecycle, node.Revision, request.ReceiverNodeRevision)
 	}
 	if !source.Nodes.Valid() || source.Catalog == nil ||
@@ -259,15 +256,6 @@ func serveFrontendDrainPreparedAckCutReadConnectionWithOptions(
 	if options.requireCurrentGateway && !serviceCutContainsCurrentGateway(serviceCut, options.profile) {
 		return errFrontendDrainPreparedAckSourceAuth
 	}
-	if !serviceCutContainsActiveStorage(serviceCut, node, peerKey) {
-		return fmt.Errorf("%w: receiver absent from active storage bindings", errFrontendDrainPreparedAckSourceState)
-	}
-	if !frontendDrainPreparedAckSourceSubjectMatches(source, request) {
-		return fmt.Errorf("%w: canonical drain subject mismatch", errFrontendDrainPreparedAckSourceState)
-	}
-	if !frontendDrainPreparedAckServiceSubjectMatches(serviceCut, request) {
-		return fmt.Errorf("%w: projected service drain subject mismatch", errFrontendDrainPreparedAckSourceState)
-	}
 	cut := frontenddrain.PreparedAckCut{
 		DirectoryRevision: source.Nodes.Revision, DirectoryDigest: source.Nodes.Digest,
 		CatalogGeneration: source.Nodes.CatalogGeneration, CatalogHeadDigest: source.CatalogHeadDigest,
@@ -284,8 +272,29 @@ func serveFrontendDrainPreparedAckCutReadConnectionWithOptions(
 			cut.CatalogGeneration, request.SourceFloor.CatalogGeneration,
 			cut.ServiceDirectoryRevision, request.SourceFloor.ServiceDirectoryRevision)
 	}
+	// For InstallExact, check whether the source cut moved to a strictly newer
+	// floor before rejecting on receiver revision, lifecycle, or drain subject:
+	// a concurrent node transition (e.g. Joining->Active or Draining->Decommissioned)
+	// advances both the cut and the receiver's record, and the caller needs the
+	// typed CutMoved response rather than an untyped stream close.
 	if operation == frontenddrain.CutOperationInstallExact && cut.Digest() != request.SourceCutDigest {
 		return writeFrontendDrainPreparedAckCutReadMovedResponse(requestCtx, connection, request, cut, options.writeDeadline)
+	}
+	if node.Lifecycle == gateway.NodeDecommissioned ||
+		!frontendDrainPreparedAckSourceLifecycleAllows(operation, node.Lifecycle, request.DrainID) ||
+		(operation == frontenddrain.CutOperationInstallExact &&
+			(request.ReceiverNodeRevision == 0 || node.Revision != request.ReceiverNodeRevision)) {
+		return fmt.Errorf("%w: receiver binding operation=%d lifecycle=%d revision=%d requested=%d",
+			errFrontendDrainPreparedAckSourceState, operation, node.Lifecycle, node.Revision, request.ReceiverNodeRevision)
+	}
+	if !serviceCutContainsActiveStorage(serviceCut, node, peerKey) {
+		return fmt.Errorf("%w: receiver absent from active storage bindings", errFrontendDrainPreparedAckSourceState)
+	}
+	if !frontendDrainPreparedAckSourceSubjectMatches(source, request) {
+		return fmt.Errorf("%w: canonical drain subject mismatch", errFrontendDrainPreparedAckSourceState)
+	}
+	if !frontendDrainPreparedAckServiceSubjectMatches(serviceCut, request) {
+		return fmt.Errorf("%w: projected service drain subject mismatch", errFrontendDrainPreparedAckSourceState)
 	}
 	response := frontenddrain.PreparedAckCutReadResponse{
 		Operation: operation, RequirePrepared: request.RequirePrepared,

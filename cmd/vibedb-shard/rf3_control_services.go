@@ -134,37 +134,46 @@ func serveRF3ControlStream(
 
 	var closeAfter atomic.Bool
 	streamCtx := context.WithValue(ctx, rf3ControlCloseAfterKey{}, &closeAfter)
-	keepAlive := &rf3KeepAliveControlConn{PeerConnection: connection}
 	for requestIndex := 0; ; requestIndex++ {
 		if ctx.Err() != nil {
 			return nil
 		}
-		var reqConn rafttransport.PeerConnection = keepAlive
-		if requestIndex > 0 {
-			if err := connection.SetDeadline(time.Time{}); err != nil {
+		if err := connection.SetDeadline(time.Time{}); err != nil {
+			if requestIndex > 0 || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 				return nil
 			}
-			deadline := time.Now().Add(idleTimeout)
-			if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-				deadline = ctxDeadline
-			}
-			if err := connection.SetReadDeadline(deadline); err != nil {
+			return errors.Join(shardcontrol.ErrMux, err)
+		}
+		waitTimeout := idleTimeout
+		if requestIndex == 0 && shardcontrol.DefaultDiscriminatorTimeout < waitTimeout {
+			waitTimeout = shardcontrol.DefaultDiscriminatorTimeout
+		}
+		deadline := time.Now().Add(waitTimeout)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		if err := connection.SetReadDeadline(deadline); err != nil {
+			if requestIndex > 0 || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 				return nil
 			}
-			var first [1]byte
-			if _, err := io.ReadFull(connection, first[:]); err != nil {
-				var netErr net.Error
-				if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
-					errors.Is(err, io.ErrClosedPipe) || ctx.Err() != nil ||
-					(errors.As(err, &netErr) && netErr.Timeout()) {
-					return nil
-				}
-				return err
+			return errors.Join(shardcontrol.ErrMux, err)
+		}
+		var first [1]byte
+		if _, err := io.ReadFull(connection, first[:]); err != nil {
+			var netErr net.Error
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
+				errors.Is(err, io.ErrClosedPipe) || ctx.Err() != nil ||
+				(requestIndex > 0 && errors.As(err, &netErr) && netErr.Timeout()) {
+				return nil
 			}
-			reqConn = &rf3PrefixKeepAliveControlConn{
-				PeerConnection: connection,
-				first:          first[0],
+			if requestIndex == 0 {
+				return errors.Join(shardcontrol.ErrMux, err)
 			}
+			return err
+		}
+		reqConn := &rf3PrefixKeepAliveControlConn{
+			PeerConnection: connection,
+			first:          first[0],
 		}
 		if err := mux.Serve(streamCtx, reqConn); err != nil {
 			return err

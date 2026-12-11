@@ -672,4 +672,161 @@ func TestFrontendDrainPreparedAckCutReadInstallExactAllowsJoiningPublication(t *
 	}
 }
 
+func TestFrontendDrainPreparedAckCutReadInstallExactReturnsMovedWhenReceiverRevisionOrLifecycleAdvanced(t *testing.T) {
+	profile, node, source, _, request := frontendDrainSourceTestFixture(t)
+	deadline := func() time.Time { return time.Now().Add(time.Second) }
+	authorize := func(connection rafttransport.PeerConnection) bool {
+		return connection.TrafficClass() == rafttransport.TrafficGatewayControl &&
+			connection.PeerIdentity().TrustDomain == profile.LocalIdentity().TrustDomain &&
+			connection.PeerIdentity().Node == node.NodeID && connection.PeerKeyDigest() == [32]byte{10}
+	}
+
+	// Case 1: receiver node revision advanced along with a strictly newer
+	// source directory cut. Must return typed PreparedAckCutReadMovedResponse
+	// instead of closing with EOF.
+	t.Run("receiver revision advanced with moved cut", func(t *testing.T) {
+		advancedNode := node
+		advancedNode.Revision++
+		advanced := source
+		advanced.Nodes = source.Nodes
+		advanced.Nodes.Revision++
+		advanced.Nodes.Digest = replication.Digest{44}
+		advanced.Nodes.Nodes = []gateway.NodeRecord{advancedNode}
+		serviceCut, err := runtimeServiceDirectoryCutFromFrontendDrainRuntimeCut(t.Context(), advanced, profile, 1)
+		if err != nil {
+			t.Fatalf("project advanced service cut: %v", err)
+		}
+		advancedCut, err := frontendDrainPreparedAckCutFromRuntimeCut(advanced, serviceCut)
+		if err != nil {
+			t.Fatalf("project advanced cut: %v", err)
+		}
+		connection := &frontendDrainSourceTestConnection{
+			input: bytes.NewReader(request.Marshal()),
+			peer:  rafttransport.PeerIdentity{TrustDomain: profile.LocalIdentity().TrustDomain, Node: node.NodeID},
+			key:   [32]byte{10}, class: rafttransport.TrafficGatewayControl,
+		}
+		err = serveFrontendDrainPreparedAckCutReadConnectionWith(t.Context(), connection, authorize,
+			func(_ context.Context, got rafttransport.NodeID, incarnation uint64) (gateway.NodeRecord, error) {
+				if got != advancedNode.NodeID || incarnation != advancedNode.Incarnation {
+					return gateway.NodeRecord{}, gateway.ErrScalingIdentity
+				}
+				return advancedNode, nil
+			},
+			func(context.Context) (gateway.FrontendDrainRuntimeCut, error) { return advanced, nil },
+			profile, 1, deadline, deadline)
+		if err != nil {
+			t.Fatalf("InstallExact with moved cut + advanced receiver revision failed: %v", err)
+		}
+		moved, err := frontenddrain.OpenPreparedAckCutReadMovedResponse(connection.output.Bytes(), request)
+		if err != nil {
+			t.Fatalf("open moved response: %v", err)
+		}
+		if moved.SourceFloor != advancedCut.ReadFloor() || moved.SourceCutDigest != advancedCut.Digest() {
+			t.Fatalf("moved floor=%+v digest=%x, want floor=%+v digest=%x",
+				moved.SourceFloor, moved.SourceCutDigest, advancedCut.ReadFloor(), advancedCut.Digest())
+		}
+	})
+
+	// Case 2: receiver became NodeDecommissioned along with a strictly newer
+	// source cut (with another surviving gateway hosting the source). Must
+	// still return typed PreparedAckCutReadMovedResponse instead of EOF.
+	t.Run("receiver decommissioned with moved cut", func(t *testing.T) {
+		retiring := preparedAckRosterNode(5, 2, gateway.NodeActive, gateway.NodeRoleStorage)
+		retiring.Revision = 4
+		retiring.CatalogGeneration = source.Nodes.CatalogGeneration
+		initial := source
+		initial.Nodes = source.Nodes
+		initial.Nodes.Nodes = []gateway.NodeRecord{node, retiring}
+		initialServiceCut, err := runtimeServiceDirectoryCutFromFrontendDrainRuntimeCut(t.Context(), initial, profile, 1)
+		if err != nil {
+			t.Fatalf("project initial service cut: %v", err)
+		}
+		initialCut, err := frontendDrainPreparedAckCutFromRuntimeCut(initial, initialServiceCut)
+		if err != nil {
+			t.Fatalf("project initial cut: %v", err)
+		}
+		pubReq := frontenddrain.PreparedAckCutReadRequest{
+			Operation: frontenddrain.CutOperationInstallExact, Nonce: [16]byte{55},
+			ReceiverNode: retiring.NodeID, ReceiverIncarnation: retiring.Incarnation,
+			ReceiverServiceKeyDigest: [32]byte(retiring.ServiceKeyDigest),
+			ReceiverNodeRevision:     retiring.Revision, SourceFloor: initialCut.ReadFloor(),
+			SourceCutDigest: initialCut.Digest(),
+		}
+
+		decomm := retiring
+		decomm.Lifecycle = gateway.NodeDecommissioned
+		decomm.Revision++
+		decomm.RetirementScanDigest = replication.Digest{9}
+		decomm.RetirementScanDirectoryRevision = initial.Nodes.Revision
+		decomm.RetirementScanCutRevision = initial.ServiceDirectoryRevision
+		advanced := initial
+		advanced.Nodes = initial.Nodes
+		advanced.Nodes.Revision++
+		advanced.Nodes.Digest = replication.Digest{45}
+		advanced.Nodes.Nodes = []gateway.NodeRecord{node, decomm}
+		advancedServiceCut, err := runtimeServiceDirectoryCutFromFrontendDrainRuntimeCut(t.Context(), advanced, profile, 1)
+		if err != nil {
+			t.Fatalf("project decommissioned service cut: %v", err)
+		}
+		advancedCut, err := frontendDrainPreparedAckCutFromRuntimeCut(advanced, advancedServiceCut)
+		if err != nil {
+			t.Fatalf("project decommissioned cut: %v", err)
+		}
+
+		authRetiring := func(connection rafttransport.PeerConnection) bool {
+			return connection.TrafficClass() == rafttransport.TrafficGatewayControl &&
+				connection.PeerIdentity().TrustDomain == profile.LocalIdentity().TrustDomain &&
+				connection.PeerIdentity().Node == retiring.NodeID &&
+				connection.PeerKeyDigest() == [32]byte(retiring.ServiceKeyDigest)
+		}
+		connection := &frontendDrainSourceTestConnection{
+			input: bytes.NewReader(pubReq.Marshal()),
+			peer:  rafttransport.PeerIdentity{TrustDomain: profile.LocalIdentity().TrustDomain, Node: retiring.NodeID},
+			key:   [32]byte(retiring.ServiceKeyDigest), class: rafttransport.TrafficGatewayControl,
+		}
+		err = serveFrontendDrainPreparedAckCutReadConnectionWith(t.Context(), connection, authRetiring,
+			func(_ context.Context, got rafttransport.NodeID, incarnation uint64) (gateway.NodeRecord, error) {
+				if got != decomm.NodeID || incarnation != decomm.Incarnation {
+					return gateway.NodeRecord{}, gateway.ErrScalingIdentity
+				}
+				return decomm, nil
+			},
+			func(context.Context) (gateway.FrontendDrainRuntimeCut, error) { return advanced, nil },
+			profile, 1, deadline, deadline)
+		if err != nil {
+			t.Fatalf("InstallExact with moved cut + decommissioned receiver failed: %v", err)
+		}
+		moved, err := frontenddrain.OpenPreparedAckCutReadMovedResponse(connection.output.Bytes(), pubReq)
+		if err != nil {
+			t.Fatalf("open moved response: %v", err)
+		}
+		if moved.SourceFloor != advancedCut.ReadFloor() || moved.SourceCutDigest != advancedCut.Digest() {
+			t.Fatalf("moved floor=%+v digest=%x, want floor=%+v digest=%x",
+				moved.SourceFloor, moved.SourceCutDigest, advancedCut.ReadFloor(), advancedCut.Digest())
+		}
+	})
+
+	// Case 3: mismatched ReceiverNodeRevision at the SAME floor must still fail
+	// closed with 0 bytes emitted.
+	t.Run("same floor wrong receiver revision still rejected", func(t *testing.T) {
+		badReq := request
+		badReq.ReceiverNodeRevision++
+		connection := &frontendDrainSourceTestConnection{
+			input: bytes.NewReader(badReq.Marshal()),
+			peer:  rafttransport.PeerIdentity{TrustDomain: profile.LocalIdentity().TrustDomain, Node: node.NodeID},
+			key:   [32]byte{10}, class: rafttransport.TrafficGatewayControl,
+		}
+		err := serveFrontendDrainPreparedAckCutReadConnectionWith(t.Context(), connection, authorize,
+			func(_ context.Context, got rafttransport.NodeID, incarnation uint64) (gateway.NodeRecord, error) {
+				return node, nil
+			},
+			func(context.Context) (gateway.FrontendDrainRuntimeCut, error) { return source, nil },
+			profile, 1, deadline, deadline)
+		if !errors.Is(err, errFrontendDrainPreparedAckSourceState) || connection.output.Len() != 0 {
+			t.Fatalf("same-floor wrong revision err=%v output=%d, want source state error and 0 bytes",
+				err, connection.output.Len())
+		}
+	})
+}
+
 var _ io.ReadWriter = (*frontendDrainSourceTestConnection)(nil)

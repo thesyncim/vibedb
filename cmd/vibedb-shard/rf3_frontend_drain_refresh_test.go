@@ -9,6 +9,8 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
 type blockingRF3ServiceCutReader struct {
@@ -109,4 +111,49 @@ func (reader *countingRF3ServiceCutReader) ReadLatestServiceCut(
 ) (frontenddrain.ServiceCut, error) {
 	reader.calls++
 	return reader.cut, reader.err
+}
+
+func TestRF3FrontendDrainServiceCutRefreshStopsWhenDecommissioned(t *testing.T) {
+	owner := &rf3FaultWaveTestOwner{}
+	fixture, server, _, _ := newRF3FaultWaveTestServer(t, 1, 1, owner)
+	profile := fixture.profiles[0]
+	local := profile.LocalIdentity()
+	serviceCut := serviceauthz.ServiceDirectoryCut{
+		Revision: 3, CatalogGeneration: 1, TrustDomain: local.TrustDomain, PolicyGeneration: 1,
+		Bindings: []serviceauthz.ServiceBinding{{
+			Principal: local.Node, PhysicalNode: local.Node, PhysicalIncarnation: 1,
+			KeyDigest: profile.LocalServiceKeyDigest(), Roles: serviceauthz.ServiceRoleStorage,
+			Lifecycle: serviceauthz.ServiceDecommissioned,
+		}},
+	}
+	cut := frontenddrain.ServiceCut{
+		DirectoryRevision: 3, DirectoryDigest: replication.Digest{1},
+		CatalogGeneration: 1, CatalogHeadDigest: replication.Digest{2},
+		ServiceDirectoryRevision: serviceCut.Revision, ServiceDirectory: serviceCut,
+	}
+	if !cut.Valid() {
+		t.Fatal("decommissioned service cut fixture is invalid")
+	}
+	reader := &countingRF3ServiceCutReader{cut: cut}
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- runRF3FrontendDrainServiceCutRefresh(t.Context(), reader, profile, 1, server, 10*time.Millisecond, ready)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("refresh after observing decommissioned cut returned err=%v want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh did not stop after observing local ServiceDecommissioned state")
+	}
+	select {
+	case <-ready:
+	default:
+		t.Fatal("ready channel was not closed before exiting")
+	}
+	if reader.calls != 1 {
+		t.Fatalf("reader calls=%d want=1 (must stop polling after observing ServiceDecommissioned)", reader.calls)
+	}
 }

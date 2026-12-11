@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/multiraft"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -116,7 +117,7 @@ func (host *busyProposalAdmissionHost) proposalSnapshot() ([]raftmember.GroupKey
 	return append([]raftmember.GroupKey(nil), host.proposals...), host.runs
 }
 
-func newBusyProposalOwner(t *testing.T, groups []raftmember.GroupKey, host *busyProposalAdmissionHost) (
+func newBusyProposalOwner(t *testing.T, groups []raftmember.GroupKey, host ownerHost) (
 	*Owner, []CommandFence, *raftserve.Registry,
 ) {
 	t.Helper()
@@ -414,5 +415,71 @@ func TestOwnerAdmitsOrdinaryProposalsBeforeReadyDrain(t *testing.T) {
 				t.Fatalf("ingress accounting after shutdown=%d/%d", owner.ingressItems.Load(), owner.ingressBytes.Load())
 			}
 		})
+	}
+}
+
+type raftMemoryRefusalOwnerHost struct {
+	ownerHost
+	mu               sync.Mutex
+	runs             int
+	secondRunEntered chan struct{}
+}
+
+func (host *raftMemoryRefusalOwnerHost) RunOne() (multiraft.Progress, bool, error) {
+	host.mu.Lock()
+	host.runs++
+	run := host.runs
+	host.mu.Unlock()
+	switch run {
+	case 1:
+		return multiraft.Progress{Kind: multiraft.ProgressProposal}, true, nodemem.ErrRaftMemory
+	case 2:
+		close(host.secondRunEntered)
+		return multiraft.Progress{}, false, nil
+	default:
+		return multiraft.Progress{}, false, nil
+	}
+}
+
+func (host *raftMemoryRefusalOwnerHost) Status(raftmember.GroupKey) (raftmember.RuntimeStatus, error) {
+	return raftmember.RuntimeStatus{MemberID: 1, LeaderID: 1, Term: 2}, nil
+}
+
+func (host *raftMemoryRefusalOwnerHost) PopOutbound() (raftmember.OutboundMessage, bool) {
+	return raftmember.OutboundMessage{}, false
+}
+
+func (host *raftMemoryRefusalOwnerHost) Close() error { return nil }
+
+func TestOwnerRaftMemoryRefusalDoesNotSetReadyBlocked(t *testing.T) {
+	group := raftmember.GroupKey{
+		ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
+		TopologyRecoveryEpoch: 1, ShardIncarnation: [16]byte{91}, GroupID: [16]byte{91},
+	}
+	host := &raftMemoryRefusalOwnerHost{secondRunEntered: make(chan struct{})}
+	owner, _, registry := newBusyProposalOwner(t, []raftmember.GroupKey{group}, host)
+	t.Cleanup(func() { _ = registry.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- owner.Run(ctx) }()
+	<-owner.ready
+
+	// Without any pulse or ingress event, Owner must proceed straight from
+	// turn 1 (nodemem.ErrRaftMemory) into turn 2 rather than setting readyBlocked.
+	select {
+	case <-host.secondRunEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Owner set readyBlocked after nodemem.ErrRaftMemory and stalled Ready loop")
+	}
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Owner.Run error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Owner.Run did not stop")
 	}
 }

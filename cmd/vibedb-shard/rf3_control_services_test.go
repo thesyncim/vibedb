@@ -547,6 +547,109 @@ func TestServeRF3ControlStreamClosesAfterLiveBackupExport(t *testing.T) {
 	}
 }
 
+func TestServeRF3ControlStreamInitialEOFAndCorruptDiscriminator(t *testing.T) {
+	domain := rafttransport.TrustDomain{ClusterID: [16]byte{15}, ClusterIncarnation: [16]byte{16}}
+	clientNode := rafttransport.NodeID{1}
+	serverNode := rafttransport.NodeID{2}
+	oid := asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 32473, 1, 1}
+	credentials, roots, err := rf3testfixture.WriteCredentials(
+		t.TempDir(), oid, domain, []rafttransport.NodeID{clientNode, serverNode},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientProfile, err := servicetls.LoadProfile(credentials[0].Certificate, credentials[0].Key, roots, oid.String(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverProfile, err := servicetls.LoadProfile(credentials[1].Certificate, credentials[1].Key, roots, oid.String(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := func() time.Time { return time.Now().Add(5 * time.Second) }
+	metricsSvc, err := servicemetrics.NewService(servicemetrics.ServiceOptions{
+		Provider:      &testRF3StreamMetricsProvider{},
+		Authorize:     func(rafttransport.PeerIdentity) bool { return true },
+		ReadDeadline:  deadline,
+		WriteDeadline: deadline,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux, err := shardcontrol.New(shardcontrol.Route{
+		Discriminator: servicemetrics.RequestDiscriminator(),
+		Handler:       metricsSvc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		payload []byte
+		wantErr error
+	}{
+		{name: "clean EOF before first byte", payload: nil, wantErr: nil},
+		{name: "partial discriminator then EOF", payload: []byte{'V', 'B', 'M'}, wantErr: shardcontrol.ErrMux},
+		{name: "corrupt 8-byte discriminator", payload: []byte{'B', 'A', 'D', 'D', 'I', 'S', 'C', '0'}, wantErr: shardcontrol.ErrMux},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+
+			serverErrCh := make(chan error, 1)
+			go func() {
+				raw, acceptErr := listener.Accept()
+				if acceptErr != nil {
+					serverErrCh <- acceptErr
+					return
+				}
+				serverConn, serveErr := serverProfile.Server(t.Context(), raw, rafttransport.TrafficShardControl, deadline)
+				if serveErr != nil {
+					_ = raw.Close()
+					serverErrCh <- serveErr
+					return
+				}
+				serverErrCh <- serveRF3ControlStream(t.Context(), mux, serverConn, 5*time.Second)
+			}()
+
+			clientRaw, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			clientConn, err := clientProfile.Client(t.Context(), clientRaw, serverNode, rafttransport.TrafficShardControl, deadline)
+			if err != nil {
+				_ = clientRaw.Close()
+				t.Fatal(err)
+			}
+			if len(tc.payload) > 0 {
+				if _, err := clientConn.Write(tc.payload); err != nil {
+					_ = clientConn.Close()
+					t.Fatalf("write payload: %v", err)
+				}
+			}
+			_ = clientConn.Close()
+
+			select {
+			case gotErr := <-serverErrCh:
+				if tc.wantErr == nil {
+					if gotErr != nil {
+						t.Fatalf("serveRF3ControlStream err=%v want nil", gotErr)
+					}
+				} else if !errors.Is(gotErr, tc.wantErr) {
+					t.Fatalf("serveRF3ControlStream err=%v want %v", gotErr, tc.wantErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("serveRF3ControlStream did not return")
+			}
+		})
+	}
+}
+
 func sha256Sum(data []byte) [32]byte {
 	return sha256.Sum256(data)
 }

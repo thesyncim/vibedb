@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/multiraft"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -856,6 +857,8 @@ func (registry *Registry) settleProposalAdmission(
 	attempt.outcome = OutcomeProposalRefused
 	if errors.Is(admission.Cause, raftmodel.ErrNotLeader) {
 		attempt.outcome = OutcomeNotLeader
+	} else if errors.Is(admission.Cause, nodemem.ErrRaftMemory) {
+		attempt.outcome = OutcomeMemoryPressure
 	} else if deterministic, known := outcomeCode(admission.Cause); known {
 		attempt.outcome = deterministic
 	}
