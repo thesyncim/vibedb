@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,12 @@ const (
 	// DefaultIntentConflictRetries bounds intent-resolution retries on a single Read.
 	DefaultIntentConflictRetries = 4
 
+	// DefaultReapInterval caps the automatic background reaper sweep interval
+	// when ReapInterval is unset and IdleTimeout or MaxLifetime is configured.
+	DefaultReapInterval = time.Second
+
+	minAutoReapInterval = 10 * time.Millisecond
+
 	// txnArenaMaxMultiplier bounds the append-only workspace arena against
 	// pathological repeated overwrites of the same key within one transaction.
 	txnArenaMaxMultiplier int64 = 4
@@ -40,6 +47,11 @@ const (
 var (
 	// ErrTxnClosed is returned when operating on an already committed or rolled-back transaction.
 	ErrTxnClosed = errors.New("distributed transaction is already closed")
+
+	// ErrTransactionExpired is returned when operating on or committing an
+	// interactive transaction that was aborted by the coordinator reaper after
+	// exceeding its configured IdleTimeout or MaxLifetime.
+	ErrTransactionExpired = errors.New("distributed transaction expired")
 
 	// ErrTxnRestartRequired is returned when a read encounters a version inside
 	// the HLC uncertainty window after prior reads/writes have already occurred,
@@ -103,6 +115,25 @@ type InteractiveConfig struct {
 
 	MaxUncertaintyRestarts int
 	IntentConflictRetries  int
+
+	// IdleTimeout, when > 0, bounds how long an interactive transaction may
+	// remain open without activity before ReapExpired aborts it. Zero disables
+	// idle expiration.
+	IdleTimeout time.Duration
+
+	// MaxLifetime, when > 0, bounds the total wall/monotonic lifetime of an
+	// interactive transaction regardless of ongoing activity before ReapExpired
+	// aborts it. Zero disables lifetime expiration.
+	MaxLifetime time.Duration
+
+	// ReapInterval configures the background reaper sweep period used by
+	// StartReaper. When zero, an interval is derived from IdleTimeout and
+	// MaxLifetime, clamped to [10ms, DefaultReapInterval].
+	ReapInterval time.Duration
+
+	// Now provides the clock used for transaction start/activity timestamps and
+	// background reaper sweeps. When nil, time.Now is used.
+	Now func() time.Time
 }
 
 // BeginOptions allows per-transaction overrides on BeginWithOptions.
@@ -111,18 +142,33 @@ type BeginOptions struct {
 	ReadCut   *hlc.ReadCut
 }
 
+type activeTxnEntry struct {
+	txn    *InteractiveTxn
+	readTS hlc.Timestamp
+}
+
 // InteractiveCoordinator coordinates multi-statement interactive distributed
 // transactions with HLC global MVCC read cuts and atomic 2-phase write-intent commits.
 type InteractiveCoordinator struct {
-	cfg        InteractiveConfig
-	nextTxnID  atomic.Uint64
+	cfg         InteractiveConfig
+	nextTxnID   atomic.Uint64
+	reapedCount atomic.Uint64
+
 	activeMu   sync.Mutex
-	activeTxns map[uint64]hlc.Timestamp
+	activeTxns map[uint64]activeTxnEntry
+
+	reaperMu     sync.Mutex
+	reaperCancel context.CancelFunc
+	reaperDone   chan struct{}
+	closed       bool
 }
 
 // NewInteractiveCoordinator validates cfg and constructs an InteractiveCoordinator.
 func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, error) {
 	if cfg.Clock == nil || cfg.Decisions == nil || cfg.Participants == nil {
+		return nil, ErrInvalidConfig
+	}
+	if cfg.IdleTimeout < 0 || cfg.MaxLifetime < 0 || cfg.ReapInterval < 0 {
 		return nil, ErrInvalidConfig
 	}
 	if cfg.MaxGroups <= 0 {
@@ -142,7 +188,7 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 	}
 	coord := &InteractiveCoordinator{
 		cfg:        cfg,
-		activeTxns: make(map[uint64]hlc.Timestamp),
+		activeTxns: make(map[uint64]activeTxnEntry),
 	}
 	if maxProvider, ok := cfg.Decisions.(interface{ MaxDecisionTxnID() uint64 }); ok {
 		if maxID := maxProvider.MaxDecisionTxnID(); maxID > 0 {
@@ -150,6 +196,55 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 		}
 	}
 	return coord, nil
+}
+
+func (c *InteractiveCoordinator) now() time.Time {
+	if c != nil && c.cfg.Now != nil {
+		return c.cfg.Now()
+	}
+	return time.Now()
+}
+
+func (c *InteractiveCoordinator) reaperEnabled() bool {
+	return c != nil && (c.cfg.IdleTimeout > 0 || c.cfg.MaxLifetime > 0)
+}
+
+func (c *InteractiveCoordinator) effectiveReapInterval() time.Duration {
+	if c.cfg.ReapInterval > 0 {
+		return c.cfg.ReapInterval
+	}
+	var minBound time.Duration
+	if c.cfg.IdleTimeout > 0 {
+		minBound = c.cfg.IdleTimeout
+	}
+	if c.cfg.MaxLifetime > 0 && (minBound == 0 || c.cfg.MaxLifetime < minBound) {
+		minBound = c.cfg.MaxLifetime
+	}
+	if minBound <= 0 {
+		return DefaultReapInterval
+	}
+	interval := minBound / 4
+	if interval < minAutoReapInterval {
+		interval = minAutoReapInterval
+	}
+	if interval > DefaultReapInterval {
+		interval = DefaultReapInterval
+	}
+	return interval
+}
+
+func (c *InteractiveCoordinator) isExpiredAt(tx *InteractiveTxn, now time.Time) bool {
+	lifetime := now.Sub(tx.startedAt)
+	if c.cfg.MaxLifetime > 0 && lifetime >= c.cfg.MaxLifetime {
+		return true
+	}
+	if c.cfg.IdleTimeout > 0 {
+		idle := lifetime - time.Duration(tx.lastActivityOffsetNS.Load())
+		if idle >= c.cfg.IdleTimeout {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *InteractiveCoordinator) advanceNextTxnID(minID uint64) {
@@ -164,16 +259,17 @@ func (c *InteractiveCoordinator) advanceNextTxnID(minID uint64) {
 	}
 }
 
-func (c *InteractiveCoordinator) registerActive(txnID uint64, readTS hlc.Timestamp) {
+func (c *InteractiveCoordinator) registerActive(txnID uint64, tx *InteractiveTxn, readTS hlc.Timestamp) {
 	c.activeMu.Lock()
-	c.activeTxns[txnID] = readTS
+	c.activeTxns[txnID] = activeTxnEntry{txn: tx, readTS: readTS}
 	c.activeMu.Unlock()
 }
 
 func (c *InteractiveCoordinator) updateActiveReadTS(txnID uint64, readTS hlc.Timestamp) {
 	c.activeMu.Lock()
-	if _, ok := c.activeTxns[txnID]; ok {
-		c.activeTxns[txnID] = readTS
+	if entry, ok := c.activeTxns[txnID]; ok {
+		entry.readTS = readTS
+		c.activeTxns[txnID] = entry
 	}
 	c.activeMu.Unlock()
 }
@@ -201,6 +297,159 @@ func (c *InteractiveCoordinator) BegunTxnCount() uint64 {
 	return c.nextTxnID.Load()
 }
 
+// ReapedCount returns the total number of interactive transactions aborted by
+// the expiration reaper (monotonically increasing).
+func (c *InteractiveCoordinator) ReapedCount() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.reapedCount.Load()
+}
+
+// StartReaper starts an optional background goroutine that periodically sweeps
+// expired transactions via ReapExpiredContext until ctx is canceled or Close is
+// called. Calling StartReaper when neither IdleTimeout nor MaxLifetime is
+// configured, when a reaper is already active, or after Close is a no-op.
+func (c *InteractiveCoordinator) StartReaper(ctx context.Context) {
+	if !c.reaperEnabled() {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.reaperMu.Lock()
+	if c.closed || c.reaperDone != nil {
+		c.reaperMu.Unlock()
+		return
+	}
+	reaperCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	c.reaperCancel = cancel
+	c.reaperDone = done
+	interval := c.effectiveReapInterval()
+	c.reaperMu.Unlock()
+
+	go func() {
+		defer close(done)
+		defer cancel()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-reaperCtx.Done():
+				return
+			case <-ticker.C:
+				c.ReapExpiredContext(reaperCtx, c.now())
+			}
+		}
+	}()
+}
+
+// Close stops any background reaper started via StartReaper and waits for it to
+// exit. Calling Close multiple times or when no reaper was started is safe.
+func (c *InteractiveCoordinator) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.reaperMu.Lock()
+	c.closed = true
+	cancel := c.reaperCancel
+	done := c.reaperDone
+	c.reaperMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+	return nil
+}
+
+// ReapExpired identifies active transactions past IdleTimeout or MaxLifetime at
+// now (skipping any transaction currently mid-Commit), aborts them cleanly,
+// releases any staged participant intents on dirty groups, removes them from the
+// active map so SafeGCTimestamp advances immediately, and marks them expired so
+// subsequent operations return ErrTransactionExpired.
+// Returns the number of transactions reaped during this sweep.
+func (c *InteractiveCoordinator) ReapExpired(now time.Time) int {
+	return c.ReapExpiredContext(context.Background(), now)
+}
+
+// ReapExpiredContext behaves like ReapExpired while propagating ctx to
+// best-effort participant intent cleanup.
+func (c *InteractiveCoordinator) ReapExpiredContext(ctx context.Context, now time.Time) int {
+	if !c.reaperEnabled() {
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return 0
+	}
+	if now.IsZero() {
+		now = c.now()
+	}
+
+	c.activeMu.Lock()
+	if len(c.activeTxns) == 0 {
+		c.activeMu.Unlock()
+		return 0
+	}
+	var candidates []*InteractiveTxn
+	for _, entry := range c.activeTxns {
+		tx := entry.txn
+		if tx == nil || txnLifecycleState(tx.state.Load()) != txnActive {
+			continue
+		}
+		if c.isExpiredAt(tx, now) {
+			candidates = append(candidates, tx)
+		}
+	}
+	c.activeMu.Unlock()
+
+	if len(candidates) == 0 {
+		return 0
+	}
+
+	reaped := 0
+	for _, tx := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		if !tx.tryLockForReap() {
+			continue
+		}
+		if txnLifecycleState(tx.state.Load()) != txnActive || !c.isExpiredAt(tx, now) {
+			tx.mu.Unlock()
+			continue
+		}
+		var dirtyGroups []uint64
+		if tx.ws != nil && tx.writeKeys > 0 {
+			for i := range tx.ws.groups {
+				if tx.ws.groups[i].activeWrites > 0 {
+					dirtyGroups = append(dirtyGroups, tx.ws.groups[i].groupID)
+				}
+			}
+			if len(dirtyGroups) > 1 {
+				slices.Sort(dirtyGroups)
+			}
+		}
+		tx.clearLocalStateLocked()
+		tx.state.Store(uint32(txnExpired))
+		c.unregisterActive(tx.id)
+		tx.mu.Unlock()
+
+		if len(dirtyGroups) > 0 {
+			_ = c.resolveAllParticipants(ctx, dirtyGroups, tx.id, hlc.Timestamp{}, false)
+		}
+		c.reapedCount.Add(1)
+		reaped++
+	}
+	return reaped
+}
+
 // SafeGCTimestamp computes the highest HLC timestamp that is safe for MVCC
 // version garbage collection: no newer than the closed timestamp
 // (now - maxOffset - retentionWindow) and bounded at or below the minimum
@@ -224,13 +473,13 @@ func (c *InteractiveCoordinator) SafeGCTimestamp(retentionWindow time.Duration) 
 	safe := hlc.Timestamp{WallTime: now.WallTime - maxOff - int64(retentionWindow), Logical: 0}
 
 	c.activeMu.Lock()
-	for _, readTS := range c.activeTxns {
-		if readTS.IsEmpty() {
+	for _, entry := range c.activeTxns {
+		if entry.readTS.IsEmpty() {
 			c.activeMu.Unlock()
 			return hlc.Timestamp{}
 		}
-		if readTS.Less(safe) {
-			safe = readTS
+		if entry.readTS.Less(safe) {
+			safe = entry.readTS
 		}
 	}
 	c.activeMu.Unlock()
@@ -267,15 +516,18 @@ func (c *InteractiveCoordinator) BeginWithOptions(ctx context.Context, opts Begi
 	if opts.Isolation != nil {
 		iso = *opts.Isolation
 	}
+	startedAt := c.now()
 	id := c.nextTxnID.Add(1)
-	c.registerActive(id, cut.ReadTS)
-	return &InteractiveTxn{
+	tx := &InteractiveTxn{
 		coord:     c,
 		id:        id,
 		isolation: iso,
 		readCut:   cut,
-		state:     txnActive,
-	}, nil
+		startedAt: startedAt,
+	}
+	tx.state.Store(uint32(txnActive))
+	c.registerActive(id, tx, cut.ReadTS)
+	return tx, nil
 }
 
 // Recover scans all unresolved durable coordinator decisions left behind by a
@@ -420,8 +672,10 @@ type txnLifecycleState uint8
 
 const (
 	txnActive txnLifecycleState = iota
+	txnCommitting
 	txnCommitted
 	txnAborted
+	txnExpired
 )
 
 type arenaSpan struct {
@@ -650,19 +904,72 @@ var txnWorkspacePool = sync.Pool{
 // InteractiveTxn is an active multi-statement distributed transaction spanning
 // up to MaxGroups independent shard/Raft groups.
 type InteractiveTxn struct {
-	mu            sync.Mutex
-	coord         *InteractiveCoordinator
-	id            uint64
-	isolation     IsolationLevel
-	readCut       hlc.ReadCut
-	state         txnLifecycleState
-	maxConflictTS hlc.Timestamp
+	mu                   sync.Mutex
+	coord                *InteractiveCoordinator
+	id                   uint64
+	isolation            IsolationLevel
+	readCut              hlc.ReadCut
+	state                atomic.Uint32 // stores txnLifecycleState; mutations occur under mu
+	maxConflictTS        hlc.Timestamp
+	startedAt            time.Time
+	lastActivityOffsetNS atomic.Int64
 
 	ws *txnWorkspace
 
 	writeKeys  int
 	readKeys   int
 	writeBytes int64
+}
+
+func (t *InteractiveTxn) checkActiveLocked() error {
+	switch txnLifecycleState(t.state.Load()) {
+	case txnActive:
+		return nil
+	case txnExpired:
+		return ErrTransactionExpired
+	default:
+		return ErrTxnClosed
+	}
+}
+
+func (t *InteractiveTxn) touchActivityLocked() {
+	off := int64(t.coord.now().Sub(t.startedAt))
+	if off <= 0 {
+		return
+	}
+	for {
+		cur := t.lastActivityOffsetNS.Load()
+		if off <= cur {
+			return
+		}
+		if t.lastActivityOffsetNS.CompareAndSwap(cur, off) {
+			return
+		}
+	}
+}
+
+func (t *InteractiveTxn) tryLockForReap() bool {
+	for range 8 {
+		if txnLifecycleState(t.state.Load()) != txnActive {
+			return false
+		}
+		if t.mu.TryLock() {
+			return true
+		}
+		runtime.Gosched()
+	}
+	return false
+}
+
+// StartedAt returns the timestamp at which this transaction began.
+func (t *InteractiveTxn) StartedAt() time.Time {
+	return t.startedAt
+}
+
+// LastActivityAt returns the timestamp of the most recent recorded activity on
+// this transaction.
+func (t *InteractiveTxn) LastActivityAt() time.Time {
+	return t.startedAt.Add(time.Duration(t.lastActivityOffsetNS.Load()))
 }
 
 func (t *InteractiveTxn) ensureWorkspaceLocked() *txnWorkspace {
@@ -693,7 +1000,7 @@ func (t *InteractiveTxn) Isolation() IsolationLevel {
 // writes nor recorded reads.
 func (t *InteractiveTxn) IsClean() bool {
 	t.mu.Lock()
-	clean := t.state == txnActive && t.writeKeys == 0 && t.readKeys == 0
+	clean := txnLifecycleState(t.state.Load()) == txnActive && t.writeKeys == 0 && t.readKeys == 0
 	t.mu.Unlock()
 	return clean
 }
@@ -771,9 +1078,10 @@ func (t *InteractiveTxn) Read(ctx context.Context, groupID uint64, key []byte) (
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.state != txnActive {
-		return nil, false, ErrTxnClosed
+	if err := t.checkActiveLocked(); err != nil {
+		return nil, false, err
 	}
+	t.touchActivityLocked()
 
 	// 1. Read-your-writes: check local staged buffer first.
 	if t.ws != nil {
@@ -843,6 +1151,7 @@ func (t *InteractiveTxn) Read(ctx context.Context, groupID uint64, key []byte) (
 		if err := t.recordReadLocked(groupID, key); err != nil {
 			return nil, false, err
 		}
+		t.touchActivityLocked()
 		if !res.Found {
 			return nil, false, nil
 		}
@@ -905,10 +1214,11 @@ func (t *InteractiveTxn) ReadBatch(ctx context.Context, groupID uint64, keys [][
 	founds := make([]bool, len(keys))
 
 	t.mu.Lock()
-	if t.state != txnActive {
+	if err := t.checkActiveLocked(); err != nil {
 		t.mu.Unlock()
-		return nil, nil, ErrTxnClosed
+		return nil, nil, err
 	}
+	t.touchActivityLocked()
 	var remoteIdx []int
 	var remoteKeys [][]byte
 	for i, key := range keys {
@@ -957,10 +1267,11 @@ func (t *InteractiveTxn) ReadBatch(ctx context.Context, groupID uint64, keys [][
 	}
 	var fallback []int
 	t.mu.Lock()
-	if t.state != txnActive {
+	if err := t.checkActiveLocked(); err != nil {
 		t.mu.Unlock()
-		return nil, nil, ErrTxnClosed
+		return nil, nil, err
 	}
+	t.touchActivityLocked()
 	for j, res := range batchRes {
 		if res.IntentConflict || res.Decision != hlc.ReadVisible {
 			fallback = append(fallback, j)
@@ -1001,10 +1312,11 @@ func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix 
 	}
 
 	t.mu.Lock()
-	if t.state != txnActive {
+	if err := t.checkActiveLocked(); err != nil {
 		t.mu.Unlock()
-		return nil, ErrTxnClosed
+		return nil, err
 	}
+	t.touchActivityLocked()
 	var stagedKeys [][]byte
 	if t.ws != nil {
 		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
@@ -1082,9 +1394,10 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.state != txnActive {
-		return ErrTxnClosed
+	if err := t.checkActiveLocked(); err != nil {
+		return err
 	}
+	t.touchActivityLocked()
 
 	var (
 		prev    stagedWrite
@@ -1189,9 +1502,10 @@ func (t *InteractiveTxn) Savepoint(name string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.state != txnActive {
-		return ErrTxnClosed
+	if err := t.checkActiveLocked(); err != nil {
+		return err
 	}
+	t.touchActivityLocked()
 	ws := t.ensureWorkspaceLocked()
 	ws.savepoints = append(ws.savepoints, savepointEntry{
 		name:        name,
@@ -1211,9 +1525,10 @@ func (t *InteractiveTxn) RollbackTo(name string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.state != txnActive {
-		return ErrTxnClosed
+	if err := t.checkActiveLocked(); err != nil {
+		return err
 	}
+	t.touchActivityLocked()
 	if t.ws == nil {
 		return ErrSavepointNotFound
 	}
@@ -1280,9 +1595,10 @@ func (t *InteractiveTxn) ReleaseSavepoint(name string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.state != txnActive {
-		return ErrTxnClosed
+	if err := t.checkActiveLocked(); err != nil {
+		return err
 	}
+	t.touchActivityLocked()
 	if t.ws == nil {
 		return ErrSavepointNotFound
 	}
@@ -1308,14 +1624,14 @@ func (t *InteractiveTxn) Rollback(ctx context.Context) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	switch t.state {
-	case txnAborted:
+	switch txnLifecycleState(t.state.Load()) {
+	case txnAborted, txnExpired:
 		return nil
-	case txnCommitted:
+	case txnCommitted, txnCommitting:
 		return ErrTxnClosed
 	default:
 		t.clearLocalStateLocked()
-		t.state = txnAborted
+		t.state.Store(uint32(txnAborted))
 		t.coord.unregisterActive(t.id)
 		return nil
 	}
@@ -1343,15 +1659,17 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.state != txnActive {
-		return hlc.Timestamp{}, ErrTxnClosed
+	if err := t.checkActiveLocked(); err != nil {
+		return hlc.Timestamp{}, err
 	}
+	t.state.Store(uint32(txnCommitting))
+	t.touchActivityLocked()
 	defer t.coord.unregisterActive(t.id)
 
 	// Read-only fast path: MVCC snapshot consistency was already enforced on every Read.
 	if t.writeKeys == 0 || t.ws == nil {
 		t.clearLocalStateLocked()
-		t.state = txnCommitted
+		t.state.Store(uint32(txnCommitted))
 		return t.readCut.ReadTS, nil
 	}
 
@@ -1393,11 +1711,11 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 			if err := committer.CommitSingleGroup(ctx, gid, t.id, t.readCut.ReadTS, commitTS, readKeys, intents); err != nil {
 				t.observeConflictError(err)
 				t.clearLocalStateLocked()
-				t.state = txnAborted
+				t.state.Store(uint32(txnAborted))
 				return hlc.Timestamp{}, err
 			}
 			t.clearLocalStateLocked()
-			t.state = txnCommitted
+			t.state.Store(uint32(txnCommitted))
 			return commitTS, nil
 		}
 	}
@@ -1413,7 +1731,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	}
 	if err := t.coord.cfg.Decisions.PutDecision(ctx, pendingRec); err != nil {
 		t.clearLocalStateLocked()
-		t.state = txnAborted
+		t.state.Store(uint32(txnAborted))
 		return hlc.Timestamp{}, err
 	}
 
@@ -1432,7 +1750,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 			t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
 		}
 		t.clearLocalStateLocked()
-		t.state = txnAborted
+		t.state.Store(uint32(txnAborted))
 		return hlc.Timestamp{}, err
 	}
 
@@ -1462,14 +1780,14 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 					t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
 				}
 				t.clearLocalStateLocked()
-				t.state = txnAborted
+				t.state.Store(uint32(txnAborted))
 				return hlc.Timestamp{}, err
 			}
 			if !errors.Is(abortErr, ErrDecisionConflict) {
 				// Durable outcome is unknown (DecisionStore unreachable).
 				// Leave intents intact for RecoverTransaction to resolve deterministically.
 				t.clearLocalStateLocked()
-				t.state = txnAborted
+				t.state.Store(uint32(txnAborted))
 				return hlc.Timestamp{}, errors.Join(ErrCommitOutcomeUnknown, err)
 			}
 		}
@@ -1483,7 +1801,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 					t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
 				}
 				t.clearLocalStateLocked()
-				t.state = txnCommitted
+				t.state.Store(uint32(txnCommitted))
 				return existing.CommitTS, nil
 			case TxnDecisionAborted:
 				confirmedAborted = true
@@ -1494,7 +1812,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		}
 		// If GetDecision failed or status was not terminal, leave intents intact for RecoverTransaction.
 		t.clearLocalStateLocked()
-		t.state = txnAborted
+		t.state.Store(uint32(txnAborted))
 		if !confirmedAborted {
 			return hlc.Timestamp{}, errors.Join(ErrCommitOutcomeUnknown, err)
 		}
@@ -1508,7 +1826,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		t.coord.markDecisionResolvedBestEffort(resolveCtx, t.id)
 	}
 	t.clearLocalStateLocked()
-	t.state = txnCommitted
+	t.state.Store(uint32(txnCommitted))
 	return commitTS, nil
 }
 

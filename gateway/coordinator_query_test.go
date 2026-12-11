@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 )
 
 func TestCoordinatorQueryMatchesGlobalSQLSemantics(t *testing.T) {
@@ -211,6 +215,440 @@ func TestCoordinatorQueryPrunesNestedShardKeysWithoutCrossingLimit(t *testing.T)
 			}
 			if !reflect.DeepEqual(got, tc.want) || result.ShardsFanned != tc.shards {
 				t.Fatalf("got=%v shards=%d; want=%v shards=%d", got, result.ShardsFanned, tc.want, tc.shards)
+			}
+		})
+	}
+}
+
+func makeBenchmarkCoordinatorInput(n int, twoTables bool) [][]shardservice.Cell {
+	rows := make([][]shardservice.Cell, 0, n*2)
+	for i := range n {
+		doc := fmt.Sprintf(`{"tenant_id":"tenant-%03d","n":%d,"tag":"tag-%02d","flag":%t}`, i%16, i, i%32, i%2 == 0)
+		rows = append(rows, []shardservice.Cell{
+			{Bytes: []byte(doc)},
+			{Bytes: []byte("0")},
+		})
+	}
+	if twoTables {
+		for i := range n {
+			doc := fmt.Sprintf(`{"tenant_id":"tenant-%03d","score":%d,"label":"lbl-%02d"}`, i%16, i*10, i%16)
+			rows = append(rows, []shardservice.Cell{
+				{Bytes: []byte(doc)},
+				{Bytes: []byte("1")},
+			})
+		}
+	}
+	return rows
+}
+
+func BenchmarkCoordinatorQueryOutput(b *testing.B) {
+	const numRows = 512
+	var seg store.Segment
+	for i := range numRows {
+		doc := fmt.Sprintf(`{"tenant_id":"tenant-%03d","n":%d,"tag":"tag-%02d","opt":%s}`,
+			i%16, i, i%32, func() string {
+				if i%4 == 0 {
+					return "null"
+				}
+				return fmt.Sprintf(`"val-%03d"`, i)
+			}())
+		if _, err := seg.Append([]byte(doc)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	stmtSQL := `SELECT tenant_id, n, tag, opt FROM messages ORDER BY n`
+	parsed, err := sqlast.Parse(stmtSQL)
+	if err != nil {
+		b.Fatal(err)
+	}
+	compiled, err := query.PrepareParsedStatementWithParameterTypes(stmtSQL, parsed, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer compiled.Release()
+
+	var exec query.Exec
+	defer exec.Release()
+	baseCursor, err := compiled.RunInto(&exec, query.FromSegment(&seg), nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	numCols := len(compiled.Columns())
+	estRows := exec.Result.RowCount
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		cursor := baseCursor
+		rows, err := materializeCoordinatorRows(&cursor, nil, numCols, estRows)
+		if err != nil || len(rows) != numRows {
+			b.Fatalf("materializeCoordinatorRows: len=%d err=%v", len(rows), err)
+		}
+	}
+}
+
+func BenchmarkCoordinatorQueryIngestAndEval(b *testing.B) {
+	ctx := context.Background()
+	profile := DefaultProfiles()[ClassBatch]
+
+	b.Run("single_table_256rows", func(b *testing.B) {
+		stmtSQL := `SELECT tenant_id, n, tag, flag FROM messages WHERE n >= 0 ORDER BY n`
+		parsed, err := sqlast.Parse(stmtSQL)
+		if err != nil {
+			b.Fatal(err)
+		}
+		compiled, err := query.PrepareParsedStatementWithParameterTypes(stmtSQL, parsed, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer compiled.Release()
+		tables := coordinatorPhysicalTables(parsed)
+		input := makeBenchmarkCoordinatorInput(256, false)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			var cancel query.CancelFlag
+			rows, err := evalCoordinatorRows(ctx, compiled, parsed, tables, input, profile, nil, &cancel, nil)
+			if err != nil || len(rows) != 256 {
+				b.Fatalf("evalCoordinatorRows: len=%d err=%v", len(rows), err)
+			}
+		}
+	})
+
+	b.Run("self_join_128rows", func(b *testing.B) {
+		stmtSQL := `SELECT a.tenant_id, a.n, b.tag FROM messages AS a JOIN messages AS b ON a.n = b.n ORDER BY a.n`
+		parsed, err := sqlast.Parse(stmtSQL)
+		if err != nil {
+			b.Fatal(err)
+		}
+		compiled, err := query.PrepareParsedStatementWithParameterTypes(stmtSQL, parsed, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer compiled.Release()
+		tables := coordinatorPhysicalTables(parsed)
+		input := makeBenchmarkCoordinatorInput(128, false)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			var cancel query.CancelFlag
+			rows, err := evalCoordinatorRows(ctx, compiled, parsed, tables, input, profile, nil, &cancel, nil)
+			if err != nil || len(rows) != 128 {
+				b.Fatalf("evalCoordinatorRows: len=%d err=%v", len(rows), err)
+			}
+		}
+	})
+}
+
+func TestCoordinatorQueryOutputArenaPacking(t *testing.T) {
+	// Include row 0 with NULLs and short values followed by much larger rows so
+	// the arena growth + rebase path is thoroughly exercised.
+	const numRows = 128
+	var seg store.Segment
+	want := make([]string, numRows)
+	for i := range numRows {
+		var optJSON, optWant string
+		switch {
+		case i == 0 || i%5 == 0:
+			optJSON = "null"
+			optWant = "null"
+		case i%7 == 0:
+			optJSON = `""`
+			optWant = `""`
+		default:
+			payload := strings.Repeat("x", 10+(i%64))
+			optJSON = fmt.Sprintf("%q", payload)
+			optWant = optJSON
+		}
+		doc := fmt.Sprintf(`{"tenant_id":"t-%03d","n":%d,"flag":%t,"opt":%s}`, i, i, i%2 == 0, optJSON)
+		if _, err := seg.Append([]byte(doc)); err != nil {
+			t.Fatalf("seg.Append[%d]: %v", i, err)
+		}
+		want[i] = fmt.Sprintf("%q|%d|%t|%s", fmt.Sprintf("t-%03d", i), i, i%2 == 0, optWant)
+	}
+
+	stmtSQL := `SELECT tenant_id, n, flag, opt FROM messages ORDER BY n`
+	parsed, err := sqlast.Parse(stmtSQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiled, err := query.PrepareParsedStatementWithParameterTypes(stmtSQL, parsed, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compiled.Release()
+
+	var exec query.Exec
+	defer exec.Release()
+	baseCursor, err := compiled.RunInto(&exec, query.FromSegment(&seg), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	numCols := len(compiled.Columns())
+
+	// Exercise both underestimated estRows (forces growth) and exact estRows.
+	for _, est := range []int{0, 2, exec.Result.RowCount} {
+		cursor := baseCursor
+		rows, err := materializeCoordinatorRows(&cursor, nil, numCols, est)
+		if err != nil {
+			t.Fatalf("est=%d materializeCoordinatorRows: %v", est, err)
+		}
+		if len(rows) != numRows {
+			t.Fatalf("est=%d len(rows) = %d, want %d", est, len(rows), numRows)
+		}
+
+		// Verify exact content, full-slice caps, contiguous Cell backing slab,
+		// and a single contiguous JSON byte arena across all non-null cells.
+		baseCellPtr := uintptr(unsafe.Pointer(&rows[0][0]))
+		cellSize := unsafe.Sizeof(shardservice.Cell{})
+		var prevArenaEnd uintptr
+		for r, row := range rows {
+			if len(row) != numCols || cap(row) != numCols {
+				t.Fatalf("est=%d row[%d] len=%d cap=%d, want %d/%d", est, r, len(row), cap(row), numCols, numCols)
+			}
+			wantCellPtr := baseCellPtr + uintptr(r*numCols)*cellSize
+			if gotPtr := uintptr(unsafe.Pointer(&row[0])); gotPtr != wantCellPtr {
+				t.Fatalf("est=%d row[%d] is not packed into the flat Cell slab: got %#x want %#x", est, r, gotPtr, wantCellPtr)
+			}
+			if got := joinedSQLCells(row); got != want[r] {
+				t.Fatalf("est=%d row[%d] = %q, want %q", est, r, got, want[r])
+			}
+			for c, cell := range row {
+				if cell.Null || len(cell.Bytes) == 0 {
+					continue
+				}
+				if cap(cell.Bytes) != len(cell.Bytes) {
+					t.Fatalf("est=%d cell[%d][%d] cap=%d != len=%d", est, r, c, cap(cell.Bytes), len(cell.Bytes))
+				}
+				start := uintptr(unsafe.Pointer(&cell.Bytes[0]))
+				if prevArenaEnd != 0 && start != prevArenaEnd {
+					t.Fatalf("est=%d cell[%d][%d] bytes not contiguous in single arena: start=%#x prevEnd=%#x", est, r, c, start, prevArenaEnd)
+				}
+				prevArenaEnd = start + uintptr(len(cell.Bytes))
+			}
+		}
+	}
+
+	// Verify O(1) heap allocations when estRows matches RowCount (warm pool).
+	{
+		c := baseCursor
+		if _, err := materializeCoordinatorRows(&c, nil, numCols, exec.Result.RowCount); err != nil {
+			t.Fatal(err)
+		}
+		allocs := testing.AllocsPerRun(50, func() {
+			c := baseCursor
+			rows, err := materializeCoordinatorRows(&c, nil, numCols, exec.Result.RowCount)
+			if err != nil || len(rows) != numRows {
+				t.Fatalf("materializeCoordinatorRows: len=%d err=%v", len(rows), err)
+			}
+		})
+		if allocs > 5 {
+			t.Fatalf("materializeCoordinatorRows allocs/op = %.1f, want <= 5 (O(1))", allocs)
+		}
+	}
+
+	// Verify 0-row and 1-row fast paths.
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want []string
+	}{
+		{"zero_rows", `SELECT tenant_id, n FROM messages WHERE n < 0`, nil},
+		{"one_row", `SELECT COUNT(*), SUM(n) FROM messages`, []string{"128|8128"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := sqlast.Parse(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := query.PrepareParsedStatementWithParameterTypes(tc.sql, p, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Release()
+			var ex query.Exec
+			defer ex.Release()
+			cur, err := c.RunInto(&ex, query.FromSegment(&seg), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := materializeCoordinatorRows(&cur, nil, len(c.Columns()), ex.Result.RowCount)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, row := range rows {
+				got = append(got, joinedSQLCells(row))
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
+	// 1. parseCoordinatorSourceIndex edge cases.
+	for _, tc := range []struct {
+		in    string
+		limit int
+		want  int
+		ok    bool
+	}{
+		{"0", 1, 0, true},
+		{"0", 3, 0, true},
+		{"2", 3, 2, true},
+		{"3", 3, 0, false},
+		{"", 3, 0, false},
+		{"-1", 3, 0, false},
+		{"0a", 3, 0, false},
+		{" 0", 3, 0, false},
+		{"999999999999999999999999", 10, 0, false},
+		{"0", 0, 0, false},
+	} {
+		got, ok := parseCoordinatorSourceIndex([]byte(tc.in), tc.limit)
+		if got != tc.want || ok != tc.ok {
+			t.Fatalf("parseCoordinatorSourceIndex(%q, %d) = (%d, %v), want (%d, %v)", tc.in, tc.limit, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	ctx := context.Background()
+	input100 := makeBenchmarkCoordinatorInput(100, false)
+	inputTwoTables := makeBenchmarkCoordinatorInput(64, true)
+
+	// 2. Verify reduced memory amplification: 100 rows (~60B JSON each) must fit
+	// easily within a 128 KiB MaxAggregateBytes budget (previously the 16x + 512
+	// charge demanded > 180 KiB and failed), while an overly tiny budget still
+	// cleanly returns ErrResultLimit.
+	for _, tc := range []struct {
+		name string
+		sql  string
+		rows [][]shardservice.Cell
+	}{
+		{"direct_segment", `SELECT COUNT(*), SUM(n) FROM messages`, input100},
+		{"catalog_builder", `WITH c AS (SELECT n FROM messages) SELECT COUNT(*), SUM(n) FROM c`, input100},
+	} {
+		t.Run(tc.name+"_budget", func(t *testing.T) {
+			parsed, err := sqlast.Parse(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compiled, err := query.PrepareParsedStatementWithParameterTypes(tc.sql, parsed, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer compiled.Release()
+			tables := coordinatorPhysicalTables(parsed)
+
+			tight := DefaultProfiles()[ClassBatch]
+			tight.MaxAggregateBytes = 128 << 10
+			var cancel query.CancelFlag
+			rows, err := evalCoordinatorRows(ctx, compiled, parsed, tables, tc.rows, tight, nil, &cancel, nil)
+			if err != nil {
+				t.Fatalf("tight 128KiB budget failed unexpectedly: %v", err)
+			}
+			if len(rows) != 1 || joinedSQLCells(rows[0]) != "100|4950" {
+				t.Fatalf("got rows=%v, want [100|4950]", rows)
+			}
+
+			tooSmall := DefaultProfiles()[ClassBatch]
+			tooSmall.MaxAggregateBytes = 4 << 10
+			if _, err := evalCoordinatorRows(ctx, compiled, parsed, tables, tc.rows, tooSmall, nil, &cancel, nil); !errors.Is(err, ErrResultLimit) {
+				t.Fatalf("4KiB budget err = %v, want ErrResultLimit", err)
+			}
+
+			// Malformed source rows must fail with ErrMalformedRequest.
+			badRows := [][]shardservice.Cell{{{Bytes: []byte(`{"n":1}`)}, {Bytes: []byte("99")}}}
+			if _, err := evalCoordinatorRows(ctx, compiled, parsed, tables, badRows, tight, nil, &cancel, nil); !errors.Is(err, ErrMalformedRequest) {
+				t.Fatalf("bad source index err = %v, want ErrMalformedRequest", err)
+			}
+			nullRows := [][]shardservice.Cell{{{Null: true}, {Bytes: []byte("0")}}}
+			if _, err := evalCoordinatorRows(ctx, compiled, parsed, tables, nullRows, tight, nil, &cancel, nil); !errors.Is(err, ErrMalformedRequest) {
+				t.Fatalf("null payload err = %v, want ErrMalformedRequest", err)
+			}
+		})
+	}
+
+	// 3. Full parity between evalCoordinatorRows (direct Segment, small Collection,
+	// and large Builder paths) and reference store.Database execution.
+	buildRefDB := func(tables []string, rows [][]shardservice.Cell) store.DatabaseSnapshot {
+		var db store.Database
+		cols := make([]*store.Collection, len(tables))
+		for i, name := range tables {
+			c, err := db.CreateCollection(name, store.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cols[i] = c
+		}
+		for ord, row := range rows {
+			idx, ok := parseCoordinatorSourceIndex(row[1].Bytes, len(tables))
+			if !ok {
+				t.Fatalf("bad idx %q", row[1].Bytes)
+			}
+			if _, err := cols[idx].Put(fmt.Sprintf("%d", ord), row[0].Bytes); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return db.Snapshot()
+	}
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+		rows [][]shardservice.Cell
+	}{
+		{"direct_group_having_order", `SELECT tenant_id, COUNT(*), SUM(n) FROM messages WHERE n >= 10 GROUP BY tenant_id HAVING SUM(n) > 100 ORDER BY tenant_id LIMIT 5 OFFSET 1`, input100},
+		{"direct_window", `SELECT n, ROW_NUMBER() OVER (ORDER BY n DESC) AS rn FROM messages WHERE n < 20 ORDER BY rn LIMIT 5`, input100},
+		{"direct_distinct", `SELECT DISTINCT tenant_id FROM messages ORDER BY tenant_id LIMIT 8`, input100},
+		{"catalog_large_self_join", `SELECT a.n, b.tag FROM messages AS a JOIN messages AS b ON a.n = b.n WHERE a.n < 10 ORDER BY a.n`, input100},
+		{"catalog_large_two_table_join", `SELECT m.tenant_id, COUNT(*), SUM(u.score) FROM messages AS m JOIN users AS u ON m.tenant_id = u.tenant_id GROUP BY m.tenant_id ORDER BY m.tenant_id LIMIT 6`, inputTwoTables},
+		{"catalog_large_union_cte", `WITH c AS (SELECT n FROM messages WHERE n < 5) SELECT n FROM c UNION ALL SELECT n FROM messages WHERE n >= 95 ORDER BY 1`, input100},
+		{"catalog_small_join", `SELECT a.n, b.n FROM messages AS a JOIN messages AS b ON a.n = b.n ORDER BY a.n`, makeBenchmarkCoordinatorInput(8, false)},
+	} {
+		t.Run("parity_"+tc.name, func(t *testing.T) {
+			parsed, err := sqlast.Parse(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compiled, err := query.PrepareParsedStatementWithParameterTypes(tc.sql, parsed, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer compiled.Release()
+			tables := coordinatorPhysicalTables(parsed)
+
+			var cancel query.CancelFlag
+			gotRows, err := evalCoordinatorRows(ctx, compiled, parsed, tables, tc.rows, DefaultProfiles()[ClassBatch], nil, &cancel, nil)
+			if err != nil {
+				t.Fatalf("evalCoordinatorRows: %v", err)
+			}
+
+			var refExec query.Exec
+			defer refExec.Release()
+			refCur, err := compiled.RunInto(&refExec, query.FromDatabase(buildRefDB(tables, tc.rows), compiled.Collection()), nil)
+			if err != nil {
+				t.Fatalf("ref RunInto: %v", err)
+			}
+			var wantStrs, gotStrs []string
+			for refCur.Next() {
+				cells := make([]shardservice.Cell, len(compiled.Columns()))
+				for i := range cells {
+					cell := refCur.Cell(i)
+					cells[i] = shardservice.Cell{Null: cell.IsNull()}
+					if !cell.IsNull() {
+						cells[i].Bytes = cell.AppendJSON(nil)
+					}
+				}
+				wantStrs = append(wantStrs, joinedSQLCells(cells))
+			}
+			for _, row := range gotRows {
+				gotStrs = append(gotStrs, joinedSQLCells(row))
+			}
+			if !reflect.DeepEqual(gotStrs, wantStrs) {
+				t.Fatalf("parity mismatch:\ngot:  %v\nwant: %v", gotStrs, wantStrs)
 			}
 		})
 	}
