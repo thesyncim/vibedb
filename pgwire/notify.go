@@ -1,6 +1,9 @@
 package pgwire
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -26,8 +29,10 @@ import (
 // while idle and immediately before ReadyForQuery.
 
 const (
-	// maxNotifyPayloadBytes matches PostgreSQL's NOTIFY_PAYLOAD_MAX_LENGTH.
-	maxNotifyPayloadBytes = 8000
+	// MaxNotifyPayloadBytes matches PostgreSQL's NOTIFY_PAYLOAD_MAX_LENGTH.
+	MaxNotifyPayloadBytes = 8000
+	// maxNotifyPayloadBytes is the internal alias used by pgwire validation.
+	maxNotifyPayloadBytes = MaxNotifyPayloadBytes
 	// maxSessionNotifyQueue bounds unread notifications retained per session so
 	// a slow or stalled listener cannot cause unbounded memory growth.
 	maxSessionNotifyQueue = 1024
@@ -267,10 +272,70 @@ func (s *session) emitNotification(channel, payload string) error {
 		})
 		return nil
 	}
-	if s.server != nil && s.server.notifyHub != nil {
-		s.server.notifyHub.publish(s.pid, strings.Clone(channel), strings.Clone(payload))
+	if s.server != nil {
+		s.server.publishNotification(s.operationContext(), s.pid, strings.Clone(channel), strings.Clone(payload))
 	}
 	return nil
+}
+
+func newNotifyOrigin() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("pgwire: generate notification origin: %w", err)
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+// publishNotification delivers (pid, channel, payload) to local listeners
+// immediately and, when a cluster NotificationBroker is configured, broadcasts
+// the committed event to remote gateways.
+func (s *Server) publishNotification(ctx context.Context, pid int32, channel, payload string) {
+	if s == nil || s.notifyHub == nil {
+		return
+	}
+	// Always deliver locally first so same-server listeners (including self)
+	// receive the notification synchronously before ReadyForQuery, and single-
+	// server / embedded deployments incur zero broker overhead.
+	s.notifyHub.publish(pid, channel, payload)
+	if s.notifyBroker == nil || s.notifyClosed.Load() {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_ = s.notifyBroker.Publish(ctx, NotificationEvent{
+		Origin:  s.notifyOrigin,
+		PID:     pid,
+		Channel: channel,
+		Payload: payload,
+	})
+}
+
+// deliverExternalNotification handles one notification received from the
+// cluster NotificationBroker, filtering out events originated by this Server
+// so local listeners never observe duplicates.
+func (s *Server) deliverExternalNotification(ev NotificationEvent) {
+	if s == nil || s.notifyHub == nil || s.notifyClosed.Load() {
+		return
+	}
+	if ev.Origin != "" && ev.Origin == s.notifyOrigin {
+		return
+	}
+	if validateNotifyChannel(ev.Channel) != nil || validateNotifyPayload(ev.Payload) != nil {
+		return
+	}
+	s.notifyHub.publish(ev.PID, strings.Clone(ev.Channel), strings.Clone(ev.Payload))
+}
+
+func (s *Server) unsubscribeNotifications() {
+	if s == nil {
+		return
+	}
+	s.notifyUnsubOnce.Do(func() {
+		if s.notifyUnsubscribe != nil {
+			s.notifyUnsubscribe()
+		}
+	})
 }
 
 // commitTxNotifications applies any LISTEN/UNLISTEN operations queued in the
@@ -315,9 +380,10 @@ func (s *session) commitTxNotifications() {
 		}
 		return
 	}
-	if hub != nil {
+	if s.server != nil && hub != nil {
+		ctx := s.operationContext()
 		if len(pending) == 1 {
-			hub.publish(s.pid, pending[0].channel, pending[0].payload)
+			s.server.publishNotification(ctx, s.pid, pending[0].channel, pending[0].payload)
 		} else if len(pending) <= 8 {
 			for i, n := range pending {
 				dup := false
@@ -328,7 +394,7 @@ func (s *session) commitTxNotifications() {
 					}
 				}
 				if !dup {
-					hub.publish(s.pid, n.channel, n.payload)
+					s.server.publishNotification(ctx, s.pid, n.channel, n.payload)
 				}
 			}
 		} else {
@@ -338,7 +404,7 @@ func (s *session) commitTxNotifications() {
 					continue
 				}
 				seen[n] = struct{}{}
-				hub.publish(s.pid, n.channel, n.payload)
+				s.server.publishNotification(ctx, s.pid, n.channel, n.payload)
 			}
 		}
 	}

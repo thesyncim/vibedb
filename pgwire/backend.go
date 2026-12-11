@@ -24,6 +24,43 @@ type Backend interface {
 	NewSession(context.Context, SessionIdentity) (BackendSession, error)
 }
 
+// NotificationEvent is one committed PostgreSQL NOTIFY / pg_notify() event
+// transported across a cluster NotificationBroker.
+type NotificationEvent struct {
+	// Origin uniquely identifies the Server instance that published the event
+	// so it can skip re-delivering events already delivered locally.
+	Origin string
+	// PID is the PostgreSQL backend process ID of the publishing session.
+	PID int32
+	// Channel is the normalized PostgreSQL channel identifier.
+	Channel string
+	// Payload is the optional notification payload (at most MaxNotifyPayloadBytes).
+	Payload string
+}
+
+// NotificationBroker distributes committed LISTEN/NOTIFY and pg_notify()
+// notifications across multiple Server instances (such as gateways in a
+// cluster).
+//
+// When nil on both Options and Backend, Server delivers notifications purely
+// within its local notifyHub with zero additional goroutines or overhead.
+//
+// Implementations must be safe for concurrent use by multiple Server instances
+// and sessions. Publish must preserve Origin, PID, Channel, and Payload, and
+// must remain bounded so a slow or unreachable peer cannot block a session
+// indefinitely.
+type NotificationBroker interface {
+	Publish(ctx context.Context, event NotificationEvent) error
+	Subscribe(handler func(NotificationEvent)) (unsubscribe func())
+}
+
+// BackendNotificationBroker is an optional Backend interface that supplies a
+// cluster NotificationBroker when Options.NotificationBroker is not explicitly
+// set.
+type BackendNotificationBroker interface {
+	NotificationBroker() NotificationBroker
+}
+
 // BackendAutocommitWrites marks an adapter whose mutations are indivisible
 // durable requests, not writes staged in BackendSession's read transaction.
 // Such writes require a standalone Query or Execute/Sync batch. They cannot

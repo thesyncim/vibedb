@@ -117,12 +117,27 @@ type PostgreSQLBackend struct {
 	// StatsStore optionally persists ANALYZE statistics durably across gateway
 	// restarts.
 	StatsStore DistributedStatisticsStore
+	// NotificationBus optionally distributes LISTEN / UNLISTEN / NOTIFY /
+	// pg_notify() notifications across multiple gateways in a cluster. When
+	// nil, pgwire delivers notifications purely within the local Server with
+	// zero additional overhead.
+	NotificationBus pgwire.NotificationBroker
 
 	viewsOnce     sync.Once
 	views         *distributedViewRegistry
 	sequencesOnce sync.Once
 	sequences     *clusterSequenceManager
 	statsOnce     sync.Once
+}
+
+// NotificationBroker implements pgwire.BackendNotificationBroker so
+// pgwire.NewServerWithBackend automatically attaches NotificationBus when
+// configured on PostgreSQLBackend.
+func (b *PostgreSQLBackend) NotificationBroker() pgwire.NotificationBroker {
+	if b == nil {
+		return nil
+	}
+	return b.NotificationBus
 }
 
 func (b *PostgreSQLBackend) NewSession(ctx context.Context, identity pgwire.SessionIdentity) (pgwire.BackendSession, error) {

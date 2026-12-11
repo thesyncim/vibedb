@@ -115,6 +115,7 @@ func (runtime *Runtime) runServe() {
 				return
 			}
 		}
+		notifyBus := runtime.openClusterNotificationBus(logf)
 		pg, err := startGatewayPostgreSQLWithOptions(runtime.ctx, PGEndpointOptions{
 			Address:                         runtime.config.PGListenAddress,
 			TLSConfig:                       runtime.config.PGTLSConfig,
@@ -126,8 +127,12 @@ func (runtime *Runtime) runServe() {
 			DistributedTxn:                  distCoord,
 			ViewStore:                       viewStore,
 			StatsStore:                      statsStore,
+			NotificationBus:                 notifyBus,
 		}, runtime.exec, runtime.config.InternalAuthority, writer.Write, logf, runtime.frontend, runtime.pgDDL)
 		if err != nil {
+			if owned := runtime.notifyBus.Swap(nil); owned != nil {
+				_ = owned.Close()
+			}
 			runtime.setServeError(err)
 			return
 		}
@@ -369,6 +374,9 @@ func (runtime *Runtime) closeListeners() error {
 	var err error
 	err = errors.Join(err, closeGatewayListener(runtime.listener))
 	err = errors.Join(err, closeGatewayListener(runtime.controlListener))
+	if bus := runtime.notifyBus.Swap(nil); bus != nil {
+		err = errors.Join(err, bus.Close())
+	}
 	return err
 }
 
@@ -392,6 +400,9 @@ func (runtime *Runtime) waitOptionalServices() {
 	// before a live catalog session rollover or terminal seed handoff is retired.
 	if runtime.pg != nil {
 		runtime.setDrainError(runtime.pg.Close())
+	}
+	if bus := runtime.notifyBus.Swap(nil); bus != nil {
+		runtime.setDrainError(bus.Close())
 	}
 	if runtime.distCoord != nil {
 		runtime.setDrainError(runtime.distCoord.Close())
@@ -454,6 +465,9 @@ func (runtime *Runtime) closeResources() error {
 	var err error
 	err = errors.Join(err, closeGatewayListener(runtime.listener))
 	err = errors.Join(err, closeGatewayListener(runtime.controlListener))
+	if bus := runtime.notifyBus.Swap(nil); bus != nil {
+		err = errors.Join(err, bus.Close())
+	}
 	if runtime.splitRuntime != nil {
 		err = errors.Join(err, runtime.splitRuntime.Close())
 	}
