@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -87,6 +88,7 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 	seen := make(map[replicaKey]bool, len(builds))
 	groupCuts := make(map[raftmember.GroupKey]sqldriver.ReplicatedSchemaTargetProof)
 	var logical replication.Digest
+	var finalRelations []sqldriver.ReplicatedShardRelationIdentity
 	sqlDigest := sha256.Sum256([]byte(sql))
 	for _, build := range builds {
 		r := build.Request
@@ -122,6 +124,11 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 			return nil, nil, ErrSchemaRollout
 		}
 		logical = replication.Digest(description.LogicalSchemaDigest)
+		if finalRelations == nil {
+			finalRelations = slices.Clone(description.Store.Relations)
+		} else if !sameSchemaDDLRelationTopology(finalRelations, description.Store.Relations) {
+			return nil, nil, ErrSchemaRollout
+		}
 		expected, ok := declaredTableInfoFromDeclarations(declarations, table, sourceProfile.PrimaryKey)
 		if !ok {
 			return nil, nil, ErrSchemaRollout
@@ -136,17 +143,13 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 	if noOp {
 		return current, nil, nil
 	}
-	for i := range profiles {
-		p, found := state.Placement(profiles[i].Table)
-		if !found {
-			return nil, nil, ErrSchemaRollout
-		}
-		if p.Distribution == placement.Distribution {
-			profiles[i].SchemaGeneration++
-			profiles[i].LogicalSchemaDigest = logical
-		}
+	config, profiles, err := applySchemaDDLGlobalIndexTopology(
+		state, placement, sourceProfile, indexes, finalRelations, logical, profiles,
+	)
+	if err != nil {
+		return nil, nil, err
 	}
-	target, err := NewSnapshotWithReplicatedTableMetadata(state.config, state.endpoints, state.Generation()+1, indexes,
+	target, err := NewSnapshotWithReplicatedTableMetadata(config, state.endpoints, state.Generation()+1, indexes,
 		state.statistics.Descriptors(), descriptors, profiles, declarations)
 	if err != nil {
 		return nil, nil, err
@@ -265,6 +268,7 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 	seen := make(map[replicaKey]bool, len(builds))
 	sqlDigest := sha256.Sum256([]byte(sql))
 	var logical replication.Digest
+	var finalRelations []sqldriver.ReplicatedShardRelationIdentity
 	for _, build := range builds {
 		r := build.Request
 		key := replicaKey{r.Group, build.Node, build.Member}
@@ -295,6 +299,11 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 			return nil, true, ErrSchemaRolloutConflict
 		}
 		logical = replication.Digest(description.LogicalSchemaDigest)
+		if finalRelations == nil {
+			finalRelations = slices.Clone(description.Store.Relations)
+		} else if !sameSchemaDDLRelationTopology(finalRelations, description.Store.Relations) {
+			return nil, true, ErrSchemaRolloutConflict
+		}
 		expected, ok := declaredTableInfoFromDeclarations(declarations, table, sourceProfile.PrimaryKey)
 		if !ok {
 			return nil, true, ErrSchemaRollout
@@ -319,8 +328,14 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 	if alreadyCataloged {
 		return current, true, nil
 	}
-	target, err := NewSnapshotWithReplicatedTableMetadata(state.config, state.endpoints,
-		state.Generation()+1, indexes, state.statistics.Descriptors(), descriptors, profiles, declarations)
+	config, nextProfiles, err := reconcileSchemaDDLGlobalIndexTopology(
+		state, placement, sourceProfile, indexes, finalRelations, logical, profiles,
+	)
+	if err != nil {
+		return nil, true, err
+	}
+	target, err := NewSnapshotWithReplicatedTableMetadata(config, state.endpoints,
+		state.Generation()+1, indexes, state.statistics.Descriptors(), descriptors, nextProfiles, declarations)
 	if err != nil {
 		return nil, true, err
 	}
@@ -390,10 +405,301 @@ func rejectReplicatedUniqueIndex(text string, statement *sqlast.Statement) error
 	if statement == nil || statement.CreateIndex == nil || !statement.CreateIndex.Unique {
 		return nil
 	}
-	return sqlast.NewFeatureNotSupportedError(
-		text, 0,
-		"distributed CREATE UNIQUE INDEX requires a coordinated uniqueness build and is not supported",
-	)
+	return sqldriver.ValidateClusterSchemaStatement(text, statement, sqldriver.ClusterSchemaOnline)
+}
+
+// ValidateReplicatedSchemaDDL validates one online DDL statement against the
+// current catalog snapshot before starting any shard shadow build, returning
+// exact PostgreSQL SQLSTATE errors (42701, 42703, 42704, 42710, 2BP01, 42P07,
+// 0A000) and reporting whether the statement is an IF [NOT] EXISTS no-op.
+func ValidateReplicatedSchemaDDL(current *Snapshot, table, sql string) (bool, error) {
+	if current == nil || len(sql) == 0 || len(sql) > sqldriver.ReplicatedChildSchemaMaxBytes {
+		return false, ErrSchemaRollout
+	}
+	if err := rejectReplicatedUniqueIndexSQL(sql); err != nil {
+		return false, err
+	}
+	state, err := initialCatalogState(current)
+	if err != nil {
+		return false, err
+	}
+	if _, found := state.Placement(table); !found {
+		return false, sqldriver.ErrTableNotFound
+	}
+	_, indexNoOp, err := schemaDDLPlanIndexes(state, table, sql)
+	if err != nil {
+		return false, err
+	}
+	_, declarationNoOp, err := schemaDDLPlanDeclarations(state, table, sql)
+	if err != nil {
+		return false, err
+	}
+	return indexNoOp || declarationNoOp, nil
+}
+
+// FormatReplicatedSchemaDDLSQL stamps coordinator-allocated global-index
+// identity into CREATE UNIQUE INDEX and global DROP INDEX statements so shard
+// builds materialize the exact relation name, IndexID, and BucketBits without
+// wire-protocol changes. When the statement is an online CREATE UNIQUE INDEX
+// that requires backfill (i.e. not an IF NOT EXISTS no-op), uniqueIndexName is
+// returned non-empty.
+func FormatReplicatedSchemaDDLSQL(current *Snapshot, table, sql string) (formatted string, uniqueIndexName string, err error) {
+	if current == nil || table == "" || sql == "" {
+		return "", "", ErrSchemaRollout
+	}
+	statement, err := query.PrepareDML(sql)
+	if err != nil {
+		return "", "", err
+	}
+	defer statement.Release()
+	tree := statement.Tree()
+	if err := rejectReplicatedUniqueIndex(sql, tree); err != nil {
+		return "", "", err
+	}
+	_, spec, _, ok := current.plannerTableFor(table)
+	if !ok {
+		return "", "", sqldriver.ErrTableNotFound
+	}
+	bucketBits := spec.EffectiveBucketBits()
+	switch tree.Kind {
+	case sqlast.KindCreateIndex:
+		if tree.CreateIndex == nil || !tree.CreateIndex.Unique {
+			return sql, "", nil
+		}
+		if _, hasDir, dirErr := sqldriver.ParseReplicatedGlobalIndexDDLDirective(sql); dirErr != nil {
+			return "", "", dirErr
+		} else if hasDir {
+			return sql, tree.CreateIndex.Name, nil
+		}
+		noOp, err := ValidateReplicatedSchemaDDL(current, table, sql)
+		if err != nil {
+			return "", "", err
+		}
+		if noOp {
+			return sql, "", nil
+		}
+		id, ok := current.NextIndexID()
+		if !ok {
+			return "", "", ErrSchemaRollout
+		}
+		relName, err := allocateUniqueGlobalIndexRelationName(current, table, tree.CreateIndex.Name)
+		if err != nil {
+			return "", "", err
+		}
+		formatted = sqldriver.FormatReplicatedGlobalIndexDDLSQL(sql, sqldriver.ReplicatedGlobalIndexDDLDirective{
+			IndexID:    id,
+			Relation:   relName,
+			BucketBits: bucketBits,
+		})
+		return formatted, tree.CreateIndex.Name, nil
+	case sqlast.KindDropIndex:
+		if tree.DropIndex == nil {
+			return sql, "", nil
+		}
+		if _, hasDir, dirErr := sqldriver.ParseReplicatedGlobalIndexDDLDirective(sql); dirErr != nil {
+			return "", "", dirErr
+		} else if hasDir {
+			return sql, "", nil
+		}
+		for _, idx := range current.indexDescriptors() {
+			if idx.Table == table && idx.Name == tree.DropIndex.Name && idx.Flags&IndexGlobal != 0 {
+				formatted = sqldriver.FormatReplicatedGlobalIndexDDLSQL(sql, sqldriver.ReplicatedGlobalIndexDDLDirective{
+					IndexID:    idx.IndexID,
+					Relation:   idx.Relation,
+					BucketBits: bucketBits,
+				})
+				return formatted, "", nil
+			}
+		}
+		return sql, "", nil
+	default:
+		return sql, "", nil
+	}
+}
+
+func allocateUniqueGlobalIndexRelationName(current *Snapshot, table, indexName string) (string, error) {
+	base := sqldriver.UniqueGlobalIndexRelationName(table, indexName)
+	if _, exists := current.Placement(base); !exists {
+		return base, nil
+	}
+	for suffix := 1; suffix < 1000; suffix++ {
+		candidate := sqldriver.UniqueGlobalIndexRelationName(table, fmt.Sprintf("%s_%d", indexName, suffix))
+		if _, exists := current.Placement(candidate); !exists {
+			return candidate, nil
+		}
+	}
+	return "", ErrSchemaRollout
+}
+
+func sameSchemaDDLRelationTopology(a, b []sqldriver.ReplicatedShardRelationIdentity) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Relation != b[i].Relation || a[i].Kind != b[i].Kind ||
+			a[i].Table != b[i].Table || a[i].Limits != b[i].Limits ||
+			a[i].IndexID != b[i].IndexID || a[i].Incarnation != b[i].Incarnation ||
+			a[i].LocatorCount != b[i].LocatorCount || a[i].Unique != b[i].Unique ||
+			a[i].KeyEncoding != b[i].KeyEncoding || a[i].KeyArity != b[i].KeyArity ||
+			a[i].TupleVersion != b[i].TupleVersion || a[i].MapperVersion != b[i].MapperVersion ||
+			a[i].BucketBits != b[i].BucketBits {
+			return false
+		}
+	}
+	return true
+}
+
+func applySchemaDDLGlobalIndexTopology(
+	state *Snapshot,
+	placement distribution.TablePlacement,
+	sourceProfile ReplicatedTableProfile,
+	indexes []IndexDescriptor,
+	finalRelations []sqldriver.ReplicatedShardRelationIdentity,
+	logical replication.Digest,
+	profiles []ReplicatedTableProfile,
+) (distribution.ClusterConfig, []ReplicatedTableProfile, error) {
+	config := cloneConfig(state.config)
+	oldGlobals := make(map[string]IndexDescriptor)
+	for _, idx := range state.indexDescriptors() {
+		if idx.Table == sourceProfile.Table && idx.Flags&IndexGlobal != 0 {
+			oldGlobals[idx.Relation] = idx
+		}
+	}
+	newGlobals := make(map[string]IndexDescriptor)
+	for _, idx := range indexes {
+		if idx.Table == sourceProfile.Table && idx.Flags&IndexGlobal != 0 {
+			newGlobals[idx.Relation] = idx
+		}
+	}
+	relByTable := make(map[string]sqldriver.ReplicatedShardRelationIdentity, len(finalRelations))
+	for _, rel := range finalRelations {
+		relByTable[rel.Table] = rel
+	}
+	// Remove placements and profiles for any dropped global index relations.
+	for oldRel := range oldGlobals {
+		if _, kept := newGlobals[oldRel]; kept {
+			continue
+		}
+		config.Placements = slices.DeleteFunc(config.Placements, func(p distribution.TablePlacement) bool {
+			return p.Table == oldRel
+		})
+		profiles = slices.DeleteFunc(profiles, func(p ReplicatedTableProfile) bool {
+			return p.Table == oldRel
+		})
+	}
+	// Update all surviving profiles in this distribution.
+	for i := range profiles {
+		p, found := state.Placement(profiles[i].Table)
+		if !found {
+			return distribution.ClusterConfig{}, nil, ErrSchemaRollout
+		}
+		if p.Distribution == placement.Distribution {
+			profiles[i].SchemaGeneration++
+			profiles[i].LogicalSchemaDigest = logical
+			if rel, ok := relByTable[profiles[i].Table]; ok {
+				profiles[i].Relation = replication.RelationID(rel.Relation)
+			}
+		}
+	}
+	// Add placement and profile for any newly introduced global index relation.
+	for relName, idx := range newGlobals {
+		if _, existed := oldGlobals[relName]; existed {
+			continue
+		}
+		rel, ok := relByTable[relName]
+		if !ok || rel.Kind != sqldriver.ReplicatedShardRelationGlobalIndex || len(idx.Paths) != 1 {
+			return distribution.ClusterConfig{}, nil, ErrSchemaRollout
+		}
+		config.Placements = append(config.Placements, distribution.TablePlacement{
+			Table:        relName,
+			Distribution: placement.Distribution,
+			Columns:      slices.Clone(idx.Paths),
+		})
+		profiles = append(profiles, ReplicatedTableProfile{
+			Table:               relName,
+			Relation:            replication.RelationID(rel.Relation),
+			PrimaryKey:          idx.Paths[0],
+			SchemaGeneration:    sourceProfile.SchemaGeneration + 1,
+			LogicalSchemaDigest: logical,
+			MaxKeyBytes:         uint16(rel.Limits.MaxKeyBytes),
+			MaxDocumentBytes:    uint32(rel.Limits.MaxDocumentBytes),
+		})
+	}
+	return config, profiles, nil
+}
+
+func reconcileSchemaDDLGlobalIndexTopology(
+	state *Snapshot,
+	placement distribution.TablePlacement,
+	sourceProfile ReplicatedTableProfile,
+	indexes []IndexDescriptor,
+	finalRelations []sqldriver.ReplicatedShardRelationIdentity,
+	logical replication.Digest,
+	profiles []ReplicatedTableProfile,
+) (distribution.ClusterConfig, []ReplicatedTableProfile, error) {
+	config := cloneConfig(state.config)
+	oldGlobals := make(map[string]IndexDescriptor)
+	for _, idx := range state.indexDescriptors() {
+		if idx.Table == sourceProfile.Table && idx.Flags&IndexGlobal != 0 {
+			oldGlobals[idx.Relation] = idx
+		}
+	}
+	newGlobals := make(map[string]IndexDescriptor)
+	for _, idx := range indexes {
+		if idx.Table == sourceProfile.Table && idx.Flags&IndexGlobal != 0 {
+			newGlobals[idx.Relation] = idx
+		}
+	}
+	relByTable := make(map[string]sqldriver.ReplicatedShardRelationIdentity, len(finalRelations))
+	for _, rel := range finalRelations {
+		relByTable[rel.Table] = rel
+	}
+	for oldRel := range oldGlobals {
+		if _, kept := newGlobals[oldRel]; kept {
+			continue
+		}
+		config.Placements = slices.DeleteFunc(config.Placements, func(p distribution.TablePlacement) bool {
+			return p.Table == oldRel
+		})
+		profiles = slices.DeleteFunc(profiles, func(p ReplicatedTableProfile) bool {
+			return p.Table == oldRel
+		})
+	}
+	for relName, idx := range newGlobals {
+		if _, existed := oldGlobals[relName]; existed {
+			continue
+		}
+		rel, ok := relByTable[relName]
+		if !ok || rel.Kind != sqldriver.ReplicatedShardRelationGlobalIndex || len(idx.Paths) != 1 {
+			return distribution.ClusterConfig{}, nil, ErrSchemaRollout
+		}
+		if _, placed := state.Placement(relName); !placed {
+			config.Placements = append(config.Placements, distribution.TablePlacement{
+				Table:        relName,
+				Distribution: placement.Distribution,
+				Columns:      slices.Clone(idx.Paths),
+			})
+		}
+		hasProfile := false
+		for _, p := range profiles {
+			if p.Table == relName {
+				hasProfile = true
+				break
+			}
+		}
+		if !hasProfile {
+			profiles = append(profiles, ReplicatedTableProfile{
+				Table:               relName,
+				Relation:            replication.RelationID(rel.Relation),
+				PrimaryKey:          idx.Paths[0],
+				SchemaGeneration:    sourceProfile.SchemaGeneration,
+				LogicalSchemaDigest: logical,
+				MaxKeyBytes:         uint16(rel.Limits.MaxKeyBytes),
+				MaxDocumentBytes:    uint32(rel.Limits.MaxDocumentBytes),
+			})
+		}
+	}
+	return config, profiles, nil
 }
 
 func validateSchemaDDLDescription(current *Snapshot, descriptor ReplicatedShardDescriptor, profile ReplicatedTableProfile, member uint64, d sqldriver.ReplicatedSchemaCatalogDescription, indexes []IndexDescriptor, declared sqldriver.TableInfo) error {
@@ -445,6 +751,30 @@ func validateSchemaDDLDescription(current *Snapshot, descriptor ReplicatedShardD
 		}
 	}
 	if count != len(d.Table.Indexes) {
+		return ErrSchemaRollout
+	}
+	globalCount := 0
+	for _, index := range indexes {
+		if index.Table != profile.Table || index.Flags&IndexGlobal == 0 {
+			continue
+		}
+		globalCount++
+		found := false
+		for _, actual := range d.Store.Relations[1:] {
+			if actual.Kind == sqldriver.ReplicatedShardRelationGlobalIndex &&
+				actual.Table == index.Relation &&
+				actual.IndexID == index.IndexID &&
+				actual.Incarnation == index.Incarnation &&
+				actual.Unique == (index.Flags&IndexUnique != 0) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return ErrSchemaRollout
+		}
+	}
+	if globalCount != len(d.Store.Relations)-1 {
 		return ErrSchemaRollout
 	}
 	return nil
@@ -632,6 +962,82 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 				}
 			}
 			ct.Columns = append(ct.Columns[:idx], ct.Columns[idx+1:]...)
+		case sqlast.AlterRenameColumn:
+			oldPtr := string(alt.Column.Path.AppendPointer(nil))
+			oldCol := strings.TrimPrefix(oldPtr, "/")
+			newCol := alt.NewName
+			newPtr := "/" + newCol
+			if oldPtr == pkPath {
+				return nil, false, sqlast.NewFeatureNotSupportedError(text, alt.Pos,
+					fmt.Sprintf("ALTER TABLE cannot rename primary key column %q on a cluster table", oldCol))
+			}
+			idx := findCol(oldPtr)
+			if idx < 0 {
+				return nil, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, oldPtr)
+			}
+			if findCol(newPtr) >= 0 {
+				return nil, false, fmt.Errorf("%w: %q", sqldriver.ErrColumnExists, newPtr)
+			}
+			if ct.Columns[idx].HasGenerated {
+				return nil, false, sqlast.NewFeatureNotSupportedError(text, alt.Pos,
+					fmt.Sprintf("ALTER TABLE RENAME COLUMN on generated column %q is not supported on the cluster endpoint", oldCol))
+			}
+			for _, index := range current.indexDescriptors() {
+				if index.Table == table && slices.Contains(index.Paths, oldPtr) {
+					return nil, false, fmt.Errorf("%w: cannot rename indexed column %q of table %q", sqldriver.ErrDependentObjects, oldCol, table)
+				}
+			}
+			if genCol := sqldriver.ColumnReferencedByGeneratedSQL(ct.Columns, oldPtr); genCol != "" {
+				return nil, false, fmt.Errorf("%w: cannot rename column %q of table %q because generated column %q depends on it", sqldriver.ErrDependentObjects, oldCol, table, genCol)
+			}
+			for _, fk := range ct.ForeignKeys {
+				for _, p := range fk.Columns {
+					if p != nil && string(p.AppendPointer(nil)) == oldPtr {
+						return nil, false, fmt.Errorf("%w: cannot rename column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, oldCol, table)
+					}
+				}
+			}
+			if ct.Columns[idx].ForeignKey != nil || ct.Columns[idx].References != "" {
+				return nil, false, fmt.Errorf("%w: cannot rename column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, oldCol, table)
+			}
+			for _, other := range declarations {
+				if other.Table == table {
+					continue
+				}
+				otherParsed, pErr := sqlast.ParseStatement(other.CreateTable)
+				if pErr != nil || otherParsed.CreateTable == nil {
+					continue
+				}
+				for _, fk := range otherParsed.CreateTable.ForeignKeys {
+					if fk.RefTable == table {
+						for _, p := range fk.RefColumns {
+							if p != nil && string(p.AppendPointer(nil)) == oldPtr {
+								return nil, false, fmt.Errorf("%w: cannot rename column %q of table %q because table %q references it", sqldriver.ErrDependentObjects, oldCol, table, other.Table)
+							}
+						}
+					}
+				}
+				for _, c := range otherParsed.CreateTable.Columns {
+					if c.ForeignKey != nil && c.ForeignKey.RefTable == table {
+						for _, p := range c.ForeignKey.RefColumns {
+							if p != nil && string(p.AppendPointer(nil)) == oldPtr {
+								return nil, false, fmt.Errorf("%w: cannot rename column %q of table %q because table %q references it", sqldriver.ErrDependentObjects, oldCol, table, other.Table)
+							}
+						}
+					}
+				}
+			}
+			ct.Columns[idx].Path = &sqlast.PathExpr{Segments: []sqlast.Segment{{Key: newCol}}}
+			for j := range ct.Columns {
+				if strings.TrimSpace(ct.Columns[j].CheckSQL) != "" {
+					ct.Columns[j].CheckSQL = sqldriver.RewriteCheckColumnName(ct.Columns[j].CheckSQL, oldCol, newCol)
+				}
+			}
+			for j := range ct.CheckSQLs {
+				if strings.TrimSpace(ct.CheckSQLs[j]) != "" {
+					ct.CheckSQLs[j] = sqldriver.RewriteCheckColumnName(ct.CheckSQLs[j], oldCol, newCol)
+				}
+			}
 		case sqlast.AlterSetNotNull:
 			ptr := string(alt.Column.Path.AppendPointer(nil))
 			idx := findCol(ptr)
@@ -753,6 +1159,82 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 				}
 				return nil, false, fmt.Errorf("%w: constraint %q of relation %q does not exist", sqldriver.ErrConstraintNotFound, cname, table)
 			}
+		case sqlast.AlterRenameConstraint:
+			oldName, newName := alt.OldName, alt.NewName
+			existing := collectDDLConstraintNames(table, ct)
+			if slices.Contains(existing, newName) {
+				return nil, false, fmt.Errorf("%w: constraint %q for relation %q already exists", sqldriver.ErrConstraintExists, newName, table)
+			}
+			renamed := false
+			if len(ct.ForeignKeys) > 0 {
+				usedNames := make([]string, 0, len(ct.ForeignKeys))
+				for j := range ct.ForeignKeys {
+					fkName := effectiveDDLForeignKeyName(table, &ct.ForeignKeys[j], usedNames)
+					usedNames = append(usedNames, fkName)
+					if !renamed && fkName == oldName {
+						beforeFK := ct.ForeignKeys[j]
+						ct.ForeignKeys[j].Name = newName
+						for k := range ct.Columns {
+							col := &ct.Columns[k]
+							if col.ForeignKey != nil && tableHasMatchingForeignKey([]sqlast.ForeignKeyDef{beforeFK}, col.Path, col.ForeignKey) {
+								col.ForeignKey.Name = newName
+							}
+						}
+						renamed = true
+					}
+				}
+			}
+			if !renamed {
+				for j := range ct.Columns {
+					col := &ct.Columns[j]
+					if col.ForeignKey != nil {
+						if tableHasMatchingForeignKey(ct.ForeignKeys, col.Path, col.ForeignKey) {
+							continue
+						}
+						fkCopy := *col.ForeignKey
+						if len(fkCopy.Columns) == 0 && col.Path != nil {
+							fkCopy.Columns = []*sqlast.PathExpr{col.Path}
+						}
+						if effectiveDDLForeignKeyName(table, &fkCopy, nil) == oldName {
+							col.ForeignKey.Name = newName
+							renamed = true
+							break
+						}
+					} else if col.References != "" && col.Path != nil {
+						colName := strings.TrimPrefix(string(col.Path.AppendPointer(nil)), "/")
+						if table+"_"+colName+"_fkey" == oldName {
+							col.ForeignKey = &sqlast.ForeignKeyDef{
+								Name:     newName,
+								Columns:  []*sqlast.PathExpr{col.Path},
+								RefTable: col.References,
+							}
+							renamed = true
+							break
+						}
+					}
+				}
+			}
+			if !renamed {
+				for j := range ct.CheckSQLs {
+					if j < len(ct.CheckNames) && ct.CheckNames[j] == oldName {
+						ct.CheckNames[j] = newName
+						renamed = true
+						break
+					}
+				}
+			}
+			if !renamed {
+				for j := range ct.Columns {
+					if ct.Columns[j].CheckSQL != "" && ct.Columns[j].CheckName == oldName {
+						ct.Columns[j].CheckName = newName
+						renamed = true
+						break
+					}
+				}
+			}
+			if !renamed {
+				return nil, false, fmt.Errorf("%w: constraint %q of relation %q does not exist", sqldriver.ErrConstraintNotFound, oldName, table)
+			}
 		default:
 			return nil, false, ErrSchemaRollout
 		}
@@ -760,6 +1242,47 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 		return declarations, false, nil
 	}
 	return nil, false, ErrSchemaRollout
+}
+
+func collectDDLConstraintNames(table string, ct *sqlast.CreateTableStmt) []string {
+	if ct == nil {
+		return nil
+	}
+	var names []string
+	usedFK := make([]string, 0, len(ct.ForeignKeys))
+	for i := range ct.ForeignKeys {
+		fkName := effectiveDDLForeignKeyName(table, &ct.ForeignKeys[i], usedFK)
+		usedFK = append(usedFK, fkName)
+		names = append(names, fkName)
+	}
+	for i := range ct.Columns {
+		col := &ct.Columns[i]
+		if col.CheckSQL != "" && col.CheckName != "" {
+			names = append(names, col.CheckName)
+		}
+		if col.ForeignKey != nil {
+			if tableHasMatchingForeignKey(ct.ForeignKeys, col.Path, col.ForeignKey) {
+				continue
+			}
+			fkCopy := *col.ForeignKey
+			if len(fkCopy.Columns) == 0 && col.Path != nil {
+				fkCopy.Columns = []*sqlast.PathExpr{col.Path}
+			}
+			names = append(names, effectiveDDLForeignKeyName(table, &fkCopy, usedFK))
+		} else if col.References != "" && col.Path != nil {
+			if tableHasMatchingForeignKey(ct.ForeignKeys, col.Path, &sqlast.ForeignKeyDef{RefTable: col.References}) {
+				continue
+			}
+			colName := strings.TrimPrefix(string(col.Path.AppendPointer(nil)), "/")
+			names = append(names, table+"_"+colName+"_fkey")
+		}
+	}
+	for i := range ct.CheckSQLs {
+		if i < len(ct.CheckNames) && ct.CheckNames[i] != "" {
+			names = append(names, ct.CheckNames[i])
+		}
+	}
+	return names
 }
 
 // RenderReplicatedCreateTable renders a canonical single-statement CREATE TABLE
@@ -1022,6 +1545,65 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 			}
 			return nil, false, sqldriver.ErrIndexExists
 		}
+		if index.Unique {
+			if len(index.Definition.Paths) != 1 {
+				return nil, false, sqlast.NewFeatureNotSupportedError(
+					sql, 0,
+					"CREATE UNIQUE INDEX on the cluster endpoint supports only single-column unique indexes",
+				)
+			}
+			placement, ok := current.Placement(table)
+			if !ok || len(placement.Columns) != 1 {
+				return nil, false, ErrSchemaRollout
+			}
+			dir, hasDir, dirErr := sqldriver.ParseReplicatedGlobalIndexDDLDirective(sql)
+			if dirErr != nil {
+				return nil, false, dirErr
+			}
+			var id uint64
+			var relName string
+			if hasDir {
+				id = dir.IndexID
+				relName = dir.Relation
+				if id <= current.indexIDHighWater {
+					return nil, false, ErrSchemaRollout
+				}
+			} else {
+				var okID bool
+				id, okID = current.NextIndexID()
+				if !okID {
+					return nil, false, ErrSchemaRollout
+				}
+				var allocErr error
+				relName, allocErr = allocateUniqueGlobalIndexRelationName(current, table, index.Definition.Name)
+				if allocErr != nil {
+					return nil, false, allocErr
+				}
+			}
+			if _, exists := current.Placement(relName); exists {
+				return nil, false, ErrSchemaRollout
+			}
+			primaryPath := placement.Columns[0]
+			for _, profile := range current.replicatedTableProfiles() {
+				if profile.Table == table {
+					primaryPath = profile.PrimaryKey
+					break
+				}
+			}
+			indexes = append(indexes, IndexDescriptor{
+				IndexID:      id,
+				Incarnation:  1,
+				Table:        table,
+				Name:         index.Definition.Name,
+				Relation:     relName,
+				Paths:        slices.Clone(index.Definition.Paths),
+				LocatorPaths: slices.Clone(placement.Columns),
+				PrimaryPath:  primaryPath,
+				Flags:        IndexGlobal | IndexUnique | IndexOrdered,
+				Lifecycle:    IndexBuilding,
+			})
+			break
+		}
 		id, ok := current.NextIndexID()
 		if !ok {
 			return nil, false, ErrSchemaRollout
@@ -1039,7 +1621,7 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 			}
 			return nil, false, sqldriver.ErrIndexNotFound
 		}
-		if indexes[i].Flags&IndexLocal == 0 {
+		if indexes[i].Flags&(IndexLocal|IndexGlobal) == 0 {
 			return nil, false, ErrSchemaRollout
 		}
 		indexes = slices.Delete(indexes, i, i+1)

@@ -222,6 +222,25 @@ func (p GlobalIndexProgram) RouteDocument(
 	return p.routeIndexedDocument(index, len(document), workspace)
 }
 
+// RouteDocumentOptional behaves like [GlobalIndexProgram.RouteDocument] except
+// that a missing or JSON-null index key path returns (zero, false, nil) so SQL
+// NULL values are omitted from global secondary and unique indexes (SQL
+// standard: multiple NULLs do not violate UNIQUE constraints). Base locator
+// paths and non-null non-scalar keys still fail closed.
+func (p GlobalIndexProgram) RouteDocumentOptional(
+	document []byte,
+	workspace *GlobalIndexWorkspace,
+) (GlobalIndexRoute, bool, error) {
+	if p.snapshot == nil || workspace == nil {
+		return GlobalIndexRoute{}, false, ErrGlobalIndexDocument
+	}
+	index, err := workspace.indexDocument(document)
+	if err != nil {
+		return GlobalIndexRoute{}, false, err
+	}
+	return p.routeIndexedDocumentOptional(index, len(document), workspace)
+}
+
 // indexDocument is deliberately explicit rather than a pointer-identity cache:
 // callers may reuse and mutate a byte buffer between documents.
 func (workspace *GlobalIndexWorkspace) indexDocument(document []byte) (vibejson.Index, error) {
@@ -269,6 +288,48 @@ func (p GlobalIndexProgram) routeIndexedDocument(index vibejson.Index, documentB
 		return GlobalIndexRoute{}, err
 	}
 	return p.routeScalars(key, locator, workspace, false)
+}
+
+func (p GlobalIndexProgram) routeIndexedDocumentOptional(
+	index vibejson.Index,
+	documentBytes int,
+	workspace *GlobalIndexWorkspace,
+) (GlobalIndexRoute, bool, error) {
+	var err error
+	if documentBytes > int(^uint(0)>>1)/2 {
+		return GlobalIndexRoute{}, false, fmt.Errorf("%w: document is too large", ErrGlobalIndexDocument)
+	}
+	decodedCapacity := documentBytes * 2
+	if cap(workspace.decoded) < decodedCapacity {
+		workspace.decoded = make([]byte, 0, decodedCapacity)
+	} else {
+		workspace.decoded = workspace.decoded[:0]
+	}
+	root := index.Root()
+	key := workspace.scalars[:len(p.keyPointers)]
+	locator := workspace.scalars[len(p.keyPointers) : len(p.keyPointers)+len(p.locatorPointers)]
+	var present bool
+	workspace.decoded, present, err = extractGlobalIndexOptionalScalars(
+		root, p.keyPointers, key, workspace.decoded, "key",
+	)
+	if err != nil {
+		return GlobalIndexRoute{}, false, err
+	}
+	if !present {
+		return GlobalIndexRoute{}, false, nil
+	}
+	workspace.decoded, err = extractGlobalIndexScalars(
+		root, p.locatorPointers, locator, workspace.decoded, "locator",
+		&workspace.locatorValue,
+	)
+	if err != nil {
+		return GlobalIndexRoute{}, false, err
+	}
+	route, err := p.routeScalars(key, locator, workspace, false)
+	if err != nil {
+		return GlobalIndexRoute{}, false, err
+	}
+	return route, true, nil
 }
 
 // RouteScalars routes an already extracted index key and base locator. It is
@@ -633,6 +694,35 @@ func extractGlobalIndexScalars(
 		*rawArray = append(*rawArray, ']')
 	}
 	return decoded, nil
+}
+
+func extractGlobalIndexOptionalScalars(
+	root vibejson.Node,
+	pointers []vibejson.CompiledPointer,
+	destination []distribution.Scalar,
+	decoded []byte,
+	label string,
+) ([]byte, bool, error) {
+	for i := range pointers {
+		node, found, err := root.PointerCompiled(pointers[i])
+		if err != nil {
+			return decoded, false, fmt.Errorf("%w: %s path %d: %v", ErrGlobalIndexDocument, label, i, err)
+		}
+		if !found {
+			return decoded, false, nil
+		}
+		value := node.Raw()
+		if value.IsNull() {
+			return decoded, false, nil
+		}
+		decoded, err = extractGlobalIndexScalar(
+			value, &destination[i], decoded, label, i,
+		)
+		if err != nil {
+			return decoded, false, err
+		}
+	}
+	return decoded, true, nil
 }
 
 func extractGlobalIndexScalar(

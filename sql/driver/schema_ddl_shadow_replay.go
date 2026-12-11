@@ -7,9 +7,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/schemachange"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -92,6 +94,28 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 		collections[id] = c
 		return c, nil
 	}
+	var sourceDecoded catalogFileVibe
+	if err := decodeCatalogJSON(source, &sourceDecoded); err != nil {
+		return result, errors.Join(err, ErrReplicatedSchemaDDLConflict)
+	}
+	sourceCatalog := catalogFile(sourceDecoded)
+	sourceToTarget := make(map[replication.RelationID]replication.RelationID, len(sourceCatalog.ReplicatedShardStore.Relations))
+	targetByTable := make(map[string]replication.RelationID, len(catalog.ReplicatedShardStore.Relations))
+	for _, rel := range catalog.ReplicatedShardStore.Relations {
+		targetByTable[rel.Table] = replication.RelationID(rel.Relation)
+	}
+	for _, rel := range sourceCatalog.ReplicatedShardStore.Relations {
+		if targetID, ok := targetByTable[rel.Table]; ok {
+			sourceToTarget[replication.RelationID(rel.Relation)] = targetID
+		}
+	}
+	var renameOldKey, renameNewKey string
+	if parsed, pErr := sqlast.ParseStatement(record.SQL); pErr == nil &&
+		parsed.Kind == sqlast.KindAlterTable && parsed.AlterTable != nil &&
+		parsed.AlterTable.Action == sqlast.AlterRenameColumn && parsed.AlterTable.Column.Path != nil {
+		renameOldKey = strings.TrimPrefix(string(parsed.AlterTable.Column.Path.AppendPointer(nil)), "/")
+		renameNewKey = parsed.AlterTable.NewName
+	}
 	var workspace schemachange.CaptureWorkspace
 	for n := 0; n < maxEntries && record.Shadow.Cursor.Publication.Applied < d.Head.Publication.Applied; n++ {
 		entry, found, err := a.ReadReplicatedSchemaCapture(ctx, operation, record.Shadow.Cursor, &workspace)
@@ -104,16 +128,25 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 				for end < len(entry.Mutations) && entry.Mutations[end].Relation == entry.Mutations[first].Relation {
 					end++
 				}
-				c, err := open(entry.Mutations[first].Relation)
+				targetRelID, surviving := sourceToTarget[entry.Mutations[first].Relation]
+				if !surviving {
+					first = end
+					continue
+				}
+				c, err := open(targetRelID)
 				if err == nil {
 					var checkMeta *tableMeta
-					if entry.Mutations[first].Relation == 1 {
+					var relRenameOld, relRenameNew string
+					maxDocBytes := 0
+					if targetRelID == 1 {
 						relation := catalog.ReplicatedShardStore.Relations[0]
+						maxDocBytes = relation.Limits.MaxDocumentBytes
 						if m := catalog.Tables[relation.Table]; m != nil && len(m.Checks) != 0 {
 							checkMeta = m
 						}
+						relRenameOld, relRenameNew = renameOldKey, renameNewKey
 					}
-					err = replaySchemaDDLShadowRelation(ctx, c, entry.Mutations[first:end], checkMeta)
+					err = replaySchemaDDLShadowRelation(ctx, c, entry.Mutations[first:end], checkMeta, relRenameOld, relRenameNew, maxDocBytes)
 				}
 				if err != nil {
 					return result, err
@@ -234,7 +267,7 @@ func (a *ReplicatedApply) FinalizeReplicatedSchemaDDLShadow(
 	return result, nil
 }
 
-func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collection, mutations []schemachange.Mutation, checkMeta *tableMeta) (resultErr error) {
+func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collection, mutations []schemachange.Mutation, checkMeta *tableMeta, renameOldKey, renameNewKey string, maxDocBytes int) (resultErr error) {
 	if len(mutations) > target.MaxBatchDocuments() {
 		return durable.ErrBatchTooLarge
 	}
@@ -245,27 +278,45 @@ func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collecti
 	defer func() { resultErr = errors.Join(resultErr, snapshot.Close()) }()
 	pending := make([]schemachange.Mutation, 0, len(mutations))
 	var value []byte
+	renaming := renameOldKey != "" && renameNewKey != ""
 	for _, mutation := range mutations {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		after := mutation.After
+		if renaming && mutation.AfterPresent {
+			after, err = rewriteJSONDocumentRenameColumn(mutation.After, renameOldKey, renameNewKey, maxDocBytes)
+			if err != nil {
+				return err
+			}
 		}
 		var found bool
 		value, found, err = snapshot.AppendRaw(value[:0], mutation.Key)
 		if err != nil {
 			return err
 		}
-		if found == mutation.AfterPresent && (!found || bytes.Equal(value, mutation.After)) {
+		if found == mutation.AfterPresent && (!found || bytes.Equal(value, after)) {
 			continue // durable effect from a partially completed prior attempt
 		}
-		if !mutation.MatchesBefore(value, found) {
+		beforeValue := value
+		if renaming && found {
+			reversed, revErr := rewriteJSONDocumentRenameColumn(value, renameNewKey, renameOldKey, maxDocBytes)
+			if revErr != nil {
+				return errors.Join(revErr, ErrReplicatedSchemaDDLConflict)
+			}
+			beforeValue = reversed
+		}
+		if !mutation.MatchesBefore(beforeValue, found) {
 			return ErrReplicatedSchemaDDLConflict
 		}
 		if mutation.AfterPresent && checkMeta != nil && len(checkMeta.Checks) != 0 {
-			if err := validateCheckConstraints(checkMeta, mutation.After); err != nil {
+			if err := validateCheckConstraints(checkMeta, after); err != nil {
 				return err
 			}
 		}
-		pending = append(pending, mutation)
+		staged := mutation
+		staged.After = after
+		pending = append(pending, staged)
 	}
 	if len(pending) == 0 {
 		return nil

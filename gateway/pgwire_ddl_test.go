@@ -32,20 +32,40 @@ func TestPostgreSQLDDLRejectsUniqueIndexBeforeStatementOrDispatch(t *testing.T) 
 	defer session.Close()
 
 	prepared, err := session.Prepare(
-		context.Background(), `CREATE UNIQUE INDEX employees_email ON employees (email)`,
+		context.Background(), `CREATE UNIQUE INDEX employees_email_city ON employees (email, city)`,
 	)
 	var unsupported *sqlast.FeatureNotSupportedError
 	if !errors.As(err, &unsupported) {
 		t.Fatalf("Prepare error = %T %v, want *sql.FeatureNotSupportedError", err, err)
 	}
 	if prepared != nil {
-		t.Fatal("refused unique index returned a prepared statement")
+		t.Fatal("refused multi-column unique index returned a prepared statement")
 	}
 	if dispatches != 0 || transport.queries != 0 {
 		t.Fatalf("refused unique index dispatched DDL=%d queries=%d", dispatches, transport.queries)
 	}
 	if len(session.(*postgresSession).statements) != 0 {
 		t.Fatal("refused unique index leaked a session statement")
+	}
+
+	// Single-column exact scalar CREATE UNIQUE INDEX is accepted and dispatched on Exec.
+	singlePrepared, err := session.Prepare(
+		context.Background(), `CREATE UNIQUE INDEX employees_email ON employees (email)`,
+	)
+	if err != nil {
+		t.Fatalf("Prepare single-column CREATE UNIQUE INDEX = %v", err)
+	}
+	if dispatches != 0 {
+		t.Fatalf("Prepare dispatched DDL=%d, want 0", dispatches)
+	}
+	if _, err := singlePrepared.Exec(context.Background(), nil); err != nil {
+		t.Fatalf("Exec single-column CREATE UNIQUE INDEX = %v", err)
+	}
+	if dispatches != 1 {
+		t.Fatalf("Exec dispatched DDL=%d, want 1", dispatches)
+	}
+	if err := singlePrepared.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -173,13 +193,19 @@ func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
 		`ALTER TABLE t ALTER COLUMN c DROP DEFAULT`,
 		`ALTER TABLE t ADD CONSTRAINT k CHECK (c > 0)`,
 		`ALTER TABLE t DROP CONSTRAINT k`,
+		`ALTER TABLE t RENAME CONSTRAINT k TO k2`,
+		`ALTER TABLE t RENAME COLUMN c TO d`,
+		`CREATE UNIQUE INDEX uq_c ON t (c)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS uq_c ON t (c)`,
 	}
 	refused := []string{
 		`CREATE TABLE t (id TEXT PRIMARY KEY, s INTEGER DEFAULT nextval('t_s_seq'))`,
 		`CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))`,
 		`CREATE TABLE t (a TEXT, b INTEGER, PRIMARY KEY (a, b))`,
 		`CREATE TABLE t (id TEXT)`,
-		`ALTER TABLE t RENAME COLUMN c TO d`,
+		`CREATE UNIQUE INDEX uq_ab ON t (a, b)`,
+		`CREATE UNIQUE INDEX uq_part ON t (a) WHERE a > 0`,
+		`CREATE UNIQUE INDEX uq_inc ON t (a) INCLUDE (b)`,
 		`ALTER TABLE t RENAME TO u`,
 		`ALTER TABLE t ALTER COLUMN c TYPE TEXT`,
 		`ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (p) REFERENCES parent (id)`,

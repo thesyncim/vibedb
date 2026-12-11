@@ -64,6 +64,9 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 	if err := s.requireCapability(serviceauthz.CapabilitySchema); err != nil {
 		return nil, err
 	}
+	if driver.HasInternalReplicatedDDLDirective(text) {
+		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "internal schema DDL directives are reserved")
+	}
 	if err := rejectReplicatedUniqueIndex(text, parsed); err != nil {
 		return nil, err
 	}

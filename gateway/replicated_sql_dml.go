@@ -478,6 +478,7 @@ func (p *PreparedPlan) bindGlobalIndexInsertDocuments(
 		return nil
 	}
 	bound.globalIndexes = make([]boundGlobalIndexMutation, 0, len(docs)*len(p.writeGlobalIndexes))
+	bound.globalIndexArena = bound.globalIndexArena[:0]
 	workspace := GlobalIndexWorkspace{locatorJSON: &bound.globalIndexLocatorJSON}
 	baseMapper := distribution.NewNativeMapperWithBucketBits(
 		bound.spec.Arity, bound.spec.EffectiveBucketBits(),
@@ -493,17 +494,20 @@ func (p *PreparedPlan) bindGlobalIndexInsertDocuments(
 		}
 		for indexOrdinal := range p.writeGlobalIndexes {
 			prepared := &p.writeGlobalIndexes[indexOrdinal]
-			route, routeErr := prepared.program.RouteDocument(document, &workspace)
+			route, present, routeErr := prepared.program.RouteDocumentOptional(document, &workspace)
 			if routeErr != nil {
 				return fmt.Errorf(
 					"global index %s row %d: %w",
 					prepared.program.metadata.Name, rowOrdinal, routeErr,
 				)
 			}
+			if !present {
+				continue
+			}
 			if !sameWriteTarget(route.BaseTarget, baseTarget) {
 				return &CatalogError{Reason: "global index locator does not identify the inserted base owner"}
 			}
-			bound.appendGlobalIndexRoute(prepared, route, shardservice.MutationGlobalIndexPut)
+			bound.appendGlobalIndexRouteForRow(prepared, route, shardservice.MutationGlobalIndexPut, rowOrdinal)
 		}
 	}
 	return nil

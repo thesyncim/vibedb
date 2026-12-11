@@ -55,7 +55,8 @@ func TestPGXClusterEndpoint(t *testing.T) {
 		`CREATE TABLE bad (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))`,
 		`CREATE TABLE bad (id TEXT PRIMARY KEY, s INTEGER DEFAULT nextval('s'))`,
 		`CREATE TABLE bad (a TEXT, b TEXT, PRIMARY KEY (a, b))`,
-		`ALTER TABLE accounts RENAME COLUMN owner TO holder`,
+		`CREATE UNIQUE INDEX uq_accounts_owner_balance ON accounts (owner, balance)`,
+		`ALTER TABLE accounts RENAME TO accounts_v2`,
 		`ALTER TABLE accounts ALTER COLUMN balance TYPE TEXT`,
 		`ALTER TABLE accounts ADD COLUMN region TEXT NOT NULL`,
 	} {

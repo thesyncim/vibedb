@@ -100,7 +100,12 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		switch alter.Action {
 		case vibesql.AlterAddColumn:
 			return clusterColumnRefusal(text, &alter.Column, true)
-		case vibesql.AlterDropColumn, vibesql.AlterSetNotNull, vibesql.AlterDropNotNull, vibesql.AlterDropDefault, vibesql.AlterDropConstraint:
+		case vibesql.AlterDropColumn, vibesql.AlterSetNotNull, vibesql.AlterDropNotNull, vibesql.AlterDropDefault, vibesql.AlterDropConstraint, vibesql.AlterRenameConstraint:
+			return nil
+		case vibesql.AlterRenameColumn:
+			if alter.Column.Path == nil || len(alter.Column.Path.Segments) != 1 || alter.Column.Path.Segments[0].IsIndex || alter.NewName == "" {
+				return refuse(alter.Pos, "ALTER TABLE RENAME COLUMN on the cluster endpoint supports only top-level columns")
+			}
 			return nil
 		case vibesql.AlterSetDefault:
 			return validateClusterDefaultExpression(text, alter.Pos, &alter.Column)
@@ -113,22 +118,18 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 			}
 			return validateClusterCheckExpression(text, alter.Pos, alter.Column.CheckSQL)
 		default:
-			return refuse(alter.Pos, "ALTER TABLE on the cluster endpoint supports ADD/DROP COLUMN, ALTER COLUMN (SET/DROP NOT NULL, SET/DROP DEFAULT), and ADD CHECK / DROP CONSTRAINT; RENAME and ALTER COLUMN TYPE are not supported")
+			return refuse(alter.Pos, "ALTER TABLE on the cluster endpoint supports ADD/DROP/RENAME COLUMN, ALTER COLUMN (SET/DROP NOT NULL, SET/DROP DEFAULT), and ADD CHECK / DROP / RENAME CONSTRAINT; RENAME TABLE and ALTER COLUMN TYPE are not supported")
 		}
 	case vibesql.KindCreateIndex:
 		index := statement.CreateIndex
 		if index == nil || !index.Unique {
 			return nil
 		}
-		if path != ClusterSchemaProvisioning {
-			return refuse(0, "CREATE UNIQUE INDEX on an existing cluster table requires a coordinated uniqueness build and is not supported; "+
-				"declare it with the table at provisioning")
-		}
 		if len(index.Paths) != 1 {
-			return refuse(0, "a provisioned UNIQUE index is a global index keyed by exactly one column")
+			return refuse(0, "CREATE UNIQUE INDEX on the cluster endpoint supports only single-column unique indexes")
 		}
 		if index.Method != "" || index.Where != nil || len(index.Include) != 0 {
-			return refuse(0, "a provisioned UNIQUE index is an exact scalar index over all rows: no access method, WHERE, or INCLUDE")
+			return refuse(0, "CREATE UNIQUE INDEX on the cluster endpoint supports only exact scalar indexes over all rows: no access method, WHERE, or INCLUDE")
 		}
 	}
 	return nil

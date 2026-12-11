@@ -313,6 +313,7 @@ const (
 	AlterRenameTable
 	AlterAddConstraint
 	AlterDropConstraint
+	AlterRenameConstraint
 )
 
 // An AlterTableStmt alters an existing table's schema or metadata.
@@ -321,6 +322,7 @@ type AlterTableStmt struct {
 	Table       string
 	Column      ColumnDef
 	ForeignKey  *ForeignKeyDef
+	OldName     string
 	NewName     string
 	IfNotExists bool
 	IfExists    bool

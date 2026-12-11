@@ -400,6 +400,46 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			return nil
 		}
 		return fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, cname, definition.Table)
+	case sqlast.AlterRenameConstraint:
+		alt := statement.Tree().AlterTable
+		if alt == nil || t.meta == nil {
+			return nil
+		}
+		oldName, newName := alt.OldName, alt.NewName
+		if t.meta.hasConstraintName(newName) {
+			return fmt.Errorf("%w: constraint %q for relation %q already exists", ErrConstraintExists, newName, definition.Table)
+		}
+		for i := range t.meta.ForeignKeys {
+			if t.meta.ForeignKeys[i].Name == oldName {
+				prev := t.meta.ForeignKeys[i].Name
+				t.meta.ForeignKeys[i].Name = newName
+				if published, pErr := d.persistCatalogLocked(); pErr != nil {
+					if !published {
+						t.meta.ForeignKeys[i].Name = prev
+					} else {
+						d.advanceLayoutEpochLocked()
+					}
+					return pErr
+				}
+				d.advanceLayoutEpochLocked()
+				return nil
+			}
+		}
+		prevNames := slices.Clone(t.meta.CheckNames)
+		if t.meta.renameCheckConstraint(oldName, newName) {
+			if published, pErr := d.persistCatalogLocked(); pErr != nil {
+				if !published {
+					t.meta.CheckNames = prevNames
+					t.meta.invalidateCompiledConstraints()
+				} else {
+					d.advanceLayoutEpochLocked()
+				}
+				return pErr
+			}
+			d.advanceLayoutEpochLocked()
+			return nil
+		}
+		return fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, oldName, definition.Table)
 	case sqlast.AlterRenameTable:
 		if _, exists := d.tables[definition.NewName]; exists {
 			return fmt.Errorf("%w: %q", ErrTableExists, definition.NewName)

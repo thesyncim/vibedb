@@ -411,19 +411,9 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 			return proof, ErrTransactionConflict
 		}
 	}
-	for ordinal := 1; ordinal < len(targetIdentity.Relations); ordinal++ {
-		relation := targetIdentity.Relations[ordinal]
-		if relation.Kind != ReplicatedShardRelationGlobalIndex ||
-			replicatedGlobalIndexExists(current, relation) {
-			continue
-		}
-		if certificate.NonEmptyRelations&(uint64(1)<<uint(ordinal)) == 0 {
-			return proof, fmt.Errorf(
-				"%w: new global-index relation %q has no certified backfill image",
-				ErrReplicatedSchemaCatalogImage, relation.Table,
-			)
-		}
-	}
+	// Newly added global-index relations start empty in Stage 1 (IndexBuilding)
+	// so concurrent foreground writes maintain them while Stage 2 backfills
+	// existing rows; an empty initial relation image is therefore valid here.
 	contract, err := replicatedstate.RelationBundleApplyContractDigest(
 		binding, relations, replicatedstate.BundleApplyContractOptions{
 			MaxSessions: applyIdentity.MaxSessions, RetryWindow: applyIdentity.RetryWindow,
@@ -481,21 +471,4 @@ func replicatedSchemaTargetProofDigest(proof ReplicatedSchemaTargetProof) [sha25
 	var result [sha256.Size]byte
 	_ = h.Sum(result[:0])
 	return result
-}
-
-func replicatedGlobalIndexExists(
-	current *ReplicatedShardStoreIdentity,
-	target ReplicatedShardRelationIdentity,
-) bool {
-	if current == nil || target.Kind != ReplicatedShardRelationGlobalIndex {
-		return false
-	}
-	for ordinal := 1; ordinal < len(current.Relations); ordinal++ {
-		relation := current.Relations[ordinal]
-		if relation.Kind == target.Kind && relation.IndexID == target.IndexID &&
-			relation.Incarnation == target.Incarnation && relation.Table == target.Table {
-			return true
-		}
-	}
-	return false
 }

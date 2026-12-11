@@ -105,6 +105,20 @@ func TestAlterTableForeignKeyParsing(t *testing.T) {
 			t.Fatalf("unexpected alter drop constraint: %+v", stmt.AlterTable)
 		}
 	})
+
+	t.Run("rename_constraint", func(t *testing.T) {
+		stmt, err := ParseStatement(`ALTER TABLE child RENAME CONSTRAINT fk_c_p TO fk_child_parent`)
+		if err != nil {
+			t.Fatalf("ParseStatement: %v", err)
+		}
+		if stmt.AlterTable.Action != AlterRenameConstraint || stmt.AlterTable.Table != "child" ||
+			stmt.AlterTable.OldName != "fk_c_p" || stmt.AlterTable.NewName != "fk_child_parent" {
+			t.Fatalf("unexpected alter rename constraint: %+v", stmt.AlterTable)
+		}
+		if _, err := ParseStatement(`ALTER TABLE child RENAME CONSTRAINT fk_c_p fk_child_parent`); err == nil {
+			t.Fatal("expected syntax error when TO is missing in RENAME CONSTRAINT")
+		}
+	})
 }
 
 func TestDropTableCascadeRestrictParsing(t *testing.T) {

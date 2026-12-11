@@ -699,11 +699,17 @@ func validateRoutingTransition(current, next *Snapshot) error {
 			nextOrdinal++
 		}
 		if nextOrdinal == len(next.planner) {
+			if isDroppedGlobalIndexRelation(current, next, old.Table) {
+				continue
+			}
 			return &CatalogError{Reason: fmt.Sprintf(
 				"placement for table %q was removed without an incarnation protocol", old.Table)}
 		}
 		candidate := next.config.Placements[next.planner[nextOrdinal].placement]
 		if candidate.Table != old.Table {
+			if isDroppedGlobalIndexRelation(current, next, old.Table) {
+				continue
+			}
 			return &CatalogError{Reason: fmt.Sprintf(
 				"placement for table %q was removed without an incarnation protocol", old.Table)}
 		}
@@ -737,4 +743,32 @@ func validateRoutingTransition(current, next *Snapshot) error {
 		}
 	}
 	return nil
+}
+
+// isDroppedGlobalIndexRelation reports whether table is a hidden global-index
+// relation owned exclusively by a global IndexDescriptor present in current
+// and removed in next. Base user tables are never matched.
+func isDroppedGlobalIndexRelation(current, next *Snapshot, table string) bool {
+	if current == nil || next == nil || table == "" {
+		return false
+	}
+	for _, decl := range current.replicatedTableDeclarations {
+		if decl.declaration.Table == table {
+			return false
+		}
+	}
+	foundDropped := false
+	nextIndexes := next.indexDescriptors()
+	for _, idx := range current.indexDescriptors() {
+		if idx.Flags&IndexGlobal == 0 || idx.Relation != table {
+			continue
+		}
+		for _, nextIdx := range nextIndexes {
+			if nextIdx.IndexID == idx.IndexID || (nextIdx.Flags&IndexGlobal != 0 && nextIdx.Relation == table) {
+				return false
+			}
+		}
+		foundDropped = true
+	}
+	return foundDropped
 }

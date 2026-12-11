@@ -76,9 +76,12 @@ type replicatedSQLBoundStatement struct {
 }
 
 type replicatedSQLMutationIdentity struct {
-	target   int
-	relation replication.RelationID
-	key      []byte
+	target      int
+	relation    replication.RelationID
+	key         []byte
+	table       string
+	uniqueIndex string
+	kind        replication.MutationKind
 }
 
 // preparedDirectUpdateCandidate is the private precheck for the committed
@@ -1101,8 +1104,13 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 				); err != nil {
 					return nil, true, err
 				}
+				uniqueIndex := ""
+				if index.metadata.Flags&IndexUnique != 0 {
+					uniqueIndex = index.metadata.Name
+				}
 				identities = append(identities, replicatedSQLMutationIdentity{
 					target: indexTarget, relation: indexProfile.Relation, key: entryKey,
+					table: index.metadata.Table, uniqueIndex: uniqueIndex, kind: indexMutation.Kind,
 				})
 			}
 		}
@@ -1139,6 +1147,16 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 		prior, current := identities[index-1], identities[index]
 		if prior.target == current.target && prior.relation == current.relation &&
 			bytes.Equal(prior.key, current.key) {
+			if prior.uniqueIndex != "" &&
+				prior.kind == replication.MutationPutAbsentOrEqual &&
+				current.kind == replication.MutationPutAbsentOrEqual {
+				return nil, true, &ReplicatedDataRefusalError{
+					Code:  replicatedstate.ResultUniqueIndexViolation,
+					Table: prior.table,
+					Index: prior.uniqueIndex,
+					cause: sqldriver.ErrUniqueConstraint,
+				}
+			}
 			return nil, true, ErrReplicatedSQLTransactionDuplicate
 		}
 	}
@@ -1202,7 +1220,7 @@ func replicatedSQLMutationInputCountWithReturning(
 			if rowCount == 0 {
 				return 0, nil
 			}
-			if len(bound.globalIndexes) != rowCount*len(prepared.writeGlobalIndexes) {
+			if len(bound.globalIndexes) > rowCount*len(prepared.writeGlobalIndexes) {
 				return 0, ErrReplicatedSQLTransactionUnsupported
 			}
 			if rowCount == 1 {
@@ -1223,7 +1241,7 @@ func replicatedSQLMutationInputCountWithReturning(
 		}
 		if insert.Source != nil || len(insert.Rows) == 0 ||
 			len(bound.rowKeys) != len(insert.Rows) ||
-			len(bound.globalIndexes) != len(insert.Rows)*len(prepared.writeGlobalIndexes) {
+			len(bound.globalIndexes) > len(insert.Rows)*len(prepared.writeGlobalIndexes) {
 			return 0, ErrReplicatedSQLTransactionUnsupported
 		}
 		if len(insert.Rows) == 1 {
@@ -1354,23 +1372,37 @@ func replicatedSQLMutationInput(
 }
 
 // replicatedSQLGlobalIndexRange selects only the index mutations derived from
-// one VALUES row. bindGlobalIndexInserts records a dense row-major vector, so
-// this is constant-time and does not allocate. UPDATE/DELETE capture appends a
-// single statement-wide vector and therefore keeps the full range.
+// one VALUES row. bindGlobalIndexInserts / bindGlobalIndexInsertDocuments emit
+// mutations in non-decreasing rowOrdinal order (omitting rows whose key is
+// NULL), so binary search finds the contiguous subrange without allocating.
+// UPDATE/DELETE capture appends a single statement-wide vector and therefore
+// keeps the full range.
 func replicatedSQLGlobalIndexRange(
 	statement *replicatedSQLBoundStatement,
 	ordinal int,
 ) (int, int) {
-	if statement == nil || statement.bound == nil || statement.prepared == nil ||
-		statement.bound.kind != sqlast.KindInsert {
-		if statement == nil || statement.bound == nil {
-			return 0, 0
-		}
+	if statement == nil || statement.bound == nil {
+		return 0, 0
+	}
+	if statement.prepared == nil || statement.bound.kind != sqlast.KindInsert {
 		return 0, len(statement.bound.globalIndexes)
 	}
-	perRow := len(statement.prepared.writeGlobalIndexes)
-	start := ordinal * perRow
-	return start, start + perRow
+	items := statement.bound.globalIndexes
+	lo, hi := 0, len(items)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if items[mid].rowOrdinal < ordinal {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	start := lo
+	end := start
+	for end < len(items) && items[end].rowOrdinal == ordinal {
+		end++
+	}
+	return start, end
 }
 
 func sameReplicatedSQLGlobalIndexTarget(
