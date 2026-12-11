@@ -13,6 +13,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -1084,5 +1085,48 @@ func TestReplicatedServerRequestDeadlineBoundsOwnerAndReleasesFrame(t *testing.T
 	}
 	if stats := server.Stats(); stats.InFlightFrameBytes != 0 {
 		t.Fatalf("owner timeout retained frame bytes: %+v", stats)
+	}
+}
+
+func TestReplicatedServerMapsRaftMemoryPressureToStateFreeRefusal(t *testing.T) {
+	fence := testReplicatedFence()
+	command := testReplicatedCommand(t, fence)
+	state := testReplicatedServingState()
+	state.Status.Commit, state.Status.Applied, state.Status.CheckpointApplied = 8, 8, 7
+	cases := []struct {
+		name   string
+		result raftservice.Result
+		err    error
+	}{
+		{
+			name:   "outcome memory pressure",
+			result: raftservice.Result{Outcome: raftserve.Outcome{Code: raftserve.OutcomeMemoryPressure}},
+			err:    nodemem.ErrRaftMemory,
+		},
+		{
+			name: "direct ErrRaftMemory",
+			err:  nodemem.ErrRaftMemory,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := testReplicatedServer(&fakeReplicatedOwner{
+				state: state, result: tc.result, err: tc.err,
+			})
+			response := server.executeReplicated(context.Background(), &ReplicatedRequest{
+				Operation: ReplicatedPropose, Fence: fence, Command: command,
+			})
+			if response.Kind != ReplicatedRefusal || response.Refusal != ReplicatedRefusalMemoryPressure || response.HasState {
+				t.Fatalf("response=%+v want state-free ReplicatedRefusalMemoryPressure", response)
+			}
+			var encoded bytes.Buffer
+			if err := EncodeReplicatedResponse(&encoded, response); err != nil {
+				t.Fatalf("encode response: %v", err)
+			}
+			decoded, err := DecodeReplicatedResponse(&encoded)
+			if err != nil || decoded.Kind != ReplicatedRefusal || decoded.Refusal != ReplicatedRefusalMemoryPressure || decoded.HasState {
+				t.Fatalf("decoded=%+v err=%v want state-free ReplicatedRefusalMemoryPressure", decoded, err)
+			}
+		})
 	}
 }

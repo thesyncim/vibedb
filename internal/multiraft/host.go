@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -2617,6 +2618,12 @@ func (host *Host) runInputBounded(
 				host.finishTrackedProposal(group, consumed, proposalErr)
 				if proposalErr != nil {
 					host.refreshTrackedPending(group)
+					if errors.Is(proposalErr, nodemem.ErrRaftMemory) {
+						// ShareRaft refused only this over-budget proposal before
+						// local core admission. Keep the lane unblocked so Ready
+						// capture and commit processing drain in-flight memory.
+						return progress, true, nil
+					}
 					return progress, true, proposalErr
 				}
 				if consumed.tracked {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/multiraft"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -352,6 +353,28 @@ func TestRegistryProposalAdmissionReturnsClosedDeterministicRefusal(t *testing.T
 		t.Fatalf("deterministic pre-proposal refusal = %+v, %v, %v",
 			outcome, ready, err)
 	}
+}
+
+func TestRegistryProposalAdmissionPreservesRaftMemoryPressure(t *testing.T) {
+	registry := testRegistry(t, 1, 1, 1)
+	host := &delayedProposalHost{registry: registry}
+	group := testGroup(43)
+	data := encodeTestCommand(t, testCommand(group, 16, 2))
+	waiter, err := registry.Enqueue(host, group, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.settleProposalAdmission(multiraft.ProposalAdmission{
+		Group: group, Token: host.token, Cause: nodemem.ErrRaftMemory,
+	})
+	outcome, ready, err := waiter.Poll()
+	if err != nil || !ready || outcome.Code != OutcomeMemoryPressure ||
+		!errors.Is(outcome.Err(), nodemem.ErrRaftMemory) ||
+		outcome.AppliedIndex != 0 || outcome.CompletionBytes != 0 {
+		t.Fatalf("raft memory pressure refusal = %+v, %v, %v",
+			outcome, ready, err)
+	}
+	waiter.Cancel()
 }
 
 func TestRegistryDuplicateAndMalformedLifecyclePoisonWaiters(t *testing.T) {

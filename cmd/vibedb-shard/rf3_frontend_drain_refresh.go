@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -135,6 +136,40 @@ func refreshRF3FrontendDrainServiceCut(
 	return nil
 }
 
+const (
+	rf3FrontendDrainSteadyRefreshInterval = 5 * time.Second
+	rf3FrontendDrainDrainingMaxBackoff    = 60 * time.Second
+)
+
+func rf3LocalNodeLifecycle(
+	server *shardservice.ReplicatedServer,
+	profile *rafttransport.PeerTLS,
+	localIncarnation uint64,
+) (serviceauthz.ServiceLifecycle, bool) {
+	if server == nil || profile == nil || localIncarnation == 0 {
+		return 0, false
+	}
+	gate := server.ServiceDirectoryGate()
+	if gate == nil {
+		return 0, false
+	}
+	cut, ok := gate.Cut()
+	if !ok {
+		return 0, false
+	}
+	localNode := profile.LocalIdentity().Node
+	localKey := profile.LocalServiceKeyDigest()
+	for _, binding := range cut.Bindings {
+		if binding.Principal == localNode &&
+			binding.PhysicalNode == localNode &&
+			binding.PhysicalIncarnation == localIncarnation &&
+			binding.KeyDigest == localKey {
+			return binding.Lifecycle, true
+		}
+	}
+	return 0, false
+}
+
 // runRF3FrontendDrainServiceCutRefresh retries bounded source reads until the
 // first complete cut is installed, then refreshes the same retained receiver
 // on a fixed cadence. A missing source keeps readiness closed and never opens
@@ -155,6 +190,7 @@ func runRF3FrontendDrainServiceCutRefresh(
 		interval = time.Second
 	}
 	readyClosed := false
+	drainingFailures := 0
 	lastError := ""
 	lastErrorReport := time.Time{}
 	closeReady := func() {
@@ -176,24 +212,55 @@ func runRF3FrontendDrainServiceCutRefresh(
 		fmt.Fprintf(os.Stderr, "RF3 frontend drain service cut refresh: %v\n", err)
 	}
 	for {
+		if readyClosed {
+			if lifecycle, ok := rf3LocalNodeLifecycle(server, profile, localIncarnation); ok &&
+				lifecycle == serviceauthz.ServiceDecommissioned {
+				return nil
+			}
+		}
 		attemptCtx, cancel := context.WithTimeout(ctx, rf3NetworkTimeout)
 		err := refreshRF3FrontendDrainServiceCut(attemptCtx, reader, profile, localIncarnation, server)
 		cancel()
 		if err == nil {
 			closeReady()
+			drainingFailures = 0
+			if lifecycle, ok := rf3LocalNodeLifecycle(server, profile, localIncarnation); ok &&
+				lifecycle == serviceauthz.ServiceDecommissioned {
+				return nil
+			}
 		} else if !readyClosed {
 			// Keep readiness closed while the canonical gate is unavailable. Emit
 			// the first/current failure at a bounded rate so startup diagnostics can
 			// distinguish a missing source from an installed-gate denial.
 			reportError(err)
+		} else {
+			lifecycle, ok := rf3LocalNodeLifecycle(server, profile, localIncarnation)
+			if ok && lifecycle == serviceauthz.ServiceDecommissioned {
+				return nil
+			}
+			if ok && lifecycle == serviceauthz.ServiceDraining {
+				drainingFailures++
+			}
 		}
 		wait := interval
-		if readyClosed && wait < 5*time.Second {
-			wait = 5 * time.Second
+		if readyClosed && wait < rf3FrontendDrainSteadyRefreshInterval {
+			wait = rf3FrontendDrainSteadyRefreshInterval
+		}
+		if readyClosed && drainingFailures > 0 {
+			// Once a draining node is retired remotely, surviving sources reject
+			// ReadLatest with EOF. Back off cleanly without error logging until
+			// the process stops or observes its own terminal cut.
+			shift := min(drainingFailures, 4)
+			backedOff := wait << shift
+			if backedOff > rf3FrontendDrainDrainingMaxBackoff {
+				backedOff = rf3FrontendDrainDrainingMaxBackoff
+			}
+			wait = backedOff
 		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			// Readiness is a success-only latch. Cancellation is delivered through
 			// the shared context to the waiter; closing this channel here would
 			// incorrectly release a gateway during supervisor teardown.

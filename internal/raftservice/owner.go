@@ -18,6 +18,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/multiraft"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -2096,6 +2097,10 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 			case errors.Is(err, multiraft.ErrOutboxFull):
 				// The next loop transfers one Host-owned message into the retained
 				// slot before entering RunOne again.
+				continue
+			case errors.Is(err, nodemem.ErrRaftMemory):
+				// ShareRaft proposal refusal rejects only the over-budget
+				// proposal and must not stall Ready or sibling groups.
 				continue
 			case errors.Is(err, raftmember.ErrRuntimeFailed),
 				errors.Is(err, raftmember.ErrRuntimeClosed),

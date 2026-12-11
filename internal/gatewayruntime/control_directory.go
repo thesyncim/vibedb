@@ -665,7 +665,7 @@ func (runtime *Runtime) applyOrRefreshLiveControlDirectoryProjection(
 		hasPrevious    bool
 		lastApplyErr   error
 	)
-	const maxApplyAttempts = 3
+	const maxApplyAttempts = 6
 	for attempt := 0; attempt < maxApplyAttempts; attempt++ {
 		if attempt > 0 {
 			var readErr error

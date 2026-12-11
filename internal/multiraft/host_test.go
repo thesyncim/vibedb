@@ -8,6 +8,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -2241,6 +2242,69 @@ func BenchmarkHostTrackedProposalRunOne(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		run()
+	}
+}
+
+func TestHostShareRaftMemoryRefusalDoesNotStallLane(t *testing.T) {
+	var admissions []ProposalAdmission
+	host, err := newTestServingHost(
+		testHostLimits(), settleNoLocalWaiters,
+		func(admission ProposalAdmission) { admissions = append(admissions, admission) },
+		ignoreProposalGroupTermination,
+		func(raftmember.GroupKey) bool { return false },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtA := newFakeRuntime(111)
+	rtA.proposalErrs = []error{nodemem.ErrRaftMemory, nil}
+	rtB := newFakeRuntime(112)
+	if err := host.addRuntime(rtA); err != nil {
+		t.Fatal(err)
+	}
+	if err := host.addRuntime(rtB); err != nil {
+		t.Fatal(err)
+	}
+	tokA1 := ProposalToken{1, 1, 1, 1}
+	tokB1 := ProposalToken{2, 1, 2, 1}
+	tokA2 := ProposalToken{3, 1, 3, 1}
+	if err := host.EnqueueTrackedProposal(rtA.identity.Group, []byte("over-budget"), tokA1); err != nil {
+		t.Fatal(err)
+	}
+	if err := host.EnqueueTrackedProposal(rtB.identity.Group, []byte("sibling-ok"), tokB1); err != nil {
+		t.Fatal(err)
+	}
+	if err := host.EnqueueTrackedProposal(rtA.identity.Group, []byte("after-refusal"), tokA2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Every turn must return nil error so the owning lane never enters
+	// readyBlocked, while tokA1 receives nodemem.ErrRaftMemory and both tokB1
+	// and tokA2 are admitted normally.
+	for i := 0; i < 6; i++ {
+		_, done, runErr := host.RunOne()
+		if runErr != nil {
+			t.Fatalf("RunOne turn %d returned error=%v, want nil (must not stall lane on ShareRaft refusal)", i, runErr)
+		}
+		if !done {
+			break
+		}
+	}
+	if len(admissions) != 3 {
+		t.Fatalf("admissions=%d want 3: %+v", len(admissions), admissions)
+	}
+	byToken := make(map[ProposalToken]ProposalAdmission, len(admissions))
+	for _, adm := range admissions {
+		byToken[adm.Token] = adm
+	}
+	if adm := byToken[tokA1]; adm.Admitted || !errors.Is(adm.Cause, nodemem.ErrRaftMemory) {
+		t.Fatalf("tokA1 admission=%+v want Admitted=false Cause=ErrRaftMemory", adm)
+	}
+	if adm := byToken[tokB1]; !adm.Admitted || adm.Cause != nil {
+		t.Fatalf("tokB1 admission=%+v want Admitted=true", adm)
+	}
+	if adm := byToken[tokA2]; !adm.Admitted || adm.Cause != nil {
+		t.Fatalf("tokA2 admission=%+v want Admitted=true", adm)
 	}
 }
 

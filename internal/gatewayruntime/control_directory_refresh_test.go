@@ -678,3 +678,64 @@ func TestRefreshLiveControlDirectoryRetriesApplyRevisionConflict(t *testing.T) {
 		}
 	})
 }
+
+func TestRefreshLiveControlDirectoryConvergesPastSixConcurrentCatalogGenerationMoves(t *testing.T) {
+	source, profile, policy, node := refreshDedupExpandedSource(t)
+	reader := &refreshDedupRuntimeCutReader{cut: source}
+
+	// Advance CatalogGeneration 7 consecutive times (exceeding the legacy
+	// maxPublicationRounds=5 cap) right after each round starts contacting a
+	// physical receiver, modeling concurrent replica moves during drain/scale.
+	const concurrentMoves = 7
+	var movesMu sync.Mutex
+	movesRemaining := concurrentMoves
+	currentSource := source
+	var lastDigest [32]byte
+	computeDigest := func(cut gateway.FrontendDrainRuntimeCut) [32]byte {
+		t.Helper()
+		sc, err := runtimeServiceDirectoryCutFromFrontendDrainRuntimeCut(t.Context(), cut, profile, policy.Generation())
+		if err != nil {
+			t.Fatalf("service cut: %v", err)
+		}
+		fc, err := frontendDrainPreparedAckCutFromRuntimeCut(cut, sc)
+		if err != nil {
+			t.Fatalf("full cut: %v", err)
+		}
+		return fc.Digest()
+	}
+
+	opener := &refreshDedupPreparedAckOpener{
+		profile: profile, receiverNode: node.NodeID, receiverKey: [32]byte(node.ServiceKeyDigest),
+		onOpen: func(endpoint gateway.ReplicatedEndpoint) {
+			if endpoint.Node != (rafttransport.NodeID{1}) {
+				return
+			}
+			movesMu.Lock()
+			defer movesMu.Unlock()
+			if movesRemaining <= 0 {
+				return
+			}
+			movesRemaining--
+			nextGen := currentSource.Nodes.CatalogGeneration + 1
+			next := currentSource
+			next.Catalog = catalogRouteSeedSnapshot(t, nextGen, "127.0.0.1:9101")
+			next.Nodes = currentSource.Nodes
+			next.Nodes.CatalogGeneration = nextGen
+			next.Nodes.Revision++
+			next.Nodes.Digest[0]++
+			next.CatalogHeadDigest[0]++
+			next.ServiceDirectoryRevision++
+			currentSource = next
+			lastDigest = computeDigest(next)
+			reader.set(next)
+		},
+	}
+	runtime := newRefreshDedupRuntime(t, source, reader, opener, profile, policy)
+	if err := runtime.refreshLiveControlDirectory(t.Context()); err != nil {
+		t.Fatalf("publication under %d concurrent catalog moves failed: %v", concurrentMoves, err)
+	}
+	if !runtime.publishedFrontendDrainCutValid || runtime.publishedFrontendDrainCutDigest != lastDigest {
+		t.Fatalf("cached digest valid=%v digest=%x want=%x",
+			runtime.publishedFrontendDrainCutValid, runtime.publishedFrontendDrainCutDigest, lastDigest)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"reflect"
 	"sync"
@@ -851,5 +852,144 @@ func TestFrontendDrainPreparedAckSurvivesSameIdentityReceiverRestart(t *testing.
 		secondInstaller.applied != request.SourceCut.ServiceDirectoryRevision {
 		t.Fatalf("restart calls=%d revisions=%d/%d, want calls=2 revision=%d", opener.calls,
 			firstInstaller.applied, secondInstaller.applied, request.SourceCut.ServiceDirectoryRevision)
+	}
+}
+
+func TestAcknowledgeFrontendDrainGatewayReceiverRefreshesLaggingOpener(t *testing.T) {
+	source, localProfile, policy, localNode := refreshDedupExpandedSource(t)
+
+	// Generate a second authenticated gateway profile on the same trust domain
+	// to act as a newly joined gateway receiver missing from clusterControlOpener.
+	profiles, _ := runtimeControlTLSFixture(t, []serviceauthz.Entry{
+		{Node: rafttransport.NodeID{9}, Capabilities: serviceauthz.AllCapabilities},
+		{Node: rafttransport.NodeID{12}, Capabilities: serviceauthz.AllCapabilities},
+	})
+	localProfile = profiles[0]
+	remoteProfile := profiles[1]
+	policy, err := serviceauthz.NewPolicy(1, []serviceauthz.Entry{
+		{Node: localProfile.LocalIdentity().Node, Capabilities: serviceauthz.AllCapabilities},
+		{Node: remoteProfile.LocalIdentity().Node, Capabilities: serviceauthz.AllCapabilities},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Rebind source nodes & grant to our two profiles.
+	localNode.Gateway.NodeID = localProfile.LocalIdentity().Node
+	localNode.Gateway.ServiceKeyDigest = replication.Digest(localProfile.LocalServiceKeyDigest())
+	source.Nodes.Nodes[3] = localNode
+	for i := range source.ContinuationGrants {
+		grant := source.ContinuationGrants[i]
+		grant.TrustDomain = localProfile.LocalIdentity().TrustDomain
+		grant.GatewayServiceID = localProfile.LocalIdentity().Node
+		grant.PeerKeyDigest = localProfile.LocalServiceKeyDigest()
+		grant, err = serviceauthz.NewCommittedFrontendContinuationGrant(grant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source.ContinuationGrants[i] = grant
+	}
+
+	// Serve the newly joined gateway over an in-memory mTLS pipe so this unit
+	// test exercises the real gateway-control TLS handshake and wire exchange
+	// without requiring loopback TCP sockets.
+	const remoteGatewayAddr = "remote-gateway-6:7300"
+	clientPipe, serverPipe := net.Pipe()
+	defer clientPipe.Close()
+	deadline := func() time.Time { return time.Now().Add(5 * time.Second) }
+	remoteServerErr := make(chan error, 1)
+	go func() {
+		defer serverPipe.Close()
+		serverConn, tlsErr := remoteProfile.WithLocalGatewayControlConnections().Server(
+			t.Context(), serverPipe, rafttransport.TrafficGatewayControl, deadline,
+		)
+		if tlsErr != nil {
+			remoteServerErr <- tlsErr
+			return
+		}
+		defer serverConn.Close()
+		reqRaw := make([]byte, frontendDrainPreparedAckRequestWireSize)
+		if _, readErr := io.ReadFull(serverConn, reqRaw); readErr != nil {
+			remoteServerErr <- readErr
+			return
+		}
+		req, openErr := openFrontendDrainPreparedAckRequest(reqRaw)
+		if openErr != nil {
+			remoteServerErr <- openErr
+			return
+		}
+		resp := frontendDrainPreparedAckResponse{
+			Nonce: req.Nonce, DrainID: req.DrainID, GrantDigest: req.GrantDigest, Revision: 11,
+		}
+		writeErr := writeFrontendParticipantFrame(serverConn, resp.marshal())
+		// Close the underlying synchronous pipe before tls.Conn.Close() to avoid
+		// Go's 5s close_notify write deadline blocking when both ends close at once.
+		_ = serverPipe.Close()
+		remoteServerErr <- writeErr
+	}()
+
+	// Initial cut knows only localNode; updated cut adds the newly joined
+	// remote gateway at remoteGatewayAddr.
+	remoteNode := preparedAckRosterNode(6, 26, gateway.NodeActive, gateway.NodeRoleStorage|gateway.NodeRoleGateway)
+	remoteNode.Gateway.NodeID = remoteProfile.LocalIdentity().Node
+	remoteNode.Gateway.Incarnation = 2
+	remoteNode.Gateway.ServiceKeyDigest = replication.Digest(remoteProfile.LocalServiceKeyDigest())
+	remoteNode.GatewayAddress = remoteGatewayAddr
+	remoteNode.Revision = 12
+	remoteNode.CatalogGeneration = source.Nodes.CatalogGeneration
+
+	updatedSource := source
+	updatedSource.Nodes = source.Nodes
+	updatedSource.Nodes.Revision++
+	updatedSource.Nodes.Digest[0]++
+	updatedSource.Nodes.Nodes = append(append([]gateway.NodeRecord(nil), source.Nodes.Nodes...), remoteNode)
+	updatedSource.ServiceDirectoryRevision++
+
+	reader := &refreshDedupRuntimeCutReader{cut: updatedSource}
+	physicalOpener := &refreshDedupPreparedAckOpener{
+		profile: localProfile, receiverNode: localNode.NodeID, receiverKey: [32]byte(localNode.ServiceKeyDigest),
+	}
+	runtime := newRefreshDedupRuntime(t, source, reader, physicalOpener, localProfile, policy)
+	runtime.controlReadDeadline = deadline
+	runtime.controlWriteDeadline = deadline
+
+	// Seed clusterControlOpener with ONLY localNode (lagging remoteNode!).
+	clusterOpener, err := newGatewayClusterControlOpener(
+		localProfile, deadline,
+		func(_ context.Context, addr string) (net.Conn, error) {
+			if addr != remoteGatewayAddr {
+				return nil, fmt.Errorf("unexpected dial address %q", addr)
+			}
+			return clientPipe, nil
+		},
+		[]gatewayControlEndpoint{{
+			Member: gateway.ClusterCatalogDrainMember{
+				Node: localNode.Gateway.NodeID, Incarnation: localNode.Gateway.Incarnation,
+			},
+			Address: localNode.GatewayAddress,
+		}},
+		4,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.clusterControlOpener = clusterOpener
+
+	baseReq, err := newFrontendParticipantScanRequest(localNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ackReq := frontendDrainPreparedAckRequest{
+		frontendParticipantScanRequest: baseReq,
+		DrainID:                        [32]byte{77},
+	}
+	record := gateway.FrontendDrainRecord{DrainID: [32]byte{77}, Lifecycle: gateway.FrontendDrainEnforcing}
+	if err := runtime.acknowledgeFrontendDrainPreparedAckGatewayReceiver(
+		t.Context(), localNode, record, remoteNode, ackReq,
+	); err != nil {
+		t.Fatalf("lagging clusterControlOpener should refresh live control directory and succeed: %v", err)
+	}
+	if srvErr := <-remoteServerErr; srvErr != nil {
+		t.Fatalf("remote gateway receiver error: %v", srvErr)
 	}
 }

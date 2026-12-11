@@ -23,7 +23,10 @@ import (
 // frontendDrainPreparedAckDiscriminator is a separately authenticated command:
 // unlike a participant scan, success proves the receiver installed the exact
 // Prepared service cut before the owner can expose a continuation credential.
-var frontendDrainPreparedAckDiscriminator = [...]byte{'V', 'B', 'D', 'D', 'A', 'C', 'K', 1}
+var (
+	frontendDrainPreparedAckDiscriminator = [...]byte{'V', 'B', 'D', 'D', 'A', 'C', 'K', 1}
+	errFrontendDrainOpenerLag             = errors.New("gatewayruntime: gateway control opener lagged latest directory")
+)
 
 const (
 	frontendDrainPreparedAckRequestWireSize  = frontendParticipantRequestWireSize + 64
@@ -743,7 +746,7 @@ func (runtime *Runtime) acknowledgeFrontendDrainLifecycleRoster(ctx context.Cont
 	if !record.Lifecycle.Valid() {
 		return gateway.ErrScalingState
 	}
-	const maxLifecycleAckAttempts = 3
+	const maxLifecycleAckAttempts = 8
 	currentRecord := record
 	for attempt := 0; attempt < maxLifecycleAckAttempts; attempt++ {
 		err := runtime.acknowledgeFrontendDrainLifecycleRosterOnce(ctx, node, currentRecord)
@@ -751,27 +754,65 @@ func (runtime *Runtime) acknowledgeFrontendDrainLifecycleRoster(ctx context.Cont
 			return nil
 		}
 		retryableRevision := errors.Is(err, gateway.ErrScalingRevision) && !errors.Is(err, gateway.ErrScalingIdentity)
-		if (!retryableRevision && !errors.Is(err, frontenddrain.ErrPreparedAckCutMoved)) || attempt+1 == maxLifecycleAckAttempts {
+		cutMoved := errors.Is(err, frontenddrain.ErrPreparedAckCutMoved)
+		openerLag := errors.Is(err, errFrontendDrainOpenerLag)
+		if (!retryableRevision && !cutMoved) || attempt+1 == maxLifecycleAckAttempts {
 			return err
+		}
+		if errCtx := ctx.Err(); errCtx != nil {
+			return errors.Join(err, errCtx)
 		}
 		if currentRecord.Lifecycle != gateway.FrontendDrainPrepared {
 			// An ordinary revision error does not prove that the source floor
 			// advanced. Retrying it with the same lifecycle child would send the
 			// same full roster again and can spin on an unchanged receiver. A
 			// source endpoint that observed a newer exact cut returns the bound
-			// CutMoved error instead, which is safe to retry from a fresh source
-			// read.
-			if !errors.Is(err, frontenddrain.ErrPreparedAckCutMoved) {
+			// CutMoved error instead, and a lagging local opener can recover once
+			// the live control directory catches up; both are safe to retry from
+			// a fresh source read.
+			if !cutMoved && !openerLag {
 				return err
 			}
+			if openerLag && runtime.controlDirectory != nil {
+				_ = runtime.refreshLiveControlDirectory(ctx)
+			}
+			if openerLag || attempt >= 3 {
+				backoff := frontendDrainMovedCutRetryBackoff
+				if openerLag {
+					backoff = frontendDrainSameCutRetryBackoff
+				}
+				timer := time.NewTimer(backoff)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return errors.Join(err, ctx.Err())
+				}
+			}
 			continue
+		}
+		if openerLag && runtime.controlDirectory != nil {
+			_ = runtime.refreshLiveControlDirectory(ctx)
 		}
 		refreshed, refreshErr := runtime.refreshPreparedFrontendDrainRosterFence(ctx, node, currentRecord)
 		if refreshErr != nil {
 			return refreshErr
 		}
-		if refreshed == currentRecord && !errors.Is(err, frontenddrain.ErrPreparedAckCutMoved) {
+		if refreshed == currentRecord && !cutMoved && !openerLag {
 			return err
+		}
+		if openerLag || attempt >= 3 {
+			backoff := frontendDrainMovedCutRetryBackoff
+			if openerLag {
+				backoff = frontendDrainSameCutRetryBackoff
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return errors.Join(err, ctx.Err())
+			}
 		}
 		currentRecord = refreshed
 	}
@@ -844,6 +885,16 @@ func (runtime *Runtime) acknowledgeFrontendDrainLifecycleRosterOnce(
 	}
 
 	for _, receiver := range physicalReceivers {
+		if runtime.preparedAckPhysicalOpener == nil && runtime.controlOpener != nil && runtime.controlDirectory != nil {
+			runtime.controlOpener.mu.RLock()
+			address, found := runtime.controlOpener.members[gatewayReplicaControlIdentity{
+				node: receiver.node.NodeID, incarnation: receiver.node.Incarnation,
+			}]
+			runtime.controlOpener.mu.RUnlock()
+			if !found || address != receiver.endpoint.ControlAddress {
+				_ = runtime.refreshLiveControlDirectory(ctx)
+			}
+		}
 		request, requestErr := runtime.frontendDrainPreparedAckRequest(ctx, node, record, receiver, sourceCut)
 		if requestErr != nil {
 			return requestErr
@@ -907,7 +958,18 @@ func (runtime *Runtime) acknowledgeFrontendDrainPreparedAckGatewayReceiver(
 	address, found := runtime.clusterControlOpener.members[member]
 	runtime.clusterControlOpener.mu.RUnlock()
 	if !found || address != receiver.GatewayAddress {
-		return gateway.ErrScalingRevision
+		if runtime.controlDirectory != nil {
+			_ = runtime.refreshLiveControlDirectory(ctx)
+			runtime.clusterControlOpener.mu.RLock()
+			address, found = runtime.clusterControlOpener.members[member]
+			runtime.clusterControlOpener.mu.RUnlock()
+		}
+		if !found || address != receiver.GatewayAddress {
+			if runtime.controlDirectory != nil {
+				return errors.Join(gateway.ErrScalingRevision, errFrontendDrainOpenerLag)
+			}
+			return gateway.ErrScalingRevision
+		}
 	}
 	connection, openErr := runtime.clusterControlOpener.OpenGatewayControlMember(ctx, member)
 	if openErr != nil || connection == nil {
