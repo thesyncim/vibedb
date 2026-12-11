@@ -315,10 +315,12 @@ func decodeDataRow(t *testing.T, body []byte) decodedRow {
 
 // describedColumn is one RowDescription field.
 type describedColumn struct {
-	name   string
-	oid    int32
-	size   int16
-	format int16
+	name     string
+	tableOID uint32
+	attrNum  int16
+	oid      int32
+	size     int16
+	format   int16
 }
 
 func decodeRowDescription(t *testing.T, body []byte) []describedColumn {
@@ -329,8 +331,8 @@ func decodeRowDescription(t *testing.T, body []byte) []describedColumn {
 	for range n {
 		var c describedColumn
 		c.name = f.cstring()
-		f.int32() // table OID
-		f.int16() // attribute number
+		c.tableOID = uint32(f.int32())
+		c.attrNum = int16(f.int16())
 		c.oid = f.int32()
 		c.size = int16(f.int16())
 		f.int32() // type modifier

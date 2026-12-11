@@ -42,6 +42,10 @@ func (s *parseBenchmarkSession) Prepare(context.Context, string) (BackendStateme
 	return s.statement, nil
 }
 
+func (s *parseBenchmarkSession) Tables(context.Context) ([]sqldriver.TableInfo, error) {
+	return nil, nil
+}
+
 func TestUnnamedParseReusePreservesOwnershipAndAccounting(t *testing.T) {
 	runtime := &parseReuseStatement{reusable: true}
 	stmt := &prepared{

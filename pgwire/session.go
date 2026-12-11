@@ -179,6 +179,10 @@ type session struct {
 	rows rowEncoder
 	// cells is scratch for collecting one row out of a cursor.
 	cells []query.Cell
+	// rowDescParser is lazily allocated and reused across statement prepares
+	// to resolve RowDescription table OIDs, attribute numbers, and optional
+	// native typed result OIDs without reallocating parser arenas per prepare.
+	rowDescParser *sqlast.Parser
 
 	// failed marks the extended-protocol error state: after an error, every
 	// message up to the next Sync is discarded. Losing this would let a client
@@ -1082,6 +1086,10 @@ func (s *session) release() {
 	}
 	s.statementBindBytes = 0
 	s.clearSimpleCache()
+	if s.rowDescParser != nil {
+		s.rowDescParser.Release()
+		s.rowDescParser = nil
+	}
 	if s.sql != nil {
 		_ = s.sql.Close()
 		s.sql = nil
@@ -2295,9 +2303,7 @@ func (s *session) prepare(
 	}
 	if runtime.ReturnsRows() {
 		p.cols = columnsFor(nil, runtime.Columns(), runtime.AppendSchema(nil))
-		if s.typedResults {
-			s.applyTypedResultColumns(p.cols, text)
-		}
+		s.enrichResultColumns(p.cols, lowered, s.typedResults)
 	}
 	return p, nil
 }
