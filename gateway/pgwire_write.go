@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -32,6 +33,7 @@ type postgresWriteStatement struct {
 	insertSelectSQL           string
 	insertColumns             []string
 	insertOnConflictDoNothing bool
+	insertOnConflictReturning bool
 	params                    int
 	documents                 map[int]int
 	compiled                  *query.DMLStatement
@@ -87,11 +89,9 @@ func (s *postgresSession) prepareWrite(
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "RF3 PostgreSQL supports INSERT, UPDATE and DELETE")
 	}
 	requireDistributedTx := false
-	if parsed.Kind == sqlast.KindInsert && parsed.ReturnsRows() &&
-		(parsed.Insert.OnConflictDoNothing || parsed.Insert.OnConflictUpdate != nil) {
-		if s.backend.DistributedTxn == nil {
-			return nil, sqlast.NewFeatureNotSupportedError(text, 0, "RF3 PostgreSQL ON CONFLICT with RETURNING is not supported")
-		}
+	insertOnConflictReturning := parsed.Kind == sqlast.KindInsert && parsed.ReturnsRows() &&
+		(parsed.Insert.OnConflictDoNothing || parsed.Insert.OnConflictUpdate != nil)
+	if insertOnConflictReturning && s.backend.DistributedTxn != nil {
 		requireDistributedTx = true
 	}
 	var insertSelectSQL string
@@ -216,6 +216,7 @@ func (s *postgresSession) prepareWrite(
 		insertSelectSQL:           insertSelectSQL,
 		insertColumns:             insertColumns,
 		insertOnConflictDoNothing: insertOnConflictDoNothing,
+		insertOnConflictReturning: insertOnConflictReturning,
 		params:                    parsed.Params(), compiled: compiled,
 		returning:               returningStmt,
 		directReturningLoses:    directReturningLoses,
@@ -775,6 +776,11 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		var snapshot *Snapshot
 		if s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
 			snapshot = s.backend.Executor.catalog.Current()
+		}
+		if p.insertOnConflictReturning {
+			if code, ok := DurableSQLAbortResultCode(err); ok && code == replicatedstate.ResultKeyExists {
+				return nil, errors.Join(driver.ErrTransactionConflict, err)
+			}
 		}
 		if refusal := replicatedDataRefusal(err, snapshot, p.table); refusal != nil {
 			return nil, refusal

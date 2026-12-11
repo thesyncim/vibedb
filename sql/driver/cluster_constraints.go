@@ -9,6 +9,8 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	vibesql "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson"
 )
 
 // ClusterForeignKey describes a single-column FOREIGN KEY declared on a
@@ -28,6 +30,7 @@ type ClusterForeignKey struct {
 // cluster table's CREATE TABLE declaration.
 type ClusterTableConstraints struct {
 	meta          *tableMeta
+	schema        *store.Schema
 	hasDefault    bool
 	hasIdentity   bool
 	hasGenerated  bool
@@ -154,7 +157,16 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 			checks = append(checks, chkSQL)
 		}
 	}
-	if len(fields) == 0 && len(checks) == 0 && len(fks) == 0 {
+	var compiledSchema *store.Schema
+	if ct.AsQuery == nil && len(ct.Columns) > 0 && len(ct.PrimaryKey) > 0 {
+		if prepared, prepErr := query.PrepareParsedDML(createTableSQL, stmt); prepErr == nil {
+			if def, lowErr := prepared.LowerTable(); lowErr == nil {
+				compiledSchema = def.Schema
+			}
+			prepared.Release()
+		}
+	}
+	if len(fields) == 0 && len(checks) == 0 && len(fks) == 0 && compiledSchema == nil {
 		return nil, nil
 	}
 	meta := &tableMeta{Checks: checks}
@@ -175,6 +187,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	}
 	return &ClusterTableConstraints{
 		meta:          meta,
+		schema:        compiledSchema,
 		hasDefault:    len(cc.defaults) != 0,
 		hasIdentity:   hasIdentity,
 		hasGenerated:  hasGenerated,
@@ -245,6 +258,22 @@ func (c *ClusterTableConstraints) HasGenerated() bool {
 // HasChecks reports whether the table declares at least one CHECK constraint.
 func (c *ClusterTableConstraints) HasChecks() bool {
 	return c != nil && c.hasCheck
+}
+
+// HasSchema reports whether the table declares a compiled column schema
+// (NOT NULL and column type constraints).
+func (c *ClusterTableConstraints) HasSchema() bool {
+	return c != nil && c.schema != nil
+}
+
+// ValidateSchema validates document against the table's declared column types
+// and NOT NULL constraints, returning *store.SchemaViolationError on failure.
+func (c *ClusterTableConstraints) ValidateSchema(document []byte, maxDocumentBytes int) error {
+	if c == nil || c.schema == nil {
+		return nil
+	}
+	var tape []vibejson.IndexEntry
+	return validateDocument(c.schema, document, maxDocumentBytes, &tape)
 }
 
 // ApplyDefaults injects declared column DEFAULT values and computes GENERATED

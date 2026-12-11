@@ -1149,11 +1149,30 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			}
 			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 		}
+		started := time.Now()
 		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession()}}
 		cursor, runErr := p.compiled.RunInto(exec, query.FromDatabase(virtualDB.Snapshot(), driving), args)
 		if runErr != nil {
 			exec.Release()
 			return runErr
+		}
+		if p.explain && p.analyze {
+			returned := 0
+			for cursor.Next() {
+				returned++
+			}
+			stats := exec.Stats
+			exec.Release()
+			plan, planErr := p.compiled.ExplainAnalyze(query.ExplainOptions{}, query.ExplainAnalysis{
+				ElapsedNanoseconds: time.Since(started).Nanoseconds(),
+				Rows:               returned,
+				ActualAccessPath:   "virtual-catalog",
+				Stats:              stats,
+			})
+			if planErr != nil {
+				return planErr
+			}
+			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 		}
 		if setErr := rows.SetMaterialized(cursor, func() error { exec.Release(); return nil }); setErr != nil {
 			exec.Release()
@@ -1200,14 +1219,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 		return nil
 	}
-	if p.explain && p.analyze && s.distTx != nil {
-		// EXPLAIN ANALYZE executes through the standalone distributed path, not
-		// at the transaction's read cut; inside a block it would measure a read
-		// of a different snapshot than the block's own statements see.
-		return sqlast.NewFeatureNotSupportedError(p.compiled.SQL(), 0,
-			"EXPLAIN ANALYZE is not supported inside a transaction block on the cluster endpoint; run it as a standalone statement")
-	}
-	if !p.explain && (s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil)) {
+	if (!p.explain || p.analyze) && (s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil)) {
 		dtx := s.distTx
 		ephemeral := false
 		if dtx == nil {
@@ -1224,6 +1236,54 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			ResultRows:        s.rows,
 			ResultBytes:       s.bytes,
 			IntermediateBytes: s.intermediate,
+			Sequences:         s.sequenceSession(),
+		}
+		if p.explain && p.analyze {
+			analyzed, execStats, pointLookup, queryErr := dtx.ExplainAnalyzePrepared(ctx, p.compiled, p.tree, args, execOpts)
+			if ephemeral {
+				_ = dtx.Rollback(ctx)
+			}
+			if queryErr != nil {
+				return queryErr
+			}
+			params, paramErr := s.encodeQueryParams(args)
+			if paramErr != nil {
+				return paramErr
+			}
+			defer clear(s.params)
+			var (
+				snap       *Snapshot
+				exp        *Explanation
+				explainErr error
+			)
+			if s.backend != nil && s.backend.Executor != nil {
+				if s.backend.Executor.catalog != nil {
+					snap = s.backend.Executor.catalog.Current()
+				}
+				exp, explainErr = s.backend.Executor.Explain(ctx, Query{
+					SQL:        p.compiled.SQL(),
+					Params:     params,
+					ParamTypes: p.paramTypes,
+					Class:      ClassBatch,
+				})
+			}
+			if explainErr == nil && exp != nil && snap != nil {
+				return s.materializeGatewayResult(formatExplainResult(snap, exp, &analyzed), rows)
+			}
+			accessPath := "distributed-tx-scan"
+			if pointLookup {
+				accessPath = "distributed-tx-point"
+			}
+			plan, planErr := p.compiled.ExplainAnalyze(query.ExplainOptions{}, query.ExplainAnalysis{
+				ElapsedNanoseconds: analyzed.Elapsed.Nanoseconds(),
+				Rows:               analyzed.Rows,
+				ActualAccessPath:   accessPath,
+				Stats:              execStats,
+			})
+			if planErr != nil {
+				return planErr
+			}
+			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 		}
 		cursor, release, queryErr := dtx.QueryPrepared(ctx, p.compiled, p.tree, args, execOpts)
 		if ephemeral {
@@ -1240,73 +1300,11 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 		return nil
 	}
-	params := slices.Grow(s.params[:0], len(args))[:len(args)]
-	clear(params)
-	s.params = params
-	s.paramTextBuf = s.paramTextBuf[:0]
-	defer clear(s.params)
-	for i, value := range args {
-		switch v := value.(type) {
-		case *string:
-			if v == nil {
-				value = nil
-			} else {
-				value = *v
-			}
-		case *[]byte:
-			if v == nil {
-				value = nil
-			} else {
-				value = *v
-			}
-		case *int64:
-			if v == nil {
-				value = nil
-			} else {
-				value = *v
-			}
-		case *float64:
-			if v == nil {
-				value = nil
-			} else {
-				value = *v
-			}
-		case *bool:
-			if v == nil {
-				value = nil
-			} else {
-				value = *v
-			}
-		case *query.Number:
-			if v == nil {
-				value = nil
-			} else {
-				value = *v
-			}
-		}
-		switch v := value.(type) {
-		case nil:
-			params[i] = shardservice.NullParam()
-		case bool:
-			params[i] = shardservice.BoolParam(v)
-		case string:
-			params[i] = shardservice.StringParam(v)
-		case []byte:
-			params[i] = shardservice.StringBytesParam(v)
-		case int64:
-			start := len(s.paramTextBuf)
-			s.paramTextBuf = strconv.AppendInt(s.paramTextBuf, v, 10)
-			params[i] = shardservice.NumberBytesParam(s.paramTextBuf[start:])
-		case float64:
-			start := len(s.paramTextBuf)
-			s.paramTextBuf = strconv.AppendFloat(s.paramTextBuf, v, 'g', -1, 64)
-			params[i] = shardservice.NumberBytesParam(s.paramTextBuf[start:])
-		case query.Number:
-			params[i] = shardservice.NumberParam(string(v))
-		default:
-			return fmt.Errorf("gateway: unsupported PostgreSQL parameter %T", v)
-		}
+	params, paramErr := s.encodeQueryParams(args)
+	if paramErr != nil {
+		return paramErr
 	}
+	defer clear(s.params)
 	profile := s.backend.Executor.profileFor(ClassBatch)
 	if s.readPolicy != shardservice.ReadStrong {
 		// profileFor returned this execution's copy; the shared profile and
@@ -1366,6 +1364,91 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		installed = true
 		return nil
 	}
+	if err := s.materializeGatewayResult(result, rows); err != nil {
+		return err
+	}
+	installed = true
+	return nil
+}
+
+func (s *postgresSession) encodeQueryParams(args []any) ([]shardservice.Param, error) {
+	params := slices.Grow(s.params[:0], len(args))[:len(args)]
+	clear(params)
+	s.params = params
+	s.paramTextBuf = s.paramTextBuf[:0]
+	for i, value := range args {
+		switch v := value.(type) {
+		case *string:
+			if v == nil {
+				value = nil
+			} else {
+				value = *v
+			}
+		case *[]byte:
+			if v == nil {
+				value = nil
+			} else {
+				value = *v
+			}
+		case *int64:
+			if v == nil {
+				value = nil
+			} else {
+				value = *v
+			}
+		case *float64:
+			if v == nil {
+				value = nil
+			} else {
+				value = *v
+			}
+		case *bool:
+			if v == nil {
+				value = nil
+			} else {
+				value = *v
+			}
+		case *query.Number:
+			if v == nil {
+				value = nil
+			} else {
+				value = *v
+			}
+		}
+		switch v := value.(type) {
+		case nil:
+			params[i] = shardservice.NullParam()
+		case bool:
+			params[i] = shardservice.BoolParam(v)
+		case string:
+			params[i] = shardservice.StringParam(v)
+		case []byte:
+			params[i] = shardservice.StringBytesParam(v)
+		case int64:
+			start := len(s.paramTextBuf)
+			s.paramTextBuf = strconv.AppendInt(s.paramTextBuf, v, 10)
+			params[i] = shardservice.NumberBytesParam(s.paramTextBuf[start:])
+		case float64:
+			start := len(s.paramTextBuf)
+			s.paramTextBuf = strconv.AppendFloat(s.paramTextBuf, v, 'g', -1, 64)
+			params[i] = shardservice.NumberBytesParam(s.paramTextBuf[start:])
+		case query.Number:
+			params[i] = shardservice.NumberParam(string(v))
+		default:
+			return nil, fmt.Errorf("gateway: unsupported PostgreSQL parameter %T", v)
+		}
+	}
+	return params, nil
+}
+
+func (s *postgresSession) materializeGatewayResult(result *Result, rows *pgwire.BackendRows) error {
+	materialized := &s.materialized
+	installed := false
+	defer func() {
+		if !installed {
+			_ = s.releaseMaterialized()
+		}
+	}()
 	if s.rows > 0 && len(result.Rows) > s.rows {
 		return ErrResultLimit
 	}

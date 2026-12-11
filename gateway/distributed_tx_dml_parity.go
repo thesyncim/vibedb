@@ -187,6 +187,11 @@ func (s *DistributedTxSession) materializeInteractiveInsertSelectDocs(
 		if len(doc) > maxDocBytes {
 			return nil, durable.ErrDocumentTooLarge
 		}
+		if constraints.HasSchema() {
+			if err := constraints.ValidateSchema(doc, maxDocBytes); err != nil {
+				return nil, err
+			}
+		}
 		if constraints.HasChecks() {
 			if err := constraints.ValidateCheck(doc); err != nil {
 				return nil, err
@@ -300,6 +305,11 @@ func materializeInteractiveConflictUpdate(
 	}
 	if len(doc) > maxDocBytes {
 		return nil, false, durable.ErrDocumentTooLarge
+	}
+	if constraints.HasSchema() {
+		if err := constraints.ValidateSchema(doc, maxDocBytes); err != nil {
+			return nil, false, err
+		}
 	}
 	if constraints.HasChecks() {
 		if err := constraints.ValidateCheck(doc); err != nil {
@@ -539,6 +549,11 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 		}
 		if newPK != pkStr {
 			return nil, driver.ErrUpdatePrimaryKey
+		}
+		if constraints.HasSchema() {
+			if schemaErr := constraints.ValidateSchema(newDoc, maxDocBytes); schemaErr != nil {
+				return nil, schemaErr
+			}
 		}
 		if constraints.HasChecks() {
 			if checkErr := constraints.ValidateCheck(newDoc); checkErr != nil {
