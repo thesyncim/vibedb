@@ -74,6 +74,7 @@ type plan struct {
 	repartition  bool
 	groupLocal   bool
 	fts          *boundFTSPlan
+	avg          *preparedAVGPlan
 	physical     *queryplanner.Plan
 	planning     queryplanner.OptimizerStatistics
 }
@@ -186,6 +187,36 @@ func (e *Executor) routeContextCached(
 		}
 	}()
 	partialAggregate := len(route.Targets) > 1 && len(bound.groupKeys) != 0
+	shardSQL := q.SQL
+	shardParams := q.Params
+	shardParamTypes := q.ParamTypes
+	if len(route.Targets) > 1 {
+		if bound.avg != nil {
+			if bound.avg.shardParamCount > len(q.Params) {
+				return nil, &PlanError{
+					Table: bound.table, Reason: "AVG rewrite parameter count mismatch",
+					cause: ErrDistributedPlanUnsupported,
+				}
+			}
+			shardSQL = bound.avg.shardSQL
+			shardParams = q.Params[:bound.avg.shardParamCount]
+			shardParamTypes = normalizeShardParamTypes(sliceParamTypes(q.ParamTypes, bound.avg.shardParamCount))
+		} else if bound.limitOffset != nil {
+			perShardRows := p.withDefaults().PerShardRows
+			rewrittenSQL, rewrittenParams, rewrittenParamTypes, ok := bound.limitOffset.resolveShardRequest(
+				q, bound.limit, bound.offset, perShardRows,
+			)
+			if !ok {
+				return nil, &PlanError{
+					Table: bound.table, Reason: "LIMIT + OFFSET exceeds per-shard top-k bound",
+					cause: ErrDistributedPlanUnsupported,
+				}
+			}
+			shardSQL = rewrittenSQL
+			shardParams = rewrittenParams
+			shardParamTypes = rewrittenParamTypes
+		}
+	}
 	readCut := q.ReadCut
 	if p.ReadPolicy == shardservice.ReadStale {
 		if q.ReadCutPinned && !q.ReadCut.IsEmpty() {
@@ -218,9 +249,9 @@ func (e *Executor) routeContextCached(
 		// no stale pooled value can survive construction.
 		req := shardRequestPool.Get().(*shardservice.ShardRequest)
 		*req = shardservice.ShardRequest{
-			SQL:                  q.SQL,
-			Params:               q.Params,
-			ParamTypes:           q.ParamTypes,
+			SQL:                  shardSQL,
+			Params:               shardParams,
+			ParamTypes:           shardParamTypes,
 			PartialAggregate:     partialAggregate,
 			Distribution:         route.Distribution,
 			Shard:                t.Shard,
@@ -293,6 +324,7 @@ func (e *Executor) routeContextCached(
 	pl.repartition = physicalPlanContains(physical, queryplanner.OpRepartition)
 	pl.groupLocal = bound.groupLocal
 	pl.fts = bound.fts
+	pl.avg = bound.avg
 	pl.physical = physical
 	pl.planning = planning
 	return pl, nil

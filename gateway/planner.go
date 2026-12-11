@@ -107,6 +107,12 @@ type PreparedPlan struct {
 	// fts holds the compile-once distributed full-text plan when this SELECT
 	// uses ==> with SCORE() and qualifies for two-phase global-BM25 execution.
 	fts *preparedFTSPlan
+	// limitOffset holds the compile-once multi-shard LIMIT+OFFSET rewrite when
+	// a non-aggregate SELECT carries OFFSET and qualifies for top-N pushdown.
+	limitOffset *preparedLimitOffsetPlan
+	// avg holds the compile-once lowering from AVG(x) to shard-local
+	// (SUM(x), COUNT(x)) partial aggregates plus gateway finalization.
+	avg *preparedAVGPlan
 }
 
 type preparedGlobalIndexRead struct {
@@ -143,6 +149,8 @@ type BoundPlan struct {
 	globalIndex     *boundGlobalIndexRead
 	globalEmpty     bool
 	fts             *boundFTSPlan
+	limitOffset     *preparedLimitOffsetPlan
+	avg             *preparedAVGPlan
 
 	spec         distribution.DistributionSpec
 	manifest     *distribution.Manifest
@@ -354,13 +362,19 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 	} else {
 		plan.order, plan.multiReason = planOrder(selectStmt, plan.multiReason)
 	}
-	plan.aggregates, plan.groupKeys, plan.aggHeaders, plan.multiReason =
-		planDistributedAggregates(selectStmt, plan.multiReason)
+	plan.aggregates, plan.groupKeys, plan.aggHeaders, plan.avg, plan.multiReason =
+		planDistributedAggregates(selectStmt, sqlText, plan.multiReason)
 	plan.limit = selectStmt.Limit
 	plan.offset = selectStmt.Offset
+	if selectStmt.Offset != nil && len(plan.aggregates) == 0 && len(plan.groupKeys) == 0 && plan.fts == nil {
+		if loPlan, ok := planDistributedLimitOffset(selectStmt, sqlText); ok {
+			plan.limitOffset = loPlan
+		}
+	}
 	plan.alwaysReason = allRouteSemanticBoundary(selectStmt, plan.alwaysReason)
 	plan.multiReason = multiShardSemanticBoundary(
-		selectStmt, plan.multiReason, len(plan.aggregates) != 0, len(plan.groupKeys) != 0, plan.fts != nil,
+		selectStmt, plan.multiReason, len(plan.aggregates) != 0, len(plan.groupKeys) != 0,
+		plan.fts != nil, plan.limitOffset != nil,
 	)
 	plan.emptyReason = emptyRouteSemanticBoundary(selectStmt, len(plan.aggregates) != 0,
 		len(plan.groupKeys) != 0, plan.multiReason)
@@ -470,8 +484,10 @@ func (p *PreparedPlan) bindIntoWithScratch(args []any, dst *BoundPlan, scratch *
 		aggregates: p.aggregates, groupKeys: p.groupKeys,
 		aggHeaders:  p.aggHeaders,
 		globalIndex: globalIndex, globalEmpty: globalEmpty,
-		fts:  boundFTS,
-		spec: p.spec, manifest: p.manifest,
+		fts:         boundFTS,
+		limitOffset: p.limitOffset,
+		avg:         p.avg,
+		spec:        p.spec, manifest: p.manifest,
 		alwaysReason: p.alwaysReason, emptyReason: p.emptyReason, multiReason: p.multiReason,
 	}
 	return nil
@@ -718,26 +734,35 @@ func samePlanPath(a, b *sqlast.PathExpr) bool {
 	return true
 }
 
+func (p *BoundPlan) requiresShardSQLRewrite() bool {
+	return p != nil && (p.avg != nil || p.limitOffset != nil)
+}
+
 func multiShardSemanticBoundary(
 	stmt *sqlast.SelectStmt,
 	reason string,
 	aggregateSupported bool,
 	groupedAggregateSupported bool,
 	ftsSupported bool,
+	limitOffsetSupported bool,
 ) string {
 	switch {
 	case stmt.Distinct && !groupedAggregateSupported:
 		return firstPlanReason(reason, "DISTINCT requires a bounded global deduplicator")
+	case len(stmt.DistinctOnPaths()) != 0:
+		return firstPlanReason(reason, "DISTINCT ON requires a bounded global deduplicator")
+	case len(stmt.GroupByScalarExprs()) != 0:
+		return firstPlanReason(reason, "computed GROUP BY expressions require coordinator evaluation")
 	case len(stmt.GroupBy) != 0 && !groupedAggregateSupported:
 		return firstPlanReason(reason, "GROUP BY requires a partial-aggregate combiner")
 	case stmt.Having != nil:
 		return firstPlanReason(reason, "HAVING requires global aggregate evaluation")
 	case len(stmt.Windows) != 0:
 		return firstPlanReason(reason, "window functions require global partition planning")
-	case stmt.Offset != nil && !groupedAggregateSupported && !ftsSupported:
+	case stmt.Offset != nil && !groupedAggregateSupported && !ftsSupported && !limitOffsetSupported:
 		return firstPlanReason(reason, "OFFSET requires distributed top-k rewriting")
-	case aggregateSupported && !groupedAggregateSupported && stmt.Limit != nil:
-		return firstPlanReason(reason, "aggregate LIMIT requires coordinator-side rewriting")
+	case aggregateSupported && !groupedAggregateSupported && (stmt.Limit != nil || stmt.Offset != nil):
+		return firstPlanReason(reason, "aggregate LIMIT/OFFSET requires coordinator-side rewriting")
 	case selectHasScore(stmt) && !ftsSupported:
 		return firstPlanReason(reason, "SCORE() requires global corpus BM25 statistics")
 	}
@@ -759,16 +784,21 @@ func multiShardSemanticBoundary(
 }
 
 // planDistributedAggregates recognizes the algebraic aggregate subset whose
-// shard-local states can be merged exactly without rewriting the SQL fragment:
-// COUNT by addition, SUM by exact-decimal addition, and MIN/MAX by exact value
-// comparison. AVG needs SUM+COUNT state and remains refused until fragment SQL
-// projection is available.
+// shard-local states can be merged exactly across shards: COUNT by addition,
+// SUM by exact-decimal addition, MIN/MAX by exact value comparison, and AVG by
+// lowering each AVG(x) into shard-local (SUM(x), COUNT(x)) partial aggregates
+// finalized as exact SUM/COUNT on the gateway.
 func planDistributedAggregates(
 	stmt *sqlast.SelectStmt,
+	sqlText string,
 	reason string,
-) ([]sqlast.AggKind, []int, []string, string) {
+) ([]sqlast.AggKind, []int, []string, *preparedAVGPlan, string) {
 	if stmt == nil || len(stmt.Columns) == 0 {
-		return nil, nil, nil, reason
+		return nil, nil, nil, nil, reason
+	}
+	if len(stmt.GroupByScalarExprs()) != 0 {
+		return nil, nil, nil, nil, firstPlanReason(reason,
+			"computed GROUP BY expressions require coordinator evaluation")
 	}
 	grouped := len(stmt.GroupBy) != 0
 	groupKeys := make([]int, 0, len(stmt.GroupBy))
@@ -783,32 +813,48 @@ func planDistributedAggregates(
 			}
 		}
 		if !projectedKey {
-			return nil, nil, nil, firstPlanReason(reason,
+			return nil, nil, nil, nil, firstPlanReason(reason,
 				"every GROUP BY key must be projected for distributed finalization")
 		}
 	}
 	kinds := make([]sqlast.AggKind, len(stmt.Columns))
 	headers := make([]string, len(stmt.Columns))
 	hasAggregate := false
+	hasAvg := false
 	for i := range stmt.Columns {
 		column := &stmt.Columns[i]
 		if column.Scalar != nil || column.Window != nil {
 			if scalarHasAggregate(column.Scalar) {
-				return nil, nil, nil, firstPlanReason(reason,
+				return nil, nil, nil, nil, firstPlanReason(reason,
 					"scalar aggregates require an algebraic expression combiner")
 			}
-			return nil, nil, nil, reason
+			return nil, nil, nil, nil, reason
+		}
+		if column.Agg != sqlast.AggNone {
+			if column.AggDistinct {
+				return nil, nil, nil, nil, firstPlanReason(reason,
+					"DISTINCT aggregates require global deduplication")
+			}
+			if column.AggFilter != nil {
+				return nil, nil, nil, nil, firstPlanReason(reason,
+					"filtered aggregates require coordinator evaluation")
+			}
 		}
 		switch column.Agg {
 		case sqlast.AggCount, sqlast.AggSum, sqlast.AggMin, sqlast.AggMax:
 			kinds[i] = column.Agg
 			hasAggregate = true
 		case sqlast.AggAvg:
-			return nil, nil, nil, firstPlanReason(reason,
-				"AVG requires shard-local SUM and COUNT state")
+			if column.Path == nil {
+				return nil, nil, nil, nil, firstPlanReason(reason,
+					"AVG requires shard-local SUM and COUNT state")
+			}
+			kinds[i] = sqlast.AggAvg
+			hasAggregate = true
+			hasAvg = true
 		case sqlast.AggNone:
 			if !grouped || column.Path == nil {
-				return nil, nil, nil, reason
+				return nil, nil, nil, nil, reason
 			}
 			isKey := false
 			for _, key := range stmt.GroupBy {
@@ -818,18 +864,26 @@ func planDistributedAggregates(
 				}
 			}
 			if !isKey {
-				return nil, nil, nil, reason
+				return nil, nil, nil, nil, reason
 			}
 			groupKeys = append(groupKeys, i)
 		default:
-			return nil, nil, nil, firstPlanReason(reason, "aggregate has no distributed combiner")
+			return nil, nil, nil, nil, firstPlanReason(reason, "aggregate has no distributed combiner")
 		}
 		headers[i] = distributedResultHeader(column)
 	}
 	if !grouped && !hasAggregate {
-		return nil, nil, nil, reason
+		return nil, nil, nil, nil, reason
 	}
-	return kinds, groupKeys, headers, reason
+	if hasAvg {
+		avgPlan, shardKinds, shardHeaders, ok := planDistributedAVG(stmt, sqlText, kinds, headers)
+		if !ok {
+			return nil, nil, nil, nil, firstPlanReason(reason,
+				"AVG requires shard-local SUM and COUNT state")
+		}
+		return shardKinds, groupKeys, shardHeaders, avgPlan, reason
+	}
+	return kinds, groupKeys, headers, nil, reason
 }
 
 func distributedResultHeader(column *sqlast.ResultColumn) string {
