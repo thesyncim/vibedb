@@ -82,6 +82,16 @@ func DecorrelateSubqueries(n *RelNode) *RelNode {
 					continue
 				}
 				sub, corrPreds := extractCorrelatedFilter(DecorrelateSubqueries(c.Subquery), cur.Props.EffectiveOutputCols())
+				if sub == nil {
+					remaining = append(remaining, c)
+					continue
+				}
+				sub.DeriveProperties()
+				if !sub.Props.OuterRefs.Empty() {
+					// Residual outer correlations remain inside sub; cannot lower to uncorrelated SemiJoin.
+					remaining = append(remaining, c)
+					continue
+				}
 				cur = &RelNode{
 					Op:        OpLogicalSemiJoin,
 					JoinType:  JoinSemi,
@@ -96,6 +106,15 @@ func DecorrelateSubqueries(n *RelNode) *RelNode {
 					continue
 				}
 				sub, corrPreds := extractCorrelatedFilter(DecorrelateSubqueries(c.Subquery), cur.Props.EffectiveOutputCols())
+				if sub == nil {
+					remaining = append(remaining, c)
+					continue
+				}
+				sub.DeriveProperties()
+				if !sub.Props.OuterRefs.Empty() {
+					remaining = append(remaining, c)
+					continue
+				}
 				cur = &RelNode{
 					Op:        OpLogicalAntiJoin,
 					JoinType:  JoinAnti,
@@ -110,6 +129,15 @@ func DecorrelateSubqueries(n *RelNode) *RelNode {
 					continue
 				}
 				sub, corrPreds := extractCorrelatedFilter(DecorrelateSubqueries(c.Subquery), cur.Props.EffectiveOutputCols())
+				if sub == nil {
+					remaining = append(remaining, c)
+					continue
+				}
+				sub.DeriveProperties()
+				if !sub.Props.OuterRefs.Empty() {
+					remaining = append(remaining, c)
+					continue
+				}
 				corrPreds = append(corrPreds, ColEqCol(c.Col, c.InnerCol))
 				cur = &RelNode{
 					Op:        OpLogicalSemiJoin,
@@ -125,31 +153,45 @@ func DecorrelateSubqueries(n *RelNode) *RelNode {
 					continue
 				}
 				sub, corrPreds := extractCorrelatedFilter(DecorrelateSubqueries(c.Subquery), cur.Props.EffectiveOutputCols())
+				if sub == nil {
+					remaining = append(remaining, c)
+					continue
+				}
 				sub.DeriveProperties()
-				corrPreds = append(corrPreds, ColEqCol(c.Col, c.InnerCol))
+				if !sub.Props.OuterRefs.Empty() {
+					remaining = append(remaining, c)
+					continue
+				}
 				// NOT IN is equivalent to AntiJoin only when both sides are NOT NULL;
-				// otherwise preserve exact 3-valued SQL NULL semantics via MarkJoin!
+				// otherwise preserve exact 3-valued SQL NULL semantics via MarkJoin
+				// (only for uncorrelated NOT IN, because outer correlation filters use
+				// 2-valued exclusion semantics and cannot be conflated into a single
+				// 3-valued MarkJoin predicate when either IN operand is nullable).
 				if cur.Props.NotNullCols.Contains(c.Col) && sub.Props.NotNullCols.Contains(c.InnerCol) {
+					joinPreds := append(slices.Clone(corrPreds), ColEqCol(c.Col, c.InnerCol))
 					cur = &RelNode{
 						Op:        OpLogicalAntiJoin,
 						JoinType:  JoinAnti,
 						Children:  []*RelNode{cur, sub},
-						Predicate: CombineConjuncts(corrPreds),
+						Predicate: CombineConjuncts(joinPreds),
 					}
-				} else {
+				} else if len(corrPreds) == 0 {
 					markCol := nextSyntheticCol(cur.Props.EffectiveOutputCols().Union(sub.Props.EffectiveOutputCols()))
 					markJoin := &RelNode{
 						Op:        OpLogicalMarkJoin,
 						JoinType:  JoinMark,
 						MarkCol:   markCol,
 						Children:  []*RelNode{cur, sub},
-						Predicate: CombineConjuncts(corrPreds),
+						Predicate: ColEqCol(c.Col, c.InnerCol),
 					}
 					cur = &RelNode{
 						Op:        OpLogicalFilter,
 						Children:  []*RelNode{markJoin},
 						Predicate: ColEqConst(markCol, "false"),
 					}
+				} else {
+					remaining = append(remaining, c)
+					continue
 				}
 				cur.DeriveProperties()
 
@@ -177,44 +219,67 @@ func DecorrelateSubqueries(n *RelNode) *RelNode {
 		outer.DeriveProperties()
 		outerCols := outer.Props.EffectiveOutputCols()
 
-		if inner.Op == OpLogicalAggregate && len(inner.Children) == 1 {
+		if inner.Op == OpLogicalAggregate && len(inner.Children) == 1 &&
+			(n.Predicate == nil || n.Predicate.Kind == PredTrue) &&
+			(n.JoinType == JoinInner || n.JoinType == JoinCross || n.JoinType == JoinLeft) {
 			strippedInner, corrPreds := extractCorrelatedFilter(inner.Children[0], outerCols)
 			corrPreds = append(corrPreds, n.CorrelatedPreds...)
-			if len(corrPreds) > 0 {
-				var innerGroupKeys []ColumnID
-				var joinPreds []*Pred
-				allEqui := true
-				for _, cp := range corrPreds {
-					if cp.Kind == PredColEq {
-						if outerCols.Contains(cp.Col) && !outerCols.Contains(cp.RightCol) {
-							innerGroupKeys = appendUniqueCol(innerGroupKeys, cp.RightCol)
-							joinPreds = append(joinPreds, cp)
-							continue
-						}
-						if outerCols.Contains(cp.RightCol) && !outerCols.Contains(cp.Col) {
-							innerGroupKeys = appendUniqueCol(innerGroupKeys, cp.Col)
-							joinPreds = append(joinPreds, cp)
-							continue
+			if strippedInner != nil && len(corrPreds) > 0 {
+				strippedInner.DeriveProperties()
+				strippedCols := strippedInner.Props.EffectiveOutputCols()
+				isScalarAgg := len(inner.GroupKeys) == 0
+				// Guard against the classic SQL COUNT bug (Kim 1982 / Ganski & Wong 1987):
+				// A scalar aggregate (no GROUP BY) with COUNT/COUNT(DISTINCT)/CUSTOM returns
+				// 0 (or non-NULL) on an empty input group, whereas a plain LeftJoin produces
+				// NULL for unmatched outer rows. Without a COALESCE(agg, 0) wrapper in the
+				// IR, skip decorrelating scalar aggregates containing non-NULL-on-empty aggs.
+				safeForLeftJoin := true
+				if isScalarAgg {
+					for _, agg := range inner.Aggs {
+						if agg.Func == AggCount || agg.Func == AggCountDistinct || agg.Func == AggCustom {
+							safeForLeftJoin = false
+							break
 						}
 					}
-					allEqui = false
 				}
-				if allEqui && len(innerGroupKeys) > 0 {
-					grouped := inner.Clone()
-					grouped.Children = []*RelNode{strippedInner}
-					for _, k := range innerGroupKeys {
-						grouped.GroupKeys = appendUniqueCol(grouped.GroupKeys, k)
+				if safeForLeftJoin && strippedInner.Props.OuterRefs.Empty() {
+					var innerGroupKeys []ColumnID
+					var joinPreds []*Pred
+					allEqui := true
+					for _, cp := range corrPreds {
+						if cp.Kind == PredColEq {
+							if outerCols.Contains(cp.Col) && !outerCols.Contains(cp.RightCol) && strippedCols.Contains(cp.RightCol) {
+								innerGroupKeys = appendUniqueCol(innerGroupKeys, cp.RightCol)
+								joinPreds = append(joinPreds, cp)
+								continue
+							}
+							if outerCols.Contains(cp.RightCol) && !outerCols.Contains(cp.Col) && strippedCols.Contains(cp.Col) {
+								innerGroupKeys = appendUniqueCol(innerGroupKeys, cp.Col)
+								joinPreds = append(joinPreds, cp)
+								continue
+							}
+						}
+						allEqui = false
 					}
-					joinType := n.JoinType
-					if joinType == JoinInner || joinType == JoinCross {
-						// Scalar aggregate produces a row even on empty group if LEFT; preserve outer when JoinLeft.
-						joinType = n.JoinType
-					}
-					return &RelNode{
-						Op:        OpLogicalJoin,
-						JoinType:  joinType,
-						Children:  []*RelNode{outer, grouped},
-						Predicate: CombineConjuncts(joinPreds),
+					if allEqui && len(innerGroupKeys) > 0 {
+						grouped := inner.Clone()
+						grouped.Children = []*RelNode{strippedInner}
+						for _, k := range innerGroupKeys {
+							grouped.GroupKeys = appendUniqueCol(grouped.GroupKeys, k)
+						}
+						joinType := n.JoinType
+						if isScalarAgg && (joinType == JoinInner || joinType == JoinCross) {
+							// A scalar aggregate always emits one row even when the inner
+							// group is empty; convert Inner/Cross Apply to LeftJoin so
+							// unmatched outer rows are preserved with NULL aggregate values.
+							joinType = JoinLeft
+						}
+						return &RelNode{
+							Op:        OpLogicalJoin,
+							JoinType:  joinType,
+							Children:  []*RelNode{outer, grouped},
+							Predicate: CombineConjuncts(joinPreds),
+						}
 					}
 				}
 			}
@@ -223,8 +288,13 @@ func DecorrelateSubqueries(n *RelNode) *RelNode {
 		// Non-aggregate correlated Apply -> standard Join when correlations are pure predicates.
 		strippedInner, corrPreds := extractCorrelatedFilter(inner, outerCols)
 		corrPreds = append(corrPreds, n.CorrelatedPreds...)
-		strippedInner.DeriveProperties()
-		if !strippedInner.Props.OuterRefs.Overlaps(outerCols) && len(corrPreds) > 0 {
+		if n.Predicate != nil && n.Predicate.Kind != PredTrue {
+			corrPreds = append(corrPreds, SplitConjuncts(n.Predicate)...)
+		}
+		if strippedInner != nil {
+			strippedInner.DeriveProperties()
+		}
+		if strippedInner != nil && strippedInner.Props.OuterRefs.Empty() && len(corrPreds) > 0 {
 			op := OpLogicalJoin
 			switch n.JoinType {
 			case JoinSemi:
@@ -424,6 +494,11 @@ func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
 	case OpLogicalScan:
 		if len(incoming) == 0 {
 			return n
+		}
+		// Never push predicates below a scan that already has a pushed LIMIT:
+		// filtering before LIMIT changes which rows are selected!
+		if n.HasPushedLim {
+			return wrapFilter(n, incoming)
 		}
 		scanCols := n.Props.EffectiveOutputCols()
 		var pushed, residual []*Pred
@@ -963,7 +1038,9 @@ func PushDownLimitsAndTopN(n *RelNode) *RelNode {
 
 		case OpBroadcast:
 			if len(child.Children) == 1 {
-				// Broadcast replicates all rows; push limit before broadcasting!
+				// Push a per-shard bound below Broadcast to reduce network volume,
+				// but ALWAYS keep the top Limit above Broadcast because each shard
+				// emits up to pushLim rows (P * pushLim total).
 				pushed := PushDownLimitsAndTopN(&RelNode{
 					Op:       OpLogicalLimit,
 					Children: child.Children,
@@ -972,9 +1049,6 @@ func PushDownLimitsAndTopN(n *RelNode) *RelNode {
 					HasLimit: true,
 				})
 				child.Children = []*RelNode{pushed}
-				if n.Offset == 0 {
-					return child
-				}
 				return n
 			}
 
@@ -1044,8 +1118,8 @@ func OptimizeAggregates(n *RelNode) *RelNode {
 		fds := child.Props.EffectiveFDs()
 		groupSet := NewColSet(n.GroupKeys...)
 
-		// Rule A: Duplicate-only GROUP BY (no aggregate functions) over a unique key -> Project!
-		if len(n.Aggs) == 0 && !groupSet.Empty() && fds.ImpliesKey(groupSet, allChildCols, child.Props.NotNullCols) {
+		// Rule A: Duplicate-only GROUP BY (no aggregate functions) over a strict unique key -> Project!
+		if len(n.Aggs) == 0 && !groupSet.Empty() && child.Props.HasUniqueKey(groupSet) {
 			projItems := make([]ProjectItem, len(n.GroupKeys))
 			for i, gk := range n.GroupKeys {
 				projItems[i] = ProjectItem{OutputCol: gk, InputCol: gk, IsPassThrough: true}
@@ -1123,7 +1197,7 @@ func effectiveDistribution(n *RelNode) Distribution {
 	if n == nil {
 		return Distribution{Kind: DistributionAny}
 	}
-	if n.Distribution.Kind != DistributionAny {
+	if n.Distribution.Kind != DistributionAny || n.Distribution.Partitions > 1 {
 		return n.Distribution
 	}
 	switch n.Op {
@@ -1247,16 +1321,20 @@ func FoldAndSimplify(n *RelNode) *RelNode {
 		if len(simplified) == 0 {
 			return child
 		}
-		delivered := PhysicalProperties{
-			Distribution: Distribution{Kind: DistributionSingleton},
-			Ordering:     effectiveOrdering(child),
-		}
-		required := PhysicalProperties{
-			Distribution: Distribution{Kind: DistributionSingleton},
-			Ordering:     simplified,
-		}
-		if delivered.SatisfiesWithLogical(required, child.Props) {
-			return child
+		childDist := effectiveDistribution(child)
+		isSinglePartition := (childDist.Kind == DistributionSingleton || childDist.Kind == DistributionAny) && childDist.Partitions <= 1
+		if isSinglePartition {
+			delivered := PhysicalProperties{
+				Distribution: Distribution{Kind: DistributionSingleton},
+				Ordering:     effectiveOrdering(child),
+			}
+			required := PhysicalProperties{
+				Distribution: Distribution{Kind: DistributionSingleton},
+				Ordering:     simplified,
+			}
+			if delivered.SatisfiesWithLogical(required, child.Props) {
+				return child
+			}
 		}
 		n.OrderBy = simplified
 		return n
@@ -1340,13 +1418,20 @@ func tryEliminatePKSelfJoin(l, r *RelNode, cond *Pred) *RelNode {
 	if cond == nil || len(l.UniqueKeys) == 0 || len(l.ColNames) == 0 || len(r.ColNames) == 0 {
 		return nil
 	}
+	// Scans with different pushed limits do not represent identical relations.
+	if l.HasPushedLim != r.HasPushedLim || (l.HasPushedLim && l.PushedLimit != r.PushedLimit) {
+		return nil
+	}
 	conjuncts := SplitConjuncts(cond)
 	if len(conjuncts) == 0 {
 		return nil
 	}
-	lNameToCol := make(map[string]ColumnID, len(l.ColNames))
-	for c, name := range l.ColNames {
-		lNameToCol[name] = c
+	lColSet := NewColSet(l.Columns...)
+	lNameToCol := make(map[string]ColumnID, len(l.Columns))
+	for _, c := range l.Columns {
+		if name, ok := l.ColNames[c]; ok {
+			lNameToCol[name] = c
+		}
 	}
 	// Verify every conjunct is l.<col> = r.<same_col> and covers a NOT NULL unique key.
 	var matchedLeft ColSet
@@ -1355,8 +1440,11 @@ func tryEliminatePKSelfJoin(l, r *RelNode, cond *Pred) *RelNode {
 			return nil
 		}
 		lc, rc := c.Col, c.RightCol
-		if _, ok := l.ColNames[lc]; !ok {
+		if !lColSet.Contains(lc) {
 			lc, rc = rc, lc
+		}
+		if !lColSet.Contains(lc) {
+			return nil
 		}
 		lName, okL := l.ColNames[lc]
 		rName, okR := r.ColNames[rc]
@@ -1379,6 +1467,7 @@ func tryEliminatePKSelfJoin(l, r *RelNode, cond *Pred) *RelNode {
 		return nil
 	}
 	// Build a single Scan(l) + Project mapping right's output columns onto l's columns.
+	// Every referenced right column MUST still be present in l.Columns!
 	items := make([]ProjectItem, 0, len(l.Columns)+len(r.Columns))
 	for _, c := range l.Columns {
 		items = append(items, ProjectItem{OutputCol: c, InputCol: c, IsPassThrough: true})
@@ -1389,7 +1478,7 @@ func tryEliminatePKSelfJoin(l, r *RelNode, cond *Pred) *RelNode {
 			return nil
 		}
 		lc, ok := lNameToCol[name]
-		if !ok {
+		if !ok || !lColSet.Contains(lc) {
 			return nil
 		}
 		items = append(items, ProjectItem{OutputCol: rc, InputCol: lc, IsPassThrough: true})
@@ -1468,9 +1557,20 @@ func (r joinAssociativityRule) Apply(call *RuleCall) error {
 	top := call.Expr()
 	leftGroup := top.Children[0]
 	cGroup := top.Children[1]
-	for _, childID := range memo.Expressions(leftGroup) {
-		_, childExpr, ok := memo.Expression(childID)
-		if !ok || childExpr.Op != OpLogicalJoin || len(childExpr.Children) != 2 {
+	topMeta, hasTopMeta := r.catalog.Get(top.Private)
+	cLog, okC := memo.logicalOK(cGroup)
+	if !okC {
+		return nil
+	}
+	cCols := cLog.EffectiveOutputCols()
+	cRows := cLog.Rows.Normalize(1000).Value
+	cWidth := cLog.RowBytes.Normalize(128).Value
+
+	for childID := memo.groups[leftGroup].firstExpression; childID != NoExpr; {
+		nextChildID := memo.expressions[childID].next
+		childExpr := memo.expressions[childID].expr
+		childID = nextChildID
+		if childExpr.Op != OpLogicalJoin || len(childExpr.Children) != 2 {
 			continue
 		}
 		if meta, ok := r.catalog.Get(childExpr.Private); ok && meta.JoinType != JoinInner {
@@ -1481,17 +1581,75 @@ func (r joinAssociativityRule) Apply(call *RuleCall) error {
 		if aGroup == cGroup || bGroup == cGroup {
 			continue
 		}
-		bLog, okB := memo.Logical(bGroup)
-		cLog, okC := memo.Logical(cGroup)
-		if !okB || !okC {
+		bLog, okB := memo.logicalOK(bGroup)
+		if !okB {
 			continue
 		}
-		bcLogical := LogicalProperties{
-			Rows:       ExactEstimate(max(1, min(bLog.Rows.Value*cLog.Rows.Value, max(bLog.Rows.Value, cLog.Rows.Value)))),
-			RowBytes:   ExactEstimate(bLog.RowBytes.Value + cLog.RowBytes.Value),
-			Columns:    append(slices.Clone(bLog.Columns), cLog.Columns...),
-			OutputCols: bLog.EffectiveOutputCols().Union(cLog.EffectiveOutputCols()),
+		bCols := bLog.EffectiveOutputCols()
+		bcCols := bCols.Union(cCols)
+		// Verify predicate p2 (topMeta.Predicate) references ONLY columns in B ∪ C
+		// before pushing p2 down into B ⋈ C!
+		var p2 *Pred
+		if hasTopMeta && topMeta.Predicate != nil {
+			p2 = topMeta.Predicate
+			if !p2.UsedCols().SubsetOf(bcCols) {
+				continue
+			}
 		}
+
+		// Estimate realistic B ⋈ C cardinality without collapsing disconnected cross products.
+		bRows := bLog.Rows.Normalize(1000).Value
+		var bcRows float64
+		if bRows <= 0 || cRows <= 0 {
+			bcRows = 0
+		} else {
+			bJoinCols, cJoinCols := extractJoinKeyCols(p2, bCols, cCols)
+			switch {
+			case cLog.HasUniqueKey(cJoinCols) && !bJoinCols.Empty():
+				bcRows = bRows
+			case bLog.HasUniqueKey(bJoinCols) && !cJoinCols.Empty():
+				bcRows = cRows
+			case !bJoinCols.Empty() && !cJoinCols.Empty():
+				bcRows = max(1, (bRows*cRows)/max(1, max(bRows, cRows)))
+			default:
+				bcRows = bRows * cRows
+				if p2 != nil && p2.Kind != PredTrue {
+					bcRows = max(1, bcRows*0.33)
+				}
+			}
+		}
+
+		bcNotNull := bLog.NotNullCols.Union(cLog.NotNullCols)
+		bcEquiv := NewEquivClasses()
+		bcEquiv.Merge(bLog.Equiv)
+		bcEquiv.Merge(cLog.Equiv)
+		extractEquivalencesFromPred(p2, bcEquiv, &bcNotNull)
+		if bcEquiv.Contradictory() {
+			bcRows = 0
+		}
+		var bcUnique [][]ColumnID
+		bJoinCols, cJoinCols := extractJoinKeyCols(p2, bCols, cCols)
+		if cLog.HasUniqueKey(cJoinCols) {
+			bcUnique = append(bcUnique, cloneUniqueKeys(bLog.UniqueKeys)...)
+		}
+		if bLog.HasUniqueKey(bJoinCols) {
+			bcUnique = append(bcUnique, cloneUniqueKeys(cLog.UniqueKeys)...)
+		}
+		if len(bcUnique) == 0 && len(bLog.UniqueKeys) > 0 && len(cLog.UniqueKeys) > 0 {
+			combined := append(slices.Clone(bLog.UniqueKeys[0]), cLog.UniqueKeys[0]...)
+			bcUnique = append(bcUnique, combined)
+		}
+
+		bcLogical := LogicalProperties{
+			Rows:        ExactEstimate(bcRows),
+			RowBytes:    ExactEstimate(bLog.RowBytes.Normalize(128).Value + cWidth),
+			Columns:     append(slices.Clone(bLog.Columns), cLog.Columns...),
+			UniqueKeys:  bcUnique,
+			OutputCols:  bcCols,
+			NotNullCols: bcNotNull,
+			Equiv:       bcEquiv,
+		}
+		bcLogical.FDs = bcLogical.EffectiveFDs()
 		bcGroup, _, err := call.Intern(bcLogical, Expression{
 			Op:       OpLogicalJoin,
 			Private:  top.Private,
@@ -1507,6 +1665,8 @@ func (r joinAssociativityRule) Apply(call *RuleCall) error {
 		}); err != nil {
 			return err
 		}
+		// Refresh cLog in case call.Intern grew memo.groups slice.
+		cLog, _ = memo.logicalOK(cGroup)
 	}
 	return nil
 }

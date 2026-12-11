@@ -379,7 +379,7 @@ func (p LogicalProperties) EffectiveFDs() FDSet {
 			continue
 		}
 		ks := NewColSet(key...)
-		if ks.SubsetOf(p.NotNullCols) || p.NotNullCols.Empty() {
+		if ks.SubsetOf(p.NotNullCols) {
 			out.AddStrictKey(ks, allCols)
 		} else {
 			out.AddLaxKey(ks, allCols)
@@ -389,21 +389,41 @@ func (p LogicalProperties) EffectiveFDs() FDSet {
 	return out
 }
 
-// HasUniqueKey reports whether cols is a superkey of the group's output.
+// HasUniqueKey reports whether cols is a strict superkey of the group's output
+// under SQL bag semantics: at least one proven NOT NULL unique key must be
+// contained in cols (directly or via functional-dependency / equivalence closure).
 func (p LogicalProperties) HasUniqueKey(cols ColSet) bool {
-	allCols := p.EffectiveOutputCols()
-	if allCols.Empty() {
+	if len(p.UniqueKeys) == 0 || cols.Empty() || p.NotNullCols.Empty() {
 		return false
 	}
+	hasStrictKey := false
 	for _, key := range p.UniqueKeys {
-		if len(key) > 0 && NewColSet(key...).SubsetOf(cols) {
+		if len(key) == 0 {
+			continue
+		}
+		ks := NewColSet(key...)
+		if !ks.SubsetOf(p.NotNullCols) {
+			continue
+		}
+		hasStrictKey = true
+		if ks.SubsetOf(cols) {
 			return true
 		}
 	}
-	if p.FDs.Empty() && p.Equiv.Empty() {
+	if !hasStrictKey || (p.FDs.Empty() && p.Equiv.Empty()) {
 		return false
 	}
-	return p.EffectiveFDs().ImpliesKey(cols, allCols, p.NotNullCols)
+	closure := p.EffectiveFDs().Closure(cols, p.NotNullCols)
+	for _, key := range p.UniqueKeys {
+		if len(key) == 0 {
+			continue
+		}
+		ks := NewColSet(key...)
+		if ks.SubsetOf(p.NotNullCols) && ks.SubsetOf(closure) {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneLogicalProperties(p LogicalProperties) LogicalProperties {
@@ -565,6 +585,13 @@ func (provided PhysicalProperties) SatisfiesWithLogical(required PhysicalPropert
 	}
 	if len(required.Ordering) == 0 {
 		return true
+	}
+	if len(required.Ordering) <= len(provided.Ordering) &&
+		slices.Equal(provided.Ordering[:len(required.Ordering)], required.Ordering) {
+		return true
+	}
+	if logical.FDs.Empty() && len(logical.UniqueKeys) == 0 && logical.Equiv.Empty() {
+		return false
 	}
 	fds := logical.EffectiveFDs()
 	simplifiedReq := fds.SimplifyOrdering(required.Ordering, logical.NotNullCols)

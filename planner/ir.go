@@ -2,6 +2,7 @@ package planner
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 )
@@ -683,7 +684,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 		sel := 1.0
 		if len(n.PushedFilters) > 0 {
 			sel = estimatePredListSelectivity(n, n.PushedFilters, p.Equiv, &p.NotNullCols)
-			if p.Equiv.Contradictory() {
+			if p.Equiv.Contradictory() || sel == 0 {
 				rows = 0
 			} else {
 				rows = max(1, rows*sel)
@@ -707,7 +708,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 		}
 		conjuncts := SplitConjuncts(n.Predicate)
 		sel := estimatePredListSelectivity(n.Children[0], conjuncts, p.Equiv, &p.NotNullCols)
-		if p.Equiv.Contradictory() || (n.Predicate != nil && n.Predicate.Kind == PredFalse) {
+		if p.Equiv.Contradictory() || sel == 0 || (n.Predicate != nil && n.Predicate.Kind == PredFalse) {
 			p.Rows = ExactEstimate(0)
 		} else {
 			p.Rows = ExactEstimate(max(1, cp.Rows.Value*sel))
@@ -1023,6 +1024,17 @@ func cloneUniqueKeys(keys [][]ColumnID) [][]ColumnID {
 	return out
 }
 
+func isNullScalarJSON(val string) bool {
+	if val == "null" {
+		return true
+	}
+	if val == "" {
+		return false
+	}
+	c, err := CanonicalScalarJSON(val)
+	return err == nil && c == "null"
+}
+
 func extractEquivalencesFromPred(p *Pred, eq *EquivClasses, notNull *ColSet) {
 	if p == nil {
 		return
@@ -1030,8 +1042,10 @@ func extractEquivalencesFromPred(p *Pred, eq *EquivClasses, notNull *ColSet) {
 	for _, c := range SplitConjuncts(p) {
 		switch c.Kind {
 		case PredEq:
-			if c.ValueJSON != "null" {
-				eq.AddConstant(c.Col, c.ValueJSON)
+			if !isNullScalarJSON(c.ValueJSON) {
+				if c.ValueJSON != "" {
+					eq.AddConstant(c.Col, c.ValueJSON)
+				}
 				notNull.Add(c.Col)
 			}
 		case PredColEq:
@@ -1040,7 +1054,11 @@ func extractEquivalencesFromPred(p *Pred, eq *EquivClasses, notNull *ColSet) {
 			notNull.Add(c.RightCol)
 		case PredIsNotNull:
 			notNull.Add(c.Col)
-		case PredNeq, PredLt, PredLte, PredGt, PredGte, PredIn:
+		case PredNeq, PredLt, PredLte, PredGt, PredGte:
+			if !isNullScalarJSON(c.ValueJSON) {
+				notNull.Add(c.Col)
+			}
+		case PredIn:
 			notNull.Add(c.Col)
 		case PredColCmp:
 			notNull.Add(c.Col)
@@ -1079,22 +1097,43 @@ func estimatePredListSelectivity(child *RelNode, conjuncts []*Pred, eq *EquivCla
 		case PredFalse:
 			return 0
 		case PredEq:
+			// SQL `x = NULL` evaluates to UNKNOWN (never true).
+			if isNullScalarJSON(c.ValueJSON) {
+				return 0
+			}
 			s := 0.1
 			if child != nil && child.HasTableStats {
 				if name, ok := child.ColNames[c.Col]; ok {
 					if cs, exists := child.TableStats.Column(name); exists {
-						s = cs.EqualitySelectivity(c.ValueJSON)
+						if c.ValueJSON == "" {
+							// Unbound parameterized equality: 1 / max(1, distinct) scaled by non-null fraction.
+							s = max(0, 1-cs.NullFraction()) / max(1, cs.Distinct().Value)
+						} else {
+							s = cs.EqualitySelectivity(c.ValueJSON)
+						}
 					}
 				}
 			}
 			sels = append(sels, clampSelectivity(s, 1e-6, 1.0))
 		case PredIn:
-			s := min(0.9, 0.1*float64(len(c.ValuesJSON)))
+			nonNullCount := 0
+			for _, v := range c.ValuesJSON {
+				if !isNullScalarJSON(v) {
+					nonNullCount++
+				}
+			}
+			if nonNullCount == 0 {
+				return 0
+			}
+			s := min(0.9, 0.1*float64(nonNullCount))
 			if child != nil && child.HasTableStats {
 				if name, ok := child.ColNames[c.Col]; ok {
 					if cs, exists := child.TableStats.Column(name); exists {
 						sum := 0.0
 						for _, v := range c.ValuesJSON {
+							if isNullScalarJSON(v) {
+								continue
+							}
 							sum += cs.EqualitySelectivity(v)
 						}
 						s = min(1.0, sum)
@@ -1103,6 +1142,9 @@ func estimatePredListSelectivity(child *RelNode, conjuncts []*Pred, eq *EquivCla
 			}
 			sels = append(sels, clampSelectivity(s, 1e-6, 1.0))
 		case PredLt, PredLte:
+			if isNullScalarJSON(c.ValueJSON) {
+				return 0
+			}
 			s := 0.33
 			if child != nil && child.HasTableStats {
 				if name, ok := child.ColNames[c.Col]; ok {
@@ -1113,6 +1155,9 @@ func estimatePredListSelectivity(child *RelNode, conjuncts []*Pred, eq *EquivCla
 			}
 			sels = append(sels, clampSelectivity(s, 1e-4, 1.0))
 		case PredGt, PredGte:
+			if isNullScalarJSON(c.ValueJSON) {
+				return 0
+			}
 			s := 0.33
 			if child != nil && child.HasTableStats {
 				if name, ok := child.ColNames[c.Col]; ok {
@@ -1124,6 +1169,9 @@ func estimatePredListSelectivity(child *RelNode, conjuncts []*Pred, eq *EquivCla
 			}
 			sels = append(sels, clampSelectivity(s, 1e-4, 1.0))
 		case PredNeq:
+			if isNullScalarJSON(c.ValueJSON) {
+				return 0
+			}
 			sels = append(sels, 0.9)
 		case PredIsNull:
 			s := 0.05
@@ -1159,7 +1207,24 @@ func CombineSelectivitiesBackoff(selectivities []float64) float64 {
 	if len(selectivities) == 0 {
 		return 1.0
 	}
-	sorted := slices.Clone(selectivities)
+	if len(selectivities) == 1 {
+		s := selectivities[0]
+		if s <= 0 {
+			return 0
+		}
+		if s >= 1 {
+			return 1.0
+		}
+		return s
+	}
+	var stackBuf [8]float64
+	var sorted []float64
+	if len(selectivities) <= len(stackBuf) {
+		sorted = stackBuf[:len(selectivities)]
+		copy(sorted, selectivities)
+	} else {
+		sorted = slices.Clone(selectivities)
+	}
 	slices.Sort(sorted)
 	combined := 1.0
 	exp := 1.0
@@ -1180,27 +1245,18 @@ func powApprox(base, exp float64) float64 {
 	if exp == 1.0 {
 		return base
 	}
-	// Fast exact powers for 0.5, 0.25, 0.125 using sqrt.
-	res := base
-	for e := exp; e < 1.0; e *= 2.0 {
-		res = sqrt64(res)
+	if exp <= 0 {
+		return 1.0
 	}
-	return res
-}
-
-func sqrt64(x float64) float64 {
-	if x <= 0 {
+	if base <= 0 {
 		return 0
 	}
-	// Newton's method (avoids math import churn and stays fast/exact).
-	z := x
-	if z < 1 {
-		z = 1
+	// Fast exact powers for 0.5, 0.25, 0.125 using hardware math.Sqrt.
+	res := base
+	for e := exp; e < 1.0; e *= 2.0 {
+		res = math.Sqrt(res)
 	}
-	for range 12 {
-		z = 0.5 * (z + x/z)
-	}
-	return z
+	return res
 }
 
 // FormatTree renders a concise multi-line representation of n for EXPLAIN and tests.

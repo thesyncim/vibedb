@@ -184,21 +184,33 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 	for _, f := range filters {
 		switch f.Op {
 		case JoinFilterEq:
+			// Unbound parameterized equality (e.g. col = $1): no literal bound at plan time.
+			if len(f.Values) == 0 && f.LowerJSON == "" && f.UpperJSON == "" {
+				misc = append(misc, f)
+				continue
+			}
 			vals := f.Values
 			if len(vals) == 0 && f.LowerJSON != "" {
 				vals = []string{f.LowerJSON}
+			} else if len(vals) == 0 && f.UpperJSON != "" {
+				vals = []string{f.UpperJSON}
+			}
+			canon := canonicalizeNonNullScalars(vals)
+			if len(canon) == 0 {
+				// SQL `x = NULL` evaluates to UNKNOWN (never true).
+				return ExactEstimate(0)
 			}
 			if _, seen := eqByPath[f.Path]; !seen {
 				eqOrder = append(eqOrder, f.Path)
-				eqByPath[f.Path] = canonicalizeScalarList(vals)
+				eqByPath[f.Path] = canon
 			} else {
-				eqByPath[f.Path] = intersectCanonicalScalars(eqByPath[f.Path], canonicalizeScalarList(vals))
+				eqByPath[f.Path] = intersectCanonicalScalars(eqByPath[f.Path], canon)
 				if len(eqByPath[f.Path]) == 0 {
 					return ExactEstimate(0)
 				}
 			}
 		case JoinFilterIn:
-			vals := canonicalizeScalarList(f.Values)
+			vals := canonicalizeNonNullScalars(f.Values)
 			if len(vals) == 0 {
 				return ExactEstimate(0)
 			}
@@ -221,12 +233,18 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 			switch f.Op {
 			case JoinFilterLt, JoinFilterLte:
 				if c, err := CanonicalScalarJSON(f.UpperJSON); err == nil {
+					if c == "null" {
+						return ExactEstimate(0)
+					}
 					tightenUpper(rb, c, f.Op == JoinFilterLte)
 				} else {
 					rb.otherList = append(rb.otherList, f)
 				}
 			case JoinFilterGt, JoinFilterGte:
 				if c, err := CanonicalScalarJSON(f.LowerJSON); err == nil {
+					if c == "null" {
+						return ExactEstimate(0)
+					}
 					tightenLower(rb, c, f.Op == JoinFilterGte)
 				} else {
 					rb.otherList = append(rb.otherList, f)
@@ -235,6 +253,9 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 				cLo, errLo := CanonicalScalarJSON(f.LowerJSON)
 				cHi, errHi := CanonicalScalarJSON(f.UpperJSON)
 				if errLo == nil && errHi == nil {
+					if cLo == "null" || cHi == "null" {
+						return ExactEstimate(0)
+					}
 					tightenLower(rb, cLo, true)
 					tightenUpper(rb, cHi, true)
 				} else {
@@ -301,10 +322,27 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 		}
 	}
 
-	// 3. Evaluate remaining predicates (Neq, IsNull, IsNotNull, Other).
+	// 3. Evaluate remaining predicates (unbound Eq, Neq, IsNull, IsNotNull, Other).
 	for _, f := range misc {
 		col, hasCol := stats.Column(f.Path)
 		switch f.Op {
+		case JoinFilterEq:
+			// Unbound parameterized equality: estimate as (1 - nullFrac) / max(1, distinct).
+			if hasCol {
+				nonNull := max(0.0, 1.0-col.NullFraction())
+				d := col.Distinct()
+				valDistinct := max(1.0, d.Value)
+				upDistinct := max(1.0, d.Upper)
+				loDistinct := max(1.0, d.Lower)
+				factors = append(factors, Estimate{
+					Value:      min(1.0, nonNull/valDistinct),
+					Lower:      min(1.0, nonNull/upDistinct),
+					Upper:      min(1.0, nonNull/loDistinct),
+					Confidence: d.Confidence,
+				}.Normalize(0.1))
+			} else {
+				factors = append(factors, unknownEqualitySelectivity())
+			}
 		case JoinFilterIsNull:
 			if hasCol {
 				nf := col.NullFraction()
@@ -319,6 +357,9 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 				factors = append(factors, Estimate{Value: 0.95, Lower: 0, Upper: 1, Confidence: 0})
 			}
 		case JoinFilterNeq:
+			if len(f.Values) > 0 && isNullScalarJSON(f.Values[0]) {
+				return ExactEstimate(0)
+			}
 			if hasCol && len(f.Values) > 0 {
 				v := f.Values[0]
 				if c, err := CanonicalScalarJSON(v); err == nil {
@@ -331,6 +372,16 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 					Lower:      max(0, nonNull-eq.Upper),
 					Upper:      max(0, nonNull-eq.Lower),
 					Confidence: eq.Confidence,
+				}.Normalize(0.9))
+			} else if hasCol {
+				nonNull := max(0, 1-col.NullFraction())
+				d := col.Distinct()
+				eqVal := nonNull / max(1.0, d.Value)
+				factors = append(factors, Estimate{
+					Value:      max(0, nonNull-eqVal),
+					Lower:      max(0, nonNull-nonNull/max(1.0, d.Lower)),
+					Upper:      max(0, nonNull-nonNull/max(1.0, d.Upper)),
+					Confidence: d.Confidence,
 				}.Normalize(0.9))
 			} else {
 				factors = append(factors, Estimate{Value: 0.9, Lower: 0, Upper: 1, Confidence: 0})
@@ -365,14 +416,88 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 	return result.Normalize(result.Value)
 }
 
+type histBucketInfo struct {
+	index          uint32
+	hasPrevUpper   bool
+	prevUpper      string
+	hasCurUpper    bool
+	curUpper       string
+	bucketMass     float64
+	bucketDistinct float64
+}
+
+func findHistogramBucket(s ColumnStatistic, canonicalVal string) (histBucketInfo, bool) {
+	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
+		return histBucketInfo{}, false
+	}
+	entry := s.catalog.columns[s.index]
+	if entry.histCount == 0 {
+		return histBucketInfo{}, false
+	}
+	lo, hi := uint32(0), entry.histCount
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		bucket := s.catalog.histogram[entry.histBase+mid]
+		comparison, err := CompareCanonicalScalarJSON(s.catalog.string(bucket.upper), canonicalVal)
+		if err != nil {
+			return histBucketInfo{}, false
+		}
+		if comparison < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	var info histBucketInfo
+	info.index = lo
+	prevFreq, prevDist := 0.0, 0.0
+	if lo != 0 {
+		prev := s.catalog.histogram[entry.histBase+lo-1]
+		prevFreq = prev.frequency
+		prevDist = prev.distinct
+		info.hasPrevUpper = true
+		info.prevUpper = s.catalog.string(prev.upper)
+	}
+	if lo < entry.histCount {
+		cur := s.catalog.histogram[entry.histBase+lo]
+		info.hasCurUpper = true
+		info.curUpper = s.catalog.string(cur.upper)
+		info.bucketMass = max(0, cur.frequency-prevFreq)
+		info.bucketDistinct = cur.distinct - prevDist
+	} else {
+		nonNull := max(prevFreq, 1-float64(entry.nullFraction))
+		info.bucketMass = max(0, nonNull-prevFreq)
+		info.bucketDistinct = entry.distinct.value - prevDist
+	}
+	if info.bucketDistinct <= 0 {
+		if entry.distinct.value > 0 {
+			info.bucketDistinct = max(1, entry.distinct.value/float64(max(1, entry.histCount)))
+		} else {
+			info.bucketDistinct = 10
+		}
+	}
+	return info, true
+}
+
 func estimateHistogramRange(
 	col ColumnStatistic,
 	hasCol bool,
 	hasLo bool, loVal string, loInc bool,
 	hasHi bool, hiVal string, hiInc bool,
 ) Estimate {
+	if (hasLo && isNullScalarJSON(loVal)) || (hasHi && isNullScalarJSON(hiVal)) {
+		return ExactEstimate(0)
+	}
 	if !hasCol || col.HistogramCount() == 0 {
 		if hasLo && hasHi {
+			if cmp, err := CompareCanonicalScalarJSON(loVal, hiVal); err == nil {
+				if cmp > 0 || (cmp == 0 && (!loInc || !hiInc)) {
+					return ExactEstimate(0)
+				}
+				if cmp == 0 && loInc && hiInc && hasCol {
+					return col.EqualitySelectivityEstimate(loVal)
+				}
+			}
 			return Estimate{Value: 0.25, Lower: 0, Upper: 1, Confidence: 0}
 		}
 		return Estimate{Value: 1.0 / 3, Lower: 0, Upper: 1, Confidence: 0}
@@ -380,9 +505,42 @@ func estimateHistogramRange(
 	nonNull := max(0, 1-col.NullFraction())
 	switch {
 	case hasLo && hasHi:
+		if cmp, err := CompareCanonicalScalarJSON(loVal, hiVal); err == nil {
+			if cmp > 0 || (cmp == 0 && (!loInc || !hiInc)) {
+				return ExactEstimate(0)
+			}
+			if cmp == 0 && loInc && hiInc {
+				return col.EqualitySelectivityEstimate(loVal)
+			}
+		}
 		hiEst := col.LessThanSelectivityEstimate(hiVal, hiInc)
 		loEst := col.LessThanSelectivityEstimate(loVal, !loInc)
-		val := clampSelectivity(hiEst.Value-loEst.Value, 0, nonNull)
+		diff := hiEst.Value - loEst.Value
+		if diff <= 0 {
+			// Intra-bucket range: both bounds land in the same histogram bucket
+			// so midpoint subtraction cancels to 0. Estimate within-bucket mass
+			// via linear interpolation (when bucket lower+upper bounds exist)
+			// or fractional bucket mass, floored at one distinct value's share.
+			if bInfo, ok := findHistogramBucket(col, hiVal); ok && bInfo.bucketMass > 0 {
+				unit := min(bInfo.bucketMass, bInfo.bucketMass/max(1.0, bInfo.bucketDistinct))
+				val := clampSelectivity(bInfo.bucketMass*0.25, unit, bInfo.bucketMass)
+				if bInfo.hasPrevUpper && bInfo.hasCurUpper {
+					if loFrac, okLo := interpolateRangeFraction(bInfo.prevUpper, bInfo.curUpper, loVal); okLo {
+						if hiFrac, okHi := interpolateRangeFraction(bInfo.prevUpper, bInfo.curUpper, hiVal); okHi {
+							span := max(0.0, hiFrac-loFrac)
+							val = clampSelectivity(bInfo.bucketMass*span, unit, bInfo.bucketMass)
+						}
+					}
+				}
+				val = clampSelectivity(val, 0, nonNull)
+				hi := clampSelectivity(bInfo.bucketMass, val, nonNull)
+				return Estimate{
+					Value: val, Lower: 0, Upper: hi,
+					Confidence: min(hiEst.Confidence, loEst.Confidence),
+				}.Normalize(val)
+			}
+		}
+		val := clampSelectivity(diff, 0, nonNull)
 		lo := clampSelectivity(hiEst.Lower-loEst.Upper, 0, val)
 		hi := clampSelectivity(hiEst.Upper-loEst.Lower, val, nonNull)
 		return Estimate{
@@ -403,11 +561,14 @@ func estimateHistogramRange(
 	}
 }
 
-func canonicalizeScalarList(vals []string) []string {
+func canonicalizeNonNullScalars(vals []string) []string {
 	out := make([]string, 0, len(vals))
 	for _, v := range vals {
 		if c, err := CanonicalScalarJSON(v); err == nil {
 			v = c
+		}
+		if v == "null" {
+			continue
 		}
 		if !slices.Contains(out, v) {
 			out = append(out, v)
@@ -465,6 +626,19 @@ func EstimateJoinCardinalityAdvanced(
 	joinType JoinType,
 	leftMask, rightMask RelMask,
 ) float64 {
+	return estimateJoinCardinalityAdvancedSets(
+		leftRows, rightRows, relations, edges, joinType,
+		ColSet{low: uint64(leftMask)}, ColSet{low: uint64(rightMask)},
+	)
+}
+
+func estimateJoinCardinalityAdvancedSets(
+	leftRows, rightRows float64,
+	relations []JoinRelationSpec,
+	edges []JoinEdgeInput,
+	joinType JoinType,
+	leftSet, rightSet ColSet,
+) float64 {
 	if leftRows <= 0 {
 		if joinType == JoinRight || joinType == JoinFull {
 			return max(0, rightRows)
@@ -488,25 +662,41 @@ func EstimateJoinCardinalityAdvanced(
 		}
 	}
 
-	// Track per-edge selectivity and detect whether join keys cover a unique key
-	// on either side (PK-FK bound!).
-	leftKeyColsByRel := make(map[int][]string)
-	rightKeyColsByRel := make(map[int][]string)
-	edgeSels := make([]float64, 0, len(edges))
+	// Only collect single-relation join key columns when that side is a single
+	// relation with UniqueKeys (avoids per-step map allocations on the hot path).
+	singleLIdx, singleRIdx := -1, -1
+	if leftSet.Len() == 1 {
+		if c, ok := leftSet.First(); ok && int(c) < len(relations) && len(relations[c].UniqueKeys) > 0 {
+			singleLIdx = int(c)
+		}
+	}
+	if rightSet.Len() == 1 {
+		if c, ok := rightSet.First(); ok && int(c) < len(relations) && len(relations[c].UniqueKeys) > 0 {
+			singleRIdx = int(c)
+		}
+	}
+	var lSingleBuf, rSingleBuf [4]string
+	lSingleCols, rSingleCols := lSingleBuf[:0], rSingleBuf[:0]
+	var edgeSelsBuf [4]float64
+	edgeSels := edgeSelsBuf[:0]
 	maxLeftNullFrac := 0.0
 	maxRightNullFrac := 0.0
 	minSemiRatio := 1.0
 
 	for _, e := range edges {
 		lRelIdx, lColName, rRelIdx, rColName := e.Left, e.LeftCol, e.Right, e.RightCol
-		if !leftMask.Contains(lRelIdx) && rightMask.Contains(lRelIdx) {
+		if lRelIdx >= 0 && !leftSet.Contains(ColumnID(lRelIdx)) && rightSet.Contains(ColumnID(lRelIdx)) {
 			lRelIdx, lColName, rRelIdx, rColName = rRelIdx, rColName, lRelIdx, lColName
 		}
 		if lRelIdx < 0 || lRelIdx >= len(relations) || rRelIdx < 0 || rRelIdx >= len(relations) {
 			continue
 		}
-		leftKeyColsByRel[lRelIdx] = append(leftKeyColsByRel[lRelIdx], lColName)
-		rightKeyColsByRel[rRelIdx] = append(rightKeyColsByRel[rRelIdx], rColName)
+		if lRelIdx == singleLIdx {
+			lSingleCols = append(lSingleCols, lColName)
+		}
+		if rRelIdx == singleRIdx {
+			rSingleCols = append(rSingleCols, rColName)
+		}
 
 		lSpec := relations[lRelIdx]
 		rSpec := relations[rRelIdx]
@@ -581,22 +771,16 @@ func EstimateJoinCardinalityAdvanced(
 	// Check PK-FK / unique-key cardinality bounds:
 	// If right is a single relation whose unique key is covered by the equijoin
 	// keys, each non-null left row matches at most ONE right row!
-	if rightMask.Count() == 1 {
-		rIdx := rightMask.LowestBit()
-		if relationKeyCovered(relations[rIdx].UniqueKeys, rightKeyColsByRel[rIdx]) {
-			pkBound := leftRows * max(0, 1-maxLeftNullFrac)
-			if innerRows > pkBound {
-				innerRows = pkBound
-			}
+	if singleRIdx >= 0 && relationKeyCovered(relations[singleRIdx].UniqueKeys, rSingleCols) {
+		pkBound := leftRows * max(0, 1-maxLeftNullFrac)
+		if innerRows > pkBound {
+			innerRows = pkBound
 		}
 	}
-	if leftMask.Count() == 1 {
-		lIdx := leftMask.LowestBit()
-		if relationKeyCovered(relations[lIdx].UniqueKeys, leftKeyColsByRel[lIdx]) {
-			pkBound := rightRows * max(0, 1-maxRightNullFrac)
-			if innerRows > pkBound {
-				innerRows = pkBound
-			}
+	if singleLIdx >= 0 && relationKeyCovered(relations[singleLIdx].UniqueKeys, lSingleCols) {
+		pkBound := rightRows * max(0, 1-maxRightNullFrac)
+		if innerRows > pkBound {
+			innerRows = pkBound
 		}
 	}
 
@@ -677,7 +861,7 @@ func (m *DistributedPlanModel) Satisfies(
 	provided PhysicalProperties,
 	required PhysicalProperties,
 ) bool {
-	logical, ok := memo.Logical(group)
+	logical, ok := memo.logicalOK(group)
 	if !ok {
 		return provided.Satisfies(required)
 	}
@@ -752,10 +936,15 @@ func (m *DistributedPlanModel) ChildPropertyAlternatives(
 		if len(expr.Children) != 2 {
 			return nil, nil
 		}
-		alts := [][]PhysicalProperties{
-			{anyProp, {Distribution: Distribution{Kind: DistributionReplicated}}},
+		var alts [][]PhysicalProperties
+		// Broadcasting right duplicates unmatched right rows on JoinRight and JoinFull.
+		if meta == nil || (meta.JoinType != JoinRight && meta.JoinType != JoinFull) {
+			alts = append(alts, []PhysicalProperties{
+				anyProp, {Distribution: Distribution{Kind: DistributionReplicated}},
+			})
 		}
-		if meta == nil || meta.JoinType == JoinInner || meta.JoinType == JoinCross {
+		// Broadcasting left is valid for Inner, Cross, and Right joins (never Left/Full/Semi/Anti).
+		if meta == nil || meta.JoinType == JoinInner || meta.JoinType == JoinCross || meta.JoinType == JoinRight {
 			alts = append(alts, []PhysicalProperties{
 				{Distribution: Distribution{Kind: DistributionReplicated}}, anyProp,
 			})
@@ -947,7 +1136,7 @@ func (m *DistributedPlanModel) LocalCost(
 	children []*Plan,
 ) (Cost, error) {
 	cfg := m.Config
-	logical, ok := memo.Logical(group)
+	logical, ok := memo.logicalOK(group)
 	if !ok {
 		return Cost{}, ErrInvalidMemo
 	}
@@ -1086,7 +1275,7 @@ func (m *DistributedPlanModel) Enforcers(
 	required PhysicalProperties,
 ) ([]EnforcerChain, error) {
 	cfg := m.Config
-	logical, ok := memo.Logical(group)
+	logical, ok := memo.logicalOK(group)
 	if !ok {
 		return nil, ErrInvalidMemo
 	}
@@ -1111,16 +1300,26 @@ func (m *DistributedPlanModel) Enforcers(
 					fanout = float64(cfg.DefaultShards)
 				}
 				netCost := totalBytes * fanout * cfg.NetworkByteCost * cfg.BroadcastFanoutPenalty
-				chains = append(chains, EnforcerChain{{
+				var broadcastOrd []OrderingColumn
+				if provided.Distribution.Kind == DistributionSingleton {
+					broadcastOrd = provided.Ordering
+				}
+				broadcast := Enforcer{
 					Op:       OpBroadcast,
-					Provided: PhysicalProperties{Distribution: required.Distribution, Ordering: provided.Ordering},
+					Provided: PhysicalProperties{Distribution: required.Distribution, Ordering: broadcastOrd},
 					Cost: Cost{
 						Startup: cfg.NetworkRPCRoundTrip,
 						CPU:     rows * 0.2,
 						Network: netCost,
 						Memory:  totalBytes,
 					},
-				}})
+				}
+				if len(required.Ordering) == 0 || broadcast.Provided.SatisfiesWithLogical(required, logical) {
+					chains = append(chains, EnforcerChain{broadcast})
+				} else {
+					sortEnf := m.makeSortEnforcer(rows, width, required)
+					chains = append(chains, EnforcerChain{broadcast, sortEnf})
+				}
 			}
 
 		case DistributionHash, DistributionRange:
@@ -1211,8 +1410,8 @@ func (m *DistributedPlanModel) joinKeyColumns(memo *Memo, leftGroup, rightGroup 
 	if pred == nil {
 		return nil, nil
 	}
-	lLog, okL := memo.Logical(leftGroup)
-	rLog, okR := memo.Logical(rightGroup)
+	lLog, okL := memo.logicalOK(leftGroup)
+	rLog, okR := memo.logicalOK(rightGroup)
 	if !okL || !okR {
 		return nil, nil
 	}
@@ -1239,11 +1438,11 @@ func (m *DistributedPlanModel) joinKeyColumns(memo *Memo, leftGroup, rightGroup 
 }
 
 func (m *DistributedPlanModel) groupHasIndex(memo *Memo, group GroupID) bool {
-	for _, id := range memo.Expressions(group) {
-		_, e, ok := memo.Expression(id)
-		if !ok {
-			continue
-		}
+	if memo == nil || int(group) >= len(memo.groups) {
+		return false
+	}
+	for id := memo.groups[group].firstExpression; id != NoExpr; id = memo.expressions[id].next {
+		e := memo.expressions[id].expr
 		if e.Op == OpIndexScan {
 			return true
 		}
@@ -1260,7 +1459,7 @@ func childRows(memo *Memo, children []*Plan, idx int, fallback float64) float64 
 	if idx >= len(children) || children[idx] == nil {
 		return fallback
 	}
-	if l, ok := memo.Logical(children[idx].Group); ok {
+	if l, ok := memo.logicalOK(children[idx].Group); ok {
 		return l.Rows.Normalize(fallback).Value
 	}
 	return fallback
@@ -1270,7 +1469,7 @@ func childWidth(memo *Memo, children []*Plan, idx int, fallback float64) float64
 	if idx >= len(children) || children[idx] == nil {
 		return fallback
 	}
-	if l, ok := memo.Logical(children[idx].Group); ok {
+	if l, ok := memo.logicalOK(children[idx].Group); ok {
 		return max(8, l.RowBytes.Normalize(fallback).Value)
 	}
 	return fallback

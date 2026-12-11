@@ -509,8 +509,11 @@ func (f FDSet) SimplifyGroupBy(groupKeys, allCols, notNull ColSet) (minimal ColS
 	// Try dropping redundant keys that remain implied by the remaining keys.
 	cols := groupKeys.ToSlice()
 	for _, col := range cols {
-		if minimal.Len() <= 1 && !f.Constants.Contains(col) {
-			continue
+		// Never drop the last remaining grouping key (even if constant):
+		// dropping the final key turns GROUP BY into a scalar aggregate,
+		// which changes empty-input results from 0 rows to 1 row!
+		if minimal.Len() <= 1 {
+			break
 		}
 		candidate := minimal.Clone()
 		candidate.Remove(col)
