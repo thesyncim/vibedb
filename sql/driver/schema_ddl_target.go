@@ -145,6 +145,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		sourceRelByTable[rel.Table] = replication.RelationID(rel.Relation)
 	}
 	transform, noOp, err := lowerReplicatedSchemaDDLWithTransform(&target, statement)
+	defer transform.close()
 	if err != nil || noOp {
 		return ReplicatedSchemaDDLTarget{NoOp: noOp}, err
 	}
@@ -215,16 +216,23 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		created = append(created, path)
 		collection, err := durable.Create(file, durableOptions(candidate))
 		if err == nil && !truncate {
-			if sourceID, existed := sourceRelByTable[relation.Table]; existed {
+			var sourceID replication.RelationID
+			var existed bool
+			if ordinal == 0 {
+				sourceID, existed = 1, true
+			} else {
+				sourceID, existed = sourceRelByTable[relation.Table]
+			}
+			if existed {
 				var checkMeta *tableMeta
-				var renameOld, renameNew string
+				var rowTransform *schemaDDLTransform
 				if ordinal == 0 {
 					if len(meta.Checks) != 0 {
 						checkMeta = meta
 					}
-					renameOld, renameNew = transform.renameOldKey, transform.renameNewKey
+					rowTransform = &transform
 				}
-				err = copyReplicatedSchemaRelation(ctx, &cut, sourceID, collection, checkMeta, renameOld, renameNew, relation.Limits.MaxDocumentBytes)
+				err = copyReplicatedSchemaRelation(ctx, &cut, sourceID, collection, checkMeta, rowTransform, relation.Limits.MaxDocumentBytes)
 			}
 		}
 		if collection != nil {
@@ -384,10 +392,20 @@ type schemaDDLTransform struct {
 	truncate     bool
 	renameOldKey string
 	renameNewKey string
+	dropKey      string
+	typeConv     *AlterTypeConverter
+}
+
+func (t *schemaDDLTransform) close() {
+	if t != nil && t.typeConv != nil {
+		t.typeConv.Close()
+		t.typeConv = nil
+	}
 }
 
 func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement) (truncate, noOp bool, err error) {
 	transform, noOp, err := lowerReplicatedSchemaDDLWithTransform(target, statement)
+	defer transform.close()
 	return transform.truncate, noOp, err
 }
 
@@ -441,22 +459,54 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 				}
 			}
 			meta.Schema = nextSchema
+		case sqlast.AlterRenameTable:
+			newName := alt.NewName
+			if err := ValidateReplicatedUserTableName(newName); err != nil {
+				return transform, false, err
+			}
+			if newName == name || target.Tables[newName] != nil {
+				return transform, false, fmt.Errorf("%w: %q", ErrTableExists, newName)
+			}
+			target.Tables[newName] = meta
+			delete(target.Tables, name)
+			target.ReplicatedShardStore.UserTable = newName
+			if len(target.ReplicatedShardStore.Relations) > 0 {
+				target.ReplicatedShardStore.Relations[0].Table = newName
+			}
+			for i := range meta.ForeignKeys {
+				if meta.ForeignKeys[i].RefTable == name {
+					meta.ForeignKeys[i].RefTable = newName
+				}
+			}
 		case sqlast.AlterDropColumn:
 			colPtr := definition.Field.Path
+			dropCol := strings.TrimPrefix(colPtr, "/")
 			if colPtr == meta.PrimaryKey {
-				return transform, false, fmt.Errorf("vibedb: ALTER TABLE cannot drop primary key column %q", colPtr)
+				return transform, false, fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", ErrDependentObjects, colPtr)
 			}
 			for _, idx := range meta.Indexes {
 				if slices.Contains(idx.Paths, colPtr) {
-					return transform, false, fmt.Errorf("%w: cannot drop indexed column %q of table %q", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name)
+					return transform, false, fmt.Errorf("%w: cannot drop indexed column %q of table %q", ErrDependentObjects, dropCol, name)
 				}
 			}
 			if genCol := columnReferencedByGenerated(meta, colPtr); genCol != "" {
-				return transform, false, fmt.Errorf("%w: cannot drop column %q of table %q because generated column %q depends on it", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name, genCol)
+				return transform, false, fmt.Errorf("%w: cannot drop column %q of table %q because generated column %q depends on it", ErrDependentObjects, dropCol, name, genCol)
 			}
 			for _, fk := range meta.ForeignKeys {
 				if slices.Contains(fk.Columns, colPtr) {
-					return transform, false, fmt.Errorf("%w: cannot drop column %q of table %q because foreign key constraint %q depends on it", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name, fk.Name)
+					return transform, false, fmt.Errorf("%w: cannot drop column %q of table %q because foreign key constraint %q depends on it", ErrDependentObjects, dropCol, name, fk.Name)
+				}
+			}
+			var allCols []string
+			if prevSchema != nil {
+				allCols = make([]string, 0, len(prevSchema.Fields))
+				for _, f := range prevSchema.Fields {
+					allCols = append(allCols, strings.TrimPrefix(f.Path, "/"))
+				}
+			}
+			for _, chk := range meta.Checks {
+				if refsDrop, refsOther := ClassifyCheckColumnDependencies(chk, dropCol, allCols); refsDrop && refsOther {
+					return transform, false, fmt.Errorf("%w: cannot drop column %q of table %q because a check constraint depends on it", ErrDependentObjects, dropCol, name)
 				}
 			}
 			schema, noOp, err := compileMutatedColumnSchema(meta, colPtr, definition.IfExists, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
@@ -470,6 +520,31 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 				preservePreviousFieldMetadata(prevSchema, nextSchema)
 			}
 			meta.Schema = nextSchema
+			if len(meta.Checks) != 0 {
+				keptChecks := make([]string, 0, len(meta.Checks))
+				var keptNames []string
+				for i, chk := range meta.Checks {
+					if refsDrop, refsOther := ClassifyCheckColumnDependencies(chk, dropCol, allCols); refsDrop && !refsOther {
+						continue
+					}
+					keptChecks = append(keptChecks, chk)
+					if i < len(meta.CheckNames) {
+						keptNames = append(keptNames, meta.CheckNames[i])
+					} else if len(meta.CheckNames) != 0 {
+						keptNames = append(keptNames, "")
+					}
+				}
+				meta.Checks = keptChecks
+				if hasNonEmptyString(keptNames) {
+					meta.CheckNames = keptNames
+				} else {
+					meta.CheckNames = nil
+				}
+				meta.invalidateCompiledConstraints()
+			}
+			if !strings.Contains(dropCol, "/") {
+				transform.dropKey = dropCol
+			}
 		case sqlast.AlterRenameColumn:
 			colPtr := definition.Field.Path
 			if colPtr == meta.PrimaryKey {
@@ -540,6 +615,13 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			transform.renameOldKey = oldCol
 			transform.renameNewKey = newCol
 		case sqlast.AlterSetNotNull:
+			if prevSchema != nil {
+				for _, f := range prevSchema.Fields {
+					if f.Path == definition.Field.Path && f.Required && store.SchemaType(f.Types)&store.SchemaNull == 0 {
+						return transform, true, nil
+					}
+				}
+			}
 			schema, noOp, err := compileMutatedColumnSchema(meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 				fields[idx].Required = true
 				fields[idx].Types &^= store.SchemaNull
@@ -555,7 +637,14 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			meta.Schema = nextSchema
 		case sqlast.AlterDropNotNull:
 			if definition.Field.Path == meta.PrimaryKey {
-				return transform, false, fmt.Errorf("vibedb: ALTER TABLE cannot drop NOT NULL on primary key column %q", definition.Field.Path)
+				return transform, false, fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", ErrInvalidTableDefinition, definition.Field.Path)
+			}
+			if prevSchema != nil {
+				for _, f := range prevSchema.Fields {
+					if f.Path == definition.Field.Path && !f.Required && store.SchemaType(f.Types)&store.SchemaNull != 0 {
+						return transform, true, nil
+					}
+				}
 			}
 			schema, noOp, err := compileMutatedColumnSchema(meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 				fields[idx].Required = false
@@ -570,6 +659,83 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 				preservePreviousFieldMetadata(prevSchema, nextSchema)
 			}
 			meta.Schema = nextSchema
+		case sqlast.AlterSetType:
+			colPtr := definition.Field.Path
+			colName := strings.TrimPrefix(colPtr, "/")
+			if prevSchema == nil {
+				return transform, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, colPtr)
+			}
+			oldIdx := -1
+			for i := range prevSchema.Fields {
+				if prevSchema.Fields[i].Path == colPtr {
+					oldIdx = i
+					break
+				}
+			}
+			if oldIdx < 0 {
+				return transform, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, colPtr)
+			}
+			oldField := prevSchema.Fields[oldIdx]
+			oldSQLType := jsonTypeFromStore(store.SchemaType(oldField.Types))
+			newSQLType := alt.Column.Type
+			usingSQL := strings.TrimSpace(alt.UsingSQL)
+			if colPtr == meta.PrimaryKey {
+				if (oldSQLType&^sqlast.TypeNull) != (newSQLType&^sqlast.TypeNull) || usingSQL != "" {
+					return transform, false, sqlast.NewFeatureNotSupportedError(statement.SQL(), alt.Pos,
+						fmt.Sprintf("ALTER TABLE cannot change data type of primary key column %q on a cluster table", colName))
+				}
+			}
+			if oldField.GeneratedExpr != "" {
+				return transform, false, sqlast.NewFeatureNotSupportedError(statement.SQL(), alt.Pos,
+					fmt.Sprintf("ALTER TABLE ALTER COLUMN TYPE on generated column %q is not supported on the cluster endpoint", colName))
+			}
+			if genCol := columnReferencedByGenerated(meta, colPtr); genCol != "" {
+				return transform, false, fmt.Errorf("%w: cannot alter type of column %q of table %q because generated column %q depends on it", ErrDependentObjects, colName, name, genCol)
+			}
+			if (oldSQLType &^ sqlast.TypeNull) != (newSQLType &^ sqlast.TypeNull) {
+				for _, fk := range meta.ForeignKeys {
+					if slices.Contains(fk.Columns, colPtr) {
+						return transform, false, fmt.Errorf("%w: cannot alter type of column %q of table %q because foreign key constraint %q depends on it", ErrDependentObjects, colName, name, fk.Name)
+					}
+				}
+			}
+			if err := ValidateAlterTypeCompatibility(oldSQLType, newSQLType, usingSQL != ""); err != nil {
+				return transform, false, err
+			}
+			if err := ValidateAlterTypeDefaultCompatibility(oldField.DefaultSQL, newSQLType); err != nil {
+				return transform, false, err
+			}
+			schema, noOp, err := compileMutatedColumnSchema(meta, colPtr, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+				newTypes := definition.Field.Types
+				if !fields[idx].Required {
+					newTypes |= store.SchemaNull
+				}
+				fields[idx].Types = newTypes
+				return fields, nil
+			})
+			if err != nil || noOp {
+				return transform, noOp, err
+			}
+			nextSchema := schemaMetaFrom(schema)
+			if nextSchema != nil {
+				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				for i := range nextSchema.Fields {
+					if nextSchema.Fields[i].Path == colPtr {
+						nextSchema.Fields[i].ExactNumeric = alt.Column.ExactNumeric
+						nextSchema.Fields[i].SQLType = alt.Column.SQLType
+						break
+					}
+				}
+			}
+			meta.Schema = nextSchema
+			meta.invalidateCompiledConstraints()
+			if AlterTypeNeedsRowRewrite(oldSQLType, newSQLType, usingSQL) {
+				conv, convErr := NewAlterTypeConverter(colName, newSQLType, oldField.Required, usingSQL)
+				if convErr != nil {
+					return transform, false, convErr
+				}
+				transform.typeConv = conv
+			}
 		case sqlast.AlterSetDefault:
 			if meta.Schema == nil || alt.Column.Path == nil {
 				return transform, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, definition.Field.Path)
@@ -581,10 +747,13 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 					continue
 				}
 				if meta.Schema.Fields[i].GeneratedExpr != "" {
-					return transform, false, fmt.Errorf("vibedb: column %q is a generated column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
+					return transform, false, fmt.Errorf("%w: column %q is a generated column and cannot have a DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
 				}
 				if meta.Schema.Fields[i].Identity != "" {
-					return transform, false, fmt.Errorf("vibedb: column %q is an identity column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
+					return transform, false, fmt.Errorf("%w: column %q is an identity column and cannot have a DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
+				}
+				if err := ValidateAlterTypeDefaultCompatibility(alt.Column.DefaultSQL, jsonTypeFromStore(store.SchemaType(meta.Schema.Fields[i].Types))); err != nil {
+					return transform, false, err
 				}
 				meta.Schema.Fields[i].DefaultSQL = strings.TrimSpace(alt.Column.DefaultSQL)
 				meta.invalidateCompiledConstraints()
@@ -603,6 +772,12 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			for i := range meta.Schema.Fields {
 				if meta.Schema.Fields[i].Path != ptr {
 					continue
+				}
+				if meta.Schema.Fields[i].GeneratedExpr != "" {
+					return transform, false, fmt.Errorf("%w: column %q is a generated column and cannot drop DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
+				}
+				if meta.Schema.Fields[i].Identity != "" {
+					return transform, false, fmt.Errorf("%w: column %q is an identity column and cannot drop DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
 				}
 				meta.Schema.Fields[i].DefaultSQL = ""
 				meta.invalidateCompiledConstraints()
@@ -816,7 +991,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 	return transform, false, nil
 }
 
-func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.DataReadCut, id replication.RelationID, target *durable.Collection, checkMeta *tableMeta, renameOldKey, renameNewKey string, maxDocumentBytes int) error {
+func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.DataReadCut, id replication.RelationID, target *durable.Collection, checkMeta *tableMeta, transform *schemaDDLTransform, maxDocumentBytes int) error {
 	snapshot, ok := cut.Relation(id)
 	if !ok {
 		return ErrReplicatedSchemaCatalogImage
@@ -851,15 +1026,20 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 		if !cut.OwnsKey(id, key) {
 			return nil
 		}
-		doc := value
-		if renameOldKey != "" && renameNewKey != "" {
-			var rewriteErr error
-			doc, rewriteErr = rewriteJSONDocumentRenameColumn(value, renameOldKey, renameNewKey, maxDocumentBytes)
-			if rewriteErr != nil {
-				return rewriteErr
-			}
-		} else {
+		var doc []byte
+		var rewriteErr error
+		switch {
+		case transform != nil && transform.renameOldKey != "" && transform.renameNewKey != "":
+			doc, rewriteErr = rewriteJSONDocumentRenameColumn(value, transform.renameOldKey, transform.renameNewKey, maxDocumentBytes)
+		case transform != nil && transform.dropKey != "":
+			doc, rewriteErr = RewriteJSONDocumentDropColumn(value, transform.dropKey, maxDocumentBytes)
+		case transform != nil && transform.typeConv != nil:
+			doc, rewriteErr = transform.typeConv.ConvertDocument(value, maxDocumentBytes)
+		default:
 			doc = append([]byte(nil), value...)
+		}
+		if rewriteErr != nil {
+			return rewriteErr
 		}
 		if checkMeta != nil && len(checkMeta.Checks) != 0 {
 			if err := validateCheckConstraints(checkMeta, doc); err != nil {

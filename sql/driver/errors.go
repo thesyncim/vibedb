@@ -79,6 +79,10 @@ var (
 	// ErrConstraintExists reports CREATE TABLE or ALTER TABLE ADD CONSTRAINT
 	// naming a constraint that already exists on the table (PostgreSQL SQLSTATE 42710).
 	ErrConstraintExists = errors.New("vibedb: constraint already exists")
+	// ErrInvalidTableDefinition reports an invalid table/column constraint
+	// alteration such as dropping NOT NULL on a PRIMARY KEY column or setting a
+	// DEFAULT on a generated/identity column (PostgreSQL SQLSTATE 42P16).
+	ErrInvalidTableDefinition = errors.New("vibedb: invalid table definition")
 	// ErrUpsertCardinality reports an ON CONFLICT DO UPDATE candidate batch
 	// whose canonical primary key occurs more than once. Updating the same row
 	// twice in one statement is order-dependent, so the complete statement is

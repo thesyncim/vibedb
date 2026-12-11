@@ -268,6 +268,9 @@ func (p *Parser) parseAlterTableBody() error {
 				p.alter.Column.Type = kind
 				p.alter.Column.ExactNumeric = exactNumeric
 				p.alter.Column.SQLType = sqlType
+				if err := p.parseAlterTypeUsingClause(); err != nil {
+					return err
+				}
 			} else {
 				return p.errHere("expected NOT NULL, DEFAULT, or DATA TYPE after SET")
 			}
@@ -295,6 +298,9 @@ func (p *Parser) parseAlterTableBody() error {
 			p.alter.Column.Type = kind
 			p.alter.Column.ExactNumeric = exactNumeric
 			p.alter.Column.SQLType = sqlType
+			if err := p.parseAlterTypeUsingClause(); err != nil {
+				return err
+			}
 		default:
 			return p.errHere("expected SET, DROP, or TYPE after ALTER COLUMN")
 		}
@@ -357,6 +363,24 @@ func (p *Parser) parseAlterTableBody() error {
 		return err
 	}
 	return p.resolvePaths()
+}
+
+func (p *Parser) parseAlterTypeUsingClause() error {
+	if !p.atKeyword(kwUsing) {
+		return nil
+	}
+	p.advance()
+	usingStart := p.tok.pos
+	usingExpr, err := p.parseScalarExpression(scalarSelect)
+	if err != nil {
+		return err
+	}
+	usingEnd := p.tok.pos
+	p.alter.UsingExpr = usingExpr
+	if usingStart >= 0 && usingEnd >= usingStart && usingEnd <= len(p.lx.src) {
+		p.alter.UsingSQL = strings.TrimSpace(p.lx.src[usingStart:usingEnd])
+	}
+	return nil
 }
 
 func (p *Parser) parseAlterAddConstraint(constraintName string) error {

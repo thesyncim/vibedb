@@ -150,7 +150,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		return nil
 	case sqlast.AlterDropColumn:
 		if definition.Field.Path == t.meta.PrimaryKey {
-			return fmt.Errorf("vibedb: ALTER TABLE cannot drop primary key column %q", definition.Field.Path)
+			return fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", ErrDependentObjects, definition.Field.Path)
 		}
 		if refTable, fkName := d.columnReferencedByForeignKeyLocked(definition.Table, definition.Field.Path); fkName != "" {
 			return fmt.Errorf(
@@ -186,7 +186,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		return d.replaceTableStorageLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true)
 	case sqlast.AlterDropNotNull:
 		if definition.Field.Path == t.meta.PrimaryKey {
-			return fmt.Errorf("vibedb: ALTER TABLE cannot drop NOT NULL on primary key column %q", definition.Field.Path)
+			return fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", ErrInvalidTableDefinition, definition.Field.Path)
 		}
 		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			fields[idx].Required = false
@@ -286,7 +286,10 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			for i := range t.meta.Schema.Fields {
 				if t.meta.Schema.Fields[i].Path == ptr {
 					if t.meta.Schema.Fields[i].GeneratedExpr != "" {
-						return fmt.Errorf("vibedb: column %q is a generated column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
+						return fmt.Errorf("%w: column %q is a generated column and cannot have a DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
+					}
+					if t.meta.Schema.Fields[i].Identity != "" {
+						return fmt.Errorf("%w: column %q is an identity column and cannot have a DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
 					}
 					t.meta.Schema.Fields[i].DefaultSQL = alt.Column.DefaultSQL
 					t.meta.invalidateCompiledConstraints()
@@ -304,6 +307,12 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			ptr := string(alt.Column.Path.AppendPointer(nil))
 			for i := range t.meta.Schema.Fields {
 				if t.meta.Schema.Fields[i].Path == ptr {
+					if t.meta.Schema.Fields[i].GeneratedExpr != "" {
+						return fmt.Errorf("%w: column %q is a generated column and cannot drop DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
+					}
+					if t.meta.Schema.Fields[i].Identity != "" {
+						return fmt.Errorf("%w: column %q is an identity column and cannot drop DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
+					}
 					t.meta.Schema.Fields[i].DefaultSQL = ""
 					t.meta.invalidateCompiledConstraints()
 					if _, err := d.persistCatalogLocked(); err != nil {

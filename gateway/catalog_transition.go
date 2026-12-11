@@ -323,9 +323,20 @@ func samePlannerIndexLogicalIdentity(
 	bSnapshot *Snapshot,
 	b plannerIndex,
 ) bool {
-	return aSnapshot.config.Placements[a.placement].Table ==
-		bSnapshot.config.Placements[b.placement].Table &&
-		aSnapshot.indexName(a.name) == bSnapshot.indexName(b.name)
+	return samePlannerIndexLogicalIdentityWithRename(aSnapshot, a, bSnapshot, b, "", "")
+}
+
+func samePlannerIndexLogicalIdentityWithRename(
+	aSnapshot *Snapshot,
+	a plannerIndex,
+	bSnapshot *Snapshot,
+	b plannerIndex,
+	renameOld, renameNew string,
+) bool {
+	aTable := aSnapshot.config.Placements[a.placement].Table
+	bTable := bSnapshot.config.Placements[b.placement].Table
+	sameTable := aTable == bTable || (renameOld != "" && aTable == renameOld && bTable == renameNew)
+	return sameTable && aSnapshot.indexName(a.name) == bSnapshot.indexName(b.name)
 }
 
 func samePlannerIndexDefinition(
@@ -334,11 +345,26 @@ func samePlannerIndexDefinition(
 	bSnapshot *Snapshot, bOrdinal uint32,
 	b plannerIndex,
 ) bool {
+	return samePlannerIndexDefinitionWithRename(aSnapshot, aOrdinal, a, bSnapshot, bOrdinal, b, "", "")
+}
+
+func samePlannerIndexDefinitionWithRename(
+	aSnapshot *Snapshot, aOrdinal uint32,
+	a plannerIndex,
+	bSnapshot *Snapshot, bOrdinal uint32,
+	b plannerIndex,
+	renameOld, renameNew string,
+) bool {
+	aTable := aSnapshot.config.Placements[a.placement].Table
+	bTable := bSnapshot.config.Placements[b.placement].Table
+	aRel := aSnapshot.indexRelation(aTable, aOrdinal, a)
+	bRel := bSnapshot.indexRelation(bTable, bOrdinal, b)
+	sameRel := aRel == bRel ||
+		(a.flags()&IndexGlobal == 0 && renameOld != "" && aRel == renameOld && bRel == renameNew)
 	if a.properties()&plannerIndexDefinitionMask !=
 		b.properties()&plannerIndexDefinitionMask ||
-		!samePlannerIndexLogicalIdentity(aSnapshot, a, bSnapshot, b) ||
-		aSnapshot.indexRelation(aSnapshot.config.Placements[a.placement].Table, aOrdinal, a) !=
-			bSnapshot.indexRelation(bSnapshot.config.Placements[b.placement].Table, bOrdinal, b) {
+		!samePlannerIndexLogicalIdentityWithRename(aSnapshot, a, bSnapshot, b, renameOld, renameNew) ||
+		!sameRel {
 		return false
 	}
 	pathCount := a.pathCount() + a.locatorCount()
@@ -522,6 +548,7 @@ func advanceIndexIDHighWater(current, next *Snapshot) (uint64, error) {
 	if next.catalogLineagePresent && next.indexIDHighWater < current.indexIDHighWater {
 		return 0, &CatalogError{Reason: "index id high-water regressed"}
 	}
+	renameOld, renameNew, _ := detectReplicatedTableRename(current, next)
 	highWater := current.indexIDHighWater
 	if next.catalogLineagePresent {
 		highWater = max(highWater, next.indexIDHighWater)
@@ -542,9 +569,10 @@ func advanceIndexIDHighWater(current, next *Snapshot) (uint64, error) {
 		}
 		switch {
 		case active && nextEntry.incarnation == oldEntry.incarnation:
-			if !samePlannerIndexDefinition(
+			if !samePlannerIndexDefinitionWithRename(
 				current, uint32(current.indexLineage[currentOrdinal]), oldEntry,
 				next, uint32(nextRef), nextEntry,
+				renameOld, renameNew,
 			) ||
 				nextEntry.lifecycle() < oldEntry.lifecycle() {
 				return 0, &CatalogError{Reason: fmt.Sprintf(
@@ -552,7 +580,7 @@ func advanceIndexIDHighWater(current, next *Snapshot) (uint64, error) {
 					nextEntry.indexID)}
 			}
 		case active && nextEntry.incarnation > oldEntry.incarnation:
-			if !samePlannerIndexLogicalIdentity(current, oldEntry, next, nextEntry) {
+			if !samePlannerIndexLogicalIdentityWithRename(current, oldEntry, next, nextEntry, renameOld, renameNew) {
 				return 0, &CatalogError{Reason: fmt.Sprintf(
 					"index %d replacement changed logical identity", nextEntry.indexID)}
 			}
@@ -688,6 +716,7 @@ func validateRoutingTransition(current, next *Snapshot) error {
 		}
 	}
 
+	renameOld, _, hasRename := detectReplicatedTableRename(current, next)
 	nextOrdinal := 0
 	for _, oldEntry := range current.planner {
 		old := current.config.Placements[oldEntry.placement]
@@ -699,7 +728,8 @@ func validateRoutingTransition(current, next *Snapshot) error {
 			nextOrdinal++
 		}
 		if nextOrdinal == len(next.planner) {
-			if isDroppedGlobalIndexRelation(current, next, old.Table) {
+			if isDroppedGlobalIndexRelation(current, next, old.Table) ||
+				(hasRename && old.Table == renameOld) {
 				continue
 			}
 			return &CatalogError{Reason: fmt.Sprintf(
@@ -707,7 +737,8 @@ func validateRoutingTransition(current, next *Snapshot) error {
 		}
 		candidate := next.config.Placements[next.planner[nextOrdinal].placement]
 		if candidate.Table != old.Table {
-			if isDroppedGlobalIndexRelation(current, next, old.Table) {
+			if isDroppedGlobalIndexRelation(current, next, old.Table) ||
+				(hasRename && old.Table == renameOld) {
 				continue
 			}
 			return &CatalogError{Reason: fmt.Sprintf(
@@ -771,4 +802,77 @@ func isDroppedGlobalIndexRelation(current, next *Snapshot, table string) bool {
 		foundDropped = true
 	}
 	return foundDropped
+}
+
+// detectReplicatedTableRename reports whether (current, next) performs one
+// atomic base-table rename (ALTER TABLE old RENAME TO new) within the exact
+// same distribution and routing contract while advancing SchemaGeneration by 1.
+func detectReplicatedTableRename(current, next *Snapshot) (string, string, bool) {
+	if current == nil || next == nil ||
+		len(current.replicatedTables) == 0 || len(next.replicatedTables) == 0 {
+		return "", "", false
+	}
+	oldBase := make(map[string]ReplicatedTableProfile, len(current.replicatedTables))
+	for _, entry := range current.replicatedTables {
+		prof, ok := current.replicatedTableProfileAt(entry)
+		if !ok {
+			return "", "", false
+		}
+		if prof.Relation == 1 {
+			oldBase[prof.Table] = prof
+		}
+	}
+	newBase := make(map[string]ReplicatedTableProfile, len(next.replicatedTables))
+	for _, entry := range next.replicatedTables {
+		prof, ok := next.replicatedTableProfileAt(entry)
+		if !ok {
+			return "", "", false
+		}
+		if prof.Relation == 1 {
+			newBase[prof.Table] = prof
+		}
+	}
+	var removed, added []ReplicatedTableProfile
+	for name, prof := range oldBase {
+		if _, exists := newBase[name]; !exists {
+			removed = append(removed, prof)
+		}
+	}
+	for name, prof := range newBase {
+		if _, exists := oldBase[name]; !exists {
+			added = append(added, prof)
+		}
+	}
+	if len(removed) != 1 || len(added) != 1 {
+		return "", "", false
+	}
+	oldProf, newProf := removed[0], added[0]
+	if oldProf.Table == "" || newProf.Table == "" ||
+		oldProf.Table == newProf.Table ||
+		oldProf.Table == ReplicatedCatalogTable ||
+		newProf.Table == ReplicatedCatalogTable ||
+		oldProf.Relation != 1 || newProf.Relation != 1 ||
+		oldProf.PrimaryKey != newProf.PrimaryKey ||
+		oldProf.MaxKeyBytes != newProf.MaxKeyBytes ||
+		oldProf.MaxDocumentBytes != newProf.MaxDocumentBytes ||
+		newProf.SchemaGeneration != oldProf.SchemaGeneration+1 ||
+		newProf.LogicalSchemaDigest == oldProf.LogicalSchemaDigest {
+		return "", "", false
+	}
+	oldPlace, oldOK := current.Placement(oldProf.Table)
+	newPlace, newOK := next.Placement(newProf.Table)
+	if !oldOK || !newOK ||
+		oldPlace.Distribution != newPlace.Distribution ||
+		oldPlace.TenantPath != newPlace.TenantPath ||
+		oldPlace.AffinityGroup != newPlace.AffinityGroup ||
+		!slices.Equal(oldPlace.Columns, newPlace.Columns) {
+		return "", "", false
+	}
+	if _, stillExists := next.Placement(oldProf.Table); stillExists {
+		return "", "", false
+	}
+	if _, alreadyExisted := current.Placement(newProf.Table); alreadyExisted {
+		return "", "", false
+	}
+	return oldProf.Table, newProf.Table, true
 }

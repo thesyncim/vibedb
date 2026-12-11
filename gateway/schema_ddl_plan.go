@@ -57,6 +57,7 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 		return nil, nil, err
 	}
 	noOp := indexNoOp || declarationNoOp
+	targetTable := schemaDDLTargetTable(table, sql)
 	descriptors, profiles := state.replicatedDescriptors(), state.replicatedTableProfiles()
 	sourceDescriptors := state.replicatedDescriptors()
 	var sourceProfile ReplicatedTableProfile
@@ -69,6 +70,8 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 	if sourceProfile.Table == "" {
 		return nil, nil, ErrSchemaRollout
 	}
+	expectedProfile := sourceProfile
+	expectedProfile.Table = targetTable
 	type replicaKey struct {
 		group  raftmember.GroupKey
 		node   rafttransport.NodeID
@@ -129,11 +132,11 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 		} else if !sameSchemaDDLRelationTopology(finalRelations, description.Store.Relations) {
 			return nil, nil, ErrSchemaRollout
 		}
-		expected, ok := declaredTableInfoFromDeclarations(declarations, table, sourceProfile.PrimaryKey)
+		expected, ok := declaredTableInfoFromDeclarations(declarations, targetTable, sourceProfile.PrimaryKey)
 		if !ok {
 			return nil, nil, ErrSchemaRollout
 		}
-		if err := validateSchemaDDLDescription(state, before, sourceProfile, build.Member, description, indexes, expected); err != nil {
+		if err := validateSchemaDDLDescription(state, before, expectedProfile, build.Member, description, indexes, expected); err != nil {
 			return nil, nil, err
 		}
 		descriptors[i].Command.SchemaGeneration = proof.Catalog.SchemaGeneration
@@ -144,13 +147,14 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 		return current, nil, nil
 	}
 	config, profiles, err := applySchemaDDLGlobalIndexTopology(
-		state, placement, sourceProfile, indexes, finalRelations, logical, profiles,
+		state, placement, sourceProfile, targetTable, indexes, finalRelations, logical, profiles,
 	)
 	if err != nil {
 		return nil, nil, err
 	}
+	stats := renameSchemaDDLStatistics(state.statistics.Descriptors(), table, targetTable)
 	target, err := NewSnapshotWithReplicatedTableMetadata(config, state.endpoints, state.Generation()+1, indexes,
-		state.statistics.Descriptors(), descriptors, profiles, declarations)
+		stats, descriptors, profiles, declarations)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -265,6 +269,9 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 	if sourceProfile.Table == "" {
 		return nil, true, ErrSchemaRollout
 	}
+	targetTable := schemaDDLTargetTable(table, sql)
+	expectedProfile := sourceProfile
+	expectedProfile.Table = targetTable
 	seen := make(map[replicaKey]bool, len(builds))
 	sqlDigest := sha256.Sum256([]byte(sql))
 	var logical replication.Digest
@@ -304,14 +311,14 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 		} else if !sameSchemaDDLRelationTopology(finalRelations, description.Store.Relations) {
 			return nil, true, ErrSchemaRolloutConflict
 		}
-		expected, ok := declaredTableInfoFromDeclarations(declarations, table, sourceProfile.PrimaryKey)
+		expected, ok := declaredTableInfoFromDeclarations(declarations, targetTable, sourceProfile.PrimaryKey)
 		if !ok {
 			return nil, true, ErrSchemaRollout
 		}
 		sourceDescriptor := currentDescriptor
 		sourceDescriptor.Command.SchemaGeneration = r.FromSchemaGeneration
 		sourceDescriptor.Command.RelationManifestDigest = r.FromRelationManifestDigest
-		if err := validateSchemaDDLDescription(state, sourceDescriptor, sourceProfile, build.Member, description, indexes, expected); err != nil {
+		if err := validateSchemaDDLDescription(state, sourceDescriptor, expectedProfile, build.Member, description, indexes, expected); err != nil {
 			return nil, true, err
 		}
 	}
@@ -329,13 +336,14 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 		return current, true, nil
 	}
 	config, nextProfiles, err := reconcileSchemaDDLGlobalIndexTopology(
-		state, placement, sourceProfile, indexes, finalRelations, logical, profiles,
+		state, placement, sourceProfile, targetTable, indexes, finalRelations, logical, profiles,
 	)
 	if err != nil {
 		return nil, true, err
 	}
+	stats := renameSchemaDDLStatistics(state.statistics.Descriptors(), table, targetTable)
 	target, err := NewSnapshotWithReplicatedTableMetadata(config, state.endpoints,
-		state.Generation()+1, indexes, state.statistics.Descriptors(), descriptors, nextProfiles, declarations)
+		state.Generation()+1, indexes, stats, descriptors, nextProfiles, declarations)
 	if err != nil {
 		return nil, true, err
 	}
@@ -361,6 +369,11 @@ func ResolveReplicatedSchemaDDLTable(current *Snapshot, sql string) (string, err
 	}
 	switch tree.Kind {
 	case sqlast.KindAlterTable:
+		if tree.AlterTable.IfExists {
+			if _, found := current.Placement(tree.AlterTable.Table); !found {
+				return "", nil
+			}
+		}
 		return tree.AlterTable.Table, nil
 	case sqlast.KindCreateIndex:
 		return tree.CreateIndex.Table, nil
@@ -549,10 +562,79 @@ func sameSchemaDDLRelationTopology(a, b []sqldriver.ReplicatedShardRelationIdent
 	return true
 }
 
+func schemaDDLTargetTable(table, sql string) string {
+	statement, err := sqlast.ParseStatement(sql)
+	if err != nil || statement == nil || statement.Kind != sqlast.KindAlterTable ||
+		statement.AlterTable == nil || statement.AlterTable.Action != sqlast.AlterRenameTable ||
+		statement.AlterTable.NewName == "" {
+		return table
+	}
+	return statement.AlterTable.NewName
+}
+
+func renameSchemaDDLStatistics(stats []TableStatistics, oldTable, newTable string) []TableStatistics {
+	if oldTable == newTable || len(stats) == 0 {
+		return stats
+	}
+	out := slices.Clone(stats)
+	for i := range out {
+		if out[i].Table == oldTable {
+			out[i].Table = newTable
+		}
+	}
+	return out
+}
+
+func rewriteCreateTableForeignKeyRefTable(ct *sqlast.CreateTableStmt, oldTable, newTable string) bool {
+	if ct == nil || oldTable == "" || newTable == "" || oldTable == newTable {
+		return false
+	}
+	changed := false
+	for i := range ct.ForeignKeys {
+		if ct.ForeignKeys[i].RefTable == oldTable {
+			ct.ForeignKeys[i].RefTable = newTable
+			changed = true
+		}
+	}
+	for i := range ct.Columns {
+		if ct.Columns[i].References == oldTable {
+			ct.Columns[i].References = newTable
+			changed = true
+		}
+		if ct.Columns[i].ForeignKey != nil && ct.Columns[i].ForeignKey.RefTable == oldTable {
+			ct.Columns[i].ForeignKey.RefTable = newTable
+			changed = true
+		}
+	}
+	return changed
+}
+
+func replicatedDeclarationChangedOnlyByTableRename(oldDDL, newDDL, renameOld, renameNew string) bool {
+	if oldDDL == "" || newDDL == "" || renameOld == "" || renameNew == "" || renameOld == renameNew {
+		return false
+	}
+	oldStmt, err := sqlast.ParseStatement(oldDDL)
+	if err != nil || oldStmt == nil || oldStmt.CreateTable == nil {
+		return false
+	}
+	newStmt, err := sqlast.ParseStatement(newDDL)
+	if err != nil || newStmt == nil || newStmt.CreateTable == nil {
+		return false
+	}
+	if oldStmt.CreateTable.Table != newStmt.CreateTable.Table {
+		return false
+	}
+	if !rewriteCreateTableForeignKeyRefTable(oldStmt.CreateTable, renameOld, renameNew) {
+		return false
+	}
+	return renderReplicatedCreateTable(oldStmt.CreateTable) == renderReplicatedCreateTable(newStmt.CreateTable)
+}
+
 func applySchemaDDLGlobalIndexTopology(
 	state *Snapshot,
 	placement distribution.TablePlacement,
 	sourceProfile ReplicatedTableProfile,
+	targetTable string,
 	indexes []IndexDescriptor,
 	finalRelations []sqldriver.ReplicatedShardRelationIdentity,
 	logical replication.Digest,
@@ -567,7 +649,7 @@ func applySchemaDDLGlobalIndexTopology(
 	}
 	newGlobals := make(map[string]IndexDescriptor)
 	for _, idx := range indexes {
-		if idx.Table == sourceProfile.Table && idx.Flags&IndexGlobal != 0 {
+		if idx.Table == targetTable && idx.Flags&IndexGlobal != 0 {
 			newGlobals[idx.Relation] = idx
 		}
 	}
@@ -587,6 +669,14 @@ func applySchemaDDLGlobalIndexTopology(
 			return p.Table == oldRel
 		})
 	}
+	// Rename base table placement when ALTER TABLE ... RENAME TO changes the table name.
+	if targetTable != sourceProfile.Table {
+		for i := range config.Placements {
+			if config.Placements[i].Table == sourceProfile.Table {
+				config.Placements[i].Table = targetTable
+			}
+		}
+	}
 	// Update all surviving profiles in this distribution.
 	for i := range profiles {
 		p, found := state.Placement(profiles[i].Table)
@@ -594,6 +684,9 @@ func applySchemaDDLGlobalIndexTopology(
 			return distribution.ClusterConfig{}, nil, ErrSchemaRollout
 		}
 		if p.Distribution == placement.Distribution {
+			if targetTable != sourceProfile.Table && profiles[i].Table == sourceProfile.Table {
+				profiles[i].Table = targetTable
+			}
 			profiles[i].SchemaGeneration++
 			profiles[i].LogicalSchemaDigest = logical
 			if rel, ok := relByTable[profiles[i].Table]; ok {
@@ -632,6 +725,7 @@ func reconcileSchemaDDLGlobalIndexTopology(
 	state *Snapshot,
 	placement distribution.TablePlacement,
 	sourceProfile ReplicatedTableProfile,
+	targetTable string,
 	indexes []IndexDescriptor,
 	finalRelations []sqldriver.ReplicatedShardRelationIdentity,
 	logical replication.Digest,
@@ -646,7 +740,7 @@ func reconcileSchemaDDLGlobalIndexTopology(
 	}
 	newGlobals := make(map[string]IndexDescriptor)
 	for _, idx := range indexes {
-		if idx.Table == sourceProfile.Table && idx.Flags&IndexGlobal != 0 {
+		if idx.Table == targetTable && idx.Flags&IndexGlobal != 0 {
 			newGlobals[idx.Relation] = idx
 		}
 	}
@@ -664,6 +758,18 @@ func reconcileSchemaDDLGlobalIndexTopology(
 		profiles = slices.DeleteFunc(profiles, func(p ReplicatedTableProfile) bool {
 			return p.Table == oldRel
 		})
+	}
+	if targetTable != sourceProfile.Table {
+		for i := range config.Placements {
+			if config.Placements[i].Table == sourceProfile.Table {
+				config.Placements[i].Table = targetTable
+			}
+		}
+		for i := range profiles {
+			if profiles[i].Table == sourceProfile.Table {
+				profiles[i].Table = targetTable
+			}
+		}
 	}
 	for relName, idx := range newGlobals {
 		if _, existed := oldGlobals[relName]; existed {
@@ -904,13 +1010,51 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 				if alt.IfNotExists {
 					return declarations, true, nil
 				}
-				return nil, false, ErrSchemaRollout
+				return nil, false, fmt.Errorf("%w: %q", sqldriver.ErrColumnExists, ptr)
 			}
 			ct.Columns = append(ct.Columns, alt.Column)
+		case sqlast.AlterRenameTable:
+			newName := alt.NewName
+			if table == ReplicatedCatalogTable {
+				return nil, false, sqlast.NewFeatureNotSupportedError(text, alt.Pos,
+					"ALTER TABLE RENAME TO cannot rename internal controlplane table")
+			}
+			if err := sqldriver.ValidateReplicatedUserTableName(newName); err != nil {
+				return nil, false, err
+			}
+			if newName == table {
+				return nil, false, fmt.Errorf("%w: %q", sqldriver.ErrTableExists, newName)
+			}
+			if _, exists := current.Placement(newName); exists {
+				return nil, false, fmt.Errorf("%w: %q", sqldriver.ErrTableExists, newName)
+			}
+			for _, other := range declarations {
+				if other.Table == newName {
+					return nil, false, fmt.Errorf("%w: %q", sqldriver.ErrTableExists, newName)
+				}
+			}
+			ct.Table = newName
+			rewriteCreateTableForeignKeyRefTable(ct, table, newName)
+			declarations[i].Table = newName
+			declarations[i].CreateTable = renderReplicatedCreateTable(ct)
+			for k := range declarations {
+				if k == i {
+					continue
+				}
+				otherParsed, pErr := sqlast.ParseStatement(declarations[k].CreateTable)
+				if pErr != nil || otherParsed == nil || otherParsed.CreateTable == nil {
+					continue
+				}
+				if rewriteCreateTableForeignKeyRefTable(otherParsed.CreateTable, table, newName) {
+					declarations[k].CreateTable = renderReplicatedCreateTable(otherParsed.CreateTable)
+				}
+			}
+			return declarations, false, nil
 		case sqlast.AlterDropColumn:
 			ptr := string(alt.Column.Path.AppendPointer(nil))
+			colName := strings.TrimPrefix(ptr, "/")
 			if ptr == pkPath {
-				return nil, false, fmt.Errorf("vibedb: ALTER TABLE cannot drop primary key column %q", ptr)
+				return nil, false, fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", sqldriver.ErrDependentObjects, ptr)
 			}
 			idx := findCol(ptr)
 			if idx < 0 {
@@ -921,18 +1065,21 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 			}
 			for _, index := range current.indexDescriptors() {
 				if index.Table == table && slices.Contains(index.Paths, ptr) {
-					return nil, false, fmt.Errorf("%w: cannot drop indexed column %q of table %q", sqldriver.ErrDependentObjects, strings.TrimPrefix(ptr, "/"), table)
+					return nil, false, fmt.Errorf("%w: cannot drop indexed column %q of table %q", sqldriver.ErrDependentObjects, colName, table)
 				}
+			}
+			if genCol := sqldriver.ColumnReferencedByGeneratedSQL(ct.Columns, ptr); genCol != "" {
+				return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because generated column %q depends on it", sqldriver.ErrDependentObjects, colName, table, genCol)
 			}
 			for _, fk := range ct.ForeignKeys {
 				for _, p := range fk.Columns {
 					if p != nil && string(p.AppendPointer(nil)) == ptr {
-						return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, strings.TrimPrefix(ptr, "/"), table)
+						return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, colName, table)
 					}
 				}
 			}
 			if ct.Columns[idx].ForeignKey != nil || ct.Columns[idx].References != "" {
-				return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, strings.TrimPrefix(ptr, "/"), table)
+				return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, colName, table)
 			}
 			for _, other := range declarations {
 				if other.Table == table {
@@ -946,7 +1093,7 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 					if fk.RefTable == table {
 						for _, p := range fk.RefColumns {
 							if p != nil && string(p.AppendPointer(nil)) == ptr {
-								return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because table %q references it", sqldriver.ErrDependentObjects, strings.TrimPrefix(ptr, "/"), table, other.Table)
+								return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because table %q references it", sqldriver.ErrDependentObjects, colName, table, other.Table)
 							}
 						}
 					}
@@ -955,10 +1102,84 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 					if c.ForeignKey != nil && c.ForeignKey.RefTable == table {
 						for _, p := range c.ForeignKey.RefColumns {
 							if p != nil && string(p.AppendPointer(nil)) == ptr {
-								return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because table %q references it", sqldriver.ErrDependentObjects, strings.TrimPrefix(ptr, "/"), table, other.Table)
+								return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because table %q references it", sqldriver.ErrDependentObjects, colName, table, other.Table)
 							}
 						}
 					}
+				}
+			}
+			// Enforce CHECK constraint dependencies symmetrically with the shard:
+			// checks referencing only colName are dropped with the column; checks
+			// referencing colName alongside other columns fail with 2BP01.
+			allCols := make([]string, 0, len(ct.Columns))
+			for j := range ct.Columns {
+				if ct.Columns[j].Path != nil {
+					allCols = append(allCols, strings.TrimPrefix(string(ct.Columns[j].Path.AppendPointer(nil)), "/"))
+				}
+			}
+			if chk := strings.TrimSpace(ct.Columns[idx].CheckSQL); chk != "" {
+				if refsDrop, refsOther := sqldriver.ClassifyCheckColumnDependencies(chk, colName, allCols); refsDrop && refsOther {
+					return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because a CHECK constraint depends on it", sqldriver.ErrDependentObjects, colName, table)
+				}
+			}
+			var singleOtherColChecks []int
+			for j := range ct.Columns {
+				if j == idx {
+					continue
+				}
+				chk := strings.TrimSpace(ct.Columns[j].CheckSQL)
+				if chk == "" {
+					continue
+				}
+				refsDrop, refsOther := sqldriver.ClassifyCheckColumnDependencies(chk, colName, allCols)
+				if refsDrop && refsOther {
+					return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because a CHECK constraint depends on it", sqldriver.ErrDependentObjects, colName, table)
+				}
+				if refsDrop {
+					singleOtherColChecks = append(singleOtherColChecks, j)
+				}
+			}
+			var singleTableChecks []int
+			for k, chk := range ct.CheckSQLs {
+				refsDrop, refsOther := sqldriver.ClassifyCheckColumnDependencies(strings.TrimSpace(chk), colName, allCols)
+				if refsDrop && refsOther {
+					return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because a CHECK constraint depends on it", sqldriver.ErrDependentObjects, colName, table)
+				}
+				if refsDrop {
+					singleTableChecks = append(singleTableChecks, k)
+				}
+			}
+			for _, j := range singleOtherColChecks {
+				ct.Columns[j].CheckName = ""
+				ct.Columns[j].CheckSQL = ""
+				ct.Columns[j].CheckExpr = nil
+			}
+			if len(singleTableChecks) > 0 {
+				dropSet := make(map[int]struct{}, len(singleTableChecks))
+				for _, k := range singleTableChecks {
+					dropSet[k] = struct{}{}
+				}
+				nextSQLs := make([]string, 0, len(ct.CheckSQLs)-len(singleTableChecks))
+				nextNames := make([]string, 0, len(ct.CheckNames))
+				nextExprs := make([]*sqlast.Expr, 0, len(ct.CheckConstraints))
+				for k := range ct.CheckSQLs {
+					if _, drop := dropSet[k]; drop {
+						continue
+					}
+					nextSQLs = append(nextSQLs, ct.CheckSQLs[k])
+					if k < len(ct.CheckNames) {
+						nextNames = append(nextNames, ct.CheckNames[k])
+					}
+					if k < len(ct.CheckConstraints) {
+						nextExprs = append(nextExprs, ct.CheckConstraints[k])
+					}
+				}
+				ct.CheckSQLs = nextSQLs
+				if len(ct.CheckNames) > 0 {
+					ct.CheckNames = nextNames
+				}
+				if len(ct.CheckConstraints) > 0 {
+					ct.CheckConstraints = nextExprs
 				}
 			}
 			ct.Columns = append(ct.Columns[:idx], ct.Columns[idx+1:]...)
@@ -1044,19 +1265,116 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 			if idx < 0 {
 				return nil, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
 			}
+			if ct.Columns[idx].Required && ct.Columns[idx].Type&sqlast.TypeNull == 0 {
+				return declarations, true, nil
+			}
 			ct.Columns[idx].Required = true
 			ct.Columns[idx].Type &^= sqlast.TypeNull
 		case sqlast.AlterDropNotNull:
 			ptr := string(alt.Column.Path.AppendPointer(nil))
 			if ptr == pkPath {
-				return nil, false, fmt.Errorf("vibedb: ALTER TABLE cannot drop NOT NULL on primary key column %q", ptr)
+				return nil, false, fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", sqldriver.ErrInvalidTableDefinition, ptr)
 			}
 			idx := findCol(ptr)
 			if idx < 0 {
 				return nil, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
 			}
+			if !ct.Columns[idx].Required && ct.Columns[idx].Type&sqlast.TypeNull != 0 {
+				return declarations, true, nil
+			}
 			ct.Columns[idx].Required = false
 			ct.Columns[idx].Type |= sqlast.TypeNull
+		case sqlast.AlterSetType:
+			ptr := string(alt.Column.Path.AppendPointer(nil))
+			colName := strings.TrimPrefix(ptr, "/")
+			idx := findCol(ptr)
+			if idx < 0 {
+				return nil, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
+			}
+			col := &ct.Columns[idx]
+			oldKind := col.Type &^ sqlast.TypeNull
+			newKind := alt.Column.Type &^ sqlast.TypeNull
+			usingSQL := strings.TrimSpace(alt.UsingSQL)
+			if ptr == pkPath && (oldKind != newKind || usingSQL != "") {
+				return nil, false, sqlast.NewFeatureNotSupportedError(text, alt.Pos,
+					fmt.Sprintf("ALTER TABLE cannot change data type of primary key column %q on a cluster table", colName))
+			}
+			if col.HasGenerated {
+				return nil, false, sqlast.NewFeatureNotSupportedError(text, alt.Pos,
+					fmt.Sprintf("ALTER TABLE ALTER COLUMN TYPE on generated column %q is not supported on the cluster endpoint", colName))
+			}
+			if genCol := sqldriver.ColumnReferencedByGeneratedSQL(ct.Columns, ptr); genCol != "" {
+				return nil, false, fmt.Errorf("%w: cannot alter type of column %q of table %q because generated column %q depends on it", sqldriver.ErrDependentObjects, colName, table, genCol)
+			}
+			if oldKind != newKind || usingSQL != "" {
+				for _, index := range current.indexDescriptors() {
+					if index.Table == table && index.Flags&IndexGlobal != 0 && slices.Contains(index.Paths, ptr) {
+						return nil, false, fmt.Errorf("%w: cannot alter type of globally indexed column %q of table %q", sqldriver.ErrDependentObjects, colName, table)
+					}
+				}
+				for _, fk := range ct.ForeignKeys {
+					for _, p := range fk.Columns {
+						if p != nil && string(p.AppendPointer(nil)) == ptr {
+							return nil, false, fmt.Errorf("%w: cannot alter type of column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, colName, table)
+						}
+					}
+				}
+				if col.ForeignKey != nil || col.References != "" {
+					return nil, false, fmt.Errorf("%w: cannot alter type of column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, colName, table)
+				}
+				for _, other := range declarations {
+					if other.Table == table {
+						continue
+					}
+					otherParsed, pErr := sqlast.ParseStatement(other.CreateTable)
+					if pErr != nil || otherParsed == nil || otherParsed.CreateTable == nil {
+						continue
+					}
+					for _, fk := range otherParsed.CreateTable.ForeignKeys {
+						if fk.RefTable == table {
+							for _, p := range fk.RefColumns {
+								if p != nil && string(p.AppendPointer(nil)) == ptr {
+									return nil, false, fmt.Errorf("%w: cannot alter type of column %q of table %q because table %q references it", sqldriver.ErrDependentObjects, colName, table, other.Table)
+								}
+							}
+						}
+					}
+					for _, c := range otherParsed.CreateTable.Columns {
+						if c.ForeignKey != nil && c.ForeignKey.RefTable == table {
+							for _, p := range c.ForeignKey.RefColumns {
+								if p != nil && string(p.AppendPointer(nil)) == ptr {
+									return nil, false, fmt.Errorf("%w: cannot alter type of column %q of table %q because table %q references it", sqldriver.ErrDependentObjects, colName, table, other.Table)
+								}
+							}
+						}
+					}
+				}
+			}
+			if err := sqldriver.ValidateAlterTypeCompatibility(col.Type, alt.Column.Type, usingSQL != ""); err != nil {
+				return nil, false, err
+			}
+			if (col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone) && newKind != sqlast.TypeInteger {
+				return nil, false, fmt.Errorf("%w: cannot alter type of identity/serial column %q to non-integer type", query.ErrScalarType, colName)
+			}
+			if col.HasDefault && strings.TrimSpace(col.DefaultSQL) != "" {
+				if err := sqldriver.ValidateAlterTypeDefaultCompatibility(col.DefaultSQL, alt.Column.Type); err != nil {
+					return nil, false, err
+				}
+			}
+			nextType := newKind
+			if !col.Required {
+				nextType |= sqlast.TypeNull
+			}
+			col.Type = nextType
+			col.ExactNumeric = alt.Column.ExactNumeric
+			col.SQLType = alt.Column.SQLType
+			if col.Serial != sqlast.SerialNone {
+				if strings.EqualFold(alt.Column.SQLType, "BIGINT") {
+					col.Serial = sqlast.SerialBig
+				} else if strings.EqualFold(alt.Column.SQLType, "SMALLINT") {
+					col.Serial = sqlast.SerialSmall
+				}
+			}
 		case sqlast.AlterSetDefault:
 			ptr := string(alt.Column.Path.AppendPointer(nil))
 			idx := findCol(ptr)
@@ -1064,19 +1382,29 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 				return nil, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
 			}
 			if ct.Columns[idx].HasGenerated {
-				return nil, false, fmt.Errorf("vibedb: column %q is a generated column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
+				return nil, false, fmt.Errorf("%w: column %q is a generated column and cannot have a DEFAULT", sqldriver.ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
 			}
 			if ct.Columns[idx].Identity != sqlast.IdentityNone || ct.Columns[idx].Serial != sqlast.SerialNone {
-				return nil, false, fmt.Errorf("vibedb: column %q is an identity column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
+				return nil, false, fmt.Errorf("%w: column %q is an identity column and cannot have a DEFAULT", sqldriver.ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
+			}
+			defSQL := strings.TrimSpace(alt.Column.DefaultSQL)
+			if err := sqldriver.ValidateAlterTypeDefaultCompatibility(defSQL, ct.Columns[idx].Type); err != nil {
+				return nil, false, err
 			}
 			ct.Columns[idx].HasDefault = true
 			ct.Columns[idx].DefaultExpr = alt.Column.DefaultExpr
-			ct.Columns[idx].DefaultSQL = strings.TrimSpace(alt.Column.DefaultSQL)
+			ct.Columns[idx].DefaultSQL = defSQL
 		case sqlast.AlterDropDefault:
 			ptr := string(alt.Column.Path.AppendPointer(nil))
 			idx := findCol(ptr)
 			if idx < 0 {
 				return nil, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
+			}
+			if ct.Columns[idx].HasGenerated {
+				return nil, false, fmt.Errorf("%w: column %q is a generated column and cannot drop DEFAULT", sqldriver.ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
+			}
+			if ct.Columns[idx].Identity != sqlast.IdentityNone {
+				return nil, false, fmt.Errorf("%w: column %q is an identity column and cannot drop DEFAULT", sqldriver.ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
 			}
 			ct.Columns[idx].HasDefault = false
 			ct.Columns[idx].DefaultExpr = nil
@@ -1312,10 +1640,10 @@ func renderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
 			default:
 				b.WriteString("SERIAL")
 			}
-		} else if column.Type == sqlast.TypeAny {
-			b.WriteString("ANY")
 		} else if column.SQLType != "" {
 			b.WriteString(column.SQLType)
+		} else if column.Type|sqlast.TypeNull == sqlast.TypeAny {
+			b.WriteString("ANY")
 		} else if column.ExactNumeric && column.Type&^sqlast.TypeNull == sqlast.TypeNumber {
 			b.WriteString("NUMERIC")
 		} else {
@@ -1523,10 +1851,19 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 		}
 		return -1
 	}
+	targetTable := table
 	switch tree.Kind {
 	case sqlast.KindAlterTable:
 		if tree.AlterTable.Table != table {
 			return nil, false, ErrSchemaRollout
+		}
+		if tree.AlterTable.Action == sqlast.AlterRenameTable && tree.AlterTable.NewName != "" {
+			targetTable = tree.AlterTable.NewName
+			for i := range indexes {
+				if indexes[i].Table == table {
+					indexes[i].Table = targetTable
+				}
+			}
 		}
 	case sqlast.KindCreateIndex:
 		if err := rejectReplicatedUniqueIndex(sql, tree); err != nil {
@@ -1634,7 +1971,7 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 	}
 	old := current.indexDescriptors()
 	for i := range indexes {
-		if indexes[i].Table != table || indexes[i].Flags&IndexLocal == 0 {
+		if indexes[i].Table != targetTable || indexes[i].Flags&IndexLocal == 0 {
 			continue
 		}
 		for _, before := range old {

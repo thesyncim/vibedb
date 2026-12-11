@@ -220,6 +220,24 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (driver.Res
 					ddlText = rewritten
 				}
 			}
+		case sqlast.KindAlterTable:
+			if ddlParsed.AlterTable != nil && ddlParsed.AlterTable.Action == sqlast.AlterRenameTable && s.backend != nil {
+				srcExists := true
+				if ddlParsed.AlterTable.IfExists && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
+					if snap := s.backend.Executor.catalog.Current(); snap != nil {
+						_, srcExists = snap.Placement(ddlParsed.AlterTable.Table)
+					}
+				}
+				if srcExists {
+					newName := ddlParsed.AlterTable.NewName
+					if s.backend.viewRegistry().hasRelation(newName) {
+						return driver.Result{}, fmt.Errorf("%w: relation %q already exists", driver.ErrTableExists, newName)
+					}
+					if s.backend.sequenceManager().Exists(newName) {
+						return driver.Result{}, fmt.Errorf("%w: relation %q already exists", driver.ErrTableExists, newName)
+					}
+				}
+			}
 		}
 	}
 	return driver.Result{}, s.backend.DDL(ctx, s.authority, ddlText)

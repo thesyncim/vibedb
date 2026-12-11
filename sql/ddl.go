@@ -324,6 +324,8 @@ type AlterTableStmt struct {
 	ForeignKey  *ForeignKeyDef
 	OldName     string
 	NewName     string
+	UsingExpr   *ScalarExpr
+	UsingSQL    string
 	IfNotExists bool
 	IfExists    bool
 	Pos         int

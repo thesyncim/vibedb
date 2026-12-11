@@ -184,7 +184,8 @@ func (d *Database) ValidateReplicatedSchemaCatalogTarget(
 	next := target.ReplicatedShardStore
 	if next.Binding != wantBinding || next.LogID != current.LogID ||
 		next.RelationSchemaGeneration != current.RelationSchemaGeneration+1 ||
-		next.UserTable != current.UserTable ||
+		ValidateReplicatedUserTableName(next.UserTable) != nil ||
+		next.UserPrimaryKey != current.UserPrimaryKey ||
 		target.ShardStore == nil || core.catalog.ShardStore == nil ||
 		*target.ShardStore != *core.catalog.ShardStore {
 		return ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
