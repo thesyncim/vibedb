@@ -130,7 +130,8 @@ func TestColumnarPrimaryLeafRoundTripAndZeroAlloc(t *testing.T) {
 			}
 		}
 
-		// Warm 0-alloc FindKey and DecodeProjectedInto on rows==512.
+		// Warm 0-alloc FindKey, DecodeProjectedInto, BuildColumnarPrimaryLeafPayload,
+		// and EncodeBestColumnarPrimaryLeaf on rows==512.
 		if rows == 512 {
 			targetKey := keys[333]
 			findAllocs := testing.AllocsPerRun(100, func() {
@@ -141,6 +142,24 @@ func TestColumnarPrimaryLeafRoundTripAndZeroAlloc(t *testing.T) {
 			})
 			if findAllocs != 0 {
 				t.Fatalf("expected 0 allocs/op for FindKey, got %.2f", findAllocs)
+			}
+
+			buildAllocs := testing.AllocsPerRun(50, func() {
+				if _, err := BuildColumnarPrimaryLeafPayload(keys, batch, &builder); err != nil {
+					t.Fatalf("BuildColumnarPrimaryLeafPayload: %v", err)
+				}
+			})
+			if buildAllocs != 0 {
+				t.Fatalf("expected 0 allocs/op for warm BuildColumnarPrimaryLeafPayload, got %.2f", buildAllocs)
+			}
+
+			encodeAllocs := testing.AllocsPerRun(50, func() {
+				if _, err := EncodeBestColumnarPrimaryLeaf(dst, header, keys, batch, &builder); err != nil {
+					t.Fatalf("EncodeBestColumnarPrimaryLeaf: %v", err)
+				}
+			})
+			if encodeAllocs != 0 {
+				t.Fatalf("expected 0 allocs/op for warm EncodeBestColumnarPrimaryLeaf, got %.2f", encodeAllocs)
 			}
 
 			proj := columnbatch.GetBatch()
@@ -302,4 +321,22 @@ func FuzzColumnarLeafCodec(f *testing.F) {
 			}
 		}
 	})
+}
+
+func BenchmarkBuildColumnarPrimaryLeafPayload_512(b *testing.B) {
+	keys, batch := makeTestColumnarBatch(512)
+	defer columnbatch.PutBatch(batch)
+	var builder ColumnarPrimaryLeafBuilder
+	payload, err := BuildColumnarPrimaryLeafPayload(keys, batch, &builder)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := BuildColumnarPrimaryLeafPayload(keys, batch, &builder); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
