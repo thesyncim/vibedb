@@ -151,9 +151,9 @@ func TestRecursiveCTEDefinitionPublishesSharedAndReferenceLocalRelations(t *test
 			} else {
 				join := fixture.owner.relationJoin()
 				if fixture.definition.state != cteIdle || join == nil ||
-					len(join.operands) != 2 || len(join.operands[0].spool.data) == 0 ||
-					len(join.operands[1].spool.data) == 0 ||
-					&join.operands[0].spool.data[0] == &join.operands[1].spool.data[0] {
+					len(join.operands) != 2 || join.operands[0].spool.dataBytes() == 0 ||
+					join.operands[1].spool.dataBytes() == 0 ||
+					join.operands[0].spool.firstDataBytePtr() == join.operands[1].spool.firstDataBytePtr() {
 					t.Fatal("reference-local publications do not own independent payloads")
 				}
 			}

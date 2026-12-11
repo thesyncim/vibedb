@@ -48,7 +48,7 @@ func BenchmarkSetKernel(b *testing.B) {
 			}
 			frame.intermediate.release(charge)
 			b.ReportAllocs()
-			b.SetBytes(int64(len(left.data) + len(right.data)))
+			b.SetBytes(int64(left.dataBytes() + right.dataBytes()))
 			b.ResetTimer()
 			for range b.N {
 				charge, err = executor.execute(test.op, &left, &right, &frame, nil)

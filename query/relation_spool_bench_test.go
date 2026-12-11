@@ -3,6 +3,8 @@ package query
 import (
 	"fmt"
 	"math"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -93,7 +95,7 @@ func BenchmarkRelationSpoolMaterialize(b *testing.B) {
 				b.Fatal(err)
 			}
 			frame.intermediate.release(charge)
-			sqlSink += len(spool.data)
+			sqlSink += spool.dataBytes()
 		}
 	})
 
@@ -111,7 +113,79 @@ func BenchmarkRelationSpoolMaterialize(b *testing.B) {
 				b.Fatal(err)
 			}
 			frame.intermediate.release(charge)
-			sqlSink += len(spool.data)
+			sqlSink += spool.dataBytes()
 		}
 	})
+}
+
+func BenchmarkRelationSpoolGrowNoHint(b *testing.B) {
+	// Measures dynamic growth without an upfront resultBytesUsed/rowHint
+	// (HAVING-active cursor growing from 0 bytes to ~2 MiB), capturing both
+	// B/op and retained live heap bytes.
+	stmt, err := PrepareStatement(`SELECT id, val FROM docs GROUP BY id, val HAVING COUNT(*) > 0`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer stmt.Release()
+
+	const rowCount = 2048
+	pad := strings.Repeat("x", 980)
+	idCells := make([]Cell, rowCount)
+	valCells := make([]Cell, rowCount)
+	cntCells := make([]Cell, rowCount)
+	for i := range rowCount {
+		idCells[i] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(i)}
+		valCells[i] = Cell{kind: TypeString, text: fmt.Sprintf("row-%04d-%s", i, pad)}
+		cntCells[i] = Cell{kind: TypeNumber, flag: cellInteger, word: 1, raw: []byte("1")}
+	}
+	result := Result{
+		Columns:  []ResultColumn{{Cells: idCells}, {Cells: valCells}, {Cells: cntCells}},
+		RowCount: rowCount,
+	}
+
+	// Measure retained live heap bytes for one materialized spool.
+	var probeFrame statementFrame
+	if err := probeFrame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+		b.Fatal(err)
+	}
+	runtime.GC()
+	var mBefore runtime.MemStats
+	runtime.ReadMemStats(&mBefore)
+	var probeSpool relationSpool
+	probeCharge, err := probeSpool.materialize(stmt.cursor(&result), 2, &probeFrame, nil, "probe")
+	if err != nil {
+		b.Fatal(err)
+	}
+	runtime.GC()
+	var mAfter runtime.MemStats
+	runtime.ReadMemStats(&mAfter)
+	var liveHeap float64
+	if mAfter.HeapAlloc > mBefore.HeapAlloc {
+		liveHeap = float64(mAfter.HeapAlloc - mBefore.HeapAlloc)
+	}
+	dataBytes := float64(probeSpool.dataBytes())
+	capBytes := float64(probeSpool.dataCapacity())
+	runtime.KeepAlive(&probeSpool)
+	probeFrame.intermediate.release(probeCharge)
+	probeSpool.release()
+
+	var frame statementFrame
+	if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(dataBytes))
+	b.ResetTimer()
+	for range b.N {
+		var spool relationSpool
+		charge, err := spool.materialize(stmt.cursor(&result), 2, &frame, nil, "bench grow")
+		if err != nil {
+			b.Fatal(err)
+		}
+		frame.intermediate.release(charge)
+		sqlSink += spool.dataBytes()
+	}
+	b.ReportMetric(dataBytes, "data_B")
+	b.ReportMetric(capBytes, "cap_B")
+	b.ReportMetric(liveHeap, "live_heap_B")
 }

@@ -434,10 +434,10 @@ func TestSetTreeControlAndPeakByteAccountingAreExact(t *testing.T) {
 		t.Fatal(err)
 	}
 	leftCharge := relationSpoolRetainedBytes(
-		leftSpool.rows, len(leftSpool.columns), int64(len(leftSpool.data)),
+		leftSpool.rows, len(leftSpool.columns), int64(leftSpool.dataBytes()),
 	)
 	rightCharge := relationSpoolRetainedBytes(
-		rightSpool.rows, len(rightSpool.columns), int64(len(rightSpool.data)),
+		rightSpool.rows, len(rightSpool.columns), int64(rightSpool.dataBytes()),
 	)
 	wantPeak := saturatedBytes(
 		wantControl,
@@ -540,12 +540,12 @@ func setTreeExecutorTestCapacities(e *SetTreeExecutor) setTreeExecutorCapacities
 	}
 	for slot := range e.slots {
 		result.leafColumns += cap(e.slots[slot].leaf.columns)
-		result.leafData += cap(e.slots[slot].leaf.data)
+		result.leafData += e.slots[slot].leaf.dataCapacity()
 		result.binarySlots += cap(e.slots[slot].binary.workspace.slots)
 		result.binaryEntries += cap(e.slots[slot].binary.workspace.entries)
 		result.binarySelected += cap(e.slots[slot].binary.workspace.selected)
 		result.binaryColumns += cap(e.slots[slot].binary.result.columns)
-		result.binaryData += cap(e.slots[slot].binary.result.data)
+		result.binaryData += e.slots[slot].binary.result.dataCapacity()
 	}
 	return result
 }

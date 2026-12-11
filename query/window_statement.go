@@ -1135,8 +1135,7 @@ func (w *statementWindow) bindView() {
 	}
 	w.view.columns = w.viewColumns
 	w.view.rows = w.inputSpool.rows
-	w.view.data = nil
-	w.view.plannedData = 0
+	w.view.clearData()
 }
 
 func (w *statementWindow) releaseExecution(frame *statementFrame) {
