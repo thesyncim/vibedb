@@ -544,7 +544,20 @@ func (e *Executor) queryWithProfileValidation(
 			}
 		}
 		if useGlobalIndexRead(bound) {
-			execution, indexErr := e.queryGlobalIndex(attemptContext, &q, bound, profile)
+			giBound := bound
+			if bound.requiresShardSQLRewrite() {
+				copyBound := *bound
+				copyBound.multiReason = firstPlanReason(
+					copyBound.multiReason,
+					"global-index multi-shard rewrite requires coordinator fallback",
+				)
+				if copyBound.avg != nil {
+					copyBound.aggregates = copyBound.avg.outputKinds
+					copyBound.aggHeaders = copyBound.avg.outputHeaders
+				}
+				giBound = &copyBound
+			}
+			execution, indexErr := e.queryGlobalIndex(attemptContext, &q, giBound, profile)
 			if indexErr == nil {
 				kind := execution.routeKind
 				if execution.shardsFanned > 1 && kind != distribution.RouteScatter {
@@ -555,7 +568,7 @@ func (e *Executor) queryWithProfileValidation(
 					RoutingVersion: bound.manifest.Version(), Targets: execution.baseTargets,
 				}
 				physical, planning, planErr := optimizeGlobalIndexPlan(
-					opctx, snap, bound, route, profile, execution.candidateRows,
+					opctx, snap, giBound, route, profile, execution.candidateRows,
 				)
 				if planErr != nil {
 					return nil, planErr
@@ -577,6 +590,23 @@ func (e *Executor) queryWithProfileValidation(
 					res.Observations = nativeAttempt.resultObservations()
 				}
 				return res, nil
+			}
+			if bound.requiresShardSQLRewrite() && errors.Is(indexErr, ErrDistributedPlanUnsupported) {
+				res, coordinatorErr := e.queryCoordinator(attemptContext, snap, q, prepared, profile, args)
+				if coordinatorErr == nil {
+					res.Retries = attempt
+					if nativeAttempt != nil {
+						res.Observations = nativeAttempt.resultObservations()
+					}
+					return res, nil
+				}
+				if isStaleErr(coordinatorErr) && attempt < e.maxRetry {
+					staleGen = snap.Generation()
+					attempt++
+					e.metrics.observeRetry()
+					continue
+				}
+				return nil, coordinatorErr
 			}
 			if isStaleErr(indexErr) && attempt < e.maxRetry {
 				staleGen = snap.Generation()
@@ -1069,36 +1099,45 @@ func (e *Executor) explainPrepared(ctx context.Context, snap *Snapshot, q Query,
 	}
 	bound := &boundPlan
 	if useGlobalIndexRead(bound) {
-		if bound.alwaysReason != "" || (bound.globalEmpty && bound.emptyReason != "") {
-			reason := bound.alwaysReason
+		giBound := bound
+		if bound.requiresShardSQLRewrite() {
+			copyBound := *bound
+			if copyBound.avg != nil {
+				copyBound.aggregates = copyBound.avg.outputKinds
+				copyBound.aggHeaders = copyBound.avg.outputHeaders
+			}
+			giBound = &copyBound
+		}
+		if giBound.alwaysReason != "" || (giBound.globalEmpty && giBound.emptyReason != "") {
+			reason := giBound.alwaysReason
 			if reason == "" {
-				reason = bound.emptyReason
+				reason = giBound.emptyReason
 			}
 			return nil, &PlanError{
-				Table: bound.table, Reason: reason,
+				Table: giBound.table, Reason: reason,
 				cause: ErrDistributedPlanUnsupported,
 			}
 		}
-		route, shards, indexKeys, routeErr := globalIndexExplainRoute(bound, profile)
+		route, shards, indexKeys, routeErr := globalIndexExplainRoute(giBound, profile)
 		if routeErr != nil {
 			return nil, routeErr
 		}
 		baseKind, admissionErr := admitGlobalIndexTargets(
-			len(route.Targets), bound.manifest.ShardCount(), profile,
+			len(route.Targets), giBound.manifest.ShardCount(), profile,
 		)
 		if admissionErr != nil {
 			return nil, admissionErr
 		}
 		route.Kind = baseKind
 		candidateRows := -1
-		if bound.globalEmpty {
+		if giBound.globalEmpty {
 			candidateRows = 0
-		} else if bound.globalIndex != nil &&
-			bound.globalIndex.program.metadata.Flags&IndexUnique != 0 {
+		} else if giBound.globalIndex != nil &&
+			giBound.globalIndex.program.metadata.Flags&IndexUnique != 0 {
 			candidateRows = indexKeys
 		}
 		physical, planning, planErr := optimizeGlobalIndexPlan(
-			ctx, snap, bound, route, profile, candidateRows,
+			ctx, snap, giBound, route, profile, candidateRows,
 		)
 		if planErr != nil {
 			return nil, planErr
@@ -1324,18 +1363,53 @@ func (e *Executor) dispatch(ctx context.Context, pl *plan, p Profile) (*Result, 
 	case 1:
 		return e.single(ctx, pl.calls[0], p)
 	default:
-		if _, native := e.client.(*ReplicatedSQLTransport); native {
+		_, native := e.client.(*ReplicatedSQLTransport)
+		usesRepartition := pl.repartition && (native || p.ReadPolicy != shardservice.ReadStale)
+		var savedOrder []OrderKey
+		var savedOffset, savedLimit int
+		var savedHasLimit bool
+		if usesRepartition && pl.avg != nil {
+			// Defer post-aggregation ORDER BY / LIMIT / OFFSET until after
+			// lowered (SUM, COUNT) columns are finalized into exact AVG cells.
+			savedOrder, savedOffset, savedLimit, savedHasLimit = pl.order, pl.offset, pl.limit, pl.hasLimit
+			pl.order, pl.offset, pl.limit, pl.hasLimit = nil, 0, 0, false
+		}
+		var res *Result
+		var err error
+		if native {
 			// Each native request owns a leader ReadIndex cut. Legacy transaction
 			// read fences are neither supported nor a global RF3 snapshot.
 			if pl.repartition {
-				return e.fanoutReplicatedRepartitionGrouped(ctx, pl, p)
+				res, err = e.fanoutReplicatedRepartitionGrouped(ctx, pl, p)
+			} else {
+				res, err = e.fanout(ctx, pl, p)
 			}
-			return e.fanout(ctx, pl, p)
+		} else if p.ReadPolicy == shardservice.ReadStale {
+			res, err = e.fanout(ctx, pl, p)
+		} else {
+			res, err = e.snapshotFanout(ctx, pl, p)
 		}
-		if p.ReadPolicy == shardservice.ReadStale {
-			return e.fanout(ctx, pl, p)
+		if usesRepartition && pl.avg != nil {
+			pl.order, pl.offset, pl.limit, pl.hasLimit = savedOrder, savedOffset, savedLimit, savedHasLimit
 		}
-		return e.snapshotFanout(ctx, pl, p)
+		if err != nil {
+			return nil, err
+		}
+		if usesRepartition && pl.avg != nil {
+			res.Columns, res.Rows, err = finalizeAVGColumnsAndRows(
+				res.Columns, res.Rows, pl.avg, p.withDefaults().MaxAggregateBytes,
+			)
+			if err != nil {
+				return nil, err
+			}
+			res.Rows, err = finalizeGroupedRowsWindow(
+				res.Rows, pl.order, pl.offset, pl.limit, pl.hasLimit, p.withDefaults().MaxAggregateBytes,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return res, nil
 	}
 }
 
@@ -1582,6 +1656,9 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 			columns, rows, err = mergeGroupedAggregateRows(
 				results, pl.aggregates, pl.groupKeys, p.MaxAggregateBytes,
 			)
+			if err == nil && pl.avg != nil {
+				columns, rows, err = finalizeAVGColumnsAndRows(columns, rows, pl.avg, p.MaxAggregateBytes)
+			}
 			if err == nil {
 				rows, err = finalizeGroupedRowsWindow(
 					rows, pl.order, pl.offset, pl.limit, pl.hasLimit, p.MaxAggregateBytes,
@@ -1589,9 +1666,12 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 			}
 		} else {
 			columns, rows, err = mergeAggregateRows(results, pl.aggregates, p.MaxAggregateBytes)
+			if err == nil && pl.avg != nil {
+				columns, rows, err = finalizeAVGColumnsAndRows(columns, rows, pl.avg, p.MaxAggregateBytes)
+			}
 		}
 	} else {
-		columns, rows, err = mergeRowsWindow(results, pl.order, 0, pl.limit, pl.hasLimit)
+		columns, rows, err = mergeRowsWindow(results, pl.order, pl.offset, pl.limit, pl.hasLimit)
 	}
 	if err != nil {
 		return nil, err
@@ -1807,6 +1887,12 @@ finished:
 			return nil, err
 		}
 	}
+	if pl.avg != nil {
+		columns, rows, err = finalizeAVGColumnsAndRows(columns, rows, pl.avg, p.MaxAggregateBytes)
+		if err != nil {
+			return nil, err
+		}
+	}
 	rows, err = finalizeGroupedRowsWindow(
 		rows, pl.order, pl.offset, pl.limit, pl.hasLimit, p.MaxAggregateBytes,
 	)
@@ -1845,16 +1931,22 @@ var zeroCountCellBytes = []byte{'0'}
 
 func emptyAggregateResult(pl *plan) *Result {
 	const oidJSON int32 = 114
-	columns := make([]shardservice.Column, len(pl.aggregates))
-	for i := range pl.aggregates {
-		columns[i] = shardservice.Column{Name: pl.aggHeaders[i], TypeOID: oidJSON}
+	kinds := pl.aggregates
+	headers := pl.aggHeaders
+	if pl.avg != nil {
+		kinds = pl.avg.outputKinds
+		headers = pl.avg.outputHeaders
+	}
+	columns := make([]shardservice.Column, len(kinds))
+	for i := range kinds {
+		columns[i] = shardservice.Column{Name: headers[i], TypeOID: oidJSON}
 	}
 	if len(pl.groupKeys) != 0 {
 		return &Result{Kind: shardservice.ResponseRows, Columns: columns}
 	}
-	row := make([]shardservice.Cell, len(pl.aggregates))
-	for i := range pl.aggregates {
-		if pl.aggregates[i] == sqlast.AggCount {
+	row := make([]shardservice.Cell, len(kinds))
+	for i := range kinds {
+		if kinds[i] == sqlast.AggCount {
 			row[i].Bytes = zeroCountCellBytes
 		} else {
 			row[i].Null = true

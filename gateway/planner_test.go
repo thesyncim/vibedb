@@ -251,8 +251,11 @@ func TestPreparedPlanDistributedAggregateBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Bind AVG: %v", err)
 	}
-	if err := avgBound.ValidateRoute(routeBoundPlan(t, avgBound)); !errors.Is(err, ErrDistributedPlanUnsupported) {
-		t.Fatalf("AVG validation = %v, want unsupported until SUM+COUNT projection", err)
+	if err := avgBound.ValidateRoute(routeBoundPlan(t, avgBound)); err != nil {
+		t.Fatalf("AVG validation = %v, want SUM+COUNT pushdown admission", err)
+	}
+	if avgBound.avg == nil || !slices.Equal(avgBound.aggregates, []sqlast.AggKind{sqlast.AggSum, sqlast.AggCount}) {
+		t.Fatalf("AVG lowered program = %v avg=%v, want [SUM COUNT]", avgBound.aggregates, avgBound.avg)
 	}
 
 	emptyAVG, err := snap.Prepare(context.Background(),
@@ -266,8 +269,35 @@ func TestPreparedPlanDistributedAggregateBoundary(t *testing.T) {
 	}
 	if route := routeBoundPlan(t, emptyAVGBound); route.Kind != distribution.RouteEmpty {
 		t.Fatalf("empty AVG route = %s", route.Kind)
-	} else if err := emptyAVGBound.ValidateRoute(route); !errors.Is(err, ErrDistributedPlanUnsupported) {
-		t.Fatalf("empty AVG validation = %v, want refusal rather than erased aggregate row", err)
+	} else if err := emptyAVGBound.ValidateRoute(route); err != nil {
+		t.Fatalf("empty AVG validation = %v, want emptyAggregateResult admission", err)
+	}
+
+	distinctAVG, err := snap.Prepare(context.Background(), `SELECT AVG(DISTINCT n) FROM messages`)
+	if err != nil {
+		t.Fatalf("Prepare AVG DISTINCT: %v", err)
+	}
+	distinctAVGBound, err := distinctAVG.Bind(nil)
+	if err != nil {
+		t.Fatalf("Bind AVG DISTINCT: %v", err)
+	}
+	if err := distinctAVGBound.ValidateRoute(routeBoundPlan(t, distinctAVGBound)); !errors.Is(err, ErrDistributedPlanUnsupported) {
+		t.Fatalf("AVG DISTINCT validation = %v, want unsupported", err)
+	}
+
+	emptyDistinctAVG, err := snap.Prepare(context.Background(),
+		`SELECT AVG(DISTINCT n) FROM messages WHERE tenant_id = 'a' AND tenant_id = 'b'`)
+	if err != nil {
+		t.Fatalf("Prepare empty AVG DISTINCT: %v", err)
+	}
+	emptyDistinctAVGBound, err := emptyDistinctAVG.Bind(nil)
+	if err != nil {
+		t.Fatalf("Bind empty AVG DISTINCT: %v", err)
+	}
+	if route := routeBoundPlan(t, emptyDistinctAVGBound); route.Kind != distribution.RouteEmpty {
+		t.Fatalf("empty AVG DISTINCT route = %s", route.Kind)
+	} else if err := emptyDistinctAVGBound.ValidateRoute(route); !errors.Is(err, ErrDistributedPlanUnsupported) {
+		t.Fatalf("empty AVG DISTINCT validation = %v, want refusal rather than erased aggregate row", err)
 	}
 }
 
