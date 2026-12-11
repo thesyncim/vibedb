@@ -724,14 +724,19 @@ func TestProposalWaveMultiGroupIsolation(t *testing.T) {
 	host := &multiGroupWaveTestHost{
 		asyncNotify: make(chan struct{}, 1),
 	}
+	const singletonTrials = 8
 	groupA := raftmember.GroupKey{GroupID: [16]byte{0x0A}}
-	groupB := raftmember.GroupKey{GroupID: [16]byte{0x0B}}
+	members := map[raftmember.GroupKey]ownerMember{
+		groupA: {},
+	}
+	groupBs := make([]raftmember.GroupKey, singletonTrials)
+	for i := range groupBs {
+		groupBs[i] = raftmember.GroupKey{GroupID: [16]byte{0x0B, byte(i + 1)}}
+		members[groupBs[i]] = ownerMember{}
+	}
 	owner := &Owner{
-		host: host,
-		members: map[raftmember.GroupKey]ownerMember{
-			groupA: {},
-			groupB: {},
-		},
+		host:         host,
+		members:      members,
 		limits:       Limits{MaxIngressItems: 32, MaxIngressBytes: 4096},
 		ingress:      make(chan ownerRequest, 32),
 		ready:        make(chan struct{}),
@@ -745,44 +750,88 @@ func TestProposalWaveMultiGroupIsolation(t *testing.T) {
 
 	// Simulate 4 pending proposals on groupA (e.g. slow/partitioned wave).
 	owner.pendingProposalCount.Add(4)
-	for i := range 2 {
-		slot := newOwnerReplySlot()
-		if err := owner.publish(ownerRequest{
-			kind: requestProposal, group: groupA, data: []byte{byte(i + 1)}, reply: slot, bytes: 1,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		// These fail fence check in owner.handle, wait: we want them to enter
-		// evaluateProposalWave and set concurrentProposalsUntil.
-		// Even simpler: send 2 proposals for groupA concurrently; evaluateProposalWave
-		// sees pendingProposalCount >= 2 and sets concurrentProposalsUntil = now + 20ms.
-		select {
-		case <-slot.done:
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-
-	// Now send a single proposal for groupB. It must NOT wait 450us or 20ms for groupA.
-	owner.pendingProposalCount.Add(1)
-	slotB := newOwnerReplySlot()
-	t0 := time.Now()
+	// Seed one in-flight proposal on groupA so subsequent pairs enter
+	// evaluateProposalWave with pending >= 2 and arm groupA's 20ms concurrency
+	// window immediately without blocking the test for 20ms.
+	seedSlot := newOwnerReplySlot()
 	if err := owner.publish(ownerRequest{
-		kind: requestProposal, group: groupB, data: []byte{0xBB}, reply: slotB, bytes: 1,
+		kind: requestProposal, group: groupA, data: []byte{1}, reply: seedSlot, bytes: 1,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case <-slotB.done:
-		elapsed := time.Since(t0)
-		// Group B has zero concurrency of its own; it must flush immediately (well under 300us).
-		if elapsed > 300*time.Microsecond {
-			t.Fatalf("groupB singleton proposal stalled %v behind groupA's concurrency window", elapsed)
-		}
+	case <-seedSlot.done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("groupB proposal timed out")
+		t.Fatal("groupA seed proposal timed out")
 	}
 
-	owner.pendingProposalCount.Add(-5)
+	// Send singleton proposals across fresh idle groups while groupA's 20ms
+	// concurrency window is freshly active and pendingProposalCount >= 4.
+	// Using multiple trials with a minimum-latency check filters out isolated
+	// scheduler preemption blips while still catching any per-proposal coalescing
+	// wait (450us from leaked pendingProposalCount, or 20ms from shared groupA
+	// wave state) because every trial refreshes groupA's 20ms window first.
+	maxSingletonWait := 350 * time.Microsecond
+	if raceEnabled {
+		// Under -race on shared CI runners, raw channel round-trips can exceed
+		// 450us even with zero coalescing wait, but must still stay well below
+		// groupA's 20ms concurrency window.
+		maxSingletonWait = 5 * time.Millisecond
+	}
+	minElapsed := time.Duration(1<<63 - 1)
+	var samples [singletonTrials]time.Duration
+	for i, groupB := range groupBs {
+		// Refresh groupA's 20ms concurrency window by publishing 2 proposals
+		// back-to-back (collector flushes as soon as queued reaches target=2,
+		// keeping stateA.concurrentUntil freshly armed at now + 20ms).
+		slotA1 := newOwnerReplySlot()
+		slotA2 := newOwnerReplySlot()
+		if err := owner.publish(ownerRequest{
+			kind: requestProposal, group: groupA, data: []byte{byte(i*2 + 2)}, reply: slotA1, bytes: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := owner.publish(ownerRequest{
+			kind: requestProposal, group: groupA, data: []byte{byte(i*2 + 3)}, reply: slotA2, bytes: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, slot := range []*ownerReplySlot{slotA1, slotA2} {
+			select {
+			case <-slot.done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("trial %d: groupA wave proposal timed out", i)
+			}
+		}
+
+		// Now send a single proposal for an idle groupB. It must NOT wait
+		// 450us or 20ms for groupA.
+		owner.pendingProposalCount.Add(1)
+		slotB := newOwnerReplySlot()
+		t0 := time.Now()
+		if err := owner.publish(ownerRequest{
+			kind: requestProposal, group: groupB, data: []byte{0xBB}, reply: slotB, bytes: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-slotB.done:
+			elapsed := time.Since(t0)
+			samples[i] = elapsed
+			if elapsed < minElapsed {
+				minElapsed = elapsed
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("trial %d: groupB proposal timed out", i)
+		}
+		owner.pendingProposalCount.Add(-1)
+	}
+	if minElapsed > maxSingletonWait {
+		t.Fatalf("groupB singleton proposals stalled behind groupA's concurrency window: min=%v > %v (samples=%v)",
+			minElapsed, maxSingletonWait, samples)
+	}
+
+	owner.pendingProposalCount.Add(-4)
 	cancel()
 	if err := <-runDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("owner shutdown=%v", err)

@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
@@ -97,7 +98,13 @@ func TestPageCacheShareBoundsCollectionsAndNeverRefusesOpen(t *testing.T) {
 		}
 	}()
 	const collections = 8
-	var granted int64
+	liveGrants := func() int64 {
+		var sum int64
+		for _, c := range opened {
+			sum += c.currentResidentGrant()
+		}
+		return sum
+	}
 	for i := range collections {
 		file, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("c%d.vibe", i)), os.O_RDWR|os.O_CREATE, 0o600)
 		if err != nil {
@@ -108,14 +115,14 @@ func TestPageCacheShareBoundsCollectionsAndNeverRefusesOpen(t *testing.T) {
 			t.Fatalf("collection %d open failed with the share full: %v", i, err)
 		}
 		opened = append(opened, collection)
-		grant := collection.residentGrant
+		grant := collection.currentResidentGrant()
 		if grant < minimum || grant > 64<<20 {
 			t.Fatalf("collection %d grant %d outside [%d, 64 MiB]", i, grant, minimum)
 		}
 		if grant != collection.options.ResidentBytes {
 			t.Fatalf("collection %d grant %d but arena sized %d", i, grant, collection.options.ResidentBytes)
 		}
-		granted += grant
+		granted := liveGrants()
 		if share.Used() != granted {
 			t.Fatalf("after %d collections share used %d, granted %d", i+1, share.Used(), granted)
 		}
@@ -128,17 +135,22 @@ func TestPageCacheShareBoundsCollectionsAndNeverRefusesOpen(t *testing.T) {
 			t.Fatalf("collection %d (grant %d) put: %v", i, grant, err)
 		}
 	}
-	if opened[0].residentGrant != 64<<20 || opened[1].residentGrant != 64<<20 ||
-		opened[2].residentGrant >= 64<<20 || opened[2].residentGrant < minimum {
-		t.Fatalf("expected two full grants and a shrunk third: %d %d %d",
-			opened[0].residentGrant, opened[1].residentGrant, opened[2].residentGrant)
+	if opened[0].options.ResidentBytes != 64<<20 || opened[1].options.ResidentBytes != 64<<20 ||
+		opened[2].options.ResidentBytes >= 64<<20 || opened[2].options.ResidentBytes < minimum {
+		t.Fatalf("expected two full initial grants and a shrunk third: %d %d %d",
+			opened[0].options.ResidentBytes, opened[1].options.ResidentBytes, opened[2].options.ResidentBytes)
 	}
-	for _, collection := range opened[3:] {
-		if collection.residentGrant != minimum {
-			t.Fatalf("late collection granted %d, want its minimum %d", collection.residentGrant, minimum)
+	for _, collection := range opened[:3] {
+		if grant := collection.currentResidentGrant(); grant < minimum || grant > collection.options.ResidentBytes {
+			t.Fatalf("reclaimed grant %d outside [%d, %d]", grant, minimum, collection.options.ResidentBytes)
 		}
 	}
-	if want := granted - share.Limit(); share.OverShare() != want || want <= 0 {
+	for _, collection := range opened[3:] {
+		if collection.currentResidentGrant() != minimum {
+			t.Fatalf("late collection granted %d, want its minimum %d", collection.currentResidentGrant(), minimum)
+		}
+	}
+	if want := liveGrants() - share.Limit(); share.OverShare() != want || want <= 0 {
 		t.Fatalf("grants over share %d, want %d", share.OverShare(), want)
 	}
 	for _, collection := range opened {
@@ -258,15 +270,227 @@ func TestPageCacheReclaimCleanUnderPressureAndWatermark(t *testing.T) {
 	}
 	// Warm clean read pages in the cache.
 	checkReads("warm", 200)
+	usedBefore := share.Used()
+	grantBefore := collection.currentResidentGrant()
 	reclaimed := ReclaimCleanPageCaches(share, 4<<20)
 	if reclaimed <= 0 {
 		t.Fatalf("ReclaimCleanPageCaches reclaimed %d bytes, want > 0", reclaimed)
 	}
+	if got := share.Used(); got != usedBefore-reclaimed {
+		t.Fatalf("share.Used() after reclaim = %d, want %d (usedBefore=%d reclaimed=%d)",
+			got, usedBefore-reclaimed, usedBefore, reclaimed)
+	}
+	if got := collection.currentResidentGrant(); got != grantBefore-reclaimed {
+		t.Fatalf("collection.residentGrant after reclaim = %d, want %d", got, grantBefore-reclaimed)
+	}
 	// Data must remain 100% readable after clean-page eviction.
 	checkReads("post-reclaim", 200)
 	// Triggering a memory watermark trip via ledger.Observe must invoke the reclaimer.
+	usedBeforeWatermark := share.Used()
 	ledger.Observe(ledger.Plan().TripBytes() + (1 << 20))
+	if share.Used() >= usedBeforeWatermark {
+		t.Fatalf("watermark reclaim did not reduce share.Used(): before=%d after=%d", usedBeforeWatermark, share.Used())
+	}
 	checkReads("post-watermark", 50)
+}
+
+func TestPageCacheReclaimCleanReleasesShareQuotaForSubsequentOpen(t *testing.T) {
+	options := shrinkableResidentOptions()
+	minimum := residentMinimum(t, options)
+	// Give the share room for one full 64 MiB collection plus one minimum grant.
+	ledger := residentShareTestLedger(t, uint64(64<<20+minimum)*100/30+100)
+	share := ledger.PageCache
+	options.ResidentShare = share
+	dir := t.TempDir()
+
+	file1, err := os.OpenFile(filepath.Join(dir, "c1.vibe"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file1.Close()
+	c1, err := Create(file1, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if c1 != nil {
+			_ = c1.Close()
+		}
+	}()
+	if c1.currentResidentGrant() != 64<<20 {
+		t.Fatalf("c1 initial grant = %d, want 64 MiB", c1.currentResidentGrant())
+	}
+
+	const keys = 400
+	for i := range keys {
+		if _, err := c1.Put([]byte(fmt.Sprintf("k-%05d", i)), benchDocument(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c1.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	warmC1 := func() {
+		t.Helper()
+		snap, err := c1.Snapshot()
+		if err != nil {
+			t.Fatalf("Snapshot: %v", err)
+		}
+		defer snap.Close()
+		var buf []byte
+		for i := range keys {
+			var found bool
+			buf, found, err = snap.AppendRaw(buf[:0], []byte(fmt.Sprintf("k-%05d", i)))
+			if err != nil || !found {
+				t.Fatalf("AppendRaw(%d) found=%v err=%v", i, found, err)
+			}
+		}
+	}
+
+	// First verify explicit ReclaimCleanPageCaches drops share.Used() and c1's
+	// grant while keeping c1 above its minimum floor and completely readable.
+	warmC1()
+	usedBefore := share.Used()
+	reclaimed := ReclaimCleanPageCaches(share, 1<<20)
+	if reclaimed <= 0 {
+		t.Fatalf("ReclaimCleanPageCaches reclaimed %d, want > 0", reclaimed)
+	}
+	if share.Used() != usedBefore-reclaimed {
+		t.Fatalf("share.Used() = %d, want %d", share.Used(), usedBefore-reclaimed)
+	}
+	if grant := c1.currentResidentGrant(); grant < minimum || grant != usedBefore-reclaimed {
+		t.Fatalf("c1 grant = %d, want %d (>= %d)", grant, usedBefore-reclaimed, minimum)
+	}
+
+	// Re-warm c1 so it holds clean pages again, then hold all remaining share
+	// capacity down to exactly minimum so c2 can only exceed minimum if
+	// reserveResidentAndNormalize reclaims c1's clean-page grant back to share.
+	warmC1()
+	holdBytes := max(share.Limit()-share.Used()-minimum, 0)
+	hold, err := share.ReserveAtLeast(holdBytes, holdBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer share.Release(hold)
+	if rem := share.Limit() - share.Used(); rem > minimum {
+		t.Fatalf("unexpected pre-open headroom %d > minimum %d", rem, minimum)
+	}
+
+	c1GrantBeforeOpen := c1.currentResidentGrant()
+	file2, err := os.OpenFile(filepath.Join(dir, "c2.vibe"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file2.Close()
+	c2, err := Create(file2, options)
+	if err != nil {
+		t.Fatalf("Create(c2): %v", err)
+	}
+	defer func() {
+		if c2 != nil {
+			_ = c2.Close()
+		}
+	}()
+	if c1.currentResidentGrant() >= c1GrantBeforeOpen {
+		t.Fatalf("c1 grant did not shrink during pressured c2 open: before=%d after=%d",
+			c1GrantBeforeOpen, c1.currentResidentGrant())
+	}
+	if c2.currentResidentGrant() <= minimum {
+		t.Fatalf("c2 grant = %d, want > minimum %d after reclaiming c1 clean pages",
+			c2.currentResidentGrant(), minimum)
+	}
+	wantUsed := hold + c1.currentResidentGrant() + c2.currentResidentGrant()
+	if share.Used() != wantUsed {
+		t.Fatalf("share.Used() = %d, want %d (hold=%d c1=%d c2=%d)",
+			share.Used(), wantUsed, hold, c1.currentResidentGrant(), c2.currentResidentGrant())
+	}
+	warmC1()
+
+	// Exercise concurrent reads, writes, reclaims, and open/close under -race
+	// to verify no data race, grant floor violation, or share underflow.
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for range 8 {
+			ReclaimCleanPageCaches(share, 4<<20)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 4 {
+			snap, snapErr := c1.Snapshot()
+			if snapErr != nil {
+				t.Errorf("concurrent Snapshot: %v", snapErr)
+				return
+			}
+			var buf []byte
+			for i := range 50 {
+				var found bool
+				buf, found, snapErr = snap.AppendRaw(buf[:0], []byte(fmt.Sprintf("k-%05d", i)))
+				if snapErr != nil || !found {
+					t.Errorf("concurrent AppendRaw(%d) found=%v err=%v", i, found, snapErr)
+					break
+				}
+			}
+			snap.Close()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			if _, putErr := c1.Put([]byte(fmt.Sprintf("concurrent-%03d", i)), benchDocument(i)); putErr != nil {
+				t.Errorf("concurrent Put(%d): %v", i, putErr)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 3 {
+			f, openErr := os.OpenFile(filepath.Join(dir, fmt.Sprintf("ephemeral-%d.vibe", i)), os.O_RDWR|os.O_CREATE, 0o600)
+			if openErr != nil {
+				t.Errorf("open ephemeral %d: %v", i, openErr)
+				return
+			}
+			ephemeral, createErr := Create(f, options)
+			if createErr != nil {
+				_ = f.Close()
+				t.Errorf("create ephemeral %d: %v", i, createErr)
+				return
+			}
+			if _, putErr := ephemeral.Put([]byte("e"), []byte(`{"v":1}`)); putErr != nil {
+				t.Errorf("put ephemeral %d: %v", i, putErr)
+			}
+			if closeErr := ephemeral.Close(); closeErr != nil {
+				t.Errorf("close ephemeral %d: %v", i, closeErr)
+			}
+			_ = f.Close()
+		}
+	}()
+	wg.Wait()
+
+	if grant := c1.currentResidentGrant(); grant < minimum {
+		t.Fatalf("c1 grant dropped below minimum floor: %d < %d", grant, minimum)
+	}
+	if grant := c2.currentResidentGrant(); grant < minimum {
+		t.Fatalf("c2 grant dropped below minimum floor: %d < %d", grant, minimum)
+	}
+	if got, want := share.Used(), hold+c1.currentResidentGrant()+c2.currentResidentGrant(); got != want {
+		t.Fatalf("share.Used() after concurrent churn = %d, want %d", got, want)
+	}
+
+	if err := c2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c2 = nil
+	if err := c1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c1 = nil
+	if share.Used() != hold {
+		t.Fatalf("share.Used() after closing collections = %d, want hold %d", share.Used(), hold)
+	}
 }
 
 func TestCompactOnlineRefusedOnDiskWatermark(t *testing.T) {
