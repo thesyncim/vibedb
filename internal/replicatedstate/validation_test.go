@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -722,6 +723,7 @@ func assertDigestHex(t testing.TB, name string, got [32]byte, wantHex string) {
 func FuzzCanonicalImageDigestValidationProfile(f *testing.F) {
 	f.Add("docs", []byte("a"), []byte(`{"n":1}`), false)
 	f.Add("", []byte{}, []byte{}, true)
+	f.Add("0", []byte("0"), []byte("A"), false)
 	f.Fuzz(func(t *testing.T, name string, key, value []byte, deleteMutation bool) {
 		if len(name) > 128 || len(key) > 256 || len(value) > 1024 {
 			t.Skip()
@@ -730,22 +732,33 @@ func FuzzCanonicalImageDigestValidationProfile(f *testing.F) {
 			key: bytes.Clone(key), value: bytes.Clone(value), delete: deleteMutation,
 		}}
 		beforeKey, beforeValue := bytes.Clone(overlay[0].key), bytes.Clone(overlay[0].value)
+		malformed := !deleteMutation && vibejson.Validate(value) != nil
 		first, err := canonicalImageDigest(
 			name, ValidationDeterministicMutation, testMutationValidationDigest,
 			mutationValidatorFuncs{}, nil, overlay,
 		)
-		if err != nil {
+		if malformed {
+			if !errors.Is(err, ErrSchemaProfile) {
+				t.Fatalf("first malformed canonicalImageDigest error = %v, want %v", err, ErrSchemaProfile)
+			}
+		} else if err != nil {
 			t.Fatal(err)
 		}
 		second, err := canonicalImageDigest(
 			name, ValidationDeterministicMutation, testMutationValidationDigest,
 			mutationValidatorFuncs{}, nil, overlay,
 		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if first != second {
-			t.Fatalf("nondeterministic digest: %x != %x", first, second)
+		if malformed {
+			if !errors.Is(err, ErrSchemaProfile) {
+				t.Fatalf("second malformed canonicalImageDigest error = %v, want %v", err, ErrSchemaProfile)
+			}
+		} else {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first != second {
+				t.Fatalf("nondeterministic digest: %x != %x", first, second)
+			}
 		}
 		if !bytes.Equal(overlay[0].key, beforeKey) || !bytes.Equal(overlay[0].value, beforeValue) {
 			t.Fatal("canonical image digest mutated its overlay")

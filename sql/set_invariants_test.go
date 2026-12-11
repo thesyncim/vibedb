@@ -242,8 +242,16 @@ func checkSetTailInvariants(
 			if term.Output == 0 && deferred && term.Name != "" {
 				continue
 			}
-			if term.Output <= 0 || term.Output > len(outputs) ||
-				term.Name != outputs[term.Output-1].Name {
+			if term.Output <= 0 || term.Output > len(outputs) {
+				t.Fatalf("set ORDER BY[%d] output %d is outside [1,%d]: %+v", i, term.Output, len(outputs), term)
+			}
+			if term.Name == "" {
+				if outputs[term.Output-1].Deferred {
+					t.Fatalf("set positional ORDER BY[%d] targets deferred output: %+v", i, term)
+				}
+				continue
+			}
+			if term.Name != outputs[term.Output-1].Name {
 				t.Fatalf("set ORDER BY[%d] does not name a first-operand output: %+v", i, term)
 			}
 		}

@@ -82,6 +82,9 @@ func FuzzParseSQL(f *testing.F) {
 			`CASE kind WHEN 'a' THEN 1 WHEN ? THEN 2 END FROM docs`,
 		`SELECT * FROM t`,
 		`SELECT a + 1 AS computed FROM t ORDER BY computed`,
+		`VALUES('',TRUE)ORDER BY 1`,
+		`SELECT SUM(A)FROM A HAVING COUNT(*)`,
+		`WITH q AS(SELECT A FROM A)SELECT 0 FROM q ,A000`,
 		`(((((((((((`,
 		`SELECT a FROM t WHERE b = '`,
 		`SELECT a FROM t WHERE m @> {`,
@@ -274,7 +277,7 @@ func checkStatementInvariantsScoped(
 			}
 			seen += ref.Query.Params
 		case RelationCTE:
-			if ref.Name == "" || ref.Query == nil || ref.UnresolvedCTE.Kind != CTEReferenceNone || i != 0 || len(s.From) != 1 {
+			if ref.Name == "" || ref.Query == nil || ref.UnresolvedCTE.Kind != CTEReferenceNone {
 				t.Fatalf("From[%d] has invalid CTE payload: %+v", i, ref)
 			}
 			if ref.Lateral != nil {
@@ -618,11 +621,28 @@ func checkScalarInvariants(t *testing.T, s *SelectStmt, e *ScalarExpr, outer *La
 		t.Fatalf("non-CAST scalar retained typed-constant marker: %+v", e)
 	}
 	switch e.Kind {
-	case ScalarPath, ScalarAggregate:
+	case ScalarPath:
 		if e.Path == nil || e.Left != nil || e.Right != nil {
-			t.Fatalf("scalar dependency has invalid payload: %+v", e)
+			t.Fatalf("scalar path has invalid payload: %+v", e)
 		}
 		checkPath(t, s, e.Path, outer)
+		return 0
+	case ScalarAggregate:
+		if e.Agg == AggNone || e.Left != nil || e.Right != nil {
+			t.Fatalf("scalar aggregate has invalid payload: %+v", e)
+		}
+		if e.Path == nil {
+			if e.Agg != AggCount {
+				t.Fatalf("scalar aggregate without path is not COUNT(*): %+v", e)
+			}
+			return 0
+		}
+		checkPath(t, s, e.Path, outer)
+		return 0
+	case ScalarScore:
+		if e.Path != nil || e.Left != nil || e.Right != nil {
+			t.Fatalf("scalar SCORE() has invalid payload: %+v", e)
+		}
 		return 0
 	case ScalarLiteral:
 		if e.Path != nil || e.Left != nil || e.Right != nil {

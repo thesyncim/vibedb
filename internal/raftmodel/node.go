@@ -28,15 +28,16 @@ type Node struct {
 	// StableStore (see FreezeStorage).
 	frozen *frozenStorage
 
-	phase      Phase
-	ready      raft.Ready
-	readyID    uint64
-	readySeq   uint64
-	messagePos int
-	entryPos   int
-	readPos    int
-	failure    error
-	published  Publication
+	phase              Phase
+	ready              raft.Ready
+	readyID            uint64
+	readySeq           uint64
+	messagePos         int
+	entryPos           int
+	readPos            int
+	snapshotBaseProbes []snapshotBaseProbe
+	failure            error
+	published          Publication
 
 	membershipTransitionContext bool
 
@@ -78,6 +79,11 @@ type Node struct {
 	// stamps is the leader-side commit-clock projection that lets an entry
 	// carry a compact delta instead of an absolute stamp.
 	stamps entryStampProjection
+}
+
+type snapshotBaseProbe struct {
+	to   uint64
+	term uint64
 }
 
 // ElectionInput identifies one protocol edge that can begin or support a
@@ -319,7 +325,7 @@ func newNode(
 	frozen := &frozenStorage{}
 	recovery := recoveryStorage{
 		StableStore: stable, confState: cloneConfState(pub.ConfState),
-		commitFloor: pub.Applied, async: async, frozen: frozen,
+		commitFloor: pub.Applied, frozen: frozen,
 	}
 	cfg := NewConfig(id, recovery, pub.Applied)
 	if async {
@@ -638,6 +644,7 @@ func (n *Node) CaptureReady() (bool, error) {
 	n.messagePos = 0
 	n.entryPos = 0
 	n.readPos = 0
+	n.snapshotBaseProbes = n.snapshotBaseProbes[:0]
 	n.readyFromInput = false
 	n.pendingInputCalls = 0
 	n.pendingInputUnits = 0
@@ -689,8 +696,20 @@ func (n *Node) SendNextMessage(send func(*pb.Message) error) (bool, error) {
 		return false, errors.New("raftmodel: nil message sink")
 	}
 	message := n.ready.Messages[n.messagePos]
+	var baseProbe snapshotBaseProbe
+	if message.GetType() == pb.MsgSnap {
+		probe, err := n.snapshotBaseProbe(message)
+		if err != nil {
+			return false, err
+		}
+		baseProbe = snapshotBaseProbe{to: message.GetTo(), term: message.GetTerm()}
+		message = probe
+	}
 	if err := send(message); err != nil {
 		return false, fmt.Errorf("raftmodel: send Ready %d message %d: %w", n.readyID, n.messagePos, err)
+	}
+	if baseProbe.to != 0 {
+		n.snapshotBaseProbes = append(n.snapshotBaseProbes, baseProbe)
 	}
 	n.messagePos++
 	return true, nil
@@ -730,10 +749,62 @@ func (n *Node) DrainMessages(send func(*pb.Message) error) error {
 func (n *Node) validateOutboundMessages() error {
 	for _, message := range n.ready.Messages {
 		if message.GetType() == pb.MsgSnap {
-			return &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+			if _, err := n.snapshotBaseProbe(message); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// snapshotBaseProbe validates that an outbound MsgSnap carries only the local
+// metadata-only immutable base snapshot (empty Data, matching FirstIndex-1 and
+// its Term) and converts it into an ordinary empty MsgApp base probe. No
+// snapshot bytes or ConfState ever reach transport; AdvanceReady clears the
+// snapshot pause with SnapshotFailure so only a real AppendEntries response
+// from the peer can advance Match.
+func (n *Node) snapshotBaseProbe(message *pb.Message) (*pb.Message, error) {
+	if message == nil || message.GetType() != pb.MsgSnap ||
+		message.GetFrom() != n.id || message.GetTo() == raft.None ||
+		message.GetTo() == n.id || raft.IsLocalMsgTarget(message.GetTo()) ||
+		message.GetTerm() == 0 || message.GetTerm() == math.MaxUint64 ||
+		len(message.ProtoReflect().GetUnknown()) != 0 {
+		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+	}
+	snapshot := message.GetSnapshot()
+	if snapshot == nil || len(snapshot.GetData()) != 0 {
+		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+	}
+	if err := validateSnapshotEnvelope(snapshot); err != nil {
+		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+	}
+	metadata := snapshot.GetMetadata()
+	if metadata.GetTerm() > message.GetTerm() {
+		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+	}
+	first, err := n.stable.FirstIndex()
+	if err != nil || first <= 1 {
+		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+	}
+	base := first - 1
+	baseTerm, err := n.stable.Term(base)
+	if err != nil || baseTerm == 0 || baseTerm == math.MaxUint64 {
+		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+	}
+	if metadata.GetIndex() != base || metadata.GetTerm() != baseTerm {
+		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+	}
+	from, to, term := message.GetFrom(), message.GetTo(), message.GetTerm()
+	index, logTerm := base, baseTerm
+	return &pb.Message{
+		Type:    pb.MsgApp.Enum(),
+		From:    &from,
+		To:      &to,
+		Term:    &term,
+		Index:   &index,
+		LogTerm: &logTerm,
+		Commit:  &index,
+	}, nil
 }
 
 // InstallSnapshot installs the Ready snapshot, if present, before any suffix
@@ -1169,6 +1240,19 @@ func (n *Node) AdvanceReady() error {
 		return err
 	}
 	n.raw.Advance(n.ready)
+	if len(n.snapshotBaseProbes) != 0 {
+		status := n.raw.BasicStatus()
+		if status.RaftState == raft.StateLeader {
+			for _, probe := range n.snapshotBaseProbes {
+				if status.GetTerm() == probe.term {
+					// No snapshot was transferred. Clear its pause without asserting
+					// that the peer installed anything; its append response is the sole proof.
+					n.raw.ReportSnapshot(probe.to, raft.SnapshotFailure)
+				}
+			}
+		}
+		n.snapshotBaseProbes = n.snapshotBaseProbes[:0]
+	}
 	n.observeCommitAdvancement()
 	n.ready = raft.Ready{}
 	n.readyID = 0
@@ -2002,29 +2086,21 @@ type recoveryStorage struct {
 	StableStore
 	confState   *pb.ConfState
 	commitFloor uint64
-	async       bool
 	frozen      *frozenStorage
 }
 
-// Snapshot is unavailable through the RawNode recovery view on a synchronous
-// node: NewNode has already consumed the durable snapshot before wrapping the
-// store, and the synchronous runtime has no mechanism to transfer or
-// acknowledge one (see the HasSnapshot guard in Runtime.DriveReady).
-//
-// A pipelined node instead advertises a metadata-only snapshot describing the
-// live immutable base (StableStore's current FirstIndex-1), with no Data.
+// Snapshot advertises a metadata-only snapshot describing the live immutable
+// base (StableStore's current FirstIndex-1 and its Term), with no Data.
 // This lets Raft's internal sendAppend proceed past ErrSnapshotTemporarilyUnavailable
-// when a peer's progress falls below FirstIndex, which is required for
-// pipelinedRuntime.sendSnapshotBaseProbe to ever run: that method locally
-// intercepts the resulting MsgSnap and converts it into an ordinary MsgApp
-// probe, so the snapshot's Data and ConfState are never transferred to the
-// peer or trusted as a real installation - only Metadata.Index/Term reach the
-// wire. Without this, a peer whose progress regresses below the base (e.g.
-// after a restart) can never resume: Raft silently stops sending it anything.
+// when a peer's progress falls below FirstIndex (for example after a restart or
+// when a partitioned follower bumps term and triggers a probe below FirstIndex).
+// Both synchronous Node.SendNextMessage and pipelined
+// Node.SendPipelinedSnapshotBaseProbe locally intercept the resulting MsgSnap,
+// verify it is solely the metadata-only base, convert it into an ordinary
+// empty MsgApp probe, and report SnapshotFailure without transferring snapshot
+// bytes or ConfState. Without this, a peer whose progress regresses below the
+// base can permanently wedge replication.
 func (s recoveryStorage) Snapshot() (*pb.Snapshot, error) {
-	if !s.async {
-		return nil, raft.ErrSnapshotTemporarilyUnavailable
-	}
 	first, err := s.FirstIndex()
 	if err != nil || first == 0 {
 		return nil, raft.ErrSnapshotTemporarilyUnavailable

@@ -18,6 +18,7 @@ func FuzzSetExpressionAST(f *testing.F) {
 		`SELECT id FROM one UNION ALL DISTINCT SELECT id FROM two`,
 		`((((SELECT id FROM one))))`,
 		"SELECT \"café\" AS id FROM one\nINTERSECT ALL\nVALUES (1)",
+		`VALUES('',TRUE)ORDER BY 1`,
 	}
 	for _, seed := range seeds {
 		f.Add(seed)

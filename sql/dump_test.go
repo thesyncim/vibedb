@@ -676,5 +676,7 @@ func dumpOperand(b *strings.Builder, o Operand) {
 		fmt.Fprintf(b, "excluded.%q", o.Text)
 	case OperandExpression:
 		b.WriteString("<expression>")
+	case OperandDefault:
+		b.WriteString("default")
 	}
 }

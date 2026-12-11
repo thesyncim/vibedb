@@ -603,3 +603,58 @@ func TestRejectsDefinitionsTheEngineCannotEnforce(t *testing.T) {
 		{"ALTER primary key", `ALTER TABLE t ADD COLUMN other TEXT PRIMARY KEY`, -1, "changing document identity"},
 	})
 }
+
+func TestInsertValuesRejectsSourceDependentExpressionsAndPreservesValidOnes(t *testing.T) {
+	runDMLRejections(t, []dmlRejection{
+		{"bare column ref", `INSERT INTO A(A,B)VALUES('',A)`, strings.LastIndex(`INSERT INTO A(A,B)VALUES('',A)`, "A"), "column references are not allowed in INSERT VALUES"},
+		{"column ref in arithmetic", `INSERT INTO t (a, b) VALUES (1, 2 + b)`, strings.LastIndex(`INSERT INTO t (a, b) VALUES (1, 2 + b)`, "b"), "column references are not allowed in INSERT VALUES"},
+		{"column ref in function", `INSERT INTO t (a, b) VALUES (1, UPPER(a))`, strings.LastIndex(`INSERT INTO t (a, b) VALUES (1, UPPER(a))`, "a"), "column references are not allowed in INSERT VALUES"},
+		{"column ref with on conflict", `INSERT INTO t (a, b) VALUES (1, a) ON CONFLICT DO UPDATE SET b = EXCLUDED.b`, strings.Index(`INSERT INTO t (a, b) VALUES (1, a) ON CONFLICT DO UPDATE SET b = EXCLUDED.b`, "1, a") + 3, "column references are not allowed in INSERT VALUES"},
+		{"aggregate in values", `INSERT INTO t (a, b) VALUES (1, COUNT(*))`, strings.Index(`INSERT INTO t (a, b) VALUES (1, COUNT(*))`, "COUNT"), "aggregate functions are not allowed in INSERT VALUES"},
+		{"score in values", `INSERT INTO t (a, b) VALUES (1, SCORE())`, strings.Index(`INSERT INTO t (a, b) VALUES (1, SCORE())`, "SCORE"), "SCORE() is not allowed in INSERT VALUES"},
+		{"subquery in case", `INSERT INTO t (a, b) VALUES (1, CASE WHEN EXISTS (SELECT 1 FROM u) THEN 1 ELSE 0 END)`, strings.Index(`INSERT INTO t (a, b) VALUES (1, CASE WHEN EXISTS (SELECT 1 FROM u) THEN 1 ELSE 0 END)`, "EXISTS"), "subqueries are not supported in INSERT VALUES"},
+		{"subquery in scalar predicate", `INSERT INTO t (a, b) VALUES (1, (NOT EXISTS (SELECT 1 FROM u)))`, strings.Index(`INSERT INTO t (a, b) VALUES (1, (NOT EXISTS (SELECT 1 FROM u)))`, "EXISTS"), "subqueries are not supported in INSERT VALUES"},
+	})
+
+	valid := []struct {
+		src        string
+		wantParams int
+		wantKinds  []OperandKind
+	}{
+		{
+			src:        `INSERT INTO t (a, b, c, d) VALUES (1 + 2, UPPER('a'), DEFAULT, ?)`,
+			wantParams: 1,
+			wantKinds:  []OperandKind{OperandExpression, OperandExpression, OperandDefault, OperandParam},
+		},
+		{
+			src:        `INSERT INTO t (a, b, c) VALUES (? + 1, LOWER(?), 'x' || 'y') ON CONFLICT DO UPDATE SET b = EXCLUDED.b`,
+			wantParams: 2,
+			wantKinds:  []OperandKind{OperandExpression, OperandExpression, OperandExpression},
+		},
+		{
+			src:        `INSERT INTO t (a, b) VALUES (CASE WHEN 1 = 1 THEN 'ok' ELSE 'no' END, (1 = 2))`,
+			wantParams: 0,
+			wantKinds:  []OperandKind{OperandExpression, OperandExpression},
+		},
+	}
+	var p Parser
+	for _, tc := range valid {
+		var stmt Statement
+		if err := p.ParseStatement(&stmt, tc.src); err != nil {
+			t.Fatalf("ParseStatement(%q) error = %v", tc.src, err)
+		}
+		checkAnyStatement(t, &stmt)
+		if stmt.Params() != tc.wantParams {
+			t.Fatalf("ParseStatement(%q) params = %d, want %d", tc.src, stmt.Params(), tc.wantParams)
+		}
+		gotValues := stmt.Insert.Rows[0].Values
+		if len(gotValues) != len(tc.wantKinds) {
+			t.Fatalf("ParseStatement(%q) len(Values) = %d, want %d", tc.src, len(gotValues), len(tc.wantKinds))
+		}
+		for i, wantKind := range tc.wantKinds {
+			if gotValues[i].Kind != wantKind {
+				t.Fatalf("ParseStatement(%q) Values[%d].Kind = %d, want %d", tc.src, i, gotValues[i].Kind, wantKind)
+			}
+		}
+	}
+}

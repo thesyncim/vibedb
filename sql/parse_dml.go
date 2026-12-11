@@ -1081,10 +1081,15 @@ func (p *Parser) parseInsertRow() (InsertRow, error) {
 					return row, err
 				}
 				if scalarContinues(p.tok) {
+					pendingBase := len(p.pending)
 					lit := p.newScalar(ScalarLiteral, value.Pos)
 					lit.Value = value
 					expr, err := p.continueScalarExpression(lit, scalarSelect)
+					p.pending = p.pending[:pendingBase]
 					if err != nil {
+						return row, err
+					}
+					if err := p.validateInsertValueScalarExpression(expr); err != nil {
 						return row, err
 					}
 					if row.Exprs == nil {
@@ -1097,8 +1102,13 @@ func (p *Parser) parseInsertRow() (InsertRow, error) {
 				}
 				continue
 			}
+			pendingBase := len(p.pending)
 			expr, err := p.parseScalarExpression(scalarSelect)
+			p.pending = p.pending[:pendingBase]
 			if err != nil {
+				return row, err
+			}
+			if err := p.validateInsertValueScalarExpression(expr); err != nil {
 				return row, err
 			}
 			switch expr.Kind {
@@ -1146,6 +1156,71 @@ func (p *Parser) parseInsertRow() (InsertRow, error) {
 	values[0] = document
 	row.Values = values
 	return row, nil
+}
+
+// validateInsertValueScalarExpression ensures an INSERT ... VALUES (...) item
+// is source-independent: no column/path references, aggregates, SCORE(), or
+// subqueries may appear because a VALUES row has no input relation.
+func (p *Parser) validateInsertValueScalarExpression(expr *ScalarExpr) error {
+	if expr == nil {
+		return nil
+	}
+	switch expr.Kind {
+	case ScalarPath:
+		return p.errAt(expr.Pos, "column references are not allowed in INSERT VALUES")
+	case ScalarAggregate:
+		return p.errAt(expr.Pos, "aggregate functions are not allowed in INSERT VALUES")
+	case ScalarScore:
+		return p.errAt(expr.Pos, "SCORE() is not allowed in INSERT VALUES")
+	}
+	if err := p.validateInsertValueScalarExpression(expr.Left); err != nil {
+		return err
+	}
+	if err := p.validateInsertValueScalarExpression(expr.Right); err != nil {
+		return err
+	}
+	for i := range expr.Whens {
+		if err := p.validateInsertValuePredicateExpression(expr.Whens[i].Predicate); err != nil {
+			return err
+		}
+		if err := p.validateInsertValueScalarExpression(expr.Whens[i].Match); err != nil {
+			return err
+		}
+		if err := p.validateInsertValueScalarExpression(expr.Whens[i].Result); err != nil {
+			return err
+		}
+	}
+	return p.validateInsertValueScalarExpression(expr.Else)
+}
+
+func (p *Parser) validateInsertValuePredicateExpression(expr *Expr) error {
+	if expr == nil {
+		return nil
+	}
+	if expr.Subquery != nil {
+		return newFeatureNotSupportedError(
+			p.lx.src, expr.Pos,
+			"subqueries are not supported in INSERT VALUES; compute the value before the mutation",
+		)
+	}
+	if expr.Agg != AggNone {
+		return p.errAt(expr.Pos, "aggregate functions are not allowed in INSERT VALUES")
+	}
+	if expr.Path != nil || expr.RightPath != nil {
+		return p.errAt(expr.Pos, "column references are not allowed in INSERT VALUES")
+	}
+	if err := p.validateInsertValueScalarExpression(expr.ScalarLeft); err != nil {
+		return err
+	}
+	if err := p.validateInsertValueScalarExpression(expr.ScalarRight); err != nil {
+		return err
+	}
+	for _, child := range expr.Kids {
+		if err := p.validateInsertValuePredicateExpression(child); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // parseDocumentOperand reads a whole JSON document.
