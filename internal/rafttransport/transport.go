@@ -588,8 +588,10 @@ type OrdinaryTransport struct {
 	byNodeSnap atomic.Pointer[map[NodeID]*ordinaryPeer]
 	workerWG   sync.WaitGroup
 
-	// mu serializes cold control-plane peer membership changes.
-	mu sync.Mutex
+	// mu serializes cold control-plane peer membership changes and workerWG
+	// admission shutdown (workersClosed).
+	mu            sync.Mutex
+	workersClosed bool
 	// epoch anchors PingIdlePeers' times on the monotonic clock of the pulse
 	// that calls it. pingScratch is reused under mu by PingIdlePeers.
 	epoch       time.Time
@@ -755,13 +757,19 @@ func (transport *OrdinaryTransport) Run(parent context.Context) error {
 		transport.cancel(cause)
 	}
 
-	// Keep one supervisor counted while the transport is running.  This makes
-	// WaitGroup.Add safe for AddPeer racing with Run's wait, including a
-	// genuinely empty node whose first peer arrives later.
+	// Keep one supervisor counted while the transport is running. It seals
+	// workersClosed under transport.mu before decrementing workerWG so AddPeer
+	// can never call workerWG.Add concurrently with workerWG.Wait returning,
+	// including when parent cancels directly or on a genuinely empty node whose
+	// first peer arrives later.
 	transport.workerWG.Add(1)
 	go func() {
-		defer transport.workerWG.Done()
 		<-transport.ctx.Done()
+		transport.mu.Lock()
+		transport.workersClosed = true
+		transport.state.Store(transportClosed)
+		transport.mu.Unlock()
+		transport.workerWG.Done()
 	}()
 	for _, peer := range transport.peers {
 		transport.startPeerLocked(peer)
@@ -794,6 +802,7 @@ func (transport *OrdinaryTransport) Close() error {
 			transport.cancel(ErrTransportClosed)
 			close(transport.started)
 			transport.mu.Lock()
+			transport.workersClosed = true
 			for _, peer := range transport.peers {
 				peer.cancel()
 			}
@@ -851,7 +860,7 @@ func (transport *OrdinaryTransport) AddPeer(node NodeID) error {
 		}
 		return nil
 	}
-	if transport.state.Load() == transportClosed || context.Cause(transport.ctx) != nil {
+	if transport.workersClosed || transport.state.Load() == transportClosed || context.Cause(transport.ctx) != nil {
 		transport.mu.Unlock()
 		return ErrTransportClosed
 	}
@@ -874,7 +883,7 @@ func (transport *OrdinaryTransport) AddPeer(node NodeID) error {
 		transport.enableGlobalBytesLocked()
 	}
 	transport.publishByNodeLocked()
-	if transport.state.Load() == transportRunning {
+	if transport.state.Load() == transportRunning && !transport.workersClosed {
 		transport.startPeerLocked(peer)
 	}
 	transport.mu.Unlock()
@@ -1068,7 +1077,7 @@ func (transport *OrdinaryTransport) peerCapacityAvailableLocked() bool {
 }
 
 func (transport *OrdinaryTransport) startPeerLocked(peer *ordinaryPeer) {
-	if peer == nil {
+	if peer == nil || transport.workersClosed {
 		return
 	}
 	peer.mu.Lock()
