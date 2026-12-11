@@ -444,7 +444,7 @@ func TestCoordinatorQueryOutputArenaPacking(t *testing.T) {
 				t.Fatalf("materializeCoordinatorRows: len=%d err=%v", len(rows), err)
 			}
 		})
-		if allocs > 5 {
+		if !raceDetectorEnabled && allocs > 5 {
 			t.Fatalf("materializeCoordinatorRows allocs/op = %.1f, want <= 5 (O(1))", allocs)
 		}
 	}
