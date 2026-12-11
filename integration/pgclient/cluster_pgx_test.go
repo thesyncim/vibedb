@@ -174,15 +174,19 @@ func TestPGXClusterEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A block whose COMMIT the shard refuses for its data aborts with the
-	// violation, writes nothing, and leaves the connection usable.
+	// A statement inside a block that violates NOT NULL fails immediately at
+	// Exec with 23502, rolls back with nothing written, and leaves the
+	// connection usable.
 	tx, err = conn.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustTxExec(t, ctx, tx, `INSERT INTO ledger (id, account, amount) VALUES ($1, $2, $3)`, "blk-1", "acct-0", int64(1))
-	mustTxExec(t, ctx, tx, `INSERT INTO accounts (id, balance) VALUES ($1, $2)`, "blk-no-owner", int64(1))
-	expectCode(t, "COMMIT refused for NOT NULL", "23502", tx.Commit(ctx))
+	_, err = tx.Exec(ctx, `INSERT INTO accounts (id, balance) VALUES ($1, $2)`, "blk-no-owner", int64(1))
+	expectCode(t, "NOT NULL inside BEGIN", "23502", err)
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger WHERE id = 'blk-1'`, 0)
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM accounts WHERE id = 'blk-no-owner'`, 0)
 

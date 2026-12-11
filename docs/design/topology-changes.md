@@ -130,13 +130,16 @@ Source progress (capture descriptor, artifacts, tail, certificate, prune
 cursor) is stored only on the members that executed the source actions. The
 member whose capture the first BuildArtifacts reads becomes the evidence owner
 (slot 4). From then on the source is observed only through the owner, and
-every source action is sent to the owner. Before that, the observer uses the
-leader's cut. Each pass, before it replays or observes, the controller sends
-an unjournaled restore to every source member; the leader, if it is not the
-owner, hands leadership to the owner (`TransferSplitSourceLeadership`, which
-needs the leader's fence and a caught-up owner). A refused or lost restore is
-offered again on the next pass. A seal is not decided while the source holds
-an open distributed transaction, which the ownership transition refuses.
+every source action is sent to the owner. Before an owner is pinned (and during
+source leadership handoff or failover), `selectSourceCut` calls
+`SelectSourceLeaderReplica` to pick the highest-term elected Raft leader so a
+stale deposed leader from an older term is never chosen. Each pass, before it
+replays or observes, the controller sends an unjournaled restore to every
+source member; the leader, if it is not the owner, hands leadership to the
+owner (`TransferSplitSourceLeadership`, which needs the leader's fence and a
+caught-up owner). A refused or lost restore is offered again on the next pass.
+A seal is not decided while the source holds an open distributed transaction,
+which the ownership transition refuses.
 
 Admission of an ownership transition (a split seal or a replica-move step)
 or a schema transition reads only applied state, so an entry already in the
@@ -273,10 +276,13 @@ bytes. Child roots follow the shard's rule,
   recipe and travel through capture, artifacts, tail, child activation, and
   retained pruning; a plan, capture, or child stage whose recipe routes fewer
   relations than the shard store owns is refused before any state moves. The
-  split-capture collection is sized for the largest relation bundle (59
-  relations), because its limits are frozen at first activation while a
-  schema change may add relations: 16,989,184 bytes of recovery journal per
-  shard, 207,872 more than a single relation needs.
+  hidden split-capture collection is created lazily and attached to the
+  `CheckpointGroup` only on first split-capture or schema-capture activation
+  (or non-empty capture snapshot install) with right-sized cache options
+  (`replicatedCaptureDurableOptions`) and no `.rjournal` on WAL-backed shards
+  (`DurabilityBufferedVisible`, `SealedRecoveryJournalBytes = 0`). Once
+  materialized, its record limits remain sized for the largest relation bundle
+  (59 relations) so later schema changes can add relations safely.
 - A plan intent is at most 40 KiB and repeats each child replica's relation
   identities, so it grows with the source's relation count (24 KiB for three
   relations). A source whose intent does not fit is refused before
@@ -302,27 +308,30 @@ bytes. Child roots follow the shard's rule,
   its root's entry. A non-retained child is derived on demand from the
   catalog ([split-child sources](#split-child-sources)) when its root carries
   `"descendant_roots": "nested"`. `vibedb cluster dev` sets it on node-log
-  clusters; `CREATE TABLE` does not. `vibedb-shard` registers an adopted
+  clusters (including tables created via `CREATE TABLE` on `cluster dev`);
+  non-node-log clusters do not. `vibedb-shard` registers an adopted
   child's schema generation and donor services at adoption, so the child is a
   split source, a schema-install target, and a replica-move source without a
   restart.
-- A split binds its catalog publication to generation `current + 1`, where
-  `current` is the catalog generation it was admitted at: plan reopening,
-  and the catalog stage the reconciler derives accept
-  only `current` or `current + 1`, and the drain certificate only `current + 1`. Any other catalog publication before the
-  split publishes (`CREATE TABLE`, `DROP TABLE`, a replica move or
-  replacement on any group, a scaling step, a schema rollout, or another
-  split) leaves the split unable to take its next step: it fails on every
-  controller pass, and after its seal the moved range stays unwritable and
-  its capture is never retired. Nothing excludes those publications while a
-  split is open.
+- A split initially targets catalog generation `current + 1`, and
+  `Plan.RebaseUnrelatedCatalog` is wired across plan reopening, observation,
+  reconciliation, execution, and catalog drain/prune certificate validation:
+  when an unrelated catalog publication (such as `CREATE TABLE`, `DROP TABLE`,
+  or schema DDL on another distribution) advances the catalog before the split
+  publishes, the split rebases cleanly onto `observed.Generation() + 1` as long
+  as its own distribution manifest, table placement, and source shard route
+  remain unchanged, while preserving its immutable origin source/seal
+  `RouteGeneration`s. A catalog publication that mutates the split's own
+  distribution manifest, table placement, or source shard route still fails
+  closed with `ErrTopologyConflict`.
 - The split controller records a step failure on its operation (logged with
   the operation id) and continues with the next row, so one failing row does
   not stop the other splits from advancing.
 - A split the gateway cannot plan is refused before the next pressure cut is
-  published, so while that shard stays the selected source the controller
-  re-selects it on every tick and admits no other split or move for that
-  catalog generation.
+  published; in the runtime loop, while that shard stays the selected source
+  the controller re-selects it on every tick unless a caller uses
+  `splitcontroller.CandidatePlanner` to skip unplannable hot shards within the
+  same catalog generation.
 - A source is sealed only when its replicated state holds no exactly-once
   session (the `sessions_held` barrier otherwise). A split settles the sessions it opened itself; nothing
   transfers or retires any other session on its behalf, so a split waits at
@@ -332,17 +341,20 @@ bytes. Child roots follow the shard's rule,
   its creation replicas, its lineage is deeper than 8, or its nested root
   path exceeds 768 bytes. Each append-heavy split of the low child lengthens
   the nested path.
-- One split or move is admitted per pressure cut; a second hot source keeps
-  its evidence and is picked up by a later cut.
+- The runtime operation sink admits one split or move per pressure cut (while
+  `hotshard.DefaultPolicy()` supports bounded parallel shard-disjoint cuts up
+  to 8 splits / 8 moves); a second hot source keeps its evidence and is picked
+  up by a later cut.
 - A split cannot relieve a single hot key. The planner isolates a dominant
   bucket when that helps and otherwise reports it unsplittable and admits no
   action. `vibedb_hot_shard_unsplittable_sources` and
   `vibedb_hot_shard_unsplittable_windows_total` export it, and a move is
   nominated only at power-of-two streak lengths. Reads of a hot key can be
   moved off the leader with `SET vibedb.read_policy = 'follower'` or
-  `'stale'`; both prefer the healthiest responsive follower
-  ([replica selection](reads-and-time.md#replica-selection)) and do not
-  spread load across followers.
+  `'stale'`; both rotate round-robin across equivalently healthy responsive
+  followers within `max(2 ms, 25% of minEWMA)`
+  ([replica selection](reads-and-time.md#replica-selection)) to spread steady-state
+  follower read load.
 - Dynamic pressure sampling applies only to the shared node-log lane, which
   `vibedb cluster dev` always uses; per-group WAL processes use static rates.
 - The controller-driven replica-replacement process gate is Linux-only (skips
