@@ -1253,6 +1253,9 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 			}
 			return true, nil
 		}
+		if dataErr := gateway.ValidateReplicatedSchemaDDLData(ctx, current, r.executor, table, sql); dataErr != nil {
+			return false, dataErr
+		}
 		shadowCount, noOpCount := 0, 0
 		for _, descriptor := range descriptors {
 			if descriptor.Distribution != placement.Distribution {
@@ -1336,6 +1339,14 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 	}
 	if len(gates) == 0 {
 		return false, fmt.Errorf("schema DDL matched no replicated route: %w", gateway.ErrSchemaRollout)
+	}
+	// Re-validate data-dependent constraints under the active exclusive write
+	// drain so concurrent writes committed during shadow build cannot violate
+	// SET NOT NULL, ADD CHECK, or ALTER COLUMN TYPE.
+	if !recovering {
+		if dataErr := gateway.ValidateReplicatedSchemaDDLData(ctx, current, r.executor, table, sql); dataErr != nil {
+			return false, dataErr
+		}
 	}
 	byGroup := make(map[raftmember.GroupKey]gatewaySchemaDDLGate, len(gates))
 	for _, gate := range gates {

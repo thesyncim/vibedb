@@ -140,6 +140,16 @@ func activateAndReopenReplicatedSchemaTarget(
 		_ = errors.Join(active.Close(), activated.Close())
 		t.Fatalf("DrainPublishedReplicatedSchemaSource: drained=%t err=%v", drained, err)
 	}
+	for {
+		done, err := active.ReclaimReplicatedSchemaCapture(t.Context(), command, 1024)
+		if err != nil {
+			_ = errors.Join(active.Close(), activated.Close())
+			t.Fatalf("ReclaimReplicatedSchemaCapture: %v", err)
+		}
+		if done {
+			break
+		}
+	}
 	return activated, nextIdentity, active
 }
 

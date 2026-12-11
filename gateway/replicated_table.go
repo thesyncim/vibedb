@@ -444,6 +444,7 @@ func validateReplicatedTableTransition(current, next *Snapshot) error {
 	if current == nil || len(current.replicatedTables) == 0 {
 		return nil
 	}
+	renameOld, renameNew, hasRename := detectReplicatedTableRename(current, next)
 	nextOrdinal := 0
 	for _, oldEntry := range current.replicatedTables {
 		old, ok := current.replicatedTableProfileAt(oldEntry)
@@ -461,7 +462,8 @@ func validateReplicatedTableTransition(current, next *Snapshot) error {
 			nextOrdinal++
 		}
 		if nextOrdinal == len(next.replicatedTables) {
-			if old.Relation > 1 && isDroppedGlobalIndexRelation(current, next, old.Table) {
+			if (old.Relation > 1 && isDroppedGlobalIndexRelation(current, next, old.Table)) ||
+				(hasRename && old.Table == renameOld) {
 				continue
 			}
 			return &CatalogError{Reason: fmt.Sprintf(
@@ -470,7 +472,8 @@ func validateReplicatedTableTransition(current, next *Snapshot) error {
 		}
 		candidate, _ := next.replicatedTableProfileAt(next.replicatedTables[nextOrdinal])
 		if candidate.Table != old.Table {
-			if old.Relation > 1 && isDroppedGlobalIndexRelation(current, next, old.Table) {
+			if (old.Relation > 1 && isDroppedGlobalIndexRelation(current, next, old.Table)) ||
+				(hasRename && old.Table == renameOld) {
 				continue
 			}
 			return &CatalogError{Reason: fmt.Sprintf(
@@ -490,7 +493,9 @@ func validateReplicatedTableTransition(current, next *Snapshot) error {
 				}
 			}
 			if oldDDL != newDDL {
-				return &CatalogError{Reason: "replicated table declaration changed within one schema generation"}
+				if !hasRename || !replicatedDeclarationChangedOnlyByTableRename(oldDDL, newDDL, renameOld, renameNew) {
+					return &CatalogError{Reason: "replicated table declaration changed within one schema generation"}
+				}
 			}
 		}
 		sameGenerationChanged := candidate.SchemaGeneration == old.SchemaGeneration &&

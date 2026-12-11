@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/schemachange"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -104,17 +105,62 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 	for _, rel := range catalog.ReplicatedShardStore.Relations {
 		targetByTable[rel.Table] = replication.RelationID(rel.Relation)
 	}
-	for _, rel := range sourceCatalog.ReplicatedShardStore.Relations {
+	for ordinal, rel := range sourceCatalog.ReplicatedShardStore.Relations {
+		if ordinal == 0 && len(catalog.ReplicatedShardStore.Relations) > 0 {
+			// Ordinal 0 is always the base user table, even across ALTER TABLE RENAME TO.
+			sourceToTarget[replication.RelationID(rel.Relation)] = replication.RelationID(catalog.ReplicatedShardStore.Relations[0].Relation)
+			continue
+		}
 		if targetID, ok := targetByTable[rel.Table]; ok {
 			sourceToTarget[replication.RelationID(rel.Relation)] = targetID
 		}
 	}
-	var renameOldKey, renameNewKey string
+	var rowTransform schemaDDLTransform
+	defer rowTransform.close()
 	if parsed, pErr := sqlast.ParseStatement(record.SQL); pErr == nil &&
-		parsed.Kind == sqlast.KindAlterTable && parsed.AlterTable != nil &&
-		parsed.AlterTable.Action == sqlast.AlterRenameColumn && parsed.AlterTable.Column.Path != nil {
-		renameOldKey = strings.TrimPrefix(string(parsed.AlterTable.Column.Path.AppendPointer(nil)), "/")
-		renameNewKey = parsed.AlterTable.NewName
+		parsed.Kind == sqlast.KindAlterTable && parsed.AlterTable != nil {
+		alt := parsed.AlterTable
+		switch alt.Action {
+		case sqlast.AlterRenameColumn:
+			if alt.Column.Path != nil {
+				rowTransform.renameOldKey = strings.TrimPrefix(string(alt.Column.Path.AppendPointer(nil)), "/")
+				rowTransform.renameNewKey = alt.NewName
+			}
+		case sqlast.AlterDropColumn:
+			if alt.Column.Path != nil {
+				dropCol := strings.TrimPrefix(string(alt.Column.Path.AppendPointer(nil)), "/")
+				if !strings.Contains(dropCol, "/") {
+					rowTransform.dropKey = dropCol
+				}
+			}
+		case sqlast.AlterSetType:
+			if alt.Column.Path != nil {
+				colPtr := string(alt.Column.Path.AppendPointer(nil))
+				colName := strings.TrimPrefix(colPtr, "/")
+				srcMeta := sourceCatalog.Tables[sourceCatalog.ReplicatedShardStore.UserTable]
+				dstMeta := catalog.Tables[catalog.ReplicatedShardStore.UserTable]
+				if srcMeta != nil && srcMeta.Schema != nil && dstMeta != nil && dstMeta.Schema != nil {
+					var oldSQLType sqlast.JSONType
+					var required bool
+					foundOld := false
+					for _, f := range srcMeta.Schema.Fields {
+						if f.Path == colPtr {
+							oldSQLType = jsonTypeFromStore(store.SchemaType(f.Types))
+							required = f.Required
+							foundOld = true
+							break
+						}
+					}
+					if foundOld && AlterTypeNeedsRowRewrite(oldSQLType, alt.Column.Type, alt.UsingSQL) {
+						conv, convErr := NewAlterTypeConverter(colName, alt.Column.Type, required, alt.UsingSQL)
+						if convErr != nil {
+							return result, convErr
+						}
+						rowTransform.typeConv = conv
+					}
+				}
+			}
+		}
 	}
 	var workspace schemachange.CaptureWorkspace
 	for n := 0; n < maxEntries && record.Shadow.Cursor.Publication.Applied < d.Head.Publication.Applied; n++ {
@@ -136,7 +182,7 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 				c, err := open(targetRelID)
 				if err == nil {
 					var checkMeta *tableMeta
-					var relRenameOld, relRenameNew string
+					var relTransform *schemaDDLTransform
 					maxDocBytes := 0
 					if targetRelID == 1 {
 						relation := catalog.ReplicatedShardStore.Relations[0]
@@ -144,9 +190,9 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 						if m := catalog.Tables[relation.Table]; m != nil && len(m.Checks) != 0 {
 							checkMeta = m
 						}
-						relRenameOld, relRenameNew = renameOldKey, renameNewKey
+						relTransform = &rowTransform
 					}
-					err = replaySchemaDDLShadowRelation(ctx, c, entry.Mutations[first:end], checkMeta, relRenameOld, relRenameNew, maxDocBytes)
+					err = replaySchemaDDLShadowRelation(ctx, c, entry.Mutations[first:end], checkMeta, relTransform, maxDocBytes)
 				}
 				if err != nil {
 					return result, err
@@ -267,7 +313,7 @@ func (a *ReplicatedApply) FinalizeReplicatedSchemaDDLShadow(
 	return result, nil
 }
 
-func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collection, mutations []schemachange.Mutation, checkMeta *tableMeta, renameOldKey, renameNewKey string, maxDocBytes int) (resultErr error) {
+func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collection, mutations []schemachange.Mutation, checkMeta *tableMeta, transform *schemaDDLTransform, maxDocBytes int) (resultErr error) {
 	if len(mutations) > target.MaxBatchDocuments() {
 		return durable.ErrBatchTooLarge
 	}
@@ -278,14 +324,24 @@ func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collecti
 	defer func() { resultErr = errors.Join(resultErr, snapshot.Close()) }()
 	pending := make([]schemachange.Mutation, 0, len(mutations))
 	var value []byte
-	renaming := renameOldKey != "" && renameNewKey != ""
+	renaming := transform != nil && transform.renameOldKey != "" && transform.renameNewKey != ""
+	dropping := transform != nil && transform.dropKey != ""
+	converting := transform != nil && transform.typeConv != nil
+	nonInvertible := dropping || converting
 	for _, mutation := range mutations {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		after := mutation.After
-		if renaming && mutation.AfterPresent {
-			after, err = rewriteJSONDocumentRenameColumn(mutation.After, renameOldKey, renameNewKey, maxDocBytes)
+		if mutation.AfterPresent {
+			switch {
+			case renaming:
+				after, err = rewriteJSONDocumentRenameColumn(mutation.After, transform.renameOldKey, transform.renameNewKey, maxDocBytes)
+			case dropping:
+				after, err = RewriteJSONDocumentDropColumn(mutation.After, transform.dropKey, maxDocBytes)
+			case converting:
+				after, err = transform.typeConv.ConvertDocument(mutation.After, maxDocBytes)
+			}
 			if err != nil {
 				return err
 			}
@@ -298,16 +354,22 @@ func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collecti
 		if found == mutation.AfterPresent && (!found || bytes.Equal(value, after)) {
 			continue // durable effect from a partially completed prior attempt
 		}
-		beforeValue := value
-		if renaming && found {
-			reversed, revErr := rewriteJSONDocumentRenameColumn(value, renameNewKey, renameOldKey, maxDocBytes)
-			if revErr != nil {
-				return errors.Join(revErr, ErrReplicatedSchemaDDLConflict)
+		if nonInvertible {
+			if found != mutation.BeforePresent {
+				return ErrReplicatedSchemaDDLConflict
 			}
-			beforeValue = reversed
-		}
-		if !mutation.MatchesBefore(beforeValue, found) {
-			return ErrReplicatedSchemaDDLConflict
+		} else {
+			beforeValue := value
+			if renaming && found {
+				reversed, revErr := rewriteJSONDocumentRenameColumn(value, transform.renameNewKey, transform.renameOldKey, maxDocBytes)
+				if revErr != nil {
+					return errors.Join(revErr, ErrReplicatedSchemaDDLConflict)
+				}
+				beforeValue = reversed
+			}
+			if !mutation.MatchesBefore(beforeValue, found) {
+				return ErrReplicatedSchemaDDLConflict
+			}
 		}
 		if mutation.AfterPresent && checkMeta != nil && len(checkMeta.Checks) != 0 {
 			if err := validateCheckConstraints(checkMeta, after); err != nil {

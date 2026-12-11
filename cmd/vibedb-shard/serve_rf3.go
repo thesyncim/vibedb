@@ -1938,9 +1938,12 @@ func rf3SchemaSuccessorMismatch(
 		return fmt.Errorf("schema successor binding mismatch: retained member=%d store=%x published member=%d store=%x",
 			retained.Binding.MemberID, retained.Binding.StoreID, published.Binding.MemberID, published.Binding.StoreID)
 	}
-	if published.LogID != retained.LogID || published.UserTable != retained.UserTable {
+	tableValid := published.UserTable != "" &&
+		(retained.UserTable != gateway.ReplicatedCatalogTable || published.UserTable == retained.UserTable) &&
+		(retained.UserTable == gateway.ReplicatedCatalogTable || published.UserTable != gateway.ReplicatedCatalogTable)
+	if published.LogID != retained.LogID || !tableValid {
 		return fmt.Errorf("schema successor store mismatch: log=%t table=%t",
-			published.LogID == retained.LogID, published.UserTable == retained.UserTable)
+			published.LogID == retained.LogID, tableValid)
 	}
 	if publishedApply != wantApply {
 		return fmt.Errorf("schema successor apply mismatch: storage=%t capture=%t profile=%t limits=%t placement=%t digest=%t",

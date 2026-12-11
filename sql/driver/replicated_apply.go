@@ -294,11 +294,21 @@ func OpenReplicatedShardStoreWithApply(
 		if err != nil {
 			return nil, err
 		}
+		machineCommand := lineage.activation.command
+		machineTransition := transition
+		if openOptions.SchemaCommittedTransition != "" {
+			committed, committedErr := replicatedstate.OpenSchemaTransition([]byte(openOptions.SchemaCommittedTransition))
+			if committedErr != nil || !replicatedSchemaTransitionEqualExceptCatalogCAS(transition, committed) {
+				return nil, errors.Join(committedErr, ErrReplicatedSchemaCatalogImage)
+			}
+			machineCommand = []byte(openOptions.SchemaCommittedTransition)
+			machineTransition = committed
+		}
 		policy.schemaMembershipSelected = true
-		policy.schemaTransition = lineage.activation.command
+		policy.schemaTransition = machineCommand
 		policy.schemaMembership = lineage.marker.membership
-		policy.schemaAuthorization = transition.AuthorizationDigest
-		policy.schemaCatalogCAS = transition.CatalogCASDigest
+		policy.schemaAuthorization = machineTransition.AuthorizationDigest
+		policy.schemaCatalogCAS = machineTransition.CatalogCASDigest
 	}
 	core, err := openDatabaseWithShardStorePolicy(path, nil, policy)
 	if err != nil {

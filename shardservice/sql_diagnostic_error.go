@@ -46,7 +46,8 @@ func classifySQLDiagnostic(err error) (SQLDiagnostic, bool) {
 		code = "42601"
 	case errors.Is(err, query.ErrSQLViewCycle):
 		code = "42P17"
-	case errors.Is(err, query.ErrSQLViewColumnArity):
+	case errors.Is(err, query.ErrSQLViewColumnArity),
+		errors.Is(err, sqldriver.ErrInvalidTableDefinition):
 		code = "42P16"
 	case errors.Is(err, query.ErrSQLViewExpansionLimit),
 		errors.Is(err, sqldriver.ErrCatalogTooLarge),

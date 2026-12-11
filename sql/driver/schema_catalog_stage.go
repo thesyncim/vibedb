@@ -306,7 +306,9 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 	wantApply.ValidationDigest = targetCatalog.ReplicatedApply.ValidationDigest
 	if targetIdentity.Binding != wantBinding ||
 		targetIdentity.RelationSchemaGeneration != wantBinding.Authority.SchemaGeneration ||
-		targetIdentity.LogID != current.LogID || targetIdentity.UserTable != current.UserTable ||
+		targetIdentity.LogID != current.LogID ||
+		ValidateReplicatedUserTableName(targetIdentity.UserTable) != nil ||
+		targetIdentity.UserPrimaryKey != current.UserPrimaryKey ||
 		targetCatalog.ShardStore == nil ||
 		*targetCatalog.ShardStore != *a.database.catalog.ShardStore ||
 		*targetCatalog.ReplicatedApply != wantApply {

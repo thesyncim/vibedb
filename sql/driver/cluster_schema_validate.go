@@ -102,9 +102,24 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 			return clusterColumnRefusal(text, &alter.Column, true)
 		case vibesql.AlterDropColumn, vibesql.AlterSetNotNull, vibesql.AlterDropNotNull, vibesql.AlterDropDefault, vibesql.AlterDropConstraint, vibesql.AlterRenameConstraint:
 			return nil
+		case vibesql.AlterRenameTable:
+			if alter.NewName == "" {
+				return refuse(alter.Pos, "ALTER TABLE RENAME TO requires a valid table name")
+			}
+			return nil
 		case vibesql.AlterRenameColumn:
 			if alter.Column.Path == nil || len(alter.Column.Path.Segments) != 1 || alter.Column.Path.Segments[0].IsIndex || alter.NewName == "" {
 				return refuse(alter.Pos, "ALTER TABLE RENAME COLUMN on the cluster endpoint supports only top-level columns")
+			}
+			return nil
+		case vibesql.AlterSetType:
+			if alter.Column.Path == nil || len(alter.Column.Path.Segments) != 1 || alter.Column.Path.Segments[0].IsIndex {
+				return refuse(alter.Pos, "ALTER TABLE ALTER COLUMN TYPE on the cluster endpoint supports only top-level columns")
+			}
+			if alter.UsingSQL != "" {
+				if err := validateAlterTypeUsingExpr(text, alter.Pos, alter.UsingExpr, alter.UsingSQL); err != nil {
+					return err
+				}
 			}
 			return nil
 		case vibesql.AlterSetDefault:
@@ -118,7 +133,7 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 			}
 			return validateClusterCheckExpression(text, alter.Pos, alter.Column.CheckSQL)
 		default:
-			return refuse(alter.Pos, "ALTER TABLE on the cluster endpoint supports ADD/DROP/RENAME COLUMN, ALTER COLUMN (SET/DROP NOT NULL, SET/DROP DEFAULT), and ADD CHECK / DROP / RENAME CONSTRAINT; RENAME TABLE and ALTER COLUMN TYPE are not supported")
+			return refuse(alter.Pos, "ALTER TABLE action is not supported on the cluster endpoint")
 		}
 	case vibesql.KindCreateIndex:
 		index := statement.CreateIndex

@@ -56,8 +56,8 @@ func TestPGXClusterEndpoint(t *testing.T) {
 		`CREATE TABLE bad (id TEXT PRIMARY KEY, s INTEGER DEFAULT currval('s'))`,
 		`CREATE TABLE bad (a TEXT, b TEXT, PRIMARY KEY (a, b))`,
 		`CREATE UNIQUE INDEX uq_accounts_owner_balance ON accounts (owner, balance)`,
-		`ALTER TABLE accounts RENAME TO accounts_v2`,
-		`ALTER TABLE accounts ALTER COLUMN balance TYPE TEXT`,
+		`ALTER TABLE accounts DROP COLUMN owner CASCADE`,
+		`ALTER TABLE accounts ADD CONSTRAINT fk_acct FOREIGN KEY (owner) REFERENCES ledger (id)`,
 		`ALTER TABLE accounts ADD COLUMN region TEXT NOT NULL`,
 	} {
 		_, err := conn.Exec(ctx, refused)
