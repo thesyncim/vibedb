@@ -1,6 +1,8 @@
 package query
 
 import (
+	"slices"
+
 	"github.com/thesyncim/vibedb/planner"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -17,30 +19,47 @@ func (s *Statement) OptimizeJoins(
 	if s == nil || resolve == nil {
 		return nil
 	}
+	return s.OptimizeJoinsWithFilterStatus(func(table string) (planner.JoinTableStats, bool, bool) {
+		st, ok := resolve(table)
+		return st, false, ok
+	})
+}
+
+// OptimizeJoinsWithFilterStatus works like OptimizeJoins, except resolve also
+// reports preFiltered=true when a physical table's local WHERE predicates have
+// already been applied (for example by shard-side filter pushdown in a
+// distributed coordinator), so local WHERE selectivity is not applied a second
+// time to post-filter row counts.
+func (s *Statement) OptimizeJoinsWithFilterStatus(
+	resolve func(table string) (stats planner.JoinTableStats, preFiltered bool, ok bool),
+) error {
+	if s == nil || resolve == nil {
+		return nil
+	}
 	if s.nested != nil {
 		if s.nested.window != nil && s.nested.window.input != nil {
-			if err := s.nested.window.input.OptimizeJoins(resolve); err != nil {
+			if err := s.nested.window.input.OptimizeJoinsWithFilterStatus(resolve); err != nil {
 				return err
 			}
 		}
 		if s.nested.set != nil {
 			for i := range s.nested.set.leaves {
 				if s.nested.set.leaves[i].stmt != nil {
-					if err := s.nested.set.leaves[i].stmt.OptimizeJoins(resolve); err != nil {
+					if err := s.nested.set.leaves[i].stmt.OptimizeJoinsWithFilterStatus(resolve); err != nil {
 						return err
 					}
 				}
 			}
 		}
 		if s.nested.derived != nil && s.nested.derived.stmt != nil {
-			if err := s.nested.derived.stmt.OptimizeJoins(resolve); err != nil {
+			if err := s.nested.derived.stmt.OptimizeJoinsWithFilterStatus(resolve); err != nil {
 				return err
 			}
 		}
 		if s.nested.ctes != nil && s.nested.ownsCTEs {
 			for i := range s.nested.ctes.defs {
 				if s.nested.ctes.defs[i].stmt != nil {
-					if err := s.nested.ctes.defs[i].stmt.OptimizeJoins(resolve); err != nil {
+					if err := s.nested.ctes.defs[i].stmt.OptimizeJoinsWithFilterStatus(resolve); err != nil {
 						return err
 					}
 				}
@@ -48,7 +67,7 @@ func (s *Statement) OptimizeJoins(
 		}
 		for i := range s.nested.subqueries {
 			if s.nested.subqueries[i].stmt != nil {
-				if err := s.nested.subqueries[i].stmt.OptimizeJoins(resolve); err != nil {
+				if err := s.nested.subqueries[i].stmt.OptimizeJoinsWithFilterStatus(resolve); err != nil {
 					return err
 				}
 			}
@@ -56,7 +75,7 @@ func (s *Statement) OptimizeJoins(
 		if j := s.nested.relationJoin; j != nil {
 			for i := range j.operands {
 				if j.operands[i].stmt != nil {
-					if err := j.operands[i].stmt.OptimizeJoins(resolve); err != nil {
+					if err := j.operands[i].stmt.OptimizeJoinsWithFilterStatus(resolve); err != nil {
 						return err
 					}
 				}
@@ -72,7 +91,7 @@ func (s *Statement) OptimizeJoins(
 // swap its driving (probe) and inner (build) sides so the smaller/more
 // selective relation is always the hash-join build side.
 func (s *Statement) optimizeLegacyTwoWayJoin(
-	resolve func(table string) (planner.JoinTableStats, bool),
+	resolve func(table string) (planner.JoinTableStats, bool, bool),
 ) error {
 	if s.tree == nil || len(s.tree.From) != 2 || s.relationJoin() != nil || s.hasDecorrelatedExists() {
 		return nil
@@ -92,21 +111,29 @@ func (s *Statement) optimizeLegacyTwoWayJoin(
 		return nil
 	}
 	// Do not swap when joining on the programmatic JoinKey pseudo-column.
-	if s.localSpec(key.Left) == JoinKey || s.localSpec(key.Right) == JoinKey {
+	if isJoinKeyPath(key.Left) || isJoinKeyPath(key.Right) {
 		return nil
 	}
 
-	leftStats, hasLeft := resolve(leftRef.Name)
-	rightStats, hasRight := resolve(rightRef.Name)
+	leftStats, leftPreFiltered, hasLeft := resolve(leftRef.Name)
+	rightStats, rightPreFiltered, hasRight := resolve(rightRef.Name)
 	if !hasLeft && !hasRight {
 		return nil
 	}
 
 	filters := extractLocalWhereFilters(s.tree.Where, 2)
+	leftFilters := filters[0]
+	if leftPreFiltered {
+		leftFilters = nil
+	}
+	rightFilters := filters[1]
+	if rightPreFiltered {
+		rightFilters = nil
+	}
 	input := planner.JoinOrderInput{
 		Relations: []planner.JoinRelationInput{
-			{Name: leftRef.Name, Stats: leftStats, HasStats: hasLeft, Filters: filters[0]},
-			{Name: rightRef.Name, Stats: rightStats, HasStats: hasRight, Filters: filters[1]},
+			{Name: leftRef.Name, Stats: leftStats, HasStats: hasLeft, Filters: leftFilters},
+			{Name: rightRef.Name, Stats: rightStats, HasStats: hasRight, Filters: rightFilters},
 		},
 		Edges: []planner.JoinEdgeInput{
 			{
@@ -118,21 +145,22 @@ func (s *Statement) optimizeLegacyTwoWayJoin(
 		},
 	}
 	plan := planner.PlanInnerJoinOrder(input)
-	if len(plan.BuildRight) == 0 || plan.BuildRight[0] {
-		// Right (From[1]) is already the smaller/equal build side.
+	wantSwap := len(plan.BuildRight) > 0 && !plan.BuildRight[0]
+	if wantSwap == s.swapLegacyJoin {
 		return nil
 	}
 
-	// Swap: From[1] (larger) becomes the driving/probe side and From[0] (smaller)
-	// becomes the inner hash-join build side.
-	s.swapLegacyJoin = true
+	// Apply or revert swap so the smaller/more selective relation is always
+	// the inner hash-join build side and the larger is the driving probe side.
+	prevSwap := s.swapLegacyJoin
+	s.swapLegacyJoin = wantSwap
 	s.refreshLegacyJoinSpecs()
 	s.prepareMode = true
 	err := s.lower(s.args)
 	s.prepareMode = false
 	if err != nil {
 		// Roll back cleanly if re-lowering failed for any reason.
-		s.swapLegacyJoin = false
+		s.swapLegacyJoin = prevSwap
 		s.refreshLegacyJoinSpecs()
 		s.prepareMode = true
 		_ = s.lower(s.args)
@@ -177,7 +205,7 @@ func (s *Statement) refreshLegacyJoinSpecs() {
 func (j *statementRelationJoin) optimizeInnerJoinPrefix(
 	tree *sqlast.SelectStmt,
 	corr *statementCorrelationPlan,
-	resolve func(table string) (planner.JoinTableStats, bool),
+	resolve func(table string) (planner.JoinTableStats, bool, bool),
 ) {
 	if j == nil || tree == nil || len(j.operands) < 2 {
 		return
@@ -231,9 +259,12 @@ prefixLoop:
 		rels[i].Name = ref.Name
 		rels[i].Filters = filters[i]
 		if j.operands[i].physical && ref.Name != "" {
-			if st, ok := resolve(ref.Name); ok {
+			if st, preFiltered, ok := resolve(ref.Name); ok {
 				rels[i].Stats = st
 				rels[i].HasStats = true
+				if preFiltered {
+					rels[i].Filters = nil
+				}
 				anyStats = true
 			}
 		}
@@ -391,11 +422,27 @@ prefixLoop:
 	// were promoted onto the join stages, keep the existing stages untouched and
 	// still record buildRight so EXPLAIN accurately reports build-side selection.
 	if !plan.Reordered && !addedWhereKeys {
+		if j.execPlan != nil &&
+			len(j.execPlan.stages) == 0 &&
+			j.execPlan.prefixLen == prefixLen &&
+			j.execPlan.firstOperand == 0 &&
+			slices.Equal(j.execPlan.buildRight, plan.BuildRight) {
+			return
+		}
 		j.execPlan = &relationJoinExecPlan{
 			prefixLen:    prefixLen,
 			firstOperand: 0,
 			buildRight:   append([]bool(nil), plan.BuildRight...),
 		}
+		return
+	}
+
+	if j.execPlan != nil &&
+		len(j.execPlan.stages) == prefixLen-1 &&
+		j.execPlan.prefixLen == prefixLen &&
+		j.execPlan.firstOperand == plan.Order[0] &&
+		slices.Equal(j.execPlan.rightOperand, plan.Order[1:]) &&
+		slices.Equal(j.execPlan.buildRight, plan.BuildRight) {
 		return
 	}
 
@@ -645,4 +692,8 @@ func pathTopLevelColumn(p *sqlast.PathExpr) string {
 		return ""
 	}
 	return p.Segments[0].Key
+}
+
+func isJoinKeyPath(p *sqlast.PathExpr) bool {
+	return p != nil && len(p.Segments) == 1 && !p.Segments[0].IsIndex && p.Segments[0].Key == JoinKey
 }

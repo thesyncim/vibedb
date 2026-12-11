@@ -3,11 +3,13 @@ package query
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/planner"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -711,4 +713,169 @@ func BenchmarkJoinOptimizeCompositeTwoWay(b *testing.B) {
 			b.ReportMetric(float64(e.Stats.JoinBuildRows), "build_rows/op")
 		})
 	}
+}
+
+func TestOptimizeJoinsWithFilterStatusAndIdempotency(t *testing.T) {
+	t.Run("two_way_preFiltered_avoids_double_discounting_and_is_idempotent", func(t *testing.T) {
+		// skewed_big has 9000 post-filter rows (shard already applied status = 'open'),
+		// while other_small has 2000 unfiltered rows. Without preFiltered=true,
+		// applying status NDV=100 (sel=0.01) a second time would misestimate
+		// skewed_big as 90 rows (< 2000) and wrongly swap skewed_big onto the
+		// hash build side!
+		sqlText := `SELECT a.id, b.name FROM skewed_big a INNER JOIN other_small b ON a.b_id = b.id WHERE a.status = 'open'`
+		parsed, err := sqlast.Parse(sqlText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stmt, err := PrepareParsedStatementWithParameterTypes(sqlText, parsed, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stmt.Release()
+
+		resolve := func(preFiltered bool) func(string) (planner.JoinTableStats, bool, bool) {
+			return func(table string) (planner.JoinTableStats, bool, bool) {
+				switch table {
+				case "skewed_big":
+					return planner.JoinTableStats{
+						RowCount: 9000,
+						Analyzed: true,
+						Columns: []planner.JoinColumnStats{
+							{Name: "b_id", NonNullCount: 9000, DistinctEstimate: 2000},
+							{Name: "status", NonNullCount: 9000, DistinctEstimate: 100},
+						},
+					}, preFiltered, true
+				case "other_small":
+					return planner.JoinTableStats{
+						RowCount: 2000,
+						Analyzed: true,
+						Columns: []planner.JoinColumnStats{
+							{Name: "id", NonNullCount: 2000, DistinctEstimate: 2000},
+						},
+					}, false, true
+				default:
+					return planner.JoinTableStats{}, false, false
+				}
+			}
+		}
+
+		// With preFiltered=true, skewed_big stays driving (probe) and other_small stays build.
+		if err := stmt.OptimizeJoinsWithFilterStatus(resolve(true)); err != nil {
+			t.Fatal(err)
+		}
+		if stmt.swapLegacyJoin || stmt.Collection() != "skewed_big" {
+			t.Fatalf("with preFiltered=true: swap=%v driving=%q, want swap=false driving=skewed_big", stmt.swapLegacyJoin, stmt.Collection())
+		}
+
+		// Calling again with preFiltered=false swaps because status selectivity (0.01) applies.
+		if err := stmt.OptimizeJoinsWithFilterStatus(resolve(false)); err != nil {
+			t.Fatal(err)
+		}
+		if !stmt.swapLegacyJoin || stmt.Collection() != "other_small" {
+			t.Fatalf("with preFiltered=false: swap=%v driving=%q, want swap=true driving=other_small", stmt.swapLegacyJoin, stmt.Collection())
+		}
+		specBufLen := len(stmt.specBuf)
+
+		// Repeating with identical stats must be a zero-growth idempotent no-op.
+		if err := stmt.OptimizeJoinsWithFilterStatus(resolve(false)); err != nil {
+			t.Fatal(err)
+		}
+		if len(stmt.specBuf) != specBufLen {
+			t.Fatalf("repeated OptimizeJoins grew specBuf from %d to %d", specBufLen, len(stmt.specBuf))
+		}
+
+		// Reverting back to preFiltered=true cleanly restores original driving side.
+		if err := stmt.OptimizeJoinsWithFilterStatus(resolve(true)); err != nil {
+			t.Fatal(err)
+		}
+		if stmt.swapLegacyJoin || stmt.Collection() != "skewed_big" {
+			t.Fatalf("reverted swap=%v driving=%q, want swap=false driving=skewed_big", stmt.swapLegacyJoin, stmt.Collection())
+		}
+	})
+
+	t.Run("three_way_reorders_and_resets_cleanly", func(t *testing.T) {
+		sqlText := `SELECT f.id, d.label, g.name FROM fact f INNER JOIN dim d ON f.dim_id = d.id INNER JOIN grp g ON d.grp_id = g.id`
+		parsed, err := sqlast.Parse(sqlText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stmt, err := PrepareParsedStatementWithParameterTypes(sqlText, parsed, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stmt.Release()
+
+		if err := stmt.OptimizeJoins(func(table string) (planner.JoinTableStats, bool) {
+			switch table {
+			case "fact":
+				return planner.JoinTableStats{RowCount: 10000}, true
+			case "dim":
+				return planner.JoinTableStats{RowCount: 100}, true
+			case "grp":
+				return planner.JoinTableStats{RowCount: 5}, true
+			default:
+				return planner.JoinTableStats{}, false
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rj := stmt.relationJoin()
+		if rj == nil || rj.execPlan == nil {
+			t.Fatal("expected reordered relationJoin execPlan")
+		}
+		// Order should join dim (1) and grp (2) before fact (0).
+		gotOrder := append([]int{rj.execPlan.firstOperand}, rj.execPlan.rightOperand...)
+		if gotOrder[len(gotOrder)-1] != 0 {
+			t.Fatalf("expected fact (0) joined last, got order %v", gotOrder)
+		}
+		firstPlan := rj.execPlan
+
+		// Calling again with identical stats reuses the existing execPlan pointer.
+		if err := stmt.OptimizeJoins(func(table string) (planner.JoinTableStats, bool) {
+			switch table {
+			case "fact":
+				return planner.JoinTableStats{RowCount: 10000}, true
+			case "dim":
+				return planner.JoinTableStats{RowCount: 100}, true
+			case "grp":
+				return planner.JoinTableStats{RowCount: 5}, true
+			default:
+				return planner.JoinTableStats{}, false
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if rj.execPlan != firstPlan {
+			t.Fatal("expected idempotent OptimizeJoins to reuse existing execPlan")
+		}
+
+		// Calling with stats that match authored order clears synthesized stages
+		// while retaining buildRight EXPLAIN metadata.
+		if err := stmt.OptimizeJoins(func(table string) (planner.JoinTableStats, bool) {
+			switch table {
+			case "fact":
+				return planner.JoinTableStats{RowCount: 5}, true
+			case "dim":
+				return planner.JoinTableStats{RowCount: 100}, true
+			case "grp":
+				return planner.JoinTableStats{RowCount: 10000}, true
+			default:
+				return planner.JoinTableStats{}, false
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if rj.execPlan == nil || len(rj.execPlan.stages) != 0 || rj.execPlan.firstOperand != 0 {
+			t.Fatalf("expected authored-order execPlan with empty stages, got %+v", rj.execPlan)
+		}
+
+		// Verify Explain works cleanly after reordering and resetting.
+		exp, err := stmt.Explain()
+		if err != nil || !strings.Contains(exp, "fact") {
+			t.Fatalf("Explain failed: err=%v exp=%s", err, exp)
+		}
+		if !slices.Equal(stmt.Columns(), []string{"id", "d.label", "g.name"}) {
+			t.Fatalf("Columns() = %v, want [id d.label g.name]", stmt.Columns())
+		}
+	})
 }
