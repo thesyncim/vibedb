@@ -171,6 +171,81 @@ func allocateForeignKeyName(tableName string, cols []string, existing []foreignK
 	}
 }
 
+// collectCreateTableForeignKeys returns all declared table-level and inline
+// column REFERENCES foreign key definitions without duplicates.
+func collectCreateTableForeignKeys(ct *sqlast.CreateTableStmt) []sqlast.ForeignKeyDef {
+	if ct == nil {
+		return nil
+	}
+	out := make([]sqlast.ForeignKeyDef, 0, len(ct.ForeignKeys))
+	type fkSignature struct {
+		name     string
+		cols     string
+		refTable string
+		refCols  string
+		onDelete sqlast.ReferentialAction
+		onUpdate sqlast.ReferentialAction
+	}
+	sigOf := func(fk sqlast.ForeignKeyDef) fkSignature {
+		var cols, refCols strings.Builder
+		for i, p := range fk.Columns {
+			if i > 0 {
+				cols.WriteByte(',')
+			}
+			if p != nil {
+				cols.Write(p.AppendPointer(nil))
+			}
+		}
+		for i, p := range fk.RefColumns {
+			if i > 0 {
+				refCols.WriteByte(',')
+			}
+			if p != nil {
+				refCols.Write(p.AppendPointer(nil))
+			}
+		}
+		return fkSignature{
+			name:     fk.Name,
+			cols:     cols.String(),
+			refTable: fk.RefTable,
+			refCols:  refCols.String(),
+			onDelete: fk.OnDelete,
+			onUpdate: fk.OnUpdate,
+		}
+	}
+	seen := make(map[fkSignature]struct{}, len(ct.ForeignKeys))
+	add := func(fk sqlast.ForeignKeyDef) {
+		sig := sigOf(fk)
+		if _, dup := seen[sig]; dup {
+			return
+		}
+		seen[sig] = struct{}{}
+		out = append(out, fk)
+	}
+	for _, fk := range ct.ForeignKeys {
+		add(fk)
+	}
+	for _, col := range ct.Columns {
+		if col.Path == nil {
+			continue
+		}
+		if col.ForeignKey != nil {
+			fk := *col.ForeignKey
+			if len(fk.Columns) == 0 {
+				fk.Columns = []*sqlast.PathExpr{col.Path}
+			}
+			add(fk)
+		} else if col.References != "" {
+			add(sqlast.ForeignKeyDef{
+				Columns:  []*sqlast.PathExpr{col.Path},
+				RefTable: col.References,
+				Pos:      col.Pos,
+			})
+		}
+	}
+	return out
+}
+
 // buildForeignKeyMetaLocked validates one parsed ForeignKeyDef against the
 // catalog (allowing self-referential FKs against childMeta) and returns the
 // durable foreignKeyMeta.

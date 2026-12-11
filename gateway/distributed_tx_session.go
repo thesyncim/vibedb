@@ -762,10 +762,14 @@ func (s *DistributedTxSession) execUpdate(
 	var (
 		affected      int64
 		returningDocs [][]byte
+		updatedDocs   [][]byte
+		parentUpdates []parentUpdateDocs
 	)
+	constraints := snap.declaredTableConstraints(table)
+	hasOutgoingFKs := len(constraints.ForeignKeys()) != 0
+	hasReferencingFKs := len(snap.referencingForeignKeys(table)) != 0
 	wantReturning := parsed.ReturnsRows()
 	for _, row := range matched {
-		constraints := snap.declaredTableConstraints(table)
 		if err := constraints.ValidateUpdateAssignments(update.Assignments); err != nil {
 			return driver.Result{}, nil, err
 		}
@@ -786,7 +790,7 @@ func (s *DistributedTxSession) execUpdate(
 				return driver.Result{}, nil, err
 			}
 		} else if exprExec != nil {
-			doc, err := driver.MaterializePreparedUpdateAssignments(dml, exprExec, row.doc, args, maxDocBytes)
+			doc, err := driver.MaterializePreparedUpdateAssignmentsWithDefaults(dml, exprExec, row.doc, args, maxDocBytes, constraints, s.executor.clusterIDGen())
 			if err != nil {
 				return driver.Result{}, nil, err
 			}
@@ -801,7 +805,7 @@ func (s *DistributedTxSession) execUpdate(
 				return driver.Result{}, nil, err
 			}
 		} else {
-			doc, err := driver.ApplyColumnAssignments(row.doc, update.Assignments, args, maxDocBytes)
+			doc, err := driver.ApplyColumnAssignmentsWithDefaults(row.doc, update.Assignments, args, maxDocBytes, constraints, s.executor.clusterIDGen())
 			if err != nil {
 				return driver.Result{}, nil, err
 			}
@@ -828,18 +832,29 @@ func (s *DistributedTxSession) execUpdate(
 				return driver.Result{}, nil, err
 			}
 		}
-		if len(constraints.ForeignKeys()) != 0 {
-			if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, [][]byte{newDoc}); err != nil {
-				return driver.Result{}, nil, err
-			}
-		}
 		if err := s.txn.Put(ctx, row.groupID, row.key, newDoc); err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)
+		}
+		if hasOutgoingFKs {
+			updatedDocs = append(updatedDocs, newDoc)
+		}
+		if hasReferencingFKs {
+			parentUpdates = append(parentUpdates, parentUpdateDocs{oldDoc: row.doc, newDoc: newDoc})
 		}
 		if wantReturning {
 			returningDocs = append(returningDocs, newDoc)
 		}
 		affected++
+	}
+	if len(updatedDocs) > 0 {
+		if err := s.validateClusterForeignKeysInteractive(ctx, snap, table, updatedDocs); err != nil {
+			return driver.Result{}, nil, err
+		}
+	}
+	if len(parentUpdates) > 0 {
+		if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, table, parentUpdates, 0); err != nil {
+			return driver.Result{}, nil, err
+		}
 	}
 	return driver.Result{RowsAffected: affected}, returningDocs, nil
 }
@@ -881,19 +896,19 @@ func (s *DistributedTxSession) execDelete(
 		returningDocs [][]byte
 	)
 	wantReturning := parsed.ReturnsRows()
-	deletedPKs := make([]string, 0, len(matched))
+	deletedDocs := make([][]byte, 0, len(matched))
 	for _, row := range matched {
 		if err := s.txn.Delete(ctx, row.groupID, row.key); err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)
 		}
-		deletedPKs = append(deletedPKs, row.pk)
+		deletedDocs = append(deletedDocs, row.doc)
 		if wantReturning {
 			returningDocs = append(returningDocs, row.doc)
 		}
 		affected++
 	}
-	if len(deletedPKs) > 0 {
-		if err := s.enforceClusterForeignKeysOnDeleteInteractive(ctx, snap, table, deletedPKs, 0); err != nil {
+	if len(deletedDocs) > 0 {
+		if err := s.enforceClusterForeignKeysOnDeleteInteractive(ctx, snap, table, deletedDocs, 0); err != nil {
 			return driver.Result{}, nil, err
 		}
 	}

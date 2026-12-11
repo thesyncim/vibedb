@@ -36,6 +36,9 @@ const (
 	replicaHedgeFloor = 5 * time.Millisecond
 	// replicaHedgeMultiple scales a member's EWMA into its hedge delay.
 	replicaHedgeMultiple = 3
+	// replicaHealthyBandFloor is the minimum EWMA spread within which healthy
+	// followers are treated as equivalently fast and balanced round-robin.
+	replicaHealthyBandFloor = 2 * time.Millisecond
 
 	replicaHealthMissBits = 16
 	replicaHealthMissMask = 1<<replicaHealthMissBits - 1
@@ -51,6 +54,7 @@ type replicaHealthSlot struct {
 
 type replicaHealthTable struct {
 	slots [replicaHealthSlots]replicaHealthSlot
+	rr    atomic.Uint64
 }
 
 func replicaHealthKey(group raftmember.GroupKey, member uint64) uint64 {
@@ -143,10 +147,13 @@ func replicaHedgeDelay(ewma time.Duration) time.Duration {
 }
 
 // replicaProbeOrder fills order with the indexes of route.Replicas to probe,
-// skipping skip: members without a miss first by lowest EWMA (cold counts as
-// zero), then the hinted leader (a follower is preferred, and probing the
-// leader first would cost a second probe), then missed members; ties keep
-// route order rotated by attempt.
+// skipping skip: non-missed, non-leader followers first by lowest EWMA (cold
+// counts as zero), then the hinted leader (a follower is preferred, and probing
+// the leader first would cost a second probe), then missed members. Equivalently
+// healthy followers within max(2ms, 25% of minEWMA) rotate via an atomic
+// round-robin counter on attempt == 0 (or deterministically by attempt when
+// attempt > 0) so steady-state follower reads balance across healthy followers
+// instead of pinning to whichever measured microseconds faster.
 func (executor *ReplicatedExecutor) replicaProbeOrder(route ReplicatedRoute, attempt int, skip []uint64,
 	order *[AbsoluteMaxReplicatedRouteMembers]uint8, keys *[AbsoluteMaxReplicatedRouteMembers]uint64,
 ) int {
@@ -184,6 +191,48 @@ func (executor *ReplicatedExecutor) replicaProbeOrder(route ReplicatedRoute, att
 		}
 		rank[at], order[at], keys[at] = score, uint8(index), key
 		count++
+	}
+	// Identify the leading band of equivalently healthy followers (no misses,
+	// not the hinted leader, and EWMA within max(2ms, 25% of minEWMA)).
+	const healthyTierLimit = uint64(1) << 62
+	if count >= 2 && rank[0] < healthyTierLimit {
+		minEWMA := rank[0]
+		bandMargin := max(uint64(replicaHealthyBandFloor/time.Microsecond), minEWMA/4)
+		bandMax := minEWMA + bandMargin
+		bandCount := 1
+		for bandCount < count && rank[bandCount] < healthyTierLimit && rank[bandCount] <= bandMax {
+			bandCount++
+		}
+		if bandCount >= 2 {
+			// Canonicalize the healthy band by route index so microsecond EWMA
+			// jitter swapping rank[0] and rank[1] cannot defeat rotation.
+			for i := 1; i < bandCount; i++ {
+				o, k := order[i], keys[i]
+				j := i
+				for j > 0 && order[j-1] > o {
+					order[j], keys[j] = order[j-1], keys[j-1]
+					j--
+				}
+				order[j], keys[j] = o, k
+			}
+			var shift int
+			if attempt == 0 {
+				shift = int((executor.replicaHealth.rr.Add(1) - 1) % uint64(bandCount))
+			} else {
+				shift = attempt % bandCount
+			}
+			if shift != 0 {
+				var tmpOrder [AbsoluteMaxReplicatedRouteMembers]uint8
+				var tmpKeys [AbsoluteMaxReplicatedRouteMembers]uint64
+				for i := 0; i < bandCount; i++ {
+					src := (i + shift) % bandCount
+					tmpOrder[i], tmpKeys[i] = order[src], keys[src]
+				}
+				for i := 0; i < bandCount; i++ {
+					order[i], keys[i] = tmpOrder[i], tmpKeys[i]
+				}
+			}
+		}
 	}
 	return count
 }

@@ -680,23 +680,68 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 			if chkSQL == "" {
 				return nil, false, ErrSchemaRollout
 			}
+			for len(ct.CheckNames) < len(ct.CheckSQLs) {
+				ct.CheckNames = append(ct.CheckNames, "")
+			}
 			ct.CheckConstraints = append(ct.CheckConstraints, alt.Column.CheckExpr)
 			ct.CheckSQLs = append(ct.CheckSQLs, chkSQL)
+			ct.CheckNames = append(ct.CheckNames, alt.NewName)
 		case sqlast.AlterDropConstraint:
 			cname := alt.NewName
 			removed := false
-			for j := range ct.ForeignKeys {
-				if ct.ForeignKeys[j].Name == cname {
-					ct.ForeignKeys = append(ct.ForeignKeys[:j], ct.ForeignKeys[j+1:]...)
-					removed = true
-					break
+			if len(ct.ForeignKeys) > 0 {
+				kept := ct.ForeignKeys[:0]
+				usedNames := make([]string, 0, len(ct.ForeignKeys))
+				for _, fk := range ct.ForeignKeys {
+					fkName := effectiveDDLForeignKeyName(table, &fk, usedNames)
+					usedNames = append(usedNames, fkName)
+					if !removed && fkName == cname {
+						removed = true
+						continue
+					}
+					kept = append(kept, fk)
+				}
+				ct.ForeignKeys = kept
+			}
+			for j := range ct.Columns {
+				col := &ct.Columns[j]
+				if col.ForeignKey != nil {
+					fkCopy := *col.ForeignKey
+					if len(fkCopy.Columns) == 0 && col.Path != nil {
+						fkCopy.Columns = []*sqlast.PathExpr{col.Path}
+					}
+					if effectiveDDLForeignKeyName(table, &fkCopy, nil) == cname {
+						col.ForeignKey = nil
+						col.References = ""
+						removed = true
+					}
+				} else if col.References != "" && col.Path != nil {
+					colName := strings.TrimPrefix(string(col.Path.AppendPointer(nil)), "/")
+					if table+"_"+colName+"_fkey" == cname {
+						col.References = ""
+						removed = true
+					}
+				}
+			}
+			if !removed {
+				for j := range ct.CheckSQLs {
+					if j < len(ct.CheckNames) && ct.CheckNames[j] == cname {
+						ct.CheckSQLs = append(ct.CheckSQLs[:j], ct.CheckSQLs[j+1:]...)
+						ct.CheckNames = append(ct.CheckNames[:j], ct.CheckNames[j+1:]...)
+						if j < len(ct.CheckConstraints) {
+							ct.CheckConstraints = append(ct.CheckConstraints[:j], ct.CheckConstraints[j+1:]...)
+						}
+						removed = true
+						break
+					}
 				}
 			}
 			if !removed {
 				for j := range ct.Columns {
-					if ct.Columns[j].ForeignKey != nil && ct.Columns[j].ForeignKey.Name == cname {
-						ct.Columns[j].ForeignKey = nil
-						ct.Columns[j].References = ""
+					if ct.Columns[j].CheckSQL != "" && ct.Columns[j].CheckName == cname {
+						ct.Columns[j].CheckName = ""
+						ct.Columns[j].CheckSQL = ""
+						ct.Columns[j].CheckExpr = nil
 						removed = true
 						break
 					}
@@ -771,15 +816,27 @@ func renderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
 			b.WriteString(") STORED")
 		}
 		if strings.TrimSpace(column.CheckSQL) != "" {
+			if column.CheckName != "" {
+				b.WriteString(" CONSTRAINT ")
+				appendDDLIdentifier(&b, column.CheckName)
+			}
 			b.WriteString(" CHECK (")
 			b.WriteString(strings.TrimSpace(column.CheckSQL))
 			b.WriteByte(')')
 		}
 		if column.ForeignKey != nil {
-			appendRenderedForeignKeyInline(&b, column.ForeignKey)
+			if !tableHasMatchingForeignKey(table.ForeignKeys, column.Path, column.ForeignKey) {
+				if column.ForeignKey.Name != "" {
+					b.WriteString(" CONSTRAINT ")
+					appendDDLIdentifier(&b, column.ForeignKey.Name)
+				}
+				appendRenderedForeignKeyInline(&b, column.ForeignKey)
+			}
 		} else if column.References != "" {
-			b.WriteString(" REFERENCES ")
-			appendDDLIdentifier(&b, column.References)
+			if !tableHasMatchingForeignKey(table.ForeignKeys, column.Path, &sqlast.ForeignKeyDef{RefTable: column.References}) {
+				b.WriteString(" REFERENCES ")
+				appendDDLIdentifier(&b, column.References)
+			}
 		}
 	}
 	if len(table.PrimaryKey) != 0 {
@@ -795,9 +852,15 @@ func renderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
 		}
 		b.WriteByte(')')
 	}
-	for _, chkSQL := range table.CheckSQLs {
+	for i, chkSQL := range table.CheckSQLs {
 		if trimmed := strings.TrimSpace(chkSQL); trimmed != "" {
-			b.WriteString(", CHECK (")
+			b.WriteString(", ")
+			if i < len(table.CheckNames) && table.CheckNames[i] != "" {
+				b.WriteString("CONSTRAINT ")
+				appendDDLIdentifier(&b, table.CheckNames[i])
+				b.WriteByte(' ')
+			}
+			b.WriteString("CHECK (")
 			b.WriteString(trimmed)
 			b.WriteByte(')')
 		}
@@ -845,6 +908,61 @@ func appendRenderedForeignKeyInline(b *strings.Builder, fk *sqlast.ForeignKeyDef
 		b.WriteString(" ON UPDATE ")
 		b.WriteString(fk.OnUpdate.String())
 	}
+}
+
+func effectiveDDLForeignKeyName(table string, fk *sqlast.ForeignKeyDef, existing []string) string {
+	if fk == nil {
+		return ""
+	}
+	if fk.Name != "" {
+		return fk.Name
+	}
+	parts := make([]string, 0, len(fk.Columns))
+	for _, p := range fk.Columns {
+		if p != nil {
+			parts = append(parts, strings.TrimPrefix(string(p.AppendPointer(nil)), "/"))
+		}
+	}
+	base := fmt.Sprintf("%s_%s_fkey", table, strings.Join(parts, "_"))
+	if !slices.Contains(existing, base) {
+		return base
+	}
+	for suffix := 1; ; suffix++ {
+		candidate := fmt.Sprintf("%s_%d", base, suffix)
+		if !slices.Contains(existing, candidate) {
+			return candidate
+		}
+	}
+}
+
+func tableHasMatchingForeignKey(tableFKs []sqlast.ForeignKeyDef, colPath *sqlast.PathExpr, inlineFK *sqlast.ForeignKeyDef) bool {
+	if colPath == nil || inlineFK == nil {
+		return false
+	}
+	colPtr := string(colPath.AppendPointer(nil))
+	for i := range tableFKs {
+		fk := &tableFKs[i]
+		if len(fk.Columns) != 1 || fk.Columns[0] == nil || string(fk.Columns[0].AppendPointer(nil)) != colPtr {
+			continue
+		}
+		if fk.Name != inlineFK.Name || fk.RefTable != inlineFK.RefTable ||
+			fk.OnDelete != inlineFK.OnDelete || fk.OnUpdate != inlineFK.OnUpdate ||
+			len(fk.RefColumns) != len(inlineFK.RefColumns) {
+			continue
+		}
+		match := true
+		for j := range fk.RefColumns {
+			if fk.RefColumns[j] == nil || inlineFK.RefColumns[j] == nil ||
+				string(fk.RefColumns[j].AppendPointer(nil)) != string(inlineFK.RefColumns[j].AppendPointer(nil)) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func appendDDLIdentifier(b *strings.Builder, identifier string) {

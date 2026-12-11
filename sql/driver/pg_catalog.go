@@ -907,7 +907,13 @@ func populatePGConstraint(col *store.Collection, snap *pgCatalogSnapshot) error 
 			}
 		}
 		for j := range t.meta.Checks {
-			conName := fmt.Sprintf("%s_check_%d", t.name, j+1)
+			conName := ""
+			if j < len(t.meta.CheckNames) {
+				conName = t.meta.CheckNames[j]
+			}
+			if conName == "" {
+				conName = fmt.Sprintf("%s_check_%d", t.name, j+1)
+			}
 			conOID := snap.oids.oidFor("con:" + t.name + ":c:" + conName)
 			if err := emit(conOID, conName, "c", t.oid, 0, 0, " ", " ", " ", nil, nil); err != nil {
 				return err

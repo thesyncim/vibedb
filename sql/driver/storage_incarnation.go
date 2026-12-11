@@ -230,6 +230,9 @@ func cloneTableMeta(source *tableMeta) *tableMeta {
 	if len(source.Checks) != 0 {
 		clone.Checks = append([]string(nil), source.Checks...)
 	}
+	if len(source.CheckNames) != 0 {
+		clone.CheckNames = append([]string(nil), source.CheckNames...)
+	}
 	if len(source.ForeignKeys) != 0 {
 		clone.ForeignKeys = make([]foreignKeyMeta, len(source.ForeignKeys))
 		for i := range source.ForeignKeys {

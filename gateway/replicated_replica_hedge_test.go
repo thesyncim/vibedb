@@ -303,3 +303,89 @@ func TestReplicaHealthTable(t *testing.T) {
 		t.Fatal("hedge delay")
 	}
 }
+
+func TestReplicaReadLoadBalancesHealthyFollowers(t *testing.T) {
+	executor, client := newHedgeTestExecutor(t)
+	route := client.route
+	var followers []ReplicatedEndpoint
+	var leader ReplicatedEndpoint
+	for _, r := range route.Replicas {
+		if r.Member == client.leader {
+			leader = r
+		} else {
+			followers = append(followers, r)
+		}
+	}
+	if len(followers) != 2 {
+		t.Fatalf("expected 2 followers, got %d", len(followers))
+	}
+	// Seed leader hint and nearly identical healthy follower EWMAs (5µs apart).
+	executor.leaderHints.publish(route, leader, shardservice.ReplicatedMemberState{
+		Fence: shardservice.ReplicatedFence{
+			Group: route.Group, AllocationGeneration: route.AllocationGeneration,
+			Command: route.Command, MemberID: leader.Member,
+			StoreID: leader.StoreID, NodeIncarnation: leader.NodeIncarnation, Term: 1,
+		},
+		LeaderID: leader.Member,
+	})
+	executor.replicaHealth.answered(replicaHealthKey(route.Group, followers[0].Member), 200*time.Microsecond)
+	executor.replicaHealth.answered(replicaHealthKey(route.Group, followers[1].Member), 205*time.Microsecond)
+	executor.replicaHealth.answered(replicaHealthKey(route.Group, leader.Member), 100*time.Microsecond)
+
+	const totalReads = 40
+	counts := make(map[uint64]int, 3)
+	for range totalReads {
+		_, served := hedgeTestStaleRead(t, executor, client)
+		counts[served]++
+	}
+	if counts[leader.Member] != 0 {
+		t.Fatalf("hinted leader served %d reads despite healthy followers (counts=%v)", counts[leader.Member], counts)
+	}
+	if counts[followers[0].Member] != totalReads/2 || counts[followers[1].Member] != totalReads/2 {
+		t.Fatalf("unbalanced follower distribution: counts=%v, want %d each", counts, totalReads/2)
+	}
+
+	// Slow/degraded follower outside the healthy EWMA band stays ranked strictly lower.
+	executor.replicaHealth.answered(replicaHealthKey(route.Group, followers[0].Member), 200*time.Microsecond)
+	for range 12 {
+		executor.replicaHealth.answered(replicaHealthKey(route.Group, followers[1].Member), 25*time.Millisecond)
+	}
+	var order [AbsoluteMaxReplicatedRouteMembers]uint8
+	var keys [AbsoluteMaxReplicatedRouteMembers]uint64
+	for range 10 {
+		n := executor.replicaProbeOrder(route, 0, nil, &order, &keys)
+		if n != 3 {
+			t.Fatalf("replicaProbeOrder count = %d, want 3", n)
+		}
+		if route.Replicas[order[0]].Member != followers[0].Member {
+			t.Fatalf("fast follower not first: got %d, want %d", route.Replicas[order[0]].Member, followers[0].Member)
+		}
+		if route.Replicas[order[1]].Member != followers[1].Member {
+			t.Fatalf("slow follower not second: got %d, want %d", route.Replicas[order[1]].Member, followers[1].Member)
+		}
+		if route.Replicas[order[2]].Member != leader.Member {
+			t.Fatalf("hinted leader not ranked after followers: got %d, want %d", route.Replicas[order[2]].Member, leader.Member)
+		}
+	}
+
+	// Explicit attempt > 0 rotates deterministically across equivalently healthy followers without consuming replicaRR.
+	for range 20 {
+		executor.replicaHealth.answered(replicaHealthKey(route.Group, followers[1].Member), 210*time.Microsecond)
+	}
+	beforeRR := executor.replicaHealth.rr.Load()
+	executor.replicaProbeOrder(route, 1, nil, &order, &keys)
+	firstAttempt1 := route.Replicas[order[0]].Member
+	executor.replicaProbeOrder(route, 1, nil, &order, &keys)
+	secondAttempt1 := route.Replicas[order[0]].Member
+	executor.replicaProbeOrder(route, 2, nil, &order, &keys)
+	attempt2 := route.Replicas[order[0]].Member
+	if executor.replicaHealth.rr.Load() != beforeRR {
+		t.Fatalf("explicit attempt > 0 modified replicaRR (%d -> %d)", beforeRR, executor.replicaHealth.rr.Load())
+	}
+	if firstAttempt1 != secondAttempt1 {
+		t.Fatalf("attempt=1 not deterministic: %d vs %d", firstAttempt1, secondAttempt1)
+	}
+	if firstAttempt1 == attempt2 {
+		t.Fatalf("attempt=1 and attempt=2 did not rotate healthy followers: both picked %d", firstAttempt1)
+	}
+}

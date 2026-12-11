@@ -688,6 +688,14 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 		// it once per statement preserves the exact first-mutation panic
 		// timing of the per-mutation build it replaces.
 		var statementMapper *distribution.NativeMapper
+		hasOutgoingFKs := len(snapshot.declaredTableConstraints(statement.profile.Table).ForeignKeys()) != 0
+		hasReferencingFKs := len(snapshot.referencingForeignKeys(statement.profile.Table)) != 0
+		var (
+			fkCheckDocs    [][]byte
+			parentUpdates  []parentUpdateDocs
+			deletedScalars []distribution.Scalar
+			deletedDocs    [][]byte
+		)
 		for inputOrdinal := 0; inputOrdinal < inputCount; inputOrdinal++ {
 			scalar, document, kind, inputErr := replicatedSQLMutationInput(statement, inputOrdinal)
 			if inputErr != nil {
@@ -799,10 +807,11 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 				} else if statement.assignmentExpression != nil {
 					constraints := snapshot.declaredTableConstraints(statement.profile.Table)
 					if err = constraints.ValidateUpdateAssignments(statement.bound.updateAssignments); err == nil {
-						document, err = sqldriver.MaterializePreparedUpdateAssignments(
+						document, err = sqldriver.MaterializePreparedUpdateAssignmentsWithDefaults(
 							statement.assignmentExpression, statement.updateExec,
 							oldDocument, statement.bound.updateArgs,
 							int(statement.profile.MaxDocumentBytes),
+							constraints, executor.clusterIDGen(),
 						)
 						if err == nil && constraints.HasGenerated() {
 							document, err = constraints.ApplyGenerated(document, int(statement.profile.MaxDocumentBytes))
@@ -814,15 +823,16 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 				} else {
 					constraints := snapshot.declaredTableConstraints(statement.profile.Table)
 					if err = constraints.ValidateUpdateAssignments(statement.bound.updateAssignments); err == nil {
-						document, err = sqldriver.ApplyColumnAssignments(
+						document, err = sqldriver.ApplyColumnAssignmentsWithDefaults(
 							oldDocument, statement.bound.updateAssignments,
 							statement.bound.updateArgs, int(statement.profile.MaxDocumentBytes),
+							constraints, executor.clusterIDGen(),
 						)
 						if err == nil && constraints.HasGenerated() {
 							document, err = constraints.ApplyGenerated(document, int(statement.profile.MaxDocumentBytes))
-							if err == nil {
-								document, err = vibejson.AppendCanonicalize(nil, document)
-							}
+						}
+						if err == nil && (constraints.HasGenerated() || constraints.HasDefaults()) {
+							document, err = vibejson.AppendCanonicalize(nil, document)
 						}
 					}
 				}
@@ -834,6 +844,39 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 				}
 				if !statement.distributedScan {
 					statement.bound.updateDoc = document
+				}
+			} else if kind == replication.MutationPutPresent && len(statement.bound.updateAssignments) == 0 && len(document) != 0 {
+				constraints := snapshot.declaredTableConstraints(statement.profile.Table)
+				if constraints.HasGenerated() {
+					document, err = constraints.ApplyGenerated(document, int(statement.profile.MaxDocumentBytes))
+					if err == nil {
+						document, err = vibejson.AppendCanonicalize(nil, document)
+					}
+					if err != nil {
+						return nil, true, err
+					}
+					if len(document) > int(statement.profile.MaxDocumentBytes) {
+						return nil, true, ErrTransactionByteLimit
+					}
+					if !statement.distributedScan {
+						statement.bound.updateDoc = document
+					}
+				}
+			}
+			if kind == replication.MutationPutPresent && len(statement.bound.updateAssignments) == 0 && hasReferencingFKs && oldDocument == nil {
+				if data == nil {
+					return nil, true, ErrReplicatedSQLTransactionUnsupported
+				}
+				var found bool
+				oldDocument, found, err = readReplicatedSQLDocument(
+					data, ctx, resolved.Route, statement.profile, ownedKey,
+				)
+				if err != nil {
+					return nil, true, err
+				}
+				if !found {
+					document = []byte("{}")
+					missingPartial = true
 				}
 			}
 			if kind == replication.MutationPutPresent && !missingPartial {
@@ -848,18 +891,20 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 				if !replacementOK || !bytes.Equal(key, encodedReplacement) {
 					return nil, true, ErrWriteShardKeyMove
 				}
-				if fkErr := executor.validateClusterForeignKeysAutocommit(ctx, snapshot, data, statement.profile.Table, [][]byte{document}, profile); fkErr != nil {
-					return nil, true, fkErr
+				if hasOutgoingFKs {
+					fkCheckDocs = append(fkCheckDocs, document)
+				}
+				if hasReferencingFKs && len(oldDocument) > 0 {
+					parentUpdates = append(parentUpdates, parentUpdateDocs{oldDoc: oldDocument, newDoc: document})
 				}
 			}
-			if statement.bound.kind == sqlast.KindInsert && len(document) > 0 {
-				if fkErr := executor.validateClusterForeignKeysAutocommit(ctx, snapshot, data, statement.profile.Table, [][]byte{document}, profile); fkErr != nil {
-					return nil, true, fkErr
-				}
+			if statement.bound.kind == sqlast.KindInsert && len(document) > 0 && hasOutgoingFKs {
+				fkCheckDocs = append(fkCheckDocs, document)
 			}
-			if statement.bound.kind == sqlast.KindDelete {
-				if fkErr := executor.validateClusterForeignKeysOnDeleteAutocommit(ctx, snapshot, data, statement.profile.Table, []distribution.Scalar{scalar}, profile); fkErr != nil {
-					return nil, true, fkErr
+			if statement.bound.kind == sqlast.KindDelete && hasReferencingFKs {
+				deletedScalars = append(deletedScalars, scalar)
+				if len(oldDocument) > 0 {
+					deletedDocs = append(deletedDocs, oldDocument)
 				}
 			}
 
@@ -906,7 +951,7 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 					baseMutation.Kind = replication.MutationPutDigestEqual
 				}
 			}
-			if kind == replication.MutationPutPresent && len(statement.bound.updateAssignments) != 0 && !missingPartial {
+			if kind == replication.MutationPutPresent && !missingPartial && len(oldDocument) != 0 && baseMutation.Kind == replication.MutationPutPresent {
 				baseMutation.ExpectedValueLength = uint64(len(oldDocument))
 				baseMutation.ExpectedValueDigest = replication.Digest(sha256.Sum256(oldDocument))
 				baseMutation.Kind = replication.MutationPutDigestEqual
@@ -1059,6 +1104,21 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 				identities = append(identities, replicatedSQLMutationIdentity{
 					target: indexTarget, relation: indexProfile.Relation, key: entryKey,
 				})
+			}
+		}
+		if len(fkCheckDocs) > 0 {
+			if fkErr := executor.validateClusterForeignKeysAutocommit(ctx, snapshot, data, statement.profile.Table, fkCheckDocs, profile); fkErr != nil {
+				return nil, true, fkErr
+			}
+		}
+		if len(parentUpdates) > 0 {
+			if fkErr := executor.validateClusterForeignKeysOnUpdateAutocommit(ctx, snapshot, data, statement.profile.Table, parentUpdates, profile); fkErr != nil {
+				return nil, true, fkErr
+			}
+		}
+		if len(deletedScalars) > 0 {
+			if fkErr := executor.validateClusterForeignKeysOnDeleteAutocommit(ctx, snapshot, data, statement.profile.Table, deletedScalars, deletedDocs, profile); fkErr != nil {
+				return nil, true, fkErr
 			}
 		}
 	}

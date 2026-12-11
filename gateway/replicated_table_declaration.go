@@ -64,19 +64,63 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 		info := driver.TableInfo{
 			Name:       strings.Clone(input.Table),
 			PrimaryKey: profile.PrimaryKey,
-			Checks:     slices.Clone(tree.CreateTable.CheckSQLs),
+		}
+		var checkNames []string
+		addCheck := func(name, sqlText string) {
+			trimmed := strings.TrimSpace(sqlText)
+			if trimmed == "" {
+				return
+			}
+			info.Checks = append(info.Checks, trimmed)
+			checkNames = append(checkNames, name)
 		}
 		for _, column := range tree.CreateTable.Columns {
-			info.Columns = append(info.Columns, driver.ColumnInfo{
-				Path:          string(column.Path.AppendPointer(nil)),
+			ptr := string(column.Path.AppendPointer(nil))
+			colInfo := driver.ColumnInfo{
+				Path:          ptr,
 				Types:         column.Type,
 				Required:      column.Required,
 				SQLType:       column.SQLType,
 				DefaultSQL:    column.DefaultSQL,
 				GeneratedExpr: column.GeneratedSQL,
-			})
+			}
+			if column.Identity == sqlast.IdentityAlways {
+				colInfo.Identity = "always"
+			} else if column.Identity == sqlast.IdentityByDefault {
+				colInfo.Identity = "by_default"
+			}
+			info.Columns = append(info.Columns, colInfo)
 			if strings.TrimSpace(column.CheckSQL) != "" {
-				info.Checks = append(info.Checks, column.CheckSQL)
+				addCheck(column.CheckName, column.CheckSQL)
+			}
+		}
+		for i, chkSQL := range tree.CreateTable.CheckSQLs {
+			chkName := ""
+			if i < len(tree.CreateTable.CheckNames) {
+				chkName = tree.CreateTable.CheckNames[i]
+			}
+			addCheck(chkName, chkSQL)
+		}
+		for _, cn := range checkNames {
+			if cn != "" {
+				info.CheckNames = checkNames
+				break
+			}
+		}
+		if constraints != nil {
+			for _, fk := range constraints.ForeignKeys() {
+				var refCols []string
+				if fk.RefColumn != "" {
+					refCols = []string{columnToJSONPointer(fk.RefColumn)}
+				}
+				info.ForeignKeys = append(info.ForeignKeys, driver.ForeignKeyInfo{
+					Name:       fk.Name,
+					Columns:    []string{fk.Pointer},
+					RefTable:   fk.RefTable,
+					RefColumns: refCols,
+					OnDelete:   fk.OnDelete.String(),
+					OnUpdate:   fk.OnUpdate.String(),
+				})
 			}
 		}
 		s.replicatedTableDeclarations = append(s.replicatedTableDeclarations, replicatedTableDeclaration{
@@ -153,4 +197,70 @@ func (s *Snapshot) referencingForeignKeys(parentTable string) []referencingClust
 		}
 	}
 	return refs
+}
+
+func (s *Snapshot) hasReferentialDeleteCascadeOrSetNull(parentTable string) bool {
+	for _, ref := range s.referencingForeignKeys(parentTable) {
+		if ref.fk.OnDelete == sqlast.ReferentialCascade || ref.fk.OnDelete == sqlast.ReferentialSetNull {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Snapshot) hasReferentialUpdateCascadeOrSetNull(parentTable string) bool {
+	for _, ref := range s.referencingForeignKeys(parentTable) {
+		if ref.fk.OnUpdate == sqlast.ReferentialCascade || ref.fk.OnUpdate == sqlast.ReferentialSetNull {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Snapshot) tableHasGlobalIndex(table string) bool {
+	if s == nil || table == "" {
+		return false
+	}
+	indexes := s.Indexes(table)
+	for ordinal := range indexes.Len() {
+		if idxMeta, ok := indexes.At(ordinal); ok && idxMeta.Global() {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Snapshot) hasCascadeOrSetNullGlobalIndex(parentTable string, forDelete bool) bool {
+	if s == nil || parentTable == "" {
+		return false
+	}
+	visited := make(map[string]struct{}, 4)
+	var walk func(table string, checkDelete bool) bool
+	walk = func(table string, checkDelete bool) bool {
+		if _, seen := visited[table]; seen {
+			return false
+		}
+		visited[table] = struct{}{}
+		if s.tableHasGlobalIndex(table) {
+			return true
+		}
+		for _, ref := range s.referencingForeignKeys(table) {
+			action := ref.fk.OnUpdate
+			if checkDelete {
+				action = ref.fk.OnDelete
+			}
+			switch action {
+			case sqlast.ReferentialCascade:
+				if walk(ref.childTable, checkDelete) {
+					return true
+				}
+			case sqlast.ReferentialSetNull:
+				if walk(ref.childTable, false) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(parentTable, forDelete)
 }

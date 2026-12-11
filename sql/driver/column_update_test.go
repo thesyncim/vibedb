@@ -508,6 +508,72 @@ func TestApplyColumnAssignmentsPreservesDuplicateAndRawMembers(t *testing.T) {
 	}
 }
 
+func TestApplyColumnAssignmentsWithDefaults(t *testing.T) {
+	constraints, err := CompileClusterTableConstraints(
+		`CREATE TABLE items (id TEXT PRIMARY KEY, status TEXT DEFAULT 'active', retries INTEGER DEFAULT 3, note TEXT, price INTEGER DEFAULT 10, total INTEGER GENERATED ALWAYS AS (price * retries) STORED)`,
+	)
+	if err != nil {
+		t.Fatalf("CompileClusterTableConstraints: %v", err)
+	}
+	doc := []byte(`{"id":"a","note":"custom","price":20,"retries":9,"status":"paused","total":180}`)
+	updated, err := ApplyColumnAssignmentsWithDefaults(
+		doc,
+		[]sqlast.UpdateAssignment{
+			{Column: "status", Value: sqlast.Operand{Kind: sqlast.OperandDefault}},
+			{Column: "retries", Value: sqlast.Operand{Kind: sqlast.OperandDefault}},
+			{Column: "note", Value: sqlast.Operand{Kind: sqlast.OperandDefault}},
+		},
+		nil,
+		1<<20,
+		constraints,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("ApplyColumnAssignmentsWithDefaults: %v", err)
+	}
+	updated, err = constraints.ApplyGenerated(updated, 1<<20)
+	if err != nil {
+		t.Fatalf("ApplyGenerated: %v", err)
+	}
+	updated, err = vibejson.AppendCanonicalize(nil, updated)
+	if err != nil {
+		t.Fatalf("AppendCanonicalize: %v", err)
+	}
+	want := `{"id":"a","note":null,"price":20,"retries":3,"status":"active","total":60}`
+	if string(updated) != want {
+		t.Fatalf("updated document = %s, want %s", updated, want)
+	}
+
+	// Mixing DEFAULT with a computed expression via MaterializePreparedUpdateAssignmentsWithDefaults.
+	parsed, err := sqlast.ParseStatement(`UPDATE items SET status = DEFAULT, price = price + 5, note = DEFAULT WHERE id = 'a'`)
+	if err != nil {
+		t.Fatalf("ParseStatement: %v", err)
+	}
+	dml, err := query.PrepareParsedDML("", parsed)
+	if err != nil {
+		t.Fatalf("PrepareParsedDML: %v", err)
+	}
+	defer dml.Release()
+	var exec query.Exec
+	defer exec.Release()
+	mixed, err := MaterializePreparedUpdateAssignmentsWithDefaults(dml, &exec, doc, nil, 1<<20, constraints, nil)
+	if err != nil {
+		t.Fatalf("MaterializePreparedUpdateAssignmentsWithDefaults: %v", err)
+	}
+	mixed, err = constraints.ApplyGenerated(mixed, 1<<20)
+	if err != nil {
+		t.Fatalf("ApplyGenerated(mixed): %v", err)
+	}
+	mixed, err = vibejson.AppendCanonicalize(nil, mixed)
+	if err != nil {
+		t.Fatalf("AppendCanonicalize(mixed): %v", err)
+	}
+	wantMixed := `{"id":"a","note":null,"price":25,"retries":9,"status":"active","total":225}`
+	if string(mixed) != wantMixed {
+		t.Fatalf("mixed updated document = %s, want %s", mixed, wantMixed)
+	}
+}
+
 func BenchmarkApplyColumnAssignments(b *testing.B) {
 	doc := []byte(`{"id":"a","f1":1,"f2":2,"f3":3,"f4":4,"f5":5,"f6":6,"state":"old"}`)
 	assignments := []sqlast.UpdateAssignment{

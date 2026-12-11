@@ -37,7 +37,7 @@ func ReplicatedConflictProgram(action *sqlast.InsertConflictUpdate) bool {
 			continue
 		}
 		switch assignment.Value.Kind {
-		case sqlast.OperandNull, sqlast.OperandString, sqlast.OperandNumber, sqlast.OperandBool, sqlast.OperandParam, sqlast.OperandExcluded:
+		case sqlast.OperandNull, sqlast.OperandString, sqlast.OperandNumber, sqlast.OperandBool, sqlast.OperandParam, sqlast.OperandExcluded, sqlast.OperandDefault:
 		default:
 			return false
 		}
@@ -53,7 +53,13 @@ func ValidateReplicatedConflictAction(info TableInfo, action *sqlast.InsertConfl
 	}
 	meta := &tableMeta{PrimaryKey: info.PrimaryKey, Schema: &schemaMeta{}}
 	for _, column := range info.Columns {
-		meta.Schema.Fields = append(meta.Schema.Fields, schemaFieldMeta{Path: column.Path, Types: uint16(column.Types), Required: column.Required})
+		meta.Schema.Fields = append(meta.Schema.Fields, schemaFieldMeta{
+			Path:          column.Path,
+			Types:         uint16(column.Types),
+			Required:      column.Required,
+			DefaultSQL:    column.DefaultSQL,
+			GeneratedExpr: column.GeneratedExpr,
+		})
 	}
 	if err := validateUpsertConflictAction(info.Name, info.Name, meta, action); err != nil {
 		return err
@@ -302,7 +308,7 @@ func (v *replicatedSQLMutationValidator) MaterializeConflict(key, candidate, pro
 		}
 		return candidate, true, replicatedstate.MutationValidationAccept
 	}
-	value, matched, err := materializeConflictUpdate(plan.statement, &plan.exec, current, candidate, plan.args, v.maxDocumentBytes)
+	value, matched, err := materializeConflictUpdateWithMeta(plan.statement, &plan.exec, current, candidate, plan.args, v.maxDocumentBytes, v.meta, nil)
 	if err == nil && matched && v.meta != nil {
 		value, err = applyGeneratedColumns(value, v.meta, v.maxDocumentBytes, false)
 	}

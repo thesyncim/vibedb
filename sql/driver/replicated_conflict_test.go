@@ -507,3 +507,44 @@ func TestReplicatedConflictProgramOwnershipAndEnvelopeBound(t *testing.T) {
 		t.Fatal("accepted candidate plus program beyond the combined envelope")
 	}
 }
+
+func TestReplicatedConflictUpdateSetDefault(t *testing.T) {
+	v, key, current := employeeValidator(t)
+	// Attach DEFAULT metadata onto the validator's tableMeta (city DEFAULT 'Lisbon', score DEFAULT 42; team has no DEFAULT).
+	v.meta = &tableMeta{
+		PrimaryKey: "/id",
+		Schema: &schemaMeta{
+			Fields: []schemaFieldMeta{
+				{Path: "/id", Types: uint16(sqlast.TypeString), Required: true},
+				{Path: "/name", Types: uint16(sqlast.TypeString), Required: true},
+				{Path: "/team", Types: uint16(sqlast.TypeString | sqlast.TypeNull)},
+				{Path: "/city", Types: uint16(sqlast.TypeString | sqlast.TypeNull), DefaultSQL: `'Lisbon'`},
+				{Path: "/score", Types: uint16(sqlast.TypeNumber | sqlast.TypeNull), DefaultSQL: `42`},
+				{Path: "/active", Types: uint16(sqlast.TypeBool | sqlast.TypeNull)},
+			},
+		},
+	}
+	parsed, err := sqlast.ParseStatement(`INSERT INTO employees VALUES (?) ON CONFLICT DO UPDATE SET city = DEFAULT, score = DEFAULT, team = DEFAULT`)
+	if err != nil {
+		t.Fatalf("ParseStatement: %v", err)
+	}
+	if !ReplicatedConflictProgram(parsed.Insert.OnConflictUpdate) {
+		t.Fatal("ReplicatedConflictProgram rejected ON CONFLICT DO UPDATE SET col = DEFAULT")
+	}
+	candidate := []byte(`{"active":false,"city":"Porto","id":"employee-0001","name":"Candidate","score":1,"team":"Ops"}`)
+	payload, err := EncodeReplicatedConflictValue(candidate, parsed.Insert.OnConflictUpdate, []any{nil}, nil)
+	if err != nil {
+		t.Fatalf("EncodeReplicatedConflictValue: %v", err)
+	}
+	row, program, ok := replication.OpenConflictValue(payload)
+	if !ok {
+		t.Fatal("OpenConflictValue failed")
+	}
+	got, matched, code := v.MaterializeConflict(key, row, program, current, true)
+	if code != replicatedstate.MutationValidationAccept || !matched {
+		t.Fatalf("MaterializeConflict code=%v matched=%v got=%s", code, matched, got)
+	}
+	if !bytes.Contains(got, []byte(`"city":"Lisbon"`)) || !bytes.Contains(got, []byte(`"score":42`)) || !bytes.Contains(got, []byte(`"team":null`)) {
+		t.Fatalf("MaterializeConflict SET DEFAULT result = %s, want city='Lisbon', score=42, team=null", got)
+	}
+}

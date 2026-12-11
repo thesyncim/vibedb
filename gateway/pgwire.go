@@ -237,11 +237,12 @@ type postgresReadCache struct {
 }
 
 type postgresWriteCache struct {
-	text              string
-	kind              sqlast.Kind
-	table             string
-	params            int
-	catalogGeneration uint64
+	text                    string
+	kind                    sqlast.Kind
+	table                   string
+	params                  int
+	catalogGeneration       uint64
+	distributedTxCompatible bool
 }
 
 func (s *postgresSession) State() driver.SessionState { return s.state }

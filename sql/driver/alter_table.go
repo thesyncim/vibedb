@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/query"
@@ -341,7 +342,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			return nil
 		}
 		if alt.Column.CheckSQL != "" {
-			t.meta.Checks = append(t.meta.Checks, alt.Column.CheckSQL)
+			t.meta.addCheckConstraint(alt.NewName, alt.Column.CheckSQL)
 			t.meta.invalidateCompiledConstraints()
 			if _, err := d.persistCatalogLocked(); err != nil {
 				return err
@@ -362,27 +363,43 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 				break
 			}
 		}
-		if idx < 0 {
-			if definition.IfExists || alt.IfExists {
-				return nil
+		if idx >= 0 {
+			prev := t.meta.ForeignKeys
+			next := make([]foreignKeyMeta, 0, len(prev)-1)
+			next = append(next, prev[:idx]...)
+			next = append(next, prev[idx+1:]...)
+			t.meta.ForeignKeys = next
+			if published, pErr := d.persistCatalogLocked(); pErr != nil {
+				if !published {
+					t.meta.ForeignKeys = prev
+				} else {
+					d.advanceLayoutEpochLocked()
+				}
+				return pErr
 			}
-			return fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, cname, definition.Table)
+			d.advanceLayoutEpochLocked()
+			return nil
 		}
-		prev := t.meta.ForeignKeys
-		next := make([]foreignKeyMeta, 0, len(prev)-1)
-		next = append(next, prev[:idx]...)
-		next = append(next, prev[idx+1:]...)
-		t.meta.ForeignKeys = next
-		if published, pErr := d.persistCatalogLocked(); pErr != nil {
-			if !published {
-				t.meta.ForeignKeys = prev
-			} else {
-				d.advanceLayoutEpochLocked()
+		prevChecks := slices.Clone(t.meta.Checks)
+		prevNames := slices.Clone(t.meta.CheckNames)
+		if t.meta.dropCheckConstraint(cname) {
+			if published, pErr := d.persistCatalogLocked(); pErr != nil {
+				if !published {
+					t.meta.Checks = prevChecks
+					t.meta.CheckNames = prevNames
+					t.meta.invalidateCompiledConstraints()
+				} else {
+					d.advanceLayoutEpochLocked()
+				}
+				return pErr
 			}
-			return pErr
+			d.advanceLayoutEpochLocked()
+			return nil
 		}
-		d.advanceLayoutEpochLocked()
-		return nil
+		if definition.IfExists || alt.IfExists {
+			return nil
+		}
+		return fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, cname, definition.Table)
 	case sqlast.AlterRenameTable:
 		if _, exists := d.tables[definition.NewName]; exists {
 			return fmt.Errorf("%w: %q", ErrTableExists, definition.NewName)
