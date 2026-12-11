@@ -470,6 +470,7 @@ func (p *Parser) parseTableItems() error {
 			}
 			p.tbl.CheckConstraints = append(p.tbl.CheckConstraints, chk)
 			p.tbl.CheckSQLs = append(p.tbl.CheckSQLs, chkSQL)
+			p.tbl.CheckNames = append(p.tbl.CheckNames, constraintName)
 		} else if tokenTextEqual(p.tok, "FOREIGN") {
 			fk, err := p.parseForeignKeyConstraint(constraintName)
 			if err != nil {
@@ -923,6 +924,7 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 			}
 			column.CheckExpr = chk
 			column.CheckSQL = chkSQL
+			column.CheckName = colConstraintName
 			colConstraintName = ""
 		case tokenTextEqual(p.tok, "REFERENCES"):
 			refPos := p.tok.pos

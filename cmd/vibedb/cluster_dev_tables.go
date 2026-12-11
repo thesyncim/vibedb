@@ -247,7 +247,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 			// fragment or replacing the aggregate catalog. A substituted bundle
 			// must not poison either durable file on a failed restart.
 			if bundleErr == nil {
-				if err := validateDevPhysicalTableSplitSource(root, bundle, table, members, group, false); err != nil {
+				if err := validateDevPhysicalTableSplitSource(root, bundle, table, members, group, cluster.NodeLog); err != nil {
 					return err
 				}
 			}
@@ -279,7 +279,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 			}
 			candidate := table
 			candidate.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-			sourceRaw, sourceErr := buildDevPhysicalTableSplitSource(root, candidate, members, group, true, false)
+			sourceRaw, sourceErr := buildDevPhysicalTableSplitSource(root, candidate, members, group, true, cluster.NodeLog)
 			if sourceErr == nil {
 				bundle, bundleErr := gateway.AppendReplicatedTableProvisionBundle(nil, raw, sourceRaw)
 				if bundleErr != nil {
@@ -346,7 +346,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 		}
 		candidate := table
 		candidate.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-		sourceRaw, sourceErr := buildDevPhysicalTableSplitSource(root, candidate, members, group, false, false)
+		sourceRaw, sourceErr := buildDevPhysicalTableSplitSource(root, candidate, members, group, false, cluster.NodeLog)
 		if sourceErr != nil {
 			if table.ProvisionBundleFormat == gateway.ReplicatedTableProvisionBundleFormat {
 				return sourceErr

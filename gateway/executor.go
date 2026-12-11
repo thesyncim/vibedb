@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strconv"
@@ -192,11 +194,20 @@ func (e *Executor) hlcClock() *hlc.Clock {
 	return e.clock.Load()
 }
 
+func clusterWorkerIDForAuthority(authority serviceauthz.Authority) int64 {
+	var zero [16]byte
+	if authority.Node == zero {
+		return -1
+	}
+	sum := sha256.Sum256(authority.Node[:])
+	return int64(binary.BigEndian.Uint16(sum[:2]) & 0x3ff)
+}
+
 func (e *Executor) clusterIDGen() *sqldriver.ClusterIDGenerator {
 	if g := e.idGen.Load(); g != nil {
 		return g
 	}
-	fresh := sqldriver.NewClusterIDGenerator(-1)
+	fresh := sqldriver.NewClusterIDGenerator(clusterWorkerIDForAuthority(e.internalAuthority))
 	if e.idGen.CompareAndSwap(nil, fresh) {
 		return fresh
 	}

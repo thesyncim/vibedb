@@ -54,7 +54,7 @@ var catalogVibeEncoder = func() vibejson.Encoder[catalogFileVibe] {
 var (
 	catalogRootFields        = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences", "roles", "grants", "format_version")
 	roleMetaFields           = vibejson.MakeFieldSet("superuser", "login", "createdb", "in_roles")
-	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats", "columnar")
+	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats", "columnar", "check_names")
 	materializedViewMetaFields = vibejson.MakeFieldSet("query", "columns", "outputs", "populated")
 	tableStatsFields           = vibejson.MakeFieldSet("row_count", "updated_unix_nano", "columns")
 	columnStatsFields          = vibejson.MakeFieldSet("name", "null_count", "non_null_count", "distinct_estimate", "min_json", "max_json")
@@ -461,6 +461,10 @@ func appendTableMeta(w vibejson.TrustedAppender, m *tableMeta) vibejson.TrustedA
 	if len(m.Checks) != 0 {
 		w = w.RawUnchecked(`,"checks":`)
 		w = appendStringArray(w, m.Checks)
+	}
+	if hasNonEmptyString(m.CheckNames) {
+		w = w.RawUnchecked(`,"check_names":`)
+		w = appendStringArray(w, m.CheckNames)
 	}
 	if len(m.ForeignKeys) != 0 {
 		w = w.RawUnchecked(`,"foreign_keys":[`)
@@ -959,6 +963,8 @@ func decodeTableMetaVibe(c *vibejson.DecodeCursor, dst *tableMeta) error {
 			err = decodeTableStatsVibe(c, decoded.Stats)
 		case 11:
 			err = c.Bool(&decoded.Columnar)
+		case 12:
+			err = decodeStringListVibe(c, &decoded.CheckNames, 64, "check constraint names")
 		}
 		if err != nil {
 			return err
@@ -969,6 +975,7 @@ func decodeTableMetaVibe(c *vibejson.DecodeCursor, dst *tableMeta) error {
 	dst.Schema = decoded.Schema
 	dst.Indexes = decoded.Indexes
 	dst.Checks = decoded.Checks
+	dst.CheckNames = decoded.CheckNames
 	dst.ForeignKeys = decoded.ForeignKeys
 	dst.Storage = decoded.Storage
 	dst.Materialized = decoded.Materialized

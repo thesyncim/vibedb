@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
@@ -125,6 +126,7 @@ type tableMeta struct {
 	Schema                     *schemaMeta           `json:"schema,omitempty"`
 	Indexes                    []indexMeta           `json:"indexes,omitempty"`
 	Checks                     []string              `json:"checks,omitempty"`
+	CheckNames                 []string              `json:"check_names,omitempty"`
 	ForeignKeys                []foreignKeyMeta      `json:"foreign_keys,omitempty"`
 	Storage                    string                `json:"storage,omitempty"`
 	Materialized               bool                  `json:"materialized,omitempty"`
@@ -144,6 +146,51 @@ func (m *tableMeta) invalidateCompiledConstraints() {
 	if m != nil {
 		m.compiledConstraints.Store(nil)
 	}
+}
+
+func (m *tableMeta) addCheckConstraint(name, checkSQL string) {
+	if m == nil {
+		return
+	}
+	checkSQL = strings.TrimSpace(checkSQL)
+	if checkSQL == "" {
+		return
+	}
+	idx := len(m.Checks)
+	m.Checks = append(m.Checks, checkSQL)
+	if name != "" || len(m.CheckNames) != 0 {
+		for len(m.CheckNames) < idx {
+			m.CheckNames = append(m.CheckNames, "")
+		}
+		m.CheckNames = append(m.CheckNames, name)
+	}
+}
+
+func (m *tableMeta) dropCheckConstraint(cname string) bool {
+	if m == nil || cname == "" {
+		return false
+	}
+	for i := range m.Checks {
+		if i < len(m.CheckNames) && m.CheckNames[i] == cname {
+			m.Checks = append(m.Checks[:i], m.Checks[i+1:]...)
+			m.CheckNames = append(m.CheckNames[:i], m.CheckNames[i+1:]...)
+			if !hasNonEmptyString(m.CheckNames) {
+				m.CheckNames = nil
+			}
+			m.invalidateCompiledConstraints()
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonEmptyString(values []string) bool {
+	for _, v := range values {
+		if v != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *tableMeta) isMaterializedView() bool {
@@ -1970,6 +2017,16 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 				if !add(encodedJSONStringBytes(path) + 64) {
 					return size, catalogSizeError(size)
 				}
+			}
+		}
+		for _, chk := range meta.Checks {
+			if !add(encodedJSONStringBytes(chk) + 32) {
+				return size, catalogSizeError(size)
+			}
+		}
+		for _, chkName := range meta.CheckNames {
+			if !add(encodedJSONStringBytes(chkName) + 32) {
+				return size, catalogSizeError(size)
 			}
 		}
 		for i := range meta.ForeignKeys {

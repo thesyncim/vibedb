@@ -513,6 +513,52 @@ func TestReplicatedSchemaDDLTargetExpandedAlterTable(t *testing.T) {
 		if len(cat.Tables["docs"].Checks) != 1 || cat.Tables["docs"].Checks[0] != "score > 0" {
 			t.Fatalf("Checks = %q, want [score > 0]", cat.Tables["docs"].Checks)
 		}
+		if len(cat.Tables["docs"].CheckNames) != 1 || cat.Tables["docs"].CheckNames[0] != "pos" {
+			t.Fatalf("CheckNames = %q, want [pos]", cat.Tables["docs"].CheckNames)
+		}
+	})
+
+	t.Run("drop-named-check-and-inline-fk", func(t *testing.T) {
+		_, _, claim := openSeeded(t,
+			`CREATE TABLE docs (id TEXT PRIMARY KEY, score INTEGER CONSTRAINT chk_inline CHECK (score >= 0), parent_id TEXT REFERENCES parents (id) ON DELETE CASCADE, CONSTRAINT chk_max CHECK (score <= 100))`,
+			[]string{`{"id":"1","score":5,"parent_id":"p1"}`},
+		)
+		// Drop named table CHECK.
+		target, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs DROP CONSTRAINT chk_max`)
+		if err != nil {
+			t.Fatalf("DROP CONSTRAINT chk_max failed: %v", err)
+		}
+		cat, _, err := openReplicatedSchemaCatalogImage(target.Catalog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cat.Tables["docs"].Checks) != 1 || cat.Tables["docs"].Checks[0] != "score >= 0" {
+			t.Fatalf("Checks after DROP chk_max = %q, want [score >= 0]", cat.Tables["docs"].Checks)
+		}
+		// Drop inline column CHECK by name.
+		target2, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs DROP CONSTRAINT chk_inline`)
+		if err != nil {
+			t.Fatalf("DROP CONSTRAINT chk_inline failed: %v", err)
+		}
+		cat2, _, err := openReplicatedSchemaCatalogImage(target2.Catalog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cat2.Tables["docs"].Checks) != 1 || cat2.Tables["docs"].Checks[0] != "score <= 100" {
+			t.Fatalf("Checks after DROP chk_inline = %q, want [score <= 100]", cat2.Tables["docs"].Checks)
+		}
+		// Drop inline REFERENCES FK by unified name <table>_<col>_fkey.
+		target3, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs DROP CONSTRAINT docs_parent_id_fkey`)
+		if err != nil {
+			t.Fatalf("DROP CONSTRAINT docs_parent_id_fkey failed: %v", err)
+		}
+		cat3, _, err := openReplicatedSchemaCatalogImage(target3.Catalog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cat3.Tables["docs"].ForeignKeys) != 0 {
+			t.Fatalf("ForeignKeys after DROP docs_parent_id_fkey = %+v, want empty", cat3.Tables["docs"].ForeignKeys)
+		}
 	})
 
 	t.Run("drop-column", func(t *testing.T) {

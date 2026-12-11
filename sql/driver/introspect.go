@@ -31,7 +31,19 @@ type TableInfo struct {
 	Columns          []ColumnInfo
 	Indexes          []IndexInfo
 	Checks           []string
+	CheckNames       []string
+	ForeignKeys      []ForeignKeyInfo
 	MaterializedView *MaterializedViewInfo
+}
+
+// ForeignKeyInfo describes one declared FOREIGN KEY constraint.
+type ForeignKeyInfo struct {
+	Name       string
+	Columns    []string
+	RefTable   string
+	RefColumns []string
+	OnDelete   string
+	OnUpdate   string
 }
 
 // MaterializedViewInfo describes a cataloged materialized view's definition and
@@ -55,9 +67,11 @@ type ColumnInfo struct {
 	Required bool
 	// SQLType records specialized PostgreSQL type names (DATE, TIME, TIMESTAMP,
 	// TIMESTAMPTZ, UUID, BYTEA, NUMERIC) when declared.
-	SQLType       string
-	DefaultSQL    string
-	GeneratedExpr string
+	SQLType          string
+	DefaultSQL       string
+	Identity         string
+	IdentitySequence string
+	GeneratedExpr    string
 }
 
 // An IndexInfo describes one declared exact index.
@@ -135,23 +149,40 @@ func (s *Session) Tables(ctx context.Context) ([]TableInfo, error) {
 }
 
 func tableInfoFromMeta(name string, meta *tableMeta) TableInfo {
-	info := TableInfo{Name: name, PrimaryKey: meta.PrimaryKey, Checks: slices.Clone(meta.Checks)}
+	info := TableInfo{
+		Name:       name,
+		PrimaryKey: meta.PrimaryKey,
+		Checks:     slices.Clone(meta.Checks),
+		CheckNames: slices.Clone(meta.CheckNames),
+	}
 	if meta.Schema != nil {
 		info.Columns = make([]ColumnInfo, 0, len(meta.Schema.Fields))
 		for _, field := range meta.Schema.Fields {
 			info.Columns = append(info.Columns, ColumnInfo{
-				Path:          field.Path,
-				Types:         jsonTypeFromStore(store.SchemaType(field.Types)),
-				Required:      field.Required,
-				SQLType:       field.SQLType,
-				DefaultSQL:    field.DefaultSQL,
-				GeneratedExpr: field.GeneratedExpr,
+				Path:             field.Path,
+				Types:            jsonTypeFromStore(store.SchemaType(field.Types)),
+				Required:         field.Required,
+				SQLType:          field.SQLType,
+				DefaultSQL:       field.DefaultSQL,
+				Identity:         field.Identity,
+				IdentitySequence: field.IdentitySequence,
+				GeneratedExpr:    field.GeneratedExpr,
 			})
 		}
 	}
 	for _, index := range meta.Indexes {
 		info.Indexes = append(info.Indexes, IndexInfo{
 			Name: index.Name, Paths: slices.Clone(index.Paths), Unique: index.Unique,
+		})
+	}
+	for _, fk := range meta.ForeignKeys {
+		info.ForeignKeys = append(info.ForeignKeys, ForeignKeyInfo{
+			Name:       fk.Name,
+			Columns:    slices.Clone(fk.Columns),
+			RefTable:   fk.RefTable,
+			RefColumns: slices.Clone(fk.RefColumns),
+			OnDelete:   fk.OnDelete,
+			OnUpdate:   fk.OnUpdate,
 		})
 	}
 	if mv := meta.MaterializedView; mv != nil {

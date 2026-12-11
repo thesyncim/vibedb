@@ -162,6 +162,7 @@ type CreateTableStmt struct {
 	// CheckConstraints holds table-level CHECK (...) constraints.
 	CheckConstraints []*Expr
 	CheckSQLs        []string
+	CheckNames       []string
 	// ForeignKeys holds all table-level and column-level FOREIGN KEY
 	// constraints in declaration order.
 	ForeignKeys []ForeignKeyDef
@@ -244,6 +245,7 @@ type ColumnDef struct {
 	// CheckExpr records an inline CHECK (...) predicate.
 	CheckExpr *Expr
 	CheckSQL  string
+	CheckName string
 	// References records an inline REFERENCES target table name.
 	References string
 	// ForeignKey records an inline REFERENCES constraint definition, if present.

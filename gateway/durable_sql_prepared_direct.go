@@ -238,6 +238,9 @@ func (executor *DurableSQLRequestExecutor) ExecutePreparedDirect(
 			err = errors.Join(err, refreshErr)
 		}
 	}
+	if err == nil && direct.Result != nil && len(plan.Target.ReturningDocs) > 0 {
+		direct.Result.ReturningDocs = plan.Target.ReturningDocs
+	}
 	return direct.DurableSQLRequestResult, err
 }
 

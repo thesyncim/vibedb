@@ -52,6 +52,14 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	var fields []schemaFieldMeta
 	var checks []string
 	var fks []ClusterForeignKey
+	seenFKs := make(map[ClusterForeignKey]struct{})
+	addFK := func(fk ClusterForeignKey) {
+		if _, dup := seenFKs[fk]; dup {
+			return
+		}
+		seenFKs[fk] = struct{}{}
+		fks = append(fks, fk)
+	}
 	var autoPaths map[string]struct{}
 	hasGenerated := false
 	hasIdentity := false
@@ -101,15 +109,14 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 				fields = append(fields, f)
 			}
 			if col.ForeignKey != nil {
-				fk := clusterFKFromDef(ct.Table, colName, ptr, col.ForeignKey)
-				fks = append(fks, fk)
+				addFK(clusterFKFromDef(ct.Table, colName, ptr, col.ForeignKey))
 			} else if col.References != "" {
-				fks = append(fks, ClusterForeignKey{
+				addFK(ClusterForeignKey{
 					Name:      ct.Table + "_" + colName + "_fkey",
 					Column:    colName,
 					Pointer:   ptr,
 					RefTable:  col.References,
-					RefColumn: "id",
+					RefColumn: "",
 				})
 			}
 		}
@@ -121,7 +128,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		if len(fkDef.Columns) == 1 && fkDef.Columns[0] != nil {
 			ptr := string(fkDef.Columns[0].AppendPointer(nil))
 			colName := strings.TrimPrefix(ptr, "/")
-			fks = append(fks, clusterFKFromDef(ct.Table, colName, ptr, &fkDef))
+			addFK(clusterFKFromDef(ct.Table, colName, ptr, &fkDef))
 		}
 	}
 	for _, chkSQL := range ct.CheckSQLs {
@@ -325,8 +332,8 @@ func validateClusterForeignKeyDef(text string, fk *vibesql.ForeignKeyDef) error 
 	if fk.OnDelete == vibesql.ReferentialSetDefault {
 		return refuse("FOREIGN KEY ... ON DELETE SET DEFAULT is not supported on the cluster endpoint")
 	}
-	if fk.OnUpdate != vibesql.ReferentialNoAction && fk.OnUpdate != vibesql.ReferentialRestrict {
-		return refuse("FOREIGN KEY ... ON UPDATE " + fk.OnUpdate.String() + " is not supported on the cluster endpoint")
+	if fk.OnUpdate == vibesql.ReferentialSetDefault {
+		return refuse("FOREIGN KEY ... ON UPDATE SET DEFAULT is not supported on the cluster endpoint")
 	}
 	return nil
 }

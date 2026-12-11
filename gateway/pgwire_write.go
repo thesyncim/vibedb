@@ -36,6 +36,7 @@ type postgresWriteStatement struct {
 	compiled                  *query.DMLStatement
 	returning                 *query.Statement
 	directReturningLoses      bool
+	distributedTxCompatible   bool
 	paramTypes                []driver.ParamType
 	catalogGeneration         uint64
 	closed                    bool
@@ -182,9 +183,10 @@ func (s *postgresSession) prepareWrite(
 		insertColumns:             insertColumns,
 		insertOnConflictDoNothing: insertOnConflictDoNothing,
 		params:                    parsed.Params(), compiled: compiled,
-		returning:            returningStmt,
-		directReturningLoses: directReturningLoses,
-		documents:            documents,
+		returning:               returningStmt,
+		directReturningLoses:    directReturningLoses,
+		distributedTxCompatible: distributedTxDMLShape(parsed, text) == nil,
+		documents:               documents,
 		paramTypes:           resolvedParameterTypes,
 		catalogGeneration:    catalogGeneration,
 	}
@@ -452,12 +454,13 @@ func (s *postgresSession) takeCachedWrite(
 	gen := snapshot.Generation()
 	materialize := func(c *postgresWriteCache) *postgresWriteStatement {
 		statement := &postgresWriteStatement{
-			session:           s,
-			text:              c.text,
-			kind:              c.kind,
-			table:             c.table,
-			params:            c.params,
-			catalogGeneration: c.catalogGeneration,
+			session:                 s,
+			text:                    c.text,
+			kind:                    c.kind,
+			table:                   c.table,
+			params:                  c.params,
+			catalogGeneration:       c.catalogGeneration,
+			distributedTxCompatible: c.distributedTxCompatible,
 		}
 		*c = postgresWriteCache{}
 		s.statements[statement] = struct{}{}
@@ -490,11 +493,12 @@ func (s *postgresSession) retainWrite(statement *postgresWriteStatement) {
 		s.writeCacheExtra[0] = s.writeCache
 	}
 	s.writeCache = postgresWriteCache{
-		text:              statement.text,
-		kind:              statement.kind,
-		table:             statement.table,
-		params:            statement.params,
-		catalogGeneration: statement.catalogGeneration,
+		text:                    statement.text,
+		kind:                    statement.kind,
+		table:                   statement.table,
+		params:                  statement.params,
+		catalogGeneration:       statement.catalogGeneration,
+		distributedTxCompatible: statement.distributedTxCompatible,
 	}
 }
 
@@ -583,6 +587,13 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 		s.backend.DistributedTxn != nil && p.directReturningLosesRows() {
 		return p.execDistributedWrite(ctx, args)
 	}
+	// Autocommit parent DELETE or UPDATE with ON DELETE/ON UPDATE CASCADE or
+	// SET NULL transparently executes inside an ephemeral DistributedTxSession
+	// so cross-table referential actions commit atomically without manual BEGIN.
+	if s.state == driver.SessionIdle && s.backend != nil &&
+		s.backend.DistributedTxn != nil && p.needsInteractiveReferentialAction() {
+		return p.execDistributedWrite(ctx, args)
+	}
 	if s.state == driver.SessionInTransaction {
 		if s.backend == nil || s.backend.WriteBatch == nil || p.returning != nil || p.insertSelectSQL != "" {
 			return nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
@@ -612,13 +623,49 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 
 // directReturningLosesRows reports a RETURNING statement the durable direct
 // path would commit without returning its rows: INSERT ... VALUES, and UPDATE
-// whose condition is one exact primary-key equality.
+// whose condition is one exact primary-key equality, on tables without global
+// indexes. Tables with global indexes (e.g. UNIQUE columns) route through
+// replicated_sql_transaction.go, which supports global index maintenance and
+// populates ReturningDocs.
 func (p *postgresWriteStatement) directReturningLosesRows() bool {
-	return p.directReturningLoses
+	if !p.directReturningLoses {
+		return false
+	}
+	if p.session != nil && p.session.backend != nil &&
+		p.session.backend.Executor != nil && p.session.backend.Executor.catalog != nil {
+		if snap := p.session.backend.Executor.catalog.Current(); snap != nil && snap.tableHasGlobalIndex(p.table) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *postgresWriteStatement) needsInteractiveReferentialAction() bool {
+	if !p.distributedTxCompatible || p.session == nil || p.session.backend == nil ||
+		p.session.backend.Executor == nil || p.session.backend.Executor.catalog == nil {
+		return false
+	}
+	snap := p.session.backend.Executor.catalog.Current()
+	if snap == nil {
+		return false
+	}
+	switch p.kind {
+	case sqlast.KindDelete:
+		return snap.hasReferentialDeleteCascadeOrSetNull(p.table) &&
+			!snap.hasCascadeOrSetNullGlobalIndex(p.table, true)
+	case sqlast.KindUpdate:
+		return snap.hasReferentialUpdateCascadeOrSetNull(p.table) &&
+			!snap.hasCascadeOrSetNullGlobalIndex(p.table, false)
+	default:
+		return false
+	}
 }
 
 func computeDirectReturningLosesRows(statement *sqlast.Statement, snapshot *Snapshot) bool {
 	if statement == nil {
+		return false
+	}
+	if snapshot != nil && snapshot.tableHasGlobalIndex(statement.Table()) {
 		return false
 	}
 	switch statement.Kind {

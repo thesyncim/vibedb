@@ -429,7 +429,7 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 			if chkSQL == "" {
 				return false, false, ErrReplicatedSchemaCatalogImage
 			}
-			meta.Checks = append(meta.Checks, chkSQL)
+			meta.addCheckConstraint(alt.NewName, chkSQL)
 			meta.invalidateCompiledConstraints()
 		case sqlast.AlterDropConstraint:
 			cname := alt.NewName
@@ -440,13 +440,14 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 					break
 				}
 			}
-			if idx < 0 {
+			if idx >= 0 {
+				meta.ForeignKeys = append(meta.ForeignKeys[:idx], meta.ForeignKeys[idx+1:]...)
+			} else if !meta.dropCheckConstraint(cname) {
 				if definition.IfExists || alt.IfExists {
 					return false, true, nil
 				}
 				return false, false, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, cname, name)
 			}
-			meta.ForeignKeys = append(meta.ForeignKeys[:idx], meta.ForeignKeys[idx+1:]...)
 		default:
 			return false, false, ErrReplicatedSchemaCatalogImage
 		}
