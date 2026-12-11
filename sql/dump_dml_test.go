@@ -89,7 +89,11 @@ func dumpInsert(s *InsertStmt) string {
 			if j != 0 {
 				b.WriteString(", ")
 			}
-			dumpOperand(&b, value)
+			if value.Kind == OperandExpression && j < len(s.Rows[i].Exprs) && s.Rows[i].Exprs[j] != nil {
+				dumpScalar(&b, s.Rows[i].Exprs[j])
+			} else {
+				dumpOperand(&b, value)
+			}
 		}
 		b.WriteByte(')')
 	}

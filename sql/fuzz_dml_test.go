@@ -34,6 +34,8 @@ func FuzzParseStatement(f *testing.F) {
 		`INSERT INTO t VALUES ({"id":"a"}), ('{"id":"b"}')`,
 		`INSERT INTO t SELECT returning, returning, returning, returning, returning, returning, returning, returning FROM src WHERE`,
 		`INSERT INTO t (id, active) VALUES ('a', TRUE), ('b', FALSE)`,
+		`INSERT INTO A(A,B)VALUES('',A)`,
+		`INSERT INTO t (a, b, c, d) VALUES (1 + 2, UPPER('a'), DEFAULT, ? + 1)`,
 		`INSERT INTO t AS target (id, active) VALUES ('a', TRUE) RETURNING target.id`,
 		`INSERT INTO t (id, name) VALUES (?, ?) ON CONFLICT DO UPDATE SET name = EXCLUDED.name`,
 		`INSERT INTO excluded AS target (id, n) VALUES (?, ?) ON CONFLICT DO UPDATE SET n = target.n + EXCLUDED.n`,
@@ -275,11 +277,28 @@ func checkInsert(t *testing.T, s *InsertStmt) {
 		if len(row.Values) != wantValues {
 			t.Fatalf("row %d has %d values, want %d", i, len(row.Values), wantValues)
 		}
-		for _, value := range row.Values {
+		for j, value := range row.Values {
 			switch value.Kind {
-			case OperandString, OperandNumber, OperandBool, OperandJSON, OperandNull:
+			case OperandString, OperandNumber, OperandBool, OperandJSON, OperandNull, OperandDefault:
+				if j < len(row.Exprs) && row.Exprs[j] != nil {
+					t.Fatalf("row %d value %d of kind %d unexpectedly retained an expression", i, j, value.Kind)
+				}
 			case OperandParam:
+				if j < len(row.Exprs) && row.Exprs[j] != nil {
+					t.Fatalf("row %d value %d of kind %d unexpectedly retained an expression", i, j, value.Kind)
+				}
 				seen++
+			case OperandExpression:
+				if j >= len(row.Exprs) || row.Exprs[j] == nil {
+					t.Fatalf("row %d value %d has OperandExpression without an expression", i, j)
+				}
+				if hasPath, hasAgg := scalarDependencyKinds(row.Exprs[j]); hasPath || hasAgg {
+					t.Fatalf("row %d value %d expression depends on row/aggregate: path=%v agg=%v", i, j, hasPath, hasAgg)
+				}
+				if scalarHasDisallowedInsertExpr(row.Exprs[j]) {
+					t.Fatalf("row %d value %d expression contains disallowed subquery or SCORE()", i, j)
+				}
+				seen += checkScalarInvariants(t, &SelectStmt{}, row.Exprs[j], nil)
 			default:
 				t.Fatalf("row %d has a value of kind %d", i, value.Kind)
 			}
@@ -320,7 +339,7 @@ func checkInsert(t *testing.T, s *InsertStmt) {
 					t.Fatalf("conflict assignment %d has an expression marker without an expression", i)
 				}
 				switch assignment.Value.Kind {
-				case OperandString, OperandNumber, OperandBool, OperandNull:
+				case OperandString, OperandNumber, OperandBool, OperandNull, OperandDefault:
 				case OperandParam:
 					seen++
 				case OperandExcluded:
@@ -369,7 +388,7 @@ func checkUpdate(t *testing.T, s *UpdateStmt) {
 				continue
 			}
 			switch assignment.Value.Kind {
-			case OperandString, OperandNumber, OperandBool, OperandNull:
+			case OperandString, OperandNumber, OperandBool, OperandNull, OperandDefault:
 			case OperandParam:
 				seen++
 			default:
@@ -545,4 +564,45 @@ func checkCreateIndex(t *testing.T, s *CreateIndexStmt) {
 	if s.HasName && s.Name == "" {
 		t.Fatal("an index reports a name it does not have")
 	}
+}
+
+func scalarHasDisallowedInsertExpr(expr *ScalarExpr) bool {
+	if expr == nil {
+		return false
+	}
+	if expr.Kind == ScalarScore {
+		return true
+	}
+	if scalarHasDisallowedInsertExpr(expr.Left) ||
+		scalarHasDisallowedInsertExpr(expr.Right) ||
+		scalarHasDisallowedInsertExpr(expr.Else) {
+		return true
+	}
+	for i := range expr.Whens {
+		if predicateHasDisallowedInsertExpr(expr.Whens[i].Predicate) ||
+			scalarHasDisallowedInsertExpr(expr.Whens[i].Match) ||
+			scalarHasDisallowedInsertExpr(expr.Whens[i].Result) {
+			return true
+		}
+	}
+	return false
+}
+
+func predicateHasDisallowedInsertExpr(expr *Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if expr.Subquery != nil || expr.Agg != AggNone || expr.Path != nil || expr.RightPath != nil {
+		return true
+	}
+	if scalarHasDisallowedInsertExpr(expr.ScalarLeft) ||
+		scalarHasDisallowedInsertExpr(expr.ScalarRight) {
+		return true
+	}
+	for _, child := range expr.Kids {
+		if predicateHasDisallowedInsertExpr(child) {
+			return true
+		}
+	}
+	return false
 }

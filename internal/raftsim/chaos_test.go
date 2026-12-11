@@ -6,8 +6,48 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
+
+func sameChaosFailureClass(want, got error) bool {
+	if want == nil || got == nil {
+		return want == got
+	}
+	for _, sentinel := range []error{
+		ErrLiveness,
+		ErrLogMatching,
+		ErrInvariant,
+		ErrMachineInvariant,
+		ErrStoreInvariant,
+		ErrInvalidEvent,
+		ErrClusterStopped,
+		ErrNetworkFull,
+		ErrTraceFull,
+		ErrMachineFull,
+		ErrQueueFull,
+		ErrInvalidScenario,
+		ErrInvalidTrace,
+		raftmodel.ErrUnsupported,
+		raftmodel.ErrWrongPhase,
+		raftmodel.ErrAdmissionBound,
+		raftmodel.ErrReadyPending,
+	} {
+		if errors.Is(want, sentinel) {
+			return errors.Is(got, sentinel)
+		}
+	}
+	return got.Error() == want.Error()
+}
+
+func shrinkChaosFailure(cfg ChaosConfig, origErr error) (error, string) {
+	shrunk, repro := ShrinkChaosScenario(cfg, func(candidate ChaosScript) bool {
+		_, runErr := ExecuteChaosScript(candidate, nil)
+		return sameChaosFailureClass(origErr, runErr)
+	})
+	_, shrunkErr := ExecuteChaosScript(shrunk, nil)
+	return shrunkErr, repro
+}
 
 func TestRaftSimChaos(t *testing.T) {
 	cases := []struct {
@@ -53,11 +93,8 @@ func TestRaftSimChaos(t *testing.T) {
 				}
 				res, err := RunChaosScenario(cfg)
 				if err != nil {
-					_, repro := ShrinkChaosScenario(cfg, func(candidate ChaosScript) bool {
-						_, runErr := ExecuteChaosScript(candidate, nil)
-						return runErr != nil
-					})
-					t.Fatalf("chaos failure: %v\nminimized reproducer: %s", err, repro)
+					shrunkErr, repro := shrinkChaosFailure(cfg, err)
+					t.Fatalf("chaos failure: %v\nshrunk error: %v\nminimized reproducer: %s", err, shrunkErr, repro)
 				}
 				if res.LeaderID == 0 || res.ProposalsCommitted == 0 {
 					t.Fatalf("seed=0x%016x unexpected liveness result: %+v", seed, res)
@@ -264,9 +301,31 @@ func TestShrinkChaosScript(t *testing.T) {
 	})
 }
 
+func TestRaftSimChaosDeadbedbLivenessRegression(t *testing.T) {
+	// Regression for FuzzRaftSimChaos nightly reproducer (uint64(0xdeadbedb), 'X', 0xc1):
+	// a partitioned follower bumped term via PreVoteResp and replied with
+	// MsgAppResp{Index:0}, pushing leader Next below FirstIndex so synchronous
+	// raftmodel.Node previously wedged on ErrSnapshotTemporarilyUnavailable.
+	cfg := ChaosConfig{
+		Seed:           0x00000000deadbedb,
+		Voters:         3,
+		Steps:          79,
+		VerifyLiveness: true,
+	}
+	res, err := RunChaosScenario(cfg)
+	if err != nil {
+		shrunkErr, repro := shrinkChaosFailure(cfg, err)
+		t.Fatalf("deadbedb liveness regression failed: %v\nshrunk error: %v\nminimized reproducer: %s", err, shrunkErr, repro)
+	}
+	if res.LeaderID == 0 || res.ProposalsCommitted == 0 {
+		t.Fatalf("unexpected liveness result: %+v", res)
+	}
+}
+
 func FuzzRaftSimChaos(f *testing.F) {
 	f.Add(uint64(1), uint8(3), uint8(40))
 	f.Add(uint64(0xdeadbeef), uint8(3), uint8(50))
+	f.Add(uint64(0xdeadbedb), uint8('X'), uint8(0xc1))
 	f.Add(uint64(0x123456789abcdef0), uint8(5), uint8(45))
 	f.Add(uint64(0x7f4a7c159e3779b9), uint8(3), uint8(60))
 
@@ -283,11 +342,8 @@ func FuzzRaftSimChaos(f *testing.F) {
 			VerifyLiveness: true,
 		}
 		if _, err := RunChaosScenario(cfg); err != nil {
-			_, repro := ShrinkChaosScenario(cfg, func(candidate ChaosScript) bool {
-				_, runErr := ExecuteChaosScript(candidate, nil)
-				return runErr != nil
-			})
-			t.Fatalf("chaos invariant failed: %v\nminimized reproducer: %s", err, repro)
+			shrunkErr, repro := shrinkChaosFailure(cfg, err)
+			t.Fatalf("chaos invariant failed: %v\nshrunk error: %v\nminimized reproducer: %s", err, shrunkErr, repro)
 		}
 	})
 }

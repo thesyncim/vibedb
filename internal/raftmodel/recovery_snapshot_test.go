@@ -1,6 +1,7 @@
 package raftmodel
 
 import (
+	"errors"
 	"testing"
 
 	"go.etcd.io/raft/v3"
@@ -46,8 +47,16 @@ func TestRecoveryStorageDefersSnapshotsButPreservesRecoveryState(t *testing.T) {
 		t.Fatalf("StableStore.Snapshot() error = %v", err)
 	}
 	gotSnapshot, err := recovery.Snapshot()
-	if gotSnapshot != nil || err != raft.ErrSnapshotTemporarilyUnavailable {
-		t.Fatalf("recovery Snapshot() = %v, %v, want nil and exact temporary-unavailable error", gotSnapshot, err)
+	if err != nil {
+		t.Fatalf("recovery Snapshot() error = %v", err)
+	}
+	if len(gotSnapshot.GetData()) != 0 {
+		t.Fatalf("recovery Snapshot() leaked %d snapshot data bytes", len(gotSnapshot.GetData()))
+	}
+	if gotSnapshot.GetMetadata().GetIndex() != 1 || gotSnapshot.GetMetadata().GetTerm() != 1 ||
+		!proto.Equal(gotSnapshot.GetMetadata().GetConfState(), published.ConfState) {
+		t.Fatalf("recovery Snapshot() metadata = %v, want base index=1 term=1 conf=%v",
+			gotSnapshot.GetMetadata(), published.ConfState)
 	}
 	if raft.IsEmptySnap(durableSnapshot) {
 		t.Fatal("underlying durable snapshot became unavailable")
@@ -333,7 +342,20 @@ func (cluster *recoveryRawCluster) settle(
 			progressed = true
 			for _, message := range messages {
 				switch message.GetType() {
-				case pb.MsgSnap, pb.MsgSnapStatus:
+				case pb.MsgSnap:
+					snap := message.GetSnapshot()
+					if snap == nil || len(snap.GetData()) != 0 {
+						t.Fatalf("non-empty snapshot escaped recovery containment: %v", message)
+					}
+					meta := snap.GetMetadata()
+					from, to, term := message.GetFrom(), message.GetTo(), message.GetTerm()
+					index, logTerm := meta.GetIndex(), meta.GetTerm()
+					message = &pb.Message{
+						Type: pb.MsgApp.Enum(), From: &from, To: &to, Term: &term,
+						Index: &index, LogTerm: &logTerm, Commit: &index,
+					}
+					member.raw.ReportSnapshot(to, raft.SnapshotFailure)
+				case pb.MsgSnapStatus:
 					t.Fatalf("snapshot protocol message escaped recovery containment: %s", message.GetType())
 				}
 				if hold != nil && hold(message) || drop != nil && drop(message) {
@@ -397,5 +419,222 @@ func clusterProgress(
 	})
 	if !found {
 		t.Fatalf("leader has no progress record for member %d", memberID)
+	}
+}
+
+func TestSyncNodeConvertsBaseMsgSnapToProbeAndReportsFailure(t *testing.T) {
+	node, _, _ := newTestNode(t, 1, []uint64{1, 2})
+	drain := func(send func(*pb.Message) error) []*pb.Message {
+		t.Helper()
+		var sent []*pb.Message
+		for {
+			captured, err := node.CaptureReady()
+			if err != nil {
+				t.Fatalf("CaptureReady: %v", err)
+			}
+			if !captured {
+				return sent
+			}
+			if err := node.PersistReady(); err != nil {
+				t.Fatalf("PersistReady: %v", err)
+			}
+			if err := node.DrainMessages(func(msg *pb.Message) error {
+				if send != nil {
+					if err := send(msg); err != nil {
+						return err
+					}
+				}
+				sent = append(sent, proto.Clone(msg).(*pb.Message))
+				return nil
+			}); err != nil {
+				t.Fatalf("DrainMessages: %v", err)
+			}
+			if err := node.InstallSnapshot(); err != nil {
+				t.Fatalf("InstallSnapshot: %v", err)
+			}
+			for node.Phase() == PhaseSnapshotInstalled {
+				res, err := node.ApplyNextBatch(nil)
+				if err != nil {
+					t.Fatalf("ApplyNextBatch: %v", err)
+				}
+				if res.Normal.Len() != 0 {
+					if err := node.SettleAppliedNormalBatch(res.Normal); err != nil {
+						t.Fatalf("SettleAppliedNormalBatch: %v", err)
+					}
+				}
+			}
+			if _, err := node.RecordReadStates(); err != nil {
+				t.Fatalf("RecordReadStates: %v", err)
+			}
+			if err := node.AdvanceReady(); err != nil {
+				t.Fatalf("AdvanceReady: %v", err)
+			}
+		}
+	}
+
+	if err := node.Campaign(); err != nil {
+		t.Fatalf("Campaign: %v", err)
+	}
+	msgs := drain(nil)
+	for _, pair := range [][2]pb.MessageType{
+		{pb.MsgPreVote, pb.MsgPreVoteResp},
+		{pb.MsgVote, pb.MsgVoteResp},
+	} {
+		var req *pb.Message
+		for _, m := range msgs {
+			if m.GetType() == pair[0] && m.GetTo() == 2 {
+				req = m
+			}
+		}
+		if req == nil {
+			t.Fatalf("missing %s to peer 2", pair[0])
+		}
+		from, to, term := uint64(2), uint64(1), req.GetTerm()
+		if err := node.Step(&pb.Message{Type: pair[1].Enum(), From: &from, To: &to, Term: &term}); err != nil {
+			t.Fatalf("Step(%s): %v", pair[1], err)
+		}
+		msgs = drain(nil)
+	}
+	if status := node.Status(); status.RaftState != raft.StateLeader {
+		t.Fatalf("leader status = %+v, want StateLeader", status)
+	}
+
+	// Reject at index 1 with RejectHint 0 forces Next below FirstIndex (2),
+	// causing RawNode to emit a metadata-only base MsgSnap for peer 2.
+	from, to, term := uint64(2), uint64(1), node.Status().GetTerm()
+	idx, hint := uint64(1), uint64(0)
+	reject := true
+	if err := node.Step(&pb.Message{
+		Type: pb.MsgAppResp.Enum(), From: &from, To: &to, Term: &term,
+		Index: &idx, Reject: &reject, RejectHint: &hint,
+	}); err != nil {
+		t.Fatalf("Step(reject MsgAppResp): %v", err)
+	}
+	captured, err := node.CaptureReady()
+	if err != nil || !captured {
+		t.Fatalf("CaptureReady() = %v, %v", captured, err)
+	}
+	if err := node.PersistReady(); err != nil {
+		t.Fatalf("PersistReady: %v", err)
+	}
+
+	// A transient send failure must leave messagePos unchanged and keep
+	// PendingSnapshot untouched until the probe is actually sent and Ready advances.
+	sendErr := errors.New("transient transport failure")
+	if sent, err := node.SendNextMessage(func(msg *pb.Message) error {
+		if msg.GetType() == pb.MsgSnap || msg.Snapshot != nil {
+			t.Fatalf("snapshot message leaked to transport: %v", msg)
+		}
+		return sendErr
+	}); sent || !errors.Is(err, sendErr) {
+		t.Fatalf("SendNextMessage(transient error) = %v, %v", sent, err)
+	}
+	if progress, ok := node.Progress(2); !ok || progress.PendingSnapshot != 1 || progress.Match != 0 {
+		t.Fatalf("progress after failed probe send = %+v (ok=%v), want Match=0 PendingSnapshot=1", progress, ok)
+	}
+
+	// Retrying sends the empty MsgApp base probe; AdvanceReady reports SnapshotFailure.
+	var probe *pb.Message
+	if err := node.DrainMessages(func(msg *pb.Message) error {
+		if msg.GetType() == pb.MsgSnap || msg.Snapshot != nil {
+			t.Fatalf("snapshot message leaked to transport: %v", msg)
+		}
+		if msg.GetType() == pb.MsgApp && msg.GetTo() == 2 && msg.GetIndex() == 1 && len(msg.Entries) == 0 {
+			probe = proto.Clone(msg).(*pb.Message)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("DrainMessages(retry): %v", err)
+	}
+	if probe == nil || probe.GetLogTerm() != 1 || probe.GetCommit() != 1 {
+		t.Fatalf("missing exact MsgApp base probe: %v", probe)
+	}
+	if err := node.InstallSnapshot(); err != nil {
+		t.Fatalf("InstallSnapshot: %v", err)
+	}
+	for node.Phase() == PhaseSnapshotInstalled {
+		res, err := node.ApplyNextBatch(nil)
+		if err != nil {
+			t.Fatalf("ApplyNextBatch: %v", err)
+		}
+		if res.Normal.Len() != 0 {
+			if err := node.SettleAppliedNormalBatch(res.Normal); err != nil {
+				t.Fatalf("SettleAppliedNormalBatch: %v", err)
+			}
+		}
+	}
+	if _, err := node.RecordReadStates(); err != nil {
+		t.Fatalf("RecordReadStates: %v", err)
+	}
+	if err := node.AdvanceReady(); err != nil {
+		t.Fatalf("AdvanceReady: %v", err)
+	}
+	progress, ok := node.Progress(2)
+	if !ok || progress.Match != 0 || progress.PendingSnapshot != 0 || progress.State != tracker.StateProbe.String() {
+		t.Fatalf("progress after AdvanceReady = %+v (ok=%v), want Match=0 PendingSnapshot=0 StateProbe", progress, ok)
+	}
+
+	// Only an ordinary AppendEntries response from peer 2 advances Match and resumes replication.
+	if err := node.Step(&pb.Message{
+		Type: pb.MsgAppResp.Enum(), From: &from, To: &to, Term: &term, Index: &idx,
+	}); err != nil {
+		t.Fatalf("Step(base ack): %v", err)
+	}
+	drain(nil)
+	progress, ok = node.Progress(2)
+	if !ok || progress.Match != 1 || progress.PendingSnapshot != 0 || progress.State != tracker.StateReplicate.String() {
+		t.Fatalf("progress after base ack = %+v (ok=%v), want Match=1 PendingSnapshot=0 StateReplicate", progress, ok)
+	}
+}
+
+func TestSyncNodeRejectsNonBaseOrDataBearingMsgSnap(t *testing.T) {
+	cases := []struct {
+		name  string
+		index uint64
+		term  uint64
+		data  []byte
+	}{
+		{name: "non-empty data", index: 1, term: 1, data: []byte("snapshot-bytes")},
+		{name: "non-base index", index: 2, term: 1},
+		{name: "non-base term", index: 1, term: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node, _, _ := newTestNode(t, 1, []uint64{1, 2, 3})
+			if err := node.Campaign(); err != nil {
+				t.Fatalf("Campaign: %v", err)
+			}
+			captured, err := node.CaptureReady()
+			if err != nil || !captured {
+				t.Fatalf("CaptureReady() = %v, %v", captured, err)
+			}
+			from, to, msgTerm := uint64(1), uint64(2), uint64(2)
+			snapIdx, snapTerm := tc.index, tc.term
+			node.ready.Messages = append(node.ready.Messages, &pb.Message{
+				Type: pb.MsgSnap.Enum(), From: &from, To: &to, Term: &msgTerm,
+				Snapshot: &pb.Snapshot{
+					Data: tc.data,
+					Metadata: &pb.SnapshotMetadata{
+						Index:     &snapIdx,
+						Term:      &snapTerm,
+						ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}},
+					},
+				},
+			})
+			if err := node.PersistReady(); err != nil {
+				t.Fatalf("PersistReady: %v", err)
+			}
+			calls := 0
+			sent, err := node.SendNextMessage(func(*pb.Message) error {
+				calls++
+				return nil
+			})
+			if sent || !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("SendNextMessage() = %v, %v, want false, ErrUnsupported", sent, err)
+			}
+			if calls != 0 || node.messagePos != 0 {
+				t.Fatalf("rejected MsgSnap invoked send %d times, messagePos=%d", calls, node.messagePos)
+			}
+		})
 	}
 }
