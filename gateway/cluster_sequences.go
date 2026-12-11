@@ -513,7 +513,7 @@ func (s *postgresSession) hasClusterRelation(name string) bool {
 			}
 		}
 	}
-	if _, ok, _ := s.backend.viewRegistry().ResolveSQLView(name); ok {
+	if s.backend.viewRegistry().hasRelation(name) {
 		return true
 	}
 	return false

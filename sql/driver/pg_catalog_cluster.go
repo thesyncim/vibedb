@@ -183,6 +183,14 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 			PrimaryKey: tbl.PrimaryKey,
 			Checks:     slices.Clone(tbl.Checks),
 		}
+		if tbl.MaterializedView != nil {
+			meta.MaterializedView = &materializedViewMeta{
+				Query:     tbl.MaterializedView.Query,
+				Columns:   slices.Clone(tbl.MaterializedView.Columns),
+				Outputs:   slices.Clone(tbl.MaterializedView.Outputs),
+				Populated: tbl.MaterializedView.Populated,
+			}
+		}
 		if len(tbl.Columns) != 0 {
 			fields := make([]schemaFieldMeta, len(tbl.Columns))
 			for i, c := range tbl.Columns {
@@ -205,7 +213,10 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 			})
 		}
 
-		pkPtrs := tablePrimaryKeyPointers(meta)
+		var pkPtrs []string
+		if !meta.isMaterializedView() {
+			pkPtrs = tablePrimaryKeyPointers(meta)
+		}
 		pkSet := make(map[string]struct{}, len(pkPtrs))
 		for _, p := range pkPtrs {
 			pkSet[p] = struct{}{}
@@ -215,6 +226,9 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 		seenPtr := make(map[string]struct{}, len(tbl.Columns)+len(pkPtrs))
 		if meta.Schema != nil {
 			for _, f := range meta.Schema.Fields {
+				if meta.isMaterializedView() && f.Path == matViewPrimaryKey {
+					continue
+				}
 				if _, dup := seenPtr[f.Path]; dup {
 					continue
 				}
@@ -231,6 +245,24 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 					generatedExpr: f.GeneratedExpr,
 				})
 				colByPtr[f.Path] = attnum
+			}
+		}
+		if meta.isMaterializedView() && len(cols) == 0 {
+			for _, outName := range meta.MaterializedView.Outputs {
+				escaped := strings.ReplaceAll(strings.ReplaceAll(outName, "~", "~0"), "/", "~1")
+				ptr := "/" + escaped
+				if _, dup := seenPtr[ptr]; dup {
+					continue
+				}
+				seenPtr[ptr] = struct{}{}
+				attnum := int64(len(cols) + 1)
+				cols = append(cols, pgCatalogColSnap{
+					attnum:  attnum,
+					name:    outName,
+					pointer: ptr,
+					pgType:  pgBuiltinTypes[18], // jsonb
+				})
+				colByPtr[ptr] = attnum
 			}
 		}
 		for _, ptr := range pkPtrs {
@@ -265,7 +297,7 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 			}
 		}
 		var pkIdxOID int64
-		if len(pkPtrs) > 0 {
+		if !meta.isMaterializedView() && len(pkPtrs) > 0 {
 			pkIdxOID = snap.oids.oidFor("idx:" + tbl.Name + ":" + tbl.Name + "_pkey")
 		}
 		idxOIDs := make([]int64, len(meta.Indexes))

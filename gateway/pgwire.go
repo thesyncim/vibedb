@@ -255,6 +255,7 @@ type postgresReadCache struct {
 	resultParamTypes  []driver.ParamType
 	catalogGeneration uint64
 	statsEpoch        uint64
+	viewGeneration    uint64
 	execution         preparedQueryExecution
 }
 
@@ -679,8 +680,9 @@ func (s *postgresSession) takeCachedRead(
 	}
 	gen := snapshot.Generation()
 	statsEpoch := snapshot.StatsEpoch()
+	viewGen := s.backend.viewRegistry().currentGeneration()
 	matches := func(c *postgresReadCache) bool {
-		return c.compiled != nil && c.catalogGeneration == gen && c.statsEpoch == statsEpoch &&
+		return c.compiled != nil && c.catalogGeneration == gen && c.statsEpoch == statsEpoch && c.viewGeneration == viewGen &&
 			c.text == text && slices.Equal(c.parameterTypes, parameterTypes)
 	}
 	materialize := func(c *postgresReadCache) *postgresStatement {
@@ -692,6 +694,7 @@ func (s *postgresSession) takeCachedRead(
 			cacheParameterTypes: c.parameterTypes,
 			catalogGeneration:   c.catalogGeneration,
 			statsEpoch:          c.statsEpoch,
+			viewGeneration:      c.viewGeneration,
 			execution:           c.execution,
 		}
 		*c = postgresReadCache{}
@@ -735,6 +738,7 @@ func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 		resultParamTypes:  statement.paramTypes,
 		catalogGeneration: statement.catalogGeneration,
 		statsEpoch:        statement.statsEpoch,
+		viewGeneration:    statement.viewGeneration,
 		execution:         statement.execution,
 	}
 	statement.compiled = nil
@@ -752,7 +756,7 @@ func (s *postgresSession) Tables(ctx context.Context) ([]driver.TableInfo, error
 		return nil, ErrNoCatalog
 	}
 	profiles := snapshot.ReplicatedTableProfiles()
-	return replicatedTableInfos(snapshot, profiles), nil
+	return s.attachMatViewTableInfos(snapshot, replicatedTableInfos(snapshot, profiles)), nil
 }
 
 func replicatedTableInfos(snapshot *Snapshot, profiles []ReplicatedTableProfile) []driver.TableInfo {
@@ -835,11 +839,18 @@ func (s *postgresSession) prepare(
 	if err := s.requireCapability(serviceauthz.CapabilityDataRead); err != nil {
 		return nil, err
 	}
+	var viewGeneration uint64
 	if s.backend != nil {
-		if expanded, changed := s.backend.viewRegistry().expandViewSQL(text); changed {
+		reg := s.backend.viewRegistry()
+		viewGeneration = reg.currentGeneration()
+		expanded, changed, expErr := reg.expandViewAndMatViewSQL(text, parsed.Select)
+		if expErr != nil {
+			return nil, expErr
+		}
+		if changed {
 			var expandedParsed sqlast.Statement
 			var expandedParser sqlast.Parser
-			if expErr := expandedParser.ParseStatement(&expandedParsed, expanded); expErr == nil && expandedParsed.Kind == sqlast.KindSelect {
+			if parseErr := expandedParser.ParseStatement(&expandedParsed, expanded); parseErr == nil && expandedParsed.Kind == sqlast.KindSelect {
 				text = expanded
 				parsed = expandedParsed
 			}
@@ -869,6 +880,26 @@ func (s *postgresSession) prepare(
 		generation, routing, prepareErr := s.backend.Executor.prepareCatalogWithRefresh(ctx, text)
 		if prepareErr != nil {
 			if virtualDeps, ok := virtualPGCatalogDeps(tree); ok {
+				if expandedMat, changedMat := expandVirtualPGMatviewsStar(text, tree); changedMat {
+					var matParser sqlast.Parser
+					var matParsed sqlast.Statement
+					if matParseErr := matParser.ParseStatement(&matParsed, expandedMat); matParseErr == nil && matParsed.Kind == sqlast.KindSelect && matParsed.Select != nil {
+						var matCompiled *query.Statement
+						var matCompErr error
+						if len(queryParameterTypes) == 0 {
+							matCompiled, matCompErr = query.PrepareParsedStatement(expandedMat, matParsed.Select)
+						} else {
+							matCompiled, matCompErr = query.PrepareParsedStatementWithParameterTypes(
+								expandedMat, matParsed.Select, queryParameterTypes,
+							)
+						}
+						if matCompErr == nil {
+							compiled.Release()
+							compiled = matCompiled
+							tree = matParsed.Select
+						}
+					}
+				}
 				statement := &postgresStatement{
 					session:            s,
 					compiled:           compiled,
@@ -877,6 +908,7 @@ func (s *postgresSession) prepare(
 					explain:            parsed.Explain,
 					analyze:            parsed.Analyze,
 					paramTypes:         postgresSelectParameterTypes(compiled),
+					viewGeneration:     viewGeneration,
 				}
 				s.statements[statement] = struct{}{}
 				return statement, nil
@@ -899,6 +931,7 @@ func (s *postgresSession) prepare(
 		paramTypes:        postgresSelectParameterTypes(compiled),
 		catalogGeneration: catalogGeneration,
 		statsEpoch:        statsEpoch,
+		viewGeneration:    viewGeneration,
 		execution:         execution,
 	}
 	if !local && len(text) <= maxPostgresReadCacheSQLBytes &&
@@ -1011,6 +1044,7 @@ type postgresStatement struct {
 	cacheParameterTypes []driver.ParamType
 	catalogGeneration   uint64
 	statsEpoch          uint64
+	viewGeneration      uint64
 	execution           preparedQueryExecution
 }
 
@@ -1050,7 +1084,9 @@ func (p *postgresStatement) ReusableForParse() bool {
 		return false
 	}
 	snapshot := p.session.backend.Executor.catalog.Current()
-	return snapshot != nil && snapshot.Generation() == p.catalogGeneration && snapshot.StatsEpoch() == p.statsEpoch
+	return snapshot != nil && snapshot.Generation() == p.catalogGeneration &&
+		snapshot.StatsEpoch() == p.statsEpoch &&
+		p.session.backend.viewRegistry().currentGeneration() == p.viewGeneration
 }
 func (p *postgresStatement) Columns() []string {
 	if p.explain {

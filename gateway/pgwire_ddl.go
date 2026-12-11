@@ -19,6 +19,7 @@ func postgresDDLKind(kind sqlast.Kind) bool {
 	switch kind {
 	case sqlast.KindCreateTable, sqlast.KindDropTable, sqlast.KindCreateIndex, sqlast.KindAlterTable,
 		sqlast.KindDropIndex, sqlast.KindTruncate, sqlast.KindCreateView, sqlast.KindDropView,
+		sqlast.KindRefreshMaterializedView,
 		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence:
 		return true
 	}
@@ -77,11 +78,15 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 	if err := s.rejectExistingColumn(parsed); err != nil {
 		return nil, err
 	}
-	isViewDDL := parsed.Kind == sqlast.KindCreateView || parsed.Kind == sqlast.KindDropView
+	if err := s.validateDDLViewObjectType(parsed); err != nil {
+		return nil, err
+	}
+	isOrdinaryViewDDL := (parsed.Kind == sqlast.KindCreateView && parsed.CreateView != nil && !parsed.CreateView.Materialized) ||
+		(parsed.Kind == sqlast.KindDropView && parsed.DropView != nil && !parsed.DropView.Materialized)
 	isSequenceDDL := parsed.Kind == sqlast.KindCreateSequence ||
 		parsed.Kind == sqlast.KindAlterSequence ||
 		parsed.Kind == sqlast.KindDropSequence
-	if !isViewDDL && !isSequenceDDL && s.backend.DDL == nil {
+	if !isOrdinaryViewDDL && !isSequenceDDL && s.backend.DDL == nil {
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "coordinated SQL DDL is not configured for this endpoint")
 	}
 	p := &postgresDDLStatement{postgresWriteStatement: postgresWriteStatement{
@@ -128,27 +133,22 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (driver.Res
 	if err != nil {
 		return driver.Result{}, err
 	}
-	if p.kind == sqlast.KindCreateView || p.kind == sqlast.KindDropView {
+	if p.kind == sqlast.KindCreateView || p.kind == sqlast.KindDropView || p.kind == sqlast.KindRefreshMaterializedView {
 		var parser sqlast.Parser
 		var parsed sqlast.Statement
 		if err := parser.ParseStatement(&parsed, p.text); err != nil {
 			return driver.Result{}, err
 		}
-		hasTable := func(name string) bool {
-			if s.backend.Executor == nil || s.backend.Executor.catalog == nil {
-				return false
-			}
-			snap := s.backend.Executor.catalog.Current()
-			if snap == nil {
-				return false
-			}
-			for _, prof := range snap.ReplicatedTableProfiles() {
-				if prof.Table == name {
-					return true
-				}
-			}
-			return false
+		if p.kind == sqlast.KindRefreshMaterializedView {
+			return p.execRefreshMaterializedView(ctx, parsed.RefreshMaterializedView)
 		}
+		if p.kind == sqlast.KindCreateView && parsed.CreateView != nil && parsed.CreateView.Materialized {
+			return p.execCreateMaterializedView(ctx, parsed.CreateView)
+		}
+		if p.kind == sqlast.KindDropView && parsed.DropView != nil && parsed.DropView.Materialized {
+			return p.execDropMaterializedView(ctx, parsed.DropView)
+		}
+		hasTable := s.hasUserClusterTable
 		if p.kind == sqlast.KindCreateView {
 			if err := s.backend.viewRegistry().createView(parsed.CreateView, p.text, hasTable); err != nil {
 				return driver.Result{}, err
@@ -183,15 +183,110 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (driver.Res
 		}
 		return driver.Result{}, nil
 	}
-	if p.kind == sqlast.KindCreateTable {
-		var parser sqlast.Parser
-		var parsed sqlast.Statement
-		if err := parser.ParseStatement(&parsed, p.text); err == nil &&
-			parsed.CreateTable != nil && parsed.CreateTable.AsQuery != nil {
-			return p.execCreateTableAsSelect(ctx, parsed.CreateTable)
+	ddlText := p.text
+	var ddlParser sqlast.Parser
+	var ddlParsed sqlast.Statement
+	if err := ddlParser.ParseStatement(&ddlParsed, ddlText); err == nil {
+		if err := s.validateDDLViewObjectType(&ddlParsed); err != nil {
+			return driver.Result{}, err
+		}
+		switch ddlParsed.Kind {
+		case sqlast.KindCreateTable:
+			if ddlParsed.CreateTable != nil {
+				if ddlParsed.CreateTable.IfNotExists && s.backend != nil && s.backend.viewRegistry().hasRelation(ddlParsed.CreateTable.Table) {
+					return driver.Result{}, nil
+				}
+				if ddlParsed.CreateTable.AsQuery != nil {
+					return p.execCreateTableAsSelect(ctx, ddlParsed.CreateTable)
+				}
+			}
+		case sqlast.KindCreateIndex:
+			if ddlParsed.CreateIndex != nil && s.backend != nil {
+				if info, ok := s.backend.viewRegistry().lookupRelation(ddlParsed.CreateIndex.Table); ok && info.Materialized {
+					rewritten, err := rewriteMatViewIndexDDL(ddlText, &ddlParsed, info.BackingTable)
+					if err != nil {
+						return driver.Result{}, err
+					}
+					ddlText = rewritten
+				}
+			}
+		case sqlast.KindDropIndex:
+			if ddlParsed.DropIndex != nil && ddlParsed.DropIndex.HasTable && s.backend != nil {
+				if info, ok := s.backend.viewRegistry().lookupRelation(ddlParsed.DropIndex.Table); ok && info.Materialized {
+					rewritten, err := rewriteMatViewIndexDDL(ddlText, &ddlParsed, info.BackingTable)
+					if err != nil {
+						return driver.Result{}, err
+					}
+					ddlText = rewritten
+				}
+			}
 		}
 	}
-	return driver.Result{}, s.backend.DDL(ctx, s.authority, p.text)
+	return driver.Result{}, s.backend.DDL(ctx, s.authority, ddlText)
+}
+
+func (s *postgresSession) validateDDLViewObjectType(parsed *sqlast.Statement) error {
+	if parsed == nil || s == nil || s.backend == nil {
+		return nil
+	}
+	reg := s.backend.viewRegistry()
+	if !reg.hasAny() {
+		return nil
+	}
+	switch parsed.Kind {
+	case sqlast.KindDropTable:
+		if parsed.DropTable != nil {
+			if info, ok := reg.lookupRelation(parsed.DropTable.Table); ok {
+				if info.Materialized {
+					return fmt.Errorf("%w: %q is a materialized view, not a table", driver.ErrWrongObjectType, info.Name)
+				}
+				return fmt.Errorf("%w: %q is a view, not a table", driver.ErrWrongObjectType, info.Name)
+			}
+		}
+	case sqlast.KindTruncate:
+		if parsed.Truncate != nil {
+			tables := parsed.Truncate.Tables
+			if len(tables) == 0 && parsed.Truncate.Table != "" {
+				tables = []string{parsed.Truncate.Table}
+			}
+			for _, tbl := range tables {
+				if info, ok := reg.lookupRelation(tbl); ok {
+					if info.Materialized {
+						return fmt.Errorf("%w: cannot TRUNCATE materialized view %q", driver.ErrWrongObjectType, info.Name)
+					}
+					return fmt.Errorf("%w: cannot TRUNCATE view %q", driver.ErrWrongObjectType, info.Name)
+				}
+			}
+		}
+	case sqlast.KindAlterTable:
+		if parsed.AlterTable != nil {
+			if info, ok := reg.lookupRelation(parsed.AlterTable.Table); ok {
+				if info.Materialized {
+					return fmt.Errorf("%w: %q is a materialized view, not a table", driver.ErrWrongObjectType, info.Name)
+				}
+				return fmt.Errorf("%w: %q is a view, not a table", driver.ErrWrongObjectType, info.Name)
+			}
+		}
+	case sqlast.KindCreateIndex:
+		if parsed.CreateIndex != nil {
+			if info, ok := reg.lookupRelation(parsed.CreateIndex.Table); ok && !info.Materialized {
+				return fmt.Errorf("%w: cannot create index on view %q", driver.ErrWrongObjectType, info.Name)
+			}
+		}
+	case sqlast.KindDropIndex:
+		if parsed.DropIndex != nil && parsed.DropIndex.HasTable {
+			if info, ok := reg.lookupRelation(parsed.DropIndex.Table); ok && !info.Materialized {
+				return fmt.Errorf("%w: %q is a view, not a table or materialized view", driver.ErrWrongObjectType, info.Name)
+			}
+		}
+	case sqlast.KindCreateTable:
+		if parsed.CreateTable != nil && !parsed.CreateTable.IfNotExists {
+			if reg.hasRelation(parsed.CreateTable.Table) {
+				return fmt.Errorf("%w: %q", driver.ErrTableExists, parsed.CreateTable.Table)
+			}
+		}
+	}
+	return nil
 }
 
 func (p *postgresDDLStatement) execCreateTableAsSelect(
@@ -202,8 +297,18 @@ func (p *postgresDDLStatement) execCreateTableAsSelect(
 	if s.backend.Executor == nil || s.backend.DDL == nil || s.backend.Write == nil {
 		return driver.Result{}, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed CREATE TABLE AS SELECT requires executor, DDL, and write backends")
 	}
+	asQuerySQL := ct.AsQuerySQL
+	if s.backend != nil {
+		expanded, changed, expErr := s.backend.viewRegistry().expandViewAndMatViewSQL(asQuerySQL, ct.AsQuery)
+		if expErr != nil {
+			return driver.Result{}, expErr
+		}
+		if changed {
+			asQuerySQL = expanded
+		}
+	}
 	sourceRes, err := s.backend.Executor.queryForMutation(ctx, Query{
-		SQL: ct.AsQuerySQL, Class: ClassBatch,
+		SQL: asQuerySQL, Class: ClassBatch,
 	})
 	if err != nil {
 		return driver.Result{}, err

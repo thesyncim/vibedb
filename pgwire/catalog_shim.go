@@ -510,7 +510,9 @@ func respondListIndexes(a *catalogAnswer, _ string) *fixedResult {
 	entries := make([]indexRow, 0, 2*len(a.tables))
 	for i := range a.tables {
 		t := &a.tables[i]
-		entries = append(entries, indexRow{name: t.Name + "_pkey", table: t.Name})
+		if t.MaterializedView == nil {
+			entries = append(entries, indexRow{name: t.Name + "_pkey", table: t.Name})
+		}
 		for _, index := range t.Indexes {
 			entries = append(entries, indexRow{name: index.Name, table: t.Name})
 		}
@@ -576,8 +578,16 @@ func respondTableDetail(a *catalogAnswer, capture string) *fixedResult {
 	// relhasindex is true because every table has its primary-key index.
 	// amname is NULL rather than "heap": psql omits the access-method line,
 	// and no PostgreSQL access method actually stores these rows.
+	relkind := "r"
+	relhasindex := "t"
+	if t.MaterializedView != nil {
+		relkind = "m"
+		if len(t.Indexes) == 0 {
+			relhasindex = "f"
+		}
+	}
 	return catalogResult(cols, [][]*string{{
-		strPtr("0"), strPtr("r"), strPtr("t"), strPtr("f"), strPtr("f"),
+		strPtr("0"), strPtr(relkind), strPtr(relhasindex), strPtr("f"), strPtr("f"),
 		strPtr("f"), strPtr("f"), strPtr("f"), strPtr("f"), strPtr(""),
 		strPtr("0"), strPtr(""), strPtr("p"), strPtr("d"), nil,
 	}})

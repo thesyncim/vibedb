@@ -82,11 +82,35 @@ func (s *postgresSession) prepareWrite(
 			return nil, err
 		}
 	}
+	if s.backend != nil {
+		if info, ok := s.backend.viewRegistry().lookupRelation(parsed.Table()); ok {
+			if info.Materialized {
+				return nil, fmt.Errorf("%w: cannot modify materialized view %q", driver.ErrWrongObjectType, info.Name)
+			}
+			return nil, fmt.Errorf("%w: cannot modify view %q", driver.ErrWrongObjectType, info.Name)
+		}
+	}
 	if s.backend.Write == nil && s.backend.DistributedTxn == nil {
 		return nil, driver.ErrReadOnlyTransaction
 	}
 	if parsed.Kind != sqlast.KindInsert && parsed.Kind != sqlast.KindUpdate && parsed.Kind != sqlast.KindDelete {
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "RF3 PostgreSQL supports INSERT, UPDATE and DELETE")
+	}
+	if s.backend != nil {
+		switch parsed.Kind {
+		case sqlast.KindUpdate:
+			if parsed.Update != nil && parsed.Update.Filter != nil {
+				if err := s.backend.viewRegistry().checkMatViewDependencies(parsed.Update.Filter); err != nil {
+					return nil, err
+				}
+			}
+		case sqlast.KindDelete:
+			if parsed.Delete != nil && parsed.Delete.Filter != nil {
+				if err := s.backend.viewRegistry().checkMatViewDependencies(parsed.Delete.Filter); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	requireDistributedTx := false
 	insertOnConflictReturning := parsed.Kind == sqlast.KindInsert && parsed.ReturnsRows() &&
@@ -105,6 +129,24 @@ func (s *postgresSession) prepareWrite(
 		insertSelectSQL, extractErr = extractInsertSelectSource(text, parsed.Insert)
 		if extractErr != nil {
 			return nil, sqlast.NewFeatureNotSupportedError(text, 0, "RF3 PostgreSQL INSERT ... SELECT source could not be extracted")
+		}
+		if s.backend != nil {
+			expanded, changed, expErr := s.backend.viewRegistry().expandViewAndMatViewSQL(insertSelectSQL, parsed.Insert.Source)
+			if expErr != nil {
+				return nil, expErr
+			}
+			if changed {
+				var expParser sqlast.Parser
+				var expStmt sqlast.Statement
+				if parseErr := expParser.ParseStatement(&expStmt, expanded); parseErr == nil && expStmt.Kind == sqlast.KindSelect && expStmt.Select != nil {
+					if idx := strings.Index(text[parsed.Insert.SourcePos:], insertSelectSQL); idx >= 0 {
+						start := parsed.Insert.SourcePos + idx
+						text = text[:start] + expanded + text[start+len(insertSelectSQL):]
+					}
+					insertSelectSQL = expanded
+					parsed.Insert.Source = expStmt.Select
+				}
+			}
 		}
 		insertOnConflictDoNothing = parsed.Insert.OnConflictDoNothing
 		if len(parsed.Insert.Columns) > 0 {
