@@ -308,4 +308,30 @@ func TestObservabilityHandlerHealthzReadyzAndMethodEnforcement(t *testing.T) {
 			t.Fatalf("/metrics missing %q\nfull body:\n%s", want, pgBody)
 		}
 	}
+
+	// 10. Interactive distributed transaction coordinator metrics are exported on /metrics.
+	hTxn := NewObservabilityHandler(ObservabilitySource{
+		InteractiveTxn: func() InteractiveTxnMetricsSnapshot {
+			return InteractiveTxnMetricsSnapshot{
+				Active: 3,
+				Begun:  91,
+				Reaped: 4,
+			}
+		},
+	})
+	rec = httptest.NewRecorder()
+	hTxn.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics (interactive txn) = %d", rec.Code)
+	}
+	txnBody := rec.Body.String()
+	for _, want := range []string{
+		`vibedb_distributed_txn_active 3`,
+		`vibedb_distributed_txn_begun_total 91`,
+		`vibedb_distributed_txn_reaped_total 4`,
+	} {
+		if !strings.Contains(txnBody, want) {
+			t.Fatalf("/metrics missing %q\nfull body:\n%s", want, txnBody)
+		}
+	}
 }

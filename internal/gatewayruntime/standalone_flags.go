@@ -71,7 +71,15 @@ func runServe(args []string) (exitCode int) {
 	controllerLeaseDir := fs.String("controller-lease-dir", "", "optional shared directory for durable CAS-fenced controller lease failover across frontends")
 	controllerLeaseKey := fs.String("controller-lease-key", "vibedb/controller/primary", "lease key name inside -controller-lease-dir")
 	controllerLeaseTTL := fs.Duration("controller-lease-ttl", 10*time.Second, "controller lease TTL when -controller-lease-dir is set")
+	distTxnIdleTimeout := fs.Duration("distributed-txn-idle-timeout", DefaultDistributedTxnIdleTimeout, "interactive distributed transaction inactivity timeout before the coordinator reaper aborts it (0 disables)")
+	distTxnMaxLifetime := fs.Duration("distributed-txn-max-lifetime", DefaultDistributedTxnMaxLifetime, "interactive distributed transaction maximum total lifetime before the coordinator reaper aborts it (0 disables)")
+	pgIdleInTxTimeout := fs.Duration("pg-idle-in-transaction-timeout", 0, "default PostgreSQL idle_in_transaction_session_timeout for new sessions (0 disables)")
+	pgStatementTimeout := fs.Duration("pg-statement-timeout", 0, "default PostgreSQL statement_timeout for new sessions (0 disables)")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *distTxnIdleTimeout < 0 || *distTxnMaxLifetime < 0 || *pgIdleInTxTimeout < 0 || *pgStatementTimeout < 0 {
+		fmt.Fprintln(os.Stderr, "gateway: transaction and statement timeouts must be >= 0")
 		return 2
 	}
 	if *catalog == "" {
@@ -143,12 +151,23 @@ func runServe(args []string) (exitCode int) {
 			controllerLeaseDir: *controllerLeaseDir,
 			controllerLeaseKey: *controllerLeaseKey,
 			controllerLeaseTTL: *controllerLeaseTTL,
+			distTxnIdleTimeout: cliDistributedTxnTimeout(*distTxnIdleTimeout),
+			distTxnMaxLifetime: cliDistributedTxnTimeout(*distTxnMaxLifetime),
+			pgIdleInTxTimeout:  *pgIdleInTxTimeout,
+			pgStatementTimeout: *pgStatementTimeout,
 		},
 	)
 	if !handled {
 		return 2
 	}
 	return returnServe
+}
+
+func cliDistributedTxnTimeout(v time.Duration) time.Duration {
+	if v == 0 {
+		return DisableDistributedTxnTimeout
+	}
+	return v
 }
 
 // flagWasSet distinguishes an explicit flag value, including 0, from its

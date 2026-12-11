@@ -18,9 +18,13 @@ type rf3ServeNodeRuntimeOps struct {
 	MinFreeDiskBytes         uint64
 	DiskWatermarkPath        string
 	SlowQueryThreshold       time.Duration
-	ControllerLeaseDir       string
-	ControllerLeaseKey       string
-	ControllerLeaseTTL       time.Duration
+	ControllerLeaseDir                string
+	ControllerLeaseKey                string
+	ControllerLeaseTTL                time.Duration
+	DistributedTxnIdleTimeout         time.Duration
+	DistributedTxnMaxLifetime         time.Duration
+	PGIdleInTransactionSessionTimeout time.Duration
+	PGStatementTimeout                time.Duration
 }
 
 // rf3ManifestGateway is the persisted, serializable part of one embedded

@@ -709,3 +709,106 @@ func TestInteractiveReaperConcurrentRaceCommitPutReadRollback(t *testing.T) {
 		}
 	}
 }
+
+type cleaningParticipantStore struct {
+	*MemoryParticipantStore
+	mu      sync.Mutex
+	cleaned map[uint64]int
+}
+
+func (s *cleaningParticipantStore) CleanupTxn(txnID uint64) {
+	s.mu.Lock()
+	if s.cleaned == nil {
+		s.cleaned = make(map[uint64]int)
+	}
+	s.cleaned[txnID]++
+	s.mu.Unlock()
+}
+
+func (s *cleaningParticipantStore) cleanedCount(txnID uint64) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cleaned[txnID]
+}
+
+func TestInteractiveReaperAndRollbackInvokeParticipantTxnCleaner(t *testing.T) {
+	now := time.Unix(2000, 0)
+	var mu sync.Mutex
+	clockFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	clock := hlc.NewClock(func() int64 { return clockFn().UnixNano() }, 50*time.Millisecond)
+	dec := NewMemoryDecisionStore()
+	parts := &cleaningParticipantStore{MemoryParticipantStore: NewMemoryParticipantStore()}
+
+	coord, err := NewInteractiveCoordinator(InteractiveConfig{
+		Clock:        clock,
+		Decisions:    dec,
+		Participants: parts,
+		IdleTimeout:  5 * time.Second,
+		MaxLifetime:  30 * time.Second,
+		Now:          clockFn,
+	})
+	if err != nil {
+		t.Fatalf("NewInteractiveCoordinator: %v", err)
+	}
+	if coord.IdleTimeout() != 5*time.Second || coord.MaxLifetime() != 30*time.Second {
+		t.Fatalf("timeouts = (%v, %v), want (5s, 30s)", coord.IdleTimeout(), coord.MaxLifetime())
+	}
+
+	ctx := context.Background()
+
+	// 1. Read-only commit cleans up participant read state.
+	txRO, err := coord.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin RO: %v", err)
+	}
+	if _, _, err := txRO.Read(ctx, 1, []byte("k1")); err != nil {
+		t.Fatalf("Read RO: %v", err)
+	}
+	if _, err := txRO.Commit(ctx); err != nil {
+		t.Fatalf("Commit RO: %v", err)
+	}
+	if parts.cleanedCount(txRO.ID()) != 1 {
+		t.Fatalf("RO Commit CleanupTxn count = %d, want 1", parts.cleanedCount(txRO.ID()))
+	}
+
+	// 2. Rollback cleans up participant read state.
+	txRB, err := coord.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin RB: %v", err)
+	}
+	if err := txRB.Rollback(ctx); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if parts.cleanedCount(txRB.ID()) != 1 {
+		t.Fatalf("Rollback CleanupTxn count = %d, want 1", parts.cleanedCount(txRB.ID()))
+	}
+
+	// 3. ReapExpired cleans up read-only and read-write transactions and flips Expired().
+	txIdle, err := coord.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin Idle: %v", err)
+	}
+	if txIdle.Expired() {
+		t.Fatal("fresh txn reported Expired() == true")
+	}
+	if _, _, err := txIdle.Read(ctx, 1, []byte("k1")); err != nil {
+		t.Fatalf("Read Idle: %v", err)
+	}
+	mu.Lock()
+	now = now.Add(6 * time.Second)
+	reapAt := now
+	mu.Unlock()
+	if got := coord.ReapExpired(reapAt); got != 1 {
+		t.Fatalf("ReapExpired = %d, want 1", got)
+	}
+	if !txIdle.Expired() {
+		t.Fatal("reaped txn reported Expired() == false")
+	}
+	if parts.cleanedCount(txIdle.ID()) != 1 {
+		t.Fatalf("ReapExpired CleanupTxn count = %d, want 1", parts.cleanedCount(txIdle.ID()))
+	}
+}

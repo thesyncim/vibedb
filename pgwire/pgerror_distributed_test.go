@@ -21,6 +21,8 @@ func TestDistributedTxnErrorSQLStates(t *testing.T) {
 		{"InvalidSavepoint", distributedtxn.ErrInvalidSavepoint, sqlstateInvalidSavepointSpecification},
 		{"TxnLimitExceeded", distributedtxn.ErrTxnLimitExceeded, sqlstateProgramLimitExceeded},
 		{"TxnClosed", distributedtxn.ErrTxnClosed, sqlstateNoActiveTransaction},
+		{"TransactionExpired", distributedtxn.ErrTransactionExpired, sqlstateIdleInTransactionTimeout},
+		{"TransactionExpiredWrapped", fmt.Errorf("reaped: %w", distributedtxn.ErrTransactionExpired), sqlstateIdleInTransactionTimeout},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

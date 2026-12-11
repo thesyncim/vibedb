@@ -1036,7 +1036,7 @@ var parameters = map[string]*parameter{
 	},
 	"statement_timeout": {
 		initial: "0", check: requireDurationGUC,
-		why: "enforced per statement via session context timeout when > 0",
+		why: "enforced per statement via session context timeout when > 0; a session starts at the server's StatementTimeout",
 	},
 	"lock_timeout": {
 		initial: "0", check: requireDurationGUC,
@@ -1044,7 +1044,7 @@ var parameters = map[string]*parameter{
 	},
 	"idle_in_transaction_session_timeout": {
 		initial: "0", check: requireDurationGUC,
-		why: "enforced on idle open transactions via socket read deadline and FATAL 25P03 termination when > 0",
+		why: "enforced on idle open transactions via socket read deadline and FATAL 25P03 termination when > 0; a session starts at the server's IdleInTransactionSessionTimeout",
 	},
 	"idle_session_timeout": {
 		initial: "0", check: requireDurationGUC,
@@ -1206,9 +1206,10 @@ func parsePGDurationMillis(v string) (int64, error) {
 		s = strings.TrimSpace(s[:len(s)-1])
 	}
 	n, err := strconv.ParseInt(s, 10, 64)
-	// A product past int64 would wrap into an arbitrary, possibly small,
-	// positive duration.
-	if err != nil || n < 0 || n > math.MaxInt64/mult {
+	// A product past maxReadStalenessMillis (MaxInt64/Millisecond) would wrap
+	// time.Duration(ms)*time.Millisecond into an arbitrary, possibly small,
+	// duration.
+	if err != nil || n < 0 || n > maxReadStalenessMillis/mult {
 		return 0, fmt.Errorf("invalid duration value %q", v)
 	}
 	return n * mult, nil

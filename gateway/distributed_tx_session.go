@@ -189,6 +189,14 @@ func (a *ShardParticipantAdapter) ScanKeys(ctx context.Context, groupID uint64, 
 	return nil, fmt.Errorf("gateway: participant store %T does not implement ParticipantKeyScanner", a.Store)
 }
 
+// CleanupTxn forwards per-transaction cleanup when the wrapped store
+// implements distributedtxn.ParticipantTxnCleaner.
+func (a *ShardParticipantAdapter) CleanupTxn(txnID uint64) {
+	if cleaner, ok := a.Store.(distributedtxn.ParticipantTxnCleaner); ok {
+		cleaner.CleanupTxn(txnID)
+	}
+}
+
 // DistributedTxSession binds one active interactive distributed SQL transaction
 // to a gateway Executor's shard catalog and a distributedtxn.InteractiveCoordinator.
 type DistributedTxSession struct {
@@ -204,6 +212,12 @@ type DistributedTxSession struct {
 // staged writes nor recorded reads.
 func (s *DistributedTxSession) IsClean() bool {
 	return s != nil && s.txn != nil && s.txn.IsClean()
+}
+
+// Expired reports whether the underlying interactive transaction was aborted
+// by the coordinator expiration reaper.
+func (s *DistributedTxSession) Expired() bool {
+	return s != nil && s.txn != nil && s.txn.Expired()
 }
 
 // BeginDistributedTx starts an interactive multi-shard SQL transaction backed

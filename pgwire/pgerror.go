@@ -340,6 +340,12 @@ func asPGError(err error) *pgError {
 	return asPGErrorAcyclic(err)
 }
 
+func isUnknownOutcomeError(err error) bool {
+	return errors.Is(err, durable.ErrCommitOutcomeUnknown) ||
+		errors.Is(err, distributedtxn.ErrCommitOutcomeUnknown) ||
+		errors.Is(err, schemainstall.ErrOutcomeUnknown)
+}
+
 func asPGErrorAcyclic(err error) (mapped *pgError) {
 	// A direct pgError is already the protocol's authoritative classification.
 	// Preserve pointer identity: callers may have added position/hint fields and
@@ -352,9 +358,7 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	// classification in the same error tree. Checking it before an existing
 	// nested *pgError is essential: errors.Join(queryCanceled(), unknownOutcome)
 	// must never invite the client to assume that no publication occurred.
-	if errors.Is(err, durable.ErrCommitOutcomeUnknown) ||
-		errors.Is(err, distributedtxn.ErrCommitOutcomeUnknown) ||
-		errors.Is(err, schemainstall.ErrOutcomeUnknown) {
+	if isUnknownOutcomeError(err) {
 		return newError(sqlstateStatementCompletionUnknown, err.Error()).
 			withCause(err)
 	}
@@ -533,6 +537,8 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		return newError(sqlstateSerializationFailure, err.Error())
 	case errors.Is(err, sqldriver.ErrTransactionFailed):
 		return newError(sqlstateFailedTransaction, err.Error())
+	case errors.Is(err, distributedtxn.ErrTransactionExpired):
+		return newError(sqlstateIdleInTransactionTimeout, err.Error())
 	case errors.Is(err, sqldriver.ErrSavepointNotFound),
 		errors.Is(err, distributedtxn.ErrSavepointNotFound),
 		errors.Is(err, distributedtxn.ErrInvalidSavepoint):

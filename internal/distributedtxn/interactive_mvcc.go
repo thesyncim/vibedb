@@ -465,6 +465,14 @@ type ParticipantBatchReader interface {
 	ReadMVCCBatch(ctx context.Context, groupID uint64, keys [][]byte, cut hlc.ReadCut, readerTxnID uint64) ([]ParticipantReadResult, error)
 }
 
+// ParticipantTxnCleaner is an optional ParticipantStore extension implemented
+// by backends that retain per-transaction read-tracking state (such as SSI
+// observed snapshots) and should release it when a transaction finishes without
+// invoking ResolveIntent or CommitSingleGroup.
+type ParticipantTxnCleaner interface {
+	CleanupTxn(txnID uint64)
+}
+
 // MemoryDecisionStore is a thread-safe in-memory DecisionStore backed by the compact
 // binary DecisionRecord codec to enforce strict durable invariants.
 type MemoryDecisionStore struct {

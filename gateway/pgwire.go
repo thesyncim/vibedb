@@ -261,6 +261,17 @@ type postgresWriteCache struct {
 }
 
 func (s *postgresSession) State() driver.SessionState { return s.state }
+
+// CheckTransaction implements pgwire.BackendSessionTransactionChecker so an
+// interactive distributed transaction aborted by the coordinator reaper is
+// surfaced immediately (SQLSTATE 25P03) even for pgwire-handled commands such
+// as SELECT 1 or SHOW.
+func (s *postgresSession) CheckTransaction() error {
+	if s.distTx != nil && s.distTx.Expired() {
+		return distributedtxn.ErrTransactionExpired
+	}
+	return nil
+}
 func (s *postgresSession) AutocommitWrites() bool {
 	if s.backend != nil && (s.backend.DistributedTxn != nil || s.backend.WriteBatch != nil) {
 		return false
@@ -433,7 +444,7 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 	s.state = driver.SessionInTransaction
 	return nil
 }
-func (s *postgresSession) Commit(ctx context.Context) error {
+func (s *postgresSession) Commit(ctx context.Context) (err error) {
 	if s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed
 	}
@@ -444,16 +455,28 @@ func (s *postgresSession) Commit(ctx context.Context) error {
 		s.txWrites = nil
 		s.savepoints = nil
 		s.state = driver.SessionIdle
-		authCtx, authErr := serviceauthz.WithAuthority(ctx, s.authority)
-		if authErr != nil {
-			_ = dtx.Rollback(ctx)
-			return authErr
-		}
 		if failed {
-			_ = dtx.Rollback(authCtx)
+			if authCtx, authErr := serviceauthz.WithAuthority(ctx, s.authority); authErr == nil {
+				ctx = authCtx
+			}
+			_ = dtx.Rollback(ctx)
 			return driver.ErrTransactionFailed
 		}
-		_, err := dtx.Commit(authCtx)
+		stmtCtx, stmtErr := s.beginStatement(ctx)
+		if stmtErr != nil {
+			_ = dtx.Rollback(ctx)
+			return stmtErr
+		}
+		defer func() {
+			err = s.statementError(err)
+			s.endStatement()
+		}()
+		_, err = dtx.Commit(stmtCtx)
+		if err != nil {
+			// Ensure an early ctx.Err() return from Commit cannot strand an
+			// active transaction in InteractiveCoordinator.activeTxns.
+			_ = dtx.Rollback(context.WithoutCancel(stmtCtx))
+		}
 		return err
 	}
 	failed := s.state == driver.SessionFailedTransaction
@@ -467,21 +490,25 @@ func (s *postgresSession) Commit(ctx context.Context) error {
 	if len(pending) == 0 {
 		return nil
 	}
-	authCtx, err := serviceauthz.WithAuthority(ctx, s.authority)
-	if err != nil {
-		return err
+	stmtCtx, stmtErr := s.beginStatement(ctx)
+	if stmtErr != nil {
+		return stmtErr
 	}
+	defer func() {
+		err = s.statementError(err)
+		s.endStatement()
+	}()
 	// A block's buffered writes are sent at COMMIT, several requests for one
 	// block, so no failure proves the block applied nothing: an unavailable
 	// group here is an unknown outcome.
 	if s.backend != nil && s.backend.WriteBatch != nil {
-		_, err = s.backend.WriteBatch(authCtx, s.authority, pending)
-		return commitWriteFailure(ctx, err)
+		_, err = s.backend.WriteBatch(stmtCtx, s.authority, pending)
+		return commitWriteFailure(stmtCtx, err)
 	}
 	if s.backend != nil && s.backend.Write != nil {
 		for _, q := range pending {
-			if _, err = s.backend.Write(authCtx, s.authority, q); err != nil {
-				return commitWriteFailure(ctx, err)
+			if _, err = s.backend.Write(stmtCtx, s.authority, q); err != nil {
+				return commitWriteFailure(stmtCtx, err)
 			}
 		}
 	}
@@ -521,6 +548,9 @@ func (s *postgresSession) Savepoint(_ context.Context, name string) error {
 	if s.state == driver.SessionFailedTransaction {
 		return driver.ErrTransactionFailed
 	}
+	if s.distTx != nil && s.distTx.Expired() {
+		return distributedtxn.ErrTransactionExpired
+	}
 	if s.state != driver.SessionInTransaction {
 		return driver.ErrNoTransaction
 	}
@@ -542,6 +572,9 @@ func (s *postgresSession) ReleaseSavepoint(_ context.Context, name string) error
 	}
 	if s.state == driver.SessionFailedTransaction {
 		return driver.ErrTransactionFailed
+	}
+	if s.distTx != nil && s.distTx.Expired() {
+		return distributedtxn.ErrTransactionExpired
 	}
 	if s.state != driver.SessionInTransaction {
 		return driver.ErrNoTransaction
@@ -587,7 +620,11 @@ func (s *postgresSession) Close() error {
 		s.stmtCtx.close()
 	}
 	if s.distTx != nil {
-		_ = s.distTx.Rollback(context.Background())
+		rollbackCtx := context.Background()
+		if authCtx, authErr := serviceauthz.WithAuthority(rollbackCtx, s.authority); authErr == nil {
+			rollbackCtx = authCtx
+		}
+		_ = s.distTx.Rollback(rollbackCtx)
 		s.distTx = nil
 	}
 	s.state = driver.SessionClosed
@@ -1044,6 +1081,9 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	}
 	if s.state == driver.SessionFailedTransaction {
 		return driver.ErrTransactionFailed
+	}
+	if s.distTx != nil && s.distTx.Expired() {
+		return distributedtxn.ErrTransactionExpired
 	}
 	if s.flag.Canceled() {
 		return query.ErrCanceled
