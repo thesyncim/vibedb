@@ -8,6 +8,7 @@ import (
 	"hash/fnv"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -639,6 +640,11 @@ func (s *DistributedTxSession) execInsert(
 			if rowErr != nil {
 				return driver.Result{}, nil, rowErr
 			}
+			if constraints.HasSchema() {
+				if schemaErr := constraints.ValidateSchema(doc, maxDocBytes); schemaErr != nil {
+					return driver.Result{}, nil, schemaErr
+				}
+			}
 			if constraints.HasChecks() {
 				if chkErr := constraints.ValidateCheck(doc); chkErr != nil {
 					return driver.Result{}, nil, chkErr
@@ -665,6 +671,11 @@ func (s *DistributedTxSession) execInsert(
 			doc, rowErr = vibejson.AppendCanonicalize(nil, doc)
 			if rowErr != nil {
 				return driver.Result{}, nil, rowErr
+			}
+			if constraints.HasSchema() {
+				if schemaErr := constraints.ValidateSchema(doc, maxDocBytes); schemaErr != nil {
+					return driver.Result{}, nil, schemaErr
+				}
 			}
 			if constraints.HasChecks() {
 				if chkErr := constraints.ValidateCheck(doc); chkErr != nil {
@@ -1111,6 +1122,11 @@ func (s *DistributedTxSession) execUpdate(
 			if newPK != row.pk {
 				return driver.Result{}, nil, driver.ErrUpdatePrimaryKey
 			}
+			if constraints.HasSchema() {
+				if schemaErr := constraints.ValidateSchema(newDoc, maxDocBytes); schemaErr != nil {
+					return driver.Result{}, nil, schemaErr
+				}
+			}
 			if constraints.HasChecks() {
 				if chkErr := constraints.ValidateCheck(newDoc); chkErr != nil {
 					return driver.Result{}, nil, chkErr
@@ -1319,6 +1335,11 @@ func filterDistributedCandidates(
 	return matched, nil
 }
 
+type distributedTxQueryStats struct {
+	shardsFanned int
+	pointLookup  bool
+}
+
 // QueryPrepared executes a prepared SELECT inside the active interactive
 // distributed transaction at its HLC global MVCC ReadCut (with read-your-own-writes).
 func (s *DistributedTxSession) QueryPrepared(
@@ -1328,26 +1349,80 @@ func (s *DistributedTxSession) QueryPrepared(
 	args []any,
 	execOpts query.ExecOptions,
 ) (query.Cursor, func() error, error) {
+	cursor, exec, _, err := s.queryPreparedIntoExec(ctx, compiled, tree, args, execOpts)
+	if err != nil {
+		return query.Cursor{}, nil, err
+	}
+	return cursor, func() error { exec.Release(); return nil }, nil
+}
+
+// ExplainAnalyzePrepared executes a prepared SELECT inside the active
+// interactive distributed transaction at its HLC global MVCC ReadCut (with
+// read-your-own-writes), draining every surviving row and returning the
+// measured execution statistics without auto-committing or closing the
+// transaction.
+func (s *DistributedTxSession) ExplainAnalyzePrepared(
+	ctx context.Context,
+	compiled *query.Statement,
+	tree *sqlast.SelectStmt,
+	args []any,
+	execOpts query.ExecOptions,
+) (explainAnalyzeStats, query.ExecStats, bool, error) {
+	started := time.Now()
+	cursor, exec, qStats, err := s.queryPreparedIntoExec(ctx, compiled, tree, args, execOpts)
+	if err != nil {
+		return explainAnalyzeStats{}, query.ExecStats{}, false, err
+	}
+	returned := 0
+	for {
+		ok, nextErr := cursor.NextWithCancel(execOpts.Cancel)
+		if nextErr != nil {
+			exec.Release()
+			return explainAnalyzeStats{}, query.ExecStats{}, false, nextErr
+		}
+		if !ok {
+			break
+		}
+		returned++
+	}
+	execStats := exec.Stats
+	exec.Release()
+	return explainAnalyzeStats{
+		Elapsed:      time.Since(started),
+		Rows:         returned,
+		ShardsFanned: qStats.shardsFanned,
+	}, execStats, qStats.pointLookup, nil
+}
+
+func (s *DistributedTxSession) queryPreparedIntoExec(
+	ctx context.Context,
+	compiled *query.Statement,
+	tree *sqlast.SelectStmt,
+	args []any,
+	execOpts query.ExecOptions,
+) (query.Cursor, *query.Exec, distributedTxQueryStats, error) {
 	if s == nil || s.txn == nil {
-		return query.Cursor{}, nil, driver.ErrNoTransaction
+		return query.Cursor{}, nil, distributedTxQueryStats{}, driver.ErrNoTransaction
 	}
 	if err := ctx.Err(); err != nil {
-		return query.Cursor{}, nil, err
+		return query.Cursor{}, nil, distributedTxQueryStats{}, err
 	}
 	snap := s.executor.catalog.Current()
 	if snap == nil {
-		return query.Cursor{}, nil, ErrNoCatalog
+		return query.Cursor{}, nil, distributedTxQueryStats{}, ErrNoCatalog
 	}
 	tables := collectSelectPhysicalTables(tree)
 	var db store.Database
 	primaryTable := ""
+	touchedGroups := make(map[uint64]struct{}, 4)
+	pointLookup := false
 	for i, table := range tables {
 		if i == 0 {
 			primaryTable = table
 		}
 		col, err := db.CreateCollection(table, store.Options{})
 		if err != nil {
-			return query.Cursor{}, nil, err
+			return query.Cursor{}, nil, distributedTxQueryStats{}, err
 		}
 		pkPointer, pkCol, _ := s.tableMeta(snap, table)
 		var rows []distributedCandidateRow
@@ -1357,31 +1432,40 @@ func (s *DistributedTxSession) QueryPrepared(
 			if scalar, pkStr, ok := extractExactPKFromExpr(tree.Where, pkCol, args); ok {
 				groupID, _, routeErr := s.routeTableScalar(snap, table, scalar)
 				if routeErr != nil {
-					return query.Cursor{}, nil, routeErr
+					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
+				touchedGroups[groupID] = struct{}{}
+				pointLookup = true
 				key := EncodeDistributedKey(table, pkStr)
 				doc, found, readErr := s.txn.Read(ctx, groupID, key)
 				if readErr != nil {
-					return query.Cursor{}, nil, wrapDistributedTxError(readErr)
+					return query.Cursor{}, nil, distributedTxQueryStats{}, wrapDistributedTxError(readErr)
 				}
 				if found {
 					rows = append(rows, distributedCandidateRow{pk: pkStr, doc: doc})
 				}
 				for _, r := range rows {
 					if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
-						return query.Cursor{}, nil, putErr
+						return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
 					}
 				}
 				continue
 			}
 		}
+		shards, shardErr := s.tableShards(snap, table)
+		if shardErr != nil {
+			return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
+		}
+		for _, sh := range shards {
+			touchedGroups[sh.groupID] = struct{}{}
+		}
 		rows, err = s.scanTable(ctx, snap, table)
 		if err != nil {
-			return query.Cursor{}, nil, err
+			return query.Cursor{}, nil, distributedTxQueryStats{}, err
 		}
 		for _, r := range rows {
 			if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
-				return query.Cursor{}, nil, putErr
+				return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
 			}
 		}
 	}
@@ -1394,9 +1478,12 @@ func (s *DistributedTxSession) QueryPrepared(
 	cursor, err := compiled.RunInto(exec, src, args)
 	if err != nil {
 		exec.Release()
-		return query.Cursor{}, nil, err
+		return query.Cursor{}, nil, distributedTxQueryStats{}, err
 	}
-	return cursor, func() error { exec.Release(); return nil }, nil
+	return cursor, exec, distributedTxQueryStats{
+		shardsFanned: len(touchedGroups),
+		pointLookup:  pointLookup,
+	}, nil
 }
 
 func collectSelectPhysicalTables(tree *sqlast.SelectStmt) []string {

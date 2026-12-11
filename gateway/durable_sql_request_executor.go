@@ -549,9 +549,10 @@ func directSQLMutationEligible(
 			return false
 		}
 	}
-	if containsFoldASCII(queries[0].SQL, "SELECT") {
+	if containsFoldASCII(queries[0].SQL, "SELECT") || containsFoldASCII(queries[0].SQL, "RETURNING") {
 		if statement, err := sqlast.ParseStatement(queries[0].SQL); err == nil &&
-			statement.Kind == sqlast.KindInsert && statement.Insert != nil && statement.Insert.Source != nil {
+			statement.Kind == sqlast.KindInsert && statement.Insert != nil &&
+			(statement.Insert.Source != nil || (statement.Insert.Returning != nil && statement.Insert.HasConflictAction())) {
 			return false
 		}
 	}

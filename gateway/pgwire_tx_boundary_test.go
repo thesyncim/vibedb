@@ -193,7 +193,6 @@ func TestPGWireClusterCopyFromStreamingChunks(t *testing.T) {
 func TestPGWireTransactionRefusesUnstageableStatementWithoutAutocommit(t *testing.T) {
 	statements := []string{
 		`INSERT INTO messages (id, n) SELECT id, n FROM messages ON CONFLICT (id) DO UPDATE SET n = 1`,
-		`EXPLAIN ANALYZE SELECT id FROM messages`,
 	}
 	for _, first := range []bool{true, false} {
 		for _, statement := range statements {
@@ -271,5 +270,83 @@ func TestPGWireTransactionStagesComplexDMLWithoutAutocommit(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// EXPLAIN ANALYZE SELECT inside an explicit BEGIN...COMMIT block must execute
+// against the active transaction's HLC MVCC snapshot and staged RYOW writes,
+// report accurate measured counts, leave the transaction active ('T') and
+// committable, and never hit the autocommit write path.
+func TestPGWireTransactionExplainAnalyzeExecutesOnActiveTxSnapshot(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		t.Run(fmt.Sprintf("first=%v", first), func(t *testing.T) {
+			h, server, writes := newTxBoundaryServer(t)
+			client := openSQLDiagnosticWireSession(t, server)
+
+			// Seed one committed row on left shard before BEGIN.
+			wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+			wireRequireOK(t, client.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 10)`, h.leftKey)), 'T')
+			wireRequireOK(t, client.query(t, `COMMIT`), 'I')
+
+			wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+			wantRows := 1
+			if !first {
+				// Stage an uncommitted row on right shard inside this tx.
+				wireRequireOK(t, client.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 20)`, h.rightKey)), 'T')
+				wantRows = 2
+			}
+
+			// EXPLAIN ANALYZE full scan must see uncommitted RYOW rows and leave tx active ('T').
+			explained := client.query(t, `EXPLAIN ANALYZE SELECT id, n FROM messages`)
+			wireRequireOK(t, explained, 'T')
+			planRows := wireRows(t, explained)
+			var lines []string
+			for _, r := range planRows {
+				lines = append(lines, strings.Join(r, " "))
+			}
+			planText := strings.Join(lines, "\n")
+			wantMarker := fmt.Sprintf("Actual Rows: %d, Shards Fanned: 2", wantRows)
+			if !strings.Contains(planText, wantMarker) {
+				t.Fatalf("EXPLAIN ANALYZE in tx missing %q:\n%s", wantMarker, planText)
+			}
+
+			// Parameterized point lookup EXPLAIN ANALYZE inside the same open tx.
+			targetKey := h.leftKey
+			if !first {
+				targetKey = h.rightKey
+			}
+			pointExplained := client.extendedQuery(t, `EXPLAIN ANALYZE SELECT id, n FROM messages WHERE id = $1`, targetKey)
+			wireRequireOK(t, pointExplained, 'T')
+			var pointLines []string
+			for _, r := range wireRows(t, pointExplained) {
+				pointLines = append(pointLines, strings.Join(r, " "))
+			}
+			pointPlan := strings.Join(pointLines, "\n")
+			if !strings.Contains(pointPlan, "Actual Rows: 1, Shards Fanned: 1") {
+				t.Fatalf("EXPLAIN ANALYZE point lookup in tx missing Actual Rows: 1, Shards Fanned: 1:\n%s", pointPlan)
+			}
+
+			// Transaction must still be active and committable (or cleanly rollbackable).
+			wireRequireOK(t, client.query(t, `COMMIT`), 'I')
+			if got := writes.Load(); got != 0 {
+				t.Fatalf("EXPLAIN ANALYZE in tx reached autocommit write path %d times", got)
+			}
+
+			// Verify committed row count matches expectations.
+			wireRequireOK(t, client.query(t, `BEGIN READ ONLY`), 'T')
+			roExplain := client.query(t, `EXPLAIN ANALYZE SELECT id FROM messages`)
+			wireRequireOK(t, roExplain, 'T')
+			var roLines []string
+			for _, r := range wireRows(t, roExplain) {
+				roLines = append(roLines, strings.Join(r, " "))
+			}
+			if !strings.Contains(strings.Join(roLines, "\n"), fmt.Sprintf("Actual Rows: %d", wantRows)) {
+				t.Fatalf("BEGIN READ ONLY EXPLAIN ANALYZE missing Actual Rows: %d:\n%s", wantRows, strings.Join(roLines, "\n"))
+			}
+			wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
+			if h.participants.PendingIntentCount(h.leftGroup) != 0 || h.participants.PendingIntentCount(h.rightGroup) != 0 {
+				t.Fatal("EXPLAIN ANALYZE in tx left pending intents behind")
+			}
+		})
 	}
 }

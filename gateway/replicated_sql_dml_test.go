@@ -460,9 +460,13 @@ func (c *rf3DMLCluster) applyTargets(targets []ReplicatedTransactionTarget) (int
 						replication.Digest(sha256.Sum256(existing)) != m.ExpectedValueDigest {
 						return 0, ErrReplicatedTransactionConflict
 					}
-				case replication.MutationDeleteDigestEqual:
+				case replication.MutationDeleteDigestEqual, replication.MutationCheckDigestEqual:
 					if !exists || uint64(len(existing)) != m.ExpectedValueLength ||
 						replication.Digest(sha256.Sum256(existing)) != m.ExpectedValueDigest {
+						return 0, ErrReplicatedTransactionConflict
+					}
+				case replication.MutationCheckAbsent:
+					if exists {
 						return 0, ErrReplicatedTransactionConflict
 					}
 				case replication.MutationPut, replication.MutationPutIfAbsent,
@@ -525,6 +529,8 @@ func (c *rf3DMLCluster) applyTargets(targets []ReplicatedTransactionTarget) (int
 							affected++
 						}
 					}
+				case replication.MutationCheckDigestEqual, replication.MutationCheckAbsent:
+					// read-only precondition check: 0 affected rows
 				}
 			}
 		}
@@ -1338,12 +1344,11 @@ func TestRF3DistributedDMLEdgeCasesCommentsReturningParamsMultiStmtAndOffset(t *
 		t.Fatalf("UPDATE with SQL comments: handled=%v targets=%d err=%v", handled, len(commentTargets), err)
 	}
 
-	// 3. Unsupported ON CONFLICT DO NOTHING + global index and ON CONFLICT + RETURNING
+	// 3. Unsupported blind ON CONFLICT DO NOTHING + global index (without RETURNING)
 	// must fail closed BEFORE executing any Phase-1 distributed scatter reads (even on 0-row WHERE).
 	beforeQueries := cluster.queryCount
 	for _, badSQL := range []string{
 		`INSERT INTO archive (id, tier, email) SELECT id, tier, email FROM accounts WHERE tier = 'missing' ON CONFLICT (id) DO NOTHING`,
-		`INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'missing' ON CONFLICT (id) DO NOTHING RETURNING id`,
 	} {
 		_, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
 			ctx, cluster.snapshot, []Query{{SQL: badSQL, Class: ClassBatch}},
@@ -1355,6 +1360,18 @@ func TestRF3DistributedDMLEdgeCasesCommentsReturningParamsMultiStmtAndOffset(t *
 	}
 	if cluster.queryCount != beforeQueries {
 		t.Fatalf("unsupported INSERT ... SELECT performed %d Phase-1 queries, want 0", cluster.queryCount-beforeQueries)
+	}
+	// INSERT ... SELECT ... ON CONFLICT (id) DO NOTHING RETURNING id succeeds cleanly
+	// and returns 0 targets/rows when the source SELECT produces 0 rows.
+	emptyConflictRetTargets, handled, err := cluster.planner.planReplicatedSQLTransactionWithData(
+		ctx, cluster.snapshot, []Query{{
+			SQL:   `INSERT INTO archive_noidx (id, n) SELECT id, n FROM accounts WHERE tier = 'missing' ON CONFLICT (id) DO NOTHING RETURNING id`,
+			Class: ClassBatch,
+		}},
+		cluster.planner.profileFor(ClassBatch), cluster.data,
+	)
+	if err != nil || !handled || len(emptyConflictRetTargets) != 0 {
+		t.Fatalf("0-row INSERT ... SELECT ON CONFLICT DO NOTHING RETURNING: handled=%v targets=%d err=%v", handled, len(emptyConflictRetTargets), err)
 	}
 
 	// 4. Multi-statement batch: prior fixed INSERT consumes mutation budget so Phase-1 UPDATE fails closed.
