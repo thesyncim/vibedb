@@ -246,8 +246,8 @@ func checkLayeredStats(t *testing.T, label string, ix *Index, l *Layered) {
 		t.Fatalf("%s: corpus (%d, %d), want (%d, %d)", label, n, tokens, ix.nDocs, ix.tokens)
 	}
 	terms := map[uint64]bool{}
-	for _, e := range l.base.terms {
-		terms[e.hash] = true
+	for _, h := range l.base.termHashes {
+		terms[h] = true
 	}
 	if l.delta != nil {
 		for h := range l.delta.dict {

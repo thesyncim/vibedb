@@ -283,6 +283,12 @@ func (l *Layered) deadHits(term uint64, entry streamTermEntry, rs *SealedReadScr
 // hit blocks decode; otherwise every block decodes once and its ids probe
 // the bitset.
 func (l *Layered) countDead(entry streamTermEntry, rs *SealedReadScratch) (int, error) {
+	if entry.isInlineHapax() {
+		if l.dead.Has(entry.inlineDocID()) {
+			return 1, nil
+		}
+		return 0, nil
+	}
 	if l.dead.Count() < int(entry.nBlocks) {
 		rs.lay.ords = l.dead.appendRange(0, ^DocID(0), rs.lay.ords[:0])
 		return l.countDeadIn(entry, rs.lay.ords, rs)
@@ -312,6 +318,12 @@ func (l *Layered) countDead(entry streamTermEntry, rs *SealedReadScratch) (int, 
 // postings hold, decoding only the blocks an ordinal falls in.
 func (l *Layered) countDeadIn(entry streamTermEntry, ords []DocID, rs *SealedReadScratch) (int, error) {
 	if len(ords) == 0 {
+		return 0, nil
+	}
+	if entry.isInlineHapax() {
+		if _, ok := slices.BinarySearch(ords, entry.inlineDocID()); ok {
+			return 1, nil
+		}
 		return 0, nil
 	}
 	var err error

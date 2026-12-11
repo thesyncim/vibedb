@@ -70,15 +70,11 @@ func (s *sealedSource) corpus() (int, uint64) { return int(s.sr.nDocs), s.sr.tok
 
 func (s *sealedSource) termDocCount(term uint64) int { return int(s.sr.DocFreq(term)) }
 
-// termHeaders reads term's block headers into the scratch, returning the
-// payload base; ok is false for an absent term or a latched error.
-func (s *sealedSource) termHeaders(term uint64) (entry streamTermEntry, payBase uint64, ok bool) {
-	if s.err != nil {
-		return entry, 0, false
-	}
-	entry, found := s.sr.findTerm(term)
-	if !found || entry.docFreq == 0 || entry.nBlocks == 0 {
-		return entry, 0, false
+// termHeadersForEntry reads entry's block headers into the scratch, returning
+// the payload base; ok is false on a latched or read error.
+func (s *sealedSource) termHeadersForEntry(entry streamTermEntry) (payBase uint64, ok bool) {
+	if s.err != nil || entry.isInlineHapax() {
+		return 0, false
 	}
 	rs := s.rs
 	var n int64
@@ -86,11 +82,11 @@ func (s *sealedSource) termHeaders(term uint64) (entry streamTermEntry, payBase 
 	rs.hdrBytes, rs.blkHdrs, n, err = s.sr.readBlockHeaders(entry, rs.hdrBytes, rs.blkHdrs)
 	if err != nil {
 		s.fail(err)
-		return entry, 0, false
+		return 0, false
 	}
 	s.stats.BlocksTotal += len(rs.blkHdrs)
 	s.stats.BytesRead += n
-	return entry, entry.termMetaOff + uint64(entry.nBlocks)*streamBlkHdrSize, true
+	return entry.termMetaOff + uint64(entry.nBlocks)*streamBlkHdrSize, true
 }
 
 // readBlock decodes one block's ids and counts into the scratch.
@@ -106,7 +102,21 @@ func (s *sealedSource) readBlock(payBase uint64, bl *streamBlockHeader) bool {
 }
 
 func (s *sealedSource) appendTermDocs(_ *queryScratch, term uint64, out []DocID) []DocID {
-	_, payBase, ok := s.termHeaders(term)
+	if s.err != nil {
+		return out
+	}
+	entry, found := s.sr.findTerm(term)
+	if !found || entry.docFreq == 0 || entry.nBlocks == 0 {
+		return out
+	}
+	if entry.isInlineHapax() {
+		doc := entry.inlineDocID()
+		if !s.dead.Has(doc) {
+			out = append(out, doc)
+		}
+		return out
+	}
+	payBase, ok := s.termHeadersForEntry(entry)
 	if !ok {
 		return out
 	}
@@ -172,11 +182,26 @@ func (s *sealedSource) scoreTerm(qsc *queryScratch, term uint64, boost float64, 
 // rows leave each block before the kernel runs; the kernel is element-wise,
 // so the surviving rows score exactly as they would unfiltered.
 func (s *sealedSource) scoreTermWith(qsc *queryScratch, term uint64, boost, idfV, avg float64, acc *[]Scored) {
-	_, payBase, ok := s.termHeaders(term)
-	if !ok {
+	if s.err != nil {
+		return
+	}
+	entry, found := s.sr.findTerm(term)
+	if !found || entry.docFreq == 0 || entry.nBlocks == 0 {
 		return
 	}
 	sr := s.sr
+	if entry.isInlineHapax() {
+		doc := entry.inlineDocID()
+		if !s.dead.Has(doc) {
+			dl := float64(sr.docLength(doc))
+			*acc = append(*acc, Scored{Doc: doc, Score: bm25One(idfV, avg, boost, 1, dl)})
+		}
+		return
+	}
+	payBase, ok := s.termHeadersForEntry(entry)
+	if !ok {
+		return
+	}
 	rs := s.rs
 	tf, dl, sc := qsc.scoreTF[:0], qsc.scoreDL[:0], qsc.scoreOut[:0]
 	for b := range rs.blkHdrs {
@@ -235,7 +260,22 @@ func (s *sealedSource) matchTermsIntoWithScratch(sc *queryScratch, kids []Query,
 
 // probeTerm keeps the ascending driver documents term holds, in place.
 func (s *sealedSource) probeTerm(term uint64, driver []DocID) []DocID {
-	_, payBase, ok := s.termHeaders(term)
+	if s.err != nil {
+		return driver[:0]
+	}
+	entry, found := s.sr.findTerm(term)
+	if !found || entry.docFreq == 0 || entry.nBlocks == 0 {
+		return driver[:0]
+	}
+	if entry.isInlineHapax() {
+		doc := entry.inlineDocID()
+		if _, ok := slices.BinarySearch(driver, doc); ok {
+			driver[0] = doc
+			return driver[:1]
+		}
+		return driver[:0]
+	}
+	payBase, ok := s.termHeadersForEntry(entry)
 	if !ok {
 		return driver[:0]
 	}
@@ -278,6 +318,14 @@ func (sr *SealedReader) openPosCache(tc *streamPosTermCache, term uint64, rs *Se
 		tc.entry.hash = term
 		return nil
 	}
+	if entry.isInlineHapax() {
+		tc.ids[0] = entry.inlineDocID()
+		tc.cnts[0] = 1
+		tc.nRows = 1
+		tc.blk = 0
+		tc.posBlk = 0
+		return nil
+	}
 	var n int64
 	var err error
 	rs.hdrBytes, tc.hdrs, n, err = sr.readBlockHeaders(entry, rs.hdrBytes, tc.hdrs)
@@ -302,6 +350,14 @@ func (s *sealedSource) appendTermSpans(_ *queryScratch, term uint64, out []spanH
 	tc := &rs.spanCache
 	if err := sr.openPosCache(tc, term, rs, &s.stats); err != nil {
 		s.fail(err)
+		return out
+	}
+	if tc.entry.isInlineHapax() {
+		doc := tc.entry.inlineDocID()
+		if !s.dead.Has(doc) {
+			p := tc.entry.inlinePos()
+			out = append(out, spanHit{doc: doc, start: p, end: p + 1})
+		}
 		return out
 	}
 	for b := range tc.hdrs {
