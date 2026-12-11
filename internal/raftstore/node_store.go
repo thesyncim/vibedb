@@ -22,7 +22,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -145,14 +144,17 @@ type NodeStore struct {
 	commitHints                               map[uint64]nodeCommitHint
 	pendingEntryPayloads                      [MaxPersistGroupBatches][nodeRecentTerms]nodeTermCoordinate
 	entryCacheArena                           []byte
-	entryCacheGenerations                     [nodeEntryCacheSlots]uint64
-	entryCacheGeneration                      uint64
+	entryCacheWriteCursor                     uint64
 	coordinateMu                              sync.RWMutex
 	coordinates                               map[uint64]nodeLogCoordinates
 	coordinateFailure                         atomic.Pointer[nodeCoordinateFailure]
 	mu                                        sync.Mutex
 	stateMu                                   sync.RWMutex
 	catalogMu                                 sync.Mutex
+	checkpointGCMu                            sync.Mutex
+	checkpointMu                              sync.Mutex
+	inFlightCheckpoints                       map[groupCheckpointKey]int
+	checkpointPublishSeq                      uint64
 	maintenance                               sync.WaitGroup
 	dir                                       string
 	identity                                  NodeIdentity
@@ -451,6 +453,9 @@ func OpenNodeStore(dir string, expected NodeIdentity, key Key, options NodeStore
 			if err == nil {
 				err = store.bindNamespace()
 			}
+			if err == nil {
+				err = store.reclaimCheckpointsOnce()
+			}
 		}
 	}
 	if err != nil {
@@ -684,14 +689,21 @@ func (s *NodeStore) bootstrap(bootstraps []NodeBootstrap) error {
 		return ErrInvalid
 	}
 	batches := make([]seglog.ReadyBatch, len(bootstraps)+1)
+	pinned := make([]groupCheckpointKey, 0, len(bootstraps))
+	defer func() {
+		for _, key := range pinned {
+			s.unpinCheckpoint(key.group, key.id)
+		}
+	}()
 	for i, b := range bootstraps {
 		if err := validateSnapshotBase(b.Snapshot, b.Descriptor.MemberID); err != nil {
 			return err
 		}
-		checkpoint, err := s.publishCheckpoint(b.Descriptor.LogKey, b.Snapshot)
+		checkpoint, err := s.publishCheckpointPinnedKey(b.Descriptor.LogKey, b.Snapshot)
 		if err != nil {
 			return err
 		}
+		pinned = append(pinned, groupCheckpointKey{group: b.Descriptor.LogKey, id: checkpoint.ID})
 		h := b.HardState
 		if h == nil {
 			h = &pb.HardState{}
@@ -795,7 +807,11 @@ func nodeCheckpointName(group uint64, id [16]byte) string {
 	return fmt.Sprintf("%016x-%x.chk", group, id)
 }
 
-func (s *NodeStore) publishCheckpoint(group uint64, snapshot *pb.Snapshot) (seglog.Checkpoint, error) {
+// publishCheckpointPinnedKey durably writes and syncs the group checkpoint
+// file and leaves (group, cp.ID) pinned in s.inFlightCheckpoints on success.
+// Callers MUST call s.unpinCheckpoint(group, cp.ID) once the referencing log
+// wave has been published (or abandoned on error).
+func (s *NodeStore) publishCheckpointPinnedKey(group uint64, snapshot *pb.Snapshot) (seglog.Checkpoint, error) {
 	if snapshot == nil || snapshot.GetMetadata() == nil || snapshot.GetMetadata().GetConfState() == nil {
 		return seglog.Checkpoint{}, ErrInvalid
 	}
@@ -806,6 +822,13 @@ func (s *NodeStore) publishCheckpoint(group uint64, snapshot *pb.Snapshot) (segl
 	digest := sha256.Sum256(plain)
 	var id [16]byte
 	copy(id[:], digest[:16])
+	s.beginPublishCheckpoint(group, id)
+	published := false
+	defer func() {
+		if !published {
+			s.unpinCheckpoint(group, id)
+		}
+	}()
 	index, term := snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetTerm()
 	var aad [56]byte
 	logID := s.engine.LogID()
@@ -845,6 +868,7 @@ func (s *NodeStore) publishCheckpoint(group uint64, snapshot *pb.Snapshot) (segl
 				if syncErr := syncNodeDirectory(filepath.Join(s.dir, nodeCheckpointDir)); syncErr != nil {
 					return seglog.Checkpoint{}, syncErr
 				}
+				published = true
 				return seglog.Checkpoint{ID: id, Index: index, Term: term}, nil
 			}
 		}
@@ -867,6 +891,7 @@ func (s *NodeStore) publishCheckpoint(group uint64, snapshot *pb.Snapshot) (segl
 			if syncErr := syncNodeDirectory(filepath.Join(s.dir, nodeCheckpointDir)); syncErr != nil {
 				return seglog.Checkpoint{}, syncErr
 			}
+			published = true
 			return seglog.Checkpoint{ID: id, Index: index, Term: term}, nil
 		}
 		if removeErr := os.Remove(tmp); removeErr != nil {
@@ -920,7 +945,16 @@ func (s *NodeStore) publishCheckpoint(group uint64, snapshot *pb.Snapshot) (segl
 		return seglog.Checkpoint{}, err
 	}
 	ok = true
+	published = true
 	return seglog.Checkpoint{ID: id, Index: index, Term: term}, nil
+}
+
+func (s *NodeStore) publishCheckpoint(group uint64, snapshot *pb.Snapshot) (seglog.Checkpoint, error) {
+	cp, err := s.publishCheckpointPinnedKey(group, snapshot)
+	if err == nil {
+		s.unpinCheckpoint(group, cp.ID)
+	}
+	return cp, err
 }
 
 func syncNodeDirectory(path string) error {
@@ -935,90 +969,103 @@ func syncNodeDirectory(path string) error {
 // and then references it from the shared log. It is called only by the device
 // sequencer, which makes the logical prefix truncation an ordered control wave.
 func (s *NodeStore) publishGroupCheckpointSequenced(group uint64, snapshot *pb.Snapshot) error {
+	prevID, err := s.publishGroupCheckpointSequencedLocked(group, snapshot)
+	if err != nil {
+		return err
+	}
+	if prevID != ([16]byte{}) {
+		s.reclaimSupersededCheckpoint(group, prevID)
+	}
+	return nil
+}
+
+func (s *NodeStore) publishGroupCheckpointSequencedLocked(group uint64, snapshot *pb.Snapshot) ([16]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.poisoned != nil {
 		if s.poisoned != nil {
-			return errors.Join(ErrPersistenceUnknown, s.poisoned)
+			return [16]byte{}, errors.Join(ErrPersistenceUnknown, s.poisoned)
 		}
-		return ErrClosed
+		return [16]byte{}, ErrClosed
 	}
 	if err := s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
-		return errors.Join(ErrPersistenceUnknown, err)
+		return [16]byte{}, errors.Join(ErrPersistenceUnknown, err)
 	}
 	const op = "publish group checkpoint"
 	index, term := snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetTerm()
 	descriptor, err := s.activeGroupLocked(op, group, ErrGroupSuperseded)
 	if err != nil {
-		return err
+		return [16]byte{}, err
 	}
 	if err = validateSnapshotBase(snapshot, 0); err != nil {
-		return groupRefusal(op, group, err, "checkpoint %d/%d", index, term)
+		return [16]byte{}, groupRefusal(op, group, err, "checkpoint %d/%d", index, term)
 	}
 	if conf := snapshot.GetMetadata().GetConfState(); !slices.Contains(conf.GetVoters(), descriptor.MemberID) &&
 		!slices.Contains(conf.GetLearners(), descriptor.MemberID) {
 		// The applied state removed this replica; its node base must keep
 		// naming the local member, and the replica is awaiting retirement.
-		return groupRefusal(op, group, ErrGroupSuperseded,
+		return [16]byte{}, groupRefusal(op, group, ErrGroupSuperseded,
 			"checkpoint %d/%d ConfState %v excludes local member %d", index, term, conf, descriptor.MemberID)
 	}
 	if flushErr := s.flushCommitHintsDecoupledLocked([]uint64{group}); flushErr != nil {
-		return flushErr
+		return [16]byte{}, flushErr
 	}
 	metadata, ok := s.engine.Metadata(group)
 	if !ok {
-		return groupRefusal(op, group, ErrInvalid, "registered group has no log metadata")
+		return [16]byte{}, groupRefusal(op, group, ErrInvalid, "registered group has no log metadata")
 	}
 	if index < metadata.Checkpoint.Index {
-		return groupRefusal(op, group, ErrGroupSuperseded,
+		return [16]byte{}, groupRefusal(op, group, ErrGroupSuperseded,
 			"checkpoint %d/%d is below the published base %d/%d", index, term, metadata.Checkpoint.Index, metadata.Checkpoint.Term)
 	}
 	if index > metadata.Hard.Commit {
-		return groupRefusal(op, group, ErrInvalid,
+		return [16]byte{}, groupRefusal(op, group, ErrInvalid,
 			"checkpoint %d/%d is above the durable commit %d", index, term, metadata.Hard.Commit)
 	}
 	if index == metadata.Checkpoint.Index {
 		if term != metadata.Checkpoint.Term {
-			return ErrRetryConflict
+			return [16]byte{}, ErrRetryConflict
 		}
 		current, err := s.loadCheckpoint(group, metadata.Checkpoint)
 		if err != nil {
-			return err
+			return [16]byte{}, err
 		}
 		currentBytes, err := marshalSnapshot(current)
 		if err != nil {
-			return err
+			return [16]byte{}, err
 		}
 		candidateBytes, err := marshalSnapshot(snapshot)
 		if err != nil {
-			return err
+			return [16]byte{}, err
 		}
 		if !bytes.Equal(currentBytes, candidateBytes) {
-			return ErrRetryConflict
+			return [16]byte{}, ErrRetryConflict
 		}
-		return nil
+		return [16]byte{}, nil
 	}
 	_, storedTerm, compacted, found, err := s.engine.LookupExact(group, index)
 	if err != nil {
-		return err
+		return [16]byte{}, err
 	}
 	if compacted || !found || storedTerm != term {
 		// The index is committed and above the published base, so the log
 		// must hold it at the checkpoint's term.
-		return groupRefusal(op, group, ErrInvalid,
+		return [16]byte{}, groupRefusal(op, group, ErrInvalid,
 			"checkpoint %d/%d does not match the log (found=%t compacted=%t term=%d, base %d, commit %d)",
 			index, term, found, compacted, storedTerm, metadata.Checkpoint.Index, metadata.Hard.Commit)
 	}
-	checkpoint, err := s.publishCheckpoint(group, snapshot)
+	prevID := metadata.Checkpoint.ID
+	checkpoint, err := s.publishCheckpointPinnedKey(group, snapshot)
 	if err != nil {
-		return err
+		return [16]byte{}, err
 	}
+	defer s.unpinCheckpoint(group, checkpoint.ID)
 	s.waveCheckpoint[0] = checkpoint
 	s.waveBatches[0] = seglog.ReadyBatch{GroupID: group, Checkpoint: &s.waveCheckpoint[0]}
 	if s.checkpointHookTest != nil {
 		if err = s.checkpointHookTest(CheckpointBeforeLogReference); err != nil {
-			return err
+			return [16]byte{}, err
 		}
 	}
 	wave := seglog.Wave{ID: checkpointWaveID(group, checkpoint), Batches: s.waveBatches[:1]}
@@ -1030,22 +1077,25 @@ func (s *NodeStore) publishGroupCheckpointSequenced(group uint64, snapshot *pb.S
 	if err != nil {
 		if fatal := s.engine.FatalError(); fatal != nil {
 			s.poisonWithStateLock(fatal)
-			return errors.Join(ErrPersistenceUnknown, err, fatal)
+			return [16]byte{}, errors.Join(ErrPersistenceUnknown, err, fatal)
 		}
 		if errors.Is(err, seglog.ErrBackpressure) {
-			return errors.Join(ErrDurabilityBackpressure, err)
+			return [16]byte{}, errors.Join(ErrDurabilityBackpressure, err)
 		}
-		return s.rejectedWave("publish group checkpoint", wave, err)
+		return [16]byte{}, s.rejectedWave("publish group checkpoint", wave, err)
 	}
 	if err = s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
-		return errors.Join(ErrPersistenceUnknown, err)
+		return [16]byte{}, errors.Join(ErrPersistenceUnknown, err)
 	}
 	s.stateMu.Lock()
 	s.publishCoordinatesLocked(group, nil, nil)
 	s.cacheValid = false
 	s.stateMu.Unlock()
-	return nil
+	if prevID == checkpoint.ID {
+		return [16]byte{}, nil
+	}
+	return prevID, nil
 }
 
 func (s *NodeStore) PersistWave(ready []NodeReady) error { return s.persistUnsequencedWave(ready) }
@@ -1405,6 +1455,18 @@ func (s *NodeStore) preflightReadyItem(item *NodeReady, entryPtrs []*pb.Entry) (
 }
 
 func (s *NodeStore) persistWave(ready []NodeReady, sequenced bool) error {
+	var superseded [MaxPersistGroupBatches]groupCheckpointKey
+	supersededCount := 0
+	if err := s.persistWaveLocked(ready, sequenced, &superseded, &supersededCount); err != nil {
+		return err
+	}
+	for i := 0; i < supersededCount; i++ {
+		s.reclaimSupersededCheckpoint(superseded[i].group, superseded[i].id)
+	}
+	return nil
+}
+
+func (s *NodeStore) persistWaveLocked(ready []NodeReady, sequenced bool, superseded *[MaxPersistGroupBatches]groupCheckpointKey, supersededCount *int) error {
 	if !sequenced && s.closingFlag.Load() {
 		return ErrClosed
 	}
@@ -1446,9 +1508,14 @@ func (s *NodeStore) persistWave(ready []NodeReady, sequenced bool) error {
 	var batches [MaxPersistGroupBatches]raftmodel.PersistBatch
 	var states [MaxPersistGroupBatches]seglog.GroupSummary
 	var digests [MaxPersistGroupBatches][16]byte
+	var pinnedCheckpoints [MaxPersistGroupBatches]groupCheckpointKey
+	pinnedCount := 0
 	preflightEntryCount := 0
 	seriesScratchUsed := false
 	defer func() {
+		for i := 0; i < pinnedCount; i++ {
+			s.unpinCheckpoint(pinnedCheckpoints[i].group, pinnedCheckpoints[i].id)
+		}
 		// The aggregate scratch and stable preflight arena borrow every protobuf
 		// entry in the caller's Ready. Drop those roots on every success and
 		// failure path once mapping has copied their data into the node wave.
@@ -1572,9 +1639,16 @@ func (s *NodeStore) persistWave(ready []NodeReady, sequenced bool) error {
 			mapped.Hard = &s.waveHard[mappedCount]
 		}
 		if !canonicalEmptySnapshot(batch.Snapshot) {
-			cp, err := s.publishCheckpoint(item.GroupID, batch.Snapshot)
+			prevID := metadata.Checkpoint.ID
+			cp, err := s.publishCheckpointPinnedKey(item.GroupID, batch.Snapshot)
 			if err != nil {
 				return err
+			}
+			pinnedCheckpoints[pinnedCount] = groupCheckpointKey{group: item.GroupID, id: cp.ID}
+			pinnedCount++
+			if prevID != ([16]byte{}) && prevID != cp.ID {
+				superseded[*supersededCount] = groupCheckpointKey{group: item.GroupID, id: prevID}
+				*supersededCount++
 			}
 			s.waveCheckpoint[mappedCount] = cp
 			mapped.Checkpoint = &s.waveCheckpoint[mappedCount]
@@ -2083,10 +2157,11 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 	var checkpoint seglog.Checkpoint
 	if snapshot != nil {
 		var err error
-		checkpoint, err = s.publishCheckpoint(descriptor.LogKey, snapshot)
+		checkpoint, err = s.publishCheckpointPinnedKey(descriptor.LogKey, snapshot)
 		if err != nil {
 			return GroupIncarnation{}, err
 		}
+		defer s.unpinCheckpoint(descriptor.LogKey, checkpoint.ID)
 		if s.checkpointHookTest != nil {
 			if err = s.checkpointHookTest(CheckpointBeforeLogReference); err != nil {
 				return GroupIncarnation{}, err
@@ -2177,9 +2252,12 @@ func (s *NodeStore) RetireGroup(groupID [16]byte) error {
 			s.mu.Unlock()
 			return ErrSequencerActive
 		}
-		err := s.retireGroupLocked(groupID)
+		retiredCP, err := s.retireGroupLocked(groupID)
 		s.mu.Unlock()
 		if !errors.Is(err, ErrDurabilityBackpressure) {
+			if err == nil && retiredCP.id != ([16]byte{}) {
+				s.reclaimSupersededCheckpoint(retiredCP.group, retiredCP.id)
+			}
 			return err
 		}
 		if waitErr := s.engine.WaitSeal(); waitErr != nil {
@@ -2191,33 +2269,43 @@ func (s *NodeStore) RetireGroup(groupID [16]byte) error {
 
 func (s *NodeStore) retireGroupSequenced(groupID [16]byte) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.usable(); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	if s.sequencer == nil {
+		s.mu.Unlock()
 		return ErrInvalid
 	}
-	return s.retireGroupLocked(groupID)
+	retiredCP, err := s.retireGroupLocked(groupID)
+	s.mu.Unlock()
+	if err == nil && retiredCP.id != ([16]byte{}) {
+		s.reclaimSupersededCheckpoint(retiredCP.group, retiredCP.id)
+	}
+	return err
 }
 
-func (s *NodeStore) retireGroupLocked(groupID [16]byte) error {
+func (s *NodeStore) retireGroupLocked(groupID [16]byte) (groupCheckpointKey, error) {
 	if groupID == ([16]byte{}) {
-		return ErrInvalid
+		return groupCheckpointKey{}, ErrInvalid
 	}
 	position, found := slices.BinarySearchFunc(s.descriptorOrder, groupID, func(index uint32, target [16]byte) int {
 		return bytes.Compare(s.descriptors[index].GroupID[:], target[:])
 	})
 	if !found {
-		return nil
+		return groupCheckpointKey{}, nil
 	}
 	existing := s.descriptors[s.descriptorOrder[position]]
 	state, ok := s.engine.Summary(existing.LogKey)
 	if !ok || state.NodeIncarnation == math.MaxUint64 {
-		return groupRefusal("retire group", existing.LogKey, ErrCorrupt, "log summary present=%t incarnation %d", ok, state.NodeIncarnation)
+		return groupCheckpointKey{}, groupRefusal("retire group", existing.LogKey, ErrCorrupt, "log summary present=%t incarnation %d", ok, state.NodeIncarnation)
+	}
+	var retiredCP groupCheckpointKey
+	if meta, metaOK := s.engine.Metadata(existing.LogKey); metaOK && meta.Checkpoint.ID != ([16]byte{}) {
+		retiredCP = groupCheckpointKey{group: existing.LogKey, id: meta.Checkpoint.ID}
 	}
 	if len(s.descriptors) == cap(s.descriptors) || s.nextLogKey == 0 || s.nextLogKey >= nodeDescriptorGroup {
-		return groupRefusal("retire group", existing.LogKey, ErrBounds,
+		return groupCheckpointKey{}, groupRefusal("retire group", existing.LogKey, ErrBounds,
 			"descriptor slots %d/%d, next log key %d", len(s.descriptors), cap(s.descriptors), s.nextLogKey)
 	}
 	retiredIncarnation := state.NodeIncarnation + 1
@@ -2226,7 +2314,7 @@ func (s *NodeStore) retireGroupLocked(groupID [16]byte) error {
 	var err error
 	s.plainArena, err = appendGroupDescriptor(s.plainArena, tombstone)
 	if err != nil {
-		return err
+		return groupCheckpointKey{}, err
 	}
 	s.waveEntryArena[0] = seglog.Entry{Index: tombstone.LogKey, Term: 1, DataOffset: 0, DataBytes: uint64(len(s.plainArena))}
 	s.waveBatches[0] = seglog.ReadyBatch{GroupID: existing.LogKey, BeginIncarnation: retiredIncarnation}
@@ -2237,25 +2325,25 @@ func (s *NodeStore) retireGroupLocked(groupID [16]byte) error {
 	copy(waveID[:], digest[:16])
 	if err := s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
-		return err
+		return groupCheckpointKey{}, err
 	}
 	if err = s.packWaveExtents(waveID, 2); err != nil {
-		return err
+		return groupCheckpointKey{}, err
 	}
 	retireWave := seglog.Wave{ID: waveID, Batches: s.waveBatches[:2], Blob: s.cipherArena}
 	if err = s.engine.PersistWave(retireWave); err != nil {
 		if fatal := s.engine.FatalError(); fatal != nil {
 			s.poisonWithStateLock(fatal)
-			return errors.Join(ErrPersistenceUnknown, err, fatal)
+			return groupCheckpointKey{}, errors.Join(ErrPersistenceUnknown, err, fatal)
 		}
 		if errors.Is(err, seglog.ErrBackpressure) {
-			return errors.Join(ErrDurabilityBackpressure, err)
+			return groupCheckpointKey{}, errors.Join(ErrDurabilityBackpressure, err)
 		}
-		return s.describeRejectedWave("retire group", retireWave, err)
+		return groupCheckpointKey{}, s.describeRejectedWave("retire group", retireWave, err)
 	}
 	if err = s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
-		return errors.Join(ErrPersistenceUnknown, err)
+		return groupCheckpointKey{}, errors.Join(ErrPersistenceUnknown, err)
 	}
 	s.stateMu.Lock()
 	s.descriptors = append(s.descriptors, tombstone)
@@ -2271,7 +2359,7 @@ func (s *NodeStore) retireGroupLocked(groupID [16]byte) error {
 	s.coordinateMu.Unlock()
 	s.publishCoordinatesLocked(nodeDescriptorGroup, nil, nil)
 	s.stateMu.Unlock()
-	return nil
+	return retiredCP, nil
 }
 
 func nodeWaveID(ready []NodeReady) seglog.WaveID {
@@ -2603,10 +2691,11 @@ func (s *NodeStore) Close() error {
 	s.stateMu.Lock()
 	s.closed = true
 	s.closing = false
-	if s.engine != nil {
-		err = errors.Join(err, s.engine.Close())
-	}
+	engine := s.engine
 	s.stateMu.Unlock()
+	if engine != nil {
+		err = errors.Join(err, engine.Close())
+	}
 	if s.metaFile != nil {
 		err = errors.Join(err, s.metaFile.Close())
 	}
@@ -2626,12 +2715,16 @@ func (v *GroupView) Term(index uint64) (uint64, error) {
 		return term, err
 	}
 	v.store.stateMu.RLock()
-	defer v.store.stateMu.RUnlock()
-	if err := v.store.usableReadLocked(); err != nil {
+	err := v.store.usableReadLocked()
+	v.store.stateMu.RUnlock()
+	if err != nil {
 		return 0, err
 	}
 	_, term, compacted, ok, lookupErr := v.store.engine.LookupExact(v.group, index)
 	if lookupErr != nil {
+		if readErr := v.store.coordinateReadError(); readErr != nil {
+			return 0, readErr
+		}
 		return 0, lookupErr
 	}
 	if compacted {
@@ -2648,15 +2741,24 @@ func (v *GroupView) FirstIndex() (uint64, error) {
 }
 
 // ReadEntryInto authenticates and decrypts exactly the containing group batch.
-// It does not decode or copy values from any other group or wave.
+// It does not decode or copy values from any other group or wave, and drops
+// stateMu before disk I/O, AEAD decryption, and LZ4 decompression.
 func (v *GroupView) ReadEntryInto(index uint64, ciphertext, plaintext []byte) (BorrowedEntry, error) {
-	v.store.stateMu.RLock()
-	defer v.store.stateMu.RUnlock()
-	if err := v.store.usableReadLocked(); err != nil {
+	s := v.store
+	s.stateMu.RLock()
+	err := s.usableReadLocked()
+	s.stateMu.RUnlock()
+	if err != nil {
 		return BorrowedEntry{}, err
 	}
-	loc, _, compacted, ok, lookupErr := v.store.engine.LookupExact(v.group, index)
+	loc, readCipher, _, compacted, ok, lookupErr := s.engine.LookupAndRead(v.group, index, ciphertext)
 	if lookupErr != nil {
+		if readErr := s.coordinateReadError(); readErr != nil {
+			return BorrowedEntry{}, readErr
+		}
+		if errors.Is(lookupErr, seglog.ErrBounds) && ok && !compacted && loc.Bytes > uint64(len(ciphertext)) {
+			return BorrowedEntry{}, ErrBounds
+		}
 		return BorrowedEntry{}, lookupErr
 	}
 	if compacted {
@@ -2665,34 +2767,35 @@ func (v *GroupView) ReadEntryInto(index uint64, ciphertext, plaintext []byte) (B
 	if !ok {
 		return BorrowedEntry{}, raft.ErrUnavailable
 	}
+	if loc.Index != index {
+		// index equals the compacted checkpoint/truncate base, which retains
+		// only its term for Term(base) and has no log entry payload.
+		return BorrowedEntry{}, raft.ErrCompacted
+	}
 	if loc.Bytes == 0 {
 		return BorrowedEntry{Index: loc.Index, Term: loc.Term, Type: loc.Type, Data: plaintext[:0]}, nil
 	}
-	if loc.Bytes < uint64(v.store.crypto.aead.Overhead()) || uint64(len(ciphertext)) < loc.Bytes || cap(plaintext) < int(loc.Bytes)-v.store.crypto.aead.Overhead() {
+	if loc.Bytes < uint64(s.crypto.aead.Overhead()) || cap(plaintext) < int(loc.Bytes)-s.crypto.aead.Overhead() {
 		return BorrowedEntry{}, ErrBounds
 	}
-	if err := v.store.engine.PrepareSegment(loc.SegmentID); err != nil {
-		return BorrowedEntry{}, err
-	}
-	ciphertext, err := v.store.engine.ReadLocation(loc, ciphertext[:loc.Bytes])
-	if err != nil {
-		return BorrowedEntry{}, err
-	}
-	ws := v.store.getReadWorkspace()
-	defer v.store.putReadWorkspace(ws)
-	logID := v.store.engine.LogID()
+	ws := s.getReadWorkspace()
+	defer s.putReadWorkspace(ws)
+	logID := s.engine.LogID()
 	copy(ws.aad[:16], logID[:])
 	copy(ws.aad[16:32], loc.BatchID[:])
 	binary.LittleEndian.PutUint64(ws.aad[32:40], loc.ExtentID)
 	nonceDigest := sha256.Sum256(ws.aad[:])
 	ws.nonce = ws.cryptoWork.deriveObjectNonce("node-page", loc.ExtentID, nonceDigest)
-	plain, err := v.store.crypto.aead.Open(plaintext[:0], ws.nonce[:], ciphertext, ws.aad[:])
+	plain, err := s.crypto.aead.Open(plaintext[:0], ws.nonce[:], readCipher, ws.aad[:])
 	if err != nil || loc.DataOffset > uint64(len(plain)) || loc.DataBytes > uint64(len(plain))-loc.DataOffset {
 		return BorrowedEntry{}, ErrCorrupt
 	}
-	decoded, err := v.store.decodeExtentEntryInto(plain[loc.DataOffset:loc.DataOffset+loc.DataBytes], plaintext, ws)
+	decoded, err := s.decodeExtentEntryInto(plain[loc.DataOffset:loc.DataOffset+loc.DataBytes], plaintext, ws)
 	if err != nil {
 		return BorrowedEntry{}, err
+	}
+	if readErr := s.coordinateReadError(); readErr != nil {
+		return BorrowedEntry{}, readErr
 	}
 	return BorrowedEntry{Index: loc.Index, Term: loc.Term, Type: loc.Type, Data: decoded}, nil
 }
@@ -2709,52 +2812,95 @@ func (v *GroupView) LogBounds() (last, commit uint64, err error) {
 }
 
 func (v *GroupView) InitialState() (*pb.HardState, *pb.ConfState, error) {
-	v.store.stateMu.RLock()
-	defer v.store.stateMu.RUnlock()
-	if err := v.store.usableReadLocked(); err != nil {
+	s := v.store
+	s.stateMu.RLock()
+	if err := s.usableReadLocked(); err != nil {
+		s.stateMu.RUnlock()
 		return nil, nil, err
 	}
-	state, ok := v.store.engine.Metadata(v.group)
+	state, ok := s.engine.Metadata(v.group)
 	if !ok {
+		s.stateMu.RUnlock()
 		return nil, nil, raft.ErrUnavailable
 	}
-	snapshot, err := v.store.loadCheckpoint(v.group, state.Checkpoint)
+	descriptor, ok := s.descriptorForLogKey(v.group)
+	if !ok {
+		s.stateMu.RUnlock()
+		return nil, nil, ErrCorrupt
+	}
+	state = s.liveNodeMetadata(v.group, state)
+	s.pinCheckpoint(v.group, state.Checkpoint.ID)
+	s.stateMu.RUnlock()
+	defer s.unpinCheckpoint(v.group, state.Checkpoint.ID)
+	snapshot, err := s.loadCheckpointForMember(v.group, descriptor.MemberID, state.Checkpoint)
 	if err != nil {
 		return nil, nil, err
 	}
-	state = v.store.liveNodeMetadata(v.group, state)
 	term, vote, commit := state.Hard.Term, state.Hard.Vote, state.Hard.Commit
 	return &pb.HardState{Term: &term, Vote: &vote, Commit: &commit}, cloneConfState(snapshot.GetMetadata().GetConfState()), nil
 }
+
 func (v *GroupView) Snapshot() (*pb.Snapshot, error) {
-	cp, found, err := v.cachedCheckpoint()
-	if err != nil {
+	s := v.store
+	s.stateMu.RLock()
+	if err := s.usableReadLocked(); err != nil {
+		s.stateMu.RUnlock()
 		return nil, err
 	}
-	v.store.stateMu.RLock()
-	defer v.store.stateMu.RUnlock()
-	if err := v.store.usableReadLocked(); err != nil {
+	cp, found, err := v.cachedCheckpoint()
+	if err != nil {
+		s.stateMu.RUnlock()
 		return nil, err
 	}
 	if !found {
-		state, ok := v.store.engine.Metadata(v.group)
+		state, ok := s.engine.Metadata(v.group)
 		if !ok {
+			s.stateMu.RUnlock()
 			return nil, raft.ErrUnavailable
 		}
 		cp = state.Checkpoint
 	}
-	return v.store.loadCheckpoint(v.group, cp)
+	descriptor, ok := s.descriptorForLogKey(v.group)
+	if !ok {
+		s.stateMu.RUnlock()
+		return nil, ErrCorrupt
+	}
+	s.pinCheckpoint(v.group, cp.ID)
+	s.stateMu.RUnlock()
+	defer s.unpinCheckpoint(v.group, cp.ID)
+	return s.loadCheckpointForMember(v.group, descriptor.MemberID, cp)
 }
+
+func entriesInitialCap(count, maxSize uint64) int {
+	if count == 0 {
+		return 0
+	}
+	limit := maxSize / 64
+	if limit < 16 {
+		limit = 16
+	}
+	const maxPrealloc = 4096
+	if limit > maxPrealloc {
+		limit = maxPrealloc
+	}
+	if count < limit {
+		return int(count)
+	}
+	return int(limit)
+}
+
 func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 	if entries, found, err := v.cachedEntries(lo, hi, maxSize); found {
 		return entries, err
 	}
-	v.store.stateMu.RLock()
-	defer v.store.stateMu.RUnlock()
-	if err := v.store.usableReadLocked(); err != nil {
+	s := v.store
+	s.stateMu.RLock()
+	if err := s.usableReadLocked(); err != nil {
+		s.stateMu.RUnlock()
 		return nil, err
 	}
-	state, ok := v.store.engine.Metadata(v.group)
+	state, ok := s.engine.Metadata(v.group)
+	s.stateMu.RUnlock()
 	if !ok {
 		return nil, raft.ErrUnavailable
 	}
@@ -2765,13 +2911,105 @@ func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 	if hi < lo || hi > state.LastIndex+1 {
 		return nil, raft.ErrUnavailable
 	}
-	ws := v.store.getReadWorkspace()
-	defer v.store.putReadWorkspace(ws)
-	result := make([]*pb.Entry, 0, hi-lo)
+	if lo == hi {
+		return []*pb.Entry{}, nil
+	}
+	ws := s.getReadWorkspace()
+	defer s.putReadWorkspace(ws)
+
+	totalRequested := hi - lo
+	initCap := entriesInitialCap(totalRequested, maxSize)
+	result := make([]*pb.Entry, 0, initCap)
+
+	// Pack cold-decoded entry headers and payloads into contiguous chunks so
+	// follower catch-up avoids per-entry heap allocations and speculative
+	// over-allocation when maxSize cuts the batch short.
+	var slabChunk []entrySlab
+	slabPos := 0
+	const maxSlabChunk = 128
+	nextSlabChunk := min(initCap, 32)
+	if nextSlabChunk < 1 {
+		nextSlabChunk = 1
+	}
+	var payloadChunk []byte
+	payloadPos := 0
+	const maxPayloadChunk = 16 << 10
+	nextPayloadChunk := 4 << 10
+	if maxSize > 0 && maxSize < uint64(nextPayloadChunk) {
+		nextPayloadChunk = int(maxSize)
+	}
+
 	var size uint64
+
+	allocSlab := func() *entrySlab {
+		if slabPos == len(slabChunk) {
+			remaining := int(min(hi-lo-uint64(len(result)), uint64(maxSlabChunk)))
+			chunkLen := nextSlabChunk
+			if remaining > 0 && remaining < chunkLen {
+				chunkLen = remaining
+			}
+			if maxSize < math.MaxUint64 && len(result) > 0 && maxSize >= size {
+				avg := size / uint64(len(result))
+				if avg < 16 {
+					avg = 16
+				}
+				est := int(min((maxSize-size)/avg+2, uint64(maxSlabChunk)))
+				if est < chunkLen {
+					chunkLen = est
+				}
+			}
+			if chunkLen < 1 {
+				chunkLen = 1
+			}
+			slabChunk = make([]entrySlab, chunkLen)
+			slabPos = 0
+			if nextSlabChunk < maxSlabChunk {
+				nextSlabChunk = min(nextSlabChunk*2, maxSlabChunk)
+			}
+		}
+		slab := &slabChunk[slabPos]
+		slabPos++
+		return slab
+	}
+
+	allocPayload := func(n int) []byte {
+		if n == 0 {
+			return nil
+		}
+		if totalRequested == 1 || n > maxPayloadChunk/2 {
+			return make([]byte, n)
+		}
+		if len(payloadChunk)-payloadPos < n {
+			chunkLen := nextPayloadChunk
+			if maxSize < math.MaxUint64 && maxSize > size {
+				rem := maxSize - size
+				if rem < uint64(chunkLen) {
+					chunkLen = int(rem)
+				}
+			}
+			if chunkLen < n {
+				chunkLen = n
+			}
+			if chunkLen > maxPayloadChunk {
+				chunkLen = maxPayloadChunk
+			}
+			payloadChunk = make([]byte, chunkLen)
+			payloadPos = 0
+			if nextPayloadChunk < maxPayloadChunk {
+				nextPayloadChunk = min(nextPayloadChunk*2, maxPayloadChunk)
+			}
+		}
+		buf := payloadChunk[payloadPos : payloadPos+n : payloadPos+n]
+		payloadPos += n
+		return buf
+	}
+
 	for index := lo; index < hi; index++ {
-		loc, _, compacted, found, lookupErr := v.store.engine.LookupExact(v.group, index)
+		loc, _, compacted, found, lookupErr := s.engine.LookupExact(v.group, index)
 		if lookupErr != nil {
+			if readErr := s.coordinateReadError(); readErr != nil {
+				return nil, readErr
+			}
 			return nil, lookupErr
 		}
 		if compacted {
@@ -2780,18 +3018,197 @@ func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 		if !found {
 			return nil, raft.ErrUnavailable
 		}
-		entry, err := v.store.readEntryWithWorkspace(ws, loc)
-		if err != nil {
-			return nil, err
+		if loc.Index != index {
+			// Concurrent checkpoint/truncation advanced base to index.
+			return nil, raft.ErrCompacted
 		}
-		entrySize := uint64(proto.Size(entry))
+		var codec byte = nodeExtentCodecRaw
+		var origLen int
+		var encoded []byte
+		if loc.Bytes != 0 {
+			if !ws.cacheValid || ws.cachedSegment != loc.SegmentID || ws.cachedOffset != loc.Offset || ws.cachedBatch != loc.BatchID || ws.cachedExtent != loc.ExtentID {
+				if loc.Bytes > s.bounds.maxWaveBytes || loc.Bytes > uint64(math.MaxInt) {
+					return nil, ErrBounds
+				}
+				if uint64(cap(ws.cipherBuf)) < loc.Bytes {
+					ws.cipherBuf = make([]byte, int(loc.Bytes))
+				}
+				ciphertext, readErr := s.engine.ReadLocation(loc, ws.cipherBuf[:int(loc.Bytes)])
+				if readErr != nil && errors.Is(readErr, seglog.ErrBounds) {
+					// Reader was evicted, rotated, or reclaimed between LookupExact and ReadLocation;
+					// re-resolve with a pinned lease.
+					var lease seglog.ReadLease
+					loc, _, compacted, found, lease, lookupErr = s.engine.LookupExactLease(v.group, index)
+					if lookupErr != nil {
+						lease.Close()
+						if coordErr := s.coordinateReadError(); coordErr != nil {
+							return nil, coordErr
+						}
+						return nil, lookupErr
+					}
+					if compacted {
+						lease.Close()
+						return nil, raft.ErrCompacted
+					}
+					if !found {
+						lease.Close()
+						return nil, raft.ErrUnavailable
+					}
+					if loc.Index != index {
+						lease.Close()
+						return nil, raft.ErrCompacted
+					}
+					if loc.Bytes != 0 {
+						if err := s.loadExtentWithLease(ws, loc, lease); err != nil {
+							if coordErr := s.coordinateReadError(); coordErr != nil {
+								return nil, coordErr
+							}
+							return nil, err
+						}
+					} else {
+						lease.Close()
+					}
+				} else if readErr != nil {
+					if coordErr := s.coordinateReadError(); coordErr != nil {
+						return nil, coordErr
+					}
+					return nil, readErr
+				} else {
+					if err := s.decryptExtentIntoWorkspace(ws, loc, ciphertext); err != nil {
+						return nil, err
+					}
+				}
+			}
+			if loc.Bytes != 0 {
+				if loc.DataOffset > uint64(len(ws.plainBuf)) || loc.DataBytes > uint64(len(ws.plainBuf))-loc.DataOffset {
+					return nil, ErrCorrupt
+				}
+				var inspectErr error
+				codec, origLen, encoded, inspectErr = s.inspectExtentEntry(ws.plainBuf[loc.DataOffset : loc.DataOffset+loc.DataBytes])
+				if inspectErr != nil {
+					return nil, inspectErr
+				}
+			}
+		}
+		entrySize := entryWireBytes(loc.Type, loc.Term, loc.Index, origLen)
 		if len(result) > 0 && (size > math.MaxUint64-entrySize || size+entrySize > maxSize) {
 			break
 		}
+		var data []byte
+		if origLen > 0 {
+			data = allocPayload(origLen)
+			if codec == nodeExtentCodecLZ4 {
+				n, err := lz4.UncompressBlock(encoded, data)
+				if err != nil || n != origLen {
+					return nil, ErrCorrupt
+				}
+			} else {
+				copy(data, encoded)
+			}
+		}
+		slab := allocSlab()
+		slab.term = loc.Term
+		slab.index = loc.Index
+		slab.entryType = loc.Type
+		slab.entry.Term = &slab.term
+		slab.entry.Index = &slab.index
+		slab.entry.Type = &slab.entryType
+		slab.entry.Data = data
 		size += entrySize
-		result = append(result, entry)
+		result = append(result, &slab.entry)
+	}
+	if readErr := s.coordinateReadError(); readErr != nil {
+		return nil, readErr
 	}
 	return result, nil
+}
+
+func (s *NodeStore) inspectExtentEntry(entryBytes []byte) (codec byte, origLen int, payload []byte, err error) {
+	if len(entryBytes) < len(nodeExtentMagic) ||
+		entryBytes[0] != nodeExtentMagic[0] || entryBytes[1] != nodeExtentMagic[1] ||
+		entryBytes[2] != nodeExtentMagic[2] || entryBytes[3] != nodeExtentMagic[3] {
+		return nodeExtentCodecRaw, len(entryBytes), entryBytes, nil
+	}
+	if len(entryBytes) < nodeExtentHeaderRawBytes {
+		return 0, 0, nil, ErrCorrupt
+	}
+	switch entryBytes[4] {
+	case nodeExtentCodecRaw:
+		raw := entryBytes[nodeExtentHeaderRawBytes:]
+		return nodeExtentCodecRaw, len(raw), raw, nil
+	case nodeExtentCodecLZ4:
+		if len(entryBytes) < nodeExtentHeaderLZ4Bytes {
+			return 0, 0, nil, ErrCorrupt
+		}
+		origLen64 := uint64(binary.LittleEndian.Uint32(entryBytes[5:9]))
+		if origLen64 == 0 || origLen64 > s.bounds.maxWaveBytes || origLen64 > uint64(math.MaxInt) {
+			return 0, 0, nil, ErrCorrupt
+		}
+		return nodeExtentCodecLZ4, int(origLen64), entryBytes[nodeExtentHeaderLZ4Bytes:], nil
+	default:
+		return 0, 0, nil, ErrCorrupt
+	}
+}
+
+func (s *NodeStore) decryptExtentIntoWorkspace(ws *nodeReadWorkspace, loc seglog.EntryLocation, ciphertext []byte) error {
+	if loc.Bytes > s.bounds.maxWaveBytes || loc.Bytes > uint64(math.MaxInt) {
+		return ErrBounds
+	}
+	overhead := uint64(s.crypto.aead.Overhead())
+	if loc.Bytes < overhead {
+		return ErrCorrupt
+	}
+	plainBytes := loc.Bytes - overhead
+	if uint64(cap(ws.plainBuf)) < plainBytes {
+		ws.plainBuf = make([]byte, 0, int(plainBytes))
+	}
+	logID := s.engine.LogID()
+	copy(ws.aad[:16], logID[:])
+	copy(ws.aad[16:32], loc.BatchID[:])
+	binary.LittleEndian.PutUint64(ws.aad[32:40], loc.ExtentID)
+	nonceDigest := sha256.Sum256(ws.aad[:])
+	ws.nonce = ws.cryptoWork.deriveObjectNonce("node-page", loc.ExtentID, nonceDigest)
+	var err error
+	ws.plainBuf, err = s.crypto.aead.Open(ws.plainBuf[:0], ws.nonce[:], ciphertext, ws.aad[:])
+	if err != nil {
+		ws.cacheValid = false
+		return ErrCorrupt
+	}
+	ws.cachedSegment, ws.cachedOffset, ws.cachedBatch, ws.cachedExtent, ws.cacheValid = loc.SegmentID, loc.Offset, loc.BatchID, loc.ExtentID, true
+	return nil
+}
+
+// loadExtentWithLease reads the ciphertext extent at loc using lease, releases
+// lease immediately after disk I/O, and decrypts the extent into ws.plainBuf.
+func (s *NodeStore) loadExtentWithLease(ws *nodeReadWorkspace, loc seglog.EntryLocation, lease seglog.ReadLease) error {
+	if loc.Bytes > s.bounds.maxWaveBytes || loc.Bytes > uint64(math.MaxInt) {
+		lease.Close()
+		return ErrBounds
+	}
+	overhead := uint64(s.crypto.aead.Overhead())
+	if loc.Bytes < overhead {
+		lease.Close()
+		return ErrCorrupt
+	}
+	if uint64(cap(ws.cipherBuf)) < loc.Bytes {
+		ws.cipherBuf = make([]byte, int(loc.Bytes))
+	}
+	var ciphertext []byte
+	var err error
+	if lease.Valid() {
+		ciphertext, err = lease.Read(loc, ws.cipherBuf[:int(loc.Bytes)])
+		lease.Close()
+	} else {
+		lease.Close()
+		if err = s.engine.PrepareSegment(loc.SegmentID); err != nil {
+			return err
+		}
+		ciphertext, err = s.engine.ReadLocation(loc, ws.cipherBuf[:int(loc.Bytes)])
+	}
+	if err != nil {
+		return err
+	}
+	return s.decryptExtentIntoWorkspace(ws, loc, ciphertext)
 }
 
 func (s *NodeStore) decodeExtentEntryInto(entryBytes []byte, dst []byte, ws *nodeReadWorkspace) ([]byte, error) {

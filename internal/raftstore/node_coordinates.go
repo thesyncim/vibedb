@@ -113,7 +113,7 @@ func (v *GroupView) logCoordinates() (nodeLogCoordinates, error) {
 	s.coordinateMu.Lock()
 	if s.coordinates == nil {
 		s.coordinates = make(map[uint64]nodeLogCoordinates)
-		s.entryCacheArena = make([]byte, nodeEntryCacheSlots*nodeEntryCacheSlotBytes)
+		s.entryCacheArena = make([]byte, nodeEntryCacheArenaBytes)
 	}
 	s.coordinates[v.group] = cut
 	s.coordinateMu.Unlock()

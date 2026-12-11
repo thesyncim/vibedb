@@ -152,6 +152,7 @@ type segmentReader struct {
 	routesMu   sync.Mutex
 	routes     *LazyRouteReader
 	leases     atomic.Uint32
+	detached   atomic.Bool
 	state      segmentReaderState
 }
 
@@ -234,7 +235,7 @@ type Engine struct {
 	// metadataMu serializes all metadataStore disk publications (Rotate,
 	// sealer, maintenance, reclaim, and cleanup) so prepareAndSync disk I/O
 	// runs outside metaMu without racing concurrent metadata slot writers.
-	metadataMu sync.Mutex
+	metadataMu          sync.Mutex
 	sealRequests        chan sealRequest
 	reclaimRequests     chan reclaimRequest
 	cleanupRequests     chan *reclaimTicket
@@ -267,9 +268,12 @@ type Engine struct {
 	writeAt             func(*os.File, []byte, int64) (int, error)
 	readerMu            sync.Mutex
 	readerCond          *sync.Cond
+	readerWaiters       atomic.Int32
+	activeReader        *segmentReader
 	readers             []*segmentReader
 	detachedReaders     []*segmentReader
 	readerNext          int
+	logID               [16]byte
 	authMAC             hash.Hash
 	authKey             [32]byte
 	authContext         [40]byte
@@ -338,24 +342,33 @@ func (e *Engine) releaseReaderLease(reader *segmentReader) {
 	if reader == nil {
 		return
 	}
-	if reader.leases.Add(^uint32(0)) == 0 {
-		e.readerMu.Lock()
-		e.ensureReaderCondLocked()
-		if reader.state == segmentReaderDetached {
-			_ = e.closeReaderLocked(reader)
-			for i, candidate := range e.detachedReaders {
-				if candidate == reader {
-					last := len(e.detachedReaders) - 1
-					e.detachedReaders[i] = e.detachedReaders[last]
-					e.detachedReaders[last] = nil
-					e.detachedReaders = e.detachedReaders[:last]
-					break
-				}
+	if reader.leases.Add(^uint32(0)) != 0 {
+		return
+	}
+	if !reader.detached.Load() && e.readerWaiters.Load() == 0 {
+		return
+	}
+	e.readerMu.Lock()
+	e.ensureReaderCondLocked()
+	if reader.state == segmentReaderDetached && reader.leases.Load() == 0 {
+		_ = e.closeReaderLocked(reader)
+		for i, candidate := range e.detachedReaders {
+			if candidate == reader {
+				last := len(e.detachedReaders) - 1
+				e.detachedReaders[i] = e.detachedReaders[last]
+				e.detachedReaders[last] = nil
+				e.detachedReaders = e.detachedReaders[:last]
+				break
 			}
 		}
-		e.readerCond.Broadcast()
-		e.readerMu.Unlock()
 	}
+	e.readerCond.Broadcast()
+	e.readerMu.Unlock()
+}
+
+// Valid reports whether the lease currently pins an active segment reader.
+func (lease ReadLease) Valid() bool {
+	return lease.state != nil && !lease.state.released.Load() && lease.state.reader != nil
 }
 
 // Close releases the pinned reader generation. A zero or copied lease is safe
@@ -406,8 +419,9 @@ func (e *Engine) detachReaderLocked(reader *segmentReader) error {
 	if reader == nil || reader.file == nil {
 		return nil
 	}
+	reader.state = segmentReaderDetached
+	reader.detached.Store(true)
 	if reader.leases.Load() != 0 {
-		reader.state = segmentReaderDetached
 		e.detachedReaders = append(e.detachedReaders, reader)
 		return nil
 	}
@@ -422,8 +436,11 @@ func CreateEngineAuthenticated(dir string, logID [16]byte, authKey [32]byte, seg
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{log: l, groups: make(map[uint64]*engineGroup), waves: make(map[WaveID]waveState), liveSealed: make(map[uint64]uint32), reclaimAfter: make([]uint64, len(l.state.Segments), cap(l.state.Segments)), sealedSummaries: make(map[uint64]sealedRunSummary), reclaimMinSegments: reclaimMinSegments, reclaimMaxSegments: reclaimMaxSegments, syncData: syncActiveData, writeAt: func(f *os.File, b []byte, off int64) (int, error) { return f.WriteAt(b, off) }, authMAC: hmac.New(sha256.New, authKey[:]), authKey: authKey}
+	e := &Engine{log: l, logID: logID, groups: make(map[uint64]*engineGroup), waves: make(map[WaveID]waveState), liveSealed: make(map[uint64]uint32), reclaimAfter: make([]uint64, len(l.state.Segments), cap(l.state.Segments)), sealedSummaries: make(map[uint64]sealedRunSummary), reclaimMinSegments: reclaimMinSegments, reclaimMaxSegments: reclaimMaxSegments, syncData: syncActiveData, writeAt: func(f *os.File, b []byte, off int64) (int, error) { return f.WriteAt(b, off) }, authMAC: hmac.New(sha256.New, authKey[:]), authKey: authKey}
 	e.readerCond = sync.NewCond(&e.readerMu)
+	if l.active != nil {
+		e.activeReader = &segmentReader{id: l.state.ActiveID, generation: l.state.ActiveGeneration, file: l.active, state: segmentReaderAccepting}
+	}
 	e.startSealer()
 	return e, nil
 }
@@ -520,6 +537,9 @@ func (e *Engine) Close() error {
 	// not hold metaMu while waiting: a reader release only needs readerMu.
 	e.readerMu.Lock()
 	e.ensureReaderCondLocked()
+	if e.activeReader != nil && e.activeReader.state == segmentReaderAccepting {
+		e.activeReader.state = segmentReaderEmpty
+	}
 	for _, reader := range e.readers {
 		if reader != nil && reader.state == segmentReaderAccepting {
 			reader.state = segmentReaderEmpty
@@ -530,8 +550,14 @@ func (e *Engine) Close() error {
 			reader.state = segmentReaderEmpty
 		}
 	}
+	e.readerWaiters.Add(1)
 	for e.readersHaveLeasesLocked() {
 		e.readerCond.Wait()
+	}
+	e.readerWaiters.Add(-1)
+	if e.activeReader != nil {
+		e.activeReader.file = nil
+		e.activeReader = nil
 	}
 	for _, reader := range e.readers {
 		err = errors.Join(err, e.closeReaderLocked(reader))
@@ -554,6 +580,9 @@ func (e *Engine) Close() error {
 }
 
 func (e *Engine) readersHaveLeasesLocked() bool {
+	if e.activeReader != nil && e.activeReader.leases.Load() != 0 {
+		return true
+	}
 	for _, reader := range e.readers {
 		if reader != nil && reader.leases.Load() != 0 {
 			return true
@@ -650,13 +679,204 @@ func (e *Engine) ReserveReaders(count int) error {
 }
 
 func (e *Engine) PrepareSegment(segmentID uint64) error {
+	_, _, err := e.prepareAndAcquireReader(segmentID, false)
+	return err
+}
+
+func (e *Engine) findUnleasedReaderSlotLocked() int {
+	for i := 0; i < len(e.readers); i++ {
+		idx := (e.readerNext + i) % len(e.readers)
+		candidate := e.readers[idx]
+		if candidate == nil || candidate.file == nil || candidate.leases.Load() == 0 {
+			e.readerNext = idx + 1
+			return idx
+		}
+	}
+	return -1
+}
+
+// prepareAndAcquireReader opens and caches a sealed segment reader without
+// holding metaMu or readerMu across os.Open. When acquireLease is true, the
+// returned reader has its lease count incremented before releasing readerMu,
+// pinning the file against eviction, reclamation, and Close until
+// releaseReaderLease is called.
+func (e *Engine) prepareAndAcquireReader(segmentID uint64, acquireLease bool) (*segmentReader, bool, error) {
 	e.metaMu.RLock()
-	defer e.metaMu.RUnlock()
-	return e.prepareSegmentRLocked(segmentID)
+	if e.log == nil {
+		e.metaMu.RUnlock()
+		return nil, false, ErrRaftState
+	}
+	if err := e.log.usable(); err != nil {
+		e.metaMu.RUnlock()
+		return nil, false, err
+	}
+	if e.closing {
+		e.metaMu.RUnlock()
+		return nil, false, os.ErrClosed
+	}
+	if segmentID == e.log.state.ActiveID {
+		if acquireLease {
+			e.readerMu.Lock()
+			ar := e.activeReader
+			if ar != nil && ar.id == segmentID && ar.file != nil && ar.state == segmentReaderAccepting {
+				ar.leases.Add(1)
+				e.readerMu.Unlock()
+				e.metaMu.RUnlock()
+				return ar, true, nil
+			}
+			e.readerMu.Unlock()
+		}
+		e.metaMu.RUnlock()
+		return nil, true, nil
+	}
+	fid, ok := e.fileIDForSegment(segmentID)
+	logID := e.log.state.LogID
+	dir := e.log.dir
+	authKey := e.authKey
+	if !ok {
+		e.metaMu.RUnlock()
+		return nil, false, errBoundsReclaimedSegment
+	}
+
+	e.readerMu.Lock()
+	e.ensureReaderCondLocked()
+	if e.closing || len(e.readers) == 0 {
+		e.readerMu.Unlock()
+		e.metaMu.RUnlock()
+		return nil, false, errBoundsNoReaders
+	}
+	for _, reader := range e.readers {
+		if reader != nil && reader.id == segmentID && reader.file != nil && reader.state == segmentReaderAccepting {
+			if acquireLease {
+				reader.leases.Add(1)
+				e.readerMu.Unlock()
+				e.metaMu.RUnlock()
+				return reader, false, nil
+			}
+			e.readerMu.Unlock()
+			e.metaMu.RUnlock()
+			return nil, false, nil
+		}
+	}
+	hasUnleased := false
+	for _, candidate := range e.readers {
+		if candidate == nil || candidate.file == nil || candidate.leases.Load() == 0 {
+			hasUnleased = true
+			break
+		}
+	}
+	e.readerMu.Unlock()
+	e.metaMu.RUnlock()
+	if !hasUnleased {
+		return nil, false, ErrBackpressure
+	}
+
+	// Open the segment file and construct its lazy route reader outside metaMu
+	// and readerMu so concurrent PersistWave commits never stall behind disk I/O.
+	f, err := os.Open(segmentPath(dir, fid))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			e.metaMu.RLock()
+			reclaimed := false
+			if e.log != nil {
+				_, stillLive := e.fileIDForSegment(segmentID)
+				reclaimed = !stillLive
+			}
+			e.metaMu.RUnlock()
+			if reclaimed {
+				return nil, false, errBoundsReclaimedSegment
+			}
+		}
+		return nil, false, err
+	}
+	routes, err := newLazyRouteReader(f, authKey, logID, segmentID, 4, true)
+	if err != nil {
+		_ = f.Close()
+		return nil, false, err
+	}
+
+	// Re-validate under metaMu.RLock -> readerMu.Lock before installing so a
+	// segment reclaimed or closed while opening cannot enter the reader cache.
+	e.metaMu.RLock()
+	if e.log == nil {
+		e.metaMu.RUnlock()
+		_ = f.Close()
+		return nil, false, ErrRaftState
+	}
+	if err := e.log.usable(); err != nil {
+		e.metaMu.RUnlock()
+		_ = f.Close()
+		return nil, false, err
+	}
+	if e.closing {
+		e.metaMu.RUnlock()
+		_ = f.Close()
+		return nil, false, os.ErrClosed
+	}
+	currentFID, stillLive := e.fileIDForSegment(segmentID)
+	if !stillLive || currentFID != fid {
+		e.metaMu.RUnlock()
+		_ = f.Close()
+		return nil, false, errBoundsReclaimedSegment
+	}
+
+	e.readerMu.Lock()
+	e.ensureReaderCondLocked()
+	if e.closing || len(e.readers) == 0 {
+		e.readerMu.Unlock()
+		e.metaMu.RUnlock()
+		_ = f.Close()
+		return nil, false, errBoundsNoReaders
+	}
+	for _, reader := range e.readers {
+		if reader != nil && reader.id == segmentID && reader.file != nil && reader.state == segmentReaderAccepting {
+			if acquireLease {
+				reader.leases.Add(1)
+			}
+			e.readerMu.Unlock()
+			e.metaMu.RUnlock()
+			_ = f.Close()
+			if acquireLease {
+				return reader, false, nil
+			}
+			return nil, false, nil
+		}
+	}
+	slot := e.findUnleasedReaderSlotLocked()
+	if slot < 0 {
+		e.readerMu.Unlock()
+		e.metaMu.RUnlock()
+		_ = f.Close()
+		return nil, false, ErrBackpressure
+	}
+	var oldFile *os.File
+	if old := e.readers[slot]; old != nil && old.file != nil {
+		old.state = segmentReaderEmpty
+		oldFile = old.file
+		old.file = nil
+		old.routes = nil
+	}
+	newReader := &segmentReader{id: segmentID, generation: segmentID, file: f, routes: routes, state: segmentReaderAccepting}
+	if acquireLease {
+		newReader.leases.Store(1)
+	}
+	e.readers[slot] = newReader
+	e.readerMu.Unlock()
+	e.metaMu.RUnlock()
+
+	if oldFile != nil {
+		_ = oldFile.Close()
+	}
+	if acquireLease {
+		return newReader, false, nil
+	}
+	return nil, false, nil
 }
 
 // prepareSegmentRLocked requires the caller to hold metaMu (either RLock or
-// Lock). All reader-cache mutations remain serialized by readerMu.
+// Lock). It is retained for internal write-path callers that already hold
+// metaMu.Lock (such as batch validation). All reader-cache mutations remain
+// serialized by readerMu.
 func (e *Engine) prepareSegmentRLocked(segmentID uint64) error {
 	if e.log == nil {
 		return ErrRaftState
@@ -688,13 +908,12 @@ func (e *Engine) prepareSegmentRLocked(segmentID uint64) error {
 			return nil
 		}
 	}
-	slot := e.readerNext % len(e.readers)
-	e.readerNext++
+	slot := e.findUnleasedReaderSlotLocked()
+	if slot < 0 {
+		return ErrBackpressure
+	}
 	old := e.readers[slot]
 	if old != nil && old.file != nil {
-		if old.leases.Load() != 0 {
-			return ErrBackpressure
-		}
 		if err := e.closeReaderLocked(old); err != nil {
 			return err
 		}
@@ -747,6 +966,21 @@ func (e *Engine) ReadLocation(location EntryLocation, dst []byte) ([]byte, error
 		return nil, os.ErrClosed
 	}
 	if location.SegmentID == e.log.state.ActiveID {
+		e.readerMu.Lock()
+		ar := e.activeReader
+		if ar != nil && ar.id == location.SegmentID && ar.file != nil && ar.state == segmentReaderAccepting {
+			ar.leases.Add(1)
+			e.readerMu.Unlock()
+			e.metaMu.RUnlock()
+			result := dst[:location.Bytes]
+			_, err := ar.file.ReadAt(result, int64(location.Offset))
+			e.releaseReaderLease(ar)
+			if err != nil {
+				return nil, err
+			}
+			return result, nil
+		}
+		e.readerMu.Unlock()
 		result := dst[:location.Bytes]
 		_, err := e.log.active.ReadAt(result, int64(location.Offset))
 		e.metaMu.RUnlock()
@@ -1016,49 +1250,103 @@ func (e *Engine) Group(group uint64) (GroupState, bool) {
 	if e == nil {
 		return GroupState{}, false
 	}
-	e.metaMu.RLock()
-	if e.log.usable() != nil {
+	for attempt := 0; attempt < 3; attempt++ {
+		e.metaMu.RLock()
+		if e.log == nil || e.log.usable() != nil {
+			e.metaMu.RUnlock()
+			return GroupState{}, false
+		}
+		g, ok := e.groups[group]
+		if !ok {
+			e.metaMu.RUnlock()
+			return GroupState{}, false
+		}
+		result := g.GroupState
+		sealedRuns := slices.Clone(g.sealed)
+		activeEntries := slices.Clone(g.Entries)
 		e.metaMu.RUnlock()
-		return GroupState{}, false
-	}
-	g, ok := e.groups[group]
-	if !ok {
-		e.metaMu.RUnlock()
-		return GroupState{}, false
-	}
-	result := g.GroupState
-	sealedEntries := 0
-	for i := range g.sealed {
-		sealedEntries += int(g.sealed[i].Last - g.sealed[i].First + 1)
-	}
-	result.Entries = make([]EntryLocation, 0, sealedEntries+len(g.Entries))
-	for i := range g.sealed {
-		run := g.sealed[i]
-		for index := run.First; index <= run.Last; index++ {
-			location, _, compacted, found, err := e.lookupExactRLocked(group, index)
-			if err != nil {
-				e.metaMu.RUnlock()
+
+		base := max(result.Checkpoint.Index, result.TruncateIndex)
+		sealedEntries := 0
+		for i := range sealedRuns {
+			run := sealedRuns[i]
+			first := run.First
+			if base != ^uint64(0) && first <= base {
+				first = base + 1
+			}
+			if first <= run.Last && base != ^uint64(0) {
+				sealedEntries += int(run.Last - first + 1)
+			}
+		}
+		result.Entries = make([]EntryLocation, 0, sealedEntries+len(activeEntries))
+		retry := false
+		for i := range sealedRuns {
+			run := sealedRuns[i]
+			if base == ^uint64(0) {
+				continue
+			}
+			start := run.First
+			if start <= base {
+				start = base + 1
+			}
+			if start > run.Last {
+				continue
+			}
+			reader, _, prepErr := e.prepareAndAcquireReader(run.SegmentID, true)
+			if prepErr != nil {
+				if errors.Is(prepErr, errBoundsReclaimedSegment) {
+					retry = true
+					break
+				}
 				e.metaMu.Lock()
-				_ = e.log.poison(err)
+				_ = e.log.poison(prepErr)
 				e.metaMu.Unlock()
 				return GroupState{}, false
 			}
-			if compacted {
-				continue
-			}
-			if !found {
-				e.metaMu.RUnlock()
-				return GroupState{}, false
-			}
-			result.Entries = append(result.Entries, location)
-			if index == ^uint64(0) {
+			if reader == nil {
+				retry = true
 				break
 			}
+			var routeErr error
+			reader.routesMu.Lock()
+			for index := start; index <= run.Last; index++ {
+				route, err := reader.routes.Point(run, index)
+				if err != nil {
+					routeErr = err
+					break
+				}
+				result.Entries = append(result.Entries, EntryLocation{
+					SegmentID:  run.SegmentID,
+					Offset:     route.ExtentOffset,
+					Bytes:      route.ExtentBytes,
+					Index:      index,
+					Term:       route.Term,
+					Type:       pb.EntryType(route.Type),
+					DataOffset: route.DataOffset,
+					DataBytes:  route.DataBytes,
+					BatchID:    route.BatchID,
+					ExtentID:   route.ExtentID,
+				})
+				if index == ^uint64(0) {
+					break
+				}
+			}
+			reader.routesMu.Unlock()
+			e.releaseReaderLease(reader)
+			if routeErr != nil {
+				e.metaMu.Lock()
+				_ = e.log.poison(routeErr)
+				e.metaMu.Unlock()
+				return GroupState{}, false
+			}
 		}
+		if retry {
+			continue
+		}
+		result.Entries = append(result.Entries, activeEntries...)
+		return result, true
 	}
-	result.Entries = append(result.Entries, g.Entries...)
-	e.metaMu.RUnlock()
-	return result, true
+	return GroupState{}, false
 }
 
 // Summary returns the mutation admission cursor without cloning entry indexes.
@@ -1123,70 +1411,167 @@ func (e *Engine) Lookup(group, index uint64) (location EntryLocation, term uint6
 }
 
 func (e *Engine) LookupExact(group, index uint64) (location EntryLocation, term uint64, compacted, ok bool, err error) {
+	location, term, compacted, ok, _, err = e.lookupExactRef(group, index, false)
+	return location, term, compacted, ok, err
+}
+
+// lookupExactRef resolves an entry location without holding metaMu across
+// sealed-segment opens or route-block reads. When pinReader is true and
+// location.Bytes != 0, the returned *segmentReader has its lease incremented
+// and must be released by the caller via releaseReaderLease.
+func (e *Engine) lookupExactRef(group, index uint64, pinReader bool) (location EntryLocation, term uint64, compacted, ok bool, reader *segmentReader, err error) {
 	if e == nil {
-		return EntryLocation{}, 0, false, false, ErrPoisoned
+		return EntryLocation{}, 0, false, false, nil, ErrPoisoned
 	}
-	e.metaMu.RLock()
-	defer e.metaMu.RUnlock()
-	return e.lookupExactRLocked(group, index)
-}
-
-// lookupExactRLocked keeps the mutable entry index and sealed-run publication
-// in one cut while the background sealer replaces resident entries. Callers
-// must hold metaMu (RLock or Lock).
-func (e *Engine) lookupExactRLocked(group, index uint64) (location EntryLocation, term uint64, compacted, ok bool, err error) {
-	if e.log.usable() != nil {
-		return EntryLocation{}, 0, false, false, ErrPoisoned
-	}
-	g, exists := e.groups[group]
-	if !exists {
-		return EntryLocation{}, 0, false, false, nil
-	}
-	base := max(g.Checkpoint.Index, g.TruncateIndex)
-	if index < base {
-		return EntryLocation{}, 0, true, false, nil
-	}
-	if index == base {
-		baseTerm := g.TruncateTerm
-		if g.Checkpoint.Index == base {
-			baseTerm = g.Checkpoint.Term
+	for attempt := 0; attempt < 4; attempt++ {
+		e.metaMu.RLock()
+		if e.log == nil || e.log.usable() != nil {
+			e.metaMu.RUnlock()
+			return EntryLocation{}, 0, false, false, nil, ErrPoisoned
 		}
-		return EntryLocation{}, baseTerm, false, true, nil
-	}
-	position := sort.Search(len(g.Entries), func(i int) bool { return g.Entries[i].Index >= index })
-	if position < len(g.Entries) && g.Entries[position].Index == index {
-		location = g.Entries[position]
-		return location, location.Term, false, true, nil
-	}
-	for i := len(g.sealed) - 1; i >= 0; i-- {
-		run := g.sealed[i]
-		if index < run.First || index > run.Last {
-			continue
+		g, exists := e.groups[group]
+		if !exists {
+			e.metaMu.RUnlock()
+			return EntryLocation{}, 0, false, false, nil, nil
 		}
-		if err := e.prepareSegmentRLocked(run.SegmentID); err != nil {
-			return EntryLocation{}, 0, false, false, err
+		base := max(g.Checkpoint.Index, g.TruncateIndex)
+		if index < base {
+			e.metaMu.RUnlock()
+			return EntryLocation{}, 0, true, false, nil, nil
 		}
+		if index == base {
+			baseTerm := g.TruncateTerm
+			if g.Checkpoint.Index == base {
+				baseTerm = g.Checkpoint.Term
+			}
+			e.metaMu.RUnlock()
+			return EntryLocation{}, baseTerm, false, true, nil, nil
+		}
+		position := sort.Search(len(g.Entries), func(i int) bool { return g.Entries[i].Index >= index })
+		if position < len(g.Entries) && g.Entries[position].Index == index {
+			loc := g.Entries[position]
+			if !pinReader || loc.Bytes == 0 {
+				e.metaMu.RUnlock()
+				return loc, loc.Term, false, true, nil, nil
+			}
+			if loc.SegmentID == e.log.state.ActiveID {
+				e.readerMu.Lock()
+				ar := e.activeReader
+				if ar != nil && ar.id == loc.SegmentID && ar.file != nil && ar.state == segmentReaderAccepting {
+					ar.leases.Add(1)
+					e.readerMu.Unlock()
+					e.metaMu.RUnlock()
+					return loc, loc.Term, false, true, ar, nil
+				}
+				e.readerMu.Unlock()
+				e.metaMu.RUnlock()
+				return loc, loc.Term, false, true, nil, nil
+			}
+			// loc resides in a frozen-pending segment; try fast reader pin first.
+			e.readerMu.Lock()
+			cached, acquired := e.acquireReaderRefLocked(loc.SegmentID)
+			e.readerMu.Unlock()
+			e.metaMu.RUnlock()
+			if acquired {
+				return loc, loc.Term, false, true, cached, nil
+			}
+			prepared, _, prepErr := e.prepareAndAcquireReader(loc.SegmentID, true)
+			if prepErr != nil {
+				if errors.Is(prepErr, errBoundsReclaimedSegment) {
+					continue
+				}
+				return EntryLocation{}, 0, false, false, nil, prepErr
+			}
+			return loc, loc.Term, false, true, prepared, nil
+		}
+		var run sealedRunRef
+		foundRun := false
+		for i := len(g.sealed) - 1; i >= 0; i-- {
+			candidate := g.sealed[i]
+			if index >= candidate.First && index <= candidate.Last {
+				run = candidate
+				foundRun = true
+				break
+			}
+		}
+		if !foundRun {
+			e.metaMu.RUnlock()
+			return EntryLocation{}, 0, false, false, nil, nil
+		}
+		// Inline single-entry runs need no segment file read when no lease is requested.
+		if run.DescriptorCount == 0 && !pinReader {
+			e.metaMu.RUnlock()
+			if run.First != run.Last || !validRouteEntry(run.Inline) {
+				return EntryLocation{}, 0, false, false, nil, ErrCorrupt
+			}
+			route := run.Inline
+			return EntryLocation{
+				SegmentID:  run.SegmentID,
+				Offset:     route.ExtentOffset,
+				Bytes:      route.ExtentBytes,
+				Index:      index,
+				Term:       route.Term,
+				Type:       pb.EntryType(route.Type),
+				DataOffset: route.DataOffset,
+				DataBytes:  route.DataBytes,
+				BatchID:    route.BatchID,
+				ExtentID:   route.ExtentID,
+			}, route.Term, false, true, nil, nil
+		}
+		// Fast path: acquire already-cached reader under metaMu.RLock -> readerMu.Lock.
 		e.readerMu.Lock()
-		reader, acquired := e.acquireReaderRefLocked(run.SegmentID)
+		pinned, acquired := e.acquireReaderRefLocked(run.SegmentID)
 		e.readerMu.Unlock()
+		e.metaMu.RUnlock()
+
 		if !acquired {
-			continue
+			var prepErr error
+			pinned, _, prepErr = e.prepareAndAcquireReader(run.SegmentID, true)
+			if prepErr != nil {
+				if errors.Is(prepErr, errBoundsReclaimedSegment) {
+					// Segment was reclaimed concurrently after dropping metaMu;
+					// re-run lookup to observe the compacted/replaced state.
+					continue
+				}
+				return EntryLocation{}, 0, false, false, nil, prepErr
+			}
+			if pinned == nil {
+				continue
+			}
 		}
-		reader.routesMu.Lock()
-		route, err := reader.routes.Point(run, index)
-		reader.routesMu.Unlock()
-		e.releaseReaderLease(reader)
-		if err != nil {
-			return EntryLocation{}, 0, false, false, err
+		// Route lookup executes completely outside e.metaMu while pinned keeps
+		// the file descriptor alive against eviction, Reclaim, and Close.
+		pinned.routesMu.Lock()
+		route, routeErr := pinned.routes.Point(run, index)
+		pinned.routesMu.Unlock()
+		if routeErr != nil {
+			e.releaseReaderLease(pinned)
+			return EntryLocation{}, 0, false, false, nil, routeErr
 		}
-		return EntryLocation{SegmentID: run.SegmentID, Offset: route.ExtentOffset, Bytes: route.ExtentBytes, Index: index, Term: route.Term, Type: pb.EntryType(route.Type), DataOffset: route.DataOffset, DataBytes: route.DataBytes, BatchID: route.BatchID, ExtentID: route.ExtentID}, route.Term, false, true, nil
+		loc := EntryLocation{
+			SegmentID:  run.SegmentID,
+			Offset:     route.ExtentOffset,
+			Bytes:      route.ExtentBytes,
+			Index:      index,
+			Term:       route.Term,
+			Type:       pb.EntryType(route.Type),
+			DataOffset: route.DataOffset,
+			DataBytes:  route.DataBytes,
+			BatchID:    route.BatchID,
+			ExtentID:   route.ExtentID,
+		}
+		if pinReader && loc.Bytes != 0 {
+			return loc, route.Term, false, true, pinned, nil
+		}
+		e.releaseReaderLease(pinned)
+		return loc, route.Term, false, true, nil, nil
 	}
-	return EntryLocation{}, 0, false, false, nil
+	return EntryLocation{}, 0, false, false, nil, ErrBounds
 }
 
-// AcquireLocation pins the cached reader for a previously returned sealed
-// location. Locations in the active segment are read through ReadLocation's
-// metaMu-protected path and therefore return a zero lease.
+// AcquireLocation pins the cached reader for a previously returned location.
+// For active-segment locations, it pins the active segment reader so a
+// concurrent rotation cannot invalidate the fd before Read finishes.
 func (e *Engine) AcquireLocation(location EntryLocation) (ReadLease, error) {
 	if e == nil {
 		return ReadLease{}, ErrRaftState
@@ -1200,13 +1585,22 @@ func (e *Engine) AcquireLocation(location EntryLocation) (ReadLease, error) {
 		e.metaMu.RUnlock()
 		return ReadLease{}, err
 	}
-	if location.SegmentID == e.log.state.ActiveID {
-		e.metaMu.RUnlock()
-		return ReadLease{}, nil
-	}
 	if e.closing {
 		e.metaMu.RUnlock()
 		return ReadLease{}, os.ErrClosed
+	}
+	if location.SegmentID == e.log.state.ActiveID {
+		e.readerMu.Lock()
+		ar := e.activeReader
+		if ar != nil && ar.id == location.SegmentID && ar.file != nil && ar.state == segmentReaderAccepting {
+			ar.leases.Add(1)
+			e.readerMu.Unlock()
+			e.metaMu.RUnlock()
+			return ReadLease{state: &readLeaseState{reader: ar, engine: e}}, nil
+		}
+		e.readerMu.Unlock()
+		e.metaMu.RUnlock()
+		return ReadLease{}, nil
 	}
 	e.metaMu.RUnlock()
 	e.readerMu.Lock()
@@ -1218,41 +1612,40 @@ func (e *Engine) AcquireLocation(location EntryLocation) (ReadLease, error) {
 	return ReadLease{state: &readLeaseState{reader: reader, engine: e}}, nil
 }
 
-// LookupExactLease resolves a sealed location and pins its reader atomically
-// with respect to reader eviction. The returned EntryLocation remains a plain
-// copy; callers own the lease until Close.
+// LookupExactLease resolves a location and pins its reader atomically with
+// respect to reader eviction, rotation, and segment reclamation. The returned
+// EntryLocation remains a plain copy; callers own the lease until Close.
 func (e *Engine) LookupExactLease(group, index uint64) (location EntryLocation, term uint64, compacted, ok bool, lease ReadLease, err error) {
-	for attempt := 0; attempt < 2; attempt++ {
-		location, term, compacted, ok, err = e.LookupExact(group, index)
-		if err != nil || !ok || compacted || location.Bytes == 0 {
-			return location, term, compacted, ok, ReadLease{}, err
+	location, term, compacted, ok, reader, err := e.lookupExactRef(group, index, true)
+	if err != nil || !ok || compacted || location.Bytes == 0 || reader == nil {
+		if reader != nil {
+			e.releaseReaderLease(reader)
 		}
-		lease, err = e.AcquireLocation(location)
-		if err == nil {
-			return location, term, compacted, ok, lease, nil
-		}
-		if err != nil && !errors.Is(err, ErrBounds) {
-			return EntryLocation{}, 0, false, false, ReadLease{}, err
-		}
-		if err := e.PrepareSegment(location.SegmentID); err != nil {
-			return EntryLocation{}, 0, false, false, ReadLease{}, err
-		}
+		return location, term, compacted, ok, ReadLease{}, err
 	}
-	return EntryLocation{}, 0, false, false, ReadLease{}, ErrBounds
+	return location, term, compacted, ok, ReadLease{state: &readLeaseState{reader: reader, engine: e}}, nil
 }
 
-// LookupAndRead fuses location resolution with reader acquisition for the
-// normal sealed read path. It returns the same plain location and flags as
-// LookupExact together with the requested bytes.
+// LookupAndRead fuses location resolution with reader acquisition for both
+// active and sealed read paths without allocating a ReadLease handle.
 func (e *Engine) LookupAndRead(group, index uint64, dst []byte) (location EntryLocation, data []byte, term uint64, compacted, ok bool, err error) {
-	location, term, compacted, ok, lease, err := e.LookupExactLease(group, index)
+	location, term, compacted, ok, reader, err := e.lookupExactRef(group, index, true)
 	if err != nil || !ok || compacted || location.Bytes == 0 {
+		if reader != nil {
+			e.releaseReaderLease(reader)
+		}
 		return location, nil, term, compacted, ok, err
 	}
-	if lease.state != nil {
-		defer lease.Close()
-		data, err = lease.Read(location, dst)
-		return location, data, term, compacted, ok, err
+	if reader != nil {
+		defer e.releaseReaderLease(reader)
+		if location.Bytes > uint64(len(dst)) {
+			return location, nil, term, compacted, ok, ErrBounds
+		}
+		result := dst[:location.Bytes]
+		if _, err = reader.file.ReadAt(result, int64(location.Offset)); err != nil {
+			return location, nil, term, compacted, ok, err
+		}
+		return location, result, term, compacted, ok, nil
 	}
 	data, err = e.ReadLocation(location, dst)
 	return location, data, term, compacted, ok, err
@@ -1284,7 +1677,12 @@ func (e *Engine) AppendWitness() (sequence uint64, groups int) {
 	return e.sequence, e.lastAppendGroups
 }
 
-func (e *Engine) LogID() [16]byte { return e.log.state.LogID }
+func (e *Engine) LogID() [16]byte {
+	if e.logID != ([16]byte{}) {
+		return e.logID
+	}
+	return e.log.state.LogID
+}
 
 // SetReclaimMinSegments configures the minimum number of dead sealed segments
 // required before physical WAL segment reclamation runs. Values <= 0 are ignored.
@@ -2495,6 +2893,7 @@ func (e *Engine) rotateLocked(hook func(RotationPhase) error) error {
 		return l.poison(err)
 	}
 	old := l.active
+	oldActiveReader := e.activeReader
 	frozenEvents := l.events
 	frozenBuild := e.activeBuild
 	frozenBuild.lastSequence = e.sequence
@@ -2505,8 +2904,26 @@ func (e *Engine) rotateLocked(hook func(RotationPhase) error) error {
 	l.activeHash = sha256.New()
 	prefix := marshalSegmentPrefix(nextHeader, e.authKey)
 	_, _ = l.activeHash.Write(prefix[:])
-	if err = old.Close(); err != nil {
-		return l.poison(err)
+	e.readerMu.Lock()
+	e.ensureReaderCondLocked()
+	e.activeReader = &segmentReader{id: nextID, generation: nextGeneration, file: nextFile, state: segmentReaderAccepting}
+	closeOldNow := true
+	if oldActiveReader != nil {
+		oldActiveReader.state = segmentReaderDetached
+		oldActiveReader.detached.Store(true)
+		if oldActiveReader.leases.Load() != 0 {
+			e.detachedReaders = append(e.detachedReaders, oldActiveReader)
+			closeOldNow = false
+		} else {
+			oldActiveReader.state = segmentReaderEmpty
+			oldActiveReader.file = nil
+		}
+	}
+	e.readerMu.Unlock()
+	if closeOldNow {
+		if err = old.Close(); err != nil {
+			return l.poison(err)
+		}
 	}
 	if hook != nil {
 		if err = hook(RotationPendingMetadataPublished); err != nil {
@@ -3017,7 +3434,7 @@ func openEngineAuthenticatedObserved(dir string, startupSync func(*os.File) erro
 		}
 		l.reserveFiles[i] = file
 	}
-	e := &Engine{log: l, groups: make(map[uint64]*engineGroup), waves: make(map[WaveID]waveState), liveSealed: make(map[uint64]uint32), reclaimAfter: make([]uint64, len(l.state.Segments), cap(l.state.Segments)), sealedSummaries: make(map[uint64]sealedRunSummary), reclaimMinSegments: reclaimMinSegments, reclaimMaxSegments: reclaimMaxSegments, syncData: startupSync, writeAt: func(f *os.File, b []byte, off int64) (int, error) { return f.WriteAt(b, off) }, recoveryIO: recoveryIO}
+	e := &Engine{log: l, logID: logID, groups: make(map[uint64]*engineGroup), waves: make(map[WaveID]waveState), liveSealed: make(map[uint64]uint32), reclaimAfter: make([]uint64, len(l.state.Segments), cap(l.state.Segments)), sealedSummaries: make(map[uint64]sealedRunSummary), reclaimMinSegments: reclaimMinSegments, reclaimMaxSegments: reclaimMaxSegments, syncData: startupSync, writeAt: func(f *os.File, b []byte, off int64) (int, error) { return f.WriteAt(b, off) }, recoveryIO: recoveryIO}
 	e.readerCond = sync.NewCond(&e.readerMu)
 	e.authMAC = hmac.New(sha256.New, key[:])
 	e.authKey = key
@@ -3028,6 +3445,9 @@ func openEngineAuthenticatedObserved(dir string, startupSync func(*os.File) erro
 	if err = e.resumeReclaim(); err != nil {
 		_ = l.Close()
 		return nil, err
+	}
+	if l.active != nil {
+		e.activeReader = &segmentReader{id: l.state.ActiveID, generation: l.state.ActiveGeneration, file: l.active, state: segmentReaderAccepting}
 	}
 	e.waveLimit = len(e.waves)
 	e.startSealer()

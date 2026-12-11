@@ -514,6 +514,7 @@ func (e *Engine) processCleanupTicket(ticket *reclaimTicket) {
 func (e *Engine) waitRetiredReaders(anchor uint64) {
 	e.readerMu.Lock()
 	e.ensureReaderCondLocked()
+	e.readerWaiters.Add(1)
 	for {
 		pending := false
 		for _, reader := range e.detachedReaders {
@@ -527,6 +528,7 @@ func (e *Engine) waitRetiredReaders(anchor uint64) {
 		}
 		e.readerCond.Wait()
 	}
+	e.readerWaiters.Add(-1)
 	e.readerMu.Unlock()
 }
 

@@ -385,6 +385,9 @@ func (q *NodeSubmissionSequencer) MaintainNodeLog() error {
 		if failure := s.coordinateReadError(); failure != nil {
 			return failure
 		}
+		if err := s.ReclaimCheckpoints(); err != nil {
+			return err
+		}
 		q.maintenanceRetry.Store(false)
 		return nil
 	}
@@ -398,6 +401,9 @@ func (q *NodeSubmissionSequencer) MaintainNodeLog() error {
 		if err := s.CheckpointDescriptorCatalog(); err != nil {
 			return err
 		}
+	}
+	if err := s.ReclaimCheckpoints(); err != nil {
+		return err
 	}
 	err := s.StartReclaimDeadNodeLogPrefix()
 	if errors.Is(err, seglog.ErrBounds) {
