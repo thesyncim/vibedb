@@ -3,13 +3,17 @@ package driver
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/schemachange"
@@ -17,6 +21,7 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 )
 
 // ReplicatedSchemaDDLTarget is an unpublished, certified schema successor.
@@ -135,10 +140,15 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		return result, err
 	}
 	target := catalogFile(decoded)
-	truncate, noOp, err := lowerReplicatedSchemaDDL(&target, statement)
+	sourceRelByTable := make(map[string]replication.RelationID, len(target.ReplicatedShardStore.Relations))
+	for _, rel := range target.ReplicatedShardStore.Relations {
+		sourceRelByTable[rel.Table] = replication.RelationID(rel.Relation)
+	}
+	transform, noOp, err := lowerReplicatedSchemaDDLWithTransform(&target, statement)
 	if err != nil || noOp {
 		return ReplicatedSchemaDDLTarget{NoOp: noOp}, err
 	}
+	truncate := transform.truncate
 	identity := target.ReplicatedShardStore
 	if identity.RelationSchemaGeneration == ^uint64(0) || identity.Binding.Authority.SchemaGeneration == ^uint64(0) {
 		return result, ErrReplicatedSchemaCatalogImage
@@ -205,11 +215,17 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		created = append(created, path)
 		collection, err := durable.Create(file, durableOptions(candidate))
 		if err == nil && !truncate {
-			var checkMeta *tableMeta
-			if ordinal == 0 && len(meta.Checks) != 0 {
-				checkMeta = meta
+			if sourceID, existed := sourceRelByTable[relation.Table]; existed {
+				var checkMeta *tableMeta
+				var renameOld, renameNew string
+				if ordinal == 0 {
+					if len(meta.Checks) != 0 {
+						checkMeta = meta
+					}
+					renameOld, renameNew = transform.renameOldKey, transform.renameNewKey
+				}
+				err = copyReplicatedSchemaRelation(ctx, &cut, sourceID, collection, checkMeta, renameOld, renameNew, relation.Limits.MaxDocumentBytes)
 			}
-			err = copyReplicatedSchemaRelation(ctx, &cut, replication.RelationID(ordinal+1), collection, checkMeta)
 		}
 		if collection != nil {
 			err = errors.Join(err, collection.Close())
@@ -264,6 +280,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 
 func refreshSchemaDDLTargetIdentity(target *catalogFile) {
 	identity := target.ReplicatedShardStore
+	identity.RelationCount = uint16(len(identity.Relations))
 	identity.UserStorage = identity.Relations[0].Storage
 	meta := target.Tables[identity.UserTable]
 	identity.Relations[0].LocalIndexDigest = replicatedLocalIndexDigest(meta.Indexes)
@@ -272,31 +289,133 @@ func refreshSchemaDDLTargetIdentity(target *catalogFile) {
 	target.ReplicatedApply.ValidationDigest = replicatedApplyProfileDigest(*identity, target.ReplicatedApply.Placement)
 }
 
+// ReplicatedGlobalIndexDDLDirective carries coordinator-allocated global-index
+// identity into shard schema target building via a leading SQL block comment.
+// Because SQL lexers skip /* ... */ comments, existing schemainstall RPCs,
+// digests, and crash-recovery resumes authenticate it without wire changes.
+type ReplicatedGlobalIndexDDLDirective struct {
+	IndexID    uint64
+	Relation   string
+	BucketBits uint8
+}
+
+const replicatedGlobalIndexDirectivePrefix = "/* vibedb:global_index "
+
+// HasInternalReplicatedDDLDirective reports whether user-supplied SQL embeds
+// an internal vibedb directive comment.
+func HasInternalReplicatedDDLDirective(text string) bool {
+	return strings.Contains(text, "/* vibedb:")
+}
+
+// FormatReplicatedGlobalIndexDDLSQL prefixes sql with a canonical internal
+// global-index directive comment.
+func FormatReplicatedGlobalIndexDDLSQL(text string, dir ReplicatedGlobalIndexDDLDirective) string {
+	return fmt.Sprintf("%sid=%d relation=%s bucket_bits=%d */ %s",
+		replicatedGlobalIndexDirectivePrefix, dir.IndexID, dir.Relation, dir.BucketBits, text)
+}
+
+// ParseReplicatedGlobalIndexDDLDirective parses a leading internal global-index
+// directive comment if present.
+func ParseReplicatedGlobalIndexDDLDirective(text string) (ReplicatedGlobalIndexDDLDirective, bool, error) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, replicatedGlobalIndexDirectivePrefix) {
+		return ReplicatedGlobalIndexDDLDirective{}, false, nil
+	}
+	end := strings.Index(trimmed, "*/")
+	if end < len(replicatedGlobalIndexDirectivePrefix) {
+		return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
+	}
+	body := strings.TrimSpace(trimmed[len(replicatedGlobalIndexDirectivePrefix):end])
+	var dir ReplicatedGlobalIndexDDLDirective
+	for _, field := range strings.Fields(body) {
+		key, val, ok := strings.Cut(field, "=")
+		if !ok || val == "" {
+			return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
+		}
+		switch key {
+		case "id":
+			parsed, err := strconv.ParseUint(val, 10, 64)
+			if err != nil || parsed == 0 {
+				return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
+			}
+			dir.IndexID = parsed
+		case "relation":
+			if err := validateReplicatedBundleRelationName(val); err != nil {
+				return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
+			}
+			dir.Relation = val
+		case "bucket_bits":
+			parsed, err := strconv.ParseUint(val, 10, 8)
+			if err != nil || !distribution.ValidVirtualBucketBits(uint8(parsed)) {
+				return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
+			}
+			dir.BucketBits = uint8(parsed)
+		default:
+			return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
+		}
+	}
+	if dir.IndexID == 0 || dir.Relation == "" || !distribution.ValidVirtualBucketBits(dir.BucketBits) {
+		return ReplicatedGlobalIndexDDLDirective{}, true, ErrReplicatedSchemaCatalogImage
+	}
+	return dir, true, nil
+}
+
+// UniqueGlobalIndexRelationName derives a deterministic, valid, <=63-byte
+// hidden relation name for a colocated global unique index on table.
+func UniqueGlobalIndexRelationName(table, indexName string) string {
+	candidate := table + "__" + indexName
+	if len(candidate) <= 63 && validateReplicatedBundleRelationName(candidate) == nil {
+		return candidate
+	}
+	sum := sha256.Sum256([]byte(table + "\x00" + indexName))
+	suffix := "__" + hex.EncodeToString(sum[:4])
+	maxPrefix := 63 - len(suffix)
+	prefix := table
+	if len(prefix) > maxPrefix {
+		prefix = prefix[:maxPrefix]
+	}
+	if prefix == "" {
+		prefix = "idx"
+	}
+	return prefix + suffix
+}
+
+type schemaDDLTransform struct {
+	truncate     bool
+	renameOldKey string
+	renameNewKey string
+}
+
 func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement) (truncate, noOp bool, err error) {
+	transform, noOp, err := lowerReplicatedSchemaDDLWithTransform(target, statement)
+	return transform.truncate, noOp, err
+}
+
+func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query.DMLStatement) (transform schemaDDLTransform, noOp bool, err error) {
 	if target.ReplicatedShardStore == nil || target.ReplicatedApply == nil {
-		return false, false, ErrReplicatedSchemaCatalogImage
+		return transform, false, ErrReplicatedSchemaCatalogImage
 	}
 	name := target.ReplicatedShardStore.UserTable
 	meta := target.Tables[name]
 	if meta == nil {
-		return false, false, ErrReplicatedSchemaCatalogImage
+		return transform, false, ErrReplicatedSchemaCatalogImage
 	}
 	tree := statement.Tree()
 	switch tree.Kind {
 	case sqlast.KindAlterTable:
 		definition, err := statement.LowerAlterTable()
 		if err != nil {
-			return false, false, err
+			return transform, false, err
 		}
 		if definition.Table != name {
-			return false, false, ErrTableNotFound
+			return transform, false, ErrTableNotFound
 		}
 		alt := tree.AlterTable
 		if alt == nil {
-			return false, false, ErrReplicatedSchemaCatalogImage
+			return transform, false, ErrReplicatedSchemaCatalogImage
 		}
 		if err := ValidateClusterSchemaStatement(statement.SQL(), tree, ClusterSchemaOnline); err != nil {
-			return false, false, err
+			return transform, false, err
 		}
 		prevSchema := meta.Schema
 		switch alt.Action {
@@ -305,7 +424,7 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 				meta, definition.Field, definition.IfNotExists,
 			)
 			if err != nil || noOp {
-				return false, noOp, err
+				return transform, noOp, err
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
@@ -325,32 +444,101 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 		case sqlast.AlterDropColumn:
 			colPtr := definition.Field.Path
 			if colPtr == meta.PrimaryKey {
-				return false, false, fmt.Errorf("vibedb: ALTER TABLE cannot drop primary key column %q", colPtr)
+				return transform, false, fmt.Errorf("vibedb: ALTER TABLE cannot drop primary key column %q", colPtr)
 			}
 			for _, idx := range meta.Indexes {
 				if slices.Contains(idx.Paths, colPtr) {
-					return false, false, fmt.Errorf("%w: cannot drop indexed column %q of table %q", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name)
+					return transform, false, fmt.Errorf("%w: cannot drop indexed column %q of table %q", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name)
 				}
 			}
 			if genCol := columnReferencedByGenerated(meta, colPtr); genCol != "" {
-				return false, false, fmt.Errorf("%w: cannot drop column %q of table %q because generated column %q depends on it", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name, genCol)
+				return transform, false, fmt.Errorf("%w: cannot drop column %q of table %q because generated column %q depends on it", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name, genCol)
 			}
 			for _, fk := range meta.ForeignKeys {
 				if slices.Contains(fk.Columns, colPtr) {
-					return false, false, fmt.Errorf("%w: cannot drop column %q of table %q because foreign key constraint %q depends on it", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name, fk.Name)
+					return transform, false, fmt.Errorf("%w: cannot drop column %q of table %q because foreign key constraint %q depends on it", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name, fk.Name)
 				}
 			}
 			schema, noOp, err := compileMutatedColumnSchema(meta, colPtr, definition.IfExists, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 				return append(fields[:idx], fields[idx+1:]...), nil
 			})
 			if err != nil || noOp {
-				return false, noOp, err
+				return transform, noOp, err
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
 				preservePreviousFieldMetadata(prevSchema, nextSchema)
 			}
 			meta.Schema = nextSchema
+		case sqlast.AlterRenameColumn:
+			colPtr := definition.Field.Path
+			if colPtr == meta.PrimaryKey {
+				return transform, false, sqlast.NewFeatureNotSupportedError(statement.SQL(), alt.Pos,
+					fmt.Sprintf("ALTER TABLE cannot rename primary key column %q on a cluster table", strings.TrimPrefix(colPtr, "/")))
+			}
+			for _, idx := range meta.Indexes {
+				if slices.Contains(idx.Paths, colPtr) {
+					return transform, false, fmt.Errorf("%w: cannot rename indexed column %q of table %q", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name)
+				}
+			}
+			if genCol := columnReferencedByGenerated(meta, colPtr); genCol != "" {
+				return transform, false, fmt.Errorf("%w: cannot rename column %q of table %q because generated column %q depends on it", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name, genCol)
+			}
+			for _, fk := range meta.ForeignKeys {
+				if slices.Contains(fk.Columns, colPtr) {
+					return transform, false, fmt.Errorf("%w: cannot rename column %q of table %q because foreign key constraint %q depends on it", ErrDependentObjects, strings.TrimPrefix(colPtr, "/"), name, fk.Name)
+				}
+			}
+			oldCol := strings.TrimPrefix(colPtr, "/")
+			newCol := alt.NewName
+			newPtr := "/" + newCol
+			var renamedField schemaFieldMeta
+			if prevSchema != nil {
+				for _, f := range prevSchema.Fields {
+					if f.Path == colPtr {
+						renamedField = f
+						break
+					}
+				}
+			}
+			if renamedField.GeneratedExpr != "" {
+				return transform, false, sqlast.NewFeatureNotSupportedError(statement.SQL(), alt.Pos,
+					fmt.Sprintf("ALTER TABLE RENAME COLUMN on generated column %q is not supported on the cluster endpoint", oldCol))
+			}
+			schema, noOp, err := compileMutatedColumnSchema(meta, colPtr, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+				for i := range fields {
+					if fields[i].Path == newPtr {
+						return nil, fmt.Errorf("%w: %q", ErrColumnExists, newPtr)
+					}
+				}
+				fields[idx].Path = newPtr
+				return fields, nil
+			})
+			if err != nil || noOp {
+				return transform, noOp, err
+			}
+			nextSchema := schemaMetaFrom(schema)
+			if prevSchema != nil && nextSchema != nil {
+				preservePreviousFieldMetadata(prevSchema, nextSchema)
+				for i := range nextSchema.Fields {
+					if nextSchema.Fields[i].Path == newPtr {
+						nextSchema.Fields[i].DefaultSQL = renamedField.DefaultSQL
+						nextSchema.Fields[i].Identity = renamedField.Identity
+						nextSchema.Fields[i].IdentitySequence = renamedField.IdentitySequence
+						nextSchema.Fields[i].GeneratedExpr = renamedField.GeneratedExpr
+						nextSchema.Fields[i].ExactNumeric = renamedField.ExactNumeric
+						nextSchema.Fields[i].SQLType = renamedField.SQLType
+						break
+					}
+				}
+			}
+			meta.Schema = nextSchema
+			for i := range meta.Checks {
+				meta.Checks[i] = RewriteCheckColumnName(meta.Checks[i], oldCol, newCol)
+			}
+			meta.invalidateCompiledConstraints()
+			transform.renameOldKey = oldCol
+			transform.renameNewKey = newCol
 		case sqlast.AlterSetNotNull:
 			schema, noOp, err := compileMutatedColumnSchema(meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 				fields[idx].Required = true
@@ -358,7 +546,7 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 				return fields, nil
 			})
 			if err != nil || noOp {
-				return false, noOp, err
+				return transform, noOp, err
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
@@ -367,7 +555,7 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 			meta.Schema = nextSchema
 		case sqlast.AlterDropNotNull:
 			if definition.Field.Path == meta.PrimaryKey {
-				return false, false, fmt.Errorf("vibedb: ALTER TABLE cannot drop NOT NULL on primary key column %q", definition.Field.Path)
+				return transform, false, fmt.Errorf("vibedb: ALTER TABLE cannot drop NOT NULL on primary key column %q", definition.Field.Path)
 			}
 			schema, noOp, err := compileMutatedColumnSchema(meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 				fields[idx].Required = false
@@ -375,7 +563,7 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 				return fields, nil
 			})
 			if err != nil || noOp {
-				return false, noOp, err
+				return transform, noOp, err
 			}
 			nextSchema := schemaMetaFrom(schema)
 			if prevSchema != nil && nextSchema != nil {
@@ -384,7 +572,7 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 			meta.Schema = nextSchema
 		case sqlast.AlterSetDefault:
 			if meta.Schema == nil || alt.Column.Path == nil {
-				return false, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, definition.Field.Path)
+				return transform, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, definition.Field.Path)
 			}
 			ptr := string(alt.Column.Path.AppendPointer(nil))
 			found := false
@@ -393,10 +581,10 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 					continue
 				}
 				if meta.Schema.Fields[i].GeneratedExpr != "" {
-					return false, false, fmt.Errorf("vibedb: column %q is a generated column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
+					return transform, false, fmt.Errorf("vibedb: column %q is a generated column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
 				}
 				if meta.Schema.Fields[i].Identity != "" {
-					return false, false, fmt.Errorf("vibedb: column %q is an identity column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
+					return transform, false, fmt.Errorf("vibedb: column %q is an identity column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
 				}
 				meta.Schema.Fields[i].DefaultSQL = strings.TrimSpace(alt.Column.DefaultSQL)
 				meta.invalidateCompiledConstraints()
@@ -404,11 +592,11 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 				break
 			}
 			if !found {
-				return false, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
+				return transform, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
 			}
 		case sqlast.AlterDropDefault:
 			if meta.Schema == nil || alt.Column.Path == nil {
-				return false, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, definition.Field.Path)
+				return transform, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, definition.Field.Path)
 			}
 			ptr := string(alt.Column.Path.AppendPointer(nil))
 			found := false
@@ -422,12 +610,12 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 				break
 			}
 			if !found {
-				return false, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
+				return transform, false, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
 			}
 		case sqlast.AlterAddConstraint:
 			chkSQL := strings.TrimSpace(alt.Column.CheckSQL)
 			if chkSQL == "" {
-				return false, false, ErrReplicatedSchemaCatalogImage
+				return transform, false, ErrReplicatedSchemaCatalogImage
 			}
 			meta.addCheckConstraint(alt.NewName, chkSQL)
 			meta.invalidateCompiledConstraints()
@@ -444,66 +632,191 @@ func lowerReplicatedSchemaDDL(target *catalogFile, statement *query.DMLStatement
 				meta.ForeignKeys = append(meta.ForeignKeys[:idx], meta.ForeignKeys[idx+1:]...)
 			} else if !meta.dropCheckConstraint(cname) {
 				if definition.IfExists || alt.IfExists {
-					return false, true, nil
+					return transform, true, nil
 				}
-				return false, false, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, cname, name)
+				return transform, false, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, cname, name)
+			}
+		case sqlast.AlterRenameConstraint:
+			oldName, newName := alt.OldName, alt.NewName
+			if meta.hasConstraintName(newName) {
+				return transform, false, fmt.Errorf("%w: constraint %q for relation %q already exists", ErrConstraintExists, newName, name)
+			}
+			renamed := false
+			for i := range meta.ForeignKeys {
+				if meta.ForeignKeys[i].Name == oldName {
+					meta.ForeignKeys[i].Name = newName
+					renamed = true
+					break
+				}
+			}
+			if !renamed && meta.renameCheckConstraint(oldName, newName) {
+				renamed = true
+			}
+			if !renamed {
+				return transform, false, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, oldName, name)
 			}
 		default:
-			return false, false, ErrReplicatedSchemaCatalogImage
+			return transform, false, ErrReplicatedSchemaCatalogImage
 		}
 	case sqlast.KindCreateIndex:
+		if err := ValidateClusterSchemaStatement(statement.SQL(), tree, ClusterSchemaOnline); err != nil {
+			return transform, false, err
+		}
 		definition, err := statement.LowerIndex()
 		if err != nil {
-			return false, false, err
-		}
-		if definition.Unique {
-			return false, false, sqlast.NewFeatureNotSupportedError(
-				statement.SQL(), 0,
-				"distributed CREATE UNIQUE INDEX requires a coordinated uniqueness build and is not supported",
-			)
+			return transform, false, err
 		}
 		if definition.Table != name {
-			return false, false, ErrTableNotFound
+			return transform, false, ErrTableNotFound
+		}
+		if definition.Unique {
+			if len(definition.Definition.Paths) != 1 {
+				return transform, false, sqlast.NewFeatureNotSupportedError(
+					statement.SQL(), 0,
+					"CREATE UNIQUE INDEX on the cluster endpoint supports only single-column unique indexes",
+				)
+			}
+			for _, existing := range meta.Indexes {
+				if existing.Name == definition.Definition.Name {
+					if definition.IfNotExists {
+						return transform, true, nil
+					}
+					return transform, false, ErrIndexExists
+				}
+			}
+			dir, hasDir, dirErr := ParseReplicatedGlobalIndexDDLDirective(statement.SQL())
+			if dirErr != nil {
+				return transform, false, dirErr
+			}
+			relName := UniqueGlobalIndexRelationName(name, definition.Definition.Name)
+			bucketBits := uint8(distribution.DefaultVirtualBucketBits)
+			var indexID uint64
+			if hasDir {
+				relName = dir.Relation
+				indexID = dir.IndexID
+				bucketBits = dir.BucketBits
+			} else {
+				var maxID uint64
+				for _, rel := range target.ReplicatedShardStore.Relations[1:] {
+					if rel.IndexID > maxID {
+						maxID = rel.IndexID
+					}
+				}
+				indexID = maxID + 1
+			}
+			if err := validateReplicatedBundleRelationName(relName); err != nil {
+				return transform, false, err
+			}
+			for _, rel := range target.ReplicatedShardStore.Relations {
+				if rel.Table == relName || (hasDir && rel.Kind == ReplicatedShardRelationGlobalIndex && rel.IndexID == indexID) {
+					if definition.IfNotExists {
+						return transform, true, nil
+					}
+					return transform, false, ErrIndexExists
+				}
+			}
+			if len(target.ReplicatedShardStore.Relations) >= replication.MaxRelationsPerBundle {
+				return transform, false, fmt.Errorf("%w: relation bundle limit (%d) reached", ErrReplicatedShardStoreProfile, replication.MaxRelationsPerBundle)
+			}
+			relMeta := &tableMeta{
+				PrimaryKey:                 "/key",
+				Materialized:               true,
+				SealedRecoveryJournalBytes: target.ReplicatedShardStore.Sidecars.UserRecoveryJournalBytes,
+			}
+			normalized, normErr := durable.NormalizeOptions(durableOptions(&table{meta: relMeta}))
+			if normErr != nil {
+				return transform, false, normErr
+			}
+			limits := ReplicatedShardStoreLimits{
+				MaxKeyBytes:       normalized.MaxKeyBytes,
+				MaxDocumentBytes:  normalized.MaxDocumentBytes,
+				MaxBatchDocuments: normalized.MaxBatchDocuments,
+				MaxBatchBytes:     normalized.MaxBatchBytes,
+			}
+			target.ReplicatedShardStore.Relations = append(target.ReplicatedShardStore.Relations, ReplicatedShardRelationIdentity{
+				Relation:      uint16(len(target.ReplicatedShardStore.Relations) + 1),
+				Kind:          ReplicatedShardRelationGlobalIndex,
+				Table:         relName,
+				Limits:        limits,
+				IndexID:       indexID,
+				Incarnation:   1,
+				LocatorCount:  1,
+				Unique:        true,
+				KeyEncoding:   ReplicatedRelationKeyCanonicalTuple,
+				KeyArity:      1,
+				TupleVersion:  distribution.CurrentTupleVersion,
+				MapperVersion: distribution.NativeMapperVersion,
+				BucketBits:    bucketBits,
+			})
+			target.ReplicatedShardStore.RelationCount = uint16(len(target.ReplicatedShardStore.Relations))
+			target.Tables[relName] = relMeta
+			return transform, false, nil
 		}
 		index, err := compileReplicatedLocalIndex(definition.Definition)
 		if err != nil {
-			return false, false, err
+			return transform, false, err
 		}
 		for _, existing := range meta.Indexes {
 			if existing.Name == index.Name {
 				if definition.IfNotExists {
-					return false, true, nil
+					return transform, true, nil
 				}
-				return false, false, ErrIndexExists
+				return transform, false, ErrIndexExists
 			}
 		}
 		meta.Indexes = append(meta.Indexes, index)
 	case sqlast.KindDropIndex:
 		if tree.DropIndex.HasTable && tree.DropIndex.Table != name {
-			return false, false, ErrTableNotFound
+			return transform, false, ErrTableNotFound
 		}
 		for i, index := range meta.Indexes {
 			if index.Name == tree.DropIndex.Name {
 				meta.Indexes = append(meta.Indexes[:i], meta.Indexes[i+1:]...)
-				return false, false, nil
+				return transform, false, nil
 			}
 		}
-		if tree.DropIndex.IfExists {
-			return false, true, nil
+		dir, hasDir, dirErr := ParseReplicatedGlobalIndexDDLDirective(statement.SQL())
+		if dirErr != nil {
+			return transform, false, dirErr
 		}
-		return false, false, ErrIndexNotFound
+		defaultRel := UniqueGlobalIndexRelationName(name, tree.DropIndex.Name)
+		for i := 1; i < len(target.ReplicatedShardStore.Relations); i++ {
+			rel := target.ReplicatedShardStore.Relations[i]
+			if rel.Kind != ReplicatedShardRelationGlobalIndex {
+				continue
+			}
+			matched := (hasDir && rel.Table == dir.Relation) || (!hasDir && (rel.Table == defaultRel || rel.Table == name+"__"+tree.DropIndex.Name))
+			if !matched {
+				continue
+			}
+			delete(target.Tables, rel.Table)
+			target.ReplicatedShardStore.Relations = append(
+				target.ReplicatedShardStore.Relations[:i],
+				target.ReplicatedShardStore.Relations[i+1:]...,
+			)
+			for j := range target.ReplicatedShardStore.Relations {
+				target.ReplicatedShardStore.Relations[j].Relation = uint16(j + 1)
+			}
+			target.ReplicatedShardStore.RelationCount = uint16(len(target.ReplicatedShardStore.Relations))
+			return transform, false, nil
+		}
+		if tree.DropIndex.IfExists {
+			return transform, true, nil
+		}
+		return transform, false, ErrIndexNotFound
 	case sqlast.KindTruncate:
 		if tree.Truncate.Table != name {
-			return false, false, ErrTableNotFound
+			return transform, false, ErrTableNotFound
 		}
-		return true, false, nil
+		transform.truncate = true
+		return transform, false, nil
 	default:
-		return false, false, fmt.Errorf("%w: DDL target requires ALTER TABLE ADD COLUMN, CREATE INDEX, DROP INDEX or TRUNCATE", ErrReplicatedSchemaCatalogImage)
+		return transform, false, fmt.Errorf("%w: DDL target requires ALTER TABLE, CREATE INDEX, DROP INDEX or TRUNCATE", ErrReplicatedSchemaCatalogImage)
 	}
-	return false, false, nil
+	return transform, false, nil
 }
 
-func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.DataReadCut, id replication.RelationID, target *durable.Collection, checkMeta *tableMeta) error {
+func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.DataReadCut, id replication.RelationID, target *durable.Collection, checkMeta *tableMeta, renameOldKey, renameNewKey string, maxDocumentBytes int) error {
 	snapshot, ok := cut.Relation(id)
 	if !ok {
 		return ErrReplicatedSchemaCatalogImage
@@ -538,12 +851,22 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 		if !cut.OwnsKey(id, key) {
 			return nil
 		}
+		doc := value
+		if renameOldKey != "" && renameNewKey != "" {
+			var rewriteErr error
+			doc, rewriteErr = rewriteJSONDocumentRenameColumn(value, renameOldKey, renameNewKey, maxDocumentBytes)
+			if rewriteErr != nil {
+				return rewriteErr
+			}
+		} else {
+			doc = append([]byte(nil), value...)
+		}
 		if checkMeta != nil && len(checkMeta.Checks) != 0 {
-			if err := validateCheckConstraints(checkMeta, value); err != nil {
+			if err := validateCheckConstraints(checkMeta, doc); err != nil {
 				return err
 			}
 		}
-		size := len(key) + len(value)
+		size := len(key) + len(doc)
 		if size > target.MaxBatchBytes() {
 			return durable.ErrBatchTooLarge
 		}
@@ -552,7 +875,7 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 				return err
 			}
 		}
-		batch = append(batch, seedDocument{key: string(key), document: append([]byte(nil), value...)})
+		batch = append(batch, seedDocument{key: string(key), document: doc})
 		batchBytes += size
 		return nil
 	})
@@ -560,6 +883,270 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 		err = flush()
 	}
 	return err
+}
+
+// rewriteJSONDocumentRenameColumn renames a top-level JSON object key from
+// oldKey to newKey while preserving exact scalar representations and member
+// order. If oldKey is absent, a copy of document is returned unchanged.
+func rewriteJSONDocumentRenameColumn(document []byte, oldKey, newKey string, maxBytes int) ([]byte, error) {
+	if oldKey == "" || newKey == "" || oldKey == newKey {
+		return append([]byte(nil), document...), nil
+	}
+	parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
+	if err != nil {
+		return nil, fmt.Errorf("vibedb: RENAME COLUMN requires an object document: %w", err)
+	}
+	root := parsed.Node()
+	iter, ok := root.ObjectIter()
+	if !ok {
+		return nil, errors.New("vibedb: RENAME COLUMN requires an object document")
+	}
+	var keyScratch [64]byte
+	keyText := keyScratch[:0]
+	oldFound := false
+	memberCount := 0
+	for {
+		key, _, ok := iter.NextRaw()
+		if !ok {
+			break
+		}
+		memberCount++
+		var keyBytes []byte
+		if raw, clean := key.StringBytes(); clean {
+			keyBytes = raw
+		} else {
+			var textErr error
+			keyText, _, textErr = key.AppendText(keyText[:0])
+			if textErr != nil {
+				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
+			}
+			keyBytes = keyText
+		}
+		if string(keyBytes) == oldKey {
+			oldFound = true
+		}
+	}
+	if !oldFound {
+		return append([]byte(nil), document...), nil
+	}
+	encodedNewKey := appendJSONString(make([]byte, 0, len(newKey)+2), newKey)
+	out := make([]byte, 0, len(document)+len(encodedNewKey))
+	out = append(out, '{')
+	wrote := 0
+	iter, _ = root.ObjectIter()
+	for i := 0; i < memberCount; i++ {
+		key, value, ok := iter.NextRaw()
+		if !ok {
+			break
+		}
+		var keyBytes []byte
+		if raw, clean := key.StringBytes(); clean {
+			keyBytes = raw
+		} else {
+			var textErr error
+			keyText, _, textErr = key.AppendText(keyText[:0])
+			if textErr != nil {
+				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
+			}
+			keyBytes = keyText
+		}
+		k := string(keyBytes)
+		// Drop any stale pre-existing newKey member when oldKey is being moved to newKey.
+		if k == newKey {
+			continue
+		}
+		if wrote != 0 {
+			out = append(out, ',')
+		}
+		if k == oldKey {
+			out = append(out, encodedNewKey...)
+		} else {
+			out = append(out, key.Bytes()...)
+		}
+		out = append(out, ':')
+		out = append(out, value.Bytes()...)
+		wrote++
+		if maxBytes > 0 && len(out)+1 > maxBytes {
+			return nil, durable.ErrDocumentTooLarge
+		}
+	}
+	out = append(out, '}')
+	if maxBytes > 0 && len(out) > maxBytes {
+		return nil, durable.ErrDocumentTooLarge
+	}
+	return out, nil
+}
+
+// ColumnReferencedByGeneratedSQL reports the first generated column name in
+// columns whose expression references colPath (e.g. "/price"), or "" if none.
+func ColumnReferencedByGeneratedSQL(columns []sqlast.ColumnDef, colPath string) string {
+	targetCol := strings.TrimPrefix(colPath, "/")
+	if targetCol == "" {
+		return ""
+	}
+	for i := range columns {
+		c := columns[i]
+		if !c.HasGenerated || strings.TrimSpace(c.GeneratedSQL) == "" || c.Path == nil {
+			continue
+		}
+		cPtr := string(c.Path.AppendPointer(nil))
+		if cPtr == colPath {
+			continue
+		}
+		var p sqlast.Parser
+		var stmt sqlast.Statement
+		if err := p.ParseStatement(&stmt, "SELECT ("+c.GeneratedSQL+") FROM _gen"); err != nil {
+			continue
+		}
+		if stmt.Select != nil && len(stmt.Select.Columns) > 0 {
+			col := stmt.Select.Columns[0]
+			if scalarReferencesColumn(col.Scalar, targetCol) || pathReferencesColumn(col.Path, targetCol) {
+				return strings.TrimPrefix(cPtr, "/")
+			}
+		}
+	}
+	return ""
+}
+
+// RewriteCheckColumnName rewrites standalone column references matching oldCol
+// to newCol in a CHECK constraint SQL expression, leaving string literals,
+// comments, function names, and dotted field paths untouched.
+func RewriteCheckColumnName(checkSQL, oldCol, newCol string) string {
+	if checkSQL == "" || oldCol == "" || newCol == "" || oldCol == newCol {
+		return checkSQL
+	}
+	var out strings.Builder
+	out.Grow(len(checkSQL))
+	n := len(checkSQL)
+	var prevNonSpace byte
+	for i := 0; i < n; {
+		c := checkSQL[i]
+		// Single-quoted string literal
+		if c == '\'' {
+			start := i
+			i++
+			for i < n {
+				if checkSQL[i] == '\'' {
+					i++
+					if i < n && checkSQL[i] == '\'' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			out.WriteString(checkSQL[start:i])
+			prevNonSpace = '\''
+			continue
+		}
+		// Line comment
+		if c == '-' && i+1 < n && checkSQL[i+1] == '-' {
+			start := i
+			i += 2
+			for i < n && checkSQL[i] != '\n' {
+				i++
+			}
+			out.WriteString(checkSQL[start:i])
+			continue
+		}
+		// Block comment
+		if c == '/' && i+1 < n && checkSQL[i+1] == '*' {
+			start := i
+			i += 2
+			for i+1 < n && !(checkSQL[i] == '*' && checkSQL[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			} else {
+				i = n
+			}
+			out.WriteString(checkSQL[start:i])
+			continue
+		}
+		// Double-quoted identifier
+		if c == '"' {
+			start := i
+			i++
+			var unquoted strings.Builder
+			for i < n {
+				if checkSQL[i] == '"' {
+					i++
+					if i < n && checkSQL[i] == '"' {
+						unquoted.WriteByte('"')
+						i++
+						continue
+					}
+					break
+				}
+				unquoted.WriteByte(checkSQL[i])
+				i++
+			}
+			if prevNonSpace != '.' && unquoted.String() == oldCol {
+				out.WriteByte('"')
+				out.WriteString(strings.ReplaceAll(newCol, "\"", "\"\""))
+				out.WriteByte('"')
+			} else {
+				out.WriteString(checkSQL[start:i])
+			}
+			prevNonSpace = '"'
+			continue
+		}
+		// Unquoted identifier
+		if isSQLIdentStart(c) {
+			start := i
+			i++
+			for i < n && isSQLIdentPart(checkSQL[i]) {
+				i++
+			}
+			ident := checkSQL[start:i]
+			nextIdx := i
+			for nextIdx < n && (checkSQL[nextIdx] == ' ' || checkSQL[nextIdx] == '\t' || checkSQL[nextIdx] == '\n' || checkSQL[nextIdx] == '\r') {
+				nextIdx++
+			}
+			isFuncCall := nextIdx < n && checkSQL[nextIdx] == '('
+			if prevNonSpace != '.' && !isFuncCall && strings.EqualFold(ident, oldCol) {
+				if isPlainSQLIdent(newCol) {
+					out.WriteString(newCol)
+				} else {
+					out.WriteByte('"')
+					out.WriteString(strings.ReplaceAll(newCol, "\"", "\"\""))
+					out.WriteByte('"')
+				}
+			} else {
+				out.WriteString(ident)
+			}
+			prevNonSpace = 'a'
+			continue
+		}
+		out.WriteByte(c)
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+			prevNonSpace = c
+		}
+		i++
+	}
+	return out.String()
+}
+
+func isSQLIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isSQLIdentPart(c byte) bool {
+	return isSQLIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+func isPlainSQLIdent(s string) bool {
+	if len(s) == 0 || !isSQLIdentStart(s[0]) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if !isSQLIdentPart(s[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func preservePreviousFieldMetadata(prev, next *schemaMeta) {

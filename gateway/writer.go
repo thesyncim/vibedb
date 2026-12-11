@@ -173,8 +173,9 @@ func (index *flatInsertColumnIndex) find(path string) (int, bool) {
 }
 
 type boundGlobalIndexMutation struct {
-	metadata IndexMetadata
-	kind     shardservice.MutationKind
+	metadata   IndexMetadata
+	kind       shardservice.MutationKind
+	rowOrdinal int
 
 	distribution         distribution.DistributionName
 	target               distribution.Target
@@ -442,14 +443,12 @@ func (s *Snapshot) prepareGlobalIndexWrites(
 			for i := uint8(0); i < metadata.PathCount; i++ {
 				column, ok := columns.find(metadata.Paths[i])
 				if !ok {
-					return &PlanError{
-						Table: plan.table,
-						Reason: "global index " + metadata.Name +
-							" key path " + metadata.Paths[i] + " is absent from INSERT",
-						cause: ErrGlobalIndexMaintenanceUnsupported,
-					}
+					// An omitted column defaults to NULL (or to a table DEFAULT
+					// materialized later in bindGlobalIndexInsertDocuments).
+					prepared.keyColumns[i] = -1
+				} else {
+					prepared.keyColumns[i] = column
 				}
-				prepared.keyColumns[i] = column
 			}
 			for i := uint8(0); i < metadata.LocatorCount; i++ {
 				column, ok := columns.find(metadata.LocatorPaths[i])
@@ -653,24 +652,47 @@ func (p *PreparedPlan) bindGlobalIndexInserts(
 		}
 		for indexOrdinal := range p.writeGlobalIndexes {
 			prepared := &p.writeGlobalIndexes[indexOrdinal]
-			var route GlobalIndexRoute
+			var (
+				route   GlobalIndexRoute
+				present bool
+			)
 			if prepared.wholeDocument {
 				document, docErr := writeOperandDocument(row.Values[0], args)
 				if docErr != nil {
 					return fmt.Errorf("global index row %d: %w", rowOrdinal, docErr)
 				}
-				route, err = prepared.program.RouteDocument(document, &workspace)
+				route, present, err = prepared.program.RouteDocumentOptional(document, &workspace)
+				if err == nil && !present {
+					continue
+				}
 			} else {
 				metadata := prepared.program.metadata
 				key := keyStorage[:metadata.PathCount]
 				locator := locatorStorage[:metadata.LocatorCount]
+				keyNull := false
 				for i := range key {
-					key[i], err = writeScalarFromValue(writeOperandValue(
-						row.Values[prepared.keyColumns[i]], args,
-					))
+					colIdx := prepared.keyColumns[i]
+					if colIdx < 0 {
+						keyNull = true
+						break
+					}
+					op := row.Values[colIdx]
+					if op.Kind == sqlast.OperandNull || op.Kind == sqlast.OperandDefault {
+						keyNull = true
+						break
+					}
+					val := writeOperandValue(op, args)
+					if isWriteOperandNull(val) {
+						keyNull = true
+						break
+					}
+					key[i], err = writeScalarFromValue(val)
 					if err != nil {
 						break
 					}
+				}
+				if err == nil && keyNull {
+					continue
 				}
 				if err == nil {
 					for i := range locator {
@@ -698,6 +720,7 @@ func (p *PreparedPlan) bindGlobalIndexInserts(
 			mutation := boundGlobalIndexMutation{
 				metadata:     prepared.program.metadata,
 				kind:         shardservice.MutationGlobalIndexPut,
+				rowOrdinal:   rowOrdinal,
 				distribution: prepared.program.indexSpec.Name,
 				target:       route.IndexTarget, address: route.IndexAddress,
 				routingVersion: prepared.program.indexManifest.Version(),
@@ -825,10 +848,13 @@ func (p *PreparedPlan) bindGlobalIndexCapture(
 		for indexOrdinal := range p.writeGlobalIndexes {
 			prepared := &p.writeGlobalIndexes[indexOrdinal]
 			if absentBefore {
-				newRoute, err := prepared.program.routeIndexedDocument(newIndex, len(replacement), &newWorkspace)
+				newRoute, newPresent, err := prepared.program.routeIndexedDocumentOptional(newIndex, len(replacement), &newWorkspace)
 				if err != nil {
 					return fmt.Errorf("global index %s inserted row %d: %w",
 						prepared.program.metadata.Name, rowOrdinal, err)
+				}
+				if !newPresent {
+					continue
 				}
 				if !sameWriteTarget(newRoute.BaseTarget, baseTarget) ||
 					!bytes.Equal(newRoute.BasePrimaryKey, row[0].Bytes) {
@@ -840,30 +866,49 @@ func (p *PreparedPlan) bindGlobalIndexCapture(
 				)
 				continue
 			}
-			oldRoute, err := prepared.program.routeIndexedDocument(oldIndex, len(row[1].Bytes), &oldWorkspace)
+			oldRoute, oldPresent, err := prepared.program.routeIndexedDocumentOptional(oldIndex, len(row[1].Bytes), &oldWorkspace)
 			if err != nil {
 				return fmt.Errorf("global index %s captured row %d: %w",
 					prepared.program.metadata.Name, rowOrdinal, err)
 			}
-			if !sameWriteTarget(oldRoute.BaseTarget, baseTarget) ||
-				!bytes.Equal(oldRoute.BasePrimaryKey, row[0].Bytes) {
+			if oldPresent && (!sameWriteTarget(oldRoute.BaseTarget, baseTarget) ||
+				!bytes.Equal(oldRoute.BasePrimaryKey, row[0].Bytes)) {
 				return &CatalogError{Reason: "global index locator does not identify the captured base row"}
 			}
 			if bound.kind == sqlast.KindDelete {
+				if oldPresent {
+					bound.appendGlobalIndexRoute(
+						prepared, oldRoute,
+						shardservice.MutationGlobalIndexDelete,
+					)
+				}
+				continue
+			}
+			newRoute, newPresent, err := prepared.program.routeIndexedDocumentOptional(newIndex, len(replacement), &newWorkspace)
+			if err != nil {
+				return fmt.Errorf("global index %s replacement row %d: %w",
+					prepared.program.metadata.Name, rowOrdinal, err)
+			}
+			if newPresent && (!sameWriteTarget(newRoute.BaseTarget, baseTarget) ||
+				!bytes.Equal(newRoute.BasePrimaryKey, row[0].Bytes)) {
+				return &CatalogError{Reason: "global index replacement locator does not identify the captured base row"}
+			}
+			if !oldPresent && !newPresent {
+				continue
+			}
+			if !oldPresent && newPresent {
+				bound.appendGlobalIndexRoute(
+					prepared, newRoute,
+					shardservice.MutationGlobalIndexPut,
+				)
+				continue
+			}
+			if oldPresent && !newPresent {
 				bound.appendGlobalIndexRoute(
 					prepared, oldRoute,
 					shardservice.MutationGlobalIndexDelete,
 				)
 				continue
-			}
-			newRoute, err := prepared.program.routeIndexedDocument(newIndex, len(replacement), &newWorkspace)
-			if err != nil {
-				return fmt.Errorf("global index %s replacement row %d: %w",
-					prepared.program.metadata.Name, rowOrdinal, err)
-			}
-			if !sameWriteTarget(newRoute.BaseTarget, baseTarget) ||
-				!bytes.Equal(newRoute.BasePrimaryKey, row[0].Bytes) {
-				return &CatalogError{Reason: "global index replacement locator does not identify the captured base row"}
 			}
 			if bytes.Equal(oldRoute.EntryKey, newRoute.EntryKey) &&
 				bytes.Equal(oldRoute.LocatorValue, newRoute.LocatorValue) {
@@ -910,8 +955,17 @@ func (b *BoundWritePlan) appendGlobalIndexRoute(
 	route GlobalIndexRoute,
 	kind shardservice.MutationKind,
 ) {
+	b.appendGlobalIndexRouteForRow(prepared, route, kind, 0)
+}
+
+func (b *BoundWritePlan) appendGlobalIndexRouteForRow(
+	prepared *preparedGlobalIndex,
+	route GlobalIndexRoute,
+	kind shardservice.MutationKind,
+	rowOrdinal int,
+) {
 	mutation := boundGlobalIndexMutation{
-		metadata: prepared.program.metadata, kind: kind,
+		metadata: prepared.program.metadata, kind: kind, rowOrdinal: rowOrdinal,
 		distribution: prepared.program.indexSpec.Name,
 		target:       route.IndexTarget, address: route.IndexAddress,
 		routingVersion: prepared.program.indexManifest.Version(),
@@ -924,6 +978,24 @@ func (b *BoundWritePlan) appendGlobalIndexRoute(
 	b.globalIndexArena = append(b.globalIndexArena, route.LocatorValue...)
 	mutation.valueEnd = len(b.globalIndexArena)
 	b.globalIndexes = append(b.globalIndexes, mutation)
+}
+
+func isWriteOperandNull(value any) bool {
+	if value == nil {
+		return true
+	}
+	switch v := value.(type) {
+	case *string:
+		return v == nil
+	case *[]byte:
+		return v == nil
+	case *query.Number:
+		return v == nil
+	case vibejson.RawValue:
+		return v.IsNull()
+	default:
+		return false
+	}
 }
 
 func sameWriteTarget(a, b distribution.Target) bool {

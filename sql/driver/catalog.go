@@ -184,6 +184,37 @@ func (m *tableMeta) dropCheckConstraint(cname string) bool {
 	return false
 }
 
+func (m *tableMeta) hasConstraintName(cname string) bool {
+	if m == nil || cname == "" {
+		return false
+	}
+	for i := range m.ForeignKeys {
+		if m.ForeignKeys[i].Name == cname {
+			return true
+		}
+	}
+	for i := range m.Checks {
+		if i < len(m.CheckNames) && m.CheckNames[i] == cname {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *tableMeta) renameCheckConstraint(oldName, newName string) bool {
+	if m == nil || oldName == "" || newName == "" {
+		return false
+	}
+	for i := range m.Checks {
+		if i < len(m.CheckNames) && m.CheckNames[i] == oldName {
+			m.CheckNames[i] = newName
+			m.invalidateCompiledConstraints()
+			return true
+		}
+	}
+	return false
+}
+
 func hasNonEmptyString(values []string) bool {
 	for _, v := range values {
 		if v != "" {

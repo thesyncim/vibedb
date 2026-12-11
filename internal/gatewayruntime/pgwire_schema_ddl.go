@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -960,18 +961,122 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 	if table == "" {
 		return nil
 	}
+	formattedSQL, uniqueIndexName, err := gateway.FormatReplicatedSchemaDDLSQL(current, table, sql)
+	if err != nil {
+		return err
+	}
+	noOp, err := r.executeSchemaRolloutLocked(ctx, formattedSQL)
+	if err != nil {
+		return err
+	}
+	if noOp || uniqueIndexName == "" {
+		return nil
+	}
+	return r.completeOnlineUniqueIndexLocked(ctx, table, uniqueIndexName)
+}
+
+func (r *gatewaySchemaDDLRuntime) completeOnlineUniqueIndexLocked(
+	ctx context.Context,
+	table, indexName string,
+) error {
+	// Stage 2: Distributed backfill with uniqueness enforcement over all base
+	// shards while concurrent foreground writes maintain the IndexBuilding index.
+	latest, err := r.authority.Read(ctx)
+	if err != nil {
+		return fmt.Errorf("read catalog before unique index backfill: %w", err)
+	}
+	backfillErr := gateway.ExecuteReplicatedGlobalIndexBackfill(
+		ctx, latest, r.executor, table, indexName, gateway.Profile{},
+	)
+	if backfillErr != nil {
+		// Stage 3a: Cleanly abort/drop the incomplete IndexBuilding unique
+		// index relation and catalog descriptor so no dangling index remains.
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		abortSnap, readErr := r.authority.Read(abortCtx)
+		if readErr != nil {
+			return errors.Join(backfillErr, fmt.Errorf("read catalog to abort unique index %q: %w", indexName, readErr))
+		}
+		dropSQL := fmt.Sprintf("DROP INDEX %s ON %s", quoteGatewayDDLIdent(indexName), quoteGatewayDDLIdent(table))
+		formattedDrop, _, formatErr := gateway.FormatReplicatedSchemaDDLSQL(abortSnap, table, dropSQL)
+		if formatErr != nil {
+			return errors.Join(backfillErr, fmt.Errorf("format abort drop for unique index %q: %w", indexName, formatErr))
+		}
+		if _, abortErr := r.executeSchemaRolloutLocked(abortCtx, formattedDrop); abortErr != nil {
+			return errors.Join(backfillErr, fmt.Errorf("abort unique index %q after backfill failure: %w", indexName, abortErr))
+		}
+		return backfillErr
+	}
+	// Stage 3b: Promote the backfilled unique global index from IndexBuilding
+	// to IndexReady via pure catalog CAS, then refresh the live control view.
+	for {
+		latest, err := r.authority.Read(ctx)
+		if err != nil {
+			return fmt.Errorf("read catalog to promote unique index %q: %w", indexName, err)
+		}
+		ready, err := gateway.BuildGlobalIndexLifecycleTransition(latest, table, indexName, gateway.IndexReady)
+		if err != nil {
+			return fmt.Errorf("plan unique index %q promotion to ready: %w", indexName, err)
+		}
+		if ready == latest {
+			break
+		}
+		publishErr := r.authority.Publish(ctx, latest.Generation(), ready)
+		if publishErr == nil {
+			break
+		}
+		if errors.Is(publishErr, gateway.ErrReplicatedCatalogPending) {
+			if retryErr := r.authority.RetryPending(ctx); retryErr != nil &&
+				!errors.Is(retryErr, gateway.ErrReplicatedCatalogPending) {
+				return errors.Join(publishErr, retryErr)
+			}
+			if ctx.Err() != nil {
+				return errors.Join(publishErr, context.Cause(ctx))
+			}
+			continue
+		}
+		if errors.Is(publishErr, gateway.ErrStaleGeneration) {
+			if ctx.Err() != nil {
+				return errors.Join(publishErr, context.Cause(ctx))
+			}
+			continue
+		}
+		return fmt.Errorf("publish unique index %q ready transition: %w", indexName, publishErr)
+	}
+	if err := r.refresh(ctx); err != nil {
+		return fmt.Errorf("refresh live control directory after unique index promotion: %w", err)
+	}
+	return nil
+}
+
+func quoteGatewayDDLIdent(ident string) string {
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+}
+
+func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context, sql string) (noOp bool, resultErr error) {
+	current, err := r.authority.Read(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read schema catalog head: %w", err)
+	}
+	table, err := gateway.ResolveReplicatedSchemaDDLTable(current, sql)
+	if err != nil {
+		return false, fmt.Errorf("resolve distributed schema DDL: %w", err)
+	}
+	if table == "" {
+		return true, nil
+	}
 	placement, found := current.Placement(table)
 	if !found {
-		return fmt.Errorf("%w: %s", gateway.ErrSchemaRollout, table)
+		return false, fmt.Errorf("%w: %s", gateway.ErrSchemaRollout, table)
 	}
 	descriptors := current.ReplicatedShardDescriptors()
 	operation, err := gatewaySchemaDDLOperation(current, table, sql)
 	if err != nil {
-		return fmt.Errorf("derive schema operation: %w", err)
+		return false, fmt.Errorf("derive schema operation: %w", err)
 	}
 	operation, err = r.retainedOperation(ctx, descriptors, sql, operation)
 	if err != nil {
-		return fmt.Errorf("resolve retained schema operation: %w", err)
+		return false, fmt.Errorf("resolve retained schema operation: %w", err)
 	}
 	var gates []gatewaySchemaDDLGate
 	defer func() {
@@ -1005,13 +1110,13 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 	recovering := operationErr == nil && existing.Kind == gateway.ReplicatedOperationSchema &&
 		existing.State == gateway.ReplicatedOperationRunning
 	if operationErr != nil && !errors.Is(operationErr, gateway.ErrReplicatedOperationMissing) {
-		return fmt.Errorf("read durable schema operation: %w", operationErr)
+		return false, fmt.Errorf("read durable schema operation: %w", operationErr)
 	}
 	if !recovering {
 		_, statErr := os.Stat(filepath.Join(r.journal, hex.EncodeToString(operation[:])))
 		recovering = statErr == nil
 		if statErr != nil && !os.IsNotExist(statErr) {
-			return fmt.Errorf("inspect local schema operation journal: %w", statErr)
+			return false, fmt.Errorf("inspect local schema operation journal: %w", statErr)
 		}
 	}
 	// A crash may leave every replica on the authenticated target while the
@@ -1039,7 +1144,7 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 					break
 				}
 				if resumeErr != nil {
-					return fmt.Errorf("inspect resumed schema build member %d: %w", replica.Member, resumeErr)
+					return false, fmt.Errorf("inspect resumed schema build member %d: %w", replica.Member, resumeErr)
 				}
 				sourceMatch := request.FromSchemaGeneration == descriptor.Command.SchemaGeneration &&
 					request.FromRelationManifestDigest == descriptor.Command.RelationManifestDigest
@@ -1048,7 +1153,7 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 					replicaTarget.Proof.Catalog.RelationManifestDigest == descriptor.Command.RelationManifestDigest
 				if retainedSQL != sql || request.AllocationGeneration != descriptor.AllocationGeneration ||
 					!sourceMatch && !targetMatch {
-					return fmt.Errorf("%w: resumed schema build member %d differs", gateway.ErrSchemaRolloutConflict, replica.Member)
+					return false, fmt.Errorf("%w: resumed schema build member %d differs", gateway.ErrSchemaRolloutConflict, replica.Member)
 				}
 				allActive = allActive && active
 				resumed = append(resumed, gateway.SchemaDDLReplicaBuild{Node: replica.Node,
@@ -1063,28 +1168,28 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 				current, operation, table, sql, resumed,
 			)
 			if reconcileErr != nil {
-				return fmt.Errorf("reconcile applied schema catalog: %w", reconcileErr)
+				return false, fmt.Errorf("reconcile applied schema catalog: %w", reconcileErr)
 			}
 			if applied {
 				for reconciled != current {
 					publishErr := r.authority.Publish(ctx, current.Generation(), reconciled)
 					if !errors.Is(publishErr, gateway.ErrReplicatedCatalogPending) {
 						if publishErr != nil {
-							return fmt.Errorf("publish reconciled schema catalog: %w", publishErr)
+							return false, fmt.Errorf("publish reconciled schema catalog: %w", publishErr)
 						}
 						break
 					}
 					if retryErr := r.authority.RetryPending(ctx); retryErr != nil &&
 						!errors.Is(retryErr, gateway.ErrReplicatedCatalogPending) {
-						return errors.Join(publishErr, retryErr)
+						return false, errors.Join(publishErr, retryErr)
 					}
 					if ctx.Err() != nil {
-						return errors.Join(publishErr, context.Cause(ctx))
+						return false, errors.Join(publishErr, context.Cause(ctx))
 					}
 				}
 				latest, readErr := r.authority.Read(ctx)
 				if readErr != nil {
-					return readErr
+					return false, readErr
 				}
 				for _, descriptor := range descriptors {
 					if descriptor.Distribution != placement.Distribution {
@@ -1095,31 +1200,31 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 						Distribution: descriptor.Distribution, Shard: descriptor.Shard, Group: descriptor.Group,
 					}, identity: identity, binding: binding}
 					if releaseErr := r.releaseGate(ctx, operation, gate, latest); releaseErr != nil {
-						return releaseErr
+						return false, releaseErr
 					}
 				}
 				if err := r.refresh(ctx); err != nil {
-					return fmt.Errorf("refresh live control directory after recovered schema publication: %w", err)
+					return false, fmt.Errorf("refresh live control directory after recovered schema publication: %w", err)
 				}
-				return nil
+				return false, nil
 			}
 			target, plans, planErr := gateway.BuildReplicatedSchemaDDLPlan(current, operation, table, sql, resumed)
 			if planErr != nil {
-				return fmt.Errorf("reconstruct completed schema plan: %w", planErr)
+				return false, fmt.Errorf("reconstruct completed schema plan: %w", planErr)
 			}
 			controller, controllerErr := gateway.NewSchemaRolloutController(gateway.SchemaRolloutControllerOptions{
 				Authority: r.authority, Client: r.client, MaxConcurrent: 16,
 			})
 			if controllerErr != nil {
-				return controllerErr
+				return false, controllerErr
 			}
 			_, controllerErr = controller.Execute(ctx, operation, target, plans)
 			if controllerErr != nil {
-				return fmt.Errorf("publish completed schema plan: %w", controllerErr)
+				return false, fmt.Errorf("publish completed schema plan: %w", controllerErr)
 			}
 			latest, readErr := r.authority.Read(ctx)
 			if readErr != nil {
-				return readErr
+				return false, readErr
 			}
 			for _, descriptor := range descriptors {
 				if descriptor.Distribution != placement.Distribution {
@@ -1130,16 +1235,24 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 					Distribution: descriptor.Distribution, Shard: descriptor.Shard, Group: descriptor.Group,
 				}, identity: identity, binding: binding}
 				if releaseErr := r.releaseGate(ctx, operation, gate, latest); releaseErr != nil {
-					return releaseErr
+					return false, releaseErr
 				}
 			}
 			if err := r.refresh(ctx); err != nil {
-				return fmt.Errorf("refresh live control directory after recovered schema publication: %w", err)
+				return false, fmt.Errorf("refresh live control directory after recovered schema publication: %w", err)
 			}
-			return nil
+			return false, nil
 		}
 	}
 	if !recovering {
+		if preNoOp, preErr := gateway.ValidateReplicatedSchemaDDL(current, table, sql); preErr != nil {
+			return false, preErr
+		} else if preNoOp {
+			if err := r.refresh(ctx); err != nil {
+				return false, fmt.Errorf("refresh live control directory after schema no-op: %w", err)
+			}
+			return true, nil
+		}
 		shadowCount, noOpCount := 0, 0
 		for _, descriptor := range descriptors {
 			if descriptor.Distribution != placement.Distribution {
@@ -1153,7 +1266,7 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 					SQLBytes:                   uint64(len(sql)), SQLDigest: sha256.Sum256([]byte(sql))}
 				noOp, shadowErr := r.buildShadow(ctx, replica.Node, request, sql)
 				if shadowErr != nil {
-					return fmt.Errorf("build online schema shadow member %d: %w", replica.Member, shadowErr)
+					return false, fmt.Errorf("build online schema shadow member %d: %w", replica.Member, shadowErr)
 				}
 				shadowCount++
 				if noOp {
@@ -1162,14 +1275,14 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 			}
 		}
 		if shadowCount == 0 || noOpCount != 0 && noOpCount != shadowCount {
-			return fmt.Errorf("online schema shadows disagree no-op=%d replicas=%d: %w",
+			return false, fmt.Errorf("online schema shadows disagree no-op=%d replicas=%d: %w",
 				noOpCount, shadowCount, gateway.ErrSchemaRolloutConflict)
 		}
 		if noOpCount == shadowCount {
 			if err := r.refresh(ctx); err != nil {
-				return fmt.Errorf("refresh live control directory after schema no-op: %w", err)
+				return false, fmt.Errorf("refresh live control directory after schema no-op: %w", err)
 			}
-			return nil
+			return true, nil
 		}
 	}
 	for _, descriptor := range descriptors {
@@ -1179,24 +1292,24 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 		var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 		route, ok := current.ResolveReplicatedRoute(descriptor.Distribution, descriptor.Shard, replicas[:0])
 		if !ok {
-			return fmt.Errorf("resolve schema route for %s/%s: %w", descriptor.Distribution, descriptor.Shard, gateway.ErrReplicatedRoute)
+			return false, fmt.Errorf("resolve schema route for %s/%s: %w", descriptor.Distribution, descriptor.Shard, gateway.ErrReplicatedRoute)
 		}
 		if recovering {
 			identity, binding := gatewaySchemaDDLGateIdentity(operation, route.Group)
 			observed, observeErr := r.executor.ReadRouteGate(ctx, route, 1)
 			if observeErr != nil {
-				return fmt.Errorf("observe recovering schema route gate: %w", observeErr)
+				return false, fmt.Errorf("observe recovering schema route gate: %w", observeErr)
 			}
 			drain := observed.Status.Drain
 			if drain.State == routegate.DrainActive && (drain.Identity != identity || drain.Binding != binding) {
 				released, releaseErr := r.releaseCompletedSchemaGate(ctx, route, observed)
 				if releaseErr != nil || !released {
-					return fmt.Errorf("recovering schema route gate is owned by another operation: %w",
+					return false, fmt.Errorf("recovering schema route gate is owned by another operation: %w",
 						errors.Join(releaseErr, gateway.ErrSchemaRolloutConflict))
 				}
 				observed, observeErr = r.executor.ReadRouteGate(ctx, route, observed.Applied)
 				if observeErr != nil {
-					return fmt.Errorf("observe released predecessor schema gate: %w", observeErr)
+					return false, fmt.Errorf("observe released predecessor schema gate: %w", observeErr)
 				}
 				drain = observed.Status.Drain
 			}
@@ -1206,23 +1319,23 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 				continue
 			}
 			if drain.State != routegate.DrainReleased && drain.State != routegate.DrainNone {
-				return fmt.Errorf("recovering schema route gate state=%d: %w", drain.State, gateway.ErrSchemaRolloutConflict)
+				return false, fmt.Errorf("recovering schema route gate state=%d: %w", drain.State, gateway.ErrSchemaRolloutConflict)
 			}
 			gate, err := r.acquireGate(ctx, operation, route)
 			if err != nil {
-				return fmt.Errorf("recover schema route gate for %s/%s: %w", descriptor.Distribution, descriptor.Shard, err)
+				return false, fmt.Errorf("recover schema route gate for %s/%s: %w", descriptor.Distribution, descriptor.Shard, err)
 			}
 			gates = append(gates, gate)
 		} else {
 			gate, err := r.acquireGate(ctx, operation, route)
 			if err != nil {
-				return fmt.Errorf("acquire schema route gate for %s/%s: %w", descriptor.Distribution, descriptor.Shard, err)
+				return false, fmt.Errorf("acquire schema route gate for %s/%s: %w", descriptor.Distribution, descriptor.Shard, err)
 			}
 			gates = append(gates, gate)
 		}
 	}
 	if len(gates) == 0 {
-		return fmt.Errorf("schema DDL matched no replicated route: %w", gateway.ErrSchemaRollout)
+		return false, fmt.Errorf("schema DDL matched no replicated route: %w", gateway.ErrSchemaRollout)
 	}
 	byGroup := make(map[raftmember.GroupKey]gatewaySchemaDDLGate, len(gates))
 	for _, gate := range gates {
@@ -1247,12 +1360,12 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 					retainedSQL = sql
 				}
 				if err != nil {
-					return errors.Join(fmt.Errorf("resume schema build member %d: %w", replica.Member, err), gateway.ErrSchemaRolloutConflict)
+					return false, errors.Join(fmt.Errorf("resume schema build member %d: %w", replica.Member, err), gateway.ErrSchemaRolloutConflict)
 				}
 				if retainedSQL != sql || request.AllocationGeneration != descriptor.AllocationGeneration ||
 					request.FromSchemaGeneration != descriptor.Command.SchemaGeneration ||
 					request.FromRelationManifestDigest != descriptor.Command.RelationManifestDigest {
-					return fmt.Errorf("%w: resumed schema build member %d differs: sql=%t allocation=%t generation=%t manifest=%t",
+					return false, fmt.Errorf("%w: resumed schema build member %d differs: sql=%t allocation=%t generation=%t manifest=%t",
 						gateway.ErrSchemaRolloutConflict, replica.Member, retainedSQL == sql,
 						request.AllocationGeneration == descriptor.AllocationGeneration,
 						request.FromSchemaGeneration == descriptor.Command.SchemaGeneration,
@@ -1269,7 +1382,7 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 				SourceApplied:              gate.applied, SQLBytes: uint64(len(sql)), SQLDigest: sha256.Sum256([]byte(sql))}
 			request, target, err := r.buildOrResume(ctx, replica.Node, request, sql)
 			if err != nil {
-				return fmt.Errorf("build schema target member %d: %w", replica.Member, err)
+				return false, fmt.Errorf("build schema target member %d: %w", replica.Member, err)
 			}
 			builds = append(builds, gateway.SchemaDDLReplicaBuild{Node: replica.Node,
 				Member: replica.Member, Request: request, Target: target})
@@ -1277,35 +1390,35 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 	}
 	target, plans, err := gateway.BuildReplicatedSchemaDDLPlan(current, operation, table, sql, builds)
 	if err != nil {
-		return fmt.Errorf("construct distributed schema plan: %w", err)
+		return false, fmt.Errorf("construct distributed schema plan: %w", err)
 	}
 	if len(plans) == 0 {
 		if err := r.refresh(ctx); err != nil {
-			return fmt.Errorf("refresh live control directory after recovered schema no-op: %w", err)
+			return false, fmt.Errorf("refresh live control directory after recovered schema no-op: %w", err)
 		}
-		return nil
+		return true, nil
 	}
 	controller, err := gateway.NewSchemaRolloutController(gateway.SchemaRolloutControllerOptions{
 		Authority: r.authority, Client: r.client, MaxConcurrent: 16,
 	})
 	if err != nil {
-		return fmt.Errorf("create schema rollout controller: %w", err)
+		return false, fmt.Errorf("create schema rollout controller: %w", err)
 	}
 	result, err := controller.Execute(ctx, operation, target, plans)
 	if err != nil {
-		return fmt.Errorf("execute distributed schema plan: %w", err)
+		return false, fmt.Errorf("execute distributed schema plan: %w", err)
 	}
 	proof, err := r.drainProof(ctx, result, gates, plans)
 	if err != nil {
-		return fmt.Errorf("certify distributed schema drain: %w", err)
+		return false, fmt.Errorf("certify distributed schema drain: %w", err)
 	}
 	if err = controller.Drain(ctx, plans, result.Authorization, proof); err != nil {
-		return fmt.Errorf("drain distributed schema predecessors: %w", err)
+		return false, fmt.Errorf("drain distributed schema predecessors: %w", err)
 	}
 	if err = r.refresh(ctx); err != nil {
-		return fmt.Errorf("refresh live control directory after schema publication: %w", err)
+		return false, fmt.Errorf("refresh live control directory after schema publication: %w", err)
 	}
-	return nil
+	return false, nil
 }
 
 // DropTable cuts one independently provisioned table out of the replicated

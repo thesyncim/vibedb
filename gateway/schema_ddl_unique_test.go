@@ -8,39 +8,77 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func TestDistributedSchemaDDLRejectsUniqueIndexAtEveryAdmissionBoundary(t *testing.T) {
-	const text = `CREATE UNIQUE INDEX by_email ON messages (email)`
+func TestDistributedSchemaDDLRejectsUnsupportedUniqueIndexAtEveryAdmissionBoundary(t *testing.T) {
 	snapshot := testSnapshot(t, 7)
 	operation := [32]byte{1}
 
-	checks := []struct {
+	unsupportedCases := []struct {
 		name string
-		call func() error
+		sql  string
 	}{
-		{"resolve", func() error {
-			_, err := ResolveReplicatedSchemaDDLTable(snapshot, text)
-			return err
-		}},
-		{"plan", func() error {
-			_, _, err := BuildReplicatedSchemaDDLPlan(snapshot, operation, "messages", text, nil)
-			return err
-		}},
-		{"reconcile", func() error {
-			_, _, err := ReconcileAppliedReplicatedSchemaDDLCatalog(snapshot, operation, "messages", text, nil)
-			return err
-		}},
-		{"index plan", func() error {
-			_, _, err := schemaDDLPlanIndexes(snapshot, "messages", text)
-			return err
-		}},
+		{"multi-column", `CREATE UNIQUE INDEX by_email_kind ON messages (email, kind)`},
+		{"partial-where", `CREATE UNIQUE INDEX by_email_active ON messages (email) WHERE active = true`},
+		{"include", `CREATE UNIQUE INDEX by_email_inc ON messages (email) INCLUDE (kind)`},
+		{"access-method", `CREATE UNIQUE INDEX by_email_tin ON messages USING tin (email)`},
 	}
-	for _, check := range checks {
-		t.Run(check.name, func(t *testing.T) {
-			var unsupported *sqlast.FeatureNotSupportedError
-			if err := check.call(); !errors.As(err, &unsupported) {
-				t.Fatalf("error = %T %v, want *sql.FeatureNotSupportedError", err, err)
+	for _, tc := range unsupportedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			checks := []struct {
+				name string
+				call func() error
+			}{
+				{"resolve", func() error {
+					_, err := ResolveReplicatedSchemaDDLTable(snapshot, tc.sql)
+					return err
+				}},
+				{"plan", func() error {
+					_, _, err := BuildReplicatedSchemaDDLPlan(snapshot, operation, "messages", tc.sql, nil)
+					return err
+				}},
+				{"reconcile", func() error {
+					_, _, err := ReconcileAppliedReplicatedSchemaDDLCatalog(snapshot, operation, "messages", tc.sql, nil)
+					return err
+				}},
+				{"index plan", func() error {
+					_, _, err := schemaDDLPlanIndexes(snapshot, "messages", tc.sql)
+					return err
+				}},
+			}
+			for _, check := range checks {
+				t.Run(check.name, func(t *testing.T) {
+					var unsupported *sqlast.FeatureNotSupportedError
+					if err := check.call(); !errors.As(err, &unsupported) {
+						t.Fatalf("error = %T %v, want *sql.FeatureNotSupportedError", err, err)
+					}
+				})
 			}
 		})
+	}
+
+	// Single-column exact scalar CREATE UNIQUE INDEX is admitted and planned
+	// as a colocated global unique index starting in IndexBuilding lifecycle.
+	const singleCol = `CREATE UNIQUE INDEX by_email ON messages (email)`
+	resolved, err := ResolveReplicatedSchemaDDLTable(snapshot, singleCol)
+	if err != nil || resolved != "messages" {
+		t.Fatalf("ResolveReplicatedSchemaDDLTable(single-column unique) = %q, %v; want messages, nil", resolved, err)
+	}
+	config, endpoints, descriptor, profile := testReplicatedTableInput(t)
+	rf3Snap, err := NewSnapshotWithReplicatedTableMetadata(
+		config, endpoints, 7, nil, nil,
+		[]ReplicatedShardDescriptor{descriptor}, []ReplicatedTableProfile{profile},
+		[]ReplicatedTableDeclaration{{Table: "messages", CreateTable: `CREATE TABLE messages (id TEXT PRIMARY KEY, email TEXT)`}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned, noOp, err := schemaDDLPlanIndexes(rf3Snap, "messages", singleCol)
+	if err != nil || noOp || len(planned) != 1 {
+		t.Fatalf("schemaDDLPlanIndexes(single-column unique) = %+v noOp=%t err=%v", planned, noOp, err)
+	}
+	idx := planned[0]
+	if idx.Name != "by_email" || idx.Relation != "messages__by_email" ||
+		idx.Flags != (IndexGlobal|IndexUnique|IndexOrdered) || idx.Lifecycle != IndexBuilding {
+		t.Fatalf("planned unique index = %+v, want global unique ordered IndexBuilding", idx)
 	}
 }
 

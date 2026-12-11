@@ -461,11 +461,22 @@ func validateReplicatedTableTransition(current, next *Snapshot) error {
 			nextOrdinal++
 		}
 		if nextOrdinal == len(next.replicatedTables) {
+			if old.Relation > 1 && isDroppedGlobalIndexRelation(current, next, old.Table) {
+				continue
+			}
 			return &CatalogError{Reason: fmt.Sprintf(
 				"replicated table %q lost its base-relation profile", old.Table,
 			)}
 		}
 		candidate, _ := next.replicatedTableProfileAt(next.replicatedTables[nextOrdinal])
+		if candidate.Table != old.Table {
+			if old.Relation > 1 && isDroppedGlobalIndexRelation(current, next, old.Table) {
+				continue
+			}
+			return &CatalogError{Reason: fmt.Sprintf(
+				"replicated table %q changed or regressed its base-relation profile", old.Table,
+			)}
+		}
 		if candidate.SchemaGeneration == old.SchemaGeneration {
 			var oldDDL, newDDL string
 			for _, d := range current.replicatedTableDeclarations {

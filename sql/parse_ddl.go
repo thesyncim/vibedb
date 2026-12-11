@@ -311,6 +311,25 @@ func (p *Parser) parseAlterTableBody() error {
 			p.alter.NewName = newTable
 			return p.expectEnd()
 		}
+		if tokenTextEqual(p.tok, "CONSTRAINT") {
+			p.advance()
+			oldName, err := p.parseAliasName("a constraint name")
+			if err != nil {
+				return err
+			}
+			if !tokenTextEqual(p.tok, "TO") {
+				return p.errHere("expected TO in RENAME CONSTRAINT")
+			}
+			p.advance()
+			newName, err := p.parseAliasName("a new constraint name")
+			if err != nil {
+				return err
+			}
+			p.alter.Action = AlterRenameConstraint
+			p.alter.OldName = oldName
+			p.alter.NewName = newName
+			return p.expectEnd()
+		}
 		if tokenTextEqual(p.tok, "COLUMN") {
 			p.advance()
 		}

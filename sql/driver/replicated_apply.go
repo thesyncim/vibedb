@@ -2889,7 +2889,18 @@ func replicatedApplyMetaMatchesOptions(
 		return false
 	}
 	want := newReplicatedApplyMeta(identity, meta.Storage, meta.CaptureStorage, options)
-	return *meta == want
+	if *meta == want {
+		return true
+	}
+	// SystemLimits and Sidecars are frozen at initial shard activation and stay
+	// unchanged when an online schema rollout adds or drops a global-index
+	// relation; allow them whenever validateReplicatedApplyMeta accepts them.
+	if validateReplicatedApplyMeta(meta, &identity) == nil {
+		want.SystemLimits = meta.SystemLimits
+		want.Sidecars = meta.Sidecars
+		return *meta == want
+	}
+	return false
 }
 
 func (m replicatedApplyMeta) options() ReplicatedApplyOptions {
@@ -2979,8 +2990,17 @@ func validateReplicatedApplyMeta(
 		m.CaptureStorage == m.Storage {
 		return fmt.Errorf("%w: invalid or aliased capture storage identity", ErrReplicatedApplyMismatch)
 	}
-	if m.SystemLimits != replicatedApplyTransactionSystemLimits(*identity, m.RetryWindow,
-		m.RequestLedgerRangeIdentity != ([sha256.Size]byte{}), m.TxnMaxDocuments) {
+	hasLedger := m.RequestLedgerRangeIdentity != ([sha256.Size]byte{})
+	baseIdentity := *identity
+	baseIdentity.RelationCount = 1
+	baseIdentity.Relations = identity.Relations[:1]
+	minLimits := replicatedApplyTransactionSystemLimits(baseIdentity, m.RetryWindow, hasLedger, m.TxnMaxDocuments)
+	maxLimits := replicatedApplyTransactionSystemLimits(*identity, m.RetryWindow, hasLedger, m.TxnMaxDocuments)
+	validSystemLimits := m.SystemLimits == maxLimits ||
+		(m.SystemLimits.MaxBatchDocuments >= minLimits.MaxBatchDocuments &&
+			m.SystemLimits.MaxBatchDocuments <= m.TxnMaxDocuments &&
+			m.SystemLimits == replicatedApplySystemLimitsForLedger(m.RetryWindow, hasLedger, m.SystemLimits.MaxBatchDocuments))
+	if !validSystemLimits {
 		return fmt.Errorf("%w: system collection limits", ErrReplicatedApplyMismatch)
 	}
 	captureLimits, err := replicatedCaptureLimits()

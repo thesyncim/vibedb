@@ -5,10 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/shardservice"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 var (
@@ -243,19 +246,37 @@ func buildBackfillGroups(
 ) ([]backfillIndexGroup, error) {
 	groups := make([]backfillIndexGroup, 0, min(len(rows), 8))
 	byTarget := make(map[distribution.Target]int, cap(groups))
+	unique := program.metadata.Flags&IndexUnique != 0
+	var seenUnique map[string][]byte
+	if unique {
+		seenUnique = make(map[string][]byte, len(rows))
+	}
 	var workspace GlobalIndexWorkspace
 	for i := range rows {
 		row := rows[i]
 		if len(row) != 2 || row[0].Null || row[1].Null || len(row[0].Bytes) == 0 {
 			return nil, ErrIndexBackfillTask
 		}
-		route, err := program.RouteDocument(row[1].Bytes, &workspace)
+		route, present, err := program.RouteDocumentOptional(row[1].Bytes, &workspace)
 		if err != nil {
 			return nil, err
+		}
+		if !present {
+			continue
 		}
 		if !sameWriteTarget(route.BaseTarget, baseTarget) ||
 			!bytes.Equal(route.BasePrimaryKey, row[0].Bytes) {
 			return nil, ErrIndexBackfillTask
+		}
+		if unique {
+			entryKeyStr := string(route.EntryKey)
+			if prevPK, dup := seenUnique[entryKeyStr]; dup {
+				if !bytes.Equal(prevPK, row[0].Bytes) {
+					return nil, newUniqueIndexBackfillViolation(program.metadata)
+				}
+				continue
+			}
+			seenUnique[entryKeyStr] = row[0].Bytes
 		}
 		groupOrdinal, ok := byTarget[route.IndexTarget]
 		if !ok {
@@ -352,5 +373,43 @@ func (e *Executor) commitBackfillGroup(
 	}
 	sortTransactionTargets(targets)
 	_, err = e.executeTransaction(ctx, snapshot, targets, profile)
+	if err != nil {
+		return translateBackfillUniqueError(err, program.metadata)
+	}
+	return nil
+}
+
+func newUniqueIndexBackfillViolation(metadata IndexMetadata) error {
+	return &ReplicatedDataRefusalError{
+		Code:  replicatedstate.ResultUniqueIndexViolation,
+		Table: metadata.Table,
+		Index: metadata.Name,
+		cause: sqldriver.ErrUniqueConstraint,
+	}
+}
+
+func translateBackfillUniqueError(err error, metadata IndexMetadata) error {
+	if err == nil {
+		return nil
+	}
+	var refusal *ReplicatedDataRefusalError
+	if errors.As(err, &refusal) && refusal.Code == replicatedstate.ResultUniqueIndexViolation {
+		if refusal.Table == "" {
+			refusal.Table = metadata.Table
+		}
+		if refusal.Index == "" {
+			refusal.Index = metadata.Name
+		}
+		if !errors.Is(err, sqldriver.ErrUniqueConstraint) {
+			return newUniqueIndexBackfillViolation(metadata)
+		}
+		return err
+	}
+	if errors.Is(err, sqldriver.ErrUniqueConstraint) ||
+		errors.Is(err, sqldriver.ErrGlobalIndexUniqueConflict) ||
+		strings.Contains(err.Error(), sqldriver.ErrGlobalIndexUniqueConflict.Error()) ||
+		strings.Contains(err.Error(), sqldriver.ErrUniqueConstraint.Error()) {
+		return newUniqueIndexBackfillViolation(metadata)
+	}
 	return err
 }
