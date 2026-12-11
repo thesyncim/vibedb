@@ -992,8 +992,14 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	if err != nil {
 		return err
 	}
+	schemaActivator, err := newRF3SchemaActivator(peer.Owners(), preparedSet.groups, identities)
+	if err != nil {
+		return err
+	}
 	backupControl, err := clusterbackupservice.New(clusterbackupservice.Options{
-		Owner: peer.Owners(),
+		Owner:            peer.Owners(),
+		ReadSnapshotAsOf: rf3BackupAsOfSnapshotReader(peer.Owners(), schemaActivator),
+		ReadClock:        rf3BackupClockReader(schemaActivator),
 		Authorize: func(identity rafttransport.PeerIdentity, request clusterbackup.LiveRequest) bool {
 			local, err := transportRegistry.LocalMember(request.Group)
 			return err == nil && local == request.SourceMember &&
@@ -1003,10 +1009,6 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		ChunkBytes:    int(manifest.ReplicaControl.SourceChunkBytes),
 		MaxConcurrent: manifest.ReplicaControl.MaxSourceConcurrent,
 	})
-	if err != nil {
-		return err
-	}
-	schemaActivator, err := newRF3SchemaActivator(peer.Owners(), preparedSet.groups, identities)
 	if err != nil {
 		return err
 	}

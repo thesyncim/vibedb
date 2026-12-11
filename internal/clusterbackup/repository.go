@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -45,9 +46,11 @@ type RepositoryStats struct {
 }
 
 type backupRecord struct {
-	certificate  Certificate
-	rawBytes     uint64
-	sidecarBytes uint64
+	certificate       Certificate
+	rawBytes          uint64
+	sidecarBytes      uint64
+	consistent        bool
+	snapshotTimestamp hlc.Timestamp
 }
 
 type BackupRepository struct {
@@ -364,6 +367,8 @@ func (r *BackupRepository) loadCertificate(digest [sha256.Size]byte, observed ma
 		bytes += actual
 	}
 	var sidecarBytes uint64
+	var consistent bool
+	var snapshotTimestamp hlc.Timestamp
 	if hasSidecar {
 		sidecarFile, sidecarErr := openBackupRegular(r.root, consistentSidecarName(digest), os.O_RDONLY, 0)
 		if sidecarErr != nil {
@@ -377,17 +382,25 @@ func (r *BackupRepository) loadCertificate(digest [sha256.Size]byte, observed ma
 		sidecarRaw := make([]byte, sidecarInfo.Size())
 		_, sidecarReadErr := io.ReadFull(sidecarFile, sidecarRaw)
 		sidecarCloseErr := sidecarFile.Close()
-		_, sidecarOpenErr := OpenConsistentCertificate(sidecarRaw, certificate)
+		cc, sidecarOpenErr := OpenConsistentCertificate(sidecarRaw, certificate)
 		if sidecarReadErr != nil || sidecarCloseErr != nil || sidecarOpenErr != nil {
 			return errors.Join(ErrRepository, sidecarReadErr, sidecarCloseErr, sidecarOpenErr)
 		}
 		sidecarBytes = uint64(len(sidecarRaw))
 		bytes += sidecarBytes
+		consistent = true
+		snapshotTimestamp = cc.SnapshotTimestamp
 	}
 	if r.artifacts > r.limits.MaxArtifacts-len(certificate.Groups) || bytes > r.limits.MaxDiskBytes-r.diskBytes {
 		return ErrBound
 	}
-	r.records[digest] = backupRecord{certificate: certificate, rawBytes: bytes, sidecarBytes: sidecarBytes}
+	r.records[digest] = backupRecord{
+		certificate:       certificate,
+		rawBytes:          bytes,
+		sidecarBytes:      sidecarBytes,
+		consistent:        consistent,
+		snapshotTimestamp: snapshotTimestamp,
+	}
 	r.artifacts += len(certificate.Groups)
 	r.diskBytes += bytes
 	return nil
@@ -606,6 +619,9 @@ func (r *BackupRepository) OpenBackupArtifact(ctx context.Context, operation [sh
 		return nil, ErrNotFound
 	}
 	record := r.records[digest]
+	if _, _, sidecarErr := r.verifyConsistentSidecarLocked(record); sidecarErr != nil {
+		return nil, errors.Join(ErrRepository, sidecarErr)
+	}
 	file, err := openBackupRegular(r.root, artifactName(digest, index), os.O_RDONLY, 0)
 	if err != nil {
 		return nil, errors.Join(ErrRepository, err)
@@ -628,6 +644,8 @@ type BackupSummary struct {
 	CatalogGeneration uint64
 	Groups            int
 	Bytes             uint64
+	Consistent        bool
+	SnapshotTimestamp hlc.Timestamp
 }
 
 // List returns every published backup ordered by operation then certificate.
@@ -642,9 +660,15 @@ func (r *BackupRepository) List() ([]BackupSummary, error) {
 	}
 	summaries := make([]BackupSummary, 0, len(r.records))
 	for digest, record := range r.records {
-		summaries = append(summaries, BackupSummary{Operation: record.certificate.Operation,
-			Certificate: digest, CatalogGeneration: record.certificate.CatalogGeneration,
-			Groups: len(record.certificate.Groups), Bytes: record.rawBytes})
+		summaries = append(summaries, BackupSummary{
+			Operation:         record.certificate.Operation,
+			Certificate:       digest,
+			CatalogGeneration: record.certificate.CatalogGeneration,
+			Groups:            len(record.certificate.Groups),
+			Bytes:             record.rawBytes,
+			Consistent:        record.consistent,
+			SnapshotTimestamp: record.snapshotTimestamp,
+		})
 	}
 	slices.SortFunc(summaries, func(a, b BackupSummary) int {
 		if order := bytes.Compare(a.Operation[:], b.Operation[:]); order != 0 {

@@ -91,6 +91,8 @@ func TestRF3ControlServicesShareCompleteNodeGrammar(t *testing.T) {
 		{"donor-preparation", nodecontrol.PreparationSourceRequestDiscriminator(), 4},
 		{"peer-enrollment", rafttransport.EnrollmentRequestDiscriminator(), 5},
 		{"backup", clusterbackup.LiveRequestDiscriminator(), 6},
+		{"backup-consistent", clusterbackup.ConsistentLiveRequestDiscriminator(), 6},
+		{"backup-clock-probe", clusterbackup.ClockProbeRequestDiscriminator(), 6},
 		{"snapshot-source", snapshottransfer.SourceControlRequestDiscriminator(), 7},
 		{"ownership-and-source-retirement", replicaaction.RequestDiscriminator(), 8},
 		{"split-action", publicshardcontrol.RequestDiscriminator(), 9},

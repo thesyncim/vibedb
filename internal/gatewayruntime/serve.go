@@ -77,9 +77,12 @@ type serveRequest struct {
 	Class               string `json:"class,omitempty"`
 	// MaxResultBytes is required by read_batch and bounds its complete JSON
 	// success response, including documents and the per-group observation vector.
-	MaxResultBytes uint32           `json:"max_result_bytes,omitempty"`
-	BackupID       string           `json:"backup_id,omitempty"`
-	Params         []serveParam     `json:"params,omitempty"`
+	MaxResultBytes    uint32           `json:"max_result_bytes,omitempty"`
+	BackupID          string           `json:"backup_id,omitempty"`
+	Consistent        bool             `json:"consistent,omitempty"`
+	SnapshotTimestamp uint64           `json:"snapshot_timestamp,omitempty"`
+	SnapshotLogical   int32            `json:"snapshot_logical,omitempty"`
+	Params            []serveParam     `json:"params,omitempty"`
 	Statements     []serveStatement `json:"statements,omitempty"`
 
 	// wireIdentity is populated directly into fixed storage by the compiled
@@ -124,12 +127,14 @@ type serveResponse struct {
 	Metrics            *gateway.MetricsSnapshot        `json:"metrics,omitempty"`
 	DistributedMetrics *gateway.DistributedMetrics     `json:"-"`
 	ControllerMetrics  *gatewayControllerMetrics       `json:"-"`
-	BackupID           [32]byte                        `json:"-"`
-	BackupStage        uint64                          `json:"backup_stage,omitempty"`
-	BackupProof        [32]byte                        `json:"-"`
-	BackupReleased     bool                            `json:"-"`
-	BackupList         []clusterbackup.BackupSummary   `json:"-"`
-	BackupListed       bool                            `json:"-"`
+	BackupID                [32]byte                      `json:"-"`
+	BackupStage             uint64                        `json:"backup_stage,omitempty"`
+	BackupProof             [32]byte                      `json:"-"`
+	BackupConsistent        bool                          `json:"-"`
+	BackupSnapshotTimestamp hlc.Timestamp                 `json:"-"`
+	BackupReleased          bool                          `json:"-"`
+	BackupList              []clusterbackup.BackupSummary `json:"-"`
+	BackupListed            bool                          `json:"-"`
 	Error              string                          `json:"error,omitempty"`
 }
 
@@ -1774,42 +1779,8 @@ func writeServeResponse(w *vibejson.Writer, resp *serveResponse) error {
 			return err
 		}
 	}
-	if resp.BackupID != ([32]byte{}) {
-		if err := w.Key("backup_id"); err != nil {
-			return err
-		}
-		if err := writeNativeHex(w, resp.BackupID[:]); err != nil {
-			return err
-		}
-	}
-	if resp.BackupStage != 0 {
-		if err := w.Key("backup_stage"); err != nil {
-			return err
-		}
-		if err := w.Uint(resp.BackupStage); err != nil {
-			return err
-		}
-	}
-	if resp.BackupProof != ([32]byte{}) {
-		if err := w.Key("backup_proof"); err != nil {
-			return err
-		}
-		if err := writeNativeHex(w, resp.BackupProof[:]); err != nil {
-			return err
-		}
-	}
-	if resp.BackupReleased {
-		if err := w.Key("backup_released"); err != nil {
-			return err
-		}
-		if err := w.Bool(true); err != nil {
-			return err
-		}
-	}
-	if resp.BackupListed {
-		if err := writeGatewayBackupList(w, resp.BackupList); err != nil {
-			return err
-		}
+	if err := writeGatewayBackupResponseFields(w, resp); err != nil {
+		return err
 	}
 	if err := stringField("error", resp.Error); err != nil {
 		return err
