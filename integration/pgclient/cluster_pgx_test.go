@@ -53,7 +53,7 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	// so it neither half-creates a table nor blocks the DDL that follows.
 	for _, refused := range []string{
 		`CREATE TABLE bad (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))`,
-		`CREATE TABLE bad (id TEXT PRIMARY KEY, s INTEGER DEFAULT nextval('s'))`,
+		`CREATE TABLE bad (id TEXT PRIMARY KEY, s INTEGER DEFAULT currval('s'))`,
 		`CREATE TABLE bad (a TEXT, b TEXT, PRIMARY KEY (a, b))`,
 		`ALTER TABLE accounts RENAME COLUMN owner TO holder`,
 		`ALTER TABLE accounts ALTER COLUMN balance TYPE TEXT`,

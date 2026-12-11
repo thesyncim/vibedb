@@ -138,6 +138,7 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 	// enforcing defaults on gateway inserts and CHECK predicates on replicated apply.
 	for _, accepted := range []string{
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x')",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a INTEGER DEFAULT nextval('s'))",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER CHECK (n > 0))",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER DEFAULT 10, CHECK (n > 0))",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER, g INTEGER GENERATED ALWAYS AS (n * 2) STORED)",
@@ -158,7 +159,7 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		source string
 		reason string
 	}{
-		{"CREATE TABLE t (id TEXT PRIMARY KEY, a INTEGER DEFAULT nextval('s'))", "sequence-backed column DEFAULT"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, a INTEGER DEFAULT currval('s'))", "sequence-backed column DEFAULT"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))", "multi-column UNIQUE constraints"},
 		{"CREATE TABLE t (a TEXT, b TEXT, PRIMARY KEY (a, b))", "exactly one single-column PRIMARY KEY"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT); CREATE UNIQUE INDEX i ON t (a) WHERE a IS NOT NULL", "no access method, WHERE, or INCLUDE"},
