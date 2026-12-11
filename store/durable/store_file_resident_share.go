@@ -2,57 +2,89 @@ package durable
 
 import (
 	"errors"
+	"math"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
 )
 
+type residentHolder struct {
+	floor int64
+}
+
 var (
 	residentHoldersMu sync.Mutex
-	residentHolders   = make(map[*nodemem.Share]map[*Collection]struct{})
+	residentHolders   = make(map[*nodemem.Share]map[*Collection]*residentHolder)
 )
+
+// residentGrantFloor returns the minimum page-cache share grant c must retain
+// so its dirty-transaction residency (and any fixed primary overlay arena)
+// stays accounted for on share even after clean read pages are evicted.
+func (c *Collection) residentGrantFloor() int64 {
+	if c == nil {
+		return 0
+	}
+	var floor int64
+	if c.options.primaryUnifiedOverlayBuckets == 0 {
+		floor = max(int64(c.options.maxTransactionBytes), int64(c.options.MaxPageSize))
+	} else {
+		minOverlayDirty := int64(c.options.PageSize) + int64(c.options.primaryUnifiedOverlayParentBytes)
+		cacheMin := max(int64(c.options.singleDocumentTransactionBytes), int64(c.options.MaxPageSize), minOverlayDirty)
+		floor = int64(c.options.primaryUnifiedOverlayBytes) + cacheMin
+	}
+	if pageSize := int64(c.options.PageSize); pageSize > 0 {
+		if rem := floor % pageSize; rem != 0 {
+			floor += pageSize - rem
+		}
+	}
+	return max(floor, 0)
+}
+
+func (c *Collection) currentResidentGrant() int64 {
+	if c == nil {
+		return 0
+	}
+	residentHoldersMu.Lock()
+	grant := c.residentGrant
+	residentHoldersMu.Unlock()
+	return grant
+}
 
 // registerResidentHolder tracks c under its page-cache share and binds the
 // share's clean-page reclaimer so memory-watermark trips and tight peer opens
-// can reclaim clean resident RSS across all open collections.
+// can reclaim clean resident RSS and release excess page-cache share grants
+// across all open collections.
 func (c *Collection) registerResidentHolder() {
 	if c == nil || c.residentShare == nil {
 		return
 	}
 	share := c.residentShare
+	floor := min(c.residentGrantFloor(), c.residentGrant)
 	residentHoldersMu.Lock()
 	set := residentHolders[share]
 	if set == nil {
-		set = make(map[*Collection]struct{})
+		set = make(map[*Collection]*residentHolder)
 		residentHolders[share] = set
 		share.SetReclaimer(func(target int64) int64 {
 			return ReclaimCleanPageCaches(share, target)
 		})
 	}
-	set[c] = struct{}{}
-	residentHoldersMu.Unlock()
-}
-
-func (c *Collection) unregisterResidentHolder() {
-	if c == nil || c.residentShare == nil {
-		return
-	}
-	share := c.residentShare
-	residentHoldersMu.Lock()
-	if set := residentHolders[share]; set != nil {
-		delete(set, c)
-		if len(set) == 0 {
-			delete(residentHolders, share)
-		}
-	}
+	set[c] = &residentHolder{floor: floor}
 	residentHoldersMu.Unlock()
 }
 
 // ReclaimCleanPageCaches evicts clean, unpinned pages from open collections
-// registered on share until targetBytes have been released back to the OS.
+// registered on share until targetBytes have been released back to the OS,
+// releasing each collection's evicted clean-page capacity from c.residentGrant
+// and share.Used() down to its minimum residency floor so subsequent opens and
+// share reservations observe the reclaimed quota.
 func ReclaimCleanPageCaches(share *nodemem.Share, targetBytes int64) int64 {
 	if share == nil || targetBytes <= 0 {
 		return 0
+	}
+	type reclaimPeer struct {
+		c        *Collection
+		headroom int64
 	}
 	residentHoldersMu.Lock()
 	set := residentHolders[share]
@@ -60,22 +92,61 @@ func ReclaimCleanPageCaches(share *nodemem.Share, targetBytes int64) int64 {
 		residentHoldersMu.Unlock()
 		return 0
 	}
-	peers := make([]*Collection, 0, len(set))
-	for c := range set {
-		peers = append(peers, c)
+	withHeadroom := make([]reclaimPeer, 0, len(set))
+	atFloor := make([]reclaimPeer, 0)
+	for c, holder := range set {
+		headroom := max(c.residentGrant-holder.floor, 0)
+		peer := reclaimPeer{c: c, headroom: headroom}
+		if headroom > 0 {
+			withHeadroom = append(withHeadroom, peer)
+		} else {
+			atFloor = append(atFloor, peer)
+		}
 	}
 	residentHoldersMu.Unlock()
 
-	var total int64
-	for _, c := range peers {
-		if total >= targetBytes {
+	var totalEvicted, totalReleased int64
+	// Pass 1: reclaim from collections with grant headroom above their minimum
+	// floor first so share.Used() drops alongside OS RSS.
+	for _, peer := range withHeadroom {
+		if totalReleased >= targetBytes {
 			break
 		}
-		if c.cache != nil {
-			total += c.cache.ReclaimClean(targetBytes - total)
+		if peer.c.cache == nil {
+			continue
 		}
+		evicted := peer.c.cache.ReclaimClean(targetBytes - totalReleased)
+		if evicted <= 0 {
+			continue
+		}
+		totalEvicted += evicted
+		dirtyFloor := int64(peer.c.options.primaryUnifiedOverlayBytes) + int64(peer.c.cache.DirtyReservedBytes())
+		residentHoldersMu.Lock()
+		if holder, ok := residentHolders[share][peer.c]; ok {
+			floor := min(max(holder.floor, dirtyFloor), peer.c.residentGrant)
+			if headroom := peer.c.residentGrant - floor; headroom > 0 {
+				release := min(evicted, headroom)
+				peer.c.residentGrant -= release
+				share.Release(release)
+				totalReleased += release
+			}
+		}
+		residentHoldersMu.Unlock()
 	}
-	return total
+
+	// Pass 2: if the OS RSS reclaim target is still unmet, evict clean pages
+	// from collections already at their minimum floor without shrinking their
+	// grant below that floor.
+	for _, peer := range atFloor {
+		if totalEvicted >= targetBytes {
+			break
+		}
+		if peer.c.cache == nil {
+			continue
+		}
+		totalEvicted += peer.c.cache.ReclaimClean(targetBytes - totalEvicted)
+	}
+	return totalEvicted
 }
 
 // residentShareFor selects the node page-cache share a collection's resident
@@ -118,7 +189,11 @@ func reserveResidentAndNormalize(
 	want := normalized.ResidentBytes
 	minimum := residentCacheMinimum(options, normalized, normalize)
 	if remaining := share.Limit() - share.Used(); remaining < want {
-		ReclaimCleanPageCaches(share, want-max(remaining, 0))
+		need := want - remaining
+		if remaining < 0 && want > math.MaxInt64+remaining {
+			need = math.MaxInt64
+		}
+		ReclaimCleanPageCaches(share, need)
 	}
 	grant, err := share.ReserveAtLeast(want, minimum)
 	if err != nil {
@@ -231,12 +306,23 @@ func sameTransactionGeometry(a, b normalizedFileStoreOptions) bool {
 		a.primaryUnifiedOverlayParentBytes == b.primaryUnifiedOverlayParentBytes
 }
 
-// releaseResidentShare returns the collection's page-cache grant. It runs
-// once, after the page cache has released its arena.
+// releaseResidentShare returns the collection's remaining page-cache grant. It
+// runs once, after the page cache has released its arena.
 func (c *Collection) releaseResidentShare() {
-	if c.residentShare != nil {
-		c.unregisterResidentHolder()
-		c.residentShare.Release(c.residentGrant)
+	residentHoldersMu.Lock()
+	share := c.residentShare
+	grant := c.residentGrant
+	if share != nil {
+		if set := residentHolders[share]; set != nil {
+			delete(set, c)
+			if len(set) == 0 {
+				delete(residentHolders, share)
+			}
+		}
 		c.residentShare, c.residentGrant = nil, 0
+	}
+	residentHoldersMu.Unlock()
+	if share != nil {
+		share.Release(grant)
 	}
 }
