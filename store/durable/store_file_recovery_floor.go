@@ -23,13 +23,68 @@ func (c *Collection) installExactRootRecoveryFloor(floor uint64) error {
 	}
 }
 
+// installExactRootRecoveryFloorAndFileEnd atomically advances the minimum
+// exact-root generation floor and records the maximum FileEnd across all
+// still-selectable exact-root banks. A zero floor or zero maxFileEnd is never
+// accepted. When maxFileEnd grows, the higher FileEnd protection is published
+// before the generation floor advances; when maxFileEnd shrinks, the generation
+// floor advances first so ftruncate can never outpace the floor.
+func (c *Collection) installExactRootRecoveryFloorAndFileEnd(floor, maxFileEnd uint64) error {
+	if c == nil || floor == 0 || maxFileEnd == 0 {
+		return storeio.ErrInvalidWrite
+	}
+	if current := c.exactRootRecoveryFloor.Load(); current != 0 && floor < current {
+		return storeio.ErrRootVectorSequence
+	}
+	if maxFileEnd > c.exactRootProtectedFileEnd.Load() {
+		c.exactRootProtectedFileEnd.Store(maxFileEnd)
+	}
+	if err := c.installExactRootRecoveryFloor(floor); err != nil {
+		return err
+	}
+	c.exactRootProtectedFileEnd.Store(maxFileEnd)
+	return nil
+}
+
 // clearExactRootRecoveryFloor returns a collection to its ordinary local
 // committer/readers fence. This is only used when an exact-root owner is
 // explicitly detached; ordinary opens never clear a selected floor.
 func (c *Collection) clearExactRootRecoveryFloor() {
 	if c != nil {
 		c.exactRootRecoveryFloor.Store(0)
+		c.exactRootProtectedFileEnd.Store(0)
 	}
+}
+
+// exactRootTailReclaimEnabled reports whether tail trimming and ftruncate may
+// run under the current exact-root recovery configuration. When an exact-root
+// floor is installed without a known protected FileEnd, it fails closed.
+func (c *Collection) exactRootTailReclaimEnabled() bool {
+	if c == nil {
+		return false
+	}
+	if c.exactRootRecoveryFloor.Load() == 0 {
+		return true
+	}
+	return c.exactRootProtectedFileEnd.Load() != 0
+}
+
+// safeTruncateFileEnd returns the lowest byte offset to which c.file may be
+// ftruncated without invalidating either physical superblock slot or any
+// selectable exact-root checkpoint bank. Returns (0, false) if exact-root
+// protection is installed without a known FileEnd bound.
+func (c *Collection) safeTruncateFileEnd(maxDurable uint64) (uint64, bool) {
+	if c == nil || maxDurable == 0 {
+		return 0, false
+	}
+	if c.exactRootRecoveryFloor.Load() == 0 {
+		return maxDurable, true
+	}
+	protected := c.exactRootProtectedFileEnd.Load()
+	if protected == 0 {
+		return 0, false
+	}
+	return max(maxDurable, protected), true
 }
 
 // effectiveRecoveryFloor centralizes the strict generation fence used by all

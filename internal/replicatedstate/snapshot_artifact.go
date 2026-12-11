@@ -2100,6 +2100,13 @@ func snapshotArtifactOpaqueImageDigest(snapshot *durable.Snapshot) ([sha256.Size
 	return digest, nil
 }
 
+// EmptyCaptureImageDigest returns the canonical domain-separated SHA-256
+// digest for an empty transition-capture image (also used in streamed snapshot
+// artifacts when no capture collection is materialized).
+func EmptyCaptureImageDigest() [sha256.Size]byte {
+	return snapshotArtifactEmptyCaptureImageDigest()
+}
+
 func snapshotArtifactEmptyCaptureImageDigest() [sha256.Size]byte {
 	return sha256.Sum256(snapshotArtifactCaptureImageDomain)
 }

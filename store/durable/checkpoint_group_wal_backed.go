@@ -17,7 +17,15 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-const defaultWALBackedCheckpointEvery uint64 = 4096
+const (
+	defaultWALBackedCheckpointEvery uint64 = 4096
+	// walBackedPostCheckpointTailReclaimRounds bounds how many same-cut
+	// physical tail-reclaim and root-vector refresh passes a single
+	// Checkpoint() may execute after advancing exactRootRecoveryFloor unpins
+	// substantial trailing free space (e.g. after range-split prune or bulk
+	// deletes). Normal steady-state checkpoints perform zero extra passes.
+	walBackedPostCheckpointTailReclaimRounds = 2
+)
 
 var (
 	walBackedCutDomain = []byte("vibedb/checkpoint-group/wal-backed-cut/v1\x00")
@@ -166,7 +174,13 @@ func installWALBackedMemberFloors(
 		matched := false
 		for _, floor := range floors {
 			if floor.NameDigest == member.nameDigest && floor.StoreID == member.storeID {
-				if err := member.collection.installExactRootRecoveryFloor(floor.Generation); err != nil {
+				var err error
+				if floor.MaxFileEnd != 0 {
+					err = member.collection.installExactRootRecoveryFloorAndFileEnd(floor.Generation, floor.MaxFileEnd)
+				} else {
+					err = member.collection.installExactRootRecoveryFloor(floor.Generation)
+				}
+				if err != nil {
 					return err
 				}
 				matched = true
@@ -545,15 +559,18 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 	}
 
 	type memberTarget struct {
-		member RootVectorMember
-		floor  uint64
+		member     RootVectorMember
+		floor      uint64
+		maxFileEnd uint64
 	}
 	targetsByDigest := make(map[[sha256.Size]byte]memberTarget, len(vector.Members))
 	for i, member := range vector.Members {
 		floorGen := uint64(0)
+		maxFileEnd := uint64(0)
 		for _, floor := range floors {
 			if floor.NameDigest == member.NameDigest && floor.StoreID == member.StoreID {
 				floorGen = floor.Generation
+				maxFileEnd = floor.MaxFileEnd
 				break
 			}
 		}
@@ -564,8 +581,9 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 			)
 		}
 		targetsByDigest[member.NameDigest] = memberTarget{
-			member: member,
-			floor:  floorGen,
+			member:     member,
+			floor:      floorGen,
+			maxFileEnd: maxFileEnd,
 		}
 	}
 	var recordMembersByDigest map[[sha256.Size]byte]checkpointMembershipMember
@@ -633,6 +651,7 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 					exactRoot:               &rootCopy,
 					exactRootStoreID:        target.member.StoreID,
 					exactRecoveryFloor:      target.floor,
+					exactRecoveryMaxFileEnd: target.maxFileEnd,
 					skipRecoveryJournal:     adoptExisting,
 				},
 			)
@@ -1105,8 +1124,14 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 				folded := false
 				if c.hasPendingWALBackedStateLocked() {
 					err = c.checkpointBufferedLocked()
-					if err == nil && !c.closed && !c.primaryStructuralActive && c.primaryUnderfilledCount > 0 {
-						c.mergeUnderfilledPrimaryLeavesLocked()
+					if err == nil && !c.closed && !c.primaryStructuralActive {
+						if c.primaryEmptyCount > 0 {
+							c.reclaimEmptyPrimaryLeavesLocked()
+						}
+						if c.primaryUnderfilledCount > 0 {
+							c.mergeUnderfilledPrimaryLeavesLocked()
+						}
+						c.reclaimTrailingSpaceLocked()
 					}
 					folded = err == nil
 				}
@@ -1134,8 +1159,14 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 			folded := false
 			if c.hasPendingWALBackedStateLocked() {
 				err = c.checkpointBufferedLocked()
-				if err == nil && !c.closed && !c.primaryStructuralActive && c.primaryUnderfilledCount > 0 {
-					c.mergeUnderfilledPrimaryLeavesLocked()
+				if err == nil && !c.closed && !c.primaryStructuralActive {
+					if c.primaryEmptyCount > 0 {
+						c.reclaimEmptyPrimaryLeavesLocked()
+					}
+					if c.primaryUnderfilledCount > 0 {
+						c.mergeUnderfilledPrimaryLeavesLocked()
+					}
+					c.reclaimTrailingSpaceLocked()
 				}
 				folded = err == nil
 			}
@@ -1182,11 +1213,56 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	if err != nil {
 		return g.poisonLocked(journalCommitOutcomeUnknown(err))
 	}
-	if err := installWALBackedMemberFloors(g.members, floors); err != nil {
+	if err := g.applyWALBackedFloorsAndTruncateLocked(order, floors); err != nil {
 		return g.poisonLocked(err)
 	}
-
 	g.rootVectorSequence = selected.Sequence
+
+	// Advancing exactRootRecoveryFloor above may have just unpinned substantial
+	// retired space (e.g. after range-split retained prune or bulk deletes).
+	// Perform up to walBackedPostCheckpointTailReclaimRounds bounded same-cut
+	// tail-reclaim and root-vector refreshes so disk space is ftruncated promptly
+	// without waiting for unrelated future writes.
+	if walBackedCheckpointAfterMemberFlushHook == nil {
+		for range walBackedPostCheckpointTailReclaimRounds {
+			if g.rootVectorSequence > math.MaxUint64-2 {
+				break
+			}
+			advanced, reclaimErr := g.reclaimWALBackedMemberTailsLocked()
+			if reclaimErr != nil {
+				return g.poisonLocked(reclaimErr)
+			}
+			if !advanced {
+				break
+			}
+			for _, c := range order {
+				c.writer.Lock()
+			}
+			nextVector, vecErr := buildWALBackedRootVectorLocked(
+				g.members,
+				g.rootVectorSequence+1,
+				walBackedCut(g.walGroupID, g.walLineage, g.applied),
+			)
+			for i := len(order) - 1; i >= 0; i-- {
+				order[i].writer.Unlock()
+			}
+			if vecErr != nil {
+				return g.poisonLocked(vecErr)
+			}
+			if err := g.rootVectorCheckpoint.Publish(nextVector); err != nil {
+				return g.poisonLocked(journalCommitOutcomeUnknown(err))
+			}
+			selected, floors, err = g.rootVectorCheckpoint.Read()
+			if err != nil {
+				return g.poisonLocked(journalCommitOutcomeUnknown(err))
+			}
+			if err := g.applyWALBackedFloorsAndTruncateLocked(order, floors); err != nil {
+				return g.poisonLocked(err)
+			}
+			g.rootVectorSequence = selected.Sequence
+		}
+	}
+
 	g.foldedTxn.Store(g.txn)
 	g.certTxn.Store(g.txn)
 	g.certApplied.Store(g.applied)
@@ -1194,6 +1270,53 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	g.barrierSyncs.Add(1)
 	g.checkpoints.Add(1)
 	return nil
+}
+
+func (g *CheckpointGroup) applyWALBackedFloorsAndTruncateLocked(
+	order []*Collection,
+	floors []RootVectorMemberFloor,
+) error {
+	for _, c := range order {
+		c.writer.Lock()
+	}
+	defer func() {
+		for i := len(order) - 1; i >= 0; i-- {
+			order[i].writer.Unlock()
+		}
+	}()
+	if err := installWALBackedMemberFloors(g.members, floors); err != nil {
+		return err
+	}
+	for _, c := range order {
+		if err := c.truncateTailIfSafeLocked(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *CheckpointGroup) reclaimWALBackedMemberTailsLocked() (bool, error) {
+	var anyAdvanced bool
+	for _, member := range g.members {
+		c := member.collection
+		c.writer.Lock()
+		if c.hasWALBackedTailReclaimWorkLocked() {
+			var beforeGen uint64
+			if ds := c.durableState.Load(); ds != nil {
+				beforeGen = ds.root.Generation
+			}
+			c.reclaimTrailingSpaceLocked()
+			if failure := c.PersistenceError(); failure != nil {
+				c.writer.Unlock()
+				return false, failure
+			}
+			if ds := c.durableState.Load(); ds != nil && ds.root.Generation > beforeGen {
+				anyAdvanced = true
+			}
+		}
+		c.writer.Unlock()
+	}
+	return anyAdvanced, nil
 }
 
 func checkpointGroupMembersForWALBackedAdopt(

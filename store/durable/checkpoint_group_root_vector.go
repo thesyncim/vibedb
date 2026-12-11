@@ -446,9 +446,15 @@ func (g *CheckpointGroup) CaptureExactRootVectorResult(
 		for _, member := range g.members {
 			if member.storeID == floor.StoreID && member.nameDigest == floor.NameDigest {
 				found = true
-				if err := member.collection.installExactRootRecoveryFloor(floor.Generation); err != nil {
+				var floorErr error
+				if floor.MaxFileEnd != 0 {
+					floorErr = member.collection.installExactRootRecoveryFloorAndFileEnd(floor.Generation, floor.MaxFileEnd)
+				} else {
+					floorErr = member.collection.installExactRootRecoveryFloor(floor.Generation)
+				}
+				if floorErr != nil {
 					return ExactRootVectorCapture{}, g.poisonLocked(
-						journalCommitOutcomeUnknown(err),
+						journalCommitOutcomeUnknown(floorErr),
 					)
 				}
 				break

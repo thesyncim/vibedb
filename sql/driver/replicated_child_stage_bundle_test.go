@@ -453,7 +453,7 @@ func testReplicatedChildStageBundleMovesIndexRelationRows(t *testing.T, unknownP
 	baseCollection := core.tables["docs"].collection
 	indexCollection := core.tables["email_claims"].collection
 	core.mu.RUnlock()
-	if membersErr != nil || group == nil || len(members) != 4 || !group.Owns(members) {
+	if membersErr != nil || group == nil || len(members) != 3 || !group.Owns(members) {
 		t.Fatalf("bundle child checkpoint group members=%d err=%v", len(members), membersErr)
 	}
 	if _, err := activated.Apply.InstallSnapshot(activated.SnapshotBase); err != nil {

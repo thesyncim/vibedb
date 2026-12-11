@@ -488,13 +488,43 @@ func replicatedCaptureLimits() (ReplicatedShardStoreLimits, error) {
 }
 
 func replicatedCaptureDurableOptions(limits ReplicatedShardStoreLimits) durable.Options {
-	return durable.Options{
-		Durability: durable.DurabilitySync, OpaqueValues: true,
-		MaxKeyBytes: limits.MaxKeyBytes, MaxDocumentBytes: limits.MaxDocumentBytes,
-		MaxBatchDocuments: limits.MaxBatchDocuments, MaxBatchBytes: limits.MaxBatchBytes,
+	options := durable.Options{
+		Durability:                 durable.DurabilitySync,
+		OpaqueValues:               true,
+		MaxKeyBytes:                limits.MaxKeyBytes,
+		MaxDocumentBytes:           limits.MaxDocumentBytes,
+		MaxBatchDocuments:          limits.MaxBatchDocuments,
+		MaxBatchBytes:              limits.MaxBatchBytes,
 		SealedRecoveryJournalBytes: replicatedCaptureRecoveryJournalBytes(limits),
 		PortableSealedCapacity:     true,
+		ReadConcurrency:            1,
+		PrefetchQueue:              4,
+		ReadQueueDepth:             4,
+		MaxSnapshotLeases:          16,
+		MaxRetiredExtents:          4096,
 	}
+	options.ResidentBytes = replicatedCaptureResidentBytes(options)
+	return options
+}
+
+func replicatedCaptureWALBackedDurableOptions(limits ReplicatedShardStoreLimits) durable.Options {
+	options := replicatedCaptureDurableOptions(limits)
+	options.Durability = durable.DurabilityBufferedVisible
+	options.SealedRecoveryJournalBytes = 0
+	options.PortableSealedCapacity = false
+	options.ResidentBytes = replicatedCaptureResidentBytes(options)
+	return options
+}
+
+func replicatedCaptureResidentBytes(options durable.Options) int64 {
+	probe := options
+	probe.ResidentBytes = 1
+	var residency *durable.ResidentCapacityError
+	if _, err := durable.NormalizeOptions(probe); errors.As(err, &residency) &&
+		residency.Required > 0 && residency.Required <= math.MaxInt64-(512<<10) {
+		return int64(residency.Required) + (512 << 10)
+	}
+	return 0
 }
 
 // ReplicatedApplyTransactionByteFloor returns the exact frozen transaction
@@ -682,11 +712,6 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 			"%w: hidden collection is not open", ErrReplicatedApplyMismatch,
 		)
 	}
-	if core.replicatedCaptureCollection == nil {
-		return nil, identity, fmt.Errorf(
-			"%w: hidden capture collection is not open", ErrReplicatedApplyMismatch,
-		)
-	}
 	groupMembers, err := replicatedApplyCheckpointMembers(expected, core)
 	if err != nil {
 		return nil, identity, err
@@ -831,11 +856,15 @@ func replicatedApplyCheckpointMembers(
 	database *database,
 ) ([]durable.NamedCollection, error) {
 	if database == nil || database.replicatedApplyCollection == nil ||
-		database.replicatedCaptureCollection == nil || base.RelationCount == 0 ||
+		base.RelationCount == 0 ||
 		len(base.Relations) != int(base.RelationCount) {
 		return nil, ErrReplicatedApplyMismatch
 	}
-	members := make([]durable.NamedCollection, 0, int(base.RelationCount)+2)
+	capacity := int(base.RelationCount) + 1
+	if database.replicatedCaptureCollection != nil {
+		capacity++
+	}
+	members := make([]durable.NamedCollection, 0, capacity)
 	members = append(members, durable.NamedCollection{
 		Name: replicatedstate.SystemCollectionName, Collection: database.replicatedApplyCollection,
 	})
@@ -851,10 +880,13 @@ func replicatedApplyCheckpointMembers(
 			Name: relation.Table, Collection: table.collection,
 		})
 	}
-	return append(members, durable.NamedCollection{
-		Name:       replicatedstate.TransitionCaptureCollectionName,
-		Collection: database.replicatedCaptureCollection,
-	}), nil
+	if database.replicatedCaptureCollection != nil {
+		members = append(members, durable.NamedCollection{
+			Name:       replicatedstate.TransitionCaptureCollectionName,
+			Collection: database.replicatedCaptureCollection,
+		})
+	}
+	return members, nil
 }
 
 var replicatedGlobalIndexValidationDomain = []byte(
@@ -987,7 +1019,7 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 			return ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 		}
 		identity := d.catalog.ReplicatedApply.identity()
-		if d.replicatedApplyCollection == nil || d.replicatedCaptureCollection == nil {
+		if d.replicatedApplyCollection == nil {
 			return identity, fmt.Errorf(
 				"%w: hidden collection is not open", ErrReplicatedApplyMismatch,
 			)
@@ -1002,25 +1034,30 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 	if d.replicatedApplyCollection != nil || d.replicatedApplyFile != nil ||
 		d.replicatedCaptureCollection != nil || d.replicatedCaptureFile != nil {
 		if d.replicatedApplyCollection == nil || d.replicatedApplyFile == nil ||
-			d.replicatedCaptureCollection == nil || d.replicatedCaptureFile == nil {
+			(d.replicatedCaptureCollection != nil) != (d.replicatedCaptureFile != nil) {
 			return ReplicatedApplyIdentity{}, errors.New(
 				"vibedb: incomplete unpublished replicated apply ownership",
 			)
 		}
-		if err := errors.Join(
-			d.detachReplicatedApplyCollection(d.replicatedApplyCollection),
-			d.detachReplicatedApplyCollection(d.replicatedCaptureCollection),
-		); err != nil {
+		detachErr := d.detachReplicatedApplyCollection(d.replicatedApplyCollection)
+		if d.replicatedCaptureCollection != nil {
+			detachErr = errors.Join(detachErr, d.detachReplicatedApplyCollection(d.replicatedCaptureCollection))
+		}
+		if detachErr != nil {
 			return ReplicatedApplyIdentity{}, fmt.Errorf(
-				"vibedb: retry unpublished replicated apply detach: %w", err,
+				"vibedb: retry unpublished replicated apply detach: %w", detachErr,
 			)
 		}
-		path, capturePath := d.replicatedApplyFile.Name(), d.replicatedCaptureFile.Name()
-		cleanupErr := errors.Join(d.discardUnpublishedStorageLocked(
+		path := d.replicatedApplyFile.Name()
+		cleanupErr := d.discardUnpublishedStorageLocked(
 			d.replicatedApplyCollection, d.replicatedApplyFile, path,
-		), d.discardUnpublishedStorageLocked(
-			d.replicatedCaptureCollection, d.replicatedCaptureFile, capturePath,
-		))
+		)
+		if d.replicatedCaptureCollection != nil {
+			capturePath := d.replicatedCaptureFile.Name()
+			cleanupErr = errors.Join(cleanupErr, d.discardUnpublishedStorageLocked(
+				d.replicatedCaptureCollection, d.replicatedCaptureFile, capturePath,
+			))
+		}
 		d.replicatedApplyCollection = nil
 		d.replicatedApplyFile = nil
 		d.replicatedCaptureCollection = nil
@@ -1082,11 +1119,10 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 	}
 	d.catalogWritePending = previousPending
 	path := d.replicatedApplyPath(&stored)
-	capturePath := d.replicatedCapturePath(&stored)
-	detachErr := errors.Join(
-		d.detachReplicatedApplyCollection(d.replicatedApplyCollection),
-		d.detachReplicatedApplyCollection(d.replicatedCaptureCollection),
-	)
+	detachErr := d.detachReplicatedApplyCollection(d.replicatedApplyCollection)
+	if d.replicatedCaptureCollection != nil {
+		detachErr = errors.Join(detachErr, d.detachReplicatedApplyCollection(d.replicatedCaptureCollection))
+	}
 	if detachErr != nil {
 		// Keep the unpublished candidate owned by the database. Closing or
 		// unlinking it while the transaction log still names the handle would
@@ -1098,11 +1134,15 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 			),
 		)
 	}
-	cleanupErr := errors.Join(d.discardUnpublishedStorageLocked(
+	cleanupErr := d.discardUnpublishedStorageLocked(
 		d.replicatedApplyCollection, d.replicatedApplyFile, path,
-	), d.discardUnpublishedStorageLocked(
-		d.replicatedCaptureCollection, d.replicatedCaptureFile, capturePath,
-	))
+	)
+	if d.replicatedCaptureCollection != nil {
+		capturePath := d.replicatedCapturePath(&stored)
+		cleanupErr = errors.Join(cleanupErr, d.discardUnpublishedStorageLocked(
+			d.replicatedCaptureCollection, d.replicatedCaptureFile, capturePath,
+		))
+	}
 	d.replicatedApplyCollection = nil
 	d.replicatedApplyFile = nil
 	d.replicatedCaptureCollection = nil
@@ -1167,56 +1207,81 @@ func (d *database) createReplicatedApplyStorageLocked(
 		return ReplicatedApplyIdentity{}, errors.Join(err,
 			d.discardUnpublishedStorageLocked(collection, file, path))
 	}
-	capturePath := d.replicatedCapturePath(&meta)
-	captureFile, err := createPublishableTableTemp(
-		d.dataDir, "."+filepath.Base(capturePath)+".tmp-",
-	)
-	if err != nil {
-		return ReplicatedApplyIdentity{}, errors.Join(err,
-			d.discardUnpublishedStorageLocked(collection, file, path))
-	}
-	captureTemp := captureFile.Name()
-	capture, err := durable.Create(captureFile, replicatedCaptureDurableOptions(meta.CaptureLimits))
-	if err != nil {
-		return ReplicatedApplyIdentity{}, errors.Join(err,
-			d.discardUnpublishedStorageLocked(capture, captureFile, captureTemp),
-			d.discardUnpublishedStorageLocked(collection, file, path))
-	}
-	captureFile, capture, err = d.publishTableStorageLocked(
-		captureTemp, capturePath, captureFile, capture,
-		replicatedCaptureDurableOptions(meta.CaptureLimits),
-	)
-	if err != nil {
-		return ReplicatedApplyIdentity{}, errors.Join(err,
-			d.discardUnpublishedStorageLocked(collection, file, path))
-	}
 	if err = d.adoptReplicatedApplyCollection(collection); err != nil {
 		return ReplicatedApplyIdentity{}, errors.Join(err,
-			d.discardUnpublishedStorageLocked(capture, captureFile, capturePath),
-			d.discardUnpublishedStorageLocked(collection, file, path))
-	}
-	if err = d.adoptReplicatedApplyCollection(capture); err != nil {
-		if detachErr := d.detachReplicatedApplyCollection(collection); detachErr != nil {
-			// Both fully published handles remain owned for the exact retry path.
-			// Closing either while the first remains registered would violate the
-			// transaction log's participant lifetime contract.
-			d.replicatedApplyFile = file
-			d.replicatedApplyCollection = collection
-			d.replicatedCaptureFile = captureFile
-			d.replicatedCaptureCollection = capture
-			return ReplicatedApplyIdentity{}, errors.Join(err, fmt.Errorf(
-				"vibedb: retain two-store apply candidate after detach: %w", detachErr,
-			))
-		}
-		return ReplicatedApplyIdentity{}, errors.Join(err,
-			d.discardUnpublishedStorageLocked(capture, captureFile, capturePath),
 			d.discardUnpublishedStorageLocked(collection, file, path))
 	}
 	d.replicatedApplyFile = file
 	d.replicatedApplyCollection = collection
+	return meta.identity(), nil
+}
+
+// ensureReplicatedCaptureStorageLocked lazily creates, publishes, and attaches
+// the hidden split/schema capture collection on first capture activation or
+// non-empty capture snapshot receive. Shards that never split or run online
+// schema capture avoid allocating capture files, FDs, goroutines, and cache
+// budget altogether. Caller holds d.mu.Lock().
+func (d *database) ensureReplicatedCaptureStorageLocked() (*durable.Collection, error) {
+	if d == nil || d.closed {
+		return nil, ErrDatabaseClosed
+	}
+	if d.replicatedCaptureCollection != nil {
+		return d.replicatedCaptureCollection, nil
+	}
+	meta := d.catalog.ReplicatedApply
+	if meta == nil || d.txnLog == nil {
+		return nil, ErrReplicatedApplyMismatch
+	}
+	if err := d.checkRetirementCapacityLocked(1); err != nil {
+		return nil, err
+	}
+	if err := d.ensureDataDir(); err != nil {
+		return nil, err
+	}
+	walBacked := d.checkpointGroup != nil && d.checkpointGroup.IsWALBacked()
+	opts := replicatedCaptureDurableOptions(meta.CaptureLimits)
+	if walBacked {
+		opts = replicatedCaptureWALBackedDurableOptions(meta.CaptureLimits)
+	}
+	capturePath := d.replicatedCapturePath(meta)
+	if d.checkpointGroup != nil {
+		captureFile, capture, err := d.checkpointGroup.CreateAndAddMember(
+			replicatedstate.TransitionCaptureCollectionName,
+			capturePath,
+			opts,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("vibedb: create replicated capture storage: %w", err)
+		}
+		d.replicatedCaptureFile = captureFile
+		d.replicatedCaptureCollection = capture
+		return capture, nil
+	}
+	captureFile, err := createPublishableTableTemp(
+		d.dataDir, "."+filepath.Base(capturePath)+".tmp-",
+	)
+	if err != nil {
+		return nil, err
+	}
+	captureTemp := captureFile.Name()
+	capture, err := durable.Create(captureFile, opts)
+	if err != nil {
+		return nil, errors.Join(err,
+			d.discardUnpublishedStorageLocked(capture, captureFile, captureTemp))
+	}
+	captureFile, capture, err = d.publishTableStorageLocked(
+		captureTemp, capturePath, captureFile, capture, opts,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("vibedb: publish replicated capture storage: %w", err)
+	}
+	if err := d.adoptReplicatedApplyCollection(capture); err != nil {
+		return nil, errors.Join(err,
+			d.discardUnpublishedStorageLocked(capture, captureFile, capturePath))
+	}
 	d.replicatedCaptureFile = captureFile
 	d.replicatedCaptureCollection = capture
-	return meta.identity(), nil
+	return capture, nil
 }
 
 func (d *database) adoptReplicatedApplyCollection(collection *durable.Collection) error {
@@ -1722,7 +1787,7 @@ func (a *ReplicatedApply) BeginRangeSplitCapture(
 	}
 	a.database.mu.Lock()
 	defer a.database.mu.Unlock()
-	if err := a.checkLocked(); err != nil || a.database.replicatedCaptureCollection == nil ||
+	if err := a.checkLocked(); err != nil ||
 		a.database.catalog.ReplicatedShardStore == nil {
 		return nil, errors.Join(err, ErrReplicatedApplyMismatch)
 	}
@@ -1738,9 +1803,19 @@ func (a *ReplicatedApply) BeginRangeSplitCapture(
 		}
 		return active, nil
 	}
+	captureCollection, err := a.database.ensureReplicatedCaptureStorageLocked()
+	if err != nil {
+		return nil, err
+	}
+	if err := a.machine.AttachTransitionCaptureTarget(replicatedstate.TransitionCaptureTarget{
+		Name:       replicatedstate.TransitionCaptureCollectionName,
+		Collection: captureCollection,
+	}); err != nil {
+		return nil, err
+	}
 	capture, err := rangesplit.NewSourceCapture(
 		partitioner, replicatedstate.TransitionCaptureCollectionName,
-		a.database.replicatedCaptureCollection,
+		captureCollection,
 	)
 	if err != nil {
 		return nil, err
@@ -2083,8 +2158,11 @@ func (a *ReplicatedApply) RangeSplitCaptureCount() (uint64, error) {
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil || a.database.replicatedCaptureCollection == nil {
+	if err := a.checkLocked(); err != nil {
 		return 0, errors.Join(err, ErrReplicatedApplyMismatch)
+	}
+	if a.database.replicatedCaptureCollection == nil {
+		return 0, nil
 	}
 	return a.database.replicatedCaptureCollection.Len(), nil
 }
@@ -2134,9 +2212,6 @@ func (a *ReplicatedApply) ReclaimRetiredSplitCapture(
 	if err := a.checkLocked(); err != nil {
 		return false, err
 	}
-	if a.database.replicatedCaptureCollection == nil {
-		return false, ErrReplicatedApplyMismatch
-	}
 	return a.machine.ReclaimRetiredSplitCapture(header, sourceOwnershipEpoch, limit)
 }
 
@@ -2157,7 +2232,7 @@ func (a *ReplicatedApply) RangeSplitCaptureHeaderDigest(
 		return [32]byte{}, false, err
 	}
 	if a.database.replicatedCaptureCollection == nil {
-		return [32]byte{}, false, ErrReplicatedApplyMismatch
+		return [32]byte{}, false, nil
 	}
 	var zero [8]byte
 	raw, found, err := a.database.replicatedCaptureCollection.AppendRaw(nil, zero[:])
@@ -2588,14 +2663,17 @@ func (a *ReplicatedApply) ResourceStats() (ReplicatedApplyResourceStats, error) 
 	identity := a.database.catalog.ReplicatedShardStore
 	if identity == nil || identity.RelationCount == 0 ||
 		identity.RelationCount > uint16(len((ReplicatedApplyResourceStats{}).Relations)) ||
-		a.database.replicatedApplyCollection == nil ||
-		a.database.replicatedCaptureCollection == nil {
+		a.database.replicatedApplyCollection == nil {
 		return ReplicatedApplyResourceStats{}, ErrReplicatedApplyMismatch
+	}
+	var captureStats durable.Stats
+	if a.database.replicatedCaptureCollection != nil {
+		captureStats = a.database.replicatedCaptureCollection.Stats()
 	}
 	result := ReplicatedApplyResourceStats{
 		Publication:   a.machine.Published(),
 		System:        a.database.replicatedApplyCollection.Stats(),
-		Capture:       a.database.replicatedCaptureCollection.Stats(),
+		Capture:       captureStats,
 		RelationCount: identity.RelationCount,
 	}
 	for ordinal := uint16(0); ordinal < identity.RelationCount; ordinal++ {

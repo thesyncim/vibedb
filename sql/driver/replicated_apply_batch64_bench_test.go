@@ -337,15 +337,14 @@ func newReplicatedApplyBatch64Fixture(
 	capture := core.replicatedCaptureCollection
 	userTable := core.tables[identity.UserTable]
 	core.mu.RUnlock()
-	if group == nil || system == nil || capture == nil || userTable == nil || userTable.collection == nil {
-		b.Fatal("replicated apply did not create a checkpoint group")
+	if group == nil || system == nil || capture != nil || userTable == nil || userTable.collection == nil {
+		b.Fatal("replicated apply did not create a checkpoint group with lazy capture")
 	}
 	if !group.Owns([]durable.NamedCollection{
 		{Name: replicatedstate.SystemCollectionName, Collection: system},
 		{Name: identity.UserTable, Collection: userTable.collection},
-		{Name: replicatedstate.TransitionCaptureCollectionName, Collection: capture},
 	}) {
-		b.Fatal("replicated apply group does not own the system/user/capture members")
+		b.Fatal("replicated apply group does not own the system/user members")
 	}
 	// Remove the bootstrap cut from the measured deltas. This is setup work;
 	// every timed row starts after one clean certified group state.

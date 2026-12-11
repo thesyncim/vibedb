@@ -1004,20 +1004,48 @@ func (d *database) openCatalogCollectionsWithTransactionsLocked(openOptions Repl
 			File: file, Options: replicatedApplyDurableOptions(meta.SystemLimits),
 		})
 		capturePath := d.replicatedCapturePath(meta)
+		hasSidecar, hasCaptureMember, sidecarErr := durable.CheckpointGroupHasMember(
+			d.dataDir, replicatedstate.TransitionCaptureCollectionName,
+		)
 		captureFile, captureErr := os.OpenFile(capturePath, os.O_RDWR, 0)
 		if os.IsNotExist(captureErr) {
-			return abortFiles(fmt.Errorf(
-				"%w: hidden capture collection %s is missing",
-				ErrReplicatedApplyMismatch, capturePath,
-			))
-		}
-		if captureErr != nil {
+			if sidecarErr == nil && hasSidecar && hasCaptureMember {
+				return abortFiles(fmt.Errorf(
+					"%w: hidden capture collection %s is missing",
+					ErrReplicatedApplyMismatch, capturePath,
+				))
+			}
+		} else if captureErr != nil {
 			return abortFiles(captureErr)
+		} else if sidecarErr == nil && hasSidecar && !hasCaptureMember {
+			// A crash between publishing a lazily created capture file and
+			// atomically adding it to the checkpoint sidecar leaves an empty
+			// generation-1 residue outside the group. Clean only that exact
+			// residue; fail closed on any non-empty or modified file.
+			report, verifyErr := durable.Verify(captureFile)
+			closeErr := captureFile.Close()
+			if verifyErr != nil || closeErr != nil || len(report.Findings) != 0 ||
+				report.Documents != 0 || report.Generation != 1 {
+				return abortFiles(errors.Join(
+					fmt.Errorf("%w: unattached hidden capture collection %s", ErrReplicatedApplyMismatch, capturePath),
+					verifyErr, closeErr,
+				))
+			}
+			if rmErr := os.Remove(capturePath); rmErr != nil && !os.IsNotExist(rmErr) {
+				return abortFiles(rmErr)
+			}
+			if rmErr := os.Remove(durable.RecoveryJournalPath(capturePath)); rmErr != nil && !os.IsNotExist(rmErr) {
+				return abortFiles(rmErr)
+			}
+			if syncErr := d.directorySync(d.dataDir); syncErr != nil {
+				return abortFiles(syncErr)
+			}
+		} else {
+			opened = append(opened, catalogCollectionOpen{file: captureFile, capture: true})
+			requests = append(requests, durable.TransactionCollectionOpen{
+				File: captureFile, Options: replicatedCaptureDurableOptions(meta.CaptureLimits),
+			})
 		}
-		opened = append(opened, catalogCollectionOpen{file: captureFile, capture: true})
-		requests = append(requests, durable.TransactionCollectionOpen{
-			File: captureFile, Options: replicatedCaptureDurableOptions(meta.CaptureLimits),
-		})
 	}
 	names := make([]string, 0, len(d.tables))
 	for name := range d.tables {

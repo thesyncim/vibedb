@@ -92,8 +92,7 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 		return activation, false, err
 	}
 	table := core.tables[expected.UserTable]
-	if table == nil || table.collection == nil || core.replicatedApplyCollection == nil ||
-		core.replicatedCaptureCollection == nil {
+	if table == nil || table.collection == nil || core.replicatedApplyCollection == nil {
 		return activation, false, fmt.Errorf("%w: durable activation collections", ErrReplicatedSnapshotStageProof)
 	}
 	members, err := replicatedApplyCheckpointMembers(expected, core)
@@ -147,7 +146,7 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	expectedEnvelope, expectedErr := replicatedstate.AppendState(nil, manifest.State)
 	if writeErr != nil || closeErr != nil || currentErr != nil || expectedErr != nil ||
 		!bytes.Equal(currentEnvelope, expectedEnvelope) ||
-		!equalReplicatedActivatedSnapshotImage(current, manifest) {
+		!equalReplicatedActivatedSnapshotImage(current, manifest, core.replicatedCaptureCollection != nil) {
 		return activation, false, errors.Join(
 			fmt.Errorf("%w: durable activation image", ErrReplicatedSnapshotStageProof),
 			writeErr, closeErr, currentErr, expectedErr,
@@ -284,23 +283,30 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	if err != nil {
 		return nil, identity, err
 	}
-	if core.replicatedApplyCollection == nil || core.replicatedCaptureCollection == nil {
+	if core.replicatedApplyCollection == nil {
 		return nil, identity, ErrReplicatedApplyMismatch
+	}
+	if manifest.CaptureRows > 0 && core.replicatedCaptureCollection == nil {
+		if _, err := core.ensureReplicatedCaptureStorageLocked(); err != nil {
+			return nil, identity, err
+		}
 	}
 	validatorClaim := &ReplicatedApply{owner: connector, database: core, table: t, identity: identity}
 	relations, err := replicatedApplyRelations(expected, identity, core, validatorClaim)
 	if err != nil {
 		return nil, identity, errors.Join(ErrReplicatedSnapshotStageProof, err)
 	}
-	stageOptions.Capture = replicatedstate.CollectionTarget{
-		Collection: core.replicatedCaptureCollection,
-		Validation: replicatedstate.ValidationOpaqueBinary,
-		Limits: replicatedstate.CollectionLimits{
-			MaxKeyBytes:          core.replicatedCaptureCollection.MaxKeyBytes(),
-			MaxDocumentBytes:     core.replicatedCaptureCollection.MaxDocumentBytes(),
-			MaxDistinctMutations: core.replicatedCaptureCollection.MaxBatchDocuments(),
-			MaxBatchBytes:        core.replicatedCaptureCollection.MaxBatchBytes(),
-		},
+	if core.replicatedCaptureCollection != nil {
+		stageOptions.Capture = replicatedstate.CollectionTarget{
+			Collection: core.replicatedCaptureCollection,
+			Validation: replicatedstate.ValidationOpaqueBinary,
+			Limits: replicatedstate.CollectionLimits{
+				MaxKeyBytes:          core.replicatedCaptureCollection.MaxKeyBytes(),
+				MaxDocumentBytes:     core.replicatedCaptureCollection.MaxDocumentBytes(),
+				MaxDistinctMutations: core.replicatedCaptureCollection.MaxBatchDocuments(),
+				MaxBatchBytes:        core.replicatedCaptureCollection.MaxBatchBytes(),
+			},
+		}
 	}
 	systemTarget := replicatedstate.CollectionTarget{
 		Collection: core.replicatedApplyCollection,
@@ -363,10 +369,15 @@ func equalReplicatedSnapshotImage(
 // A compact singleton seed certifies the fresh user image before its one
 // imported State row is materialized. Its authenticated grammar requires
 // SystemRows=0; a streamed export of the activated image must contain exactly
-// that one row. All other image fields remain exact, and the caller separately
-// compares the canonical State against the authenticated snapshot base.
+// that one row. Similarly, a non-streamed bundle certificate without a
+// materialized capture member represents that absent capture as zero rows plus
+// a zero CaptureImageDigest, whereas a streamed export always authenticates an
+// empty/absent capture with EmptyCaptureImageDigest. All other image fields
+// remain exact, and the caller separately compares the canonical State against
+// the authenticated snapshot base.
 func equalReplicatedActivatedSnapshotImage(
 	current, certified replicatedstate.SnapshotArtifactManifest,
+	hasCapture bool,
 ) bool {
 	if certified.Seeded {
 		if certified.Bundle || current.Seeded || current.Bundle ||
@@ -374,6 +385,19 @@ func equalReplicatedActivatedSnapshotImage(
 			return false
 		}
 		certified.SystemRows = 1
+	}
+	if certified.Bundle && certified.TargetChunkBytes == 0 {
+		if !hasCapture {
+			if certified.CaptureRows != 0 ||
+				certified.CaptureImageDigest != ([32]byte{}) ||
+				current.CaptureRows != 0 ||
+				current.CaptureImageDigest != replicatedstate.EmptyCaptureImageDigest() {
+				return false
+			}
+			certified.CaptureImageDigest = replicatedstate.EmptyCaptureImageDigest()
+		} else if certified.CaptureImageDigest == ([32]byte{}) {
+			return false
+		}
 	}
 	return equalReplicatedSnapshotImage(current, certified)
 }
@@ -451,13 +475,17 @@ func (s *ReplicatedSnapshotStage) Activate(
 		}
 	}
 	if s.state < snapshotStageCandidateProved && core.checkpointGroup == nil {
-		candidateOptions := replicatedSnapshotLedgerOptions(s.identity, replicatedstate.Options{
-			TxnLimits: s.identity.TxnLimits, MaxSessions: s.identity.MaxSessions,
-			RetryWindow: s.identity.RetryWindow,
-			TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
+		var captureTarget replicatedstate.TransitionCaptureTarget
+		if core.replicatedCaptureCollection != nil {
+			captureTarget = replicatedstate.TransitionCaptureTarget{
 				Name:       replicatedstate.TransitionCaptureCollectionName,
 				Collection: core.replicatedCaptureCollection,
-			},
+			}
+		}
+		candidateOptions := replicatedSnapshotLedgerOptions(s.identity, replicatedstate.Options{
+			TxnLimits: s.identity.TxnLimits, MaxSessions: s.identity.MaxSessions,
+			RetryWindow:             s.identity.RetryWindow,
+			TransitionCaptureTarget: captureTarget,
 		})
 		if s.base.RelationCount == 1 {
 			_, err = s.stage.OpenCandidate(staticBootstrap, core.txnLog, candidateOptions)

@@ -42,8 +42,9 @@ type collectionOpenConfig struct {
 	// combine a member's ahead root with the selected group cut.
 	exactRoot           *storeio.InlineSuperblock
 	exactRootStoreID    [16]byte
-	exactRecoveryFloor  uint64
-	skipRecoveryJournal bool
+	exactRecoveryFloor      uint64
+	exactRecoveryMaxFileEnd uint64
+	skipRecoveryJournal     bool
 }
 
 // Create initializes an empty durable collection in file and fences its first
@@ -55,17 +56,25 @@ func Create(file *os.File, options Options) (*Collection, error) {
 func createCollection(
 	file *os.File, options Options,
 ) (*Collection, error) {
+	return createCollectionWithNamespace(file, options, false)
+}
+
+func createCollectionWithNamespace(
+	file *os.File, options Options, checkpointGroupOwned bool,
+) (*Collection, error) {
 	if file == nil {
 		return nil, fmt.Errorf("vibedb: nil collection file")
 	}
-	if checkpointGroupGenericCreateBeforeNamespaceHook != nil {
-		checkpointGroupGenericCreateBeforeNamespaceHook()
+	if !checkpointGroupOwned {
+		if checkpointGroupGenericCreateBeforeNamespaceHook != nil {
+			checkpointGroupGenericCreateBeforeNamespaceHook()
+		}
+		releaseNamespace, err := acquireCheckpointGroupGenericNamespace(file)
+		if err != nil {
+			return nil, err
+		}
+		defer releaseNamespace()
 	}
-	releaseNamespace, err := acquireCheckpointGroupGenericNamespace(file)
-	if err != nil {
-		return nil, err
-	}
-	defer releaseNamespace()
 	if err := storeio.LockWriter(file); err != nil {
 		return nil, err
 	}
@@ -280,9 +289,17 @@ func openCollection(
 	granted = true
 	collection.physicalHighWater = physicalHighWater
 	if cfg.exactRecoveryFloor != 0 {
-		if err := collection.installExactRootRecoveryFloor(cfg.exactRecoveryFloor); err != nil {
+		var floorErr error
+		if cfg.exactRecoveryMaxFileEnd != 0 {
+			floorErr = collection.installExactRootRecoveryFloorAndFileEnd(
+				cfg.exactRecoveryFloor, cfg.exactRecoveryMaxFileEnd,
+			)
+		} else {
+			floorErr = collection.installExactRootRecoveryFloor(cfg.exactRecoveryFloor)
+		}
+		if floorErr != nil {
 			_ = collection.closeResources()
-			return nil, err
+			return nil, floorErr
 		}
 	}
 	collection.writerLocked = true

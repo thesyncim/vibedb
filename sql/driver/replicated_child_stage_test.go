@@ -312,15 +312,11 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		t.Fatalf("settled initial seed certificate = %+v, %v", settledSeed, err)
 	}
 	core.mu.RLock()
-	seedMembers := []durable.NamedCollection{
-		{Name: replicatedstate.SystemCollectionName, Collection: core.replicatedApplyCollection},
-		{Name: base.UserTable, Collection: core.tables[base.UserTable].collection},
-		{Name: replicatedstate.TransitionCaptureCollectionName, Collection: core.replicatedCaptureCollection},
-	}
+	seedMembers, seedMembersErr := replicatedApplyCheckpointMembers(base, core)
 	seedGroup := core.checkpointGroup
 	core.mu.RUnlock()
-	if seedGroup == nil || !seedGroup.Owns(seedMembers) {
-		t.Fatal("child seed omitted fixed capture membership")
+	if seedMembersErr != nil || seedGroup == nil || !seedGroup.Owns(seedMembers) {
+		t.Fatalf("child seed checkpoint membership mismatch: %v", seedMembersErr)
 	}
 	if err := settledSeed.Apply.Close(); err != nil {
 		t.Fatal(err)
