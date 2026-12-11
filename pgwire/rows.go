@@ -329,6 +329,9 @@ func cellWireSize(cell query.Cell, typ columnType, format int16) (int, error) {
 		}
 		return 1, nil // PostgreSQL text bool is the one-byte spelling t/f.
 
+	case oidDate, oidTime, oidTimestamp, oidTimestamptz, oidUUID, oidBytea, oidNumeric:
+		return nativeTypedCellWireSize(cell, typ.oid, format)
+
 	default:
 		return 0, newError(sqlstateInternalError, "unhandled result column type")
 	}

@@ -3,6 +3,7 @@ package pgwire
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -199,6 +200,27 @@ func (s *session) applyTypedResultColumns(cols []column, sqlText string) {
 	}
 }
 
+func nativeTypedCellWireSize(cell query.Cell, oid int32, format int16) (int, error) {
+	switch oid {
+	case oidNumeric:
+		return numericCellWireSize(cell, format)
+	case oidBytea:
+		return byteaCellWireSize(cell, format)
+	case oidUUID:
+		return uuidCellWireSize(cell, format)
+	case oidDate:
+		return dateCellWireSize(cell, format)
+	case oidTime:
+		return timeCellWireSize(cell, format)
+	case oidTimestamp:
+		return timestampCellWireSize(cell, format, false)
+	case oidTimestamptz:
+		return timestampCellWireSize(cell, format, true)
+	default:
+		return 0, newError(sqlstateInternalError, "unhandled native column type")
+	}
+}
+
 func appendNativeTypedCell(dst []byte, cell query.Cell, oid int32, format int16, rem int) ([]byte, int, error) {
 	switch oid {
 	case oidNumeric:
@@ -220,19 +242,66 @@ func appendNativeTypedCell(dst []byte, cell query.Cell, oid int32, format int16,
 	}
 }
 
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isHexBytea(text []byte) bool {
+	if len(text) < 2 || text[0] != '\\' || (text[1] != 'x' && text[1] != 'X') || (len(text)-2)%2 != 0 {
+		return false
+	}
+	for _, b := range text[2:] {
+		if !isHexDigit(b) {
+			return false
+		}
+	}
+	return true
+}
+
+func byteaCellWireSize(cell query.Cell, format int16) (int, error) {
+	text, ok := cell.TextBytes()
+	if !ok {
+		return 0, newError(sqlstateInternalError, "a column declared bytea produced a non-string value")
+	}
+	isHex := isHexBytea(text)
+	if format == formatBinary {
+		if isHex {
+			return hex.DecodedLen(len(text) - 2), nil
+		}
+		return len(text), nil
+	}
+	if isHex {
+		return len(text), nil
+	}
+	return 2 + hex.EncodedLen(len(text)), nil
+}
+
 func appendByteaCell(dst []byte, cell query.Cell, format int16, rem int) ([]byte, int, error) {
 	text, ok := cell.TextBytes()
 	if !ok {
 		return dst, rem, newError(sqlstateInternalError, "a column declared bytea produced a non-string value")
 	}
-	raw, isHex := decodeByteaText(text)
+	isHex := isHexBytea(text)
 	if format == formatBinary {
-		if len(raw) > rem {
+		if isHex {
+			decodedLen := hex.DecodedLen(len(text) - 2)
+			if decodedLen > rem {
+				return dst, rem, newError(sqlstateProgramLimitExceeded, "a result row exceeds the PostgreSQL message bound")
+			}
+			rem -= decodedLen
+			dst = appendUint32(dst, uint32(decodedLen))
+			dst = slices.Grow(dst, decodedLen)
+			start := len(dst)
+			dst = dst[:start+decodedLen]
+			_, _ = hex.Decode(dst[start:], text[2:])
+			return dst, rem, nil
+		}
+		if len(text) > rem {
 			return dst, rem, newError(sqlstateProgramLimitExceeded, "a result row exceeds the PostgreSQL message bound")
 		}
-		rem -= len(raw)
-		dst = appendUint32(dst, uint32(len(raw)))
-		dst = append(dst, raw...)
+		rem -= len(text)
+		dst = appendUint32(dst, uint32(len(text)))
+		dst = append(dst, text...)
 		return dst, rem, nil
 	}
 	if isHex {
@@ -244,27 +313,34 @@ func appendByteaCell(dst []byte, cell query.Cell, format int16, rem int) ([]byte
 		dst = append(dst, text...)
 		return dst, rem, nil
 	}
-	need := 2 + hex.EncodedLen(len(raw))
+	encLen := hex.EncodedLen(len(text))
+	need := 2 + encLen
 	if need > rem {
 		return dst, rem, newError(sqlstateProgramLimitExceeded, "a result row exceeds the PostgreSQL message bound")
 	}
 	rem -= need
 	dst = appendUint32(dst, uint32(need))
+	dst = slices.Grow(dst, need)
 	dst = append(dst, '\\', 'x')
 	start := len(dst)
-	dst = append(dst, make([]byte, hex.EncodedLen(len(raw)))...)
-	hex.Encode(dst[start:], raw)
+	dst = dst[:start+encLen]
+	hex.Encode(dst[start:], text)
 	return dst, rem, nil
 }
 
-func decodeByteaText(text []byte) ([]byte, bool) {
-	if len(text) >= 2 && text[0] == '\\' && (text[1] == 'x' || text[1] == 'X') && (len(text)-2)%2 == 0 {
-		out := make([]byte, hex.DecodedLen(len(text)-2))
-		if _, err := hex.Decode(out, text[2:]); err == nil {
-			return out, true
-		}
+func uuidCellWireSize(cell query.Cell, format int16) (int, error) {
+	text, ok := cell.TextBytes()
+	if !ok {
+		return 0, newError(sqlstateInternalError, "a column declared uuid produced a non-string value")
 	}
-	return text, false
+	if format == formatText {
+		return len(text), nil
+	}
+	var raw [16]byte
+	if !parseUUIDBytes(text, &raw) {
+		return 0, newError(sqlstateInvalidTextRepresentation, "invalid uuid value for binary wire format")
+	}
+	return 16, nil
 }
 
 func appendUUIDCell(dst []byte, cell query.Cell, format int16, rem int) ([]byte, int, error) {
@@ -314,6 +390,20 @@ func parseUUIDBytes(s []byte, out *[16]byte) bool {
 	return err == nil
 }
 
+func dateCellWireSize(cell query.Cell, format int16) (int, error) {
+	text, ok := cell.TextBytes()
+	if !ok {
+		return 0, newError(sqlstateInternalError, "a column declared date produced a non-string value")
+	}
+	if format == formatText {
+		return len(text), nil
+	}
+	if _, err := parsePGDate(string(text)); err != nil {
+		return 0, newError(sqlstateInvalidTextRepresentation, "invalid date value for binary wire format")
+	}
+	return 4, nil
+}
+
 func appendDateCell(dst []byte, cell query.Cell, format int16, rem int) ([]byte, int, error) {
 	text, ok := cell.TextBytes()
 	if !ok {
@@ -357,6 +447,20 @@ func parsePGDate(s string) (time.Time, error) {
 	return time.Time{}, strconv.ErrSyntax
 }
 
+func timeCellWireSize(cell query.Cell, format int16) (int, error) {
+	text, ok := cell.TextBytes()
+	if !ok {
+		return 0, newError(sqlstateInternalError, "a column declared time produced a non-string value")
+	}
+	if format == formatText {
+		return len(text), nil
+	}
+	if _, err := parsePGTimeMicros(string(text)); err != nil {
+		return 0, newError(sqlstateInvalidTextRepresentation, "invalid time value for binary wire format")
+	}
+	return 8, nil
+}
+
 func appendTimeCell(dst []byte, cell query.Cell, format int16, rem int) ([]byte, int, error) {
 	text, ok := cell.TextBytes()
 	if !ok {
@@ -396,6 +500,20 @@ func parsePGTimeMicros(s string) (int64, error) {
 		}
 	}
 	return 0, strconv.ErrSyntax
+}
+
+func timestampCellWireSize(cell query.Cell, format int16, withTZ bool) (int, error) {
+	text, ok := cell.TextBytes()
+	if !ok {
+		return 0, newError(sqlstateInternalError, "a column declared timestamp produced a non-string value")
+	}
+	if format == formatText {
+		return len(text), nil
+	}
+	if _, err := parsePGTimestamp(string(text), withTZ); err != nil {
+		return 0, newError(sqlstateInvalidTextRepresentation, "invalid timestamp value for binary wire format")
+	}
+	return 8, nil
 }
 
 func appendTimestampCell(dst []byte, cell query.Cell, format int16, rem int, withTZ bool) ([]byte, int, error) {
@@ -452,13 +570,12 @@ func parsePGTimestamp(s string, withTZ bool) (time.Time, error) {
 	return time.Time{}, strconv.ErrSyntax
 }
 
-func appendNumericCell(dst []byte, cell query.Cell, format int16, rem int) ([]byte, int, error) {
-	var rawBuf [64]byte
+func numericCellRawBytes(cell query.Cell, scratch []byte) []byte {
 	var raw []byte
 	if p := cell.Payload(); len(p) > 0 {
 		raw = p
 	} else {
-		raw = cell.AppendJSON(rawBuf[:0])
+		raw = cell.AppendJSON(scratch[:0])
 	}
 	// If stored as a quoted JSON string (exact numeric string), unquote.
 	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
@@ -466,6 +583,26 @@ func appendNumericCell(dst []byte, cell query.Cell, format int16, rem int) ([]by
 			raw = text
 		}
 	}
+	return raw
+}
+
+func numericCellWireSize(cell query.Cell, format int16) (int, error) {
+	var rawBuf [64]byte
+	raw := numericCellRawBytes(cell, rawBuf[:0])
+	if format == formatText {
+		return len(raw), nil
+	}
+	var binBuf [128]byte
+	encoded, err := appendPGNumericBinary(binBuf[:0], string(raw))
+	if err != nil {
+		return 0, newError(sqlstateInvalidTextRepresentation, "invalid numeric value for binary wire format")
+	}
+	return len(encoded), nil
+}
+
+func appendNumericCell(dst []byte, cell query.Cell, format int16, rem int) ([]byte, int, error) {
+	var rawBuf [64]byte
+	raw := numericCellRawBytes(cell, rawBuf[:0])
 	if format == formatText {
 		if len(raw) > rem {
 			return dst, rem, newError(sqlstateProgramLimitExceeded, "a result row exceeds the PostgreSQL message bound")

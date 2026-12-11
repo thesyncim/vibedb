@@ -674,6 +674,191 @@ func TestS3SigV4SigningKeyCacheAndPutWithSHA256(t *testing.T) {
 	}
 }
 
+type countingReader struct {
+	r    io.Reader
+	read int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.read += int64(n)
+	return n, err
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
+
+func TestS3StoreBoundsAndTimeouts(t *testing.T) {
+	t.Run("DefaultTimeoutsConfigured", func(t *testing.T) {
+		s, err := NewS3Store(S3Config{
+			Endpoint:        "http://127.0.0.1:9000",
+			Region:          "us-east-1",
+			Bucket:          "bkt",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.client.Timeout <= 0 {
+			t.Fatalf("default client.Timeout = %v, want > 0", s.client.Timeout)
+		}
+		tr, ok := s.client.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("default Transport = %T, want *http.Transport", s.client.Transport)
+		}
+		if tr.ResponseHeaderTimeout <= 0 || tr.TLSHandshakeTimeout <= 0 || tr.IdleConnTimeout <= 0 {
+			t.Fatalf("default transport missing timeouts: respHdr=%v tls=%v idle=%v",
+				tr.ResponseHeaderTimeout, tr.TLSHandshakeTimeout, tr.IdleConnTimeout)
+		}
+	})
+
+	t.Run("RejectsOversizedGetByContentLength", func(t *testing.T) {
+		body := &countingReader{r: bytes.NewReader(bytes.Repeat([]byte("x"), 2048))}
+		s, err := NewS3Store(S3Config{
+			Endpoint:        "http://127.0.0.1:9000",
+			Region:          "us-east-1",
+			Bucket:          "bkt",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			MaxGetBytes:     512,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: 2048,
+					Header:        http.Header{"Content-Length": []string{"2048"}},
+					Body:          io.NopCloser(body),
+				}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Get(context.Background(), "wal/huge.wal"); !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("oversized Get (Content-Length) err = %v, want ErrCorrupted", err)
+		}
+		if body.read != 0 {
+			t.Fatalf("oversized Content-Length read %d body bytes, want 0", body.read)
+		}
+	})
+
+	t.Run("RejectsOversizedGetByLimitReader", func(t *testing.T) {
+		body := &countingReader{r: bytes.NewReader(bytes.Repeat([]byte("y"), 4096))}
+		s, err := NewS3Store(S3Config{
+			Endpoint:        "http://127.0.0.1:9000",
+			Region:          "us-east-1",
+			Bucket:          "bkt",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			MaxGetBytes:     512,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: -1,
+					Header:        http.Header{},
+					Body:          io.NopCloser(body),
+				}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Get(context.Background(), "wal/stream.wal"); !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("oversized Get (streamed) err = %v, want ErrCorrupted", err)
+		}
+		if body.read > 513 {
+			t.Fatalf("streamed oversized Get read %d bytes, want <= 513", body.read)
+		}
+	})
+
+	t.Run("RejectsOversizedListXML", func(t *testing.T) {
+		s, err := NewS3Store(S3Config{
+			Endpoint:        "http://127.0.0.1:9000",
+			Region:          "us-east-1",
+			Bucket:          "bkt",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			MaxListBytes:    256,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				payload := strings.Repeat("a", 1024)
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: -1,
+					Header:        http.Header{},
+					Body:          io.NopCloser(strings.NewReader(payload)),
+				}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.List(context.Background(), "wal/"); !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("oversized List err = %v, want ErrCorrupted", err)
+		}
+	})
+
+	t.Run("CapsErrorBodyDrain", func(t *testing.T) {
+		body := &countingReader{r: bytes.NewReader(bytes.Repeat([]byte("E"), 512<<10))}
+		s, err := NewS3Store(S3Config{
+			Endpoint:        "http://127.0.0.1:9000",
+			Region:          "us-east-1",
+			Bucket:          "bkt",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusInternalServerError,
+					ContentLength: 512 << 10,
+					Header:        http.Header{},
+					Body:          io.NopCloser(body),
+				}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Get(context.Background(), "wal/err.wal"); err == nil {
+			t.Fatal("expected error on HTTP 500")
+		}
+		if body.read > s3MaxErrorDrainBytes+4096 {
+			t.Fatalf("error body drain read %d bytes, want <= %d", body.read, s3MaxErrorDrainBytes+4096)
+		}
+	})
+
+	t.Run("HonorsRequestTimeout", func(t *testing.T) {
+		s, err := NewS3Store(S3Config{
+			Endpoint:        "http://127.0.0.1:9000",
+			Region:          "us-east-1",
+			Bucket:          "bkt",
+			AccessKeyID:     "AKIA",
+			SecretAccessKey: "SECRET",
+			UsePathStyle:    true,
+			RequestTimeout:  50 * time.Millisecond,
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = s.Get(context.Background(), "wal/slow.wal")
+		if err == nil {
+			t.Fatal("expected timeout error from hanging endpoint")
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("request timeout took %v, want prompt failure around 50ms", elapsed)
+		}
+	})
+}
+
 func BenchmarkS3SignV4Cached(b *testing.B) {
 	fixedTime := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	store, err := NewS3Store(S3Config{

@@ -9,6 +9,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -23,20 +24,44 @@ const (
 	s3ServiceName      = "s3"
 	sigV4Algorithm     = "AWS4-HMAC-SHA256"
 	sigV4Terminator    = "aws4_request"
+
+	// DefaultS3RequestTimeout bounds end-to-end S3 HTTP requests when
+	// S3Config.RequestTimeout is zero.
+	DefaultS3RequestTimeout = 60 * time.Second
+	// DefaultS3DialTimeout bounds TCP connection establishment.
+	DefaultS3DialTimeout = 10 * time.Second
+	// DefaultS3TLSHandshakeTimeout bounds TLS handshakes.
+	DefaultS3TLSHandshakeTimeout = 10 * time.Second
+	// DefaultS3ResponseHeaderTimeout bounds waiting for response headers.
+	DefaultS3ResponseHeaderTimeout = 30 * time.Second
+	// DefaultS3IdleConnTimeout bounds idle keep-alive connections.
+	DefaultS3IdleConnTimeout = 90 * time.Second
+	// DefaultS3MaxGetBytes caps S3 GET response bodies so a misbehaving endpoint
+	// cannot OOM the process. Sized above DefaultMaxDecompressedSize (64 MiB)
+	// plus framing overhead.
+	DefaultS3MaxGetBytes int64 = DefaultMaxDecompressedSize + 1<<20
+	// DefaultS3MaxListBytes caps a single ListObjectsV2 XML response page (16 MiB).
+	DefaultS3MaxListBytes int64 = 16 << 20
+	// s3MaxErrorDrainBytes caps body draining on error or empty-body responses.
+	s3MaxErrorDrainBytes int64 = 64 << 10
 )
 
 // S3Config configures a pure-Go AWS SigV4 S3-compatible ObjectStore.
 type S3Config struct {
-	Endpoint        string
-	Region          string
-	Bucket          string
-	Prefix          string
-	AccessKeyID     string
-	SecretAccessKey string
-	SessionToken    string
-	UsePathStyle    bool
-	Transport       http.RoundTripper
-	Now             func() time.Time
+	Endpoint              string
+	Region                string
+	Bucket                string
+	Prefix                string
+	AccessKeyID           string
+	SecretAccessKey       string
+	SessionToken          string
+	UsePathStyle          bool
+	Transport             http.RoundTripper
+	Now                   func() time.Time
+	RequestTimeout        time.Duration
+	ResponseHeaderTimeout time.Duration
+	MaxGetBytes           int64
+	MaxListBytes          int64
 }
 
 type sigV4KeyCacheEntry struct {
@@ -57,6 +82,8 @@ type S3Store struct {
 	usePathStyle    bool
 	client          *http.Client
 	now             func() time.Time
+	maxGetBytes     int64
+	maxListBytes    int64
 	signingKey      atomic.Pointer[sigV4KeyCacheEntry]
 }
 
@@ -95,7 +122,35 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 
 	transport := cfg.Transport
 	if transport == nil {
-		transport = http.DefaultTransport
+		respHeaderTimeout := cfg.ResponseHeaderTimeout
+		if respHeaderTimeout <= 0 {
+			respHeaderTimeout = DefaultS3ResponseHeaderTimeout
+		}
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   DefaultS3DialTimeout,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          64,
+			IdleConnTimeout:       DefaultS3IdleConnTimeout,
+			TLSHandshakeTimeout:   DefaultS3TLSHandshakeTimeout,
+			ExpectContinueTimeout: 1 * time.Second,
+			ResponseHeaderTimeout: respHeaderTimeout,
+		}
+	}
+	reqTimeout := cfg.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = DefaultS3RequestTimeout
+	}
+	maxGetBytes := cfg.MaxGetBytes
+	if maxGetBytes <= 0 {
+		maxGetBytes = DefaultS3MaxGetBytes
+	}
+	maxListBytes := cfg.MaxListBytes
+	if maxListBytes <= 0 {
+		maxListBytes = DefaultS3MaxListBytes
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -116,8 +171,13 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 		secretAccessKey: cfg.SecretAccessKey,
 		sessionToken:    cfg.SessionToken,
 		usePathStyle:    cfg.UsePathStyle,
-		client:          &http.Client{Transport: transport},
-		now:             nowFn,
+		client: &http.Client{
+			Transport: transport,
+			Timeout:   reqTimeout,
+		},
+		now:          nowFn,
+		maxGetBytes:  maxGetBytes,
+		maxListBytes: maxListBytes,
 	}, nil
 }
 
@@ -246,10 +306,7 @@ func (s *S3Store) PutWithSHA256(ctx context.Context, key string, data []byte, sh
 	if err != nil {
 		return fmt.Errorf("pitr: s3 put %q: %w", key, err)
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
 		return s3StatusError("PUT", key, resp)
 	}
@@ -275,15 +332,15 @@ func (s *S3Store) Get(ctx context.Context, key string) ([]byte, error) {
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode == http.StatusNotFound {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, s3MaxErrorDrainBytes))
 		return nil, ErrNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
 		err := s3StatusError("GET", key, resp)
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, s3MaxErrorDrainBytes))
 		return nil, err
 	}
-	data, err := io.ReadAll(resp.Body)
+	data, err := readBoundedBody(resp.Body, responseContentLength(resp), s.maxGetBytes)
 	if err != nil {
 		return nil, fmt.Errorf("pitr: s3 read body %q: %w", key, err)
 	}
@@ -305,10 +362,7 @@ func (s *S3Store) Head(ctx context.Context, key string) (ObjectInfo, error) {
 	if err != nil {
 		return ObjectInfo{}, fmt.Errorf("pitr: s3 head %q: %w", key, err)
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode == http.StatusNotFound {
 		return ObjectInfo{}, ErrNotFound
 	}
@@ -354,10 +408,7 @@ func (s *S3Store) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return fmt.Errorf("pitr: s3 delete %q: %w", key, err)
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
 		return nil
 	}
@@ -411,13 +462,15 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 		if err != nil {
 			return nil, fmt.Errorf("pitr: s3 list prefix %q: %w", prefix, err)
 		}
-		body, readErr := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			err := s3StatusError("LIST", prefix, resp)
+			drainAndClose(resp.Body)
+			return nil, err
+		}
+		body, readErr := readBoundedBody(resp.Body, responseContentLength(resp), s.maxListBytes)
 		_ = resp.Body.Close()
 		if readErr != nil {
 			return nil, fmt.Errorf("pitr: s3 list read body: %w", readErr)
-		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("pitr: s3 LIST %q: status %d: %s", prefix, resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 
 		var parsed listBucketResultXML
@@ -458,6 +511,43 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 		return results[i].Key < results[j].Key
 	})
 	return results, nil
+}
+
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, s3MaxErrorDrainBytes))
+	_ = body.Close()
+}
+
+func responseContentLength(resp *http.Response) int64 {
+	if resp == nil {
+		return -1
+	}
+	if resp.ContentLength >= 0 {
+		return resp.ContentLength
+	}
+	if cl := strings.TrimSpace(resp.Header.Get("Content-Length")); cl != "" {
+		if n, err := strconv.ParseInt(cl, 10, 64); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return -1
+}
+
+func readBoundedBody(r io.Reader, contentLength, maxBytes int64) ([]byte, error) {
+	if contentLength > maxBytes {
+		return nil, fmt.Errorf("%w: response content-length %d exceeds limit %d bytes", ErrCorrupted, contentLength, maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: response body exceeds limit %d bytes", ErrCorrupted, maxBytes)
+	}
+	return data, nil
 }
 
 func s3StatusError(op, key string, resp *http.Response) error {

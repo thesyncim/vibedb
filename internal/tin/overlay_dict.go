@@ -1,9 +1,6 @@
 package tin
 
-import (
-	"regexp"
-	"slices"
-)
+import "regexp"
 
 // unionDict merges a base dictionary expander with an extra in-memory overlay
 // Index (such as a transaction's staged writes). It is used only on the
@@ -35,10 +32,17 @@ func mergeTermSets(a, b []uint64) []uint64 {
 	if len(a) == 0 {
 		return b
 	}
+	seen := make(map[uint64]struct{}, len(a)+len(b))
 	out := make([]uint64, 0, len(a)+len(b))
-	out = append(out, a...)
+	for _, h := range a {
+		if _, ok := seen[h]; !ok {
+			seen[h] = struct{}{}
+			out = append(out, h)
+		}
+	}
 	for _, h := range b {
-		if !slices.Contains(out, h) {
+		if _, ok := seen[h]; !ok {
+			seen[h] = struct{}{}
 			out = append(out, h)
 		}
 	}
