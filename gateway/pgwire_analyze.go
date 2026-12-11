@@ -375,14 +375,26 @@ func (s *postgresSession) prepareAnalyze(
 		return nil, ErrNoCatalog
 	}
 	if stmt.Table != "" {
-		if s.backend.viewRegistry().hasView(stmt.Table) {
-			return nil, fmt.Errorf("%w: cannot analyze view %q", driver.ErrWrongObjectType, stmt.Table)
+		analyzeTarget := stmt.Table
+		if info, ok := s.backend.viewRegistry().lookupRelation(stmt.Table); ok {
+			if !info.Materialized {
+				return nil, fmt.Errorf("%w: cannot analyze view %q", driver.ErrWrongObjectType, stmt.Table)
+			}
+			if !info.Populated {
+				return nil, fmt.Errorf("%w: materialized view %q has not been populated", driver.ErrMaterializedViewNotPopulated, stmt.Table)
+			}
+			for _, col := range stmt.Columns {
+				if col == clusterMatViewRowIDColumn {
+					return nil, fmt.Errorf("%w: column %q of relation %q does not exist", query.ErrUndefinedColumn, col, stmt.Table)
+				}
+			}
+			analyzeTarget = info.BackingTable
 		}
-		snap, err := s.backend.Executor.snapshotForTableWithRefresh(ctx, stmt.Table)
+		snap, err := s.backend.Executor.snapshotForTableWithRefresh(ctx, analyzeTarget)
 		if err != nil {
 			return nil, err
 		}
-		if err := validateClusterAnalyzeColumns(snap, stmt.Table, stmt.Columns); err != nil {
+		if err := validateClusterAnalyzeColumns(snap, analyzeTarget, stmt.Columns); err != nil {
 			return nil, err
 		}
 	}
@@ -405,9 +417,9 @@ func (r *distributedViewRegistry) hasView(name string) bool {
 		return false
 	}
 	r.mu.RLock()
-	_, ok := r.views[name]
+	info, ok := r.views[name]
 	r.mu.RUnlock()
-	return ok
+	return ok && !info.Materialized
 }
 
 func (e *Executor) snapshotForTableWithRefresh(ctx context.Context, table string) (*Snapshot, error) {
@@ -484,8 +496,17 @@ func (p *postgresAnalyzeStatement) Exec(ctx context.Context, args []any) (driver
 	if s.flag.Canceled() {
 		return driver.Result{}, query.ErrCanceled
 	}
-	if p.table != "" && s.backend != nil && s.backend.viewRegistry().hasView(p.table) {
-		return driver.Result{}, fmt.Errorf("%w: cannot analyze view %q", driver.ErrWrongObjectType, p.table)
+	analyzeTarget := p.table
+	if p.table != "" && s.backend != nil {
+		if info, ok := s.backend.viewRegistry().lookupRelation(p.table); ok {
+			if !info.Materialized {
+				return driver.Result{}, fmt.Errorf("%w: cannot analyze view %q", driver.ErrWrongObjectType, p.table)
+			}
+			if !info.Populated {
+				return driver.Result{}, fmt.Errorf("%w: materialized view %q has not been populated", driver.ErrMaterializedViewNotPopulated, p.table)
+			}
+			analyzeTarget = info.BackingTable
+		}
 	}
 
 	stmtCtx, err := s.beginStatement(ctx)
@@ -494,7 +515,7 @@ func (p *postgresAnalyzeStatement) Exec(ctx context.Context, args []any) (driver
 	}
 	defer s.endStatement()
 
-	if _, err := s.backend.Executor.Analyze(stmtCtx, p.table, p.columns); err != nil {
+	if _, err := s.backend.Executor.Analyze(stmtCtx, analyzeTarget, p.columns); err != nil {
 		return driver.Result{}, s.statementError(postgresReadFailure(stmtCtx, err))
 	}
 	if s.backend.StatsStore != nil {

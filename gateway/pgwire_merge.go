@@ -112,7 +112,10 @@ func (s *postgresSession) prepareMerge(
 
 	m := parsed.Merge
 	if s.backend != nil {
-		if _, isView, _ := s.backend.viewRegistry().ResolveSQLView(m.TargetTable); isView {
+		if info, ok := s.backend.viewRegistry().lookupRelation(m.TargetTable); ok {
+			if info.Materialized {
+				return nil, fmt.Errorf("%w: cannot MERGE into materialized view %q", driver.ErrWrongObjectType, m.TargetTable)
+			}
 			return nil, fmt.Errorf("%w: cannot MERGE into view %q", driver.ErrWrongObjectType, m.TargetTable)
 		}
 	}
@@ -206,10 +209,13 @@ func compileClusterMergePlan(
 	// Validate and prepare source relation or subquery.
 	if m.SourceTable != "" {
 		if views != nil {
-			if _, isView, _ := views.ResolveSQLView(m.SourceTable); isView {
+			if _, isRel := views.lookupRelation(m.SourceTable); isRel {
 				plan.sourceIsView = true
 				baseSQL := "SELECT * FROM " + quoteSQLIdentifier(m.SourceTable)
-				expanded, _ := views.expandViewSQL(baseSQL)
+				expanded, _, expErr := views.expandViewAndMatViewSQL(baseSQL, nil)
+				if expErr != nil {
+					return nil, expErr
+				}
 				plan.sourceSQL = expanded
 			}
 		}
@@ -224,7 +230,11 @@ func compileClusterMergePlan(
 	if m.SourceQuery != nil {
 		srcSQL := m.SourceSQL
 		if views != nil {
-			if expanded, changed := views.expandViewSQL(srcSQL); changed {
+			expanded, changed, expErr := views.expandViewAndMatViewSQL(srcSQL, m.SourceQuery)
+			if expErr != nil {
+				return nil, expErr
+			}
+			if changed {
 				srcSQL = expanded
 			}
 		}

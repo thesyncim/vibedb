@@ -47,23 +47,45 @@ func NewFileViewStore(path string) (*FileViewStore, error) {
 
 var viewStoreMagic = [8]byte{'V', 'D', 'B', 'V', 'I', 'E', 'W', 0}
 
-const viewStoreFormatVersion uint16 = 1
+const (
+	viewStoreFormatVersion   uint16 = 1
+	viewStoreFormatVersionV2 uint16 = 2
+
+	viewStoreFlagMaterialized byte = 1 << 0
+	viewStoreFlagPopulated    byte = 1 << 1
+)
+
+func cloneViewInfo(v driver.ViewInfo) driver.ViewInfo {
+	return driver.ViewInfo{
+		Name:         v.Name,
+		Query:        v.Query,
+		Columns:      slices.Clone(v.Columns),
+		Outputs:      slices.Clone(v.Outputs),
+		Materialized: v.Materialized,
+		Populated:    v.Populated,
+		BackingTable: v.BackingTable,
+	}
+}
 
 func encodeViewStoreFrame(views []driver.ViewInfo) []byte {
 	sorted := make([]driver.ViewInfo, len(views))
+	needsV2 := false
 	for i, v := range views {
-		sorted[i] = driver.ViewInfo{
-			Name:    v.Name,
-			Query:   v.Query,
-			Columns: slices.Clone(v.Columns),
-			Outputs: slices.Clone(v.Outputs),
+		sorted[i] = cloneViewInfo(v)
+		if v.Materialized || v.Populated || v.BackingTable != "" || len(v.Outputs) > 0 {
+			needsV2 = true
 		}
 	}
 	slices.SortFunc(sorted, func(a, b driver.ViewInfo) int { return strings.Compare(a.Name, b.Name) })
 
+	version := viewStoreFormatVersion
+	if needsV2 {
+		version = viewStoreFormatVersionV2
+	}
+
 	var buf []byte
 	buf = append(buf, viewStoreMagic[:]...)
-	buf = binary.LittleEndian.AppendUint16(buf, viewStoreFormatVersion)
+	buf = binary.LittleEndian.AppendUint16(buf, version)
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(sorted)))
 	appendStr := func(s string) {
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(s)))
@@ -75,6 +97,21 @@ func encodeViewStoreFrame(views []driver.ViewInfo) []byte {
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v.Columns)))
 		for _, c := range v.Columns {
 			appendStr(c)
+		}
+		if needsV2 {
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v.Outputs)))
+			for _, o := range v.Outputs {
+				appendStr(o)
+			}
+			var flags byte
+			if v.Materialized {
+				flags |= viewStoreFlagMaterialized
+			}
+			if v.Populated {
+				flags |= viewStoreFlagPopulated
+			}
+			buf = append(buf, flags)
+			appendStr(v.BackingTable)
 		}
 	}
 	sum := sha256.Sum256(buf)
@@ -96,7 +133,8 @@ func decodeViewStoreFrame(raw []byte) ([]driver.ViewInfo, error) {
 	if !bytes.Equal(payload[:8], viewStoreMagic[:]) {
 		return nil, fmt.Errorf("gateway: invalid view store magic")
 	}
-	if ver := binary.LittleEndian.Uint16(payload[8:10]); ver != viewStoreFormatVersion {
+	ver := binary.LittleEndian.Uint16(payload[8:10])
+	if ver != viewStoreFormatVersion && ver != viewStoreFormatVersionV2 {
 		return nil, fmt.Errorf("gateway: unsupported view store version %d", ver)
 	}
 	count := binary.LittleEndian.Uint32(payload[10:14])
@@ -140,7 +178,41 @@ func decodeViewStoreFrame(raw []byte) ([]driver.ViewInfo, error) {
 				cols = append(cols, col)
 			}
 		}
-		out = append(out, driver.ViewInfo{Name: name, Query: q, Columns: cols})
+		info := driver.ViewInfo{Name: name, Query: q, Columns: cols}
+		if ver == viewStoreFormatVersionV2 {
+			if pos+4 > len(payload) {
+				return nil, fmt.Errorf("gateway: truncated view store output count")
+			}
+			outCount := binary.LittleEndian.Uint32(payload[pos : pos+4])
+			pos += 4
+			if outCount > 0 {
+				outputs := make([]string, 0, min(int(outCount), 1024))
+				for j := uint32(0); j < outCount; j++ {
+					outCol, err := readStr()
+					if err != nil {
+						return nil, err
+					}
+					outputs = append(outputs, outCol)
+				}
+				info.Outputs = outputs
+			}
+			if pos >= len(payload) {
+				return nil, fmt.Errorf("gateway: truncated view store flags")
+			}
+			flags := payload[pos]
+			pos++
+			if flags&^(viewStoreFlagMaterialized|viewStoreFlagPopulated) != 0 {
+				return nil, fmt.Errorf("gateway: unknown view store flags 0x%x", flags)
+			}
+			info.Materialized = flags&viewStoreFlagMaterialized != 0
+			info.Populated = flags&viewStoreFlagPopulated != 0
+			backing, err := readStr()
+			if err != nil {
+				return nil, err
+			}
+			info.BackingTable = backing
+		}
+		out = append(out, info)
 	}
 	if pos != len(payload) {
 		return nil, fmt.Errorf("gateway: trailing bytes in view store frame")
@@ -207,9 +279,11 @@ func (s *FileViewStore) Save(ctx context.Context, views []driver.ViewInfo) error
 
 type distributedViewRegistry struct {
 	mu                sync.RWMutex
+	matviewMu         sync.Mutex
 	views             map[string]driver.ViewInfo
 	store             DistributedViewStore
 	loadErr           error
+	generation        uint64
 	inlineTransparent bool
 }
 
@@ -231,12 +305,7 @@ func (b *PostgreSQLBackend) viewRegistry() *distributedViewRegistry {
 			} else {
 				for _, info := range loaded {
 					if info.Name != "" {
-						reg.views[info.Name] = driver.ViewInfo{
-							Name:    info.Name,
-							Query:   info.Query,
-							Columns: slices.Clone(info.Columns),
-							Outputs: slices.Clone(info.Outputs),
-						}
+						reg.views[info.Name] = cloneViewInfo(info)
 					}
 				}
 			}
@@ -244,6 +313,16 @@ func (b *PostgreSQLBackend) viewRegistry() *distributedViewRegistry {
 		b.views = reg
 	})
 	return b.views
+}
+
+func (r *distributedViewRegistry) currentGeneration() uint64 {
+	if r == nil {
+		return 0
+	}
+	r.mu.RLock()
+	gen := r.generation
+	r.mu.RUnlock()
+	return gen
 }
 
 func (r *distributedViewRegistry) list() []driver.ViewInfo {
@@ -257,17 +336,60 @@ func (r *distributedViewRegistry) list() []driver.ViewInfo {
 	}
 	out := make([]driver.ViewInfo, 0, len(r.views))
 	for _, info := range r.views {
-		out = append(out, driver.ViewInfo{
-			Name:    info.Name,
-			Query:   info.Query,
-			Columns: slices.Clone(info.Columns),
-			Outputs: slices.Clone(info.Outputs),
-		})
+		if info.Materialized {
+			continue
+		}
+		out = append(out, cloneViewInfo(info))
 	}
 	slices.SortFunc(out, func(a, b driver.ViewInfo) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 	return out
+}
+
+func (r *distributedViewRegistry) listMatViews() []driver.ViewInfo {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.views) == 0 {
+		return nil
+	}
+	var out []driver.ViewInfo
+	for _, info := range r.views {
+		if !info.Materialized {
+			continue
+		}
+		out = append(out, cloneViewInfo(info))
+	}
+	slices.SortFunc(out, func(a, b driver.ViewInfo) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
+func (r *distributedViewRegistry) lookupRelation(name string) (driver.ViewInfo, bool) {
+	if r == nil || name == "" {
+		return driver.ViewInfo{}, false
+	}
+	r.mu.RLock()
+	info, ok := r.views[name]
+	r.mu.RUnlock()
+	if !ok {
+		return driver.ViewInfo{}, false
+	}
+	return cloneViewInfo(info), true
+}
+
+func (r *distributedViewRegistry) hasRelation(name string) bool {
+	if r == nil || name == "" {
+		return false
+	}
+	r.mu.RLock()
+	_, ok := r.views[name]
+	r.mu.RUnlock()
+	return ok
 }
 
 func (r *distributedViewRegistry) ResolveSQLView(name string) (query.SQLViewDefinition, bool, error) {
@@ -277,7 +399,7 @@ func (r *distributedViewRegistry) ResolveSQLView(name string) (query.SQLViewDefi
 	r.mu.RLock()
 	info, ok := r.views[name]
 	r.mu.RUnlock()
-	if !ok {
+	if !ok || info.Materialized {
 		return query.SQLViewDefinition{}, false, nil
 	}
 	return query.SQLViewDefinition{
@@ -290,12 +412,7 @@ func (r *distributedViewRegistry) ResolveSQLView(name string) (query.SQLViewDefi
 func (r *distributedViewRegistry) snapshotLocked() []driver.ViewInfo {
 	out := make([]driver.ViewInfo, 0, len(r.views))
 	for _, info := range r.views {
-		out = append(out, driver.ViewInfo{
-			Name:    info.Name,
-			Query:   info.Query,
-			Columns: slices.Clone(info.Columns),
-			Outputs: slices.Clone(info.Outputs),
-		})
+		out = append(out, cloneViewInfo(info))
 	}
 	slices.SortFunc(out, func(a, b driver.ViewInfo) int {
 		return strings.Compare(a.Name, b.Name)
@@ -307,18 +424,39 @@ func (r *distributedViewRegistry) createView(stmt *sqlast.CreateViewStmt, text s
 	if stmt == nil {
 		return ErrMalformedRequest
 	}
+	if strings.HasPrefix(stmt.Name, clusterMatViewBackingPrefix) {
+		return fmt.Errorf("gateway: view name %q uses reserved internal prefix", stmt.Name)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.loadErr != nil {
 		return r.loadErr
 	}
 	if hasTable != nil && hasTable(stmt.Name) {
+		if stmt.OrReplace {
+			return fmt.Errorf("%w: %q is a table, not a view", driver.ErrWrongObjectType, stmt.Name)
+		}
 		return fmt.Errorf("%w: %q", driver.ErrTableExists, stmt.Name)
 	}
-	if _, exists := r.views[stmt.Name]; exists {
-		return fmt.Errorf("%w: %q", driver.ErrViewExists, stmt.Name)
+	prev, exists := r.views[stmt.Name]
+	if exists {
+		if prev.Materialized {
+			if stmt.OrReplace {
+				return fmt.Errorf("%w: %q is a materialized view, not a view", driver.ErrWrongObjectType, stmt.Name)
+			}
+			return fmt.Errorf("%w: %q", driver.ErrViewExists, stmt.Name)
+		}
+		if stmt.IfNotExists {
+			return nil
+		}
+		if !stmt.OrReplace {
+			return fmt.Errorf("%w: %q", driver.ErrViewExists, stmt.Name)
+		}
 	}
-	querySQL := extractCreateViewQuery(text, stmt)
+	querySQL := stmt.QuerySQL
+	if querySQL == "" {
+		querySQL = extractCreateViewQuery(text, stmt)
+	}
 	if querySQL == "" {
 		return ErrMalformedRequest
 	}
@@ -330,10 +468,15 @@ func (r *distributedViewRegistry) createView(stmt *sqlast.CreateViewStmt, text s
 	r.views[stmt.Name] = info
 	if r.store != nil {
 		if err := r.store.Save(context.Background(), r.snapshotLocked()); err != nil {
-			delete(r.views, stmt.Name)
+			if exists {
+				r.views[stmt.Name] = prev
+			} else {
+				delete(r.views, stmt.Name)
+			}
 			return err
 		}
 	}
+	r.generation++
 	return nil
 }
 
@@ -347,6 +490,9 @@ func (r *distributedViewRegistry) dropView(stmt *sqlast.DropViewStmt, hasTable f
 		return r.loadErr
 	}
 	prev, exists := r.views[stmt.Name]
+	if exists && prev.Materialized {
+		return fmt.Errorf("%w: %q is a materialized view, not a view", driver.ErrWrongObjectType, stmt.Name)
+	}
 	if !exists {
 		if hasTable != nil && hasTable(stmt.Name) {
 			return fmt.Errorf("%w: %q is a table, not a view", driver.ErrWrongObjectType, stmt.Name)
@@ -363,6 +509,7 @@ func (r *distributedViewRegistry) dropView(stmt *sqlast.DropViewStmt, hasTable f
 			return err
 		}
 	}
+	r.generation++
 	return nil
 }
 
@@ -473,7 +620,8 @@ func sqlContainsIdentifier(sql, ident string) bool {
 	return false
 }
 
-// expandViewSQL rewrites references to registered distributed views.
+// expandViewSQL rewrites references to registered distributed views and
+// populated materialized views.
 // When transparent inlining is enabled on the registry and the outer query plus
 // view chain satisfy all transparency invariants, the view is inlined directly
 // onto its base physical table (merging predicates and expanding wildcards) so
@@ -481,30 +629,97 @@ func sqlContainsIdentifier(sql, ident string) bool {
 // CTE materialization. Any non-transparent shape falls back seamlessly to
 // topological WITH CTE expansion.
 func (r *distributedViewRegistry) expandViewSQL(text string) (string, bool) {
-	if !r.hasAny() {
+	expanded, changed, err := r.expandViewAndMatViewSQL(text, nil)
+	if err != nil {
 		return text, false
+	}
+	return expanded, changed
+}
+
+func (r *distributedViewRegistry) expandViewAndMatViewSQL(text string, tree *sqlast.SelectStmt) (string, bool, error) {
+	return r.expandViewAndMatViewSQLWithOptions(text, tree, false)
+}
+
+func (r *distributedViewRegistry) checkMatViewDependencies(tree *sqlast.SelectStmt) error {
+	if !r.hasAny() || tree == nil {
+		return nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	// Discover direct and transitive view dependencies.
+	_, _, err := r.collectReferencedViewsLocked("", tree, false)
+	return err
+}
+
+func (r *distributedViewRegistry) collectReferencedViewsLocked(
+	text string,
+	tree *sqlast.SelectStmt,
+	allowUnpopulated bool,
+) (map[string]driver.ViewInfo, []driver.ViewInfo, error) {
+	if tree == nil && text != "" {
+		var p sqlast.Parser
+		var parsed sqlast.Statement
+		if err := p.ParseStatement(&parsed, text); err == nil && parsed.Kind == sqlast.KindSelect {
+			tree = parsed.Select
+		}
+	}
 	needed := make(map[string]driver.ViewInfo)
 	queue := make([]driver.ViewInfo, 0, len(r.views))
-	for _, info := range r.views {
-		if sqlContainsIdentifier(text, info.Name) {
-			needed[info.Name] = info
-			queue = append(queue, info)
+	if tree != nil {
+		for _, refName := range coordinatorPhysicalTables(tree) {
+			if info, ok := r.views[refName]; ok {
+				if _, seen := needed[info.Name]; !seen {
+					needed[info.Name] = info
+					queue = append(queue, info)
+				}
+			}
+		}
+	} else {
+		for _, info := range r.views {
+			if sqlContainsIdentifier(text, info.Name) {
+				needed[info.Name] = info
+				queue = append(queue, info)
+			}
 		}
 	}
 	if len(needed) == 0 {
-		return text, false
-	}
-	if r.inlineTransparent {
-		if inlined, ok := r.tryInlineTransparentViewLocked(text); ok {
-			return inlined, true
-		}
+		return nil, nil, nil
 	}
 	for head := 0; head < len(queue); head++ {
 		cur := queue[head]
+		if cur.Materialized {
+			if !cur.Populated && !allowUnpopulated {
+				return nil, nil, fmt.Errorf(
+					"%w: materialized view %q has not been populated",
+					driver.ErrMaterializedViewNotPopulated, cur.Name,
+				)
+			}
+			if cur.BackingTable == "" && !allowUnpopulated {
+				return nil, nil, fmt.Errorf(
+					"%w: materialized view %q has no backing storage",
+					driver.ErrMaterializedViewNotPopulated, cur.Name,
+				)
+			}
+			// Populated materialized views read directly from their backing table;
+			// do not traverse their defining query's dependencies at read time.
+			continue
+		}
+		var subParser sqlast.Parser
+		var subParsed sqlast.Statement
+		if err := subParser.ParseStatement(&subParsed, cur.Query); err == nil && subParsed.Kind == sqlast.KindSelect && subParsed.Select != nil {
+			for _, refName := range coordinatorPhysicalTables(subParsed.Select) {
+				if refName == cur.Name {
+					continue
+				}
+				if _, seen := needed[refName]; seen {
+					continue
+				}
+				if candidate, ok := r.views[refName]; ok {
+					needed[candidate.Name] = candidate
+					queue = append(queue, candidate)
+				}
+			}
+			continue
+		}
 		for _, candidate := range r.views {
 			if candidate.Name == cur.Name {
 				continue
@@ -516,6 +731,31 @@ func (r *distributedViewRegistry) expandViewSQL(text string) (string, bool) {
 				needed[candidate.Name] = candidate
 				queue = append(queue, candidate)
 			}
+		}
+	}
+	return needed, queue, nil
+}
+
+func (r *distributedViewRegistry) expandViewAndMatViewSQLWithOptions(
+	text string,
+	tree *sqlast.SelectStmt,
+	allowUnpopulated bool,
+) (string, bool, error) {
+	if !r.hasAny() {
+		return text, false, nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	needed, _, err := r.collectReferencedViewsLocked(text, tree, allowUnpopulated)
+	if err != nil {
+		return "", false, err
+	}
+	if len(needed) == 0 {
+		return text, false, nil
+	}
+	if r.inlineTransparent {
+		if inlined, ok := r.tryInlineTransparentViewLocked(text, allowUnpopulated); ok {
+			return inlined, true, nil
 		}
 	}
 	// Topological sort (dependencies before dependents) with deterministic
@@ -534,12 +774,14 @@ func (r *distributedViewRegistry) expandViewSQL(text string) (string, bool) {
 		}
 		state[name] = 1
 		info := needed[name]
-		for _, dep := range names {
-			if dep == name {
-				continue
-			}
-			if sqlContainsIdentifier(info.Query, dep) {
-				visit(dep)
+		if !info.Materialized {
+			for _, dep := range names {
+				if dep == name {
+					continue
+				}
+				if sqlContainsIdentifier(info.Query, dep) {
+					visit(dep)
+				}
 			}
 		}
 		state[name] = 2
@@ -566,12 +808,32 @@ func (r *distributedViewRegistry) expandViewSQL(text string) (string, bool) {
 			b.WriteString("ANALYZE ")
 		}
 	}
-	b.WriteString("WITH ")
+	hasLeadingWith := len(trimmed) >= 4 && strings.EqualFold(trimmed[:4], "WITH") && (len(trimmed) == 4 || !isIdentByte(trimmed[4]))
+	hasRecursive := false
+	afterWith := ""
+	if hasLeadingWith {
+		afterWith = strings.TrimSpace(trimmed[4:])
+		if len(afterWith) >= 9 && strings.EqualFold(afterWith[:9], "RECURSIVE") && (len(afterWith) == 9 || !isIdentByte(afterWith[9])) {
+			hasRecursive = true
+			afterWith = strings.TrimSpace(afterWith[9:])
+		}
+	}
+	if hasRecursive {
+		b.WriteString("WITH RECURSIVE ")
+	} else {
+		b.WriteString("WITH ")
+	}
 	for i, v := range referenced {
 		if i > 0 {
 			b.WriteString(", ")
 		}
 		b.WriteString(quoteSQLIdentifier(v.Name))
+		if v.Materialized {
+			b.WriteString(" AS (")
+			b.WriteString(buildMatViewReadQuery(v))
+			b.WriteByte(')')
+			continue
+		}
 		if len(v.Columns) > 0 {
 			b.WriteByte('(')
 			for ci, col := range v.Columns {
@@ -586,14 +848,14 @@ func (r *distributedViewRegistry) expandViewSQL(text string) (string, bool) {
 		b.WriteString(v.Query)
 		b.WriteByte(')')
 	}
-	if len(trimmed) >= 4 && strings.EqualFold(trimmed[:4], "WITH") && (len(trimmed) == 4 || !isIdentByte(trimmed[4])) {
+	if hasLeadingWith {
 		b.WriteString(", ")
-		b.WriteString(strings.TrimSpace(trimmed[4:]))
+		b.WriteString(afterWith)
 	} else {
 		b.WriteByte(' ')
 		b.WriteString(trimmed)
 	}
-	return b.String(), true
+	return b.String(), true, nil
 }
 
 func extractCreateViewQuery(text string, stmt *sqlast.CreateViewStmt) string {
@@ -641,7 +903,7 @@ type sqlTextEdit struct {
 // underlying physical table. It returns ("", false) whenever any soundness
 // precondition is not met, causing expandViewSQL to fall back to WITH CTE
 // expansion.
-func (r *distributedViewRegistry) tryInlineTransparentViewLocked(text string) (string, bool) {
+func (r *distributedViewRegistry) tryInlineTransparentViewLocked(text string, allowUnpopulated bool) (string, bool) {
 	var parser sqlast.Parser
 	var parsed sqlast.Statement
 	if err := parser.ParseStatement(&parsed, text); err != nil {
@@ -673,7 +935,7 @@ func (r *distributedViewRegistry) tryInlineTransparentViewLocked(text string) (s
 	}
 
 	visited := make(map[string]struct{}, 4)
-	resolved, ok := r.peelTransparentViewLocked(viewName, outerAlias, visited, 0)
+	resolved, ok := r.peelTransparentViewLocked(viewName, outerAlias, visited, 0, allowUnpopulated)
 	if !ok || resolved.baseTable == "" {
 		return "", false
 	}
@@ -798,6 +1060,7 @@ func (r *distributedViewRegistry) peelTransparentViewLocked(
 	outerAlias string,
 	visited map[string]struct{},
 	depth int,
+	allowUnpopulated bool,
 ) (resolvedTransparentView, bool) {
 	if depth >= maxTransparentViewDepth {
 		return resolvedTransparentView{}, false
@@ -808,6 +1071,23 @@ func (r *distributedViewRegistry) peelTransparentViewLocked(
 	info, ok := r.views[viewName]
 	if !ok {
 		return resolvedTransparentView{}, false
+	}
+	if info.Materialized {
+		if (!info.Populated && !allowUnpopulated) || info.BackingTable == "" || len(info.Outputs) == 0 {
+			return resolvedTransparentView{}, false
+		}
+		cols := make([]transparentViewColumn, len(info.Outputs))
+		for i, outName := range info.Outputs {
+			cols[i] = transparentViewColumn{
+				exposedName: outName,
+				baseColumn:  outName,
+			}
+		}
+		return resolvedTransparentView{
+			baseTable:  info.BackingTable,
+			isWildcard: false,
+			columns:    cols,
+		}, true
 	}
 	visited[viewName] = struct{}{}
 	defer delete(visited, viewName)
@@ -829,7 +1109,7 @@ func (r *distributedViewRegistry) peelTransparentViewLocked(
 	var base resolvedTransparentView
 	if _, isNestedView := r.views[sourceName]; isNestedView {
 		var nestedOK bool
-		base, nestedOK = r.peelTransparentViewLocked(sourceName, outerAlias, visited, depth+1)
+		base, nestedOK = r.peelTransparentViewLocked(sourceName, outerAlias, visited, depth+1, allowUnpopulated)
 		if !nestedOK {
 			return resolvedTransparentView{}, false
 		}

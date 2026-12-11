@@ -89,12 +89,16 @@ type IndexInfo struct {
 // storage with the catalog, so a caller may hold it across later DDL without
 // observing mutation. This is a cold-path read for introspection; it is not
 // allocation-free and is not meant to sit on a query path.
-// A ViewInfo describes one cataloged read-only SQL view.
+// A ViewInfo describes one cataloged read-only SQL view or distributed
+// materialized view descriptor.
 type ViewInfo struct {
-	Name    string
-	Query   string
-	Columns []string
-	Outputs []string
+	Name         string
+	Query        string
+	Columns      []string
+	Outputs      []string
+	Materialized bool
+	Populated    bool
+	BackingTable string
 }
 
 // Views returns the cataloged SQL views sorted by name.

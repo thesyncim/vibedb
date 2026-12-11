@@ -49,3 +49,52 @@ func TestVirtualCatalogTablesQueryParsingAndRows(t *testing.T) {
 		t.Fatal("ordinary table users was intercepted by virtual catalog shim")
 	}
 }
+
+func TestVirtualCatalogMatViewsAndPGClassClusterSnapshot(t *testing.T) {
+	tables := []sqldriver.TableInfo{
+		{
+			Name:       "orders",
+			PrimaryKey: "/id",
+			Columns: []sqldriver.ColumnInfo{
+				{Path: "/id", Types: sqlast.TypeInteger, Required: true},
+			},
+		},
+		{
+			Name: "mv_orders",
+			Columns: []sqldriver.ColumnInfo{
+				{Path: "/id", Types: sqlast.TypeAny},
+				{Path: "/total", Types: sqlast.TypeAny},
+			},
+			Indexes: []sqldriver.IndexInfo{
+				{Name: "idx_mv_orders_id", Paths: []string{"/id"}},
+			},
+			MaterializedView: &sqldriver.MaterializedViewInfo{
+				Query:     "SELECT id, amount AS total FROM orders",
+				Outputs:   []string{"id", "total"},
+				Populated: true,
+			},
+		},
+	}
+	views := []sqldriver.ViewInfo{
+		{Name: "v_orders", Query: "SELECT id FROM orders"},
+	}
+
+	parsed, ok := parseVirtualCatalogQuery(`SELECT schemaname, matviewname, hasindexes, ispopulated, definition FROM pg_catalog.pg_matviews`)
+	if !ok {
+		t.Fatal("parseVirtualCatalogQuery(pg_matviews) = false")
+	}
+	cols, rows := buildVirtualCatalogRows(parsed.table, "app", "postgres", tables, views)
+	if len(cols) != 7 || len(rows) != 1 {
+		t.Fatalf("pg_matviews cols=%d rows=%d, want 7 cols and 1 row", len(cols), len(rows))
+	}
+	if *rows[0][0] != "public" || *rows[0][1] != "mv_orders" || *rows[0][4] != "true" || *rows[0][5] != "true" ||
+		*rows[0][6] != "SELECT id, amount AS total FROM orders" {
+		t.Fatalf("unexpected pg_matviews row: %+v", rows[0])
+	}
+
+	// pg_tables excludes mv_orders while keeping orders.
+	_, tblRows := buildVirtualCatalogRows("pg_tables", "app", "postgres", tables, views)
+	if len(tblRows) != 1 || *tblRows[0][1] != "orders" {
+		t.Fatalf("pg_tables = %+v, want only orders", tblRows)
+	}
+}

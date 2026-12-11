@@ -168,7 +168,7 @@ func startLiveRF3BundleShardGroup(
 				TxnLimits: durable.TxnLimits{MaxCollections: 8, MaxDocuments: 2048, MaxBytes: 64 << 20},
 				Placement: sqldriver.ReplicatedPlacementProfile{
 					Format:        sqldriver.ReplicatedPlacementProfileFormat,
-					ShardKey:      "/id",
+					ShardKey:      base.UserPrimaryKey,
 					TupleVersion:  distribution.CurrentTupleVersion,
 					MapperVersion: distribution.NativeMapperVersion,
 					Range:         spec.keyRange,
@@ -523,7 +523,7 @@ func startLiveRF3BundleShardGroup(
 	g.profile = ReplicatedTableProfile{
 		Table:               spec.baseTable,
 		Relation:            1,
-		PrimaryKey:          "/id",
+		PrimaryKey:          g.bases[0].UserPrimaryKey,
 		SchemaGeneration:    auth0.SchemaGeneration,
 		LogicalSchemaDigest: replication.Digest{10},
 		MaxKeyBytes:         256,
