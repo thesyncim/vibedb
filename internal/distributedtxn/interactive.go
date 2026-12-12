@@ -620,6 +620,7 @@ func (c *InteractiveCoordinator) ReapExpiredContext(ctx context.Context, now tim
 				slices.Sort(dirtyGroups)
 			}
 		}
+		lockedGroups := tx.collectLockedGroupsLocked(nil)
 		tx.clearLocalStateLocked()
 		tx.state.Store(uint32(txnExpired))
 		c.unregisterActive(tx.id)
@@ -627,6 +628,9 @@ func (c *InteractiveCoordinator) ReapExpiredContext(ctx context.Context, now tim
 
 		if len(dirtyGroups) > 0 {
 			_ = c.resolveAllParticipants(ctx, dirtyGroups, tx.id, hlc.Timestamp{}, false)
+		}
+		if len(lockedGroups) > 0 {
+			c.releaseAllRowLocks(ctx, lockedGroups, tx.id)
 		}
 		c.cleanupParticipantTxn(tx.id)
 		c.reapedCount.Add(1)
@@ -1120,6 +1124,7 @@ type savepointEntry struct {
 	name        string
 	writeLogLen int
 	readLogLen  int
+	lockLogLen  int
 }
 
 const txnGroupLinearThreshold = 16
@@ -1131,6 +1136,9 @@ type txnGroupState struct {
 	writeMap     map[string]int
 	reads        []arenaSpan
 	readMap      map[string]int
+	locks        []stagedRowLock
+	activeLocks  int
+	lockMap      map[string]int
 }
 
 func (g *txnGroupState) reset() {
@@ -1148,6 +1156,12 @@ func (g *txnGroupState) reset() {
 		clear(g.readMap)
 		g.readMap = nil
 	}
+	g.locks = g.locks[:0]
+	g.activeLocks = 0
+	if g.lockMap != nil {
+		clear(g.lockMap)
+		g.lockMap = nil
+	}
 }
 
 type txnWorkspace struct {
@@ -1155,6 +1169,7 @@ type txnWorkspace struct {
 	groups          []txnGroupState
 	writeLog        []writeLogEntry
 	readLog         []readLogEntry
+	lockLog         []lockLogEntry
 	savepoints      []savepointEntry
 	intentsBuf      []WriteIntent
 	readKeysBuf     [][]byte
@@ -1184,6 +1199,11 @@ func (ws *txnWorkspace) reset() {
 		ws.readLog = nil
 	} else {
 		ws.readLog = ws.readLog[:0]
+	}
+	if cap(ws.lockLog) > 256 {
+		ws.lockLog = nil
+	} else {
+		ws.lockLog = ws.lockLog[:0]
 	}
 	clear(ws.savepoints)
 	if cap(ws.savepoints) > 32 {
@@ -1326,6 +1346,7 @@ type InteractiveTxn struct {
 
 	writeKeys  int
 	readKeys   int
+	lockKeys   int
 	writeBytes int64
 }
 
@@ -1411,10 +1432,10 @@ func (t *InteractiveTxn) Isolation() IsolationLevel {
 }
 
 // IsClean reports whether the transaction is active and has neither staged
-// writes nor recorded reads.
+// writes, recorded reads, nor active row locks.
 func (t *InteractiveTxn) IsClean() bool {
 	t.mu.Lock()
-	clean := txnLifecycleState(t.state.Load()) == txnActive && t.writeKeys == 0 && t.readKeys == 0
+	clean := txnLifecycleState(t.state.Load()) == txnActive && t.writeKeys == 0 && t.readKeys == 0 && t.lockKeys == 0
 	t.mu.Unlock()
 	return clean
 }
@@ -2011,6 +2032,7 @@ func (t *InteractiveTxn) Savepoint(name string) error {
 		name:        name,
 		writeLogLen: len(ws.writeLog),
 		readLogLen:  len(ws.readLog),
+		lockLogLen:  len(ws.lockLog),
 	})
 	return nil
 }
@@ -2083,9 +2105,23 @@ func (t *InteractiveTxn) RollbackTo(name string) error {
 	}
 	ws.readLog = ws.readLog[:sp.readLogLen]
 
+	// Undo row locks acquired after sp.lockLogLen.
+	releaseBatches := t.undoLocksToLocked(sp.lockLogLen)
+	txnID := t.id
+
 	// Keep sp itself active; discard nested savepoints after idx.
 	clear(ws.savepoints[idx+1:])
 	ws.savepoints = ws.savepoints[:idx+1]
+
+	if len(releaseBatches) > 0 {
+		if locker, ok := t.coord.cfg.Participants.(ParticipantRowLocker); ok {
+			t.mu.Unlock()
+			for _, batch := range releaseBatches {
+				_ = locker.ReleaseRowLocks(context.Background(), batch.groupID, txnID, batch.keys)
+			}
+			t.mu.Lock()
+		}
+	}
 	return nil
 }
 
@@ -2125,18 +2161,25 @@ func (t *InteractiveTxn) ReleaseSavepoint(name string) error {
 // Rolling back an already-aborted transaction is idempotent.
 func (t *InteractiveTxn) Rollback(ctx context.Context) error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 
 	switch txnLifecycleState(t.state.Load()) {
 	case txnAborted, txnExpired:
+		t.mu.Unlock()
 		return nil
 	case txnCommitted, txnCommitting:
+		t.mu.Unlock()
 		return ErrTxnClosed
 	default:
+		lockedGroups := t.collectLockedGroupsLocked(nil)
+		txnID := t.id
 		t.clearLocalStateLocked()
 		t.state.Store(uint32(txnAborted))
-		t.coord.unregisterActive(t.id)
-		t.coord.cleanupParticipantTxn(t.id)
+		t.coord.unregisterActive(txnID)
+		t.mu.Unlock()
+		if len(lockedGroups) > 0 {
+			t.coord.releaseAllRowLocks(ctx, lockedGroups, txnID)
+		}
+		t.coord.cleanupParticipantTxn(txnID)
 		return nil
 	}
 }
@@ -2149,6 +2192,7 @@ func (t *InteractiveTxn) clearLocalStateLocked() {
 	}
 	t.writeKeys = 0
 	t.readKeys = 0
+	t.lockKeys = 0
 	t.writeBytes = 0
 }
 
@@ -2169,11 +2213,15 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	t.state.Store(uint32(txnCommitting))
 	t.touchActivityLocked()
 	defer t.coord.unregisterActive(t.id)
+	lockedGroups := t.collectLockedGroupsLocked(nil)
 
 	// Read-only fast path: MVCC snapshot consistency was already enforced on every Read.
 	if t.writeKeys == 0 || t.ws == nil {
 		t.clearLocalStateLocked()
 		t.state.Store(uint32(txnCommitted))
+		if len(lockedGroups) > 0 {
+			t.coord.releaseAllRowLocks(ctx, lockedGroups, t.id)
+		}
 		t.coord.cleanupParticipantTxn(t.id)
 		return t.readCut.ReadTS, nil
 	}
@@ -2225,6 +2273,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 				if err == nil {
 					t.clearLocalStateLocked()
 					t.state.Store(uint32(txnCommitted))
+					t.coord.releaseRowLocksNotIn(ctx, lockedGroups, dirtyGroups, t.id)
 					return commitTS, nil
 				}
 				if nextTS, retry, resolveErr := t.handleSingleGroupConflictLocked(ctx, gid, err, commitTS, &intentRetries, maxIntentRetries, &tsBumps); resolveErr != nil {
@@ -2236,6 +2285,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 				t.observeConflictError(err)
 				t.clearLocalStateLocked()
 				t.state.Store(uint32(txnAborted))
+				t.coord.releaseAllRowLocks(ctx, lockedGroups, t.id)
 				return hlc.Timestamp{}, err
 			}
 		}
@@ -2260,6 +2310,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	if err := t.coord.cfg.Decisions.PutDecision(ctx, pendingRec); err != nil {
 		t.clearLocalStateLocked()
 		t.state.Store(uint32(txnAborted))
+		t.coord.releaseAllRowLocks(ctx, lockedGroups, t.id)
 		t.coord.cleanupParticipantTxn(t.id)
 		return hlc.Timestamp{}, err
 	}
@@ -2299,6 +2350,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		}
 		t.clearLocalStateLocked()
 		t.state.Store(uint32(txnAborted))
+		t.coord.releaseAllRowLocks(cleanupCtx, lockedGroups, t.id)
 		return hlc.Timestamp{}, phase1Err
 	}
 
@@ -2329,6 +2381,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 				}
 				t.clearLocalStateLocked()
 				t.state.Store(uint32(txnAborted))
+				t.coord.releaseAllRowLocks(cleanupCtx, lockedGroups, t.id)
 				return hlc.Timestamp{}, err
 			}
 			if !errors.Is(abortErr, ErrDecisionConflict) {
@@ -2336,6 +2389,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 				// Leave intents intact for RecoverTransaction to resolve deterministically.
 				t.clearLocalStateLocked()
 				t.state.Store(uint32(txnAborted))
+				t.coord.releaseAllRowLocks(cleanupCtx, lockedGroups, t.id)
 				return hlc.Timestamp{}, errors.Join(ErrCommitOutcomeUnknown, err)
 			}
 		}
@@ -2350,6 +2404,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 				}
 				t.clearLocalStateLocked()
 				t.state.Store(uint32(txnCommitted))
+				t.coord.releaseRowLocksNotIn(cleanupCtx, lockedGroups, dirtyGroups, t.id)
 				return existing.CommitTS, nil
 			case TxnDecisionAborted:
 				confirmedAborted = true
@@ -2361,6 +2416,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		// If GetDecision failed or status was not terminal, leave intents intact for RecoverTransaction.
 		t.clearLocalStateLocked()
 		t.state.Store(uint32(txnAborted))
+		t.coord.releaseAllRowLocks(cleanupCtx, lockedGroups, t.id)
 		if !confirmedAborted {
 			return hlc.Timestamp{}, errors.Join(ErrCommitOutcomeUnknown, err)
 		}
@@ -2375,6 +2431,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	}
 	t.clearLocalStateLocked()
 	t.state.Store(uint32(txnCommitted))
+	t.coord.releaseRowLocksNotIn(resolveCtx, lockedGroups, dirtyGroups, t.id)
 	return commitTS, nil
 }
 

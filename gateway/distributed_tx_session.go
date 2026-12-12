@@ -8,6 +8,7 @@ import (
 	"hash/fnv"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -198,6 +199,66 @@ func (a *ShardParticipantAdapter) CleanupTxn(txnID uint64) {
 	}
 }
 
+// AcquireRowLocks forwards distributed row-lock acquisition to the wrapped store.
+func (a *ShardParticipantAdapter) AcquireRowLocks(
+	ctx context.Context,
+	groupID uint64,
+	txnID uint64,
+	ownerTS hlc.Timestamp,
+	req distributedtxn.RowLockAcquireRequest,
+) (distributedtxn.RowLockResult, error) {
+	if locker, ok := a.Store.(distributedtxn.ParticipantRowLocker); ok {
+		return locker.AcquireRowLocks(ctx, groupID, txnID, ownerTS, req)
+	}
+	return distributedtxn.RowLockResult{}, fmt.Errorf("gateway: participant store %T does not implement ParticipantRowLocker", a.Store)
+}
+
+// ReleaseRowLocks forwards distributed row-lock release to the wrapped store.
+func (a *ShardParticipantAdapter) ReleaseRowLocks(
+	ctx context.Context,
+	groupID uint64,
+	txnID uint64,
+	keys [][]byte,
+) error {
+	if locker, ok := a.Store.(distributedtxn.ParticipantRowLocker); ok {
+		return locker.ReleaseRowLocks(ctx, groupID, txnID, keys)
+	}
+	return nil
+}
+
+// RenewRowLocks forwards distributed row-lock lease renewal to the wrapped store.
+func (a *ShardParticipantAdapter) RenewRowLocks(
+	ctx context.Context,
+	groupID uint64,
+	txnID uint64,
+	leaseTTL time.Duration,
+) (bool, error) {
+	if locker, ok := a.Store.(distributedtxn.ParticipantRowLocker); ok {
+		return locker.RenewRowLocks(ctx, groupID, txnID, leaseTTL)
+	}
+	return true, nil
+}
+
+// VerifyRowLocks forwards distributed row-lock verification to the wrapped store.
+func (a *ShardParticipantAdapter) VerifyRowLocks(
+	ctx context.Context,
+	groupID uint64,
+	txnID uint64,
+	keys [][]byte,
+) (distributedtxn.RowLockResult, error) {
+	if locker, ok := a.Store.(distributedtxn.ParticipantRowLocker); ok {
+		return locker.VerifyRowLocks(ctx, groupID, txnID, keys)
+	}
+	return distributedtxn.RowLockResult{}, fmt.Errorf("gateway: participant store %T does not implement ParticipantRowLocker", a.Store)
+}
+
+// RecordLockedPreimage forwards post-lock preimage recording when supported.
+func (a *ShardParticipantAdapter) RecordLockedPreimage(groupID uint64, txnID uint64, key []byte, found bool, val []byte) {
+	if rec, ok := a.Store.(lockedPreimageRecorder); ok {
+		rec.RecordLockedPreimage(groupID, txnID, key, found, val)
+	}
+}
+
 // DistributedTxSession binds one active interactive distributed SQL transaction
 // to a gateway Executor's shard catalog and a distributedtxn.InteractiveCoordinator.
 type DistributedTxSession struct {
@@ -206,7 +267,21 @@ type DistributedTxSession struct {
 	txn            *distributedtxn.InteractiveTxn
 	readOnly       bool
 	isolation      driver.IsolationLevel
+	lockTimeout    time.Duration
 	savepointNames []string
+
+	renewMu     sync.Mutex
+	renewCancel context.CancelFunc
+	renewDone   chan struct{}
+}
+
+// SetLockTimeout configures the per-statement row-lock wait timeout (PostgreSQL lock_timeout).
+// A duration <= 0 disables the explicit lock timeout (waiting until unlocked or ctx cancels).
+func (s *DistributedTxSession) SetLockTimeout(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.lockTimeout = d
 }
 
 // IsClean reports whether the session's transaction is active and has neither
@@ -343,6 +418,7 @@ func (s *DistributedTxSession) Commit(ctx context.Context) (hlc.Timestamp, error
 	if s == nil || s.txn == nil {
 		return hlc.Timestamp{}, driver.ErrNoTransaction
 	}
+	s.stopLeaseRenewer()
 	ts, err := s.txn.Commit(ctx)
 	s.savepointNames = nil
 	if err != nil {
@@ -359,6 +435,7 @@ func (s *DistributedTxSession) Rollback(ctx context.Context) error {
 	if s == nil || s.txn == nil {
 		return nil
 	}
+	s.stopLeaseRenewer()
 	s.savepointNames = nil
 	return wrapDistributedTxError(s.txn.Rollback(ctx))
 }
@@ -366,6 +443,20 @@ func (s *DistributedTxSession) Rollback(ctx context.Context) error {
 func wrapDistributedTxError(err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, distributedtxn.ErrDeadlockDetected) || errors.Is(err, driver.ErrDeadlockDetected) {
+		var diag *driver.DeadlockDetectedError
+		if errors.As(err, &diag) {
+			return err
+		}
+		return errors.Join(&driver.DeadlockDetectedError{}, err)
+	}
+	if errors.Is(err, distributedtxn.ErrRowLocked) || errors.Is(err, driver.ErrLockNotAvailable) {
+		var diag *driver.LockNotAvailableError
+		if errors.As(err, &diag) {
+			return err
+		}
+		return errors.Join(&driver.LockNotAvailableError{}, err)
 	}
 	if errors.Is(err, distributedtxn.ErrWriteConflict) ||
 		errors.Is(err, distributedtxn.ErrSerializationFailure) ||
@@ -1453,6 +1544,9 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 	args []any,
 	execOpts query.ExecOptions,
 ) (query.Cursor, *query.Exec, distributedTxQueryStats, error) {
+	if tree != nil && tree.LockMode != sqlast.RowLockNone {
+		return s.queryPreparedLockedIntoExec(ctx, compiled, tree, args, execOpts)
+	}
 	if s == nil || s.txn == nil {
 		return query.Cursor{}, nil, distributedTxQueryStats{}, driver.ErrNoTransaction
 	}

@@ -212,7 +212,28 @@ var (
 	// refusal when a target row is locked by another transaction
 	// (PostgreSQL SQLSTATE 55P03).
 	ErrLockNotAvailable = errors.New("vibedb: could not obtain lock on row")
+	// ErrDeadlockDetected reports a row-lock deadlock or Wait-Die abort
+	// (PostgreSQL SQLSTATE 40P01).
+	ErrDeadlockDetected = errors.New("vibedb: deadlock detected")
 )
+
+// DeadlockDetectedError is a typed deadlock refusal carrying PostgreSQL
+// SQLSTATE 40P01 (deadlock_detected) and unwrapping to ErrDeadlockDetected.
+type DeadlockDetectedError struct {
+	Detail string
+}
+
+func (e *DeadlockDetectedError) Error() string {
+	if e == nil || e.Detail == "" {
+		return ErrDeadlockDetected.Error()
+	}
+	return fmt.Sprintf("%v: %s", ErrDeadlockDetected, e.Detail)
+}
+
+func (e *DeadlockDetectedError) Unwrap() error { return ErrDeadlockDetected }
+
+// SQLState returns PostgreSQL SQLSTATE 40P01 (deadlock_detected).
+func (e *DeadlockDetectedError) SQLState() string { return "40P01" }
 
 // LockNotAvailableError is a typed row-lock refusal carrying PostgreSQL
 // SQLSTATE 55P03 (lock_not_available) and unwrapping to ErrLockNotAvailable.

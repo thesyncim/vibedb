@@ -170,6 +170,10 @@ const (
 	// ledger group after a leader ReadIndex barrier. It is a
 	// transaction-recovery read under CapabilityTransactionRecovery.
 	ReplicatedOpenRequestScan
+	// ReplicatedRowLock acquires, releases, renews, or verifies shard-leader
+	// pessimistic row locks (SELECT ... FOR UPDATE/SHARE) under a leader
+	// linearizability fence.
+	ReplicatedRowLock
 )
 
 // ReplicatedTransactionReadKind is the complete RF3 recovery-read surface.
@@ -240,6 +244,7 @@ type ReplicatedRequest struct {
 	MaxValueBytes  uint32
 	BatchRead      []byte
 	Query          []byte
+	RowLock        []byte
 	// Continuation is an outer, connection-bound drain proof. It never
 	// changes the inner command/query bytes and is omitted on the ordinary
 	// Active path.
@@ -289,6 +294,7 @@ const (
 	ReplicatedReadBarrierResult
 	ReplicatedExecutionPinScanResult
 	ReplicatedOpenRequestScanResult
+	ReplicatedRowLockResult
 )
 
 // ReplicatedRefusalCode is a closed diagnostic class. Deterministic state-
@@ -336,6 +342,14 @@ const (
 	// It is distinct from ReplicatedRefusalAdmissionBound, which is
 	// backpressure: the proposer re-reads the pin instead of waiting.
 	ReplicatedRefusalExecutionPinRefused
+	// ReplicatedRefusalRowLocked is the pre-admission refusal of a NOWAIT or
+	// lock-timeout-expired row lock acquisition or proposal write gate
+	// (PostgreSQL SQLSTATE 55P03). Nothing entered Raft.
+	ReplicatedRefusalRowLocked
+	// ReplicatedRefusalDeadlock is the pre-admission refusal of a row lock
+	// acquisition or proposal write gate aborted by local cycle detection or
+	// cross-shard Wait-Die deadlock prevention (PostgreSQL SQLSTATE 40P01).
+	ReplicatedRefusalDeadlock
 )
 
 // ResourcePressure reports whether code is a state-free resource refusal:
@@ -393,7 +407,7 @@ func (f *FrameEncoder) EncodeReplicatedRequest(w io.Writer, request *ReplicatedR
 	if w == nil || !validReplicatedRequest(request) {
 		return ErrReplicatedWire
 	}
-	payloadHint := len(request.Command) + len(request.Key) + len(request.BatchRead) + len(request.Query) + 16
+	payloadHint := len(request.Command) + len(request.Key) + len(request.BatchRead) + len(request.Query) + len(request.RowLock) + 16
 	if request.Operation == ReplicatedMembership {
 		payloadHint += 65
 	}
@@ -435,6 +449,8 @@ func (f *FrameEncoder) EncodeReplicatedRequest(w io.Writer, request *ReplicatedR
 		encodeReplicatedExecutionPinScan(&e, request.ExecutionPinScan)
 	case ReplicatedOpenRequestScan:
 		encodeReplicatedOpenRequestScan(&e, request.OpenRequestScan)
+	case ReplicatedRowLock:
+		e.bytes(request.RowLock)
 	}
 	if request.Continuation != nil {
 		encodeFrontendContinuation(&e, request.Continuation)
@@ -534,6 +550,10 @@ func ReplicatedRequestFrameBytes(request *ReplicatedRequest) (int, error) {
 		if err := add(8); err != nil {
 			return 0, err
 		}
+	case ReplicatedRowLock:
+		if err := addBytes(request.RowLock); err != nil {
+			return 0, err
+		}
 	}
 	if err := add(frontendContinuationTailBytes(request)); err != nil {
 		return 0, err
@@ -592,6 +612,8 @@ func (f *FrameEncoder) EncodeReplicatedRequestBorrowed(w io.Writer, request *Rep
 		payload = request.BatchRead
 	case ReplicatedQueryLeader:
 		payload = request.Query
+	case ReplicatedRowLock:
+		payload = request.RowLock
 	}
 	var scratch *replicatedBorrowedScratch
 	var e encbuf
@@ -654,6 +676,8 @@ func (f *FrameEncoder) EncodeReplicatedRequestBorrowed(w io.Writer, request *Rep
 	case ReplicatedOpenRequestScan:
 		encodeReplicatedOpenRequestScan(&e, request.OpenRequestScan)
 		tag = tagReplicatedOpenRequestScan
+	case ReplicatedRowLock:
+		e.u32(uint32(len(payload)))
 	}
 	var continuation encbuf
 	if request.Continuation != nil {
@@ -743,7 +767,8 @@ func replicatedRequestHasPayload(request *ReplicatedRequest) bool {
 	return len(request.Command) != 0 ||
 		len(request.Key) != 0 ||
 		len(request.BatchRead) != 0 ||
-		len(request.Query) != 0
+		len(request.Query) != 0 ||
+		len(request.RowLock) != 0
 }
 
 func detachReplicatedRequestPayloads(request *ReplicatedRequest) {
@@ -758,6 +783,9 @@ func detachReplicatedRequestPayloads(request *ReplicatedRequest) {
 	}
 	if len(request.Query) != 0 {
 		request.Query = detachReplicatedPayload(request.Query)
+	}
+	if len(request.RowLock) != 0 {
+		request.RowLock = detachReplicatedPayload(request.RowLock)
 	}
 }
 
@@ -873,6 +901,8 @@ func decodeReplicatedRequestInto(
 		request.ExecutionPinScan = decodeReplicatedExecutionPinScan(&d)
 	case ReplicatedOpenRequestScan:
 		request.OpenRequestScan = decodeReplicatedOpenRequestScan(&d)
+	case ReplicatedRowLock:
+		request.RowLock = d.slice()
 	}
 	if len(d.b) != 0 {
 		if len(d.b) != continuationEnvelopeBytes {
@@ -891,6 +921,7 @@ func decodeReplicatedRequestInto(
 	request.Key = clipReplicatedPayload(request.Key)
 	request.BatchRead = clipReplicatedPayload(request.BatchRead)
 	request.Query = clipReplicatedPayload(request.Query)
+	request.RowLock = clipReplicatedPayload(request.RowLock)
 	if !validReplicatedRequest(request) {
 		if budget != nil {
 			budget.release(charged)
@@ -1457,6 +1488,8 @@ func maximumReplicatedResponseBodyValidated(request *ReplicatedRequest) (int, er
 	case ReplicatedOpenRequestScan:
 		return replicatedReadResponseFixedBodyBytes + ReplicatedOpenRequestScanValueHeaderBytes +
 			int(request.OpenRequestScan.Limit)*requestledger.OpenRequestBytes, nil
+	case ReplicatedRowLock:
+		return replicatedReadResponseFixedBodyBytes + MaxReplicatedRowLockResultBytes, nil
 	default:
 		return 0, ErrReplicatedWire
 	}
@@ -1696,6 +1729,9 @@ func validReplicatedRequest(request *ReplicatedRequest) bool {
 	if request.Operation != ReplicatedReadBatchLeader && len(request.BatchRead) != 0 {
 		return false
 	}
+	if request.Operation != ReplicatedRowLock && len(request.RowLock) != 0 {
+		return false
+	}
 	if request.Operation != ReplicatedExecutionPinRead &&
 		request.ExecutionPinRead != (ReplicatedExecutionPinReadRequest{}) {
 		return false
@@ -1868,6 +1904,17 @@ func validReplicatedRequest(request *ReplicatedRequest) bool {
 			request.MaxValueBytes == 0 &&
 			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
 			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{})
+	case ReplicatedRowLock:
+		_, lockErr := OpenReplicatedRowLockRequest(request.RowLock)
+		return (request.Capability == 0 || request.Capability == serviceauthz.CapabilityDataWrite ||
+			request.Capability == serviceauthz.CapabilityDataRead) &&
+			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
+			request.Membership == (ReplicatedMembershipRequest{}) && request.Relation == 0 &&
+			len(request.Key) == 0 && len(request.BatchRead) == 0 && request.MinimumApplied == 0 &&
+			request.MaxValueBytes == 0 &&
+			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
+			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{}) &&
+			lockErr == nil
 	default:
 		return false
 	}
@@ -2057,7 +2104,9 @@ func validReplicatedResponse(response *ReplicatedResponse) bool {
 			return response.HasState && response.RequestDigest != ([sha256.Size]byte{}) &&
 				response.Outcome == (raftserve.Outcome{Code: raftserve.OutcomeRetryRetired})
 		}
-		if response.Refusal == ReplicatedRefusalExecutionPinRefused {
+		if response.Refusal == ReplicatedRefusalExecutionPinRefused ||
+			response.Refusal == ReplicatedRefusalRowLocked ||
+			response.Refusal == ReplicatedRefusalDeadlock {
 			return response.HasState && response.RequestDigest == ([sha256.Size]byte{}) &&
 				response.Outcome == (raftserve.Outcome{})
 		}
@@ -2144,6 +2193,12 @@ func validReplicatedResponse(response *ReplicatedResponse) bool {
 			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
 			response.ReadApplied != 0 && response.State.Commit >= response.ReadApplied &&
 			response.State.LeaderID == response.State.Fence.MemberID && len(response.Value) == 0
+	case ReplicatedRowLockResult:
+		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
+			response.RequestDigest == ([sha256.Size]byte{}) &&
+			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
+			response.ReadApplied != 0 && response.State.Commit >= response.ReadApplied &&
+			validReplicatedRowLockResultValue(response.Value)
 	default:
 		return false
 	}

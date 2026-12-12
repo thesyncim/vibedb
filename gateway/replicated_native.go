@@ -24,6 +24,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	"github.com/thesyncim/vibedb/sql/driver"
 )
 
 const (
@@ -1320,6 +1321,12 @@ func (e *ReplicatedRefusalError) Unwrap() error {
 	if e.Code == shardservice.ReplicatedRefusalExecutionPinRefused {
 		return replicatedstate.ErrExecutionPinRefused
 	}
+	if e.Code == shardservice.ReplicatedRefusalRowLocked {
+		return &driver.LockNotAvailableError{}
+	}
+	if e.Code == shardservice.ReplicatedRefusalDeadlock {
+		return &driver.DeadlockDetectedError{}
+	}
 	if e.Code == shardservice.ReplicatedRefusalStaleFence {
 		return raftservice.ErrServingFence
 	}
@@ -2084,9 +2091,11 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 				lastUnknown = errors.Join(lastUnknown, ErrReplicatedRoute)
 				continue
 			}
-			// A refused pin transition is the leader's answer from the pin's
-			// state, not a sign the leader moved: its hint stays.
-			if response.Refusal != shardservice.ReplicatedRefusalExecutionPinRefused {
+			// A refused pin transition or row-lock/deadlock refusal is the leader's
+			// answer from live state, not a sign the leader moved: its hint stays.
+			if response.Refusal != shardservice.ReplicatedRefusalExecutionPinRefused &&
+				response.Refusal != shardservice.ReplicatedRefusalRowLocked &&
+				response.Refusal != shardservice.ReplicatedRefusalDeadlock {
 				executor.leaderHints.invalidate(route, endpoint, state)
 			}
 			if lastUnknown != nil {
@@ -2580,7 +2589,9 @@ func validReplicatedWritePreAdmissionRefusal(
 		shardservice.ReplicatedRefusalProposalRefused,
 		shardservice.ReplicatedRefusalUnavailable,
 		shardservice.ReplicatedRefusalUnauthorized,
-		shardservice.ReplicatedRefusalExecutionPinRefused:
+		shardservice.ReplicatedRefusalExecutionPinRefused,
+		shardservice.ReplicatedRefusalRowLocked,
+		shardservice.ReplicatedRefusalDeadlock:
 		return true
 	default:
 		return false
@@ -2604,7 +2615,9 @@ func validReplicatedReadRefusal(
 		shardservice.ReplicatedRefusalReadBehind,
 		shardservice.ReplicatedRefusalReadBufferBound,
 		shardservice.ReplicatedRefusalReadIntentActive,
-		shardservice.ReplicatedRefusalUnauthorized:
+		shardservice.ReplicatedRefusalUnauthorized,
+		shardservice.ReplicatedRefusalRowLocked,
+		shardservice.ReplicatedRefusalDeadlock:
 		return true
 	default:
 		return false

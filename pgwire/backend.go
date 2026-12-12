@@ -183,6 +183,14 @@ type BackendSessionReadPolicySetter interface {
 	SetReadStaleness(time.Duration) error
 }
 
+// BackendSessionLockTimeoutSetter is optionally implemented by a BackendSession
+// that enforces PostgreSQL's lock_timeout GUC on pessimistic row-lock waits
+// (SELECT ... FOR UPDATE/SHARE). A duration <= 0 disables the explicit lock wait
+// limit.
+type BackendSessionLockTimeoutSetter interface {
+	SetLockTimeout(time.Duration) error
+}
+
 // BackendSessionTransactionChecker is optionally implemented by a
 // BackendSession whose active transaction may be asynchronously aborted by a
 // background coordinator reaper (for example IdleTimeout / MaxLifetime).

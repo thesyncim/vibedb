@@ -350,7 +350,65 @@ func (p *Parser) validate() error {
 	if err := p.validateOrder(grouped, aggregates > 0); err != nil {
 		return err
 	}
-	return p.validateHaving(grouped, aggregates > 0)
+	if err := p.validateHaving(grouped, aggregates > 0); err != nil {
+		return err
+	}
+	return p.validateLocking(grouped, aggregates > 0)
+}
+
+func (p *Parser) validateLocking(grouped, hasAggregate bool) error {
+	if p.out.LockMode == RowLockNone {
+		return nil
+	}
+	if p.out.Distinct || len(p.out.DistinctOnPaths()) > 0 {
+		return newFeatureNotSupportedError(
+			p.lx.src, p.lockPos,
+			"FOR UPDATE/SHARE is not allowed with DISTINCT clause",
+		)
+	}
+	if grouped {
+		return newFeatureNotSupportedError(
+			p.lx.src, p.lockPos,
+			"FOR UPDATE/SHARE is not allowed with GROUP BY clause",
+		)
+	}
+	if hasAggregate {
+		return newFeatureNotSupportedError(
+			p.lx.src, p.lockPos,
+			"FOR UPDATE/SHARE is not allowed with aggregate functions",
+		)
+	}
+	if p.out.Having != nil {
+		return newFeatureNotSupportedError(
+			p.lx.src, p.lockPos,
+			"FOR UPDATE/SHARE is not allowed with HAVING clause",
+		)
+	}
+	if p.hasWindowColumns() {
+		return newFeatureNotSupportedError(
+			p.lx.src, p.lockPos,
+			"FOR UPDATE/SHARE is not allowed with window functions",
+		)
+	}
+	if len(p.out.From) == 0 {
+		return newFeatureNotSupportedError(
+			p.lx.src, p.lockPos,
+			"FOR UPDATE/SHARE requires a FROM clause",
+		)
+	}
+	for _, target := range p.out.LockTables() {
+		matched := false
+		for i := range p.out.From {
+			if p.out.From[i].Alias == target || p.out.From[i].Name == target {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return p.errfAt(p.lockPos, "relation %q in FOR UPDATE/SHARE OF clause not found in FROM clause", target)
+		}
+	}
+	return nil
 }
 
 func scalarDependencyKinds(expr *ScalarExpr) (path, aggregate bool) {

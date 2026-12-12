@@ -1,0 +1,866 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store"
+)
+
+const (
+	rowLockLeaseRenewInterval = distributedtxn.DefaultRowLockLeaseTTL / 3
+	maxReadCommittedReevals   = 8
+)
+
+type lockedTableRef struct {
+	fromIdx   int
+	tableName string
+	alias     string
+	pkPointer string
+	pkCol     string
+	pos       int
+}
+
+type lockedKeyRef struct {
+	tableIdx int
+	table    string
+	groupID  uint64
+	pk       string
+	key      []byte
+	preDoc   []byte
+}
+
+// QueryPreparedLocked executes a prepared locking SELECT (... FOR UPDATE /
+// FOR NO KEY UPDATE / FOR SHARE / FOR KEY SHARE [OF tables] [NOWAIT | SKIP LOCKED])
+// inside the active interactive distributed transaction, always acquiring
+// linearizable shard-leader locks and recording locked preimages for Raft
+// failover digest-CAS protection.
+func (s *DistributedTxSession) QueryPreparedLocked(
+	ctx context.Context,
+	compiled *query.Statement,
+	tree *sqlast.SelectStmt,
+	args []any,
+	execOpts query.ExecOptions,
+) (query.Cursor, func() error, error) {
+	cursor, exec, _, err := s.queryPreparedLockedIntoExec(ctx, compiled, tree, args, execOpts)
+	if err != nil {
+		return query.Cursor{}, nil, err
+	}
+	return cursor, func() error { exec.Release(); return nil }, nil
+}
+
+func (s *DistributedTxSession) isRepeatableOrSerializable() bool {
+	return s.isolation == driver.IsolationRepeatableRead ||
+		s.isolation == driver.IsolationSerializable
+}
+
+func (s *DistributedTxSession) recordLockedPreimage(groupID uint64, key []byte, found bool, val []byte) {
+	if s == nil || s.coord == nil || s.txn == nil {
+		return
+	}
+	if rec, ok := s.coord.Participants().(lockedPreimageRecorder); ok {
+		rec.RecordLockedPreimage(groupID, s.txn.ID(), key, found, val)
+	}
+}
+
+func (s *DistributedTxSession) ensureLeaseRenewerStarted() {
+	if s == nil || s.txn == nil || !s.txn.HasRowLocks() {
+		return
+	}
+	s.renewMu.Lock()
+	if s.renewDone != nil {
+		s.renewMu.Unlock()
+		return
+	}
+	renewCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	s.renewCancel = cancel
+	s.renewDone = done
+	txn := s.txn
+	s.renewMu.Unlock()
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(rowLockLeaseRenewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				if !txn.HasRowLocks() {
+					continue
+				}
+				callCtx, callCancel := context.WithTimeout(renewCtx, 5*time.Second)
+				_, _ = txn.RenewRowLocks(callCtx, distributedtxn.DefaultRowLockLeaseTTL)
+				callCancel()
+			}
+		}
+	}()
+}
+
+func (s *DistributedTxSession) stopLeaseRenewer() {
+	if s == nil {
+		return
+	}
+	s.renewMu.Lock()
+	cancel := s.renewCancel
+	done := s.renewDone
+	s.renewCancel = nil
+	s.renewDone = nil
+	s.renewMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func sqlLockModeToStrength(mode sqlast.RowLockMode) distributedtxn.RowLockStrength {
+	switch mode {
+	case sqlast.RowLockKeyShare:
+		return distributedtxn.RowLockStrengthKeyShare
+	case sqlast.RowLockShare:
+		return distributedtxn.RowLockStrengthShare
+	case sqlast.RowLockNoKeyUpdate:
+		return distributedtxn.RowLockStrengthNoKeyUpdate
+	case sqlast.RowLockUpdate:
+		return distributedtxn.RowLockStrengthUpdate
+	default:
+		return distributedtxn.RowLockStrengthNone
+	}
+}
+
+func resolveLockedTableRefs(snap *Snapshot, s *DistributedTxSession, tree *sqlast.SelectStmt) ([]lockedTableRef, error) {
+	if tree == nil || len(tree.From) == 0 {
+		return nil, sqlast.NewFeatureNotSupportedError("", 0, "FOR UPDATE/SHARE is not allowed without a FROM table")
+	}
+	ofTables := tree.LockTables()
+	var ofSet map[string]struct{}
+	if len(ofTables) > 0 {
+		ofSet = make(map[string]struct{}, len(ofTables))
+		for _, name := range ofTables {
+			ofSet[strings.ToLower(name)] = struct{}{}
+		}
+	}
+	var refs []lockedTableRef
+	matchedOF := make(map[string]struct{}, len(ofSet))
+	for i := range tree.From {
+		ref := &tree.From[i]
+		nameLower := strings.ToLower(ref.Name)
+		aliasLower := strings.ToLower(ref.Alias)
+		inOF := false
+		if len(ofSet) > 0 {
+			if _, ok := ofSet[aliasLower]; ok && aliasLower != "" {
+				inOF = true
+				matchedOF[aliasLower] = struct{}{}
+			} else if _, ok := ofSet[nameLower]; ok && nameLower != "" {
+				inOF = true
+				matchedOF[nameLower] = struct{}{}
+			}
+			if !inOF {
+				continue
+			}
+		}
+		if ref.Kind != sqlast.RelationCollection {
+			if inOF {
+				return nil, sqlast.NewFeatureNotSupportedError(
+					"",
+					ref.Pos,
+					fmt.Sprintf("FOR UPDATE/SHARE cannot be applied to non-table relation %q", ref.Alias),
+				)
+			}
+			continue
+		}
+		pkPointer, pkCol, _ := s.tableMeta(snap, ref.Name)
+		refs = append(refs, lockedTableRef{
+			fromIdx:   i,
+			tableName: ref.Name,
+			alias:     ref.Alias,
+			pkPointer: pkPointer,
+			pkCol:     pkCol,
+			pos:       ref.Pos,
+		})
+	}
+	if len(ofSet) > 0 && len(matchedOF) < len(ofSet) {
+		return nil, sqlast.NewFeatureNotSupportedError("", 0, "FOR UPDATE/SHARE OF target table not found in FROM clause")
+	}
+	if len(refs) == 0 {
+		return nil, sqlast.NewFeatureNotSupportedError("", 0, "FOR UPDATE/SHARE has no lockable base table in FROM clause")
+	}
+	return refs, nil
+}
+
+func evalLimitOffsetOperand(op *sqlast.Operand, args []any) (int64, bool, error) {
+	if op == nil {
+		return 0, false, nil
+	}
+	switch op.Kind {
+	case sqlast.OperandNumber:
+		v, err := strconv.ParseInt(op.Text, 10, 64)
+		if err != nil {
+			return 0, false, err
+		}
+		if v < 0 {
+			return 0, true, nil
+		}
+		return v, true, nil
+	case sqlast.OperandParam:
+		if op.Ordinal < 0 || op.Ordinal >= len(args) {
+			return 0, false, fmt.Errorf("missing parameter $%d for LIMIT/OFFSET", op.Ordinal+1)
+		}
+		switch v := args[op.Ordinal].(type) {
+		case nil:
+			return 0, false, nil
+		case int:
+			if v < 0 {
+				return 0, true, nil
+			}
+			return int64(v), true, nil
+		case int32:
+			if v < 0 {
+				return 0, true, nil
+			}
+			return int64(v), true, nil
+		case int64:
+			if v < 0 {
+				return 0, true, nil
+			}
+			return v, true, nil
+		case uint64:
+			if v > 1<<62 {
+				return 1 << 62, true, nil
+			}
+			return int64(v), true, nil
+		case string:
+			parsed, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return 0, false, err
+			}
+			if parsed < 0 {
+				return 0, true, nil
+			}
+			return parsed, true, nil
+		default:
+			return 0, false, fmt.Errorf("unsupported LIMIT/OFFSET parameter type %T", v)
+		}
+	default:
+		return 0, false, nil
+	}
+}
+
+func (s *DistributedTxSession) queryPreparedLockedIntoExec(
+	ctx context.Context,
+	compiled *query.Statement,
+	tree *sqlast.SelectStmt,
+	args []any,
+	execOpts query.ExecOptions,
+) (query.Cursor, *query.Exec, distributedTxQueryStats, error) {
+	if s == nil || s.txn == nil {
+		return query.Cursor{}, nil, distributedTxQueryStats{}, driver.ErrNoTransaction
+	}
+	if err := ctx.Err(); err != nil {
+		return query.Cursor{}, nil, distributedTxQueryStats{}, err
+	}
+	snap := s.executor.catalog.Current()
+	if snap == nil {
+		return query.Cursor{}, nil, distributedTxQueryStats{}, ErrNoCatalog
+	}
+
+	strength := sqlLockModeToStrength(tree.LockMode)
+	if strength == distributedtxn.RowLockStrengthNone {
+		return s.queryPreparedIntoExec(ctx, compiled, tree, args, execOpts)
+	}
+	if s.readOnly && strength.IsExclusive() {
+		return query.Cursor{}, nil, distributedTxQueryStats{}, driver.ErrReadOnlyTransaction
+	}
+
+	waitMode := distributedtxn.RowLockWaitBlock
+	if tree.NoWait {
+		waitMode = distributedtxn.RowLockWaitNoWait
+	} else if tree.SkipLocked {
+		waitMode = distributedtxn.RowLockWaitSkipLocked
+	}
+
+	lockedRefs, err := resolveLockedTableRefs(snap, s, tree)
+	if err != nil {
+		return query.Cursor{}, nil, distributedTxQueryStats{}, err
+	}
+	lockedTableSet := make(map[string]struct{}, len(lockedRefs))
+	for _, lr := range lockedRefs {
+		lockedTableSet[lr.tableName] = struct{}{}
+	}
+
+	limitVal, hasLimit, err := evalLimitOffsetOperand(tree.Limit, args)
+	if err != nil {
+		return query.Cursor{}, nil, distributedTxQueryStats{}, err
+	}
+	offsetVal, hasOffset, err := evalLimitOffsetOperand(tree.Offset, args)
+	if err != nil {
+		return query.Cursor{}, nil, distributedTxQueryStats{}, err
+	}
+	needRows := -1
+	if hasLimit {
+		need64 := limitVal
+		if hasOffset {
+			need64 += offsetVal
+		}
+		if need64 < 0 {
+			need64 = 0
+		}
+		if need64 > 1<<30 {
+			need64 = 1 << 30
+		}
+		needRows = int(need64)
+	}
+
+	// Load candidate tables into an initial in-memory store.Database.
+	tables := collectSelectPhysicalTables(tree)
+	var initDB store.Database
+	primaryTable := ""
+	touchedGroups := make(map[uint64]struct{}, 4)
+	pointLookup := false
+	// scannedRows[table][pk] = distributedCandidateRow
+	scannedRows := make(map[string]map[string]distributedCandidateRow, len(tables))
+
+	for i, table := range tables {
+		if i == 0 {
+			primaryTable = table
+		}
+		col, colErr := initDB.CreateCollection(table, store.Options{})
+		if colErr != nil {
+			return query.Cursor{}, nil, distributedTxQueryStats{}, colErr
+		}
+		rowMap := make(map[string]distributedCandidateRow)
+		scannedRows[table] = rowMap
+
+		pkPointer, pkCol, _ := s.tableMeta(snap, table)
+		if len(tables) == 1 && tree.With == nil && tree.Set == nil &&
+			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationCollection &&
+			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointer) {
+			if scalar, pkStr, ok := extractExactPKFromExpr(tree.Where, pkCol, args); ok {
+				groupID, _, routeErr := s.routeTableScalar(snap, table, scalar)
+				if routeErr != nil {
+					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
+				}
+				touchedGroups[groupID] = struct{}{}
+				pointLookup = true
+				key := EncodeDistributedKey(table, pkStr)
+				doc, found, readErr := s.txn.Read(ctx, groupID, key)
+				if readErr != nil {
+					return query.Cursor{}, nil, distributedTxQueryStats{}, wrapDistributedTxError(readErr)
+				}
+				if found {
+					r := distributedCandidateRow{groupID: groupID, key: key, pk: pkStr, doc: doc}
+					rowMap[pkStr] = r
+					if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
+						return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
+					}
+				}
+				continue
+			}
+		}
+
+		shards, shardErr := s.tableShards(snap, table)
+		if shardErr != nil {
+			return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
+		}
+		for _, sh := range shards {
+			touchedGroups[sh.groupID] = struct{}{}
+		}
+		rows, scanErr := s.scanTable(ctx, snap, table)
+		if scanErr != nil {
+			return query.Cursor{}, nil, distributedTxQueryStats{}, scanErr
+		}
+		for _, r := range rows {
+			rowMap[r.pk] = r
+			if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
+				return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
+			}
+		}
+	}
+
+	// Build a candidate probe SELECT without LIMIT/OFFSET or LockMode that retains
+	// original columns (preserving ORDER BY output ordinals and parameter slots)
+	// and appends the full document of each locked From relation.
+	probeStmt := *tree
+	probeStmt.LockMode = sqlast.RowLockNone
+	probeStmt.NoWait = false
+	probeStmt.SkipLocked = false
+	probeStmt.Limit = nil
+	probeStmt.Offset = nil
+	origCols := len(tree.Columns)
+	probeCols := make([]sqlast.ResultColumn, origCols+len(lockedRefs))
+	copy(probeCols, tree.Columns)
+	for i, lr := range lockedRefs {
+		probeCols[origCols+i] = sqlast.ResultColumn{
+			Path: &sqlast.PathExpr{Source: lr.fromIdx, Pos: lr.pos},
+			Pos:  lr.pos,
+		}
+	}
+	probeStmt.Columns = probeCols
+	probeStmt.Params = len(args)
+
+	probeCompiled, prepErr := query.PrepareParsedStatement("", &probeStmt)
+	if prepErr != nil {
+		return query.Cursor{}, nil, distributedTxQueryStats{}, prepErr
+	}
+	defer probeCompiled.Release()
+
+	extractCandidates := func(db *store.Database) ([][]lockedKeyRef, error) {
+		pExec := &query.Exec{Options: execOpts}
+		defer pExec.Release()
+		var pSrc query.Source
+		if primaryTable != "" {
+			pSrc = query.FromDatabase(db.Snapshot(), primaryTable)
+		}
+		pCur, runErr := probeCompiled.RunInto(pExec, pSrc, args)
+		if runErr != nil {
+			return nil, runErr
+		}
+		var out [][]lockedKeyRef
+		for {
+			hasNext, nextErr := pCur.NextWithCancel(execOpts.Cancel)
+			if nextErr != nil {
+				return nil, nextErr
+			}
+			if !hasNext {
+				break
+			}
+			tuple := make([]lockedKeyRef, 0, len(lockedRefs))
+			for i, lr := range lockedRefs {
+				cell := pCur.Cell(origCols + i)
+				doc := cell.Payload()
+				if len(doc) == 0 {
+					// NULL-padded side of an OUTER JOIN has no base row to lock.
+					continue
+				}
+				scalar, pkStr, pkErr := extractDistributedPrimaryKey(doc, lr.pkPointer)
+				if pkErr != nil {
+					return nil, pkErr
+				}
+				row, hasRow := scannedRows[lr.tableName][pkStr]
+				var groupID uint64
+				var key []byte
+				var preDoc []byte
+				if hasRow {
+					groupID = row.groupID
+					key = row.key
+					preDoc = row.doc
+				} else {
+					var routeErr error
+					groupID, _, routeErr = s.routeTableScalar(snap, lr.tableName, scalar)
+					if routeErr != nil {
+						return nil, routeErr
+					}
+					key = EncodeDistributedKey(lr.tableName, pkStr)
+					preDoc = bytes.Clone(doc)
+				}
+				tuple = append(tuple, lockedKeyRef{
+					tableIdx: i,
+					table:    lr.tableName,
+					groupID:  groupID,
+					pk:       pkStr,
+					key:      key,
+					preDoc:   preDoc,
+				})
+			}
+			out = append(out, tuple)
+		}
+		return out, nil
+	}
+
+	candidates, candErr := extractCandidates(&initDB)
+	if candErr != nil {
+		return query.Cursor{}, nil, distributedTxQueryStats{}, candErr
+	}
+
+	lockCheckpoint := s.txn.LockLogLen()
+	// Track final surviving locked rows per locked table: finalLockedDocs[table][pk] = freshDoc
+	finalLockedDocs := make(map[string]map[string][]byte, len(lockedTableSet))
+	for tbl := range lockedTableSet {
+		finalLockedDocs[tbl] = make(map[string][]byte)
+	}
+	// Track all newly acquired keys across groups in this statement for clean rollback on error.
+	stmtAcquiredByGroup := make(map[uint64][][]byte)
+	rollbackStmtLocks := func() {
+		for gid, keys := range stmtAcquiredByGroup {
+			_ = s.txn.ReleaseRowLocksSince(context.WithoutCancel(ctx), lockCheckpoint, gid, keys)
+		}
+	}
+
+	// Re-evaluate a single candidate tuple whose fresh post-lock document(s) changed under READ COMMITTED.
+	reevalCandidate := func(tuple []lockedKeyRef, freshByKey map[string][]byte) (bool, error) {
+		var evalDB store.Database
+		for _, table := range tables {
+			col, colErr := evalDB.CreateCollection(table, store.Options{})
+			if colErr != nil {
+				return false, colErr
+			}
+			if _, isLocked := lockedTableSet[table]; !isLocked {
+				for _, r := range scannedRows[table] {
+					if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
+						return false, putErr
+					}
+				}
+				continue
+			}
+			for _, ref := range tuple {
+				if ref.table != table {
+					continue
+				}
+				doc, ok := freshByKey[string(ref.key)]
+				if !ok || len(doc) == 0 {
+					return false, nil
+				}
+				if _, putErr := col.Put(ref.pk, doc); putErr != nil {
+					return false, putErr
+				}
+			}
+		}
+		matched, mErr := extractCandidates(&evalDB)
+		if mErr != nil {
+			return false, mErr
+		}
+		return len(matched) > 0, nil
+	}
+
+	// Verify post-lock linearizable freshness for a set of locked keys.
+	// Returns freshDocs[string(key)] (nil/absent if deleted), changed flag, and max fresh version TS.
+	refreshLockedKeys := func(refs []lockedKeyRef) (map[string][]byte, map[string]bool, bool, hlc.Timestamp, error) {
+		freshDocs := make(map[string][]byte, len(refs))
+		freshFound := make(map[string]bool, len(refs))
+		changed := false
+		var maxTS hlc.Timestamp
+		readTS := s.txn.ReadCut().ReadTS
+		for _, ref := range refs {
+			ks := string(ref.key)
+			if _, done := freshFound[ks]; done {
+				continue
+			}
+			val, found, verTS, readErr := s.txn.ReadLatest(ctx, ref.groupID, ref.key)
+			if readErr != nil {
+				return nil, nil, false, hlc.Timestamp{}, wrapDistributedTxError(readErr)
+			}
+			freshFound[ks] = found
+			if found {
+				freshDocs[ks] = val
+			}
+			if maxTS.Less(verTS) {
+				maxTS = verTS
+			}
+			if !found || !bytes.Equal(val, ref.preDoc) || (!verTS.IsEmpty() && readTS.Less(verTS)) {
+				changed = true
+			}
+		}
+		return freshDocs, freshFound, changed, maxTS, nil
+	}
+
+	if len(candidates) > 0 && needRows != 0 {
+		switch waitMode {
+		case distributedtxn.RowLockWaitSkipLocked:
+			survivingCount := 0
+			keptKeySet := make(map[string]struct{})
+			chunkSize := len(candidates)
+			if needRows > 0 {
+				chunkSize = min(max(needRows*2, 16), 256)
+			}
+			for start := 0; start < len(candidates); start += chunkSize {
+				if needRows > 0 && survivingCount >= needRows {
+					break
+				}
+				end := min(start+chunkSize, len(candidates))
+				chunk := candidates[start:end]
+
+				// Group unique candidate keys in this chunk by shard groupID.
+				type grpBatch struct {
+					groupID uint64
+					keys    [][]byte
+					keyIdx  map[string]int
+				}
+				grpMap := make(map[uint64]*grpBatch)
+				var groupIDs []uint64
+				for _, tuple := range chunk {
+					for _, ref := range tuple {
+						gb := grpMap[ref.groupID]
+						if gb == nil {
+							gb = &grpBatch{groupID: ref.groupID, keyIdx: make(map[string]int)}
+							grpMap[ref.groupID] = gb
+							groupIDs = append(groupIDs, ref.groupID)
+						}
+						ks := string(ref.key)
+						if _, seen := gb.keyIdx[ks]; !seen {
+							gb.keyIdx[ks] = len(gb.keys)
+							gb.keys = append(gb.keys, ref.key)
+						}
+					}
+				}
+				slices.Sort(groupIDs)
+
+				acquiredSet := make(map[string]bool)
+				for _, gid := range groupIDs {
+					gb := grpMap[gid]
+					res, acqErr := s.txn.AcquireRowLocks(ctx, gid, gb.keys, strength, distributedtxn.RowLockWaitSkipLocked, 0)
+					if acqErr != nil {
+						rollbackStmtLocks()
+						return query.Cursor{}, nil, distributedTxQueryStats{}, wrapDistributedTxError(acqErr)
+					}
+					for idx, k := range gb.keys {
+						if res.Acquired(idx) {
+							acquiredSet[string(k)] = true
+							stmtAcquiredByGroup[gid] = append(stmtAcquiredByGroup[gid], k)
+						}
+					}
+				}
+
+				// Walk chunk candidates in ORDER BY order; keep surviving acquired rows up to needRows,
+				// releasing any partially-acquired or surplus over-fetched locks!
+				var surplusByGroup map[uint64][][]byte
+				addSurplus := func(gid uint64, k []byte) {
+					if surplusByGroup == nil {
+						surplusByGroup = make(map[uint64][][]byte)
+					}
+					surplusByGroup[gid] = append(surplusByGroup[gid], k)
+				}
+
+				for _, tuple := range chunk {
+					if needRows > 0 && survivingCount >= needRows {
+						for _, ref := range tuple {
+							if acquiredSet[string(ref.key)] {
+								addSurplus(ref.groupID, ref.key)
+							}
+						}
+						continue
+					}
+					allAcquired := true
+					for _, ref := range tuple {
+						if !acquiredSet[string(ref.key)] {
+							allAcquired = false
+							break
+						}
+					}
+					if !allAcquired {
+						for _, ref := range tuple {
+							if acquiredSet[string(ref.key)] {
+								addSurplus(ref.groupID, ref.key)
+							}
+						}
+						continue
+					}
+
+					freshDocs, freshFound, changed, maxTS, refErr := refreshLockedKeys(tuple)
+					if refErr != nil {
+						rollbackStmtLocks()
+						return query.Cursor{}, nil, distributedTxQueryStats{}, refErr
+					}
+					if changed {
+						if s.isRepeatableOrSerializable() {
+							rollbackStmtLocks()
+							return query.Cursor{}, nil, distributedTxQueryStats{},
+								fmt.Errorf("%w: could not serialize access due to concurrent update", driver.ErrTransactionConflict)
+						}
+						s.txn.AdvanceReadCut(maxTS)
+						ok, reevalErr := reevalCandidate(tuple, freshDocs)
+						if reevalErr != nil {
+							rollbackStmtLocks()
+							return query.Cursor{}, nil, distributedTxQueryStats{}, reevalErr
+						}
+						if !ok {
+							for _, ref := range tuple {
+								addSurplus(ref.groupID, ref.key)
+							}
+							continue
+						}
+					}
+
+					survivingCount++
+					for _, ref := range tuple {
+						ks := string(ref.key)
+						keptKeySet[ks] = struct{}{}
+						doc := freshDocs[ks]
+						found := freshFound[ks]
+						if found {
+							finalLockedDocs[ref.table][ref.pk] = doc
+						}
+						s.recordLockedPreimage(ref.groupID, ref.key, found, doc)
+					}
+				}
+
+				// Release any surplus or predicate-rejected locks that aren't held by a surviving row.
+				for gid, keys := range surplusByGroup {
+					var toRelease [][]byte
+					for _, k := range keys {
+						if _, keep := keptKeySet[string(k)]; !keep {
+							toRelease = append(toRelease, k)
+						}
+					}
+					if len(toRelease) > 0 {
+						_ = s.txn.ReleaseRowLocksSince(ctx, lockCheckpoint, gid, toRelease)
+					}
+				}
+			}
+
+		default: // RowLockWaitBlock or RowLockWaitNoWait
+			candPos := 0
+			survivingCount := 0
+			for round := 0; round < maxReadCommittedReevals && candPos < len(candidates); round++ {
+				if needRows > 0 && survivingCount >= needRows {
+					break
+				}
+				batchEnd := len(candidates)
+				if needRows > 0 {
+					rem := needRows - survivingCount
+					if candPos+rem < batchEnd {
+						batchEnd = candPos + rem
+					}
+				}
+				batch := candidates[candPos:batchEnd]
+				candPos = batchEnd
+
+				// Group unique keys by shard groupID in canonical ascending order to avoid deadlocks.
+				grpKeysMap := make(map[uint64][][]byte)
+				seenKey := make(map[string]struct{})
+				var groupIDs []uint64
+				var batchRefs []lockedKeyRef
+				for _, tuple := range batch {
+					for _, ref := range tuple {
+						ks := string(ref.key)
+						if _, dup := seenKey[ks]; dup {
+							continue
+						}
+						seenKey[ks] = struct{}{}
+						batchRefs = append(batchRefs, ref)
+						if _, exists := grpKeysMap[ref.groupID]; !exists {
+							groupIDs = append(groupIDs, ref.groupID)
+						}
+						grpKeysMap[ref.groupID] = append(grpKeysMap[ref.groupID], ref.key)
+					}
+				}
+				slices.Sort(groupIDs)
+
+				for _, gid := range groupIDs {
+					keys := grpKeysMap[gid]
+					slices.SortFunc(keys, bytes.Compare)
+					if _, acqErr := s.txn.AcquireRowLocks(ctx, gid, keys, strength, waitMode, s.lockTimeout); acqErr != nil {
+						rollbackStmtLocks()
+						return query.Cursor{}, nil, distributedTxQueryStats{}, wrapDistributedTxError(acqErr)
+					}
+					stmtAcquiredByGroup[gid] = append(stmtAcquiredByGroup[gid], keys...)
+				}
+
+				freshDocs, freshFound, changed, maxTS, refErr := refreshLockedKeys(batchRefs)
+				if refErr != nil {
+					rollbackStmtLocks()
+					return query.Cursor{}, nil, distributedTxQueryStats{}, refErr
+				}
+				if changed {
+					if s.isRepeatableOrSerializable() {
+						rollbackStmtLocks()
+						return query.Cursor{}, nil, distributedTxQueryStats{},
+							fmt.Errorf("%w: could not serialize access due to concurrent update", driver.ErrTransactionConflict)
+					}
+					s.txn.AdvanceReadCut(maxTS)
+				}
+
+				keptInRound := make(map[string]struct{})
+				var rejectedByGroup map[uint64][][]byte
+				for _, tuple := range batch {
+					if changed {
+						ok, reevalErr := reevalCandidate(tuple, freshDocs)
+						if reevalErr != nil {
+							rollbackStmtLocks()
+							return query.Cursor{}, nil, distributedTxQueryStats{}, reevalErr
+						}
+						if !ok {
+							for _, ref := range tuple {
+								if rejectedByGroup == nil {
+									rejectedByGroup = make(map[uint64][][]byte)
+								}
+								rejectedByGroup[ref.groupID] = append(rejectedByGroup[ref.groupID], ref.key)
+							}
+							continue
+						}
+					}
+					survivingCount++
+					for _, ref := range tuple {
+						ks := string(ref.key)
+						keptInRound[ks] = struct{}{}
+						doc := freshDocs[ks]
+						found := freshFound[ks]
+						if found {
+							finalLockedDocs[ref.table][ref.pk] = doc
+						}
+						s.recordLockedPreimage(ref.groupID, ref.key, found, doc)
+					}
+				}
+				for gid, keys := range rejectedByGroup {
+					var toRelease [][]byte
+					for _, k := range keys {
+						if _, keep := keptInRound[string(k)]; !keep {
+							toRelease = append(toRelease, k)
+						}
+					}
+					if len(toRelease) > 0 {
+						_ = s.txn.ReleaseRowLocksSince(ctx, lockCheckpoint, gid, toRelease)
+					}
+				}
+				if needRows <= 0 {
+					break
+				}
+			}
+		}
+	}
+
+	if s.txn.HasRowLocks() {
+		s.ensureLeaseRenewerStarted()
+	}
+
+	// Build final store.Database containing ONLY surviving locked rows (with fresh
+	// post-lock documents) for locked tables + all scanned rows for non-locked tables.
+	var finalDB store.Database
+	for _, table := range tables {
+		col, colErr := finalDB.CreateCollection(table, store.Options{})
+		if colErr != nil {
+			return query.Cursor{}, nil, distributedTxQueryStats{}, colErr
+		}
+		if lockedDocs, isLocked := finalLockedDocs[table]; isLocked {
+			for pk, doc := range lockedDocs {
+				if _, putErr := col.Put(pk, doc); putErr != nil {
+					return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
+				}
+			}
+			continue
+		}
+		for _, r := range scannedRows[table] {
+			if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
+				return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
+			}
+		}
+	}
+
+	exec := &query.Exec{Options: execOpts}
+	var src query.Source
+	if primaryTable != "" {
+		src = query.FromDatabase(finalDB.Snapshot(), primaryTable)
+	}
+	cursor, runErr := compiled.RunInto(exec, src, args)
+	if runErr != nil {
+		exec.Release()
+		return query.Cursor{}, nil, distributedTxQueryStats{}, runErr
+	}
+	return cursor, exec, distributedTxQueryStats{
+		shardsFanned: len(touchedGroups),
+		pointLookup:  pointLookup,
+	}, nil
+}

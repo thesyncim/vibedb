@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/nodemem"
@@ -98,6 +99,15 @@ type ReplicatedServer struct {
 
 	resources        ReplicatedResourceAdmission
 	resourceRejected atomic.Uint64
+	rowLocks         *RowLockManager
+}
+
+// RowLocks returns the server's shard-leader row-lock manager.
+func (server *ReplicatedServer) RowLocks() *RowLockManager {
+	if server == nil {
+		return nil
+	}
+	return server.rowLocks
 }
 
 // ReplicatedResourceAdmission is a hard process resource watermark consulted
@@ -548,7 +558,8 @@ func NewReplicatedServer(
 		return nil, ErrReplicatedWire
 	}
 	return &ReplicatedServer{owner: owner, requestTimeout: requestTimeout,
-		frames: replicatedFrameByteBudget{limit: maxInFlightFrameBytes}}, nil
+		frames:   replicatedFrameByteBudget{limit: maxInFlightFrameBytes},
+		rowLocks: NewRowLockManager()}, nil
 }
 
 // ServeLoopbackDevelopment accepts a bounded number of unauthenticated native
@@ -1151,6 +1162,9 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 	if request.Operation == ReplicatedReadBarrier || request.Operation == ReplicatedReadBarrierStaleDemand {
 		return server.readLinearizableBarrier(ctx, request, wireState, readAuthorize, dst)
 	}
+	if request.Operation == ReplicatedRowLock {
+		return server.handleReplicatedRowLock(ctx, request, wireState, readAuthorize, dst)
+	}
 	if request.Operation == ReplicatedReadBatchLeader {
 		batchOwner, ok := server.owner.(interface {
 			ReadPointBatch(context.Context, raftservice.PointReadBatchRequest) (raftservice.PointReadBatchResult, raftservice.PointReadLease, error)
@@ -1532,6 +1546,72 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 		MemberID:             request.Fence.MemberID, StoreID: request.Fence.StoreID,
 		NodeIncarnation: request.Fence.NodeIncarnation, Term: request.Fence.Term,
 	}
+	var (
+		postApplyReleaseGroup raftmember.GroupKey
+		postApplyReleaseTerm  uint64
+		postApplyReleaseOwner RowLockOwnerID
+	)
+	// Fast zero-alloc check: skips OpenCommand entirely when no row locks are active.
+	if server.rowLocks != nil && server.rowLocks.ActiveCount() > 0 {
+		if cmdView, cmdErr := replication.OpenCommand(request.Command); cmdErr == nil {
+			var (
+				gateNeeded bool
+				ownerID    RowLockOwnerID
+			)
+			switch cmdView.Kind() {
+			case replication.CommandMutationBatch:
+				gateNeeded = cmdView.RelationCount() > 0
+			case replication.CommandTransaction:
+				ownerID = RowLockOwnerID(cmdView.ClientID)
+				gateNeeded = cmdView.RelationCount() > 0
+				if _, txOp, ok := cmdView.TransactionIdentity(); ok {
+					if txOp == distributedtxn.ReplicatedApplySingleTarget ||
+						txOp == distributedtxn.ReplicatedApplyReleaseTarget ||
+						txOp == distributedtxn.ReplicatedAbortReleaseTarget {
+						postApplyReleaseGroup = request.Fence.Group
+						postApplyReleaseTerm = request.Fence.Term
+						postApplyReleaseOwner = ownerID
+					}
+				}
+			}
+			if gateNeeded {
+				if gateErr := server.rowLocks.GateWrite(
+					ctx, request.Fence.Group, request.Fence.Term, ownerID, cmdView, server.requestTimeout,
+				); gateErr != nil {
+					probeCtx, cancelProbe := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+					if refreshed, refreshErr := server.owner.Probe(probeCtx, request.Fence.Group); refreshErr == nil {
+						wireState = replicatedWireState(refreshed)
+					} else if validReplicatedMemberState(proposalState) {
+						wireState = proposalState
+					}
+					cancelProbe()
+					hasState := validReplicatedMemberState(wireState)
+					switch {
+					case errors.Is(gateErr, ErrRowLockDeadlock):
+						return &ReplicatedResponse{
+							Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalDeadlock,
+							HasState: hasState, State: wireState,
+						}
+					case errors.Is(gateErr, ErrRowLocked), errors.Is(gateErr, context.DeadlineExceeded):
+						return &ReplicatedResponse{
+							Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalRowLocked,
+							HasState: hasState, State: wireState,
+						}
+					case errors.Is(gateErr, ErrRowLockStaleTerm):
+						return &ReplicatedResponse{
+							Kind:     ReplicatedNotLeader,
+							HasState: hasState, State: wireState,
+						}
+					default:
+						return &ReplicatedResponse{
+							Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable,
+							HasState: hasState, State: wireState,
+						}
+					}
+				}
+			}
+		}
+	}
 	var result raftservice.Result
 	var err error
 	if fusedProposal {
@@ -1555,6 +1635,9 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 		result, err = server.owner.SubmitOwned(ctx, servingFence, request.Command)
 	}
 	if err == nil {
+		if postApplyReleaseOwner != (RowLockOwnerID{}) && server.rowLocks != nil {
+			server.rowLocks.ReleaseAll(postApplyReleaseGroup, postApplyReleaseTerm, postApplyReleaseOwner)
+		}
 		// Settlement is a stronger witness than a second status probe: the
 		// exact command has already been observed in a published applied batch.
 		// Preserve the fence that SubmitOwned accepted and advance only its
@@ -1693,7 +1776,7 @@ func replicatedReadOperation(operation ReplicatedOperation) bool {
 		ReplicatedTransactionRead, ReplicatedRequestLedgerRead,
 		ReplicatedExecutionPinRead, ReplicatedRouteGateRead,
 		ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand, ReplicatedExecutionPinScan,
-		ReplicatedOpenRequestScan:
+		ReplicatedOpenRequestScan, ReplicatedRowLock:
 		return true
 	default:
 		return false

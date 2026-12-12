@@ -266,8 +266,9 @@ type postgresSession struct {
 	// the per-execute profile of a standalone SELECT, never a shared Executor
 	// profile or a write; pgwire withdraws the policy for every explicit
 	// transaction. Neither is captured by a cached or prepared statement.
-	readPolicy shardservice.ReadPolicy
-	staleness  time.Duration
+	readPolicy  shardservice.ReadPolicy
+	staleness   time.Duration
+	lockTimeout time.Duration
 	// memory is the current statement's reservation against the node query
 	// share; active between beginStatement and endStatement when the process
 	// installed a node memory ledger.
@@ -393,6 +394,21 @@ func (s *postgresSession) SetReadStaleness(staleness time.Duration) error {
 	return nil
 }
 
+// SetLockTimeout implements pgwire.BackendSessionLockTimeoutSetter, bounding
+// pessimistic row-lock waits (SELECT ... FOR UPDATE/SHARE) on this session.
+func (s *postgresSession) SetLockTimeout(d time.Duration) error {
+	if d < 0 {
+		d = 0
+	}
+	s.lockTimeout = d
+	if s.distTx != nil {
+		s.distTx.SetLockTimeout(d)
+	}
+	return nil
+}
+
+var _ pgwire.BackendSessionLockTimeoutSetter = (*postgresSession)(nil)
+
 func (s *postgresSession) MarkFailed() {
 	if s.state == driver.SessionInTransaction {
 		s.state = driver.SessionFailedTransaction
@@ -486,6 +502,7 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 		if err != nil {
 			return err
 		}
+		dtx.SetLockTimeout(s.lockTimeout)
 		s.distTx = dtx
 		s.txReadOnly = options.ReadOnly
 		s.txWrites = s.txWrites[:0]
@@ -1385,21 +1402,6 @@ func (p *postgresStatement) Close() error {
 	return nil
 }
 
-// lockingReadError refuses SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY
-// SHARE, with or without SKIP LOCKED or NOWAIT, by name. The cluster takes no
-// row locks, and no commit path proves the guarantee a lock gives: a block
-// that read a row FOR UPDATE commits its own writes even after a standalone
-// write to that row has committed, because the standalone durable path does
-// not pass through the interactive transaction's read validation. Running
-// the clause as a plain read would lock nothing while claiming to.
-func (p *postgresStatement) lockingReadError() error {
-	if p.tree == nil || p.tree.LockMode == sqlast.RowLockNone {
-		return nil
-	}
-	return sqlast.NewFeatureNotSupportedError(p.compiled.SQL(), 0,
-		"SELECT ... FOR UPDATE/SHARE is not supported on the cluster endpoint: it takes no row locks, and a concurrent write to the rows read would not stop the transaction from committing")
-}
-
 func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) (err error) {
 	s := p.session
 	if s.state == driver.SessionClosed {
@@ -1413,9 +1415,6 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	}
 	if s.flag.Canceled() {
 		return query.ErrCanceled
-	}
-	if err := p.lockingReadError(); err != nil {
-		return err
 	}
 	if err := s.checkSelectRBAC(ctx, p.rbacChecks); err != nil {
 		return err
@@ -1533,15 +1532,17 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 		return nil
 	}
-	if (!p.explain || p.analyze) && (s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil)) {
+	isLocking := p.tree != nil && p.tree.LockMode != sqlast.RowLockNone
+	if (!p.explain || p.analyze) && (s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && (s.backend.Write == nil || isLocking))) {
 		dtx := s.distTx
 		ephemeral := false
 		if dtx == nil {
 			var beginErr error
-			dtx, beginErr = s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{ReadOnly: true})
+			dtx, beginErr = s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{ReadOnly: !isLocking})
 			if beginErr != nil {
 				return beginErr
 			}
+			dtx.SetLockTimeout(s.lockTimeout)
 			ephemeral = true
 		}
 		execOpts := query.ExecOptions{
@@ -1601,7 +1602,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 		cursor, release, queryErr := dtx.QueryPrepared(ctx, p.compiled, p.tree, args, execOpts)
 		if ephemeral {
-			_ = dtx.Rollback(ctx)
+			_ = dtx.Rollback(context.WithoutCancel(ctx))
 		}
 		if queryErr != nil {
 			return queryErr
@@ -1620,11 +1621,11 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	}
 	defer clear(s.params)
 	profile := s.backend.Executor.profileFor(ClassBatch)
-	if s.readPolicy != shardservice.ReadStrong {
+	if s.readPolicy != shardservice.ReadStrong && !isLocking {
 		// profileFor returned this execution's copy; the shared profile and
 		// every other session on the Executor are untouched. A locking SELECT
-		// never reaches this path (see lockingReadError). The cut is minted
-		// from Staleness when this execution routes.
+		// always routes ReadStrong to the shard leader even when the session
+		// uses follower or stale reads.
 		profile.ReadPolicy, profile.Staleness = s.readPolicy, s.staleness
 	}
 	profile.MaxConcurrency = min(profile.MaxConcurrency, 16)

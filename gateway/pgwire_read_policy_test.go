@@ -131,17 +131,15 @@ func readPolicyCommand(t *testing.T, session sqlDiagnosticWireSession, sql strin
 	return messages
 }
 
-// expectLockingReadRefused checks that a standalone locking SELECT is refused
-// by name and issues no read at all, so no read policy can apply to it.
-func expectLockingReadRefused(t *testing.T, session sqlDiagnosticWireSession, client *followerReadTestTransport, sql string) {
+// expectLockingReadStrongLeader checks that a locking SELECT always routes
+// ReadStrong to the shard leader even when the session uses follower or stale reads.
+func expectLockingReadStrongLeader(t *testing.T, session sqlDiagnosticWireSession, client *followerReadTestTransport, sql string, targets int) {
 	t.Helper()
-	messages := session.query(t, sql)
-	if fields := sqlDiagnosticErrorFields(t, messages); fields['C'] != "0A000" {
-		t.Fatalf("%s: %v, want 0A000", sql, fields)
+	got := readPolicyRows(t, session, sql)
+	if len(got) != 1 {
+		t.Fatalf("%s: rows=%v, want 1 row", sql, got)
 	}
-	if legs := takeReadPolicyLegs(client); legs.barriers != 0 || len(legs.queries) != 0 {
-		t.Fatalf("%s: refused locking read issued barriers=%d queries=%+v", sql, legs.barriers, legs.queries)
-	}
+	expectStrongLegs(t, client, "locking "+sql, targets)
 }
 
 func readPolicyRows(t *testing.T, session sqlDiagnosticWireSession, sql string) []string {
@@ -220,9 +218,9 @@ func TestPostgreSQLReadPolicyFollowerServesSelectsThroughBarrier(t *testing.T) {
 	client.mode = followerServes
 	client.mu.Unlock()
 
-	// A standalone locking SELECT has no transaction whose commit could
-	// validate its rows, so it is refused rather than run under any policy.
-	expectLockingReadRefused(t, session, client, readPolicyScatterSQL+` FOR UPDATE`)
+	// A locking SELECT always routes ReadStrong to the shard leader even under
+	// follower or stale read policies.
+	expectLockingReadStrongLeader(t, session, client, readPolicyScatterSQL+` FOR UPDATE`, 2)
 
 	// An explicit block reads strong, and the policy returns when it ends.
 	for _, end := range []string{"COMMIT", "ROLLBACK"} {
@@ -488,9 +486,9 @@ func TestPostgreSQLReadPolicyStaleMintsTheSessionCut(t *testing.T) {
 	client.staleNotClosed = false
 	client.mu.Unlock()
 
-	// A standalone locking SELECT has no transaction whose commit could
-	// validate its rows, so it is refused rather than run under any policy.
-	expectLockingReadRefused(t, session, client, readPolicyScatterSQL+` FOR UPDATE`)
+	// A locking SELECT always routes ReadStrong to the shard leader even under
+	// follower or stale read policies.
+	expectLockingReadStrongLeader(t, session, client, readPolicyScatterSQL+` FOR UPDATE`, 2)
 
 	// An explicit block reads strong, and the policy returns when it ends.
 	readPolicyCommand(t, session, `SET vibedb.read_staleness = '10s'`)
