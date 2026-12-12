@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -484,6 +485,7 @@ type database struct {
 	// mutation remains in the append-only transaction journal.
 	distributedTxnFile       *os.File
 	distributedTxnCollection *durable.Collection
+	extensions               *ext.Manager
 }
 
 func (d *database) advanceLayoutEpochLocked() {

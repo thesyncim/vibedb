@@ -28,6 +28,7 @@ type stmt struct {
 	insertSource       *insertSelectPlan
 	views              *preparedViewState
 	seqDDL             *preparedSequenceDDL
+	extDDL             *preparedExtensionDDL
 	pointPredicate     *sqlast.Expr
 	pointPath          string
 	pointCandidate     bool
@@ -185,7 +186,7 @@ func (s *stmt) preflightExec(got int) error {
 	if s.tree != nil && (isSavepointKind(s.tree.Kind) || isRBACStatementKind(s.tree.Kind)) {
 		return s.checkArgumentCount(got)
 	}
-	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil {
+	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil && s.extDDL == nil {
 		return errors.New("vibedb: SELECT returns rows; use Query")
 	}
 	if s.query != nil || s.explain || (s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil) {
@@ -221,6 +222,8 @@ func (s *stmt) Close() error {
 	s.mutation = nil
 	s.insertSource = nil
 	s.views = nil
+	s.seqDDL = nil
+	s.extDDL = nil
 	s.pointPredicate = nil
 	s.pointPath = ""
 	s.pointCandidate = false
@@ -1482,12 +1485,12 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 		}
 		return result{}, nil
 	}
-	if s.mutation != nil || (s.views != nil && s.views.ddl != nil) || s.seqDDL != nil {
+	if s.mutation != nil || (s.views != nil && s.views.ddl != nil) || s.seqDDL != nil || s.extDDL != nil {
 		if err := s.conn.requireDirectWriteAllowed(); err != nil {
 			return nil, err
 		}
 	}
-	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil {
+	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil && s.extDDL == nil {
 		return nil, errors.New("vibedb: SELECT returns rows; use Query")
 	}
 	if s.views != nil && s.views.ddl != nil {
@@ -1495,6 +1498,9 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 	}
 	if s.seqDDL != nil {
 		return s.conn.execSequenceDDL(ctx, s.seqDDL)
+	}
+	if s.extDDL != nil {
+		return s.conn.execExtensionDDL(ctx, s.extDDL)
 	}
 	if s.conn.tx != nil {
 		if err := contextCheckpoint(ctx); err != nil {

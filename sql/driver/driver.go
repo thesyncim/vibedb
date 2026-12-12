@@ -657,6 +657,17 @@ func (c *conn) prepareContextMode(
 		s.seqDDL = ddl
 		return s, nil
 	}
+	if tree.Kind == sqlast.KindCreateExtension || tree.Kind == sqlast.KindDropExtension {
+		var ddl *preparedExtensionDDL
+		ddl, err = c.prepareExtensionDDL(src, tree)
+		if err != nil {
+			return nil, err
+		}
+		s.extDDL = ddl
+		s.rbacSuperuser = true
+		s.rbacAction = tree.Kind.String()
+		return s, nil
+	}
 	if isSavepointKind(tree.Kind) {
 		return s, nil
 	}

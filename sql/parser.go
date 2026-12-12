@@ -162,6 +162,8 @@ type Parser struct {
 	revoke                RevokeStmt
 	setRole               SetRoleStmt
 	resetRole             ResetRoleStmt
+	createExt             CreateExtensionStmt
+	dropExt               DropExtensionStmt
 	allowTrailingWithData bool
 	trailingWithDataPos   int
 

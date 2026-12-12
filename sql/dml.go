@@ -80,6 +80,10 @@ const (
 	KindSetRole
 	// KindResetRole is RESET ROLE, carried in [Statement.ResetRole].
 	KindResetRole
+	// KindCreateExtension is CREATE EXTENSION, carried in [Statement.CreateExtension].
+	KindCreateExtension
+	// KindDropExtension is DROP EXTENSION, carried in [Statement.DropExtension].
+	KindDropExtension
 )
 
 // String answers the statement's leading keyword.
@@ -139,6 +143,10 @@ func (k Kind) String() string {
 		return "SET ROLE"
 	case KindResetRole:
 		return "RESET ROLE"
+	case KindCreateExtension:
+		return "CREATE EXTENSION"
+	case KindDropExtension:
+		return "DROP EXTENSION"
 	}
 	return "SELECT"
 }
@@ -195,6 +203,8 @@ type Statement struct {
 	Revoke                  *RevokeStmt
 	SetRole                 *SetRoleStmt
 	ResetRole               *ResetRoleStmt
+	CreateExtension         *CreateExtensionStmt
+	DropExtension           *DropExtensionStmt
 }
 
 // ReturnsRows reports whether this parsed statement must execute through a
@@ -261,7 +271,8 @@ func (s *Statement) Params() int {
 		KindCreateSequence, KindAlterSequence, KindDropSequence,
 		KindSavepoint, KindReleaseSavepoint, KindRollbackToSavepoint,
 		KindCreateRole, KindAlterRole, KindDropRole, KindGrant, KindRevoke,
-		KindSetRole, KindResetRole:
+		KindSetRole, KindResetRole,
+		KindCreateExtension, KindDropExtension:
 		// A DDL statement has no placeholders. A schema is not data: a type, a
 		// path, and a table name are all compiled into the definition when the
 		// statement is prepared, so there is nothing left for a bind to supply.
