@@ -159,6 +159,9 @@ func (c *conn) beginTx(
 		}
 		transaction.layoutEpoch = epoch
 		transaction.views = epoch.views
+		if c.temps != nil {
+			c.temps.beginTx(options.ReadOnly)
+		}
 		return transaction, nil
 	}
 	if err := lockContext(ctx, &c.db.mu); err != nil {
@@ -208,6 +211,9 @@ func (c *conn) beginTx(
 			state.conflictRevision = state.conflicts.begin()
 			state.statementRevision = state.conflictRevision
 		}
+	}
+	if c.temps != nil {
+		c.temps.beginTx(options.ReadOnly)
 	}
 	return transaction, nil
 }
@@ -2497,11 +2503,22 @@ func (t *tx) Commit() error {
 		return errors.New("vibedb: transaction is already finished")
 	}
 	defer t.finish()
+	committed := false
+	defer func() {
+		if t.conn != nil && t.conn.temps != nil {
+			if committed {
+				t.conn.temps.commitTx()
+			} else {
+				t.conn.temps.rollbackTx()
+			}
+		}
+	}()
 	if t.primaryMutationGuard != nil {
 		return ErrDistributedTransactionConflict
 	}
 	dirtyNames := t.dirtyTableNames()
 	if len(dirtyNames) == 0 && t.distributedTarget == nil {
+		committed = true
 		return nil
 	}
 	if err := t.conn.requireDirectWriteAllowed(); err != nil {
@@ -2631,10 +2648,16 @@ func (t *tx) Commit() error {
 		return err
 	}
 
+	var err error
 	if len(dirty) == 1 && t.distributedTarget == nil {
-		return t.commitOneTable(dirty[0].name, dirty[0].table, dirty[0].state)
+		err = t.commitOneTable(dirty[0].name, dirty[0].table, dirty[0].state)
+	} else {
+		err = t.commitManyTables(dirty)
 	}
-	return t.commitManyTables(dirty)
+	if err == nil {
+		committed = true
+	}
+	return err
 }
 
 func (t *tx) writeConflict(
@@ -2880,6 +2903,9 @@ func transactionBatchError(err error) error {
 func (t *tx) Rollback() error {
 	if t.done {
 		return nil
+	}
+	if t.conn != nil && t.conn.temps != nil {
+		t.conn.temps.rollbackTx()
 	}
 	t.finish()
 	return nil

@@ -144,9 +144,39 @@ var typeNames = [...]struct {
 // This separation is deliberate: the parser reports the declaration and the
 // schema enforces its value domain; the adapter that maps a table onto storage
 // owns the physical-key codec.
+// TempTableOnCommit identifies the PostgreSQL ON COMMIT action for a
+// session-scoped temporary table.
+type TempTableOnCommit uint8
+
+const (
+	// OnCommitPreserveRows keeps temporary table rows across transaction commits (default).
+	OnCommitPreserveRows TempTableOnCommit = iota
+	// OnCommitDeleteRows truncates temporary table rows at the end of each transaction.
+	OnCommitDeleteRows
+	// OnCommitDrop drops the temporary table at the end of the current transaction.
+	OnCommitDrop
+)
+
+// String returns the canonical SQL spelling of an ON COMMIT action.
+func (a TempTableOnCommit) String() string {
+	switch a {
+	case OnCommitDeleteRows:
+		return "DELETE ROWS"
+	case OnCommitDrop:
+		return "DROP"
+	default:
+		return "PRESERVE ROWS"
+	}
+}
+
 type CreateTableStmt struct {
 	// Table is the collection created.
 	Table string
+	// Temporary records CREATE [LOCAL|GLOBAL] [TEMP|TEMPORARY] TABLE (or
+	// CREATE TABLE pg_temp.<name>).
+	Temporary bool
+	// OnCommit records the ON COMMIT action for a temporary table.
+	OnCommit TempTableOnCommit
 	// Columns are the declared constraints, in source order. Nil for a table
 	// declared without a column list, which is a collection with no schema.
 	Columns []ColumnDef

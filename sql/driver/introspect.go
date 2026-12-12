@@ -106,14 +106,25 @@ type ViewInfo struct {
 // RowDescription OID/column cache). Returns 0 if the session is closed or no
 // layout epoch is published.
 func (s *Session) CatalogEpoch() uint64 {
-	if s.live() != nil || s.conn.db == nil {
+	if s.live() != nil {
 		return 0
+	}
+	tEpoch := s.conn.tempEpoch()
+	if s.conn.db == nil {
+		return tEpoch
 	}
 	epoch := s.conn.db.layoutEpoch.Load()
 	if epoch == nil {
-		return 0
+		return tEpoch
 	}
-	return epoch.version
+	if tEpoch == 0 {
+		return epoch.version
+	}
+	combined := epoch.version ^ ((tEpoch + 1) * 0x9e3779b97f4a7c15)
+	if combined == 0 {
+		combined = 1
+	}
+	return combined
 }
 
 // Views returns the cataloged SQL views sorted by name.
@@ -149,6 +160,9 @@ func (s *Session) Tables(ctx context.Context) ([]TableInfo, error) {
 	if err := s.live(); err != nil {
 		return nil, err
 	}
+	if s.conn.db == nil {
+		return s.conn.temps.tableInfos(), nil
+	}
 	d := s.conn.db
 	if err := rlockContext(ctx, &d.mu); err != nil {
 		return nil, err
@@ -157,9 +171,25 @@ func (s *Session) Tables(ctx context.Context) ([]TableInfo, error) {
 	if d.closed {
 		return nil, ErrDatabaseClosed
 	}
-	out := make([]TableInfo, 0, len(d.catalog.Tables))
+	if s.conn.temps == nil || len(s.conn.temps.tables) == 0 {
+		out := make([]TableInfo, 0, len(d.catalog.Tables))
+		for name, meta := range d.catalog.Tables {
+			out = append(out, tableInfoFromMeta(name, meta))
+		}
+		slices.SortFunc(out, func(a, b TableInfo) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+		return out, nil
+	}
+	out := make([]TableInfo, 0, len(d.catalog.Tables)+len(s.conn.temps.tables))
 	for name, meta := range d.catalog.Tables {
+		if s.conn.temps.tables[name] != nil {
+			continue // shadowed by session temporary table
+		}
 		out = append(out, tableInfoFromMeta(name, meta))
+	}
+	for name, tbl := range s.conn.temps.tables {
+		out = append(out, tableInfoFromMeta(name, tbl.meta))
 	}
 	slices.SortFunc(out, func(a, b TableInfo) int {
 		return strings.Compare(a.Name, b.Name)

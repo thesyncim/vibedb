@@ -22,7 +22,7 @@ func (s *session) cachedSimple(text string) *prepared {
 		return nil
 	}
 	reuser, ok := stmt.runtime.(BackendStatementParseReuser)
-	if !ok || !reuser.ReusableForParse() {
+	if !ok || !reuser.ReusableForParse() || !s.catalogEpochCurrent(stmt) {
 		return nil
 	}
 	return stmt

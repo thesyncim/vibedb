@@ -18,7 +18,11 @@ func (c *conn) validateSurfaceContext(
 		if statement.CreateTable.AsQuery != nil {
 			return nil
 		}
-		if len(statement.CreateTable.PrimaryKey) == 0 || len(statement.CreateTable.PrimaryKey) > 4 {
+		if statement.CreateTable.Temporary {
+			if len(statement.CreateTable.PrimaryKey) > 4 {
+				return fmt.Errorf("vibedb: CREATE TEMP TABLE supports at most 4 PRIMARY KEY JSON paths")
+			}
+		} else if len(statement.CreateTable.PrimaryKey) == 0 || len(statement.CreateTable.PrimaryKey) > 4 {
 			return fmt.Errorf("vibedb: CREATE TABLE requires between 1 and 4 PRIMARY KEY JSON paths")
 		}
 		for i := range statement.CreateTable.Columns {
@@ -36,16 +40,22 @@ func (c *conn) validateSurfaceContext(
 		return nil
 	case sqlast.KindInsert:
 		if statement.Insert.ConflictTarget != nil {
-			if err := rlockContext(ctx, &c.db.mu); err != nil {
-				return err
+			if c.db != nil {
+				if err := rlockContext(ctx, &c.db.mu); err != nil {
+					return err
+				}
 			}
 			t, exists := c.mutationValidationTableLocked(statement.Insert.Table)
 			if !exists {
-				c.db.mu.RUnlock()
+				if c.db != nil {
+					c.db.mu.RUnlock()
+				}
 				return fmt.Errorf("%w: %q", ErrTableNotFound, statement.Insert.Table)
 			}
 			err := validateInsertConflictTarget(source, statement.Insert, t.meta)
-			c.db.mu.RUnlock()
+			if c.db != nil {
+				c.db.mu.RUnlock()
+			}
 			if err != nil {
 				return err
 			}
@@ -56,12 +66,16 @@ func (c *conn) validateSurfaceContext(
 			}
 		}
 		if update := statement.Insert.OnConflictUpdate; update != nil {
-			if err := rlockContext(ctx, &c.db.mu); err != nil {
-				return err
+			if c.db != nil {
+				if err := rlockContext(ctx, &c.db.mu); err != nil {
+					return err
+				}
 			}
 			t, exists := c.mutationValidationTableLocked(statement.Insert.Table)
 			if !exists {
-				c.db.mu.RUnlock()
+				if c.db != nil {
+					c.db.mu.RUnlock()
+				}
 				return fmt.Errorf(
 					"%w: %q", ErrTableNotFound, statement.Insert.Table,
 				)
@@ -73,29 +87,39 @@ func (c *conn) validateSurfaceContext(
 				),
 				t.meta, update,
 			)
-			c.db.mu.RUnlock()
+			if c.db != nil {
+				c.db.mu.RUnlock()
+			}
 			if err != nil {
 				return err
 			}
 		}
 		if statement.Insert.Source != nil {
-			if err := rlockContext(ctx, &c.db.mu); err != nil {
-				return err
+			if c.db != nil {
+				if err := rlockContext(ctx, &c.db.mu); err != nil {
+					return err
+				}
 			}
 			err := c.validateSelectTables(statement.Insert.Source)
-			c.db.mu.RUnlock()
+			if c.db != nil {
+				c.db.mu.RUnlock()
+			}
 			if err != nil {
 				return err
 			}
 		}
 	case sqlast.KindUpdate:
 		if len(statement.Update.Assignments) != 0 {
-			if err := rlockContext(ctx, &c.db.mu); err != nil {
-				return err
+			if c.db != nil {
+				if err := rlockContext(ctx, &c.db.mu); err != nil {
+					return err
+				}
 			}
 			t, exists := c.mutationValidationTableLocked(statement.Update.Table)
 			if !exists {
-				c.db.mu.RUnlock()
+				if c.db != nil {
+					c.db.mu.RUnlock()
+				}
 				return fmt.Errorf(
 					"%w: %q", ErrTableNotFound, statement.Update.Table,
 				)
@@ -103,7 +127,9 @@ func (c *conn) validateSurfaceContext(
 			err := validateDeclaredColumnAssignments(
 				statement.Update.Table, t.meta, statement.Update.Assignments,
 			)
-			c.db.mu.RUnlock()
+			if c.db != nil {
+				c.db.mu.RUnlock()
+			}
 			return err
 		}
 	case sqlast.KindCreateIndex:
@@ -123,7 +149,19 @@ func (c *conn) validateSurfaceContext(
 		// present. Execution rechecks the catalog under its exclusive lock.
 		return nil
 	}
+	if statement.Kind == sqlast.KindAlterTable && statement.AlterTable.IfExists {
+		return nil
+	}
 	if statement.Kind == sqlast.KindDropIndex {
+		if c.isTempIndex(statement.DropIndex.Name, statement.DropIndex.Table) {
+			return nil
+		}
+		if c.db == nil {
+			if statement.DropIndex.IfExists {
+				return nil
+			}
+			return fmt.Errorf("%w: %q", ErrIndexNotFound, statement.DropIndex.Name)
+		}
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return err
 		}
@@ -131,12 +169,23 @@ func (c *conn) validateSurfaceContext(
 		_, _, err := c.db.resolveDropIndexLocked(statement.DropIndex)
 		return err
 	}
-	if err := rlockContext(ctx, &c.db.mu); err != nil {
-		return err
+	if c.db != nil {
+		if err := rlockContext(ctx, &c.db.mu); err != nil {
+			return err
+		}
+		defer c.db.mu.RUnlock()
 	}
-	defer c.db.mu.RUnlock()
 	if statement.Kind == sqlast.KindSelect {
 		return c.validateSelectTables(statement.Select)
+	}
+	if c.lookupTempTable(statement.Table()) != nil {
+		return nil
+	}
+	if _, explicit := stripPGTempPrefix(statement.Table()); explicit {
+		return fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
+	}
+	if c.db == nil {
+		return fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
 	}
 	if _, exists := c.db.tables[statement.Table()]; !exists {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
@@ -191,6 +240,14 @@ func validateInsertConflictTarget(source string, insert *sqlast.InsertStmt, meta
 // replacement live table after a concurrent DROP/CREATE would classify the
 // same authored column differently from the incarnation execution can read.
 func (c *conn) mutationValidationTableLocked(name string) (*table, bool) {
+	if c != nil {
+		if tbl := c.lookupTempTable(name); tbl != nil {
+			return tbl.asTableWrapper(), true
+		}
+		if _, explicit := stripPGTempPrefix(name); explicit {
+			return nil, false
+		}
+	}
 	if c != nil && c.tx != nil {
 		if layout, exists := c.tx.tableLayoutAtBegin(name); exists &&
 			layout.incarnation != nil {
@@ -300,13 +357,21 @@ func (w *selectTableValidation) setExpr(expression *sqlast.SetExpr) error {
 }
 
 func (c *conn) selectTableExists(name string) bool {
+	if c.lookupTempTable(name) != nil {
+		return true
+	}
+	if _, explicit := stripPGTempPrefix(name); explicit {
+		return false
+	}
 	if c.tx != nil {
 		if _, exists := c.tx.tableLayoutAtBegin(name); exists {
 			return true
 		}
 	}
-	if _, exists := c.db.tables[name]; exists {
-		return true
+	if c.db != nil {
+		if _, exists := c.db.tables[name]; exists {
+			return true
+		}
 	}
 	return isVirtualCatalogTable(name)
 }

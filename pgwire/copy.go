@@ -36,6 +36,7 @@ const (
 
 type copyCommand struct {
 	dir          copyDirection
+	schema       string
 	table        string
 	columns      []string
 	query        string // non-empty for COPY (SELECT ...) TO STDOUT
@@ -124,11 +125,13 @@ func parseCopyCommand(src string) (*copyCommand, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Optional schema qualification: public.tbl -> tbl
+		// Optional schema qualification: public.tbl or pg_temp.tbl
 		s.skip()
 		if s.pos < len(s.src) && s.src[s.pos] == '.' {
 			s.pos++
-			if !strings.EqualFold(tbl, "public") {
+			if strings.EqualFold(tbl, "pg_temp") {
+				cmd.schema = "pg_temp"
+			} else if !strings.EqualFold(tbl, "public") {
 				return nil, newError(sqlstateCopyInvalidSchema,
 					fmt.Sprintf("schema %q does not exist", tbl))
 			}
@@ -642,10 +645,17 @@ const (
 	copyOutFrameBytes         = 32 << 10
 )
 
-func buildCopyInsertSQL(table string, cols []string, rows int) string {
+func formatCopyTableRef(schema, table string) string {
+	if schema == "pg_temp" {
+		return "pg_temp." + quoteCopyIdent(table)
+	}
+	return quoteCopyIdent(table)
+}
+
+func buildCopyInsertSQL(schema, table string, cols []string, rows int) string {
 	var sb strings.Builder
 	sb.WriteString("INSERT INTO ")
-	sb.WriteString(quoteCopyIdent(table))
+	sb.WriteString(formatCopyTableRef(schema, table))
 	wholeDoc := len(cols) == 1 && cols[0] == "$doc"
 	if !wholeDoc {
 		sb.WriteString(" (")
@@ -719,7 +729,16 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 		colRetains[i] = copyColumnRetainsBytes(colInfos[i])
 	}
 	ctx := s.operationContext()
-	if autocommitWrites(s.sql) {
+	// Prepare the 1-row INSERT up front to validate target table/columns and
+	// permissions before entering CopyIn mode. This statement also serves 1-row
+	// tails and row-by-row diagnostic replay when a multi-row batch fails.
+	stmt1, err := s.sql.Prepare(ctx, buildCopyInsertSQL(cmd.schema, cmd.table, cols, 1))
+	if err != nil {
+		return asPGError(err)
+	}
+	defer stmt1.Close()
+
+	if autocommitWrites(s.sql) && !isSessionLocalStatement(stmt1) {
 		// Each row would be its own durable request, so a failure part way
 		// through would leave a committed prefix. COPY is atomic or refused.
 		return newError(sqlstateFeatureNotSupported,
@@ -731,15 +750,9 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 		}
 	}
 	rowLimit := copyRowLimit(s.sql)
-
-	// Prepare the 1-row INSERT up front to validate target table/columns and
-	// permissions before entering CopyIn mode. This statement also serves 1-row
-	// tails and row-by-row diagnostic replay when a multi-row batch fails.
-	stmt1, err := s.sql.Prepare(ctx, buildCopyInsertSQL(cmd.table, cols, 1))
-	if err != nil {
-		return asPGError(err)
+	if isSessionLocalStatement(stmt1) {
+		rowLimit = 0
 	}
-	defer stmt1.Close()
 
 	// COPY FROM is one statement and commits atomically: outside a block it
 	// runs in its own transaction, inside one it joins the block. A backend
@@ -850,7 +863,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 		if n == batchRows {
 			if stmtBatch == nil {
 				var prepErr error
-				stmtBatch, prepErr = s.sql.Prepare(ctx, buildCopyInsertSQL(cmd.table, cols, batchRows))
+				stmtBatch, prepErr = s.sql.Prepare(ctx, buildCopyInsertSQL(cmd.schema, cmd.table, cols, batchRows))
 				if prepErr != nil {
 					return asPGError(prepErr)
 				}
@@ -858,7 +871,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 			execStmt = stmtBatch
 		} else {
 			var prepErr error
-			execStmt, prepErr = s.sql.Prepare(ctx, buildCopyInsertSQL(cmd.table, cols, n))
+			execStmt, prepErr = s.sql.Prepare(ctx, buildCopyInsertSQL(cmd.schema, cmd.table, cols, n))
 			if prepErr != nil {
 				return asPGError(prepErr)
 			}
@@ -1130,7 +1143,7 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 			}
 		}
 		sb.WriteString(" FROM ")
-		sb.WriteString(quoteCopyIdent(cmd.table))
+		sb.WriteString(formatCopyTableRef(cmd.schema, cmd.table))
 		selectSQL = sb.String()
 	}
 

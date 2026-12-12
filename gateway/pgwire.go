@@ -245,6 +245,8 @@ type postgresSession struct {
 	savepoints          []postgresSavepoint
 	distTx              *DistributedTxSession
 	seqSession          *clusterSequenceSession
+	tempSession         *driver.Session
+	tempSavepointNames  []string
 	// readPolicy is the session's pgwire read policy, ReadStrong, ReadFollower,
 	// or ReadStale, and staleness its vibedb.read_staleness. They reach only
 	// the per-execute profile of a standalone SELECT, never a shared Executor
@@ -474,6 +476,11 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 		s.txReadOnly = options.ReadOnly
 		s.txWrites = s.txWrites[:0]
 		s.savepoints = s.savepoints[:0]
+		if err := s.beginTempTx(ctx, options); err != nil {
+			_ = dtx.Rollback(ctx)
+			s.distTx = nil
+			return err
+		}
 		s.state = driver.SessionInTransaction
 		return nil
 	}
@@ -483,6 +490,9 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 	s.txReadOnly = options.ReadOnly
 	s.txWrites = s.txWrites[:0]
 	s.savepoints = s.savepoints[:0]
+	if err := s.beginTempTx(ctx, options); err != nil {
+		return err
+	}
 	s.state = driver.SessionInTransaction
 	return nil
 }
@@ -503,11 +513,13 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 				ctx = authCtx
 			}
 			_ = dtx.Rollback(ctx)
+			s.rollbackTempTx(ctx)
 			return driver.ErrTransactionFailed
 		}
 		stmtCtx, stmtErr := s.beginStatement(ctx)
 		if stmtErr != nil {
 			_ = dtx.Rollback(ctx)
+			s.rollbackTempTx(ctx)
 			return stmtErr
 		}
 		defer func() {
@@ -519,6 +531,9 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 			// Ensure an early ctx.Err() return from Commit cannot strand an
 			// active transaction in InteractiveCoordinator.activeTxns.
 			_ = dtx.Rollback(context.WithoutCancel(stmtCtx))
+			s.rollbackTempTx(ctx)
+		} else {
+			s.commitTempTx(ctx)
 		}
 		return err
 	}
@@ -529,13 +544,16 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 	s.savepoints = nil
 	s.state = driver.SessionIdle
 	if failed {
+		s.rollbackTempTx(ctx)
 		return driver.ErrTransactionFailed
 	}
 	if len(pending) == 0 {
+		s.commitTempTx(ctx)
 		return nil
 	}
 	stmtCtx, stmtErr := s.beginStatement(ctx)
 	if stmtErr != nil {
+		s.rollbackTempTx(ctx)
 		return stmtErr
 	}
 	defer func() {
@@ -547,15 +565,22 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 	// group here is an unknown outcome.
 	if s.backend != nil && s.backend.WriteBatch != nil {
 		_, err = s.backend.WriteBatch(stmtCtx, s.authority, pending)
-		return commitWriteFailure(stmtCtx, err)
+		if err != nil {
+			s.rollbackTempTx(ctx)
+			return commitWriteFailure(stmtCtx, err)
+		}
+		s.commitTempTx(ctx)
+		return nil
 	}
 	if s.backend != nil && s.backend.Write != nil {
 		for _, q := range pending {
 			if _, err = s.backend.Write(stmtCtx, s.authority, q); err != nil {
+				s.rollbackTempTx(ctx)
 				return commitWriteFailure(stmtCtx, err)
 			}
 		}
 	}
+	s.commitTempTx(ctx)
 	return nil
 }
 
@@ -579,15 +604,17 @@ func (s *postgresSession) Rollback(ctx context.Context) error {
 		if authCtx, authErr := serviceauthz.WithAuthority(ctx, s.authority); authErr == nil {
 			ctx = authCtx
 		}
+		s.rollbackTempTx(ctx)
 		return dtx.Rollback(ctx)
 	}
 	s.txReadOnly = false
 	s.txWrites = nil
 	s.savepoints = nil
 	s.state = driver.SessionIdle
+	s.rollbackTempTx(ctx)
 	return nil
 }
-func (s *postgresSession) Savepoint(_ context.Context, name string) error {
+func (s *postgresSession) Savepoint(ctx context.Context, name string) error {
 	if s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed
 	}
@@ -601,7 +628,10 @@ func (s *postgresSession) Savepoint(_ context.Context, name string) error {
 		return driver.ErrNoTransaction
 	}
 	if s.distTx != nil {
-		return s.distTx.Savepoint(name)
+		if err := s.distTx.Savepoint(name); err != nil {
+			return err
+		}
+		return s.savepointTempTx(ctx, name)
 	}
 	if len(s.savepoints) >= maxPostgresSavepoints {
 		return driver.ErrTooManySavepoints
@@ -610,9 +640,9 @@ func (s *postgresSession) Savepoint(_ context.Context, name string) error {
 		name:       name,
 		writeCount: len(s.txWrites),
 	})
-	return nil
+	return s.savepointTempTx(ctx, name)
 }
-func (s *postgresSession) ReleaseSavepoint(_ context.Context, name string) error {
+func (s *postgresSession) ReleaseSavepoint(ctx context.Context, name string) error {
 	if s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed
 	}
@@ -626,17 +656,22 @@ func (s *postgresSession) ReleaseSavepoint(_ context.Context, name string) error
 		return driver.ErrNoTransaction
 	}
 	if s.distTx != nil {
-		return s.distTx.ReleaseSavepoint(name)
+		if err := s.distTx.ReleaseSavepoint(name); err != nil {
+			return err
+		}
+		s.releaseSavepointTempTx(ctx, name)
+		return nil
 	}
 	for i := len(s.savepoints) - 1; i >= 0; i-- {
 		if s.savepoints[i].name == name {
 			s.savepoints = s.savepoints[:i]
+			s.releaseSavepointTempTx(ctx, name)
 			return nil
 		}
 	}
 	return fmt.Errorf("%w: %q", driver.ErrSavepointNotFound, name)
 }
-func (s *postgresSession) RollbackTo(_ context.Context, name string) error {
+func (s *postgresSession) RollbackTo(ctx context.Context, name string) error {
 	if s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed
 	}
@@ -647,6 +682,7 @@ func (s *postgresSession) RollbackTo(_ context.Context, name string) error {
 		if err := s.distTx.RollbackTo(name); err != nil {
 			return err
 		}
+		s.rollbackToTempTx(ctx, name)
 		s.state = driver.SessionInTransaction
 		return nil
 	}
@@ -654,6 +690,7 @@ func (s *postgresSession) RollbackTo(_ context.Context, name string) error {
 		if s.savepoints[i].name == name {
 			s.txWrites = s.txWrites[:s.savepoints[i].writeCount]
 			s.savepoints = s.savepoints[:i+1]
+			s.rollbackToTempTx(ctx, name)
 			s.state = driver.SessionInTransaction
 			return nil
 		}
@@ -677,6 +714,7 @@ func (s *postgresSession) Close() error {
 	for statement := range s.statements {
 		_ = statement.Close()
 	}
+	s.closeTempSession()
 	s.releaseReadCache()
 	s.writeCache = postgresWriteCache{}
 	s.writeCacheExtra = [15]postgresWriteCache{}
@@ -728,6 +766,7 @@ func (s *postgresSession) takeCachedRead(
 			statsEpoch:          c.statsEpoch,
 			viewGeneration:      c.viewGeneration,
 			rbacChecks:          c.rbacChecks,
+			tempEpoch:           s.tempCatalogEpoch(),
 			execution:           c.execution,
 		}
 		*c = postgresReadCache{}
@@ -790,7 +829,8 @@ func (s *postgresSession) Tables(ctx context.Context) ([]driver.TableInfo, error
 		return nil, ErrNoCatalog
 	}
 	profiles := snapshot.ReplicatedTableProfiles()
-	return s.attachMatViewTableInfos(snapshot, replicatedTableInfos(snapshot, profiles)), nil
+	perm := s.attachMatViewTableInfos(snapshot, replicatedTableInfos(snapshot, profiles))
+	return s.mergeTempTableInfos(ctx, perm), nil
 }
 
 // CatalogEpoch implements pgwire.BackendCatalogEpoch by combining the current
@@ -807,7 +847,8 @@ func (s *postgresSession) CatalogEpoch() uint64 {
 	}
 	catGen := snapshot.Generation()
 	viewGen := s.backend.viewRegistry().currentGeneration()
-	epoch := (catGen+1)*0x9e3779b97f4a7c15 ^ ((viewGen + 1) * 0xbf58476d1ce4e5b9)
+	tempGen := s.tempCatalogEpoch()
+	epoch := (catGen+1)*0x9e3779b97f4a7c15 ^ ((viewGen + 1) * 0xbf58476d1ce4e5b9) ^ ((tempGen + 1) * 0x94d049bb133111eb)
 	if epoch == 0 {
 		epoch = 1
 	}
@@ -862,12 +903,14 @@ func (s *postgresSession) prepare(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if cached := s.takeCachedRead(text, parameterTypes); cached != nil {
-		return cached, nil
-	}
-	if !s.backend.rbacEnabled() {
-		if cached := s.takeCachedWrite(text, parameterTypes); cached != nil {
+	if !s.hasActiveTempTables() {
+		if cached := s.takeCachedRead(text, parameterTypes); cached != nil {
 			return cached, nil
+		}
+		if !s.backend.rbacEnabled() {
+			if cached := s.takeCachedWrite(text, parameterTypes); cached != nil {
+				return cached, nil
+			}
 		}
 	}
 	// Wire request storage may be reused after this call. The compiled tree and
@@ -891,6 +934,9 @@ func (s *postgresSession) prepare(
 		return s.prepareRBAC(ctx, text, &parsed)
 	}
 	rbacPlan := driver.ExtractStatementRBAC(&parsed)
+	if tempStmt, handled, tempErr := s.tryPrepareTemp(ctx, text, &parsed, parameterTypes, queryParameterTypes); handled {
+		return tempStmt, tempErr
+	}
 	if parsed.Kind == sqlast.KindAnalyze {
 		stmt, analyzeErr := s.prepareAnalyze(ctx, text, parsed.AnalyzeStmt)
 		if analyzeErr != nil {
@@ -998,6 +1044,7 @@ func (s *postgresSession) prepare(
 					paramTypes:         postgresSelectParameterTypes(compiled),
 					viewGeneration:     viewGeneration,
 					rbacChecks:         cloneRBACRequirements(rbacPlan.Checks),
+					tempEpoch:          s.tempCatalogEpoch(),
 				}
 				s.statements[statement] = struct{}{}
 				return statement, nil
@@ -1022,6 +1069,7 @@ func (s *postgresSession) prepare(
 		statsEpoch:        statsEpoch,
 		viewGeneration:    viewGeneration,
 		rbacChecks:        cloneRBACRequirements(rbacPlan.Checks),
+		tempEpoch:         s.tempCatalogEpoch(),
 		execution:         execution,
 	}
 	if !local && len(text) <= maxPostgresReadCacheSQLBytes &&
@@ -1136,6 +1184,7 @@ type postgresStatement struct {
 	statsEpoch          uint64
 	viewGeneration      uint64
 	rbacChecks          []driver.RBACRequirement
+	tempEpoch           uint64
 	execution           preparedQueryExecution
 }
 
@@ -1177,7 +1226,8 @@ func (p *postgresStatement) ReusableForParse() bool {
 	snapshot := p.session.backend.Executor.catalog.Current()
 	return snapshot != nil && snapshot.Generation() == p.catalogGeneration &&
 		snapshot.StatsEpoch() == p.statsEpoch &&
-		p.session.backend.viewRegistry().currentGeneration() == p.viewGeneration
+		p.session.backend.viewRegistry().currentGeneration() == p.viewGeneration &&
+		p.session.tempCatalogEpoch() == p.tempEpoch
 }
 func (p *postgresStatement) Columns() []string {
 	if p.explain {

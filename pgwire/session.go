@@ -538,6 +538,10 @@ type prepared struct {
 
 	// runtime is the shared typed SQL runtime statement for a writable catalog.
 	runtime BackendStatement
+	// catalogEpoch pins the session's BackendCatalogEpoch (which includes any
+	// session-local temporary table generation) at Prepare time so cached
+	// preparations never serve stale permanent plans after shadowing DDL.
+	catalogEpoch uint64
 	// paramKinds consolidates the scalar/document role of every wire parameter,
 	// including repeated $n occurrences.
 	paramKinds []sqldriver.ParamKind
@@ -1969,7 +1973,7 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 			if scan.cancelErr != nil {
 				return false, scan.cancelErr
 			}
-			if strings.EqualFold(word, "CREATE") ||
+			if (strings.EqualFold(word, "CREATE") ||
 				strings.EqualFold(word, "DROP") ||
 				strings.EqualFold(word, "ALTER") ||
 				strings.EqualFold(word, "TRUNCATE") ||
@@ -1977,7 +1981,7 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 				strings.EqualFold(word, "REVOKE") ||
 				strings.EqualFold(word, "REFRESH") ||
 				strings.EqualFold(word, "ANALYZE") ||
-				strings.EqualFold(word, "ANALYSE") {
+				strings.EqualFold(word, "ANALYSE")) && !isTempTableDDLText(text) {
 				ddl = true
 			} else if strings.EqualFold(word, "SET") || strings.EqualFold(word, "RESET") {
 				// SET ROLE / RESET ROLE modify session state without opening
@@ -2372,7 +2376,18 @@ func (s *session) prepare(
 		p.cols = columnsFor(nil, runtime.Columns(), runtime.AppendSchema(nil))
 		s.enrichResultColumns(p.cols, lowered, s.typedResults)
 	}
+	if ep, ok := s.sql.(BackendCatalogEpoch); ok {
+		p.catalogEpoch = ep.CatalogEpoch()
+	}
 	return p, nil
+}
+
+func (s *session) catalogEpochCurrent(p *prepared) bool {
+	if p == nil || p.catalogEpoch == 0 {
+		return true
+	}
+	ep, ok := s.sql.(BackendCatalogEpoch)
+	return !ok || ep.CatalogEpoch() == p.catalogEpoch
 }
 
 func configureRuntimeParams(p *prepared) error {
@@ -2850,8 +2865,9 @@ func (s *session) executeRuntimeExec(p *portal) error {
 		_ = s.takeCancel()
 		return s.backendError(err, p.stmt.sql)
 	}
+	sessionLocal := isSessionLocalStatement(p.stmt.runtime)
 	if s.takeCancel() {
-		if !runtimeKindIsDDL(kind) && !autocommitWrites(s.sql) &&
+		if (!runtimeKindIsDDL(kind) || sessionLocal) && !autocommitWrites(s.sql) &&
 			!(directAutocommit(s.sql) && s.sql.State() == sqldriver.SessionIdle) {
 			return s.queryCanceledError()
 		}
@@ -2874,7 +2890,7 @@ func (s *session) executeRuntimeExec(p *portal) error {
 		kind == sqlast.KindDropRole || kind == sqlast.KindGrant || kind == sqlast.KindRevoke {
 		s.clearSimpleCache()
 	}
-	if runtimeKindIsDDL(kind) {
+	if runtimeKindIsDDL(kind) && !sessionLocal {
 		s.server.recordCatalogDDLWithProbe(p.stmt.sql, s.probeSequenceCurrval)
 	}
 	s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(execStart), result.RowsAffected)
@@ -2888,7 +2904,7 @@ func (s *session) executeRuntimeExec(p *portal) error {
 // and must not be schema DDL or session-role control, which must execute
 // directly on s.sql.
 func directPipelineEligible(sqlSession BackendSession, stmt *prepared) bool {
-	if stmt == nil || stmt.runtime == nil || stmt.runtime.ReturnsRows() {
+	if stmt == nil || stmt.runtime == nil || stmt.runtime.ReturnsRows() || isSessionLocalStatement(stmt.runtime) {
 		return false
 	}
 	if !autocommitWrites(sqlSession) && !directAutocommit(sqlSession) {
@@ -3508,6 +3524,41 @@ func (s *session) currentUser() string {
 	return s.user
 }
 
+func isTempTableDDLText(src string) bool {
+	sc := newScanner(src, nil)
+	first := sc.word()
+	switch {
+	case strings.EqualFold(first, "CREATE"):
+		next := sc.word()
+		if strings.EqualFold(next, "LOCAL") || strings.EqualFold(next, "GLOBAL") {
+			next = sc.word()
+		}
+		if strings.EqualFold(next, "TEMP") || strings.EqualFold(next, "TEMPORARY") {
+			return strings.EqualFold(sc.word(), "TABLE")
+		}
+		if strings.EqualFold(next, "TABLE") {
+			w := sc.word()
+			if strings.EqualFold(w, "IF") {
+				_ = sc.word() // NOT
+				_ = sc.word() // EXISTS
+				w = sc.word()
+			}
+			return strings.EqualFold(w, "pg_temp") && sc.symbol('.')
+		}
+	case strings.EqualFold(first, "DROP"), strings.EqualFold(first, "ALTER"), strings.EqualFold(first, "TRUNCATE"):
+		next := sc.word()
+		if strings.EqualFold(next, "TABLE") {
+			next = sc.word()
+		}
+		if strings.EqualFold(next, "IF") {
+			_ = sc.word() // EXISTS
+			next = sc.word()
+		}
+		return strings.EqualFold(next, "pg_temp") && sc.symbol('.')
+	}
+	return false
+}
+
 func runtimeKindIsDDL(kind sqlast.Kind) bool {
 	switch kind {
 	case sqlast.KindCreateTable, sqlast.KindCreateIndex, sqlast.KindAlterTable, sqlast.KindDropTable,
@@ -3742,6 +3793,9 @@ func (s *session) discardAll() {
 	s.rowDescEpoch = 0
 	s.clearDirectPoolCaches()
 	s.unlistenAll()
+	if discarder, ok := s.sql.(BackendSessionTempDiscarder); ok {
+		discarder.DiscardTemp()
+	}
 }
 
 func (s *session) clearDirectPoolCaches() {

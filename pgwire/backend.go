@@ -252,6 +252,25 @@ type BackendStatementParseReuser interface {
 	ReusableForParse() bool
 }
 
+// BackendStatementSessionLocal marks a prepared statement that operates on or
+// depends on session-scoped state (such as temporary tables) and therefore must
+// execute on the owning BackendSession rather than a pooled session or the
+// shared catalog-metadata registry.
+type BackendStatementSessionLocal interface {
+	SessionLocal() bool
+}
+
+func isSessionLocalStatement(st BackendStatement) bool {
+	sl, ok := st.(BackendStatementSessionLocal)
+	return ok && sl.SessionLocal()
+}
+
+// BackendSessionTempDiscarder is optionally implemented by a BackendSession
+// that maintains session-scoped temporary tables dropped by DISCARD ALL.
+type BackendSessionTempDiscarder interface {
+	DiscardTemp()
+}
+
 // BackendStatementRetainedBytes is the optional ownership contract for a
 // prepared backend statement. The returned count covers only storage owned by
 // that statement; pgwire still charges its fixed preparation allowance and
@@ -373,6 +392,10 @@ func (backend embeddedBackend) NewSession(ctx context.Context, _ SessionIdentity
 
 type embeddedSession struct{ *sqldriver.Session }
 
+func (session *embeddedSession) DiscardTemp() {
+	session.Session.DiscardTemp()
+}
+
 func (session *embeddedSession) Prepare(ctx context.Context, sql string) (BackendStatement, error) {
 	statement, err := session.Session.Prepare(ctx, sql)
 	if err != nil {
@@ -396,6 +419,10 @@ func (session *embeddedSession) PrepareWithParameterTypes(
 }
 
 type embeddedStatement struct{ *sqldriver.Prepared }
+
+func (statement *embeddedStatement) SessionLocal() bool {
+	return statement.Prepared.SessionLocal()
+}
 
 func (statement *embeddedStatement) QueryInto(ctx context.Context, args []any, rows *BackendRows) error {
 	if rows == nil {

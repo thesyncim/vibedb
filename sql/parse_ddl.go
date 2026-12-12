@@ -31,6 +31,9 @@ func (p *Parser) parseCreate(dst *Statement) error {
 	case p.acceptKeyword(kwTable):
 		dst.Kind, dst.CreateTable = KindCreateTable, &p.tbl
 		return p.parseCreateTable()
+	case tokenTextEqual(p.tok, "TEMP"), tokenTextEqual(p.tok, "TEMPORARY"),
+		tokenTextEqual(p.tok, "LOCAL"), tokenTextEqual(p.tok, "GLOBAL"):
+		return p.parseCreateTemporary(dst)
 	case p.atKeyword(kwIndex):
 		p.advance()
 		dst.Kind, dst.CreateIndex = KindCreateIndex, &p.idx
@@ -90,10 +93,35 @@ func isUnsupportedCreateObject(name string) bool {
 	case "SCHEMA", "TYPE", "DOMAIN", "FUNCTION", "PROCEDURE",
 		"TRIGGER", "EXTENSION", "POLICY", "DATABASE",
 		"PUBLICATION", "SUBSCRIPTION", "TABLESPACE", "COLLATION",
-		"AGGREGATE", "OPERATOR", "RULE", "SERVER", "FOREIGN", "TEMP", "TEMPORARY", "UNLOGGED":
+		"AGGREGATE", "OPERATOR", "RULE", "SERVER", "FOREIGN", "UNLOGGED":
 		return true
 	}
 	return false
+}
+
+func (p *Parser) parseCreateTemporary(dst *Statement) error {
+	if tokenTextEqual(p.tok, "LOCAL") || tokenTextEqual(p.tok, "GLOBAL") {
+		p.advance()
+		if !tokenTextEqual(p.tok, "TEMP") && !tokenTextEqual(p.tok, "TEMPORARY") {
+			return p.errHere("expected TEMP or TEMPORARY after LOCAL or GLOBAL")
+		}
+	}
+	p.advance() // TEMP or TEMPORARY
+	if p.acceptKeyword(kwTable) {
+		dst.Kind, dst.CreateTable = KindCreateTable, &p.tbl
+		return p.parseCreateTableWithTemporary(true)
+	}
+	if p.atKeyword(kwView) || tokenTextEqual(p.tok, "SEQUENCE") {
+		return p.featureNotSupportedHere("CREATE TEMPORARY " + asciiUpper(p.tok.text) + " is not supported")
+	}
+	return p.errHere("expected TABLE after TEMPORARY")
+}
+
+func qualifySchemaCollection(schema, table string) string {
+	if equalFoldASCII(schema, "pg_catalog") {
+		return "pg_catalog." + strings.ToLower(table)
+	}
+	return "pg_temp." + table
 }
 
 func asciiUpper(s string) string {
@@ -416,6 +444,10 @@ func (p *Parser) parseAlterAddConstraint(constraintName string) error {
 // --- CREATE TABLE ------------------------------------------------------------
 
 func (p *Parser) parseCreateTable() error {
+	return p.parseCreateTableWithTemporary(false)
+}
+
+func (p *Parser) parseCreateTableWithTemporary(temporary bool) error {
 	p.tbl = CreateTableStmt{}
 	p.out = &p.sel
 	*p.out = SelectStmt{}
@@ -433,7 +465,23 @@ func (p *Parser) parseCreateTable() error {
 	if err != nil {
 		return err
 	}
-	p.tbl.Table, p.tbl.Pos = name, pos
+	if strings.HasPrefix(name, "pg_temp.") {
+		temporary = true
+		name = strings.TrimPrefix(name, "pg_temp.")
+	}
+	p.tbl.Table, p.tbl.Pos, p.tbl.Temporary = name, pos, temporary
+	hasOnCommit := false
+	if p.atKeyword(kwOn) {
+		action, onPos, err := p.parseOnCommitClause()
+		if err != nil {
+			return err
+		}
+		if !p.tbl.Temporary {
+			return p.errAt(onPos, "ON COMMIT can only be used on temporary tables")
+		}
+		p.tbl.OnCommit = action
+		hasOnCommit = true
+	}
 	if p.atKeyword(kwAs) {
 		p.advance() // AS
 		qPos := p.tok.pos
@@ -450,19 +498,41 @@ func (p *Parser) parseCreateTable() error {
 		return err
 	}
 	p.beginFilter(name, pos)
-	if p.tok.kind == tokLParen {
+	if !hasOnCommit && p.tok.kind == tokLParen {
 		if err := p.parseTableItems(); err != nil {
 			return err
 		}
 	}
-	if p.atKeyword(kwUsing) {
-		p.advance() // USING
-		method, err := p.parseAliasName("a table access method")
-		if err != nil {
-			return err
+	for {
+		switch {
+		case p.atKeyword(kwUsing):
+			if p.tbl.AccessMethod != "" {
+				return p.errHere("duplicate USING clause in CREATE TABLE")
+			}
+			p.advance() // USING
+			method, err := p.parseAliasName("a table access method")
+			if err != nil {
+				return err
+			}
+			p.tbl.AccessMethod = strings.ToLower(method)
+		case p.atKeyword(kwOn):
+			if hasOnCommit {
+				return p.errHere("ON COMMIT specified more than once in CREATE TABLE")
+			}
+			action, onPos, err := p.parseOnCommitClause()
+			if err != nil {
+				return err
+			}
+			if !p.tbl.Temporary {
+				return p.errAt(onPos, "ON COMMIT can only be used on temporary tables")
+			}
+			p.tbl.OnCommit = action
+			hasOnCommit = true
+		default:
+			goto tableDone
 		}
-		p.tbl.AccessMethod = strings.ToLower(method)
 	}
+tableDone:
 	if err := p.expectEnd(); err != nil {
 		return err
 	}
@@ -470,6 +540,34 @@ func (p *Parser) parseCreateTable() error {
 		return err
 	}
 	return p.validateTable()
+}
+
+func (p *Parser) parseOnCommitClause() (TempTableOnCommit, int, error) {
+	pos := p.tok.pos
+	p.advance() // ON
+	if !tokenTextEqual(p.tok, "COMMIT") {
+		return OnCommitPreserveRows, pos, p.errHere("expected COMMIT after ON in CREATE TABLE")
+	}
+	p.advance() // COMMIT
+	switch {
+	case tokenTextEqual(p.tok, "PRESERVE"):
+		p.advance()
+		if err := p.expectKeyword(kwRows, "ROWS after ON COMMIT PRESERVE"); err != nil {
+			return OnCommitPreserveRows, pos, err
+		}
+		return OnCommitPreserveRows, pos, nil
+	case p.atKeyword(kwDelete):
+		p.advance()
+		if err := p.expectKeyword(kwRows, "ROWS after ON COMMIT DELETE"); err != nil {
+			return OnCommitPreserveRows, pos, err
+		}
+		return OnCommitDeleteRows, pos, nil
+	case p.atKeyword(kwDrop):
+		p.advance()
+		return OnCommitDrop, pos, nil
+	default:
+		return OnCommitPreserveRows, pos, p.errHere("expected PRESERVE ROWS, DELETE ROWS, or DROP after ON COMMIT")
+	}
 }
 
 func (p *Parser) parseTableItems() error {
