@@ -262,7 +262,7 @@ func scalarCaseExpressionResolution(
 	case ScalarUnary, ScalarAggregate:
 		return ScalarCastNumeric, true, false
 	case ScalarBinary:
-		if expr.Op.NullSafeComparison() {
+		if expr.Op.NullSafeComparison() || expr.Op.RangePredicate() {
 			return ScalarCastBoolean, true, false
 		}
 		if expr.Op.Conditional() {

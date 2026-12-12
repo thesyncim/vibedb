@@ -50,6 +50,14 @@ const (
 	ScalarNullIf
 	ScalarDistinct
 	ScalarNotDistinct
+	// ScalarVecCosineDist is pgvector's <=> cosine distance operator.
+	ScalarVecCosineDist
+	// ScalarVecL2Dist is pgvector's <-> Euclidean (L2) distance operator.
+	ScalarVecL2Dist
+	// ScalarVecInnerProduct is pgvector's <#> negative inner product operator.
+	ScalarVecInnerProduct
+	// ScalarOverlaps is PostgreSQL's && range/array overlaps operator.
+	ScalarOverlaps
 )
 
 // Conditional reports whether op selects among its operands. Variadic SQL
@@ -60,6 +68,14 @@ func (op ScalarOp) Conditional() bool { return op >= ScalarCoalesce && op <= Sca
 // NullSafeComparison reports a total equality predicate: NULL compares equal
 // to NULL and different from a live scalar value.
 func (op ScalarOp) NullSafeComparison() bool { return op == ScalarDistinct || op == ScalarNotDistinct }
+
+// VectorDistance reports whether op is a pgvector distance operator (<=>, <->, <#>).
+func (op ScalarOp) VectorDistance() bool {
+	return op >= ScalarVecCosineDist && op <= ScalarVecInnerProduct
+}
+
+// RangePredicate reports whether op is a PostgreSQL range/array boolean operator (&&).
+func (op ScalarOp) RangePredicate() bool { return op == ScalarOverlaps }
 
 // ScalarCastTarget is one closed, executable SQL conversion domain. JSON is
 // deliberately the textual json type, not jsonb: the engine preserves exact
@@ -72,6 +88,8 @@ const (
 	ScalarCastBoolean
 	ScalarCastNumeric
 	ScalarCastJSON
+	ScalarCastArray
+	ScalarCastVector
 )
 
 // ScalarExpr is a lossless, parser-owned scalar expression tree. Path and

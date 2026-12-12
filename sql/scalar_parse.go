@@ -99,7 +99,7 @@ func (p *Parser) atBooleanTruthTerminator() bool {
 
 func (p *Parser) booleanContinues() bool {
 	switch p.tok.kind {
-	case tokEq, tokNe, tokLt, tokLe, tokGt, tokGe, tokContains, tokParam, tokJSONAnyKey, tokJSONAllKeys:
+	case tokEq, tokNe, tokLt, tokLe, tokGt, tokGe, tokContains, tokOverlaps, tokParam, tokJSONAnyKey, tokJSONAllKeys:
 		return true
 	case tokIdent:
 		switch p.tok.kw {
@@ -407,7 +407,8 @@ func (p *Parser) typedStringOperand(
 
 func scalarContinues(tok token) bool {
 	switch tok.kind {
-	case tokPlus, tokMinus, tokStar, tokSlash, tokPercent, tokConcat, tokDoubleColon, tokJSONText:
+	case tokPlus, tokMinus, tokStar, tokSlash, tokPercent, tokConcat, tokDoubleColon, tokJSONText,
+		tokVecCosineDist, tokVecL2Dist, tokVecInnerProduct:
 		return true
 	case tokNumber:
 		// The legacy lexer keeps a directly adjacent negative sign in a JSON
@@ -516,6 +517,12 @@ func scalarBinaryToken(tok token) (ScalarOp, int, int, bool) {
 	switch tok.kind {
 	case tokConcat:
 		return ScalarConcat, 1, tok.pos, false
+	case tokVecCosineDist:
+		return ScalarVecCosineDist, 1, tok.pos, false
+	case tokVecL2Dist:
+		return ScalarVecL2Dist, 1, tok.pos, false
+	case tokVecInnerProduct:
+		return ScalarVecInnerProduct, 1, tok.pos, false
 	case tokPlus:
 		return ScalarAdd, 2, tok.pos, false
 	case tokMinus:
@@ -603,10 +610,35 @@ func (p *Parser) parseScalarTypecasts(left *ScalarExpr) (*ScalarExpr, error) {
 			)
 		}
 		p.advance()
+		if target == ScalarCastVector && p.tok.kind == tokLParen {
+			p.advance() // '('
+			if p.tok.kind != tokNumber {
+				return nil, p.errHere("expected positive integer vector dimension in cast")
+			}
+			if _, ok := parsePositiveVectorDim(p.tok.text); !ok {
+				return nil, p.errHere("VECTOR dimension must be a positive integer between 1 and 65536")
+			}
+			p.advance()
+			if err := p.expect(tokRParen, "')' after VECTOR dimension"); err != nil {
+				return nil, err
+			}
+		}
+		if p.tok.kind == tokLBracket {
+			bracketPos := p.tok.pos
+			p.advance() // '['
+			if p.tok.kind != tokRBracket {
+				return nil, newFeatureNotSupportedError(
+					p.lx.src, bracketPos,
+					"cast array bounds and modifiers are not supported; use [] for array casts",
+				)
+			}
+			p.advance() // ']'
+			target = ScalarCastArray
+		}
 		if p.tok.kind == tokLParen || p.tok.kind == tokLBracket || p.tok.kind == tokDot {
 			return nil, newFeatureNotSupportedError(
 				p.lx.src, p.tok.pos,
-				"cast type modifiers, arrays, collations, and qualified targets are not supported",
+				"cast type modifiers, multi-dimensional arrays, collations, and qualified targets are not supported",
 			)
 		}
 		if err := p.validateTypedConstantCast(left, target, targetPos); err != nil {
@@ -657,6 +689,10 @@ func scalarCastTypeName(target ScalarCastTarget) string {
 		return "numeric"
 	case ScalarCastJSON:
 		return "json"
+	case ScalarCastArray:
+		return "array"
+	case ScalarCastVector:
+		return "vector"
 	default:
 		return "unknown"
 	}
@@ -983,10 +1019,35 @@ func (p *Parser) parseScalarCast(ctx scalarExprContext) (*ScalarExpr, error) {
 		)
 	}
 	p.advance()
+	if target == ScalarCastVector && p.tok.kind == tokLParen {
+		p.advance()
+		if p.tok.kind != tokNumber {
+			return nil, p.errHere("expected positive integer vector dimension in CAST")
+		}
+		if _, ok := parsePositiveVectorDim(p.tok.text); !ok {
+			return nil, p.errHere("VECTOR dimension must be a positive integer between 1 and 65536")
+		}
+		p.advance()
+		if err := p.expect(tokRParen, "')' after VECTOR dimension"); err != nil {
+			return nil, err
+		}
+	}
+	if p.tok.kind == tokLBracket {
+		bracketPos := p.tok.pos
+		p.advance()
+		if p.tok.kind != tokRBracket {
+			return nil, newFeatureNotSupportedError(
+				p.lx.src, bracketPos,
+				"CAST array bounds and modifiers are not supported; use [] for array casts",
+			)
+		}
+		p.advance()
+		target = ScalarCastArray
+	}
 	if p.tok.kind != tokRParen {
 		return nil, newFeatureNotSupportedError(
 			p.lx.src, p.tok.pos,
-			"CAST type modifiers, arrays, collations, and multi-word targets are not supported",
+			"CAST type modifiers, multi-dimensional arrays, collations, and multi-word targets are not supported",
 		)
 	}
 	p.advance()
@@ -1011,7 +1072,9 @@ func scalarCastTargetOf(text string) (ScalarCastTarget, bool) {
 		equalFoldASCII(text, "date"),
 		equalFoldASCII(text, "time"),
 		equalFoldASCII(text, "timestamp"),
-		equalFoldASCII(text, "timestamptz"):
+		equalFoldASCII(text, "timestamptz"),
+		equalFoldASCII(text, "daterange"),
+		equalFoldASCII(text, "tsvector"):
 		return ScalarCastText, true
 	case equalFoldASCII(text, "boolean"), equalFoldASCII(text, "bool"):
 		return ScalarCastBoolean, true
@@ -1033,6 +1096,8 @@ func scalarCastTargetOf(text string) (ScalarCastTarget, bool) {
 		return ScalarCastNumeric, true
 	case equalFoldASCII(text, "json"), equalFoldASCII(text, "jsonb"):
 		return ScalarCastJSON, true
+	case equalFoldASCII(text, "vector"):
+		return ScalarCastVector, true
 	default:
 		return 0, false
 	}

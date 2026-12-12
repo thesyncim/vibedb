@@ -664,13 +664,13 @@ func checkScalarInvariants(t *testing.T, s *SelectStmt, e *ScalarExpr, outer *La
 		}
 		return checkScalarInvariants(t, s, e.Left, outer)
 	case ScalarBinary:
-		if e.Left == nil || e.Right == nil || (e.Op > ScalarConcat && !e.Op.Conditional()) {
+		if e.Left == nil || e.Right == nil || (e.Op > ScalarConcat && !e.Op.Conditional() && !e.Op.VectorDistance() && !e.Op.RangePredicate()) {
 			t.Fatalf("scalar binary has invalid payload: %+v", e)
 		}
 		return checkScalarInvariants(t, s, e.Left, outer) +
 			checkScalarInvariants(t, s, e.Right, outer)
 	case ScalarCast:
-		if e.Left == nil || e.Right != nil || e.Path != nil || e.Cast > ScalarCastJSON {
+		if e.Left == nil || e.Right != nil || e.Path != nil || e.Cast > ScalarCastVector {
 			t.Fatalf("scalar CAST has invalid payload: %+v", e)
 		}
 		if e.TypedConstant && (e.Left.Kind != ScalarLiteral ||

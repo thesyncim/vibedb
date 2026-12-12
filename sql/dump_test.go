@@ -607,6 +607,14 @@ func dumpScalarOp(op ScalarOp) string {
 		return "is distinct from"
 	case ScalarNotDistinct:
 		return "is not distinct from"
+	case ScalarVecCosineDist:
+		return "<=>"
+	case ScalarVecL2Dist:
+		return "<->"
+	case ScalarVecInnerProduct:
+		return "<#>"
+	case ScalarOverlaps:
+		return "&&"
 	default:
 		return fmt.Sprintf("op(%d)", op)
 	}
@@ -622,6 +630,10 @@ func dumpScalarCastTarget(target ScalarCastTarget) string {
 		return "numeric"
 	case ScalarCastJSON:
 		return "json"
+	case ScalarCastArray:
+		return "array"
+	case ScalarCastVector:
+		return "vector"
 	default:
 		return fmt.Sprintf("target(%d)", target)
 	}

@@ -44,9 +44,13 @@ const (
 	tokRegexIMatch    // ~*
 	tokRegexNotMatch  // !~
 	tokRegexNotIMatch // !~*
-	tokJSONAnyKey     // ?|
-	tokJSONAllKeys    // ?&
-	tokContainedBy    // <@
+	tokJSONAnyKey      // ?|
+	tokJSONAllKeys     // ?&
+	tokContainedBy     // <@
+	tokVecCosineDist   // <=>
+	tokVecL2Dist       // <->
+	tokVecInnerProduct // <#>
+	tokOverlaps        // &&
 )
 
 // A token is one lexeme. text is a slice of the source for identifiers,
