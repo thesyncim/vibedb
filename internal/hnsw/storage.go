@@ -9,25 +9,29 @@ import (
 // the Go GC performs zero per-vector scanning and graph traversal enjoys
 // sequential cache-line locality.
 type vectorStore struct {
-	dim     int
-	dimF    float32
-	metric  Metric
-	quant   Quantization
-	keepF32 bool
-	count   int
+	dim       int
+	dimF      float32
+	sq4Stride int
+	metric    Metric
+	quant     Quantization
+	keepF32   bool
+	count     int
 
-	f32  []float32 // contiguous [count * dim] when keepF32
-	sq8  []byte    // contiguous [count * dim] when quant == QuantSQ8
-	meta []sq8Meta // contiguous [count] when quant == QuantSQ8
+	f32     []float32 // contiguous [count * dim] when keepF32
+	sq8     []byte    // contiguous [count * dim] when quant == QuantSQ8
+	meta    []sq8Meta // contiguous [count] when quant == QuantSQ8
+	sq4     []byte    // contiguous [count * sq4Stride] when quant == QuantSQ4
+	sq4Meta []sq4Meta // contiguous [count] when quant == QuantSQ4
 }
 
 func newVectorStore(dim int, metric Metric, quant Quantization, keepF32 bool, initCap int) (vectorStore, error) {
 	s := vectorStore{
-		dim:     dim,
-		dimF:    float32(dim),
-		metric:  metric,
-		quant:   quant,
-		keepF32: keepF32,
+		dim:       dim,
+		dimF:      float32(dim),
+		sq4Stride: sq4PackedLen(dim),
+		metric:    metric,
+		quant:     quant,
+		keepF32:   keepF32,
 	}
 	if initCap > 0 {
 		if err := s.reserve(initCap); err != nil {
@@ -50,7 +54,8 @@ func (s *vectorStore) reserve(capNodes int) error {
 		copy(next, s.f32)
 		s.f32 = next
 	}
-	if s.quant == QuantSQ8 {
+	switch s.quant {
+	case QuantSQ8:
 		if cap(s.sq8) < int(totalElems) {
 			next := make([]byte, len(s.sq8), int(totalElems))
 			copy(next, s.sq8)
@@ -61,13 +66,28 @@ func (s *vectorStore) reserve(capNodes int) error {
 			copy(next, s.meta)
 			s.meta = next
 		}
+	case QuantSQ4:
+		totalSQ4 := int64(capNodes) * int64(s.sq4Stride)
+		if totalSQ4 > math.MaxInt {
+			return fmt.Errorf("%w: SQ4 slab size %d overflows int", ErrIndexFull, totalSQ4)
+		}
+		if cap(s.sq4) < int(totalSQ4) {
+			next := make([]byte, len(s.sq4), int(totalSQ4))
+			copy(next, s.sq4)
+			s.sq4 = next
+		}
+		if cap(s.sq4Meta) < capNodes {
+			next := make([]sq4Meta, len(s.sq4Meta), capNodes)
+			copy(next, s.sq4Meta)
+			s.sq4Meta = next
+		}
 	}
 	return nil
 }
 
 // appendPrepared appends a vector that has already been validated and
 // (for MetricCosine) L2-normalized. Returns its dense nodeID.
-func (s *vectorStore) appendPrepared(prepared []float32, sq8Scratch []byte) (uint32, error) {
+func (s *vectorStore) appendPrepared(prepared []float32, sq8Scratch, sq4Scratch []byte) (uint32, error) {
 	nextCount := s.count + 1
 	if int64(nextCount)*int64(s.dim) > math.MaxInt {
 		return 0, ErrIndexFull
@@ -79,13 +99,18 @@ func (s *vectorStore) appendPrepared(prepared []float32, sq8Scratch []byte) (uin
 	if s.keepF32 {
 		s.f32 = append(s.f32, prepared...)
 	}
-	if s.quant == QuantSQ8 {
+	switch s.quant {
+	case QuantSQ8:
 		m := quantizeSQ8Signed(prepared, sq8Scratch[:s.dim])
 		if s.metric == MetricCosine {
 			m = m.normalizeUnit(s.dim)
 		}
 		s.sq8 = append(s.sq8, sq8Scratch[:s.dim]...)
 		s.meta = append(s.meta, m)
+	case QuantSQ4:
+		m := quantizeSQ4Meta(prepared, sq4Scratch[:s.sq4Stride], s.metric == MetricCosine)
+		s.sq4 = append(s.sq4, sq4Scratch[:s.sq4Stride]...)
+		s.sq4Meta = append(s.sq4Meta, m)
 	}
 	s.count = nextCount
 	return id, nil
@@ -101,23 +126,38 @@ func (s *vectorStore) vecSQ8(id uint32) []byte {
 	return s.sq8[base : base+s.dim]
 }
 
+func (s *vectorStore) vecSQ4(id uint32) []byte {
+	base := int(id) * s.sq4Stride
+	return s.sq4[base : base+s.sq4Stride]
+}
+
 // searchQuery holds the prepared query representation for a single Search call.
 type searchQuery struct {
-	f32   []float32 // normalized if MetricCosine
-	sq8   []byte    // quantized if QuantSQ8
-	meta  sq8Meta
-	dimF  float32
-	dimOa float32
+	f32       []float32 // normalized if MetricCosine
+	sq8       []byte    // quantized if QuantSQ8
+	meta      sq8Meta
+	dimF      float32
+	dimOa     float32
+	sumQ      float32 // sum(f32) precomputed once per query for SQ4 Cosine/IP
+	sq4Even   []byte  // symmetric int8 even dims (0, 2, ...) for fast SQ4 traversal
+	sq4Odd    []byte  // symmetric int8 odd dims (1, 3, ...) for fast SQ4 traversal
+	sq4QScale float32 // symmetric query quantization scale
+	sq4QSum   float32 // sq4QScale * sum(q8_i)
+	sq4UseI8  bool    // true when fast symmetric int8 x uint4 traversal is active
 }
 
 // distQuery computes the traversal distance between query q and node id.
 // For MetricL2, this returns squared L2 distance (monotonically equivalent to Euclidean L2).
 // Runs with 0 allocs/op.
 func (s *vectorStore) distQuery(q *searchQuery, id uint32) float32 {
-	if s.quant == QuantSQ8 {
+	switch s.quant {
+	case QuantSQ8:
 		return s.distQuerySQ8(q, id)
+	case QuantSQ4:
+		return s.distQuerySQ4(q, id)
+	default:
+		return s.distQueryF32(q.f32, id)
 	}
-	return s.distQueryF32(q.f32, id)
 }
 
 func (s *vectorStore) distQueryF32(qf []float32, id uint32) float32 {
@@ -183,6 +223,58 @@ func (s *vectorStore) distQuerySQ8Asymmetric(qf []float32, sumQ float32, id uint
 	}
 }
 
+// distQuerySQ4 computes asymmetric traversal distance between query q and
+// packed 4-bit SQ4 node id using compact 8-byte (minVal, scale) metadata.
+// Runs with 0 allocs/op.
+func (s *vectorStore) distQuerySQ4(q *searchQuery, id uint32) float32 {
+	base := int(id) * s.sq4Stride
+	packed := s.sq4[base : base+s.sq4Stride]
+	mb := s.sq4Meta[id]
+	switch s.metric {
+	case MetricCosine:
+		var dot float32
+		if q.sq4UseI8 {
+			dot = mb.minVal*q.sq4QSum + (q.sq4QScale*mb.scale)*float32(dotI8SQ4Split(q.sq4Even, q.sq4Odd, packed, s.dim))
+		} else {
+			dot = mb.minVal*q.sumQ + mb.scale*DotF32SQ4(q.f32, packed, s.dim)
+		}
+		d := 1 - dot
+		if d < 0 {
+			return 0
+		}
+		return d
+	case MetricInnerProduct:
+		if q.sq4UseI8 {
+			return -(mb.minVal*q.sq4QSum + (q.sq4QScale*mb.scale)*float32(dotI8SQ4Split(q.sq4Even, q.sq4Odd, packed, s.dim)))
+		}
+		return -(mb.minVal*q.sumQ + mb.scale*DotF32SQ4(q.f32, packed, s.dim))
+	default: // MetricL2 (squared)
+		return L2SqF32SQ4(q.f32, packed, s.dim, mb.minVal, mb.scale)
+	}
+}
+
+// distQuerySQ4Asymmetric scores the exact unquantized float32 query qf
+// (whose element sum is sumQ) against node id's packed 4-bit SQ4 code,
+// eliminating query quantization noise with zero extra RAM or disk footprint.
+func (s *vectorStore) distQuerySQ4Asymmetric(qf []float32, sumQ float32, id uint32) float32 {
+	base := int(id) * s.sq4Stride
+	packed := s.sq4[base : base+s.sq4Stride]
+	mb := s.sq4Meta[id]
+	switch s.metric {
+	case MetricCosine:
+		dot := mb.minVal*sumQ + mb.scale*DotF32SQ4(qf, packed, s.dim)
+		d := 1 - dot
+		if d < 0 {
+			return 0
+		}
+		return d
+	case MetricInnerProduct:
+		return -(mb.minVal*sumQ + mb.scale*DotF32SQ4(qf, packed, s.dim))
+	default: // MetricL2 (squared)
+		return L2SqF32SQ4(qf, packed, s.dim, mb.minVal, mb.scale)
+	}
+}
+
 // distNodes computes the traversal distance between two indexed nodes a and b.
 // Used during HNSW graph construction and heuristic neighbor pruning.
 func (s *vectorStore) distNodes(a, b uint32) float32 {
@@ -209,6 +301,35 @@ func (s *vectorStore) distNodes(a, b uint32) float32 {
 				return 0
 			}
 			return d
+		}
+	}
+	if s.quant == QuantSQ4 {
+		baseA := int(a) * s.sq4Stride
+		baseB := int(b) * s.sq4Stride
+		pa := s.sq4[baseA : baseA+s.sq4Stride]
+		pb := s.sq4[baseB : baseB+s.sq4Stride]
+		ma := s.sq4Meta[a]
+		mb := s.sq4Meta[b]
+		switch s.metric {
+		case MetricCosine:
+			dotQ, sumA, sumB := dotAndSumSQ4(pa, pb, s.dim)
+			dot := s.dimF*ma.minVal*mb.minVal +
+				ma.minVal*mb.scale*float32(sumB) +
+				mb.minVal*ma.scale*float32(sumA) +
+				(ma.scale*mb.scale)*float32(dotQ)
+			d := 1 - dot
+			if d < 0 {
+				return 0
+			}
+			return d
+		case MetricInnerProduct:
+			dotQ, sumA, sumB := dotAndSumSQ4(pa, pb, s.dim)
+			return -(s.dimF*ma.minVal*mb.minVal +
+				ma.minVal*mb.scale*float32(sumB) +
+				mb.minVal*ma.scale*float32(sumA) +
+				(ma.scale*mb.scale)*float32(dotQ))
+		default: // MetricL2 (squared)
+			return l2SqSQ4Nodes(pa, pb, s.dim, ma.minVal, ma.scale, mb.minVal, mb.scale)
 		}
 	}
 	baseA := int(a) * s.dim
@@ -244,9 +365,13 @@ func (s *vectorStore) vectorBytes() int64 {
 	if s.keepF32 {
 		total += int64(len(s.f32)) * 4
 	}
-	if s.quant == QuantSQ8 {
+	switch s.quant {
+	case QuantSQ8:
 		total += int64(len(s.sq8))
 		total += int64(len(s.meta)) * sq8MetaBytes
+	case QuantSQ4:
+		total += int64(len(s.sq4))
+		total += int64(len(s.sq4Meta)) * sq4MetaBytes
 	}
 	return total
 }

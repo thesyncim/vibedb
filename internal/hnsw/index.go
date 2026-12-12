@@ -54,7 +54,7 @@ type Index struct {
 
 	// Zero-alloc concurrent search scratch:
 	// 1-slot atomic fast path (immune to runtime.GC) + sync.Pool overflow for concurrent readers.
-	fastScratch atomic.Pointer[searchScratch]
+	fastScratch atomic.Pointer[SearchScratch]
 	scratchPool sync.Pool
 }
 
@@ -80,7 +80,7 @@ func New(cfg Config) (*Index, error) {
 		maxLevel:   -1,
 		idToNode:   make(map[uint64]uint32, norm.InitialCapacity),
 		rngState:   norm.Seed,
-		ins:        newInsertScratch(norm.Dim, norm.Quantization == QuantSQ8, norm.InitialCapacity),
+		ins:        newInsertScratch(norm.Dim, norm.Quantization, norm.InitialCapacity),
 	}
 	if norm.InitialCapacity > 0 {
 		if err := idx.reserveGraph(norm.InitialCapacity); err != nil {
@@ -287,7 +287,7 @@ func (idx *Index) insertLocked(docID uint64, vec []float32) error {
 		prepared = idx.ins.normBuf
 	}
 
-	nodeID, err := idx.store.appendPrepared(prepared, idx.ins.sq8Buf)
+	nodeID, err := idx.store.appendPrepared(prepared, idx.ins.sq8Buf, idx.ins.sq4Buf)
 	if err != nil {
 		return err
 	}
@@ -302,6 +302,10 @@ func (idx *Index) insertLocked(docID uint64, vec []float32) error {
 		if idx.store.quant == QuantSQ8 {
 			idx.store.sq8 = idx.store.sq8[:idx.store.count*idx.dim]
 			idx.store.meta = idx.store.meta[:idx.store.count]
+		}
+		if idx.store.quant == QuantSQ4 {
+			idx.store.sq4 = idx.store.sq4[:idx.store.count*idx.store.sq4Stride]
+			idx.store.sq4Meta = idx.store.sq4Meta[:idx.store.count]
 		}
 		return err
 	}
@@ -331,6 +335,16 @@ func (idx *Index) insertLocked(docID uint64, vec []float32) error {
 		q.sq8 = idx.store.vecSQ8(nodeID)
 		q.meta = idx.store.meta[nodeID]
 		q.dimOa = q.dimF * q.meta.offset
+	} else if idx.store.quant == QuantSQ4 && idx.cfg.Metric != MetricL2 {
+		scale, sumQ, scaledSumQ8, ok := quantizeQuerySymI8Split(q.f32, idx.ins.sq4Even, idx.ins.sq4Odd)
+		q.sumQ = sumQ
+		if ok {
+			q.sq4Even = idx.ins.sq4Even
+			q.sq4Odd = idx.ins.sq4Odd
+			q.sq4QScale = scale
+			q.sq4QSum = scaledSumQ8
+			q.sq4UseI8 = true
+		}
 	}
 
 	currObj := uint32(idx.entryPoint)

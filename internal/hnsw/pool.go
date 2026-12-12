@@ -192,19 +192,49 @@ func siftDownMax(items []candidate, root, n int) {
 }
 
 // sortResults sorts SearchResult slices in ascending order of (Distance, ID) with 0 allocs/op.
+// Uses insertion sort for small slices and guaranteed O(n log n) in-place heapsort otherwise.
 func sortResults(items []SearchResult) {
 	n := len(items)
 	if n <= 1 {
 		return
 	}
-	for i := 1; i < n; i++ {
-		cur := items[i]
-		j := i - 1
-		for j >= 0 && resultLess(cur, items[j]) {
-			items[j+1] = items[j]
-			j--
+	if n <= 24 {
+		for i := 1; i < n; i++ {
+			cur := items[i]
+			j := i - 1
+			for j >= 0 && resultLess(cur, items[j]) {
+				items[j+1] = items[j]
+				j--
+			}
+			items[j+1] = cur
 		}
-		items[j+1] = cur
+		return
+	}
+	for i := n/2 - 1; i >= 0; i-- {
+		siftDownResultMax(items, i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		items[0], items[end] = items[end], items[0]
+		siftDownResultMax(items, 0, end)
+	}
+}
+
+func siftDownResultMax(items []SearchResult, root, n int) {
+	i := root
+	for {
+		left := (i << 1) + 1
+		if left >= n {
+			break
+		}
+		largest := left
+		if right := left + 1; right < n && resultLess(items[left], items[right]) {
+			largest = right
+		}
+		if !resultLess(items[i], items[largest]) {
+			break
+		}
+		items[i], items[largest] = items[largest], items[i]
+		i = largest
 	}
 }
 
@@ -215,25 +245,38 @@ func resultLess(a, b SearchResult) bool {
 	return a.ID < b.ID
 }
 
-// searchScratch holds reusable per-query working memory pooled per Index.
+// SearchScratch holds reusable per-query working memory pooled per Index or
+// owned by a caller (such as DistributedScratch) for 0 B/op, 0 allocs/op search.
 // The generation-stamped visited table gives O(1) reset between searches
 // without zeroing the array.
-type searchScratch struct {
-	visited    []uint32
-	visitGen   uint32
-	candidates minHeap
-	results    maxHeap
-	beam       maxHeap // overall top-ef navigation beam for filtered/tombstoned search
-	queryF32   []float32
-	querySQ8   []byte
-	rerankBuf  []candidate
+// A SearchScratch must not be used concurrently by multiple goroutines.
+type SearchScratch struct {
+	visited      []uint32
+	visitGen     uint32
+	candidates   minHeap
+	results      maxHeap
+	beam         maxHeap // overall top-ef navigation beam for filtered/tombstoned search
+	queryF32     []float32
+	querySQ8     []byte
+	querySQ4Even []byte
+	querySQ4Odd  []byte
+	rerankBuf    []candidate
 }
 
-func newSearchScratch(dim int, useSQ8 bool, initNodes int) *searchScratch {
+// NewSearchScratch pre-allocates reusable per-query scratch memory for an Index
+// with the given dimensionality, quantization mode, and expected node count.
+func NewSearchScratch(dim int, quant Quantization, initNodes int) *SearchScratch {
+	return newSearchScratch(dim, quant, initNodes)
+}
+
+func newSearchScratch(dim int, quant Quantization, initNodes int) *SearchScratch {
 	if initNodes < 64 {
 		initNodes = 64
 	}
-	s := &searchScratch{
+	if dim < 0 {
+		dim = 0
+	}
+	s := &SearchScratch{
 		visited:    make([]uint32, initNodes),
 		candidates: minHeap{items: make([]candidate, 0, 256)},
 		results:    maxHeap{items: make([]candidate, 0, 128)},
@@ -241,15 +284,42 @@ func newSearchScratch(dim int, useSQ8 bool, initNodes int) *searchScratch {
 		queryF32:   make([]float32, dim),
 		rerankBuf:  make([]candidate, 0, 128),
 	}
-	if useSQ8 {
+	switch quant {
+	case QuantSQ8:
 		s.querySQ8 = make([]byte, dim)
+	case QuantSQ4:
+		stride := sq4PackedLen(dim)
+		s.querySQ4Even = make([]byte, stride)
+		s.querySQ4Odd = make([]byte, stride)
 	}
 	return s
 }
 
+// ensureQueryBuffers ensures s has sufficient query buffer capacity for dim and quant.
+// Performs zero allocations on warm scratch buffers.
+func (s *SearchScratch) ensureQueryBuffers(dim int, quant Quantization) {
+	if len(s.queryF32) < dim {
+		s.queryF32 = make([]float32, dim)
+	}
+	switch quant {
+	case QuantSQ8:
+		if len(s.querySQ8) < dim {
+			s.querySQ8 = make([]byte, dim)
+		}
+	case QuantSQ4:
+		stride := sq4PackedLen(dim)
+		if len(s.querySQ4Even) < stride {
+			s.querySQ4Even = make([]byte, stride)
+		}
+		if len(s.querySQ4Odd) < stride {
+			s.querySQ4Odd = make([]byte, stride)
+		}
+	}
+}
+
 // nextVisitGen ensures the visited slice covers numNodes and returns a fresh
 // non-zero generation stamp in O(1) time (clearing only on 32-bit wraparound).
-func (s *searchScratch) nextVisitGen(numNodes int) uint32 {
+func (s *SearchScratch) nextVisitGen(numNodes int) uint32 {
 	if len(s.visited) < numNodes {
 		nextCap := len(s.visited) * 2
 		if nextCap < numNodes {
@@ -279,9 +349,12 @@ type insertScratch struct {
 	linkBuf    []candidate
 	normBuf    []float32
 	sq8Buf     []byte
+	sq4Buf     []byte
+	sq4Even    []byte
+	sq4Odd     []byte
 }
 
-func newInsertScratch(dim int, useSQ8 bool, initNodes int) insertScratch {
+func newInsertScratch(dim int, quant Quantization, initNodes int) insertScratch {
 	if initNodes < 64 {
 		initNodes = 64
 	}
@@ -295,8 +368,14 @@ func newInsertScratch(dim int, useSQ8 bool, initNodes int) insertScratch {
 		linkBuf:    make([]candidate, 0, 64),
 		normBuf:    make([]float32, dim),
 	}
-	if useSQ8 {
+	switch quant {
+	case QuantSQ8:
 		s.sq8Buf = make([]byte, dim)
+	case QuantSQ4:
+		stride := sq4PackedLen(dim)
+		s.sq4Buf = make([]byte, stride)
+		s.sq4Even = make([]byte, stride)
+		s.sq4Odd = make([]byte, stride)
 	}
 	return s
 }

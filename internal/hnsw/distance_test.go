@@ -55,6 +55,46 @@ func TestDistanceKernelsParity(t *testing.T) {
 		if got, want := l2SqF32SQ8SignedBytes(af, bs, 0.15, 0.01), l2SqF32SQ8SignedScalar(af, bs, 0.15, 0.01); absF32(got-want) > tol*8 {
 			t.Fatalf("dim=%d l2SqF32SQ8SignedBytes got=%v want=%v diff=%v", dim, got, want, absF32(got-want))
 		}
+
+		// SQ4 kernels parity (including odd dims with dirty padding high nibble to prove isolation).
+		pLen := sq4PackedLen(dim)
+		pa := make([]byte, pLen)
+		pb := make([]byte, pLen)
+		qEven := make([]byte, pLen)
+		qOdd := make([]byte, pLen)
+		for j := 0; j < pLen; j++ {
+			pa[j] = byte(rng.Intn(16)) | (byte(rng.Intn(16)) << 4)
+			pb[j] = byte(rng.Intn(16)) | (byte(rng.Intn(16)) << 4)
+			qEven[j] = byte(int8(rng.Intn(255) - 127))
+			qOdd[j] = byte(int8(rng.Intn(255) - 127))
+		}
+		if dim%2 == 1 {
+			// Intentionally poison unused high nibble on odd dims: kernels must ignore it.
+			pa[pLen-1] |= 0xF0
+			pb[pLen-1] |= 0xF0
+			qOdd[pLen-1] = byte(int8(127))
+		}
+
+		if got, want := DotSQ4(pa, pb, dim), dotSQ4Scalar(pa, pb, dim); got != want {
+			t.Fatalf("dim=%d DotSQ4 got=%d want=%d", dim, got, want)
+		}
+		gotDot, gotSA, gotSB := dotAndSumSQ4(pa, pb, dim)
+		wantDot, wantSA, wantSB := dotAndSumSQ4Scalar(pa, pb, dim)
+		if gotDot != wantDot || gotSA != wantSA || gotSB != wantSB {
+			t.Fatalf("dim=%d dotAndSumSQ4 got=(%d,%d,%d) want=(%d,%d,%d)", dim, gotDot, gotSA, gotSB, wantDot, wantSA, wantSB)
+		}
+		if got, want := dotI8SQ4Split(qEven, qOdd, pb, dim), dotI8SQ4SplitScalar(qEven, qOdd, pb, dim); got != want {
+			t.Fatalf("dim=%d dotI8SQ4Split got=%d want=%d", dim, got, want)
+		}
+		if got, want := DotF32SQ4(af, pb, dim), dotF32SQ4Scalar(af, pb, dim); absF32(got-want) > tol*16 {
+			t.Fatalf("dim=%d DotF32SQ4 got=%v want=%v diff=%v", dim, got, want, absF32(got-want))
+		}
+		if got, want := L2SqF32SQ4(af, pb, dim, -0.35, 0.05), l2SqF32SQ4Scalar(af, pb, dim, -0.35, 0.05); absF32(got-want) > tol*8 {
+			t.Fatalf("dim=%d L2SqF32SQ4 got=%v want=%v diff=%v", dim, got, want, absF32(got-want))
+		}
+		if got, want := l2SqSQ4Nodes(pa, pb, dim, -0.35, 0.05, -0.25, 0.04), l2SqSQ4NodesScalar(pa, pb, dim, -0.35, 0.05, -0.25, 0.04); absF32(got-want) > tol*8 {
+			t.Fatalf("dim=%d l2SqSQ4Nodes got=%v want=%v diff=%v", dim, got, want, absF32(got-want))
+		}
 	}
 }
 
@@ -96,6 +136,92 @@ func TestDistanceSQ8ExtremesNoOverflow(t *testing.T) {
 	}
 	if got := dotSQ8SignedBytes(posS, negS); got != -wantSignedPos {
 		t.Fatalf("dotSQ8SignedBytes(+127,-127) = %d, want %d", got, -wantSignedPos)
+	}
+}
+
+func TestDistanceSQ4ExtremesAndQuantize(t *testing.T) {
+	// Verify overflow-free SQ4 integer kernels up to 4096 dims (forces multiple 16-bit flushes).
+	for _, dim := range []int{17, 1024, 4096} {
+		pLen := sq4PackedLen(dim)
+		maxP := make([]byte, pLen)
+		posQ := make([]byte, pLen)
+		negQ := make([]byte, pLen)
+		posVal := int8(127)
+		negVal := int8(-127)
+		for i := range maxP {
+			maxP[i] = 0xFF // both nibbles = 15
+			posQ[i] = byte(posVal)
+			negQ[i] = byte(negVal)
+		}
+		if dim%2 == 1 {
+			maxP[pLen-1] = 0x0F
+		}
+
+		wantDot := uint32(dim * 15 * 15)
+		wantSum := uint32(dim * 15)
+		if got := DotSQ4(maxP, maxP, dim); got != wantDot {
+			t.Fatalf("dim=%d DotSQ4(15,15) = %d, want %d", dim, got, wantDot)
+		}
+		d, sa, sb := dotAndSumSQ4(maxP, maxP, dim)
+		if d != wantDot || sa != wantSum || sb != wantSum {
+			t.Fatalf("dim=%d dotAndSumSQ4(15,15) = (%d,%d,%d), want (%d,%d,%d)", dim, d, sa, sb, wantDot, wantSum, wantSum)
+		}
+		wantI8 := int32(dim * 127 * 15)
+		if got := dotI8SQ4Split(posQ, posQ, maxP, dim); got != wantI8 {
+			t.Fatalf("dim=%d dotI8SQ4Split(+127,15) = %d, want %d", dim, got, wantI8)
+		}
+		if got := dotI8SQ4Split(negQ, negQ, maxP, dim); got != -wantI8 {
+			t.Fatalf("dim=%d dotI8SQ4Split(-127,15) = %d, want %d", dim, got, -wantI8)
+		}
+	}
+
+	// Verify QuantizeSQ4 / DecompressSQ4 accuracy and unit-sphere normalization.
+	rng := rand.New(rand.NewSource(2026))
+	const dim = 1024
+	v := make([]float32, dim)
+	for i := range v {
+		v[i] = float32(rng.NormFloat64())
+	}
+	norm := make([]float32, dim)
+	normalizeL2Into(v, norm)
+
+	packed := make([]byte, sq4PackedLen(dim))
+	m := quantizeSQ4Meta(norm, packed, true)
+	recon := make([]float32, dim)
+	DecompressSQ4(packed, dim, m.minVal, m.scale, recon)
+
+	// Reconstructed unit-projected SQ4 vector must have ||recon|| == 1 and cos >= 0.99.
+	reconNorm := float32(math.Sqrt(float64(NormSqF32(recon))))
+	if absF32(reconNorm-1) > 1e-4 {
+		t.Fatalf("unit-projected SQ4 norm = %v, want 1.0", reconNorm)
+	}
+	cosDist := CosineF32(norm, recon)
+	if cosDist > 0.01 {
+		t.Fatalf("SQ4 1024D cosine distortion = %v > 0.01", cosDist)
+	}
+
+	// Constant vector and off-center L2 accuracy.
+	constVec := make([]float32, dim)
+	for i := range constVec {
+		constVec[i] = 42.5
+	}
+	minV, sc := QuantizeSQ4(constVec, packed)
+	if minV != 42.5 || sc != 0 {
+		t.Fatalf("constant vector SQ4 = (%v, %v), want (42.5, 0)", minV, sc)
+	}
+
+	a := make([]float32, dim)
+	b := make([]float32, dim)
+	for i := range a {
+		a[i] = 100.0 + float32(rng.NormFloat64()*0.2)
+		b[i] = 100.0 + float32(rng.NormFloat64()*0.2)
+	}
+	pb := make([]byte, sq4PackedLen(dim))
+	mbMin, mbScale := QuantizeSQ4(b, pb)
+	approxL2 := L2SqF32SQ4(a, pb, dim, mbMin, mbScale)
+	exactL2 := L2SqF32(a, b)
+	if rel := absF32(approxL2-exactL2) / exactL2; rel > 0.05 {
+		t.Fatalf("off-center L2SqF32SQ4 relErr = %v (approx=%v exact=%v)", rel, approxL2, exactL2)
 	}
 }
 

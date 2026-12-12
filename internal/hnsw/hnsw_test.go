@@ -238,6 +238,184 @@ func TestRecallAt10_1024D_RealisticEmbeddings(t *testing.T) {
 					t.Fatalf("Pure SQ8 VectorBytes = %d, want %d", st.VectorBytes, wantVecBytes)
 				}
 			}
+			// Verify Pure SQ4 vector footprint is ~8x smaller than F32 (512 + 8 = 520 B/vec vs 4096 B/vec).
+			if tc.cfg.Quantization == QuantSQ4 && !tc.cfg.KeepFloat32 {
+				wantVecBytes := int64(numVecs) * (int64(sq4PackedLen(dim)) + sq4MetaBytes)
+				if st.VectorBytes != wantVecBytes {
+					t.Fatalf("Pure SQ4 VectorBytes = %d, want %d", st.VectorBytes, wantVecBytes)
+				}
+			}
+		})
+	}
+}
+
+// makeBGEM3SemanticDataset generates realistic 1024-dim semantic embeddings modeling
+// real transformer spaces such as LexSimplex BGE-M3 legal embeddings: each document
+// combines a primary legal domain prototype, a secondary sub-topic prototype, sparse
+// semantic concept features, and document-level variation so cosine similarities span
+// a realistic spectrum (~0.60..0.97 within domain) rather than flat cluster clones.
+func makeBGEM3SemanticDataset(numVecs, numQueries, dim int, seed int64) (ids []uint64, vecs [][]float32, queries [][]float32) {
+	rng := rand.New(rand.NewSource(seed))
+	const (
+		numDomains  = 40
+		numConcepts = 256
+	)
+	// Scale sub-topic granularity with corpus size (Heaps' law: ~8 docs per fine sub-topic)
+	// so queries draw from a stationary semantic manifold at both 2K and 10K+ scales.
+	numSubtopics := numVecs / (numDomains * 8)
+	if numSubtopics < 6 {
+		numSubtopics = 6
+	}
+	if numSubtopics > numConcepts {
+		numSubtopics = numConcepts
+	}
+	unitVec := func() []float32 {
+		v := make([]float32, dim)
+		var nsq float64
+		for d := 0; d < dim; d++ {
+			x := rng.NormFloat64()
+			v[d] = float32(x)
+			nsq += x * x
+		}
+		inv := float32(1.0 / math.Sqrt(nsq))
+		for d := range v {
+			v[d] *= inv
+		}
+		return v
+	}
+
+	domains := make([][]float32, numDomains)
+	for i := range domains {
+		domains[i] = unitVec()
+	}
+	concepts := make([][]float32, numConcepts)
+	for i := range concepts {
+		concepts[i] = unitVec()
+	}
+
+	total := numVecs + numQueries
+	all := make([][]float32, total)
+	noiseScale := 0.12 / math.Sqrt(float64(dim))
+
+	for i := 0; i < total; i++ {
+		dom := domains[i%numDomains]
+		// Combine a stationary sub-topic + 3 sparse semantic concepts with decaying
+		// weights and document-level residual so queries draw from the same semantic
+		// manifold as the indexed corpus regardless of corpus size.
+		c0 := concepts[(i/numDomains)%numSubtopics]
+		c1 := concepts[(i*7+13)%numConcepts]
+		c2 := concepts[(i*17+31)%numConcepts]
+		c3 := concepts[(i*29+53)%numConcepts]
+		w0 := float32(0.55 + 0.25*rng.Float64())
+		w1 := float32(0.35 + 0.20*rng.Float64())
+		w2 := float32(0.22 + 0.15*rng.Float64())
+		w3 := float32(0.15 + 0.10*rng.Float64())
+
+		v := make([]float32, dim)
+		var nsq float64
+		for d := 0; d < dim; d++ {
+			val := dom[d] + w0*c0[d] + w1*c1[d] + w2*c2[d] + w3*c3[d] + float32(rng.NormFloat64()*noiseScale)
+			v[d] = val
+			nsq += float64(val) * float64(val)
+		}
+		inv := float32(1.0 / math.Sqrt(nsq))
+		for d := range v {
+			v[d] *= inv
+		}
+		all[i] = v
+	}
+
+	vecs = all[:numVecs]
+	queries = all[numVecs:]
+	ids = make([]uint64, numVecs)
+	for i := range ids {
+		ids[i] = uint64(i + 1)
+	}
+	return ids, vecs, queries
+}
+
+func TestRecallAt10_1024D_SQ4_AllMetricsAndModes(t *testing.T) {
+	const (
+		dim        = 1024
+		numVecs    = 2000
+		numQueries = 30
+		k          = 10
+		efSearch   = 80
+	)
+	ids, vecs, queries := makeBGEM3SemanticDataset(numVecs, numQueries, dim, 202604)
+
+	cases := []struct {
+		name      string
+		cfg       Config
+		minRecall float64
+	}{
+		{
+			name:      "1024D_Cosine_SQ4_Pure",
+			cfg:       Config{Dim: dim, Metric: MetricCosine, Quantization: QuantSQ4, KeepFloat32: false, M: 16, EfConstruction: 100, EfSearch: efSearch, InitialCapacity: numVecs},
+			minRecall: 0.97,
+		},
+		{
+			name:      "1024D_Cosine_SQ4_Rerank",
+			cfg:       Config{Dim: dim, Metric: MetricCosine, Quantization: QuantSQ4, KeepFloat32: true, RerankFactor: 4, M: 16, EfConstruction: 100, EfSearch: efSearch, InitialCapacity: numVecs},
+			minRecall: 0.995,
+		},
+		{
+			name:      "1024D_L2_SQ4_Pure",
+			cfg:       Config{Dim: dim, Metric: MetricL2, Quantization: QuantSQ4, KeepFloat32: false, M: 16, EfConstruction: 100, EfSearch: efSearch, InitialCapacity: numVecs},
+			minRecall: 0.97,
+		},
+		{
+			name:      "1024D_L2_SQ4_Rerank",
+			cfg:       Config{Dim: dim, Metric: MetricL2, Quantization: QuantSQ4, KeepFloat32: true, RerankFactor: 4, M: 16, EfConstruction: 100, EfSearch: efSearch, InitialCapacity: numVecs},
+			minRecall: 0.995,
+		},
+		{
+			name:      "1024D_IP_SQ4_Pure",
+			cfg:       Config{Dim: dim, Metric: MetricInnerProduct, Quantization: QuantSQ4, KeepFloat32: false, M: 16, EfConstruction: 100, EfSearch: efSearch, InitialCapacity: numVecs},
+			minRecall: 0.97,
+		},
+		{
+			name:      "1024D_IP_SQ4_Rerank",
+			cfg:       Config{Dim: dim, Metric: MetricInnerProduct, Quantization: QuantSQ4, KeepFloat32: true, RerankFactor: 4, M: 16, EfConstruction: 100, EfSearch: efSearch, InitialCapacity: numVecs},
+			minRecall: 0.995,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			idx, err := New(tc.cfg)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if err := idx.InsertBatch(ids, vecs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			var totalRecall float64
+			for _, q := range queries {
+				truth := bruteForceTopK(tc.cfg.Metric, ids, vecs, q, k, nil)
+				got, err := idx.Search(q, k, efSearch)
+				if err != nil {
+					t.Fatalf("Search: %v", err)
+				}
+				if len(got) != k {
+					t.Fatalf("got %d results, want %d", len(got), k)
+				}
+				totalRecall += computeRecallAtK(got, truth)
+			}
+			avgRecall := totalRecall / float64(len(queries))
+			st := idx.Stats()
+			t.Logf("%s: recall@10 = %.4f, vectorBytes/vec = %.1f, totalRAM/vec = %.1f",
+				tc.name, avgRecall, float64(st.VectorBytes)/float64(numVecs), float64(st.EstimatedRAM)/float64(numVecs))
+			if avgRecall < tc.minRecall {
+				t.Fatalf("%s recall@10 = %.4f < %.4f", tc.name, avgRecall, tc.minRecall)
+			}
+			if !tc.cfg.KeepFloat32 {
+				wantVecBytes := int64(numVecs) * (int64(sq4PackedLen(dim)) + sq4MetaBytes)
+				if st.VectorBytes != wantVecBytes {
+					t.Fatalf("Pure SQ4 VectorBytes = %d, want %d", st.VectorBytes, wantVecBytes)
+				}
+			}
 		})
 	}
 }
@@ -366,7 +544,7 @@ func TestSearchFiltered(t *testing.T) {
 	)
 	ids, vecs, queries := makeDatasetWithQueries(numVecs, 20, dim, 12, 0.30, 555)
 
-	for _, quant := range []Quantization{QuantNone, QuantSQ8} {
+	for _, quant := range []Quantization{QuantNone, QuantSQ8, QuantSQ4} {
 		idx, err := New(Config{
 			Dim:            dim,
 			Metric:         MetricCosine,

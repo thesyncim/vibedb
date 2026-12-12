@@ -58,6 +58,27 @@ func TestPersistRoundTrip(t *testing.T) {
 			opts: SaveOptions{CompressLZ4: true},
 			del:  true,
 		},
+		{
+			name: "SQ4_Pure_Cosine_Raw_WithTombstones",
+			cfg:  Config{Dim: dim, Metric: MetricCosine, Quantization: QuantSQ4, KeepFloat32: false, M: 16, EfConstruction: 64, EfSearch: 48},
+			del:  true,
+		},
+		{
+			name: "SQ4_Pure_Cosine_LZ4_WithTombstones",
+			cfg:  Config{Dim: dim, Metric: MetricCosine, Quantization: QuantSQ4, KeepFloat32: false, M: 16, EfConstruction: 64, EfSearch: 48},
+			opts: SaveOptions{CompressLZ4: true},
+			del:  true,
+		},
+		{
+			name: "SQ4_Rerank_L2_Raw_WithTombstones",
+			cfg:  Config{Dim: dim, Metric: MetricL2, Quantization: QuantSQ4, KeepFloat32: true, RerankFactor: 4, M: 16, EfConstruction: 64, EfSearch: 48},
+			del:  true,
+		},
+		{
+			name: "SQ4_Pure_IP_LZ4",
+			cfg:  Config{Dim: dim, Metric: MetricInnerProduct, Quantization: QuantSQ4, KeepFloat32: false, M: 16, EfConstruction: 64, EfSearch: 48},
+			opts: SaveOptions{CompressLZ4: true},
+		},
 	}
 
 	dir := t.TempDir()
@@ -323,5 +344,90 @@ func TestPersistStructuralCorruptionWithValidChecksums(t *testing.T) {
 	}
 	if err := VerifyFile(badPath); !errors.Is(err, ErrCorruptFile) {
 		t.Fatalf("VerifyFile on corrupt file = %v, want ErrCorruptFile", err)
+	}
+}
+
+func TestPersistSQ4OddDimAndFailClosed(t *testing.T) {
+	// Odd dimension (17) round-trip + fail-closed corruption checks for SQ4 metadata and padding nibbles.
+	const dim = 17
+	ids, vecs, queries := makeDatasetWithQueries(60, 5, dim, 5, 0.25, 4242)
+
+	idx, err := New(Config{
+		Dim:            dim,
+		Metric:         MetricCosine,
+		Quantization:   QuantSQ4,
+		KeepFloat32:    false,
+		M:              8,
+		EfConstruction: 32,
+		EfSearch:       24,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := idx.InsertBatch(ids, vecs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	var buf bytes.Buffer
+	if _, err := idx.WriteTo(&buf); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	good := buf.Bytes()
+
+	loaded, err := ReadFrom(bytes.NewReader(good))
+	if err != nil {
+		t.Fatalf("ReadFrom SQ4 odd dim: %v", err)
+	}
+	for qi, q := range queries {
+		want, _ := idx.Search(q, 5, 24)
+		got, _ := loaded.Search(q, 5, 24)
+		if len(got) != len(want) {
+			t.Fatalf("q=%d len=%d want=%d", qi, len(got), len(want))
+		}
+		for i := range want {
+			if got[i].ID != want[i].ID || absF32(got[i].Distance-want[i].Distance) > 1e-6 {
+				t.Fatalf("q=%d res[%d] got=%+v want=%+v", qi, i, got[i], want[i])
+			}
+		}
+	}
+
+	resign := func(data []byte) []byte {
+		out := append([]byte(nil), data...)
+		hdrCRC := crc32.Checksum(out[0:64], crc32cTable)
+		binary.LittleEndian.PutUint32(out[64:68], hdrCRC)
+		payload := out[:len(out)-fileFooterSize]
+		footer := out[len(out)-fileFooterSize:]
+		binary.LittleEndian.PutUint32(footer[0:4], crc32.Checksum(payload, crc32cTable))
+		sum := sha256.Sum256(payload)
+		copy(footer[4:36], sum[:])
+		copy(footer[36:44], fileFooterMagic[:])
+		return out
+	}
+
+	// Non-zero high padding nibble on last packed byte of last node must be rejected.
+	badPad := append([]byte(nil), good...)
+	badPad[len(badPad)-fileFooterSize-1] |= 0x10
+	badPad = resign(badPad)
+	if _, err := ReadFrom(bytes.NewReader(badPad)); !errors.Is(err, ErrCorruptFile) {
+		t.Fatalf("non-zero SQ4 padding nibble err = %v, want ErrCorruptFile", err)
+	}
+
+	// Negative SQ4 scale in metadata must be rejected.
+	// SQ4 packed payload is nodeCount * sq4PackedLen(17) = 60 * 9 = 540 bytes right before footer.
+	// SQ4 metadata is 60 * 8 = 480 bytes immediately before packed payload.
+	badScale := append([]byte(nil), good...)
+	scaleOff := len(badScale) - fileFooterSize - 60*sq4PackedLen(dim) - 4 // last node's scale float32
+	binary.LittleEndian.PutUint32(badScale[scaleOff:scaleOff+4], math.Float32bits(-0.5))
+	badScale = resign(badScale)
+	if _, err := ReadFrom(bytes.NewReader(badScale)); !errors.Is(err, ErrCorruptFile) {
+		t.Fatalf("negative SQ4 scale err = %v, want ErrCorruptFile", err)
+	}
+
+	// Inconsistent flags (QuantSQ4 with flagHasSQ8 instead of flagHasSQ4) must be rejected.
+	badFlags := append([]byte(nil), good...)
+	binary.LittleEndian.PutUint32(badFlags[12:16], flagHasSQ8)
+	badFlags = resign(badFlags)
+	if _, err := ReadFrom(bytes.NewReader(badFlags)); !errors.Is(err, ErrCorruptFile) {
+		t.Fatalf("inconsistent SQ4 flags err = %v, want ErrCorruptFile", err)
 	}
 }

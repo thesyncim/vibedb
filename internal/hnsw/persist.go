@@ -26,7 +26,8 @@ const (
 	flagLZ4        uint32 = 1 << 0
 	flagHasFloat32 uint32 = 1 << 1
 	flagHasSQ8     uint32 = 1 << 2
-	knownFileFlags        = flagLZ4 | flagHasFloat32 | flagHasSQ8
+	flagHasSQ4     uint32 = 1 << 3
+	knownFileFlags        = flagLZ4 | flagHasFloat32 | flagHasSQ8 | flagHasSQ4
 
 	lz4ChunkSize    = 1 << 20 // 1 MiB uncompressed chunk size for streaming LZ4
 	maxLZ4ChunkSize = 4 << 20 // 4 MiB fail-closed upper bound on decoded chunk size
@@ -129,6 +130,9 @@ func (idx *Index) WriteToWithOptions(w io.Writer, opts SaveOptions) (int64, erro
 	}
 	if idx.store.quant == QuantSQ8 {
 		flags |= flagHasSQ8
+	}
+	if idx.store.quant == QuantSQ4 {
+		flags |= flagHasSQ4
 	}
 
 	var hdr [fileHeaderSize]byte
@@ -339,6 +343,26 @@ func (idx *Index) writeBodyLocked(w io.Writer) error {
 		}
 	}
 
+	// Section 8: SQ4 metadata (8 bytes/vec: minVal, scale) + packed 4-bit codes.
+	if idx.store.quant == QuantSQ4 {
+		for i := 0; i < nodeCount; i++ {
+			if err := ensureRoom(sq4MetaBytes); err != nil {
+				return err
+			}
+			m := idx.store.sq4Meta[i]
+			buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(m.minVal))
+			buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(m.scale))
+		}
+		if err := flushBuf(); err != nil {
+			return err
+		}
+		if len(idx.store.sq4) > 0 {
+			if _, err := w.Write(idx.store.sq4); err != nil {
+				return err
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -423,11 +447,15 @@ func ReadFrom(r io.Reader) (*Index, error) {
 
 	hasF32 := (flags & flagHasFloat32) != 0
 	hasSQ8 := (flags & flagHasSQ8) != 0
-	if quant == QuantNone && (!hasF32 || hasSQ8) {
+	hasSQ4 := (flags & flagHasSQ4) != 0
+	if quant == QuantNone && (!hasF32 || hasSQ8 || hasSQ4) {
 		return nil, fmt.Errorf("%w: inconsistent vector flags 0x%x for QuantNone", ErrCorruptFile, flags)
 	}
-	if quant == QuantSQ8 && !hasSQ8 {
-		return nil, fmt.Errorf("%w: missing SQ8 payload flag for QuantSQ8", ErrCorruptFile)
+	if quant == QuantSQ8 && (!hasSQ8 || hasSQ4) {
+		return nil, fmt.Errorf("%w: inconsistent vector flags 0x%x for QuantSQ8", ErrCorruptFile, flags)
+	}
+	if quant == QuantSQ4 && (!hasSQ4 || hasSQ8) {
+		return nil, fmt.Errorf("%w: inconsistent vector flags 0x%x for QuantSQ4", ErrCorruptFile, flags)
 	}
 
 	mVal := binary.LittleEndian.Uint32(hdr[24:28])
@@ -794,6 +822,52 @@ func readBody(r bodyReader, cfg Config, nodeCount int, entryPoint, maxLevel int3
 		}
 	}
 
+	// Section 8: SQ4 metadata + packed 4-bit codes.
+	sq4Stride := sq4PackedLen(dim)
+	var sq4 []byte
+	var sq4MetaSlice []sq4Meta
+	if cfg.Quantization == QuantSQ4 {
+		if int64(nodeCount)*int64(sq4Stride) > math.MaxInt {
+			return nil, fmt.Errorf("%w: SQ4 payload overflows platform int", ErrCorruptFile)
+		}
+		sq4MetaSlice = make([]sq4Meta, nodeCount)
+		for i := 0; i < nodeCount; {
+			batch := len(buf) / sq4MetaBytes
+			if rem := nodeCount - i; rem < batch {
+				batch = rem
+			}
+			if _, err := io.ReadFull(r, buf[:batch*sq4MetaBytes]); err != nil {
+				return nil, fmt.Errorf("%w: truncated SQ4 metadata: %v", ErrCorruptFile, err)
+			}
+			for j := 0; j < batch; j++ {
+				off := j * sq4MetaBytes
+				m := sq4Meta{
+					minVal: math.Float32frombits(binary.LittleEndian.Uint32(buf[off : off+4])),
+					scale:  math.Float32frombits(binary.LittleEndian.Uint32(buf[off+4 : off+8])),
+				}
+				if !isFiniteF32(m.minVal) || !isFiniteF32(m.scale) || m.scale < 0 {
+					return nil, fmt.Errorf("%w: invalid SQ4 metadata for node %d", ErrCorruptFile, i+j)
+				}
+				sq4MetaSlice[i+j] = m
+			}
+			i += batch
+		}
+
+		sq4 = make([]byte, nodeCount*sq4Stride)
+		if len(sq4) > 0 {
+			if _, err := io.ReadFull(r, sq4); err != nil {
+				return nil, fmt.Errorf("%w: truncated SQ4 vector payload: %v", ErrCorruptFile, err)
+			}
+			if dim%2 == 1 {
+				for u := 0; u < nodeCount; u++ {
+					if sq4[u*sq4Stride+sq4Stride-1]&0xF0 != 0 {
+						return nil, fmt.Errorf("%w: non-zero padding nibble in SQ4 vector %d", ErrCorruptFile, u)
+					}
+				}
+			}
+		}
+	}
+
 	return &Index{
 		cfg:   cfg,
 		dim:   dim,
@@ -801,15 +875,18 @@ func readBody(r bodyReader, cfg Config, nodeCount int, entryPoint, maxLevel int3
 		maxM0: maxM0Val,
 		mL:    1.0 / math.Log(float64(maxMVal)),
 		store: vectorStore{
-			dim:     dim,
-			dimF:    float32(dim),
-			metric:  cfg.Metric,
-			quant:   cfg.Quantization,
-			keepF32: cfg.KeepFloat32,
-			count:   nodeCount,
-			f32:     f32,
-			sq8:     sq8,
-			meta:    meta,
+			dim:       dim,
+			dimF:      float32(dim),
+			sq4Stride: sq4Stride,
+			metric:    cfg.Metric,
+			quant:     cfg.Quantization,
+			keepF32:   cfg.KeepFloat32,
+			count:     nodeCount,
+			f32:       f32,
+			sq8:       sq8,
+			meta:      meta,
+			sq4:       sq4,
+			sq4Meta:   sq4MetaSlice,
 		},
 		l0Neighbors:    l0Neighbors,
 		l0Count:        l0Count,
@@ -824,7 +901,7 @@ func readBody(r bodyReader, cfg Config, nodeCount int, entryPoint, maxLevel int3
 		deleted:        deleted,
 		deletedCount:   deletedCount,
 		rngState:       seedState,
-		ins:            newInsertScratch(dim, cfg.Quantization == QuantSQ8, nodeCount),
+		ins:            newInsertScratch(dim, cfg.Quantization, nodeCount),
 	}, nil
 }
 

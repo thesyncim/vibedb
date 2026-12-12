@@ -1,6 +1,7 @@
 // Package hnsw provides a zero-allocation, SIMD-accelerated, crash-safe
 // Hierarchical Navigable Small World (HNSW) approximate nearest neighbor index
-// for high-dimensional float32 and SQ8-quantized vectors.
+// for high-dimensional float32, SQ8, and 4-bit SQ4 quantized vectors, plus a
+// zero-alloc distributed multi-shard scatter-gather coordinator.
 //
 // It supports all three PostgreSQL pgvector distance operators:
 //   - MetricCosine       (<=>): cosine distance 1 - cos(a, b) via pre-normalized unit vectors
@@ -58,6 +59,11 @@ const (
 	// for 4x smaller hot memory and cache footprint during graph traversal.
 	// When Config.KeepFloat32 is true, top candidates are reranked using exact float32.
 	QuantSQ8
+	// QuantSQ4 stores 4-bit asymmetric scalar quantized vectors packed 2 coordinates
+	// per byte ((dim+1)/2 bytes + 8 bytes (min, scale) metadata) for ~8x smaller
+	// vector payload than float32 and ~2x smaller than SQ8.
+	// When Config.KeepFloat32 is true, top candidates are reranked using exact float32.
+	QuantSQ4
 )
 
 // String returns the canonical name of the quantization mode.
@@ -67,6 +73,8 @@ func (q Quantization) String() string {
 		return "none"
 	case QuantSQ8:
 		return "sq8"
+	case QuantSQ4:
+		return "sq4"
 	default:
 		return fmt.Sprintf("Quantization(%d)", uint8(q))
 	}
@@ -74,7 +82,7 @@ func (q Quantization) String() string {
 
 // Valid reports whether q is a supported quantization mode.
 func (q Quantization) Valid() bool {
-	return q <= QuantSQ8
+	return q <= QuantSQ4
 }
 
 // Default and limit constants for HNSW configuration and fail-closed validation.
@@ -97,14 +105,15 @@ type Config struct {
 	Dim int
 	// Metric is the distance function (default MetricCosine).
 	Metric Metric
-	// Quantization selects float32 (QuantNone) or 8-bit scalar quantization (QuantSQ8).
+	// Quantization selects float32 (QuantNone), 8-bit (QuantSQ8), or 4-bit (QuantSQ4)
+	// scalar quantization.
 	Quantization Quantization
-	// KeepFloat32 retains the exact float32 vector slab alongside SQ8 codes so
-	// search can traverse compact 1-byte/dim SQ8 codes and rerank top candidates
+	// KeepFloat32 retains the exact float32 vector slab alongside SQ8/SQ4 codes so
+	// search can traverse compact quantized codes and rerank top candidates
 	// with exact float32 distances. Ignored when Quantization == QuantNone.
 	KeepFloat32 bool
-	// RerankFactor multiplies k to determine how many SQ8 candidates are reranked
-	// with exact float32 when Quantization == QuantSQ8 && KeepFloat32.
+	// RerankFactor multiplies k to determine how many quantized candidates are reranked
+	// with exact float32 when (Quantization == QuantSQ8 || Quantization == QuantSQ4) && KeepFloat32.
 	// Defaults to DefaultRerankFactor (4) when KeepFloat32 is true.
 	RerankFactor int
 	// M is the maximum number of bidirectional links created per upper layer
@@ -193,7 +202,7 @@ type Stats struct {
 	LiveNodes      int // Active searchable nodes
 	DeletedNodes   int // Tombstoned nodes
 	MaxLevel       int
-	VectorBytes    int64 // Packed vector payload bytes (F32 + SQ8 + SQ8 metadata)
+	VectorBytes    int64 // Packed vector payload bytes (F32 + SQ8/SQ4 codes + quantization metadata)
 	GraphBytes     int64 // Layer-0 + upper-layer adjacency + level metadata bytes
 	MetadataBytes  int64 // DocID mapping + tombstone bitmap bytes
 	EstimatedRAM   int64 // Total estimated in-memory footprint in bytes

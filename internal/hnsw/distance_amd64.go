@@ -17,6 +17,12 @@ func init() {
 	dotSQ8SignedByteImpl = dotSQ8SignedByteAVX2
 	dotF32SQ8SignedImpl = dotF32SQ8SignedAVX2
 	l2SqF32SQ8SignedImpl = l2SqF32SQ8SignedAVX2
+	dotSQ4Impl = dotSQ4AVX2
+	dotAndSumSQ4Impl = dotAndSumSQ4AVX2
+	dotI8SQ4SplitImpl = dotI8SQ4SplitAVX2
+	dotF32SQ4Impl = dotF32SQ4AVX2
+	l2SqF32SQ4Impl = l2SqF32SQ4AVX2
+	l2SqSQ4NodesImpl = l2SqSQ4NodesAVX2
 }
 
 func sumF32x8ToF64(v archsimd.Float32x8) float64 {
@@ -338,6 +344,332 @@ func l2SqF32SQ8SignedAVX2(q []float32, code []byte, offset, scale float32) float
 	for ; i < n; i++ {
 		d := float64(q[i]) - (float64(offset) + float64(scale)*float64(int8(code[i])))
 		sum += d * d
+	}
+	return float32(sum)
+}
+
+// dotSQ4AVX2 computes the exact unsigned 4-bit dot product of two packed SQ4
+// vectors using AVX2 32-byte (64-dim) nibble unpack + VPMADDUBSW + VPMADDWD.
+// Max pair product sum is 2*15*15 = 450 (combined 900); flushing int16x16 every
+// 32 iterations (max 28800 < 32767) is strictly saturation- and overflow-free.
+func dotSQ4AVX2(a, b []byte, dim int) uint32 {
+	dim = clampSQ4PairDim(a, b, dim)
+	if dim < 64 {
+		return dotSQ4Scalar(a, b, dim)
+	}
+	fullBytes := dim >> 1
+	mask0F := archsimd.BroadcastUint8x32(0x0F)
+	ones16 := archsimd.BroadcastInt16x16(1)
+	acc32 := archsimd.BroadcastInt32x8(0)
+	acc16 := archsimd.BroadcastInt16x16(0)
+
+	j := 0
+	iters := 0
+	for ; j+32 <= fullBytes; j += 32 {
+		va := archsimd.LoadUint8x32(a[j : j+32])
+		vb := archsimd.LoadUint8x32(b[j : j+32])
+		aLo := va.And(mask0F)
+		bLo := vb.And(mask0F)
+		aHi := va.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F)
+		bHi := vb.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F)
+
+		pLo := aLo.DotProductPairsSaturated(bLo.BitsToInt8())
+		pHi := aHi.DotProductPairsSaturated(bHi.BitsToInt8())
+		acc16 = acc16.Add(pLo.Add(pHi))
+		iters++
+		if iters == 32 {
+			acc32 = acc32.Add(acc16.DotProductPairs(ones16))
+			acc16 = archsimd.BroadcastInt16x16(0)
+			iters = 0
+		}
+	}
+	if iters > 0 {
+		acc32 = acc32.Add(acc16.DotProductPairs(ones16))
+	}
+	sum := sumI32x8AsU32(acc32)
+	for ; j < fullBytes; j++ {
+		ba, bb := a[j], b[j]
+		sum += uint32(ba&0x0F)*uint32(bb&0x0F) + uint32(ba>>4)*uint32(bb>>4)
+	}
+	if dim&1 == 1 {
+		sum += uint32(a[fullBytes]&0x0F) * uint32(b[fullBytes]&0x0F)
+	}
+	return sum
+}
+
+func dotAndSumSQ4AVX2(a, b []byte, dim int) (dot, sumA, sumB uint32) {
+	dim = clampSQ4PairDim(a, b, dim)
+	if dim < 64 {
+		return dotAndSumSQ4Scalar(a, b, dim)
+	}
+	fullBytes := dim >> 1
+	mask0F := archsimd.BroadcastUint8x32(0x0F)
+	ones8 := archsimd.BroadcastInt8x32(1)
+	ones16 := archsimd.BroadcastInt16x16(1)
+
+	accDot32 := archsimd.BroadcastInt32x8(0)
+	accSumA32 := archsimd.BroadcastInt32x8(0)
+	accSumB32 := archsimd.BroadcastInt32x8(0)
+	accDot16 := archsimd.BroadcastInt16x16(0)
+	accSumA16 := archsimd.BroadcastInt16x16(0)
+	accSumB16 := archsimd.BroadcastInt16x16(0)
+
+	j := 0
+	iters := 0
+	for ; j+32 <= fullBytes; j += 32 {
+		va := archsimd.LoadUint8x32(a[j : j+32])
+		vb := archsimd.LoadUint8x32(b[j : j+32])
+		aLo := va.And(mask0F)
+		bLo := vb.And(mask0F)
+		aHi := va.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F)
+		bHi := vb.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F)
+
+		pLo := aLo.DotProductPairsSaturated(bLo.BitsToInt8())
+		pHi := aHi.DotProductPairsSaturated(bHi.BitsToInt8())
+		accDot16 = accDot16.Add(pLo.Add(pHi))
+
+		accSumA16 = accSumA16.Add(aLo.Add(aHi).DotProductPairsSaturated(ones8))
+		accSumB16 = accSumB16.Add(bLo.Add(bHi).DotProductPairsSaturated(ones8))
+
+		iters++
+		if iters == 32 {
+			accDot32 = accDot32.Add(accDot16.DotProductPairs(ones16))
+			accSumA32 = accSumA32.Add(accSumA16.DotProductPairs(ones16))
+			accSumB32 = accSumB32.Add(accSumB16.DotProductPairs(ones16))
+			accDot16 = archsimd.BroadcastInt16x16(0)
+			accSumA16 = archsimd.BroadcastInt16x16(0)
+			accSumB16 = archsimd.BroadcastInt16x16(0)
+			iters = 0
+		}
+	}
+	if iters > 0 {
+		accDot32 = accDot32.Add(accDot16.DotProductPairs(ones16))
+		accSumA32 = accSumA32.Add(accSumA16.DotProductPairs(ones16))
+		accSumB32 = accSumB32.Add(accSumB16.DotProductPairs(ones16))
+	}
+	dot = sumI32x8AsU32(accDot32)
+	sumA = sumI32x8AsU32(accSumA32)
+	sumB = sumI32x8AsU32(accSumB32)
+
+	for ; j < fullBytes; j++ {
+		ba, bb := a[j], b[j]
+		a0, a1 := uint32(ba&0x0F), uint32(ba>>4)
+		b0, b1 := uint32(bb&0x0F), uint32(bb>>4)
+		dot += a0*b0 + a1*b1
+		sumA += a0 + a1
+		sumB += b0 + b1
+	}
+	if dim&1 == 1 {
+		a0 := uint32(a[fullBytes] & 0x0F)
+		b0 := uint32(b[fullBytes] & 0x0F)
+		dot += a0 * b0
+		sumA += a0
+		sumB += b0
+	}
+	return dot, sumA, sumB
+}
+
+// dotI8SQ4SplitAVX2 computes exact int32 dot product over 64 dims/iteration (128 dims
+// per 2x unrolled step) via AVX2 VPMADDUBSW + VPADDW + VPMADDWD.
+// Max pair magnitude is 2*15*128 = 3840 (4-pair combined 15360 < 32767), strictly saturation-free.
+func dotI8SQ4SplitAVX2(qEven, qOdd, packed []byte, dim int) int32 {
+	dim = clampSQ4SplitDim(qEven, qOdd, packed, dim)
+	if dim < 64 {
+		return dotI8SQ4SplitScalar(qEven, qOdd, packed, dim)
+	}
+	fullBytes := dim >> 1
+	mask0F := archsimd.BroadcastUint8x32(0x0F)
+	ones16 := archsimd.BroadcastInt16x16(1)
+	acc0 := archsimd.BroadcastInt32x8(0)
+	acc1 := archsimd.BroadcastInt32x8(0)
+
+	j := 0
+	for ; j+64 <= fullBytes; j += 64 {
+		vp0 := archsimd.LoadUint8x32(packed[j : j+32])
+		vp1 := archsimd.LoadUint8x32(packed[j+32 : j+64])
+		lo0 := vp0.And(mask0F)
+		hi0 := vp0.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F)
+		lo1 := vp1.And(mask0F)
+		hi1 := vp1.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F)
+
+		qe0 := archsimd.LoadUint8x32(qEven[j : j+32]).BitsToInt8()
+		qo0 := archsimd.LoadUint8x32(qOdd[j : j+32]).BitsToInt8()
+		qe1 := archsimd.LoadUint8x32(qEven[j+32 : j+64]).BitsToInt8()
+		qo1 := archsimd.LoadUint8x32(qOdd[j+32 : j+64]).BitsToInt8()
+
+		p0 := lo0.DotProductPairsSaturated(qe0).Add(hi0.DotProductPairsSaturated(qo0))
+		p1 := lo1.DotProductPairsSaturated(qe1).Add(hi1.DotProductPairsSaturated(qo1))
+		acc0 = acc0.Add(p0.DotProductPairs(ones16))
+		acc1 = acc1.Add(p1.DotProductPairs(ones16))
+	}
+	for ; j+32 <= fullBytes; j += 32 {
+		vp := archsimd.LoadUint8x32(packed[j : j+32])
+		lo := vp.And(mask0F)
+		hi := vp.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(mask0F)
+		qe := archsimd.LoadUint8x32(qEven[j : j+32]).BitsToInt8()
+		qo := archsimd.LoadUint8x32(qOdd[j : j+32]).BitsToInt8()
+		p := lo.DotProductPairsSaturated(qe).Add(hi.DotProductPairsSaturated(qo))
+		acc0 = acc0.Add(p.DotProductPairs(ones16))
+	}
+	sum := sumI32x8(acc0.Add(acc1))
+	for ; j < fullBytes; j++ {
+		p := packed[j]
+		sum += int32(int8(qEven[j]))*int32(p&0x0F) + int32(int8(qOdd[j]))*int32(p>>4)
+	}
+	if dim&1 == 1 {
+		sum += int32(int8(qEven[fullBytes])) * int32(packed[fullBytes]&0x0F)
+	}
+	return sum
+}
+
+func dotF32SQ4AVX2(q []float32, packed []byte, dim int) float32 {
+	dim = clampSQ4QueryDim(q, packed, dim)
+	if dim < 32 {
+		return dotF32SQ4Scalar(q, packed, dim)
+	}
+	mask0F16 := archsimd.BroadcastUint16x16(0x000F)
+	acc0 := archsimd.BroadcastFloat32x8(0)
+	acc1 := archsimd.BroadcastFloat32x8(0)
+	acc2 := archsimd.BroadcastFloat32x8(0)
+	acc3 := archsimd.BroadcastFloat32x8(0)
+
+	d := 0
+	j := 0
+	for ; d+32 <= dim; d, j = d+32, j+16 {
+		w := archsimd.LoadUint8x16(packed[j : j+16]).ExtendToUint16()
+		lo := w.And(mask0F16)
+		hi := w.ShiftAllRight(4)
+
+		// Interleave within 128-bit lanes (VPUNPCKLWD / VPUNPCKHWD, pure AVX2):
+		// interLo: GetLo = dims 0..7,  GetHi = dims 16..23
+		// interHi: GetLo = dims 8..15, GetHi = dims 24..31
+		interLo := lo.InterleaveLoGrouped(hi)
+		interHi := lo.InterleaveHiGrouped(hi)
+
+		f0 := interLo.GetLo().ExtendToUint32().BitsToInt32().ConvertToFloat32()
+		f1 := interHi.GetLo().ExtendToUint32().BitsToInt32().ConvertToFloat32()
+		f2 := interLo.GetHi().ExtendToUint32().BitsToInt32().ConvertToFloat32()
+		f3 := interHi.GetHi().ExtendToUint32().BitsToInt32().ConvertToFloat32()
+
+		acc0 = archsimd.LoadFloat32x8(q[d:d+8]).MulAdd(f0, acc0)
+		acc1 = archsimd.LoadFloat32x8(q[d+8:d+16]).MulAdd(f1, acc1)
+		acc2 = archsimd.LoadFloat32x8(q[d+16:d+24]).MulAdd(f2, acc2)
+		acc3 = archsimd.LoadFloat32x8(q[d+24:d+32]).MulAdd(f3, acc3)
+	}
+	sum := sumF32x8ToF64(acc0.Add(acc1).Add(acc2.Add(acc3)))
+	fullBytes := dim >> 1
+	for ; j < fullBytes; j, d = j+1, d+2 {
+		p := packed[j]
+		sum += float64(q[d])*float64(p&0x0F) + float64(q[d+1])*float64(p>>4)
+	}
+	if dim&1 == 1 {
+		sum += float64(q[d]) * float64(packed[fullBytes]&0x0F)
+	}
+	return float32(sum)
+}
+
+func l2SqF32SQ4AVX2(q []float32, packed []byte, dim int, minVal, scale float32) float32 {
+	dim = clampSQ4QueryDim(q, packed, dim)
+	if dim < 32 {
+		return l2SqF32SQ4Scalar(q, packed, dim, minVal, scale)
+	}
+	mask0F16 := archsimd.BroadcastUint16x16(0x000F)
+	vMin := archsimd.BroadcastFloat32x8(minVal)
+	vScale := archsimd.BroadcastFloat32x8(scale)
+	acc0 := archsimd.BroadcastFloat32x8(0)
+	acc1 := archsimd.BroadcastFloat32x8(0)
+	acc2 := archsimd.BroadcastFloat32x8(0)
+	acc3 := archsimd.BroadcastFloat32x8(0)
+
+	d := 0
+	j := 0
+	for ; d+32 <= dim; d, j = d+32, j+16 {
+		w := archsimd.LoadUint8x16(packed[j : j+16]).ExtendToUint16()
+		lo := w.And(mask0F16)
+		hi := w.ShiftAllRight(4)
+
+		interLo := lo.InterleaveLoGrouped(hi)
+		interHi := lo.InterleaveHiGrouped(hi)
+
+		r0 := interLo.GetLo().ExtendToUint32().BitsToInt32().ConvertToFloat32().MulAdd(vScale, vMin)
+		r1 := interHi.GetLo().ExtendToUint32().BitsToInt32().ConvertToFloat32().MulAdd(vScale, vMin)
+		r2 := interLo.GetHi().ExtendToUint32().BitsToInt32().ConvertToFloat32().MulAdd(vScale, vMin)
+		r3 := interHi.GetHi().ExtendToUint32().BitsToInt32().ConvertToFloat32().MulAdd(vScale, vMin)
+
+		df0 := archsimd.LoadFloat32x8(q[d : d+8]).Sub(r0)
+		df1 := archsimd.LoadFloat32x8(q[d+8 : d+16]).Sub(r1)
+		df2 := archsimd.LoadFloat32x8(q[d+16 : d+24]).Sub(r2)
+		df3 := archsimd.LoadFloat32x8(q[d+24 : d+32]).Sub(r3)
+
+		acc0 = df0.MulAdd(df0, acc0)
+		acc1 = df1.MulAdd(df1, acc1)
+		acc2 = df2.MulAdd(df2, acc2)
+		acc3 = df3.MulAdd(df3, acc3)
+	}
+	sum := sumF32x8ToF64(acc0.Add(acc1).Add(acc2.Add(acc3)))
+	fullBytes := dim >> 1
+	for ; j < fullBytes; j, d = j+1, d+2 {
+		p := packed[j]
+		da := float64(q[d]) - (float64(minVal) + float64(scale)*float64(p&0x0F))
+		db := float64(q[d+1]) - (float64(minVal) + float64(scale)*float64(p>>4))
+		sum += da*da + db*db
+	}
+	if dim&1 == 1 {
+		da := float64(q[d]) - (float64(minVal) + float64(scale)*float64(packed[fullBytes]&0x0F))
+		sum += da * da
+	}
+	return float32(sum)
+}
+
+func l2SqSQ4NodesAVX2(a, b []byte, dim int, minA, scaleA, minB, scaleB float32) float32 {
+	dim = clampSQ4PairDim(a, b, dim)
+	if dim < 32 {
+		return l2SqSQ4NodesScalar(a, b, dim, minA, scaleA, minB, scaleB)
+	}
+	fullBytes := dim >> 1
+	mask0F16 := archsimd.BroadcastUint16x16(0x000F)
+	vDMin := archsimd.BroadcastFloat32x8(minA - minB)
+	vScaleA := archsimd.BroadcastFloat32x8(scaleA)
+	vScaleB := archsimd.BroadcastFloat32x8(scaleB)
+	acc0 := archsimd.BroadcastFloat32x8(0)
+	acc1 := archsimd.BroadcastFloat32x8(0)
+	acc2 := archsimd.BroadcastFloat32x8(0)
+	acc3 := archsimd.BroadcastFloat32x8(0)
+
+	j := 0
+	for ; j+16 <= fullBytes; j += 16 {
+		wa := archsimd.LoadUint8x16(a[j : j+16]).ExtendToUint16()
+		wb := archsimd.LoadUint8x16(b[j : j+16]).ExtendToUint16()
+		aLo := wa.And(mask0F16)
+		bLo := wb.And(mask0F16)
+		aHi := wa.ShiftAllRight(4)
+		bHi := wb.ShiftAllRight(4)
+
+		df0 := aLo.GetLo().ExtendToUint32().BitsToInt32().ConvertToFloat32().MulAdd(vScaleA, vDMin).
+			Sub(bLo.GetLo().ExtendToUint32().BitsToInt32().ConvertToFloat32().Mul(vScaleB))
+		df1 := aLo.GetHi().ExtendToUint32().BitsToInt32().ConvertToFloat32().MulAdd(vScaleA, vDMin).
+			Sub(bLo.GetHi().ExtendToUint32().BitsToInt32().ConvertToFloat32().Mul(vScaleB))
+		df2 := aHi.GetLo().ExtendToUint32().BitsToInt32().ConvertToFloat32().MulAdd(vScaleA, vDMin).
+			Sub(bHi.GetLo().ExtendToUint32().BitsToInt32().ConvertToFloat32().Mul(vScaleB))
+		df3 := aHi.GetHi().ExtendToUint32().BitsToInt32().ConvertToFloat32().MulAdd(vScaleA, vDMin).
+			Sub(bHi.GetHi().ExtendToUint32().BitsToInt32().ConvertToFloat32().Mul(vScaleB))
+
+		acc0 = df0.MulAdd(df0, acc0)
+		acc1 = df1.MulAdd(df1, acc1)
+		acc2 = df2.MulAdd(df2, acc2)
+		acc3 = df3.MulAdd(df3, acc3)
+	}
+	sum := sumF32x8ToF64(acc0.Add(acc1).Add(acc2.Add(acc3)))
+	dMin64, sa64, sb64 := float64(minA-minB), float64(scaleA), float64(scaleB)
+	for ; j < fullBytes; j++ {
+		ba, bb := a[j], b[j]
+		df0 := dMin64 + sa64*float64(ba&0x0F) - sb64*float64(bb&0x0F)
+		df1 := dMin64 + sa64*float64(ba>>4) - sb64*float64(bb>>4)
+		sum += df0*df0 + df1*df1
+	}
+	if dim&1 == 1 {
+		df0 := dMin64 + sa64*float64(a[fullBytes]&0x0F) - sb64*float64(b[fullBytes]&0x0F)
+		sum += df0 * df0
 	}
 	return float32(sum)
 }
