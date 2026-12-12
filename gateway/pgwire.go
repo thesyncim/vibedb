@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -126,14 +127,22 @@ type PostgreSQLBackend struct {
 	// durably across gateway restarts and shares them across multiple gateways
 	// via linearizable CAS.
 	RBACStore driver.RBACStore
+	// ExtensionStore optionally persists CREATE EXTENSION / DROP EXTENSION
+	// state durably across gateway restarts.
+	ExtensionStore DistributedExtensionStore
+	// Extensions optionally supplies a pre-configured ext.Manager (for example
+	// with a custom registry or bound statstatements.Registry).
+	Extensions *ext.Manager
 
-	viewsOnce     sync.Once
-	views         *distributedViewRegistry
-	sequencesOnce sync.Once
-	sequences     *clusterSequenceManager
-	statsOnce     sync.Once
-	rbacOnce      sync.Once
-	rbac          *clusterRBACManager
+	viewsOnce      sync.Once
+	views          *distributedViewRegistry
+	sequencesOnce  sync.Once
+	sequences      *clusterSequenceManager
+	extensionsOnce sync.Once
+	extensions     *clusterExtensionManager
+	statsOnce      sync.Once
+	rbacOnce       sync.Once
+	rbac           *clusterRBACManager
 }
 
 // NotificationBroker implements pgwire.BackendNotificationBroker so

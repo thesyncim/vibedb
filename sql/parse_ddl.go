@@ -55,6 +55,9 @@ func (p *Parser) parseCreate(dst *Statement) error {
 	case tokenTextEqual(p.tok, "USER"):
 		dst.Kind, dst.CreateRole = KindCreateRole, &p.createRole
 		return p.parseCreateRole(true)
+	case tokenTextEqual(p.tok, "EXTENSION"):
+		dst.Kind, dst.CreateExtension = KindCreateExtension, &p.createExt
+		return p.parseCreateExtension()
 	case p.atKeyword(kwMaterialized):
 		position := p.tok.pos
 		p.advance()
@@ -88,7 +91,7 @@ func (p *Parser) parseCreate(dst *Statement) error {
 func isUnsupportedCreateObject(name string) bool {
 	switch asciiUpper(name) {
 	case "SCHEMA", "TYPE", "DOMAIN", "FUNCTION", "PROCEDURE",
-		"TRIGGER", "EXTENSION", "POLICY", "DATABASE",
+		"TRIGGER", "POLICY", "DATABASE",
 		"PUBLICATION", "SUBSCRIPTION", "TABLESPACE", "COLLATION",
 		"AGGREGATE", "OPERATOR", "RULE", "SERVER", "FOREIGN", "TEMP", "TEMPORARY", "UNLOGGED":
 		return true

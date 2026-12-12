@@ -90,6 +90,9 @@ func KindOf(src string) Kind {
 			if tokenTextEqual(next, "ROLE") || tokenTextEqual(next, "USER") {
 				return KindCreateRole
 			}
+			if tokenTextEqual(next, "EXTENSION") {
+				return KindCreateExtension
+			}
 		}
 		return KindCreateTable
 	case tokenTextEqual(tok, "ALTER"):
@@ -112,6 +115,9 @@ func KindOf(src string) Kind {
 			}
 			if tokenTextEqual(next, "ROLE") || tokenTextEqual(next, "USER") {
 				return KindDropRole
+			}
+			if tokenTextEqual(next, "EXTENSION") {
+				return KindDropExtension
 			}
 		}
 		return KindDropTable

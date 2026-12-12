@@ -20,7 +20,8 @@ func postgresDDLKind(kind sqlast.Kind) bool {
 	case sqlast.KindCreateTable, sqlast.KindDropTable, sqlast.KindCreateIndex, sqlast.KindAlterTable,
 		sqlast.KindDropIndex, sqlast.KindTruncate, sqlast.KindCreateView, sqlast.KindDropView,
 		sqlast.KindRefreshMaterializedView,
-		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence:
+		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence,
+		sqlast.KindCreateExtension, sqlast.KindDropExtension:
 		return true
 	}
 	return false
@@ -95,7 +96,9 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 	isSequenceDDL := parsed.Kind == sqlast.KindCreateSequence ||
 		parsed.Kind == sqlast.KindAlterSequence ||
 		parsed.Kind == sqlast.KindDropSequence
-	if !isOrdinaryViewDDL && !isSequenceDDL && s.backend.DDL == nil {
+	isExtensionDDL := parsed.Kind == sqlast.KindCreateExtension ||
+		parsed.Kind == sqlast.KindDropExtension
+	if !isOrdinaryViewDDL && !isSequenceDDL && !isExtensionDDL && s.backend.DDL == nil {
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "coordinated SQL DDL is not configured for this endpoint")
 	}
 	p := &postgresDDLStatement{postgresWriteStatement: postgresWriteStatement{
@@ -187,6 +190,25 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (driver.Res
 			}
 		case sqlast.KindDropSequence:
 			if err := mgr.DropSequence(ctx, parsed.DropSequence); err != nil {
+				return driver.Result{}, err
+			}
+		}
+		return driver.Result{}, nil
+	}
+	if p.kind == sqlast.KindCreateExtension || p.kind == sqlast.KindDropExtension {
+		var parser sqlast.Parser
+		var parsed sqlast.Statement
+		if err := parser.ParseStatement(&parsed, p.text); err != nil {
+			return driver.Result{}, err
+		}
+		mgr := s.backend.extensionManager()
+		switch p.kind {
+		case sqlast.KindCreateExtension:
+			if err := mgr.createExtension(ctx, parsed.CreateExtension); err != nil {
+				return driver.Result{}, err
+			}
+		case sqlast.KindDropExtension:
+			if err := mgr.dropExtension(ctx, parsed.DropExtension); err != nil {
 				return driver.Result{}, err
 			}
 		}
