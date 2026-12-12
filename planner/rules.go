@@ -176,6 +176,7 @@ func (m *Memo) runExpressionPhase(
 	phase RulePhase,
 	ordered []Rule,
 	candidates []exploreCandidateRule,
+	call *RuleCall,
 ) ([]exploreCandidateRule, error) {
 	record := m.expressions[cursor]
 	id := ExprID(cursor)
@@ -223,7 +224,9 @@ func (m *Memo) runExpressionPhase(
 		}
 		m.ruleApps++
 		rule := ordered[cand.ruleIdx]
-		call := &RuleCall{memo: m, group: record.group, id: id, expr: record.expr}
+		call.group = record.group
+		call.id = id
+		call.expr = record.expr
 		if err := rule.Apply(call); err != nil {
 			return candidates, fmt.Errorf("planner: rule %s: %w", rule.Name(), err)
 		}
@@ -241,6 +244,7 @@ func (m *Memo) exploreRules(ctx context.Context, ordered []Rule) error {
 	// multi-level bushy joins like (B ⋈ C) ⋈ (A ⋈ D) are discovered.
 	var candidatesBuf [8]exploreCandidateRule
 	candidates := candidatesBuf[:0]
+	call := &RuleCall{memo: m}
 
 	hasExploreRules := false
 	hasImplementRules := false
@@ -283,7 +287,7 @@ func (m *Memo) exploreRules(ctx context.Context, ordered []Rule) error {
 				}
 				lastChildTotal[cursor] = childTotal
 				var err error
-				candidates, err = m.runExpressionPhase(cursor, ExplorePhase, ordered, candidates)
+				candidates, err = m.runExpressionPhase(cursor, ExplorePhase, ordered, candidates, call)
 				if err != nil {
 					return err
 				}
@@ -302,7 +306,7 @@ func (m *Memo) exploreRules(ctx context.Context, ordered []Rule) error {
 				}
 			}
 			var err error
-			candidates, err = m.runExpressionPhase(cursor, ImplementPhase, ordered, candidates)
+			candidates, err = m.runExpressionPhase(cursor, ImplementPhase, ordered, candidates, call)
 			if err != nil {
 				return err
 			}

@@ -152,41 +152,61 @@ type CatalogFilter struct {
 	UpperJSON string   // canonical JSON scalar for Lt / Lte / Between
 }
 
-type catalogRangeBound struct {
-	hasLo     bool
-	loVal     string
-	loInc     bool
-	hasHi     bool
-	hiVal     string
-	hiInc     bool
-	otherList []CatalogFilter
+type catalogColFilterState struct {
+	path         string
+	hasEq        bool
+	eqVals       []string
+	hasUnboundEq bool
+	hasLo        bool
+	loVal        string
+	loInc        bool
+	hasHi        bool
+	hiVal        string
+	hiInc        bool
+	hasIsNull    bool
+	hasIsNotNull bool
+	hasStrict    bool
+	neqVals      []string
+	unboundNeq   int
+	likePats     []string
+	unboundLike  int
+	otherCount   int
+	rangeOther   int
 }
 
 // EstimateTableSelectivity estimates the combined selectivity of filters over
 // stats using:
 //  1. Published multi-column TableStatistics.Groups (exact tuple MCVs + joint NDV)
-//  2. Merged single-column range bounds (e.g. x >= lo AND x < hi -> [lo, hi))
-//  3. Equi-depth histograms & per-column heavy-hitter MCVs
-//  4. Exponential backoff (s_1 * s_2^(1/2) * s_3^(1/4)...) across independent
+//  2. Same-column cross-predicate contradiction & subsumption detection
+//     (e.g. IS NULL AND x = 5 => 0, x > 10 AND x < 5 => 0, x = 5 AND x >= 1 => x = 5)
+//  3. Merged single-column range bounds (e.g. x >= lo AND x < hi -> [lo, hi))
+//  4. Equi-depth histograms, per-column heavy-hitter MCVs, and LIKE prefix bounds
+//  5. Exponential backoff (s_1 * s_2^(1/2) * s_3^(1/4)...) across independent
 //     or unmodeled column groups so multi-predicate queries do not collapse to 1 row.
 func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Estimate {
 	if len(filters) == 0 {
 		return ExactEstimate(1)
 	}
-	// Separate equality/IN predicates (candidates for multi-column Groups) from
-	// range/null/inequality predicates.
-	eqByPath := make(map[string][]string)
-	var eqOrder []string
-	ranges := make(map[string]*catalogRangeBound)
-	var rangeOrder []string
-	var misc []CatalogFilter
+
+	var colsBuf [8]catalogColFilterState
+	cols := colsBuf[:0]
+	findOrAddCol := func(path string) *catalogColFilterState {
+		for i := range cols {
+			if cols[i].path == path {
+				return &cols[i]
+			}
+		}
+		cols = append(cols, catalogColFilterState{path: path})
+		return &cols[len(cols)-1]
+	}
 
 	for _, f := range filters {
+		st := findOrAddCol(f.Path)
 		switch f.Op {
 		case JoinFilterEq:
-			// Unbound parameterized equality (e.g. col = $1): no literal bound at plan time.
+			st.hasStrict = true
 			if len(f.Values) == 0 && f.LowerJSON == "" && f.UpperJSON == "" {
-				misc = append(misc, f)
+				st.hasUnboundEq = true
 				continue
 			}
 			vals := f.Values
@@ -200,88 +220,200 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 				// SQL `x = NULL` evaluates to UNKNOWN (never true).
 				return ExactEstimate(0)
 			}
-			if _, seen := eqByPath[f.Path]; !seen {
-				eqOrder = append(eqOrder, f.Path)
-				eqByPath[f.Path] = canon
+			if !st.hasEq {
+				st.hasEq = true
+				st.eqVals = canon
 			} else {
-				eqByPath[f.Path] = intersectCanonicalScalars(eqByPath[f.Path], canon)
-				if len(eqByPath[f.Path]) == 0 {
+				st.eqVals = intersectCanonicalScalars(st.eqVals, canon)
+				if len(st.eqVals) == 0 {
 					return ExactEstimate(0)
 				}
 			}
 		case JoinFilterIn:
+			st.hasStrict = true
 			vals := canonicalizeNonNullScalars(f.Values)
 			if len(vals) == 0 {
 				return ExactEstimate(0)
 			}
-			if _, seen := eqByPath[f.Path]; !seen {
-				eqOrder = append(eqOrder, f.Path)
-				eqByPath[f.Path] = vals
+			if !st.hasEq {
+				st.hasEq = true
+				st.eqVals = vals
 			} else {
-				eqByPath[f.Path] = intersectCanonicalScalars(eqByPath[f.Path], vals)
-				if len(eqByPath[f.Path]) == 0 {
+				st.eqVals = intersectCanonicalScalars(st.eqVals, vals)
+				if len(st.eqVals) == 0 {
 					return ExactEstimate(0)
 				}
 			}
-		case JoinFilterLt, JoinFilterLte, JoinFilterGt, JoinFilterGte, JoinFilterBetween:
-			rb, ok := ranges[f.Path]
-			if !ok {
-				rb = &catalogRangeBound{}
-				ranges[f.Path] = rb
-				rangeOrder = append(rangeOrder, f.Path)
+		case JoinFilterLt, JoinFilterLte:
+			st.hasStrict = true
+			if c, err := CanonicalScalarJSON(f.UpperJSON); err == nil {
+				if c == "null" {
+					return ExactEstimate(0)
+				}
+				tightenColUpper(st, c, f.Op == JoinFilterLte)
+			} else {
+				st.rangeOther++
 			}
-			switch f.Op {
-			case JoinFilterLt, JoinFilterLte:
-				if c, err := CanonicalScalarJSON(f.UpperJSON); err == nil {
-					if c == "null" {
-						return ExactEstimate(0)
-					}
-					tightenUpper(rb, c, f.Op == JoinFilterLte)
-				} else {
-					rb.otherList = append(rb.otherList, f)
+		case JoinFilterGt, JoinFilterGte:
+			st.hasStrict = true
+			if c, err := CanonicalScalarJSON(f.LowerJSON); err == nil {
+				if c == "null" {
+					return ExactEstimate(0)
 				}
-			case JoinFilterGt, JoinFilterGte:
-				if c, err := CanonicalScalarJSON(f.LowerJSON); err == nil {
-					if c == "null" {
-						return ExactEstimate(0)
-					}
-					tightenLower(rb, c, f.Op == JoinFilterGte)
-				} else {
-					rb.otherList = append(rb.otherList, f)
-				}
-			case JoinFilterBetween:
-				cLo, errLo := CanonicalScalarJSON(f.LowerJSON)
-				cHi, errHi := CanonicalScalarJSON(f.UpperJSON)
-				if errLo == nil && errHi == nil {
-					if cLo == "null" || cHi == "null" {
-						return ExactEstimate(0)
-					}
-					tightenLower(rb, cLo, true)
-					tightenUpper(rb, cHi, true)
-				} else {
-					rb.otherList = append(rb.otherList, f)
-				}
+				tightenColLower(st, c, f.Op == JoinFilterGte)
+			} else {
+				st.rangeOther++
 			}
+		case JoinFilterBetween:
+			st.hasStrict = true
+			cLo, errLo := CanonicalScalarJSON(f.LowerJSON)
+			cHi, errHi := CanonicalScalarJSON(f.UpperJSON)
+			if errLo == nil && errHi == nil {
+				if cLo == "null" || cHi == "null" {
+					return ExactEstimate(0)
+				}
+				tightenColLower(st, cLo, true)
+				tightenColUpper(st, cHi, true)
+			} else {
+				st.rangeOther++
+			}
+		case JoinFilterIsNull:
+			st.hasIsNull = true
+		case JoinFilterIsNotNull:
+			st.hasIsNotNull = true
+		case JoinFilterNeq:
+			st.hasStrict = true
+			val := ""
+			if len(f.Values) > 0 {
+				val = f.Values[0]
+			} else if f.LowerJSON != "" {
+				val = f.LowerJSON
+			} else if f.UpperJSON != "" {
+				val = f.UpperJSON
+			}
+			if val != "" {
+				if isNullScalarJSON(val) {
+					return ExactEstimate(0)
+				}
+				if c, err := CanonicalScalarJSON(val); err == nil {
+					val = c
+				}
+				if !slices.Contains(st.neqVals, val) {
+					st.neqVals = append(st.neqVals, val)
+				}
+			} else {
+				st.unboundNeq++
+			}
+		case JoinFilterLike:
+			st.hasStrict = true
+			pat := f.LowerJSON
+			if pat == "" && len(f.Values) > 0 {
+				pat = f.Values[0]
+			}
+			if pat == "" {
+				st.unboundLike++
+				continue
+			}
+			if isNullScalarJSON(pat) {
+				return ExactEstimate(0)
+			}
+			st.likePats = append(st.likePats, pat)
 		default:
-			misc = append(misc, f)
+			st.otherCount++
 		}
 	}
 
-	var factors []Estimate
+	// Phase 1: Validate per-column contradictions, promote point ranges [v, v]
+	// to Eq(v), filter Eq/In values against same-column range/Neq/Like, and
+	// collect equality constraints for TableStatistics.Groups.
+	var eqConstraintsBuf [MaxStatisticsGroupColumns]EqualityConstraint
+	eqConstraints := eqConstraintsBuf[:0]
+	var factorsBuf [8]Estimate
+	factors := factorsBuf[:0]
 
-	// 1. Evaluate equality/IN constraints using TableStatistics.Groups when available.
-	if len(eqOrder) > 0 {
-		constraints := make([]EqualityConstraint, 0, len(eqOrder))
-		for _, p := range eqOrder {
-			constraints = append(constraints, EqualityConstraint{Path: p, Values: eqByPath[p]})
+	for i := range cols {
+		st := &cols[i]
+		if st.hasIsNull && (st.hasIsNotNull || st.hasStrict) {
+			return ExactEstimate(0)
 		}
-		if stats.HasGroups() && len(constraints) <= MaxStatisticsGroupColumns {
-			if joint, ok := stats.ConjunctionSelectivity(constraints); ok {
-				factors = append(factors, joint)
-				constraints = nil
+		if st.hasLo && st.hasHi {
+			if cmp, err := CompareCanonicalScalarJSON(st.loVal, st.hiVal); err == nil {
+				if cmp > 0 || (cmp == 0 && (!st.loInc || !st.hiInc)) {
+					return ExactEstimate(0)
+				}
+				if cmp == 0 && st.loInc && st.hiInc {
+					pt := []string{st.loVal}
+					if !st.hasEq {
+						st.hasEq = true
+						st.eqVals = pt
+					} else {
+						st.eqVals = intersectCanonicalScalars(st.eqVals, pt)
+						if len(st.eqVals) == 0 {
+							return ExactEstimate(0)
+						}
+					}
+					st.hasLo, st.hasHi = false, false
+				}
 			}
 		}
-		for _, q := range constraints {
+		if st.hasEq {
+			// Filter finite equality/IN domain against same-column range, NEQ, and LIKE.
+			filtered := st.eqVals[:0]
+			for _, v := range st.eqVals {
+				if !scalarSatisfiesRange(v, st.hasLo, st.loVal, st.loInc, st.hasHi, st.hiVal, st.hiInc) {
+					continue
+				}
+				excluded := false
+				for _, nv := range st.neqVals {
+					if equalCanonicalScalars(v, nv) {
+						excluded = true
+						break
+					}
+				}
+				if excluded {
+					continue
+				}
+				if len(st.likePats) > 0 {
+					if decoded, ok := decodeCanonicalJSONString(v); ok {
+						likeOK := true
+						for _, pat := range st.likePats {
+							rawPat := pat
+							if dp, okP := decodeCanonicalJSONString(pat); okP {
+								rawPat = dp
+							}
+							if !sqlLikeMatch(decoded, rawPat) {
+								likeOK = false
+								break
+							}
+						}
+						if !likeOK {
+							continue
+						}
+					}
+				}
+				filtered = append(filtered, v)
+			}
+			st.eqVals = filtered
+			if len(st.eqVals) == 0 {
+				return ExactEstimate(0)
+			}
+			// Range, NEQ, LIKE, and IS NOT NULL on this column are now fully reflected in eqVals.
+			st.hasLo, st.hasHi = false, false
+			st.neqVals = nil
+			st.likePats = nil
+			eqConstraints = append(eqConstraints, EqualityConstraint{Path: st.path, Values: st.eqVals})
+		}
+	}
+
+	// Phase 2: Evaluate equality/IN constraints using TableStatistics.Groups when available.
+	if len(eqConstraints) > 0 {
+		if stats.HasGroups() && len(eqConstraints) <= MaxStatisticsGroupColumns {
+			if joint, ok := stats.ConjunctionSelectivity(eqConstraints); ok {
+				factors = append(factors, joint)
+				eqConstraints = nil
+			}
+		}
+		for _, q := range eqConstraints {
 			col, ok := stats.Column(q.Path)
 			if !ok {
 				factors = append(factors, unknownEqualitySelectivity())
@@ -303,77 +435,82 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 		}
 	}
 
-	// 2. Evaluate merged per-column range intervals using equi-depth histograms.
-	for _, path := range rangeOrder {
-		rb := ranges[path]
-		if rb.hasLo && rb.hasHi {
-			if cmp, err := CompareCanonicalScalarJSON(rb.loVal, rb.hiVal); err == nil {
-				if cmp > 0 || (cmp == 0 && (!rb.loInc || !rb.hiInc)) {
-					return ExactEstimate(0)
-				}
+	// Phase 3: Evaluate remaining per-column range, unbound Eq, Neq, Like, IsNull, IsNotNull, Other.
+	for i := range cols {
+		st := &cols[i]
+		col, hasCol := stats.Column(st.path)
+		if st.hasIsNull {
+			if hasCol {
+				factors = append(factors, ExactEstimate(col.NullFraction()))
+			} else {
+				factors = append(factors, Estimate{Value: 0.05, Lower: 0, Upper: 1, Confidence: 0})
 			}
+			continue
 		}
-		col, hasCol := stats.Column(path)
-		if rb.hasLo || rb.hasHi {
-			factors = append(factors, estimateHistogramRange(col, hasCol, rb.hasLo, rb.loVal, rb.loInc, rb.hasHi, rb.hiVal, rb.hiInc))
-		}
-		for range rb.otherList {
-			factors = append(factors, Estimate{Value: 0.33, Lower: 0, Upper: 1, Confidence: 0})
-		}
-	}
-
-	// 3. Evaluate remaining predicates (unbound Eq, Neq, IsNull, IsNotNull, Other).
-	for _, f := range misc {
-		col, hasCol := stats.Column(f.Path)
-		switch f.Op {
-		case JoinFilterEq:
-			// Unbound parameterized equality: estimate as (1 - nullFrac) / max(1, distinct).
+		if st.hasUnboundEq && !st.hasEq {
 			if hasCol {
 				nonNull := max(0.0, 1.0-col.NullFraction())
 				d := col.Distinct()
-				valDistinct := max(1.0, d.Value)
-				upDistinct := max(1.0, d.Upper)
-				loDistinct := max(1.0, d.Lower)
 				factors = append(factors, Estimate{
-					Value:      min(1.0, nonNull/valDistinct),
-					Lower:      min(1.0, nonNull/upDistinct),
-					Upper:      min(1.0, nonNull/loDistinct),
+					Value:      min(1.0, nonNull/max(1.0, d.Value)),
+					Lower:      min(1.0, nonNull/max(1.0, d.Upper)),
+					Upper:      min(1.0, nonNull/max(1.0, d.Lower)),
 					Confidence: d.Confidence,
 				}.Normalize(0.1))
 			} else {
 				factors = append(factors, unknownEqualitySelectivity())
 			}
-		case JoinFilterIsNull:
+		}
+		if st.hasLo || st.hasHi {
+			factors = append(factors, estimateHistogramRange(col, hasCol, st.hasLo, st.loVal, st.loInc, st.hasHi, st.hiVal, st.hiInc))
+		}
+		for range st.rangeOther {
+			factors = append(factors, Estimate{Value: 0.33, Lower: 0, Upper: 1, Confidence: 0})
+		}
+		for _, pat := range st.likePats {
 			if hasCol {
-				nf := col.NullFraction()
-				factors = append(factors, ExactEstimate(nf))
+				factors = append(factors, col.LikeSelectivityEstimate(pat))
 			} else {
-				factors = append(factors, Estimate{Value: 0.05, Lower: 0, Upper: 1, Confidence: 0})
-			}
-		case JoinFilterIsNotNull:
-			if hasCol {
-				factors = append(factors, ExactEstimate(max(0, 1-col.NullFraction())))
-			} else {
-				factors = append(factors, Estimate{Value: 0.95, Lower: 0, Upper: 1, Confidence: 0})
-			}
-		case JoinFilterNeq:
-			if len(f.Values) > 0 && isNullScalarJSON(f.Values[0]) {
-				return ExactEstimate(0)
-			}
-			if hasCol && len(f.Values) > 0 {
-				v := f.Values[0]
-				if c, err := CanonicalScalarJSON(v); err == nil {
-					v = c
+				rawPat := pat
+				if dp, ok := decodeCanonicalJSONString(pat); ok {
+					rawPat = dp
 				}
-				eq := col.EqualitySelectivityEstimate(v)
+				kind, _, litRunes := classifyLikePattern(rawPat)
+				factors = append(factors, unknownLikeSelectivity(kind, litRunes))
+			}
+		}
+		for range st.unboundLike {
+			if hasCol {
+				nonNull := max(0.0, 1.0-col.NullFraction())
+				factors = append(factors, Estimate{Value: 0.15 * nonNull, Lower: 0, Upper: nonNull, Confidence: 0})
+			} else {
+				factors = append(factors, Estimate{Value: 0.15, Lower: 0, Upper: 1, Confidence: 0})
+			}
+		}
+		if len(st.neqVals) > 0 {
+			if hasCol {
 				nonNull := max(0, 1-col.NullFraction())
+				exclVal, exclLo, exclHi := 0.0, 0.0, 0.0
+				conf := col.Distinct().Confidence
+				for _, v := range st.neqVals {
+					eq := col.EqualitySelectivityEstimate(v)
+					exclVal += eq.Value
+					exclLo += eq.Lower
+					exclHi += eq.Upper
+					conf = min(conf, eq.Confidence)
+				}
 				factors = append(factors, Estimate{
-					Value:      max(0, nonNull-eq.Value),
-					Lower:      max(0, nonNull-eq.Upper),
-					Upper:      max(0, nonNull-eq.Lower),
-					Confidence: eq.Confidence,
+					Value:      max(0, nonNull-exclVal),
+					Lower:      max(0, nonNull-exclHi),
+					Upper:      max(0, nonNull-exclLo),
+					Confidence: conf,
 				}.Normalize(0.9))
-			} else if hasCol {
+			} else {
+				factors = append(factors, Estimate{Value: max(0.1, 1.0-0.1*float64(len(st.neqVals))), Lower: 0, Upper: 1, Confidence: 0})
+			}
+		}
+		for range st.unboundNeq {
+			if hasCol {
 				nonNull := max(0, 1-col.NullFraction())
 				d := col.Distinct()
 				eqVal := nonNull / max(1.0, d.Value)
@@ -386,13 +523,24 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 			} else {
 				factors = append(factors, Estimate{Value: 0.9, Lower: 0, Upper: 1, Confidence: 0})
 			}
-		default:
+		}
+		if st.hasIsNotNull && !st.hasStrict {
+			if hasCol {
+				factors = append(factors, ExactEstimate(max(0, 1-col.NullFraction())))
+			} else {
+				factors = append(factors, Estimate{Value: 0.95, Lower: 0, Upper: 1, Confidence: 0})
+			}
+		}
+		for range st.otherCount {
 			factors = append(factors, Estimate{Value: 0.5, Lower: 0, Upper: 1, Confidence: 0})
 		}
 	}
 
 	if len(factors) == 0 {
 		return ExactEstimate(1)
+	}
+	if len(factors) == 1 {
+		return factors[0].Normalize(factors[0].Value)
 	}
 	// Exponential backoff: sort most selective first, apply s1 * s2^(1/2) * s3^(1/4)...
 	slices.SortFunc(factors, func(a, b Estimate) int {
@@ -407,13 +555,59 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 	result := ExactEstimate(1)
 	exp := 1.0
 	for _, e := range factors {
-		result.Value *= math.Pow(max(0, e.Value), exp)
-		result.Lower *= math.Pow(max(0, e.Lower), exp)
-		result.Upper *= math.Pow(max(0, e.Upper), exp)
+		result.Value *= powApprox(max(0, e.Value), exp)
+		result.Lower *= powApprox(max(0, e.Lower), exp)
+		result.Upper *= powApprox(max(0, e.Upper), exp)
 		result.Confidence = min(result.Confidence, e.Confidence)
 		exp *= 0.5
 	}
 	return result.Normalize(result.Value)
+}
+
+func scalarSatisfiesRange(val string, hasLo bool, loVal string, loInc bool, hasHi bool, hiVal string, hiInc bool) bool {
+	if hasLo {
+		if cmp, err := compareScalarJSON(val, loVal); err == nil {
+			if cmp < 0 || (cmp == 0 && !loInc) {
+				return false
+			}
+		}
+	}
+	if hasHi {
+		if cmp, err := compareScalarJSON(val, hiVal); err == nil {
+			if cmp > 0 || (cmp == 0 && !hiInc) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func tightenColLower(st *catalogColFilterState, val string, inc bool) {
+	if !st.hasLo {
+		st.hasLo, st.loVal, st.loInc = true, val, inc
+		return
+	}
+	cmp, err := CompareCanonicalScalarJSON(val, st.loVal)
+	if err != nil {
+		return
+	}
+	if cmp > 0 || (cmp == 0 && !inc) {
+		st.loVal, st.loInc = val, inc
+	}
+}
+
+func tightenColUpper(st *catalogColFilterState, val string, inc bool) {
+	if !st.hasHi {
+		st.hasHi, st.hiVal, st.hiInc = true, val, inc
+		return
+	}
+	cmp, err := CompareCanonicalScalarJSON(val, st.hiVal)
+	if err != nil {
+		return
+	}
+	if cmp < 0 || (cmp == 0 && !inc) {
+		st.hiVal, st.hiInc = val, inc
+	}
 }
 
 type histBucketInfo struct {
@@ -585,34 +779,6 @@ func intersectCanonicalScalars(a, b []string) []string {
 		}
 	}
 	return out
-}
-
-func tightenLower(rb *catalogRangeBound, val string, inc bool) {
-	if !rb.hasLo {
-		rb.hasLo, rb.loVal, rb.loInc = true, val, inc
-		return
-	}
-	cmp, err := CompareCanonicalScalarJSON(val, rb.loVal)
-	if err != nil {
-		return
-	}
-	if cmp > 0 || (cmp == 0 && !inc) {
-		rb.loVal, rb.loInc = val, inc
-	}
-}
-
-func tightenUpper(rb *catalogRangeBound, val string, inc bool) {
-	if !rb.hasHi {
-		rb.hasHi, rb.hiVal, rb.hiInc = true, val, inc
-		return
-	}
-	cmp, err := CompareCanonicalScalarJSON(val, rb.hiVal)
-	if err != nil {
-		return
-	}
-	if cmp < 0 || (cmp == 0 && !inc) {
-		rb.hiVal, rb.hiInc = val, inc
-	}
 }
 
 // EstimateJoinCardinalityAdvanced computes skew-aware, PK-FK / unique-key
@@ -868,6 +1034,20 @@ func (m *DistributedPlanModel) Satisfies(
 	return provided.SatisfiesWithLogical(required, logical)
 }
 
+var (
+	staticLeafAlt            = [][]PhysicalProperties{nil}
+	staticAnyProp            = PhysicalProperties{Distribution: Distribution{Kind: DistributionAny}}
+	staticSingletonProp      = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}}
+	staticReplicatedProp     = PhysicalProperties{Distribution: Distribution{Kind: DistributionReplicated}}
+	staticAnyOneAlt          = [][]PhysicalProperties{{staticAnyProp}}
+	staticSingletonOneAlt    = [][]PhysicalProperties{{staticSingletonProp}}
+	staticSingletonTwoAlt    = [][]PhysicalProperties{{staticSingletonProp, staticSingletonProp}}
+	staticAnyTwoAlt          = [][]PhysicalProperties{{staticAnyProp, staticAnyProp}}
+	staticBroadcastRightOnly = [][]PhysicalProperties{{staticAnyProp, staticReplicatedProp}}
+	staticBroadcastLeftOnly  = [][]PhysicalProperties{{staticReplicatedProp, staticAnyProp}}
+	staticBroadcastBoth      = [][]PhysicalProperties{{staticAnyProp, staticReplicatedProp}, {staticReplicatedProp, staticAnyProp}}
+)
+
 func (m *DistributedPlanModel) ChildPropertyAlternatives(
 	memo *Memo,
 	_ GroupID,
@@ -875,43 +1055,56 @@ func (m *DistributedPlanModel) ChildPropertyAlternatives(
 	expr Expression,
 	required PhysicalProperties,
 ) ([][]PhysicalProperties, error) {
+	switch expr.Op {
+	case OpTableScan, OpIndexScan, OpRemoteQuery, OpEmpty, OpValues:
+		return staticLeafAlt, nil
+
+	case OpFilter, OpProject, OpLimit, OpSort, OpTopK, OpPartialAggregate:
+		return staticAnyOneAlt, nil
+
+	case OpHashJoin, OpNestedLoopJoin, OpSemiHashJoin, OpAntiHashJoin:
+		if len(expr.Children) != 2 {
+			return nil, nil
+		}
+		return staticSingletonTwoAlt, nil
+
+	case OpBroadcastJoin:
+		if len(expr.Children) != 2 {
+			return nil, nil
+		}
+		meta, _ := m.Catalog.Get(expr.Private)
+		// Broadcasting right duplicates unmatched right rows on JoinRight and JoinFull.
+		// Broadcasting left is valid for Inner, Cross, and Right joins (never Left/Full/Semi/Anti).
+		if meta == nil {
+			return staticBroadcastBoth, nil
+		}
+		switch meta.JoinType {
+		case JoinInner, JoinCross:
+			return staticBroadcastBoth, nil
+		case JoinRight:
+			return staticBroadcastLeftOnly, nil
+		case JoinFull:
+			return nil, nil
+		default:
+			return staticBroadcastRightOnly, nil
+		}
+	}
+
 	meta, _ := m.Catalog.Get(expr.Private)
 	shards := m.Config.DefaultShards
 	if meta != nil && meta.Distribution.Partitions > 0 {
 		shards = meta.Distribution.Partitions
 	}
-	anyProp := PhysicalProperties{Distribution: Distribution{Kind: DistributionAny}}
 
 	switch expr.Op {
-	case OpTableScan, OpIndexScan, OpRemoteQuery, OpEmpty, OpValues:
-		return [][]PhysicalProperties{nil}, nil
-
-	case OpFilter, OpProject, OpLimit:
-		return [][]PhysicalProperties{{anyProp}}, nil
-
-	case OpSort, OpTopK:
-		return [][]PhysicalProperties{{anyProp}}, nil
-
-	case OpSinglePhaseAggregate:
+	case OpSinglePhaseAggregate, OpFinalAggregate:
 		if meta != nil && len(meta.GroupKeys) > 0 && shards > 1 {
 			return [][]PhysicalProperties{
-				{{Distribution: Distribution{Kind: DistributionSingleton}}},
-				{{Distribution: Distribution{Kind: DistributionHash, Keys: slices.Clone(meta.GroupKeys), Partitions: shards}}},
+				{staticSingletonProp},
+				{{Distribution: Distribution{Kind: DistributionHash, Keys: meta.GroupKeys, Partitions: shards}}},
 			}, nil
 		}
-		return [][]PhysicalProperties{{{Distribution: Distribution{Kind: DistributionSingleton}}}}, nil
-
-	case OpPartialAggregate:
-		return [][]PhysicalProperties{{anyProp}}, nil
-
-	case OpFinalAggregate:
-		if meta != nil && len(meta.GroupKeys) > 0 && shards > 1 {
-			return [][]PhysicalProperties{
-				{{Distribution: Distribution{Kind: DistributionSingleton}}},
-				{{Distribution: Distribution{Kind: DistributionHash, Keys: slices.Clone(meta.GroupKeys), Partitions: shards}}},
-			}, nil
-		}
-		return [][]PhysicalProperties{{{Distribution: Distribution{Kind: DistributionSingleton}}}}, nil
+		return staticSingletonOneAlt, nil
 
 	case OpColocatedJoin:
 		if len(expr.Children) != 2 || meta == nil {
@@ -921,35 +1114,16 @@ func (m *DistributedPlanModel) ChildPropertyAlternatives(
 		if len(lKeys) == 0 || len(lKeys) != len(rKeys) {
 			return nil, nil
 		}
-		return [][]PhysicalProperties{
-			{
-				{Distribution: Distribution{Kind: DistributionHash, Keys: lKeys, Partitions: shards}},
-				{Distribution: Distribution{Kind: DistributionHash, Keys: rKeys, Partitions: shards}},
-			},
-			{
-				{Distribution: Distribution{Kind: DistributionSingleton}},
-				{Distribution: Distribution{Kind: DistributionSingleton}},
-			},
-		}, nil
-
-	case OpBroadcastJoin:
-		if len(expr.Children) != 2 {
-			return nil, nil
+		// Single allocation for outer [][]PhysicalProperties and inner [2]PhysicalProperties.
+		var pack struct {
+			outer [2][]PhysicalProperties
+			hash  [2]PhysicalProperties
 		}
-		var alts [][]PhysicalProperties
-		// Broadcasting right duplicates unmatched right rows on JoinRight and JoinFull.
-		if meta == nil || (meta.JoinType != JoinRight && meta.JoinType != JoinFull) {
-			alts = append(alts, []PhysicalProperties{
-				anyProp, {Distribution: Distribution{Kind: DistributionReplicated}},
-			})
-		}
-		// Broadcasting left is valid for Inner, Cross, and Right joins (never Left/Full/Semi/Anti).
-		if meta == nil || meta.JoinType == JoinInner || meta.JoinType == JoinCross || meta.JoinType == JoinRight {
-			alts = append(alts, []PhysicalProperties{
-				{Distribution: Distribution{Kind: DistributionReplicated}}, anyProp,
-			})
-		}
-		return alts, nil
+		pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: lKeys, Partitions: shards}}
+		pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: rKeys, Partitions: shards}}
+		pack.outer[0] = pack.hash[:]
+		pack.outer[1] = staticSingletonTwoAlt[0]
+		return pack.outer[:], nil
 
 	case OpShuffleJoin:
 		if len(expr.Children) != 2 || meta == nil {
@@ -959,53 +1133,59 @@ func (m *DistributedPlanModel) ChildPropertyAlternatives(
 		if len(lKeys) == 0 || len(lKeys) != len(rKeys) {
 			return nil, nil
 		}
-		return [][]PhysicalProperties{{
-			{Distribution: Distribution{Kind: DistributionHash, Keys: lKeys, Partitions: shards}},
-			{Distribution: Distribution{Kind: DistributionHash, Keys: rKeys, Partitions: shards}},
-		}}, nil
-
-	case OpHashJoin, OpNestedLoopJoin, OpSemiHashJoin, OpAntiHashJoin:
-		if len(expr.Children) != 2 {
-			return nil, nil
+		var pack struct {
+			outer [1][]PhysicalProperties
+			hash  [2]PhysicalProperties
 		}
-		return [][]PhysicalProperties{{
-			{Distribution: Distribution{Kind: DistributionSingleton}},
-			{Distribution: Distribution{Kind: DistributionSingleton}},
-		}}, nil
+		pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: lKeys, Partitions: shards}}
+		pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: rKeys, Partitions: shards}}
+		pack.outer[0] = pack.hash[:]
+		return pack.outer[:], nil
 
 	case OpMergeJoin:
 		if len(expr.Children) != 2 || meta == nil {
 			return nil, nil
 		}
-		lKeys, rKeys := m.joinKeyColumns(memo, expr.Children[0], expr.Children[1], meta.Predicate)
+		var lBuf, rBuf [4]ColumnID
+		lKeys, rKeys := m.joinKeyColumnsInto(memo, expr.Children[0], expr.Children[1], meta.Predicate, lBuf[:0], rBuf[:0])
 		if len(lKeys) == 0 || len(lKeys) != len(rKeys) {
 			return nil, nil
 		}
-		lOrd := make([]OrderingColumn, len(lKeys))
-		rOrd := make([]OrderingColumn, len(rKeys))
+		ords := make([]OrderingColumn, len(lKeys)+len(rKeys))
+		lOrd := ords[:len(lKeys)]
+		rOrd := ords[len(lKeys):]
 		for i := range lKeys {
 			lOrd[i] = OrderingColumn{Column: lKeys[i], Direction: Ascending, NullsFirst: true}
 			rOrd[i] = OrderingColumn{Column: rKeys[i], Direction: Ascending, NullsFirst: true}
 		}
-		return [][]PhysicalProperties{{
-			{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: lOrd},
-			{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: rOrd},
-		}}, nil
+		var pack struct {
+			outer [1][]PhysicalProperties
+			pair  [2]PhysicalProperties
+		}
+		pack.pair[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: lOrd}
+		pack.pair[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: rOrd}
+		pack.outer[0] = pack.pair[:]
+		return pack.outer[:], nil
 
 	case OpIndexNestedLoopJoin:
 		if len(expr.Children) != 2 || meta == nil {
 			return nil, nil
 		}
-		// Inner (right) must be an indexed scan; request Any on outer & right.
-		if !m.groupHasIndex(memo, expr.Children[1]) {
+		// Right-probed INLJ is only valid for Inner, Left, Semi, Anti (never Right/Full).
+		if meta.JoinType == JoinRight || meta.JoinType == JoinFull {
 			return nil, nil
 		}
-		return [][]PhysicalProperties{{anyProp, anyProp}}, nil
+		var lBuf, rBuf [4]ColumnID
+		_, rKeys := m.joinKeyColumnsInto(memo, expr.Children[0], expr.Children[1], meta.Predicate, lBuf[:0], rBuf[:0])
+		if len(rKeys) == 0 || !m.groupHasIndexForKeys(memo, expr.Children[1], rKeys) {
+			return nil, nil
+		}
+		return staticAnyTwoAlt, nil
 
 	case OpUnionAll:
 		reqs := make([]PhysicalProperties, len(expr.Children))
 		for i := range reqs {
-			reqs[i] = anyProp
+			reqs[i] = staticAnyProp
 		}
 		return [][]PhysicalProperties{reqs}, nil
 
@@ -1045,7 +1225,9 @@ func (m *DistributedPlanModel) Provided(
 			if meta.Distribution.Kind != DistributionAny {
 				dist = meta.Distribution
 			}
-			if len(meta.Indexes) > 0 {
+			if idx, ok := selectBestScanIndex(meta); ok {
+				ord = idx.Ordering
+			} else if len(meta.Indexes) > 0 {
 				ord = meta.Indexes[0].Ordering
 			} else {
 				ord = meta.Ordering
@@ -1059,7 +1241,41 @@ func (m *DistributedPlanModel) Provided(
 		return singleton, nil
 	case OpProject:
 		if len(children) == 1 {
-			return PhysicalProperties{Distribution: children[0].Provided.Distribution}, nil
+			prov := children[0].Provided
+			if meta == nil || len(meta.Projections) == 0 {
+				return PhysicalProperties{Distribution: prov.Distribution}, nil
+			}
+			// Preserve pass-through ordering and hash/range distribution keys across projection.
+			var outOrd []OrderingColumn
+			if len(prov.Ordering) > 0 {
+				for _, term := range prov.Ordering {
+					mappedCol, ok := mapPassThroughCol(meta.Projections, term.Column)
+					if !ok {
+						break
+					}
+					term.Column = mappedCol
+					outOrd = append(outOrd, term)
+				}
+			}
+			outDist := prov.Distribution
+			if len(outDist.Keys) > 0 {
+				mappedKeys := make([]ColumnID, 0, len(outDist.Keys))
+				allMapped := true
+				for _, k := range outDist.Keys {
+					mk, ok := mapPassThroughCol(meta.Projections, k)
+					if !ok {
+						allMapped = false
+						break
+					}
+					mappedKeys = append(mappedKeys, mk)
+				}
+				if allMapped {
+					outDist.Keys = mappedKeys
+				} else {
+					outDist = Distribution{Kind: DistributionRandom, Partitions: outDist.Partitions}
+				}
+			}
+			return PhysicalProperties{Distribution: outDist, Ordering: outOrd}, nil
 		}
 		return singleton, nil
 	case OpSort, OpTopK:
@@ -1163,12 +1379,24 @@ func (m *DistributedPlanModel) LocalCost(
 		}, nil
 
 	case OpIndexScan:
-		pages := math.Ceil((outRows * outWidth) / cfg.PageBytes)
+		// Only apply selective index seek row count when pushed filters constrain
+		// an index's leading column; otherwise the index must be scanned in full.
+		scanRows := outRows
+		if meta != nil {
+			baseRows := outRows
+			if meta.EstRows > baseRows {
+				baseRows = meta.EstRows
+			}
+			if !scanFiltersMatchAnyIndex(meta) {
+				scanRows = baseRows
+			}
+		}
+		pages := math.Ceil((scanRows * outWidth) / cfg.PageBytes)
 		return Cost{
 			Startup: cfg.RandomPageIO,
-			CPU:     outRows * cfg.IndexProbeCPU,
+			CPU:     scanRows * cfg.IndexProbeCPU,
 			IO:      max(1, pages) * cfg.RandomPageIO * 0.5,
-			Memory:  min(outRows*outWidth, 512<<10),
+			Memory:  min(scanRows*outWidth, 512<<10),
 		}, nil
 
 	case OpFilter:
@@ -1221,14 +1449,36 @@ func (m *DistributedPlanModel) LocalCost(
 		rRows := childRows(memo, children, 1, 1000)
 		lWidth := childWidth(memo, children, 0, 64)
 		rWidth := childWidth(memo, children, 1, 64)
-		buildRows, probeRows, buildWidth := rRows, lRows, rWidth
-		if lRows < rRows && expr.Op != OpSemiHashJoin && expr.Op != OpAntiHashJoin {
-			buildRows, probeRows, buildWidth = lRows, rRows, lWidth
+		shards := uint32(1)
+		if (expr.Op == OpColocatedJoin || expr.Op == OpShuffleJoin) && len(children) == 2 {
+			shards = max(uint32(1), max(children[0].Provided.Distribution.Partitions, children[1].Provided.Distribution.Partitions))
 		}
-		hashMem := buildRows * (buildWidth + 32)
+		var buildRows, probeRows, buildWidth float64
+		if expr.Op == OpBroadcastJoin && len(children) == 2 {
+			if children[1].Provided.Distribution.Kind == DistributionReplicated {
+				buildRows, probeRows, buildWidth = rRows, lRows, rWidth
+			} else if children[0].Provided.Distribution.Kind == DistributionReplicated {
+				buildRows, probeRows, buildWidth = lRows, rRows, lWidth
+			} else if lRows < rRows {
+				buildRows, probeRows, buildWidth = lRows, rRows, lWidth
+			} else {
+				buildRows, probeRows, buildWidth = rRows, lRows, rWidth
+			}
+		} else if expr.Op == OpSemiHashJoin || expr.Op == OpAntiHashJoin {
+			buildRows, probeRows, buildWidth = rRows, lRows, rWidth
+		} else {
+			br, _, _, _, _ := chooseHashBuildSide(lRows, lWidth, rRows, rWidth, outRows, JoinInner, shards, cfg, DefaultObjective())
+			if br {
+				buildRows, probeRows, buildWidth = rRows, lRows, rWidth
+			} else {
+				buildRows, probeRows, buildWidth = lRows, rRows, lWidth
+			}
+		}
+		div := max(1.0, float64(shards))
+		hashMem := buildRows * (buildWidth + 32) / div
 		spillIO, spillCPU := cfg.spillPenalty(hashMem)
 		return Cost{
-			Startup: buildRows * cfg.HashBuildRowCPU,
+			Startup: buildRows * cfg.HashBuildRowCPU / div,
 			CPU:     buildRows*cfg.HashBuildRowCPU + probeRows*cfg.HashProbeRowCPU + outRows*0.2 + spillCPU,
 			IO:      spillIO,
 			Memory:  hashMem,
@@ -1287,8 +1537,6 @@ func (m *DistributedPlanModel) Enforcers(
 		shards = float64(cfg.DefaultShards)
 	}
 
-	var chains []EnforcerChain
-
 	// Case 1: Distribution mismatch.
 	distOK := distributionSatisfiesEquiv(provided.Distribution, required.Distribution, logical.Equiv)
 	if !distOK {
@@ -1315,12 +1563,11 @@ func (m *DistributedPlanModel) Enforcers(
 					},
 				}
 				if len(required.Ordering) == 0 || broadcast.Provided.SatisfiesWithLogical(required, logical) {
-					chains = append(chains, EnforcerChain{broadcast})
-				} else {
-					sortEnf := m.makeSortEnforcer(rows, width, required)
-					chains = append(chains, EnforcerChain{broadcast, sortEnf})
+					return singleEnforcerChain(broadcast), nil
 				}
+				return pairEnforcerChain(broadcast, m.makeSortEnforcer(rows, width, required)), nil
 			}
+			return nil, nil
 
 		case DistributionHash, DistributionRange:
 			targetShards := float64(max(1, required.Distribution.Partitions))
@@ -1336,29 +1583,12 @@ func (m *DistributedPlanModel) Enforcers(
 				},
 			}
 			if len(required.Ordering) == 0 {
-				chains = append(chains, EnforcerChain{repart})
-			} else {
-				sortEnf := m.makeSortEnforcer(rows, width, required)
-				chains = append(chains, EnforcerChain{repart, sortEnf})
+				return singleEnforcerChain(repart), nil
 			}
+			return pairEnforcerChain(repart, m.makeSortEnforcer(rows, width, required)), nil
 
 		case DistributionSingleton:
 			netCost := totalBytes * cfg.NetworkByteCost
-			// If partitions are locally ordered on required.Ordering, MergeGather avoids full re-sort!
-			orderOnlyProv := PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: provided.Ordering}
-			orderOnlyReq := PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: required.Ordering}
-			if len(required.Ordering) > 0 && orderOnlyProv.SatisfiesWithLogical(orderOnlyReq, logical) {
-				chains = append(chains, EnforcerChain{{
-					Op:       OpMergeGather,
-					Provided: required,
-					Cost: Cost{
-						Startup: cfg.NetworkRPCRoundTrip,
-						CPU:     rows * math.Log2(max(2, shards)) * cfg.SortCompareCPU,
-						Network: netCost,
-						Memory:  width * shards * 16,
-					},
-				}})
-			}
 			gather := Enforcer{
 				Op:       OpGather,
 				Provided: PhysicalProperties{Distribution: required.Distribution},
@@ -1370,13 +1600,27 @@ func (m *DistributedPlanModel) Enforcers(
 				},
 			}
 			if len(required.Ordering) == 0 {
-				chains = append(chains, EnforcerChain{gather})
-			} else {
-				sortEnf := m.makeSortEnforcer(rows, width, required)
-				chains = append(chains, EnforcerChain{gather, sortEnf})
+				return singleEnforcerChain(gather), nil
 			}
+			sortEnf := m.makeSortEnforcer(rows, width, required)
+			orderOnlyProv := PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: provided.Ordering}
+			orderOnlyReq := PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: required.Ordering}
+			if orderOnlyProv.SatisfiesWithLogical(orderOnlyReq, logical) {
+				mergeGather := Enforcer{
+					Op:       OpMergeGather,
+					Provided: required,
+					Cost: Cost{
+						Startup: cfg.NetworkRPCRoundTrip,
+						CPU:     rows * math.Log2(max(2, shards)) * cfg.SortCompareCPU,
+						Network: netCost,
+						Memory:  width * shards * 16,
+					},
+				}
+				return []EnforcerChain{{mergeGather}, {gather, sortEnf}}, nil
+			}
+			return pairEnforcerChain(gather, sortEnf), nil
 		}
-		return chains, nil
+		return nil, nil
 	}
 
 	// Case 2: Distribution already satisfied, only Ordering needs a Sort enforcer.
@@ -1385,9 +1629,30 @@ func (m *DistributedPlanModel) Enforcers(
 			Distribution: provided.Distribution,
 			Ordering:     required.Ordering,
 		}
-		chains = append(chains, EnforcerChain{m.makeSortEnforcer(rows, width, target)})
+		return singleEnforcerChain(m.makeSortEnforcer(rows, width, target)), nil
 	}
-	return chains, nil
+	return nil, nil
+}
+
+func singleEnforcerChain(e Enforcer) []EnforcerChain {
+	var pack struct {
+		outer [1]EnforcerChain
+		step  [1]Enforcer
+	}
+	pack.step[0] = e
+	pack.outer[0] = pack.step[:]
+	return pack.outer[:]
+}
+
+func pairEnforcerChain(a, b Enforcer) []EnforcerChain {
+	var pack struct {
+		outer [1]EnforcerChain
+		steps [2]Enforcer
+	}
+	pack.steps[0] = a
+	pack.steps[1] = b
+	pack.outer[0] = pack.steps[:]
+	return pack.outer[:]
 }
 
 func (m *DistributedPlanModel) makeSortEnforcer(rows, width float64, target PhysicalProperties) Enforcer {
@@ -1406,53 +1671,147 @@ func (m *DistributedPlanModel) makeSortEnforcer(rows, width float64, target Phys
 	}
 }
 
-func (m *DistributedPlanModel) joinKeyColumns(memo *Memo, leftGroup, rightGroup GroupID, pred *Pred) ([]ColumnID, []ColumnID) {
+func (m *DistributedPlanModel) joinKeyColumnsInto(memo *Memo, leftGroup, rightGroup GroupID, pred *Pred, lKeys, rKeys []ColumnID) ([]ColumnID, []ColumnID) {
 	if pred == nil {
-		return nil, nil
+		return lKeys, rKeys
 	}
 	lLog, okL := memo.logicalOK(leftGroup)
 	rLog, okR := memo.logicalOK(rightGroup)
 	if !okL || !okR {
-		return nil, nil
+		return lKeys, rKeys
 	}
 	lCols := lLog.EffectiveOutputCols()
 	rCols := rLog.EffectiveOutputCols()
-	var lKeys, rKeys []ColumnID
-	for _, c := range SplitConjuncts(pred) {
-		if c.Kind != PredColEq {
-			continue
+	return collectJoinKeyColumns(pred, lCols, rCols, lKeys, rKeys)
+}
+
+func (m *DistributedPlanModel) joinKeyColumns(memo *Memo, leftGroup, rightGroup GroupID, pred *Pred) ([]ColumnID, []ColumnID) {
+	var lBuf, rBuf [4]ColumnID
+	lKeys, rKeys := m.joinKeyColumnsInto(memo, leftGroup, rightGroup, pred, lBuf[:0], rBuf[:0])
+	n := len(lKeys)
+	if n == 0 {
+		return nil, nil
+	}
+	// Allocate a single combined slice for both left and right keys.
+	combined := make([]ColumnID, n*2)
+	copy(combined[:n], lKeys)
+	copy(combined[n:], rKeys)
+	return combined[:n:n], combined[n:]
+}
+
+func collectJoinKeyColumns(p *Pred, lCols, rCols ColSet, lKeys, rKeys []ColumnID) ([]ColumnID, []ColumnID) {
+	if p == nil {
+		return lKeys, rKeys
+	}
+	switch p.Kind {
+	case PredAnd:
+		for _, k := range p.Kids {
+			lKeys, rKeys = collectJoinKeyColumns(k, lCols, rCols, lKeys, rKeys)
 		}
-		if lCols.Contains(c.Col) && rCols.Contains(c.RightCol) {
-			if !slices.Contains(lKeys, c.Col) && !slices.Contains(rKeys, c.RightCol) {
-				lKeys = append(lKeys, c.Col)
-				rKeys = append(rKeys, c.RightCol)
+	case PredColEq:
+		if lCols.Contains(p.Col) && rCols.Contains(p.RightCol) {
+			if !slices.Contains(lKeys, p.Col) && !slices.Contains(rKeys, p.RightCol) {
+				lKeys = append(lKeys, p.Col)
+				rKeys = append(rKeys, p.RightCol)
 			}
-		} else if rCols.Contains(c.Col) && lCols.Contains(c.RightCol) {
-			if !slices.Contains(lKeys, c.RightCol) && !slices.Contains(rKeys, c.Col) {
-				lKeys = append(lKeys, c.RightCol)
-				rKeys = append(rKeys, c.Col)
+		} else if rCols.Contains(p.Col) && lCols.Contains(p.RightCol) {
+			if !slices.Contains(lKeys, p.RightCol) && !slices.Contains(rKeys, p.Col) {
+				lKeys = append(lKeys, p.RightCol)
+				rKeys = append(rKeys, p.Col)
 			}
 		}
 	}
 	return lKeys, rKeys
 }
 
-func (m *DistributedPlanModel) groupHasIndex(memo *Memo, group GroupID) bool {
-	if memo == nil || int(group) >= len(memo.groups) {
+func (m *DistributedPlanModel) groupHasIndexForKeys(memo *Memo, group GroupID, keys []ColumnID) bool {
+	if memo == nil || int(group) >= len(memo.groups) || len(keys) == 0 {
 		return false
 	}
 	for id := memo.groups[group].firstExpression; id != NoExpr; id = memo.expressions[id].next {
 		e := memo.expressions[id].expr
-		if e.Op == OpIndexScan {
-			return true
+		if e.Op != OpIndexScan && e.Op != OpLogicalScan {
+			continue
 		}
-		if e.Op == OpLogicalScan {
-			if meta, ok := m.Catalog.Get(e.Private); ok && len(meta.Indexes) > 0 {
+		meta, ok := m.Catalog.Get(e.Private)
+		if !ok || len(meta.Indexes) == 0 {
+			continue
+		}
+		for _, idx := range meta.Indexes {
+			if len(idx.Columns) > 0 && slices.Contains(keys, idx.Columns[0]) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func selectBestScanIndex(meta *RelNode) (RelIndex, bool) {
+	if meta == nil || len(meta.Indexes) == 0 {
+		return RelIndex{}, false
+	}
+	if len(meta.PushedFilters) > 0 {
+		var filterCols ColSet
+		for _, f := range meta.PushedFilters {
+			switch f.Kind {
+			case PredEq, PredIn, PredLt, PredLte, PredGt, PredGte, PredLike:
+				filterCols.Add(f.Col)
+			}
+		}
+		for _, idx := range meta.Indexes {
+			if len(idx.Columns) > 0 && filterCols.Contains(idx.Columns[0]) {
+				return idx, true
+			}
+		}
+	}
+	for _, idx := range meta.Indexes {
+		if len(idx.Ordering) > 0 {
+			return idx, true
+		}
+	}
+	return meta.Indexes[0], true
+}
+
+func scanFiltersMatchAnyIndex(meta *RelNode) bool {
+	if meta == nil || len(meta.Indexes) == 0 || len(meta.PushedFilters) == 0 {
+		return false
+	}
+	var filterCols ColSet
+	for _, f := range meta.PushedFilters {
+		switch f.Kind {
+		case PredEq, PredIn, PredLt, PredLte, PredGt, PredGte:
+			filterCols.Add(f.Col)
+		case PredLike:
+			if f.ValueJSON != "" {
+				rawPat := f.ValueJSON
+				if decoded, ok := decodeCanonicalJSONString(f.ValueJSON); ok {
+					rawPat = decoded
+				}
+				kind, _, _ := classifyLikePattern(rawPat)
+				if kind == likePatternExact || kind == likePatternPrefix {
+					filterCols.Add(f.Col)
+				}
+			}
+		}
+	}
+	if filterCols.Empty() {
+		return false
+	}
+	for _, idx := range meta.Indexes {
+		if len(idx.Columns) > 0 && filterCols.Contains(idx.Columns[0]) {
+			return true
+		}
+	}
+	return false
+}
+
+func mapPassThroughCol(projs []ProjectItem, inputCol ColumnID) (ColumnID, bool) {
+	for _, item := range projs {
+		if item.IsPassThrough && item.InputCol == inputCol {
+			return item.OutputCol, true
+		}
+	}
+	return 0, false
 }
 
 func childRows(memo *Memo, children []*Plan, idx int, fallback float64) float64 {

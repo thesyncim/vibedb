@@ -23,6 +23,7 @@ const (
 	JoinFilterBetween
 	JoinFilterIsNull
 	JoinFilterIsNotNull
+	JoinFilterLike
 )
 
 // JoinFilterHint describes one local single-table predicate on a relation.
@@ -192,10 +193,34 @@ const (
 	dpJoinOrderMaxRelations    = 10
 )
 
+type relColFilterGroup struct {
+	col          string
+	hasEq        bool
+	eqKnown      bool
+	eqVal        string
+	hasIn        bool
+	inCount      int
+	hasLo        bool
+	loVal        string
+	loInc        bool
+	hasHi        bool
+	hiVal        string
+	hiInc        bool
+	hasIsNull    bool
+	hasIsNotNull bool
+	hasStrict    bool
+	neqKnown     bool
+	neqVal       string
+	neqCount     int
+	extraFilters []JoinFilterHint
+}
+
 // EstimateRelationCardinality estimates the surviving row count of rel after
 // applying its local Filters, using ANALYZE HLL NDV / null fraction / min-max
-// bounds when available, merging paired same-column range bounds, and applying
-// exponential backoff across distinct columns to prevent cardinality collapse.
+// bounds when available, merging same-column equality/range/null predicates
+// (detecting contradictions like `x > 10 AND x < 5` or `x IS NULL AND x = 5`),
+// and applying exponential backoff across distinct columns to prevent
+// cardinality collapse.
 func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 	base := defaultUnknownRelationRows
 	if rel.HasStats {
@@ -208,7 +233,11 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 		return base
 	}
 	if len(rel.Filters) == 1 {
-		est := base * estimateFilterSelectivity(rel, rel.Filters[0], base)
+		sel, contradictory := estimateSingleFilterSelectivity(rel, rel.Filters[0], base)
+		if contradictory || sel <= 0 {
+			return 0
+		}
+		est := base * sel
 		if est < 1.0 {
 			est = 1.0
 		}
@@ -217,64 +246,241 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 		}
 		return est
 	}
-	// Merge paired lower+upper range bounds on the same column into a single
-	// BETWEEN interval, then combine distinct-column selectivities via
-	// exponential backoff (s1 * s2^(1/2) * s3^(1/4)...).
-	used := make([]bool, len(rel.Filters))
-	sels := make([]float64, 0, len(rel.Filters))
-	for i := range rel.Filters {
-		if used[i] {
+
+	var stackGroups [8]relColFilterGroup
+	groups := stackGroups[:0]
+	var otherSelsBuf [4]float64
+	sels := otherSelsBuf[:0]
+
+	findOrAddGroup := func(col string) *relColFilterGroup {
+		for i := range groups {
+			if groups[i].col == col {
+				return &groups[i]
+			}
+		}
+		groups = append(groups, relColFilterGroup{col: col})
+		return &groups[len(groups)-1]
+	}
+
+	for _, f := range rel.Filters {
+		if f.Column == "" {
+			sel, contradictory := estimateSingleFilterSelectivity(rel, f, base)
+			if contradictory {
+				return 0
+			}
+			sels = append(sels, sel)
 			continue
 		}
-		f := rel.Filters[i]
-		if f.Op == JoinFilterGt || f.Op == JoinFilterGte {
-			// Look for matching upper bound on the same column.
-			for j := i + 1; j < len(rel.Filters); j++ {
-				if used[j] || rel.Filters[j].Column != f.Column {
-					continue
+		g := findOrAddGroup(f.Column)
+		switch f.Op {
+		case JoinFilterIsNull:
+			g.hasIsNull = true
+		case JoinFilterIsNotNull:
+			g.hasIsNotNull = true
+		case JoinFilterEq:
+			g.hasStrict = true
+			val := f.LowerJSON
+			if val == "" {
+				val = f.UpperJSON
+			}
+			if val != "" {
+				if isNullScalarJSON(val) {
+					return 0
 				}
-				if rel.Filters[j].Op == JoinFilterLt || rel.Filters[j].Op == JoinFilterLte {
-					used[j] = true
-					merged := JoinFilterHint{
-						Column:    f.Column,
-						Op:        JoinFilterBetween,
-						LowerJSON: f.LowerJSON,
-						UpperJSON: rel.Filters[j].UpperJSON,
+				if c, err := CanonicalScalarJSON(val); err == nil {
+					val = c
+				}
+				if g.eqKnown && !equalCanonicalScalars(g.eqVal, val) {
+					return 0
+				}
+				g.eqKnown = true
+				g.eqVal = val
+			}
+			g.hasEq = true
+		case JoinFilterIn:
+			g.hasStrict = true
+			if f.InCount <= 0 {
+				return 0
+			}
+			if !g.hasIn || f.InCount < g.inCount {
+				g.inCount = f.InCount
+			}
+			g.hasIn = true
+		case JoinFilterLt, JoinFilterLte:
+			g.hasStrict = true
+			if f.UpperJSON != "" {
+				if isNullScalarJSON(f.UpperJSON) {
+					return 0
+				}
+				if c, err := CanonicalScalarJSON(f.UpperJSON); err == nil {
+					tightenRelUpper(g, c, f.Op == JoinFilterLte)
+				} else {
+					g.extraFilters = append(g.extraFilters, f)
+				}
+			} else {
+				g.extraFilters = append(g.extraFilters, f)
+			}
+		case JoinFilterGt, JoinFilterGte:
+			g.hasStrict = true
+			if f.LowerJSON != "" {
+				if isNullScalarJSON(f.LowerJSON) {
+					return 0
+				}
+				if c, err := CanonicalScalarJSON(f.LowerJSON); err == nil {
+					tightenRelLower(g, c, f.Op == JoinFilterGte)
+				} else {
+					g.extraFilters = append(g.extraFilters, f)
+				}
+			} else {
+				g.extraFilters = append(g.extraFilters, f)
+			}
+		case JoinFilterBetween:
+			g.hasStrict = true
+			if f.LowerJSON != "" && f.UpperJSON != "" {
+				if isNullScalarJSON(f.LowerJSON) || isNullScalarJSON(f.UpperJSON) {
+					return 0
+				}
+				cLo, errLo := CanonicalScalarJSON(f.LowerJSON)
+				cHi, errHi := CanonicalScalarJSON(f.UpperJSON)
+				if errLo == nil && errHi == nil {
+					tightenRelLower(g, cLo, true)
+					tightenRelUpper(g, cHi, true)
+				} else {
+					g.extraFilters = append(g.extraFilters, f)
+				}
+			} else {
+				g.extraFilters = append(g.extraFilters, f)
+			}
+		case JoinFilterNeq:
+			g.hasStrict = true
+			val := f.LowerJSON
+			if val == "" {
+				val = f.UpperJSON
+			}
+			if val != "" {
+				if isNullScalarJSON(val) {
+					return 0
+				}
+				if c, err := CanonicalScalarJSON(val); err == nil {
+					val = c
+				}
+				if !g.neqKnown {
+					g.neqKnown = true
+					g.neqVal = val
+				}
+			}
+			g.neqCount++
+		case JoinFilterLike:
+			g.hasStrict = true
+			if f.LowerJSON != "" && isNullScalarJSON(f.LowerJSON) {
+				return 0
+			}
+			g.extraFilters = append(g.extraFilters, f)
+		default:
+			g.extraFilters = append(g.extraFilters, f)
+		}
+	}
+
+	for i := range groups {
+		g := &groups[i]
+		// Contradiction: IS NULL combined with IS NOT NULL or any strict predicate.
+		if g.hasIsNull && (g.hasIsNotNull || g.hasStrict) {
+			return 0
+		}
+		if g.hasIsNull {
+			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: JoinFilterIsNull}, base)
+			sels = append(sels, sel)
+			continue
+		}
+		// Validate merged range bounds.
+		if g.hasLo && g.hasHi {
+			if cmp, err := CompareCanonicalScalarJSON(g.loVal, g.hiVal); err == nil {
+				if cmp > 0 || (cmp == 0 && (!g.loInc || !g.hiInc)) {
+					return 0
+				}
+				if cmp == 0 && g.loInc && g.hiInc {
+					if g.eqKnown && !equalCanonicalScalars(g.eqVal, g.loVal) {
+						return 0
 					}
-					sels = append(sels, estimateFilterSelectivity(rel, merged, base))
-					used[i] = true
-					break
+					g.hasEq = true
+					g.eqKnown = true
+					g.eqVal = g.loVal
+					g.hasLo, g.hasHi = false, false
 				}
-			}
-			if used[i] {
-				continue
-			}
-		} else if f.Op == JoinFilterLt || f.Op == JoinFilterLte {
-			for j := i + 1; j < len(rel.Filters); j++ {
-				if used[j] || rel.Filters[j].Column != f.Column {
-					continue
-				}
-				if rel.Filters[j].Op == JoinFilterGt || rel.Filters[j].Op == JoinFilterGte {
-					used[j] = true
-					merged := JoinFilterHint{
-						Column:    f.Column,
-						Op:        JoinFilterBetween,
-						LowerJSON: rel.Filters[j].LowerJSON,
-						UpperJSON: f.UpperJSON,
-					}
-					sels = append(sels, estimateFilterSelectivity(rel, merged, base))
-					used[i] = true
-					break
-				}
-			}
-			if used[i] {
-				continue
 			}
 		}
-		used[i] = true
-		sels = append(sels, estimateFilterSelectivity(rel, f, base))
+		// Check equality vs range and neq contradictions.
+		if g.eqKnown {
+			if g.neqKnown && equalCanonicalScalars(g.eqVal, g.neqVal) {
+				return 0
+			}
+			if g.hasLo {
+				if cmp, err := CompareCanonicalScalarJSON(g.eqVal, g.loVal); err == nil {
+					if cmp < 0 || (cmp == 0 && !g.loInc) {
+						return 0
+					}
+				}
+			}
+			if g.hasHi {
+				if cmp, err := CompareCanonicalScalarJSON(g.eqVal, g.hiVal); err == nil {
+					if cmp > 0 || (cmp == 0 && !g.hiInc) {
+						return 0
+					}
+				}
+			}
+		}
+
+		// Emit at most one dominant selectivity per column (no double-counting subsumed bounds).
+		switch {
+		case g.hasEq:
+			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: JoinFilterEq, LowerJSON: g.eqVal}, base)
+			sels = append(sels, sel)
+		case g.hasIn:
+			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: JoinFilterIn, InCount: g.inCount}, base)
+			sels = append(sels, sel)
+		case g.hasLo && g.hasHi:
+			sel, contradictory := estimateSingleFilterSelectivity(rel, JoinFilterHint{
+				Column: g.col, Op: JoinFilterBetween, LowerJSON: g.loVal, UpperJSON: g.hiVal,
+			}, base)
+			if contradictory {
+				return 0
+			}
+			sels = append(sels, sel)
+		case g.hasLo:
+			op := JoinFilterGt
+			if g.loInc {
+				op = JoinFilterGte
+			}
+			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: op, LowerJSON: g.loVal}, base)
+			sels = append(sels, sel)
+		case g.hasHi:
+			op := JoinFilterLt
+			if g.hiInc {
+				op = JoinFilterLte
+			}
+			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: op, UpperJSON: g.hiVal}, base)
+			sels = append(sels, sel)
+		case g.neqCount > 0:
+			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: JoinFilterNeq, LowerJSON: g.neqVal}, base)
+			sels = append(sels, sel)
+		case g.hasIsNotNull && len(g.extraFilters) == 0:
+			sel, _ := estimateSingleFilterSelectivity(rel, JoinFilterHint{Column: g.col, Op: JoinFilterIsNotNull}, base)
+			sels = append(sels, sel)
+		}
+
+		for _, ef := range g.extraFilters {
+			sel, contradictory := estimateSingleFilterSelectivity(rel, ef, base)
+			if contradictory {
+				return 0
+			}
+			sels = append(sels, sel)
+		}
 	}
+
 	sel := CombineSelectivitiesBackoff(sels)
+	if sel <= 0 {
+		return 0
+	}
 	est := base * sel
 	if est < 1.0 {
 		est = 1.0
@@ -285,77 +491,182 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 	return est
 }
 
-func estimateFilterSelectivity(rel JoinRelationInput, f JoinFilterHint, baseRows float64) float64 {
+func tightenRelLower(g *relColFilterGroup, val string, inc bool) {
+	if !g.hasLo {
+		g.hasLo, g.loVal, g.loInc = true, val, inc
+		return
+	}
+	cmp, err := CompareCanonicalScalarJSON(val, g.loVal)
+	if err != nil {
+		return
+	}
+	if cmp > 0 || (cmp == 0 && !inc) {
+		g.loVal, g.loInc = val, inc
+	}
+}
+
+func tightenRelUpper(g *relColFilterGroup, val string, inc bool) {
+	if !g.hasHi {
+		g.hasHi, g.hiVal, g.hiInc = true, val, inc
+		return
+	}
+	cmp, err := CompareCanonicalScalarJSON(val, g.hiVal)
+	if err != nil {
+		return
+	}
+	if cmp < 0 || (cmp == 0 && !inc) {
+		g.hiVal, g.hiInc = val, inc
+	}
+}
+
+func estimateSingleFilterSelectivity(rel JoinRelationInput, f JoinFilterHint, baseRows float64) (float64, bool) {
 	cs, hasCol := rel.Stats.Column(f.Column)
 	nullFrac := 0.0
 	if hasCol {
 		nullFrac = cs.NullFraction()
 	}
-	nonNullFrac := 1.0 - nullFrac
-	if nonNullFrac < 0 {
-		nonNullFrac = 0
-	}
+	nonNullFrac := max(0.0, 1.0-nullFrac)
+	minFloor := 1.0 / math.Max(baseRows, 1.0)
 
 	switch f.Op {
 	case JoinFilterIsNull:
 		if hasCol {
-			return clampSelectivity(nullFrac, 0.001, 1.0)
+			if nullFrac == 0 {
+				return minFloor, false
+			}
+			return clampSelectivity(nullFrac, minFloor, 1.0), false
 		}
-		return 0.05
+		return 0.05, false
 	case JoinFilterIsNotNull:
 		if hasCol {
-			return clampSelectivity(nonNullFrac, 0.001, 1.0)
+			if nonNullFrac == 0 {
+				return minFloor, false
+			}
+			return clampSelectivity(nonNullFrac, minFloor, 1.0), false
 		}
-		return 0.95
+		return 0.95, false
 	case JoinFilterEq:
-		if hasCol && cs.DistinctEstimate > 0 {
-			return clampSelectivity(nonNullFrac/float64(cs.DistinctEstimate), 1.0/math.Max(baseRows, 1.0), 1.0)
+		if (f.LowerJSON != "" && isNullScalarJSON(f.LowerJSON)) || (f.UpperJSON != "" && isNullScalarJSON(f.UpperJSON)) {
+			return 0, true
 		}
-		return 0.1
+		if hasCol && cs.DistinctEstimate > 0 {
+			return clampSelectivity(nonNullFrac/float64(cs.DistinctEstimate), minFloor, 1.0), false
+		}
+		return 0.1, false
 	case JoinFilterNeq:
+		if (f.LowerJSON != "" && isNullScalarJSON(f.LowerJSON)) || (f.UpperJSON != "" && isNullScalarJSON(f.UpperJSON)) {
+			return 0, true
+		}
 		if hasCol && cs.DistinctEstimate > 0 {
 			eq := nonNullFrac / float64(cs.DistinctEstimate)
-			return clampSelectivity(nonNullFrac-eq, 0.01, 1.0)
+			return clampSelectivity(nonNullFrac-eq, minFloor, 1.0), false
 		}
-		return 0.9
+		return 0.9, false
 	case JoinFilterIn:
 		k := float64(f.InCount)
 		if k <= 0 {
-			return 0.001
+			return 0, true
 		}
 		if hasCol && cs.DistinctEstimate > 0 {
-			return clampSelectivity(k*nonNullFrac/float64(cs.DistinctEstimate), 1.0/math.Max(baseRows, 1.0), nonNullFrac)
+			return clampSelectivity(k*nonNullFrac/float64(cs.DistinctEstimate), minFloor, nonNullFrac), false
 		}
-		return clampSelectivity(0.1*k, 0.01, 0.9)
+		return clampSelectivity(0.1*k, 0.01, 0.9), false
 	case JoinFilterLt, JoinFilterLte:
+		if f.UpperJSON != "" && isNullScalarJSON(f.UpperJSON) {
+			return 0, true
+		}
 		if hasCol && cs.MinJSON != "" && cs.MaxJSON != "" && f.UpperJSON != "" {
 			if frac, ok := interpolateRangeFraction(cs.MinJSON, cs.MaxJSON, f.UpperJSON); ok {
-				return clampSelectivity(nonNullFrac*frac, 0.01, nonNullFrac)
+				return clampSelectivity(nonNullFrac*frac, minFloor, nonNullFrac), false
 			}
 		}
-		return 0.33
+		return 0.33, false
 	case JoinFilterGt, JoinFilterGte:
+		if f.LowerJSON != "" && isNullScalarJSON(f.LowerJSON) {
+			return 0, true
+		}
 		if hasCol && cs.MinJSON != "" && cs.MaxJSON != "" && f.LowerJSON != "" {
 			if frac, ok := interpolateRangeFraction(cs.MinJSON, cs.MaxJSON, f.LowerJSON); ok {
-				return clampSelectivity(nonNullFrac*(1.0-frac), 0.01, nonNullFrac)
+				return clampSelectivity(nonNullFrac*(1.0-frac), minFloor, nonNullFrac), false
 			}
 		}
-		return 0.33
+		return 0.33, false
 	case JoinFilterBetween:
+		if (f.LowerJSON != "" && isNullScalarJSON(f.LowerJSON)) || (f.UpperJSON != "" && isNullScalarJSON(f.UpperJSON)) {
+			return 0, true
+		}
+		if f.LowerJSON != "" && f.UpperJSON != "" {
+			if cLo, errLo := CanonicalScalarJSON(f.LowerJSON); errLo == nil {
+				if cHi, errHi := CanonicalScalarJSON(f.UpperJSON); errHi == nil {
+					if cmp, errCmp := CompareCanonicalScalarJSON(cLo, cHi); errCmp == nil {
+						if cmp > 0 {
+							return 0, true
+						}
+						if cmp == 0 {
+							if hasCol && cs.DistinctEstimate > 0 {
+								return clampSelectivity(nonNullFrac/float64(cs.DistinctEstimate), minFloor, nonNullFrac), false
+							}
+							return 0.1, false
+						}
+					}
+				}
+			}
+		}
 		if hasCol && cs.MinJSON != "" && cs.MaxJSON != "" && f.LowerJSON != "" && f.UpperJSON != "" {
 			lo, okLo := interpolateRangeFraction(cs.MinJSON, cs.MaxJSON, f.LowerJSON)
 			hi, okHi := interpolateRangeFraction(cs.MinJSON, cs.MaxJSON, f.UpperJSON)
 			if okLo && okHi {
-				span := hi - lo
-				if span < 0 {
-					span = 0
-				}
-				return clampSelectivity(nonNullFrac*span, 0.01, nonNullFrac)
+				span := max(0.0, hi-lo)
+				return clampSelectivity(nonNullFrac*span, minFloor, nonNullFrac), false
 			}
 		}
-		return 0.25
+		return 0.25, false
+	case JoinFilterLike:
+		pat := f.LowerJSON
+		if pat == "" {
+			pat = f.UpperJSON
+		}
+		if pat == "" {
+			return clampSelectivity(0.15*nonNullFrac, minFloor, nonNullFrac), false
+		}
+		if isNullScalarJSON(pat) {
+			return 0, true
+		}
+		rawPat := pat
+		if decoded, ok := decodeCanonicalJSONString(pat); ok {
+			rawPat = decoded
+		}
+		kind, lit, litRunes := classifyLikePattern(rawPat)
+		switch kind {
+		case likePatternMatchAll:
+			return clampSelectivity(nonNullFrac, minFloor, 1.0), false
+		case likePatternExact:
+			if hasCol && cs.DistinctEstimate > 0 {
+				return clampSelectivity(nonNullFrac/float64(cs.DistinctEstimate), minFloor, nonNullFrac), false
+			}
+			return 0.1, false
+		case likePatternPrefix:
+			if hasCol && cs.MinJSON != "" && cs.MaxJSON != "" {
+				if canonLo, errLo := CanonicalStatisticString(lit); errLo == nil {
+					lo, okLo := interpolateRangeFraction(cs.MinJSON, cs.MaxJSON, canonLo)
+					hi, okHi := 1.0, true
+					if nextPref, hasNext := nextLexicographicPrefix(lit); hasNext {
+						if canonHi, errHi := CanonicalStatisticString(nextPref); errHi == nil {
+							hi, okHi = interpolateRangeFraction(cs.MinJSON, cs.MaxJSON, canonHi)
+						}
+					}
+					if okLo && okHi {
+						span := max(0.0, hi-lo)
+						return clampSelectivity(nonNullFrac*span, minFloor, nonNullFrac), false
+					}
+				}
+			}
+			return clampSelectivity(nonNullFrac*unknownLikeSelectivity(kind, litRunes).Value, minFloor, nonNullFrac), false
+		default:
+			return clampSelectivity(nonNullFrac*unknownLikeSelectivity(kind, litRunes).Value, minFloor, nonNullFrac), false
+		}
 	default:
-		return 0.5
+		return 0.5, false
 	}
 }
 
@@ -445,7 +756,8 @@ func EstimateJoinCardinality(
 	if len(edges) == 0 {
 		return leftRows * rightRows
 	}
-	sel := 1.0
+	var edgeSelsBuf [8]float64
+	edgeSels := edgeSelsBuf[:0]
 	for i := range edges {
 		e := edges[i]
 		lRel := relations[e.Left]
@@ -481,8 +793,9 @@ func EstimateJoinCardinality(
 			denom = 1.0
 		}
 		edgeSel := (1.0 - nfL) * (1.0 - nfR) / denom
-		sel *= clampSelectivity(edgeSel, 1.0/math.Max(leftRows*rightRows, 1.0), 1.0)
+		edgeSels = append(edgeSels, clampSelectivity(edgeSel, 1.0/math.Max(leftRows*rightRows, 1.0), 1.0))
 	}
+	sel := CombineSelectivitiesBackoff(edgeSels)
 	est := leftRows * rightRows * sel
 	if est < 1.0 {
 		est = 1.0
@@ -510,7 +823,13 @@ func PlanInnerJoinOrder(input JoinOrderInput) JoinOrderPlan {
 		}
 	}
 
-	relRows := make([]float64, n)
+	var relRowsBuf [dpJoinOrderMaxRelations]float64
+	var relRows []float64
+	if n <= dpJoinOrderMaxRelations {
+		relRows = relRowsBuf[:n]
+	} else {
+		relRows = make([]float64, n)
+	}
 	for i := 0; i < n; i++ {
 		relRows[i] = EstimateRelationCardinality(input.Relations[i])
 	}
@@ -525,13 +844,39 @@ func planInnerJoinOrderDP(input JoinOrderInput, relRows []float64) JoinOrderPlan
 	n := len(input.Relations)
 	states := 1 << n
 
-	// Precompute adjacency bitmask for O(1) connectivity tests.
-	adj := make([]uint32, n)
+	// Precompute adjacency bitmasks and per-relation incident edge indices so
+	// the DP inner loop checks only edges touching `next` (O(deg) vs O(E)).
+	var adj [dpJoinOrderMaxRelations]uint32
+	var deg [dpJoinOrderMaxRelations]int
 	for i := range input.Edges {
 		e := input.Edges[i]
 		if e.Left >= 0 && e.Left < n && e.Right >= 0 && e.Right < n && e.Left != e.Right {
 			adj[e.Left] |= 1 << uint(e.Right)
 			adj[e.Right] |= 1 << uint(e.Left)
+			deg[e.Left]++
+			deg[e.Right]++
+		}
+	}
+	var incOff [dpJoinOrderMaxRelations + 1]int
+	for i := 0; i < n; i++ {
+		incOff[i+1] = incOff[i] + deg[i]
+	}
+	var incEdgesBuf [64]JoinEdgeInput
+	var incEdges []JoinEdgeInput
+	if incOff[n] <= len(incEdgesBuf) {
+		incEdges = incEdgesBuf[:incOff[n]]
+	} else {
+		incEdges = make([]JoinEdgeInput, incOff[n])
+	}
+	var writePos [dpJoinOrderMaxRelations]int
+	copy(writePos[:n], incOff[:n])
+	for i := range input.Edges {
+		e := input.Edges[i]
+		if e.Left >= 0 && e.Left < n && e.Right >= 0 && e.Right < n && e.Left != e.Right {
+			incEdges[writePos[e.Left]] = e
+			writePos[e.Left]++
+			incEdges[writePos[e.Right]] = e
+			writePos[e.Right]++
 		}
 	}
 
@@ -542,7 +887,8 @@ func planInnerJoinOrderDP(input JoinOrderInput, relRows []float64) JoinOrderPlan
 		buildRight bool
 		valid      bool
 	}
-	dp := make([]dpState, states)
+	var dpBuf [1 << dpJoinOrderMaxRelations]dpState
+	dp := dpBuf[:states]
 	for i := 0; i < n; i++ {
 		dp[1<<i] = dpState{
 			cost:  0,
@@ -552,74 +898,75 @@ func planInnerJoinOrderDP(input JoinOrderInput, relRows []float64) JoinOrderPlan
 		}
 	}
 
-	var stepEdges []JoinEdgeInput
-	// Process subsets in increasing popcount order.
-	for size := 1; size < n; size++ {
-		for mask := 1; mask < states; mask++ {
-			if bits.OnesCount(uint(mask)) != size || !dp[mask].valid {
+	var stepEdgesBuf [16]JoinEdgeInput
+	stepEdges := stepEdgesBuf[:0]
+	full := states - 1
+
+	// Every extension nextMask = mask | (1<<next) satisfies nextMask > mask, so
+	// a single strictly ascending pass processes every subset before its
+	// supersets while preserving exact tie-breaking order across predecessors.
+	for mask := 1; mask < full; mask++ {
+		if !dp[mask].valid {
+			continue
+		}
+		cur := dp[mask]
+		var maskAdj uint32
+		for u := uint(mask); u != 0; u &= u - 1 {
+			maskAdj |= adj[bits.TrailingZeros(u)]
+		}
+		connectedRem := maskAdj &^ uint32(mask)
+
+		for next := 0; next < n; next++ {
+			bit := uint32(1) << uint(next)
+			if uint32(mask)&bit != 0 {
 				continue
 			}
-			cur := dp[mask]
-			// Check if any remaining node is connected to mask.
-			var maskAdj uint32
-			for u := uint(mask); u != 0; u &= u - 1 {
-				maskAdj |= adj[bits.TrailingZeros(u)]
+			// Avoid cross products whenever any connected extension exists.
+			if connectedRem != 0 && connectedRem&bit == 0 {
+				continue
 			}
-			connectedRem := maskAdj &^ uint32(mask)
-
-			for next := 0; next < n; next++ {
-				bit := uint32(1) << uint(next)
-				if uint32(mask)&bit != 0 {
-					continue
-				}
-				// Avoid cross products whenever any connected extension exists.
-				if connectedRem != 0 && connectedRem&bit == 0 {
-					continue
-				}
-				stepEdges = stepEdges[:0]
-				for i := range input.Edges {
-					e := input.Edges[i]
-					if (e.Right == next && (uint32(mask)&(1<<uint(e.Left))) != 0) ||
-						(e.Left == next && (uint32(mask)&(1<<uint(e.Right))) != 0) {
+			stepEdges = stepEdges[:0]
+			if connectedRem&bit != 0 {
+				for _, e := range incEdges[incOff[next]:incOff[next+1]] {
+					other := e.Left
+					if other == next {
+						other = e.Right
+					}
+					if uint32(mask)&(1<<uint(other)) != 0 {
 						stepEdges = append(stepEdges, e)
 					}
 				}
-				rRows := relRows[next]
-				outRows := EstimateJoinCardinality(cur.rows, rRows, input.Relations, stepEdges)
-				buildRight := rRows <= cur.rows
-				smallSide, largeSide := cur.rows, rRows
-				if buildRight {
-					smallSide, largeSide = rRows, cur.rows
-				}
-				// Slight penalty for cross products so connected plans always win.
-				crossPenalty := 0.0
-				if len(stepEdges) == 0 {
-					crossPenalty = 1e6
-				}
-				stepCost := joinBuildWeight*smallSide + joinProbeWeight*largeSide + joinOutputWeight*outRows + crossPenalty
-				totalCost := cur.cost + stepCost
+			}
+			rRows := relRows[next]
+			outRows := EstimateJoinCardinality(cur.rows, rRows, input.Relations, stepEdges)
+			buildRight := rRows <= cur.rows
+			smallSide, largeSide := cur.rows, rRows
+			if buildRight {
+				smallSide, largeSide = rRows, cur.rows
+			}
+			crossPenalty := 0.0
+			if len(stepEdges) == 0 {
+				crossPenalty = 1e6
+			}
+			stepCost := joinBuildWeight*smallSide + joinProbeWeight*largeSide + joinOutputWeight*outRows + crossPenalty
+			totalCost := cur.cost + stepCost
 
-				nextMask := mask | int(bit)
-				prev := dp[nextMask]
-				if !prev.valid || totalCost < prev.cost*(1.0-joinCostTieEpsilon) ||
-					(math.Abs(totalCost-prev.cost) <= math.Max(1.0, prev.cost)*joinCostTieEpsilon &&
-						next > int(prev.last)) {
-					// Note on tie-breaking: when two left-deep paths reach the same
-					// nextMask with equal cost, preferring the larger `last` preserves
-					// the authored [0, 1, ..., N-1] order (where the last element is N-1).
-					dp[nextMask] = dpState{
-						cost:       totalCost,
-						rows:       outRows,
-						last:       int8(next),
-						buildRight: buildRight,
-						valid:      true,
-					}
+			nextMask := mask | int(bit)
+			prev := dp[nextMask]
+			if !prev.valid || totalCost < prev.cost*(1.0-joinCostTieEpsilon) ||
+				(math.Abs(totalCost-prev.cost) <= math.Max(1.0, prev.cost)*joinCostTieEpsilon &&
+					next > int(prev.last)) {
+				dp[nextMask] = dpState{
+					cost:       totalCost,
+					rows:       outRows,
+					last:       int8(next),
+					buildRight: buildRight,
+					valid:      true,
 				}
 			}
 		}
 	}
 
-	full := states - 1
 	order := make([]int, n)
 	buildRight := make([]bool, n-1)
 	mask := full

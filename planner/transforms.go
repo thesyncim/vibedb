@@ -393,8 +393,14 @@ func appendUniqueCol(cols []ColumnID, c ColumnID) []ColumnID {
 
 // DeriveEquivalencePredicates builds EquivClasses across conjunctive filters
 // and inner joins, detects contradictions (returning OpLogicalEmpty), and
-// materializes implied constant predicates (a = b AND b = 5 => a = 5) and
-// transitive cross-table join predicates (a = b AND b = c => a = c).
+// materializes:
+//   - implied constant predicates (a = b AND b = 5 => a = 5)
+//   - transitive cross-table join predicates (a = b AND b = c => a = c)
+//   - implied single-column range / IN / NEQ / LIKE predicates across
+//     equivalence classes (a = b AND a >= 10 => b >= 10)
+//   - one-way preserved-side predicate propagation into the ON clause for
+//     LEFT, RIGHT, SEMI, and ANTI joins (never from nullable to preserved side,
+//     never across FULL OUTER JOIN).
 func DeriveEquivalencePredicates(n *RelNode) *RelNode {
 	if n == nil {
 		return nil
@@ -403,6 +409,10 @@ func DeriveEquivalencePredicates(n *RelNode) *RelNode {
 		n.Children[i] = DeriveEquivalencePredicates(c)
 	}
 	if n.Op == OpLogicalFilter && len(n.Children) == 1 {
+		n.Predicate = FoldPredicateForFilter(n.Predicate)
+		if n.Predicate != nil && n.Predicate.Kind == PredFalse {
+			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+		}
 		eq := NewEquivClasses()
 		if n.Children[0].Props.Equiv != nil {
 			eq.Merge(n.Children[0].Props.Equiv)
@@ -415,53 +425,269 @@ func DeriveEquivalencePredicates(n *RelNode) *RelNode {
 		eqs, consts := eq.DeriveImpliedPredicates()
 		conjuncts := SplitConjuncts(n.Predicate)
 		childCols := n.Children[0].Props.EffectiveOutputCols()
+		childEquiv := n.Children[0].Props.Equiv
 		for _, ic := range consts {
 			if childCols.Contains(ic.Column) {
-				conjuncts = append(conjuncts, ColEqConst(ic.Column, ic.ConstantJSON))
+				if existing, ok := childEquiv.ConstantOf(ic.Column); !ok || !equalCanonicalScalars(existing, ic.ConstantJSON) {
+					conjuncts = append(conjuncts, ColEqConst(ic.Column, ic.ConstantJSON))
+				}
 			}
 		}
 		for _, ie := range eqs {
-			if childCols.Contains(ie.Left) && childCols.Contains(ie.Right) {
+			if childCols.Contains(ie.Left) && childCols.Contains(ie.Right) && !childEquiv.Equivalent(ie.Left, ie.Right) {
 				conjuncts = append(conjuncts, ColEqCol(ie.Left, ie.Right))
 			}
 		}
-		n.Predicate = CombineConjuncts(conjuncts)
-		return n
-	}
-	if n.Op == OpLogicalJoin && (n.JoinType == JoinInner || n.JoinType == JoinCross) && len(n.Children) == 2 {
-		eq := NewEquivClasses()
-		if n.Children[0].Props.Equiv != nil {
-			eq.Merge(n.Children[0].Props.Equiv)
-		}
-		if n.Children[1].Props.Equiv != nil {
-			eq.Merge(n.Children[1].Props.Equiv)
-		}
-		var nn ColSet
-		extractEquivalencesFromPred(n.Predicate, eq, &nn)
-		if eq.Contradictory() {
+		// Propagate single-column range / IN / NEQ / LIKE predicates across equivalence classes.
+		proven := collectProvenSingleColPreds(n.Children[0], nil)
+		allSingle := append(proven, conjuncts...)
+		conjuncts = propagateSingleColPredsAcrossEquiv(conjuncts, allSingle, eq, childCols, nil)
+		n.Predicate = FoldPredicateForFilter(CombineConjuncts(conjuncts))
+		if n.Predicate != nil && n.Predicate.Kind == PredFalse {
 			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
 		}
-		lCols := n.Children[0].Props.EffectiveOutputCols()
-		rCols := n.Children[1].Props.EffectiveOutputCols()
-		eqs, consts := eq.DeriveImpliedPredicates()
-		conjuncts := SplitConjuncts(n.Predicate)
-		for _, ic := range consts {
-			if lCols.Contains(ic.Column) || rCols.Contains(ic.Column) {
-				conjuncts = append(conjuncts, ColEqConst(ic.Column, ic.ConstantJSON))
-			}
+		return n
+	}
+
+	if (n.Op == OpLogicalJoin || n.Op == OpLogicalSemiJoin || n.Op == OpLogicalAntiJoin) && len(n.Children) == 2 {
+		jt := n.JoinType
+		if n.Op == OpLogicalSemiJoin {
+			jt = JoinSemi
+		} else if n.Op == OpLogicalAntiJoin {
+			jt = JoinAnti
 		}
-		for _, ie := range eqs {
-			if (lCols.Contains(ie.Left) && rCols.Contains(ie.Right)) ||
-				(rCols.Contains(ie.Left) && lCols.Contains(ie.Right)) {
-				conjuncts = append(conjuncts, ColEqCol(ie.Left, ie.Right))
+		lChild, rChild := n.Children[0], n.Children[1]
+		lCols := lChild.Props.EffectiveOutputCols()
+		rCols := rChild.Props.EffectiveOutputCols()
+
+		switch jt {
+		case JoinInner, JoinCross:
+			n.Predicate = FoldPredicateForFilter(n.Predicate)
+			if n.Predicate != nil && n.Predicate.Kind == PredFalse {
+				return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
 			}
-		}
-		n.Predicate = CombineConjuncts(conjuncts)
-		if n.JoinType == JoinCross && n.Predicate != nil && n.Predicate.Kind != PredTrue {
-			n.JoinType = JoinInner
+			eq := NewEquivClasses()
+			if lChild.Props.Equiv != nil {
+				eq.Merge(lChild.Props.Equiv)
+			}
+			if rChild.Props.Equiv != nil {
+				eq.Merge(rChild.Props.Equiv)
+			}
+			var nn ColSet
+			extractEquivalencesFromPred(n.Predicate, eq, &nn)
+			if eq.Contradictory() {
+				return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+			}
+			eqs, consts := eq.DeriveImpliedPredicates()
+			conjuncts := SplitConjuncts(n.Predicate)
+			for _, ic := range consts {
+				if lCols.Contains(ic.Column) {
+					if existing, ok := lChild.Props.Equiv.ConstantOf(ic.Column); !ok || !equalCanonicalScalars(existing, ic.ConstantJSON) {
+						conjuncts = append(conjuncts, ColEqConst(ic.Column, ic.ConstantJSON))
+					}
+				} else if rCols.Contains(ic.Column) {
+					if existing, ok := rChild.Props.Equiv.ConstantOf(ic.Column); !ok || !equalCanonicalScalars(existing, ic.ConstantJSON) {
+						conjuncts = append(conjuncts, ColEqConst(ic.Column, ic.ConstantJSON))
+					}
+				}
+			}
+			for _, ie := range eqs {
+				if (lCols.Contains(ie.Left) && rCols.Contains(ie.Right)) ||
+					(rCols.Contains(ie.Left) && lCols.Contains(ie.Right)) {
+					conjuncts = append(conjuncts, ColEqCol(ie.Left, ie.Right))
+				}
+			}
+			// Propagate proven single-column range / IN / NEQ / LIKE predicates across the inner join.
+			lProven := collectProvenSingleColPreds(lChild, nil)
+			rProven := collectProvenSingleColPreds(rChild, nil)
+			allSingle := make([]*Pred, 0, len(lProven)+len(rProven)+len(conjuncts))
+			allSingle = append(allSingle, lProven...)
+			allSingle = append(allSingle, rProven...)
+			allSingle = append(allSingle, conjuncts...)
+			existingBySide := append(slices.Clone(lProven), rProven...)
+			conjuncts = propagateSingleColPredsAcrossEquiv(conjuncts, allSingle, eq, lCols.Union(rCols), existingBySide)
+			n.Predicate = FoldPredicateForFilter(CombineConjuncts(conjuncts))
+			if n.Predicate != nil && n.Predicate.Kind == PredFalse {
+				return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+			}
+			if n.JoinType == JoinCross && n.Predicate != nil && n.Predicate.Kind != PredTrue {
+				n.JoinType = JoinInner
+			}
+
+		case JoinLeft, JoinSemi, JoinAnti:
+			// One-way propagation from preserved left side into ON clause on right columns!
+			// Never propagate from right to left (would illegally drop unmatched left rows).
+			n.Predicate = propagatePreservedSideToOn(n.Predicate, lChild, rChild, lCols, rCols)
+
+		case JoinRight:
+			// Exact mirror of JoinLeft: preserved right side propagates into ON on left columns.
+			n.Predicate = propagatePreservedSideToOn(n.Predicate, rChild, lChild, rCols, lCols)
 		}
 	}
 	return n
+}
+
+func isPropagatableSingleColPred(p *Pred) bool {
+	if p == nil {
+		return false
+	}
+	switch p.Kind {
+	case PredLt, PredLte, PredGt, PredGte, PredNeq, PredLike:
+		return p.ValueJSON != "" && !isNullScalarJSON(p.ValueJSON)
+	case PredIn:
+		return len(p.ValuesJSON) > 0
+	default:
+		return false
+	}
+}
+
+func clonePredWithCol(p *Pred, newCol ColumnID) *Pred {
+	cp := p.Clone()
+	cp.Col = newCol
+	return cp
+}
+
+// collectProvenSingleColPreds gathers single-column range/IN/NEQ/LIKE
+// predicates proven to hold on every output row of n.
+func collectProvenSingleColPreds(n *RelNode, dst []*Pred) []*Pred {
+	if n == nil {
+		return dst
+	}
+	switch n.Op {
+	case OpLogicalScan:
+		for _, f := range n.PushedFilters {
+			if isPropagatableSingleColPred(f) {
+				dst = append(dst, f)
+			}
+		}
+	case OpLogicalFilter:
+		for _, c := range SplitConjuncts(n.Predicate) {
+			if isPropagatableSingleColPred(c) {
+				dst = append(dst, c)
+			}
+		}
+		if len(n.Children) == 1 {
+			dst = collectProvenSingleColPreds(n.Children[0], dst)
+		}
+	case OpLogicalSort, OpLogicalLimit, OpLogicalTopN, OpLogicalDistinct, OpGather, OpMergeGather, OpRepartition, OpBroadcast, OpExchange:
+		if len(n.Children) == 1 {
+			dst = collectProvenSingleColPreds(n.Children[0], dst)
+		}
+	case OpLogicalJoin:
+		if len(n.Children) == 2 {
+			switch n.JoinType {
+			case JoinInner, JoinCross:
+				dst = collectProvenSingleColPreds(n.Children[0], dst)
+				dst = collectProvenSingleColPreds(n.Children[1], dst)
+				for _, c := range SplitConjuncts(n.Predicate) {
+					if isPropagatableSingleColPred(c) {
+						dst = append(dst, c)
+					}
+				}
+			case JoinLeft:
+				dst = collectProvenSingleColPreds(n.Children[0], dst)
+			case JoinRight:
+				dst = collectProvenSingleColPreds(n.Children[1], dst)
+			}
+		}
+	case OpLogicalSemiJoin, OpLogicalAntiJoin:
+		if len(n.Children) == 2 {
+			dst = collectProvenSingleColPreds(n.Children[0], dst)
+		}
+	}
+	return dst
+}
+
+func propagateSingleColPredsAcrossEquiv(
+	conjuncts []*Pred,
+	sources []*Pred,
+	eq *EquivClasses,
+	availCols ColSet,
+	alreadyOnChildren []*Pred,
+) []*Pred {
+	if eq == nil || eq.Empty() || len(sources) == 0 {
+		return conjuncts
+	}
+	for _, src := range sources {
+		if !isPropagatableSingleColPred(src) {
+			continue
+		}
+		members := eq.ClassMembers(src.Col)
+		if members.Len() <= 1 {
+			continue
+		}
+		members.ForEach(func(m ColumnID) bool {
+			if m == src.Col || !availCols.Contains(m) {
+				return true
+			}
+			derived := clonePredWithCol(src, m)
+			if !predSliceContains(alreadyOnChildren, derived) && !predSliceContains(conjuncts, derived) {
+				conjuncts = append(conjuncts, derived)
+			}
+			return true
+		})
+	}
+	return conjuncts
+}
+
+// propagatePreservedSideToOn propagates constants and single-column range/IN/NEQ/LIKE
+// predicates proven on the preserved side across top-level ON equijoin predicates
+// (preserved.k = inner.k) onto inner.k within the ON clause. Because the predicate
+// is added to ON (never to WHERE), unmatched preserved rows are strictly unaffected.
+func propagatePreservedSideToOn(onPred *Pred, preserved, inner *RelNode, preservedCols, innerCols ColSet) *Pred {
+	if onPred == nil {
+		return nil
+	}
+	onPred = FoldPredicateForFilter(onPred)
+	conjuncts := SplitConjuncts(onPred)
+	if len(conjuncts) == 0 {
+		return onPred
+	}
+	// Collect equijoin pairs (preservedCol, innerCol) from top-level ON conjuncts.
+	type colPair struct{ pCol, iCol ColumnID }
+	var pairs []colPair
+	for _, c := range conjuncts {
+		if c.Kind != PredColEq {
+			continue
+		}
+		if preservedCols.Contains(c.Col) && innerCols.Contains(c.RightCol) {
+			pairs = append(pairs, colPair{pCol: c.Col, iCol: c.RightCol})
+		} else if preservedCols.Contains(c.RightCol) && innerCols.Contains(c.Col) {
+			pairs = append(pairs, colPair{pCol: c.RightCol, iCol: c.Col})
+		}
+	}
+	if len(pairs) == 0 {
+		return onPred
+	}
+	innerProven := collectProvenSingleColPreds(inner, nil)
+	preservedProven := collectProvenSingleColPreds(preserved, nil)
+	added := false
+	for _, pair := range pairs {
+		if preserved.Props.Equiv != nil {
+			if val, ok := preserved.Props.Equiv.ConstantOf(pair.pCol); ok {
+				if existing, hasInner := inner.Props.Equiv.ConstantOf(pair.iCol); !hasInner || !equalCanonicalScalars(existing, val) {
+					derived := ColEqConst(pair.iCol, val)
+					if !predSliceContains(conjuncts, derived) {
+						conjuncts = append(conjuncts, derived)
+						added = true
+					}
+				}
+			}
+		}
+		for _, p := range preservedProven {
+			if p.Col == pair.pCol || (preserved.Props.Equiv != nil && preserved.Props.Equiv.Equivalent(p.Col, pair.pCol)) {
+				derived := clonePredWithCol(p, pair.iCol)
+				if !predSliceContains(innerProven, derived) && !predSliceContains(conjuncts, derived) {
+					conjuncts = append(conjuncts, derived)
+					added = true
+				}
+			}
+		}
+	}
+	if !added {
+		return onPred
+	}
+	return FoldPredicateForFilter(CombineConjuncts(conjuncts))
 }
 
 // PushDownPredicates splits conjunctive filters and pushes predicates as deep
@@ -489,7 +715,11 @@ func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
 			return n
 		}
 		all := append(slices.Clone(incoming), SplitConjuncts(n.Predicate)...)
-		return pushPredicatesDown(n.Children[0], all)
+		folded := FoldPredicateForFilter(CombineConjuncts(all))
+		if folded != nil && folded.Kind == PredFalse {
+			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+		}
+		return pushPredicatesDown(n.Children[0], SplitConjuncts(folded))
 
 	case OpLogicalScan:
 		if len(incoming) == 0 {
@@ -517,7 +747,7 @@ func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
 		}
 		if len(pushed) > 0 {
 			existing := append(slices.Clone(n.PushedFilters), pushed...)
-			merged := CombineConjuncts(existing)
+			merged := FoldPredicateForFilter(CombineConjuncts(existing))
 			if merged.Kind == PredFalse {
 				return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Columns)}
 			}
@@ -675,10 +905,14 @@ func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
 			if rejL && rejR {
 				jt = JoinInner
 				n.JoinType = JoinInner
-			} else if rejR {
+			} else if rejL {
+				// WHERE rejects NULLs on left columns, eliminating unmatched right
+				// rows (NULL, B) while preserving unmatched left rows (A, NULL).
 				jt = JoinLeft
 				n.JoinType = JoinLeft
-			} else if rejL {
+			} else if rejR {
+				// WHERE rejects NULLs on right columns, eliminating unmatched left
+				// rows (A, NULL) while preserving unmatched right rows (NULL, B).
 				jt = JoinRight
 				n.JoinType = JoinRight
 			}
@@ -759,11 +993,14 @@ func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
 					residual = append(residual, p)
 				}
 			}
-			// ON-clause right-only predicates push safely to right child!
-			for _, p := range SplitConjuncts(n.Predicate) {
+			// ON-clause right-only predicates push safely to right child; for
+			// SEMI join (never ANTI join!) left-only ON predicates also push to left.
+			for _, p := range SplitConjuncts(FoldPredicateForFilter(n.Predicate)) {
 				used := p.UsedCols()
 				if !p.HasSubquery() && used.SubsetOf(rCols) {
 					rightPush = append(rightPush, p)
+				} else if jt == JoinSemi && !p.HasSubquery() && used.SubsetOf(lCols) {
+					leftPush = append(leftPush, p)
 				} else {
 					joinCond = append(joinCond, p)
 				}
@@ -791,7 +1028,7 @@ func wrapFilter(child *RelNode, preds []*Pred) *RelNode {
 	if len(preds) == 0 {
 		return child
 	}
-	comb := CombineConjuncts(preds)
+	comb := FoldPredicateForFilter(CombineConjuncts(preds))
 	if comb == nil || comb.Kind == PredTrue {
 		return child
 	}
@@ -835,10 +1072,30 @@ func PruneColumns(n *RelNode, required ColSet) *RelNode {
 		}
 		if len(kept) < origLen {
 			ratio := float64(len(kept)) / float64(origLen)
+			if n.RowBytes <= 0 && n.HasTableStats {
+				n.RowBytes = n.TableStats.RowBytes().Normalize(128).Value
+			}
 			if n.RowBytes > 0 {
 				n.RowBytes = max(8, n.RowBytes*ratio)
 			}
 			n.Columns = kept
+			keptSet := NewColSet(kept...)
+			if len(n.UniqueKeys) > 0 {
+				validKeys := n.UniqueKeys[:0]
+				for _, uk := range n.UniqueKeys {
+					if len(uk) > 0 && NewColSet(uk...).SubsetOf(keptSet) {
+						validKeys = append(validKeys, uk)
+					}
+				}
+				n.UniqueKeys = validKeys
+			}
+			if len(n.Ordering) > 0 {
+				prefix := 0
+				for prefix < len(n.Ordering) && keptSet.Contains(n.Ordering[prefix].Column) {
+					prefix++
+				}
+				n.Ordering = n.Ordering[:prefix]
+			}
 		}
 		return n
 
@@ -977,6 +1234,46 @@ func PushDownLimitsAndTopN(n *RelNode) *RelNode {
 		n.Children[i] = PushDownLimitsAndTopN(c)
 	}
 
+	// Fuse Limit(Limit(x)) and Limit(TopN(x)).
+	if n.Op == OpLogicalLimit && n.HasLimit && len(n.Children) == 1 {
+		child := n.Children[0]
+		if (child.Op == OpLogicalLimit || child.Op == OpLogicalTopN) && len(child.Children) == 1 {
+			if child.HasLimit || child.Op == OpLogicalTopN {
+				if n.Offset >= child.Limit {
+					return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+				}
+				fusedLim := min(n.Limit, child.Limit-n.Offset)
+				fusedOff := n.Offset + child.Offset
+				if child.Op == OpLogicalTopN {
+					n = &RelNode{
+						Op:       OpLogicalTopN,
+						Children: child.Children,
+						OrderBy:  slices.Clone(child.OrderBy),
+						Limit:    fusedLim,
+						Offset:   fusedOff,
+						HasLimit: true,
+					}
+				} else {
+					n = &RelNode{
+						Op:       OpLogicalLimit,
+						Children: child.Children,
+						Limit:    fusedLim,
+						Offset:   fusedOff,
+						HasLimit: true,
+					}
+				}
+			} else {
+				n = &RelNode{
+					Op:       OpLogicalLimit,
+					Children: child.Children,
+					Limit:    n.Limit,
+					Offset:   n.Offset + child.Offset,
+					HasLimit: true,
+				}
+			}
+		}
+	}
+
 	// Fuse Limit(Sort(x)) -> TopN(x).
 	if n.Op == OpLogicalLimit && n.HasLimit && len(n.Children) == 1 && n.Children[0].Op == OpLogicalSort {
 		sortNode := n.Children[0]
@@ -1019,6 +1316,36 @@ func PushDownLimitsAndTopN(n *RelNode) *RelNode {
 		}
 	}
 
+	// Push TopN into non-filtering UnionAll branches (retaining outer TopN to merge).
+	if n.Op == OpLogicalTopN && len(n.Children) == 1 && n.Children[0].Op == OpLogicalUnionAll {
+		unionNode := n.Children[0]
+		pushLim := n.Limit + n.Offset
+		outCols := unionNode.Columns
+		if len(outCols) == 0 && len(unionNode.Children) > 0 {
+			outCols = unionNode.Children[0].Props.Columns
+		}
+		if len(unionNode.BranchColMaps) == 0 || len(unionNode.BranchColMaps) == len(unionNode.Children) {
+			for i, branch := range unionNode.Children {
+				mappedOrder, ok := remapOrderingForUnionBranch(n.OrderBy, outCols, unionNode.BranchColMaps, i)
+				if !ok {
+					continue
+				}
+				if branchAlreadyHasTopN(branch, mappedOrder, pushLim) {
+					continue
+				}
+				unionNode.Children[i] = PushDownLimitsAndTopN(&RelNode{
+					Op:       OpLogicalTopN,
+					Children: []*RelNode{branch},
+					OrderBy:  mappedOrder,
+					Limit:    pushLim,
+					Offset:   0,
+					HasLimit: true,
+				})
+			}
+		}
+		return n
+	}
+
 	// Push Limit through UnionAll, Broadcast, non-filtering Project, and into Scan.
 	if n.Op == OpLogicalLimit && n.HasLimit && len(n.Children) == 1 {
 		child := n.Children[0]
@@ -1026,6 +1353,9 @@ func PushDownLimitsAndTopN(n *RelNode) *RelNode {
 		switch child.Op {
 		case OpLogicalUnionAll:
 			for i, branch := range child.Children {
+				if branchAlreadyHasLimit(branch, pushLim) {
+					continue
+				}
 				child.Children[i] = PushDownLimitsAndTopN(&RelNode{
 					Op:       OpLogicalLimit,
 					Children: []*RelNode{branch},
@@ -1041,14 +1371,16 @@ func PushDownLimitsAndTopN(n *RelNode) *RelNode {
 				// Push a per-shard bound below Broadcast to reduce network volume,
 				// but ALWAYS keep the top Limit above Broadcast because each shard
 				// emits up to pushLim rows (P * pushLim total).
-				pushed := PushDownLimitsAndTopN(&RelNode{
-					Op:       OpLogicalLimit,
-					Children: child.Children,
-					Limit:    pushLim,
-					Offset:   0,
-					HasLimit: true,
-				})
-				child.Children = []*RelNode{pushed}
+				if !branchAlreadyHasLimit(child.Children[0], pushLim) {
+					pushed := PushDownLimitsAndTopN(&RelNode{
+						Op:       OpLogicalLimit,
+						Children: child.Children,
+						Limit:    pushLim,
+						Offset:   0,
+						HasLimit: true,
+					})
+					child.Children = []*RelNode{pushed}
+				}
 				return n
 			}
 
@@ -1077,6 +1409,45 @@ func PushDownLimitsAndTopN(n *RelNode) *RelNode {
 	}
 
 	return n
+}
+
+func branchAlreadyHasLimit(branch *RelNode, pushLim int64) bool {
+	if branch == nil {
+		return false
+	}
+	switch branch.Op {
+	case OpLogicalLimit, OpLogicalTopN:
+		return (branch.HasLimit || branch.Op == OpLogicalTopN) && branch.Offset == 0 && branch.Limit <= pushLim
+	case OpLogicalScan:
+		return branch.HasPushedLim && branch.PushedLimit <= pushLim
+	}
+	return false
+}
+
+func branchAlreadyHasTopN(branch *RelNode, order []OrderingColumn, pushLim int64) bool {
+	if branch == nil || branch.Op != OpLogicalTopN {
+		return false
+	}
+	return branch.Offset == 0 && branch.Limit <= pushLim && slices.Equal(branch.OrderBy, order)
+}
+
+func remapOrderingForUnionBranch(order []OrderingColumn, outCols []ColumnID, branchMaps [][]ColumnID, branchIdx int) ([]OrderingColumn, bool) {
+	if len(branchMaps) == 0 {
+		return slices.Clone(order), true
+	}
+	if branchIdx >= len(branchMaps) {
+		return nil, false
+	}
+	out := make([]OrderingColumn, len(order))
+	for i, term := range order {
+		idx := slices.Index(outCols, term.Column)
+		if idx < 0 || idx >= len(branchMaps[branchIdx]) {
+			return nil, false
+		}
+		term.Column = branchMaps[branchIdx][idx]
+		out[i] = term
+	}
+	return out, true
 }
 
 // OptimizeAggregates applies:
@@ -1264,11 +1635,21 @@ func FoldAndSimplify(n *RelNode) *RelNode {
 	}
 
 	switch n.Op {
+	case OpLogicalScan:
+		if len(n.PushedFilters) > 0 {
+			merged := FoldPredicateForFilter(CombineConjuncts(n.PushedFilters))
+			if merged != nil && merged.Kind == PredFalse {
+				return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Columns)}
+			}
+			n.PushedFilters = SplitConjuncts(merged)
+		}
+		return n
+
 	case OpLogicalFilter:
 		if len(n.Children) != 1 {
 			return n
 		}
-		n.Predicate = FoldPredicate(n.Predicate)
+		n.Predicate = FoldPredicateForFilter(n.Predicate)
 		if n.Children[0].Op == OpLogicalEmpty {
 			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
 		}
@@ -1339,6 +1720,57 @@ func FoldAndSimplify(n *RelNode) *RelNode {
 		n.OrderBy = simplified
 		return n
 
+	case OpLogicalTopN:
+		if len(n.Children) != 1 {
+			return n
+		}
+		child := n.Children[0]
+		if child.Op == OpLogicalEmpty {
+			return child
+		}
+		if (n.HasLimit || n.Op == OpLogicalTopN) && n.Limit == 0 {
+			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+		}
+		child.DeriveProperties()
+		fds := child.Props.EffectiveFDs()
+		simplified := fds.SimplifyOrdering(n.OrderBy, child.Props.NotNullCols)
+		sortRedundant := len(simplified) == 0
+		if !sortRedundant {
+			childDist := effectiveDistribution(child)
+			isSinglePartition := (childDist.Kind == DistributionSingleton || childDist.Kind == DistributionAny) && childDist.Partitions <= 1
+			if isSinglePartition {
+				delivered := PhysicalProperties{
+					Distribution: Distribution{Kind: DistributionSingleton},
+					Ordering:     effectiveOrdering(child),
+				}
+				required := PhysicalProperties{
+					Distribution: Distribution{Kind: DistributionSingleton},
+					Ordering:     simplified,
+				}
+				if delivered.SatisfiesWithLogical(required, child.Props) {
+					sortRedundant = true
+				}
+			}
+		}
+		if sortRedundant {
+			lim := &RelNode{
+				Op:       OpLogicalLimit,
+				Children: []*RelNode{child},
+				Limit:    n.Limit,
+				Offset:   n.Offset,
+				HasLimit: true,
+			}
+			if child.Op == OpLogicalScan && lim.Offset == 0 && len(child.PushedFilters) == 0 {
+				if !child.HasPushedLim || lim.Limit < child.PushedLimit {
+					child.PushedLimit = lim.Limit
+					child.HasPushedLim = true
+				}
+			}
+			return lim
+		}
+		n.OrderBy = simplified
+		return n
+
 	case OpLogicalLimit:
 		if len(n.Children) == 1 && n.Children[0].Op == OpLogicalEmpty {
 			return n.Children[0]
@@ -1352,12 +1784,21 @@ func FoldAndSimplify(n *RelNode) *RelNode {
 		if len(n.Children) != 2 {
 			return n
 		}
+		if n.Predicate != nil {
+			n.Predicate = FoldPredicateForFilter(n.Predicate)
+			if n.Predicate.Kind == PredFalse && (n.JoinType == JoinInner || n.JoinType == JoinCross || n.Op == OpLogicalSemiJoin) {
+				return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+			}
+		}
 		l, r := n.Children[0], n.Children[1]
+		if l.Op == OpLogicalEmpty && r.Op == OpLogicalEmpty && n.JoinType == JoinFull {
+			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
+		}
 		if l.Op == OpLogicalEmpty && (n.JoinType == JoinInner || n.JoinType == JoinCross || n.JoinType == JoinLeft || n.Op == OpLogicalSemiJoin || n.Op == OpLogicalAntiJoin) {
 			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
 		}
 		if r.Op == OpLogicalEmpty {
-			if n.JoinType == JoinInner || n.JoinType == JoinCross || n.Op == OpLogicalSemiJoin {
+			if n.JoinType == JoinInner || n.JoinType == JoinCross || n.JoinType == JoinRight || n.Op == OpLogicalSemiJoin {
 				return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
 			}
 			if n.Op == OpLogicalAntiJoin {
@@ -1599,11 +2040,11 @@ func (r joinAssociativityRule) Apply(call *RuleCall) error {
 
 		// Estimate realistic B ⋈ C cardinality without collapsing disconnected cross products.
 		bRows := bLog.Rows.Normalize(1000).Value
+		bJoinCols, cJoinCols := extractJoinKeyCols(p2, bCols, cCols)
 		var bcRows float64
 		if bRows <= 0 || cRows <= 0 {
 			bcRows = 0
 		} else {
-			bJoinCols, cJoinCols := extractJoinKeyCols(p2, bCols, cCols)
 			switch {
 			case cLog.HasUniqueKey(cJoinCols) && !bJoinCols.Empty():
 				bcRows = bRows
@@ -1628,7 +2069,6 @@ func (r joinAssociativityRule) Apply(call *RuleCall) error {
 			bcRows = 0
 		}
 		var bcUnique [][]ColumnID
-		bJoinCols, cJoinCols := extractJoinKeyCols(p2, bCols, cCols)
 		if cLog.HasUniqueKey(cJoinCols) {
 			bcUnique = append(bcUnique, cloneUniqueKeys(bLog.UniqueKeys)...)
 		}

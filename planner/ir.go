@@ -93,6 +93,7 @@ const (
 	PredInSubquery
 	PredNotInSubquery
 	PredCustom
+	PredLike
 )
 
 // Pred is a structured logical predicate used by the Cascades transformation
@@ -125,11 +126,11 @@ type Pred struct {
 }
 
 // Constructors for ergonomic predicate building.
-func TruePred() *Pred                        { return &Pred{Kind: PredTrue} }
-func FalsePred() *Pred                       { return &Pred{Kind: PredFalse} }
-func AndPred(kids ...*Pred) *Pred            { return &Pred{Kind: PredAnd, Kids: kids} }
-func OrPred(kids ...*Pred) *Pred             { return &Pred{Kind: PredOr, Kids: kids} }
-func NotPred(kid *Pred) *Pred                { return &Pred{Kind: PredNot, Kids: []*Pred{kid}} }
+func TruePred() *Pred             { return &Pred{Kind: PredTrue} }
+func FalsePred() *Pred            { return &Pred{Kind: PredFalse} }
+func AndPred(kids ...*Pred) *Pred { return &Pred{Kind: PredAnd, Kids: kids} }
+func OrPred(kids ...*Pred) *Pred  { return &Pred{Kind: PredOr, Kids: kids} }
+func NotPred(kid *Pred) *Pred     { return &Pred{Kind: PredNot, Kids: []*Pred{kid}} }
 func ColEqConst(col ColumnID, val string) *Pred {
 	if c, err := CanonicalScalarJSON(val); err == nil {
 		val = c
@@ -158,6 +159,20 @@ func ColEqCol(left, right ColumnID) *Pred {
 }
 func ColIsNull(col ColumnID) *Pred    { return &Pred{Kind: PredIsNull, Col: col} }
 func ColIsNotNull(col ColumnID) *Pred { return &Pred{Kind: PredIsNotNull, Col: col} }
+func ColLikeConst(col ColumnID, pattern string) *Pred {
+	if pattern == "null" {
+		return &Pred{Kind: PredLike, Col: col, ValueJSON: "null"}
+	}
+	if len(pattern) >= 2 && pattern[0] == '"' && pattern[len(pattern)-1] == '"' {
+		if c, err := CanonicalScalarJSON(pattern); err == nil {
+			return &Pred{Kind: PredLike, Col: col, ValueJSON: c}
+		}
+	}
+	if c, err := CanonicalStatisticString(pattern); err == nil {
+		pattern = c
+	}
+	return &Pred{Kind: PredLike, Col: col, ValueJSON: pattern}
+}
 
 // Clone returns a deep copy of p.
 func (p *Pred) Clone() *Pred {
@@ -192,7 +207,7 @@ func (p *Pred) UsedCols() ColSet {
 		for _, k := range p.Kids {
 			out.UnionWith(k.UsedCols())
 		}
-	case PredEq, PredNeq, PredLt, PredLte, PredGt, PredGte, PredIn, PredIsNull, PredIsNotNull:
+	case PredEq, PredNeq, PredLt, PredLte, PredGt, PredGte, PredIn, PredIsNull, PredIsNotNull, PredLike:
 		out.Add(p.Col)
 	case PredColEq, PredColCmp:
 		out.Add(p.Col)
@@ -255,7 +270,7 @@ func (p *Pred) RejectsNulls(cols ColSet) bool {
 			}
 		}
 		return true
-	case PredEq, PredNeq, PredLt, PredLte, PredGt, PredGte, PredIn, PredIsNotNull:
+	case PredEq, PredNeq, PredLt, PredLte, PredGt, PredGte, PredIn, PredIsNotNull, PredLike:
 		return cols.Contains(p.Col)
 	case PredColEq, PredColCmp:
 		return cols.Contains(p.Col) || cols.Contains(p.RightCol)
@@ -287,7 +302,7 @@ func (p *Pred) RemapCols(mapping map[ColumnID]ColumnID) *Pred {
 			kids[i] = mapped
 		}
 		return &Pred{Kind: p.Kind, Kids: kids}
-	case PredEq, PredNeq, PredLt, PredLte, PredGt, PredGte, PredIn, PredIsNull, PredIsNotNull:
+	case PredEq, PredNeq, PredLt, PredLte, PredGt, PredGte, PredIn, PredIsNull, PredIsNotNull, PredLike:
 		dst, ok := mapping[p.Col]
 		if !ok {
 			return nil
@@ -405,8 +420,10 @@ func CombineConjuncts(preds []*Pred) *Pred {
 	}
 }
 
-// FoldPredicate simplifies boolean constants, double negations, tautologies,
-// and trivial contradictions within p.
+// FoldPredicate simplifies boolean constants, double negations, De Morgan's
+// laws, comparison inversions, duplicate conjuncts/disjuncts, common-factor OR
+// extraction, and same-column bound tightening while strictly preserving
+// SQL 3-valued (TRUE/FALSE/UNKNOWN) logic even under enclosing NOT.
 func FoldPredicate(p *Pred) *Pred {
 	if p == nil {
 		return nil
@@ -417,18 +434,68 @@ func FoldPredicate(p *Pred) *Pred {
 			return p
 		}
 		inner := FoldPredicate(p.Kids[0])
-		if inner.Kind == PredTrue {
+		if inner == nil {
+			return p
+		}
+		switch inner.Kind {
+		case PredTrue:
 			return FalsePred()
-		}
-		if inner.Kind == PredFalse {
+		case PredFalse:
 			return TruePred()
-		}
-		if inner.Kind == PredNot && len(inner.Kids) == 1 {
-			return inner.Kids[0]
+		case PredNot:
+			if len(inner.Kids) == 1 {
+				return inner.Kids[0]
+			}
+		case PredIsNull:
+			return ColIsNotNull(inner.Col)
+		case PredIsNotNull:
+			return ColIsNull(inner.Col)
+		case PredEq:
+			return &Pred{Kind: PredNeq, Col: inner.Col, ValueJSON: inner.ValueJSON}
+		case PredNeq:
+			return &Pred{Kind: PredEq, Col: inner.Col, ValueJSON: inner.ValueJSON}
+		case PredLt:
+			return &Pred{Kind: PredGte, Col: inner.Col, ValueJSON: inner.ValueJSON}
+		case PredLte:
+			return &Pred{Kind: PredGt, Col: inner.Col, ValueJSON: inner.ValueJSON}
+		case PredGt:
+			return &Pred{Kind: PredLte, Col: inner.Col, ValueJSON: inner.ValueJSON}
+		case PredGte:
+			return &Pred{Kind: PredLt, Col: inner.Col, ValueJSON: inner.ValueJSON}
+		case PredColEq:
+			return &Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredNeq}
+		case PredColCmp:
+			switch inner.RightOp {
+			case PredNeq:
+				return ColEqCol(inner.Col, inner.RightCol)
+			case PredLt:
+				return &Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredGte}
+			case PredLte:
+				return &Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredGt}
+			case PredGt:
+				return &Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredLte}
+			case PredGte:
+				return &Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredLt}
+			}
+		case PredAnd:
+			// De Morgan: NOT (a AND b) == (NOT a) OR (NOT b) (exact in 3-valued Kleene logic).
+			kids := make([]*Pred, len(inner.Kids))
+			for i, k := range inner.Kids {
+				kids[i] = NotPred(k)
+			}
+			return FoldPredicate(&Pred{Kind: PredOr, Kids: kids})
+		case PredOr:
+			// De Morgan: NOT (a OR b) == (NOT a) AND (NOT b) (exact in 3-valued Kleene logic).
+			kids := make([]*Pred, len(inner.Kids))
+			for i, k := range inner.Kids {
+				kids[i] = NotPred(k)
+			}
+			return FoldPredicate(&Pred{Kind: PredAnd, Kids: kids})
 		}
 		return NotPred(inner)
+
 	case PredAnd:
-		var kept []*Pred
+		kept := make([]*Pred, 0, len(p.Kids))
 		for _, kid := range p.Kids {
 			f := FoldPredicate(kid)
 			if f == nil || f.Kind == PredTrue {
@@ -438,11 +505,16 @@ func FoldPredicate(p *Pred) *Pred {
 				return FalsePred()
 			}
 			if f.Kind == PredAnd {
-				kept = append(kept, f.Kids...)
-			} else {
+				for _, sub := range f.Kids {
+					if !predSliceContains(kept, sub) {
+						kept = append(kept, sub)
+					}
+				}
+			} else if !predSliceContains(kept, f) {
 				kept = append(kept, f)
 			}
 		}
+		kept = simplifyAndThreeValued(kept)
 		if len(kept) == 0 {
 			return TruePred()
 		}
@@ -450,8 +522,9 @@ func FoldPredicate(p *Pred) *Pred {
 			return kept[0]
 		}
 		return &Pred{Kind: PredAnd, Kids: kept}
+
 	case PredOr:
-		var kept []*Pred
+		kept := make([]*Pred, 0, len(p.Kids))
 		for _, kid := range p.Kids {
 			f := FoldPredicate(kid)
 			if f == nil || f.Kind == PredFalse {
@@ -461,8 +534,12 @@ func FoldPredicate(p *Pred) *Pred {
 				return TruePred()
 			}
 			if f.Kind == PredOr {
-				kept = append(kept, f.Kids...)
-			} else {
+				for _, sub := range f.Kids {
+					if !predSliceContains(kept, sub) {
+						kept = append(kept, sub)
+					}
+				}
+			} else if !predSliceContains(kept, f) {
 				kept = append(kept, f)
 			}
 		}
@@ -472,18 +549,676 @@ func FoldPredicate(p *Pred) *Pred {
 		if len(kept) == 1 {
 			return kept[0]
 		}
-		return &Pred{Kind: PredOr, Kids: kept}
+		return simplifyOrThreeValued(kept)
+
 	case PredIn:
 		if len(p.ValuesJSON) == 0 {
 			return FalsePred()
 		}
-		if len(p.ValuesJSON) == 1 {
-			return ColEqConst(p.Col, p.ValuesJSON[0])
+		dedup := deduplicateCanonicalValues(p.ValuesJSON)
+		if len(dedup) == 1 {
+			return ColEqConst(p.Col, dedup[0])
+		}
+		if len(dedup) != len(p.ValuesJSON) {
+			return &Pred{Kind: PredIn, Col: p.Col, ValuesJSON: dedup}
 		}
 		return p
+
 	default:
 		return p
 	}
+}
+
+// FoldPredicateForFilter simplifies p in a top-level filter context (WHERE,
+// HAVING, or JOIN ON) where SQL UNKNOWN rejects rows identically to FALSE.
+// It applies all 3-valued simplifications from FoldPredicate plus positive
+// NULL-comparison folding and same-column contradiction / subsumption detection.
+func FoldPredicateForFilter(p *Pred) *Pred {
+	if p == nil {
+		return nil
+	}
+	return foldPositiveFilter(FoldPredicate(p))
+}
+
+func foldPositiveFilter(p *Pred) *Pred {
+	if p == nil {
+		return nil
+	}
+	switch p.Kind {
+	case PredEq, PredNeq, PredLt, PredLte, PredGt, PredGte, PredLike:
+		if isNullScalarJSON(p.ValueJSON) {
+			return FalsePred()
+		}
+		return p
+	case PredIn:
+		nonNull := canonicalizeNonNullScalars(p.ValuesJSON)
+		if len(nonNull) == 0 {
+			return FalsePred()
+		}
+		if len(nonNull) == 1 {
+			return ColEqConst(p.Col, nonNull[0])
+		}
+		if len(nonNull) != len(p.ValuesJSON) {
+			return &Pred{Kind: PredIn, Col: p.Col, ValuesJSON: nonNull}
+		}
+		return p
+	case PredOr:
+		kids := make([]*Pred, 0, len(p.Kids))
+		for _, k := range p.Kids {
+			fk := foldPositiveFilter(k)
+			if fk == nil || fk.Kind == PredFalse {
+				continue
+			}
+			if fk.Kind == PredTrue {
+				return TruePred()
+			}
+			if !predSliceContains(kids, fk) {
+				kids = append(kids, fk)
+			}
+		}
+		if len(kids) == 0 {
+			return FalsePred()
+		}
+		if len(kids) == 1 {
+			return kids[0]
+		}
+		return FoldPredicate(&Pred{Kind: PredOr, Kids: kids})
+	case PredAnd:
+		kids := make([]*Pred, 0, len(p.Kids))
+		for _, k := range p.Kids {
+			fk := foldPositiveFilter(k)
+			if fk == nil || fk.Kind == PredTrue {
+				continue
+			}
+			if fk.Kind == PredFalse {
+				return FalsePred()
+			}
+			if fk.Kind == PredAnd {
+				for _, sub := range fk.Kids {
+					if !predSliceContains(kids, sub) {
+						kids = append(kids, sub)
+					}
+				}
+			} else if !predSliceContains(kids, fk) {
+				kids = append(kids, fk)
+			}
+		}
+		return simplifyAndPositiveFilter(kids)
+	default:
+		// Do not enter PredNot: UNKNOWN inside NOT differs from FALSE.
+		return p
+	}
+}
+
+func predSliceContains(preds []*Pred, target *Pred) bool {
+	for _, p := range preds {
+		if p.Equal(target) {
+			return true
+		}
+	}
+	return false
+}
+
+func deduplicateCanonicalValues(vals []string) []string {
+	if len(vals) <= 1 {
+		return vals
+	}
+	var out []string
+	for i, v := range vals {
+		dup := false
+		for j := 0; j < i; j++ {
+			if equalCanonicalScalars(vals[j], v) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			if out == nil {
+				out = make([]string, 0, len(vals)-1)
+				out = append(out, vals[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, v)
+		}
+	}
+	if out == nil {
+		return vals
+	}
+	return out
+}
+
+// simplifyAndThreeValued applies strictly 3-valued-exact conjunction rules:
+//   - x IS NULL AND x IS NOT NULL => FALSE (both 2-valued)
+//   - tighten redundant lower/upper bounds on the same column (x > 5 AND x > 10 => x > 10)
+//   - collapse x >= v AND x <= v => x = v
+func simplifyAndThreeValued(kids []*Pred) []*Pred {
+	if len(kids) < 2 {
+		return kids
+	}
+	var isNullCols, isNotNullCols ColSet
+	for _, k := range kids {
+		if k.Kind == PredIsNull {
+			isNullCols.Add(k.Col)
+		} else if k.Kind == PredIsNotNull {
+			isNotNullCols.Add(k.Col)
+		}
+	}
+	if isNullCols.Overlaps(isNotNullCols) {
+		return []*Pred{FalsePred()}
+	}
+
+	// Tighten multiple lower bounds or multiple upper bounds on the same column.
+	type colBounds struct {
+		col   ColumnID
+		hasLo bool
+		loIdx int
+		loVal string
+		loInc bool
+		hasHi bool
+		hiIdx int
+		hiVal string
+		hiInc bool
+	}
+	var boundsBuf [8]colBounds
+	bounds := boundsBuf[:0]
+	findBound := func(col ColumnID) *colBounds {
+		for i := range bounds {
+			if bounds[i].col == col {
+				return &bounds[i]
+			}
+		}
+		bounds = append(bounds, colBounds{col: col, loIdx: -1, hiIdx: -1})
+		return &bounds[len(bounds)-1]
+	}
+
+	drop := make([]bool, len(kids))
+	anyDrop := false
+	for i, k := range kids {
+		switch k.Kind {
+		case PredGt, PredGte:
+			if k.ValueJSON == "" || isNullScalarJSON(k.ValueJSON) {
+				continue
+			}
+			b := findBound(k.Col)
+			inc := k.Kind == PredGte
+			if !b.hasLo {
+				b.hasLo, b.loIdx, b.loVal, b.loInc = true, i, k.ValueJSON, inc
+			} else if cmp, err := compareScalarJSON(k.ValueJSON, b.loVal); err == nil {
+				if cmp > 0 || (cmp == 0 && !inc) {
+					drop[b.loIdx] = true
+					anyDrop = true
+					b.loIdx, b.loVal, b.loInc = i, k.ValueJSON, inc
+				} else {
+					drop[i] = true
+					anyDrop = true
+				}
+			}
+		case PredLt, PredLte:
+			if k.ValueJSON == "" || isNullScalarJSON(k.ValueJSON) {
+				continue
+			}
+			b := findBound(k.Col)
+			inc := k.Kind == PredLte
+			if !b.hasHi {
+				b.hasHi, b.hiIdx, b.hiVal, b.hiInc = true, i, k.ValueJSON, inc
+			} else if cmp, err := compareScalarJSON(k.ValueJSON, b.hiVal); err == nil {
+				if cmp < 0 || (cmp == 0 && !inc) {
+					drop[b.hiIdx] = true
+					anyDrop = true
+					b.hiIdx, b.hiVal, b.hiInc = i, k.ValueJSON, inc
+				} else {
+					drop[i] = true
+					anyDrop = true
+				}
+			}
+		}
+	}
+
+	// Collapse x >= v AND x <= v into x = v (3-valued exact: both UNKNOWN when x is NULL).
+	var extra []*Pred
+	for i := range bounds {
+		b := &bounds[i]
+		if b.hasLo && b.hasHi && b.loInc && b.hiInc {
+			if cmp, err := compareScalarJSON(b.loVal, b.hiVal); err == nil && cmp == 0 {
+				drop[b.loIdx] = true
+				drop[b.hiIdx] = true
+				anyDrop = true
+				eq := ColEqConst(b.col, b.loVal)
+				if !predSliceContains(kids, eq) {
+					extra = append(extra, eq)
+				}
+			}
+		}
+	}
+	if !anyDrop && len(extra) == 0 {
+		return kids
+	}
+	out := make([]*Pred, 0, len(kids)+len(extra))
+	for i, k := range kids {
+		if !drop[i] {
+			out = append(out, k)
+		}
+	}
+	for _, e := range extra {
+		if !predSliceContains(out, e) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// simplifyOrThreeValued applies strictly 3-valued-exact disjunction rules:
+//   - x IS NULL OR x IS NOT NULL => TRUE (both 2-valued)
+//   - merge same-column equalities/INs: x = 1 OR x = 2 => x IN (1, 2)
+//   - common-factor extraction: (A AND B) OR (A AND C) => A AND (B OR C)
+//     (and absorption: A OR (A AND B) => A)
+func simplifyOrThreeValued(kids []*Pred) *Pred {
+	var isNullCols, isNotNullCols ColSet
+	for _, k := range kids {
+		if k.Kind == PredIsNull {
+			isNullCols.Add(k.Col)
+		} else if k.Kind == PredIsNotNull {
+			isNotNullCols.Add(k.Col)
+		}
+	}
+	if isNullCols.Overlaps(isNotNullCols) {
+		return TruePred()
+	}
+
+	// Merge same-column Eq/In disjuncts into a single PredIn.
+	type colEqGroup struct {
+		col    ColumnID
+		first  int
+		count  int
+		values []string
+	}
+	var eqGroups []colEqGroup
+	findEqGroup := func(col ColumnID, idx int) *colEqGroup {
+		for i := range eqGroups {
+			if eqGroups[i].col == col {
+				return &eqGroups[i]
+			}
+		}
+		eqGroups = append(eqGroups, colEqGroup{col: col, first: idx})
+		return &eqGroups[len(eqGroups)-1]
+	}
+	mergedEq := false
+	for i, k := range kids {
+		switch k.Kind {
+		case PredEq:
+			if k.ValueJSON != "" {
+				g := findEqGroup(k.Col, i)
+				g.count++
+				if !slices.Contains(g.values, k.ValueJSON) {
+					g.values = append(g.values, k.ValueJSON)
+				}
+				if g.count >= 2 {
+					mergedEq = true
+				}
+			}
+		case PredIn:
+			if len(k.ValuesJSON) > 0 {
+				g := findEqGroup(k.Col, i)
+				g.count++
+				for _, v := range k.ValuesJSON {
+					if !slices.Contains(g.values, v) {
+						g.values = append(g.values, v)
+					}
+				}
+				if g.count >= 2 {
+					mergedEq = true
+				}
+			}
+		}
+	}
+	if mergedEq {
+		out := make([]*Pred, 0, len(kids))
+		for i, k := range kids {
+			if (k.Kind == PredEq && k.ValueJSON != "") || (k.Kind == PredIn && len(k.ValuesJSON) > 0) {
+				var g *colEqGroup
+				for gi := range eqGroups {
+					if eqGroups[gi].col == k.Col {
+						g = &eqGroups[gi]
+						break
+					}
+				}
+				if g != nil && g.count >= 2 {
+					if g.first == i {
+						if len(g.values) == 1 {
+							out = append(out, ColEqConst(g.col, g.values[0]))
+						} else {
+							out = append(out, &Pred{Kind: PredIn, Col: g.col, ValuesJSON: g.values})
+						}
+					}
+					continue
+				}
+			}
+			out = append(out, k)
+		}
+		if len(out) == 1 {
+			return out[0]
+		}
+		kids = out
+	}
+
+	// Common-factor extraction across all disjuncts:
+	// (A AND B) OR (A AND C) => A AND (B OR C); A OR (A AND B) => A.
+	hasAnd := false
+	for _, k := range kids {
+		if k.Kind == PredAnd {
+			hasAnd = true
+			break
+		}
+	}
+	if hasAnd && len(kids) >= 2 {
+		branchConj := make([][]*Pred, len(kids))
+		for i, k := range kids {
+			branchConj[i] = SplitConjuncts(k)
+		}
+		var common []*Pred
+		for _, cand := range branchConj[0] {
+			inAll := true
+			for bi := 1; bi < len(branchConj); bi++ {
+				if !predSliceContains(branchConj[bi], cand) {
+					inAll = false
+					break
+				}
+			}
+			if inAll && !predSliceContains(common, cand) {
+				common = append(common, cand)
+			}
+		}
+		if len(common) > 0 {
+			var remBranches []*Pred
+			absorbed := false
+			for _, conj := range branchConj {
+				var rem []*Pred
+				for _, c := range conj {
+					if !predSliceContains(common, c) {
+						rem = append(rem, c)
+					}
+				}
+				if len(rem) == 0 {
+					// One branch was identically `common`: A OR (A AND B) == A!
+					absorbed = true
+					break
+				}
+				if len(rem) == 1 {
+					remBranches = append(remBranches, rem[0])
+				} else {
+					remBranches = append(remBranches, &Pred{Kind: PredAnd, Kids: rem})
+				}
+			}
+			if absorbed {
+				return FoldPredicate(&Pred{Kind: PredAnd, Kids: common})
+			}
+			orPart := FoldPredicate(&Pred{Kind: PredOr, Kids: remBranches})
+			all := append(slices.Clone(common), orPart)
+			return FoldPredicate(&Pred{Kind: PredAnd, Kids: all})
+		}
+	}
+
+	if len(kids) == 1 {
+		return kids[0]
+	}
+	return &Pred{Kind: PredOr, Kids: kids}
+}
+
+// simplifyAndPositiveFilter detects same-column contradictions (returning
+// PredFalse) and drops subsumed redundant predicates in a positive filter
+// context (where SQL UNKNOWN rejects rows identically to FALSE).
+func simplifyAndPositiveFilter(kids []*Pred) *Pred {
+	if len(kids) == 0 {
+		return TruePred()
+	}
+	if len(kids) == 1 {
+		return kids[0]
+	}
+
+	type colState struct {
+		col          ColumnID
+		hasIsNull    bool
+		hasStrict    bool
+		hasFiniteSet bool
+		vals         []string
+		hasLo        bool
+		loVal        string
+		loInc        bool
+		hasHi        bool
+		hiVal        string
+		hiInc        bool
+		neqVals      []string
+		likePats     []string
+		finiteIdx    int
+	}
+	var statesBuf [8]colState
+	states := statesBuf[:0]
+	findCol := func(col ColumnID) *colState {
+		for i := range states {
+			if states[i].col == col {
+				return &states[i]
+			}
+		}
+		states = append(states, colState{col: col, finiteIdx: -1})
+		return &states[len(states)-1]
+	}
+
+	for i, k := range kids {
+		switch k.Kind {
+		case PredIsNull:
+			findCol(k.Col).hasIsNull = true
+		case PredIsNotNull:
+			// Does not set hasStrict for itself alone, but conflicts with IS NULL.
+		case PredEq:
+			st := findCol(k.Col)
+			st.hasStrict = true
+			if k.ValueJSON == "" {
+				continue
+			}
+			if isNullScalarJSON(k.ValueJSON) {
+				return FalsePred()
+			}
+			if !st.hasFiniteSet {
+				st.hasFiniteSet = true
+				st.vals = []string{k.ValueJSON}
+				st.finiteIdx = i
+			} else {
+				st.vals = intersectCanonicalScalars(st.vals, []string{k.ValueJSON})
+				if len(st.vals) == 0 {
+					return FalsePred()
+				}
+			}
+		case PredIn:
+			st := findCol(k.Col)
+			st.hasStrict = true
+			nonNull := canonicalizeNonNullScalars(k.ValuesJSON)
+			if len(nonNull) == 0 {
+				return FalsePred()
+			}
+			if !st.hasFiniteSet {
+				st.hasFiniteSet = true
+				st.vals = nonNull
+				st.finiteIdx = i
+			} else {
+				st.vals = intersectCanonicalScalars(st.vals, nonNull)
+				if len(st.vals) == 0 {
+					return FalsePred()
+				}
+			}
+		case PredGt, PredGte:
+			st := findCol(k.Col)
+			st.hasStrict = true
+			if k.ValueJSON == "" {
+				continue
+			}
+			if isNullScalarJSON(k.ValueJSON) {
+				return FalsePred()
+			}
+			inc := k.Kind == PredGte
+			if !st.hasLo {
+				st.hasLo, st.loVal, st.loInc = true, k.ValueJSON, inc
+			} else if cmp, err := compareScalarJSON(k.ValueJSON, st.loVal); err == nil {
+				if cmp > 0 || (cmp == 0 && !inc) {
+					st.loVal, st.loInc = k.ValueJSON, inc
+				}
+			}
+		case PredLt, PredLte:
+			st := findCol(k.Col)
+			st.hasStrict = true
+			if k.ValueJSON == "" {
+				continue
+			}
+			if isNullScalarJSON(k.ValueJSON) {
+				return FalsePred()
+			}
+			inc := k.Kind == PredLte
+			if !st.hasHi {
+				st.hasHi, st.hiVal, st.hiInc = true, k.ValueJSON, inc
+			} else if cmp, err := compareScalarJSON(k.ValueJSON, st.hiVal); err == nil {
+				if cmp < 0 || (cmp == 0 && !inc) {
+					st.hiVal, st.hiInc = k.ValueJSON, inc
+				}
+			}
+		case PredNeq:
+			st := findCol(k.Col)
+			st.hasStrict = true
+			if k.ValueJSON != "" {
+				if isNullScalarJSON(k.ValueJSON) {
+					return FalsePred()
+				}
+				st.neqVals = append(st.neqVals, k.ValueJSON)
+			}
+		case PredLike:
+			st := findCol(k.Col)
+			st.hasStrict = true
+			if k.ValueJSON != "" {
+				if isNullScalarJSON(k.ValueJSON) {
+					return FalsePred()
+				}
+				st.likePats = append(st.likePats, k.ValueJSON)
+			}
+		case PredColEq, PredColCmp:
+			findCol(k.Col).hasStrict = true
+			findCol(k.RightCol).hasStrict = true
+		}
+	}
+
+	// Validate contradictions per column and narrow finite Eq/In sets.
+	for i := range states {
+		st := &states[i]
+		if st.hasIsNull && st.hasStrict {
+			return FalsePred()
+		}
+		if st.hasLo && st.hasHi {
+			if cmp, err := compareScalarJSON(st.loVal, st.hiVal); err == nil {
+				if cmp > 0 || (cmp == 0 && (!st.loInc || !st.hiInc)) {
+					return FalsePred()
+				}
+			}
+		}
+		if st.hasFiniteSet {
+			filtered := st.vals[:0]
+			for _, v := range st.vals {
+				if !scalarSatisfiesRange(v, st.hasLo, st.loVal, st.loInc, st.hasHi, st.hiVal, st.hiInc) {
+					continue
+				}
+				excluded := false
+				for _, nv := range st.neqVals {
+					if equalCanonicalScalars(v, nv) {
+						excluded = true
+						break
+					}
+				}
+				if excluded {
+					continue
+				}
+				if len(st.likePats) > 0 {
+					if decoded, ok := decodeCanonicalJSONString(v); ok {
+						likeOK := true
+						for _, pat := range st.likePats {
+							rawPat := pat
+							if dp, okP := decodeCanonicalJSONString(pat); okP {
+								rawPat = dp
+							}
+							if !sqlLikeMatch(decoded, rawPat) {
+								likeOK = false
+								break
+							}
+						}
+						if !likeOK {
+							continue
+						}
+					}
+				}
+				filtered = append(filtered, v)
+			}
+			st.vals = filtered
+			if len(st.vals) == 0 {
+				return FalsePred()
+			}
+		}
+	}
+
+	// Build final deduplicated, subsumption-pruned conjunct list.
+	out := make([]*Pred, 0, len(kids))
+	emittedFinite := make([]bool, len(states))
+	for _, k := range kids {
+		var st *colState
+		stIdx := -1
+		if k.Kind == PredEq || k.Kind == PredIn || k.Kind == PredLt || k.Kind == PredLte ||
+			k.Kind == PredGt || k.Kind == PredGte || k.Kind == PredNeq || k.Kind == PredLike ||
+			k.Kind == PredIsNotNull || k.Kind == PredIsNull {
+			for si := range states {
+				if states[si].col == k.Col {
+					st = &states[si]
+					stIdx = si
+					break
+				}
+			}
+		}
+		if st != nil {
+			// Drop IS NOT NULL when any strict predicate already rejects NULL on k.Col.
+			if k.Kind == PredIsNotNull && st.hasStrict {
+				continue
+			}
+			// When a finite Eq/In domain exists on k.Col, emit the narrowed Eq/In once
+			// and drop subsumed range/Neq/Like predicates on the same column.
+			if st.hasFiniteSet {
+				switch k.Kind {
+				case PredEq, PredIn:
+					if !emittedFinite[stIdx] {
+						emittedFinite[stIdx] = true
+						var p *Pred
+						if len(st.vals) == 1 {
+							p = ColEqConst(st.col, st.vals[0])
+						} else {
+							p = &Pred{Kind: PredIn, Col: st.col, ValuesJSON: slices.Clone(st.vals)}
+						}
+						if !predSliceContains(out, p) {
+							out = append(out, p)
+						}
+					}
+					continue
+				case PredLt, PredLte, PredGt, PredGte, PredNeq, PredLike:
+					if k.ValueJSON != "" {
+						continue
+					}
+				}
+			}
+		}
+		if !predSliceContains(out, k) {
+			out = append(out, k)
+		}
+	}
+	if len(out) == 0 {
+		return TruePred()
+	}
+	if len(out) == 1 {
+		return out[0]
+	}
+	return &Pred{Kind: PredAnd, Kids: out}
 }
 
 // ProjectItem describes one output column produced by OpLogicalProject.
@@ -1054,7 +1789,7 @@ func extractEquivalencesFromPred(p *Pred, eq *EquivClasses, notNull *ColSet) {
 			notNull.Add(c.RightCol)
 		case PredIsNotNull:
 			notNull.Add(c.Col)
-		case PredNeq, PredLt, PredLte, PredGt, PredGte:
+		case PredNeq, PredLt, PredLte, PredGt, PredGte, PredLike:
 			if !isNullScalarJSON(c.ValueJSON) {
 				notNull.Add(c.Col)
 			}
@@ -1084,120 +1819,335 @@ func extractJoinKeyCols(p *Pred, lCols, rCols ColSet) (ColSet, ColSet) {
 	return leftKeys, rightKeys
 }
 
+func lookupTableStatCol(ts TableStatistic, name string) (ColumnStatistic, bool) {
+	if cs, ok := ts.Column(name); ok {
+		return cs, true
+	}
+	if name != "" {
+		if name[0] != '/' {
+			if cs, ok := ts.Column("/" + name); ok {
+				return cs, true
+			}
+		} else if len(name) > 1 {
+			if cs, ok := ts.Column(name[1:]); ok {
+				return cs, true
+			}
+		}
+	}
+	return ColumnStatistic{}, false
+}
+
+func resolveRelColStat(node *RelNode, col ColumnID) (ColumnStatistic, bool) {
+	for cur := node; cur != nil; {
+		if cur.HasTableStats {
+			if name, ok := cur.ColNames[col]; ok {
+				if cs, exists := lookupTableStatCol(cur.TableStats, name); exists {
+					return cs, true
+				}
+			}
+		}
+		switch cur.Op {
+		case OpLogicalFilter, OpLogicalSort, OpLogicalLimit, OpLogicalTopN, OpLogicalDistinct:
+			if len(cur.Children) == 1 {
+				cur = cur.Children[0]
+				continue
+			}
+		case OpLogicalProject:
+			if len(cur.Children) == 1 {
+				mapped := false
+				for _, item := range cur.Projections {
+					if item.OutputCol == col && item.IsPassThrough {
+						col = item.InputCol
+						mapped = true
+						break
+					}
+				}
+				if mapped {
+					cur = cur.Children[0]
+					continue
+				}
+			}
+		}
+		break
+	}
+	return ColumnStatistic{}, false
+}
+
 func estimatePredListSelectivity(child *RelNode, conjuncts []*Pred, eq *EquivClasses, notNull *ColSet) float64 {
 	if len(conjuncts) == 0 {
 		return 1.0
 	}
-	sels := make([]float64, 0, len(conjuncts))
-	for _, c := range conjuncts {
+	priorNotNull := *notNull
+	if child != nil {
+		priorNotNull = priorNotNull.Union(child.Props.NotNullCols)
+	}
+
+	// Fold in positive filter context to catch contradictions (e.g. x > 10 AND x < 5,
+	// x = 5 AND x != 5, x IS NULL AND x = 5) and normalize NOT/IN/OR.
+	folded := FoldPredicateForFilter(CombineConjuncts(conjuncts))
+	if folded == nil || folded.Kind == PredTrue {
+		return 1.0
+	}
+	if folded.Kind == PredFalse {
+		return 0
+	}
+	flat := SplitConjuncts(folded)
+	for _, c := range flat {
 		extractEquivalencesFromPred(c, eq, notNull)
+	}
+	if eq.Contradictory() {
+		return 0
+	}
+
+	// Merge paired same-column range bounds (e.g. x >= lo AND x <= hi) into one
+	// range selectivity factor rather than treating bounds independently.
+	type predRange struct {
+		col   ColumnID
+		hasLo bool
+		loVal string
+		loInc bool
+		hasHi bool
+		hiVal string
+		hiInc bool
+	}
+	var rangesBuf [8]predRange
+	ranges := rangesBuf[:0]
+	findRange := func(col ColumnID) *predRange {
+		for i := range ranges {
+			if ranges[i].col == col {
+				return &ranges[i]
+			}
+		}
+		ranges = append(ranges, predRange{col: col})
+		return &ranges[len(ranges)-1]
+	}
+
+	var selsBuf [8]float64
+	sels := selsBuf[:0]
+	for _, c := range flat {
 		switch c.Kind {
 		case PredTrue:
 			continue
 		case PredFalse:
 			return 0
-		case PredEq:
-			// SQL `x = NULL` evaluates to UNKNOWN (never true).
-			if isNullScalarJSON(c.ValueJSON) {
-				return 0
-			}
-			s := 0.1
-			if child != nil && child.HasTableStats {
-				if name, ok := child.ColNames[c.Col]; ok {
-					if cs, exists := child.TableStats.Column(name); exists {
-						if c.ValueJSON == "" {
-							// Unbound parameterized equality: 1 / max(1, distinct) scaled by non-null fraction.
-							s = max(0, 1-cs.NullFraction()) / max(1, cs.Distinct().Value)
-						} else {
-							s = cs.EqualitySelectivity(c.ValueJSON)
-						}
-					}
-				}
-			}
-			sels = append(sels, clampSelectivity(s, 1e-6, 1.0))
-		case PredIn:
-			nonNullCount := 0
-			for _, v := range c.ValuesJSON {
-				if !isNullScalarJSON(v) {
-					nonNullCount++
-				}
-			}
-			if nonNullCount == 0 {
-				return 0
-			}
-			s := min(0.9, 0.1*float64(nonNullCount))
-			if child != nil && child.HasTableStats {
-				if name, ok := child.ColNames[c.Col]; ok {
-					if cs, exists := child.TableStats.Column(name); exists {
-						sum := 0.0
-						for _, v := range c.ValuesJSON {
-							if isNullScalarJSON(v) {
-								continue
-							}
-							sum += cs.EqualitySelectivity(v)
-						}
-						s = min(1.0, sum)
-					}
-				}
-			}
-			sels = append(sels, clampSelectivity(s, 1e-6, 1.0))
 		case PredLt, PredLte:
 			if isNullScalarJSON(c.ValueJSON) {
 				return 0
 			}
-			s := 0.33
-			if child != nil && child.HasTableStats {
-				if name, ok := child.ColNames[c.Col]; ok {
-					if cs, exists := child.TableStats.Column(name); exists {
-						s = cs.LessThanSelectivityEstimate(c.ValueJSON, c.Kind == PredLte).Value
+			if c.ValueJSON != "" {
+				r := findRange(c.Col)
+				inc := c.Kind == PredLte
+				if !r.hasHi {
+					r.hasHi, r.hiVal, r.hiInc = true, c.ValueJSON, inc
+				} else if cmp, err := compareScalarJSON(c.ValueJSON, r.hiVal); err == nil {
+					if cmp < 0 || (cmp == 0 && !inc) {
+						r.hiVal, r.hiInc = c.ValueJSON, inc
 					}
 				}
+				continue
 			}
-			sels = append(sels, clampSelectivity(s, 1e-4, 1.0))
+			sels = append(sels, 0.33)
 		case PredGt, PredGte:
 			if isNullScalarJSON(c.ValueJSON) {
 				return 0
 			}
-			s := 0.33
-			if child != nil && child.HasTableStats {
-				if name, ok := child.ColNames[c.Col]; ok {
-					if cs, exists := child.TableStats.Column(name); exists {
-						lt := cs.LessThanSelectivityEstimate(c.ValueJSON, c.Kind == PredGt).Value
-						s = max(0, 1-cs.NullFraction()-lt)
+			if c.ValueJSON != "" {
+				r := findRange(c.Col)
+				inc := c.Kind == PredGte
+				if !r.hasLo {
+					r.hasLo, r.loVal, r.loInc = true, c.ValueJSON, inc
+				} else if cmp, err := compareScalarJSON(c.ValueJSON, r.loVal); err == nil {
+					if cmp > 0 || (cmp == 0 && !inc) {
+						r.loVal, r.loInc = c.ValueJSON, inc
 					}
 				}
+				continue
 			}
-			sels = append(sels, clampSelectivity(s, 1e-4, 1.0))
-		case PredNeq:
-			if isNullScalarJSON(c.ValueJSON) {
+			sels = append(sels, 0.33)
+		default:
+			s := estimateSinglePredSelectivity(child, c, priorNotNull)
+			if s <= 0 {
 				return 0
 			}
-			sels = append(sels, 0.9)
-		case PredIsNull:
-			s := 0.05
-			if child != nil && child.HasTableStats {
-				if name, ok := child.ColNames[c.Col]; ok {
-					if cs, exists := child.TableStats.Column(name); exists {
-						s = cs.NullFraction()
-					}
-				}
-			}
-			sels = append(sels, clampSelectivity(s, 1e-4, 1.0))
-		case PredIsNotNull:
-			s := 0.95
-			if child != nil && child.HasTableStats {
-				if name, ok := child.ColNames[c.Col]; ok {
-					if cs, exists := child.TableStats.Column(name); exists {
-						s = 1 - cs.NullFraction()
-					}
-				}
-			}
-			sels = append(sels, clampSelectivity(s, 1e-4, 1.0))
-		default:
-			sels = append(sels, 0.5)
+			sels = append(sels, s)
 		}
 	}
+
+	for i := range ranges {
+		r := &ranges[i]
+		if r.hasLo && r.hasHi {
+			if cmp, err := compareScalarJSON(r.loVal, r.hiVal); err == nil {
+				if cmp > 0 || (cmp == 0 && (!r.loInc || !r.hiInc)) {
+					return 0
+				}
+			}
+		}
+		cs, hasCol := resolveRelColStat(child, r.col)
+		est := estimateHistogramRange(cs, hasCol, r.hasLo, r.loVal, r.loInc, r.hasHi, r.hiVal, r.hiInc)
+		if est.Value <= 0 {
+			return 0
+		}
+		sels = append(sels, clampSelectivity(est.Value, 1e-6, 1.0))
+	}
+
 	return CombineSelectivitiesBackoff(sels)
+}
+
+func estimateSinglePredSelectivity(child *RelNode, c *Pred, priorNotNull ColSet) float64 {
+	if c == nil || c.Kind == PredTrue {
+		return 1.0
+	}
+	switch c.Kind {
+	case PredFalse:
+		return 0
+	case PredAnd:
+		eq := NewEquivClasses()
+		nn := priorNotNull.Clone()
+		return estimatePredListSelectivity(child, c.Kids, eq, &nn)
+	case PredOr:
+		if len(c.Kids) == 0 {
+			return 0
+		}
+		// Inclusion-exclusion under independence: 1 - Π(1 - s_i).
+		// (Same-column equalities were already merged into PredIn by FoldPredicate.)
+		missProb := 1.0
+		for _, k := range c.Kids {
+			sk := estimateSinglePredSelectivity(child, k, priorNotNull)
+			if sk >= 1.0 {
+				return 1.0
+			}
+			if sk > 0 {
+				missProb *= (1.0 - sk)
+			}
+		}
+		return clampSelectivity(1.0-missProb, 0, 1.0)
+	case PredNot:
+		if len(c.Kids) != 1 {
+			return 0.5
+		}
+		inner := c.Kids[0]
+		if inner.Kind == PredIsNull {
+			return estimateSinglePredSelectivity(child, ColIsNotNull(inner.Col), priorNotNull)
+		}
+		if inner.Kind == PredIsNotNull {
+			return estimateSinglePredSelectivity(child, ColIsNull(inner.Col), priorNotNull)
+		}
+		innerSel := estimateSinglePredSelectivity(child, inner, priorNotNull)
+		// For strict single-column predicates, NULL rows remain UNKNOWN under NOT.
+		used := inner.UsedCols()
+		if used.Len() == 1 {
+			if col, ok := used.First(); ok && inner.RejectsNulls(NewColSet(col)) {
+				nonNull := 1.0
+				if !priorNotNull.Contains(col) {
+					if cs, hasCol := resolveRelColStat(child, col); hasCol {
+						nonNull = max(0, 1.0-cs.NullFraction())
+					}
+				}
+				return clampSelectivity(max(0, nonNull-innerSel), 0, nonNull)
+			}
+		}
+		return clampSelectivity(1.0-innerSel, 0, 1.0)
+	case PredEq:
+		if isNullScalarJSON(c.ValueJSON) {
+			return 0
+		}
+		s := 0.1
+		if cs, exists := resolveRelColStat(child, c.Col); exists {
+			if c.ValueJSON == "" {
+				s = max(0, 1-cs.NullFraction()) / max(1, cs.Distinct().Value)
+			} else {
+				s = cs.EqualitySelectivity(c.ValueJSON)
+			}
+		}
+		return clampSelectivity(s, 1e-6, 1.0)
+	case PredIn:
+		nonNull := canonicalizeNonNullScalars(c.ValuesJSON)
+		if len(nonNull) == 0 {
+			return 0
+		}
+		s := min(0.9, 0.1*float64(len(nonNull)))
+		if cs, exists := resolveRelColStat(child, c.Col); exists {
+			sum := 0.0
+			for _, v := range nonNull {
+				sum += cs.EqualitySelectivity(v)
+			}
+			s = min(max(0, 1-cs.NullFraction()), sum)
+		}
+		return clampSelectivity(s, 1e-6, 1.0)
+	case PredNeq:
+		if isNullScalarJSON(c.ValueJSON) {
+			return 0
+		}
+		if cs, exists := resolveRelColStat(child, c.Col); exists {
+			nonNull := max(0, 1-cs.NullFraction())
+			eqSel := nonNull / max(1, cs.Distinct().Value)
+			if c.ValueJSON != "" {
+				eqSel = cs.EqualitySelectivity(c.ValueJSON)
+			}
+			return clampSelectivity(max(0, nonNull-eqSel), 1e-6, nonNull)
+		}
+		return 0.9
+	case PredLike:
+		if isNullScalarJSON(c.ValueJSON) {
+			return 0
+		}
+		if cs, exists := resolveRelColStat(child, c.Col); exists {
+			if c.ValueJSON == "" {
+				nonNull := max(0, 1-cs.NullFraction())
+				return clampSelectivity(0.15*nonNull, 1e-6, nonNull)
+			}
+			return clampSelectivity(cs.LikeSelectivityEstimate(c.ValueJSON).Value, 1e-6, 1.0)
+		}
+		if c.ValueJSON == "" {
+			return 0.15
+		}
+		rawPat := c.ValueJSON
+		if decoded, ok := decodeCanonicalJSONString(c.ValueJSON); ok {
+			rawPat = decoded
+		}
+		kind, _, litRunes := classifyLikePattern(rawPat)
+		return clampSelectivity(unknownLikeSelectivity(kind, litRunes).Value, 1e-6, 1.0)
+	case PredLt, PredLte:
+		if isNullScalarJSON(c.ValueJSON) {
+			return 0
+		}
+		cs, hasCol := resolveRelColStat(child, c.Col)
+		est := estimateHistogramRange(cs, hasCol, false, "", false, c.ValueJSON != "", c.ValueJSON, c.Kind == PredLte)
+		return clampSelectivity(est.Value, 1e-6, 1.0)
+	case PredGt, PredGte:
+		if isNullScalarJSON(c.ValueJSON) {
+			return 0
+		}
+		cs, hasCol := resolveRelColStat(child, c.Col)
+		est := estimateHistogramRange(cs, hasCol, c.ValueJSON != "", c.ValueJSON, c.Kind == PredGte, false, "", false)
+		return clampSelectivity(est.Value, 1e-6, 1.0)
+	case PredIsNull:
+		if priorNotNull.Contains(c.Col) {
+			return 0
+		}
+		if cs, exists := resolveRelColStat(child, c.Col); exists {
+			nf := cs.NullFraction()
+			if nf <= 0 {
+				return 1e-6
+			}
+			return clampSelectivity(nf, 1e-6, 1.0)
+		}
+		return 0.05
+	case PredIsNotNull:
+		if priorNotNull.Contains(c.Col) {
+			return 1.0
+		}
+		if cs, exists := resolveRelColStat(child, c.Col); exists {
+			nonNull := max(0, 1-cs.NullFraction())
+			if nonNull <= 0 {
+				return 0
+			}
+			return clampSelectivity(nonNull, 1e-6, 1.0)
+		}
+		return 0.95
+	default:
+		return 0.5
+	}
 }
 
 // CombineSelectivitiesBackoff combines independent/partially-correlated
