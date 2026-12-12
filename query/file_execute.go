@@ -166,6 +166,12 @@ type ExecOptions struct {
 	// and histograms with structural index metadata to order multi-index probes;
 	// the zero value falls back cleanly to structural selectivity heuristics.
 	TableStats planner.TableStatistic
+
+	// JoinIndexSource optionally provides pinned-snapshot Primary Key and Exact
+	// Secondary Index probes for streaming Index Nested-Loop Join (INLJ) without
+	// full inner-table materialization. Nil falls back to built-in snapshot
+	// exact-index probing when available.
+	JoinIndexSource IndexedJoinSource
 }
 
 // fileWorkspace owns the reusable storage one durable execution needs beyond

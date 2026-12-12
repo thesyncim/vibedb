@@ -642,6 +642,8 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar) (err error) 
 			e.Stats.JoinBuilds += spool.joinStats.builds
 			e.Stats.JoinBuildRows += spool.joinStats.buildRows
 			e.Stats.JoinPairs += spool.joinStats.pairs
+			e.Stats.JoinLookups += spool.joinStats.lookups
+			e.Stats.JoinProbes += spool.joinStats.probes
 		}
 		return err
 	case sourceHeapSnapshot:

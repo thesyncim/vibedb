@@ -208,6 +208,33 @@ func BenchmarkLexSimplex_PointPK_ArticleVersion(b *testing.B) {
 	reportQPS(b)
 }
 
+func BenchmarkLexSimplex_GetArticle_DirectJoin(b *testing.B) {
+	env := getBenchEnv(b)
+	stmt, err := env.rowDB.Prepare(`
+		SELECT d.short_code, d.official_ref, d.title, d.eli, a.article_key, a.article_label, a.status, left(a.body, 200)
+		FROM diplomas d
+		JOIN article_versions a ON a.diploma_id = d.id
+		WHERE d.short_code_upper = ?
+		  AND a.article_key = ?
+		  AND a.valid_to IS NULL
+		LIMIT 1
+	`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer stmt.Close()
+
+	var code, ref, title, eli, aKey, aLbl, status, body string
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := stmt.QueryRow("CC", "art_442").Scan(&code, &ref, &title, &eli, &aKey, &aLbl, &status, &body); err != nil {
+			b.Fatal(err)
+		}
+	}
+	reportQPS(b)
+}
+
 func BenchmarkLexSimplex_GetArticle_TwoStepIndexed(b *testing.B) {
 	env := getBenchEnv(b)
 	// Two-step indexed lookup bypasses VibeDB's 64 MiB join materialization limit
@@ -424,6 +451,45 @@ func BenchmarkLexSimplex_AuthSession_Join(b *testing.B) {
 }
 
 // === 2. GRAPH & MULTI-TABLE JOINS ===
+
+func BenchmarkLexSimplex_DecisionCitedBy_DirectJoin(b *testing.B) {
+	env := getBenchEnv(b)
+	stmt, err := env.rowDB.Prepare(`
+		SELECT d.process_number, d.court, d.decision_date, d.is_auj
+		FROM decision_citations c
+		JOIN court_decisions d ON d.proc_upper = c.citing_proc
+		WHERE c.cited_proc = ?
+		LIMIT 10
+	`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer stmt.Close()
+
+	var proc, court, dt string
+	var isAUJ bool
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rows, err := stmt.Query(env.stats.HotProcessNumber)
+		if err != nil {
+			b.Fatal(err)
+		}
+		cnt := 0
+		for rows.Next() {
+			if err := rows.Scan(&proc, &court, &dt, &isAUJ); err != nil {
+				_ = rows.Close()
+				b.Fatal(err)
+			}
+			cnt++
+		}
+		_ = rows.Close()
+		if cnt == 0 {
+			b.Fatal("expected citing decisions")
+		}
+	}
+	reportQPS(b)
+}
 
 func BenchmarkLexSimplex_DecisionCitedBy_TwoStepIndexed(b *testing.B) {
 	env := getBenchEnv(b)

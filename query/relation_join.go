@@ -57,10 +57,17 @@ type statementRelationJoin struct {
 	lastHash       []bool
 	lastBuildRows  []uint64
 	lastBuildRight []bool
+	lastAlgorithm  []string
+	lastProbes     []uint64
 
 	// execPlan is an optional cost-based reordered execution plan for a leading
 	// contiguous prefix of pure inner equijoins. Nil preserves authored order.
 	execPlan *relationJoinExecPlan
+
+	// inlj holds optional Index Nested-Loop Join plan state and reusable probe
+	// scratch. Nil until ConfigureJoinIndexes or INLJ execution activates it.
+	inlj          *relationJoinINLJState
+	provenDomains bool
 }
 
 type relationJoinExecPlan struct {
@@ -241,6 +248,8 @@ func (s *Statement) prepareRelationJoin(
 	j.lastHash = make([]bool, len(j.stages))
 	j.lastBuildRows = make([]uint64, len(j.stages))
 	j.lastBuildRight = make([]bool, len(j.stages))
+	j.lastAlgorithm = make([]string, len(j.stages))
+	j.lastProbes = make([]uint64, len(j.stages))
 
 	columns := 0
 	for i := range s.tree.From {
@@ -678,78 +687,7 @@ func (j *statementRelationJoin) run(
 	args []any,
 	frame *statementFrame,
 ) (Source, error) {
-	for i := range j.lastPairs {
-		j.lastPairs[i] = 0
-		j.lastHash[i] = false
-		j.lastBuildRows[i] = 0
-		j.lastBuildRight[i] = true
-	}
-	for i := range j.operands {
-		if j.operands[i].lateral != nil {
-			continue
-		}
-		if err := j.materializeOperand(owner, parent, src, args, frame, i); err != nil {
-			j.releaseExecution(frame)
-			return Source{}, err
-		}
-	}
-	left := j.operands[0].bound
-	if j.execPlan != nil {
-		left = j.operands[j.execPlan.firstOperand].bound
-	}
-	leftSlot := -1
-	for i := range j.stages {
-		target := i & 1
-		if j.activeBytes[target] != 0 {
-			frame.intermediate.release(j.activeBytes[target])
-			j.activeBytes[target] = 0
-		}
-		j.spools[target].reset()
-		var charge int64
-		var pairs int
-		var buildRows int
-		var buildRight bool
-		var hashed bool
-		var err error
-		stage := &j.stages[i]
-		op := &j.operands[i+1]
-		if j.execPlan != nil && i < len(j.execPlan.stages) {
-			stage = &j.execPlan.stages[i]
-			op = &j.operands[j.execPlan.rightOperand[i]]
-		}
-		if op.lateral != nil {
-			charge, pairs, err = op.lateral.runStage(
-				j, stage, op, owner, parent, src, args,
-				left, &j.spools[target], frame,
-			)
-			buildRows = op.boundRows()
-			buildRight = true
-		} else {
-			charge, pairs, buildRows, buildRight, hashed, err = j.runStage(
-				stage, left, op.bound,
-				&j.spools[target], parent.Options, args, frame,
-			)
-		}
-		if err != nil {
-			j.releaseExecution(frame)
-			return Source{}, err
-		}
-		j.activeBytes[target] = charge
-		j.lastPairs[i] = uint64(pairs)
-		j.lastHash[i] = hashed
-		j.lastBuildRows[i] = uint64(buildRows)
-		j.lastBuildRight[i] = buildRight
-		if leftSlot >= 0 && leftSlot != target {
-			frame.intermediate.release(j.activeBytes[leftSlot])
-			j.activeBytes[leftSlot] = 0
-			j.spools[leftSlot].reset()
-		}
-		left = &j.spools[target]
-		leftSlot = target
-	}
-	j.final = left
-	j.publishStats(left)
-	return fromRelationSpool(left), nil
+	return j.runWithINLJ(owner, parent, src, args, frame)
 }
 
 func (j *statementRelationJoin) materializeOperand(
@@ -1319,7 +1257,7 @@ func (j *statementRelationJoin) stagePathKinds(
 	}
 	spool := left
 	if path.MergedUsing == 0 && prepared.source == stage.index {
-		prepared.column -= stage.rightOffset
+		prepared.column -= j.sources[stage.index].offset
 		spool = right
 	}
 	lo, hi := 0, spool.rows
@@ -2410,7 +2348,7 @@ func (j *statementRelationJoin) joinExprPath(
 		return scalar{}, fmt.Errorf("query: ON path is not prepared")
 	}
 	if path.MergedUsing == 0 && prepared.source == stage.index {
-		prepared.column -= stage.rightOffset
+		prepared.column -= j.sources[stage.index].offset
 		return relationJoinPathScalar(right, rrow, prepared, text)
 	}
 	return relationJoinPathScalar(left, lrow, prepared, text)
@@ -2554,6 +2492,7 @@ func (j *statementRelationJoin) resetTransientBuffers() {
 	j.leftText = resetOrDropSlice(j.leftText, 1)
 	j.rightText = resetOrDropSlice(j.rightText, 1)
 	j.literalText = resetOrDropSlice(j.literalText, 1)
+	j.inlj.resetTransient()
 }
 
 func (j *statementRelationJoin) releaseExecution(frame *statementFrame) {
@@ -2634,6 +2573,7 @@ func (j *statementRelationJoin) release() {
 	for i := range j.spools {
 		j.spools[i].release()
 	}
+	j.inlj.release()
 	*j = statementRelationJoin{}
 }
 
@@ -2643,7 +2583,10 @@ func (j *statementRelationJoin) publishStats(spool *relationSpool) {
 	}
 	for i, pairs := range j.lastPairs {
 		spool.joinStats.pairs += pairs
-		if j.lastHash[i] {
+		if i < len(j.lastAlgorithm) && j.lastAlgorithm[i] == joinAlgoIndexNestedLoop {
+			spool.joinStats.lookups++
+			spool.joinStats.probes += j.lastProbes[i]
+		} else if j.lastHash[i] {
 			spool.joinStats.builds++
 			spool.joinStats.buildRows += j.lastBuildRows[i]
 		}
@@ -2666,6 +2609,10 @@ func (s *Statement) explainRelationJoins(analyze bool) []explainJoin {
 		if collection == "" {
 			collection = ref.Alias
 		}
+		algo := stage.algorithm
+		if analyze && i < len(j.lastAlgorithm) && j.lastAlgorithm[i] != "" {
+			algo = j.lastAlgorithm[i]
+		}
 		item := explainJoin{
 			Collection: collection,
 			Type:       relationJoinTypeName(ref.Join),
@@ -2676,8 +2623,11 @@ func (s *Statement) explainRelationJoins(analyze bool) []explainJoin {
 		}
 		if j.operands[stage.index].lateral != nil {
 			item.AccessPath = "lateral-apply"
+		} else if algo == joinAlgoIndexNestedLoop || stage.algorithm == joinAlgoIndexNestedLoop {
+			item.AccessPath = joinAlgoIndexNestedLoop
+			item.Algorithm = joinAlgoIndexNestedLoop
 		}
-		if stage.algorithm == "composite-hash" {
+		if algo == "composite-hash" || (!analyze && stage.algorithm == "composite-hash") {
 			buildRight := ref.Join != sqlast.JoinRight
 			if analyze {
 				buildRight = j.lastBuildRight[i]
@@ -2701,7 +2651,7 @@ func (s *Statement) explainRelationJoins(analyze bool) []explainJoin {
 			}
 		}
 		if analyze {
-			item.ActualAlgorithm = stage.algorithm
+			item.ActualAlgorithm = algo
 			item.Pairs = &j.lastPairs[i]
 		}
 		result = append(result, item)
