@@ -125,6 +125,15 @@ func overflowExtentForStored(storedLen int, allocationQuantum uint32) (uint32, b
 	return extent, true
 }
 
+// OverflowCompressBlockBound returns the worst-case compressed scratch size
+// needed by PrepareOverflowPiece for an uncompressed piece of n bytes.
+func OverflowCompressBlockBound(n int) int {
+	if n <= 0 || uint64(n) > MaxOverflowValueBytes {
+		return 0
+	}
+	return lz4.CompressBlockBound(n)
+}
+
 // OverflowPageHeader describes one ordered piece of a JSON value. Offset is
 // the uncompressed byte position of the piece in the complete value, and Total
 // is the complete uncompressed value length. Next is zero only for the final
@@ -374,6 +383,22 @@ func ValidateAdmittedCachedOverflowPage(pageHeader PageHeader, payload []byte, f
 		return OverflowPageHeader{}, err
 	}
 	return view.header, nil
+}
+
+// PeekAdmittedCachedOverflowHeader validates an already CRC-admitted overflow
+// page's header, bounds, and length plausibility without decompressing its
+// payload. Callers that must enforce admission or reserve destination capacity
+// before decoding call this first and then decode in one pass with
+// ReadAdmittedCachedOverflowPage.
+func PeekAdmittedCachedOverflowHeader(pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64, allocationQuantum uint32) (OverflowPageHeader, error) {
+	if pageHeader.PayloadLength != uint32(len(payload)) {
+		return OverflowPageHeader{}, fmt.Errorf("%w: header, version, or reserved bytes", ErrOverflowPageCorrupt)
+	}
+	header, _, _, _, err := parseOverflowPagePayload(pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
+	if err != nil {
+		return OverflowPageHeader{}, err
+	}
+	return header, nil
 }
 
 // ReadOverflowPage validates one overflow page and appends its uncompressed

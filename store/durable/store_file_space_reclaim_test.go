@@ -1267,7 +1267,24 @@ func TestInlineSpaceReclaimOverflowPrefixFaultDeviceCrashSafety(t *testing.T) {
 		const nKeys = 80
 		const delKeys = 70
 		for i := 0; i < nKeys; i++ {
-			blob := bytes.Repeat([]byte{byte(i + 1), byte((i * 7) ^ 0x5a)}, 4096) // 8 KiB
+			// Deterministic incompressible 8 KiB blob so each overflow value occupies
+			// multi-quantum extents and drives multi-commit tail relocation under LZ4.
+			blob := make([]byte, 8192)
+			x := uint64(i+1)*0x9e3779b97f4a7c15 ^ 0x5a5a5a5a5a5a5a5a
+			for j := 0; j < len(blob); j += 8 {
+				x ^= x >> 12
+				x ^= x << 25
+				x ^= x >> 27
+				v := x * 0x2545f4914f6cdd1d
+				blob[j] = byte(v)
+				blob[j+1] = byte(v >> 8)
+				blob[j+2] = byte(v >> 16)
+				blob[j+3] = byte(v >> 24)
+				blob[j+4] = byte(v >> 32)
+				blob[j+5] = byte(v >> 40)
+				blob[j+6] = byte(v >> 48)
+				blob[j+7] = byte(v >> 56)
+			}
 			if _, err := c.Put([]byte(fmt.Sprintf("blob-%06d", i)), blob); err != nil {
 				break
 			}

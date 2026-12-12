@@ -283,13 +283,14 @@ func TestSyncJournalDefersOverflowCapacityUntilFirstLargeRecord(t *testing.T) {
 	}
 
 	header := collection.journal.Header()
-	wantInitial := recoveryJournalCapacityBytesFor(
+	wantMax := recoveryJournalCapacityBytesFor(
 		header.SectorSize,
 		options.MaxKeyBytes,
 		options.InlineValueBytes,
 		options.InlineValueBytes,
 		0,
 	)
+	wantInitial := min(wantMax, storeio.RecoveryJournalAdaptiveInitialCapacityBytes)
 	eagerOverflow := recoveryJournalCapacityBytesFor(
 		header.SectorSize,
 		options.MaxKeyBytes,
@@ -297,11 +298,14 @@ func TestSyncJournalDefersOverflowCapacityUntilFirstLargeRecord(t *testing.T) {
 		options.MaxDocumentBytes,
 		0,
 	)
-	if header.Capacity != wantInitial {
-		t.Fatalf("initial journal capacity = %d, want inline cadence %d", header.Capacity, wantInitial)
+	if !header.AdaptiveCapacity || header.MaxCapacity != wantMax {
+		t.Fatalf("initial adaptive journal header = %+v, want AdaptiveCapacity with MaxCapacity %d", header, wantMax)
 	}
-	if header.Capacity >= eagerOverflow {
-		t.Fatalf("initial capacity %d did not defer eager overflow reserve %d", header.Capacity, eagerOverflow)
+	if header.Capacity != wantInitial {
+		t.Fatalf("initial journal capacity = %d, want compact adaptive %d", header.Capacity, wantInitial)
+	}
+	if header.MaxCapacity >= eagerOverflow {
+		t.Fatalf("initial max capacity %d did not defer eager overflow reserve %d", header.MaxCapacity, eagerOverflow)
 	}
 	journalPath := RecoveryJournalPath(path)
 	info, err := os.Stat(journalPath)
@@ -326,8 +330,8 @@ func TestSyncJournalDefersOverflowCapacityUntilFirstLargeRecord(t *testing.T) {
 		t.Fatalf("oversized record retained a live prefix: checkpoints=%d before=%d", got, checkpoints)
 	}
 	grown := collection.journal.Header().Capacity
-	if grown <= wantInitial {
-		t.Fatalf("large Put left journal capacity at %d, want growth past %d", grown, wantInitial)
+	if grown <= wantMax {
+		t.Fatalf("large Put left journal capacity at %d, want growth past %d", grown, wantMax)
 	}
 	if grown > eagerOverflow {
 		t.Fatalf("on-demand capacity = %d, exceeds old eager reserve %d", grown, eagerOverflow)
@@ -842,14 +846,15 @@ func TestSyncJournalShrinksBackToNominalAfterCheckpoint(t *testing.T) {
 	}
 
 	header := collection.journal.Header()
-	nominalCapacity := recoveryJournalCapacityBytesFor(
+	nominalMaxCapacity := recoveryJournalCapacityBytesFor(
 		header.SectorSize,
 		options.MaxKeyBytes,
 		options.InlineValueBytes,
 		options.InlineValueBytes,
 		0,
 	)
-	nominalSize := int64(2*storeio.RecoveryJournalHeaderSize) + int64(nominalCapacity)
+	compactCapacity := min(nominalMaxCapacity, storeio.RecoveryJournalAdaptiveInitialCapacityBytes)
+	compactSize := int64(2*storeio.RecoveryJournalHeaderSize) + int64(compactCapacity)
 	journalPath := RecoveryJournalPath(path)
 
 	// Write an outlier 3 MiB document that forces temporary .rjournal growth.
@@ -858,31 +863,34 @@ func TestSyncJournalShrinksBackToNominalAfterCheckpoint(t *testing.T) {
 		t.Fatalf("outlier Put: %v", err)
 	}
 	grownCap := collection.journal.Header().Capacity
-	if grownCap <= nominalCapacity {
-		t.Fatalf("outlier Put did not grow journal: cap=%d nominal=%d", grownCap, nominalCapacity)
+	if grownCap <= nominalMaxCapacity {
+		t.Fatalf("outlier Put did not grow journal: cap=%d nominalMax=%d", grownCap, nominalMaxCapacity)
 	}
 	grownInfo, err := os.Stat(journalPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if grownInfo.Size() <= nominalSize {
-		t.Fatalf("grown journal size=%d want > %d", grownInfo.Size(), nominalSize)
+	if grownInfo.Size() <= compactSize {
+		t.Fatalf("grown journal size=%d want > %d", grownInfo.Size(), compactSize)
 	}
 
-	// Clean checkpoint must fold the outlier and shrink .rjournal back to nominal.
+	// Clean checkpoint must fold the outlier and shrink .rjournal back to compact initial size.
 	if err := collection.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	if got := collection.journal.Header().Capacity; got != nominalCapacity {
-		t.Fatalf("post-checkpoint journal capacity = %d, want nominal %d", got, nominalCapacity)
+	if got := collection.journal.Header().Capacity; got != compactCapacity {
+		t.Fatalf("post-checkpoint journal capacity = %d, want compact %d", got, compactCapacity)
+	}
+	if got := collection.journal.MaxCapacity(); got != nominalMaxCapacity {
+		t.Fatalf("post-checkpoint journal max capacity = %d, want nominal %d", got, nominalMaxCapacity)
 	}
 	shrunkInfo, err := os.Stat(journalPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if shrunkInfo.Size() != nominalSize {
-		t.Fatalf("post-checkpoint journal size = %d, want nominal %d (was %d)",
-			shrunkInfo.Size(), nominalSize, grownInfo.Size())
+	if shrunkInfo.Size() != compactSize {
+		t.Fatalf("post-checkpoint journal size = %d, want compact %d (was %d)",
+			shrunkInfo.Size(), compactSize, grownInfo.Size())
 	}
 
 	// Follow-up small write and reopen must succeed cleanly on the shrunk journal.

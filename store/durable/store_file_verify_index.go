@@ -219,13 +219,13 @@ func (x *verifyIndexCheck) resolveOverflow(
 		if err != nil {
 			return nil, err
 		}
-		view, err := storeio.OpenOverflowPage(
-			page, w.fileEnd, w.root.NextLogicalID, w.pageSize,
+		before := len(dst)
+		header, nextDst, err := storeio.ReadOverflowPage(
+			dst, page, w.fileEnd, w.root.NextLogicalID, w.pageSize,
 		)
 		if err != nil {
 			return nil, err
 		}
-		header := view.Header()
 		if header.StoreID != w.storeID || header.LogicalID != ref.LogicalID ||
 			header.Generation != ref.Generation {
 			return nil, fmt.Errorf("%w: overflow page identity", ErrOverflowChainCorrupt)
@@ -238,12 +238,12 @@ func (x *verifyIndexCheck) resolveOverflow(
 		} else if header.Total != total || header.Offset != have {
 			return nil, ErrOverflowChainCorrupt
 		}
-		piece := view.Data()
-		if uint64(len(piece)) > total-have {
+		pieceLen := uint64(len(nextDst) - before)
+		if pieceLen > total-have {
 			return nil, ErrOverflowChainCorrupt
 		}
-		dst = append(dst, piece...)
-		have += uint64(len(piece))
+		dst = nextDst
+		have += pieceLen
 		ref = header.Next
 	}
 	if have != total {
