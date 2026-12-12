@@ -42,14 +42,19 @@ func main() {
 }
 
 func run(arguments []string) error {
+	if soakArgs, ok := isSoakInvocation(arguments); ok {
+		return runSoak(soakArgs)
+	}
 	flags := flag.NewFlagSet("rf3chaos", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var config options
+	var mode string
+	flags.StringVar(&mode, "mode", "chaos", "execution mode: chaos or soak")
 	flags.StringVar(&config.output, "output", "", "new canonical TSV evidence path")
 	flags.UintVar(&config.runs, "runs", 1, "isolated fault-harness repetitions")
 	flags.DurationVar(&config.timeout, "timeout", 3*time.Minute, "timeout for each repetition")
-	if err := flags.Parse(arguments); err != nil || flags.NArg() != 0 {
-		return errors.New("usage: rf3chaos -output PATH [-runs N] [-timeout DURATION]")
+	if err := flags.Parse(arguments); err != nil || flags.NArg() != 0 || (mode != "" && mode != "chaos") {
+		return errors.New("usage: rf3chaos -output PATH [-runs N] [-timeout DURATION] | rf3chaos soak [--duration D] [--ranges N] ...")
 	}
 	if config.output == "" || !filepath.IsAbs(config.output) || config.runs == 0 ||
 		config.runs > rf3bench.MaximumChaosRuns || config.timeout <= 0 {

@@ -29,3 +29,27 @@ once, then run in a fresh process per repetition.
 
 Elapsed time covers the whole harness (not isolated failover latency) and does
 not test gateway processes, horizontal scaling, or multi-host networks.
+
+## Multi-Range Chaos & Endurance Soak (`soak` / `--mode=soak`)
+
+Runs a deterministic, PCG-seeded multi-range RF3 soak across `accounts`,
+`ledger_entries`, and `customers` (16–128+ ranges on 3 physical `NodeStore` +
+`ExecutionLanes` + mTLS `shardservice` nodes behind a live `gateway` 2PC stack)
+with continuous conservation-of-money verification, live range splits, leader
+transfers, ungraceful node crash/restarts, gateway failovers, live HLC-consistent
+backup + out-of-band restore verification, latency/cancel storms, and goroutine
+& heap leak watchdogs:
+
+```sh
+GOEXPERIMENT=simd go run ./bench/rf3chaos soak \
+  --duration=10m \
+  --ranges=64 \
+  --workers=8 \
+  --seed=0x51a7f00d12345678 \
+  --fault-interval=15s \
+  --backup-interval=60s \
+  --max-heap-growth-mb=256 \
+  --max-goroutine-growth=64 \
+  --report-json=soak-report.json \
+  --report-md=soak-report.md
+```

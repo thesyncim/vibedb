@@ -1,0 +1,107 @@
+name: RF3 Multi-Range Chaos & Endurance Soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Soak duration (Go duration format, e.g. 5m, 30m, 2h)'
+        required: false
+        default: '3m'
+        type: string
+      ranges:
+        description: 'Initial range count across relations (e.g. 16, 32, 64, 128)'
+        required: false
+        default: '32'
+        type: string
+      workers:
+        description: 'Concurrent OLTP worker goroutines'
+        required: false
+        default: '8'
+        type: string
+      seed:
+        description: 'Deterministic PCG seed (decimal or 0x hex)'
+        required: false
+        default: '5883938221061592696'
+        type: string
+      fault_interval:
+        description: 'Interval between scheduled fault injections'
+        required: false
+        default: '10s'
+        type: string
+      backup_interval:
+        description: 'Interval between live HLC-consistent backup + restore integrity checks'
+        required: false
+        default: '45s'
+        type: string
+  schedule:
+    # Weekly Sunday 04:00 UTC endurance soak
+    - cron: '0 4 * * 0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rf3-soak-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GOEXPERIMENT: simd
+
+jobs:
+  soak:
+    name: Multi-Range RF3 Chaos Soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+
+      - name: Build rf3chaos soak binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/rf3-soak-report"
+          go build -o "${RUNNER_TEMP}/rf3chaos" ./bench/rf3chaos
+
+      - name: Run multi-range RF3 chaos & endurance soak
+        shell: bash
+        env:
+          SOAK_DURATION: ${{ inputs.duration || '5m' }}
+          SOAK_RANGES: ${{ inputs.ranges || '32' }}
+          SOAK_WORKERS: ${{ inputs.workers || '8' }}
+          SOAK_SEED: ${{ inputs.seed || '5883938221061592696' }}
+          SOAK_FAULT_INTERVAL: ${{ inputs.fault_interval || '12s' }}
+          SOAK_BACKUP_INTERVAL: ${{ inputs.backup_interval || '60s' }}
+        run: |
+          set -euo pipefail
+          report_dir="${RUNNER_TEMP}/rf3-soak-report"
+          "${RUNNER_TEMP}/rf3chaos" soak \
+            --duration="${SOAK_DURATION}" \
+            --ranges="${SOAK_RANGES}" \
+            --workers="${SOAK_WORKERS}" \
+            --seed="${SOAK_SEED}" \
+            --fault-interval="${SOAK_FAULT_INTERVAL}" \
+            --backup-interval="${SOAK_BACKUP_INTERVAL}" \
+            --max-heap-growth-mb=512 \
+            --max-goroutine-growth=256 \
+            --report-json="${report_dir}/soak-report.json" \
+            --report-md="${report_dir}/soak-report.md"
+
+      - name: Publish Markdown summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -s "${RUNNER_TEMP}/rf3-soak-report/soak-report.md" ]; then
+            cat "${RUNNER_TEMP}/rf3-soak-report/soak-report.md" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload soak report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rf3-soak-report-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/rf3-soak-report
+          if-no-files-found: warn
+          retention-days: 30
