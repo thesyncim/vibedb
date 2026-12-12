@@ -182,6 +182,9 @@ func (lx *lexer) next() token {
 		return errorToken(start, "expected '=' after '!'")
 	case '<':
 		if lx.accept('=') {
+			if lx.accept('>') {
+				return token{kind: tokVecCosineDist, pos: start}
+			}
 			return token{kind: tokLe, pos: start}
 		}
 		if lx.accept('>') {
@@ -189,6 +192,14 @@ func (lx *lexer) next() token {
 		}
 		if lx.accept('@') {
 			return token{kind: tokContainedBy, pos: start}
+		}
+		if lx.pos+1 < len(lx.src) && lx.src[lx.pos] == '-' && lx.src[lx.pos+1] == '>' {
+			lx.pos += 2
+			return token{kind: tokVecL2Dist, pos: start}
+		}
+		if lx.pos+1 < len(lx.src) && lx.src[lx.pos] == '#' && lx.src[lx.pos+1] == '>' {
+			lx.pos += 2
+			return token{kind: tokVecInnerProduct, pos: start}
 		}
 		return token{kind: tokLt, pos: start}
 	case '>':
@@ -213,7 +224,12 @@ func (lx *lexer) next() token {
 		return errorToken(start, "named parameters are not supported; use '?' placeholders")
 	case '$':
 		return errorToken(start, "numbered parameters are not supported; use '?' placeholders")
-	case '^', '&', '#':
+	case '&':
+		if lx.accept('&') {
+			return token{kind: tokOverlaps, pos: start}
+		}
+		return errorToken(start, "bitwise operators are not supported")
+	case '^', '#':
 		return errorToken(start, "bitwise operators are not supported")
 	case '~':
 		if lx.accept('*') {

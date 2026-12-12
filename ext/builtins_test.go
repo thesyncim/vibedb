@@ -21,7 +21,10 @@ import (
 func enableAllBuiltins(t *testing.T) *Manager {
 	t.Helper()
 	m := NewManager()
-	for _, name := range []string{"uuid-ossp", "pgcrypto", "citext", "pg_trgm", "vector", "pg_stat_statements"} {
+	for _, name := range []string{
+		"uuid-ossp", "pgcrypto", "citext", "pg_trgm", "vector", "pg_stat_statements",
+		"unaccent", "fuzzystrmatch", "daterange", "pg_compat_format",
+	} {
 		if err := m.CreateExtension(name, CreateOptions{}); err != nil {
 			t.Fatalf("CreateExtension(%q): %v", name, err)
 		}
@@ -755,4 +758,216 @@ func TestZeroAllocHotPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+
+	// unaccent (ASCII fast path, UTF-8 Portuguese diacritics, 2-arg overload, and batch).
+	unaccentASCII := []Arg{TextArg([]byte("Decreto-Lei n. 10/2024 - Codigo Civil"))}
+	assertZeroAllocs("unaccent(ASCII)", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("unaccent", dst[:0], unaccentASCII)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	unaccentPT := []Arg{TextArg([]byte("Constituição da República Portuguesa: execução específica, procuração, acórdão, revogação, œuvre, Straße"))}
+	assertZeroAllocs("unaccent(PortugueseUTF8)", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("unaccent", dst[:0], unaccentPT)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	unaccent2Arg := []Arg{TextArg([]byte("public.unaccent")), TextArg([]byte("Ação de execução específica"))}
+	assertZeroAllocs("unaccent(2-arg)", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("unaccent", dst[:0], unaccent2Arg)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	batchUnaccentInputs := []BatchColumn{buildTestTextBatchColumn([]string{
+		"Constituição da República",
+		"Execução específica",
+		"Acórdão do STJ",
+		"Revogação tácita",
+	})}
+	assertZeroAllocs("Batch.unaccent(4)", func() {
+		if err := m.EvalBatch("unaccent", 4, batchUnaccentInputs, &batchOut); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// fuzzystrmatch (levenshtein ASCII/UTF-8/long, levenshtein_less_equal, soundex, dmetaphone, batch).
+	levASCII := []Arg{TextArg([]byte("procuracao")), TextArg([]byte("procurcao"))}
+	assertZeroAllocs("levenshtein(ASCII)", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("levenshtein", dst[:0], levASCII)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	levUTF8 := []Arg{TextArg([]byte("constituição")), TextArg([]byte("constituicao"))}
+	assertZeroAllocs("levenshtein(UTF8)", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("levenshtein", dst[:0], levUTF8)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	levLong := []Arg{TextArg(bytes.Repeat([]byte("abcde"), 60)), TextArg(bytes.Repeat([]byte("abxde"), 60))}
+	assertZeroAllocs("levenshtein(long-pooled)", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("levenshtein", dst[:0], levLong)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	levLE := []Arg{TextArg([]byte("procuracao")), TextArg([]byte("procurcao")), Int64Arg(2)}
+	assertZeroAllocs("levenshtein_less_equal", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("levenshtein_less_equal", dst[:0], levLE)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	soundexArgs := []Arg{TextArg([]byte("Ashcraft"))}
+	assertZeroAllocs("soundex", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("soundex", dst[:0], soundexArgs)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	dmArgs := []Arg{TextArg([]byte("Schmidt"))}
+	assertZeroAllocs("dmetaphone", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("dmetaphone", dst[:0], dmArgs)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	assertZeroAllocs("dmetaphone_alt", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("dmetaphone_alt", dst[:0], dmArgs)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	batchLevInputs := []BatchColumn{
+		buildTestTextBatchColumn([]string{"kitten", "procuracao", "constituicao", "acordao"}),
+		buildTestTextBatchColumn([]string{"sitting", "procurcao", "constituicoes", "acordao"}),
+	}
+	assertZeroAllocs("Batch.levenshtein(4)", func() {
+		if err := m.EvalBatch("levenshtein", 4, batchLevInputs, &batchOut); err != nil {
+			t.Fatal(err)
+		}
+	})
+	batchSoundexInputs := []BatchColumn{buildTestTextBatchColumn([]string{"Robert", "Rupert", "Ashcraft", "Anne"})}
+	assertZeroAllocs("Batch.soundex(4)", func() {
+		if err := m.EvalBatch("soundex", 4, batchSoundexInputs, &batchOut); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// daterange (all 9 scalar functions + vectorized batch).
+	drCtorArgs := []Arg{TextArg([]byte("2020-01-01")), TextArg([]byte("2024-12-31")), TextArg([]byte("[]"))}
+	assertZeroAllocs("daterange(ctor)", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("daterange", dst[:0], drCtorArgs)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	drSingle := []Arg{TextArg([]byte("[2020-01-01,2024-12-31)"))}
+	for _, fn := range []string{"lower", "upper", "lower_inf", "upper_inf", "isempty"} {
+		fn := fn
+		assertZeroAllocs("daterange."+fn, func() {
+			var err error
+			dst, _, _, err = m.EvalScalar(fn, dst[:0], drSingle)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	drContainsDate := []Arg{TextArg([]byte("[2018-01-01,2025-01-01)")), TextArg([]byte("2020-06-15"))}
+	assertZeroAllocs("daterange_contains_date", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("daterange_contains_date", dst[:0], drContainsDate)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	drPair := []Arg{TextArg([]byte("[2018-01-01,2025-01-01)")), TextArg([]byte("[2020-01-01,2022-01-01)"))}
+	assertZeroAllocs("daterange_overlaps", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("daterange_overlaps", dst[:0], drPair)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	assertZeroAllocs("daterange_contains_range", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("daterange_contains_range", dst[:0], drPair)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	batchDRCol := buildTestTextBatchColumn([]string{
+		"[2010-01-01,2020-01-01)",
+		"[2018-01-01,)",
+		"[2022-01-01,2024-01-01)",
+		"empty",
+	})
+	batchDRDateInputs := []BatchColumn{batchDRCol, {Kind: KindText, Bytes: []byte("2018-06-15"), Broadcast: true}}
+	assertZeroAllocs("Batch.daterange_contains_date", func() {
+		if err := m.EvalBatch("daterange_contains_date", 4, batchDRDateInputs, &batchOut); err != nil {
+			t.Fatal(err)
+		}
+	})
+	batchDROverlapInputs := []BatchColumn{batchDRCol, {Kind: KindText, Bytes: []byte("[2018-06-01,2019-01-01)"), Broadcast: true}}
+	assertZeroAllocs("Batch.daterange_overlaps", func() {
+		if err := m.EvalBatch("daterange_overlaps", 4, batchDROverlapInputs, &batchOut); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// pg_compat_format (to_char scalar & batch).
+	toCharDate := []Arg{TextArg([]byte("2024-03-15")), TextArg([]byte("YYYY-MM-DD"))}
+	assertZeroAllocs("to_char(date)", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("to_char", dst[:0], toCharDate)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	toCharTS := []Arg{TextArg([]byte("2026-12-12T15:04:05.123456Z")), TextArg([]byte("Dy, DD Mon YYYY HH24:MI:SS TZ"))}
+	assertZeroAllocs("to_char(timestamp)", func() {
+		var err error
+		dst, _, _, err = m.EvalScalar("to_char", dst[:0], toCharTS)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	batchToCharInputs := []BatchColumn{
+		buildTestTextBatchColumn([]string{"2024-01-01", "2024-06-15", "2025-11-30", "2026-12-12"}),
+		{Kind: KindText, Bytes: []byte("DD/MM/YYYY"), Broadcast: true},
+	}
+	assertZeroAllocs("Batch.to_char", func() {
+		if err := m.EvalBatch("to_char", 4, batchToCharInputs, &batchOut); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func buildTestTextBatchColumn(vals []string) BatchColumn {
+	var buf []byte
+	offsets := make([]int32, len(vals)+1)
+	for i, s := range vals {
+		buf = append(buf, s...)
+		offsets[i+1] = int32(len(buf))
+	}
+	return BatchColumn{
+		Kind:    KindText,
+		Bytes:   buf,
+		Offsets: offsets,
+	}
 }

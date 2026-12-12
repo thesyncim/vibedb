@@ -503,6 +503,9 @@ func (p *Parser) parseScalarCondition(
 		}
 		return node, nil
 	}
+	if p.tok.kind == tokOverlaps {
+		return p.parseOverlapsTail(ctx, left, pos)
+	}
 	if isRegexOp(p.tok.kind) {
 		return p.parseRegexTail(scalarCtx, left, pos)
 	}
@@ -712,6 +715,12 @@ func (p *Parser) parseLeafTail(
 	}
 	if p.tok.kind == tokContains {
 		return p.parseContainsTail(agg, path, pos)
+	}
+	if p.tok.kind == tokOverlaps {
+		if agg != AggNone {
+			return nil, p.errHere("&& does not apply to an aggregate result")
+		}
+		return p.parseOverlapsTail(ctx, p.scalarFromColumn(ResultColumn{Path: path, Pos: pos}), pos)
 	}
 	if p.tok.kind == tokMatch {
 		return p.parseMatchTail(agg, path, pos, negated)
@@ -1225,11 +1234,86 @@ func (p *Parser) parseJSONMultiKeyExistsTail(agg AggKind, path *PathExpr, pos in
 	return e, nil
 }
 
+func (p *Parser) parseOverlapsTail(ctx exprContext, left *ScalarExpr, pos int) (*Expr, error) {
+	opPos := p.tok.pos
+	p.advance() // &&
+	right, err := p.parseScalarExpression(scalarContextForPredicate(ctx))
+	if err != nil {
+		return nil, err
+	}
+	cmp := p.newScalar(ScalarBinary, opPos)
+	cmp.Op, cmp.Left, cmp.Right = ScalarOverlaps, left, right
+	node := p.exprs.one()
+	*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: cmp, Pos: pos}
+	return node, nil
+}
+
 func (p *Parser) parseScalarArrayQuantTail(left *ScalarExpr, op CmpOp, pos, opPos int) (*Expr, error) {
 	isAll := tokenTextEqual(p.tok, "ALL")
 	p.advance() // ANY / SOME / ALL
 	if err := p.expect(tokLParen, "'(' after ANY/ALL"); err != nil {
 		return nil, err
+	}
+	if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "ARRAY") {
+		p.advance()
+		if err := p.expect(tokLBracket, "'[' after ARRAY"); err != nil {
+			return nil, err
+		}
+		base := len(p.kidStack)
+		count := 0
+		if p.tok.kind != tokRBracket {
+			for {
+				item, err := p.parseScalarExpression(scalarWhere)
+				if err != nil {
+					p.kidStack = p.kidStack[:base]
+					return nil, err
+				}
+				cmp := p.exprs.one()
+				*cmp = Expr{Kind: ExprScalarCompare, Op: op, Column: -1, ScalarLeft: left, ScalarRight: item, Pos: pos}
+				p.kidStack = append(p.kidStack, cmp)
+				count++
+				if count > maxClauseItems {
+					p.kidStack = p.kidStack[:base]
+					return nil, p.errfHere("an ARRAY literal may hold at most %d items", maxClauseItems)
+				}
+				if p.tok.kind != tokComma {
+					break
+				}
+				p.advance()
+			}
+		}
+		if err := p.expect(tokRBracket, "']' after ARRAY[...]"); err != nil {
+			p.kidStack = p.kidStack[:base]
+			return nil, err
+		}
+		if err := p.consumeOptionalArrayCast(); err != nil {
+			p.kidStack = p.kidStack[:base]
+			return nil, err
+		}
+		if err := p.expect(tokRParen, "')' after ANY/ALL(...)"); err != nil {
+			p.kidStack = p.kidStack[:base]
+			return nil, err
+		}
+		if !((!isAll && op == OpEq) || (isAll && op == OpNe)) {
+			p.kidStack = p.kidStack[:base]
+			return nil, newFeatureNotSupportedError(p.lx.src, opPos, "only = ANY(ARRAY[...]) and <> ALL(ARRAY[...]) are supported on ARRAY literals")
+		}
+		if count == 0 {
+			p.kidStack = p.kidStack[:base]
+			e := p.exprs.one()
+			*e = Expr{Kind: ExprConstant, Column: -1, Value: Operand{Kind: OperandBool, Bool: isAll, Pos: pos}, Pos: pos}
+			return e, nil
+		}
+		var out *Expr
+		if count == 1 {
+			out = p.kidStack[base]
+		} else if isAll {
+			out = p.newBoolean(ExprAnd, base, pos)
+		} else {
+			out = p.newBoolean(ExprOr, base, pos)
+		}
+		p.kidStack = p.kidStack[:base]
+		return out, nil
 	}
 	arrPath, err := p.parsePath(false)
 	if err != nil {
@@ -1268,11 +1352,16 @@ func (p *Parser) parsePathArrayQuantTail(agg AggKind, path *PathExpr, op CmpOp, 
 		start := len(p.opScratch)
 		if p.tok.kind != tokRBracket {
 			for {
-				v, err := p.parseOperand()
+				v, err := p.parseArrayElementOperand()
 				if err != nil {
+					p.opScratch = p.opScratch[:start]
 					return nil, err
 				}
 				p.opScratch = append(p.opScratch, v)
+				if len(p.opScratch)-start > maxClauseItems {
+					p.opScratch = p.opScratch[:start]
+					return nil, p.errfHere("an ARRAY literal may hold at most %d items", maxClauseItems)
+				}
 				if p.tok.kind != tokComma {
 					break
 				}
@@ -1280,9 +1369,15 @@ func (p *Parser) parsePathArrayQuantTail(agg AggKind, path *PathExpr, op CmpOp, 
 			}
 		}
 		if err := p.expect(tokRBracket, "']' after ARRAY[...]"); err != nil {
+			p.opScratch = p.opScratch[:start]
+			return nil, err
+		}
+		if err := p.consumeOptionalArrayCast(); err != nil {
+			p.opScratch = p.opScratch[:start]
 			return nil, err
 		}
 		if err := p.expect(tokRParen, "')' after ANY/ALL(...)"); err != nil {
+			p.opScratch = p.opScratch[:start]
 			return nil, err
 		}
 		list := p.ops.allocDirty(len(p.opScratch) - start)
@@ -1354,6 +1449,119 @@ func (p *Parser) parsePathArrayQuantTail(agg AggKind, path *PathExpr, op CmpOp, 
 		return nil, newFeatureNotSupportedError(p.lx.src, opPos, "only = ANY(current_schemas(...)) and <> ALL(current_schemas(...)) are supported")
 	}
 	return nil, newFeatureNotSupportedError(p.lx.src, opPos, "expected ARRAY[...] inside path <op> ANY/ALL(...)")
+}
+
+// parseArrayElementOperand parses one literal or placeholder inside an
+// ARRAY[...] constructor, accepting PostgreSQL pg_dump element casts such as
+// 'em_vigor'::text or ('em_vigor'::text).
+func (p *Parser) parseArrayElementOperand() (Operand, error) {
+	var val Operand
+	var err error
+	if p.tok.kind == tokLParen {
+		p.advance()
+		val, err = p.parseArrayElementOperand()
+		if err != nil {
+			return Operand{}, err
+		}
+		if err := p.expect(tokRParen, "')' after ARRAY element"); err != nil {
+			return Operand{}, err
+		}
+	} else {
+		val, err = p.parseOperand()
+		if err != nil {
+			return Operand{}, err
+		}
+	}
+	for p.tok.kind == tokDoubleColon {
+		castPos := p.tok.pos
+		p.advance() // '::'
+		if p.tok.kind != tokIdent {
+			return Operand{}, newFeatureNotSupportedError(p.lx.src, p.tok.pos, "expected a type name after '::'")
+		}
+		target, ok := scalarCastTargetOf(p.tok.text)
+		if !ok {
+			return Operand{}, newFeatureNotSupportedError(p.lx.src, p.tok.pos, "unsupported ARRAY element cast target "+p.tok.text)
+		}
+		// Accept PostgreSQL's pg_dump spelling `::character varying`.
+		isChar := equalFoldASCII(p.tok.text, "character")
+		p.advance()
+		if isChar && p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "varying") {
+			p.advance()
+		}
+		if p.tok.kind == tokLParen || p.tok.kind == tokLBracket || p.tok.kind == tokDot {
+			return Operand{}, newFeatureNotSupportedError(p.lx.src, p.tok.pos, "cast type modifiers, arrays, collations, and qualified targets are not supported on ARRAY elements")
+		}
+		val, err = p.foldArrayElementCast(val, target, castPos)
+		if err != nil {
+			return Operand{}, err
+		}
+	}
+	return val, nil
+}
+
+func (p *Parser) foldArrayElementCast(val Operand, target ScalarCastTarget, castPos int) (Operand, error) {
+	if val.Kind == OperandParam {
+		return val, nil
+	}
+	switch target {
+	case ScalarCastText:
+		switch val.Kind {
+		case OperandString:
+			return val, nil
+		case OperandNumber:
+			return Operand{Kind: OperandString, Text: val.Text, Pos: val.Pos}, nil
+		case OperandBool:
+			text := "false"
+			if val.Bool {
+				text = "true"
+			}
+			return Operand{Kind: OperandString, Text: text, Pos: val.Pos}, nil
+		}
+	case ScalarCastNumeric:
+		if val.Kind == OperandNumber {
+			return val, nil
+		}
+	case ScalarCastBoolean:
+		switch val.Kind {
+		case OperandBool:
+			return val, nil
+		case OperandString:
+			b, ok := pginput.Boolean(val.Text)
+			if !ok {
+				return Operand{}, newInvalidTextRepresentationError(p.lx.src, val.Pos, "boolean", "invalid input syntax for type boolean")
+			}
+			return Operand{Kind: OperandBool, Bool: b, Pos: val.Pos}, nil
+		}
+	case ScalarCastJSON:
+		if val.Kind == OperandString || val.Kind == OperandJSON {
+			return Operand{Kind: OperandJSON, Text: val.Text, Pos: val.Pos}, nil
+		}
+	}
+	return Operand{}, newFeatureNotSupportedError(p.lx.src, castPos, "this ARRAY element cast requires scalar evaluation")
+}
+
+// consumeOptionalArrayCast consumes an optional PostgreSQL `::<type>[]` suffix
+// after an ARRAY[...] literal (for example `ARRAY['a'::text]::text[]`).
+func (p *Parser) consumeOptionalArrayCast() error {
+	if p.tok.kind != tokDoubleColon {
+		return nil
+	}
+	p.advance() // '::'
+	if p.tok.kind != tokIdent {
+		return p.errHere("expected array type name after '::'")
+	}
+	if _, ok := scalarCastTargetOf(p.tok.text); !ok {
+		return newFeatureNotSupportedError(p.lx.src, p.tok.pos, "unsupported array cast target "+p.tok.text)
+	}
+	isChar := equalFoldASCII(p.tok.text, "character")
+	p.advance()
+	if isChar && p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "varying") {
+		p.advance()
+	}
+	if err := p.expect(tokLBracket, "'[' for array cast target"); err != nil {
+		return err
+	}
+	return p.expect(tokRBracket, "']' for array cast target")
 }
 
 // parsePathRegexTail lowers Path ~ / ~* / !~ / !~* Pattern into a first-class
@@ -2175,14 +2383,16 @@ func (p *Parser) parseScalarBetweenTail(
 	return out, nil
 }
 
-// parseContainsTail parses '@>' and the JSON document that follows it.
+// parseContainsTail parses '@>' and its right-hand operand.
 // It accepts PostgreSQL single-quoted JSON literals ('{"a":1}' with optional
-// ::json/::jsonb cast), '?' placeholders (with optional ::json/::jsonb cast),
-// and the dialect's unquoted raw JSON literal form ({"a":1}).
+// ::json/::jsonb cast), DATERANGE containment ('[2020-01-01,2021-01-01)'::daterange
+// and DATE '2018-06-15'), ARRAY[...] constant containment literals, '?'
+// placeholders, and the dialect's unquoted raw JSON literal form ({"a":1}).
 func (p *Parser) parseContainsTail(agg AggKind, path *PathExpr, pos int) (*Expr, error) {
 	if agg != AggNone {
 		return nil, p.errHere("containment does not apply to an aggregate, whose result is a number")
 	}
+	opPos := p.tok.pos
 	// The current token is '@>', so the lexer's position sits right after '@>'.
 	i := p.lx.pos
 	for i < len(p.lx.src) && isJSONSpace(p.lx.src[i]) {
@@ -2208,8 +2418,16 @@ func (p *Parser) parseContainsTail(agg AggKind, path *PathExpr, pos int) (*Expr,
 		default:
 			return nil, p.errHere("expected a JSON document after '@>'")
 		}
-		if err := p.consumeOptionalJSONTypecast(); err != nil {
+		isDateRange, err := p.consumeOptionalContainsTypecast()
+		if err != nil {
 			return nil, err
+		}
+		if isDateRange {
+			rhsVal := val
+			if rhsVal.Kind == OperandJSON {
+				rhsVal.Kind = OperandString
+			}
+			return p.buildDateRangeContainsPredicate("daterange_contains_range", path, rhsVal, pos, opPos), nil
 		}
 		e := p.exprs.one()
 		*e = Expr{
@@ -2217,6 +2435,68 @@ func (p *Parser) parseContainsTail(agg AggKind, path *PathExpr, pos int) (*Expr,
 			Value: val,
 		}
 		return e, nil
+	}
+	if i < len(p.lx.src) && (p.lx.src[i] == 'D' || p.lx.src[i] == 'd') {
+		peek := p.lx
+		t1 := peek.next()
+		t2 := peek.next()
+		if t1.kind == tokIdent && equalFoldASCII(t1.text, "DATE") && t2.kind == tokString {
+			p.advance() // DATE
+			p.advance() // 'YYYY-MM-DD'
+			dateVal := Operand{Kind: OperandString, Text: p.internToken(p.tok), Pos: p.tok.pos}
+			p.advance()
+			return p.buildDateRangeContainsPredicate("daterange_contains_date", path, dateVal, pos, opPos), nil
+		}
+	}
+	if i < len(p.lx.src) && (p.lx.src[i] == 'A' || p.lx.src[i] == 'a') {
+		peek := p.lx
+		t1 := peek.next()
+		t2 := peek.next()
+		if t1.kind == tokIdent && equalFoldASCII(t1.text, "ARRAY") && t2.kind == tokLBracket {
+			p.advance() // ARRAY
+			arrPos := p.tok.pos
+			p.advance() // '['
+			p.advance() // first element or ']'
+			start := len(p.opScratch)
+			if p.tok.kind != tokRBracket {
+				for {
+					v, err := p.parseArrayElementOperand()
+					if err != nil {
+						p.opScratch = p.opScratch[:start]
+						return nil, err
+					}
+					if v.Kind == OperandParam {
+						p.opScratch = p.opScratch[:start]
+						return nil, newFeatureNotSupportedError(p.lx.src, v.Pos, "parameterized ARRAY[...] operands after '@>' are not supported")
+					}
+					p.opScratch = append(p.opScratch, v)
+					if len(p.opScratch)-start > maxClauseItems {
+						p.opScratch = p.opScratch[:start]
+						return nil, p.errfHere("an ARRAY literal may hold at most %d items", maxClauseItems)
+					}
+					if p.tok.kind != tokComma {
+						break
+					}
+					p.advance()
+				}
+			}
+			if err := p.expect(tokRBracket, "']' after ARRAY[...]"); err != nil {
+				p.opScratch = p.opScratch[:start]
+				return nil, err
+			}
+			if err := p.consumeOptionalArrayCast(); err != nil {
+				p.opScratch = p.opScratch[:start]
+				return nil, err
+			}
+			jsonArray := p.encodeOperandsAsJSONArray(p.opScratch[start:])
+			p.opScratch = p.opScratch[:start]
+			e := p.exprs.one()
+			*e = Expr{
+				Kind: ExprContains, Column: -1, Path: path, Pos: pos,
+				Value: Operand{Kind: OperandJSON, Text: jsonArray, Pos: arrPos},
+			}
+			return e, nil
+		}
 	}
 	// Unquoted raw JSON document: read straight from source rather than
 	// reassembling from SQL tokens, preserving exact-decimal spelling.
@@ -2234,27 +2514,103 @@ func (p *Parser) parseContainsTail(agg AggKind, path *PathExpr, pos int) (*Expr,
 	return e, nil
 }
 
-// consumeOptionalJSONTypecast consumes an optional ::json or ::jsonb (with
-// optional pg_catalog. qualification) following a JSONB containment operand.
-func (p *Parser) consumeOptionalJSONTypecast() error {
+func (p *Parser) buildDateRangeContainsPredicate(fnName string, path *PathExpr, rhs Operand, pos, opPos int) *Expr {
+	fn := p.newScalar(ScalarFunc, opPos)
+	fn.Value = Operand{Kind: OperandString, Text: fnName, Pos: opPos}
+	left := p.scalarFromColumn(ResultColumn{Path: path, Pos: pos})
+	right := p.newScalar(ScalarLiteral, rhs.Pos)
+	right.Value = rhs
+	arms := p.scalarState().whenRuns.allocDirty(2)
+	arms[0] = ScalarWhen{Result: left, Pos: left.Pos}
+	arms[1] = ScalarWhen{Result: right, Pos: right.Pos}
+	fn.Whens = arms
+	node := p.exprs.one()
+	*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: fn, Pos: pos}
+	return node
+}
+
+func (p *Parser) encodeOperandsAsJSONArray(ops []Operand) string {
+	p.tmp = append(p.tmp[:0], '[')
+	for i, op := range ops {
+		if i > 0 {
+			p.tmp = append(p.tmp, ',')
+		}
+		switch op.Kind {
+		case OperandString:
+			p.tmp = appendJSONQuotedString(p.tmp, op.Text)
+		case OperandNumber, OperandJSON:
+			p.tmp = append(p.tmp, op.Text...)
+		case OperandBool:
+			if op.Bool {
+				p.tmp = append(p.tmp, "true"...)
+			} else {
+				p.tmp = append(p.tmp, "false"...)
+			}
+		default:
+			p.tmp = append(p.tmp, "null"...)
+		}
+	}
+	p.tmp = append(p.tmp, ']')
+	return p.internString(string(p.tmp))
+}
+
+func appendJSONQuotedString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '"', '\\':
+			dst = append(dst, '\\', c)
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			if c < 0x20 {
+				const hex = "0123456789abcdef"
+				dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
+			} else {
+				dst = append(dst, c)
+			}
+		}
+	}
+	return append(dst, '"')
+}
+
+// consumeOptionalContainsTypecast consumes an optional ::json, ::jsonb, or
+// ::daterange (with optional pg_catalog. qualification) following a '@>' operand.
+func (p *Parser) consumeOptionalContainsTypecast() (bool, error) {
+	isDateRange := false
 	for p.tok.kind == tokDoubleColon {
 		p.advance() // '::'
 		if p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "pg_catalog") {
 			p.advance()
 			if err := p.expect(tokDot, "'.' after pg_catalog"); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if p.tok.kind != tokIdent {
-			return p.errHere("expected JSON or JSONB type name after '::'")
+			return false, p.errHere("expected JSON, JSONB, or DATERANGE type name after '::'")
+		}
+		if equalFoldASCII(p.tok.text, "daterange") {
+			isDateRange = true
+			p.advance()
+			continue
 		}
 		target, ok := scalarCastTargetOf(p.tok.text)
 		if !ok || target != ScalarCastJSON {
-			return p.errfHere("containment '@>' operand cast must be JSON or JSONB, not %q", p.tok.text)
+			return false, p.errfHere("containment '@>' operand cast must be JSON, JSONB, or DATERANGE, not %q", p.tok.text)
 		}
+		isDateRange = false
 		p.advance()
 	}
-	return nil
+	return isDateRange, nil
 }
 
 func comparisonOp(k tokenKind) (CmpOp, bool) {

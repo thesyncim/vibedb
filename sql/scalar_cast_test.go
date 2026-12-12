@@ -105,7 +105,7 @@ func TestScalarCastUnsupportedTargetsAndFormsArePositioned0A000(t *testing.T) {
 		{`SELECT CAST(a AS "text") FROM docs`, `"text"`},
 		{`SELECT a::numeric(10, 2) FROM docs`, "(10"},
 		{`SELECT a::"text" FROM docs`, `"text"`},
-		{`SELECT a::text[] FROM docs`, "["},
+		{`SELECT a::text[1] FROM docs`, "["},
 		{`SELECT a::public.text FROM docs`, "public"},
 	}
 	for _, test := range tests {

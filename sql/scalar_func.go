@@ -47,6 +47,8 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "concat", true
 		case equalFoldASCII(s, "concat_ws"):
 			return "concat_ws", true
+		case equalFoldASCII(s, "cosine_distance"):
+			return "cosine_distance", true
 		case equalFoldASCII(s, "current_database"):
 			return "current_database", true
 		case equalFoldASCII(s, "current_date"):
@@ -63,8 +65,21 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "currval", true
 		}
 	case 'd':
-		if equalFoldASCII(s, "date_trunc") {
+		switch {
+		case equalFoldASCII(s, "date_trunc"):
 			return "date_trunc", true
+		case equalFoldASCII(s, "daterange"):
+			return "daterange", true
+		case equalFoldASCII(s, "daterange_contains_date"):
+			return "daterange_contains_date", true
+		case equalFoldASCII(s, "daterange_contains_range"):
+			return "daterange_contains_range", true
+		case equalFoldASCII(s, "daterange_overlaps"):
+			return "daterange_overlaps", true
+		case equalFoldASCII(s, "dmetaphone"):
+			return "dmetaphone", true
+		case equalFoldASCII(s, "dmetaphone_alt"):
+			return "dmetaphone_alt", true
 		}
 	case 'e':
 		switch {
@@ -85,8 +100,13 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "gen_random_uuid", true
 		}
 	case 'i':
-		if equalFoldASCII(s, "initcap") {
+		switch {
+		case equalFoldASCII(s, "initcap"):
 			return "initcap", true
+		case equalFoldASCII(s, "inner_product"):
+			return "inner_product", true
+		case equalFoldASCII(s, "isempty"):
+			return "isempty", true
 		}
 	case 'j':
 		switch {
@@ -127,12 +147,20 @@ func builtinScalarFuncName(tok token) (string, bool) {
 		}
 	case 'l':
 		switch {
+		case equalFoldASCII(s, "l1_distance"):
+			return "l1_distance", true
+		case equalFoldASCII(s, "l2_distance"):
+			return "l2_distance", true
 		case equalFoldASCII(s, "lastval"):
 			return "lastval", true
 		case equalFoldASCII(s, "left"):
 			return "left", true
 		case equalFoldASCII(s, "length"):
 			return "length", true
+		case equalFoldASCII(s, "levenshtein"):
+			return "levenshtein", true
+		case equalFoldASCII(s, "levenshtein_less_equal"):
+			return "levenshtein_less_equal", true
 		case equalFoldASCII(s, "ln"):
 			return "ln", true
 		case equalFoldASCII(s, "log"):
@@ -141,6 +169,8 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "log10", true
 		case equalFoldASCII(s, "lower"):
 			return "lower", true
+		case equalFoldASCII(s, "lower_inf"):
+			return "lower_inf", true
 		case equalFoldASCII(s, "lpad"):
 			return "lpad", true
 		case equalFoldASCII(s, "ltrim"):
@@ -217,8 +247,14 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "session_user", true
 		case equalFoldASCII(s, "setval"):
 			return "setval", true
+		case equalFoldASCII(s, "show_trgm"):
+			return "show_trgm", true
 		case equalFoldASCII(s, "sign"):
 			return "sign", true
+		case equalFoldASCII(s, "similarity"):
+			return "similarity", true
+		case equalFoldASCII(s, "soundex"):
+			return "soundex", true
 		case equalFoldASCII(s, "split_part"):
 			return "split_part", true
 		case equalFoldASCII(s, "sqrt"):
@@ -238,6 +274,8 @@ func builtinScalarFuncName(tok token) (string, bool) {
 		}
 	case 't':
 		switch {
+		case equalFoldASCII(s, "to_char"):
+			return "to_char", true
 		case equalFoldASCII(s, "to_json"):
 			return "to_json", true
 		case equalFoldASCII(s, "to_jsonb"):
@@ -250,12 +288,26 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "trunc", true
 		}
 	case 'u':
-		if equalFoldASCII(s, "upper") {
+		switch {
+		case equalFoldASCII(s, "unaccent"):
+			return "unaccent", true
+		case equalFoldASCII(s, "upper"):
 			return "upper", true
+		case equalFoldASCII(s, "upper_inf"):
+			return "upper_inf", true
 		}
 	case 'v':
-		if equalFoldASCII(s, "version") {
+		switch {
+		case equalFoldASCII(s, "vector_dims"):
+			return "vector_dims", true
+		case equalFoldASCII(s, "vector_norm"):
+			return "vector_norm", true
+		case equalFoldASCII(s, "version"):
 			return "version", true
+		}
+	case 'w':
+		if equalFoldASCII(s, "word_similarity") {
+			return "word_similarity", true
 		}
 	}
 	return "", false

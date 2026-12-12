@@ -245,9 +245,13 @@ type ColumnDef struct {
 	// floating-point (DOUBLE PRECISION, FLOAT, REAL).
 	ExactNumeric bool
 	// SQLType records specialized PostgreSQL type names (DATE, TIME, TIMESTAMP,
-	// TIMESTAMPTZ, UUID, BYTEA, NUMERIC) for native pgwire OID emission and
-	// pg_catalog introspection. Empty for ordinary JSON/TEXT/INTEGER/BOOL/FLOAT.
+	// TIMESTAMPTZ, UUID, BYTEA, NUMERIC, DATERANGE, TSVECTOR, VECTOR) for native
+	// pgwire OID emission and pg_catalog introspection. Empty for ordinary
+	// JSON/TEXT/INTEGER/BOOL/FLOAT.
 	SQLType string
+	// VectorDim records the declared dimension N for VECTOR(N) columns, or 0
+	// when unbounded or not a vector column.
+	VectorDim int
 	// Required makes the path's absence a violation. It comes from NOT NULL and
 	// from PRIMARY KEY. Note that absence and null are one value in this
 	// engine, so Required means "present and not null" and a column declared
@@ -346,19 +350,51 @@ const (
 	AlterRenameConstraint
 )
 
+// AlterTableOp describes one sub-action in a single- or multi-action
+// ALTER TABLE statement (e.g. ALTER TABLE t ADD COLUMN a TEXT, DROP COLUMN b).
+type AlterTableOp struct {
+	Action        AlterTableAction
+	Column        ColumnDef
+	ForeignKey    *ForeignKeyDef
+	UniqueColumns []*PathExpr
+	OldName       string
+	NewName       string
+	UsingExpr     *ScalarExpr
+	UsingSQL      string
+	IfNotExists   bool
+	IfExists      bool
+	Pos           int
+}
+
 // An AlterTableStmt alters an existing table's schema or metadata.
+// Single-action top-level fields mirror Actions[0] so existing consumers
+// continue to work unchanged; multi-action ALTER TABLE statements populate
+// every sub-action in Actions in source order.
 type AlterTableStmt struct {
-	Action      AlterTableAction
-	Table       string
-	Column      ColumnDef
-	ForeignKey  *ForeignKeyDef
-	OldName     string
-	NewName     string
-	UsingExpr   *ScalarExpr
-	UsingSQL    string
-	IfNotExists bool
-	IfExists    bool
-	Pos         int
+	Action        AlterTableAction
+	Table         string
+	Column        ColumnDef
+	ForeignKey    *ForeignKeyDef
+	OldName       string
+	NewName       string
+	UsingExpr     *ScalarExpr
+	UsingSQL      string
+	IfNotExists   bool
+	IfExists      bool
+	TableIfExists bool
+	Pos           int
+	// Actions holds all sub-actions in source order (len >= 1 for a parsed ALTER TABLE).
+	Actions []AlterTableOp
+	// inlineAction avoids heap allocation for the common single-action case.
+	inlineAction [1]AlterTableOp
+}
+
+// IndexStorageParam records one key = value option from a CREATE INDEX ... WITH (...)
+// clause (for example m = 16, ef_construction = 64).
+type IndexStorageParam struct {
+	Name  string
+	Value string
+	Pos   int
 }
 
 // A CreateIndexStmt is one parsed CREATE [UNIQUE] INDEX.
@@ -383,11 +419,19 @@ type CreateIndexStmt struct {
 	// Table is the collection indexed.
 	Table string
 	// Method names the index access method: "" is the engine's exact scalar
-	// posting index, "tin" is full-text search over one text path.
+	// posting index (including explicit USING btree), "tin" is full-text search
+	// over one text path, and "hnsw", "gin", "gist" preserve PostgreSQL access
+	// methods.
 	Method string
 	// Paths are the indexed paths in declared order. One path is a column
 	// index; several form an order-sensitive compound key.
 	Paths []*PathExpr
+	// OpClasses holds optional per-path PostgreSQL operator class names
+	// (for example "vector_cosine_ops", "gin_trgm_ops"), parallel to Paths,
+	// or nil when no operator class was written.
+	OpClasses []string
+	// WithParams holds optional storage parameters from WITH (k = v, ...).
+	WithParams []IndexStorageParam
 	// Include holds optional covering INCLUDE (...) paths.
 	Include []*PathExpr
 	// Where holds an optional partial-index WHERE predicate.

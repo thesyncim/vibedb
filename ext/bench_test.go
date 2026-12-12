@@ -7,7 +7,10 @@ import (
 func setupBenchManager(b *testing.B) *Manager {
 	b.Helper()
 	m := NewManager()
-	for _, name := range []string{"uuid-ossp", "pgcrypto", "citext", "pg_trgm", "vector", "pg_stat_statements"} {
+	for _, name := range []string{
+		"uuid-ossp", "pgcrypto", "citext", "pg_trgm", "vector", "pg_stat_statements",
+		"unaccent", "fuzzystrmatch", "daterange", "pg_compat_format",
+	} {
 		if err := m.CreateExtension(name, CreateOptions{}); err != nil {
 			b.Fatal(err)
 		}
@@ -240,6 +243,216 @@ func BenchmarkVectorBatchCosine256x384(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if err := m.EvalBatch("cosine_distance", rows, inputs, &out); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkUnaccentASCII(b *testing.B) {
+	m := setupBenchManager(b)
+	def, _ := m.LookupScalar("unaccent")
+	dst := make([]byte, 0, 256)
+	args := []Arg{TextArg([]byte("Decreto-Lei n. 10/2024 - Codigo Civil Portugues - Artigo 830 execucao especifica"))}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		dst, _, _, err = def.Func.EvalInto(dst[:0], args)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkUnaccentPortugueseUTF8(b *testing.B) {
+	m := setupBenchManager(b)
+	def, _ := m.LookupScalar("unaccent")
+	dst := make([]byte, 0, 256)
+	args := []Arg{TextArg([]byte("Constituição da República Portuguesa — Acórdão do STJ: execução específica, procuração, ação, revogação, férias judiciais"))}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		dst, _, _, err = def.Func.EvalInto(dst[:0], args)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkUnaccentBatch256(b *testing.B) {
+	m := setupBenchManager(b)
+	const rows = 256
+	vals := make([]string, rows)
+	for i := range vals {
+		vals[i] = "Acórdão do STJ: execução específica de contrato-promessa com sinal e procuração"
+	}
+	col := buildTestTextBatchColumn(vals)
+	inputs := []BatchColumn{col}
+	var out BatchOutput
+	_ = m.EvalBatch("unaccent", rows, inputs, &out)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := m.EvalBatch("unaccent", rows, inputs, &out); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkLevenshteinASCII(b *testing.B) {
+	m := setupBenchManager(b)
+	def, _ := m.LookupScalar("levenshtein")
+	dst := make([]byte, 0, 16)
+	args := []Arg{TextArg([]byte("procuracao")), TextArg([]byte("procurcao"))}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		dst, _, _, err = def.Func.EvalInto(dst[:0], args)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkLevenshteinUTF8(b *testing.B) {
+	m := setupBenchManager(b)
+	def, _ := m.LookupScalar("levenshtein")
+	dst := make([]byte, 0, 16)
+	args := []Arg{TextArg([]byte("constituição")), TextArg([]byte("constituicao"))}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		dst, _, _, err = def.Func.EvalInto(dst[:0], args)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkLevenshteinLessEqual(b *testing.B) {
+	m := setupBenchManager(b)
+	def, _ := m.LookupScalar("levenshtein_less_equal")
+	dst := make([]byte, 0, 16)
+	args := []Arg{TextArg([]byte("responsabilidade")), TextArg([]byte("responsabilidde")), Int64Arg(2)}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		dst, _, _, err = def.Func.EvalInto(dst[:0], args)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkLevenshteinSoundexAndDMetaphone(b *testing.B) {
+	m := setupBenchManager(b)
+	snd, _ := m.LookupScalar("soundex")
+	dm, _ := m.LookupScalar("dmetaphone")
+	dst := make([]byte, 0, 16)
+	args := []Arg{TextArg([]byte("Constituição"))}
+	b.Run("Soundex", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var err error
+			dst, _, _, err = snd.Func.EvalInto(dst[:0], args)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("DMetaphone", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var err error
+			dst, _, _, err = dm.Func.EvalInto(dst[:0], args)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkDateRangeContainsDate(b *testing.B) {
+	m := setupBenchManager(b)
+	def, _ := m.LookupScalar("daterange_contains_date")
+	dst := make([]byte, 0, 16)
+	args := []Arg{TextArg([]byte("[2018-01-01,2025-01-01)")), TextArg([]byte("2020-06-15"))}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		dst, _, _, err = def.Func.EvalInto(dst[:0], args)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDateRangeOverlaps(b *testing.B) {
+	m := setupBenchManager(b)
+	def, _ := m.LookupScalar("daterange_overlaps")
+	dst := make([]byte, 0, 16)
+	args := []Arg{TextArg([]byte("[2018-01-01,2025-01-01)")), TextArg([]byte("[2020-06-01,)"))}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		dst, _, _, err = def.Func.EvalInto(dst[:0], args)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDateRangeCanonicalize(b *testing.B) {
+	m := setupBenchManager(b)
+	def, _ := m.LookupScalar("daterange")
+	dst := make([]byte, 0, 32)
+	args := []Arg{TextArg([]byte("2020-01-01")), TextArg([]byte("2024-12-31")), TextArg([]byte("[]"))}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		dst, _, _, err = def.Func.EvalInto(dst[:0], args)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkToCharISODate(b *testing.B) {
+	m := setupBenchManager(b)
+	def, _ := m.LookupScalar("to_char")
+	dst := make([]byte, 0, 64)
+	args := []Arg{TextArg([]byte("2024-03-15")), TextArg([]byte("YYYY-MM-DD"))}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		dst, _, _, err = def.Func.EvalInto(dst[:0], args)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkToCharFullTimestamp(b *testing.B) {
+	m := setupBenchManager(b)
+	def, _ := m.LookupScalar("to_char")
+	dst := make([]byte, 0, 64)
+	args := []Arg{TextArg([]byte("2026-12-12T15:04:05.123456Z")), TextArg([]byte("Dy, DD Mon YYYY HH24:MI:SS TZ"))}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		dst, _, _, err = def.Func.EvalInto(dst[:0], args)
+		if err != nil {
 			b.Fatal(err)
 		}
 	}
