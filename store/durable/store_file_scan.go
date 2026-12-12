@@ -1007,9 +1007,11 @@ func (s *Snapshot) rangePrimaryMasks(
 			continue
 		}
 		var (
-			page  []byte
-			lease storeio.PageLease
-			err   error
+			page    []byte
+			header  storeio.PageHeader
+			payload []byte
+			lease   storeio.PageLease
+			err     error
 		)
 		if group.route.Ref.Generation <= state.root.Generation {
 			lease, err = router.AcquireLeaf(s.collection.cache, group.route)
@@ -1017,6 +1019,8 @@ func (s *Snapshot) rangePrimaryMasks(
 				return scratch, err
 			}
 			page = lease.Page()
+			header = lease.Header()
+			payload = lease.Payload()
 		} else {
 			if !rooted {
 				if err = storeio.InitPrimaryGraphCursor(
@@ -1036,6 +1040,7 @@ func (s *Snapshot) rangePrimaryMasks(
 				}
 				if bucket == group.bucket {
 					page = rootedPage
+					_, header, payload, _ = cursor.CurrentUnifiedLeafHeaderPayload()
 					break
 				}
 				if err = cursor.NextLeaf(); err != nil {
@@ -1046,7 +1051,7 @@ func (s *Snapshot) rangePrimaryMasks(
 		if state.root.Generation > state.root.PrimaryRoot.Generation &&
 			s.collection.primaryUnifiedOverlay.pendingBucket(group.bucket) {
 			scratch, err = s.rangePrimaryOverlayMaskedLeaf(
-				page, group.bucket, bounds, group.selected,
+				header, payload, group.bucket, bounds, group.selected,
 				lower, upper, lowerExclusive, scratch, fn,
 			)
 		} else {
@@ -1094,7 +1099,8 @@ func (s *Snapshot) rangePrimaryMasks(
 // newer publication, but an older snapshot must consume only records visible at
 // its own cut.
 func (s *Snapshot) rangePrimaryOverlayMaskedLeaf(
-	page []byte,
+	header storeio.PageHeader,
+	payload []byte,
 	bucket storeio.BucketID,
 	bounds storeio.CommonPrimaryLeafBounds,
 	selected [4]uint64,
@@ -1103,8 +1109,8 @@ func (s *Snapshot) rangePrimaryOverlayMaskedLeaf(
 	scratch []byte,
 	fn func(row store.Location, key, value []byte) error,
 ) ([]byte, error) {
-	stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-		page, s.state.root.StoreID, bucket,
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+		header, payload, s.state.root.StoreID, bucket,
 	)
 	if !ok {
 		return scratch, storeio.ErrCommonPrimaryLeafCorrupt

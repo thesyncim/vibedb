@@ -62,70 +62,59 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 	if v == nil {
 		return nil
 	}
+	header, payload, err := storeio.OpenPage(page)
+	if err != nil {
+		return err
+	}
+	return v.validateLoaded(header, payload, ref)
+}
+
+func (v *fileStorePageValidator) validateLoaded(header storeio.PageHeader, payload []byte, ref storeio.PageRef) error {
+	if v == nil {
+		return nil
+	}
 	switch ref.Kind {
 	case storeio.PageOverflow:
-		_, err := storeio.OpenOverflowPage(
-			page, v.fileEnd.Load(), v.nextLogicalID.Load(), v.pageSize,
+		_, err := storeio.AdmittedCachedOverflowPage(
+			header, payload, v.fileEnd.Load(), v.nextLogicalID.Load(), v.pageSize,
 		)
 		return err
 	case storeio.PageFreeImage:
-		_, err := storeio.OpenFreeImagePage(
-			page, v.fileEnd.Load(), v.nextLogicalID.Load(),
+		return storeio.ValidateFreeImagePageLoaded(
+			header, payload, v.fileEnd.Load(), v.nextLogicalID.Load(),
 		)
-		return err
 	case storeio.PageFreeDelta:
-		_, err := storeio.OpenFreeDeltaPage(
-			page, v.fileEnd.Load(), v.nextLogicalID.Load(),
+		return storeio.ValidateFreeDeltaPageLoaded(
+			header, payload, v.fileEnd.Load(), v.nextLogicalID.Load(),
 		)
-		return err
 	case storeio.PageFreeIndex:
-		_, err := storeio.OpenFreeIndexPage(
-			page, v.fileEnd.Load(), v.nextLogicalID.Load(),
+		return storeio.ValidateFreeIndexPageLoaded(
+			header, payload, v.fileEnd.Load(), v.nextLogicalID.Load(),
 		)
-		return err
 	case storeio.PagePrimaryCatalog:
-		header, _, err := storeio.OpenPage(page)
-		if err != nil {
-			return err
-		}
-		_, err = storeio.OpenGlobalTabletCatalogNode(
-			page, ref, storeio.GlobalTabletCatalogBounds{
+		return storeio.ValidateGlobalTabletCatalogNodeLoaded(
+			header, payload, ref, storeio.GlobalTabletCatalogBounds{
 				StoreID: header.StoreID, SelectedRootGeneration: v.generation.Load(),
 				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
 			},
 		)
-		return err
 	case storeio.PagePrimaryLocator:
-		header, _, err := storeio.OpenPage(page)
-		if err != nil {
-			return err
-		}
-		_, err = storeio.OpenGlobalTabletCatalogLocator(
-			page, ref, storeio.GlobalTabletCatalogBounds{
+		return storeio.ValidateGlobalTabletCatalogLocatorLoaded(
+			header, payload, ref, storeio.GlobalTabletCatalogBounds{
 				StoreID: header.StoreID, SelectedRootGeneration: v.generation.Load(),
 				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
 			},
 		)
-		return err
 	case storeio.PageTabletRoute:
-		header, _, err := storeio.OpenPage(page)
-		if err != nil {
-			return err
-		}
-		_, err = storeio.OpenGlobalTabletCatalogTabletRoot(
-			page, ref, storeio.GlobalTabletCatalogBounds{
+		return storeio.ValidateGlobalTabletCatalogTabletRootLoaded(
+			header, payload, ref, storeio.GlobalTabletCatalogBounds{
 				StoreID: header.StoreID, SelectedRootGeneration: v.generation.Load(),
 				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
 			},
 		)
-		return err
 	case storeio.PagePrimaryAnchor:
-		header, _, err := storeio.OpenPage(page)
-		if err != nil {
-			return err
-		}
-		return storeio.ValidateGlobalTabletCatalogAnchor(
-			page, ref, storeio.GlobalTabletCatalogBounds{
+		return storeio.ValidateGlobalTabletCatalogAnchorLoaded(
+			header, payload, ref, storeio.GlobalTabletCatalogBounds{
 				StoreID: header.StoreID, SelectedRootGeneration: v.generation.Load(),
 				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
 			},
@@ -136,10 +125,6 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 			return fmt.Errorf("%w: primary leaf identity",
 				storeio.ErrPageCacheReference)
 		}
-		header, _, err := storeio.OpenPage(page)
-		if err != nil {
-			return err
-		}
 		bucket := storeio.BucketID(
 			ref.LogicalID - storeio.PrimaryLeafLogicalIDBase,
 		)
@@ -147,17 +132,15 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 			FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
 			AllocationQuantum: v.pageSize,
 		}
-		switch storeio.PrimaryLeafClass(page) {
+		switch storeio.PrimaryLeafClassPayload(payload) {
 		case storeio.CommonPrimaryLeafCompact:
-			_, err = storeio.OpenCompactPrimaryStripe(
-				page, header.StoreID, bucket, ref, v.generation.Load(), leafBounds,
+			return storeio.ValidateCompactPrimaryStripeLoaded(
+				header, payload, header.StoreID, bucket, ref, v.generation.Load(), leafBounds,
 			)
-			return err
 		case storeio.CommonPrimaryLeafColumnar:
-			_, err = storeio.OpenColumnarPrimaryLeaf(
-				page, header.StoreID, bucket, ref, v.generation.Load(), leafBounds,
+			return storeio.ValidateColumnarPrimaryLeafLoaded(
+				header, payload, header.StoreID, bucket, ref, v.generation.Load(), leafBounds,
 			)
-			return err
 		default:
 			return fmt.Errorf(
 				"%w: unsupported primary leaf class",
@@ -165,10 +148,6 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 			)
 		}
 	case storeio.PagePrimaryExactRoot:
-		header, payload, err := storeio.OpenPage(page)
-		if err != nil {
-			return err
-		}
 		highWater := v.indexHighWater.Load()
 		indexCount := highWater
 		if len(payload) >= 8 {
@@ -176,8 +155,8 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 				indexCount = declared
 			}
 		}
-		_, err = storeio.OpenPrimaryExactRootPage(
-			page, ref, storeio.PrimaryExactIndexBounds{
+		return storeio.ValidatePrimaryExactRootPageLoaded(
+			header, payload, ref, storeio.PrimaryExactIndexBounds{
 				StoreID: header.StoreID, Generation: v.generation.Load(),
 				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
 				AllocationQuantum: v.pageSize,
@@ -185,14 +164,9 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 				IndexCount:        indexCount,
 			},
 		)
-		return err
 	case storeio.PagePrimaryExactLeaf:
-		header, _, err := storeio.OpenPage(page)
-		if err != nil {
-			return err
-		}
-		_, err = storeio.OpenPrimaryExactLeafPage(
-			page, ref, storeio.PrimaryExactIndexBounds{
+		return storeio.ValidatePrimaryExactLeafPageLoaded(
+			header, payload, ref, storeio.PrimaryExactIndexBounds{
 				StoreID: header.StoreID, Generation: v.generation.Load(),
 				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
 				AllocationQuantum: v.pageSize,
@@ -200,14 +174,9 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 				IndexCount:        v.indexHighWater.Load(),
 			},
 		)
-		return err
 	case storeio.PagePrimaryExactCatalog:
-		header, _, err := storeio.OpenPage(page)
-		if err != nil {
-			return err
-		}
-		_, err = storeio.OpenPrimaryExactCatalogPage(
-			page, ref, storeio.PrimaryExactIndexBounds{
+		return storeio.ValidatePrimaryExactCatalogPageLoaded(
+			header, payload, ref, storeio.PrimaryExactIndexBounds{
 				StoreID: header.StoreID, Generation: v.generation.Load(),
 				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
 				AllocationQuantum: v.pageSize,
@@ -215,12 +184,7 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 				IndexCount:        v.indexHighWater.Load(),
 			},
 		)
-		return err
 	case storeio.PagePrimaryExactPack:
-		header, _, err := storeio.OpenPage(page)
-		if err != nil {
-			return err
-		}
 		bounds := storeio.PrimaryExactIndexBounds{StoreID: header.StoreID, Generation: v.generation.Load(), FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(), AllocationQuantum: v.pageSize, MaxPageSize: storeio.MaxPhysicalPageSize, IndexCount: v.indexHighWater.Load()}
 		decoder, _ := v.exactPackDecoders.Get().(*storeio.PrimaryExactPackDecoder)
 		if decoder == nil {
@@ -233,14 +197,11 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 		if err := decoder.Prepare(storeio.PrimaryExactPackMaxPayloadBytes - storeio.PrimaryExactPackHeaderBytes); err != nil {
 			return err
 		}
-		return storeio.OpenPrimaryExactPackPage(page, ref, bounds, decoder)
+		return storeio.ValidatePrimaryExactPackPageLoaded(header, payload, ref, bounds, decoder)
 	case storeio.PagePrimaryExactInventory:
-		header, _, err := storeio.OpenPage(page)
-		if err != nil {
-			return err
-		}
-		_, err = storeio.OpenPrimaryExactInventoryPage(page, ref, storeio.PrimaryExactIndexBounds{StoreID: header.StoreID, Generation: v.generation.Load(), FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(), AllocationQuantum: v.pageSize, MaxPageSize: storeio.MaxPhysicalPageSize, IndexCount: v.indexHighWater.Load()})
-		return err
+		return storeio.ValidatePrimaryExactInventoryPageLoaded(
+			header, payload, ref, storeio.PrimaryExactIndexBounds{StoreID: header.StoreID, Generation: v.generation.Load(), FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(), AllocationQuantum: v.pageSize, MaxPageSize: storeio.MaxPhysicalPageSize, IndexCount: v.indexHighWater.Load()},
+		)
 	default:
 		// validPageKind is intentionally private to storeio, so this default is
 		// also the format-evolution tripwire: adding a durable kind cannot

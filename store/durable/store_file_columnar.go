@@ -119,25 +119,62 @@ func (s *Snapshot) ScanColumnarParallel(
 		FileEnd:                state.fileEnd,
 		NextLogicalID:          state.root.NextLogicalID,
 	}
-	var routes []storeio.SegmentedTabletRouterRoute
-	if err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
-		routes = append(routes, route)
-		return nil
-	}); err != nil {
-		return err
+	var (
+		residentRoutes []storeio.ResidentPrimaryRoute
+		catalogRoutes  []storeio.SegmentedTabletRouterRoute
+		router         = c.primaryRouter.Load()
+		useRouter      bool
+	)
+	if router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
+		n := router.Len()
+		candidate := make([]storeio.ResidentPrimaryRoute, 0, n)
+		allCurrent := true
+		for rank := 0; rank < n; rank++ {
+			route, ok := router.RouteAtRank(rank)
+			if !ok {
+				return storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			if route.Ref.Generation > state.root.Generation {
+				allCurrent = false
+				break
+			}
+			candidate = append(candidate, route)
+		}
+		if allCurrent && router.Generation() == state.root.Generation {
+			residentRoutes = candidate
+			useRouter = true
+		}
 	}
-	if len(routes) == 0 {
+	if !useRouter {
+		if err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+			catalogRoutes = append(catalogRoutes, route)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	totalRoutes := len(catalogRoutes)
+	if useRouter {
+		totalRoutes = len(residentRoutes)
+	}
+	if totalRoutes == 0 {
 		return nil
 	}
-	if len(routes) == 1 {
+	decodeAt := func(idx int, dst *columnbatch.Batch, cb func(*columnbatch.Batch) error) error {
+		if useRouter {
+			return c.decodeColumnarResidentRoute(router, residentRoutes[idx], cols, dst, cb)
+		}
+		return c.decodeColumnarLeafRoute(catalogRoutes[idx], cols, dst, cb)
+	}
+	if totalRoutes == 1 {
 		dst := columnbatch.GetBatch()
 		defer columnbatch.PutBatch(dst)
-		return c.decodeColumnarLeafRoute(routes[0], cols, dst, func(b *columnbatch.Batch) error {
+		return decodeAt(0, dst, func(b *columnbatch.Batch) error {
 			return fn(0, b)
 		})
 	}
-	if workers > len(routes) {
-		workers = len(routes)
+	if workers > totalRoutes {
+		workers = totalRoutes
 	}
 	const chunkLeaves = 4
 	var (
@@ -167,15 +204,15 @@ func (s *Snapshot) ScanColumnarParallel(
 			defer columnbatch.PutBatch(dst)
 			for !stopFlag.Load() {
 				start := int(nextIdx.Add(chunkLeaves) - chunkLeaves)
-				if start >= len(routes) {
+				if start >= totalRoutes {
 					return
 				}
-				end := min(start+chunkLeaves, len(routes))
+				end := min(start+chunkLeaves, totalRoutes)
 				for i := start; i < end; i++ {
 					if stopFlag.Load() {
 						return
 					}
-					err := c.decodeColumnarLeafRoute(routes[i], cols, dst, func(b *columnbatch.Batch) error {
+					err := decodeAt(i, dst, func(b *columnbatch.Batch) error {
 						return fn(workerID, b)
 					})
 					if err != nil {
@@ -190,6 +227,20 @@ func (s *Snapshot) ScanColumnarParallel(
 	return firstErr
 }
 
+func (c *Collection) decodeColumnarResidentRoute(
+	router *storeio.ResidentPrimaryRouter,
+	route storeio.ResidentPrimaryRoute,
+	cols []int,
+	dst *columnbatch.Batch,
+	fn func(*columnbatch.Batch) error,
+) error {
+	lease, err := router.AcquireLeaf(c.cache, route)
+	if err != nil {
+		return err
+	}
+	return c.decodeColumnarLeafLease(&lease, route.Bucket, cols, dst, fn)
+}
+
 func (c *Collection) decodeColumnarLeafRoute(
 	route storeio.SegmentedTabletRouterRoute,
 	cols []int,
@@ -200,11 +251,21 @@ func (c *Collection) decodeColumnarLeafRoute(
 	if err != nil {
 		return err
 	}
-	page := lease.Page()
-	cls := storeio.PrimaryLeafClass(page)
+	return c.decodeColumnarLeafLease(&lease, route.Bucket, cols, dst, fn)
+}
+
+func (c *Collection) decodeColumnarLeafLease(
+	lease *storeio.PageLease,
+	bucket storeio.BucketID,
+	cols []int,
+	dst *columnbatch.Batch,
+	fn func(*columnbatch.Batch) error,
+) error {
+	payload := lease.Payload()
+	cls := storeio.PrimaryLeafClassPayload(payload)
 	if cls == storeio.CommonPrimaryLeafCompact {
 		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-			lease.Header(), lease.Payload(), c.storeID, route.Bucket,
+			lease.Header(), payload, c.storeID, bucket,
 		)
 		lease.Release()
 		if !ok {
@@ -220,7 +281,7 @@ func (c *Collection) decodeColumnarLeafRoute(
 		return storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
-		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
+		lease.Header(), payload, c.storeID, bucket,
 	)
 	if !ok {
 		lease.Release()
@@ -230,7 +291,7 @@ func (c *Collection) decodeColumnarLeafRoute(
 		lease.Release()
 		return nil
 	}
-	err = view.DecodeProjectedInto(dst, cols)
+	err := view.DecodeProjectedInto(dst, cols)
 	lease.Release()
 	if err != nil {
 		return err
@@ -250,88 +311,120 @@ func (c *Collection) scanColumnarAtState(
 		FileEnd:                state.fileEnd,
 		NextLogicalID:          state.root.NextLogicalID,
 	}
-	return c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
-		lease, err := c.cache.Acquire(route.Ref)
-		if err != nil {
-			return err
-		}
-		page := lease.Page()
-		cls := storeio.PrimaryLeafClass(page)
-		if cls == storeio.CommonPrimaryLeafCompact {
-			stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-				lease.Header(), lease.Payload(), c.storeID, route.Bucket,
-			)
-			lease.Release()
+	if router := c.primaryRouter.Load(); router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
+		n := router.Len()
+		for rank := 0; rank < n; rank++ {
+			route, ok := router.RouteAtRank(rank)
 			if !ok {
-				return storeio.ErrCommonPrimaryLeafCorrupt
+				return storeio.ErrSegmentedTabletRouterCorrupt
 			}
-			if stripe.Len() == 0 {
-				return nil
+			if route.Ref.Generation <= state.root.Generation {
+				if err := c.decodeColumnarResidentRoute(router, route, cols, dst, fn); err != nil {
+					return err
+				}
+				continue
 			}
-			return ErrColumnarLeafMismatch
+			// A concurrent writer updated this shared cell after our snapshot
+			// cut; resolve this rank's exact immutable leaf from state's root
+			// using the router's immutable floor key.
+			_, floor, floorOK := router.ResolveBucketFloor(route.Bucket)
+			if !floorOK {
+				return storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			rootedRoute, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, floor)
+			if err != nil {
+				return err
+			}
+			if err := c.decodeColumnarLeafRoute(rootedRoute, cols, dst, fn); err != nil {
+				return err
+			}
 		}
-		if cls != storeio.CommonPrimaryLeafColumnar {
-			lease.Release()
-			return storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
-			lease.Header(), lease.Payload(), c.storeID, route.Bucket,
-		)
-		if !ok {
-			lease.Release()
-			return storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if view.Len() == 0 {
-			lease.Release()
-			return nil
-		}
-		err = view.DecodeProjectedInto(dst, cols)
-		lease.Release()
-		if err != nil {
-			return err
-		}
-		return fn(dst)
+		return nil
+	}
+	return c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+		return c.decodeColumnarLeafRoute(route, cols, dst, fn)
 	})
 }
+
+// maxPrimaryCatalogDepth bounds the global tablet catalog hierarchy (Root ->
+// Branch -> Leaf). Any walk exceeding this bound or violating strict monotonic
+// level descent fails closed with ErrGlobalTabletCatalogCorrupt rather than
+// infinite-looping or overflowing the stack on a cyclic corrupt page.
+const maxPrimaryCatalogDepth = 3
 
 func (c *Collection) walkPrimaryCatalogLeaves(
 	rootRef storeio.PageRef,
 	catBounds storeio.GlobalTabletCatalogBounds,
 	visit func(storeio.SegmentedTabletRouterRoute) error,
 ) error {
-	if rootRef.Kind == storeio.PagePrimaryLeaf {
+	return c.walkPrimaryCatalogLeavesBounded(rootRef, catBounds, 0, false, 0, 0, visit)
+}
+
+func (c *Collection) walkPrimaryCatalogLeavesBounded(
+	nodeRef storeio.PageRef,
+	catBounds storeio.GlobalTabletCatalogBounds,
+	depth int,
+	hasParent bool,
+	parentLevel storeio.GlobalTabletCatalogNodeLevel,
+	expectedLevel storeio.GlobalTabletCatalogNodeLevel,
+	visit func(storeio.SegmentedTabletRouterRoute) error,
+) error {
+	if depth >= maxPrimaryCatalogDepth {
+		return storeio.ErrGlobalTabletCatalogCorrupt
+	}
+	if nodeRef.Kind == storeio.PagePrimaryLeaf {
+		if depth != 0 {
+			return storeio.ErrGlobalTabletCatalogCorrupt
+		}
 		bucketU, ok := storeio.MakeTabletLocalIdentityBucket(0, 0)
 		if !ok {
 			return storeio.ErrGlobalTabletCatalogCorrupt
 		}
 		return visit(storeio.SegmentedTabletRouterRoute{
 			Bucket: storeio.BucketID(bucketU),
-			Ref:    rootRef,
+			Ref:    nodeRef,
 		})
 	}
-	lease, err := c.cache.Acquire(rootRef)
+	if nodeRef.Kind != storeio.PagePrimaryCatalog {
+		return storeio.ErrGlobalTabletCatalogCorrupt
+	}
+	lease, err := c.cache.Acquire(nodeRef)
 	if err != nil {
 		return err
 	}
-	node, err := storeio.OpenGlobalTabletCatalogNode(lease.Page(), rootRef, catBounds)
-	if err != nil {
+	node, ok := storeio.AdmittedCachedGlobalTabletCatalogNode(lease.Header(), lease.Payload(), catBounds)
+	if !ok {
 		lease.Release()
-		return err
+		return storeio.ErrGlobalTabletCatalogCorrupt
 	}
-	if node.Level() == storeio.GlobalTabletCatalogLeaf {
+	level := node.Level()
+	if hasParent && (level >= parentLevel || level != expectedLevel) {
+		lease.Release()
+		return storeio.ErrGlobalTabletCatalogCorrupt
+	}
+	if level == storeio.GlobalTabletCatalogLeaf {
 		err = c.walkPrimaryCatalogLeafNode(&node, catBounds, visit)
 		lease.Release()
 		return err
 	}
-	// Branch node: iterate child catalog leaves.
+	childLevel := node.ChildLevel()
+	if childLevel >= level {
+		lease.Release()
+		return storeio.ErrGlobalTabletCatalogCorrupt
+	}
+	// Branch or root node: iterate child catalog nodes.
 	cursor := node.LowerBound(nil)
 	for {
 		childRoute, ok := cursor.Route()
-		if !ok {
+		if !ok || childRoute.Ref == (storeio.PageRef{}) ||
+			childRoute.Ref == nodeRef || childRoute.Ref.Offset == nodeRef.Offset ||
+			childRoute.Ref.Kind != storeio.PagePrimaryCatalog {
 			lease.Release()
 			return storeio.ErrGlobalTabletCatalogCorrupt
 		}
-		if err := c.walkPrimaryCatalogLeaves(childRoute.Ref, catBounds, visit); err != nil {
+		if err := c.walkPrimaryCatalogLeavesBounded(
+			childRoute.Ref, catBounds, depth+1, true, level, childLevel, visit,
+		); err != nil {
 			lease.Release()
 			return err
 		}
@@ -351,22 +444,24 @@ func (c *Collection) walkPrimaryCatalogLeafNode(
 	cursor := leaf.LowerBound(nil)
 	for {
 		tabletRoute, ok := cursor.Route()
-		if !ok {
+		if !ok || tabletRoute.Ref == (storeio.PageRef{}) ||
+			tabletRoute.Ref.Kind != storeio.PageTabletRoute {
 			return storeio.ErrGlobalTabletCatalogCorrupt
 		}
 		tLease, err := c.cache.Acquire(tabletRoute.Ref)
 		if err != nil {
 			return err
 		}
-		tablet, err := storeio.OpenGlobalTabletCatalogTabletRoot(tLease.Page(), tabletRoute.Ref, catBounds)
-		if err != nil {
+		tablet, ok := storeio.AdmittedCachedGlobalTabletCatalogTabletRoot(tLease.Header(), tLease.Payload(), catBounds)
+		if !ok {
 			tLease.Release()
-			return err
+			return storeio.ErrGlobalTabletCatalogCorrupt
 		}
 		anchorCount := tablet.AnchorCount()
 		for aRank := 0; aRank < anchorCount; aRank++ {
 			aRoute, ok := tablet.AnchorAt(aRank)
-			if !ok {
+			if !ok || aRoute.Ref == (storeio.PageRef{}) ||
+				aRoute.Ref.Kind != storeio.PagePrimaryAnchor {
 				tLease.Release()
 				return storeio.ErrGlobalTabletCatalogCorrupt
 			}
@@ -465,27 +560,50 @@ func (c *Collection) getColumnarAtState(
 	cols []int,
 	dst *columnbatch.Batch,
 ) (bool, error) {
-	catBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                c.storeID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
+	var (
+		lease  storeio.PageLease
+		bucket storeio.BucketID
+		routed bool
+		err    error
+	)
+	if router := c.primaryRouter.Load(); router != nil && router.Generation() == state.root.Generation {
+		resRoute, ok := router.Route(key)
+		if !ok {
+			return false, fmt.Errorf("%w: resident primary route", storeio.ErrSegmentedTabletRouterCorrupt)
+		}
+		if router.Generation() == state.root.Generation && resRoute.Ref.Generation <= state.root.Generation {
+			lease, err = router.AcquireLeaf(c.cache, resRoute)
+			if err != nil {
+				return false, err
+			}
+			bucket = resRoute.Bucket
+			routed = true
+		}
 	}
-	route, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, key)
-	if err != nil {
-		return false, err
-	}
-	lease, err := c.cache.Acquire(route.Ref)
-	if err != nil {
-		return false, err
+	if !routed {
+		catBounds := storeio.GlobalTabletCatalogBounds{
+			StoreID:                c.storeID,
+			SelectedRootGeneration: state.root.Generation,
+			FileEnd:                state.fileEnd,
+			NextLogicalID:          state.root.NextLogicalID,
+		}
+		route, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, key)
+		if err != nil {
+			return false, err
+		}
+		lease, err = c.cache.Acquire(route.Ref)
+		if err != nil {
+			return false, err
+		}
+		bucket = route.Bucket
 	}
 	defer lease.Release()
 
-	page := lease.Page()
-	cls := storeio.PrimaryLeafClass(page)
+	payload := lease.Payload()
+	cls := storeio.PrimaryLeafClassPayload(payload)
 	if cls == storeio.CommonPrimaryLeafCompact {
 		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-			lease.Header(), lease.Payload(), c.storeID, route.Bucket,
+			lease.Header(), payload, c.storeID, bucket,
 		)
 		if !ok {
 			return false, storeio.ErrCommonPrimaryLeafCorrupt
@@ -499,7 +617,7 @@ func (c *Collection) getColumnarAtState(
 		return false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
-		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
+		lease.Header(), payload, c.storeID, bucket,
 	)
 	if !ok {
 		return false, storeio.ErrCommonPrimaryLeafCorrupt
@@ -508,18 +626,7 @@ func (c *Collection) getColumnarAtState(
 	if !found {
 		return false, nil
 	}
-	if view.Len() == 1 {
-		if err := view.DecodeProjectedInto(dst, cols); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	tmp := columnbatch.GetBatch()
-	defer columnbatch.PutBatch(tmp)
-	if err := view.DecodeProjectedInto(tmp, cols); err != nil {
-		return false, err
-	}
-	if err := tmp.ExtractRowInto(dst, rowIdx); err != nil {
+	if err := view.DecodeRowProjectedInto(dst, rowIdx, cols); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -540,35 +647,56 @@ func (c *Collection) routeKeyInPrimaryRoot(
 			Ref:    rootRef,
 		}, nil
 	}
+	if rootRef.Kind != storeio.PagePrimaryCatalog {
+		return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
+	}
 	curRef := rootRef
-	for {
+	var prevLevel, expectedLevel storeio.GlobalTabletCatalogNodeLevel
+	for depth := 0; depth < maxPrimaryCatalogDepth; depth++ {
 		lease, err := c.cache.Acquire(curRef)
 		if err != nil {
 			return storeio.SegmentedTabletRouterRoute{}, err
 		}
-		node, err := storeio.OpenGlobalTabletCatalogNode(lease.Page(), curRef, catBounds)
-		if err != nil {
+		node, ok := storeio.AdmittedCachedGlobalTabletCatalogNode(lease.Header(), lease.Payload(), catBounds)
+		if !ok {
 			lease.Release()
-			return storeio.SegmentedTabletRouterRoute{}, err
+			return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
+		}
+		level := node.Level()
+		if depth > 0 && (level >= prevLevel || level != expectedLevel) {
+			lease.Release()
+			return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
 		}
 		child := node.Route(key)
-		isLeaf := node.Level() == storeio.GlobalTabletCatalogLeaf
+		childLevel := node.ChildLevel()
 		lease.Release()
-		if !isLeaf {
+		if child.Ref == (storeio.PageRef{}) {
+			return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
+		}
+		if level != storeio.GlobalTabletCatalogLeaf {
+			if childLevel >= level || child.Ref == curRef ||
+				child.Ref.Offset == curRef.Offset || child.Ref.Kind != storeio.PagePrimaryCatalog {
+				return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
+			}
+			prevLevel = level
+			expectedLevel = childLevel
 			curRef = child.Ref
 			continue
+		}
+		if child.Ref.Kind != storeio.PageTabletRoute {
+			return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
 		}
 		tLease, err := c.cache.Acquire(child.Ref)
 		if err != nil {
 			return storeio.SegmentedTabletRouterRoute{}, err
 		}
-		tablet, err := storeio.OpenGlobalTabletCatalogTabletRoot(tLease.Page(), child.Ref, catBounds)
-		if err != nil {
+		tablet, ok := storeio.AdmittedCachedGlobalTabletCatalogTabletRoot(tLease.Header(), tLease.Payload(), catBounds)
+		if !ok {
 			tLease.Release()
-			return storeio.SegmentedTabletRouterRoute{}, err
+			return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
 		}
 		aRoute, ok := tablet.RouteAnchor(key)
-		if !ok {
+		if !ok || aRoute.Ref == (storeio.PageRef{}) || aRoute.Ref.Kind != storeio.PagePrimaryAnchor {
 			tLease.Release()
 			return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
 		}
@@ -586,6 +714,7 @@ func (c *Collection) routeKeyInPrimaryRoot(
 		}
 		return leafRoute, nil
 	}
+	return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
 }
 
 // ContainsAnyColumnarKey reports whether any key in keys already exists in this
@@ -630,32 +759,56 @@ func (c *Collection) containsAnyColumnarKeyAtState(
 		FileEnd:                state.fileEnd,
 		NextLogicalID:          state.root.NextLogicalID,
 	}
+	router := c.primaryRouter.Load()
 	// Fast path: find min(keys) and compare against the collection's rightmost
 	// leaf's maximum key. For append-only bulk loads this rejects all keys in
-	// one O(log N) route + single leaf probe.
+	// O(1) via the resident router (or O(log N) rooted walk) + single leaf probe.
 	minKey := keys[0]
 	for i := 1; i < len(keys); i++ {
 		if bytes.Compare(keys[i], minKey) < 0 {
 			minKey = keys[i]
 		}
 	}
-	var maxProbe [storeio.CommonPrimaryLeafMaxKeyBytes]byte
-	for i := range maxProbe {
-		maxProbe[i] = 0xff
+	var (
+		tailLease  storeio.PageLease
+		tailBucket storeio.BucketID
+		tailRouted bool
+		err        error
+	)
+	if router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
+		resTail, ok := router.RouteAtRank(router.Len() - 1)
+		if !ok {
+			return nil, false, fmt.Errorf("%w: resident primary tail route", storeio.ErrSegmentedTabletRouterCorrupt)
+		}
+		if router.Generation() == state.root.Generation && resTail.Ref.Generation <= state.root.Generation {
+			tailLease, err = router.AcquireLeaf(c.cache, resTail)
+			if err != nil {
+				return nil, false, err
+			}
+			tailBucket = resTail.Bucket
+			tailRouted = true
+		}
 	}
-	tailRoute, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, maxProbe[:])
-	if err != nil {
-		return nil, false, err
+	if !tailRouted {
+		var maxProbe [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+		for i := range maxProbe {
+			maxProbe[i] = 0xff
+		}
+		tailRoute, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, maxProbe[:])
+		if err != nil {
+			return nil, false, err
+		}
+		tailLease, err = c.cache.Acquire(tailRoute.Ref)
+		if err != nil {
+			return nil, false, err
+		}
+		tailBucket = tailRoute.Bucket
 	}
-	tailLease, err := c.cache.Acquire(tailRoute.Ref)
-	if err != nil {
-		return nil, false, err
-	}
-	tailPage := tailLease.Page()
-	tailCls := storeio.PrimaryLeafClass(tailPage)
+	tailPayload := tailLease.Payload()
+	tailCls := storeio.PrimaryLeafClassPayload(tailPayload)
 	if tailCls == storeio.CommonPrimaryLeafColumnar {
 		tailView, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
-			tailLease.Header(), tailLease.Payload(), c.storeID, tailRoute.Bucket,
+			tailLease.Header(), tailPayload, c.storeID, tailBucket,
 		)
 		if !ok {
 			tailLease.Release()
@@ -675,7 +828,7 @@ func (c *Collection) containsAnyColumnarKeyAtState(
 
 	// General path: check keys leaf-by-leaf.
 	var (
-		curRoute storeio.SegmentedTabletRouterRoute
+		curRef   storeio.PageRef
 		hasRoute bool
 		lease    storeio.PageLease
 		view     storeio.ColumnarPrimaryLeafView
@@ -693,21 +846,48 @@ func (c *Collection) containsAnyColumnarKeyAtState(
 		if len(key) == 0 || len(key) > c.options.MaxKeyBytes {
 			continue
 		}
-		route, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, key)
-		if err != nil {
-			return nil, false, err
+		var (
+			nextRef    storeio.PageRef
+			nextBucket storeio.BucketID
+			resRoute   storeio.ResidentPrimaryRoute
+			fromRouter bool
+		)
+		if router != nil && router.Generation() == state.root.Generation {
+			r, ok := router.Route(key)
+			if !ok {
+				return nil, false, fmt.Errorf("%w: resident primary route", storeio.ErrSegmentedTabletRouterCorrupt)
+			}
+			if router.Generation() == state.root.Generation && r.Ref.Generation <= state.root.Generation {
+				resRoute = r
+				nextRef = r.Ref
+				nextBucket = r.Bucket
+				fromRouter = true
+			}
 		}
-		if !hasRoute || route.Ref != curRoute.Ref {
-			releaseCur()
-			l, err := c.cache.Acquire(route.Ref)
+		if !fromRouter {
+			route, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, key)
 			if err != nil {
 				return nil, false, err
 			}
-			page := l.Page()
-			cls := storeio.PrimaryLeafClass(page)
+			nextRef = route.Ref
+			nextBucket = route.Bucket
+		}
+		if !hasRoute || nextRef != curRef {
+			releaseCur()
+			var l storeio.PageLease
+			if fromRouter {
+				l, err = router.AcquireLeaf(c.cache, resRoute)
+			} else {
+				l, err = c.cache.Acquire(nextRef)
+			}
+			if err != nil {
+				return nil, false, err
+			}
+			payload := l.Payload()
+			cls := storeio.PrimaryLeafClassPayload(payload)
 			if cls == storeio.CommonPrimaryLeafCompact {
 				stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-					l.Header(), l.Payload(), c.storeID, route.Bucket,
+					l.Header(), payload, c.storeID, nextBucket,
 				)
 				l.Release()
 				if !ok {
@@ -723,7 +903,7 @@ func (c *Collection) containsAnyColumnarKeyAtState(
 				return nil, false, storeio.ErrCommonPrimaryLeafCorrupt
 			}
 			v, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
-				l.Header(), l.Payload(), c.storeID, route.Bucket,
+				l.Header(), payload, c.storeID, nextBucket,
 			)
 			if !ok {
 				l.Release()
@@ -731,7 +911,7 @@ func (c *Collection) containsAnyColumnarKeyAtState(
 			}
 			lease = l
 			view = v
-			curRoute = route
+			curRef = nextRef
 			hasRoute = true
 		}
 		if _, found := view.FindKey(key); found {

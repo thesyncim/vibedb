@@ -69,6 +69,21 @@ func OpenOverflowPage(src []byte, fileEnd, nextLogicalID uint64, allocationQuant
 	if err != nil {
 		return OverflowPageView{}, fmt.Errorf("%w: %w", ErrOverflowPageCorrupt, err)
 	}
+	return openOverflowPagePayload(pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
+}
+
+// AdmittedCachedOverflowPage validates and opens an overflow page whose
+// enclosing page checksum and identity were already verified by PageCache
+// admission. It performs all structural and snapshot-bound checks without
+// re-hashing the page CRC32C.
+func AdmittedCachedOverflowPage(pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64, allocationQuantum uint32) (OverflowPageView, error) {
+	if pageHeader.PayloadLength != uint32(len(payload)) {
+		return OverflowPageView{}, fmt.Errorf("%w: header, version, or reserved bytes", ErrOverflowPageCorrupt)
+	}
+	return openOverflowPagePayload(pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum)
+}
+
+func openOverflowPagePayload(pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64, allocationQuantum uint32) (OverflowPageView, error) {
 	if pageHeader.Kind != PageOverflow || len(payload) < OverflowPagePayloadHeaderSize ||
 		binary.LittleEndian.Uint32(payload[0:4]) != overflowPageVersion ||
 		!allZero(payload[4:8]) || !pageRefReservedZero(payload[8:8+PageRefSize]) {
