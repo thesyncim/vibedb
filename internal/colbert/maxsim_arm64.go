@@ -1,0 +1,827 @@
+//go:build go1.27 && !go1.28 && goexperiment.simd && arm64
+
+package colbert
+
+import (
+	"math"
+	"simd/archsimd"
+)
+
+func init() {
+	maxSimF32Impl = maxSimF32StridedNEON
+	maxSimSQ8Impl = maxSimSQ8StridedNEON
+	maxSimSQ8AsymImpl = maxSimSQ8AsymStridedNEON
+	maxSim2BitImpl = maxSim2BitStridedNEON
+	maxSimBinaryImpl = maxSimBinaryStridedNEON
+}
+
+func sumF32x4(v archsimd.Float32x4) float32 {
+	return (v.GetElem(0) + v.GetElem(1)) + (v.GetElem(2) + v.GetElem(3))
+}
+
+func max4(a, b, c, d float32) float32 {
+	if b > a {
+		a = b
+	}
+	if d > c {
+		c = d
+	}
+	if c > a {
+		return c
+	}
+	return a
+}
+
+// maxSimF32StridedNEON implements a 4x4 register-blocked NEON FMA MaxSim kernel:
+// 16 Float32x4 accumulators live simultaneously in ARM64's 32 NEON registers
+// with zero spills, halving memory loads relative to untiled dot products.
+func maxSimF32StridedNEON(qTokens, dTokens []float32, nQ, nD, dim, stride int) float32 {
+	if nQ == 0 || nD == 0 {
+		return 0
+	}
+	if dim < 4 {
+		return maxSimF32StridedScalar(qTokens, dTokens, nQ, nD, dim, stride)
+	}
+
+	var total float64
+	qi := 0
+	for ; qi+4 <= nQ; qi += 4 {
+		q0 := qTokens[(qi+0)*stride : (qi+0)*stride+dim]
+		q1 := qTokens[(qi+1)*stride : (qi+1)*stride+dim]
+		q2 := qTokens[(qi+2)*stride : (qi+2)*stride+dim]
+		q3 := qTokens[(qi+3)*stride : (qi+3)*stride+dim]
+
+		m0 := float32(-math.MaxFloat32)
+		m1 := float32(-math.MaxFloat32)
+		m2 := float32(-math.MaxFloat32)
+		m3 := float32(-math.MaxFloat32)
+
+		dj := 0
+		for ; dj+4 <= nD; dj += 4 {
+			d0 := dTokens[(dj+0)*stride : (dj+0)*stride+dim]
+			d1 := dTokens[(dj+1)*stride : (dj+1)*stride+dim]
+			d2 := dTokens[(dj+2)*stride : (dj+2)*stride+dim]
+			d3 := dTokens[(dj+3)*stride : (dj+3)*stride+dim]
+
+			c00 := archsimd.BroadcastFloat32x4(0)
+			c01 := archsimd.BroadcastFloat32x4(0)
+			c02 := archsimd.BroadcastFloat32x4(0)
+			c03 := archsimd.BroadcastFloat32x4(0)
+			c10 := archsimd.BroadcastFloat32x4(0)
+			c11 := archsimd.BroadcastFloat32x4(0)
+			c12 := archsimd.BroadcastFloat32x4(0)
+			c13 := archsimd.BroadcastFloat32x4(0)
+			c20 := archsimd.BroadcastFloat32x4(0)
+			c21 := archsimd.BroadcastFloat32x4(0)
+			c22 := archsimd.BroadcastFloat32x4(0)
+			c23 := archsimd.BroadcastFloat32x4(0)
+			c30 := archsimd.BroadcastFloat32x4(0)
+			c31 := archsimd.BroadcastFloat32x4(0)
+			c32 := archsimd.BroadcastFloat32x4(0)
+			c33 := archsimd.BroadcastFloat32x4(0)
+
+			k := 0
+			for ; k+4 <= dim; k += 4 {
+				vq0 := archsimd.LoadFloat32x4(q0[k : k+4])
+				vq1 := archsimd.LoadFloat32x4(q1[k : k+4])
+				vq2 := archsimd.LoadFloat32x4(q2[k : k+4])
+				vq3 := archsimd.LoadFloat32x4(q3[k : k+4])
+
+				vd0 := archsimd.LoadFloat32x4(d0[k : k+4])
+				c00 = vq0.MulAdd(vd0, c00)
+				c10 = vq1.MulAdd(vd0, c10)
+				c20 = vq2.MulAdd(vd0, c20)
+				c30 = vq3.MulAdd(vd0, c30)
+
+				vd1 := archsimd.LoadFloat32x4(d1[k : k+4])
+				c01 = vq0.MulAdd(vd1, c01)
+				c11 = vq1.MulAdd(vd1, c11)
+				c21 = vq2.MulAdd(vd1, c21)
+				c31 = vq3.MulAdd(vd1, c31)
+
+				vd2 := archsimd.LoadFloat32x4(d2[k : k+4])
+				c02 = vq0.MulAdd(vd2, c02)
+				c12 = vq1.MulAdd(vd2, c12)
+				c22 = vq2.MulAdd(vd2, c22)
+				c32 = vq3.MulAdd(vd2, c32)
+
+				vd3 := archsimd.LoadFloat32x4(d3[k : k+4])
+				c03 = vq0.MulAdd(vd3, c03)
+				c13 = vq1.MulAdd(vd3, c13)
+				c23 = vq2.MulAdd(vd3, c23)
+				c33 = vq3.MulAdd(vd3, c33)
+			}
+
+			s00, s01, s02, s03 := sumF32x4(c00), sumF32x4(c01), sumF32x4(c02), sumF32x4(c03)
+			s10, s11, s12, s13 := sumF32x4(c10), sumF32x4(c11), sumF32x4(c12), sumF32x4(c13)
+			s20, s21, s22, s23 := sumF32x4(c20), sumF32x4(c21), sumF32x4(c22), sumF32x4(c23)
+			s30, s31, s32, s33 := sumF32x4(c30), sumF32x4(c31), sumF32x4(c32), sumF32x4(c33)
+
+			for ; k < dim; k++ {
+				a0, a1, a2, a3 := q0[k], q1[k], q2[k], q3[k]
+				b0, b1, b2, b3 := d0[k], d1[k], d2[k], d3[k]
+				s00 += a0 * b0
+				s01 += a0 * b1
+				s02 += a0 * b2
+				s03 += a0 * b3
+				s10 += a1 * b0
+				s11 += a1 * b1
+				s12 += a1 * b2
+				s13 += a1 * b3
+				s20 += a2 * b0
+				s21 += a2 * b1
+				s22 += a2 * b2
+				s23 += a2 * b3
+				s30 += a3 * b0
+				s31 += a3 * b1
+				s32 += a3 * b2
+				s33 += a3 * b3
+			}
+
+			if x := max4(s00, s01, s02, s03); x > m0 {
+				m0 = x
+			}
+			if x := max4(s10, s11, s12, s13); x > m1 {
+				m1 = x
+			}
+			if x := max4(s20, s21, s22, s23); x > m2 {
+				m2 = x
+			}
+			if x := max4(s30, s31, s32, s33); x > m3 {
+				m3 = x
+			}
+		}
+
+		// Remaining doc tokens (< 4) with 4x1 NEON kernel.
+		for ; dj < nD; dj++ {
+			d := dTokens[dj*stride : dj*stride+dim]
+			a0 := archsimd.BroadcastFloat32x4(0)
+			a1 := archsimd.BroadcastFloat32x4(0)
+			a2 := archsimd.BroadcastFloat32x4(0)
+			a3 := archsimd.BroadcastFloat32x4(0)
+			k := 0
+			for ; k+4 <= dim; k += 4 {
+				vd := archsimd.LoadFloat32x4(d[k : k+4])
+				a0 = archsimd.LoadFloat32x4(q0[k:k+4]).MulAdd(vd, a0)
+				a1 = archsimd.LoadFloat32x4(q1[k:k+4]).MulAdd(vd, a1)
+				a2 = archsimd.LoadFloat32x4(q2[k:k+4]).MulAdd(vd, a2)
+				a3 = archsimd.LoadFloat32x4(q3[k:k+4]).MulAdd(vd, a3)
+			}
+			s0, s1, s2, s3 := sumF32x4(a0), sumF32x4(a1), sumF32x4(a2), sumF32x4(a3)
+			for ; k < dim; k++ {
+				dv := d[k]
+				s0 += q0[k] * dv
+				s1 += q1[k] * dv
+				s2 += q2[k] * dv
+				s3 += q3[k] * dv
+			}
+			if s0 > m0 {
+				m0 = s0
+			}
+			if s1 > m1 {
+				m1 = s1
+			}
+			if s2 > m2 {
+				m2 = s2
+			}
+			if s3 > m3 {
+				m3 = s3
+			}
+		}
+		total += float64(m0) + float64(m1) + float64(m2) + float64(m3)
+	}
+
+	// Remaining query tokens (< 4) with 1x4 NEON kernel.
+	for ; qi < nQ; qi++ {
+		q := qTokens[qi*stride : qi*stride+dim]
+		best := float32(-math.MaxFloat32)
+		dj := 0
+		for ; dj+4 <= nD; dj += 4 {
+			d0 := dTokens[(dj+0)*stride : (dj+0)*stride+dim]
+			d1 := dTokens[(dj+1)*stride : (dj+1)*stride+dim]
+			d2 := dTokens[(dj+2)*stride : (dj+2)*stride+dim]
+			d3 := dTokens[(dj+3)*stride : (dj+3)*stride+dim]
+			a0 := archsimd.BroadcastFloat32x4(0)
+			a1 := archsimd.BroadcastFloat32x4(0)
+			a2 := archsimd.BroadcastFloat32x4(0)
+			a3 := archsimd.BroadcastFloat32x4(0)
+			k := 0
+			for ; k+4 <= dim; k += 4 {
+				vq := archsimd.LoadFloat32x4(q[k : k+4])
+				a0 = vq.MulAdd(archsimd.LoadFloat32x4(d0[k:k+4]), a0)
+				a1 = vq.MulAdd(archsimd.LoadFloat32x4(d1[k:k+4]), a1)
+				a2 = vq.MulAdd(archsimd.LoadFloat32x4(d2[k:k+4]), a2)
+				a3 = vq.MulAdd(archsimd.LoadFloat32x4(d3[k:k+4]), a3)
+			}
+			s0, s1, s2, s3 := sumF32x4(a0), sumF32x4(a1), sumF32x4(a2), sumF32x4(a3)
+			for ; k < dim; k++ {
+				qv := q[k]
+				s0 += qv * d0[k]
+				s1 += qv * d1[k]
+				s2 += qv * d2[k]
+				s3 += qv * d3[k]
+			}
+			if x := max4(s0, s1, s2, s3); x > best {
+				best = x
+			}
+		}
+		for ; dj < nD; dj++ {
+			d := dTokens[dj*stride : dj*stride+dim]
+			a0 := archsimd.BroadcastFloat32x4(0)
+			k := 0
+			for ; k+4 <= dim; k += 4 {
+				a0 = archsimd.LoadFloat32x4(q[k:k+4]).MulAdd(archsimd.LoadFloat32x4(d[k:k+4]), a0)
+			}
+			s := sumF32x4(a0)
+			for ; k < dim; k++ {
+				s += q[k] * d[k]
+			}
+			if s > best {
+				best = s
+			}
+		}
+		total += float64(best)
+	}
+	return float32(total)
+}
+
+// sq8AccumPair adds the exact int32 dot product of 16 signed int8 bytes (va, vaHi)
+// and (vb, vbHi) into acc using SMULL + ADD + SXTL + ADD.
+func sq8AccumPair(va, vaHi, vb, vbHi archsimd.Int8x16, acc archsimd.Int32x4) archsimd.Int32x4 {
+	s := va.MulWidenLo(vb).Add(vaHi.MulWidenLo(vbHi))
+	return acc.Add(s.ExtendLo4ToInt32()).Add(s.HiToLo().ExtendLo4ToInt32())
+}
+
+// maxSimSQ8StridedNEON computes 4x2 register-blocked int8xint8 MaxSim on ARM64 NEON.
+// 8 Int32x4 accumulators + 8 query registers + 2 doc registers = 18/32 NEON registers,
+// eliminating stack spills while hoisting HiToLo across the 4x2 tile.
+func maxSimSQ8StridedNEON(qCodes []byte, qMeta []SQ8Meta, dCodes []byte, dMeta []SQ8Meta, nQ, nD, dim, stride int) float32 {
+	if nQ == 0 || nD == 0 {
+		return 0
+	}
+	if dim < 16 {
+		return maxSimSQ8StridedScalar(qCodes, qMeta, dCodes, dMeta, nQ, nD, dim, stride)
+	}
+	dimF := float32(dim)
+	var total float64
+
+	qi := 0
+	for ; qi+4 <= nQ; qi += 4 {
+		q0 := qCodes[(qi+0)*stride : (qi+0)*stride+dim]
+		q1 := qCodes[(qi+1)*stride : (qi+1)*stride+dim]
+		q2 := qCodes[(qi+2)*stride : (qi+2)*stride+dim]
+		q3 := qCodes[(qi+3)*stride : (qi+3)*stride+dim]
+		qm0, qm1, qm2, qm3 := qMeta[qi], qMeta[qi+1], qMeta[qi+2], qMeta[qi+3]
+
+		m0 := float32(-math.MaxFloat32)
+		m1 := float32(-math.MaxFloat32)
+		m2 := float32(-math.MaxFloat32)
+		m3 := float32(-math.MaxFloat32)
+
+		dj := 0
+		for ; dj+2 <= nD; dj += 2 {
+			d0 := dCodes[(dj+0)*stride : (dj+0)*stride+dim]
+			d1 := dCodes[(dj+1)*stride : (dj+1)*stride+dim]
+			dm0, dm1 := dMeta[dj], dMeta[dj+1]
+
+			c00 := archsimd.BroadcastInt32x4(0)
+			c01 := archsimd.BroadcastInt32x4(0)
+			c10 := archsimd.BroadcastInt32x4(0)
+			c11 := archsimd.BroadcastInt32x4(0)
+			c20 := archsimd.BroadcastInt32x4(0)
+			c21 := archsimd.BroadcastInt32x4(0)
+			c30 := archsimd.BroadcastInt32x4(0)
+			c31 := archsimd.BroadcastInt32x4(0)
+
+			k := 0
+			for ; k+16 <= dim; k += 16 {
+				vq0 := archsimd.LoadUint8x16(q0[k : k+16]).BitsToInt8()
+				vq0H := vq0.HiToLo()
+				vq1 := archsimd.LoadUint8x16(q1[k : k+16]).BitsToInt8()
+				vq1H := vq1.HiToLo()
+				vq2 := archsimd.LoadUint8x16(q2[k : k+16]).BitsToInt8()
+				vq2H := vq2.HiToLo()
+				vq3 := archsimd.LoadUint8x16(q3[k : k+16]).BitsToInt8()
+				vq3H := vq3.HiToLo()
+
+				vd0 := archsimd.LoadUint8x16(d0[k : k+16]).BitsToInt8()
+				vd0H := vd0.HiToLo()
+				c00 = sq8AccumPair(vq0, vq0H, vd0, vd0H, c00)
+				c10 = sq8AccumPair(vq1, vq1H, vd0, vd0H, c10)
+				c20 = sq8AccumPair(vq2, vq2H, vd0, vd0H, c20)
+				c30 = sq8AccumPair(vq3, vq3H, vd0, vd0H, c30)
+
+				vd1 := archsimd.LoadUint8x16(d1[k : k+16]).BitsToInt8()
+				vd1H := vd1.HiToLo()
+				c01 = sq8AccumPair(vq0, vq0H, vd1, vd1H, c01)
+				c11 = sq8AccumPair(vq1, vq1H, vd1, vd1H, c11)
+				c21 = sq8AccumPair(vq2, vq2H, vd1, vd1H, c21)
+				c31 = sq8AccumPair(vq3, vq3H, vd1, vd1H, c31)
+			}
+
+			r00, r01 := c00.ReduceSum(), c01.ReduceSum()
+			r10, r11 := c10.ReduceSum(), c11.ReduceSum()
+			r20, r21 := c20.ReduceSum(), c21.ReduceSum()
+			r30, r31 := c30.ReduceSum(), c31.ReduceSum()
+
+			for ; k < dim; k++ {
+				a0, a1, a2, a3 := int32(int8(q0[k])), int32(int8(q1[k])), int32(int8(q2[k])), int32(int8(q3[k]))
+				b0, b1 := int32(int8(d0[k])), int32(int8(d1[k]))
+				r00 += a0 * b0
+				r01 += a0 * b1
+				r10 += a1 * b0
+				r11 += a1 * b1
+				r20 += a2 * b0
+				r21 += a2 * b1
+				r30 += a3 * b0
+				r31 += a3 * b1
+			}
+
+			if s := reconstructSQ8Dot(dimF, qm0, dm0, r00); s > m0 {
+				m0 = s
+			}
+			if s := reconstructSQ8Dot(dimF, qm0, dm1, r01); s > m0 {
+				m0 = s
+			}
+			if s := reconstructSQ8Dot(dimF, qm1, dm0, r10); s > m1 {
+				m1 = s
+			}
+			if s := reconstructSQ8Dot(dimF, qm1, dm1, r11); s > m1 {
+				m1 = s
+			}
+			if s := reconstructSQ8Dot(dimF, qm2, dm0, r20); s > m2 {
+				m2 = s
+			}
+			if s := reconstructSQ8Dot(dimF, qm2, dm1, r21); s > m2 {
+				m2 = s
+			}
+			if s := reconstructSQ8Dot(dimF, qm3, dm0, r30); s > m3 {
+				m3 = s
+			}
+			if s := reconstructSQ8Dot(dimF, qm3, dm1, r31); s > m3 {
+				m3 = s
+			}
+		}
+
+		// Remaining doc tokens (< 4).
+		for ; dj < nD; dj++ {
+			d := dCodes[dj*stride : dj*stride+dim]
+			dm := dMeta[dj]
+			a0 := archsimd.BroadcastInt32x4(0)
+			a1 := archsimd.BroadcastInt32x4(0)
+			a2 := archsimd.BroadcastInt32x4(0)
+			a3 := archsimd.BroadcastInt32x4(0)
+			k := 0
+			for ; k+16 <= dim; k += 16 {
+				vd := archsimd.LoadUint8x16(d[k : k+16]).BitsToInt8()
+				vdH := vd.HiToLo()
+				vq0 := archsimd.LoadUint8x16(q0[k : k+16]).BitsToInt8()
+				vq1 := archsimd.LoadUint8x16(q1[k : k+16]).BitsToInt8()
+				vq2 := archsimd.LoadUint8x16(q2[k : k+16]).BitsToInt8()
+				vq3 := archsimd.LoadUint8x16(q3[k : k+16]).BitsToInt8()
+				a0 = sq8AccumPair(vq0, vq0.HiToLo(), vd, vdH, a0)
+				a1 = sq8AccumPair(vq1, vq1.HiToLo(), vd, vdH, a1)
+				a2 = sq8AccumPair(vq2, vq2.HiToLo(), vd, vdH, a2)
+				a3 = sq8AccumPair(vq3, vq3.HiToLo(), vd, vdH, a3)
+			}
+			r0, r1, r2, r3 := a0.ReduceSum(), a1.ReduceSum(), a2.ReduceSum(), a3.ReduceSum()
+			for ; k < dim; k++ {
+				bv := int32(int8(d[k]))
+				r0 += int32(int8(q0[k])) * bv
+				r1 += int32(int8(q1[k])) * bv
+				r2 += int32(int8(q2[k])) * bv
+				r3 += int32(int8(q3[k])) * bv
+			}
+			if s := reconstructSQ8Dot(dimF, qm0, dm, r0); s > m0 {
+				m0 = s
+			}
+			if s := reconstructSQ8Dot(dimF, qm1, dm, r1); s > m1 {
+				m1 = s
+			}
+			if s := reconstructSQ8Dot(dimF, qm2, dm, r2); s > m2 {
+				m2 = s
+			}
+			if s := reconstructSQ8Dot(dimF, qm3, dm, r3); s > m3 {
+				m3 = s
+			}
+		}
+		total += float64(m0) + float64(m1) + float64(m2) + float64(m3)
+	}
+
+	// Remaining query tokens (< 4).
+	for ; qi < nQ; qi++ {
+		q := qCodes[qi*stride : qi*stride+dim]
+		qm := qMeta[qi]
+		best := float32(-math.MaxFloat32)
+		for dj := 0; dj < nD; dj++ {
+			d := dCodes[dj*stride : dj*stride+dim]
+			acc := archsimd.BroadcastInt32x4(0)
+			k := 0
+			for ; k+16 <= dim; k += 16 {
+				vq := archsimd.LoadUint8x16(q[k : k+16]).BitsToInt8()
+				vd := archsimd.LoadUint8x16(d[k : k+16]).BitsToInt8()
+				acc = sq8AccumPair(vq, vq.HiToLo(), vd, vd.HiToLo(), acc)
+			}
+			raw := acc.ReduceSum()
+			for ; k < dim; k++ {
+				raw += int32(int8(q[k])) * int32(int8(d[k]))
+			}
+			if s := reconstructSQ8Dot(dimF, qm, dMeta[dj], raw); s > best {
+				best = s
+			}
+		}
+		total += float64(best)
+	}
+	return float32(total)
+}
+
+// maxSimSQ8AsymStridedNEON evaluates exact float32 query tokens against SQ8 doc
+// codes using 4x1 register-blocked NEON conversion + FMA.
+func maxSimSQ8AsymStridedNEON(qF32 []float32, qSum []float32, dCodes []byte, dMeta []SQ8Meta, nQ, nD, dim, qStride, dStride int) float32 {
+	if nQ == 0 || nD == 0 {
+		return 0
+	}
+	if dim < 16 {
+		return maxSimSQ8AsymStridedScalar(qF32, qSum, dCodes, dMeta, nQ, nD, dim, qStride, dStride)
+	}
+	var total float64
+	qi := 0
+	for ; qi+4 <= nQ; qi += 4 {
+		q0 := qF32[(qi+0)*qStride : (qi+0)*qStride+dim]
+		q1 := qF32[(qi+1)*qStride : (qi+1)*qStride+dim]
+		q2 := qF32[(qi+2)*qStride : (qi+2)*qStride+dim]
+		q3 := qF32[(qi+3)*qStride : (qi+3)*qStride+dim]
+		qs0, qs1, qs2, qs3 := qSum[qi], qSum[qi+1], qSum[qi+2], qSum[qi+3]
+
+		m0 := float32(-math.MaxFloat32)
+		m1 := float32(-math.MaxFloat32)
+		m2 := float32(-math.MaxFloat32)
+		m3 := float32(-math.MaxFloat32)
+
+		for dj := 0; dj < nD; dj++ {
+			d := dCodes[dj*dStride : dj*dStride+dim]
+			dm := dMeta[dj]
+
+			a0 := archsimd.BroadcastFloat32x4(0)
+			a1 := archsimd.BroadcastFloat32x4(0)
+			a2 := archsimd.BroadcastFloat32x4(0)
+			a3 := archsimd.BroadcastFloat32x4(0)
+			k := 0
+			for ; k+16 <= dim; k += 16 {
+				vb := archsimd.LoadUint8x16(d[k : k+16]).BitsToInt8()
+				lo16 := vb.ExtendLo8ToInt16()
+				hi16 := vb.HiToLo().ExtendLo8ToInt16()
+				f0 := lo16.ExtendLo4ToInt32().ConvertToFloat32()
+				f1 := lo16.HiToLo().ExtendLo4ToInt32().ConvertToFloat32()
+				f2 := hi16.ExtendLo4ToInt32().ConvertToFloat32()
+				f3 := hi16.HiToLo().ExtendLo4ToInt32().ConvertToFloat32()
+
+				a0 = archsimd.LoadFloat32x4(q0[k:k+4]).MulAdd(f0, a0)
+				a0 = archsimd.LoadFloat32x4(q0[k+4:k+8]).MulAdd(f1, a0)
+				a0 = archsimd.LoadFloat32x4(q0[k+8:k+12]).MulAdd(f2, a0)
+				a0 = archsimd.LoadFloat32x4(q0[k+12:k+16]).MulAdd(f3, a0)
+
+				a1 = archsimd.LoadFloat32x4(q1[k:k+4]).MulAdd(f0, a1)
+				a1 = archsimd.LoadFloat32x4(q1[k+4:k+8]).MulAdd(f1, a1)
+				a1 = archsimd.LoadFloat32x4(q1[k+8:k+12]).MulAdd(f2, a1)
+				a1 = archsimd.LoadFloat32x4(q1[k+12:k+16]).MulAdd(f3, a1)
+
+				a2 = archsimd.LoadFloat32x4(q2[k:k+4]).MulAdd(f0, a2)
+				a2 = archsimd.LoadFloat32x4(q2[k+4:k+8]).MulAdd(f1, a2)
+				a2 = archsimd.LoadFloat32x4(q2[k+8:k+12]).MulAdd(f2, a2)
+				a2 = archsimd.LoadFloat32x4(q2[k+12:k+16]).MulAdd(f3, a2)
+
+				a3 = archsimd.LoadFloat32x4(q3[k:k+4]).MulAdd(f0, a3)
+				a3 = archsimd.LoadFloat32x4(q3[k+4:k+8]).MulAdd(f1, a3)
+				a3 = archsimd.LoadFloat32x4(q3[k+8:k+12]).MulAdd(f2, a3)
+				a3 = archsimd.LoadFloat32x4(q3[k+12:k+16]).MulAdd(f3, a3)
+			}
+			r0, r1, r2, r3 := sumF32x4(a0), sumF32x4(a1), sumF32x4(a2), sumF32x4(a3)
+			for ; k < dim; k++ {
+				dv := float32(int8(d[k]))
+				r0 += q0[k] * dv
+				r1 += q1[k] * dv
+				r2 += q2[k] * dv
+				r3 += q3[k] * dv
+			}
+			if s := dm.Offset*qs0 + dm.Scale*r0; s > m0 {
+				m0 = s
+			}
+			if s := dm.Offset*qs1 + dm.Scale*r1; s > m1 {
+				m1 = s
+			}
+			if s := dm.Offset*qs2 + dm.Scale*r2; s > m2 {
+				m2 = s
+			}
+			if s := dm.Offset*qs3 + dm.Scale*r3; s > m3 {
+				m3 = s
+			}
+		}
+		total += float64(m0) + float64(m1) + float64(m2) + float64(m3)
+	}
+
+	for ; qi < nQ; qi++ {
+		q := qF32[qi*qStride : qi*qStride+dim]
+		qs := qSum[qi]
+		best := float32(-math.MaxFloat32)
+		for dj := 0; dj < nD; dj++ {
+			d := dCodes[dj*dStride : dj*dStride+dim]
+			dm := dMeta[dj]
+			a0 := archsimd.BroadcastFloat32x4(0)
+			a1 := archsimd.BroadcastFloat32x4(0)
+			a2 := archsimd.BroadcastFloat32x4(0)
+			a3 := archsimd.BroadcastFloat32x4(0)
+			k := 0
+			for ; k+16 <= dim; k += 16 {
+				vb := archsimd.LoadUint8x16(d[k : k+16]).BitsToInt8()
+				lo16 := vb.ExtendLo8ToInt16()
+				hi16 := vb.HiToLo().ExtendLo8ToInt16()
+				a0 = archsimd.LoadFloat32x4(q[k:k+4]).MulAdd(lo16.ExtendLo4ToInt32().ConvertToFloat32(), a0)
+				a1 = archsimd.LoadFloat32x4(q[k+4:k+8]).MulAdd(lo16.HiToLo().ExtendLo4ToInt32().ConvertToFloat32(), a1)
+				a2 = archsimd.LoadFloat32x4(q[k+8:k+12]).MulAdd(hi16.ExtendLo4ToInt32().ConvertToFloat32(), a2)
+				a3 = archsimd.LoadFloat32x4(q[k+12:k+16]).MulAdd(hi16.HiToLo().ExtendLo4ToInt32().ConvertToFloat32(), a3)
+			}
+			r := sumF32x4(a0.Add(a1).Add(a2.Add(a3)))
+			for ; k < dim; k++ {
+				r += q[k] * float32(int8(d[k]))
+			}
+			if s := dm.Offset*qs + dm.Scale*r; s > best {
+				best = s
+			}
+		}
+		total += float64(best)
+	}
+	return float32(total)
+}
+
+func sumUint8x16Pop(v archsimd.Uint8x16) int {
+	s16 := v.ExtendLo8ToUint16().Add(v.HiToLo().ExtendLo8ToUint16())
+	return int(s16.ReduceSum())
+}
+
+// popXorNEON computes popcount(a ^ b) for 16-byte-aligned bitplanes using NEON
+// EOR + CNT with zero inner widening up to 31*16 = 496 bytes (3968 dims).
+func popXorNEON(a, b []byte) int {
+	n := len(a)
+	total := 0
+	i := 0
+	for i+16 <= n {
+		end := i + 31*16
+		if end > n {
+			end = n
+		}
+		acc := archsimd.BroadcastUint8x16(0)
+		for ; i+16 <= end; i += 16 {
+			va := archsimd.LoadUint8x16(a[i : i+16])
+			vb := archsimd.LoadUint8x16(b[i : i+16])
+			acc = acc.Add(va.Xor(vb).OnesCount())
+		}
+		total += sumUint8x16Pop(acc)
+	}
+	return total
+}
+
+// dot2BitNEON computes the exact 2-bit integer dot product
+// 4*pop(qHi&dHi) + 2*(pop(qHi&dLo)+pop(qLo&dHi)) + pop(qLo&dLo) in ONE fused
+// streaming pass (loading each bitplane byte once) with zero inner widening up
+// to 31*16 = 496 bytes (3968 dims).
+func dot2BitNEON(qHi, qLo, dHi, dLo []byte) int {
+	n := len(qHi)
+	var hh, hl, lh, ll int
+	i := 0
+	for i+16 <= n {
+		end := i + 31*16
+		if end > n {
+			end = n
+		}
+		accHH := archsimd.BroadcastUint8x16(0)
+		accHL := archsimd.BroadcastUint8x16(0)
+		accLH := archsimd.BroadcastUint8x16(0)
+		accLL := archsimd.BroadcastUint8x16(0)
+		for ; i+16 <= end; i += 16 {
+			vqh := archsimd.LoadUint8x16(qHi[i : i+16])
+			vql := archsimd.LoadUint8x16(qLo[i : i+16])
+			vdh := archsimd.LoadUint8x16(dHi[i : i+16])
+			vdl := archsimd.LoadUint8x16(dLo[i : i+16])
+			accHH = accHH.Add(vqh.And(vdh).OnesCount())
+			accHL = accHL.Add(vqh.And(vdl).OnesCount())
+			accLH = accLH.Add(vql.And(vdh).OnesCount())
+			accLL = accLL.Add(vql.And(vdl).OnesCount())
+		}
+		hh += sumUint8x16Pop(accHH)
+		hl += sumUint8x16Pop(accHL)
+		lh += sumUint8x16Pop(accLH)
+		ll += sumUint8x16Pop(accLL)
+	}
+	return (hh << 2) + ((hl + lh) << 1) + ll
+}
+
+// maxSim2BitStridedNEON computes 2-bit bitplane MaxSim via fused NEON AND + CNT.
+func maxSim2BitStridedNEON(qPlanes []byte, qMeta []Q2Meta, dPlanes []byte, dMeta []Q2Meta, nQ, nD, dim, planeBytes int) float32 {
+	if nQ == 0 || nD == 0 {
+		return 0
+	}
+	dimF := float32(dim)
+	tokBytes := 2 * planeBytes
+	var total float64
+
+	if planeBytes == 16 {
+		// Ultra-fast 128-dim register-resident 2x1 NEON path (zero inner loop!).
+		qi := 0
+		for ; qi+2 <= nQ; qi += 2 {
+			qb0 := qi * 32
+			qb1 := (qi + 1) * 32
+			q0H := archsimd.LoadUint8x16(qPlanes[qb0 : qb0+16])
+			q0L := archsimd.LoadUint8x16(qPlanes[qb0+16 : qb0+32])
+			q1H := archsimd.LoadUint8x16(qPlanes[qb1 : qb1+16])
+			q1L := archsimd.LoadUint8x16(qPlanes[qb1+16 : qb1+32])
+			qm0, qm1 := qMeta[qi], qMeta[qi+1]
+			m0 := float32(-math.MaxFloat32)
+			m1 := float32(-math.MaxFloat32)
+			for dj := 0; dj < nD; dj++ {
+				dBase := dj * 32
+				dHi := archsimd.LoadUint8x16(dPlanes[dBase : dBase+16])
+				dLo := archsimd.LoadUint8x16(dPlanes[dBase+16 : dBase+32])
+				dm := dMeta[dj]
+
+				hh0 := sumUint8x16Pop(q0H.And(dHi).OnesCount())
+				hl0 := sumUint8x16Pop(q0H.And(dLo).OnesCount())
+				lh0 := sumUint8x16Pop(q0L.And(dHi).OnesCount())
+				ll0 := sumUint8x16Pop(q0L.And(dLo).OnesCount())
+				if s := reconstruct2BitDot(dimF, qm0, dm, (hh0<<2)+((hl0+lh0)<<1)+ll0); s > m0 {
+					m0 = s
+				}
+
+				hh1 := sumUint8x16Pop(q1H.And(dHi).OnesCount())
+				hl1 := sumUint8x16Pop(q1H.And(dLo).OnesCount())
+				lh1 := sumUint8x16Pop(q1L.And(dHi).OnesCount())
+				ll1 := sumUint8x16Pop(q1L.And(dLo).OnesCount())
+				if s := reconstruct2BitDot(dimF, qm1, dm, (hh1<<2)+((hl1+lh1)<<1)+ll1); s > m1 {
+					m1 = s
+				}
+			}
+			total += float64(m0) + float64(m1)
+		}
+		for ; qi < nQ; qi++ {
+			qBase := qi * 32
+			qHi := archsimd.LoadUint8x16(qPlanes[qBase : qBase+16])
+			qLo := archsimd.LoadUint8x16(qPlanes[qBase+16 : qBase+32])
+			qm := qMeta[qi]
+			best := float32(-math.MaxFloat32)
+			for dj := 0; dj < nD; dj++ {
+				dBase := dj * 32
+				dHi := archsimd.LoadUint8x16(dPlanes[dBase : dBase+16])
+				dLo := archsimd.LoadUint8x16(dPlanes[dBase+16 : dBase+32])
+				hh := sumUint8x16Pop(qHi.And(dHi).OnesCount())
+				hl := sumUint8x16Pop(qHi.And(dLo).OnesCount())
+				lh := sumUint8x16Pop(qLo.And(dHi).OnesCount())
+				ll := sumUint8x16Pop(qLo.And(dLo).OnesCount())
+				if s := reconstruct2BitDot(dimF, qm, dMeta[dj], (hh<<2)+((hl+lh)<<1)+ll); s > best {
+					best = s
+				}
+			}
+			total += float64(best)
+		}
+		return float32(total)
+	}
+
+	// Fused single-pass NEON bitplane path (e.g. 1024-dim BGE-M3: 128B/plane).
+	for qi := 0; qi < nQ; qi++ {
+		qBase := qi * tokBytes
+		qHi := qPlanes[qBase : qBase+planeBytes]
+		qLo := qPlanes[qBase+planeBytes : qBase+tokBytes]
+		qm := qMeta[qi]
+		best := float32(-math.MaxFloat32)
+		for dj := 0; dj < nD; dj++ {
+			dBase := dj * tokBytes
+			intDot := dot2BitNEON(qHi, qLo, dPlanes[dBase:dBase+planeBytes], dPlanes[dBase+planeBytes:dBase+tokBytes])
+			if s := reconstruct2BitDot(dimF, qm, dMeta[dj], intDot); s > best {
+				best = s
+			}
+		}
+		total += float64(best)
+	}
+	return float32(total)
+}
+
+// maxSimBinaryStridedNEON computes 4x1 register-blocked 1-bit binary MaxSim
+// via NEON EOR + CNT.
+func maxSimBinaryStridedNEON(qPlanes []byte, qScale []float32, dPlanes []byte, dScale []float32, nQ, nD, dim, planeBytes int) float32 {
+	if nQ == 0 || nD == 0 {
+		return 0
+	}
+	var total float64
+
+	if planeBytes == 16 {
+		qi := 0
+		for ; qi+4 <= nQ; qi += 4 {
+			vq0 := archsimd.LoadUint8x16(qPlanes[(qi+0)*16 : (qi+1)*16])
+			vq1 := archsimd.LoadUint8x16(qPlanes[(qi+1)*16 : (qi+2)*16])
+			vq2 := archsimd.LoadUint8x16(qPlanes[(qi+2)*16 : (qi+3)*16])
+			vq3 := archsimd.LoadUint8x16(qPlanes[(qi+3)*16 : (qi+4)*16])
+			qs0, qs1, qs2, qs3 := qScale[qi], qScale[qi+1], qScale[qi+2], qScale[qi+3]
+			m0 := float32(-math.MaxFloat32)
+			m1 := float32(-math.MaxFloat32)
+			m2 := float32(-math.MaxFloat32)
+			m3 := float32(-math.MaxFloat32)
+			for dj := 0; dj < nD; dj++ {
+				vd := archsimd.LoadUint8x16(dPlanes[dj*16 : (dj+1)*16])
+				ds := dScale[dj]
+				if s := qs0 * ds * float32(dim-2*sumUint8x16Pop(vq0.Xor(vd).OnesCount())); s > m0 {
+					m0 = s
+				}
+				if s := qs1 * ds * float32(dim-2*sumUint8x16Pop(vq1.Xor(vd).OnesCount())); s > m1 {
+					m1 = s
+				}
+				if s := qs2 * ds * float32(dim-2*sumUint8x16Pop(vq2.Xor(vd).OnesCount())); s > m2 {
+					m2 = s
+				}
+				if s := qs3 * ds * float32(dim-2*sumUint8x16Pop(vq3.Xor(vd).OnesCount())); s > m3 {
+					m3 = s
+				}
+			}
+			total += float64(m0) + float64(m1) + float64(m2) + float64(m3)
+		}
+		for ; qi < nQ; qi++ {
+			vq := archsimd.LoadUint8x16(qPlanes[qi*16 : (qi+1)*16])
+			qs := qScale[qi]
+			best := float32(-math.MaxFloat32)
+			for dj := 0; dj < nD; dj++ {
+				vd := archsimd.LoadUint8x16(dPlanes[dj*16 : (dj+1)*16])
+				if s := qs * dScale[dj] * float32(dim-2*sumUint8x16Pop(vq.Xor(vd).OnesCount())); s > best {
+					best = s
+				}
+			}
+			total += float64(best)
+		}
+		return float32(total)
+	}
+
+	// 4x1 tiled streaming EOR+CNT for larger dims (e.g. 1024-dim BGE-M3: 128B/plane).
+	qi := 0
+	for ; qi+4 <= nQ; qi += 4 {
+		q0 := qPlanes[(qi+0)*planeBytes : (qi+1)*planeBytes]
+		q1 := qPlanes[(qi+1)*planeBytes : (qi+2)*planeBytes]
+		q2 := qPlanes[(qi+2)*planeBytes : (qi+3)*planeBytes]
+		q3 := qPlanes[(qi+3)*planeBytes : (qi+4)*planeBytes]
+		qs0, qs1, qs2, qs3 := qScale[qi], qScale[qi+1], qScale[qi+2], qScale[qi+3]
+		m0 := float32(-math.MaxFloat32)
+		m1 := float32(-math.MaxFloat32)
+		m2 := float32(-math.MaxFloat32)
+		m3 := float32(-math.MaxFloat32)
+		for dj := 0; dj < nD; dj++ {
+			d := dPlanes[dj*planeBytes : (dj+1)*planeBytes]
+			ds := dScale[dj]
+			var h0, h1, h2, h3 int
+			i := 0
+			for i+16 <= planeBytes {
+				end := i + 31*16
+				if end > planeBytes {
+					end = planeBytes
+				}
+				a0 := archsimd.BroadcastUint8x16(0)
+				a1 := archsimd.BroadcastUint8x16(0)
+				a2 := archsimd.BroadcastUint8x16(0)
+				a3 := archsimd.BroadcastUint8x16(0)
+				for ; i+16 <= end; i += 16 {
+					vd := archsimd.LoadUint8x16(d[i : i+16])
+					a0 = a0.Add(archsimd.LoadUint8x16(q0[i : i+16]).Xor(vd).OnesCount())
+					a1 = a1.Add(archsimd.LoadUint8x16(q1[i : i+16]).Xor(vd).OnesCount())
+					a2 = a2.Add(archsimd.LoadUint8x16(q2[i : i+16]).Xor(vd).OnesCount())
+					a3 = a3.Add(archsimd.LoadUint8x16(q3[i : i+16]).Xor(vd).OnesCount())
+				}
+				h0 += sumUint8x16Pop(a0)
+				h1 += sumUint8x16Pop(a1)
+				h2 += sumUint8x16Pop(a2)
+				h3 += sumUint8x16Pop(a3)
+			}
+			if s := qs0 * ds * float32(dim-2*h0); s > m0 {
+				m0 = s
+			}
+			if s := qs1 * ds * float32(dim-2*h1); s > m1 {
+				m1 = s
+			}
+			if s := qs2 * ds * float32(dim-2*h2); s > m2 {
+				m2 = s
+			}
+			if s := qs3 * ds * float32(dim-2*h3); s > m3 {
+				m3 = s
+			}
+		}
+		total += float64(m0) + float64(m1) + float64(m2) + float64(m3)
+	}
+	for ; qi < nQ; qi++ {
+		q := qPlanes[qi*planeBytes : (qi+1)*planeBytes]
+		qs := qScale[qi]
+		best := float32(-math.MaxFloat32)
+		for dj := 0; dj < nD; dj++ {
+			d := dPlanes[dj*planeBytes : (dj+1)*planeBytes]
+			ham := popXorNEON(q, d)
+			if s := qs * dScale[dj] * float32(dim-2*ham); s > best {
+				best = s
+			}
+		}
+		total += float64(best)
+	}
+	return float32(total)
+}

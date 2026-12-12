@@ -90,6 +90,10 @@ type Index struct {
 	// (conservative); clearing every document re-establishes it.
 	minDocLen uint32
 
+	// analyzer selects optional language-specific normalization/stemming.
+	// Zero value is AnalyzerDefault (exact existing PlanetScale TIN behavior).
+	analyzer Analyzer
+
 	// hotScratch caches one warm queryScratch per Index for deterministic
 	// zero-allocation steady-state queries (including across GC cycles and
 	// under -race where sync.Pool drops puts); concurrent readers beyond 1
@@ -412,6 +416,7 @@ func (ix *Index) Clone() *Index {
 		spellArena: append([]byte(nil), ix.spellArena...),
 		maxSpell:   ix.maxSpell,
 		minDocLen:  ix.minDocLen,
+		analyzer:   ix.analyzer,
 	}
 	for id, meta := range ix.docs {
 		cp.docs[id] = meta
@@ -469,7 +474,9 @@ func (ix *Index) Add(id DocID, text string) {
 		ix.appendLocked(id, hash, pos)
 		ix.learnLocked(hash, spelling)
 	}
-	if len(text) >= simdFoldThreshold && len(text) <= maxFoldDoc {
+	if ix.analyzer != AnalyzerDefault {
+		scanPortugueseString(text, ix.analyzer == AnalyzerPortugueseStop, spell, emit)
+	} else if len(text) >= simdFoldThreshold && len(text) <= maxFoldDoc {
 		if cap(ix.foldBuf) < len(text) {
 			ix.foldBuf = make([]byte, len(text))
 		}
@@ -512,7 +519,9 @@ func (ix *Index) AddBytes(id DocID, text []byte) {
 		ix.appendLocked(id, hash, pos)
 		ix.learnLocked(hash, spelling)
 	}
-	if len(text) >= simdFoldThreshold && len(text) <= maxFoldDoc {
+	if ix.analyzer != AnalyzerDefault {
+		scanPortugueseBytes(text, ix.analyzer == AnalyzerPortugueseStop, spell, emit)
+	} else if len(text) >= simdFoldThreshold && len(text) <= maxFoldDoc {
 		if cap(ix.foldBuf) < len(text) {
 			ix.foldBuf = make([]byte, len(text))
 		}
