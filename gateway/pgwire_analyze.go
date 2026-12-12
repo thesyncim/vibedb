@@ -52,7 +52,7 @@ type DistributedStatisticsStore interface {
 
 // FileStatisticsStore is a crash-safe, SHA-256-checksummed store for
 // ANALYZE-collected distributed table statistics. Writes use temp-file +
-// fsync + atomic rename + directory fsync.
+// chmod(0600) + fsync + atomic rename + directory fsync.
 type FileStatisticsStore struct {
 	path string
 	mu   sync.Mutex
@@ -159,6 +159,10 @@ func (s *FileStatisticsStore) Save(ctx context.Context, stats []TableStatistics)
 			_ = os.Remove(tmpPath)
 		}
 	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
 		return err
@@ -174,9 +178,8 @@ func (s *FileStatisticsStore) Save(ctx context.Context, stats []TableStatistics)
 		return err
 	}
 	cleanup = false
-	if df, derr := os.Open(dir); derr == nil {
-		_ = df.Sync()
-		_ = df.Close()
+	if err := fsyncDirHook(dir); err != nil {
+		return fmt.Errorf("gateway: sync statistics store directory %q: %w: %w", dir, ErrCommitOutcomeUnknown, err)
 	}
 	return nil
 }
