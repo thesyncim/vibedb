@@ -134,12 +134,15 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 		if constraints != nil {
 			for _, fk := range constraints.ForeignKeys() {
 				var refCols []string
-				if fk.RefColumn != "" {
-					refCols = []string{columnToJSONPointer(fk.RefColumn)}
+				if len(fk.RefColumns) > 0 {
+					refCols = make([]string, len(fk.RefColumns))
+					for j, rc := range fk.RefColumns {
+						refCols[j] = columnToJSONPointer(rc)
+					}
 				}
 				info.ForeignKeys = append(info.ForeignKeys, driver.ForeignKeyInfo{
 					Name:       fk.Name,
-					Columns:    []string{fk.Pointer},
+					Columns:    slices.Clone(fk.Pointers),
 					RefTable:   fk.RefTable,
 					RefColumns: refCols,
 					OnDelete:   fk.OnDelete.String(),

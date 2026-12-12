@@ -1306,47 +1306,60 @@ func (p *postgresMergeStatement) validateStandaloneMergeForeignKeys(
 ) error {
 	exec := p.session.backend.Executor
 	constraints := snap.declaredTableConstraints(table)
-	// Outgoing foreign keys for inserted and updated docs.
+	// Outgoing foreign keys for inserted and updated docs (SQL MATCH SIMPLE).
 	if fks := constraints.ForeignKeys(); len(fks) != 0 && len(eval.writtenDocs) > 0 {
 		for _, fk := range fks {
-			ptr, err := vibejson.CompilePointer(fk.Pointer)
-			if err != nil {
-				return fmt.Errorf("%w: invalid foreign key pointer %q", driver.ErrForeignKeyViolation, fk.Pointer)
+			_, refCols := resolveParentRefColumns(snap, fk.RefTable, fk.RefColumns)
+			if len(fk.Pointers) == 0 || len(fk.Pointers) != len(refCols) {
+				return fmt.Errorf("%w: invalid foreign key column mapping on constraint %q of table %q",
+					driver.ErrForeignKeyViolation, fk.Name, table)
 			}
-			_, refCol := resolveParentRefColumn(snap, fk.RefTable, fk.RefColumn)
-			distinct, params, err := extractDistinctFKValues(eval.writtenDocs, ptr)
+			ptrs, err := compileFKPointers(fk.Pointers)
+			if err != nil {
+				return fmt.Errorf("%w: invalid foreign key pointer on constraint %q: %v",
+					driver.ErrForeignKeyViolation, fk.Name, err)
+			}
+			distinct, tuples, err := extractDistinctFKTuples(eval.writtenDocs, ptrs)
 			if err != nil {
 				return fmt.Errorf("%w: constraint %q on table %q: %v", driver.ErrForeignKeyViolation, fk.Name, table, err)
 			}
 			if len(distinct) == 0 {
 				continue
 			}
-			var sb strings.Builder
-			sb.WriteString("SELECT ")
-			sb.WriteString(quoteSQLIdentifier(refCol))
-			sb.WriteString(" FROM ")
-			sb.WriteString(quoteSQLIdentifier(fk.RefTable))
-			sb.WriteString(" WHERE ")
-			sb.WriteString(quoteSQLIdentifier(refCol))
-			sb.WriteString(" IN (")
-			for i := range params {
-				if i > 0 {
-					sb.WriteByte(',')
-				}
-				sb.WriteByte('?')
+			found := make(map[string]struct{}, len(distinct))
+			batchSize := fkCompositeBatchLimit(len(refCols))
+			if batchSize == 0 || batchSize > len(tuples) {
+				batchSize = len(tuples)
 			}
-			sb.WriteByte(')')
-			res, err := exec.queryForMutation(ctx, Query{SQL: sb.String(), Params: params, Class: ClassBatch})
-			if err != nil {
-				if isCatalogTableNotFound(err) {
-					return fmt.Errorf("%w: referenced table %q does not exist", driver.ErrForeignKeyViolation, fk.RefTable)
+			for start := 0; start < len(tuples); start += batchSize {
+				end := min(start+batchSize, len(tuples))
+				chunk := tuples[start:end]
+				var sb strings.Builder
+				sb.WriteString("SELECT ")
+				for i, col := range refCols {
+					if i > 0 {
+						sb.WriteString(", ")
+					}
+					sb.WriteString(quoteSQLIdentifier(col))
 				}
-				return err
-			}
-			found := make(map[string]struct{}, len(res.Rows))
-			for _, row := range res.Rows {
-				if len(row) > 0 && !row[0].Null {
-					found[canonicalCellKey(row[0].Bytes)] = struct{}{}
+				sb.WriteString(" FROM ")
+				sb.WriteString(quoteSQLIdentifier(fk.RefTable))
+				sb.WriteString(" WHERE ")
+				params, predErr := appendFKTuplePredicate(&sb, refCols, chunk)
+				if predErr != nil {
+					return fmt.Errorf("%w: constraint %q on table %q: %v", driver.ErrForeignKeyViolation, fk.Name, table, predErr)
+				}
+				res, queryErr := exec.queryForMutation(ctx, Query{SQL: sb.String(), Params: params, Class: ClassBatch})
+				if queryErr != nil {
+					if isCatalogTableNotFound(queryErr) {
+						return fmt.Errorf("%w: referenced table %q does not exist", driver.ErrForeignKeyViolation, fk.RefTable)
+					}
+					return queryErr
+				}
+				for _, row := range res.Rows {
+					if key, ok := rowToCanonicalTupleKey(row, len(refCols)); ok {
+						found[key] = struct{}{}
+					}
 				}
 			}
 			for _, key := range distinct {
@@ -1365,60 +1378,67 @@ func (p *postgresMergeStatement) validateStandaloneMergeForeignKeys(
 	}
 	if len(eval.deletedDocs) > 0 {
 		for _, ref := range refs {
-			_, refCol := resolveParentRefColumn(snap, table, ref.fk.RefColumn)
-			refPtr, err := vibejson.CompilePointer(columnToJSONPointer(refCol))
+			_, refCols := resolveParentRefColumns(snap, table, ref.fk.RefColumns)
+			refPtrs, err := compileFKColumnPointers(refCols)
 			if err != nil {
 				return err
 			}
-			_, params, err := extractDistinctFKValues(eval.deletedDocs, refPtr)
+			_, tuples, err := extractDistinctFKTuples(eval.deletedDocs, refPtrs)
 			if err != nil {
 				return err
 			}
-			if len(params) == 0 {
+			if len(tuples) == 0 {
 				continue
 			}
-			if err := checkStandaloneReferencingChildren(ctx, exec, table, ref, params, true); err != nil {
+			if err := checkStandaloneReferencingChildren(ctx, exec, table, ref, tuples, true); err != nil {
 				return err
 			}
 		}
 	}
 	if len(eval.parentUpdates) > 0 {
 		for _, ref := range refs {
-			_, refCol := resolveParentRefColumn(snap, table, ref.fk.RefColumn)
-			refPtr, err := vibejson.CompilePointer(columnToJSONPointer(refCol))
+			_, refCols := resolveParentRefColumns(snap, table, ref.fk.RefColumns)
+			refPtrs, err := compileFKColumnPointers(refCols)
 			if err != nil {
 				return err
 			}
 			seenOld := make(map[string]struct{}, len(eval.parentUpdates))
-			params := make([]shardservice.Param, 0, len(eval.parentUpdates))
+			tuples := make([][]distribution.Scalar, 0, len(eval.parentUpdates))
 			for _, u := range eval.parentUpdates {
-				oldVal, oldFound, err := extractScalarAtPointer(u.oldDoc, refPtr)
+				oldTuple, oldFound, err := extractScalarTuple(u.oldDoc, refPtrs)
 				if err != nil {
 					return err
 				}
 				if !oldFound {
 					continue
 				}
-				oldKey := canonicalScalarKey(oldVal)
-				newVal, newFound, err := extractScalarAtPointer(u.newDoc, refPtr)
+				oldKey, err := canonicalScalarTupleKey(oldTuple)
 				if err != nil {
 					return err
 				}
-				if newFound && canonicalScalarKey(newVal) == oldKey {
-					continue
+				newTuple, newFound, err := extractScalarTuple(u.newDoc, refPtrs)
+				if err != nil {
+					return err
+				}
+				if newFound {
+					newKey, err := canonicalScalarTupleKey(newTuple)
+					if err != nil {
+						return err
+					}
+					if newKey == oldKey {
+						continue
+					}
 				}
 				if _, dup := seenOld[oldKey]; dup {
 					continue
 				}
-				if sp, ok := scalarToShardParam(oldVal); ok {
-					seenOld[oldKey] = struct{}{}
-					params = append(params, sp)
-				}
+				seenOld[oldKey] = struct{}{}
+				tuples = append(tuples, oldTuple)
 			}
-			if len(params) == 0 {
+			if len(tuples) == 0 {
 				continue
 			}
-			if err := checkStandaloneReferencingChildren(ctx, exec, table, ref, params, false); err != nil {
+			if err := checkStandaloneReferencingChildren(ctx, exec, table, ref, tuples, false); err != nil {
 				return err
 			}
 		}
@@ -1431,41 +1451,46 @@ func checkStandaloneReferencingChildren(
 	exec *Executor,
 	parentTable string,
 	ref referencingClusterFK,
-	params []shardservice.Param,
+	tuples [][]distribution.Scalar,
 	isDelete bool,
 ) error {
-	var sb strings.Builder
-	sb.WriteString("SELECT ")
-	sb.WriteString(quoteSQLIdentifier(unescapePointerColumn(ref.childPK)))
-	sb.WriteString(" FROM ")
-	sb.WriteString(quoteSQLIdentifier(ref.childTable))
-	sb.WriteString(" WHERE ")
-	sb.WriteString(quoteSQLIdentifier(ref.fk.Column))
-	sb.WriteString(" IN (")
-	for i := range params {
-		if i > 0 {
-			sb.WriteByte(',')
+	batchSize := fkCompositeBatchLimit(len(ref.fk.Columns))
+	if batchSize == 0 || batchSize > len(tuples) {
+		batchSize = len(tuples)
+	}
+	for start := 0; start < len(tuples); start += batchSize {
+		end := min(start+batchSize, len(tuples))
+		chunk := tuples[start:end]
+		var sb strings.Builder
+		sb.WriteString("SELECT ")
+		sb.WriteString(quoteSQLIdentifier(unescapePointerColumn(ref.childPK)))
+		sb.WriteString(" FROM ")
+		sb.WriteString(quoteSQLIdentifier(ref.childTable))
+		sb.WriteString(" WHERE ")
+		params, predErr := appendFKTuplePredicate(&sb, ref.fk.Columns, chunk)
+		if predErr != nil {
+			return predErr
 		}
-		sb.WriteByte('?')
+		sb.WriteString(" LIMIT 1")
+		res, err := exec.queryForMutation(ctx, Query{SQL: sb.String(), Params: params, Class: ClassBatch})
+		if err != nil {
+			return err
+		}
+		if len(res.Rows) == 0 {
+			continue
+		}
+		action := ref.fk.OnUpdate
+		if isDelete {
+			action = ref.fk.OnDelete
+		}
+		if action == sqlast.ReferentialCascade || action == sqlast.ReferentialSetNull {
+			return fmt.Errorf("%w: update or delete on table %q violates foreign key constraint %q on table %q (cross-table %s requires distributed transactions)",
+				driver.ErrForeignKeyViolation, parentTable, ref.fk.Name, ref.childTable, action.String())
+		}
+		return fmt.Errorf("%w: update or delete on table %q violates foreign key constraint %q on table %q",
+			driver.ErrForeignKeyViolation, parentTable, ref.fk.Name, ref.childTable)
 	}
-	sb.WriteString(") LIMIT 1")
-	res, err := exec.queryForMutation(ctx, Query{SQL: sb.String(), Params: params, Class: ClassBatch})
-	if err != nil {
-		return err
-	}
-	if len(res.Rows) == 0 {
-		return nil
-	}
-	action := ref.fk.OnUpdate
-	if isDelete {
-		action = ref.fk.OnDelete
-	}
-	if action == sqlast.ReferentialCascade || action == sqlast.ReferentialSetNull {
-		return fmt.Errorf("%w: update or delete on table %q violates foreign key constraint %q on table %q (cross-table %s requires distributed transactions)",
-			driver.ErrForeignKeyViolation, parentTable, ref.fk.Name, ref.childTable, action.String())
-	}
-	return fmt.Errorf("%w: update or delete on table %q violates foreign key constraint %q on table %q",
-		driver.ErrForeignKeyViolation, parentTable, ref.fk.Name, ref.childTable)
+	return nil
 }
 
 type mergeRowOp uint8

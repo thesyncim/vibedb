@@ -530,7 +530,7 @@ func (p GlobalIndexProgram) resolveIndexOwner(
 	key []distribution.Scalar,
 ) (globalIndexOwner, error) {
 	mapper := distribution.NewNativeMapperWithBucketBits(
-		p.indexSpec.Arity, p.indexSpec.EffectiveBucketBits(),
+		len(p.keyPointers), p.indexSpec.EffectiveBucketBits(),
 	)
 	point, err := mapper.PointFor(key)
 	if err != nil {

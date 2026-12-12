@@ -15,13 +15,13 @@ import (
 
 // devTableGlobalIndex is one creation-time global index stored as a hidden
 // relation colocated in its base table's own distribution. A colocated
-// relation shares the base distribution's arity-one mapper, so its key is
-// exactly one path; the locator is the base primary key, which is also the
-// base placement column.
+// relation shares the base distribution while hashing its full 1..4-column
+// canonical tuple via KeyArity; the locator is the base primary key, which is
+// also the base placement column.
 type devTableGlobalIndex struct {
 	Name     string
 	Relation string
-	Path     string
+	Paths    []string
 	Unique   bool
 	IndexID  uint64
 }
@@ -53,7 +53,7 @@ func devTableIndexID(placementOrdinal uint64, declaration int) uint64 {
 
 func devTableRelationSQL(index devTableGlobalIndex) sqldriver.ReplicatedGlobalIndexRelation {
 	return sqldriver.ReplicatedGlobalIndexRelation{Table: index.Relation, IndexID: index.IndexID, Incarnation: 1,
-		LocatorCount: 1, Unique: index.Unique, KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
+		LocatorCount: 1, Unique: index.Unique, KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: uint8(len(index.Paths)),
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		BucketBits: distribution.DefaultVirtualBucketBits}
 }
@@ -85,7 +85,7 @@ func (schema devTableSchema) indexDescriptors(table devTableProvision) []gateway
 			flags |= gateway.IndexUnique
 		}
 		descriptors = append(descriptors, gateway.IndexDescriptor{IndexID: global.IndexID, Incarnation: 1,
-			Table: table.Table, Name: global.Name, Relation: global.Relation, Paths: []string{global.Path},
+			Table: table.Table, Name: global.Name, Relation: global.Relation, Paths: slices.Clone(global.Paths),
 			LocatorPaths: []string{table.PrimaryKey}, PrimaryPath: table.PrimaryKey, Flags: flags, Lifecycle: gateway.IndexReady})
 	}
 	return descriptors
@@ -153,28 +153,46 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 	effectiveIndexes := slices.Clone(indexes)
 	effectiveCreateTable := createTable
 
-	// Lower single-column inline/table UNIQUE constraints into colocated global
-	// unique indexes so cluster writes enforce uniqueness globally across shards
-	// (SQLSTATE 23505) without emitting untracked local unique indexes in shards.
-	var uniquePaths []string
+	// Lower inline and table-level UNIQUE (1..4 columns) constraints into
+	// colocated global unique indexes so cluster writes enforce uniqueness
+	// globally across shards (SQLSTATE 23505) without emitting untracked local
+	// unique indexes in shards.
+	var uniquePathSets [][]string
+	seenUniqueSet := make(map[string]bool)
+	addUniqueSet := func(ptrs []string) {
+		if len(ptrs) == 0 || (len(ptrs) == 1 && ptrs[0] == primaryKey) {
+			return
+		}
+		key := strings.Join(ptrs, "\x00")
+		if seenUniqueSet[key] {
+			return
+		}
+		seenUniqueSet[key] = true
+		uniquePathSets = append(uniquePathSets, ptrs)
+	}
 	hasInlineUnique := len(tree.CreateTable.UniqueConstraints) != 0
 	for i := range tree.CreateTable.Columns {
 		if tree.CreateTable.Columns[i].Unique {
 			hasInlineUnique = true
 			if tree.CreateTable.Columns[i].Path != nil {
-				ptr := string(tree.CreateTable.Columns[i].Path.AppendPointer(nil))
-				if ptr != primaryKey && !slices.Contains(uniquePaths, ptr) {
-					uniquePaths = append(uniquePaths, ptr)
-				}
+				addUniqueSet([]string{string(tree.CreateTable.Columns[i].Path.AppendPointer(nil))})
 			}
 			tree.CreateTable.Columns[i].Unique = false
 		}
 	}
 	for _, uq := range tree.CreateTable.UniqueConstraints {
-		if len(uq) == 1 && uq[0] != nil {
-			ptr := string(uq[0].AppendPointer(nil))
-			if ptr != primaryKey && !slices.Contains(uniquePaths, ptr) {
-				uniquePaths = append(uniquePaths, ptr)
+		if len(uq) >= 1 && len(uq) <= 4 {
+			ptrs := make([]string, 0, len(uq))
+			valid := true
+			for _, p := range uq {
+				if p == nil {
+					valid = false
+					break
+				}
+				ptrs = append(ptrs, string(p.AppendPointer(nil)))
+			}
+			if valid {
+				addUniqueSet(ptrs)
 			}
 		}
 	}
@@ -182,24 +200,45 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 		tree.CreateTable.UniqueConstraints = nil
 		effectiveCreateTable = gateway.RenderReplicatedCreateTable(tree.CreateTable)
 	}
-	if len(uniquePaths) != 0 {
-		existingUniquePaths := make(map[string]bool)
+	if len(uniquePathSets) != 0 {
+		existingUniqueSets := make(map[string]bool)
 		usedNames := make(map[string]bool)
 		for _, source := range effectiveIndexes {
 			if st, pErr := sqlast.ParseStatement(source); pErr == nil && st.CreateIndex != nil {
 				usedNames[st.CreateIndex.Name] = true
-				if st.CreateIndex.Unique && len(st.CreateIndex.Paths) == 1 && st.CreateIndex.Paths[0] != nil {
-					existingUniquePaths[string(st.CreateIndex.Paths[0].AppendPointer(nil))] = true
+				if st.CreateIndex.Unique && len(st.CreateIndex.Paths) >= 1 && len(st.CreateIndex.Paths) <= 4 {
+					ptrs := make([]string, 0, len(st.CreateIndex.Paths))
+					valid := true
+					for _, p := range st.CreateIndex.Paths {
+						if p == nil {
+							valid = false
+							break
+						}
+						ptrs = append(ptrs, string(p.AppendPointer(nil)))
+					}
+					if valid {
+						existingUniqueSets[strings.Join(ptrs, "\x00")] = true
+					}
 				}
 			}
 		}
 		ordinal := 0
-		for _, ptr := range uniquePaths {
-			if existingUniquePaths[ptr] {
+		for _, ptrs := range uniquePathSets {
+			if existingUniqueSets[strings.Join(ptrs, "\x00")] {
 				continue
 			}
-			colIdent := strings.TrimPrefix(ptr, "/")
-			candidate := "uq_" + strings.ToLower(colIdent)
+			colIdents := make([]string, len(ptrs))
+			colExprs := make([]string, len(ptrs))
+			for i, ptr := range ptrs {
+				col := strings.TrimPrefix(ptr, "/")
+				colIdents[i] = col
+				if validDevTableIdentifier(col) {
+					colExprs[i] = col
+				} else {
+					colExprs[i] = `"` + strings.ReplaceAll(col, `"`, `""`) + `"`
+				}
+			}
+			candidate := "uq_" + strings.ToLower(strings.Join(colIdents, "_"))
 			if !validDevTableIdentifier(candidate) || len(name)+2+len(candidate) > 63 || usedNames[candidate] {
 				for {
 					ordinal++
@@ -211,7 +250,7 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 			}
 			usedNames[candidate] = true
 			effectiveIndexes = append(effectiveIndexes,
-				fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s)", candidate, name, colIdent))
+				fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s)", candidate, name, strings.Join(colExprs, ", ")))
 		}
 	}
 
@@ -289,17 +328,22 @@ func devTableSchemaOf(table devTableProvision) (devTableSchema, error) {
 			schema.localIDs = append(schema.localIDs, id)
 			continue
 		}
-		if len(paths) != 1 {
-			return devTableSchema{}, fmt.Errorf("%w: global index %q has %d columns; a relation colocated in its table's distribution is keyed by exactly one", errDevCluster, index.Name, len(paths))
+		if len(paths) < 1 || len(paths) > 4 {
+			return devTableSchema{}, fmt.Errorf("%w: global index %q has %d columns; a global index supports between 1 and 4 columns", errDevCluster, index.Name, len(paths))
 		}
-		if paths[0] == table.PrimaryKey {
+		for pi, p := range paths {
+			if slices.Contains(paths[:pi], p) {
+				return devTableSchema{}, fmt.Errorf("%w: global index %q repeats column %q", errDevCluster, index.Name, strings.TrimPrefix(p, "/"))
+			}
+		}
+		if len(paths) == 1 && paths[0] == table.PrimaryKey {
 			return devTableSchema{}, fmt.Errorf("%w: global index %q repeats the primary key", errDevCluster, index.Name)
 		}
 		relation := table.Table + "__" + index.Name
 		if !validDevTableIdentifier(relation) {
 			return devTableSchema{}, fmt.Errorf("%w: global index relation %q exceeds the 63-byte table name bound", errDevCluster, relation)
 		}
-		schema.globals = append(schema.globals, devTableGlobalIndex{Name: index.Name, Relation: relation, Path: paths[0], Unique: index.Unique, IndexID: id})
+		schema.globals = append(schema.globals, devTableGlobalIndex{Name: index.Name, Relation: relation, Paths: paths, Unique: index.Unique, IndexID: id})
 	}
 	for _, global := range table.GlobalIndexes {
 		if !slices.ContainsFunc(schema.globals, func(index devTableGlobalIndex) bool { return index.Name == global && !index.Unique }) {

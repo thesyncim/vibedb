@@ -16,7 +16,6 @@ func TestDistributedSchemaDDLRejectsUnsupportedUniqueIndexAtEveryAdmissionBounda
 		name string
 		sql  string
 	}{
-		{"multi-column", `CREATE UNIQUE INDEX by_email_kind ON messages (email, kind)`},
 		{"partial-where", `CREATE UNIQUE INDEX by_email_active ON messages (email) WHERE active = true`},
 		{"include", `CREATE UNIQUE INDEX by_email_inc ON messages (email) INCLUDE (kind)`},
 		{"access-method", `CREATE UNIQUE INDEX by_email_tin ON messages USING tin (email)`},
@@ -55,18 +54,24 @@ func TestDistributedSchemaDDLRejectsUnsupportedUniqueIndexAtEveryAdmissionBounda
 		})
 	}
 
-	// Single-column exact scalar CREATE UNIQUE INDEX is admitted and planned
-	// as a colocated global unique index starting in IndexBuilding lifecycle.
+	// Single- and multi-column (1..4) exact scalar CREATE UNIQUE INDEX are
+	// admitted and planned as colocated global unique indexes starting in
+	// IndexBuilding lifecycle.
 	const singleCol = `CREATE UNIQUE INDEX by_email ON messages (email)`
 	resolved, err := ResolveReplicatedSchemaDDLTable(snapshot, singleCol)
 	if err != nil || resolved != "messages" {
 		t.Fatalf("ResolveReplicatedSchemaDDLTable(single-column unique) = %q, %v; want messages, nil", resolved, err)
 	}
+	const multiCol = `CREATE UNIQUE INDEX by_email_kind ON messages (email, kind)`
+	resolvedMulti, err := ResolveReplicatedSchemaDDLTable(snapshot, multiCol)
+	if err != nil || resolvedMulti != "messages" {
+		t.Fatalf("ResolveReplicatedSchemaDDLTable(multi-column unique) = %q, %v; want messages, nil", resolvedMulti, err)
+	}
 	config, endpoints, descriptor, profile := testReplicatedTableInput(t)
 	rf3Snap, err := NewSnapshotWithReplicatedTableMetadata(
 		config, endpoints, 7, nil, nil,
 		[]ReplicatedShardDescriptor{descriptor}, []ReplicatedTableProfile{profile},
-		[]ReplicatedTableDeclaration{{Table: "messages", CreateTable: `CREATE TABLE messages (id TEXT PRIMARY KEY, email TEXT)`}},
+		[]ReplicatedTableDeclaration{{Table: "messages", CreateTable: `CREATE TABLE messages (id TEXT PRIMARY KEY, email TEXT, kind TEXT)`}},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -79,6 +84,16 @@ func TestDistributedSchemaDDLRejectsUnsupportedUniqueIndexAtEveryAdmissionBounda
 	if idx.Name != "by_email" || idx.Relation != "messages__by_email" ||
 		idx.Flags != (IndexGlobal|IndexUnique|IndexOrdered) || idx.Lifecycle != IndexBuilding {
 		t.Fatalf("planned unique index = %+v, want global unique ordered IndexBuilding", idx)
+	}
+	plannedMulti, noOp, err := schemaDDLPlanIndexes(rf3Snap, "messages", multiCol)
+	if err != nil || noOp || len(plannedMulti) != 1 {
+		t.Fatalf("schemaDDLPlanIndexes(multi-column unique) = %+v noOp=%t err=%v", plannedMulti, noOp, err)
+	}
+	idxMulti := plannedMulti[0]
+	if idxMulti.Name != "by_email_kind" || idxMulti.Relation != "messages__by_email_kind" ||
+		len(idxMulti.Paths) != 2 || idxMulti.Paths[0] != "/email" || idxMulti.Paths[1] != "/kind" ||
+		idxMulti.Flags != (IndexGlobal|IndexUnique|IndexOrdered) || idxMulti.Lifecycle != IndexBuilding {
+		t.Fatalf("planned multi-column unique index = %+v, want 2-path global unique ordered IndexBuilding", idxMulti)
 	}
 }
 

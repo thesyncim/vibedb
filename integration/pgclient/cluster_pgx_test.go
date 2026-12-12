@@ -52,10 +52,10 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	// DDL the cluster cannot enforce is refused by name before provisioning,
 	// so it neither half-creates a table nor blocks the DDL that follows.
 	for _, refused := range []string{
-		`CREATE TABLE bad (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))`,
+		`CREATE TABLE bad (id TEXT PRIMARY KEY, a TEXT) USING hash`,
 		`CREATE TABLE bad (id TEXT PRIMARY KEY, s INTEGER DEFAULT currval('s'))`,
 		`CREATE TABLE bad (a TEXT, b TEXT, PRIMARY KEY (a, b))`,
-		`CREATE UNIQUE INDEX uq_accounts_owner_balance ON accounts (owner, balance)`,
+		`CREATE UNIQUE INDEX uq_accounts_partial ON accounts (owner) WHERE balance > 0`,
 		`ALTER TABLE accounts DROP COLUMN owner CASCADE`,
 		`ALTER TABLE accounts ADD CONSTRAINT fk_acct FOREIGN KEY (owner) REFERENCES ledger (id)`,
 		`ALTER TABLE accounts ADD COLUMN region TEXT NOT NULL`,

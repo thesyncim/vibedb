@@ -488,7 +488,11 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 			}
 			globalRelations[d.Relation] = d.Table + "." + d.Name
 			relationSpec := specs[relationPlacement.Distribution]
-			if relationSpec.Arity != len(d.Paths) {
+			// Colocated global index relations share the base table's arity-1
+			// distribution while routing their full 1..4-column canonical tuple
+			// by KeyArity. Only independently distributed global index relations
+			// must match their own distribution spec arity.
+			if relationPlacement.Distribution != placement.Distribution && relationSpec.Arity != len(d.Paths) {
 				return plannerIndexBuild{}, indexCatalogError(d, fmt.Sprintf(
 					"global relation placement arity %d does not match index key arity %d",
 					relationSpec.Arity, len(d.Paths)))

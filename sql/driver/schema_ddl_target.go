@@ -845,11 +845,14 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			return transform, false, ErrTableNotFound
 		}
 		if definition.Unique {
-			if len(definition.Definition.Paths) != 1 {
+			if len(definition.Definition.Paths) < 1 || len(definition.Definition.Paths) > 4 {
 				return transform, false, sqlast.NewFeatureNotSupportedError(
 					statement.SQL(), 0,
-					"CREATE UNIQUE INDEX on the cluster endpoint supports only single-column unique indexes",
+					"CREATE UNIQUE INDEX on the cluster endpoint supports between 1 and 4 columns",
 				)
+			}
+			if _, err := store.CompileExactIndex(definition.Definition); err != nil {
+				return transform, false, err
 			}
 			for _, existing := range meta.Indexes {
 				if existing.Name == definition.Definition.Name {
@@ -918,7 +921,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 				LocatorCount:  1,
 				Unique:        true,
 				KeyEncoding:   ReplicatedRelationKeyCanonicalTuple,
-				KeyArity:      1,
+				KeyArity:      uint8(len(definition.Definition.Paths)),
 				TupleVersion:  distribution.CurrentTupleVersion,
 				MapperVersion: distribution.NativeMapperVersion,
 				BucketBits:    bucketBits,

@@ -75,6 +75,15 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 	if err := ValidateClusterDDL(text, parsed); err != nil {
 		return nil, err
 	}
+	if parsed.Kind == sqlast.KindCreateTable && parsed.CreateTable != nil {
+		var snap *Snapshot
+		if s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
+			snap = s.backend.Executor.catalog.Current()
+		}
+		if err := ValidateClusterCreateTableForeignKeys(snap, parsed.CreateTable); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.rejectExistingColumn(parsed); err != nil {
 		return nil, err
 	}

@@ -19,7 +19,7 @@ const (
 	// ClusterSchemaProvisioning is a declaration provisioned with its table
 	// before the group serves writes: `vibedb cluster dev --table-schema`, a
 	// shard preparation manifest, or an operator bootstrap input. It accepts
-	// what online DDL accepts plus a single-column CREATE UNIQUE INDEX, which
+	// what online DDL accepts plus CREATE UNIQUE INDEX (1 to 4 columns), which
 	// provisioning stores as a unique global-index relation that every write
 	// checks; the relation starts empty, so no coordinated build is needed.
 	ClusterSchemaProvisioning
@@ -61,8 +61,8 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		}
 		if len(create.UniqueConstraints) != 0 {
 			for _, uq := range create.UniqueConstraints {
-				if len(uq) != 1 {
-					return refuse(create.Pos, "multi-column UNIQUE constraints are not supported on the cluster endpoint: a colocated unique global index is keyed by one column")
+				if len(uq) < 1 || len(uq) > 4 {
+					return refuse(create.Pos, "UNIQUE constraints on the cluster endpoint support between 1 and 4 columns")
 				}
 			}
 		}
@@ -140,8 +140,8 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		if index == nil || !index.Unique {
 			return nil
 		}
-		if len(index.Paths) != 1 {
-			return refuse(0, "CREATE UNIQUE INDEX on the cluster endpoint supports only single-column unique indexes")
+		if len(index.Paths) < 1 || len(index.Paths) > 4 {
+			return refuse(0, "CREATE UNIQUE INDEX on the cluster endpoint supports between 1 and 4 columns")
 		}
 		if index.Method != "" || index.Where != nil || len(index.Include) != 0 {
 			return refuse(0, "CREATE UNIQUE INDEX on the cluster endpoint supports only exact scalar indexes over all rows: no access method, WHERE, or INCLUDE")

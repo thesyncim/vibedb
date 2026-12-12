@@ -1617,7 +1617,7 @@ func devGlobalRelationProfiles(identity sqldriver.ReplicatedShardStoreIdentity, 
 			return nil, fmt.Errorf("%w: global relation slot %d differs from index %q", errDevCluster, i+2, global.Name)
 		}
 		profiles = append(profiles, gateway.ReplicatedTableProfile{
-			Table: global.Relation, Relation: replication.RelationID(relation.Relation), PrimaryKey: global.Path,
+			Table: global.Relation, Relation: replication.RelationID(relation.Relation), PrimaryKey: global.Paths[0],
 			SchemaGeneration: schemaGeneration, LogicalSchemaDigest: logical,
 			MaxKeyBytes: uint16(relation.Limits.MaxKeyBytes), MaxDocumentBytes: uint32(relation.Limits.MaxDocumentBytes),
 		})

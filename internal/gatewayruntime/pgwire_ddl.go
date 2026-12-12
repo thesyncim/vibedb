@@ -99,6 +99,9 @@ func newGatewayDevDDL(socket string, authority *gateway.ReplicatedCatalogAuthori
 			}
 			return fmt.Errorf("%w: %s", sqldriver.ErrTableExists, tree.CreateTable.Table)
 		}
+		if err := gateway.ValidateClusterCreateTableForeignKeys(current, tree.CreateTable); err != nil {
+			return err
+		}
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://dev/create-table", strings.NewReader(text))
 		if err != nil {
 			return err
