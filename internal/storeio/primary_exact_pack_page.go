@@ -39,7 +39,19 @@ func OpenPrimaryExactPackPage(src []byte, expected PageRef, bounds PrimaryExactI
 		return primaryExactCorrupt("pack reference")
 	}
 	header, payload, err := OpenPage(src)
-	if err != nil || header.StoreID != bounds.StoreID || header.Generation != expected.Generation || header.LogicalID != expected.LogicalID || header.PageSize != expected.Length || header.Kind != PagePrimaryExactPack {
+	if err != nil {
+		return primaryExactCorrupt("pack envelope")
+	}
+	return ValidatePrimaryExactPackPageLoaded(header, payload, expected, bounds, decoder)
+}
+
+// ValidatePrimaryExactPackPageLoaded validates an already CRC-verified exact
+// pack payload during PageCache admission using the caller's prepared decoder.
+func ValidatePrimaryExactPackPageLoaded(header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds, decoder *PrimaryExactPackDecoder) error {
+	if decoder == nil || expected.Length > PrimaryExactPackMaxDecodedBytes || !validPrimaryExactRef(expected, PagePrimaryExactPack, bounds) {
+		return primaryExactCorrupt("pack reference")
+	}
+	if header.StoreID != bounds.StoreID || header.Generation != expected.Generation || header.LogicalID != expected.LogicalID || header.PageSize != expected.Length || header.Kind != PagePrimaryExactPack || header.PayloadLength != uint32(len(payload)) {
 		return primaryExactCorrupt("pack envelope")
 	}
 	if err := decoder.Open(payload); err != nil {
@@ -91,7 +103,27 @@ func OpenPrimaryExactInventoryPage(src []byte, expected PageRef, bounds PrimaryE
 		return PrimaryExactInventoryView{}, primaryExactCorrupt("inventory reference")
 	}
 	header, payload, err := OpenPage(src)
-	if err != nil || header.StoreID != bounds.StoreID || header.Generation != expected.Generation || header.LogicalID != expected.LogicalID || header.PageSize != expected.Length || header.Kind != PagePrimaryExactInventory || len(payload) < primaryExactInventoryHeaderBytes || binary.LittleEndian.Uint32(payload) != primaryExactVersion || !allZero(payload[8+PageRefSize:primaryExactInventoryHeaderBytes]) {
+	if err != nil {
+		return PrimaryExactInventoryView{}, primaryExactCorrupt("inventory envelope")
+	}
+	return openPrimaryExactInventoryPagePayload(header, payload, expected, bounds)
+}
+
+// ValidatePrimaryExactInventoryPageLoaded validates an already CRC-verified
+// exact inventory payload during PageCache admission.
+func ValidatePrimaryExactInventoryPageLoaded(header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds) error {
+	if !validPrimaryExactRef(expected, PagePrimaryExactInventory, bounds) {
+		return primaryExactCorrupt("inventory reference")
+	}
+	if header.PayloadLength != uint32(len(payload)) {
+		return primaryExactCorrupt("inventory envelope")
+	}
+	_, err := openPrimaryExactInventoryPagePayload(header, payload, expected, bounds)
+	return err
+}
+
+func openPrimaryExactInventoryPagePayload(header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds) (PrimaryExactInventoryView, error) {
+	if header.StoreID != bounds.StoreID || header.Generation != expected.Generation || header.LogicalID != expected.LogicalID || header.PageSize != expected.Length || header.Kind != PagePrimaryExactInventory || len(payload) < primaryExactInventoryHeaderBytes || binary.LittleEndian.Uint32(payload) != primaryExactVersion || !allZero(payload[8+PageRefSize:primaryExactInventoryHeaderBytes]) {
 		return PrimaryExactInventoryView{}, primaryExactCorrupt("inventory envelope")
 	}
 	count := binary.LittleEndian.Uint32(payload[4:])

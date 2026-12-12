@@ -626,9 +626,30 @@ func EncodeGlobalTabletCatalogNode(
 func OpenGlobalTabletCatalogNode(
 	src []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
 ) (GlobalTabletCatalogNodeView, error) {
-	var view GlobalTabletCatalogNodeView
 	header, payload, err := OpenPage(src)
-	if err != nil || !bounds.valid() ||
+	if err != nil {
+		return GlobalTabletCatalogNodeView{}, globalTabletCatalogCorrupt("node header")
+	}
+	return openGlobalTabletCatalogNodePayload(header, payload, src[:header.PageSize], expected, bounds)
+}
+
+// ValidateGlobalTabletCatalogNodeLoaded validates an already CRC-verified
+// catalog node payload during PageCache admission.
+func ValidateGlobalTabletCatalogNodeLoaded(
+	header PageHeader, payload []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
+) error {
+	if header.PayloadLength != uint32(len(payload)) {
+		return globalTabletCatalogCorrupt("node header")
+	}
+	_, err := openGlobalTabletCatalogNodePayload(header, payload, nil, expected, bounds)
+	return err
+}
+
+func openGlobalTabletCatalogNodePayload(
+	header PageHeader, payload, image []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
+) (GlobalTabletCatalogNodeView, error) {
+	var view GlobalTabletCatalogNodeView
+	if !bounds.valid() ||
 		!globalTabletCatalogHeaderMatchesRef(header, expected, bounds) ||
 		len(payload) < GlobalTabletCatalogNodePayloadHeaderBytes ||
 		binary.LittleEndian.Uint32(payload[0:4]) != globalTabletCatalogNodeVersion ||
@@ -677,7 +698,7 @@ func OpenGlobalTabletCatalogNode(
 	handleAt := GlobalTabletCatalogNodePayloadHeaderBytes + mapBytes
 	headAt := handleAt + count*GlobalTabletCatalogHandleBytes
 	view = GlobalTabletCatalogNodeView{
-		image: src[:header.PageSize], payload: payload,
+		image: image, payload: payload,
 		handles: payload[handleAt:headAt],
 		heads:   payload[headAt:],
 		floors:  floors, header: header, level: level, pageID: pageID,
@@ -752,6 +773,52 @@ func AdmittedGlobalTabletCatalogNode(
 		headBytes:   uint8(headBytes),
 		bounds:      bounds,
 	}
+}
+
+// AdmittedCachedGlobalTabletCatalogNode reconstructs a read-only catalog node
+// view from an already-admitted PageLease's Header and Payload without
+// re-hashing the enclosing page CRC32C.
+func AdmittedCachedGlobalTabletCatalogNode(
+	header PageHeader, payload []byte, bounds GlobalTabletCatalogBounds,
+) (GlobalTabletCatalogNodeView, bool) {
+	if !bounds.valid() || header.StoreID != bounds.StoreID ||
+		header.Kind != PagePrimaryCatalog || header.Generation == 0 ||
+		header.Generation > bounds.SelectedRootGeneration ||
+		header.PayloadLength != uint32(len(payload)) ||
+		len(payload) < GlobalTabletCatalogNodePayloadHeaderBytes ||
+		payload[4] > byte(GlobalTabletCatalogRoot) ||
+		payload[6] > byte(GlobalTabletCatalogBranch) {
+		return GlobalTabletCatalogNodeView{}, false
+	}
+	level := GlobalTabletCatalogNodeLevel(payload[4])
+	childLevel, childLevelOK := globalTabletCatalogChildLevel(
+		level, GlobalTabletCatalogNodeLevel(payload[6]),
+	)
+	mapBytes := int(binary.LittleEndian.Uint32(payload[12:16]))
+	count := int(binary.LittleEndian.Uint16(payload[22:24]))
+	headBytes := int(payload[24])
+	if !childLevelOK || count == 0 ||
+		headBytes != 0 && headBytes != 1 && headBytes != 2 && headBytes != 4 ||
+		mapBytes < TabletAnchorMapHeaderSize+TabletAnchorMapTrailerSize ||
+		GlobalTabletCatalogNodePayloadHeaderBytes+mapBytes+
+			count*(GlobalTabletCatalogHandleBytes+headBytes) != len(payload) {
+		return GlobalTabletCatalogNodeView{}, false
+	}
+	handleAt := GlobalTabletCatalogNodePayloadHeaderBytes + mapBytes
+	headAt := handleAt + count*GlobalTabletCatalogHandleBytes
+	return GlobalTabletCatalogNodeView{
+		payload: payload,
+		handles: payload[handleAt:headAt], heads: payload[headAt:],
+		floors: AdmittedTabletAnchorMap(
+			payload[GlobalTabletCatalogNodePayloadHeaderBytes:handleAt],
+		),
+		header: header, level: level, childLevel: childLevel,
+		pageID:      binary.LittleEndian.Uint32(payload[8:12]),
+		childKind:   PageKind(payload[5]),
+		childLength: binary.LittleEndian.Uint32(payload[16:20]),
+		headBytes:   uint8(headBytes),
+		bounds:      bounds,
+	}, true
 }
 
 func (v *GlobalTabletCatalogNodeView) Level() GlobalTabletCatalogNodeLevel {
@@ -908,7 +975,7 @@ func (v *GlobalTabletCatalogNodeView) upperBound(key []byte) int {
 }
 
 func (v *GlobalTabletCatalogNodeView) Route(key []byte) GlobalTabletCatalogNodeRoute {
-	if v == nil || len(v.image) == 0 {
+	if v == nil || len(v.payload) == 0 {
 		return GlobalTabletCatalogNodeRoute{}
 	}
 	ordinal := v.upperBound(key)
@@ -1602,10 +1669,30 @@ func EncodeGlobalTabletCatalogLocatorPage(
 func OpenGlobalTabletCatalogLocator(
 	src []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
 ) (GlobalTabletCatalogLocatorView, error) {
-	var view GlobalTabletCatalogLocatorView
 	header, payload, err := OpenPage(src)
-	if err != nil ||
-		!globalTabletCatalogHeaderMatchesRef(header, expected, bounds) ||
+	if err != nil {
+		return GlobalTabletCatalogLocatorView{}, globalTabletCatalogCorrupt("locator header")
+	}
+	return openGlobalTabletCatalogLocatorPayload(header, payload, src[:header.PageSize], expected, bounds)
+}
+
+// ValidateGlobalTabletCatalogLocatorLoaded validates an already CRC-verified
+// locator payload during PageCache admission.
+func ValidateGlobalTabletCatalogLocatorLoaded(
+	header PageHeader, payload []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
+) error {
+	if header.PayloadLength != uint32(len(payload)) {
+		return globalTabletCatalogCorrupt("locator header")
+	}
+	_, err := openGlobalTabletCatalogLocatorPayload(header, payload, nil, expected, bounds)
+	return err
+}
+
+func openGlobalTabletCatalogLocatorPayload(
+	header PageHeader, payload, image []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
+) (GlobalTabletCatalogLocatorView, error) {
+	var view GlobalTabletCatalogLocatorView
+	if !globalTabletCatalogHeaderMatchesRef(header, expected, bounds) ||
 		header.Kind != PagePrimaryLocator ||
 		len(payload) != GlobalTabletCatalogLocatorHeader+
 			globalTabletCatalogPackedBytes ||
@@ -1621,7 +1708,7 @@ func OpenGlobalTabletCatalogLocator(
 			globalTabletCatalogCorrupt("locator identity")
 	}
 	view = GlobalTabletCatalogLocatorView{
-		image: src[:header.PageSize], packed: payload[GlobalTabletCatalogLocatorHeader:],
+		image: image, packed: payload[GlobalTabletCatalogLocatorHeader:],
 		header: header, ref: expected, tabletID: tabletID,
 		live:       binary.LittleEndian.Uint16(payload[8:10]),
 		retired:    binary.LittleEndian.Uint16(payload[10:12]),
@@ -1711,10 +1798,30 @@ func EncodeGlobalTabletCatalogTabletRoot(
 func OpenGlobalTabletCatalogTabletRoot(
 	src []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
 ) (GlobalTabletCatalogTabletRootView, error) {
-	var view GlobalTabletCatalogTabletRootView
 	header, payload, err := OpenPage(src)
-	if err != nil ||
-		!globalTabletCatalogHeaderMatchesRef(header, expected, bounds) ||
+	if err != nil {
+		return GlobalTabletCatalogTabletRootView{}, globalTabletCatalogCorrupt("tablet root wrapper")
+	}
+	return openGlobalTabletCatalogTabletRootPayload(header, payload, src[:header.PageSize], expected, bounds)
+}
+
+// ValidateGlobalTabletCatalogTabletRootLoaded validates an already CRC-verified
+// tablet-root payload during PageCache admission.
+func ValidateGlobalTabletCatalogTabletRootLoaded(
+	header PageHeader, payload []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
+) error {
+	if header.PayloadLength != uint32(len(payload)) {
+		return globalTabletCatalogCorrupt("tablet root wrapper")
+	}
+	_, err := openGlobalTabletCatalogTabletRootPayload(header, payload, nil, expected, bounds)
+	return err
+}
+
+func openGlobalTabletCatalogTabletRootPayload(
+	header PageHeader, payload, image []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
+) (GlobalTabletCatalogTabletRootView, error) {
+	var view GlobalTabletCatalogTabletRootView
+	if !globalTabletCatalogHeaderMatchesRef(header, expected, bounds) ||
 		header.Kind != PageTabletRoute ||
 		len(payload) != GlobalTabletCatalogRootHeader+
 			SegmentedTabletRouterRootBytes ||
@@ -1745,7 +1852,7 @@ func OpenGlobalTabletCatalogTabletRoot(
 			globalTabletCatalogCorrupt("tablet root binding")
 	}
 	return GlobalTabletCatalogTabletRootView{
-		image: src[:header.PageSize], payload: payload, header: header,
+		image: image, payload: payload, header: header,
 		inner: inner, locator: locator, bounds: bounds,
 	}, nil
 }
@@ -1770,11 +1877,34 @@ func AdmittedGlobalTabletCatalogTabletRoot(
 	}
 }
 
+// AdmittedCachedGlobalTabletCatalogTabletRoot reconstructs a read-only tablet
+// root view from an already-admitted PageLease's Header and Payload without
+// re-hashing the enclosing page CRC32C.
+func AdmittedCachedGlobalTabletCatalogTabletRoot(
+	header PageHeader, payload []byte, bounds GlobalTabletCatalogBounds,
+) (GlobalTabletCatalogTabletRootView, bool) {
+	if !bounds.valid() || header.StoreID != bounds.StoreID ||
+		header.Kind != PageTabletRoute || header.Generation == 0 ||
+		header.Generation > bounds.SelectedRootGeneration ||
+		header.PayloadLength != uint32(len(payload)) ||
+		len(payload) != GlobalTabletCatalogRootHeader+SegmentedTabletRouterRootBytes {
+		return GlobalTabletCatalogTabletRootView{}, false
+	}
+	return GlobalTabletCatalogTabletRootView{
+		payload: payload, header: header,
+		inner: admittedGlobalTabletCatalogSegmentedRootOnly(
+			payload[GlobalTabletCatalogRootHeader:],
+		),
+		locator: decodePageRef(payload[16 : 16+PageRefSize]),
+		bounds:  bounds,
+	}, true
+}
+
 func (v *GlobalTabletCatalogTabletRootView) LocatorRef() (PageRef, bool) {
 	if v == nil {
 		return PageRef{}, false
 	}
-	return v.locator, len(v.image) != 0
+	return v.locator, len(v.payload) != 0
 }
 
 // TabletID returns the stable 18-bit identity of this tablet.
@@ -1810,7 +1940,7 @@ func (v *GlobalTabletCatalogTabletRootView) AnchorAt(
 func (v *GlobalTabletCatalogTabletRootView) RouteAnchor(
 	key []byte,
 ) (GlobalTabletCatalogAnchorRoute, bool) {
-	if v == nil || len(v.image) == 0 {
+	if v == nil || len(v.payload) == 0 {
 		return GlobalTabletCatalogAnchorRoute{}, false
 	}
 	rank := v.inner.rootUpperBound(key) - 1
@@ -1827,6 +1957,18 @@ func (v *GlobalTabletCatalogTabletRootView) RouteAnchor(
 func ValidateGlobalTabletCatalogAnchor(
 	src []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
 ) error {
+	header, payload, err := OpenPage(src)
+	if err != nil {
+		return globalTabletCatalogCorrupt("anchor admission envelope")
+	}
+	return ValidateGlobalTabletCatalogAnchorLoaded(header, payload, expected, bounds)
+}
+
+// ValidateGlobalTabletCatalogAnchorLoaded validates an already CRC-verified
+// anchor payload during PageCache admission without re-hashing the page.
+func ValidateGlobalTabletCatalogAnchorLoaded(
+	header PageHeader, payload []byte, expected PageRef, bounds GlobalTabletCatalogBounds,
+) error {
 	if expected.LogicalID < GlobalTabletCatalogAnchorLogicalIDBase ||
 		expected.LogicalID >= GlobalTabletCatalogAnchorLogicalIDLimit {
 		return globalTabletCatalogCorrupt("anchor logical identity")
@@ -1835,11 +1977,11 @@ func ValidateGlobalTabletCatalogAnchor(
 	tabletID := uint32(delta / SegmentedTabletRouterMaxPages)
 	pageID := uint8(delta % SegmentedTabletRouterMaxPages)
 	logicalID, ok := GlobalTabletCatalogAnchorLogicalID(tabletID, pageID)
-	header, _, err := OpenPage(src)
-	if err != nil || !ok || logicalID != expected.LogicalID ||
+	if !ok || logicalID != expected.LogicalID ||
 		!globalTabletCatalogHeaderMatchesRef(header, expected, bounds) ||
 		header.Kind != PagePrimaryAnchor ||
-		header.PayloadLength != segmentedTabletRouterAnchorPayloadBytes {
+		header.PayloadLength != segmentedTabletRouterAnchorPayloadBytes ||
+		len(payload) != segmentedTabletRouterAnchorPayloadBytes {
 		return globalTabletCatalogCorrupt("anchor admission envelope")
 	}
 	var ranks [SegmentedTabletRouterMaxPages]byte
@@ -1849,8 +1991,8 @@ func ValidateGlobalTabletCatalogAnchor(
 		pageCount:  SegmentedTabletRouterMaxPages,
 		anchorKind: PagePrimaryAnchor, leafKind: PagePrimaryLeaf,
 	}
-	page, err := segmentedTabletRouterOpenAnchor(
-		src, router, pageID, expected,
+	page, err := segmentedTabletRouterOpenAnchorPayload(
+		header, payload, nil, router, pageID, expected,
 	)
 	if err != nil {
 		return err
@@ -1874,7 +2016,7 @@ func OpenGlobalTabletCatalogAnchor(
 ) (GlobalTabletCatalogAnchorView, error) {
 	// PageRef does not carry StoreID. The independently admitted tablet root
 	// supplies the Store fence and the common anchor envelope must match it.
-	if root == nil || len(root.image) == 0 || !root.bounds.valid() ||
+	if root == nil || len(root.payload) == 0 || !root.bounds.valid() ||
 		root.header.StoreID != root.bounds.StoreID ||
 		root.header.Generation > root.bounds.SelectedRootGeneration {
 		return GlobalTabletCatalogAnchorView{},

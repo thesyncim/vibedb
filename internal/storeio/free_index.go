@@ -167,8 +167,26 @@ func EncodeFreeIndexPage(
 
 // OpenFreeIndexPage validates one index page.
 func OpenFreeIndexPage(src []byte, fileEnd, nextLogicalID uint64) (FreeIndexView, error) {
-	header, payload, count, err := openFreeLogPage(
-		src, PageFreeIndex, FreeIndexRecordSize, FreeIndexPayloadHeaderSize, nextLogicalID)
+	pageHeader, payload, err := OpenPage(src)
+	if err != nil {
+		return FreeIndexView{}, fmt.Errorf("%w: %w", ErrFreeLogCorrupt, err)
+	}
+	return openFreeIndexPagePayload(pageHeader, payload, fileEnd, nextLogicalID)
+}
+
+// ValidateFreeIndexPageLoaded validates an already CRC-verified free-index
+// page payload during PageCache admission.
+func ValidateFreeIndexPageLoaded(pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64) error {
+	if pageHeader.PayloadLength != uint32(len(payload)) {
+		return fmt.Errorf("%w: page bounds", ErrFreeLogCorrupt)
+	}
+	_, err := openFreeIndexPagePayload(pageHeader, payload, fileEnd, nextLogicalID)
+	return err
+}
+
+func openFreeIndexPagePayload(pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64) (FreeIndexView, error) {
+	header, payload, count, err := openFreeLogPagePayload(
+		pageHeader, payload, PageFreeIndex, FreeIndexRecordSize, FreeIndexPayloadHeaderSize, nextLogicalID)
 	if err != nil {
 		return FreeIndexView{}, err
 	}

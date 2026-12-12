@@ -175,9 +175,9 @@ func (c *Collection) stagePrimaryTailSplitCheckpointLocked(
 		var image []byte
 		var page storeio.TransactionPage
 		var allocErr error
-		if storeio.PrimaryLeafClass(lease.Page()) == storeio.CommonPrimaryLeafCompact {
-			stripe, stripeOK := storeio.AdmittedCompactPrimaryStripe(
-				lease.Page(), c.storeID, bucket,
+		if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafCompact {
+			stripe, stripeOK := storeio.AdmittedCachedCompactPrimaryStripe(
+				header, lease.Payload(), c.storeID, bucket,
 			)
 			if !stripeOK {
 				lease.Release()

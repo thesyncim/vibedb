@@ -128,8 +128,8 @@ func (c *Collection) preparePrimaryBatchTopology(
 		return storeio.ErrSegmentedTabletRouterCorrupt
 	}
 
-	stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-		path.leafLease.Page(), c.storeID, route.Bucket,
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+		path.leafLease.Header(), path.leafLease.Payload(), c.storeID, route.Bucket,
 	)
 	if !ok {
 		return storeio.ErrCommonPrimaryLeafCorrupt

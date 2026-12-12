@@ -603,6 +603,17 @@ func segmentedTabletRouterOpenAnchor(
 	if err != nil {
 		return view, segmentedTabletRouterCorrupt("anchor common envelope")
 	}
+	return segmentedTabletRouterOpenAnchorPayload(header, payload, image, root, pageID, ref)
+}
+
+func segmentedTabletRouterOpenAnchorPayload(
+	header PageHeader,
+	payload, image []byte,
+	root SegmentedTabletRouterView,
+	pageID uint8,
+	ref PageRef,
+) (segmentedTabletRouterAnchorView, error) {
+	var view segmentedTabletRouterAnchorView
 	logicalID, ok := SegmentedTabletRouterAnchorLogicalID(
 		root.tabletID, pageID,
 	)
@@ -629,13 +640,20 @@ func segmentedTabletRouterOpenAnchor(
 		!allZero(payload[6:segmentedTabletRouterAnchorPayloadHeaderBytes]) {
 		return view, segmentedTabletRouterCorrupt("anchor geometry")
 	}
+	const (
+		ranksAt    = segmentedTabletRouterAnchorRanksAt - PageHeaderSize
+		localIDsAt = segmentedTabletRouterAnchorLocalIDsAt - PageHeaderSize
+		handlesAt  = segmentedTabletRouterAnchorHandlesAt - PageHeaderSize
+		offsetsAt  = segmentedTabletRouterAnchorOffsetsAt - PageHeaderSize
+		keysAt     = segmentedTabletRouterAnchorKeysAt - PageHeaderSize
+	)
 	view = segmentedTabletRouterAnchorView{
 		image:    image,
-		ranks:    image[segmentedTabletRouterAnchorRanksAt:segmentedTabletRouterAnchorLocalIDsAt],
-		localIDs: image[segmentedTabletRouterAnchorLocalIDsAt:segmentedTabletRouterAnchorHandlesAt],
-		handles:  image[segmentedTabletRouterAnchorHandlesAt:segmentedTabletRouterAnchorOffsetsAt],
-		offsets:  image[segmentedTabletRouterAnchorOffsetsAt:segmentedTabletRouterAnchorKeysAt],
-		keys:     image[segmentedTabletRouterAnchorKeysAt : segmentedTabletRouterAnchorKeysAt+keyBytes],
+		ranks:    payload[ranksAt:localIDsAt],
+		localIDs: payload[localIDsAt:handlesAt],
+		handles:  payload[handlesAt:offsetsAt],
+		offsets:  payload[offsetsAt:keysAt],
+		keys:     payload[keysAt : keysAt+keyBytes],
 		tabletID: root.tabletID,
 		// The common header is bound to ref.Generation (the page's physical
 		// birth). Child visibility is selected by the snapshot root.
@@ -663,7 +681,7 @@ func segmentedTabletRouterOpenAnchor(
 	view.keys = keyRegion[:dataBytes]
 	if !allZero(view.ranks[count:]) ||
 		!allZero(view.offsets[(count+1)*2:]) ||
-		!allZero(image[segmentedTabletRouterAnchorKeysAt+keyBytes:segmentedTabletRouterAnchorTrailerAt]) {
+		!allZero(payload[keysAt+keyBytes:]) {
 		return segmentedTabletRouterAnchorView{},
 			segmentedTabletRouterCorrupt("anchor non-canonical padding")
 	}

@@ -215,8 +215,8 @@ func (c *Collection) acquirePrimaryPath(
 			c.primaryLeafMutationScratch,
 		)
 		if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
-			if stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-				path.leafLease.Page(), c.storeID, path.leafRoute.Bucket,
+			if stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+				path.leafLease.Header(), path.leafLease.Payload(), c.storeID, path.leafRoute.Bucket,
 			); ok {
 				return fmt.Errorf(
 					"expand compact mutation bucket=%d rows=%d payload=%d: %w",
@@ -325,8 +325,8 @@ func (c *Collection) acquirePrimaryPath(
 		c.primaryLeafMutationScratch,
 	)
 	if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
-		if stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-			path.leafLease.Page(), c.storeID, path.leafRoute.Bucket,
+		if stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+			path.leafLease.Header(), path.leafLease.Payload(), c.storeID, path.leafRoute.Bucket,
 		); ok {
 			return fmt.Errorf(
 				"expand compact mutation bucket=%d rows=%d payload=%d: %w",
@@ -813,7 +813,7 @@ retryAfterUnifiedFold:
 		}
 		handled, overlayCreated, pressure, overlayErr :=
 			c.tryPrimaryUnifiedOverlayPut(
-				state, resident, leafLease.Page(), keyBytes, src,
+				state, resident, &leafLease, keyBytes, src,
 				canonicalReady,
 			)
 		if overlayErr != nil {
@@ -1126,7 +1126,7 @@ retryAfterUnifiedDeleteFold:
 		}
 		handled, overlayDeleted, pressure, overlayErr :=
 			c.tryPrimaryUnifiedOverlayDelete(
-				state, resident, leafLease.Page(), keyBytes,
+				state, resident, &leafLease, keyBytes,
 			)
 		leafLease.Release()
 		if overlayErr != nil {
@@ -2381,10 +2381,10 @@ func (c *Collection) materializePrimaryParentsOnceLocked() (err error) {
 				return acquireErr
 			}
 			header := lease.Header()
-			if storeio.PrimaryLeafClass(lease.Page()) ==
+			if storeio.PrimaryLeafClassPayload(lease.Payload()) ==
 				storeio.CommonPrimaryLeafCompact {
-				stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-					lease.Page(), c.storeID, pending.leafRoute.Bucket,
+				stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+					header, lease.Payload(), c.storeID, pending.leafRoute.Bucket,
 				)
 				if !ok {
 					pageBytes := len(lease.Page())
@@ -3309,14 +3309,21 @@ func (c *Collection) preparePrimaryLeafMutation(
 		(len(path.compactSource) != 0 || len(path.leafLease.Page()) != 0) {
 		source := path.compactSource
 		bucket := path.leafRoute.Bucket
+		var (
+			stripe storeio.CompactPrimaryStripeView
+			ok     bool
+		)
 		if len(source) == 0 {
 			source = path.leafLease.Page()
+			stripe, ok = storeio.AdmittedCachedCompactPrimaryStripePage(
+				path.leafLease.Header(), source, c.storeID, bucket,
+			)
 		} else {
 			bucket = path.leaf.Header().Bucket
+			stripe, ok = storeio.AdmittedCompactPrimaryStripe(
+				source, c.storeID, bucket,
+			)
 		}
-		stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-			source, c.storeID, bucket,
-		)
 		if !ok {
 			return nil, 0, 0, storeio.ErrCommonPrimaryLeafCorrupt
 		}

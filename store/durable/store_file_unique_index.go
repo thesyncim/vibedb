@@ -216,8 +216,8 @@ func (c *Collection) primaryUniqueCurrentPosting(
 		return 0, 0, false, err
 	}
 	defer lease.Release()
-	stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-		lease.Page(), c.storeID, route.Bucket,
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
 	)
 	if !ok {
 		return 0, 0, false, storeio.ErrPrimaryExactIndexCorrupt

@@ -476,14 +476,15 @@ func (c *Collection) primaryBatchShouldSkipInsertOverlay(
 		if err != nil {
 			return false, err
 		}
-		stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-			lease.Page(), c.storeID, resident.Bucket,
+		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+			lease.Header(), lease.Payload(), c.storeID, resident.Bucket,
 		)
-		lease.Release()
 		if !ok {
+			lease.Release()
 			return false, nil
 		}
 		_, baseFound := stripe.FindKey(key)
+		lease.Release()
 		_, disposition, _ := overlay.lookup(
 			resident.Bucket, resident.Hash, key, state.root.Generation,
 		)
@@ -570,12 +571,12 @@ func (c *Collection) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		if acquireErr != nil {
 			return stagedPrimaryBatch{}, true, false, acquireErr
 		}
-		if storeio.PrimaryLeafClass(lease.Page()) != storeio.CommonPrimaryLeafCompact {
+		if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
 			lease.Release()
 			return stagedPrimaryBatch{}, false, false, nil
 		}
-		stripe, stripeOK := storeio.AdmittedCompactPrimaryStripe(
-			lease.Page(), c.storeID, leaf.resident.Bucket,
+		stripe, stripeOK := storeio.AdmittedCachedCompactPrimaryStripe(
+			lease.Header(), lease.Payload(), c.storeID, leaf.resident.Bucket,
 		)
 		if !stripeOK {
 			lease.Release()
@@ -959,8 +960,8 @@ func (c *Collection) stagePrimaryBatchUnifiedOverlayLocked(
 		if acquireErr != nil {
 			return stagedPrimaryBatch{}, true, acquireErr
 		}
-		stripe, stripeOK := storeio.AdmittedCompactPrimaryStripe(
-			lease.Page(), c.storeID, leaf.resident.Bucket,
+		stripe, stripeOK := storeio.AdmittedCachedCompactPrimaryStripe(
+			lease.Header(), lease.Payload(), c.storeID, leaf.resident.Bucket,
 		)
 		if !stripeOK {
 			lease.Release()
@@ -2291,9 +2292,10 @@ func (c *Collection) buildPrimaryBatchLeaf(
 	leaf.stableSlots = replayStableSlots
 	inputBounds := c.primaryLeafBounds(state)
 	var (
-		path  filePrimaryMutationPath
-		lease storeio.PageLease
-		page  []byte
+		path      filePrimaryMutationPath
+		lease     storeio.PageLease
+		leafLease *storeio.PageLease
+		page      []byte
 	)
 	if c.primaryTailSplit != nil && leaf.tailLineageIndex >= 0 {
 		lineage := c.primaryTailSplit
@@ -2315,6 +2317,7 @@ func (c *Collection) buildPrimaryBatchLeaf(
 		// published representative retains no single-descendant volatile ref.
 		leaf.pending.volatileRef = tailLeaf.volatile
 		page = lease.Page()
+		leafLease = &lease
 	} else if leaf.pendingIndex < 0 {
 		if err := c.acquirePrimaryRoutingPath(
 			&path, state, leaf.firstKey, leaf.resident,
@@ -2324,6 +2327,7 @@ func (c *Collection) buildPrimaryBatchLeaf(
 		defer path.Release()
 		leaf.pending = filePrimaryPendingParentFromPath(leaf.resident, &path)
 		page = path.leafLease.Page()
+		leafLease = &path.leafLease
 	} else {
 		acquired, err := c.cache.Acquire(leaf.resident.Ref)
 		if err != nil {
@@ -2333,12 +2337,13 @@ func (c *Collection) buildPrimaryBatchLeaf(
 		defer lease.Release()
 		leaf.pending = c.primaryPendingParents[leaf.pendingIndex]
 		page = lease.Page()
+		leafLease = &lease
 	}
-	if storeio.PrimaryLeafClass(page) != storeio.CommonPrimaryLeafCompact {
+	if storeio.PrimaryLeafClassPayload(leafLease.Payload()) != storeio.CommonPrimaryLeafCompact {
 		return nil, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-		page, c.storeID, leaf.resident.Bucket,
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripePage(
+		leafLease.Header(), page, c.storeID, leaf.resident.Bucket,
 	)
 	if !ok {
 		return nil, storeio.ErrCommonPrimaryLeafCorrupt

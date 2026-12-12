@@ -2195,19 +2195,19 @@ func (c *Collection) canonicalPrimaryUnifiedOverlayValue(
 func (c *Collection) tryPrimaryUnifiedOverlayPut(
 	state *fileStoreState,
 	route storeio.ResidentPrimaryRoute,
-	page []byte,
+	lease *storeio.PageLease,
 	key, src []byte,
 	canonicalReady bool,
 ) (handled, created, pressure bool, err error) {
 	overlay := c.primaryUnifiedOverlay
 	if overlay == nil ||
-		storeio.PrimaryLeafClass(page) != storeio.CommonPrimaryLeafCompact {
+		storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
 		return false, false, false, nil
 	}
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
-	stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-		page, c.storeID, route.Bucket,
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
 	)
 	if !ok {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
@@ -2398,18 +2398,18 @@ func (c *Collection) tryPrimaryUnifiedOverlayPut(
 func (c *Collection) tryPrimaryUnifiedOverlayDelete(
 	state *fileStoreState,
 	route storeio.ResidentPrimaryRoute,
-	page []byte,
+	lease *storeio.PageLease,
 	key []byte,
 ) (handled, deleted, pressure bool, err error) {
 	overlay := c.primaryUnifiedOverlay
 	if overlay == nil ||
-		storeio.PrimaryLeafClass(page) != storeio.CommonPrimaryLeafCompact {
+		storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
 		return false, false, false, nil
 	}
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
-	stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-		page, c.storeID, route.Bucket,
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
 	)
 	if !ok {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt

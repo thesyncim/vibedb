@@ -123,13 +123,13 @@ func (c *Collection) derivePrimaryLiveFromRouter(
 		if err != nil {
 			return nil, err
 		}
-		page := lease.Page()
-		if storeio.PrimaryLeafClass(page) != storeio.CommonPrimaryLeafCompact {
+		payload := lease.Payload()
+		if storeio.PrimaryLeafClassPayload(payload) != storeio.CommonPrimaryLeafCompact {
 			lease.Release()
 			return nil, storeio.ErrPrimaryExactIndexCorrupt
 		}
-		stripe, admitted := storeio.AdmittedCompactPrimaryStripe(
-			page, state.root.StoreID, route.Bucket,
+		stripe, admitted := storeio.AdmittedCachedCompactPrimaryStripe(
+			lease.Header(), payload, state.root.StoreID, route.Bucket,
 		)
 		if !admitted || stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
 			lease.Release()

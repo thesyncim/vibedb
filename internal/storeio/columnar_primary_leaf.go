@@ -257,6 +257,35 @@ func OpenColumnarPrimaryLeaf(
 	return view, nil
 }
 
+// ValidateColumnarPrimaryLeafLoaded validates an already CRC-verified "VCSB"
+// primary leaf payload during PageCache admission without re-hashing the outer page.
+func ValidateColumnarPrimaryLeafLoaded(
+	pageHeader PageHeader,
+	payload []byte,
+	storeID [16]byte,
+	bucket BucketID,
+	expected PageRef,
+	selectingGeneration uint64,
+	bounds CommonPrimaryLeafBounds,
+) error {
+	corrupt := func(what string) error {
+		return fmt.Errorf("%w: columnar leaf %s", ErrCommonPrimaryLeafCorrupt, what)
+	}
+	if storeID == ([16]byte{}) ||
+		!commonPrimaryLeafValidateExpectedRef(expected, bucket, selectingGeneration, bounds) {
+		return corrupt("selector")
+	}
+	logicalID, _ := CommonPrimaryLeafLogicalID(bucket)
+	if pageHeader.StoreID != storeID || pageHeader.LogicalID != logicalID ||
+		pageHeader.Generation != expected.Generation || pageHeader.PageSize != expected.Length ||
+		pageHeader.Kind != PagePrimaryLeaf ||
+		pageHeader.PayloadLength != uint32(len(payload)) {
+		return corrupt("identity")
+	}
+	_, err := openColumnarPrimaryLeafPayload(payload, pageHeader, bucket, true)
+	return err
+}
+
 // AdmittedColumnarPrimaryLeaf opens a "VCSB" primary leaf page whose enclosing
 // page checksum is verified via OpenPage.
 func AdmittedColumnarPrimaryLeaf(
@@ -721,6 +750,17 @@ func (v *ColumnarPrimaryLeafView) DecodeProjectedInto(dst *columnbatch.Batch, co
 		return columnbatch.DecodeBatchProjectedTrustedCRCInto(dst, v.stripeData, cols)
 	}
 	return columnbatch.DecodeBatchProjectedInto(dst, v.stripeData, cols)
+}
+
+// DecodeRowProjectedInto decodes ONLY the single row at rowIdx for the
+// requested column indices (cols == nil for all columns; non-nil empty []int{}
+// for 0 columns with dst.Rows == 1) directly into dst without decoding the
+// remaining rows in the leaf.
+func (v *ColumnarPrimaryLeafView) DecodeRowProjectedInto(dst *columnbatch.Batch, rowIdx int, cols []int) error {
+	if v.trustedCRC {
+		return columnbatch.DecodeRowProjectedTrustedCRCInto(dst, v.stripeData, rowIdx, cols)
+	}
+	return columnbatch.DecodeRowProjectedInto(dst, v.stripeData, rowIdx, cols)
 }
 
 // DecodeInto decodes all columns of the leaf directly into dst.

@@ -40,6 +40,24 @@ func (s *PrimaryLeafMutationScratch) reset(count int) bool {
 	return true
 }
 
+// PrimaryLeafClassPayload reports the durable leaf grammar from an already
+// checksum-admitted PagePrimaryLeaf payload.
+func PrimaryLeafClassPayload(payload []byte) CommonPrimaryLeafClass {
+	if len(payload) < 4 {
+		return 0
+	}
+	if string(payload[:4]) == compactPrimaryMagic {
+		return CommonPrimaryLeafCompact
+	}
+	if string(payload[:4]) == columnarPrimaryMagic {
+		return CommonPrimaryLeafColumnar
+	}
+	if len(payload) < commonPrimaryLeafPayloadHeader {
+		return 0
+	}
+	return CommonPrimaryLeafClass(payload[2] & 0x7f)
+}
+
 // PrimaryLeafClass reports the durable leaf grammar from a checksum-admitted
 // PagePrimaryLeaf.
 func PrimaryLeafClass(page []byte) CommonPrimaryLeafClass {
@@ -48,19 +66,10 @@ func PrimaryLeafClass(page []byte) CommonPrimaryLeafClass {
 		return 0
 	}
 	payloadEnd := PageHeaderSize + int(header.PayloadLength)
-	if payloadEnd > len(page) || int(header.PayloadLength) < 4 {
+	if payloadEnd > len(page) {
 		return 0
 	}
-	if string(page[PageHeaderSize:PageHeaderSize+4]) == compactPrimaryMagic {
-		return CommonPrimaryLeafCompact
-	}
-	if string(page[PageHeaderSize:PageHeaderSize+4]) == columnarPrimaryMagic {
-		return CommonPrimaryLeafColumnar
-	}
-	if int(header.PayloadLength) < commonPrimaryLeafPayloadHeader {
-		return 0
-	}
-	return CommonPrimaryLeafClass(page[PageHeaderSize+2] & 0x7f)
+	return PrimaryLeafClassPayload(page[PageHeaderSize:payloadEnd])
 }
 
 func AdmittedPrimaryLeafForMutation(
@@ -84,12 +93,25 @@ func AdmittedPrimaryLeafForMutationWithScratch(
 	bounds CommonPrimaryLeafBounds,
 	scratch *PrimaryLeafMutationScratch,
 ) (CommonPrimaryLeafView, error) {
-	if PrimaryLeafClass(page) != CommonPrimaryLeafCompact {
+	header, headerOK := decodePageHeader(page)
+	if !headerOK {
+		return CommonPrimaryLeafView{}, fmt.Errorf(
+			"%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt,
+		)
+	}
+	payloadEnd := PageHeaderSize + int(header.PayloadLength)
+	if int(header.PageSize) != len(page) || payloadEnd+PageTrailerSize > len(page) {
+		return CommonPrimaryLeafView{}, fmt.Errorf(
+			"%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt,
+		)
+	}
+	payload := page[PageHeaderSize:payloadEnd:payloadEnd]
+	if PrimaryLeafClassPayload(payload) != CommonPrimaryLeafCompact {
 		return CommonPrimaryLeafView{}, fmt.Errorf(
 			"%w: non-compact primary leaf", ErrCommonPrimaryLeafCorrupt,
 		)
 	}
-	stripe, ok := AdmittedCompactPrimaryStripe(page, seed, bucket)
+	stripe, ok := AdmittedCachedCompactPrimaryStripe(header, payload, seed, bucket)
 	if !ok {
 		return CommonPrimaryLeafView{}, fmt.Errorf(
 			"%w: compact primary leaf", ErrCommonPrimaryLeafCorrupt,

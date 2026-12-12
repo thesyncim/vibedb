@@ -347,9 +347,9 @@ func (c *Collection) primaryKeyPresentLocked(key []byte) (bool, error) {
 	}
 	defer lease.Release()
 	page := lease.Page()
-	if storeio.PrimaryLeafClass(page) == storeio.CommonPrimaryLeafCompact {
-		leaf, ok := storeio.AdmittedCompactPrimaryStripe(
-			page, c.storeID, route.Bucket,
+	if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafCompact {
+		leaf, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+			lease.Header(), lease.Payload(), c.storeID, route.Bucket,
 		)
 		if !ok {
 			return false, storeio.ErrCommonPrimaryLeafCorrupt

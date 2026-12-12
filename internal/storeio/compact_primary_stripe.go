@@ -1218,6 +1218,40 @@ func OpenCompactPrimaryStripe(
 	return view, openErr
 }
 
+// ValidateCompactPrimaryStripeLoaded validates an already CRC-verified compact
+// primary stripe payload during PageCache admission without re-hashing the page.
+func ValidateCompactPrimaryStripeLoaded(
+	pageHeader PageHeader,
+	payload []byte,
+	storeID [16]byte,
+	bucket BucketID,
+	expected PageRef,
+	selectingGeneration uint64,
+	bounds CommonPrimaryLeafBounds,
+) error {
+	corrupt := func(what string) error {
+		return fmt.Errorf("%w: compact stripe %s", ErrCommonPrimaryLeafCorrupt, what)
+	}
+	if storeID == ([16]byte{}) ||
+		!commonPrimaryLeafValidateExpectedRef(expected, bucket, selectingGeneration, bounds) {
+		return corrupt("selector")
+	}
+	logicalID, _ := CommonPrimaryLeafLogicalID(bucket)
+	if pageHeader.StoreID != storeID || pageHeader.LogicalID != logicalID ||
+		pageHeader.Generation != expected.Generation || pageHeader.PageSize != expected.Length ||
+		pageHeader.Kind != PagePrimaryLeaf ||
+		pageHeader.PayloadLength != uint32(len(payload)) ||
+		len(payload) < compactPrimaryHeaderBytes ||
+		string(payload[:4]) != compactPrimaryMagic {
+		return corrupt("identity or magic")
+	}
+	_, err := openCompactPrimaryStripePayload(
+		payload, pageHeader, storeID, bucket, bounds, true,
+		expected.Offset < bounds.FileEnd,
+	)
+	return err
+}
+
 // AdmittedCompactPrimaryStripe opens a page already selected and checksum-
 // admitted by the page cache. Selection bounds remain enforced by the cache;
 // this function validates the complete compact payload and page identity.
@@ -1264,6 +1298,29 @@ func AdmittedCachedCompactPrimaryStripe(
 		payload, pageHeader, storeID, bucket, CommonPrimaryLeafBounds{}, false, false,
 	)
 	return view, err == nil
+}
+
+// AdmittedCachedCompactPrimaryStripePage is AdmittedCachedCompactPrimaryStripe
+// for callers that also invoke COW page-level operations such as
+// PatchCompactPrimaryStripeReplacements against an already-admitted PageLease.
+func AdmittedCachedCompactPrimaryStripePage(
+	pageHeader PageHeader,
+	page []byte,
+	storeID [16]byte,
+	bucket BucketID,
+) (CompactPrimaryStripeView, bool) {
+	if int(pageHeader.PageSize) != len(page) ||
+		PageHeaderSize+int(pageHeader.PayloadLength)+PageTrailerSize > len(page) {
+		return CompactPrimaryStripeView{}, false
+	}
+	payloadEnd := PageHeaderSize + int(pageHeader.PayloadLength)
+	payload := page[PageHeaderSize:payloadEnd:payloadEnd]
+	view, ok := AdmittedCachedCompactPrimaryStripe(pageHeader, payload, storeID, bucket)
+	if !ok {
+		return CompactPrimaryStripeView{}, false
+	}
+	view.page = page[:pageHeader.PageSize:pageHeader.PageSize]
+	return view, true
 }
 
 func openCompactPrimaryStripePayload(
