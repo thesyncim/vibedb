@@ -81,18 +81,18 @@ func (c *PageCache) ReplaceLeasedCanonicalDirty(
 	// own lease pin keeps continuity, so pins must settle back to exactly
 	// one; anything else is a genuinely active reader and stays busy.
 	frame.state.Store(pageCacheExclusive)
-	if !drainFramePins(frame) || frame.pins.Load() != 1 {
+	if !drainFramePinsTo(frame, 1) || frame.pins.Load() != 1 {
 		frame.state.Store(pageCacheReady)
 		return 0, ErrCanonicalPageBusy
 	}
 	page := c.extentBytes(index, from.Length)
 	target := page[int(valueOffset):int(end)]
 	if !bytes.Equal(target, before) {
+		frame.state.Store(pageCacheReady)
 		return 0, ErrCanonicalPageChanged
 	}
 
 	previousDirty = frame.dirty
-	frame.state.Store(pageCacheExclusive)
 	copy(target, after)
 	frame.flags.Or(pageCacheFrameNeedsReseal)
 

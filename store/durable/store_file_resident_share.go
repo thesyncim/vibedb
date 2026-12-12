@@ -8,8 +8,12 @@ import (
 	"github.com/thesyncim/vibedb/internal/nodemem"
 )
 
+const residentBudgetGrowQuantum = int64(256 << 10)
+
 type residentHolder struct {
-	floor int64
+	floor        int64
+	initialGrant int64
+	overhead     int64
 }
 
 var (
@@ -60,6 +64,11 @@ func (c *Collection) registerResidentHolder() {
 	}
 	share := c.residentShare
 	floor := min(c.residentGrantFloor(), c.residentGrant)
+	var cacheCap int64
+	if c.cache != nil {
+		cacheCap = c.cache.ActiveBudgetBytes()
+	}
+	overhead := max(c.residentGrant-int64(c.options.primaryUnifiedOverlayBytes)-cacheCap, 0)
 	residentHoldersMu.Lock()
 	set := residentHolders[share]
 	if set == nil {
@@ -69,8 +78,92 @@ func (c *Collection) registerResidentHolder() {
 			return ReclaimCleanPageCaches(share, target)
 		})
 	}
-	set[c] = &residentHolder{floor: floor}
+	set[c] = &residentHolder{
+		floor:        floor,
+		initialGrant: c.residentGrant,
+		overhead:     overhead,
+	}
 	residentHoldersMu.Unlock()
+	if c.cache != nil {
+		c.cache.SetActiveBudgetGrower(func(minBytes, maxBytes int64, force bool) int64 {
+			return c.growResidentBudget(share, minBytes, maxBytes, force)
+		})
+	}
+}
+
+// growResidentBudget re-acquires page-cache share quota before c.cache grows
+// active reservations past a ceiling lowered by ReclaimCleanPageCaches. Non-
+// forced calls (read misses) only grow when share has headroom within its
+// limit; forced calls (dirty transactions whose active frames exceed a shrunk
+// floor) charge via ReserveAtLeast so valid transactions are never refused and
+// share accounting remains exact.
+func (c *Collection) growResidentBudget(
+	share *nodemem.Share, minBytes, maxBytes int64, force bool,
+) int64 {
+	if c == nil || share == nil || c.cache == nil || minBytes <= 0 {
+		return 0
+	}
+	pageSize := int64(max(c.options.PageSize, 1))
+	if rem := minBytes % pageSize; rem != 0 {
+		minBytes += pageSize - rem
+	}
+	overlayBytes := int64(c.options.primaryUnifiedOverlayBytes)
+	residentHoldersMu.Lock()
+	defer residentHoldersMu.Unlock()
+	holder, ok := residentHolders[share][c]
+	if !ok || c.residentShare != share {
+		return 0
+	}
+	maxGrow := holder.initialGrant - c.residentGrant
+	if maxBytes > 0 && maxBytes < maxGrow {
+		maxGrow = maxBytes
+	}
+	maxGrow -= maxGrow % pageSize
+	if maxGrow < minBytes {
+		return 0
+	}
+	var got int64
+	if force {
+		reserved, err := share.ReserveAtLeast(minBytes, minBytes)
+		if err != nil || reserved <= 0 {
+			return 0
+		}
+		got = reserved
+	} else {
+		rem := share.Limit() - share.Used()
+		if rem < minBytes {
+			return 0
+		}
+		want := min(maxGrow, min(rem, max(minBytes, residentBudgetGrowQuantum)))
+		want -= want % pageSize
+		if want < minBytes {
+			want = minBytes
+		}
+		if share.TryReserve(want) {
+			got = want
+		} else if share.Limit()-share.Used() >= minBytes && share.TryReserve(minBytes) {
+			got = minBytes
+		} else {
+			return 0
+		}
+	}
+	targetCacheBudget := c.residentGrant + got - overlayBytes - holder.overhead
+	actualCacheBudget, active := c.cache.GrowActiveBudget(targetCacheBudget)
+	if !active {
+		share.Release(got)
+		return 0
+	}
+	actualGrant := min(overlayBytes+holder.overhead+actualCacheBudget, c.residentGrant+got)
+	if actualGrant <= c.residentGrant {
+		share.Release(got)
+		return 0
+	}
+	delta := actualGrant - c.residentGrant
+	if excess := got - delta; excess > 0 {
+		share.Release(excess)
+	}
+	c.residentGrant = actualGrant
+	return delta
 }
 
 // ReclaimCleanPageCaches evicts clean, unpinned pages from open collections
@@ -120,15 +213,22 @@ func ReclaimCleanPageCaches(share *nodemem.Share, targetBytes int64) int64 {
 			continue
 		}
 		totalEvicted += evicted
-		dirtyFloor := int64(peer.c.options.primaryUnifiedOverlayBytes) + int64(peer.c.cache.DirtyReservedBytes())
+		overlayBytes := int64(peer.c.options.primaryUnifiedOverlayBytes)
 		residentHoldersMu.Lock()
 		if holder, ok := residentHolders[share][peer.c]; ok {
-			floor := min(max(holder.floor, dirtyFloor), peer.c.residentGrant)
+			floor := min(holder.floor, peer.c.residentGrant)
 			if headroom := peer.c.residentGrant - floor; headroom > 0 {
-				release := min(evicted, headroom)
-				peer.c.residentGrant -= release
-				share.Release(release)
-				totalReleased += release
+				wantRelease := min(evicted, headroom)
+				wantGrant := peer.c.residentGrant - wantRelease
+				wantCacheBudget := max(wantGrant-overlayBytes-holder.overhead, 0)
+				if actualCacheBudget, active := peer.c.cache.ShrinkActiveBudget(wantCacheBudget); active {
+					actualGrant := min(max(overlayBytes+holder.overhead+actualCacheBudget, floor), peer.c.residentGrant)
+					if release := peer.c.residentGrant - actualGrant; release > 0 {
+						peer.c.residentGrant = actualGrant
+						share.Release(release)
+						totalReleased += release
+					}
+				}
 			}
 		}
 		residentHoldersMu.Unlock()

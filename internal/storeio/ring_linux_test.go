@@ -295,6 +295,97 @@ func TestRingDeviceDataSyncFallback(t *testing.T) {
 	assertFileBytes(t, file, 0, root)
 }
 
+func TestRingDeviceLinuxChunkedCommitAndUncappedWriteVectors(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	pageSize := os.Getpagesize()
+	// Verify writeVectors scales from max(BufferCount, sqEntries) up to ioVectorMax
+	// instead of clamping to a small FrameNativeStaging BufferCount.
+	vecFile, err := os.CreateTemp(t.TempDir(), "ring-vector-cap-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vecFile.Close()
+	vecDev, err := OpenDevice(vecFile, DeviceOptions{
+		Backend: BackendIOUring, BufferCount: 4, BufferSize: pageSize,
+		QueueDepth: 32, SingleIssuer: true,
+	})
+	if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrUnsupported) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vecDev.Close()
+	vecRing := vecDev.(*ringDevice)
+	if vecRing.ring.writeVectorSupported {
+		if got, want := vecRing.ring.vectorWriteCapacity(), 32; got < want {
+			t.Fatalf("vectorWriteCapacity() = %d, want >= %d (BufferCount=4, sqEntries=%d)",
+				got, want, vecRing.ring.submissionCapacity())
+		}
+	}
+
+	// Verify real io_uring Commit and Prewrite chunk cleanly when len(pages) > sqEntries.
+	file, err := os.CreateTemp(t.TempDir(), "ring-chunked-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	dev, err := OpenDevice(file, DeviceOptions{
+		Backend: BackendIOUring, BufferCount: 4, BufferSize: pageSize,
+		QueueDepth: 4, SingleIssuer: true,
+	})
+	if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrUnsupported) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close()
+	rd := dev.(*ringDevice)
+	const pageCount = 13
+	arena, err := allocateArena(pageCount * pageSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = dev.Close()
+		_ = releaseArena(arena)
+	}()
+	if err := rd.bindFrameArena(arena, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	pages := make([]Write, pageCount)
+	for i := range pageCount {
+		for b := range pageSize {
+			arena[i*pageSize+b] = byte(0x30 + i)
+		}
+		pages[i] = Write{
+			Offset:       int64((i*2 + 2) * pageSize),
+			Length:       uint32(pageSize),
+			frameIndex:   uint32(i),
+			pendingFlags: pendingWriteFrameNative,
+		}
+	}
+	if err := rd.Prewrite(pages); err != nil {
+		t.Fatalf("Prewrite(%d pages, sqEntries=%d): %v", pageCount, rd.ring.submissionCapacity(), err)
+	}
+	rootData := []byte("chunked-linux-root")
+	copy(deviceBuffer(t, dev, 0), rootData)
+	if err := dev.Commit(pages, Write{Offset: 0, Length: uint32(len(rootData)), Buffer: 0}); err != nil {
+		t.Fatalf("Commit(%d pages, sqEntries=%d): %v", pageCount, rd.ring.submissionCapacity(), err)
+	}
+	for i, w := range pages {
+		want := make([]byte, pageSize)
+		for b := range want {
+			want[b] = byte(0x30 + i)
+		}
+		assertFileBytes(t, file, w.Offset, want)
+	}
+	assertFileBytes(t, file, 0, rootData)
+}
+
 func TestRingCommitter(t *testing.T) {
 	committer, file := newRingTestCommitter(t)
 	pageSize := os.Getpagesize()

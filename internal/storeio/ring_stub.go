@@ -10,6 +10,8 @@ func Open(Config) (*Ring, error) { return nil, ErrUnavailable }
 
 func (*Ring) Features() Features { return Features{} }
 
+func (*Ring) submissionCapacity() int { return 0 }
+
 func (*Ring) vectorWriteCapacity() int { return 0 }
 
 func (*Ring) RegisterFiles([]int) error { return ErrUnavailable }
