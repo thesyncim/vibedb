@@ -32,7 +32,7 @@ type RegistryOptions struct {
 // buffer quota before publishing a key, so many empty mailboxes cannot promise
 // more aggregate queue memory than the worker admitted.
 type Registry struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	boxes    map[Key]*Mailbox
 	max      int
 	maxBytes uint64
@@ -95,9 +95,9 @@ func (r *Registry) Lookup(key Key) (*Mailbox, bool) {
 	if r == nil || !key.valid() {
 		return nil, false
 	}
-	r.mu.Lock()
+	r.mu.RLock()
 	box := r.boxes[key]
-	r.mu.Unlock()
+	r.mu.RUnlock()
 	return box, box != nil
 }
 

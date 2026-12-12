@@ -1,6 +1,10 @@
 package distribution
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/cespare/xxhash/v2"
+)
 
 // Router turns bound constraints into a Route against one immutable manifest
 // under a RoutePolicy. Route returns freshly owned targets; RouteInto may reuse
@@ -12,8 +16,9 @@ type Router struct {
 	dom   []canonSet // per-ordinal deduplicated finite domains for the chosen prefix
 	combo []Scalar   // current Cartesian combination
 	idx   []int      // Cartesian odometer
-	dest  DestinationSet
-	hits  []int // selected shard indices
+	dest     DestinationSet
+	hits     []int // selected shard indices
+	tupleBuf []byte
 	// mapPoints/mapRanges are the one-destination scratch guaranteed sufficient
 	// for NativeMapper. Keeping them on Router prevents slices passed through the
 	// optional MapperInto interface from forcing per-call stack arrays to escape.
@@ -94,11 +99,63 @@ func (r *Router) route(
 	// 2. Choose the longest supported leading prefix among the leading
 	//    consecutive finite ordinals: a missing non-leading component never
 	//    permits skipping ahead.
-	avail := leadingFiniteLen(cons, mapper.Arity())
-	chosen := mapper.SupportedPrefixes().LongestAtMost(avail)
+	nm, isNative := mapper.(*NativeMapper)
+	useNativeFast := isNative && nm != nil && r.codec == CurrentTupleCodec
+	var chosen int
+	if isNative && nm != nil {
+		avail := leadingFiniteLen(cons, nm.arity)
+		chosen = nm.prefixes.LongestAtMost(avail)
+	} else {
+		avail := leadingFiniteLen(cons, mapper.Arity())
+		chosen = mapper.SupportedPrefixes().LongestAtMost(avail)
+	}
 	if chosen == 0 {
 		// No usable prefix: the route is unknown and therefore scatter.
 		return r.scatterOrReject(policy, man, dist, ver, targetScratch)
+	}
+
+	// Fast path for NativeMapper with the current codec: avoids re-encoding
+	// scalars 3 times (canonSet -> Admits -> MapPrefixInto).
+	if useNativeFast && chosen == nm.arity {
+		allSingle := true
+		for i := 0; i < chosen; i++ {
+			if len(cons[i].Values) != 1 {
+				allSingle = false
+				break
+			}
+		}
+		if allSingle {
+			var stackBuf [256]byte
+			enc := stackBuf[:0]
+			for i := 0; i < chosen; i++ {
+				var err error
+				enc, err = appendScalar(enc, cons[i].Values[0])
+				if err != nil {
+					return Route{}, &ShardValueError{Reason: "value is not an encodable placement scalar"}
+				}
+			}
+			_, p, _ := VirtualBucketForHash(xxhash.Sum64(enc), nm.bucketBits)
+			idx := man.searchStart(p)
+			if idx < 0 || !man.shards[idx].Range.Contains(p) {
+				return Route{Kind: RouteEmpty, Distribution: dist, RoutingVersion: ver}, nil
+			}
+			var targets []Target
+			if cap(targetScratch) < 1 {
+				targets = make([]Target, 1)
+			} else {
+				targets = targetScratch[:1]
+			}
+			s := &man.shards[idx]
+			targets[0] = Target{
+				Shard:                s.ID,
+				AllocationGeneration: s.AllocationGeneration,
+				ManifestOrdinal:      idx,
+				Endpoint:             s.Leaders[0],
+				OwnershipEpoch:       s.Epoch,
+				Role:                 RoleLeader,
+			}
+			return Route{Kind: RouteSingle, Distribution: dist, RoutingVersion: ver, Targets: targets}, nil
+		}
 	}
 
 	// 3. Deduplicate each finite domain by canonical bytes before expansion,
@@ -128,17 +185,17 @@ func (r *Router) route(
 	// 4. Expand every candidate, map it, and accumulate the destinations.
 	r.dest.Points = r.dest.Points[:0]
 	r.dest.Ranges = r.dest.Ranges[:0]
-	if err := r.expand(chosen, mapper); err != nil {
+	if useNativeFast {
+		r.expandNative(chosen, nm)
+	} else if err := r.expand(chosen, mapper); err != nil {
 		return Route{}, err
 	}
-	norm := r.dest
-	if len(norm.Points) > 1 || len(norm.Ranges) > 0 {
-		var err error
-		norm, err = r.dest.Normalize()
-		if err != nil {
+	if len(r.dest.Points) > 1 || len(r.dest.Ranges) > 0 {
+		if err := r.dest.normalizeInPlace(); err != nil {
 			return Route{}, err
 		}
 	}
+	norm := r.dest
 
 	// 5. Resolve the destinations to selected shard indices.
 	var err error
@@ -208,6 +265,66 @@ func (r *Router) scatterAll(
 	return r.buildRoute(
 		RouteScatter, man, r.hits, dist, ver, targetScratch,
 	)
+}
+
+// expandNative expands a NativeMapper prefix using the canonical scalar bytes
+// already encoded in r.dom, avoiding redundant re-encoding during Cartesian
+// expansion.
+func (r *Router) expandNative(chosen int, nm *NativeMapper) {
+	if chosen < nm.arity {
+		// Every shorter leading prefix maps honestly to the full keyspace.
+		r.dest.Ranges = append(r.dest.Ranges, KeyRange{
+			Start: KeyspacePoint{}, End: KeyspaceEnd{Max: true},
+		})
+		return
+	}
+	if chosen == 1 {
+		cs := &r.dom[0]
+		for i := range cs.items {
+			_, p, _ := VirtualBucketForHash(xxhash.Sum64(cs.bytesAt(i)), nm.bucketBits)
+			r.dest.Points = append(r.dest.Points, p)
+		}
+		return
+	}
+	r.idx = r.idx[:0]
+	for i := 0; i < chosen; i++ {
+		r.idx = append(r.idx, 0)
+	}
+	var stackBuf [256]byte
+	for {
+		totalLen := 0
+		for i := 0; i < chosen; i++ {
+			it := r.dom[i].items[r.idx[i]]
+			totalLen += it.end - it.start
+		}
+		var buf []byte
+		if totalLen <= len(stackBuf) {
+			buf = stackBuf[:0]
+		} else {
+			if cap(r.tupleBuf) < totalLen {
+				r.tupleBuf = make([]byte, 0, totalLen)
+			}
+			buf = r.tupleBuf[:0]
+		}
+		for i := 0; i < chosen; i++ {
+			buf = append(buf, r.dom[i].bytesAt(r.idx[i])...)
+		}
+		_, p, _ := VirtualBucketForHash(xxhash.Sum64(buf), nm.bucketBits)
+		r.dest.Points = append(r.dest.Points, p)
+
+		k := chosen - 1
+		for k >= 0 {
+			r.idx[k]++
+			if r.idx[k] < len(r.dom[k].items) {
+				break
+			}
+			r.idx[k] = 0
+			k--
+		}
+		if k < 0 {
+			return
+		}
+	}
 }
 
 // expand walks the Cartesian product of the deduplicated finite domains,
@@ -341,17 +458,9 @@ func resolveShardIndices(m *Manifest, d DestinationSet, dst []int) ([]int, error
 		if !rg.Valid() {
 			return dst, &DestinationError{Reason: "range start is not below its end"}
 		}
-		i := m.searchStart(rg.Start)
-		if i < 0 {
-			i = 0
-		}
-		for ; i < len(m.shards); i++ {
-			if !pointBelowEnd(m.shards[i].Range.Start, rg.End) {
-				break
-			}
-			if pointBelowEnd(rg.Start, m.shards[i].Range.End) {
-				dst = append(dst, i)
-			}
+		startIdx, endIdx := m.rangeBounds(rg)
+		for i := startIdx; i < endIdx; i++ {
+			dst = append(dst, i)
 		}
 	}
 	if len(dst) <= 1 {

@@ -52,9 +52,8 @@ func NewString(s string) Scalar {
 // including spelling variants such as "5", "5.0", "5e0", "50e-1", and the
 // negative-zero/zero pair — canonicalize identically at encoding time.
 func NewNumber(spelling string) (Scalar, error) {
-	var d numberDecimal
-	if err := parseNumberSpelling(spelling, &d); err != nil {
-		return Scalar{}, err
+	if !validNumberSpelling(spelling) {
+		return Scalar{}, &InvalidNumberError{Spelling: spelling}
 	}
 	return Scalar{kind: KindNumber, data: spelling}, nil
 }

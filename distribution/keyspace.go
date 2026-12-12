@@ -1,5 +1,10 @@
 package distribution
 
+import (
+	"cmp"
+	"encoding/binary"
+)
+
 // KeyspaceWidth is the fixed byte width of a Vitess-compatible keyspace
 // position. The compatibility profile admits no other width.
 const KeyspaceWidth = 8
@@ -24,19 +29,15 @@ type KeyRange struct {
 	End   KeyspaceEnd   // exclusive
 }
 
+func pointUint64(p KeyspacePoint) uint64 {
+	return binary.BigEndian.Uint64(p[:])
+}
+
 // ComparePoints orders two positions as unsigned big-endian integers,
 // returning -1, 0, or 1. It is equivalent to bytes.Compare on the arrays but
 // allocation-free: it never slices the array values.
 func ComparePoints(a, b KeyspacePoint) int {
-	for i := 0; i < KeyspaceWidth; i++ {
-		if a[i] != b[i] {
-			if a[i] < b[i] {
-				return -1
-			}
-			return 1
-		}
-	}
-	return 0
+	return cmp.Compare(pointUint64(a), pointUint64(b))
 }
 
 // Valid reports whether r is a well-formed half-open interval, Start < End. A
@@ -45,13 +46,17 @@ func (r KeyRange) Valid() bool {
 	if r.End.Max {
 		return true
 	}
-	return ComparePoints(r.Start, r.End.Point) < 0
+	return pointUint64(r.Start) < pointUint64(r.End.Point)
 }
 
 // Contains reports whether p lies in [Start, End). The maximum point falls
 // only inside a Max-ended range, with no successor computed.
 func (r KeyRange) Contains(p KeyspacePoint) bool {
-	return ComparePoints(r.Start, p) <= 0 && pointBelowEnd(p, r.End)
+	pv := pointUint64(p)
+	if pointUint64(r.Start) > pv {
+		return false
+	}
+	return r.End.Max || pv < pointUint64(r.End.Point)
 }
 
 // Overlaps reports whether r and other share any point.
@@ -64,7 +69,7 @@ func pointBelowEnd(p KeyspacePoint, e KeyspaceEnd) bool {
 	if e.Max {
 		return true
 	}
-	return ComparePoints(p, e.Point) < 0
+	return pointUint64(p) < pointUint64(e.Point)
 }
 
 // pointAtOrBelowEnd reports whether p <= e, treating a concrete end point as an
@@ -74,7 +79,7 @@ func pointAtOrBelowEnd(p KeyspacePoint, e KeyspaceEnd) bool {
 	if e.Max {
 		return true
 	}
-	return ComparePoints(p, e.Point) <= 0
+	return pointUint64(p) <= pointUint64(e.Point)
 }
 
 // compareEnds orders two exclusive ends, with Max above every concrete point.

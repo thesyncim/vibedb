@@ -2,6 +2,7 @@ package distribution
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
@@ -147,11 +148,29 @@ func canonicalScalarEnd(raw []byte, at int) (int, bool) {
 // appendStringScalar appends tagString, s's raw bytes with 0x00 escaped as
 // 0x00,0xff, and a 0x00,0x00 terminator. No UTF-8 validation is performed so
 // arbitrary binary String scalars remain accepted, while zero-free strings copy
-// in one bulk append via strings.IndexByte.
+// in one pre-grown write via strings.IndexByte.
 func appendStringScalar(dst []byte, s string) []byte {
+	idx := strings.IndexByte(s, 0)
+	if idx < 0 {
+		n := len(s)
+		start := len(dst)
+		if cap(dst)-start < n+3 {
+			dst = slices.Grow(dst, n+3)
+		}
+		out := dst[start : start+n+3]
+		out[0] = tagString
+		copy(out[1:1+n], s)
+		out[1+n] = 0x00
+		out[2+n] = 0x00
+		return dst[:start+n+3]
+	}
+	dst = slices.Grow(dst, len(s)+4)
 	dst = append(dst, tagString)
+	dst = append(dst, s[:idx]...)
+	dst = append(dst, 0x00, 0xff)
+	s = s[idx+1:]
 	for {
-		idx := strings.IndexByte(s, 0)
+		idx = strings.IndexByte(s, 0)
 		if idx < 0 {
 			dst = append(dst, s...)
 			return append(dst, 0x00, 0x00)
@@ -159,6 +178,40 @@ func appendStringScalar(dst []byte, s string) []byte {
 		dst = append(dst, s[:idx]...)
 		dst = append(dst, 0x00, 0xff)
 		s = s[idx+1:]
+	}
+}
+
+// appendStringScalarBytes is the []byte counterpart of appendStringScalar,
+// avoiding string conversions on document-extraction hot paths.
+func appendStringScalarBytes(dst, b []byte) []byte {
+	idx := bytes.IndexByte(b, 0)
+	if idx < 0 {
+		n := len(b)
+		start := len(dst)
+		if cap(dst)-start < n+3 {
+			dst = slices.Grow(dst, n+3)
+		}
+		out := dst[start : start+n+3]
+		out[0] = tagString
+		copy(out[1:1+n], b)
+		out[1+n] = 0x00
+		out[2+n] = 0x00
+		return dst[:start+n+3]
+	}
+	dst = slices.Grow(dst, len(b)+4)
+	dst = append(dst, tagString)
+	dst = append(dst, b[:idx]...)
+	dst = append(dst, 0x00, 0xff)
+	b = b[idx+1:]
+	for {
+		idx = bytes.IndexByte(b, 0)
+		if idx < 0 {
+			dst = append(dst, b...)
+			return append(dst, 0x00, 0x00)
+		}
+		dst = append(dst, b[:idx]...)
+		dst = append(dst, 0x00, 0xff)
+		b = b[idx+1:]
 	}
 }
 

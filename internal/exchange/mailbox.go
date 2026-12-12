@@ -130,9 +130,12 @@ type Mailbox struct {
 	ackSequence uint32
 	consumer    bool
 
-	producers  []producerState
-	dataReady  chan struct{}
-	spaceReady chan struct{}
+	producers   []producerState
+	pushWaiters uint32
+	pullWaiters uint32
+	dataReady   chan struct{}
+	spaceReady  chan struct{}
+	done        chan struct{}
 }
 
 // ProducerProgress is a constant-size retry probe for one output producer.
@@ -204,6 +207,7 @@ func newMailbox(spec Spec) *Mailbox {
 		producers:  make([]producerState, spec.Producers),
 		dataReady:  make(chan struct{}, 1),
 		spaceReady: make(chan struct{}, 1),
+		done:       make(chan struct{}),
 	}
 }
 
@@ -257,6 +261,8 @@ func (m *Mailbox) Push(ctx context.Context, batch Batch) error {
 	}
 
 	digest := sha256.Sum256(batch.Data)
+	batchBytes := uint64(len(batch.Data))
+
 	m.mu.Lock()
 	state := &m.producers[batch.Producer]
 	if state.active {
@@ -280,30 +286,26 @@ func (m *Mailbox) Push(ctx context.Context, batch Batch) error {
 		m.mu.Unlock()
 		return ErrSequence
 	}
-	state.active = true
-	m.mu.Unlock()
 
+	// Fast path: check terminal state, total limits, and buffer space in the
+	// same lock acquisition (1 lock/unlock instead of 2; zero channel ops when
+	// no consumer is blocked).
 	for {
-		m.mu.Lock()
-		state = &m.producers[batch.Producer]
 		if err := m.stateErrorLocked(); err != nil {
 			state.active = false
 			m.mu.Unlock()
-			m.signalAll()
 			return err
 		}
-		batchBytes := uint64(len(batch.Data))
-		if batch.Rows > uint32(m.spec.TotalRows-m.totalRows) ||
+		if uint64(batch.Rows) > m.spec.TotalRows-m.totalRows ||
 			batchBytes > m.spec.TotalBytes-m.totalBytes {
 			state.active = false
 			m.mu.Unlock()
 			return ErrTotalLimit
 		}
-		fits := m.count < m.spec.QueuedBatches &&
+		if m.count < m.spec.QueuedBatches &&
 			state.queued < m.spec.ProducerBatches &&
 			uint64(batch.Rows) <= m.spec.BufferedRows-m.rows &&
-			batchBytes <= m.spec.BufferedBytes-m.bytes
-		if fits {
+			batchBytes <= m.spec.BufferedBytes-m.bytes {
 			m.queue[m.tail] = batch
 			m.tail++
 			if m.tail == uint16(len(m.queue)) {
@@ -327,11 +329,17 @@ func (m *Mailbox) Push(ctx context.Context, batch Batch) error {
 			} else {
 				state.next++
 			}
+			notify := m.pullWaiters > 0
 			m.mu.Unlock()
-			signal(m.dataReady)
+			if notify {
+				signal(m.dataReady)
+			}
 			return nil
 		}
+		state.active = true
+		m.pushWaiters++
 		m.mu.Unlock()
+
 		if err := m.wait(ctx, m.spaceReady); err != nil {
 			m.releaseProducer(batch.Producer)
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
@@ -339,6 +347,10 @@ func (m *Mailbox) Push(ctx context.Context, batch Batch) error {
 			}
 			return err
 		}
+
+		m.mu.Lock()
+		m.pushWaiters--
+		state = &m.producers[batch.Producer]
 	}
 }
 
@@ -359,7 +371,6 @@ func (m *Mailbox) Pull(ctx context.Context) (Batch, error) {
 		m.mu.Lock()
 		if err := m.stateErrorLocked(); err != nil {
 			m.mu.Unlock()
-			m.signalAll()
 			return Batch{}, err
 		}
 		if m.count != 0 {
@@ -372,8 +383,13 @@ func (m *Mailbox) Pull(ctx context.Context) (Batch, error) {
 			m.mu.Unlock()
 			return Batch{}, io.EOF
 		}
+		m.pullWaiters++
 		m.mu.Unlock()
-		if err := m.wait(ctx, m.dataReady); err != nil {
+		err := m.wait(ctx, m.dataReady)
+		m.mu.Lock()
+		m.pullWaiters--
+		m.mu.Unlock()
+		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				m.Cancel(context.DeadlineExceeded)
 			}
@@ -392,7 +408,6 @@ func (m *Mailbox) Ack(producer uint16, sequence uint32) error {
 	m.mu.Lock()
 	if err := m.stateErrorLocked(); err != nil {
 		m.mu.Unlock()
-		m.signalAll()
 		return err
 	}
 	if m.hasAck && producer == m.ackProducer && sequence == m.ackSequence {
@@ -421,8 +436,11 @@ func (m *Mailbox) Ack(producer uint16, sequence uint32) error {
 	m.hasAck = true
 	m.ackProducer = producer
 	m.ackSequence = sequence
+	notify := m.pushWaiters > 0
 	m.mu.Unlock()
-	signal(m.spaceReady)
+	if notify {
+		signal(m.spaceReady)
+	}
 	return nil
 }
 
@@ -435,18 +453,8 @@ func (m *Mailbox) Cancel(cause error) {
 		cause = ErrClosed
 	}
 	m.mu.Lock()
-	if m.cause == nil {
-		m.cause = cause
-		for i := range m.queue {
-			m.queue[i] = Batch{}
-		}
-		m.head, m.tail, m.count = 0, 0, 0
-		m.rows, m.bytes = 0, 0
-		m.delivered = false
-		m.consumer = false
-	}
+	m.failLocked(cause)
 	m.mu.Unlock()
-	m.signalAll()
 }
 
 // Err returns the terminal cancellation cause, or nil while the mailbox is
@@ -458,10 +466,20 @@ func (m *Mailbox) Err() error {
 	m.mu.Lock()
 	err := m.stateErrorLocked()
 	m.mu.Unlock()
-	if err != nil {
-		m.signalAll()
-	}
 	return err
+}
+
+func (m *Mailbox) failLocked(cause error) {
+	if m.cause != nil {
+		return
+	}
+	m.cause = cause
+	clear(m.queue)
+	m.head, m.tail, m.count = 0, 0, 0
+	m.rows, m.bytes = 0, 0
+	m.delivered = false
+	m.consumer = false
+	close(m.done)
 }
 
 func (m *Mailbox) stateErrorLocked() error {
@@ -470,7 +488,7 @@ func (m *Mailbox) stateErrorLocked() error {
 	}
 	if m.spec.DeadlineUnixNano != 0 &&
 		time.Now().UnixNano() >= m.spec.DeadlineUnixNano {
-		m.cause = context.DeadlineExceeded
+		m.failLocked(context.DeadlineExceeded)
 		return m.cause
 	}
 	return nil
@@ -478,14 +496,13 @@ func (m *Mailbox) stateErrorLocked() error {
 
 func (m *Mailbox) releaseProducer(producer uint16) {
 	m.mu.Lock()
+	m.pushWaiters--
 	m.producers[producer].active = false
+	notify := m.pushWaiters > 0
 	m.mu.Unlock()
-	signal(m.spaceReady)
-}
-
-func (m *Mailbox) signalAll() {
-	signal(m.dataReady)
-	signal(m.spaceReady)
+	if notify {
+		signal(m.spaceReady)
+	}
 }
 
 // wait allocates a timer only on the backpressured slow path and only when the
@@ -496,6 +513,8 @@ func (m *Mailbox) wait(ctx context.Context, ready <-chan struct{}) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-m.done:
+			return nil
 		case <-ready:
 			return nil
 		}
@@ -516,6 +535,8 @@ func (m *Mailbox) wait(ctx context.Context, ready <-chan struct{}) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-m.done:
+		return nil
 	case <-ready:
 		return nil
 	case <-timer.C:
