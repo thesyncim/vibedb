@@ -168,6 +168,9 @@ func decodeRowProjected(dst *Batch, src []byte, rowIdx int, cols []int, skipCRC 
 		if !colType.Valid() {
 			return ErrInvalidColumn
 		}
+		if enc < EncRaw || enc > EncLZ4 {
+			return ErrInvalidEncoding
+		}
 		if colFlags&^colFlagKnown != 0 || colFlags == colFlagKnown {
 			return ErrBadFlags
 		}
@@ -229,13 +232,13 @@ func validEncodingForColType(colType ColType, enc Encoding) bool {
 	}
 	switch colType {
 	case TypeInt64, TypeDecimal:
-		return enc == EncRaw || enc == EncConst || enc == EncRLE || enc == EncDeltaFOR
+		return enc == EncRaw || enc == EncConst || enc == EncRLE || enc == EncDeltaFOR || enc == EncDict
 	case TypeFloat64:
-		return enc == EncRaw || enc == EncConst || enc == EncRLE
+		return enc == EncRaw || enc == EncConst || enc == EncRLE || enc == EncDeltaFOR || enc == EncDict
 	case TypeBool:
-		return enc == EncRaw || enc == EncConst
+		return enc == EncRaw || enc == EncConst || enc == EncRLE
 	case TypeBytes:
-		return enc == EncRaw || enc == EncConst || enc == EncDict
+		return enc == EncRaw || enc == EncConst || enc == EncDict || enc == EncRLE
 	case TypeDynamic:
 		return enc == EncRaw
 	default:
@@ -364,6 +367,28 @@ func decodeInt64ColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []by
 		col.AppendInt64(int64(binary.LittleEndian.Uint64(data)))
 		return nil
 
+	case EncDict:
+		if len(data) < 3 {
+			return ErrCorruptStream
+		}
+		dictCount := int(binary.LittleEndian.Uint16(data[0:2]))
+		bw := int(data[2])
+		if dictCount == 0 || dictCount > maxScalarDictEntries || dictCount > rows || bw > 8 {
+			return ErrCorruptStream
+		}
+		valsEnd := 3 + dictCount*8
+		packedLen := packedByteLen(rows, bw)
+		if len(data) != valsEnd+packedLen {
+			return ErrCorruptStream
+		}
+		code := unpackBitWidthAt(data[valsEnd:], rowIdx, bw)
+		if code >= uint64(dictCount) {
+			return ErrCorruptStream
+		}
+		off := 3 + int(code)*8
+		col.AppendInt64(int64(binary.LittleEndian.Uint64(data[off : off+8])))
+		return nil
+
 	case EncRLE:
 		if len(data) < 4 {
 			return ErrCorruptStream
@@ -378,19 +403,25 @@ func decodeInt64ColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []by
 		}
 		curRow := 0
 		off := 4
+		var foundVal int64
+		found := false
 		for r := 0; r < runs; r++ {
 			runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
 			if runLen == 0 || curRow+runLen > rows {
 				return ErrCorruptStream
 			}
-			if rowIdx < curRow+runLen {
-				col.AppendInt64(int64(binary.LittleEndian.Uint64(data[off+2 : off+10])))
-				return nil
+			if !found && rowIdx < curRow+runLen {
+				foundVal = int64(binary.LittleEndian.Uint64(data[off+2 : off+10]))
+				found = true
 			}
 			curRow += runLen
 			off += 10
 		}
-		return ErrCorruptStream
+		if curRow != rows || !found {
+			return ErrCorruptStream
+		}
+		col.AppendInt64(foundVal)
+		return nil
 
 	case EncDeltaFOR:
 		if len(data) < 10 {
@@ -567,6 +598,54 @@ func decodeFloat64ColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []
 		col.AppendFloat64(math.Float64frombits(binary.LittleEndian.Uint64(data)))
 		return nil
 
+	case EncDict:
+		if len(data) < 3 {
+			return ErrCorruptStream
+		}
+		dictCount := int(binary.LittleEndian.Uint16(data[0:2]))
+		bw := int(data[2])
+		if dictCount == 0 || dictCount > maxScalarDictEntries || dictCount > rows || bw > 8 {
+			return ErrCorruptStream
+		}
+		valsEnd := 3 + dictCount*8
+		packedLen := packedByteLen(rows, bw)
+		if len(data) != valsEnd+packedLen {
+			return ErrCorruptStream
+		}
+		code := unpackBitWidthAt(data[valsEnd:], rowIdx, bw)
+		if code >= uint64(dictCount) {
+			return ErrCorruptStream
+		}
+		off := 3 + int(code)*8
+		col.AppendFloat64(math.Float64frombits(binary.LittleEndian.Uint64(data[off : off+8])))
+		return nil
+
+	case EncDeltaFOR:
+		if len(data) < 1 {
+			return ErrCorruptStream
+		}
+		tzBytes := int(data[0])
+		if tzBytes < 1 || tzBytes > 7 {
+			return ErrCorruptStream
+		}
+		keep := 8 - tzBytes
+		if len(data) != 1+rows*keep {
+			return ErrCorruptStream
+		}
+		p := data[1:]
+		if keep == 4 {
+			off := rowIdx * 4
+			col.AppendFloat64(math.Float64frombits(uint64(binary.LittleEndian.Uint32(p[off:off+4])) << 32))
+			return nil
+		}
+		off := rowIdx * keep
+		var u uint64
+		for k := 0; k < keep; k++ {
+			u |= uint64(p[off+k]) << uint(k*8)
+		}
+		col.AppendFloat64(math.Float64frombits(u << uint(tzBytes*8)))
+		return nil
+
 	case EncRLE:
 		if len(data) < 4 {
 			return ErrCorruptStream
@@ -581,19 +660,25 @@ func decodeFloat64ColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []
 		}
 		curRow := 0
 		off := 4
+		var foundBits uint64
+		found := false
 		for r := 0; r < runs; r++ {
 			runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
 			if runLen == 0 || curRow+runLen > rows {
 				return ErrCorruptStream
 			}
-			if rowIdx < curRow+runLen {
-				col.AppendFloat64(math.Float64frombits(binary.LittleEndian.Uint64(data[off+2 : off+10])))
-				return nil
+			if !found && rowIdx < curRow+runLen {
+				foundBits = binary.LittleEndian.Uint64(data[off+2 : off+10])
+				found = true
 			}
 			curRow += runLen
 			off += 10
 		}
-		return ErrCorruptStream
+		if curRow != rows || !found {
+			return ErrCorruptStream
+		}
+		col.AppendFloat64(math.Float64frombits(foundBits))
+		return nil
 
 	default:
 		return ErrInvalidEncoding
@@ -625,6 +710,42 @@ func decodeBoolColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []byt
 		col.AppendBool(data[0] == 1)
 		return nil
 
+	case EncRLE:
+		if len(data) < 5 || (data[0] != 0 && data[0] != 1) {
+			return ErrCorruptStream
+		}
+		runsU32 := binary.LittleEndian.Uint32(data[1:5])
+		if runsU32 == 0 || runsU32 > uint32(rows) {
+			return ErrCorruptStream
+		}
+		runs := int(runsU32)
+		if len(data) != 5+runs*2 {
+			return ErrCorruptStream
+		}
+		bit := data[0]
+		curRow := 0
+		off := 5
+		var foundBit byte
+		found := false
+		for r := 0; r < runs; r++ {
+			runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
+			off += 2
+			if runLen == 0 || curRow+runLen > rows {
+				return ErrCorruptStream
+			}
+			if !found && rowIdx < curRow+runLen {
+				foundBit = bit
+				found = true
+			}
+			curRow += runLen
+			bit ^= 1
+		}
+		if curRow != rows || !found {
+			return ErrCorruptStream
+		}
+		col.AppendBool(foundBit == 1)
+		return nil
+
 	default:
 		return ErrInvalidEncoding
 	}
@@ -644,6 +765,71 @@ func decodeBytesColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []by
 			return ErrCorruptStream
 		}
 		col.AppendBytes(data[4:])
+		return nil
+
+	case EncRLE:
+		if len(data) < 8 {
+			return ErrCorruptStream
+		}
+		dictCountU32 := binary.LittleEndian.Uint32(data[0:4])
+		dictArenaLenU32 := binary.LittleEndian.Uint32(data[4:8])
+		if dictCountU32 == 0 || dictCountU32 > uint32(rows) || dictCountU32 > maxDictEntries || uint64(dictArenaLenU32) > stripeMaxArenaSize {
+			return ErrCorruptStream
+		}
+		dictCount := int(dictCountU32)
+		dictArenaLen := int(dictArenaLenU32)
+		lensBytes := uint64(dictCount) * 4
+		headerAndArena := uint64(8) + lensBytes + uint64(dictArenaLen) + 4
+		if headerAndArena > uint64(len(data)) {
+			return ErrCorruptStream
+		}
+		arenaBase := 8 + int(lensBytes)
+		runsOff := arenaBase + dictArenaLen
+		runsU32 := binary.LittleEndian.Uint32(data[runsOff : runsOff+4])
+		if runsU32 == 0 || runsU32 > uint32(rows) {
+			return ErrCorruptStream
+		}
+		runs := int(runsU32)
+		rleStart := runsOff + 4
+		if uint64(len(data)-rleStart) != uint64(runs)*4 {
+			return ErrCorruptStream
+		}
+		curRow := 0
+		off := rleStart
+		var code uint32
+		found := false
+		for r := 0; r < runs; r++ {
+			runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
+			c := uint32(binary.LittleEndian.Uint16(data[off+2 : off+4]))
+			off += 4
+			if runLen == 0 || curRow+runLen > rows || c >= dictCountU32 {
+				return ErrCorruptStream
+			}
+			if !found && rowIdx < curRow+runLen {
+				code = c
+				found = true
+			}
+			curRow += runLen
+		}
+		if curRow != rows || !found {
+			return ErrCorruptStream
+		}
+		var entryOff uint64
+		lenOff := 8
+		for d := uint32(0); d < code; d++ {
+			lU32 := binary.LittleEndian.Uint32(data[lenOff : lenOff+4])
+			lenOff += 4
+			if lU32 > MaxCellLen || entryOff+uint64(lU32) > uint64(dictArenaLen) {
+				return ErrCorruptStream
+			}
+			entryOff += uint64(lU32)
+		}
+		entryLen := binary.LittleEndian.Uint32(data[lenOff : lenOff+4])
+		if entryLen > MaxCellLen || entryOff+uint64(entryLen) > uint64(dictArenaLen) {
+			return ErrCorruptStream
+		}
+		start := arenaBase + int(entryOff)
+		col.AppendBytes(data[start : start+int(entryLen)])
 		return nil
 
 	case EncDict:

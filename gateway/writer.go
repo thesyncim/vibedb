@@ -545,6 +545,23 @@ func (p *PreparedPlan) bindWriteIntoWithScratch(
 	bound *BoundWritePlan,
 	scratch *sqldriver.ConstraintBindScratch,
 ) error {
+	return p.bindWriteIntoWithScratchMode(args, bound, scratch, false)
+}
+
+func (p *PreparedPlan) bindWriteAppendWithScratch(
+	args []any,
+	bound *BoundWritePlan,
+	scratch *sqldriver.ConstraintBindScratch,
+) error {
+	return p.bindWriteIntoWithScratchMode(args, bound, scratch, true)
+}
+
+func (p *PreparedPlan) bindWriteIntoWithScratchMode(
+	args []any,
+	bound *BoundWritePlan,
+	scratch *sqldriver.ConstraintBindScratch,
+	appendScratch bool,
+) error {
 	if p == nil || p.manifest == nil || bound == nil {
 		return &PlanError{Reason: "incomplete prepared write plan", cause: ErrDistributedWriteUnsupported}
 	}
@@ -600,7 +617,11 @@ func (p *PreparedPlan) bindWriteIntoWithScratch(
 			err  error
 		)
 		if scratch != nil {
-			cons, err = p.constraints.BindInto(scratch, args)
+			if appendScratch {
+				cons, err = p.constraints.BindAppend(scratch, args)
+			} else {
+				cons, err = p.constraints.BindInto(scratch, args)
+			}
 		} else {
 			cons, err = p.constraints.Bind(args)
 		}

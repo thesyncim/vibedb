@@ -359,8 +359,12 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// executing Workspace so foreign plans never skip.
 		// 1072 before sequences: the program gains the borrowed
 		// SequenceProvider interface (16 bytes), cleared on return.
-		if got := unsafe.Sizeof(statementScalar{}); got != 1088 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1088", got)
+		// 1088 before slab result arena (#630) and pg_catalog scalar funcs
+		// (#656): resultArena moves from []byte (24B) to byteSlabArena (80B,
+		// +56B) and the program gains the borrowed CatalogFuncProvider
+		// interface (+16B), cleared on return.
+		if got := unsafe.Sizeof(statementScalar{}); got != 1160 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1160", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 72 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 72", got)
@@ -373,8 +377,10 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// restricting plan pointer.
 		// 444 before sequences: the program gains the 8-byte borrowed
 		// SequenceProvider interface.
-		if got := unsafe.Sizeof(statementScalar{}); got != 452 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 452", got)
+		// 452 before SCORE() TextScratch, slab result arena (#630, +28B),
+		// and CatalogFuncProvider (#656, +8B); verified on GOARCH=386.
+		if got := unsafe.Sizeof(statementScalar{}); got != 596 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 596", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 44 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 44", got)

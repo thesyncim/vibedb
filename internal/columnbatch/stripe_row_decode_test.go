@@ -409,6 +409,61 @@ func TestDecodeRowProjectedFailClosed(t *testing.T) {
 	}
 }
 
+func TestDecodeRowProjectedAdaptiveCodecsParityAndZeroAlloc(t *testing.T) {
+	src := makeAdaptiveCodecsBatch()
+	defer PutBatch(src)
+
+	stripe, err := EncodeBatch(nil, src)
+	if err != nil {
+		t.Fatalf("EncodeBatch: %v", err)
+	}
+
+	full := &Batch{}
+	want := &Batch{}
+	got := &Batch{}
+	gotTrusted := &Batch{}
+	projections := [][]int{
+		nil,
+		{},
+		{0, 1, 2},
+		{3, 4, 5, 6},
+		{6, 5, 3, 2, 0},
+	}
+	sampleRows := []int{0, 1, 36, 37, 255, 256, 511, 512, 1023, 2048, MaxBatchRows - 1}
+	for _, cols := range projections {
+		if err := DecodeBatchProjectedInto(full, stripe, cols); err != nil {
+			t.Fatalf("DecodeBatchProjectedInto(%v): %v", cols, err)
+		}
+		for _, r := range sampleRows {
+			if err := full.ExtractRowInto(want, r); err != nil {
+				t.Fatalf("ExtractRowInto(%d): %v", r, err)
+			}
+			if err := DecodeRowProjectedInto(got, stripe, r, cols); err != nil {
+				t.Fatalf("DecodeRowProjectedInto(row=%d, cols=%v): %v", r, cols, err)
+			}
+			assertSingleRowBatchEqual(t, got, want, r)
+			if err := DecodeRowProjectedTrustedCRCInto(gotTrusted, stripe, r, cols); err != nil {
+				t.Fatalf("DecodeRowProjectedTrustedCRCInto(row=%d, cols=%v): %v", r, cols, err)
+			}
+			assertSingleRowBatchEqual(t, gotTrusted, want, r)
+		}
+	}
+
+	// Verify 0 allocs/op on warm DecodeRowProjectedTrustedCRCInto across all 7 adaptive codecs.
+	allCols := []int{0, 1, 2, 3, 4, 5, 6}
+	if err := DecodeRowProjectedTrustedCRCInto(gotTrusted, stripe, 1023, allCols); err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := DecodeRowProjectedTrustedCRCInto(gotTrusted, stripe, 1023, allCols); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > 0 {
+		t.Fatalf("warm adaptive DecodeRowProjectedTrustedCRCInto allocs/op = %.2f, want 0", allocs)
+	}
+}
+
 func BenchmarkDecodeRowProjectedVsFull4096(b *testing.B) {
 	src := buildAllEncodingsTestBatch(MaxBatchRows)
 	stripe, err := EncodeBatch(nil, src)

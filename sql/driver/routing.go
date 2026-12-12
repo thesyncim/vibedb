@@ -293,6 +293,58 @@ var constraintBindScratchPool = sync.Pool{
 	},
 }
 
+// Reset clears borrowed references in s and drops oversized buffers so s can be
+// safely retained in a pool across requests.
+func (s *ConstraintBindScratch) Reset() {
+	if s == nil {
+		return
+	}
+	clear(s.constraints)
+	if cap(s.constraints) > 1024 {
+		s.constraints = nil
+	} else {
+		s.constraints = s.constraints[:0]
+	}
+	clear(s.scalars)
+	if cap(s.scalars) > 1024 {
+		s.scalars = nil
+	} else {
+		s.scalars = s.scalars[:0]
+	}
+	clear(s.opScratch)
+	if cap(s.opScratch) > 256 {
+		s.opScratch = nil
+	} else {
+		s.opScratch = s.opScratch[:0]
+	}
+	if cap(s.numBuf) > 4096 {
+		s.numBuf = nil
+	} else {
+		s.numBuf = s.numBuf[:0]
+	}
+	if s.builder != nil {
+		s.builder.Reset()
+	}
+}
+
+// Reserve ensures s has capacity for at least constraints and scalars entries
+// without reallocating during subsequent BindAppend calls.
+func (s *ConstraintBindScratch) Reserve(constraints, scalars int) {
+	if s == nil {
+		return
+	}
+	if cap(s.constraints) < constraints {
+		next := make(distribution.BoundConstraints, len(s.constraints), constraints)
+		copy(next, s.constraints)
+		s.constraints = next
+	}
+	if cap(s.scalars) < scalars {
+		next := make([]distribution.Scalar, len(s.scalars), scalars)
+		copy(next, s.scalars)
+		s.scalars = next
+	}
+}
+
 // BindInto converts the discovered predicates to distribution.BoundConstraints
 // for one set of typed arguments, writing into caller-owned scratch so
 // steady-state single-equality binds execute with zero heap allocations.
@@ -305,22 +357,40 @@ func (p *ConstraintProgram) BindInto(scratch *ConstraintBindScratch, args []any)
 	if p.boolean != nil {
 		return p.boolean.bind(args)
 	}
+	scratch.constraints = scratch.constraints[:0]
+	scratch.scalars = scratch.scalars[:0]
+	scratch.numBuf = scratch.numBuf[:0]
+	return p.BindAppend(scratch, args)
+}
+
+// BindAppend is like BindInto, but appends its BoundConstraints, Scalars, and
+// formatted numbers into scratch without overwriting slices returned by earlier
+// BindAppend calls on the same scratch. Callers can bind multiple independent
+// statements in one transaction against a single pooled scratch at zero
+// per-statement heap allocations, then call scratch.Reset() on return.
+func (p *ConstraintProgram) BindAppend(scratch *ConstraintBindScratch, args []any) (distribution.BoundConstraints, error) {
+	if scratch == nil {
+		return p.Bind(args)
+	}
+	if p.boolean != nil {
+		return p.boolean.bind(args)
+	}
 	nSlots := len(p.slots)
-	if cap(scratch.constraints) < nSlots {
-		scratch.constraints = make(distribution.BoundConstraints, nSlots)
+	cStart := len(scratch.constraints)
+	if need := cStart + nSlots; cap(scratch.constraints) < need {
+		grow := max(cap(scratch.constraints)*2, need)
+		next := make(distribution.BoundConstraints, need, grow)
+		copy(next, scratch.constraints)
+		scratch.constraints = next
 	} else {
-		scratch.constraints = scratch.constraints[:nSlots]
+		scratch.constraints = scratch.constraints[:need]
 	}
-	cons := scratch.constraints
-	if cap(scratch.scalars) < nSlots {
-		scratch.scalars = make([]distribution.Scalar, 0, nSlots)
-	} else {
-		scratch.scalars = scratch.scalars[:0]
-	}
-	if cap(scratch.numBuf) < nSlots*32 {
-		scratch.numBuf = make([]byte, 0, nSlots*32)
-	} else {
-		scratch.numBuf = scratch.numBuf[:0]
+	cons := scratch.constraints[cStart : cStart+nSlots : cStart+nSlots]
+	if need := len(scratch.scalars) + nSlots; cap(scratch.scalars) < need {
+		grow := max(cap(scratch.scalars)*2, need)
+		next := make([]distribution.Scalar, len(scratch.scalars), grow)
+		copy(next, scratch.scalars)
+		scratch.scalars = next
 	}
 	for i := range p.slots {
 		slot := &p.slots[i]

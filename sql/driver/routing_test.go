@@ -629,6 +629,51 @@ func TestConstraintProgramBindInto(t *testing.T) {
 			}
 		}
 	}
+
+	// Verify BindAppend keeps earlier statements' BoundConstraints intact across
+	// multiple appends and achieves 0 allocs/op once warmed with Reserve+Reset.
+	scratch.Reset()
+	scratch.Reserve(len(cases)*2, len(cases)*2)
+	appended := make([]distribution.BoundConstraints, len(cases))
+	for idx, args := range cases {
+		got, err := prog.BindAppend(&scratch, args)
+		if err != nil {
+			t.Fatalf("BindAppend(%v): %v", args, err)
+		}
+		appended[idx] = got
+	}
+	for idx, args := range cases {
+		want, err := prog.Bind(args)
+		if err != nil {
+			t.Fatalf("Bind(%v): %v", args, err)
+		}
+		got := appended[idx]
+		if len(got) != len(want) {
+			t.Fatalf("BindAppend[%d] len=%d, want %d", idx, len(got), len(want))
+		}
+		for i := range want {
+			if got[i].Kind != want[i].Kind || len(got[i].Values) != len(want[i].Values) {
+				t.Fatalf("BindAppend[%d][%d] = %+v, want %+v", idx, i, got[i], want[i])
+			}
+			for j := range want[i].Values {
+				if got[i].Values[j] != want[i].Values[j] {
+					t.Fatalf("BindAppend[%d][%d].Values[%d] = %+v, want %+v", idx, i, j, got[i].Values[j], want[i].Values[j])
+				}
+			}
+		}
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		scratch.Reset()
+		scratch.Reserve(len(cases)*2, len(cases)*2)
+		for _, args := range cases {
+			if _, err := prog.BindAppend(&scratch, args); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if allocs > 0 {
+		t.Fatalf("warm BindAppend allocs/run = %.2f, want 0", allocs)
+	}
 }
 
 func BenchmarkConstraintProgramBindVsBindInto(b *testing.B) {

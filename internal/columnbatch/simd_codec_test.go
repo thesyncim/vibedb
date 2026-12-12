@@ -303,7 +303,7 @@ func makeAdaptiveCodecsBatch() *Batch {
 		// Trailing-zero byte-stripped floats (exact binary multiples of 1/16, 4096 distinct values).
 		b.Cols[3].AppendFloat64(float64(i) + float64(i%16)/16.0)
 		// Clustered booleans -> Bool EncRLE.
-		b.Cols[5].AppendBool((i / 256) % 2 == 0)
+		b.Cols[5].AppendBool((i/256)%2 == 0)
 		// Clustered strings -> Bytes EncRLE (preserving HasDict() == true).
 		b.Cols[6].AppendString(regions[(i/256)%len(regions)])
 	}
@@ -469,10 +469,16 @@ func TestCorruptNewCodecsFailClosed(t *testing.T) {
 			if err := DecodeBatchInto(dst, stripe); err == nil {
 				t.Fatalf("DecodeBatchInto(%s) succeeded, want error", tc.name)
 			}
+			if err := DecodeRowProjectedInto(dst, stripe, 0, nil); err == nil {
+				t.Fatalf("DecodeRowProjectedInto(%s) succeeded, want error", tc.name)
+			}
 			// Projected decode selecting empty column list must also reject invalid encodings.
 			if tc.enc == Encoding(99) {
 				if err := DecodeBatchProjectedInto(dst, stripe, nil); err == nil {
 					t.Fatalf("DecodeBatchProjectedInto(%s) succeeded, want error", tc.name)
+				}
+				if err := DecodeRowProjectedInto(dst, stripe, 0, []int{}); err == nil {
+					t.Fatalf("DecodeRowProjectedInto(%s, empty) succeeded, want error", tc.name)
 				}
 			}
 		})
