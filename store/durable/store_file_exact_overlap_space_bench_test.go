@@ -181,6 +181,9 @@ func exactOverlapExactCensus(tb testing.TB, collection *Collection) exactOverlap
 	if collection.primaryEpoch == nil {
 		return census
 	}
+	if err := collection.ensurePrimaryExactHydrated(); err != nil {
+		tb.Fatalf("hydrate exact census: %v", err)
+	}
 	physicalOffsets := make(map[uint64]string)
 	countRef := func(ref storeio.PageRef, label string) bool {
 		if ref.Length == 0 {
@@ -258,6 +261,9 @@ func TestExactOverlapSpaceFixtureReopens(t *testing.T) {
 					t.Fatal("indexes=0 opened an exact epoch")
 				}
 			} else {
+				if err := collection.ensurePrimaryExactHydrated(); err != nil {
+					t.Fatalf("hydrate overlap fixture: %v", err)
+				}
 				packs := 0
 				for i := range collection.primaryEpoch.exact {
 					for _, leaf := range collection.primaryEpoch.exact[i].leaves {

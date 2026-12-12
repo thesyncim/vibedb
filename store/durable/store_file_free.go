@@ -691,6 +691,18 @@ func (c *Collection) foldFreeLog(
 // — finalizeReusable only compacts after Publish — and a zeroed entry has no
 // offset, so they are dropped here rather than encoded as an extent at zero.
 func (c *Collection) buildFoldImage(bounds storeio.FreeLogBounds) ([]storeio.FreeExtent, error) {
+	dirtyExtents := 0
+	for i, segment := range c.freeSegments {
+		if c.freeResident[i] || (!c.freeDirtyAll && !c.freeDirty[i]) {
+			continue
+		}
+		dirtyExtents += max(int(segment.Count), c.freeImagePerPage) + len(c.freeFoldEdits)
+	}
+	fencedNeed := c.reclaimer.PendingCount() + len(c.retireScratch) + dirtyExtents
+	imageNeed := fencedNeed + len(c.reusable)
+	if err := c.ensureFreeScratchCapacityLocked(fencedNeed, imageNeed); err != nil {
+		return nil, err
+	}
 	fenced := c.reclaimer.AppendPending(c.freeFenced[:0])
 	fenced = append(fenced, c.retireScratch...)
 	fenced, err := c.loadDirtySegments(fenced, bounds)
@@ -847,6 +859,11 @@ func (c *Collection) planFreeFold(live []storeio.FreeExtent) (freeFoldPlan, erro
 func (c *Collection) planFreeFoldFor(
 	live []storeio.FreeExtent, foldLimit int,
 ) (freeFoldPlan, error) {
+	if cap(c.freeFoldRanges) == 0 || cap(c.freeFoldOrder) == 0 {
+		if err := c.ensureFreeScratchCapacityLocked(0, 0); err != nil {
+			return freeFoldPlan{}, err
+		}
+	}
 	plan := freeFoldPlan{rebuilt: c.freeFoldRanges[:0], order: c.freeFoldOrder[:0]}
 	// readBack reports whether a page built from live[start:end] holds an
 	// extent this fold read from a nonresident segment. Only such a page is
@@ -1137,6 +1154,11 @@ func (c *Collection) promoteFreeSegment(
 			"%w: promoted segment count disagrees with index",
 			storeio.ErrFreeLogCorrupt,
 		)
+	}
+	imageNeed := max(int(segment.Count), c.freeImagePerPage) + len(c.freeFoldEdits)
+	if err := c.ensureFreeScratchCapacityLocked(0, imageNeed); err != nil {
+		lease.Release()
+		return err
 	}
 	loaded := c.freeImageScratch[:0]
 	var previousEnd uint64
@@ -1491,6 +1513,10 @@ func (c *Collection) appendFreeAllocationDeltas(
 ) ([]storeio.FreeDelta, error) {
 	if start >= len(edits) {
 		return dst, nil
+	}
+	if len(c.freeAllocMark) < c.freeSetLimit {
+		c.freeAllocMark = make([]uint32, c.freeSetLimit)
+		c.freeAllocStamp = 0
 	}
 	c.freeAllocStamp++
 	if c.freeAllocStamp == 0 {

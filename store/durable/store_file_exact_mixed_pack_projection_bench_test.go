@@ -82,6 +82,9 @@ func exactMixedPackProject(tb testing.TB, collection *Collection, mixIndexes boo
 	if collection.primaryEpoch == nil {
 		tb.Fatal("mixed-pack projection missing exact epoch")
 	}
+	if err := collection.ensurePrimaryExactHydrated(); err != nil {
+		tb.Fatalf("hydrate mixed-pack projection: %v", err)
+	}
 	ordered := exactLocalPackOrder(collection)
 	if mixIndexes {
 		ordered = exactMixedPackOrder(collection)

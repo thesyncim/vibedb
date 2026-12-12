@@ -293,7 +293,7 @@ func (c *Collection) Close() error {
 	if c.mutationCombiner != nil {
 		for _, request := range c.mutationCombiner.stop() {
 			request.err = ErrClosed
-			close(request.done)
+			request.signal()
 		}
 	}
 	c.mutationWait.Wait()

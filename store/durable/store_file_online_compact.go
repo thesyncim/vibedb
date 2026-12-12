@@ -438,6 +438,10 @@ func (c *Collection) CompactOnline() (OnlineCompactionReport, error) {
 		c.writer.Unlock()
 		return total, failure
 	}
+	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+		c.writer.Unlock()
+		return total, err
+	}
 	c.onlineCompactionWait.Add(1)
 	defer c.onlineCompactionWait.Done()
 	c.writer.Unlock()

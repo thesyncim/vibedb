@@ -52,8 +52,8 @@ func TestFilePrimaryIndexedBatchAtomicPublication(t *testing.T) {
 	for _, lane := range primaryIndexedBatchLanes() {
 		t.Run(lane.name, func(t *testing.T) {
 			coll, file, _ := openPrimaryBatchStore(t, lane.options)
-			defer coll.Close()
 			defer file.Close()
+			defer coll.Close()
 			if !coll.SupportsUpdate() {
 				t.Fatal("indexed deferred-canonical collection does not report Update support")
 			}
@@ -144,8 +144,8 @@ func TestFilePrimaryIndexedBatchStableSlotTermChangeKeepsOverlay(t *testing.T) {
 	for _, lane := range primaryIndexedBatchLanes() {
 		t.Run(lane.name, func(t *testing.T) {
 			coll, file, _ := openPrimaryBatchStore(t, lane.options)
-			defer coll.Close()
 			defer file.Close()
+			defer coll.Close()
 			for i, country := range []string{"old", "stay", "keep"} {
 				key := fmt.Sprintf("indexed-%d", i)
 				doc := []byte(fmt.Sprintf(`{"country":%q,"i":%d}`, country, i))
@@ -218,8 +218,8 @@ func TestFilePrimaryIndexedBatchInsertKeepsOverlay(t *testing.T) {
 	for _, lane := range primaryIndexedBatchLanes() {
 		t.Run(lane.name, func(t *testing.T) {
 			coll, file, _ := openPrimaryBatchStore(t, lane.options)
-			defer coll.Close()
 			defer file.Close()
+			defer coll.Close()
 			for i, country := range []string{"old", "stay", "keep"} {
 				key := fmt.Sprintf("indexed-%d", i)
 				doc := []byte(fmt.Sprintf(`{"country":%q,"i":%d}`, country, i))
@@ -299,8 +299,8 @@ func TestFilePrimaryIndexedBatchInsertKeepsOverlay(t *testing.T) {
 func TestFilePrimaryIndexedBatchInsertRefillsEmptyLeaf(t *testing.T) {
 	lane := primaryIndexedBatchLanes()[0]
 	coll, file, _ := openPrimaryBatchStore(t, lane.options)
-	defer coll.Close()
 	defer file.Close()
+	defer coll.Close()
 	if _, err := coll.Put([]byte("only"), []byte(`{"country":"old","i":0}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -423,8 +423,8 @@ func TestFilePrimaryIndexedBatchInsertOverlaysUntilSplit(t *testing.T) {
 func TestFilePrimaryIndexedBatchExactOverlayPressureKeepsRowOverlay(t *testing.T) {
 	lane := primaryIndexedBatchLanes()[0]
 	coll, file, _ := openPrimaryBatchStore(t, lane.options)
-	defer coll.Close()
 	defer file.Close()
+	defer coll.Close()
 	key := []byte("pressure-0")
 	if _, err := coll.Put(key, []byte(`{"country":"c0","i":0}`)); err != nil {
 		t.Fatal(err)
@@ -472,8 +472,8 @@ func TestFilePrimaryIndexedBatchPrepareFailureRollsBackPostings(t *testing.T) {
 	for _, lane := range primaryIndexedBatchLanes() {
 		t.Run(lane.name, func(t *testing.T) {
 			coll, file, _ := openPrimaryBatchStore(t, lane.options)
-			defer coll.Close()
 			defer file.Close()
+			defer coll.Close()
 			if _, err := coll.Put(
 				[]byte("indexed-base"), []byte(`{"country":"base","i":0}`),
 			); err != nil {
@@ -550,6 +550,7 @@ func TestFilePrimaryIndexedBatchPressureFoldsAllTouchedLeaves(t *testing.T) {
 	// A full bump cursor is a deterministic pressure seam. No published count
 	// is changed, so the installed read view remains valid while prepare is
 	// forced to discard its partial rebase and build a fresh foreground epoch.
+	oldEpoch.ensureOverlayLocked()
 	oldEpoch.termRecordN = len(oldEpoch.termRecords)
 	if err := coll.Update(func(batch *WriteBatch) error {
 		for i, key := range keys {
@@ -596,6 +597,9 @@ func TestFilePrimaryIndexedBatchPressureFoldsAllTouchedLeaves(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer reopened.Close()
+	if err := reopened.ensurePrimaryExactHydrated(); err != nil {
+		t.Fatalf("hydrate reopened: %v", err)
+	}
 	if len(reopened.primaryEpoch.exact[0].leaves) != len(wantLeaves) {
 		t.Fatalf("reopened exact leaves = %d, want %d",
 			len(reopened.primaryEpoch.exact[0].leaves), len(wantLeaves))
@@ -616,8 +620,8 @@ func TestFilePrimaryIndexedBatchPressureFoldsAllTouchedLeaves(t *testing.T) {
 func TestFilePrimarySnapshotRouteFlipBeforeLeafAcquire(t *testing.T) {
 	options := primaryIndexedBatchLanes()[0].options
 	coll, file, _ := openPrimaryBatchStore(t, options)
-	defer coll.Close()
 	defer file.Close()
+	defer coll.Close()
 	if _, err := coll.Put(
 		[]byte("route-flip"), []byte(`{"country":"before","i":1}`),
 	); err != nil {

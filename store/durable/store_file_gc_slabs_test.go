@@ -158,6 +158,7 @@ func TestPrimaryLiveTableZeroAllocPatch(t *testing.T) {
 // single writer publishes entries and chains records under -race.
 func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
 	epoch := newPrimaryExactEpoch(1)
+	epoch.ensureOverlayLocked()
 	live := make(map[uint32]uint64, 64)
 	for tile := range uint32(64) {
 		live[tile] = ^uint64(0)

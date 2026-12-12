@@ -301,25 +301,201 @@ func (c *Collection) newPrimaryExactResidentLeaf(
 	}, nil
 }
 
-// openPrimaryExactIndexes materializes the resident index epoch from the
-// published ExactIndexRoot: per physical index, the ordered term-leaf
-// catalog and its admitted leaves (the fold base) plus the flat live table
-// derived from the graph, under an empty overlay. It is called once by Open
-// for an indexed ordered-primary collection.
+// openPrimaryExactIndexes validates ExactIndexRoot and its catalog pages
+// eagerly during Open (O(catalog) I/O) and installs an unhydrated resident
+// epoch whose live-slot table and spanned term leaves are hydrated on demand by
+// ensurePrimaryExactHydrated on the first exact-index probe or indexed write.
 func (c *Collection) openPrimaryExactIndexes(state *fileStoreState) error {
 	if state.root.ExactIndexRoot == (storeio.PageRef{}) {
+		c.primaryExactReady.Store(true)
 		return nil
 	}
-	epoch, err := c.buildPrimaryExactEpoch(state, c.primaryRouter.Load())
+	epoch, err := c.openPrimaryExactEpochLazy(state, c.primaryRouter.Load())
 	if err != nil {
 		return err
 	}
 	c.primaryEpoch = epoch
+	c.primaryExactReady.Store(epoch.hydrated.Load())
 	// Retire/pool lists are bounded by fold cadence against the reclaim
 	// floor; pre-sizing them keeps the publish-gate append allocation-free.
 	c.primaryEpochRetired = make([]retiredPrimaryExactEpoch, 0, 8)
-	c.primaryEpochPool = make([]*primaryExactEpoch, 0, 8)
+	c.primaryEpochPool = make([]*primaryExactEpoch, 0, primaryEpochPoolMaxSlabRetained)
 	return nil
+}
+
+// openPrimaryExactEpochLazy validates ExactIndexRoot and every index catalog
+// page (level, bounds, entry count), retaining the catalog PageRefs for future
+// retirement while deferring primary leaf scans (derivePrimaryLiveFromRouter)
+// and term-leaf decompression/admission (hydratePrimaryExactLeaves) to
+// ensureHydrated.
+func (c *Collection) openPrimaryExactEpochLazy(
+	state *fileStoreState, router *storeio.ResidentPrimaryRouter,
+) (*primaryExactEpoch, error) {
+	if router == nil {
+		return nil, storeio.ErrPrimaryExactIndexCorrupt
+	}
+	bounds := storeio.PrimaryExactIndexBounds{
+		StoreID: state.root.StoreID, Generation: state.root.Generation,
+		FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
+		AllocationQuantum: state.root.PageSize,
+		MaxPageSize:       state.root.MaxPageSize, IndexCount: state.root.IndexCount,
+	}
+	rootLease, err := c.cache.Acquire(state.root.ExactIndexRoot)
+	if err != nil {
+		return nil, err
+	}
+	root, err := storeio.OpenPrimaryExactRootPage(
+		rootLease.Page(), state.root.ExactIndexRoot, bounds,
+	)
+	rootLease.Release()
+	if err != nil {
+		return nil, err
+	}
+	epoch := newPrimaryExactEpoch(root.Len())
+	epoch.baseGen = state.root.Generation
+	var entries []storeio.PrimaryExactCatalogEntry
+	var prefixArena []byte
+	for indexID := 0; indexID < root.Len(); indexID++ {
+		rootEntry, ok := root.Entry(uint32(indexID))
+		if !ok {
+			return nil, storeio.ErrPrimaryExactIndexCorrupt
+		}
+		if rootEntry.LeafCount == 0 {
+			continue
+		}
+		entries, prefixArena, err = c.collectPrimaryExactCatalog(
+			rootEntry.Catalog, bounds, entries[:0], prefixArena[:0],
+			&epoch.exact[indexID].catalog,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if uint32(len(entries)) != rootEntry.LeafCount {
+			return nil, storeio.ErrPrimaryExactIndexCorrupt
+		}
+	}
+	epoch.lazy = &primaryExactLazyInit{
+		state:  state,
+		router: router,
+		bounds: bounds,
+	}
+	epoch.hydrated.Store(false)
+	return epoch, nil
+}
+
+// ensureHydrated materializes an opened lazy epoch's flat live-slot table and
+// spanned term leaves exactly once. Concurrent readers and writers serialize on
+// e.hydrateMu; once e.hydrated transitions to true, all subsequent probes pay
+// only a single atomic.Bool load. On failure, the epoch remains unhydrated and
+// fails closed without exposing partially admitted state.
+func (e *primaryExactEpoch) ensureHydrated(c *Collection) error {
+	if e == nil || e.hydrated.Load() {
+		return nil
+	}
+	e.hydrateMu.Lock()
+	defer e.hydrateMu.Unlock()
+	if e.hydrated.Load() {
+		return nil
+	}
+	lazy := e.lazy
+	if c == nil || lazy == nil {
+		return storeio.ErrPrimaryExactIndexCorrupt
+	}
+	live, err := c.derivePrimaryLiveFromRouter(lazy.router, lazy.state)
+	if err != nil {
+		return err
+	}
+	rootLease, err := c.cache.Acquire(lazy.state.root.ExactIndexRoot)
+	if err != nil {
+		return err
+	}
+	root, err := storeio.OpenPrimaryExactRootPage(
+		rootLease.Page(), lazy.state.root.ExactIndexRoot, lazy.bounds,
+	)
+	rootLease.Release()
+	if err != nil {
+		return err
+	}
+	if root.Len() != len(e.exact) {
+		return storeio.ErrPrimaryExactIndexCorrupt
+	}
+	liveTable := newPrimaryLiveTableWords(live)
+	var admitTile [storeio.TermPostingTileChunks]uint64
+	admitLookup := liveTable.admitLookup(&admitTile)
+	liveLookup := liveTable.lookup
+	leavesByIndex := make([][]primaryExactLeaf, root.Len())
+	var entries []storeio.PrimaryExactCatalogEntry
+	var prefixArena []byte
+	var discardCatalog []storeio.PageRef
+	for indexID := 0; indexID < root.Len(); indexID++ {
+		rootEntry, ok := root.Entry(uint32(indexID))
+		if !ok {
+			return storeio.ErrPrimaryExactIndexCorrupt
+		}
+		if rootEntry.LeafCount == 0 {
+			continue
+		}
+		entries, prefixArena, err = c.collectPrimaryExactCatalog(
+			rootEntry.Catalog, lazy.bounds, entries[:0], prefixArena[:0],
+			&discardCatalog,
+		)
+		discardCatalog = discardCatalog[:0]
+		if err != nil {
+			return err
+		}
+		if uint32(len(entries)) != rootEntry.LeafCount {
+			return storeio.ErrPrimaryExactIndexCorrupt
+		}
+		leaves, leafErr := c.hydratePrimaryExactLeaves(
+			uint32(indexID), entries, lazy.bounds, admitLookup,
+		)
+		if leafErr != nil {
+			return leafErr
+		}
+		for at := range leaves {
+			leaves[at].view = leaves[at].view.WithLive(liveLookup)
+		}
+		leavesByIndex[indexID] = leaves
+	}
+	e.live = liveTable
+	for indexID := range leavesByIndex {
+		e.exact[indexID].leaves = leavesByIndex[indexID]
+	}
+	e.lazy = nil
+	e.hydrated.Store(true)
+	c.primaryExactReady.Store(true)
+	return nil
+}
+
+// ensurePrimaryExactHydrated hydrates the collection's opened exact-index epoch
+// if it is still lazy. Thread-safe; once hydrated it executes only a single
+// atomic load.
+func (c *Collection) ensurePrimaryExactHydrated() error {
+	if c == nil || c.primaryExactReady.Load() {
+		return nil
+	}
+	c.snapshotGate.RLock()
+	epoch := c.primaryEpoch
+	c.snapshotGate.RUnlock()
+	if epoch == nil || epoch.hydrated.Load() {
+		c.primaryExactReady.Store(true)
+		return nil
+	}
+	return epoch.ensureHydrated(c)
+}
+
+// ensurePrimaryExactHydratedLocked is ensurePrimaryExactHydrated for callers
+// already holding c.writer.
+func (c *Collection) ensurePrimaryExactHydratedLocked() error {
+	if c == nil || c.primaryExactReady.Load() {
+		return nil
+	}
+	epoch := c.primaryEpoch
+	if epoch == nil || epoch.hydrated.Load() {
+		c.primaryExactReady.Store(true)
+		return nil
+	}
+	return epoch.ensureHydrated(c)
 }
 
 func (c *Collection) buildPrimaryExactEpoch(
@@ -553,7 +729,15 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 	key []byte,
 ) ([]store.Mask, error) {
 	epoch := s.epoch
-	if epoch == nil || int(indexID) >= len(epoch.exact) {
+	if epoch == nil {
+		return dst, nil
+	}
+	if !epoch.hydrated.Load() {
+		if err := epoch.ensureHydrated(s.collection); err != nil {
+			return dst, err
+		}
+	}
+	if int(indexID) >= len(epoch.exact) {
 		return dst, nil
 	}
 	atGen := s.state.root.Generation
@@ -1057,7 +1241,15 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 	}
 
 	epoch := s.epoch
-	if epoch == nil || int(indexID) >= len(epoch.exact) {
+	if epoch == nil {
+		return dst, true, nil
+	}
+	if !epoch.hydrated.Load() {
+		if err := epoch.ensureHydrated(s.collection); err != nil {
+			return dst, false, err
+		}
+	}
+	if int(indexID) >= len(epoch.exact) {
 		return dst, true, nil
 	}
 	resident := &epoch.exact[indexID]

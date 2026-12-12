@@ -200,7 +200,7 @@ type Collection struct {
 	// exactRootRecoveryFloor is non-zero fails closed (disables tail trim and
 	// ftruncate). ftruncate must never shrink the backing file below this bound.
 	exactRootProtectedFileEnd atomic.Uint64
-	cache                  *storeio.PageCache
+	cache                     *storeio.PageCache
 	// residentShare/residentGrant are the node page-cache share grant backing
 	// ResidentBytes, released after the cache closes.
 	residentShare *nodemem.Share
@@ -248,6 +248,7 @@ type Collection struct {
 	// reclaim floor passes them, then recycle through the pool so steady-state
 	// fold cycles reuse overlay storage instead of allocating it.
 	primaryEpoch        *primaryExactEpoch
+	primaryExactReady   atomic.Bool
 	primaryEpochRetired []retiredPrimaryExactEpoch
 	primaryEpochPool    []*primaryExactEpoch
 	// exactTermLinkScratch/exactTileLinkScratch are writer-owned staging for
@@ -673,24 +674,27 @@ type Collection struct {
 	// the last fold left on disk only.
 	freeNonResidentRanges [][2]uint64
 
-	freePending        []storeio.FreeDelta
-	freeDeltas         []storeio.FreeDelta
-	freeSpill          []storeio.FreeDelta
-	freeReclaimed      []storeio.FreeExtent
-	retirementAbsorbed []storeio.FreeExtent
-	freeFenced         []storeio.FreeExtent
-	freeImageScratch   []storeio.FreeExtent
-	freeAllocMark      []uint32
-	freeAllocStamp     uint32
-	freeSetLimit       int
-	freeResidentBudget int
-	freeFoldLimit      int
-	freeDeltaPerPage   int
-	freeImagePerPage   int
-	freeIndexPerPage   int
-	freeFoldRequired   bool
-	freeLoaded         bool
-	freeNonResident    int
+	freePending              []storeio.FreeDelta
+	freeDeltas               []storeio.FreeDelta
+	freeSpill                []storeio.FreeDelta
+	freeReclaimed            []storeio.FreeExtent
+	retirementAbsorbed       []storeio.FreeExtent
+	freeFenced               []storeio.FreeExtent
+	freeImageScratch         []storeio.FreeExtent
+	freeAllocMark            []uint32
+	freeAllocStamp           uint32
+	freeSetLimit             int
+	freeResidentBudget       int
+	freeFoldLimit            int
+	freeFencedCapacity       int
+	freeImageScratchCapacity int
+	freeMaxSegments          int
+	freeDeltaPerPage         int
+	freeImagePerPage         int
+	freeIndexPerPage         int
+	freeFoldRequired         bool
+	freeLoaded               bool
+	freeNonResident          int
 	// freeImageScratchInUse is a writer-owned assertion spanning the complete
 	// fold plan/stage call. The post-flush hole-punch hook may borrow the same
 	// fixed arena only after this marker clears.

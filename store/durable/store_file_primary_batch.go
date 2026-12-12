@@ -208,6 +208,9 @@ func (c *Collection) applyPreparedPrimaryBatch(batch *WriteBatch) (err error) {
 	if batch == nil || len(batch.entries) == 0 {
 		return nil
 	}
+	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+		return err
+	}
 	if err := c.ensureOrdinaryBufferedRecoveryJournalLocked(); err != nil {
 		return err
 	}
@@ -264,6 +267,9 @@ func (c *Collection) updatePrimaryBatchWithHandle(
 	}
 	if len(batch.entries) == 0 {
 		return nil
+	}
+	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+		return err
 	}
 	if err := c.ensureOrdinaryBufferedRecoveryJournalLocked(); err != nil {
 		return err
@@ -1357,6 +1363,9 @@ func (c *Collection) appendPendingOverlayLeavesLocked(state *fileStoreState) err
 func (c *Collection) stagePrimaryBatchForJournalLocked(
 	batch *WriteBatch, conditional bool,
 ) (stagedPrimaryBatch, error) {
+	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+		return stagedPrimaryBatch{}, err
+	}
 	if c.primaryTailSplit != nil && !conditional {
 		// A lineaged source has one representative physical parent and several
 		// current resident descendants. Ordinary writes cannot extend that
@@ -2143,18 +2152,10 @@ func (c *Collection) ensurePrimaryBatchCapacityWithPolicy(
 		}
 		return true, nil
 	}
-	// setupResidentPrimaryLocked allocates this queue with exactly
-	// MaxRetiredExtents capacity. Check both the configured invariant and the
-	// concrete slice before any admission; publish can then append by direct copy
-	// with no allocation and no error path.
-	if cap(c.primaryPendingOverflowRetire) != c.options.MaxRetiredExtents {
-		return false, fmt.Errorf(
-			"%w: ordered primary durable overflow retirement capacity %d, want %d",
-			storeio.ErrInvalidWrite, cap(c.primaryPendingOverflowRetire),
-			c.options.MaxRetiredExtents,
-		)
-	}
-	if len(c.batchPrimaryOverflowDurable) > cap(c.primaryPendingOverflowRetire) {
+	// primaryPendingOverflowRetire grows lazily up to MaxRetiredExtents before
+	// admission; check the configured bound here and reserve concrete slice
+	// capacity below so post-publish appends never allocate or fail.
+	if len(c.batchPrimaryOverflowDurable) > c.options.MaxRetiredExtents {
 		return false, fmt.Errorf(
 			"%w: ordered primary batch durable overflow retirements %d",
 			storeio.ErrRetiredExtentCapacity,
@@ -2162,7 +2163,7 @@ func (c *Collection) ensurePrimaryBatchCapacityWithPolicy(
 		)
 	}
 	if len(c.primaryPendingOverflowRetire)+
-		len(c.batchPrimaryOverflowDurable) > cap(c.primaryPendingOverflowRetire) {
+		len(c.batchPrimaryOverflowDurable) > c.options.MaxRetiredExtents {
 		if !checkpointOnPressure {
 			return false, ErrCheckpointGroupPressure
 		}
@@ -2204,6 +2205,13 @@ func (c *Collection) ensurePrimaryBatchCapacityWithPolicy(
 				c.options.MaxRetiredExtents,
 			),
 		)
+	}
+	if len(c.batchPrimaryOverflowDurable) != 0 {
+		if err := c.ensurePrimaryPendingOverflowRetireCapacityLocked(
+			len(c.primaryPendingOverflowRetire) + len(c.batchPrimaryOverflowDurable),
+		); err != nil {
+			return false, err
+		}
 	}
 	if liveLeaves > math.MaxInt-c.batchPrimaryOverflowPages {
 		return false, storeio.ErrInvalidWrite

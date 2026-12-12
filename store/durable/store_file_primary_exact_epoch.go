@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math/bits"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -75,7 +76,22 @@ const (
 	primaryExactOverlayTermTableSlots = 16384
 	primaryExactOverlayTileTableSlots = 8192
 	primaryExactOverlayTermBytesCap   = 1 << 20
+
+	// primaryEpochPoolMaxSlabRetained bounds how many retired epochs retain
+	// their 1.57 MiB overlay slabs in primaryEpochPool. Two warm epochs cover
+	// steady-state ping-pong folds at 0 allocs/fold without allowing a burst of
+	// snapshot-pinned epochs to pin unbounded overlay RAM.
+	primaryEpochPoolMaxSlabRetained = 2
 )
+
+// primaryExactLazyInit captures the immutable Open-time inputs needed to
+// lazily hydrate an opened collection's exact-index fold base (live table +
+// spanned term leaves) on the first exact-index probe or first indexed write.
+type primaryExactLazyInit struct {
+	state  *fileStoreState
+	router *storeio.ResidentPrimaryRouter
+	bounds storeio.PrimaryExactIndexBounds
+}
 
 // primaryExactNilIdx is the 0 sentinel for 1-based slab indices in
 // primaryExactEpoch. Using 1-based uint32 indices lets zero-initialized tables
@@ -371,19 +387,111 @@ type primaryExactEpoch struct {
 	// cost is one memcpy plus O(touched tiles) with zero per-tile heap
 	// allocations and zero GC pointers.
 	liveStorage primaryLiveTable
+
+	// Lazy Open() hydration state. Non-lazy epochs (built by folds, online
+	// index creation, or compaction) start with hydrated=true and lazy=nil.
+	// Opened indexed epochs validate ExactIndexRoot + catalog pages eagerly
+	// during Open() and defer derivePrimaryLiveFromRouter +
+	// hydratePrimaryExactLeaves until the first exact-index probe or indexed
+	// write; once hydrated, hot readers pay only a single atomic.Bool load.
+	hydrateMu sync.Mutex
+	hydrated  atomic.Bool
+	lazy      *primaryExactLazyInit
 }
 
 func newPrimaryExactEpoch(indexCount int) *primaryExactEpoch {
-	return &primaryExactEpoch{
-		exact:       make([]primaryExactResident, indexCount),
-		termTable:   make([]atomic.Uint32, primaryExactOverlayTermTableSlots),
-		tileTable:   make([]atomic.Uint32, primaryExactOverlayTileTableSlots),
-		termEntries: make([]primaryExactTermEntry, primaryExactOverlayTermEntryCap),
-		tileEntries: make([]primaryExactTileEntry, primaryExactOverlayTileEntryCap),
-		termRecords: make([]primaryExactTermRecord, primaryExactOverlayTermRecordCap),
-		tileRecords: make([]primaryExactTileRecord, primaryExactOverlayTileRecordCap),
-		termBytes:   make([]byte, primaryExactOverlayTermBytesCap),
+	epoch := &primaryExactEpoch{
+		exact: make([]primaryExactResident, indexCount),
 	}
+	epoch.hydrated.Store(true)
+	return epoch
+}
+
+func (e *primaryExactEpoch) overlayAllocated() bool {
+	return e != nil && len(e.termTable) != 0
+}
+
+// ensureOverlayLocked materializes the 7 flat overlay slabs on demand on the
+// first overlay write under c.writer. Readers short-circuit when
+// termRecordCount.Load() == 0 && tileRecordCount.Load() == 0, and every
+// publication executes an atomic Add on those counters strictly after this
+// method populates all 7 slice headers.
+func (e *primaryExactEpoch) ensureOverlayLocked() {
+	if len(e.termTable) != 0 {
+		return
+	}
+	e.termTable = make([]atomic.Uint32, primaryExactOverlayTermTableSlots)
+	e.tileTable = make([]atomic.Uint32, primaryExactOverlayTileTableSlots)
+	e.termEntries = make([]primaryExactTermEntry, primaryExactOverlayTermEntryCap)
+	e.tileEntries = make([]primaryExactTileEntry, primaryExactOverlayTileEntryCap)
+	e.termRecords = make([]primaryExactTermRecord, primaryExactOverlayTermRecordCap)
+	e.tileRecords = make([]primaryExactTileRecord, primaryExactOverlayTileRecordCap)
+	e.termBytes = make([]byte, primaryExactOverlayTermBytesCap)
+}
+
+func (e *primaryExactEpoch) dropOverlaySlabs() {
+	e.termTable = nil
+	e.tileTable = nil
+	e.termEntries = nil
+	e.tileEntries = nil
+	e.termRecords = nil
+	e.tileRecords = nil
+	e.termBytes = nil
+	e.termEntryN, e.tileEntryN = 0, 0
+	e.termRecordN, e.tileRecordN = 0, 0
+	e.termBytesN = 0
+	e.termRecordCount.Store(0)
+	e.tileRecordCount.Store(0)
+	e.tileEntryCount.Store(0)
+}
+
+func (e *primaryExactEpoch) termRecordCap() int {
+	if e != nil && len(e.termRecords) != 0 {
+		return len(e.termRecords)
+	}
+	return primaryExactOverlayTermRecordCap
+}
+
+func (e *primaryExactEpoch) tileRecordCap() int {
+	if e != nil && len(e.tileRecords) != 0 {
+		return len(e.tileRecords)
+	}
+	return primaryExactOverlayTileRecordCap
+}
+
+func (e *primaryExactEpoch) termEntryCap() int {
+	if e != nil && len(e.termEntries) != 0 {
+		return len(e.termEntries)
+	}
+	return primaryExactOverlayTermEntryCap
+}
+
+func (e *primaryExactEpoch) tileEntryCap() int {
+	if e != nil && len(e.tileEntries) != 0 {
+		return len(e.tileEntries)
+	}
+	return primaryExactOverlayTileEntryCap
+}
+
+func (e *primaryExactEpoch) termTableCap() int {
+	if e != nil && len(e.termTable) != 0 {
+		return len(e.termTable)
+	}
+	return primaryExactOverlayTermTableSlots
+}
+
+func (e *primaryExactEpoch) tileTableCap() int {
+	if e != nil && len(e.tileTable) != 0 {
+		return len(e.tileTable)
+	}
+	return primaryExactOverlayTileTableSlots
+}
+
+func (e *primaryExactEpoch) termBytesCap() int {
+	if e != nil && len(e.termBytes) != 0 {
+		return len(e.termBytes)
+	}
+	return primaryExactOverlayTermBytesCap
 }
 
 // reset prepares a retired epoch for reuse once the reclaim floor has passed
@@ -401,10 +509,14 @@ func (e *primaryExactEpoch) reset() {
 	}
 	e.live = nil
 	e.baseGen = 0
-	clear(e.termTable)
-	clear(e.tileTable)
-	clear(e.termEntries[:e.termEntryN])
-	clear(e.tileEntries[:e.tileEntryN])
+	e.lazy = nil
+	e.hydrated.Store(true)
+	if len(e.termTable) != 0 {
+		clear(e.termTable)
+		clear(e.tileTable)
+		clear(e.termEntries[:e.termEntryN])
+		clear(e.tileEntries[:e.tileEntryN])
+	}
 	e.termEntryN, e.tileEntryN = 0, 0
 	e.termRecordN, e.tileRecordN = 0, 0
 	e.termBytesN = 0
@@ -432,6 +544,9 @@ func (e *primaryExactEpoch) termBytesFor(
 func (e *primaryExactEpoch) lookupTermEntry(
 	hash uint64, indexID uint32, term []byte,
 ) uint32 {
+	if len(e.termTable) == 0 {
+		return primaryExactNilIdx
+	}
 	mask := uint64(len(e.termTable) - 1)
 	for at := hash & mask; ; at = (at + 1) & mask {
 		idx := e.termTable[at].Load()
@@ -450,6 +565,9 @@ func (e *primaryExactEpoch) lookupTermEntry(
 func (e *primaryExactEpoch) lookupTileEntry(
 	tileID uint32,
 ) uint32 {
+	if len(e.tileTable) == 0 {
+		return primaryExactNilIdx
+	}
 	mask := uint32(len(e.tileTable) - 1)
 	for at := primaryExactTileSlotHash(tileID) & mask; ; at = (at + 1) & mask {
 		idx := e.tileTable[at].Load()
@@ -471,6 +589,7 @@ func (e *primaryExactEpoch) lookupTileEntry(
 func (e *primaryExactEpoch) reserveTermEntry(
 	hash uint64, indexID uint32, term []byte,
 ) (entryIdx uint32, ok bool) {
+	e.ensureOverlayLocked()
 	if idx := e.lookupTermEntry(hash, indexID, term); idx != primaryExactNilIdx {
 		return idx, true
 	}
@@ -501,6 +620,7 @@ func (e *primaryExactEpoch) reserveTermEntry(
 func (e *primaryExactEpoch) reserveTileEntry(
 	tileID uint32,
 ) (entryIdx uint32, ok bool) {
+	e.ensureOverlayLocked()
 	if idx := e.lookupTileEntry(tileID); idx != primaryExactNilIdx {
 		return idx, true
 	}
@@ -526,6 +646,7 @@ func (e *primaryExactEpoch) reserveTileEntry(
 // pressure. Records are unreachable until a chain head is stored, so a failed
 // mutation's prepare unwinds by restoring the cursor.
 func (e *primaryExactEpoch) allocTermRecord() (uint32, bool) {
+	e.ensureOverlayLocked()
 	if e.termRecordN >= len(e.termRecords) {
 		return primaryExactNilIdx, false
 	}
@@ -534,6 +655,7 @@ func (e *primaryExactEpoch) allocTermRecord() (uint32, bool) {
 }
 
 func (e *primaryExactEpoch) allocTileRecord() (uint32, bool) {
+	e.ensureOverlayLocked()
 	if e.tileRecordN >= len(e.tileRecords) {
 		return primaryExactNilIdx, false
 	}
@@ -609,6 +731,22 @@ func (c *Collection) primaryExactReclaimFloor() uint64 {
 	return c.effectiveRecoveryFloor(current)
 }
 
+// returnPrimaryExactEpochLocked resets epoch and either returns it to the
+// bounded reuse pool or drops its overlay slabs when the retention ceiling
+// (primaryEpochPoolMaxSlabRetained) is already full.
+func (c *Collection) returnPrimaryExactEpochLocked(epoch *primaryExactEpoch) {
+	if epoch == nil {
+		return
+	}
+	epoch.reset()
+	if len(c.primaryEpochPool) >= primaryEpochPoolMaxSlabRetained {
+		epoch.dropOverlaySlabs()
+		epoch.liveStorage.slots = nil
+		return
+	}
+	c.primaryEpochPool = append(c.primaryEpochPool, epoch)
+}
+
 // recyclePrimaryExactEpochsLocked moves retired epochs the floor has passed
 // onto the reuse pool. Runs under the writer lock at fold points, so pool
 // membership never races a fold's allocation.
@@ -620,8 +758,7 @@ func (c *Collection) recyclePrimaryExactEpochsLocked() {
 	kept := c.primaryEpochRetired[:0]
 	for _, retired := range c.primaryEpochRetired {
 		if retired.gen < floor {
-			retired.epoch.reset()
-			c.primaryEpochPool = append(c.primaryEpochPool, retired.epoch)
+			c.returnPrimaryExactEpochLocked(retired.epoch)
 			continue
 		}
 		kept = append(kept, retired)

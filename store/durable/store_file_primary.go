@@ -851,36 +851,22 @@ func (c *Collection) setupResidentPrimaryLocked(state *fileStoreState) error {
 	}
 	c.primaryNextCatalogLeafID = nextCatalogLeafID
 	c.primaryNextCatalogBranchID = nextCatalogBranchID
-	maxOverflowPages := c.primaryOverflowPageCount(c.options.MaxDocumentBytes)
-	c.overflowChainScratch = make(
-		[]storeio.TransactionPage, 0, maxOverflowPages,
-	)
-	c.overflowOffsetScratch = make([]int, 0, maxOverflowPages)
 	// Both buffered-visible and the journal-backed synchronous lane apply through
 	// the deferred canonical-frame path, so both need the pending parent and
 	// volatile-retire scratch. Async-visible on a primary graph uses the committer
 	// path and does not.
+	//
+	// Out-of-line overflow staging buffers (overflowChainScratch,
+	// overflowOffsetScratch, overflowRefScratch, overflowValueScratch,
+	// overflowPageScratch, and primaryPendingOverflowRetire) are allocated lazily
+	// on first overflow use/retirement so idle and inline-only collections pay
+	// zero overflow-scratch RAM.
 	if c.buffered() || c.synchronous() {
 		pendingCapacity := filePrimaryPendingCapacity(c.options)
 		c.primaryPendingParents = make(
 			[]filePrimaryPendingParent, 0, pendingCapacity,
 		)
 		c.primaryVolatileRetired = make([]storeio.PageRef, 0, pendingCapacity)
-		// The deferred-canonical lane mints out-of-line values as volatile chains and
-		// resolves them at read, checkpoint, and exact-index maintenance. Size the
-		// chain scratch for one worst-case document and the durable-retirement
-		// queue for one worst-case checkpoint's superseded chains. Value bytes
-		// start at the inline/leaf working set; the authenticated overflow reader
-		// grows them once to the observed value length and reuses that storage.
-		// Opening a shard must not reserve MaxDocumentBytes for every cold table.
-		c.overflowRefScratch = make([]storeio.PageRef, 0, maxOverflowPages)
-		valueScratchBytes := min(c.options.MaxDocumentBytes,
-			max(c.options.InlineValueBytes, storeio.CommonPrimaryLeafMaxExtentBytes))
-		c.overflowValueScratch = make([]byte, 0, valueScratchBytes)
-		c.overflowPageScratch = make([]byte, c.options.MaxPageSize)
-		c.primaryPendingOverflowRetire = make(
-			[]storeio.PageRef, 0, c.options.MaxRetiredExtents,
-		)
 	}
 	if err := c.setupPrimaryNativeFoldContexts(); err != nil {
 		return err

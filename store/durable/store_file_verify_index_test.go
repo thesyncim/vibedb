@@ -243,12 +243,30 @@ func TestVerifyIndexPostingDeadSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file2.Close()
-	if collection, err := Open(file2, Options{Backend: BackendPortable}); err == nil {
-		_ = collection.Close()
-		t.Fatal("open admitted a dead-slot posting")
-	} else if !errors.Is(err, storeio.ErrPrimaryExactIndexCorrupt) &&
-		!errors.Is(err, storeio.ErrIndexTermLeafCorrupt) {
-		t.Logf("open failed with %v", err)
+	collection, err := Open(file2, Options{Backend: BackendPortable})
+	if err != nil {
+		if !errors.Is(err, storeio.ErrPrimaryExactIndexCorrupt) &&
+			!errors.Is(err, storeio.ErrIndexTermLeafCorrupt) {
+			t.Logf("open failed with %v", err)
+		}
+		return
+	}
+	defer collection.Close()
+	// Open validates ExactIndexRoot + catalog eagerly and hydrates leaves
+	// lazily on the first exact-index probe; hydration must fail closed on the
+	// dead-slot posting without admitting it.
+	snap, err := collection.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	if _, probeErr := snap.AppendIndexMasks(
+		nil, "tag", primaryExactTestNeedle(t, `"ghost-term"`),
+	); probeErr == nil {
+		t.Fatal("exact probe admitted a dead-slot posting")
+	} else if !errors.Is(probeErr, storeio.ErrPrimaryExactIndexCorrupt) &&
+		!errors.Is(probeErr, storeio.ErrIndexTermLeafCorrupt) {
+		t.Fatalf("unexpected probe error: %v", probeErr)
 	}
 }
 

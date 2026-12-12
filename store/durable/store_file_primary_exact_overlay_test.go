@@ -213,6 +213,9 @@ func rebuildPrimaryExactLeavesFromGraph(
 // spanned leaf, in catalog order — against the from-scratch graph rebuild.
 func assertFoldMatchesRebuild(t *testing.T, coll *Collection, when string) {
 	t.Helper()
+	if err := coll.ensurePrimaryExactHydrated(); err != nil {
+		t.Fatalf("%s: hydrate: %v", when, err)
+	}
 	rebuilt := rebuildPrimaryExactLeavesFromGraph(t, coll)
 	resident := coll.primaryEpoch.exact
 	if len(rebuilt) != len(resident) {

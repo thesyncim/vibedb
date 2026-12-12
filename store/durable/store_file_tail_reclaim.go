@@ -449,6 +449,9 @@ func (c *Collection) relocateHighestTailLeafLocked(state *fileStoreState) (moved
 	if router == nil || router.Len() == 0 || len(c.reusable) == 0 {
 		return false, nil
 	}
+	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+		return false, err
+	}
 	var target storeio.ResidentPrimaryRoute
 	var maxEnd uint64
 	for rank := range router.Len() {

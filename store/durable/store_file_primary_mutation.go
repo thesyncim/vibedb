@@ -429,6 +429,45 @@ func (c *Collection) clearPrimaryVolatileRetiredLocked() {
 	c.snapshotGate.Unlock()
 }
 
+const primaryPendingOverflowRetireShrinkThreshold = 1024
+
+// ensurePrimaryPendingOverflowRetireCapacityLocked lazily grows the durable
+// overflow retirement queue up to MaxRetiredExtents before the mutation's
+// point of no return so post-publish appends never allocate or fail.
+func (c *Collection) ensurePrimaryPendingOverflowRetireCapacityLocked(
+	required int,
+) error {
+	if required < 0 || required > c.options.MaxRetiredExtents {
+		return fmt.Errorf(
+			"%w: buffered primary overflow retirements",
+			storeio.ErrRetiredExtentCapacity,
+		)
+	}
+	if cap(c.primaryPendingOverflowRetire) >= required {
+		return nil
+	}
+	nextCap := max(64, cap(c.primaryPendingOverflowRetire)*2)
+	if nextCap < required {
+		nextCap = required
+	}
+	if nextCap > c.options.MaxRetiredExtents {
+		nextCap = c.options.MaxRetiredExtents
+	}
+	grown := make([]storeio.PageRef, len(c.primaryPendingOverflowRetire), nextCap)
+	copy(grown, c.primaryPendingOverflowRetire)
+	c.primaryPendingOverflowRetire = grown
+	return nil
+}
+
+func (c *Collection) clearPrimaryPendingOverflowRetireLocked() {
+	clear(c.primaryPendingOverflowRetire)
+	if cap(c.primaryPendingOverflowRetire) > primaryPendingOverflowRetireShrinkThreshold {
+		c.primaryPendingOverflowRetire = nil
+		return
+	}
+	c.primaryPendingOverflowRetire = c.primaryPendingOverflowRetire[:0]
+}
+
 // reservePrimaryVolatileRetiredCapacityLocked reserves the complete number of
 // memory-only references a publish will retire. The slice starts at the
 // bounded fold window so ordinary mutations do not reserve the configured
@@ -536,11 +575,11 @@ func (c *Collection) ensureBufferedPrimaryMutationCapacity(
 	// prepare-time fold escalation instead.
 	if epoch := c.primaryEpoch; epoch != nil {
 		need := 2*len(c.options.indexes) + 2
-		if len(epoch.termRecords)-epoch.termRecordN < need ||
-			len(epoch.tileRecords)-epoch.tileRecordN < 8 ||
-			min(len(epoch.termEntries), len(epoch.termTable)/4)-
+		if epoch.termRecordCap()-epoch.termRecordN < need ||
+			epoch.tileRecordCap()-epoch.tileRecordN < 8 ||
+			min(epoch.termEntryCap(), epoch.termTableCap()/4)-
 				epoch.termEntryN < need ||
-			min(len(epoch.tileEntries), len(epoch.tileTable)/4)-
+			min(epoch.tileEntryCap(), epoch.tileTableCap()/4)-
 				epoch.tileEntryN < 8 {
 			if err := c.checkpointBufferedLocked(); err != nil {
 				return err
@@ -720,6 +759,9 @@ func (c *Collection) putPrimary(
 		if err := c.validatePrimarySchema(src); err != nil {
 			return false, err
 		}
+	}
+	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+		return false, err
 	}
 	if err := c.ensureOrdinaryBufferedRecoveryJournalLocked(); err != nil {
 		return false, err
@@ -1078,6 +1120,9 @@ func (c *Collection) deletePrimary(
 		len(key) > c.options.MaxKeyBytes ||
 		len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
 		return false, ErrKeyTooLarge
+	}
+	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+		return false, err
 	}
 	if err := c.ensureOrdinaryBufferedRecoveryJournalLocked(); err != nil {
 		return false, err
@@ -1470,17 +1515,16 @@ func (c *Collection) cowBufferedPrimaryMutation(
 			base := c.primaryCheckpointBaseState()
 			oldOverflowVolatile = base != nil &&
 				oldValue.Overflow.Offset >= base.fileEnd
-			if !oldOverflowVolatile &&
-				len(c.primaryPendingOverflowRetire)+len(extents) >
-					cap(c.primaryPendingOverflowRetire) {
-				// This is a retryable pressure error — the caller checkpoints and
-				// retries — so the minted chain must be handed back or every retry
-				// would strand another chain's worth of dirty frames.
-				c.unadmitPrimaryMutationFrames()
-				return storeio.PageRef{}, false, false, fmt.Errorf(
-					"%w: buffered primary overflow retirements",
-					storeio.ErrRetiredExtentCapacity,
-				)
+			if !oldOverflowVolatile {
+				if capErr := c.ensurePrimaryPendingOverflowRetireCapacityLocked(
+					len(c.primaryPendingOverflowRetire) + len(extents),
+				); capErr != nil {
+					// This is a retryable pressure error — the caller checkpoints and
+					// retries — so the minted chain must be handed back or every retry
+					// would strand another chain's worth of dirty frames.
+					c.unadmitPrimaryMutationFrames()
+					return storeio.PageRef{}, false, false, capErr
+				}
 			}
 		}
 	}
@@ -3066,6 +3110,9 @@ stageCheckpointExactAndState:
 	}()
 	exactActive := c.primaryExactActive()
 	if exactActive {
+		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+			return err
+		}
 		c.recyclePrimaryExactEpochsLocked()
 		staged := c.primaryEpoch.exact
 		if !c.primaryEpoch.overlayEmpty() {
@@ -3256,8 +3303,7 @@ stageCheckpointExactAndState:
 	c.inlineFree = nextInline
 	clear(c.primaryPendingParents)
 	c.primaryPendingParents = c.primaryPendingParents[:0]
-	clear(c.primaryPendingOverflowRetire)
-	c.primaryPendingOverflowRetire = c.primaryPendingOverflowRetire[:0]
+	c.clearPrimaryPendingOverflowRetireLocked()
 	// Record the published cut so the next materialize derives its base from it
 	// rather than a durableState a flush has not yet advanced. A following
 	// checkpointBufferedLocked flush advances durableState past this generation,
