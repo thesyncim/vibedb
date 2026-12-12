@@ -32,10 +32,10 @@ func testConditionalEntries() []RecoveryBatchEntry {
 
 func TestRecoveryJournalReplicatedSQLConditionalCeiling(t *testing.T) {
 	const (
-		entryCount   = 64
+		entryCount   = 256
 		payloadBytes = (16 << 20) + entryCount*256
 	)
-	want := (16 << 20) + 34*RecoveryJournalMinSectorSize
+	want := (16 << 20) + 135*RecoveryJournalMinSectorSize
 	got := RecoveryBatchRecordPaddedSizeForPayload(
 		RecoveryJournalMinSectorSize,
 		entryCount,

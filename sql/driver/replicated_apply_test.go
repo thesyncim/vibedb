@@ -31,6 +31,7 @@ import (
 func testReplicatedApplyOptions() ReplicatedApplyOptions {
 	const captureQualifiedTxnBytes = 384 << 20
 	limits := defaultDriverTxnLimits()
+	limits.MaxDocuments = max(limits.MaxDocuments, 4*replicatedMaxDistinctMutations)
 	limits.MaxBytes = captureQualifiedTxnBytes
 	return ReplicatedApplyOptions{
 		MaxSessions: 128,
@@ -3203,8 +3204,8 @@ func TestReplicatedApplyTransactionByteFloorIsMandatoryAndExact(t *testing.T) {
 		UserLimits: ReplicatedShardStoreLimits{
 			MaxKeyBytes:       table.collection.MaxKeyBytes(),
 			MaxDocumentBytes:  table.collection.MaxDocumentBytes(),
-			MaxBatchDocuments: table.collection.MaxBatchDocuments(),
-			MaxBatchBytes:     table.collection.MaxBatchBytes(),
+			MaxBatchDocuments: replicatedMaxDistinctMutations,
+			MaxBatchBytes:     replicatedMaxBatchBytes,
 		},
 		Sidecars:      canonicalReplicatedShardStoreSidecars(),
 		RelationCount: 2, RelationSchemaGeneration: binding.Authority.SchemaGeneration,

@@ -108,3 +108,86 @@ func BenchmarkExactWriteAccessScopes(b *testing.B) {
 		benchmarkIntentBits, benchmarkIntentScopes = writeAccessScopes(bound, targets[0])
 	}
 }
+
+func TestCoalesceIntentScopesCoveringRangeBoundAndOptimality(t *testing.T) {
+	// Small example verifying optimal gap preservation.
+	small := []distributedtxn.IntentScope{
+		{Start: 30, End: 31},
+		{Start: 0, End: 1},
+		{Start: 12, End: 13},
+		{Start: 2, End: 3},
+		{Start: 10, End: 11},
+	}
+	gotSmall := coalesceIntentScopesToBound(coalesceIntentScopes(append([]distributedtxn.IntentScope(nil), small...)), 3)
+	wantSmall := []distributedtxn.IntentScope{
+		{Start: 0, End: 3},
+		{Start: 10, End: 13},
+		{Start: 30, End: 31},
+	}
+	if len(gotSmall) != len(wantSmall) {
+		t.Fatalf("small covering scopes = %+v, want %+v", gotSmall, wantSmall)
+	}
+	for i := range wantSmall {
+		if gotSmall[i] != wantSmall[i] {
+			t.Fatalf("small covering scope[%d] = %+v, want %+v", i, gotSmall[i], wantSmall[i])
+		}
+	}
+
+	// Over-limit 256-mutation multi-relation workload (> MaxIntentScopes disjoint buckets).
+	const total = distributedtxn.MaxIntentScopes*2 + 17
+	raw := make([]distributedtxn.IntentScope, total)
+	for i := range total {
+		// Non-uniform spacing so some gaps are wide and some are narrow.
+		bucket := uint32(i * 3)
+		if i%10 == 0 {
+			bucket += 100
+		}
+		raw[total-1-i] = distributedtxn.IntentScope{Start: bucket, End: bucket + 1}
+	}
+	input := append([]distributedtxn.IntentScope(nil), raw...)
+	coalesced := coalesceIntentScopes(input)
+	if len(coalesced) != distributedtxn.MaxIntentScopes {
+		t.Fatalf("coalesced len = %d, want %d", len(coalesced), distributedtxn.MaxIntentScopes)
+	}
+	if !distributedtxn.ValidateIntentScopes(coalesced, 16) {
+		t.Fatalf("coalesced scopes failed canonical validation: %+v", coalesced[:min(8, len(coalesced))])
+	}
+	// Every original bucket must be covered by some output scope, and output
+	// bounds must stay within [minStart, maxEnd).
+	minStart, maxEnd := uint32(^uint32(0)), uint32(0)
+	for _, s := range raw {
+		if s.Start < minStart {
+			minStart = s.Start
+		}
+		if s.End > maxEnd {
+			maxEnd = s.End
+		}
+		covered := false
+		for _, c := range coalesced {
+			if c.Start <= s.Start && s.End <= c.End {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			t.Fatalf("input scope %+v not covered by coalesced ranges", s)
+		}
+	}
+	if coalesced[0].Start != minStart || coalesced[len(coalesced)-1].End != maxEnd {
+		t.Fatalf("covering bounds = [%d,%d), want [%d,%d)",
+			coalesced[0].Start, coalesced[len(coalesced)-1].End, minStart, maxEnd)
+	}
+
+	// Verify 0 heap allocations on warm scratch slice.
+	scratch := make([]distributedtxn.IntentScope, len(raw))
+	allocs := testing.AllocsPerRun(20, func() {
+		copy(scratch, raw)
+		res := coalesceIntentScopes(scratch)
+		if len(res) != distributedtxn.MaxIntentScopes {
+			t.Fatalf("unexpected len %d", len(res))
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("coalesceIntentScopes covering-range allocs = %.2f, want 0", allocs)
+	}
+}

@@ -14,7 +14,7 @@ const (
 	// storeio header sectors.
 	// Retain the data-only geometry independently of the larger optional
 	// request-ledger system journal ceiling.
-	ReplicatedUserRecoveryJournalBytes = (uint64(16) << 20) + 34*storeio.RecoveryJournalMinSectorSize
+	ReplicatedUserRecoveryJournalBytes = (uint64(16) << 20) + 135*storeio.RecoveryJournalMinSectorSize
 	// ReplicatedTransactionMarkerBytes is the exact fixed decision-log window.
 	// Replicated SQL has exactly the user and system targets; 256 KiB holds
 	// 512 current two-target decisions so recycle is pressure handling,

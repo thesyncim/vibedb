@@ -219,11 +219,11 @@ func TestReplicatedDigestGoldenVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDigestHex(t, "apply contract", contract,
-		"fe33303356d8e262b5a1fc5248a6a05d82736e544722ae79be2982901c47efc0")
+		"f2ca2cc9f37ac503d06325b751e2370277e7428304f4836393c39995194a305c")
 	assertDigestHex(t, "data-chain seed", seed,
-		"622e50c12271cca690001f8bcbdf6afa773cf8f5546833fa88c5e65c3785dbcf")
+		"e7cfe85fd7870f9d7ffded18b9ffb8ad5970bbe52e3074ba165a23e0374ce3b3")
 	assertDigestHex(t, "data-chain transition", transition,
-		"7da4ae7af51b9d6731e23ca3299af5acb4df6508bded8aaad823a8170501e2ce")
+		"651028ca86dd6b83142ba0c126684d6b5c707ec6c0521c8894e7610aff84d78c")
 }
 
 func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
@@ -414,8 +414,8 @@ func BenchmarkMachineAdmitPointUpdate(b *testing.B) {
 			applySessionOpen(b, fixture.machine, 2, open)
 			sequence := uint64(1)
 			applied := uint64(3)
-			for first := 0; first < rows; first += MaxDistinctMutations {
-				last := min(first+MaxDistinctMutations, rows)
+			for first := 0; first < rows; first += fixture.user.Limits.MaxDistinctMutations {
+				last := min(first+fixture.user.Limits.MaxDistinctMutations, rows)
 				mutations := make([]replication.Mutation, 0, last-first)
 				for index := first; index < last; index++ {
 					mutations = append(mutations, replication.Mutation{
@@ -493,8 +493,8 @@ func TestAdmitAndApplyValidateOnlyCommandKeys(t *testing.T) {
 
 			sequence := uint64(1)
 			applied := uint64(3)
-			for first := 0; first < rows; first += MaxDistinctMutations {
-				last := min(first+MaxDistinctMutations, rows)
+			for first := 0; first < rows; first += fixture.user.Limits.MaxDistinctMutations {
+				last := min(first+fixture.user.Limits.MaxDistinctMutations, rows)
 				mutations := make([]replication.Mutation, 0, last-first)
 				for index := first; index < last; index++ {
 					mutations = append(mutations, replication.Mutation{

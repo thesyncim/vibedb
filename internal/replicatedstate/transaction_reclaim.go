@@ -2,7 +2,6 @@ package replicatedstate
 
 import (
 	"bytes"
-	"container/heap"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -39,13 +38,7 @@ type retiredTransactionHeap struct {
 	index   map[[transactionControlStorageKeyBytes]byte]int
 }
 
-func (h *retiredTransactionHeap) Len() int { return len(h.entries) }
-
-func (h *retiredTransactionHeap) Less(i, j int) bool {
-	return retiredTransactionLess(h.entries[i], h.entries[j])
-}
-
-func (h *retiredTransactionHeap) Swap(i, j int) {
+func (h *retiredTransactionHeap) swap(i, j int) {
 	h.entries[i], h.entries[j] = h.entries[j], h.entries[i]
 	if h.index != nil {
 		h.index[h.entries[i].key] = i
@@ -53,23 +46,78 @@ func (h *retiredTransactionHeap) Swap(i, j int) {
 	}
 }
 
-func (h *retiredTransactionHeap) Push(x any) {
-	entry := x.(retiredTransactionEntry)
+func (h *retiredTransactionHeap) up(j int) {
+	for {
+		i := (j - 1) / 2
+		if i == j || !retiredTransactionLess(h.entries[j], h.entries[i]) {
+			break
+		}
+		h.swap(i, j)
+		j = i
+	}
+}
+
+func (h *retiredTransactionHeap) down(i0, n int) bool {
+	i := i0
+	for {
+		j1 := 2*i + 1
+		if j1 >= n || j1 < 0 {
+			break
+		}
+		j := j1
+		if j2 := j1 + 1; j2 < n && retiredTransactionLess(h.entries[j2], h.entries[j1]) {
+			j = j2
+		}
+		if !retiredTransactionLess(h.entries[j], h.entries[i]) {
+			break
+		}
+		h.swap(i, j)
+		i = j
+	}
+	return i > i0
+}
+
+func (h *retiredTransactionHeap) pushEntry(entry retiredTransactionEntry) {
 	if h.index == nil {
 		h.index = make(map[[transactionControlStorageKeyBytes]byte]int)
 	}
-	h.index[entry.key] = len(h.entries)
+	pos := len(h.entries)
+	h.index[entry.key] = pos
 	h.entries = append(h.entries, entry)
+	h.up(pos)
 }
 
-func (h *retiredTransactionHeap) Pop() any {
-	last := len(h.entries) - 1
-	entry := h.entries[last]
-	h.entries = h.entries[:last]
+func (h *retiredTransactionHeap) popEntry() retiredTransactionEntry {
+	n := len(h.entries) - 1
+	h.swap(0, n)
+	h.down(0, n)
+	entry := h.entries[n]
+	h.entries = h.entries[:n]
 	if h.index != nil {
 		delete(h.index, entry.key)
 	}
 	return entry
+}
+
+func (h *retiredTransactionHeap) fixAt(pos int) {
+	if !h.down(pos, len(h.entries)) {
+		h.up(pos)
+	}
+}
+
+func (h *retiredTransactionHeap) removeAt(pos int) {
+	n := len(h.entries) - 1
+	if n != pos {
+		h.swap(pos, n)
+		if !h.down(pos, n) {
+			h.up(pos)
+		}
+	}
+	entry := h.entries[n]
+	h.entries = h.entries[:n]
+	if h.index != nil {
+		delete(h.index, entry.key)
+	}
 }
 
 // retiredTransactionControls tracks terminal/retired TransactionControl rows
@@ -107,11 +155,11 @@ func (r *retiredTransactionControls) upsert(entry retiredTransactionEntry) {
 	if r.h.index != nil {
 		if pos, exists := r.h.index[entry.key]; exists {
 			r.h.entries[pos] = entry
-			heap.Fix(&r.h, pos)
+			r.h.fixAt(pos)
 			return
 		}
 	}
-	heap.Push(&r.h, entry)
+	r.h.pushEntry(entry)
 }
 
 func (r *retiredTransactionControls) remove(key [transactionControlStorageKeyBytes]byte) {
@@ -122,7 +170,7 @@ func (r *retiredTransactionControls) remove(key [transactionControlStorageKeyByt
 	if !exists {
 		return
 	}
-	heap.Remove(&r.h, pos)
+	r.h.removeAt(pos)
 }
 
 func (r *retiredTransactionControls) count() int {
@@ -163,7 +211,7 @@ func (r *retiredTransactionControls) selectEligible(
 		if !windowEligible && !ceilingEligible {
 			break
 		}
-		popped = append(popped, heap.Pop(&r.h).(retiredTransactionEntry))
+		popped = append(popped, r.h.popEntry())
 		if entry.key == excludeA || entry.key == excludeB {
 			continue
 		}
@@ -176,7 +224,7 @@ func (r *retiredTransactionControls) selectEligible(
 	}
 	// Restore every popped entry so the heap is unchanged during planning.
 	for i := len(popped) - 1; i >= 0; i-- {
-		heap.Push(&r.h, popped[i])
+		r.h.pushEntry(popped[i])
 	}
 	return selected
 }
@@ -273,6 +321,10 @@ func (m *Machine) attachRetiredTransactionReclaim(
 }
 
 func (m *Machine) applyRetiredTransactionRows(rows []transactionRowMutation) {
+	if len(rows) == 0 {
+		return
+	}
+	var scopes [distributedtxn.MaxIntentScopes]distributedtxn.IntentScope
 	for i := range rows {
 		row := rows[i]
 		if len(row.key) != transactionControlStorageKeyBytes || row.key[0] != transactionControlPrefix {
@@ -284,7 +336,7 @@ func (m *Machine) applyRetiredTransactionRows(rows []transactionRowMutation) {
 			m.retiredTransactions.remove(key)
 			continue
 		}
-		view, err := OpenTransactionControl(row.value)
+		view, err := OpenTransactionControlInto(row.value, scopes[:])
 		if err != nil {
 			continue
 		}

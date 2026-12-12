@@ -225,5 +225,102 @@ func coalesceIntentScopes(scopes []distributedtxn.IntentScope) []distributedtxn.
 		write++
 		scopes[write] = scopes[i]
 	}
-	return scopes[:write+1]
+	scopes = scopes[:write+1]
+	if len(scopes) <= distributedtxn.MaxIntentScopes {
+		return scopes
+	}
+	return coalesceIntentScopesToBound(scopes, distributedtxn.MaxIntentScopes)
+}
+
+type intentScopeGap struct {
+	size  uint32
+	index int
+}
+
+func intentScopeGapBetter(a, b intentScopeGap) bool {
+	if a.size != b.size {
+		return a.size > b.size
+	}
+	return a.index < b.index
+}
+
+// coalesceIntentScopesToBound compacts sorted, strictly disjoint intent scopes
+// into exact maxScopes covering ranges by keeping the (maxScopes-1) largest
+// inter-scope gaps open and bridging smaller gaps. The result is deterministic,
+// remains within [scopes[0].Start, scopes[len-1].End), covers every input
+// bucket, and performs zero heap allocations for maxScopes <= MaxIntentScopes.
+func coalesceIntentScopesToBound(
+	scopes []distributedtxn.IntentScope,
+	maxScopes int,
+) []distributedtxn.IntentScope {
+	if len(scopes) <= maxScopes || maxScopes <= 0 {
+		return scopes
+	}
+	if maxScopes == 1 {
+		scopes[0].End = scopes[len(scopes)-1].End
+		return scopes[:1]
+	}
+	keepGaps := maxScopes - 1
+	var stackHeap [distributedtxn.MaxIntentScopes - 1]intentScopeGap
+	var heap []intentScopeGap
+	if keepGaps <= len(stackHeap) {
+		heap = stackHeap[:keepGaps]
+	} else {
+		heap = make([]intentScopeGap, keepGaps)
+	}
+	siftDown := func(root int) {
+		for {
+			child := 2*root + 1
+			if child >= keepGaps {
+				return
+			}
+			if right := child + 1; right < keepGaps && intentScopeGapBetter(heap[child], heap[right]) {
+				child = right
+			}
+			if !intentScopeGapBetter(heap[root], heap[child]) {
+				return
+			}
+			heap[root], heap[child] = heap[child], heap[root]
+			root = child
+		}
+	}
+	for i := 0; i < keepGaps; i++ {
+		heap[i] = intentScopeGap{
+			size:  scopes[i+1].Start - scopes[i].End,
+			index: i,
+		}
+	}
+	for i := keepGaps/2 - 1; i >= 0; i-- {
+		siftDown(i)
+	}
+	for i := keepGaps; i < len(scopes)-1; i++ {
+		candidate := intentScopeGap{
+			size:  scopes[i+1].Start - scopes[i].End,
+			index: i,
+		}
+		if intentScopeGapBetter(candidate, heap[0]) {
+			heap[0] = candidate
+			siftDown(0)
+		}
+	}
+	slices.SortFunc(heap, func(a, b intentScopeGap) int {
+		if a.index < b.index {
+			return -1
+		}
+		if a.index > b.index {
+			return 1
+		}
+		return 0
+	})
+	start := scopes[0].Start
+	out := 0
+	for _, split := range heap {
+		end := scopes[split.index].End
+		nextStart := scopes[split.index+1].Start
+		scopes[out] = distributedtxn.IntentScope{Start: start, End: end}
+		out++
+		start = nextStart
+	}
+	scopes[out] = distributedtxn.IntentScope{Start: start, End: scopes[len(scopes)-1].End}
+	return scopes[:out+1]
 }

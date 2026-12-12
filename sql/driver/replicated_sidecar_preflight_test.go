@@ -51,7 +51,7 @@ func TestReplicatedApplyDurableProfilesPreflightEveryRetryWindow(t *testing.T) {
 			}
 		}
 	}
-	if ReplicatedSystemRecoveryJournalBytes != 2<<20 || ReplicatedUserRecoveryJournalBytes != 16794624 {
+	if ReplicatedSystemRecoveryJournalBytes != 2<<20 || ReplicatedUserRecoveryJournalBytes != 16846336 {
 		t.Fatal("data-only system or user journal changed with ledger ceiling")
 	}
 }
@@ -63,10 +63,22 @@ func TestReplicatedLegacyJournalGeometrySurvivesScopedSessionUpgrade(t *testing.
 	}
 	// Existing RF3 development roots have eight retry slots and transaction
 	// capacity independent of the expanded scoped-session cleanup bound.
+	if err := validateReplicatedApplySidecarsForLimits(
+		legacy, replicatedApplySystemLimitsForLedger(8, false, 68),
+	); err != nil {
+		t.Fatalf("existing data-only root rejected: %v", err)
+	}
+	if err := validateReplicatedApplySidecarsForLimits(
+		legacy, replicatedApplySystemLimitsForLedger(8, true),
+	); err != nil {
+		t.Fatalf("existing ledger root rejected: %v", err)
+	}
 	for _, ledger := range []bool{false, true} {
-		limits := replicatedApplySystemLimitsForLedger(8, ledger, 68)
-		if err := validateReplicatedApplySidecarsForLimits(legacy, limits); err != nil {
-			t.Fatalf("existing ledger=%t root rejected: %v", ledger, err)
+		limits := replicatedApplySystemLimitsForLedger(8, ledger, replicatedstate.MaxDistinctMutations+4)
+		if err := validateReplicatedApplySidecarsForLimits(
+			canonicalReplicatedApplySidecarsForLimits(limits), limits,
+		); err != nil {
+			t.Fatalf("256-mutation ledger=%t root rejected: %v", ledger, err)
 		}
 	}
 	tooSmall := legacy

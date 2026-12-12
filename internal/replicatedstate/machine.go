@@ -56,6 +56,7 @@ type Machine struct {
 	shard              []byte
 	applyContract      [32]byte
 	dataChainHash      *dataChainHasher
+	entryHasher        normalEntryHasher
 	mutationPlan       []finalMutation
 	canonicalMutations canonicalMutationScratch
 	commandPlanScratch commandPlanScratch
@@ -621,6 +622,7 @@ func newMachineFromOpenInputs(prepared openInputs) *Machine {
 		distribution: []byte(binding.Distribution), shard: []byte(binding.Shard),
 		applyContract: prepared.applyContract,
 		dataChainHash: newDataChainHasher(),
+		entryHasher:   normalEntryHasher{h: sha256.New()},
 		txnLog:        prepared.txnLog, checkpointGroup: prepared.checkpointGroup,
 		options:   prepared.options,
 		routeGate: gate, routeGateMaxRecords: routeGateMax,

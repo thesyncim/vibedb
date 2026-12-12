@@ -1,7 +1,6 @@
 package replicatedstate
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -12,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
-	"google.golang.org/protobuf/proto"
 )
 
 var _ raftmodel.NormalBatchStateMachine = (*Machine)(nil)
@@ -27,8 +25,13 @@ type normalBatchWorkspace struct {
 	relationMarks  []logicalOverlayMark
 	attemptedMarks []logicalOverlayMark
 	plan           commandPlanScratch
+	entryHasher    normalEntryHasher
+	excluded       map[[transactionControlStorageKeyBytes]byte]struct{}
+	controlUpdates []transactionRowMutation
+	controlArena   []byte
+	commandScopes  []distributedtxn.IntentScope
+	controlScopes  []distributedtxn.IntentScope
 	state          []byte
-	conf           []byte
 	completion     []byte
 	keys           []finalMutation
 }
@@ -69,8 +72,32 @@ func (workspace *normalBatchWorkspace) release() uint64 {
 	workspace.plan.release()
 	workspace.relationMarks = workspace.relationMarks[:0]
 	workspace.attemptedMarks = workspace.attemptedMarks[:0]
+	if len(workspace.excluded) != 0 {
+		if len(workspace.excluded) > maxNormalBatchRetainedOverlayEntries {
+			workspace.excluded = nil
+		} else {
+			clear(workspace.excluded)
+		}
+	}
+	if len(workspace.controlUpdates) != 0 {
+		clear(workspace.controlUpdates)
+		workspace.controlUpdates = workspace.controlUpdates[:0]
+	}
+	if cap(workspace.controlUpdates) > maxNormalBatchRetainedOverlayEntries {
+		workspace.controlUpdates = nil
+	}
+	workspace.controlArena = resetRetainedBytes(workspace.controlArena, maxNormalBatchRetainedBufferBytes)
+	if cap(workspace.commandScopes) > distributedtxn.MaxIntentScopes {
+		workspace.commandScopes = nil
+	} else {
+		workspace.commandScopes = workspace.commandScopes[:0]
+	}
+	if cap(workspace.controlScopes) > distributedtxn.MaxIntentScopes {
+		workspace.controlScopes = nil
+	} else {
+		workspace.controlScopes = workspace.controlScopes[:0]
+	}
 	workspace.state = resetRetainedBytes(workspace.state, maxNormalBatchRetainedBufferBytes)
-	workspace.conf = resetRetainedBytes(workspace.conf, MaxStateEnvelopeBytes)
 	workspace.completion = resetRetainedBytes(workspace.completion, raftmodel.MaxNormalApplyCompletionBytes)
 	if cap(workspace.keys) > maxNormalBatchRetainedOverlayEntries {
 		workspace.keys = nil
@@ -79,6 +106,24 @@ func (workspace *normalBatchWorkspace) release() uint64 {
 	workspace.relationExtra = workspace.relationExtra[:0]
 	workspace.attemptedExtra = workspace.attemptedExtra[:0]
 	return retained
+}
+
+func (workspace *normalBatchWorkspace) ensureCommandScopes() []distributedtxn.IntentScope {
+	if cap(workspace.commandScopes) < distributedtxn.MaxIntentScopes {
+		workspace.commandScopes = make([]distributedtxn.IntentScope, distributedtxn.MaxIntentScopes)
+	} else {
+		workspace.commandScopes = workspace.commandScopes[:distributedtxn.MaxIntentScopes]
+	}
+	return workspace.commandScopes
+}
+
+func (workspace *normalBatchWorkspace) ensureControlScopes() []distributedtxn.IntentScope {
+	if cap(workspace.controlScopes) < distributedtxn.MaxIntentScopes {
+		workspace.controlScopes = make([]distributedtxn.IntentScope, distributedtxn.MaxIntentScopes)
+	} else {
+		workspace.controlScopes = workspace.controlScopes[:distributedtxn.MaxIntentScopes]
+	}
+	return workspace.controlScopes
 }
 
 func (workspace *normalBatchWorkspace) retainedBytes() uintptr {
@@ -110,9 +155,12 @@ func (workspace *normalBatchWorkspace) retainedBytes() uintptr {
 	return retained +
 		uintptr(cap(plan.sessionRead)+cap(plan.slotRead)+cap(plan.sessionRecord)+
 			cap(plan.slotRecord)+cap(plan.currentValue)+cap(plan.decodeRead)+
-			transactionBytes+cap(workspace.state)+cap(workspace.conf)+cap(workspace.completion)) +
+			transactionBytes+cap(workspace.state)+cap(workspace.controlArena)+cap(workspace.completion)) +
 		uintptr(cap(plan.descriptors))*unsafe.Sizeof(mutationValueDescriptor{}) +
-		uintptr(cap(plan.transactionRows))*unsafe.Sizeof(transactionRowMutation{}) +
+		uintptr(cap(plan.transactionRows)+cap(workspace.controlUpdates))*unsafe.Sizeof(transactionRowMutation{}) +
+		uintptr(cap(plan.transactionCommandScopes)+cap(plan.transactionControlScopes)+
+			cap(workspace.commandScopes)+cap(workspace.controlScopes))*
+			unsafe.Sizeof(distributedtxn.IntentScope{}) +
 		uintptr(cap(workspace.relationMarks)+cap(workspace.attemptedMarks))*
 			unsafe.Sizeof(logicalOverlayMark{}) +
 		uintptr(cap(workspace.keys))*unsafe.Sizeof(finalMutation{})
@@ -310,15 +358,14 @@ func (m *Machine) applyNormalBatch(
 		return 0, raftmodel.Publication{}, m.fail(stateErr)
 	}
 	stateEnvelopeBytes := len(batch.state)
-	confBytes := proto.Size(m.state.ConfState)
-	batch.conf, stateErr = proto.MarshalOptions{Deterministic: true}.MarshalAppend(
-		batch.conf[:0], m.state.ConfState,
-	)
-	if stateErr != nil || len(batch.conf) != confBytes {
-		return 0, raftmodel.Publication{}, m.fail(errors.Join(
-			ErrStateCorrupt, stateErr,
-		))
+	if m.state.ConfState == nil {
+		return 0, raftmodel.Publication{}, m.fail(ErrStateCorrupt)
 	}
+	if m.cachedConfState != m.state.ConfState || len(m.cachedConfBytes) == 0 {
+		m.cachedConfBytes = appendConfStateDeterministic(m.cachedConfBytes[:0], m.state.ConfState)
+		m.cachedConfState = m.state.ConfState
+	}
+	confBytes := len(m.cachedConfBytes)
 	batch.state = batch.state[:0]
 	working := m.state
 	planned := 0
@@ -333,8 +380,6 @@ func (m *Machine) applyNormalBatch(
 	batch.plan.hybridClassificationPasses = 0
 	batch.plan.hybridDescriptorRereads = 0
 	var deferredErr error
-	var batchExcluded map[[transactionControlStorageKeyBytes]byte]struct{}
-	var batchControlUpdates []transactionRowMutation
 	for index := range entries {
 		entry := entries[index]
 		meta, data := entry.Meta, entry.Data
@@ -358,7 +403,7 @@ func (m *Machine) applyNormalBatch(
 			break
 		}
 
-		digest := normalEntryDigest(meta, data)
+		digest := batch.entryHasher.sum(meta, data)
 		next := m.nextBatchState(working, meta, digest)
 		if !working.CommitClock.Less(next.CommitClock) {
 			deferredErr = fmt.Errorf("%w: commit clock does not advance", ErrApplySequence)
@@ -388,7 +433,9 @@ func (m *Machine) applyNormalBatch(
 			}
 			transaction = command.Kind() == replication.CommandTransaction
 			if transaction {
-				control, controlErr := distributedtxn.OpenReplicatedCommand(command.TransactionBytes())
+				control, controlErr := distributedtxn.OpenReplicatedCommandInto(
+					command.TransactionBytes(), batch.ensureCommandScopes(),
+				)
 				if controlErr != nil {
 					deferredErr = controlErr
 					break
@@ -413,14 +460,14 @@ func (m *Machine) applyNormalBatch(
 			selectedSessions++
 			var transactionDelta transactionStateDelta
 			if transaction {
-				if batchExcluded == nil {
-					batchExcluded = make(map[[transactionControlStorageKeyBytes]byte]struct{})
+				if batch.excluded == nil {
+					batch.excluded = make(map[[transactionControlStorageKeyBytes]byte]struct{}, 16)
 				}
 				transactionPlan, planErr := m.planTransactionCommand(
 					command, meta.Index, working,
 					pointSnapshot{overlay: &batch.system},
 					planningSnapshots, entryCommitClock(working.CommitClock, meta), &batch.plan,
-					batchExcluded,
+					batch.excluded,
 				)
 				plan, transactionRows, transactionDelta =
 					transactionPlan.command, transactionPlan.rows, transactionPlan.delta
@@ -432,7 +479,9 @@ func (m *Machine) applyNormalBatch(
 				}
 				if deferredErr == nil && completions != nil && len(transactionRows) >= 1 &&
 					!transactionRows[0].delete && len(transactionRows[0].value) != 0 {
-					controlView, controlErr := OpenTransactionControl(transactionRows[0].value)
+					controlView, controlErr := OpenTransactionControlInto(
+						transactionRows[0].value, batch.ensureControlScopes(),
+					)
 					if controlErr != nil {
 						deferredErr = controlErr
 					} else {
@@ -546,9 +595,15 @@ func (m *Machine) applyNormalBatch(
 		for i := range transactionRows {
 			row := transactionRows[i]
 			if len(row.key) == transactionControlStorageKeyBytes && row.key[0] == transactionControlPrefix {
-				batchControlUpdates = append(batchControlUpdates, transactionRowMutation{
-					key:    append([]byte(nil), row.key...),
-					value:  append([]byte(nil), row.value...),
+				keyStart := len(batch.controlArena)
+				batch.controlArena = append(batch.controlArena, row.key...)
+				keyEnd := len(batch.controlArena)
+				valStart := keyEnd
+				batch.controlArena = append(batch.controlArena, row.value...)
+				valEnd := len(batch.controlArena)
+				batch.controlUpdates = append(batch.controlUpdates, transactionRowMutation{
+					key:    batch.controlArena[keyStart:keyEnd:keyEnd],
+					value:  batch.controlArena[valStart:valEnd:valEnd],
 					delete: row.delete,
 				})
 			}
@@ -589,7 +644,7 @@ func (m *Machine) applyNormalBatch(
 			)
 		}
 		if finalizeErr == nil {
-			batch.state, finalizeErr = appendStateWithConf(batch.state[:0], working, batch.conf)
+			batch.state, finalizeErr = appendStateWithConf(batch.state[:0], working, m.cachedConfBytes)
 		}
 		if finalizeErr == nil && len(batch.state) != stateEnvelopeBytes {
 			finalizeErr = fmt.Errorf(
@@ -719,7 +774,7 @@ func (m *Machine) applyNormalBatch(
 			m.relations[ordinal].target.Collection.Generation()
 	}
 	m.state = working
-	m.applyRetiredTransactionRows(batchControlUpdates)
+	m.applyRetiredTransactionRows(batch.controlUpdates)
 	firstState := !m.initialized
 	m.initialized = true
 	m.publication = m.publicationFromState(working)
