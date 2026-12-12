@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
@@ -56,7 +56,34 @@ const (
 	maxSerializableHistoryCollections = maxSerializableReadCollections
 	maxTxnActiveCount                 = ^uint64(0)
 	maxTxnRevision                    = ^uint64(0)
+	updateClosureShardCount           = 16
+	txInlineKeys                      = 8
+	txInlineKeyBytes                  = 256
+	txPoolMaxRetainStates             = 32
 )
+
+type updateDepthEntry struct {
+	goid  uint64
+	depth int
+}
+
+type updateClosureShard struct {
+	mu     sync.Mutex
+	active []updateDepthEntry
+	inline [4]updateDepthEntry
+}
+
+var goroutineIDBufPool = sync.Pool{
+	New: func() any {
+		return new([64]byte)
+	},
+}
+
+var diskCutPool = sync.Pool{
+	New: func() any {
+		return new(durable.DatabaseSnapshot)
+	},
+}
 
 // Update runs fn inside a read-write transaction. On a nil return it commits;
 // on an error it rolls back; on panic it rolls back and re-panics. An escaped
@@ -78,31 +105,32 @@ func (d *Database) runClosure(readOnly bool, fn func(*Tx) error) (err error) {
 	if fn == nil {
 		return fmt.Errorf("%w: nil transaction function", ErrInvalidOptions)
 	}
-	if err := d.enterUpdateClosure(); err != nil {
-		return err
-	}
-	defer d.leaveUpdateClosure()
-
-	var tx *Tx
-	if readOnly {
-		tx, err = d.BeginReadOnly()
-	} else {
-		tx, err = d.Begin()
-	}
+	id, err := d.enterUpdateClosure()
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if p := recover(); p != nil {
-			_ = tx.Rollback()
-			panic(p)
-		}
-	}()
-	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
+
+	tx, err := d.beginPooled(readOnly)
+	if err != nil {
+		d.leaveUpdateClosure(id)
 		return err
 	}
-	return tx.Commit()
+	completed := false
+	defer func() {
+		if !completed {
+			_ = tx.Rollback()
+		}
+		d.putPooledTx(tx)
+		d.leaveUpdateClosure(id)
+	}()
+	if fnErr := fn(tx); fnErr != nil {
+		_ = tx.Rollback()
+		completed = true
+		return fnErr
+	}
+	err = tx.Commit()
+	completed = true
+	return err
 }
 
 // Begin starts a serializable read-write transaction: it samples and arms one
@@ -122,23 +150,107 @@ func (d *Database) begin(readOnly bool) (*Tx, error) {
 	if d == nil || d.closed.Load() {
 		return nil, ErrClosed
 	}
-	// colls stays nil until a second distinct collection needs it: a lone
-	// collection state lives in solo, so single-collection transactions
-	// (the common 1-key commit) pay no map make, insert, or bucket.
-	tx := &Tx{
-		db:       d,
-		readOnly: readOnly,
+	tx := &Tx{}
+	if err := d.initTx(tx, readOnly, false); err != nil {
+		return nil, err
 	}
+	return tx, nil
+}
+
+func (d *Database) beginPooled(readOnly bool) (*Tx, error) {
+	if d == nil || d.closed.Load() {
+		return nil, ErrClosed
+	}
+	tx, _ := d.txPool.Get().(*Tx)
+	if tx == nil {
+		tx = &Tx{}
+	}
+	if err := d.initTx(tx, readOnly, true); err != nil {
+		tx.done = true
+		tx.db = nil
+		d.putPooledTx(tx)
+		return nil, err
+	}
+	return tx, nil
+}
+
+func (d *Database) initTx(tx *Tx, readOnly, pooled bool) error {
+	tx.db = d
+	tx.readOnly = readOnly
+	tx.done = false
+	tx.pooled = pooled
+	tx.hasDiskCut = false
+	tx.solo = nil
+	tx.stateUsed = 0
+	tx.beginRev = 0
+	tx.clockArmed = false
+	tx.clockShard = 0
+	tx.clockInserted = false
+	tx.readKeys = 0
+	tx.readBytes = 0
+	tx.readCollections = 0
+	tx.dynamicStates = 0
+	tx.stagedDocs = 0
+	tx.stagedBytes = 0
+	tx.dirtyCount = 0
 	if !readOnly {
 		d.armClockForBegin(tx)
 	}
 	if err := tx.captureCut(); err != nil {
+		tx.releaseCuts()
 		if !readOnly {
 			d.finishClock(tx, nil)
 		}
-		return nil, err
+		if pooled {
+			tx.resetStatesForPool()
+		} else {
+			if tx.diskCut != nil {
+				_ = tx.diskCut.Close()
+				diskCutPool.Put(tx.diskCut)
+				tx.diskCut = nil
+			}
+			tx.scrubStates()
+		}
+		tx.done = true
+		tx.db = nil
+		tx.solo = nil
+		return err
 	}
-	return tx, nil
+	return nil
+}
+
+func (d *Database) putPooledTx(tx *Tx) {
+	if tx == nil || !tx.pooled {
+		return
+	}
+	if !tx.done {
+		// Defensive: never return an unfinished transaction to the pool.
+		_ = tx.Rollback()
+	}
+	if d.closed.Load() {
+		if tx.diskCut != nil {
+			_ = tx.diskCut.Release()
+			tx.diskCut = nil
+		}
+		if tx.soloCache != nil {
+			tx.soloCache.scrub()
+			tx.soloCache = nil
+		}
+		for _, s := range tx.extraStates {
+			s.scrub()
+		}
+		tx.extraStates = nil
+		tx.colls = nil
+		return
+	}
+	if len(tx.extraStates) > txPoolMaxRetainStates {
+		for _, s := range tx.extraStates {
+			s.scrub()
+		}
+		tx.extraStates = nil
+		tx.colls = nil
+	}
+	d.txPool.Put(tx)
 }
 
 // Tx holds collection snapshots plus bounded per-collection overlays.
@@ -147,17 +259,23 @@ type Tx struct {
 	db       *Database
 	readOnly bool
 	done     bool
+	pooled   bool
 
 	// Read-only transactions retain one coherent database cut. Their states
 	// borrow its durable snapshots; read-write states own independent snapshots.
-	diskCut *durable.DatabaseSnapshot
+	diskCut    *durable.DatabaseSnapshot
+	hasDiskCut bool
 
 	// colls holds collection states once a transaction touches a second
-	// distinct collection. The first lives in solo: lookups compare one
-	// name and every per-state loop below visits solo plus the map, so a
-	// lone collection never buys map storage.
-	colls map[string]*txCollectionState
-	solo  *txCollectionState
+	// distinct collection. The first lives in solo: lookups compare one name
+	// and every per-state loop below visits solo plus the map, so a lone
+	// collection never buys map storage. Pooled closure transactions retain
+	// soloCache and extraStates across calls so warm closures allocate nothing.
+	colls       map[string]*txCollectionState
+	solo        *txCollectionState
+	soloCache   *txCollectionState
+	extraStates []*txCollectionState
+	stateUsed   int
 
 	beginRev   uint64
 	clockArmed bool
@@ -186,17 +304,35 @@ type txCollectionState struct {
 	// commit-time paths (fence acquisition, validation, publication) reuse
 	// it instead of resolving the catalog handle per phase under handlesMu.
 	coll *Collection
+	// disk is the resolved durable collection for lazy snapshot capture on
+	// read-write transactions; point mutations avoid materializing pending
+	// packed overlays when no read snapshot is needed.
+	disk *durable.Collection
 
-	diskSnap *durable.Snapshot
-	heapSnap store.Snapshot
-	hasHeap  bool
-	absent   bool // not present in the captured collection view
+	// handle is embedded directly in state so Tx.Collection returns a stable
+	// pointer with zero heap allocations on the hot path.
+	handle TxCollection
 
-	pending map[string]*txMutation
-	order   []string
+	diskSnap        *durable.Snapshot
+	diskSnapCache   *durable.Snapshot
+	heapSnap        store.Snapshot
+	hasHeap         bool
+	absent          bool // not present in the captured collection view
+	hasBaseGen      bool
+	baseGen         uint64
+	snapGenMismatch bool
 
-	stagedDocs  int
-	stagedBytes int
+	// pending stays nil until more than txInlineKeys distinct keys are staged;
+	// small transactions store mutations inline in mutationsInline indexed in
+	// lock step with order (backed by orderInline).
+	pending         map[string]*txMutation
+	order           []string
+	orderInline     [txInlineKeys]string
+	mutationsInline [txInlineKeys]txMutation
+
+	stagedDocs      int
+	stagedBytes     int
+	publishableDocs int
 
 	maxDocs  int
 	maxBytes int
@@ -204,15 +340,18 @@ type txCollectionState struct {
 	maxDoc   int
 
 	overlaySource query.FileOverlaySource
+	overlayBound  bool
 
-	// readSet maps each exactly-read key to its owned copy. Staging reuses
-	// the owned copy instead of owning the key a second time, so a key
-	// staged after being read costs one clone rather than two.
-	readSet     map[string]string
-	readOrder   []string
-	coarseRead  bool
-	readTracked bool
+	// readSet maps each exactly-read key to its owned copy once more than
+	// txInlineKeys distinct keys are tracked; smaller transactions scan
+	// readOrder (backed by readOrderInline) with zero map allocations.
+	readSet         map[string]string
+	readOrder       []string
+	readOrderInline [txInlineKeys]string
+	coarseRead      bool
+	readTracked     bool
 
+	keyInline [txInlineKeyBytes]byte
 	keyChunk  []byte
 	keyChunks [][]byte
 	canonical []byte
@@ -230,14 +369,102 @@ type txMutation struct {
 // relief, so any transaction may use any stripe.
 const txnActiveShardCount = 64
 
-// txnActiveShard is one stripe of the live-transaction directory: a revision
-// bucket map owned by its own mutex. Stripes are independent; cross-stripe
-// scans retain a conservative oldest bound because registration samples its
-// revision while holding the stripe lock. The database clock gate excludes
-// quiescent cleanup, and the global holder count uses saturating CAS updates.
+type txnActiveRevCount struct {
+	rev   uint64
+	count uint64
+}
+
+// txnActiveShard is one stripe of the live-transaction directory: up to two
+// distinct active revisions live inline in a single 64-byte cache line with
+// zero map allocation, spilling to a map only when more than two distinct
+// revisions coexist in the same stripe (>128 globally). Stripes are
+// independent; cross-stripe scans retain a conservative oldest bound because
+// registration samples its revision while holding the stripe lock. The
+// database clock gate excludes quiescent cleanup, and the global holder count
+// uses saturating CAS updates.
 type txnActiveShard struct {
-	mu   sync.Mutex
-	revs map[uint64]uint64
+	mu      sync.Mutex
+	revs    map[uint64]uint64
+	inline  [2]txnActiveRevCount
+	nInline uint8
+	_       [7]byte
+}
+
+func (s *txnActiveShard) addLocked(rev uint64) {
+	if s.revs != nil {
+		s.revs[rev]++
+		return
+	}
+	n := int(s.nInline)
+	for i := 0; i < n; i++ {
+		if s.inline[i].rev == rev {
+			s.inline[i].count++
+			return
+		}
+	}
+	if n < len(s.inline) {
+		s.inline[n] = txnActiveRevCount{rev: rev, count: 1}
+		s.nInline = uint8(n + 1)
+		return
+	}
+	s.revs = make(map[uint64]uint64, len(s.inline)*2)
+	for i := 0; i < n; i++ {
+		s.revs[s.inline[i].rev] = s.inline[i].count
+	}
+	s.nInline = 0
+	s.revs[rev] = 1
+}
+
+func (s *txnActiveShard) removeLocked(rev uint64) {
+	if s.revs != nil {
+		if n := s.revs[rev]; n <= 1 {
+			delete(s.revs, rev)
+		} else {
+			s.revs[rev] = n - 1
+		}
+		return
+	}
+	n := int(s.nInline)
+	for i := 0; i < n; i++ {
+		if s.inline[i].rev == rev {
+			if s.inline[i].count > 1 {
+				s.inline[i].count--
+			} else {
+				last := n - 1
+				if i != last {
+					s.inline[i] = s.inline[last]
+				}
+				s.inline[last] = txnActiveRevCount{}
+				s.nInline = uint8(last)
+			}
+			return
+		}
+	}
+}
+
+func (s *txnActiveShard) minRevLocked(min uint64) uint64 {
+	if s.revs != nil {
+		for rev := range s.revs {
+			if rev < min {
+				min = rev
+			}
+		}
+		return min
+	}
+	n := int(s.nInline)
+	for i := 0; i < n; i++ {
+		if s.inline[i].rev < min {
+			min = s.inline[i].rev
+		}
+	}
+	return min
+}
+
+func (s *txnActiveShard) entriesLocked() int {
+	if s.revs != nil {
+		return len(s.revs)
+	}
+	return int(s.nInline)
 }
 
 // Conflict histories are stored as *txnclock.ExternalHistory values in the
@@ -262,7 +489,16 @@ func (t *Tx) Collection(name string) *TxCollection {
 		return &TxCollection{name: name, tx: t, initialErr: ErrInvalidCollectionName}
 	}
 	state, err := t.ensureCollection(name)
-	return &TxCollection{name: name, tx: t, state: state, initialErr: err}
+	if err != nil {
+		return &TxCollection{name: name, tx: t, state: state, initialErr: err}
+	}
+	return &state.handle
+}
+
+func unlockTxnFences(locked []*Collection) {
+	for i := len(locked) - 1; i >= 0; i-- {
+		locked[i].txnFence.Unlock()
+	}
 }
 
 // Commit validates conflicts, publishes the dirty set, records into conflict
@@ -281,8 +517,26 @@ func (t *Tx) Commit() error {
 		return ErrClosed
 	}
 
-	dirty := t.dirtyStates()
-	targets := t.targetStates()
+	var dirtyBuf [16]*txCollectionState
+	var targetBuf [16]*txCollectionState
+	var dirty []*txCollectionState
+	var targets []*txCollectionState
+	if len(t.colls) == 0 {
+		if s := t.solo; s != nil {
+			hasWrites := s.hasPublishableWrites()
+			if hasWrites || s.coarseRead || len(s.readOrder) != 0 {
+				targetBuf[0] = s
+				targets = targetBuf[:1]
+				if hasWrites {
+					dirtyBuf[0] = s
+					dirty = dirtyBuf[:1]
+				}
+			}
+		}
+	} else {
+		dirty = t.appendDirtyStates(dirtyBuf[:0])
+		targets = t.appendTargetStates(targetBuf[:0])
+	}
 	if len(targets) == 0 {
 		t.finish(nil)
 		return nil
@@ -308,24 +562,25 @@ func (t *Tx) Commit() error {
 		db.commitMu.Lock()
 		defer db.commitMu.Unlock()
 	}
-	// dirty is name-sorted, so every transaction takes collection fences in one
-	// stable order. Keep them through conflict validation, materialization,
+	// targets is name-sorted, so every transaction takes collection fences in
+	// one stable order. Keep them through conflict validation, materialization,
 	// publication, and conflict-clock recording. A direct Put/Delete on a dirty
 	// collection therefore linearizes wholly before validation or after COMMIT;
 	// writes to unrelated collections remain independent.
-	lockedCollections := make([]*Collection, 0, len(targets))
-	for _, state := range targets {
-		// The handle is cached at ensure time: every participant state
-		// carries the catalog handle it resolved through.
-		collection := state.coll
-		collection.txnFence.Lock()
-		lockedCollections = append(lockedCollections, collection)
-	}
-	defer func() {
-		for i := len(lockedCollections) - 1; i >= 0; i-- {
-			lockedCollections[i].txnFence.Unlock()
+	if len(targets) == 1 {
+		coll := targets[0].coll
+		coll.txnFence.Lock()
+		defer coll.txnFence.Unlock()
+	} else {
+		var lockedBuf [16]*Collection
+		lockedCollections := lockedBuf[:0]
+		for _, state := range targets {
+			collection := state.coll
+			collection.txnFence.Lock()
+			lockedCollections = append(lockedCollections, collection)
 		}
-	}()
+		defer unlockTxnFences(lockedCollections)
+	}
 	if db.closed.Load() {
 		t.finish(nil)
 		return ErrClosed
@@ -370,7 +625,6 @@ func (t *Tx) Commit() error {
 	}
 
 	var commitErr error
-	published := t.publicationKeys(dirty)
 	switch {
 	case len(dirty) == 1 && db.profile != Memory:
 		commitErr = t.commitSingleDurable(dirty[0])
@@ -384,40 +638,12 @@ func (t *Tx) Commit() error {
 		// history even when the storage outcome is unknown. Ordinary failures may
 		// create a false conflict for an already-open transaction; omitting this
 		// edge could allow an uncertain durable publication to go undetected.
-		t.finish(published)
+		t.finish(dirty)
 		return facadeTxnError(commitErr)
 	}
 
-	t.finish(published)
+	t.finish(dirty)
 	return nil
-}
-
-// txPublishedKeys is one collection's contribution to a commit's conflict
-// history: the keys whose publication concurrent validators must observe.
-// A slice replaces the old name-keyed map because publication recording
-// assigns one global revision to the whole commit and never looks anything
-// up by name; the map was pure per-commit overhead.
-type txPublishedKeys struct {
-	name string
-	keys []string
-}
-
-func (t *Tx) publicationKeys(dirty []*txCollectionState) []txPublishedKeys {
-	var published []txPublishedKeys
-	for _, state := range dirty {
-		var keys []string
-		for _, key := range state.order {
-			entry := state.pending[key]
-			if !entry.existed && entry.remove {
-				continue
-			}
-			keys = append(keys, key)
-		}
-		if len(keys) > 0 {
-			published = append(published, txPublishedKeys{name: state.name, keys: keys})
-		}
-	}
-	return published
 }
 
 // Rollback discards staged writes and finishes the transaction. After Commit it
@@ -430,18 +656,29 @@ func (t *Tx) Rollback() error {
 	return nil
 }
 
-func (t *Tx) finish(published []txPublishedKeys) {
+func (t *Tx) finish(dirty []*txCollectionState) {
 	if t.done {
 		return
 	}
 	t.done = true
 	t.releaseCuts()
 	if t.db != nil && !t.readOnly {
-		t.db.finishClock(t, published)
+		t.db.finishClock(t, dirty)
 	}
-	t.scrubStates()
+	if t.pooled {
+		t.resetStatesForPool()
+	} else {
+		if t.diskCut != nil {
+			_ = t.diskCut.Close()
+			diskCutPool.Put(t.diskCut)
+			t.diskCut = nil
+		}
+		t.scrubStates()
+		t.colls = nil
+		t.soloCache = nil
+		t.extraStates = nil
+	}
 	t.db = nil
-	t.colls = nil
 	t.solo = nil
 }
 
@@ -450,17 +687,88 @@ func (s *txCollectionState) scrub() {
 		_ = s.diskSnap.Close()
 		s.diskSnap = nil
 	}
+	if s.diskSnapCache != nil {
+		releaseDiskSnapshot(s.diskSnapCache)
+		s.diskSnapCache = nil
+	}
 	s.heapSnap = store.Snapshot{}
 	s.hasHeap = false
+	s.absent = false
+	s.hasBaseGen = false
+	s.baseGen = 0
+	s.snapGenMismatch = false
 	s.coll = nil
+	s.disk = nil
 	s.pending = nil
+	clear(s.order)
 	s.order = nil
+	s.orderInline = [txInlineKeys]string{}
+	s.mutationsInline = [txInlineKeys]txMutation{}
+	s.stagedDocs = 0
+	s.stagedBytes = 0
+	s.publishableDocs = 0
 	s.overlaySource = query.FileOverlaySource{}
+	s.overlayBound = false
 	s.readSet = nil
+	clear(s.readOrder)
 	s.readOrder = nil
+	s.readOrderInline = [txInlineKeys]string{}
+	s.coarseRead = false
+	s.readTracked = false
+	s.keyInline = [txInlineKeyBytes]byte{}
 	s.keyChunk = nil
 	s.keyChunks = nil
 	s.canonical = nil
+}
+
+func (s *txCollectionState) resetForPool() {
+	if s.diskSnap != nil {
+		_ = s.diskSnap.Close()
+		s.diskSnap = nil
+	}
+	s.heapSnap = store.Snapshot{}
+	s.hasHeap = false
+	s.absent = false
+	s.hasBaseGen = false
+	s.baseGen = 0
+	s.snapGenMismatch = false
+	s.name = ""
+	s.coll = nil
+	s.disk = nil
+	s.handle = TxCollection{}
+	s.pending = nil
+	if len(s.order) > 0 {
+		n := len(s.order)
+		clear(s.order)
+		if n > len(s.mutationsInline) {
+			n = len(s.mutationsInline)
+		}
+		for i := 0; i < n; i++ {
+			s.mutationsInline[i] = txMutation{}
+		}
+		s.order = nil
+	}
+	s.stagedDocs = 0
+	s.stagedBytes = 0
+	s.publishableDocs = 0
+	if s.overlayBound {
+		s.overlaySource = query.FileOverlaySource{}
+		s.overlayBound = false
+	}
+	s.readSet = nil
+	if len(s.readOrder) > 0 {
+		clear(s.readOrder)
+		s.readOrder = nil
+	}
+	s.coarseRead = false
+	s.readTracked = false
+	s.keyChunk = nil
+	s.keyChunks = nil
+	if cap(s.canonical) <= memoryCanonicalRetainBytes {
+		s.canonical = s.canonical[:0]
+	} else {
+		s.canonical = nil
+	}
 }
 
 func (t *Tx) scrubStates() {
@@ -472,13 +780,33 @@ func (t *Tx) scrubStates() {
 	}
 }
 
+func (t *Tx) resetStatesForPool() {
+	if t.solo != nil {
+		t.solo.resetForPool()
+	}
+	for _, state := range t.colls {
+		state.resetForPool()
+	}
+	if len(t.colls) > txPoolMaxRetainStates {
+		t.colls = nil
+		if t.diskCut != nil {
+			_ = t.diskCut.Release()
+		}
+	} else if len(t.colls) > 0 {
+		clear(t.colls)
+	}
+	t.stateUsed = 0
+}
+
 func (t *Tx) releaseCuts() {
 	// Read-only states borrow from the database cut; read-write states own
 	// their lazily captured snapshots. Close each durable lease exactly once.
-	ownedByCut := t.diskCut != nil
+	ownedByCut := t.hasDiskCut
 	if ownedByCut {
-		_ = t.diskCut.Close()
-		t.diskCut = nil
+		if t.diskCut != nil {
+			_ = t.diskCut.Close()
+		}
+		t.hasDiskCut = false
 	}
 	if t.solo != nil {
 		t.solo.releaseCut(ownedByCut)
@@ -488,14 +816,6 @@ func (t *Tx) releaseCuts() {
 	}
 }
 
-// captureCut preserves a coherent database snapshot for read-only transactions,
-// which neither track dependencies nor validate at Commit. The backend holds
-// every collection's publication gate while acquiring this cut, including for
-// disjoint commits that share the facade commit lock.
-//
-// Read-write transactions capture collection snapshots lazily on first touch.
-// Their Begin stays O(1); beginRev-anchored validation at Commit rejects any
-// fractured reads, including transactions with no publishable writes.
 // releaseCut drops one state's snapshot leases. States borrowed from the
 // database cut keep the cut's lease; read-write states own and close theirs.
 func (s *txCollectionState) releaseCut(ownedByCut bool) {
@@ -509,12 +829,11 @@ func (s *txCollectionState) releaseCut(ownedByCut bool) {
 	s.hasHeap = false
 }
 
-// pinState records a newly created collection state. The first state of a
-// read-write transaction lives in solo without map storage; the second
-// distinct name migrates it into a lazily made map. Read-only cuts populate
-// every collection up front, so they go straight to the map.
+// pinState records a newly created collection state. The first state of any
+// transaction (read-only or read-write) lives in solo without map storage; the
+// second distinct name migrates it into a lazily made map.
 func (t *Tx) pinState(state *txCollectionState) {
-	if !t.readOnly && t.solo == nil && t.colls == nil {
+	if t.solo == nil && len(t.colls) == 0 {
 		t.solo = state
 		return
 	}
@@ -537,9 +856,46 @@ func (t *Tx) captureCut() error {
 		return nil
 	}
 	if db.profile == Memory {
+		db.memoryCatMu.RLock()
+		if db.closed.Load() {
+			db.memoryCatMu.RUnlock()
+			return ErrClosed
+		}
+		n := len(db.memoryColls)
+		if n == 0 {
+			db.memoryCatMu.RUnlock()
+			return nil
+		}
+		if n == 1 {
+			c := db.memoryColls[0]
+			mem := c.memory.Load()
+			if mem == nil {
+				db.memoryCatMu.RUnlock()
+				return nil
+			}
+			snap, err := mem.Snapshot()
+			db.memoryCatMu.RUnlock()
+			if err != nil {
+				return facadeError(err)
+			}
+			state := t.allocCollectionState(
+				c.name,
+				defaultFacadeMaxBatchDocuments, defaultFacadeMaxBatchBytes,
+				db.maxKeyBytes, db.maxDocumentBytes,
+			)
+			state.heapSnap = snap
+			state.hasHeap = true
+			t.pinState(state)
+			return nil
+		}
 		cut := db.heap.Snapshot()
+		db.memoryCatMu.RUnlock()
 		cut.All(func(name string, snap store.Snapshot) bool {
-			state := t.newCollectionState(name)
+			state := t.allocCollectionState(
+				name,
+				defaultFacadeMaxBatchDocuments, defaultFacadeMaxBatchBytes,
+				db.maxKeyBytes, db.maxDocumentBytes,
+			)
 			state.heapSnap = snap
 			state.hasHeap = true
 			t.pinState(state)
@@ -547,13 +903,15 @@ func (t *Tx) captureCut() error {
 		})
 		return nil
 	}
-	cut, err := db.disk.Snapshot()
-	if err != nil {
+	if t.diskCut == nil {
+		t.diskCut = diskCutPool.Get().(*durable.DatabaseSnapshot)
+	}
+	if err := db.disk.SnapshotInto(t.diskCut); err != nil {
 		return facadeError(err)
 	}
-	t.diskCut = &cut
-	cut.All(func(name string, snap *durable.Snapshot) bool {
-		state := t.newCollectionState(name)
+	t.hasDiskCut = true
+	t.diskCut.All(func(name string, snap *durable.Snapshot) bool {
+		state := t.newReadOnlyCollectionState(name)
 		state.diskSnap = snap
 		state.absent = snap == nil
 		t.pinState(state)
@@ -562,10 +920,49 @@ func (t *Tx) captureCut() error {
 	return nil
 }
 
+func (t *Tx) allocCollectionState(name string, maxDocs, maxBytes, maxKey, maxDoc int) *txCollectionState {
+	var state *txCollectionState
+	if t.solo == nil && len(t.colls) == 0 {
+		if t.soloCache != nil {
+			state = t.soloCache
+		} else {
+			state = &txCollectionState{}
+			if t.pooled {
+				t.soloCache = state
+			}
+		}
+	} else if t.stateUsed < len(t.extraStates) {
+		state = t.extraStates[t.stateUsed]
+		t.stateUsed++
+	} else {
+		state = &txCollectionState{}
+		if t.pooled && len(t.extraStates) < txPoolMaxRetainStates {
+			t.extraStates = append(t.extraStates, state)
+			t.stateUsed++
+		}
+	}
+	state.name = name
+	state.maxDocs = maxDocs
+	state.maxBytes = maxBytes
+	state.maxKey = maxKey
+	state.maxDoc = maxDoc
+	state.handle = TxCollection{
+		name:  name,
+		tx:    t,
+		state: state,
+	}
+	return state
+}
+
+func (t *Tx) newReadOnlyCollectionState(name string) *txCollectionState {
+	maxKey, maxDoc := t.db.documentBounds(name)
+	return t.allocCollectionState(name, defaultFacadeMaxBatchDocuments, defaultFacadeMaxBatchBytes, maxKey, maxDoc)
+}
+
 func (t *Tx) newCollectionState(name string) *txCollectionState {
 	maxDocs, maxBytes := t.db.batchBounds(name)
 	maxKey, maxDoc := t.db.documentBounds(name)
-	return newTxCollectionState(name, maxDocs, maxBytes, maxKey, maxDoc)
+	return t.allocCollectionState(name, maxDocs, maxBytes, maxKey, maxDoc)
 }
 
 // newCollectionStateResolved builds the state for a read-write touch from an
@@ -592,28 +989,17 @@ func (t *Tx) newCollectionStateResolved(name string, coll *Collection, disk *dur
 			}
 		}
 	}
-	return newTxCollectionState(name, maxDocs, maxBytes, maxKey, maxDoc)
-}
-
-func newTxCollectionState(name string, maxDocs, maxBytes, maxKey, maxDoc int) *txCollectionState {
-	state := &txCollectionState{
-		name:     name,
-		pending:  make(map[string]*txMutation),
-		maxDocs:  maxDocs,
-		maxBytes: maxBytes,
-		maxKey:   maxKey,
-		maxDoc:   maxDoc,
-	}
-	state.overlaySource = query.NewFileOverlaySource(state)
-	return state
+	return t.allocCollectionState(name, maxDocs, maxBytes, maxKey, maxDoc)
 }
 
 func (t *Tx) ensureCollection(name string) (*txCollectionState, error) {
 	if t.solo != nil && t.solo.name == name {
 		return t.solo, nil
 	}
-	if state := t.colls[name]; state != nil {
-		return state, nil
+	if len(t.colls) != 0 {
+		if state := t.colls[name]; state != nil {
+			return state, nil
+		}
 	}
 	if t.dynamicStates >= maxSerializableReadCollections {
 		// Check the catalog before asking for a stable facade handle: rejected
@@ -643,11 +1029,11 @@ func (t *Tx) ensureCollection(name string) (*txCollectionState, error) {
 		// Every collection present at BeginReadOnly already has a state. A
 		// name outside that cut remains absent even if it was created later.
 		// Limits resolve through the catalog exactly as at Begin.
-		state := t.newCollectionState(name)
-		state.absent = true
 		if t.dynamicStates >= maxSerializableReadCollections {
 			return nil, fmt.Errorf("%w: dynamic collections", ErrTxTooLarge)
 		}
+		state := t.newReadOnlyCollectionState(name)
+		state.absent = true
 		t.dynamicStates++
 		t.pinState(state)
 		return state, nil
@@ -662,16 +1048,25 @@ func (t *Tx) ensureCollection(name string) (*txCollectionState, error) {
 	if err != nil {
 		return nil, err
 	}
+	if memory == nil && disk == nil && t.dynamicStates >= maxSerializableReadCollections {
+		return nil, fmt.Errorf("%w: dynamic collections", ErrTxTooLarge)
+	}
 	state := t.newCollectionStateResolved(name, coll, disk)
 	state.absent = true
 	state.coll = coll
+	state.disk = disk
 	if memory == nil && disk == nil {
-		if t.dynamicStates >= maxSerializableReadCollections {
-			return nil, fmt.Errorf("%w: dynamic collections", ErrTxTooLarge)
-		}
 		t.dynamicStates++
-	} else if err := state.captureSnap(memory, disk); err != nil {
-		return nil, err
+	} else if memory != nil {
+		if err := state.captureSnap(memory, nil); err != nil {
+			return nil, err
+		}
+	} else {
+		// Defer durable snapshot capture until a read operation needs a pinned
+		// cut (Append/Get/Range/Run). Pure point writes use lock-free
+		// disk.ContainsKey and commit-time serializable validation, avoiding
+		// eager primary-parent materialization on buffered collections.
+		state.absent = false
 	}
 	t.pinState(state)
 	return state, nil
@@ -690,62 +1085,112 @@ func (s *txCollectionState) captureSnap(memory *store.Collection, disk *durable.
 		s.hasHeap = true
 		s.absent = false
 	case disk != nil:
-		snap, err := disk.Snapshot()
-		if err != nil {
+		if s.diskSnapCache == nil {
+			s.diskSnapCache = acquireDiskSnapshot()
+		}
+		if err := disk.SnapshotInto(s.diskSnapCache); err != nil {
 			return facadeError(err)
 		}
-		s.diskSnap = snap
+		s.diskSnap = s.diskSnapCache
 		s.absent = false
 	}
 	return nil
 }
 
-func (t *Tx) dirtyStates() []*txCollectionState {
-	dirty := make([]*txCollectionState, 0, t.dirtyCount)
+func (s *txCollectionState) ensureDiskSnap() error {
+	if s.diskSnap != nil || s.disk == nil {
+		return nil
+	}
+	if s.diskSnapCache == nil {
+		s.diskSnapCache = acquireDiskSnapshot()
+	}
+	if err := s.disk.SnapshotInto(s.diskSnapCache); err != nil {
+		return facadeError(err)
+	}
+	s.diskSnap = s.diskSnapCache
+	if s.hasBaseGen && s.diskSnap.Generation() != s.baseGen {
+		s.snapGenMismatch = true
+	}
+	return nil
+}
+
+func (t *Tx) appendDirtyStates(dst []*txCollectionState) []*txCollectionState {
 	if t.solo != nil && t.solo.hasPublishableWrites() {
-		dirty = append(dirty, t.solo)
+		dst = append(dst, t.solo)
 	}
 	for _, state := range t.colls {
 		if state.hasPublishableWrites() {
-			dirty = append(dirty, state)
+			dst = append(dst, state)
 		}
 	}
 	// Name order keeps multi-collection fence acquisition deadlock-free. A
 	// lone participant is already ordered; skip the sort on the confined
 	// fast path, where it is pure per-commit overhead.
-	if len(dirty) > 1 {
-		sort.Slice(dirty, func(i, j int) bool {
-			return dirty[i].name < dirty[j].name
+	if len(dst) > 1 {
+		slices.SortFunc(dst, func(a, b *txCollectionState) int {
+			return strings.Compare(a.name, b.name)
 		})
 	}
-	return dirty
+	return dst
 }
 
-func (t *Tx) targetStates() []*txCollectionState {
-	states := make([]*txCollectionState, 0, len(t.colls))
+func (t *Tx) appendTargetStates(dst []*txCollectionState) []*txCollectionState {
 	if s := t.solo; s != nil && (s.hasPublishableWrites() || s.coarseRead || len(s.readOrder) != 0) {
-		states = append(states, s)
+		dst = append(dst, s)
 	}
 	for _, state := range t.colls {
 		if state.hasPublishableWrites() || state.coarseRead || len(state.readOrder) != 0 {
-			states = append(states, state)
+			dst = append(dst, state)
 		}
 	}
-	if len(states) > 1 {
-		sort.Slice(states, func(i, j int) bool { return states[i].name < states[j].name })
+	if len(dst) > 1 {
+		slices.SortFunc(dst, func(a, b *txCollectionState) int {
+			return strings.Compare(a.name, b.name)
+		})
 	}
-	return states
+	return dst
 }
 
 func (s *txCollectionState) hasPublishableWrites() bool {
-	for _, key := range s.order {
-		entry := s.pending[key]
-		if !entry.existed && entry.remove {
-			continue
-		}
-		return true
+	return s.publishableDocs > 0
+}
+
+func (s *txCollectionState) lookupPending(key string) (*txMutation, bool) {
+	if s.pending != nil {
+		entry, ok := s.pending[key]
+		return entry, ok
 	}
-	return false
+	for i, k := range s.order {
+		if k == key {
+			return &s.mutationsInline[i], true
+		}
+	}
+	return nil, false
+}
+
+func (s *txCollectionState) pendingEntry(index int, key string) *txMutation {
+	if s.pending != nil {
+		return s.pending[key]
+	}
+	return &s.mutationsInline[index]
+}
+
+func (s *txCollectionState) lookupReadKey(key string) (string, bool) {
+	if s.readSet != nil {
+		owned, ok := s.readSet[key]
+		return owned, ok
+	}
+	for _, k := range s.readOrder {
+		if k == key {
+			return k, true
+		}
+	}
+	return "", false
+}
+
+func (s *txCollectionState) hasReadKey(key string) bool {
+	_, ok := s.lookupReadKey(key)
+	return ok
 }
 
 func (t *Tx) validateState(state *txCollectionState) error {
@@ -755,8 +1200,8 @@ func (t *Tx) validateState(state *txCollectionState) error {
 		return err
 	}
 	if memory == nil && disk == nil {
-		for _, key := range state.order {
-			if state.pending[key].existed {
+		for i, key := range state.order {
+			if state.pendingEntry(i, key).existed {
 				return fmt.Errorf("%w: collection %q key %q", ErrTxConflict, state.name, key)
 			}
 		}
@@ -767,27 +1212,20 @@ func (t *Tx) validateState(state *txCollectionState) error {
 		if err != nil {
 			return facadeError(err)
 		}
-		for _, key := range state.order {
+		for i, key := range state.order {
 			_, found := snap.GetRaw(key)
-			if found != state.pending[key].existed {
+			if found != state.pendingEntry(i, key).existed {
 				return fmt.Errorf("%w: collection %q key %q", ErrTxConflict, state.name, key)
 			}
 		}
 		return nil
 	}
-	snap, err := disk.Snapshot()
-	if err != nil {
-		return facadeError(err)
-	}
-	defer snap.Close()
-	var scratch []byte
-	for _, key := range state.order {
-		cur, found, err := snap.AppendRaw(scratch[:0], byteview.Bytes(key))
+	for i, key := range state.order {
+		found, err := disk.ContainsKey(byteview.Bytes(key))
 		if err != nil {
 			return facadeError(err)
 		}
-		scratch = cur
-		if found != state.pending[key].existed {
+		if found != state.pendingEntry(i, key).existed {
 			return fmt.Errorf("%w: collection %q key %q", ErrTxConflict, state.name, key)
 		}
 	}
@@ -807,28 +1245,31 @@ func (t *Tx) validateDependencies(states []*txCollectionState) error {
 	if hook := db.testAfterTxHistoryGuards; hook != nil {
 		hook()
 	}
-	for _, state := range states {
-		var history *txnclock.ExternalHistory
-		if v, ok := db.txnHistories.Load(state.name); ok {
-			history = v.(*txnclock.ExternalHistory)
-		}
-		if state.coarseRead {
-			if history.ConflictCollection(t.beginRev) {
-				return fmt.Errorf("%w: collection %q", ErrTxConflict, state.name)
-			}
-			continue
-		}
-		for _, key := range state.readOrder {
-			if history.ConflictPoint(t.beginRev, key) {
-				return fmt.Errorf("%w: collection %q key %q", ErrTxConflict, state.name, key)
-			}
-		}
-		for _, key := range state.order {
-			if _, alreadyRead := state.readSet[key]; alreadyRead {
+	if db.txnHistoriesCount.Load() != 0 {
+		for _, state := range states {
+			v, ok := db.txnHistories.Load(state.name)
+			if !ok {
 				continue
 			}
-			if history.ConflictPoint(t.beginRev, key) {
-				return fmt.Errorf("%w: collection %q key %q", ErrTxConflict, state.name, key)
+			history := v.(*txnclock.ExternalHistory)
+			if state.coarseRead {
+				if history.ConflictCollection(t.beginRev) {
+					return fmt.Errorf("%w: collection %q", ErrTxConflict, state.name)
+				}
+				continue
+			}
+			for _, key := range state.readOrder {
+				if history.ConflictPoint(t.beginRev, key) {
+					return fmt.Errorf("%w: collection %q key %q", ErrTxConflict, state.name, key)
+				}
+			}
+			for _, key := range state.order {
+				if state.hasReadKey(key) {
+					continue
+				}
+				if history.ConflictPoint(t.beginRev, key) {
+					return fmt.Errorf("%w: collection %q key %q", ErrTxConflict, state.name, key)
+				}
 			}
 		}
 	}
@@ -852,6 +1293,21 @@ func (t *Tx) commitSingleDurable(state *txCollectionState) error {
 	if disk == nil {
 		return fmt.Errorf("%w: collection %q missing at commit", ErrTxConflict, state.name)
 	}
+	if state.publishableDocs == 1 && disk.SupportsUpdate() {
+		for i, key := range state.order {
+			entry := state.pendingEntry(i, key)
+			if !entry.existed && entry.remove {
+				continue
+			}
+			if entry.remove {
+				_, err = disk.Delete(byteview.Bytes(key))
+				return err
+			}
+			_, err = disk.Put(byteview.Bytes(key), entry.document)
+			return err
+		}
+		return nil
+	}
 	return disk.Update(func(batch *durable.WriteBatch) error {
 		return fillDurableBatch(batch, state)
 	})
@@ -873,8 +1329,8 @@ func (t *Tx) commitMultiDurable(dirty []*txCollectionState) error {
 }
 
 func fillDurableBatch(batch *durable.WriteBatch, state *txCollectionState) error {
-	for _, key := range state.order {
-		entry := state.pending[key]
+	for i, key := range state.order {
+		entry := state.pendingEntry(i, key)
 		if !entry.existed && entry.remove {
 			continue
 		}
@@ -892,7 +1348,31 @@ func fillDurableBatch(batch *durable.WriteBatch, state *txCollectionState) error
 }
 
 func (t *Tx) commitMemory(dirty []*txCollectionState) error {
-	targets := make([]*store.Collection, 0, len(dirty))
+	if len(dirty) == 1 && dirty[0].publishableDocs == 1 {
+		state := dirty[0]
+		memory, _, err := state.coll.backend(false)
+		if err != nil {
+			return err
+		}
+		if memory == nil {
+			return fmt.Errorf("%w: collection %q missing at commit", ErrTxConflict, state.name)
+		}
+		for i, key := range state.order {
+			entry := state.pendingEntry(i, key)
+			if !entry.existed && entry.remove {
+				continue
+			}
+			if entry.remove {
+				_, err = memory.Delete(key)
+				return err
+			}
+			_, err = memory.Put(key, entry.document)
+			return err
+		}
+		return nil
+	}
+	var targetsBuf [16]*store.Collection
+	targets := targetsBuf[:0]
 	for _, state := range dirty {
 		memory, _, err := state.coll.backend(false)
 		if err != nil {
@@ -911,8 +1391,8 @@ func (t *Tx) commitMemory(dirty []*txCollectionState) error {
 			if err != nil {
 				return err
 			}
-			for _, key := range state.order {
-				entry := state.pending[key]
+			for i, key := range state.order {
+				entry := state.pendingEntry(i, key)
 				if !entry.existed && entry.remove {
 					continue
 				}
@@ -955,7 +1435,7 @@ func (c *TxCollection) Append(dst []byte, key string) ([]byte, bool, error) {
 	if err := c.tx.trackPointRead(c.state, key); err != nil {
 		return dst, false, err
 	}
-	if entry, ok := c.state.pending[key]; ok {
+	if entry, ok := c.state.lookupPending(key); ok {
 		if entry.remove {
 			return dst, false, nil
 		}
@@ -967,6 +1447,11 @@ func (c *TxCollection) Append(dst []byte, key string) ([]byte, bool, error) {
 			return dst, false, nil
 		}
 		return append(dst, raw.Bytes()...), true, nil
+	}
+	if c.state.diskSnap == nil && c.state.disk != nil {
+		if err := c.state.ensureDiskSnap(); err != nil {
+			return dst, false, err
+		}
 	}
 	if c.state.diskSnap != nil {
 		out, ok, err := c.state.diskSnap.AppendRaw(dst, byteview.Bytes(key))
@@ -989,8 +1474,11 @@ func (c *TxCollection) Put(key string, document []byte) (created bool, err error
 	if len(document) == 0 || len(document) > c.state.maxDoc {
 		return false, ErrDocumentTooLarge
 	}
-	if err := validateDocument(c.tx.db.engine.Collection, document); err != nil {
-		return false, err
+	opts := c.tx.db.engine.Collection
+	if opts.Schema != nil || opts.IndexOptions.MaxDepth > 0 {
+		if err := validateDocument(opts, document); err != nil {
+			return false, err
+		}
 	}
 	// Admit the dependency before canonicalization can allocate reusable scratch.
 	// A rejected dynamic/read collection therefore retains no document-sized
@@ -998,31 +1486,32 @@ func (c *TxCollection) Put(key string, document []byte) (created bool, err error
 	if err := c.tx.trackPointRead(c.state, key); err != nil {
 		return false, err
 	}
-	canonical, err := vibejson.AppendCanonicalize(c.state.canonical[:0], document)
+	start := len(c.state.canonical)
+	canonical, err := vibejson.AppendCanonicalize(c.state.canonical, document)
 	if err != nil {
-		c.state.canonical = nil
+		c.state.canonical = c.state.canonical[:start]
+		if start == 0 || cap(c.state.canonical) > memoryCanonicalRetainBytes {
+			c.state.canonical = nil
+		}
 		return false, err
 	}
-	// Transfer scratch ownership to the staged mutation instead of copying:
-	// the canonical buffer is already an owned exact-size rendering, so the
-	// extra alloc+memcpy per Put is pure overhead. The next Put allocates a
-	// fresh scratch, matching the previous per-Put allocation count.
-	c.state.canonical = nil
-	owned := canonical
-	baseExisted, err := c.baseExisted(key)
+	owned := canonical[start:len(canonical):len(canonical)]
+	baseExisted, visible, err := c.keyPresence(key)
 	if err != nil {
-		c.state.canonical = nil
-		return false, err
-	}
-	visible, err := c.visible(key)
-	if err != nil {
-		c.state.canonical = nil
+		c.state.canonical = c.state.canonical[:start]
+		if start == 0 || cap(c.state.canonical) > memoryCanonicalRetainBytes {
+			c.state.canonical = nil
+		}
 		return false, err
 	}
 	if err := c.tx.stage(c.state, key, owned, false, baseExisted); err != nil {
-		c.state.canonical = nil
+		c.state.canonical = c.state.canonical[:start]
+		if start == 0 || cap(c.state.canonical) > memoryCanonicalRetainBytes {
+			c.state.canonical = nil
+		}
 		return false, err
 	}
+	c.state.canonical = canonical
 	return !visible, nil
 }
 
@@ -1040,11 +1529,7 @@ func (c *TxCollection) Delete(key string) (deleted bool, err error) {
 	if err := c.tx.trackPointRead(c.state, key); err != nil {
 		return false, err
 	}
-	baseExisted, err := c.baseExisted(key)
-	if err != nil {
-		return false, err
-	}
-	visible, err := c.visible(key)
+	baseExisted, visible, err := c.keyPresence(key)
 	if err != nil {
 		return false, err
 	}
@@ -1065,7 +1550,79 @@ func (c *TxCollection) Range(fn func(key string, document []byte) error) error {
 	if err := c.tx.trackCollectionRead(c.state); err != nil {
 		return err
 	}
-	seen := make(map[string]struct{}, len(c.state.pending))
+	if c.state.diskSnap == nil && c.state.disk != nil {
+		if err := c.state.ensureDiskSnap(); err != nil {
+			return err
+		}
+	}
+	if len(c.state.order) == 0 {
+		if c.state.hasHeap {
+			var visitErr error
+			c.state.heapSnap.Range(func(key string, value vibejson.RawValue) bool {
+				visitErr = fn(key, value.Bytes())
+				return visitErr == nil
+			})
+			return visitErr
+		}
+		if c.state.diskSnap != nil {
+			if err := c.state.diskSnap.RangeRaw(func(key, document []byte) error {
+				return fn(byteview.String(key), document)
+			}); err != nil {
+				return facadeError(err)
+			}
+		}
+		return nil
+	}
+	if c.state.pending == nil {
+		var seenMask uint8
+		visit := func(key string, document []byte) error {
+			for i, k := range c.state.order {
+				if k == key {
+					bit := uint8(1) << uint(i)
+					if seenMask&bit != 0 {
+						return nil
+					}
+					seenMask |= bit
+					entry := &c.state.mutationsInline[i]
+					if entry.remove {
+						return nil
+					}
+					return fn(key, entry.document)
+				}
+			}
+			return fn(key, document)
+		}
+		if c.state.hasHeap {
+			var visitErr error
+			c.state.heapSnap.Range(func(key string, value vibejson.RawValue) bool {
+				visitErr = visit(key, value.Bytes())
+				return visitErr == nil
+			})
+			if visitErr != nil {
+				return visitErr
+			}
+		} else if c.state.diskSnap != nil {
+			if err := c.state.diskSnap.RangeRaw(func(key, document []byte) error {
+				return visit(byteview.String(key), document)
+			}); err != nil {
+				return facadeError(err)
+			}
+		}
+		for i, key := range c.state.order {
+			if seenMask&(uint8(1)<<uint(i)) != 0 {
+				continue
+			}
+			entry := &c.state.mutationsInline[i]
+			if entry.remove {
+				continue
+			}
+			if err := fn(key, entry.document); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	seen := make(map[string]struct{}, len(c.state.order))
 	visit := func(key string, document []byte) error {
 		if _, ok := seen[key]; ok {
 			return nil
@@ -1097,7 +1654,7 @@ func (c *TxCollection) Range(fn func(key string, document []byte) error) error {
 	}
 	for _, key := range c.state.order {
 		entry := c.state.pending[key]
-		if entry.remove || entry.existed {
+		if entry.remove {
 			continue
 		}
 		if _, ok := seen[key]; ok {
@@ -1121,7 +1678,12 @@ func (c *TxCollection) Run(compiled *query.Query) (query.Result, error) {
 	if err := c.tx.trackCollectionRead(c.state); err != nil {
 		return query.Result{}, err
 	}
-	if len(c.state.pending) == 0 {
+	if c.state.diskSnap == nil && c.state.disk != nil {
+		if err := c.state.ensureDiskSnap(); err != nil {
+			return query.Result{}, err
+		}
+	}
+	if len(c.state.order) == 0 {
 		if c.state.hasHeap {
 			result, err := compiled.Run(query.FromSnapshot(c.state.heapSnap))
 			return result, facadeError(err)
@@ -1132,6 +1694,10 @@ func (c *TxCollection) Run(compiled *query.Query) (query.Result, error) {
 		}
 		result, err := compiled.Run(query.FromSnapshot(store.Snapshot{}))
 		return result, facadeError(err)
+	}
+	if !c.state.overlayBound {
+		c.state.overlaySource.Bind(c.state)
+		c.state.overlayBound = true
 	}
 	if c.state.hasHeap {
 		result, err := compiled.Run(query.FromSnapshotOverlay(
@@ -1175,18 +1741,12 @@ func (c *TxCollection) keyError(key string) error {
 	return nil
 }
 
-func (c *TxCollection) baseExisted(key string) (bool, error) {
-	if entry, ok := c.state.pending[key]; ok {
-		return entry.existed, nil
+func (c *TxCollection) keyPresence(key string) (baseExisted, visible bool, err error) {
+	if entry, ok := c.state.lookupPending(key); ok {
+		return entry.existed, !entry.remove, nil
 	}
-	return c.snapshotHas(key)
-}
-
-func (c *TxCollection) visible(key string) (bool, error) {
-	if entry, ok := c.state.pending[key]; ok {
-		return !entry.remove, nil
-	}
-	return c.snapshotHas(key)
+	existed, err := c.snapshotHas(key)
+	return existed, existed, err
 }
 
 func (c *TxCollection) snapshotHas(key string) (bool, error) {
@@ -1196,6 +1756,14 @@ func (c *TxCollection) snapshotHas(key string) (bool, error) {
 	}
 	if c.state.diskSnap != nil {
 		ok, err := c.state.diskSnap.ContainsKey(byteview.Bytes(key))
+		return ok, facadeError(err)
+	}
+	if c.state.disk != nil {
+		if !c.state.hasBaseGen {
+			c.state.baseGen = c.state.disk.Generation()
+			c.state.hasBaseGen = true
+		}
+		ok, err := c.state.disk.ContainsKey(byteview.Bytes(key))
 		return ok, facadeError(err)
 	}
 	return false, nil
@@ -1208,6 +1776,12 @@ func (t *Tx) trackPointRead(state *txCollectionState, key string) error {
 	if state.readSet != nil {
 		if _, exists := state.readSet[key]; exists {
 			return nil
+		}
+	} else {
+		for _, k := range state.readOrder {
+			if k == key {
+				return nil
+			}
 		}
 	}
 	if !state.readTracked {
@@ -1222,10 +1796,24 @@ func (t *Tx) trackPointRead(state *txCollectionState, key string) error {
 		t.readBytes+bytes > maxSerializableReadBytes {
 		return t.trackCollectionRead(state)
 	}
-	if state.readSet == nil {
-		state.readSet = make(map[string]string)
-	}
 	owned := state.ownKey(key)
+	if state.readSet == nil {
+		if len(state.readOrder) < len(state.readOrderInline) {
+			if state.readOrder == nil {
+				state.readOrder = state.readOrderInline[:0]
+			}
+			state.readOrder = append(state.readOrder, owned)
+			t.readKeys++
+			t.readBytes += bytes
+			return nil
+		}
+		state.readSet = make(map[string]string, len(state.readOrderInline)*2)
+		for _, k := range state.readOrder {
+			state.readSet[k] = k
+		}
+		state.readOrder = append(make([]string, 0, len(state.readOrderInline)*2), state.readOrder...)
+		state.readOrderInline = [txInlineKeys]string{}
+	}
 	state.readSet[owned] = owned
 	state.readOrder = append(state.readOrder, owned)
 	t.readKeys++
@@ -1249,7 +1837,10 @@ func (t *Tx) trackCollectionRead(state *txCollectionState) error {
 	// dependencies are replaced by the coarse marker, so subtracting here would
 	// permit sequential escalations to retain an unbounded number of arenas.
 	state.readSet = nil
-	state.readOrder = nil
+	if len(state.readOrder) > 0 {
+		clear(state.readOrder)
+		state.readOrder = nil
+	}
 	state.coarseRead = true
 	return nil
 }
@@ -1260,7 +1851,7 @@ func (t *Tx) stage(
 	document []byte,
 	remove, existed bool,
 ) error {
-	entry, present := state.pending[key]
+	entry, present := state.lookupPending(key)
 	oldKeyLen := len(key)
 	oldDocLen := 0
 	if present {
@@ -1302,12 +1893,20 @@ func (t *Tx) stage(
 		return fmt.Errorf("%w: bytes", ErrTxTooLarge)
 	}
 
-	wasDirty := state.hasPublishableWrites()
-	willPublish := existed || !remove
+	wasDirty := state.publishableDocs > 0
+	wasPublishable := present && (entry.existed || !entry.remove)
+	entryExisted := existed
 	if present {
-		willPublish = state.entryWouldPublish(existed, remove)
+		entryExisted = entry.existed
 	}
-	if !wasDirty && willPublish && t.dirtyCount+1 > limits.MaxCollections {
+	nowPublishable := entryExisted || !remove
+	pubDelta := 0
+	if !wasPublishable && nowPublishable {
+		pubDelta = 1
+	} else if wasPublishable && !nowPublishable {
+		pubDelta = -1
+	}
+	if !wasDirty && pubDelta > 0 && t.dirtyCount+1 > limits.MaxCollections {
 		return fmt.Errorf("%w: collections", ErrTxTooLarge)
 	}
 
@@ -1316,14 +1915,34 @@ func (t *Tx) stage(
 		// read dependency before staging, so the key is usually already
 		// owned and a second clone is pure waste. A coarse (escalated)
 		// collection has no read set and owns here instead.
-		if owned, ok := state.readSet[key]; ok {
+		if owned, ok := state.lookupReadKey(key); ok {
 			key = owned
 		} else {
 			key = state.ownKey(key)
 		}
-		entry = &txMutation{existed: existed}
-		state.pending[key] = entry
-		state.order = append(state.order, key)
+		if state.pending == nil && len(state.order) < len(state.mutationsInline) {
+			idx := len(state.order)
+			if state.order == nil {
+				state.order = state.orderInline[:0]
+			}
+			state.order = append(state.order, key)
+			entry = &state.mutationsInline[idx]
+			entry.existed = existed
+		} else {
+			if state.pending == nil {
+				state.pending = make(map[string]*txMutation, len(state.mutationsInline)*2)
+				for i, k := range state.order {
+					m := state.mutationsInline[i]
+					state.pending[k] = &m
+					state.mutationsInline[i] = txMutation{}
+				}
+				state.order = append(make([]string, 0, len(state.orderInline)*2), state.order...)
+				state.orderInline = [txInlineKeys]string{}
+			}
+			entry = &txMutation{existed: existed}
+			state.pending[key] = entry
+			state.order = append(state.order, key)
+		}
 	} else {
 		state.stagedBytes -= oldKeyLen + oldDocLen
 		state.stagedDocs--
@@ -1341,7 +1960,8 @@ func (t *Tx) stage(
 	t.stagedDocs++
 	t.stagedBytes += int64(len(key) + len(entry.document))
 
-	nowDirty := state.hasPublishableWrites()
+	state.publishableDocs += pubDelta
+	nowDirty := state.publishableDocs > 0
 	switch {
 	case !wasDirty && nowDirty:
 		t.dirtyCount++
@@ -1351,55 +1971,37 @@ func (t *Tx) stage(
 	return nil
 }
 
-func (s *txCollectionState) entryWouldPublish(existed, remove bool) bool {
-	// After replacing the pending entry for this key, would the collection
-	// still have any publishable write? Conservative: treat a publishable
-	// replacement as dirty; exact recount happens after mutation.
-	if existed || !remove {
-		return true
-	}
-	for _, key := range s.order {
-		entry := s.pending[key]
-		if entry == nil {
-			continue
-		}
-		if !entry.existed && entry.remove {
-			continue
-		}
-		// Another key already keeps the collection dirty.
-		return true
-	}
-	return false
-}
-
-// ownKeyInlineBytes bounds the exact-size clone fast path in ownKey. Keys at
-// or below this size are cloned exactly: one small allocation and no arena
-// retention. The chunk arena's 4KB floor is pure waste for few-key
-// transactions, which previously paid two minimum-size arenas (read tracking
-// plus staging) per key — the top allocator in transaction profiles. Larger
-// keys amortize through the arena as before.
+// ownKeyInlineBytes bounds the exact-size clone fast path in ownKey when the
+// inline key buffer is full. Keys at or below this size are cloned exactly:
+// one small allocation and no 4KB arena retention.
 const ownKeyInlineBytes = 128
 
 func (s *txCollectionState) ownKey(key string) string {
 	if len(key) == 0 {
 		return ""
 	}
+	if s.keyChunk == nil && len(key) <= len(s.keyInline) {
+		s.keyChunk = s.keyInline[:0]
+	}
+	if cap(s.keyChunk)-len(s.keyChunk) >= len(key) {
+		start := len(s.keyChunk)
+		s.keyChunk = append(s.keyChunk, key...)
+		return byteview.String(s.keyChunk[start:len(s.keyChunk):len(s.keyChunk)])
+	}
 	if len(key) <= ownKeyInlineBytes {
 		return strings.Clone(key)
 	}
-	if cap(s.keyChunk)-len(s.keyChunk) < len(key) {
-		if cap(s.keyChunk) != 0 {
-			s.keyChunks = append(s.keyChunks, s.keyChunk)
-		}
-		next := cap(s.keyChunk) * 2
-		if next < 4096 {
-			next = 4096
-		}
-		if next < len(key) {
-			next = len(key)
-		}
-		s.keyChunk = make([]byte, 0, next)
+	if cap(s.keyChunk) > len(s.keyInline) {
+		s.keyChunks = append(s.keyChunks, s.keyChunk)
 	}
+	next := cap(s.keyChunk) * 2
+	if next < 4096 {
+		next = 4096
+	}
+	if next < len(key) {
+		next = len(key)
+	}
+	s.keyChunk = make([]byte, 0, next)
 	start := len(s.keyChunk)
 	s.keyChunk = append(s.keyChunk, key...)
 	return byteview.String(s.keyChunk[start:len(s.keyChunk):len(s.keyChunk)])
@@ -1407,7 +2009,7 @@ func (s *txCollectionState) ownKey(key string) string {
 
 // Lookup, RangeInserts, RangePresent, and LenDelta implement query.FileOverlay.
 func (s *txCollectionState) Lookup(key []byte) (value []byte, present, shadowed bool) {
-	mutation, ok := s.pending[string(key)]
+	mutation, ok := s.lookupPending(byteview.String(key))
 	if !ok {
 		return nil, false, false
 	}
@@ -1418,9 +2020,13 @@ func (s *txCollectionState) Lookup(key []byte) (value []byte, present, shadowed 
 }
 
 func (s *txCollectionState) RangeInserts(visit func(value []byte) error) error {
-	for _, key := range s.order {
-		mutation := s.pending[key]
-		if mutation.existed || mutation.remove {
+	for i, key := range s.order {
+		mutation := s.pendingEntry(i, key)
+		existed := mutation.existed
+		if s.snapGenMismatch && s.diskSnap != nil {
+			existed, _ = s.diskSnap.ContainsKey(byteview.Bytes(key))
+		}
+		if existed || mutation.remove {
 			continue
 		}
 		if err := visit(mutation.document); err != nil {
@@ -1431,8 +2037,8 @@ func (s *txCollectionState) RangeInserts(visit func(value []byte) error) error {
 }
 
 func (s *txCollectionState) RangePresent(visit func(value []byte) error) error {
-	for _, key := range s.order {
-		mutation := s.pending[key]
+	for i, key := range s.order {
+		mutation := s.pendingEntry(i, key)
 		if mutation.remove {
 			continue
 		}
@@ -1445,12 +2051,16 @@ func (s *txCollectionState) RangePresent(visit func(value []byte) error) error {
 
 func (s *txCollectionState) LenDelta() int64 {
 	var delta int64
-	for _, key := range s.order {
-		mutation := s.pending[key]
+	for i, key := range s.order {
+		mutation := s.pendingEntry(i, key)
+		existed := mutation.existed
+		if s.snapGenMismatch && s.diskSnap != nil {
+			existed, _ = s.diskSnap.ContainsKey(byteview.Bytes(key))
+		}
 		switch {
-		case mutation.existed && mutation.remove:
+		case existed && mutation.remove:
 			delta--
-		case !mutation.existed && !mutation.remove:
+		case !existed && !mutation.remove:
 			delta++
 		}
 	}
@@ -1514,10 +2124,7 @@ func (d *Database) armClockForBegin(tx *Tx) {
 	if !d.addTxnHolder() {
 		return
 	}
-	if s.revs == nil {
-		s.revs = make(map[uint64]uint64)
-	}
-	s.revs[tx.beginRev]++
+	s.addLocked(tx.beginRev)
 	tx.clockShard = shard
 	tx.clockInserted = true
 }
@@ -1539,19 +2146,19 @@ func (d *Database) addTxnHolder() bool {
 	}
 }
 
-func (d *Database) removeTxnHolder() {
+func (d *Database) removeTxnHolder() uint64 {
 	for {
 		active := d.txnActiveCount.Load()
 		if active == 0 || active == maxTxnActiveCount {
-			return
+			return active
 		}
 		if d.txnActiveCount.CompareAndSwap(active, active-1) {
-			return
+			return active - 1
 		}
 	}
 }
 
-func (d *Database) finishClock(tx *Tx, published []txPublishedKeys) {
+func (d *Database) finishClock(tx *Tx, dirty []*txCollectionState) {
 	// This transaction is one active holder. If it is the only holder, a future
 	// Begin necessarily captures its already-published storage state and no
 	// logical history needs to be materialized.
@@ -1559,29 +2166,26 @@ func (d *Database) finishClock(tx *Tx, published []txPublishedKeys) {
 	// Recording precedes unregistration: a concurrent validator can only rely
 	// on this publication's history if the overlap gate observed this
 	// transaction as active, so the record must land while it still counts.
-	if published != nil && d.txnActiveCount.Load() > 1 {
-		d.recordPublished(published)
+	if len(dirty) != 0 && d.txnActiveCount.Load() > 1 {
+		d.recordPublishedStates(dirty)
 	}
 	if !tx.clockArmed {
 		return
 	}
 	tx.clockArmed = false
+	var remaining uint64
 	if tx.clockInserted {
 		tx.clockInserted = false
 		d.clockMu.RLock()
 		s := &d.txnActive[tx.clockShard]
 		s.mu.Lock()
-		if n := s.revs[tx.beginRev]; n <= 1 {
-			delete(s.revs, tx.beginRev)
-		} else {
-			s.revs[tx.beginRev] = n - 1
-		}
-		d.removeTxnHolder()
+		s.removeLocked(tx.beginRev)
+		remaining = d.removeTxnHolder()
 		s.mu.Unlock()
 		// Only the oldest holder can advance the oldest bound, so only it
-		// pays for a rescan. A stale-low hint merely retains more history
-		// (bounded by HistoryKeys/Floor), never less.
-		if !d.txnClockSaturated.Load() && tx.beginRev <= d.txnOldestHint.Load() {
+		// pays for a rescan. Skip the 64-shard scan when we were the last
+		// holder: quiesceClock immediately advances the hint below.
+		if remaining != 0 && !d.txnClockSaturated.Load() && tx.beginRev <= d.txnOldestHint.Load() {
 			d.refreshOldestHint()
 		}
 		d.clockMu.RUnlock()
@@ -1612,11 +2216,7 @@ func (d *Database) refreshOldestHint() {
 	for i := range d.txnActive {
 		s := &d.txnActive[i]
 		s.mu.Lock()
-		for rev := range s.revs {
-			if rev < min {
-				min = rev
-			}
-		}
+		min = s.minRevLocked(min)
 		s.mu.Unlock()
 	}
 	d.txnOldestHint.Store(min)
@@ -1629,13 +2229,19 @@ func (d *Database) refreshOldestHint() {
 func (d *Database) quiesceClock() {
 	if hook := d.testBeforeClockQuiesce; hook != nil {
 		hook()
+	} else if d.txnHistoriesCount.Load() == 0 &&
+		d.txnHistoryFloor.Load() == 0 &&
+		d.txnOldestHint.Load() == d.txnRevision.Load() {
+		return
 	}
 	d.clockMu.Lock()
 	defer d.clockMu.Unlock()
 	if d.txnActiveCount.Load() != 0 {
 		return
 	}
-	d.clearHistories()
+	if d.txnHistoriesCount.Load() != 0 {
+		d.clearHistories()
+	}
 	d.txnHistoryFloor.Store(0)
 	d.txnOldestHint.Store(d.txnRevision.Load())
 }
@@ -1677,7 +2283,9 @@ func (d *Database) recordClockKey(name, key string) {
 		return
 	}
 	if value, exists := d.txnHistories.Load(name); exists {
-		value.(*txnclock.ExternalHistory).RecordAt(revision, d.oldestTxnHistoryRevision(), []string{key})
+		var single [1]string
+		single[0] = key
+		value.(*txnclock.ExternalHistory).RecordUniqueAt(revision, d.oldestTxnHistoryRevision(), single[:])
 		d.clockMu.RUnlock()
 		return
 	}
@@ -1691,19 +2299,31 @@ func (d *Database) recordClockKey(name, key string) {
 	if history == nil {
 		return
 	}
-	history.RecordAt(revision, d.oldestTxnHistoryRevision(), []string{key})
+	var single [1]string
+	single[0] = key
+	history.RecordUniqueAt(revision, d.oldestTxnHistoryRevision(), single[:])
 }
 
-func (d *Database) recordPublished(published []txPublishedKeys) {
+func (d *Database) recordPublishedStates(dirty []*txCollectionState) {
+	hasAny := false
+	for _, state := range dirty {
+		if state.publishableDocs > 0 {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return
+	}
 	revision, ok := d.nextTxnRevision()
 	if !ok {
 		return
 	}
 	d.clockMu.RLock()
 	missing := false
-	for i := range published {
-		if len(published[i].keys) != 0 {
-			if _, exists := d.txnHistories.Load(published[i].name); !exists {
+	for _, state := range dirty {
+		if state.publishableDocs > 0 {
+			if _, exists := d.txnHistories.Load(state.name); !exists {
 				missing = true
 				break
 			}
@@ -1720,26 +2340,41 @@ func (d *Database) recordPublished(published []txPublishedKeys) {
 	// whole publication is dropped (floor set, histories cleared), so a
 	// partial record can never strand a validator with half a publication's
 	// dependencies.
-	type pendingRecord struct {
-		history *txnclock.ExternalHistory
-		keys    []string
-	}
-	pending := make([]pendingRecord, 0, len(published))
-	for i := range published {
-		if len(published[i].keys) == 0 {
+	var historiesBuf [16]*txnclock.ExternalHistory
+	histories := historiesBuf[:0]
+	for _, state := range dirty {
+		if state.publishableDocs == 0 {
+			histories = append(histories, nil)
 			continue
 		}
-		history := d.historyForRecordLocked(published[i].name)
+		history := d.historyForRecordLocked(state.name)
 		if history == nil {
 			return
 		}
-		pending = append(pending, pendingRecord{history: history, keys: published[i].keys})
+		histories = append(histories, history)
 	}
 	// The caller holds every dirty collection's fence, so each record lands
 	// while concurrent validators of that collection are excluded.
 	oldest := d.oldestTxnHistoryRevision()
-	for _, p := range pending {
-		p.history.RecordUniqueAt(revision, oldest, p.keys)
+	var keysBuf [64]string
+	for idx, state := range dirty {
+		history := histories[idx]
+		if history == nil {
+			continue
+		}
+		if state.publishableDocs == len(state.order) {
+			history.RecordUniqueAt(revision, oldest, state.order)
+			continue
+		}
+		keys := keysBuf[:0]
+		for i, key := range state.order {
+			entry := state.pendingEntry(i, key)
+			if !entry.existed && entry.remove {
+				continue
+			}
+			keys = append(keys, key)
+		}
+		history.RecordUniqueAt(revision, oldest, keys)
 	}
 }
 
@@ -1770,8 +2405,8 @@ func (d *Database) historyForRecordLocked(name string) *txnclock.ExternalHistory
 		return nil
 	}
 	history := &txnclock.ExternalHistory{}
-	d.txnHistories.Store(name, history)
 	d.txnHistoriesCount.Add(1)
+	d.txnHistories.Store(name, history)
 	return history
 }
 
@@ -1807,7 +2442,7 @@ func (d *Database) txnActiveEntriesForTest() int {
 	for i := range d.txnActive {
 		s := &d.txnActive[i]
 		s.mu.Lock()
-		total += len(s.revs)
+		total += s.entriesLocked()
 		s.mu.Unlock()
 	}
 	return total
@@ -1821,56 +2456,71 @@ func (d *Database) txnOldestScannedForTest() uint64 {
 	for i := range d.txnActive {
 		s := &d.txnActive[i]
 		s.mu.Lock()
-		for rev := range s.revs {
-			if rev < min {
-				min = rev
-			}
-		}
+		min = s.minRevLocked(min)
 		s.mu.Unlock()
 	}
 	return min
 }
 
-func (d *Database) enterUpdateClosure() error {
+func (d *Database) enterUpdateClosure() (uint64, error) {
 	id := goroutineID()
-	depthAny, _ := d.updateDepth.Load(id)
-	depth, _ := depthAny.(int)
-	if depth > 0 {
-		return ErrTxNested
+	shard := &d.updateDepth[id&(updateClosureShardCount-1)]
+	shard.mu.Lock()
+	for i := range shard.active {
+		if shard.active[i].goid == id {
+			shard.mu.Unlock()
+			return 0, ErrTxNested
+		}
 	}
-	d.updateDepth.Store(id, depth+1)
-	return nil
+	if shard.active == nil {
+		shard.active = shard.inline[:0]
+	}
+	shard.active = append(shard.active, updateDepthEntry{goid: id, depth: 1})
+	shard.mu.Unlock()
+	return id, nil
 }
 
-func (d *Database) leaveUpdateClosure() {
-	id := goroutineID()
-	depthAny, _ := d.updateDepth.Load(id)
-	depth, _ := depthAny.(int)
-	if depth <= 1 {
-		d.updateDepth.Delete(id)
-		return
+func (d *Database) leaveUpdateClosure(id uint64) {
+	shard := &d.updateDepth[id&(updateClosureShardCount-1)]
+	shard.mu.Lock()
+	for i := range shard.active {
+		if shard.active[i].goid == id {
+			if shard.active[i].depth > 1 {
+				shard.active[i].depth--
+			} else {
+				last := len(shard.active) - 1
+				shard.active[i] = shard.active[last]
+				shard.active[last] = updateDepthEntry{}
+				shard.active = shard.active[:last]
+				if len(shard.active) == 0 && cap(shard.active) > len(shard.inline) {
+					shard.active = shard.inline[:0]
+				}
+			}
+			break
+		}
 	}
-	d.updateDepth.Store(id, depth-1)
+	shard.mu.Unlock()
 }
 
 func goroutineID() uint64 {
-	var buf [64]byte
-	n := runtime.Stack(buf[:], false)
+	buf := goroutineIDBufPool.Get().(*[64]byte)
+	n := runtime.Stack(buf[:32], false)
 	// "goroutine 123 ["
-	s := byteview.String(buf[:n])
-	const prefix = "goroutine "
-	if !strings.HasPrefix(s, prefix) {
-		return 0
-	}
-	s = s[len(prefix):]
 	var id uint64
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < '0' || c > '9' {
-			break
+	const prefix = "goroutine "
+	if n > len(prefix) &&
+		buf[0] == 'g' && buf[1] == 'o' && buf[2] == 'r' && buf[3] == 'o' &&
+		buf[4] == 'u' && buf[5] == 't' && buf[6] == 'i' && buf[7] == 'n' &&
+		buf[8] == 'e' && buf[9] == ' ' {
+		for i := len(prefix); i < n; i++ {
+			c := buf[i]
+			if c < '0' || c > '9' {
+				break
+			}
+			id = id*10 + uint64(c-'0')
 		}
-		id = id*10 + uint64(c-'0')
 	}
+	goroutineIDBufPool.Put(buf)
 	return id
 }
 
