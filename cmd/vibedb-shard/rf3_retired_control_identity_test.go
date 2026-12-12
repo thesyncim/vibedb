@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replicaaction"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -33,8 +34,8 @@ func rf3RetiredManifestFixture(t *testing.T, count int) (rf3Manifest, []replicaa
 			Distribution: intent.Distribution, Shard: intent.Shard, AllocationGeneration: intent.AllocationGeneration,
 			LogID: [16]byte{byte(index + 1)},
 		}, binding, "docs", strings.Repeat("a", 64), "/id", sqldriver.ReplicatedShardStoreLimits{
-			MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20, MaxBatchDocuments: 64,
-			MaxBatchBytes: replication.MaxCommandBytes + 64*256,
+			MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20, MaxBatchDocuments: replicatedstate.MaxDistinctMutations,
+			MaxBatchBytes: replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*replication.MaxMutationKeyBytes,
 		})
 		if err != nil {
 			t.Fatal(err)

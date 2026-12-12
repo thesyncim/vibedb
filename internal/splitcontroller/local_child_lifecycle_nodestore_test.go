@@ -175,7 +175,7 @@ func newStagedSplitChildFixture(t *testing.T, salt byte) stagedSplitChildFixture
 	applyOpts := sqldriver.ReplicatedApplyOptions{
 		MaxSessions: 4,
 		RetryWindow: 8,
-		TxnLimits:   durable.TxnLimits{MaxCollections: 16, MaxDocuments: 256, MaxBytes: 64 << 20},
+		TxnLimits:   durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format:        sqldriver.ReplicatedPlacementProfileFormat,
 			ShardKey:      "/tenant",

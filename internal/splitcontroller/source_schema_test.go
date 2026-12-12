@@ -8,6 +8,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/splitcapture"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
@@ -179,7 +180,7 @@ func bindProjectionSourceAndChildSchemas(t testing.TB, source *gateway.Replicate
 			OwnershipEpoch: command.OwnershipEpoch, SchemaGeneration: command.SchemaGeneration, RoutingVersion: command.RoutingVersion, RouteGeneration: command.RouteGeneration}}
 	base, err := sqldriver.NewReplicatedChildShardStoreIdentity(sqldriver.ShardStoreIdentity{Distribution: source.Distribution,
 		Shard: source.Shard, AllocationGeneration: source.AllocationGeneration, LogID: testID(99)}, binding, "docs", fmt.Sprintf("%064x", 11), "/tenant",
-		sqldriver.ReplicatedShardStoreLimits{MaxKeyBytes: 256, MaxDocumentBytes: 1 << 20, MaxBatchDocuments: 64, MaxBatchBytes: 16<<20 + 64*256})
+		sqldriver.ReplicatedShardStoreLimits{MaxKeyBytes: 256, MaxDocumentBytes: 1 << 20, MaxBatchDocuments: replicatedstate.MaxDistinctMutations, MaxBatchBytes: replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*replication.MaxMutationKeyBytes})
 	if err != nil {
 		t.Fatal(err)
 	}

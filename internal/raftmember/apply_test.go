@@ -22,7 +22,7 @@ func testApplyOptions() sqldriver.ReplicatedApplyOptions {
 		RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{
 			MaxCollections: 16,
-			MaxDocuments:   256,
+			MaxDocuments:   4 * replicatedstate.MaxDistinctMutations,
 			MaxBytes:       384 << 20,
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{

@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -43,7 +44,7 @@ func testRF3DynamicTemplateFixture(t *testing.T) rf3DynamicTemplateFixture {
 		Shard: "child", AllocationGeneration: 8, OwnershipEpoch: 1,
 		Leaders: []distribution.EndpointID{"child-native-1", "child-native-2", "child-native-3"},
 	}
-	limits := durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 64 << 20}
+	limits := durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20}
 	registry := rf3ManifestSplitChildRegistry{
 		Root: filepath.Join(root, "split-children"), MaxOperations: maxRF3SplitChildOperations,
 		StageCheckpointBytes: 64 << 20, Table: "docs", CreateTable: "CREATE TABLE docs (PRIMARY KEY (id))",
@@ -86,7 +87,8 @@ func testRF3DynamicTemplateFixture(t *testing.T) rf3DynamicTemplateFixture {
 		sqlIdentity, err := sqldriver.NewReplicatedChildShardStoreIdentity(sqldriver.ShardStoreIdentity{
 			Distribution: "orders", Shard: "child", AllocationGeneration: 8, LogID: [16]byte{byte(60 + index)},
 		}, binding, "docs", strings.Repeat(number, 64), "/id", sqldriver.ReplicatedShardStoreLimits{
-			MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20, MaxBatchDocuments: 64, MaxBatchBytes: replication.MaxCommandBytes + 64*256,
+			MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20, MaxBatchDocuments: replicatedstate.MaxDistinctMutations,
+			MaxBatchBytes: replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*replication.MaxMutationKeyBytes,
 		})
 		if err != nil {
 			t.Fatal(err)
