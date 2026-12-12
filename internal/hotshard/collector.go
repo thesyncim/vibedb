@@ -53,6 +53,12 @@ type Collector struct {
 	sequence          uint64
 	pending           *gateway.ReplicatedPressureRecord
 	poisoned          bool
+
+	// Reusable per-publish scratch buffers eliminate O(N) Sketch and node-index
+	// heap churn on every rotation at 500-range scale.
+	scratchSketch   autosplit.Sketch
+	nodeByEndpoint  map[distribution.EndpointID]int
+	nodeByIdentity  map[rafttransport.NodeID]int
 }
 
 func NewCollector(
@@ -72,15 +78,51 @@ func NewCollector(
 		entries:           make([]collectorEntry, 0, len(descriptors)),
 		bySource:          make(map[autosplit.SourceIdentity]int, len(descriptors)),
 		endpointNodes:     make(map[distribution.EndpointID]rafttransport.NodeID, len(descriptors)*gateway.ServingReplicaCount)}
+	bucketBitsByDist := make(map[distribution.DistributionName]uint8, catalog.DistributionCount())
+	for ordinal := 0; ordinal < catalog.DistributionCount(); ordinal++ {
+		if spec, found := catalog.DistributionAt(ordinal); found {
+			bucketBitsByDist[spec.Name] = spec.EffectiveBucketBits()
+		}
+	}
+	type shardAllocKey struct {
+		shard      distribution.ShardID
+		allocation distribution.ShardAllocationGeneration
+	}
+	manifestIndex := make(map[distribution.DistributionName]map[shardAllocKey]int, len(bucketBitsByDist))
 	for _, descriptor := range descriptors {
 		for _, replica := range descriptor.Replicas {
 			if !collector.bindReplicaEndpoints(replica) {
 				return nil, ErrInvalidPressureCut
 			}
 		}
-		source, leader, ok := sourceForDescriptor(catalog, descriptor)
-		if !ok {
+		manifest, ok := catalog.Manifest(descriptor.Distribution)
+		if !ok || descriptor.Group == (raftmember.GroupKey{}) {
 			return nil, ErrInvalidPressureCut
+		}
+		byShard, cached := manifestIndex[descriptor.Distribution]
+		if !cached {
+			byShard = make(map[shardAllocKey]int, manifest.ShardCount())
+			for ordinal := 0; ordinal < manifest.ShardCount(); ordinal++ {
+				if metadata, found := manifest.ShardMetadataAt(ordinal); found {
+					byShard[shardAllocKey{shard: metadata.ID, allocation: metadata.AllocationGeneration}] = ordinal
+				}
+			}
+			manifestIndex[descriptor.Distribution] = byShard
+		}
+		ordinal, found := byShard[shardAllocKey{shard: descriptor.Shard, allocation: descriptor.AllocationGeneration}]
+		bucketBits := bucketBitsByDist[descriptor.Distribution]
+		if !found || bucketBits == 0 {
+			return nil, ErrInvalidPressureCut
+		}
+		metadata, metaOK := manifest.ShardMetadataAt(ordinal)
+		leader, leaderOK := manifest.ShardLeaderAt(ordinal, 0)
+		if !metaOK || !leaderOK {
+			return nil, ErrInvalidPressureCut
+		}
+		source := autosplit.SourceIdentity{
+			Distribution: descriptor.Distribution, Shard: descriptor.Shard,
+			AllocationGeneration: descriptor.AllocationGeneration, Range: metadata.Range,
+			BucketBits: bucketBits, RoutingVersion: manifest.Version(), OwnershipEpoch: metadata.Epoch,
 		}
 		recorder, err := autosplit.NewRecorder(source, firstSequence, lanes)
 		if err != nil {
@@ -121,38 +163,6 @@ func (collector *Collector) bindReplicaEndpoints(replica gateway.ReplicatedRepli
 		collector.endpointNodes[endpoint] = replica.Node
 	}
 	return true
-}
-
-func sourceForDescriptor(
-	catalog *gateway.Snapshot, descriptor gateway.ReplicatedShardDescriptor,
-) (autosplit.SourceIdentity, distribution.EndpointID, bool) {
-	manifest, ok := catalog.Manifest(descriptor.Distribution)
-	if !ok || descriptor.Group == (raftmember.GroupKey{}) {
-		return autosplit.SourceIdentity{}, "", false
-	}
-	var bucketBits uint8
-	for ordinal := 0; ordinal < catalog.DistributionCount(); ordinal++ {
-		spec, found := catalog.DistributionAt(ordinal)
-		if found && spec.Name == descriptor.Distribution {
-			bucketBits = spec.EffectiveBucketBits()
-			break
-		}
-	}
-	for ordinal := 0; ordinal < manifest.ShardCount(); ordinal++ {
-		metadata, found := manifest.ShardMetadataAt(ordinal)
-		if found && metadata.ID == descriptor.Shard &&
-			metadata.AllocationGeneration == descriptor.AllocationGeneration {
-			leader, leaderOK := manifest.ShardLeaderAt(ordinal, 0)
-			if !leaderOK {
-				return autosplit.SourceIdentity{}, "", false
-			}
-			return autosplit.SourceIdentity{Distribution: descriptor.Distribution,
-				Shard: descriptor.Shard, AllocationGeneration: descriptor.AllocationGeneration,
-				Range: metadata.Range, BucketBits: bucketBits,
-				RoutingVersion: manifest.Version(), OwnershipEpoch: metadata.Epoch}, leader, bucketBits != 0
-		}
-	}
-	return autosplit.SourceIdentity{}, "", false
 }
 
 // ObservePressure implements gateway.PressureObserver. Exact single-bucket
@@ -279,9 +289,10 @@ func (collector *Collector) rotate(nodes []topologyscheduler.NodeCapacity) (View
 		AuthorityRevision: collector.sequence,
 		Reports:           make([]Report, len(collector.entries)),
 		Nodes:             slices.Clone(nodes)}
+	collector.indexRotateNodes(view.Nodes)
 	for index := range collector.entries {
 		entry := &collector.entries[index]
-		window, err := entry.recorder.Rotate(collector.sequence + 1)
+		window, err := entry.recorder.RotateInto(collector.sequence+1, &collector.scratchSketch)
 		if err != nil {
 			return View{}, errors.Join(err, ErrInvalidPressureCut)
 		}
@@ -294,13 +305,72 @@ func (collector *Collector) rotate(nodes []topologyscheduler.NodeCapacity) (View
 		view.Reports[index] = Report{Group: entry.group,
 			Recommendation: autosplit.Recommend(window, capacities, collector.policy),
 			Demand:         demand, MigrationBytes: migration}
-		if !collector.addNodeDemand(view.Nodes, entry.leader, demand) {
+		if !collector.addIndexedNodeDemand(view.Nodes, entry.leader, demand) {
 			return View{}, fmt.Errorf("%w: leader endpoint %q of %s/%s resolves to no single capacity node",
 				ErrInvalidPressureCut, entry.leader, entry.source.Distribution, entry.source.Shard)
 		}
 	}
 	collector.sequence++
 	return view, nil
+}
+
+const ambiguousNodeIndex = -1
+
+func (collector *Collector) indexRotateNodes(nodes []topologyscheduler.NodeCapacity) {
+	if collector.nodeByEndpoint == nil {
+		collector.nodeByEndpoint = make(map[distribution.EndpointID]int, len(nodes))
+	} else {
+		clear(collector.nodeByEndpoint)
+	}
+	if collector.nodeByIdentity == nil {
+		collector.nodeByIdentity = make(map[rafttransport.NodeID]int, len(nodes))
+	} else {
+		clear(collector.nodeByIdentity)
+	}
+	for index := range nodes {
+		endpoint := nodes[index].Endpoint
+		if _, exists := collector.nodeByEndpoint[endpoint]; !exists {
+			collector.nodeByEndpoint[endpoint] = index
+		}
+		if identity, found := collector.endpointNodes[endpoint]; found && identity != (rafttransport.NodeID{}) {
+			if _, exists := collector.nodeByIdentity[identity]; exists {
+				collector.nodeByIdentity[identity] = ambiguousNodeIndex
+			} else {
+				collector.nodeByIdentity[identity] = index
+			}
+		}
+	}
+}
+
+func (collector *Collector) addIndexedNodeDemand(
+	nodes []topologyscheduler.NodeCapacity,
+	endpoint distribution.EndpointID,
+	demand autosplit.CapacityVector,
+) bool {
+	if idx, found := collector.nodeByEndpoint[endpoint]; found {
+		addDemandAt(&nodes[idx], demand)
+		return true
+	}
+	identity, found := collector.endpointNodes[endpoint]
+	if !found || identity == (rafttransport.NodeID{}) {
+		return false
+	}
+	idx, ok := collector.nodeByIdentity[identity]
+	if !ok || idx == ambiguousNodeIndex {
+		return false
+	}
+	addDemandAt(&nodes[idx], demand)
+	return true
+}
+
+func addDemandAt(node *topologyscheduler.NodeCapacity, demand autosplit.CapacityVector) {
+	for resource := range autosplit.ResourceCount {
+		if demand[resource] > ^uint64(0)-node.Used[resource] {
+			node.Used[resource] = ^uint64(0)
+		} else {
+			node.Used[resource] += demand[resource]
+		}
+	}
 }
 
 // Multiple Raft groups may name different endpoint aliases on the same

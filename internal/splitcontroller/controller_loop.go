@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/shardcontrol"
 )
 
@@ -31,6 +32,12 @@ type ControllerPass struct {
 	// changed after execution. Remote trigger passes cannot observe this value.
 	Progressed uint16
 	Completed  uint16
+	// BackoffSkipped counts operations skipped this pass due to exponential
+	// failure backoff.
+	BackoffSkipped uint16
+	// BudgetDeferred counts operations deferred this pass by the cluster/table
+	// split concurrency budget or foreground pressure pause.
+	BudgetDeferred uint16
 	// Barriers counts operations that waited this pass, by reason. A barrier
 	// is neither triggered nor progressed, even when it records its reason.
 	Barriers [BarrierReasonCount]uint16
@@ -100,9 +107,14 @@ func RunDirectControllerPass(
 		return ControllerPass{}, errors.Join(err, ErrControllerTrigger)
 	}
 	pass := ControllerPass{Discovered: uint16(len(ids))}
+	passNum, backoffEnabled, budget := controller.beginDirectPass(ids)
 	for _, id := range ids {
 		if cause := context.Cause(ctx); cause != nil {
 			return pass, errors.Join(pass.err(), cause)
+		}
+		if backoffEnabled && controller.isBackedOff(id, passNum) {
+			pass.BackoffSkipped++
+			continue
 		}
 		record, readErr := directory.ReadOperation(ctx, id)
 		if errors.Is(readErr, gateway.ErrReplicatedOperationMissing) {
@@ -112,7 +124,11 @@ func RunDirectControllerPass(
 			return pass, errors.Join(pass.err(), cause)
 		}
 		if readErr != nil || record.ID != id || !record.Valid() {
-			pass.fault(id, errors.Join(readErr, ErrControllerTrigger))
+			err := errors.Join(readErr, ErrControllerTrigger)
+			pass.fault(id, err)
+			if backoffEnabled {
+				controller.recordOpOutcome(id, passNum, err)
+			}
 			continue
 		}
 		// The shared directory also carries schema, move, and backup witnesses.
@@ -122,6 +138,15 @@ func RunDirectControllerPass(
 		if record.Kind != gateway.ReplicatedOperationSplit {
 			continue
 		}
+		var lease *migrationbudget.ScopeLease
+		if budget != nil {
+			var budgetErr error
+			lease, budgetErr = budget.TryAcquireSplit(splitRecordBudgetKey(record))
+			if budgetErr != nil {
+				pass.BudgetDeferred++
+				continue
+			}
+		}
 		// The controller may publish a new operation record while it executes.
 		// Keep an owned snapshot because some directory implementations may
 		// reuse decoded byte storage on their next read.
@@ -129,12 +154,21 @@ func RunDirectControllerPass(
 		before.Intent = bytes.Clone(record.Intent)
 		before.Execution = bytes.Clone(record.Execution)
 		decision, executeErr := controller.ExecuteReplicatedOperation(ctx, id)
+		if lease != nil {
+			lease.Release()
+		}
 		if cause := context.Cause(ctx); cause != nil {
 			return pass, errors.Join(pass.err(), cause)
 		}
 		if executeErr != nil {
 			pass.fault(id, executeErr)
+			if backoffEnabled {
+				controller.recordOpOutcome(id, passNum, executeErr)
+			}
 			continue
+		}
+		if backoffEnabled {
+			controller.recordOpOutcome(id, passNum, nil)
 		}
 		if decision.Waiting() {
 			if decision.Barrier < BarrierReasonCount {
@@ -290,4 +324,18 @@ func RunControllerPass(
 	return pass, pass.err()
 }
 
-const maxControllerPassOperations = 64
+func splitRecordBudgetKey(record gateway.ReplicatedOperationRecord) string {
+	// Extract the distribution key from canonical JSON without full unmarshal
+	// when possible; fall back to a constant scope so non-JSON test fixtures
+	// remain bounded by the cluster concurrency cap.
+	const marker = `"distribution":"`
+	if idx := bytes.Index(record.Intent, []byte(marker)); idx >= 0 {
+		rest := record.Intent[idx+len(marker):]
+		if end := bytes.IndexByte(rest, '"'); end > 0 && end <= 256 {
+			return string(rest[:end])
+		}
+	}
+	return "split-direct"
+}
+
+const maxControllerPassOperations = 512

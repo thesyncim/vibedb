@@ -7,8 +7,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/shardcontrol"
 	vibejson "github.com/thesyncim/vibejson"
@@ -77,6 +79,11 @@ func AppendReconcileTrigger(
 	}, nil
 }
 
+type splitOpBackoff struct {
+	nextPass uint64
+	failures uint8
+}
+
 // ControllerService is the gateway-local replicated split controller. Catalog
 // reads/publication remain in the catalog RF3 authority; shard processes expose
 // only observation, artifact/tail data, and idempotent fenced actions.
@@ -88,6 +95,108 @@ type ControllerService struct {
 	gateway   GatewaySplitActionExecutor
 	preparer  CommittedPlanPreparer
 	owners    SourceOwnerRestorer
+
+	guardMu           sync.Mutex
+	backoffBasePasses uint32
+	backoffMaxPasses  uint32
+	passCounter       uint64
+	opBackoff         map[[32]byte]splitOpBackoff
+	budget            *migrationbudget.ConcurrencyBudget
+}
+
+// SetFailureBackoff enables capped exponential pass-based backoff on failing
+// split operations in RunDirectControllerPass so a persistently failing split
+// does not retry in a tight storm loop while healthy splits continue advancing.
+// Passing basePasses==0 disables failure backoff.
+func (service *ControllerService) SetFailureBackoff(basePasses, maxPasses uint32) {
+	if service == nil {
+		return
+	}
+	service.guardMu.Lock()
+	service.backoffBasePasses = basePasses
+	if basePasses > 0 && maxPasses < basePasses {
+		maxPasses = max(basePasses*16, 32)
+	}
+	service.backoffMaxPasses = maxPasses
+	if basePasses == 0 {
+		clear(service.opBackoff)
+	}
+	service.guardMu.Unlock()
+}
+
+// SetConcurrencyBudget attaches a cluster/table concurrency budget enforced
+// during RunDirectControllerPass to prevent split storms and respect foreground
+// pressure pauses.
+func (service *ControllerService) SetConcurrencyBudget(budget *migrationbudget.ConcurrencyBudget) {
+	if service == nil {
+		return
+	}
+	service.guardMu.Lock()
+	service.budget = budget
+	service.guardMu.Unlock()
+}
+
+func (service *ControllerService) beginDirectPass(activeIDs [][32]byte) (passNum uint64, backoffEnabled bool, budget *migrationbudget.ConcurrencyBudget) {
+	service.guardMu.Lock()
+	defer service.guardMu.Unlock()
+	budget = service.budget
+	if service.backoffBasePasses == 0 {
+		return 0, false, budget
+	}
+	service.passCounter++
+	passNum = service.passCounter
+	if len(service.opBackoff) > 0 {
+		active := make(map[[32]byte]struct{}, len(activeIDs))
+		for _, id := range activeIDs {
+			active[id] = struct{}{}
+		}
+		for id := range service.opBackoff {
+			if _, stillPresent := active[id]; !stillPresent {
+				delete(service.opBackoff, id)
+			}
+		}
+	}
+	return passNum, true, budget
+}
+
+func (service *ControllerService) isBackedOff(id [32]byte, passNum uint64) bool {
+	service.guardMu.Lock()
+	defer service.guardMu.Unlock()
+	st, exists := service.opBackoff[id]
+	return exists && passNum < st.nextPass
+}
+
+func (service *ControllerService) recordOpOutcome(id [32]byte, passNum uint64, err error) {
+	service.guardMu.Lock()
+	defer service.guardMu.Unlock()
+	if service.backoffBasePasses == 0 {
+		return
+	}
+	if err == nil {
+		delete(service.opBackoff, id)
+		return
+	}
+	if service.opBackoff == nil {
+		service.opBackoff = make(map[[32]byte]splitOpBackoff)
+	}
+	st := service.opBackoff[id]
+	if st.failures < 16 {
+		st.failures++
+	}
+	delay := uint64(service.backoffBasePasses)
+	ceiling := uint64(service.backoffMaxPasses)
+	for step := uint8(1); step < st.failures && delay < ceiling; step++ {
+		if delay > ceiling-delay {
+			delay = ceiling
+			break
+		}
+		delay <<= 1
+	}
+	if delay > ceiling {
+		delay = ceiling
+	}
+	st.nextPass = passNum + delay
+	service.opBackoff[id] = st
 }
 
 // ExecuteReplicatedOperation reconstructs and advances one operation directly

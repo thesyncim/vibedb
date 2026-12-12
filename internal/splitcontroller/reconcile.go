@@ -542,14 +542,7 @@ func reconstructSourceManifest(split *autosplit.SplitPlan) (*distribution.Manife
 		return nil, ErrInvalidPlan
 	}
 	target := split.Manifest()
-	start := -1
-	for ordinal := 0; ordinal < target.ShardCount(); ordinal++ {
-		metadata, ok := target.ShardMetadataAt(ordinal)
-		if ok && metadata.Range.Start == split.Source.Range.Start {
-			start = ordinal
-			break
-		}
-	}
+	start := findShardStartOrdinal(target, split.Source.Range.Start)
 	if start < 0 || start+int(split.ChildCount) > target.ShardCount() {
 		return nil, ErrTopologyConflict
 	}
@@ -589,6 +582,29 @@ func reconstructSourceManifest(split *autosplit.SplitPlan) (*distribution.Manife
 		return nil, errors.Join(ErrTopologyConflict, err)
 	}
 	return source, nil
+}
+
+// findShardStartOrdinal locates the shard starting at startPoint using O(log N)
+// binary search over the manifest's sorted non-overlapping ranges.
+func findShardStartOrdinal(manifest *distribution.Manifest, startPoint distribution.KeyspacePoint) int {
+	lo, hi := 0, manifest.ShardCount()
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		metadata, ok := manifest.ShardMetadataAt(mid)
+		if !ok {
+			return -1
+		}
+		cmp := distribution.ComparePoints(metadata.Range.Start, startPoint)
+		switch {
+		case cmp == 0:
+			return mid
+		case cmp < 0:
+			lo = mid + 1
+		default:
+			hi = mid
+		}
+	}
+	return -1
 }
 
 // CatalogGeneration returns the exact source generation and its only valid

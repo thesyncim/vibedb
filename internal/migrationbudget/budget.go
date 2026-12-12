@@ -104,6 +104,15 @@ type PressureConfig struct {
 	// CPU. Both zero disables it.
 	HighSchedulingNanos   uint64
 	SevereSchedulingNanos uint64
+	// HighDiskPPM and SevereDiskPPM bound disk utilization before migration
+	// downshifts and pauses new heavyweight phases. Both zero disables disk
+	// headroom gating.
+	HighDiskPPM   uint32
+	SevereDiskPPM uint32
+	// HighMemoryPPM and SevereMemoryPPM bound memory utilization before
+	// migration downshifts and pauses. Both zero disables memory gating.
+	HighMemoryPPM   uint32
+	SevereMemoryPPM uint32
 }
 
 // DefaultPressureConfig keeps migration responsive to a saturated node log
@@ -125,6 +134,10 @@ func DefaultPressureConfig() PressureConfig {
 		// microseconds; a p99 in the milliseconds means cores are oversubscribed.
 		HighSchedulingNanos:   uint64(5 * time.Millisecond),
 		SevereSchedulingNanos: uint64(20 * time.Millisecond),
+		HighDiskPPM:           800_000,
+		SevereDiskPPM:         900_000,
+		HighMemoryPPM:         800_000,
+		SevereMemoryPPM:       900_000,
 	}
 }
 
@@ -186,7 +199,11 @@ func (config PressureConfig) validate() error {
 		config.RecoveryStepPPM == 0 || config.RecoveryStepPPM > pressureScaleMax ||
 		config.MinimumScalePPM == 0 || config.MinimumScalePPM > pressureScaleMax ||
 		(config.HighSchedulingNanos == 0) != (config.SevereSchedulingNanos == 0) ||
-		config.SevereSchedulingNanos < config.HighSchedulingNanos {
+		config.SevereSchedulingNanos < config.HighSchedulingNanos ||
+		(config.HighDiskPPM == 0) != (config.SevereDiskPPM == 0) ||
+		config.SevereDiskPPM < config.HighDiskPPM || config.SevereDiskPPM > pressureScaleMax ||
+		(config.HighMemoryPPM == 0) != (config.SevereMemoryPPM == 0) ||
+		config.SevereMemoryPPM < config.HighMemoryPPM || config.SevereMemoryPPM > pressureScaleMax {
 		return ErrInvalidConfig
 	}
 	return nil
@@ -219,7 +236,13 @@ type PressureSample struct {
 	// SchedulingLatencyNanos is the p99 goroutine scheduling latency observed
 	// in this sample's interval. Zero means unavailable.
 	SchedulingLatencyNanos uint64
-	Initial                bool
+	// Optional physical disk and memory gauges for headroom gating. Zero
+	// capacity indicates unavailable telemetry and leaves gating inactive.
+	DiskUsedBytes       uint64
+	DiskCapacityBytes   uint64
+	MemoryUsedBytes     uint64
+	MemoryCapacityBytes uint64
+	Initial             bool
 }
 
 // PressureStatus is a detached, constant-size view of foreground feedback.
@@ -233,6 +256,8 @@ type PressureStatus struct {
 	QueuePressurePPM        uint32
 	WaitPressurePPM         uint32
 	SchedulingPressurePPM   uint32
+	DiskPressurePPM         uint32
+	MemoryPressurePPM       uint32
 	BackpressureSubmissions uint64
 	BackpressureTotal       uint64
 	ScalePPM                uint32

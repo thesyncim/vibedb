@@ -49,28 +49,30 @@ type CapacitySet struct {
 // a conservative starting point; zero values deliberately disable a bound or
 // penalty so simulations can isolate each term.
 type Policy struct {
-	TriggerPressurePPM  uint64
-	MinBenefitPPM       uint64
-	MaxChildPressurePPM uint64
-	CelebritySharePPM   uint64
-	FanoutWeightPPM     uint64
-	MigrationWeightPPM  uint64
-	MigrationBudget     uint64
-	UncertaintyPPM      uint64
-	MinChildLiveBytes   uint64
+	TriggerPressurePPM   uint64
+	MinBenefitPPM        uint64
+	MaxChildPressurePPM  uint64
+	CelebritySharePPM    uint64
+	FanoutWeightPPM      uint64
+	MigrationWeightPPM   uint64
+	MigrationBudget      uint64
+	UncertaintyPPM       uint64
+	MinChildLiveBytes    uint64
+	MinChildLoadSharePPM uint64
 }
 
 // DefaultPolicy returns conservative fixed-point recommendation defaults.
 func DefaultPolicy() Policy {
 	return Policy{
-		TriggerPressurePPM:  900_000,
-		MinBenefitPPM:       100_000,
-		MaxChildPressurePPM: 850_000,
-		CelebritySharePPM:   300_000,
-		FanoutWeightPPM:     250_000,
-		MigrationWeightPPM:  100_000,
-		MigrationBudget:     1 << 30,
-		UncertaintyPPM:      10_000,
+		TriggerPressurePPM:   900_000,
+		MinBenefitPPM:        100_000,
+		MaxChildPressurePPM:  850_000,
+		CelebritySharePPM:    300_000,
+		FanoutWeightPPM:      250_000,
+		MigrationWeightPPM:   100_000,
+		MigrationBudget:      1 << 30,
+		UncertaintyPPM:       10_000,
+		MinChildLoadSharePPM: 50_000,
 	}
 }
 
@@ -147,12 +149,15 @@ func Recommend(sketch *Sketch, capacities CapacitySet, policy Policy) Recommenda
 		out.Reason = ReasonEvidenceOverflow
 		return out
 	}
-	current := dominantUtil(sketch.total, capacities.Current)
+	current, dominantResource := dominantUtilWithResource(sketch.total, capacities.Current)
 	out.CurrentPressurePPM = current
 	if current < policy.TriggerPressurePPM {
 		out.Reason = ReasonBelowTrigger
 		return out
 	}
+
+	minChildShare := min(policy.MinChildLoadSharePPM, PPM/2)
+	dominantTotal := sketch.total[dominantResource]
 
 	migrationTax := uint64(0)
 	if policy.MigrationWeightPPM != 0 && policy.MigrationBudget != 0 {
@@ -196,8 +201,17 @@ func Recommend(sketch *Sketch, capacities CapacitySet, policy Policy) Recommenda
 			)
 			right[resource] = sketch.total[resource] - left[resource]
 		}
+		if isZeroLoad(left) || isZeroLoad(right) {
+			continue
+		}
 		if left[ResourceLiveBytes] < policy.MinChildLiveBytes || right[ResourceLiveBytes] < policy.MinChildLiveBytes {
 			continue
+		}
+		if minChildShare != 0 && dominantTotal != 0 {
+			if ratioPPM(left[dominantResource], dominantTotal) < minChildShare ||
+				ratioPPM(right[dominantResource], dominantTotal) < minChildShare {
+				continue
+			}
 		}
 		loadCost := max(dominantUtil(left, capacities.Left), dominantUtil(right, capacities.Right))
 		if policy.MaxChildPressurePPM != 0 && loadCost > policy.MaxChildPressurePPM {
@@ -211,7 +225,7 @@ func Recommend(sketch *Sketch, capacities CapacitySet, policy Policy) Recommenda
 		objective := saturatingPlainAdd(loadCost, policy.UncertaintyPPM)
 		objective = saturatingPlainAdd(objective, fanoutTax)
 		objective = saturatingPlainAdd(objective, migrationTax)
-		if objective < bestObjective || (objective == bestObjective && k < bestBin) {
+		if objective < bestObjective || (objective == bestObjective && betterBalancedBin(k, bestBin)) {
 			bestObjective, bestLoad, bestFanout, bestBin = objective, loadCost, fanoutTax, k
 		}
 	}
@@ -383,17 +397,55 @@ func isolationBoundaries(
 }
 
 func dominantUtil(load [ResourceCount]uint64, capacity CapacityVector) uint64 {
+	pressure, _ := dominantUtilWithResource(load, capacity)
+	return pressure
+}
+
+func dominantUtilWithResource(load [ResourceCount]uint64, capacity CapacityVector) (uint64, Resource) {
 	var pressure uint64
+	var dominant Resource
 	for resource := range ResourceCount {
 		if load[resource] == 0 {
 			continue
 		}
 		if capacity[resource] == 0 {
-			return math.MaxUint64
+			return math.MaxUint64, resource
 		}
-		pressure = max(pressure, ratioPPM(load[resource], capacity[resource]))
+		util := ratioPPM(load[resource], capacity[resource])
+		if util > pressure {
+			pressure = util
+			dominant = resource
+		}
 	}
-	return pressure
+	return pressure, dominant
+}
+
+func isZeroLoad(load [ResourceCount]uint64) bool {
+	for resource := range ResourceCount {
+		if load[resource] != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func betterBalancedBin(candidate, current int) bool {
+	if current < 0 {
+		return true
+	}
+	const center = BinCount / 2
+	candDist := candidate - center
+	if candDist < 0 {
+		candDist = -candDist
+	}
+	curDist := current - center
+	if curDist < 0 {
+		curDist = -curDist
+	}
+	if candDist != curDist {
+		return candDist < curDist
+	}
+	return candidate < current
 }
 
 func ratioPPM(value, capacity uint64) uint64 {

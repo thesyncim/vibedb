@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rebalance"
 )
@@ -25,6 +26,11 @@ type MoveDirectory interface {
 	ReadOperation(context.Context, [32]byte) (gateway.ReplicatedOperationRecord, error)
 }
 
+type moveOpBackoff struct {
+	nextPass uint64
+	failures uint8
+}
+
 // Controller composes durable move discovery with the exact one-step
 // reconciler. It intentionally has no process-local queue or progress cursor:
 // every restart rediscovers work and resumes from the replicated record.
@@ -36,11 +42,69 @@ type Controller struct {
 	executor          rebalance.ReplicatedMoveActionExecutor
 	abandonment       *AbandonmentScheduler
 	abandonmentCursor AbandonmentSchedulerCursor
+
+	// Optional storm-suppression & concurrency controls (configured via
+	// SetMaxConcurrentMoves, SetFailureBackoff, SetConcurrencyBudget).
+	maxConcurrent     int
+	backoffBasePasses uint32
+	backoffMaxPasses  uint32
+	passCounter       uint64
+	opBackoff         map[[32]byte]moveOpBackoff
+	budget            *migrationbudget.ConcurrencyBudget
+
 	// Diagnostic only: replaced after each complete directory pass and never
 	// consulted by the reconciler or any authorization/completion decision.
 	failures    atomic.Pointer[map[[32]byte]string]
 	lastPass    atomic.Pointer[MoveControllerPassDiagnostic]
 	lastAttempt atomic.Pointer[MoveControllerAttemptDiagnostic]
+}
+
+// SetMaxConcurrentMoves overrides the maximum number of shard-disjoint move
+// lanes advanced concurrently in RunPass.
+func (controller *Controller) SetMaxConcurrentMoves(limit int) {
+	if controller == nil {
+		return
+	}
+	controller.passMu.Lock()
+	if limit <= 0 {
+		controller.maxConcurrent = 0
+	} else if limit > migrationbudget.AbsoluteMaxActive {
+		controller.maxConcurrent = migrationbudget.AbsoluteMaxActive
+	} else {
+		controller.maxConcurrent = limit
+	}
+	controller.passMu.Unlock()
+}
+
+// SetFailureBackoff enables capped exponential pass-based backoff on failing
+// move operations in RunPass so a persistently failing move does not hammer
+// unreachable targets while healthy moves keep progressing.
+func (controller *Controller) SetFailureBackoff(basePasses, maxPasses uint32) {
+	if controller == nil {
+		return
+	}
+	controller.passMu.Lock()
+	controller.backoffBasePasses = basePasses
+	if basePasses > 0 && maxPasses < basePasses {
+		maxPasses = max(basePasses*16, 32)
+	}
+	controller.backoffMaxPasses = maxPasses
+	if basePasses == 0 {
+		clear(controller.opBackoff)
+	}
+	controller.passMu.Unlock()
+}
+
+// SetConcurrencyBudget attaches a cluster/node concurrency budget enforced
+// during RunPass so concurrent moves respect per-node I/O caps and foreground
+// pressure pauses.
+func (controller *Controller) SetConcurrencyBudget(budget *migrationbudget.ConcurrencyBudget) {
+	if controller == nil {
+		return
+	}
+	controller.passMu.Lock()
+	controller.budget = budget
+	controller.passMu.Unlock()
 }
 
 func (controller *Controller) LastFailure(operation [32]byte) string {
@@ -153,15 +217,15 @@ func (controller *Controller) prepareSet(ctx context.Context, plans []*rebalance
 	if err != nil {
 		return nil, nil, err
 	}
-	for index, plan := range plans {
+	planByGroup := make(map[raftmember.GroupKey]*rebalance.Plan, len(plans))
+	for _, plan := range plans {
 		if plan == nil {
 			return nil, nil, ErrControllerConfig
 		}
-		for _, prior := range plans[:index] {
-			if prior.Group() == plan.Group() {
-				return nil, nil, ErrControllerConfig
-			}
+		if _, dup := planByGroup[plan.Group()]; dup {
+			return nil, nil, ErrControllerConfig
 		}
+		planByGroup[plan.Group()] = plan
 	}
 	for _, id := range ids {
 		record, readErr := controller.directory.ReadOperation(ctx, id)
@@ -175,21 +239,16 @@ func (controller *Controller) prepareSet(ctx context.Context, plans []*rebalance
 		if inspectErr != nil {
 			return nil, nil, inspectErr
 		}
-		for _, plan := range plans {
-			if identity.Request.Group == plan.Group() &&
-				(record.State != gateway.ReplicatedOperationComplete || identity.SourceGeneration == plan.CatalogGeneration()) {
-				// A newer failure certificate can assign a different operation ID
-				// to the same physical replacement. RunPass must resume the original
-				// immutable intent; never admit a competing saga for that group.
-				return nil, nil, ErrAwaitMoveSet
-			}
+		if plan, matches := planByGroup[identity.Request.Group]; matches &&
+			(record.State != gateway.ReplicatedOperationComplete || identity.SourceGeneration == plan.CatalogGeneration()) {
+			// A newer failure certificate can assign a different operation ID
+			// to the same physical replacement. RunPass must resume the original
+			// immutable intent; never admit a competing saga for that group.
+			return nil, nil, ErrAwaitMoveSet
 		}
 	}
 	records := make([]gateway.ReplicatedOperationRecord, len(plans))
 	for index, plan := range plans {
-		if plan == nil {
-			return nil, nil, ErrControllerConfig
-		}
 		record, err := rebalance.PrepareReplicatedMoveRecord(ctx, plan, controller.observer)
 		if err != nil {
 			return nil, nil, err
@@ -217,6 +276,8 @@ type ControllerPass struct {
 	Moves                uint32
 	Advanced             uint32
 	Completed            uint32
+	BackoffSkipped       uint32
+	BudgetDeferred       uint32
 	AbandonmentScanned   uint32
 	AbandonmentWitnessed uint32
 	AbandonmentDeleted   uint32
@@ -381,9 +442,29 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 		pass.AbandonmentBytes = abandoned.ScheduledBytes
 		failures = errors.Join(failures, abandonErr)
 	}
+	backoffEnabled := controller.backoffBasePasses > 0
+	var passNum uint64
+	if backoffEnabled {
+		controller.passCounter++
+		passNum = controller.passCounter
+		if len(controller.opBackoff) > 0 {
+			active := make(map[[32]byte]struct{}, len(ids))
+			for _, id := range ids {
+				active[id] = struct{}{}
+			}
+			for id := range controller.opBackoff {
+				if _, exists := active[id]; !exists {
+					delete(controller.opBackoff, id)
+				}
+			}
+		}
+	}
+	budget := controller.budget
 	type moveWorkItem struct {
 		record   gateway.ReplicatedOperationRecord
 		group    raftmember.GroupKey
+		source   string
+		target   string
 		hasGroup bool
 	}
 	var work []moveWorkItem
@@ -406,6 +487,12 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 			continue
 		}
 		pass.Moves++
+		if backoffEnabled {
+			if st, exists := controller.opBackoff[record.ID]; exists && passNum < st.nextPass {
+				pass.BackoffSkipped++
+				continue
+			}
+		}
 		identity, inspectErr := rebalance.InspectReplicaMoveIntent(record.Intent)
 		if inspectErr == nil && record.State != gateway.ReplicatedOperationComplete &&
 			(!moveRecordFound || record.Revision > highestRevision.Revision) {
@@ -419,6 +506,8 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 		item := moveWorkItem{record: record}
 		if inspectErr == nil {
 			item.group = identity.Request.Group
+			item.source = string(identity.Request.Source)
+			item.target = string(identity.Request.Target)
 			item.hasGroup = true
 		}
 		work = append(work, item)
@@ -428,10 +517,11 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 	}
 
 	type moveWorkOutcome struct {
-		executed bool
-		action   rebalance.Action
-		stepErr  error
-		attempt  *MoveControllerAttemptDiagnostic
+		executed       bool
+		budgetDeferred bool
+		action         rebalance.Action
+		stepErr        error
+		attempt        *MoveControllerAttemptDiagnostic
 	}
 	outcomes := make([]moveWorkOutcome, len(work))
 	executeItem := func(idx int) {
@@ -439,7 +529,24 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 			outcomes[idx] = moveWorkOutcome{stepErr: ctxErr}
 			return
 		}
-		record := work[idx].record
+		item := work[idx]
+		var lease *migrationbudget.ScopeLease
+		if budget != nil {
+			src, dst := item.source, item.target
+			if src == "" || dst == "" || src == dst {
+				src, dst = "move-src", "move-dst"
+			}
+			var budgetErr error
+			lease, budgetErr = budget.TryAcquireMove(src, dst)
+			if budgetErr != nil {
+				outcomes[idx] = moveWorkOutcome{budgetDeferred: true}
+				return
+			}
+		}
+		if lease != nil {
+			defer lease.Release()
+		}
+		record := item.record
 		attempt := &MoveControllerAttemptDiagnostic{
 			StartedAt: time.Now().UTC(), OperationID: fmt.Sprintf("%x", record.ID),
 			Revision: record.Revision, State: record.State, Cursor: record.Cursor,
@@ -485,7 +592,11 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 			}
 		}
 
-		concurrency := min(len(lanes), defaultMaxConcurrentMoves)
+		maxConc := defaultMaxConcurrentMoves
+		if controller.maxConcurrent > 0 {
+			maxConc = controller.maxConcurrent
+		}
+		concurrency := min(len(lanes), maxConc)
 		if concurrency <= 1 {
 			for _, lane := range lanes {
 				for _, idx := range lane {
@@ -514,6 +625,10 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 	// Aggregate outcomes in deterministic directory order.
 	var ctxCancelReported bool
 	for idx, out := range outcomes {
+		if out.budgetDeferred {
+			pass.BudgetDeferred++
+			continue
+		}
 		if !out.executed {
 			if out.stepErr != nil && !ctxCancelReported {
 				failures = errors.Join(failures, out.stepErr)
@@ -526,6 +641,9 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 			// A barrier is a decision to wait, not a fault: it is counted
 			// by reason and named in the diagnostics, never joined into
 			// the pass error.
+			if backoffEnabled {
+				delete(controller.opBackoff, record.ID)
+			}
 			if barrier.Reason < rebalance.BarrierReasonCount {
 				pass.Barriers[barrier.Reason]++
 			}
@@ -539,6 +657,29 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 				record.ID, record.Revision, out.action.Kind, out.stepErr)
 		} else if out.stepErr != nil {
 			failures = errors.Join(failures, out.stepErr)
+			if backoffEnabled && !errors.Is(out.stepErr, context.Canceled) && !errors.Is(out.stepErr, context.DeadlineExceeded) {
+				if controller.opBackoff == nil {
+					controller.opBackoff = make(map[[32]byte]moveOpBackoff)
+				}
+				st := controller.opBackoff[record.ID]
+				if st.failures < 16 {
+					st.failures++
+				}
+				delay := uint64(controller.backoffBasePasses)
+				ceiling := uint64(controller.backoffMaxPasses)
+				for step := uint8(1); step < st.failures && delay < ceiling; step++ {
+					if delay > ceiling-delay {
+						delay = ceiling
+						break
+					}
+					delay <<= 1
+				}
+				if delay > ceiling {
+					delay = ceiling
+				}
+				st.nextPass = passNum + delay
+				controller.opBackoff[record.ID] = st
+			}
 			if reported == nil {
 				reported = make(map[[32]byte]string)
 			}
@@ -549,6 +690,9 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 			}
 			reported[record.ID] = detail
 		} else {
+			if backoffEnabled {
+				delete(controller.opBackoff, record.ID)
+			}
 			pass.Advanced++
 			if out.action.Kind == rebalance.ActionComplete {
 				pass.Completed++

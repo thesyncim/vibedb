@@ -8,22 +8,35 @@ import (
 
 // TrackerPolicy controls sustained-evidence admission. WindowCount is bounded
 // to 64; RequiredWindows qualifies that many of the last WindowCount windows.
+// FailureCooldownWindows and MaxFailureCooldownWindows bound exponential
+// backoff after failed or aborted split attempts so a failing range cannot
+// retry in a tight storm loop.
 type TrackerPolicy struct {
-	WindowCount        uint8
-	RequiredWindows    uint8
-	CooldownWindows    uint16
-	MaxBoundaryDrift   uint8
-	TriggerPressurePPM uint64
+	WindowCount               uint8
+	RequiredWindows           uint8
+	CooldownWindows           uint16
+	MaxBoundaryDrift          uint8
+	TriggerPressurePPM        uint64
+	FailureCooldownWindows    uint16
+	MaxFailureCooldownWindows uint16
 }
 
 // DefaultTrackerPolicy returns an asymmetric anti-flap policy: six qualifying
-// windows out of eight, followed by an eight-window cooldown.
+// windows out of eight, followed by an eight-window cooldown and capped
+// exponential failure backoff (8, 16, 32, 64, 128 windows).
 func DefaultTrackerPolicy() TrackerPolicy {
 	return TrackerPolicy{
 		WindowCount: 8, RequiredWindows: 6, CooldownWindows: 8,
 		MaxBoundaryDrift: 1, TriggerPressurePPM: 900_000,
+		FailureCooldownWindows: 8, MaxFailureCooldownWindows: 128,
 	}
 }
+
+const (
+	trackerKindMask    uint8 = 0x03
+	trackerFailShift   uint8 = 2
+	maxTrackerFailures uint8 = 63
+)
 
 // Tracker is the fixed-space sustained-hotness state for one source shard.
 // Observe advances exactly one evidence window and reports whether a
@@ -40,9 +53,11 @@ type Tracker struct {
 	unsplittable uint16
 	seen         uint8
 	anchorBin    uint8
-	lastKind     RecommendationKind
-	stable       bool
-	anchorBucket distribution.KeyspacePoint
+	// kindAndFailures packs RecommendationKind (low 2 bits) and consecutive
+	// split failure count (high 6 bits, 0..63) to keep Tracker strictly <=128B.
+	kindAndFailures uint8
+	stable          bool
+	anchorBucket    distribution.KeyspacePoint
 }
 
 // TrackerCheckpoint is the complete fixed-size restart image of one sustained
@@ -65,6 +80,7 @@ type TrackerCheckpoint struct {
 	LastKind     RecommendationKind
 	Stable       bool
 	AnchorBucket distribution.KeyspacePoint
+	Failures     uint8
 }
 
 // Checkpoint returns a detached, allocation-free restart image.
@@ -76,7 +92,8 @@ func (t *Tracker) Checkpoint() TrackerCheckpoint {
 		Source: t.source, LastSequence: t.lastSequence,
 		History: t.history, Fast: t.fast, Slow: t.slow,
 		Cooldown: t.cooldown, Unsplittable: t.unsplittable, Seen: t.seen, AnchorBin: t.anchorBin,
-		LastKind: t.lastKind, Stable: t.stable, AnchorBucket: t.anchorBucket,
+		LastKind: t.lastKind(), Stable: t.stable, AnchorBucket: t.anchorBucket,
+		Failures: t.failureCount(),
 	}
 }
 
@@ -89,6 +106,7 @@ func RestoreTracker(checkpoint TrackerCheckpoint) (Tracker, bool) {
 	}
 	if !checkpoint.Source.valid() || checkpoint.LastSequence == 0 ||
 		checkpoint.Seen > 64 || checkpoint.LastKind > RecommendationUnsplittableBucket ||
+		checkpoint.Failures > maxTrackerFailures ||
 		(checkpoint.Stable && checkpoint.LastKind != RecommendationBinarySplit &&
 			checkpoint.LastKind != RecommendationIsolateBucket) ||
 		(!checkpoint.Stable && (checkpoint.AnchorBin != 0 ||
@@ -103,8 +121,9 @@ func RestoreTracker(checkpoint TrackerCheckpoint) (Tracker, bool) {
 		source: checkpoint.Source, lastSequence: checkpoint.LastSequence,
 		history: checkpoint.History, fast: checkpoint.Fast, slow: checkpoint.Slow,
 		cooldown: checkpoint.Cooldown, unsplittable: checkpoint.Unsplittable, seen: checkpoint.Seen,
-		anchorBin: checkpoint.AnchorBin, lastKind: checkpoint.LastKind,
-		stable: checkpoint.Stable, anchorBucket: checkpoint.AnchorBucket,
+		anchorBin:       checkpoint.AnchorBin,
+		kindAndFailures: packKindAndFailures(checkpoint.LastKind, checkpoint.Failures),
+		stable:          checkpoint.Stable, anchorBucket: checkpoint.AnchorBucket,
 	}, true
 }
 
@@ -127,8 +146,82 @@ func (t *Tracker) Admit(policy TrackerPolicy) {
 	if t == nil {
 		return
 	}
-	t.cooldown = policy.CooldownWindows
+	if t.cooldown < policy.CooldownWindows {
+		t.cooldown = policy.CooldownWindows
+	}
 	t.history, t.seen = 0, 0
+}
+
+// RecordFailure applies capped exponential backoff in logical evidence windows
+// after a failed or aborted split attempt on this exact source incarnation. It
+// clears sustained evidence and the stability anchor so the range must cool
+// down and re-establish sustained load before retrying, preventing tight retry
+// storms. It returns the resulting cooldown window count.
+func (t *Tracker) RecordFailure(policy TrackerPolicy) uint16 {
+	if t == nil {
+		return 0
+	}
+	failures := t.failureCount()
+	if failures < maxTrackerFailures {
+		failures++
+		t.setFailureCount(failures)
+	}
+	base := policy.FailureCooldownWindows
+	if base == 0 {
+		base = policy.CooldownWindows
+	}
+	if base == 0 {
+		base = 1
+	}
+	ceiling := policy.MaxFailureCooldownWindows
+	if ceiling == 0 {
+		ceiling = max(base*16, 64)
+		if ceiling < base {
+			ceiling = ^uint16(0)
+		}
+	}
+	if ceiling < base {
+		ceiling = base
+	}
+	delay := uint32(base)
+	for step := uint8(1); step < failures && delay < uint32(ceiling); step++ {
+		delay <<= 1
+	}
+	if delay > uint32(ceiling) {
+		delay = uint32(ceiling)
+	}
+	if delay > uint32(^uint16(0)) {
+		delay = uint32(^uint16(0))
+	}
+	if uint16(delay) > t.cooldown {
+		t.cooldown = uint16(delay)
+	}
+	t.resetEvidence()
+	return t.cooldown
+}
+
+// RecordSuccess clears consecutive split failure backoff for this tracker.
+func (t *Tracker) RecordSuccess() {
+	if t == nil {
+		return
+	}
+	t.setFailureCount(0)
+}
+
+// CooldownRemaining reports remaining anti-flap or failure-backoff windows.
+func (t *Tracker) CooldownRemaining() uint16 {
+	if t == nil {
+		return 0
+	}
+	return t.cooldown
+}
+
+// FailureCount reports consecutive recorded split failures on this incarnation.
+func (t *Tracker) FailureCount() uint8 {
+	if t == nil {
+		return 0
+	}
+	return t.failureCount()
 }
 
 // Qualify advances exactly one evidence window like Observe but does not
@@ -191,7 +284,8 @@ func (t *Tracker) Qualify(rec Recommendation, policy TrackerPolicy) bool {
 		if !t.stable {
 			t.anchorBin = rec.CandidateBin
 			t.anchorBucket = rec.HotBucketStart
-			t.lastKind, t.stable = rec.Kind, true
+			t.setLastKind(rec.Kind)
+			t.stable = true
 		}
 	}
 
@@ -228,12 +322,38 @@ func (t *Tracker) resetEvidence() {
 func (t *Tracker) clearAnchor() {
 	t.anchorBin = 0
 	t.anchorBucket = distribution.KeyspacePoint{}
-	t.lastKind = RecommendationNone
+	t.setLastKind(RecommendationNone)
 	t.stable = false
 }
 
+func (t *Tracker) lastKind() RecommendationKind {
+	return RecommendationKind(t.kindAndFailures & trackerKindMask)
+}
+
+func (t *Tracker) setLastKind(kind RecommendationKind) {
+	t.kindAndFailures = (t.kindAndFailures &^ trackerKindMask) | (uint8(kind) & trackerKindMask)
+}
+
+func (t *Tracker) failureCount() uint8 {
+	return t.kindAndFailures >> trackerFailShift
+}
+
+func (t *Tracker) setFailureCount(count uint8) {
+	if count > maxTrackerFailures {
+		count = maxTrackerFailures
+	}
+	t.kindAndFailures = (t.kindAndFailures & trackerKindMask) | (count << trackerFailShift)
+}
+
+func packKindAndFailures(kind RecommendationKind, failures uint8) uint8 {
+	if failures > maxTrackerFailures {
+		failures = maxTrackerFailures
+	}
+	return (uint8(kind) & trackerKindMask) | (failures << trackerFailShift)
+}
+
 func (t *Tracker) sameTarget(rec Recommendation, policy TrackerPolicy) bool {
-	if rec.Kind != t.lastKind {
+	if rec.Kind != t.lastKind() {
 		return false
 	}
 	switch rec.Kind {
