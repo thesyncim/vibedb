@@ -1,0 +1,224 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vibedb-system
+  labels:
+    app.kubernetes.io/part-of: vibedb
+    app.kubernetes.io/managed-by: vibedb-operator
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vibedb-operator
+  namespace: vibedb-system
+  labels:
+    app.kubernetes.io/name: vibedb-operator
+    app.kubernetes.io/part-of: vibedb
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vibedb-operator-role
+  labels:
+    app.kubernetes.io/name: vibedb-operator
+    app.kubernetes.io/part-of: vibedb
+rules:
+  - apiGroups:
+      - vibedb.io
+    resources:
+      - vibedbclusters
+      - vibedbclusters/status
+      - vibedbclusters/finalizers
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - patch
+  - apiGroups:
+      - apps
+    resources:
+      - statefulsets
+      - deployments
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - services
+      - configmaps
+      - events
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+      - list
+      - watch
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+      - persistentvolumeclaims
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - policy
+    resources:
+      - poddisruptionbudgets
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - batch
+    resources:
+      - cronjobs
+      - jobs
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vibedb-operator-binding
+  labels:
+    app.kubernetes.io/name: vibedb-operator
+    app.kubernetes.io/part-of: vibedb
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vibedb-operator-role
+subjects:
+  - kind: ServiceAccount
+    name: vibedb-operator
+    namespace: vibedb-system
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vibedb-operator-metrics
+  namespace: vibedb-system
+  labels:
+    app.kubernetes.io/name: vibedb-operator
+    app.kubernetes.io/part-of: vibedb
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: vibedb-operator
+  ports:
+    - name: metrics
+      port: 8080
+      targetPort: metrics
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vibedb-operator
+  namespace: vibedb-system
+  labels:
+    app.kubernetes.io/name: vibedb-operator
+    app.kubernetes.io/part-of: vibedb
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vibedb-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vibedb-operator
+        app.kubernetes.io/part-of: vibedb
+    spec:
+      serviceAccountName: vibedb-operator
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          image: ghcr.io/thesyncim/vibedb:v0.1.0
+          command:
+            - /usr/local/bin/vibedb-operator
+          args:
+            - reconcile
+            - --in-cluster
+            - --metrics-addr=:8080
+            - --resync-period=30s
+            - --leader-elect=true
+            - --leader-elect-namespace=vibedb-system
+          ports:
+            - name: metrics
+              containerPort: 8080
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
