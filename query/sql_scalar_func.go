@@ -4,6 +4,7 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -51,7 +53,13 @@ func builtinScalarFuncRepresentation(name string) OutputRepresentation {
 	}
 }
 
-func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (statementScalarValue, error) {
+func (r *statementScalar) evalFunc(
+	node *statementScalarNode,
+	arena *[]byte,
+	intermediate *intermediateBudget,
+	intermediateCharge *int64,
+	cancel *CancelFlag,
+) (statementScalarValue, error) {
 	argIdx := node.funcArgs
 	argc := len(argIdx)
 	name := node.funcName
@@ -59,6 +67,18 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 	// Non-strict functions (handle NULLs themselves).
 	switch name {
 	case "concat":
+		var need int64
+		for _, idx := range argIdx {
+			a := r.values[idx]
+			if a.isNull() {
+				continue
+			}
+			need = saturatedBytes(need, scalarDisplayLen(a))
+		}
+		if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar concat workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
+		growScalarArena(arena, int(need))
 		start := len(*arena)
 		for _, idx := range argIdx {
 			a := r.values[idx]
@@ -80,10 +100,32 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if first.value.kind == kindString {
 			sep = first.value.sval
 		} else {
+			sepLen := scalarDisplayLen(first)
+			if err := reserveScalarArena(intermediate, intermediateCharge, arena, sepLen, "scalar concat_ws workspace"); err != nil {
+				return statementScalarValue{}, err
+			}
+			growScalarArena(arena, int(sepLen))
 			sepStart := len(*arena)
 			*arena = appendScalarDisplay(*arena, first)
 			sep = byteview.String((*arena)[sepStart:len(*arena):len(*arena)])
 		}
+		var need int64
+		nonNull := 0
+		for _, idx := range argIdx[1:] {
+			a := r.values[idx]
+			if a.isNull() {
+				continue
+			}
+			if nonNull > 0 {
+				need = saturatedBytes(need, int64(len(sep)))
+			}
+			need = saturatedBytes(need, scalarDisplayLen(a))
+			nonNull++
+		}
+		if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar concat_ws workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
+		growScalarArena(arena, int(need))
 		start := len(*arena)
 		wrote := false
 		for _, idx := range argIdx[1:] {
@@ -198,6 +240,17 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		}
 		return statementScalarValue{value: arenaIntScalar(arena, v)}, nil
 	case "json_build_array", "jsonb_build_array":
+		var need int64 = 2
+		for i, idx := range argIdx {
+			if i > 0 {
+				need = saturatedBytes(need, 1)
+			}
+			need = saturatedBytes(need, scalarJSONEncodedLen(r.values[idx]))
+		}
+		if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar json_build_array workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
+		growScalarArena(arena, int(need))
 		start := len(*arena)
 		*arena = append(*arena, '[')
 		for i, idx := range argIdx {
@@ -229,11 +282,41 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 				if k.value.kind == kindString {
 					keys[i] = k.value.sval
 				} else {
+					kLen := scalarDisplayLen(k)
+					if err := reserveScalarArena(intermediate, intermediateCharge, arena, kLen, "scalar jsonb_build_object workspace"); err != nil {
+						return statementScalarValue{}, err
+					}
+					growScalarArena(arena, int(kLen))
 					ks := len(*arena)
 					*arena = appendScalarDisplay(*arena, k)
 					keys[i] = byteview.String((*arena)[ks:len(*arena):len(*arena)])
 				}
 			}
+			var need int64 = 2
+			wroteCount := false
+			for i := 0; i < nPairs; i++ {
+				dup := false
+				for j := i + 1; j < nPairs; j++ {
+					if keys[j] == keys[i] {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
+				if wroteCount {
+					need = saturatedBytes(need, 1)
+				}
+				wroteCount = true
+				need = saturatedBytes(need, jsonStringEncodedLen(keys[i]))
+				need = saturatedBytes(need, 1)
+				need = saturatedBytes(need, scalarJSONEncodedLen(r.values[argIdx[i*2+1]]))
+			}
+			if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar jsonb_build_object workspace"); err != nil {
+				return statementScalarValue{}, err
+			}
+			growScalarArena(arena, int(need))
 			start := len(*arena)
 			*arena = append(*arena, '{')
 			wrote := false
@@ -259,18 +342,34 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 			*arena = append(*arena, '}')
 			return arenaJSONValue(arena, start), nil
 		}
-		start := len(*arena)
-		*arena = append(*arena, '{')
+		var need int64 = 2
 		for i := 0; i < argc; i += 2 {
 			k := r.values[argIdx[i]]
 			if k.isNull() {
 				return statementScalarValue{}, fmt.Errorf("%w: %s key must not be null", ErrScalarType, name)
 			}
 			if i > 0 {
+				need = saturatedBytes(need, 1)
+			}
+			need = saturatedBytes(need, scalarDisplayJSONStringLen(k))
+			need = saturatedBytes(need, 1)
+			need = saturatedBytes(need, scalarJSONEncodedLen(r.values[argIdx[i+1]]))
+		}
+		if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar json_build_object workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
+		growScalarArena(arena, int(need))
+		start := len(*arena)
+		*arena = append(*arena, '{')
+		for i := 0; i < argc; i += 2 {
+			k := r.values[argIdx[i]]
+			if i > 0 {
 				*arena = append(*arena, ',')
 			}
 			if k.value.kind == kindString {
 				*arena = appendJSONString(*arena, k.value.sval)
+			} else if (k.direct || k.exact) && len(k.cell.raw) != 0 {
+				*arena = appendJSONString(*arena, byteview.String(k.cell.raw))
 			} else {
 				var kbuf [64]byte
 				kb := appendScalarDisplay(kbuf[:0], k)
@@ -285,9 +384,14 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if argc != 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
 		}
+		need := scalarJSONEncodedLen(r.values[argIdx[0]])
+		if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar to_json workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
+		growScalarArena(arena, int(need))
 		start := len(*arena)
 		*arena = appendScalarJSON(*arena, r.values[argIdx[0]])
-		return arenaJSONValue(arena, start), nil
+		return arenaJSONValueBounded(arena, start, intermediate, intermediateCharge, "scalar to_json workspace")
 	case "json_typeof", "jsonb_typeof":
 		if argc != 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
@@ -312,13 +416,21 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return statementScalarValue{value: scalar{kind: kindString, sval: appendLower(arena, s)}}, nil
+		out, err := appendLower(arena, s, intermediate, intermediateCharge)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		return statementScalarValue{value: scalar{kind: kindString, sval: out}}, nil
 	case "upper":
 		s, err := r.requireOneString(name, argIdx)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return statementScalarValue{value: scalar{kind: kindString, sval: appendUpper(arena, s)}}, nil
+		out, err := appendUpper(arena, s, intermediate, intermediateCharge)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		return statementScalarValue{value: scalar{kind: kindString, sval: out}}, nil
 	case "length", "char_length", "character_length":
 		s, err := r.requireOneString(name, argIdx)
 		if err != nil {
@@ -407,7 +519,11 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return statementScalarValue{value: scalar{kind: kindString, sval: appendReplaceAll(arena, s, oldS, newS)}}, nil
+		out, err := appendReplaceAll(arena, s, oldS, newS, intermediate, intermediateCharge, cancel)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		return statementScalarValue{value: scalar{kind: kindString, sval: out}}, nil
 	case "substring", "substr":
 		if argc < 2 || argc > 3 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s takes 2 or 3 arguments", ErrScalarType, name)
@@ -502,7 +618,11 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return statementScalarValue{value: scalar{kind: kindString, sval: appendReverse(arena, s)}}, nil
+		out, err := appendReverse(arena, s, intermediate, intermediateCharge)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		return statementScalarValue{value: scalar{kind: kindString, sval: out}}, nil
 	case "repeat":
 		if argc != 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: repeat requires 2 arguments", ErrScalarType)
@@ -528,9 +648,18 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if n <= 0 {
 			return statementScalarValue{value: scalar{kind: kindString, sval: ""}}, nil
 		}
+		total := saturatedProduct(int64(n), int64(len(s)))
+		if err := reserveScalarArena(intermediate, intermediateCharge, arena, total, "scalar repeat workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
+		need := int(total)
+		growScalarArena(arena, need)
 		start := len(*arena)
-		for i := 0; i < n; i++ {
-			*arena = append(*arena, s...)
+		*arena = (*arena)[:start+need]
+		dst := (*arena)[start : start+need]
+		copied := copy(dst, s)
+		for copied < need {
+			copied += copy(dst[copied:], dst[:copied])
 		}
 		return arenaStringValue(arena, start), nil
 	case "lpad", "rpad":
@@ -562,14 +691,21 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if n <= 0 {
 			return statementScalarValue{value: scalar{kind: kindString, sval: ""}}, nil
 		}
-		out := appendPad(arena, s, n, fill, name == "lpad")
+		out, err := appendPad(arena, s, n, fill, name == "lpad", intermediate, intermediateCharge)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
 		return statementScalarValue{value: scalar{kind: kindString, sval: out}}, nil
 	case "initcap":
 		s, err := r.requireOneString(name, argIdx)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return statementScalarValue{value: scalar{kind: kindString, sval: appendInitcap(arena, s)}}, nil
+		out, err := appendInitcap(arena, s, intermediate, intermediateCharge)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		return statementScalarValue{value: scalar{kind: kindString, sval: out}}, nil
 	case "md5":
 		s, err := r.requireOneString(name, argIdx)
 		if err != nil {
@@ -632,7 +768,11 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		return statementScalarValue{value: scalar{kind: kindString, sval: appendTranslate(arena, s, from, to)}}, nil
+		out, err := appendTranslate(arena, s, from, to, intermediate, intermediateCharge)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		return statementScalarValue{value: scalar{kind: kindString, sval: out}}, nil
 	case "abs":
 		if argc != 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
@@ -960,13 +1100,29 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 				return statementScalarValue{}, err
 			}
 		}
-		raw := scalarJSONBytes(r.values[argIdx[0]], arena)
+		raw, err := scalarJSONBytesBounded(r.values[argIdx[0]], arena, intermediate, intermediateCharge, "scalar array_to_string workspace")
+		if err != nil {
+			return statementScalarValue{}, err
+		}
 		start := len(*arena)
 		wrote := false
-		if err := vibejson.EachArray(raw, func(_ int, elem vibejson.RawValue) error {
+		var opErr error
+		if err := vibejson.EachArray(raw, func(i int, elem vibejson.RawValue) error {
+			if err := cancellationCheckpoint(cancel, i); err != nil {
+				opErr = err
+				return err
+			}
 			if elem.IsNull() {
 				if !hasNullStr {
 					return nil
+				}
+				add := int64(len(nullStr))
+				if wrote {
+					add = saturatedBytes(add, int64(len(delim)))
+				}
+				if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
+					opErr = err
+					return err
 				}
 				if wrote {
 					*arena = append(*arena, delim...)
@@ -974,6 +1130,15 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 				*arena = append(*arena, nullStr...)
 				wrote = true
 				return nil
+			}
+			elemBytes := elem.Bytes()
+			add := int64(len(elemBytes))
+			if wrote {
+				add = saturatedBytes(add, int64(len(delim)))
+			}
+			if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
+				opErr = err
+				return err
 			}
 			if wrote {
 				*arena = append(*arena, delim...)
@@ -983,14 +1148,17 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 				var decErr error
 				*arena, ok, decErr = elem.AppendText(*arena)
 				if !ok || decErr != nil {
-					*arena = append(*arena, elem.Bytes()...)
+					*arena = append(*arena, elemBytes...)
 				}
 			} else {
-				*arena = append(*arena, elem.Bytes()...)
+				*arena = append(*arena, elemBytes...)
 			}
 			wrote = true
 			return nil
 		}); err != nil {
+			if opErr != nil {
+				return statementScalarValue{}, opErr
+			}
 			return statementScalarValue{}, fmt.Errorf("%w: array_to_string expects an array", ErrScalarType)
 		}
 		return arenaStringValue(arena, start), nil
@@ -1006,33 +1174,64 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if err != nil {
 			return statementScalarValue{}, err
 		}
+		if err := reserveScalarArena(intermediate, intermediateCharge, arena, 2, "scalar string_to_array workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
 		start := len(*arena)
 		*arena = append(*arena, '[')
 		if delim == "" {
 			first := true
+			iter := 0
 			for i := 0; i < len(s); {
+				if err := cancellationCheckpoint(cancel, iter); err != nil {
+					return statementScalarValue{}, err
+				}
+				iter++
 				_, size := utf8.DecodeRuneInString(s[i:])
+				part := s[i : i+size]
+				add := jsonStringEncodedLen(part)
+				if !first {
+					add = saturatedBytes(add, 1)
+				}
+				if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar string_to_array workspace"); err != nil {
+					return statementScalarValue{}, err
+				}
 				if !first {
 					*arena = append(*arena, ',')
 				}
-				*arena = appendJSONString(*arena, s[i:i+size])
+				*arena = appendJSONString(*arena, part)
 				first = false
 				i += size
 			}
 		} else {
 			rem := s
 			first := true
+			iter := 0
 			for {
+				if err := cancellationCheckpoint(cancel, iter); err != nil {
+					return statementScalarValue{}, err
+				}
+				iter++
+				idx := strings.Index(rem, delim)
+				part := rem
+				if idx >= 0 {
+					part = rem[:idx]
+				}
+				add := jsonStringEncodedLen(part)
+				if !first {
+					add = saturatedBytes(add, 1)
+				}
+				if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar string_to_array workspace"); err != nil {
+					return statementScalarValue{}, err
+				}
 				if !first {
 					*arena = append(*arena, ',')
 				}
 				first = false
-				idx := strings.Index(rem, delim)
+				*arena = appendJSONString(*arena, part)
 				if idx < 0 {
-					*arena = appendJSONString(*arena, rem)
 					break
 				}
-				*arena = appendJSONString(*arena, rem[:idx])
 				rem = rem[idx+len(delim):]
 			}
 		}
@@ -1042,7 +1241,11 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if argc < 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires at least 1 argument", ErrScalarType, name)
 		}
-		raw := trimASCIIBytes(scalarJSONBytes(r.values[argIdx[0]], arena))
+		rawBytes, err := scalarJSONBytesBounded(r.values[argIdx[0]], arena, intermediate, intermediateCharge, "scalar json_extract_path workspace")
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		raw := trimASCIIBytes(rawBytes)
 		if !vibejson.Valid(raw) {
 			return nullScalarValue(), nil
 		}
@@ -1095,42 +1298,63 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 				if content, clean := cur.StringBytes(); clean {
 					return statementScalarValue{value: scalar{kind: kindString, sval: byteview.String(content)}}, nil
 				}
+				curBytes := cur.Bytes()
+				if err := reserveScalarArena(intermediate, intermediateCharge, arena, int64(len(curBytes)), "scalar json_extract_path workspace"); err != nil {
+					return statementScalarValue{}, err
+				}
 				start := len(*arena)
 				var ok bool
 				var err error
 				*arena, ok, err = cur.AppendText(*arena)
 				if !ok || err != nil {
-					*arena = append(*arena, cur.Bytes()...)
+					*arena = append(*arena, curBytes...)
 				}
 				return arenaStringValue(arena, start), nil
 			}
 			return statementScalarValue{value: scalar{kind: kindString, sval: byteview.String(cur.Bytes())}}, nil
 		}
+		curBytes := cur.Bytes()
+		if err := reserveScalarArena(intermediate, intermediateCharge, arena, int64(len(curBytes)), "scalar json_extract_path workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
+		growScalarArena(arena, len(curBytes))
 		start := len(*arena)
-		*arena = append(*arena, cur.Bytes()...)
-		return arenaJSONValue(arena, start), nil
+		*arena = append(*arena, curBytes...)
+		return arenaJSONValueBounded(arena, start, intermediate, intermediateCharge, "scalar json_extract_path workspace")
 	case "json_strip_nulls", "jsonb_strip_nulls":
 		if argc != 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
 		}
-		raw := trimASCIIBytes(scalarJSONBytes(r.values[argIdx[0]], arena))
+		rawBytes, err := scalarJSONBytesBounded(r.values[argIdx[0]], arena, intermediate, intermediateCharge, "scalar json_strip_nulls workspace")
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		raw := trimASCIIBytes(rawBytes)
 		if err := vibejson.Validate(raw); err != nil {
 			return statementScalarValue{}, err
 		}
 		start := len(*arena)
-		var err error
-		*arena, err = appendStripJSONNulls(*arena, vibejson.RawValue{Src: raw})
-		if err != nil {
+		if err := appendStripJSONNulls(arena, vibejson.RawValue{Src: raw}, intermediate, intermediateCharge, cancel); err != nil {
 			return statementScalarValue{}, err
 		}
-		return arenaJSONValue(arena, start), nil
+		return arenaJSONValueBounded(arena, start, intermediate, intermediateCharge, "scalar json_strip_nulls workspace")
 	case "jsonb_pretty":
 		if argc != 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: jsonb_pretty requires 1 argument", ErrScalarType)
 		}
-		raw := scalarJSONBytes(r.values[argIdx[0]], arena)
+		raw, err := scalarJSONBytesBounded(r.values[argIdx[0]], arena, intermediate, intermediateCharge, "scalar jsonb_pretty workspace")
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		if err := vibejson.Validate(raw); err != nil {
+			return statementScalarValue{}, err
+		}
+		need := jsonPrettyUpperBound(raw)
+		if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar jsonb_pretty workspace"); err != nil {
+			return statementScalarValue{}, err
+		}
+		growScalarArena(arena, int(need))
 		start := len(*arena)
-		var err error
 		*arena, err = vibejson.AppendIndent(*arena, raw, "", "    ")
 		if err != nil {
 			return statementScalarValue{}, err
@@ -1140,8 +1364,11 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if argc < 3 || argc > 4 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires 3 or 4 arguments", ErrScalarType, name)
 		}
-		targetRaw, err := scalarJSONSetTarget(r.values[argIdx[0]], arena)
+		targetRaw, err := scalarJSONSetTarget(r.values[argIdx[0]], arena, intermediate, intermediateCharge)
 		if err != nil {
+			if isScalarControlErr(err) {
+				return statementScalarValue{}, err
+			}
 			return statementScalarValue{}, fmt.Errorf("%w: %s target is not valid JSON", ErrScalarType, name)
 		}
 		pathStr, err := requireStringArg(name, r.values[argIdx[1]])
@@ -1149,18 +1376,23 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 			return statementScalarValue{}, err
 		}
 		var pathBuf [16]string
-		segments := parsePGJSONPathInto(pathStr, pathBuf[:0], arena)
-		newValRaw := scalarJSONSetValue(r.values[argIdx[2]], arena)
+		segments, err := parsePGJSONPathInto(pathStr, pathBuf[:0], arena, intermediate, intermediateCharge)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		newValRaw, err := scalarJSONSetValue(r.values[argIdx[2]], arena, intermediate, intermediateCharge)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
 		createMissing := true
 		if argc == 4 && r.values[argIdx[3]].value.kind == kindBool {
 			createMissing = r.values[argIdx[3]].value.bval
 		}
 		start := len(*arena)
-		*arena, err = appendJSONSetPath(*arena, vibejson.RawValue{Src: targetRaw}, segments, newValRaw, createMissing)
-		if err != nil {
+		if err := appendJSONSetPath(arena, vibejson.RawValue{Src: targetRaw}, segments, newValRaw, createMissing, intermediate, intermediateCharge, cancel); err != nil {
 			return statementScalarValue{}, err
 		}
-		return arenaJSONValue(arena, start), nil
+		return arenaJSONValueBounded(arena, start, intermediate, intermediateCharge, "scalar jsonb_set workspace")
 	case "regexp_like", "regexp_count", "regexp_substr":
 		if argc < 2 || argc > 3 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s takes 2 or 3 arguments", ErrScalarType, name)
@@ -1169,32 +1401,49 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		pat, err := requireStringArg(name, r.values[argIdx[1]])
-		if err != nil {
-			return statementScalarValue{}, err
+		cr := node.compiledRegex
+		if cr == nil {
+			cr = node.boundRegex
 		}
-		flags := ""
-		if argc == 3 {
-			flags, err = requireStringArg(name, r.values[argIdx[2]])
+		if cr == nil {
+			pat, err := requireStringArg(name, r.values[argIdx[1]])
 			if err != nil {
 				return statementScalarValue{}, err
 			}
-		}
-		re, err := compilePGRegexp(pat, flags)
-		if err != nil {
-			return statementScalarValue{}, fmt.Errorf("%w: %v", ErrInvalidPattern, err)
+			flags := ""
+			if argc == 3 {
+				flags, err = requireStringArg(name, r.values[argIdx[2]])
+				if err != nil {
+					return statementScalarValue{}, err
+				}
+			}
+			cr, err = cachedCompiledPGRegexp(pat, flags)
+			if err != nil {
+				return statementScalarValue{}, fmt.Errorf("%w: %v", ErrInvalidPattern, err)
+			}
 		}
 		switch name {
 		case "regexp_like":
-			return statementScalarValue{value: scalar{kind: kindBool, bval: re.MatchString(src)}}, nil
+			return statementScalarValue{value: scalar{kind: kindBool, bval: cr.re.MatchString(src)}}, nil
 		case "regexp_count":
-			return statementScalarValue{value: arenaIntScalar(arena, int64(len(re.FindAllStringIndex(src, -1))))}, nil
+			count, err := regexpCount(cr, src, cancel)
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+			return statementScalarValue{value: arenaIntScalar(arena, count)}, nil
 		default:
-			loc := re.FindString(src)
-			if loc == "" && !re.MatchString(src) {
+			b := byteview.Bytes(src)
+			if len(b) == 0 {
+				b = emptyNonNilBytes
+			}
+			m := cr.re.Find(b)
+			if m == nil {
 				return nullScalarValue(), nil
 			}
-			return statementScalarValue{value: scalar{kind: kindString, sval: loc}}, nil
+			if len(m) == 0 {
+				return statementScalarValue{value: scalar{kind: kindString, sval: ""}}, nil
+			}
+			return statementScalarValue{value: scalar{kind: kindString, sval: byteview.String(m)}}, nil
 		}
 	case "regexp_replace":
 		if argc < 3 || argc > 4 {
@@ -1204,37 +1453,41 @@ func (r *statementScalar) evalFunc(node *statementScalarNode, arena *[]byte) (st
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		pat, err := requireStringArg(name, r.values[argIdx[1]])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
 		repl, err := requireStringArg(name, r.values[argIdx[2]])
 		if err != nil {
 			return statementScalarValue{}, err
 		}
+		cr := node.compiledRegex
+		if cr == nil {
+			cr = node.boundRegex
+		}
 		flags := ""
-		if argc == 4 {
-			flags, err = requireStringArg(name, r.values[argIdx[3]])
+		if cr != nil {
+			if argc == 4 {
+				flags = r.values[argIdx[3]].value.sval
+			}
+		} else {
+			pat, err := requireStringArg(name, r.values[argIdx[1]])
 			if err != nil {
 				return statementScalarValue{}, err
 			}
+			if argc == 4 {
+				flags, err = requireStringArg(name, r.values[argIdx[3]])
+				if err != nil {
+					return statementScalarValue{}, err
+				}
+			}
+			cr, err = cachedCompiledPGRegexp(pat, flags)
+			if err != nil {
+				return statementScalarValue{}, fmt.Errorf("%w: %v", ErrInvalidPattern, err)
+			}
 		}
-		re, err := compilePGRegexp(pat, flags)
+		global := strings.ContainsRune(flags, 'g')
+		out, err := appendRegexpReplace(arena, cr, src, repl, global, intermediate, intermediateCharge, cancel)
 		if err != nil {
-			return statementScalarValue{}, fmt.Errorf("%w: %v", ErrInvalidPattern, err)
+			return statementScalarValue{}, err
 		}
-		if strings.ContainsRune(flags, 'g') {
-			return statementScalarValue{value: scalar{kind: kindString, sval: re.ReplaceAllString(src, repl)}}, nil
-		}
-		loc := re.FindStringSubmatchIndex(src)
-		if loc == nil {
-			return statementScalarValue{value: scalar{kind: kindString, sval: src}}, nil
-		}
-		start := len(*arena)
-		*arena = append(*arena, src[:loc[0]]...)
-		*arena = re.ExpandString(*arena, repl, src, loc)
-		*arena = append(*arena, src[loc[1]:]...)
-		return arenaStringValue(arena, start), nil
+		return statementScalarValue{value: scalar{kind: kindString, sval: out}}, nil
 	default:
 		return statementScalarValue{}, fmt.Errorf("%w: unknown scalar function %q", ErrScalarType, name)
 	}
@@ -1255,6 +1508,577 @@ func arenaJSONValue(arena *[]byte, start int) statementScalarValue {
 	raw := (*arena)[start:end:end]
 	val := classifyRawInto(vibejson.RawValue{Src: raw}, arena)
 	return statementScalarValue{value: val, cell: cellFromScalar(val), exact: true}
+}
+
+func arenaJSONValueBounded(
+	arena *[]byte,
+	start int,
+	intermediate *intermediateBudget,
+	charge *int64,
+	resource string,
+) (statementScalarValue, error) {
+	end := len(*arena)
+	if end > start && (*arena)[start] == '"' {
+		// Escaped JSON strings append decoded text into *arena during classifyRawInto.
+		rawLen := int64(end - start)
+		if err := reserveScalarArena(intermediate, charge, arena, rawLen, resource); err != nil {
+			return statementScalarValue{}, err
+		}
+		growScalarArena(arena, int(rawLen))
+	}
+	raw := (*arena)[start:end:end]
+	val := classifyRawInto(vibejson.RawValue{Src: raw}, arena)
+	return statementScalarValue{value: val, cell: cellFromScalar(val), exact: true}, nil
+}
+
+const maxUnboundedScalarEvalArenaBytes int64 = 256 << 20
+
+var (
+	emptyByteBacking [1]byte
+	emptyNonNilBytes = emptyByteBacking[:0:0]
+)
+
+func isScalarControlErr(err error) bool {
+	return errors.Is(err, ErrIntermediateBudget) ||
+		errors.Is(err, nodemem.ErrQueryMemory) ||
+		errors.Is(err, nodemem.ErrQueryShed) ||
+		errors.Is(err, ErrCanceled)
+}
+
+func reserveScalarArena(
+	intermediate *intermediateBudget,
+	charge *int64,
+	arena *[]byte,
+	additional int64,
+	resource string,
+) error {
+	if additional <= 0 {
+		return nil
+	}
+	curLen := int64(0)
+	if arena != nil {
+		curLen = int64(len(*arena))
+	}
+	total := saturatedBytes(curLen, additional)
+	if additional > int64(math.MaxInt) || total > int64(math.MaxInt) {
+		limit := int64(-1)
+		if intermediate != nil {
+			limit = intermediate.limit
+		}
+		return &IntermediateBudgetError{
+			Resource: resource,
+			Bytes:    math.MaxInt64,
+			Limit:    limit,
+		}
+	}
+	if intermediate == nil {
+		if total > maxUnboundedScalarEvalArenaBytes {
+			return &IntermediateBudgetError{
+				Resource: resource,
+				Bytes:    total,
+				Limit:    maxUnboundedScalarEvalArenaBytes,
+			}
+		}
+		return nil
+	}
+	if intermediate.limit < 0 && intermediate.node.res == nil && total > maxUnboundedScalarEvalArenaBytes {
+		return &IntermediateBudgetError{
+			Resource: resource,
+			Bytes:    total,
+			Limit:    maxUnboundedScalarEvalArenaBytes,
+		}
+	}
+	if err := intermediate.reserve(resource, additional); err != nil {
+		return err
+	}
+	if charge != nil {
+		*charge = saturatedBytes(*charge, additional)
+	}
+	return nil
+}
+
+func growScalarArena(arena *[]byte, additional int) {
+	if additional <= 0 || cap(*arena)-len(*arena) >= additional {
+		return
+	}
+	need := len(*arena) + additional
+	newCap := need
+	if need <= maxRetainedScalarEvalArenaBytes {
+		if doubled := cap(*arena) * 2; doubled > newCap {
+			newCap = min(doubled, maxRetainedScalarEvalArenaBytes)
+		}
+	}
+	buf := make([]byte, len(*arena), newCap)
+	copy(buf, *arena)
+	*arena = buf
+}
+
+func cellJSONLen(cell Cell) int64 {
+	if len(cell.raw) != 0 {
+		return int64(len(cell.raw))
+	}
+	switch cell.kind {
+	case TypeNull:
+		return 4
+	case TypeBool:
+		if cell.flag&cellTrue != 0 {
+			return 4
+		}
+		return 5
+	case TypeString:
+		return jsonStringEncodedLen(cell.text)
+	case TypeNumber:
+		var scratch [32]byte
+		return int64(len(cell.AppendJSON(scratch[:0])))
+	default:
+		return 0
+	}
+}
+
+func scalarDisplayLen(v statementScalarValue) int64 {
+	switch v.value.kind {
+	case kindString:
+		return int64(len(v.value.sval))
+	case kindBool:
+		if v.value.bval {
+			return 4
+		}
+		return 5
+	case kindNumber:
+		return int64(len(v.value.num))
+	default:
+		if v.direct || v.exact {
+			return cellJSONLen(v.cell)
+		}
+		return 0
+	}
+}
+
+func scalarDisplayJSONStringLen(v statementScalarValue) int64 {
+	switch v.value.kind {
+	case kindString:
+		return jsonStringEncodedLen(v.value.sval)
+	case kindBool:
+		if v.value.bval {
+			return 6 // "true"
+		}
+		return 7 // "false"
+	case kindNumber:
+		return saturatedBytes(int64(len(v.value.num)), 2)
+	default:
+		if v.direct || v.exact {
+			if len(v.cell.raw) != 0 {
+				return jsonStringEncodedLen(byteview.String(v.cell.raw))
+			}
+			var buf [64]byte
+			b := v.cell.AppendJSON(buf[:0])
+			return jsonStringEncodedLen(byteview.String(b))
+		}
+		return 2
+	}
+}
+
+func scalarJSONEncodedLen(v statementScalarValue) int64 {
+	if v.isNull() {
+		return 4
+	}
+	if v.direct || v.exact {
+		return cellJSONLen(v.cell)
+	}
+	switch v.value.kind {
+	case kindString:
+		return jsonStringEncodedLen(v.value.sval)
+	case kindBool:
+		if v.value.bval {
+			return 4
+		}
+		return 5
+	case kindNumber:
+		return int64(len(v.value.num))
+	default:
+		return 4
+	}
+}
+
+func scalarJSONBytesBounded(
+	v statementScalarValue,
+	arena *[]byte,
+	intermediate *intermediateBudget,
+	charge *int64,
+	resource string,
+) ([]byte, error) {
+	if v.isNull() {
+		return nullBytes, nil
+	}
+	if (v.direct || v.exact) && v.cell.raw != nil {
+		return v.cell.raw, nil
+	}
+	if v.value.kind == kindNumber && v.value.num != nil {
+		return v.value.num, nil
+	}
+	if v.value.kind == kindBool {
+		if v.value.bval {
+			return trueBytes, nil
+		}
+		return falseBytes, nil
+	}
+	need := scalarJSONEncodedLen(v)
+	if err := reserveScalarArena(intermediate, charge, arena, need, resource); err != nil {
+		return nil, err
+	}
+	growScalarArena(arena, int(need))
+	start := len(*arena)
+	*arena = appendScalarJSON(*arena, v)
+	return (*arena)[start:len(*arena):len(*arena)], nil
+}
+
+// jsonPrettyUpperBound computes a tight upper bound on the byte length of
+// vibejson.AppendIndent(dst, raw, "", "    ") without allocating.
+func jsonPrettyUpperBound(raw []byte) int64 {
+	total := int64(len(raw))
+	var depth int64
+	inString := false
+	escaped := false
+	for _, b := range raw {
+		if inString {
+			if escaped {
+				escaped = false
+			} else if b == '\\' {
+				escaped = true
+			} else if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			total = saturatedBytes(total, saturatedBytes(1, saturatedProduct(depth, 4)))
+		case ',':
+			total = saturatedBytes(total, saturatedBytes(1, saturatedProduct(depth, 4)))
+		case ':':
+			total = saturatedBytes(total, 1)
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+			total = saturatedBytes(total, saturatedBytes(1, saturatedProduct(depth, 4)))
+		}
+	}
+	return total
+}
+
+func regexpCount(cr *compiledPGRegexp, src string, cancel *CancelFlag) (int64, error) {
+	re := cr.re
+	if !cr.hasLeftAnchor {
+		if prefix, complete := re.LiteralPrefix(); complete {
+			if prefix == "" {
+				return int64(runeCountFast(src) + 1), nil
+			}
+			return int64(strings.Count(src, prefix)), nil
+		}
+		var count int64
+		pos := 0
+		prevMatchEnd := -1
+		iter := 0
+		for pos <= len(src) {
+			if err := cancellationCheckpoint(cancel, iter); err != nil {
+				return 0, err
+			}
+			iter++
+			loc := re.FindStringIndex(src[pos:])
+			if loc == nil {
+				break
+			}
+			m0 := pos + loc[0]
+			m1 := pos + loc[1]
+			accept := true
+			if m1 == pos {
+				if m0 == prevMatchEnd {
+					accept = false
+				}
+				if pos < len(src) {
+					_, width := utf8.DecodeRuneInString(src[pos:])
+					pos += width
+				} else {
+					pos = len(src) + 1
+				}
+			} else {
+				pos = m1
+			}
+			prevMatchEnd = m1
+			if accept {
+				count++
+			}
+		}
+		return count, nil
+	}
+	if cr.beginTextOnly {
+		if re.MatchString(src) {
+			return 1, nil
+		}
+		return 0, nil
+	}
+	return int64(len(re.FindAllStringIndex(src, -1))), nil
+}
+
+func extractRegexpExpandName(str string) (name string, num int, rest string, ok bool) {
+	if str == "" {
+		return "", 0, "", false
+	}
+	brace := false
+	if str[0] == '{' {
+		brace = true
+		str = str[1:]
+	}
+	i := 0
+	for i < len(str) {
+		r, size := utf8.DecodeRuneInString(str[i:])
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+			break
+		}
+		i += size
+	}
+	if i == 0 {
+		return "", 0, "", false
+	}
+	name = str[:i]
+	if brace {
+		if i >= len(str) || str[i] != '}' {
+			return "", 0, "", false
+		}
+		i++
+	}
+	num = 0
+	for j := 0; j < len(name); j++ {
+		if name[j] < '0' || name[j] > '9' || num >= 1e8 {
+			num = -1
+			break
+		}
+		num = num*10 + int(name[j]) - '0'
+	}
+	if name[0] == '0' && len(name) > 1 {
+		num = -1
+	}
+	return name, num, str[i:], true
+}
+
+func regexpExpandLen(re *regexp.Regexp, template string, match []int) int64 {
+	var total int64
+	for len(template) > 0 {
+		before, after, ok := strings.Cut(template, "$")
+		if !ok {
+			total = saturatedBytes(total, int64(len(template)))
+			break
+		}
+		total = saturatedBytes(total, int64(len(before)))
+		template = after
+		if template != "" && template[0] == '$' {
+			total = saturatedBytes(total, 1)
+			template = template[1:]
+			continue
+		}
+		name, num, rest, ok := extractRegexpExpandName(template)
+		if !ok {
+			total = saturatedBytes(total, 1)
+			continue
+		}
+		template = rest
+		if num >= 0 {
+			if 2*num+1 < len(match) && match[2*num] >= 0 {
+				total = saturatedBytes(total, int64(match[2*num+1]-match[2*num]))
+			}
+		} else if idx := re.SubexpIndex(name); idx >= 0 && 2*idx+1 < len(match) && match[2*idx] >= 0 {
+			total = saturatedBytes(total, int64(match[2*idx+1]-match[2*idx]))
+		}
+	}
+	return total
+}
+
+func appendRegexpReplace(
+	arena *[]byte,
+	cr *compiledPGRegexp,
+	src, repl string,
+	global bool,
+	intermediate *intermediateBudget,
+	charge *int64,
+	cancel *CancelFlag,
+) (string, error) {
+	const resource = "scalar regexp_replace workspace"
+	re := cr.re
+	hasExpand := strings.IndexByte(repl, '$') >= 0
+	if !global || cr.beginTextOnly {
+		if !hasExpand {
+			loc := re.FindStringIndex(src)
+			if loc == nil {
+				return src, nil
+			}
+			need := saturatedBytes(saturatedBytes(int64(loc[0]), int64(len(repl))), int64(len(src)-loc[1]))
+			if err := reserveScalarArena(intermediate, charge, arena, need, resource); err != nil {
+				return "", err
+			}
+			growScalarArena(arena, int(need))
+			start := len(*arena)
+			*arena = append(*arena, src[:loc[0]]...)
+			*arena = append(*arena, repl...)
+			*arena = append(*arena, src[loc[1]:]...)
+			return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
+		}
+		loc := re.FindStringSubmatchIndex(src)
+		if loc == nil {
+			return src, nil
+		}
+		expanded := regexpExpandLen(re, repl, loc)
+		need := saturatedBytes(saturatedBytes(int64(loc[0]), expanded), int64(len(src)-loc[1]))
+		if err := reserveScalarArena(intermediate, charge, arena, need, resource); err != nil {
+			return "", err
+		}
+		growScalarArena(arena, int(need))
+		start := len(*arena)
+		*arena = append(*arena, src[:loc[0]]...)
+		*arena = re.ExpandString(*arena, repl, src, loc)
+		*arena = append(*arena, src[loc[1]:]...)
+		return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
+	}
+
+	if !cr.hasLeftAnchor {
+		if !hasExpand {
+			if prefix, complete := re.LiteralPrefix(); complete {
+				return appendReplaceAll(arena, src, prefix, repl, intermediate, charge, cancel)
+			}
+		}
+		var loc []int
+		if !hasExpand {
+			loc = re.FindStringIndex(src)
+		} else {
+			loc = re.FindStringSubmatchIndex(src)
+		}
+		if loc == nil {
+			return src, nil
+		}
+		start := len(*arena)
+		lastMatchEnd := 0
+		searchPos := 0
+		iter := 0
+		for {
+			if iter > 0 {
+				if err := cancellationCheckpoint(cancel, iter); err != nil {
+					return "", err
+				}
+				if searchPos > len(src) {
+					break
+				}
+				if !hasExpand {
+					loc = re.FindStringIndex(src[searchPos:])
+				} else {
+					loc = re.FindStringSubmatchIndex(src[searchPos:])
+				}
+				if loc == nil {
+					break
+				}
+				for j := range loc {
+					if loc[j] >= 0 {
+						loc[j] += searchPos
+					}
+				}
+			}
+			iter++
+			a0, a1 := loc[0], loc[1]
+			unmatched := int64(a0 - lastMatchEnd)
+			var replLen int64
+			doReplace := a1 > lastMatchEnd || a0 == 0
+			if doReplace {
+				if !hasExpand {
+					replLen = int64(len(repl))
+				} else {
+					replLen = regexpExpandLen(re, repl, loc)
+				}
+			}
+			if err := reserveScalarArena(intermediate, charge, arena, saturatedBytes(unmatched, replLen), resource); err != nil {
+				return "", err
+			}
+			*arena = append(*arena, src[lastMatchEnd:a0]...)
+			if doReplace {
+				if !hasExpand {
+					*arena = append(*arena, repl...)
+				} else {
+					*arena = re.ExpandString(*arena, repl, src, loc)
+				}
+			}
+			lastMatchEnd = a1
+			_, width := utf8.DecodeRuneInString(src[searchPos:])
+			if searchPos+width > a1 {
+				searchPos += width
+			} else if searchPos+1 > a1 {
+				searchPos++
+			} else {
+				searchPos = a1
+			}
+		}
+		if err := reserveScalarArena(intermediate, charge, arena, int64(len(src)-lastMatchEnd), resource); err != nil {
+			return "", err
+		}
+		*arena = append(*arena, src[lastMatchEnd:]...)
+		return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
+	}
+
+	// Left-context anchored global pattern ((?m)^, \b, \B, a|^b).
+	if !re.MatchString(src) {
+		return src, nil
+	}
+	maxMatches := -1
+	if !hasExpand && len(repl) > 0 {
+		rem := intermediate.remaining()
+		if rem >= 0 {
+			limitMatches := rem/int64(len(repl)) + 2
+			if limitMatches < int64(math.MaxInt) {
+				maxMatches = int(limitMatches)
+			}
+		}
+	}
+	var locs [][]int
+	if !hasExpand {
+		locs = re.FindAllStringIndex(src, maxMatches)
+	} else {
+		locs = re.FindAllStringSubmatchIndex(src, maxMatches)
+	}
+	if len(locs) == 0 {
+		return src, nil
+	}
+	var total int64
+	lastEnd := 0
+	for i, loc := range locs {
+		if err := cancellationCheckpoint(cancel, i); err != nil {
+			return "", err
+		}
+		total = saturatedBytes(total, int64(loc[0]-lastEnd))
+		if !hasExpand {
+			total = saturatedBytes(total, int64(len(repl)))
+		} else {
+			total = saturatedBytes(total, regexpExpandLen(re, repl, loc))
+		}
+		lastEnd = loc[1]
+	}
+	total = saturatedBytes(total, int64(len(src)-lastEnd))
+	if err := reserveScalarArena(intermediate, charge, arena, total, resource); err != nil {
+		return "", err
+	}
+	growScalarArena(arena, int(total))
+	start := len(*arena)
+	lastEnd = 0
+	for _, loc := range locs {
+		*arena = append(*arena, src[lastEnd:loc[0]]...)
+		if !hasExpand {
+			*arena = append(*arena, repl...)
+		} else {
+			*arena = re.ExpandString(*arena, repl, src, loc)
+		}
+		lastEnd = loc[1]
+	}
+	*arena = append(*arena, src[lastEnd:]...)
+	return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 }
 
 func appendUUID(dst []byte, u [16]byte) []byte {
@@ -1291,11 +2115,32 @@ func runeCountFast(s string) int {
 	return len(s)
 }
 
-func appendLower(arena *[]byte, s string) string {
+func appendLower(
+	arena *[]byte,
+	s string,
+	intermediate *intermediateBudget,
+	charge *int64,
+) (string, error) {
 	needsChange := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= utf8.RuneSelf {
+			need := int64(i)
+			for j := i; j < len(s); {
+				b := s[j]
+				if b < utf8.RuneSelf {
+					need++
+					j++
+					continue
+				}
+				ch, size := utf8.DecodeRuneInString(s[j:])
+				need = saturatedBytes(need, int64(utf8.RuneLen(unicode.ToLower(ch))))
+				j += size
+			}
+			if err := reserveScalarArena(intermediate, charge, arena, need, "scalar lower workspace"); err != nil {
+				return "", err
+			}
+			growScalarArena(arena, int(need))
 			start := len(*arena)
 			*arena = append(*arena, s[:i]...)
 			if needsChange {
@@ -1320,15 +2165,19 @@ func appendLower(arena *[]byte, s string) string {
 				*arena = utf8.AppendRune(*arena, unicode.ToLower(ch))
 				i += size
 			}
-			return byteview.String((*arena)[start:len(*arena):len(*arena)])
+			return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 		}
 		if c >= 'A' && c <= 'Z' {
 			needsChange = true
 		}
 	}
 	if !needsChange {
-		return s
+		return s, nil
 	}
+	if err := reserveScalarArena(intermediate, charge, arena, int64(len(s)), "scalar lower workspace"); err != nil {
+		return "", err
+	}
+	growScalarArena(arena, len(s))
 	start := len(*arena)
 	*arena = append(*arena, s...)
 	dst := (*arena)[start:len(*arena)]
@@ -1337,14 +2186,35 @@ func appendLower(arena *[]byte, s string) string {
 			dst[i] += 'a' - 'A'
 		}
 	}
-	return byteview.String((*arena)[start:len(*arena):len(*arena)])
+	return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 }
 
-func appendUpper(arena *[]byte, s string) string {
+func appendUpper(
+	arena *[]byte,
+	s string,
+	intermediate *intermediateBudget,
+	charge *int64,
+) (string, error) {
 	needsChange := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= utf8.RuneSelf {
+			need := int64(i)
+			for j := i; j < len(s); {
+				b := s[j]
+				if b < utf8.RuneSelf {
+					need++
+					j++
+					continue
+				}
+				ch, size := utf8.DecodeRuneInString(s[j:])
+				need = saturatedBytes(need, int64(utf8.RuneLen(unicode.ToUpper(ch))))
+				j += size
+			}
+			if err := reserveScalarArena(intermediate, charge, arena, need, "scalar upper workspace"); err != nil {
+				return "", err
+			}
+			growScalarArena(arena, int(need))
 			start := len(*arena)
 			*arena = append(*arena, s[:i]...)
 			if needsChange {
@@ -1369,15 +2239,19 @@ func appendUpper(arena *[]byte, s string) string {
 				*arena = utf8.AppendRune(*arena, unicode.ToUpper(ch))
 				i += size
 			}
-			return byteview.String((*arena)[start:len(*arena):len(*arena)])
+			return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 		}
 		if c >= 'a' && c <= 'z' {
 			needsChange = true
 		}
 	}
 	if !needsChange {
-		return s
+		return s, nil
 	}
+	if err := reserveScalarArena(intermediate, charge, arena, int64(len(s)), "scalar upper workspace"); err != nil {
+		return "", err
+	}
+	growScalarArena(arena, len(s))
 	start := len(*arena)
 	*arena = append(*arena, s...)
 	dst := (*arena)[start:len(*arena)]
@@ -1386,7 +2260,7 @@ func appendUpper(arena *[]byte, s string) string {
 			dst[i] -= 'a' - 'A'
 		}
 	}
-	return byteview.String((*arena)[start:len(*arena):len(*arena)])
+	return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 }
 
 func isASCIISpace(c byte) bool {
@@ -1423,28 +2297,61 @@ func trimRightSpaceFast(s string) string {
 	return ""
 }
 
-func appendReplaceAll(arena *[]byte, s, oldS, newS string) string {
+func appendReplaceAll(
+	arena *[]byte,
+	s, oldS, newS string,
+	intermediate *intermediateBudget,
+	charge *int64,
+	cancel *CancelFlag,
+) (string, error) {
 	if oldS == newS {
-		return s
+		return s, nil
 	}
 	if oldS == "" {
+		runes := int64(runeCountFast(s))
+		need := saturatedBytes(int64(len(s)), saturatedProduct(saturatedBytes(runes, 1), int64(len(newS))))
+		if err := reserveScalarArena(intermediate, charge, arena, need, "scalar replace workspace"); err != nil {
+			return "", err
+		}
+		growScalarArena(arena, int(need))
 		start := len(*arena)
 		*arena = append(*arena, newS...)
+		iter := 0
 		for i := 0; i < len(s); {
+			if err := cancellationCheckpoint(cancel, iter); err != nil {
+				return "", err
+			}
+			iter++
 			_, size := utf8.DecodeRuneInString(s[i:])
 			*arena = append(*arena, s[i:i+size]...)
 			*arena = append(*arena, newS...)
 			i += size
 		}
-		return byteview.String((*arena)[start:len(*arena):len(*arena)])
+		return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 	}
 	idx := strings.Index(s, oldS)
 	if idx < 0 {
-		return s
+		return s, nil
 	}
+	count := int64(strings.Count(s[idx:], oldS))
+	var need int64
+	if len(newS) >= len(oldS) {
+		need = saturatedBytes(int64(len(s)), saturatedProduct(count, int64(len(newS)-len(oldS))))
+	} else {
+		need = int64(len(s)) - count*int64(len(oldS)-len(newS))
+	}
+	if err := reserveScalarArena(intermediate, charge, arena, need, "scalar replace workspace"); err != nil {
+		return "", err
+	}
+	growScalarArena(arena, int(need))
 	start := len(*arena)
 	pos := 0
+	iter := 0
 	for {
+		if err := cancellationCheckpoint(cancel, iter); err != nil {
+			return "", err
+		}
+		iter++
 		*arena = append(*arena, s[pos:pos+idx]...)
 		*arena = append(*arena, newS...)
 		pos += idx + len(oldS)
@@ -1454,7 +2361,7 @@ func appendReplaceAll(arena *[]byte, s, oldS, newS string) string {
 			break
 		}
 	}
-	return byteview.String((*arena)[start:len(*arena):len(*arena)])
+	return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 }
 
 func clampFloatToInt(f float64) int {
@@ -1643,10 +2550,19 @@ func splitPartSlice(s, delim string, field int) string {
 	}
 }
 
-func appendReverse(arena *[]byte, s string) string {
+func appendReverse(
+	arena *[]byte,
+	s string,
+	intermediate *intermediateBudget,
+	charge *int64,
+) (string, error) {
 	if len(s) <= 1 {
-		return s
+		return s, nil
 	}
+	if err := reserveScalarArena(intermediate, charge, arena, int64(len(s)), "scalar reverse workspace"); err != nil {
+		return "", err
+	}
+	growScalarArena(arena, len(s))
 	start := len(*arena)
 	if isASCII(s) {
 		*arena = append(*arena, s...)
@@ -1654,30 +2570,60 @@ func appendReverse(arena *[]byte, s string) string {
 		for i, j := 0, len(dst)-1; i < j; i, j = i+1, j-1 {
 			dst[i], dst[j] = dst[j], dst[i]
 		}
-		return byteview.String((*arena)[start:len(*arena):len(*arena)])
+		return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 	}
 	for i := len(s); i > 0; {
 		_, size := utf8.DecodeLastRuneInString(s[:i])
 		*arena = append(*arena, s[i-size:i]...)
 		i -= size
 	}
-	return byteview.String((*arena)[start:len(*arena):len(*arena)])
+	return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 }
 
-func appendPad(arena *[]byte, s string, n int, fill string, leftPad bool) string {
+func appendPad(
+	arena *[]byte,
+	s string,
+	n int,
+	fill string,
+	leftPad bool,
+	intermediate *intermediateBudget,
+	charge *int64,
+) (string, error) {
 	runeLen := runeCountFast(s)
 	if runeLen >= n {
-		return leftSlice(s, float64(n))
+		return leftSlice(s, float64(n)), nil
 	}
 	if fill == "" {
-		return s
+		return s, nil
 	}
 	need := n - runeLen
+	asciiFill := isASCII(fill)
+	var outBytes int64
+	var full int
+	var remStr string
+	if asciiFill {
+		outBytes = saturatedBytes(int64(len(s)), int64(need))
+	} else {
+		fillRunes := runeCountFast(fill)
+		full = need / fillRunes
+		rem := need % fillRunes
+		if rem > 0 {
+			remStr = leftSlice(fill, float64(rem))
+		}
+		outBytes = saturatedBytes(
+			saturatedBytes(int64(len(s)), saturatedProduct(int64(full), int64(len(fill)))),
+			int64(len(remStr)),
+		)
+	}
+	if err := reserveScalarArena(intermediate, charge, arena, outBytes, "scalar pad workspace"); err != nil {
+		return "", err
+	}
+	growScalarArena(arena, int(outBytes))
 	start := len(*arena)
 	if !leftPad {
 		*arena = append(*arena, s...)
 	}
-	if isASCII(fill) {
+	if asciiFill {
 		for need > 0 {
 			chunk := len(fill)
 			if chunk > need {
@@ -1687,29 +2633,35 @@ func appendPad(arena *[]byte, s string, n int, fill string, leftPad bool) string
 			need -= chunk
 		}
 	} else {
-		fillRunes := runeCountFast(fill)
-		full := need / fillRunes
-		rem := need % fillRunes
 		for i := 0; i < full; i++ {
 			*arena = append(*arena, fill...)
 		}
-		if rem > 0 {
-			*arena = append(*arena, leftSlice(fill, float64(rem))...)
+		if len(remStr) > 0 {
+			*arena = append(*arena, remStr...)
 		}
 	}
 	if leftPad {
 		*arena = append(*arena, s...)
 	}
-	return byteview.String((*arena)[start:len(*arena):len(*arena)])
+	return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 }
 
-func appendInitcap(arena *[]byte, s string) string {
+func appendInitcap(
+	arena *[]byte,
+	s string,
+	intermediate *intermediateBudget,
+	charge *int64,
+) (string, error) {
 	if s == "" {
-		return ""
+		return "", nil
 	}
-	start := len(*arena)
 	newWord := true
 	if isASCII(s) {
+		if err := reserveScalarArena(intermediate, charge, arena, int64(len(s)), "scalar initcap workspace"); err != nil {
+			return "", err
+		}
+		growScalarArena(arena, len(s))
+		start := len(*arena)
 		*arena = append(*arena, s...)
 		dst := (*arena)[start:len(*arena)]
 		for i, c := range dst {
@@ -1726,8 +2678,28 @@ func appendInitcap(arena *[]byte, s string) string {
 				newWord = true
 			}
 		}
-		return byteview.String((*arena)[start:len(*arena):len(*arena)])
+		return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 	}
+	var need int64
+	scanNewWord := true
+	for _, ch := range s {
+		if unicode.IsLetter(ch) || unicode.IsDigit(ch) {
+			if scanNewWord {
+				need = saturatedBytes(need, int64(utf8.RuneLen(unicode.ToUpper(ch))))
+				scanNewWord = false
+			} else {
+				need = saturatedBytes(need, int64(utf8.RuneLen(unicode.ToLower(ch))))
+			}
+		} else {
+			need = saturatedBytes(need, int64(utf8.RuneLen(ch)))
+			scanNewWord = true
+		}
+	}
+	if err := reserveScalarArena(intermediate, charge, arena, need, "scalar initcap workspace"); err != nil {
+		return "", err
+	}
+	growScalarArena(arena, int(need))
+	start := len(*arena)
 	for _, ch := range s {
 		if unicode.IsLetter(ch) || unicode.IsDigit(ch) {
 			if newWord {
@@ -1741,15 +2713,24 @@ func appendInitcap(arena *[]byte, s string) string {
 			newWord = true
 		}
 	}
-	return byteview.String((*arena)[start:len(*arena):len(*arena)])
+	return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 }
 
-func appendTranslate(arena *[]byte, s, from, to string) string {
+func appendTranslate(
+	arena *[]byte,
+	s, from, to string,
+	intermediate *intermediateBudget,
+	charge *int64,
+) (string, error) {
 	if s == "" || from == "" {
-		return s
+		return s, nil
 	}
-	start := len(*arena)
 	if isASCII(s) && isASCII(from) && isASCII(to) {
+		if err := reserveScalarArena(intermediate, charge, arena, int64(len(s)), "scalar translate workspace"); err != nil {
+			return "", err
+		}
+		growScalarArena(arena, len(s))
+		start := len(*arena)
 		var tbl [128]int16
 		for i := range tbl {
 			tbl[i] = -1
@@ -1776,8 +2757,37 @@ func appendTranslate(arena *[]byte, s, from, to string) string {
 				*arena = append(*arena, s[i])
 			}
 		}
-		return byteview.String((*arena)[start:len(*arena):len(*arena)])
+		return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 	}
+	var need int64
+	for _, ch := range s {
+		matchIdx := -1
+		fi := 0
+		for _, fc := range from {
+			if fc == ch {
+				matchIdx = fi
+				break
+			}
+			fi++
+		}
+		if matchIdx < 0 {
+			need = saturatedBytes(need, int64(utf8.RuneLen(ch)))
+			continue
+		}
+		ti := 0
+		for _, tc := range to {
+			if ti == matchIdx {
+				need = saturatedBytes(need, int64(utf8.RuneLen(tc)))
+				break
+			}
+			ti++
+		}
+	}
+	if err := reserveScalarArena(intermediate, charge, arena, need, "scalar translate workspace"); err != nil {
+		return "", err
+	}
+	growScalarArena(arena, int(need))
+	start := len(*arena)
 	for _, ch := range s {
 		matchIdx := -1
 		fi := 0
@@ -1807,7 +2817,7 @@ func appendTranslate(arena *[]byte, s, from, to string) string {
 			continue
 		}
 	}
-	return byteview.String((*arena)[start:len(*arena):len(*arena)])
+	return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 }
 
 func roundOrTruncScale(n, scale float64, doRound bool) (float64, error) {
@@ -1855,10 +2865,6 @@ func roundOrTruncScale(n, scale float64, doRound bool) (float64, error) {
 		return 0, ErrScalarNumericRange
 	}
 	return res, nil
-}
-
-func compilePGRegexp(pat, flags string) (*regexp.Regexp, error) {
-	return cachedPGRegexp(pat, flags)
 }
 
 var arithTimestampLayouts = [...]string{
@@ -1984,12 +2990,18 @@ func parsePGInterval(s string) (years, months, days int, dur time.Duration, ok b
 	return years, months, days, dur, true
 }
 
-func parsePGJSONPathInto(s string, dst []string, arena *[]byte) []string {
+func parsePGJSONPathInto(
+	s string,
+	dst []string,
+	arena *[]byte,
+	intermediate *intermediateBudget,
+	charge *int64,
+) ([]string, error) {
 	s = strings.TrimSpace(s)
 	if len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}' {
 		inner := s[1 : len(s)-1]
 		if inner == "" {
-			return dst
+			return dst, nil
 		}
 		rem := inner
 		for {
@@ -2007,10 +3019,11 @@ func parsePGJSONPathInto(s string, dst []string, arena *[]byte) []string {
 			}
 			rem = rem[idx+1:]
 		}
-		return dst
+		return dst, nil
 	}
 	if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
 		baseLen := len(dst)
+		var controlErr error
 		err := vibejson.EachArray(byteview.Bytes(s), func(_ int, elem vibejson.RawValue) error {
 			if elem.Kind() != document.String {
 				return ErrScalarType
@@ -2018,6 +3031,10 @@ func parsePGJSONPathInto(s string, dst []string, arena *[]byte) []string {
 			if content, clean := elem.StringBytes(); clean {
 				dst = append(dst, byteview.String(content))
 				return nil
+			}
+			if err := reserveScalarArena(intermediate, charge, arena, int64(len(elem.Bytes())), "scalar jsonb_set workspace"); err != nil {
+				controlErr = err
+				return err
 			}
 			start := len(*arena)
 			var ok bool
@@ -2029,15 +3046,18 @@ func parsePGJSONPathInto(s string, dst []string, arena *[]byte) []string {
 			dst = append(dst, byteview.String((*arena)[start:len(*arena):len(*arena)]))
 			return nil
 		})
+		if controlErr != nil {
+			return nil, controlErr
+		}
 		if err == nil {
-			return dst
+			return dst, nil
 		}
 		dst = dst[:baseLen]
 	}
 	if s == "" {
-		return dst
+		return dst, nil
 	}
-	return append(dst, s)
+	return append(dst, s), nil
 }
 
 func trimASCIIBytes(b []byte) []byte {
@@ -2052,17 +3072,32 @@ func trimASCIIBytes(b []byte) []byte {
 	return b[start:end]
 }
 
-func scalarJSONSetTarget(v statementScalarValue, arena *[]byte) ([]byte, error) {
+func scalarJSONSetTarget(
+	v statementScalarValue,
+	arena *[]byte,
+	intermediate *intermediateBudget,
+	charge *int64,
+) ([]byte, error) {
+	const resource = "scalar jsonb_set workspace"
 	if !v.direct && !v.exact && v.value.kind == kindString {
 		trimmed := strings.TrimSpace(v.value.sval)
 		if len(trimmed) > 0 && vibejson.Valid(byteview.Bytes(trimmed)) {
 			return byteview.Bytes(trimmed), nil
 		}
+		need := jsonStringEncodedLen(v.value.sval)
+		if err := reserveScalarArena(intermediate, charge, arena, need, resource); err != nil {
+			return nil, err
+		}
+		growScalarArena(arena, int(need))
 		start := len(*arena)
 		*arena = appendJSONString(*arena, v.value.sval)
 		return (*arena)[start:len(*arena):len(*arena)], nil
 	}
-	raw := trimASCIIBytes(scalarJSONBytes(v, arena))
+	rawBytes, err := scalarJSONBytesBounded(v, arena, intermediate, charge, resource)
+	if err != nil {
+		return nil, err
+	}
+	raw := trimASCIIBytes(rawBytes)
 	if err := vibejson.Validate(raw); err != nil {
 		return nil, err
 	}
@@ -2074,6 +3109,9 @@ func scalarJSONSetTarget(v statementScalarValue, arena *[]byte) ([]byte, error) 
 				return trimmed, nil
 			}
 		} else {
+			if err := reserveScalarArena(intermediate, charge, arena, int64(len(raw)), resource); err != nil {
+				return nil, err
+			}
 			start := len(*arena)
 			if decoded, ok, err := rv.AppendText(*arena); ok && err == nil {
 				*arena = decoded
@@ -2087,182 +3125,304 @@ func scalarJSONSetTarget(v statementScalarValue, arena *[]byte) ([]byte, error) 
 	return raw, nil
 }
 
-func scalarJSONSetValue(v statementScalarValue, arena *[]byte) []byte {
+func scalarJSONSetValue(
+	v statementScalarValue,
+	arena *[]byte,
+	intermediate *intermediateBudget,
+	charge *int64,
+) ([]byte, error) {
+	const resource = "scalar jsonb_set workspace"
 	if v.direct || v.exact {
-		raw := scalarJSONBytes(v, arena)
-		if vibejson.Valid(raw) {
-			return raw
+		raw, err := scalarJSONBytesBounded(v, arena, intermediate, charge, resource)
+		if err != nil {
+			return nil, err
 		}
+		if vibejson.Valid(raw) {
+			return raw, nil
+		}
+		need := jsonStringEncodedLen(byteview.String(raw))
+		if err := reserveScalarArena(intermediate, charge, arena, need, resource); err != nil {
+			return nil, err
+		}
+		growScalarArena(arena, int(need))
 		start := len(*arena)
 		*arena = appendJSONString(*arena, byteview.String(raw))
-		return (*arena)[start:len(*arena):len(*arena)]
+		return (*arena)[start:len(*arena):len(*arena)], nil
 	}
 	if v.value.kind == kindString {
 		if vibejson.Valid(byteview.Bytes(v.value.sval)) {
-			return byteview.Bytes(v.value.sval)
+			return byteview.Bytes(v.value.sval), nil
 		}
+		need := jsonStringEncodedLen(v.value.sval)
+		if err := reserveScalarArena(intermediate, charge, arena, need, resource); err != nil {
+			return nil, err
+		}
+		growScalarArena(arena, int(need))
 		start := len(*arena)
 		*arena = appendJSONString(*arena, v.value.sval)
-		return (*arena)[start:len(*arena):len(*arena)]
+		return (*arena)[start:len(*arena):len(*arena)], nil
 	}
-	return scalarJSONBytes(v, arena)
+	return scalarJSONBytesBounded(v, arena, intermediate, charge, resource)
 }
 
-func appendJSONSetPath(dst []byte, target vibejson.RawValue, path []string, newVal []byte, createMissing bool) ([]byte, error) {
+func appendJSONSetPath(
+	arena *[]byte,
+	target vibejson.RawValue,
+	path []string,
+	newVal []byte,
+	createMissing bool,
+	intermediate *intermediateBudget,
+	charge *int64,
+	cancel *CancelFlag,
+) error {
+	const resource = "scalar jsonb_set workspace"
 	if len(path) == 0 {
-		return append(dst, newVal...), nil
+		if err := reserveScalarArena(intermediate, charge, arena, int64(len(newVal)), resource); err != nil {
+			return err
+		}
+		*arena = append(*arena, newVal...)
+		return nil
 	}
 	key := path[0]
 	switch target.Kind() {
 	case document.Object:
-		dst = append(dst, '{')
+		if err := reserveScalarArena(intermediate, charge, arena, 2, resource); err != nil {
+			return err
+		}
+		*arena = append(*arena, '{')
 		first := true
 		found := false
+		count := 0
 		err := vibejson.EachObject(target.Bytes(), func(k string, v vibejson.RawValue) error {
+			if err := cancellationCheckpoint(cancel, count); err != nil {
+				return err
+			}
+			count++
+			keyBytes := saturatedBytes(jsonStringEncodedLen(k), 2)
+			if err := reserveScalarArena(intermediate, charge, arena, keyBytes, resource); err != nil {
+				return err
+			}
 			if !first {
-				dst = append(dst, ',')
+				*arena = append(*arena, ',')
 			}
 			first = false
-			dst = appendJSONString(dst, k)
-			dst = append(dst, ':')
+			*arena = appendJSONString(*arena, k)
+			*arena = append(*arena, ':')
 			if k == key {
 				found = true
 				if len(path) == 1 {
-					dst = append(dst, newVal...)
+					if err := reserveScalarArena(intermediate, charge, arena, int64(len(newVal)), resource); err != nil {
+						return err
+					}
+					*arena = append(*arena, newVal...)
 					return nil
 				}
-				var subErr error
-				dst, subErr = appendJSONSetPath(dst, v, path[1:], newVal, createMissing)
-				return subErr
+				return appendJSONSetPath(arena, v, path[1:], newVal, createMissing, intermediate, charge, cancel)
 			}
-			dst = append(dst, v.Bytes()...)
+			vb := v.Bytes()
+			if err := reserveScalarArena(intermediate, charge, arena, int64(len(vb)), resource); err != nil {
+				return err
+			}
+			*arena = append(*arena, vb...)
 			return nil
 		})
 		if err != nil {
-			return dst, err
+			return err
 		}
 		if !found && createMissing && len(path) == 1 {
-			if !first {
-				dst = append(dst, ',')
+			add := saturatedBytes(saturatedBytes(jsonStringEncodedLen(key), 2), int64(len(newVal)))
+			if err := reserveScalarArena(intermediate, charge, arena, add, resource); err != nil {
+				return err
 			}
-			dst = appendJSONString(dst, key)
-			dst = append(dst, ':')
-			dst = append(dst, newVal...)
+			if !first {
+				*arena = append(*arena, ',')
+			}
+			*arena = appendJSONString(*arena, key)
+			*arena = append(*arena, ':')
+			*arena = append(*arena, newVal...)
 		}
-		dst = append(dst, '}')
-		return dst, nil
+		*arena = append(*arena, '}')
+		return nil
 	case document.Array:
 		idx, convErr := strconv.Atoi(key)
 		if convErr != nil {
-			return append(dst, target.Bytes()...), nil
+			tb := target.Bytes()
+			if err := reserveScalarArena(intermediate, charge, arena, int64(len(tb)), resource); err != nil {
+				return err
+			}
+			*arena = append(*arena, tb...)
+			return nil
 		}
 		arrLen := 0
 		if err := vibejson.EachArray(target.Bytes(), func(_ int, _ vibejson.RawValue) error {
 			arrLen++
 			return nil
 		}); err != nil {
-			return dst, err
+			return err
 		}
 		if idx < 0 {
 			idx = arrLen + idx
 		}
 		if idx < 0 || idx >= arrLen {
 			if !createMissing || len(path) != 1 {
-				return append(dst, target.Bytes()...), nil
+				tb := target.Bytes()
+				if err := reserveScalarArena(intermediate, charge, arena, int64(len(tb)), resource); err != nil {
+					return err
+				}
+				*arena = append(*arena, tb...)
+				return nil
 			}
-			dst = append(dst, '[')
+			if err := reserveScalarArena(intermediate, charge, arena, saturatedBytes(int64(len(newVal)), 3), resource); err != nil {
+				return err
+			}
+			*arena = append(*arena, '[')
 			first := true
 			if idx < 0 {
-				dst = append(dst, newVal...)
+				*arena = append(*arena, newVal...)
 				first = false
 			}
-			if err := vibejson.EachArray(target.Bytes(), func(_ int, v vibejson.RawValue) error {
+			if err := vibejson.EachArray(target.Bytes(), func(i int, v vibejson.RawValue) error {
+				if err := cancellationCheckpoint(cancel, i); err != nil {
+					return err
+				}
+				vb := v.Bytes()
+				if err := reserveScalarArena(intermediate, charge, arena, saturatedBytes(int64(len(vb)), 1), resource); err != nil {
+					return err
+				}
 				if !first {
-					dst = append(dst, ',')
+					*arena = append(*arena, ',')
 				}
 				first = false
-				dst = append(dst, v.Bytes()...)
+				*arena = append(*arena, vb...)
 				return nil
 			}); err != nil {
-				return dst, err
+				return err
 			}
 			if idx >= arrLen {
 				if !first {
-					dst = append(dst, ',')
+					*arena = append(*arena, ',')
 				}
-				dst = append(dst, newVal...)
+				*arena = append(*arena, newVal...)
 			}
-			dst = append(dst, ']')
-			return dst, nil
+			*arena = append(*arena, ']')
+			return nil
 		}
-		dst = append(dst, '[')
+		if err := reserveScalarArena(intermediate, charge, arena, 2, resource); err != nil {
+			return err
+		}
+		*arena = append(*arena, '[')
 		err := vibejson.EachArray(target.Bytes(), func(i int, v vibejson.RawValue) error {
+			if err := cancellationCheckpoint(cancel, i); err != nil {
+				return err
+			}
 			if i > 0 {
-				dst = append(dst, ',')
+				if err := reserveScalarArena(intermediate, charge, arena, 1, resource); err != nil {
+					return err
+				}
+				*arena = append(*arena, ',')
 			}
 			if i == idx {
 				if len(path) == 1 {
-					dst = append(dst, newVal...)
+					if err := reserveScalarArena(intermediate, charge, arena, int64(len(newVal)), resource); err != nil {
+						return err
+					}
+					*arena = append(*arena, newVal...)
 					return nil
 				}
-				var subErr error
-				dst, subErr = appendJSONSetPath(dst, v, path[1:], newVal, createMissing)
-				return subErr
+				return appendJSONSetPath(arena, v, path[1:], newVal, createMissing, intermediate, charge, cancel)
 			}
-			dst = append(dst, v.Bytes()...)
+			vb := v.Bytes()
+			if err := reserveScalarArena(intermediate, charge, arena, int64(len(vb)), resource); err != nil {
+				return err
+			}
+			*arena = append(*arena, vb...)
 			return nil
 		})
 		if err != nil {
-			return dst, err
+			return err
 		}
-		dst = append(dst, ']')
-		return dst, nil
+		*arena = append(*arena, ']')
+		return nil
 	default:
-		return append(dst, target.Bytes()...), nil
+		tb := target.Bytes()
+		if err := reserveScalarArena(intermediate, charge, arena, int64(len(tb)), resource); err != nil {
+			return err
+		}
+		*arena = append(*arena, tb...)
+		return nil
 	}
 }
 
-func appendStripJSONNulls(dst []byte, raw vibejson.RawValue) ([]byte, error) {
+func appendStripJSONNulls(
+	arena *[]byte,
+	raw vibejson.RawValue,
+	intermediate *intermediateBudget,
+	charge *int64,
+	cancel *CancelFlag,
+) error {
+	const resource = "scalar json_strip_nulls workspace"
 	switch raw.Kind() {
 	case document.Object:
-		dst = append(dst, '{')
+		if err := reserveScalarArena(intermediate, charge, arena, 2, resource); err != nil {
+			return err
+		}
+		*arena = append(*arena, '{')
 		first := true
+		count := 0
 		err := vibejson.EachObject(raw.Bytes(), func(k string, v vibejson.RawValue) error {
+			if err := cancellationCheckpoint(cancel, count); err != nil {
+				return err
+			}
+			count++
 			if v.IsNull() {
 				return nil
 			}
+			add := saturatedBytes(jsonStringEncodedLen(k), 2)
+			if err := reserveScalarArena(intermediate, charge, arena, add, resource); err != nil {
+				return err
+			}
 			if !first {
-				dst = append(dst, ',')
+				*arena = append(*arena, ',')
 			}
 			first = false
-			dst = appendJSONString(dst, k)
-			dst = append(dst, ':')
-			var subErr error
-			dst, subErr = appendStripJSONNulls(dst, v)
-			return subErr
+			*arena = appendJSONString(*arena, k)
+			*arena = append(*arena, ':')
+			return appendStripJSONNulls(arena, v, intermediate, charge, cancel)
 		})
 		if err != nil {
-			return dst, err
+			return err
 		}
-		dst = append(dst, '}')
-		return dst, nil
+		*arena = append(*arena, '}')
+		return nil
 	case document.Array:
-		dst = append(dst, '[')
+		if err := reserveScalarArena(intermediate, charge, arena, 2, resource); err != nil {
+			return err
+		}
+		*arena = append(*arena, '[')
 		err := vibejson.EachArray(raw.Bytes(), func(i int, v vibejson.RawValue) error {
-			if i > 0 {
-				dst = append(dst, ',')
+			if err := cancellationCheckpoint(cancel, i); err != nil {
+				return err
 			}
-			var subErr error
-			dst, subErr = appendStripJSONNulls(dst, v)
-			return subErr
+			if i > 0 {
+				if err := reserveScalarArena(intermediate, charge, arena, 1, resource); err != nil {
+					return err
+				}
+				*arena = append(*arena, ',')
+			}
+			return appendStripJSONNulls(arena, v, intermediate, charge, cancel)
 		})
 		if err != nil {
-			return dst, err
+			return err
 		}
-		dst = append(dst, ']')
-		return dst, nil
+		*arena = append(*arena, ']')
+		return nil
 	default:
-		return append(dst, raw.Bytes()...), nil
+		rb := raw.Bytes()
+		if err := reserveScalarArena(intermediate, charge, arena, int64(len(rb)), resource); err != nil {
+			return err
+		}
+		*arena = append(*arena, rb...)
+		return nil
 	}
 }
 

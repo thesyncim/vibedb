@@ -745,7 +745,7 @@ func (p *plan) runEmptyFileDatabaseInto(
 	e *Exec,
 	catalog durable.DatabaseSnapshot,
 ) error {
-	e.Result.fileData = e.Result.fileData[:0]
+	e.Result.fileData.reset()
 	e.Stats = ExecStats{}
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return err

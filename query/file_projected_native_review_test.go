@@ -28,7 +28,7 @@ func TestNativeIntegerBudgetReview(t *testing.T) {
 		}
 		var result Result
 		owned := result.ownProjectedCell(cell)
-		if len(result.fileData) != 0 || string(owned.JSON()) != want {
+		if result.fileData.len() != 0 || string(owned.JSON()) != want {
 			t.Fatalf("native ownership formatted or changed %d", value)
 		}
 	}

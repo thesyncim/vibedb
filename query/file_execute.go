@@ -672,7 +672,7 @@ func (p *plan) runFileInto(
 	catalog durable.DatabaseSnapshot,
 	rangeSource *FileRangeSource,
 ) error {
-	e.Result.fileData = e.Result.fileData[:0]
+	e.Result.fileData.reset()
 	e.Stats = ExecStats{}
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return err
@@ -832,7 +832,7 @@ func (p *plan) runFileInto(
 // persistent index, covering aggregate, zone-pruning, and direct-count paths
 // without even consulting an overlay.
 func (p *plan) runFileOverlayInto(e *Exec, snapshot *durable.Snapshot, overlay FileOverlay) error {
-	e.Result.fileData = e.Result.fileData[:0]
+	e.Result.fileData.reset()
 	e.Stats = ExecStats{}
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return err

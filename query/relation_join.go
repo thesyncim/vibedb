@@ -6,6 +6,7 @@ import (
 	"hash/maphash"
 	"math"
 	"math/bits"
+	"regexp"
 	"strconv"
 	"unsafe"
 
@@ -128,6 +129,11 @@ type relationJoinContains struct {
 	needle vibejson.Index
 }
 
+type relationJoinRegex struct {
+	expr *sqlast.Expr
+	re   *regexp.Regexp
+}
+
 type relationJoinComparison struct {
 	left, right *sqlast.PathExpr
 	op          Op
@@ -149,6 +155,7 @@ type relationJoinStage struct {
 	keyReversed  []bool
 	using        []relationJoinUsing
 	contains        []relationJoinContains
+	regexes         []relationJoinRegex
 	comparisons     []relationJoinComparison
 	algorithm       string
 	leftOutOffsets  []int
@@ -607,6 +614,17 @@ func (j *statementRelationJoin) prepareExpr(expr *sqlast.Expr, stage *relationJo
 			return fmt.Errorf("query: invalid LIKE pattern: %w", err)
 		}
 	}
+	if expr.Kind == sqlast.ExprRegex && expr.Value.Kind == sqlast.OperandString {
+		flags := ""
+		if expr.Insensitive {
+			flags = "i"
+		}
+		if re, err := cachedPGRegexp(expr.Value.Text, flags); err == nil {
+			stage.regexes = append(stage.regexes, relationJoinRegex{
+				expr: expr, re: re,
+			})
+		}
+	}
 	for _, kid := range expr.Kids {
 		if err := j.prepareExpr(kid, stage); err != nil {
 			return err
@@ -631,6 +649,18 @@ func (j *statementRelationJoin) containsNeedle(
 	for i := range stage.contains {
 		if stage.contains[i].expr == expr {
 			return &stage.contains[i].needle
+		}
+	}
+	return nil
+}
+
+func (j *statementRelationJoin) preparedRegex(
+	stage *relationJoinStage,
+	expr *sqlast.Expr,
+) *regexp.Regexp {
+	for i := range stage.regexes {
+		if stage.regexes[i].expr == expr {
+			return stage.regexes[i].re
 		}
 	}
 	return nil
@@ -1812,6 +1842,16 @@ func (j *statementRelationJoin) evalJoinExpr(
 		}
 		value = boolTri(cell.kind == kindString && likeMatch(lit.sval, cell.sval, expr.Insensitive))
 	case sqlast.ExprRegex:
+		if expr.Value.Kind == sqlast.OperandString {
+			if re := j.preparedRegex(stage, expr); re != nil {
+				if cell.kind == kindNull {
+					value = triUnknown
+					break
+				}
+				value = boolTri(cell.kind == kindString && re.MatchString(cell.sval))
+				break
+			}
+		}
 		lit, known, err := j.joinOperand(expr.Value, args)
 		if err != nil {
 			return triFalse, err

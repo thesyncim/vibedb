@@ -259,8 +259,8 @@ func TestRecursiveCTEDefinitionInstallationAndStatementReleaseLifecycle(t *testi
 	_ = runRecursiveDefinitionFixture(t, fixture, &exec, snapshot, 0)
 	fixpoint := &fixture.prepared.runtime.fixpoint
 	if cap(fixpoint.result.cells)+cap(fixpoint.result.data)+cap(fixpoint.result.ends) == 0 ||
-		cap(fixture.anchor.owned[0])+cap(fixture.anchor.owned[1]) == 0 ||
-		cap(fixture.recursive.owned[0])+cap(fixture.recursive.owned[1]) == 0 {
+		fixture.anchor.owned[0].cap()+fixture.anchor.owned[1].cap() == 0 ||
+		fixture.recursive.owned[0].cap()+fixture.recursive.owned[1].cap() == 0 {
 		t.Fatal("test did not establish recursive definition high-water storage")
 	}
 	prepared := fixture.prepared

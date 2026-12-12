@@ -94,6 +94,8 @@ type statementScalarNode struct {
 	representation   OutputRepresentation
 	funcName         string
 	funcArgs         []int32
+	compiledRegex    *compiledPGRegexp
+	boundRegex       *compiledPGRegexp
 }
 
 type statementScalarDependencySpec struct {
@@ -149,7 +151,7 @@ type statementScalarOrdered struct {
 	scratch       []statementScalarOrderRow
 	heap          []scalarOrderEntry
 	values        []scalar
-	arena         []byte
+	arena         byteSlabArena
 	cells         []Cell
 	// columnarGroupOrderPlan is the plan whose columnar grouped execution
 	// may apply post-aggregation ORDER BY + LIMIT/OFFSET directly during
@@ -189,7 +191,7 @@ type statementScalar struct {
 	values             []statementScalarValue
 	outputValues       []statementScalarValue
 	evalArena          []byte
-	resultArena        []byte
+	resultArena        byteSlabArena
 	decimal            sqlScalarDecimal
 	cardinality        bool
 	groupedCardinality bool
@@ -783,9 +785,11 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			}
 			argNodes[i] = compiledArg
 		}
+		compiledRegex := r.precompileLiteralRegexFunc(expr.Value.Text, argNodes)
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarFunc, dependency: -1, left: -1, right: -1,
 			pos: expr.Pos, funcName: expr.Value.Text, funcArgs: argNodes,
+			compiledRegex: compiledRegex,
 		})
 	case sqlast.ScalarPredicate:
 		return r.compileScalarPredicate(s, expr)
@@ -793,6 +797,76 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		return 0, fmt.Errorf("query: invalid scalar expression kind %d", expr.Kind)
 	}
 	return int32(len(r.nodes) - 1), nil
+}
+
+func regexFuncArgPositions(funcName string, argc int) (patIdx, flagsIdx int, ok bool) {
+	switch funcName {
+	case "regexp_like", "regexp_count", "regexp_substr":
+		if argc == 2 {
+			return 1, -1, true
+		}
+		if argc == 3 {
+			return 1, 2, true
+		}
+	case "regexp_replace":
+		if argc == 3 {
+			return 1, -1, true
+		}
+		if argc == 4 {
+			return 1, 3, true
+		}
+	}
+	return -1, -1, false
+}
+
+func (r *statementScalar) precompileLiteralRegexFunc(funcName string, argNodes []int32) *compiledPGRegexp {
+	patPos, flagsPos, ok := regexFuncArgPositions(funcName, len(argNodes))
+	if !ok {
+		return nil
+	}
+	patNode := &r.nodes[argNodes[patPos]]
+	if patNode.kind != statementScalarLiteral || patNode.operand.Kind != sqlast.OperandString {
+		return nil
+	}
+	flags := ""
+	if flagsPos >= 0 {
+		flagsNode := &r.nodes[argNodes[flagsPos]]
+		if flagsNode.kind != statementScalarLiteral || flagsNode.operand.Kind != sqlast.OperandString {
+			return nil
+		}
+		flags = flagsNode.operand.Text
+	}
+	cr, err := cachedCompiledPGRegexp(patNode.operand.Text, flags)
+	if err != nil {
+		// Defer invalid-pattern errors until runtime so dead CASE arms,
+		// filtered rows, and strict NULL propagation retain exact SQL semantics.
+		return nil
+	}
+	return cr
+}
+
+func (r *statementScalar) precompileBoundRegexFunc(funcName string, argNodes []int32) *compiledPGRegexp {
+	patPos, flagsPos, ok := regexFuncArgPositions(funcName, len(argNodes))
+	if !ok {
+		return nil
+	}
+	patNode := &r.nodes[argNodes[patPos]]
+	if patNode.kind != statementScalarLiteral || !patNode.known || patNode.bound.kind != kindString {
+		return nil
+	}
+	flags := ""
+	if flagsPos >= 0 {
+		flagsNode := &r.nodes[argNodes[flagsPos]]
+		if flagsNode.kind != statementScalarLiteral || !flagsNode.known || flagsNode.bound.kind != kindString {
+			return nil
+		}
+		flags = flagsNode.bound.sval
+	}
+	cr, err := cachedCompiledPGRegexp(patNode.bound.sval, flags)
+	if err != nil {
+		return nil
+	}
+	return cr
 }
 
 // foldTextBooleanConstant performs PostgreSQL's analysis-time typinput for a
@@ -994,6 +1068,12 @@ func (r *statementScalar) ownsWhere(expr *sqlast.Expr) bool {
 func (r *statementScalar) buildColumns(s *Statement, args []any) error {
 	for i := range r.nodes {
 		node := &r.nodes[i]
+		if node.kind == statementScalarFunc {
+			if node.compiledRegex == nil {
+				node.boundRegex = r.precompileBoundRegexFunc(node.funcName, node.funcArgs)
+			}
+			continue
+		}
 		if node.kind != statementScalarLiteral {
 			continue
 		}
@@ -1228,7 +1308,7 @@ func (r *statementScalar) evalNodes(
 				materializeIntScalar(&r.values[arg], arena)
 			}
 			var err error
-			value, err = r.evalFunc(node, arena)
+			value, err = r.evalFunc(node, arena, intermediate, intermediateCharge, cancel)
 			if err != nil {
 				return err
 			}
@@ -1276,10 +1356,15 @@ func (r *statementScalar) evalNodes(
 				if left.value.kind != kindString || right.value.kind != kindString {
 					return &ScalarTypeError{Pos: node.pos, Operation: "concatenation", Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
 				}
+				need := saturatedBytes(int64(len(left.value.sval)), int64(len(right.value.sval)))
+				if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar concatenation workspace"); err != nil {
+					return err
+				}
+				growScalarArena(arena, int(need))
 				start := len(*arena)
 				*arena = append(*arena, left.value.sval...)
 				*arena = append(*arena, right.value.sval...)
-				value.value = scalar{kind: kindString, sval: byteview.String((*arena)[start:])}
+				value.value = scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}
 				break
 			}
 			if (node.op == sqlast.ScalarAdd || node.op == sqlast.ScalarSubtract) &&
@@ -1416,6 +1501,16 @@ func (r *statementScalar) resultDependencyColumns() int {
 	return len(r.deps)
 }
 
+const maxRetainedScalarEvalArenaBytes = 64 << 10
+
+func (r *statementScalar) resetEvalArena() {
+	if cap(r.evalArena) > maxRetainedScalarEvalArenaBytes {
+		r.evalArena = nil
+		return
+	}
+	r.evalArena = r.evalArena[:0]
+}
+
 // clearValues severs every borrowed source/result view retained by the lazy
 // scalar program while preserving the warmed slices themselves. CASE leaves
 // unselected nodes untouched, so clearing only the nodes evaluated by the last
@@ -1423,6 +1518,7 @@ func (r *statementScalar) resultDependencyColumns() int {
 func (r *statementScalar) clearValues() {
 	clear(r.values)
 	clear(r.outputValues)
+	r.resetEvalArena()
 	if r.ordered != nil {
 		clear(r.ordered.values)
 		clear(r.ordered.cells)
@@ -1684,21 +1780,17 @@ func (r *statementScalar) keepHaving() bool {
 	return true
 }
 
-func (r *statementScalar) resultCell(value statementScalarValue, arena *[]byte) Cell {
+func (r *statementScalar) resultCell(value statementScalarValue, arena *byteSlabArena) Cell {
 	if value.direct {
 		return value.cell
 	}
 	if value.exact {
 		cell := value.cell
 		if len(cell.text) != 0 {
-			start := len(*arena)
-			*arena = append(*arena, cell.text...)
-			cell.text = byteview.String((*arena)[start:len(*arena):len(*arena)])
+			cell.text = arena.appendString(cell.text)
 		}
 		if len(cell.raw) != 0 && cell.kind != TypeNull && cell.kind != TypeBool {
-			start := len(*arena)
-			*arena = append(*arena, cell.raw...)
-			cell.raw = (*arena)[start:len(*arena):len(*arena)]
+			cell.raw = arena.appendBytes(cell.raw)
 		}
 		return cell
 	}
@@ -1711,22 +1803,21 @@ func (r *statementScalar) resultCell(value statementScalarValue, arena *[]byte) 
 		}
 		return Cell{kind: TypeBool, raw: falseBytes}
 	case kindNumber:
-		start := len(*arena)
+		var raw []byte
 		if len(value.value.num) != 0 {
-			*arena = append(*arena, value.value.num...)
+			raw = arena.appendBytes(value.value.num)
 		} else if value.value.isInt {
-			*arena = appendInt64ScalarDecimal(*arena, value.value.ival)
+			var buf [32]byte
+			raw = arena.appendBytes(appendInt64ScalarDecimal(buf[:0], value.value.ival))
 		}
-		return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: (*arena)[start:len(*arena):len(*arena)]}
+		return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: raw}
 	case kindString:
-		textStart := len(*arena)
-		*arena = append(*arena, value.value.sval...)
-		rawStart := len(*arena)
-		*arena = appendJSONString(*arena, value.value.sval)
+		text := arena.appendString(value.value.sval)
+		raw := arena.appendJSONString(value.value.sval)
 		return Cell{
 			kind: TypeString,
-			text: byteview.String((*arena)[textStart:rawStart]),
-			raw:  (*arena)[rawStart:len(*arena):len(*arena)],
+			text: text,
+			raw:  raw,
 		}
 	default:
 		return Cell{kind: TypeJSON, raw: value.value.raw}
@@ -1749,6 +1840,7 @@ func (r *statementScalar) execute(
 	defer func() {
 		if err != nil {
 			result.abortResult()
+			r.resultArena.reset()
 		}
 	}()
 	if !r.hasAggregate {
@@ -1838,7 +1930,7 @@ func (r *statementScalar) execute(
 				result.abortResult()
 				return Cursor{}, err
 			}
-			r.evalArena = r.evalArena[:0]
+			r.resetEvalArena()
 			dynamicCharge := int64(0)
 			if err := r.evalNodes(
 				result, row, 0, r.predicateNodes, &r.evalArena,
@@ -1913,7 +2005,7 @@ func (r *statementScalar) execute(
 		result.Columns[column].Cells = cells
 	}
 
-	r.resultArena = r.resultArena[:0]
+	r.resultArena.reset()
 	for outRow := 0; outRow < rows; outRow++ {
 		row := startRow + outRow
 		if hasPredicate {
@@ -1927,7 +2019,7 @@ func (r *statementScalar) execute(
 		// predicateNodes. Resetting the arena before output evaluation drops
 		// previous-row temporaries without invalidating any output dependency,
 		// and guarantees filtered/skipped rows never evaluate projection errors.
-		r.evalArena = r.evalArena[:0]
+		r.resetEvalArena()
 		outputCharge := int64(0)
 		if err := r.evalNodes(
 			result, row, r.predicateNodes, len(r.nodes), &r.evalArena,
@@ -1993,7 +2085,7 @@ func (r *statementScalar) executeOrdered(
 	}
 	ordered.rows = ordered.rows[:0]
 	ordered.values = ordered.values[:0]
-	ordered.arena = ordered.arena[:0]
+	ordered.arena.reset()
 	orderCharge := int64(0)
 	defer func() { frame.intermediate.release(orderCharge) }()
 	// Ranked input arrives in exactly the sort's order (score direction
@@ -2012,7 +2104,7 @@ func (r *statementScalar) executeOrdered(
 		if err := cancellationCheckpoint(options.Cancel, row); err != nil {
 			return Cursor{}, err
 		}
-		r.evalArena = r.evalArena[:0]
+		r.resetEvalArena()
 		predicateCharge := int64(0)
 		if err := r.evalNodes(
 			result, row, 0, r.predicateNodes, &r.evalArena,
@@ -2028,7 +2120,7 @@ func (r *statementScalar) executeOrdered(
 			continue
 		}
 		if ordered.havingEnd > ordered.projectionEnd {
-			r.evalArena = r.evalArena[:0]
+			r.resetEvalArena()
 			havingCharge := int64(0)
 			if err := r.evalNodes(
 				result, row, ordered.projectionEnd, ordered.havingEnd,
@@ -2059,7 +2151,7 @@ func (r *statementScalar) executeOrdered(
 		if !ranked {
 			for key := range ordered.order {
 				term := &ordered.order[key]
-				r.evalArena = r.evalArena[:0]
+				r.resetEvalArena()
 				temporaryCharge := int64(0)
 				if err := r.evalNodes(
 					result, row, int(term.start), int(term.end), &r.evalArena,
@@ -2165,12 +2257,12 @@ func (r *statementScalar) executeOrdered(
 	}
 	result.resultBytesUsed = required
 
-	r.resultArena = r.resultArena[:0]
+	r.resultArena.reset()
 	for outRow := range selected {
 		if err := cancellationCheckpoint(options.Cancel, outRow); err != nil {
 			return Cursor{}, err
 		}
-		r.evalArena = r.evalArena[:0]
+		r.resetEvalArena()
 		outputCharge := int64(0)
 		if err := r.evalNodes(
 			result, selected[outRow].input, r.predicateNodes, ordered.projectionEnd,
@@ -2460,25 +2552,19 @@ func scalarOwnedBytes(value scalar) int64 {
 	}
 }
 
-func ownScalar(value scalar, arena *[]byte) scalar {
+func ownScalar(value scalar, arena *byteSlabArena) scalar {
 	switch value.kind {
 	case kindNumber:
 		if len(value.num) == 0 && value.isInt {
 			return value
 		}
-		start := len(*arena)
-		*arena = append(*arena, value.num...)
-		value.num = (*arena)[start:len(*arena):len(*arena)]
+		value.num = arena.appendBytes(value.num)
 		value.raw = value.num
 	case kindString:
-		start := len(*arena)
-		*arena = append(*arena, value.sval...)
-		value.sval = byteview.String((*arena)[start:len(*arena):len(*arena)])
+		value.sval = arena.appendString(value.sval)
 		value.raw = nil
 	case kindContainer:
-		start := len(*arena)
-		*arena = append(*arena, value.raw...)
-		value.raw = (*arena)[start:len(*arena):len(*arena)]
+		value.raw = arena.appendBytes(value.raw)
 	}
 	return value
 }

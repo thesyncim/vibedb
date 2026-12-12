@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
@@ -129,6 +130,7 @@ type lateralGateExpr struct {
 	value       sqlast.Operand
 	list        []sqlast.Operand
 	kids        []lateralGateExpr
+	re          *regexp.Regexp
 }
 
 func prepareStatementLateral(
@@ -782,7 +784,17 @@ func (c *lateralClone) compileGate(expr *sqlast.Expr) (lateralGateExpr, error) {
 		}
 		return gate, nil
 	case sqlast.ExprCompare, sqlast.ExprIn, sqlast.ExprBetween,
-		sqlast.ExprIsNull, sqlast.ExprIsMissing, sqlast.ExprLike, sqlast.ExprRegex:
+		sqlast.ExprIsNull, sqlast.ExprIsMissing, sqlast.ExprLike:
+	case sqlast.ExprRegex:
+		if expr.Value.Kind == sqlast.OperandString {
+			flags := ""
+			if expr.Insensitive {
+				flags = "i"
+			}
+			if re, err := cachedPGRegexp(expr.Value.Text, flags); err == nil {
+				gate.re = re
+			}
+		}
 	case sqlast.ExprContains:
 		return lateralGateExpr{}, sqlast.NewFeatureNotSupportedError(
 			c.text, expr.Path.Pos,
@@ -1086,6 +1098,14 @@ func (l *statementLateral) evalGate(
 		value = boolTri(cell.kind == kindString &&
 			likeMatch(literal.sval, cell.sval, gate.insensitive))
 	case sqlast.ExprRegex:
+		if gate.re != nil {
+			if cell.kind == kindNull {
+				value = triUnknown
+				break
+			}
+			value = boolTri(cell.kind == kindString && gate.re.MatchString(cell.sval))
+			break
+		}
 		literal, known, err := join.joinOperand(gate.value, l.args)
 		if err != nil {
 			return triFalse, err

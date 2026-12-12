@@ -35,8 +35,8 @@ func TestFileProjectionCancellationResetAndEmptyRange(t *testing.T) {
 	if err := plan.RunInto(&execution, FromFileRange(snapshot, &span)); !errors.Is(err, ErrCanceled) {
 		t.Fatalf("canceled range error=%v, want ErrCanceled", err)
 	}
-	if execution.Result.RowCount != 0 || len(execution.Result.fileData) != 0 {
-		t.Fatalf("canceled range exposed result rows=%d bytes=%d", execution.Result.RowCount, len(execution.Result.fileData))
+	if execution.Result.RowCount != 0 || execution.Result.fileData.len() != 0 {
+		t.Fatalf("canceled range exposed result rows=%d bytes=%d", execution.Result.RowCount, execution.Result.fileData.len())
 	}
 
 	cancel.Reset()
@@ -108,8 +108,8 @@ func TestFileProjectionResultBudgetRollbackAndReuse(t *testing.T) {
 			} else if budgetErr.Bytes <= tc.opts.ResultBytes || budgetErr.ByteLimit != tc.opts.ResultBytes {
 				t.Fatalf("byte budget=%+v, want byte limit %d", budgetErr, tc.opts.ResultBytes)
 			}
-			if execution.Result.RowCount != 0 || len(execution.Result.fileData) != 0 {
-				t.Fatalf("failed projection exposed rows=%d bytes=%d", execution.Result.RowCount, len(execution.Result.fileData))
+			if execution.Result.RowCount != 0 || execution.Result.fileData.len() != 0 {
+				t.Fatalf("failed projection exposed rows=%d bytes=%d", execution.Result.RowCount, execution.Result.fileData.len())
 			}
 			if execution.Stats.ProjectedRows != 0 {
 				t.Fatalf("failed projection stats=%+v, want no published projected rows", execution.Stats)
@@ -187,8 +187,8 @@ func TestFileProjectionDeduplicatedPathsFitTightMemory(t *testing.T) {
 	if !errors.Is(err, ErrResultBudget) {
 		t.Fatalf("tight-memory budget error=%v, want ErrResultBudget", err)
 	}
-	if execution.Result.RowCount != 0 || len(execution.Result.fileData) != 0 {
-		t.Fatalf("tight-memory budget exposed rows=%d bytes=%d", execution.Result.RowCount, len(execution.Result.fileData))
+	if execution.Result.RowCount != 0 || execution.Result.fileData.len() != 0 {
+		t.Fatalf("tight-memory budget exposed rows=%d bytes=%d", execution.Result.RowCount, execution.Result.fileData.len())
 	}
 	if execution.Stats.ProjectedRows != 0 {
 		t.Fatalf("tight-memory budget stats=%+v, want generic fallback", execution.Stats)

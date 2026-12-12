@@ -128,7 +128,7 @@ func TestSelfCorrelatedEmptyDurableCatalogIsPresentAndEmpty(t *testing.T) {
 	defer statement.Release()
 	var exec Exec
 	defer exec.Release()
-	exec.Result.fileData = append(exec.Result.fileData, "stale"...)
+	exec.Result.fileData.appendString("stale")
 	exec.Options.MemoryBytes = 1
 	_, err = statement.RunInto(
 		&exec, FromFileDatabase(catalog, "self_catalog_docs"), nil,
@@ -136,8 +136,8 @@ func TestSelfCorrelatedEmptyDurableCatalogIsPresentAndEmpty(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "MemoryBytes") {
 		t.Fatalf("empty catalog 1-byte MemoryBytes = %v", err)
 	}
-	if len(exec.Result.fileData) != 0 {
-		t.Fatalf("invalid empty-catalog run retained %d file bytes", len(exec.Result.fileData))
+	if exec.Result.fileData.len() != 0 {
+		t.Fatalf("invalid empty-catalog run retained %d file bytes", exec.Result.fileData.len())
 	}
 	exec.Options = ExecOptions{Workers: 3}
 	cursor, err := statement.RunInto(

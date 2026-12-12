@@ -495,8 +495,8 @@ func TestRecursiveCTEStatementBudgetsAreAtomicAndReleaseDropsHighWater(t *testin
 	if frame.intermediate.used != 0 {
 		t.Fatalf("successful cleanup retained %d bytes", frame.intermediate.used)
 	}
-	if cap(graph.anchor.owned[0])+cap(graph.anchor.owned[1]) == 0 ||
-		cap(graph.recursive.owned[0])+cap(graph.recursive.owned[1]) == 0 {
+	if graph.anchor.owned[0].cap()+graph.anchor.owned[1].cap() == 0 ||
+		graph.recursive.owned[0].cap()+graph.recursive.owned[1].cap() == 0 {
 		t.Fatal("test did not establish adapter result high-water storage")
 	}
 	runtime.Release()
@@ -504,8 +504,8 @@ func TestRecursiveCTEStatementBudgetsAreAtomicAndReleaseDropsHighWater(t *testin
 	graph.recursive.Release()
 	graph.anchor.Release()
 	graph.recursive.Release()
-	if graph.anchor.owned[0] != nil || graph.anchor.owned[1] != nil ||
-		graph.recursive.owned[0] != nil || graph.recursive.owned[1] != nil ||
+	if graph.anchor.owned[0].cap() != 0 || graph.anchor.owned[1].cap() != 0 ||
+		graph.recursive.owned[0].cap() != 0 || graph.recursive.owned[1].cap() != 0 ||
 		graph.recursiveStmt.cteCatalog().defs[0].recursiveOwner != nil {
 		t.Fatal("adapter Release retained high-water storage or target ownership")
 	}

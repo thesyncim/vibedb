@@ -63,7 +63,7 @@ func TestFileProjectionBorrowsLargeDictionaryReview(t *testing.T) {
 	if cap(execution.file.small.projectionValues) > fileProjectionValueBytes {
 		t.Fatal("borrowed dictionary inflated projection scratch")
 	}
-	if got, want := len(execution.Result.fileData), 2*(len(text)+2); got != want {
+	if got, want := execution.Result.fileData.len(), 2*(len(text)+2); got != want {
 		t.Fatalf("owned %d bytes, want %d", got, want)
 	}
 	if err := snapshot.Close(); err != nil {

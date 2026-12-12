@@ -90,7 +90,7 @@ func (r *Result) beginResultBudget(rows int, bytes int64) {
 	r.resultRowsLimit = rows
 	r.resultBytesLimit = bytes
 	r.resultBytesUsed = 0
-	r.fileData = r.fileData[:0]
+	r.fileData.reset()
 }
 
 func (r *Result) admitResultShape(columns, rows int) error {
@@ -268,7 +268,7 @@ func (r *Result) abortResult() {
 		r.Columns[i].Cells = r.Columns[i].Cells[:0]
 	}
 	r.RowCount = 0
-	r.fileData = r.fileData[:0]
+	r.fileData.reset()
 	r.resultBytesUsed = 0
 }
 

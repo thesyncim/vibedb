@@ -41,8 +41,8 @@ func testResultOwnershipReview(t *testing.T, projected bool) {
 			} else {
 				owned = result.ownFileCell(borrowed)
 			}
-			if len(result.fileData) != test.owned {
-				t.Fatalf("retained %d payload bytes, want %d", len(result.fileData), test.owned)
+			if result.fileData.len() != test.owned {
+				t.Fatalf("retained %d payload bytes, want %d", result.fileData.len(), test.owned)
 			}
 			if resultCellPayloadBytes(owned) != int64(test.owned) {
 				t.Fatalf("budget charged %d bytes, want %d", resultCellPayloadBytes(owned), test.owned)
@@ -69,13 +69,13 @@ func testResultOwnershipReview(t *testing.T, projected bool) {
 		t.Fatal("independently backed text was not owned")
 	}
 	for _, value := range []scalar{{kind: kindNull}, {kind: kindNull, raw: nullBytes}, {kind: kindBool}, {kind: kindBool, bval: true}} {
-		result.fileData = result.fileData[:0]
+		result.fileData.reset()
 		borrowed := cellFromScalar(value)
 		owned := result.ownFileCell(borrowed)
 		if projected {
 			owned = result.ownProjectedCell(borrowed)
 		}
-		if len(result.fileData) != 0 || !bytes.Equal(owned.JSON(), borrowed.JSON()) || owned.flag != borrowed.flag {
+		if result.fileData.len() != 0 || !bytes.Equal(owned.JSON(), borrowed.JSON()) || owned.flag != borrowed.flag {
 			t.Fatal("immutable JSON primitive copied or changed")
 		}
 	}
@@ -86,14 +86,14 @@ func testResultOwnershipReview(t *testing.T, projected bool) {
 		var result Result
 		owned := result.ownFileCell(borrowed)
 		if projected {
-			result.fileData = result.fileData[:0]
+			result.fileData.reset()
 			owned = result.ownProjectedCell(borrowed)
 			if projectedCellPayloadBytes(borrowed) != resultCellPayloadBytes(borrowed) {
 				t.Fatalf("projected accounting mismatch for %s", spelling)
 			}
 		}
 		clear(source)
-		if string(owned.JSON()) != spelling || len(result.fileData) != len(spelling) {
+		if string(owned.JSON()) != spelling || result.fileData.len() != len(spelling) {
 			t.Fatalf("ownership changed %s to %s", spelling, owned.JSON())
 		}
 	}
