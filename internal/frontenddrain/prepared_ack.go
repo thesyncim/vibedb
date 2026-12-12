@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -191,18 +192,22 @@ type PreparedAckResponse struct {
 	SourceCutDigest          [32]byte
 }
 
-func (cut PreparedAckCut) valid() bool {
+func growZero(dst []byte, n int) []byte {
+	start := len(dst)
+	dst = slices.Grow(dst, n)[:start+n]
+	clear(dst[start:])
+	return dst
+}
+
+// validStructure validates every field of cut without computing the
+// ServiceDirectory JSON digest, enabling single-pass canonicalization.
+func (cut *PreparedAckCut) validStructure() bool {
 	if cut.DirectoryRevision == 0 || cut.DirectoryDigest == (replication.Digest{}) ||
 		cut.CatalogGeneration == 0 || cut.CatalogHeadDigest == (replication.Digest{}) ||
 		cut.ServiceDirectoryRevision == 0 || !cut.ServiceDirectory.Valid() ||
 		cut.ServiceDirectory.Revision != cut.ServiceDirectoryRevision ||
 		cut.ServiceDirectory.CatalogGeneration != cut.CatalogGeneration {
 		return false
-	}
-	if cut.ServiceDirectoryDigest != (replication.Digest{}) {
-		if cut.ServiceDirectoryDigest != serviceDirectoryDigest(cut.ServiceDirectory) {
-			return false
-		}
 	}
 	for index, subject := range cut.Subjects {
 		if !subject.valid() || index > 0 && bytes.Compare(cut.Subjects[index-1].DrainID[:], subject.DrainID[:]) >= 0 {
@@ -223,16 +228,28 @@ func (cut PreparedAckCut) valid() bool {
 	return true
 }
 
+func (cut PreparedAckCut) valid() bool {
+	if !cut.validStructure() {
+		return false
+	}
+	if cut.ServiceDirectoryDigest != (replication.Digest{}) {
+		if cut.ServiceDirectoryDigest != serviceDirectoryDigest(cut.ServiceDirectory) {
+			return false
+		}
+	}
+	return true
+}
+
 // Valid reports whether the source cut has all required fences and an
 // internally matching service-directory revision.
 func (cut PreparedAckCut) Valid() bool { return cut.valid() }
 
-func (request PreparedAckRequest) valid() bool {
+func (request *PreparedAckRequest) validHeaderFields() bool {
 	if request.Nonce == ([16]byte{}) ||
 		request.SourcePrincipal == (rafttransport.NodeID{}) ||
 		request.SourcePrincipalKeyDigest == ([32]byte{}) || request.ReceiverNode == (rafttransport.NodeID{}) ||
 		request.ReceiverIncarnation == 0 || request.ReceiverServiceKeyDigest == ([32]byte{}) ||
-		request.ReceiverNodeRevision == 0 || !request.SourceCut.valid() {
+		request.ReceiverNodeRevision == 0 {
 		return false
 	}
 	if request.GrantDigest != ([32]byte{}) && request.DrainID == ([32]byte{}) {
@@ -242,6 +259,10 @@ func (request PreparedAckRequest) valid() bool {
 		return false
 	}
 	return true
+}
+
+func (request PreparedAckRequest) valid() bool {
+	return request.validHeaderFields() && request.SourceCut.valid()
 }
 
 // Valid reports whether request fields and the embedded canonical source cut
@@ -255,18 +276,14 @@ func (request PreparedAckRequest) SourceCutDigest() [32]byte {
 
 // Digest returns the digest of the canonical encoded cut.
 func (cut PreparedAckCut) Digest() [32]byte {
-	canonical, err := canonicalPreparedAckCut(cut)
+	_, _, _, digest, err := cut.canonicalizeAndMarshal()
 	if err != nil {
 		return [32]byte{}
 	}
-	raw, err := marshalPreparedAckCut(canonical)
-	if err != nil {
-		return [32]byte{}
-	}
-	return sha256.Sum256(raw)
+	return digest
 }
 
-// ServiceDirectoryDigest returns the digest bound into the complete cut.
+// ServiceDirectoryDigestValue returns the digest bound into the complete cut.
 func (cut PreparedAckCut) ServiceDirectoryDigestValue() [32]byte {
 	if !cut.ServiceDirectory.Valid() {
 		return [32]byte{}
@@ -282,42 +299,32 @@ func serviceDirectoryDigest(directory serviceauthz.ServiceDirectoryCut) [32]byte
 	return sha256.Sum256(raw)
 }
 
-// ServiceDirectoryCutDigest computes the canonical digest carried by a full
-// source cut. Callers must pass a validated, canonical directory cut.
-
-func canonicalPreparedAckCut(cut PreparedAckCut) (PreparedAckCut, error) {
-	if !cut.valid() {
-		return PreparedAckCut{}, ErrPreparedAckWire
+// canonicalizeAndMarshal validates cut, computes ServiceDirectoryDigest once,
+// encodes canonical JSON once, and computes its SHA-256 cut digest once.
+func (cut PreparedAckCut) canonicalizeAndMarshal() (
+	canonical PreparedAckCut,
+	raw []byte,
+	sdDigest replication.Digest,
+	cutDigest [32]byte,
+	err error,
+) {
+	if !cut.validStructure() {
+		return PreparedAckCut{}, nil, replication.Digest{}, [32]byte{}, ErrPreparedAckWire
 	}
 	digest := serviceDirectoryDigest(cut.ServiceDirectory)
-	if digest == ([32]byte{}) || cut.ServiceDirectoryDigest != (replication.Digest{}) &&
-		cut.ServiceDirectoryDigest != replication.Digest(digest) {
-		return PreparedAckCut{}, ErrPreparedAckWire
+	if digest == ([32]byte{}) || (cut.ServiceDirectoryDigest != (replication.Digest{}) &&
+		cut.ServiceDirectoryDigest != replication.Digest(digest)) {
+		return PreparedAckCut{}, nil, replication.Digest{}, [32]byte{}, ErrPreparedAckWire
 	}
 	cut.ServiceDirectoryDigest = replication.Digest(digest)
-	cut.Subjects = append([]PreparedAckSubject(nil), cut.Subjects...)
-	return cut, nil
-}
-
-func marshalPreparedAckCut(cut PreparedAckCut) ([]byte, error) {
-	canonical, err := canonicalPreparedAckCut(cut)
-	if err != nil {
-		return nil, ErrPreparedAckWire
-	}
-	raw, err := vibejson.Marshal(&canonical)
+	raw, err = vibejson.Marshal(&cut)
 	if err != nil || len(raw) == 0 || len(raw) > MaxPreparedAckCutBytes {
-		return nil, ErrPreparedAckWire
+		return PreparedAckCut{}, nil, replication.Digest{}, [32]byte{}, ErrPreparedAckWire
 	}
-	return raw, nil
+	return cut, raw, replication.Digest(digest), sha256.Sum256(raw), nil
 }
 
-func appendPreparedAckHeader(dst []byte, request PreparedAckRequest, cutDigest [32]byte, cutBytes uint32) ([]byte, error) {
-	if !request.valid() || cutBytes == 0 || uint64(cutBytes) > MaxPreparedAckCutBytes {
-		return dst, ErrPreparedAckWire
-	}
-	start := len(dst)
-	dst = append(dst, make([]byte, preparedAckHeaderBytes)...)
-	raw := dst[start:]
+func writePreparedAckHeader(raw []byte, request *PreparedAckRequest, cutDigest [32]byte, cutBytes uint32) {
 	copy(raw[:8], PreparedAckDiscriminator[:])
 	copy(raw[8:24], request.Nonce[:])
 	copy(raw[24:56], request.DrainID[:])
@@ -339,32 +346,25 @@ func appendPreparedAckHeader(dst []byte, request PreparedAckRequest, cutDigest [
 	if request.RequirePrepared {
 		binary.LittleEndian.PutUint32(raw[356:360], 1)
 	}
-	return dst, nil
 }
 
 // Marshal returns one canonical request frame, including the route
 // discriminator consumed by shardcontrol.Mux.
 func (request PreparedAckRequest) Marshal() ([]byte, error) {
-	if _, err := marshalPreparedAckCut(request.SourceCut); err != nil || !request.valid() {
+	if !request.validHeaderFields() {
 		return nil, ErrPreparedAckWire
 	}
-	canonicalCut, err := canonicalPreparedAckCut(request.SourceCut)
+	canonicalCut, cut, _, cutDigest, err := request.SourceCut.canonicalizeAndMarshal()
 	if err != nil {
 		return nil, ErrPreparedAckWire
 	}
 	request.SourceCut = canonicalCut
-	cut, err := marshalPreparedAckCut(request.SourceCut)
-	if err != nil {
-		return nil, err
-	}
-	cutDigest := sha256.Sum256(cut)
-	frame, err := appendPreparedAckHeader(nil, request, cutDigest, uint32(len(cut)))
-	if err != nil {
-		return nil, err
-	}
-	frame = append(frame, cut...)
-	digest := sha256.Sum256(frame)
-	frame = append(frame, digest[:]...)
+	total := preparedAckHeaderBytes + len(cut) + preparedAckDigestBytes
+	frame := make([]byte, total)
+	writePreparedAckHeader(frame[:preparedAckHeaderBytes], &request, cutDigest, uint32(len(cut)))
+	copy(frame[preparedAckHeaderBytes:preparedAckHeaderBytes+len(cut)], cut)
+	digest := sha256.Sum256(frame[:total-preparedAckDigestBytes])
+	copy(frame[total-preparedAckDigestBytes:], digest[:])
 	return frame, nil
 }
 
@@ -405,39 +405,56 @@ func OpenPreparedAckRequest(raw []byte) (PreparedAckRequest, error) {
 	request.ReceiverIncarnation = binary.LittleEndian.Uint64(raw[152:160])
 	copy(request.ReceiverServiceKeyDigest[:], raw[160:192])
 	request.ReceiverNodeRevision = binary.LittleEndian.Uint64(raw[192:200])
-	request.SourceCut.DirectoryRevision = binary.LittleEndian.Uint64(raw[200:208])
-	copy(request.SourceCut.DirectoryDigest[:], raw[208:240])
-	request.SourceCut.CatalogGeneration = binary.LittleEndian.Uint64(raw[240:248])
-	copy(request.SourceCut.CatalogHeadDigest[:], raw[248:280])
-	request.SourceCut.ServiceDirectoryRevision = binary.LittleEndian.Uint64(raw[280:288])
-	request.SourceCut.ServiceDirectoryDigest = serviceDigest
+	hdrDirRev := binary.LittleEndian.Uint64(raw[200:208])
+	var hdrDirDigest replication.Digest
+	copy(hdrDirDigest[:], raw[208:240])
+	hdrCatGen := binary.LittleEndian.Uint64(raw[240:248])
+	var hdrCatHead replication.Digest
+	copy(hdrCatHead[:], raw[248:280])
+	hdrSvcDirRev := binary.LittleEndian.Uint64(raw[280:288])
 	request.RequirePrepared = flags&1 != 0
-	if err := vibejson.Unmarshal(cutRaw, &request.SourceCut); err != nil || !request.valid() {
+	if !request.validHeaderFields() {
 		return PreparedAckRequest{}, ErrPreparedAckWire
 	}
-	canonical, err := marshalPreparedAckCut(request.SourceCut)
+	if err := vibejson.Unmarshal(cutRaw, &request.SourceCut); err != nil {
+		return PreparedAckRequest{}, ErrPreparedAckWire
+	}
+	if request.SourceCut.DirectoryRevision != hdrDirRev ||
+		request.SourceCut.DirectoryDigest != hdrDirDigest ||
+		request.SourceCut.CatalogGeneration != hdrCatGen ||
+		request.SourceCut.CatalogHeadDigest != hdrCatHead ||
+		request.SourceCut.ServiceDirectoryRevision != hdrSvcDirRev ||
+		request.SourceCut.ServiceDirectoryDigest != serviceDigest {
+		return PreparedAckRequest{}, ErrPreparedAckWire
+	}
+	_, canonical, _, _, err := request.SourceCut.canonicalizeAndMarshal()
 	if err != nil || !bytes.Equal(canonical, cutRaw) {
-		return PreparedAckRequest{}, ErrPreparedAckWire
-	}
-	if request.SourceCutDigest() != cutDigest {
 		return PreparedAckRequest{}, ErrPreparedAckWire
 	}
 	return request, nil
 }
 
 func (response PreparedAckResponse) valid(request PreparedAckRequest) bool {
-	return request.valid() && response.Nonce == request.Nonce && response.DrainID == request.DrainID &&
-		response.GrantDigest == request.GrantDigest && response.ReceiverNode == request.ReceiverNode &&
-		response.ReceiverIncarnation == request.ReceiverIncarnation &&
-		response.ReceiverServiceKeyDigest == request.ReceiverServiceKeyDigest &&
-		response.ReceiverNodeRevision == request.ReceiverNodeRevision &&
-		response.DirectoryRevision == request.SourceCut.DirectoryRevision &&
-		response.DirectoryDigest == request.SourceCut.DirectoryDigest &&
-		response.CatalogGeneration == request.SourceCut.CatalogGeneration &&
-		response.CatalogHeadDigest == request.SourceCut.CatalogHeadDigest &&
-		response.ServiceDirectoryRevision == request.SourceCut.ServiceDirectoryRevision &&
-		response.ServiceDirectoryDigest == replication.Digest(request.SourceCut.ServiceDirectoryDigestValue()) &&
-		response.AppliedRevision != 0 && response.SourceCutDigest == request.SourceCutDigest()
+	// Fast-fail scalar/digest mismatches before marshaling the source cut.
+	if response.AppliedRevision == 0 ||
+		!request.validHeaderFields() ||
+		response.Nonce != request.Nonce || response.DrainID != request.DrainID ||
+		response.GrantDigest != request.GrantDigest || response.ReceiverNode != request.ReceiverNode ||
+		response.ReceiverIncarnation != request.ReceiverIncarnation ||
+		response.ReceiverServiceKeyDigest != request.ReceiverServiceKeyDigest ||
+		response.ReceiverNodeRevision != request.ReceiverNodeRevision ||
+		response.DirectoryRevision != request.SourceCut.DirectoryRevision ||
+		response.DirectoryDigest != request.SourceCut.DirectoryDigest ||
+		response.CatalogGeneration != request.SourceCut.CatalogGeneration ||
+		response.CatalogHeadDigest != request.SourceCut.CatalogHeadDigest ||
+		response.ServiceDirectoryRevision != request.SourceCut.ServiceDirectoryRevision {
+		return false
+	}
+	_, _, sdDigest, cutDigest, err := request.SourceCut.canonicalizeAndMarshal()
+	if err != nil {
+		return false
+	}
+	return response.ServiceDirectoryDigest == sdDigest && response.SourceCutDigest == cutDigest
 }
 
 // PreparedAckCutMovedAppliedRevision is the explicit status carried by the
@@ -456,9 +473,12 @@ func (response PreparedAckResponse) Valid(request PreparedAckRequest) bool {
 	return response.valid(request)
 }
 
-// Marshal encodes the fixed response plus a SHA-256 frame digest.
-func (response PreparedAckResponse) Marshal() []byte {
-	raw := make([]byte, PreparedAckResponseBytes)
+// AppendMarshal appends the fixed response plus SHA-256 digest into dst. With
+// sufficient capacity (PreparedAckResponseBytes), it allocates nothing.
+func (response PreparedAckResponse) AppendMarshal(dst []byte) []byte {
+	start := len(dst)
+	dst = growZero(dst, PreparedAckResponseBytes)
+	raw := dst[start:]
 	copy(raw[:16], response.Nonce[:])
 	copy(raw[16:48], response.DrainID[:])
 	copy(raw[48:80], response.GrantDigest[:])
@@ -476,14 +496,19 @@ func (response PreparedAckResponse) Marshal() []byte {
 	copy(raw[272:304], response.SourceCutDigest[:])
 	digest := sha256.Sum256(raw[:304])
 	copy(raw[304:], digest[:])
-	return raw
+	return dst
+}
+
+// Marshal encodes the fixed response plus a SHA-256 frame digest.
+func (response PreparedAckResponse) Marshal() []byte {
+	return response.AppendMarshal(make([]byte, 0, PreparedAckResponseBytes))
 }
 
 const PreparedAckResponseBytes = 336
 
 // OpenPreparedAckResponse validates the fixed response and request binding.
 func OpenPreparedAckResponse(raw []byte, request PreparedAckRequest) (PreparedAckResponse, error) {
-	if len(raw) != PreparedAckResponseBytes || !request.valid() {
+	if len(raw) != PreparedAckResponseBytes || !request.validHeaderFields() {
 		return PreparedAckResponse{}, ErrPreparedAckWire
 	}
 	digest := sha256.Sum256(raw[:304])
@@ -511,5 +536,3 @@ func OpenPreparedAckResponse(raw []byte, request PreparedAckRequest) (PreparedAc
 	}
 	return response, nil
 }
-
-// MaxFrameBytes is exported for listener-side accounting and tests.

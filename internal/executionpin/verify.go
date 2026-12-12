@@ -8,8 +8,8 @@ func ValidateAcquirePair(
 	completion Completion,
 	expectedAuthority Digest,
 ) error {
-	if !command.Valid() || command.Operation != OperationAcquire ||
-		expectedAuthority == (Digest{}) || !completion.Valid() ||
+	if command.Operation != OperationAcquire ||
+		expectedAuthority == (Digest{}) ||
 		completion.Operation != OperationAcquire || !completion.Found ||
 		completion.Status != StatusActive || completion.Acquire.PinID != command.PinID ||
 		completion.Acquire.Binding != command.Binding ||
@@ -22,11 +22,18 @@ func ValidateAcquirePair(
 		completion.Lease.ControllerEpoch != command.NextControllerEpoch ||
 		completion.Lease.LeaseExpiry != command.NextLeaseExpiry ||
 		completion.Lease.Revision != 1 ||
-		completion.Lease.Applied != completion.Acquire.Applied {
+		completion.Lease.Applied != completion.Acquire.Applied ||
+		!command.validFields() {
 		return ErrCorrupt
 	}
-	acquireDigest, err := AcquireCertificateDigest(completion.Acquire)
-	if err != nil || completion.Lease.AcquireCertificateDigest != acquireDigest {
+	if ok, _, _, _ := completion.validStructure(); !ok {
+		return ErrCorrupt
+	}
+	derived, err := DerivePinID(command.Binding)
+	if err != nil || derived != command.PinID {
+		return ErrCorrupt
+	}
+	if acquireCertificateDigestUnchecked(completion.Acquire) != completion.Lease.AcquireCertificateDigest {
 		return ErrCorrupt
 	}
 	return nil
@@ -42,9 +49,9 @@ func ValidateReleasePair(
 	completion Completion,
 	expectedAuthority Digest,
 ) error {
-	if !command.Valid() || command.Operation != OperationRelease ||
+	if command.Operation != OperationRelease ||
 		expectedAuthority == (Digest{}) ||
-		!completion.Valid() || completion.Operation != OperationRelease ||
+		completion.Operation != OperationRelease ||
 		!completion.Found || completion.Status != StatusReleased ||
 		completion.Acquire.PinID != command.PinID ||
 		completion.Acquire.Binding != command.Binding ||
@@ -58,21 +65,29 @@ func ValidateReleasePair(
 		completion.Terminal.ControllerEpoch != command.ExpectedControllerEpoch ||
 		completion.Terminal.ExpectedLeaseExpiry != command.ExpectedLeaseExpiry ||
 		completion.Terminal.AuthorityDigest != expectedAuthority ||
-		completion.Terminal.PrepareTerminalDigest != command.PrepareTerminalDigest {
+		completion.Terminal.PrepareTerminalDigest != command.PrepareTerminalDigest ||
+		!command.validFields() {
+		return ErrCorrupt
+	}
+	if ok, _, _, _ := completion.validStructure(); !ok {
 		return ErrCorrupt
 	}
 	bindingDigest, err := BindingDigest(command.Binding)
 	if err != nil || completion.Terminal.BindingDigest != bindingDigest {
 		return ErrCorrupt
 	}
-	acquireDigest, err := AcquireCertificateDigest(completion.Acquire)
-	if err != nil || acquireDigest != command.AcquireCertificateDigest ||
+	derived, err := DerivePinIDFromBindingDigest(bindingDigest)
+	if err != nil || derived != command.PinID {
+		return ErrCorrupt
+	}
+	acquireDigest := acquireCertificateDigestUnchecked(completion.Acquire)
+	if acquireDigest != command.AcquireCertificateDigest ||
 		completion.Lease.AcquireCertificateDigest != acquireDigest ||
 		completion.Terminal.AcquireCertificateDigest != acquireDigest {
 		return ErrCorrupt
 	}
-	leaseDigest, err := LeaseCertificateDigest(completion.Lease)
-	if err != nil || completion.Terminal.LeaseCertificateDigest != leaseDigest {
+	leaseDigest := leaseCertificateDigestUnchecked(completion.Lease)
+	if completion.Terminal.LeaseCertificateDigest != leaseDigest {
 		return ErrCorrupt
 	}
 	return nil

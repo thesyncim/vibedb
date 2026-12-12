@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"slices"
 )
 
 // recordBindingEnd follows the 8-byte magic, status, operation, 6 zero bytes,
@@ -67,9 +68,12 @@ type Record struct {
 	HolderEpoch   uint64
 }
 
-func (record Record) Valid() bool {
-	derived, err := DerivePinID(record.Binding)
-	if err != nil || record.PinID != derived || record.AcquireAuthorityDigest == (Digest{}) ||
+// validFields checks every non-cryptographic invariant of record. Callers that
+// also verify record.PinID == DerivePinID(record.Binding) get the full Valid
+// guarantee without repeating SHA-256 hashing.
+func (record Record) validFields() bool {
+	if !record.Binding.Valid() || record.PinID == (PinID{}) ||
+		record.AcquireAuthorityDigest == (Digest{}) ||
 		record.CurrentAuthorityDigest == (Digest{}) ||
 		record.Status < StatusActive || record.Status > StatusExpired ||
 		record.LastOperation < OperationAcquire || record.LastOperation > OperationExpire ||
@@ -116,12 +120,27 @@ func (record Record) Valid() bool {
 	}
 }
 
+func (record Record) Valid() bool {
+	if !record.validFields() {
+		return false
+	}
+	derived, err := DerivePinID(record.Binding)
+	return err == nil && record.PinID == derived
+}
+
+func growZero(dst []byte, n int) []byte {
+	start := len(dst)
+	dst = slices.Grow(dst, n)[:start+n]
+	clear(dst[start:])
+	return dst
+}
+
 func AppendRecord(dst []byte, record Record) ([]byte, error) {
 	if !record.Valid() {
 		return dst, ErrCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, RecordBytes)...)
+	dst = growZero(dst, RecordBytes)
 	frame := dst[start:]
 	copy(frame[0:8], recordMagic[:])
 	frame[8], frame[9] = byte(record.Status), byte(record.LastOperation)

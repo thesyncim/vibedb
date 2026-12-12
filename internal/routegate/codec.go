@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"slices"
 )
 
 const (
@@ -56,14 +57,21 @@ type Command struct {
 	Binding   Binding
 }
 
+func growZero(dst []byte, n int) []byte {
+	start := len(dst)
+	dst = slices.Grow(dst, n)[:start+n]
+	clear(dst[start:])
+	return dst
+}
+
 // AppendCommand appends one canonical fixed-size command. With sufficient dst
 // capacity it allocates no memory.
 func AppendCommand(dst []byte, command Command) ([]byte, error) {
-	if !validCommand(command) {
+	if !validCommandPtr(&command) {
 		return dst, ErrCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, CommandBytes)...)
+	dst = growZero(dst, CommandBytes)
 	copy(dst[start:start+4], commandMagic[:])
 	dst[start+4] = byte(command.Operation)
 	binary.LittleEndian.PutUint64(dst[start+8:start+16], command.Epoch)
@@ -92,7 +100,7 @@ func OpenCommand(raw []byte) (Command, error) {
 	}
 	copy(command.Identity[:], raw[16:48])
 	copy(command.Binding[:], raw[48:80])
-	if !validCommand(command) {
+	if !validCommandPtr(&command) {
 		return Command{}, ErrCorrupt
 	}
 	return command, nil
@@ -104,7 +112,7 @@ func ValidateCommand(raw []byte) error {
 	return err
 }
 
-func validCommand(command Command) bool {
+func validCommandPtr(command *Command) bool {
 	if command.Epoch == 0 {
 		return false
 	}

@@ -44,17 +44,30 @@ func Apply(
 	authority Digest,
 	commandDigest Digest,
 ) Transition {
-	if !command.Valid() || applied == 0 || authority == (Digest{}) ||
-		commandDigest == (Digest{}) || found && !current.Valid() ||
-		command.Operation != OperationRelease && (clock.IsEmpty() || clock.WallTime < 0) {
+	if applied == 0 || authority == (Digest{}) || commandDigest == (Digest{}) ||
+		!command.validFields() ||
+		(command.Operation != OperationRelease && (clock.IsEmpty() || clock.WallTime < 0)) {
 		return Transition{Reason: ReasonInvalid}
+	}
+	if found && !current.validFields() {
+		return Transition{Reason: ReasonInvalid}
+	}
+	// Derive command PinID once; when found and Binding+PinID match, current's
+	// PinID binding is proved by the exact same derivation.
+	derived, err := DerivePinID(command.Binding)
+	if err != nil || command.PinID != derived {
+		return Transition{Reason: ReasonInvalid}
+	}
+	if found && (current.PinID != command.PinID || current.Binding != command.Binding) {
+		curDerived, curErr := DerivePinID(current.Binding)
+		if curErr != nil || current.PinID != curDerived {
+			return Transition{Reason: ReasonInvalid}
+		}
+		return Transition{Reason: ReasonConflict, Record: current, Found: true}
 	}
 	if found && current.LastOperation == command.Operation &&
 		current.LastCommandDigest == commandDigest {
 		return Transition{Reason: ReasonApplied, Record: current, Found: true}
-	}
-	if found && (current.PinID != command.PinID || current.Binding != command.Binding) {
-		return Transition{Reason: ReasonConflict, Record: current, Found: true}
 	}
 	switch command.Operation {
 	case OperationAcquire:
@@ -90,7 +103,7 @@ func Apply(
 		if current.Status != StatusActive {
 			return Transition{Reason: ReasonTerminal, Record: current, Found: true}
 		}
-		if !matchesAcquireCertificate(current, command.AcquireCertificateDigest) {
+		if !matchesAcquireCertificateValidated(current, command.AcquireCertificateDigest) {
 			return Transition{Reason: ReasonConflict, Record: current, Found: true}
 		}
 		if !matchesExpectedLease(current, command) {
@@ -125,7 +138,7 @@ func Apply(
 		if current.Status != StatusActive {
 			return Transition{Reason: ReasonTerminal, Record: current, Found: true}
 		}
-		if !matchesAcquireCertificate(current, command.AcquireCertificateDigest) {
+		if !matchesAcquireCertificateValidated(current, command.AcquireCertificateDigest) {
 			return Transition{Reason: ReasonConflict, Record: current, Found: true}
 		}
 		if !matchesExpectedLease(current, command) {
@@ -162,7 +175,7 @@ func Apply(
 		}
 		if current.Status == StatusReleased {
 			if current.PrepareTerminalDigest == command.PrepareTerminalDigest &&
-				matchesAcquireCertificate(current, command.AcquireCertificateDigest) {
+				matchesAcquireCertificateValidated(current, command.AcquireCertificateDigest) {
 				return Transition{Reason: ReasonApplied, Record: current, Found: true}
 			}
 			return Transition{Reason: ReasonConflict, Record: current, Found: true}
@@ -170,7 +183,7 @@ func Apply(
 		if current.Status != StatusActive {
 			return Transition{Reason: ReasonTerminal, Record: current, Found: true}
 		}
-		if !matchesAcquireCertificate(current, command.AcquireCertificateDigest) {
+		if !matchesAcquireCertificateValidated(current, command.AcquireCertificateDigest) {
 			return Transition{Reason: ReasonConflict, Record: current, Found: true}
 		}
 		if !matchesExpectedLease(current, command) {
@@ -237,11 +250,10 @@ func matchesExpectedLease(record Record, command Command) bool {
 		record.LeaseRevision == command.ExpectedLeaseRevision
 }
 
-func matchesAcquireCertificate(record Record, expected Digest) bool {
-	certificate, ok := record.AcquireCertificate()
+func matchesAcquireCertificateValidated(record Record, expected Digest) bool {
+	certificate, ok := record.acquireCertificateUnchecked()
 	if !ok {
 		return false
 	}
-	digest, err := AcquireCertificateDigest(certificate)
-	return err == nil && digest == expected
+	return acquireCertificateDigestUnchecked(certificate) == expected
 }

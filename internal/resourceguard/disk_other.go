@@ -2,8 +2,10 @@
 
 package resourceguard
 
-import "errors"
+func statDiskSpace(string) (DiskStat, error) {
+	return DiskStat{}, ErrDiskProbeUnsupported
+}
 
 func freeDiskBytes(string) (uint64, error) {
-	return 0, errors.New("resourceguard: free disk sampling unsupported on this platform")
+	return 0, ErrDiskProbeUnsupported
 }

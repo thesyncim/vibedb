@@ -27,7 +27,7 @@ func AppendHead(dst []byte, status Status) ([]byte, error) {
 	}
 	status = storedStatus(status)
 	start := len(dst)
-	dst = append(dst, make([]byte, HeadBytes)...)
+	dst = growZero(dst, HeadBytes)
 	frame := dst[start:]
 	copy(frame[:4], headMagic[:])
 	binary.LittleEndian.PutUint64(frame[8:16], status.Revision)
@@ -75,7 +75,7 @@ func AppendStoredPin(dst []byte, record PinRecord) ([]byte, error) {
 		return dst, ErrCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, StoredPinBytes)...)
+	dst = growZero(dst, StoredPinBytes)
 	frame := dst[start:]
 	copy(frame[:4], pinMagic[:])
 	frame[4] = byte(record.State)
@@ -127,10 +127,12 @@ func (machine *Machine) Clone() *Machine {
 		activePins: machine.activePins, releasedPins: machine.releasedPins,
 		retainedPins: machine.retainedPins,
 		maxRecords:   machine.maxRecords, drain: machine.drain,
-		pins: make(map[Identity]storedPin, len(machine.pins)),
 	}
-	for identity, record := range machine.pins {
-		clone.pins[identity] = record
+	if len(machine.pins) > 0 {
+		clone.pins = make(map[Identity]storedPin, len(machine.pins))
+		for identity, record := range machine.pins {
+			clone.pins[identity] = record
+		}
 	}
 	return clone
 }
@@ -148,7 +150,9 @@ func RestoreMachine(status Status, maxRecords uint64, records []PinRecord) (*Mac
 		activePins: status.ActivePins, releasedPins: status.ReleasedPins,
 		retainedPins: status.RetainedRecords,
 		maxRecords:   maxRecords, drain: status.Drain,
-		pins: make(map[Identity]storedPin, len(records)),
+	}
+	if len(records) > 0 {
+		machine.pins = make(map[Identity]storedPin, len(records))
 	}
 	var active, released uint64
 	for _, record := range records {

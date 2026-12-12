@@ -93,3 +93,33 @@ func BenchmarkGuardAdmitWrite(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkGuardAdmitReadParallel64(b *testing.B) {
+	g := newSteadyStateGuard()
+	b.ReportAllocs()
+	b.SetParallelism(4)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if g.AdmitRead() != nil {
+				b.Error("rejected")
+				return
+			}
+		}
+	})
+}
+
+func BenchmarkGuardAdmitWriteParallel64(b *testing.B) {
+	g := newSteadyStateGuard()
+	b.ReportAllocs()
+	b.SetParallelism(4)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if g.AdmitWrite() != nil {
+				b.Error("rejected")
+				return
+			}
+		}
+	})
+}

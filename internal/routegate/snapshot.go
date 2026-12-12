@@ -1,7 +1,6 @@
 package routegate
 
 import (
-	"bytes"
 	"encoding/binary"
 	"hash/crc32"
 	"slices"
@@ -40,12 +39,14 @@ func AppendSnapshot(dst []byte, machine *Machine, scratch []PinRecord) ([]byte, 
 		}
 		index++
 	}
-	slices.SortFunc(records, func(left, right PinRecord) int {
-		return bytes.Compare(left.Identity[:], right.Identity[:])
-	})
+	if count > 1 {
+		slices.SortFunc(records, func(left, right PinRecord) int {
+			return compareIdentity(&left.Identity, &right.Identity)
+		})
+	}
 
 	start := len(dst)
-	dst = append(dst, make([]byte, int(total))...)
+	dst = growZero(dst, int(total))
 	body := dst[start : start+int(total)-SnapshotChecksumBytes]
 	copy(body[:4], snapshotMagic[:])
 	binary.LittleEndian.PutUint64(body[8:16], machine.revision)
@@ -106,7 +107,10 @@ func OpenSnapshot(raw []byte, maxRecords uint64) (*Machine, error) {
 		activePins:   binary.LittleEndian.Uint64(body[32:40]),
 		releasedPins: binary.LittleEndian.Uint64(body[40:48]),
 		retainedPins: count,
-		maxRecords:   maxRecords, pins: make(map[Identity]storedPin, int(count)),
+		maxRecords:   maxRecords,
+	}
+	if count > 0 {
+		machine.pins = make(map[Identity]storedPin, int(count))
 	}
 	machine.drain.State = DrainState(body[48])
 	machine.drain.Epoch = binary.LittleEndian.Uint64(body[56:64])
@@ -129,7 +133,7 @@ func OpenSnapshot(raw []byte, maxRecords uint64) (*Machine, error) {
 		copy(record.Binding[:], encoded[32:64])
 		if record.Identity == (Identity{}) || record.Binding == (Binding{}) ||
 			record.Epoch == 0 || record.Epoch > machine.epoch ||
-			(index != 0 && bytes.Compare(prior[:], record.Identity[:]) >= 0) {
+			(index != 0 && compareIdentity(&prior, &record.Identity) >= 0) {
 			return nil, ErrCorrupt
 		}
 		switch record.State {

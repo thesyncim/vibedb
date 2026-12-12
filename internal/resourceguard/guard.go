@@ -41,7 +41,13 @@ var (
 	ErrDiskWatermarkExceeded = fmt.Errorf("%w: disk free-space floor breached", ErrResourceWatermarkExceeded)
 )
 
-const defaultSampleInterval = 250 * time.Millisecond
+const (
+	defaultSampleInterval = 250 * time.Millisecond
+
+	flagMemTripped  = uint64(1 << 0)
+	flagDiskTripped = uint64(1 << 1)
+	packedTimeShift = 4
+)
 
 // Options configures hard process memory and disk free-space watermarks.
 // A zero limit disables that check.
@@ -53,6 +59,11 @@ type Options struct {
 	DiskPath         string
 	MinFreeDiskBytes uint64
 	SampleInterval   time.Duration
+
+	// DiskGuard, when non-nil, supplies tiered ENOSPC headroom survivability
+	// (SoftPressure / HardReserve / Critical emergency headroom) across one or
+	// more data/WAL directories for AdmitWrite and AdmitWriteClass.
+	DiskGuard *DiskSpaceGuard
 
 	// Ledger, when non-nil, observes every memory sample: a sample above the
 	// node plan's watermark sheds in-flight statements (nodemem.Ledger.Observe).
@@ -80,6 +91,7 @@ type Snapshot struct {
 	MinFreeDiskBytes uint64
 	MemoryTripped    bool
 	DiskTripped      bool
+	DiskTier         DiskTier
 	MemoryRejections uint64
 	DiskRejections   uint64
 }
@@ -87,11 +99,19 @@ type Snapshot struct {
 // Guard enforces process memory and disk free-space admission ceilings with
 // cached atomic sampling so hot-path checks incur no syscalls or STW pauses.
 type Guard struct {
+	// Hot read-only / rarely-written admission state isolated on its own
+	// 128-byte cache line so 64-core AdmitRead/AdmitWrite reads stay in L1
+	// Shared state without false sharing against refreshMu or reject counters.
 	maxMemoryBytes   uint64
-	diskPath         string
 	minFreeDiskBytes uint64
 	sampleIntervalNS int64
+	sampleIntervalUS int64
+	diskGuard        *DiskSpaceGuard
+	useCoarseClock   bool
+	packedState      atomic.Uint64 // bits 4..63: lastSampleMicros, bit 0: memTripped, bit 1: diskTripped
+	_                [72]byte
 
+	diskPath     string
 	sampleMemory func() uint64
 	// now is the sample clock in nanoseconds; tests replace it.
 	now        func() int64
@@ -104,11 +124,9 @@ type Guard struct {
 	statusBuf      [procStatusBufBytes]byte
 	runtimeSamples [2]metrics.Sample
 	memSource      atomic.Uint32
-	lastSample     atomic.Int64
+	lastSampleNS   atomic.Int64
 	memoryBytes    atomic.Uint64
 	freeDisk       atomic.Uint64
-	memTripped     atomic.Bool
-	diskTripped    atomic.Bool
 	memRejects     atomic.Uint64
 	diskRejects    atomic.Uint64
 }
@@ -128,22 +146,47 @@ func New(opts Options) *Guard {
 	if diskFn == nil {
 		diskFn = freeDiskBytes
 	}
+	useCoarse := opts.now == nil && interval >= coarseClockMinInterval
+	if useCoarse {
+		ensureCoarseClock()
+	}
+	nowFn := opts.now
+	if nowFn == nil {
+		nowFn = func() int64 { return time.Now().UnixNano() }
+	}
 	g := &Guard{
 		maxMemoryBytes:   opts.MaxMemoryBytes,
 		diskPath:         opts.DiskPath,
 		minFreeDiskBytes: opts.MinFreeDiskBytes,
 		sampleIntervalNS: interval.Nanoseconds(),
+		sampleIntervalUS: interval.Microseconds(),
+		diskGuard:        opts.DiskGuard,
+		useCoarseClock:   useCoarse,
 		sampleMemory:     opts.sampleMemory,
-		now:              opts.now,
+		now:              nowFn,
 		sampleDisk:       diskFn,
 		status:           status,
 		ledger:           opts.Ledger,
 	}
-	if g.now == nil {
-		g.now = func() int64 { return time.Now().UnixNano() }
-	}
 	g.Refresh()
 	return g
+}
+
+func (g *Guard) loadPackedFresh() uint64 {
+	packed := g.packedState.Load()
+	if g.useCoarseClock && coarseNowMicros()-int64(packed>>packedTimeShift) < g.sampleIntervalUS {
+		return packed
+	}
+	return g.refreshPackedSlow()
+}
+
+func (g *Guard) refreshPackedSlow() uint64 {
+	if g.useCoarseClock {
+		g.maybeRefreshCoarse()
+	} else {
+		g.maybeRefreshExact()
+	}
+	return g.packedState.Load()
 }
 
 // AdmitRead admits a read operation unless the process memory ceiling is
@@ -152,30 +195,101 @@ func (g *Guard) AdmitRead() error {
 	if g == nil || g.maxMemoryBytes == 0 {
 		return nil
 	}
-	g.maybeRefresh()
-	if g.memTripped.Load() {
+	if g.loadPackedFresh()&flagMemTripped != 0 {
 		g.memRejects.Add(1)
 		return ErrMemoryWatermarkExceeded
 	}
 	return nil
 }
 
-// AdmitWrite admits a write operation unless either the process memory ceiling
-// or the disk free-space floor is currently tripped.
+// AdmitWrite admits a user write operation unless either the process memory
+// ceiling or the disk free-space floor (or attached DiskSpaceGuard hard
+// reserve) is currently tripped.
 func (g *Guard) AdmitWrite() error {
-	if g == nil || (g.maxMemoryBytes == 0 && g.minFreeDiskBytes == 0) {
+	if g == nil || (g.maxMemoryBytes == 0 && g.minFreeDiskBytes == 0 && g.diskGuard == nil) {
 		return nil
 	}
-	g.maybeRefresh()
-	if g.maxMemoryBytes > 0 && g.memTripped.Load() {
+	packed := g.loadPackedFresh()
+	if packed&(flagMemTripped|flagDiskTripped) != 0 {
+		return g.rejectWriteTripped(packed)
+	}
+	if g.diskGuard != nil {
+		return g.admitDiskGuardWrite(WriteClassUser)
+	}
+	return nil
+}
+
+func (g *Guard) rejectWriteTripped(packed uint64) error {
+	if g.maxMemoryBytes > 0 && packed&flagMemTripped != 0 {
 		g.memRejects.Add(1)
 		return ErrMemoryWatermarkExceeded
 	}
-	if g.minFreeDiskBytes > 0 && g.diskTripped.Load() {
+	if g.minFreeDiskBytes > 0 && packed&flagDiskTripped != 0 {
 		g.diskRejects.Add(1)
 		return ErrDiskWatermarkExceeded
 	}
+	if g.diskGuard != nil {
+		return g.admitDiskGuardWrite(WriteClassUser)
+	}
 	return nil
+}
+
+func (g *Guard) admitDiskGuardWrite(class WriteClass) error {
+	if err := g.diskGuard.Admit(class); err != nil {
+		g.diskRejects.Add(1)
+		return err
+	}
+	return nil
+}
+
+// AdmitWriteClass enforces memory watermarks and tiered disk headroom rules
+// for class. WriteClassCritical (Raft WAL, checkpoints, compaction, deletes/GC)
+// bypasses disk hard-reserve rejections so the node can always free space and
+// recover from ENOSPC pressure.
+func (g *Guard) AdmitWriteClass(class WriteClass) error {
+	if g == nil {
+		return nil
+	}
+	if class == WriteClassCritical {
+		return nil
+	}
+	if g.maxMemoryBytes > 0 {
+		if err := g.AdmitRead(); err != nil {
+			return err
+		}
+	}
+	if g.diskGuard != nil {
+		if err := g.diskGuard.Admit(class); err != nil {
+			g.diskRejects.Add(1)
+			return err
+		}
+		return nil
+	}
+	if g.minFreeDiskBytes > 0 {
+		packed := g.packedState.Load()
+		if g.useCoarseClock {
+			if coarseNowMicros()-int64(packed>>packedTimeShift) >= g.sampleIntervalUS {
+				g.maybeRefreshCoarse()
+				packed = g.packedState.Load()
+			}
+		} else {
+			g.maybeRefreshExact()
+			packed = g.packedState.Load()
+		}
+		if packed&flagDiskTripped != 0 {
+			g.diskRejects.Add(1)
+			return ErrDiskWatermarkExceeded
+		}
+	}
+	return nil
+}
+
+// DiskGuard returns the tiered DiskSpaceGuard attached to g, or nil.
+func (g *Guard) DiskGuard() *DiskSpaceGuard {
+	if g == nil {
+		return nil
+	}
+	return g.diskGuard
 }
 
 // Refresh forces an immediate synchronous sample of configured resources.
@@ -184,8 +298,18 @@ func (g *Guard) Refresh() {
 		return
 	}
 	g.refreshMu.Lock()
-	defer g.refreshMu.Unlock()
-	g.refreshLocked(g.now())
+	var nowUS, nowNS int64
+	if g.useCoarseClock {
+		nowUS = monotonicMicros()
+		coarseClockRef.micros.Store(nowUS)
+	} else {
+		nowNS = g.now()
+	}
+	g.refreshLocked(nowUS, nowNS)
+	g.refreshMu.Unlock()
+	if g.diskGuard != nil {
+		g.diskGuard.Refresh()
+	}
 }
 
 // Snapshot returns the most recently sampled values and rejection counts.
@@ -193,14 +317,31 @@ func (g *Guard) Snapshot() Snapshot {
 	if g == nil {
 		return Snapshot{}
 	}
+	packed := g.packedState.Load()
+	diskTripped := packed&flagDiskTripped != 0
+	diskTier := DiskTierNormal
+	freeDisk := g.freeDisk.Load()
+	if g.diskGuard != nil {
+		ds := g.diskGuard.Snapshot()
+		diskTier = ds.Tier
+		if diskTier == DiskTierHardReserve {
+			diskTripped = true
+		}
+		if g.minFreeDiskBytes == 0 {
+			freeDisk = ds.MinAvailableBytes
+		}
+	} else if diskTripped {
+		diskTier = DiskTierHardReserve
+	}
 	return Snapshot{
 		MemoryBytes:      g.memoryBytes.Load(),
 		MemorySource:     MemorySource(g.memSource.Load()),
-		FreeDiskBytes:    g.freeDisk.Load(),
+		FreeDiskBytes:    freeDisk,
 		MaxMemoryBytes:   g.maxMemoryBytes,
 		MinFreeDiskBytes: g.minFreeDiskBytes,
-		MemoryTripped:    g.memTripped.Load(),
-		DiskTripped:      g.diskTripped.Load(),
+		MemoryTripped:    packed&flagMemTripped != 0,
+		DiskTripped:      diskTripped,
+		DiskTier:         diskTier,
 		MemoryRejections: g.memRejects.Load(),
 		DiskRejections:   g.diskRejects.Load(),
 	}
@@ -210,42 +351,75 @@ func (g *Guard) Snapshot() Snapshot {
 // and no other goroutine is sampling. It is the node ledger's slow-path
 // sampler: lock-free (TryLock) and syscall-free while the sample is fresh.
 func (g *Guard) MaybeRefresh() {
-	if g != nil {
-		g.maybeRefresh()
+	if g == nil {
+		return
 	}
+	if g.useCoarseClock {
+		if coarseNowMicros()-int64(g.packedState.Load()>>packedTimeShift) >= g.sampleIntervalUS {
+			g.maybeRefreshCoarse()
+		}
+		return
+	}
+	g.maybeRefreshExact()
 }
 
-func (g *Guard) maybeRefresh() {
+func (g *Guard) maybeRefreshCoarse() {
+	nowUS := coarseNowMicros()
+	if !g.refreshMu.TryLock() {
+		return
+	}
+	defer g.refreshMu.Unlock()
+	if nowUS-int64(g.packedState.Load()>>packedTimeShift) < g.sampleIntervalUS {
+		return
+	}
+	g.refreshLocked(nowUS, 0)
+}
+
+func (g *Guard) maybeRefreshExact() {
 	now := g.now()
-	last := g.lastSample.Load()
-	if now-last < g.sampleIntervalNS {
+	if now-g.lastSampleNS.Load() < g.sampleIntervalNS {
 		return
 	}
 	if !g.refreshMu.TryLock() {
 		return
 	}
 	defer g.refreshMu.Unlock()
-	if now-g.lastSample.Load() < g.sampleIntervalNS {
+	if now-g.lastSampleNS.Load() < g.sampleIntervalNS {
 		return
 	}
-	g.refreshLocked(now)
+	g.refreshLocked(0, now)
 }
 
-func (g *Guard) refreshLocked(nowNS int64) {
+func (g *Guard) refreshLocked(nowUS, nowNS int64) {
+	prevFlags := g.packedState.Load() & (flagMemTripped | flagDiskTripped)
+	flags := prevFlags
 	if g.maxMemoryBytes > 0 {
 		mem, source := g.sampleMemoryLocked()
 		g.memSource.Store(uint32(source))
 		g.memoryBytes.Store(mem)
-		g.memTripped.Store(mem > g.maxMemoryBytes)
+		if mem > g.maxMemoryBytes {
+			flags |= flagMemTripped
+		} else {
+			flags &^= flagMemTripped
+		}
 		g.ledger.Observe(mem)
 	}
 	if g.minFreeDiskBytes > 0 && g.diskPath != "" {
 		if avail, err := g.sampleDisk(g.diskPath); err == nil {
 			g.freeDisk.Store(avail)
-			g.diskTripped.Store(avail < g.minFreeDiskBytes)
+			if avail < g.minFreeDiskBytes {
+				flags |= flagDiskTripped
+			} else {
+				flags &^= flagDiskTripped
+			}
 		}
 	}
-	g.lastSample.Store(nowNS)
+	if g.useCoarseClock {
+		g.packedState.Store((uint64(nowUS) << packedTimeShift) | flags)
+	} else {
+		g.packedState.Store(flags)
+		g.lastSampleNS.Store(nowNS)
+	}
 }
 
 // OffHeapMappedBytes returns the live anonymous mmap bytes owned by storemem

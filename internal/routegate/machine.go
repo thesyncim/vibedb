@@ -1,6 +1,9 @@
 package routegate
 
-import "math"
+import (
+	"encoding/binary"
+	"math"
+)
 
 const (
 	// MaxSnapshotBytes is the hard encoded-state admission ceiling used to
@@ -129,7 +132,7 @@ type Machine struct {
 	retainedPins uint64
 	held         uint64
 	maxRecords   uint64
-	pins         map[Identity]storedPin
+	pins         map[Identity]storedPin // nil when empty to avoid eager map allocations
 	drain        DrainRecord
 }
 
@@ -140,8 +143,8 @@ func NewMachine(initialEpoch, maxRecords uint64) (*Machine, bool) {
 		return nil, false
 	}
 	return &Machine{
-		epoch: initialEpoch, maxRecords: maxRecords,
-		pins: make(map[Identity]storedPin),
+		epoch:      initialEpoch,
+		maxRecords: maxRecords,
 	}, true
 }
 
@@ -183,7 +186,7 @@ func (machine *Machine) Draining() bool {
 
 // Apply performs one deterministic replicated transition.
 func (machine *Machine) Apply(command Command) Outcome {
-	return machine.apply(command, true)
+	return machine.apply(&command, true)
 }
 
 // Preview returns the exact next outcome without mutating the gate. It reads
@@ -195,11 +198,11 @@ func (machine *Machine) Preview(command Command) Outcome {
 		return Outcome{Reason: ReasonInvalid}
 	}
 	preview := *machine
-	return preview.apply(command, false)
+	return preview.apply(&command, false)
 }
 
-func (machine *Machine) apply(command Command, writePins bool) Outcome {
-	if machine == nil || !validCommand(command) {
+func (machine *Machine) apply(command *Command, writePins bool) Outcome {
+	if machine == nil || !validCommandPtr(command) {
 		return Outcome{Reason: ReasonInvalid}
 	}
 	var reason Reason
@@ -217,7 +220,7 @@ func (machine *Machine) apply(command Command, writePins bool) Outcome {
 	return Outcome{Reason: reason, Mutated: mutated, Status: machine.Status()}
 }
 
-func (machine *Machine) beginDrain(command Command) (Reason, bool) {
+func (machine *Machine) beginDrain(command *Command) (Reason, bool) {
 	if command.Epoch != machine.epoch {
 		return ReasonStaleEpoch, false
 	}
@@ -245,7 +248,7 @@ func (machine *Machine) beginDrain(command Command) (Reason, bool) {
 	return reason, true
 }
 
-func (machine *Machine) releaseDrain(command Command) (Reason, bool) {
+func (machine *Machine) releaseDrain(command *Command) (Reason, bool) {
 	if machine.drain.Identity == command.Identity &&
 		machine.drain.Binding == command.Binding && machine.drain.Epoch == command.Epoch &&
 		machine.drain.State == DrainReleased {
@@ -277,7 +280,7 @@ func (machine *Machine) releaseDrain(command Command) (Reason, bool) {
 	return ReasonDrainReleased, true
 }
 
-func (machine *Machine) compact(command Command, writePin bool) (Reason, bool) {
+func (machine *Machine) compact(command *Command, writePin bool) (Reason, bool) {
 	if command.Epoch != machine.epoch {
 		return ReasonStaleEpoch, false
 	}
@@ -307,13 +310,13 @@ func (machine *Machine) compact(command Command, writePin bool) (Reason, bool) {
 // the next successful compaction. One-record compaction keeps every replicated
 // transition constant-write.
 func (machine *Machine) CompactCandidate() (Identity, bool) {
-	if machine == nil {
+	if machine == nil || len(machine.pins) == 0 {
 		return Identity{}, false
 	}
 	var candidate Identity
 	found := false
 	for identity, record := range machine.pins {
-		if record.State != PinReleased || found && !identityLess(identity, candidate) {
+		if record.State != PinReleased || found && compareIdentity(&identity, &candidate) >= 0 {
 			continue
 		}
 		candidate, found = identity, true
@@ -321,13 +324,34 @@ func (machine *Machine) CompactCandidate() (Identity, bool) {
 	return candidate, found
 }
 
-func identityLess(left, right Identity) bool {
-	for index := range left {
-		if left[index] != right[index] {
-			return left[index] < right[index]
+// compareIdentity compares two 32-byte identities in lexicographic byte order
+// using 4 big-endian uint64 word loads instead of byte-by-byte iteration.
+func compareIdentity(left, right *Identity) int {
+	if a, b := binary.BigEndian.Uint64(left[0:8]), binary.BigEndian.Uint64(right[0:8]); a != b {
+		if a < b {
+			return -1
 		}
+		return 1
 	}
-	return false
+	if a, b := binary.BigEndian.Uint64(left[8:16]), binary.BigEndian.Uint64(right[8:16]); a != b {
+		if a < b {
+			return -1
+		}
+		return 1
+	}
+	if a, b := binary.BigEndian.Uint64(left[16:24]), binary.BigEndian.Uint64(right[16:24]); a != b {
+		if a < b {
+			return -1
+		}
+		return 1
+	}
+	if a, b := binary.BigEndian.Uint64(left[24:32]), binary.BigEndian.Uint64(right[24:32]); a != b {
+		if a < b {
+			return -1
+		}
+		return 1
+	}
+	return 0
 }
 
 func (machine *Machine) canMutate() bool { return machine.revision != math.MaxUint64 }
