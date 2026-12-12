@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 )
 
 func TestPostgreSQLWriteUsesDurableCallbackAndDocumentParameters(t *testing.T) {
@@ -292,4 +293,284 @@ func TestPostgreSQLWriteUnknownOutcomeDominatesNestedRefusal(t *testing.T) {
 	if !p.(*postgresWriteStatement).closed || p.(*postgresWriteStatement).text != "" {
 		t.Fatal("session close retained write statement")
 	}
+}
+
+func TestPostgreSQLWritePreparedExecZeroAllocs(t *testing.T) {
+	executor, _ := newSQLRF3TestExecutor(t)
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 1
+	okResult := &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 1}
+	var lastParams []shardservice.Param
+	backend := &PostgreSQLBackend{
+		Executor: executor,
+		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
+			return authority, nil
+		},
+		Write: func(_ context.Context, _ serviceauthz.Authority, q Query) (*Result, error) {
+			lastParams = q.Params
+			return okResult, nil
+		},
+	}
+	session, err := backend.NewSession(context.Background(), pgwire.SessionIdentity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	insertStmt, err := session.Prepare(context.Background(), `INSERT INTO messages (id, n, city, active, score, amount, raw) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer insertStmt.Close()
+
+	updateDocStmt, err := session.Prepare(context.Background(), `UPDATE messages SET "$doc" = ? WHERE id = ?`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer updateDocStmt.Close()
+
+	oneParamStmt, err := session.Prepare(context.Background(), `DELETE FROM messages WHERE id = ?`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oneParamStmt.Close()
+
+	ctx := context.Background()
+	id := "msg-0001"
+	n := int64(42000)
+	city := []byte("Lisbon")
+	active := true
+	score := 98.5
+	amount := query.Number("1234.56")
+	rawNum := vibejson.RawValue{Src: []byte("789")}
+	doc := `{"id":"msg-0001","n":42000}`
+	rawDoc := vibejson.RawValue{Src: []byte(`{"id":"msg-0001","n":42000}`)}
+
+	valueArgs := []any{id, n, city, active, score, amount, rawNum}
+	ptrArgs := []any{&id, &n, &city, &active, &score, &amount, &rawNum}
+	nilPtrArgs := []any{&id, (*int64)(nil), (*[]byte)(nil), (*bool)(nil), (*float64)(nil), (*query.Number)(nil), (*vibejson.RawValue)(nil)}
+	docPtrArgs := []any{&doc, &id}
+	rawDocPtrArgs := []any{&rawDoc, &id}
+
+	// Warm session buffers once.
+	for _, run := range []struct {
+		stmt pgwire.BackendStatement
+		args []any
+	}{
+		{insertStmt, valueArgs},
+		{insertStmt, ptrArgs},
+		{insertStmt, nilPtrArgs},
+		{updateDocStmt, docPtrArgs},
+		{updateDocStmt, rawDocPtrArgs},
+	} {
+		if _, err := run.stmt.Exec(ctx, run.args); err != nil {
+			t.Fatalf("warm Exec failed: %v", err)
+		}
+	}
+
+	assertZero := func(name string, stmt pgwire.BackendStatement, args []any) {
+		t.Helper()
+		allocs := testing.AllocsPerRun(100, func() {
+			if _, err := stmt.Exec(ctx, args); err != nil {
+				t.Fatalf("%s Exec: %v", name, err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("%s allocs/run = %v, want 0", name, allocs)
+		}
+	}
+	assertZero("ScalarValues", insertStmt, valueArgs)
+	assertZero("PointerArgs", insertStmt, ptrArgs)
+	assertZero("TypedNilPointerArgs", insertStmt, nilPtrArgs)
+	assertZero("DocumentPointerArgs", updateDocStmt, docPtrArgs)
+	assertZero("RawValueDocumentPointerArgs", updateDocStmt, rawDocPtrArgs)
+
+	// Verify shrinking param count clears unused tail slots without dropping the
+	// active prefix.
+	if _, err := insertStmt.Exec(ctx, ptrArgs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := oneParamStmt.Exec(ctx, []any{&id}); err != nil {
+		t.Fatal(err)
+	}
+	if len(lastParams) != 1 || string(lastParams[0].Bytes) != id {
+		t.Fatalf("shrunk active param corrupted: %+v", lastParams)
+	}
+	ps := session.(*postgresSession)
+	full := ps.params[:cap(ps.params)]
+	for i := 1; i < len(full); i++ {
+		if full[i].Bytes != nil || full[i].Kind != 0 {
+			t.Fatalf("stale tail param slot %d retained after shrink: %+v", i, full[i])
+		}
+	}
+
+	// Verify oversized payload detaches session scratch without mutating the
+	// slice already handed to Write.
+	bigDoc := `{"id":"msg-0001","pad":"` + strings.Repeat("x", maxRetainedPostgresWriteParamPayload+64) + `"}`
+	if _, err := updateDocStmt.Exec(ctx, []any{&bigDoc, &id}); err != nil {
+		t.Fatal(err)
+	}
+	if ps.params != nil {
+		t.Fatalf("oversized write payload remained pinned in session.params (cap=%d)", cap(ps.params))
+	}
+	if len(lastParams) != 2 || len(lastParams[0].Bytes) != len(bigDoc) {
+		t.Fatalf("detached write mutated caller-visible params: len=%d bytes=%d", len(lastParams), len(lastParams[0].Bytes))
+	}
+}
+
+func TestPostgreSQLWriteBigSerialUniqueOmitIDReturning(t *testing.T) {
+	snapshot, executor := bigSerialUniqueTransactionFixture(t, `CREATE TABLE gorm_users (
+		id BIGSERIAL PRIMARY KEY,
+		email TEXT NOT NULL UNIQUE,
+		name TEXT NOT NULL,
+		role TEXT NOT NULL DEFAULT 'member',
+		active BOOLEAN NOT NULL DEFAULT true
+	)`)
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 1
+	directWrites := 0
+	backend := &PostgreSQLBackend{
+		Executor: executor,
+		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
+			return authority, nil
+		},
+		Write: func(ctx context.Context, _ serviceauthz.Authority, q Query) (*Result, error) {
+			directWrites++
+			targets, handled, err := executor.planReplicatedSQLTransactionWithData(
+				ctx, snapshot, []Query{q}, executor.profileFor(q.Class), nil,
+			)
+			if err != nil || !handled {
+				return nil, err
+			}
+			var retDocs [][]byte
+			if len(targets) > 0 {
+				retDocs = targets[0].ReturningDocs
+			}
+			return &Result{
+				Kind:          shardservice.ResponseCompletion,
+				RowsAffected:  int64(len(retDocs)),
+				ReturningDocs: retDocs,
+			}, nil
+		},
+	}
+	session, err := backend.NewSession(t.Context(), pgwire.SessionIdentity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	stmt, err := session.Prepare(t.Context(), `INSERT INTO gorm_users (email, name) VALUES (?, ?) RETURNING id, role, active`)
+	if err != nil {
+		t.Fatalf("Prepare BIGSERIAL+UNIQUE omitting id: %v", err)
+	}
+	defer stmt.Close()
+	if !stmt.ReturnsRows() {
+		t.Fatal("INSERT ... RETURNING did not report ReturnsRows")
+	}
+
+	var rows pgwire.BackendRows
+	email, name := "unique-probe@gorm.dev", "UniqueProbe"
+	if err := stmt.QueryInto(t.Context(), []any{&email, &name}, &rows); err != nil {
+		t.Fatalf("QueryInto BIGSERIAL+UNIQUE omitting id: %v", err)
+	}
+	defer rows.Close()
+	if directWrites != 1 {
+		t.Fatalf("directWrites=%d, want 1", directWrites)
+	}
+	if !rows.Next() {
+		t.Fatal("RETURNING yielded 0 rows")
+	}
+	idCell := rows.Cell(0)
+	if idCell.IsNull() {
+		t.Fatal("generated BIGSERIAL id is NULL")
+	}
+	idVal, ok := idCell.Int64()
+	if !ok || idVal <= 0 {
+		t.Fatalf("generated BIGSERIAL id=%v (ok=%t), want >0", idVal, ok)
+	}
+	if role := rows.Cell(1).String(); role != `"member"` && role != "member" {
+		t.Fatalf("default role=%q, want member", role)
+	}
+	if active, ok := rows.Cell(2).Bool(); !ok || !active {
+		t.Fatalf("default active=%v (ok=%t), want true", active, ok)
+	}
+	if rows.Next() {
+		t.Fatal("unexpected second RETURNING row")
+	}
+}
+
+func BenchmarkPostgreSQLWritePreparedExec(b *testing.B) {
+	executor, _ := newSQLRF3TestExecutor(b)
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 1
+	okResult := &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 1}
+	backend := &PostgreSQLBackend{
+		Executor: executor,
+		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
+			return authority, nil
+		},
+		Write: func(context.Context, serviceauthz.Authority, Query) (*Result, error) {
+			return okResult, nil
+		},
+	}
+	session, err := backend.NewSession(context.Background(), pgwire.SessionIdentity{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer session.Close()
+
+	insertStmt, err := session.Prepare(context.Background(), `INSERT INTO messages (id, n, city) VALUES (?, ?, ?)`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer insertStmt.Close()
+
+	updateDocStmt, err := session.Prepare(context.Background(), `UPDATE messages SET "$doc" = ? WHERE id = ?`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer updateDocStmt.Close()
+
+	ctx := context.Background()
+	id := "msg-0001"
+	n := int64(42000)
+	city := "Lisbon"
+	doc := `{"id":"msg-0001","n":42000,"city":"Lisbon"}`
+
+	valueArgs := []any{id, n, city}
+	ptrArgs := []any{&id, &n, &city}
+	docPtrArgs := []any{&doc, &id}
+
+	// Warm statement context and session scratch buffers once.
+	if _, err := insertStmt.Exec(ctx, valueArgs); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := updateDocStmt.Exec(ctx, docPtrArgs); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("ScalarValues", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, err := insertStmt.Exec(ctx, valueArgs); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("PointerArgs", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, err := insertStmt.Exec(ctx, ptrArgs); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("DocumentPointerArgs", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, err := updateDocStmt.Exec(ctx, docPtrArgs); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

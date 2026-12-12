@@ -122,7 +122,11 @@ func (s *BuildControlService) Serve(ctx context.Context, connection rafttranspor
 				body[0] = 1
 			}
 		}
-		if writeErr := s.writeResponse(ctx, connection, r, responseCode(shadowErr), body); writeErr != nil {
+		code := buildResponseCode(shadowErr)
+		if shadowErr != nil {
+			body = nil
+		}
+		if writeErr := s.writeResponse(ctx, connection, r, code, body); writeErr != nil {
 			return writeErr
 		}
 		return shadowErr
@@ -132,6 +136,17 @@ func (s *BuildControlService) Serve(ctx context.Context, connection rafttranspor
 	if err == nil {
 		body, err = appendBuildReceipt(target, r)
 	}
+	code := buildResponseCode(err)
+	if err != nil {
+		body = nil
+	}
+	if writeErr := s.writeResponse(ctx, connection, r, code, body); writeErr != nil {
+		return writeErr
+	}
+	return err
+}
+
+func buildResponseCode(err error) ResponseCode {
 	code := responseCode(err)
 	switch {
 	case errors.Is(err, durable.ErrCommitOutcomeUnknown):
@@ -141,13 +156,7 @@ func (s *BuildControlService) Serve(ctx context.Context, connection rafttranspor
 	case errors.Is(err, sqldriver.ErrReplicatedSchemaCatalogImage):
 		code = ResponseInvalid
 	}
-	if err != nil {
-		body = nil
-	}
-	if writeErr := s.writeResponse(ctx, connection, r, code, body); writeErr != nil {
-		return writeErr
-	}
-	return err
+	return code
 }
 
 func (s *BuildControlService) writeResponse(ctx context.Context, connection rafttransport.PeerConnection, request BuildRequest, code ResponseCode, body []byte) error {
@@ -190,6 +199,12 @@ func (c *Client) Build(ctx context.Context, node rafttransport.NodeID, request B
 		if connection != nil {
 			_ = connection.Close()
 		}
+		if cause := context.Cause(ctx); cause != nil {
+			return target, errors.Join(cause, err)
+		}
+		if transientControlOpenFailure(err) {
+			return target, errors.Join(ErrTransientControlOpen, ErrMissing, err)
+		}
 		return target, errors.Join(ErrMissing, err)
 	}
 	defer connection.Close()
@@ -231,7 +246,7 @@ func (c *Client) Build(ctx context.Context, node rafttransport.NodeID, request B
 	}
 	target, err = readBuildResponse(connection, request)
 	if err != nil {
-		if errors.Is(err, ErrConflict) || errors.Is(err, ErrBound) || errors.Is(err, rafttransport.ErrUnauthorized) {
+		if errors.Is(err, ErrInvalid) || errors.Is(err, ErrConflict) || errors.Is(err, ErrBound) || errors.Is(err, rafttransport.ErrUnauthorized) {
 			return target, err
 		}
 		return target, errors.Join(ErrOutcomeUnknown, err)
@@ -248,10 +263,19 @@ func (c *Client) BuildShadow(ctx context.Context, node rafttransport.NodeID, req
 		sha256.Sum256([]byte(sql)) != request.SQLDigest {
 		return false, ErrInvalid
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	connection, err := c.opener.OpenShardControl(ctx, node)
 	if err != nil || connection == nil {
 		if connection != nil {
 			_ = connection.Close()
+		}
+		if cause := context.Cause(ctx); cause != nil {
+			return false, errors.Join(cause, err)
+		}
+		if transientControlOpenFailure(err) {
+			return false, errors.Join(ErrTransientControlOpen, ErrMissing, err)
 		}
 		return false, errors.Join(ErrMissing, err)
 	}
@@ -288,7 +312,7 @@ func (c *Client) BuildShadow(ctx context.Context, node rafttransport.NodeID, req
 	}
 	n, err := readBuildResponseHeader(connection, request)
 	if err != nil {
-		if errors.Is(err, ErrConflict) || errors.Is(err, ErrBound) || errors.Is(err, rafttransport.ErrUnauthorized) {
+		if errors.Is(err, ErrInvalid) || errors.Is(err, ErrConflict) || errors.Is(err, ErrBound) || errors.Is(err, rafttransport.ErrUnauthorized) {
 			return false, err
 		}
 		return false, errors.Join(ErrOutcomeUnknown, err)

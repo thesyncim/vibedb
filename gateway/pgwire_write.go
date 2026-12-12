@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -816,6 +817,12 @@ func computeDirectReturningLosesRows(statement *sqlast.Statement, snapshot *Snap
 	return false
 }
 
+const (
+	maxRetainedPostgresWriteParams         = 256
+	maxRetainedPostgresWriteParamTextBytes = 4 << 10
+	maxRetainedPostgresWriteParamPayload   = 4 << 10
+)
+
 func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args []any) (out *Result, err error) {
 	s := p.session
 	if len(args) != p.params {
@@ -825,13 +832,41 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		return nil, query.ErrCanceled
 	}
 	s.paramTextBuf = s.paramTextBuf[:0]
-	params := make([]shardservice.Param, len(args))
-	for i, value := range args {
-		var perr error
-		params[i], perr = postgresWriteParamInto(value, p.ParamKind(i) == driver.ParamDocument, &s.paramTextBuf)
-		if perr != nil {
-			return nil, perr
+	var params []shardservice.Param
+	detachScratch := false
+	if len(args) > 0 {
+		prevLen := len(s.params)
+		params = slices.Grow(s.params[:0], len(args))[:len(args)]
+		if len(args) < prevLen {
+			clear(s.params[len(args):prevLen])
 		}
+		s.params = params
+		hasDocs := len(p.documents) != 0
+		for i, value := range args {
+			var perr error
+			isDoc := false
+			if hasDocs {
+				_, isDoc = p.documents[i]
+			}
+			params[i], perr = postgresWriteParamInto(value, isDoc, &s.paramTextBuf)
+			if perr != nil {
+				clear(params[:i])
+				s.params = s.params[:0]
+				return nil, perr
+			}
+			if len(params[i].Bytes) > maxRetainedPostgresWriteParamPayload {
+				detachScratch = true
+			}
+		}
+	} else if len(s.params) > 0 {
+		clear(s.params)
+		s.params = s.params[:0]
+	}
+	if detachScratch || cap(s.params) > maxRetainedPostgresWriteParams {
+		defer func() { s.params = nil }()
+	}
+	if cap(s.paramTextBuf) > maxRetainedPostgresWriteParamTextBytes {
+		defer func() { s.paramTextBuf = nil }()
 	}
 	ctx, err = s.beginStatement(ctx)
 	if err != nil {
@@ -985,74 +1020,104 @@ func postgresWriteParam(value any, document bool) (shardservice.Param, error) {
 	return postgresWriteParamInto(value, document, &buf)
 }
 
-func postgresWriteParamInto(value any, document bool, textBuf *[]byte) (shardservice.Param, error) {
-	switch v := value.(type) {
-	case *string:
-		value = postgresParameterValue(v)
-	case *[]byte:
-		value = postgresParameterValue(v)
-	case *bool:
-		value = postgresParameterValue(v)
-	case *int64:
-		value = postgresParameterValue(v)
-	case *float64:
-		value = postgresParameterValue(v)
-	case *query.Number:
-		value = postgresParameterValue(v)
-	case *vibejson.RawValue:
-		value = postgresParameterValue(v)
+func postgresRawValueWriteParam(v vibejson.RawValue, document bool) shardservice.Param {
+	raw := v.TrimSpace().Src
+	if document {
+		return shardservice.DocumentBytesParam(raw)
 	}
+	if _, isNum := v.NumberBytes(); isNum {
+		return shardservice.NumberBytesParam(raw)
+	}
+	return shardservice.StringBytesParam(raw)
+}
+
+func postgresWriteParamInto(value any, document bool, textBuf *[]byte) (shardservice.Param, error) {
 	var param shardservice.Param
 	switch v := value.(type) {
 	case nil:
 		param = shardservice.NullParam()
 	case bool:
 		param = shardservice.BoolParam(v)
+	case *bool:
+		if v == nil {
+			param = shardservice.NullParam()
+		} else {
+			param = shardservice.BoolParam(*v)
+		}
 	case string:
 		param = shardservice.StringParam(v)
+	case *string:
+		if v == nil {
+			param = shardservice.NullParam()
+		} else {
+			param = shardservice.StringParam(*v)
+		}
 	case []byte:
 		param = shardservice.StringBytesParam(v)
+	case *[]byte:
+		if v == nil {
+			param = shardservice.NullParam()
+		} else {
+			param = shardservice.StringBytesParam(*v)
+		}
 	case int64:
 		start := len(*textBuf)
 		*textBuf = strconv.AppendInt(*textBuf, v, 10)
 		end := len(*textBuf)
 		param = shardservice.NumberBytesParam((*textBuf)[start:end:end])
+	case *int64:
+		if v == nil {
+			param = shardservice.NullParam()
+		} else {
+			start := len(*textBuf)
+			*textBuf = strconv.AppendInt(*textBuf, *v, 10)
+			end := len(*textBuf)
+			param = shardservice.NumberBytesParam((*textBuf)[start:end:end])
+		}
 	case float64:
 		start := len(*textBuf)
 		*textBuf = strconv.AppendFloat(*textBuf, v, 'g', -1, 64)
 		end := len(*textBuf)
 		param = shardservice.NumberBytesParam((*textBuf)[start:end:end])
+	case *float64:
+		if v == nil {
+			param = shardservice.NullParam()
+		} else {
+			start := len(*textBuf)
+			*textBuf = strconv.AppendFloat(*textBuf, *v, 'g', -1, 64)
+			end := len(*textBuf)
+			param = shardservice.NumberBytesParam((*textBuf)[start:end:end])
+		}
 	case query.Number:
 		param = shardservice.NumberParam(string(v))
-	case vibejson.RawValue:
-		raw := v.TrimSpace().Src
-		if document {
-			param = shardservice.DocumentBytesParam(raw)
-		} else if _, isNum := v.NumberBytes(); isNum {
-			param = shardservice.NumberBytesParam(raw)
+	case *query.Number:
+		if v == nil {
+			param = shardservice.NullParam()
 		} else {
-			param = shardservice.StringBytesParam(raw)
+			param = shardservice.NumberParam(string(*v))
+		}
+	case vibejson.RawValue:
+		param = postgresRawValueWriteParam(v, document)
+	case *vibejson.RawValue:
+		if v == nil {
+			param = shardservice.NullParam()
+		} else {
+			param = postgresRawValueWriteParam(*v, document)
 		}
 	default:
 		return param, fmt.Errorf("gateway: unsupported PostgreSQL parameter %T", value)
 	}
 	if document {
-		if param.Kind != shardservice.ParamString {
+		if param.Kind == shardservice.ParamString {
+			param.Kind = shardservice.ParamDocument
+		} else if param.Kind != shardservice.ParamDocument {
 			return param, ErrPlanParameters
 		}
-		param.Kind = shardservice.ParamDocument
 	}
 	if !param.Valid() {
 		return param, ErrPlanParameters
 	}
 	return param, nil
-}
-
-func postgresParameterValue[T any](pointer *T) any {
-	if pointer == nil {
-		return nil
-	}
-	return *pointer
 }
 
 func argsHaveRawJSONContainer(args []any) bool {

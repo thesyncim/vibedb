@@ -318,6 +318,7 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 	// omitted shard-key column. Build one byte-native ordinal index for both
 	// shard and global-index routing.
 	var insertColumns flatInsertColumnIndex
+	var constraints *sqldriver.ClusterTableConstraints
 	if stmt.Kind == sqlast.KindInsert && !wholeDocIns {
 		ins := stmt.Insert
 		var duplicate bool
@@ -329,7 +330,7 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 				cause:  ErrDistributedWriteUnsupported,
 			}
 		}
-		constraints := s.declaredTableConstraints(plan.table)
+		constraints = s.declaredTableConstraints(plan.table)
 		keyColumns := make([]int, len(placement.Columns))
 		needPointers := false
 		for ordinal, col := range placement.Columns {
@@ -363,7 +364,7 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 			}
 		}
 	}
-	if err := s.prepareGlobalIndexWrites(plan, wholeDocIns, insertColumns); err != nil {
+	if err := s.prepareGlobalIndexWrites(plan, wholeDocIns, insertColumns, constraints); err != nil {
 		return err
 	}
 	if stmt.Kind == sqlast.KindInsert && stmt.Insert.HasConflictAction() {
@@ -423,6 +424,7 @@ func (s *Snapshot) prepareGlobalIndexWrites(
 	plan *PreparedPlan,
 	wholeDocument bool,
 	columns flatInsertColumnIndex,
+	constraints *sqldriver.ClusterTableConstraints,
 ) error {
 	indexes := s.Indexes(plan.table)
 	if indexes.Len() == 0 {
@@ -458,6 +460,13 @@ func (s *Snapshot) prepareGlobalIndexWrites(
 			for i := uint8(0); i < metadata.LocatorCount; i++ {
 				column, ok := columns.find(metadata.LocatorPaths[i])
 				if !ok {
+					if constraints != nil && constraints.HasAutoValueFor(metadata.LocatorPaths[i]) {
+						// An auto-generated locator column (e.g. BIGSERIAL/SERIAL/
+						// IDENTITY PK) is populated during ApplyDefaultsWithIdentity
+						// and bound later in bindGlobalIndexInsertDocuments.
+						prepared.locatorColumns[i] = -1
+						continue
+					}
 					return &PlanError{
 						Table: plan.table,
 						Reason: "global index " + metadata.Name +
@@ -721,13 +730,26 @@ func (p *PreparedPlan) bindGlobalIndexInserts(
 					continue
 				}
 				if err == nil {
+					locatorDeferred := false
 					for i := range locator {
+						colIdx := prepared.locatorColumns[i]
+						if colIdx < 0 || row.Values[colIdx].Kind == sqlast.OperandDefault {
+							locatorDeferred = true
+							break
+						}
 						locator[i], err = writeScalarFromValue(writeOperandValue(
-							row.Values[prepared.locatorColumns[i]], args,
+							row.Values[colIdx], args,
 						))
 						if err != nil {
 							break
 						}
+					}
+					if err == nil && locatorDeferred {
+						// Auto-generated or DEFAULT locator path will be bound
+						// after ApplyDefaultsWithIdentity runs in
+						// replicated_sql_transaction.
+						bound.globalIndexes = bound.globalIndexes[:0]
+						return nil
 					}
 				}
 				if err == nil {
