@@ -69,7 +69,7 @@ type RecursiveCTEStatementTerm struct {
 	// Result ownership alternates between two arenas. The input Result may use
 	// the previous arena while the next cursor-visible result is copied, so a
 	// single arena would overwrite values that have not yet been visited.
-	owned   [2][]byte
+	owned   [2]byteSlabArena
 	current int8
 	// coercions and coerceArena exist only when recursive UNION analysis made a
 	// direct unknown output inherit the anchor's BOOL or string-category type.
@@ -464,15 +464,9 @@ func (t *RecursiveCTEStatementTerm) ownResult(
 	if t.current == 0 {
 		destination = 1
 	}
-	data := t.owned[destination]
+	data := &t.owned[destination]
 	need := int(copyBytes)
-	if cap(data) < need {
-		data = make([]byte, 0, need)
-	} else {
-		data = data[:0]
-	}
-	// Retain newly grown capacity even if cancellation interrupts publication.
-	t.owned[destination] = data
+	data.resetExact(need)
 	write := 0
 	cursor = t.statement.cursor(&exec.Result)
 	for {
@@ -488,12 +482,12 @@ func (t *RecursiveCTEStatementTerm) ownResult(
 				return err
 			}
 			cell := cursor.Cell(column)
-			cell, data = ownRecursiveStatementCell(cell, data)
+			cell = ownRecursiveStatementCell(cell, data)
 			exec.Result.Columns[column].Cells[write] = cell
 		}
 		write++
 	}
-	if write != rows || len(data) != need {
+	if write != rows || data.len() != need {
 		return fmt.Errorf(
 			"query: recursive Statement result changed during publication: %w",
 			ErrRecursiveCTEStatement,
@@ -515,14 +509,13 @@ func (t *RecursiveCTEStatementTerm) ownResult(
 	exec.Result.Columns = exec.Result.Columns[:columns]
 	exec.Result.RowCount = rows
 	exec.Result.resultBytesUsed = required
-	exec.Result.fileData = data
-	t.owned[destination] = data
+	exec.Result.fileData = *data
 	t.current = destination
 	return cancellationError(cancel)
 }
 
-func ownRecursiveStatementCell(cell Cell, data []byte) (Cell, []byte) {
-	return ownResultCellInto(data, cell)
+func ownRecursiveStatementCell(cell Cell, data *byteSlabArena) Cell {
+	return ownResultCellIntoSlab(data, cell)
 }
 
 // Release drops adapter-owned result arenas and schema copies. It does not
@@ -549,7 +542,8 @@ func (t *RecursiveCTEStatementTerm) Release() {
 	t.paramBase = 0
 	t.frame = nil
 	t.binding = statementRecursiveBinding{}
-	t.owned = [2][]byte{}
+	t.owned[0].release()
+	t.owned[1].release()
 	t.coercions = nil
 	t.coerceArena = nil
 	t.current = -1

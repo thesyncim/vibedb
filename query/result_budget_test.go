@@ -83,10 +83,10 @@ func TestDurableResultPayloadBudgetAbortsAtomically(t *testing.T) {
 	if budgetErr.Bytes <= base {
 		t.Fatalf("payload was not charged: %+v", budgetErr)
 	}
-	if exec.Result.RowCount != 0 || len(exec.Result.fileData) != 0 {
+	if exec.Result.RowCount != 0 || exec.Result.fileData.len() != 0 {
 		t.Fatalf(
 			"partial durable result exposed: rows=%d bytes=%d",
-			exec.Result.RowCount, len(exec.Result.fileData),
+			exec.Result.RowCount, exec.Result.fileData.len(),
 		)
 	}
 }

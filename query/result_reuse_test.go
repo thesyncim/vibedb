@@ -14,7 +14,10 @@ func TestResultReuseScrubsFullCapacityAndEnforcesCap(t *testing.T) {
 			cells[j] = Cell{raw: []byte("borrowed cell")}
 		}
 	}
-	result := Result{Columns: columns, RowCount: 1, fileData: make([]byte, 20, 32), rootIntermediate: &intermediateBudget{}, resultBytesUsed: 99}
+	var fileData byteSlabArena
+	fileData.resetExact(32)
+	fileData.alloc(20)
+	result := Result{Columns: columns, RowCount: 1, fileData: fileData, rootIntermediate: &intermediateBudget{}, resultBytesUsed: 99}
 	size := result.ReuseCapacityBytes()
 	want := 3*resultColumnBytes + 9*resultCellBytes + 32
 	if size != want {
@@ -35,7 +38,7 @@ func TestResultReuseScrubsFullCapacityAndEnforcesCap(t *testing.T) {
 		}
 	}
 	result.ResetForReuse(size - 1)
-	if result.ReuseCapacityBytes() != 0 || result.Columns != nil || result.fileData != nil {
+	if result.ReuseCapacityBytes() != 0 || result.Columns != nil || result.fileData.cap() != 0 || result.fileData.slabs != nil {
 		t.Fatal("oversized result retained")
 	}
 }

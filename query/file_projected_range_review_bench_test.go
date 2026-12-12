@@ -97,7 +97,7 @@ func BenchmarkProjectedRangeReview(b *testing.B) {
 				}
 				b.ReportMetric(float64(exec.Stats.RowsScanned), "scanned/op")
 				b.ReportMetric(float64(exec.Result.RetainedBytes()), "result-B/op")
-				b.ReportMetric(float64(len(exec.Result.fileData)), "owned-B/op")
+				b.ReportMetric(float64(exec.Result.fileData.len()), "owned-B/op")
 				b.ReportMetric(float64(exec.Stats.BufferedBytes), "scan-B/op")
 			})
 		}

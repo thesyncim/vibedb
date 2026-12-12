@@ -263,7 +263,7 @@ func (p *plan) runFileColumnarSourceInto(
 	snapshot *durable.Snapshot,
 	schema *ColumnarSchema,
 ) error {
-	e.Result.fileData = e.Result.fileData[:0]
+	e.Result.fileData.reset()
 	e.Stats = ExecStats{}
 	e.Workspace.clearColumnarGroupOrdered()
 	if err := e.Workspace.checkCanceled(); err != nil {
@@ -1101,9 +1101,9 @@ func columnarDecimalCell(unscaled int64, scale int8, r *Result) Cell {
 	if scale <= 0 {
 		return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(unscaled)}
 	}
-	start := len(r.fileData)
-	r.fileData = appendScaledInt64(r.fileData, unscaled, int(scale))
-	raw := r.fileData[start:len(r.fileData):len(r.fileData)]
+	var buf [160]byte
+	formatted := appendScaledInt64(buf[:0], unscaled, int(scale))
+	raw := r.fileData.appendBytes(formatted)
 	f := float64(unscaled) / math.Pow10(int(scale))
 	return Cell{kind: TypeNumber, word: math.Float64bits(f), raw: raw}
 }
@@ -1285,9 +1285,7 @@ func columnarCellAt(col *columnbatch.Column, row int, r *Result) Cell {
 		return columnarDecimalCell(col.I64[row], col.Scale, r)
 	case columnbatch.TypeBytes:
 		raw := col.Bytes(row)
-		start := len(r.fileData)
-		r.fileData = append(r.fileData, raw...)
-		copied := r.fileData[start:len(r.fileData):len(r.fileData)]
+		copied := r.fileData.appendBytes(raw)
 		return Cell{kind: TypeString, text: byteview.String(copied)}
 	default:
 		return nullCell()
@@ -6476,9 +6474,7 @@ func columnarGroupKeyCell(kv *columnarGroupKeyVal, arena []byte, r *Result) Cell
 	case columnbatch.TypeDecimal:
 		return columnarDecimalCell(kv.i64, kv.scale, r)
 	case columnbatch.TypeBytes:
-		start := len(r.fileData)
-		r.fileData = append(r.fileData, arena[kv.strOff:kv.strOff+kv.strLen]...)
-		copied := r.fileData[start:len(r.fileData):len(r.fileData)]
+		copied := r.fileData.appendBytes(arena[kv.strOff : kv.strOff+kv.strLen])
 		return Cell{kind: TypeString, text: byteview.String(copied)}
 	default:
 		return nullCell()

@@ -25,7 +25,7 @@ import (
 type Result struct {
 	Columns  []ResultColumn
 	RowCount int
-	fileData []byte
+	fileData byteSlabArena
 
 	// resultRowsLimit and resultBytesLimit are installed from ExecOptions at
 	// the beginning of every execution. resultBytesUsed charges the logical
@@ -69,7 +69,7 @@ func (r *Result) Release() {
 	}
 	r.Columns = nil
 	r.RowCount = 0
-	r.fileData = nil
+	r.fileData.release()
 	r.resultRowsLimit = 0
 	r.resultBytesLimit = 0
 	r.resultBytesUsed = 0
@@ -211,12 +211,11 @@ func cellFromScalar(s scalar) Cell {
 }
 
 // ownFileCell moves the variable-width parts of cell into the Result's
-// reusable packed arena. It is the durable.Snapshot ownership boundary: worker,
-// page-cache, and execution-workspace storage may be reused immediately after
-// materialization without leaving a borrowed result.
+// reusable slabbed arena. It is the durable.Snapshot ownership boundary:
+// worker, page-cache, and execution-workspace storage may be reused immediately
+// after materialization without leaving a borrowed result.
 func (r *Result) ownFileCell(cell Cell) Cell {
-	cell, r.fileData = ownResultCellInto(r.fileData, cell)
-	return cell
+	return ownResultCellIntoSlab(&r.fileData, cell)
 }
 
 // ownProjectedCell owns a cell produced immediately by cellFromScalar in the
@@ -232,9 +231,7 @@ func (r *Result) ownProjectedCell(cell Cell) Cell {
 		return cell
 	case TypeString:
 		if len(cell.raw) >= 2 && len(cell.raw) == len(cell.text)+2 {
-			start := len(r.fileData)
-			r.fileData = append(r.fileData, cell.raw...)
-			cell.raw = r.fileData[start:len(r.fileData):len(r.fileData)]
+			cell.raw = r.fileData.appendBytes(cell.raw)
 			cell.text = byteview.String(cell.raw[1 : len(cell.raw)-1])
 			return cell
 		}
@@ -247,15 +244,11 @@ func (r *Result) ownProjectedCell(cell Cell) Cell {
 		// classifyRawInto retains the exact raw spelling for these projected
 		// values. Copy it directly so the ordinary ownership helper's alias
 		// checks stay off the numeric hot path.
-		start := len(r.fileData)
-		r.fileData = append(r.fileData, cell.raw...)
-		cell.raw = r.fileData[start:len(r.fileData):len(r.fileData)]
+		cell.raw = r.fileData.appendBytes(cell.raw)
 		return cell
 	case TypeJSON:
 		if len(cell.raw) != 0 {
-			start := len(r.fileData)
-			r.fileData = append(r.fileData, cell.raw...)
-			cell.raw = r.fileData[start:len(r.fileData):len(r.fileData)]
+			cell.raw = r.fileData.appendBytes(cell.raw)
 			return cell
 		}
 	}
@@ -316,6 +309,25 @@ func ownResultCellInto(data []byte, cell Cell) (Cell, []byte) {
 		cell.text = byteview.String(data[start:len(data):len(data)])
 	}
 	return cell, data
+}
+
+// ownResultCellIntoSlab copies the variable-width parts of cell into an
+// immutable slabbed arena and rederives a clean string's text view from the
+// copied JSON spelling.
+func ownResultCellIntoSlab(arena *byteSlabArena, cell Cell) Cell {
+	textAliasesRaw := cellTextAliasesRaw(cell)
+	if len(cell.raw) != 0 &&
+		!staticResultBytes(cell.raw, nullBytes) &&
+		!staticResultBytes(cell.raw, trueBytes) &&
+		!staticResultBytes(cell.raw, falseBytes) {
+		cell.raw = arena.appendBytes(cell.raw)
+	}
+	if textAliasesRaw {
+		cell.text = byteview.String(cell.raw[1 : len(cell.raw)-1])
+	} else if len(cell.text) != 0 {
+		cell.text = arena.appendString(cell.text)
+	}
+	return cell
 }
 func staticResultBytes(value, static []byte) bool {
 	return len(value) == len(static) && len(value) != 0 &&

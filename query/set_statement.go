@@ -768,11 +768,7 @@ func materializeSetStatementResult(
 		dst.Columns[column].Header = names[column]
 		dst.Columns[column].Cells = resize(cells, rows)
 	}
-	if cap(dst.fileData) < int(ownedPayload) {
-		dst.fileData = make([]byte, 0, int(ownedPayload))
-	} else {
-		dst.fileData = dst.fileData[:0]
-	}
+	dst.fileData.resetExact(int(ownedPayload))
 	dst.resultBytesUsed = required
 	for row := 0; row < rows; row++ {
 		if err = cancellationCheckpoint(cancel, row); err != nil {
@@ -785,10 +781,10 @@ func materializeSetStatementResult(
 			dst.Columns[column].Cells[row] = dst.ownFileCell(source.Cell(row, column))
 		}
 	}
-	if int64(len(dst.fileData)) != ownedPayload {
+	if int64(dst.fileData.len()) != ownedPayload {
 		return fmt.Errorf(
 			"query: set statement result copied %d payload bytes after sizing %d: %w",
-			len(dst.fileData), ownedPayload, errRelationSpoolSizing,
+			dst.fileData.len(), ownedPayload, errRelationSpoolSizing,
 		)
 	}
 	if err = cancellationError(cancel); err != nil {

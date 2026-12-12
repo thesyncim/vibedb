@@ -21,10 +21,11 @@ func (r *Result) ReuseCapacityBytes() int64 {
 		}
 		total += n
 	}
-	if total > math.MaxInt64-int64(cap(r.fileData)) {
+	dataCap := int64(r.fileData.cap())
+	if total > math.MaxInt64-dataCap {
 		return math.MaxInt64
 	}
-	return total + int64(cap(r.fileData))
+	return total + dataCap
 }
 
 // ResetForReuse severs all borrowed cells, headers, and budget state while
@@ -44,7 +45,7 @@ func (r *Result) ResetForReuse(maxBytes int64) {
 		column.Cells = column.Cells[:0]
 		column.Header = ""
 	}
-	clear(r.fileData)
-	columns, data := r.Columns[:0], r.fileData[:0]
+	r.fileData.scrubAndReset()
+	columns, data := r.Columns[:0], r.fileData
 	*r = Result{Columns: columns, fileData: data}
 }

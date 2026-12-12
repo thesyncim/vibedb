@@ -52,6 +52,10 @@ type statementFrame struct {
 type intermediateBudget struct {
 	limit int64
 	used  int64
+	// node charges peak live intermediate bytes to the statement's node
+	// reservation ([ExecOptions.Memory]) so intermediate workspaces cannot
+	// bypass the node query share.
+	node ownedNodeAccount
 }
 
 func newStatementFrame(options ExecOptions) (*statementFrame, error) {
@@ -69,6 +73,7 @@ func (f *statementFrame) begin(options ExecOptions) error {
 	}
 	f.intermediate.limit = limit
 	f.intermediate.used = 0
+	f.intermediate.node.bind(options.Memory)
 	f.epoch++
 	if f.epoch == 0 {
 		f.epoch = 1
@@ -92,14 +97,14 @@ func normalizeIntermediateBytes(options ExecOptions) (int64, error) {
 }
 
 func (b *intermediateBudget) remaining() int64 {
-	if b.limit < 0 {
+	if b == nil || b.limit < 0 {
 		return -1
 	}
 	return max(b.limit-b.used, 0)
 }
 
 func (b *intermediateBudget) reserve(resource string, bytes int64) error {
-	if bytes <= 0 {
+	if b == nil || bytes <= 0 {
 		return nil
 	}
 	required := saturatedBytes(b.used, bytes)
@@ -110,12 +115,15 @@ func (b *intermediateBudget) reserve(resource string, bytes int64) error {
 			Limit:    b.limit,
 		}
 	}
+	if err := b.node.charge(required); err != nil {
+		return err
+	}
 	b.used = required
 	return nil
 }
 
 func (b *intermediateBudget) release(bytes int64) {
-	if bytes <= 0 {
+	if b == nil || bytes <= 0 {
 		return
 	}
 	if bytes >= b.used {
