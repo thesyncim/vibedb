@@ -140,11 +140,26 @@ func (e *EquivClasses) AddConstant(col ColumnID, canonicalJSON string) {
 	c.ConstantJSON = canonicalJSON
 }
 
+func compareScalarJSON(a, b string) (int, error) {
+	if cmp, err := CompareCanonicalScalarJSON(a, b); err == nil {
+		return cmp, nil
+	}
+	ca, err := CanonicalScalarJSON(a)
+	if err != nil {
+		return 0, err
+	}
+	cb, err := CanonicalScalarJSON(b)
+	if err != nil {
+		return 0, err
+	}
+	return CompareCanonicalScalarJSON(ca, cb)
+}
+
 func equalCanonicalScalars(a, b string) bool {
 	if a == b {
 		return true
 	}
-	cmp, err := CompareCanonicalScalarJSON(a, b)
+	cmp, err := compareScalarJSON(a, b)
 	return err == nil && cmp == 0
 }
 
@@ -387,27 +402,26 @@ func (f FDSet) Empty() bool {
 
 // AddStrictKey records a strict key functional dependency: key -> allCols.
 func (f *FDSet) AddStrictKey(key, allCols ColSet) {
-	dep := allCols.Difference(key)
-	if dep.Empty() {
-		return
-	}
-	f.Deps = append(f.Deps, FunctionalDep{Determinant: key.Clone(), Dependent: dep})
+	f.AddDep(key, allCols, false)
 }
 
 // AddLaxKey records a lax (NULL-permitting) key FD: key -> allCols.
 func (f *FDSet) AddLaxKey(key, allCols ColSet) {
-	dep := allCols.Difference(key)
-	if dep.Empty() {
-		return
-	}
-	f.Deps = append(f.Deps, FunctionalDep{Determinant: key.Clone(), Dependent: dep, Lax: true})
+	f.AddDep(key, allCols, true)
 }
 
-// AddDep adds a functional dependency det -> dep.
+// AddDep adds a functional dependency det -> dep, coalescing with any existing
+// entry having the same determinant and strictness.
 func (f *FDSet) AddDep(det, dep ColSet, lax bool) {
 	diff := dep.Difference(det)
 	if diff.Empty() {
 		return
+	}
+	for i := range f.Deps {
+		if f.Deps[i].Lax == lax && f.Deps[i].Determinant.Equal(det) {
+			f.Deps[i].Dependent.UnionWith(diff)
+			return
+		}
 	}
 	f.Deps = append(f.Deps, FunctionalDep{Determinant: det.Clone(), Dependent: diff, Lax: lax})
 }

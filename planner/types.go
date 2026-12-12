@@ -593,6 +593,26 @@ func (provided PhysicalProperties) SatisfiesWithLogical(required PhysicalPropert
 	if logical.FDs.Empty() && len(logical.UniqueKeys) == 0 && logical.Equiv.Empty() {
 		return false
 	}
+	// Fast path: if provided has NO ordering and logical has no constant columns,
+	// required.Ordering (non-empty) can never simplify to empty.
+	if len(provided.Ordering) == 0 && !logicalHasConstants(logical) {
+		return false
+	}
+	// Fast path: single-column equivalent prefix check without allocating FDs.
+	if len(required.Ordering) <= len(provided.Ordering) {
+		equivMatch := true
+		for i, req := range required.Ordering {
+			prov := provided.Ordering[i]
+			if prov.Direction != req.Direction || prov.NullsFirst != req.NullsFirst ||
+				(prov.Column != req.Column && !logical.Equiv.Equivalent(prov.Column, req.Column)) {
+				equivMatch = false
+				break
+			}
+		}
+		if equivMatch {
+			return true
+		}
+	}
 	fds := logical.EffectiveFDs()
 	simplifiedReq := fds.SimplifyOrdering(required.Ordering, logical.NotNullCols)
 	if len(simplifiedReq) == 0 {
@@ -612,6 +632,20 @@ func (provided PhysicalProperties) SatisfiesWithLogical(required PhysicalPropert
 		}
 	}
 	return true
+}
+
+func logicalHasConstants(logical LogicalProperties) bool {
+	if !logical.FDs.Constants.Empty() {
+		return true
+	}
+	if logical.Equiv != nil {
+		for i := range logical.Equiv.classes {
+			if logical.Equiv.classes[i].HasConstant {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // CoversGroupKeys reports whether a distributed stream with this Distribution
@@ -828,6 +862,12 @@ func (o Objective) feasible(cost Cost) bool {
 // Score returns the scalar objective value used to compare feasible plans.
 func (o Objective) Score(cost Cost) float64 {
 	o = o.withDefaults()
+	return o.scoreNormalized(cost)
+}
+
+// scoreNormalized computes the weighted objective score assuming o has already
+// been normalized via withDefaults().
+func (o Objective) scoreNormalized(cost Cost) float64 {
 	return cost.Startup*o.StartupWeight + cost.CPU*o.CPUWeight +
 		cost.IO*o.IOWeight + cost.Network*o.NetworkWeight +
 		cost.Memory*o.MemoryWeight

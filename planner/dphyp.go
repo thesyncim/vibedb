@@ -20,6 +20,7 @@ const (
 	JoinStrategyShuffle
 	JoinStrategyIndexNestedLoop
 	JoinStrategyNestedLoop
+	JoinStrategyMerge
 )
 
 func (s JoinStrategy) String() string {
@@ -38,6 +39,8 @@ func (s JoinStrategy) String() string {
 		return "index-nested-loop"
 	case JoinStrategyNestedLoop:
 		return "nested-loop"
+	case JoinStrategyMerge:
+		return "merge-join"
 	default:
 		return "unknown"
 	}
@@ -67,6 +70,7 @@ type JoinRelationSpec struct {
 	ShardCount   uint32
 	UniqueKeys   [][]string
 	Indexes      []JoinIndexInfo
+	Ordering     []string
 }
 
 // ConflictRule encodes a Moerkotte & Neumann (SIGMOD 2013) CD-C conflict rule
@@ -115,6 +119,7 @@ type JoinTreeNode struct {
 	Edges          []JoinEdgeInput
 	OutputDist     Distribution
 	OutputDistCols []string
+	OutputOrdering []string
 	EstimatedRows  float64
 	RowBytes       float64
 	Cost           Cost
@@ -138,10 +143,52 @@ func (n *JoinTreeNode) Leaves() []int {
 	if n == nil {
 		return nil
 	}
-	if n.IsLeaf {
-		return []int{n.RelIdx}
+	count := n.leafCount()
+	out := make([]int, 0, count)
+	return n.appendLeaves(out)
+}
+
+func (n *JoinTreeNode) leafCount() int {
+	if n == nil {
+		return 0
 	}
-	return append(n.Left.Leaves(), n.Right.Leaves()...)
+	if n.IsLeaf {
+		return 1
+	}
+	return n.Left.leafCount() + n.Right.leafCount()
+}
+
+func (n *JoinTreeNode) appendLeaves(dst []int) []int {
+	if n == nil {
+		return dst
+	}
+	if n.IsLeaf {
+		return append(dst, n.RelIdx)
+	}
+	dst = n.Left.appendLeaves(dst)
+	return n.Right.appendLeaves(dst)
+}
+
+func isReorderedTree(root *JoinTreeNode) bool {
+	expected := 0
+	reordered := false
+	var walk func(n *JoinTreeNode)
+	walk = func(n *JoinTreeNode) {
+		if n == nil || reordered {
+			return
+		}
+		if n.IsLeaf {
+			if n.RelIdx != expected {
+				reordered = true
+			}
+			expected++
+			return
+		}
+		walk(n.Left)
+		walk(n.Right)
+	}
+	walk(root)
+	return reordered
 }
 
 // String renders a readable multi-line representation of the physical join tree.
@@ -421,9 +468,11 @@ func PlanJoinTree(hg JoinHypergraph) JoinTreePlan {
 		hg.MaxCsgCmpPairs = defaultMaxCsgCmpPairs
 	}
 
+	leafSlab := make([]JoinTreeNode, n)
 	leaves := make([]*JoinTreeNode, n)
 	for i := range n {
-		leaves[i] = buildLeafJoinNode(i, hg.Relations[i], hg.Config, hg.Objective)
+		leafSlab[i] = buildLeafJoinNodeValue(i, hg.Relations[i], hg.Config, hg.Objective)
+		leaves[i] = &leafSlab[i]
 	}
 	if n == 1 {
 		return JoinTreePlan{
@@ -438,11 +487,17 @@ func PlanJoinTree(hg JoinHypergraph) JoinTreePlan {
 	hg.Edges = edges
 
 	if n <= hg.DPhypMaxRelations {
-		solver := &dphypSolver{
+		solver := dphypSolver{
 			hg:     hg,
 			n:      n,
-			dp:     make(map[RelMask]*JoinTreeNode, min(1<<min(n, 14), 16384)),
 			leaves: leaves,
+		}
+		if n <= 6 {
+			solver.dpFlat = solver.dpInline[:1<<uint(n)]
+		} else if n <= dphypFlatMaxRelations {
+			solver.dpFlat = make([]*JoinTreeNode, 1<<uint(n))
+		} else {
+			solver.dpMap = make(map[RelMask]*JoinTreeNode, min(1<<min(n, 12), 4096))
 		}
 		if plan, ok := solver.solve(); ok {
 			return plan
@@ -452,7 +507,9 @@ func PlanJoinTree(hg JoinHypergraph) JoinTreePlan {
 	return planJoinTreeGOO(hg, leaves)
 }
 
-func buildLeafJoinNode(idx int, spec JoinRelationSpec, cfg CostConfig, obj Objective) *JoinTreeNode {
+const dphypFlatMaxRelations = 12
+
+func buildLeafJoinNodeValue(idx int, spec JoinRelationSpec, cfg CostConfig, obj Objective) JoinTreeNode {
 	var rows float64
 	if spec.HasTableStat {
 		rows = estimateLeafRowsFromTableStat(spec.TableStat, spec.Filters)
@@ -499,17 +556,18 @@ func buildLeafJoinNode(idx int, spec JoinRelationSpec, cfg CostConfig, obj Objec
 	if idx >= 0 && idx < 64 {
 		relMask = SingletonRel(idx)
 	}
-	return &JoinTreeNode{
+	return JoinTreeNode{
 		IsLeaf:         true,
 		RelIdx:         idx,
 		RelName:        spec.Name,
 		RelMask:        relMask,
 		OutputDist:     dist,
-		OutputDistCols: slices.Clone(spec.DistKeyCols),
+		OutputDistCols: spec.DistKeyCols,
+		OutputOrdering: spec.Ordering,
 		EstimatedRows:  rows,
 		RowBytes:       width,
 		Cost:           scanCost,
-		TotalScore:     obj.Score(scanCost),
+		TotalScore:     obj.scoreNormalized(scanCost),
 	}
 }
 
@@ -518,8 +576,10 @@ func estimateLeafRowsFromTableStat(stat TableStatistic, filters []JoinFilterHint
 	if base <= 0 || len(filters) == 0 {
 		return base
 	}
-	catFilters := make([]CatalogFilter, 0, len(filters))
-	var inSels []float64
+	var catBuf [8]CatalogFilter
+	catFilters := catBuf[:0]
+	var inSelsBuf [4]float64
+	inSels := inSelsBuf[:0]
 	for _, f := range filters {
 		path := f.Column
 		if path != "" && path[0] != '/' {
@@ -532,8 +592,15 @@ func estimateLeafRowsFromTableStat(stat TableStatistic, filters []JoinFilterHint
 		if f.Op == JoinFilterIn {
 			k := float64(f.InCount)
 			if k <= 0 {
-				inSels = append(inSels, 0.001)
-			} else if col, ok := stat.Column(path); ok {
+				return 0
+			}
+			// Contradiction check: IN (...) AND IS NULL on the same column.
+			for _, other := range filters {
+				if other.Op == JoinFilterIsNull && other.Column == f.Column {
+					return 0
+				}
+			}
+			if col, ok := stat.Column(path); ok {
 				nonNull := max(0.0, 1.0-col.NullFraction())
 				ndv := max(1.0, col.Distinct().Value)
 				inSels = append(inSels, clampSelectivity(k*nonNull/ndv, 1.0/max(base, 1.0), nonNull))
@@ -557,7 +624,11 @@ func estimateLeafRowsFromTableStat(stat TableStatistic, filters []JoinFilterHint
 	if len(catFilters) > 0 && len(inSels) == 0 {
 		sel = EstimateTableSelectivity(stat, catFilters).Value
 	} else if len(catFilters) > 0 {
-		allSels := append(inSels, EstimateTableSelectivity(stat, catFilters).Value)
+		catSel := EstimateTableSelectivity(stat, catFilters).Value
+		if catSel <= 0 {
+			return 0
+		}
+		allSels := append(inSels, catSel)
 		sel = CombineSelectivitiesBackoff(allSels)
 	} else if len(inSels) > 0 {
 		sel = CombineSelectivitiesBackoff(inSels)
@@ -656,11 +727,57 @@ func normalizeHyperedges(edges []JoinHyperedge, n int) []JoinHyperedge {
 	return out
 }
 
+type joinNodeArena struct {
+	nodes []JoinTreeNode
+	edges []JoinEdgeInput
+	cols  []string
+}
+
+func (a *joinNodeArena) allocNode() *JoinTreeNode {
+	if len(a.nodes) == cap(a.nodes) {
+		nextCap := max(32, cap(a.nodes)*2)
+		a.nodes = make([]JoinTreeNode, 0, nextCap)
+	}
+	idx := len(a.nodes)
+	a.nodes = a.nodes[:idx+1]
+	return &a.nodes[idx]
+}
+
+func (a *joinNodeArena) copyEdges(preds []JoinEdgeInput) []JoinEdgeInput {
+	if len(preds) == 0 {
+		return nil
+	}
+	if len(a.edges)+len(preds) > cap(a.edges) {
+		nextCap := max(len(preds)*2, max(32, cap(a.edges)*2))
+		a.edges = make([]JoinEdgeInput, 0, nextCap)
+	}
+	start := len(a.edges)
+	a.edges = append(a.edges, preds...)
+	return a.edges[start : start+len(preds) : start+len(preds)]
+}
+
+func (a *joinNodeArena) copyStrings(vals []string) []string {
+	if len(vals) == 0 {
+		return nil
+	}
+	if len(a.cols)+len(vals) > cap(a.cols) {
+		nextCap := max(len(vals)*2, max(32, cap(a.cols)*2))
+		a.cols = make([]string, 0, nextCap)
+	}
+	start := len(a.cols)
+	a.cols = append(a.cols, vals...)
+	return a.cols[start : start+len(vals) : start+len(vals)]
+}
+
 type dphypSolver struct {
 	hg        JoinHypergraph
 	n         int
-	dp        map[RelMask]*JoinTreeNode
+	dpInline  [64]*JoinTreeNode
+	dpFlat    []*JoinTreeNode
+	dpMap     map[RelMask]*JoinTreeNode
+	subplans  int
 	leaves    []*JoinTreeNode
+	arena     joinNodeArena
 	pairs     int
 	probes    int
 	maxProbes int
@@ -668,10 +785,31 @@ type dphypSolver struct {
 	predsBuf  []JoinEdgeInput
 }
 
+func (s *dphypSolver) getDP(mask RelMask) *JoinTreeNode {
+	if s.dpFlat != nil {
+		return s.dpFlat[mask]
+	}
+	return s.dpMap[mask]
+}
+
+func (s *dphypSolver) setDP(mask RelMask, node *JoinTreeNode) {
+	if s.dpFlat != nil {
+		if s.dpFlat[mask] == nil && node != nil {
+			s.subplans++
+		}
+		s.dpFlat[mask] = node
+		return
+	}
+	if _, ok := s.dpMap[mask]; !ok && node != nil {
+		s.subplans++
+	}
+	s.dpMap[mask] = node
+}
+
 func (s *dphypSolver) solve() (JoinTreePlan, bool) {
 	s.maxProbes = max(s.hg.MaxCsgCmpPairs*64, 1<<20)
 	for i := 0; i < s.n; i++ {
-		s.dp[SingletonRel(i)] = s.leaves[i]
+		s.setDP(SingletonRel(i), s.leaves[i])
 	}
 
 	// Main DPhyp loop: iterate i from N-1 down to 0.
@@ -688,7 +826,7 @@ func (s *dphypSolver) solve() (JoinTreePlan, bool) {
 	}
 
 	full := (RelMask(1) << uint(s.n)) - 1
-	root := s.dp[full]
+	root := s.getDP(full)
 	if root == nil {
 		// Disconnected graph: combine maximal connected components via cross-product.
 		root = s.combineDisconnectedComponents(full)
@@ -697,8 +835,8 @@ func (s *dphypSolver) solve() (JoinTreePlan, bool) {
 		Root:        root,
 		Algorithm:   "dphyp",
 		CsgCmpPairs: s.pairs,
-		Subplans:    len(s.dp),
-		Reordered:   isReordered(root.Leaves()),
+		Subplans:    s.subplans,
+		Reordered:   isReorderedTree(root),
 	}, true
 }
 
@@ -743,7 +881,7 @@ func (s *dphypSolver) enumerateCsgRec(s1, x RelMask) {
 			return
 		}
 		next := s1.Union(sub)
-		if s.dp[next] != nil {
+		if s.getDP(next) != nil {
 			s.emitCsg(next)
 			if s.exceeded {
 				return
@@ -775,7 +913,7 @@ func (s *dphypSolver) emitCsg(s1 RelMask) {
 		vj := 63 - bits.LeadingZeros64(rem)
 		rem &^= uint64(1) << uint(vj)
 		s2 := SingletonRel(vj)
-		if s.dp[s2] != nil {
+		if s.getDP(s2) != nil {
 			s.tryEmitCsgCmp(s1, s2)
 			if s.exceeded {
 				return
@@ -803,7 +941,7 @@ func (s *dphypSolver) enumerateCmpRec(s1, s2, x RelMask) {
 			return
 		}
 		nextS2 := s2.Union(sub)
-		if s.dp[nextS2] != nil {
+		if s.getDP(nextS2) != nil {
 			s.tryEmitCsgCmp(s1, nextS2)
 			if s.exceeded {
 				return
@@ -820,8 +958,8 @@ func (s *dphypSolver) enumerateCmpRec(s1, s2, x RelMask) {
 }
 
 func (s *dphypSolver) tryEmitCsgCmp(s1, s2 RelMask) {
-	leftPlan := s.dp[s1]
-	rightPlan := s.dp[s2]
+	leftPlan := s.getDP(s1)
+	rightPlan := s.getDP(s2)
 	if leftPlan == nil || rightPlan == nil {
 		return
 	}
@@ -882,15 +1020,16 @@ func (s *dphypSolver) tryEmitCsgCmp(s1, s2 RelMask) {
 		lNode, rNode = rightPlan, leftPlan
 	}
 
-	prev := s.dp[union]
-	cand := costDistributedJoinStepWithSets(
+	prev := s.getDP(union)
+	var eval joinStepEval
+	if evalDistributedJoinStepWithSets(
+		&eval,
 		lNode, rNode,
 		ColSet{low: uint64(lNode.RelMask)},
 		ColSet{low: uint64(rNode.RelMask)},
 		joinType, preds, s.hg.Relations, s.hg.Config, s.hg.Objective, prev,
-	)
-	if cand != nil {
-		s.dp[union] = cand
+	) {
+		s.setDP(union, eval.materialize(&s.arena, preds))
 	}
 }
 
@@ -907,23 +1046,34 @@ func edgeConflictSatisfied(e *JoinHyperedge, union RelMask) bool {
 }
 
 func (s *dphypSolver) combineDisconnectedComponents(full RelMask) *JoinTreeNode {
-	// Find maximal connected subsets present in s.dp that partition full.
+	// Find maximal connected subsets present in DP table that partition full.
 	var components []*JoinTreeNode
 	remaining := full
 	for !remaining.Empty() {
 		var bestMask RelMask
 		bestSize := 0
-		for mask := range s.dp {
-			if mask.SubsetOf(remaining) && mask.Count() > bestSize {
-				bestSize = mask.Count()
-				bestMask = mask
+		if s.dpFlat != nil {
+			for m := RelMask(1); int(m) < len(s.dpFlat); m++ {
+				if s.dpFlat[m] != nil && m.SubsetOf(remaining) {
+					if cnt := m.Count(); cnt > bestSize {
+						bestSize = cnt
+						bestMask = m
+					}
+				}
+			}
+		} else {
+			for mask := range s.dpMap {
+				if mask.SubsetOf(remaining) && mask.Count() > bestSize {
+					bestSize = mask.Count()
+					bestMask = mask
+				}
 			}
 		}
 		if bestMask.Empty() {
 			bit := remaining.LowestBit()
 			bestMask = SingletonRel(bit)
 		}
-		components = append(components, s.dp[bestMask])
+		components = append(components, s.getDP(bestMask))
 		remaining = remaining.Diff(bestMask)
 	}
 	// Combine smallest components first (minimizing cross-product intermediate size).
@@ -938,7 +1088,16 @@ func (s *dphypSolver) combineDisconnectedComponents(full RelMask) *JoinTreeNode 
 	})
 	cur := components[0]
 	for i := 1; i < len(components); i++ {
-		cur = costDistributedJoinStep(cur, components[i], JoinCross, nil, s.hg.Relations, s.hg.Config, s.hg.Objective)
+		var eval joinStepEval
+		if evalDistributedJoinStepWithSets(
+			&eval,
+			cur, components[i],
+			ColSet{low: uint64(cur.RelMask)},
+			ColSet{low: uint64(components[i].RelMask)},
+			JoinCross, nil, s.hg.Relations, s.hg.Config, s.hg.Objective, nil,
+		) {
+			cur = eval.materialize(&s.arena, nil)
+		}
 	}
 	return cur
 }
@@ -952,32 +1111,77 @@ func planJoinTreeGOO(hg JoinHypergraph, leaves []*JoinTreeNode) JoinTreePlan {
 	trees := make([]*JoinTreeNode, n)
 	copy(trees, leaves)
 	// relToTree[r] gives the current index in trees containing relation r.
+	// Intrusive linked lists (headRel/tailRel/nextRel) track members per tree
+	// without allocating per-tree slices.
 	relToTree := make([]int, n)
-	treeRels := make([][]int, n)
+	headRel := make([]int, n)
+	tailRel := make([]int, n)
+	nextRel := make([]int, n)
 	treeSets := make([]ColSet, n)
 	for i := 0; i < n; i++ {
 		relToTree[i] = i
-		treeRels[i] = []int{i}
+		headRel[i] = i
+		tailRel[i] = i
+		nextRel[i] = -1
 		treeSets[i].Add(ColumnID(i))
 	}
 
 	type gooEdge struct {
-		edge   JoinHyperedge
-		lefts  []int
-		rights []int
-		used   bool
+		edge        JoinHyperedge
+		leftInline  [2]int
+		leftLen     int
+		leftExtra   []int
+		rightInline [2]int
+		rightLen    int
+		rightExtra  []int
+		used        bool
 	}
 	edges := make([]gooEdge, len(hg.Edges))
 	hasNonInnerOrConflicts := false
 	for i, e := range hg.Edges {
 		leftSet, rightSet := extractEdgeSideSets(e, n)
-		var ls, rs []int
-		leftSet.ForEach(func(c ColumnID) bool { ls = append(ls, int(c)); return true })
-		rightSet.ForEach(func(c ColumnID) bool { rs = append(rs, int(c)); return true })
+		ge := gooEdge{edge: e}
+		leftSet.ForEach(func(c ColumnID) bool {
+			if ge.leftLen < len(ge.leftInline) {
+				ge.leftInline[ge.leftLen] = int(c)
+			} else {
+				ge.leftExtra = append(ge.leftExtra, int(c))
+			}
+			ge.leftLen++
+			return true
+		})
+		rightSet.ForEach(func(c ColumnID) bool {
+			if ge.rightLen < len(ge.rightInline) {
+				ge.rightInline[ge.rightLen] = int(c)
+			} else {
+				ge.rightExtra = append(ge.rightExtra, int(c))
+			}
+			ge.rightLen++
+			return true
+		})
 		if (e.JoinType != JoinInner && e.JoinType != JoinCross) || len(e.ConflictRules) > 0 {
 			hasNonInnerOrConflicts = true
 		}
-		edges[i] = gooEdge{edge: e, lefts: ls, rights: rs}
+		edges[i] = ge
+	}
+
+	edgeSideTree := func(inline [2]int, total int, extra []int) (int, bool) {
+		if total == 0 {
+			return -1, false
+		}
+		t := relToTree[inline[0]]
+		if total == 1 {
+			return t, true
+		}
+		if relToTree[inline[1]] != t {
+			return -1, false
+		}
+		for _, r := range extra {
+			if relToTree[r] != t {
+				return -1, false
+			}
+		}
+		return t, true
 	}
 
 	// For N > 64, 64-bit RelMask cannot represent relations >= 64, so CD-C
@@ -998,135 +1202,101 @@ func planJoinTreeGOO(hg JoinHypergraph, leaves []*JoinTreeNode) JoinTreePlan {
 	connected := make(map[pairKey]int, len(edges))
 	accums := make([]pairAccum, 0, len(edges))
 	pairOrder := make([]pairKey, 0, len(edges))
+	arena := joinNodeArena{
+		nodes: make([]JoinTreeNode, 0, max(1, n-1)),
+		edges: make([]JoinEdgeInput, 0, max(1, len(edges))),
+	}
 
 	pairs := 0
 	for len(trees) > 1 {
 		bestI, bestJ := -1, -1
-		var bestCand *JoinTreeNode
+		hasBest := false
+		var bestEval joinStepEval
+		var bestPreds []JoinEdgeInput
 
 		if preserveOrder {
 			for ei := range edges {
 				ge := &edges[ei]
-				if ge.used || len(ge.lefts) == 0 || len(ge.rights) == 0 {
+				if ge.used || ge.leftLen == 0 || ge.rightLen == 0 {
 					continue
 				}
-				tL := relToTree[ge.lefts[0]]
-				allL := true
-				for _, r := range ge.lefts[1:] {
-					if relToTree[r] != tL {
-						allL = false
-						break
-					}
-				}
+				tL, allL := edgeSideTree(ge.leftInline, ge.leftLen, ge.leftExtra)
 				if !allL {
 					continue
 				}
-				tR := relToTree[ge.rights[0]]
-				if tR == tL {
-					ge.used = true
+				tR, allR := edgeSideTree(ge.rightInline, ge.rightLen, ge.rightExtra)
+				if !allR {
 					continue
 				}
-				allR := true
-				for _, r := range ge.rights[1:] {
-					if relToTree[r] != tR {
-						allR = false
-						break
-					}
-				}
-				if !allR {
+				if tR == tL {
+					ge.used = true
 					continue
 				}
 				// Apply the earliest ready edge in authored order with exact L/R orientation.
 				preds := ge.edge.Predicates
 				copiedPreds := false
 				ge.used = true
-				// Merge any additional inner edges connecting the same (tL, tR) pair
-				// only when this step itself is an inner/cross join.
 				if ge.edge.JoinType == JoinInner || ge.edge.JoinType == JoinCross {
 					for ej := ei + 1; ej < len(edges); ej++ {
 						oe := &edges[ej]
 						if oe.used || (oe.edge.JoinType != JoinInner && oe.edge.JoinType != JoinCross) ||
-							len(oe.lefts) == 0 || len(oe.rights) == 0 {
+							oe.leftLen == 0 || oe.rightLen == 0 {
 							continue
 						}
-						oL, oR := relToTree[oe.lefts[0]], relToTree[oe.rights[0]]
-						if !((oL == tL && oR == tR) || (oL == tR && oR == tL)) {
+						oL, okL := edgeSideTree(oe.leftInline, oe.leftLen, oe.leftExtra)
+						if !okL {
 							continue
 						}
-						same := true
-						for _, r := range oe.lefts[1:] {
-							if relToTree[r] != oL {
-								same = false
-								break
-							}
+						oR, okR := edgeSideTree(oe.rightInline, oe.rightLen, oe.rightExtra)
+						if !okR || !((oL == tL && oR == tR) || (oL == tR && oR == tL)) {
+							continue
 						}
-						for _, r := range oe.rights[1:] {
-							if relToTree[r] != oR {
-								same = false
-								break
-							}
+						if !copiedPreds {
+							preds = slices.Clone(preds)
+							copiedPreds = true
 						}
-						if same {
-							if !copiedPreds {
-								preds = slices.Clone(preds)
-								copiedPreds = true
-							}
-							preds = append(preds, oe.edge.Predicates...)
-							oe.used = true
-						}
+						preds = append(preds, oe.edge.Predicates...)
+						oe.used = true
 					}
 				}
 				pairs++
-				bestCand = costDistributedJoinStepWithSets(
+				if evalDistributedJoinStepWithSets(
+					&bestEval,
 					trees[tL], trees[tR],
 					treeSets[tL], treeSets[tR],
 					ge.edge.JoinType, preds, hg.Relations, hg.Config, hg.Objective, nil,
-				)
-				bestI, bestJ = tL, tR
-				if bestI > bestJ {
-					bestI, bestJ = bestJ, bestI
+				) {
+					hasBest = true
+					bestPreds = preds
+					bestI, bestJ = tL, tR
+					if bestI > bestJ {
+						bestI, bestJ = bestJ, bestI
+					}
 				}
 				break
 			}
 		} else {
-			// Group all eligible active hyperedges by the pair of current subtrees they connect.
 			clear(connected)
 			accums = accums[:0]
 			pairOrder = pairOrder[:0]
 
 			for ei := range edges {
 				ge := &edges[ei]
-				if ge.used || len(ge.lefts) == 0 || len(ge.rights) == 0 {
+				if ge.used || ge.leftLen == 0 || ge.rightLen == 0 {
 					continue
 				}
-				tL := relToTree[ge.lefts[0]]
-				allL := true
-				for _, r := range ge.lefts[1:] {
-					if relToTree[r] != tL {
-						allL = false
-						break
-					}
-				}
+				tL, allL := edgeSideTree(ge.leftInline, ge.leftLen, ge.leftExtra)
 				if !allL {
 					continue
 				}
-				tR := relToTree[ge.rights[0]]
+				tR, allR := edgeSideTree(ge.rightInline, ge.rightLen, ge.rightExtra)
+				if !allR {
+					continue
+				}
 				if tR == tL {
 					ge.used = true
 					continue
 				}
-				allR := true
-				for _, r := range ge.rights[1:] {
-					if relToTree[r] != tR {
-						allR = false
-						break
-					}
-				}
-				if !allR {
-					continue
-				}
-				// All 64 relation indices 0..63 fit in RelMask, so CD-C conflict
-				// rules are strictly enforced up to N <= 64.
 				if n <= 64 {
 					unionMask := trees[tL].RelMask.Union(trees[tR].RelMask)
 					if !edgeConflictSatisfied(&ge.edge, unionMask) {
@@ -1164,12 +1334,12 @@ func planJoinTreeGOO(hg JoinHypergraph, leaves []*JoinTreeNode) JoinTreePlan {
 						}
 						acc.preds = append(acc.preds, ge.edge.Predicates...)
 					} else {
-						// Never silently merge or drop distinct non-inner edges connecting the same pair.
 						acc.valid = false
 					}
 				}
 			}
 
+			var candEval joinStepEval
 			for i, pk := range pairOrder {
 				acc := &accums[i]
 				if !acc.valid {
@@ -1180,19 +1350,25 @@ func planJoinTreeGOO(hg JoinHypergraph, leaves []*JoinTreeNode) JoinTreePlan {
 				if acc.swapped {
 					lIdx, rIdx = pk.b, pk.a
 				}
-				cand := costDistributedJoinStepWithSets(
+				var inc *joinStepEval
+				if hasBest {
+					inc = &bestEval
+				}
+				if evalDistributedJoinStepWithIncumbent(
+					&candEval,
 					trees[lIdx], trees[rIdx],
 					treeSets[lIdx], treeSets[rIdx],
-					acc.joinType, acc.preds, hg.Relations, hg.Config, hg.Objective, bestCand,
-				)
-				if cand != nil {
+					acc.joinType, acc.preds, hg.Relations, hg.Config, hg.Objective, inc,
+				) {
+					hasBest = true
+					bestEval = candEval
+					bestPreds = acc.preds
 					bestI, bestJ = pk.a, pk.b
-					bestCand = cand
 				}
 			}
 		}
 
-		if bestCand == nil {
+		if !hasBest {
 			// Disconnected components: combine the two smallest trees via cross product.
 			bestI, bestJ = 0, 1
 			if trees[1].EstimatedRows < trees[0].EstimatedRows {
@@ -1210,31 +1386,38 @@ func planJoinTreeGOO(hg JoinHypergraph, leaves []*JoinTreeNode) JoinTreePlan {
 				bestI, bestJ = bestJ, bestI
 			}
 			pairs++
-			bestCand = costDistributedJoinStepWithSets(
+			evalDistributedJoinStepWithSets(
+				&bestEval,
 				trees[bestI], trees[bestJ],
 				treeSets[bestI], treeSets[bestJ],
 				JoinCross, nil, hg.Relations, hg.Config, hg.Objective, nil,
 			)
+			bestPreds = nil
 		}
 
-		// Merge bestJ into bestI and compact trees[last] into bestJ in O(1).
-		trees[bestI] = bestCand
-		treeRels[bestI] = append(treeRels[bestI], treeRels[bestJ]...)
-		treeSets[bestI].UnionWith(treeSets[bestJ])
-		for _, r := range treeRels[bestJ] {
+		// Materialize ONLY the single winning merge step into the slab arena!
+		trees[bestI] = bestEval.materialize(&arena, bestPreds)
+		// Splice bestJ's intrusive relation list onto bestI in O(|bestJ|).
+		for r := headRel[bestJ]; r != -1; r = nextRel[r] {
 			relToTree[r] = bestI
 		}
+		nextRel[tailRel[bestI]] = headRel[bestJ]
+		tailRel[bestI] = tailRel[bestJ]
+		treeSets[bestI].UnionWith(treeSets[bestJ])
+
 		last := len(trees) - 1
 		if bestJ != last {
 			trees[bestJ] = trees[last]
-			treeRels[bestJ] = treeRels[last]
+			headRel[bestJ] = headRel[last]
+			tailRel[bestJ] = tailRel[last]
 			treeSets[bestJ] = treeSets[last]
-			for _, r := range treeRels[bestJ] {
+			for r := headRel[bestJ]; r != -1; r = nextRel[r] {
 				relToTree[r] = bestJ
 			}
 		}
 		trees = trees[:last]
-		treeRels = treeRels[:last]
+		headRel = headRel[:last]
+		tailRel = tailRel[:last]
 		treeSets = treeSets[:last]
 	}
 
@@ -1244,12 +1427,86 @@ func planJoinTreeGOO(hg JoinHypergraph, leaves []*JoinTreeNode) JoinTreePlan {
 		Algorithm:   "goo",
 		CsgCmpPairs: pairs,
 		Subplans:    2*n - 1,
-		Reordered:   isReordered(root.Leaves()),
+		Reordered:   isReorderedTree(root),
 	}
 }
 
+type joinStepEval struct {
+	left              *JoinTreeNode
+	right             *JoinTreeNode
+	joinType          JoinType
+	strategy          JoinStrategy
+	buildRight        bool
+	outDist           Distribution
+	outDistColsInline [4]string
+	outDistColsLen    int
+	outDistColsExtra  []string
+	outOrdering       []string
+	outRows           float64
+	outWidth          float64
+	cost              Cost
+	score             float64
+}
+
+func (e *joinStepEval) setOutDistCols(cols []string) {
+	e.outDistColsLen = len(cols)
+	if len(cols) <= len(e.outDistColsInline) {
+		copy(e.outDistColsInline[:], cols)
+		e.outDistColsExtra = nil
+		return
+	}
+	e.outDistColsExtra = slices.Clone(cols)
+}
+
+func (e *joinStepEval) outDistColsSlice() []string {
+	if e.outDistColsLen == 0 {
+		return nil
+	}
+	if e.outDistColsExtra != nil {
+		return e.outDistColsExtra
+	}
+	return e.outDistColsInline[:e.outDistColsLen]
+}
+
+func (e *joinStepEval) materialize(arena *joinNodeArena, preds []JoinEdgeInput) *JoinTreeNode {
+	var node *JoinTreeNode
+	var edges []JoinEdgeInput
+	var distCols []string
+	var ordering []string
+	rawDistCols := e.outDistColsSlice()
+	if arena != nil {
+		node = arena.allocNode()
+		edges = arena.copyEdges(preds)
+		distCols = arena.copyStrings(rawDistCols)
+		ordering = arena.copyStrings(e.outOrdering)
+	} else {
+		node = &JoinTreeNode{}
+		edges = slices.Clone(preds)
+		distCols = slices.Clone(rawDistCols)
+		ordering = slices.Clone(e.outOrdering)
+	}
+	*node = JoinTreeNode{
+		IsLeaf:         false,
+		RelMask:        e.left.RelMask.Union(e.right.RelMask),
+		Left:           e.left,
+		Right:          e.right,
+		JoinType:       e.joinType,
+		Strategy:       e.strategy,
+		BuildRight:     e.buildRight,
+		Edges:          edges,
+		OutputDist:     e.outDist,
+		OutputDistCols: distCols,
+		OutputOrdering: ordering,
+		EstimatedRows:  e.outRows,
+		RowBytes:       e.outWidth,
+		Cost:           e.cost,
+		TotalScore:     e.score,
+	}
+	return node
+}
+
 // costDistributedJoinStep evaluates all legal physical join strategies
-// (Colocated, BroadcastLeft, BroadcastRight, Shuffle, IndexNestedLoop,
+// (Colocated, BroadcastLeft, BroadcastRight, Shuffle, Merge, IndexNestedLoop,
 // HashLocal/NestedLoop) for joining left and right, returning the cheapest
 // JoinTreeNode under obj.
 func costDistributedJoinStep(
@@ -1260,15 +1517,21 @@ func costDistributedJoinStep(
 	cfg CostConfig,
 	obj Objective,
 ) *JoinTreeNode {
-	return costDistributedJoinStepWithSets(
+	var eval joinStepEval
+	if !evalDistributedJoinStepWithSets(
+		&eval,
 		left, right,
 		ColSet{low: uint64(left.RelMask)},
 		ColSet{low: uint64(right.RelMask)},
 		joinType, preds, relations, cfg, obj, nil,
-	)
+	) {
+		return nil
+	}
+	return eval.materialize(nil, preds)
 }
 
-func costDistributedJoinStepWithSets(
+func evalDistributedJoinStepWithSets(
+	out *joinStepEval,
 	left, right *JoinTreeNode,
 	leftSet, rightSet ColSet,
 	joinType JoinType,
@@ -1277,7 +1540,31 @@ func costDistributedJoinStepWithSets(
 	cfg CostConfig,
 	obj Objective,
 	incumbent *JoinTreeNode,
-) *JoinTreeNode {
+) bool {
+	var incEval *joinStepEval
+	var incVal joinStepEval
+	if incumbent != nil {
+		incVal = joinStepEval{
+			score:    incumbent.TotalScore,
+			cost:     incumbent.Cost,
+			strategy: incumbent.Strategy,
+		}
+		incEval = &incVal
+	}
+	return evalDistributedJoinStepWithIncumbent(out, left, right, leftSet, rightSet, joinType, preds, relations, cfg, obj, incEval)
+}
+
+func evalDistributedJoinStepWithIncumbent(
+	out *joinStepEval,
+	left, right *JoinTreeNode,
+	leftSet, rightSet ColSet,
+	joinType JoinType,
+	preds []JoinEdgeInput,
+	relations []JoinRelationSpec,
+	cfg CostConfig,
+	obj Objective,
+	incumbent *joinStepEval,
+) bool {
 	outRows := estimateJoinCardinalityAdvancedSets(
 		left.EstimatedRows, right.EstimatedRows,
 		relations, preds, joinType, leftSet, rightSet,
@@ -1293,77 +1580,100 @@ func costDistributedJoinStepWithSets(
 	rBytes := right.EstimatedRows * right.RowBytes
 	isDistributed := left.OutputDist.Partitions > 1 || right.OutputDist.Partitions > 1
 	maxShards := max(uint32(1), max(left.OutputDist.Partitions, right.OutputDist.Partitions))
-
-	buildRight := right.EstimatedRows <= left.EstimatedRows
-	if joinType == JoinSemi || joinType == JoinAnti {
-		buildRight = true
-	}
-	smallRows, largeRows, smallWidth := left.EstimatedRows, right.EstimatedRows, left.RowBytes
-	if buildRight {
-		smallRows, largeRows, smallWidth = right.EstimatedRows, left.EstimatedRows, right.RowBytes
-	}
-	hashMem := smallRows * (smallWidth + 32)
-	spillIO, spillCPU := cfg.spillPenalty(hashMem)
-	baseHashCPU := smallRows*cfg.HashBuildRowCPU + largeRows*cfg.HashProbeRowCPU + outRows*0.2 + spillCPU
-	baseHashStartup := smallRows * cfg.HashBuildRowCPU
 	crossPenalty := 0.0
 	if len(preds) == 0 {
 		crossPenalty = 1e6
 	}
 
-	hasBest := false
-	var bestStrategy JoinStrategy
-	var bestCost Cost
-	var bestScore float64
-	var bestDist Distribution
-	var bestDistCols []string
-	var bestBuildRight bool
+	// Spill-aware build-side choice for local and partitioned hash joins.
+	buildRight, hashStartup, hashCPU, hashIO, hashMem := chooseHashBuildSide(
+		left.EstimatedRows, left.RowBytes,
+		right.EstimatedRows, right.RowBytes,
+		outRows, joinType, maxShards, cfg, obj,
+	)
+	localBuildRight, localStartup, localCPU, localIO, localMem := buildRight, hashStartup, hashCPU, hashIO, hashMem
+	if maxShards > 1 && !isDistributed {
+		localBuildRight, localStartup, localCPU, localIO, localMem = chooseHashBuildSide(
+			left.EstimatedRows, left.RowBytes,
+			right.EstimatedRows, right.RowBytes,
+			outRows, joinType, 1, cfg, obj,
+		)
+	}
 
-	considerCost := func(strategy JoinStrategy, totalCost Cost, outDist Distribution, outDistCols []string, br bool) {
-		score := obj.Score(totalCost)
+	hasBest := false
+	var best joinStepEval
+	best.joinType = joinType
+	best.outRows = outRows
+	best.outWidth = outWidth
+
+	considerCost := func(
+		lChild, rChild *JoinTreeNode,
+		strategy JoinStrategy,
+		totalCost Cost,
+		outDist Distribution,
+		outDistCols []string,
+		outOrdering []string,
+		br bool,
+	) {
+		score := obj.scoreNormalized(totalCost)
 		if math.IsNaN(score) {
 			return
 		}
-		if hasBest && !betterJoinMetrics(score, totalCost.Network, strategy, bestScore, bestCost.Network, bestStrategy) {
+		if hasBest && !betterJoinMetrics(score, totalCost.Network, strategy, best.score, best.cost.Network, best.strategy) {
 			return
 		}
 		hasBest = true
-		bestStrategy = strategy
-		bestCost = totalCost
-		bestScore = score
-		bestDist = outDist
-		bestDistCols = outDistCols
-		bestBuildRight = br
+		best.left = lChild
+		best.right = rChild
+		best.strategy = strategy
+		best.cost = totalCost
+		best.score = score
+		best.outDist = outDist
+		best.setOutDistCols(outDistCols)
+		best.outOrdering = outOrdering
+		best.buildRight = br
 	}
-	consider := func(strategy JoinStrategy, stepCost Cost, outDist Distribution, outDistCols []string, br bool) {
-		considerCost(strategy, left.Cost.Plus(right.Cost).Plus(stepCost), outDist, outDistCols, br)
+	consider := func(
+		strategy JoinStrategy,
+		stepCost Cost,
+		outDist Distribution,
+		outDistCols []string,
+		outOrdering []string,
+		br bool,
+	) {
+		considerCost(left, right, strategy, left.Cost.Plus(right.Cost).Plus(stepCost), outDist, outDistCols, outOrdering, br)
 	}
+
+	colocated := isDistributed && len(leftKeys) > 0 &&
+		left.OutputDist.Kind == DistributionHash && right.OutputDist.Kind == DistributionHash &&
+		left.OutputDist.Partitions == right.OutputDist.Partitions &&
+		distKeysAligned(left.OutputDistCols, leftKeys, right.OutputDistCols, rightKeys)
 
 	// Strategy 1: Local Hash Join (when both sides are Singleton).
 	if !isDistributed {
 		consider(
 			JoinStrategyHashLocal,
-			Cost{Startup: baseHashStartup, CPU: baseHashCPU + crossPenalty, IO: spillIO, Memory: hashMem},
+			Cost{Startup: localStartup, CPU: localCPU + crossPenalty, IO: localIO, Memory: localMem},
 			Distribution{Kind: DistributionSingleton, Partitions: 1},
 			nil,
-			buildRight,
+			nil,
+			localBuildRight,
 		)
 	} else {
 		// Strategy 2: Colocated Hash Join (zero network shuffle when both sides
 		// are hash-partitioned on matching equijoin keys with same shard count!).
-		if len(leftKeys) > 0 && left.OutputDist.Kind == DistributionHash && right.OutputDist.Kind == DistributionHash &&
-			left.OutputDist.Partitions == right.OutputDist.Partitions &&
-			distKeysAligned(left.OutputDistCols, leftKeys, right.OutputDistCols, rightKeys) {
+		if colocated {
 			consider(
 				JoinStrategyColocated,
-				Cost{Startup: baseHashStartup / float64(maxShards), CPU: baseHashCPU, IO: spillIO, Memory: hashMem / float64(maxShards)},
+				Cost{Startup: hashStartup, CPU: hashCPU, IO: hashIO, Memory: hashMem},
 				left.OutputDist,
 				left.OutputDistCols,
+				nil,
 				buildRight,
 			)
 		}
 
-		// Strategy 3: Broadcast Right (replicate right to all left shards).
+		// Strategy 3: Broadcast Right (replicate right to all left shards; right is build side).
 		// Valid for Inner, Cross, Left, Semi, Anti!
 		if (rBytes <= cfg.MaxBroadcastBytes || right.OutputDist.Kind == DistributionReplicated) &&
 			joinType != JoinRight && joinType != JoinFull {
@@ -1377,22 +1687,27 @@ func costDistributedJoinStepWithSets(
 			if netFanout == 0 {
 				rpcStartup = 0
 			}
+			bcastMem := right.EstimatedRows * (right.RowBytes + 32)
+			bSpillIO, bSpillCPU := cfg.spillPenalty(bcastMem)
+			bStartup := rpcStartup + right.EstimatedRows*cfg.HashBuildRowCPU
+			bCPU := right.EstimatedRows*cfg.HashBuildRowCPU + left.EstimatedRows*cfg.HashProbeRowCPU + outRows*0.2 + bSpillCPU + crossPenalty
 			consider(
 				JoinStrategyBroadcastRight,
 				Cost{
-					Startup: rpcStartup + baseHashStartup,
-					CPU:     baseHashCPU + crossPenalty,
-					IO:      spillIO,
+					Startup: bStartup,
+					CPU:     bCPU,
+					IO:      bSpillIO,
 					Network: netCost,
-					Memory:  rBytes + hashMem/execShards,
+					Memory:  bcastMem,
 				},
 				left.OutputDist,
 				left.OutputDistCols,
+				nil,
 				true,
 			)
 		}
 
-		// Strategy 4: Broadcast Left (replicate left to all right shards).
+		// Strategy 4: Broadcast Left (replicate left to all right shards; left is build side).
 		// Valid for Inner, Cross, Right!
 		if (lBytes <= cfg.MaxBroadcastBytes || left.OutputDist.Kind == DistributionReplicated) &&
 			(joinType == JoinInner || joinType == JoinCross || joinType == JoinRight) {
@@ -1406,43 +1721,60 @@ func costDistributedJoinStepWithSets(
 			if netFanout == 0 {
 				rpcStartup = 0
 			}
+			bcastMem := left.EstimatedRows * (left.RowBytes + 32)
+			bSpillIO, bSpillCPU := cfg.spillPenalty(bcastMem)
+			bStartup := rpcStartup + left.EstimatedRows*cfg.HashBuildRowCPU
+			bCPU := left.EstimatedRows*cfg.HashBuildRowCPU + right.EstimatedRows*cfg.HashProbeRowCPU + outRows*0.2 + bSpillCPU + crossPenalty
 			consider(
 				JoinStrategyBroadcastLeft,
 				Cost{
-					Startup: rpcStartup + baseHashStartup,
-					CPU:     baseHashCPU + crossPenalty,
-					IO:      spillIO,
+					Startup: bStartup,
+					CPU:     bCPU,
+					IO:      bSpillIO,
 					Network: netCost,
-					Memory:  lBytes + hashMem/execShards,
+					Memory:  bcastMem,
 				},
 				right.OutputDist,
 				right.OutputDistCols,
+				nil,
 				false,
 			)
 		}
 
-		// Strategy 5: Shuffle / Repartition Hash Join (repartition any side not
-		// already hash-partitioned on the equijoin keys).
+		// Strategy 5: Shuffle / Repartition Hash Join.
+		// Check partial alignment: if either side is already hash-partitioned on a
+		// non-empty subset of the equijoin keys at maxShards, keep that side local
+		// and shuffle only the other side on the matching key subset!
 		if len(leftKeys) > 0 {
-			netBytes := 0.0
-			if !(left.OutputDist.Kind == DistributionHash && left.OutputDist.Partitions == maxShards && slices.Equal(left.OutputDistCols, leftKeys)) {
-				netBytes += lBytes
+			netBytes := lBytes + rBytes
+			outCols := leftKeys
+			if left.OutputDist.Kind == DistributionHash && left.OutputDist.Partitions == maxShards &&
+				distColsSubsetOfJoinKeys(left.OutputDistCols, leftKeys) {
+				if rBytes < netBytes {
+					netBytes = rBytes
+					outCols = left.OutputDistCols
+				}
 			}
-			if !(right.OutputDist.Kind == DistributionHash && right.OutputDist.Partitions == maxShards && slices.Equal(right.OutputDistCols, rightKeys)) {
-				netBytes += rBytes
+			if right.OutputDist.Kind == DistributionHash && right.OutputDist.Partitions == maxShards &&
+				distColsSubsetOfJoinKeys(right.OutputDistCols, rightKeys) {
+				if lBytes < netBytes {
+					netBytes = lBytes
+					outCols = right.OutputDistCols
+				}
 			}
 			outDist := Distribution{Kind: DistributionHash, Partitions: maxShards}
 			consider(
 				JoinStrategyShuffle,
 				Cost{
-					Startup: cfg.NetworkRPCRoundTrip + baseHashStartup/float64(maxShards),
-					CPU:     baseHashCPU + (left.EstimatedRows+right.EstimatedRows)*0.3,
-					IO:      spillIO,
+					Startup: cfg.NetworkRPCRoundTrip + hashStartup,
+					CPU:     hashCPU + (left.EstimatedRows+right.EstimatedRows)*0.3,
+					IO:      hashIO,
 					Network: netBytes * cfg.NetworkByteCost,
-					Memory:  hashMem / float64(maxShards),
+					Memory:  hashMem,
 				},
 				outDist,
-				leftKeys,
+				outCols,
+				nil,
 				buildRight,
 			)
 		} else {
@@ -1458,64 +1790,223 @@ func costDistributedJoinStepWithSets(
 				},
 				left.OutputDist,
 				left.OutputDistCols,
+				nil,
 				buildRight,
 			)
 		}
 	}
 
-	// Strategy 6: Index Nested-Loop / Lookup Join when inner side is a base
-	// relation with an index covering the equijoin keys and outer is selective.
-	if right.IsLeaf && len(rightKeys) > 0 && right.RelIdx >= 0 && right.RelIdx < len(relations) {
-		if hasCoveringJoinIndex(relations[right.RelIdx].Indexes, rightKeys) {
-			lookupNet := 0.0
-			lookupStartup := 0.0
-			if isDistributed {
-				lookupNet = left.EstimatedRows * right.RowBytes * cfg.NetworkByteCost * 0.25
-				lookupStartup = cfg.NetworkRPCRoundTrip * 0.5
-			}
-			// Index lookup avoids scanning the full inner table! Subtract right's full scan cost
-			// if right is only accessed via index probes, modeled by charging probe cost directly.
-			probeCPU := left.EstimatedRows * cfg.IndexProbeCPU * math.Log2(max(2, right.EstimatedRows))
-			probeIO := left.EstimatedRows * cfg.RandomPageIO * 0.35
-			inlCost := left.Cost.Plus(Cost{
-				Startup: lookupStartup,
-				CPU:     probeCPU + outRows*0.2,
-				IO:      probeIO,
-				Network: lookupNet,
-				Memory:  right.RowBytes * 64,
-			})
-			considerCost(
-				JoinStrategyIndexNestedLoop,
-				inlCost,
-				left.OutputDist,
-				left.OutputDistCols,
-				false,
-			)
+	// Strategy 6: Merge Join when both inputs are already sorted on equijoin keys
+	// and execute locally or colocated (zero hash-build startup/memory, preserves ordering).
+	if len(left.OutputOrdering) > 0 && len(right.OutputOrdering) > 0 && len(leftKeys) > 0 && (!isDistributed || colocated) &&
+		orderingMatchesJoinKeys(left.OutputOrdering, leftKeys) &&
+		orderingMatchesJoinKeys(right.OutputOrdering, rightKeys) {
+		var mergeOrd []string
+		switch joinType {
+		case JoinInner, JoinLeft, JoinSemi, JoinAnti:
+			mergeOrd = left.OutputOrdering
+		case JoinRight:
+			mergeOrd = right.OutputOrdering
+		}
+		outDist := Distribution{Kind: DistributionSingleton, Partitions: 1}
+		var outDistCols []string
+		if colocated {
+			outDist = left.OutputDist
+			outDistCols = left.OutputDistCols
+		}
+		consider(
+			JoinStrategyMerge,
+			Cost{
+				Startup: 0,
+				CPU:     (left.EstimatedRows+right.EstimatedRows)*cfg.MergeJoinRowCPU + outRows*0.2,
+				Memory:  (left.RowBytes + right.RowBytes) * 64,
+			},
+			outDist,
+			outDistCols,
+			mergeOrd,
+			false,
+		)
+	}
+
+	// Strategy 7: Symmetric Index Nested-Loop / Lookup Join.
+	// - Right as indexed inner is valid ONLY for Inner, Left, Semi, Anti (never Right/Full).
+	// - Left as indexed inner is valid ONLY for Inner (swapped children) and Right.
+	evalINLJ := func(outer, inner *JoinTreeNode, innerKeys []string, swapForCanonical bool) {
+		if !inner.IsLeaf || len(innerKeys) == 0 || inner.RelIdx < 0 || inner.RelIdx >= len(relations) {
+			return
+		}
+		matchedIdx, ok := bestCoveringJoinIndex(relations[inner.RelIdx].Indexes, innerKeys)
+		if !ok {
+			return
+		}
+		baseInnerRows := max(inner.EstimatedRows, relationBaseRows(relations[inner.RelIdx]))
+		matchesPerProbe := max(1.0, outRows/max(1.0, outer.EstimatedRows))
+		if matchedIdx.Unique && allIndexColsIn(matchedIdx.Columns, innerKeys) {
+			matchesPerProbe = 1.0
+		}
+		lookupNet := 0.0
+		lookupStartup := 0.0
+		if isDistributed {
+			lookupNet = outer.EstimatedRows * matchesPerProbe * inner.RowBytes * cfg.NetworkByteCost * 0.25
+			lookupStartup = cfg.NetworkRPCRoundTrip * 0.5
+		}
+		probeCPU := outer.EstimatedRows * (cfg.IndexProbeCPU*math.Log2(max(2, baseInnerRows)) + (matchesPerProbe-1.0)*0.5)
+		probeIO := outer.EstimatedRows * cfg.RandomPageIO * (0.35 + 0.15*(matchesPerProbe-1.0))
+		inlCost := outer.Cost.Plus(Cost{
+			Startup: lookupStartup,
+			CPU:     probeCPU + outRows*0.2,
+			IO:      probeIO,
+			Network: lookupNet,
+			Memory:  inner.RowBytes * 64,
+		})
+		lChild, rChild := left, right
+		if swapForCanonical {
+			lChild, rChild = right, left
+		}
+		considerCost(
+			lChild, rChild,
+			JoinStrategyIndexNestedLoop,
+			inlCost,
+			outer.OutputDist,
+			outer.OutputDistCols,
+			outer.OutputOrdering,
+			false,
+		)
+	}
+	if right.IsLeaf && len(rightKeys) > 0 && right.RelIdx >= 0 && right.RelIdx < len(relations) && len(relations[right.RelIdx].Indexes) > 0 &&
+		(joinType == JoinInner || joinType == JoinLeft || joinType == JoinSemi || joinType == JoinAnti) {
+		evalINLJ(left, right, rightKeys, false)
+	}
+	if left.IsLeaf && len(leftKeys) > 0 && left.RelIdx >= 0 && left.RelIdx < len(relations) && len(relations[left.RelIdx].Indexes) > 0 {
+		if joinType == JoinInner {
+			evalINLJ(right, left, leftKeys, true)
+		} else if joinType == JoinRight {
+			evalINLJ(right, left, leftKeys, false)
 		}
 	}
 
 	if !hasBest {
-		return nil
+		return false
 	}
-	if incumbent != nil && !betterJoinMetrics(bestScore, bestCost.Network, bestStrategy, incumbent.TotalScore, incumbent.Cost.Network, incumbent.Strategy) {
-		return nil
+	if incumbent != nil && !betterJoinMetrics(best.score, best.cost.Network, best.strategy, incumbent.score, incumbent.cost.Network, incumbent.strategy) {
+		return false
 	}
-	return &JoinTreeNode{
-		IsLeaf:         false,
-		RelMask:        left.RelMask.Union(right.RelMask),
-		Left:           left,
-		Right:          right,
-		JoinType:       joinType,
-		Strategy:       bestStrategy,
-		BuildRight:     bestBuildRight,
-		Edges:          slices.Clone(preds),
-		OutputDist:     bestDist,
-		OutputDistCols: slices.Clone(bestDistCols),
-		EstimatedRows:  outRows,
-		RowBytes:       outWidth,
-		Cost:           bestCost,
-		TotalScore:     bestScore,
+	*out = best
+	return true
+}
+
+func chooseHashBuildSide(
+	lRows, lWidth, rRows, rWidth, outRows float64,
+	joinType JoinType,
+	shards uint32,
+	cfg CostConfig,
+	obj Objective,
+) (buildRight bool, startup, cpu, io, mem float64) {
+	div := max(1.0, float64(max(1, shards)))
+	memR := rRows * (rWidth + 32) / div
+	if joinType == JoinSemi || joinType == JoinAnti {
+		spIO, spCPU := cfg.spillPenalty(memR)
+		return true, rRows * cfg.HashBuildRowCPU / div, rRows*cfg.HashBuildRowCPU + lRows*cfg.HashProbeRowCPU + outRows*0.2 + spCPU, spIO, memR
 	}
+	memL := lRows * (lWidth + 32) / div
+	stR := rRows * cfg.HashBuildRowCPU / div
+	cpuR := rRows*cfg.HashBuildRowCPU + lRows*cfg.HashProbeRowCPU + outRows*0.2
+	stL := lRows * cfg.HashBuildRowCPU / div
+	cpuL := lRows*cfg.HashBuildRowCPU + rRows*cfg.HashProbeRowCPU + outRows*0.2
+	if memR <= cfg.WorkMemBytes && memL <= cfg.WorkMemBytes {
+		scoreR := stR*obj.StartupWeight + cpuR*obj.CPUWeight + memR*obj.MemoryWeight
+		scoreL := stL*obj.StartupWeight + cpuL*obj.CPUWeight + memL*obj.MemoryWeight
+		if scoreL < scoreR*(1.0-joinCostTieEpsilon) || (math.Abs(scoreL-scoreR) <= max(1.0, scoreR)*joinCostTieEpsilon && lRows < rRows) {
+			return false, stL, cpuL, 0, memL
+		}
+		return true, stR, cpuR, 0, memR
+	}
+	spIOR, spCPUR := cfg.spillPenalty(memR)
+	cpuR += spCPUR
+	scoreR := obj.scoreNormalized(Cost{Startup: stR, CPU: cpuR, IO: spIOR, Memory: memR})
+
+	spIOL, spCPUL := cfg.spillPenalty(memL)
+	cpuL += spCPUL
+	scoreL := obj.scoreNormalized(Cost{Startup: stL, CPU: cpuL, IO: spIOL, Memory: memL})
+
+	if scoreL < scoreR*(1.0-joinCostTieEpsilon) || (math.Abs(scoreL-scoreR) <= max(1.0, scoreR)*joinCostTieEpsilon && lRows < rRows) {
+		return false, stL, cpuL, spIOL, memL
+	}
+	return true, stR, cpuR, spIOR, memR
+}
+
+func distColsSubsetOfJoinKeys(distCols, joinKeys []string) bool {
+	if len(distCols) == 0 || len(joinKeys) == 0 {
+		return false
+	}
+	for _, dc := range distCols {
+		if !slices.Contains(joinKeys, dc) {
+			return false
+		}
+	}
+	return true
+}
+
+func orderingMatchesJoinKeys(ordering, joinKeys []string) bool {
+	if len(ordering) == 0 || len(joinKeys) == 0 {
+		return false
+	}
+	// Leading prefix of ordering must match a join key (for composite keys,
+	// every key in the prefix up to min(len(ordering), len(joinKeys)) must match).
+	if len(ordering) < len(joinKeys) {
+		return false
+	}
+	for i := range joinKeys {
+		if ordering[i] != joinKeys[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func bestCoveringJoinIndex(indexes []JoinIndexInfo, joinCols []string) (JoinIndexInfo, bool) {
+	var best JoinIndexInfo
+	bestScore := -1
+	for _, idx := range indexes {
+		if len(idx.Columns) == 0 || !slices.Contains(joinCols, idx.Columns[0]) {
+			continue
+		}
+		score := 1
+		for i := 1; i < len(idx.Columns); i++ {
+			if slices.Contains(joinCols, idx.Columns[i]) {
+				score++
+			} else {
+				break
+			}
+		}
+		if idx.Unique && score == len(idx.Columns) {
+			score += 100
+		}
+		if score > bestScore {
+			bestScore = score
+			best = idx
+		}
+	}
+	return best, bestScore >= 0
+}
+
+func allIndexColsIn(indexCols, joinCols []string) bool {
+	for _, c := range indexCols {
+		if !slices.Contains(joinCols, c) {
+			return false
+		}
+	}
+	return len(indexCols) > 0
+}
+
+func relationBaseRows(spec JoinRelationSpec) float64 {
+	if spec.HasTableStat {
+		return spec.TableStat.Rows().Normalize(defaultUnknownRelationRows).Value
+	}
+	if spec.HasStats {
+		return float64(spec.Stats.RowCount)
+	}
+	return defaultUnknownRelationRows
 }
 
 func appendSideJoinKeyNamesSets(lKeys, rKeys []string, preds []JoinEdgeInput, leftSet, rightSet ColSet) ([]string, []string) {
@@ -1552,19 +2043,6 @@ func distKeysAligned(lDist, lJoin, rDist, rJoin []string) bool {
 		}
 	}
 	return true
-}
-
-func hasCoveringJoinIndex(indexes []JoinIndexInfo, joinCols []string) bool {
-	for _, idx := range indexes {
-		if len(idx.Columns) == 0 {
-			continue
-		}
-		// Index leading column(s) must match join keys.
-		if slices.Contains(joinCols, idx.Columns[0]) {
-			return true
-		}
-	}
-	return false
 }
 
 func betterJoinMetrics(candScore, candNet float64, candStrat JoinStrategy, prevScore, prevNet float64, prevStrat JoinStrategy) bool {

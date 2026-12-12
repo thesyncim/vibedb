@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"unsafe"
 )
@@ -128,6 +129,7 @@ type Optimizer struct {
 	cacheEntries  []bestEntry
 	active        map[bestKey]uint32
 	activeEntries []activeEntry
+	childScratch  []*Plan
 	plans         uint32
 	ctx           context.Context
 	stats         OptimizerStatistics
@@ -227,12 +229,22 @@ func (o *Optimizer) Optimize(ctx context.Context, root GroupID, required Physica
 	if !o.Objective.valid() {
 		return nil, ErrInvalidObjective
 	}
-	o.cache = make(map[bestKey]uint32)
+	if o.cache == nil {
+		o.cache = make(map[bestKey]uint32, o.Memo.GroupCount())
+	} else {
+		clear(o.cache)
+	}
 	clear(o.cacheEntries)
 	o.cacheEntries = o.cacheEntries[:0]
-	o.active = make(map[bestKey]uint32)
+	if o.active == nil {
+		o.active = make(map[bestKey]uint32)
+	} else {
+		clear(o.active)
+	}
 	clear(o.activeEntries)
 	o.activeEntries = o.activeEntries[:0]
+	clear(o.childScratch)
+	o.childScratch = o.childScratch[:0]
 	o.composer, _ = o.Model.(CostComposer)
 	o.satisfier, _ = o.Model.(PropertySatisfier)
 	o.depth = 0
@@ -319,7 +331,7 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties, up
 	}
 	activeIndex := uint32(len(o.activeEntries))
 	o.activeEntries = append(o.activeEntries, activeEntry{
-		required: clonePhysicalProperties(required), next: activeNext,
+		required: required, next: activeNext,
 	})
 	o.active[key] = activeIndex
 	defer func() {
@@ -374,9 +386,11 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties, up
 			if err := o.reserveSearchPayload(childWorkspace); err != nil {
 				return nil, err
 			}
+			childBase := len(o.childScratch)
 			var children []*Plan
-			if len(record.expr.Children) > 0 {
-				children = make([]*Plan, len(record.expr.Children))
+			if nChildren := len(record.expr.Children); nChildren > 0 {
+				o.childScratch = slices.Grow(o.childScratch, nChildren)[:childBase+nChildren]
+				children = o.childScratch[childBase : childBase+nChildren]
 			}
 			eligible := true
 			accumCost := Cost{}
@@ -406,12 +420,16 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties, up
 						eligible = false
 						break
 					}
+					clear(o.childScratch[childBase:])
+					o.childScratch = o.childScratch[:childBase]
 					return nil, childErr
 				}
+				// Re-slice in case recursive optimizeGroup grew o.childScratch backing array.
+				children = o.childScratch[childBase : childBase+len(record.expr.Children)]
 				children[i] = child
 				accumCost = accumCost.Plus(child.Cost)
 				if canPrune && !math.IsInf(localBound, 1) {
-					if o.Objective.Score(accumCost) > localBound+math.Max(1e-9, math.Abs(localBound)*1e-12) {
+					if o.Objective.scoreNormalized(accumCost) > localBound+math.Max(1e-9, math.Abs(localBound)*1e-12) {
 						eligible = false
 						anyPruned = true
 						o.stats.PrunedBranches++
@@ -420,9 +438,13 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties, up
 				}
 			}
 			if !eligible {
+				clear(o.childScratch[childBase:])
+				o.childScratch = o.childScratch[:childBase]
 				continue
 			}
 			candidate, pruned, err := o.buildCandidate(group, id, record.expr, children, required, best, localBound, canPrune)
+			clear(o.childScratch[childBase:])
+			o.childScratch = o.childScratch[:childBase]
 			if err != nil {
 				return nil, err
 			}
@@ -435,7 +457,7 @@ func (o *Optimizer) optimizeGroup(group GroupID, required PhysicalProperties, up
 			if betterPlan(candidate, best, o.Objective) {
 				best = candidate
 				if canPrune {
-					score := o.Objective.Score(best.Cost)
+					score := o.Objective.scoreNormalized(best.Cost)
 					if score < localBound {
 						localBound = score
 					}
@@ -547,7 +569,7 @@ func (o *Optimizer) buildCandidate(
 			o.stats.MemoryRejected++
 			return nil, false, nil
 		}
-		if canPrune && !math.IsInf(localBound, 1) && o.Objective.Score(cost) > boundLimit {
+		if canPrune && !math.IsInf(localBound, 1) && o.Objective.scoreNormalized(cost) > boundLimit {
 			o.stats.PrunedBranches++
 			return nil, true, nil
 		}
@@ -559,7 +581,7 @@ func (o *Optimizer) buildCandidate(
 		}
 		base := &Plan{
 			Group: group, Expr: id, Expression: cloneExpression(expr),
-			Children: children, Provided: clonePhysicalProperties(provided), Cost: cost,
+			Children: slices.Clone(children), Provided: clonePhysicalProperties(provided), Cost: cost,
 		}
 		base.fingerprint = planFingerprint(base)
 		return base, false, nil
@@ -571,7 +593,7 @@ func (o *Optimizer) buildCandidate(
 		o.stats.MemoryRejected++
 		return nil, false, nil
 	}
-	if canPrune && !math.IsInf(localBound, 1) && o.Objective.Score(cost) > boundLimit {
+	if canPrune && !math.IsInf(localBound, 1) && o.Objective.scoreNormalized(cost) > boundLimit {
 		o.stats.PrunedBranches++
 		return nil, true, nil
 	}
@@ -632,7 +654,7 @@ func (o *Optimizer) buildCandidate(
 		if !o.satisfiesProperties(group, finalProvided, required) {
 			continue
 		}
-		if canPrune && !math.IsInf(localBound, 1) && o.Objective.Score(composedCost) > boundLimit {
+		if canPrune && !math.IsInf(localBound, 1) && o.Objective.scoreNormalized(composedCost) > boundLimit {
 			pruned = true
 			o.stats.PrunedBranches++
 			continue
@@ -646,7 +668,7 @@ func (o *Optimizer) buildCandidate(
 			}
 			base = &Plan{
 				Group: group, Expr: id, Expression: cloneExpression(expr),
-				Children: children, Provided: clonePhysicalProperties(provided), Cost: cost,
+				Children: slices.Clone(children), Provided: clonePhysicalProperties(provided), Cost: cost,
 			}
 			base.fingerprint = planFingerprint(base)
 		}
@@ -671,7 +693,7 @@ func (o *Optimizer) buildCandidate(
 			if betterPlan(chainBest, effectiveBest, o.Objective) {
 				effectiveBest = chainBest
 				if canPrune {
-					score := o.Objective.Score(effectiveBest.Cost)
+					score := o.Objective.scoreNormalized(effectiveBest.Cost)
 					if score < localBound {
 						localBound = score
 						boundLimit = localBound + math.Max(1e-9, math.Abs(localBound)*1e-12)
@@ -684,7 +706,7 @@ func (o *Optimizer) buildCandidate(
 }
 
 func costStrictlyWorse(candidate, current Cost, objective Objective) bool {
-	a, b := objective.Score(candidate), objective.Score(current)
+	a, b := objective.scoreNormalized(candidate), objective.scoreNormalized(current)
 	if a != b {
 		return a > b
 	}
