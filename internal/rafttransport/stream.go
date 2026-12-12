@@ -425,7 +425,9 @@ func (pool *frameBufferPool) put(buffer *pooledFrameBuffer) {
 	if cap(buffer.bytes) > pool.retain {
 		buffer.bytes = nil
 	} else {
-		clear(buffer.bytes)
+		// Frame buffers are pure non-pointer []byte slices overwritten in full
+		// by io.ReadFull before decoding, so reslicing to [:0] avoids redundant
+		// full-payload memsets.
 		buffer.bytes = buffer.bytes[:0]
 	}
 	pool.pool.Put(buffer)
