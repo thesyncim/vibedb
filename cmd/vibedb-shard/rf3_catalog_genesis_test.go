@@ -503,6 +503,9 @@ func TestRF3CatalogGenesisRetryableTransientOutcomes(t *testing.T) {
 		// The attempt's own probed fence moved before its read was admitted.
 		fmt.Errorf("existing catalog read: %w", raftservice.ErrServingFence),
 		raftservice.ErrServingAuthorization,
+		// Transient local owner ingress backpressure during startup/freeze bursts.
+		raftservice.ErrIngressFull,
+		fmt.Errorf("RF3 catalog genesis: %w", raftservice.ErrIngressFull),
 	} {
 		if !rf3CatalogGenesisRetryable(err) {
 			t.Fatalf("transient error %v was not retryable", err)
@@ -512,6 +515,24 @@ func TestRF3CatalogGenesisRetryableTransientOutcomes(t *testing.T) {
 		if rf3CatalogGenesisRetryable(err) {
 			t.Fatalf("terminal error %v became retryable", err)
 		}
+	}
+}
+
+func TestRF3CatalogGenesisRetriesTransientIngressFull(t *testing.T) {
+	attempts := 0
+	err := runRF3CatalogGenesis(
+		t.Context(),
+		func(context.Context) error {
+			attempts++
+			if attempts == 1 {
+				return fmt.Errorf("RF3 catalog genesis: %w", raftservice.ErrIngressFull)
+			}
+			return nil
+		},
+		func(_ context.Context, err error) error { return err },
+	)
+	if err != nil || attempts != 2 {
+		t.Fatalf("runRF3CatalogGenesis err=%v attempts=%d, want nil/2", err, attempts)
 	}
 }
 
