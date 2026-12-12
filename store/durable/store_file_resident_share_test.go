@@ -531,11 +531,9 @@ func TestPageCacheReclaimCleanEnforcesActiveBudgetAndReacquiresQuota(t *testing.
 
 	// Populate enough distinct overflow-backed values that the warmed clean
 	// working set exceeds minimum + 512 KiB, ensuring reads cross the shrunk
-	// active budget ceiling.
-	value := make([]byte, 32<<10)
-	for i := range value {
-		value[i] = byte((i*31 + 17) & 0xff)
-	}
+	// active budget ceiling. Use deterministic incompressible bytes so each 32 KiB
+	// overflow page reserves its full multi-quantum size under LZ4.
+	value := deterministicIncompressibleBytes(0x51a3e001, 32<<10)
 	keys := int((minimum+(768<<10))/int64(len(value))) + 24
 	for i := range keys {
 		if _, err := c1.Put([]byte(fmt.Sprintf("k-%06d", i)), value); err != nil {

@@ -323,7 +323,8 @@ func TestPGXClusterEndpoint(t *testing.T) {
 		copyText(`COPY ledger (id, account, amount) FROM STDIN`, "c-1\tacct-0\t1\nc-2\tacct-0\tbad\n"))
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 1)
 	var big strings.Builder
-	for i := 0; i < 65; i++ {
+	// Exceed replicatedstate.MaxDistinctMutations (256) by one row.
+	for i := 0; i < 257; i++ {
 		fmt.Fprintf(&big, "big-%03d\tacct-0\t%d\n", i, i)
 	}
 	expectCode(t, "COPY past the row bound", "54000",

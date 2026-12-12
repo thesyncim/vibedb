@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -39,8 +38,11 @@ func fileSizeBytes(t *testing.T, path string) int64 {
 }
 
 func walBackedTailDoc(i int, payloadBytes int) []byte {
-	ch := byte('a' + (i % 26))
-	return []byte(fmt.Sprintf(`{"id":%d,"pad":"%s"}`, i, strings.Repeat(string(ch), payloadBytes)))
+	// Use deterministic incompressible ASCII so each overflow document occupies
+	// multi-quantum extents under transparent LZ4 overflow compression and grows
+	// user.vjc past tailReclaimMinFileBytes.
+	pad := deterministicIncompressibleASCII(uint64(i+1), payloadBytes)
+	return []byte(fmt.Sprintf(`{"id":%d,"pad":"%s"}`, i, pad))
 }
 
 func TestCheckpointGroupWALBackedTailReclaimShrinksAfterBulkDelete(t *testing.T) {

@@ -35,6 +35,11 @@ type statementScalarSubquery struct {
 	cachedValid bool
 }
 
+type statementScalarSubqueries struct {
+	entries []statementScalarSubquery
+	ctx     scalarSubqueryExecContext
+}
+
 type scalarSubqueryExecContext struct {
 	owner   *Statement
 	parent  *Exec
@@ -131,8 +136,11 @@ func (r *statementScalar) compileScalarSubquery(
 	if childStmt.Collection() != "" || childStmt.RequiresCatalog() {
 		s.requiresCatalog = true
 	}
-	subIdx := int32(len(r.subqueries))
-	r.subqueries = append(r.subqueries, entry)
+	if r.subqueries == nil {
+		r.subqueries = &statementScalarSubqueries{}
+	}
+	subIdx := int32(len(r.subqueries.entries))
+	r.subqueries.entries = append(r.subqueries.entries, entry)
 	r.nodes = append(r.nodes, statementScalarNode{
 		kind:          statementScalarSubqueryNode,
 		left:          -1,
@@ -144,11 +152,11 @@ func (r *statementScalar) compileScalarSubquery(
 }
 
 func (r *statementScalar) requiresCatalog() bool {
-	if r == nil {
+	if r == nil || r.subqueries == nil {
 		return false
 	}
-	for i := range r.subqueries {
-		child := r.subqueries[i].stmt
+	for i := range r.subqueries.entries {
+		child := r.subqueries.entries[i].stmt
 		if child != nil && (child.Collection() != "" || child.RequiresCatalog()) {
 			return true
 		}
@@ -157,11 +165,11 @@ func (r *statementScalar) requiresCatalog() bool {
 }
 
 func (r *statementScalar) resetSubqueryCache() {
-	if r == nil {
+	if r == nil || r.subqueries == nil {
 		return
 	}
-	for i := range r.subqueries {
-		r.subqueries[i].cachedValid = false
+	for i := range r.subqueries.entries {
+		r.subqueries.entries[i].cachedValid = false
 	}
 }
 
@@ -171,13 +179,13 @@ func (r *statementScalar) evalScalarSubqueryNode(
 	row int,
 	arena *[]byte,
 ) (statementScalarValue, error) {
-	sub := &r.subqueries[node.subqueryIndex]
+	sub := &r.subqueries.entries[node.subqueryIndex]
 	if !sub.correlated {
 		if sub.cachedValid {
 			return sub.cached, nil
 		}
 		sub.cachedArena = sub.cachedArena[:0]
-		val, err := runScalarSubquerySingle(sub, &r.subqueryCtx, result, row, &sub.cachedArena)
+		val, err := runScalarSubquerySingle(sub, &r.subqueries.ctx, result, row, &sub.cachedArena)
 		if err != nil {
 			return statementScalarValue{}, err
 		}
@@ -185,7 +193,7 @@ func (r *statementScalar) evalScalarSubqueryNode(
 		sub.cachedValid = true
 		return val, nil
 	}
-	return runScalarSubquerySingle(sub, &r.subqueryCtx, result, row, arena)
+	return runScalarSubquerySingle(sub, &r.subqueries.ctx, result, row, arena)
 }
 
 func runScalarSubquerySingle(
@@ -345,38 +353,38 @@ func copyScalarSubqueryCell(cell Cell, arena *[]byte) statementScalarValue {
 }
 
 func (r *statementScalar) releaseSubqueries() {
-	if r == nil {
+	if r == nil || r.subqueries == nil {
 		return
 	}
-	for i := range r.subqueries {
-		r.subqueries[i].stmt.Release()
-		r.subqueries[i].exec.Release()
-		r.subqueries[i].cachedArena = nil
-		r.subqueries[i].args = nil
-		r.subqueries[i].slots = nil
+	for i := range r.subqueries.entries {
+		r.subqueries.entries[i].stmt.Release()
+		r.subqueries.entries[i].exec.Release()
+		r.subqueries.entries[i].cachedArena = nil
+		r.subqueries.entries[i].args = nil
+		r.subqueries.entries[i].slots = nil
 	}
 	r.subqueries = nil
 }
 
 func (r *statementScalar) releaseSubqueryRelations(frame *statementFrame) {
-	if r == nil {
+	if r == nil || r.subqueries == nil {
 		return
 	}
-	for i := range r.subqueries {
-		clearExecBorrowedViews(&r.subqueries[i].exec)
-		r.subqueries[i].stmt.releaseRelations(frame)
-		r.subqueries[i].cachedValid = false
+	for i := range r.subqueries.entries {
+		clearExecBorrowedViews(&r.subqueries.entries[i].exec)
+		r.subqueries.entries[i].stmt.releaseRelations(frame)
+		r.subqueries.entries[i].cachedValid = false
 	}
 }
 
 func (r *statementScalar) discardSubqueryRelations() {
-	if r == nil {
+	if r == nil || r.subqueries == nil {
 		return
 	}
-	for i := range r.subqueries {
-		clearExecBorrowedViews(&r.subqueries[i].exec)
-		r.subqueries[i].stmt.discardRelations()
-		r.subqueries[i].cachedValid = false
+	for i := range r.subqueries.entries {
+		clearExecBorrowedViews(&r.subqueries.entries[i].exec)
+		r.subqueries.entries[i].stmt.discardRelations()
+		r.subqueries.entries[i].cachedValid = false
 	}
 }
 

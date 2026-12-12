@@ -347,10 +347,26 @@ func (w *selectTableValidation) selectStmt(selectStmt *sqlast.SelectStmt) error 
 	validate := func(query *sqlast.SelectStmt) error {
 		return w.selectStmt(query)
 	}
+	for i := range selectStmt.Columns {
+		if err := validateScalarSubqueries(selectStmt.Columns[i].Scalar, validate); err != nil {
+			return err
+		}
+		if err := validateExprSubqueries(selectStmt.Columns[i].AggFilter, validate); err != nil {
+			return err
+		}
+	}
 	if err := validateExprSubqueries(selectStmt.Where, validate); err != nil {
 		return err
 	}
-	return validateExprSubqueries(selectStmt.Having, validate)
+	if err := validateExprSubqueries(selectStmt.Having, validate); err != nil {
+		return err
+	}
+	for i := range selectStmt.OrderBy {
+		if err := validateScalarSubqueries(selectStmt.OrderBy[i].Scalar, validate); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (w *selectTableValidation) setExpr(expression *sqlast.SetExpr) error {
@@ -409,8 +425,50 @@ func validateExprSubqueries(
 			return err
 		}
 	}
+	if err := validateScalarSubqueries(e.ScalarLeft, validate); err != nil {
+		return err
+	}
+	if err := validateScalarSubqueries(e.ScalarRight, validate); err != nil {
+		return err
+	}
 	for _, kid := range e.Kids {
 		if err := validateExprSubqueries(kid, validate); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateScalarSubqueries(
+	sc *sqlast.ScalarExpr,
+	validate func(*sqlast.SelectStmt) error,
+) error {
+	if sc == nil {
+		return nil
+	}
+	if sc.Kind == sqlast.ScalarSubquery {
+		if sub := sc.Subquery(); sub != nil {
+			return validate(sub)
+		}
+		return nil
+	}
+	if err := validateScalarSubqueries(sc.Left, validate); err != nil {
+		return err
+	}
+	if err := validateScalarSubqueries(sc.Right, validate); err != nil {
+		return err
+	}
+	if err := validateScalarSubqueries(sc.Else, validate); err != nil {
+		return err
+	}
+	for i := range sc.Whens {
+		if err := validateExprSubqueries(sc.Whens[i].Predicate, validate); err != nil {
+			return err
+		}
+		if err := validateScalarSubqueries(sc.Whens[i].Match, validate); err != nil {
+			return err
+		}
+		if err := validateScalarSubqueries(sc.Whens[i].Result, validate); err != nil {
 			return err
 		}
 	}

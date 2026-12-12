@@ -227,8 +227,10 @@ type statementScalar struct {
 	// of execute and cleared on return.
 	sequences    SequenceProvider
 	catalogFuncs CatalogFuncProvider
-	subqueries   []statementScalarSubquery
-	subqueryCtx  scalarSubqueryExecContext
+	// subqueries is allocated lazily at prepare time only for statements that
+	// contain scalar subqueries, keeping ordinary statementScalar footprints
+	// compact and avoiding per-execution context zeroing when unused.
+	subqueries *statementScalarSubqueries
 }
 
 // bindColumnarGroupPostOrder attaches a post-aggregation ORDER BY + LIMIT/OFFSET
@@ -1318,7 +1320,7 @@ func (r *statementScalar) nodeType(root int32) ValueType {
 	case statementScalarPredicateNode:
 		return TypeBool
 	case statementScalarSubqueryNode:
-		return r.subqueries[node.subqueryIndex].outType
+		return r.subqueries.entries[node.subqueryIndex].outType
 	default:
 		return TypeAny
 	}
@@ -1374,7 +1376,7 @@ func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 	case statementScalarPredicateNode:
 		return OutputSQLBool
 	case statementScalarSubqueryNode:
-		return r.subqueries[node.subqueryIndex].outRepr
+		return r.subqueries.entries[node.subqueryIndex].outRepr
 	default:
 		return OutputJSON
 	}
@@ -1993,20 +1995,24 @@ func (r *statementScalar) execute(
 	result := &exec.Result
 	r.sequences = options.Sequences
 	r.catalogFuncs = options.CatalogFuncs
-	r.subqueryCtx = scalarSubqueryExecContext{
-		owner:   s,
-		parent:  exec,
-		src:     src,
-		args:    args,
-		frame:   frame,
-		options: options,
+	if r.subqueries != nil {
+		r.subqueries.ctx = scalarSubqueryExecContext{
+			owner:   s,
+			parent:  exec,
+			src:     src,
+			args:    args,
+			frame:   frame,
+			options: options,
+		}
+		r.resetSubqueryCache()
 	}
-	r.resetSubqueryCache()
 	defer func() {
 		r.sequences = nil
 		r.catalogFuncs = nil
-		r.subqueryCtx = scalarSubqueryExecContext{}
-		r.releaseSubqueryRelations(frame)
+		if r.subqueries != nil {
+			r.subqueries.ctx = scalarSubqueryExecContext{}
+			r.releaseSubqueryRelations(frame)
+		}
 		r.clearValues()
 	}()
 	defer func() {

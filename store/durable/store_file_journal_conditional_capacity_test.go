@@ -322,3 +322,68 @@ func TestOrdinaryBufferedDeltaFullBatchFallsBackWithoutGrowth(t *testing.T) {
 			coll.journal.Cursor())
 	}
 }
+
+func TestAdaptiveConditionalJournalPrepareNeverGrowsAfterStaging(t *testing.T) {
+	options := journalTestOptions(CheckpointPowerSafe)
+	options.Durability = DurabilitySync
+	options.MaxDocumentBytes = 1 << 20
+	options.MaxBatchDocuments = 64
+	options.MaxBatchBytes = 4 << 20
+	coll, file, _ := openPrimaryBatchStore(t, options)
+	defer file.Close()
+	defer coll.Close()
+
+	coll.writer.Lock()
+	defer coll.writer.Unlock()
+	header := coll.journal.Header()
+	if !header.AdaptiveCapacity || header.Capacity >= coll.journal.MaxCapacity() {
+		t.Fatalf("expected adaptive journal starting below max capacity, got %+v", header)
+	}
+	// Construct a conditional batch larger than the 64 KiB initial capacity
+	// but well within MaxCapacity (2+ MiB).
+	entries := journalBatchAtCapacity(t, header.SectorSize, header.Capacity+uint64(header.SectorSize))
+	plan, err := coll.journal.PrepareConditionalBatch(entries)
+	if err != nil {
+		t.Fatalf("PrepareConditionalBatch: %v", err)
+	}
+	if !coll.journal.PreparedBatchFits(plan) {
+		t.Fatal("batch within MaxCapacity should report PreparedBatchFits=true")
+	}
+	if coll.journal.PreparedBatchFitsAllocated(plan) {
+		t.Fatal("batch past InitialCapacity should report PreparedBatchFitsAllocated=false")
+	}
+	// Staging a standalone conditional batch must pre-grow BEFORE admitting
+	// frames so preparePrimaryBatchConditionalLocked never grows or syncs.
+	batch := coll.fileWriteBatch()
+	defer coll.releaseFileWriteBatch(batch)
+	for i := range entries {
+		if err := batch.Put(entries[i].Key, entries[i].Value); err != nil {
+			t.Fatalf("batch put %d: %v", i, err)
+		}
+	}
+	staged, err := coll.stagePrimaryBatchConditionalLocked(batch)
+	if err != nil {
+		t.Fatalf("stagePrimaryBatchConditionalLocked: %v", err)
+	}
+	defer coll.unwindStagedPrimaryBatch(&staged)
+	afterStage := coll.journal.Header()
+	if afterStage.Capacity <= header.Capacity {
+		t.Fatalf("staging did not pre-grow adaptive journal: %d -> %d", header.Capacity, afterStage.Capacity)
+	}
+	stagedPlan, err := coll.journal.PrepareConditionalBatch(coll.batchJournalEntries)
+	if err != nil {
+		t.Fatalf("PrepareConditionalBatch(staged): %v", err)
+	}
+	if !coll.journal.PreparedBatchFitsAllocated(stagedPlan) {
+		t.Fatalf("staged conditional batch does not fit allocated capacity %d", afterStage.Capacity)
+	}
+	beforeHeaderSyncs := coll.syncCounters.Snapshot().JournalHeaderSyncs
+	var markerID [16]byte
+	markerID[0] = 1
+	if err := coll.preparePrimaryBatchConditionalLocked(&staged, markerID, 1, 1, false); err != nil {
+		t.Fatalf("preparePrimaryBatchConditionalLocked: %v", err)
+	}
+	if got := coll.syncCounters.Snapshot().JournalHeaderSyncs; got != beforeHeaderSyncs {
+		t.Fatalf("preparePrimaryBatchConditionalLocked triggered JournalHeaderSyncs %d -> %d", beforeHeaderSyncs, got)
+	}
+}

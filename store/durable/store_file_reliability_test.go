@@ -173,7 +173,10 @@ func TestFileStoreCrashImagesRecoverAcrossTailTruncation(t *testing.T) {
 // still reaching the tail, so the next commit's Flush truncates it.
 func pinTailBehindAlternateRoot(t *testing.T, file *os.File, collection *Collection) {
 	t.Helper()
-	tail := []byte(fmt.Sprintf(`{"status":"tail","padding":%q}`, strings.Repeat("t", 30000)))
+	// Use deterministic incompressible padding so the tail occupies a multi-quantum
+	// overflow extent under LZ4 and trimming it leaves a large tail behind the
+	// alternate superblock that survives key-03's update.
+	tail := []byte(fmt.Sprintf(`{"status":"tail","padding":%q}`, deterministicIncompressibleASCII(0x7a11, 30000)))
 	if _, err := collection.Put([]byte("tail"), tail); err != nil {
 		t.Fatal(err)
 	}
