@@ -713,7 +713,7 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 	if op, ok := conditionalScalarOp(p.tok); ok {
 		return p.parseConditionalScalar(op, ctx)
 	}
-	if fnName, ok := builtinScalarFuncName(p.tok); ok {
+	if fnName, ok := p.resolveScalarFuncName(p.tok); ok {
 		return p.parseBuiltinScalarFunc(fnName, ctx)
 	}
 	if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "ARRAY") {

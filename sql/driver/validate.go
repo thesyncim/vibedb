@@ -175,6 +175,9 @@ func (c *conn) validateSurfaceContext(
 			_, _, err := c.tx.resolveShadowDropIndexLocked(statement.DropIndex)
 			return err
 		}
+		if ok, err := c.db.validateDropHNSWIndexLocked(statement.DropIndex); ok {
+			return err
+		}
 		_, _, err := c.db.resolveDropIndexLocked(statement.DropIndex)
 		return err
 	}

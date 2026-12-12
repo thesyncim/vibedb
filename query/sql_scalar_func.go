@@ -37,7 +37,13 @@ func builtinScalarFuncValueType(name string) ValueType {
 		"current_schemas":
 		return TypeAny
 	default:
-		return TypeString
+		if vt, ok := extScalarFuncValueType(name); ok {
+			return vt
+		}
+		if isBuiltinSQLStringFunc(name) {
+			return TypeString
+		}
+		return TypeAny
 	}
 }
 
@@ -150,6 +156,9 @@ func (r *statementScalar) evalFunc(
 		*arena = time.Now().UTC().AppendFormat(*arena, "2006-01-02")
 		return arenaStringValue(arena, start), nil
 	case "gen_random_uuid":
+		if extMgr := r.extManager(); extMgr != nil && extMgr.IsEnabled("pgcrypto") {
+			return r.evalExtOrCustomFunc(name, argIdx, arena)
+		}
 		var u [16]byte
 		_, _ = rand.Read(u[:])
 		u[6] = (u[6] & 0x0f) | 0x40
@@ -474,6 +483,12 @@ func (r *statementScalar) evalFunc(
 		return nullScalarValue(), nil
 	}
 
+	// Built-in ext/ extension functions and runtime WASM UDFs manage their own
+	// enablement checks and strict/non-strict NULL semantics.
+	if r.isExtOrCustomFunc(name) {
+		return r.evalExtOrCustomFunc(name, argIdx, arena)
+	}
+
 	// Strict functions: any NULL argument yields NULL.
 	for _, idx := range argIdx {
 		if r.values[idx].isNull() {
@@ -608,6 +623,9 @@ func (r *statementScalar) evalFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
+		if v, ok := evalDateRangeBoundIfRange(s, false, arena); ok {
+			return v, nil
+		}
 		out, err := appendLower(arena, s, intermediate, intermediateCharge)
 		if err != nil {
 			return statementScalarValue{}, err
@@ -617,6 +635,9 @@ func (r *statementScalar) evalFunc(
 		s, err := r.requireOneString(name, argIdx)
 		if err != nil {
 			return statementScalarValue{}, err
+		}
+		if v, ok := evalDateRangeBoundIfRange(s, true, arena); ok {
+			return v, nil
 		}
 		out, err := appendUpper(arena, s, intermediate, intermediateCharge)
 		if err != nil {
@@ -1681,7 +1702,7 @@ func (r *statementScalar) evalFunc(
 		}
 		return statementScalarValue{value: scalar{kind: kindString, sval: out}}, nil
 	default:
-		return statementScalarValue{}, fmt.Errorf("%w: unknown scalar function %q", ErrScalarType, name)
+		return r.evalExtOrCustomFunc(name, argIdx, arena)
 	}
 }
 

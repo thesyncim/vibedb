@@ -784,11 +784,16 @@ func (p *Parser) parseRevoke() error {
 }
 
 func (p *Parser) parseSetRole() error {
-	p.setRole = SetRoleStmt{Pos: p.tok.pos}
+	setPos := p.tok.pos
 	p.advance() // SET
 	if !tokenTextEqual(p.tok, "ROLE") {
 		return p.featureNotSupportedHere("SET is only supported for ROLE")
 	}
+	return p.parseSetRoleAfterKeyword(setPos)
+}
+
+func (p *Parser) parseSetRoleAfterKeyword(setPos int) error {
+	p.setRole = SetRoleStmt{Pos: setPos}
 	p.advance() // ROLE
 	if tokenTextEqual(p.tok, "NONE") || p.atKeyword(kwDefault) {
 		p.setRole.None = true

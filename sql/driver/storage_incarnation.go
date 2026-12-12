@@ -295,9 +295,13 @@ func (d *database) truncateTableStorageLockedContext(
 			ErrDependentObjects, name, fkName, childTable,
 		)
 	}
-	return d.replaceTableStorageLockedContext(
+	if err := d.replaceTableStorageLockedContext(
 		ctx, name, t.meta.Indexes, t.schema, false,
-	)
+	); err != nil {
+		return err
+	}
+	d.hnswOnTruncateTableLocked(name, d.tables[name])
+	return nil
 }
 
 // truncateTablesLockedContext executes TRUNCATE [TABLE] t1 [, t2 ...]
@@ -408,6 +412,7 @@ func (d *database) truncateTablesLockedContext(
 		); err != nil {
 			return err
 		}
+		d.hnswOnTruncateTableLocked(name, d.tables[name])
 	}
 
 	if stmt.RestartIdentity {

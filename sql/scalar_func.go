@@ -310,7 +310,7 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "word_similarity", true
 		}
 	}
-	return "", false
+	return extScalarFuncName(s)
 }
 
 // isNiladicBuiltinScalarFunc reports whether name is a SQL-standard niladic
@@ -324,7 +324,7 @@ func isNiladicBuiltinScalarFunc(name string) bool {
 // whether the current token begins a built-in scalar function call (either
 // name(...) or a bare niladic session function like current_user).
 func (p *Parser) atBuiltinScalarFuncCall() bool {
-	fnName, ok := builtinScalarFuncName(p.tok)
+	fnName, ok := p.resolveScalarFuncName(p.tok)
 	if !ok {
 		return false
 	}

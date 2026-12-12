@@ -40,7 +40,7 @@ func (r *statementScalar) evalCast(
 		return statementScalarValue{value: scalar{kind: kindNull}}, nil
 	}
 	switch node.cast {
-	case sqlast.ScalarCastText:
+	case sqlast.ScalarCastText, sqlast.ScalarCastVector:
 		return castScalarText(left), nil
 	case sqlast.ScalarCastBoolean:
 		return castScalarBoolean(node.pos, left)
