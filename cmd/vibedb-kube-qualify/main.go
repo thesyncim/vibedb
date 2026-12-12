@@ -112,7 +112,7 @@ type dnsEvidence struct {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: vibedb-kube-qualify write|verify|measure|dns")
+		fmt.Fprintln(os.Stderr, "usage: vibedb-kube-qualify write|verify|measure|dns|reconcile-qualify")
 		os.Exit(2)
 	}
 	if os.Args[1] == "measure" {
@@ -124,6 +124,13 @@ func main() {
 	}
 	if os.Args[1] == "dns" {
 		if err := runDNS(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if os.Args[1] == "reconcile-qualify" {
+		if err := runReconcileQualify(os.Args[2:], os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

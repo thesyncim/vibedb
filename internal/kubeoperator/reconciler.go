@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
+	"github.com/thesyncim/vibedb/internal/clusterversion"
 )
 
 const (
@@ -36,12 +37,13 @@ type ReconcileResult struct {
 
 // Reconciler implements idempotent convergence for VibeDBCluster custom resources.
 type Reconciler struct {
-	Client        KubeClient
-	Admin         ClusterAdminClient
-	Metrics       *OperatorMetrics
-	Now           func() time.Time
-	RequeueDelay  time.Duration
-	RestoreRunner func(ctx context.Context, cluster *VibeDBCluster) error
+	Client         KubeClient
+	Admin          ClusterAdminClient
+	UpgradeControl UpgradeControlClient
+	Metrics        *OperatorMetrics
+	Now            func() time.Time
+	RequeueDelay   time.Duration
+	RestoreRunner  func(ctx context.Context, cluster *VibeDBCluster) error
 
 	waitMu           sync.Mutex
 	rolloutWaitSince map[NamespacedName]time.Time
@@ -290,6 +292,65 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 		effectiveSTSReplicas = currentSTSReplicas
 	}
 
+	// 6b. Pre-mutation version monotonicity & adjacent-step guard when UpgradeControl is wired.
+	// Prevents downgrading or version-skipping StatefulSet/Deployment templates before any pod rolls.
+	var (
+		observedUpgradeState clusterversion.ClusterUpgradeState
+		hasUpgradeState      bool
+	)
+	targetVer, hasTargetVer := clusterversion.TargetVersionFromImage(desired.Spec.Image)
+	if r.UpgradeControl != nil {
+		if upState, upErr := r.UpgradeControl.Status(ctx, desired); upErr == nil && upState.ActiveVersion.Valid() {
+			observedUpgradeState = upState
+			hasUpgradeState = true
+			status.ActiveVersion = upState.ActiveVersion.String()
+			if hasTargetVer {
+				if targetVer.Compare(upState.ActiveVersion) < 0 {
+					fenceErr := fmt.Errorf("%w: desired image %q (%s) is below active cluster version %s",
+						clusterversion.ErrVersionDowngrade, desired.Spec.Image, targetVer, upState.ActiveVersion)
+					status.Phase = PhaseDegraded
+					status.SetCondition(Condition{
+						Type:               ConditionUpgrading,
+						Status:             ConditionFalse,
+						ObservedGeneration: cluster.Metadata.Generation,
+						Reason:             "VersionDowngradeRejected",
+						Message:            fenceErr.Error(),
+					}, r.now())
+					status.SetCondition(Condition{
+						Type:               ConditionReady,
+						Status:             ConditionFalse,
+						ObservedGeneration: cluster.Metadata.Generation,
+						Reason:             "VersionDowngradeRejected",
+						Message:            fenceErr.Error(),
+					}, r.now())
+					_ = r.updateStatus(ctx, cluster, status)
+					return ReconcileResult{}, fenceErr
+				}
+				if !clusterversion.IsAdjacentUpgradeStep(upState.ActiveVersion, targetVer) {
+					skipErr := fmt.Errorf("%w: desired image %q (%s) skips beyond N+1 from active %s",
+						clusterversion.ErrVersionSkip, desired.Spec.Image, targetVer, upState.ActiveVersion)
+					status.Phase = PhaseDegraded
+					status.SetCondition(Condition{
+						Type:               ConditionUpgrading,
+						Status:             ConditionFalse,
+						ObservedGeneration: cluster.Metadata.Generation,
+						Reason:             "VersionSkipRejected",
+						Message:            skipErr.Error(),
+					}, r.now())
+					status.SetCondition(Condition{
+						Type:               ConditionReady,
+						Status:             ConditionFalse,
+						ObservedGeneration: cluster.Metadata.Generation,
+						Reason:             "VersionSkipRejected",
+						Message:            skipErr.Error(),
+					}, r.now())
+					_ = r.updateStatus(ctx, cluster, status)
+					return ReconcileResult{}, skipErr
+				}
+			}
+		}
+	}
+
 	// 7. Converge Kubernetes resources (Services, ConfigMap, PDBs, StatefulSet, Deployment, Backup CronJob).
 	if err := r.convergeResources(ctx, desired, effectiveSTSReplicas, tlsState); err != nil {
 		return ReconcileResult{}, err
@@ -499,11 +560,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 		effectiveTLSHashForRoll = tlsState.hash
 	}
 	outdatedPods := findOutdatedShardPods(shardPods, desired.Spec.Image, effectiveTLSHashForRoll)
+	outdatedGateways := findOutdatedGatewayPods(gatewayPods, desired.Spec.Image, effectiveTLSHashForRoll)
+	upgradeNeedsFinalize := r.UpgradeControl != nil && hasUpgradeState &&
+		(observedUpgradeState.Phase.Active() || (hasTargetVer && targetVer.Compare(observedUpgradeState.ActiveVersion) > 0))
 	upgradeInProgress := len(outdatedPods) > 0 || r.hasRolloutWait(key) ||
 		cluster.Status.Phase == PhaseUpgrading ||
-		(cluster.Status.CurrentImage != "" && cluster.Status.CurrentImage != desired.Spec.Image)
+		(cluster.Status.CurrentImage != "" && cluster.Status.CurrentImage != desired.Spec.Image) ||
+		upgradeNeedsFinalize ||
+		(r.UpgradeControl != nil && len(outdatedGateways) > 0)
 	if upgradeInProgress {
-		res, done, err := r.reconcileRollingUpgrade(ctx, key, cluster, desired, &status, shardPods, outdatedPods, quorum, quorumHealthy, memberByPod)
+		res, done, err := r.reconcileRollingUpgrade(ctx, key, cluster, desired, &status, shardPods, outdatedPods, gatewayPods, outdatedGateways, quorum, quorumHealthy, memberByPod)
 		if !done || err != nil {
 			return res, err
 		}
@@ -573,7 +639,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 	default:
 		status.Phase = PhaseRunning
 		status.CurrentImage = desired.Spec.Image
-		if quorum.ActiveVersion != "" {
+		if r.UpgradeControl != nil {
+			if upState, stErr := r.UpgradeControl.Status(ctx, desired); stErr == nil && upState.ActiveVersion.Valid() {
+				status.ActiveVersion = upState.ActiveVersion.String()
+			} else if status.ActiveVersion == "" && quorum.ActiveVersion != "" {
+				status.ActiveVersion = quorum.ActiveVersion
+			}
+		} else if quorum.ActiveVersion != "" {
 			status.ActiveVersion = quorum.ActiveVersion
 		} else {
 			status.ActiveVersion = extractImageTag(desired.Spec.Image)
@@ -600,6 +672,8 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	status *VibeDBClusterStatus,
 	allShardPods []Pod,
 	outdatedPods []Pod,
+	gatewayPods []Pod,
+	outdatedGateways []Pod,
 	quorum ClusterQuorumStatus,
 	quorumHealthy bool,
 	memberByPod map[string]ShardMemberHealth,
@@ -705,9 +779,88 @@ func (r *Reconciler) reconcileRollingUpgrade(
 
 	// All pods are ready and caught up; clear wait timer.
 	r.resetRolloutWait(key)
+	targetVer, hasTargetVer := clusterversion.TargetVersionFromImage(desired.Spec.Image)
 	if len(outdatedPods) == 0 {
-		// Upgrade rollout and final pod catch-up are complete; proceed to steady-state status.
+		if r.UpgradeControl != nil {
+			if int32(len(gatewayPods)) < desired.Spec.Gateways.Replicas ||
+				countReadyPods(gatewayPods) < desired.Spec.Gateways.Replicas ||
+				len(outdatedGateways) > 0 {
+				status.Phase = PhaseUpgrading
+				status.SetCondition(Condition{
+					Type:               ConditionUpgrading,
+					Status:             ConditionTrue,
+					ObservedGeneration: cluster.Metadata.Generation,
+					Reason:             "WaitingForGateways",
+					Message:            fmt.Sprintf("waiting for gateway pods to finish rolling to %s (%d/%d ready, %d outdated)", desired.Spec.Image, countReadyPods(gatewayPods), desired.Spec.Gateways.Replicas, len(outdatedGateways)),
+				}, now)
+				status.SetCondition(Condition{
+					Type:               ConditionReady,
+					Status:             ConditionFalse,
+					ObservedGeneration: cluster.Metadata.Generation,
+					Reason:             "Upgrading",
+					Message:            "waiting for all gateway pods to roll before finalizing active version",
+				}, now)
+				if err := r.updateStatus(ctx, cluster, *status); err != nil {
+					return ReconcileResult{}, false, err
+				}
+				return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, false, nil
+			}
+			if hasTargetVer {
+				finalState, finErr := r.UpgradeControl.Finalize(ctx, desired, targetVer)
+				if finErr != nil {
+					status.Phase = PhaseDegraded
+					status.SetCondition(Condition{
+						Type:               ConditionUpgrading,
+						Status:             ConditionFalse,
+						ObservedGeneration: cluster.Metadata.Generation,
+						Reason:             "UpgradeFinalizeFailed",
+						Message:            finErr.Error(),
+					}, now)
+					status.SetCondition(Condition{
+						Type:               ConditionReady,
+						Status:             ConditionFalse,
+						ObservedGeneration: cluster.Metadata.Generation,
+						Reason:             "UpgradeFinalizeFailed",
+						Message:            finErr.Error(),
+					}, now)
+					_ = r.updateStatus(ctx, cluster, *status)
+					return ReconcileResult{}, false, finErr
+				}
+				if finalState.ActiveVersion.Valid() {
+					status.ActiveVersion = finalState.ActiveVersion.String()
+				}
+			}
+		}
+		// Upgrade rollout, final pod catch-up, and active-version finalization are complete.
 		return ReconcileResult{}, true, nil
+	}
+
+	// Ensure cluster upgrade coordinator has locked TargetVersion in CAS (PhaseRolling)
+	// before evicting any shard pod.
+	if r.UpgradeControl != nil && hasTargetVer {
+		upState, prepErr := r.UpgradeControl.EnsureRolling(ctx, desired, targetVer)
+		if prepErr != nil {
+			status.Phase = PhaseDegraded
+			status.SetCondition(Condition{
+				Type:               ConditionUpgrading,
+				Status:             ConditionFalse,
+				ObservedGeneration: cluster.Metadata.Generation,
+				Reason:             "UpgradePrepareFailed",
+				Message:            prepErr.Error(),
+			}, now)
+			status.SetCondition(Condition{
+				Type:               ConditionReady,
+				Status:             ConditionFalse,
+				ObservedGeneration: cluster.Metadata.Generation,
+				Reason:             "UpgradePrepareFailed",
+				Message:            prepErr.Error(),
+			}, now)
+			_ = r.updateStatus(ctx, cluster, *status)
+			return ReconcileResult{}, false, prepErr
+		}
+		if upState.ActiveVersion.Valid() {
+			status.ActiveVersion = upState.ActiveVersion.String()
+		}
 	}
 
 	// Select exactly 1 pod to roll per reconcile pass: non-leaders first (highest ordinal first),
@@ -1668,6 +1821,32 @@ func findOutdatedShardPods(pods []Pod, desiredImage, desiredTLSHash string) []Po
 	var outdated []Pod
 	for _, pod := range pods {
 		if shardPodImage(pod) != desiredImage {
+			outdated = append(outdated, pod)
+			continue
+		}
+		if desiredTLSHash != "" && pod.Metadata.Annotations[AnnotationTLSHash] != desiredTLSHash {
+			outdated = append(outdated, pod)
+		}
+	}
+	return outdated
+}
+
+func gatewayPodImage(pod Pod) string {
+	for _, c := range pod.Spec.Containers {
+		if c.Name == "gateway" {
+			return c.Image
+		}
+	}
+	if len(pod.Spec.Containers) > 0 {
+		return pod.Spec.Containers[0].Image
+	}
+	return ""
+}
+
+func findOutdatedGatewayPods(pods []Pod, desiredImage, desiredTLSHash string) []Pod {
+	var outdated []Pod
+	for _, pod := range pods {
+		if gatewayPodImage(pod) != desiredImage {
 			outdated = append(outdated, pod)
 			continue
 		}
