@@ -977,7 +977,10 @@ func (m *Machine) planSingleTargetApply(
 	if scratch == nil {
 		payloads = make([]TransactionRelationPayloadView, 0, replication.MaxRelationsPerBundle)
 	} else {
-		clear(scratch.transactionPayloads[:])
+		if scratch.transactionPayloadsUsed > 0 {
+			clear(scratch.transactionPayloads[:scratch.transactionPayloadsUsed])
+			scratch.transactionPayloadsUsed = 0
+		}
 		payloads = scratch.transactionPayloads[:0]
 	}
 	blocked := false
@@ -1003,12 +1006,18 @@ func (m *Machine) planSingleTargetApply(
 		}
 		if scratch != nil {
 			scratch.transactionRelationRecord[relationOrdinal] = row
+			if relationOrdinal+1 > scratch.transactionRelationUsed {
+				scratch.transactionRelationUsed = relationOrdinal + 1
+			}
 		}
 		payload, openErr := OpenTransactionRelationPayload(row)
 		if openErr != nil {
 			return transactionCommandPlan{}, fmt.Errorf("%w: reopen direct relation", openErr)
 		}
 		payloads = append(payloads, payload)
+		if scratch != nil && len(payloads) > scratch.transactionPayloadsUsed {
+			scratch.transactionPayloadsUsed = len(payloads)
+		}
 		relationOrdinal++
 	}
 	// A direct apply that arrives while the route gate is draining keeps

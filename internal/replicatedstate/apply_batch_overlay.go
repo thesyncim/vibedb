@@ -97,12 +97,13 @@ func (o *logicalOverlay) resetPoint(base pointSnapshot) {
 }
 
 func (o *logicalOverlay) resetContents() {
-	clear(o.slots)
-	clear(o.entries)
-	clear(o.arena)
-	clear(o.probe)
-	clear(o.order)
-	clear(o.undo)
+	// Only slots requires zeroing (0 is the open-addressing empty sentinel),
+	// and only when at least one entry was inserted into the table. The other
+	// slices hold pure non-pointer value types, so length reset avoids
+	// redundant memsets across warm batches.
+	if len(o.entries) != 0 {
+		clear(o.slots)
+	}
 	o.entries = o.entries[:0]
 	o.arena = o.arena[:0]
 	o.probe = o.probe[:0]
@@ -117,12 +118,12 @@ func (o *logicalOverlay) release() {
 	coldSlots := cap(o.slots) > maxNormalBatchRetainedOverlaySlots
 	coldOrder := cap(o.order) > maxNormalBatchRetainedOverlayEntries
 	coldUndo := cap(o.undo) > maxNormalBatchRetainedOverlayEntries
+	if coldSlots {
+		o.slots = nil
+	}
 	o.reset(nil)
 	if coldEntries {
 		o.entries = nil
-	}
-	if coldSlots {
-		o.slots = nil
 	}
 	if coldOrder {
 		o.order = nil
@@ -189,7 +190,6 @@ func (o *logicalOverlay) ensureInsertRoom() {
 	}
 	if cap(o.slots) >= size {
 		o.slots = o.slots[:size]
-		clear(o.slots)
 	} else {
 		o.slots = make([]uint32, size)
 	}
