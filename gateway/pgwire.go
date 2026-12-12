@@ -946,6 +946,7 @@ func (s *postgresSession) CatalogEpoch() uint64 {
 }
 
 func replicatedTableInfos(snapshot *Snapshot, profiles []ReplicatedTableProfile) []driver.TableInfo {
+	profiles = filterGlobalIndexShadowProfiles(snapshot, profiles)
 	tables := make([]driver.TableInfo, len(profiles))
 	for i, p := range profiles {
 		tables[i] = driver.TableInfo{Name: p.Table, PrimaryKey: p.PrimaryKey}
@@ -1447,7 +1448,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		if roleErr != nil {
 			return roleErr
 		}
-		virtualDB, dbErr := driver.BuildVirtualPGCatalogDBWithCatalog(tables, views, sequences, roles, p.virtualCatalogDeps)
+		virtualDB, catalogFuncs, dbErr := driver.BuildVirtualPGCatalogWithFuncs(tables, views, sequences, roles, p.virtualCatalogDeps, "", "")
 		if dbErr != nil {
 			return dbErr
 		}
@@ -1463,7 +1464,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 		}
 		started := time.Now()
-		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession()}}
+		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession(), CatalogFuncs: catalogFuncs}}
 		cursor, runErr := p.compiled.RunInto(exec, query.FromDatabase(virtualDB.Snapshot(), driving), args)
 		if runErr != nil {
 			exec.Release()

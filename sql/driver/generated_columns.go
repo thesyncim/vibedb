@@ -300,6 +300,128 @@ func predReferencesColumn(expr *sqlast.Expr, targetCol string) bool {
 	return false
 }
 
+func hasJSONColumns(meta *tableMeta) bool {
+	if meta == nil || meta.Schema == nil {
+		return false
+	}
+	for i := range meta.Schema.Fields {
+		st := meta.Schema.Fields[i].SQLType
+		if st == "JSON" || st == "JSONB" {
+			return true
+		}
+	}
+	return false
+}
+
+func isJSONColumn(meta *tableMeta, colName string) bool {
+	if meta == nil || meta.Schema == nil || colName == "" {
+		return false
+	}
+	ptr := string(appendUpdateColumnPointer(nil, colName))
+	for i := range meta.Schema.Fields {
+		if meta.Schema.Fields[i].Path == ptr {
+			st := meta.Schema.Fields[i].SQLType
+			return st == "JSON" || st == "JSONB"
+		}
+	}
+	return false
+}
+
+// coerceJSONColumns unwraps single-quoted JSON object/array string literals
+// written into declared JSON or JSONB columns into native JSON objects/arrays
+// (matching PostgreSQL's json/jsonb input semantics instead of double-encoding
+// them as JSON strings). Tables with no JSON/JSONB columns return immediately
+// with zero allocations.
+func coerceJSONColumns(document []byte, meta *tableMeta, maxDocumentBytes int) ([]byte, error) {
+	if !hasJSONColumns(meta) {
+		return document, nil
+	}
+	var jsonKeysBuf [8]string
+	jsonKeys := jsonKeysBuf[:0]
+	for i := range meta.Schema.Fields {
+		f := meta.Schema.Fields[i]
+		if f.SQLType != "JSON" && f.SQLType != "JSONB" {
+			continue
+		}
+		key := strings.TrimPrefix(f.Path, "/")
+		if key == "" || strings.Contains(key, "/") {
+			continue
+		}
+		jsonKeys = append(jsonKeys, key)
+	}
+	if len(jsonKeys) == 0 {
+		return document, nil
+	}
+	idx, poolBuf, err := buildPooledJSONIndex(document)
+	if err != nil {
+		return document, nil
+	}
+	defer releasePooledJSONIndex(poolBuf)
+	root := idx.Root()
+	iter, isObj := root.ObjectIter()
+	if !isObj {
+		return document, nil
+	}
+	var (
+		keyScratch [64]byte
+		keyText    = keyScratch[:0]
+		patches    []jsonObjectPatch
+	)
+	for {
+		key, val, hasNext := iter.NextRaw()
+		if !hasNext {
+			break
+		}
+		if len(val.Src) < 2 || val.Src[0] != '"' {
+			continue
+		}
+		var keyBytes []byte
+		if raw, clean := key.StringBytes(); clean {
+			keyBytes = raw
+		} else {
+			var textErr error
+			keyText, _, textErr = key.AppendText(keyText[:0])
+			if textErr != nil {
+				return nil, textErr
+			}
+			keyBytes = keyText
+		}
+		matched := false
+		for _, jk := range jsonKeys {
+			if string(keyBytes) == jk {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		decoded, ok, decErr := val.AppendText(nil)
+		if decErr != nil || !ok {
+			continue
+		}
+		trimmed := (vibejson.RawValue{Src: decoded}).TrimSpace().Src
+		if len(trimmed) < 2 || (trimmed[0] != '{' && trimmed[0] != '[') {
+			continue
+		}
+		if !vibejson.Valid(trimmed) {
+			continue
+		}
+		canonical, canErr := vibejson.AppendCanonicalize(nil, trimmed)
+		if canErr != nil {
+			continue
+		}
+		patches = append(patches, jsonObjectPatch{
+			column: string(keyBytes),
+			value:  canonical,
+		})
+	}
+	if len(patches) == 0 {
+		return document, nil
+	}
+	return patchJSONObject(document, patches, maxDocumentBytes)
+}
+
 // applyGeneratedColumns evaluates all GENERATED ALWAYS AS (...) STORED columns
 // declared in meta against document and materializes their computed values into
 // the JSON object. When rejectExplicit is true (INSERT paths), any generated
@@ -312,6 +434,13 @@ func applyGeneratedColumns(
 	maxDocumentBytes int,
 	rejectExplicit bool,
 ) ([]byte, error) {
+	if hasJSONColumns(meta) {
+		var err error
+		document, err = coerceJSONColumns(document, meta, maxDocumentBytes)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if !hasGeneratedColumns(meta) {
 		return document, nil
 	}

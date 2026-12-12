@@ -41,14 +41,24 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "chr", true
 		case equalFoldASCII(s, "clock_timestamp"):
 			return "clock_timestamp", true
+		case equalFoldASCII(s, "col_description"):
+			return "col_description", true
 		case equalFoldASCII(s, "concat"):
 			return "concat", true
 		case equalFoldASCII(s, "concat_ws"):
 			return "concat_ws", true
+		case equalFoldASCII(s, "current_database"):
+			return "current_database", true
 		case equalFoldASCII(s, "current_date"):
 			return "current_date", true
+		case equalFoldASCII(s, "current_schema"):
+			return "current_schema", true
+		case equalFoldASCII(s, "current_schemas"):
+			return "current_schemas", true
 		case equalFoldASCII(s, "current_timestamp"):
 			return "current_timestamp", true
+		case equalFoldASCII(s, "current_user"):
+			return "current_user", true
 		case equalFoldASCII(s, "currval"):
 			return "currval", true
 		}
@@ -64,8 +74,11 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "extract", true
 		}
 	case 'f':
-		if equalFoldASCII(s, "floor") {
+		switch {
+		case equalFoldASCII(s, "floor"):
 			return "floor", true
+		case equalFoldASCII(s, "format_type"):
+			return "format_type", true
 		}
 	case 'g':
 		if equalFoldASCII(s, "gen_random_uuid") {
@@ -148,11 +161,24 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "now", true
 		}
 	case 'o':
-		if equalFoldASCII(s, "octet_length") {
+		switch {
+		case equalFoldASCII(s, "obj_description"):
+			return "obj_description", true
+		case equalFoldASCII(s, "octet_length"):
 			return "octet_length", true
 		}
 	case 'p':
 		switch {
+		case equalFoldASCII(s, "pg_get_constraintdef"):
+			return "pg_get_constraintdef", true
+		case equalFoldASCII(s, "pg_get_expr"):
+			return "pg_get_expr", true
+		case equalFoldASCII(s, "pg_get_indexdef"):
+			return "pg_get_indexdef", true
+		case equalFoldASCII(s, "pg_get_serial_sequence"):
+			return "pg_get_serial_sequence", true
+		case equalFoldASCII(s, "pg_table_is_visible"):
+			return "pg_table_is_visible", true
 		case equalFoldASCII(s, "pi"):
 			return "pi", true
 		case equalFoldASCII(s, "pow"):
@@ -187,6 +213,8 @@ func builtinScalarFuncName(tok token) (string, bool) {
 		}
 	case 's':
 		switch {
+		case equalFoldASCII(s, "session_user"):
+			return "session_user", true
 		case equalFoldASCII(s, "setval"):
 			return "setval", true
 		case equalFoldASCII(s, "sign"):
@@ -225,14 +253,86 @@ func builtinScalarFuncName(tok token) (string, bool) {
 		if equalFoldASCII(s, "upper") {
 			return "upper", true
 		}
+	case 'v':
+		if equalFoldASCII(s, "version") {
+			return "version", true
+		}
 	}
 	return "", false
+}
+
+// isNiladicBuiltinScalarFunc reports whether name is a SQL-standard niladic
+// session function that PostgreSQL accepts without parentheses (e.g.
+// SELECT current_user, WHERE owner = session_user).
+func isNiladicBuiltinScalarFunc(name string) bool {
+	return name == "current_user" || name == "session_user"
+}
+
+// atBuiltinScalarFuncCall peeks ahead without mutating parser state to report
+// whether the current token begins a built-in scalar function call (either
+// name(...) or a bare niladic session function like current_user).
+func (p *Parser) atBuiltinScalarFuncCall() bool {
+	fnName, ok := builtinScalarFuncName(p.tok)
+	if !ok {
+		return false
+	}
+	peek := p.lx
+	next := peek.next()
+	if next.kind == tokLParen {
+		return true
+	}
+	return isNiladicBuiltinScalarFunc(fnName) && next.kind != tokDot && next.kind != tokLBracket
+}
+
+// atPGCatalogScalarFunc peeks ahead without mutating parser state to report
+// whether the current token begins a pg_catalog.<builtin>(...) call.
+func (p *Parser) atPGCatalogScalarFunc() bool {
+	if p.tok.kind != tokIdent || !equalFoldASCII(p.tok.text, "pg_catalog") {
+		return false
+	}
+	peek := p.lx
+	dot := peek.next()
+	if dot.kind != tokDot {
+		return false
+	}
+	fnTok := peek.next()
+	if _, ok := builtinScalarFuncName(fnTok); !ok {
+		return false
+	}
+	return peek.next().kind == tokLParen
+}
+
+// tryPGCatalogScalarFunc recognizes a pg_catalog.<builtin>(...) call after the
+// caller has already consumed head (unquoted "pg_catalog") and positioned p.tok
+// on '.'. When matched, it consumes the qualified call and returns ok == true.
+func (p *Parser) tryPGCatalogScalarFunc(head token, ctx scalarExprContext) (*ScalarExpr, bool, error) {
+	if head.kind != tokIdent || !equalFoldASCII(head.text, "pg_catalog") || p.tok.kind != tokDot {
+		return nil, false, nil
+	}
+	peek := p.lx
+	fnTok := peek.next()
+	fnName, ok := builtinScalarFuncName(fnTok)
+	if !ok || peek.next().kind != tokLParen {
+		return nil, false, nil
+	}
+	p.advance() // '.'
+	node, err := p.parseBuiltinScalarFunc(fnName, ctx)
+	if err != nil {
+		return nil, true, err
+	}
+	node.Pos = head.pos
+	return node, true, nil
 }
 
 func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*ScalarExpr, error) {
 	head := p.tok
 	p.advance()
 	if p.tok.kind != tokLParen {
+		if isNiladicBuiltinScalarFunc(name) && p.tok.kind != tokDot && p.tok.kind != tokLBracket {
+			node := p.newScalar(ScalarFunc, head.pos)
+			node.Value = Operand{Kind: OperandString, Text: name, Pos: head.pos}
+			return node, nil
+		}
 		path, err := p.continuePath(head, ctx == scalarSelect)
 		if err != nil {
 			return nil, err

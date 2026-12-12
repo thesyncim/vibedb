@@ -575,6 +575,20 @@ type prepared struct {
 	txOptions sqldriver.TxOptions
 	// savepointName is the mark named by SAVEPOINT, RELEASE, or ROLLBACK TO.
 	savepointName string
+	// deallocateName / deallocateAll capture SQL-level DEALLOCATE targets.
+	deallocateName string
+	deallocateAll  bool
+	// typedResults records the session's vibedb.typed_results setting when
+	// cols were constructed so unnamed Parse reuse never serves stale OIDs.
+	typedResults bool
+	// colParamOIDs holds column-inferred PostgreSQL parameter OIDs for
+	// specialized column types (JSONB, JSON, UUID, BYTEA, DATE, TIME,
+	// TIMESTAMP, TIMESTAMPTZ, NUMERIC, BOOL).
+	colParamOIDs []int32
+	// dmlValueParams marks wire parameters used directly as INSERT/UPDATE/ON
+	// CONFLICT column values, where JSONB/JSON parameters may carry objects or
+	// arrays rather than only scalar JSON values.
+	dmlValueParams []bool
 	// paramOIDs are the parameter types the client declared in Parse. They
 	// disambiguate schemaless values and must be compatible with any type SQL
 	// analysis inferred for the same wire parameter.
@@ -597,6 +611,8 @@ func (p *prepared) release() {
 	p.paramTypes = nil
 	p.paramTypePositions = nil
 	p.paramPositions = nil
+	p.colParamOIDs = nil
+	p.dmlValueParams = nil
 }
 
 // A portal is one bound, executable instance of a prepared statement.
@@ -2227,6 +2243,20 @@ func (s *session) prepare(
 		p.tag = "DISCARD"
 		return p, nil
 
+	case kindDeallocate:
+		name, all, err := parseDeallocateCancelable(text, s.cancelCheck)
+		if err != nil {
+			return nil, s.backendError(err, text)
+		}
+		p.deallocateName = name
+		p.deallocateAll = all
+		if all {
+			p.tag = "DEALLOCATE ALL"
+		} else {
+			p.tag = "DEALLOCATE"
+		}
+		return p, nil
+
 	case kindCopy:
 		cmd, err := parseCopyCommand(text)
 		if err != nil {
@@ -2372,6 +2402,10 @@ func (s *session) prepare(
 		p.release()
 		return nil, err
 	}
+	if p.wireParams > 0 {
+		s.inferColumnParamOIDs(p, lowered)
+	}
+	p.typedResults = s.typedResults
 	if runtime.ReturnsRows() {
 		p.cols = columnsFor(nil, runtime.Columns(), runtime.AppendSchema(nil))
 		s.enrichResultColumns(p.cols, lowered, s.typedResults)
@@ -2688,6 +2722,28 @@ func (s *session) execute(p *portal, limit int32) error {
 			return err
 		}
 		s.discardAll()
+		_ = s.takeCancel()
+		s.w.commandComplete(stmt.tag)
+		return nil
+
+	case stmt.kind == kindDeallocate:
+		if stmt.deallocateAll {
+			s.deallocateAllStatements(stmt)
+		} else {
+			target, ok := s.statements[stmt.deallocateName]
+			if !ok {
+				return newError(sqlstateInvalidStatementName,
+					fmt.Sprintf("prepared statement %q does not exist", stmt.deallocateName))
+			}
+			if target != stmt {
+				s.closePortalsOf(target)
+			}
+			target.release()
+			delete(s.statements, stmt.deallocateName)
+			s.statementBytes -= target.retainedBytes
+			s.statementBindBytes -= target.bindBytes
+			_ = s.syncConnMem()
+		}
 		_ = s.takeCancel()
 		s.w.commandComplete(stmt.tag)
 		return nil
@@ -3773,6 +3829,24 @@ func (s *session) rowCellsRuntime(c *BackendRows, n int) []query.Cell {
 		s.cells[i] = c.Cell(i)
 	}
 	return s.cells
+}
+
+func (s *session) deallocateAllStatements(running *prepared) {
+	for name, p := range s.portals {
+		if p.stmt == running {
+			continue
+		}
+		p.release()
+		delete(s.portals, name)
+		s.portalBytes -= p.retainedBytes
+	}
+	for name, st := range s.statements {
+		st.release()
+		delete(s.statements, name)
+	}
+	s.statementBytes = 0
+	s.statementBindBytes = 0
+	_ = s.syncConnMem()
 }
 
 func (s *session) discardAll() {

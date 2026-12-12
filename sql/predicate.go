@@ -389,6 +389,12 @@ func (p *Parser) parseTypedHeadPrimary(ctx exprContext) (*Expr, error) {
 	target, supported, _ := scalarTypedStringHead(p.tok)
 	head := p.tok
 	p.advance()
+	if fnNode, matched, err := p.tryPGCatalogScalarFunc(head, scalarContextForPredicate(ctx)); matched {
+		if err != nil {
+			return nil, err
+		}
+		return p.parseScalarCondition(ctx, fnNode, leafPos)
+	}
 	if p.tok.kind == tokString {
 		value, err := p.parseTypedStringAfterHead(head, target, supported)
 		if err != nil {
@@ -793,6 +799,24 @@ func (p *Parser) parseLeafTail(
 	if target, supported, known := scalarTypedStringHead(p.tok); known {
 		head := p.tok
 		p.advance()
+		if fnNode, matched, err := p.tryPGCatalogScalarFunc(head, scalarContextForPredicate(ctx)); matched {
+			if err != nil {
+				return nil, err
+			}
+			right, err := p.continueScalarExpression(fnNode, scalarContextForPredicate(ctx))
+			if err != nil {
+				return nil, err
+			}
+			e := p.exprs.one()
+			*e = Expr{
+				Kind: ExprScalarCompare, Op: op, Column: -1,
+				ScalarLeft:  p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos}),
+				ScalarRight: right,
+				Value:       Operand{Pos: operatorPos},
+				Pos:         pos,
+			}
+			return e, nil
+		}
 		if p.tok.kind == tokString {
 			value, err := p.parseTypedStringAfterHead(head, target, supported)
 			if err != nil {
@@ -1275,6 +1299,59 @@ func (p *Parser) parsePathArrayQuantTail(agg AggKind, path *PathExpr, op CmpOp, 
 			return e, nil
 		}
 		return nil, newFeatureNotSupportedError(p.lx.src, opPos, "only = ANY(ARRAY[...]) and <> ALL(ARRAY[...]) are supported on ARRAY literals")
+	}
+	if p.tok.kind == tokIdent && (equalFoldASCII(p.tok.text, "current_schemas") || equalFoldASCII(p.tok.text, "pg_catalog")) {
+		if equalFoldASCII(p.tok.text, "pg_catalog") {
+			p.advance()
+			if err := p.expect(tokDot, "'.' after pg_catalog inside ANY/ALL"); err != nil {
+				return nil, err
+			}
+			if p.tok.kind != tokIdent || !equalFoldASCII(p.tok.text, "current_schemas") {
+				return nil, newFeatureNotSupportedError(p.lx.src, opPos, "expected ARRAY[...] or current_schemas(bool) inside path <op> ANY/ALL(...)")
+			}
+		}
+		fnPos := p.tok.pos
+		p.advance() // current_schemas
+		if err := p.expect(tokLParen, "'(' after current_schemas"); err != nil {
+			return nil, err
+		}
+		var includeImplicit bool
+		switch {
+		case p.atKeyword(kwTrue):
+			includeImplicit = true
+			p.advance()
+		case p.atKeyword(kwFalse):
+			includeImplicit = false
+			p.advance()
+		default:
+			return nil, newFeatureNotSupportedError(p.lx.src, p.tok.pos, "current_schemas inside ANY/ALL requires a boolean literal (true or false)")
+		}
+		if err := p.expect(tokRParen, "')' after current_schemas argument"); err != nil {
+			return nil, err
+		}
+		if err := p.expect(tokRParen, "')' after ANY/ALL(...)"); err != nil {
+			return nil, err
+		}
+		var list []Operand
+		if includeImplicit {
+			list = p.ops.allocDirty(2)
+			list[0] = Operand{Kind: OperandString, Text: "pg_catalog", Pos: fnPos}
+			list[1] = Operand{Kind: OperandString, Text: "public", Pos: fnPos}
+		} else {
+			list = p.ops.allocDirty(1)
+			list[0] = Operand{Kind: OperandString, Text: "public", Pos: fnPos}
+		}
+		if !isAll && op == OpEq {
+			e := p.exprs.one()
+			*e = Expr{Kind: ExprIn, Agg: agg, Column: -1, Path: path, List: list, Pos: pos}
+			return e, nil
+		}
+		if isAll && op == OpNe {
+			e := p.exprs.one()
+			*e = Expr{Kind: ExprIn, Negated: true, Agg: agg, Column: -1, Path: path, List: list, Pos: pos}
+			return e, nil
+		}
+		return nil, newFeatureNotSupportedError(p.lx.src, opPos, "only = ANY(current_schemas(...)) and <> ALL(current_schemas(...)) are supported")
 	}
 	return nil, newFeatureNotSupportedError(p.lx.src, opPos, "expected ARRAY[...] inside path <op> ANY/ALL(...)")
 }

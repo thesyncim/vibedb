@@ -28,6 +28,7 @@ type TableInfo struct {
 	// PrimaryKey is the RFC 6901 pointer the storage key is derived from,
 	// exactly as the catalog persists it (for example "/id").
 	PrimaryKey       string
+	PrimaryKeys      []string
 	Columns          []ColumnInfo
 	Indexes          []IndexInfo
 	Checks           []string
@@ -71,6 +72,7 @@ type ColumnInfo struct {
 	DefaultSQL       string
 	Identity         string
 	IdentitySequence string
+	Serial           bool
 	GeneratedExpr    string
 }
 
@@ -214,10 +216,11 @@ func (s *Session) Tables(ctx context.Context) ([]TableInfo, error) {
 
 func tableInfoFromMeta(name string, meta *tableMeta) TableInfo {
 	info := TableInfo{
-		Name:       name,
-		PrimaryKey: meta.PrimaryKey,
-		Checks:     slices.Clone(meta.Checks),
-		CheckNames: slices.Clone(meta.CheckNames),
+		Name:        name,
+		PrimaryKey:  meta.PrimaryKey,
+		PrimaryKeys: slices.Clone(meta.PrimaryKeys),
+		Checks:      slices.Clone(meta.Checks),
+		CheckNames:  slices.Clone(meta.CheckNames),
 	}
 	if meta.Schema != nil {
 		info.Columns = make([]ColumnInfo, 0, len(meta.Schema.Fields))
@@ -230,6 +233,7 @@ func tableInfoFromMeta(name string, meta *tableMeta) TableInfo {
 				DefaultSQL:       field.DefaultSQL,
 				Identity:         field.Identity,
 				IdentitySequence: field.IdentitySequence,
+				Serial:           field.Identity == "" && field.IdentitySequence != "",
 				GeneratedExpr:    field.GeneratedExpr,
 			})
 		}

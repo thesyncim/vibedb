@@ -268,8 +268,16 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 				}
 			}
 		}
+		renamedIndexes := cloneIndexMeta(t.meta.Indexes)
+		for i := range renamedIndexes {
+			for j := range renamedIndexes[i].Paths {
+				if renamedIndexes[i].Paths[j] == definition.Field.Path {
+					renamedIndexes[i].Paths[j] = newPtr
+				}
+			}
+		}
 		if err := d.replaceTableStorageWithGeneratedLockedContext(
-			ctx, definition.Table, t.meta.Indexes, schema, true, "", "", mutateRenamedMeta,
+			ctx, definition.Table, renamedIndexes, schema, true, "", "", mutateRenamedMeta,
 		); err != nil {
 			return err
 		}
@@ -742,7 +750,7 @@ func (d *database) updateRenamedColumnMetadataLocked(
 		return nil
 	}
 	changed := false
-	if oldField.DefaultSQL != "" || oldField.Identity != "" || oldField.IdentitySequence != "" || oldField.GeneratedExpr != "" || oldField.ExactNumeric {
+	if oldField.DefaultSQL != "" || oldField.Identity != "" || oldField.IdentitySequence != "" || oldField.GeneratedExpr != "" || oldField.ExactNumeric || oldField.SQLType != "" {
 		for i := range t.meta.Schema.Fields {
 			if t.meta.Schema.Fields[i].Path == newPtr {
 				t.meta.Schema.Fields[i].DefaultSQL = oldField.DefaultSQL
@@ -750,6 +758,7 @@ func (d *database) updateRenamedColumnMetadataLocked(
 				t.meta.Schema.Fields[i].IdentitySequence = oldField.IdentitySequence
 				t.meta.Schema.Fields[i].GeneratedExpr = oldField.GeneratedExpr
 				t.meta.Schema.Fields[i].ExactNumeric = oldField.ExactNumeric
+				t.meta.Schema.Fields[i].SQLType = oldField.SQLType
 				changed = true
 				break
 			}

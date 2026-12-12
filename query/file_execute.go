@@ -47,6 +47,19 @@ type SequenceProvider interface {
 	LastVal() (int64, error)
 }
 
+// CatalogFuncProvider resolves PostgreSQL session and catalog introspection
+// scalar functions (current_database, current_user, session_user,
+// current_schema, pg_get_serial_sequence, pg_get_indexdef,
+// pg_get_constraintdef) against the active database or cluster catalog.
+type CatalogFuncProvider interface {
+	CurrentDatabase() string
+	CurrentUser() string
+	CurrentSchema() string
+	SerialSequence(table, column string) (string, bool)
+	IndexDef(indexOID int64, columnNo int) (string, bool)
+	ConstraintDef(constraintOID int64) (string, bool)
+}
+
 type ExecOptions struct {
 	Workers     int
 	BatchRows   int
@@ -70,6 +83,9 @@ type ExecOptions struct {
 	// Sequences evaluates PostgreSQL sequence functions (nextval, currval,
 	// setval, lastval) against the caller's catalog and session state.
 	Sequences SequenceProvider
+	// CatalogFuncs evaluates PostgreSQL session and catalog introspection
+	// functions against the caller's live catalog metadata when present.
+	CatalogFuncs CatalogFuncProvider
 	// ResultRows bounds rows materialized before HAVING/OFFSET cursor filtering.
 	// ResultBytes bounds logical ResultColumn/Cell storage plus every cell's
 	// retained variable-width representation, including bytes borrowed from a

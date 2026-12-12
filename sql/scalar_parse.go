@@ -581,6 +581,20 @@ func (p *Parser) parseScalarTypecasts(left *ScalarExpr) (*ScalarExpr, error) {
 				":: requires one supported unquoted target: TEXT, BOOLEAN, NUMERIC, DECIMAL, or JSON",
 			)
 		}
+		if equalFoldASCII(p.tok.text, "pg_catalog") {
+			peek := p.lx
+			if peek.next().kind == tokDot {
+				p.advance() // pg_catalog
+				p.advance() // '.'
+				targetPos = p.tok.pos
+				if p.tok.kind != tokIdent {
+					return nil, newFeatureNotSupportedError(
+						p.lx.src, targetPos,
+						"::pg_catalog. requires one supported unquoted target: TEXT, BOOLEAN, NUMERIC, DECIMAL, JSON, REGCLASS, OID, or NAME",
+					)
+				}
+			}
+		}
 		target, ok := scalarCastTargetOf(p.tok.text)
 		if !ok {
 			return nil, newFeatureNotSupportedError(
@@ -692,6 +706,9 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 	if target, supported, known := scalarTypedStringHead(p.tok); known {
 		head := p.tok
 		p.advance()
+		if node, matched, err := p.tryPGCatalogScalarFunc(head, ctx); matched {
+			return node, err
+		}
 		if p.tok.kind == tokString {
 			value, err := p.parseTypedStringAfterHead(head, target, supported)
 			if err != nil {
@@ -944,6 +961,20 @@ func (p *Parser) parseScalarCast(ctx scalarExprContext) (*ScalarExpr, error) {
 			"CAST requires one supported unquoted target: TEXT, BOOLEAN, NUMERIC, DECIMAL, or JSON",
 		)
 	}
+	if equalFoldASCII(p.tok.text, "pg_catalog") {
+		peek := p.lx
+		if peek.next().kind == tokDot {
+			p.advance() // pg_catalog
+			p.advance() // '.'
+			targetPos = p.tok.pos
+			if p.tok.kind != tokIdent {
+				return nil, newFeatureNotSupportedError(
+					p.lx.src, targetPos,
+					"CAST requires one supported unquoted target after pg_catalog.",
+				)
+			}
+		}
+	}
 	target, ok := scalarCastTargetOf(p.tok.text)
 	if !ok {
 		return nil, newFeatureNotSupportedError(
@@ -975,6 +1006,7 @@ func scalarCastTargetOf(text string) (ScalarCastTarget, bool) {
 		equalFoldASCII(text, "character"),
 		equalFoldASCII(text, "bpchar"),
 		equalFoldASCII(text, "name"),
+		equalFoldASCII(text, "regclass"),
 		equalFoldASCII(text, "uuid"),
 		equalFoldASCII(text, "date"),
 		equalFoldASCII(text, "time"),
@@ -985,6 +1017,7 @@ func scalarCastTargetOf(text string) (ScalarCastTarget, bool) {
 		return ScalarCastBoolean, true
 	case equalFoldASCII(text, "numeric"),
 		equalFoldASCII(text, "decimal"),
+		equalFoldASCII(text, "oid"),
 		equalFoldASCII(text, "int"),
 		equalFoldASCII(text, "int2"),
 		equalFoldASCII(text, "int4"),

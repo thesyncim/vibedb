@@ -27,29 +27,25 @@ type SequenceInfo struct {
 }
 
 // IsVirtualPGCatalogTable reports whether name refers to one of the built-in
-// PostgreSQL virtual catalog tables (qualified with pg_catalog. or unqualified,
-// plus information_schema.sequences).
+// PostgreSQL virtual catalog tables (pg_catalog.*, unqualified pg_*, or
+// information_schema.*).
 func IsVirtualPGCatalogTable(name string) bool {
-	return isVirtualCatalogTable(name) || isInfoSchemaSequencesTable(name)
-}
-
-func isInfoSchemaSequencesTable(name string) bool {
-	return strings.EqualFold(name, "information_schema.sequences") ||
-		strings.EqualFold(name, "pg_catalog.information_schema_sequences")
+	return isVirtualCatalogTable(name)
 }
 
 // BuildVirtualPGCatalogDB constructs an ephemeral in-memory store.Database
-// populated with the requested virtual pg_catalog collections derived from the
+// populated with the requested virtual catalog collections derived from the
 // caller's catalog metadata (tables and views). Both embedded and distributed
-// cluster endpoints share the exact same pg_catalog table layout and OID rules.
+// cluster endpoints share the exact same pg_catalog and information_schema
+// layout and OID rules.
 func BuildVirtualPGCatalogDB(tables []TableInfo, views []ViewInfo, depNames []string) (*store.Database, error) {
 	return BuildVirtualPGCatalogDBWithSequences(tables, views, nil, depNames)
 }
 
 // BuildVirtualPGCatalogDBWithSequences constructs an ephemeral in-memory
 // store.Database populated with the requested virtual pg_catalog and
-// information_schema.sequences collections derived from tables, views, and
-// cluster sequences.
+// information_schema collections derived from tables, views, and cluster
+// sequences.
 func BuildVirtualPGCatalogDBWithSequences(
 	tables []TableInfo,
 	views []ViewInfo,
@@ -59,8 +55,65 @@ func BuildVirtualPGCatalogDBWithSequences(
 	return BuildVirtualPGCatalogDBWithCatalog(tables, views, sequences, nil, depNames)
 }
 
+func isInfoSchemaSequencesTable(name string) bool {
+	return strings.EqualFold(name, "information_schema.sequences") ||
+		strings.EqualFold(name, "pg_catalog.information_schema_sequences")
+}
+
+func populateInfoSchemaSequences(col *store.Collection, snap *pgCatalogSnapshot, _ []SequenceInfo) error {
+	return populateInfoSchemaSequencesFromSnap(col, snap)
+}
+
+// BuildVirtualPGCatalogWithFuncs builds both the ephemeral in-memory virtual
+// catalog database (tables, views, sequences, and roles) and a matching
+// CatalogFuncProvider from a single snapshot.
+func BuildVirtualPGCatalogWithFuncs(
+	tables []TableInfo,
+	views []ViewInfo,
+	sequences []SequenceInfo,
+	roles []RoleInfo,
+	depNames []string,
+	dbName string,
+	user string,
+) (*store.Database, query.CatalogFuncProvider, error) {
+	snap := snapshotPGCatalogFromInfoWithSequences(tables, views, sequences)
+	if dbName != "" {
+		snap.dbName = dbName
+	}
+	if len(roles) != 0 {
+		sortedRoles := slices.Clone(roles)
+		slices.SortFunc(sortedRoles, func(a, b RoleInfo) int { return strings.Compare(a.Name, b.Name) })
+		for i := range sortedRoles {
+			if sortedRoles[i].OID == 0 {
+				sortedRoles[i].OID = snap.oids.oidFor("role:" + sortedRoles[i].Name)
+			}
+		}
+		snap.roles = sortedRoles
+	}
+	var db store.Database
+	seen := make(map[string]struct{}, len(depNames))
+	for _, depName := range depNames {
+		if _, dup := seen[depName]; dup {
+			continue
+		}
+		seen[depName] = struct{}{}
+		canonical := canonicalVirtualCatalogTable(depName)
+		if canonical == "" {
+			continue
+		}
+		col, err := db.CreateCollection(depName, store.Options{})
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := populateVirtualCatalogCollection(col, canonical, snap); err != nil {
+			return nil, nil, err
+		}
+	}
+	return &db, newPGCatalogFuncProvider(snap, snap.catalogName(), user), nil
+}
+
 // ApplyVirtualPGCatalogOutputSchema marks text/name output columns projected
-// from virtual pg_catalog and information_schema.sequences tables with
+// from virtual pg_catalog and information_schema tables with
 // query.OutputSQLText so pgwire emits unquoted text (OID 25) matching
 // PostgreSQL and the embedded VibeDB endpoint.
 func ApplyVirtualPGCatalogOutputSchema(tree *vibesql.SelectStmt, cols []query.OutputColumn) {
@@ -78,7 +131,7 @@ func ApplyVirtualPGCatalogOutputSchema(tree *vibesql.SelectStmt, cols []query.Ou
 			}
 		}
 		switch {
-		case isVirtualCatalogTextColumn(name) || isInfoSchemaSequenceTextColumn(name):
+		case isVirtualCatalogTextColumn(name):
 			cols[i].Representation = query.OutputSQLText
 		case isVirtualCatalogBoolColumn(name):
 			cols[i].Representation = query.OutputSQLBool
@@ -86,62 +139,6 @@ func ApplyVirtualPGCatalogOutputSchema(tree *vibesql.SelectStmt, cols []query.Ou
 			cols[i].Reduction = query.ReductionWindowInteger
 		}
 	}
-}
-
-func isInfoSchemaSequenceTextColumn(col string) bool {
-	switch strings.ToLower(col) {
-	case "sequence_catalog", "sequence_schema", "sequence_name", "cycle_option":
-		return true
-	default:
-		return false
-	}
-}
-
-func populateInfoSchemaSequences(col *store.Collection, snap *pgCatalogSnapshot, rawSeqs []SequenceInfo) error {
-	catalogByName := make(map[string]string, len(rawSeqs))
-	for _, s := range rawSeqs {
-		if s.Catalog != "" {
-			catalogByName[s.Name] = s.Catalog
-		}
-	}
-	var buf []byte
-	for i, s := range snap.sequences {
-		catalogName := catalogByName[s.name]
-		if catalogName == "" {
-			catalogName = "vibedb"
-		}
-		dataType := strings.ToLower(s.meta.DataType)
-		if dataType == "" {
-			dataType = "bigint"
-		}
-		var precision int64 = 64
-		switch dataType {
-		case "smallint":
-			precision = 16
-		case "integer":
-			precision = 32
-		}
-		cycleOpt := "NO"
-		if s.meta.Cycle {
-			cycleOpt = "YES"
-		}
-		w := newPGJSONBuilder(buf[:0])
-		w = w.RawUnchecked(`{"sequence_catalog":`).String(catalogName).
-			RawUnchecked(`,"sequence_schema":"public","sequence_name":`).String(s.name).
-			RawUnchecked(`,"data_type":`).String(dataType).
-			RawUnchecked(`,"numeric_precision":`).Int(precision).
-			RawUnchecked(`,"numeric_precision_radix":2,"numeric_scale":0,"start_value":`).Int(s.meta.Start).
-			RawUnchecked(`,"minimum_value":`).Int(s.meta.MinValue).
-			RawUnchecked(`,"maximum_value":`).Int(s.meta.MaxValue).
-			RawUnchecked(`,"increment":`).Int(s.meta.Increment).
-			RawUnchecked(`,"cycle_option":`).String(cycleOpt).
-			RawByteUnchecked('}')
-		buf = w.Bytes()
-		if err := putCatalogRow(col, i+1, buf); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo, sequences []SequenceInfo) *pgCatalogSnapshot {
@@ -156,8 +153,20 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 	for _, tbl := range sortedTables {
 		tblOID := snap.oids.oidFor("rel:" + tbl.Name)
 		meta := &tableMeta{
-			PrimaryKey: tbl.PrimaryKey,
-			Checks:     slices.Clone(tbl.Checks),
+			PrimaryKey:  tbl.PrimaryKey,
+			PrimaryKeys: slices.Clone(tbl.PrimaryKeys),
+			Checks:      slices.Clone(tbl.Checks),
+			CheckNames:  slices.Clone(tbl.CheckNames),
+		}
+		for _, fk := range tbl.ForeignKeys {
+			meta.ForeignKeys = append(meta.ForeignKeys, foreignKeyMeta{
+				Name:       fk.Name,
+				Columns:    slices.Clone(fk.Columns),
+				RefTable:   fk.RefTable,
+				RefColumns: slices.Clone(fk.RefColumns),
+				OnDelete:   fk.OnDelete,
+				OnUpdate:   fk.OnUpdate,
+			})
 		}
 		if tbl.MaterializedView != nil {
 			meta.MaterializedView = &materializedViewMeta{
@@ -167,16 +176,25 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 				Populated: tbl.MaterializedView.Populated,
 			}
 		}
+		var serialByPtr map[string]bool
 		if len(tbl.Columns) != 0 {
 			fields := make([]schemaFieldMeta, len(tbl.Columns))
 			for i, c := range tbl.Columns {
 				fields[i] = schemaFieldMeta{
-					Path:          c.Path,
-					Types:         uint16(c.Types),
-					Required:      c.Required,
-					DefaultSQL:    c.DefaultSQL,
-					GeneratedExpr: c.GeneratedExpr,
-					SQLType:       c.SQLType,
+					Path:             c.Path,
+					Types:            uint16(c.Types),
+					Required:         c.Required,
+					DefaultSQL:       c.DefaultSQL,
+					Identity:         c.Identity,
+					IdentitySequence: c.IdentitySequence,
+					GeneratedExpr:    c.GeneratedExpr,
+					SQLType:          c.SQLType,
+				}
+				if c.Serial {
+					if serialByPtr == nil {
+						serialByPtr = make(map[string]bool, 2)
+					}
+					serialByPtr[c.Path] = true
 				}
 			}
 			meta.Schema = &schemaMeta{Root: uint16(store.SchemaObject), Fields: fields}
@@ -211,14 +229,22 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 				seenPtr[f.Path] = struct{}{}
 				attnum := int64(len(cols) + 1)
 				_, isPK := pkSet[f.Path]
+				isSerial := serialByPtr[f.Path] || (f.Identity == "" && f.IdentitySequence != "")
+				defaultSQL := f.DefaultSQL
+				if defaultSQL == "" && isSerial && f.IdentitySequence != "" {
+					defaultSQL = "nextval('" + escapeSQLSingleQuote(f.IdentitySequence) + "')"
+				}
 				cols = append(cols, pgCatalogColSnap{
-					attnum:        attnum,
-					name:          columnNameFromPointer(f.Path),
-					pointer:       f.Path,
-					pgType:        pgTypeForSchemaField(f),
-					notNull:       f.Required || isPK,
-					defaultSQL:    f.DefaultSQL,
-					generatedExpr: f.GeneratedExpr,
+					attnum:           attnum,
+					name:             columnNameFromPointer(f.Path),
+					pointer:          f.Path,
+					pgType:           pgTypeForSchemaField(f),
+					notNull:          f.Required || isPK,
+					defaultSQL:       defaultSQL,
+					identity:         f.Identity,
+					identitySequence: f.IdentitySequence,
+					serial:           isSerial,
+					generatedExpr:    f.GeneratedExpr,
 				})
 				colByPtr[f.Path] = attnum
 			}
@@ -323,8 +349,9 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 				cache = 1
 			}
 			snap.sequences = append(snap.sequences, pgCatalogSeqSnap{
-				name: seq.Name,
-				oid:  snap.oids.oidFor("seq:" + seq.Name),
+				catalog: seq.Catalog,
+				name:    seq.Name,
+				oid:     snap.oids.oidFor("seq:" + seq.Name),
 				meta: sequenceMeta{
 					DataType:       dt,
 					Increment:      seq.Increment,
@@ -348,6 +375,8 @@ func pgTypeForSchemaField(f schemaFieldMeta) pgTypeRow {
 	switch strings.ToUpper(f.SQLType) {
 	case "DATE":
 		return pgBuiltinTypes[13] // date (1082)
+	case "TIME":
+		return pgBuiltinTypes[19] // time (1083)
 	case "TIMESTAMP":
 		return pgBuiltinTypes[14] // timestamp (1114)
 	case "TIMESTAMPTZ":
@@ -358,6 +387,10 @@ func pgTypeForSchemaField(f schemaFieldMeta) pgTypeRow {
 		return pgBuiltinTypes[17] // uuid (2950)
 	case "BYTEA":
 		return pgBuiltinTypes[1] // bytea (17)
+	case "JSON":
+		return pgBuiltinTypes[8] // json (114)
+	case "JSONB":
+		return pgBuiltinTypes[18] // jsonb (3802)
 	}
 	if f.ExactNumeric {
 		return pgBuiltinTypes[16] // numeric (1700)

@@ -116,6 +116,7 @@ type columnType struct {
 
 var (
 	typeJSON        = columnType{oid: oidJSON, size: -1}
+	typeJSONB       = columnType{oid: oidJSONB, size: -1}
 	typeInt8        = columnType{oid: oidInt8, size: 8}
 	typeFloat8      = columnType{oid: oidFloat8, size: 8}
 	typeBool        = columnType{oid: oidBool, size: 1}
@@ -294,13 +295,17 @@ func cellWireSize(cell query.Cell, typ columnType, format int16) (int, error) {
 		var scratch [32]byte
 		return len(appendFloat8Text(scratch[:0], v)), nil
 
-	case oidJSON:
+	case oidJSON, oidJSONB:
+		extra := 0
+		if typ.oid == oidJSONB && format == formatBinary {
+			extra = 1 // PostgreSQL jsonb binary version byte (0x01)
+		}
 		if payload := cell.Payload(); payload != nil {
 			if len(payload) == 0 {
 				return 0, newError(sqlstateInternalError,
 					"a result cell produced no JSON encoding")
 			}
-			return len(payload), nil
+			return extra + len(payload), nil
 		}
 		// Only computed numeric cells have no source spelling. Every JSON
 		// number produced by the executor fits in this fixed scratch: int64 is
@@ -311,7 +316,7 @@ func cellWireSize(cell query.Cell, typ columnType, format int16) (int, error) {
 			return 0, newError(sqlstateInternalError,
 				"a result cell produced no JSON encoding")
 		}
-		return len(encoded), nil
+		return extra + len(encoded), nil
 
 	case oidText, oidVarchar, oidName, oidBPChar:
 		text, ok := cell.TextBytes()
@@ -433,27 +438,38 @@ func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int1
 			format = formats[i]
 		}
 		switch cols[i].typ.oid {
-		case oidJSON:
+		case oidJSON, oidJSONB:
+			jsonbBinary := cols[i].typ.oid == oidJSONB && format == formatBinary
 			if payload := cell.Payload(); payload != nil {
 				if len(payload) == 0 {
 					return dst[:msgStart], newError(sqlstateInternalError,
 						"a result cell produced no JSON encoding")
 				}
-				if len(payload) > rem {
+				valLen := len(payload)
+				if jsonbBinary {
+					valLen++
+				}
+				if valLen > rem {
 					return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
 						"a result row exceeds the PostgreSQL message bound")
 				}
-				rem -= len(payload)
-				dst = appendUint32(dst, uint32(len(payload)))
+				rem -= valLen
+				dst = appendUint32(dst, uint32(valLen))
+				if jsonbBinary {
+					dst = append(dst, 1)
+				}
 				dst = append(dst, payload...)
 				continue
 			}
 			lenPos := len(dst)
 			dst = append(dst, 0, 0, 0, 0)
 			valStart := len(dst)
+			if jsonbBinary {
+				dst = append(dst, 1)
+			}
 			dst = cell.AppendJSON(dst)
 			valLen := len(dst) - valStart
-			if valLen == 0 {
+			if valLen == 0 || (jsonbBinary && valLen == 1) {
 				return dst[:msgStart], newError(sqlstateInternalError,
 					"a result cell produced no JSON encoding")
 			}
@@ -618,11 +634,15 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 		n := len(*v)
 		if formatFor(formats, i) == formatBinary {
 			switch cols[i].typ.oid {
-			case 1009: // the sole fixed text[] value: public search path
-				if *v != "{public}" {
+			case 1009: // fixed text[] values for current_schemas(false|true)
+				switch *v {
+				case "{public}":
+					n = 30 // 20-byte header + 4-byte len + 6-byte "public"
+				case "{pg_catalog,public}":
+					n = 44 // 20-byte header + (4+10) + (4+6)
+				default:
 					return newError(sqlstateInternalError, "invalid fixed search path")
 				}
-				n = 30 // array header, one dimension, one six-byte text element
 			case oidInt8:
 				n = 8
 				if _, err := strconv.ParseInt(*v, 10, 64); err != nil {
@@ -659,6 +679,19 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 		if formatFor(formats, i) == formatBinary {
 			switch cols[i].typ.oid {
 			case 1009:
+				if *v == "{pg_catalog,public}" {
+					w.int32(44)
+					w.int32(1) // dimensions
+					w.int32(0) // no nulls
+					w.int32(oidText)
+					w.int32(2) // dimension length
+					w.int32(1) // lower bound
+					w.int32(10)
+					w.rawString("pg_catalog")
+					w.int32(6)
+					w.rawString("public")
+					continue
+				}
 				w.int32(30)
 				w.int32(1) // dimensions
 				w.int32(0) // no nulls

@@ -354,6 +354,7 @@ func (s *session) answerOrDefer(deferred bool, kind pendingDirectKind, write fun
 func (s *session) reuseUnnamedParse(old *prepared, m *frontendMessage) bool {
 	if old == nil || m == nil || m.name != "" || old.name != "" ||
 		old.runtime == nil || old.sql != m.query ||
+		old.typedResults != s.typedResults ||
 		!slices.Equal(old.paramOIDs, m.paramOIDs) {
 		return false
 	}
@@ -412,6 +413,8 @@ func preparedDerivedCharge(stmt *prepared) int {
 		charge = preparedChargeMul(charge, cap(stmt.paramTypePositions), int(unsafe.Sizeof(int(0))))
 		charge = preparedChargeMul(charge, cap(stmt.paramPositions), int(unsafe.Sizeof(int(0))))
 		charge = preparedChargeMul(charge, cap(stmt.paramOrder), int(unsafe.Sizeof(int(0))))
+		charge = preparedChargeMul(charge, cap(stmt.colParamOIDs), 4)
+		charge = preparedChargeMul(charge, cap(stmt.dmlValueParams), 1)
 		return charge
 	}
 	charge = preparedChargeMul(charge, len(stmt.sql), preparedPlanByteMultiplier)
@@ -420,6 +423,8 @@ func preparedDerivedCharge(stmt *prepared) int {
 	charge = preparedChargeMul(charge, cap(stmt.paramTypePositions), int(unsafe.Sizeof(int(0))))
 	charge = preparedChargeMul(charge, cap(stmt.paramPositions), int(unsafe.Sizeof(int(0))))
 	charge = preparedChargeMul(charge, cap(stmt.paramOrder), int(unsafe.Sizeof(int(0))))
+	charge = preparedChargeMul(charge, cap(stmt.colParamOIDs), 4)
+	charge = preparedChargeMul(charge, cap(stmt.dmlValueParams), 1)
 	if stmt.paramOrder != nil {
 		// rewriteNumberedParameters preserves byte length.
 		charge = preparedChargeAdd(charge, len(stmt.sql))
@@ -1062,9 +1067,10 @@ func bindArgs(
 				raw = raw[chunk:]
 			}
 		}
-		value, err := bindParameter(store[start:len(store):len(store)],
+		value, err := bindParameterWithJSONContainer(store[start:len(store):len(store)],
 			formatFor(m.paramFormats, wire), stmt.parameterOID(wire),
 			stmt.paramKind(wire), stmt.paramType(wire),
+			stmt.allowsJSONContainerParam(wire),
 			&valueSlots[wire], &decodeStore)
 		if err != nil {
 			return args, wireArgs, valueSlots, store, decodeStore,
@@ -1134,6 +1140,10 @@ func (p *prepared) documentBindError(wire int, err error) error {
 	return pg
 }
 
+func (p *prepared) allowsJSONContainerParam(i int) bool {
+	return p != nil && i >= 0 && i < len(p.dmlValueParams) && p.dmlValueParams[i]
+}
+
 func (p *prepared) parameterOID(i int) int32 {
 	declared := oidAt(p.paramOIDs, i)
 	if inferred := inferredParameterOID(p.paramType(i)); inferred != 0 {
@@ -1153,6 +1163,9 @@ func (p *prepared) parameterOID(i int) int32 {
 		// clients such as pgx: they can choose the correct text/binary encoder
 		// without guessing from a Go []byte or string.
 		return oidJSON
+	}
+	if colOID := oidAt(p.colParamOIDs, i); colOID != 0 {
+		return colOID
 	}
 	return 0
 }
@@ -1251,6 +1264,19 @@ func bindParameter(
 	slot *boundValueSlot,
 	decodeStore *[]byte,
 ) (any, error) {
+	return bindParameterWithJSONContainer(raw, format, oid, role, inferred, false, slot, decodeStore)
+}
+
+func bindParameterWithJSONContainer(
+	raw []byte,
+	format int16,
+	oid int32,
+	role sqldriver.ParamKind,
+	inferred sqldriver.ParamType,
+	allowJSONContainer bool,
+	slot *boundValueSlot,
+	decodeStore *[]byte,
+) (any, error) {
 	if role == sqldriver.ParamDocument {
 		return bindJSONDocument(raw, format, oid, slot)
 	}
@@ -1276,7 +1302,7 @@ func bindParameter(
 		slot.text = byteview.String(raw)
 		return &slot.text, nil
 	}
-	return bindValue(raw, format, oid, slot, decodeStore)
+	return bindValue(raw, format, oid, allowJSONContainer, slot, decodeStore)
 }
 
 func validateTextParameter(raw []byte) error {
@@ -1435,11 +1461,12 @@ func bindValue(
 	raw []byte,
 	format int16,
 	oid int32,
+	allowJSONContainer bool,
 	slot *boundValueSlot,
 	decodeStore *[]byte,
 ) (any, error) {
 	if format == formatBinary {
-		return bindBinary(raw, oid, slot, decodeStore)
+		return bindBinary(raw, oid, allowJSONContainer, slot, decodeStore)
 	}
 	if !utf8.Valid(raw) || containsNUL(raw) {
 		return nil, newError(sqlstateCharacterNotInRepertoire,
@@ -1484,7 +1511,7 @@ func bindValue(
 	case oidBytea:
 		return bindTextBytea(raw, slot, decodeStore)
 	case oidJSON, oidJSONB:
-		return bindJSONScalar(raw, slot, decodeStore)
+		return bindJSONScalar(raw, allowJSONContainer, slot, decodeStore)
 	case 0, oidUnknown:
 		// Only an unspecified value uses the compatibility inference below.
 		// A declared JSON value has JSON's quoted-string and validation
@@ -1517,7 +1544,7 @@ func bindValue(
 // Strings are unescaped directly into portal-owned capacity, numbers keep their
 // exact spelling, and containers are refused explicitly because query
 // predicates accept scalar literals only.
-func bindJSONScalar(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
+func bindJSONScalar(raw []byte, allowContainer bool, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
 	raw = (vibejson.RawValue{Src: raw}).TrimSpace().Src
 	if len(raw) == 0 {
 		return nil, newError(sqlstateInvalidParameterValue,
@@ -1557,6 +1584,9 @@ func bindJSONScalar(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any,
 			return nil, newError(sqlstateInvalidParameterValue,
 				fmt.Sprintf("parameter declared as json/jsonb is invalid JSON: %v", err))
 		}
+		if allowContainer {
+			return vibejson.RawValue{Src: raw}, nil
+		}
 		return nil, newError(sqlstateFeatureNotSupported,
 			"JSON array and object parameters are not supported in scalar predicates").
 			withHint("bind a JSON string, number, boolean, or null")
@@ -1580,6 +1610,7 @@ func bindJSONScalar(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any,
 func bindBinary(
 	raw []byte,
 	oid int32,
+	allowJSONContainer bool,
 	slot *boundValueSlot,
 	decodeStore *[]byte,
 ) (any, error) {
@@ -1652,7 +1683,7 @@ func bindBinary(
 		return bindBinaryBytea(raw, slot, decodeStore)
 	case oidJSON:
 		// json's binary encoding is its text bytes unchanged.
-		return bindJSONScalar(raw, slot, decodeStore)
+		return bindJSONScalar(raw, allowJSONContainer, slot, decodeStore)
 	case oidJSONB:
 		// PostgreSQL's jsonb binary format is one version byte followed by the
 		// textual JSON representation. Version 1 is the only defined version.
@@ -1660,7 +1691,7 @@ func bindBinary(
 			return nil, newError(sqlstateInvalidParameterValue,
 				"a binary jsonb parameter must begin with version byte 1")
 		}
-		return bindJSONScalar(raw[1:], slot, decodeStore)
+		return bindJSONScalar(raw[1:], allowJSONContainer, slot, decodeStore)
 	}
 	return nil, newError(sqlstateFeatureNotSupported, fmt.Sprintf(
 		"this server cannot decode a binary parameter of type OID %d", oid)).

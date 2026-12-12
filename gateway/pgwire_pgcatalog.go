@@ -107,3 +107,37 @@ func virtualPGCatalogDeps(tree *sqlast.SelectStmt) ([]string, bool) {
 	}
 	return deps, true
 }
+
+// filterGlobalIndexShadowProfiles removes internal global-index backing shadow
+// relations (such as <table>__uq_<col>) from the user-visible table list so
+// pg_class, pg_tables, and information_schema.* expose only declared user
+// tables.
+func filterGlobalIndexShadowProfiles(snapshot *Snapshot, profiles []ReplicatedTableProfile) []ReplicatedTableProfile {
+	if snapshot == nil || len(profiles) == 0 {
+		return profiles
+	}
+	var shadow map[string]struct{}
+	for _, p := range profiles {
+		indexes := snapshot.Indexes(p.Table)
+		for ordinal := 0; ordinal < indexes.Len(); ordinal++ {
+			idx, ok := indexes.At(ordinal)
+			if ok && idx.Global() && idx.Relation != "" {
+				if shadow == nil {
+					shadow = make(map[string]struct{}, 4)
+				}
+				shadow[idx.Relation] = struct{}{}
+			}
+		}
+	}
+	if len(shadow) == 0 {
+		return profiles
+	}
+	filtered := make([]ReplicatedTableProfile, 0, len(profiles)-len(shadow))
+	for _, p := range profiles {
+		if _, isShadow := shadow[p.Table]; isShadow {
+			continue
+		}
+		filtered = append(filtered, p)
+	}
+	return filtered
+}
