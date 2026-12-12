@@ -455,8 +455,16 @@ func (f *fkBatchingTransport) DoReplicated(_ context.Context, endpoint Replicate
 	if f.queryHandler != nil {
 		rows = f.queryHandler(inner.SQL, inner.Params)
 	}
+	colCount := 1
+	if len(rows) > 0 && len(rows[0]) > 1 {
+		colCount = len(rows[0])
+	}
+	cols := make([]shardservice.Column, colCount)
+	for i := range cols {
+		cols[i] = shardservice.Column{Name: "col", TypeOID: 114}
+	}
 	var encoded bytes.Buffer
-	resp := shardservice.RowsResponse([]shardservice.Column{{Name: "col", TypeOID: 114}}, rows)
+	resp := shardservice.RowsResponse(cols, rows)
 	if err := shardservice.EncodeResponse(&encoded, resp); err != nil {
 		return nil, err
 	}

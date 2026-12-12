@@ -32,14 +32,14 @@ func TestPostgreSQLDDLRejectsUniqueIndexBeforeStatementOrDispatch(t *testing.T) 
 	defer session.Close()
 
 	prepared, err := session.Prepare(
-		context.Background(), `CREATE UNIQUE INDEX employees_email_city ON employees (email, city)`,
+		context.Background(), `CREATE UNIQUE INDEX employees_email_active ON employees (email) WHERE active = true`,
 	)
 	var unsupported *sqlast.FeatureNotSupportedError
 	if !errors.As(err, &unsupported) {
 		t.Fatalf("Prepare error = %T %v, want *sql.FeatureNotSupportedError", err, err)
 	}
 	if prepared != nil {
-		t.Fatal("refused multi-column unique index returned a prepared statement")
+		t.Fatal("refused partial unique index returned a prepared statement")
 	}
 	if dispatches != 0 || transport.queries != 0 {
 		t.Fatalf("refused unique index dispatched DDL=%d queries=%d", dispatches, transport.queries)
@@ -48,24 +48,27 @@ func TestPostgreSQLDDLRejectsUniqueIndexBeforeStatementOrDispatch(t *testing.T) 
 		t.Fatal("refused unique index leaked a session statement")
 	}
 
-	// Single-column exact scalar CREATE UNIQUE INDEX is accepted and dispatched on Exec.
-	singlePrepared, err := session.Prepare(
-		context.Background(), `CREATE UNIQUE INDEX employees_email ON employees (email)`,
-	)
-	if err != nil {
-		t.Fatalf("Prepare single-column CREATE UNIQUE INDEX = %v", err)
-	}
-	if dispatches != 0 {
-		t.Fatalf("Prepare dispatched DDL=%d, want 0", dispatches)
-	}
-	if _, err := singlePrepared.Exec(context.Background(), nil); err != nil {
-		t.Fatalf("Exec single-column CREATE UNIQUE INDEX = %v", err)
-	}
-	if dispatches != 1 {
-		t.Fatalf("Exec dispatched DDL=%d, want 1", dispatches)
-	}
-	if err := singlePrepared.Close(); err != nil {
-		t.Fatal(err)
+	// Single- and multi-column (1..4) exact scalar CREATE UNIQUE INDEX are accepted and dispatched on Exec.
+	for i, ddl := range []string{
+		`CREATE UNIQUE INDEX employees_email ON employees (email)`,
+		`CREATE UNIQUE INDEX employees_email_city ON employees (email, city)`,
+	} {
+		idxPrepared, err := session.Prepare(context.Background(), ddl)
+		if err != nil {
+			t.Fatalf("Prepare %q = %v", ddl, err)
+		}
+		if dispatches != i {
+			t.Fatalf("Prepare dispatched DDL=%d, want %d", dispatches, i)
+		}
+		if _, err := idxPrepared.Exec(context.Background(), nil); err != nil {
+			t.Fatalf("Exec %q = %v", ddl, err)
+		}
+		if dispatches != i+1 {
+			t.Fatalf("Exec dispatched DDL=%d, want %d", dispatches, i+1)
+		}
+		if err := idxPrepared.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -185,6 +188,9 @@ func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
 		`CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)`,
 		`CREATE TABLE t (id TEXT PRIMARY KEY, e TEXT UNIQUE)`,
 		`CREATE TABLE t (id TEXT PRIMARY KEY, e TEXT, UNIQUE (e))`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, c TEXT, UNIQUE (a, b, c))`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES parent (x, y) ON DELETE CASCADE)`,
 		`ALTER TABLE t ADD COLUMN c TEXT`,
 		`ALTER TABLE t ADD COLUMN IF NOT EXISTS c INTEGER`,
 		`ALTER TABLE t DROP COLUMN c`,
@@ -201,16 +207,18 @@ func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
 		`ALTER TABLE t RENAME COLUMN c TO d`,
 		`ALTER TABLE t RENAME TO u`,
 		`CREATE UNIQUE INDEX uq_c ON t (c)`,
+		`CREATE UNIQUE INDEX uq_ab ON t (a, b)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS uq_c ON t (c)`,
 	}
 	refused := []string{
 		`CREATE TABLE t (id TEXT PRIMARY KEY, s INTEGER DEFAULT currval('t_s_seq'))`,
-		`CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))`,
 		`CREATE TABLE t (a TEXT, b INTEGER, PRIMARY KEY (a, b))`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT) USING hash`,
 		`CREATE TABLE t (id TEXT)`,
-		`CREATE UNIQUE INDEX uq_ab ON t (a, b)`,
 		`CREATE UNIQUE INDEX uq_part ON t (a) WHERE a > 0`,
 		`CREATE UNIQUE INDEX uq_inc ON t (a) INCLUDE (b)`,
+		`CREATE UNIQUE INDEX uq_tin ON t USING tin (a)`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES parent (x, y) ON DELETE SET DEFAULT)`,
 		`ALTER TABLE t DROP COLUMN c CASCADE`,
 		`ALTER TABLE t ALTER COLUMN a.b TYPE TEXT`,
 		`ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (p) REFERENCES parent (id)`,

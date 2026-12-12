@@ -700,13 +700,14 @@ func applySchemaDDLGlobalIndexTopology(
 			continue
 		}
 		rel, ok := relByTable[relName]
-		if !ok || rel.Kind != sqldriver.ReplicatedShardRelationGlobalIndex || len(idx.Paths) != 1 {
+		if !ok || rel.Kind != sqldriver.ReplicatedShardRelationGlobalIndex ||
+			len(idx.Paths) < 1 || len(idx.Paths) > 4 || int(rel.KeyArity) != len(idx.Paths) {
 			return distribution.ClusterConfig{}, nil, ErrSchemaRollout
 		}
 		config.Placements = append(config.Placements, distribution.TablePlacement{
 			Table:        relName,
 			Distribution: placement.Distribution,
-			Columns:      slices.Clone(idx.Paths),
+			Columns:      []string{idx.Paths[0]},
 		})
 		profiles = append(profiles, ReplicatedTableProfile{
 			Table:               relName,
@@ -776,14 +777,15 @@ func reconcileSchemaDDLGlobalIndexTopology(
 			continue
 		}
 		rel, ok := relByTable[relName]
-		if !ok || rel.Kind != sqldriver.ReplicatedShardRelationGlobalIndex || len(idx.Paths) != 1 {
+		if !ok || rel.Kind != sqldriver.ReplicatedShardRelationGlobalIndex ||
+			len(idx.Paths) < 1 || len(idx.Paths) > 4 || int(rel.KeyArity) != len(idx.Paths) {
 			return distribution.ClusterConfig{}, nil, ErrSchemaRollout
 		}
 		if _, placed := state.Placement(relName); !placed {
 			config.Placements = append(config.Placements, distribution.TablePlacement{
 				Table:        relName,
 				Distribution: placement.Distribution,
-				Columns:      slices.Clone(idx.Paths),
+				Columns:      []string{idx.Paths[0]},
 			})
 		}
 		hasProfile := false
@@ -871,7 +873,8 @@ func validateSchemaDDLDescription(current *Snapshot, descriptor ReplicatedShardD
 				actual.Table == index.Relation &&
 				actual.IndexID == index.IndexID &&
 				actual.Incarnation == index.Incarnation &&
-				actual.Unique == (index.Flags&IndexUnique != 0) {
+				actual.Unique == (index.Flags&IndexUnique != 0) &&
+				int(actual.KeyArity) == len(index.Paths) {
 				found = true
 				break
 			}
@@ -1077,6 +1080,13 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 						return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, colName, table)
 					}
 				}
+				if fk.RefTable == table {
+					for _, p := range fk.RefColumns {
+						if p != nil && string(p.AppendPointer(nil)) == ptr {
+							return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, colName, table)
+						}
+					}
+				}
 			}
 			if ct.Columns[idx].ForeignKey != nil || ct.Columns[idx].References != "" {
 				return nil, false, fmt.Errorf("%w: cannot drop column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, colName, table)
@@ -1217,6 +1227,13 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 						return nil, false, fmt.Errorf("%w: cannot rename column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, oldCol, table)
 					}
 				}
+				if fk.RefTable == table {
+					for _, p := range fk.RefColumns {
+						if p != nil && string(p.AppendPointer(nil)) == oldPtr {
+							return nil, false, fmt.Errorf("%w: cannot rename column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, oldCol, table)
+						}
+					}
+				}
 			}
 			if ct.Columns[idx].ForeignKey != nil || ct.Columns[idx].References != "" {
 				return nil, false, fmt.Errorf("%w: cannot rename column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, oldCol, table)
@@ -1316,6 +1333,13 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 					for _, p := range fk.Columns {
 						if p != nil && string(p.AppendPointer(nil)) == ptr {
 							return nil, false, fmt.Errorf("%w: cannot alter type of column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, colName, table)
+						}
+					}
+					if fk.RefTable == table {
+						for _, p := range fk.RefColumns {
+							if p != nil && string(p.AppendPointer(nil)) == ptr {
+								return nil, false, fmt.Errorf("%w: cannot alter type of column %q of table %q because a foreign key depends on it", sqldriver.ErrDependentObjects, colName, table)
+							}
 						}
 					}
 				}
@@ -1883,11 +1907,18 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 			return nil, false, sqldriver.ErrIndexExists
 		}
 		if index.Unique {
-			if len(index.Definition.Paths) != 1 {
+			if len(index.Definition.Paths) < 1 || len(index.Definition.Paths) > 4 {
 				return nil, false, sqlast.NewFeatureNotSupportedError(
 					sql, 0,
-					"CREATE UNIQUE INDEX on the cluster endpoint supports only single-column unique indexes",
+					"CREATE UNIQUE INDEX on the cluster endpoint supports between 1 and 4 columns",
 				)
+			}
+			for pathIdx, path := range index.Definition.Paths {
+				for prior := range pathIdx {
+					if index.Definition.Paths[prior] == path {
+						return nil, false, fmt.Errorf("%w: duplicate column %q in unique index %q", sqldriver.ErrInvalidTableDefinition, strings.TrimPrefix(path, "/"), index.Definition.Name)
+					}
+				}
 			}
 			placement, ok := current.Placement(table)
 			if !ok || len(placement.Columns) != 1 {
@@ -1961,7 +1992,13 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 		if indexes[i].Flags&(IndexLocal|IndexGlobal) == 0 {
 			return nil, false, ErrSchemaRollout
 		}
+		dropped := indexes[i]
 		indexes = slices.Delete(indexes, i, i+1)
+		if dropped.Flags&IndexUnique != 0 && dropped.Lifecycle == IndexReady {
+			if err := checkUniqueIndexDropForeignKeyDependency(current, table, dropped, indexes); err != nil {
+				return nil, false, err
+			}
+		}
 	case sqlast.KindTruncate:
 		if tree.Truncate.Table != table {
 			return nil, false, ErrSchemaRollout

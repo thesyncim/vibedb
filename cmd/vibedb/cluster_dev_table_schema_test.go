@@ -102,8 +102,6 @@ func TestDevTableSchemaGrammarRefusesPreciseShapes(t *testing.T) {
 		{base + "CREATE INDEX i ON other (a)", nil, `names table "other"`},
 		{base + "CREATE INDEX i ON t (a); CREATE INDEX i ON t (b)", nil, "declared twice"},
 		{base + "CREATE INDEX i ON t USING tin (a)", nil, `access method "tin"`},
-		{base + "CREATE UNIQUE INDEX i ON t (a, b)", nil, "only single-column unique indexes"},
-		{base + "CREATE INDEX i ON t (a, b)", []string{"i"}, "has 2 columns"},
 		{base + "CREATE UNIQUE INDEX i ON t (id)", nil, "repeats the primary key"},
 		{base + "CREATE INDEX i ON t (a)", []string{"j"}, `--global-index "j" names no index`},
 		{base + "CREATE UNIQUE INDEX i ON t (a)", []string{"i"}, "UNIQUE and therefore already global"},
@@ -147,6 +145,9 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT REFERENCES other (id) ON DELETE CASCADE)",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT UNIQUE)",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, UNIQUE (a))",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, c TEXT, UNIQUE (a, b, c))",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES other (x, y) ON DELETE CASCADE)",
 	} {
 		if _, err := declareDevTableSchema(accepted, nil); err != nil {
 			t.Fatalf("expected %q to be accepted, got %v", accepted, err)
@@ -160,9 +161,10 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		reason string
 	}{
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a INTEGER DEFAULT currval('s'))", "sequence-backed column DEFAULT"},
-		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))", "multi-column UNIQUE constraints"},
 		{"CREATE TABLE t (a TEXT, b TEXT, PRIMARY KEY (a, b))", "exactly one single-column PRIMARY KEY"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT) USING hash", "CREATE TABLE ... USING is not supported"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT); CREATE UNIQUE INDEX i ON t (a) WHERE a IS NOT NULL", "no access method, WHERE, or INCLUDE"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES other (x, y) ON DELETE SET DEFAULT)", "ON DELETE SET DEFAULT"},
 	} {
 		_, err := declareDevTableSchema(tc.source, nil)
 		var unsupported *sqlast.FeatureNotSupportedError
@@ -187,24 +189,41 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x', n INTEGER CHECK (n > 0))", nil, nil); err != nil {
 		t.Fatalf("preparer refused enforced DEFAULT/CHECK: %v", err)
 	}
-	// Both online DDL and provisioning accept single-column CREATE UNIQUE INDEX
-	// and refuse composite CREATE UNIQUE INDEX.
-	unique, err := sqlast.ParseStatement("CREATE UNIQUE INDEX i ON t (a)")
-	if err != nil {
-		t.Fatal(err)
+	// Both online DDL and provisioning accept 1..4-column exact scalar CREATE
+	// UNIQUE INDEX and refuse >4 columns or partial/INCLUDE/method unique indexes.
+	for _, ddl := range []string{
+		"CREATE UNIQUE INDEX i ON t (a)",
+		"CREATE UNIQUE INDEX i ON t (a, b)",
+		"CREATE UNIQUE INDEX i ON t (a, b, c, d)",
+	} {
+		unique, err := sqlast.ParseStatement(ddl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := gateway.ValidateClusterDDL(ddl, unique); err != nil {
+			t.Fatalf("online DDL refused %q: %v", ddl, err)
+		}
+		if err := sqldriver.ValidateClusterSchemaStatement(ddl, unique, sqldriver.ClusterSchemaProvisioning); err != nil {
+			t.Fatalf("provisioning refused %q: %v", ddl, err)
+		}
 	}
-	if err := gateway.ValidateClusterDDL("CREATE UNIQUE INDEX i ON t (a)", unique); err != nil {
-		t.Fatalf("online DDL refused a single-column UNIQUE index: %v", err)
+	fiveColUnique := &sqlast.Statement{
+		Kind: sqlast.KindCreateIndex,
+		CreateIndex: &sqlast.CreateIndexStmt{
+			Name:   "i",
+			Table:  "t",
+			Unique: true,
+			Paths: []*sqlast.PathExpr{
+				{Segments: []sqlast.Segment{{Key: "a"}}},
+				{Segments: []sqlast.Segment{{Key: "b"}}},
+				{Segments: []sqlast.Segment{{Key: "c"}}},
+				{Segments: []sqlast.Segment{{Key: "d"}}},
+				{Segments: []sqlast.Segment{{Key: "e"}}},
+			},
+		},
 	}
-	if err := sqldriver.ValidateClusterSchemaStatement("CREATE UNIQUE INDEX i ON t (a)", unique, sqldriver.ClusterSchemaProvisioning); err != nil {
-		t.Fatalf("provisioning refused a single-column UNIQUE index: %v", err)
-	}
-	compositeUnique, err := sqlast.ParseStatement("CREATE UNIQUE INDEX i ON t (a, b)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := gateway.ValidateClusterDDL("CREATE UNIQUE INDEX i ON t (a, b)", compositeUnique); err == nil {
-		t.Fatal("online DDL accepted composite CREATE UNIQUE INDEX")
+	if err := gateway.ValidateClusterDDL("CREATE UNIQUE INDEX i ON t (a, b, c, d, e)", fiveColUnique); err == nil {
+		t.Fatal("online DDL accepted 5-column CREATE UNIQUE INDEX")
 	}
 }
 
@@ -246,6 +265,100 @@ func TestDevTableSchemaInlineUniqueLowersToGlobalUniqueIndex(t *testing.T) {
 	}
 	if len(dedup.Indexes) != 1 {
 		t.Fatalf("expected deduplicated 1 index, got %q", dedup.Indexes)
+	}
+}
+
+func TestDevTableSchemaMultiColumnUniqueLoweringAndProofs(t *testing.T) {
+	source := `CREATE TABLE accounts (
+		id TEXT PRIMARY KEY,
+		tenant_id TEXT NOT NULL,
+		email TEXT NOT NULL,
+		a TEXT,
+		b TEXT,
+		c TEXT,
+		UNIQUE (tenant_id, email),
+		UNIQUE (a, b, c)
+	)`
+	table, err := declareDevTableSchema(source, nil)
+	if err != nil {
+		t.Fatalf("declareDevTableSchema: %v", err)
+	}
+	if len(table.Indexes) != 2 {
+		t.Fatalf("expected 2 synthesized multi-column unique indexes, got %q", table.Indexes)
+	}
+	// Re-declaring the lowered declaration must be strictly idempotent.
+	again, err := declareDevTable(table.CreateTable, table.Indexes, table.GlobalIndexes)
+	if err != nil || !sameDevTableDeclaration(table, again) {
+		t.Fatalf("redeclaration not idempotent: err=%v first=%+v second=%+v", err, table, again)
+	}
+	table.PlacementOrdinal = 9
+	schema, err := devTableSchemaOf(table)
+	if err != nil {
+		t.Fatalf("devTableSchemaOf: %v", err)
+	}
+	if len(schema.globals) != 2 ||
+		!slices.Equal(schema.globals[0].Paths, []string{"/tenant_id", "/email"}) ||
+		!slices.Equal(schema.globals[1].Paths, []string{"/a", "/b", "/c"}) {
+		t.Fatalf("globals = %+v", schema.globals)
+	}
+	relations := schema.globalRelations()
+	if len(relations) != 2 || relations[0].KeyArity != 2 || relations[1].KeyArity != 3 {
+		t.Fatalf("relations = %+v, want KeyArity 2 and 3", relations)
+	}
+	descriptors := schema.indexDescriptors(table)
+	if len(descriptors) != 2 ||
+		!slices.Equal(descriptors[0].Paths, []string{"/tenant_id", "/email"}) ||
+		!slices.Equal(descriptors[1].Paths, []string{"/a", "/b", "/c"}) {
+		t.Fatalf("descriptors = %+v", descriptors)
+	}
+
+	// Explicit multi-column CREATE UNIQUE INDEX deduplicates against UNIQUE (tenant_id, email).
+	dedup, err := declareDevTableSchema(
+		`CREATE TABLE accounts (id TEXT PRIMARY KEY, tenant_id TEXT, email TEXT, UNIQUE (tenant_id, email)); CREATE UNIQUE INDEX by_te ON accounts (tenant_id, email);`,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("dedup multi-column declareDevTableSchema: %v", err)
+	}
+	if len(dedup.Indexes) != 1 {
+		t.Fatalf("expected deduplicated 1 multi-column index, got %q", dedup.Indexes)
+	}
+
+	// Composite UNIQUE including PK (multi-tenant FK target pattern) is accepted.
+	withPK, err := declareDevTableSchema(
+		`CREATE TABLE parents (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, UNIQUE (id, tenant_id))`,
+		nil,
+	)
+	if err != nil || len(withPK.Indexes) != 1 {
+		t.Fatalf("composite UNIQUE (id, tenant_id): err=%v indexes=%q", err, withPK.Indexes)
+	}
+
+	// Full prepared RF3 member proof with 2-column and 3-column global unique indexes.
+	fixture := newDevIndexedTestFixture(t, source, nil)
+	live, err := buildDevPhysicalTableProvision(fixture.table, fixture.members, fixture.group, false)
+	if err != nil {
+		t.Fatalf("buildDevPhysicalTableProvision(live): %v", err)
+	}
+	sealed, err := buildDevPhysicalTableProvision(fixture.table, fixture.members, fixture.group, true)
+	if err != nil || !bytes.Equal(live, sealed) {
+		t.Fatalf("restart provision proof differs from prepared stores: %v", err)
+	}
+	addition, err := gateway.OpenReplicatedTableProvision(sealed)
+	if err != nil {
+		t.Fatalf("OpenReplicatedTableProvision: %v", err)
+	}
+	fxSchema, err := devTableSchemaOf(fixture.table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, global := range fxSchema.globals {
+		placement, ok := addition.Placement(global.Relation)
+		if !ok || !slices.Equal(placement.Columns, []string{global.Paths[0]}) {
+			t.Fatalf("relation %q placement=%+v ok=%t, want colocated single-column placement on %q", global.Relation, placement, ok, global.Paths[0])
+		}
+		if _, err := addition.CompileGlobalIndex(fixture.table.Table, global.Name); err != nil {
+			t.Fatalf("CompileGlobalIndex(%q): %v", global.Name, err)
+		}
 	}
 }
 
@@ -459,7 +572,7 @@ func TestDevIndexedTableWritersEmitExactDeterministicProofs(t *testing.T) {
 	}
 	for _, global := range schema.globals {
 		placement, ok := addition.Placement(global.Relation)
-		if !ok || placement.Distribution != distribution.DistributionName(table.Distribution) || !slices.Equal(placement.Columns, []string{global.Path}) {
+		if !ok || placement.Distribution != distribution.DistributionName(table.Distribution) || !slices.Equal(placement.Columns, []string{global.Paths[0]}) {
 			t.Fatalf("relation %q placement=%+v ok=%t", global.Relation, placement, ok)
 		}
 		if _, err := addition.CompileGlobalIndex(table.Table, global.Name); err != nil {

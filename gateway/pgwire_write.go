@@ -1018,7 +1018,7 @@ func distributedWriteCanBypassCatalogPrepareErr(parsed *sqlast.Statement, err er
 		return true
 	}
 	if parsed.Kind == sqlast.KindInsert && parsed.Insert != nil {
-		if parsed.Insert.ConflictTarget != nil {
+		if parsed.Insert.ConflictTarget != nil || len(parsed.Insert.ConflictTargets) != 0 {
 			var fns *sqlast.FeatureNotSupportedError
 			if errors.As(err, &fns) {
 				return true

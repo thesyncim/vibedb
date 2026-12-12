@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -38,22 +40,25 @@ func columnToJSONPointer(col string) string {
 	return "/" + col
 }
 
-func resolveParentRefColumn(snap *Snapshot, refTable, refCol string) (parentPKCol, resolvedRefCol string) {
-	parentPKCol = "id"
+func resolveParentPrimaryKeyColumn(snap *Snapshot, refTable string) string {
+	parentPKCol := "id"
 	if info, ok := snap.declaredTableInfo(refTable); ok && info.PrimaryKey != "" {
-		parentPKCol = unescapePointerColumn(info.PrimaryKey)
-	} else {
-		for _, prof := range snap.replicatedTableProfiles() {
-			if prof.Table == refTable && prof.PrimaryKey != "" {
-				parentPKCol = unescapePointerColumn(prof.PrimaryKey)
-				break
-			}
+		return unescapePointerColumn(info.PrimaryKey)
+	}
+	for _, prof := range snap.replicatedTableProfiles() {
+		if prof.Table == refTable && prof.PrimaryKey != "" {
+			return unescapePointerColumn(prof.PrimaryKey)
 		}
 	}
-	if refCol == "" {
-		refCol = parentPKCol
+	return parentPKCol
+}
+
+func resolveParentRefColumns(snap *Snapshot, refTable string, refCols []string) (parentPKCol string, resolvedRefCols []string) {
+	parentPKCol = resolveParentPrimaryKeyColumn(snap, refTable)
+	if len(refCols) == 0 {
+		return parentPKCol, []string{parentPKCol}
 	}
-	return parentPKCol, refCol
+	return parentPKCol, refCols
 }
 
 func childColumnRequired(snap *Snapshot, table, column string) bool {
@@ -70,10 +75,317 @@ func childColumnRequired(snap *Snapshot, table, column string) bool {
 	return false
 }
 
-// validateClusterForeignKeysAutocommit verifies that every non-NULL foreign
-// key value referenced by docs exists in its declared parent table before an
-// autocommit replicated INSERT or UPDATE commits. Uses batched IN-list lookups
-// so multi-row writes never issue N+1 RPCs.
+// ValidateClusterCreateTableForeignKeys verifies that every FOREIGN KEY on a
+// cluster CREATE TABLE references declared child columns, has matching column
+// arity (1..4), and—when the referenced parent table is self or already exists
+// in snap—targets a matching PRIMARY KEY or UNIQUE column tuple (order-independent,
+// matching PostgreSQL semantics).
+func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.CreateTableStmt) error {
+	if create == nil {
+		return nil
+	}
+	colSet := make(map[string]struct{}, len(create.Columns))
+	for i := range create.Columns {
+		if create.Columns[i].Path != nil {
+			colSet[string(create.Columns[i].Path.AppendPointer(nil))] = struct{}{}
+		}
+	}
+	selfUniqueSets := make([][]string, 0, 1+len(create.UniqueConstraints))
+	var selfPKPtr string
+	if len(create.PrimaryKey) == 1 && create.PrimaryKey[0] != nil {
+		selfPKPtr = string(create.PrimaryKey[0].AppendPointer(nil))
+		selfUniqueSets = append(selfUniqueSets, []string{selfPKPtr})
+	}
+	for i := range create.Columns {
+		if create.Columns[i].Unique && create.Columns[i].Path != nil {
+			selfUniqueSets = append(selfUniqueSets, []string{string(create.Columns[i].Path.AppendPointer(nil))})
+		}
+	}
+	for _, uq := range create.UniqueConstraints {
+		if len(uq) == 0 {
+			continue
+		}
+		ptrs := make([]string, 0, len(uq))
+		for _, p := range uq {
+			if p != nil {
+				ptrs = append(ptrs, string(p.AppendPointer(nil)))
+			}
+		}
+		if len(ptrs) == len(uq) {
+			selfUniqueSets = append(selfUniqueSets, ptrs)
+		}
+	}
+
+	validateOne := func(childPtrs []string, refTable string, refPtrs []string) error {
+		if len(childPtrs) < 1 || len(childPtrs) > 4 {
+			return fmt.Errorf("%w: foreign key must specify between 1 and 4 columns", sqldriver.ErrInvalidForeignKey)
+		}
+		if len(colSet) > 0 {
+			for _, cp := range childPtrs {
+				if _, exists := colSet[cp]; !exists {
+					return fmt.Errorf("%w: column %q referenced in foreign key constraint does not exist",
+						query.ErrUndefinedColumn, unescapePointerColumn(cp))
+				}
+			}
+		}
+		if len(refPtrs) > 0 && len(refPtrs) != len(childPtrs) {
+			return fmt.Errorf("%w: number of referencing (%d) and referenced (%d) columns do not match",
+				sqldriver.ErrInvalidForeignKey, len(childPtrs), len(refPtrs))
+		}
+		if strings.EqualFold(refTable, create.Table) {
+			targetPtrs := refPtrs
+			if len(targetPtrs) == 0 {
+				if selfPKPtr == "" || len(childPtrs) != 1 {
+					return fmt.Errorf("%w: referenced table %q has no matching primary key", sqldriver.ErrInvalidForeignKey, refTable)
+				}
+				targetPtrs = []string{selfPKPtr}
+			}
+			for _, uq := range selfUniqueSets {
+				if matchPointerSets(uq, targetPtrs) {
+					return nil
+				}
+			}
+			return fmt.Errorf("%w: there is no unique constraint matching given keys for referenced table %q",
+				sqldriver.ErrInvalidForeignKey, refTable)
+		}
+		if snap == nil {
+			return nil
+		}
+		if _, hasParent := snap.Placement(refTable); !hasParent {
+			return nil
+		}
+		targetPtrs := refPtrs
+		if len(targetPtrs) == 0 {
+			if len(childPtrs) != 1 {
+				return fmt.Errorf("%w: composite FOREIGN KEY referencing table %q must specify referenced columns",
+					sqldriver.ErrInvalidForeignKey, refTable)
+			}
+			targetPtrs = []string{columnToJSONPointer(resolveParentPrimaryKeyColumn(snap, refTable))}
+		}
+		if !snapshotTableHasUniqueBacking(snap, refTable, targetPtrs) {
+			return fmt.Errorf("%w: there is no unique constraint matching given keys for referenced table %q",
+				sqldriver.ErrInvalidForeignKey, refTable)
+		}
+		return nil
+	}
+
+	for i := range create.ForeignKeys {
+		fk := &create.ForeignKeys[i]
+		childPtrs := make([]string, 0, len(fk.Columns))
+		for _, p := range fk.Columns {
+			if p == nil {
+				return fmt.Errorf("%w: invalid foreign key column", sqldriver.ErrInvalidForeignKey)
+			}
+			childPtrs = append(childPtrs, string(p.AppendPointer(nil)))
+		}
+		refPtrs := make([]string, 0, len(fk.RefColumns))
+		for _, p := range fk.RefColumns {
+			if p == nil {
+				return fmt.Errorf("%w: invalid referenced column", sqldriver.ErrInvalidForeignKey)
+			}
+			refPtrs = append(refPtrs, string(p.AppendPointer(nil)))
+		}
+		if err := validateOne(childPtrs, fk.RefTable, refPtrs); err != nil {
+			return err
+		}
+	}
+	for i := range create.Columns {
+		col := &create.Columns[i]
+		if col.Path == nil {
+			continue
+		}
+		colPtr := string(col.Path.AppendPointer(nil))
+		if col.ForeignKey != nil {
+			refPtrs := make([]string, 0, len(col.ForeignKey.RefColumns))
+			for _, p := range col.ForeignKey.RefColumns {
+				if p == nil {
+					return fmt.Errorf("%w: invalid referenced column", sqldriver.ErrInvalidForeignKey)
+				}
+				refPtrs = append(refPtrs, string(p.AppendPointer(nil)))
+			}
+			if err := validateOne([]string{colPtr}, col.ForeignKey.RefTable, refPtrs); err != nil {
+				return err
+			}
+		} else if col.References != "" {
+			if err := validateOne([]string{colPtr}, col.References, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func snapshotTableHasUniqueBacking(snap *Snapshot, table string, targetPtrs []string) bool {
+	if snap == nil || len(targetPtrs) == 0 {
+		return false
+	}
+	pkPtr := columnToJSONPointer(resolveParentPrimaryKeyColumn(snap, table))
+	if len(targetPtrs) == 1 && targetPtrs[0] == pkPtr {
+		return true
+	}
+	indexes := snap.Indexes(table)
+	for ordinal := 0; ordinal < indexes.Len(); ordinal++ {
+		idx, ok := indexes.At(ordinal)
+		if !ok || !idx.Ready() || idx.Flags&IndexUnique == 0 {
+			continue
+		}
+		if matchPointerSets(idx.Paths[:idx.PathCount], targetPtrs) {
+			return true
+		}
+	}
+	for _, uq := range snap.declaredTableUniqueConstraints(table) {
+		if matchPointerSets(uq, targetPtrs) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkUniqueIndexDropForeignKeyDependency(
+	current *Snapshot,
+	table string,
+	dropped IndexDescriptor,
+	remaining []IndexDescriptor,
+) error {
+	if current == nil || dropped.Flags&IndexUnique == 0 {
+		return nil
+	}
+	refs := current.referencingForeignKeys(table)
+	if len(refs) == 0 {
+		return nil
+	}
+	pkPtr := columnToJSONPointer(resolveParentPrimaryKeyColumn(current, table))
+	for _, ref := range refs {
+		_, refCols := resolveParentRefColumns(current, table, ref.fk.RefColumns)
+		refPtrs := make([]string, len(refCols))
+		for i, col := range refCols {
+			refPtrs[i] = columnToJSONPointer(col)
+		}
+		if !matchPointerSets(dropped.Paths, refPtrs) {
+			continue
+		}
+		if len(refPtrs) == 1 && refPtrs[0] == pkPtr {
+			continue
+		}
+		stillBacked := false
+		for _, idx := range remaining {
+			if idx.Table == table && idx.Flags&IndexUnique != 0 && idx.Lifecycle == IndexReady &&
+				matchPointerSets(idx.Paths, refPtrs) {
+				stillBacked = true
+				break
+			}
+		}
+		if !stillBacked {
+			return fmt.Errorf("%w: cannot drop unique index %q on table %q because foreign key constraint %q on table %q depends on it",
+				sqldriver.ErrDependentObjects, dropped.Name, table, ref.fk.Name, ref.childTable)
+		}
+	}
+	return nil
+}
+
+func findReadyUniqueGlobalIndexForColumns(
+	snap *Snapshot,
+	table string,
+	refPtrs []string,
+) (GlobalIndexProgram, [4]int, bool) {
+	var perm [4]int
+	if snap == nil || len(refPtrs) == 0 || len(refPtrs) > 4 {
+		return GlobalIndexProgram{}, perm, false
+	}
+	indexes := snap.Indexes(table)
+	for ordinal := 0; ordinal < indexes.Len(); ordinal++ {
+		idx, ok := indexes.At(ordinal)
+		if !ok || !idx.Global() || !idx.Ready() || idx.Flags&IndexUnique == 0 || int(idx.PathCount) != len(refPtrs) {
+			continue
+		}
+		matched := true
+		for i := 0; i < int(idx.PathCount); i++ {
+			pos := slices.Index(refPtrs, idx.Paths[i])
+			if pos < 0 {
+				matched = false
+				break
+			}
+			perm[i] = pos
+		}
+		if !matched {
+			continue
+		}
+		prog, err := snap.CompileGlobalIndex(table, idx.Name)
+		if err != nil {
+			continue
+		}
+		return prog, perm, true
+	}
+	return GlobalIndexProgram{}, perm, false
+}
+
+// fkCompositeBatchLimit returns the maximum number of composite tuples to pack
+// into a single disjunction query so worst-case Cartesian expansion across
+// k columns remains within distribution.DefaultMaxCandidateMappings (256),
+// enabling global-index lookups without hitting ErrRouteExpansionLimit.
+func fkCompositeBatchLimit(arity int) int {
+	switch arity {
+	case 2:
+		return 16
+	case 3:
+		return 6
+	case 4:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func appendFKTuplePredicate(
+	sb *strings.Builder,
+	cols []string,
+	tuples [][]distribution.Scalar,
+) ([]shardservice.Param, error) {
+	if len(cols) == 1 {
+		params := make([]shardservice.Param, 0, len(tuples))
+		sb.WriteString(quoteSQLIdentifier(cols[0]))
+		sb.WriteString(" IN (")
+		for i, tup := range tuples {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			p, ok := scalarToShardParam(tup[0])
+			if !ok {
+				return nil, fmt.Errorf("unsupported FK scalar kind")
+			}
+			params = append(params, p)
+			sb.WriteByte('?')
+		}
+		sb.WriteByte(')')
+		return params, nil
+	}
+	params := make([]shardservice.Param, 0, len(tuples)*len(cols))
+	for i, tup := range tuples {
+		if i > 0 {
+			sb.WriteString(" OR ")
+		}
+		sb.WriteByte('(')
+		for j, col := range cols {
+			if j > 0 {
+				sb.WriteString(" AND ")
+			}
+			p, ok := scalarToShardParam(tup[j])
+			if !ok {
+				return nil, fmt.Errorf("unsupported FK scalar kind")
+			}
+			params = append(params, p)
+			sb.WriteString(quoteSQLIdentifier(col))
+			sb.WriteString(" = ?")
+		}
+		sb.WriteByte(')')
+	}
+	return params, nil
+}
+
+// validateClusterForeignKeysAutocommit verifies that every complete non-NULL
+// foreign key tuple (SQL MATCH SIMPLE) referenced by docs exists in its
+// declared parent table before an autocommit replicated INSERT or UPDATE
+// commits. Uses batched lookups so multi-row writes never issue N+1 RPCs.
 func (e *Executor) validateClusterForeignKeysAutocommit(
 	ctx context.Context,
 	snapshot *Snapshot,
@@ -88,48 +400,61 @@ func (e *Executor) validateClusterForeignKeysAutocommit(
 		return nil
 	}
 	for _, fk := range fks {
-		ptr, err := vibejson.CompilePointer(fk.Pointer)
-		if err != nil {
-			return fmt.Errorf("%w: invalid foreign key pointer %q", sqldriver.ErrForeignKeyViolation, fk.Pointer)
+		_, refCols := resolveParentRefColumns(snapshot, fk.RefTable, fk.RefColumns)
+		if len(fk.Pointers) == 0 || len(fk.Pointers) != len(refCols) {
+			return fmt.Errorf("%w: invalid foreign key column mapping on constraint %q of table %q",
+				sqldriver.ErrForeignKeyViolation, fk.Name, table)
 		}
-		_, refCol := resolveParentRefColumn(snapshot, fk.RefTable, fk.RefColumn)
-		distinct, params, err := extractDistinctFKValues(docs, ptr)
+		ptrs, err := compileFKPointers(fk.Pointers)
+		if err != nil {
+			return fmt.Errorf("%w: invalid foreign key pointer on constraint %q: %v",
+				sqldriver.ErrForeignKeyViolation, fk.Name, err)
+		}
+		distinct, tuples, err := extractDistinctFKTuples(docs, ptrs)
 		if err != nil {
 			return fmt.Errorf("%w: constraint %q on table %q: %v", sqldriver.ErrForeignKeyViolation, fk.Name, table, err)
 		}
 		if len(distinct) == 0 {
 			continue
 		}
-		var sb strings.Builder
-		sb.WriteString("SELECT ")
-		sb.WriteString(quoteSQLIdentifier(refCol))
-		sb.WriteString(" FROM ")
-		sb.WriteString(quoteSQLIdentifier(fk.RefTable))
-		sb.WriteString(" WHERE ")
-		sb.WriteString(quoteSQLIdentifier(refCol))
-		sb.WriteString(" IN (")
-		for i := range params {
-			if i > 0 {
-				sb.WriteByte(',')
-			}
-			sb.WriteByte('?')
+		found := make(map[string]struct{}, len(distinct))
+		batchSize := fkCompositeBatchLimit(len(refCols))
+		if batchSize == 0 || batchSize > len(tuples) {
+			batchSize = len(tuples)
 		}
-		sb.WriteByte(')')
-		res, err := e.executeReplicatedDMLRead(
-			ctx, snapshot, data,
-			Query{SQL: sb.String(), Params: params, Class: ClassBatch},
-			profile, uint64(len(params)+1), profile.MaxAggregateBytes, false, false,
-		)
-		if err != nil {
-			if isCatalogTableNotFound(err) {
-				return fmt.Errorf("%w: referenced table %q does not exist", sqldriver.ErrForeignKeyViolation, fk.RefTable)
+		for start := 0; start < len(tuples); start += batchSize {
+			end := min(start+batchSize, len(tuples))
+			chunk := tuples[start:end]
+			var sb strings.Builder
+			sb.WriteString("SELECT ")
+			for i, col := range refCols {
+				if i > 0 {
+					sb.WriteString(", ")
+				}
+				sb.WriteString(quoteSQLIdentifier(col))
 			}
-			return err
-		}
-		found := make(map[string]struct{}, len(res.Rows))
-		for _, row := range res.Rows {
-			if len(row) > 0 && !row[0].Null {
-				found[canonicalCellKey(row[0].Bytes)] = struct{}{}
+			sb.WriteString(" FROM ")
+			sb.WriteString(quoteSQLIdentifier(fk.RefTable))
+			sb.WriteString(" WHERE ")
+			params, predErr := appendFKTuplePredicate(&sb, refCols, chunk)
+			if predErr != nil {
+				return fmt.Errorf("%w: constraint %q on table %q: %v", sqldriver.ErrForeignKeyViolation, fk.Name, table, predErr)
+			}
+			res, queryErr := e.executeReplicatedDMLRead(
+				ctx, snapshot, data,
+				Query{SQL: sb.String(), Params: params, Class: ClassBatch},
+				profile, uint64(len(chunk)+1), profile.MaxAggregateBytes, false, false,
+			)
+			if queryErr != nil {
+				if isCatalogTableNotFound(queryErr) {
+					return fmt.Errorf("%w: referenced table %q does not exist", sqldriver.ErrForeignKeyViolation, fk.RefTable)
+				}
+				return queryErr
+			}
+			for _, row := range res.Rows {
+				if key, ok := rowToCanonicalTupleKey(row, len(refCols)); ok {
+					found[key] = struct{}{}
+				}
 			}
 		}
 		for _, key := range distinct {
@@ -158,29 +483,39 @@ func (e *Executor) validateClusterForeignKeysOnDeleteAutocommit(
 	if len(refs) == 0 || len(deletedScalars) == 0 {
 		return nil
 	}
-	pkParams := distinctScalarParams(deletedScalars)
-	if len(pkParams) == 0 {
+	pkTuples := distinctSingleScalarTuples(deletedScalars)
+	if len(pkTuples) == 0 {
 		return nil
 	}
 	for _, ref := range refs {
-		parentPKCol, refCol := resolveParentRefColumn(snapshot, parentTable, ref.fk.RefColumn)
-		var params []shardservice.Param
-		if refCol == parentPKCol {
-			params = pkParams
+		parentPKCol, refCols := resolveParentRefColumns(snapshot, parentTable, ref.fk.RefColumns)
+		if len(ref.fk.Columns) == 0 || len(ref.fk.Columns) != len(refCols) {
+			return fmt.Errorf("%w: invalid foreign key column mapping on constraint %q of table %q",
+				sqldriver.ErrForeignKeyViolation, ref.fk.Name, ref.childTable)
+		}
+		var tuples [][]distribution.Scalar
+		if len(refCols) == 1 && refCols[0] == parentPKCol {
+			tuples = pkTuples
 		} else if len(deletedDocs) == len(deletedScalars) && len(deletedDocs) > 0 {
-			refPtr, err := vibejson.CompilePointer(columnToJSONPointer(refCol))
+			refPtrs, err := compileFKColumnPointers(refCols)
 			if err != nil {
 				return err
 			}
-			_, extracted, err := extractDistinctFKValues(deletedDocs, refPtr)
+			_, extracted, err := extractDistinctFKTuples(deletedDocs, refPtrs)
 			if err != nil {
 				return err
 			}
-			params = extracted
+			tuples = extracted
 		} else {
+			pkParams := distinctScalarParams(deletedScalars)
 			var lookup strings.Builder
 			lookup.WriteString("SELECT ")
-			lookup.WriteString(quoteSQLIdentifier(refCol))
+			for i, col := range refCols {
+				if i > 0 {
+					lookup.WriteString(", ")
+				}
+				lookup.WriteString(quoteSQLIdentifier(col))
+			}
 			lookup.WriteString(" FROM ")
 			lookup.WriteString(quoteSQLIdentifier(parentTable))
 			lookup.WriteString(" WHERE ")
@@ -203,46 +538,25 @@ func (e *Executor) validateClusterForeignKeysOnDeleteAutocommit(
 			}
 			seen := make(map[string]struct{}, len(parentRes.Rows))
 			for _, row := range parentRes.Rows {
-				if len(row) == 0 || row[0].Null {
+				tup, key, ok := rowToScalarTuple(row, len(refCols))
+				if !ok {
 					continue
 				}
-				k := canonicalCellKey(row[0].Bytes)
-				if _, dup := seen[k]; dup {
+				if _, dup := seen[key]; dup {
 					continue
 				}
-				if p, ok := cellToShardParam(row[0]); ok {
-					seen[k] = struct{}{}
-					params = append(params, p)
-				}
+				seen[key] = struct{}{}
+				tuples = append(tuples, tup)
 			}
 		}
-		if len(params) == 0 {
+		if len(tuples) == 0 {
 			continue
 		}
-		var sb strings.Builder
-		sb.WriteString("SELECT ")
-		sb.WriteString(quoteSQLIdentifier(unescapePointerColumn(ref.childPK)))
-		sb.WriteString(" FROM ")
-		sb.WriteString(quoteSQLIdentifier(ref.childTable))
-		sb.WriteString(" WHERE ")
-		sb.WriteString(quoteSQLIdentifier(ref.fk.Column))
-		sb.WriteString(" IN (")
-		for i := range params {
-			if i > 0 {
-				sb.WriteByte(',')
-			}
-			sb.WriteByte('?')
-		}
-		sb.WriteString(") LIMIT 1")
-		res, err := e.executeReplicatedDMLRead(
-			ctx, snapshot, data,
-			Query{SQL: sb.String(), Params: params, Class: ClassBatch},
-			profile, 1, profile.MaxAggregateBytes, true, false,
-		)
+		hasMatch, err := e.checkAutocommitReferencingChildren(ctx, snapshot, data, ref, tuples, profile)
 		if err != nil {
 			return err
 		}
-		if len(res.Rows) > 0 {
+		if hasMatch {
 			switch ref.fk.OnDelete {
 			case sqlast.ReferentialCascade, sqlast.ReferentialSetNull:
 				// Autocommit cross-table CASCADE/SET NULL runs transparently
@@ -260,7 +574,7 @@ func (e *Executor) validateClusterForeignKeysOnDeleteAutocommit(
 }
 
 // validateClusterForeignKeysOnUpdateAutocommit enforces referential integrity
-// when an autocommit UPDATE modifies a parent column referenced by child tables.
+// when an autocommit UPDATE modifies parent columns referenced by child tables.
 func (e *Executor) validateClusterForeignKeysOnUpdateAutocommit(
 	ctx context.Context,
 	snapshot *Snapshot,
@@ -274,8 +588,12 @@ func (e *Executor) validateClusterForeignKeysOnUpdateAutocommit(
 		return nil
 	}
 	for _, ref := range refs {
-		_, refCol := resolveParentRefColumn(snapshot, parentTable, ref.fk.RefColumn)
-		refPtr, err := vibejson.CompilePointer(columnToJSONPointer(refCol))
+		_, refCols := resolveParentRefColumns(snapshot, parentTable, ref.fk.RefColumns)
+		if len(ref.fk.Columns) == 0 || len(ref.fk.Columns) != len(refCols) {
+			return fmt.Errorf("%w: invalid foreign key column mapping on constraint %q of table %q",
+				sqldriver.ErrForeignKeyViolation, ref.fk.Name, ref.childTable)
+		}
+		refPtrs, err := compileFKColumnPointers(refCols)
 		if err != nil {
 			return err
 		}
@@ -283,28 +601,39 @@ func (e *Executor) validateClusterForeignKeysOnUpdateAutocommit(
 		if ref.fk.OnUpdate == sqlast.ReferentialNoAction {
 			newKeys = make(map[string]struct{}, len(updates))
 			for _, u := range updates {
-				if newVal, ok, extErr := extractScalarAtPointer(u.newDoc, refPtr); extErr == nil && ok {
-					newKeys[canonicalScalarKey(newVal)] = struct{}{}
+				if newTuple, ok, extErr := extractScalarTuple(u.newDoc, refPtrs); extErr == nil && ok {
+					if key, kErr := canonicalScalarTupleKey(newTuple); kErr == nil {
+						newKeys[key] = struct{}{}
+					}
 				}
 			}
 		}
 		seenOld := make(map[string]struct{}, len(updates))
-		params := make([]shardservice.Param, 0, len(updates))
+		tuples := make([][]distribution.Scalar, 0, len(updates))
 		for _, u := range updates {
-			oldVal, oldFound, extErr := extractScalarAtPointer(u.oldDoc, refPtr)
+			oldTuple, oldFound, extErr := extractScalarTuple(u.oldDoc, refPtrs)
 			if extErr != nil {
 				return extErr
 			}
 			if !oldFound {
 				continue
 			}
-			oldKey := canonicalScalarKey(oldVal)
-			newVal, newFound, extErr := extractScalarAtPointer(u.newDoc, refPtr)
+			oldKey, kErr := canonicalScalarTupleKey(oldTuple)
+			if kErr != nil {
+				return kErr
+			}
+			newTuple, newFound, extErr := extractScalarTuple(u.newDoc, refPtrs)
 			if extErr != nil {
 				return extErr
 			}
-			if newFound && canonicalScalarKey(newVal) == oldKey {
-				continue
+			if newFound {
+				newKey, nkErr := canonicalScalarTupleKey(newTuple)
+				if nkErr != nil {
+					return nkErr
+				}
+				if newKey == oldKey {
+					continue
+				}
 			}
 			if newKeys != nil {
 				if _, stillPresent := newKeys[oldKey]; stillPresent {
@@ -314,40 +643,17 @@ func (e *Executor) validateClusterForeignKeysOnUpdateAutocommit(
 			if _, dup := seenOld[oldKey]; dup {
 				continue
 			}
-			p, ok := scalarToShardParam(oldVal)
-			if !ok {
-				continue
-			}
 			seenOld[oldKey] = struct{}{}
-			params = append(params, p)
+			tuples = append(tuples, oldTuple)
 		}
-		if len(params) == 0 {
+		if len(tuples) == 0 {
 			continue
 		}
-		var sb strings.Builder
-		sb.WriteString("SELECT ")
-		sb.WriteString(quoteSQLIdentifier(unescapePointerColumn(ref.childPK)))
-		sb.WriteString(" FROM ")
-		sb.WriteString(quoteSQLIdentifier(ref.childTable))
-		sb.WriteString(" WHERE ")
-		sb.WriteString(quoteSQLIdentifier(ref.fk.Column))
-		sb.WriteString(" IN (")
-		for i := range params {
-			if i > 0 {
-				sb.WriteByte(',')
-			}
-			sb.WriteByte('?')
-		}
-		sb.WriteString(") LIMIT 1")
-		res, err := e.executeReplicatedDMLRead(
-			ctx, snapshot, data,
-			Query{SQL: sb.String(), Params: params, Class: ClassBatch},
-			profile, 1, profile.MaxAggregateBytes, true, false,
-		)
+		hasMatch, err := e.checkAutocommitReferencingChildren(ctx, snapshot, data, ref, tuples, profile)
 		if err != nil {
 			return err
 		}
-		if len(res.Rows) > 0 {
+		if hasMatch {
 			switch ref.fk.OnUpdate {
 			case sqlast.ReferentialCascade, sqlast.ReferentialSetNull:
 				return fmt.Errorf("%w: update or delete on table %q violates foreign key constraint %q on table %q (cross-table ON UPDATE %s requires distributed transactions)",
@@ -361,9 +667,51 @@ func (e *Executor) validateClusterForeignKeysOnUpdateAutocommit(
 	return nil
 }
 
-// validateClusterForeignKeysInteractive verifies every non-NULL FK value on
-// docs inside an active DistributedTxSession (seeing uncommitted parent rows
-// written earlier in the same BEGIN...COMMIT transaction!).
+func (e *Executor) checkAutocommitReferencingChildren(
+	ctx context.Context,
+	snapshot *Snapshot,
+	data *ReplicatedExecutor,
+	ref referencingClusterFK,
+	tuples [][]distribution.Scalar,
+	profile Profile,
+) (bool, error) {
+	batchSize := fkCompositeBatchLimit(len(ref.fk.Columns))
+	if batchSize == 0 || batchSize > len(tuples) {
+		batchSize = len(tuples)
+	}
+	for start := 0; start < len(tuples); start += batchSize {
+		end := min(start+batchSize, len(tuples))
+		chunk := tuples[start:end]
+		var sb strings.Builder
+		sb.WriteString("SELECT ")
+		sb.WriteString(quoteSQLIdentifier(unescapePointerColumn(ref.childPK)))
+		sb.WriteString(" FROM ")
+		sb.WriteString(quoteSQLIdentifier(ref.childTable))
+		sb.WriteString(" WHERE ")
+		params, predErr := appendFKTuplePredicate(&sb, ref.fk.Columns, chunk)
+		if predErr != nil {
+			return false, predErr
+		}
+		sb.WriteString(" LIMIT 1")
+		res, err := e.executeReplicatedDMLRead(
+			ctx, snapshot, data,
+			Query{SQL: sb.String(), Params: params, Class: ClassBatch},
+			profile, 1, profile.MaxAggregateBytes, true, false,
+		)
+		if err != nil {
+			return false, err
+		}
+		if len(res.Rows) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// validateClusterForeignKeysInteractive verifies every complete non-NULL FK
+// tuple (SQL MATCH SIMPLE) on docs inside an active DistributedTxSession
+// (seeing uncommitted parent rows written earlier in the same BEGIN...COMMIT
+// transaction!).
 func (s *DistributedTxSession) validateClusterForeignKeysInteractive(
 	ctx context.Context,
 	snap *Snapshot,
@@ -376,21 +724,27 @@ func (s *DistributedTxSession) validateClusterForeignKeysInteractive(
 		return nil
 	}
 	for _, fk := range fks {
-		ptr, err := vibejson.CompilePointer(fk.Pointer)
-		if err != nil {
-			return fmt.Errorf("%w: invalid foreign key pointer %q", sqldriver.ErrForeignKeyViolation, fk.Pointer)
+		parentPKCol, refCols := resolveParentRefColumns(snap, fk.RefTable, fk.RefColumns)
+		if len(fk.Pointers) == 0 || len(fk.Pointers) != len(refCols) {
+			return fmt.Errorf("%w: invalid foreign key column mapping on constraint %q of table %q",
+				sqldriver.ErrForeignKeyViolation, fk.Name, table)
 		}
-		distinct, scalars, err := extractDistinctFKScalars(docs, ptr)
+		ptrs, err := compileFKPointers(fk.Pointers)
+		if err != nil {
+			return fmt.Errorf("%w: invalid foreign key pointer on constraint %q: %v",
+				sqldriver.ErrForeignKeyViolation, fk.Name, err)
+		}
+		distinct, tuples, err := extractDistinctFKTuples(docs, ptrs)
 		if err != nil {
 			return fmt.Errorf("%w: constraint %q on table %q: %v", sqldriver.ErrForeignKeyViolation, fk.Name, table, err)
 		}
 		if len(distinct) == 0 {
 			continue
 		}
-		parentPKCol, refCol := resolveParentRefColumn(snap, fk.RefTable, fk.RefColumn)
 		parentPKPtr := columnToJSONPointer(parentPKCol)
-		if refCol == parentPKCol && s.tableShardedByPrimaryKey(snap, fk.RefTable, parentPKPtr) {
-			for i, scalar := range scalars {
+		if len(refCols) == 1 && refCols[0] == parentPKCol && s.tableShardedByPrimaryKey(snap, fk.RefTable, parentPKPtr) {
+			for _, tup := range tuples {
+				scalar := tup[0]
 				pkStr, ok := scalarToDistributedPKString(scalar)
 				if !ok {
 					return fmt.Errorf("%w: constraint %q on table %q: invalid key value", sqldriver.ErrForeignKeyViolation, fk.Name, table)
@@ -405,17 +759,52 @@ func (s *DistributedTxSession) validateClusterForeignKeysInteractive(
 				}
 				if !found {
 					return fmt.Errorf("%w: insert or update on table %q violates foreign key constraint %q referencing %q (%s)",
-						sqldriver.ErrForeignKeyViolation, table, fk.Name, fk.RefTable, distinct[i])
+						sqldriver.ErrForeignKeyViolation, table, fk.Name, fk.RefTable, formatScalarTuple(tup))
 				}
 			}
 			continue
 		}
-		// Non-PK referenced column (e.g. a parent UNIQUE column) or non-PK-sharded
-		// parent: scan the parent table through s.txn so uncommitted rows staged
-		// earlier in this transaction are visible.
-		refPtr, err := vibejson.CompilePointer(columnToJSONPointer(refCol))
+		refPtrStrings := make([]string, len(refCols))
+		for i, col := range refCols {
+			refPtrStrings[i] = columnToJSONPointer(col)
+		}
+		// Fast path: when the parent table has a READY unique global index
+		// matching refCols (1..4 columns, any column order), perform O(1)
+		// point lookups through s.txn so both committed RF3 shards and
+		// uncommitted RYOW writes are observed with SSI read protection.
+		if prog, perm, hasIdx := findReadyUniqueGlobalIndexForColumns(snap, fk.RefTable, refPtrStrings); hasIdx {
+			var (
+				ws       GlobalIndexWorkspace
+				indexKey [4]distribution.Scalar
+			)
+			arity := len(refCols)
+			for _, tup := range tuples {
+				for i := 0; i < arity; i++ {
+					indexKey[i] = tup[perm[i]]
+				}
+				route, routeErr := prog.RouteKey(indexKey[:arity], &ws)
+				if routeErr != nil {
+					return fmt.Errorf("%w: referenced table %q: %v", sqldriver.ErrForeignKeyViolation, fk.RefTable, routeErr)
+				}
+				idxGroupID := DistributedShardGroupID(prog.indexSpec.Name, route.IndexTarget.Shard)
+				gidxKey := EncodeDistributedGlobalIndexKey(fk.RefTable, prog.metadata.Name, route.KeyTuple)
+				_, found, readErr := s.txn.Read(ctx, idxGroupID, gidxKey)
+				if readErr != nil {
+					return wrapDistributedTxError(readErr)
+				}
+				if !found {
+					return fmt.Errorf("%w: insert or update on table %q violates foreign key constraint %q referencing %q (%s)",
+						sqldriver.ErrForeignKeyViolation, table, fk.Name, fk.RefTable, formatScalarTuple(tup))
+				}
+			}
+			continue
+		}
+		// Fallback for parent tables without a ready unique global index: scan
+		// the parent table through s.txn so uncommitted rows staged earlier in
+		// this transaction are visible.
+		refPtrs, err := compileFKPointers(refPtrStrings)
 		if err != nil {
-			return fmt.Errorf("%w: invalid referenced column %q on table %q", sqldriver.ErrForeignKeyViolation, refCol, fk.RefTable)
+			return fmt.Errorf("%w: invalid referenced columns on table %q: %v", sqldriver.ErrForeignKeyViolation, fk.RefTable, err)
 		}
 		parentRows, scanErr := s.scanTable(ctx, snap, fk.RefTable)
 		if scanErr != nil {
@@ -427,16 +816,18 @@ func (s *DistributedTxSession) validateClusterForeignKeysInteractive(
 		}
 		found := make(map[string]struct{}, len(parentRows))
 		for _, row := range parentRows {
-			val, ok, extErr := extractScalarAtPointer(row.doc, refPtr)
+			tup, ok, extErr := extractScalarTuple(row.doc, refPtrs)
 			if extErr != nil || !ok {
 				continue
 			}
-			found[canonicalScalarKey(val)] = struct{}{}
+			if key, kErr := canonicalScalarTupleKey(tup); kErr == nil {
+				found[key] = struct{}{}
+			}
 		}
-		for _, key := range distinct {
+		for i, key := range distinct {
 			if _, ok := found[key]; !ok {
 				return fmt.Errorf("%w: insert or update on table %q violates foreign key constraint %q referencing %q (%s)",
-					sqldriver.ErrForeignKeyViolation, table, fk.Name, fk.RefTable, key)
+					sqldriver.ErrForeignKeyViolation, table, fk.Name, fk.RefTable, formatScalarTuple(tuples[i]))
 			}
 		}
 	}
@@ -462,12 +853,16 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 		return nil
 	}
 	for _, ref := range refs {
-		_, refCol := resolveParentRefColumn(snap, parentTable, ref.fk.RefColumn)
-		refPtr, err := vibejson.CompilePointer(columnToJSONPointer(refCol))
+		_, refCols := resolveParentRefColumns(snap, parentTable, ref.fk.RefColumns)
+		if len(ref.fk.Pointers) == 0 || len(ref.fk.Pointers) != len(refCols) {
+			return fmt.Errorf("%w: invalid foreign key column mapping on constraint %q of table %q",
+				sqldriver.ErrForeignKeyViolation, ref.fk.Name, ref.childTable)
+		}
+		refPtrs, err := compileFKColumnPointers(refCols)
 		if err != nil {
 			return err
 		}
-		deletedKeys, _, err := extractDistinctFKScalars(deletedDocs, refPtr)
+		deletedKeys, _, err := extractDistinctFKTuples(deletedDocs, refPtrs)
 		if err != nil {
 			return err
 		}
@@ -478,7 +873,7 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 		for _, k := range deletedKeys {
 			deletedSet[k] = struct{}{}
 		}
-		ptr, err := vibejson.CompilePointer(ref.fk.Pointer)
+		childPtrs, err := compileFKPointers(ref.fk.Pointers)
 		if err != nil {
 			return err
 		}
@@ -489,21 +884,35 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 		}
 		var matched []distributedCandidateRow
 		for _, row := range candidates {
-			val, found, extErr := extractScalarAtPointer(row.doc, ptr)
+			tup, found, extErr := extractScalarTuple(row.doc, childPtrs)
 			if extErr != nil || !found {
 				continue
 			}
-			if _, hit := deletedSet[canonicalScalarKey(val)]; hit {
+			key, kErr := canonicalScalarTupleKey(tup)
+			if kErr != nil {
+				continue
+			}
+			if _, hit := deletedSet[key]; hit {
 				matched = append(matched, row)
 			}
 		}
 		if len(matched) == 0 {
 			continue
 		}
+		childGlobalIndexes, gIdxErr := compileTableGlobalIndexes(snap, ref.childTable)
+		if gIdxErr != nil {
+			return gIdxErr
+		}
 		switch ref.fk.OnDelete {
 		case sqlast.ReferentialCascade:
+			var gidxWS GlobalIndexWorkspace
 			childDeletedDocs := make([][]byte, 0, len(matched))
 			for _, row := range matched {
+				if len(childGlobalIndexes) > 0 {
+					if err := s.stageGlobalIndexDelete(ctx, ref.childTable, childGlobalIndexes, row.doc, &gidxWS); err != nil {
+						return err
+					}
+				}
 				if err := s.txn.Delete(ctx, row.groupID, row.key); err != nil {
 					return wrapDistributedTxError(err)
 				}
@@ -513,16 +922,20 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 				return err
 			}
 		case sqlast.ReferentialSetNull:
-			if childColumnRequired(snap, ref.childTable, ref.fk.Column) {
-				return fmt.Errorf("%w: null value in column %q of relation %q violates not-null constraint",
-					store.ErrSchemaViolation, ref.fk.Column, ref.childTable)
+			nullAssign := make([]sqlast.UpdateAssignment, len(ref.fk.Columns))
+			for i, col := range ref.fk.Columns {
+				if childColumnRequired(snap, ref.childTable, col) {
+					return fmt.Errorf("%w: null value in column %q of relation %q violates not-null constraint",
+						store.ErrSchemaViolation, col, ref.childTable)
+				}
+				nullAssign[i] = sqlast.UpdateAssignment{
+					Column: col,
+					Value:  sqlast.Operand{Kind: sqlast.OperandNull},
+				}
 			}
-			nullAssign := []sqlast.UpdateAssignment{{
-				Column: ref.fk.Column,
-				Value:  sqlast.Operand{Kind: sqlast.OperandNull},
-			}}
 			childConstraints := snap.declaredTableConstraints(ref.childTable)
 			childUpdates := make([]parentUpdateDocs, 0, len(matched))
+			stagedUpdates := make([]stagedRowUpdate, 0, len(matched))
 			for _, row := range matched {
 				patched, err := sqldriver.ApplyColumnAssignments(row.doc, nullAssign, nil, childMaxDoc)
 				if err != nil {
@@ -538,15 +951,35 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 				if err != nil {
 					return err
 				}
+				_, newPK, pkErr := extractDistributedPrimaryKey(patched, childPKPtr)
+				if pkErr != nil {
+					return pkErr
+				}
+				if newPK != row.pk {
+					return sqldriver.ErrUpdatePrimaryKey
+				}
+				if childConstraints.HasSchema() {
+					if err := childConstraints.ValidateSchema(patched, childMaxDoc); err != nil {
+						return err
+					}
+				}
 				if childConstraints.HasChecks() {
 					if err := childConstraints.ValidateCheck(patched); err != nil {
 						return err
 					}
 				}
-				if err := s.txn.Put(ctx, row.groupID, row.key, patched); err != nil {
+				stagedUpdates = append(stagedUpdates, stagedRowUpdate{row: row, newDoc: patched})
+				childUpdates = append(childUpdates, parentUpdateDocs{oldDoc: row.doc, newDoc: patched})
+			}
+			if len(childGlobalIndexes) > 0 {
+				if err := s.stageGlobalIndexUpdates(ctx, ref.childTable, childGlobalIndexes, stagedUpdates); err != nil {
+					return err
+				}
+			}
+			for _, u := range stagedUpdates {
+				if err := s.txn.Put(ctx, u.row.groupID, u.row.key, u.newDoc); err != nil {
 					return wrapDistributedTxError(err)
 				}
-				childUpdates = append(childUpdates, parentUpdateDocs{oldDoc: row.doc, newDoc: patched})
 			}
 			if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, ref.childTable, childUpdates, depth+1); err != nil {
 				return err
@@ -560,12 +993,12 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnDeleteInteractive(
 }
 
 type parentRefChange struct {
-	newScalar distribution.Scalar
-	newFound  bool
+	newScalars []distribution.Scalar
+	newPresent []bool
 }
 
 // enforceClusterForeignKeysOnUpdateInteractive enforces RESTRICT, NO ACTION,
-// CASCADE, and SET NULL when a parent table's referenced column changes inside
+// CASCADE, and SET NULL when a parent table's referenced columns change inside
 // an active interactive distributed transaction.
 func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 	ctx context.Context,
@@ -583,8 +1016,12 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 		return nil
 	}
 	for _, ref := range refs {
-		_, refCol := resolveParentRefColumn(snap, parentTable, ref.fk.RefColumn)
-		refPtr, err := vibejson.CompilePointer(columnToJSONPointer(refCol))
+		_, refCols := resolveParentRefColumns(snap, parentTable, ref.fk.RefColumns)
+		if len(ref.fk.Pointers) == 0 || len(ref.fk.Pointers) != len(refCols) {
+			return fmt.Errorf("%w: invalid foreign key column mapping on constraint %q of table %q",
+				sqldriver.ErrForeignKeyViolation, ref.fk.Name, ref.childTable)
+		}
+		refPtrs, err := compileFKColumnPointers(refCols)
 		if err != nil {
 			return err
 		}
@@ -592,39 +1029,50 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 		if ref.fk.OnUpdate == sqlast.ReferentialNoAction {
 			newKeySet = make(map[string]struct{}, len(updates))
 			for _, u := range updates {
-				if nv, ok, extErr := extractScalarAtPointer(u.newDoc, refPtr); extErr == nil && ok {
-					newKeySet[canonicalScalarKey(nv)] = struct{}{}
+				if nv, ok, extErr := extractScalarTuple(u.newDoc, refPtrs); extErr == nil && ok {
+					if key, kErr := canonicalScalarTupleKey(nv); kErr == nil {
+						newKeySet[key] = struct{}{}
+					}
 				}
 			}
 		}
 		changes := make(map[string]parentRefChange, len(updates))
 		for _, u := range updates {
-			oldVal, oldFound, extErr := extractScalarAtPointer(u.oldDoc, refPtr)
+			oldTuple, oldFound, extErr := extractScalarTuple(u.oldDoc, refPtrs)
 			if extErr != nil {
 				return extErr
 			}
 			if !oldFound {
 				continue
 			}
-			oldKey := canonicalScalarKey(oldVal)
-			newVal, newFound, extErr := extractScalarAtPointer(u.newDoc, refPtr)
+			oldKey, kErr := canonicalScalarTupleKey(oldTuple)
+			if kErr != nil {
+				return kErr
+			}
+			newScalars, newPresent, allNewPresent, extErr := extractScalarTupleParts(u.newDoc, refPtrs)
 			if extErr != nil {
 				return extErr
 			}
-			if newFound && canonicalScalarKey(newVal) == oldKey {
-				continue
+			if allNewPresent {
+				newKey, nkErr := canonicalScalarTupleKey(newScalars)
+				if nkErr != nil {
+					return nkErr
+				}
+				if newKey == oldKey {
+					continue
+				}
 			}
 			if newKeySet != nil {
 				if _, stillPresent := newKeySet[oldKey]; stillPresent {
 					continue
 				}
 			}
-			changes[oldKey] = parentRefChange{newScalar: newVal, newFound: newFound}
+			changes[oldKey] = parentRefChange{newScalars: newScalars, newPresent: newPresent}
 		}
 		if len(changes) == 0 {
 			continue
 		}
-		ptr, err := vibejson.CompilePointer(ref.fk.Pointer)
+		childPtrs, err := compileFKPointers(ref.fk.Pointers)
 		if err != nil {
 			return err
 		}
@@ -639,41 +1087,51 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 		}
 		var matched []matchedChildUpdate
 		for _, row := range candidates {
-			val, found, extErr := extractScalarAtPointer(row.doc, ptr)
+			tup, found, extErr := extractScalarTuple(row.doc, childPtrs)
 			if extErr != nil || !found {
 				continue
 			}
-			if change, hit := changes[canonicalScalarKey(val)]; hit {
+			key, kErr := canonicalScalarTupleKey(tup)
+			if kErr != nil {
+				continue
+			}
+			if change, hit := changes[key]; hit {
 				matched = append(matched, matchedChildUpdate{row: row, change: change})
 			}
 		}
 		if len(matched) == 0 {
 			continue
 		}
+		childGlobalIndexes, gIdxErr := compileTableGlobalIndexes(snap, ref.childTable)
+		if gIdxErr != nil {
+			return gIdxErr
+		}
 		switch ref.fk.OnUpdate {
 		case sqlast.ReferentialCascade:
 			childConstraints := snap.declaredTableConstraints(ref.childTable)
 			childUpdates := make([]parentUpdateDocs, 0, len(matched))
+			stagedUpdates := make([]stagedRowUpdate, 0, len(matched))
+			var childNewDocs [][]byte
 			for _, m := range matched {
-				var op sqlast.Operand
-				if !m.change.newFound {
-					if childColumnRequired(snap, ref.childTable, ref.fk.Column) {
-						return fmt.Errorf("%w: null value in column %q of relation %q violates not-null constraint",
-							store.ErrSchemaViolation, ref.fk.Column, ref.childTable)
+				assign := make([]sqlast.UpdateAssignment, len(ref.fk.Columns))
+				for j, col := range ref.fk.Columns {
+					var op sqlast.Operand
+					if !m.change.newPresent[j] {
+						if childColumnRequired(snap, ref.childTable, col) {
+							return fmt.Errorf("%w: null value in column %q of relation %q violates not-null constraint",
+								store.ErrSchemaViolation, col, ref.childTable)
+						}
+						op = sqlast.Operand{Kind: sqlast.OperandNull}
+					} else {
+						var ok bool
+						op, ok = scalarToUpdateOperand(m.change.newScalars[j])
+						if !ok {
+							return fmt.Errorf("%w: unsupported cascaded foreign key value on %q.%q",
+								sqldriver.ErrForeignKeyViolation, ref.childTable, col)
+						}
 					}
-					op = sqlast.Operand{Kind: sqlast.OperandNull}
-				} else {
-					var ok bool
-					op, ok = scalarToUpdateOperand(m.change.newScalar)
-					if !ok {
-						return fmt.Errorf("%w: unsupported cascaded foreign key value on %q.%q",
-							sqldriver.ErrForeignKeyViolation, ref.childTable, ref.fk.Column)
-					}
+					assign[j] = sqlast.UpdateAssignment{Column: col, Value: op}
 				}
-				assign := []sqlast.UpdateAssignment{{
-					Column: ref.fk.Column,
-					Value:  op,
-				}}
 				patched, err := sqldriver.ApplyColumnAssignments(m.row.doc, assign, nil, childMaxDoc)
 				if err != nil {
 					return err
@@ -695,30 +1153,55 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 				if newPK != m.row.pk {
 					return sqldriver.ErrUpdatePrimaryKey
 				}
+				if childConstraints.HasSchema() {
+					if err := childConstraints.ValidateSchema(patched, childMaxDoc); err != nil {
+						return err
+					}
+				}
 				if childConstraints.HasChecks() {
 					if err := childConstraints.ValidateCheck(patched); err != nil {
 						return err
 					}
 				}
-				if err := s.txn.Put(ctx, m.row.groupID, m.row.key, patched); err != nil {
+				stagedUpdates = append(stagedUpdates, stagedRowUpdate{row: m.row, newDoc: patched})
+				childUpdates = append(childUpdates, parentUpdateDocs{oldDoc: m.row.doc, newDoc: patched})
+				if len(childConstraints.ForeignKeys()) > 1 {
+					childNewDocs = append(childNewDocs, patched)
+				}
+			}
+			if len(childGlobalIndexes) > 0 {
+				if err := s.stageGlobalIndexUpdates(ctx, ref.childTable, childGlobalIndexes, stagedUpdates); err != nil {
+					return err
+				}
+			}
+			for _, u := range stagedUpdates {
+				if err := s.txn.Put(ctx, u.row.groupID, u.row.key, u.newDoc); err != nil {
 					return wrapDistributedTxError(err)
 				}
-				childUpdates = append(childUpdates, parentUpdateDocs{oldDoc: m.row.doc, newDoc: patched})
+			}
+			if len(childNewDocs) > 0 {
+				if err := s.validateClusterForeignKeysInteractive(ctx, snap, ref.childTable, childNewDocs); err != nil {
+					return err
+				}
 			}
 			if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, ref.childTable, childUpdates, depth+1); err != nil {
 				return err
 			}
 		case sqlast.ReferentialSetNull:
-			if childColumnRequired(snap, ref.childTable, ref.fk.Column) {
-				return fmt.Errorf("%w: null value in column %q of relation %q violates not-null constraint",
-					store.ErrSchemaViolation, ref.fk.Column, ref.childTable)
+			nullAssign := make([]sqlast.UpdateAssignment, len(ref.fk.Columns))
+			for i, col := range ref.fk.Columns {
+				if childColumnRequired(snap, ref.childTable, col) {
+					return fmt.Errorf("%w: null value in column %q of relation %q violates not-null constraint",
+						store.ErrSchemaViolation, col, ref.childTable)
+				}
+				nullAssign[i] = sqlast.UpdateAssignment{
+					Column: col,
+					Value:  sqlast.Operand{Kind: sqlast.OperandNull},
+				}
 			}
-			nullAssign := []sqlast.UpdateAssignment{{
-				Column: ref.fk.Column,
-				Value:  sqlast.Operand{Kind: sqlast.OperandNull},
-			}}
 			childConstraints := snap.declaredTableConstraints(ref.childTable)
 			childUpdates := make([]parentUpdateDocs, 0, len(matched))
+			stagedUpdates := make([]stagedRowUpdate, 0, len(matched))
 			for _, m := range matched {
 				patched, err := sqldriver.ApplyColumnAssignments(m.row.doc, nullAssign, nil, childMaxDoc)
 				if err != nil {
@@ -734,15 +1217,35 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 				if err != nil {
 					return err
 				}
+				_, newPK, pkErr := extractDistributedPrimaryKey(patched, childPKPtr)
+				if pkErr != nil {
+					return pkErr
+				}
+				if newPK != m.row.pk {
+					return sqldriver.ErrUpdatePrimaryKey
+				}
+				if childConstraints.HasSchema() {
+					if err := childConstraints.ValidateSchema(patched, childMaxDoc); err != nil {
+						return err
+					}
+				}
 				if childConstraints.HasChecks() {
 					if err := childConstraints.ValidateCheck(patched); err != nil {
 						return err
 					}
 				}
-				if err := s.txn.Put(ctx, m.row.groupID, m.row.key, patched); err != nil {
+				stagedUpdates = append(stagedUpdates, stagedRowUpdate{row: m.row, newDoc: patched})
+				childUpdates = append(childUpdates, parentUpdateDocs{oldDoc: m.row.doc, newDoc: patched})
+			}
+			if len(childGlobalIndexes) > 0 {
+				if err := s.stageGlobalIndexUpdates(ctx, ref.childTable, childGlobalIndexes, stagedUpdates); err != nil {
+					return err
+				}
+			}
+			for _, u := range stagedUpdates {
+				if err := s.txn.Put(ctx, u.row.groupID, u.row.key, u.newDoc); err != nil {
 					return wrapDistributedTxError(err)
 				}
-				childUpdates = append(childUpdates, parentUpdateDocs{oldDoc: m.row.doc, newDoc: patched})
 			}
 			if err := s.enforceClusterForeignKeysOnUpdateInteractive(ctx, snap, ref.childTable, childUpdates, depth+1); err != nil {
 				return err
@@ -753,6 +1256,26 @@ func (s *DistributedTxSession) enforceClusterForeignKeysOnUpdateInteractive(
 		}
 	}
 	return nil
+}
+
+func compileFKPointers(ptrs []string) ([]vibejson.CompiledPointer, error) {
+	compiled := make([]vibejson.CompiledPointer, len(ptrs))
+	for i, p := range ptrs {
+		cp, err := vibejson.CompilePointer(p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid pointer %q: %w", p, err)
+		}
+		compiled[i] = cp
+	}
+	return compiled, nil
+}
+
+func compileFKColumnPointers(cols []string) ([]vibejson.CompiledPointer, error) {
+	ptrs := make([]string, len(cols))
+	for i, col := range cols {
+		ptrs[i] = columnToJSONPointer(col)
+	}
+	return compileFKPointers(ptrs)
 }
 
 func distinctScalarParams(scalars []distribution.Scalar) []shardservice.Param {
@@ -771,30 +1294,76 @@ func distinctScalarParams(scalars []distribution.Scalar) []shardservice.Param {
 	return params
 }
 
-func cellToShardParam(cell shardservice.Cell) (shardservice.Param, bool) {
+func distinctSingleScalarTuples(scalars []distribution.Scalar) [][]distribution.Scalar {
+	seen := make(map[string]struct{}, len(scalars))
+	tuples := make([][]distribution.Scalar, 0, len(scalars))
+	for _, s := range scalars {
+		tup := []distribution.Scalar{s}
+		k, err := canonicalScalarTupleKey(tup)
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		tuples = append(tuples, tup)
+	}
+	return tuples
+}
+
+func cellToDistributionScalar(cell shardservice.Cell) (distribution.Scalar, bool) {
 	if cell.Null || len(cell.Bytes) == 0 {
-		return shardservice.Param{}, false
+		return distribution.Scalar{}, false
 	}
 	val := vibejson.RawValue{Src: cell.Bytes}
 	switch val.Kind() {
 	case jsondoc.String:
 		if text, ok := val.StringBytes(); ok {
-			return shardservice.StringParam(string(text)), true
+			return distribution.NewString(string(text)), true
 		}
 		decoded, ok, err := val.AppendText(nil)
 		if err != nil || !ok {
-			return shardservice.Param{}, false
+			return distribution.Scalar{}, false
 		}
-		return shardservice.StringParam(string(decoded)), true
+		return distribution.NewString(string(decoded)), true
 	case jsondoc.Number:
 		raw, ok := val.NumberText()
 		if !ok {
-			return shardservice.Param{}, false
+			return distribution.Scalar{}, false
 		}
-		return shardservice.NumberParam(raw), true
+		scalar, err := distribution.NewNumber(raw)
+		if err != nil {
+			return distribution.Scalar{}, false
+		}
+		return scalar, true
 	default:
-		return shardservice.Param{}, false
+		return distribution.Scalar{}, false
 	}
+}
+
+func rowToScalarTuple(row []shardservice.Cell, arity int) ([]distribution.Scalar, string, bool) {
+	if len(row) < arity || arity == 0 {
+		return nil, "", false
+	}
+	tup := make([]distribution.Scalar, arity)
+	for i := 0; i < arity; i++ {
+		s, ok := cellToDistributionScalar(row[i])
+		if !ok {
+			return nil, "", false
+		}
+		tup[i] = s
+	}
+	key, err := canonicalScalarTupleKey(tup)
+	if err != nil {
+		return nil, "", false
+	}
+	return tup, key, true
+}
+
+func rowToCanonicalTupleKey(row []shardservice.Cell, arity int) (string, bool) {
+	_, key, ok := rowToScalarTuple(row, arity)
+	return key, ok
 }
 
 func scalarToUpdateOperand(s distribution.Scalar) (sqlast.Operand, bool) {
@@ -810,98 +1379,127 @@ func scalarToUpdateOperand(s distribution.Scalar) (sqlast.Operand, bool) {
 	}
 }
 
-func extractDistinctFKValues(docs [][]byte, ptr vibejson.CompiledPointer) ([]string, []shardservice.Param, error) {
+func extractDistinctFKTuples(docs [][]byte, ptrs []vibejson.CompiledPointer) ([]string, [][]distribution.Scalar, error) {
 	seen := make(map[string]struct{}, len(docs))
 	distinct := make([]string, 0, len(docs))
-	params := make([]shardservice.Param, 0, len(docs))
+	tuples := make([][]distribution.Scalar, 0, len(docs))
 	for _, doc := range docs {
-		scalar, found, err := extractScalarAtPointer(doc, ptr)
+		tup, complete, err := extractScalarTuple(doc, ptrs)
 		if err != nil {
 			return nil, nil, err
 		}
-		if !found {
+		if !complete {
 			continue
 		}
-		p, ok := scalarToShardParam(scalar)
-		if !ok {
-			return nil, nil, fmt.Errorf("unsupported FK scalar kind")
+		k, err := canonicalScalarTupleKey(tup)
+		if err != nil {
+			return nil, nil, err
 		}
-		k := canonicalScalarKey(scalar)
 		if _, dup := seen[k]; dup {
 			continue
 		}
 		seen[k] = struct{}{}
 		distinct = append(distinct, k)
-		params = append(params, p)
+		tuples = append(tuples, tup)
 	}
-	return distinct, params, nil
+	return distinct, tuples, nil
 }
 
-func extractDistinctFKScalars(docs [][]byte, ptr vibejson.CompiledPointer) ([]string, []distribution.Scalar, error) {
-	seen := make(map[string]struct{}, len(docs))
-	distinct := make([]string, 0, len(docs))
-	scalars := make([]distribution.Scalar, 0, len(docs))
-	for _, doc := range docs {
-		scalar, found, err := extractScalarAtPointer(doc, ptr)
-		if err != nil {
-			return nil, nil, err
-		}
-		if !found {
-			continue
-		}
-		k := canonicalScalarKey(scalar)
-		if _, dup := seen[k]; dup {
-			continue
-		}
-		seen[k] = struct{}{}
-		distinct = append(distinct, k)
-		scalars = append(scalars, scalar)
-	}
-	return distinct, scalars, nil
-}
-
-func extractScalarAtPointer(doc []byte, ptr vibejson.CompiledPointer) (distribution.Scalar, bool, error) {
+func extractScalarTuple(doc []byte, ptrs []vibejson.CompiledPointer) ([]distribution.Scalar, bool, error) {
 	var stackEntries [64]vibejson.IndexEntry
 	entries := stackEntries[:]
 	idx, err := vibejson.BuildIndex(doc, entries)
 	if errors.Is(err, jsondoc.ErrIndexFull) {
 		needed, reqErr := vibejson.RequiredIndexEntries(doc)
 		if reqErr != nil {
-			return distribution.Scalar{}, false, reqErr
+			return nil, false, reqErr
 		}
 		entries = make([]vibejson.IndexEntry, needed)
 		idx, err = vibejson.BuildIndex(doc, entries)
 	}
 	if err != nil {
-		return distribution.Scalar{}, false, err
+		return nil, false, err
 	}
-	node, found, err := idx.Root().PointerCompiled(ptr)
-	if err != nil || !found || node.Raw().IsNull() {
-		return distribution.Scalar{}, false, nil
+	root := idx.Root()
+	var stackVals [4]distribution.Scalar
+	var vals []distribution.Scalar
+	if len(ptrs) <= len(stackVals) {
+		vals = stackVals[:len(ptrs)]
+	} else {
+		vals = make([]distribution.Scalar, len(ptrs))
 	}
-	val := node.Raw()
+	for i, ptr := range ptrs {
+		node, found, pErr := root.PointerCompiled(ptr)
+		if pErr != nil || !found || node.Raw().IsNull() {
+			return nil, false, nil
+		}
+		scalar, sErr := rawValueToFKScalar(node.Raw())
+		if sErr != nil {
+			return nil, false, sErr
+		}
+		vals[i] = scalar
+	}
+	return slices.Clone(vals), true, nil
+}
+
+func extractScalarTupleParts(doc []byte, ptrs []vibejson.CompiledPointer) ([]distribution.Scalar, []bool, bool, error) {
+	var stackEntries [64]vibejson.IndexEntry
+	entries := stackEntries[:]
+	idx, err := vibejson.BuildIndex(doc, entries)
+	if errors.Is(err, jsondoc.ErrIndexFull) {
+		needed, reqErr := vibejson.RequiredIndexEntries(doc)
+		if reqErr != nil {
+			return nil, nil, false, reqErr
+		}
+		entries = make([]vibejson.IndexEntry, needed)
+		idx, err = vibejson.BuildIndex(doc, entries)
+	}
+	if err != nil {
+		return nil, nil, false, err
+	}
+	root := idx.Root()
+	scalars := make([]distribution.Scalar, len(ptrs))
+	present := make([]bool, len(ptrs))
+	allPresent := true
+	for i, ptr := range ptrs {
+		node, found, pErr := root.PointerCompiled(ptr)
+		if pErr != nil || !found || node.Raw().IsNull() {
+			allPresent = false
+			continue
+		}
+		scalar, sErr := rawValueToFKScalar(node.Raw())
+		if sErr != nil {
+			return nil, nil, false, sErr
+		}
+		scalars[i] = scalar
+		present[i] = true
+	}
+	return scalars, present, allPresent, nil
+}
+
+func rawValueToFKScalar(val vibejson.RawValue) (distribution.Scalar, error) {
 	switch val.Kind() {
 	case jsondoc.String:
 		if text, ok := val.StringBytes(); ok {
-			return distribution.NewString(string(text)), true, nil
+			return distribution.NewString(string(text)), nil
 		}
 		decoded, ok, decErr := val.AppendText(nil)
 		if decErr != nil || !ok {
-			return distribution.Scalar{}, false, fmt.Errorf("invalid string foreign key value")
+			return distribution.Scalar{}, fmt.Errorf("invalid string foreign key value")
 		}
-		return distribution.NewString(string(decoded)), true, nil
+		return distribution.NewString(string(decoded)), nil
 	case jsondoc.Number:
 		raw, ok := val.NumberText()
 		if !ok {
-			return distribution.Scalar{}, false, fmt.Errorf("invalid numeric foreign key value")
+			return distribution.Scalar{}, fmt.Errorf("invalid numeric foreign key value")
 		}
 		scalar, numErr := distribution.NewNumber(raw)
 		if numErr != nil {
-			return distribution.Scalar{}, false, numErr
+			return distribution.Scalar{}, numErr
 		}
-		return scalar, true, nil
+		return scalar, nil
 	default:
-		return distribution.Scalar{}, false, fmt.Errorf("foreign key column must hold a string or number scalar")
+		return distribution.Scalar{}, fmt.Errorf("foreign key column must hold a string or number scalar")
 	}
 }
 
@@ -943,8 +1541,23 @@ func canonicalScalarKey(s distribution.Scalar) string {
 	}
 }
 
-func canonicalCellKey(raw []byte) string {
-	return string(raw)
+func canonicalScalarTupleKey(scalars []distribution.Scalar) (string, error) {
+	encoded, err := distribution.CurrentTupleCodec.AppendTuple(nil, scalars)
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
+}
+
+func formatScalarTuple(scalars []distribution.Scalar) string {
+	if len(scalars) == 1 {
+		return canonicalScalarKey(scalars[0])
+	}
+	parts := make([]string, len(scalars))
+	for i, s := range scalars {
+		parts[i] = canonicalScalarKey(s)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func isCatalogTableNotFound(err error) bool {

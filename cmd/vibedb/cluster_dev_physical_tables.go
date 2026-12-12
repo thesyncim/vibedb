@@ -512,7 +512,7 @@ func buildDevPhysicalTableProvision(table devTableProvision, members []devCluste
 	// until a split partitions both by their own key points.
 	placements := []distribution.TablePlacement{{Table: table.Table, Distribution: name, Columns: []string{table.PrimaryKey}}}
 	for _, global := range schema.globals {
-		placements = append(placements, distribution.TablePlacement{Table: global.Relation, Distribution: name, Columns: []string{global.Path}})
+		placements = append(placements, distribution.TablePlacement{Table: global.Relation, Distribution: name, Columns: []string{global.Paths[0]}})
 	}
 	rangeID, lineage, forwarding := deriveDevLogicalRangeAuthority(group, name, "all", route.digest)
 	addition, err := gateway.NewSnapshotWithReplicatedTableMetadata(distribution.ClusterConfig{

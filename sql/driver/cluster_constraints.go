@@ -13,16 +13,16 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
-// ClusterForeignKey describes a single-column FOREIGN KEY declared on a
+// ClusterForeignKey describes a 1-to-4-column FOREIGN KEY declared on a
 // replicated cluster table.
 type ClusterForeignKey struct {
-	Name      string
-	Column    string
-	Pointer   string
-	RefTable  string
-	RefColumn string
-	OnDelete  vibesql.ReferentialAction
-	OnUpdate  vibesql.ReferentialAction
+	Name       string
+	Columns    []string
+	Pointers   []string
+	RefTable   string
+	RefColumns []string
+	OnDelete   vibesql.ReferentialAction
+	OnUpdate   vibesql.ReferentialAction
 }
 
 // ClusterTableConstraints holds compiled DEFAULT, SERIAL/IDENTITY, GENERATED
@@ -60,12 +60,15 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	var fields []schemaFieldMeta
 	var checks []string
 	var fks []ClusterForeignKey
-	seenFKs := make(map[ClusterForeignKey]struct{})
+	seenFKs := make(map[string]struct{})
 	addFK := func(fk ClusterForeignKey) {
-		if _, dup := seenFKs[fk]; dup {
+		sig := fk.Name + "\x00" + strings.Join(fk.Pointers, "\x01") + "\x00" +
+			fk.RefTable + "\x00" + strings.Join(fk.RefColumns, "\x01") + "\x00" +
+			fk.OnDelete.String() + "\x00" + fk.OnUpdate.String()
+		if _, dup := seenFKs[sig]; dup {
 			return
 		}
-		seenFKs[fk] = struct{}{}
+		seenFKs[sig] = struct{}{}
 		fks = append(fks, fk)
 	}
 	var autoPaths map[string]struct{}
@@ -130,14 +133,13 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 				fields = append(fields, f)
 			}
 			if col.ForeignKey != nil {
-				addFK(clusterFKFromDef(ct.Table, colName, ptr, col.ForeignKey))
+				addFK(clusterFKFromDef(ct.Table, []string{colName}, []string{ptr}, col.ForeignKey))
 			} else if col.References != "" {
 				addFK(ClusterForeignKey{
-					Name:      ct.Table + "_" + colName + "_fkey",
-					Column:    colName,
-					Pointer:   ptr,
-					RefTable:  col.References,
-					RefColumn: "",
+					Name:     ct.Table + "_" + colName + "_fkey",
+					Columns:  []string{colName},
+					Pointers: []string{ptr},
+					RefTable: col.References,
 				})
 			}
 		}
@@ -146,10 +148,22 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		}
 	}
 	for _, fkDef := range ct.ForeignKeys {
-		if len(fkDef.Columns) == 1 && fkDef.Columns[0] != nil {
-			ptr := string(fkDef.Columns[0].AppendPointer(nil))
-			colName := strings.TrimPrefix(ptr, "/")
-			addFK(clusterFKFromDef(ct.Table, colName, ptr, &fkDef))
+		if len(fkDef.Columns) >= 1 && len(fkDef.Columns) <= 4 {
+			cols := make([]string, 0, len(fkDef.Columns))
+			ptrs := make([]string, 0, len(fkDef.Columns))
+			valid := true
+			for _, colPath := range fkDef.Columns {
+				if colPath == nil {
+					valid = false
+					break
+				}
+				ptr := string(colPath.AppendPointer(nil))
+				ptrs = append(ptrs, ptr)
+				cols = append(cols, strings.TrimPrefix(ptr, "/"))
+			}
+			if valid {
+				addFK(clusterFKFromDef(ct.Table, cols, ptrs, &fkDef))
+			}
 		}
 	}
 	for _, chkSQL := range ct.CheckSQLs {
@@ -199,23 +213,28 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	}, nil
 }
 
-func clusterFKFromDef(table, colName, ptr string, def *vibesql.ForeignKeyDef) ClusterForeignKey {
+func clusterFKFromDef(table string, cols, ptrs []string, def *vibesql.ForeignKeyDef) ClusterForeignKey {
 	name := def.Name
 	if name == "" {
-		name = table + "_" + colName + "_fkey"
+		name = table + "_" + strings.Join(cols, "_") + "_fkey"
 	}
-	refCol := ""
-	if len(def.RefColumns) == 1 && def.RefColumns[0] != nil {
-		refCol = strings.TrimPrefix(string(def.RefColumns[0].AppendPointer(nil)), "/")
+	var refCols []string
+	if len(def.RefColumns) > 0 {
+		refCols = make([]string, 0, len(def.RefColumns))
+		for _, p := range def.RefColumns {
+			if p != nil {
+				refCols = append(refCols, strings.TrimPrefix(string(p.AppendPointer(nil)), "/"))
+			}
+		}
 	}
 	return ClusterForeignKey{
-		Name:      name,
-		Column:    colName,
-		Pointer:   ptr,
-		RefTable:  def.RefTable,
-		RefColumn: refCol,
-		OnDelete:  def.OnDelete,
-		OnUpdate:  def.OnUpdate,
+		Name:       name,
+		Columns:    cols,
+		Pointers:   ptrs,
+		RefTable:   def.RefTable,
+		RefColumns: refCols,
+		OnDelete:   def.OnDelete,
+		OnUpdate:   def.OnUpdate,
 	}
 }
 
@@ -241,7 +260,7 @@ func (c *ClusterTableConstraints) HasAutoValueFor(pointer string) bool {
 	return ok
 }
 
-// ForeignKeys returns all declared single-column FOREIGN KEY constraints.
+// ForeignKeys returns all declared FOREIGN KEY constraints.
 func (c *ClusterTableConstraints) ForeignKeys() []ClusterForeignKey {
 	if c == nil {
 		return nil
@@ -523,8 +542,40 @@ func validateClusterForeignKeyDef(text string, fk *vibesql.ForeignKeyDef) error 
 	refuse := func(reason string) error {
 		return vibesql.NewFeatureNotSupportedError(text, fk.Pos, reason)
 	}
-	if len(fk.Columns) > 1 || len(fk.RefColumns) > 1 {
-		return refuse("composite FOREIGN KEY constraints are not supported on the cluster endpoint: only single-column foreign keys are supported")
+	if len(fk.Columns) > 4 || len(fk.RefColumns) > 4 {
+		return refuse("FOREIGN KEY constraints on the cluster endpoint support at most 4 columns")
+	}
+	if len(fk.Columns) > 1 && len(fk.RefColumns) == 0 {
+		return fmt.Errorf("%w: composite FOREIGN KEY referencing table %q must specify referenced columns", ErrInvalidForeignKey, fk.RefTable)
+	}
+	if len(fk.RefColumns) > 0 && len(fk.Columns) > 0 && len(fk.Columns) != len(fk.RefColumns) {
+		return fmt.Errorf("%w: number of referencing (%d) and referenced (%d) columns do not match", ErrInvalidForeignKey, len(fk.Columns), len(fk.RefColumns))
+	}
+	if len(fk.Columns) > 1 {
+		seen := make(map[string]struct{}, len(fk.Columns))
+		for _, p := range fk.Columns {
+			if p == nil {
+				return fmt.Errorf("%w: invalid foreign key column", ErrInvalidForeignKey)
+			}
+			ptr := string(p.AppendPointer(nil))
+			if _, dup := seen[ptr]; dup {
+				return fmt.Errorf("%w: duplicate column %q in foreign key", ErrInvalidForeignKey, ptr)
+			}
+			seen[ptr] = struct{}{}
+		}
+	}
+	if len(fk.RefColumns) > 1 {
+		seen := make(map[string]struct{}, len(fk.RefColumns))
+		for _, p := range fk.RefColumns {
+			if p == nil {
+				return fmt.Errorf("%w: invalid referenced column", ErrInvalidForeignKey)
+			}
+			ptr := string(p.AppendPointer(nil))
+			if _, dup := seen[ptr]; dup {
+				return fmt.Errorf("%w: duplicate referenced column %q in foreign key", ErrInvalidForeignKey, ptr)
+			}
+			seen[ptr] = struct{}{}
+		}
 	}
 	if fk.OnDelete == vibesql.ReferentialSetDefault {
 		return refuse("FOREIGN KEY ... ON DELETE SET DEFAULT is not supported on the cluster endpoint")

@@ -274,11 +274,16 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 			return err
 		}
 	}
-	if stmt.Kind == sqlast.KindInsert && stmt.Insert.ConflictTarget != nil {
+	if stmt.Kind == sqlast.KindInsert && (stmt.Insert.ConflictTarget != nil || len(stmt.Insert.ConflictTargets) != 0) {
 		if entry, replicated := s.replicatedTableAtBytes(byteview.Bytes(plan.table)); replicated {
 			profile, ok := s.replicatedTableProfileAt(entry)
-			if !ok || !bytes.Equal(stmt.Insert.ConflictTarget.AppendPointer(nil), []byte(profile.PrimaryKey)) {
-				return sqlast.NewFeatureNotSupportedError(source, stmt.Insert.ConflictTarget.Pos,
+			if !ok || len(stmt.Insert.ConflictTargets) > 1 || stmt.Insert.ConflictTarget == nil ||
+				!bytes.Equal(stmt.Insert.ConflictTarget.AppendPointer(nil), []byte(profile.PrimaryKey)) {
+				pos := stmt.Insert.OnConflictPos
+				if stmt.Insert.ConflictTarget != nil {
+					pos = stmt.Insert.ConflictTarget.Pos
+				}
+				return sqlast.NewFeatureNotSupportedError(source, pos,
 					"ON CONFLICT target must be the declared primary key")
 			}
 		}
