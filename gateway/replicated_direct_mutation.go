@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -12,7 +13,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const directMutationIdentityDomain = "vibedb/direct-mutation/request\x00"
@@ -46,12 +46,20 @@ type ReplicatedDirectMutationResult struct {
 	Duplicate    bool
 }
 
+const (
+	directMutationFingerprintHeaderBytes = len(directMutationFingerprintDomain) + sha256.Size + sha256.Size
+	directMutationFingerprintStackBytes  = 512
+)
+
 // directMutationEncodeWorkspace owns every bounded temporary needed to build
 // one direct command. It is deliberately caller-owned and not concurrency-safe:
 // request lanes reserve one workspace before entering the hot path.
 type directMutationEncodeWorkspace struct {
-	control  [distributedtxn.MaxSingleTargetControlBytes]byte
-	digester replication.TransactionMutationDigester
+	control           [distributedtxn.MaxSingleTargetControlBytes]byte
+	digester          replication.TransactionMutationDigester
+	fingerprintHasher hash.Hash
+	fingerprintHeader [directMutationFingerprintHeaderBytes]byte
+	fingerprintDigest replication.Digest
 }
 
 const directMutationMaxPoolCommandBytes = 64 << 10
@@ -164,7 +172,10 @@ func appendReplicatedDirectMutationCommand(
 	dst []byte,
 	request ReplicatedDirectMutation,
 ) ([]byte, distributedtxn.ReplicatedCommand, error) {
-	return appendReplicatedDirectMutationCommandPrepared(dst, nil, request)
+	ws := directMutationWorkspacePool.Get().(*directMutationPoolWorkspace)
+	out, control, err := appendReplicatedDirectMutationCommandPrepared(dst, &ws.encode, request)
+	directMutationWorkspacePool.Put(ws)
+	return out, control, err
 }
 
 // appendReplicatedDirectMutationCommandPrepared encodes one direct mutation
@@ -236,7 +247,11 @@ func appendReplicatedDirectMutationCommandPrepared(
 	outer.AuthorityClass = replication.CommandAuthorityMembershipStableData
 	outer.Transaction = controlBytes
 	outer.Batches = target.Batches
-	outer.Fingerprint = directMutationFingerprint(keyDigest, request.RequestDigest, controlBytes)
+	if workspace != nil {
+		outer.Fingerprint = workspace.fingerprint(keyDigest, request.RequestDigest, controlBytes)
+	} else {
+		outer.Fingerprint = directMutationFingerprint(keyDigest, request.RequestDigest, controlBytes)
+	}
 	dst, err = replication.AppendCommand(dst, outer)
 	if err != nil {
 		return dst, distributedtxn.ReplicatedCommand{}, fmt.Errorf("gateway: encode direct command: %w", errors.Join(err, ErrReplicatedTransaction))
@@ -263,17 +278,61 @@ func directMutationAuthorityDigest(
 	return distributedtxn.Digest(sha256.Sum256(framed[:]))
 }
 
+func (workspace *directMutationEncodeWorkspace) fingerprint(
+	key requestledger.Digest,
+	request replication.Digest,
+	control []byte,
+) replication.Digest {
+	if len(control) <= directMutationFingerprintStackBytes-directMutationFingerprintHeaderBytes {
+		return directMutationFingerprintStack(key, request, control)
+	}
+	if workspace.fingerprintHasher == nil {
+		workspace.fingerprintHasher = sha256.New()
+	} else {
+		workspace.fingerprintHasher.Reset()
+	}
+	at := copy(workspace.fingerprintHeader[:], directMutationFingerprintDomain)
+	at += copy(workspace.fingerprintHeader[at:], key[:])
+	copy(workspace.fingerprintHeader[at:], request[:])
+	h := workspace.fingerprintHasher
+	_, _ = h.Write(workspace.fingerprintHeader[:])
+	_, _ = h.Write(control)
+	h.Sum(workspace.fingerprintDigest[:0])
+	return workspace.fingerprintDigest
+}
+
+func directMutationFingerprintStack(
+	key requestledger.Digest,
+	request replication.Digest,
+	control []byte,
+) replication.Digest {
+	var framed [directMutationFingerprintStackBytes]byte
+	at := copy(framed[:], directMutationFingerprintDomain)
+	at += copy(framed[at:], key[:])
+	at += copy(framed[at:], request[:])
+	at += copy(framed[at:], control)
+	return replication.Digest(sha256.Sum256(framed[:at]))
+}
+
 func directMutationFingerprint(
 	key requestledger.Digest,
 	request replication.Digest,
 	control []byte,
 ) replication.Digest {
-	hash := sha256.New()
-	_, _ = hash.Write(byteview.Bytes(directMutationFingerprintDomain))
-	_, _ = hash.Write(key[:])
-	_, _ = hash.Write(request[:])
-	_, _ = hash.Write(control)
-	var digest replication.Digest
-	hash.Sum(digest[:0])
+	if len(control) <= directMutationFingerprintStackBytes-directMutationFingerprintHeaderBytes {
+		return directMutationFingerprintStack(key, request, control)
+	}
+	ws := requestDigestStreamPool.Get().(*requestDigestStreamWorkspace)
+	h := ws.hasher
+	h.Reset()
+	at := copy(ws.buf[:], directMutationFingerprintDomain)
+	at += copy(ws.buf[at:], key[:])
+	at += copy(ws.buf[at:], request[:])
+	_, _ = h.Write(ws.buf[:at])
+	_, _ = h.Write(control)
+	h.Sum(ws.digest[:0])
+	digest := ws.digest
+	h.Reset()
+	requestDigestStreamPool.Put(ws)
 	return digest
 }

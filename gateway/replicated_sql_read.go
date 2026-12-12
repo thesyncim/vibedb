@@ -129,7 +129,7 @@ func validateReplicatedSQLBatchReadRequest(
 	// Semantic analysis happens only after the complete batch passed physical
 	// admission above. In particular, neither parsing nor catalog access can be
 	// amplified with an oversized parameter-type vector.
-	if err := validateTypedQueries(ctx, request.Queries); err != nil {
+	if err := validateTypedQueriesSemantic(ctx, request.Queries); err != nil {
 		return err
 	}
 	return nil
