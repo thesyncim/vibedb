@@ -454,3 +454,161 @@ func mustSnapshotRaw(t *testing.T, c *Collection, key string) ([]byte, bool) {
 	}
 	return append([]byte(nil), raw.Bytes()...), true
 }
+
+func TestUpdateCollectionsCoalescedMixedOpsAndRollback(t *testing.T) {
+	schema, err := CompileSchema(SchemaDefinition{
+		Root: SchemaObject,
+		Fields: []SchemaField{
+			{Path: "/tag", Types: SchemaString, Required: true},
+			{Path: "/v", Types: SchemaInteger, Required: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompileSchema: %v", err)
+	}
+
+	for _, shapeTapes := range []bool{false, true} {
+		name := "classic"
+		if shapeTapes {
+			name = "shape"
+		}
+		t.Run(name, func(t *testing.T) {
+			var db Database
+			c1, err := db.CreateCollection("items", Options{
+				ChunkDocuments: 4,
+				ShapeTapes:     shapeTapes,
+				Postings:       true,
+				ValueDict:      true,
+				Schema:         schema,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c2, err := db.CreateCollection("audit", Options{ChunkDocuments: 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c1.CreateIndex(IndexDefinition{Name: "by_tag", Paths: []string{"/tag"}}); err != nil {
+				t.Fatal(err)
+			}
+			// Seed 6 rows across 2 chunks (chunk 0 full [k0..k3], chunk 1 partial [k4..k5]).
+			for i := range 6 {
+				if _, err := c1.Put(fmt.Sprintf("k%d", i), fmt.Appendf(nil, `{"tag":"t%d","v":%d}`, i%2, i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Coalesced batch: delete k0 & k1 in chunk 0, overwrite k2 in chunk 0,
+			// insert n0 & n1 (reusing k0 & k1 slots in chunk 0!), empty chunk 1
+			// by deleting k4 & k5, and insert n2 & n3 & n4 (allocating new slots).
+			if err := UpdateCollections([]*Collection{c1, c2}, func(b *DatabaseBatch) error {
+				ib, err := b.Collection("items")
+				if err != nil {
+					return err
+				}
+				ab, err := b.Collection("audit")
+				if err != nil {
+					return err
+				}
+				for _, k := range []string{"k0", "k1", "k4", "k5", "absent"} {
+					if err := ib.Delete(k); err != nil {
+						return err
+					}
+				}
+				if err := ib.Put("k2", []byte(`{"tag":"updated","v":20}`)); err != nil {
+					return err
+				}
+				for i := range 5 {
+					if err := ib.Put(fmt.Sprintf("n%d", i), fmt.Appendf(nil, `{"tag":"new","v":%d}`, 100+i)); err != nil {
+						return err
+					}
+				}
+				return ab.Put("step", []byte(`{"ok":true}`))
+			}); err != nil {
+				t.Fatalf("coalesced txn: %v", err)
+			}
+
+			// Verify exact document contents and exact index lookup.
+			if c1.Len() != 7 {
+				t.Fatalf("c1.Len() = %d, want 7", c1.Len())
+			}
+			for _, gone := range []string{"k0", "k1", "k4", "k5"} {
+				if _, ok := c1.GetRaw(gone); ok {
+					t.Fatalf("deleted key %q still present", gone)
+				}
+			}
+			if raw, ok := mustSnapshotRaw(t, c1, "k2"); !ok || string(raw) != `{"tag":"updated","v":20}` {
+				t.Fatalf("k2 = %q,%v", raw, ok)
+			}
+			if raw, ok := mustSnapshotRaw(t, c1, "k3"); !ok || string(raw) != `{"tag":"t1","v":3}` {
+				t.Fatalf("k3 = %q,%v", raw, ok)
+			}
+			keys, err := c1.IndexRawKeys("by_tag", []byte(`"new"`))
+			if err != nil {
+				t.Fatalf("IndexRawKeys: %v", err)
+			}
+			if len(keys) != 5 {
+				t.Fatalf("by_tag=new returned %v (len %d), want 5", keys, len(keys))
+			}
+
+			// Schema failure on the last entry must roll back everything cleanly:
+			// generation, counts, free set, postings, and secondary indexes untouched.
+			genBefore1, genBefore2 := c1.Generation(), c2.Generation()
+			stateBefore := c1.state.Load()
+			freeLenBefore := len(c1.free.ids)
+			err = UpdateCollections([]*Collection{c1, c2}, func(b *DatabaseBatch) error {
+				ib, _ := b.Collection("items")
+				ab, _ := b.Collection("audit")
+				_ = ib.Delete("k2")
+				_ = ib.Put("k3", []byte(`{"tag":"rollback","v":99}`))
+				_ = ib.Put("bad", []byte(`{"tag":"oops","v":"not-an-int"}`))
+				return ab.Put("step", []byte(`{"ok":false}`))
+			})
+			if err == nil {
+				t.Fatal("expected schema violation error")
+			}
+			if c1.Generation() != genBefore1 || c2.Generation() != genBefore2 {
+				t.Fatalf("generation moved on rollback: c1=%d->%d c2=%d->%d",
+					genBefore1, c1.Generation(), genBefore2, c2.Generation())
+			}
+			if c1.state.Load() != stateBefore || len(c1.free.ids) != freeLenBefore {
+				t.Fatalf("internal state mutated on rollback: freeLen %d->%d", freeLenBefore, len(c1.free.ids))
+			}
+			if raw, ok := mustSnapshotRaw(t, c1, "k2"); !ok || string(raw) != `{"tag":"updated","v":20}` {
+				t.Fatalf("k2 mutated on rollback: %q,%v", raw, ok)
+			}
+			if keys, err := c1.IndexRawKeys("by_tag", []byte(`"rollback"`)); err != nil || len(keys) != 0 {
+				t.Fatalf("index mutated on rollback: keys=%v err=%v", keys, err)
+			}
+
+			// Also verify >4 collections (binary search lookup path in DatabaseBatch).
+			extra := make([]*Collection, 6)
+			for i := range extra {
+				c, err := db.CreateCollection(fmt.Sprintf("extra%02d", i), Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				extra[i] = c
+			}
+			if err := UpdateCollections(extra, func(b *DatabaseBatch) error {
+				for i := range extra {
+					wb, err := b.Collection(fmt.Sprintf("extra%02d", i))
+					if err != nil {
+						return err
+					}
+					if err := wb.Put("k", []byte(`{"v":1}`)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("6-collection txn: %v", err)
+			}
+			for i := range extra {
+				if extra[i].Len() != 1 {
+					t.Fatalf("extra%02d.Len() = %d", i, extra[i].Len())
+				}
+			}
+		})
+	}
+}

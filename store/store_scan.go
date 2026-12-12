@@ -186,10 +186,18 @@ func (s Snapshot) AppendFieldRows(dst []vibejson.RawValue, rows []Location, name
 // AppendRowKeys appends the keys addressed by rows. With sufficient capacity
 // it allocates nothing.
 func (s Snapshot) AppendRowKeys(dst []string, rows []Location) []string {
+	var (
+		cachedID uint32
+		chunk    *Chunk
+	)
 	for _, row := range rows {
-		chunk := (*Chunk)(nil)
-		if s.state != nil {
-			chunk = s.state.Chunks.Get(row.Chunk)
+		if chunk == nil || row.Chunk != cachedID {
+			if s.state == nil {
+				chunk = nil
+			} else {
+				chunk = s.state.Chunks.Get(row.Chunk)
+			}
+			cachedID = row.Chunk
 		}
 		if chunk == nil || int(row.Slot) >= len(chunk.Ord) || chunk.Live&(uint64(1)<<row.Slot) == 0 {
 			panic("vibedb: Location is not live in Snapshot")

@@ -179,9 +179,11 @@ func (c *ShapeCache) seedRecord(rec *ShapeRecord) {
 		c.grow()
 	}
 	mask := uint32(len(c.table) - 1)
+	var emptySlot uint32
 	for slot := uint32(rec.fingerprint) & mask; ; slot = (slot + 1) & mask {
 		stored := c.table[slot]
 		if stored == 0 {
+			emptySlot = slot
 			break
 		}
 		if stored&shapePendingBit == 0 && c.shapes[stored-1] == rec {
@@ -191,15 +193,16 @@ func (c *ShapeCache) seedRecord(rec *ShapeRecord) {
 	if (c.used+1)*4 >= len(c.table)*3 {
 		c.grow()
 		mask = uint32(len(c.table) - 1)
-	}
-	for slot := uint32(rec.fingerprint) & mask; ; slot = (slot + 1) & mask {
-		if c.table[slot] == 0 {
-			c.shapes = append(c.shapes, rec)
-			c.table[slot] = uint32(len(c.shapes))
-			c.used++
-			return
+		for slot := uint32(rec.fingerprint) & mask; ; slot = (slot + 1) & mask {
+			if c.table[slot] == 0 {
+				emptySlot = slot
+				break
+			}
 		}
 	}
+	c.shapes = append(c.shapes, rec)
+	c.table[emptySlot] = uint32(len(c.shapes))
+	c.used++
 }
 
 // The arena grows geometrically between the interner's chunk bounds; the
@@ -298,7 +301,7 @@ func (c *ShapeCache) resolveFingerprint(v vibejson.Node, count int, fp uint64) (
 		stored := c.table[slot]
 		if stored == 0 {
 			// First sighting: remember the fingerprint and decline.
-			c.insertPending(fp)
+			c.insertPendingAt(fp, slot)
 			return Shape{}, false
 		}
 		if stored&shapePendingBit == 0 {
@@ -496,9 +499,9 @@ func (c *ShapeCache) internBytes(b []byte) string {
 	return byteview.String(c.chunk[start:len(c.chunk):len(c.chunk)])
 }
 
-// insertPending records a first-sighted fingerprint in the table, growing it
-// first when the insertion would cross three-quarters load.
-func (c *ShapeCache) insertPending(fp uint64) {
+// insertPendingAt records a first-sighted fingerprint in the table, reusing the
+// empty slot resolveFingerprint just found unless the table must grow first.
+func (c *ShapeCache) insertPendingAt(fp uint64, slot uint32) {
 	if len(c.pending) >= shapePendingBit-1 {
 		// Table slots hold id+1 beside the pending bit; the eight bytes per
 		// entry make this unreachable in practice, so the guard only pins
@@ -507,13 +510,16 @@ func (c *ShapeCache) insertPending(fp uint64) {
 	}
 	if (c.used+1)*4 >= len(c.table)*3 {
 		c.grow()
+		mask := uint32(len(c.table) - 1)
+		slot = uint32(fp) & mask
+		for c.table[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+	}
+	if c.pending == nil {
+		c.pending = make([]uint64, 0, shapeMinTable)
 	}
 	c.pending = append(c.pending, fp)
-	mask := uint32(len(c.table) - 1)
-	slot := uint32(fp) & mask
-	for c.table[slot] != 0 {
-		slot = (slot + 1) & mask
-	}
 	c.table[slot] = uint32(len(c.pending)) | shapePendingBit
 	c.used++
 }

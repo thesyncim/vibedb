@@ -318,20 +318,61 @@ func (p *storePackedIndex) lookup(hash uint64) (storeio.PostingSegmentView, bool
 	if p == nil || len(p.refs) == 0 {
 		return storeio.PostingSegmentView{}, false
 	}
-	low, high := 0, len(p.refs)
+	refs := p.refs
+	low, high := 0, len(refs)
+	if high > 16 {
+		// Hashes are avalanche-mixed over uint64, so one high-word multiply
+		// predicts the target position in O(1), followed by an exponential
+		// bracket around the guess to stay cache-local while preserving O(log N)
+		// worst-case binary search on skewed inputs.
+		guess, _ := bits.Mul64(hash, uint64(high))
+		g := int(guess)
+		gh := refs[g].hash
+		if gh == hash {
+			low, high = g, g
+		} else if gh < hash {
+			low = g + 1
+			for step := 8; step > 0 && step < high-low; step <<= 1 {
+				hi := low + step
+				if refs[hi].hash < hash {
+					low = hi + 1
+				} else if refs[hi].hash == hash {
+					low, high = hi, hi
+					break
+				} else {
+					high = hi
+					break
+				}
+			}
+		} else {
+			high = g
+			for step := 8; step > 0 && step < high-low; step <<= 1 {
+				lo := high - step
+				if refs[lo].hash > hash {
+					high = lo
+				} else if refs[lo].hash == hash {
+					low, high = lo, lo
+					break
+				} else {
+					low = lo + 1
+					break
+				}
+			}
+		}
+	}
 	for low < high {
 		middle := int(uint(low+high) >> 1)
-		if p.refs[middle].hash < hash {
+		if refs[middle].hash < hash {
 			low = middle + 1
 		} else {
 			high = middle
 		}
 	}
-	if low == len(p.refs) || p.refs[low].hash != hash {
+	if low == len(refs) || refs[low].hash != hash {
 		runtime.KeepAlive(p)
 		return storeio.PostingSegmentView{}, false
 	}
-	ref := p.refs[low]
+	ref := refs[low]
 	if int(ref.page) >= len(p.views) {
 		return storeio.PostingSegmentView{}, false
 	}
@@ -357,6 +398,20 @@ func (p *storePackedIndex) each(hash uint64, visit func(uint32, uint64) bool) bo
 			runtime.KeepAlive(p)
 			return false
 		}
+	}
+}
+
+func (p *storePackedIndex) eachAll(hash uint64, visit func(uint32, uint64)) {
+	it, ok := p.iterator(hash)
+	if !ok {
+		return
+	}
+	for {
+		chunk, mask, next := it.next()
+		if !next {
+			return
+		}
+		visit(chunk, mask)
 	}
 }
 

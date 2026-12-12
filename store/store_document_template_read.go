@@ -86,42 +86,124 @@ func (s *Segment) TemplateSpan(i int, template *DocumentTemplate, ordinal int) u
 	return span
 }
 
-func (s *Segment) storeTemplateKeySpan(i int, template *DocumentTemplate, ordinal int) (uint32, uint32) {
-	valueSpan := s.TemplateSpan(i, template, ordinal+1)
-	src := s.DocAt(i).Src
-	j := int(valueSpan&0xffff) - 1
-	for isJSONWhitespace(src[j]) {
-		j--
+// templateRowMeta extracts sourceOff, srcLen, and kind for mapped row i in one
+// descriptor load. Callers must keep s.mappedDocs alive past the last read of
+// s.source derived from these offsets.
+func (s *Segment) templateRowMeta(i int) (sourceOff uint64, srcLen uint32, kind uint8) {
+	index := s.mappedBase + uint64(i)
+	if s.mappedDocs.compactRefs != nil {
+		r := &s.mappedDocs.compactRefs[index]
+		return r.sourceOff, r.srcLen, r.kind
 	}
-	j--
-	for isJSONWhitespace(src[j]) {
-		j--
+	if s.mappedDocs.ownedRefs != nil {
+		r := &s.mappedDocs.ownedRefs[index]
+		return r.sourceOff, r.srcLen, r.kind
 	}
-	end := uint32(j) + 1
-	representative := &template.Index.Entries[ordinal]
-	return end - (representative.End - representative.Start), end
+	r := &s.mappedDocs.refs[index]
+	return r.sourceOff, r.srcLen, r.kind
+}
+
+// templateRowSpanRaw reads a single templated row's source slice and field span
+// in one descriptor load and one KeepAlive, avoiding the redundant per-row
+// descriptor lookups that calling TemplateSpan followed by DocAt incurs.
+func (s *Segment) templateRowSpanRaw(i int, template *DocumentTemplate, ordinal int) (src []byte, span uint32) {
+	sourceOff, srcLen, kind := s.templateRowMeta(i)
+	srcEnd := sourceOff + uint64(srcLen)
+	src = s.source[sourceOff:srcEnd:srcEnd]
+	if ordinal == 0 {
+		start, end := storeRootSpan(src)
+		runtime.KeepAlive(s.mappedDocs)
+		return src, start | end<<16
+	}
+	spanIndex := template.spanIndex[ordinal]
+	if spanIndex == ^uint16(0) {
+		runtime.KeepAlive(s.mappedDocs)
+		return src, 0
+	}
+	width := storeOwnedTemplateSpanWidth(kind)
+	off := storeMappedTapeOffset(srcEnd, kind) + uint64(spanIndex)*width
+	switch kind {
+	case storeOwnedDocTemplate8:
+		span = uint32(s.source[off]) | uint32(s.source[off+1])<<16
+	case storeOwnedDocTemplateLength8:
+		start := uint32(binary.LittleEndian.Uint16(s.source[off : off+2]))
+		span = start | (start+uint32(s.source[off+2]))<<16
+	default:
+		span = binary.LittleEndian.Uint32(s.source[off : off+storeOwnedTemplateSpanLen])
+	}
+	runtime.KeepAlive(s.mappedDocs)
+	return src, span
 }
 
 func (s *Segment) synthStoreTemplate(i int, template *DocumentTemplate, dst []vibejson.IndexEntry) []vibejson.IndexEntry {
-	dst = append(dst, template.Index.Entries...)
-	base := len(dst) - len(template.Index.Entries)
-	rootSpan := s.TemplateSpan(i, template, 0)
-	dst[base].Start, dst[base].End = rootSpan&0xffff, rootSpan>>16
-	for ordinal := 1; ordinal < len(template.Index.Entries); ordinal++ {
-		if template.spanIndex[ordinal] == ^uint16(0) {
-			continue
+	entries := template.Index.Entries
+	dst = append(dst, entries...)
+	base := len(dst) - len(entries)
+	out := dst[base:]
+
+	sourceOff, srcLen, kind := s.templateRowMeta(i)
+	srcEnd := sourceOff + uint64(srcLen)
+	src := s.source[sourceOff:srcEnd:srcEnd]
+	rootStart, rootEnd := storeRootSpan(src)
+	out[0].Start, out[0].End = rootStart, rootEnd
+
+	tapeOff := storeMappedTapeOffset(srcEnd, kind)
+	spanIdx := template.spanIndex
+	source := s.source
+	switch kind {
+	case storeOwnedDocTemplate8:
+		for ordinal := 1; ordinal < len(entries); ordinal++ {
+			si := spanIdx[ordinal]
+			if si == ^uint16(0) {
+				continue
+			}
+			off := tapeOff + uint64(si)*storeOwnedTemplate8SpanLen
+			out[ordinal].Start = uint32(source[off])
+			out[ordinal].End = uint32(source[off+1])
 		}
-		span := s.TemplateSpan(i, template, ordinal)
-		dst[base+ordinal].Start = span & 0xffff
-		dst[base+ordinal].End = span >> 16
+	case storeOwnedDocTemplateLength8:
+		for ordinal := 1; ordinal < len(entries); ordinal++ {
+			si := spanIdx[ordinal]
+			if si == ^uint16(0) {
+				continue
+			}
+			off := tapeOff + uint64(si)*storeOwnedTemplateLength8SpanLen
+			start := uint32(binary.LittleEndian.Uint16(source[off : off+2]))
+			out[ordinal].Start = start
+			out[ordinal].End = start + uint32(source[off+2])
+		}
+	default:
+		for ordinal := 1; ordinal < len(entries); ordinal++ {
+			si := spanIdx[ordinal]
+			if si == ^uint16(0) {
+				continue
+			}
+			off := tapeOff + uint64(si)*storeOwnedTemplateSpanLen
+			span := binary.LittleEndian.Uint32(source[off : off+storeOwnedTemplateSpanLen])
+			out[ordinal].Start = span & 0xffff
+			out[ordinal].End = span >> 16
+		}
 	}
-	for ordinal := range template.Index.Entries {
-		entry := &dst[base+ordinal]
+
+	for ordinal := 1; ordinal < len(entries); ordinal++ {
+		entry := &out[ordinal]
 		if entry.Flags()&document.TapeFlagKey == 0 {
 			continue
 		}
-		entry.Start, entry.End = s.storeTemplateKeySpan(i, template, ordinal)
+		j := int(out[ordinal+1].Start) - 1
+		for j >= 0 && isJSONWhitespace(src[j]) {
+			j--
+		}
+		j--
+		for j >= 0 && isJSONWhitespace(src[j]) {
+			j--
+		}
+		end := uint32(j) + 1
+		representative := &entries[ordinal]
+		entry.Start = end - (representative.End - representative.Start)
+		entry.End = end
 	}
+	runtime.KeepAlive(s.mappedDocs)
 	return dst
 }
 

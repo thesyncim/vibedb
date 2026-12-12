@@ -54,6 +54,67 @@ func TestStoreBuilderSuccessRetainsCompactedOwnership(t *testing.T) {
 	}
 }
 
+func TestStoreBuilderKeyCompactionFailureLeavesPartialChunkIntact(t *testing.T) {
+	builder := newStoreBuilderFailureFixture(t)
+	if builder.current == nil || builder.chunks.Count != 1 {
+		t.Fatalf("fixture precondition: current=%v chunks=%d", builder.current, builder.chunks.Count)
+	}
+
+	_, err := builder.build(storeBuilderBuildSteps{
+		compactBaseKeys: func(*Builder) (*storeMappedKeys, error) {
+			return nil, errStoreBuilderInjectedFailure
+		},
+		compactDocuments: (*Builder).compactDocuments,
+	})
+	if !errors.Is(err, errStoreBuilderInjectedFailure) {
+		t.Fatalf("Build error = %v, want injected failure", err)
+	}
+	if builder.closed {
+		t.Fatal("builder closed after key compaction failure")
+	}
+	if builder.current == nil || builder.chunks.Count != 1 || builder.Len() != 3 {
+		t.Fatalf("partial chunk mutated on key compaction failure: current=%v chunks=%d len=%d",
+			builder.current, builder.chunks.Count, builder.Len())
+	}
+
+	// Duplicate detection must still see both flushed and partial-chunk keys.
+	if err := builder.Append("gamma", []byte(`{"value":99}`)); !errors.Is(err, ErrDuplicateKey) {
+		t.Fatalf("duplicate gamma = %v, want ErrDuplicateKey", err)
+	}
+
+	// Appending enough rows to rehash keyTable exercises keyAt across the
+	// trailing partial chunk; before the fix, flushing before key compaction
+	// broke keyAt's fixed chunkDocuments stride and panicked on reserve.
+	for i := range 20 {
+		key := string(rune('d'+i/10)) + string(rune('0'+i%10))
+		if err := builder.Append(key, []byte(`{"value":7}`)); err != nil {
+			t.Fatalf("Append(%q) after failed Build: %v", key, err)
+		}
+	}
+
+	collection, err := builder.Build()
+	if err != nil {
+		t.Fatalf("retry Build: %v", err)
+	}
+	if collection.Len() != 23 {
+		t.Fatalf("collection.Len() = %d, want 23", collection.Len())
+	}
+	for _, want := range []struct {
+		key string
+		doc string
+	}{
+		{"alpha", `{"value":1}`},
+		{"beta", `{"value":2}`},
+		{"gamma", `{"value":1}`},
+		{"d0", `{"value":7}`},
+		{"e9", `{"value":7}`},
+	} {
+		if raw, ok := collection.GetRaw(want.key); !ok || string(raw.Bytes()) != want.doc {
+			t.Fatalf("GetRaw(%q) = (%q,%v), want %q", want.key, raw.Bytes(), ok, want.doc)
+		}
+	}
+}
+
 func newStoreBuilderFailureFixture(t *testing.T) *Builder {
 	t.Helper()
 	builder, err := NewBuilder(Options{ChunkDocuments: 2})

@@ -72,14 +72,30 @@ import (
 // worker.
 func (c *ShapeCache) AppendField(dst []vibejson.RawValue, s *Segment, name string) []vibejson.RawValue {
 	fs := newFieldScan(name)
+	if s.mappedDocs == nil && len(s.tapeRefs) == 0 {
+		docs := s.docs
+		for i := range docs {
+			root := docs[i].Root()
+			if root.Entry == nil {
+				dst = append(dst, vibejson.RawValue{})
+				continue
+			}
+			if value := fs.next(c, root); value != nil {
+				dst = append(dst, vibejson.RawValue{Src: byteview.SliceRange(root.Src, value.Start, value.End)})
+				continue
+			}
+			dst = appendFieldGet(dst, root, fs.key)
+		}
+		return dst
+	}
 	var th shapeTapeHint
 	var templateHint storeTemplateFieldHint
-	for i := 0; i < s.Len(); i++ {
+	n := s.Len()
+	for i := 0; i < n; i++ {
 		if template, templateOK := s.TemplateAt(i); templateOK {
 			if ord := templateHint.lookup(template, fs.key); ord >= 0 {
-				span := s.TemplateSpan(i, template, ord)
-				doc := s.DocAt(i)
-				raw := vibejson.RawValue{Src: doc.Src[span&0xffff : span>>16]}
+				src, span := s.templateRowSpanRaw(i, template, ord)
+				raw := vibejson.RawValue{Src: src[span&0xffff : span>>16]}
 				if s.ValueDict {
 					raw = s.valueRaw(i, span&0xffff, raw)
 				}
@@ -144,6 +160,22 @@ func (c *ShapeCache) AppendField(dst []vibejson.RawValue, s *Segment, name strin
 // worker.
 func (c *ShapeCache) AppendFieldRows(dst []vibejson.RawValue, s *Segment, rows []int, name string) []vibejson.RawValue {
 	fs := newFieldScan(name)
+	if s.mappedDocs == nil && len(s.tapeRefs) == 0 && !s.ValueDict {
+		docs := s.docs
+		for _, i := range rows {
+			root := docs[i].Root()
+			if root.Entry == nil {
+				dst = append(dst, vibejson.RawValue{})
+				continue
+			}
+			if value := fs.next(c, root); value != nil {
+				dst = append(dst, vibejson.RawValue{Src: byteview.SliceRange(root.Src, value.Start, value.End)})
+				continue
+			}
+			dst = appendFieldGet(dst, root, fs.key)
+		}
+		return dst
+	}
 	var th shapeTapeHint
 	var templateHint storeTemplateFieldHint
 	for _, i := range rows {
@@ -154,9 +186,8 @@ func (c *ShapeCache) AppendFieldRows(dst []vibejson.RawValue, s *Segment, rows [
 		// answer — which is a dropped row for any predicate that reads it.
 		if template, templateOK := s.TemplateAt(i); templateOK {
 			if ord := templateHint.lookup(template, fs.key); ord >= 0 {
-				span := s.TemplateSpan(i, template, ord)
-				doc := s.DocAt(i)
-				raw := vibejson.RawValue{Src: doc.Src[span&0xffff : span>>16]}
+				src, span := s.templateRowSpanRaw(i, template, ord)
+				raw := vibejson.RawValue{Src: src[span&0xffff : span>>16]}
 				if s.ValueDict {
 					raw = s.valueRaw(i, span&0xffff, raw)
 				}
@@ -447,6 +478,8 @@ func appendFieldGet(dst []vibejson.RawValue, root vibejson.Node, key vibejson.Co
 //
 // AppendFields grows c and follows its concurrency rule: one cache per
 // worker.
+const shapeColumnStackFields = 16
+
 func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names ...string) [][]vibejson.RawValue {
 	for len(dst) < len(names) {
 		dst = append(dst, nil)
@@ -454,7 +487,20 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 	if len(names) == 0 {
 		return dst
 	}
-	keys := make([]vibejson.CompiledKey, len(names))
+	var (
+		keysBuf     [shapeColumnStackFields]vibejson.CompiledKey
+		slotsBuf    [shapeColumnStackFields]fieldColumn
+		tapeOrdsBuf [shapeColumnStackFields]int32
+		keys        []vibejson.CompiledKey
+		slots       []fieldColumn
+	)
+	if len(names) <= shapeColumnStackFields {
+		keys = keysBuf[:len(names)]
+		slots = slotsBuf[:len(names)]
+	} else {
+		keys = make([]vibejson.CompiledKey, len(names))
+		slots = make([]fieldColumn, len(names))
+	}
 	for j, name := range names {
 		keys[j] = vibejson.CompileKey(name)
 	}
@@ -463,7 +509,6 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 	// slot buys the projection little. Ordinal -1 marks a name the shape
 	// lacks, and anyPresent gates the resolution-free run for shapes with
 	// none.
-	slots := make([]fieldColumn, len(names))
 	var (
 		rec        *ShapeRecord
 		anyPresent bool
@@ -474,48 +519,60 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 		backoff    int
 		skip       int
 		// The shape-taped inline cache: one proven ordinal per name for the
-		// value-array documents, allocated on the first such document so
-		// classic sets pay nothing.
+		// value-array documents, backed by stack storage up to 16 fields.
 		tapeRec  *ShapeRecord
 		tapeOrds []int32
 	)
-	for i := 0; i < s.Len(); i++ {
-		if r := s.ShapeTapeRefAt(i); r.Rec != nil {
-			doc := s.DocAt(i)
-			if r.Rec != tapeRec {
-				tapeRec = r.Rec
-				if tapeOrds == nil {
-					tapeOrds = make([]int32, len(names))
-				}
-				for j := range keys {
-					tapeOrds[j] = -1
-					if o, ok := tapeRec.fieldOrd(keys[j].Key, keys[j].Hash); ok {
-						tapeOrds[j] = int32(o)
+	pureClassic := s.mappedDocs == nil && len(s.tapeRefs) == 0
+	n := s.Len()
+	for i := 0; i < n; i++ {
+		if !pureClassic {
+			if r := s.ShapeTapeRefAt(i); r.Rec != nil {
+				doc := s.DocAt(i)
+				if r.Rec != tapeRec {
+					tapeRec = r.Rec
+					if tapeOrds == nil {
+						if len(names) <= shapeColumnStackFields {
+							tapeOrds = tapeOrdsBuf[:len(names)]
+						} else {
+							tapeOrds = make([]int32, len(names))
+						}
+					}
+					for j := range keys {
+						tapeOrds[j] = -1
+						if o, ok := tapeRec.fieldOrd(keys[j].Key, keys[j].Hash); ok {
+							tapeOrds[j] = int32(o)
+						}
 					}
 				}
-			}
-			for j, ord := range tapeOrds {
-				if ord >= 0 {
-					var start, end uint32
-					if r.Narrow {
-						nv := s.NarrowAt(i, r, int(ord))
-						start, end = nv.Span&0xFFFF, nv.Span>>16
+				for j, ord := range tapeOrds {
+					if ord >= 0 {
+						var start, end uint32
+						if r.Narrow {
+							nv := s.NarrowAt(i, r, int(ord))
+							start, end = nv.Span&0xFFFF, nv.Span>>16
+						} else {
+							v := &doc.Entries[ord]
+							start, end = v.Start, v.End
+						}
+						raw := vibejson.RawValue{Src: doc.Src[start:end]}
+						if s.ValueDict {
+							raw = s.valueRaw(i, start, raw)
+						}
+						dst[j] = append(dst[j], raw)
 					} else {
-						v := &doc.Entries[ord]
-						start, end = v.Start, v.End
+						dst[j] = append(dst[j], vibejson.RawValue{})
 					}
-					raw := vibejson.RawValue{Src: doc.Src[start:end]}
-					if s.ValueDict {
-						raw = s.valueRaw(i, start, raw)
-					}
-					dst[j] = append(dst[j], raw)
-				} else {
-					dst[j] = append(dst[j], vibejson.RawValue{})
 				}
+				continue
 			}
-			continue
 		}
-		root := s.DocAt(i).Root()
+		var root vibejson.Node
+		if pureClassic {
+			root = s.docs[i].Root()
+		} else {
+			root = s.DocAt(i).Root()
+		}
 		var shape Shape
 		var ok bool
 		switch e := root.Entry; {
@@ -576,9 +633,9 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 		hdrNext = rec.next
 		hdrCount = len(rec.Fields)
 		anyPresent = false
-		for j, name := range names {
-			if ref, ok := shape.Field(name); ok {
-				slots[j] = fieldColumn{ord: int32(ref.ord), raw: rec.Fields[ref.ord].raw}
+		for j := range keys {
+			if ord, found := rec.fieldOrd(keys[j].Key, keys[j].Hash); found {
+				slots[j] = fieldColumn{ord: int32(ord), raw: rec.Fields[ord].raw}
 				anyPresent = true
 			} else {
 				slots[j] = fieldColumn{ord: -1}
@@ -622,13 +679,14 @@ func appendFieldsGet(dst [][]vibejson.RawValue, s *Segment, doc int, root vibejs
 // Bounds: the caller established root as a flat object of the routed
 // shape's exact width, and every present ordinal is below it.
 func appendFieldsResolved(dst [][]vibejson.RawValue, s *Segment, doc int, root vibejson.Node, slots []fieldColumn, keys []vibejson.CompiledKey) [][]vibejson.RawValue {
+	hasDict := s.ValueDict
 	for j := range slots {
 		if ord := slots[j].ord; ord >= 0 {
 			ke := entryAt(root.Entry, uintptr(2*ord)+1)
 			if bytesEqualString(byteview.SliceRange(root.Src, ke.Start+1, ke.End-1), slots[j].raw) {
 				value := entryAt(ke, 1)
 				raw := vibejson.RawValue{Src: byteview.SliceRange(root.Src, value.Start, value.End)}
-				if s.ValueDict {
+				if hasDict {
 					raw = s.valueRaw(doc, value.Start, raw)
 				}
 				dst[j] = append(dst[j], raw)

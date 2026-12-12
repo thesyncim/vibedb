@@ -64,8 +64,8 @@ type Options struct {
 // publication; keeping it out of this value preserves the schemaless state
 // size class and avoids bytes/op growth on every mutation.
 type StateOptions struct {
-	IndexOptions   document.IndexOptions
 	ChunkDocuments int
+	IndexOptions   document.IndexOptions
 	ShapeTapes     bool
 	Postings       bool
 	ValueDict      bool
@@ -143,6 +143,9 @@ type Collection struct {
 	// rescanning the entire vector after every bounded batch.
 	free          storeIDSet
 	postingChunks storeIDSet
+	// putScratch is a writer-lock-protected reusable parse tape buffer for
+	// single-document chunk rebuilds (bounded to singleAppendTapeMaxCap).
+	putScratch []vibejson.IndexEntry
 
 	indexes      map[string]*storeIndexBuild
 	indexVisit   uint32
@@ -185,12 +188,8 @@ func (c *Collection) WithBulkSnapshot(fn func(state *State) error) error {
 // fields describe that generation; the unexported fields track how much of it
 // is borrowed from a mapped source versus owned Go heap.
 type State struct {
-	Generation   uint64
-	Count        int
-	ChunkCount   uint32
-	seed         maphash.Seed
-	StateOptions StateOptions
-	keys         *storekey.Node
+	// Pointer-bearing fields first so GC stops scanning before the scalar tail.
+	keys *storekey.Node
 	// baseKeys is the compact immutable directory created by Builder. keys is
 	// then only the path-copied overlay for later insertions and moved keys.
 	baseKeys *storeMappedKeys
@@ -200,10 +199,15 @@ type State struct {
 	// (appendStoreDoc copies nothing), and those borrowed pointers are
 	// invisible to the garbage collector, so this edge is the only thing
 	// standing between a rebuilt chunk and the block's finalizer munmap.
-	mappedDocs *storeMappedDocs
-	Chunks     storeChunkVector
-	Indexes    []IndexInfo
-	secondary  []storeIndexSnapshot
+	mappedDocs   *storeMappedDocs
+	Indexes      []IndexInfo
+	secondary    []storeIndexSnapshot
+	Chunks       storeChunkVector
+	Generation   uint64
+	Count        int
+	seed         maphash.Seed
+	StateOptions StateOptions
+	ChunkCount   uint32
 }
 
 type chunkKeySpan struct {
@@ -218,13 +222,15 @@ type chunkKeySpan struct {
 // a mapped source or own them on the Go heap; a mutation rebuilds and republishes
 // the whole chunk rather than editing it in place.
 type Chunk struct {
-	Docs       Segment
+	// Pointer-bearing fields precede Docs so Docs's non-pointer tail stays
+	// contiguous with Chunk's non-pointer tail (mappedBase, Live, Ord, Count).
 	keySpans   []chunkKeySpan
 	keyBytes   []byte
 	mappedKeys *storeMappedKeys
+	Docs       Segment
 	mappedBase uint64
-	Ord        [MaxChunkDocuments]uint8
 	Live       uint64
+	Ord        [MaxChunkDocuments]uint8
 	Count      uint8
 }
 
@@ -318,52 +324,47 @@ func prepareStoreSegment(
 	docs.singleAppend = true
 	count := bits.OnesCount64(live)
 	docs.docs = make([]vibejson.Index, 0, count)
-	// The replacement's own tape is the one thing buildDoc allocates here, and
-	// without a reservation it always allocates it twice over: arenaMinEntries
-	// is 16, no real document fits, and the ErrIndexFull spill path then buys a
-	// len(src)+2 scratch tape — an order of magnitude more entries than any
-	// document actually has — builds into it, copies the exact tape out through
-	// exactSpillTape, and sealIngest discards the scratch at the end of this
-	// same rebuild. Reserving from the chunk's own observed entries-per-byte
-	// removes both transient growth allocations while keeping the retained slack
-	// bounded. The allocation gate and measured provenance live in
-	// TestStoreCollectionReplaceAllocation and docs/performance.md.
-	entryCap := storeReplacementEntries(old, replaceSlot, replaceBytes)
-	if entryCap == 0 && old == nil && replaceBytes > 0 {
-		entryCap = min(replaceBytes+2, max(16, replaceBytes/3+4))
-	}
-	if !options.ShapeTapes || old == nil {
-		if entryCap != 0 {
-			docs.entryChunk = make([]vibejson.IndexEntry, 0, entryCap)
-		}
+	if old == nil {
 		return
 	}
+	entryCap := 0
 	narrowCap := 0
 	shaped := false
-	for bitsLeft := live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
-		slot := bits.TrailingZeros64(bitsLeft)
-		if slot == replaceSlot || old.Live&(uint64(1)<<uint(slot)) == 0 {
-			continue
+	hasTemplates := old.Docs.mappedDocs != nil && len(old.Docs.mappedDocs.templates) != 0
+	if hasTemplates || options.ShapeTapes {
+		for bitsLeft := live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+			slot := bits.TrailingZeros64(bitsLeft)
+			if slot == replaceSlot || old.Live&(uint64(1)<<uint(slot)) == 0 {
+				continue
+			}
+			oldOrd := int(old.Ord[slot])
+			if hasTemplates {
+				if template, ok := old.Docs.TemplateAt(oldOrd); ok {
+					entryCap += len(template.Index.Entries)
+					continue
+				}
+			}
+			if options.ShapeTapes {
+				ref := old.Docs.ShapeTapeRefAt(oldOrd)
+				if ref.Rec != nil {
+					shaped = true
+				}
+				if ref.Narrow {
+					narrowCap += len(ref.Rec.Fields)
+				}
+				docs.shapes.seedRecord(ref.Rec)
+			}
 		}
-		if template, ok := old.Docs.TemplateAt(int(old.Ord[slot])); ok {
-			entryCap += len(template.Index.Entries)
-			continue
-		}
-		ref := old.Docs.ShapeTapeRefAt(int(old.Ord[slot]))
-		if ref.Rec != nil {
-			shaped = true
-		}
-		if ref.Narrow {
-			narrowCap += len(ref.Rec.Fields)
-		}
-		docs.shapes.seedRecord(ref.Rec)
 	}
-	if replaceSlot >= 0 {
+	if options.ShapeTapes && replaceSlot >= 0 {
 		if old.Live&(uint64(1)<<uint(replaceSlot)) != 0 {
 			oldOrd := int(old.Ord[replaceSlot])
-			if template, ok := old.Docs.TemplateAt(oldOrd); ok {
-				entryCap += len(template.Index.Entries)
-			} else {
+			if !hasTemplates {
+				ref := old.Docs.ShapeTapeRefAt(oldOrd)
+				if ref.Narrow {
+					narrowCap += len(ref.Rec.Fields)
+				}
+			} else if _, ok := old.Docs.TemplateAt(oldOrd); !ok {
 				ref := old.Docs.ShapeTapeRefAt(oldOrd)
 				if ref.Narrow {
 					narrowCap += len(ref.Rec.Fields)
@@ -377,23 +378,8 @@ func prepareStoreSegment(
 		}
 	}
 	// Reserve the header slab only on evidence that this chunk produces
-	// headers, because conformance is a property of the corpus and not of the
-	// option: shapeTapeConforms requires a flat root object, so one nested
-	// member anywhere in a document disqualifies that whole document, and a
-	// corpus that always has one disqualifies every document forever. A
-	// speculative reservation is not free — it is non-nil, so commitDoc's
-	// alignment rule then stores a zero header for every document — and it
-	// measured 26 B per document of pure loss on a corpus where nothing could
-	// ever conform. A surviving row that already carries a header is the exact
-	// evidence that this chunk's corpus does conform, so pre-sizing pays for
-	// itself; the replaced row is deliberately not evidence, since reserving
-	// from a shape that is being written away would reinstate the same
-	// speculative slab. Where there is no evidence, commitDoc allocates on the
-	// first document that actually conforms, so a corpus that starts
-	// conforming loses one reservation, never a header. A one-row rebuild is
-	// left to that same lazy path, which keeps the ChunkDocuments=1 update
-	// path at its original allocation count.
-	if count > 1 && shaped {
+	// headers; see the comment on shapeTapeConforms.
+	if options.ShapeTapes && count > 1 && shaped {
 		docs.tapeRefs = make([]ShapeTapeRef, 0, count)
 	}
 	if narrowCap != 0 {
@@ -402,68 +388,6 @@ func prepareStoreSegment(
 	if entryCap != 0 {
 		docs.entryChunk = make([]vibejson.IndexEntry, 0, entryCap)
 	}
-}
-
-// storeReplacementEntries estimates how many structural entries the one
-// document a rebuild parses will produce, from a document the outgoing chunk
-// already holds. Entries per source byte is a property of the corpus's shape,
-// not of any single row, so one live row of the same chunk predicts the
-// replacement closely enough to keep the build inside its arena; scaling by the
-// two source lengths is what keeps that true when the new body is much longer
-// or shorter than the row it is measured against.
-//
-// It is a hint in the strict sense: too small only falls back to the spill path
-// that would have run unconditionally before, and too large is capped at
-// len(src)+2, the count that always suffices, so no caller can be made worse
-// off than the unreserved build. Zero means there is no evidence — an insert
-// into a fresh chunk, or a chunk whose rows are all stored in a compact shape
-// or narrow form that owns no classic tape to measure.
-func storeReplacementEntries(old *Chunk, replaceSlot, replaceBytes int) int {
-	if old == nil || replaceSlot < 0 || replaceBytes <= 0 || old.Live == 0 {
-		return 0
-	}
-	// An insert lands on a slot with no predecessor, so measure any surviving
-	// row of the same chunk instead. Chunk-local rows are the closest evidence
-	// available and cost one indexed read either way.
-	slot := replaceSlot
-	if old.Live&(uint64(1)<<uint(replaceSlot)) == 0 {
-		slot = bits.TrailingZeros64(old.Live)
-	}
-	ord := int(old.Ord[slot])
-	index := old.Docs.DocAt(ord)
-	entries := len(index.Entries)
-	if template, ok := old.Docs.TemplateAt(ord); ok {
-		// A templated row's classic tape is not stored, but the template holds
-		// exactly the tape appendStoreDoc synthesizes for it, so it measures the
-		// same corpus shape.
-		entries = len(template.Index.Entries)
-	}
-	if entries == 0 || len(index.Src) == 0 {
-		return 0
-	}
-	// Deliberately 64-bit: both factors are bounded only by a document's size,
-	// so their product overflows a 32-bit int on GOARCH=386 well inside the
-	// sizes this store accepts. The len(src)+2 ceiling below returns the result
-	// to int range on every platform.
-	scaled := max(
-		// Entry count tracks structure, not length, so a body that is merely
-		// shorter than its predecessor usually has exactly as many members. Taking
-		// the measured row as a floor covers that case — the ordinary shape of a
-		// field-level edit — where pure length scaling would under-reserve and
-		// spill on every write that shortens a string.
-		(uint64(replaceBytes)*uint64(entries)+uint64(len(index.Src))-1)/
-			uint64(len(index.Src)), uint64(entries))
-	// Two entries of slack, not a percentage: the arena outlives the rebuild
-	// that fills it — the new row's tape is carried by reference into every
-	// later generation of this chunk — so every reserved entry the document
-	// does not use is retained for as long as the row is. A proportional
-	// margin would buy insurance against spilling with permanent bytes, and a
-	// spill is only the unreserved path this reservation replaced.
-	scaled += 2
-	if scaled > uint64(replaceBytes)+2 {
-		return replaceBytes + 2
-	}
-	return int(scaled)
 }
 
 // appendStoreDoc carries one validated immutable document into a new dense
@@ -611,6 +535,7 @@ func buildStoreChunk(
 	replaceSlot int,
 	key string,
 	src []byte,
+	scratch *[]vibejson.IndexEntry,
 ) (*Chunk, error) {
 	if live == 0 {
 		// Deleting or expiring the final row removes the vector leaf outright.
@@ -627,7 +552,7 @@ func buildStoreChunk(
 		var ord int
 		if i == replaceSlot {
 			var err error
-			ord, err = chunk.Docs.Append(src)
+			ord, err = chunk.Docs.appendSingleWithScratch(src, nil, scratch)
 			if err != nil {
 				return nil, err
 			}
@@ -650,8 +575,7 @@ func buildStoreChunk(
 
 // buildStoreChunkSchema is the schema-on specialization of buildStoreChunk.
 // Keeping the replacement append explicit gives the much more common
-// schemaless build a direct Segment.Append call; a callback or inner-loop mode
-// branch would add work to every schemaless mutation.
+// schemaless build a direct appendSingleWithScratch call.
 func buildStoreChunkSchema(
 	options StateOptions,
 	schema *Schema,
@@ -661,6 +585,7 @@ func buildStoreChunkSchema(
 	replaceSlot int,
 	key string,
 	src []byte,
+	scratch *[]vibejson.IndexEntry,
 ) (*Chunk, error) {
 	if live == 0 {
 		return nil, nil
@@ -676,7 +601,7 @@ func buildStoreChunkSchema(
 		var ord int
 		if i == replaceSlot {
 			var err error
-			ord, err = chunk.Docs.appendStoreSchema(src, schema)
+			ord, err = chunk.Docs.appendSingleWithScratch(src, schema, scratch)
 			if err != nil {
 				return nil, err
 			}
@@ -704,6 +629,7 @@ func rebuildStoreChunk(
 	key string,
 	src []byte,
 	keep bool,
+	scratch *[]vibejson.IndexEntry,
 ) (*Chunk, error) {
 	var live uint64
 	if old != nil {
@@ -713,11 +639,11 @@ func rebuildStoreChunk(
 	if keep {
 		live |= mask
 		return buildStoreChunk(
-			options, postings, old, live, slot, key, src,
+			options, postings, old, live, slot, key, src, scratch,
 		)
 	}
 	return buildStoreChunk(
-		options, postings, old, live&^mask, -1, "", nil,
+		options, postings, old, live&^mask, -1, "", nil, scratch,
 	)
 }
 
@@ -729,6 +655,7 @@ func rebuildStoreChunkSchema(
 	slot int,
 	key string,
 	src []byte,
+	scratch *[]vibejson.IndexEntry,
 ) (*Chunk, error) {
 	var live uint64
 	if old != nil {
@@ -736,8 +663,313 @@ func rebuildStoreChunkSchema(
 	}
 	live |= uint64(1) << uint(slot)
 	return buildStoreChunkSchema(
-		options, schema, postings, old, live, slot, key, src,
+		options, schema, postings, old, live, slot, key, src, scratch,
 	)
+}
+
+func populateChunkKeysMulti(
+	chunk, old *Chunk,
+	live, replace uint64,
+	keysUnchanged bool,
+	batch *WriteBatch,
+	slotEntry *[MaxChunkDocuments]int32,
+) {
+	if keysUnchanged && old != nil && old.keySpans != nil && live == old.Live {
+		chunk.keySpans = old.keySpans
+		chunk.keyBytes = old.keyBytes
+		return
+	}
+	var oldLive uint64
+	if old != nil {
+		oldLive = old.Live
+	}
+	n := bits.Len64(live | oldLive)
+	totalBytes := 0
+	for bitsLeft := live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+		slot := bits.TrailingZeros64(bitsLeft)
+		if replace&(uint64(1)<<uint(slot)) != 0 {
+			totalBytes += batch.entries[slotEntry[slot]].keyLength
+		} else {
+			totalBytes += len(old.Key(slot))
+		}
+	}
+	keySpans := make([]chunkKeySpan, n)
+	keyBytes := make([]byte, totalBytes)
+	pos := 0
+	for bitsLeft := live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+		slot := bits.TrailingZeros64(bitsLeft)
+		var k string
+		if replace&(uint64(1)<<uint(slot)) != 0 {
+			k = batch.keyView(batch.entries[slotEntry[slot]])
+		} else {
+			k = old.Key(slot)
+		}
+		copy(keyBytes[pos:], k)
+		keySpans[slot] = chunkKeySpan{off: uint32(pos), len: uint32(len(k))}
+		pos += len(k)
+	}
+	chunk.keySpans = keySpans
+	chunk.keyBytes = keyBytes
+}
+
+func prepareStoreSegmentMultiShape(
+	docs *Segment,
+	options StateOptions,
+	postings bool,
+	old *Chunk,
+	live, replace uint64,
+	totalSrcBytes int,
+) {
+	initChunkSegment(docs, options, postings)
+	count := bits.OnesCount64(live)
+	docs.docs = make([]vibejson.Index, 0, count)
+	if totalSrcBytes > 0 {
+		docs.srcChunk = make([]byte, 0, totalSrcBytes)
+	}
+	if old == nil {
+		return
+	}
+	entryCap := 0
+	narrowCap := 0
+	shaped := false
+	hasTemplates := old.Docs.mappedDocs != nil && len(old.Docs.mappedDocs.templates) != 0
+	surviving := live &^ replace
+	for bitsLeft := surviving; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+		slot := bits.TrailingZeros64(bitsLeft)
+		if old.Live&(uint64(1)<<uint(slot)) == 0 {
+			continue
+		}
+		oldOrd := int(old.Ord[slot])
+		if hasTemplates {
+			if template, ok := old.Docs.TemplateAt(oldOrd); ok {
+				entryCap += len(template.Index.Entries)
+				continue
+			}
+		}
+		ref := old.Docs.ShapeTapeRefAt(oldOrd)
+		if ref.Rec != nil {
+			shaped = true
+		}
+		if ref.Narrow {
+			narrowCap += len(ref.Rec.Fields)
+		}
+		docs.shapes.seedRecord(ref.Rec)
+	}
+	avgNarrow := 0
+	if old.Count != 0 {
+		avgNarrow = old.Docs.narrowLen() / int(old.Count)
+	}
+	for bitsLeft := replace; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+		slot := bits.TrailingZeros64(bitsLeft)
+		if old.Live&(uint64(1)<<uint(slot)) != 0 {
+			oldOrd := int(old.Ord[slot])
+			if !hasTemplates {
+				ref := old.Docs.ShapeTapeRefAt(oldOrd)
+				if ref.Narrow {
+					narrowCap += len(ref.Rec.Fields)
+				}
+			} else if _, ok := old.Docs.TemplateAt(oldOrd); !ok {
+				ref := old.Docs.ShapeTapeRefAt(oldOrd)
+				if ref.Narrow {
+					narrowCap += len(ref.Rec.Fields)
+				}
+			}
+		} else if avgNarrow != 0 {
+			narrowCap += avgNarrow
+		}
+	}
+	if count > 1 && shaped {
+		docs.tapeRefs = make([]ShapeTapeRef, 0, count)
+	}
+	if narrowCap != 0 {
+		docs.narrow = make([]ShapeNarrowValue, 0, narrowCap)
+	}
+	if entryCap != 0 {
+		docs.entryChunk = make([]vibejson.IndexEntry, 0, entryCap)
+	}
+}
+
+// buildStoreChunkMulti applies a coalesced set of slot edits (overwrites,
+// inserts, and deletes) to one chunk in a single rebuild. All replaced
+// documents are parsed and validated into the caller's scratch tape before
+// allocating the final chunk and one exact-sized entry/source slab.
+func buildStoreChunkMulti(
+	options StateOptions,
+	schema *Schema,
+	postings bool,
+	old *Chunk,
+	live, replace uint64,
+	keysUnchanged bool,
+	batch *WriteBatch,
+	slotEntry *[MaxChunkDocuments]int32,
+	scratch *[]vibejson.IndexEntry,
+) (*Chunk, error) {
+	if live == 0 {
+		return nil, nil
+	}
+	if replace == 0 {
+		return buildStoreChunk(options, postings, old, live, -1, "", nil, scratch)
+	}
+	if replace&(replace-1) == 0 {
+		slot := bits.TrailingZeros64(replace)
+		entry := batch.entries[slotEntry[slot]]
+		key := batch.keyView(entry)
+		src := batch.value(entry)
+		if schema != nil {
+			return buildStoreChunkSchema(
+				options, schema, postings, old, live, slot, key, src, scratch,
+			)
+		}
+		return buildStoreChunk(
+			options, postings, old, live, slot, key, src, scratch,
+		)
+	}
+
+	totalSrcBytes := 0
+	for bitsLeft := replace; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+		slot := bits.TrailingZeros64(bitsLeft)
+		totalSrcBytes += batch.entries[slotEntry[slot]].valueLength
+	}
+
+	if options.ShapeTapes {
+		chunk := &Chunk{Live: live}
+		prepareStoreSegmentMultiShape(&chunk.Docs, options, postings, old, live, replace, totalSrcBytes)
+		for bitsLeft := live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+			slot := bits.TrailingZeros64(bitsLeft)
+			var ord int
+			if replace&(uint64(1)<<uint(slot)) != 0 {
+				src := batch.value(batch.entries[slotEntry[slot]])
+				var err error
+				if schema != nil {
+					ord, err = chunk.Docs.appendStoreSchema(src, schema)
+				} else {
+					ord, err = chunk.Docs.Append(src)
+				}
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				ord = appendStoreDoc(&chunk.Docs, &old.Docs, int(old.Ord[slot]))
+			}
+			chunk.Ord[slot] = uint8(ord)
+			chunk.Count++
+		}
+		populateChunkKeysMulti(chunk, old, live, replace, keysUnchanged, batch, slotEntry)
+		chunk.Docs.sealIngest()
+		return chunk, nil
+	}
+
+	// Non-ShapeTapes fast path: copy all replaced payloads into one exact
+	// source slab, parse and schema-validate every replaced document into
+	// scratch, then allocate one exact entry slab and commit every row once.
+	srcSlab := make([]byte, totalSrcBytes)
+	var srcStart, srcEnd [MaxChunkDocuments]int
+	srcPos := 0
+	for bitsLeft := replace; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+		slot := bits.TrailingZeros64(bitsLeft)
+		val := batch.value(batch.entries[slotEntry[slot]])
+		srcStart[slot] = srcPos
+		srcPos += copy(srcSlab[srcPos:], val)
+		srcEnd[slot] = srcPos
+	}
+
+	var buf []vibejson.IndexEntry
+	if scratch != nil {
+		buf = (*scratch)[:0]
+	}
+	if cap(buf) == 0 {
+		buf = make([]vibejson.IndexEntry, 0, singleAppendTapeDefaultCap)
+	}
+	var entryStart, entryEnd [MaxChunkDocuments]int
+	used := 0
+	for bitsLeft := replace; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+		slot := bits.TrailingZeros64(bitsLeft)
+		src := srcSlab[srcStart[slot]:srcEnd[slot]:srcEnd[slot]]
+		free := buf[used:]
+		index, err := vibejson.BuildIndexOptions(src, free, options.IndexOptions)
+		if errors.Is(err, document.ErrIndexFull) {
+			need := used + len(src) + 2
+			if cap(buf) < need {
+				nextCap := max(need, cap(buf)*2)
+				grown := make([]vibejson.IndexEntry, used, nextCap)
+				copy(grown, buf[:used])
+				buf = grown
+			}
+			free = buf[used:]
+			index, err = vibejson.BuildIndexOptions(src, free, options.IndexOptions)
+		}
+		if err != nil {
+			if scratch != nil && cap(buf) <= singleAppendTapeMaxCap {
+				*scratch = buf[:0]
+			}
+			return nil, err
+		}
+		if schema != nil {
+			if err := schema.ValidateIndex(index); err != nil {
+				if scratch != nil && cap(buf) <= singleAppendTapeMaxCap {
+					*scratch = buf[:0]
+				}
+				return nil, err
+			}
+		}
+		n := len(index.Entries)
+		entryStart[slot] = used
+		if n > 0 {
+			if cap(buf)-used >= n && &index.Entries[0] == &buf[:used+1][used] {
+				buf = buf[:used+n]
+			} else {
+				buf = append(buf, index.Entries...)
+			}
+		}
+		used += n
+		entryEnd[slot] = used
+	}
+
+	templateEntries := 0
+	if old != nil && old.Docs.mappedDocs != nil && len(old.Docs.mappedDocs.templates) != 0 {
+		for bitsLeft := live &^ replace; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+			slot := bits.TrailingZeros64(bitsLeft)
+			if template, ok := old.Docs.TemplateAt(int(old.Ord[slot])); ok {
+				templateEntries += len(template.Index.Entries)
+			}
+		}
+	}
+
+	chunk := &Chunk{Live: live}
+	initChunkSegment(&chunk.Docs, options, postings)
+	chunk.Docs.singleAppend = true
+	chunk.Docs.docs = make([]vibejson.Index, 0, bits.OnesCount64(live))
+	var entrySlab []vibejson.IndexEntry
+	if used+templateEntries > 0 {
+		if templateEntries > 0 {
+			chunk.Docs.entryChunk = make([]vibejson.IndexEntry, used, used+templateEntries)
+			copy(chunk.Docs.entryChunk, buf[:used])
+			entrySlab = chunk.Docs.entryChunk
+		} else {
+			entrySlab = make([]vibejson.IndexEntry, used)
+			copy(entrySlab, buf[:used])
+		}
+	}
+	if scratch != nil && cap(buf) <= singleAppendTapeMaxCap {
+		*scratch = buf[:0]
+	}
+
+	for bitsLeft := live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+		slot := bits.TrailingZeros64(bitsLeft)
+		var ord int
+		if replace&(uint64(1)<<uint(slot)) != 0 {
+			src := srcSlab[srcStart[slot]:srcEnd[slot]:srcEnd[slot]]
+			entries := entrySlab[entryStart[slot]:entryEnd[slot]:entryEnd[slot]]
+			ord = chunk.Docs.commitDoc(vibejson.Index{Src: src, Entries: entries}, ShapeTapeRef{})
+		} else {
+			ord = appendStoreDoc(&chunk.Docs, &old.Docs, int(old.Ord[slot]))
+		}
+		chunk.Ord[slot] = uint8(ord)
+		chunk.Count++
+	}
+	populateChunkKeysMulti(chunk, old, live, replace, keysUnchanged, batch, slotEntry)
+	chunk.Docs.sealIngest()
+	return chunk, nil
 }
 
 // Key returns the document key stored at the given physical slot. The result
@@ -797,12 +1029,12 @@ func (c *Collection) Put(key string, src []byte) (created bool, err error) {
 			chunk, err = rebuildStoreChunkSchema(
 				state.StateOptions, schema,
 				c.options.Postings, old, int(loc.Slot),
-				storedKey, src,
+				storedKey, src, &c.putScratch,
 			)
 		} else {
 			chunk, err = rebuildStoreChunk(
 				state.StateOptions, c.options.Postings, old,
-				int(loc.Slot), storedKey, src, true,
+				int(loc.Slot), storedKey, src, true, &c.putScratch,
 			)
 		}
 		if err != nil {
@@ -831,12 +1063,12 @@ func (c *Collection) Put(key string, src []byte) (created bool, err error) {
 	if schema := c.options.Schema; schema != nil {
 		chunk, err = rebuildStoreChunkSchema(
 			state.StateOptions, schema, c.options.Postings,
-			old, slot, key, src,
+			old, slot, key, src, &c.putScratch,
 		)
 	} else {
 		chunk, err = rebuildStoreChunk(
 			state.StateOptions, c.options.Postings, old,
-			slot, key, src, true,
+			slot, key, src, true, &c.putScratch,
 		)
 	}
 	if err != nil {
@@ -893,7 +1125,7 @@ func (c *Collection) Delete(key string) (deleted bool, err error) {
 	}
 	nextChunk, err := rebuildStoreChunk(
 		state.StateOptions, c.options.Postings, old,
-		int(loc.Slot), "", nil, false,
+		int(loc.Slot), "", nil, false, &c.putScratch,
 	)
 	if err != nil {
 		return false, err
@@ -1029,17 +1261,13 @@ type Snapshot struct {
 
 // Chunks reports the snapshot's live chunk count, the unit the query work
 // budget charges scan admission by. The vector's Count is a high-water figure
-// that includes recycled chunks, so this method counts the live set directly.
+// that includes recycled chunks, whereas State.ChunkCount tracks the exact
+// live count in O(1).
 func (s Snapshot) Chunks() int {
 	if s.state == nil {
 		return 0
 	}
-	chunks := 0
-	s.state.Chunks.Each(func(_ uint32, _ *Chunk) bool {
-		chunks++
-		return true
-	})
-	return chunks
+	return int(s.state.ChunkCount)
 }
 
 // Len returns the number of keys visible in s.
