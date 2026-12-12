@@ -163,6 +163,10 @@ type Parser struct {
 	resetRole             ResetRoleStmt
 	createExt             CreateExtensionStmt
 	dropExt               DropExtensionStmt
+	createFunc            CreateFunctionStmt
+	dropFunc              DropFunctionStmt
+	setConfig             SetConfigStmt
+	funcResolver          func(name string) bool
 	allowTrailingWithData bool
 	trailingWithDataPos   int
 	lockPos               int
@@ -1130,7 +1134,7 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 	if _, _, known := scalarTypedStringHead(p.tok); known {
 		return p.parseTypedHeadResultColumn(col)
 	}
-	if scalarStarts(p.tok) {
+	if p.scalarStarts(p.tok) {
 		expr, err := p.parseScalarExpression(scalarSelect)
 		if err != nil {
 			return col, err
@@ -1777,9 +1781,9 @@ func (p *Parser) parseWindowOver(
 // argument, PARTITION BY, or window ORDER BY clause. Plain paths take the
 // zero-allocation path fast lane without touching the scalar arena.
 func (p *Parser) parseWindowScalarOrPath(reason string) (*PathExpr, *ScalarExpr, error) {
-	_, isBuiltin := builtinScalarFuncName(p.tok)
+	_, isBuiltin := p.resolveScalarFuncName(p.tok)
 	_, _, isTyped := scalarTypedStringHead(p.tok)
-	if scalarStarts(p.tok) || isBuiltin || isTyped {
+	if p.scalarStarts(p.tok) || isBuiltin || isTyped {
 		expr, err := p.parseScalarExpression(scalarOrder)
 		if err != nil {
 			return nil, nil, err
@@ -3415,7 +3419,7 @@ func (p *Parser) startsComputedGroupKey() bool {
 		if _, ok := conditionalScalarOp(p.tok); ok {
 			return true
 		}
-		if _, ok := builtinScalarFuncName(p.tok); ok {
+		if _, ok := p.resolveScalarFuncName(p.tok); ok {
 			return true
 		}
 		if p.atPGCatalogScalarFunc() {

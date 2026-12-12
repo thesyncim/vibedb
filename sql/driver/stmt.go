@@ -29,6 +29,9 @@ type stmt struct {
 	views              *preparedViewState
 	seqDDL             *preparedSequenceDDL
 	extDDL             *preparedExtensionDDL
+	funcDDL            *preparedWASMFuncDDL
+	hnswDDL            *preparedHNSWIndexDDL
+	hnswPlan           *hnswQueryPlan
 	pointPredicate     *sqlast.Expr
 	pointPath          string
 	pointCandidate     bool
@@ -184,10 +187,10 @@ func (s *stmt) preflightExec(got int) error {
 	if s.closed {
 		return errors.New("vibedb: statement is closed")
 	}
-	if s.tree != nil && (isSavepointKind(s.tree.Kind) || isRBACStatementKind(s.tree.Kind)) {
+	if s.tree != nil && (isSavepointKind(s.tree.Kind) || isRBACStatementKind(s.tree.Kind) || s.tree.Kind == sqlast.KindSetConfig) {
 		return s.checkArgumentCount(got)
 	}
-	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil && s.extDDL == nil {
+	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil && s.extDDL == nil && s.funcDDL == nil && s.hnswDDL == nil {
 		return errors.New("vibedb: SELECT returns rows; use Query")
 	}
 	if s.query != nil || s.explain || (s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil) {
@@ -223,8 +226,14 @@ func (s *stmt) Close() error {
 	s.mutation = nil
 	s.insertSource = nil
 	s.views = nil
+	if s.hnswPlan != nil {
+		s.hnswPlan.release()
+	}
 	s.seqDDL = nil
 	s.extDDL = nil
+	s.funcDDL = nil
+	s.hnswDDL = nil
+	s.hnswPlan = nil
 	s.pointPredicate = nil
 	s.pointPath = ""
 	s.pointCandidate = false
@@ -571,6 +580,7 @@ func (s *stmt) queryRowsCandidates(
 			return nil, errors.New("vibedb: candidate primary path does not match the live table")
 		}
 		var source query.Source
+		var txNeedVectorExt bool
 		pointPredicate := s.pointPredicate
 		pointRead := candidateRead || s.pointCandidate && s.pointPath == state.primaryKey
 		if pointRead && s.conn.tx.isolation == IsolationSerializable {
@@ -617,7 +627,16 @@ func (s *stmt) queryRowsCandidates(
 				source = query.FromFileRange(state.snapshot, &s.conn.fileRange)
 			}
 		} else {
-			source, err = s.conn.tx.querySource(s.query.Collection())
+			hnswUsed := false
+			if s.hnswPlan != nil && state.snapshot != nil && !state.truncated && len(state.pending) == 0 &&
+				(state.readCut == nil || state.readCut.FullOwnership()) {
+				source, hnswUsed, txNeedVectorExt, err = s.conn.hnswQuerySource(
+					ctx, s.hnswPlan, state.incarnation, state.snapshot, args,
+				)
+			}
+			if !hnswUsed && err == nil {
+				source, err = s.conn.tx.querySource(s.query.Collection())
+			}
 		}
 		if err != nil {
 			return nil, err
@@ -634,6 +653,11 @@ func (s *stmt) queryRowsCandidates(
 		if w := driverDynamicWorkers(prevWorkers, txRows, pointRead); w != prevWorkers {
 			s.conn.exec.Options.Workers = w
 			defer func() { s.conn.exec.Options.Workers = prevWorkers }()
+		}
+		if txNeedVectorExt {
+			prevExt := s.conn.exec.Options.Extensions
+			s.conn.exec.Options.Extensions = s.conn.db.hnsw.vectorFallbackExt(prevExt)
+			defer func() { s.conn.exec.Options.Extensions = prevExt }()
 		}
 		cursor, err := s.query.RunInto(&s.conn.exec, source, args)
 		if err != nil {
@@ -774,6 +798,8 @@ func (s *stmt) queryRowsCandidates(
 		snapshot           *durable.Snapshot
 		inlineColumnarSnap bool
 		inlineQuerySnap    bool
+		needVectorExt      bool
+		hnswUsed           bool
 	)
 	pointPredicate := s.pointPredicate
 	if candidateRead || s.pointCandidate && s.pointPath == t.meta.PrimaryKey {
@@ -845,16 +871,25 @@ func (s *stmt) queryRowsCandidates(
 		}
 	} else if t.collection == nil {
 		source = query.FromSnapshot(store.Snapshot{})
-	} else if t.isColumnar() {
-		err = t.collection.SnapshotInto(&s.conn.columnarSnap)
-		if err == nil {
-			inlineColumnarSnap = true
-			source = query.FromFileColumnar(&s.conn.columnarSnap, t.columnarSchema)
-		}
 	} else {
-		snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
-		if err == nil {
-			source = query.FromFile(snapshot)
+		if s.hnswPlan != nil {
+			source, hnswUsed, needVectorExt, err = s.conn.hnswQuerySource(
+				ctx, s.hnswPlan, t, nil, args,
+			)
+		}
+		if !hnswUsed && err == nil {
+			if t.isColumnar() {
+				err = t.collection.SnapshotInto(&s.conn.columnarSnap)
+				if err == nil {
+					inlineColumnarSnap = true
+					source = query.FromFileColumnar(&s.conn.columnarSnap, t.columnarSchema)
+				}
+			} else {
+				snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
+				if err == nil {
+					source = query.FromFile(snapshot)
+				}
+			}
 		}
 	}
 	s.conn.db.mu.RUnlock()
@@ -871,6 +906,11 @@ func (s *stmt) queryRowsCandidates(
 	if w := driverDynamicWorkers(prevWorkers, scanRows, false); w != prevWorkers {
 		s.conn.exec.Options.Workers = w
 		defer func() { s.conn.exec.Options.Workers = prevWorkers }()
+	}
+	if needVectorExt {
+		prevExt := s.conn.exec.Options.Extensions
+		s.conn.exec.Options.Extensions = s.conn.db.hnsw.vectorFallbackExt(prevExt)
+		defer func() { s.conn.exec.Options.Extensions = prevExt }()
 	}
 	cursor, err := s.query.RunInto(&s.conn.exec, source, args)
 	if inlineColumnarSnap {
@@ -1522,6 +1562,9 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 	if s.tree != nil && (s.tree.Kind == sqlast.KindSetRole || s.tree.Kind == sqlast.KindResetRole) {
 		return s.conn.execRBACStatement(ctx, s.tree)
 	}
+	if s.tree != nil && s.tree.Kind == sqlast.KindSetConfig {
+		return s.conn.execSetConfig(s.tree.SetConfig)
+	}
 	if err := s.checkRBAC(); err != nil {
 		return nil, err
 	}
@@ -1552,12 +1595,12 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 		}
 		return result{}, nil
 	}
-	if s.mutation != nil || (s.views != nil && s.views.ddl != nil) || s.seqDDL != nil || s.extDDL != nil {
+	if s.mutation != nil || (s.views != nil && s.views.ddl != nil) || s.seqDDL != nil || s.extDDL != nil || s.funcDDL != nil || s.hnswDDL != nil {
 		if err := s.conn.requireDirectWriteAllowed(); err != nil {
 			return nil, err
 		}
 	}
-	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil && s.extDDL == nil {
+	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil && s.extDDL == nil && s.funcDDL == nil && s.hnswDDL == nil {
 		return nil, errors.New("vibedb: SELECT returns rows; use Query")
 	}
 	if s.views != nil && s.views.ddl != nil {
@@ -1568,6 +1611,12 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 	}
 	if s.extDDL != nil {
 		return s.conn.execExtensionDDL(ctx, s.extDDL)
+	}
+	if s.funcDDL != nil {
+		return s.conn.execWASMFuncDDL(ctx, s.funcDDL)
+	}
+	if s.hnswDDL != nil {
+		return s.conn.execHNSWIndexDDL(ctx, s.hnswDDL)
 	}
 	if s.conn.tx != nil {
 		if err := contextCheckpoint(ctx); err != nil {

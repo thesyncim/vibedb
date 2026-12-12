@@ -758,6 +758,7 @@ scanned:
 	}
 	child := s.owner.nextSetLeafParser()
 	child.cancel = s.owner.cancel
+	child.funcResolver = s.owner.funcResolver
 	child.hiddenMutationTable = s.owner.hiddenMutationTable
 	child.hiddenMutationAlias = s.owner.hiddenMutationAlias
 	var outerRanges *correlationRangeScope

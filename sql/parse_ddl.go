@@ -61,6 +61,9 @@ func (p *Parser) parseCreate(dst *Statement) error {
 	case tokenTextEqual(p.tok, "EXTENSION"):
 		dst.Kind, dst.CreateExtension = KindCreateExtension, &p.createExt
 		return p.parseCreateExtension()
+	case tokenTextEqual(p.tok, "FUNCTION"):
+		dst.Kind, dst.CreateFunction = KindCreateFunction, &p.createFunc
+		return p.parseCreateFunction(false)
 	case p.atKeyword(kwMaterialized):
 		position := p.tok.pos
 		p.advance()
@@ -80,8 +83,12 @@ func (p *Parser) parseCreate(dst *Statement) error {
 			dst.Kind, dst.CreateView = KindCreateView, &p.view
 			return p.parseCreateView(-1, true)
 		}
+		if tokenTextEqual(p.tok, "FUNCTION") {
+			dst.Kind, dst.CreateFunction = KindCreateFunction, &p.createFunc
+			return p.parseCreateFunction(true)
+		}
 		return p.featureNotSupportedHere(
-			"CREATE OR REPLACE is only supported for VIEW",
+			"CREATE OR REPLACE is only supported for VIEW and FUNCTION",
 		)
 	case p.tok.kind == tokIdent && isUnsupportedCreateObject(p.tok.text):
 		return p.featureNotSupportedHere(
@@ -93,7 +100,7 @@ func (p *Parser) parseCreate(dst *Statement) error {
 
 func isUnsupportedCreateObject(name string) bool {
 	switch asciiUpper(name) {
-	case "SCHEMA", "TYPE", "DOMAIN", "FUNCTION", "PROCEDURE",
+	case "SCHEMA", "TYPE", "DOMAIN", "PROCEDURE",
 		"TRIGGER", "POLICY", "DATABASE",
 		"PUBLICATION", "SUBSCRIPTION", "TABLESPACE", "COLLATION",
 		"AGGREGATE", "OPERATOR", "RULE", "SERVER", "FOREIGN", "UNLOGGED":
@@ -1557,6 +1564,14 @@ func (p *Parser) parseCreateIndex(unique bool) error {
 indexDone:
 	if p.idx.Method == "tin" && len(p.idx.Paths) != 1 {
 		return p.errHere("USING tin indexes one text path; compound full-text indexes are not supported")
+	}
+	if p.idx.Method == "hnsw" {
+		if len(p.idx.Paths) != 1 {
+			return p.errHere("USING hnsw indexes one vector path; compound HNSW indexes are not supported")
+		}
+		if p.idx.Unique {
+			return p.errHere("USING hnsw does not support UNIQUE")
+		}
 	}
 	if err := p.expectEnd(); err != nil {
 		return err

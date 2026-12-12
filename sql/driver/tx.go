@@ -126,6 +126,8 @@ type tx struct {
 	primaryMutationGuard *primaryMutationGuard
 	rowLocks             []rowLockKey
 	ddl                  *txDDLState
+	hnswEfSearch         int
+	hasHNSWEfSearch      bool
 }
 
 var (
@@ -2770,6 +2772,7 @@ func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 	}
 	if collectionMutationPublished(collection, beforeGeneration, err) {
 		table.conflicts.recordTransaction(state)
+		t.conn.db.hnswOnTxTableCommitLocked(name, table, state)
 	}
 	return transactionBatchError(err)
 }
@@ -2861,6 +2864,7 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 		collection := dirty[i].table.collection
 		if collectionMutationPublished(collection, before[name], err) {
 			dirty[i].table.conflicts.recordTransaction(dirty[i].state)
+			t.conn.db.hnswOnTxTableCommitLocked(name, dirty[i].table, dirty[i].state)
 		}
 	}
 	return transactionBatchError(err)

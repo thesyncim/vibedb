@@ -216,3 +216,68 @@ func TestExtensionGatewayDurabilityAuthzAndRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPGExtensionCatalogCluster(t *testing.T) {
+	ctx := context.Background()
+	server, backend := newClusterExtensionTestServer(t, nil, nil)
+	c := openSQLDiagnosticWireSession(t, server)
+
+	// Before CREATE EXTENSION, pg_extension is empty and calling ext funcs fails with 42883.
+	res, err := backend.QueryExtensionSQL(ctx, `SELECT extname FROM pg_catalog.pg_extension`)
+	if err != nil {
+		t.Fatalf("QueryExtensionSQL empty pg_extension: %v", err)
+	}
+	if res.RowCount != 0 {
+		t.Fatalf("initial pg_extension rows = %d, want 0", res.RowCount)
+	}
+	if _, err := backend.QueryExtensionSQL(ctx, `SELECT digest('abc', 'sha256')`); err == nil {
+		t.Fatal("expected error calling digest() before CREATE EXTENSION pgcrypto")
+	}
+
+	wireRequireOK(t, c.query(t, `CREATE EXTENSION pgcrypto`), 'I')
+	wireRequireOK(t, c.query(t, `CREATE EXTENSION vector`), 'I')
+	wireRequireOK(t, c.query(t, `CREATE EXTENSION "uuid-ossp"`), 'I')
+
+	// Query pg_catalog.pg_extension.
+	res, err = backend.QueryExtensionSQL(ctx, `SELECT extname, extversion FROM pg_catalog.pg_extension ORDER BY extname`)
+	if err != nil {
+		t.Fatalf("QueryExtensionSQL pg_extension: %v", err)
+	}
+	if res.RowCount != 3 {
+		t.Fatalf("pg_extension rows = %d, want 3", res.RowCount)
+	}
+	n0, _ := res.Columns[0].Cells[0].Text()
+	n1, _ := res.Columns[0].Cells[1].Text()
+	n2, _ := res.Columns[0].Cells[2].Text()
+	if n0 != "pgcrypto" || n1 != "uuid-ossp" || n2 != "vector" {
+		t.Fatalf("pg_extension names = [%q %q %q], want [pgcrypto uuid-ossp vector]", n0, n1, n2)
+	}
+
+	// Query pg_catalog.pg_available_extensions.
+	availRes, err := backend.QueryExtensionSQL(ctx, `SELECT name, installed_version FROM pg_catalog.pg_available_extensions WHERE name = 'vector'`)
+	if err != nil {
+		t.Fatalf("QueryExtensionSQL pg_available_extensions: %v", err)
+	}
+	instVer, ok := availRes.Columns[1].Cells[0].Text()
+	if availRes.RowCount != 1 || !ok || instVer == "" {
+		t.Fatalf("pg_available_extensions vector row mismatch: rows=%d installed_version=%q", availRes.RowCount, instVer)
+	}
+
+	// Execute live built-in extension scalar functions through cluster backend.
+	fnRes, err := backend.QueryExtensionSQL(ctx, `SELECT uuid_generate_v4(), digest('hello', 'sha256'), cosine_distance('[1,0]', '[0,1]')`)
+	if err != nil {
+		t.Fatalf("QueryExtensionSQL ext funcs: %v", err)
+	}
+	if fnRes.RowCount != 1 {
+		t.Fatalf("ext funcs rows = %d, want 1", fnRes.RowCount)
+	}
+	if gotUUID, _ := fnRes.Columns[0].Cells[0].Text(); len(gotUUID) != 36 {
+		t.Fatalf("uuid_generate_v4() = %q, want 36-char UUID", gotUUID)
+	}
+	if gotDigest, _ := fnRes.Columns[1].Cells[0].Text(); gotDigest != `\x2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824` {
+		t.Fatalf("digest('hello', 'sha256') = %q", gotDigest)
+	}
+	if gotDist, ok := fnRes.Columns[2].Cells[0].Float64(); !ok || gotDist < 0.99 || gotDist > 1.01 {
+		t.Fatalf("cosine_distance('[1,0]','[0,1]') = %v (ok=%v), want 1.0", gotDist, ok)
+	}
+}

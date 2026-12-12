@@ -1821,6 +1821,7 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 		}
 		if collectionMutationPublished(t.collection, beforeGen, err) {
 			t.conflicts.recordKeys(keys)
+			p.db.hnswOnFKEditsLocked(name, t, keys, tableEdits)
 		}
 		return mapDurableUniqueConstraintError(err)
 	}
@@ -1867,6 +1868,7 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 		})
 		if collectionMutationPublished(t.collection, beforeGen, err) {
 			t.conflicts.recordKeys(keys)
+			p.db.hnswOnFKEditsLocked(name, t, keys, tableEdits)
 		}
 		return mapDurableUniqueConstraintError(err)
 	}
@@ -1923,6 +1925,7 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 		t := p.db.tables[name]
 		if collectionMutationPublished(t.collection, before[name], err) {
 			t.conflicts.recordKeys(p.editOrder[name])
+			p.db.hnswOnFKEditsLocked(name, t, p.editOrder[name], p.edits[name])
 		}
 	}
 	return mapDurableUniqueConstraintError(err)

@@ -28,6 +28,9 @@ func (p *Parser) parseDrop(dst *Statement) error {
 	case tokenTextEqual(p.tok, "EXTENSION"):
 		dst.Kind, dst.DropExtension = KindDropExtension, &p.dropExt
 		return p.parseDropExtension()
+	case tokenTextEqual(p.tok, "FUNCTION"):
+		dst.Kind, dst.DropFunction = KindDropFunction, &p.dropFunc
+		return p.parseDropFunction()
 	case p.atKeyword(kwMaterialized):
 		p.advance()
 		if err := p.expectKeyword(kwView, "VIEW after MATERIALIZED"); err != nil {
@@ -373,7 +376,7 @@ func tokenTextEqual(tok token, value string) bool {
 func recognizedDropObjectKind(value string) bool {
 	switch strings.ToUpper(value) {
 	case "VIEW", "MATERIALIZED", "SCHEMA", "DATABASE",
-		"TYPE", "DOMAIN", "FUNCTION", "PROCEDURE", "TRIGGER", "POLICY",
+		"TYPE", "DOMAIN", "PROCEDURE", "TRIGGER", "POLICY",
 		"COLLATION":
 		return true
 	default:

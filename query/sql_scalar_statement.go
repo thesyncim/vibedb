@@ -202,6 +202,7 @@ type statementScalar struct {
 	cardinality        bool
 	groupedCardinality bool
 	hasAggregate       bool
+	hasExtOrCustom     bool
 	// scoreSlot is the ==> slot every SCORE() node evaluates against, or -1
 	// when the statement uses no SCORE(). The query package's post-compile
 	// score pass sets it once SCORE()'s exactly-one-==> rule is proven;
@@ -231,6 +232,9 @@ type statementScalar struct {
 	// contain scalar subqueries, keeping ordinary statementScalar footprints
 	// compact and avoiding per-execution context zeroing when unused.
 	subqueries *statementScalarSubqueries
+	// extState is allocated lazily only for statements invoking ext/ built-ins,
+	// runtime WASM UDFs, or vector distance operators.
+	extState *extEvalState
 }
 
 // bindColumnarGroupPostOrder attaches a post-aggregation ORDER BY + LIMIT/OFFSET
@@ -745,7 +749,7 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		if expr.Op.Conditional() {
 			return r.compileConditional(s, expr)
 		}
-		if expr.Op > sqlast.ScalarConcat {
+		if expr.Op > sqlast.ScalarConcat && !expr.Op.VectorDistance() {
 			return 0, fmt.Errorf("query: invalid scalar binary operation %d", expr.Op)
 		}
 		left, err := r.compileExpr(s, expr.Left)
@@ -756,11 +760,14 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		if err != nil {
 			return 0, err
 		}
+		if expr.Op.VectorDistance() {
+			r.hasExtOrCustom = true
+		}
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarBinary, op: expr.Op, left: left, right: right, pos: expr.Pos,
 		})
 	case sqlast.ScalarCast:
-		if expr.Cast > sqlast.ScalarCastJSON {
+		if expr.Cast > sqlast.ScalarCastVector {
 			return 0, fmt.Errorf("query: invalid scalar CAST target %d", expr.Cast)
 		}
 		if operand, typed, ok, err := foldTextBooleanConstant(expr); err != nil {
@@ -802,6 +809,9 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			argNodes[i] = compiledArg
 		}
 		compiledRegex := r.precompileLiteralRegexFunc(expr.Value.Text, argNodes)
+		if maybeExtOrCustomFuncName(expr.Value.Text) {
+			r.hasExtOrCustom = true
+		}
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarFunc, dependency: -1, left: -1, right: -1,
 			pos: expr.Pos, funcName: expr.Value.Text, funcArgs: argNodes,
@@ -1297,7 +1307,7 @@ func (r *statementScalar) nodeType(root int32) ValueType {
 		return TypeNumber
 	case statementScalarCast:
 		switch node.cast {
-		case sqlast.ScalarCastText:
+		case sqlast.ScalarCastText, sqlast.ScalarCastVector:
 			return TypeString
 		case sqlast.ScalarCastBoolean:
 			return TypeBool
@@ -1353,7 +1363,7 @@ func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 		return OutputSQLNumber
 	case statementScalarCast:
 		switch node.cast {
-		case sqlast.ScalarCastText:
+		case sqlast.ScalarCastText, sqlast.ScalarCastVector:
 			return OutputSQLText
 		case sqlast.ScalarCastBoolean:
 			return OutputSQLBool
@@ -1462,6 +1472,14 @@ func (r *statementScalar) evalNodes(
 			left, right := r.values[node.left], r.values[node.right]
 			if left.value.kind == kindNull || right.value.kind == kindNull {
 				value.value = scalar{kind: kindNull}
+				break
+			}
+			if node.op.VectorDistance() {
+				vecVal, vecErr := r.evalVectorBinaryOp(node.op, left, right, arena)
+				if vecErr != nil {
+					return vecErr
+				}
+				value = vecVal
 				break
 			}
 			if node.op == sqlast.ScalarConcat {
@@ -1640,6 +1658,11 @@ func (r *statementScalar) clearValues() {
 	if r.ordered != nil {
 		clear(r.ordered.values)
 		clear(r.ordered.cells)
+	}
+	if r.extState != nil {
+		clear(r.extState.args[:])
+		clear(r.extState.argsSlice)
+		clear(r.extState.staged)
 	}
 }
 
@@ -2006,12 +2029,21 @@ func (r *statementScalar) execute(
 		}
 		r.resetSubqueryCache()
 	}
+	if r.hasExtOrCustom && (options.Extensions != nil || options.CustomFuncs != nil) {
+		st := r.ensureExtState()
+		st.extensions = options.Extensions
+		st.customFuncs = options.CustomFuncs
+	}
 	defer func() {
 		r.sequences = nil
 		r.catalogFuncs = nil
 		if r.subqueries != nil {
 			r.subqueries.ctx = scalarSubqueryExecContext{}
 			r.releaseSubqueryRelations(frame)
+		}
+		if r.extState != nil {
+			r.extState.extensions = nil
+			r.extState.customFuncs = nil
 		}
 		r.clearValues()
 	}()
@@ -2187,6 +2219,15 @@ func (r *statementScalar) execute(
 		result.Columns[column].Cells = cells
 	}
 
+	if r.customFuncProvider() != nil && rows > 0 {
+		if handled, batchErr := r.tryExecuteBatchCustomFuncs(s, result, rows, startRow, hasPredicate, sel, options); handled {
+			if batchErr != nil {
+				result.abortResult()
+				return Cursor{}, batchErr
+			}
+			return Cursor{st: s, res: result, cur: -1, left: -1}, nil
+		}
+	}
 	r.resultArena.reset()
 	for outRow := 0; outRow < rows; outRow++ {
 		row := startRow + outRow

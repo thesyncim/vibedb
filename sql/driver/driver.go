@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -237,6 +238,8 @@ func (c *dbConnector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 	}
 	cn.seqSession.conn = cn
 	cn.exec.Options.Sequences = &cn.seqSession
+	cn.exec.Options.Extensions = c.db.extensions
+	cn.exec.Options.CustomFuncs = c.db.wasmFuncs
 	return cn, nil
 }
 
@@ -350,6 +353,12 @@ type conn struct {
 	querySnapInUse bool
 	colKeys        [][]byte
 	colDocs        [][]byte
+	hnswEfSearch   int
+	hnswQueryVec   []float32
+	hnswResults    []hnsw.SearchResult
+	hnswSnap       durable.Snapshot
+	hnswFilter     hnswFilterEval
+	hnswFilterFn   func(uint64) bool
 }
 
 var (
@@ -587,18 +596,25 @@ func (c *conn) prepareContextMode(
 	var ownedText string
 	var err error
 	cancel := c.exec.Options.Cancel
+	hasCustomFuncs := c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() > 0
 	if c.retainReadPreparation {
 		// Parser tokens and query metadata borrow src. Own it before parsing.
 		src = strings.Clone(src)
 		ownedText = src
 		parser = new(sqlast.Parser)
+		if hasCustomFuncs {
+			parser.SetFuncResolver(c.db.wasmFuncs.HasFunc)
+		}
 		setReadPreparationCancellation(parser, ctx, cancel)
 		tree = new(sqlast.Statement)
 		err = parser.ParseStatement(tree, src)
-	} else if ctx.Done() == nil && cancel == nil {
+	} else if ctx.Done() == nil && cancel == nil && !hasCustomFuncs {
 		tree, err = sqlast.ParseStatement(src)
 	} else {
 		var transient sqlast.Parser
+		if hasCustomFuncs {
+			transient.SetFuncResolver(c.db.wasmFuncs.HasFunc)
+		}
 		setReadPreparationCancellation(&transient, ctx, cancel)
 		tree = new(sqlast.Statement)
 		err = transient.ParseStatement(tree, src)
@@ -674,6 +690,29 @@ func (c *conn) prepareContextMode(
 		s.rbacAction = tree.Kind.String()
 		return s, nil
 	}
+	if tree.Kind == sqlast.KindCreateFunction || tree.Kind == sqlast.KindDropFunction {
+		var ddl *preparedWASMFuncDDL
+		ddl, err = c.prepareWASMFuncDDL(src, tree)
+		if err != nil {
+			return nil, err
+		}
+		s.funcDDL = ddl
+		s.rbacSuperuser = true
+		s.rbacAction = tree.Kind.String()
+		return s, nil
+	}
+	if tree.Kind == sqlast.KindSetConfig {
+		return s, nil
+	}
+	if tree.Kind == sqlast.KindCreateIndex && tree.CreateIndex != nil && tree.CreateIndex.Method == "hnsw" {
+		var ddl *preparedHNSWIndexDDL
+		ddl, err = c.prepareHNSWIndexDDL(tree)
+		if err != nil {
+			return nil, err
+		}
+		s.hnswDDL = ddl
+		return s, nil
+	}
 	if isSavepointKind(tree.Kind) {
 		return s, nil
 	}
@@ -720,6 +759,21 @@ func (c *conn) prepareContextMode(
 					if roleParsed, parseErr := sqlast.ParseStatement(expandedRoles); parseErr == nil && roleParsed != nil && roleParsed.Kind == sqlast.KindSelect && roleParsed.Select != nil {
 						src = expandedRoles
 						*tree = *roleParsed
+					}
+				}
+			} else if expandedExt, ok := ExpandVirtualPGExtensionStar(src, tree.Select); ok {
+				relName := tree.Select.From[0].Name
+				isShadowed := false
+				if !strings.HasPrefix(strings.ToLower(relName), "pg_catalog.") {
+					if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
+						_, isShadowed = c.db.tables[relName]
+						c.db.mu.RUnlock()
+					}
+				}
+				if !isShadowed {
+					if extParsed, parseErr := sqlast.ParseStatement(expandedExt); parseErr == nil && extParsed != nil && extParsed.Kind == sqlast.KindSelect && extParsed.Select != nil {
+						src = expandedExt
+						*tree = *extParsed
 					}
 				}
 			}
@@ -825,6 +879,9 @@ func (c *conn) prepareContextMode(
 							)
 						s.primaryPoint = s.pointCandidate &&
 							s.pointPath == t.meta.PrimaryKey
+					}
+					if tree.Kind == sqlast.KindSelect && tree.Select != nil {
+						s.hnswPlan = compileHNSWQueryPlan(src, tree.Select)
 					}
 					c.db.mu.RUnlock()
 				}

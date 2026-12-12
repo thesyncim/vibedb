@@ -84,6 +84,12 @@ const (
 	KindCreateExtension
 	// KindDropExtension is DROP EXTENSION, carried in [Statement.DropExtension].
 	KindDropExtension
+	// KindCreateFunction is CREATE [OR REPLACE] FUNCTION ... LANGUAGE wasm.
+	KindCreateFunction
+	// KindDropFunction is DROP FUNCTION [IF EXISTS] name.
+	KindDropFunction
+	// KindSetConfig is SET [LOCAL] hnsw.* = val / RESET hnsw.*.
+	KindSetConfig
 )
 
 // String answers the statement's leading keyword.
@@ -147,6 +153,12 @@ func (k Kind) String() string {
 		return "CREATE EXTENSION"
 	case KindDropExtension:
 		return "DROP EXTENSION"
+	case KindCreateFunction:
+		return "CREATE FUNCTION"
+	case KindDropFunction:
+		return "DROP FUNCTION"
+	case KindSetConfig:
+		return "SET"
 	}
 	return "SELECT"
 }
@@ -205,6 +217,9 @@ type Statement struct {
 	ResetRole               *ResetRoleStmt
 	CreateExtension         *CreateExtensionStmt
 	DropExtension           *DropExtensionStmt
+	CreateFunction          *CreateFunctionStmt
+	DropFunction            *DropFunctionStmt
+	SetConfig               *SetConfigStmt
 }
 
 // ReturnsRows reports whether this parsed statement must execute through a
@@ -272,7 +287,8 @@ func (s *Statement) Params() int {
 		KindSavepoint, KindReleaseSavepoint, KindRollbackToSavepoint,
 		KindCreateRole, KindAlterRole, KindDropRole, KindGrant, KindRevoke,
 		KindSetRole, KindResetRole,
-		KindCreateExtension, KindDropExtension:
+		KindCreateExtension, KindDropExtension,
+		KindCreateFunction, KindDropFunction, KindSetConfig:
 		// A DDL statement has no placeholders. A schema is not data: a type, a
 		// path, and a table name are all compiled into the definition when the
 		// statement is prepared, so there is nothing left for a bind to supply.

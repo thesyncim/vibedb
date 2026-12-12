@@ -13,7 +13,9 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/sql/driver"
 )
 
 const (
@@ -299,4 +301,55 @@ func (b *PostgreSQLBackend) PGExtensionRows() []ext.PGExtensionRow {
 // PGAvailableExtensionRows returns pg_catalog.pg_available_extensions rows for b.
 func (b *PostgreSQLBackend) PGAvailableExtensionRows() []ext.PGAvailableExtensionRow {
 	return ext.PGAvailableExtensionRows(b.ExtensionManager())
+}
+
+// QueryExtensionSQL executes a SQL SELECT against b's live extension catalog
+// (pg_catalog.pg_extension, pg_catalog.pg_available_extensions) and enabled
+// ext/ built-in scalar functions.
+func (b *PostgreSQLBackend) QueryExtensionSQL(ctx context.Context, sqlText string, args ...any) (*query.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	parsed, err := sqlast.ParseStatement(sqlText)
+	if err != nil {
+		return nil, err
+	}
+	if parsed.Kind != sqlast.KindSelect || parsed.Select == nil {
+		return nil, fmt.Errorf("gateway: QueryExtensionSQL expects a SELECT statement")
+	}
+	if expanded, ok := driver.ExpandVirtualPGExtensionStar(sqlText, parsed.Select); ok {
+		if reparsed, pErr := sqlast.ParseStatement(expanded); pErr == nil && reparsed.Kind == sqlast.KindSelect && reparsed.Select != nil {
+			sqlText = expanded
+			parsed = reparsed
+		}
+	}
+	stmt, err := query.PrepareParsedStatement(sqlText, parsed.Select)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Release()
+
+	exec := &query.Exec{
+		Options: query.ExecOptions{
+			Workers:    1,
+			Extensions: b.ExtensionManager(),
+		},
+	}
+	var src query.Source
+	if deps, ok := virtualPGCatalogDeps(parsed.Select); ok && len(deps) > 0 {
+		vdb, catalogFuncs, err := driver.BuildVirtualPGCatalogWithExtensions(nil, nil, nil, nil, b.ExtensionManager(), deps, "", "")
+		if err != nil {
+			return nil, err
+		}
+		exec.Options.CatalogFuncs = catalogFuncs
+		driving := stmt.Collection()
+		if driving == "" {
+			driving = deps[0]
+		}
+		src = query.FromDatabase(vdb.Snapshot(), driving)
+	}
+	if _, err := stmt.RunInto(exec, src, args); err != nil {
+		return nil, err
+	}
+	return &exec.Result, nil
 }

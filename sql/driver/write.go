@@ -369,6 +369,12 @@ func (c *conn) execMutationCoreContext(
 		}
 		return result{}, nil
 	case query.DDLDropIndex:
+		if handled, hnswErr := d.tryDropHNSWIndexLocked(statement.Tree().DropIndex); handled {
+			if hnswErr != nil {
+				return nil, hnswErr
+			}
+			return result{}, nil
+		}
 		tableName, found, err := d.resolveDropIndexLocked(statement.Tree().DropIndex)
 		if err != nil {
 			return nil, err
@@ -563,6 +569,7 @@ func (d *database) dropTableLockedContext(
 		d.seqMu.Unlock()
 		_ = d.deletePersistedSequenceEntries(ownedSeqNames)
 	}
+	d.hnswOnDropTableLocked(name)
 	d.advanceLayoutEpochLocked()
 	if err := d.settleDroppedTablesLocked(); err != nil {
 		return nil, err
@@ -762,6 +769,7 @@ func (d *database) createTableLockedContext(
 					addCheck(chkName, col.CheckSQL)
 				}
 			}
+			vectorWidened := false
 			for i := range schemaMetaVal.Fields {
 				p := schemaMetaVal.Fields[i].Path
 				if defSQL, ok := defaultByPath[p]; ok {
@@ -781,6 +789,15 @@ func (d *database) createTableLockedContext(
 				}
 				if st, ok := sqlTypeByPath[p]; ok {
 					schemaMetaVal.Fields[i].SQLType = st
+					if st == "VECTOR" {
+						schemaMetaVal.Fields[i].Types |= uint16(store.SchemaString)
+						vectorWidened = true
+					}
+				}
+			}
+			if vectorWidened {
+				if recompiled, recErr := compileSchemaMeta(schemaMetaVal); recErr == nil {
+					definition.Schema = recompiled
 				}
 			}
 		} else {
@@ -1677,6 +1694,7 @@ func (c *conn) insertLocked(
 			// Such an unknown outcome is still a logical write for every
 			// transaction that began before it.
 			t.conflicts.recordSeeds(seeds)
+			c.db.hnswOnPutSeedsLocked(tree.Table, t, seeds)
 		}
 		if err != nil {
 			return nil, err
@@ -1695,6 +1713,7 @@ func (c *conn) insertLocked(
 	err = putSeedsAtomicForTable(t, seeds)
 	if collectionMutationPublished(t.collection, beforeGeneration, err) {
 		t.conflicts.recordSeeds(seeds)
+		c.db.hnswOnPutSeedsLocked(tree.Table, t, seeds)
 	}
 	if err != nil {
 		return nil, err
@@ -1956,6 +1975,7 @@ func (c *conn) insertSelectLocked(
 		_, err := c.db.materializeLocked(tree.Table, seeds)
 		if t.collection != nil {
 			t.conflicts.recordSeeds(seeds)
+			c.db.hnswOnPutSeedsLocked(tree.Table, t, seeds)
 		}
 		if err != nil {
 			return nil, err
@@ -1966,6 +1986,7 @@ func (c *conn) insertSelectLocked(
 	err = putSeedsAtomicForTable(t, seeds)
 	if collectionMutationPublished(t.collection, beforeGeneration, err) {
 		t.conflicts.recordSeeds(seeds)
+		c.db.hnswOnPutSeedsLocked(tree.Table, t, seeds)
 	}
 	if err != nil {
 		return nil, err
@@ -3471,6 +3492,7 @@ func (c *conn) updateLockedReturning(
 		t.collection, beforeGeneration, mutationErr,
 	) {
 		t.conflicts.recordKeys(keys)
+		c.db.hnswOnPutSingleDocLocked(statement.Collection(), t, keys, document)
 	}
 	if mutationErr != nil {
 		return nil, mapDurableUniqueConstraintError(mutationErr)
@@ -3649,6 +3671,7 @@ func (c *conn) updateColumnsLockedReturning(
 		t.collection, beforeGeneration, mutationErr,
 	) {
 		t.conflicts.recordKeys(keys)
+		c.db.hnswOnPutSeedsLocked(statement.Collection(), t, c.insertSeeds)
 	}
 	if mutationErr != nil {
 		return nil, mutationErr
@@ -3722,6 +3745,7 @@ func (c *conn) deleteLockedReturning(
 		t.collection, beforeGeneration, mutationErr,
 	) {
 		t.conflicts.recordKeys(keys)
+		c.db.hnswOnDeleteKeysLocked(statement.Collection(), t, keys)
 	}
 	if mutationErr != nil {
 		return nil, mutationErr
@@ -3888,6 +3912,7 @@ func (c *conn) updateFromJoinLockedReturning(
 	mutationErr := putSeedsAtomicForTable(t, seeds)
 	if collectionMutationPublished(t.collection, beforeGeneration, mutationErr) {
 		t.conflicts.recordSeeds(seeds)
+		c.db.hnswOnPutSeedsLocked(statement.Collection(), t, seeds)
 	}
 	if mutationErr != nil {
 		return nil, mutationErr

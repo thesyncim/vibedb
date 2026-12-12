@@ -171,7 +171,7 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 		}
 		return p.parseScalarCondition(ctx, left, pos)
 	}
-	if fnName, ok := builtinScalarFuncName(p.tok); ok {
+	if fnName, ok := p.resolveScalarFuncName(p.tok); ok {
 		pos := p.tok.pos
 		left, err := p.parseBuiltinScalarFunc(fnName, scalarContextForPredicate(ctx))
 		if err != nil {
@@ -755,7 +755,7 @@ func (p *Parser) parseLeafTail(
 	}
 	pathComparison := ctx == ctxWhere || ctx == ctxJoin || p.inCaseTruth() ||
 		p.correlation != nil && p.correlation.capture != nil
-	if fnName, ok := builtinScalarFuncName(p.tok); ok {
+	if fnName, ok := p.resolveScalarFuncName(p.tok); ok {
 		scalarCtx := scalarContextForPredicate(ctx)
 		right, err := p.parseBuiltinScalarFunc(fnName, scalarCtx)
 		if err != nil {
@@ -1099,7 +1099,7 @@ func (p *Parser) isRowValuePathStart() bool {
 	if _, ok := conditionalScalarOp(p.tok); ok {
 		return false
 	}
-	if _, ok := builtinScalarFuncName(p.tok); ok {
+	if _, ok := p.resolveScalarFuncName(p.tok); ok {
 		return false
 	}
 	if _, _, known := scalarTypedStringHead(p.tok); known {
@@ -2612,6 +2612,7 @@ func (p *Parser) parseSubqueryScopedInternal(
 	child := p.nested.parsers[p.nested.used]
 	p.nested.used++
 	child.cancel = p.cancel
+	child.funcResolver = p.funcResolver
 	child.hiddenMutationTable = p.hiddenMutationTable
 	child.hiddenMutationAlias = p.hiddenMutationAlias
 	sub := &child.sel

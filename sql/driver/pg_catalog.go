@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -60,7 +61,9 @@ func canonicalVirtualCatalogTable(name string) string {
 		"pg_description",
 		"pg_am",
 		"pg_enum",
-		"pg_database":
+		"pg_database",
+		"pg_extension",
+		"pg_available_extensions":
 		return lower
 	default:
 		return ""
@@ -196,8 +199,11 @@ type pgCatalogSnapshot struct {
 	tables     []pgCatalogTableSnap
 	tableByNam map[string]*pgCatalogTableSnap
 	views      []pgCatalogViewSnap
-	sequences  []pgCatalogSeqSnap
-	roles      []RoleInfo
+	sequences           []pgCatalogSeqSnap
+	roles               []RoleInfo
+	extensions          []ext.PGExtensionRow
+	availableExtensions []ext.PGAvailableExtensionRow
+	hnswIndexes         []hnswIndexMeta
 }
 
 func (s *pgCatalogSnapshot) catalogName() string {
@@ -371,6 +377,10 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 	}
 	d.seqMu.RUnlock()
 	snap.roles = d.snapshotEmbeddedRolesLocked(snap.oids)
+	d.snapshotEmbeddedExtensionsLocked(snap)
+	if d.hnsw != nil {
+		snap.hnswIndexes = d.hnsw.snapshotMetas()
+	}
 
 	return snap
 }
@@ -670,6 +680,10 @@ func populateVirtualCatalogCollection(col *store.Collection, canonical string, s
 		return populatePGEnum(col)
 	case "pg_database":
 		return populatePGDatabase(col, snap)
+	case "pg_extension":
+		return populatePGExtension(col, snap)
+	case "pg_available_extensions":
+		return populatePGAvailableExtensions(col, snap)
 	case "information_schema.tables":
 		return populateInfoSchemaTables(col, snap)
 	case "information_schema.columns":
@@ -1275,6 +1289,9 @@ func populatePGIndexes(col *store.Collection, snap *pgCatalogSnapshot) error {
 			}
 		}
 	}
+	if _, _, err := populatePGHNSWIndexes(col, snap, seq, buf); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1297,6 +1314,7 @@ func populatePGAM(col *store.Collection) error {
 		{405, "hash", "hashhandler", "i"},
 		{783, "gist", "gisthandler", "i"},
 		{2742, "gin", "ginhandler", "i"},
+		{4096, "hnsw", "hnswhandler", "i"},
 	}
 	var buf []byte
 	for i, r := range rows {
@@ -2082,7 +2100,8 @@ func isVirtualCatalogTextColumn(col string) bool {
 		"sequence_catalog", "sequence_schema", "sequence_name", "cycle_option",
 		"catalog_name", "schema_name", "schema_owner",
 		"default_character_set_catalog", "default_character_set_schema", "default_character_set_name",
-		"sql_path":
+		"sql_path",
+		"extname", "extversion", "name", "default_version", "installed_version", "comment":
 		return true
 	default:
 		return false
@@ -2093,7 +2112,8 @@ func isVirtualCatalogBoolColumn(col string) bool {
 	switch strings.ToLower(col) {
 	case "rolsuper", "rolinherit", "rolcreaterole", "rolcreatedb",
 		"rolcanlogin", "rolreplication", "rolbypassrls",
-		"admin_option", "inherit_option", "set_option":
+		"admin_option", "inherit_option", "set_option",
+		"extrelocatable":
 		return true
 	default:
 		return false
@@ -2102,7 +2122,7 @@ func isVirtualCatalogBoolColumn(col string) bool {
 
 func isVirtualCatalogInt8Column(col string, isRoleTable bool) bool {
 	switch strings.ToLower(col) {
-	case "rolconnlimit", "roleid", "member", "grantor":
+	case "rolconnlimit", "roleid", "member", "grantor", "extowner", "extnamespace":
 		return true
 	case "oid":
 		return isRoleTable
@@ -2118,7 +2138,7 @@ func selectTargetsRoleCatalog(tree *sqlast.SelectStmt) bool {
 	for i := range tree.From {
 		if tree.From[i].Kind == sqlast.RelationCollection {
 			c := canonicalVirtualCatalogTable(tree.From[i].Name)
-			if c == "pg_roles" || c == "pg_auth_members" {
+			if c == "pg_roles" || c == "pg_auth_members" || c == "pg_extension" {
 				return true
 			}
 		}

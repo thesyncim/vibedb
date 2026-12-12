@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/store"
@@ -86,6 +87,12 @@ type ExecOptions struct {
 	// CatalogFuncs evaluates PostgreSQL session and catalog introspection
 	// functions against the caller's live catalog metadata when present.
 	CatalogFuncs CatalogFuncProvider
+	// Extensions evaluates enabled built-in ext/ scalar extension functions
+	// (uuid-ossp, pgcrypto, pg_trgm, citext, vector, pg_stat_statements).
+	Extensions *ext.Manager
+	// CustomFuncs evaluates dynamically registered runtime scalar and batch
+	// functions (such as TinyGo WASM UDFs).
+	CustomFuncs CustomFuncProvider
 	// ResultRows bounds rows materialized before HAVING/OFFSET cursor filtering.
 	// ResultBytes bounds logical ResultColumn/Cell storage plus every cell's
 	// retained variable-width representation, including bytes borrowed from a

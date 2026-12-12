@@ -489,6 +489,8 @@ type database struct {
 	distributedTxnFile       *os.File
 	distributedTxnCollection *durable.Collection
 	extensions               *ext.Manager
+	wasmFuncs                *wasmFuncRegistry
+	hnsw                     *hnswRegistry
 	tableSchemaRevSeq        uint64
 }
 
@@ -962,6 +964,15 @@ func openDatabaseWithShardStorePolicy(
 				"vibedb: persist recovered SQL table identity: %w", err,
 			)
 		}
+	}
+	if _, err := d.extensionManagerLocked(); err != nil {
+		return nil, err
+	}
+	if _, err := d.wasmFuncRegistryLocked(); err != nil {
+		return nil, err
+	}
+	if _, err := d.hnswRegistryLocked(); err != nil {
+		return nil, err
 	}
 	// Publish the first immutable in-process layout only after catalog recovery,
 	// durable opens, and any index-mirror repair have all completed.
@@ -2552,6 +2563,10 @@ func (d *database) closeWithPolicy(terminal bool) error {
 	}
 	d.closed = true
 	d.closedAtomic.Store(true)
+	if err := d.flushHNSWIndexesLocked(); err != nil {
+		result = errors.Join(result, err)
+	}
+	d.closeWASMFuncsLocked()
 	retryable := false
 	if d.replicatedApplyCollection != nil {
 		closeErr, completed := d.collectionCloseState(d.replicatedApplyCollection)

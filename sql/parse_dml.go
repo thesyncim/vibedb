@@ -93,6 +93,16 @@ func KindOf(src string) Kind {
 			if tokenTextEqual(next, "EXTENSION") {
 				return KindCreateExtension
 			}
+			if tokenTextEqual(next, "FUNCTION") {
+				return KindCreateFunction
+			}
+			if next.kw == kwOr {
+				if rep := lx.next(); tokenTextEqual(rep, "REPLACE") {
+					if obj := lx.next(); tokenTextEqual(obj, "FUNCTION") {
+						return KindCreateFunction
+					}
+				}
+			}
 		}
 		return KindCreateTable
 	case tokenTextEqual(tok, "ALTER"):
@@ -119,6 +129,9 @@ func KindOf(src string) Kind {
 			if tokenTextEqual(next, "EXTENSION") {
 				return KindDropExtension
 			}
+			if tokenTextEqual(next, "FUNCTION") {
+				return KindDropFunction
+			}
 		}
 		return KindDropTable
 	case tok.kw == kwTruncate:
@@ -138,8 +151,18 @@ func KindOf(src string) Kind {
 	case tokenTextEqual(tok, "REVOKE"):
 		return KindRevoke
 	case tok.kw == kwSet:
+		next := lx.next()
+		if tokenTextEqual(next, "LOCAL") || tokenTextEqual(next, "SESSION") {
+			next = lx.next()
+		}
+		if next.kind == tokIdent && equalFoldASCII(next.text, "hnsw") {
+			return KindSetConfig
+		}
 		return KindSetRole
 	case tokenTextEqual(tok, "RESET"):
+		if next := lx.next(); next.kind == tokIdent && equalFoldASCII(next.text, "hnsw") {
+			return KindSetConfig
+		}
 		return KindResetRole
 	}
 	return KindSelect
@@ -212,11 +235,9 @@ func (p *Parser) parseAnyStatement(dst *Statement) error {
 		dst.Kind, dst.Revoke = KindRevoke, &p.revoke
 		return p.parseRevoke()
 	case p.atKeyword(kwSet):
-		dst.Kind, dst.SetRole = KindSetRole, &p.setRole
-		return p.parseSetRole()
+		return p.parseSet(dst)
 	case tokenTextEqual(p.tok, "RESET"):
-		dst.Kind, dst.ResetRole = KindResetRole, &p.resetRole
-		return p.parseResetRole()
+		return p.parseReset(dst)
 	case p.atKeyword(kwValues), p.atKeyword(kwTable):
 		dst.Kind, dst.Select = KindSelect, &p.sel
 		p.out = &p.sel
@@ -826,6 +847,7 @@ func (p *Parser) parseInsertSource() error {
 	start := p.tok.pos
 	child := p.nextSetLeafParser()
 	child.cancel = p.cancel
+	child.funcResolver = p.funcResolver
 	// The target range is not visible inside INSERT's independent source
 	// query. It becomes lexical context only for conflict/RETURNING expressions.
 	child.hiddenMutationTable = ""
