@@ -14,6 +14,8 @@
 //	vibedb-verify verify  <store-file|database-dir>
 //	vibedb-verify salvage <store-file> <output-file>
 //	vibedb-verify repack  <store-file> <output-file>
+//	vibedb-verify backup  [--json] [--strict-single-keyspace] [--allow-foreign-build] [--fail-on-orphans] <backup-repository-dir>
+//	vibedb-verify pitr    [--json] [--max-hlc-gap <duration>] [--monotonic-timestamps] [--fail-on-orphans] <pitr-archive-dir|uri>
 //
 // Output is one line per finding followed by a machine-parseable summary. verify
 // exits non-zero on any violation; salvage and repack exit non-zero on failure
@@ -69,6 +71,10 @@ func run(args []string) int {
 			return 2
 		}
 		return runRepack(args[2], args[3])
+	case "backup":
+		return runVerifyBackup(args[2:])
+	case "pitr":
+		return runVerifyPITR(args[2:])
 	default:
 		usage()
 		return 2
@@ -80,6 +86,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  vibedb-verify verify  <store-file|database-dir>")
 	fmt.Fprintln(os.Stderr, "  vibedb-verify salvage <store-file> <output-file>")
 	fmt.Fprintln(os.Stderr, "  vibedb-verify repack  <store-file> <output-file>")
+	fmt.Fprintln(os.Stderr, "  vibedb-verify backup  [--json] [--strict-single-keyspace] [--allow-foreign-build] [--fail-on-orphans] [--rate-limit-bytes <n>] <backup-repository-dir>")
+	fmt.Fprintln(os.Stderr, "  vibedb-verify pitr    [--json] [--max-hlc-gap <duration>] [--monotonic-timestamps] [--fail-on-orphans] [--rate-limit-bytes <n>] [--s3-endpoint <url>] [--s3-region <region>] [--s3-path-style] <pitr-archive-dir|uri>")
 }
 
 func runVerify(path string) int {

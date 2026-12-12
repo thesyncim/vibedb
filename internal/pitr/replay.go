@@ -251,7 +251,9 @@ func replayArchive(
 	// Pass 1: verify every relevant WAL segment's SHA-256 chain, LSN continuity,
 	// group identity, and per-group Raft index continuity fail-closed BEFORE
 	// applying any entries to sink so a corrupt or gapped archive never
-	// partially mutates the restore target.
+	// partially mutates the restore target. Only segment keys and the terminal
+	// stop LSN are retained (bounded memory — entry payloads are never buffered
+	// across the whole archive).
 	selectedGroup := strings.TrimSpace(opts.Group)
 	discoveredGroups := make(map[string]struct{})
 	tracker := newContinuityTracker()

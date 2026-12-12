@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -81,7 +83,7 @@ func (installer GroupInstaller) Install(
 		return clusterrestore.RootWitness{}, err
 	}
 	artifactPath := filepath.Join(directory, "artifact.snap")
-	if err := materializeArtifact(artifactPath, reader, cut.ArtifactBytes, cut.ArtifactHash); err != nil {
+	if err := materializeArtifactContext(ctx, artifactPath, reader, cut.ArtifactBytes, cut.ArtifactHash); err != nil {
 		return clusterrestore.RootWitness{}, err
 	}
 	manifest, err := verifyArtifact(artifactPath)
@@ -236,8 +238,17 @@ func verifyArtifact(path string) (replicatedstate.SnapshotArtifactManifest, erro
 }
 
 func materializeArtifact(path string, reader io.Reader, size uint64, digest [sha256.Size]byte) error {
-	if size == 0 || size > uint64(^uint64(0)>>1) || digest == ([sha256.Size]byte{}) {
+	return materializeArtifactContext(context.Background(), path, reader, size, digest)
+}
+
+func materializeArtifactContext(ctx context.Context, path string, reader io.Reader, size uint64, digest [sha256.Size]byte) error {
+	if size == 0 || size >= uint64(math.MaxInt64) || digest == ([sha256.Size]byte{}) {
 		return ErrInstaller
+	}
+	if ctx != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
 	}
 	if file, err := os.Open(path); err == nil {
 		h := sha256.New()
@@ -271,7 +282,7 @@ func materializeArtifact(path string, reader io.Reader, size uint64, digest [sha
 		return err
 	}
 	h := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(file, h), io.LimitReader(reader, int64(size)+1))
+	n, copyErr := io.Copy(io.MultiWriter(file, h), io.LimitReader(clusterbackup.ThrottleReader(ctx, reader, nil), int64(size)+1))
 	syncErr, closeErr := file.Sync(), file.Close()
 	var got [sha256.Size]byte
 	copy(got[:], h.Sum(nil))

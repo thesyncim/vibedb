@@ -19,17 +19,26 @@ import (
 )
 
 const (
-	HeaderBytes                 = 128
+	HeaderBytes                 = 224
 	GroupCutBytes               = 280
 	TrailerBytes                = sha256.Size
 	AbsoluteMaxCertificateBytes = 16 << 20
 	AbsoluteMaxGroupCuts        = (AbsoluteMaxCertificateBytes - HeaderBytes - TrailerBytes) / GroupCutBytes
+	// AbsoluteMaxChainDepth caps incremental backup chains to prevent degenerate
+	// unbounded dependency walks.
+	AbsoluteMaxChainDepth = 1024
 )
 
 var (
 	ErrCertificate      = errors.New("clusterbackup: invalid certificate")
 	ErrCatalogCut       = errors.New("clusterbackup: catalog cut mismatch")
 	ErrArtifactEvidence = errors.New("clusterbackup: artifact evidence mismatch")
+	// ErrInvalidChain reports a broken, cyclic, or missing incremental backup
+	// parent chain.
+	ErrInvalidChain = errors.New("clusterbackup: invalid incremental backup chain")
+	// ErrBackupHasDependents refuses deleting a backup that is still required by
+	// one or more retained incremental backups.
+	ErrBackupHasDependents = errors.New("clusterbackup: backup has dependent incremental backups")
 	// ErrBuildIdentity refuses a backup written by a build whose disk or wire
 	// grammar differs from the running build. Restore is same-build only.
 	ErrBuildIdentity = errors.New("clusterbackup: backup was written by a different build")
@@ -66,6 +75,33 @@ type GroupCut struct {
 	ArtifactManifestDigest [sha256.Size]byte
 }
 
+// ChainProvenance records incremental lineage and content-addressed chunk
+// deduplication accounting directly in the canonical Certificate header.
+type ChainProvenance struct {
+	BaseBackupID     [sha256.Size]byte
+	ParentBackupID   [sha256.Size]byte
+	ChainDepth       uint32
+	ReusedChunkCount uint64
+	NewChunkCount    uint64
+	SavedBytes       uint64
+}
+
+func (p ChainProvenance) valid() bool {
+	if p.ChainDepth > AbsoluteMaxChainDepth {
+		return false
+	}
+	if p.ChainDepth == 0 {
+		return p.BaseBackupID == ([sha256.Size]byte{}) && p.ParentBackupID == ([sha256.Size]byte{})
+	}
+	if p.BaseBackupID == ([sha256.Size]byte{}) || p.ParentBackupID == ([sha256.Size]byte{}) {
+		return false
+	}
+	if p.ChainDepth == 1 && p.BaseBackupID != p.ParentBackupID {
+		return false
+	}
+	return true
+}
+
 type Certificate struct {
 	Operation [sha256.Size]byte
 	// WireGrammar and DiskGrammar are the writing build's exact buildgate
@@ -76,8 +112,31 @@ type Certificate struct {
 	CatalogGeneration uint64
 	CatalogDigest     [sha256.Size]byte
 	PolicyGeneration  uint64
-	Groups            []GroupCut
-	Digest            [sha256.Size]byte
+	// Incremental provenance and chunk deduplication accounting.
+	// BaseBackupID and ParentBackupID are zero and ChainDepth is 0 for full backups.
+	BaseBackupID     [sha256.Size]byte
+	ParentBackupID   [sha256.Size]byte
+	ChainDepth       uint32
+	ReusedChunkCount uint64
+	NewChunkCount    uint64
+	SavedBytes       uint64
+	Groups           []GroupCut
+	Digest           [sha256.Size]byte
+}
+
+func (c Certificate) Provenance() ChainProvenance {
+	return ChainProvenance{
+		BaseBackupID:     c.BaseBackupID,
+		ParentBackupID:   c.ParentBackupID,
+		ChainDepth:       c.ChainDepth,
+		ReusedChunkCount: c.ReusedChunkCount,
+		NewChunkCount:    c.NewChunkCount,
+		SavedBytes:       c.SavedBytes,
+	}
+}
+
+func (c Certificate) IsIncremental() bool {
+	return c.ChainDepth > 0
 }
 
 // GroupCutFromVerifiedArtifact converts the manifest returned by the ordinary
@@ -130,10 +189,20 @@ func compareGroup(left, right raftmember.GroupKey) int {
 // Certify admits only the complete exact group inventory authorized by one
 // catalog cut. It owns cuts and returns their canonical certificate digest.
 func Certify(operation [sha256.Size]byte, authority CatalogCut, cuts []GroupCut) (Certificate, error) {
+	return CertifyIncremental(operation, authority, cuts, ChainProvenance{})
+}
+
+// CertifyIncremental admits the complete exact group inventory authorized by
+// one catalog cut along with canonical incremental chain provenance and chunk
+// deduplication accounting.
+func CertifyIncremental(operation [sha256.Size]byte, authority CatalogCut, cuts []GroupCut, provenance ChainProvenance) (Certificate, error) {
 	if operation == ([sha256.Size]byte{}) || authority.Generation == 0 ||
 		authority.Digest == ([sha256.Size]byte{}) || authority.PolicyGeneration == 0 ||
 		len(cuts) == 0 || len(cuts) != len(authority.Groups) || len(cuts) > AbsoluteMaxGroupCuts {
 		return Certificate{}, ErrCatalogCut
+	}
+	if !provenance.valid() {
+		return Certificate{}, ErrInvalidChain
 	}
 	owned := slices.Clone(cuts)
 	for index := range owned {
@@ -145,9 +214,21 @@ func Certify(operation [sha256.Size]byte, authority CatalogCut, cuts []GroupCut)
 		}
 	}
 	profile := buildgate.CurrentProfile()
-	certificate := Certificate{Operation: operation, WireGrammar: profile.WireGrammar,
-		DiskGrammar: profile.DiskGrammar, CatalogGeneration: authority.Generation,
-		CatalogDigest: authority.Digest, PolicyGeneration: authority.PolicyGeneration, Groups: owned}
+	certificate := Certificate{
+		Operation:         operation,
+		WireGrammar:       profile.WireGrammar,
+		DiskGrammar:       profile.DiskGrammar,
+		CatalogGeneration: authority.Generation,
+		CatalogDigest:     authority.Digest,
+		PolicyGeneration:  authority.PolicyGeneration,
+		BaseBackupID:      provenance.BaseBackupID,
+		ParentBackupID:    provenance.ParentBackupID,
+		ChainDepth:        provenance.ChainDepth,
+		ReusedChunkCount:  provenance.ReusedChunkCount,
+		NewChunkCount:     provenance.NewChunkCount,
+		SavedBytes:        provenance.SavedBytes,
+		Groups:            owned,
+	}
 	raw, err := AppendCertificate(nil, certificate)
 	if err != nil {
 		return Certificate{}, err
@@ -161,6 +242,7 @@ func AppendCertificate(dst []byte, certificate Certificate) ([]byte, error) {
 	if certificate.Operation == ([sha256.Size]byte{}) || certificate.CatalogGeneration == 0 ||
 		!certificate.WireGrammar.Valid() || !certificate.DiskGrammar.Valid() ||
 		certificate.CatalogDigest == ([sha256.Size]byte{}) || certificate.PolicyGeneration == 0 ||
+		!certificate.Provenance().valid() ||
 		count == 0 || count > AbsoluteMaxGroupCuts || len(dst) > math.MaxInt-(HeaderBytes+count*GroupCutBytes+TrailerBytes) {
 		return dst, ErrCertificate
 	}
@@ -173,8 +255,15 @@ func AppendCertificate(dst []byte, certificate Certificate) ([]byte, error) {
 	copy(raw[48:80], certificate.CatalogDigest[:])
 	binary.BigEndian.PutUint64(raw[80:88], certificate.PolicyGeneration)
 	binary.BigEndian.PutUint32(raw[88:92], uint32(count))
+	binary.BigEndian.PutUint32(raw[92:96], certificate.ChainDepth)
 	copy(raw[96:112], certificate.WireGrammar[:])
 	copy(raw[112:128], certificate.DiskGrammar[:])
+	copy(raw[128:160], certificate.BaseBackupID[:])
+	copy(raw[160:192], certificate.ParentBackupID[:])
+	binary.BigEndian.PutUint64(raw[192:200], certificate.ReusedChunkCount)
+	binary.BigEndian.PutUint64(raw[200:208], certificate.NewChunkCount)
+	binary.BigEndian.PutUint64(raw[208:216], certificate.SavedBytes)
+	clear(raw[216:224])
 	for index, cut := range certificate.Groups {
 		if !cut.Valid() || index != 0 && compareGroup(certificate.Groups[index-1].Group, cut.Group) >= 0 {
 			return dst[:start], ErrCertificate
@@ -201,7 +290,7 @@ func OpenCertificate(raw []byte) (Certificate, error) {
 // exact-capacity storage, allowing allocation-free catalog/controller replay.
 func OpenCertificateInto(raw []byte, groups []GroupCut) (Certificate, error) {
 	if len(raw) < HeaderBytes+GroupCutBytes+TrailerBytes || len(raw) > AbsoluteMaxCertificateBytes ||
-		[8]byte(raw[:8]) != certificateMagic || binary.BigEndian.Uint32(raw[92:96]) != 0 {
+		[8]byte(raw[:8]) != certificateMagic || binary.BigEndian.Uint64(raw[216:224]) != 0 {
 		return Certificate{}, ErrCertificate
 	}
 	count := int(binary.BigEndian.Uint32(raw[88:92]))
@@ -210,12 +299,21 @@ func OpenCertificateInto(raw []byte, groups []GroupCut) (Certificate, error) {
 		sha256.Sum256(raw[:len(raw)-TrailerBytes]) != [sha256.Size]byte(raw[len(raw)-TrailerBytes:]) {
 		return Certificate{}, ErrCertificate
 	}
-	certificate := Certificate{CatalogGeneration: binary.BigEndian.Uint64(raw[40:48]),
-		PolicyGeneration: binary.BigEndian.Uint64(raw[80:88]), Groups: groups}
+	certificate := Certificate{
+		CatalogGeneration: binary.BigEndian.Uint64(raw[40:48]),
+		PolicyGeneration:  binary.BigEndian.Uint64(raw[80:88]),
+		ChainDepth:        binary.BigEndian.Uint32(raw[92:96]),
+		ReusedChunkCount:  binary.BigEndian.Uint64(raw[192:200]),
+		NewChunkCount:     binary.BigEndian.Uint64(raw[200:208]),
+		SavedBytes:        binary.BigEndian.Uint64(raw[208:216]),
+		Groups:            groups,
+	}
 	copy(certificate.Operation[:], raw[8:40])
 	copy(certificate.CatalogDigest[:], raw[48:80])
 	copy(certificate.WireGrammar[:], raw[96:112])
 	copy(certificate.DiskGrammar[:], raw[112:128])
+	copy(certificate.BaseBackupID[:], raw[128:160])
+	copy(certificate.ParentBackupID[:], raw[160:192])
 	for index := range certificate.Groups {
 		certificate.Groups[index] = openGroupCut(raw[HeaderBytes+index*GroupCutBytes:])
 		if !certificate.Groups[index].Valid() || index != 0 && compareGroup(certificate.Groups[index-1].Group, certificate.Groups[index].Group) >= 0 {
@@ -225,7 +323,9 @@ func OpenCertificateInto(raw []byte, groups []GroupCut) (Certificate, error) {
 	copy(certificate.Digest[:], raw[len(raw)-TrailerBytes:])
 	if certificate.Operation == ([sha256.Size]byte{}) || certificate.CatalogGeneration == 0 ||
 		!certificate.WireGrammar.Valid() || !certificate.DiskGrammar.Valid() ||
-		certificate.CatalogDigest == ([sha256.Size]byte{}) || certificate.PolicyGeneration == 0 {
+		certificate.CatalogDigest == ([sha256.Size]byte{}) || certificate.PolicyGeneration == 0 ||
+		!certificate.Provenance().valid() ||
+		certificate.ParentBackupID == certificate.Digest || certificate.BaseBackupID == certificate.Digest {
 		return Certificate{}, ErrCertificate
 	}
 	return certificate, nil
