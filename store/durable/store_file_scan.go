@@ -917,6 +917,11 @@ func (s *Snapshot) rangePrimaryMasks(
 	// this snapshot's generation: newest tile record ≤ G, else the flat
 	// table — the same fence the probe's posting recheck uses.
 	epoch := s.epoch
+	if epoch != nil && !epoch.hydrated.Load() {
+		if err := epoch.ensureHydrated(s.collection); err != nil {
+			return scratch, err
+		}
+	}
 	enforceLive := epoch != nil
 	atGen := state.root.Generation
 	overlayTiles := enforceLive && epoch.tileRecordCount.Load() != 0

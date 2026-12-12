@@ -326,6 +326,9 @@ func BenchmarkPrimaryExactProbe(b *testing.B) {
 				b, cardinality.documents, cardinality.values,
 			)
 			collection := primaryExactBenchStore(b, docs, true)
+			if err := collection.ensurePrimaryExactHydrated(); err != nil {
+				b.Fatalf("hydrate: %v", err)
+			}
 			byteCount, postings := 0, 0
 			for _, resident := range collection.primaryEpoch.exact {
 				for l := range resident.leaves {

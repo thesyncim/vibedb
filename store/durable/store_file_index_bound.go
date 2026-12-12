@@ -51,10 +51,19 @@ func (s *Snapshot) IndexProbeMemoryBound() (IndexProbeMemoryBound, error) {
 	// caller's masks. They do not populate IndexWorkspace's directory,
 	// certificate, posting-decision, document, or tape buffers.
 	if state.root.ExactIndexRoot != (storeio.PageRef{}) {
-		// Each iterator result is one live posting tile. The epoch bound is
-		// the fold base's occupied tiles plus every tile the overlay window
-		// could have added — conservative, which is this function's contract.
-		bound.MaskCount = s.epoch.liveTileBound()
+		// Each iterator result is one live posting tile. When the epoch is
+		// hydrated, use its exact fold-base+overlay bound; while still lazy
+		// after Open, derive a conservative zero-I/O bound from DocumentCount
+		// and the resident primary router without triggering hydration.
+		if s.epoch != nil && s.epoch.hydrated.Load() {
+			bound.MaskCount = s.epoch.liveTileBound()
+		} else if s.primaryRouter != nil {
+			bound.MaskCount = min(
+				state.root.DocumentCount, uint64(s.primaryRouter.Len())*4,
+			)
+		} else {
+			bound.MaskCount = state.root.DocumentCount
+		}
 		maskBytes := retainedIndexSliceBytes(
 			bound.MaskCount, uint64(unsafe.Sizeof(store.Mask{})),
 		)

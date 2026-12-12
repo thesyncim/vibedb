@@ -244,7 +244,16 @@ func newCollectionResources(
 			options.MaxRetiredExtents,
 			options.maxTransactionPages,
 		)
-	if !ok {
+	var freeScratchLayout fileFreeScratchLayout
+	if ok {
+		freeScratchLayout, ok = planFileFreeScratch(
+			freeFencedCapacity,
+			freeImageScratchCapacity,
+			options.freeFoldLimit,
+			maxFreeSegments,
+		)
+	}
+	if !ok || freeScratchLayout.bytes > uintptr(math.MaxInt) {
 		_ = reusableBlock.Close()
 		_ = leases.Close()
 		_ = cache.Close()
@@ -256,25 +265,6 @@ func newCollectionResources(
 			_ = writeFile.Close()
 		}
 		return nil, store.ErrCheckpointTooLarge
-	}
-	freeScratchBlock, freeScratch, err := newFileFreeScratch(
-		freeFencedCapacity,
-		freeImageScratchCapacity,
-		options.freeFoldLimit,
-		maxFreeSegments,
-	)
-	if err != nil {
-		_ = reusableBlock.Close()
-		_ = leases.Close()
-		_ = cache.Close()
-		if readFile != file {
-			_ = readFile.Close()
-		}
-		_ = committer.Close()
-		if writeFile != file {
-			_ = writeFile.Close()
-		}
-		return nil, err
 	}
 	concurrentContexts := newPrimaryConcurrentContextPool(options)
 	var concurrentStripes *[primaryConcurrentStripeCount]primaryConcurrentStripe
@@ -309,7 +299,6 @@ func newCollectionResources(
 		reuseJournal:     make([]storeio.ReuseEdit, 0, options.maxTransactionPages),
 		reusableBlock:    reusableBlock,
 		freeExtentMaxima: freeExtentMaxima,
-		freeScratchBlock: freeScratchBlock,
 		pageValidator:    pageValidator,
 
 		freeSegments:    make([]storeio.FreeSegment, 0, maxFreeSegments),
@@ -324,8 +313,6 @@ func newCollectionResources(
 		freeReadBack:    make([]bool, 0, maxFreeSegments),
 		freeNewResident: make([]bool, 0, maxFreeSegments),
 		freeRetired:     make([]bool, 0, maxFreeSegments),
-		freeFoldRanges:  freeScratch.ranges[:0],
-		freeFoldOrder:   freeScratch.order[:0],
 		freeFoldPages:   make([]storeio.TransactionPage, 0, options.freeFoldLimit),
 		freeDirtyAll:    true,
 		// A normal reclaim pulse retains every possible coalescing edit until the
@@ -344,18 +331,21 @@ func newCollectionResources(
 		freeNonResidentRanges: make([][2]uint64, 0, storeio.FreeLogMaxIndexPages*indexPerPage),
 		freeReclaimed:         make([]storeio.FreeExtent, 0, freeReclaimBatch),
 		retirementAbsorbed:    make([]storeio.FreeExtent, 0, freeReclaimBatch),
-		// The fold image is the reusable set plus everything still fenced plus
-		// what this commit just retired, so its scratch has to hold all three.
-		freeFenced:         freeScratch.fenced[:0],
-		freeImageScratch:   freeScratch.image[:0],
-		freeAllocMark:      make([]uint32, freeSetLimit),
-		freeSetLimit:       freeSetLimit,
-		freeResidentBudget: freeResidentBudget,
-		freeFoldLimit:      options.freeFoldLimit,
-		freeDeltaPerPage:   deltaPerPage,
-		freeImagePerPage:   imagePerPage,
-		freeIndexPerPage:   indexPerPage,
-		pendingVisible:     make([]filePendingState, fileVisibilitySlots(options.QueueSlots)),
+		// The free-log fold arena (freeScratchBlock -> freeFenced,
+		// freeImageScratch, freeFoldRanges, freeFoldOrder) and freeAllocMark are
+		// materialized lazily on the first free-log fold, segment promotion,
+		// reuse-delta write, or hole-punch pass so idle collections keep zero
+		// fold-scratch RAM.
+		freeSetLimit:             freeSetLimit,
+		freeResidentBudget:       freeResidentBudget,
+		freeFoldLimit:            options.freeFoldLimit,
+		freeFencedCapacity:       freeFencedCapacity,
+		freeImageScratchCapacity: freeImageScratchCapacity,
+		freeMaxSegments:          maxFreeSegments,
+		freeDeltaPerPage:         deltaPerPage,
+		freeImagePerPage:         imagePerPage,
+		freeIndexPerPage:         indexPerPage,
+		pendingVisible:           make([]filePendingState, fileVisibilitySlots(options.QueueSlots)),
 		mutationCombiner: newPrimaryMutationCombiner(
 			options.QueueSlots, options.MaxBatchDocuments, options.MaxBatchBytes,
 		),

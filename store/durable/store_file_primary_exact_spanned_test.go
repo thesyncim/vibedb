@@ -299,6 +299,9 @@ func TestFilePrimaryIndexedSpannedFoldIdentity(t *testing.T) {
 		t.Fatalf("reopen spanned store: %v", err)
 	}
 	defer reopened.Close()
+	if err := reopened.ensurePrimaryExactHydrated(); err != nil {
+		t.Fatalf("hydrate reopened spanned store: %v", err)
+	}
 	for indexID := range reopened.primaryEpoch.exact {
 		fresh := &reopened.primaryEpoch.exact[indexID]
 		old := &coll.primaryEpoch.exact[indexID]

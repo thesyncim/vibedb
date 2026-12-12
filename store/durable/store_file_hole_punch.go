@@ -299,7 +299,8 @@ func (c *Collection) punchDurableFreeExtentsLocked() error {
 
 func (c *Collection) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 	if c == nil || c.file == nil || c.committer == nil || c.reclaimer == nil ||
-		c.holePunchDisabled || c.holePunchInBackoff() || cap(c.freeImageScratch) == 0 {
+		c.holePunchDisabled || c.holePunchInBackoff() ||
+		(cap(c.freeImageScratch) == 0 && c.freeImageScratchCapacity == 0) {
 		return 0, nil
 	}
 	if c.freeImageScratchInUse {
@@ -307,6 +308,18 @@ func (c *Collection) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 			"%w: hole punch raced free-image planner",
 			storeio.ErrFreeLogCorrupt,
 		)
+	}
+	if len(c.reusable) == 0 && c.reclaimer.PendingCount() == 0 &&
+		len(c.retirementAbsorbed) == 0 {
+		return 0, nil
+	}
+	if cap(c.freeImageScratch) < fileStoreHolePunchCandidateWindow &&
+		c.freeImageScratchCapacity > 0 {
+		if err := c.ensureFreeScratchCapacityLocked(
+			0, fileStoreHolePunchCandidateWindow,
+		); err != nil {
+			return 0, err
+		}
 	}
 
 	// durableState is promoted by the private persistence worker without taking

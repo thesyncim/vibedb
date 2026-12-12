@@ -275,8 +275,7 @@ func (c *Collection) unwindPrimaryExactPrepared(
 		return
 	}
 	if prepared.epoch != nil {
-		prepared.epoch.reset()
-		c.primaryEpochPool = append(c.primaryEpochPool, prepared.epoch)
+		c.returnPrimaryExactEpochLocked(prepared.epoch)
 		prepared.epoch = nil
 		return
 	}
@@ -630,18 +629,11 @@ func countExactContributionDiff(
 // earns a checkpoint-and-retry instead of a full rebuild: after the drain the
 // same emission is guaranteed room by these same caps.
 func (d exactDiffCost) fitsDrainedExactWindow(epoch *primaryExactEpoch) bool {
-	if epoch != nil {
-		return d.termRecords <= len(epoch.termRecords) &&
-			d.tileRecords <= len(epoch.tileRecords) &&
-			d.terms <= len(epoch.termEntries) &&
-			d.tiles <= len(epoch.tileEntries) &&
-			d.termBytes <= len(epoch.termBytes)
-	}
-	return d.termRecords <= primaryExactOverlayTermRecordCap &&
-		d.tileRecords <= primaryExactOverlayTileRecordCap &&
-		d.terms <= primaryExactOverlayTermEntryCap &&
-		d.tiles <= primaryExactOverlayTileEntryCap &&
-		d.termBytes <= primaryExactOverlayTermBytesCap
+	return d.termRecords <= epoch.termRecordCap() &&
+		d.tileRecords <= epoch.tileRecordCap() &&
+		d.terms <= epoch.termEntryCap() &&
+		d.tiles <= epoch.tileEntryCap() &&
+		d.termBytes <= epoch.termBytesCap()
 }
 
 // exactWindowRoom returns the current overlay window's remaining record,
@@ -657,11 +649,11 @@ func exactWindowRoom(epoch *primaryExactEpoch) exactDiffCost {
 		}
 	}
 	room := exactDiffCost{
-		termRecords: len(epoch.termRecords) - epoch.termRecordN,
-		tileRecords: len(epoch.tileRecords) - epoch.tileRecordN,
-		terms:       len(epoch.termEntries) - epoch.termEntryN,
-		tiles:       len(epoch.tileEntries) - epoch.tileEntryN,
-		termBytes:   len(epoch.termBytes) - epoch.termBytesN,
+		termRecords: epoch.termRecordCap() - epoch.termRecordN,
+		tileRecords: epoch.tileRecordCap() - epoch.tileRecordN,
+		terms:       epoch.termEntryCap() - epoch.termEntryN,
+		tiles:       epoch.tileEntryCap() - epoch.tileEntryN,
+		termBytes:   epoch.termBytesCap() - epoch.termBytesN,
 	}
 	if room.termRecords < 0 {
 		room.termRecords = 0
@@ -822,6 +814,9 @@ func (c *Collection) preparePrimaryExactBufferedMutation(
 	epoch := c.primaryEpoch
 	if epoch == nil {
 		return primaryExactPrepared{}, nil
+	}
+	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+		return primaryExactPrepared{}, err
 	}
 	prepared := primaryExactPrepared{
 		active:         true,
@@ -1170,6 +1165,9 @@ func (c *Collection) preparePrimaryExactUnifiedMutation(
 	if epoch == nil {
 		return primaryExactPrepared{}, false, nil
 	}
+	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+		return primaryExactPrepared{}, false, err
+	}
 	prepared = primaryExactPrepared{
 		active:         true,
 		gen:            generation,
@@ -1205,6 +1203,9 @@ func (c *Collection) preparePrimaryExactLeaf(
 ) (primaryExactPrepared, error) {
 	if !c.primaryExactActive() {
 		return primaryExactPrepared{}, nil
+	}
+	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+		return primaryExactPrepared{}, err
 	}
 	bucketLive, byIndex, err := c.deriveBucketExactContribution(
 		leafImage, resident.Bucket, bounds,
@@ -1412,6 +1413,9 @@ func (c *Collection) prepareStructuralExactLocked(
 ) (primaryExactPrepared, error) {
 	if !c.primaryExactActive() {
 		return primaryExactPrepared{}, nil
+	}
+	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+		return primaryExactPrepared{}, err
 	}
 	if c.structuralExactOldReady {
 		if prepared, ok, err := c.prepareStructuralExactDirtyLocked(

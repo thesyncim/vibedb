@@ -18,6 +18,11 @@ const primaryMutationCombineWindow = 50 * time.Microsecond
 
 const primaryMutationCombinerMaxGroup = 64
 
+// primaryMutationPoolMaxBufBytes caps the per-request key/value buffer capacity
+// retained in primaryMutationRequestPool so occasional oversized writes never
+// pin giant buffers across pooled requests.
+const primaryMutationPoolMaxBufBytes = 64 << 10
+
 type primaryMutationKind uint8
 
 const (
@@ -36,6 +41,55 @@ type primaryMutationRequest struct {
 	done    chan struct{}
 }
 
+func (r *primaryMutationRequest) signal() {
+	r.done <- struct{}{}
+}
+
+var primaryMutationRequestPool = sync.Pool{
+	New: func() any {
+		return &primaryMutationRequest{
+			done: make(chan struct{}, 1),
+		}
+	},
+}
+
+func acquirePrimaryMutationRequest(
+	kind primaryMutationKind, key, value []byte,
+) *primaryMutationRequest {
+	req := primaryMutationRequestPool.Get().(*primaryMutationRequest)
+	req.kind = kind
+	req.key = append(req.key[:0], key...)
+	if len(value) != 0 {
+		req.value = append(req.value[:0], value...)
+	} else {
+		req.value = req.value[:0]
+	}
+	req.created = false
+	req.deleted = false
+	req.err = nil
+	return req
+}
+
+func releasePrimaryMutationRequest(req *primaryMutationRequest) {
+	req.kind = 0
+	req.created = false
+	req.deleted = false
+	req.err = nil
+	if cap(req.key) > primaryMutationPoolMaxBufBytes {
+		req.key = nil
+	} else {
+		clear(req.key)
+		req.key = req.key[:0]
+	}
+	if cap(req.value) > primaryMutationPoolMaxBufBytes {
+		req.value = nil
+	} else {
+		clear(req.value)
+		req.value = req.value[:0]
+	}
+	primaryMutationRequestPool.Put(req)
+}
+
 // primaryMutationCombiner is a bounded arrival queue. It is only used for the
 // journal-backed synchronous lane, where a group can replace N journal appends
 // and N barriers with one batch append and one barrier. The queue is not a
@@ -45,6 +99,7 @@ type primaryMutationCombiner struct {
 	mu       sync.Mutex
 	cond     *sync.Cond
 	queue    []*primaryMutationRequest
+	group    []*primaryMutationRequest
 	capacity int
 	groupMax int
 	byteMax  int
@@ -61,6 +116,8 @@ func newPrimaryMutationCombiner(
 		groupMax = 1
 	}
 	combiner := &primaryMutationCombiner{
+		queue:    make([]*primaryMutationRequest, 0, capacity),
+		group:    make([]*primaryMutationRequest, 0, groupMax),
 		capacity: capacity,
 		groupMax: groupMax,
 		byteMax:  byteMax,
@@ -111,14 +168,7 @@ func (c *Collection) submitPrimaryMutation(
 	kind primaryMutationKind,
 	key, value []byte,
 ) (created, deleted bool, err error) {
-	request := &primaryMutationRequest{
-		kind: kind,
-		key:  append([]byte(nil), key...),
-		done: make(chan struct{}),
-	}
-	if len(value) != 0 {
-		request.value = append([]byte(nil), value...)
-	}
+	request := acquirePrimaryMutationRequest(kind, key, value)
 
 	combiner := c.mutationCombiner
 	combiner.mu.Lock()
@@ -127,6 +177,7 @@ func (c *Collection) submitPrimaryMutation(
 	}
 	if combiner.closed {
 		combiner.mu.Unlock()
+		releasePrimaryMutationRequest(request)
 		return false, false, ErrClosed
 	}
 	combiner.queue = append(combiner.queue, request)
@@ -138,7 +189,9 @@ func (c *Collection) submitPrimaryMutation(
 	combiner.mu.Unlock()
 
 	<-request.done
-	return request.created, request.deleted, request.err
+	created, deleted, err = request.created, request.deleted, request.err
+	releasePrimaryMutationRequest(request)
+	return created, deleted, err
 }
 
 func (c *Collection) runPrimaryMutationCombiner() {
@@ -153,8 +206,9 @@ func (c *Collection) runPrimaryMutationCombiner() {
 			return
 		}
 		c.applyPrimaryMutationGroup(group)
-		for _, request := range group {
-			close(request.done)
+		for i, request := range group {
+			group[i] = nil
+			request.signal()
 		}
 	}
 }
@@ -168,21 +222,27 @@ func (c *Collection) takePrimaryMutationGroup() []*primaryMutationRequest {
 		combiner.cond.Broadcast()
 		return nil
 	}
-	group := make([]*primaryMutationRequest, 0,
-		min(len(combiner.queue), combiner.groupMax),
-	)
+	group := combiner.group[:0]
 	bytesUsed := 0
-	for len(group) < combiner.groupMax && len(combiner.queue) != 0 {
-		request := combiner.queue[0]
+	taken := 0
+	for len(group) < combiner.groupMax && taken < len(combiner.queue) {
+		request := combiner.queue[taken]
 		requestBytes := len(request.key) + len(request.value)
 		if len(group) != 0 &&
 			bytesUsed > combiner.byteMax-requestBytes {
 			break
 		}
-		combiner.queue = combiner.queue[1:]
 		group = append(group, request)
 		bytesUsed += requestBytes
+		taken++
 	}
+	remaining := len(combiner.queue) - taken
+	if remaining > 0 {
+		copy(combiner.queue, combiner.queue[taken:])
+	}
+	clear(combiner.queue[remaining:])
+	combiner.queue = combiner.queue[:remaining]
+	combiner.group = group
 	combiner.cond.Broadcast()
 	return group
 }
@@ -241,7 +301,7 @@ func (c *Collection) applyPrimaryMutationGroup(
 					continue
 				}
 				seen[seenCount] = primaryMutationPresence{
-					key:     append(seen[seenCount].key[:0], request.key...),
+					key:     request.key,
 					present: present,
 				}
 				seenCount++
@@ -401,8 +461,13 @@ func (c *Collection) applyPrimaryMutationDirect(
 func (c *primaryMutationCombiner) stop() []*primaryMutationRequest {
 	c.mu.Lock()
 	c.closed = true
-	pending := c.queue
-	c.queue = nil
+	var pending []*primaryMutationRequest
+	if len(c.queue) != 0 {
+		pending = make([]*primaryMutationRequest, len(c.queue))
+		copy(pending, c.queue)
+		clear(c.queue)
+		c.queue = c.queue[:0]
+	}
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	return pending

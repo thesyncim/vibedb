@@ -164,3 +164,70 @@ func fileFreeScratchSlice[T any](bytes []byte, at, count uintptr) []T {
 		int(count),
 	)
 }
+
+const (
+	// fileFreeScratchInitialFenced and fileFreeScratchInitialImage size the
+	// initial lazy off-heap fold arena tier (~160 KiB instead of 4.5-8 MiB) so
+	// lightly written collections pay minimal off-heap RAM while heavy churn
+	// doubles smoothly up to the full configured MaxRetiredExtents ceiling.
+	fileFreeScratchInitialFenced = 2048
+	fileFreeScratchInitialImage  = 4096
+)
+
+// ensureFreeScratchCapacityLocked lazily allocates (or grows) the off-heap
+// free-log planner block under c.writer before a fold, segment promotion, or
+// hole-punch sweep borrows it. Any superseded block is detached and closed
+// cleanly so Close and Stats accounting stay leak-free and exact.
+func (c *Collection) ensureFreeScratchCapacityLocked(
+	minFenced, minImage int,
+) error {
+	// Synthetic unit-test Collections without planned off-heap capacity manage
+	// their own heap slices directly.
+	if c.freeFencedCapacity == 0 && c.freeImageScratchCapacity == 0 {
+		return nil
+	}
+	if c.freeScratchBlock != nil &&
+		cap(c.freeFenced) >= minFenced &&
+		cap(c.freeImageScratch) >= minImage {
+		return nil
+	}
+	targetFenced := max(
+		min(c.freeFencedCapacity, fileFreeScratchInitialFenced),
+		cap(c.freeFenced)*2,
+		minFenced,
+	)
+	if c.freeFencedCapacity > 0 && targetFenced > c.freeFencedCapacity &&
+		minFenced <= c.freeFencedCapacity {
+		targetFenced = c.freeFencedCapacity
+	}
+	targetImage := max(
+		min(c.freeImageScratchCapacity, fileFreeScratchInitialImage),
+		cap(c.freeImageScratch)*2,
+		minImage,
+	)
+	if c.freeImageScratchCapacity > 0 && targetImage > c.freeImageScratchCapacity &&
+		minImage <= c.freeImageScratchCapacity {
+		targetImage = c.freeImageScratchCapacity
+	}
+	block, scratch, err := newFileFreeScratch(
+		targetFenced, targetImage, c.freeFoldLimit, c.freeMaxSegments,
+	)
+	if err != nil {
+		return err
+	}
+	if c.freeScratchBlock != nil {
+		old := c.freeScratchBlock
+		c.freeScratchBlock = nil
+		c.freeFenced = nil
+		c.freeImageScratch = nil
+		c.freeFoldRanges = nil
+		c.freeFoldOrder = nil
+		_ = old.Close()
+	}
+	c.freeScratchBlock = block
+	c.freeFenced = scratch.fenced[:0]
+	c.freeImageScratch = scratch.image[:0]
+	c.freeFoldRanges = scratch.ranges[:0]
+	c.freeFoldOrder = scratch.order[:0]
+	return nil
+}

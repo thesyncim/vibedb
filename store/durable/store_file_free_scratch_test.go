@@ -79,11 +79,40 @@ func TestFileStoreReportsExternalFreeScratchCapacity(t *testing.T) {
 	}
 	defer collection.Close()
 
+	// Free scratch is lazy on an idle collection: zero bytes until a free-log
+	// fold, segment promotion, or hole-punch pass actually needs it.
+	idleStats := collection.Stats()
+	if collection.freeScratchBlock != nil ||
+		idleStats.FreeScratchCapacityBytes != 0 ||
+		idleStats.FreeScratchExternalBytes != 0 ||
+		idleStats.FreeScratchLiveBytes != 0 {
+		t.Fatalf("idle free scratch was not lazy: block=%v stats=%+v",
+			collection.freeScratchBlock != nil, idleStats)
+	}
+
+	// Trigger a free-log fold and verify external off-heap accounting matches.
+	for round := range 4 {
+		if _, err := collection.Put(
+			[]byte("k"), []byte(`{"round":`+string(rune('0'+round))+`}`),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if err := collection.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	collection.writer.Lock()
+	if err := collection.ensureFreeScratchCapacityLocked(1, 1); err != nil {
+		collection.writer.Unlock()
+		t.Fatal(err)
+	}
+	collection.writer.Unlock()
+
 	stats := collection.Stats()
-	if stats.FreeScratchCapacityBytes == 0 ||
+	if collection.freeScratchBlock == nil || stats.FreeScratchCapacityBytes == 0 ||
 		stats.FreeScratchCapacityBytes != uint64(collection.freeScratchBlock.Len()) {
-		t.Fatalf("free scratch capacity = %d, block=%d",
-			stats.FreeScratchCapacityBytes, collection.freeScratchBlock.Len())
+		t.Fatalf("free scratch capacity = %d, block=%v",
+			stats.FreeScratchCapacityBytes, collection.freeScratchBlock)
 	}
 	if stats.FreeScratchLiveBytes != 0 {
 		t.Fatalf("fresh free scratch live bytes = %d, want 0", stats.FreeScratchLiveBytes)

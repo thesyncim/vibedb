@@ -353,6 +353,10 @@ func (c *Collection) createIndexContext(
 			}
 			return onlineIndexInfo(definition), nil
 		}
+		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
+			c.writer.Unlock()
+			return store.IndexInfo{}, err
+		}
 		currentIndexes := c.options.indexes
 		currentEpoch := c.primaryEpoch
 		if currentEpoch != nil && !currentEpoch.overlayEmpty() {
@@ -620,11 +624,7 @@ func (c *Collection) repartitionPrimaryForExactIndexLocked(ctx context.Context) 
 func (c *Collection) recycleUnpublishedOnlineEpochLocked(
 	epoch *primaryExactEpoch,
 ) {
-	if epoch == nil {
-		return
-	}
-	epoch.reset()
-	c.primaryEpochPool = append(c.primaryEpochPool, epoch)
+	c.returnPrimaryExactEpochLocked(epoch)
 }
 
 func onlineIndexInfo(definition store.IndexDefinition) store.IndexInfo {
@@ -1455,7 +1455,7 @@ catalogAddsName:
 			c.primaryEpochRetired = make(
 				[]retiredPrimaryExactEpoch, 0, 8,
 			)
-			c.primaryEpochPool = make([]*primaryExactEpoch, 0, 8)
+			c.primaryEpochPool = make([]*primaryExactEpoch, 0, primaryEpochPoolMaxSlabRetained)
 		}
 		if c.primaryEpoch != nil {
 			// Keep the publish-gate epoch swap allocation-free even when a
@@ -1515,6 +1515,7 @@ catalogAddsName:
 	c.options.indexCatalogHash = candidate.indexCatalogHash
 	if prepared != nil {
 		c.installPrimaryExactResidentLocked(*prepared)
+		c.primaryExactReady.Store(true)
 		// Ownership moved to the installed/retired epoch graph. Leaving nil is
 		// also how the caller distinguishes an early publication failure from a
 		// post-commit durability error.
