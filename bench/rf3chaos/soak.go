@@ -35,7 +35,10 @@ type soakOptions struct {
 	sampleInterval     time.Duration
 	recoveryTimeout    time.Duration
 	maxHeapGrowthMB    uint64
+	maxDiskGrowthMB    uint64
+	maxDiskAmpRatio    float64
 	maxGoroutineGrowth int
+	enableENOSPCFault  bool
 	failFast           bool
 	reportJSON         string
 	reportMD           string
@@ -90,7 +93,10 @@ func parseSoakFlags(arguments []string) (soakOptions, error) {
 	flags.DurationVar(&opt.sampleInterval, "sample-interval", 5*time.Second, "interval between heap/goroutine/FD resource samples")
 	flags.DurationVar(&opt.recoveryTimeout, "recovery-timeout", 20*time.Second, "maximum cluster quorum recovery latency after each fault")
 	flags.Uint64Var(&opt.maxHeapGrowthMB, "max-heap-growth-mb", 256, "maximum post-GC live heap growth in MiB")
+	flags.Uint64Var(&opt.maxDiskGrowthMB, "max-disk-growth-mb", 512, "maximum on-disk growth across RF3 node data dirs in MiB")
+	flags.Float64Var(&opt.maxDiskAmpRatio, "max-disk-amp-ratio", 0, "optional maximum final disk space-amplification ratio (0 = informational)")
 	flags.IntVar(&opt.maxGoroutineGrowth, "max-goroutine-growth", 64, "maximum post-quiesce goroutine growth")
+	flags.BoolVar(&opt.enableENOSPCFault, "enable-enospc-fault", true, "enable disk_pressure_enospc ENOSPC survivability fault injection")
 	flags.BoolVar(&opt.failFast, "fail-fast", true, "stop soak immediately upon invariant or recovery failure")
 	flags.StringVar(&opt.reportJSON, "report-json", "", "output path for machine-readable JSON soak report")
 	flags.StringVar(&opt.reportMD, "report-md", "", "output path for human-readable Markdown soak report")
@@ -101,7 +107,7 @@ func parseSoakFlags(arguments []string) (soakOptions, error) {
 	flags.StringVar(&ignoredMode, "mode", "soak", "execution mode (chaos or soak)")
 
 	if err := flags.Parse(arguments); err != nil || flags.NArg() != 0 {
-		return soakOptions{}, errors.New("usage: rf3chaos soak [--duration D] [--ranges N] [--workers N] [--seed SEED] [--fault-interval D] [--split-interval D] [--backup-interval D] [--max-heap-growth-mb N] [--max-goroutine-growth N] [--report-json PATH] [--report-md PATH]")
+		return soakOptions{}, errors.New("usage: rf3chaos soak [--duration D] [--ranges N] [--workers N] [--seed SEED] [--fault-interval D] [--split-interval D] [--backup-interval D] [--max-heap-growth-mb N] [--max-disk-growth-mb N] [--max-disk-amp-ratio F] [--max-goroutine-growth N] [--enable-enospc-fault=true|false] [--report-json PATH] [--report-md PATH]")
 	}
 	return opt, nil
 }
@@ -128,6 +134,7 @@ func runSoak(arguments []string) error {
 		return err
 	}
 
+	enabledFaults := soakFaultMatrix(opt.enableENOSPCFault)
 	cfg := rf3bench.SoakConfig{
 		Duration:           opt.duration,
 		Warmup:             opt.warmup,
@@ -145,8 +152,10 @@ func runSoak(arguments []string) error {
 		RecoveryTimeout:    opt.recoveryTimeout,
 		MaxGoroutineGrowth: opt.maxGoroutineGrowth,
 		MaxHeapGrowthBytes: opt.maxHeapGrowthMB << 20,
+		MaxDiskGrowthBytes: opt.maxDiskGrowthMB << 20,
+		MaxDiskAmpRatio:    opt.maxDiskAmpRatio,
 		FailFast:           opt.failFast,
-		EnabledFaults:      rf3bench.DefaultFaultMatrix(),
+		EnabledFaults:      enabledFaults,
 	}
 	cfg, err = cfg.Normalize()
 	if err != nil {
@@ -187,6 +196,21 @@ func runSoak(arguments []string) error {
 		}
 	}
 	return runErr
+}
+
+func soakFaultMatrix(enableENOSPC bool) []rf3bench.FaultKind {
+	base := rf3bench.DefaultFaultMatrix()
+	if enableENOSPC {
+		return base
+	}
+	filtered := make([]rf3bench.FaultKind, 0, len(base))
+	for _, kind := range base {
+		if kind == rf3bench.FaultDiskPressureENOSPC {
+			continue
+		}
+		filtered = append(filtered, kind)
+	}
+	return filtered
 }
 
 func writeSoakReports(report *rf3bench.SoakReport, jsonPath, mdPath string) error {

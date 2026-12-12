@@ -13,12 +13,14 @@ import (
 type FaultKind string
 
 const (
-	FaultLeaderTransfer     FaultKind = "leader_transfer"
-	FaultNodeCrashRestart   FaultKind = "node_crash_restart"
-	FaultLiveRangeSplit     FaultKind = "live_range_split"
-	FaultGatewayFailover    FaultKind = "gateway_failover"
-	FaultLiveBackupRestore  FaultKind = "live_backup_restore"
-	FaultLatencyCancelStorm FaultKind = "latency_cancel_storm"
+	FaultLeaderTransfer      FaultKind = "leader_transfer"
+	FaultNodeCrashRestart    FaultKind = "node_crash_restart"
+	FaultLiveRangeSplit      FaultKind = "live_range_split"
+	FaultGatewayFailover     FaultKind = "gateway_failover"
+	FaultLiveBackupRestore   FaultKind = "live_backup_restore"
+	FaultLatencyCancelStorm  FaultKind = "latency_cancel_storm"
+	FaultDiskPressureENOSPC  FaultKind = "disk_pressure_enospc"
+	FaultTornWALCrashRestart FaultKind = "torn_wal_crash_restart"
 )
 
 var allFaultKinds = []FaultKind{
@@ -28,6 +30,8 @@ var allFaultKinds = []FaultKind{
 	FaultGatewayFailover,
 	FaultLiveBackupRestore,
 	FaultLatencyCancelStorm,
+	FaultDiskPressureENOSPC,
+	FaultTornWALCrashRestart,
 }
 
 var splitCandidateTables = []string{"accounts", "ledger_entries", "customers"}
@@ -173,6 +177,7 @@ func (r *SoakRunner) runFaultLoop(
 	reportMu *sync.Mutex,
 	report *SoakReport,
 	triggerFailFast func(reason string),
+	stopSoak context.CancelFunc,
 ) {
 	if len(r.config.EnabledFaults) == 0 {
 		return
@@ -197,11 +202,12 @@ func (r *SoakRunner) runFaultLoop(
 	faultTicker := time.NewTicker(r.config.FaultInterval)
 	defer faultTicker.Stop()
 
-	execute := func(planned PlannedFault) {
+	executedFaults := 0
+	execute := func(planned PlannedFault) bool {
 		faultMu.Lock()
 		defer faultMu.Unlock()
 		if soakCtx.Err() != nil {
-			return
+			return true
 		}
 		event, backupInfo, fatalReason := r.executePlannedFault(parentCtx, started, planned)
 		reportMu.Lock()
@@ -212,7 +218,16 @@ func (r *SoakRunner) runFaultLoop(
 		reportMu.Unlock()
 		if fatalReason != "" {
 			triggerFailFast(fatalReason)
+			return true
 		}
+		executedFaults++
+		if r.config.StopAfterFaultEvents > 0 && executedFaults >= r.config.StopAfterFaultEvents {
+			if stopSoak != nil {
+				stopSoak()
+			}
+			return true
+		}
+		return false
 	}
 
 	for {
@@ -226,18 +241,24 @@ func (r *SoakRunner) runFaultLoop(
 			if planned.Kind == FaultLiveRangeSplit && r.cluster.RangeCount() >= r.config.MaxRanges {
 				continue
 			}
-			execute(planned)
+			if execute(planned) {
+				return
+			}
 		case <-splitTimer:
 			if r.cluster.RangeCount() >= r.config.MaxRanges {
 				continue
 			}
 			planned := schedule.Next()
 			planned.Kind = FaultLiveRangeSplit
-			execute(planned)
+			if execute(planned) {
+				return
+			}
 		case <-backupTimer:
 			planned := schedule.Next()
 			planned.Kind = FaultLiveBackupRestore
-			execute(planned)
+			if execute(planned) {
+				return
+			}
 		}
 	}
 }
@@ -305,6 +326,16 @@ func (r *SoakRunner) executePlannedFault(
 		}
 	case FaultLatencyCancelStorm:
 		targetInfo, faultErr = r.cluster.InjectLatencyAndCancelStorm(faultCtx, planned.NodeIdx, planned.LatencyDelay, planned.CancelOps)
+	case FaultDiskPressureENOSPC:
+		targetInfo, faultErr = r.cluster.InjectDiskPressureENOSPC(faultCtx, planned.HoldDuration)
+		if faultErr != nil {
+			fatalReason = fmt.Sprintf("disk_pressure_enospc survivability failure: %v", faultErr)
+		}
+	case FaultTornWALCrashRestart:
+		targetInfo, faultErr = r.cluster.CrashWithTornWALAndRestartNode(faultCtx, planned.NodeIdx, planned.HoldDuration, planned.Sequence)
+		if faultErr != nil {
+			fatalReason = fmt.Sprintf("torn_wal_crash_restart durability failure: %v", faultErr)
+		}
 	default:
 		faultErr = fmt.Errorf("unsupported fault kind %q", planned.Kind)
 	}

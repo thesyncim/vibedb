@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -81,6 +82,12 @@ func (c *Cluster) SeedData(ctx context.Context, customers []rf3bench.CustomerRec
 func (c *Cluster) ExecuteTransfer(ctx context.Context, transfer rf3bench.TransferOp) (rf3bench.TransferOutcome, error) {
 	c.cutoverMu.RLock()
 	defer c.cutoverMu.RUnlock()
+
+	if c.diskGuard != nil {
+		if err := c.diskGuard.AdmitUserWrite(); err != nil {
+			return rf3bench.TransferOutcomeAbortedDiskFull, err
+		}
+	}
 
 	authCtx, err := c.authContext(ctx)
 	if err != nil {
@@ -251,8 +258,11 @@ func (c *Cluster) RangeScanAccounts(ctx context.Context, limit int) ([]rf3bench.
 	if err != nil {
 		return nil, err
 	}
+	var sqlBuf [96]byte
+	q := append(sqlBuf[:0], "SELECT id, customer_id, balance, version FROM accounts ORDER BY id LIMIT "...)
+	q = strconv.AppendInt(q, int64(max(limit, 1)), 10)
 	res, err := c.executor.Query(authCtx, gateway.Query{
-		SQL:   fmt.Sprintf(`SELECT id, customer_id, balance, version FROM accounts ORDER BY id LIMIT %d`, max(limit, 1)),
+		SQL:   string(q),
 		Class: gateway.ClassBatch,
 	})
 	if err != nil {
@@ -330,6 +340,12 @@ func (c *Cluster) SecondaryIndexReadCustomersByTier(ctx context.Context, tier st
 func (c *Cluster) BatchUpsertCustomers(ctx context.Context, customers []rf3bench.CustomerRecord) error {
 	c.cutoverMu.RLock()
 	defer c.cutoverMu.RUnlock()
+
+	if c.diskGuard != nil {
+		if err := c.diskGuard.AdmitUserWrite(); err != nil {
+			return err
+		}
+	}
 
 	authCtx, err := c.authContext(ctx)
 	if err != nil {
@@ -467,7 +483,9 @@ func routeTableStringPK(snap *gateway.Snapshot, table, pk string) (uint64, error
 		return 0, fmt.Errorf("distribution %q missing manifest", placement.Distribution)
 	}
 	mapper := distribution.NewNativeMapperWithBucketBits(spec.Arity, spec.EffectiveBucketBits())
-	pt, err := mapper.PointFor([]distribution.Scalar{distribution.NewString(pk)})
+	var keyTuple [1]distribution.Scalar
+	keyTuple[0] = distribution.NewString(pk)
+	pt, err := mapper.PointFor(keyTuple[:])
 	if err != nil {
 		return 0, err
 	}

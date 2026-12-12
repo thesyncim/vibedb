@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 )
 
 // Footprint is a filesystem cut for a set of benchmark storage roots.
@@ -17,6 +18,108 @@ type Footprint struct {
 	ApparentBytes  uint64
 	AllocatedBytes uint64
 	Files          uint64
+}
+
+// DiskFootprintSample captures an exact categorized on-disk byte cut across all
+// RF3 node data directories (.vjc, .rjournal, Raft WAL segments, checkpoints,
+// and snapshots) on a soak sample tick.
+type DiskFootprintSample struct {
+	TotalBytes           uint64 `json:"total_bytes"`
+	AllocatedBytes       uint64 `json:"allocated_bytes"`
+	VJCBytes             uint64 `json:"vjc_bytes"`
+	RecoveryJournalBytes uint64 `json:"recovery_journal_bytes"`
+	RaftWALBytes         uint64 `json:"raft_wal_bytes"`
+	CheckpointBytes      uint64 `json:"checkpoint_bytes"`
+	SnapshotBytes        uint64 `json:"snapshot_bytes"`
+	OtherBytes           uint64 `json:"other_bytes"`
+	WALSegmentCount      int    `json:"wal_segment_count"`
+	CheckpointFileCount  int    `json:"checkpoint_file_count"`
+	FileCount            int    `json:"file_count"`
+	LogicalDataBytes     uint64 `json:"logical_data_bytes"`
+}
+
+// MeasureClusterDiskFootprint walks each storage root (directory or regular
+// file) without following symlinks and categorizes exact on-disk bytes across
+// .vjc collections, .rjournal redo logs, Raft WAL segments, checkpoints, and
+// snapshots. Transient ENOENT races from live compaction/GC are skipped cleanly.
+func MeasureClusterDiskFootprint(roots ...string) (DiskFootprintSample, error) {
+	if len(roots) == 0 {
+		return DiskFootprintSample{}, errors.New("rf3bench: no storage roots")
+	}
+	var sample DiskFootprintSample
+	addFile := func(path, name string, info fs.FileInfo) {
+		if !info.Mode().IsRegular() {
+			return
+		}
+		apparent := uint64(max(info.Size(), 0))
+		allocated := allocatedFileBytes(info, apparent)
+		sample.TotalBytes += apparent
+		sample.AllocatedBytes += allocated
+		sample.FileCount++
+
+		switch {
+		case strings.HasSuffix(name, ".rjournal"):
+			sample.RecoveryJournalBytes += apparent
+		case strings.HasSuffix(name, ".vjc"):
+			sample.VJCBytes += apparent
+		case (strings.HasPrefix(name, "segment-") && strings.HasSuffix(name, ".dat")) ||
+			strings.HasSuffix(name, ".wal"):
+			sample.RaftWALBytes += apparent
+			sample.WALSegmentCount++
+		case strings.HasSuffix(name, ".chk") || strings.HasPrefix(name, "catalog-checkpoint-"):
+			sample.CheckpointBytes += apparent
+			sample.CheckpointFileCount++
+		case strings.HasSuffix(name, ".snap") ||
+			strings.Contains(path, string(filepath.Separator)+"snapshots"+string(filepath.Separator)):
+			sample.SnapshotBytes += apparent
+		default:
+			sample.OtherBytes += apparent
+		}
+	}
+
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		rootInfo, err := os.Lstat(root)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return DiskFootprintSample{}, err
+		}
+		if rootInfo.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if rootInfo.Mode().IsRegular() {
+			addFile(root, filepath.Base(root), rootInfo)
+			continue
+		}
+		err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if errors.Is(walkErr, os.ErrNotExist) {
+					return nil
+				}
+				return walkErr
+			}
+			if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			info, infoErr := entry.Info()
+			if infoErr != nil {
+				if errors.Is(infoErr, os.ErrNotExist) {
+					return nil
+				}
+				return infoErr
+			}
+			addFile(path, entry.Name(), info)
+			return nil
+		})
+		if err != nil {
+			return DiskFootprintSample{}, err
+		}
+	}
+	return sample, nil
 }
 
 // MeasureFootprint walks each exact storage root without following symlinks.

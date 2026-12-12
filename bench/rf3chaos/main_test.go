@@ -91,7 +91,8 @@ func TestSoakCLIDispatchAndFlagParsing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseSoakFlags(subcommand): %v", err)
 	}
-	if opt.duration != 2*time.Minute || opt.ranges != 64 || opt.workers != 12 {
+	if opt.duration != 2*time.Minute || opt.ranges != 64 || opt.workers != 12 ||
+		opt.maxDiskGrowthMB != 512 || !opt.enableENOSPCFault {
 		t.Fatalf("unexpected subcommand opts: %+v", opt)
 	}
 	seed, err := parseSoakSeed(opt.seedRaw)
@@ -100,9 +101,11 @@ func TestSoakCLIDispatchAndFlagParsing(t *testing.T) {
 	}
 
 	modeArgs, ok := isSoakInvocation([]string{
-		"--mode=soak", "--duration=30s", "--ranges=32",
+		"--mode=soak", "--duration=30s", "--ranges=50",
 		"--fault-interval=5s", "--backup-interval=20s",
-		"--max-heap-growth-mb=128", "--max-goroutine-growth=32",
+		"--max-heap-growth-mb=128", "--max-disk-growth-mb=256",
+		"--max-disk-amp-ratio=12.5", "--max-goroutine-growth=32",
+		"--enable-enospc-fault=false",
 		"--report-json=/tmp/r.json", "--report-md=/tmp/r.md",
 	})
 	if !ok {
@@ -112,10 +115,17 @@ func TestSoakCLIDispatchAndFlagParsing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseSoakFlags(--mode=soak): %v", err)
 	}
-	if opt2.duration != 30*time.Second || opt2.ranges != 32 || opt2.faultInterval != 5*time.Second ||
-		opt2.backupInterval != 20*time.Second || opt2.maxHeapGrowthMB != 128 || opt2.maxGoroutineGrowth != 32 ||
+	if opt2.duration != 30*time.Second || opt2.ranges != 50 || opt2.faultInterval != 5*time.Second ||
+		opt2.backupInterval != 20*time.Second || opt2.maxHeapGrowthMB != 128 ||
+		opt2.maxDiskGrowthMB != 256 || opt2.maxDiskAmpRatio != 12.5 ||
+		opt2.maxGoroutineGrowth != 32 || opt2.enableENOSPCFault ||
 		opt2.reportJSON != "/tmp/r.json" || opt2.reportMD != "/tmp/r.md" {
 		t.Fatalf("unexpected mode=soak opts: %+v", opt2)
+	}
+	for _, kind := range soakFaultMatrix(false) {
+		if kind == rf3bench.FaultDiskPressureENOSPC {
+			t.Fatalf("soakFaultMatrix(false) unexpectedly included %q", kind)
+		}
 	}
 
 	if _, ok := isSoakInvocation([]string{"-output", "/tmp/x.tsv", "-runs", "1"}); ok {
@@ -144,7 +154,10 @@ func TestSoakCLIDispatchAndFlagParsing(t *testing.T) {
 		t.Fatalf("json report = %q, %v", string(jsonBytes), err)
 	}
 	mdBytes, err := os.ReadFile(mdPath)
-	if err != nil || !strings.Contains(string(mdBytes), "VibeDB RF3 Multi-Range Chaos & Soak Report (PASS)") {
+	if err != nil ||
+		!strings.Contains(string(mdBytes), "VibeDB RF3 Multi-Range Chaos & Soak Report (PASS)") ||
+		!strings.Contains(string(mdBytes), "## Space-Amplification & Reclamation Watchdog") ||
+		!strings.Contains(string(mdBytes), "## ENOSPC & Torn-WAL Durability Survivability") {
 		t.Fatalf("md report = %q, %v", string(mdBytes), err)
 	}
 }
