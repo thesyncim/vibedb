@@ -18,13 +18,15 @@ func (c *conn) proveSQLPathComparisonDomains(
 	tree *sqlast.SelectStmt,
 	statement *query.Statement,
 ) error {
-	if c == nil || c.db == nil || statement == nil {
+	if c == nil || (c.db == nil && c.temps == nil) || statement == nil {
 		return nil
 	}
-	if err := rlockContext(ctx, &c.db.mu); err != nil {
-		return err
+	if c.db != nil {
+		if err := rlockContext(ctx, &c.db.mu); err != nil {
+			return err
+		}
+		defer c.db.mu.RUnlock()
 	}
-	defer c.db.mu.RUnlock()
 	resolve := func(
 		collection, pointer string,
 	) query.SQLPathDomain {
@@ -42,13 +44,15 @@ func (c *conn) validateSQLPathComparisonDomains(
 	source string,
 	tree *sqlast.SelectStmt,
 ) error {
-	if c == nil || c.db == nil || tree == nil {
+	if c == nil || (c.db == nil && c.temps == nil) || tree == nil {
 		return nil
 	}
-	if err := rlockContext(ctx, &c.db.mu); err != nil {
-		return err
+	if c.db != nil {
+		if err := rlockContext(ctx, &c.db.mu); err != nil {
+			return err
+		}
+		defer c.db.mu.RUnlock()
 	}
-	defer c.db.mu.RUnlock()
 	return validateDeclaredSQLPathComparisonDomains(
 		source, tree, c.resolveDeclaredSQLPathDomain,
 	)
@@ -60,6 +64,12 @@ func (c *conn) validateSQLPathComparisonDomains(
 func (c *conn) resolveDeclaredSQLPathDomain(
 	collection, pointer string,
 ) query.SQLPathDomain {
+	if tbl := c.lookupTempTable(collection); tbl != nil {
+		return declaredSQLPathDomain(tbl.meta, pointer)
+	}
+	if _, explicit := stripPGTempPrefix(collection); explicit || c.db == nil {
+		return query.SQLPathDomainUnknown
+	}
 	var relation *table
 	if c.tx != nil {
 		if layout, exists := c.tx.tableLayoutAtBegin(collection); exists {

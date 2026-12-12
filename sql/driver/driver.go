@@ -341,6 +341,7 @@ type conn struct {
 	// default single-store path.
 	routing      *distribution.Router
 	seqSession   connSeqSession
+	temps        *tempCatalog
 	activeRole   string
 	columnarSnap durable.Snapshot
 }
@@ -664,21 +665,24 @@ func (c *conn) prepareContextMode(
 		s.mutationCTE = true
 		return s, nil
 	}
-	if err := c.validateViewStatementContext(ctx, src, tree); err != nil {
-		return nil, err
-	}
-	viewQuery := tree.Select
-	if tree.Kind == sqlast.KindInsert && tree.Insert.Source != nil {
-		viewQuery = tree.Insert.Source
-	}
-	if viewQuery != nil {
-		var dependencies []viewDependency
-		dependencies, err = c.expandPreparedViews(ctx, src, viewQuery)
-		if err != nil {
+	s.tempOp, s.hasTempDep = c.classifyTempStatement(tree)
+	if c.db != nil && !s.tempOp {
+		if err := c.validateViewStatementContext(ctx, src, tree); err != nil {
 			return nil, err
 		}
-		if len(dependencies) != 0 {
-			s.views = &preparedViewState{dependencies: dependencies}
+		viewQuery := tree.Select
+		if tree.Kind == sqlast.KindInsert && tree.Insert.Source != nil {
+			viewQuery = tree.Insert.Source
+		}
+		if viewQuery != nil && !s.hasTempDep {
+			var dependencies []viewDependency
+			dependencies, err = c.expandPreparedViews(ctx, src, viewQuery)
+			if err != nil {
+				return nil, err
+			}
+			if len(dependencies) != 0 {
+				s.views = &preparedViewState{dependencies: dependencies}
+			}
 		}
 	}
 	if err := c.validateSurfaceContext(ctx, src, tree); err != nil {
@@ -709,7 +713,7 @@ func (c *conn) prepareContextMode(
 		if err == nil {
 			err = c.proveSQLPathComparisonDomains(ctx, src, tree.Select, s.query)
 		}
-		if err == nil && s.query.RequiresCatalog() {
+		if err == nil && s.query.RequiresCatalog() && c.db != nil && !s.hasTempDep {
 			err = c.optimizePreparedJoins(ctx, s.query)
 		}
 		if err == nil {
@@ -719,79 +723,84 @@ func (c *conn) prepareContextMode(
 			// of the wrapper that will consume it. EXPLAIN ANALYZE re-enters the
 			// ordinary execution path, so it must retain the same join catalog or
 			// primary-point fact as SELECT.
-			if s.query.RequiresCatalog() || tree.Select.With != nil {
+			if s.query.RequiresCatalog() || tree.Select.With != nil || s.hasTempDep {
 				s.dependencies = selectExecutablePhysicalDependencies(tree.Select)
 				s.catalogJoin = selectContainsJoin(tree.Select)
 			}
 			// Detect references to virtual pg_catalog introspection tables
 			// (qualified pg_catalog.* or unqualified when not shadowed by a user table).
-			if lockErr := rlockContext(ctx, &c.db.mu); lockErr != nil {
-				s.query.Release()
-				return nil, lockErr
-			}
-			hasVirtual := false
-			checkVirtual := func(name string) bool {
-				if !isVirtualCatalogTable(name) {
-					return false
-				}
-				if strings.HasPrefix(name, "pg_catalog.") {
-					return true
-				}
-				_, shadowed := c.db.tables[name]
-				return !shadowed
-			}
-			if checkVirtual(s.query.Collection()) {
-				hasVirtual = true
-			}
-			for _, dep := range s.dependencies {
-				if checkVirtual(dep.name) {
-					hasVirtual = true
-					break
-				}
-			}
-			c.db.mu.RUnlock()
-			if hasVirtual {
-				s.virtualCatalog = true
-				if len(s.dependencies) == 0 {
-					s.dependencies = selectExecutablePhysicalDependencies(tree.Select)
-				}
-			}
-			if !s.query.RequiresCatalog() && !s.virtualCatalog {
+			if c.db != nil {
 				if lockErr := rlockContext(ctx, &c.db.mu); lockErr != nil {
 					s.query.Release()
 					return nil, lockErr
 				}
-				var t *table
-				if c.tx != nil {
-					if layout, exists := c.tx.tableLayoutAtBegin(
-						s.query.Collection(),
-					); exists {
-						t = layout.incarnation
+				hasVirtual := false
+				checkVirtual := func(name string) bool {
+					if c.isTempName(name) {
+						return false
+					}
+					if !isVirtualCatalogTable(name) {
+						return false
+					}
+					if strings.HasPrefix(name, "pg_catalog.") {
+						return true
+					}
+					_, shadowed := c.db.tables[name]
+					return !shadowed
+				}
+				if checkVirtual(s.query.Collection()) {
+					hasVirtual = true
+				}
+				for _, dep := range s.dependencies {
+					if checkVirtual(dep.name) {
+						hasVirtual = true
+						break
+					}
+				}
+				c.db.mu.RUnlock()
+				if hasVirtual && !s.hasTempDep {
+					s.virtualCatalog = true
+					if len(s.dependencies) == 0 {
+						s.dependencies = selectExecutablePhysicalDependencies(tree.Select)
+					}
+				}
+				if !s.query.RequiresCatalog() && !s.virtualCatalog && !s.hasTempDep {
+					if lockErr := rlockContext(ctx, &c.db.mu); lockErr != nil {
+						s.query.Release()
+						return nil, lockErr
+					}
+					var t *table
+					if c.tx != nil {
+						if layout, exists := c.tx.tableLayoutAtBegin(
+							s.query.Collection(),
+						); exists {
+							t = layout.incarnation
+						} else {
+							t = c.db.tables[s.query.Collection()]
+						}
 					} else {
 						t = c.db.tables[s.query.Collection()]
 					}
-				} else {
-					t = c.db.tables[s.query.Collection()]
-				}
-				if t != nil && len(t.primaries) <= 1 {
-					drivingPredicate := s.query.DrivingPredicate()
-					s.primaryRange = compilePrimaryRangeProgram(
-						drivingPredicate, t.meta.PrimaryKey,
-					)
-					s.pointPredicate = compilePrimaryPointPredicate(
-						drivingPredicate, t.meta.PrimaryKey,
-					)
-					s.pointPath, s.pointCandidate = primaryPredicateIdentity(
-						s.pointPredicate,
-					)
-					s.serialPointSafe = s.pointCandidate &&
-						serializableDirectRelationSelect(
-							tree.Select, s.query.Collection(),
+					if t != nil && len(t.primaries) <= 1 {
+						drivingPredicate := s.query.DrivingPredicate()
+						s.primaryRange = compilePrimaryRangeProgram(
+							drivingPredicate, t.meta.PrimaryKey,
 						)
-					s.primaryPoint = s.pointCandidate &&
-						s.pointPath == t.meta.PrimaryKey
+						s.pointPredicate = compilePrimaryPointPredicate(
+							drivingPredicate, t.meta.PrimaryKey,
+						)
+						s.pointPath, s.pointCandidate = primaryPredicateIdentity(
+							s.pointPredicate,
+						)
+						s.serialPointSafe = s.pointCandidate &&
+							serializableDirectRelationSelect(
+								tree.Select, s.query.Collection(),
+							)
+						s.primaryPoint = s.pointCandidate &&
+							s.pointPath == t.meta.PrimaryKey
+					}
+					c.db.mu.RUnlock()
 				}
-				c.db.mu.RUnlock()
 			}
 		}
 	} else {
@@ -983,6 +992,7 @@ func (c *conn) Close() error {
 	c.insertSnapshot = durable.Snapshot{}
 	c.rowset = rows{closed: true}
 	c.tx = nil
+	c.temps = nil
 	c.routing = nil
 	c.activeRole = ""
 	return err

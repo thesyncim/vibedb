@@ -54,6 +54,9 @@ func (t *tx) savepoint(name string) error {
 		}
 	}
 	t.savepoints = append(t.savepoints, frame)
+	if t.conn != nil && t.conn.temps != nil {
+		_ = t.conn.temps.savepoint(name)
+	}
 	return nil
 }
 
@@ -90,6 +93,9 @@ func (t *tx) releaseSavepoint(name string) error {
 	}
 	clear(t.savepoints[index:])
 	t.savepoints = t.savepoints[:index]
+	if t.conn != nil && t.conn.temps != nil {
+		_ = t.conn.temps.releaseSavepoint(name)
+	}
 	return nil
 }
 
@@ -126,6 +132,9 @@ func (t *tx) rollbackToSavepoint(name string) error {
 			mark.orderLen = len(state.order)
 			mark.stagedBytes = state.stagedBytes
 		}
+	}
+	if t.conn != nil && t.conn.temps != nil {
+		_ = t.conn.temps.rollbackToSavepoint(name)
 	}
 	return nil
 }

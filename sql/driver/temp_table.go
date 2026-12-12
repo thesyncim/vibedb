@@ -1,0 +1,3587 @@
+package driver
+
+import (
+	"bytes"
+	"context"
+	sqldriver "database/sql/driver"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibedb/store/durable"
+	vibejson "github.com/thesyncim/vibejson"
+	jsondoc "github.com/thesyncim/vibejson/document"
+)
+
+const tempRowIDField = "__vibedb_temp_rowid"
+
+// tempSeqState holds an in-memory session-private sequence owned by a temporary
+// table's SERIAL or GENERATED AS IDENTITY column.
+type tempSeqState struct {
+	meta      sequenceMeta
+	curValue  int64
+	curCalled bool
+}
+
+func (s *tempSeqState) clone() *tempSeqState {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	return &cp
+}
+
+// tempTable holds one session-scoped in-memory temporary table.
+type tempTable struct {
+	name        string
+	meta        *tableMeta
+	schema      *store.Schema
+	primary     vibejson.CompiledPointer
+	primaries   []vibejson.CompiledPointer
+	syntheticPK bool
+	nextRowID   int64
+	onCommit    sqlast.TempTableOnCommit
+	docs        map[string][]byte
+	order       []string
+}
+
+func (t *tempTable) clone() *tempTable {
+	if t == nil {
+		return nil
+	}
+	cp := &tempTable{
+		name:        t.name,
+		meta:        cloneTableMeta(t.meta),
+		schema:      t.schema,
+		primary:     t.primary,
+		primaries:   slices.Clone(t.primaries),
+		syntheticPK: t.syntheticPK,
+		nextRowID:   t.nextRowID,
+		onCommit:    t.onCommit,
+		docs:        maps.Clone(t.docs),
+		order:       slices.Clone(t.order),
+	}
+	if cp.docs == nil {
+		cp.docs = make(map[string][]byte)
+	}
+	return cp
+}
+
+func (t *tempTable) asTableWrapper() *table {
+	return &table{
+		meta:      t.meta,
+		schema:    t.schema,
+		primary:   t.primary,
+		primaries: t.primaries,
+	}
+}
+
+func (t *tempTable) nextSyntheticKey() string {
+	t.nextRowID++
+	return fmt.Sprintf("__row_%020d", t.nextRowID)
+}
+
+func (t *tempTable) documentKey(document []byte, maxKeyBytes int) (string, error) {
+	if t.syntheticPK {
+		return t.nextSyntheticKey(), nil
+	}
+	return tableDocumentKey(t.asTableWrapper(), document, maxKeyBytes)
+}
+
+func (t *tempTable) appendDoc(key string, doc []byte) {
+	if _, exists := t.docs[key]; !exists {
+		t.order = append(t.order, key)
+	}
+	t.docs[key] = doc
+}
+
+func (t *tempTable) deleteKey(key string) bool {
+	if _, exists := t.docs[key]; !exists {
+		return false
+	}
+	delete(t.docs, key)
+	// Compact order lazily when dead entries accumulate.
+	if len(t.order) > 2*len(t.docs)+32 {
+		compacted := t.order[:0]
+		for _, k := range t.order {
+			if _, ok := t.docs[k]; ok {
+				compacted = append(compacted, k)
+			}
+		}
+		t.order = compacted
+	}
+	return true
+}
+
+func (t *tempTable) liveOrder() []string {
+	if len(t.docs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(t.docs))
+	for _, k := range t.order {
+		if _, ok := t.docs[k]; ok {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func (t *tempTable) truncateRows() {
+	clear(t.docs)
+	t.order = t.order[:0]
+}
+
+func (t *tempTable) populateCollection(col *store.Collection, injectRowID bool) error {
+	for _, key := range t.order {
+		doc, ok := t.docs[key]
+		if !ok {
+			continue
+		}
+		payload := doc
+		if injectRowID {
+			payload = injectTempRowID(doc, key)
+		}
+		if _, err := col.Put(key, payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func injectTempRowID(doc []byte, key string) []byte {
+	trimmed := bytes.TrimSpace(doc)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return doc
+	}
+	inner := bytes.TrimSpace(trimmed[1 : len(trimmed)-1])
+	var buf []byte
+	buf = append(buf, `{"`+tempRowIDField+`":`...)
+	buf = strconv.AppendQuote(buf, key)
+	if len(inner) > 0 {
+		buf = append(buf, ',')
+		buf = append(buf, inner...)
+	}
+	buf = append(buf, '}')
+	return buf
+}
+
+var tempRowIDPointer = func() vibejson.CompiledPointer {
+	cp, err := vibejson.CompilePointer("/" + tempRowIDField)
+	if err != nil {
+		panic("driver: compile temp rowid pointer: " + err.Error())
+	}
+	return cp
+}()
+
+func extractTempRowID(doc []byte) (string, bool) {
+	val, found, err := tempRowIDPointer.GetRaw(doc)
+	if err != nil || !found || val.Kind() != jsondoc.String {
+		return "", false
+	}
+	var s string
+	if err := vibejson.Unmarshal(val.Bytes(), &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+type tempCatalogSnapshot struct {
+	tables    map[string]*tempTable
+	sequences map[string]*tempSeqState
+	seqGen    uint64
+}
+
+type tempSavepointFrame struct {
+	name string
+	snap tempCatalogSnapshot
+}
+
+// tempCatalog owns all session-scoped temporary tables and their owned
+// sequences for one connection/session. It is strictly single-consumer.
+type tempCatalog struct {
+	tables     map[string]*tempTable
+	sequences  map[string]*tempSeqState
+	seqGen     uint64
+	epoch      uint64
+	inTx       bool
+	txReadOnly bool
+	txBase     tempCatalogSnapshot
+	savepoints []tempSavepointFrame
+
+	seqMu   sync.Mutex
+	currval map[string]int64
+	hasLast bool
+	lastval int64
+}
+
+func newTempCatalog() *tempCatalog {
+	return &tempCatalog{
+		tables:    make(map[string]*tempTable),
+		sequences: make(map[string]*tempSeqState),
+		epoch:     1,
+	}
+}
+
+func (tc *tempCatalog) snapshot() tempCatalogSnapshot {
+	tables := make(map[string]*tempTable, len(tc.tables))
+	for k, v := range tc.tables {
+		tables[k] = v.clone()
+	}
+	seqs := make(map[string]*tempSeqState, len(tc.sequences))
+	for k, v := range tc.sequences {
+		seqs[k] = v.clone()
+	}
+	return tempCatalogSnapshot{
+		tables:    tables,
+		sequences: seqs,
+		seqGen:    tc.seqGen,
+	}
+}
+
+func (tc *tempCatalog) restore(snap tempCatalogSnapshot) {
+	tc.tables = make(map[string]*tempTable, len(snap.tables))
+	for k, v := range snap.tables {
+		tc.tables[k] = v.clone()
+	}
+	tc.sequences = make(map[string]*tempSeqState, len(snap.sequences))
+	for k, v := range snap.sequences {
+		tc.sequences[k] = v.clone()
+	}
+	tc.seqGen = snap.seqGen
+	tc.epoch++
+}
+
+func (tc *tempCatalog) beginTx(readOnly bool) {
+	if tc == nil {
+		return
+	}
+	tc.inTx = true
+	tc.txReadOnly = readOnly
+	tc.txBase = tc.snapshot()
+	tc.savepoints = tc.savepoints[:0]
+}
+
+func (tc *tempCatalog) savepoint(name string) error {
+	if tc == nil || !tc.inTx {
+		return ErrNoTransaction
+	}
+	if name == "" {
+		return errors.New("vibedb: SAVEPOINT requires a name")
+	}
+	if len(tc.savepoints) >= maxSavepointFrames {
+		return fmt.Errorf("%w: at most %d SAVEPOINT marks per transaction", ErrTooManySavepoints, maxSavepointFrames)
+	}
+	tc.savepoints = append(tc.savepoints, tempSavepointFrame{
+		name: name,
+		snap: tc.snapshot(),
+	})
+	return nil
+}
+
+func (tc *tempCatalog) releaseSavepoint(name string) error {
+	if tc == nil || !tc.inTx {
+		return ErrNoTransaction
+	}
+	for i := len(tc.savepoints) - 1; i >= 0; i-- {
+		if tc.savepoints[i].name == name {
+			clear(tc.savepoints[i:])
+			tc.savepoints = tc.savepoints[:i]
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
+}
+
+func (tc *tempCatalog) rollbackToSavepoint(name string) error {
+	if tc == nil || !tc.inTx {
+		return ErrNoTransaction
+	}
+	for i := len(tc.savepoints) - 1; i >= 0; i-- {
+		if tc.savepoints[i].name == name {
+			tc.restore(tc.savepoints[i].snap)
+			clear(tc.savepoints[i+1:])
+			tc.savepoints = tc.savepoints[:i+1]
+			// Re-seed the preserved mark so repeated ROLLBACK TO sees a fresh clone.
+			tc.savepoints[i].snap = tc.snapshot()
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
+}
+
+func (tc *tempCatalog) commitTx() {
+	if tc == nil {
+		return
+	}
+	tc.inTx = false
+	tc.txReadOnly = false
+	tc.txBase = tempCatalogSnapshot{}
+	tc.savepoints = nil
+	tc.applyOnCommit()
+}
+
+func (tc *tempCatalog) rollbackTx() {
+	if tc == nil {
+		return
+	}
+	if tc.inTx {
+		tc.restore(tc.txBase)
+	}
+	tc.inTx = false
+	tc.txReadOnly = false
+	tc.txBase = tempCatalogSnapshot{}
+	tc.savepoints = nil
+}
+
+func (tc *tempCatalog) applyOnCommit() {
+	if tc == nil || len(tc.tables) == 0 {
+		return
+	}
+	var toDrop []string
+	for name, tbl := range tc.tables {
+		switch tbl.onCommit {
+		case sqlast.OnCommitDrop:
+			toDrop = append(toDrop, name)
+		case sqlast.OnCommitDeleteRows:
+			tbl.truncateRows()
+		}
+	}
+	for _, name := range toDrop {
+		tc.dropTableMetadata(name)
+	}
+}
+
+func (tc *tempCatalog) dropTableMetadata(name string) {
+	delete(tc.tables, name)
+	for seqName, seq := range tc.sequences {
+		if seq != nil && seq.meta.OwnerTable == name {
+			delete(tc.sequences, seqName)
+		}
+	}
+	tc.epoch++
+}
+
+func (tc *tempCatalog) discardAll() {
+	if tc == nil {
+		return
+	}
+	clear(tc.tables)
+	clear(tc.sequences)
+	tc.txBase = tempCatalogSnapshot{}
+	tc.savepoints = nil
+	tc.inTx = false
+	tc.txReadOnly = false
+	tc.seqMu.Lock()
+	clear(tc.currval)
+	tc.hasLast = false
+	tc.lastval = 0
+	tc.seqMu.Unlock()
+	tc.epoch++
+}
+
+func (tc *tempCatalog) allocateOwnedSequenceName(tableName, colName string, pending map[string]*tempSeqState) string {
+	base := tableName + "_" + colName + "_seq"
+	if _, exists := tc.sequences[base]; !exists {
+		if _, p := pending[base]; !p {
+			return base
+		}
+	}
+	for i := 1; ; i++ {
+		cand := fmt.Sprintf("%s%d", base, i)
+		if _, exists := tc.sequences[cand]; !exists {
+			if _, p := pending[cand]; !p {
+				return cand
+			}
+		}
+	}
+}
+
+func stripPGTempPrefix(name string) (bare string, explicitTemp bool) {
+	if strings.HasPrefix(name, "pg_temp.") {
+		return strings.TrimPrefix(name, "pg_temp."), true
+	}
+	return name, false
+}
+
+func (tc *tempCatalog) lookup(name string) (tbl *tempTable, bare string, explicitTemp bool) {
+	bare, explicitTemp = stripPGTempPrefix(name)
+	if tc == nil {
+		return nil, bare, explicitTemp
+	}
+	return tc.tables[bare], bare, explicitTemp
+}
+
+func (tc *tempCatalog) tableInfos() []TableInfo {
+	if tc == nil || len(tc.tables) == 0 {
+		return nil
+	}
+	out := make([]TableInfo, 0, len(tc.tables))
+	for name, tbl := range tc.tables {
+		out = append(out, tableInfoFromMeta(name, tbl.meta))
+	}
+	slices.SortFunc(out, func(a, b TableInfo) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
+// tempSeqProvider resolves session-private temp table sequences before falling
+// back to the connection's permanent database sequences.
+type tempSeqProvider struct {
+	conn *conn
+}
+
+var _ query.SequenceProvider = (*tempSeqProvider)(nil)
+
+func (p *tempSeqProvider) NextVal(name string) (int64, error) {
+	if p != nil && p.conn != nil && p.conn.temps != nil {
+		tc := p.conn.temps
+		if seq, ok := tc.sequences[name]; ok && seq != nil {
+			var next int64
+			if !seq.curCalled {
+				next = seq.meta.Start
+			} else {
+				var err error
+				next, _, err = stepSequenceValue(name, seq.curValue, seq.meta.Increment, seq.meta.MinValue, seq.meta.MaxValue, seq.meta.Cycle)
+				if err != nil {
+					return 0, err
+				}
+			}
+			seq.curValue = next
+			seq.curCalled = true
+			tc.seqMu.Lock()
+			if tc.currval == nil {
+				tc.currval = make(map[string]int64, 4)
+			}
+			tc.currval[name] = next
+			tc.hasLast = true
+			tc.lastval = next
+			tc.seqMu.Unlock()
+			return next, nil
+		}
+	}
+	if p != nil && p.conn != nil && p.conn.db != nil {
+		val, err := p.conn.seqSession.NextVal(name)
+		if err == nil && p.conn.temps != nil {
+			p.conn.temps.seqMu.Lock()
+			p.conn.temps.hasLast = true
+			p.conn.temps.lastval = val
+			p.conn.temps.seqMu.Unlock()
+		}
+		return val, err
+	}
+	return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
+}
+
+func (p *tempSeqProvider) CurrVal(name string) (int64, error) {
+	if p != nil && p.conn != nil && p.conn.temps != nil {
+		tc := p.conn.temps
+		if _, ok := tc.sequences[name]; ok {
+			tc.seqMu.Lock()
+			val, defined := tc.currval[name]
+			tc.seqMu.Unlock()
+			if !defined {
+				return 0, fmt.Errorf("%w: currval of sequence %q is not yet defined in this session", ErrSequenceStateNotInitialized, name)
+			}
+			return val, nil
+		}
+	}
+	if p != nil && p.conn != nil && p.conn.db != nil {
+		return p.conn.seqSession.CurrVal(name)
+	}
+	return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
+}
+
+func (p *tempSeqProvider) SetVal(name string, value int64, isCalled bool) (int64, error) {
+	if p != nil && p.conn != nil && p.conn.temps != nil {
+		tc := p.conn.temps
+		if seq, ok := tc.sequences[name]; ok && seq != nil {
+			if value < seq.meta.MinValue || value > seq.meta.MaxValue {
+				return 0, fmt.Errorf("%w: setval: value %d is out of bounds for sequence %q (%d..%d)",
+					ErrSequenceValueOutOfRange, value, name, seq.meta.MinValue, seq.meta.MaxValue)
+			}
+			seq.curValue = value
+			seq.curCalled = isCalled
+			if isCalled {
+				tc.seqMu.Lock()
+				if tc.currval == nil {
+					tc.currval = make(map[string]int64, 4)
+				}
+				tc.currval[name] = value
+				tc.hasLast = true
+				tc.lastval = value
+				tc.seqMu.Unlock()
+			}
+			return value, nil
+		}
+	}
+	if p != nil && p.conn != nil && p.conn.db != nil {
+		val, err := p.conn.seqSession.SetVal(name, value, isCalled)
+		if err == nil && isCalled && p.conn.temps != nil {
+			p.conn.temps.seqMu.Lock()
+			p.conn.temps.hasLast = true
+			p.conn.temps.lastval = val
+			p.conn.temps.seqMu.Unlock()
+		}
+		return val, err
+	}
+	return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
+}
+
+func (p *tempSeqProvider) LastVal() (int64, error) {
+	if p != nil && p.conn != nil && p.conn.temps != nil {
+		tc := p.conn.temps
+		tc.seqMu.Lock()
+		hasLast := tc.hasLast
+		lastval := tc.lastval
+		tc.seqMu.Unlock()
+		if hasLast {
+			return lastval, nil
+		}
+	}
+	if p != nil && p.conn != nil && p.conn.db != nil {
+		return p.conn.seqSession.LastVal()
+	}
+	return 0, fmt.Errorf("%w: lastval is not yet defined in this session", ErrSequenceStateNotInitialized)
+}
+
+// ensureTemps lazily initializes the session's in-memory temporary catalog.
+// If called mid-transaction (after BEGIN or SAVEPOINT), it synchronizes the
+// transaction base and any active savepoint marks so ROLLBACK / ROLLBACK TO
+// cleanly undo temporary tables created later in the transaction.
+func (c *conn) ensureTemps() *tempCatalog {
+	if c.temps == nil {
+		c.temps = newTempCatalog()
+		c.exec.Options.Sequences = &tempSeqProvider{conn: c}
+		if c.tx != nil && !c.tx.done {
+			c.temps.beginTx(c.tx.readOnly)
+			for i := range c.tx.savepoints {
+				_ = c.temps.savepoint(c.tx.savepoints[i].name)
+			}
+		}
+	}
+	return c.temps
+}
+
+func (c *conn) tempEpoch() uint64 {
+	if c == nil || c.temps == nil {
+		return 0
+	}
+	return c.temps.epoch
+}
+
+func (c *conn) lookupTempTable(name string) *tempTable {
+	if c == nil || c.temps == nil {
+		return nil
+	}
+	tbl, _, _ := c.temps.lookup(name)
+	return tbl
+}
+
+func (c *conn) isTempName(name string) bool {
+	if name == "" {
+		return false
+	}
+	bare, explicit := stripPGTempPrefix(name)
+	if explicit {
+		return true
+	}
+	return c != nil && c.temps != nil && c.temps.tables[bare] != nil
+}
+
+func (c *conn) isTempIndex(indexName, tableName string) bool {
+	if c == nil || c.temps == nil {
+		return false
+	}
+	if tableName != "" {
+		if _, explicit := stripPGTempPrefix(tableName); explicit {
+			return true
+		}
+		if tbl := c.lookupTempTable(tableName); tbl != nil {
+			return true
+		}
+		return false
+	}
+	for _, tbl := range c.temps.tables {
+		if tbl.meta != nil {
+			for _, idx := range tbl.meta.Indexes {
+				if idx.Name == indexName {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (c *conn) inActiveTx() bool {
+	if c == nil {
+		return false
+	}
+	if c.tx != nil {
+		return !c.tx.done
+	}
+	return c.temps != nil && c.temps.inTx
+}
+
+func (c *conn) isReadOnlyTx() bool {
+	if c == nil {
+		return false
+	}
+	if c.tx != nil {
+		return c.tx.readOnly
+	}
+	return c.temps != nil && c.temps.inTx && c.temps.txReadOnly
+}
+
+func (c *conn) activeSeqProvider() query.SequenceProvider {
+	if c != nil && c.temps != nil {
+		return &tempSeqProvider{conn: c}
+	}
+	if c != nil && c.db != nil {
+		return &c.seqSession
+	}
+	return nil
+}
+
+// classifyTempStatement inspects tree to determine whether it is a temp-target
+// operation (tempOp) and/or depends on at least one temp table (hasTempDep).
+func (c *conn) classifyTempStatement(tree *sqlast.Statement) (tempOp bool, hasTempDep bool) {
+	if tree == nil {
+		return false, false
+	}
+	checkDeps := func(deps []physicalDependency) bool {
+		for _, dep := range deps {
+			if c.isTempName(dep.name) {
+				return true
+			}
+		}
+		return false
+	}
+	switch tree.Kind {
+	case sqlast.KindCreateTable:
+		if tree.CreateTable != nil && tree.CreateTable.Temporary {
+			return true, true
+		}
+		if tree.CreateTable != nil && tree.CreateTable.AsQuery != nil {
+			if checkDeps(selectExecutablePhysicalDependencies(tree.CreateTable.AsQuery)) {
+				return false, true
+			}
+		}
+		return false, false
+	case sqlast.KindDropTable:
+		if tree.DropTable != nil && c.isTempName(tree.DropTable.Table) {
+			return true, true
+		}
+		return false, false
+	case sqlast.KindTruncate:
+		if tree.Truncate != nil {
+			tables := tree.Truncate.Tables
+			if len(tables) == 0 && tree.Truncate.Table != "" {
+				tables = []string{tree.Truncate.Table}
+			}
+			for _, name := range tables {
+				if c.isTempName(name) {
+					return true, true
+				}
+			}
+		}
+		return false, false
+	case sqlast.KindAlterTable:
+		if tree.AlterTable != nil && c.isTempName(tree.AlterTable.Table) {
+			return true, true
+		}
+		return false, false
+	case sqlast.KindCreateIndex:
+		if tree.CreateIndex != nil && c.isTempName(tree.CreateIndex.Table) {
+			return true, true
+		}
+		return false, false
+	case sqlast.KindDropIndex:
+		if tree.DropIndex != nil && c.isTempIndex(tree.DropIndex.Name, tree.DropIndex.Table) {
+			return true, true
+		}
+		return false, false
+	case sqlast.KindInsert:
+		if tree.Insert == nil {
+			return false, false
+		}
+		targetTemp := c.isTempName(tree.Insert.Table)
+		sourceTemp := false
+		if tree.Insert.Source != nil {
+			sourceTemp = checkDeps(selectExecutablePhysicalDependencies(tree.Insert.Source))
+		}
+		return targetTemp, targetTemp || sourceTemp
+	case sqlast.KindUpdate:
+		if tree.Update == nil {
+			return false, false
+		}
+		targetTemp := c.isTempName(tree.Update.Table)
+		filterTemp := false
+		if tree.Update.Filter != nil {
+			filterTemp = checkDeps(selectExecutablePhysicalDependencies(tree.Update.Filter))
+		}
+		return targetTemp, targetTemp || filterTemp
+	case sqlast.KindDelete:
+		if tree.Delete == nil {
+			return false, false
+		}
+		targetTemp := c.isTempName(tree.Delete.Table)
+		filterTemp := false
+		if tree.Delete.Filter != nil {
+			filterTemp = checkDeps(selectExecutablePhysicalDependencies(tree.Delete.Filter))
+		}
+		return targetTemp, targetTemp || filterTemp
+	case sqlast.KindMerge:
+		if tree.Merge == nil {
+			return false, false
+		}
+		targetTemp := c.isTempName(tree.Merge.TargetTable)
+		srcTemp := tree.Merge.SourceTable != "" && c.isTempName(tree.Merge.SourceTable)
+		if !srcTemp && tree.Merge.SourceQuery != nil {
+			srcTemp = checkDeps(selectExecutablePhysicalDependencies(tree.Merge.SourceQuery))
+		}
+		return targetTemp, targetTemp || srcTemp
+	case sqlast.KindSelect:
+		if tree.Select != nil && selectReferencesTemp(c, tree.Select) {
+			return false, true
+		}
+		return false, false
+	}
+	return false, false
+}
+
+func selectReferencesTemp(c *conn, sel *sqlast.SelectStmt) bool {
+	if sel == nil {
+		return false
+	}
+	for _, dep := range selectExecutablePhysicalDependencies(sel) {
+		if c.isTempName(dep.name) {
+			return true
+		}
+	}
+	// Also walk lexical CTE bodies and FROM/subqueries in case an unreferenced CTE names pg_temp.
+	var visited []*sqlast.SelectStmt
+	var walkSel func(*sqlast.SelectStmt) bool
+	var walkExpr func(*sqlast.Expr) bool
+	var walkSet func(*sqlast.SetExpr) bool
+	walkExpr = func(e *sqlast.Expr) bool {
+		if e == nil {
+			return false
+		}
+		if e.Subquery != nil && walkSel(e.Subquery) {
+			return true
+		}
+		for _, k := range e.Kids {
+			if walkExpr(k) {
+				return true
+			}
+		}
+		return false
+	}
+	walkSet = func(se *sqlast.SetExpr) bool {
+		if se == nil {
+			return false
+		}
+		switch se.Kind {
+		case sqlast.SetSelectExpr, sqlast.SetTableExpr:
+			return walkSel(se.Select)
+		case sqlast.SetBinaryExpr:
+			return walkSet(se.Left) || walkSet(se.Right)
+		case sqlast.SetGroupExpr:
+			return walkSet(se.Child)
+		}
+		return false
+	}
+	walkSel = func(q *sqlast.SelectStmt) bool {
+		if q == nil {
+			return false
+		}
+		for _, v := range visited {
+			if v == q {
+				return false
+			}
+		}
+		visited = append(visited, q)
+		if q.With != nil {
+			for i := range q.With.CTEs {
+				if walkSel(q.With.CTEs[i].Query) {
+					return true
+				}
+			}
+		}
+		if q.Set != nil && walkSet(q.Set.Root) {
+			return true
+		}
+		for i := range q.From {
+			rel := &q.From[i]
+			switch rel.Kind {
+			case sqlast.RelationCollection:
+				if c.isTempName(rel.Name) {
+					return true
+				}
+			case sqlast.RelationDerived, sqlast.RelationCTE:
+				if walkSel(rel.Query) {
+					return true
+				}
+			}
+			if rel.On != nil && walkExpr(rel.On.Expr) {
+				return true
+			}
+		}
+		return walkExpr(q.Where) || walkExpr(q.Having)
+	}
+	return walkSel(sel)
+}
+
+func tempMutationLimits() durable.Options {
+	opts, _ := durable.NormalizeOptions(durable.Options{})
+	return opts
+}
+
+// --- Execution Entry Points --------------------------------------------------
+
+func (s *stmt) execTemp(ctx context.Context, args []any) (sqldriver.Result, error) {
+	if s == nil || s.tree == nil {
+		return nil, errors.New("vibedb: internal temp statement is nil")
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	if s.conn.isReadOnlyTx() {
+		return nil, ErrReadOnlyTransaction
+	}
+	switch s.tree.Kind {
+	case sqlast.KindCreateTable:
+		if s.tree.CreateTable != nil && s.tree.CreateTable.Temporary {
+			if s.tree.CreateTable.AsQuery != nil {
+				return s.conn.execCreateTempTableAsSelect(ctx, s.tree.CreateTable, args)
+			}
+			return s.conn.execCreateTempTable(ctx, s)
+		}
+		// Permanent CTAS reading from temp table(s):
+		return s.conn.execCreateTableAsSelect(ctx, s.tree.CreateTable, args)
+	case sqlast.KindDropTable:
+		return s.conn.execDropTempTable(ctx, s.tree.DropTable)
+	case sqlast.KindTruncate:
+		return s.conn.execTruncateTempTables(ctx, s.tree.Truncate)
+	case sqlast.KindAlterTable:
+		return s.conn.execAlterTempTable(ctx, s)
+	case sqlast.KindCreateIndex:
+		return s.conn.execCreateTempIndex(ctx, s)
+	case sqlast.KindDropIndex:
+		return s.conn.execDropTempIndex(ctx, s.tree.DropIndex)
+	case sqlast.KindInsert:
+		if s.tempOp {
+			return s.conn.execInsertTemp(ctx, s, args, nil, nil)
+		}
+		return s.conn.execInsertPermFromTemp(ctx, s, args, nil, nil)
+	case sqlast.KindUpdate:
+		if s.tempOp {
+			return s.conn.execUpdateTemp(ctx, s, args, nil, nil)
+		}
+		return s.conn.execPermUpdateWithTempDep(ctx, s, args, nil, nil)
+	case sqlast.KindDelete:
+		if s.tempOp {
+			return s.conn.execDeleteTemp(ctx, s, args, nil, nil)
+		}
+		return s.conn.execPermDeleteWithTempDep(ctx, s, args, nil, nil)
+	case sqlast.KindMerge:
+		if s.tempOp {
+			return s.conn.execTempMerge(ctx, s.tree.Merge, args, nil, nil)
+		}
+		return s.conn.execMergeContext(ctx, s.tree.Merge, args)
+	default:
+		return nil, fmt.Errorf("vibedb: unsupported temporary table statement %s", s.tree.Kind)
+	}
+}
+
+func (s *stmt) queryTempRows(ctx context.Context, args []any) (*rows, error) {
+	if s == nil || s.tree == nil {
+		return nil, errors.New("vibedb: internal temp query is nil")
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	// Mutation RETURNING on a temp table or permanent table with temp source:
+	if s.mutation != nil && s.tree.Kind != sqlast.KindSelect {
+		if s.conn.isReadOnlyTx() {
+			return nil, ErrReadOnlyTransaction
+		}
+		var cursor query.Cursor
+		var err error
+		switch s.tree.Kind {
+		case sqlast.KindInsert:
+			if s.tempOp {
+				_, err = s.conn.execInsertTemp(ctx, s, args, s.query, &cursor)
+			} else {
+				_, err = s.conn.execInsertPermFromTemp(ctx, s, args, s.query, &cursor)
+			}
+		case sqlast.KindUpdate:
+			if s.tempOp {
+				_, err = s.conn.execUpdateTemp(ctx, s, args, s.query, &cursor)
+			} else {
+				_, err = s.conn.execPermUpdateWithTempDep(ctx, s, args, s.query, &cursor)
+			}
+		case sqlast.KindDelete:
+			if s.tempOp {
+				_, err = s.conn.execDeleteTemp(ctx, s, args, s.query, &cursor)
+			} else {
+				_, err = s.conn.execPermDeleteWithTempDep(ctx, s, args, s.query, &cursor)
+			}
+		default:
+			return nil, fmt.Errorf("vibedb: unsupported temporary RETURNING statement %s", s.tree.Kind)
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.conn.open = true
+		return s.conn.resetRows(s, cursor, nil), nil
+	}
+
+	// SELECT / EXPLAIN / EXPLAIN ANALYZE involving temp tables:
+	deps := s.dependencies
+	if len(deps) == 0 && s.tree.Select != nil {
+		deps = selectExecutablePhysicalDependencies(s.tree.Select)
+	}
+	driving := s.query.Collection()
+	if driving == "" && len(deps) > 0 {
+		driving = deps[0].name
+	}
+
+	if s.explain && !s.analyze {
+		// Validate all referenced tables exist before explaining.
+		if err := s.validateTempSelectDependencies(ctx, deps); err != nil {
+			return nil, err
+		}
+		plan, err := s.query.ExplainBoundWith(args, query.ExplainOptions{})
+		if err != nil {
+			return nil, err
+		}
+		s.conn.open = true
+		return s.conn.resetRows(s, query.NewTextCursor("QUERY PLAN", plan), nil), nil
+	}
+
+	started := time.Now()
+	memDB, err := s.conn.buildMixedStoreDB(ctx, deps, "")
+	if err != nil {
+		return nil, err
+	}
+	cursor, err := s.query.RunInto(&s.conn.exec, query.FromDatabase(memDB.Snapshot(), driving), args)
+	if err != nil {
+		return nil, err
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	if s.explain && s.analyze {
+		returned := 0
+		for cursor.Next() {
+			returned++
+		}
+		stats := s.conn.exec.Stats
+		plan, planErr := s.query.ExplainAnalyze(query.ExplainOptions{}, query.ExplainAnalysis{
+			ElapsedNanoseconds: time.Since(started).Nanoseconds(),
+			Rows:               returned,
+			ActualAccessPath:   "temp-scan",
+			Stats:              stats,
+		})
+		if planErr != nil {
+			return nil, planErr
+		}
+		s.conn.open = true
+		return s.conn.resetRows(s, query.NewTextCursor("QUERY PLAN", plan), nil), nil
+	}
+	s.conn.open = true
+	return s.conn.resetRows(s, cursor, nil), nil
+}
+
+func (s *stmt) validateTempSelectDependencies(ctx context.Context, deps []physicalDependency) error {
+	for _, dep := range deps {
+		tbl, _, explicitTemp := s.conn.temps.lookup(dep.name)
+		if tbl != nil {
+			continue
+		}
+		if explicitTemp {
+			return missingTableDependency(dep.name, dep.pos, s.conn.inActiveTx())
+		}
+		if isVirtualCatalogTable(dep.name) {
+			continue
+		}
+		if s.conn.db == nil {
+			return missingTableDependency(dep.name, dep.pos, s.conn.inActiveTx())
+		}
+		if err := rlockContext(ctx, &s.conn.db.mu); err != nil {
+			return err
+		}
+		_, exists := s.conn.db.tables[dep.name]
+		s.conn.db.mu.RUnlock()
+		if !exists {
+			return missingTableDependency(dep.name, dep.pos, s.conn.inActiveTx())
+		}
+	}
+	return nil
+}
+
+// buildMixedStoreDB constructs an in-memory store.Database containing every
+// referenced temp table, permanent table (from active tx overlay or coherent
+// snapshot released before scanning), and virtual pg_catalog table.
+func (c *conn) buildMixedStoreDB(
+	ctx context.Context,
+	deps []physicalDependency,
+	injectRowIDFor string,
+) (*store.Database, error) {
+	var memDB store.Database
+	var permDeps []physicalDependency
+	var virtualDeps []string
+	seen := make(map[string]struct{}, len(deps))
+
+	for _, dep := range deps {
+		if dep.name == "" {
+			continue
+		}
+		if _, dup := seen[dep.name]; dup {
+			continue
+		}
+		seen[dep.name] = struct{}{}
+		tbl, _, explicitTemp := c.temps.lookup(dep.name)
+		if tbl != nil {
+			col, err := memDB.CreateCollection(dep.name, store.Options{})
+			if err != nil {
+				return nil, err
+			}
+			inject := injectRowIDFor != "" && dep.name == injectRowIDFor && tbl.syntheticPK
+			if err := tbl.populateCollection(col, inject); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if explicitTemp {
+			return nil, missingTableDependency(dep.name, dep.pos, c.inActiveTx())
+		}
+		if isVirtualCatalogTable(dep.name) {
+			if strings.HasPrefix(strings.ToLower(dep.name), "pg_catalog.") || c.db == nil {
+				virtualDeps = append(virtualDeps, dep.name)
+				continue
+			}
+			// Unqualified pg_catalog name: check if shadowed by permanent table.
+			if err := rlockContext(ctx, &c.db.mu); err != nil {
+				return nil, err
+			}
+			_, permExists := c.db.tables[dep.name]
+			c.db.mu.RUnlock()
+			if !permExists {
+				virtualDeps = append(virtualDeps, dep.name)
+				continue
+			}
+		}
+		if c.db == nil {
+			return nil, missingTableDependency(dep.name, dep.pos, c.inActiveTx())
+		}
+		permDeps = append(permDeps, dep)
+	}
+
+	if len(virtualDeps) > 0 && c.db != nil {
+		if err := rlockContext(ctx, &c.db.mu); err != nil {
+			return nil, err
+		}
+		catSnap := c.db.snapshotPGCatalogLocked()
+		c.db.mu.RUnlock()
+		for _, depName := range virtualDeps {
+			col, err := memDB.CreateCollection(depName, store.Options{})
+			if err != nil {
+				return nil, err
+			}
+			if err := populateVirtualCatalogCollection(col, canonicalVirtualCatalogTable(depName), catSnap); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if len(permDeps) == 0 {
+		return &memDB, nil
+	}
+
+	budgetLimit := c.exec.Options.IntermediateBytes
+	switch {
+	case budgetLimit < -1:
+		return nil, fmt.Errorf("query: IntermediateBytes must be -1, zero, or positive, got %d", budgetLimit)
+	case budgetLimit == 0:
+		budgetLimit = query.DefaultIntermediateBytes
+	}
+	cancelFlag := c.exec.Options.Cancel
+	var materializedBytes int64
+	rowsCopied := 0
+	checkRow := func(keyLen, docLen int) error {
+		if rowsCopied&63 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+			if cancelFlag != nil && cancelFlag.Canceled() {
+				return query.ErrCanceled
+			}
+		}
+		rowsCopied++
+		if budgetLimit < 0 {
+			return nil
+		}
+		rowBytes := insertSelectSaturatedAdd(int64(keyLen)+int64(docLen), 64)
+		next := insertSelectSaturatedAdd(materializedBytes, rowBytes)
+		if next > budgetLimit {
+			return &query.IntermediateBudgetError{
+				Resource: "temporary table join materialization",
+				Bytes:    next,
+				Limit:    budgetLimit,
+			}
+		}
+		materializedBytes = next
+		return nil
+	}
+
+	if c.tx != nil {
+		if err := c.tx.refreshStatementCut(ctx, permDeps[0].name, permDeps, nil); err != nil {
+			return nil, err
+		}
+		for _, dep := range permDeps {
+			state, ok := c.tx.tables[dep.name]
+			if !ok {
+				return nil, missingTableDependency(dep.name, dep.pos, true)
+			}
+			if state.incarnation != nil && state.incarnation.meta.isUnpopulatedMatView() {
+				return nil, fmt.Errorf("%w: %q; run REFRESH MATERIALIZED VIEW to populate it", ErrMaterializedViewNotPopulated, dep.name)
+			}
+			col, err := memDB.CreateCollection(dep.name, store.Options{})
+			if err != nil {
+				return nil, err
+			}
+			if state.snapshot != nil {
+				if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
+					if _, shadowed := state.pending[string(key)]; shadowed {
+						return nil
+					}
+					if !state.Keep(key) {
+						return nil
+					}
+					if err := checkRow(len(key), len(doc)); err != nil {
+						return err
+					}
+					_, putErr := col.Put(string(key), doc)
+					return putErr
+				}); err != nil {
+					return nil, err
+				}
+			}
+			for _, key := range state.order {
+				mut := state.pending[key]
+				if mut == nil || mut.remove {
+					continue
+				}
+				if err := checkRow(len(key), len(mut.document)); err != nil {
+					return nil, err
+				}
+				if _, err := col.Put(key, mut.document); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return &memDB, nil
+	}
+
+	// Autocommit: capture immutable durable snapshots under RLock and scan outside.
+	type permSnap struct {
+		name        string
+		table       *table
+		snap        *durable.Snapshot
+		maxKeyBytes int
+	}
+	snaps := make([]permSnap, 0, len(permDeps))
+	closeSnaps := func() {
+		for i := range snaps {
+			if snaps[i].snap != nil {
+				_ = snaps[i].snap.Close()
+				snaps[i].snap = nil
+			}
+		}
+	}
+	if err := rlockContext(ctx, &c.db.mu); err != nil {
+		return nil, err
+	}
+	for _, dep := range permDeps {
+		t, ok := c.db.tables[dep.name]
+		if !ok {
+			closeSnaps()
+			c.db.mu.RUnlock()
+			return nil, missingTableDependency(dep.name, dep.pos, false)
+		}
+		if t.meta.isUnpopulatedMatView() {
+			closeSnaps()
+			c.db.mu.RUnlock()
+			return nil, fmt.Errorf("%w: %q; run REFRESH MATERIALIZED VIEW to populate it", ErrMaterializedViewNotPopulated, dep.name)
+		}
+		var snap *durable.Snapshot
+		var maxKeyBytes int
+		if t.collection != nil {
+			var snapErr error
+			snap, snapErr = t.collection.Snapshot()
+			if snapErr != nil {
+				closeSnaps()
+				c.db.mu.RUnlock()
+				return nil, snapErr
+			}
+			maxKeyBytes = t.collection.MaxKeyBytes()
+		}
+		snaps = append(snaps, permSnap{
+			name:        dep.name,
+			table:       t,
+			snap:        snap,
+			maxKeyBytes: maxKeyBytes,
+		})
+	}
+	c.db.mu.RUnlock()
+	defer closeSnaps()
+
+	for i := range snaps {
+		ps := &snaps[i]
+		col, err := memDB.CreateCollection(ps.name, store.Options{})
+		if err != nil {
+			return nil, err
+		}
+		if ps.snap == nil {
+			continue
+		}
+		if err := rangeTableSnapshotRaw(ps.table, ps.snap, ps.maxKeyBytes, func(key, doc []byte) error {
+			if err := checkRow(len(key), len(doc)); err != nil {
+				return err
+			}
+			_, putErr := col.Put(string(key), doc)
+			return putErr
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return &memDB, nil
+}
+
+// --- Temp DDL ----------------------------------------------------------------
+
+func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Result, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	tc := c.ensureTemps()
+	ct := s.tree.CreateTable
+	if ct == nil {
+		return nil, errors.New("vibedb: internal CREATE TEMP TABLE AST is nil")
+	}
+	definition, err := s.mutation.LowerTable()
+	if err != nil {
+		return nil, err
+	}
+	name, _ := stripPGTempPrefix(definition.Name)
+	if err := validateCatalogTableName(name); err != nil {
+		return nil, fmt.Errorf("vibedb: CREATE TEMP TABLE: %w", err)
+	}
+	if _, exists := tc.tables[name]; exists {
+		if definition.IfNotExists {
+			return result{}, nil
+		}
+		return nil, fmt.Errorf("%w: %q", ErrTableExists, name)
+	}
+	if len(tc.tables)+1 > maxCatalogTables {
+		return nil, fmt.Errorf("vibedb: CREATE TEMP TABLE %q: catalog table limit (%d) exceeded", name, maxCatalogTables)
+	}
+	if len(ct.PrimaryKey) > 4 {
+		return nil, fmt.Errorf("vibedb: CREATE TEMP TABLE supports at most 4 PRIMARY KEY JSON paths")
+	}
+
+	syntheticPK := len(ct.PrimaryKey) == 0
+	var pointer string
+	var primary vibejson.CompiledPointer
+	var primaryKeysMeta []string
+	var tablePrimaries []vibejson.CompiledPointer
+
+	if !syntheticPK {
+		pointers := make([]string, len(ct.PrimaryKey))
+		primaries := make([]vibejson.CompiledPointer, len(ct.PrimaryKey))
+		for i, path := range ct.PrimaryKey {
+			ptr := string(path.AppendPointer(nil))
+			pointers[i] = ptr
+			compiled, cpErr := vibejson.CompilePointer(ptr)
+			if cpErr != nil {
+				return nil, fmt.Errorf("vibedb: compile primary-key path %q: %w", ptr, cpErr)
+			}
+			primaries[i] = compiled
+			if err := validatePrimarySchema(ptr, definition.Schema); err != nil {
+				return nil, fmt.Errorf("vibedb: CREATE TEMP TABLE %q primary key: %w", name, err)
+			}
+		}
+		pointer = pointers[0]
+		primary = primaries[0]
+		if len(pointers) > 1 {
+			primaryKeysMeta = pointers
+			tablePrimaries = primaries
+		}
+	}
+
+	var uniqueIndexes []indexMeta
+	idxOrdinal := 0
+	addUnique := func(paths []string) {
+		if len(paths) == 0 || (!syntheticPK && len(paths) == 1 && len(primaryKeysMeta) == 0 && paths[0] == pointer) {
+			return
+		}
+		idxOrdinal++
+		uniqueIndexes = append(uniqueIndexes, indexMeta{
+			Name:   fmt.Sprintf("%s_uq_%d", name, idxOrdinal),
+			Paths:  paths,
+			Unique: true,
+		})
+	}
+	for _, col := range ct.Columns {
+		if col.Unique && col.Path != nil {
+			addUnique([]string{string(col.Path.AppendPointer(nil))})
+		}
+	}
+	for _, uq := range ct.UniqueConstraints {
+		paths := make([]string, 0, len(uq))
+		for _, p := range uq {
+			if p != nil {
+				paths = append(paths, string(p.AppendPointer(nil)))
+			}
+		}
+		addUnique(paths)
+	}
+
+	if err := validateGeneratedColumnDefs(ct.Columns); err != nil {
+		return nil, err
+	}
+
+	schemaMetaVal := schemaMetaFrom(definition.Schema)
+	var checkSQLs []string
+	var checkNames []string
+	addCheck := func(cname, sqlText string) {
+		if sqlText == "" {
+			return
+		}
+		checkSQLs = append(checkSQLs, sqlText)
+		checkNames = append(checkNames, cname)
+	}
+
+	var createdSeqs map[string]*tempSeqState
+	if schemaMetaVal != nil {
+		defaultByPath := make(map[string]string)
+		identityByPath := make(map[string]string)
+		identitySeqByPath := make(map[string]string)
+		generatedByPath := make(map[string]string)
+		exactNumericByPath := make(map[string]bool)
+		sqlTypeByPath := make(map[string]string)
+		for _, col := range ct.Columns {
+			if col.Path != nil {
+				colPath := string(col.Path.AppendPointer(nil))
+				colName := strings.TrimPrefix(colPath, "/")
+				if col.HasDefault && col.DefaultSQL != "" {
+					defaultByPath[colPath] = col.DefaultSQL
+				}
+				if col.HasGenerated && col.GeneratedSQL != "" {
+					generatedByPath[colPath] = col.GeneratedSQL
+				}
+				if col.ExactNumeric {
+					exactNumericByPath[colPath] = true
+				}
+				if col.SQLType != "" {
+					sqlTypeByPath[colPath] = col.SQLType
+				}
+				if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
+					if createdSeqs == nil {
+						createdSeqs = make(map[string]*tempSeqState)
+					}
+					seqName := tc.allocateOwnedSequenceName(name, colName, createdSeqs)
+					tc.seqGen++
+					var seqOpts sqlast.SequenceOptions
+					defaultDT := "BIGINT"
+					if col.Serial != sqlast.SerialNone {
+						defaultDT = serialDefaultDataType(col.Serial)
+					} else if col.IdentityOptions != nil {
+						seqOpts = *col.IdentityOptions
+					}
+					seqMeta, seqErr := buildSequenceMetaFromOptions(
+						seqName, seqOpts, defaultDT, name, colName, tc.seqGen,
+					)
+					if seqErr != nil {
+						return nil, seqErr
+					}
+					createdSeqs[seqName] = &tempSeqState{
+						meta:      *seqMeta,
+						curValue:  seqMeta.Start,
+						curCalled: false,
+					}
+					identitySeqByPath[colPath] = seqName
+					if col.Serial != sqlast.SerialNone {
+						defaultByPath[colPath] = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
+					} else if col.Identity == sqlast.IdentityAlways {
+						identityByPath[colPath] = "always"
+					} else if col.Identity == sqlast.IdentityByDefault {
+						identityByPath[colPath] = "by_default"
+					}
+				}
+			}
+			if col.CheckSQL != "" {
+				addCheck(col.CheckName, col.CheckSQL)
+			}
+		}
+		for i := range schemaMetaVal.Fields {
+			p := schemaMetaVal.Fields[i].Path
+			if defSQL, ok := defaultByPath[p]; ok {
+				schemaMetaVal.Fields[i].DefaultSQL = defSQL
+			}
+			if idKind, ok := identityByPath[p]; ok {
+				schemaMetaVal.Fields[i].Identity = idKind
+			}
+			if idSeq, ok := identitySeqByPath[p]; ok {
+				schemaMetaVal.Fields[i].IdentitySequence = idSeq
+			}
+			if genSQL, ok := generatedByPath[p]; ok {
+				schemaMetaVal.Fields[i].GeneratedExpr = genSQL
+			}
+			if exactNumericByPath[p] {
+				schemaMetaVal.Fields[i].ExactNumeric = true
+			}
+			if st, ok := sqlTypeByPath[p]; ok {
+				schemaMetaVal.Fields[i].SQLType = st
+			}
+		}
+	} else {
+		for _, col := range ct.Columns {
+			if col.CheckSQL != "" {
+				addCheck(col.CheckName, col.CheckSQL)
+			}
+		}
+	}
+	for i, chkSQL := range ct.CheckSQLs {
+		if chkSQL != "" {
+			chkName := ""
+			if i < len(ct.CheckNames) {
+				chkName = ct.CheckNames[i]
+			}
+			addCheck(chkName, chkSQL)
+		}
+	}
+
+	meta := &tableMeta{
+		PrimaryKey:  pointer,
+		PrimaryKeys: primaryKeysMeta,
+		Schema:      schemaMetaVal,
+		Indexes:     uniqueIndexes,
+		Checks:      checkSQLs,
+	}
+	if hasNonEmptyString(checkNames) {
+		meta.CheckNames = checkNames
+	}
+
+	// Pre-compile defaults/checks to catch invalid default/check syntax at CREATE time.
+	if cc := meta.compiledConstraintsFor(); cc != nil {
+		for i := range cc.checks {
+			if cc.checks[i].runner.compileErr != nil {
+				return nil, fmt.Errorf("vibedb: CHECK constraint %q: %w", cc.checks[i].sql, cc.checks[i].runner.compileErr)
+			}
+		}
+	}
+
+	for seqName, seqState := range createdSeqs {
+		tc.sequences[seqName] = seqState
+	}
+	tc.tables[name] = &tempTable{
+		name:        name,
+		meta:        meta,
+		schema:      definition.Schema,
+		primary:     primary,
+		primaries:   tablePrimaries,
+		syntheticPK: syntheticPK,
+		onCommit:    ct.OnCommit,
+		docs:        make(map[string][]byte),
+	}
+	tc.epoch++
+	if !c.inActiveTx() {
+		tc.applyOnCommit()
+	}
+	return result{}, nil
+}
+
+func (c *conn) execCreateTempTableAsSelect(
+	ctx context.Context,
+	ct *sqlast.CreateTableStmt,
+	args []any,
+) (sqldriver.Result, error) {
+	if ct == nil || ct.AsQuerySQL == "" {
+		return nil, errors.New("vibedb: CREATE TEMP TABLE AS requires a SELECT query")
+	}
+	tc := c.ensureTemps()
+	name, _ := stripPGTempPrefix(ct.Table)
+	if _, exists := tc.tables[name]; exists {
+		if ct.IfNotExists {
+			return result{}, nil
+		}
+		return nil, fmt.Errorf("%w: %q", ErrTableExists, name)
+	}
+
+	rawStmt, err := c.PrepareContext(ctx, ct.AsQuerySQL)
+	if err != nil {
+		return nil, err
+	}
+	qStmt, ok := rawStmt.(*stmt)
+	if !ok {
+		_ = rawStmt.Close()
+		return nil, errors.New("vibedb: unexpected statement type in CREATE TEMP TABLE AS")
+	}
+	namedArgs := make([]sqldriver.NamedValue, len(args))
+	for i, a := range args {
+		namedArgs[i] = sqldriver.NamedValue{Ordinal: i + 1, Value: a}
+	}
+	rowset, err := qStmt.QueryContext(ctx, namedArgs)
+	if err != nil {
+		_ = qStmt.Close()
+		return nil, err
+	}
+	cols := rowset.Columns()
+	if len(cols) == 0 {
+		_ = rowset.Close()
+		_ = qStmt.Close()
+		return nil, errors.New("vibedb: CREATE TEMP TABLE AS SELECT produced no columns")
+	}
+	var collected [][]sqldriver.Value
+	for {
+		vals := make([]sqldriver.Value, len(cols))
+		nextErr := rowset.Next(vals)
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			_ = rowset.Close()
+			_ = qStmt.Close()
+			return nil, nextErr
+		}
+		collected = append(collected, vals)
+	}
+	_ = rowset.Close()
+	_ = qStmt.Close()
+
+	// Build schema without forcing a primary key so duplicate rows from SELECT
+	// are preserved identically to PostgreSQL CREATE TEMP TABLE ... AS SELECT.
+	var schema *store.Schema
+	var schemaMetaVal *schemaMeta
+	wholeDoc := len(cols) == 1 && cols[0] == sqlast.DocumentColumn
+	if !wholeDoc {
+		fields := make([]store.SchemaField, len(cols))
+		for i, col := range cols {
+			fields[i] = store.SchemaField{
+				Path:     "/" + col,
+				Types:    store.SchemaAny,
+				Required: false,
+			}
+		}
+		compiled, err := store.CompileSchema(store.SchemaDefinition{
+			Root:   store.SchemaObject,
+			Fields: fields,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("vibedb: CREATE TEMP TABLE AS %q: %w", name, err)
+		}
+		schema = compiled
+		schemaMetaVal = schemaMetaFrom(schema)
+	}
+
+	tbl := &tempTable{
+		name:        name,
+		meta:        &tableMeta{Schema: schemaMetaVal},
+		schema:      schema,
+		syntheticPK: true,
+		onCommit:    ct.OnCommit,
+		docs:        make(map[string][]byte, len(collected)),
+		order:       make([]string, 0, len(collected)),
+	}
+
+	colKeyJSON := make([][]byte, len(cols))
+	for i, col := range cols {
+		colKeyJSON[i] = strconv.AppendQuote(nil, col)
+	}
+	for _, r := range collected {
+		var doc []byte
+		if wholeDoc {
+			switch v := r[0].(type) {
+			case []byte:
+				doc = append([]byte(nil), v...)
+			case string:
+				doc = []byte(v)
+			default:
+				return nil, fmt.Errorf("vibedb: CREATE TEMP TABLE AS expected JSON document, got %T", r[0])
+			}
+		} else {
+			var buf []byte
+			buf = append(buf, '{')
+			for i := range cols {
+				if i > 0 {
+					buf = append(buf, ',')
+				}
+				buf = append(buf, colKeyJSON[i]...)
+				buf = append(buf, ':')
+				var encErr error
+				buf, encErr = appendScalarJSON(buf, r[i])
+				if encErr != nil {
+					return nil, encErr
+				}
+			}
+			buf = append(buf, '}')
+			doc = buf
+		}
+		key := tbl.nextSyntheticKey()
+		tbl.appendDoc(key, doc)
+	}
+
+	tc.tables[name] = tbl
+	tc.epoch++
+	if !c.inActiveTx() {
+		tc.applyOnCommit()
+	}
+	return result{affected: int64(len(collected))}, nil
+}
+
+func (c *conn) execDropTempTable(ctx context.Context, drop *sqlast.DropTableStmt) (sqldriver.Result, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	if drop == nil {
+		return nil, errors.New("vibedb: internal DROP TABLE AST is nil")
+	}
+	tbl, bare, _ := c.temps.lookup(drop.Table)
+	if tbl == nil {
+		if drop.IfExists {
+			return result{}, nil
+		}
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, drop.Table)
+	}
+	c.temps.dropTableMetadata(bare)
+	if !c.inActiveTx() {
+		c.temps.applyOnCommit()
+	}
+	return result{}, nil
+}
+
+func (c *conn) execTruncateTempTables(ctx context.Context, trunc *sqlast.TruncateStmt) (sqldriver.Result, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	if trunc == nil {
+		return nil, errors.New("vibedb: internal TRUNCATE AST is nil")
+	}
+	names := trunc.Tables
+	if len(names) == 0 && trunc.Table != "" {
+		names = []string{trunc.Table}
+	}
+	var targets []*tempTable
+	var bareNames []string
+	for _, rawName := range names {
+		tbl, bare, explicit := c.temps.lookup(rawName)
+		if tbl == nil {
+			if explicit || c.db == nil {
+				return nil, fmt.Errorf("%w: %q", ErrTableNotFound, rawName)
+			}
+			return nil, fmt.Errorf("vibedb: TRUNCATE cannot mix permanent table %q with temporary tables in one statement", rawName)
+		}
+		targets = append(targets, tbl)
+		bareNames = append(bareNames, bare)
+	}
+	for i, tbl := range targets {
+		tbl.truncateRows()
+		if trunc.RestartIdentity && c.temps != nil {
+			for _, seq := range c.temps.sequences {
+				if seq != nil && seq.meta.OwnerTable == bareNames[i] {
+					seq.curValue = seq.meta.Start
+					seq.curCalled = false
+				}
+			}
+		}
+	}
+	if !c.inActiveTx() && c.temps != nil {
+		c.temps.applyOnCommit()
+	}
+	return result{}, nil
+}
+
+func (c *conn) execCreateTempIndex(ctx context.Context, s *stmt) (sqldriver.Result, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	def, err := s.mutation.LowerIndex()
+	if err != nil {
+		return nil, err
+	}
+	tbl, _, _ := c.temps.lookup(def.Table)
+	if tbl == nil {
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, def.Table)
+	}
+	idxName := def.Definition.Name
+	for _, existing := range tbl.meta.Indexes {
+		if existing.Name == idxName {
+			if def.IfNotExists {
+				return result{}, nil
+			}
+			return nil, fmt.Errorf("%w: %q", ErrIndexExists, idxName)
+		}
+	}
+	method := ""
+	if def.Definition.Kind == store.IndexTin {
+		method = "tin"
+	}
+	newIdx := indexMeta{
+		Name:   idxName,
+		Paths:  slices.Clone(def.Definition.Paths),
+		Method: method,
+		Unique: def.Unique,
+	}
+	if def.Unique {
+		if err := validateTempUniqueIndexOverDocs(tbl, []indexMeta{newIdx}, tbl.docs); err != nil {
+			return nil, err
+		}
+	}
+	tbl.meta.Indexes = append(tbl.meta.Indexes, newIdx)
+	c.temps.epoch++
+	if !c.inActiveTx() {
+		c.temps.applyOnCommit()
+	}
+	return result{}, nil
+}
+
+func (c *conn) execDropTempIndex(ctx context.Context, drop *sqlast.DropIndexStmt) (sqldriver.Result, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	if drop == nil {
+		return nil, errors.New("vibedb: internal DROP INDEX AST is nil")
+	}
+	var target *tempTable
+	if drop.HasTable {
+		tbl, _, _ := c.temps.lookup(drop.Table)
+		if tbl == nil {
+			if drop.IfExists {
+				return result{}, nil
+			}
+			return nil, fmt.Errorf("%w: %q", ErrTableNotFound, drop.Table)
+		}
+		target = tbl
+	} else if c.temps != nil {
+		var matches []*tempTable
+		for _, tbl := range c.temps.tables {
+			if tbl.meta == nil {
+				continue
+			}
+			for _, idx := range tbl.meta.Indexes {
+				if idx.Name == drop.Name {
+					matches = append(matches, tbl)
+					break
+				}
+			}
+		}
+		if len(matches) > 1 {
+			return nil, fmt.Errorf("%w: %q", ErrIndexAmbiguous, drop.Name)
+		}
+		if len(matches) == 1 {
+			target = matches[0]
+		}
+	}
+	if target == nil {
+		if drop.IfExists {
+			return result{}, nil
+		}
+		return nil, fmt.Errorf("%w: %q", ErrIndexNotFound, drop.Name)
+	}
+	found := false
+	next := target.meta.Indexes[:0]
+	for _, idx := range target.meta.Indexes {
+		if idx.Name == drop.Name {
+			found = true
+			continue
+		}
+		next = append(next, idx)
+	}
+	if !found {
+		if drop.IfExists {
+			return result{}, nil
+		}
+		return nil, fmt.Errorf("%w: %q", ErrIndexNotFound, drop.Name)
+	}
+	target.meta.Indexes = next
+	c.temps.epoch++
+	if !c.inActiveTx() {
+		c.temps.applyOnCommit()
+	}
+	return result{}, nil
+}
+
+func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Result, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	def, err := s.mutation.LowerAlterTable()
+	if err != nil {
+		return nil, err
+	}
+	tbl, bare, _ := c.temps.lookup(def.Table)
+	if tbl == nil {
+		if def.IfExists {
+			return result{}, nil
+		}
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, def.Table)
+	}
+	alt := s.tree.AlterTable
+	limits := tempMutationLimits()
+	next := tbl.clone()
+
+	switch def.Action {
+	case sqlast.AlterAddColumn:
+		var fields []store.SchemaField
+		if next.meta.Schema != nil {
+			fields = make([]store.SchemaField, len(next.meta.Schema.Fields))
+			for i, f := range next.meta.Schema.Fields {
+				fields[i] = store.SchemaField{Path: f.Path, Types: store.SchemaType(f.Types), Required: f.Required}
+			}
+		}
+		for _, f := range fields {
+			if f.Path == def.Field.Path {
+				if def.IfNotExists {
+					return result{}, nil
+				}
+				return nil, fmt.Errorf("%w: %q", ErrColumnExists, def.Field.Path)
+			}
+		}
+		fields = append(fields, def.Field)
+		schema, err := store.CompileSchema(store.SchemaDefinition{Root: store.SchemaObject, Fields: fields})
+		if err != nil {
+			return nil, fmt.Errorf("vibedb: ALTER TABLE ADD COLUMN: %w", err)
+		}
+		if !next.syntheticPK {
+			if err := validatePrimarySchema(next.meta.PrimaryKey, schema); err != nil {
+				return nil, fmt.Errorf("vibedb: ALTER TABLE primary key: %w", err)
+			}
+		}
+		prevMeta := next.meta.Schema
+		newMeta := schemaMetaFrom(schema)
+		preserveTempFieldExtras(newMeta, prevMeta)
+		if alt != nil && alt.Column.Path != nil {
+			ptr := string(alt.Column.Path.AppendPointer(nil))
+			for i := range newMeta.Fields {
+				if newMeta.Fields[i].Path == ptr {
+					if alt.Column.HasDefault {
+						newMeta.Fields[i].DefaultSQL = alt.Column.DefaultSQL
+					}
+					if alt.Column.HasGenerated {
+						newMeta.Fields[i].GeneratedExpr = alt.Column.GeneratedSQL
+					}
+					newMeta.Fields[i].ExactNumeric = alt.Column.ExactNumeric
+					newMeta.Fields[i].SQLType = alt.Column.SQLType
+					break
+				}
+			}
+			if alt.Column.CheckSQL != "" {
+				next.meta.addCheckConstraint(alt.Column.CheckName, alt.Column.CheckSQL)
+			}
+		}
+		next.meta.Schema = newMeta
+		next.meta.invalidateCompiledConstraints()
+		next.schema = schema
+
+		// Backfill DEFAULT/generated values on existing rows and validate.
+		if err := c.revalidateTempTableRows(next, limits); err != nil {
+			return nil, err
+		}
+
+	case sqlast.AlterDropColumn:
+		if !next.syntheticPK && isTempPKPath(next.meta, def.Field.Path) {
+			return nil, fmt.Errorf("%w: cannot drop PRIMARY KEY column %q", ErrInvalidTableDefinition, def.Field.Path)
+		}
+		if next.meta.Schema == nil {
+			if def.IfExists {
+				return result{}, nil
+			}
+			return nil, fmt.Errorf("vibedb: column %q does not exist", def.Field.Path)
+		}
+		foundIdx := -1
+		fields := make([]store.SchemaField, 0, len(next.meta.Schema.Fields))
+		for i, f := range next.meta.Schema.Fields {
+			if f.Path == def.Field.Path {
+				foundIdx = i
+				continue
+			}
+			fields = append(fields, store.SchemaField{Path: f.Path, Types: store.SchemaType(f.Types), Required: f.Required})
+		}
+		if foundIdx < 0 {
+			if def.IfExists {
+				return result{}, nil
+			}
+			return nil, fmt.Errorf("vibedb: column %q does not exist", def.Field.Path)
+		}
+		var schema *store.Schema
+		var newMeta *schemaMeta
+		if len(fields) > 0 {
+			var err error
+			schema, err = store.CompileSchema(store.SchemaDefinition{Root: store.SchemaObject, Fields: fields})
+			if err != nil {
+				return nil, err
+			}
+			newMeta = schemaMetaFrom(schema)
+			preserveTempFieldExtras(newMeta, next.meta.Schema)
+		}
+		next.meta.Schema = newMeta
+		next.meta.invalidateCompiledConstraints()
+		next.schema = schema
+		// Drop column field from existing rows.
+		colName := strings.TrimPrefix(def.Field.Path, "/")
+		for _, k := range next.order {
+			doc, ok := next.docs[k]
+			if !ok {
+				continue
+			}
+			updated, err := removeJSONTopLevelField(doc, colName)
+			if err != nil {
+				return nil, err
+			}
+			next.docs[k] = updated
+		}
+
+	case sqlast.AlterSetNotNull:
+		if err := mutateTempColumnField(next, def.Field.Path, func(f *store.SchemaField) error {
+			f.Required = true
+			f.Types &^= store.SchemaNull
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if err := c.revalidateTempTableRows(next, limits); err != nil {
+			return nil, err
+		}
+
+	case sqlast.AlterDropNotNull:
+		if !next.syntheticPK && isTempPKPath(next.meta, def.Field.Path) {
+			return nil, fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", ErrInvalidTableDefinition, def.Field.Path)
+		}
+		if err := mutateTempColumnField(next, def.Field.Path, func(f *store.SchemaField) error {
+			f.Required = false
+			f.Types |= store.SchemaNull
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+
+	case sqlast.AlterSetType:
+		if err := mutateTempColumnField(next, def.Field.Path, func(f *store.SchemaField) error {
+			newTypes := def.Field.Types
+			if !f.Required {
+				newTypes |= store.SchemaNull
+			}
+			f.Types = newTypes
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if alt != nil && next.meta.Schema != nil {
+			for i := range next.meta.Schema.Fields {
+				if next.meta.Schema.Fields[i].Path == def.Field.Path {
+					next.meta.Schema.Fields[i].ExactNumeric = alt.Column.ExactNumeric
+					next.meta.Schema.Fields[i].SQLType = alt.Column.SQLType
+					break
+				}
+			}
+		}
+		if err := c.revalidateTempTableRows(next, limits); err != nil {
+			return nil, err
+		}
+
+	case sqlast.AlterSetDefault:
+		if alt != nil && alt.Column.Path != nil && next.meta.Schema != nil {
+			ptr := string(alt.Column.Path.AppendPointer(nil))
+			for i := range next.meta.Schema.Fields {
+				if next.meta.Schema.Fields[i].Path == ptr {
+					if next.meta.Schema.Fields[i].GeneratedExpr != "" {
+						return nil, fmt.Errorf("%w: column %q is a generated column and cannot have a DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
+					}
+					if next.meta.Schema.Fields[i].Identity != "" {
+						return nil, fmt.Errorf("%w: column %q is an identity column and cannot have a DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
+					}
+					next.meta.Schema.Fields[i].DefaultSQL = alt.Column.DefaultSQL
+					next.meta.invalidateCompiledConstraints()
+					break
+				}
+			}
+		}
+
+	case sqlast.AlterDropDefault:
+		if alt != nil && alt.Column.Path != nil && next.meta.Schema != nil {
+			ptr := string(alt.Column.Path.AppendPointer(nil))
+			for i := range next.meta.Schema.Fields {
+				if next.meta.Schema.Fields[i].Path == ptr {
+					if next.meta.Schema.Fields[i].GeneratedExpr != "" {
+						return nil, fmt.Errorf("%w: column %q is a generated column and cannot drop DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
+					}
+					if next.meta.Schema.Fields[i].Identity != "" {
+						return nil, fmt.Errorf("%w: column %q is an identity column and cannot drop DEFAULT", ErrInvalidTableDefinition, strings.TrimPrefix(ptr, "/"))
+					}
+					next.meta.Schema.Fields[i].DefaultSQL = ""
+					next.meta.invalidateCompiledConstraints()
+					break
+				}
+			}
+		}
+
+	case sqlast.AlterRenameColumn:
+		if !next.syntheticPK && isTempPKPath(next.meta, def.Field.Path) {
+			return nil, fmt.Errorf("vibedb: ALTER TABLE cannot rename primary key column %q", def.Field.Path)
+		}
+		oldCol := strings.TrimPrefix(def.Field.Path, "/")
+		newPtr := "/" + def.NewName
+		if err := mutateTempColumnField(next, def.Field.Path, func(f *store.SchemaField) error {
+			f.Path = newPtr
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		for _, k := range next.order {
+			doc, ok := next.docs[k]
+			if !ok {
+				continue
+			}
+			updated, err := renameJSONTopLevelField(doc, oldCol, def.NewName)
+			if err != nil {
+				return nil, err
+			}
+			next.docs[k] = updated
+		}
+
+	case sqlast.AlterRenameTable:
+		newName, _ := stripPGTempPrefix(def.NewName)
+		if err := validateCatalogTableName(newName); err != nil {
+			return nil, err
+		}
+		if _, exists := c.temps.tables[newName]; exists {
+			return nil, fmt.Errorf("%w: %q", ErrTableExists, newName)
+		}
+		next.name = newName
+		delete(c.temps.tables, bare)
+		for _, seq := range c.temps.sequences {
+			if seq != nil && seq.meta.OwnerTable == bare {
+				seq.meta.OwnerTable = newName
+			}
+		}
+		c.temps.tables[newName] = next
+		c.temps.epoch++
+		if !c.inActiveTx() {
+			c.temps.applyOnCommit()
+		}
+		return result{}, nil
+
+	case sqlast.AlterAddConstraint:
+		if alt != nil && alt.Column.CheckSQL != "" {
+			next.meta.addCheckConstraint(alt.NewName, alt.Column.CheckSQL)
+			next.meta.invalidateCompiledConstraints()
+			if err := c.revalidateTempTableRows(next, limits); err != nil {
+				return nil, err
+			}
+		}
+
+	case sqlast.AlterDropConstraint:
+		if alt != nil {
+			if !next.meta.dropCheckConstraint(alt.NewName) {
+				if !def.IfExists && !alt.IfExists {
+					return nil, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, alt.NewName, bare)
+				}
+			}
+		}
+
+	case sqlast.AlterRenameConstraint:
+		if alt != nil {
+			if next.meta.hasConstraintName(alt.NewName) {
+				return nil, fmt.Errorf("%w: constraint %q for relation %q already exists", ErrConstraintExists, alt.NewName, bare)
+			}
+			if !next.meta.renameCheckConstraint(alt.OldName, alt.NewName) {
+				return nil, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, alt.OldName, bare)
+			}
+		}
+	}
+
+	c.temps.tables[bare] = next
+	c.temps.epoch++
+	if !c.inActiveTx() {
+		c.temps.applyOnCommit()
+	}
+	return result{}, nil
+}
+
+func isTempPKPath(meta *tableMeta, ptr string) bool {
+	if meta == nil {
+		return false
+	}
+	if meta.PrimaryKey == ptr {
+		return true
+	}
+	for _, pk := range meta.PrimaryKeys {
+		if pk == ptr {
+			return true
+		}
+	}
+	return false
+}
+
+func preserveTempFieldExtras(dst, src *schemaMeta) {
+	if dst == nil || src == nil {
+		return
+	}
+	byPath := make(map[string]schemaFieldMeta, len(src.Fields))
+	for _, f := range src.Fields {
+		byPath[f.Path] = f
+	}
+	for i := range dst.Fields {
+		if old, ok := byPath[dst.Fields[i].Path]; ok {
+			dst.Fields[i].DefaultSQL = old.DefaultSQL
+			dst.Fields[i].Identity = old.Identity
+			dst.Fields[i].IdentitySequence = old.IdentitySequence
+			dst.Fields[i].GeneratedExpr = old.GeneratedExpr
+			dst.Fields[i].ExactNumeric = old.ExactNumeric
+			dst.Fields[i].SQLType = old.SQLType
+		}
+	}
+}
+
+func mutateTempColumnField(tbl *tempTable, ptr string, mutate func(*store.SchemaField) error) error {
+	if tbl.meta == nil || tbl.meta.Schema == nil {
+		return fmt.Errorf("vibedb: column %q does not exist", ptr)
+	}
+	fields := make([]store.SchemaField, len(tbl.meta.Schema.Fields))
+	foundIdx := -1
+	for i, f := range tbl.meta.Schema.Fields {
+		fields[i] = store.SchemaField{Path: f.Path, Types: store.SchemaType(f.Types), Required: f.Required}
+		if f.Path == ptr {
+			foundIdx = i
+		}
+	}
+	if foundIdx < 0 {
+		return fmt.Errorf("vibedb: column %q does not exist", ptr)
+	}
+	if err := mutate(&fields[foundIdx]); err != nil {
+		return err
+	}
+	schema, err := store.CompileSchema(store.SchemaDefinition{Root: store.SchemaObject, Fields: fields})
+	if err != nil {
+		return err
+	}
+	newMeta := schemaMetaFrom(schema)
+	preserveTempFieldExtras(newMeta, tbl.meta.Schema)
+	if fields[foundIdx].Path != ptr {
+		for _, old := range tbl.meta.Schema.Fields {
+			if old.Path == ptr {
+				for i := range newMeta.Fields {
+					if newMeta.Fields[i].Path == fields[foundIdx].Path {
+						newMeta.Fields[i].DefaultSQL = old.DefaultSQL
+						newMeta.Fields[i].Identity = old.Identity
+						newMeta.Fields[i].IdentitySequence = old.IdentitySequence
+						newMeta.Fields[i].GeneratedExpr = old.GeneratedExpr
+						newMeta.Fields[i].ExactNumeric = old.ExactNumeric
+						newMeta.Fields[i].SQLType = old.SQLType
+						break
+					}
+				}
+				break
+			}
+		}
+	}
+	tbl.meta.Schema = newMeta
+	tbl.meta.invalidateCompiledConstraints()
+	tbl.schema = schema
+	return nil
+}
+
+func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options) error {
+	var tape []vibejson.IndexEntry
+	seqProv := c.activeSeqProvider()
+	for _, k := range tbl.order {
+		doc, ok := tbl.docs[k]
+		if !ok {
+			continue
+		}
+		var err error
+		doc, err = applyColumnDefaultsAndIdentityOnly(doc, tbl.meta, limits.MaxDocumentBytes, sqlast.InsertOverridingNone, seqProv)
+		if err != nil {
+			return err
+		}
+		if hasGeneratedColumns(tbl.meta) {
+			doc, err = applyGeneratedColumns(doc, tbl.meta, limits.MaxDocumentBytes, false)
+			if err != nil {
+				return err
+			}
+		}
+		if err := validateDocument(tbl.schema, doc, limits.MaxDocumentBytes, &tape); err != nil {
+			return err
+		}
+		if err := validateCheckConstraints(tbl.meta, doc); err != nil {
+			return err
+		}
+		tbl.docs[k] = doc
+	}
+	return nil
+}
+
+func removeJSONTopLevelField(doc []byte, field string) ([]byte, error) {
+	var obj map[string]vibejson.RawValue
+	if err := vibejson.Unmarshal(doc, &obj); err != nil {
+		return nil, err
+	}
+	delete(obj, field)
+	return marshalOrderedRawObject(obj), nil
+}
+
+func renameJSONTopLevelField(doc []byte, oldField, newField string) ([]byte, error) {
+	var obj map[string]vibejson.RawValue
+	if err := vibejson.Unmarshal(doc, &obj); err != nil {
+		return nil, err
+	}
+	if val, ok := obj[oldField]; ok {
+		delete(obj, oldField)
+		obj[newField] = val
+	}
+	return marshalOrderedRawObject(obj), nil
+}
+
+func marshalOrderedRawObject(obj map[string]vibejson.RawValue) []byte {
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var buf []byte
+	buf = append(buf, '{')
+	for i, k := range keys {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = strconv.AppendQuote(buf, k)
+		buf = append(buf, ':')
+		buf = append(buf, obj[k].Bytes()...)
+	}
+	buf = append(buf, '}')
+	return buf
+}
+
+// --- Temp DML ----------------------------------------------------------------
+
+func validateTempUniqueIndexOverDocs(tbl *tempTable, indexes []indexMeta, docs map[string][]byte) error {
+	compiled, err := compileUniqueIndexes(indexes)
+	if err != nil {
+		return err
+	}
+	if len(compiled) == 0 {
+		return nil
+	}
+	var scratch []byte
+	for _, idx := range compiled {
+		seen := make(map[string]string, len(docs))
+		for pk, doc := range docs {
+			var participates bool
+			scratch, participates, err = appendUniqueTupleKey(scratch[:0], doc, idx)
+			if err != nil {
+				return err
+			}
+			if !participates {
+				continue
+			}
+			tupleKey := string(scratch)
+			if prevPK, dup := seen[tupleKey]; dup && prevPK != pk {
+				return fmt.Errorf("%w: index %q on table %q", ErrUniqueConstraint, idx.name, tbl.name)
+			}
+			seen[tupleKey] = pk
+		}
+	}
+	return nil
+}
+
+func (c *conn) execInsertTemp(
+	ctx context.Context,
+	s *stmt,
+	args []any,
+	returning *query.Statement,
+	returned *query.Cursor,
+) (sqldriver.Result, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	tree := s.tree.Insert
+	tbl, _, _ := c.temps.lookup(tree.Table)
+	if tbl == nil {
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
+	}
+	limits := tempMutationLimits()
+	seqProv := c.activeSeqProvider()
+
+	if !tbl.syntheticPK {
+		if err := validateInsertConflictTarget(s.mutation.SQL(), tree, tbl.meta); err != nil {
+			return nil, err
+		}
+	} else if tree.ConflictTarget != nil || len(tree.ConflictTargets) > 0 {
+		return nil, sqlast.NewFeatureNotSupportedError(s.mutation.SQL(), 0, "ON CONFLICT target requires a PRIMARY KEY on the temporary table")
+	}
+	conflictUpdate := tree.OnConflictUpdate
+	if conflictUpdate != nil {
+		if err := validateUpsertConflictAction(
+			tbl.name, mutationTargetRelation(tree.Table, tree.Alias), tbl.meta, conflictUpdate,
+		); err != nil {
+			return nil, err
+		}
+		if err := validateColumnAssignmentBindings(conflictUpdate.Assignments, args); err != nil {
+			return nil, err
+		}
+		if err := s.mutation.ValidateConflictUpdateExpressionBindings(args); err != nil {
+			return nil, err
+		}
+	}
+
+	// Collect candidate documents from either INSERT ... SELECT or VALUES.
+	var candidateDocs [][]byte
+	if s.insertSource != nil {
+		deps := s.insertSource.dependencies
+		if len(deps) == 0 && s.insertSource.tree != nil {
+			deps = selectExecutablePhysicalDependencies(s.insertSource.tree)
+		}
+		memDB, err := c.buildMixedStoreDB(ctx, deps, "")
+		if err != nil {
+			return nil, err
+		}
+		driving := s.insertSource.statement.Collection()
+		if driving == "" && len(deps) > 0 {
+			driving = deps[0].name
+		}
+		var source query.Source
+		if len(deps) > 0 {
+			source = query.FromDatabase(memDB.Snapshot(), driving)
+		}
+		srcCur, err := s.insertSource.statement.RunInto(&c.exec, source, args)
+		if err != nil {
+			return nil, err
+		}
+		var colKeyJSON [][]byte
+		if len(tree.Columns) > 0 {
+			colKeyJSON = make([][]byte, len(tree.Columns))
+			for i, col := range tree.Columns {
+				colKeyJSON[i] = strconv.AppendQuote(nil, col.Spec())
+			}
+		}
+		rowIdx := 0
+		for srcCur.Next() {
+			var doc []byte
+			if len(tree.Columns) > 0 {
+				var rowBuf []byte
+				rowBuf = append(rowBuf, '{')
+				for ci, keyBytes := range colKeyJSON {
+					if ci > 0 {
+						rowBuf = append(rowBuf, ',')
+					}
+					rowBuf = append(rowBuf, keyBytes...)
+					rowBuf = append(rowBuf, ':')
+					cell := srcCur.Cell(ci)
+					if cell.IsNull() {
+						rowBuf = append(rowBuf, "null"...)
+					} else {
+						rowBuf = cell.AppendJSON(rowBuf)
+					}
+				}
+				rowBuf = append(rowBuf, '}')
+				doc = rowBuf
+			} else {
+				cell := srcCur.Cell(0)
+				if cell.Kind() != query.TypeJSON {
+					return nil, &query.InsertSelectShapeError{
+						Pos: insertSelectOutputPosition(tree), Columns: 1,
+						Type: cell.Kind(), Row: rowIdx,
+					}
+				}
+				doc = append([]byte(nil), cell.Payload()...)
+			}
+			candidateDocs = append(candidateDocs, doc)
+			rowIdx++
+		}
+	} else {
+		candidateDocs = make([][]byte, 0, len(tree.Rows))
+		for i := range tree.Rows {
+			row := &tree.Rows[i]
+			var doc []byte
+			var err error
+			if len(tree.Columns) == 0 {
+				doc, err = operandDocument(s.mutation, row.Values[0], args)
+				if err == nil {
+					doc = append([]byte(nil), doc...)
+				}
+			} else if len(row.Exprs) > 0 {
+				doc, err = encodeFlatInsertDocumentWithExprs(
+					s.mutation.SQL(), tree, row, args, limits.MaxDocumentBytes, seqProv,
+				)
+			} else {
+				doc, err = encodeFlatInsertDocumentInto(
+					nil, s.mutation.InsertFlatFieldOrdinals(), s.mutation.InsertFlatKeyJSONBytes(),
+					tree, row, args, limits.MaxDocumentBytes, c.argsRawValidated,
+				)
+			}
+			if err != nil {
+				return nil, err
+			}
+			candidateDocs = append(candidateDocs, doc)
+		}
+	}
+
+	// Stage mutations onto a clone of the table so statement failure is 100% atomic.
+	staged := tbl.clone()
+	var returningDocs [][]byte
+	batchSeen := make(map[string]struct{}, len(candidateDocs))
+	var tape []vibejson.IndexEntry
+	affected := int64(0)
+
+	for _, rawDoc := range candidateDocs {
+		if err := contextCheckpoint(ctx); err != nil {
+			return nil, err
+		}
+		doc, err := applyColumnDefaultsAndIdentity(rawDoc, staged.meta, limits.MaxDocumentBytes, tree.Overriding, seqProv)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateDocument(staged.schema, doc, limits.MaxDocumentBytes, &tape); err != nil {
+			return nil, err
+		}
+		if err := validateCheckConstraints(staged.meta, doc); err != nil {
+			return nil, err
+		}
+		key, err := staged.documentKey(doc, limits.MaxKeyBytes)
+		if err != nil {
+			return nil, err
+		}
+		if !staged.syntheticPK {
+			if _, dupInBatch := batchSeen[key]; dupInBatch {
+				if tree.OnConflictDoNothing {
+					continue
+				}
+				if conflictUpdate != nil {
+					return nil, ErrUpsertCardinality
+				}
+				return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
+			}
+		}
+		existing, exists := staged.docs[key]
+		if exists {
+			if tree.OnConflictDoNothing {
+				continue
+			}
+			if conflictUpdate != nil {
+				updatedDoc, shouldUpdate, err := materializeConflictUpdateWithMeta(
+					s.mutation, &c.exec, existing, doc, args, limits.MaxDocumentBytes, staged.meta, seqProv,
+				)
+				if err != nil {
+					return nil, err
+				}
+				if !shouldUpdate {
+					continue
+				}
+				updatedDoc, err = applyUpdateAssignmentDefaults(updatedDoc, conflictUpdate.Assignments, staged.meta, limits.MaxDocumentBytes, seqProv)
+				if err != nil {
+					return nil, err
+				}
+				if hasGeneratedColumns(staged.meta) {
+					updatedDoc, err = applyGeneratedColumns(updatedDoc, staged.meta, limits.MaxDocumentBytes, false)
+					if err != nil {
+						return nil, err
+					}
+				}
+				if err := validateDocument(staged.schema, updatedDoc, limits.MaxDocumentBytes, &tape); err != nil {
+					return nil, err
+				}
+				if err := validateCheckConstraints(staged.meta, updatedDoc); err != nil {
+					return nil, err
+				}
+				newKey, err := staged.documentKey(updatedDoc, limits.MaxKeyBytes)
+				if err != nil {
+					return nil, err
+				}
+				if newKey != key {
+					return nil, fmt.Errorf("%w: conflict update changed key from %q to %q", ErrUpdatePrimaryKey, key, newKey)
+				}
+				doc = append([]byte(nil), updatedDoc...)
+				staged.appendDoc(key, doc)
+				batchSeen[key] = struct{}{}
+				affected++
+				if returning != nil {
+					returningDocs = append(returningDocs, doc)
+				}
+				continue
+			}
+			return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
+		}
+
+		// Secondary UNIQUE index check on ON CONFLICT DO NOTHING vs error.
+		docCopy := append([]byte(nil), doc...)
+		staged.appendDoc(key, docCopy)
+		if len(staged.meta.Indexes) > 0 {
+			if uqErr := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, staged.docs); uqErr != nil {
+				if tree.OnConflictDoNothing && tree.ConflictTarget == nil && len(tree.ConflictTargets) == 0 {
+					staged.deleteKey(key)
+					continue
+				}
+				return nil, uqErr
+			}
+		}
+		batchSeen[key] = struct{}{}
+		affected++
+		if returning != nil {
+			returningDocs = append(returningDocs, docCopy)
+		}
+	}
+
+	if returning != nil {
+		if returned == nil {
+			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
+		}
+		c.pointDocs.Reset()
+		for _, doc := range returningDocs {
+			if _, err := c.pointDocs.Append(doc); err != nil {
+				return nil, err
+			}
+		}
+		cursor, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
+		if err != nil {
+			return nil, err
+		}
+		*returned = cursor
+	}
+
+	c.temps.tables[tbl.name] = staged
+	if !c.inActiveTx() {
+		c.temps.applyOnCommit()
+	}
+	return result{affected: affected}, nil
+}
+
+func (c *conn) execUpdateTemp(
+	ctx context.Context,
+	s *stmt,
+	args []any,
+	returning *query.Statement,
+	returned *query.Cursor,
+) (sqldriver.Result, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	tree := s.tree.Update
+	tbl, _, _ := c.temps.lookup(tree.Table)
+	if tbl == nil {
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
+	}
+	limits := tempMutationLimits()
+	seqProv := c.activeSeqProvider()
+	assignments := tree.Assignments
+	if len(assignments) != 0 {
+		if err := validateDeclaredColumnAssignments(tbl.name, tbl.meta, assignments); err != nil {
+			return nil, err
+		}
+		if err := validateColumnAssignmentBindings(assignments, args); err != nil {
+			return nil, err
+		}
+		if err := s.mutation.ValidateUpdateExpressionBindings(args); err != nil {
+			return nil, err
+		}
+	}
+
+	type updateCandidate struct {
+		oldKey string
+		newDoc []byte
+	}
+	var candidates []updateCandidate
+	var tape []vibejson.IndexEntry
+
+	if jf := s.mutation.JoinFilter(); jf != nil {
+		deps := selectExecutablePhysicalDependencies(tree.Filter)
+		memDB, err := c.buildMixedStoreDB(ctx, deps, tree.Table)
+		if err != nil {
+			return nil, err
+		}
+		driving := jf.Collection()
+		if driving == "" && len(deps) > 0 {
+			driving = deps[0].name
+		}
+		cur, err := jf.RunInto(&c.exec, query.FromDatabase(memDB.Snapshot(), driving), args)
+		if err != nil {
+			return nil, err
+		}
+		seen := make(map[string]struct{})
+		patches := make([]jsonObjectPatch, len(assignments))
+		for cur.Next() {
+			rawOld := cur.Cell(0).Payload()
+			var key string
+			if tbl.syntheticPK {
+				var ok bool
+				key, ok = extractTempRowID(rawOld)
+				if !ok {
+					return nil, errors.New("vibedb: internal temp rowid missing in UPDATE join filter")
+				}
+			} else {
+				var kErr error
+				key, kErr = tbl.documentKey(rawOld, limits.MaxKeyBytes)
+				if kErr != nil {
+					return nil, kErr
+				}
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			origDoc, ok := tbl.docs[key]
+			if !ok {
+				continue
+			}
+			var newDoc []byte
+			if len(assignments) == 0 {
+				var docErr error
+				newDoc, docErr = operandDocument(s.mutation, tree.Doc, args)
+				if docErr != nil {
+					return nil, docErr
+				}
+				newDoc = append([]byte(nil), newDoc...)
+			} else {
+				for i, a := range assignments {
+					cell := cur.Cell(1 + i)
+					val := cell.JSON()
+					if cell.IsNull() || len(val) == 0 {
+						val = jsonNullBytes
+					} else if cell.Kind() == query.TypeNumber {
+						if integer, ok := canonicalComputedInteger(val, limits.MaxDocumentBytes); ok {
+							val = integer
+						}
+					}
+					patches[i] = jsonObjectPatch{column: a.Column, value: val}
+				}
+				var pErr error
+				newDoc, pErr = patchJSONObject(origDoc, patches, limits.MaxDocumentBytes)
+				if pErr != nil {
+					return nil, pErr
+				}
+				newDoc, pErr = applyUpdateAssignmentDefaults(newDoc, assignments, tbl.meta, limits.MaxDocumentBytes, seqProv)
+				if pErr != nil {
+					return nil, pErr
+				}
+			}
+			candidates = append(candidates, updateCandidate{oldKey: key, newDoc: newDoc})
+		}
+	} else {
+		keys, err := c.matchTempFilterKeys(ctx, s.mutation, args, tbl)
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range keys {
+			origDoc, ok := tbl.docs[key]
+			if !ok {
+				continue
+			}
+			var newDoc []byte
+			if len(assignments) == 0 {
+				newDoc, err = operandDocument(s.mutation, tree.Doc, args)
+				if err != nil {
+					return nil, err
+				}
+				newDoc = append([]byte(nil), newDoc...)
+			} else {
+				newDoc, err = materializeColumnAssignmentsWithMeta(
+					s.mutation, &c.exec, origDoc, assignments, args, limits.MaxDocumentBytes, tbl.meta, seqProv,
+				)
+				if err != nil {
+					return nil, err
+				}
+				newDoc, err = applyUpdateAssignmentDefaults(newDoc, assignments, tbl.meta, limits.MaxDocumentBytes, seqProv)
+				if err != nil {
+					return nil, err
+				}
+			}
+			candidates = append(candidates, updateCandidate{oldKey: key, newDoc: newDoc})
+		}
+	}
+
+	staged := tbl.clone()
+	var returningDocs [][]byte
+	for i := range candidates {
+		cand := &candidates[i]
+		doc := cand.newDoc
+		if hasGeneratedColumns(staged.meta) {
+			var gErr error
+			doc, gErr = applyGeneratedColumns(doc, staged.meta, limits.MaxDocumentBytes, false)
+			if gErr != nil {
+				return nil, gErr
+			}
+		}
+		if err := validateDocument(staged.schema, doc, limits.MaxDocumentBytes, &tape); err != nil {
+			return nil, err
+		}
+		if err := validateCheckConstraints(staged.meta, doc); err != nil {
+			return nil, err
+		}
+		docCopy := append([]byte(nil), doc...)
+		if staged.syntheticPK {
+			staged.docs[cand.oldKey] = docCopy
+		} else {
+			newKey, err := staged.documentKey(docCopy, limits.MaxKeyBytes)
+			if err != nil {
+				return nil, err
+			}
+			if newKey != cand.oldKey {
+				if len(assignments) == 0 {
+					return nil, fmt.Errorf("%w: replacement key %q does not match selected key %q", ErrUpdatePrimaryKey, newKey, cand.oldKey)
+				}
+				staged.deleteKey(cand.oldKey)
+				if _, dup := staged.docs[newKey]; dup {
+					return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, newKey)
+				}
+				staged.appendDoc(newKey, docCopy)
+			} else {
+				staged.docs[cand.oldKey] = docCopy
+			}
+		}
+		if returning != nil {
+			returningDocs = append(returningDocs, docCopy)
+		}
+	}
+	if len(staged.meta.Indexes) > 0 && len(candidates) > 0 {
+		if err := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, staged.docs); err != nil {
+			return nil, err
+		}
+	}
+	if returning != nil {
+		if returned == nil {
+			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
+		}
+		c.pointDocs.Reset()
+		for _, doc := range returningDocs {
+			if _, err := c.pointDocs.Append(doc); err != nil {
+				return nil, err
+			}
+		}
+		cursor, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
+		if err != nil {
+			return nil, err
+		}
+		*returned = cursor
+	}
+
+	c.temps.tables[tbl.name] = staged
+	if !c.inActiveTx() {
+		c.temps.applyOnCommit()
+	}
+	return result{affected: int64(len(candidates))}, nil
+}
+
+func (c *conn) execDeleteTemp(
+	ctx context.Context,
+	s *stmt,
+	args []any,
+	returning *query.Statement,
+	returned *query.Cursor,
+) (sqldriver.Result, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	tree := s.tree.Delete
+	tbl, _, _ := c.temps.lookup(tree.Table)
+	if tbl == nil {
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
+	}
+	limits := tempMutationLimits()
+
+	var keys []string
+	var err error
+	if jf := s.mutation.JoinFilter(); jf != nil {
+		deps := selectExecutablePhysicalDependencies(tree.Filter)
+		memDB, bErr := c.buildMixedStoreDB(ctx, deps, tree.Table)
+		if bErr != nil {
+			return nil, bErr
+		}
+		driving := jf.Collection()
+		if driving == "" && len(deps) > 0 {
+			driving = deps[0].name
+		}
+		cur, rErr := jf.RunInto(&c.exec, query.FromDatabase(memDB.Snapshot(), driving), args)
+		if rErr != nil {
+			return nil, rErr
+		}
+		seen := make(map[string]struct{})
+		for cur.Next() {
+			raw := cur.Cell(0).Payload()
+			var key string
+			if tbl.syntheticPK {
+				var ok bool
+				key, ok = extractTempRowID(raw)
+				if !ok {
+					return nil, errors.New("vibedb: internal temp rowid missing in DELETE join filter")
+				}
+			} else {
+				key, err = tbl.documentKey(raw, limits.MaxKeyBytes)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			keys = append(keys, key)
+		}
+	} else {
+		keys, err = c.matchTempFilterKeys(ctx, s.mutation, args, tbl)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var returningDocs [][]byte
+	if returning != nil {
+		if returned == nil {
+			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
+		}
+		for _, k := range keys {
+			if doc, ok := tbl.docs[k]; ok {
+				returningDocs = append(returningDocs, doc)
+			}
+		}
+		c.pointDocs.Reset()
+		for _, doc := range returningDocs {
+			if _, err := c.pointDocs.Append(doc); err != nil {
+				return nil, err
+			}
+		}
+		cursor, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
+		if err != nil {
+			return nil, err
+		}
+		*returned = cursor
+	}
+
+	deleted := int64(0)
+	for _, k := range keys {
+		if tbl.deleteKey(k) {
+			deleted++
+		}
+	}
+	if !c.inActiveTx() {
+		c.temps.applyOnCommit()
+	}
+	return result{affected: deleted}, nil
+}
+
+func (c *conn) matchTempFilterKeys(
+	ctx context.Context,
+	statement *query.DMLStatement,
+	args []any,
+	tbl *tempTable,
+) ([]string, error) {
+	limits := tempMutationLimits()
+	window, err := newMutationWindow(statement, args, tbl.meta.PrimaryKey, limits.MaxBatchDocuments)
+	if err != nil {
+		return nil, err
+	}
+	if window.limited && window.limit == 0 {
+		return nil, nil
+	}
+	var keys []string
+	selector := newMutationKeySelector(window, limits.MaxBatchDocuments)
+	filter, err := statement.Filter(&c.exec, args, func(key, _ []byte) error {
+		if window.limited {
+			selector.add(string(key))
+			return nil
+		}
+		keys = append(keys, string(key))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range tbl.order {
+		doc, ok := tbl.docs[key]
+		if !ok {
+			continue
+		}
+		if err := contextCheckpoint(ctx); err != nil {
+			return nil, err
+		}
+		if err := filter.Add([]byte(key), doc); err != nil {
+			return nil, err
+		}
+	}
+	if err := filter.Done(); err != nil {
+		return nil, err
+	}
+	if window.limited {
+		return selector.keys, nil
+	}
+	return keys, nil
+}
+
+// --- Hybrid DML in Embedded sql/driver (permanent target + temp source) ------
+
+func (c *conn) execInsertPermFromTemp(
+	ctx context.Context,
+	s *stmt,
+	args []any,
+	returning *query.Statement,
+	returned *query.Cursor,
+) (sqldriver.Result, error) {
+	if c.db == nil {
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, s.tree.Insert.Table)
+	}
+	if err := c.requireDirectWriteAllowed(); err != nil {
+		return nil, err
+	}
+	tree := s.tree.Insert
+	if s.insertSource == nil {
+		return nil, errors.New("vibedb: expected INSERT ... SELECT source")
+	}
+	deps := s.insertSource.dependencies
+	if len(deps) == 0 && s.insertSource.tree != nil {
+		deps = selectExecutablePhysicalDependencies(s.insertSource.tree)
+	}
+	memDB, err := c.buildMixedStoreDB(ctx, deps, "")
+	if err != nil {
+		return nil, err
+	}
+	driving := s.insertSource.statement.Collection()
+	if driving == "" && len(deps) > 0 {
+		driving = deps[0].name
+	}
+	var src query.Source
+	if len(deps) > 0 {
+		src = query.FromDatabase(memDB.Snapshot(), driving)
+	}
+	srcCur, err := s.insertSource.statement.RunInto(&c.exec, src, args)
+	if err != nil {
+		return nil, err
+	}
+
+	var colKeyJSON [][]byte
+	if len(tree.Columns) > 0 {
+		colKeyJSON = make([][]byte, len(tree.Columns))
+		for i, col := range tree.Columns {
+			colKeyJSON[i] = strconv.AppendQuote(nil, col.Spec())
+		}
+	}
+	var docs []any
+	rowIdx := 0
+	for srcCur.Next() {
+		var docBytes []byte
+		if len(tree.Columns) > 0 {
+			var rowBuf []byte
+			rowBuf = append(rowBuf, '{')
+			for ci, keyBytes := range colKeyJSON {
+				if ci > 0 {
+					rowBuf = append(rowBuf, ',')
+				}
+				rowBuf = append(rowBuf, keyBytes...)
+				rowBuf = append(rowBuf, ':')
+				cell := srcCur.Cell(ci)
+				if cell.IsNull() {
+					rowBuf = append(rowBuf, "null"...)
+				} else {
+					rowBuf = cell.AppendJSON(rowBuf)
+				}
+			}
+			rowBuf = append(rowBuf, '}')
+			docBytes = rowBuf
+		} else {
+			cell := srcCur.Cell(0)
+			if cell.Kind() != query.TypeJSON {
+				return nil, &query.InsertSelectShapeError{
+					Pos: insertSelectOutputPosition(tree), Columns: 1,
+					Type: cell.Kind(), Row: rowIdx,
+				}
+			}
+			docBytes = append([]byte(nil), cell.Payload()...)
+		}
+		docs = append(docs, docBytes)
+		rowIdx++
+	}
+	if len(docs) == 0 {
+		if returning != nil && returned != nil {
+			c.pointDocs.Reset()
+			cur, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
+			if err != nil {
+				return nil, err
+			}
+			*returned = cur
+		}
+		return result{affected: 0}, nil
+	}
+
+	// Build a parameterized whole-document INSERT INTO perm VALUES (?), ...
+	var sb strings.Builder
+	sb.WriteString("INSERT INTO ")
+	sb.WriteString(quoteSQLIdent(tree.Table))
+	sb.WriteString(" VALUES ")
+	for i := range docs {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString("(?)")
+	}
+	if tree.OnConflictDoNothing {
+		sb.WriteString(" ON CONFLICT DO NOTHING")
+	}
+	if returning != nil {
+		// Reconstruct RETURNING clause from original SQL if present.
+		if idx := findSQLReturningClause(s.mutation.SQL()); idx >= 0 {
+			sb.WriteByte(' ')
+			sb.WriteString(strings.TrimSuffix(strings.TrimSpace(s.mutation.SQL()[idx:]), ";"))
+		}
+	}
+
+	insStmt, err := c.prepareContext(ctx, sb.String())
+	if err != nil {
+		return nil, err
+	}
+	defer insStmt.Close()
+
+	if returning != nil {
+		var cur query.Cursor
+		if c.tx != nil {
+			cur, err = c.tx.execPreparedMutationReturningContext(ctx, insStmt, docs)
+		} else {
+			cur, err = c.preparedMutationReturningContext(ctx, insStmt, docs)
+		}
+		if err != nil {
+			return nil, err
+		}
+		*returned = cur
+		return result{affected: int64(len(docs))}, nil
+	}
+	if c.tx != nil {
+		return c.tx.execPreparedMutationContext(ctx, insStmt, docs)
+	}
+	return c.execPreparedMutationContext(ctx, insStmt, docs)
+}
+
+func (c *conn) execPermUpdateWithTempDep(
+	ctx context.Context,
+	s *stmt,
+	args []any,
+	returning *query.Statement,
+	returned *query.Cursor,
+) (sqldriver.Result, error) {
+	if c.db == nil {
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, s.tree.Update.Table)
+	}
+	if err := c.requireDirectWriteAllowed(); err != nil {
+		return nil, err
+	}
+	tree := s.tree.Update
+	jf := s.mutation.JoinFilter()
+	if jf == nil {
+		return nil, errors.New("vibedb: expected join/subquery filter for permanent UPDATE referencing temp table")
+	}
+	if err := rlockContext(ctx, &c.db.mu); err != nil {
+		return nil, err
+	}
+	permTbl, ok := c.db.tables[tree.Table]
+	var pkPath string
+	if ok && permTbl != nil && permTbl.meta != nil {
+		pkPath = permTbl.meta.PrimaryKey
+	}
+	c.db.mu.RUnlock()
+	if !ok || pkPath == "" {
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
+	}
+	deps := selectExecutablePhysicalDependencies(tree.Filter)
+	memDB, err := c.buildMixedStoreDB(ctx, deps, "")
+	if err != nil {
+		return nil, err
+	}
+	driving := jf.Collection()
+	if driving == "" && len(deps) > 0 {
+		driving = deps[0].name
+	}
+	cur, err := jf.RunInto(&c.exec, query.FromDatabase(memDB.Snapshot(), driving), args)
+	if err != nil {
+		return nil, err
+	}
+	limits := tempMutationLimits()
+	assignments := tree.Assignments
+	patches := make([]jsonObjectPatch, len(assignments))
+	type matchedRow struct {
+		pkVal  any
+		newDoc []byte
+	}
+	pkCol := strings.TrimPrefix(pkPath, "/")
+	pkPtr, err := vibejson.CompilePointer(pkPath)
+	if err != nil {
+		return nil, err
+	}
+	var rowsToUpdate []matchedRow
+	seen := make(map[string]struct{})
+	for cur.Next() {
+		oldDoc := cur.Cell(0).Payload()
+		key, kErr := tableDocumentKey(permTbl, oldDoc, limits.MaxKeyBytes)
+		if kErr != nil {
+			return nil, kErr
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		pkRaw, found, pErr := pkPtr.GetRaw(oldDoc)
+		if pErr != nil || !found {
+			return nil, errors.New("vibedb: matched permanent row missing primary key")
+		}
+		pkScalar, sErr := rawValueToGoScalar(pkRaw)
+		if sErr != nil {
+			return nil, sErr
+		}
+		for i, a := range assignments {
+			cell := cur.Cell(1 + i)
+			val := cell.JSON()
+			if cell.IsNull() || len(val) == 0 {
+				val = jsonNullBytes
+			} else if cell.Kind() == query.TypeNumber {
+				if integer, ok := canonicalComputedInteger(val, limits.MaxDocumentBytes); ok {
+					val = integer
+				}
+			}
+			patches[i] = jsonObjectPatch{column: a.Column, value: val}
+		}
+		newDoc, patchErr := patchJSONObject(oldDoc, patches, limits.MaxDocumentBytes)
+		if patchErr != nil {
+			return nil, patchErr
+		}
+		rowsToUpdate = append(rowsToUpdate, matchedRow{pkVal: pkScalar, newDoc: append([]byte(nil), newDoc...)})
+	}
+	if len(rowsToUpdate) == 0 {
+		if returning != nil && returned != nil {
+			c.pointDocs.Reset()
+			rc, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
+			if err != nil {
+				return nil, err
+			}
+			*returned = rc
+		}
+		return result{affected: 0}, nil
+	}
+	updSQL := fmt.Sprintf("UPDATE %s SET \"$doc\" = ? WHERE %s = ?", quoteSQLIdent(tree.Table), quoteSQLIdent(pkCol))
+	updStmt, err := c.prepareContext(ctx, updSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer updStmt.Close()
+	c.pointDocs.Reset()
+	for _, r := range rowsToUpdate {
+		uArgs := []any{r.newDoc, r.pkVal}
+		if c.tx != nil {
+			_, err = c.tx.execPreparedMutationContext(ctx, updStmt, uArgs)
+		} else {
+			_, err = c.execPreparedMutationContext(ctx, updStmt, uArgs)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if returning != nil {
+			if _, err := c.pointDocs.Append(r.newDoc); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if returning != nil {
+		rc, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
+		if err != nil {
+			return nil, err
+		}
+		*returned = rc
+	}
+	return result{affected: int64(len(rowsToUpdate))}, nil
+}
+
+func (c *conn) execPermDeleteWithTempDep(
+	ctx context.Context,
+	s *stmt,
+	args []any,
+	returning *query.Statement,
+	returned *query.Cursor,
+) (sqldriver.Result, error) {
+	if c.db == nil {
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, s.tree.Delete.Table)
+	}
+	if err := c.requireDirectWriteAllowed(); err != nil {
+		return nil, err
+	}
+	tree := s.tree.Delete
+	jf := s.mutation.JoinFilter()
+	if jf == nil {
+		return nil, errors.New("vibedb: expected join/subquery filter for permanent DELETE referencing temp table")
+	}
+	if err := rlockContext(ctx, &c.db.mu); err != nil {
+		return nil, err
+	}
+	permTbl, ok := c.db.tables[tree.Table]
+	var pkPath string
+	if ok && permTbl != nil && permTbl.meta != nil {
+		pkPath = permTbl.meta.PrimaryKey
+	}
+	c.db.mu.RUnlock()
+	if !ok || pkPath == "" {
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
+	}
+	deps := selectExecutablePhysicalDependencies(tree.Filter)
+	memDB, err := c.buildMixedStoreDB(ctx, deps, "")
+	if err != nil {
+		return nil, err
+	}
+	driving := jf.Collection()
+	if driving == "" && len(deps) > 0 {
+		driving = deps[0].name
+	}
+	cur, err := jf.RunInto(&c.exec, query.FromDatabase(memDB.Snapshot(), driving), args)
+	if err != nil {
+		return nil, err
+	}
+	limits := tempMutationLimits()
+	pkCol := strings.TrimPrefix(pkPath, "/")
+	pkPtr, err := vibejson.CompilePointer(pkPath)
+	if err != nil {
+		return nil, err
+	}
+	var pkVals []any
+	var retDocs [][]byte
+	seen := make(map[string]struct{})
+	for cur.Next() {
+		oldDoc := cur.Cell(0).Payload()
+		key, kErr := tableDocumentKey(permTbl, oldDoc, limits.MaxKeyBytes)
+		if kErr != nil {
+			return nil, kErr
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		pkRaw, found, pErr := pkPtr.GetRaw(oldDoc)
+		if pErr != nil || !found {
+			return nil, errors.New("vibedb: matched permanent row missing primary key")
+		}
+		pkScalar, sErr := rawValueToGoScalar(pkRaw)
+		if sErr != nil {
+			return nil, sErr
+		}
+		pkVals = append(pkVals, pkScalar)
+		if returning != nil {
+			retDocs = append(retDocs, append([]byte(nil), oldDoc...))
+		}
+	}
+	if len(pkVals) == 0 {
+		if returning != nil && returned != nil {
+			c.pointDocs.Reset()
+			rc, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
+			if err != nil {
+				return nil, err
+			}
+			*returned = rc
+		}
+		return result{affected: 0}, nil
+	}
+	var sb strings.Builder
+	sb.WriteString("DELETE FROM ")
+	sb.WriteString(quoteSQLIdent(tree.Table))
+	sb.WriteString(" WHERE ")
+	sb.WriteString(quoteSQLIdent(pkCol))
+	sb.WriteString(" IN (")
+	for i := range pkVals {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteByte('?')
+	}
+	sb.WriteByte(')')
+	delStmt, err := c.prepareContext(ctx, sb.String())
+	if err != nil {
+		return nil, err
+	}
+	defer delStmt.Close()
+	var res sqldriver.Result
+	if c.tx != nil {
+		res, err = c.tx.execPreparedMutationContext(ctx, delStmt, pkVals)
+	} else {
+		res, err = c.execPreparedMutationContext(ctx, delStmt, pkVals)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if returning != nil {
+		c.pointDocs.Reset()
+		for _, d := range retDocs {
+			if _, err := c.pointDocs.Append(d); err != nil {
+				return nil, err
+			}
+		}
+		rc, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
+		if err != nil {
+			return nil, err
+		}
+		*returned = rc
+	}
+	return res, nil
+}
+
+func (c *conn) execTempMerge(
+	ctx context.Context,
+	m *sqlast.MergeStmt,
+	args []any,
+	returning *query.Statement,
+	returned *query.Cursor,
+) (sqldriver.Result, error) {
+	return nil, sqlast.NewFeatureNotSupportedError("MERGE", 0, "MERGE targeting a temporary table is not supported")
+}
+
+func rawValueToGoScalar(v vibejson.RawValue) (any, error) {
+	switch v.Kind() {
+	case jsondoc.Null:
+		return nil, nil
+	case jsondoc.Bool:
+		b, _ := v.Bool()
+		return b, nil
+	case jsondoc.Number:
+		nb, _ := v.NumberBytes()
+		return query.Number(nb), nil
+	case jsondoc.String:
+		var s string
+		if err := vibejson.Unmarshal(v.Bytes(), &s); err != nil {
+			return nil, err
+		}
+		return s, nil
+	default:
+		return nil, fmt.Errorf("vibedb: non-scalar primary key value %s", v.Kind())
+	}
+}
+
+func findSQLReturningClause(sqlText string) int {
+	upper := strings.ToUpper(sqlText)
+	depth := 0
+	inSingle, inDouble := false, false
+	for i := 0; i < len(upper); i++ {
+		ch := upper[i]
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(upper) && upper[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '"' {
+				if i+1 < len(upper) && upper[i+1] == '"' {
+					i++
+					continue
+				}
+				inDouble = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 && strings.HasPrefix(upper[i:], "RETURNING") {
+				prevOK := i == 0 || !isIdentByte(upper[i-1])
+				after := i + len("RETURNING")
+				nextOK := after >= len(upper) || !isIdentByte(upper[after])
+				if prevOK && nextOK {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+func isIdentByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// --- Standalone In-Memory Temp Session (for cluster gateway) -----------------
+
+// NewTempSession creates an isolated, purely in-memory Session for
+// session-scoped temporary tables with zero disk, lock-file, or Raft overhead.
+func NewTempSession() *Session {
+	cn := &conn{
+		exec: query.Exec{Options: query.ExecOptions{
+			Workers: driverQueryWorkers,
+		}},
+	}
+	cn.ensureTemps()
+	return &Session{
+		conn:  cn,
+		state: SessionIdle,
+	}
+}
+
+func (s *Session) beginTempOnly(options TxOptions) error {
+	if s.state != SessionIdle {
+		return ErrTransactionActive
+	}
+	s.conn.ensureTemps().beginTx(options.ReadOnly)
+	s.state = SessionInTransaction
+	return nil
+}
+
+func (s *Session) commitTempOnly() error {
+	if s.state == SessionFailedTransaction {
+		if s.conn.temps != nil {
+			s.conn.temps.rollbackTx()
+		}
+		s.state = SessionIdle
+		return ErrTransactionFailed
+	}
+	if s.state != SessionInTransaction {
+		return ErrNoTransaction
+	}
+	if s.conn.temps != nil {
+		s.conn.temps.commitTx()
+	}
+	s.state = SessionIdle
+	return nil
+}
+
+func (s *Session) rollbackTempOnly() error {
+	if s.state != SessionInTransaction && s.state != SessionFailedTransaction {
+		return ErrNoTransaction
+	}
+	if s.conn.temps != nil {
+		s.conn.temps.rollbackTx()
+	}
+	s.state = SessionIdle
+	return nil
+}
+
+func (s *Session) savepointTempOnly(name string) error {
+	if s.state != SessionInTransaction {
+		return ErrNoTransaction
+	}
+	return s.fail(s.conn.ensureTemps().savepoint(name))
+}
+
+func (s *Session) releaseSavepointTempOnly(name string) error {
+	if s.state != SessionInTransaction {
+		return ErrNoTransaction
+	}
+	return s.fail(s.conn.ensureTemps().releaseSavepoint(name))
+}
+
+func (s *Session) rollbackToTempOnly(name string) error {
+	if s.state != SessionInTransaction && s.state != SessionFailedTransaction {
+		return ErrNoTransaction
+	}
+	if err := s.conn.ensureTemps().rollbackToSavepoint(name); err != nil {
+		if s.state == SessionInTransaction {
+			s.state = SessionFailedTransaction
+		}
+		return err
+	}
+	s.state = SessionInTransaction
+	return nil
+}
+
+// HasTempTable reports whether name (bare or pg_temp-qualified) resolves to a
+// live temporary table in this session.
+func (s *Session) HasTempTable(name string) bool {
+	if s == nil || s.conn == nil || s.conn.temps == nil {
+		return false
+	}
+	tbl, _, _ := s.conn.temps.lookup(name)
+	return tbl != nil
+}
+
+// HasAnyTempTables reports whether this session currently holds at least one
+// live temporary table.
+func (s *Session) HasAnyTempTables() bool {
+	return s != nil && s.conn != nil && s.conn.temps != nil && len(s.conn.temps.tables) > 0
+}
+
+// TempEpoch returns the session's monotonic temporary-table catalog epoch.
+func (s *Session) TempEpoch() uint64 {
+	if s == nil || s.conn == nil {
+		return 0
+	}
+	return s.conn.tempEpoch()
+}
+
+// TempTableDocs returns a snapshot copy of all live raw JSON documents in the
+// named session temporary table (in deterministic insertion order).
+func (s *Session) TempTableDocs(name string) ([][]byte, bool) {
+	if s == nil || s.conn == nil || s.conn.temps == nil {
+		return nil, false
+	}
+	tbl, _, _ := s.conn.temps.lookup(name)
+	if tbl == nil {
+		return nil, false
+	}
+	out := make([][]byte, 0, len(tbl.docs))
+	for _, k := range tbl.order {
+		if doc, ok := tbl.docs[k]; ok {
+			out = append(out, doc)
+		}
+	}
+	return out, true
+}
+
+// TempTableInfo returns catalog introspection metadata for one session
+// temporary table.
+func (s *Session) TempTableInfo(name string) (TableInfo, bool) {
+	if s == nil || s.conn == nil || s.conn.temps == nil {
+		return TableInfo{}, false
+	}
+	tbl, bare, _ := s.conn.temps.lookup(name)
+	if tbl == nil {
+		return TableInfo{}, false
+	}
+	return tableInfoFromMeta(bare, tbl.meta), true
+}
+
+// HasTempIndex reports whether an index belongs to a session temporary table.
+func (s *Session) HasTempIndex(indexName, tableName string) bool {
+	if s == nil || s.conn == nil {
+		return false
+	}
+	return s.conn.isTempIndex(indexName, tableName)
+}
+
+// DiscardTemp destroys all session temporary tables and owned sequences
+// (backing DISCARD ALL).
+func (s *Session) DiscardTemp() {
+	if s == nil || s.conn == nil || s.conn.temps == nil {
+		return
+	}
+	s.conn.temps.discardAll()
+}
+
+// SessionLocal reports whether this prepared statement operates on or depends
+// on session-scoped temporary tables. Protocol adapters use this to avoid
+// routing temp operations onto independent pooled connections or recording
+// temp DDL in the global catalog metadata registry.
+func (p *Prepared) SessionLocal() bool {
+	return p != nil && p.statement != nil && (p.statement.tempOp || p.statement.hasTempDep)
+}

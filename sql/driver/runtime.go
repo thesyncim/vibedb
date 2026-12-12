@@ -164,6 +164,9 @@ func (s *Session) SetCancelFlag(flag *query.CancelFlag) error {
 	if s.current != nil {
 		return ErrCursorOpen
 	}
+	if s.conn.db == nil {
+		return s.commitTempOnly()
+	}
 	if s.state == SessionFailedTransaction {
 		return ErrTransactionFailed
 	}
@@ -345,6 +348,9 @@ func (s *Session) Begin(ctx context.Context, options TxOptions) error {
 	if s.state != SessionIdle || s.conn.tx != nil {
 		return ErrTransactionActive
 	}
+	if s.conn.db == nil {
+		return s.beginTempOnly(options)
+	}
 	isolation, err := driverIsolationLevel(options.Isolation)
 	if err != nil {
 		return err
@@ -397,6 +403,9 @@ func (s *Session) Commit(ctx context.Context) error {
 	if s.current != nil {
 		return ErrCursorOpen
 	}
+	if s.conn.db == nil {
+		return s.commitTempOnly()
+	}
 	if s.state == SessionFailedTransaction {
 		var rollbackErr error
 		if s.conn.tx != nil {
@@ -428,6 +437,9 @@ func (s *Session) Savepoint(ctx context.Context, name string) error {
 	if err := s.ready(ctx); err != nil {
 		return err
 	}
+	if s.conn.db == nil {
+		return s.savepointTempOnly(name)
+	}
 	if s.state != SessionInTransaction || s.conn.tx == nil {
 		return ErrNoTransaction
 	}
@@ -441,6 +453,9 @@ func (s *Session) Savepoint(ctx context.Context, name string) error {
 func (s *Session) ReleaseSavepoint(ctx context.Context, name string) error {
 	if err := s.ready(ctx); err != nil {
 		return err
+	}
+	if s.conn.db == nil {
+		return s.releaseSavepointTempOnly(name)
 	}
 	if s.state != SessionInTransaction || s.conn.tx == nil {
 		return ErrNoTransaction
@@ -463,6 +478,9 @@ func (s *Session) RollbackTo(ctx context.Context, name string) error {
 	}
 	if s.state != SessionInTransaction && s.state != SessionFailedTransaction {
 		return ErrNoTransaction
+	}
+	if s.conn.db == nil {
+		return s.rollbackToTempOnly(name)
 	}
 	if s.conn.tx == nil {
 		return ErrNoTransaction
@@ -500,6 +518,9 @@ func (s *Session) Rollback(ctx context.Context) error {
 	}
 	if s.state != SessionInTransaction && s.state != SessionFailedTransaction {
 		return errors.Join(ErrNoTransaction, cursorErr)
+	}
+	if s.conn.db == nil {
+		return errors.Join(cursorErr, s.rollbackTempOnly())
 	}
 	if s.conn.tx == nil {
 		s.state = SessionIdle
@@ -654,8 +675,9 @@ type Prepared struct {
 	// layout is the catalog/layout generation the statement was lowered
 	// against, or nil when the preparation is not provably reusable (made
 	// under a transaction, or straddling a DDL publish).
-	layout *catalogLayoutIdentity
-	closed bool
+	layout    *catalogLayoutIdentity
+	tempEpoch uint64
+	closed    bool
 }
 
 // pinLayout stamps the preparation reusable only when the published layout
@@ -666,6 +688,9 @@ func (p *Prepared) pinLayout(before *catalogLayoutIdentity) {
 	if p == nil || before == nil || p.session == nil || p.session.conn == nil {
 		return
 	}
+	if p.statement != nil && (p.statement.tempOp || p.statement.hasTempDep) {
+		return
+	}
 	conn := p.session.conn
 	if conn.tx != nil || conn.db == nil {
 		return
@@ -673,6 +698,7 @@ func (p *Prepared) pinLayout(before *catalogLayoutIdentity) {
 	after := layoutIdentityToken(conn.db.layoutEpoch.Load())
 	if after == before {
 		p.layout = before
+		p.tempEpoch = conn.tempEpoch()
 	}
 }
 
@@ -702,6 +728,9 @@ func (p *Prepared) LayoutCurrent() bool {
 		return false
 	}
 	conn := p.session.conn
+	if conn.tempEpoch() != p.tempEpoch {
+		return false
+	}
 	db := conn.db
 	if conn.tx != nil {
 		return layoutIdentityToken(conn.tx.layoutEpoch) == p.layout

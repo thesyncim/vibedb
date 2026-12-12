@@ -2797,7 +2797,7 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 	p.advance()
 	defaultAlias := ref.Name
 	if p.tok.kind == tokDot {
-		if !equalFoldASCII(ref.Name, "pg_catalog") {
+		if !equalFoldASCII(ref.Name, "pg_catalog") && !equalFoldASCII(ref.Name, "pg_temp") {
 			return ref, p.errHere("qualified collection names (schema.table) are not supported: a dotted name here would be indistinguishable from a range variable and a field")
 		}
 		p.advance() // '.'
@@ -2815,7 +2815,7 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 		}
 		tableName := p.internToken(p.tok)
 		p.advance()
-		ref.Name = "pg_catalog." + strings.ToLower(tableName)
+		ref.Name = qualifySchemaCollection(strings.ToLower(ref.Name), tableName)
 		defaultAlias = tableName
 	}
 	alias, err := p.parseTableAlias()

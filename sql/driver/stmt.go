@@ -38,6 +38,8 @@ type stmt struct {
 	catalogJoin        bool
 	virtualCatalog     bool
 	mutationCTE        bool
+	tempOp             bool
+	hasTempDep         bool
 	params             int
 	paramKinds         []ParamKind
 	// paramTypes is absent for the ordinary schemaless path. It is allocated
@@ -228,6 +230,8 @@ func (s *stmt) Close() error {
 	s.serialMutationSafe = false
 	s.catalogJoin = false
 	s.virtualCatalog = false
+	s.tempOp = false
+	s.hasTempDep = false
 	s.paramKinds = nil
 	s.paramTypes = nil
 	s.paramTypePositions = nil
@@ -351,6 +355,12 @@ func (s *stmt) queryRowsCandidates(
 	}
 	if s.conn.pointRead != nil {
 		return s.queryPointExecution(ctx, args, primaryPath, candidateKeys)
+	}
+	if s.tempOp || s.hasTempDep {
+		if candidateRead {
+			return nil, errors.New("vibedb: candidate keys do not support temporary tables")
+		}
+		return s.queryTempRows(ctx, args)
 	}
 	if s.explain {
 		if candidateRead {
@@ -1447,6 +1457,9 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 	}
 	if s.tree != nil && isRBACStatementKind(s.tree.Kind) {
 		return s.conn.execRBACStatement(ctx, s.tree)
+	}
+	if s.tempOp || s.hasTempDep {
+		return s.execTemp(ctx, args)
 	}
 	if s.tree != nil && s.tree.Kind == sqlast.KindCreateTable && s.tree.CreateTable != nil && s.tree.CreateTable.AsQuery != nil {
 		return s.conn.execCreateTableAsSelect(ctx, s.tree.CreateTable, args)

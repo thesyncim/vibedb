@@ -213,7 +213,7 @@ func (r *catalogMetadataRegistry) recordDDL(src string, probeCurrval func(string
 
 	switch stmt.Kind {
 	case sqlast.KindCreateTable:
-		if stmt.CreateTable != nil {
+		if stmt.CreateTable != nil && !stmt.CreateTable.Temporary {
 			r.applyCreateTableLocked(stmt.CreateTable)
 		}
 	case sqlast.KindAlterTable:

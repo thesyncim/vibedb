@@ -1608,7 +1608,28 @@ func (p *Parser) parseCollectionName() (string, int, error) {
 	name := p.internToken(p.tok)
 	p.advance()
 	if p.tok.kind == tokDot {
-		return "", pos, p.errHere("qualified collection names (schema.table) are not supported")
+		if !equalFoldASCII(name, "pg_temp") {
+			return "", pos, p.errHere("qualified collection names (schema.table) are not supported")
+		}
+		p.advance() // '.'
+		switch p.tok.kind {
+		case tokIdent:
+			if err := p.checkNameable("a collection name"); err != nil {
+				return "", pos, err
+			}
+		case tokQuotedIdent:
+		default:
+			return "", pos, p.errHere("expected a collection name after pg_temp.")
+		}
+		if p.tok.text == "" {
+			return "", pos, p.errHere("a collection name may not be empty")
+		}
+		tbl := p.internToken(p.tok)
+		p.advance()
+		if p.tok.kind == tokDot {
+			return "", pos, p.errHere("qualified collection names (schema.table) are not supported")
+		}
+		return "pg_temp." + tbl, pos, nil
 	}
 	return name, pos, nil
 }

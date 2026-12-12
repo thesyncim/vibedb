@@ -361,7 +361,7 @@ func (s *session) reuseUnnamedParse(old *prepared, m *frontendMessage) bool {
 		return false
 	}
 	reuser, ok := old.runtime.(BackendStatementParseReuser)
-	if !ok || !reuser.ReusableForParse() {
+	if !ok || !reuser.ReusableForParse() || !s.catalogEpochCurrent(old) {
 		return false
 	}
 	// Parse replacement destroys every portal derived from the prior unnamed
@@ -894,13 +894,14 @@ func (s *session) beforeExtendedExecute(stmt *prepared) error {
 			withHint("send Sync after the session command before executing stored-row SQL")
 	}
 	kind := stmt.runtime.Kind()
-	atomicWrite := autocommitWrites(s.sql) && kind != sqlast.KindSelect
+	sessionLocal := isSessionLocalStatement(stmt.runtime)
+	atomicWrite := !sessionLocal && autocommitWrites(s.sql) && kind != sqlast.KindSelect
 	if atomicWrite && s.sql.State() != sqldriver.SessionIdle {
 		return newError(sqlstateFeatureNotSupported,
 			"distributed writes require auto-commit mode")
 	}
-	directIdleWrite := directAutocommit(s.sql) && s.sql.State() == sqldriver.SessionIdle && kind != sqlast.KindSelect
-	ddl := runtimeKindIsDDL(kind) || atomicWrite || directIdleWrite
+	directIdleWrite := !sessionLocal && directAutocommit(s.sql) && s.sql.State() == sqldriver.SessionIdle && kind != sqlast.KindSelect
+	ddl := (!sessionLocal && runtimeKindIsDDL(kind)) || atomicWrite || directIdleWrite
 	if ddl {
 		if s.extendedSQL {
 			return newError(sqlstateFeatureNotSupported,

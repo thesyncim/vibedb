@@ -1,0 +1,1376 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson"
+)
+
+// --- Session-scoped temporary table lifecycle hooks on postgresSession -------
+
+func (s *postgresSession) hasActiveTempTables() bool {
+	return s != nil && s.tempSession != nil && s.tempSession.HasAnyTempTables()
+}
+
+func (s *postgresSession) tempCatalogEpoch() uint64 {
+	if s == nil || s.tempSession == nil {
+		return 0
+	}
+	return s.tempSession.TempEpoch()
+}
+
+func (s *postgresSession) invalidateCachesOnTempChange() {
+	s.releaseReadCache()
+	s.writeCache = postgresWriteCache{}
+	s.writeCacheExtra = [15]postgresWriteCache{}
+}
+
+// ensureTempSession lazily initializes this session's isolated, purely
+// in-memory temporary database with zero Raft or disk overhead. If called
+// mid-transaction, it opens a matching transaction and replays any active
+// savepoints so ROLLBACK and ROLLBACK TO SAVEPOINT undo temp tables created
+// after BEGIN/SAVEPOINT.
+func (s *postgresSession) ensureTempSession(ctx context.Context) (*driver.Session, error) {
+	if s.tempSession != nil {
+		return s.tempSession, nil
+	}
+	ts := driver.NewTempSession()
+	if s.flag != nil {
+		_ = ts.SetCancelFlag(s.flag)
+	}
+	if s.rows > 0 || s.bytes > 0 {
+		_ = ts.SetResultLimits(s.rows, s.bytes)
+	}
+	if s.intermediate > 0 {
+		_ = ts.SetIntermediateLimit(s.intermediate)
+	}
+	if s.state == driver.SessionInTransaction {
+		if err := ts.Begin(ctx, driver.TxOptions{ReadOnly: s.txReadOnly}); err != nil {
+			_ = ts.Close()
+			return nil, err
+		}
+		for _, sp := range s.tempSavepointNames {
+			if err := ts.Savepoint(ctx, sp); err != nil {
+				_ = ts.Close()
+				return nil, err
+			}
+		}
+	}
+	s.tempSession = ts
+	return ts, nil
+}
+
+func (s *postgresSession) beginTempTx(ctx context.Context, options driver.TxOptions) error {
+	s.tempSavepointNames = s.tempSavepointNames[:0]
+	if s.tempSession == nil {
+		return nil
+	}
+	return s.tempSession.Begin(ctx, driver.TxOptions{ReadOnly: options.ReadOnly})
+}
+
+func (s *postgresSession) commitTempTx(ctx context.Context) {
+	s.tempSavepointNames = nil
+	if s.tempSession == nil {
+		return
+	}
+	before := s.tempSession.TempEpoch()
+	if s.tempSession.State() != driver.SessionIdle {
+		_ = s.tempSession.Commit(ctx)
+	}
+	if s.tempSession.TempEpoch() != before {
+		s.invalidateCachesOnTempChange()
+	}
+}
+
+func (s *postgresSession) rollbackTempTx(ctx context.Context) {
+	s.tempSavepointNames = nil
+	if s.tempSession == nil {
+		return
+	}
+	before := s.tempSession.TempEpoch()
+	if s.tempSession.State() != driver.SessionIdle {
+		_ = s.tempSession.Rollback(ctx)
+	}
+	if s.tempSession.TempEpoch() != before {
+		s.invalidateCachesOnTempChange()
+	}
+}
+
+func (s *postgresSession) savepointTempTx(ctx context.Context, name string) error {
+	s.tempSavepointNames = append(s.tempSavepointNames, name)
+	if s.tempSession == nil {
+		return nil
+	}
+	return s.tempSession.Savepoint(ctx, name)
+}
+
+func (s *postgresSession) releaseSavepointTempTx(ctx context.Context, name string) {
+	for i := len(s.tempSavepointNames) - 1; i >= 0; i-- {
+		if s.tempSavepointNames[i] == name {
+			s.tempSavepointNames = s.tempSavepointNames[:i]
+			break
+		}
+	}
+	if s.tempSession == nil {
+		return
+	}
+	_ = s.tempSession.ReleaseSavepoint(ctx, name)
+}
+
+func (s *postgresSession) rollbackToTempTx(ctx context.Context, name string) {
+	for i := len(s.tempSavepointNames) - 1; i >= 0; i-- {
+		if s.tempSavepointNames[i] == name {
+			s.tempSavepointNames = s.tempSavepointNames[:i+1]
+			break
+		}
+	}
+	if s.tempSession == nil {
+		return
+	}
+	before := s.tempSession.TempEpoch()
+	_ = s.tempSession.RollbackTo(ctx, name)
+	if s.tempSession.TempEpoch() != before {
+		s.invalidateCachesOnTempChange()
+	}
+}
+
+func (s *postgresSession) closeTempSession() {
+	s.tempSavepointNames = nil
+	if s.tempSession != nil {
+		_ = s.tempSession.Close()
+		s.tempSession = nil
+	}
+}
+
+// DiscardTemp implements pgwire.BackendSessionTempDiscarder for DISCARD ALL.
+func (s *postgresSession) DiscardTemp() {
+	if s.tempSession != nil {
+		s.tempSession.DiscardTemp()
+		s.invalidateCachesOnTempChange()
+	}
+}
+
+func (s *postgresSession) mergeTempTableInfos(ctx context.Context, perm []driver.TableInfo) []driver.TableInfo {
+	if s == nil || s.tempSession == nil || !s.tempSession.HasAnyTempTables() {
+		return perm
+	}
+	tempInfos, err := s.tempSession.Tables(ctx)
+	if err != nil || len(tempInfos) == 0 {
+		return perm
+	}
+	shadowed := make(map[string]struct{}, len(tempInfos))
+	for i := range tempInfos {
+		shadowed[tempInfos[i].Name] = struct{}{}
+	}
+	merged := make([]driver.TableInfo, 0, len(perm)+len(tempInfos))
+	for i := range perm {
+		if _, ok := shadowed[perm[i].Name]; ok {
+			continue
+		}
+		merged = append(merged, perm[i])
+	}
+	merged = append(merged, tempInfos...)
+	slices.SortFunc(merged, func(a, b driver.TableInfo) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return merged
+}
+
+func (s *postgresSession) isTempTableRef(name string) bool {
+	if name == "" {
+		return false
+	}
+	if strings.HasPrefix(name, "pg_temp.") {
+		return true
+	}
+	return s.tempSession != nil && s.tempSession.HasTempTable(name)
+}
+
+func (s *postgresSession) partitionSelectRefs(sel *sqlast.SelectStmt) (tempRefs, permRefs []string) {
+	if sel == nil {
+		return nil, nil
+	}
+	all := collectSelectPhysicalTables(sel)
+	for _, name := range all {
+		if s.isTempTableRef(name) {
+			tempRefs = append(tempRefs, name)
+		} else {
+			permRefs = append(permRefs, name)
+		}
+	}
+	return tempRefs, permRefs
+}
+
+// tryPrepareTemp intercepts SQL statements that create, mutate, or read
+// session-scoped temporary tables (including hybrid queries that combine
+// session temp tables with permanent RF3 cluster tables).
+func (s *postgresSession) tryPrepareTemp(
+	ctx context.Context,
+	text string,
+	parsed *sqlast.Statement,
+	parameterTypes []driver.ParamType,
+	queryParameterTypes []query.ParameterType,
+) (pgwire.BackendStatement, bool, error) {
+	if parsed == nil {
+		return nil, false, nil
+	}
+	switch parsed.Kind {
+	case sqlast.KindCreateTable:
+		if parsed.CreateTable == nil || !parsed.CreateTable.Temporary {
+			return nil, false, nil
+		}
+		if parsed.CreateTable.AsQuery != nil {
+			_, permRefs := s.partitionSelectRefs(parsed.CreateTable.AsQuery)
+			if len(permRefs) > 0 {
+				st, err := s.prepareHybridTempCTAS(ctx, text, parsed.CreateTable, parameterTypes)
+				return st, true, err
+			}
+		}
+		st, err := s.prepareDirectTemp(ctx, text, parameterTypes)
+		return st, true, err
+
+	case sqlast.KindDropTable:
+		if parsed.DropTable != nil && s.isTempTableRef(parsed.DropTable.Table) {
+			st, err := s.prepareDirectTemp(ctx, text, parameterTypes)
+			return st, true, err
+		}
+		return nil, false, nil
+
+	case sqlast.KindTruncate:
+		if parsed.Truncate == nil {
+			return nil, false, nil
+		}
+		tables := parsed.Truncate.Tables
+		if len(tables) == 0 && parsed.Truncate.Table != "" {
+			tables = []string{parsed.Truncate.Table}
+		}
+		tempCount := 0
+		for _, name := range tables {
+			if s.isTempTableRef(name) {
+				tempCount++
+			}
+		}
+		if tempCount == 0 {
+			return nil, false, nil
+		}
+		if tempCount != len(tables) {
+			return nil, true, errors.New("gateway: TRUNCATE cannot mix permanent and temporary tables in one statement")
+		}
+		st, err := s.prepareDirectTemp(ctx, text, parameterTypes)
+		return st, true, err
+
+	case sqlast.KindAlterTable:
+		if parsed.AlterTable != nil && s.isTempTableRef(parsed.AlterTable.Table) {
+			st, err := s.prepareDirectTemp(ctx, text, parameterTypes)
+			return st, true, err
+		}
+		return nil, false, nil
+
+	case sqlast.KindCreateIndex:
+		if parsed.CreateIndex != nil && s.isTempTableRef(parsed.CreateIndex.Table) {
+			st, err := s.prepareDirectTemp(ctx, text, parameterTypes)
+			return st, true, err
+		}
+		return nil, false, nil
+
+	case sqlast.KindDropIndex:
+		if parsed.DropIndex != nil &&
+			((s.tempSession != nil && s.tempSession.HasTempIndex(parsed.DropIndex.Name, parsed.DropIndex.Table)) ||
+				strings.HasPrefix(parsed.DropIndex.Table, "pg_temp.")) {
+			st, err := s.prepareDirectTemp(ctx, text, parameterTypes)
+			return st, true, err
+		}
+		return nil, false, nil
+
+	case sqlast.KindInsert:
+		if parsed.Insert == nil {
+			return nil, false, nil
+		}
+		targetTemp := s.isTempTableRef(parsed.Insert.Table)
+		if parsed.Insert.Source == nil {
+			if !targetTemp {
+				return nil, false, nil
+			}
+			st, err := s.prepareDirectTemp(ctx, text, parameterTypes)
+			return st, true, err
+		}
+		srcTemp, srcPerm := s.partitionSelectRefs(parsed.Insert.Source)
+		if targetTemp && len(srcPerm) == 0 {
+			st, err := s.prepareDirectTemp(ctx, text, parameterTypes)
+			return st, true, err
+		}
+		if targetTemp && len(srcPerm) > 0 {
+			st, err := s.prepareHybridInsertToTemp(ctx, text, parsed, parameterTypes)
+			return st, true, err
+		}
+		if !targetTemp && len(srcTemp) > 0 {
+			st, err := s.prepareHybridInsertToPerm(ctx, text, parsed, parameterTypes)
+			return st, true, err
+		}
+		return nil, false, nil
+
+	case sqlast.KindUpdate:
+		if parsed.Update == nil {
+			return nil, false, nil
+		}
+		targetTemp := s.isTempTableRef(parsed.Update.Table)
+		if !targetTemp {
+			return nil, false, nil
+		}
+		_, fltPerm := s.partitionSelectRefs(parsed.Update.Filter)
+		if len(fltPerm) == 0 {
+			st, err := s.prepareDirectTemp(ctx, text, parameterTypes)
+			return st, true, err
+		}
+		return nil, true, sqlast.NewFeatureNotSupportedError(text, 0, "UPDATE on a temporary table referencing permanent cluster tables is not supported")
+
+	case sqlast.KindDelete:
+		if parsed.Delete == nil {
+			return nil, false, nil
+		}
+		targetTemp := s.isTempTableRef(parsed.Delete.Table)
+		if !targetTemp {
+			return nil, false, nil
+		}
+		_, fltPerm := s.partitionSelectRefs(parsed.Delete.Filter)
+		if len(fltPerm) == 0 {
+			st, err := s.prepareDirectTemp(ctx, text, parameterTypes)
+			return st, true, err
+		}
+		return nil, true, sqlast.NewFeatureNotSupportedError(text, 0, "DELETE on a temporary table referencing permanent cluster tables is not supported")
+
+	case sqlast.KindSelect:
+		if parsed.Select == nil {
+			return nil, false, nil
+		}
+		tempRefs, permRefs := s.partitionSelectRefs(parsed.Select)
+		if len(tempRefs) == 0 {
+			return nil, false, nil
+		}
+		if len(permRefs) == 0 {
+			st, err := s.prepareDirectTemp(ctx, text, parameterTypes)
+			return st, true, err
+		}
+		st, err := s.prepareHybridSelect(ctx, text, parsed, tempRefs, permRefs, queryParameterTypes)
+		return st, true, err
+	}
+	return nil, false, nil
+}
+
+// --- 1. Direct Session-Private Temp Statement --------------------------------
+
+type gatewayTempDirectStatement struct {
+	session  *postgresSession
+	prepared *driver.Prepared
+	closed   bool
+}
+
+func (s *postgresSession) prepareDirectTemp(
+	ctx context.Context,
+	text string,
+	parameterTypes []driver.ParamType,
+) (pgwire.BackendStatement, error) {
+	ts, err := s.ensureTempSession(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var prep *driver.Prepared
+	if len(parameterTypes) != 0 {
+		prep, err = ts.PrepareWithParameterTypes(ctx, text, parameterTypes)
+	} else {
+		prep, err = ts.Prepare(ctx, text)
+	}
+	if err != nil {
+		return nil, err
+	}
+	st := &gatewayTempDirectStatement{session: s, prepared: prep}
+	s.statements[st] = struct{}{}
+	return st, nil
+}
+
+func (p *gatewayTempDirectStatement) Kind() sqlast.Kind { return p.prepared.Kind() }
+func (p *gatewayTempDirectStatement) ReturnsRows() bool { return p.prepared.ReturnsRows() }
+func (p *gatewayTempDirectStatement) NumParams() int    { return p.prepared.NumParams() }
+func (p *gatewayTempDirectStatement) ParamKind(i int) driver.ParamKind {
+	return p.prepared.ParamKind(i)
+}
+func (p *gatewayTempDirectStatement) ParamPosition(i int) int { return p.prepared.ParamPosition(i) }
+func (p *gatewayTempDirectStatement) ParamType(i int) driver.ParamType {
+	return p.prepared.ParamType(i)
+}
+func (p *gatewayTempDirectStatement) ParamTypePosition(i int) int {
+	return p.prepared.ParamTypePosition(i)
+}
+func (p *gatewayTempDirectStatement) ParamTypeTargetDefault(i int) bool {
+	return p.prepared.ParamTypeTargetDefault(i)
+}
+func (p *gatewayTempDirectStatement) Columns() []string { return p.prepared.Columns() }
+func (p *gatewayTempDirectStatement) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
+	return p.prepared.AppendSchema(dst)
+}
+func (p *gatewayTempDirectStatement) SessionLocal() bool     { return true }
+func (p *gatewayTempDirectStatement) ReusableForParse() bool { return false }
+
+func (p *gatewayTempDirectStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {
+	s := p.session
+	if s.state == driver.SessionClosed {
+		return driver.Result{}, driver.ErrSessionClosed
+	}
+	if s.state == driver.SessionFailedTransaction {
+		return driver.Result{}, driver.ErrTransactionFailed
+	}
+	if s.distTx != nil && s.distTx.Expired() {
+		return driver.Result{}, distributedtxn.ErrTransactionExpired
+	}
+	before := s.tempCatalogEpoch()
+	res, err := p.prepared.Exec(ctx, args)
+	if s.tempCatalogEpoch() != before {
+		s.invalidateCachesOnTempChange()
+	}
+	return res, err
+}
+
+func (p *gatewayTempDirectStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) error {
+	s := p.session
+	if s.state == driver.SessionClosed {
+		return driver.ErrSessionClosed
+	}
+	if s.state == driver.SessionFailedTransaction {
+		return driver.ErrTransactionFailed
+	}
+	if s.distTx != nil && s.distTx.Expired() {
+		return distributedtxn.ErrTransactionExpired
+	}
+	before := s.tempCatalogEpoch()
+	cur, err := p.prepared.Query(ctx, args)
+	if s.tempCatalogEpoch() != before {
+		s.invalidateCachesOnTempChange()
+	}
+	if err != nil {
+		return err
+	}
+	if err := rows.SetMaterialized(cur.Snapshot(), cur.Close); err != nil {
+		_ = cur.Close()
+		return err
+	}
+	return nil
+}
+
+func (p *gatewayTempDirectStatement) Close() error {
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	delete(p.session.statements, p)
+	if p.prepared != nil {
+		err := p.prepared.Close()
+		p.prepared = nil
+		return err
+	}
+	return nil
+}
+
+// --- 2. Hybrid SELECT (JOIN / Subquery / CTE across RF3 perm + temp) ---------
+
+type gatewayHybridSelectStatement struct {
+	session    *postgresSession
+	compiled   *query.Statement
+	tree       *sqlast.SelectStmt
+	tempRefs   []string
+	permRefs   []string
+	explain    bool
+	analyze    bool
+	paramTypes []driver.ParamType
+	closed     bool
+}
+
+func (s *postgresSession) prepareHybridSelect(
+	ctx context.Context,
+	text string,
+	parsed *sqlast.Statement,
+	tempRefs, permRefs []string,
+	queryParameterTypes []query.ParameterType,
+) (pgwire.BackendStatement, error) {
+	if err := s.requireCapability(serviceauthz.CapabilityDataRead); err != nil {
+		return nil, err
+	}
+	// Validate explicit pg_temp references exist.
+	for _, ref := range tempRefs {
+		if s.tempSession == nil || !s.tempSession.HasTempTable(ref) {
+			return nil, fmt.Errorf("%w: %q", driver.ErrTableNotFound, ref)
+		}
+	}
+	// Validate permanent cluster tables exist in catalog (refreshing on miss).
+	if err := s.validatePermanentTablesExist(ctx, permRefs); err != nil {
+		return nil, err
+	}
+	tree := parsed.Select
+	var compiled *query.Statement
+	var err error
+	if len(queryParameterTypes) == 0 {
+		compiled, err = query.PrepareParsedStatement(text, tree)
+	} else {
+		compiled, err = query.PrepareParsedStatementWithParameterTypes(text, tree, queryParameterTypes)
+	}
+	if err != nil {
+		return nil, err
+	}
+	st := &gatewayHybridSelectStatement{
+		session:    s,
+		compiled:   compiled,
+		tree:       tree,
+		tempRefs:   tempRefs,
+		permRefs:   permRefs,
+		explain:    parsed.Explain,
+		analyze:    parsed.Analyze,
+		paramTypes: postgresSelectParameterTypes(compiled),
+	}
+	s.statements[st] = struct{}{}
+	return st, nil
+}
+
+func (s *postgresSession) validatePermanentTablesExist(ctx context.Context, permRefs []string) error {
+	if s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
+		return ErrNoCatalog
+	}
+	check := func(snap *Snapshot) error {
+		if snap == nil {
+			return ErrNoCatalog
+		}
+		for _, tbl := range permRefs {
+			if _, _, _, ok := snap.plannerTableFor(tbl); !ok {
+				return &PlanError{
+					Table:  tbl,
+					Reason: "no placement in pinned catalog generation",
+					cause:  ErrTableNotPlaced,
+				}
+			}
+		}
+		return nil
+	}
+	snap := s.backend.Executor.catalog.Current()
+	err := check(snap)
+	if err == nil || !errors.Is(err, ErrTableNotPlaced) {
+		return err
+	}
+	staleGen := snap.Generation()
+	profile := s.backend.Executor.profileFor(ClassInteractive)
+	opctx, cancel := context.WithTimeout(ctx, profile.GlobalDeadline)
+	defer cancel()
+	if refreshErr := s.backend.Executor.refreshAfterCatalogMiss(opctx, staleGen); refreshErr != nil {
+		return preserveCatalogMiss(err, refreshErr)
+	}
+	return check(s.backend.Executor.catalog.Current())
+}
+
+func (p *gatewayHybridSelectStatement) Kind() sqlast.Kind { return sqlast.KindSelect }
+func (p *gatewayHybridSelectStatement) ReturnsRows() bool { return true }
+func (p *gatewayHybridSelectStatement) NumParams() int    { return p.compiled.NumParams() }
+func (p *gatewayHybridSelectStatement) ParamKind(i int) driver.ParamKind {
+	if i < 0 || i >= p.NumParams() {
+		return driver.ParamInvalid
+	}
+	return driver.ParamScalar
+}
+func (p *gatewayHybridSelectStatement) ParamPosition(int) int { return 0 }
+func (p *gatewayHybridSelectStatement) ParamType(i int) driver.ParamType {
+	if p == nil || p.compiled == nil || i < 0 || i >= p.NumParams() {
+		return driver.ParamTypeInvalid
+	}
+	if i >= len(p.paramTypes) {
+		return driver.ParamTypeUnspecified
+	}
+	return p.paramTypes[i]
+}
+func (p *gatewayHybridSelectStatement) ParamTypePosition(i int) int {
+	if p == nil || p.compiled == nil {
+		return -1
+	}
+	return p.compiled.ParameterTypePosition(i)
+}
+func (p *gatewayHybridSelectStatement) ParamTypeTargetDefault(i int) bool {
+	return p != nil && p.compiled != nil && p.compiled.ParameterTypeTargetDefault(i)
+}
+func (p *gatewayHybridSelectStatement) Columns() []string {
+	if p.explain {
+		return []string{"QUERY PLAN"}
+	}
+	return p.compiled.Columns()
+}
+func (p *gatewayHybridSelectStatement) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
+	if p.explain {
+		return append(dst, query.OutputColumn{
+			Header:         "QUERY PLAN",
+			Type:           query.TypeString,
+			Representation: query.OutputSQLText,
+		})
+	}
+	return p.compiled.AppendSchema(dst)
+}
+func (p *gatewayHybridSelectStatement) SessionLocal() bool     { return true }
+func (p *gatewayHybridSelectStatement) ReusableForParse() bool { return false }
+func (p *gatewayHybridSelectStatement) Exec(context.Context, []any) (driver.Result, error) {
+	return driver.Result{}, ErrExecRequiresMutation
+}
+func (p *gatewayHybridSelectStatement) Close() error {
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	if p.compiled != nil {
+		p.compiled.Release()
+		p.compiled = nil
+	}
+	delete(p.session.statements, p)
+	return nil
+}
+
+func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) (err error) {
+	s := p.session
+	if s.state == driver.SessionClosed {
+		return driver.ErrSessionClosed
+	}
+	if s.state == driver.SessionFailedTransaction {
+		return driver.ErrTransactionFailed
+	}
+	if s.distTx != nil && s.distTx.Expired() {
+		return distributedtxn.ErrTransactionExpired
+	}
+	if s.flag.Canceled() {
+		return query.ErrCanceled
+	}
+	if s.activeRole != "" && len(p.permRefs) > 0 {
+		checks := make([]driver.RBACRequirement, len(p.permRefs))
+		for i, tbl := range p.permRefs {
+			checks[i] = driver.RBACRequirement{Table: tbl, Priv: uint8(sqlast.PrivSelect)}
+		}
+		if err := s.checkSelectRBAC(ctx, checks); err != nil {
+			return err
+		}
+	}
+	ctx, err = s.beginStatement(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = s.statementError(err)
+		s.endStatement()
+	}()
+
+	if p.explain && !p.analyze {
+		plan, planErr := p.compiled.ExplainBoundWith(args, query.ExplainOptions{})
+		if planErr != nil {
+			return planErr
+		}
+		return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
+	}
+
+	started := time.Now()
+	var hybridDB store.Database
+	for _, tempRef := range p.tempRefs {
+		docs, ok := s.tempSession.TempTableDocs(tempRef)
+		if !ok {
+			return fmt.Errorf("%w: %q", driver.ErrTableNotFound, tempRef)
+		}
+		col, cErr := hybridDB.CreateCollection(tempRef, store.Options{})
+		if cErr != nil {
+			return cErr
+		}
+		for i, doc := range docs {
+			if _, putErr := col.Put(fmt.Sprintf("__t_%020d", i+1), doc); putErr != nil {
+				return putErr
+			}
+		}
+	}
+
+	for _, permRef := range p.permRefs {
+		docs, fetchErr := s.fetchPermanentTableDocs(ctx, permRef)
+		if fetchErr != nil {
+			return fetchErr
+		}
+		col, cErr := hybridDB.CreateCollection(permRef, store.Options{})
+		if cErr != nil {
+			return cErr
+		}
+		for i, doc := range docs {
+			if _, putErr := col.Put(fmt.Sprintf("__p_%020d", i+1), doc); putErr != nil {
+				return putErr
+			}
+		}
+	}
+
+	driving := p.compiled.Collection()
+	if driving == "" {
+		if len(p.permRefs) > 0 {
+			driving = p.permRefs[0]
+		} else if len(p.tempRefs) > 0 {
+			driving = p.tempRefs[0]
+		}
+	}
+	exec := &query.Exec{Options: query.ExecOptions{
+		Cancel:            s.flag,
+		Memory:            s.statementMemory(),
+		ResultRows:        s.rows,
+		ResultBytes:       s.bytes,
+		IntermediateBytes: s.intermediate,
+		Sequences:         s.sequenceSession(),
+	}}
+	cursor, runErr := p.compiled.RunInto(exec, query.FromDatabase(hybridDB.Snapshot(), driving), args)
+	if runErr != nil {
+		exec.Release()
+		return runErr
+	}
+	if p.explain && p.analyze {
+		returned := 0
+		for cursor.Next() {
+			returned++
+		}
+		stats := exec.Stats
+		exec.Release()
+		plan, planErr := p.compiled.ExplainAnalyze(query.ExplainOptions{}, query.ExplainAnalysis{
+			ElapsedNanoseconds: time.Since(started).Nanoseconds(),
+			Rows:               returned,
+			ActualAccessPath:   "hybrid-temp-cluster-join",
+			Stats:              stats,
+		})
+		if planErr != nil {
+			return planErr
+		}
+		return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
+	}
+	if setErr := rows.SetMaterialized(cursor, func() error { exec.Release(); return nil }); setErr != nil {
+		exec.Release()
+		return setErr
+	}
+	return nil
+}
+
+// fetchPermanentTableDocs reads every visible JSON document of a permanent RF3
+// cluster table, respecting any active interactive DistributedTxSession
+// snapshot/write-set or the session's standalone read profile.
+func (s *postgresSession) fetchPermanentTableDocs(ctx context.Context, tableName string) ([][]byte, error) {
+	scanSQL := `SELECT "$doc" FROM ` + quoteSQLIdentifier(tableName)
+	var docs [][]byte
+	var totalBytes int64
+	budget := s.intermediate
+	if budget == 0 {
+		budget = query.DefaultIntermediateBytes
+	}
+	admit := func(doc []byte) error {
+		if budget > 0 {
+			totalBytes += int64(len(doc)) + 64
+			if totalBytes > budget {
+				return &query.IntermediateBudgetError{
+					Resource: "hybrid cluster temporary table join materialization",
+					Bytes:    totalBytes,
+					Limit:    budget,
+				}
+			}
+		}
+		return nil
+	}
+
+	if s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil) {
+		var parser sqlast.Parser
+		var parsed sqlast.Statement
+		if err := parser.ParseStatement(&parsed, scanSQL); err != nil {
+			return nil, err
+		}
+		compiled, err := query.PrepareParsedStatement(scanSQL, parsed.Select)
+		if err != nil {
+			return nil, err
+		}
+		defer compiled.Release()
+
+		dtx := s.distTx
+		ephemeral := false
+		if dtx == nil {
+			var beginErr error
+			dtx, beginErr = s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{ReadOnly: true})
+			if beginErr != nil {
+				return nil, beginErr
+			}
+			ephemeral = true
+		}
+		execOpts := query.ExecOptions{
+			Cancel:            s.flag,
+			Memory:            s.statementMemory(),
+			ResultRows:        s.rows,
+			ResultBytes:       s.bytes,
+			IntermediateBytes: s.intermediate,
+			Sequences:         s.sequenceSession(),
+		}
+		cur, release, qErr := dtx.QueryPrepared(ctx, compiled, parsed.Select, nil, execOpts)
+		if ephemeral {
+			_ = dtx.Rollback(ctx)
+		}
+		if qErr != nil {
+			return nil, qErr
+		}
+		if release != nil {
+			defer func() { _ = release() }()
+		}
+		for cur.Next() {
+			cell := cur.Cell(0)
+			if cell.IsNull() {
+				continue
+			}
+			raw := append([]byte(nil), cell.JSON()...)
+			if err := admit(raw); err != nil {
+				return nil, err
+			}
+			docs = append(docs, raw)
+		}
+		return docs, nil
+	}
+
+	res, err := s.backend.Executor.queryForMutation(ctx, Query{
+		SQL:   scanSQL,
+		Class: ClassBatch,
+	})
+	if err != nil {
+		return nil, postgresReadFailure(ctx, err)
+	}
+	for _, row := range res.Rows {
+		if len(row) == 0 || row[0].Null {
+			continue
+		}
+		raw := append([]byte(nil), row[0].Bytes...)
+		if err := admit(raw); err != nil {
+			return nil, err
+		}
+		docs = append(docs, raw)
+	}
+	return docs, nil
+}
+
+// --- 3. Hybrid INSERT INTO perm SELECT ... FROM temp (Staging ETL) -----------
+
+type gatewayHybridInsertStatement struct {
+	session          *postgresSession
+	text             string
+	targetTable      string
+	targetIsTemp     bool
+	insertColumns    []string
+	sourceSQL        string
+	sourceStmt       pgwire.BackendStatement
+	onConflictClause string
+	returningClause  string
+	returningStmt    *query.Statement
+	params           int
+	closed           bool
+}
+
+func (s *postgresSession) prepareHybridInsertToPerm(
+	ctx context.Context,
+	text string,
+	parsed *sqlast.Statement,
+	parameterTypes []driver.ParamType,
+) (pgwire.BackendStatement, error) {
+	if err := s.requireCapability(serviceauthz.CapabilityDataWrite); err != nil {
+		return nil, err
+	}
+	if err := s.requireCapability(serviceauthz.CapabilityDataRead); err != nil {
+		return nil, err
+	}
+	if err := s.validatePermanentTablesExist(ctx, []string{parsed.Insert.Table}); err != nil {
+		return nil, err
+	}
+	return s.buildHybridInsertStatement(ctx, text, parsed, parameterTypes, false)
+}
+
+func (s *postgresSession) prepareHybridInsertToTemp(
+	ctx context.Context,
+	text string,
+	parsed *sqlast.Statement,
+	parameterTypes []driver.ParamType,
+) (pgwire.BackendStatement, error) {
+	if err := s.requireCapability(serviceauthz.CapabilityDataRead); err != nil {
+		return nil, err
+	}
+	if s.tempSession == nil || !s.tempSession.HasTempTable(parsed.Insert.Table) {
+		return nil, fmt.Errorf("%w: %q", driver.ErrTableNotFound, parsed.Insert.Table)
+	}
+	return s.buildHybridInsertStatement(ctx, text, parsed, parameterTypes, true)
+}
+
+func (s *postgresSession) buildHybridInsertStatement(
+	ctx context.Context,
+	text string,
+	parsed *sqlast.Statement,
+	parameterTypes []driver.ParamType,
+	targetIsTemp bool,
+) (pgwire.BackendStatement, error) {
+	ins := parsed.Insert
+	sourceSQL, err := extractInsertSelectSource(text, ins)
+	if err != nil {
+		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "INSERT ... SELECT source could not be extracted")
+	}
+	srcStmt, err := s.prepare(ctx, sourceSQL, parameterTypes)
+	if err != nil {
+		return nil, err
+	}
+	var retStmt *query.Statement
+	if parsed.ReturnsRows() {
+		retStmt, err = query.PrepareParsedStatement(text, statementReturningSelect(parsed))
+		if err != nil {
+			_ = srcStmt.Close()
+			return nil, err
+		}
+	}
+	var insertCols []string
+	if len(ins.Columns) > 0 {
+		insertCols = make([]string, len(ins.Columns))
+		for i, c := range ins.Columns {
+			insertCols[i] = strings.Clone(c.Spec())
+		}
+	}
+	var onConflictClause, returningClause string
+	if ins.Returning != nil {
+		if retIdx := findTopLevelKeyword(strings.ToUpper(text[ins.SourcePos:]), "RETURNING"); retIdx >= 0 {
+			returningClause = strings.TrimSuffix(strings.TrimSpace(text[ins.SourcePos+retIdx:]), ";")
+		}
+	}
+	if ins.OnConflictPos > 0 && ins.OnConflictPos < len(text) {
+		end := len(text)
+		if ins.Returning != nil {
+			if retIdx := findTopLevelKeyword(strings.ToUpper(text[ins.OnConflictPos:]), "RETURNING"); retIdx >= 0 {
+				end = ins.OnConflictPos + retIdx
+			}
+		}
+		onConflictClause = strings.TrimSuffix(strings.TrimSpace(text[ins.OnConflictPos:end]), ";")
+	}
+
+	st := &gatewayHybridInsertStatement{
+		session:          s,
+		text:             text,
+		targetTable:      ins.Table,
+		targetIsTemp:     targetIsTemp,
+		insertColumns:    insertCols,
+		sourceSQL:        sourceSQL,
+		sourceStmt:       srcStmt,
+		onConflictClause: onConflictClause,
+		returningClause:  returningClause,
+		returningStmt:    retStmt,
+		params:           parsed.Params(),
+	}
+	s.statements[st] = struct{}{}
+	return st, nil
+}
+
+func (p *gatewayHybridInsertStatement) Kind() sqlast.Kind { return sqlast.KindInsert }
+func (p *gatewayHybridInsertStatement) ReturnsRows() bool { return p.returningStmt != nil }
+func (p *gatewayHybridInsertStatement) NumParams() int    { return p.params }
+func (p *gatewayHybridInsertStatement) ParamKind(i int) driver.ParamKind {
+	if i < 0 || i >= p.params {
+		return driver.ParamInvalid
+	}
+	return p.sourceStmt.ParamKind(i)
+}
+func (p *gatewayHybridInsertStatement) ParamPosition(i int) int { return p.sourceStmt.ParamPosition(i) }
+func (p *gatewayHybridInsertStatement) Columns() []string {
+	if p.returningStmt == nil {
+		return nil
+	}
+	return p.returningStmt.Columns()
+}
+func (p *gatewayHybridInsertStatement) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
+	if p.returningStmt == nil {
+		return dst
+	}
+	return p.returningStmt.AppendSchema(dst)
+}
+func (p *gatewayHybridInsertStatement) SessionLocal() bool     { return true }
+func (p *gatewayHybridInsertStatement) ReusableForParse() bool { return false }
+func (p *gatewayHybridInsertStatement) Close() error {
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	if p.sourceStmt != nil {
+		_ = p.sourceStmt.Close()
+		p.sourceStmt = nil
+	}
+	if p.returningStmt != nil {
+		p.returningStmt.Release()
+		p.returningStmt = nil
+	}
+	delete(p.session.statements, p)
+	return nil
+}
+
+func (p *gatewayHybridInsertStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {
+	if p.returningStmt != nil {
+		return driver.Result{}, errors.New("gateway: INSERT RETURNING returns rows; use QueryInto")
+	}
+	return p.run(ctx, args, nil)
+}
+
+func (p *gatewayHybridInsertStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) error {
+	if p.returningStmt == nil {
+		return errors.New("gateway: INSERT returns no rows; use Exec")
+	}
+	_, err := p.run(ctx, args, rows)
+	return err
+}
+
+func (p *gatewayHybridInsertStatement) run(ctx context.Context, args []any, retRows *pgwire.BackendRows) (driver.Result, error) {
+	s := p.session
+	if s.state == driver.SessionClosed {
+		return driver.Result{}, driver.ErrSessionClosed
+	}
+	if s.state == driver.SessionFailedTransaction {
+		return driver.Result{}, driver.ErrTransactionFailed
+	}
+	if s.distTx != nil && s.distTx.Expired() {
+		return driver.Result{}, distributedtxn.ErrTransactionExpired
+	}
+
+	var srcRows pgwire.BackendRows
+	if err := p.sourceStmt.QueryInto(ctx, args, &srcRows); err != nil {
+		return driver.Result{}, err
+	}
+	srcCols := p.sourceStmt.Columns()
+	ncols := len(srcCols)
+	if len(p.insertColumns) > 0 && ncols != len(p.insertColumns) {
+		_ = srcRows.Close()
+		return driver.Result{}, fmt.Errorf("gateway: INSERT column count (%d) does not match SELECT column count (%d)", len(p.insertColumns), ncols)
+	}
+	wholeDoc := len(p.insertColumns) == 0 && ncols == 1 && srcCols[0] == sqlast.DocumentColumn
+	var collected [][]any
+	for srcRows.Next() {
+		row := make([]any, ncols)
+		for ci := 0; ci < ncols; ci++ {
+			val, err := queryCellToDriverArg(srcRows.Cell(ci), wholeDoc)
+			if err != nil {
+				_ = srcRows.Close()
+				return driver.Result{}, err
+			}
+			row[ci] = val
+		}
+		collected = append(collected, row)
+	}
+	if err := srcRows.Close(); err != nil {
+		return driver.Result{}, err
+	}
+
+	if len(collected) == 0 {
+		if retRows != nil {
+			empty := &query.Result{Columns: make([]query.ResultColumn, len(p.returningStmt.Columns()))}
+			for i, col := range p.returningStmt.Columns() {
+				empty.Columns[i] = query.ResultColumn{Header: col}
+			}
+			cur, err := query.NewResultCursor(empty)
+			if err != nil {
+				return driver.Result{}, err
+			}
+			if err := retRows.SetMaterialized(cur, nil); err != nil {
+				return driver.Result{}, err
+			}
+		}
+		return driver.Result{RowsAffected: 0}, nil
+	}
+
+	// Build parameterized INSERT INTO target [(cols...)] VALUES (...), ...
+	var sb strings.Builder
+	sb.WriteString("INSERT INTO ")
+	sb.WriteString(formatGatewayTableRef(p.targetTable))
+	if len(p.insertColumns) > 0 {
+		sb.WriteString(" (")
+		for i, col := range p.insertColumns {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(quoteSQLIdentifier(col))
+		}
+		sb.WriteByte(')')
+	}
+	sb.WriteString(" VALUES ")
+	flatArgs := make([]any, 0, len(collected)*ncols)
+	for ri, row := range collected {
+		if ri > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteByte('(')
+		for ci := range row {
+			if ci > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteByte('?')
+			flatArgs = append(flatArgs, row[ci])
+		}
+		sb.WriteByte(')')
+	}
+	if p.onConflictClause != "" {
+		sb.WriteByte(' ')
+		sb.WriteString(p.onConflictClause)
+	}
+	if p.returningClause != "" {
+		sb.WriteByte(' ')
+		sb.WriteString(p.returningClause)
+	}
+
+	builtSQL := sb.String()
+	var targetStmt pgwire.BackendStatement
+	var err error
+	if p.targetIsTemp {
+		targetStmt, err = s.prepareDirectTemp(ctx, builtSQL, nil)
+	} else {
+		targetStmt, err = s.prepare(ctx, builtSQL, nil)
+	}
+	if err != nil {
+		return driver.Result{}, err
+	}
+	defer targetStmt.Close()
+
+	if retRows != nil {
+		if err := targetStmt.QueryInto(ctx, flatArgs, retRows); err != nil {
+			return driver.Result{}, err
+		}
+		return driver.Result{RowsAffected: int64(len(collected))}, nil
+	}
+	return targetStmt.Exec(ctx, flatArgs)
+}
+
+// --- 4. Hybrid CREATE TEMP TABLE ... AS SELECT ... FROM perm -----------------
+
+type gatewayHybridTempCTASStatement struct {
+	session    *postgresSession
+	ct         *sqlast.CreateTableStmt
+	sourceStmt pgwire.BackendStatement
+	params     int
+	closed     bool
+}
+
+func (s *postgresSession) prepareHybridTempCTAS(
+	ctx context.Context,
+	text string,
+	ct *sqlast.CreateTableStmt,
+	parameterTypes []driver.ParamType,
+) (pgwire.BackendStatement, error) {
+	if err := s.requireCapability(serviceauthz.CapabilityDataRead); err != nil {
+		return nil, err
+	}
+	if ct == nil || ct.AsQuerySQL == "" {
+		return nil, errors.New("gateway: CREATE TEMP TABLE AS requires a SELECT query")
+	}
+	srcStmt, err := s.prepare(ctx, ct.AsQuerySQL, parameterTypes)
+	if err != nil {
+		return nil, err
+	}
+	ctCopy := *ct
+	ctCopy.Table = strings.Clone(ct.Table)
+	ctCopy.AsQuerySQL = strings.Clone(ct.AsQuerySQL)
+	st := &gatewayHybridTempCTASStatement{
+		session:    s,
+		ct:         &ctCopy,
+		sourceStmt: srcStmt,
+		params:     srcStmt.NumParams(),
+	}
+	s.statements[st] = struct{}{}
+	return st, nil
+}
+
+func (p *gatewayHybridTempCTASStatement) Kind() sqlast.Kind { return sqlast.KindCreateTable }
+func (p *gatewayHybridTempCTASStatement) ReturnsRows() bool { return false }
+func (p *gatewayHybridTempCTASStatement) NumParams() int    { return p.params }
+func (p *gatewayHybridTempCTASStatement) ParamKind(i int) driver.ParamKind {
+	return p.sourceStmt.ParamKind(i)
+}
+func (p *gatewayHybridTempCTASStatement) ParamPosition(i int) int {
+	return p.sourceStmt.ParamPosition(i)
+}
+func (p *gatewayHybridTempCTASStatement) Columns() []string { return nil }
+func (p *gatewayHybridTempCTASStatement) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
+	return dst
+}
+func (p *gatewayHybridTempCTASStatement) SessionLocal() bool     { return true }
+func (p *gatewayHybridTempCTASStatement) ReusableForParse() bool { return false }
+func (p *gatewayHybridTempCTASStatement) QueryInto(context.Context, []any, *pgwire.BackendRows) error {
+	return errors.New("gateway: CREATE TEMP TABLE AS returns no rows; use Exec")
+}
+func (p *gatewayHybridTempCTASStatement) Close() error {
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	if p.sourceStmt != nil {
+		_ = p.sourceStmt.Close()
+		p.sourceStmt = nil
+	}
+	delete(p.session.statements, p)
+	return nil
+}
+
+func (p *gatewayHybridTempCTASStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {
+	s := p.session
+	if s.state == driver.SessionClosed {
+		return driver.Result{}, driver.ErrSessionClosed
+	}
+	if s.state == driver.SessionFailedTransaction {
+		return driver.Result{}, driver.ErrTransactionFailed
+	}
+	if s.txReadOnly && s.state == driver.SessionInTransaction {
+		return driver.Result{}, driver.ErrReadOnlyTransaction
+	}
+	ts, err := s.ensureTempSession(ctx)
+	if err != nil {
+		return driver.Result{}, err
+	}
+	if ts.HasTempTable(p.ct.Table) {
+		if p.ct.IfNotExists {
+			return driver.Result{}, nil
+		}
+		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableExists, p.ct.Table)
+	}
+
+	var srcRows pgwire.BackendRows
+	if err := p.sourceStmt.QueryInto(ctx, args, &srcRows); err != nil {
+		return driver.Result{}, err
+	}
+	cols := p.sourceStmt.Columns()
+	if len(cols) == 0 {
+		_ = srcRows.Close()
+		return driver.Result{}, errors.New("gateway: CREATE TEMP TABLE AS SELECT produced no columns")
+	}
+	wholeDoc := len(cols) == 1 && cols[0] == sqlast.DocumentColumn
+	var collected [][]any
+	for srcRows.Next() {
+		row := make([]any, len(cols))
+		for ci := range cols {
+			val, vErr := queryCellToDriverArg(srcRows.Cell(ci), wholeDoc)
+			if vErr != nil {
+				_ = srcRows.Close()
+				return driver.Result{}, vErr
+			}
+			row[ci] = val
+		}
+		collected = append(collected, row)
+	}
+	if err := srcRows.Close(); err != nil {
+		return driver.Result{}, err
+	}
+
+	// Build CREATE TEMP TABLE statement. If autocommit & ON COMMIT DROP,
+	// apply directly (no rows survive anyway).
+	var createSB strings.Builder
+	createSB.WriteString("CREATE TEMP TABLE ")
+	if p.ct.IfNotExists {
+		createSB.WriteString("IF NOT EXISTS ")
+	}
+	createSB.WriteString(quoteSQLIdentifier(p.ct.Table))
+	if !wholeDoc {
+		createSB.WriteString(" (")
+		for i, col := range cols {
+			if i > 0 {
+				createSB.WriteString(", ")
+			}
+			createSB.WriteString(quoteSQLIdentifier(col))
+			createSB.WriteString(" ANY")
+		}
+		createSB.WriteByte(')')
+	}
+	if p.ct.OnCommit != sqlast.OnCommitPreserveRows {
+		createSB.WriteString(" ON COMMIT ")
+		createSB.WriteString(p.ct.OnCommit.String())
+	}
+
+	createPrep, err := ts.Prepare(ctx, createSB.String())
+	if err != nil {
+		return driver.Result{}, err
+	}
+	_, err = createPrep.Exec(ctx, nil)
+	_ = createPrep.Close()
+	if err != nil {
+		return driver.Result{}, err
+	}
+	s.invalidateCachesOnTempChange()
+
+	if len(collected) == 0 || !ts.HasTempTable(p.ct.Table) {
+		return driver.Result{RowsAffected: int64(len(collected))}, nil
+	}
+
+	var insSB strings.Builder
+	insSB.WriteString("INSERT INTO ")
+	insSB.WriteString(quoteSQLIdentifier(p.ct.Table))
+	if !wholeDoc {
+		insSB.WriteString(" (")
+		for i, col := range cols {
+			if i > 0 {
+				insSB.WriteString(", ")
+			}
+			insSB.WriteString(quoteSQLIdentifier(col))
+		}
+		insSB.WriteByte(')')
+	}
+	insSB.WriteString(" VALUES ")
+	flatArgs := make([]any, 0, len(collected)*len(cols))
+	for ri, row := range collected {
+		if ri > 0 {
+			insSB.WriteString(", ")
+		}
+		insSB.WriteByte('(')
+		for ci := range row {
+			if ci > 0 {
+				insSB.WriteString(", ")
+			}
+			insSB.WriteByte('?')
+			flatArgs = append(flatArgs, row[ci])
+		}
+		insSB.WriteByte(')')
+	}
+	insPrep, err := ts.Prepare(ctx, insSB.String())
+	if err != nil {
+		return driver.Result{}, err
+	}
+	res, err := insPrep.Exec(ctx, flatArgs)
+	_ = insPrep.Close()
+	return res, err
+}
+
+func formatGatewayTableRef(name string) string {
+	if strings.HasPrefix(name, "pg_temp.") {
+		return "pg_temp." + quoteSQLIdentifier(strings.TrimPrefix(name, "pg_temp."))
+	}
+	return quoteSQLIdentifier(name)
+}
+
+func queryCellToDriverArg(cell query.Cell, wholeDoc bool) (any, error) {
+	if cell.IsNull() {
+		return nil, nil
+	}
+	if wholeDoc {
+		return append([]byte(nil), cell.JSON()...), nil
+	}
+	switch cell.Kind() {
+	case query.TypeNull:
+		return nil, nil
+	case query.TypeBool:
+		b, _ := cell.Bool()
+		return b, nil
+	case query.TypeNumber:
+		return query.Number(string(cell.JSON())), nil
+	case query.TypeString:
+		var s string
+		if err := vibejson.Unmarshal(cell.JSON(), &s); err != nil {
+			return nil, err
+		}
+		return s, nil
+	case query.TypeJSON:
+		return vibejson.RawValue{Src: append([]byte(nil), cell.JSON()...)}, nil
+	default:
+		return string(cell.JSON()), nil
+	}
+}
