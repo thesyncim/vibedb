@@ -12,6 +12,7 @@ import (
 
 const (
 	manifestFormatVersion = 1
+	maxBackupChainDepth   = 1024
 
 	prefixBlobs   = "blobs/sha256/"
 	prefixBackups = "backups/"
@@ -31,13 +32,20 @@ type BackupArtifact struct {
 	SizeBytes int64  `json:"size_bytes"`
 }
 
-// BaseBackupManifest describes a point-in-time base backup and its content-addressed artifacts.
-// Encoded and decoded exclusively via github.com/thesyncim/vibejson.
+// BaseBackupManifest describes a point-in-time base or incremental backup and
+// its content-addressed artifacts. Encoded and decoded exclusively via
+// github.com/thesyncim/vibejson.
 type BaseBackupManifest struct {
 	Version           int              `json:"version"`
 	BackupID          string           `json:"backup_id"`
 	BaseLSN           uint64           `json:"base_lsn"`
 	TimestampUnixNano int64            `json:"timestamp_unix_nano"`
+	BaseBackupID      string           `json:"base_backup_id,omitempty"`
+	ParentBackupID    string           `json:"parent_backup_id,omitempty"`
+	ChainDepth        uint32           `json:"chain_depth,omitempty"`
+	ReusedChunkCount  uint64           `json:"reused_chunk_count,omitempty"`
+	NewChunkCount     uint64           `json:"new_chunk_count,omitempty"`
+	SavedBytes        uint64           `json:"saved_bytes,omitempty"`
 	Artifacts         []BackupArtifact `json:"artifacts"`
 }
 
@@ -74,6 +82,28 @@ func validateManifest(m *BaseBackupManifest) error {
 	}
 	if err := validateBackupID(m.BackupID); err != nil {
 		return fmt.Errorf("%w: %v", ErrCorrupted, err)
+	}
+	if m.ChainDepth > maxBackupChainDepth {
+		return fmt.Errorf("%w: chain depth %d exceeds limit %d", ErrCorrupted, m.ChainDepth, maxBackupChainDepth)
+	}
+	if m.ChainDepth == 0 {
+		if m.BaseBackupID != "" || m.ParentBackupID != "" {
+			return fmt.Errorf("%w: full backup manifest must not set base/parent backup id", ErrCorrupted)
+		}
+	} else {
+		if err := validateBackupID(m.BaseBackupID); err != nil {
+			return fmt.Errorf("%w: invalid base_backup_id: %v", ErrCorrupted, err)
+		}
+		if err := validateBackupID(m.ParentBackupID); err != nil {
+			return fmt.Errorf("%w: invalid parent_backup_id: %v", ErrCorrupted, err)
+		}
+		if m.ParentBackupID == m.BackupID || m.BaseBackupID == m.BackupID {
+			return fmt.Errorf("%w: incremental backup %q cannot reference itself", ErrCorrupted, m.BackupID)
+		}
+		if m.ChainDepth == 1 && m.BaseBackupID != m.ParentBackupID {
+			return fmt.Errorf("%w: depth-1 incremental %q base_backup_id %q != parent_backup_id %q",
+				ErrCorrupted, m.BackupID, m.BaseBackupID, m.ParentBackupID)
+		}
 	}
 	seen := make(map[string]struct{}, len(m.Artifacts))
 	for _, art := range m.Artifacts {

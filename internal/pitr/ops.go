@@ -151,11 +151,17 @@ func parseEnvBool(key string) bool {
 	return v == "1" || v == "true" || v == "yes"
 }
 
-// BackupSummary describes a verified base backup in an archive.
+// BackupSummary describes a verified base or incremental backup in an archive.
 type BackupSummary struct {
 	BackupID          string `json:"backup_id"`
 	BaseLSN           uint64 `json:"base_lsn"`
 	TimestampUnixNano int64  `json:"timestamp_unix_nano"`
+	BaseBackupID      string `json:"base_backup_id,omitempty"`
+	ParentBackupID    string `json:"parent_backup_id,omitempty"`
+	ChainDepth        uint32 `json:"chain_depth,omitempty"`
+	ReusedChunkCount  uint64 `json:"reused_chunk_count,omitempty"`
+	NewChunkCount     uint64 `json:"new_chunk_count,omitempty"`
+	SavedBytes        uint64 `json:"saved_bytes,omitempty"`
 	ArtifactCount     int    `json:"artifact_count"`
 	TotalBytes        int64  `json:"total_bytes"`
 }
@@ -235,6 +241,18 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 	}
 	tracker := newContinuityTracker()
 
+	byID := make(map[string]*BaseBackupManifest, len(manifests))
+	for _, m := range manifests {
+		byID[m.manifest.BackupID] = m.manifest
+	}
+	for _, m := range manifests {
+		if m.manifest.ChainDepth > 0 {
+			if _, err := resolveManifestChainRoot(m.manifest, byID); err != nil {
+				return ArchiveStatus{}, err
+			}
+		}
+	}
+
 	verifiedBlobs := make(map[string]int64)
 	for _, m := range manifests {
 		if err := ctx.Err(); err != nil {
@@ -275,6 +293,12 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 			BackupID:          m.manifest.BackupID,
 			BaseLSN:           m.manifest.BaseLSN,
 			TimestampUnixNano: m.manifest.TimestampUnixNano,
+			BaseBackupID:      m.manifest.BaseBackupID,
+			ParentBackupID:    m.manifest.ParentBackupID,
+			ChainDepth:        m.manifest.ChainDepth,
+			ReusedChunkCount:  m.manifest.ReusedChunkCount,
+			NewChunkCount:     m.manifest.NewChunkCount,
+			SavedBytes:        m.manifest.SavedBytes,
 			ArtifactCount:     len(m.manifest.Artifacts),
 			TotalBytes:        backupBytes,
 		})

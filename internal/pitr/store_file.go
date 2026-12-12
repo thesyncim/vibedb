@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -126,6 +127,115 @@ func (f *FileStore) Get(ctx context.Context, key string) ([]byte, error) {
 		return nil, fmt.Errorf("pitr: read object %q: %w", key, err)
 	}
 	return data, nil
+}
+
+// Open implements StreamingObjectStore by returning an open read-only file
+// descriptor without buffering the object in memory.
+func (f *FileStore) Open(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, ObjectInfo{}, err
+	}
+	target, err := f.resolveKey(key)
+	if err != nil {
+		return nil, ObjectInfo{}, err
+	}
+	file, err := os.Open(target)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, ObjectInfo{}, ErrNotFound
+		}
+		return nil, ObjectInfo{}, fmt.Errorf("pitr: open object %q: %w", key, err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, ObjectInfo{}, fmt.Errorf("pitr: stat object %q: %w", key, err)
+	}
+	if info.IsDir() {
+		_ = file.Close()
+		return nil, ObjectInfo{}, ErrNotFound
+	}
+	return file, ObjectInfo{
+		Key:     key,
+		Size:    info.Size(),
+		ModTime: info.ModTime().UTC(),
+	}, nil
+}
+
+// ListTempFiles returns any orphaned partial upload temporary files (.pitr-tmp-*)
+// under the FileStore root.
+func (f *FileStore) ListTempFiles(ctx context.Context) ([]ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var results []ObjectInfo
+	err := filepath.WalkDir(f.root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, fs.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasPrefix(d.Name(), fileStoreTempPrefix) {
+			return nil
+		}
+		rel, err := filepath.Rel(f.root, path)
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		results = append(results, ObjectInfo{
+			Key:     filepath.ToSlash(rel),
+			Size:    info.Size(),
+			ModTime: info.ModTime().UTC(),
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("pitr: list temp files: %w", err)
+	}
+	sort.Slice(results, func(i, j int) bool { return results[i].Key < results[j].Key })
+	return results, nil
+}
+
+// SweepTempFiles removes orphaned partial upload temporary files (.pitr-tmp-*)
+// under the FileStore root and returns the deleted count and reclaimed bytes.
+func (f *FileStore) SweepTempFiles(ctx context.Context) (int, int64, error) {
+	temps, err := f.ListTempFiles(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	deleted := 0
+	var bytes int64
+	syncedDirs := make(map[string]struct{})
+	for _, tmp := range temps {
+		if err := ctx.Err(); err != nil {
+			return deleted, bytes, err
+		}
+		target := filepath.Join(f.root, filepath.FromSlash(tmp.Key))
+		if err := os.Remove(target); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return deleted, bytes, fmt.Errorf("pitr: remove temp file %q: %w", tmp.Key, err)
+		}
+		deleted++
+		bytes += tmp.Size
+		syncedDirs[filepath.Dir(target)] = struct{}{}
+	}
+	for dir := range syncedDirs {
+		_ = syncDir(dir)
+	}
+	return deleted, bytes, nil
 }
 
 func (f *FileStore) Head(ctx context.Context, key string) (ObjectInfo, error) {

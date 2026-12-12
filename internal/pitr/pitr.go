@@ -11,10 +11,20 @@ import (
 	"time"
 )
 
-// Archiver manages continuous archiving of base backups and chained WAL segments
-// into an ObjectStore.
+// ArchiverOptions configures concurrency, bandwidth throttling, and transient
+// I/O retries on a PITR Archiver.
+type ArchiverOptions struct {
+	MaxConcurrency int
+	BytesPerSecond int64
+	BurstBytes     int64
+	Retry          RetryPolicy
+}
+
+// Archiver manages continuous archiving of base/incremental backups and chained
+// WAL segments into an ObjectStore.
 type Archiver struct {
-	store ObjectStore
+	store          ObjectStore
+	maxConcurrency int
 
 	mu               sync.Mutex
 	initialized      bool
@@ -27,7 +37,33 @@ type Archiver struct {
 // NewArchiver creates a new Archiver backed by store.
 func NewArchiver(store ObjectStore) *Archiver {
 	return &Archiver{
-		store: store,
+		store:          store,
+		maxConcurrency: 1,
+	}
+}
+
+// NewArchiverWithOptions creates an Archiver backed by store with optional
+// concurrency limits, bandwidth throttling, and transient-error retries.
+func NewArchiverWithOptions(store ObjectStore, opts ArchiverOptions) *Archiver {
+	wrapped := store
+	if store != nil && (opts.BytesPerSecond > 0 || opts.Retry.MaxAttempts > 1 || opts.MaxConcurrency > 1) {
+		wrapped = NewResilientStore(store, ResilientStoreOptions{
+			MaxConcurrency: opts.MaxConcurrency,
+			BytesPerSecond: opts.BytesPerSecond,
+			BurstBytes:     opts.BurstBytes,
+			Retry:          opts.Retry,
+		})
+	}
+	concurrency := opts.MaxConcurrency
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+	if concurrency > maxStoreConcurrency {
+		concurrency = maxStoreConcurrency
+	}
+	return &Archiver{
+		store:          wrapped,
+		maxConcurrency: concurrency,
 	}
 }
 
@@ -47,6 +83,35 @@ func (a *Archiver) ArchiveBaseBackup(
 	timestampUnixNano int64,
 	artifacts []ArtifactInput,
 ) (*BaseBackupManifest, error) {
+	return a.archiveBackup(ctx, backupID, "", baseLSN, timestampUnixNano, artifacts)
+}
+
+// ArchiveIncrementalBackup archives an incremental backup chained to a prior
+// verified backup manifest (parentBackupID), skipping re-upload of unchanged
+// content-addressed blobs while recording BaseBackupID, ParentBackupID,
+// ChainDepth, ReusedChunkCount, NewChunkCount, and SavedBytes.
+func (a *Archiver) ArchiveIncrementalBackup(
+	ctx context.Context,
+	backupID string,
+	parentBackupID string,
+	baseLSN uint64,
+	timestampUnixNano int64,
+	artifacts []ArtifactInput,
+) (*BaseBackupManifest, error) {
+	if err := validateBackupID(parentBackupID); err != nil {
+		return nil, fmt.Errorf("%w: invalid parent backup id %q", ErrInvalidChain, parentBackupID)
+	}
+	return a.archiveBackup(ctx, backupID, parentBackupID, baseLSN, timestampUnixNano, artifacts)
+}
+
+func (a *Archiver) archiveBackup(
+	ctx context.Context,
+	backupID string,
+	parentBackupID string,
+	baseLSN uint64,
+	timestampUnixNano int64,
+	artifacts []ArtifactInput,
+) (*BaseBackupManifest, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -54,9 +119,49 @@ func (a *Archiver) ArchiveBaseBackup(
 		return nil, err
 	}
 
-	seenPaths := make(map[string]struct{}, len(artifacts))
-	manifestArtifacts := make([]BackupArtifact, 0, len(artifacts))
+	var (
+		baseBackupID string
+		chainDepth   uint32
+	)
+	if parentBackupID != "" {
+		if parentBackupID == backupID {
+			return nil, fmt.Errorf("%w: backup %q cannot reference itself as parent", ErrInvalidChain, backupID)
+		}
+		manifests, err := loadAllManifests(ctx, a.store)
+		if err != nil {
+			return nil, err
+		}
+		byID := make(map[string]*BaseBackupManifest, len(manifests))
+		for _, m := range manifests {
+			byID[m.manifest.BackupID] = m.manifest
+		}
+		parent, ok := byID[parentBackupID]
+		if !ok {
+			return nil, fmt.Errorf("%w: parent backup %q not found", ErrInvalidChain, parentBackupID)
+		}
+		if baseLSN < parent.BaseLSN {
+			return nil, fmt.Errorf("%w: incremental backup %q base LSN %d precedes parent %q base LSN %d",
+				ErrInvalidChain, backupID, baseLSN, parentBackupID, parent.BaseLSN)
+		}
+		root, err := resolveManifestChainRoot(parent, byID)
+		if err != nil {
+			return nil, err
+		}
+		baseBackupID = root.BackupID
+		chainDepth = parent.ChainDepth + 1
+		if chainDepth > maxBackupChainDepth {
+			return nil, fmt.Errorf("%w: chain depth %d exceeds limit %d", ErrInvalidChain, chainDepth, maxBackupChainDepth)
+		}
+	}
 
+	// Validate inputs upfront and compute deterministic artifact list.
+	seenPaths := make(map[string]struct{}, len(artifacts))
+	type preparedArtifact struct {
+		path   string
+		digest string
+		data   []byte
+	}
+	prepared := make([]preparedArtifact, 0, len(artifacts))
 	for _, art := range artifacts {
 		if err := ValidateKey(art.Path); err != nil {
 			return nil, fmt.Errorf("pitr: invalid artifact path %q: %w", art.Path, err)
@@ -65,41 +170,170 @@ func (a *Archiver) ArchiveBaseBackup(
 			return nil, fmt.Errorf("%w: duplicate artifact path %q", ErrConflict, art.Path)
 		}
 		seenPaths[art.Path] = struct{}{}
-
-		digest := sha256Hex(art.Data)
-		bKey := blobObjectKey(digest)
-
-		info, err := a.store.Head(ctx, bKey)
-		if err != nil {
-			if !errors.Is(err, ErrNotFound) {
-				return nil, fmt.Errorf("pitr: head blob %q: %w", bKey, err)
-			}
-			if err := putObjectWithSHA256(ctx, a.store, bKey, art.Data, digest); err != nil {
-				return nil, fmt.Errorf("pitr: put blob %q: %w", bKey, err)
-			}
-		} else if info.Size != int64(len(art.Data)) {
-			// Re-upload if an existing blob has an unexpected size.
-			if err := putObjectWithSHA256(ctx, a.store, bKey, art.Data, digest); err != nil {
-				return nil, fmt.Errorf("pitr: repair blob %q: %w", bKey, err)
-			}
-		}
-
-		manifestArtifacts = append(manifestArtifacts, BackupArtifact{
-			Path:      art.Path,
-			SHA256:    digest,
-			SizeBytes: int64(len(art.Data)),
+		prepared = append(prepared, preparedArtifact{
+			path:   art.Path,
+			digest: sha256Hex(art.Data),
+			data:   art.Data,
 		})
 	}
-
-	sort.Slice(manifestArtifacts, func(i, j int) bool {
-		return manifestArtifacts[i].Path < manifestArtifacts[j].Path
+	sort.Slice(prepared, func(i, j int) bool {
+		return prepared[i].path < prepared[j].path
 	})
+
+	manifestArtifacts := make([]BackupArtifact, len(prepared))
+	for i, item := range prepared {
+		manifestArtifacts[i] = BackupArtifact{
+			Path:      item.path,
+			SHA256:    item.digest,
+			SizeBytes: int64(len(item.data)),
+		}
+	}
+
+	// Fast idempotent retry check before uploading blobs again.
+	mKey := backupManifestObjectKey(baseLSN, backupID)
+	if existingRaw, err := a.store.Get(ctx, mKey); err == nil {
+		existing, decErr := UnmarshalBaseBackupManifest(existingRaw)
+		if decErr == nil && manifestsLogicallyEqual(existing, &BaseBackupManifest{
+			Version:           manifestFormatVersion,
+			BackupID:          backupID,
+			BaseLSN:           baseLSN,
+			TimestampUnixNano: timestampUnixNano,
+			BaseBackupID:      baseBackupID,
+			ParentBackupID:    parentBackupID,
+			ChainDepth:        chainDepth,
+			Artifacts:         manifestArtifacts,
+		}) {
+			return existing, nil
+		}
+		return nil, fmt.Errorf("%w: base backup manifest %q already exists with different content", ErrConflict, mKey)
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, fmt.Errorf("pitr: check existing base backup manifest %q: %w", mKey, err)
+	}
+
+	// Deduplicate identical digests within the same backup before upload so
+	// concurrent workers never upload the same blob twice.
+	type uploadOutcome struct {
+		reused bool
+		bytes  uint64
+	}
+	outcomes := make([]uploadOutcome, len(prepared))
+	var (
+		uploadMu     sync.Mutex
+		seenInBackup = make(map[string]struct{}, len(prepared))
+	)
+	uploadOne := func(uctx context.Context, idx int) error {
+		item := prepared[idx]
+		bKey := blobObjectKey(item.digest)
+
+		uploadMu.Lock()
+		_, dupInBatch := seenInBackup[item.digest]
+		if !dupInBatch {
+			seenInBackup[item.digest] = struct{}{}
+		}
+		uploadMu.Unlock()
+		if dupInBatch {
+			outcomes[idx] = uploadOutcome{reused: true, bytes: uint64(len(item.data))}
+			return nil
+		}
+
+		info, err := a.store.Head(uctx, bKey)
+		if err != nil {
+			if !errors.Is(err, ErrNotFound) {
+				return fmt.Errorf("pitr: head blob %q: %w", bKey, err)
+			}
+			if err := putObjectWithSHA256(uctx, a.store, bKey, item.data, item.digest); err != nil {
+				return fmt.Errorf("pitr: put blob %q: %w", bKey, err)
+			}
+			outcomes[idx] = uploadOutcome{reused: false, bytes: uint64(len(item.data))}
+			return nil
+		}
+		if info.Size != int64(len(item.data)) {
+			if err := putObjectWithSHA256(uctx, a.store, bKey, item.data, item.digest); err != nil {
+				return fmt.Errorf("pitr: repair blob %q: %w", bKey, err)
+			}
+			outcomes[idx] = uploadOutcome{reused: false, bytes: uint64(len(item.data))}
+			return nil
+		}
+		outcomes[idx] = uploadOutcome{reused: true, bytes: uint64(len(item.data))}
+		return nil
+	}
+
+	concurrency := a.maxConcurrency
+	if concurrency <= 1 || len(prepared) <= 1 {
+		for i := range prepared {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := uploadOne(ctx, i); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		if concurrency > len(prepared) {
+			concurrency = len(prepared)
+		}
+		workerCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		jobs := make(chan int, len(prepared))
+		for i := range prepared {
+			jobs <- i
+		}
+		close(jobs)
+		var errMu sync.Mutex
+		var firstErr error
+		var wg sync.WaitGroup
+		wg.Add(concurrency)
+		for range concurrency {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if err := workerCtx.Err(); err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+						}
+						errMu.Unlock()
+						return
+					}
+					if err := uploadOne(workerCtx, idx); err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+							cancel()
+						}
+						errMu.Unlock()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
+		}
+	}
+
+	var reusedCount, newCount, savedBytes uint64
+	for _, out := range outcomes {
+		if out.reused {
+			reusedCount++
+			savedBytes += out.bytes
+		} else {
+			newCount++
+		}
+	}
 
 	manifest := &BaseBackupManifest{
 		Version:           manifestFormatVersion,
 		BackupID:          backupID,
 		BaseLSN:           baseLSN,
 		TimestampUnixNano: timestampUnixNano,
+		BaseBackupID:      baseBackupID,
+		ParentBackupID:    parentBackupID,
+		ChainDepth:        chainDepth,
+		ReusedChunkCount:  reusedCount,
+		NewChunkCount:     newCount,
+		SavedBytes:        savedBytes,
 		Artifacts:         manifestArtifacts,
 	}
 	raw, err := MarshalBaseBackupManifest(manifest)
@@ -107,10 +341,12 @@ func (a *Archiver) ArchiveBaseBackup(
 		return nil, err
 	}
 
-	mKey := backupManifestObjectKey(baseLSN, backupID)
 	if existing, err := a.store.Get(ctx, mKey); err == nil {
 		if bytes.Equal(existing, raw) {
 			return manifest, nil
+		}
+		if decoded, decErr := UnmarshalBaseBackupManifest(existing); decErr == nil && manifestsLogicallyEqual(decoded, manifest) {
+			return decoded, nil
 		}
 		return nil, fmt.Errorf("%w: base backup manifest %q already exists with different content", ErrConflict, mKey)
 	} else if !errors.Is(err, ErrNotFound) {
@@ -120,6 +356,59 @@ func (a *Archiver) ArchiveBaseBackup(
 		return nil, fmt.Errorf("pitr: put base backup manifest %q: %w", mKey, err)
 	}
 	return manifest, nil
+}
+
+func manifestsLogicallyEqual(a, b *BaseBackupManifest) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Version != b.Version || a.BackupID != b.BackupID || a.BaseLSN != b.BaseLSN ||
+		a.TimestampUnixNano != b.TimestampUnixNano || a.BaseBackupID != b.BaseBackupID ||
+		a.ParentBackupID != b.ParentBackupID || a.ChainDepth != b.ChainDepth ||
+		len(a.Artifacts) != len(b.Artifacts) {
+		return false
+	}
+	for i := range a.Artifacts {
+		if a.Artifacts[i] != b.Artifacts[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveManifestChainRoot(m *BaseBackupManifest, byID map[string]*BaseBackupManifest) (*BaseBackupManifest, error) {
+	visited := make(map[string]struct{})
+	cur := m
+	for {
+		if _, cycle := visited[cur.BackupID]; cycle {
+			return nil, fmt.Errorf("%w: cycle in incremental backup chain at %q", ErrInvalidChain, cur.BackupID)
+		}
+		visited[cur.BackupID] = struct{}{}
+		if cur.ChainDepth == 0 {
+			return cur, nil
+		}
+		parent, ok := byID[cur.ParentBackupID]
+		if !ok {
+			return nil, fmt.Errorf("%w: backup %q references missing parent %q", ErrInvalidChain, cur.BackupID, cur.ParentBackupID)
+		}
+		if cur.ChainDepth != parent.ChainDepth+1 {
+			return nil, fmt.Errorf("%w: backup %q chain depth %d != parent %q depth+1 (%d)",
+				ErrInvalidChain, cur.BackupID, cur.ChainDepth, parent.BackupID, parent.ChainDepth+1)
+		}
+		if cur.BaseLSN < parent.BaseLSN {
+			return nil, fmt.Errorf("%w: backup %q base LSN %d precedes parent %q base LSN %d",
+				ErrInvalidChain, cur.BackupID, cur.BaseLSN, parent.BackupID, parent.BaseLSN)
+		}
+		if parent.ChainDepth > 0 && cur.BaseBackupID != parent.BaseBackupID {
+			return nil, fmt.Errorf("%w: backup %q base_backup_id %q != parent %q base_backup_id %q",
+				ErrInvalidChain, cur.BackupID, cur.BaseBackupID, parent.BackupID, parent.BaseBackupID)
+		}
+		if parent.ChainDepth == 0 && cur.BaseBackupID != parent.BackupID {
+			return nil, fmt.Errorf("%w: backup %q base_backup_id %q != root %q",
+				ErrInvalidChain, cur.BackupID, cur.BaseBackupID, parent.BackupID)
+		}
+		cur = parent
+	}
 }
 
 // NextChainState returns the expected next segment ID, next first LSN, and previous
@@ -650,10 +939,12 @@ func (r *Replayer) Recover(
 
 // PruneResult reports objects removed by PruneBefore.
 type PruneResult struct {
-	DeletedBackups  int
-	DeletedBlobs    int
-	DeletedSegments int
-	RetainedBackups int
+	DeletedBackups     int
+	DeletedBlobs       int
+	DeletedSegments    int
+	DeletedTempFiles   int
+	RetainedBackups    int
+	PinnedByDependency int
 }
 
 // Pruner reclaims obsolete backups, unreferenced blobs, and obsolete WAL segments.
@@ -674,7 +965,8 @@ func (p *Pruner) PruneBefore(ctx context.Context, cutoffLSN uint64) (PruneResult
 }
 
 // PruneBefore safely deletes obsolete base backups, unreferenced blobs, and obsolete
-// WAL segments from store while preserving recoverability to cutoffLSN and later.
+// WAL segments from store while preserving recoverability to cutoffLSN and later
+// and preserving every ancestor backup required by retained incremental chains.
 func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (PruneResult, error) {
 	if err := ctx.Err(); err != nil {
 		return PruneResult{}, err
@@ -696,18 +988,65 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 		}
 	}
 
+	byID := make(map[string]int, len(manifests))
+	for i, m := range manifests {
+		byID[m.manifest.BackupID] = i
+	}
+
+	retainedSet := make(map[int]struct{}, len(manifests))
+	for i, m := range manifests {
+		if m.manifest.BaseLSN >= cutoffLSN || i == anchorIdx {
+			retainedSet[i] = struct{}{}
+		}
+	}
+
+	// Compute transitive ancestor closure across incremental parent chains so
+	// no base/parent backup required by a retained incremental is ever deleted.
+	pinnedByDep := 0
+	queue := make([]int, 0, len(retainedSet))
+	for idx := range retainedSet {
+		queue = append(queue, idx)
+	}
+	for len(queue) > 0 {
+		idx := queue[0]
+		queue = queue[1:]
+		cur := manifests[idx].manifest
+		for _, depID := range []string{cur.ParentBackupID, cur.BaseBackupID} {
+			if depID == "" {
+				continue
+			}
+			depIdx, ok := byID[depID]
+			if !ok {
+				continue
+			}
+			if _, already := retainedSet[depIdx]; !already {
+				retainedSet[depIdx] = struct{}{}
+				pinnedByDep++
+				queue = append(queue, depIdx)
+			}
+		}
+	}
+
 	var retained []loadedManifest
 	var obsolete []loadedManifest
 	for i, m := range manifests {
-		if m.manifest.BaseLSN >= cutoffLSN || i == anchorIdx {
+		if _, ok := retainedSet[i]; ok {
 			retained = append(retained, m)
 		} else {
 			obsolete = append(obsolete, m)
 		}
 	}
+	// Delete obsolete manifests strictly leaf-to-root (highest ChainDepth first).
+	sort.Slice(obsolete, func(i, j int) bool {
+		if obsolete[i].manifest.ChainDepth != obsolete[j].manifest.ChainDepth {
+			return obsolete[i].manifest.ChainDepth > obsolete[j].manifest.ChainDepth
+		}
+		return obsolete[i].key < obsolete[j].key
+	})
 
 	res := PruneResult{
-		RetainedBackups: len(retained),
+		RetainedBackups:    len(retained),
+		PinnedByDependency: pinnedByDep,
 	}
 
 	// Build reference counts for all blobs referenced by retained backups.
@@ -731,7 +1070,7 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 		}
 	}
 
-	// Delete obsolete backup manifests first so no live manifest can ever dangle.
+	// Delete obsolete backup manifests first (leaf-to-root) so no live manifest can ever dangle.
 	for _, m := range obsolete {
 		if err := ctx.Err(); err != nil {
 			return res, err

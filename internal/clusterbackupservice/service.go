@@ -9,6 +9,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -33,6 +34,10 @@ type Options struct {
 	ReadDeadline, WriteDeadline rafttransport.DeadlineFunc
 	ChunkBytes                  int
 	MaxConcurrent               int
+	// BytesPerSecond and BurstBytes optionally cap aggregate backup streaming
+	// bandwidth emitted by this shard service.
+	BytesPerSecond int64
+	BurstBytes     int64
 }
 
 type Metrics struct {
@@ -42,6 +47,7 @@ type Metrics struct {
 type Service struct {
 	options Options
 	tokens  chan struct{}
+	limiter *clusterbackup.RateLimiter
 	pool    sync.Pool
 	request atomic.Uint64
 	faults  atomic.Uint64
@@ -59,7 +65,11 @@ func New(options Options) (*Service, error) {
 		TargetChunkBytes: options.ChunkBytes, PayloadBuffer: make([]byte, 0, options.ChunkBytes)}); err != nil {
 		return nil, errors.Join(clusterbackup.ErrLiveBackup, err)
 	}
-	return &Service{options: options, tokens: make(chan struct{}, options.MaxConcurrent)}, nil
+	return &Service{
+		options: options,
+		tokens:  make(chan struct{}, options.MaxConcurrent),
+		limiter: clusterbackup.NewRateLimiter(options.BytesPerSecond, options.BurstBytes),
+	}, nil
 }
 
 func (service *Service) Metrics() Metrics {
@@ -85,6 +95,11 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 		}
 	}()
 	defer connection.Close()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = connection.SetDeadline(time.Now())
+		_ = connection.Close()
+	})
+	defer stopCancel()
 	if err := connection.SetReadDeadline(service.options.ReadDeadline()); err != nil {
 		return err
 	}
@@ -114,7 +129,13 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 	}
 	workspace = workspace[:0]
 	*pooled = workspace
-	defer service.pool.Put(pooled)
+	defer func() {
+		// Prevent retaining oversized workspaces in the pool indefinitely.
+		if cap(*pooled) > service.options.ChunkBytes*2 {
+			*pooled = nil
+		}
+		service.pool.Put(pooled)
+	}()
 	state, err := service.options.Owner.Probe(ctx, request.Group)
 	if err != nil || state.Identity.MemberID != request.SourceMember {
 		return errors.Join(clusterbackup.ErrLiveBackup, err)
@@ -131,11 +152,12 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 		return errors.Join(clusterbackup.ErrLiveBackup, err)
 	}
 	response := clusterbackup.AppendLiveResponse(request.Operation, groupCut)
-	writer := deadlineWriter{connection: connection, deadline: service.options.WriteDeadline}
+	writer := deadlineWriter{ctx: ctx, connection: connection, deadline: service.options.WriteDeadline}
 	if _, err = writer.Write(response[:]); err != nil {
 		return errors.Join(clusterbackup.ErrLiveBackup, err)
 	}
-	replayed, _, err := clusterbackup.ExportLinearizableGroupCut(&writer, cut.Snapshot(), request.Group,
+	streamDst := clusterbackup.ThrottleWriter(ctx, &writer, service.limiter)
+	replayed, _, err := clusterbackup.ExportLinearizableGroupCut(streamDst, cut.Snapshot(), request.Group,
 		request.SourceMember, service.options.ChunkBytes, workspace)
 	if err != nil || replayed != groupCut {
 		return errors.Join(clusterbackup.ErrLiveBackup, err)
@@ -146,15 +168,26 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 }
 
 type deadlineWriter struct {
+	ctx        context.Context
 	connection rafttransport.PeerConnection
 	deadline   rafttransport.DeadlineFunc
 }
 
 func (writer *deadlineWriter) Write(raw []byte) (int, error) {
+	if writer.ctx != nil {
+		if cause := context.Cause(writer.ctx); cause != nil {
+			return 0, cause
+		}
+	}
 	if err := writer.connection.SetWriteDeadline(writer.deadline()); err != nil {
 		return 0, err
 	}
 	for offset := 0; offset < len(raw); {
+		if writer.ctx != nil {
+			if cause := context.Cause(writer.ctx); cause != nil {
+				return offset, cause
+			}
+		}
 		n, err := writer.connection.Write(raw[offset:])
 		if n > 0 {
 			offset += n

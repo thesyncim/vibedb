@@ -37,6 +37,11 @@ type S3Config struct {
 	UsePathStyle    bool
 	Transport       http.RoundTripper
 	Now             func() time.Time
+	// Optional resilience controls (zero values keep default direct behavior).
+	Retry          RetryPolicy
+	BytesPerSecond int64
+	BurstBytes     int64
+	MaxConcurrency int
 }
 
 type sigV4KeyCacheEntry struct {
@@ -58,6 +63,9 @@ type S3Store struct {
 	client          *http.Client
 	now             func() time.Time
 	signingKey      atomic.Pointer[sigV4KeyCacheEntry]
+	retry           RetryPolicy
+	limiter         *RateLimiter
+	sem             chan struct{}
 }
 
 // NewS3Store validates cfg and creates a new S3Store.
@@ -107,6 +115,15 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 		prefix += "/"
 	}
 
+	var sem chan struct{}
+	if cfg.MaxConcurrency > 0 {
+		c := cfg.MaxConcurrency
+		if c > maxStoreConcurrency {
+			c = maxStoreConcurrency
+		}
+		sem = make(chan struct{}, c)
+	}
+
 	return &S3Store{
 		endpoint:        parsed,
 		region:          cfg.Region,
@@ -118,7 +135,25 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 		usePathStyle:    cfg.UsePathStyle,
 		client:          &http.Client{Transport: transport},
 		now:             nowFn,
+		retry:           cfg.Retry,
+		limiter:         NewRateLimiter(cfg.BytesPerSecond, cfg.BurstBytes),
+		sem:             sem,
 	}, nil
+}
+
+func (s *S3Store) acquire(ctx context.Context) (func(), error) {
+	if s.sem == nil {
+		if ctx != nil {
+			return func() {}, ctx.Err()
+		}
+		return func() {}, nil
+	}
+	select {
+	case s.sem <- struct{}{}:
+		return func() { <-s.sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (s *S3Store) fullKey(key string) string {
@@ -238,22 +273,32 @@ func (s *S3Store) PutWithSHA256(ctx context.Context, key string, data []byte, sh
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
-	req, err := s.newSignedRequest(ctx, http.MethodPut, s.fullKey(key), nil, data, sha256HexDigest)
+	release, err := s.acquire(ctx)
 	if err != nil {
-		return fmt.Errorf("pitr: s3 put request: %w", err)
+		return err
 	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("pitr: s3 put %q: %w", key, err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
-		return s3StatusError("PUT", key, resp)
-	}
-	return nil
+	defer release()
+	return Retry(ctx, s.retry, func(_ int) error {
+		if err := s.limiter.WaitN(ctx, len(data)); err != nil {
+			return err
+		}
+		req, err := s.newSignedRequest(ctx, http.MethodPut, s.fullKey(key), nil, data, sha256HexDigest)
+		if err != nil {
+			return fmt.Errorf("pitr: s3 put request: %w", err)
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return fmt.Errorf("pitr: s3 put %q: %w", key, err)
+		}
+		defer func() {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}()
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+			return s3StatusError("PUT", key, resp)
+		}
+		return nil
+	})
 }
 
 func (s *S3Store) Get(ctx context.Context, key string) ([]byte, error) {
@@ -263,31 +308,112 @@ func (s *S3Store) Get(ctx context.Context, key string) ([]byte, error) {
 	if err := ValidateKey(key); err != nil {
 		return nil, err
 	}
-	req, err := s.newSignedRequest(ctx, http.MethodGet, s.fullKey(key), nil, nil, "")
+	release, err := s.acquire(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("pitr: s3 get request: %w", err)
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("pitr: s3 get %q: %w", key, err)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode == http.StatusNotFound {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return nil, ErrNotFound
-	}
-	if resp.StatusCode != http.StatusOK {
-		err := s3StatusError("GET", key, resp)
-		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil, err
 	}
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("pitr: s3 read body %q: %w", key, err)
+	defer release()
+	var out []byte
+	err = Retry(ctx, s.retry, func(_ int) error {
+		req, err := s.newSignedRequest(ctx, http.MethodGet, s.fullKey(key), nil, nil, "")
+		if err != nil {
+			return fmt.Errorf("pitr: s3 get request: %w", err)
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return fmt.Errorf("pitr: s3 get %q: %w", key, err)
+		}
+		defer func() {
+			_ = resp.Body.Close()
+		}()
+		if resp.StatusCode == http.StatusNotFound {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			return ErrNotFound
+		}
+		if resp.StatusCode != http.StatusOK {
+			err := s3StatusError("GET", key, resp)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			return err
+		}
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return fmt.Errorf("pitr: s3 read body %q: %w", key, err)
+		}
+		if err := s.limiter.WaitN(ctx, len(data)); err != nil {
+			return err
+		}
+		out = data
+		return nil
+	})
+	return out, err
+}
+
+// Open implements StreamingObjectStore over an HTTP GET response stream so
+// callers can scrub or restore large blobs with bounded memory.
+func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, ObjectInfo{}, err
 	}
-	return data, nil
+	if err := ValidateKey(key); err != nil {
+		return nil, ObjectInfo{}, err
+	}
+	release, err := s.acquire(ctx)
+	if err != nil {
+		return nil, ObjectInfo{}, err
+	}
+	var resp *http.Response
+	err = Retry(ctx, s.retry, func(_ int) error {
+		req, err := s.newSignedRequest(ctx, http.MethodGet, s.fullKey(key), nil, nil, "")
+		if err != nil {
+			return fmt.Errorf("pitr: s3 get request: %w", err)
+		}
+		r, err := s.client.Do(req)
+		if err != nil {
+			return fmt.Errorf("pitr: s3 get %q: %w", key, err)
+		}
+		if r.StatusCode == http.StatusNotFound {
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+			return ErrNotFound
+		}
+		if r.StatusCode != http.StatusOK {
+			statusErr := s3StatusError("GET", key, r)
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+			return statusErr
+		}
+		resp = r
+		return nil
+	})
+	if err != nil {
+		release()
+		return nil, ObjectInfo{}, err
+	}
+	var size int64
+	if cl := resp.Header.Get("Content-Length"); cl != "" {
+		if parsedSize, parseErr := strconv.ParseInt(cl, 10, 64); parseErr == nil && parsedSize >= 0 {
+			size = parsedSize
+		}
+	} else if resp.ContentLength >= 0 {
+		size = resp.ContentLength
+	}
+	var modTime time.Time
+	if lm := resp.Header.Get("Last-Modified"); lm != "" {
+		if t, parseErr := http.ParseTime(lm); parseErr == nil {
+			modTime = t.UTC()
+		}
+	}
+	info := ObjectInfo{
+		Key:     key,
+		Size:    size,
+		ETag:    strings.Trim(resp.Header.Get("ETag"), "\""),
+		ModTime: modTime,
+	}
+	rc := &resilientStreamCloser{
+		inner:   &throttledReadCloser{ctx: ctx, inner: resp.Body, limiter: s.limiter},
+		release: release,
+	}
+	return rc, info, nil
 }
 
 func (s *S3Store) Head(ctx context.Context, key string) (ObjectInfo, error) {
@@ -297,46 +423,56 @@ func (s *S3Store) Head(ctx context.Context, key string) (ObjectInfo, error) {
 	if err := ValidateKey(key); err != nil {
 		return ObjectInfo{}, err
 	}
-	req, err := s.newSignedRequest(ctx, http.MethodHead, s.fullKey(key), nil, nil, "")
+	release, err := s.acquire(ctx)
 	if err != nil {
-		return ObjectInfo{}, fmt.Errorf("pitr: s3 head request: %w", err)
+		return ObjectInfo{}, err
 	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return ObjectInfo{}, fmt.Errorf("pitr: s3 head %q: %w", key, err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode == http.StatusNotFound {
-		return ObjectInfo{}, ErrNotFound
-	}
-	if resp.StatusCode != http.StatusOK {
-		return ObjectInfo{}, s3StatusError("HEAD", key, resp)
-	}
+	defer release()
+	var info ObjectInfo
+	err = Retry(ctx, s.retry, func(_ int) error {
+		req, err := s.newSignedRequest(ctx, http.MethodHead, s.fullKey(key), nil, nil, "")
+		if err != nil {
+			return fmt.Errorf("pitr: s3 head request: %w", err)
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return fmt.Errorf("pitr: s3 head %q: %w", key, err)
+		}
+		defer func() {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}()
+		if resp.StatusCode == http.StatusNotFound {
+			return ErrNotFound
+		}
+		if resp.StatusCode != http.StatusOK {
+			return s3StatusError("HEAD", key, resp)
+		}
 
-	var size int64
-	if cl := resp.Header.Get("Content-Length"); cl != "" {
-		parsedSize, err := strconv.ParseInt(cl, 10, 64)
-		if err == nil && parsedSize >= 0 {
-			size = parsedSize
+		var size int64
+		if cl := resp.Header.Get("Content-Length"); cl != "" {
+			parsedSize, err := strconv.ParseInt(cl, 10, 64)
+			if err == nil && parsedSize >= 0 {
+				size = parsedSize
+			}
+		} else if resp.ContentLength >= 0 {
+			size = resp.ContentLength
 		}
-	} else if resp.ContentLength >= 0 {
-		size = resp.ContentLength
-	}
-	var modTime time.Time
-	if lm := resp.Header.Get("Last-Modified"); lm != "" {
-		if t, err := http.ParseTime(lm); err == nil {
-			modTime = t.UTC()
+		var modTime time.Time
+		if lm := resp.Header.Get("Last-Modified"); lm != "" {
+			if t, err := http.ParseTime(lm); err == nil {
+				modTime = t.UTC()
+			}
 		}
-	}
-	return ObjectInfo{
-		Key:     key,
-		Size:    size,
-		ETag:    strings.Trim(resp.Header.Get("ETag"), "\""),
-		ModTime: modTime,
-	}, nil
+		info = ObjectInfo{
+			Key:     key,
+			Size:    size,
+			ETag:    strings.Trim(resp.Header.Get("ETag"), "\""),
+			ModTime: modTime,
+		}
+		return nil
+	})
+	return info, err
 }
 
 func (s *S3Store) Delete(ctx context.Context, key string) error {
@@ -346,22 +482,29 @@ func (s *S3Store) Delete(ctx context.Context, key string) error {
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
-	req, err := s.newSignedRequest(ctx, http.MethodDelete, s.fullKey(key), nil, nil, "")
+	release, err := s.acquire(ctx)
 	if err != nil {
-		return fmt.Errorf("pitr: s3 delete request: %w", err)
+		return err
 	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("pitr: s3 delete %q: %w", key, err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
-		return nil
-	}
-	return s3StatusError("DELETE", key, resp)
+	defer release()
+	return Retry(ctx, s.retry, func(_ int) error {
+		req, err := s.newSignedRequest(ctx, http.MethodDelete, s.fullKey(key), nil, nil, "")
+		if err != nil {
+			return fmt.Errorf("pitr: s3 delete request: %w", err)
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return fmt.Errorf("pitr: s3 delete %q: %w", key, err)
+		}
+		defer func() {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}()
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
+			return nil
+		}
+		return s3StatusError("DELETE", key, resp)
+	})
 }
 
 type listBucketResultXML struct {
@@ -403,26 +546,38 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 			q.Set("continuation-token", continuationToken)
 		}
 
-		req, err := s.newSignedRequest(ctx, http.MethodGet, "", q, nil, "")
-		if err != nil {
-			return nil, fmt.Errorf("pitr: s3 list request: %w", err)
-		}
-		resp, err := s.client.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("pitr: s3 list prefix %q: %w", prefix, err)
-		}
-		body, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, fmt.Errorf("pitr: s3 list read body: %w", readErr)
-		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("pitr: s3 LIST %q: status %d: %s", prefix, resp.StatusCode, strings.TrimSpace(string(body)))
-		}
-
 		var parsed listBucketResultXML
-		if err := xml.Unmarshal(body, &parsed); err != nil {
-			return nil, fmt.Errorf("pitr: s3 list decode xml: %w", err)
+		err := Retry(ctx, s.retry, func(_ int) error {
+			req, err := s.newSignedRequest(ctx, http.MethodGet, "", q, nil, "")
+			if err != nil {
+				return fmt.Errorf("pitr: s3 list request: %w", err)
+			}
+			resp, err := s.client.Do(req)
+			if err != nil {
+				return fmt.Errorf("pitr: s3 list prefix %q: %w", prefix, err)
+			}
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				return fmt.Errorf("pitr: s3 list read body: %w", readErr)
+			}
+			if resp.StatusCode != http.StatusOK {
+				return &s3HTTPStatusError{
+					Op:         "LIST",
+					Key:        prefix,
+					StatusCode: resp.StatusCode,
+					Message:    strings.TrimSpace(string(body)),
+				}
+			}
+			var decoded listBucketResultXML
+			if err := xml.Unmarshal(body, &decoded); err != nil {
+				return fmt.Errorf("pitr: s3 list decode xml: %w", err)
+			}
+			parsed = decoded
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		for _, item := range parsed.Contents {
 			relKey, ok := s.stripPrefix(item.Key)
@@ -462,11 +617,12 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 
 func s3StatusError(op, key string, resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	msg := strings.TrimSpace(string(body))
-	if msg == "" {
-		return fmt.Errorf("pitr: s3 %s %q: HTTP %d", op, key, resp.StatusCode)
+	return &s3HTTPStatusError{
+		Op:         op,
+		Key:        key,
+		StatusCode: resp.StatusCode,
+		Message:    strings.TrimSpace(string(body)),
 	}
-	return fmt.Errorf("pitr: s3 %s %q: HTTP %d: %s", op, key, resp.StatusCode, msg)
 }
 
 // signV4 signs req in-place using AWS Signature Version 4 for service "s3".

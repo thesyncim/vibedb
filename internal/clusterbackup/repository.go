@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -33,6 +34,11 @@ type RepositoryLimits struct {
 
 type ArtifactInput struct {
 	Reader io.Reader
+	// ReuseUnchanged, when true during an incremental backup publish, allows
+	// reusing the parent backup's verified artifact for the same group without
+	// reading bytes from Reader when the cut's ArtifactHash and ArtifactBytes
+	// match the parent's cut.
+	ReuseUnchanged bool
 }
 
 type RepositoryStats struct {
@@ -42,24 +48,42 @@ type RepositoryStats struct {
 	BackupCapacity   int
 	ArtifactCapacity int
 	DiskCapacity     uint64
+	UniqueChunks     int
+	ChunkDiskBytes   uint64
+}
+
+type chunkMeta struct {
+	storedBytes uint64
+	rawBytes    uint32
+	refs        int
 }
 
 type backupRecord struct {
 	certificate Certificate
 	rawBytes    uint64
+	recipes     map[int]ChunkRecipe
+	isChunked   bool
 }
 
 type BackupRepository struct {
-	mu        sync.RWMutex
-	root      *os.Root
-	lock      *os.File
-	limits    RepositoryLimits
-	records   map[[sha256.Size]byte]backupRecord
-	artifacts int
-	diskBytes uint64
-	closed    bool
-	failed    bool
-	fault     func(repositoryFault) error
+	mu              sync.RWMutex
+	path            string
+	root            *os.Root
+	lock            *os.File
+	limits          RepositoryLimits
+	records         map[[sha256.Size]byte]backupRecord
+	chunks          map[[sha256.Size]byte]chunkMeta
+	resumes         map[[sha256.Size]byte]resumableCheckpoint
+	activeChunkPins map[[sha256.Size]byte]int
+	stagingChunks   map[[sha256.Size]byte]int
+	inFlightOps     map[[sha256.Size]byte]struct{}
+	artifacts       int
+	diskBytes       uint64
+	chunkBytes      uint64
+	closed          bool
+	failed          bool
+	fault           func(repositoryFault) error
+	tempNonce       atomic.Uint64
 }
 
 type repositoryFault uint8
@@ -75,10 +99,17 @@ const (
 type PublishedArtifact struct {
 	file      *os.File
 	remaining uint64
+	chunked   *chunkedArtifactReader
 }
 
 func (a *PublishedArtifact) Read(dst []byte) (int, error) {
-	if a == nil || a.file == nil || a.remaining == 0 {
+	if a == nil {
+		return 0, io.EOF
+	}
+	if a.chunked != nil {
+		return a.chunked.Read(dst)
+	}
+	if a.file == nil || a.remaining == 0 {
 		return 0, io.EOF
 	}
 	if uint64(len(dst)) > a.remaining {
@@ -93,7 +124,15 @@ func (a *PublishedArtifact) Read(dst []byte) (int, error) {
 }
 
 func (a *PublishedArtifact) Close() error {
-	if a == nil || a.file == nil {
+	if a == nil {
+		return nil
+	}
+	if a.chunked != nil {
+		err := a.chunked.Close()
+		a.chunked = nil
+		return err
+	}
+	if a.file == nil {
 		return nil
 	}
 	err := a.file.Close()
@@ -130,8 +169,19 @@ func openBackupRepository(path string, limits RepositoryLimits, fault func(repos
 		_ = root.Close()
 		return nil, errors.Join(ErrRepository, err)
 	}
-	r := &BackupRepository{root: root, lock: lock, limits: limits,
-		records: make(map[[sha256.Size]byte]backupRecord, limits.MaxBackups), fault: fault}
+	r := &BackupRepository{
+		path:            path,
+		root:            root,
+		lock:            lock,
+		limits:          limits,
+		records:         make(map[[sha256.Size]byte]backupRecord, limits.MaxBackups),
+		chunks:          make(map[[sha256.Size]byte]chunkMeta),
+		resumes:         make(map[[sha256.Size]byte]resumableCheckpoint),
+		activeChunkPins: make(map[[sha256.Size]byte]int),
+		stagingChunks:   make(map[[sha256.Size]byte]int),
+		inFlightOps:     make(map[[sha256.Size]byte]struct{}),
+		fault:           fault,
+	}
 	if err = r.recover(); err != nil {
 		_ = r.Close()
 		return nil, err
@@ -191,62 +241,107 @@ func (r *BackupRepository) recover() error {
 	// authoritative. Deletion markers are durable release commit points.
 	deleting := make(map[[sha256.Size]byte]struct{})
 	certificates := make(map[[sha256.Size]byte]struct{})
+	diskChunks := make(map[[sha256.Size]byte]struct{})
+	consistentSidecars := make(map[[sha256.Size]byte]struct{})
+	resumeOps := make(map[[sha256.Size]byte]struct{})
 	for _, entry := range entries {
-		if entry.Name() == "repository.lock" {
+		name := entry.Name()
+		if name == "repository.lock" {
 			continue
 		}
 		if entry.Type()&fs.ModeType != 0 {
 			return ErrRepository
 		}
-		if digest, ok := parseDigestName(entry.Name(), "c-"); ok {
+		if digest, ok := parseDigestName(name, "c-"); ok {
 			certificates[digest] = struct{}{}
 			continue
 		}
-		if digest, ok := parseDigestName(entry.Name(), "d-"); ok {
+		if digest, ok := parseDigestName(name, "d-"); ok {
 			deleting[digest] = struct{}{}
 			continue
 		}
-		if _, ok := parseDigestName(entry.Name(), "tc-"); ok {
-			if err := r.root.Remove(entry.Name()); err != nil {
+		if _, ok := parseDigestName(name, "tc-"); ok {
+			if err := r.root.Remove(name); err != nil {
 				return err
 			}
 			continue
 		}
-		if _, _, ok := parseArtifactName(entry.Name(), "ta-"); ok {
-			if err := r.root.Remove(entry.Name()); err != nil {
+		if _, _, ok := parseArtifactName(name, "ta-"); ok {
+			if err := r.root.Remove(name); err != nil {
 				return err
 			}
 			continue
 		}
-		if _, _, ok := parseArtifactName(entry.Name(), "lb-"); ok {
-			if err := r.root.Remove(entry.Name()); err != nil {
+		if _, _, ok := parseArtifactName(name, "tm-"); ok {
+			if err := r.root.Remove(name); err != nil {
 				return err
 			}
 			continue
 		}
-		if _, _, ok := parseArtifactName(entry.Name(), "a-"); !ok {
-			return ErrRepository
+		if _, ok := parseChunkTempName(name); ok {
+			if err := r.root.Remove(name); err != nil {
+				return err
+			}
+			continue
 		}
+		if _, _, ok := parseArtifactName(name, "lb-"); ok {
+			if err := r.root.Remove(name); err != nil {
+				return err
+			}
+			continue
+		}
+		if digest, isTemp, ok := parseConsistentSidecarName(name); ok {
+			if isTemp {
+				if err := r.root.Remove(name); err != nil {
+					return err
+				}
+			} else {
+				consistentSidecars[digest] = struct{}{}
+			}
+			continue
+		}
+		if op, isTemp, ok := parseResumeName(name); ok {
+			if isTemp {
+				if err := r.root.Remove(name); err != nil {
+					return err
+				}
+			} else {
+				resumeOps[op] = struct{}{}
+			}
+			continue
+		}
+		if hash, ok := parseDigestName(name, "k-"); ok {
+			diskChunks[hash] = struct{}{}
+			continue
+		}
+		if _, _, ok := parseArtifactName(name, "a-"); ok {
+			continue
+		}
+		if _, _, ok := parseArtifactName(name, "m-"); ok {
+			continue
+		}
+		return ErrRepository
 	}
 	for digest := range deleting {
 		if err := r.finishDelete(digest); err != nil {
 			return err
 		}
 		delete(certificates, digest)
+		delete(consistentSidecars, digest)
 	}
-	// Orphan artifacts are incomplete publication state. For a live
-	// certificate, retain the exact observed index set so loadCertificate can
-	// remove every out-of-vector file before accounting the committed cut.
+	// Orphan artifacts, recipes, and consistency sidecars without a live
+	// certificate are incomplete publication state.
 	liveArtifacts := make(map[[sha256.Size]byte]map[int]struct{}, len(certificates))
+	liveRecipes := make(map[[sha256.Size]byte]map[int]struct{}, len(certificates))
 	entries, err = fs.ReadDir(r.root.FS(), ".")
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
-		digest, index, ok := parseArtifactName(entry.Name(), "a-")
-		if ok {
+		name := entry.Name()
+		if digest, index, ok := parseArtifactName(name, "a-"); ok {
 			if _, live := certificates[digest]; !live {
-				if err := r.root.Remove(entry.Name()); err != nil {
+				if err := r.root.Remove(name); err != nil {
 					return err
 				}
 			} else {
@@ -257,49 +352,184 @@ func (r *BackupRepository) recover() error {
 				}
 				indices[index] = struct{}{}
 			}
+			continue
+		}
+		if digest, index, ok := parseArtifactName(name, "m-"); ok {
+			if _, live := certificates[digest]; !live {
+				if err := r.root.Remove(name); err != nil {
+					return err
+				}
+			} else {
+				indices := liveRecipes[digest]
+				if indices == nil {
+					indices = make(map[int]struct{})
+					liveRecipes[digest] = indices
+				}
+				indices[index] = struct{}{}
+			}
+			continue
+		}
+		if digest, isTemp, ok := parseConsistentSidecarName(name); ok && !isTemp {
+			if _, live := certificates[digest]; !live {
+				if err := r.root.Remove(name); err != nil {
+					return err
+				}
+				delete(consistentSidecars, digest)
+			}
 		}
 	}
 	if err := syncBackupRoot(r.root); err != nil {
 		return err
 	}
+
+	// Read and authenticate all live certificates first, then load in ascending
+	// ChainDepth order so parent backups are admitted before their incrementals.
+	type parsedCert struct {
+		digest [sha256.Size]byte
+		cert   Certificate
+		rawLen uint64
+	}
+	parsed := make([]parsedCert, 0, len(certificates))
 	for digest := range certificates {
-		if err := r.loadCertificate(digest, liveArtifacts[digest]); err != nil {
+		file, err := openBackupRegular(r.root, certificateName(digest), os.O_RDONLY, 0)
+		if err != nil {
+			return err
+		}
+		info, statErr := file.Stat()
+		if statErr != nil || info.Size() < HeaderBytes+GroupCutBytes+TrailerBytes || info.Size() > AbsoluteMaxCertificateBytes {
+			_ = file.Close()
+			return errors.Join(ErrRepository, statErr)
+		}
+		raw := make([]byte, info.Size())
+		_, readErr := io.ReadFull(file, raw)
+		closeErr := file.Close()
+		certificate, openErr := OpenCertificate(raw)
+		if readErr != nil || closeErr != nil || openErr != nil || certificate.Digest != digest ||
+			len(certificate.Groups) > r.limits.MaxArtifacts {
+			return errors.Join(ErrRepository, readErr, closeErr, openErr)
+		}
+		parsed = append(parsed, parsedCert{digest: digest, cert: certificate, rawLen: uint64(len(raw))})
+	}
+	if len(parsed) > r.limits.MaxBackups {
+		return ErrRepository
+	}
+	slices.SortFunc(parsed, func(a, b parsedCert) int {
+		if a.cert.ChainDepth != b.cert.ChainDepth {
+			if a.cert.ChainDepth < b.cert.ChainDepth {
+				return -1
+			}
+			return 1
+		}
+		return bytes.Compare(a.digest[:], b.digest[:])
+	})
+
+	verifiedChunks := make(map[[sha256.Size]byte]chunkMeta)
+	for _, item := range parsed {
+		if err := r.loadCertificate(item.digest, item.cert, item.rawLen,
+			liveArtifacts[item.digest], liveRecipes[item.digest], diskChunks, verifiedChunks); err != nil {
+			return err
+		}
+		if _, hasSidecar := consistentSidecars[item.digest]; hasSidecar {
+			f, err := openBackupRegular(r.root, consistentSidecarName(item.digest), os.O_RDONLY, 0)
+			if err != nil {
+				return errors.Join(ErrRepository, err)
+			}
+			raw, readErr := io.ReadAll(io.LimitReader(f, AbsoluteMaxCertificateBytes+1))
+			closeErr := f.Close()
+			if readErr != nil || closeErr != nil {
+				return errors.Join(ErrRepository, readErr, closeErr)
+			}
+			if _, err := OpenConsistentCertificate(raw, item.cert); err != nil {
+				return errors.Join(ErrRepository, err)
+			}
+		}
+	}
+
+	// Validate resumable operation checkpoints; retain valid checkpoints and
+	// pin their chunks so interrupted resumable backups can resume across reopen.
+	resumePinnedChunks := make(map[[sha256.Size]byte]struct{})
+	for op := range resumeOps {
+		cp, ok := r.loadAndValidateResumeCheckpointLocked(op, diskChunks, verifiedChunks)
+		if !ok {
+			_ = r.root.Remove(resumeName(op))
+			continue
+		}
+		r.resumes[op] = cp
+		for _, item := range cp.Completed {
+			for _, entry := range item.Recipe.Chunks {
+				resumePinnedChunks[entry.ChunkHash] = struct{}{}
+			}
+		}
+	}
+
+	// Remove orphan chunk files not referenced by any live certificate or valid
+	// resume checkpoint.
+	removedOrphan := false
+	for hash := range diskChunks {
+		if _, live := r.chunks[hash]; live {
+			continue
+		}
+		if _, pinned := resumePinnedChunks[hash]; pinned {
+			continue
+		}
+		if err := r.root.Remove(chunkName(hash)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		removedOrphan = true
+	}
+	if removedOrphan {
+		if err := syncBackupRoot(r.root); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *BackupRepository) loadCertificate(digest [sha256.Size]byte, observed map[int]struct{}) error {
-	file, err := openBackupRegular(r.root, certificateName(digest), os.O_RDONLY, 0)
-	if err != nil {
-		return err
+func (r *BackupRepository) loadCertificate(
+	digest [sha256.Size]byte,
+	certificate Certificate,
+	certRawBytes uint64,
+	observedFlat map[int]struct{},
+	observedRecipes map[int]struct{},
+	diskChunks map[[sha256.Size]byte]struct{},
+	verifiedChunks map[[sha256.Size]byte]chunkMeta,
+) error {
+	if certificate.ChainDepth > 0 {
+		parentRec, ok := r.records[certificate.ParentBackupID]
+		if !ok {
+			return errors.Join(ErrRepository, ErrInvalidChain)
+		}
+		expectedBase := parentRec.certificate.Digest
+		if parentRec.certificate.ChainDepth > 0 {
+			expectedBase = parentRec.certificate.BaseBackupID
+		}
+		if certificate.ChainDepth != parentRec.certificate.ChainDepth+1 ||
+			certificate.BaseBackupID != expectedBase {
+			return errors.Join(ErrRepository, ErrInvalidChain)
+		}
 	}
-	info, statErr := file.Stat()
-	if statErr != nil || info.Size() < HeaderBytes+GroupCutBytes+TrailerBytes || info.Size() > AbsoluteMaxCertificateBytes {
-		_ = file.Close()
-		return errors.Join(ErrRepository, statErr)
-	}
-	raw := make([]byte, info.Size())
-	_, readErr := io.ReadFull(file, raw)
-	closeErr := file.Close()
-	certificate, openErr := OpenCertificate(raw)
-	if readErr != nil || closeErr != nil || openErr != nil || certificate.Digest != digest ||
-		len(certificate.Groups) > r.limits.MaxArtifacts || len(r.records) >= r.limits.MaxBackups {
-		return errors.Join(ErrRepository, readErr, closeErr, openErr)
-	}
-	// Artifact names beyond the authenticated certificate vector are never
-	// live. Reclaim and sync them before admitting/accounting this backup. This
-	// closes both retained-space leaks and MaxDiskBytes bypasses after crashes.
+
+	// Artifact and recipe names beyond the authenticated certificate vector are
+	// never live. Reclaim and sync them before admitting/accounting this backup.
 	removed := false
-	for index := range observed {
+	for index := range observedFlat {
 		if index < len(certificate.Groups) {
 			continue
 		}
 		if err := r.root.Remove(artifactName(digest, index)); err != nil {
 			return err
 		}
-		delete(observed, index)
+		delete(observedFlat, index)
+		removed = true
+	}
+	for index := range observedRecipes {
+		if index < len(certificate.Groups) {
+			continue
+		}
+		if err := r.root.Remove(recipeName(digest, index)); err != nil {
+			return err
+		}
+		delete(observedRecipes, index)
 		removed = true
 	}
 	if removed {
@@ -307,34 +537,117 @@ func (r *BackupRepository) loadCertificate(digest [sha256.Size]byte, observed ma
 			return err
 		}
 	}
-	if len(observed) != len(certificate.Groups) {
-		return ErrRepository
-	}
-	bytes := uint64(len(raw))
+
+	ownBytes := certRawBytes
+	var recipes map[int]ChunkRecipe
+	var newChunkBytes uint64
+	newChunksForRecord := make(map[[sha256.Size]byte]chunkMeta)
+	refIncrements := make(map[[sha256.Size]byte]int)
+
 	for index, cut := range certificate.Groups {
-		if _, ok := observed[index]; !ok {
+		_, hasFlat := observedFlat[index]
+		_, hasRecipe := observedRecipes[index]
+		if hasFlat == hasRecipe {
 			return ErrRepository
 		}
 		if cut.ArtifactBytes > r.limits.MaxArtifactBytes {
 			return ErrBound
 		}
-		artifact, err := openBackupRegular(r.root, artifactName(digest, index), os.O_RDONLY, 0)
+		if hasFlat {
+			artifact, err := openBackupRegular(r.root, artifactName(digest, index), os.O_RDONLY, 0)
+			if err != nil {
+				return errors.Join(ErrRepository, err)
+			}
+			actual, verifyErr := verifyArtifact(artifact, cut)
+			closeErr := artifact.Close()
+			if verifyErr != nil || closeErr != nil || actual != cut.ArtifactBytes {
+				return errors.Join(ErrRepository, verifyErr, closeErr)
+			}
+			ownBytes += actual
+			continue
+		}
+		// Chunked / incremental recipe artifact.
+		rFile, err := openBackupRegular(r.root, recipeName(digest, index), os.O_RDONLY, 0)
 		if err != nil {
 			return errors.Join(ErrRepository, err)
 		}
-		actual, verifyErr := verifyArtifact(artifact, cut)
-		closeErr = artifact.Close()
-		if verifyErr != nil || closeErr != nil || actual != cut.ArtifactBytes {
-			return errors.Join(ErrRepository, verifyErr, closeErr)
+		rInfo, statErr := rFile.Stat()
+		if statErr != nil || rInfo.Size() <= 0 || rInfo.Size() > AbsoluteMaxChunkRecipeBytes {
+			_ = rFile.Close()
+			return errors.Join(ErrRepository, statErr)
 		}
-		bytes += actual
+		rawRecipe := make([]byte, rInfo.Size())
+		_, readErr := io.ReadFull(rFile, rawRecipe)
+		closeErr := rFile.Close()
+		if readErr != nil || closeErr != nil {
+			return errors.Join(ErrRepository, readErr, closeErr)
+		}
+		recipe, recErr := OpenChunkRecipe(rawRecipe)
+		if recErr != nil || recipe.ArtifactBytes != cut.ArtifactBytes || recipe.ArtifactHash != cut.ArtifactHash {
+			return errors.Join(ErrRepository, recErr)
+		}
+		if recipe.HasParentRef {
+			parentRec, ok := r.records[recipe.ParentRefDigest]
+			if !ok || int(recipe.ParentRefGroupIndex) >= len(parentRec.certificate.Groups) || parentRec.isChunked {
+				return errors.Join(ErrRepository, ErrInvalidChain)
+			}
+			parentCut := parentRec.certificate.Groups[recipe.ParentRefGroupIndex]
+			if parentCut.ArtifactBytes != cut.ArtifactBytes || parentCut.ArtifactHash != cut.ArtifactHash {
+				return errors.Join(ErrRepository, ErrArtifactEvidence)
+			}
+		} else {
+			for _, entry := range recipe.Chunks {
+				if _, exists := diskChunks[entry.ChunkHash]; !exists {
+					return errors.Join(ErrRepository, ErrChunkCorrupt)
+				}
+				meta, alreadyVerified := verifiedChunks[entry.ChunkHash]
+				if !alreadyVerified {
+					verifiedMeta, verifyErr := verifyChunkBlobFile(r.root, entry.ChunkHash, entry.RawBytes, entry.StoredBytes)
+					if verifyErr != nil {
+						return errors.Join(ErrRepository, verifyErr)
+					}
+					meta = verifiedMeta
+					verifiedChunks[entry.ChunkHash] = meta
+				} else if meta.rawBytes != entry.RawBytes || meta.storedBytes != uint64(entry.StoredBytes) {
+					return errors.Join(ErrRepository, ErrChunkCorrupt)
+				}
+				if _, existing := r.chunks[entry.ChunkHash]; !existing {
+					if _, queued := newChunksForRecord[entry.ChunkHash]; !queued {
+						newChunksForRecord[entry.ChunkHash] = meta
+						newChunkBytes += meta.storedBytes
+					}
+				}
+				refIncrements[entry.ChunkHash]++
+			}
+		}
+		if recipes == nil {
+			recipes = make(map[int]ChunkRecipe, len(certificate.Groups))
+		}
+		recipes[index] = recipe
+		ownBytes += uint64(len(rawRecipe))
 	}
-	if r.artifacts > r.limits.MaxArtifacts-len(certificate.Groups) || bytes > r.limits.MaxDiskBytes-r.diskBytes {
+
+	totalAdded := ownBytes + newChunkBytes
+	if r.artifacts > r.limits.MaxArtifacts-len(certificate.Groups) || totalAdded > r.limits.MaxDiskBytes-r.diskBytes {
 		return ErrBound
 	}
-	r.records[digest] = backupRecord{certificate: certificate, rawBytes: bytes}
+	for hash, meta := range newChunksForRecord {
+		r.chunks[hash] = chunkMeta{storedBytes: meta.storedBytes, rawBytes: meta.rawBytes, refs: 0}
+	}
+	for hash, inc := range refIncrements {
+		meta := r.chunks[hash]
+		meta.refs += inc
+		r.chunks[hash] = meta
+	}
+	r.records[digest] = backupRecord{
+		certificate: certificate,
+		rawBytes:    ownBytes,
+		recipes:     recipes,
+		isChunked:   len(recipes) > 0,
+	}
 	r.artifacts += len(certificate.Groups)
-	r.diskBytes += bytes
+	r.chunkBytes += newChunkBytes
+	r.diskBytes += totalAdded
 	return nil
 }
 
@@ -495,11 +808,25 @@ func (r *BackupRepository) OpenArtifact(digest [sha256.Size]byte, index int) (*P
 	if r == nil {
 		return nil, ErrRepository
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	record, ok := r.records[digest]
 	if r.closed || r.failed || !ok || index < 0 || index >= len(record.certificate.Groups) {
 		return nil, ErrNotFound
+	}
+	return r.openArtifactLocked(digest, record, index)
+}
+
+func (r *BackupRepository) openArtifactLocked(digest [sha256.Size]byte, record backupRecord, index int) (*PublishedArtifact, error) {
+	if recipe, ok := record.recipes[index]; ok {
+		if recipe.HasParentRef {
+			parentRec, exists := r.records[recipe.ParentRefDigest]
+			if !exists || int(recipe.ParentRefGroupIndex) >= len(parentRec.certificate.Groups) {
+				return nil, ErrRepository
+			}
+			return r.openArtifactLocked(recipe.ParentRefDigest, parentRec, int(recipe.ParentRefGroupIndex))
+		}
+		return r.openChunkedArtifactLocked(recipe)
 	}
 	file, err := openBackupRegular(r.root, artifactName(digest, index), os.O_RDONLY, 0)
 	if err != nil {
@@ -529,8 +856,8 @@ func (r *BackupRepository) OpenBackupArtifact(ctx context.Context, operation [sh
 	if cause := context.Cause(ctx); cause != nil {
 		return nil, cause
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.closed || r.failed {
 		return nil, ErrRepository
 	}
@@ -550,20 +877,7 @@ func (r *BackupRepository) OpenBackupArtifact(ctx context.Context, operation [sh
 	if matches != 1 {
 		return nil, ErrNotFound
 	}
-	record := r.records[digest]
-	file, err := openBackupRegular(r.root, artifactName(digest, index), os.O_RDONLY, 0)
-	if err != nil {
-		return nil, errors.Join(ErrRepository, err)
-	}
-	if _, err = verifyArtifact(file, record.certificate.Groups[index]); err != nil {
-		_ = file.Close()
-		return nil, errors.Join(ErrRepository, err)
-	}
-	if _, err = file.Seek(0, io.SeekStart); err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	return &PublishedArtifact{file: file, remaining: record.certificate.Groups[index].ArtifactBytes}, nil
+	return r.openArtifactLocked(digest, r.records[digest], index)
 }
 
 // BackupSummary describes one published backup without exposing a path.
@@ -573,6 +887,12 @@ type BackupSummary struct {
 	CatalogGeneration uint64
 	Groups            int
 	Bytes             uint64
+	BaseBackupID      [sha256.Size]byte
+	ParentBackupID    [sha256.Size]byte
+	ChainDepth        uint32
+	ReusedChunkCount  uint64
+	NewChunkCount     uint64
+	SavedBytes        uint64
 }
 
 // List returns every published backup ordered by operation then certificate.
@@ -587,9 +907,20 @@ func (r *BackupRepository) List() ([]BackupSummary, error) {
 	}
 	summaries := make([]BackupSummary, 0, len(r.records))
 	for digest, record := range r.records {
-		summaries = append(summaries, BackupSummary{Operation: record.certificate.Operation,
-			Certificate: digest, CatalogGeneration: record.certificate.CatalogGeneration,
-			Groups: len(record.certificate.Groups), Bytes: record.rawBytes})
+		c := record.certificate
+		summaries = append(summaries, BackupSummary{
+			Operation:         c.Operation,
+			Certificate:       digest,
+			CatalogGeneration: c.CatalogGeneration,
+			Groups:            len(c.Groups),
+			Bytes:             record.rawBytes,
+			BaseBackupID:      c.BaseBackupID,
+			ParentBackupID:    c.ParentBackupID,
+			ChainDepth:        c.ChainDepth,
+			ReusedChunkCount:  c.ReusedChunkCount,
+			NewChunkCount:     c.NewChunkCount,
+			SavedBytes:        c.SavedBytes,
+		})
 	}
 	slices.SortFunc(summaries, func(a, b BackupSummary) int {
 		if order := bytes.Compare(a.Operation[:], b.Operation[:]); order != 0 {
@@ -624,6 +955,8 @@ func (r *BackupRepository) ReleaseOperation(operation [sha256.Size]byte) ([sha25
 }
 
 // Release durably removes publication authority before reclaiming bytes.
+// It refuses to delete a backup that is still referenced by retained
+// incremental backups (returning ErrBackupHasDependents).
 func (r *BackupRepository) Release(digest [sha256.Size]byte) error {
 	if r == nil {
 		return ErrRepository
@@ -633,9 +966,16 @@ func (r *BackupRepository) Release(digest [sha256.Size]byte) error {
 	if r.closed || r.failed {
 		return ErrRepository
 	}
+	return r.releaseLocked(digest)
+}
+
+func (r *BackupRepository) releaseLocked(digest [sha256.Size]byte) error {
 	record, ok := r.records[digest]
 	if !ok {
 		return ErrNotFound
+	}
+	if r.hasDependentsLocked(digest) {
+		return ErrBackupHasDependents
 	}
 	if err := replaceBackupEntry(r.root, certificateName(digest), deletingName(digest)); err != nil {
 		return err
@@ -655,9 +995,74 @@ func (r *BackupRepository) Release(digest [sha256.Size]byte) error {
 		r.failed = true
 		return err
 	}
+	var reclaimedChunks uint64
+	if len(record.recipes) > 0 {
+		reclaimedChunks = r.releaseRecipeChunksLocked(record.recipes)
+	}
 	r.artifacts -= len(record.certificate.Groups)
-	r.diskBytes -= record.rawBytes
+	r.diskBytes -= record.rawBytes + reclaimedChunks
+	r.chunkBytes -= reclaimedChunks
 	return nil
+}
+
+func (r *BackupRepository) hasDependentsLocked(digest [sha256.Size]byte) bool {
+	for candidateDigest, rec := range r.records {
+		if candidateDigest == digest {
+			continue
+		}
+		if rec.certificate.ParentBackupID == digest || rec.certificate.BaseBackupID == digest {
+			return true
+		}
+		for _, recipe := range rec.recipes {
+			if recipe.HasParentRef && recipe.ParentRefDigest == digest {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *BackupRepository) releaseRecipeChunksLocked(recipes map[int]ChunkRecipe) uint64 {
+	var reclaimed uint64
+	removedAny := false
+	for _, recipe := range recipes {
+		for _, entry := range recipe.Chunks {
+			meta, ok := r.chunks[entry.ChunkHash]
+			if !ok {
+				continue
+			}
+			meta.refs--
+			if meta.refs <= 0 {
+				if r.activeChunkPins[entry.ChunkHash] == 0 &&
+					r.stagingChunks[entry.ChunkHash] == 0 &&
+					!r.isChunkPinnedByResumeLocked(entry.ChunkHash) {
+					_ = r.root.Remove(chunkName(entry.ChunkHash))
+					removedAny = true
+				}
+				delete(r.chunks, entry.ChunkHash)
+				reclaimed += meta.storedBytes
+			} else {
+				r.chunks[entry.ChunkHash] = meta
+			}
+		}
+	}
+	if removedAny {
+		_ = syncBackupRoot(r.root)
+	}
+	return reclaimed
+}
+
+func (r *BackupRepository) isChunkPinnedByResumeLocked(hash [sha256.Size]byte) bool {
+	for _, cp := range r.resumes {
+		for _, item := range cp.Completed {
+			for _, entry := range item.Recipe.Chunks {
+				if entry.ChunkHash == hash {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (r *BackupRepository) finishDelete(digest [sha256.Size]byte) error {
@@ -666,9 +1071,21 @@ func (r *BackupRepository) finishDelete(digest [sha256.Size]byte) error {
 		return err
 	}
 	for _, entry := range entries {
-		artifactDigest, _, ok := parseArtifactName(entry.Name(), "a-")
-		if ok && artifactDigest == digest {
-			if err := r.root.Remove(entry.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		name := entry.Name()
+		if artifactDigest, _, ok := parseArtifactName(name, "a-"); ok && artifactDigest == digest {
+			if err := r.root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			continue
+		}
+		if recipeDigest, _, ok := parseArtifactName(name, "m-"); ok && recipeDigest == digest {
+			if err := r.root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			continue
+		}
+		if sidecarDigest, _, ok := parseConsistentSidecarName(name); ok && sidecarDigest == digest {
+			if err := r.root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
@@ -685,9 +1102,16 @@ func (r *BackupRepository) Stats() RepositoryStats {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return RepositoryStats{Backups: len(r.records), Artifacts: r.artifacts, DiskBytes: r.diskBytes,
-		BackupCapacity: r.limits.MaxBackups, ArtifactCapacity: r.limits.MaxArtifacts,
-		DiskCapacity: r.limits.MaxDiskBytes}
+	return RepositoryStats{
+		Backups:          len(r.records),
+		Artifacts:        r.artifacts,
+		DiskBytes:        r.diskBytes,
+		BackupCapacity:   r.limits.MaxBackups,
+		ArtifactCapacity: r.limits.MaxArtifacts,
+		DiskCapacity:     r.limits.MaxDiskBytes,
+		UniqueChunks:     len(r.chunks),
+		ChunkDiskBytes:   r.chunkBytes,
+	}
 }
 
 func (r *BackupRepository) Close() error {

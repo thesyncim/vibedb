@@ -241,18 +241,23 @@ func ReplayArchive(
 	// Pass 1: verify every relevant WAL segment's SHA-256 chain, LSN continuity,
 	// group identity, and per-group Raft index continuity fail-closed BEFORE
 	// applying any entries to sink so a corrupt or gapped archive never
-	// partially mutates the restore target.
+	// partially mutates the restore target. Only segment keys and the terminal
+	// stop LSN are retained (bounded memory — entry payloads are never buffered
+	// across the whole archive).
 	selectedGroup := strings.TrimSpace(opts.Group)
 	discoveredGroups := make(map[string]struct{})
 	tracker := newContinuityTracker()
 	var (
-		prevHdr     SegmentHeader
-		prevSHA     [32]byte
-		hasPrev     bool
-		bridgedBase bool
-		stopped     bool
-		planned     []ArchivedEntry
-		baseLSN     uint64
+		prevHdr          SegmentHeader
+		prevSHA          [32]byte
+		hasPrev          bool
+		bridgedBase      bool
+		stopped          bool
+		verifiedSegments []string
+		matchedCount     uint64
+		highestIndex     uint64
+		stopLSN          uint64
+		baseLSN          uint64
 	)
 	if selected != nil {
 		baseLSN = selected.manifest.BaseLSN
@@ -315,6 +320,7 @@ func ReplayArchive(
 		}
 
 		res.SegmentsScanned++
+		segHadMatch := false
 		err = decoder.decodePayload(raw, hdr, func(rec WALRecord) error {
 			if selected != nil && rec.LSN <= baseLSN {
 				return nil
@@ -407,17 +413,17 @@ func ReplayArchive(
 			if gap != nil {
 				return gapError(gap, baseLSN)
 			}
-			planned = append(planned, ArchivedEntry{
-				Group:             group,
-				Index:             index,
-				LSN:               rec.LSN,
-				TimestampUnixNano: rec.TimestampUnixNano,
-				Data:              append([]byte(nil), rec.Value...),
-			})
+			matchedCount++
+			highestIndex = index
+			stopLSN = rec.LSN
+			segHadMatch = true
 			return nil
 		})
 		if err != nil {
 			return ReplayResult{}, err
+		}
+		if segHadMatch {
+			verifiedSegments = append(verifiedSegments, obj.Key)
 		}
 		if stopped {
 			break
@@ -440,40 +446,70 @@ func ReplayArchive(
 		}
 	}
 	if opts.UntilIndex > 0 {
-		if len(planned) == 0 || planned[len(planned)-1].Index < opts.UntilIndex {
-			highest := uint64(0)
-			if len(planned) > 0 {
-				highest = planned[len(planned)-1].Index
-			}
+		if matchedCount == 0 || highestIndex < opts.UntilIndex {
 			return ReplayResult{}, fmt.Errorf("%w: target index %d exceeds highest continuous archived index %d for group %q",
-				ErrTargetOutOfRange, opts.UntilIndex, highest, selectedGroup)
+				ErrTargetOutOfRange, opts.UntilIndex, highestIndex, selectedGroup)
 		}
 	}
-	if opts.UntilTimeUnixNano > 0 && len(planned) == 0 && selected == nil {
+	if opts.UntilTimeUnixNano > 0 && matchedCount == 0 && selected == nil {
 		return ReplayResult{}, fmt.Errorf("%w: no archived entries at or before %s for group %q",
 			ErrTargetOutOfRange, formatRecoveryTime(opts.UntilTimeUnixNano), selectedGroup)
 	}
 
-	// Pass 2: replay every verified, continuous entry into sink.
+	// Pass 2: stream verified segments one at a time (bounded O(1 segment) RAM)
+	// and apply every matching continuous entry up to stopLSN into sink.
 	var beforeSkipped uint64
 	if ms, ok := sink.(*MachineRestoreSink); ok {
 		beforeSkipped = ms.SkippedCount
 	}
-	for _, entry := range planned {
+	for _, segKey := range verifiedSegments {
 		if err := ctx.Err(); err != nil {
 			return ReplayResult{}, err
 		}
-		if err := sink.ApplyArchivedEntry(ctx, entry); err != nil {
-			return ReplayResult{}, fmt.Errorf("pitr: replay group %q index %d (lsn %d): %w",
-				entry.Group, entry.Index, entry.LSN, err)
+		raw, getErr := store.Get(ctx, segKey)
+		if getErr != nil {
+			return ReplayResult{}, fmt.Errorf("pitr: read verified wal segment %q: %w", segKey, getErr)
 		}
-		if res.FirstIndex == 0 {
-			res.FirstIndex = entry.Index
+		hdr, _, decErr := decoder.DecodeHeader(raw)
+		if decErr != nil {
+			return ReplayResult{}, fmt.Errorf("pitr: re-verify wal segment %q: %w", segKey, decErr)
 		}
-		res.FinalIndex = entry.Index
-		res.FinalLSN = entry.LSN
-		res.FinalTimestampUnixNano = entry.TimestampUnixNano
-		res.AppliedCount++
+		if err := decoder.decodePayload(raw, hdr, func(rec WALRecord) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if selected != nil && rec.LSN <= baseLSN {
+				return nil
+			}
+			if rec.LSN > stopLSN || rec.Kind != RecordPut {
+				return nil
+			}
+			group, index, ok := ParseEntryKey(rec.Key)
+			if !ok || group != selectedGroup {
+				return nil
+			}
+			entry := ArchivedEntry{
+				Group:             group,
+				Index:             index,
+				LSN:               rec.LSN,
+				TimestampUnixNano: rec.TimestampUnixNano,
+				Data:              append([]byte(nil), rec.Value...),
+			}
+			if err := sink.ApplyArchivedEntry(ctx, entry); err != nil {
+				return fmt.Errorf("pitr: replay group %q index %d (lsn %d): %w",
+					entry.Group, entry.Index, entry.LSN, err)
+			}
+			if res.FirstIndex == 0 {
+				res.FirstIndex = entry.Index
+			}
+			res.FinalIndex = entry.Index
+			res.FinalLSN = entry.LSN
+			res.FinalTimestampUnixNano = entry.TimestampUnixNano
+			res.AppliedCount++
+			return nil
+		}); err != nil {
+			return ReplayResult{}, err
+		}
 	}
 	if ms, ok := sink.(*MachineRestoreSink); ok {
 		skipped := ms.SkippedCount - beforeSkipped

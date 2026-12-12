@@ -1,0 +1,569 @@
+package clusterbackup
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/pierrec/lz4/v4"
+)
+
+const (
+	// DefaultDedupChunkBytes is the default content-addressed chunk size for
+	// chunked and incremental backups.
+	DefaultDedupChunkBytes = 64 << 10
+	// MinDedupChunkBytes prevents pathological chunk-manifest framing overhead.
+	MinDedupChunkBytes = 4 << 10
+	// MaxDedupChunkBytes caps single chunk memory for streaming verification
+	// and LZ4 decompression-bomb protection.
+	MaxDedupChunkBytes = 4 << 20
+
+	chunkBlobVersion      = uint8(1)
+	chunkBlobFlagLZ4      = uint8(1)
+	chunkBlobHeaderBytes  = 56
+	chunkBlobTrailerBytes = sha256.Size
+
+	chunkRecipeVersion           = uint16(1)
+	chunkRecipeFlagParentRef     = uint16(1)
+	chunkRecipeHeaderBytes       = 96
+	chunkRecipeEntryBytes        = 40
+	chunkRecipeTrailerBytes      = sha256.Size
+	AbsoluteMaxChunkRecipeBytes  = 32 << 20
+	AbsoluteMaxChunksPerArtifact = (AbsoluteMaxChunkRecipeBytes - chunkRecipeHeaderBytes - chunkRecipeTrailerBytes) / chunkRecipeEntryBytes
+
+	resumeCheckpointVersion          = uint16(1)
+	resumeCheckpointHeaderSize       = 136
+	resumeCheckpointGroupFixedBytes  = 4 + GroupCutBytes + 8 + 8 + 8 + 4
+	resumeCheckpointTrailerBytes     = sha256.Size
+	AbsoluteMaxResumeCheckpointBytes = 32 << 20
+)
+
+var (
+	chunkBlobMagic        = [8]byte{'V', 'B', 'C', 'H', 'K', 'B', 'L', 'B'}
+	chunkRecipeMagic      = [8]byte{'V', 'B', 'C', 'H', 'K', 'M', 'N', 'F'}
+	resumeCheckpointMagic = [8]byte{'V', 'B', 'R', 'E', 'S', 'U', 'M', 'E'}
+
+	ErrChunkCorrupt = errors.New("clusterbackup: corrupted content-addressed chunk")
+)
+
+type chunkBlobHeader struct {
+	Version      uint8
+	Flags        uint8
+	RawBytes     uint32
+	PayloadBytes uint32
+	RawSHA256    [sha256.Size]byte
+}
+
+func (h chunkBlobHeader) CompressedLZ4() bool {
+	return h.Flags&chunkBlobFlagLZ4 != 0
+}
+
+// ChunkRecipeEntry names one immutable content-addressed chunk blob in an
+// artifact's ordered chunk recipe.
+type ChunkRecipeEntry struct {
+	ChunkHash   [sha256.Size]byte
+	RawBytes    uint32
+	StoredBytes uint32
+}
+
+// ChunkRecipe describes how to reconstruct one certified shard artifact from
+// content-addressed chunks (or from an unchanged flat parent artifact).
+type ChunkRecipe struct {
+	ArtifactBytes       uint64
+	ArtifactHash        [sha256.Size]byte
+	HasParentRef        bool
+	ParentRefDigest     [sha256.Size]byte
+	ParentRefGroupIndex uint32
+	Chunks              []ChunkRecipeEntry
+}
+
+func encodeChunkBlob(
+	dst []byte,
+	raw []byte,
+	rawHash [sha256.Size]byte,
+	compressLZ4 bool,
+	comp *lz4.Compressor,
+	compBuf []byte,
+) (encoded []byte, compressed bool, nextCompBuf []byte, err error) {
+	if len(raw) == 0 || len(raw) > MaxDedupChunkBytes {
+		return nil, false, compBuf, fmt.Errorf("%w: chunk size %d out of bounds", ErrChunkCorrupt, len(raw))
+	}
+	payload := raw
+	flags := uint8(0)
+	nextCompBuf = compBuf
+	if compressLZ4 {
+		bound := lz4.CompressBlockBound(len(raw))
+		if bound > 0 {
+			if cap(nextCompBuf) < bound {
+				nextCompBuf = make([]byte, bound)
+			} else {
+				nextCompBuf = nextCompBuf[:bound]
+			}
+			var c lz4.Compressor
+			if comp == nil {
+				comp = &c
+			}
+			n, compErr := comp.CompressBlock(raw, nextCompBuf)
+			if compErr == nil && n > 0 && n < len(raw) {
+				payload = nextCompBuf[:n]
+				flags = chunkBlobFlagLZ4
+				compressed = true
+			}
+		}
+	}
+	totalLen := chunkBlobHeaderBytes + len(payload) + chunkBlobTrailerBytes
+	if cap(dst) < totalLen {
+		dst = make([]byte, totalLen)
+	} else {
+		dst = dst[:totalLen]
+	}
+	copy(dst[0:8], chunkBlobMagic[:])
+	dst[8] = chunkBlobVersion
+	dst[9] = flags
+	dst[10], dst[11] = 0, 0
+	binary.BigEndian.PutUint32(dst[12:16], uint32(len(raw)))
+	binary.BigEndian.PutUint32(dst[16:20], uint32(len(payload)))
+	clear(dst[20:24])
+	copy(dst[24:56], rawHash[:])
+	copy(dst[chunkBlobHeaderBytes:chunkBlobHeaderBytes+len(payload)], payload)
+	sum := sha256.Sum256(dst[:chunkBlobHeaderBytes+len(payload)])
+	copy(dst[chunkBlobHeaderBytes+len(payload):], sum[:])
+	return dst, compressed, nextCompBuf, nil
+}
+
+func decodeChunkBlob(encoded []byte, expectedRawHash [sha256.Size]byte, dstBuf []byte) ([]byte, chunkBlobHeader, error) {
+	if len(encoded) < chunkBlobHeaderBytes+chunkBlobTrailerBytes {
+		return nil, chunkBlobHeader{}, fmt.Errorf("%w: chunk blob truncated (%d bytes)", ErrChunkCorrupt, len(encoded))
+	}
+	if [8]byte(encoded[0:8]) != chunkBlobMagic {
+		return nil, chunkBlobHeader{}, fmt.Errorf("%w: bad chunk blob magic", ErrChunkCorrupt)
+	}
+	hdr := chunkBlobHeader{
+		Version:      encoded[8],
+		Flags:        encoded[9],
+		RawBytes:     binary.BigEndian.Uint32(encoded[12:16]),
+		PayloadBytes: binary.BigEndian.Uint32(encoded[16:20]),
+	}
+	copy(hdr.RawSHA256[:], encoded[24:56])
+	if hdr.Version != chunkBlobVersion ||
+		hdr.Flags&^chunkBlobFlagLZ4 != 0 ||
+		encoded[10] != 0 || encoded[11] != 0 ||
+		binary.BigEndian.Uint32(encoded[20:24]) != 0 {
+		return nil, chunkBlobHeader{}, fmt.Errorf("%w: invalid chunk blob header flags/reserved", ErrChunkCorrupt)
+	}
+	if hdr.RawBytes == 0 || hdr.RawBytes > MaxDedupChunkBytes || hdr.PayloadBytes == 0 {
+		return nil, chunkBlobHeader{}, fmt.Errorf("%w: invalid chunk blob lengths raw=%d payload=%d", ErrChunkCorrupt, hdr.RawBytes, hdr.PayloadBytes)
+	}
+	wantLen := uint64(chunkBlobHeaderBytes) + uint64(hdr.PayloadBytes) + uint64(chunkBlobTrailerBytes)
+	if uint64(len(encoded)) != wantLen {
+		return nil, chunkBlobHeader{}, fmt.Errorf("%w: chunk blob length mismatch got=%d want=%d", ErrChunkCorrupt, len(encoded), wantLen)
+	}
+	checksumOff := len(encoded) - chunkBlobTrailerBytes
+	gotTrailer := sha256.Sum256(encoded[:checksumOff])
+	if gotTrailer != [sha256.Size]byte(encoded[checksumOff:]) {
+		return nil, chunkBlobHeader{}, fmt.Errorf("%w: chunk blob sha256 checksum mismatch", ErrChunkCorrupt)
+	}
+	if expectedRawHash != ([sha256.Size]byte{}) && hdr.RawSHA256 != expectedRawHash {
+		return nil, chunkBlobHeader{}, fmt.Errorf("%w: chunk header raw sha256 mismatch", ErrChunkCorrupt)
+	}
+
+	payload := encoded[chunkBlobHeaderBytes:checksumOff]
+	var raw []byte
+	if hdr.CompressedLZ4() {
+		targetLen := int(hdr.RawBytes)
+		if cap(dstBuf) < targetLen {
+			dstBuf = make([]byte, targetLen)
+		} else {
+			dstBuf = dstBuf[:targetLen]
+		}
+		n, err := lz4.UncompressBlock(payload, dstBuf)
+		if err != nil {
+			return nil, hdr, fmt.Errorf("%w: lz4 decompress chunk: %v", ErrChunkCorrupt, err)
+		}
+		if n != targetLen {
+			return nil, hdr, fmt.Errorf("%w: lz4 decompressed length %d != header %d", ErrChunkCorrupt, n, targetLen)
+		}
+		raw = dstBuf[:n]
+	} else {
+		if hdr.PayloadBytes != hdr.RawBytes {
+			return nil, hdr, fmt.Errorf("%w: uncompressed chunk payload %d != raw %d", ErrChunkCorrupt, hdr.PayloadBytes, hdr.RawBytes)
+		}
+		raw = payload
+	}
+	actualRawHash := sha256.Sum256(raw)
+	if actualRawHash != hdr.RawSHA256 {
+		return nil, hdr, fmt.Errorf("%w: chunk raw payload sha256 mismatch", ErrChunkCorrupt)
+	}
+	return raw, hdr, nil
+}
+
+// AppendChunkRecipe encodes an authenticated ChunkRecipe with trailing SHA-256.
+func AppendChunkRecipe(dst []byte, recipe ChunkRecipe) ([]byte, error) {
+	if recipe.ArtifactBytes == 0 || recipe.ArtifactHash == ([sha256.Size]byte{}) {
+		return dst, ErrArtifactEvidence
+	}
+	var flags uint16
+	if recipe.HasParentRef {
+		flags = chunkRecipeFlagParentRef
+		if recipe.ParentRefDigest == ([sha256.Size]byte{}) || len(recipe.Chunks) != 0 {
+			return dst, ErrArtifactEvidence
+		}
+	} else {
+		if recipe.ParentRefDigest != ([sha256.Size]byte{}) || recipe.ParentRefGroupIndex != 0 ||
+			len(recipe.Chunks) == 0 || len(recipe.Chunks) > AbsoluteMaxChunksPerArtifact {
+			return dst, ErrArtifactEvidence
+		}
+		var sum uint64
+		for _, entry := range recipe.Chunks {
+			if entry.ChunkHash == ([sha256.Size]byte{}) || entry.RawBytes == 0 ||
+				entry.RawBytes > MaxDedupChunkBytes || entry.StoredBytes < chunkBlobHeaderBytes+chunkBlobTrailerBytes+1 {
+				return dst, ErrArtifactEvidence
+			}
+			if uint64(entry.RawBytes) > recipe.ArtifactBytes-sum {
+				return dst, ErrArtifactEvidence
+			}
+			sum += uint64(entry.RawBytes)
+		}
+		if sum != recipe.ArtifactBytes {
+			return dst, ErrArtifactEvidence
+		}
+	}
+	size := chunkRecipeHeaderBytes + len(recipe.Chunks)*chunkRecipeEntryBytes + chunkRecipeTrailerBytes
+	if len(dst) > math.MaxInt-size {
+		return dst, ErrBound
+	}
+	start := len(dst)
+	dst = append(dst, make([]byte, size)...)
+	raw := dst[start:]
+	copy(raw[0:8], chunkRecipeMagic[:])
+	binary.BigEndian.PutUint16(raw[8:10], chunkRecipeVersion)
+	binary.BigEndian.PutUint16(raw[10:12], flags)
+	binary.BigEndian.PutUint32(raw[12:16], uint32(len(recipe.Chunks)))
+	binary.BigEndian.PutUint64(raw[16:24], recipe.ArtifactBytes)
+	copy(raw[24:56], recipe.ArtifactHash[:])
+	copy(raw[56:88], recipe.ParentRefDigest[:])
+	binary.BigEndian.PutUint32(raw[88:92], recipe.ParentRefGroupIndex)
+	clear(raw[92:96])
+	off := chunkRecipeHeaderBytes
+	for _, entry := range recipe.Chunks {
+		copy(raw[off:off+32], entry.ChunkHash[:])
+		binary.BigEndian.PutUint32(raw[off+32:off+36], entry.RawBytes)
+		binary.BigEndian.PutUint32(raw[off+36:off+40], entry.StoredBytes)
+		off += chunkRecipeEntryBytes
+	}
+	sum := sha256.Sum256(raw[:off])
+	copy(raw[off:], sum[:])
+	return dst, nil
+}
+
+// OpenChunkRecipe authenticates and decodes a ChunkRecipe.
+func OpenChunkRecipe(raw []byte) (ChunkRecipe, error) {
+	if len(raw) < chunkRecipeHeaderBytes+chunkRecipeTrailerBytes || len(raw) > AbsoluteMaxChunkRecipeBytes {
+		return ChunkRecipe{}, ErrArtifactEvidence
+	}
+	if [8]byte(raw[0:8]) != chunkRecipeMagic ||
+		binary.BigEndian.Uint16(raw[8:10]) != chunkRecipeVersion ||
+		binary.BigEndian.Uint32(raw[92:96]) != 0 {
+		return ChunkRecipe{}, ErrArtifactEvidence
+	}
+	flags := binary.BigEndian.Uint16(raw[10:12])
+	if flags&^chunkRecipeFlagParentRef != 0 {
+		return ChunkRecipe{}, ErrArtifactEvidence
+	}
+	count := int(binary.BigEndian.Uint32(raw[12:16]))
+	if count < 0 || count > AbsoluteMaxChunksPerArtifact {
+		return ChunkRecipe{}, ErrArtifactEvidence
+	}
+	wantLen := chunkRecipeHeaderBytes + count*chunkRecipeEntryBytes + chunkRecipeTrailerBytes
+	if len(raw) != wantLen {
+		return ChunkRecipe{}, ErrArtifactEvidence
+	}
+	trailerOff := len(raw) - chunkRecipeTrailerBytes
+	if sha256.Sum256(raw[:trailerOff]) != [sha256.Size]byte(raw[trailerOff:]) {
+		return ChunkRecipe{}, ErrArtifactEvidence
+	}
+	recipe := ChunkRecipe{
+		ArtifactBytes:       binary.BigEndian.Uint64(raw[16:24]),
+		HasParentRef:        flags&chunkRecipeFlagParentRef != 0,
+		ParentRefGroupIndex: binary.BigEndian.Uint32(raw[88:92]),
+	}
+	copy(recipe.ArtifactHash[:], raw[24:56])
+	copy(recipe.ParentRefDigest[:], raw[56:88])
+	if count > 0 {
+		recipe.Chunks = make([]ChunkRecipeEntry, count)
+		off := chunkRecipeHeaderBytes
+		for i := range count {
+			copy(recipe.Chunks[i].ChunkHash[:], raw[off:off+32])
+			recipe.Chunks[i].RawBytes = binary.BigEndian.Uint32(raw[off+32 : off+36])
+			recipe.Chunks[i].StoredBytes = binary.BigEndian.Uint32(raw[off+36 : off+40])
+			off += chunkRecipeEntryBytes
+		}
+	}
+	if _, err := AppendChunkRecipe(nil, recipe); err != nil {
+		return ChunkRecipe{}, err
+	}
+	return recipe, nil
+}
+
+type resumableGroupState struct {
+	GroupIndex   uint32
+	Cut          GroupCut
+	Recipe       ChunkRecipe
+	ReusedChunks uint64
+	NewChunks    uint64
+	SavedBytes   uint64
+}
+
+type resumableCheckpoint struct {
+	Operation         [sha256.Size]byte
+	ParentBackupID    [sha256.Size]byte
+	CatalogGeneration uint64
+	CatalogDigest     [sha256.Size]byte
+	PolicyGeneration  uint64
+	GroupCount        uint32
+	ChunkBytes        uint32
+	CompressLZ4       bool
+	Completed         []resumableGroupState
+}
+
+func appendResumableCheckpoint(dst []byte, cp resumableCheckpoint) ([]byte, error) {
+	if cp.Operation == ([sha256.Size]byte{}) || cp.CatalogGeneration == 0 ||
+		cp.CatalogDigest == ([sha256.Size]byte{}) || cp.PolicyGeneration == 0 ||
+		cp.GroupCount == 0 || cp.GroupCount > AbsoluteMaxGroupCuts ||
+		len(cp.Completed) > int(cp.GroupCount) {
+		return dst, ErrRepository
+	}
+	encodedRecipes := make([][]byte, len(cp.Completed))
+	for i, item := range cp.Completed {
+		if item.GroupIndex >= cp.GroupCount || !item.Cut.Valid() {
+			return dst, ErrRepository
+		}
+		rawRecipe, err := AppendChunkRecipe(nil, item.Recipe)
+		if err != nil {
+			return dst, err
+		}
+		encodedRecipes[i] = rawRecipe
+	}
+	return appendResumableCheckpointPayload(dst, cp, encodedRecipes)
+}
+
+func appendResumableCheckpointPayload(dst []byte, cp resumableCheckpoint, encodedRecipes [][]byte) ([]byte, error) {
+	bodySize := resumeCheckpointHeaderSize + resumeCheckpointTrailerBytes
+	for _, rawRecipe := range encodedRecipes {
+		if bodySize > AbsoluteMaxResumeCheckpointBytes-resumeCheckpointGroupFixedBytes-len(rawRecipe) {
+			return dst, ErrBound
+		}
+		bodySize += resumeCheckpointGroupFixedBytes + len(rawRecipe)
+	}
+	start := len(dst)
+	dst = append(dst, make([]byte, bodySize)...)
+	raw := dst[start:]
+	copy(raw[0:8], resumeCheckpointMagic[:])
+	binary.BigEndian.PutUint16(raw[8:10], resumeCheckpointVersion)
+	var flags uint16
+	if cp.CompressLZ4 {
+		flags = 1
+	}
+	binary.BigEndian.PutUint16(raw[10:12], flags)
+	binary.BigEndian.PutUint32(raw[12:16], cp.GroupCount)
+	copy(raw[16:48], cp.Operation[:])
+	copy(raw[48:80], cp.ParentBackupID[:])
+	binary.BigEndian.PutUint64(raw[80:88], cp.CatalogGeneration)
+	copy(raw[88:120], cp.CatalogDigest[:])
+	binary.BigEndian.PutUint64(raw[120:128], cp.PolicyGeneration)
+	binary.BigEndian.PutUint32(raw[128:132], cp.ChunkBytes)
+	binary.BigEndian.PutUint32(raw[132:136], uint32(len(cp.Completed)))
+	off := resumeCheckpointHeaderSize
+	for i, item := range cp.Completed {
+		binary.BigEndian.PutUint32(raw[off:off+4], item.GroupIndex)
+		off += 4
+		appendGroupCut(raw[off:off+GroupCutBytes], item.Cut)
+		off += GroupCutBytes
+		binary.BigEndian.PutUint64(raw[off:off+8], item.ReusedChunks)
+		binary.BigEndian.PutUint64(raw[off+8:off+16], item.NewChunks)
+		binary.BigEndian.PutUint64(raw[off+16:off+24], item.SavedBytes)
+		binary.BigEndian.PutUint32(raw[off+24:off+28], uint32(len(encodedRecipes[i])))
+		off += 28
+		copy(raw[off:off+len(encodedRecipes[i])], encodedRecipes[i])
+		off += len(encodedRecipes[i])
+	}
+	sum := sha256.Sum256(raw[:off])
+	copy(raw[off:], sum[:])
+	return dst, nil
+}
+
+func openResumableCheckpoint(raw []byte) (resumableCheckpoint, error) {
+	if len(raw) < resumeCheckpointHeaderSize+resumeCheckpointTrailerBytes || len(raw) > AbsoluteMaxResumeCheckpointBytes {
+		return resumableCheckpoint{}, ErrRepository
+	}
+	if [8]byte(raw[0:8]) != resumeCheckpointMagic ||
+		binary.BigEndian.Uint16(raw[8:10]) != resumeCheckpointVersion {
+		return resumableCheckpoint{}, ErrRepository
+	}
+	flags := binary.BigEndian.Uint16(raw[10:12])
+	if flags&^uint16(1) != 0 {
+		return resumableCheckpoint{}, ErrRepository
+	}
+	trailerOff := len(raw) - resumeCheckpointTrailerBytes
+	if sha256.Sum256(raw[:trailerOff]) != [sha256.Size]byte(raw[trailerOff:]) {
+		return resumableCheckpoint{}, ErrRepository
+	}
+	cp := resumableCheckpoint{
+		GroupCount:        binary.BigEndian.Uint32(raw[12:16]),
+		CatalogGeneration: binary.BigEndian.Uint64(raw[80:88]),
+		PolicyGeneration:  binary.BigEndian.Uint64(raw[120:128]),
+		ChunkBytes:        binary.BigEndian.Uint32(raw[128:132]),
+		CompressLZ4:       flags&1 != 0,
+	}
+	copy(cp.Operation[:], raw[16:48])
+	copy(cp.ParentBackupID[:], raw[48:80])
+	copy(cp.CatalogDigest[:], raw[88:120])
+	completedCount := int(binary.BigEndian.Uint32(raw[132:136]))
+	if cp.Operation == ([sha256.Size]byte{}) || cp.CatalogGeneration == 0 ||
+		cp.CatalogDigest == ([sha256.Size]byte{}) || cp.PolicyGeneration == 0 ||
+		cp.GroupCount == 0 || cp.GroupCount > AbsoluteMaxGroupCuts ||
+		completedCount < 0 || completedCount > int(cp.GroupCount) {
+		return resumableCheckpoint{}, ErrRepository
+	}
+	cp.Completed = make([]resumableGroupState, completedCount)
+	seen := make(map[uint32]struct{}, completedCount)
+	off := resumeCheckpointHeaderSize
+	for i := range completedCount {
+		if trailerOff-off < resumeCheckpointGroupFixedBytes {
+			return resumableCheckpoint{}, ErrRepository
+		}
+		groupIdx := binary.BigEndian.Uint32(raw[off : off+4])
+		off += 4
+		if groupIdx >= cp.GroupCount {
+			return resumableCheckpoint{}, ErrRepository
+		}
+		if _, dup := seen[groupIdx]; dup {
+			return resumableCheckpoint{}, ErrRepository
+		}
+		seen[groupIdx] = struct{}{}
+		cut := openGroupCut(raw[off : off+GroupCutBytes])
+		off += GroupCutBytes
+		if !cut.Valid() {
+			return resumableCheckpoint{}, ErrRepository
+		}
+		reused := binary.BigEndian.Uint64(raw[off : off+8])
+		newChunks := binary.BigEndian.Uint64(raw[off+8 : off+16])
+		saved := binary.BigEndian.Uint64(raw[off+16 : off+24])
+		recipeLen := int(binary.BigEndian.Uint32(raw[off+24 : off+28]))
+		off += 28
+		if recipeLen <= 0 || recipeLen > trailerOff-off {
+			return resumableCheckpoint{}, ErrRepository
+		}
+		recipe, err := OpenChunkRecipe(raw[off : off+recipeLen])
+		if err != nil || recipe.ArtifactBytes != cut.ArtifactBytes || recipe.ArtifactHash != cut.ArtifactHash {
+			return resumableCheckpoint{}, ErrRepository
+		}
+		off += recipeLen
+		cp.Completed[i] = resumableGroupState{
+			GroupIndex:   groupIdx,
+			Cut:          cut,
+			Recipe:       recipe,
+			ReusedChunks: reused,
+			NewChunks:    newChunks,
+			SavedBytes:   saved,
+		}
+	}
+	if off != trailerOff {
+		return resumableCheckpoint{}, ErrRepository
+	}
+	return cp, nil
+}
+
+func chunkName(hash [sha256.Size]byte) string { return "k-" + digestText(hash) }
+func chunkTempName(hash [sha256.Size]byte, nonce uint64) string {
+	return "tk-" + digestText(hash) + "-" + strconv.FormatUint(nonce, 16)
+}
+func recipeName(digest [sha256.Size]byte, index int) string {
+	return "m-" + digestText(digest) + "-" + strconv.FormatUint(uint64(index), 16)
+}
+func recipeTempName(digest [sha256.Size]byte, index int) string {
+	return "tm-" + digestText(digest) + "-" + strconv.FormatUint(uint64(index), 16)
+}
+func resumeName(operation [sha256.Size]byte) string {
+	return "resume-" + digestText(operation) + ".chk"
+}
+func resumeTempName(operation [sha256.Size]byte) string {
+	return "resume-" + digestText(operation) + ".chk.tmp"
+}
+
+func parseChunkTempName(name string) (digest [sha256.Size]byte, ok bool) {
+	if _, _, ok := parseArtifactName(name, "tk-"); ok {
+		return digest, true
+	}
+	// Also tolerate non-hex-31bit uint64 nonce suffixes on tk-<64hex>-<hex>.
+	const prefix = "tk-"
+	base := len(prefix) + sha256.Size*2
+	if len(name) <= base+1 || !strings.HasPrefix(name, prefix) || name[base] != '-' {
+		return digest, false
+	}
+	n, err := hex.Decode(digest[:], []byte(name[len(prefix):base]))
+	if err != nil || n != sha256.Size || digestText(digest) != name[len(prefix):base] {
+		return digest, false
+	}
+	if _, err := strconv.ParseUint(name[base+1:], 16, 64); err != nil {
+		return digest, false
+	}
+	return digest, true
+}
+
+func parseConsistentSidecarName(name string) (digest [sha256.Size]byte, temp bool, ok bool) {
+	const prefix = "consistent-"
+	if !strings.HasPrefix(name, prefix) {
+		return digest, false, false
+	}
+	rest := name[len(prefix):]
+	if strings.HasSuffix(rest, ".cert.tmp") {
+		temp = true
+		rest = strings.TrimSuffix(rest, ".cert.tmp")
+	} else if strings.HasSuffix(rest, ".cert") {
+		rest = strings.TrimSuffix(rest, ".cert")
+	} else {
+		return digest, false, false
+	}
+	if len(rest) != sha256.Size*2 {
+		return digest, false, false
+	}
+	n, err := hex.Decode(digest[:], []byte(rest))
+	return digest, temp, err == nil && n == sha256.Size && digestText(digest) == rest
+}
+
+func parseResumeName(name string) (operation [sha256.Size]byte, temp bool, ok bool) {
+	const prefix = "resume-"
+	if !strings.HasPrefix(name, prefix) {
+		return operation, false, false
+	}
+	rest := name[len(prefix):]
+	if strings.HasSuffix(rest, ".chk.tmp") {
+		temp = true
+		rest = strings.TrimSuffix(rest, ".chk.tmp")
+	} else if strings.HasSuffix(rest, ".chk") {
+		rest = strings.TrimSuffix(rest, ".chk")
+	} else {
+		return operation, false, false
+	}
+	if len(rest) != sha256.Size*2 {
+		return operation, false, false
+	}
+	n, err := hex.Decode(operation[:], []byte(rest))
+	return operation, temp, err == nil && n == sha256.Size && digestText(operation) == rest
+}
+
+func normalizeDedupChunkBytes(requested int) (int, error) {
+	if requested == 0 {
+		return DefaultDedupChunkBytes, nil
+	}
+	if requested < MinDedupChunkBytes || requested > MaxDedupChunkBytes {
+		return 0, ErrBound
+	}
+	return requested, nil
+}
