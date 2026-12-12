@@ -536,6 +536,9 @@ func prepareTreeInCorrelationContext(
 			s.Release()
 			return nil, err
 		}
+		if shouldSwapLegacyTinJoin(tree) {
+			s.swapLegacyJoin = true
+		}
 	}
 	if err := s.prepareScalar(deferUnknownScalarOutput); err != nil {
 		s.Release()

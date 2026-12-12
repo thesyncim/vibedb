@@ -185,6 +185,7 @@ type ExecOptions struct {
 // scan — every BatchRows documents re-grew all of it from empty.
 type fileWorkspace struct {
 	small          *fileSmallScan
+	tin            *fileTinScratch
 	index          durable.IndexSession
 	skipFilter     durable.DataSkippingFilter
 	skipPredicates [16]durable.DataSkippingPredicate
@@ -690,6 +691,7 @@ func (p *plan) runFileInto(
 ) error {
 	e.Result.fileData.reset()
 	e.Stats = ExecStats{}
+	e.Workspace.tinTopKPlan = nil
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return err
 	}
@@ -702,10 +704,19 @@ func (p *plan) runFileInto(
 	}
 	// ==> binds against the driving snapshot's generation-pinned tin
 	// catalog before any scan starts, exactly like the heap sources.
-	if err := p.bindFileMatches(&e.Workspace, snapshot, catalog); err != nil {
+	var tinScratch *fileTinScratch
+	if p.matchCount > 0 {
+		tinScratch = e.tinFileScratch()
+	}
+	if err := p.bindFileMatchesCached(&e.Workspace, tinScratch, snapshot, catalog); err != nil {
 		return err
 	}
 	stats := ExecStats{Workers: n.workers, RowsTotal: snapshot.Len()}
+	if rangeSource == nil && len(p.joins) == 0 && len(p.marks) == 0 && p.tinTopK.set && !p.tinTopK.forJoin {
+		if handled, topKErr := p.tryRunFileTinTopK(e, snapshot, n, stats); handled {
+			return topKErr
+		}
+	}
 	if rangeSource == nil && len(p.joins) == 0 && len(p.marks) == 0 && snapshot.Len() > 0 {
 		if handled, colErr := p.tryRunFileColumnar(e, snapshot, nil, stats); handled {
 			return colErr
@@ -850,6 +861,7 @@ func (p *plan) runFileInto(
 func (p *plan) runFileOverlayInto(e *Exec, snapshot *durable.Snapshot, overlay FileOverlay) error {
 	e.Result.fileData.reset()
 	e.Stats = ExecStats{}
+	e.Workspace.tinTopKPlan = nil
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return err
 	}

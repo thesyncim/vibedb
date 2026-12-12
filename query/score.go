@@ -16,9 +16,31 @@ import (
 // without touching the scorer. The formatted decimal borrows the row's eval
 // arena exactly like computed arithmetic results, so warm scoring keeps the
 // engine's allocation-free row contract.
+const scoreSlotNullMatch = -2
+
 func (r *statementScalar) evalScore(result *Result, row int, node *statementScalarNode, arena *[]byte) (statementScalarValue, error) {
+	if r.scoreSlot == scoreSlotNullMatch {
+		start := len(*arena)
+		*arena = append(*arena, '0')
+		return statementScalarValue{value: classifyComputedNumber((*arena)[start:])}, nil
+	}
+	if r.scoreSlot < 0 {
+		return statementScalarValue{}, fmt.Errorf("query: SCORE() evaluated before its ==> binding resolved")
+	}
+	if result.tinScoresActive {
+		if row < 0 || row >= len(result.tinScores) {
+			return statementScalarValue{}, &ScalarResultShapeError{Dependency: int(node.dependency), Rows: result.RowCount, Cells: len(result.tinScores)}
+		}
+		score := result.tinScores[row]
+		if math.IsNaN(score) || math.IsInf(score, 0) {
+			score = 0
+		}
+		start := len(*arena)
+		*arena = strconv.AppendFloat(*arena, score, 'f', -1, 64)
+		return statementScalarValue{value: classifyComputedNumber((*arena)[start:])}, nil
+	}
 	if node.dependency < 0 || int(node.dependency) >= len(result.Columns) ||
-		r.scoreSlot < 0 || r.scoreStats == nil {
+		r.scoreStats == nil {
 		return statementScalarValue{}, fmt.Errorf("query: SCORE() evaluated before its ==> binding resolved")
 	}
 	cells := result.Columns[node.dependency].Cells
@@ -103,6 +125,16 @@ func bindScorePlan(s *Statement, p *plan) error {
 	inventoryInnerMatches(p, &inv)
 	switch total := inv.top + inv.inner; {
 	case total == 0:
+		// A single top-level WHERE ==> whose RHS folded to NULL (e.g.
+		// WHERE body ==> NULL or WHERE body ==> ? with nil) produces no
+		// compiled predMatch node; treat SCORE() as 0 rather than failing
+		// with a missing-==> error.
+		if s.tree != nil && countSelectExprMatches(s.tree.Where) == 1 {
+			r.scoreSlot = scoreSlotNullMatch
+			p.tinTopK = tinTopKSpec{}
+			r.tinTopKPlan = nil
+			return nil
+		}
 		return sqlast.NewFeatureNotSupportedError(s.text, pos,
 			"SCORE() requires a ==> full-text predicate in the statement")
 	case total > 1:
@@ -156,11 +188,23 @@ func bindScorePlan(s *Statement, p *plan) error {
 		}
 	}
 	r.scoreSlot = match.slot
-	// A WHERE that is exactly this ==> with a single ORDER BY SCORE() key
-	// and a LIMIT lets the index rank the scan's survivors directly (see
-	// tin_topk.go). The spec is shape-only, so cached lowerings stay valid;
-	// any decline keeps the ordinary scan.
-	p.tinTopK = decideTinTopK(s, p, r, match)
+	scoreDepOnly := dep
+	if r.ordered != nil && r.ordered.having != nil {
+		scoreDepOnly = -1
+	} else {
+		for i := range r.nodes {
+			if r.nodes[i].kind == statementScalarDependency && int(r.nodes[i].dependency) == dep {
+				scoreDepOnly = -1
+				break
+			}
+		}
+	}
+	// A WHERE containing this ==> as a top-level conjunct with a single
+	// ORDER BY SCORE() key and a LIMIT lets the index rank the scan's
+	// survivors directly (see tin_topk.go / tin_file_topk.go). The spec is
+	// shape-only, so cached lowerings stay valid; any decline keeps the
+	// ordinary scan.
+	p.tinTopK = decideTinTopK(s, p, r, match, scoreDepOnly)
 	r.tinTopKPlan = nil
 	if p.tinTopK.set {
 		r.tinTopKPlan = p
@@ -222,6 +266,20 @@ func countScoreMatches(pd *compiledPredicate) int {
 	}
 	for _, kid := range pd.kids {
 		n += countScoreMatches(kid)
+	}
+	return n
+}
+
+func countSelectExprMatches(e *sqlast.Expr) int {
+	if e == nil {
+		return 0
+	}
+	n := 0
+	if e.Kind == sqlast.ExprMatch {
+		n++
+	}
+	for _, kid := range e.Kids {
+		n += countSelectExprMatches(kid)
 	}
 	return n
 }

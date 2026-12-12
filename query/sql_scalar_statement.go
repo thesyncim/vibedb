@@ -1890,10 +1890,14 @@ func (r *statementScalar) execute(
 	}
 	// Borrow this execution's ==> query and statistics for SCORE(). The core
 	// scan bound its match slots before the scalar stage runs; statements
-	// without SCORE() skip the refresh entirely.
-	if err := r.bindScore(&exec.Workspace); err != nil {
-		result.abortResult()
-		return Cursor{}, err
+	// without SCORE() skip the refresh entirely. Durable TIN fast paths that
+	// already computed exact per-row scores into result.tinScores skip
+	// RefreshScoreStats altogether.
+	if !result.tinScoresActive {
+		if err := r.bindScore(&exec.Workspace); err != nil {
+			result.abortResult()
+			return Cursor{}, err
+		}
 	}
 	inputBytes := result.resultBytesUsed
 	scratchBytes := scalarExecutionScratchBytes(len(r.nodes), len(r.outputs))
@@ -2221,7 +2225,14 @@ func (r *statementScalar) executeOrdered(
 		return Cursor{}, err
 	}
 
-	first := min(s.offset, len(ordered.rows))
+	offset := s.offset
+	if ranked && result.tinSkipOffset > 0 {
+		offset -= result.tinSkipOffset
+		if offset < 0 {
+			offset = 0
+		}
+	}
+	first := min(offset, len(ordered.rows))
 	last := len(ordered.rows)
 	if s.hasLimit {
 		last = first + min(s.limit, len(ordered.rows)-first)
