@@ -725,6 +725,11 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 		return newError(sqlstateFeatureNotSupported,
 			"COPY FROM is not supported on this endpoint: its writes are individually committed, so a failed load would leave a partial prefix")
 	}
+	if checker, ok := s.sql.(BackendPrivilegeChecker); ok {
+		if err := checker.CheckTablePrivilege(ctx, cmd.table, sqlast.PrivInsert); err != nil {
+			return asPGError(err)
+		}
+	}
 	rowLimit := copyRowLimit(s.sql)
 
 	// Prepare the 1-row INSERT up front to validate target table/columns and
@@ -1101,6 +1106,13 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 
 func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 	ctx := s.operationContext()
+	if cmd.table != "" {
+		if checker, ok := s.sql.(BackendPrivilegeChecker); ok {
+			if err := checker.CheckTablePrivilege(ctx, cmd.table, sqlast.PrivSelect); err != nil {
+				return asPGError(err)
+			}
+		}
+	}
 	var selectSQL string
 	if cmd.query != "" {
 		selectSQL = cmd.query

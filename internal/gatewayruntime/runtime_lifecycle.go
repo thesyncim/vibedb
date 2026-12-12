@@ -103,6 +103,7 @@ func (runtime *Runtime) runServe() {
 		}
 		var viewStore gateway.DistributedViewStore
 		var statsStore gateway.DistributedStatisticsStore
+		rbacStore := runtime.config.RBACStore
 		if runtime.config.CatalogSessionJournal != "" {
 			viewStore, err = gateway.NewFileViewStore(runtime.config.CatalogSessionJournal + ".views")
 			if err != nil {
@@ -113,6 +114,13 @@ func (runtime *Runtime) runServe() {
 			if err != nil {
 				runtime.setServeError(err)
 				return
+			}
+			if rbacStore == nil {
+				rbacStore, err = NewFileRBACStore(runtime.config.CatalogSessionJournal + ".rbac")
+				if err != nil {
+					runtime.setServeError(err)
+					return
+				}
 			}
 		}
 		notifyBus := runtime.openClusterNotificationBus(logf)
@@ -128,6 +136,7 @@ func (runtime *Runtime) runServe() {
 			ViewStore:                       viewStore,
 			StatsStore:                      statsStore,
 			NotificationBus:                 notifyBus,
+			RBACStore:                       rbacStore,
 		}, runtime.exec, runtime.config.InternalAuthority, writer.Write, logf, runtime.frontend, runtime.pgDDL)
 		if err != nil {
 			if owned := runtime.notifyBus.Swap(nil); owned != nil {

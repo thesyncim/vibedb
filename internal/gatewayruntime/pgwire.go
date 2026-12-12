@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/shardservice"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // AllowedPGCapabilities is the closed set of SQL-facing capabilities a
@@ -59,6 +60,7 @@ type PGEndpointOptions struct {
 	ViewStore                       gateway.DistributedViewStore
 	StatsStore                      gateway.DistributedStatisticsStore
 	NotificationBus                 pgwire.NotificationBroker
+	RBACStore                       sqldriver.RBACStore
 }
 
 func validatePGEndpointOptions(opts PGEndpointOptions) error {
@@ -152,6 +154,7 @@ func startGatewayPostgreSQLWithOptions(
 		ViewStore:       opts.ViewStore,
 		StatsStore:      opts.StatsStore,
 		NotificationBus: opts.NotificationBus,
+		RBACStore:       opts.RBACStore,
 	}
 	if len(ddl) == 1 {
 		backend.DDL = ddl[0]
@@ -175,22 +178,25 @@ func startGatewayPostgreSQLWithOptions(
 		for _, u := range opts.Users {
 			userMap[u.User] = u
 		}
-		pgOpts.Auth = pgwire.SCRAM(func(user string) (pgwire.Verifier, bool) {
+		staticLookup := func(user string) (pgwire.Verifier, bool) {
 			cred, ok := userMap[user]
 			if !ok {
 				return pgwire.Verifier{}, false
 			}
 			return cred.Verifier, true
-		})
+		}
+		pgOpts.Auth = pgwire.SCRAM(backend.SCRAMVerifierLookupWithFallback(staticLookup))
 		backend.AuthorizeCapabilities = func(identity pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error) {
 			if identity.Database != database {
 				return serviceauthz.Authority{}, 0, gateway.ErrReplicatedUnauthorized
 			}
-			cred, ok := userMap[identity.User]
-			if !ok {
-				return serviceauthz.Authority{}, 0, gateway.ErrReplicatedUnauthorized
+			if cred, ok := userMap[identity.User]; ok {
+				return authority, cred.Capabilities, nil
 			}
-			return authority, cred.Capabilities, nil
+			if backend.HasLoginRole(ctx, identity.User) {
+				return authority, AllowedPGCapabilities, nil
+			}
+			return serviceauthz.Authority{}, 0, gateway.ErrReplicatedUnauthorized
 		}
 	} else {
 		pgOpts.Auth = pgwire.Trust()

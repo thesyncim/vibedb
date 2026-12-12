@@ -1574,10 +1574,11 @@ type fixedResult struct {
 //
 // The values are computed per session because two of them depend on it.
 type shimFunctions struct {
-	database string
-	user     string
-	pid      int32
-	server   *Server
+	database    string
+	user        string
+	currentUser func() string
+	pid         int32
+	server      *Server
 }
 
 // A shimColumn is one recognized select-list item.
@@ -1705,18 +1706,36 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 		return shimColumn{name: "?column?", value: &v, typ: typeBool}, true
 	case strings.EqualFold(word, "current_user"):
 		canonical = "current_user"
-		fallthrough
-	case strings.EqualFold(word, "session_user"):
-		if canonical == "" {
-			canonical = "session_user"
-		}
-		fallthrough
-	case strings.EqualFold(word, "user"):
-		if canonical == "" {
-			canonical = "user"
+		if fn.currentUser != nil {
+			get := fn.currentUser
+			return shimColumn{
+				name: canonical,
+				typ:  typeText,
+				eval: func() *string {
+					v := get()
+					return &v
+				},
+			}, true
 		}
 		v := fn.user
 		return shimColumn{name: canonical, value: &v, typ: typeText}, true
+	case strings.EqualFold(word, "session_user"):
+		v := fn.user
+		return shimColumn{name: "session_user", value: &v, typ: typeText}, true
+	case strings.EqualFold(word, "user"):
+		if fn.currentUser != nil {
+			get := fn.currentUser
+			return shimColumn{
+				name: "user",
+				typ:  typeText,
+				eval: func() *string {
+					v := get()
+					return &v
+				},
+			}, true
+		}
+		v := fn.user
+		return shimColumn{name: "user", value: &v, typ: typeText}, true
 	case strings.EqualFold(word, "current_catalog"):
 		v := fn.database
 		return shimColumn{name: "current_catalog", value: &v, typ: typeText}, true
@@ -1775,18 +1794,36 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 		return shimColumn{name: "current_schema", value: &v, typ: typeText}, true
 	case strings.EqualFold(word, "current_user"):
 		canonical = "current_user"
-		fallthrough
-	case strings.EqualFold(word, "session_user"):
-		if canonical == "" {
-			canonical = "session_user"
-		}
-		fallthrough
-	case strings.EqualFold(word, "user"):
-		if canonical == "" {
-			canonical = "user"
+		if fn.currentUser != nil {
+			get := fn.currentUser
+			return shimColumn{
+				name: canonical,
+				typ:  typeText,
+				eval: func() *string {
+					v := get()
+					return &v
+				},
+			}, true
 		}
 		v := fn.user
 		return shimColumn{name: canonical, value: &v, typ: typeText}, true
+	case strings.EqualFold(word, "session_user"):
+		v := fn.user
+		return shimColumn{name: "session_user", value: &v, typ: typeText}, true
+	case strings.EqualFold(word, "user"):
+		if fn.currentUser != nil {
+			get := fn.currentUser
+			return shimColumn{
+				name: "user",
+				typ:  typeText,
+				eval: func() *string {
+					v := get()
+					return &v
+				},
+			}, true
+		}
+		v := fn.user
+		return shimColumn{name: "user", value: &v, typ: typeText}, true
 	case strings.EqualFold(word, "pg_backend_pid"):
 		v := strconv.Itoa(int(fn.pid))
 		return shimColumn{name: "pg_backend_pid", value: &v, typ: typeInt8}, true

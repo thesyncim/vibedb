@@ -30,6 +30,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	"github.com/thesyncim/vibedb/pgwire"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // SemanticTransport is the transport-neutral RF3 boundary used by an
@@ -134,6 +135,10 @@ type Config struct {
 	// with authenticated gateway-control peers automatically attach a
 	// ClusterNotificationBus; standalone gateways leave it nil for zero overhead.
 	NotificationBus pgwire.NotificationBroker
+	// RBACStore optionally provides the durable/replicated CAS store backing
+	// cluster SQL roles and grants. When nil and CatalogSessionJournal is set,
+	// a sibling FileRBACStore (<CatalogSessionJournal>.rbac) is opened.
+	RBACStore sqldriver.RBACStore
 	// Optional HTTP observability endpoint serving /healthz, /readyz, and
 	// Prometheus /metrics. Loopback-only unless MetricsHTTPTLSConfig is set.
 	MetricsHTTPListenAddress string

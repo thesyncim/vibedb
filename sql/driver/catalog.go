@@ -2174,11 +2174,14 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 		}
 	}
 	for name, meta := range catalog.Roles {
-		if !add(encodedJSONStringBytes(name) + 256) {
+		if !add(encodedJSONStringBytes(name) + 512) {
 			return size, catalogSizeError(size)
 		}
 		if meta == nil {
 			continue
+		}
+		if !add(encodedJSONStringBytes(meta.PasswordHash) + encodedJSONStringBytes(meta.ValidUntil)) {
+			return size, catalogSizeError(size)
 		}
 		for _, parent := range meta.InRoles {
 			if !add(encodedJSONStringBytes(parent) + 32) {

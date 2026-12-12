@@ -1386,6 +1386,9 @@ func (s *session) negotiate(body []byte) error {
 			"could not configure this connection's intermediate limit: "+err.Error())
 	}
 	s.sql = runtime
+	if provider, ok := runtime.(BackendActiveRoleProvider); ok {
+		s.activeRoleSet = provider.ActiveRole() != ""
+	}
 	// The bound first, so a stale policy is never live with a bound the
 	// backend has not accepted.
 	if err := s.applyReadStaleness(s.readStaleness); err != nil {
@@ -2274,7 +2277,13 @@ func (s *session) prepare(
 			p.tag = "SELECT 1"
 			return p, nil
 		}
-		shim := shimFunctions{database: s.database, user: s.user, pid: s.pid, server: s.server}
+		shim := shimFunctions{
+			database:    s.database,
+			user:        s.user,
+			currentUser: s.currentUser,
+			pid:         s.pid,
+			server:      s.server,
+		}
 		fixed, ok, err := shim.parseFixedSelectCancelable(
 			text, s.cancelCheck,
 		)
@@ -2852,10 +2861,18 @@ func (s *session) executeRuntimeExec(p *portal) error {
 		// turn that durable success into a 57014 failure.
 	}
 	p.state = portalExhausted
-	if kind == sqlast.KindSetRole {
-		s.activeRoleSet = !isSetRoleNoneSQL(p.stmt.sql)
-	} else if kind == sqlast.KindResetRole {
-		s.activeRoleSet = false
+	if kind == sqlast.KindSetRole || kind == sqlast.KindResetRole {
+		if provider, ok := s.sql.(BackendActiveRoleProvider); ok {
+			s.activeRoleSet = provider.ActiveRole() != ""
+		} else if kind == sqlast.KindSetRole {
+			s.activeRoleSet = !isSetRoleNoneSQL(p.stmt.sql)
+		} else {
+			s.activeRoleSet = false
+		}
+		s.clearSimpleCache()
+	} else if kind == sqlast.KindCreateRole || kind == sqlast.KindAlterRole ||
+		kind == sqlast.KindDropRole || kind == sqlast.KindGrant || kind == sqlast.KindRevoke {
+		s.clearSimpleCache()
 	}
 	if runtimeKindIsDDL(kind) {
 		s.server.recordCatalogDDLWithProbe(p.stmt.sql, s.probeSequenceCurrval)
@@ -3477,6 +3494,18 @@ func isSetRoleNoneSQL(src string) bool {
 	}
 	target := sc.word()
 	return strings.EqualFold(target, "NONE") || strings.EqualFold(target, "DEFAULT")
+}
+
+func (s *session) currentUser() string {
+	if s == nil {
+		return ""
+	}
+	if provider, ok := s.sql.(BackendActiveRoleProvider); ok {
+		if role := provider.ActiveRole(); role != "" {
+			return role
+		}
+	}
+	return s.user
 }
 
 func runtimeKindIsDDL(kind sqlast.Kind) bool {

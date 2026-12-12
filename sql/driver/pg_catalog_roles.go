@@ -1,0 +1,346 @@
+package driver
+
+import (
+	"context"
+	"slices"
+	"strings"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
+)
+
+// RoleInfo describes one SQL role exposed through pg_catalog.pg_roles,
+// pg_catalog.pg_auth_members, and psql \du on both embedded and cluster sessions.
+type RoleInfo struct {
+	OID         int64
+	Name        string
+	Superuser   bool
+	Inherit     bool
+	CreateRole  bool
+	CreateDB    bool
+	CanLogin    bool
+	Replication bool
+	BypassRLS   bool
+	ConnLimit   int32
+	HasPassword bool
+	ValidUntil  string
+	MemberOf    []string
+}
+
+// pgRolesColumns defines the standard PostgreSQL pg_catalog.pg_roles projection
+// order used when expanding `SELECT * FROM pg_catalog.pg_roles`.
+var pgRolesColumns = []string{
+	"oid",
+	"rolname",
+	"rolsuper",
+	"rolinherit",
+	"rolcreaterole",
+	"rolcreatedb",
+	"rolcanlogin",
+	"rolreplication",
+	"rolbypassrls",
+	"rolconnlimit",
+	"rolpassword",
+	"rolvaliduntil",
+}
+
+// pgAuthMembersColumns defines the standard PostgreSQL pg_catalog.pg_auth_members
+// projection order used when expanding `SELECT * FROM pg_catalog.pg_auth_members`.
+var pgAuthMembersColumns = []string{
+	"oid",
+	"roleid",
+	"member",
+	"grantor",
+	"admin_option",
+	"inherit_option",
+	"set_option",
+}
+
+// snapshotEmbeddedRolesLocked collects sorted RoleInfo entries from the
+// embedded database catalog. Caller must hold d.mu.RLock or d.mu.Lock.
+func (d *database) snapshotEmbeddedRolesLocked(oids *pgCatalogOIDAllocator) []RoleInfo {
+	if len(d.catalog.Roles) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(d.catalog.Roles))
+	for name := range d.catalog.Roles {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	if oids == nil {
+		oids = newPGCatalogOIDAllocator()
+	}
+	out := make([]RoleInfo, 0, len(names))
+	for _, name := range names {
+		meta := d.catalog.Roles[name]
+		if meta == nil {
+			continue
+		}
+		out = append(out, RoleInfo{
+			OID:         oids.oidFor("role:" + name),
+			Name:        name,
+			Superuser:   meta.Superuser,
+			Inherit:     !meta.NoInherit,
+			CreateRole:  meta.CreateRole,
+			CreateDB:    meta.CreateDB,
+			CanLogin:    meta.Login,
+			Replication: meta.Replication,
+			BypassRLS:   meta.BypassRLS,
+			ConnLimit:   meta.effectiveConnLimit(),
+			HasPassword: meta.PasswordHash != "",
+			ValidUntil:  meta.ValidUntil,
+			MemberOf:    slices.Clone(meta.InRoles),
+		})
+	}
+	return out
+}
+
+// Roles returns all SQL roles defined in the embedded catalog, sorted by name.
+func (s *Session) Roles(ctx context.Context) ([]RoleInfo, error) {
+	if err := s.ready(ctx); err != nil {
+		return nil, err
+	}
+	if err := rlockContext(ctx, &s.conn.db.mu); err != nil {
+		return nil, err
+	}
+	defer s.conn.db.mu.RUnlock()
+	return s.conn.db.snapshotEmbeddedRolesLocked(nil), nil
+}
+
+// ActiveRole returns the embedded session's current active SQL role, or ""
+// when running in default superuser mode.
+func (s *Session) ActiveRole() string {
+	if s == nil || s.conn == nil {
+		return ""
+	}
+	return s.conn.activeRole
+}
+
+// CheckTablePrivilege verifies that the embedded session's active role holds
+// priv on table. Used by pgwire COPY preflight checks.
+func (s *Session) CheckTablePrivilege(ctx context.Context, table string, priv sqlast.TablePrivilege) error {
+	if err := s.ready(ctx); err != nil {
+		return err
+	}
+	return s.conn.db.checkRolePrivilege(s.conn.activeRole, table, uint8(priv))
+}
+
+func populatePGRoles(col *store.Collection, snap *pgCatalogSnapshot) error {
+	var buf []byte
+	for i, r := range snap.roles {
+		oid := r.OID
+		if oid == 0 {
+			oid = snap.oids.oidFor("role:" + r.Name)
+		}
+		w := newPGJSONBuilder(buf[:0])
+		w = w.RawUnchecked(`{"oid":`).Int(oid).
+			RawUnchecked(`,"rolname":`).String(r.Name).
+			RawUnchecked(`,"rolsuper":`).Bool(r.Superuser).
+			RawUnchecked(`,"rolinherit":`).Bool(r.Inherit).
+			RawUnchecked(`,"rolcreaterole":`).Bool(r.CreateRole).
+			RawUnchecked(`,"rolcreatedb":`).Bool(r.CreateDB).
+			RawUnchecked(`,"rolcanlogin":`).Bool(r.CanLogin).
+			RawUnchecked(`,"rolreplication":`).Bool(r.Replication).
+			RawUnchecked(`,"rolbypassrls":`).Bool(r.BypassRLS).
+			RawUnchecked(`,"rolconnlimit":`).Int(int64(r.ConnLimit)).
+			RawUnchecked(`,"rolpassword":"********","rolvaliduntil":`)
+		if r.ValidUntil != "" {
+			w = w.String(r.ValidUntil)
+		} else {
+			w = w.RawUnchecked("null")
+		}
+		w = w.RawByteUnchecked('}')
+		buf = w.Bytes()
+		if err := putCatalogRow(col, i+1, buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func populatePGAuthMembers(col *store.Collection, snap *pgCatalogSnapshot) error {
+	if len(snap.roles) == 0 {
+		return nil
+	}
+	oidByName := make(map[string]int64, len(snap.roles))
+	for _, r := range snap.roles {
+		oid := r.OID
+		if oid == 0 {
+			oid = snap.oids.oidFor("role:" + r.Name)
+		}
+		oidByName[r.Name] = oid
+	}
+	var buf []byte
+	seq := 0
+	for _, member := range snap.roles {
+		memberOID := oidByName[member.Name]
+		parents := slices.Clone(member.MemberOf)
+		slices.Sort(parents)
+		for _, parent := range parents {
+			parentOID, ok := oidByName[parent]
+			if !ok {
+				continue
+			}
+			seq++
+			entryOID := snap.oids.oidFor("authmember:" + parent + ":" + member.Name)
+			w := newPGJSONBuilder(buf[:0])
+			w = w.RawUnchecked(`{"oid":`).Int(entryOID).
+				RawUnchecked(`,"roleid":`).Int(parentOID).
+				RawUnchecked(`,"member":`).Int(memberOID).
+				RawUnchecked(`,"grantor":`).Int(pgSuperuserOID).
+				RawUnchecked(`,"admin_option":false,"inherit_option":`).Bool(member.Inherit).
+				RawUnchecked(`,"set_option":true}`)
+			buf = w.Bytes()
+			if err := putCatalogRow(col, seq, buf); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// BuildVirtualPGCatalogDBWithCatalog constructs an ephemeral in-memory
+// store.Database populated with the requested virtual pg_catalog and
+// information_schema.sequences collections derived from tables, views,
+// sequences, and live SQL roles.
+func BuildVirtualPGCatalogDBWithCatalog(
+	tables []TableInfo,
+	views []ViewInfo,
+	sequences []SequenceInfo,
+	roles []RoleInfo,
+	depNames []string,
+) (*store.Database, error) {
+	snap := snapshotPGCatalogFromInfoWithSequences(tables, views, sequences)
+	if len(roles) != 0 {
+		sortedRoles := slices.Clone(roles)
+		slices.SortFunc(sortedRoles, func(a, b RoleInfo) int { return strings.Compare(a.Name, b.Name) })
+		for i := range sortedRoles {
+			if sortedRoles[i].OID == 0 {
+				sortedRoles[i].OID = snap.oids.oidFor("role:" + sortedRoles[i].Name)
+			}
+		}
+		snap.roles = sortedRoles
+	}
+	var db store.Database
+	seen := make(map[string]struct{}, len(depNames))
+	for _, depName := range depNames {
+		if _, dup := seen[depName]; dup {
+			continue
+		}
+		seen[depName] = struct{}{}
+		if isInfoSchemaSequencesTable(depName) {
+			col, err := db.CreateCollection(depName, store.Options{})
+			if err != nil {
+				return nil, err
+			}
+			if err := populateInfoSchemaSequences(col, snap, sequences); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		canonical := canonicalVirtualCatalogTable(depName)
+		if canonical == "" {
+			continue
+		}
+		col, err := db.CreateCollection(depName, store.Options{})
+		if err != nil {
+			return nil, err
+		}
+		if err := populateVirtualCatalogCollection(col, canonical, snap); err != nil {
+			return nil, err
+		}
+	}
+	return &db, nil
+}
+
+// ExpandVirtualPGRolesStar expands `SELECT * FROM [pg_catalog.]pg_roles` and
+// `SELECT * FROM [pg_catalog.]pg_auth_members` (including `alias.*`) into the
+// canonical PostgreSQL column projection so clients receive typed SQL columns
+// instead of a single raw JSON document column.
+func ExpandVirtualPGRolesStar(text string, tree *sqlast.SelectStmt) (string, bool) {
+	if tree == nil || tree.With != nil || tree.Set != nil ||
+		len(tree.From) != 1 || tree.From[0].Kind != sqlast.RelationCollection {
+		return text, false
+	}
+	var cols []string
+	switch strings.ToLower(tree.From[0].Name) {
+	case "pg_roles", "pg_catalog.pg_roles":
+		cols = pgRolesColumns
+	case "pg_auth_members", "pg_catalog.pg_auth_members":
+		cols = pgAuthMembersColumns
+	default:
+		return text, false
+	}
+	type textEdit struct {
+		start, end  int
+		replacement string
+	}
+	var edits []textEdit
+	for i := range tree.Columns {
+		col := &tree.Columns[i]
+		isWildcard := col.Agg == sqlast.AggNone && col.Window == nil &&
+			col.Scalar == nil && col.Path != nil && len(col.Path.Segments) == 0
+		if !isWildcard || col.Alias != "" {
+			continue
+		}
+		wStart, wEnd, ok := findRolesWildcardSpan(text, col.Pos)
+		if !ok {
+			return text, false
+		}
+		qualifier := ""
+		if dot := strings.LastIndexByte(text[wStart:wEnd], '.'); dot >= 0 {
+			qualifier = strings.TrimSpace(text[wStart:wStart+dot]) + "."
+		}
+		var proj strings.Builder
+		for ci, name := range cols {
+			if ci > 0 {
+				proj.WriteString(", ")
+			}
+			proj.WriteString(qualifier)
+			proj.WriteString(name)
+		}
+		edits = append(edits, textEdit{start: wStart, end: wEnd, replacement: proj.String()})
+	}
+	if len(edits) == 0 {
+		return text, false
+	}
+	var out strings.Builder
+	cursor := 0
+	for _, e := range edits {
+		if e.start < cursor || e.end > len(text) {
+			return text, false
+		}
+		out.WriteString(text[cursor:e.start])
+		out.WriteString(e.replacement)
+		cursor = e.end
+	}
+	out.WriteString(text[cursor:])
+	return out.String(), true
+}
+
+func findRolesWildcardSpan(text string, pos int) (int, int, bool) {
+	if pos < 0 || pos >= len(text) {
+		return 0, 0, false
+	}
+	i := pos
+	for i < len(text) && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r') {
+		i++
+	}
+	if i >= len(text) {
+		return 0, 0, false
+	}
+	if text[i] == '*' {
+		return i, i + 1, true
+	}
+	start := i
+	for i < len(text) {
+		if text[i] == '*' {
+			return start, i + 1, true
+		}
+		if text[i] == ',' || text[i] == ';' || text[i] == ')' {
+			return 0, 0, false
+		}
+		i++
+	}
+	return 0, 0, false
+}
