@@ -234,7 +234,7 @@ func TestAdoptRestoredRF3MultiRelationBundleLazyCapture(t *testing.T) {
 
 	baseApply := prepareRF3Apply{
 		MaxSessions: 32, RetryWindow: 8, MaxCollections: 16,
-		MaxDocuments: 256, MaxBytes: 384 << 20, ShardKey: "/id",
+		MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKey: "/id",
 	}
 	schemas := [2]adoptTestRestoreSchema{
 		{

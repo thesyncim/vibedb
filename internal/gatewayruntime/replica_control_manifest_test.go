@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rebalance"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
@@ -18,8 +19,9 @@ func gatewaySplitTemplateFixture() persistedGatewaySplitTemplate {
 	return persistedGatewaySplitTemplate{
 		MaxSessions: 32, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-		ShardKey:  "/id", MaxBatchDocuments: 64, MaxBatchBytes: 16<<20 + 64*256,
-		TupleVersion: uint16(distribution.CurrentTupleVersion), MapperVersion: uint16(distribution.NativeMapperVersion),
+		ShardKey:  "/id", MaxBatchDocuments: replicatedstate.MaxDistinctMutations,
+		MaxBatchBytes: replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*replication.MaxMutationKeyBytes,
+		TupleVersion:  uint16(distribution.CurrentTupleVersion), MapperVersion: uint16(distribution.NativeMapperVersion),
 	}
 }
 
@@ -230,3 +232,23 @@ func TestGatewayReplicaControlManifestBindsServingTargetFromDirectory(t *testing
 }
 
 const targetControlAddress = "127.0.0.1:24"
+
+func TestGatewaySplitTemplateCeilingMatchesReplicatedState(t *testing.T) {
+	template := gatewaySplitTemplateFixture()
+	if template.MaxBatchDocuments != replicatedstate.MaxDistinctMutations {
+		t.Fatalf("fixture MaxBatchDocuments = %d, want %d", template.MaxBatchDocuments, replicatedstate.MaxDistinctMutations)
+	}
+	if !validGatewaySplitTemplate(template) {
+		t.Fatalf("valid split template at replicatedstate.MaxDistinctMutations (%d) was rejected", replicatedstate.MaxDistinctMutations)
+	}
+	overDocs := template
+	overDocs.MaxBatchDocuments = replicatedstate.MaxDistinctMutations + 1
+	if validGatewaySplitTemplate(overDocs) {
+		t.Fatalf("split template with MaxBatchDocuments=%d was accepted", overDocs.MaxBatchDocuments)
+	}
+	overBytes := template
+	overBytes.MaxBatchBytes = gatewayMaxSplitBatchBytes + 1
+	if validGatewaySplitTemplate(overBytes) {
+		t.Fatalf("split template with MaxBatchBytes=%d was accepted", overBytes.MaxBatchBytes)
+	}
+}

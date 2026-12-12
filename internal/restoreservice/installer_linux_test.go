@@ -19,7 +19,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
-	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -277,7 +276,7 @@ func restoreApplyOptions() sqldriver.ReplicatedApplyOptions {
 	return sqldriver.ReplicatedApplyOptions{
 		MaxSessions: 128, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{
-			MaxCollections: 16, MaxDocuments: 4 * store.MaxChunkDocuments, MaxBytes: 384 << 20,
+			MaxCollections: 16, MaxDocuments: 4 * replicatedstate.MaxDistinctMutations, MaxBytes: 384 << 20,
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			ShardKey: "/id", TupleVersion: distribution.CurrentTupleVersion,
