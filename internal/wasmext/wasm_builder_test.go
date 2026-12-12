@@ -5,163 +5,121 @@ import (
 	"math"
 )
 
-// wasmBuilder programmatically constructs valid WebAssembly 1.0 binaries in
-// pure Go for deterministic, zero-toolchain CI testing across all platforms.
+// wasmBuilder programmatically emits WebAssembly 2.0 (+128-bit SIMD v128)
+// binaries in pure Go for deterministic testing and benchmarking on every platform.
 type wasmBuilder struct {
-	types      []FuncType
-	imports    []ImportDesc
-	funcTypes  []uint32
-	tables     []TableType
-	memories   []MemoryType
-	globals    []builderGlobal
-	exports    []ExportDesc
-	hasStart   bool
-	startIdx   uint32
-	elements   []builderElem
-	hasDataCnt bool
-	codes      []builderCode
-	data       []builderData
-	custom     []struct {
-		name string
-		data []byte
-	}
+	types     []builderFuncType
+	imports   []builderImport
+	funcTypes []uint32
+	memories  []builderMemory
+	exports   []builderExport
+	codes     []builderCode
+	data      []builderData
 }
 
-type builderGlobal struct {
-	typ  GlobalType
-	init []byte
+type builderFuncType struct {
+	params  []ValType
+	results []ValType
 }
 
-type builderElem struct {
-	offset   []byte
-	funcIdxs []uint32
+type builderImport struct {
+	mod     string
+	name    string
+	typeIdx uint32
+}
+
+type builderMemory struct {
+	min    uint32
+	hasMax bool
+	max    uint32
+}
+
+type builderExport struct {
+	name string
+	kind byte // 0=func, 2=memory
+	idx  uint32
+}
+
+type builderLocalGroup struct {
+	count uint32
+	typ   ValType
 }
 
 type builderCode struct {
-	locals []localGroup
-	body   []byte // excluding trailing 0x0B (appended automatically if omitted)
+	locals []builderLocalGroup
+	body   []byte
 }
 
 type builderData struct {
-	passive bool
-	offset  []byte
-	bytes   []byte
+	offset uint32
+	bytes  []byte
 }
 
 func (b *wasmBuilder) addType(params, results []ValType) uint32 {
 	idx := uint32(len(b.types))
-	b.types = append(b.types, FuncType{Params: params, Results: results})
+	b.types = append(b.types, builderFuncType{params: params, results: results})
 	return idx
 }
 
 func (b *wasmBuilder) addFuncImport(mod, name string, typeIdx uint32) uint32 {
-	idx := uint32(0)
-	for _, imp := range b.imports {
-		if imp.Kind == ExternFunc {
-			idx++
-		}
-	}
-	b.imports = append(b.imports, ImportDesc{
-		Module:  mod,
-		Name:    name,
-		Kind:    ExternFunc,
-		TypeIdx: typeIdx,
-	})
+	idx := uint32(len(b.imports))
+	b.imports = append(b.imports, builderImport{mod: mod, name: name, typeIdx: typeIdx})
 	return idx
 }
 
-func (b *wasmBuilder) addFunc(typeIdx uint32, locals []localGroup, body []byte) uint32 {
-	imported := uint32(0)
-	for _, imp := range b.imports {
-		if imp.Kind == ExternFunc {
-			imported++
-		}
-	}
-	idx := imported + uint32(len(b.funcTypes))
+func (b *wasmBuilder) addFunc(typeIdx uint32, locals []builderLocalGroup, body []byte) uint32 {
+	idx := uint32(len(b.imports) + len(b.funcTypes))
 	b.funcTypes = append(b.funcTypes, typeIdx)
 	b.codes = append(b.codes, builderCode{locals: locals, body: body})
 	return idx
 }
 
 func (b *wasmBuilder) addMemory(min uint32, hasMax bool, max uint32) {
-	b.memories = append(b.memories, MemoryType{Limits: Limits{Min: min, HasMax: hasMax, Max: max}})
+	b.memories = append(b.memories, builderMemory{min: min, hasMax: hasMax, max: max})
 }
 
-func (b *wasmBuilder) addTable(min uint32, hasMax bool, max uint32) {
-	b.tables = append(b.tables, TableType{ElemType: 0x70, Limits: Limits{Min: min, HasMax: hasMax, Max: max}})
+func (b *wasmBuilder) addExportFunc(name string, idx uint32) {
+	b.exports = append(b.exports, builderExport{name: name, kind: 0x00, idx: idx})
 }
 
-func (b *wasmBuilder) addGlobal(vt ValType, mutable bool, initExpr []byte) uint32 {
-	idx := uint32(len(b.globals))
-	b.globals = append(b.globals, builderGlobal{typ: GlobalType{ValType: vt, Mutable: mutable}, init: initExpr})
-	return idx
+func (b *wasmBuilder) addExportMemory(name string, idx uint32) {
+	b.exports = append(b.exports, builderExport{name: name, kind: 0x02, idx: idx})
 }
 
-func (b *wasmBuilder) addExport(name string, kind ExternKind, idx uint32) {
-	b.exports = append(b.exports, ExportDesc{Name: name, Kind: kind, Index: idx})
-}
-
-func (b *wasmBuilder) addElem(offset uint32, funcIdxs ...uint32) {
-	var off []byte
-	off = append(off, 0x41)
-	off = appendVarI32(off, int32(offset))
-	off = append(off, 0x0B)
-	b.elements = append(b.elements, builderElem{offset: off, funcIdxs: funcIdxs})
-}
-
-func (b *wasmBuilder) addActiveData(offset uint32, data []byte) {
-	var off []byte
-	off = append(off, 0x41)
-	off = appendVarI32(off, int32(offset))
-	off = append(off, 0x0B)
-	b.data = append(b.data, builderData{offset: off, bytes: data})
-}
-
-func (b *wasmBuilder) addPassiveData(data []byte) {
-	b.hasDataCnt = true
-	b.data = append(b.data, builderData{passive: true, bytes: data})
+func (b *wasmBuilder) addActiveData(offset uint32, raw []byte) {
+	b.data = append(b.data, builderData{offset: offset, bytes: raw})
 }
 
 func (b *wasmBuilder) build() []byte {
 	out := []byte{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00}
-
-	// Custom sections at start if any.
-	for _, c := range b.custom {
-		var p []byte
-		p = appendName(p, c.name)
-		p = append(p, c.data...)
-		out = appendSection(out, SectionCustom, p)
-	}
 
 	if len(b.types) > 0 {
 		var p []byte
 		p = appendVarU32(p, uint32(len(b.types)))
 		for _, ft := range b.types {
 			p = append(p, 0x60)
-			p = appendVarU32(p, uint32(len(ft.Params)))
-			for _, t := range ft.Params {
+			p = appendVarU32(p, uint32(len(ft.params)))
+			for _, t := range ft.params {
 				p = append(p, byte(t))
 			}
-			p = appendVarU32(p, uint32(len(ft.Results)))
-			for _, t := range ft.Results {
+			p = appendVarU32(p, uint32(len(ft.results)))
+			for _, t := range ft.results {
 				p = append(p, byte(t))
 			}
 		}
-		out = appendSection(out, SectionType, p)
+		out = appendSec(out, 1, p)
 	}
 
 	if len(b.imports) > 0 {
 		var p []byte
 		p = appendVarU32(p, uint32(len(b.imports)))
 		for _, imp := range b.imports {
-			p = appendName(p, imp.Module)
-			p = appendName(p, imp.Name)
-			p = append(p, byte(imp.Kind))
-			if imp.Kind == ExternFunc {
-				p = appendVarU32(p, imp.TypeIdx)
-			}
+			p = appendStr(p, imp.mod)
+			p = appendStr(p, imp.name)
+			p = append(p, 0x00)
+			p = appendVarU32(p, imp.typeIdx)
 		}
-		out = appendSection(out, SectionImport, p)
+		out = appendSec(out, 2, p)
 	}
 
 	if len(b.funcTypes) > 0 {
@@ -170,78 +128,34 @@ func (b *wasmBuilder) build() []byte {
 		for _, tidx := range b.funcTypes {
 			p = appendVarU32(p, tidx)
 		}
-		out = appendSection(out, SectionFunction, p)
-	}
-
-	if len(b.tables) > 0 {
-		var p []byte
-		p = appendVarU32(p, uint32(len(b.tables)))
-		for _, t := range b.tables {
-			p = append(p, t.ElemType)
-			p = appendLimits(p, t.Limits)
-		}
-		out = appendSection(out, SectionTable, p)
+		out = appendSec(out, 3, p)
 	}
 
 	if len(b.memories) > 0 {
 		var p []byte
 		p = appendVarU32(p, uint32(len(b.memories)))
 		for _, m := range b.memories {
-			p = appendLimits(p, m.Limits)
-		}
-		out = appendSection(out, SectionMemory, p)
-	}
-
-	if len(b.globals) > 0 {
-		var p []byte
-		p = appendVarU32(p, uint32(len(b.globals)))
-		for _, g := range b.globals {
-			p = append(p, byte(g.typ.ValType))
-			if g.typ.Mutable {
-				p = append(p, 1)
+			if m.hasMax {
+				p = append(p, 0x01)
+				p = appendVarU32(p, m.min)
+				p = appendVarU32(p, m.max)
 			} else {
-				p = append(p, 0)
+				p = append(p, 0x00)
+				p = appendVarU32(p, m.min)
 			}
-			p = append(p, g.init...)
 		}
-		out = appendSection(out, SectionGlobal, p)
+		out = appendSec(out, 5, p)
 	}
 
 	if len(b.exports) > 0 {
 		var p []byte
 		p = appendVarU32(p, uint32(len(b.exports)))
 		for _, e := range b.exports {
-			p = appendName(p, e.Name)
-			p = append(p, byte(e.Kind))
-			p = appendVarU32(p, e.Index)
+			p = appendStr(p, e.name)
+			p = append(p, e.kind)
+			p = appendVarU32(p, e.idx)
 		}
-		out = appendSection(out, SectionExport, p)
-	}
-
-	if b.hasStart {
-		var p []byte
-		p = appendVarU32(p, b.startIdx)
-		out = appendSection(out, SectionStart, p)
-	}
-
-	if len(b.elements) > 0 {
-		var p []byte
-		p = appendVarU32(p, uint32(len(b.elements)))
-		for _, el := range b.elements {
-			p = append(p, 0x00)
-			p = append(p, el.offset...)
-			p = appendVarU32(p, uint32(len(el.funcIdxs)))
-			for _, f := range el.funcIdxs {
-				p = appendVarU32(p, f)
-			}
-		}
-		out = appendSection(out, SectionElement, p)
-	}
-
-	if b.hasDataCnt {
-		var p []byte
-		p = appendVarU32(p, uint32(len(b.data)))
-		out = appendSection(out, SectionDataCount, p)
+		out = appendSec(out, 7, p)
 	}
 
 	if len(b.codes) > 0 {
@@ -259,45 +173,32 @@ func (b *wasmBuilder) build() []byte {
 			p = appendVarU32(p, uint32(len(body)))
 			p = append(p, body...)
 		}
-		out = appendSection(out, SectionCode, p)
+		out = appendSec(out, 10, p)
 	}
 
 	if len(b.data) > 0 {
 		var p []byte
 		p = appendVarU32(p, uint32(len(b.data)))
 		for _, d := range b.data {
-			if d.passive {
-				p = append(p, 0x01)
-			} else {
-				p = append(p, 0x00)
-				p = append(p, d.offset...)
-			}
+			p = append(p, 0x00, 0x41)
+			p = appendVarI32(p, int32(d.offset))
+			p = append(p, 0x0B)
 			p = appendVarU32(p, uint32(len(d.bytes)))
 			p = append(p, d.bytes...)
 		}
-		out = appendSection(out, SectionData, p)
+		out = appendSec(out, 11, p)
 	}
 
 	return out
 }
 
-func appendSection(dst []byte, id SectionID, payload []byte) []byte {
-	dst = append(dst, byte(id))
+func appendSec(dst []byte, id byte, payload []byte) []byte {
+	dst = append(dst, id)
 	dst = appendVarU32(dst, uint32(len(payload)))
 	return append(dst, payload...)
 }
 
-func appendLimits(dst []byte, lim Limits) []byte {
-	if lim.HasMax {
-		dst = append(dst, 0x01)
-		dst = appendVarU32(dst, lim.Min)
-		return appendVarU32(dst, lim.Max)
-	}
-	dst = append(dst, 0x00)
-	return appendVarU32(dst, lim.Min)
-}
-
-func appendName(dst []byte, s string) []byte {
+func appendStr(dst []byte, s string) []byte {
 	dst = appendVarU32(dst, uint32(len(s)))
 	return append(dst, s...)
 }
@@ -346,6 +247,16 @@ func appendVarI64(dst []byte, v int64) []byte {
 	}
 }
 
+func appendI32Const(dst []byte, v int32) []byte {
+	dst = append(dst, 0x41)
+	return appendVarI32(dst, v)
+}
+
+func appendI64Const(dst []byte, v int64) []byte {
+	dst = append(dst, 0x42)
+	return appendVarI64(dst, v)
+}
+
 func appendF32Const(dst []byte, f float32) []byte {
 	dst = append(dst, 0x43)
 	var b [4]byte
@@ -360,152 +271,365 @@ func appendF64Const(dst []byte, f float64) []byte {
 	return append(dst, b[:]...)
 }
 
-func appendI32Const(dst []byte, v int32) []byte {
-	dst = append(dst, 0x41)
-	return appendVarI32(dst, v)
+func appendSIMD(dst []byte, sub uint32) []byte {
+	dst = append(dst, 0xFD)
+	return appendVarU32(dst, sub)
 }
 
-func appendI64Const(dst []byte, v int64) []byte {
-	dst = append(dst, 0x42)
-	return appendVarI64(dst, v)
+func appendV128Load(dst []byte, offset uint32) []byte {
+	dst = appendSIMD(dst, 0) // v128.load
+	dst = appendVarU32(dst, 4)
+	return appendVarU32(dst, offset)
 }
 
-// buildBatchKernelModule builds a pure hand-assembled WASM 1.0 module
-// implementing the complete VibeDB Columnar Batch ABI + a scalar i64 helper.
-func buildBatchKernelModule() []byte {
+func appendV128Store(dst []byte, offset uint32) []byte {
+	dst = appendSIMD(dst, 11) // v128.store
+	dst = appendVarU32(dst, 4)
+	return appendVarU32(dst, offset)
+}
+
+func appendV128ConstZero(dst []byte) []byte {
+	dst = appendSIMD(dst, 12) // v128.const
+	return append(dst, make([]byte, 16)...)
+}
+
+// buildSIMDBatchKernelModule builds a WebAssembly 2.0 + 128-bit SIMD (v128)
+// module implementing:
+//   - scalar_eval_i64(x) -> x*3 + 7
+//   - vibedb_eval_i64_batch:  2x-unrolled i64x2 SIMD (y = x*3 + 7)
+//   - vibedb_eval_f64_batch:  2x-unrolled f64x2 SIMD (y = x*1.5 + 2.25)
+//   - vibedb_eval_f32_batch:  2x-unrolled f32x4 SIMD (y = x*1.5 + 2.25)
+//   - vibedb_eval_f32_dot:    4x-unrolled f32x4 SIMD dot product (16 floats/iter)
+//   - vibedb_eval_f32_cosine: f32x4 SIMD cosine similarity
+func buildSIMDBatchKernelModule() []byte {
 	var b wasmBuilder
 	b.addMemory(4, true, 16) // 256 KiB scratch memory
+	b.addExportMemory("memory", 0)
 
 	tVoidI32 := b.addType(nil, []ValType{ValI32})
 	tI64I64 := b.addType([]ValType{ValI64}, []ValType{ValI64})
 	tBatch3 := b.addType([]ValType{ValI32, ValI32, ValI32}, []ValType{ValI32})
-	tBatch4 := b.addType([]ValType{ValI32, ValI32, ValI32, ValI32}, []ValType{ValI32})
-	tBatch6 := b.addType([]ValType{ValI32, ValI32, ValI32, ValI32, ValI32, ValI32}, []ValType{ValI32})
+	tDot3 := b.addType([]ValType{ValI32, ValI32, ValI32}, []ValType{ValF32})
 
-	// vibedb_scratch_ptr() -> 0
-	fPtr := b.addFunc(tVoidI32, nil, appendI32Const(nil, 0))
-	b.addExport(ExportScratchPtr, ExternFunc, fPtr)
-
-	// vibedb_scratch_cap() -> 262144
-	fCap := b.addFunc(tVoidI32, nil, appendI32Const(nil, 256*1024))
-	b.addExport(ExportScratchCap, ExternFunc, fCap)
+	b.addExportFunc(ExportScratchPtr, b.addFunc(tVoidI32, nil, appendI32Const(nil, 0)))
+	b.addExportFunc(ExportScratchCap, b.addFunc(tVoidI32, nil, appendI32Const(nil, 256*1024)))
 
 	// scalar_eval_i64(x) -> x*3 + 7
 	var scalar []byte
-	scalar = append(scalar, 0x20, 0) // local.get 0
+	scalar = append(scalar, 0x20, 0)
 	scalar = appendI64Const(scalar, 3)
-	scalar = append(scalar, 0x7E) // i64.mul
+	scalar = append(scalar, 0x7E)
 	scalar = appendI64Const(scalar, 7)
-	scalar = append(scalar, 0x7C) // i64.add
-	fScalar := b.addFunc(tI64I64, nil, scalar)
-	b.addExport("scalar_eval_i64", ExternFunc, fScalar)
+	scalar = append(scalar, 0x7C)
+	b.addExportFunc("scalar_eval_i64", b.addFunc(tI64I64, nil, scalar))
 
-	// vibedb_eval_i64_batch(inPtr=0, count=1, outPtr=2) -> count
-	// local 3: inEnd = inPtr + count*8
-	// loop:
-	//   *outPtr = (*inPtr)*3 + 7
-	//   outPtr += 8
-	//   inPtr += 8; if inPtr != inEnd goto loop
+	// vibedb_eval_i64_batch(inPtr=0, count=1, outPtr=2) -> count using i64x2 SIMD (0xFD)!
+	// locals: 3=rem(i32), 4=vScale(v128), 5=vBias(v128)
 	var i64Body []byte
-	i64Body = append(i64Body, 0x20, 1)                            // local.get count
-	i64Body = append(i64Body, 0x45)                               // i32.eqz
-	i64Body = append(i64Body, 0x04, 0x40, 0x41, 0x00, 0x0F, 0x0B) // if { return 0 }
-	// inEnd = inPtr + (count << 3)
-	i64Body = append(i64Body, 0x20, 0)
-	i64Body = append(i64Body, 0x20, 1, 0x41, 3, 0x74) // count << 3
-	i64Body = append(i64Body, 0x6A, 0x21, 3)          // i32.add; local.set 3 (inEnd)
-	// loop
-	i64Body = append(i64Body, 0x03, 0x40)
-	i64Body = append(i64Body, 0x20, 2)             // local.get outPtr
-	i64Body = append(i64Body, 0x20, 0, 0x29, 3, 0) // local.get inPtr; i64.load align=3 off=0
 	i64Body = appendI64Const(i64Body, 3)
-	i64Body = append(i64Body, 0x7E) // i64.mul
+	i64Body = appendSIMD(i64Body, 18) // i64x2.splat
+	i64Body = append(i64Body, 0x21, 4)
 	i64Body = appendI64Const(i64Body, 7)
-	i64Body = append(i64Body, 0x7C)       // i64.add
-	i64Body = append(i64Body, 0x37, 3, 0) // i64.store align=3 off=0
-	// outPtr += 8
+	i64Body = appendSIMD(i64Body, 18) // i64x2.splat
+	i64Body = append(i64Body, 0x21, 5)
+	i64Body = append(i64Body, 0x20, 1, 0x21, 3) // rem = count
+	// SIMD 4-row (2 x v128) unrolled loop while rem >= 4:
+	i64Body = append(i64Body, 0x02, 0x40, 0x03, 0x40)          // block { loop {
+	i64Body = append(i64Body, 0x20, 3, 0x41, 4, 0x48, 0x0D, 1) // if rem < 4 break
+	// Vector 0 (offset 0)
+	i64Body = append(i64Body, 0x20, 2)
+	i64Body = append(i64Body, 0x20, 0)
+	i64Body = appendV128Load(i64Body, 0)
+	i64Body = append(i64Body, 0x20, 4)
+	i64Body = appendSIMD(i64Body, 213) // i64x2.mul
+	i64Body = append(i64Body, 0x20, 5)
+	i64Body = appendSIMD(i64Body, 206) // i64x2.add
+	i64Body = appendV128Store(i64Body, 0)
+	// Vector 1 (offset 16)
+	i64Body = append(i64Body, 0x20, 2)
+	i64Body = append(i64Body, 0x20, 0)
+	i64Body = appendV128Load(i64Body, 16)
+	i64Body = append(i64Body, 0x20, 4)
+	i64Body = appendSIMD(i64Body, 213) // i64x2.mul
+	i64Body = append(i64Body, 0x20, 5)
+	i64Body = appendSIMD(i64Body, 206) // i64x2.add
+	i64Body = appendV128Store(i64Body, 16)
+	// Advance inPtr+=32, outPtr+=32, rem-=4
+	i64Body = append(i64Body, 0x20, 0, 0x41, 32, 0x6A, 0x21, 0)
+	i64Body = append(i64Body, 0x20, 2, 0x41, 32, 0x6A, 0x21, 2)
+	i64Body = append(i64Body, 0x20, 3, 0x41, 4, 0x6B, 0x21, 3)
+	i64Body = append(i64Body, 0x0C, 0, 0x0B, 0x0B) // br loop; end; end
+	// Scalar tail while rem > 0:
+	i64Body = append(i64Body, 0x02, 0x40, 0x03, 0x40)
+	i64Body = append(i64Body, 0x20, 3, 0x45, 0x0D, 1) // if rem == 0 break
+	i64Body = append(i64Body, 0x20, 2, 0x20, 0, 0x29, 3, 0)
+	i64Body = appendI64Const(i64Body, 3)
+	i64Body = append(i64Body, 0x7E)
+	i64Body = appendI64Const(i64Body, 7)
+	i64Body = append(i64Body, 0x7C, 0x37, 3, 0)
+	i64Body = append(i64Body, 0x20, 0, 0x41, 8, 0x6A, 0x21, 0)
 	i64Body = append(i64Body, 0x20, 2, 0x41, 8, 0x6A, 0x21, 2)
-	// inPtr += 8; if inPtr != inEnd br 0
-	i64Body = append(i64Body, 0x20, 0, 0x41, 8, 0x6A, 0x22, 0, 0x20, 3, 0x47, 0x0D, 0)
-	i64Body = append(i64Body, 0x0B)    // end loop
+	i64Body = append(i64Body, 0x20, 3, 0x41, 1, 0x6B, 0x21, 3)
+	i64Body = append(i64Body, 0x0C, 0, 0x0B, 0x0B)
 	i64Body = append(i64Body, 0x20, 1) // return count
-	fI64 := b.addFunc(tBatch3, []localGroup{{count: 1, typ: ValI32}}, i64Body)
-	b.addExport(ExportEvalI64Batch, ExternFunc, fI64)
+	b.addExportFunc(ExportEvalI64Batch, b.addFunc(tBatch3, []builderLocalGroup{
+		{count: 1, typ: ValI32},
+		{count: 2, typ: ValV128},
+	}, i64Body))
 
-	// vibedb_eval_f64_batch(inPtr=0, count=1, outPtr=2) -> count: y = x*1.5 + 2.25
+	// vibedb_eval_f64_batch(inPtr=0, count=1, outPtr=2) -> count using f64x2 SIMD!
 	var f64Body []byte
-	f64Body = append(f64Body, 0x20, 1, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0F, 0x0B)
-	f64Body = append(f64Body, 0x20, 0, 0x20, 1, 0x41, 3, 0x74, 0x6A, 0x21, 3)
-	f64Body = append(f64Body, 0x03, 0x40)
-	f64Body = append(f64Body, 0x20, 2)
-	f64Body = append(f64Body, 0x20, 0, 0x2B, 3, 0) // f64.load
 	f64Body = appendF64Const(f64Body, 1.5)
-	f64Body = append(f64Body, 0xA2) // f64.mul
+	f64Body = appendSIMD(f64Body, 20) // f64x2.splat
+	f64Body = append(f64Body, 0x21, 4)
 	f64Body = appendF64Const(f64Body, 2.25)
-	f64Body = append(f64Body, 0xA0)       // f64.add
-	f64Body = append(f64Body, 0x39, 3, 0) // f64.store
+	f64Body = appendSIMD(f64Body, 20) // f64x2.splat
+	f64Body = append(f64Body, 0x21, 5)
+	f64Body = append(f64Body, 0x20, 1, 0x21, 3)
+	f64Body = append(f64Body, 0x02, 0x40, 0x03, 0x40)
+	f64Body = append(f64Body, 0x20, 3, 0x41, 4, 0x48, 0x0D, 1)
+	// Vec 0
+	f64Body = append(f64Body, 0x20, 2, 0x20, 0)
+	f64Body = appendV128Load(f64Body, 0)
+	f64Body = append(f64Body, 0x20, 4)
+	f64Body = appendSIMD(f64Body, 242) // f64x2.mul
+	f64Body = append(f64Body, 0x20, 5)
+	f64Body = appendSIMD(f64Body, 240) // f64x2.add
+	f64Body = appendV128Store(f64Body, 0)
+	// Vec 1
+	f64Body = append(f64Body, 0x20, 2, 0x20, 0)
+	f64Body = appendV128Load(f64Body, 16)
+	f64Body = append(f64Body, 0x20, 4)
+	f64Body = appendSIMD(f64Body, 242)
+	f64Body = append(f64Body, 0x20, 5)
+	f64Body = appendSIMD(f64Body, 240)
+	f64Body = appendV128Store(f64Body, 16)
+	f64Body = append(f64Body, 0x20, 0, 0x41, 32, 0x6A, 0x21, 0)
+	f64Body = append(f64Body, 0x20, 2, 0x41, 32, 0x6A, 0x21, 2)
+	f64Body = append(f64Body, 0x20, 3, 0x41, 4, 0x6B, 0x21, 3)
+	f64Body = append(f64Body, 0x0C, 0, 0x0B, 0x0B)
+	// Scalar tail
+	f64Body = append(f64Body, 0x02, 0x40, 0x03, 0x40)
+	f64Body = append(f64Body, 0x20, 3, 0x45, 0x0D, 1)
+	f64Body = append(f64Body, 0x20, 2, 0x20, 0, 0x2B, 3, 0)
+	f64Body = appendF64Const(f64Body, 1.5)
+	f64Body = append(f64Body, 0xA2)
+	f64Body = appendF64Const(f64Body, 2.25)
+	f64Body = append(f64Body, 0xA0, 0x39, 3, 0)
+	f64Body = append(f64Body, 0x20, 0, 0x41, 8, 0x6A, 0x21, 0)
 	f64Body = append(f64Body, 0x20, 2, 0x41, 8, 0x6A, 0x21, 2)
-	f64Body = append(f64Body, 0x20, 0, 0x41, 8, 0x6A, 0x22, 0, 0x20, 3, 0x47, 0x0D, 0)
-	f64Body = append(f64Body, 0x0B, 0x20, 1)
-	fF64 := b.addFunc(tBatch3, []localGroup{{count: 1, typ: ValI32}}, f64Body)
-	b.addExport(ExportEvalF64Batch, ExternFunc, fF64)
+	f64Body = append(f64Body, 0x20, 3, 0x41, 1, 0x6B, 0x21, 3)
+	f64Body = append(f64Body, 0x0C, 0, 0x0B, 0x0B)
+	f64Body = append(f64Body, 0x20, 1)
+	b.addExportFunc(ExportEvalF64Batch, b.addFunc(tBatch3, []builderLocalGroup{
+		{count: 1, typ: ValI32},
+		{count: 2, typ: ValV128},
+	}, f64Body))
 
-	// vibedb_eval_i64_binary_batch(aPtr=0, bPtr=1, count=2, outPtr=3) -> count: a*a + b
-	var binBody []byte
-	binBody = append(binBody, 0x20, 2, 0x45, 0x04, 0x40, 0x41, 0x00, 0x0F, 0x0B)
-	binBody = append(binBody, 0x20, 0, 0x20, 2, 0x41, 3, 0x74, 0x6A, 0x21, 4) // local 4 = aEnd
-	binBody = append(binBody, 0x03, 0x40)
-	binBody = append(binBody, 0x20, 3)             // outPtr
-	binBody = append(binBody, 0x20, 0, 0x29, 3, 0) // *aPtr
-	binBody = append(binBody, 0x22, 5)             // tee local 5 (i64)
-	binBody = append(binBody, 0x20, 5, 0x7E)       // a*a
-	binBody = append(binBody, 0x20, 1, 0x29, 3, 0) // *bPtr
-	binBody = append(binBody, 0x7C)                // + b
-	binBody = append(binBody, 0x37, 3, 0)          // store
-	binBody = append(binBody, 0x20, 1, 0x41, 8, 0x6A, 0x21, 1)
-	binBody = append(binBody, 0x20, 3, 0x41, 8, 0x6A, 0x21, 3)
-	binBody = append(binBody, 0x20, 0, 0x41, 8, 0x6A, 0x22, 0, 0x20, 4, 0x47, 0x0D, 0)
-	binBody = append(binBody, 0x0B, 0x20, 2)
-	fBin := b.addFunc(tBatch4, []localGroup{{count: 1, typ: ValI32}, {count: 1, typ: ValI64}}, binBody)
-	b.addExport(ExportEvalI64BinaryBatch, ExternFunc, fBin)
+	// vibedb_eval_f32_batch(inPtr=0, count=1, outPtr=2) -> count using 2x-unrolled f32x4 SIMD (8 floats/iter)!
+	var f32Body []byte
+	f32Body = appendF32Const(f32Body, 1.5)
+	f32Body = appendSIMD(f32Body, 19) // f32x4.splat
+	f32Body = append(f32Body, 0x21, 4)
+	f32Body = appendF32Const(f32Body, 2.25)
+	f32Body = appendSIMD(f32Body, 19) // f32x4.splat
+	f32Body = append(f32Body, 0x21, 5)
+	f32Body = append(f32Body, 0x20, 1, 0x21, 3)
+	f32Body = append(f32Body, 0x02, 0x40, 0x03, 0x40)
+	f32Body = append(f32Body, 0x20, 3, 0x41, 8, 0x48, 0x0D, 1)
+	// Vec 0 (4 floats)
+	f32Body = append(f32Body, 0x20, 2, 0x20, 0)
+	f32Body = appendV128Load(f32Body, 0)
+	f32Body = append(f32Body, 0x20, 4)
+	f32Body = appendSIMD(f32Body, 230) // f32x4.mul
+	f32Body = append(f32Body, 0x20, 5)
+	f32Body = appendSIMD(f32Body, 228) // f32x4.add
+	f32Body = appendV128Store(f32Body, 0)
+	// Vec 1 (4 floats)
+	f32Body = append(f32Body, 0x20, 2, 0x20, 0)
+	f32Body = appendV128Load(f32Body, 16)
+	f32Body = append(f32Body, 0x20, 4)
+	f32Body = appendSIMD(f32Body, 230)
+	f32Body = append(f32Body, 0x20, 5)
+	f32Body = appendSIMD(f32Body, 228)
+	f32Body = appendV128Store(f32Body, 16)
+	f32Body = append(f32Body, 0x20, 0, 0x41, 32, 0x6A, 0x21, 0)
+	f32Body = append(f32Body, 0x20, 2, 0x41, 32, 0x6A, 0x21, 2)
+	f32Body = append(f32Body, 0x20, 3, 0x41, 8, 0x6B, 0x21, 3)
+	f32Body = append(f32Body, 0x0C, 0, 0x0B, 0x0B)
+	// Scalar tail
+	f32Body = append(f32Body, 0x02, 0x40, 0x03, 0x40)
+	f32Body = append(f32Body, 0x20, 3, 0x45, 0x0D, 1)
+	f32Body = append(f32Body, 0x20, 2, 0x20, 0, 0x2A, 2, 0)
+	f32Body = appendF32Const(f32Body, 1.5)
+	f32Body = append(f32Body, 0x94)
+	f32Body = appendF32Const(f32Body, 2.25)
+	f32Body = append(f32Body, 0x92, 0x38, 2, 0)
+	f32Body = append(f32Body, 0x20, 0, 0x41, 4, 0x6A, 0x21, 0)
+	f32Body = append(f32Body, 0x20, 2, 0x41, 4, 0x6A, 0x21, 2)
+	f32Body = append(f32Body, 0x20, 3, 0x41, 1, 0x6B, 0x21, 3)
+	f32Body = append(f32Body, 0x0C, 0, 0x0B, 0x0B)
+	f32Body = append(f32Body, 0x20, 1)
+	b.addExportFunc(ExportEvalF32Batch, b.addFunc(tBatch3, []builderLocalGroup{
+		{count: 1, typ: ValI32},
+		{count: 2, typ: ValV128},
+	}, f32Body))
 
-	// vibedb_eval_bytes_batch(dataPtr=0, offsetsPtr=1, count=2, outDataPtr=3, outOffsetsPtr=4, outCap=5) -> totalBytes
-	// ASCII uppercase for all rows; preserves lengths identically so offsets copy via memory.copy!
-	// local 6 = totalBytes, local 7 = i, local 8 = ch
-	var bytesBody []byte
-	// totalBytes = load32(offsetsPtr + count*4)
-	bytesBody = append(bytesBody, 0x20, 1, 0x20, 2, 0x41, 2, 0x74, 0x6A, 0x28, 2, 0, 0x21, 6)
-	// if totalBytes > outCap { return -2 }
-	bytesBody = append(bytesBody, 0x20, 6, 0x20, 5, 0x4B) // i32.gt_u
-	bytesBody = append(bytesBody, 0x04, 0x40)
-	bytesBody = appendI32Const(bytesBody, GuestErrOutputTooSmall)
-	bytesBody = append(bytesBody, 0x0F, 0x0B)
-	// memory.copy(outOffsetsPtr, offsetsPtr, (count+1)*4)
-	bytesBody = append(bytesBody, 0x20, 4, 0x20, 1, 0x20, 2, 0x41, 1, 0x6A, 0x41, 2, 0x74, 0xFC, 10, 0, 0)
-	// if totalBytes == 0 { return 0 }
-	bytesBody = append(bytesBody, 0x20, 6, 0x45, 0x04, 0x40, 0x41, 0, 0x0F, 0x0B)
-	// loop i=0..totalBytes-1: ch = mem[dataPtr+i]; if ch >= 'a' && ch <= 'z' { ch -= 32 }; mem[outDataPtr+i] = ch
-	bytesBody = append(bytesBody, 0x03, 0x40)
-	bytesBody = append(bytesBody, 0x20, 0, 0x20, 7, 0x6A, 0x2D, 0, 0, 0x21, 8) // ch = mem[dataPtr+i]
-	// if (ch - 'a') <= 25 { ch -= 32 }
-	bytesBody = append(bytesBody, 0x20, 8)
-	bytesBody = appendI32Const(bytesBody, 'a')
-	bytesBody = append(bytesBody, 0x6B) // ch - 'a'
-	bytesBody = appendI32Const(bytesBody, 25)
-	bytesBody = append(bytesBody, 0x4D) // i32.le_u
-	bytesBody = append(bytesBody, 0x04, 0x40)
-	bytesBody = append(bytesBody, 0x20, 8)
-	bytesBody = appendI32Const(bytesBody, -32)
-	bytesBody = append(bytesBody, 0x6A, 0x21, 8)
-	bytesBody = append(bytesBody, 0x0B)
-	// mem[outDataPtr+i] = ch
-	bytesBody = append(bytesBody, 0x20, 3, 0x20, 7, 0x6A, 0x20, 8, 0x3A, 0, 0)
-	// i += 1; if i != totalBytes br 0
-	bytesBody = append(bytesBody, 0x20, 7, 0x41, 1, 0x6A, 0x22, 7, 0x20, 6, 0x47, 0x0D, 0)
-	bytesBody = append(bytesBody, 0x0B)
-	bytesBody = append(bytesBody, 0x20, 6) // return totalBytes
-	fBytes := b.addFunc(tBatch6, []localGroup{{count: 3, typ: ValI32}}, bytesBody)
-	b.addExport(ExportEvalBytesBatch, ExternFunc, fBytes)
+	// vibedb_eval_f32_dot(aPtr=0, bPtr=1, count=2) -> f32
+	// 4x-unrolled 128-bit f32x4 WASM SIMD (16 float32s / 64 bytes per iter)!
+	// locals: 3=acc0..6=acc3(v128), 7=sum(f32)
+	var dotBody []byte
+	for acc := byte(3); acc <= 6; acc++ {
+		dotBody = appendV128ConstZero(dotBody)
+		dotBody = append(dotBody, 0x21, acc)
+	}
+	// 16-float unrolled loop
+	dotBody = append(dotBody, 0x02, 0x40, 0x03, 0x40)
+	dotBody = append(dotBody, 0x20, 2, 0x41, 16, 0x48, 0x0D, 1) // if count < 16 break
+	for lane := 0; lane < 4; lane++ {
+		off := uint32(lane * 16)
+		acc := byte(3 + lane)
+		dotBody = append(dotBody, 0x20, acc)
+		dotBody = append(dotBody, 0x20, 0)
+		dotBody = appendV128Load(dotBody, off)
+		dotBody = append(dotBody, 0x20, 1)
+		dotBody = appendV128Load(dotBody, off)
+		dotBody = appendSIMD(dotBody, 230) // f32x4.mul
+		dotBody = appendSIMD(dotBody, 228) // f32x4.add
+		dotBody = append(dotBody, 0x21, acc)
+	}
+	dotBody = append(dotBody, 0x20, 0)
+	dotBody = appendI32Const(dotBody, 64)
+	dotBody = append(dotBody, 0x6A, 0x21, 0) // aPtr += 64
+	dotBody = append(dotBody, 0x20, 1)
+	dotBody = appendI32Const(dotBody, 64)
+	dotBody = append(dotBody, 0x6A, 0x21, 1)                    // bPtr += 64
+	dotBody = append(dotBody, 0x20, 2, 0x41, 16, 0x6B, 0x21, 2) // count -= 16
+	dotBody = append(dotBody, 0x0C, 0, 0x0B, 0x0B)
+	// Reduce acc0 = (acc0 + acc1) + (acc2 + acc3)
+	dotBody = append(dotBody, 0x20, 3, 0x20, 4)
+	dotBody = appendSIMD(dotBody, 228)
+	dotBody = append(dotBody, 0x20, 5, 0x20, 6)
+	dotBody = appendSIMD(dotBody, 228)
+	dotBody = appendSIMD(dotBody, 228)
+	dotBody = append(dotBody, 0x21, 3)
+	// 4-float loop
+	dotBody = append(dotBody, 0x02, 0x40, 0x03, 0x40)
+	dotBody = append(dotBody, 0x20, 2, 0x41, 4, 0x48, 0x0D, 1)
+	dotBody = append(dotBody, 0x20, 3, 0x20, 0)
+	dotBody = appendV128Load(dotBody, 0)
+	dotBody = append(dotBody, 0x20, 1)
+	dotBody = appendV128Load(dotBody, 0)
+	dotBody = appendSIMD(dotBody, 230)
+	dotBody = appendSIMD(dotBody, 228)
+	dotBody = append(dotBody, 0x21, 3)
+	dotBody = append(dotBody, 0x20, 0, 0x41, 16, 0x6A, 0x21, 0)
+	dotBody = append(dotBody, 0x20, 1, 0x41, 16, 0x6A, 0x21, 1)
+	dotBody = append(dotBody, 0x20, 2, 0x41, 4, 0x6B, 0x21, 2)
+	dotBody = append(dotBody, 0x0C, 0, 0x0B, 0x0B)
+	// Horizontal sum of acc0's 4 f32 lanes
+	dotBody = append(dotBody, 0x20, 3)
+	dotBody = appendSIMD(dotBody, 31) // f32x4.extract_lane 0
+	dotBody = append(dotBody, 0)
+	dotBody = append(dotBody, 0x20, 3)
+	dotBody = appendSIMD(dotBody, 31) // lane 1
+	dotBody = append(dotBody, 1, 0x92)
+	dotBody = append(dotBody, 0x20, 3)
+	dotBody = appendSIMD(dotBody, 31) // lane 2
+	dotBody = append(dotBody, 2)
+	dotBody = append(dotBody, 0x20, 3)
+	dotBody = appendSIMD(dotBody, 31) // lane 3
+	dotBody = append(dotBody, 3, 0x92, 0x92)
+	dotBody = append(dotBody, 0x21, 7)
+	// Scalar tail
+	dotBody = append(dotBody, 0x02, 0x40, 0x03, 0x40)
+	dotBody = append(dotBody, 0x20, 2, 0x45, 0x0D, 1)
+	dotBody = append(dotBody, 0x20, 7)
+	dotBody = append(dotBody, 0x20, 0, 0x2A, 2, 0)
+	dotBody = append(dotBody, 0x20, 1, 0x2A, 2, 0)
+	dotBody = append(dotBody, 0x94, 0x92, 0x21, 7)
+	dotBody = append(dotBody, 0x20, 0, 0x41, 4, 0x6A, 0x21, 0)
+	dotBody = append(dotBody, 0x20, 1, 0x41, 4, 0x6A, 0x21, 1)
+	dotBody = append(dotBody, 0x20, 2, 0x41, 1, 0x6B, 0x21, 2)
+	dotBody = append(dotBody, 0x0C, 0, 0x0B, 0x0B)
+	dotBody = append(dotBody, 0x20, 7)
+	b.addExportFunc(ExportEvalF32Dot, b.addFunc(tDot3, []builderLocalGroup{
+		{count: 4, typ: ValV128},
+		{count: 1, typ: ValF32},
+	}, dotBody))
+
+	// vibedb_eval_f32_cosine(aPtr=0, bPtr=1, count=2) -> f32 using f32x4 WASM SIMD!
+	// locals: 3=vDot, 4=vNA, 5=vNB, 6=va, 7=vb (v128); 8=dot, 9=na, 10=nb, 11=denom (f32)
+	var cosBody []byte
+	for acc := byte(3); acc <= 5; acc++ {
+		cosBody = appendV128ConstZero(cosBody)
+		cosBody = append(cosBody, 0x21, acc)
+	}
+	cosBody = append(cosBody, 0x02, 0x40, 0x03, 0x40)
+	cosBody = append(cosBody, 0x20, 2, 0x41, 4, 0x48, 0x0D, 1)
+	cosBody = append(cosBody, 0x20, 0)
+	cosBody = appendV128Load(cosBody, 0)
+	cosBody = append(cosBody, 0x21, 6)
+	cosBody = append(cosBody, 0x20, 1)
+	cosBody = appendV128Load(cosBody, 0)
+	cosBody = append(cosBody, 0x21, 7)
+	// vDot += va * vb
+	cosBody = append(cosBody, 0x20, 3, 0x20, 6, 0x20, 7)
+	cosBody = appendSIMD(cosBody, 230)
+	cosBody = appendSIMD(cosBody, 228)
+	cosBody = append(cosBody, 0x21, 3)
+	// vNA += va * va
+	cosBody = append(cosBody, 0x20, 4, 0x20, 6, 0x20, 6)
+	cosBody = appendSIMD(cosBody, 230)
+	cosBody = appendSIMD(cosBody, 228)
+	cosBody = append(cosBody, 0x21, 4)
+	// vNB += vb * vb
+	cosBody = append(cosBody, 0x20, 5, 0x20, 7, 0x20, 7)
+	cosBody = appendSIMD(cosBody, 230)
+	cosBody = appendSIMD(cosBody, 228)
+	cosBody = append(cosBody, 0x21, 5)
+	cosBody = append(cosBody, 0x20, 0, 0x41, 16, 0x6A, 0x21, 0)
+	cosBody = append(cosBody, 0x20, 1, 0x41, 16, 0x6A, 0x21, 1)
+	cosBody = append(cosBody, 0x20, 2, 0x41, 4, 0x6B, 0x21, 2)
+	cosBody = append(cosBody, 0x0C, 0, 0x0B, 0x0B)
+	// Horizontal reduce vDot -> local 8, vNA -> local 9, vNB -> local 10
+	reduce4 := func(src, dst byte) {
+		cosBody = append(cosBody, 0x20, src)
+		cosBody = appendSIMD(cosBody, 31)
+		cosBody = append(cosBody, 0)
+		cosBody = append(cosBody, 0x20, src)
+		cosBody = appendSIMD(cosBody, 31)
+		cosBody = append(cosBody, 1, 0x92)
+		cosBody = append(cosBody, 0x20, src)
+		cosBody = appendSIMD(cosBody, 31)
+		cosBody = append(cosBody, 2)
+		cosBody = append(cosBody, 0x20, src)
+		cosBody = appendSIMD(cosBody, 31)
+		cosBody = append(cosBody, 3, 0x92, 0x92, 0x21, dst)
+	}
+	reduce4(3, 8)
+	reduce4(4, 9)
+	reduce4(5, 10)
+	// Scalar tail
+	cosBody = append(cosBody, 0x02, 0x40, 0x03, 0x40)
+	cosBody = append(cosBody, 0x20, 2, 0x45, 0x0D, 1)
+	cosBody = append(cosBody, 0x20, 8, 0x20, 0, 0x2A, 2, 0, 0x20, 1, 0x2A, 2, 0, 0x94, 0x92, 0x21, 8)
+	cosBody = append(cosBody, 0x20, 9, 0x20, 0, 0x2A, 2, 0, 0x20, 0, 0x2A, 2, 0, 0x94, 0x92, 0x21, 9)
+	cosBody = append(cosBody, 0x20, 10, 0x20, 1, 0x2A, 2, 0, 0x20, 1, 0x2A, 2, 0, 0x94, 0x92, 0x21, 10)
+	cosBody = append(cosBody, 0x20, 0, 0x41, 4, 0x6A, 0x21, 0)
+	cosBody = append(cosBody, 0x20, 1, 0x41, 4, 0x6A, 0x21, 1)
+	cosBody = append(cosBody, 0x20, 2, 0x41, 1, 0x6B, 0x21, 2)
+	cosBody = append(cosBody, 0x0C, 0, 0x0B, 0x0B)
+	// denom = sqrt(na * nb); if denom == 0 return 0 else return dot / denom
+	cosBody = append(cosBody, 0x20, 9, 0x20, 10, 0x94, 0x91, 0x22, 11)
+	cosBody = appendF32Const(cosBody, 0)
+	cosBody = append(cosBody, 0x5B, 0x04, 0x7D) // if denom == 0 (result f32)
+	cosBody = appendF32Const(cosBody, 0)
+	cosBody = append(cosBody, 0x05, 0x20, 8, 0x20, 11, 0x95, 0x0B) // else dot / denom
+	b.addExportFunc(ExportEvalF32Cosine, b.addFunc(tDot3, []builderLocalGroup{
+		{count: 5, typ: ValV128},
+		{count: 4, typ: ValF32},
+	}, cosBody))
 
 	return b.build()
 }

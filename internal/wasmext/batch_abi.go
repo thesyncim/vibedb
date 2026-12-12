@@ -1,9 +1,9 @@
 package wasmext
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
-	"math"
 )
 
 // Canonical VibeDB Columnar Batch ABI export names and guest error codes.
@@ -13,8 +13,12 @@ const (
 	ExportSetScratchBase     = "vibedb_set_scratch_base"
 	ExportEvalI64Batch       = "vibedb_eval_i64_batch"
 	ExportEvalF64Batch       = "vibedb_eval_f64_batch"
+	ExportEvalF32Batch       = "vibedb_eval_f32_batch"
 	ExportEvalI64BinaryBatch = "vibedb_eval_i64_binary_batch"
 	ExportEvalBytesBatch     = "vibedb_eval_bytes_batch"
+	ExportEvalF32Dot         = "vibedb_eval_f32_dot"
+	ExportEvalF32Cosine      = "vibedb_eval_f32_cosine"
+	ExportEvalF32L2          = "vibedb_eval_f32_l2"
 
 	GuestErrInvalidArg     int32 = -1
 	GuestErrOutputTooSmall int32 = -2
@@ -28,8 +32,12 @@ type BatchHandles struct {
 	SetScratchBase FuncHandle
 	EvalI64        FuncHandle
 	EvalF64        FuncHandle
+	EvalF32        FuncHandle
 	EvalI64Binary  FuncHandle
 	EvalBytes      FuncHandle
+	EvalF32Dot     FuncHandle
+	EvalF32Cosine  FuncHandle
+	EvalF32L2      FuncHandle
 }
 
 // ResolveBatchHandles resolves the canonical Columnar Batch ABI exports on m.
@@ -50,35 +58,32 @@ func (m *Module) ResolveBatchHandles() (BatchHandles, error) {
 	if err != nil {
 		return BatchHandles{}, fmt.Errorf("%w: %v", ErrScratchUnavailable, err)
 	}
-	if fn, ok := m.funcExports[ExportSetScratchBase]; ok {
-		if fn.numParams != 1 || fn.numResult != 0 {
-			return BatchHandles{}, fmt.Errorf("%w: %s must have signature (i32) -> ()", ErrSignatureMismatch, ExportSetScratchBase)
-		}
-		h.SetScratchBase = fn
+	if h.SetScratchBase, err = m.resolveOptional(ExportSetScratchBase, 1, 0); err != nil {
+		return BatchHandles{}, err
 	}
-	if fn, ok := m.funcExports[ExportEvalI64Batch]; ok {
-		if fn.numParams != 3 || fn.numResult != 1 {
-			return BatchHandles{}, fmt.Errorf("%w: %s must have signature (i32, i32, i32) -> i32", ErrSignatureMismatch, ExportEvalI64Batch)
-		}
-		h.EvalI64 = fn
+	if h.EvalI64, err = m.resolveOptional(ExportEvalI64Batch, 3, 1); err != nil {
+		return BatchHandles{}, err
 	}
-	if fn, ok := m.funcExports[ExportEvalF64Batch]; ok {
-		if fn.numParams != 3 || fn.numResult != 1 {
-			return BatchHandles{}, fmt.Errorf("%w: %s must have signature (i32, i32, i32) -> i32", ErrSignatureMismatch, ExportEvalF64Batch)
-		}
-		h.EvalF64 = fn
+	if h.EvalF64, err = m.resolveOptional(ExportEvalF64Batch, 3, 1); err != nil {
+		return BatchHandles{}, err
 	}
-	if fn, ok := m.funcExports[ExportEvalI64BinaryBatch]; ok {
-		if fn.numParams != 4 || fn.numResult != 1 {
-			return BatchHandles{}, fmt.Errorf("%w: %s must have signature (i32, i32, i32, i32) -> i32", ErrSignatureMismatch, ExportEvalI64BinaryBatch)
-		}
-		h.EvalI64Binary = fn
+	if h.EvalF32, err = m.resolveOptional(ExportEvalF32Batch, 3, 1); err != nil {
+		return BatchHandles{}, err
 	}
-	if fn, ok := m.funcExports[ExportEvalBytesBatch]; ok {
-		if fn.numParams != 6 || fn.numResult != 1 {
-			return BatchHandles{}, fmt.Errorf("%w: %s must have signature (i32, i32, i32, i32, i32, i32) -> i32", ErrSignatureMismatch, ExportEvalBytesBatch)
-		}
-		h.EvalBytes = fn
+	if h.EvalI64Binary, err = m.resolveOptional(ExportEvalI64BinaryBatch, 4, 1); err != nil {
+		return BatchHandles{}, err
+	}
+	if h.EvalBytes, err = m.resolveOptional(ExportEvalBytesBatch, 6, 1); err != nil {
+		return BatchHandles{}, err
+	}
+	if h.EvalF32Dot, err = m.resolveOptional(ExportEvalF32Dot, 3, 1); err != nil {
+		return BatchHandles{}, err
+	}
+	if h.EvalF32Cosine, err = m.resolveOptional(ExportEvalF32Cosine, 3, 1); err != nil {
+		return BatchHandles{}, err
+	}
+	if h.EvalF32L2, err = m.resolveOptional(ExportEvalF32L2, 3, 1); err != nil {
+		return BatchHandles{}, err
 	}
 	return h, nil
 }
@@ -94,8 +99,19 @@ func (m *Module) resolveChecked(name string, params, results uint16) (FuncHandle
 	return fn, nil
 }
 
+func (m *Module) resolveOptional(name string, params, results uint16) (FuncHandle, error) {
+	fn, ok := m.funcHandles[name]
+	if !ok {
+		return FuncHandle{}, nil
+	}
+	if fn.numParams != params || fn.numResult != results {
+		return FuncHandle{}, fmt.Errorf("%w: %s expects (%d)->(%d), got (%d)->(%d)", ErrSignatureMismatch, name, params, results, fn.numParams, fn.numResult)
+	}
+	return fn, nil
+}
+
 // BatchRunner executes columnar batch kernels across a pooled set of isolated
-// WebAssembly Instances with 0 B/op, 0 allocs/op on warm calls.
+// JIT-compiled WebAssembly Instances with 0 B/op, 0 allocs/op on warm calls.
 type BatchRunner struct {
 	mod     *Module
 	pool    *InstancePool
@@ -104,7 +120,10 @@ type BatchRunner struct {
 
 // NewBatchRunner creates a zero-alloc concurrent columnar BatchRunner backed
 // by a bounded InstancePool.
-func NewBatchRunner(mod *Module, poolCfg PoolConfig) (*BatchRunner, error) {
+func NewBatchRunner(ctx context.Context, mod *Module, poolCfg PoolConfig) (*BatchRunner, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	handles, err := mod.ResolveBatchHandles()
 	if err != nil {
 		return nil, err
@@ -113,11 +132,9 @@ func NewBatchRunner(mod *Module, poolCfg PoolConfig) (*BatchRunner, error) {
 		poolCfg.MaxInstances = DefaultMaxInstances
 	}
 	if poolCfg.Prewarm == 0 {
-		// Prewarm at least 1 instance by default so even the first batch call
-		// executes with 0 allocs/op out of the box.
 		poolCfg.Prewarm = 1
 	}
-	pool, err := NewInstancePool(mod, poolCfg)
+	pool, err := NewInstancePool(ctx, mod, poolCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -126,11 +143,12 @@ func NewBatchRunner(mod *Module, poolCfg PoolConfig) (*BatchRunner, error) {
 		pool:    pool,
 		handles: handles,
 	}
-	// Eagerly initialize scratch metadata on all prewarmed instances.
+	// Eagerly initialize scratch metadata on all prewarmed instances so even
+	// the very first batch invocation executes with 0 B/op, 0 allocs/op.
 	if poolCfg.Prewarm > 0 {
 		warm := make([]*Instance, 0, poolCfg.Prewarm)
 		for i := 0; i < poolCfg.Prewarm; i++ {
-			inst, err := pool.Acquire()
+			inst, err := pool.Acquire(ctx)
 			if err != nil {
 				for _, w := range warm {
 					pool.Release(w)
@@ -138,7 +156,7 @@ func NewBatchRunner(mod *Module, poolCfg PoolConfig) (*BatchRunner, error) {
 				pool.Close()
 				return nil, err
 			}
-			if err := inst.ensureBatchScratch(handles); err != nil {
+			if err := inst.ensureBatchScratch(ctx, handles); err != nil {
 				pool.Release(inst)
 				for _, w := range warm {
 					pool.Release(w)
@@ -169,26 +187,29 @@ func (r *BatchRunner) Pool() *InstancePool { return r.pool }
 // Handles returns the pre-resolved BatchHandles for this runner.
 func (r *BatchRunner) Handles() BatchHandles { return r.handles }
 
-func (inst *Instance) ensureBatchScratch(h BatchHandles) error {
+func (inst *Instance) ensureBatchScratch(ctx context.Context, h BatchHandles) error {
 	if inst.batchInit {
 		return nil
 	}
-	ptr, err := inst.CallRetI32(h.ScratchPtr)
+	if inst.mem == nil {
+		return ErrScratchUnavailable
+	}
+	ptr, err := inst.CallRetI32(ctx, h.ScratchPtr)
 	if err != nil {
 		return err
 	}
-	capBytes, err := inst.CallRetI32(h.ScratchCap)
+	capBytes, err := inst.CallRetI32(ctx, h.ScratchCap)
 	if err != nil {
 		return err
 	}
 	if ptr < 0 || capBytes <= 0 {
 		return ErrScratchUnavailable
 	}
-	if uint64(uint32(ptr))+uint64(uint32(capBytes)) > uint64(len(inst.mem)) {
+	if _, ok := inst.mem.Read(uint32(ptr), uint32(capBytes)); !ok {
 		return ErrScratchUnavailable
 	}
 	if h.SetScratchBase.valid {
-		if err := inst.CallI32Void(h.SetScratchBase, ptr); err != nil {
+		if err := inst.CallI32Void(ctx, h.SetScratchBase, ptr); err != nil {
 			return err
 		}
 	}
@@ -203,9 +224,8 @@ func alignUp(v, align uint32) uint32 {
 }
 
 // EvalI64Batch evaluates vibedb_eval_i64_batch over contiguous int64 slices
-// with 0 B/op, 0 allocs/op. Inputs larger than the guest scratch buffer are
-// automatically chunked across multiple zero-alloc calls.
-func (r *BatchRunner) EvalI64Batch(in []int64, dst []int64) error {
+// directly in zero-copy WASM linear memory with 0 B/op, 0 allocs/op.
+func (r *BatchRunner) EvalI64Batch(ctx context.Context, in []int64, dst []int64) error {
 	if !r.handles.EvalI64.valid {
 		return ErrExportNotFound
 	}
@@ -215,49 +235,45 @@ func (r *BatchRunner) EvalI64Batch(in []int64, dst []int64) error {
 	if len(in) == 0 {
 		return nil
 	}
-	inst, err := r.pool.Acquire()
+	inst, err := r.pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
-	err = inst.evalI64Batch(r.handles, in, dst)
+	err = inst.evalI64Batch(ctx, r.handles, in, dst)
 	r.pool.Release(inst)
 	return err
 }
 
-func (inst *Instance) evalI64Batch(h BatchHandles, in []int64, dst []int64) error {
-	if err := inst.ensureBatchScratch(h); err != nil {
+func (inst *Instance) evalI64Batch(ctx context.Context, h BatchHandles, in []int64, dst []int64) error {
+	if err := inst.ensureBatchScratch(ctx, h); err != nil {
 		return err
 	}
-	start := alignUp(inst.scratchPtr, 8)
+	start := alignUp(inst.scratchPtr, 16)
 	end := inst.scratchPtr + inst.scratchCap
-	if end <= start || end-start < 16 {
+	if end <= start || end-start < 32 {
 		return ErrScratchUnavailable
 	}
-	usable := end - start
-	chunkCap := int((usable / 2) / 8)
-	if chunkCap <= 0 {
-		return ErrScratchUnavailable
+	chunkCap := int(((end - start) / 2) / 8)
+	// Round chunkCap down to multiple of 2 for 16-byte SIMD alignment of outPtr.
+	if chunkCap >= 2 {
+		chunkCap &^= 1
 	}
-
 	inPtr := start
-	outPtr := alignUp(inPtr+uint32(chunkCap*8), 8)
-	if uint64(outPtr)+uint64(chunkCap*8) > uint64(len(inst.mem)) {
-		return ErrScratchUnavailable
-	}
+	outPtr := alignUp(inPtr+uint32(chunkCap*8), 16)
 
 	for off := 0; off < len(in); {
 		n := len(in) - off
 		if n > chunkCap {
 			n = chunkCap
 		}
-		mem := inst.mem
-		inBuf := mem[inPtr : inPtr+uint32(n*8)]
-		src := in[off : off+n]
-		for i, v := range src {
-			binary.LittleEndian.PutUint64(inBuf[i*8:i*8+8], uint64(v))
+		byteLen := uint32(n * 8)
+		inBuf, ok := inst.mem.Read(inPtr, byteLen)
+		if !ok {
+			return ErrOutOfBoundsMemory
 		}
+		packI64ToLE(inBuf, in[off:off+n])
 
-		written, err := inst.CallI32_3(h.EvalI64, int32(inPtr), int32(n), int32(outPtr))
+		written, err := inst.CallI32_3(ctx, h.EvalI64, int32(inPtr), int32(n), int32(outPtr))
 		if err != nil {
 			return err
 		}
@@ -265,15 +281,11 @@ func (inst *Instance) evalI64Batch(h BatchHandles, in []int64, dst []int64) erro
 			return ErrGuestBatchFailure
 		}
 
-		mem = inst.mem
-		if uint64(outPtr)+uint64(n*8) > uint64(len(mem)) {
+		outBuf, ok := inst.mem.Read(outPtr, byteLen)
+		if !ok {
 			return ErrOutOfBoundsMemory
 		}
-		outBuf := mem[outPtr : outPtr+uint32(n*8)]
-		outDst := dst[off : off+n]
-		for i := range outDst {
-			outDst[i] = int64(binary.LittleEndian.Uint64(outBuf[i*8 : i*8+8]))
-		}
+		unpackLEToI64(dst[off:off+n], outBuf)
 		off += n
 	}
 	return nil
@@ -281,7 +293,7 @@ func (inst *Instance) evalI64Batch(h BatchHandles, in []int64, dst []int64) erro
 
 // EvalF64Batch evaluates vibedb_eval_f64_batch over contiguous float64 slices
 // with 0 B/op, 0 allocs/op.
-func (r *BatchRunner) EvalF64Batch(in []float64, dst []float64) error {
+func (r *BatchRunner) EvalF64Batch(ctx context.Context, in []float64, dst []float64) error {
 	if !r.handles.EvalF64.valid {
 		return ErrExportNotFound
 	}
@@ -291,49 +303,44 @@ func (r *BatchRunner) EvalF64Batch(in []float64, dst []float64) error {
 	if len(in) == 0 {
 		return nil
 	}
-	inst, err := r.pool.Acquire()
+	inst, err := r.pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
-	err = inst.evalF64Batch(r.handles, in, dst)
+	err = inst.evalF64Batch(ctx, r.handles, in, dst)
 	r.pool.Release(inst)
 	return err
 }
 
-func (inst *Instance) evalF64Batch(h BatchHandles, in []float64, dst []float64) error {
-	if err := inst.ensureBatchScratch(h); err != nil {
+func (inst *Instance) evalF64Batch(ctx context.Context, h BatchHandles, in []float64, dst []float64) error {
+	if err := inst.ensureBatchScratch(ctx, h); err != nil {
 		return err
 	}
-	start := alignUp(inst.scratchPtr, 8)
+	start := alignUp(inst.scratchPtr, 16)
 	end := inst.scratchPtr + inst.scratchCap
-	if end <= start || end-start < 16 {
+	if end <= start || end-start < 32 {
 		return ErrScratchUnavailable
 	}
-	usable := end - start
-	chunkCap := int((usable / 2) / 8)
-	if chunkCap <= 0 {
-		return ErrScratchUnavailable
+	chunkCap := int(((end - start) / 2) / 8)
+	if chunkCap >= 2 {
+		chunkCap &^= 1
 	}
-
 	inPtr := start
-	outPtr := alignUp(inPtr+uint32(chunkCap*8), 8)
-	if uint64(outPtr)+uint64(chunkCap*8) > uint64(len(inst.mem)) {
-		return ErrScratchUnavailable
-	}
+	outPtr := alignUp(inPtr+uint32(chunkCap*8), 16)
 
 	for off := 0; off < len(in); {
 		n := len(in) - off
 		if n > chunkCap {
 			n = chunkCap
 		}
-		mem := inst.mem
-		inBuf := mem[inPtr : inPtr+uint32(n*8)]
-		src := in[off : off+n]
-		for i, v := range src {
-			binary.LittleEndian.PutUint64(inBuf[i*8:i*8+8], math.Float64bits(v))
+		byteLen := uint32(n * 8)
+		inBuf, ok := inst.mem.Read(inPtr, byteLen)
+		if !ok {
+			return ErrOutOfBoundsMemory
 		}
+		packF64ToLE(inBuf, in[off:off+n])
 
-		written, err := inst.CallI32_3(h.EvalF64, int32(inPtr), int32(n), int32(outPtr))
+		written, err := inst.CallI32_3(ctx, h.EvalF64, int32(inPtr), int32(n), int32(outPtr))
 		if err != nil {
 			return err
 		}
@@ -341,23 +348,86 @@ func (inst *Instance) evalF64Batch(h BatchHandles, in []float64, dst []float64) 
 			return ErrGuestBatchFailure
 		}
 
-		mem = inst.mem
-		if uint64(outPtr)+uint64(n*8) > uint64(len(mem)) {
+		outBuf, ok := inst.mem.Read(outPtr, byteLen)
+		if !ok {
 			return ErrOutOfBoundsMemory
 		}
-		outBuf := mem[outPtr : outPtr+uint32(n*8)]
-		outDst := dst[off : off+n]
-		for i := range outDst {
-			outDst[i] = math.Float64frombits(binary.LittleEndian.Uint64(outBuf[i*8 : i*8+8]))
+		unpackLEToF64(dst[off:off+n], outBuf)
+		off += n
+	}
+	return nil
+}
+
+// EvalF32Batch evaluates vibedb_eval_f32_batch over contiguous float32 slices
+// (16-byte aligned for optimal f32x4 WASM SIMD) with 0 B/op, 0 allocs/op.
+func (r *BatchRunner) EvalF32Batch(ctx context.Context, in []float32, dst []float32) error {
+	if !r.handles.EvalF32.valid {
+		return ErrExportNotFound
+	}
+	if len(dst) < len(in) {
+		return ErrOutputBufferTooSmall
+	}
+	if len(in) == 0 {
+		return nil
+	}
+	inst, err := r.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	err = inst.evalF32Batch(ctx, r.handles, in, dst)
+	r.pool.Release(inst)
+	return err
+}
+
+func (inst *Instance) evalF32Batch(ctx context.Context, h BatchHandles, in []float32, dst []float32) error {
+	if err := inst.ensureBatchScratch(ctx, h); err != nil {
+		return err
+	}
+	start := alignUp(inst.scratchPtr, 16)
+	end := inst.scratchPtr + inst.scratchCap
+	if end <= start || end-start < 32 {
+		return ErrScratchUnavailable
+	}
+	chunkCap := int(((end - start) / 2) / 4)
+	if chunkCap >= 4 {
+		chunkCap &^= 3
+	}
+	inPtr := start
+	outPtr := alignUp(inPtr+uint32(chunkCap*4), 16)
+
+	for off := 0; off < len(in); {
+		n := len(in) - off
+		if n > chunkCap {
+			n = chunkCap
 		}
+		byteLen := uint32(n * 4)
+		inBuf, ok := inst.mem.Read(inPtr, byteLen)
+		if !ok {
+			return ErrOutOfBoundsMemory
+		}
+		packF32ToLE(inBuf, in[off:off+n])
+
+		written, err := inst.CallI32_3(ctx, h.EvalF32, int32(inPtr), int32(n), int32(outPtr))
+		if err != nil {
+			return err
+		}
+		if int(written) != n {
+			return ErrGuestBatchFailure
+		}
+
+		outBuf, ok := inst.mem.Read(outPtr, byteLen)
+		if !ok {
+			return ErrOutOfBoundsMemory
+		}
+		unpackLEToF32(dst[off:off+n], outBuf)
 		off += n
 	}
 	return nil
 }
 
 // EvalI64BinaryBatch evaluates vibedb_eval_i64_binary_batch over two equal-length
-// int64 input columns into dst with 0 B/op, 0 allocs/op.
-func (r *BatchRunner) EvalI64BinaryBatch(a, b, dst []int64) error {
+// int64 columns into dst with 0 B/op, 0 allocs/op.
+func (r *BatchRunner) EvalI64BinaryBatch(ctx context.Context, a, b, dst []int64) error {
 	if !r.handles.EvalI64Binary.valid {
 		return ErrExportNotFound
 	}
@@ -370,53 +440,50 @@ func (r *BatchRunner) EvalI64BinaryBatch(a, b, dst []int64) error {
 	if len(a) == 0 {
 		return nil
 	}
-	inst, err := r.pool.Acquire()
+	inst, err := r.pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
-	err = inst.evalI64BinaryBatch(r.handles, a, b, dst)
+	err = inst.evalI64BinaryBatch(ctx, r.handles, a, b, dst)
 	r.pool.Release(inst)
 	return err
 }
 
-func (inst *Instance) evalI64BinaryBatch(h BatchHandles, a, b, dst []int64) error {
-	if err := inst.ensureBatchScratch(h); err != nil {
+func (inst *Instance) evalI64BinaryBatch(ctx context.Context, h BatchHandles, a, b, dst []int64) error {
+	if err := inst.ensureBatchScratch(ctx, h); err != nil {
 		return err
 	}
-	start := alignUp(inst.scratchPtr, 8)
+	start := alignUp(inst.scratchPtr, 16)
 	end := inst.scratchPtr + inst.scratchCap
-	if end <= start || end-start < 24 {
+	if end <= start || end-start < 48 {
 		return ErrScratchUnavailable
 	}
-	usable := end - start
-	chunkCap := int((usable / 3) / 8)
-	if chunkCap <= 0 {
-		return ErrScratchUnavailable
+	chunkCap := int(((end - start) / 3) / 8)
+	if chunkCap >= 2 {
+		chunkCap &^= 1
 	}
-
 	aPtr := start
-	bPtr := alignUp(aPtr+uint32(chunkCap*8), 8)
-	outPtr := alignUp(bPtr+uint32(chunkCap*8), 8)
-	if uint64(outPtr)+uint64(chunkCap*8) > uint64(len(inst.mem)) {
-		return ErrScratchUnavailable
-	}
+	bPtr := alignUp(aPtr+uint32(chunkCap*8), 16)
+	outPtr := alignUp(bPtr+uint32(chunkCap*8), 16)
 
 	for off := 0; off < len(a); {
 		n := len(a) - off
 		if n > chunkCap {
 			n = chunkCap
 		}
-		mem := inst.mem
-		aBuf := mem[aPtr : aPtr+uint32(n*8)]
-		bBuf := mem[bPtr : bPtr+uint32(n*8)]
-		srcA := a[off : off+n]
-		srcB := b[off : off+n]
-		for i := 0; i < n; i++ {
-			binary.LittleEndian.PutUint64(aBuf[i*8:i*8+8], uint64(srcA[i]))
-			binary.LittleEndian.PutUint64(bBuf[i*8:i*8+8], uint64(srcB[i]))
+		byteLen := uint32(n * 8)
+		aBuf, ok := inst.mem.Read(aPtr, byteLen)
+		if !ok {
+			return ErrOutOfBoundsMemory
 		}
+		bBuf, ok := inst.mem.Read(bPtr, byteLen)
+		if !ok {
+			return ErrOutOfBoundsMemory
+		}
+		packI64ToLE(aBuf, a[off:off+n])
+		packI64ToLE(bBuf, b[off:off+n])
 
-		written, err := inst.CallI32_4(h.EvalI64Binary, int32(aPtr), int32(bPtr), int32(n), int32(outPtr))
+		written, err := inst.CallI32_4(ctx, h.EvalI64Binary, int32(aPtr), int32(bPtr), int32(n), int32(outPtr))
 		if err != nil {
 			return err
 		}
@@ -424,25 +491,82 @@ func (inst *Instance) evalI64BinaryBatch(h BatchHandles, a, b, dst []int64) erro
 			return ErrGuestBatchFailure
 		}
 
-		mem = inst.mem
-		if uint64(outPtr)+uint64(n*8) > uint64(len(mem)) {
+		outBuf, ok := inst.mem.Read(outPtr, byteLen)
+		if !ok {
 			return ErrOutOfBoundsMemory
 		}
-		outBuf := mem[outPtr : outPtr+uint32(n*8)]
-		outDst := dst[off : off+n]
-		for i := range outDst {
-			outDst[i] = int64(binary.LittleEndian.Uint64(outBuf[i*8 : i*8+8]))
-		}
+		unpackLEToI64(dst[off:off+n], outBuf)
 		off += n
 	}
 	return nil
 }
 
+// EvalF32Dot evaluates vibedb_eval_f32_dot(aPtr, bPtr, count) -> f32 directly
+// over 16-byte-aligned scratch buffers with 0 B/op, 0 allocs/op.
+func (r *BatchRunner) EvalF32Dot(ctx context.Context, a, b []float32) (float32, error) {
+	return r.evalF32PairReduction(ctx, r.handles.EvalF32Dot, a, b)
+}
+
+// EvalF32Cosine evaluates vibedb_eval_f32_cosine(aPtr, bPtr, count) -> f32
+// with 0 B/op, 0 allocs/op.
+func (r *BatchRunner) EvalF32Cosine(ctx context.Context, a, b []float32) (float32, error) {
+	return r.evalF32PairReduction(ctx, r.handles.EvalF32Cosine, a, b)
+}
+
+// EvalF32L2 evaluates vibedb_eval_f32_l2(aPtr, bPtr, count) -> f32
+// with 0 B/op, 0 allocs/op.
+func (r *BatchRunner) EvalF32L2(ctx context.Context, a, b []float32) (float32, error) {
+	return r.evalF32PairReduction(ctx, r.handles.EvalF32L2, a, b)
+}
+
+func (r *BatchRunner) evalF32PairReduction(ctx context.Context, fn FuncHandle, a, b []float32) (float32, error) {
+	if !fn.valid {
+		return 0, ErrExportNotFound
+	}
+	if len(a) != len(b) {
+		return 0, ErrInvalidBatchLayout
+	}
+	if len(a) == 0 {
+		return 0, nil
+	}
+	inst, err := r.pool.Acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	res, err := inst.evalF32PairReduction(ctx, r.handles, fn, a, b)
+	r.pool.Release(inst)
+	return res, err
+}
+
+func (inst *Instance) evalF32PairReduction(ctx context.Context, h BatchHandles, fn FuncHandle, a, b []float32) (float32, error) {
+	if err := inst.ensureBatchScratch(ctx, h); err != nil {
+		return 0, err
+	}
+	n := len(a)
+	byteLen := uint64(n) * 4
+	aPtr := alignUp(inst.scratchPtr, 16)
+	bPtr := alignUp(aPtr+uint32(byteLen), 16)
+	scratchEnd := uint64(inst.scratchPtr) + uint64(inst.scratchCap)
+	if uint64(bPtr)+byteLen > scratchEnd {
+		return 0, ErrOutputBufferTooSmall
+	}
+	aBuf, ok := inst.mem.Read(aPtr, uint32(byteLen))
+	if !ok {
+		return 0, ErrOutOfBoundsMemory
+	}
+	bBuf, ok := inst.mem.Read(bPtr, uint32(byteLen))
+	if !ok {
+		return 0, ErrOutOfBoundsMemory
+	}
+	packF32ToLE(aBuf, a)
+	packF32ToLE(bBuf, b)
+	return inst.CallF32_3(ctx, fn, int32(aPtr), int32(bPtr), int32(n))
+}
+
 // EvalBytesBatch evaluates vibedb_eval_bytes_batch over an Arrow-style packed
 // byte column (inData + monotonic uint32 inOffsets of length count+1) and
-// writes the packed result directly into caller-owned dstData and dstOffsets
-// with 0 B/op, 0 allocs/op.
-func (r *BatchRunner) EvalBytesBatch(inData []byte, inOffsets []uint32, dstData []byte, dstOffsets []uint32) ([]byte, []uint32, error) {
+// writes results into caller-owned dstData and dstOffsets with 0 B/op, 0 allocs/op.
+func (r *BatchRunner) EvalBytesBatch(ctx context.Context, inData []byte, inOffsets []uint32, dstData []byte, dstOffsets []uint32) ([]byte, []uint32, error) {
 	if !r.handles.EvalBytes.valid {
 		return nil, nil, ErrExportNotFound
 	}
@@ -457,7 +581,6 @@ func (r *BatchRunner) EvalBytesBatch(inData []byte, inOffsets []uint32, dstData 
 		dstOffsets[0] = 0
 		return dstData[:0], dstOffsets[:1], nil
 	}
-	// Validate monotonic input offsets.
 	baseOff := inOffsets[0]
 	prev := baseOff
 	for i := 1; i <= count; i++ {
@@ -468,17 +591,17 @@ func (r *BatchRunner) EvalBytesBatch(inData []byte, inOffsets []uint32, dstData 
 		prev = cur
 	}
 
-	inst, err := r.pool.Acquire()
+	inst, err := r.pool.Acquire(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	outData, outOffs, err := inst.evalBytesBatch(r.handles, inData, inOffsets, baseOff, dstData, dstOffsets)
+	outData, outOffs, err := inst.evalBytesBatch(ctx, r.handles, inData, inOffsets, baseOff, dstData, dstOffsets)
 	r.pool.Release(inst)
 	return outData, outOffs, err
 }
 
-func (inst *Instance) evalBytesBatch(h BatchHandles, inData []byte, inOffsets []uint32, baseOff uint32, dstData []byte, dstOffsets []uint32) ([]byte, []uint32, error) {
-	if err := inst.ensureBatchScratch(h); err != nil {
+func (inst *Instance) evalBytesBatch(ctx context.Context, h BatchHandles, inData []byte, inOffsets []uint32, baseOff uint32, dstData []byte, dstOffsets []uint32) ([]byte, []uint32, error) {
+	if err := inst.ensureBatchScratch(ctx, h); err != nil {
 		return nil, nil, err
 	}
 	count := len(inOffsets) - 1
@@ -491,21 +614,28 @@ func (inst *Instance) evalBytesBatch(h BatchHandles, inData []byte, inOffsets []
 	inOffsetsPtr := uint64(alignUp(uint32(inDataPtr+payloadLen), 4))
 	outOffsetsPtr := inOffsetsPtr + offsetsBytes
 	outDataPtr := outOffsetsPtr + offsetsBytes
-
-	if outDataPtr > scratchEnd || scratchEnd > uint64(len(inst.mem)) {
+	if outDataPtr > scratchEnd {
 		return nil, nil, ErrOutputBufferTooSmall
 	}
 	outCap := scratchEnd - outDataPtr
 
-	mem := inst.mem
-	copy(mem[inDataPtr:inDataPtr+payloadLen], inData[baseOff:endOff])
-
-	inOffBuf := mem[inOffsetsPtr : inOffsetsPtr+offsetsBytes]
+	if payloadLen > 0 {
+		inBuf, ok := inst.mem.Read(uint32(inDataPtr), uint32(payloadLen))
+		if !ok {
+			return nil, nil, ErrOutOfBoundsMemory
+		}
+		copy(inBuf, inData[baseOff:endOff])
+	}
+	inOffBuf, ok := inst.mem.Read(uint32(inOffsetsPtr), uint32(offsetsBytes))
+	if !ok {
+		return nil, nil, ErrOutOfBoundsMemory
+	}
 	for i := 0; i <= count; i++ {
 		binary.LittleEndian.PutUint32(inOffBuf[i*4:i*4+4], inOffsets[i]-baseOff)
 	}
 
 	outLen, err := inst.CallI32_6(
+		ctx,
 		h.EvalBytes,
 		int32(inDataPtr),
 		int32(inOffsetsPtr),
@@ -530,12 +660,10 @@ func (inst *Instance) evalBytesBatch(h BatchHandles, inData []byte, inOffsets []
 		return nil, nil, ErrOutputBufferTooSmall
 	}
 
-	mem = inst.mem
-	if outDataPtr+uint64(outLen) > uint64(len(mem)) || outOffsetsPtr+offsetsBytes > uint64(len(mem)) {
+	outOffBuf, ok := inst.mem.Read(uint32(outOffsetsPtr), uint32(offsetsBytes))
+	if !ok {
 		return nil, nil, ErrOutOfBoundsMemory
 	}
-
-	outOffBuf := mem[outOffsetsPtr : outOffsetsPtr+offsetsBytes]
 	prev := uint32(0)
 	for i := 0; i <= count; i++ {
 		v := binary.LittleEndian.Uint32(outOffBuf[i*4 : i*4+4])
@@ -548,6 +676,12 @@ func (inst *Instance) evalBytesBatch(h BatchHandles, inData []byte, inOffsets []
 		dstOffsets[i] = v
 		prev = v
 	}
-	copy(dstData[:outLen], mem[outDataPtr:outDataPtr+uint64(outLen)])
+	if outLen > 0 {
+		outBuf, ok := inst.mem.Read(uint32(outDataPtr), uint32(outLen))
+		if !ok {
+			return nil, nil, ErrOutOfBoundsMemory
+		}
+		copy(dstData[:outLen], outBuf)
+	}
 	return dstData[:outLen], dstOffsets[:count+1], nil
 }

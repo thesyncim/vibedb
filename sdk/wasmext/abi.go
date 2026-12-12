@@ -24,8 +24,12 @@ const (
 	ExportSetScratchBase     = "vibedb_set_scratch_base"
 	ExportEvalI64Batch       = "vibedb_eval_i64_batch"
 	ExportEvalF64Batch       = "vibedb_eval_f64_batch"
+	ExportEvalF32Batch       = "vibedb_eval_f32_batch"
 	ExportEvalI64BinaryBatch = "vibedb_eval_i64_binary_batch"
 	ExportEvalBytesBatch     = "vibedb_eval_bytes_batch"
+	ExportEvalF32Dot         = "vibedb_eval_f32_dot"
+	ExportEvalF32Cosine      = "vibedb_eval_f32_cosine"
+	ExportEvalF32L2          = "vibedb_eval_f32_l2"
 )
 
 // Canonical negative return codes for guest batch kernels.
@@ -97,6 +101,18 @@ func ReadF64(buf []byte, idx int) float64 {
 func WriteF64(buf []byte, idx int, v float64) {
 	off := idx * 8
 	binary.LittleEndian.PutUint64(buf[off:off+8], math.Float64bits(v))
+}
+
+// ReadF32 reads element idx from a packed little-endian float32 byte slice.
+func ReadF32(buf []byte, idx int) float32 {
+	off := idx * 4
+	return math.Float32frombits(binary.LittleEndian.Uint32(buf[off : off+4]))
+}
+
+// WriteF32 writes element idx into a packed little-endian float32 byte slice.
+func WriteF32(buf []byte, idx int, v float32) {
+	off := idx * 4
+	binary.LittleEndian.PutUint32(buf[off:off+4], math.Float32bits(v))
 }
 
 // ReadU32 reads element idx from a packed little-endian uint32 byte slice.
@@ -173,6 +189,56 @@ func RunF64Batch(inPtr, count, outPtr int32, fn func(float64) float64) int32 {
 		binary.LittleEndian.PutUint64(outBuf[o:o+8], math.Float64bits(fn(v)))
 	}
 	return count
+}
+
+// RunF32Batch executes a unary float32 transform across count elements directly
+// inside the static scratch buffer with zero allocations.
+func RunF32Batch(inPtr, count, outPtr int32, fn func(float32) float32) int32 {
+	if count < 0 {
+		return ErrInvalidArg
+	}
+	if count == 0 {
+		return 0
+	}
+	inOff, ok := Offset(inPtr)
+	if !ok {
+		return ErrInvalidArg
+	}
+	outOff, ok := Offset(outPtr)
+	if !ok {
+		return ErrInvalidArg
+	}
+	byteLen := int(count) * 4
+	if byteLen < 0 || inOff+byteLen > len(scratch) || outOff+byteLen > len(scratch) {
+		return ErrInvalidArg
+	}
+	inBuf := scratch[inOff : inOff+byteLen]
+	outBuf := scratch[outOff : outOff+byteLen]
+	n := int(count)
+	for i := 0; i < n; i++ {
+		o := i * 4
+		v := math.Float32frombits(binary.LittleEndian.Uint32(inBuf[o : o+4]))
+		binary.LittleEndian.PutUint32(outBuf[o:o+4], math.Float32bits(fn(v)))
+	}
+	return count
+}
+
+// HostSIMDDotF32 delegates a float32 dot product directly to VibeDB's native
+// hardware SIMD host intrinsic (arm64 NEON / amd64 AVX2) with zero copies.
+func HostSIMDDotF32(aPtr, bPtr, count int32) float32 {
+	return hostSimdDotF32(aPtr, bPtr, count)
+}
+
+// HostSIMDCosineF32 delegates float32 cosine similarity directly to VibeDB's
+// native hardware SIMD host intrinsic with zero copies.
+func HostSIMDCosineF32(aPtr, bPtr, count int32) float32 {
+	return hostSimdCosineF32(aPtr, bPtr, count)
+}
+
+// HostSIMDL2F32 delegates squared L2 distance directly to VibeDB's native
+// hardware SIMD host intrinsic with zero copies.
+func HostSIMDL2F32(aPtr, bPtr, count int32) float32 {
+	return hostSimdL2F32(aPtr, bPtr, count)
 }
 
 // RunI64BinaryBatch executes a binary int64 transform across count elements

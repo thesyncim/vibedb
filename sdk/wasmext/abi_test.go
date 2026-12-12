@@ -88,6 +88,37 @@ func TestSDKF64AndBinaryBatchesZeroAllocs(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("RunI64BinaryBatch allocs = %v, want 0", allocs)
 	}
+
+	// F32 unary batch + host SIMD dot/cosine/l2 fallbacks.
+	f32InPtr := int32(1024)
+	f32OutPtr := int32(1024 + count*4)
+	for i := 0; i < count; i++ {
+		WriteF32(buf, i, float32(i)*0.5)
+	}
+	f32Fn := func(v float32) float32 { return v*1.5 + 2.25 }
+	if got := RunF32Batch(f32InPtr, count, f32OutPtr, f32Fn); got != count {
+		t.Fatalf("RunF32Batch = %d, want %d", got, count)
+	}
+	for i := 0; i < count; i++ {
+		want := float32(i)*0.5*1.5 + 2.25
+		if v := ReadF32(buf[count*4:], i); v != want {
+			t.Fatalf("f32 row %d: got %v, want %v", i, v, want)
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		RunF32Batch(f32InPtr, count, f32OutPtr, f32Fn)
+	}); allocs != 0 {
+		t.Fatalf("RunF32Batch allocs = %v, want 0", allocs)
+	}
+	if dot := HostSIMDDotF32(f32InPtr, f32InPtr, 4); dot != 0*0+0.5*0.5+1*1+1.5*1.5 {
+		t.Fatalf("HostSIMDDotF32 = %v", dot)
+	}
+	if cos := HostSIMDCosineF32(f32InPtr, f32InPtr, 4); cos < 0.9999 || cos > 1.0001 {
+		t.Fatalf("HostSIMDCosineF32 = %v, want ~1", cos)
+	}
+	if l2 := HostSIMDL2F32(f32InPtr, f32InPtr, 4); l2 != 0 {
+		t.Fatalf("HostSIMDL2F32 = %v, want 0", l2)
+	}
 }
 
 func TestSDKBytesBatchAndBounds(t *testing.T) {

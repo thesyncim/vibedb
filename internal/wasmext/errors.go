@@ -1,27 +1,29 @@
 package wasmext
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"strings"
+
+	"github.com/tetratelabs/wazero/sys"
 )
 
-// TrapCode categorizes deterministic WebAssembly runtime traps.
+// TrapCode categorizes deterministic guest runtime traps and cancellations.
 type TrapCode uint8
 
 const (
 	TrapNone TrapCode = iota
 	TrapUnreachable
-	TrapOutOfFuel
+	TrapCanceled
 	TrapOutOfBoundsMemory
 	TrapIntegerDivideByZero
 	TrapIntegerOverflow
 	TrapInvalidConversionToInt
 	TrapCallStackOverflow
-	TrapUndefinedElement
-	TrapUninitializedElement
-	TrapIndirectCallTypeMismatch
+	TrapIndirectCall
 	TrapProcExit
-	TrapHostError
+	TrapRuntime
 )
 
 func (c TrapCode) String() string {
@@ -30,8 +32,8 @@ func (c TrapCode) String() string {
 		return "none"
 	case TrapUnreachable:
 		return "unreachable"
-	case TrapOutOfFuel:
-		return "out of fuel"
+	case TrapCanceled:
+		return "context canceled or deadline exceeded"
 	case TrapOutOfBoundsMemory:
 		return "out of bounds memory access"
 	case TrapIntegerDivideByZero:
@@ -42,16 +44,12 @@ func (c TrapCode) String() string {
 		return "invalid conversion to integer"
 	case TrapCallStackOverflow:
 		return "call stack exhausted"
-	case TrapUndefinedElement:
-		return "undefined element"
-	case TrapUninitializedElement:
-		return "uninitialized element"
-	case TrapIndirectCallTypeMismatch:
-		return "indirect call type mismatch"
+	case TrapIndirectCall:
+		return "indirect call trap"
 	case TrapProcExit:
 		return "wasi proc_exit"
-	case TrapHostError:
-		return "host function error"
+	case TrapRuntime:
+		return "wasm runtime trap"
 	default:
 		return fmt.Sprintf("trap(%d)", c)
 	}
@@ -59,37 +57,34 @@ func (c TrapCode) String() string {
 
 // Sentinel errors for callers using errors.Is.
 var (
-	ErrUnreachable              = errors.New("wasmext: unreachable")
-	ErrOutOfFuel                = errors.New("wasmext: out of fuel")
-	ErrOutOfBoundsMemory        = errors.New("wasmext: out of bounds memory access")
-	ErrIntegerDivideByZero      = errors.New("wasmext: integer divide by zero")
-	ErrIntegerOverflow          = errors.New("wasmext: integer overflow")
-	ErrInvalidConversionToInt   = errors.New("wasmext: invalid conversion to integer")
-	ErrCallStackOverflow        = errors.New("wasmext: call stack exhausted")
-	ErrUndefinedElement         = errors.New("wasmext: undefined element")
-	ErrUninitializedElement     = errors.New("wasmext: uninitialized element")
-	ErrIndirectCallTypeMismatch = errors.New("wasmext: indirect call type mismatch")
-	ErrProcExit                 = errors.New("wasmext: proc_exit")
-	ErrModuleClosed             = errors.New("wasmext: module closed")
-	ErrInstanceClosed           = errors.New("wasmext: instance closed")
-	ErrInstancePoisoned         = errors.New("wasmext: instance poisoned after trap")
-	ErrPoolClosed               = errors.New("wasmext: instance pool closed")
-	ErrPoolExhausted            = errors.New("wasmext: instance pool exhausted")
-	ErrExportNotFound           = errors.New("wasmext: export not found")
-	ErrSignatureMismatch        = errors.New("wasmext: function signature mismatch")
-	ErrMemoryLimitExceeded      = errors.New("wasmext: linear memory limit exceeded")
-	ErrInvalidBatchLayout       = errors.New("wasmext: invalid columnar batch layout")
-	ErrOutputBufferTooSmall     = errors.New("wasmext: output buffer too small")
-	ErrScratchUnavailable       = errors.New("wasmext: guest scratch buffer missing or invalid")
-	ErrGuestBatchFailure        = errors.New("wasmext: guest batch kernel returned error")
+	ErrUnreachable            = errors.New("wasmext: unreachable")
+	ErrCanceled               = errors.New("wasmext: execution canceled or timed out")
+	ErrOutOfBoundsMemory      = errors.New("wasmext: out of bounds memory access")
+	ErrIntegerDivideByZero    = errors.New("wasmext: integer divide by zero")
+	ErrIntegerOverflow        = errors.New("wasmext: integer overflow")
+	ErrInvalidConversionToInt = errors.New("wasmext: invalid conversion to integer")
+	ErrCallStackOverflow      = errors.New("wasmext: call stack exhausted")
+	ErrIndirectCall           = errors.New("wasmext: indirect call trap")
+	ErrProcExit               = errors.New("wasmext: proc_exit")
+	ErrModuleClosed           = errors.New("wasmext: module closed")
+	ErrInstanceClosed         = errors.New("wasmext: instance closed")
+	ErrInstancePoisoned       = errors.New("wasmext: instance poisoned after trap")
+	ErrPoolClosed             = errors.New("wasmext: instance pool closed")
+	ErrExportNotFound         = errors.New("wasmext: export not found")
+	ErrSignatureMismatch      = errors.New("wasmext: function signature mismatch")
+	ErrMemoryLimitExceeded    = errors.New("wasmext: linear memory limit exceeded")
+	ErrInvalidBatchLayout     = errors.New("wasmext: invalid columnar batch layout")
+	ErrOutputBufferTooSmall   = errors.New("wasmext: output buffer too small")
+	ErrScratchUnavailable     = errors.New("wasmext: guest scratch buffer missing or invalid")
+	ErrGuestBatchFailure      = errors.New("wasmext: guest batch kernel returned error")
 )
 
 func sentinelForTrap(code TrapCode) error {
 	switch code {
 	case TrapUnreachable:
 		return ErrUnreachable
-	case TrapOutOfFuel:
-		return ErrOutOfFuel
+	case TrapCanceled:
+		return ErrCanceled
 	case TrapOutOfBoundsMemory:
 		return ErrOutOfBoundsMemory
 	case TrapIntegerDivideByZero:
@@ -100,12 +95,8 @@ func sentinelForTrap(code TrapCode) error {
 		return ErrInvalidConversionToInt
 	case TrapCallStackOverflow:
 		return ErrCallStackOverflow
-	case TrapUndefinedElement:
-		return ErrUndefinedElement
-	case TrapUninitializedElement:
-		return ErrUninitializedElement
-	case TrapIndirectCallTypeMismatch:
-		return ErrIndirectCallTypeMismatch
+	case TrapIndirectCall:
+		return ErrIndirectCall
 	case TrapProcExit:
 		return ErrProcExit
 	default:
@@ -113,13 +104,11 @@ func sentinelForTrap(code TrapCode) error {
 	}
 }
 
-// TrapError represents an isolated guest execution fault. The host process and
-// other pooled instances remain completely unaffected.
+// TrapError represents an isolated WebAssembly guest fault or deadline
+// termination. The host process and other pooled instances remain unaffected.
 type TrapError struct {
 	Code     TrapCode
-	FuncIdx  uint32
-	PC       uint32
-	ExitCode int32
+	ExitCode uint32
 	Message  string
 	Cause    error
 }
@@ -129,12 +118,12 @@ func (e *TrapError) Error() string {
 		return fmt.Sprintf("wasmext trap: proc_exit(%d)", e.ExitCode)
 	}
 	if e.Message != "" {
-		return fmt.Sprintf("wasmext trap [%s] at func=%d pc=%d: %s", e.Code, e.FuncIdx, e.PC, e.Message)
+		return fmt.Sprintf("wasmext trap [%s]: %s", e.Code, e.Message)
 	}
 	if e.Cause != nil {
-		return fmt.Sprintf("wasmext trap [%s] at func=%d pc=%d: %v", e.Code, e.FuncIdx, e.PC, e.Cause)
+		return fmt.Sprintf("wasmext trap [%s]: %v", e.Code, e.Cause)
 	}
-	return fmt.Sprintf("wasmext trap [%s] at func=%d pc=%d", e.Code, e.FuncIdx, e.PC)
+	return fmt.Sprintf("wasmext trap [%s]", e.Code)
 }
 
 func (e *TrapError) Unwrap() error {
@@ -151,34 +140,39 @@ func (e *TrapError) Is(target error) bool {
 	return false
 }
 
-// DecodeError reports malformed WebAssembly binary encoding.
-type DecodeError struct {
-	Section SectionID
-	Offset  int
-	Message string
-}
-
-func (e *DecodeError) Error() string {
-	return fmt.Sprintf("wasmext decode error (section=%d, offset=%d): %s", e.Section, e.Offset, e.Message)
-}
-
-// ValidationError reports structural or type validation failures during compile.
-type ValidationError struct {
-	FuncIdx uint32
-	Message string
-}
-
-func (e *ValidationError) Error() string {
-	return fmt.Sprintf("wasmext validation error (func=%d): %s", e.FuncIdx, e.Message)
-}
-
-// LinkError reports unresolved or mismatched host imports.
-type LinkError struct {
-	Module  string
-	Name    string
-	Message string
-}
-
-func (e *LinkError) Error() string {
-	return fmt.Sprintf("wasmext link error (%s.%s): %s", e.Module, e.Name, e.Message)
+// classifyWazeroError maps wazero runtime/trap/exit errors into typed TrapErrors.
+func classifyWazeroError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	var exitErr *sys.ExitError
+	if errors.As(err, &exitErr) {
+		code := exitErr.ExitCode()
+		if code == sys.ExitCodeContextCanceled || code == sys.ExitCodeDeadlineExceeded || ctx.Err() != nil {
+			return &TrapError{Code: TrapCanceled, ExitCode: code, Cause: err}
+		}
+		return &TrapError{Code: TrapProcExit, ExitCode: code, Cause: err}
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		return &TrapError{Code: TrapCanceled, Cause: err}
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "out of bounds memory access"):
+		return &TrapError{Code: TrapOutOfBoundsMemory, Cause: err}
+	case strings.Contains(msg, "integer divide by zero"):
+		return &TrapError{Code: TrapIntegerDivideByZero, Cause: err}
+	case strings.Contains(msg, "integer overflow"):
+		return &TrapError{Code: TrapIntegerOverflow, Cause: err}
+	case strings.Contains(msg, "invalid conversion to integer"):
+		return &TrapError{Code: TrapInvalidConversionToInt, Cause: err}
+	case strings.Contains(msg, "call stack overflow") || strings.Contains(msg, "stack overflow"):
+		return &TrapError{Code: TrapCallStackOverflow, Cause: err}
+	case strings.Contains(msg, "indirect call"):
+		return &TrapError{Code: TrapIndirectCall, Cause: err}
+	case strings.Contains(msg, "unreachable"):
+		return &TrapError{Code: TrapUnreachable, Cause: err}
+	default:
+		return &TrapError{Code: TrapRuntime, Cause: err}
+	}
 }

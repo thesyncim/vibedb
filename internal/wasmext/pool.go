@@ -1,24 +1,35 @@
 package wasmext
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 )
 
 // PoolConfig configures an InstancePool.
 type PoolConfig struct {
-	// MaxInstances caps concurrent and cached instances (bounding total linear memory).
-	// Defaults to DefaultMaxInstances (16).
+	// MaxInstances caps concurrent and cached instances (strictly bounding total
+	// linear memory). Defaults to DefaultMaxInstances (16).
 	MaxInstances int
 
 	// Prewarm is the number of instances eagerly created during NewInstancePool
-	// so even the very first hot call runs with 0 B/op, 0 allocs/op.
+	// so even the very first hot call executes at 0 B/op, 0 allocs/op.
 	Prewarm int
+}
+
+// PoolStats reports point-in-time pool telemetry.
+type PoolStats struct {
+	MaxInstances int
+	Created      int
+	Idle         int
+	Acquires     uint64
+	Quarantines  uint64
 }
 
 // InstancePool manages a bounded, thread-safe pool of pre-allocated WebAssembly
 // Instances with zero-allocation Acquire/Release on the warm path, automatic
-// poison quarantine after traps, and deterministic instant teardown via Close.
+// poison quarantine & replacement after traps/cancellations, and deterministic
+// instant teardown via Close.
 type InstancePool struct {
 	mod    *Module
 	max    int
@@ -30,15 +41,17 @@ type InstancePool struct {
 	created int
 	waiters int
 
-	// Telemetry counters (lock-free).
 	acquires    atomic.Uint64
 	quarantines atomic.Uint64
 }
 
 // NewInstancePool creates a bounded InstancePool for a compiled Module.
-func NewInstancePool(mod *Module, cfg PoolConfig) (*InstancePool, error) {
+func NewInstancePool(ctx context.Context, mod *Module, cfg PoolConfig) (*InstancePool, error) {
 	if mod == nil || mod.Closed() {
 		return nil, ErrModuleClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	maxInst := cfg.MaxInstances
 	if maxInst <= 0 {
@@ -60,7 +73,7 @@ func NewInstancePool(mod *Module, cfg PoolConfig) (*InstancePool, error) {
 	p.cond = sync.NewCond(&p.mu)
 
 	for i := 0; i < prewarm; i++ {
-		inst, err := mod.NewInstance()
+		inst, err := mod.NewInstance(ctx)
 		if err != nil {
 			p.Close()
 			return nil, err
@@ -73,9 +86,7 @@ func NewInstancePool(mod *Module, cfg PoolConfig) (*InstancePool, error) {
 
 // Acquire checks out a healthy, ready-to-run Instance from the pool.
 // When a warm instance is available, Acquire performs 0 heap allocations.
-// If MaxInstances are currently checked out, Acquire waits until one is
-// released or the pool is closed.
-func (p *InstancePool) Acquire() (*Instance, error) {
+func (p *InstancePool) Acquire(ctx context.Context) (*Instance, error) {
 	if p.closed.Load() {
 		return nil, ErrPoolClosed
 	}
@@ -100,7 +111,7 @@ func (p *InstancePool) Acquire() (*Instance, error) {
 		if p.created < p.max {
 			p.created++
 			p.mu.Unlock()
-			inst, err := p.mod.NewInstance()
+			inst, err := p.mod.NewInstance(ctx)
 			if err != nil {
 				p.mu.Lock()
 				p.created--
@@ -120,16 +131,18 @@ func (p *InstancePool) Acquire() (*Instance, error) {
 }
 
 // Release returns an Instance to the pool with 0 allocations on the healthy path.
-// If the instance was poisoned by a runtime trap (OOB, divide-by-zero, fuel
-// exhaustion, unreachable, etc.), Release automatically quarantines and resets
-// it (or destroys it if reset fails) so subsequent callers only ever observe a
-// clean sandbox.
+// If the instance was poisoned by a trap or canceled via context timeout,
+// Release immediately destroys the tainted instance and frees its slot so
+// subsequent callers get a fresh, clean sandbox.
 func (p *InstancePool) Release(inst *Instance) {
 	if inst == nil {
 		return
 	}
-	if p.closed.Load() || inst.closed {
-		inst.Close()
+	if p.closed.Load() || inst.Poisoned() {
+		if inst.Poisoned() && !p.closed.Load() {
+			p.quarantines.Add(1)
+		}
+		inst.Close(context.Background())
 		p.mu.Lock()
 		p.created--
 		if p.waiters > 0 {
@@ -139,25 +152,11 @@ func (p *InstancePool) Release(inst *Instance) {
 		return
 	}
 
-	if inst.poisoned {
-		p.quarantines.Add(1)
-		if err := inst.Reset(); err != nil {
-			inst.Close()
-			p.mu.Lock()
-			p.created--
-			if p.waiters > 0 {
-				p.cond.Signal()
-			}
-			p.mu.Unlock()
-			return
-		}
-	}
-
 	p.mu.Lock()
 	if p.closed.Load() {
 		p.created--
 		p.mu.Unlock()
-		inst.Close()
+		inst.Close(context.Background())
 		return
 	}
 	p.free = append(p.free, inst)
@@ -167,9 +166,8 @@ func (p *InstancePool) Release(inst *Instance) {
 	p.mu.Unlock()
 }
 
-// Close immediately closes and releases all idle pooled instances and wakes
-// any waiting Acquire callers with ErrPoolClosed. Checked-out instances are
-// immediately destroyed upon Release.
+// Close immediately closes all idle instances and wakes any waiting Acquire
+// callers with ErrPoolClosed. Checked-out instances are destroyed upon Release.
 func (p *InstancePool) Close() {
 	if p.closed.Swap(true) {
 		return
@@ -181,18 +179,10 @@ func (p *InstancePool) Close() {
 	p.cond.Broadcast()
 	p.mu.Unlock()
 
+	bg := context.Background()
 	for _, inst := range idle {
-		inst.Close()
+		inst.Close(bg)
 	}
-}
-
-// Stats returns pool telemetry counters.
-type PoolStats struct {
-	MaxInstances int
-	Created      int
-	Idle         int
-	Acquires     uint64
-	Quarantines  uint64
 }
 
 // Stats returns a point-in-time snapshot of pool state.

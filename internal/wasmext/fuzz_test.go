@@ -1,57 +1,42 @@
 package wasmext
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
-// FuzzDecodeAndValidate verifies that arbitrary/corrupt WebAssembly binaries
-// never panic or OOM the host during decoding, validation, compilation, or
-// bounded fuel-metered instantiation.
-func FuzzDecodeAndValidate(f *testing.F) {
-	// Seed with valid programmatic and real TinyGo WASM modules plus edge cases.
+// FuzzCompileAndValidate verifies that arbitrary/corrupt WebAssembly binaries
+// never panic or OOM the host during validation, JIT compilation, or bounded
+// instantiation.
+func FuzzCompileAndValidate(f *testing.F) {
 	f.Add([]byte{})
 	f.Add([]byte{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00})
 	f.Add([]byte{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F})
-	f.Add(buildBatchKernelModule())
+	f.Add(buildSIMDBatchKernelModule())
 	if raw, err := os.ReadFile(filepath.Join("testdata", "tinygo_math_batch.wasm")); err == nil {
 		f.Add(raw)
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		mod, err := Compile(data, Config{
-			MaxMemoryPages: 4,
-			FuelLimit:      5_000,
-			MaxCallDepth:   32,
-			StackSlots:     512,
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		mod, err := Compile(ctx, data, Config{
+			MaxMemoryPages:     4,
+			EnableCancellation: true,
 		})
 		if err != nil {
 			return
 		}
-		defer mod.Close()
+		defer func() { _ = mod.Close(context.Background()) }()
 
-		inst, err := mod.NewInstance()
+		inst, err := mod.NewInstance(ctx)
 		if err != nil {
 			return
 		}
-		defer inst.Close()
-
-		// Invoke any zero-arg exported functions under tight fuel cap to verify
-		// validated bytecode never panics the VM.
-		var res [16]uint64
-		for _, exp := range mod.Exports() {
-			if exp.Kind != ExternFunc {
-				continue
-			}
-			h, err := mod.ResolveFunc(exp.Name)
-			if err != nil || h.NumParams() != 0 || h.NumResults() > len(res) {
-				continue
-			}
-			_ = inst.Call(h, nil, res[:h.NumResults()])
-			if inst.Poisoned() {
-				_ = inst.Reset()
-			}
-		}
+		defer inst.Close(context.Background())
 	})
 }

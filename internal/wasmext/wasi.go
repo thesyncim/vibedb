@@ -1,14 +1,19 @@
 package wasmext
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"sync"
 	"time"
+
+	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/api"
 )
 
 const wasiModuleName = "wasi_snapshot_preview1"
 
-// WASI Preview 1 errno codes.
+// WASI Preview 1 errno constants.
 const (
 	wasiESUCCESS uint64 = 0
 	wasiEBADF    uint64 = 8
@@ -18,262 +23,316 @@ const (
 	wasiESPIPE   uint64 = 70
 )
 
-// WASI clock IDs.
 const (
 	wasiClockRealtime  uint32 = 0
 	wasiClockMonotonic uint32 = 1
 )
 
-var (
-	sigWasiFdWrite          = FuncType{Params: []ValType{ValI32, ValI32, ValI32, ValI32}, Results: []ValType{ValI32}}
-	sigWasiProcExit         = FuncType{Params: []ValType{ValI32}, Results: nil}
-	sigWasiClockTimeGet     = FuncType{Params: []ValType{ValI32, ValI64, ValI32}, Results: []ValType{ValI32}}
-	sigWasiClockResGet      = FuncType{Params: []ValType{ValI32, ValI32}, Results: []ValType{ValI32}}
-	sigWasiRandomGet        = FuncType{Params: []ValType{ValI32, ValI32}, Results: []ValType{ValI32}}
-	sigWasiTwoPtrs          = FuncType{Params: []ValType{ValI32, ValI32}, Results: []ValType{ValI32}}
-	sigWasiFdPrestatDirName = FuncType{Params: []ValType{ValI32, ValI32, ValI32}, Results: []ValType{ValI32}}
-	sigWasiFdClose          = FuncType{Params: []ValType{ValI32}, Results: []ValType{ValI32}}
-	sigWasiFdSeek           = FuncType{Params: []ValType{ValI32, ValI64, ValI32, ValI32}, Results: []ValType{ValI32}}
-	sigWasiPollOneoff       = FuncType{Params: []ValType{ValI32, ValI32, ValI32, ValI32}, Results: []ValType{ValI32}}
-	sigWasiSchedYield       = FuncType{Params: nil, Results: []ValType{ValI32}}
-)
+// wasiInstanceState holds bounded per-instance diagnostic and RNG state so
+// sandboxed WASI calls execute with 0 B/op, 0 allocs/op.
+type wasiInstanceState struct {
+	logBuf    []byte
+	startTime time.Time
+	rngState  uint64
+}
 
-func lookupWASIImport(name string) (HostImport, bool) {
-	switch name {
-	case "fd_write":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiFdWrite, Fn: wasiFdWrite}, true
-	case "proc_exit":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiProcExit, Fn: wasiProcExit}, true
-	case "clock_time_get":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiClockTimeGet, Fn: wasiClockTimeGet}, true
-	case "clock_res_get":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiClockResGet, Fn: wasiClockResGet}, true
-	case "random_get":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiRandomGet, Fn: wasiRandomGet}, true
-	case "environ_sizes_get":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiTwoPtrs, Fn: wasiZeroTwoU32}, true
-	case "environ_get":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiTwoPtrs, Fn: wasiNoopSuccess}, true
-	case "args_sizes_get":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiTwoPtrs, Fn: wasiZeroTwoU32}, true
-	case "args_get":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiTwoPtrs, Fn: wasiNoopSuccess}, true
-	case "fd_prestat_get":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiTwoPtrs, Fn: wasiEBADFFunc}, true
-	case "fd_prestat_dir_name":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiFdPrestatDirName, Fn: wasiEBADFFunc}, true
-	case "fd_close":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiFdClose, Fn: wasiEBADFFunc}, true
-	case "fd_seek":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiFdSeek, Fn: wasiFdSeek}, true
-	case "fd_read":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiFdWrite, Fn: wasiFdRead}, true
-	case "fd_fdstat_get":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiTwoPtrs, Fn: wasiFdFdstatGet}, true
-	case "fd_fdstat_set_flags":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiTwoPtrs, Fn: wasiENOSYSFunc}, true
-	case "poll_oneoff":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiPollOneoff, Fn: wasiENOSYSFunc}, true
-	case "sched_yield":
-		return HostImport{Module: wasiModuleName, Name: name, Type: sigWasiSchedYield, Fn: wasiNoopSuccess}, true
-	default:
-		return HostImport{}, false
+type wasiRegistry struct {
+	cfg    Config
+	mu     sync.RWMutex
+	states map[api.Module]*wasiInstanceState
+}
+
+func newWASIRegistry(cfg Config) *wasiRegistry {
+	return &wasiRegistry{
+		cfg:    cfg,
+		states: make(map[api.Module]*wasiInstanceState),
 	}
 }
 
-func wasiNoopSuccess(_ *Instance, _ []uint64, results []uint64) error {
-	results[0] = wasiESUCCESS
-	return nil
+func (w *wasiRegistry) attach(mod api.Module, st *wasiInstanceState) {
+	w.mu.Lock()
+	w.states[mod] = st
+	w.mu.Unlock()
 }
 
-func wasiEBADFFunc(_ *Instance, _ []uint64, results []uint64) error {
-	results[0] = wasiEBADF
-	return nil
+func (w *wasiRegistry) detach(mod api.Module) {
+	w.mu.Lock()
+	delete(w.states, mod)
+	w.mu.Unlock()
 }
 
-func wasiENOSYSFunc(_ *Instance, _ []uint64, results []uint64) error {
-	results[0] = wasiENOSYS
-	return nil
+func (w *wasiRegistry) lookup(mod api.Module) *wasiInstanceState {
+	w.mu.RLock()
+	st := w.states[mod]
+	w.mu.RUnlock()
+	return st
 }
 
-// wasiZeroTwoU32 handles environ_sizes_get and args_sizes_get with 0 allocs.
-func wasiZeroTwoU32(inst *Instance, args []uint64, results []uint64) error {
-	p0 := uint64(uint32(args[0]))
-	p1 := uint64(uint32(args[1]))
-	mem := inst.mem
-	memLen := uint64(len(mem))
-	if p0+4 > memLen || p1+4 > memLen {
-		return &TrapError{Code: TrapOutOfBoundsMemory, Message: "wasi sizes ptr out of bounds"}
-	}
-	binary.LittleEndian.PutUint32(mem[p0:p0+4], 0)
-	binary.LittleEndian.PutUint32(mem[p1:p1+4], 0)
-	results[0] = wasiESUCCESS
-	return nil
+// registerSandboxedWASI registers a minimal, zero-alloc, zero-filesystem-escape
+// wasi_snapshot_preview1 host module on rt.
+func (w *wasiRegistry) register(ctx context.Context, rt wazero.Runtime) error {
+	b := rt.NewHostModuleBuilder(wasiModuleName)
+
+	i32 := api.ValueTypeI32
+	i64 := api.ValueTypeI64
+
+	noopSuccess := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
+		stack[0] = wasiESUCCESS
+	})
+	ebadf := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
+		stack[0] = wasiEBADF
+	})
+	enosys := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
+		stack[0] = wasiENOSYS
+	})
+	zeroTwoU32 := api.GoModuleFunc(func(_ context.Context, mod api.Module, stack []uint64) {
+		mem := mod.Memory()
+		if mem == nil || !mem.WriteUint32Le(uint32(stack[0]), 0) || !mem.WriteUint32Le(uint32(stack[1]), 0) {
+			stack[0] = wasiEINVAL
+			return
+		}
+		stack[0] = wasiESUCCESS
+	})
+
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(w.fdWrite), []api.ValueType{i32, i32, i32, i32}, []api.ValueType{i32}).
+		Export("fd_write")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(w.fdRead), []api.ValueType{i32, i32, i32, i32}, []api.ValueType{i32}).
+		Export("fd_read")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(w.fdSeek), []api.ValueType{i32, i64, i32, i32}, []api.ValueType{i32}).
+		Export("fd_seek")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(w.fdFdstatGet), []api.ValueType{i32, i32}, []api.ValueType{i32}).
+		Export("fd_fdstat_get")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(enosys, []api.ValueType{i32, i32}, []api.ValueType{i32}).
+		Export("fd_fdstat_set_flags")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(ebadf, []api.ValueType{i32}, []api.ValueType{i32}).
+		Export("fd_close")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(ebadf, []api.ValueType{i32, i32}, []api.ValueType{i32}).
+		Export("fd_prestat_get")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(ebadf, []api.ValueType{i32, i32, i32}, []api.ValueType{i32}).
+		Export("fd_prestat_dir_name")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(w.procExit), []api.ValueType{i32}, nil).
+		Export("proc_exit")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(w.clockTimeGet), []api.ValueType{i32, i64, i32}, []api.ValueType{i32}).
+		Export("clock_time_get")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(w.clockResGet), []api.ValueType{i32, i32}, []api.ValueType{i32}).
+		Export("clock_res_get")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(w.randomGet), []api.ValueType{i32, i32}, []api.ValueType{i32}).
+		Export("random_get")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(zeroTwoU32, []api.ValueType{i32, i32}, []api.ValueType{i32}).
+		Export("environ_sizes_get")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(noopSuccess, []api.ValueType{i32, i32}, []api.ValueType{i32}).
+		Export("environ_get")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(zeroTwoU32, []api.ValueType{i32, i32}, []api.ValueType{i32}).
+		Export("args_sizes_get")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(noopSuccess, []api.ValueType{i32, i32}, []api.ValueType{i32}).
+		Export("args_get")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(enosys, []api.ValueType{i32, i32, i32, i32}, []api.ValueType{i32}).
+		Export("poll_oneoff")
+	b.NewFunctionBuilder().
+		WithGoModuleFunction(noopSuccess, nil, []api.ValueType{i32}).
+		Export("sched_yield")
+
+	_, err := b.Instantiate(ctx)
+	return err
 }
 
-// wasiFdWrite captures stdout (fd=1) and stderr (fd=2) into the instance's
-// bounded pre-allocated log buffer with 0 heap allocations.
-func wasiFdWrite(inst *Instance, args []uint64, results []uint64) error {
-	fd := uint32(args[0])
-	iovsPtr := uint64(uint32(args[1]))
-	iovsLen := uint64(uint32(args[2]))
-	nwrittenPtr := uint64(uint32(args[3]))
+func (w *wasiRegistry) fdWrite(_ context.Context, mod api.Module, stack []uint64) {
+	fd := uint32(stack[0])
+	iovsPtr := uint32(stack[1])
+	iovsLen := uint32(stack[2])
+	nwrittenPtr := uint32(stack[3])
 
 	if fd != 1 && fd != 2 {
-		results[0] = wasiEBADF
-		return nil
+		stack[0] = wasiEBADF
+		return
+	}
+	mem := mod.Memory()
+	if mem == nil {
+		stack[0] = wasiEINVAL
+		return
+	}
+	if uint64(iovsLen) > 1<<20 {
+		stack[0] = wasiEINVAL
+		return
+	}
+	iovBytes, ok := mem.Read(iovsPtr, iovsLen*8)
+	if !ok {
+		stack[0] = wasiEINVAL
+		return
 	}
 
-	mem := inst.mem
-	memLen := uint64(len(mem))
-	if nwrittenPtr+4 > memLen {
-		return &TrapError{Code: TrapOutOfBoundsMemory, Message: "wasi fd_write nwritten ptr out of bounds"}
-	}
-	if iovsLen > 1<<20 || iovsPtr+iovsLen*8 > memLen {
-		return &TrapError{Code: TrapOutOfBoundsMemory, Message: "wasi fd_write iovs out of bounds"}
-	}
-
+	st := w.lookup(mod)
 	var total uint32
-	for i := uint64(0); i < iovsLen; i++ {
-		off := iovsPtr + i*8
-		bufPtr := uint64(binary.LittleEndian.Uint32(mem[off : off+4]))
-		bufLen := uint64(binary.LittleEndian.Uint32(mem[off+4 : off+8]))
-		if bufPtr+bufLen > memLen {
-			return &TrapError{Code: TrapOutOfBoundsMemory, Message: "wasi fd_write buffer out of bounds"}
+	for i := uint32(0); i < iovsLen; i++ {
+		off := i * 8
+		bufPtr := binary.LittleEndian.Uint32(iovBytes[off : off+4])
+		bufLen := binary.LittleEndian.Uint32(iovBytes[off+4 : off+8])
+		if bufLen == 0 {
+			continue
 		}
-		if bufLen > 0 {
-			rem := cap(inst.logBuf) - len(inst.logBuf)
+		chunk, ok := mem.Read(bufPtr, bufLen)
+		if !ok {
+			stack[0] = wasiEINVAL
+			return
+		}
+		if st != nil {
+			rem := cap(st.logBuf) - len(st.logBuf)
 			if rem > 0 {
-				copyLen := bufLen
-				if copyLen > uint64(rem) {
-					copyLen = uint64(rem)
+				copyLen := int(bufLen)
+				if copyLen > rem {
+					copyLen = rem
 				}
-				inst.logBuf = append(inst.logBuf, mem[bufPtr:bufPtr+copyLen]...)
+				st.logBuf = append(st.logBuf, chunk[:copyLen]...)
 			}
-			total += uint32(bufLen)
 		}
+		total += bufLen
 	}
-	binary.LittleEndian.PutUint32(mem[nwrittenPtr:nwrittenPtr+4], total)
-	results[0] = wasiESUCCESS
-	return nil
+	if !mem.WriteUint32Le(nwrittenPtr, total) {
+		stack[0] = wasiEINVAL
+		return
+	}
+	stack[0] = wasiESUCCESS
 }
 
-func wasiFdRead(inst *Instance, args []uint64, results []uint64) error {
-	fd := uint32(args[0])
-	nreadPtr := uint64(uint32(args[3]))
+func (w *wasiRegistry) fdRead(_ context.Context, mod api.Module, stack []uint64) {
+	fd := uint32(stack[0])
+	nreadPtr := uint32(stack[3])
 	if fd != 0 {
-		results[0] = wasiEBADF
-		return nil
+		stack[0] = wasiEBADF
+		return
 	}
-	mem := inst.mem
-	if nreadPtr+4 > uint64(len(mem)) {
-		return &TrapError{Code: TrapOutOfBoundsMemory, Message: "wasi fd_read nread ptr out of bounds"}
+	mem := mod.Memory()
+	if mem == nil || !mem.WriteUint32Le(nreadPtr, 0) {
+		stack[0] = wasiEINVAL
+		return
 	}
-	binary.LittleEndian.PutUint32(mem[nreadPtr:nreadPtr+4], 0)
-	results[0] = wasiESUCCESS
-	return nil
+	stack[0] = wasiESUCCESS
 }
 
-func wasiFdSeek(_ *Instance, args []uint64, results []uint64) error {
-	fd := uint32(args[0])
-	if fd <= 2 {
-		results[0] = wasiESPIPE
-		return nil
+func (w *wasiRegistry) fdSeek(_ context.Context, _ api.Module, stack []uint64) {
+	if uint32(stack[0]) <= 2 {
+		stack[0] = wasiESPIPE
+		return
 	}
-	results[0] = wasiEBADF
-	return nil
+	stack[0] = wasiEBADF
 }
 
-func wasiFdFdstatGet(inst *Instance, args []uint64, results []uint64) error {
-	fd := uint32(args[0])
-	statPtr := uint64(uint32(args[1]))
+func (w *wasiRegistry) fdFdstatGet(_ context.Context, mod api.Module, stack []uint64) {
+	fd := uint32(stack[0])
+	statPtr := uint32(stack[1])
 	if fd > 2 {
-		results[0] = wasiEBADF
-		return nil
+		stack[0] = wasiEBADF
+		return
 	}
-	mem := inst.mem
-	if statPtr+24 > uint64(len(mem)) {
-		return &TrapError{Code: TrapOutOfBoundsMemory, Message: "wasi fd_fdstat_get ptr out of bounds"}
+	mem := mod.Memory()
+	if mem == nil {
+		stack[0] = wasiEINVAL
+		return
 	}
-	clear(mem[statPtr : statPtr+24])
-	mem[statPtr] = 2 // filetype = character_device
-	results[0] = wasiESUCCESS
-	return nil
+	buf, ok := mem.Read(statPtr, 24)
+	if !ok {
+		stack[0] = wasiEINVAL
+		return
+	}
+	clear(buf)
+	buf[0] = 2 // filetype = character_device
+	stack[0] = wasiESUCCESS
 }
 
-func wasiProcExit(inst *Instance, args []uint64, _ []uint64) error {
-	code := int32(args[0])
-	inst.exitCode = code
-	return &TrapError{
-		Code:     TrapProcExit,
-		ExitCode: code,
-	}
+func (w *wasiRegistry) procExit(ctx context.Context, mod api.Module, stack []uint64) {
+	_ = mod.CloseWithExitCode(ctx, uint32(stack[0]))
 }
 
-// wasiClockTimeGet writes nanoseconds to outPtr with 0 heap allocations.
-func wasiClockTimeGet(inst *Instance, args []uint64, results []uint64) error {
-	clockID := uint32(args[0])
-	outPtr := uint64(uint32(args[2]))
-	mem := inst.mem
-	if outPtr+8 > uint64(len(mem)) {
-		return &TrapError{Code: TrapOutOfBoundsMemory, Message: "wasi clock_time_get ptr out of bounds"}
+func (w *wasiRegistry) clockTimeGet(_ context.Context, mod api.Module, stack []uint64) {
+	clockID := uint32(stack[0])
+	outPtr := uint32(stack[2])
+	mem := mod.Memory()
+	if mem == nil {
+		stack[0] = wasiEINVAL
+		return
 	}
 	var ns uint64
-	if fn := inst.mod.cfg.ClockNowNanos; fn != nil {
-		ns = fn(clockID)
+	if w.cfg.ClockNowNanos != nil {
+		ns = w.cfg.ClockNowNanos(clockID)
 	} else {
 		switch clockID {
 		case wasiClockRealtime:
 			ns = uint64(time.Now().UnixNano())
 		case wasiClockMonotonic:
-			ns = uint64(time.Since(inst.startTime).Nanoseconds())
+			if st := w.lookup(mod); st != nil {
+				ns = uint64(time.Since(st.startTime).Nanoseconds())
+			} else {
+				ns = uint64(time.Now().UnixNano())
+			}
 		default:
-			results[0] = wasiEINVAL
-			return nil
+			stack[0] = wasiEINVAL
+			return
 		}
 	}
-	binary.LittleEndian.PutUint64(mem[outPtr:outPtr+8], ns)
-	results[0] = wasiESUCCESS
-	return nil
+	if !mem.WriteUint64Le(outPtr, ns) {
+		stack[0] = wasiEINVAL
+		return
+	}
+	stack[0] = wasiESUCCESS
 }
 
-func wasiClockResGet(inst *Instance, args []uint64, results []uint64) error {
-	clockID := uint32(args[0])
-	outPtr := uint64(uint32(args[1]))
+func (w *wasiRegistry) clockResGet(_ context.Context, mod api.Module, stack []uint64) {
+	clockID := uint32(stack[0])
+	outPtr := uint32(stack[1])
 	if clockID != wasiClockRealtime && clockID != wasiClockMonotonic {
-		results[0] = wasiEINVAL
-		return nil
+		stack[0] = wasiEINVAL
+		return
 	}
-	mem := inst.mem
-	if outPtr+8 > uint64(len(mem)) {
-		return &TrapError{Code: TrapOutOfBoundsMemory, Message: "wasi clock_res_get ptr out of bounds"}
+	mem := mod.Memory()
+	if mem == nil || !mem.WriteUint64Le(outPtr, 1000) {
+		stack[0] = wasiEINVAL
+		return
 	}
-	binary.LittleEndian.PutUint64(mem[outPtr:outPtr+8], 1000)
-	results[0] = wasiESUCCESS
-	return nil
+	stack[0] = wasiESUCCESS
 }
 
-// wasiRandomGet fills guest memory with cryptographically secure random bytes
-// (or a fast zero-alloc deterministic SplitMix64 stream when DeterministicSeed != 0).
-func wasiRandomGet(inst *Instance, args []uint64, results []uint64) error {
-	bufPtr := uint64(uint32(args[0]))
-	bufLen := uint64(uint32(args[1]))
-	mem := inst.mem
-	if bufPtr+bufLen > uint64(len(mem)) {
-		return &TrapError{Code: TrapOutOfBoundsMemory, Message: "wasi random_get buffer out of bounds"}
+func (w *wasiRegistry) randomGet(_ context.Context, mod api.Module, stack []uint64) {
+	bufPtr := uint32(stack[0])
+	bufLen := uint32(stack[1])
+	mem := mod.Memory()
+	if mem == nil {
+		stack[0] = wasiEINVAL
+		return
 	}
-	dst := mem[bufPtr : bufPtr+bufLen]
-	if inst.mod.cfg.DeterministicSeed != 0 {
-		fillSplitMix64(&inst.rngState, dst)
-		results[0] = wasiESUCCESS
-		return nil
+	dst, ok := mem.Read(bufPtr, bufLen)
+	if !ok {
+		stack[0] = wasiEINVAL
+		return
+	}
+	if w.cfg.DeterministicSeed != 0 {
+		if st := w.lookup(mod); st != nil {
+			fillSplitMix64(&st.rngState, dst)
+			stack[0] = wasiESUCCESS
+			return
+		}
 	}
 	if _, err := rand.Read(dst); err != nil {
-		results[0] = wasiEIO
-		return nil
+		stack[0] = wasiEIO
+		return
 	}
-	results[0] = wasiESUCCESS
-	return nil
+	stack[0] = wasiESUCCESS
 }
 
 func fillSplitMix64(state *uint64, dst []byte) {
