@@ -8,6 +8,7 @@ import (
 	"hash/maphash"
 	"math"
 	"math/big"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,101 +35,553 @@ type extAggOrderSpec struct {
 	nullsFirst bool
 }
 
+const (
+	extKeyTagNull   byte = 0x00
+	extKeyTagFalse  byte = 0x01
+	extKeyTagTrue   byte = 0x02
+	extKeyTagString byte = 0x03
+	extKeyTagInt64  byte = 0x04
+	extKeyTagNumber byte = 0x05
+	extKeyTagJSON   byte = 0x06
+)
+
+type extKeySlot struct {
+	gid int32
+	gen uint32
+}
+
 // extKeyTable is a zero-allocation-on-warm-run open-addressed byte-key hash
 // table backed by a single contiguous byte arena. Entries reference key slices
-// by (offset, length) so arena growth never invalidates stored keys and the
-// table retains no Go pointers inside its per-entry arrays.
+// by compact uint32 (offset, length) so arena growth never invalidates stored
+// keys and the table retains no Go pointers inside its per-entry arrays.
+// Generation-stamped slots reset in O(1), and oversized slabs (> 256 KiB) are
+// dropped on reset so idle prepared statements never hoard memory.
 type extKeyTable struct {
-	buckets  []int32
-	hashes   []uint64
-	keyOff   []int
-	keyLen   []int
-	keyArena []byte
-	seed     maphash.Seed
-	seeded   bool
+	slots        []extKeySlot
+	gen          uint32
+	tableCharged bool
+	hashes       []uint64
+	keyOff       []uint32
+	keyLen       []uint32
+	keyArena     []byte
+	seed         maphash.Seed
+	intSeed      uint64
+	seeded       bool
+}
+
+func (t *extKeyTable) ensureSeed() {
+	if !t.seeded {
+		t.seed = maphash.MakeSeed()
+		t.intSeed = maphash.Comparable(t.seed, uint64(0x9e3779b97f4a7c15))
+		t.seeded = true
+	}
 }
 
 func (t *extKeyTable) reset() {
-	if len(t.hashes) == 0 {
-		return
+	t.tableCharged = false
+	if int64(cap(t.slots))*extKeySlotBytes > maxRetainedOperatorSlabBytes {
+		t.slots = nil
+		t.gen = 0
+	} else if len(t.slots) > 0 {
+		t.gen++
+		if t.gen == 0 {
+			clear(t.slots)
+			t.gen = 1
+		}
 	}
-	for i := range t.buckets {
-		t.buckets[i] = -1
-	}
-	t.hashes = t.hashes[:0]
-	t.keyOff = t.keyOff[:0]
-	t.keyLen = t.keyLen[:0]
-	t.keyArena = t.keyArena[:0]
+	t.hashes = resetOrDropSlice(t.hashes, uint64Bytes)
+	t.keyOff = resetOrDropSlice(t.keyOff, uint32Bytes)
+	t.keyLen = resetOrDropSlice(t.keyLen, uint32Bytes)
+	t.keyArena = resetOrDropSlice(t.keyArena, 1)
 }
 
 func (t *extKeyTable) release() {
-	t.buckets = nil
+	t.slots = nil
+	t.gen = 0
+	t.tableCharged = false
 	t.hashes = nil
 	t.keyOff = nil
 	t.keyLen = nil
 	t.keyArena = nil
 }
 
-func (t *extKeyTable) grow(newCap int) {
-	if cap(t.buckets) >= newCap {
-		t.buckets = t.buckets[:newCap]
+func reserveExtIntermediate(
+	budget *intermediateBudget,
+	charged *int64,
+	resource string,
+	bytes int64,
+) error {
+	if budget == nil || bytes <= 0 {
+		return nil
+	}
+	if err := budget.reserve(resource, bytes); err != nil {
+		return err
+	}
+	if charged != nil {
+		*charged = saturatedBytes(*charged, bytes)
+	}
+	return nil
+}
+
+func (t *extKeyTable) ensureTableReady(
+	budget *intermediateBudget,
+	charged *int64,
+	resource string,
+) error {
+	t.ensureSeed()
+	if len(t.slots) == 0 {
+		return t.grow(16, budget, charged, resource)
+	}
+	if !t.tableCharged {
+		need := saturatedProduct(int64(len(t.slots)), extKeySlotBytes)
+		if budget != nil && budget.limit >= 0 && saturatedBytes(budget.used, need) > budget.limit && len(t.slots) > 16 {
+			// A previously warmed table may be larger than a tight per-call
+			// budget; shrink its logical view to 16 slots and validate that.
+			t.slots = t.slots[:16]
+			t.gen++
+			if t.gen == 0 {
+				clear(t.slots)
+				t.gen = 1
+			}
+			need = saturatedProduct(16, extKeySlotBytes)
+		}
+		if err := reserveExtIntermediate(budget, charged, resource, need); err != nil {
+			return err
+		}
+		t.tableCharged = true
+	}
+	return nil
+}
+
+func (t *extKeyTable) grow(
+	newCap int,
+	budget *intermediateBudget,
+	charged *int64,
+	resource string,
+) error {
+	prevCharged := int64(0)
+	if t.tableCharged {
+		prevCharged = saturatedProduct(int64(len(t.slots)), extKeySlotBytes)
+	}
+	nextBytes := saturatedProduct(int64(newCap), extKeySlotBytes)
+	if delta := nextBytes - prevCharged; delta > 0 {
+		if err := reserveExtIntermediate(budget, charged, resource, delta); err != nil {
+			return err
+		}
+	}
+	if cap(t.slots) >= newCap {
+		t.slots = t.slots[:newCap]
+		t.gen++
+		if t.gen == 0 {
+			clear(t.slots)
+			t.gen = 1
+		}
 	} else {
-		t.buckets = make([]int32, newCap)
+		t.slots = make([]extKeySlot, newCap)
+		t.gen = 1
 	}
-	for i := range t.buckets {
-		t.buckets[i] = -1
-	}
+	t.tableCharged = true
+	gen := t.gen
 	mask := uint64(newCap - 1)
 	for i, h := range t.hashes {
 		slot := h & mask
-		for t.buckets[slot] >= 0 {
+		for t.slots[slot].gen == gen {
 			slot = (slot + 1) & mask
 		}
-		t.buckets[slot] = int32(i)
+		t.slots[slot] = extKeySlot{gid: int32(i), gen: gen}
 	}
+	return nil
 }
 
-func (t *extKeyTable) findOrInsert(key []byte) (int32, bool) {
-	if !t.seeded {
-		t.seed = maphash.MakeSeed()
-		t.seeded = true
+func (t *extKeyTable) reserveInsertBytes(
+	keyBytes int,
+	budget *intermediateBudget,
+	charged *int64,
+	resource string,
+) error {
+	if len(t.hashes) >= math.MaxInt32 {
+		return fmt.Errorf("query: %s exceeds int32 entry limit", resource)
 	}
-	if len(t.buckets) == 0 {
-		t.grow(16)
+	if keyBytes < 0 || int64(len(t.keyArena))+int64(keyBytes) > math.MaxUint32 {
+		return fmt.Errorf("query: %s key arena exceeds uint32 address limit", resource)
+	}
+	const perEntryFixed = uint64Bytes + 2*uint32Bytes
+	need := saturatedBytes(perEntryFixed, int64(keyBytes))
+	return reserveExtIntermediate(budget, charged, resource, need)
+}
+
+func (t *extKeyTable) findOrInsert(
+	key []byte,
+	budget *intermediateBudget,
+	charged *int64,
+	resource string,
+) (int32, bool, error) {
+	if !t.tableCharged {
+		if err := t.ensureTableReady(budget, charged, resource); err != nil {
+			return 0, false, err
+		}
 	}
 	h := maphash.Bytes(t.seed, key)
-	mask := uint64(len(t.buckets) - 1)
+	slots := t.slots
+	gen := t.gen
+	mask := uint64(len(slots) - 1)
 	slot := h & mask
 	for {
-		idx := t.buckets[slot]
-		if idx < 0 {
+		s := slots[slot]
+		if s.gen != gen {
 			break
 		}
+		idx := s.gid
 		if t.hashes[idx] == h {
-			off := t.keyOff[idx]
-			ln := t.keyLen[idx]
-			if ln == len(key) && bytes.Equal(t.keyArena[off:off+ln], key) {
-				return idx, false
+			ln := int(t.keyLen[idx])
+			if ln == len(key) {
+				off := int(t.keyOff[idx])
+				if bytes.Equal(t.keyArena[off:off+ln], key) {
+					return idx, false, nil
+				}
 			}
 		}
 		slot = (slot + 1) & mask
 	}
-	if (len(t.hashes)+1)*2 > len(t.buckets) {
-		t.grow(len(t.buckets) * 2)
-		mask = uint64(len(t.buckets) - 1)
+	if (len(t.hashes)+1)*2 > len(t.slots) {
+		if err := t.grow(len(t.slots)*2, budget, charged, resource); err != nil {
+			return 0, false, err
+		}
+		slots = t.slots
+		gen = t.gen
+		mask = uint64(len(slots) - 1)
 		slot = h & mask
-		for t.buckets[slot] >= 0 {
+		for slots[slot].gen == gen {
 			slot = (slot + 1) & mask
 		}
 	}
+	if err := t.reserveInsertBytes(len(key), budget, charged, resource); err != nil {
+		return 0, false, err
+	}
 	idx := int32(len(t.hashes))
-	off := len(t.keyArena)
+	off := uint32(len(t.keyArena))
 	t.keyArena = append(t.keyArena, key...)
 	t.hashes = append(t.hashes, h)
 	t.keyOff = append(t.keyOff, off)
-	t.keyLen = append(t.keyLen, len(key))
-	t.buckets[slot] = idx
-	return idx, true
+	t.keyLen = append(t.keyLen, uint32(len(key)))
+	t.slots[slot] = extKeySlot{gid: idx, gen: gen}
+	return idx, true, nil
+}
+
+func cellExactInt64(c Cell) (int64, bool) {
+	if c.kind != TypeNumber {
+		return 0, false
+	}
+	if c.flag&cellInteger != 0 {
+		return int64(c.word), true
+	}
+	if c.flag&cellNumberRaw == 0 {
+		f := math.Float64frombits(c.word)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f &&
+			f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+			return int64(f), true
+		}
+		return 0, false
+	}
+	if len(c.raw) == 0 {
+		return 0, false
+	}
+	if iv, ok := parseExactInt64JSON(c.raw); ok {
+		return iv, true
+	}
+	d := parseDecimal(c.raw)
+	return decimalToExactInt64(&d)
+}
+
+// findOrInsertSingleCell probes or inserts a single Cell key directly without
+// formatting strings or int64s into JSON scratch on cache hits.
+func (t *extKeyTable) findOrInsertSingleCell(
+	c Cell,
+	scratch *[]byte,
+	budget *intermediateBudget,
+	charged *int64,
+	resource string,
+) (int32, bool, error) {
+	if !t.tableCharged {
+		if err := t.ensureTableReady(budget, charged, resource); err != nil {
+			return 0, false, err
+		}
+	}
+	switch c.kind {
+	case TypeString:
+		s := c.text
+		h := maphash.String(t.seed, s) ^ 0x3c6ef372fe94f82b
+		slots := t.slots
+		gen := t.gen
+		mask := uint64(len(slots) - 1)
+		slot := h & mask
+		wantLen := uint32(1 + len(s))
+		for {
+			st := slots[slot]
+			if st.gen != gen {
+				break
+			}
+			idx := st.gid
+			if t.hashes[idx] == h && t.keyLen[idx] == wantLen {
+				off := t.keyOff[idx]
+				if t.keyArena[off] == extKeyTagString && byteview.String(t.keyArena[off+1:off+wantLen]) == s {
+					return idx, false, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+		if (len(t.hashes)+1)*2 > len(t.slots) {
+			if err := t.grow(len(t.slots)*2, budget, charged, resource); err != nil {
+				return 0, false, err
+			}
+			slots = t.slots
+			gen = t.gen
+			mask = uint64(len(slots) - 1)
+			slot = h & mask
+			for slots[slot].gen == gen {
+				slot = (slot + 1) & mask
+			}
+		}
+		if err := t.reserveInsertBytes(1+len(s), budget, charged, resource); err != nil {
+			return 0, false, err
+		}
+		idx := int32(len(t.hashes))
+		off := uint32(len(t.keyArena))
+		t.keyArena = append(t.keyArena, extKeyTagString)
+		t.keyArena = append(t.keyArena, s...)
+		t.hashes = append(t.hashes, h)
+		t.keyOff = append(t.keyOff, off)
+		t.keyLen = append(t.keyLen, wantLen)
+		t.slots[slot] = extKeySlot{gid: idx, gen: gen}
+		return idx, true, nil
+
+	case TypeNumber:
+		if iv, ok := cellExactInt64(c); ok {
+			h := mixGroupInt64(t.intSeed, iv)
+			slots := t.slots
+			gen := t.gen
+			mask := uint64(len(slots) - 1)
+			slot := h & mask
+			for {
+				st := slots[slot]
+				if st.gen != gen {
+					break
+				}
+				idx := st.gid
+				if t.hashes[idx] == h && t.keyLen[idx] == 9 {
+					off := t.keyOff[idx]
+					if t.keyArena[off] == extKeyTagInt64 &&
+						binary.LittleEndian.Uint64(t.keyArena[off+1:off+9]) == uint64(iv) {
+						return idx, false, nil
+					}
+				}
+				slot = (slot + 1) & mask
+			}
+			if (len(t.hashes)+1)*2 > len(t.slots) {
+				if err := t.grow(len(t.slots)*2, budget, charged, resource); err != nil {
+					return 0, false, err
+				}
+				slots = t.slots
+				gen = t.gen
+				mask = uint64(len(slots) - 1)
+				slot = h & mask
+				for slots[slot].gen == gen {
+					slot = (slot + 1) & mask
+				}
+			}
+			if err := t.reserveInsertBytes(9, budget, charged, resource); err != nil {
+				return 0, false, err
+			}
+			idx := int32(len(t.hashes))
+			off := uint32(len(t.keyArena))
+			t.keyArena = append(t.keyArena, extKeyTagInt64)
+			t.keyArena = binary.LittleEndian.AppendUint64(t.keyArena, uint64(iv))
+			t.hashes = append(t.hashes, h)
+			t.keyOff = append(t.keyOff, off)
+			t.keyLen = append(t.keyLen, 9)
+			t.slots[slot] = extKeySlot{gid: idx, gen: gen}
+			return idx, true, nil
+		}
+		kb := (*scratch)[:0]
+		kb = append(kb, extKeyTagNumber)
+		kb = c.AppendJSON(kb)
+		*scratch = kb
+		return t.findOrInsert(kb, budget, charged, resource)
+
+	case TypeNull:
+		var k [1]byte
+		k[0] = extKeyTagNull
+		return t.findOrInsert(k[:], budget, charged, resource)
+
+	case TypeBool:
+		var k [1]byte
+		if c.flag&cellTrue != 0 {
+			k[0] = extKeyTagTrue
+		} else {
+			k[0] = extKeyTagFalse
+		}
+		return t.findOrInsert(k[:], budget, charged, resource)
+
+	default:
+		kb := (*scratch)[:0]
+		kb = append(kb, extKeyTagJSON)
+		kb = c.AppendJSON(kb)
+		*scratch = kb
+		return t.findOrInsert(kb, budget, charged, resource)
+	}
+}
+
+// findOrInsertDistinctCell deduplicates (gIdx, specIdx, cell) directly without
+// JSON-formatting int64s or strings on cache hits.
+func (t *extKeyTable) findOrInsertDistinctCell(
+	gIdx uint32,
+	specIdx uint16,
+	c Cell,
+	scratch *[]byte,
+	budget *intermediateBudget,
+	charged *int64,
+	resource string,
+) (int32, bool, error) {
+	if !t.tableCharged {
+		if err := t.ensureTableReady(budget, charged, resource); err != nil {
+			return 0, false, err
+		}
+	}
+	prefixMix := mixGroupInt64(t.intSeed, int64(uint64(gIdx)|(uint64(specIdx)<<32)))
+	switch c.kind {
+	case TypeString:
+		s := c.text
+		h := prefixMix ^ maphash.String(t.seed, s)
+		slots := t.slots
+		gen := t.gen
+		mask := uint64(len(slots) - 1)
+		slot := h & mask
+		wantLen := uint32(7 + len(s))
+		for {
+			st := slots[slot]
+			if st.gen != gen {
+				break
+			}
+			idx := st.gid
+			if t.hashes[idx] == h && t.keyLen[idx] == wantLen {
+				off := t.keyOff[idx]
+				b := t.keyArena[off : off+wantLen]
+				if b[6] == extKeyTagString &&
+					binary.LittleEndian.Uint32(b[0:4]) == gIdx &&
+					binary.LittleEndian.Uint16(b[4:6]) == specIdx &&
+					byteview.String(b[7:]) == s {
+					return idx, false, nil
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+		if (len(t.hashes)+1)*2 > len(t.slots) {
+			if err := t.grow(len(t.slots)*2, budget, charged, resource); err != nil {
+				return 0, false, err
+			}
+			slots = t.slots
+			gen = t.gen
+			mask = uint64(len(slots) - 1)
+			slot = h & mask
+			for slots[slot].gen == gen {
+				slot = (slot + 1) & mask
+			}
+		}
+		if err := t.reserveInsertBytes(7+len(s), budget, charged, resource); err != nil {
+			return 0, false, err
+		}
+		idx := int32(len(t.hashes))
+		off := uint32(len(t.keyArena))
+		t.keyArena = binary.LittleEndian.AppendUint32(t.keyArena, gIdx)
+		t.keyArena = binary.LittleEndian.AppendUint16(t.keyArena, specIdx)
+		t.keyArena = append(t.keyArena, extKeyTagString)
+		t.keyArena = append(t.keyArena, s...)
+		t.hashes = append(t.hashes, h)
+		t.keyOff = append(t.keyOff, off)
+		t.keyLen = append(t.keyLen, wantLen)
+		t.slots[slot] = extKeySlot{gid: idx, gen: gen}
+		return idx, true, nil
+
+	case TypeNumber:
+		if iv, ok := cellExactInt64(c); ok {
+			h := mixGroupInt64(prefixMix^bits.RotateLeft64(uint64(specIdx), 17), iv)
+			slots := t.slots
+			gen := t.gen
+			mask := uint64(len(slots) - 1)
+			slot := h & mask
+			for {
+				st := slots[slot]
+				if st.gen != gen {
+					break
+				}
+				idx := st.gid
+				if t.hashes[idx] == h && t.keyLen[idx] == 15 {
+					off := t.keyOff[idx]
+					b := t.keyArena[off : off+15]
+					if b[6] == extKeyTagInt64 &&
+						binary.LittleEndian.Uint32(b[0:4]) == gIdx &&
+						binary.LittleEndian.Uint16(b[4:6]) == specIdx &&
+						binary.LittleEndian.Uint64(b[7:15]) == uint64(iv) {
+						return idx, false, nil
+					}
+				}
+				slot = (slot + 1) & mask
+			}
+			if (len(t.hashes)+1)*2 > len(t.slots) {
+				if err := t.grow(len(t.slots)*2, budget, charged, resource); err != nil {
+					return 0, false, err
+				}
+				slots = t.slots
+				gen = t.gen
+				mask = uint64(len(slots) - 1)
+				slot = h & mask
+				for slots[slot].gen == gen {
+					slot = (slot + 1) & mask
+				}
+			}
+			if err := t.reserveInsertBytes(15, budget, charged, resource); err != nil {
+				return 0, false, err
+			}
+			idx := int32(len(t.hashes))
+			off := uint32(len(t.keyArena))
+			t.keyArena = binary.LittleEndian.AppendUint32(t.keyArena, gIdx)
+			t.keyArena = binary.LittleEndian.AppendUint16(t.keyArena, specIdx)
+			t.keyArena = append(t.keyArena, extKeyTagInt64)
+			t.keyArena = binary.LittleEndian.AppendUint64(t.keyArena, uint64(iv))
+			t.hashes = append(t.hashes, h)
+			t.keyOff = append(t.keyOff, off)
+			t.keyLen = append(t.keyLen, 15)
+			t.slots[slot] = extKeySlot{gid: idx, gen: gen}
+			return idx, true, nil
+		}
+		dk := (*scratch)[:0]
+		dk = binary.LittleEndian.AppendUint32(dk, gIdx)
+		dk = binary.LittleEndian.AppendUint16(dk, specIdx)
+		dk = append(dk, extKeyTagNumber)
+		dk = c.AppendJSON(dk)
+		*scratch = dk
+		return t.findOrInsert(dk, budget, charged, resource)
+
+	case TypeBool:
+		var dk [7]byte
+		binary.LittleEndian.PutUint32(dk[0:4], gIdx)
+		binary.LittleEndian.PutUint16(dk[4:6], specIdx)
+		if c.flag&cellTrue != 0 {
+			dk[6] = extKeyTagTrue
+		} else {
+			dk[6] = extKeyTagFalse
+		}
+		return t.findOrInsert(dk[:], budget, charged, resource)
+
+	default:
+		dk := (*scratch)[:0]
+		dk = binary.LittleEndian.AppendUint32(dk, gIdx)
+		dk = binary.LittleEndian.AppendUint16(dk, specIdx)
+		dk = append(dk, extKeyTagJSON)
+		dk = c.AppendJSON(dk)
+		*scratch = dk
+		return t.findOrInsert(dk, budget, charged, resource)
+	}
 }
 
 func appendExtKeyCell(dst []byte, c Cell) []byte {
@@ -197,6 +650,7 @@ type statementExtAgg struct {
 
 	// Reusable per-statement execution workspaces, cleared between runs and
 	// released by Statement.Release.
+	frame         statementFrame
 	inExec        Exec
 	groupTable    extKeyTable
 	distinctTable extKeyTable
@@ -523,35 +977,61 @@ func prepareExtendedAggregateStatement(
 	return s, nil
 }
 
-func (ext *statementExtAgg) resetExecution() {
+func (ext *statementExtAgg) resetWorkingSlabs() {
 	ext.groupTable.reset()
 	ext.distinctTable.reset()
-	clear(ext.groupKeys)
-	ext.groupKeys = ext.groupKeys[:0]
-	clear(ext.states)
-	ext.states = ext.states[:0]
-	ext.strArena = ext.strArena[:0]
-	ext.strNodes = ext.strNodes[:0]
-	clear(ext.elemNodes)
-	ext.elemNodes = ext.elemNodes[:0]
-	clear(ext.finalCells)
-	ext.finalCells = ext.finalCells[:0]
-	ext.surviving = ext.surviving[:0]
-	for i := range ext.result.Columns {
-		clear(ext.result.Columns[i].Cells)
-		ext.result.Columns[i].Cells = ext.result.Columns[i].Cells[:0]
-	}
-	ext.result.RowCount = 0
-	ext.valArena = ext.valArena[:0]
+	ext.keyScratch = resetOrDropSlice(ext.keyScratch, 1)
+	ext.groupKeys = clearOrDropSlice(ext.groupKeys, resultCellBytes)
+	ext.states = clearOrDropSlice(ext.states, extAggStateBytes)
+	ext.strArena = resetOrDropSlice(ext.strArena, 1)
+	ext.strNodes = resetOrDropSlice(ext.strNodes, extAggStrNodeBytes)
+	ext.elemNodes = clearOrDropSlice(ext.elemNodes, extAggElemNodeBytes)
+	ext.finalCells = clearOrDropSlice(ext.finalCells, resultCellBytes)
+	ext.surviving = resetOrDropSlice(ext.surviving, int32Bytes)
 }
 
-func (ext *statementExtAgg) appendZeroStates(n int) {
+func (ext *statementExtAgg) resetExecution() {
+	ext.resetWorkingSlabs()
+	for i := range ext.result.Columns {
+		ext.result.Columns[i].Cells = clearOrDropSlice(ext.result.Columns[i].Cells, resultCellBytes)
+	}
+	ext.result.RowCount = 0
+	ext.result.resultBytesUsed = 0
+	ext.valArena = resetOrDropSlice(ext.valArena, 1)
+}
+
+func ownCellPayloadBytes(cell Cell) int64 {
+	var n int64
+	textAliasesRaw := cellTextAliasesRaw(cell)
+	if len(cell.raw) != 0 &&
+		!staticResultBytes(cell.raw, nullBytes) &&
+		!staticResultBytes(cell.raw, trueBytes) &&
+		!staticResultBytes(cell.raw, falseBytes) {
+		n += int64(len(cell.raw))
+	}
+	if !textAliasesRaw && len(cell.text) != 0 {
+		n += int64(len(cell.text))
+	}
+	return n
+}
+
+func (ext *statementExtAgg) appendZeroStates(
+	n int,
+	budget *intermediateBudget,
+	charged *int64,
+) error {
+	if err := reserveExtIntermediate(
+		budget, charged, "extended aggregate state",
+		saturatedProduct(int64(n), extAggStateBytes),
+	); err != nil {
+		return err
+	}
 	need := len(ext.states) + n
 	if cap(ext.states) >= need {
 		prev := len(ext.states)
 		ext.states = ext.states[:need]
 		clear(ext.states[prev:need])
-		return
+		return nil
 	}
 	// Grow geometrically so repeated group insertions stay amortized O(1).
 	newCap := cap(ext.states) * 2
@@ -561,21 +1041,89 @@ func (ext *statementExtAgg) appendZeroStates(n int) {
 	grown := make([]extAggState, need, newCap)
 	copy(grown, ext.states)
 	ext.states = grown
+	return nil
 }
 
 func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, error) {
 	ext := s.extAgg
+	if err := ext.frame.begin(e.Options); err != nil {
+		ext.resetExecution()
+		return Cursor{}, err
+	}
+	cur, _, err := s.runExtAggIntoFrame(e, src, args, &ext.frame, false)
+	return cur, err
+}
+
+func (s *Statement) runExtAggIntoFrame(
+	e *Exec,
+	src Source,
+	args []any,
+	frame *statementFrame,
+	rootIntermediate bool,
+) (Cursor, int64, error) {
+	ext := s.extAgg
 	ext.resetExecution()
+	resRows, resBytes, err := normalizeResultBudget(e.Options)
+	if err != nil {
+		return Cursor{}, 0, err
+	}
 	cancel := e.Options.Cancel
 	if err := cancellationError(cancel); err != nil {
-		return Cursor{}, err
+		return Cursor{}, 0, err
+	}
+
+	budget := &frame.intermediate
+	var charged int64
+	var inputCharged int64
+	releaseAll := func() {
+		clearExecBorrowedViews(&ext.inExec)
+		if inputCharged > 0 {
+			budget.release(inputCharged)
+			inputCharged = 0
+		}
+		if charged > 0 {
+			budget.release(charged)
+			charged = 0
+		}
+		ext.resetExecution()
 	}
 
 	ext.inExec.Options = e.Options
+	ext.inExec.Options.ResultRows = -1
+	inByteLimit := budget.remaining()
+	if inByteLimit == 0 {
+		return Cursor{}, 0, &IntermediateBudgetError{
+			Resource: "extended aggregate input",
+			Bytes:    saturatedBytes(budget.used, 1),
+			Limit:    budget.limit,
+		}
+	}
+	if inByteLimit > 0 {
+		ext.inExec.Options.ResultBytes = inByteLimit
+	} else {
+		ext.inExec.Options.ResultBytes = -1
+	}
+
 	cursor, err := ext.input.RunInto(&ext.inExec, src, args)
 	e.Stats = ext.inExec.Stats
 	if err != nil {
-		return Cursor{}, err
+		var resErr *ResultBudgetError
+		if inByteLimit > 0 && errorsAsResultBudget(err, &resErr, inByteLimit) {
+			err = &IntermediateBudgetError{
+				Resource: "extended aggregate input",
+				Bytes:    saturatedBytes(budget.used, resErr.Bytes),
+				Limit:    budget.limit,
+			}
+		}
+		releaseAll()
+		return Cursor{}, 0, err
+	}
+	if ext.inExec.Result.resultBytesUsed > 0 {
+		if err := budget.reserve("extended aggregate input", ext.inExec.Result.resultBytesUsed); err != nil {
+			releaseAll()
+			return Cursor{}, 0, err
+		}
+		inputCharged = ext.inExec.Result.resultBytesUsed
 	}
 
 	numSpecs := len(ext.specs)
@@ -586,37 +1134,65 @@ func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, erro
 	for {
 		ok, err := cursor.NextWithCancel(cancel)
 		if err != nil {
-			return Cursor{}, err
+			releaseAll()
+			return Cursor{}, 0, err
 		}
 		if !ok {
 			break
 		}
 		var gIdx int
 		if ext.grouped {
-			kb := ext.keyScratch[:0]
+			var (
+				idx      int32
+				inserted bool
+			)
 			if singleGroupCol {
-				kb = appendExtSingleKeyCell(kb, cursor.Cell(ext.groupCols[0]))
+				idx, inserted, err = ext.groupTable.findOrInsertSingleCell(
+					cursor.Cell(ext.groupCols[0]), &ext.keyScratch,
+					budget, &charged, "extended aggregate group table",
+				)
 			} else {
+				kb := ext.keyScratch[:0]
 				for _, colIdx := range ext.groupCols {
 					kb = appendExtKeyCell(kb, cursor.Cell(colIdx))
 				}
+				ext.keyScratch = kb
+				idx, inserted, err = ext.groupTable.findOrInsert(
+					kb, budget, &charged, "extended aggregate group table",
+				)
 			}
-			ext.keyScratch = kb
-			idx, inserted := ext.groupTable.findOrInsert(kb)
+			if err != nil {
+				releaseAll()
+				return Cursor{}, 0, err
+			}
 			gIdx = int(idx)
 			if inserted {
+				keyBytes := saturatedProduct(int64(numGroupCols), resultCellBytes)
+				for _, colIdx := range ext.groupCols {
+					keyBytes = saturatedBytes(keyBytes, ownCellPayloadBytes(cursor.Cell(colIdx)))
+				}
+				if err := reserveExtIntermediate(budget, &charged, "extended aggregate group keys", keyBytes); err != nil {
+					releaseAll()
+					return Cursor{}, 0, err
+				}
+				if err := ext.appendZeroStates(numSpecs, budget, &charged); err != nil {
+					releaseAll()
+					return Cursor{}, 0, err
+				}
 				for _, colIdx := range ext.groupCols {
 					var detached Cell
 					detached, ext.valArena = ownResultCellInto(ext.valArena, cursor.Cell(colIdx))
 					ext.groupKeys = append(ext.groupKeys, detached)
 				}
-				ext.appendZeroStates(numSpecs)
 				numGroups++
 			}
 		} else {
 			gIdx = 0
 			if numGroups == 0 {
-				ext.appendZeroStates(numSpecs)
+				if err := ext.appendZeroStates(numSpecs, budget, &charged); err != nil {
+					releaseAll()
+					return Cursor{}, 0, err
+				}
 				numGroups = 1
 			}
 		}
@@ -643,12 +1219,15 @@ func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, erro
 				continue
 			}
 			if sp.distinct {
-				dk := ext.keyScratch[:0]
-				dk = binary.LittleEndian.AppendUint32(dk, uint32(gIdx))
-				dk = binary.LittleEndian.AppendUint16(dk, uint16(i))
-				dk = cell.AppendJSON(dk)
-				ext.keyScratch = dk
-				if _, inserted := ext.distinctTable.findOrInsert(dk); !inserted {
+				_, inserted, err := ext.distinctTable.findOrInsertDistinctCell(
+					uint32(gIdx), uint16(i), cell, &ext.keyScratch,
+					budget, &charged, "extended aggregate distinct set",
+				)
+				if err != nil {
+					releaseAll()
+					return Cursor{}, 0, err
+				}
+				if !inserted {
 					continue
 				}
 			}
@@ -659,15 +1238,36 @@ func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, erro
 				ext.accumulateNumber(st, cell)
 			case sqlast.AggMin:
 				if !st.hasMin || compareExtAggCells(cell, st.minCell) < 0 {
+					if err := reserveExtIntermediate(budget, &charged, "extended aggregate extrema", ownCellPayloadBytes(cell)); err != nil {
+						releaseAll()
+						return Cursor{}, 0, err
+					}
 					st.minCell, ext.valArena = ownResultCellInto(ext.valArena, cell)
 					st.hasMin = true
 				}
 			case sqlast.AggMax:
 				if !st.hasMax || compareExtAggCells(cell, st.maxCell) > 0 {
+					if err := reserveExtIntermediate(budget, &charged, "extended aggregate extrema", ownCellPayloadBytes(cell)); err != nil {
+						releaseAll()
+						return Cursor{}, 0, err
+					}
 					st.maxCell, ext.valArena = ownResultCellInto(ext.valArena, cell)
 					st.hasMax = true
 				}
 			case sqlast.AggStringAgg:
+				var segBytes int64
+				if tb, ok := cell.TextBytes(); ok {
+					segBytes = int64(len(tb))
+				} else {
+					segBytes = resultCellPayloadBytes(cell)
+				}
+				if err := reserveExtIntermediate(
+					budget, &charged, "extended aggregate string_agg",
+					saturatedBytes(extAggStrNodeBytes, segBytes),
+				); err != nil {
+					releaseAll()
+					return Cursor{}, 0, err
+				}
 				off := uint32(len(ext.strArena))
 				if tb, ok := cell.TextBytes(); ok {
 					ext.strArena = append(ext.strArena, tb...)
@@ -684,6 +1284,13 @@ func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, erro
 				}
 				st.strTail = nodeID
 			case sqlast.AggArrayAgg, sqlast.AggJsonAgg:
+				if err := reserveExtIntermediate(
+					budget, &charged, "extended aggregate collection",
+					saturatedBytes(extAggElemNodeBytes, ownCellPayloadBytes(cell)),
+				); err != nil {
+					releaseAll()
+					return Cursor{}, 0, err
+				}
 				var detached Cell
 				detached, ext.valArena = ownResultCellInto(ext.valArena, cell)
 				nodeID := uint32(len(ext.elemNodes)) + 1
@@ -716,14 +1323,33 @@ func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, erro
 		}
 	}
 
+	// Input cursor is fully consumed; release input buffers and intermediate charge
+	// before materializing finalized group rows.
+	clearExecBorrowedViews(&ext.inExec)
+	if inputCharged > 0 {
+		budget.release(inputCharged)
+		inputCharged = 0
+	}
+
 	if !ext.grouped && numGroups == 0 {
-		ext.appendZeroStates(numSpecs)
+		if err := ext.appendZeroStates(numSpecs, budget, &charged); err != nil {
+			releaseAll()
+			return Cursor{}, 0, err
+		}
 		numGroups = 1
 	}
 
 	// Finalize all groups into a flat matrix so HAVING and ORDER BY operate
 	// without per-row slice allocations.
 	totalFinal := numGroups * numSpecs
+	finalBytes := saturatedBytes(
+		saturatedProduct(int64(totalFinal), resultCellBytes),
+		saturatedProduct(int64(numGroups), int32Bytes),
+	)
+	if err := reserveExtIntermediate(budget, &charged, "extended aggregate output staging", finalBytes); err != nil {
+		releaseAll()
+		return Cursor{}, 0, err
+	}
 	if cap(ext.finalCells) < totalFinal {
 		ext.finalCells = make([]Cell, totalFinal)
 	} else {
@@ -732,7 +1358,8 @@ func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, erro
 
 	for g := range numGroups {
 		if err := cancellationCheckpoint(cancel, g); err != nil {
-			return Cursor{}, err
+			releaseAll()
+			return Cursor{}, 0, err
 		}
 		base := g * numSpecs
 		row := ext.finalCells[base : base+numSpecs]
@@ -748,7 +1375,14 @@ func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, erro
 				continue
 			}
 			st := &ext.states[base+i]
+			beforeArena := len(ext.valArena)
 			row[i] = ext.finalizeState(sp, st)
+			if added := int64(len(ext.valArena) - beforeArena); added > 0 {
+				if err := reserveExtIntermediate(budget, &charged, "extended aggregate finalized values", added); err != nil {
+					releaseAll()
+					return Cursor{}, 0, err
+				}
+			}
 		}
 		if ext.having != nil && !ext.evalHaving(ext.having, row, args) {
 			continue
@@ -756,9 +1390,36 @@ func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, erro
 		ext.surviving = append(ext.surviving, int32(g))
 	}
 
+	off := 0
+	if ext.offset != nil {
+		off, err = resolveExtAggIntOperand(ext.offset, args)
+		if err != nil {
+			releaseAll()
+			return Cursor{}, 0, err
+		}
+	}
+	hasLim := ext.limit != nil
+	lim := -1
+	if hasLim {
+		lim, err = resolveExtAggIntOperand(ext.limit, args)
+		if err != nil {
+			releaseAll()
+			return Cursor{}, 0, err
+		}
+	}
+
 	surviving := ext.surviving
 	if len(ext.orderBy) > 0 && len(surviving) > 1 {
-		slices.SortStableFunc(surviving, func(a, b int32) int {
+		topK := -1
+		if hasLim && lim >= 0 {
+			offClamped := max(off, 0)
+			if lim == 0 {
+				topK = 0
+			} else if offClamped <= math.MaxInt-lim {
+				topK = offClamped + lim
+			}
+		}
+		cmpGroup := func(a, b int32) int {
 			rowA := ext.finalCells[int(a)*numSpecs:]
 			rowB := ext.finalCells[int(b)*numSpecs:]
 			for _, ord := range ext.orderBy {
@@ -787,39 +1448,67 @@ func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, erro
 					return c
 				}
 			}
-			return 0
-		})
-	}
-
-	if ext.offset != nil {
-		off, err := resolveExtAggIntOperand(ext.offset, args)
-		if err != nil {
-			return Cursor{}, err
+			return cmp.Compare(a, b)
 		}
-		if off > 0 {
-			if off >= len(surviving) {
-				surviving = nil
-			} else {
-				surviving = surviving[off:]
+		if topK == 0 {
+			surviving = surviving[:0]
+		} else if topK > 0 && topK < len(surviving) {
+			surviving, err = topNFuncCancelable(surviving, topK, cancel, cmpGroup)
+			if err != nil {
+				releaseAll()
+				return Cursor{}, 0, err
+			}
+		} else {
+			if err := cancellationError(cancel); err != nil {
+				releaseAll()
+				return Cursor{}, 0, err
+			}
+			slices.SortStableFunc(surviving, cmpGroup)
+			if err := cancellationError(cancel); err != nil {
+				releaseAll()
+				return Cursor{}, 0, err
 			}
 		}
 	}
-	if ext.limit != nil {
-		lim, err := resolveExtAggIntOperand(ext.limit, args)
-		if err != nil {
-			return Cursor{}, err
-		}
-		if lim >= 0 && lim < len(surviving) {
-			surviving = surviving[:lim]
+
+	if off > 0 {
+		if off >= len(surviving) {
+			surviving = nil
+		} else {
+			surviving = surviving[off:]
 		}
 	}
+	if hasLim && lim >= 0 && lim < len(surviving) {
+		surviving = surviving[:lim]
+	}
 
-	out := &ext.result
-	out.RowCount = len(surviving)
 	vis := ext.visibleCount
 	if vis == 0 {
 		vis = numSpecs
 	}
+	out := &ext.result
+	out.node.bind(e.Options.Memory)
+	out.beginResultBudget(resRows, resBytes)
+	if rootIntermediate {
+		out.beginRootIntermediate(budget, 0)
+		defer out.endRootIntermediate()
+	}
+
+	var resultPayload int64
+	for _, g := range surviving {
+		base := int(g) * numSpecs
+		for i := range vis {
+			resultPayload = saturatedBytes(resultPayload, resultCellPayloadBytes(ext.finalCells[base+i]))
+		}
+	}
+	required, err := out.checkResultBudget(vis, len(surviving), resultPayload)
+	if err != nil {
+		releaseAll()
+		return Cursor{}, 0, err
+	}
+	out.resultBytesUsed = required
+
+	out.RowCount = len(surviving)
 	if len(out.Columns) != vis {
 		out.Columns = make([]ResultColumn, vis)
 	}
@@ -836,7 +1525,25 @@ func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, erro
 		}
 		out.Columns[i].Cells = cells
 	}
-	return NewResultCursor(out)
+
+	// All returned Cells reference only ext.valArena; drop any oversized working
+	// hash/staging slabs immediately and release their intermediate charge.
+	ext.resetWorkingSlabs()
+	if charged > 0 {
+		budget.release(charged)
+		charged = 0
+	}
+
+	cur, err := NewResultCursor(out)
+	if err != nil {
+		ext.resetExecution()
+		return Cursor{}, 0, err
+	}
+	retained := int64(0)
+	if rootIntermediate {
+		retained = saturatedBytes(budget.used, out.resultBytesUsed)
+	}
+	return cur, retained, nil
 }
 
 func (ext *statementExtAgg) accumulateNumber(st *extAggState, cell Cell) {

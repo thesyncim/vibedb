@@ -433,16 +433,14 @@ func (w *integerGroupWorkspace) groupsInto(
 			case aggCount:
 				accs[col].count = source.count
 			case aggSum:
-				number, err := accs[col].number(budget)
-				if err != nil {
+				if err := accs[col].lease.reserve(budget, aggregateAccBaseBytes); err != nil {
 					return nil, err
 				}
-				number.n = source.count
-				number.sum.set = true
-				number.sum.big = false
-				number.sum.smallCoeff = source.sum
-				number.sum.smallScale = 0
-				number.sum.digits = intDigits64(source.sum)
+				accs[col].flags = aggFlagInlineSum
+				accs[col].numN = source.count
+				accs[col].smallCoeff = source.sum
+				accs[col].smallScale = 0
+				accs[col].digits = int32(intDigits64(source.sum))
 			}
 		}
 		w.file[id] = fileGroup{

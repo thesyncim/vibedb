@@ -85,6 +85,10 @@ type joinBuild struct {
 	// only filters never does, and reading a build that was never filled must
 	// fail closed rather than report no matches for a reason it cannot name.
 	active bool
+	// allInt64 reports that every entry added to values is a canonical int64
+	// (kindNumber && isInt), letting index/probe bypass compareScalar and
+	// hashJoinValue kind switches. Uses existing tail padding (0 bytes added).
+	allInt64 bool
 }
 
 // reset empties b for a new execution while keeping its storage. The scalars
@@ -98,6 +102,7 @@ func (b *joinBuild) reset() {
 	b.next = b.next[:0]
 	b.text = b.text[:0]
 	b.active = false
+	b.allInt64 = true
 }
 
 // add records one surviving joined row. cell is the row's join value, already
@@ -108,6 +113,11 @@ func (b *joinBuild) add(cell scalar, row store.Location) error {
 			"query: join build exceeds %d entries addressable by its int32 chains",
 			maxJoinBuildEntries,
 		)
+	}
+	if len(b.values) == 0 {
+		b.allInt64 = cell.kind == kindNumber && cell.isInt
+	} else if b.allInt64 && (cell.kind != kindNumber || !cell.isInt) {
+		b.allInt64 = false
 	}
 	b.values = append(b.values, cell)
 	b.rows = append(b.rows, row)
@@ -143,10 +153,18 @@ func (b *joinBuild) index() error {
 	}
 	b.mask = uint32(buckets - 1)
 	b.next = resize(b.next, len(b.values))
-	for i := len(b.values) - 1; i >= 0; i-- {
-		slot := uint32(hashJoinValue(b.seed, b.values[i])) & b.mask
-		b.next[i] = b.buckets[slot]
-		b.buckets[slot] = int32(i)
+	if b.allInt64 {
+		for i := len(b.values) - 1; i >= 0; i-- {
+			slot := uint32(hashExactJoinInt64(b.seed, b.values[i].ival)) & b.mask
+			b.next[i] = b.buckets[slot]
+			b.buckets[slot] = int32(i)
+		}
+	} else {
+		for i := len(b.values) - 1; i >= 0; i-- {
+			slot := uint32(hashJoinValue(b.seed, b.values[i])) & b.mask
+			b.next[i] = b.buckets[slot]
+			b.buckets[slot] = int32(i)
+		}
 	}
 	b.active = true
 	return nil
@@ -201,8 +219,41 @@ func (b *joinBuild) appendMatches(dst []store.Location, cell scalar, limit int) 
 		return dst, 0, false
 	}
 	found := 0
+	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
+		want := cell.ival
+		for i := b.buckets[uint32(hashExactJoinInt64(b.seed, want))&b.mask]; i != joinBuildEmpty; i = b.next[i] {
+			if b.values[i].ival == want {
+				if limit >= 0 && len(dst) >= limit {
+					return dst, found, true
+				}
+				dst = append(dst, b.rows[i])
+				found++
+			}
+		}
+		return dst, found, false
+	}
 	for i := b.buckets[uint32(hashJoinValue(b.seed, cell))&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-		if compareScalar(b.values[i], cell) == 0 {
+		v := &b.values[i]
+		matched := false
+		if v.kind == cell.kind {
+			switch v.kind {
+			case kindNumber:
+				if v.isInt && cell.isInt {
+					matched = v.ival == cell.ival
+				} else {
+					matched = compareScalar(*v, cell) == 0
+				}
+			case kindString:
+				matched = v.sval == cell.sval
+			case kindBool:
+				matched = v.bval == cell.bval
+			default:
+				matched = compareScalar(*v, cell) == 0
+			}
+		} else {
+			matched = compareScalar(*v, cell) == 0
+		}
+		if matched {
 			if limit >= 0 && len(dst) >= limit {
 				return dst, found, true
 			}
@@ -220,8 +271,39 @@ func (b *joinBuild) has(cell scalar) bool {
 	if !b.active || cell.kind == kindNull {
 		return false
 	}
+	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
+		want := cell.ival
+		for i := b.buckets[uint32(hashExactJoinInt64(b.seed, want))&b.mask]; i != joinBuildEmpty; i = b.next[i] {
+			if b.values[i].ival == want {
+				return true
+			}
+		}
+		return false
+	}
 	for i := b.buckets[uint32(hashJoinValue(b.seed, cell))&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-		if compareScalar(b.values[i], cell) == 0 {
+		v := &b.values[i]
+		if v.kind == cell.kind {
+			switch v.kind {
+			case kindNumber:
+				if v.isInt && cell.isInt {
+					if v.ival == cell.ival {
+						return true
+					}
+					continue
+				}
+			case kindString:
+				if v.sval == cell.sval {
+					return true
+				}
+				continue
+			case kindBool:
+				if v.bval == cell.bval {
+					return true
+				}
+				continue
+			}
+		}
+		if compareScalar(*v, cell) == 0 {
 			return true
 		}
 	}

@@ -1435,9 +1435,31 @@ func (p *plan) runFileSnapshotBatched(
 				return result, stats, err
 			}
 		} else if len(p.order) != 0 {
-			slices.SortStableFunc(rows, p.compareFileRows)
+			if limit := p.resultLimit(); limit >= 0 && limit < len(rows) {
+				top, topErr := topNFuncCancelable(rows, limit, e.Options.Cancel, p.compareFileRows)
+				if topErr != nil {
+					clear(rows)
+					e.file.rows = rows[:0]
+					return result, stats, topErr
+				}
+				clear(rows[len(top):])
+				rows = top
+			} else {
+				slices.SortStableFunc(rows, p.compareFileRows)
+			}
 		} else {
-			slices.SortFunc(rows, compareFileOrdinal)
+			if limit := p.resultLimit(); limit >= 0 && limit < len(rows) {
+				top, topErr := topNFuncCancelable(rows, limit, e.Options.Cancel, compareFileOrdinal)
+				if topErr != nil {
+					clear(rows)
+					e.file.rows = rows[:0]
+					return result, stats, topErr
+				}
+				clear(rows[len(top):])
+				rows = top
+			} else {
+				slices.SortFunc(rows, compareFileOrdinal)
+			}
 		}
 		if limit := p.resultLimit(); limit >= 0 && len(rows) > limit {
 			// Clearing before truncating, not after: the rows past the limit
@@ -2283,7 +2305,7 @@ func mergeAggs(
 				return err
 			}
 			if s.flags&aggFlagOverflow == 0 && s.flags&aggFlagInlineSum != 0 {
-				if err := dn.sum.addCompact(s.smallCoeff, s.smallScale, int(s.digits), &d.lease, budget); err != nil {
+				if err := dn.sum.addCompact(s.smallCoeff, s.smallScale, intDigits64(s.smallCoeff), &d.lease, budget); err != nil {
 					return err
 				}
 				dn.n += s.numN
@@ -2294,6 +2316,32 @@ func mergeAggs(
 				dn.n += s.num.n
 			}
 		case aggMin:
+			if s.flags&aggFlagOverflow == 0 && s.flags&aggFlagInlineExtreme != 0 {
+				if d.flags&aggFlagOverflow == 0 {
+					if err := d.lease.reserve(budget, aggregateAccBaseBytes); err != nil {
+						return err
+					}
+					if d.flags&aggFlagInlineExtreme == 0 || s.smallCoeff < d.smallCoeff {
+						d.smallCoeff = s.smallCoeff
+						d.flags |= aggFlagInlineExtreme
+					}
+					d.numN += s.numN
+					continue
+				}
+				dn, err := d.number(budget)
+				if err != nil {
+					return err
+				}
+				cand := scalar{kind: kindNumber, isInt: true, ival: s.smallCoeff}
+				if dn.n == 0 || compareScalar(cand, dn.extreme) < 0 {
+					if err := d.lease.reserve(budget, aggregateAccBaseBytes+24); err != nil {
+						return err
+					}
+					copyAggregateExtreme(dn, cand)
+				}
+				dn.n += s.numN
+				continue
+			}
 			if s.num == nil {
 				continue
 			}
@@ -2311,6 +2359,32 @@ func mergeAggs(
 			}
 			dn.n += s.num.n
 		case aggMax:
+			if s.flags&aggFlagOverflow == 0 && s.flags&aggFlagInlineExtreme != 0 {
+				if d.flags&aggFlagOverflow == 0 {
+					if err := d.lease.reserve(budget, aggregateAccBaseBytes); err != nil {
+						return err
+					}
+					if d.flags&aggFlagInlineExtreme == 0 || s.smallCoeff > d.smallCoeff {
+						d.smallCoeff = s.smallCoeff
+						d.flags |= aggFlagInlineExtreme
+					}
+					d.numN += s.numN
+					continue
+				}
+				dn, err := d.number(budget)
+				if err != nil {
+					return err
+				}
+				cand := scalar{kind: kindNumber, isInt: true, ival: s.smallCoeff}
+				if dn.n == 0 || compareScalar(cand, dn.extreme) > 0 {
+					if err := d.lease.reserve(budget, aggregateAccBaseBytes+24); err != nil {
+						return err
+					}
+					copyAggregateExtreme(dn, cand)
+				}
+				dn.n += s.numN
+				continue
+			}
 			if s.num == nil {
 				continue
 			}
@@ -2422,9 +2496,17 @@ func (p *plan) fileGroupResultInto(
 	if err := w.checkCanceled(); err != nil {
 		return result, err
 	}
-	slices.SortStableFunc(groups, p.compareResultGroups)
-	if err := w.checkCanceled(); err != nil {
-		return result, err
+	if p.hasLimit && p.limit < len(groups) {
+		var topErr error
+		groups, topErr = topNFuncCancelable(groups, p.limit, w.cancel, p.compareResultGroups)
+		if topErr != nil {
+			return result, topErr
+		}
+	} else {
+		slices.SortStableFunc(groups, p.compareResultGroups)
+		if err := w.checkCanceled(); err != nil {
+			return result, err
+		}
 	}
 	if p.hasLimit && len(groups) > p.limit {
 		groups = groups[:p.limit]
@@ -2460,11 +2542,12 @@ const (
 	spillScalarIsInt     byte = 0x20
 	spillScalarRawIsNum  byte = 0x40
 	spillScalarHasRaw    byte = 0x80
-	spillAggModeNone     byte = 0
-	spillAggModeInline   byte = 1
-	spillAggModeNumber   byte = 2
-	spillNumFlagSumSet   byte = 1 << 0
-	spillNumFlagSumIsBig byte = 1 << 1
+	spillAggModeNone          byte = 0
+	spillAggModeInline        byte = 1
+	spillAggModeNumber        byte = 2
+	spillAggModeInlineExtreme byte = 3
+	spillNumFlagSumSet        byte = 1 << 0
+	spillNumFlagSumIsBig      byte = 1 << 1
 )
 
 func appendSpillBytes(dst, b []byte) []byte {
@@ -2544,6 +2627,12 @@ func appendSpillAgg(dst []byte, a aggAcc, numScratch *[]byte) []byte {
 			dst = binary.AppendVarint(dst, int64(a.numN))
 			dst = binary.AppendVarint(dst, a.smallCoeff)
 			dst = binary.AppendVarint(dst, a.smallScale)
+			return dst
+		}
+		if a.flags&aggFlagInlineExtreme != 0 {
+			dst = append(dst, spillAggModeInlineExtreme)
+			dst = binary.AppendVarint(dst, int64(a.numN))
+			dst = binary.AppendVarint(dst, a.smallCoeff)
 			return dst
 		}
 		if a.num == nil {
@@ -2843,6 +2932,28 @@ func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, e
 		out.smallScale = smallScale
 		out.digits = int32(intDigits64(smallCoeff))
 		out.flags = aggFlagInlineSum
+		return out, nil
+	case spillAggModeInlineExtreme:
+		if kind != aggMin && kind != aggMax {
+			return aggAcc{}, fmt.Errorf("%w: inline extreme aggregate invalid for kind %d", ErrSpillCorrupt, kind)
+		}
+		numN, err := d.readVarint()
+		if err != nil {
+			return aggAcc{}, err
+		}
+		if numN < 0 || int64(int(numN)) != numN {
+			return aggAcc{}, fmt.Errorf("%w: negative numeric aggregate count", ErrSpillCorrupt)
+		}
+		extremeVal, err := d.readVarint()
+		if err != nil {
+			return aggAcc{}, err
+		}
+		if err := out.lease.reserve(budget, aggregateAccBaseBytes); err != nil {
+			return aggAcc{}, err
+		}
+		out.numN = int(numN)
+		out.smallCoeff = extremeVal
+		out.flags = aggFlagInlineExtreme
 		return out, nil
 	case spillAggModeNumber:
 		if kind != aggSum && kind != aggAvg && kind != aggMin && kind != aggMax {

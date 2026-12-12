@@ -367,22 +367,18 @@ func (p *plan) runDirectFileIntegerExtrema(
 		if !extrema.Found {
 			continue
 		}
-		n, numberErr := e.file.accs[i].number(&e.Workspace.aggregateBudget)
-		if numberErr != nil {
-			return 0, 0, true, numberErr
+		if err := e.file.accs[i].lease.reserve(&e.Workspace.aggregateBudget, aggregateAccBaseBytes); err != nil {
+			return 0, 0, true, err
 		}
 		if extrema.Found {
 			value := extrema.Min
 			if col.agg == aggMax {
 				value = extrema.Max
 			}
-			// An integer scalar needs no borrowed spelling: Cell.AppendJSON
-			// formats the exact int64 word on demand, and keeping num nil avoids
-			// pinning storage owned by the durable cursor in a reusable Exec.
-			n.extreme = scalar{
-				kind: kindNumber, isInt: true, ival: value,
-			}
-			n.n = 1
+			// Store the exact int64 extreme inline without allocating numberAcc.
+			e.file.accs[i].flags = aggFlagInlineExtreme
+			e.file.accs[i].smallCoeff = value
+			e.file.accs[i].numN = 1
 		}
 	}
 	if err := prepareResult(&e.Result, p, 1); err != nil {

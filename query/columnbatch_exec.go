@@ -762,6 +762,93 @@ func (p *compiledPredicate) selectSpanColumnBatch(
 	return dst, true
 }
 
+// countSpanColumnBatch counts rows in [lo, hi) matching p using internal/columnbatch
+// SIMD kernels without building an intermediate []int selection vector.
+func (p *compiledPredicate) countSpanColumnBatch(
+	ctx *execCtx,
+	lo, hi int,
+	cancel *CancelFlag,
+) (int, bool, error) {
+	denseCols := ctx.denseColsSlice()
+	if !p.canColumnBatchFilter(denseCols, lo) {
+		return 0, false, nil
+	}
+	cb := ctx.ensureCB()
+	if cap(cb.sel) < columnbatch.MaxBatchRows {
+		cb.sel = make([]uint16, 0, columnbatch.MaxBatchRows)
+	}
+	total := 0
+	for chunkLo := lo; chunkLo < hi; chunkLo += columnbatch.MaxBatchRows {
+		if err := cancellationError(cancel); err != nil {
+			return 0, true, err
+		}
+		chunkHi := min(chunkLo+columnbatch.MaxBatchRows, hi)
+		sel := p.evalColumnBatchChunk(denseCols, chunkLo, chunkHi, nil, cb.sel[:0])
+		cb.sel = sel
+		total += len(sel)
+	}
+	if err := cancellationError(cancel); err != nil {
+		return 0, true, err
+	}
+	return total, true, nil
+}
+
+// canParallelColumnBatchFilter reports whether a parallel filter phase can
+// classify every filter column into per-worker GC-invisible denseIntColumns
+// and evaluate WHERE with SIMD columnbatch kernels without materializing the
+// shared 88-byte/row scalar columns.
+func (p *plan) canParallelColumnBatchFilter() bool {
+	if p == nil || p.where == nil || !p.where.isColumnBatchShape() {
+		return false
+	}
+	if p.requiresSQLDomainScan() || len(p.joins) != 0 || len(p.marks) != 0 || len(p.filterCols) == 0 {
+		return false
+	}
+	for _, c := range p.filterCols {
+		populate, skipScalar := p.columnBatchValueColMode(c)
+		if !populate || !skipScalar {
+			return false
+		}
+		for _, col := range p.columns {
+			if col.value == c {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (p *plan) isFilteredCountStar() bool {
+	if p == nil || !p.singleRow || p.grouped || p.where == nil ||
+		p.requiresSQLDomainScan() || len(p.joins) != 0 || len(p.marks) != 0 ||
+		len(p.lateCols) != 0 || len(p.numPaths) != 0 || len(p.columns) == 0 {
+		return false
+	}
+	for _, col := range p.columns {
+		if col.agg != aggCount || col.value >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *plan) emitCountStarResult(dst *Result, count int) error {
+	if p.hasLimit && p.limit == 0 {
+		return prepareResult(dst, p, 0)
+	}
+	if err := prepareResult(dst, p, 1); err != nil {
+		return err
+	}
+	cell := Cell{kind: TypeNumber, flag: cellInteger, word: uint64(count)}
+	for c := range p.columns {
+		if err := dst.admitResultCell(cell); err != nil {
+			return err
+		}
+		dst.Columns[c].Cells[0] = cell
+	}
+	return nil
+}
+
 // --- Vectorized SIMD single-row aggregation ---------------------------------
 
 // selectionShape reports whether selected is strictly ascending within
@@ -1291,6 +1378,19 @@ func minMaxInt64ColumnBatch(
 	}
 
 	if !found {
+		return true, nil
+	}
+	if acc.flags&aggFlagOverflow == 0 {
+		if err := acc.lease.reserve(budget, aggregateAccBaseBytes); err != nil {
+			return true, err
+		}
+		if acc.flags&aggFlagInlineExtreme == 0 ||
+			(kind == aggMin && extreme < acc.smallCoeff) ||
+			(kind == aggMax && extreme > acc.smallCoeff) {
+			acc.smallCoeff = extreme
+			acc.flags |= aggFlagInlineExtreme
+		}
+		acc.numN += totalCount
 		return true, nil
 	}
 	n, err := acc.number(budget)

@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"math"
 	"math/bits"
@@ -175,6 +176,8 @@ type fileColumnarScratch struct {
 	compactPostBuf []compactPostEntry
 	topN           columnarTopNHeap
 	workers     []fileColumnarWorker
+	mergeWG     sync.WaitGroup
+	mergeOKs    [64]bool
 	cachedNames []string
 	fallbackSeg store.Segment
 	rowJSON     []byte
@@ -4528,6 +4531,7 @@ func (p *plan) materializeSparseParts(
 }
 
 func mergeDenseWorkersParallel(
+	sc *fileColumnarScratch,
 	dst *columnarDenseTable,
 	ws []fileColumnarWorker,
 	workers int,
@@ -4638,10 +4642,8 @@ func mergeDenseWorkersParallel(
 		return mergeChunk(0, globalSpan)
 	}
 
-	var (
-		wg  sync.WaitGroup
-		oks [64]bool
-	)
+	wg := &sc.mergeWG
+	oks := &sc.mergeOKs
 	nParts := workers
 	if nParts > len(oks) {
 		nParts = len(oks)
@@ -4829,10 +4831,8 @@ func mergeCompactWorkersPartitioned(
 		return true
 	}
 
-	var (
-		wg  sync.WaitGroup
-		oks [16]bool
-	)
+	wg := &sc.mergeWG
+	oks := &sc.mergeOKs
 	for p := 1; p < numParts; p++ {
 		wg.Add(1)
 		go func(pi int) {
@@ -5866,6 +5866,199 @@ func (p *plan) tryAccumulateLocalDenseBatch(
 	return true, nil
 }
 
+func (p *plan) processColumnarGroupBatch(
+	sc *fileColumnarScratch,
+	compactShape columnarCompactShape,
+	b *columnbatch.Batch,
+	groups *columnarGroupTable,
+	dense *columnarDenseTable,
+	sparse *columnarSparseTable,
+	ld *columnarLocalDenseScratch,
+	pred *columnarPredScratch,
+	hashes *[]uint64,
+	aggOps *[]columnarAggOp,
+) error {
+	var sel []uint16
+	filtered := false
+	if p.where != nil {
+		var ok bool
+		sel, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, nil, pred)
+		if !ok {
+			return errColumnarNeedFallback
+		}
+		filtered = true
+		if len(sel) == 0 {
+			return nil
+		}
+	}
+
+	active := b.Rows
+	if filtered {
+		active = len(sel)
+	}
+
+	// Compact fast path: single int64/decimal group key + COUNT(*) / single SUM|AVG.
+	// Starts in direct-indexed dense mode (zero hashing, 8-16 B/group) and
+	// adaptively spills to flat open-addressed sparse hash table (16-24 B/slot)
+	// if observed key span exceeds columnarDenseMaxSpan.
+	if compactShape.eligible && !dense.spilled {
+		gCol := &b.Cols[compactShape.groupBatchSlot]
+		if gCol.Type == columnbatch.TypeInt64 || gCol.Type == columnbatch.TypeDecimal {
+			var vCol *columnbatch.Column
+			var kind columnarCompactKind
+			var valType columnbatch.ColType
+			var valScale int8
+			compatible := true
+			if compactShape.valBatchSlot < 0 {
+				kind = compactCountOnly
+			} else {
+				vCol = &b.Cols[compactShape.valBatchSlot]
+				valType = vCol.Type
+				valScale = vCol.Scale
+				if vCol.HasNulls() {
+					compatible = false
+				} else {
+					switch vCol.Type {
+					case columnbatch.TypeFloat64:
+						kind = compactCountSumF64
+					case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+						kind = compactCountSumI64
+					default:
+						compatible = false
+					}
+				}
+			}
+			if compatible {
+				if sparse.active {
+					compatible = sparse.kind == kind && sparse.keyType == gCol.Type && sparse.keyScale == gCol.Scale && sparse.valType == valType && sparse.valScale == valScale
+				} else {
+					compatible = dense.metaMatches(kind, gCol.Type, gCol.Scale, valType, valScale)
+				}
+			}
+			if compatible {
+				if !sparse.active {
+					dense.initMeta(kind, gCol.Type, gCol.Scale, valType, valScale)
+					var selForMinMax []uint16
+					if filtered {
+						selForMinMax = sel
+					}
+					mn, mx, nonNullCnt := columnbatch.MinMaxInt64(gCol, selForMinMax)
+					if nonNullCnt == 0 {
+						// Entire active batch has NULL group keys.
+						dense.active = true
+						if !accumulateDenseBatch(dense, gCol, vCol, sel, filtered, active) {
+							return errColumnarNeedFallback
+						}
+						return nil
+					}
+					if dense.ensureRange(mn, mx) {
+						if !accumulateDenseBatch(dense, gCol, vCol, sel, filtered, active) {
+							return errColumnarNeedFallback
+						}
+						return nil
+					}
+					// Range exceeds dense threshold: spill to flat sparse hash table.
+					dense.spillToSparse(sparse)
+				}
+				if !accumulateSparseBatch(sparse, gCol, vCol, sel, filtered, active) {
+					return errColumnarNeedFallback
+				}
+				return nil
+			}
+		}
+		// Incompatible batch (e.g. nullable value column): spill any accumulated compact state into groups.
+		if dense.active || dense.hasNull {
+			if !dense.spillToGroups(groups, p.columns, compactShape.valBatchSlot) {
+				return errColumnarNeedFallback
+			}
+		} else if sparse.active {
+			if !sparse.spillToGroups(groups, p.columns, compactShape.valBatchSlot) {
+				return errColumnarNeedFallback
+			}
+		}
+		dense.spilled = true
+	}
+
+	ops, opsOK := buildColumnarAggOps(*aggOps, p.columns, sc.valToBatch, sc.numToBatch, b)
+	*aggOps = ops
+	if !opsOK {
+		return errColumnarNeedFallback
+	}
+
+	// Per-batch local dense multi-key aggregation for low-cardinality keys
+	// (e.g. GROUP BY status, region with dictionary-encoded TypeBytes):
+	// accumulates all aggregates in L1-resident flat slot arrays and merges
+	// only the active slots into groups once at batch end.
+	if handled, err := p.tryAccumulateLocalDenseBatch(b, sc, groups, ld, hashes, ops, sel, filtered, active); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+
+	// Specialized fast path: single non-null int64/decimal group key
+	// (e.g. GROUP BY customer_id with multiple aggregates or MIN/MAX).
+	if len(p.groupCols) == 1 {
+		gSlot := sc.valToBatch[p.groupCols[0]]
+		if gSlot >= 0 {
+			gCol := &b.Cols[gSlot]
+			if (gCol.Type == columnbatch.TypeInt64 || gCol.Type == columnbatch.TypeDecimal) && !gCol.HasNulls() {
+				i64 := gCol.I64
+				colType := gCol.Type
+				scale := gCol.Scale
+				for idx := 0; idx < active; idx++ {
+					row := idx
+					if filtered {
+						row = int(sel[idx])
+					}
+					gIdx := groups.findOrInsertInt64(i64[row], colType, scale, p.columns)
+					aggs := groups.aggs[groups.entries[gIdx].aggStart:]
+					if !applyColumnarAggOps(aggs, ops, b, row) {
+						return errColumnarNeedFallback
+					}
+				}
+				return nil
+			}
+		}
+	}
+
+	h := *hashes
+	if cap(h) < active {
+		h = make([]uint64, active)
+	} else {
+		h = h[:active]
+	}
+	clear(h)
+	for _, vc := range p.groupCols {
+		slot := sc.valToBatch[vc]
+		if slot < 0 {
+			continue
+		}
+		col := &b.Cols[slot]
+		if col.Type == columnbatch.TypeDynamic {
+			return errColumnarNeedFallback
+		}
+		if filtered {
+			h = columnbatch.HashColumn64(col, sel, h)
+		} else {
+			h = columnbatch.HashColumn64(col, nil, h)
+		}
+	}
+	*hashes = h
+
+	for idx := 0; idx < active; idx++ {
+		row := idx
+		if filtered {
+			row = int(sel[idx])
+		}
+		gIdx := groups.findOrInsert(h[idx], b, p.groupCols, sc.valToBatch, p.columns, row)
+		aggs := groups.aggs[groups.entries[gIdx].aggStart:]
+		if !applyColumnarAggOps(aggs, ops, b, row) {
+			return errColumnarNeedFallback
+		}
+	}
+	return nil
+}
+
 func (p *plan) runFileColumnarGroupedAgg(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -5878,197 +6071,6 @@ func (p *plan) runFileColumnarGroupedAgg(
 	sc.sparse.reset()
 
 	compactShape := p.analyzeCompactGroupShape(sc)
-
-	processBatch := func(
-		b *columnbatch.Batch,
-		groups *columnarGroupTable,
-		dense *columnarDenseTable,
-		sparse *columnarSparseTable,
-		ld *columnarLocalDenseScratch,
-		pred *columnarPredScratch,
-		hashes *[]uint64,
-		aggOps *[]columnarAggOp,
-	) error {
-		var sel []uint16
-		filtered := false
-		if p.where != nil {
-			var ok bool
-			sel, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, nil, pred)
-			if !ok {
-				return errColumnarNeedFallback
-			}
-			filtered = true
-			if len(sel) == 0 {
-				return nil
-			}
-		}
-
-		active := b.Rows
-		if filtered {
-			active = len(sel)
-		}
-
-		// Compact fast path: single int64/decimal group key + COUNT(*) / single SUM|AVG.
-		// Starts in direct-indexed dense mode (zero hashing, 8-16 B/group) and
-		// adaptively spills to flat open-addressed sparse hash table (16-24 B/slot)
-		// if observed key span exceeds columnarDenseMaxSpan.
-		if compactShape.eligible && !dense.spilled {
-			gCol := &b.Cols[compactShape.groupBatchSlot]
-			if gCol.Type == columnbatch.TypeInt64 || gCol.Type == columnbatch.TypeDecimal {
-				var vCol *columnbatch.Column
-				var kind columnarCompactKind
-				var valType columnbatch.ColType
-				var valScale int8
-				compatible := true
-				if compactShape.valBatchSlot < 0 {
-					kind = compactCountOnly
-				} else {
-					vCol = &b.Cols[compactShape.valBatchSlot]
-					valType = vCol.Type
-					valScale = vCol.Scale
-					if vCol.HasNulls() {
-						compatible = false
-					} else {
-						switch vCol.Type {
-						case columnbatch.TypeFloat64:
-							kind = compactCountSumF64
-						case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-							kind = compactCountSumI64
-						default:
-							compatible = false
-						}
-					}
-				}
-				if compatible {
-					if sparse.active {
-						compatible = sparse.kind == kind && sparse.keyType == gCol.Type && sparse.keyScale == gCol.Scale && sparse.valType == valType && sparse.valScale == valScale
-					} else {
-						compatible = dense.metaMatches(kind, gCol.Type, gCol.Scale, valType, valScale)
-					}
-				}
-				if compatible {
-					if !sparse.active {
-						dense.initMeta(kind, gCol.Type, gCol.Scale, valType, valScale)
-						var selForMinMax []uint16
-						if filtered {
-							selForMinMax = sel
-						}
-						mn, mx, nonNullCnt := columnbatch.MinMaxInt64(gCol, selForMinMax)
-						if nonNullCnt == 0 {
-							// Entire active batch has NULL group keys.
-							dense.active = true
-							if !accumulateDenseBatch(dense, gCol, vCol, sel, filtered, active) {
-								return errColumnarNeedFallback
-							}
-							return nil
-						}
-						if dense.ensureRange(mn, mx) {
-							if !accumulateDenseBatch(dense, gCol, vCol, sel, filtered, active) {
-								return errColumnarNeedFallback
-							}
-							return nil
-						}
-						// Range exceeds dense threshold: spill to flat sparse hash table.
-						dense.spillToSparse(sparse)
-					}
-					if !accumulateSparseBatch(sparse, gCol, vCol, sel, filtered, active) {
-						return errColumnarNeedFallback
-					}
-					return nil
-				}
-			}
-			// Incompatible batch (e.g. nullable value column): spill any accumulated compact state into groups.
-			if dense.active || dense.hasNull {
-				if !dense.spillToGroups(groups, p.columns, compactShape.valBatchSlot) {
-					return errColumnarNeedFallback
-				}
-			} else if sparse.active {
-				if !sparse.spillToGroups(groups, p.columns, compactShape.valBatchSlot) {
-					return errColumnarNeedFallback
-				}
-			}
-			dense.spilled = true
-		}
-
-		ops, opsOK := buildColumnarAggOps(*aggOps, p.columns, sc.valToBatch, sc.numToBatch, b)
-		*aggOps = ops
-		if !opsOK {
-			return errColumnarNeedFallback
-		}
-
-		// Per-batch local dense multi-key aggregation for low-cardinality keys
-		// (e.g. GROUP BY status, region with dictionary-encoded TypeBytes):
-		// accumulates all aggregates in L1-resident flat slot arrays and merges
-		// only the active slots into groups once at batch end.
-		if handled, err := p.tryAccumulateLocalDenseBatch(b, sc, groups, ld, hashes, ops, sel, filtered, active); err != nil {
-			return err
-		} else if handled {
-			return nil
-		}
-
-		// Specialized fast path: single non-null int64/decimal group key
-		// (e.g. GROUP BY customer_id with multiple aggregates or MIN/MAX).
-		if len(p.groupCols) == 1 {
-			gSlot := sc.valToBatch[p.groupCols[0]]
-			if gSlot >= 0 {
-				gCol := &b.Cols[gSlot]
-				if (gCol.Type == columnbatch.TypeInt64 || gCol.Type == columnbatch.TypeDecimal) && !gCol.HasNulls() {
-					i64 := gCol.I64
-					colType := gCol.Type
-					scale := gCol.Scale
-					for idx := 0; idx < active; idx++ {
-						row := idx
-						if filtered {
-							row = int(sel[idx])
-						}
-						gIdx := groups.findOrInsertInt64(i64[row], colType, scale, p.columns)
-						aggs := groups.aggs[groups.entries[gIdx].aggStart:]
-						if !applyColumnarAggOps(aggs, ops, b, row) {
-							return errColumnarNeedFallback
-						}
-					}
-					return nil
-				}
-			}
-		}
-
-		h := *hashes
-		if cap(h) < active {
-			h = make([]uint64, active)
-		} else {
-			h = h[:active]
-		}
-		clear(h)
-		for _, vc := range p.groupCols {
-			slot := sc.valToBatch[vc]
-			if slot < 0 {
-				continue
-			}
-			col := &b.Cols[slot]
-			if col.Type == columnbatch.TypeDynamic {
-				return errColumnarNeedFallback
-			}
-			if filtered {
-				h = columnbatch.HashColumn64(col, sel, h)
-			} else {
-				h = columnbatch.HashColumn64(col, nil, h)
-			}
-		}
-		*hashes = h
-
-		for idx := 0; idx < active; idx++ {
-			row := idx
-			if filtered {
-				row = int(sel[idx])
-			}
-			gIdx := groups.findOrInsert(h[idx], b, p.groupCols, sc.valToBatch, p.columns, row)
-			aggs := groups.aggs[groups.entries[gIdx].aggStart:]
-			if !applyColumnarAggOps(aggs, ops, b, row) {
-				return errColumnarNeedFallback
-			}
-		}
-		return nil
-	}
 
 	var rowsScanned uint64
 	var batches uint64
@@ -6102,7 +6104,7 @@ func (p *plan) runFileColumnarGroupedAgg(
 			if b.Rows > peakRows {
 				peakRows = b.Rows
 			}
-			return processBatch(b, &sc.groups, &sc.dense, &sc.sparse, &sc.localDense, &sc.pred, &sc.hashes, &sc.aggOps)
+			return p.processColumnarGroupBatch(sc, compactShape, b, &sc.groups, &sc.dense, &sc.sparse, &sc.localDense, &sc.pred, &sc.hashes, &sc.aggOps)
 		})
 		if errors.Is(scanErr, errColumnarNeedFallback) {
 			return false, nil
@@ -6154,7 +6156,7 @@ func (p *plan) runFileColumnarGroupedAgg(
 			if b.Rows > ww.peakRows {
 				ww.peakRows = b.Rows
 			}
-			return processBatch(b, &ww.groups, &ww.dense, &ww.sparse, &ww.localDense, &ww.pred, &ww.hashes, &ww.aggOps)
+			return p.processColumnarGroupBatch(sc, compactShape, b, &ww.groups, &ww.dense, &ww.sparse, &ww.localDense, &ww.pred, &ww.hashes, &ww.aggOps)
 		})
 		if errors.Is(scanErr, errColumnarNeedFallback) {
 			return false, nil
@@ -6233,7 +6235,7 @@ func (p *plan) runFileColumnarGroupedAgg(
 				if hasRange {
 					globalSpan = int(uint64(globalMax)-uint64(globalMin)) + 1
 				}
-				if !mergeDenseWorkersParallel(&sc.dense, ws, workers, kind, keyType, keyScale, valType, valScale, globalMin, globalSpan) {
+				if !mergeDenseWorkersParallel(sc, &sc.dense, ws, workers, kind, keyType, keyScale, valType, valScale, globalMin, globalSpan) {
 					return false, nil
 				}
 				if err := p.materializeDenseGroups(e, sc, &sc.dense, compactShape.valBatchSlot); err != nil {
@@ -6283,10 +6285,8 @@ func (p *plan) runFileColumnarGroupedAgg(
 			for pi := 0; pi < numParts; pi++ {
 				parts[pi].reset()
 			}
-			var (
-				wg  sync.WaitGroup
-				oks [16]bool
-			)
+			wg := &sc.mergeWG
+			oks := &sc.mergeOKs
 			mergePart := func(pi int) bool {
 				dst := &parts[pi]
 				for w := 0; w < workers; w++ {
@@ -6351,7 +6351,7 @@ func (p *plan) runFileColumnarGroupedAgg(
 		sc.groupOrder[i] = i
 	}
 	if len(p.order) > 0 && numGroups > 1 {
-		slices.SortFunc(sc.groupOrder, func(a, b int) int {
+		cmpGroup := func(a, b int) int {
 			ea := &sc.groups.entries[a]
 			eb := &sc.groups.entries[b]
 			for _, o := range p.order {
@@ -6361,8 +6361,13 @@ func (p *plan) runFileColumnarGroupedAgg(
 					return c
 				}
 			}
-			return 0
-		})
+			return cmp.Compare(a, b)
+		}
+		if p.hasLimit && p.limit < numGroups {
+			sc.groupOrder = topNFunc(sc.groupOrder, p.limit, cmpGroup)
+		} else {
+			slices.SortFunc(sc.groupOrder, cmpGroup)
+		}
 	}
 
 	outRows := numGroups

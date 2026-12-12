@@ -306,8 +306,11 @@ func TestBinarySpillCodecRoundTripAndCorruption(t *testing.T) {
 		if err != nil || string(c2.JSON()) != "999999999999999999999999999999" {
 			t.Fatalf("big sum after spill = %s (%v)", c2.JSON(), err)
 		}
-		if got.accs[3].num == nil || got.accs[3].num.extreme.ival != -17 {
-			t.Fatalf("min extreme after spill = %+v", got.accs[3].num)
+		if got.accs[3].num != nil {
+			t.Fatalf("expected inline int64 min extreme to decode without allocating numberAcc")
+		}
+		if c3 := got.accs[3].extremeCell(); string(c3.JSON()) != "-17" {
+			t.Fatalf("min extreme after spill = %s, want -17", c3.JSON())
 		}
 	})
 

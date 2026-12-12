@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 )
@@ -50,19 +51,25 @@ type scanWorker struct {
 	addresses []store.Location // snapshot: a compacted candidate's addresses
 	masks     []store.Mask     // snapshot: the live universe to expand from
 
-	cache    store.ShapeCache
-	raws     [][]vibejson.RawValue
-	locs     []store.Location
-	text     []byte
-	eval     evalScratch
-	selected []int
-	work     *heapWorkBudget
-	cancel   *CancelFlag
+	cache        store.ShapeCache
+	raws         [][]vibejson.RawValue
+	locs         []store.Location
+	text         []byte
+	eval         evalScratch
+	selected     []int
+	denseCols    []denseIntColumn
+	cbSel        []uint16
+	fallbackCols [][]scalar
+	work         *heapWorkBudget
+	cancel       *CancelFlag
 	// lo and hi are this worker's half-open range of scan row ordinals;
 	// maskLo and maskHi are the live-mask window covering it, for a snapshot
 	// scan that has to expand its own addresses.
 	lo, hi         int
 	maskLo, maskHi int
+	matchCount     int
+	useDenseFilter bool
+	countOnly      bool
 	err            error
 }
 
@@ -237,11 +244,21 @@ func (sw *scanWorker) release() {
 		clear(sw.raws[i])
 		sw.raws[i] = sw.raws[i][:0]
 	}
+	for i := range sw.fallbackCols {
+		clear(sw.fallbackCols[i])
+		sw.fallbackCols[i] = sw.fallbackCols[i][:0]
+	}
+	for i := range sw.denseCols {
+		sw.denseCols[i].valid = false
+	}
 	sw.plan, sw.ctx = nil, nil
 	sw.snapshot = store.Snapshot{}
 	sw.rows, sw.addresses, sw.masks = nil, nil, nil
 	sw.work = nil
 	sw.cancel = nil
+	sw.useDenseFilter = false
+	sw.countOnly = false
+	sw.matchCount = 0
 	sw.eval.setWork(nil)
 }
 
@@ -268,12 +285,18 @@ func (w *Workspace) identityRows(n int) []int {
 
 // sizeFilterColumns pre-sizes the shared filter columns to the scan, so workers
 // write into their own row ranges instead of appending — appending is what would
-// make the shared column a race.
-func (ctx *execCtx) sizeFilterColumns(p *plan, w *Workspace) {
+// make the shared column a race. When useDenseFilter is true, workers classify
+// filter-only int64 columns into per-worker denseIntColumns instead of touching
+// ctx.values.
+func (ctx *execCtx) sizeFilterColumns(p *plan, w *Workspace, useDenseFilter bool) {
 	w.raws = resize(w.raws, len(p.valuePaths))
 	ctx.values = resize(ctx.values, len(p.valuePaths))
 	for _, c := range p.filterCols {
-		ctx.values[c] = resize(ctx.values[c], ctx.rows)
+		if useDenseFilter {
+			ctx.values[c] = ctx.values[c][:0]
+		} else {
+			ctx.values[c] = resize(ctx.values[c], ctx.rows)
+		}
 		ctx.invalidateDenseCol(c)
 	}
 }
@@ -281,14 +304,55 @@ func (ctx *execCtx) sizeFilterColumns(p *plan, w *Workspace) {
 // selectSegmentParallel runs the filter phase over a Segment across workers and
 // returns the merged selection.
 func (p *plan) selectSegmentParallel(ctx *execCtx, w *Workspace, rows []int, workers int) ([]int, error) {
-	ctx.sizeFilterColumns(p, w)
+	useDense := p.canParallelColumnBatchFilter()
+	ctx.sizeFilterColumns(p, w, useDense)
 	pool := w.scanPoolFor(workers)
 	scan := pool.split(ctx.rows, workers)
 	for i := range scan {
 		scan[i].plan, scan[i].ctx, scan[i].rows = p, ctx, rows
+		scan[i].useDenseFilter = useDense
+		scan[i].countOnly = false
 	}
 	w.bindScanWorkers(scan)
 	return p.start(w, pool, scan)
+}
+
+func (p *plan) countSegmentParallel(ctx *execCtx, w *Workspace, rows []int, workers int) (int, error) {
+	useDense := p.canParallelColumnBatchFilter()
+	ctx.sizeFilterColumns(p, w, useDense)
+	pool := w.scanPoolFor(workers)
+	scan := pool.split(ctx.rows, workers)
+	for i := range scan {
+		scan[i].plan, scan[i].ctx, scan[i].rows = p, ctx, rows
+		scan[i].useDenseFilter = useDense
+		scan[i].countOnly = true
+		scan[i].matchCount = 0
+	}
+	w.bindScanWorkers(scan)
+	return p.startCount(pool, scan)
+}
+
+func (p *plan) startCount(pool *scanPool, scan []scanWorker) (int, error) {
+	pool.done.Add(len(scan) - 1)
+	for i := 1; i < len(scan); i++ {
+		pool.wake[i] <- struct{}{}
+	}
+	scan[0].filter()
+	pool.done.Wait()
+
+	total := 0
+	var err error
+	for i := range scan {
+		if scan[i].err != nil && err == nil {
+			err = scan[i].err
+		}
+		total += scan[i].matchCount
+		scan[i].release()
+	}
+	if err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 // bindScanWorkers gives each worker in this execution's share its own join
@@ -329,6 +393,7 @@ func (sw *scanWorker) filterSegment() {
 	p, ctx, rows := sw.plan, sw.ctx, sw.rows
 	sw.err = nil
 	sw.selected = sw.selected[:0]
+	sw.matchCount = 0
 	if err := cancellationError(sw.cancel); err != nil {
 		sw.err = err
 		return
@@ -354,12 +419,20 @@ func (sw *scanWorker) filterSegment() {
 			return
 		}
 		sw.raws[c] = raws
-		escaped, err := escapedTextBytesCancelable(raws, sw.cancel)
-		if err != nil {
-			sw.err = err
-			return
+		if !sw.useDenseFilter {
+			escaped, err := escapedTextBytesCancelable(raws, sw.cancel)
+			if err != nil {
+				sw.err = err
+				return
+			}
+			textNeed += escaped
 		}
-		textNeed += escaped
+	}
+	if sw.useDenseFilter {
+		if err := sw.classifyAndSelectDense(p); err != nil {
+			sw.err = err
+		}
+		return
 	}
 	if err := sw.classifyAndSelect(p, ctx, textNeed); err != nil {
 		sw.err = err
@@ -373,7 +446,8 @@ func (sw *scanWorker) filterSegment() {
 // so building the addresses is parallel too rather than a serial pass over the
 // whole collection performed only to enable one.
 func (p *plan) selectSnapshotParallel(ctx *execCtx, w *Workspace, snapshot store.Snapshot, compact bool, workers int) ([]int, bool, error) {
-	ctx.sizeFilterColumns(p, w)
+	useDense := p.canParallelColumnBatchFilter()
+	ctx.sizeFilterColumns(p, w, useDense)
 	pool := w.scanPoolFor(workers)
 	scan := pool.split(ctx.rows, workers)
 	var masks []store.Mask
@@ -387,21 +461,49 @@ func (p *plan) selectSnapshotParallel(ctx *execCtx, w *Workspace, snapshot store
 		}
 		masks = w.liveMasks
 		if !assignMaskSpans(scan, masks) {
-			// The live universe and the scan disagree about how many rows
-			// exist, which can only mean the snapshot changed shape underneath
-			// this execution. Decline rather than address rows through a map
-			// that is no longer true of them; the serial path reads the
-			// collection the same way it always did.
 			return nil, false, nil
 		}
 	}
 	for i := range scan {
 		scan[i].plan, scan[i].ctx = p, ctx
 		scan[i].snapshot, scan[i].addresses, scan[i].masks = snapshot, w.storeRows, masks
+		scan[i].useDenseFilter = useDense
+		scan[i].countOnly = false
 	}
 	w.bindScanWorkers(scan)
 	selected, err := p.start(w, pool, scan)
 	return selected, err == nil, err
+}
+
+func (p *plan) countSnapshotParallel(ctx *execCtx, w *Workspace, snapshot store.Snapshot, compact bool, workers int) (int, bool, error) {
+	useDense := p.canParallelColumnBatchFilter()
+	ctx.sizeFilterColumns(p, w, useDense)
+	pool := w.scanPoolFor(workers)
+	scan := pool.split(ctx.rows, workers)
+	var masks []store.Mask
+	if !compact {
+		if err := w.checkCanceled(); err != nil {
+			return 0, false, err
+		}
+		w.liveMasks = snapshot.AppendLiveMasks(w.liveMasks[:0])
+		if err := w.checkCanceled(); err != nil {
+			return 0, false, err
+		}
+		masks = w.liveMasks
+		if !assignMaskSpans(scan, masks) {
+			return 0, false, nil
+		}
+	}
+	for i := range scan {
+		scan[i].plan, scan[i].ctx = p, ctx
+		scan[i].snapshot, scan[i].addresses, scan[i].masks = snapshot, w.storeRows, masks
+		scan[i].useDenseFilter = useDense
+		scan[i].countOnly = true
+		scan[i].matchCount = 0
+	}
+	w.bindScanWorkers(scan)
+	total, err := p.startCount(pool, scan)
+	return total, err == nil, err
 }
 
 // assignMaskSpans gives each worker the mask range covering its row range,
@@ -427,6 +529,7 @@ func (sw *scanWorker) filterSnapshot() {
 	p, ctx, snapshot, masks := sw.plan, sw.ctx, sw.snapshot, sw.masks
 	sw.err = nil
 	sw.selected = sw.selected[:0]
+	sw.matchCount = 0
 	if err := cancellationError(sw.cancel); err != nil {
 		sw.err = err
 		return
@@ -460,12 +563,20 @@ func (sw *scanWorker) filterSnapshot() {
 			return
 		}
 		sw.raws[c] = raws
-		escaped, err := escapedTextBytesCancelable(raws, sw.cancel)
-		if err != nil {
-			sw.err = err
-			return
+		if !sw.useDenseFilter {
+			escaped, err := escapedTextBytesCancelable(raws, sw.cancel)
+			if err != nil {
+				sw.err = err
+				return
+			}
+			textNeed += escaped
 		}
-		textNeed += escaped
+	}
+	if sw.useDenseFilter {
+		if err := sw.classifyAndSelectDense(p); err != nil {
+			sw.err = err
+		}
+		return
 	}
 	if err := sw.classifyAndSelect(p, ctx, textNeed); err != nil {
 		sw.err = err
@@ -487,6 +598,126 @@ func expandMasks(dst []store.Location, masks []store.Mask, cancel *CancelFlag) (
 		}
 	}
 	return dst, cancellationError(cancel)
+}
+
+// classifyAndSelectDense classifies filter-only columns into per-worker
+// GC-invisible denseIntColumns and runs columnbatch SIMD filter kernels in
+// L1-resident MaxBatchRows chunks. If any worker observes a non-int64 value,
+// it seamlessly falls back to local scalar evaluation for its slice without
+// touching shared ctx.values.
+func (sw *scanWorker) classifyAndSelectDense(p *plan) error {
+	spanLen := sw.hi - sw.lo
+	if spanLen <= 0 {
+		return cancellationError(sw.cancel)
+	}
+	sw.denseCols = resize(sw.denseCols, len(p.valuePaths))
+	allDense := true
+	for _, c := range p.filterCols {
+		dense, ok, err := classifyDenseIntColumn(sw.denseCols[c], sw.raws[c], sw.cancel)
+		sw.denseCols[c] = dense
+		if err != nil {
+			return err
+		}
+		if !ok {
+			allDense = false
+			break
+		}
+	}
+	if allDense && p.where.canColumnBatchFilter(sw.denseCols, 0) {
+		if cap(sw.cbSel) < columnbatch.MaxBatchRows {
+			sw.cbSel = make([]uint16, 0, columnbatch.MaxBatchRows)
+		}
+		if sw.countOnly {
+			total := 0
+			for chunkLo := 0; chunkLo < spanLen; chunkLo += columnbatch.MaxBatchRows {
+				if err := cancellationError(sw.cancel); err != nil {
+					return err
+				}
+				chunkHi := min(chunkLo+columnbatch.MaxBatchRows, spanLen)
+				sel := p.where.evalColumnBatchChunk(sw.denseCols, chunkLo, chunkHi, nil, sw.cbSel[:0])
+				sw.cbSel = sel
+				total += len(sel)
+			}
+			sw.matchCount = total
+			return cancellationError(sw.cancel)
+		}
+		base := sw.lo
+		for chunkLo := 0; chunkLo < spanLen; chunkLo += columnbatch.MaxBatchRows {
+			if err := cancellationError(sw.cancel); err != nil {
+				return err
+			}
+			chunkHi := min(chunkLo+columnbatch.MaxBatchRows, spanLen)
+			sel := p.where.evalColumnBatchChunk(sw.denseCols, chunkLo, chunkHi, nil, sw.cbSel[:0])
+			sw.cbSel = sel
+			off := base + chunkLo
+			for _, r := range sel {
+				sw.selected = append(sw.selected, off+int(r))
+			}
+		}
+		return cancellationError(sw.cancel)
+	}
+	return sw.classifyAndSelectLocalFallback(p, spanLen)
+}
+
+func (sw *scanWorker) classifyAndSelectLocalFallback(p *plan, spanLen int) error {
+	textNeed := 0
+	for _, c := range p.filterCols {
+		escaped, err := escapedTextBytesCancelable(sw.raws[c], sw.cancel)
+		if err != nil {
+			return err
+		}
+		textNeed += escaped
+	}
+	sw.text = sw.text[:0]
+	if sw.work != nil {
+		if err := sw.work.admitDecodedText(textNeed); err != nil {
+			return err
+		}
+	}
+	if cap(sw.text) < textNeed {
+		sw.text = make([]byte, 0, growCap(cap(sw.text), textNeed))
+	}
+	sw.fallbackCols = resize(sw.fallbackCols, len(p.valuePaths))
+	for _, c := range p.filterCols {
+		col := resize(sw.fallbackCols[c], spanLen)
+		for j, r := range sw.raws[c] {
+			if sw.cancel != nil {
+				if err := cancellationCheckpoint(sw.cancel, j); err != nil {
+					sw.fallbackCols[c] = col
+					return err
+				}
+			}
+			col[j] = classifyRawInto(r, &sw.text)
+		}
+		sw.fallbackCols[c] = col
+	}
+	if sw.countOnly {
+		total := 0
+		for row := 0; row < spanLen; row++ {
+			if sw.cancel != nil {
+				if err := cancellationCheckpoint(sw.cancel, row); err != nil {
+					return err
+				}
+			}
+			if p.where.eval(sw.fallbackCols, row, &sw.eval) {
+				total++
+			}
+		}
+		sw.matchCount = total
+		return sw.eval.firstError()
+	}
+	base := sw.lo
+	for row := 0; row < spanLen; row++ {
+		if sw.cancel != nil {
+			if err := cancellationCheckpoint(sw.cancel, row); err != nil {
+				return err
+			}
+		}
+		if p.where.eval(sw.fallbackCols, row, &sw.eval) {
+			sw.selected = append(sw.selected, base+row)
+		}
+	}
+	return sw.eval.firstError()
 }
 
 // classifyAndSelect is the half of a worker's job that does not depend on where
@@ -520,6 +751,16 @@ func (sw *scanWorker) classifyAndSelect(p *plan, ctx *execCtx, textNeed int) err
 		); err != nil {
 			return err
 		}
+		if sw.countOnly {
+			total := 0
+			for row := sw.lo; row < sw.hi; row++ {
+				if p.where.eval(ctx.values, row, &sw.eval) {
+					total++
+				}
+			}
+			sw.matchCount = total
+			return sw.eval.firstError()
+		}
 		if out, ok := p.where.selectSpan(sw.selected, ctx.values, sw.lo, sw.hi); ok {
 			sw.selected = out
 			return nil
@@ -549,6 +790,19 @@ func (sw *scanWorker) classifyAndSelect(p *plan, ctx *execCtx, textNeed int) err
 		ctx.values, sw.eval.correlations, sw.lo, sw.hi, sw.cancel,
 	); err != nil {
 		return err
+	}
+	if sw.countOnly {
+		total := 0
+		for row := sw.lo; row < sw.hi; row++ {
+			if err := cancellationCheckpoint(sw.cancel, row); err != nil {
+				return err
+			}
+			if p.where.eval(ctx.values, row, &sw.eval) {
+				total++
+			}
+		}
+		sw.matchCount = total
+		return sw.eval.firstError()
 	}
 	var err error
 	sw.selected, err = selectSpanCancelable(

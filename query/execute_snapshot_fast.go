@@ -1,6 +1,7 @@
 package query
 
 import (
+	"cmp"
 	"math/bits"
 	"slices"
 
@@ -302,14 +303,27 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 		w.groupOrder[i] = i
 	}
 	if len(p.order) != 0 {
-		if err := w.checkCanceled(); err != nil {
-			return true, err
-		}
-		slices.SortStableFunc(w.groupOrder, func(a, b int) int {
-			return p.compareGroups(gs.scalars[a:a+1], gs.scalars[b:b+1])
-		})
-		if err := w.checkCanceled(); err != nil {
-			return true, err
+		if p.hasLimit && p.limit < groupCount {
+			var topErr error
+			w.groupOrder, topErr = topNFuncCancelable(w.groupOrder, p.limit, w.cancel, func(a, b int) int {
+				if c := p.compareGroups(gs.scalars[a:a+1], gs.scalars[b:b+1]); c != 0 {
+					return c
+				}
+				return cmp.Compare(a, b)
+			})
+			if topErr != nil {
+				return true, topErr
+			}
+		} else {
+			if err := w.checkCanceled(); err != nil {
+				return true, err
+			}
+			slices.SortStableFunc(w.groupOrder, func(a, b int) int {
+				return p.compareGroups(gs.scalars[a:a+1], gs.scalars[b:b+1])
+			})
+			if err := w.checkCanceled(); err != nil {
+				return true, err
+			}
 		}
 	}
 	if p.hasLimit && len(w.groupOrder) > p.limit {
