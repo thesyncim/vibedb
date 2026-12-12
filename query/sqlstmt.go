@@ -1168,6 +1168,22 @@ func (s *Statement) RunIntermediateInto(
 		return Cursor{}, 0, err
 	}
 
+	if s.distinctOn != nil {
+		d := s.distinctOn
+		if err = d.frame.begin(e.Options); err != nil {
+			d.resetExecution(s.names)
+			return Cursor{}, 0, err
+		}
+		return s.runDistinctOnIntoFrame(e, src, args, &d.frame, true)
+	}
+	if s.extAgg != nil {
+		ext := s.extAgg
+		if err = ext.frame.begin(e.Options); err != nil {
+			ext.resetExecution()
+			return Cursor{}, 0, err
+		}
+		return s.runExtAggIntoFrame(e, src, args, &ext.frame, true)
+	}
 	if s.nested == nil {
 		e.Result.beginRootIntermediate(nil, limit)
 		defer e.Result.endRootIntermediate()
@@ -1296,6 +1312,14 @@ func (s *Statement) runIntoFrameMode(
 		return Cursor{}, fmt.Errorf(
 			"query: statement has %d placeholder(s) and %d argument(s) were bound",
 			s.params, len(args))
+	}
+	if s.distinctOn != nil {
+		cur, _, err := s.runDistinctOnIntoFrame(e, src, args, frame, false)
+		return cur, err
+	}
+	if s.extAgg != nil {
+		cur, _, err := s.runExtAggIntoFrame(e, src, args, frame, false)
+		return cur, err
 	}
 	if set := s.setSQL(); set != nil {
 		if s.nested.ownsCTEs && s.nested.ctes != nil {

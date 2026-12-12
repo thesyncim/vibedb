@@ -529,10 +529,10 @@ func TestColumnBatchAccumulateNonAscendingAndDuplicateSelection(t *testing.T) {
 			if got := string(sumCell.JSON()); got != tc.wantSum {
 				t.Fatalf("SUM = %s, want %s", got, tc.wantSum)
 			}
-			if got := string(cellFromScalar(accs[1].num.extreme).JSON()); got != tc.wantMin {
+			if got := string(accs[1].extremeCell().JSON()); got != tc.wantMin {
 				t.Fatalf("MIN = %s, want %s", got, tc.wantMin)
 			}
-			if got := string(cellFromScalar(accs[2].num.extreme).JSON()); got != tc.wantMax {
+			if got := string(accs[2].extremeCell().JSON()); got != tc.wantMax {
 				t.Fatalf("MAX = %s, want %s", got, tc.wantMax)
 			}
 			if got := accs[3].count; got != tc.wantCnt {

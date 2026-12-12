@@ -2,7 +2,9 @@ package query
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
+	"hash/maphash"
 	"math/bits"
 	"slices"
 
@@ -677,11 +679,44 @@ func (p *plan) runInto(dst *Result, s *store.Segment, w *Workspace, workers int)
 		if p.singleRow && !p.grouped && !p.requiresSQLDomainScan() && len(p.joins) == 0 && (compact || candidates == nil) {
 			return p.runAggregateDenseInto(dst, ctx, w)
 		}
+		if p.grouped && !p.requiresSQLDomainScan() && len(p.joins) == 0 && (compact || candidates == nil) {
+			return p.runGroupedMode(dst, ctx, nil, true, w)
+		}
 		selected, err := p.selectRows(ctx, candidates, compact, w)
 		if err != nil {
 			return err
 		}
 		return p.emit(dst, ctx, selected, w)
+	}
+	if p.isFilteredCountStar() && (compact || candidates == nil) {
+		n := scanWorkerCount(ctx.rows, workers)
+		if n > 1 && len(p.filterCols) > 0 {
+			rows := sourceRows
+			if !compact {
+				rows = w.identityRows(ctx.rows)
+			}
+			count, err := p.countSegmentParallel(ctx, w, rows, n)
+			if err != nil {
+				return err
+			}
+			return p.emitCountStarResult(dst, count)
+		}
+		if err := ctx.extractValues(p, p.filterCols, sourceRows, compact, &w.text, w); err != nil {
+			return err
+		}
+		if count, ok, err := p.where.countSpanColumnBatch(ctx, 0, ctx.rows, w.cancel); err != nil {
+			return err
+		} else if ok {
+			return p.emitCountStarResult(dst, count)
+		}
+		selected, err := p.selectRows(ctx, candidates, compact, w)
+		if err != nil {
+			return err
+		}
+		if err := w.eval.firstError(); err != nil {
+			return err
+		}
+		return p.emitCountStarResult(dst, len(selected))
 	}
 	selected, err := p.filterSegmentRows(ctx, w, candidates, sourceRows, compact, workers)
 	if err != nil {
@@ -944,6 +979,14 @@ func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, ca
 		if err := ctx.extractSnapshotNums(p, snapshot, w.storeRows, compact, w); err != nil {
 			return err
 		}
+		if !p.requiresSQLDomainScan() && len(p.joins) == 0 {
+			if p.singleRow && !p.grouped {
+				return p.runAggregateDenseInto(dst, ctx, w)
+			}
+			if p.grouped {
+				return p.runGroupedMode(dst, ctx, nil, true, w)
+			}
+		}
 		selected, err := p.selectRows(ctx, nil, compact, w)
 		if err != nil {
 			return err
@@ -1002,6 +1045,32 @@ func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, ca
 			return err
 		}
 	} else {
+		if p.isFilteredCountStar() {
+			if n := scanWorkerCount(ctx.rows, workers); n > 1 && len(p.filterCols) > 0 {
+				if count, ok, cerr := p.countSnapshotParallel(ctx, w, snapshot, compact, n); cerr != nil {
+					return cerr
+				} else if ok {
+					return p.emitCountStarResult(dst, count)
+				}
+			} else {
+				if err := ctx.extractSnapshotValues(p, snapshot, p.filterCols, w.storeRows, compact, &w.text, w); err != nil {
+					return err
+				}
+				if count, ok, cerr := p.where.countSpanColumnBatch(ctx, 0, ctx.rows, w.cancel); cerr != nil {
+					return cerr
+				} else if ok {
+					return p.emitCountStarResult(dst, count)
+				}
+				selected, err = p.selectRows(ctx, nil, compact, w)
+				if err != nil {
+					return err
+				}
+				if err := w.eval.firstError(); err != nil {
+					return err
+				}
+				return p.emitCountStarResult(dst, len(selected))
+			}
+		}
 		selected, err = p.filterSnapshotRows(ctx, w, snapshot, compact, workers)
 		if err != nil {
 			return err
@@ -1673,12 +1742,13 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 	if cancel != nil {
 		switch {
 		case p.where == nil:
+			selected = resize(selected[:0], ctx.rows)
 			for row := 0; row < ctx.rows; row++ {
 				if err := cancellationCheckpoint(cancel, row); err != nil {
-					w.selected = selected
+					w.selected = selected[:row]
 					return nil, err
 				}
-				selected = append(selected, row)
+				selected[row] = row
 			}
 		case compact || candidates == nil:
 			if p.where.canColumnBatchFilter(ctx.denseColsSlice(), 0) {
@@ -1732,8 +1802,9 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 	}
 	switch {
 	case p.where == nil:
-		for row := 0; row < ctx.rows; row++ {
-			selected = append(selected, row)
+		selected = resize(selected[:0], ctx.rows)
+		for row := range selected {
+			selected[row] = row
 		}
 	case compact || candidates == nil:
 		// A dense scan is where the per-row dispatch is worth hoisting, and it
@@ -1826,11 +1897,24 @@ func (p *plan) runProjectionInto(dst *Result, ctx *execCtx, selected []int, w *W
 		return err
 	}
 	if len(p.order) != 0 {
-		slices.SortStableFunc(selected, func(a, b int) int {
-			return p.compareRows(ctx, a, b)
-		})
-		if err := w.checkCanceled(); err != nil {
-			return err
+		if p.hasLimit && p.limit < len(selected) {
+			var err error
+			selected, err = topNFuncCancelable(selected, p.limit, w.cancel, func(a, b int) int {
+				if c := p.compareRows(ctx, a, b); c != 0 {
+					return c
+				}
+				return cmp.Compare(a, b)
+			})
+			if err != nil {
+				return err
+			}
+		} else {
+			slices.SortStableFunc(selected, func(a, b int) int {
+				return p.compareRows(ctx, a, b)
+			})
+			if err := w.checkCanceled(); err != nil {
+				return err
+			}
 		}
 	}
 	if p.hasLimit && len(selected) > p.limit {
@@ -1924,113 +2008,7 @@ func clearGroupedTail(gs *groupedScratch, usedScalars, prevScalars, usedAccs, pr
 }
 
 func (p *plan) runGroupedInto(dst *Result, ctx *execCtx, selected []int, w *Workspace) error {
-	if err := w.activeHeapWorkBudget().admitGroups(p, len(selected)); err != nil {
-		return err
-	}
-	gs := w.groupedScratch()
-	scalarStride := len(p.groupCols)
-	accStride := len(p.columns)
-	prevScalars := len(gs.scalars)
-	prevAccs := len(gs.accs)
-	groupCount := 0
-	for at, row := range selected {
-		if err := cancellationCheckpoint(w.cancel, at); err != nil {
-			clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
-			w.groups = w.groups[:groupCount]
-			return err
-		}
-		budget := w.activeHeapWorkBudget()
-		if budget.canAdmitGroupKeyScratch(p.groupKeyUpperBound(ctx, row)) {
-			w.groupKey = p.groupKey(w.groupKey[:0], ctx, row)
-			if err := budget.admitGroupKeyScratch(int64(len(w.groupKey))); err != nil {
-				clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
-				w.groups = w.groups[:groupCount]
-				return err
-			}
-		} else {
-			keyBytes := p.groupKeyBytes(ctx, row)
-			if err := budget.admitGroupKeyScratch(keyBytes); err != nil {
-				clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
-				w.groups = w.groups[:groupCount]
-				return err
-			}
-			w.groupKey = p.groupKey(w.groupKey[:0], ctx, row)
-		}
-		id, exists := w.interner.Lookup(w.groupKey)
-		if !exists {
-			if err := w.activeHeapWorkBudget().admitGroupKey(len(w.groupKey)); err != nil {
-				clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
-				w.groups = w.groups[:groupCount]
-				return err
-			}
-			id = w.interner.Intern(w.groupKey)
-		}
-		gid := int(id)
-		if !exists {
-			nextCount := groupCount + 1
-			w.groups = resize(w.groups, nextCount)
-			gs.scalars = resize(gs.scalars, nextCount*scalarStride)
-			gs.accs = resize(gs.accs, nextCount*accStride)
-			scalars := gs.scalars[gid*scalarStride : (gid+1)*scalarStride]
-			accs := gs.accs[gid*accStride : (gid+1)*accStride]
-			resetAggs(accs)
-			for i, gc := range p.groupCols {
-				scalars[i] = ctx.values[gc][row]
-			}
-			groupCount = nextCount
-		}
-		accs := gs.accs[gid*accStride : (gid+1)*accStride]
-		if err := p.accumulate(accs, ctx, row, &w.aggregateBudget); err != nil {
-			clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
-			w.groups = w.groups[:groupCount]
-			return err
-		}
-	}
-	// Groups beyond this run's count keep their scalars from the previous run,
-	// and those scalars carry raw bytes and strings borrowed from that run's
-	// documents. Truncating alone leaves them reachable through the retained
-	// capacity, so a Workspace would pin the whole previous Segment's byte
-	// arena for as long as it lives. Clearing the elements releases those
-	// references while keeping the flat slabs themselves, so the next run still
-	// reuses the storage — the same discipline prepareResult applies to the
-	// result cells it retains.
-	clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
-	w.groups = w.groups[:groupCount]
-	w.groupOrder = resize(w.groupOrder[:0], groupCount)
-	for i := range w.groupOrder {
-		w.groupOrder[i] = i
-	}
-	if len(p.order) != 0 {
-		if err := w.checkCanceled(); err != nil {
-			return err
-		}
-		slices.SortStableFunc(w.groupOrder, func(a, b int) int {
-			return p.compareGroups(
-				gs.scalars[a*scalarStride:(a+1)*scalarStride],
-				gs.scalars[b*scalarStride:(b+1)*scalarStride],
-			)
-		})
-		if err := w.checkCanceled(); err != nil {
-			return err
-		}
-	}
-	if p.hasLimit && len(w.groupOrder) > p.limit {
-		w.groupOrder = w.groupOrder[:p.limit]
-	}
-	if err := prepareResult(dst, p, len(w.groupOrder)); err != nil {
-		return err
-	}
-	for row, id := range w.groupOrder {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
-			return err
-		}
-		accs := gs.accs[id*accStride : (id+1)*accStride]
-		scalars := gs.scalars[id*scalarStride : (id+1)*scalarStride]
-		if err := p.fillAggregateCells(dst, row, accs, scalars, w); err != nil {
-			return err
-		}
-	}
-	return nil
+	return p.runGroupedMode(dst, ctx, selected, false, w)
 }
 
 func (p *plan) compareGroups(a, b []scalar) int {
@@ -2076,6 +2054,13 @@ type groupedScratch struct {
 	accs       []aggAcc
 	stringHash []uint32
 	stringSlot []uint32
+	intSlots   []heapIntGroupSlot
+	intGen     uint32
+	hashSlots  []heapHashGroupSlot
+	hashGen    uint32
+	seed       maphash.Seed
+	intSeed    uint64
+	seeded     bool
 	// columnarGroupOrdered reports whether runFileColumnarGroupedAgg already
 	// applied groupPostOrder + LIMIT/OFFSET directly during group emission.
 	// Stored on the lazy groupedScratch sidecar so Workspace / joinBinding
@@ -2152,18 +2137,8 @@ func (p *plan) fillAggregateCells(dst *Result, row int, accs []aggAcc, groupScal
 			cell, err = w.exactSumCell(&accs[c])
 		case aggAvg:
 			cell, err = w.exactAverageCell(&accs[c])
-		case aggMin:
-			if accs[c].num == nil || accs[c].num.n == 0 {
-				cell = nullCell()
-			} else {
-				cell = cellFromScalar(accs[c].num.extreme)
-			}
-		case aggMax:
-			if accs[c].num == nil || accs[c].num.n == 0 {
-				cell = nullCell()
-			} else {
-				cell = cellFromScalar(accs[c].num.extreme)
-			}
+		case aggMin, aggMax:
+			cell = accs[c].extremeCell()
 		}
 		if err != nil {
 			return err

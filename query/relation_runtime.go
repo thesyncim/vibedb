@@ -13,6 +13,38 @@ import (
 // that exist only while one relational operator feeds another.
 const DefaultIntermediateBytes int64 = 64 << 20
 
+// maxRetainedOperatorSlabBytes bounds idle backing slices retained across
+// executions on prepared statement operators (extAgg, distinctOn, relationJoin)
+// so a one-off spike query never pins megabytes on an idle prepared Statement
+// while steady-state workloads stay 0 allocs/op.
+const maxRetainedOperatorSlabBytes int64 = 256 << 10
+
+const (
+	extKeySlotBytes     = int64(unsafe.Sizeof(extKeySlot{}))
+	extAggStateBytes    = int64(unsafe.Sizeof(extAggState{}))
+	extAggStrNodeBytes  = int64(unsafe.Sizeof(extAggStrNode{}))
+	extAggElemNodeBytes = int64(unsafe.Sizeof(extAggElemNode{}))
+	int32Bytes          = int64(unsafe.Sizeof(int32(0)))
+	uint32Bytes         = int64(unsafe.Sizeof(uint32(0)))
+	uint64Bytes         = int64(unsafe.Sizeof(uint64(0)))
+	int64Bytes          = int64(unsafe.Sizeof(int64(0)))
+)
+
+func resetOrDropSlice[T any](s []T, elemBytes int64) []T {
+	if int64(cap(s))*elemBytes > maxRetainedOperatorSlabBytes {
+		return nil
+	}
+	return s[:0]
+}
+
+func clearOrDropSlice[T any](s []T, elemBytes int64) []T {
+	if int64(cap(s))*elemBytes > maxRetainedOperatorSlabBytes {
+		return nil
+	}
+	clear(s)
+	return s[:0]
+}
+
 // ErrIntermediateBudget is matched by [IntermediateBudgetError].
 var ErrIntermediateBudget = errors.New("query: intermediate relation budget exceeded")
 

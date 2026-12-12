@@ -1,6 +1,7 @@
 package query
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -602,14 +603,28 @@ func (p *plan) makeFileRowsPartial(
 	w *Workspace,
 ) filePartial {
 	if len(p.order) != 0 && mode != filePartialOrdered && mode != filePartialOrderedCovered {
-		if err := w.checkCanceled(); err != nil {
-			part.err = err
-			return part
-		}
-		slices.SortStableFunc(selected, func(a, b int) int { return p.compareRows(ctx, a, b) })
-		if err := w.checkCanceled(); err != nil {
-			part.err = err
-			return part
+		if p.hasLimit && p.limit < len(selected) {
+			var err error
+			selected, err = topNFuncCancelable(selected, p.limit, w.cancel, func(a, b int) int {
+				if c := p.compareRows(ctx, a, b); c != 0 {
+					return c
+				}
+				return cmp.Compare(a, b)
+			})
+			if err != nil {
+				part.err = err
+				return part
+			}
+		} else {
+			if err := w.checkCanceled(); err != nil {
+				part.err = err
+				return part
+			}
+			slices.SortStableFunc(selected, func(a, b int) int { return p.compareRows(ctx, a, b) })
+			if err := w.checkCanceled(); err != nil {
+				part.err = err
+				return part
+			}
 		}
 	}
 	if p.hasLimit && len(selected) > p.limit {
