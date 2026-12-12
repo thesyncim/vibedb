@@ -65,13 +65,23 @@ var frameMagic = [4]byte{'V', 'D', 'R', 'F'}
 // From: it proves only that Node's process and transport are alive, and Ping
 // is that process's boot incarnation.
 type Inbound struct {
-	Group      raftmember.GroupKey
-	From       uint64
-	Node       NodeID
-	Message    *pb.Message
-	Authority  *raftauthority.Message
-	Quiescence raftmember.QuiescenceMarker
-	Ping       uint64
+	Group        raftmember.GroupKey
+	From         uint64
+	Node         NodeID
+	Message      *pb.Message
+	Authority    *raftauthority.Message
+	Quiescence   raftmember.QuiescenceMarker
+	Ping         uint64
+	payloadBytes int
+}
+
+// PayloadBytes returns the validated encoded payload size measured by
+// DecodeInbound (MeasureOrdinaryMessage for ordinary Raft frames,
+// raftauthority.CanonicalMessageBytes for read-authority frames, and
+// PingPayloadBytes for pings). Zero indicates an unmeasured caller-constructed
+// Inbound.
+func (inbound Inbound) PayloadBytes() int {
+	return inbound.payloadBytes
 }
 
 type frameHeader struct {
@@ -400,7 +410,11 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 		return Inbound{}, err
 	}
 	if header.kind == frameKindPing {
-		return Inbound{Node: authenticated.Node, Ping: binary.BigEndian.Uint64(payload)}, nil
+		return Inbound{
+			Node:         authenticated.Node,
+			Ping:         binary.BigEndian.Uint64(payload),
+			payloadBytes: PingPayloadBytes,
+		}, nil
 	}
 	if header.group.ClusterID != registry.trustDomain.ClusterID ||
 		header.group.ClusterIncarnation != registry.trustDomain.ClusterIncarnation {
@@ -441,7 +455,8 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 			return Inbound{}, err
 		}
 	}
-	if _, err := raftmember.MeasureOrdinaryMessage(message); err != nil {
+	measured, err := raftmember.MeasureOrdinaryMessage(message)
+	if err != nil {
 		return Inbound{}, classifyOrdinaryError(err)
 	}
 	view, ok := registry.currentAuthority(header.group)
@@ -477,8 +492,14 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 	// MarshalAppend + bytes.Equal pass.
 	if discardCommittedPrefix {
 		message.Entries = nil
+		if len(entries) != 0 {
+			measured = proto.Size(message)
+		}
 	}
-	inbound := Inbound{Group: header.group, From: header.from, Node: authenticated.Node, Message: message}
+	inbound := Inbound{
+		Group: header.group, From: header.from, Node: authenticated.Node,
+		Message: message, payloadBytes: measured,
+	}
 	if header.flags == frameFlagQuiescence {
 		inbound.Quiescence = marker
 	}
@@ -518,7 +539,10 @@ func (registry *StaticRegistry) decodeAuthorityInbound(
 	default:
 		return Inbound{}, fmt.Errorf("%w: unknown authority kind", ErrUnsupportedFrame)
 	}
-	return Inbound{Group: header.group, From: header.from, Authority: &message}, nil
+	return Inbound{
+		Group: header.group, From: header.from, Authority: &message,
+		payloadBytes: raftauthority.CanonicalMessageBytes,
+	}, nil
 }
 
 func parseFrame(frame []byte) (frameHeader, []byte, error) {

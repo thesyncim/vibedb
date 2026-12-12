@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/raftauthority"
+	"github.com/thesyncim/vibedb/internal/raftmember"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -351,7 +353,7 @@ func TestWaitAndRawDialFailureCloseContracts(t *testing.T) {
 	}
 }
 
-func TestFrameBufferPoolClearsOnlyLiveBytes(t *testing.T) {
+func TestFrameBufferPoolReslicesWithoutClearingAndDropsOversized(t *testing.T) {
 	pool := frameBufferPool{retain: DefaultRetainedFrameBytes}
 	buffer := &pooledFrameBuffer{
 		bytes: make([]byte, FrameHeaderBytes, DefaultRetainedFrameBytes),
@@ -363,14 +365,272 @@ func TestFrameBufferPoolClearsOnlyLiveBytes(t *testing.T) {
 	retained[len(retained)-1] = 0x7f
 	pool.put(buffer)
 
-	retained = buffer.bytes[:cap(buffer.bytes)]
-	for index, value := range retained[:FrameHeaderBytes] {
-		if value != 0 {
-			t.Fatalf("live byte %d was not cleared", index)
+	if len(buffer.bytes) != 0 || cap(buffer.bytes) != DefaultRetainedFrameBytes {
+		t.Fatalf("retained len=%d cap=%d, want 0/%d", len(buffer.bytes), cap(buffer.bytes), DefaultRetainedFrameBytes)
+	}
+	if buffer.bytes[:cap(buffer.bytes)][0] != 0xff || buffer.bytes[:cap(buffer.bytes)][DefaultRetainedFrameBytes-1] != 0x7f {
+		t.Fatal("put unexpectedly cleared pure non-pointer frame bytes")
+	}
+
+	oversized := &pooledFrameBuffer{
+		bytes: make([]byte, DefaultRetainedFrameBytes+1),
+	}
+	pool.put(oversized)
+	if oversized.bytes != nil {
+		t.Fatalf("oversized buffer was retained with cap=%d", cap(oversized.bytes))
+	}
+}
+
+func TestDecodeInboundPopulatesExactPayloadBytes(t *testing.T) {
+	group := testGroup(121)
+	sender, receiver, from, to := frameTestRegistries(t, 3, group)
+	identity := testPeerIdentity(receiver, sender.LocalNode())
+
+	// Ordinary heartbeat and append frames carry exact MeasureOrdinaryMessage size.
+	for _, msgType := range []pb.MessageType{pb.MsgHeartbeat, pb.MsgApp} {
+		message := frameTestMessage(msgType, from, to)
+		frame := frameTestEncode(t, sender, group, message)
+		inbound, err := receiver.DecodeInbound(identity, frame)
+		if err != nil {
+			t.Fatalf("%s DecodeInbound: %v", msgType, err)
+		}
+		want, err := raftmember.MeasureOrdinaryMessage(inbound.Message)
+		if err != nil {
+			t.Fatalf("%s MeasureOrdinaryMessage: %v", msgType, err)
+		}
+		if inbound.PayloadBytes() != want || want <= 0 {
+			t.Fatalf("%s PayloadBytes = %d, want %d", msgType, inbound.PayloadBytes(), want)
 		}
 	}
-	if retained[len(retained)-1] != 0x7f {
-		t.Fatal("put cleared bytes beyond the live frame")
+
+	// Stripping a committed prefix updates PayloadBytes to match the stripped message.
+	replayGroup := testGroup(122)
+	const replayVersion = 10
+	replayMembers := []Member{
+		{Group: replayGroup, ReplicaSetVersion: replayVersion, MemberID: 11, Node: testNode(1), Role: MemberVoter},
+		{Group: replayGroup, ReplicaSetVersion: replayVersion, MemberID: 12, Node: testNode(2), Role: MemberVoter},
+		{Group: replayGroup, ReplicaSetVersion: replayVersion, MemberID: 13, Node: testNode(3), Role: MemberVoter},
+	}
+	replayReceiver, err := NewStaticRegistry(testNode(1), replayMembers, Limits{MaxGroups: 1, MaxMembers: 3})
+	if err != nil {
+		t.Fatalf("NewStaticRegistry receiver: %v", err)
+	}
+	replaySender, err := NewStaticRegistry(testNode(3), replayMembers, Limits{MaxGroups: 1, MaxMembers: 3})
+	if err != nil {
+		t.Fatalf("NewStaticRegistry sender: %v", err)
+	}
+	if err := replayReceiver.PublishCommittedAuthorityWithReplay(
+		replayGroup, replayVersion, &pb.ConfState{Voters: []uint64{11, 12, 13}}, nonComparableConfigurationReplay{},
+	); err != nil {
+		t.Fatalf("PublishCommittedAuthorityWithReplay: %v", err)
+	}
+	app := frameTestMessage(pb.MsgApp, 13, 11)
+	app.Index = frameU64(5)
+	app.Entries = []*pb.Entry{{
+		Type: pb.EntryNormal.Enum(), Term: frameU64(5), Index: frameU64(6),
+		Data: bytes.Repeat([]byte("z"), 256),
+	}}
+	appFrame := frameTestEncode(t, replaySender, replayGroup, app)
+	stripped, err := replayReceiver.DecodeInbound(testPeerIdentity(replayReceiver, replaySender.LocalNode()), appFrame)
+	if err != nil {
+		t.Fatalf("stripped DecodeInbound: %v", err)
+	}
+	if len(stripped.Message.GetEntries()) != 0 {
+		t.Fatalf("expected committed prefix entries to be stripped, got %d", len(stripped.Message.GetEntries()))
+	}
+	wantStripped, err := raftmember.MeasureOrdinaryMessage(stripped.Message)
+	if err != nil {
+		t.Fatalf("stripped MeasureOrdinaryMessage: %v", err)
+	}
+	if stripped.PayloadBytes() != wantStripped {
+		t.Fatalf("stripped PayloadBytes = %d, want %d", stripped.PayloadBytes(), wantStripped)
+	}
+
+	// Authority frame carries CanonicalMessageBytes.
+	authorityMsg := readAuthorityFrameMessage(group, raftauthority.MessageRequest, from, to)
+	authorityFrame, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
+		Group: group, From: from, To: to, Authority: &authorityMsg,
+	})
+	if err != nil {
+		t.Fatalf("EncodeOutbound authority: %v", err)
+	}
+	authorityInbound, err := receiver.DecodeInbound(identity, authorityFrame)
+	if err != nil {
+		t.Fatalf("DecodeInbound authority: %v", err)
+	}
+	if authorityInbound.PayloadBytes() != raftauthority.CanonicalMessageBytes {
+		t.Fatalf("authority PayloadBytes = %d, want %d", authorityInbound.PayloadBytes(), raftauthority.CanonicalMessageBytes)
+	}
+
+	// Ping frame carries PingPayloadBytes.
+	pingFrame, err := AppendPing(nil, testBootIncarnation)
+	if err != nil {
+		t.Fatalf("AppendPing: %v", err)
+	}
+	pingInbound, err := receiver.DecodeInbound(identity, pingFrame)
+	if err != nil {
+		t.Fatalf("DecodeInbound ping: %v", err)
+	}
+	if pingInbound.PayloadBytes() != PingPayloadBytes {
+		t.Fatalf("ping PayloadBytes = %d, want %d", pingInbound.PayloadBytes(), PingPayloadBytes)
+	}
+}
+
+func TestOrdinaryReceiverAsyncDispatchConcurrentBufferPoolReuseNoRace(t *testing.T) {
+	group := testGroup(123)
+	sender, registry, from, to := frameTestRegistries(t, 3, group)
+	identity := testPeerIdentity(registry, sender.LocalNode())
+
+	const streams = 4
+	const framesPerStream = 64
+	streamPayloads := make([][]byte, streams)
+	for s := range streams {
+		stream := append(make([]byte, 0, 64<<10), helloStreamRecord(t)...)
+		for i := range framesPerStream {
+			var frame []byte
+			if i%3 == 0 {
+				msg := frameTestMessage(pb.MsgApp, from, to)
+				msg.Index = frameU64(uint64(s*1000 + i + 1))
+				msg.Context = nil
+				fill := byte((s*31 + i) | 1)
+				size := 64 + (i%8)*1024
+				msg.Entries = []*pb.Entry{{
+					Type:  pb.EntryNormal.Enum(),
+					Term:  frameU64(5),
+					Index: frameU64(uint64(s*1000 + i + 2)),
+					Data:  bytes.Repeat([]byte{fill}, size),
+				}}
+				frame = frameTestEncode(t, sender, group, msg)
+			} else if i%3 == 1 {
+				msg := frameTestMessage(pb.MsgHeartbeat, from, to)
+				msg.Index = frameU64(uint64(s*1000 + i + 1))
+				msg.Context = bytes.Repeat([]byte{byte((s*17 + i) | 1)}, 16)
+				frame = frameTestEncode(t, sender, group, msg)
+			} else {
+				auth := readAuthorityFrameMessage(group, raftauthority.MessageRequest, from, to)
+				auth.Request.Nonce = uint64(s*1000 + i + 1)
+				var err error
+				frame, _, err = sender.EncodeOutbound(nil, raftmember.OutboundMessage{
+					Group: group, From: from, To: to, Authority: &auth,
+				})
+				if err != nil {
+					t.Fatalf("EncodeOutbound authority: %v", err)
+				}
+			}
+			var err error
+			stream, err = appendStreamRecord(stream, frame)
+			if err != nil {
+				t.Fatalf("appendStreamRecord: %v", err)
+			}
+		}
+		streamPayloads[s] = stream
+	}
+
+	queue := make(chan Inbound, streams*framesPerStream)
+	receiver, err := NewOrdinaryReceiver(OrdinaryReceiverOptions{
+		Registry:           registry,
+		ReadDeadline:       func() time.Time { return time.Now().Add(time.Minute) },
+		RetainedFrameBytes: DefaultRetainedFrameBytes,
+		Handle: func(_ context.Context, inbound Inbound) error {
+			if inbound.Ping != 0 {
+				return nil
+			}
+			// Non-blocking handoff to async consumers while Serve immediately
+			// recycles its frame buffer into receiver.frames.
+			queue <- inbound
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOrdinaryReceiver: %v", err)
+	}
+
+	var consumers sync.WaitGroup
+	var verified atomic.Uint64
+	consumerErr := make(chan error, streams)
+	for range streams {
+		consumers.Add(1)
+		go func() {
+			defer consumers.Done()
+			for inbound := range queue {
+				if inbound.Message != nil {
+					if inbound.PayloadBytes() <= 0 {
+						consumerErr <- errors.New("missing measured PayloadBytes")
+						return
+					}
+					idx := int(inbound.Message.GetIndex()) - 1
+					s, i := idx/1000, idx%1000
+					if inbound.Message.GetType() == pb.MsgApp {
+						fill := byte((s*31 + i) | 1)
+						wantLen := 64 + (i%8)*1024
+						data := inbound.Message.GetEntries()[0].GetData()
+						if len(data) != wantLen {
+							consumerErr <- errors.New("corrupted entry length")
+							return
+						}
+						for _, b := range data {
+							if b != fill {
+								consumerErr <- errors.New("buffer aliasing corrupted entry payload")
+								return
+							}
+						}
+						// Mutate received slice in consumer to catch any aliasing with frame pool under -race.
+						data[0] ^= 0xff
+					} else {
+						fill := byte((s*17 + i) | 1)
+						ctxBytes := inbound.Message.GetContext()
+						if len(ctxBytes) != 16 {
+							consumerErr <- errors.New("corrupted context length")
+							return
+						}
+						for _, b := range ctxBytes {
+							if b != fill {
+								consumerErr <- errors.New("buffer aliasing corrupted context payload")
+								return
+							}
+						}
+						ctxBytes[0] ^= 0xff
+					}
+				} else if inbound.Authority != nil {
+					if inbound.PayloadBytes() != raftauthority.CanonicalMessageBytes {
+						consumerErr <- errors.New("bad authority PayloadBytes")
+						return
+					}
+					if inbound.Authority.Request.Nonce == 0 {
+						consumerErr <- errors.New("zero authority nonce")
+						return
+					}
+				}
+				verified.Add(1)
+			}
+		}()
+	}
+
+	var producers sync.WaitGroup
+	producerErr := make(chan error, streams)
+	for s := range streams {
+		producers.Add(1)
+		go func(payload []byte) {
+			defer producers.Done()
+			conn := newStreamTestConnection(identity, payload)
+			if serveErr := receiver.Serve(context.Background(), conn); serveErr != nil {
+				producerErr <- serveErr
+			}
+		}(streamPayloads[s])
+	}
+	producers.Wait()
+	close(queue)
+	consumers.Wait()
+
+	select {
+	case err := <-producerErr:
+		t.Fatalf("Serve failed: %v", err)
+	case err := <-consumerErr:
+		t.Fatalf("consumer verification failed: %v", err)
+	default:
+	}
+	if got, want := verified.Load(), uint64(streams*framesPerStream); got != want {
+		t.Fatalf("verified = %d, want %d", got, want)
 	}
 }
 

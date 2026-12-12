@@ -267,6 +267,7 @@ type ownerRequest struct {
 	reply                 *ownerReplySlot
 	bytes                 int64
 	async                 bool
+	dropTransient         bool
 	delivery              *proposalDelivery
 	transferDelivery      *transferDelivery
 	authorize             ProposalAuthorization
@@ -983,6 +984,10 @@ type Owner struct {
 	// uncountedEntries stands in for a Host that does not count quiescence
 	// entries: it changes on every read.
 	uncountedEntries atomic.Uint64
+	// inboundDropped counts authenticated inbound Raft packets dropped on
+	// transient local backpressure or group-lifecycle races via
+	// TryInboundBestEffort.
+	inboundDropped atomic.Uint64
 
 	mu                    sync.Mutex
 	publishMu             sync.RWMutex
@@ -2630,6 +2635,10 @@ func (owner *Owner) handle(request ownerRequest) error {
 			if errors.Is(reply.err, raftauthority.ErrPolicyDisabled) {
 				reply.err = nil
 			}
+		}
+		if request.dropTransient && isTransientInboundAdoptError(reply.err) {
+			owner.inboundDropped.Add(1)
+			reply.err = nil
 		}
 	case requestCampaign:
 		reply.err = owner.host.RequestCampaign(request.group)
@@ -5498,8 +5507,42 @@ func inboundFixedPayloadBytes(inbound rafttransport.Inbound) int {
 	return raftauthority.CanonicalMessageBytes
 }
 
-// HandleInbound is the authenticated rafttransport receiver callback. Inbound
-// already owns its protobuf message, so ingress transfers it without a clone.
+func inboundPayloadBytes(inbound rafttransport.Inbound) (int, error) {
+	if inbound.Message != nil {
+		if measured := inbound.PayloadBytes(); measured > 0 && measured <= raftmodel.MaxInboundMessageBytes {
+			return measured, nil
+		}
+		return raftmember.MeasureOrdinaryMessage(inbound.Message)
+	}
+	return inboundFixedPayloadBytes(inbound), nil
+}
+
+// isTransientInboundAdoptError matches only exact drop-safe local backpressure
+// and group-lifecycle sentinels during best-effort inbound Raft delivery.
+// Wrapped faults (such as ErrGroupFaulted joined with ErrQueueFull) and closed
+// host errors remain fatal.
+func isTransientInboundAdoptError(err error) bool {
+	switch err {
+	case multiraft.ErrQueueFull, multiraft.ErrGroupBusy, multiraft.ErrGroupNotFound, ErrExecutionGroup:
+		return true
+	default:
+		return false
+	}
+}
+
+// InboundDropped returns the cumulative number of authenticated inbound Raft
+// packets dropped on transient backpressure or group-lifecycle races via
+// TryInboundBestEffort. Raft retransmits lost ordinary packets.
+func (owner *Owner) InboundDropped() uint64 {
+	if owner == nil {
+		return 0
+	}
+	return owner.inboundDropped.Load()
+}
+
+// HandleInbound is the synchronous authenticated rafttransport callback.
+// Inbound already owns its protobuf message, so ingress transfers it without a
+// clone and waits for Host adoption.
 func (owner *Owner) HandleInbound(ctx context.Context, inbound rafttransport.Inbound) error {
 	if inbound.Ping != 0 {
 		// A node-pair ping carries no group; only node liveness reads it.
@@ -5508,15 +5551,11 @@ func (owner *Owner) HandleInbound(ctx context.Context, inbound rafttransport.Inb
 	if inboundPayloadCount(inbound) != 1 {
 		return ErrInvalidOwner
 	}
-	size := inboundFixedPayloadBytes(inbound)
-	if inbound.Message != nil {
-		measured, err := raftmember.MeasureOrdinaryMessage(inbound.Message)
-		if err != nil {
-			return err
-		}
-		size = measured
+	size, err := inboundPayloadBytes(inbound)
+	if err != nil {
+		return err
 	}
-	_, err := owner.enqueue(ctx, ownerRequest{
+	_, err = owner.enqueue(ctx, ownerRequest{
 		kind: requestInbound, group: inbound.Group, inbound: inbound,
 		bytes: int64(size),
 	})
@@ -5535,19 +5574,73 @@ func (owner *Owner) TryInbound(inbound rafttransport.Inbound) error {
 	if inboundPayloadCount(inbound) != 1 {
 		return ErrInvalidOwner
 	}
-	size := inboundFixedPayloadBytes(inbound)
-	if inbound.Message != nil {
-		measured, err := raftmember.MeasureOrdinaryMessage(inbound.Message)
-		if err != nil {
-			return err
-		}
-		size = measured
+	size, err := inboundPayloadBytes(inbound)
+	if err != nil {
+		return err
 	}
 	request := ownerRequest{
 		kind: requestInbound, group: inbound.Group, inbound: inbound,
 		bytes: int64(size), async: true,
 	}
 	return owner.publish(request)
+}
+
+// TryInboundBestEffort transfers one authenticated inbound message into the
+// fixed owner queue without waiting for Host adoption. Transient backpressure
+// and group-lifecycle races (ErrIngressFull, multiraft.ErrQueueFull,
+// multiraft.ErrGroupBusy, multiraft.ErrGroupNotFound, ErrExecutionGroup) drop
+// the ordinary Raft packet cleanly and increment InboundDropped instead of
+// blocking the shared peer stream, tearing it down, or stopping the Owner.
+// Genuine closed, cancellation, and protocol errors are still propagated.
+func (owner *Owner) TryInboundBestEffort(ctx context.Context, inbound rafttransport.Inbound) error {
+	if ctx == nil {
+		return ErrInvalidOwner
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if owner == nil {
+		return ErrOwnerClosed
+	}
+	state := owner.stateAtomic.Load()
+	if state == uint32(ownerClosed) {
+		owner.mu.Lock()
+		failure := owner.failure
+		owner.mu.Unlock()
+		return errors.Join(ErrOwnerClosed, failure)
+	}
+	if inbound.Ping != 0 {
+		// A node-pair ping carries no group; only node liveness reads it.
+		return nil
+	}
+	if inboundPayloadCount(inbound) != 1 {
+		return ErrInvalidOwner
+	}
+	size, err := inboundPayloadBytes(inbound)
+	if err != nil {
+		return err
+	}
+	if state != uint32(ownerRunning) {
+		owner.mu.Lock()
+		running := owner.state == ownerRunning
+		failure := owner.failure
+		owner.mu.Unlock()
+		if !running {
+			return errors.Join(ErrOwnerClosed, failure)
+		}
+	}
+	request := ownerRequest{
+		kind: requestInbound, group: inbound.Group, inbound: inbound,
+		bytes: int64(size), async: true, dropTransient: true,
+	}
+	if err := owner.publish(request); err != nil {
+		if err == ErrIngressFull {
+			owner.inboundDropped.Add(1)
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // Campaign requests an election through the serialized lane.

@@ -40,7 +40,8 @@ type ExecutionOptions struct {
 
 // ExecutionOwners is the group-keyed serving capability over all execution
 // lanes. It owns no transport: one shared transport can be installed as its
-// Outbound sink and its HandleInbound method can serve one shared receiver.
+// Outbound sink and its TryInboundBestEffort method can serve one shared
+// receiver without cross-lane head-of-line blocking.
 type ExecutionOwners struct {
 	lanes   *multiraft.ExecutionLanes
 	owners  []*Owner
@@ -51,10 +52,11 @@ type ExecutionOwners struct {
 
 	// liveness and pinger are installed once by the authenticated peer
 	// composition before Run; both are nil without one.
-	liveness *peerLiveness
-	pinger   livenessPinger
-	boot     uint64
-	now      func() time.Time
+	liveness       *peerLiveness
+	pinger         livenessPinger
+	boot           uint64
+	inboundDropped atomic.Uint64
+	now            func() time.Time
 
 	state   atomic.Uint32
 	started chan struct{}
@@ -364,6 +366,60 @@ func (owners *ExecutionOwners) HandleInbound(ctx context.Context, inbound rafttr
 		return err
 	}
 	return owner.HandleInbound(ctx, inbound)
+}
+
+// TryInboundBestEffort routes one authenticated inbound frame non-blockingly to
+// its owning lane. Transient unknown-group races (ErrExecutionGroup) and
+// per-lane queue backpressure drop the ordinary Raft packet cleanly and
+// increment InboundDropped instead of blocking sibling lanes or killing the
+// shared peer stream.
+func (owners *ExecutionOwners) TryInboundBestEffort(ctx context.Context, inbound rafttransport.Inbound) error {
+	if ctx == nil {
+		return ErrInvalidOwner
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if owners == nil {
+		return ErrOwnerClosed
+	}
+	state := owners.state.Load()
+	if state == executionOwnersClosed {
+		return ErrOwnerClosed
+	}
+	if owners.liveness != nil {
+		owners.liveness.observe(inbound.Node, inbound.Ping)
+	}
+	if inbound.Ping != 0 {
+		// A ping is node-level liveness only; it belongs to no group.
+		return nil
+	}
+	if state != executionOwnersRunning {
+		return ErrOwnerClosed
+	}
+	owner, err := owners.owner(inbound.Group)
+	if err != nil {
+		if err == ErrExecutionGroup {
+			owners.inboundDropped.Add(1)
+			return nil
+		}
+		return err
+	}
+	return owner.TryInboundBestEffort(ctx, inbound)
+}
+
+// InboundDropped returns the cumulative number of authenticated inbound Raft
+// packets dropped across routing and every execution lane via
+// TryInboundBestEffort.
+func (owners *ExecutionOwners) InboundDropped() uint64 {
+	if owners == nil {
+		return 0
+	}
+	total := owners.inboundDropped.Load()
+	for _, owner := range owners.owners {
+		total += owner.InboundDropped()
+	}
+	return total
 }
 func (owners *ExecutionOwners) Probe(ctx context.Context, group raftmember.GroupKey) (ServingState, error) {
 	owner, err := owners.owner(group)
