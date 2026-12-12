@@ -129,6 +129,29 @@ func (cut PreparedAckCut) AtLeastFloor(floor PreparedAckCutReadFloor) bool {
 	return true
 }
 
+func (cut *PreparedAckCut) atLeastFloorWithDigest(floor PreparedAckCutReadFloor, sdDigest replication.Digest) bool {
+	if floor.zero() {
+		return true
+	}
+	if !floor.valid() || cut.DirectoryRevision < floor.DirectoryRevision ||
+		cut.CatalogGeneration < floor.CatalogGeneration ||
+		cut.ServiceDirectoryRevision < floor.ServiceDirectoryRevision {
+		return false
+	}
+	if cut.DirectoryRevision == floor.DirectoryRevision && cut.DirectoryDigest != floor.DirectoryDigest {
+		return false
+	}
+	if cut.CatalogGeneration == floor.CatalogGeneration && cut.CatalogHeadDigest != floor.CatalogHeadDigest {
+		return false
+	}
+	if cut.DirectoryRevision == floor.DirectoryRevision && cut.CatalogGeneration == floor.CatalogGeneration &&
+		cut.ServiceDirectoryRevision == floor.ServiceDirectoryRevision &&
+		sdDigest != floor.ServiceDirectoryDigest {
+		return false
+	}
+	return true
+}
+
 // PreparedAckCutReadRequest identifies the exact physical receiver and its
 // source floor. ReadLatest does not require a drain, grant, or node revision;
 // InstallExact carries those values only when the admission barrier has a
@@ -172,13 +195,15 @@ func (request PreparedAckCutReadRequest) valid() bool {
 // selected operation.
 func (request PreparedAckCutReadRequest) Valid() bool { return request.valid() }
 
-// Marshal returns the fixed query frame, including its route discriminator and
-// frame digest.
-func (request PreparedAckCutReadRequest) Marshal() []byte {
+// AppendMarshal appends the fixed query frame into dst. With sufficient
+// capacity (PreparedAckCutReadRequestBytes), it allocates nothing.
+func (request PreparedAckCutReadRequest) AppendMarshal(dst []byte) ([]byte, bool) {
 	if !request.valid() {
-		return nil
+		return dst, false
 	}
-	raw := make([]byte, preparedAckCutReadRequestBytes)
+	start := len(dst)
+	dst = growZero(dst, preparedAckCutReadRequestBytes)
+	raw := dst[start:]
 	copy(raw[:8], PreparedAckCutReadDiscriminator[:])
 	binary.LittleEndian.PutUint64(raw[8:16], uint64(request.operation()))
 	if request.RequirePrepared {
@@ -200,6 +225,16 @@ func (request PreparedAckCutReadRequest) Marshal() []byte {
 	copy(raw[288:320], request.SourceCutDigest[:])
 	digest := sha256.Sum256(raw[:preparedAckCutReadRequestPayloadBytes])
 	copy(raw[preparedAckCutReadRequestPayloadBytes:], digest[:])
+	return dst, true
+}
+
+// Marshal returns the fixed query frame, including its route discriminator and
+// frame digest.
+func (request PreparedAckCutReadRequest) Marshal() []byte {
+	raw, ok := request.AppendMarshal(make([]byte, 0, preparedAckCutReadRequestBytes))
+	if !ok {
+		return nil
+	}
 	return raw
 }
 
@@ -297,15 +332,18 @@ func (response PreparedAckCutReadMovedResponse) Valid(request PreparedAckCutRead
 	return response.valid(request)
 }
 
-// Marshal encodes the fixed moved response and its frame digest.
-func (response PreparedAckCutReadMovedResponse) Marshal() ([]byte, error) {
+// AppendMarshal appends the fixed moved response and frame digest into dst.
+// With sufficient capacity (PreparedAckCutReadMovedResponseBytes), it allocates nothing.
+func (response PreparedAckCutReadMovedResponse) AppendMarshal(dst []byte) ([]byte, error) {
 	if response.Operation != CutOperationInstallExact || response.Nonce == ([16]byte{}) ||
 		response.ReceiverNode == (rafttransport.NodeID{}) || response.ReceiverIncarnation == 0 ||
 		response.ReceiverServiceKeyDigest == ([32]byte{}) || response.ReceiverNodeRevision == 0 ||
 		response.SourceCutDigest == ([32]byte{}) {
-		return nil, ErrPreparedAckWire
+		return dst, ErrPreparedAckWire
 	}
-	raw := make([]byte, preparedAckCutReadMovedResponseBytes)
+	start := len(dst)
+	dst = growZero(dst, preparedAckCutReadMovedResponseBytes)
+	raw := dst[start:]
 	copy(raw[:8], PreparedAckCutReadMovedResponseDiscriminator[:])
 	binary.LittleEndian.PutUint64(raw[8:16], uint64(response.Operation))
 	if response.RequirePrepared {
@@ -327,7 +365,12 @@ func (response PreparedAckCutReadMovedResponse) Marshal() ([]byte, error) {
 	copy(raw[288:320], response.SourceCutDigest[:])
 	digest := sha256.Sum256(raw[:preparedAckCutReadMovedResponseBodyBytes])
 	copy(raw[preparedAckCutReadMovedResponseBodyBytes:], digest[:])
-	return raw, nil
+	return dst, nil
+}
+
+// Marshal encodes the fixed moved response and its frame digest.
+func (response PreparedAckCutReadMovedResponse) Marshal() ([]byte, error) {
+	return response.AppendMarshal(make([]byte, 0, preparedAckCutReadMovedResponseBytes))
 }
 
 // OpenPreparedAckCutReadMovedResponse validates a moved response against its
@@ -394,30 +437,57 @@ func preparedAckCutReadFloorStrictlyAdvanced(
 		current.ServiceDirectoryRevision > prior.ServiceDirectoryRevision
 }
 
-func (response PreparedAckCutReadResponse) valid(request PreparedAckCutReadRequest) bool {
+func (response *PreparedAckCutReadResponse) validHeaderAgainstRequest(request *PreparedAckCutReadRequest) bool {
 	if !request.valid() || response.Operation != request.operation() || response.RequirePrepared != request.RequirePrepared ||
 		response.Nonce != request.Nonce || response.DrainID != request.DrainID || response.GrantDigest != request.GrantDigest ||
 		response.ReceiverNode != request.ReceiverNode || response.ReceiverIncarnation != request.ReceiverIncarnation ||
-		response.ReceiverServiceKeyDigest != request.ReceiverServiceKeyDigest || !response.Cut.Valid() ||
-		response.SourceCutDigest != response.Cut.Digest() ||
-		response.DirectoryRevision != response.Cut.DirectoryRevision || response.DirectoryDigest != response.Cut.DirectoryDigest ||
-		response.CatalogGeneration != response.Cut.CatalogGeneration || response.CatalogHeadDigest != response.Cut.CatalogHeadDigest ||
-		response.ServiceDirectoryRevision != response.Cut.ServiceDirectoryRevision ||
-		response.ServiceDirectoryDigest != replication.Digest(response.Cut.ServiceDirectoryDigestValue()) {
+		response.ReceiverServiceKeyDigest != request.ReceiverServiceKeyDigest {
 		return false
 	}
 	if request.operation() == CutOperationInstallExact {
 		return response.ReceiverNodeRevision == request.ReceiverNodeRevision &&
 			response.SourceCutDigest == request.SourceCutDigest &&
-			response.Cut.DirectoryRevision == request.SourceFloor.DirectoryRevision &&
-			response.Cut.DirectoryDigest == request.SourceFloor.DirectoryDigest &&
-			response.Cut.CatalogGeneration == request.SourceFloor.CatalogGeneration &&
-			response.Cut.CatalogHeadDigest == request.SourceFloor.CatalogHeadDigest &&
-			response.Cut.ServiceDirectoryRevision == request.SourceFloor.ServiceDirectoryRevision &&
-			response.Cut.ServiceDirectoryDigestValue() == request.SourceFloor.ServiceDirectoryDigest
+			response.DirectoryRevision == request.SourceFloor.DirectoryRevision &&
+			response.DirectoryDigest == request.SourceFloor.DirectoryDigest &&
+			response.CatalogGeneration == request.SourceFloor.CatalogGeneration &&
+			response.CatalogHeadDigest == request.SourceFloor.CatalogHeadDigest &&
+			response.ServiceDirectoryRevision == request.SourceFloor.ServiceDirectoryRevision &&
+			response.ServiceDirectoryDigest == request.SourceFloor.ServiceDirectoryDigest
 	}
-	return response.ReceiverNodeRevision != 0 && response.Cut.AtLeastFloor(request.SourceFloor) &&
+	return response.ReceiverNodeRevision != 0 &&
 		(response.ReceiverNodeRevision >= request.ReceiverNodeRevision || request.ReceiverNodeRevision == 0)
+}
+
+func (response *PreparedAckCutReadResponse) validWithDigests(
+	request *PreparedAckCutReadRequest,
+	sdDigest replication.Digest,
+	cutDigest [32]byte,
+) bool {
+	if !response.validHeaderAgainstRequest(request) ||
+		response.SourceCutDigest != cutDigest ||
+		response.DirectoryRevision != response.Cut.DirectoryRevision ||
+		response.DirectoryDigest != response.Cut.DirectoryDigest ||
+		response.CatalogGeneration != response.Cut.CatalogGeneration ||
+		response.CatalogHeadDigest != response.Cut.CatalogHeadDigest ||
+		response.ServiceDirectoryRevision != response.Cut.ServiceDirectoryRevision ||
+		response.ServiceDirectoryDigest != sdDigest {
+		return false
+	}
+	if request.operation() == CutOperationInstallExact {
+		return true
+	}
+	return response.Cut.atLeastFloorWithDigest(request.SourceFloor, sdDigest)
+}
+
+func (response PreparedAckCutReadResponse) valid(request PreparedAckCutReadRequest) bool {
+	if !response.validHeaderAgainstRequest(&request) {
+		return false
+	}
+	_, _, sdDigest, cutDigest, err := response.Cut.canonicalizeAndMarshal()
+	if err != nil {
+		return false
+	}
+	return response.validWithDigests(&request, sdDigest, cutDigest)
 }
 
 // Valid reports whether the response is bound to the query and complete cut.
@@ -428,25 +498,21 @@ func (response PreparedAckCutReadResponse) Valid(request PreparedAckCutReadReque
 // Marshal encodes a canonical response and returns an error for an invalid or
 // oversized cut. The frame digest covers the fixed header and cut bytes.
 func (response PreparedAckCutReadResponse) Marshal() ([]byte, error) {
-	canonical, err := canonicalPreparedAckCut(response.Cut)
-	if err != nil {
-		return nil, ErrPreparedAckWire
-	}
-	response.Cut = canonical
-	if response.SourceCutDigest != ([32]byte{}) && response.SourceCutDigest != response.Cut.Digest() {
-		return nil, ErrPreparedAckWire
-	}
-	response.ServiceDirectoryDigest = response.Cut.ServiceDirectoryDigest
-	response.SourceCutDigest = response.Cut.Digest()
 	if !response.Operation.Valid() || response.Nonce == ([16]byte{}) || response.ReceiverNode == (rafttransport.NodeID{}) ||
 		response.ReceiverIncarnation == 0 || response.ReceiverServiceKeyDigest == ([32]byte{}) ||
-		response.ReceiverNodeRevision == 0 || response.SourceCutDigest == ([32]byte{}) {
+		response.ReceiverNodeRevision == 0 {
 		return nil, ErrPreparedAckWire
 	}
-	cut, err := marshalPreparedAckCut(response.Cut)
+	canonical, cut, sdDigest, cutDigest, err := response.Cut.canonicalizeAndMarshal()
 	if err != nil || uint64(len(cut)) > math.MaxUint32 {
 		return nil, ErrPreparedAckWire
 	}
+	if response.SourceCutDigest != ([32]byte{}) && response.SourceCutDigest != cutDigest {
+		return nil, ErrPreparedAckWire
+	}
+	response.Cut = canonical
+	response.ServiceDirectoryDigest = sdDigest
+	response.SourceCutDigest = cutDigest
 	raw := make([]byte, preparedAckCutReadResponseHeaderBytes+len(cut)+sha256.Size)
 	copy(raw[:8], PreparedAckCutReadResponseDiscriminator[:])
 	binary.LittleEndian.PutUint64(raw[8:16], uint64(response.Operation))
@@ -511,25 +577,19 @@ func OpenPreparedAckCutReadResponse(raw []byte, request PreparedAckCutReadReques
 	response.ServiceDirectoryRevision = binary.LittleEndian.Uint64(raw[248:256])
 	copy(response.ServiceDirectoryDigest[:], raw[256:288])
 	copy(response.SourceCutDigest[:], raw[288:320])
-	if err := decodePreparedAckCut(raw[324:324+int(cutBytes)], &response.Cut); err != nil {
+	if !response.validHeaderAgainstRequest(&request) {
+		return PreparedAckCutReadResponse{}, ErrPreparedAckWire
+	}
+	cutRaw := raw[324 : 324+int(cutBytes)]
+	if err := vibejson.Unmarshal(cutRaw, &response.Cut); err != nil {
 		return PreparedAckCutReadResponse{}, err
 	}
-	if !response.valid(request) {
+	_, canonical, sdDigest, cutDigest, err := response.Cut.canonicalizeAndMarshal()
+	if err != nil || !bytes.Equal(canonical, cutRaw) {
+		return PreparedAckCutReadResponse{}, ErrPreparedAckWire
+	}
+	if !response.validWithDigests(&request, sdDigest, cutDigest) {
 		return PreparedAckCutReadResponse{}, ErrPreparedAckWire
 	}
 	return response, nil
-}
-
-func decodePreparedAckCut(raw []byte, cut *PreparedAckCut) error {
-	if len(raw) == 0 || cut == nil {
-		return ErrPreparedAckWire
-	}
-	if err := vibejson.Unmarshal(raw, cut); err != nil {
-		return err
-	}
-	canonical, err := marshalPreparedAckCut(*cut)
-	if err != nil || !bytes.Equal(canonical, raw) {
-		return ErrPreparedAckWire
-	}
-	return nil
 }

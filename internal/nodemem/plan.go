@@ -132,6 +132,36 @@ func (p Plan) Finite() bool { return p.BoundBytes != 0 }
 // implies (0 without a bound).
 func (p Plan) GoHeapBytes() uint64 { return p.BoundBytes - p.Bytes(SharePageCache) }
 
+// PressureLevel classifies the node's memory pressure with hysteresis so
+// clean-memory reclamation starts proactively before query shedding trips.
+type PressureLevel uint8
+
+const (
+	// PressureNormal indicates memory usage is comfortably below the soft
+	// reclamation threshold.
+	PressureNormal PressureLevel = iota
+	// PressureSoft indicates memory usage crossed SoftTripBytes (87.5% of the
+	// bound) and triggers proactive clean-memory reclamation without shedding
+	// active queries; it clears below SoftClearBytes (81.25% of the bound).
+	PressureSoft
+	// PressureCritical indicates memory usage crossed TripBytes (100% of the
+	// bound) and activates both emergency reclamation and largest-first query
+	// shedding; it clears below ClearBytes (93.75% of the bound).
+	PressureCritical
+)
+
+// String returns the stable metric label for level.
+func (level PressureLevel) String() string {
+	switch level {
+	case PressureSoft:
+		return "soft"
+	case PressureCritical:
+		return "critical"
+	default:
+		return "normal"
+	}
+}
+
 // TripBytes is the process memory sample above which shedding starts: the
 // bound itself, which is also the admission watermark.
 func (p Plan) TripBytes() uint64 { return p.BoundBytes }
@@ -140,6 +170,14 @@ func (p Plan) TripBytes() uint64 { return p.BoundBytes }
 // under the trip level, so one sample oscillating around the watermark does
 // not toggle shedding on and off.
 func (p Plan) ClearBytes() uint64 { return p.BoundBytes - p.BoundBytes/16 }
+
+// SoftTripBytes is the process memory sample above which proactive
+// clean-memory reclamation begins: 2/16 (12.5%) below the trip level.
+func (p Plan) SoftTripBytes() uint64 { return p.BoundBytes - 2*(p.BoundBytes/16) }
+
+// SoftClearBytes is the sample below which soft memory pressure clears:
+// 3/16 (18.75%) below the trip level, giving a 6.25% hysteresis band.
+func (p Plan) SoftClearBytes() uint64 { return p.BoundBytes - 3*(p.BoundBytes/16) }
 
 // ReleaseBytes is the most query-share charge shedding leaves running: half
 // the query share (lower when the charge at the trip was lower; see

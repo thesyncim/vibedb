@@ -57,10 +57,9 @@ type Command struct {
 	AcquireCertificateDigest Digest
 }
 
-func (command Command) Valid() bool {
-	derived, err := DerivePinID(command.Binding)
-	if err != nil || command.PinID != derived || command.AuthorityNode == (ID{}) ||
-		command.AuthorityGeneration == 0 {
+func (command Command) validFields() bool {
+	if !command.Binding.Valid() || command.PinID == (PinID{}) ||
+		command.AuthorityNode == (ID{}) || command.AuthorityGeneration == 0 {
 		return false
 	}
 	expected := command.ExpectedController != (ID{}) &&
@@ -94,12 +93,20 @@ func (command Command) Valid() bool {
 	}
 }
 
+func (command Command) Valid() bool {
+	if !command.validFields() {
+		return false
+	}
+	derived, err := DerivePinID(command.Binding)
+	return err == nil && command.PinID == derived
+}
+
 func AppendCommand(dst []byte, command Command) ([]byte, error) {
 	if !command.Valid() {
 		return dst, ErrCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, CommandBytes)...)
+	dst = growZero(dst, CommandBytes)
 	frame := dst[start:]
 	copy(frame[0:4], commandMagic[:])
 	frame[4] = byte(command.Operation)

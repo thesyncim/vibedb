@@ -27,6 +27,9 @@ func requireReason(t testing.TB, outcome Outcome, reason Reason, mutated bool) {
 // restore checks, and compaction are exercised over seeded records.
 func seedPins(t testing.TB, machine *Machine, records ...PinRecord) {
 	t.Helper()
+	if len(records) > 0 && machine.pins == nil {
+		machine.pins = make(map[Identity]storedPin, len(records))
+	}
 	for _, record := range records {
 		if _, duplicate := machine.pins[record.Identity]; duplicate {
 			t.Fatalf("duplicate seeded pin %x", record.Identity)

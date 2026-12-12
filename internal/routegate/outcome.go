@@ -21,7 +21,7 @@ func AppendOutcome(dst []byte, outcome Outcome) ([]byte, error) {
 		return dst, ErrCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, OutcomeBytes)...)
+	dst = growZero(dst, OutcomeBytes)
 	encoded := dst[start : start+OutcomeBytes]
 	copy(encoded[:4], outcomeMagic[:])
 	encoded[4] = byte(outcome.Reason)

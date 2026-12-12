@@ -15,14 +15,30 @@ func ValidateSideEffectFence(
 	observedApplied uint64,
 	observedClock hlc.Timestamp,
 ) error {
-	if !expected.Valid() || !current.Valid() || current.Status != StatusActive ||
+	// Fast-fail all cheap scalar/field comparisons before any SHA-256 hashing.
+	if current.Status != StatusActive ||
 		current.PrepareTerminalDigest != (Digest{}) ||
 		observedApplied < current.LeaseApplied ||
-		!LeaseLive(observedClock, current.LeaseExpiry) {
+		!LeaseLive(observedClock, current.LeaseExpiry) ||
+		current.PinID != expected.PinID ||
+		current.Controller != expected.Controller ||
+		current.ControllerEpoch != expected.ControllerEpoch ||
+		current.LeaseExpiry != expected.LeaseExpiry ||
+		current.LeaseRevision != expected.Revision ||
+		current.LeaseApplied != expected.Applied ||
+		current.CurrentAuthorityDigest != expected.AuthorityDigest ||
+		!expected.Valid() || !current.validFields() {
 		return ErrCorrupt
 	}
-	actual, ok := current.LeaseCertificate()
-	if !ok || actual != expected {
+	derived, err := DerivePinID(current.Binding)
+	if err != nil || derived != current.PinID {
+		return ErrCorrupt
+	}
+	acquire, ok := current.acquireCertificateUnchecked()
+	if !ok {
+		return ErrCorrupt
+	}
+	if acquireCertificateDigestUnchecked(acquire) != expected.AcquireCertificateDigest {
 		return ErrCorrupt
 	}
 	return nil

@@ -34,12 +34,19 @@ type AcquireCertificate struct {
 	LeaseExpiry     uint64
 }
 
-func (certificate AcquireCertificate) Valid() bool {
-	derived, err := DerivePinID(certificate.Binding)
-	return err == nil && certificate.PinID == derived &&
+func (certificate AcquireCertificate) validFields() bool {
+	return certificate.Binding.Valid() && certificate.PinID != (PinID{}) &&
 		certificate.AuthorityDigest != (Digest{}) && certificate.Applied != 0 &&
 		certificate.Controller != (ID{}) && certificate.ControllerEpoch != 0 &&
 		certificate.LeaseExpiry != 0
+}
+
+func (certificate AcquireCertificate) Valid() bool {
+	if !certificate.validFields() {
+		return false
+	}
+	derived, err := DerivePinID(certificate.Binding)
+	return err == nil && certificate.PinID == derived
 }
 
 type LeaseCertificate struct {
@@ -100,12 +107,9 @@ func (certificate TerminalCertificate) Valid() bool {
 	}
 }
 
-func AppendAcquireCertificate(dst []byte, certificate AcquireCertificate) ([]byte, error) {
-	if !certificate.Valid() {
-		return dst, ErrCorrupt
-	}
+func appendAcquireCertificateUnchecked(dst []byte, certificate AcquireCertificate) []byte {
 	start := len(dst)
-	dst = append(dst, make([]byte, AcquireCertificateBytes)...)
+	dst = growZero(dst, AcquireCertificateBytes)
 	frame := dst[start:]
 	copy(frame[0:8], acquireCertificateMagic[:])
 	copy(frame[8:40], certificate.PinID[:])
@@ -120,7 +124,14 @@ func AppendAcquireCertificate(dst []byte, certificate AcquireCertificate) ([]byt
 	binary.LittleEndian.PutUint64(tail[56:64], certificate.ControllerEpoch)
 	binary.LittleEndian.PutUint64(tail[64:72], certificate.LeaseExpiry)
 	sealSHA(frame, acquireCertificateDomain)
-	return dst, nil
+	return dst
+}
+
+func AppendAcquireCertificate(dst []byte, certificate AcquireCertificate) ([]byte, error) {
+	if !certificate.Valid() {
+		return dst, ErrCorrupt
+	}
+	return appendAcquireCertificateUnchecked(dst, certificate), nil
 }
 
 func OpenAcquireCertificate(raw []byte) (AcquireCertificate, error) {
@@ -146,12 +157,9 @@ func OpenAcquireCertificate(raw []byte) (AcquireCertificate, error) {
 	return certificate, nil
 }
 
-func AppendLeaseCertificate(dst []byte, certificate LeaseCertificate) ([]byte, error) {
-	if !certificate.Valid() {
-		return dst, ErrCorrupt
-	}
+func appendLeaseCertificateUnchecked(dst []byte, certificate LeaseCertificate) []byte {
 	start := len(dst)
-	dst = append(dst, make([]byte, LeaseCertificateBytes)...)
+	dst = growZero(dst, LeaseCertificateBytes)
 	frame := dst[start:]
 	copy(frame[0:8], leaseCertificateMagic[:])
 	copy(frame[8:40], certificate.PinID[:])
@@ -163,7 +171,14 @@ func AppendLeaseCertificate(dst []byte, certificate LeaseCertificate) ([]byte, e
 	binary.LittleEndian.PutUint64(frame[136:144], certificate.Revision)
 	binary.LittleEndian.PutUint64(frame[144:152], certificate.Applied)
 	sealSHA(frame, leaseCertificateDomain)
-	return dst, nil
+	return dst
+}
+
+func AppendLeaseCertificate(dst []byte, certificate LeaseCertificate) ([]byte, error) {
+	if !certificate.Valid() {
+		return dst, ErrCorrupt
+	}
+	return appendLeaseCertificateUnchecked(dst, certificate), nil
 }
 
 func OpenLeaseCertificate(raw []byte) (LeaseCertificate, error) {
@@ -186,12 +201,9 @@ func OpenLeaseCertificate(raw []byte) (LeaseCertificate, error) {
 	return certificate, nil
 }
 
-func AppendTerminalCertificate(dst []byte, certificate TerminalCertificate) ([]byte, error) {
-	if !certificate.Valid() {
-		return dst, ErrCorrupt
-	}
+func appendTerminalCertificateUnchecked(dst []byte, certificate TerminalCertificate) []byte {
 	start := len(dst)
-	dst = append(dst, make([]byte, TerminalCertificateBytes)...)
+	dst = growZero(dst, TerminalCertificateBytes)
 	frame := dst[start:]
 	copy(frame[0:8], terminalCertificateMagic[:])
 	frame[8] = byte(certificate.Status)
@@ -206,7 +218,14 @@ func AppendTerminalCertificate(dst []byte, certificate TerminalCertificate) ([]b
 	binary.LittleEndian.PutUint64(frame[232:240], certificate.ExpectedLeaseExpiry)
 	binary.LittleEndian.PutUint64(frame[248:256], certificate.Applied)
 	sealSHA(frame, terminalCertificateDomain)
-	return dst, nil
+	return dst
+}
+
+func AppendTerminalCertificate(dst []byte, certificate TerminalCertificate) ([]byte, error) {
+	if !certificate.Valid() {
+		return dst, ErrCorrupt
+	}
+	return appendTerminalCertificateUnchecked(dst, certificate), nil
 }
 
 func OpenTerminalCertificate(raw []byte) (TerminalCertificate, error) {
@@ -235,26 +254,34 @@ func OpenTerminalCertificate(raw []byte) (TerminalCertificate, error) {
 	return certificate, nil
 }
 
-func AcquireCertificateDigest(certificate AcquireCertificate) (Digest, error) {
+func acquireCertificateDigestUnchecked(certificate AcquireCertificate) Digest {
 	var storage [AcquireCertificateBytes]byte
-	encoded, err := AppendAcquireCertificate(storage[:0], certificate)
-	if err != nil {
-		return Digest{}, err
+	encoded := appendAcquireCertificateUnchecked(storage[:0], certificate)
+	return Digest(sha256.Sum256(encoded))
+}
+
+func AcquireCertificateDigest(certificate AcquireCertificate) (Digest, error) {
+	if !certificate.Valid() {
+		return Digest{}, ErrCorrupt
 	}
-	return Digest(sha256.Sum256(encoded)), nil
+	return acquireCertificateDigestUnchecked(certificate), nil
+}
+
+func leaseCertificateDigestUnchecked(certificate LeaseCertificate) Digest {
+	var storage [LeaseCertificateBytes]byte
+	encoded := appendLeaseCertificateUnchecked(storage[:0], certificate)
+	return Digest(sha256.Sum256(encoded))
 }
 
 func LeaseCertificateDigest(certificate LeaseCertificate) (Digest, error) {
-	var storage [LeaseCertificateBytes]byte
-	encoded, err := AppendLeaseCertificate(storage[:0], certificate)
-	if err != nil {
-		return Digest{}, err
+	if !certificate.Valid() {
+		return Digest{}, ErrCorrupt
 	}
-	return Digest(sha256.Sum256(encoded)), nil
+	return leaseCertificateDigestUnchecked(certificate), nil
 }
 
-func (record Record) AcquireCertificate() (AcquireCertificate, bool) {
-	if !record.Valid() || record.AcquireApplied == 0 {
+func (record Record) acquireCertificateUnchecked() (AcquireCertificate, bool) {
+	if record.AcquireApplied == 0 {
 		return AcquireCertificate{}, false
 	}
 	return AcquireCertificate{
@@ -266,46 +293,62 @@ func (record Record) AcquireCertificate() (AcquireCertificate, bool) {
 	}, true
 }
 
+func (record Record) AcquireCertificate() (AcquireCertificate, bool) {
+	if !record.Valid() {
+		return AcquireCertificate{}, false
+	}
+	return record.acquireCertificateUnchecked()
+}
+
 func (record Record) LeaseCertificate() (LeaseCertificate, bool) {
-	acquire, ok := record.AcquireCertificate()
-	if !ok || record.LeaseRevision == 0 || record.LeaseApplied == 0 {
+	if record.AcquireApplied == 0 || record.LeaseRevision == 0 || record.LeaseApplied == 0 || !record.Valid() {
 		return LeaseCertificate{}, false
 	}
-	digest, err := AcquireCertificateDigest(acquire)
-	if err != nil {
-		return LeaseCertificate{}, false
-	}
+	acquire, _ := record.acquireCertificateUnchecked()
 	return LeaseCertificate{
-		PinID: record.PinID, AcquireCertificateDigest: digest,
-		AuthorityDigest: record.CurrentAuthorityDigest, Controller: record.Controller,
-		ControllerEpoch: record.ControllerEpoch, LeaseExpiry: record.LeaseExpiry,
-		Revision: record.LeaseRevision, Applied: record.LeaseApplied,
+		PinID:                    record.PinID,
+		AcquireCertificateDigest: acquireCertificateDigestUnchecked(acquire),
+		AuthorityDigest:          record.CurrentAuthorityDigest,
+		Controller:               record.Controller,
+		ControllerEpoch:          record.ControllerEpoch,
+		LeaseExpiry:              record.LeaseExpiry,
+		Revision:                 record.LeaseRevision,
+		Applied:                  record.LeaseApplied,
 	}, true
 }
 
 func (record Record) TerminalCertificate() (TerminalCertificate, bool) {
-	if !record.Valid() || record.Status == StatusActive || record.TerminalApplied == 0 {
+	if record.Status == StatusActive || record.TerminalApplied == 0 || !record.validFields() {
 		return TerminalCertificate{}, false
-	}
-	var acquireDigest, leaseDigest Digest
-	if acquire, ok := record.AcquireCertificate(); ok {
-		var err error
-		acquireDigest, err = AcquireCertificateDigest(acquire)
-		if err != nil {
-			return TerminalCertificate{}, false
-		}
-		lease, leaseOK := record.LeaseCertificate()
-		if !leaseOK {
-			return TerminalCertificate{}, false
-		}
-		leaseDigest, err = LeaseCertificateDigest(lease)
-		if err != nil {
-			return TerminalCertificate{}, false
-		}
 	}
 	bindingDigest, err := BindingDigest(record.Binding)
 	if err != nil {
 		return TerminalCertificate{}, false
+	}
+	derived, err := DerivePinIDFromBindingDigest(bindingDigest)
+	if err != nil || derived != record.PinID {
+		return TerminalCertificate{}, false
+	}
+	var acquireDigest, leaseDigest Digest
+	if acquire, ok := record.acquireCertificateUnchecked(); ok {
+		if record.LeaseRevision == 0 || record.LeaseApplied == 0 {
+			return TerminalCertificate{}, false
+		}
+		acquireDigest = acquireCertificateDigestUnchecked(acquire)
+		lease := LeaseCertificate{
+			PinID:                    record.PinID,
+			AcquireCertificateDigest: acquireDigest,
+			AuthorityDigest:          record.CurrentAuthorityDigest,
+			Controller:               record.Controller,
+			ControllerEpoch:          record.ControllerEpoch,
+			LeaseExpiry:              record.LeaseExpiry,
+			Revision:                 record.LeaseRevision,
+			Applied:                  record.LeaseApplied,
+		}
+		if !lease.Valid() {
+			return TerminalCertificate{}, false
+		}
+		leaseDigest = leaseCertificateDigestUnchecked(lease)
 	}
 	return TerminalCertificate{
 		Status: record.Status, PinID: record.PinID,

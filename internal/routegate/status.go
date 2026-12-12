@@ -21,7 +21,7 @@ func AppendStatus(dst []byte, status Status) ([]byte, error) {
 		return dst, ErrCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, StatusBytes)...)
+	dst = growZero(dst, StatusBytes)
 	encoded := dst[start : start+StatusBytes]
 	copy(encoded[:4], statusMagic[:])
 	encoded[6] = byte(status.Drain.State)

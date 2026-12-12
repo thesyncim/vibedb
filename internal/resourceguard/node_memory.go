@@ -22,12 +22,17 @@ func InstalledGuard() *Guard { return installedGuard.Load() }
 // watermark. Returns nil when no process guard or disk watermark is installed.
 func CheckDiskWatermark() error {
 	g := installedGuard.Load()
-	if g == nil || g.minFreeDiskBytes == 0 {
+	if g == nil || (g.minFreeDiskBytes == 0 && g.diskGuard == nil) {
 		return nil
 	}
-	g.MaybeRefresh()
-	if g.diskTripped.Load() {
-		return ErrDiskWatermarkExceeded
+	if g.minFreeDiskBytes > 0 {
+		g.MaybeRefresh()
+		if g.packedState.Load()&flagDiskTripped != 0 {
+			return ErrDiskWatermarkExceeded
+		}
+	}
+	if g.diskGuard != nil {
+		return g.diskGuard.AdmitUserWrite()
 	}
 	return nil
 }
