@@ -9,6 +9,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/routegate"
@@ -28,6 +29,14 @@ type ReplicatedMuxOptions struct {
 	// ReadBufferBytes sets the bufio.Reader size for the dedicated reader.
 	// Zero selects replicatedServerReadBufferBytes (32 KiB).
 	ReadBufferBytes int
+	// WriteTimeout bounds each coalesced write flush on the underlying
+	// connection when no shorter caller context deadline applies.
+	// Zero selects DefaultReplicatedMuxWriteTimeout (30s).
+	WriteTimeout time.Duration
+	// MaxPendingWriteBytes caps the bytes queued in the coalesced writer's
+	// pending buffer while a flush is already in flight. Zero selects
+	// DefaultReplicatedMuxMaxPendingWriteBytes.
+	MaxPendingWriteBytes int
 }
 
 // ReplicatedMuxStats is a detached snapshot of multiplexed connection counters.
@@ -261,6 +270,20 @@ func NewReplicatedMuxConn(conn net.Conn, opts ReplicatedMuxOptions) (*Replicated
 	if readBufBytes <= 0 {
 		readBufBytes = replicatedServerReadBufferBytes
 	}
+	writeTimeout := opts.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = DefaultReplicatedMuxWriteTimeout
+	}
+	if writeTimeout > AbsoluteMaxReplicatedRequestTimeout {
+		writeTimeout = AbsoluteMaxReplicatedRequestTimeout
+	}
+	maxPendingWriteBytes := opts.MaxPendingWriteBytes
+	if maxPendingWriteBytes <= 0 {
+		maxPendingWriteBytes = DefaultReplicatedMuxMaxPendingWriteBytes
+	}
+	if int64(maxPendingWriteBytes) > AbsoluteMaxReplicatedInFlightFrameBytes {
+		maxPendingWriteBytes = int(AbsoluteMaxReplicatedInFlightFrameBytes)
+	}
 	slots := make([]muxStreamSlot, slotCount)
 	for i := range slots {
 		slots[i].gen = 1
@@ -284,7 +307,7 @@ func NewReplicatedMuxConn(conn net.Conn, opts ReplicatedMuxOptions) (*Replicated
 		closedCh:           make(chan struct{}),
 		readerDone:         make(chan struct{}),
 	}
-	c.writer.init(conn)
+	c.writer.init(conn, writeTimeout, maxPendingWriteBytes, time.Time{}, c.fail)
 	if !opts.DisableRouteHandle {
 		c.routes = newClientRouteTable(opts.MaxRouteHandles)
 	}
@@ -315,6 +338,7 @@ func (c *ReplicatedMuxConn) Close() error {
 		return nil
 	}
 	c.fail(net.ErrClosed)
+	c.writer.waitBackground()
 	<-c.readerDone
 	return nil
 }
@@ -539,17 +563,26 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 	// without holding writer.mu across conn.Write.
 	c.writer.mu.Lock()
 	var (
-		encErr   error
-		writeErr error
+		encErr    error
+		writeErr  error
+		neverSent bool
 	)
-	alreadyClosed := c.closed.Load()
-	if alreadyClosed {
+	if c.closed.Load() {
+		neverSent = true
 		writeErr = c.closedErr()
 		c.writer.mu.Unlock()
 	} else if c.writer.failed {
-		alreadyClosed = true
+		neverSent = true
 		writeErr = c.writer.failErr
 		c.writer.mu.Unlock()
+	} else if ctx.Err() != nil {
+		neverSent = true
+		writeErr = context.Cause(ctx)
+		c.writer.mu.Unlock()
+	} else if c.writer.flushing && c.writer.maxPendingBytes > 0 &&
+		len(c.writer.pending.buf) >= c.writer.maxPendingBytes {
+		neverSent = true
+		writeErr = c.writer.failBackpressureLocked()
 	} else {
 		prevLen := len(c.writer.pending.buf)
 		if useHandle != 0 {
@@ -559,10 +592,22 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 			encErr = c.writer.enc.EncodeReplicatedMuxRequest(&c.writer.pending, streamID, regHandle, request)
 		}
 		if encErr != nil {
+			clear(c.writer.pending.buf[prevLen:])
 			c.writer.pending.buf = c.writer.pending.buf[:prevLen]
-			c.writer.mu.Unlock()
+			if errors.Is(encErr, ErrReplicatedMuxWriteBackpressure) {
+				neverSent = true
+				writeErr = c.writer.failBackpressureLocked()
+				encErr = nil
+			} else {
+				c.writer.mu.Unlock()
+			}
 		} else {
-			writeErr = c.writer.flushAfterAppendLocked()
+			if dl, ok := ctx.Deadline(); ok {
+				if c.writer.pendingDeadline.IsZero() || dl.Before(c.writer.pendingDeadline) {
+					c.writer.pendingDeadline = dl
+				}
+			}
+			writeErr = c.writer.flushAfterAppendLocked(ctx)
 		}
 	}
 
@@ -577,11 +622,14 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		if encErr != nil {
 			return false, 0, 0, encErr
 		}
-		if alreadyClosed {
+		if neverSent {
 			return false, 0, 0, writeErr
 		}
 		// A failed write may have left partial bytes on the TCP stream.
 		c.fail(writeErr)
+		if ctx.Err() != nil && isMuxWriteTimeoutError(writeErr) {
+			return false, 0, 0, wrapMuxTransportError(request, errors.Join(context.Cause(ctx), writeErr))
+		}
 		return false, 0, 0, wrapMuxTransportError(request, writeErr)
 	}
 

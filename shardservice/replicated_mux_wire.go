@@ -145,7 +145,7 @@ func (t *serverRouteTable) publishLocked() {
 }
 
 func (t *serverRouteTable) lookup(handle uint32) (replicatedRouteKey, bool) {
-	if handle == 0 {
+	if t == nil || handle == 0 {
 		return replicatedRouteKey{}, false
 	}
 	m := t.snap.Load()
@@ -157,7 +157,7 @@ func (t *serverRouteTable) lookup(handle uint32) (replicatedRouteKey, bool) {
 }
 
 func (t *serverRouteTable) register(handle uint32, key replicatedRouteKey) bool {
-	if handle == 0 {
+	if t == nil || handle == 0 {
 		return false
 	}
 	t.mu.Lock()
@@ -183,7 +183,7 @@ func (t *serverRouteTable) register(handle uint32, key replicatedRouteKey) bool 
 }
 
 func (t *serverRouteTable) evict(handle uint32) {
-	if handle == 0 {
+	if t == nil || handle == 0 {
 		return
 	}
 	t.mu.Lock()
@@ -1022,6 +1022,12 @@ func DecodeReplicatedMuxRequest(r io.Reader) (uint32, *ReplicatedRequest, error)
 	decoded, _, _, _, err := decodeReplicatedMuxRequestIntoReuse(r, nil, nil, nil, false, &header, nil)
 	if err != nil {
 		return 0, nil, err
+	}
+	if decoded.unknownHandle {
+		return 0, nil, ErrReplicatedUnknownRouteHandle
+	}
+	if decoded.request == nil {
+		return 0, nil, ErrReplicatedWire
 	}
 	return decoded.streamID, decoded.request, nil
 }

@@ -213,6 +213,10 @@ func (mc *muxServerConn) writeMuxResponse(
 		mc.writer.mu.Unlock()
 		return err
 	}
+	if mc.writer.flushing && mc.writer.maxPendingBytes > 0 &&
+		len(mc.writer.pending.buf) >= mc.writer.maxPendingBytes {
+		return mc.writer.failBackpressureLocked()
+	}
 	prevLen := len(mc.writer.pending.buf)
 	var encErr error
 	if useCompact {
@@ -225,11 +229,15 @@ func (mc *muxServerConn) writeMuxResponse(
 		)
 	}
 	if encErr != nil {
+		clear(mc.writer.pending.buf[prevLen:])
 		mc.writer.pending.buf = mc.writer.pending.buf[:prevLen]
+		if errors.Is(encErr, ErrReplicatedMuxWriteBackpressure) {
+			return mc.writer.failBackpressureLocked()
+		}
 		mc.writer.mu.Unlock()
 		return encErr
 	}
-	return mc.writer.flushAfterAppendLocked()
+	return mc.writer.flushAfterAppendLocked(nil)
 }
 
 func (mc *muxServerConn) recordWriteErr(err error) {
@@ -471,7 +479,16 @@ func (server *ReplicatedServer) serveReplicatedMuxConn(
 		jobs:          make(chan *muxServerSlot),
 		maxWorkers:    maxInFlight,
 	}
-	mc.writer.init(conn)
+	writeTimeout := server.requestTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = DefaultReplicatedMuxWriteTimeout
+	}
+	maxPendingBytes := DefaultReplicatedMuxMaxPendingWriteBytes
+	if server.frames.limit > 0 && server.frames.limit < int64(maxPendingBytes) {
+		maxPendingBytes = int(server.frames.limit)
+	}
+	connDeadline, _ := connCtx.Deadline()
+	mc.writer.init(conn, writeTimeout, maxPendingBytes, connDeadline, mc.recordWriteErr)
 	for i := range mc.slots {
 		mc.slots[i].reqCtx.init(connCtx)
 		mc.freeStack = append(mc.freeStack, &mc.slots[i])
