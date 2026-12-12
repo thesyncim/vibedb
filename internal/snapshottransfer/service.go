@@ -680,12 +680,12 @@ func (r *Receiver) receiveResponse(ctx context.Context, conn rafttransport.PeerC
 		defer lease.Release()
 		baseOffset := offset
 		for position := 0; position < len(chunk); {
-			// The part digest and Repository.AppendContext's validation each do a
-			// SHA-256 pass after the response hash above; reserve both before
-			// entering the repository lock.
+			// The full chunk digest was already authenticated above via
+			// budgetedHashChunk; appendVerifiedContext writes the verified
+			// slice without re-hashing under the repository lock.
 			count, budgetErr := consumeBudgetBytes(ctx, r.Budget, lease,
 				uint64(len(chunk)-position), func(bytes uint64) migrationbudget.Cost {
-					return migrationbudget.Cost{CPU: bytes * 2, DiskWrite: bytes}
+					return migrationbudget.Cost{DiskWrite: bytes}
 				})
 			if budgetErr != nil {
 				return budgetErr
@@ -695,7 +695,7 @@ func (r *Receiver) receiveResponse(ctx context.Context, conn rafttransport.PeerC
 			}
 			countInt := int(count)
 			part := chunk[position : position+countInt]
-			if _, _, err = r.Repository.AppendContextWithLease(ctx, lease, d, baseOffset+uint64(position), part, sha256.Sum256(part)); err != nil {
+			if _, _, err = r.Repository.appendVerifiedContext(ctx, lease, d, baseOffset+uint64(position), part); err != nil {
 				return err
 			}
 			position += countInt
@@ -707,7 +707,7 @@ func (r *Receiver) receiveResponse(ctx context.Context, conn rafttransport.PeerC
 		r.bytes.Add(uint64(len(chunk)))
 		return nil
 	}
-	_, _, err = r.Repository.AppendContext(ctx, d, offset, chunk, digest)
+	_, _, err = r.Repository.appendVerifiedContext(ctx, nil, d, offset, chunk)
 	if err == nil {
 		r.chunks.Add(1)
 		r.bytes.Add(uint64(len(chunk)))

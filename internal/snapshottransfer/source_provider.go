@@ -53,6 +53,8 @@ type sourceExportWorkspace struct {
 	transfer []byte
 }
 
+const maxFailedExportPinTombstones = 128
+
 // RetainedSourceExportProvider binds source export to one retained local RF3
 // member and one enrolled target. It owns the bounded artifact repository and
 // a fixed workspace pool; the hot export path does not allocate chunk buffers.
@@ -65,15 +67,21 @@ type RetainedSourceExportProvider struct {
 	closed      bool
 	activePlans int
 	plansIdle   *sync.Cond
-	// pins keeps one cut per exact export request. A short RPC deadline must
-	// not mint a newer applied index and abandon the bytes already written.
+	// pins keeps one active cut per exact export request. A short RPC deadline
+	// must not mint a newer applied index and abandon the bytes already written.
+	// Only live pins count against options.MaxConcurrent.
 	pins map[SourceControlRequest]*retainedExportPin
+	// failedPins keeps a bounded FIFO ring of permanent export failure tombstones
+	// so exact retries return their terminal error without consuming live
+	// MaxConcurrent slots.
+	failedPins      map[SourceControlRequest]error
+	failedPinRing   []SourceControlRequest
+	failedPinCursor int
 }
 
 type retainedExportPin struct {
-	snapshot    *replicatedstate.ReadSnapshot
-	terminalErr error
-	busy        bool
+	snapshot *replicatedstate.ReadSnapshot
+	busy     bool
 }
 
 // InstallAbandonmentExitFaultForQualification installs one deterministic
@@ -461,10 +469,10 @@ func (provider *RetainedSourceExportProvider) checkoutExportPin(
 	if provider.closed || provider.repository == nil {
 		return nil, false, ErrSourceControl
 	}
+	if terminalErr := provider.failedPins[request]; terminalErr != nil {
+		return nil, false, terminalErr
+	}
 	if pin := provider.pins[request]; pin != nil {
-		if pin.terminalErr != nil {
-			return nil, false, pin.terminalErr
-		}
 		if pin.busy || pin.snapshot == nil {
 			return nil, false, ErrBound
 		}
@@ -482,9 +490,10 @@ func (provider *RetainedSourceExportProvider) checkoutExportPin(
 	return pin, false, nil
 }
 
-// failExportPin releases a permanently invalid cut but keeps a bounded
-// terminal record for the request. A retry returns the same failure instead
-// of silently capturing a later applied index under the old request identity.
+// failExportPin releases a permanently invalid cut, frees its live MaxConcurrent
+// slot, and records a bounded FIFO tombstone for the request. A retry returns
+// the same failure instead of silently capturing a later applied index under the
+// old request identity, while new export requests never wedge with ErrBound.
 func (provider *RetainedSourceExportProvider) failExportPin(
 	request SourceControlRequest,
 	expected *retainedExportPin,
@@ -502,12 +511,39 @@ func (provider *RetainedSourceExportProvider) failExportPin(
 	}
 	snapshot := pin.snapshot
 	pin.snapshot = nil
-	pin.terminalErr = terminalErr
+	pin.busy = false
+	delete(provider.pins, request)
+	if terminalErr != nil {
+		provider.recordFailedPinLocked(request, terminalErr)
+	}
 	provider.mu.Unlock()
 	if snapshot != nil {
 		return snapshot.Close()
 	}
 	return nil
+}
+
+func (provider *RetainedSourceExportProvider) recordFailedPinLocked(
+	request SourceControlRequest,
+	terminalErr error,
+) {
+	if provider.failedPins == nil {
+		provider.failedPins = make(map[SourceControlRequest]error)
+		provider.failedPinRing = make([]SourceControlRequest, 0, maxFailedExportPinTombstones)
+	}
+	if _, exists := provider.failedPins[request]; exists {
+		provider.failedPins[request] = terminalErr
+		return
+	}
+	if len(provider.failedPinRing) < maxFailedExportPinTombstones {
+		provider.failedPinRing = append(provider.failedPinRing, request)
+	} else {
+		evicted := provider.failedPinRing[provider.failedPinCursor]
+		delete(provider.failedPins, evicted)
+		provider.failedPinRing[provider.failedPinCursor] = request
+		provider.failedPinCursor = (provider.failedPinCursor + 1) % maxFailedExportPinTombstones
+	}
+	provider.failedPins[request] = terminalErr
 }
 
 func permanentSourceExportFailure(err error) bool {
@@ -689,6 +725,9 @@ func (provider *RetainedSourceExportProvider) Close() error {
 	repository := provider.repository
 	pins := provider.pins
 	provider.pins = nil
+	provider.failedPins = nil
+	provider.failedPinRing = nil
+	provider.failedPinCursor = 0
 	provider.mu.Unlock()
 	var closeErr error
 	for _, pin := range pins {

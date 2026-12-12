@@ -1,6 +1,7 @@
 package snapshottransfer
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -23,6 +24,20 @@ const cursorBytes = 48
 
 var cursorMagic = [8]byte{'V', 'B', 'S', 'C', 'U', 'R', 0, 0}
 
+type verifierScratch struct {
+	reader  *bufio.Reader
+	payload []byte
+}
+
+var verifierScratchPool = sync.Pool{
+	New: func() any {
+		return &verifierScratch{
+			reader:  bufio.NewReaderSize(nil, 64<<10),
+			payload: make([]byte, 0, 64<<10),
+		}
+	},
+}
+
 type Limits struct {
 	MaxArtifacts     int
 	MaxArtifactBytes uint64
@@ -40,9 +55,12 @@ type record struct {
 	stageBytes uint64
 	complete   bool
 	file       *os.File
+	stageFile  *os.File
 	cursorLive bool
 	tempLive   bool
-	readers    uint32
+	readers    atomic.Uint32
+	appendMu   sync.Mutex
+	appending  bool
 	finishMu   sync.Mutex
 	finishing  bool
 }
@@ -115,7 +133,7 @@ type Repository struct {
 	budget    *migrationbudget.Budget
 	budgeted  bool
 	fault     func(repositoryFault) error
-	finishes  sync.WaitGroup
+	inflight  sync.WaitGroup
 	exportSeq atomic.Uint64
 }
 
@@ -286,18 +304,7 @@ func (r *Repository) recover() error {
 			verifyErr := error(nil)
 			if readErr == nil && descriptorErr == nil && statErr == nil && d.ArtifactBytes <= r.limits.MaxArtifactBytes &&
 				d.ArtifactHash == hash && info.Size() == int64(DescriptorBytes)+int64(d.ArtifactBytes) {
-				if r.budget != nil {
-					verifyErr = verifyFileHashBudgeted(context.Background(), r.budget, nil, file, d)
-				} else {
-					verifyErr = verifyFileHash(file, d)
-				}
-				if verifyErr == nil {
-					if r.budgeted {
-						verifyErr = verifyReplicatedArtifactBudgeted(context.Background(), r.budget, nil, file, d)
-					} else {
-						verifyErr = r.verify(file, d)
-					}
-				}
+				verifyErr = verifyArtifactFile(context.Background(), r.budget, nil, r.budgeted, r.verify, file, d)
 			} else {
 				verifyErr = ErrRepository
 			}
@@ -345,13 +352,14 @@ func (r *Repository) recover() error {
 		var raw [DescriptorBytes]byte
 		_, readErr := io.ReadFull(file, raw[:])
 		info, statErr := file.Stat()
-		_ = file.Close()
 		if readErr != nil || statErr != nil {
+			_ = file.Close()
 			return errors.Join(ErrRepository, readErr, statErr)
 		}
 		d, err := OpenDescriptor(raw[:])
 		if err != nil || d.ArtifactHash != hash || d.ArtifactBytes > r.limits.MaxArtifactBytes ||
 			info.Size() < DescriptorBytes || uint64(info.Size()-DescriptorBytes) > d.ArtifactBytes {
+			_ = file.Close()
 			return errors.Join(ErrRepository, err)
 		}
 		stage, cursor, _, published := artifactNames(hash)
@@ -359,30 +367,14 @@ func (r *Repository) recover() error {
 			complete: kind == 'p'}
 		if rec.complete {
 			rec.offset = d.ArtifactBytes
-			publishedFile, openErr := openRegular(r.root, published, os.O_RDONLY, 0)
-			if openErr != nil {
-				return openErr
-			}
-			var verifyErr error
-			if r.budget != nil {
-				verifyErr = verifyFileHashBudgeted(context.Background(), r.budget, nil, publishedFile, d)
-			} else {
-				verifyErr = verifyFileHash(publishedFile, d)
-			}
-			if verifyErr == nil {
-				if r.budgeted {
-					verifyErr = verifyReplicatedArtifactBudgeted(context.Background(), r.budget, nil, publishedFile, d)
-				} else {
-					verifyErr = r.verify(publishedFile, d)
-				}
-			}
-			if verifyErr != nil {
-				_ = publishedFile.Close()
+			if verifyErr := verifyArtifactFile(context.Background(), r.budget, nil, r.budgeted, r.verify, file, d); verifyErr != nil {
+				_ = file.Close()
 				return verifyErr
 			}
-			rec.file = publishedFile
+			rec.file = file
 			_ = r.root.Remove(cursor)
 		} else {
+			_ = file.Close()
 			rec.offset, err = r.readCursor(cursor, hash)
 			if errors.Is(err, os.ErrNotExist) {
 				rec.offset, err = 0, nil
@@ -454,29 +446,34 @@ func (r *Repository) readCursor(name string, hash [sha256.Size]byte) (uint64, er
 	return binary.BigEndian.Uint64(raw[40:48]), nil
 }
 
-func (r *Repository) persistCursor(rec *record, offset uint64) error {
+// persistCursorOutOfLock atomically persists the durable resume cursor without
+// holding r.mu across disk or directory fsyncs. Callers must hold rec.appendMu,
+// have rec.appending and rec.tempLive set, hold r.inflight, and have already
+// reserved cursorBytes in r.diskBytes.
+func (r *Repository) persistCursorOutOfLock(
+	root *os.Root, rec *record, offset uint64, fault func(repositoryFault) error,
+) error {
 	_, cursor, temporary, _ := artifactNames(rec.descriptor.ArtifactHash)
-	if rec.tempLive {
-		return ErrOutcomeUnknown
-	}
-	if !r.addDisk(cursorBytes) {
-		return ErrBound
-	}
-	rec.tempLive = true
-	f, err := r.root.OpenFile(temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := root.OpenFile(temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		rec.tempLive = false
-		r.subtractDisk(cursorBytes)
+		r.mu.Lock()
+		if rec.tempLive {
+			rec.tempLive = false
+			r.subtractDisk(cursorBytes)
+		}
+		r.mu.Unlock()
 		return err
 	}
 	renamed := false
 	defer func() {
 		if !renamed {
-			if removeErr := r.root.Remove(temporary); removeErr == nil || errors.Is(removeErr, os.ErrNotExist) {
+			if removeErr := root.Remove(temporary); removeErr == nil || errors.Is(removeErr, os.ErrNotExist) {
+				r.mu.Lock()
 				if rec.tempLive {
 					rec.tempLive = false
 					r.subtractDisk(cursorBytes)
 				}
+				r.mu.Unlock()
 			}
 		}
 	}()
@@ -491,19 +488,23 @@ func (r *Repository) persistCursor(rec *record, offset uint64) error {
 	if err != nil {
 		return err
 	}
-	if err = r.inject(faultAfterCursorTempSync); err != nil {
-		return errors.Join(ErrOutcomeUnknown, err)
+	if fault != nil {
+		if err = fault(faultAfterCursorTempSync); err != nil {
+			return errors.Join(ErrOutcomeUnknown, err)
+		}
 	}
-	if err = replaceRepositoryEntry(r.root, temporary, cursor); err != nil {
+	if err = replaceRepositoryEntry(root, temporary, cursor); err != nil {
 		return err
 	}
 	renamed = true
+	r.mu.Lock()
 	rec.tempLive = false
 	if rec.cursorLive {
 		r.subtractDisk(cursorBytes)
 	}
 	rec.cursorLive = true
-	if err = syncRoot(r.root); err != nil {
+	r.mu.Unlock()
+	if err = syncRoot(root); err != nil {
 		return errors.Join(ErrOutcomeUnknown, err)
 	}
 	return nil
@@ -541,27 +542,27 @@ func (r *Repository) OffsetContextWithLease(
 func (r *Repository) offsetContext(
 	ctx context.Context, lease *migrationbudget.Lease, d Descriptor,
 ) (uint64, bool, error) {
-	r.mu.Lock()
+	r.mu.RLock()
 	if r.closed || !d.Valid() || d.ArtifactBytes > r.limits.MaxArtifactBytes {
-		r.mu.Unlock()
+		r.mu.RUnlock()
 		return 0, false, ErrDescriptor
 	}
 	rec := r.records[d.ArtifactHash]
 	if rec == nil {
-		r.mu.Unlock()
+		r.mu.RUnlock()
 		return 0, false, nil
 	}
 	if rec.descriptor != d {
-		r.mu.Unlock()
+		r.mu.RUnlock()
 		return 0, false, ErrStaleFence
 	}
 	shouldFinish := !rec.complete && rec.offset == d.ArtifactBytes
 	if !shouldFinish {
 		offset, complete := rec.offset, rec.complete
-		r.mu.Unlock()
+		r.mu.RUnlock()
 		return offset, complete, nil
 	}
-	r.mu.Unlock()
+	r.mu.RUnlock()
 	if err := r.finish(ctx, lease, rec); err != nil {
 		r.mu.RLock()
 		offset := rec.offset
@@ -601,112 +602,304 @@ func (r *Repository) appendContext(ctx context.Context, lease *migrationbudget.L
 	if ctx == nil {
 		return 0, false, migrationbudget.ErrInvalidConfig
 	}
-	r.mu.Lock()
-	locked := true
-	defer func() {
-		if locked {
-			r.mu.Unlock()
-		}
-	}()
-	if r.closed || !d.Valid() || d.ArtifactBytes > r.limits.MaxArtifactBytes ||
-		len(chunk) == 0 || len(chunk) > int(d.ChunkBytes) || sha256.Sum256(chunk) != digest ||
+	if r == nil || !d.Valid() || d.ArtifactBytes > r.limits.MaxArtifactBytes ||
+		len(chunk) == 0 || len(chunk) > int(d.ChunkBytes) ||
 		offset > d.ArtifactBytes || uint64(len(chunk)) > d.ArtifactBytes-offset {
 		return 0, false, ErrChunk
 	}
-	rec, err := r.ensure(d)
-	if err != nil {
-		return 0, false, err
+	if sha256.Sum256(chunk) != digest {
+		return 0, false, ErrChunk
 	}
-	if !rec.complete && rec.offset == d.ArtifactBytes {
-		r.mu.Unlock()
-		locked = false
-		finishErr := r.finish(ctx, lease, rec)
-		r.mu.RLock()
-		offset, complete := rec.offset, rec.complete
-		r.mu.RUnlock()
-		if finishErr != nil {
-			return offset, false, finishErr
-		}
-		return offset, complete, nil
-	}
-	if offset < rec.offset || rec.complete {
-		if offset <= rec.offset && uint64(len(chunk)) <= rec.offset-offset &&
-			r.recordBytesEqual(rec, offset, chunk) {
-			return rec.offset, rec.complete, nil
-		}
-		return rec.offset, rec.complete, ErrChunk
-	}
-	if offset > rec.offset {
-		return rec.offset, false, ErrChunk
-	}
-	targetEnd := offset + uint64(len(chunk))
-	dataGrowth := uint64(0)
-	if targetEnd > rec.stageBytes {
-		dataGrowth = targetEnd - rec.stageBytes
-	}
-	if !r.canAddDisk(dataGrowth + cursorBytes) {
-		return rec.offset, false, ErrBound
-	}
-	f, err := openRegular(r.root, rec.stage, os.O_RDWR, 0)
-	if err != nil {
-		return rec.offset, false, err
-	}
-	written, writeErr := f.WriteAt(chunk, int64(DescriptorBytes)+int64(offset))
-	physicalEnd := offset + uint64(max(written, 0))
-	if physicalEnd > rec.stageBytes {
-		growth := physicalEnd - rec.stageBytes
-		if !r.addDisk(growth) {
-			_ = f.Close()
-			return rec.offset, false, ErrBound
-		}
-		rec.stageBytes = physicalEnd
-	}
-	err = writeErr
-	if err == nil {
-		err = f.Sync()
-	}
-	err = errors.Join(err, f.Close())
-	if err != nil {
-		return rec.offset, false, err
-	}
-	next := offset + uint64(len(chunk))
-	if err = r.persistCursor(rec, next); err != nil {
-		return rec.offset, false, err
-	}
-	rec.offset = next
-	if next == d.ArtifactBytes {
-		r.mu.Unlock()
-		locked = false
-		finishErr := r.finish(ctx, lease, rec)
-		r.mu.RLock()
-		offset, complete := rec.offset, rec.complete
-		r.mu.RUnlock()
-		if finishErr != nil {
-			return offset, false, finishErr
-		}
-		return offset, complete, nil
-	}
-	return rec.offset, rec.complete, nil
+	return r.appendVerifiedContext(ctx, lease, d, offset, chunk)
 }
 
-func (r *Repository) recordBytesEqual(rec *record, offset uint64, expected []byte) bool {
-	var f *os.File
-	closeFile := false
-	if rec.complete {
-		f = rec.file
-	} else {
-		var err error
-		f, err = openRegular(r.root, rec.stage, os.O_RDONLY, 0)
-		if err != nil {
-			return false
-		}
-		closeFile = true
+// appendVerifiedContext appends one chunk whose integrity has already been
+// authenticated by the caller (public Append* verifies the chunk SHA-256
+// outside r.mu before calling here; Receiver verifies the wire digest once
+// before appending). Per-artifact stage writes, fsyncs, and cursor persistence
+// run under rec.appendMu outside global r.mu so concurrent artifacts and
+// readers are never stalled behind another artifact's fsync.
+func (r *Repository) appendVerifiedContext(
+	ctx context.Context, lease *migrationbudget.Lease, d Descriptor, offset uint64, chunk []byte,
+) (uint64, bool, error) {
+	if ctx == nil {
+		return 0, false, migrationbudget.ErrInvalidConfig
 	}
+	if r == nil || !d.Valid() || d.ArtifactBytes > r.limits.MaxArtifactBytes ||
+		len(chunk) == 0 || len(chunk) > int(d.ChunkBytes) ||
+		offset > d.ArtifactBytes || uint64(len(chunk)) > d.ArtifactBytes-offset {
+		return 0, false, ErrChunk
+	}
+	for {
+		r.mu.RLock()
+		if r.closed || r.root == nil {
+			r.mu.RUnlock()
+			return 0, false, ErrChunk
+		}
+		rec := r.records[d.ArtifactHash]
+		r.mu.RUnlock()
+
+		if rec == nil {
+			r.mu.Lock()
+			if r.closed || r.root == nil {
+				r.mu.Unlock()
+				return 0, false, ErrChunk
+			}
+			var err error
+			rec, err = r.ensure(d)
+			r.mu.Unlock()
+			if err != nil {
+				return 0, false, err
+			}
+		} else if rec.descriptor != d {
+			return 0, false, ErrStaleFence
+		}
+
+		// Acquire per-record appendMu outside r.mu to avoid lock inversion.
+		rec.appendMu.Lock()
+
+		r.mu.Lock()
+		if r.closed || r.root == nil {
+			r.mu.Unlock()
+			rec.appendMu.Unlock()
+			return 0, false, ErrChunk
+		}
+		if r.records[d.ArtifactHash] != rec {
+			// Record was retired while waiting on rec.appendMu; re-resolve.
+			r.mu.Unlock()
+			rec.appendMu.Unlock()
+			continue
+		}
+		if rec.descriptor != d {
+			r.mu.Unlock()
+			rec.appendMu.Unlock()
+			return 0, false, ErrStaleFence
+		}
+		if !rec.complete && rec.offset == d.ArtifactBytes {
+			r.mu.Unlock()
+			rec.appendMu.Unlock()
+			finishErr := r.finish(ctx, lease, rec)
+			r.mu.RLock()
+			curOffset, complete := rec.offset, rec.complete
+			r.mu.RUnlock()
+			if finishErr != nil {
+				return curOffset, false, finishErr
+			}
+			return curOffset, complete, nil
+		}
+		if offset < rec.offset || rec.complete {
+			curOffset, complete := rec.offset, rec.complete
+			if offset <= curOffset && uint64(len(chunk)) <= curOffset-offset {
+				if complete {
+					f := rec.file
+					if f == nil {
+						r.mu.Unlock()
+						rec.appendMu.Unlock()
+						return curOffset, complete, ErrChunk
+					}
+					rec.readers.Add(1)
+					r.inflight.Add(1)
+					r.mu.Unlock()
+					rec.appendMu.Unlock()
+					equal := fileBytesEqual(f, offset, chunk)
+					rec.readers.Add(^uint32(0))
+					r.inflight.Done()
+					if equal {
+						return curOffset, complete, nil
+					}
+					return curOffset, complete, ErrChunk
+				}
+				rec.appending = true
+				r.inflight.Add(1)
+				root := r.root
+				stageFile := rec.stageFile
+				stageName := rec.stage
+				r.mu.Unlock()
+
+				equal, opened := stageBytesEqual(root, stageFile, stageName, offset, chunk)
+
+				var closeOpened *os.File
+				r.mu.Lock()
+				if opened != nil {
+					if rec.stageFile == nil && !r.closed && r.records[d.ArtifactHash] == rec && !rec.complete {
+						rec.stageFile = opened
+					} else {
+						closeOpened = opened
+					}
+				}
+				rec.appending = false
+				r.mu.Unlock()
+				if closeOpened != nil {
+					_ = closeOpened.Close()
+				}
+				r.inflight.Done()
+				rec.appendMu.Unlock()
+				if equal {
+					return curOffset, complete, nil
+				}
+				return curOffset, complete, ErrChunk
+			}
+			r.mu.Unlock()
+			rec.appendMu.Unlock()
+			return curOffset, complete, ErrChunk
+		}
+		if offset > rec.offset {
+			curOffset := rec.offset
+			r.mu.Unlock()
+			rec.appendMu.Unlock()
+			return curOffset, false, ErrChunk
+		}
+		if rec.finishing {
+			curOffset := rec.offset
+			r.mu.Unlock()
+			rec.appendMu.Unlock()
+			return curOffset, false, ErrArtifactBusy
+		}
+		if rec.tempLive {
+			curOffset := rec.offset
+			r.mu.Unlock()
+			rec.appendMu.Unlock()
+			return curOffset, false, ErrOutcomeUnknown
+		}
+		targetEnd := offset + uint64(len(chunk))
+		reservedData := uint64(0)
+		if targetEnd > rec.stageBytes {
+			reservedData = targetEnd - rec.stageBytes
+		}
+		if !r.addDisk(reservedData + cursorBytes) {
+			curOffset := rec.offset
+			r.mu.Unlock()
+			rec.appendMu.Unlock()
+			return curOffset, false, ErrBound
+		}
+		rec.appending = true
+		r.inflight.Add(1)
+		root := r.root
+		stageFile := rec.stageFile
+		stageName := rec.stage
+		r.mu.Unlock()
+
+		var opened *os.File
+		if stageFile == nil {
+			var openErr error
+			opened, openErr = openRegular(root, stageName, os.O_RDWR, 0)
+			if openErr != nil {
+				r.mu.Lock()
+				r.subtractDisk(reservedData + cursorBytes)
+				curOffset := rec.offset
+				rec.appending = false
+				r.mu.Unlock()
+				r.inflight.Done()
+				rec.appendMu.Unlock()
+				return curOffset, false, openErr
+			}
+			stageFile = opened
+		}
+
+		written, writeErr := stageFile.WriteAt(chunk, int64(DescriptorBytes)+int64(offset))
+		if writeErr == nil && written != len(chunk) {
+			writeErr = io.ErrShortWrite
+		}
+		syncErr := error(nil)
+		if writeErr == nil {
+			syncErr = stageFile.Sync()
+		}
+		ioErr := errors.Join(writeErr, syncErr)
+		physicalEnd := min(targetEnd, offset+uint64(max(written, 0)))
+
+		var closeOpened *os.File
+		r.mu.Lock()
+		if opened != nil {
+			if rec.stageFile == nil && !r.closed && r.records[d.ArtifactHash] == rec && !rec.complete {
+				rec.stageFile = opened
+			} else {
+				closeOpened = opened
+			}
+		}
+		actualGrowth := uint64(0)
+		if physicalEnd > rec.stageBytes {
+			actualGrowth = physicalEnd - rec.stageBytes
+			rec.stageBytes = physicalEnd
+		}
+		unusedData := reservedData - actualGrowth
+		if ioErr != nil {
+			r.subtractDisk(unusedData + cursorBytes)
+			curOffset := rec.offset
+			rec.appending = false
+			r.mu.Unlock()
+			if closeOpened != nil {
+				_ = closeOpened.Close()
+			}
+			r.inflight.Done()
+			rec.appendMu.Unlock()
+			return curOffset, false, ioErr
+		}
+		if r.closed {
+			r.subtractDisk(unusedData + cursorBytes)
+			curOffset := rec.offset
+			rec.appending = false
+			r.mu.Unlock()
+			if closeOpened != nil {
+				_ = closeOpened.Close()
+			}
+			r.inflight.Done()
+			rec.appendMu.Unlock()
+			return curOffset, false, ErrRepository
+		}
+		if unusedData != 0 {
+			r.subtractDisk(unusedData)
+		}
+		rec.tempLive = true
+		fault := r.fault
+		r.mu.Unlock()
+		if closeOpened != nil {
+			_ = closeOpened.Close()
+		}
+
+		next := targetEnd
+		persistErr := r.persistCursorOutOfLock(root, rec, next, fault)
+
+		r.mu.Lock()
+		if persistErr == nil {
+			rec.offset = next
+		}
+		curOffset, complete := rec.offset, rec.complete
+		rec.appending = false
+		r.mu.Unlock()
+		r.inflight.Done()
+		rec.appendMu.Unlock()
+
+		if persistErr != nil {
+			return curOffset, false, persistErr
+		}
+		if next == d.ArtifactBytes {
+			finishErr := r.finish(ctx, lease, rec)
+			r.mu.RLock()
+			curOffset, complete = rec.offset, rec.complete
+			r.mu.RUnlock()
+			if finishErr != nil {
+				return curOffset, false, finishErr
+			}
+			return curOffset, complete, nil
+		}
+		return curOffset, complete, nil
+	}
+}
+
+func stageBytesEqual(root *os.Root, stageFile *os.File, stageName string, offset uint64, expected []byte) (bool, *os.File) {
+	if stageFile != nil {
+		return fileBytesEqual(stageFile, offset, expected), nil
+	}
+	f, err := openRegular(root, stageName, os.O_RDWR, 0)
+	if err != nil {
+		return false, nil
+	}
+	return fileBytesEqual(f, offset, expected), f
+}
+
+func fileBytesEqual(f *os.File, offset uint64, expected []byte) bool {
 	if f == nil {
 		return false
-	}
-	if closeFile {
-		defer f.Close()
 	}
 	var scratch [32 << 10]byte
 	position := int64(DescriptorBytes) + int64(offset)
@@ -837,7 +1030,7 @@ func (s *exportStage) commit(
 			s.abort()
 			return nil
 		}
-		if existing.finishing {
+		if existing.finishing || existing.appending {
 			r.mu.Unlock()
 			return ErrArtifactBusy
 		}
@@ -848,6 +1041,13 @@ func (s *exportStage) commit(
 		if !r.canAddDisk(growth) {
 			r.mu.Unlock()
 			return ErrBound
+		}
+		if existing.stageFile != nil {
+			if err := existing.stageFile.Close(); err != nil {
+				r.mu.Unlock()
+				return err
+			}
+			existing.stageFile = nil
 		}
 		if err := replaceRepositoryEntry(r.root, s.tempName, existing.stage); err != nil {
 			r.mu.Unlock()
@@ -925,13 +1125,14 @@ func (r *Repository) ensure(d Descriptor) (*record, error) {
 	if err == nil {
 		err = f.Sync()
 	}
-	err = errors.Join(err, f.Close())
 	if err != nil {
+		_ = f.Close()
 		_ = r.root.Remove(stage)
 		return nil, err
 	}
-	rec := &record{descriptor: d, stage: stage, published: published}
+	rec := &record{descriptor: d, stage: stage, published: published, stageFile: f}
 	if !r.addDisk(DescriptorBytes) {
+		_ = f.Close()
 		_ = r.root.Remove(stage)
 		return nil, ErrBound
 	}
@@ -961,18 +1162,20 @@ func (r *Repository) finish(ctx context.Context, lease *migrationbudget.Lease, r
 		r.mu.Unlock()
 		return ErrStaleFence
 	}
-	if rec.finishing {
+	if rec.finishing || rec.appending {
 		r.mu.Unlock()
 		return ErrArtifactBusy
 	}
 	rec.finishing = true
-	r.finishes.Add(1)
+	r.inflight.Add(1)
 	root := r.root
 	stage, published := rec.stage, rec.published
+	stageFile := rec.stageFile
+	rec.stageFile = nil
 	descriptor := rec.descriptor
 	budget, budgeted, verify := r.budget, r.budgeted, r.verify
 	r.mu.Unlock()
-	defer r.finishes.Done()
+	defer r.inflight.Done()
 	clearFinishing := func(err error) error {
 		r.mu.Lock()
 		rec.finishing = false
@@ -980,22 +1183,23 @@ func (r *Repository) finish(ctx context.Context, lease *migrationbudget.Lease, r
 		return err
 	}
 
-	f, err := openRegular(root, stage, os.O_RDONLY, 0)
-	fromStage := err == nil
-	if errors.Is(err, os.ErrNotExist) {
-		f, err = openRegular(root, published, os.O_RDONLY, 0)
-	}
-	if err != nil {
-		return clearFinishing(err)
-	}
-	err = verifyFileHashBudgeted(ctx, budget, lease, f, descriptor)
-	if err == nil {
-		if budgeted {
-			err = verifyReplicatedArtifactBudgeted(ctx, budget, lease, f, descriptor)
-		} else {
-			err = verify(f, descriptor)
+	var f *os.File
+	var err error
+	fromStage := false
+	if stageFile != nil {
+		f = stageFile
+		fromStage = true
+	} else {
+		f, err = openRegular(root, stage, os.O_RDONLY, 0)
+		fromStage = err == nil
+		if errors.Is(err, os.ErrNotExist) {
+			f, err = openRegular(root, published, os.O_RDONLY, 0)
+		}
+		if err != nil {
+			return clearFinishing(err)
 		}
 	}
+	err = verifyArtifactFile(ctx, budget, lease, budgeted, verify, f, descriptor)
 	err = errors.Join(err, f.Close())
 	if err != nil {
 		return clearFinishing(err)
@@ -1091,6 +1295,105 @@ func (r *Repository) subtractDisk(bytes uint64) {
 	r.diskBytes -= bytes
 }
 
+func verifyArtifactFile(
+	ctx context.Context, budget *migrationbudget.Budget, lease *migrationbudget.Lease,
+	budgeted bool, verify func(*os.File, Descriptor) error, f *os.File, d Descriptor,
+) error {
+	if budgeted {
+		return verifyReplicatedArtifactWithHashBudgeted(ctx, budget, lease, f, d)
+	}
+	if err := verifyFileHashBudgeted(ctx, budget, lease, f, d); err != nil {
+		return err
+	}
+	return verify(f, d)
+}
+
+// verifyReplicatedArtifactWithHashBudgeted fuses full-artifact SHA-256
+// authentication and replicated-state manifest/row verification into a single
+// buffered streaming read pass, enforcing exact file size and EOF fail-closed.
+func verifyReplicatedArtifactWithHashBudgeted(
+	ctx context.Context, budget *migrationbudget.Budget, lease *migrationbudget.Lease,
+	f *os.File, d Descriptor,
+) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() != int64(DescriptorBytes)+int64(d.ArtifactBytes) {
+		return ErrChunk
+	}
+	if _, err := f.Seek(DescriptorBytes, io.SeekStart); err != nil {
+		return err
+	}
+	var src io.Reader = f
+	if budget != nil {
+		src = budgetedVerifierReader{ctx: ctx, budget: budget, lease: lease, reader: f}
+	}
+	limited := &io.LimitedReader{R: src, N: int64(d.ArtifactBytes)}
+	h := sha256.New()
+	tee := io.TeeReader(limited, h)
+	scratch := verifierScratchPool.Get().(*verifierScratch)
+	scratch.reader.Reset(tee)
+	manifest, verifyErr := replicatedstate.VerifySnapshotArtifact(
+		scratch.reader, replicatedstate.SnapshotArtifactCallbacks{
+			PayloadBuffer: scratch.payload[:0],
+		},
+	)
+	scratch.reader.Reset(nil)
+	verifierScratchPool.Put(scratch)
+	if verifyErr != nil {
+		if errors.Is(verifyErr, context.Canceled) || errors.Is(verifyErr, context.DeadlineExceeded) ||
+			errors.Is(verifyErr, migrationbudget.ErrInvalidConfig) {
+			return verifyErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(verifyErr, ctxErr) {
+			return verifyErr
+		}
+		// Drain remaining payload bytes into h so tampered on-disk bytes still
+		// report ErrChunk (matching two-pass hash-first classification) while
+		// valid-hash malformed artifacts report ErrDescriptor.
+		_, drainErr := io.Copy(io.Discard, tee)
+		if drainErr != nil && (errors.Is(drainErr, context.Canceled) || errors.Is(drainErr, context.DeadlineExceeded)) {
+			return drainErr
+		}
+		var got [sha256.Size]byte
+		h.Sum(got[:0])
+		if drainErr == nil && limited.N == 0 && got != d.ArtifactHash {
+			return errors.Join(ErrChunk, verifyErr)
+		}
+		return errors.Join(ErrDescriptor, verifyErr)
+	}
+	if limited.N != 0 {
+		return ErrChunk
+	}
+	var extra [1]byte
+	if n, eofErr := f.Read(extra[:]); n != 0 || !errors.Is(eofErr, io.EOF) {
+		return ErrChunk
+	}
+	var got [sha256.Size]byte
+	h.Sum(got[:0])
+	if got != d.ArtifactHash {
+		return ErrChunk
+	}
+	if !manifestMatchesDescriptor(manifest, d) {
+		return ErrDescriptor
+	}
+	return nil
+}
+
+func manifestMatchesDescriptor(manifest replicatedstate.SnapshotArtifactManifest, d Descriptor) bool {
+	return manifest.EncodedBytes == d.ArtifactBytes &&
+		manifest.State.Applied == d.SnapshotIndex && manifest.State.LastTerm == d.SnapshotTerm &&
+		manifest.State.ReplicaSetVersion == d.ReplicaSetVersion &&
+		manifest.State.Binding.SchemaGeneration == d.SchemaGeneration &&
+		manifest.State.LastEntryDigest == d.Lineage &&
+		manifest.State.Binding.ClusterID == d.Group.ClusterID &&
+		manifest.State.Binding.ClusterIncarnation == d.Group.ClusterIncarnation &&
+		manifest.State.Binding.TopologyRecoveryEpoch == d.Group.TopologyRecoveryEpoch &&
+		manifest.State.Binding.ShardIncarnation == d.Group.ShardIncarnation &&
+		manifest.State.Binding.GroupID == d.Group.GroupID
+}
+
 func verifyFileHash(f *os.File, d Descriptor) error {
 	if _, err := f.Seek(DescriptorBytes, io.SeekStart); err != nil {
 		return err
@@ -1100,7 +1403,7 @@ func verifyFileHash(f *os.File, d Descriptor) error {
 		return err
 	}
 	var got [sha256.Size]byte
-	copy(got[:], h.Sum(nil))
+	h.Sum(got[:0])
 	if got != d.ArtifactHash {
 		return ErrChunk
 	}
@@ -1123,7 +1426,7 @@ func verifyFileHashBudgeted(
 		return err
 	}
 	var got [sha256.Size]byte
-	copy(got[:], h.Sum(nil))
+	h.Sum(got[:0])
 	if got != d.ArtifactHash {
 		return ErrChunk
 	}
@@ -1131,52 +1434,7 @@ func verifyFileHashBudgeted(
 }
 
 func verifyReplicatedArtifact(f *os.File, d Descriptor) error {
-	if _, err := f.Seek(DescriptorBytes, io.SeekStart); err != nil {
-		return err
-	}
-	manifest, err := replicatedstate.VerifySnapshotArtifact(io.LimitReader(f, int64(d.ArtifactBytes)), replicatedstate.SnapshotArtifactCallbacks{})
-	if err != nil || manifest.EncodedBytes != d.ArtifactBytes ||
-		manifest.State.Applied != d.SnapshotIndex || manifest.State.LastTerm != d.SnapshotTerm ||
-		manifest.State.ReplicaSetVersion != d.ReplicaSetVersion ||
-		manifest.State.Binding.SchemaGeneration != d.SchemaGeneration ||
-		manifest.State.LastEntryDigest != d.Lineage ||
-		manifest.State.Binding.ClusterID != d.Group.ClusterID ||
-		manifest.State.Binding.ClusterIncarnation != d.Group.ClusterIncarnation ||
-		manifest.State.Binding.TopologyRecoveryEpoch != d.Group.TopologyRecoveryEpoch ||
-		manifest.State.Binding.ShardIncarnation != d.Group.ShardIncarnation ||
-		manifest.State.Binding.GroupID != d.Group.GroupID {
-		return errors.Join(ErrDescriptor, err)
-	}
-	return nil
-}
-
-func verifyReplicatedArtifactBudgeted(
-	ctx context.Context, budget *migrationbudget.Budget, lease *migrationbudget.Lease,
-	f *os.File, d Descriptor,
-) error {
-	if budget == nil {
-		return verifyReplicatedArtifact(f, d)
-	}
-	if _, err := f.Seek(DescriptorBytes, io.SeekStart); err != nil {
-		return err
-	}
-	reader := budgetedVerifierReader{ctx: ctx, budget: budget, lease: lease, reader: f}
-	manifest, err := replicatedstate.VerifySnapshotArtifact(
-		io.LimitReader(reader, int64(d.ArtifactBytes)), replicatedstate.SnapshotArtifactCallbacks{},
-	)
-	if err != nil || manifest.EncodedBytes != d.ArtifactBytes ||
-		manifest.State.Applied != d.SnapshotIndex || manifest.State.LastTerm != d.SnapshotTerm ||
-		manifest.State.ReplicaSetVersion != d.ReplicaSetVersion ||
-		manifest.State.Binding.SchemaGeneration != d.SchemaGeneration ||
-		manifest.State.LastEntryDigest != d.Lineage ||
-		manifest.State.Binding.ClusterID != d.Group.ClusterID ||
-		manifest.State.Binding.ClusterIncarnation != d.Group.ClusterIncarnation ||
-		manifest.State.Binding.TopologyRecoveryEpoch != d.Group.TopologyRecoveryEpoch ||
-		manifest.State.Binding.ShardIncarnation != d.Group.ShardIncarnation ||
-		manifest.State.Binding.GroupID != d.Group.GroupID {
-		return errors.Join(ErrDescriptor, err)
-	}
-	return nil
+	return verifyReplicatedArtifactWithHashBudgeted(context.Background(), nil, nil, f, d)
 }
 
 // ReadChunk returns published bytes only; staged artifacts are never served.
@@ -1199,27 +1457,40 @@ func (r *Repository) ReadChunkLimited(
 
 func (r *Repository) readChunk(d Descriptor, offset uint64, limit uint32, dst []byte) ([]byte, bool, error) {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	rec := r.records[d.ArtifactHash]
 	if r.closed || rec == nil || !rec.complete || rec.descriptor != d {
+		r.mu.RUnlock()
 		return dst[:0], false, ErrStaleFence
 	}
 	if offset > d.ArtifactBytes {
+		r.mu.RUnlock()
 		return dst[:0], false, ErrChunk
 	}
 	remaining := d.ArtifactBytes - offset
 	if remaining == 0 {
+		r.mu.RUnlock()
 		return dst[:0], true, nil
 	}
 	want := min(uint64(limit), remaining)
 	if cap(dst) < int(want) {
+		r.mu.RUnlock()
 		return dst[:0], false, ErrBound
 	}
-	dst = dst[:int(want)]
-	if rec.file == nil {
+	f := rec.file
+	if f == nil {
+		r.mu.RUnlock()
 		return dst[:0], false, ErrRepository
 	}
-	if _, err := rec.file.ReadAt(dst, int64(DescriptorBytes)+int64(offset)); err != nil {
+	rec.readers.Add(1)
+	r.inflight.Add(1)
+	r.mu.RUnlock()
+
+	dst = dst[:int(want)]
+	_, err := f.ReadAt(dst, int64(DescriptorBytes)+int64(offset))
+
+	rec.readers.Add(^uint32(0))
+	r.inflight.Done()
+	if err != nil {
 		return dst[:0], false, err
 	}
 	return dst, offset+want == d.ArtifactBytes, nil
@@ -1233,11 +1504,8 @@ func (r *Repository) OpenPublished(d Descriptor, offset uint64) (*PublishedArtif
 	if r == nil || !d.Valid() || offset > d.ArtifactBytes {
 		return nil, ErrDescriptor
 	}
-	// Opening a published view increments rec.readers. Use the write lock for
-	// that short ownership transition; streaming and verification happen after
-	// the lock is released.
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	rec := r.records[d.ArtifactHash]
 	if r.closed || rec == nil || !rec.complete || rec.descriptor != d {
 		return nil, ErrStaleFence
@@ -1246,17 +1514,17 @@ func (r *Repository) OpenPublished(d Descriptor, offset uint64) (*PublishedArtif
 	if err != nil {
 		return nil, err
 	}
-	rec.readers++
+	rec.readers.Add(1)
 	return &PublishedArtifact{file: f, section: io.NewSectionReader(
 		f, int64(DescriptorBytes)+int64(offset), int64(d.ArtifactBytes-offset),
 	), owner: r, hash: d.ArtifactHash}, nil
 }
 
 func (r *Repository) releaseReader(hash [sha256.Size]byte) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if rec := r.records[hash]; rec != nil && rec.readers != 0 {
-		rec.readers--
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if rec := r.records[hash]; rec != nil {
+		rec.readers.Add(^uint32(0))
 	}
 }
 
@@ -1304,24 +1572,27 @@ func (r *Repository) Close() error {
 		return nil
 	}
 	r.closed = true
+	lock, root := r.lock, r.root
+	r.mu.Unlock()
+	// Final artifact verification, stage appends, and chunk reads run without
+	// r.mu so that foreground operations remain responsive. Wait before closing
+	// per-record file handles and the directory root they may still be using.
+	r.inflight.Wait()
+	r.mu.Lock()
 	var fileErr error
 	for _, rec := range r.records {
 		if rec.file != nil {
 			fileErr = errors.Join(fileErr, rec.file.Close())
 			rec.file = nil
 		}
+		if rec.stageFile != nil {
+			fileErr = errors.Join(fileErr, rec.stageFile.Close())
+			rec.stageFile = nil
+		}
 	}
-	lock, root := r.lock, r.root
-	r.mu.Unlock()
-	// Final artifact verification runs without r.mu so that foreground
-	// operations remain responsive. Wait before closing the directory root
-	// those verifiers may still be reading.
-	r.finishes.Wait()
-	err := errors.Join(fileErr, storeio.UnlockWriter(lock), lock.Close(), root.Close())
-	r.mu.Lock()
 	r.lock, r.root = nil, nil
 	r.mu.Unlock()
-	return err
+	return errors.Join(fileErr, storeio.UnlockWriter(lock), lock.Close(), root.Close())
 }
 
 func (r *Repository) Stats() RepositoryStats {

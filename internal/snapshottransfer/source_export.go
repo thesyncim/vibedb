@@ -366,7 +366,7 @@ func (writer *repositoryExportWriter) flush() error {
 		if writer.budget != nil {
 			bounded, err := consumeBudgetBytes(writer.ctx, writer.budget, writer.lease,
 				uint64(count), func(bytes uint64) migrationbudget.Cost {
-					return migrationbudget.Cost{CPU: bytes * 2, DiskWrite: bytes}
+					return migrationbudget.Cost{DiskWrite: bytes}
 				})
 			if err != nil {
 				return err
@@ -376,8 +376,8 @@ func (writer *repositoryExportWriter) flush() error {
 		chunk := remaining[:count]
 		start := writer.offset
 		end := start + uint64(len(chunk))
-		next, _, err := writer.repository.AppendContextWithLease(writer.ctx, writer.lease,
-			writer.descriptor, start, chunk, sha256.Sum256(chunk),
+		next, _, err := writer.repository.appendVerifiedContext(writer.ctx, writer.lease,
+			writer.descriptor, start, chunk,
 		)
 		if err != nil {
 			settled, _, settleErr := writer.repository.OffsetContextWithLease(writer.ctx, writer.lease, writer.descriptor)
