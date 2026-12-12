@@ -86,7 +86,7 @@ func (p *Parser) resolvePaths() error {
 		}
 		path.Source = 0
 	}
-	return nil
+	return p.resolveDeferredSelectSubqueries()
 }
 
 func (p *Parser) outerRangeVar(name string) (source, depth int, ok bool) {
@@ -406,6 +406,22 @@ func firstUngroupedScalarPath(p *Parser, expr *ScalarExpr) *PathExpr {
 	if expr == nil {
 		return nil
 	}
+	if expr.Kind == ScalarSubquery {
+		sub := expr.Subquery()
+		if sub != nil && sub.Correlation != nil {
+			for i := range sub.Correlation.Bindings {
+				b := &sub.Correlation.Bindings[i]
+				if b.Depth != 1 {
+					continue
+				}
+				candidate := &PathExpr{Source: b.Source, Segments: b.Segments, Pos: b.Pos}
+				if !p.isGroupKey(candidate) {
+					return candidate
+				}
+			}
+		}
+		return nil
+	}
 	if expr.Kind == ScalarPath && !p.isGroupKey(expr.Path) {
 		return expr.Path
 	}
@@ -601,6 +617,34 @@ func (p *Parser) validateJoins() error {
 			return p.errAt(condition.Pos, "ON requires a predicate")
 		}
 		var validateExpr func(*Expr) error
+		var validateScalar func(*ScalarExpr) error
+		validateScalar = func(sc *ScalarExpr) error {
+			if sc == nil {
+				return nil
+			}
+			if sc.Path != nil && !p.isCorrelationReference(sc.Path) && sc.Path.Source > i {
+				return p.errfAt(sc.Path.Pos,
+					"ON references %q, which this statement joins later",
+					p.out.From[sc.Path.Source].Alias)
+			}
+			for _, child := range []*ScalarExpr{sc.Left, sc.Right, sc.Else} {
+				if err := validateScalar(child); err != nil {
+					return err
+				}
+			}
+			for _, arm := range sc.Whens {
+				if err := validateExpr(arm.Predicate); err != nil {
+					return err
+				}
+				if err := validateScalar(arm.Match); err != nil {
+					return err
+				}
+				if err := validateScalar(arm.Result); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		validateExpr = func(expr *Expr) error {
 			if expr == nil {
 				return nil
@@ -608,12 +652,6 @@ func (p *Parser) validateJoins() error {
 			if expr.Subquery != nil || expr.Kind == ExprExists {
 				return newFeatureNotSupportedError(
 					p.lx.src, expr.Pos, joinOnPredicateSubqueryUnsupported,
-				)
-			}
-			if expr.Kind == ExprScalarCompare || expr.Kind == ExprScalarIsNull {
-				return newFeatureNotSupportedError(
-					p.lx.src, expr.Pos,
-					"computed scalar expressions in ON residuals are not supported yet; outer-join null extension requires evaluating them during pair formation",
 				)
 			}
 			for _, path := range []*PathExpr{expr.Path, expr.RightPath} {
@@ -625,6 +663,12 @@ func (p *Parser) validateJoins() error {
 						"ON references %q, which this statement joins later",
 						p.out.From[path.Source].Alias)
 				}
+			}
+			if err := validateScalar(expr.ScalarLeft); err != nil {
+				return err
+			}
+			if err := validateScalar(expr.ScalarRight); err != nil {
+				return err
 			}
 			for _, kid := range expr.Kids {
 				if err := validateExpr(kid); err != nil {
@@ -757,6 +801,31 @@ func (p *Parser) bindHaving(e *Expr) error {
 			}
 		}
 		return nil
+	case ExprLike:
+		if e.ScalarLeft != nil || e.ScalarRight != nil {
+			for _, scalar := range []*ScalarExpr{e.ScalarLeft, e.ScalarRight} {
+				if path := firstUngroupedScalarPath(p, scalar); path != nil {
+					return p.errfAt(path.Pos,
+						"HAVING scalar expression reads path %q, which is not a GROUP BY key",
+						path.Spec())
+				}
+			}
+			return nil
+		}
+	case ExprArrayQuant:
+		if e.ScalarLeft != nil {
+			if path := firstUngroupedScalarPath(p, e.ScalarLeft); path != nil {
+				return p.errfAt(path.Pos,
+					"HAVING scalar expression reads path %q, which is not a GROUP BY key",
+					path.Spec())
+			}
+			if e.Path != nil && !p.isGroupKey(e.Path) {
+				return p.errfAt(e.Pos,
+					"HAVING tests %q, which is neither an aggregate nor a GROUP BY key: a condition on a single row's value belongs in WHERE",
+					e.Path.Spec())
+			}
+			return nil
+		}
 	}
 	if e.Agg != AggNone {
 		e.Column = p.aggregateColumn(e.Agg, e.Path)

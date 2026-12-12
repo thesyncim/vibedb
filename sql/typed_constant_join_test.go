@@ -1,7 +1,6 @@
 package sql
 
 import (
-	"errors"
 	"testing"
 )
 
@@ -89,9 +88,11 @@ func TestPostgreSQLTypedConstantJoinCastChainsNormalizeBothSides(t *testing.T) {
 		}
 	}
 
-	_, err := Parse(`SELECT l.k FROM l JOIN r ON r.keep = TEXT 'o'::BOOL`)
-	var unsupported *FeatureNotSupportedError
-	if !errors.As(err, &unsupported) {
-		t.Fatalf("non-foldable JOIN typed chain = %T %v, want explicit ON residual refusal", err, err)
+	stmt, err := Parse(`SELECT l.k FROM l JOIN r ON r.keep = TEXT 'o'::BOOL`)
+	if err != nil {
+		t.Fatalf("non-foldable JOIN typed chain should parse as computed ON residual: %v", err)
+	}
+	if stmt.From[1].On == nil || !stmt.From[1].On.Residual || stmt.From[1].On.Expr.Kind != ExprScalarCompare {
+		t.Fatalf("non-foldable JOIN typed chain = %+v, want ExprScalarCompare residual", stmt.From[1].On)
 	}
 }

@@ -559,11 +559,20 @@ func (d *statementCTE) cleanupChild(frame *statementFrame) {
 }
 
 func (s *Statement) releaseRelations(frame *statementFrame) {
+	if s.distinctOn != nil {
+		s.distinctOn.input.releaseRelations(frame)
+	}
+	if s.extAgg != nil {
+		s.extAgg.input.releaseRelations(frame)
+	}
 	if window := s.window(); window != nil {
 		window.releaseExecution(frame)
 	}
 	if join := s.relationJoin(); join != nil {
 		join.releaseExecution(frame)
+	}
+	if scalar := s.scalarStatement(); scalar != nil {
+		scalar.releaseSubqueryRelations(frame)
 	}
 	s.releaseDerived(frame)
 	s.releaseCTEReference(frame)
@@ -583,11 +592,20 @@ func (s *Statement) releaseCTEReference(frame *statementFrame) {
 }
 
 func (s *Statement) discardRelations() {
+	if s.distinctOn != nil {
+		s.distinctOn.input.discardRelations()
+	}
+	if s.extAgg != nil {
+		s.extAgg.input.discardRelations()
+	}
 	if window := s.window(); window != nil {
 		window.discardExecution()
 	}
 	if join := s.relationJoin(); join != nil {
 		join.discardExecution()
+	}
+	if scalar := s.scalarStatement(); scalar != nil {
+		scalar.discardSubqueryRelations()
 	}
 	s.discardDerived()
 	ref := s.cteReference()

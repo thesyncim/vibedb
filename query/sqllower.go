@@ -224,6 +224,12 @@ func (s *Statement) Collection() string {
 }
 
 func (s *Statement) resolveDrivingCollection() string {
+	if s.distinctOn != nil {
+		return s.distinctOn.input.Collection()
+	}
+	if s.extAgg != nil {
+		return s.extAgg.input.Collection()
+	}
 	if window := s.window(); window != nil {
 		return window.input.Collection()
 	}
@@ -837,6 +843,15 @@ func (s *Statement) lowerNode(e *sqlast.Expr, wantTrue bool, args []any) (Predic
 		return s.lowerNode(e.Kids[0], !wantTrue, args)
 	case sqlast.ExprBetween:
 		return s.lowerBetween(e, wantTrue, args)
+	case sqlast.ExprArrayQuant:
+		if e.ScalarRight != nil {
+			return s.lowerArrayQuantParam(e, wantTrue, args)
+		}
+		form, err := s.leafForm(e, args)
+		if err != nil {
+			return Predicate{}, err
+		}
+		return s.resolve(form, wantTrue != e.Negated), nil
 	default:
 		form, err := s.leafForm(e, args)
 		if err != nil {
@@ -1157,6 +1172,14 @@ func (s *Statement) regexForm(e *sqlast.Expr, args []any) (leafForm, error) {
 
 func (s *Statement) containsForm(e *sqlast.Expr, args []any) (leafForm, error) {
 	spec := s.spec(e.Path)
+	if len(e.List) > 0 {
+		var buf [128]byte
+		raw, err := buildContainsArrayJSON(buf[:0], s, e.List, args)
+		if err != nil {
+			return leafForm{}, err
+		}
+		return leafForm{pred: Contains(spec, s.c.intern(raw)), total: true}, nil
+	}
 	if e.Value.Kind == sqlast.OperandParam {
 		if s.prepareMode {
 			return leafForm{pred: Contains(spec, "{}"), total: true}, nil
@@ -1225,6 +1248,104 @@ func (s *Statement) jsonExistsForm(e *sqlast.Expr, args []any) (leafForm, error)
 		return leafForm{noTrue: true, noFalse: true}, nil
 	}
 	return leafForm{pred: JSONExists(spec, false, v), guard: guard}, nil
+}
+
+func (s *Statement) lowerArrayQuantParam(e *sqlast.Expr, wantTrue bool, args []any) (Predicate, error) {
+	spec := s.spec(e.Path)
+	rhs := e.ScalarRight
+	if rhs == nil || rhs.Kind == sqlast.ScalarNull {
+		return neverTrue(), nil
+	}
+	isAll := e.Insensitive
+	if s.prepareMode && rhs.Value.Kind == sqlast.OperandParam {
+		form := leafForm{pred: In(spec, int64(0)), guard: s.c.not(IsNull(spec))}
+		return s.resolve(form, wantTrue != e.Negated), nil
+	}
+	var rawArg any
+	switch rhs.Value.Kind {
+	case sqlast.OperandParam:
+		rawArg = args[rhs.Value.Ordinal]
+	case sqlast.OperandString:
+		rawArg = rhs.Value.Text
+	case sqlast.OperandNull:
+		return neverTrue(), nil
+	default:
+		return Predicate{}, fmt.Errorf("%w: ANY/ALL right-hand side must be an array parameter or literal", ErrParameterType)
+	}
+	vals, hasNull, isNull, err := parseArrayParamValues(&s.c, rawArg)
+	if err != nil {
+		return Predicate{}, err
+	}
+	if isNull {
+		return neverTrue(), nil
+	}
+	want := wantTrue != e.Negated
+	if len(vals) == 0 {
+		if hasNull {
+			return neverTrue(), nil
+		}
+		if isAll == want {
+			return alwaysTruePred(), nil
+		}
+		return neverTrue(), nil
+	}
+	guard := s.c.not(IsNull(spec))
+	if !isAll && e.Op == sqlast.OpEq {
+		form := leafForm{pred: In(spec, vals...), guard: guard, noFalse: hasNull}
+		return s.resolve(form, want), nil
+	}
+	if isAll && e.Op == sqlast.OpNe {
+		// PostgreSQL: x <> ALL(arr) is 3-valued equivalent to NOT (x = ANY(arr)).
+		form := leafForm{pred: In(spec, vals...), guard: guard, noFalse: hasNull}
+		return s.resolve(form, !want), nil
+	}
+	// General operator (<, <=, >, >=, <> ANY, = ALL): combine per-element Cmp
+	// leaves using exact 3-valued SQL logic.
+	// For ANY: TRUE iff OR(x op v_i), FALSE iff !hasNull && AND(NOT(x op v_i)).
+	// For ALL: TRUE iff !hasNull && AND(x op v_i), FALSE iff OR(NOT(x op v_i)).
+	if (isAll && want && hasNull) || (!isAll && !want && hasNull) {
+		return neverTrue(), nil
+	}
+	combineKind := predOr
+	if isAll == want {
+		combineKind = predAnd
+	}
+	base := len(s.stack)
+	defer func() { s.stack = s.stack[:base] }()
+	for _, v := range vals {
+		form := leafForm{pred: Cmp(spec, Op(e.Op), v), guard: guard}
+		p := s.resolve(form, want)
+		if combineKind == predAnd {
+			if alwaysTrue(p) {
+				continue
+			}
+			if alwaysFalse(p) {
+				return neverTrue(), nil
+			}
+		} else {
+			if alwaysFalse(p) {
+				continue
+			}
+			if alwaysTrue(p) {
+				return alwaysTruePred(), nil
+			}
+		}
+		s.stack = append(s.stack, p)
+	}
+	operands := s.stack[base:]
+	switch len(operands) {
+	case 0:
+		if combineKind == predAnd {
+			return alwaysTruePred(), nil
+		}
+		return neverTrue(), nil
+	case 1:
+		return operands[0], nil
+	default:
+		nodes := s.c.operands(len(operands))
+		nodes = append(nodes, operands...)
+		return Predicate{kind: combineKind, kids: nodes}, nil
+	}
 }
 
 func (s *Statement) arrayQuantForm(e *sqlast.Expr, args []any) (leafForm, error) {

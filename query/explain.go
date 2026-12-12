@@ -467,6 +467,12 @@ func (s *Statement) ExplainWith(options ExplainOptions) (string, error) {
 	if s == nil || s.tree == nil {
 		return "", queryExplainError("query: cannot explain a nil or released Statement")
 	}
+	if s.distinctOn != nil {
+		return s.distinctOn.input.ExplainWith(options)
+	}
+	if s.extAgg != nil {
+		return s.extAgg.input.ExplainWith(options)
+	}
 	if set := s.setSQL(); set != nil {
 		return set.explain(options, nil)
 	}
@@ -494,6 +500,12 @@ func (s *Statement) ExplainBoundWith(args []any, options ExplainOptions) (string
 	if len(args) != s.params {
 		return "", queryExplainError("query: explain argument count does not match statement")
 	}
+	if s.distinctOn != nil {
+		return s.distinctOn.input.ExplainBoundWith(args, options)
+	}
+	if s.extAgg != nil {
+		return s.extAgg.input.ExplainBoundWith(args, options)
+	}
 	if set := s.setSQL(); set != nil {
 		if err := set.bindForExplain(args); err != nil {
 			return "", err
@@ -518,6 +530,12 @@ func (s *Statement) ExplainBoundWith(args []any, options ExplainOptions) (string
 func (s *Statement) ExplainAnalyze(options ExplainOptions, analysis ExplainAnalysis) (string, error) {
 	if s == nil || s.tree == nil {
 		return "", queryExplainError("query: cannot explain a nil or released Statement")
+	}
+	if s.distinctOn != nil {
+		return s.distinctOn.input.ExplainAnalyze(options, analysis)
+	}
+	if s.extAgg != nil {
+		return s.extAgg.input.ExplainAnalyze(options, analysis)
 	}
 	if set := s.setSQL(); set != nil {
 		return set.explain(options, &analysis)

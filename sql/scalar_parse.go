@@ -88,6 +88,16 @@ func (p *Parser) newScalarPredicate(pred *Expr, pos int) *ScalarExpr {
 	return node
 }
 
+func (p *Parser) newScalarSubquery(sub *SelectStmt, pos int) *ScalarExpr {
+	node := p.newScalar(ScalarSubquery, pos)
+	holder := p.exprs.one()
+	*holder = Expr{Kind: ExprConstant, Column: -1, Subquery: sub, Pos: pos}
+	arms := p.scalarState().whenRuns.allocDirty(1)
+	arms[0] = ScalarWhen{Predicate: holder, Pos: pos}
+	node.Whens = arms
+	return node
+}
+
 func (p *Parser) inSelectTruth() bool {
 	return p.scalar != nil && p.scalar.selectTruth != 0
 }
@@ -775,12 +785,33 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 	case p.tok.kind == tokLParen:
 		openPos := p.tok.pos
 		p.advance()
-		if ctx == scalarUpdate && scalarQueryExpressionStarts(p.tok) {
-			if p.atKeyword(kwSelect) || p.atKeyword(kwWith) {
+		if p.atKeyword(kwSelect) || p.atKeyword(kwWith) {
+			if ctx == scalarUpdate {
 				if _, err := p.parsePredicateSubquery(false); err != nil {
 					return nil, err
 				}
+				return nil, newFeatureNotSupportedError(
+					p.lx.src, openPos,
+					"scalar subqueries are not supported in UPDATE SET; compute the value before the mutation",
+				)
 			}
+			if ctx == scalarSelect {
+				sub, err := p.parseDeferredSelectScalarSubquery(openPos)
+				if err != nil {
+					return nil, err
+				}
+				return p.newScalarSubquery(sub, openPos), nil
+			}
+			sub, err := p.parsePredicateSubquery(false)
+			if err != nil {
+				return nil, err
+			}
+			if err := p.validateScalarSubqueryColumns(sub, openPos); err != nil {
+				return nil, err
+			}
+			return p.newScalarSubquery(sub, openPos), nil
+		}
+		if ctx == scalarUpdate && scalarQueryExpressionStarts(p.tok) {
 			return nil, newFeatureNotSupportedError(
 				p.lx.src, openPos,
 				"scalar subqueries are not supported in UPDATE SET; compute the value before the mutation",

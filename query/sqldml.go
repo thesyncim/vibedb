@@ -489,7 +489,7 @@ func (d *DMLStatement) prepareUpdateFromJoin(
 		a := &upd.Assignments[i]
 		if a.Expr != nil {
 			cols = append(cols, sqlast.ResultColumn{Scalar: a.Expr, Pos: a.Pos})
-		} else if a.Value.Kind == sqlast.OperandNull {
+		} else if a.Value.Kind == sqlast.OperandNull || a.Value.Kind == sqlast.OperandDefault {
 			cols = append(cols, sqlast.ResultColumn{
 				Scalar: &sqlast.ScalarExpr{Kind: sqlast.ScalarNull, Pos: a.Pos},
 				Pos:    a.Pos,
@@ -859,7 +859,7 @@ func (d *DMLStatement) prepareParameterTypes() error {
 	if d.assignmentExpressions != nil {
 		assignmentExpressions = d.assignmentExpressions.statement
 	}
-	children := [3]*Statement{d.source, d.filter, assignmentExpressions}
+	children := [4]*Statement{d.source, d.filter, d.joinFilter, assignmentExpressions}
 	for _, child := range children {
 		if child == nil || len(child.paramTypes) == 0 {
 			continue
