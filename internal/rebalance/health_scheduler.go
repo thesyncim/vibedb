@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"math/bits"
 
+	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -27,6 +29,17 @@ var (
 // authorizing removal. Epochs are durable health-authority revisions, not wall
 // clock ticks; the authority must advance them through its replicated quorum.
 const MinimumFailureConfirmationEpochs uint64 = gateway.FailureConfirmationRevisions
+
+const (
+	// DefaultMaxReplacementDiskPPM is the hard disk utilization safety rail
+	// (85%) above which a candidate node is refused as a failed-replica target
+	// when disk capacity telemetry is supplied.
+	DefaultMaxReplacementDiskPPM uint64 = 850_000
+	// DefaultMaxReplacementMemoryPPM is the hard memory utilization safety rail
+	// (85%) above which a candidate node is refused as a failed-replica target
+	// when memory capacity telemetry is supplied.
+	DefaultMaxReplacementMemoryPPM uint64 = 850_000
+)
 
 // FailureConfirmation is one current voter's acknowledgement of the exact
 // replicated failure record. Entries must be strictly member ordered so the
@@ -69,11 +82,17 @@ type HealthyReplica struct {
 	HealthyThrough    uint64
 	Applied           uint64
 	RecentActive      bool
+	// FailureDomain is optional topology locality metadata (zero = unspecified).
+	// When present on surviving voters and replacement candidates, selection
+	// refuses any target sharing a failure domain with a surviving voter.
+	FailureDomain uint32
 }
 
 // ReplacementCandidate is one already authenticated placement candidate.
 // HealthEpoch and TopologyRecoveryEpoch prevent an old capacity observation
 // from being reused after either health or topology authority advances.
+// Optional FailureDomain, Disk*, Memory*, Draining, and Unhealthy fields act as
+// hard safety rails when populated (zero values preserve legacy callers).
 type ReplacementCandidate struct {
 	Member                uint64
 	Node                  rafttransport.NodeID
@@ -83,6 +102,14 @@ type ReplacementCandidate struct {
 	TopologyRecoveryEpoch uint64
 	HealthEpoch           uint64
 	Load                  uint64
+
+	FailureDomain       uint32
+	DiskUsedBytes       uint64
+	DiskCapacityBytes   uint64
+	MemoryUsedBytes     uint64
+	MemoryCapacityBytes uint64
+	Draining            bool
+	Unhealthy           bool
 }
 
 // FailedReplicaPlanningCut contains one exact catalog/Raft/evidence cut. The
@@ -147,7 +174,7 @@ func PlanFailedReplicaReplacement(cut FailedReplicaPlanningCut) (FailedReplicaMo
 	if !ok {
 		return FailedReplicaMoveIntent{}, ErrFailureEvidence
 	}
-	target, ok := selectReplacementCandidate(cut.Catalog, route.Replicas, cut.Candidates, certificate)
+	target, ok := selectReplacementCandidate(cut.Catalog, route.Replicas, cut.Healthy, cut.Candidates, certificate)
 	if !ok {
 		return FailedReplicaMoveIntent{}, ErrReplacementUnavailable
 	}
@@ -307,12 +334,13 @@ func selectSnapshotDonor(
 func selectReplacementCandidate(
 	catalog *gateway.Snapshot,
 	replicas []gateway.ReplicatedEndpoint,
+	healthy []HealthyReplica,
 	candidates []ReplacementCandidate,
 	certificate FailureQuorumCertificate,
 ) (ReplacementCandidate, bool) {
 	selected := ReplacementCandidate{}
 	for _, candidate := range candidates {
-		if !validReplacementCandidate(catalog, replicas, candidate, certificate) {
+		if !validReplacementCandidate(catalog, replicas, healthy, candidate, certificate) {
 			continue
 		}
 		if selected.Member == 0 || candidate.Load < selected.Load ||
@@ -328,7 +356,7 @@ func selectReplacementCandidate(
 	// a count-dependent allocation; exact duplicate observations are harmless.
 	for _, candidate := range candidates {
 		if candidate == selected ||
-			!validReplacementCandidate(catalog, replicas, candidate, certificate) {
+			!validReplacementCandidate(catalog, replicas, healthy, candidate, certificate) {
 			continue
 		}
 		if candidate.Member == selected.Member || candidate.Node == selected.Node ||
@@ -342,15 +370,35 @@ func selectReplacementCandidate(
 func validReplacementCandidate(
 	catalog *gateway.Snapshot,
 	replicas []gateway.ReplicatedEndpoint,
+	healthy []HealthyReplica,
 	candidate ReplacementCandidate,
 	certificate FailureQuorumCertificate,
 ) bool {
 	if candidate.Member == 0 || candidate.Node == (rafttransport.NodeID{}) ||
 		candidate.StoreID == ([16]byte{}) || candidate.NodeIncarnation == 0 ||
-		candidate.Endpoint == "" ||
+		candidate.Endpoint == "" || candidate.Draining || candidate.Unhealthy ||
 		candidate.TopologyRecoveryEpoch != certificate.Group.TopologyRecoveryEpoch ||
 		candidate.HealthEpoch < certificate.ConfirmedEpoch {
 		return false
+	}
+	if candidate.DiskCapacityBytes != 0 &&
+		utilizationPPM(candidate.DiskUsedBytes, candidate.DiskCapacityBytes) >= DefaultMaxReplacementDiskPPM {
+		return false
+	}
+	if candidate.MemoryCapacityBytes != 0 &&
+		utilizationPPM(candidate.MemoryUsedBytes, candidate.MemoryCapacityBytes) >= DefaultMaxReplacementMemoryPPM {
+		return false
+	}
+	if candidate.FailureDomain != 0 {
+		for _, survivor := range healthy {
+			if survivor.Member == certificate.SuspectMember || survivor.FailureDomain == 0 {
+				continue
+			}
+			if _, isVoter := replicaByMember(replicas, survivor.Member); isVoter &&
+				survivor.FailureDomain == candidate.FailureDomain {
+				return false
+			}
+		}
 	}
 	if _, err := catalog.Address(candidate.Endpoint); err != nil {
 		return false
@@ -362,6 +410,21 @@ func validReplacementCandidate(
 		}
 	}
 	return true
+}
+
+func utilizationPPM(used, capacity uint64) uint64 {
+	if used == 0 {
+		return 0
+	}
+	if capacity == 0 {
+		return ^uint64(0)
+	}
+	hi, lo := bits.Mul64(used, autosplit.PPM)
+	if hi >= capacity {
+		return ^uint64(0)
+	}
+	q, _ := bits.Div64(hi, lo, capacity)
+	return q
 }
 
 func replacementCandidateLess(left, right ReplacementCandidate) bool {

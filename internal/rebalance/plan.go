@@ -144,14 +144,9 @@ func PlanReplicaMove(
 	if err != nil {
 		return nil, err
 	}
-	plan.installTransitionIntent(current)
-	if !plan.transitionReady {
-		for _, descriptor := range current.ReplicatedShardDescriptors() {
-			if descriptor.Group == request.Group && descriptor.Distribution == request.Distribution &&
-				descriptor.Shard == request.Shard && descriptor.EnrolledTarget != nil {
-				return nil, fmt.Errorf("%w: enrolled group %x lacks valid owned transition metadata", ErrInvalidPlan, request.Group.GroupID)
-			}
-		}
+	enrolled := plan.installTransitionIntent(current)
+	if !plan.transitionReady && enrolled {
+		return nil, fmt.Errorf("%w: enrolled group %x lacks valid owned transition metadata", ErrInvalidPlan, request.Group.GroupID)
 	}
 	return plan, nil
 }
@@ -207,60 +202,62 @@ func newPlan(
 // caller still has the exact detached catalog cut. It is intentionally best
 // effort for old in-memory fixtures that predate replicated shard metadata;
 // the receipt-aware executor rejects such plans before publication.
-func (p *Plan) installTransitionIntent(current *gateway.Snapshot) {
+// It returns whether the matching shard descriptor carried an enrolled target.
+func (p *Plan) installTransitionIntent(current *gateway.Snapshot) bool {
 	if p == nil || current == nil || p.operation == (OperationID{}) {
-		return
+		return false
 	}
 	var descriptor gateway.ReplicatedShardDescriptor
-	found := false
-	for _, candidate := range current.ReplicatedShardDescriptors() {
-		if candidate.Group == p.request.Group && candidate.Distribution == p.request.Distribution && candidate.Shard == p.request.Shard {
-			descriptor = candidate
-			found = true
-			break
-		}
-	}
-	if !found {
-		return
-	}
-	ordinal, ok := exactShard(p.sourceManifest, p.request.Shard)
-	if !ok {
-		return
-	}
-	metadata, ok := p.sourceManifest.ShardMetadataAt(ordinal)
-	if !ok {
-		return
-	}
-	route := make([]distribution.EndpointID, metadata.LeaderCount)
-	for index := range route {
-		leader, found := p.sourceManifest.ShardLeaderAt(ordinal, index)
-		if !found {
-			return
-		}
-		route[index] = leader
-	}
 	var replacement gateway.ReplicatedReplicaDescriptor
+	found := false
+	enrolled := false
 	for _, candidate := range current.ReplicatedShardDescriptors() {
 		if candidate.Group != p.request.Group {
 			continue
 		}
-		if candidate.EnrolledTarget != nil &&
+		if !found && candidate.Distribution == p.request.Distribution && candidate.Shard == p.request.Shard {
+			descriptor = candidate
+			found = true
+			enrolled = candidate.EnrolledTarget != nil
+		}
+		if replacement.Member == 0 && candidate.EnrolledTarget != nil &&
 			(candidate.EnrolledTarget.Endpoint == p.request.Target ||
 				candidate.EnrolledTarget.NativeEndpoint == p.request.Target ||
 				candidate.EnrolledTarget.ControlEndpoint == p.request.Target) {
 			replacement = *candidate.EnrolledTarget
+		}
+		if found && replacement.Member != 0 {
 			break
 		}
+	}
+	if !found {
+		return false
+	}
+	ordinal, ok := exactShard(p.sourceManifest, p.request.Shard)
+	if !ok {
+		return enrolled
+	}
+	metadata, ok := p.sourceManifest.ShardMetadataAt(ordinal)
+	if !ok {
+		return enrolled
+	}
+	route := make([]distribution.EndpointID, metadata.LeaderCount)
+	for index := range route {
+		leader, leaderFound := p.sourceManifest.ShardLeaderAt(ordinal, index)
+		if !leaderFound {
+			return enrolled
+		}
+		route[index] = leader
 	}
 	if replacement.Member == 0 {
 		// Some callers carry the target identity in the cold endpoint directory
 		// before enrollment. Keep the intent unavailable until the authority has
 		// supplied a complete authenticated target rather than fabricating it.
-		return
+		return enrolled
 	}
 	headDigest, err := gateway.CatalogSnapshotDigest(current)
 	if err != nil {
-		return
+		return enrolled
 	}
 	groupDigest := gateway.DigestReplicatedShardDescriptor(descriptor)
 	rosterDigest := gateway.DigestReplicaRoster(descriptor.Replicas)
@@ -285,10 +282,11 @@ func (p *Plan) installTransitionIntent(current *gateway.Snapshot) {
 		TargetDistributionVersion: p.targetManifest.Version(),
 	}
 	if !intent.Valid() {
-		return
+		return enrolled
 	}
 	p.transition = intent
 	p.transitionReady = true
+	return enrolled
 }
 
 // BindSnapshotBase returns a new plan bound to one strictly verified learner

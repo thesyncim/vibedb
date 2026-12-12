@@ -41,12 +41,22 @@ func (controller *pressureController) apply(sample PressureSample) (uint32, uint
 	if controller.config.SevereSchedulingNanos != 0 {
 		schedulingPressure = waitRatio(sample.SchedulingLatencyNanos, controller.config.SevereSchedulingNanos)
 	}
+	diskPressure := uint32(0)
+	if controller.config.SevereDiskPPM != 0 && sample.DiskCapacityBytes != 0 {
+		diskPressure = pressureRatio(sample.DiskUsedBytes, sample.DiskCapacityBytes)
+	}
+	memoryPressure := uint32(0)
+	if controller.config.SevereMemoryPPM != 0 && sample.MemoryCapacityBytes != 0 {
+		memoryPressure = pressureRatio(sample.MemoryUsedBytes, sample.MemoryCapacityBytes)
+	}
 	if sample.Initial {
 		controller.state.Sequence = sample.Sequence
 		controller.state.Timestamp = sample.Timestamp
 		controller.state.QueuePressurePPM = queuePressure
 		controller.state.WaitPressurePPM = waitPressure
 		controller.state.SchedulingPressurePPM = schedulingPressure
+		controller.state.DiskPressurePPM = diskPressure
+		controller.state.MemoryPressurePPM = memoryPressure
 		controller.state.BackpressureSubmissions = sample.BackpressureSubmissions
 		controller.state.BackpressureTotal = sample.BackpressureSubmissions
 		if controller.state.ScalePPM == 0 {
@@ -65,6 +75,8 @@ func (controller *pressureController) apply(sample PressureSample) (uint32, uint
 	controller.state.QueuePressurePPM = queuePressure
 	controller.state.WaitPressurePPM = waitPressure
 	controller.state.SchedulingPressurePPM = schedulingPressure
+	controller.state.DiskPressurePPM = diskPressure
+	controller.state.MemoryPressurePPM = memoryPressure
 	controller.state.BackpressureSubmissions = sample.BackpressureSubmissions
 	if sample.BackpressureSubmissions > ^uint64(0)-controller.state.BackpressureTotal {
 		controller.state.BackpressureTotal = ^uint64(0)
@@ -73,15 +85,20 @@ func (controller *pressureController) apply(sample PressureSample) (uint32, uint
 	}
 
 	// CPU contention downshifts but never pauses: it is not counted as severe.
+	// Disk and memory headroom breaches both downshift and pause once severe.
 	schedulingHigh := controller.config.SevereSchedulingNanos != 0 &&
 		schedulingPressure >= pressureRatio(controller.config.HighSchedulingNanos, controller.config.SevereSchedulingNanos)
-	high := sample.BackpressureSubmissions != 0 || schedulingHigh ||
+	diskHigh := controller.config.SevereDiskPPM != 0 && diskPressure >= controller.config.HighDiskPPM
+	diskSevere := controller.config.SevereDiskPPM != 0 && diskPressure >= controller.config.SevereDiskPPM
+	memoryHigh := controller.config.SevereMemoryPPM != 0 && memoryPressure >= controller.config.HighMemoryPPM
+	memorySevere := controller.config.SevereMemoryPPM != 0 && memoryPressure >= controller.config.SevereMemoryPPM
+	high := sample.BackpressureSubmissions != 0 || schedulingHigh || diskHigh || memoryHigh ||
 		queuePressure >= controller.config.HighQueuePPM ||
 		waitPressure >= pressureRatio(controller.config.HighWaitNanos, controller.config.SevereWaitNanos)
-	severe := sample.BackpressureSubmissions != 0 ||
+	severe := sample.BackpressureSubmissions != 0 || diskSevere || memorySevere ||
 		queuePressure >= controller.config.SevereQueuePPM ||
 		waitPressure >= pressureScaleMax
-	low := sample.BackpressureSubmissions == 0 && !schedulingHigh &&
+	low := sample.BackpressureSubmissions == 0 && !schedulingHigh && !diskHigh && !memoryHigh &&
 		queuePressure <= controller.config.LowQueuePPM &&
 		waitPressure < pressureRatio(controller.config.HighWaitNanos, controller.config.SevereWaitNanos)
 
