@@ -242,6 +242,18 @@ func storeIndexUpdateSlot(root *storeIndexPostingNode, exact *ExactIndex, chunkI
 		return root
 	}
 	bit := uint64(1) << uint(slot)
+	if oldOK && nextOK {
+		oldMasks, _ := storeIndexPostingLookup(root, oldHash)
+		oldMasks = oldMasks.set(chunkID, oldMasks.get(chunkID)&^bit)
+		var oldLeaf *storeIndexPostingLeaf
+		if !oldMasks.empty() {
+			oldLeaf = &storeIndexPostingLeaf{hash: oldHash, masks: oldMasks}
+		}
+		nextMasks, _ := storeIndexPostingLookup(root, nextHash)
+		nextMasks = nextMasks.set(chunkID, nextMasks.get(chunkID)|bit)
+		nextLeaf := &storeIndexPostingLeaf{hash: nextHash, masks: nextMasks}
+		return storeIndexPostingUpdatePair(root, 0, oldHash, oldLeaf, nextHash, nextLeaf)
+	}
 	if oldOK {
 		root = storeIndexPostingSet(root, oldHash, chunkID, bit, false)
 	}
@@ -266,27 +278,70 @@ type storeIndexHashMask struct {
 }
 
 func storeIndexCollectChunk(dst []storeIndexHashMask, exact *ExactIndex, chunk *Chunk) []storeIndexHashMask {
-	if chunk == nil {
+	if chunk == nil || chunk.Live == 0 {
 		return dst
 	}
+	var (
+		slots [MaxChunkDocuments]uint8
+		ords  [MaxChunkDocuments]int
+		n     int
+	)
 	for live := chunk.Live; live != 0; live &= live - 1 {
 		slot := bits.TrailingZeros64(live)
-		var values [MaxIndexColumns]vibejson.RawValue
-		hash, ok := storeIndexExtract(chunk, slot, exact, &values)
-		if ok {
-			dst = append(dst, storeIndexHashMask{hash: hash, mask: uint64(1) << uint(slot)})
+		slots[n] = uint8(slot)
+		ords[n] = int(chunk.Ord[slot])
+		n++
+	}
+	var colVals [MaxIndexColumns][MaxChunkDocuments]vibejson.RawValue
+	batchOK := true
+	for col := 0; col < int(exact.N); col++ {
+		vals, err := chunk.Docs.AppendPointerRows(colVals[col][:0], ords[:n], exact.Paths[col])
+		if err != nil || len(vals) != n {
+			batchOK = false
+			break
 		}
 	}
-	slices.SortFunc(dst, func(a, b storeIndexHashMask) int {
-		switch {
-		case a.hash < b.hash:
-			return -1
-		case a.hash > b.hash:
-			return 1
-		default:
-			return 0
+	if batchOK {
+		var rowVals [MaxIndexColumns]vibejson.RawValue
+		colCount := int(exact.N)
+		for i := range n {
+			valid := true
+			for col := range colCount {
+				v := colVals[col][i]
+				if len(v.Bytes()) == 0 {
+					valid = false
+					break
+				}
+				rowVals[col] = v
+			}
+			if !valid {
+				continue
+			}
+			if hash, ok := storeIndexTupleHash(exact.seed, rowVals[:colCount]); ok {
+				dst = append(dst, storeIndexHashMask{hash: hash, mask: uint64(1) << slots[i]})
+			}
 		}
-	})
+	} else {
+		for i := range n {
+			slot := int(slots[i])
+			var values [MaxIndexColumns]vibejson.RawValue
+			hash, ok := storeIndexExtract(chunk, slot, exact, &values)
+			if ok {
+				dst = append(dst, storeIndexHashMask{hash: hash, mask: uint64(1) << uint(slot)})
+			}
+		}
+	}
+	// dst has at most MaxChunkDocuments (64) entries; insertion sort avoids
+	// generic sort dispatch and closure overhead.
+	for i := 1; i < len(dst); i++ {
+		cur := dst[i]
+		j := i
+		for j > 0 && dst[j-1].hash > cur.hash {
+			dst[j] = dst[j-1]
+			j--
+		}
+		dst[j] = cur
+	}
 	out := dst[:0]
 	for first := 0; first < len(dst); {
 		last := first + 1
@@ -336,48 +391,54 @@ func storeIndexApplyBulk(root *storeIndexPostingNode, pending map[uint64][]store
 }
 
 // storeIndexMergeBulkMasks merges an ordered backfill suffix into one current
-// posting in a single forward pass. Backfill visits chunks in ascending order
-// and storeIndexCollectChunk emits at most one word per tuple and chunk, so
-// changes is strictly ordered. Preserving that invariant avoids both an
-// O(N log N) resort and the repeated path copies of applying one chunk at a
-// time. The fixed local buffer covers a complete ordinary collection chunk batch.
+// posting directly in the persistent radix tree without allocating an
+// intermediate merged slice. Untouched subtrees of current are shared directly
+// by pointer; touched nodes are path-copied.
 // Provenance: ALGO-ROARING-001.
 func storeIndexMergeBulkMasks(current storeIndexMasks, changes []storeIndexChunkMask) storeIndexMasks {
 	if len(changes) == 0 {
 		return current
 	}
-	n := int(current.n) + int(current.wide.words) + len(changes)
-	var local [MaxChunkDocuments]storeIndexChunkMask
-	out := local[:0]
-	if n > len(local) {
-		out = make([]storeIndexChunkMask, 0, n)
+	if current.wide.root != nil {
+		return storeIndexMasks{wide: current.wide.mergeSorted(changes)}
 	}
-	it := current.iterator()
-	leftChunk, leftMask, leftOK := it.next()
-	right := 0
-	for leftOK && right < len(changes) {
-		switch {
-		case leftChunk < changes[right].chunk:
-			out = append(out, storeIndexChunkMask{chunk: leftChunk, mask: leftMask})
-			leftChunk, leftMask, leftOK = it.next()
-		case leftChunk > changes[right].chunk:
-			out = append(out, changes[right])
-			right++
-		default:
-			out = append(out, storeIndexChunkMask{
-				chunk: leftChunk,
-				mask:  leftMask | changes[right].mask,
-			})
-			leftChunk, leftMask, leftOK = it.next()
-			right++
+	if current.n == 0 {
+		return storeIndexMasksFromSorted(changes)
+	}
+	n := int(current.n) + len(changes)
+	if n <= MaxChunkDocuments {
+		var local [MaxChunkDocuments]storeIndexChunkMask
+		out := local[:0]
+		left, right := 0, 0
+		leftN := int(current.n)
+		for left < leftN && right < len(changes) {
+			lc, rc := current.chunks[left], changes[right].chunk
+			switch {
+			case lc < rc:
+				out = append(out, storeIndexChunkMask{chunk: lc, mask: current.masks[left]})
+				left++
+			case lc > rc:
+				out = append(out, changes[right])
+				right++
+			default:
+				out = append(out, storeIndexChunkMask{chunk: lc, mask: current.masks[left] | changes[right].mask})
+				left++
+				right++
+			}
 		}
+		for ; left < leftN; left++ {
+			out = append(out, storeIndexChunkMask{chunk: current.chunks[left], mask: current.masks[left]})
+		}
+		out = append(out, changes[right:]...)
+		return storeIndexMasksFromSorted(out)
 	}
-	for leftOK {
-		out = append(out, storeIndexChunkMask{chunk: leftChunk, mask: leftMask})
-		leftChunk, leftMask, leftOK = it.next()
+	var inline [storeIndexInlineMasks]storeIndexChunkMask
+	for i := 0; i < int(current.n); i++ {
+		inline[i] = storeIndexChunkMask{chunk: current.chunks[i], mask: current.masks[i]}
 	}
-	out = append(out, changes[right:]...)
-	return storeIndexMasksFromSorted(out)
+	v := storeIndexMaskVector{}.mergeSorted(changes)
+	v = v.mergeSorted(inline[:current.n])
+	return storeIndexMasks{wide: v}
 }
 
 func storeIndexScalarEqual(a, b vibejson.RawValue) bool {
@@ -533,13 +594,24 @@ func (s Snapshot) AppendIndexCandidateMasks(dst []Mask, name string, values ...v
 // that chunk is skipped. This keeps writes O(one bounded chunk) and avoids a
 // corpus rebuild on the first mutation.
 func storeIndexEachCandidate(index storeIndexSnapshot, hash uint64, visit func(uint32, uint64)) {
+	if index.base == nil {
+		delta, ok := storeIndexPostingLookup(index.root, hash)
+		if !ok {
+			return
+		}
+		delta.eachAll(visit)
+		return
+	}
+	if index.root == nil && index.dirty.root == nil {
+		index.base.eachAll(hash, visit)
+		return
+	}
 	delta, _ := storeIndexPostingLookup(index.root, hash)
 	deltaIterator := delta.iterator()
 	deltaChunk, deltaMask, deltaOK := deltaIterator.next()
 	// The lookup-hit flag is deliberately dropped: a miss yields the zero
 	// iterator, whose next reports exhaustion on its first call, so priming the
-	// merge below already folds "hash absent from the base" into baseOK. Keeping
-	// the flag would only duplicate that state and let the two disagree.
+	// merge below already folds "hash absent from the base" into baseOK.
 	baseIterator, _ := index.base.iterator(hash)
 	baseChunk, baseMask, baseOK := baseIterator.next()
 	for baseOK {

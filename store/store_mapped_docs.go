@@ -403,7 +403,7 @@ func (s *Segment) NarrowAt(i int, ref ShapeTapeRef, ordinal int) ShapeNarrowValu
 
 func (s *Segment) narrowLen() int {
 	if s.mappedDocs != nil {
-		return s.mappedNarrow
+		return int(s.mappedNarrow)
 	}
 	return len(s.narrow)
 }

@@ -3,6 +3,7 @@ package store
 import (
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Typed corpus extraction: the columnar bridge from indexed JSON to dense
@@ -44,6 +45,7 @@ import (
 const (
 	infoIntNumberMask = document.InfoKindMask | uint32(document.TapeFlagInt)<<document.InfoFlagsShift
 	infoIntNumberBits = uint32(document.Number)<<document.InfoKindShift | uint32(document.TapeFlagInt)<<document.InfoFlagsShift
+	infoBoolKindBits  = uint32(document.Bool) << document.InfoKindShift
 )
 
 // AppendFieldInt64 resolves name against every document in s, in ordinal
@@ -66,8 +68,37 @@ const (
 // worker.
 func (c *ShapeCache) AppendFieldInt64(dst []int64, valid []bool, s *Segment, name string) ([]int64, []bool) {
 	fs := newFieldScan(name)
+	if s.mappedDocs == nil && len(s.tapeRefs) == 0 {
+		docs := s.docs
+		for i := range docs {
+			root := docs[i].Root()
+			if root.Entry == nil {
+				dst = append(dst, 0)
+				valid = append(valid, false)
+				continue
+			}
+			var n int64
+			var ok bool
+			if e := fs.next(c, root); e != nil {
+				if e.Info&infoIntNumberMask == infoIntNumberBits {
+					n, ok = tapeInt64(root.Src, e.Start, e.End)
+				} else {
+					n, ok = (vibejson.Node{Src: root.Src, Entry: e}).Int64()
+				}
+			} else if v, present := root.GetCompiled(fs.key); present {
+				n, ok = v.Int64()
+			}
+			if !ok {
+				n = 0
+			}
+			dst = append(dst, n)
+			valid = append(valid, ok)
+		}
+		return dst, valid
+	}
 	var th shapeTapeHint
-	for i := 0; i < s.Len(); i++ {
+	docCount := s.Len()
+	for i := 0; i < docCount; i++ {
 		if r := s.ShapeTapeRefAt(i); r.Rec != nil {
 			// A shape-taped document's proven value entry takes the same
 			// kernel dispatch as a proven positional read below.
@@ -144,25 +175,49 @@ func (c *ShapeCache) AppendFieldInt64(dst []int64, valid []bool, s *Segment, nam
 // per worker.
 func (c *ShapeCache) AppendFieldFloat64(dst []float64, valid []bool, s *Segment, name string) ([]float64, []bool) {
 	fs := newFieldScan(name)
+	if s.mappedDocs == nil && len(s.tapeRefs) == 0 {
+		docs := s.docs
+		for i := range docs {
+			root := docs[i].Root()
+			if root.Entry == nil {
+				dst = append(dst, 0)
+				valid = append(valid, false)
+				continue
+			}
+			var f float64
+			var ok bool
+			if e := fs.next(c, root); e != nil {
+				f, ok = (vibejson.Node{Src: root.Src, Entry: e}).Float64()
+			} else if v, present := root.GetCompiled(fs.key); present {
+				f, ok = v.Float64()
+			}
+			if !ok {
+				f = 0
+			}
+			dst = append(dst, f)
+			valid = append(valid, ok)
+		}
+		return dst, valid
+	}
 	var th shapeTapeHint
 	var templateHint storeTemplateFieldHint
-	for i := 0; i < s.Len(); i++ {
+	docCount := s.Len()
+	for i := 0; i < docCount; i++ {
 		if template, templateOK := s.TemplateAt(i); templateOK {
 			var f float64
 			var ok bool
 			if ord := templateHint.lookup(template, fs.key); ord >= 0 {
-				span := s.TemplateSpan(i, template, ord)
+				src, span := s.templateRowSpanRaw(i, template, ord)
 				c.wide = template.Index.Entries[ord]
 				c.wide.Start, c.wide.End = span&0xffff, span>>16
-				doc := s.DocAt(i)
 				if c.wide.Info&infoIntNumberMask == infoIntNumberBits {
-					if n, intOK := tapeInt64(&doc.Src[0], c.wide.Start, c.wide.End); intOK {
+					if n, intOK := tapeInt64(&src[0], c.wide.Start, c.wide.End); intOK {
 						f, ok = float64(n), true
 					} else {
-						f, ok = (vibejson.Node{Src: &doc.Src[0], Entry: &c.wide}).Float64()
+						f, ok = (vibejson.Node{Src: &src[0], Entry: &c.wide}).Float64()
 					}
 				} else {
-					f, ok = (vibejson.Node{Src: &doc.Src[0], Entry: &c.wide}).Float64()
+					f, ok = (vibejson.Node{Src: &src[0], Entry: &c.wide}).Float64()
 				}
 				if !ok {
 					f = 0
@@ -260,23 +315,43 @@ func (a *Float64Aggregate) Add(value float64) {
 // c follows the ordinary one-cache-per-worker rule.
 func (c *ShapeCache) ReduceFieldFloat64(s *Segment, name string) Float64Aggregate {
 	fs := newFieldScan(name)
+	var aggregate Float64Aggregate
+	if s.mappedDocs == nil && len(s.tapeRefs) == 0 {
+		docs := s.docs
+		for i := range docs {
+			root := docs[i].Root()
+			if root.Entry == nil {
+				continue
+			}
+			var f float64
+			var ok bool
+			if e := fs.next(c, root); e != nil {
+				f, ok = (vibejson.Node{Src: root.Src, Entry: e}).Float64()
+			} else if v, present := root.GetCompiled(fs.key); present {
+				f, ok = v.Float64()
+			}
+			if ok {
+				aggregate.Add(f)
+			}
+		}
+		return aggregate
+	}
 	var th shapeTapeHint
 	var templateHint storeTemplateFieldHint
-	var aggregate Float64Aggregate
-	for i := 0; i < s.Len(); i++ {
+	docCount := s.Len()
+	for i := 0; i < docCount; i++ {
 		if template, templateOK := s.TemplateAt(i); templateOK {
 			if ord := templateHint.lookup(template, fs.key); ord >= 0 {
-				span := s.TemplateSpan(i, template, ord)
+				src, span := s.templateRowSpanRaw(i, template, ord)
 				c.wide = template.Index.Entries[ord]
 				c.wide.Start, c.wide.End = span&0xffff, span>>16
-				doc := s.DocAt(i)
 				if c.wide.Info&infoIntNumberMask == infoIntNumberBits {
-					if n, ok := tapeInt64(&doc.Src[0], c.wide.Start, c.wide.End); ok {
+					if n, ok := tapeInt64(&src[0], c.wide.Start, c.wide.End); ok {
 						aggregate.Add(float64(n))
-					} else if f, ok := (vibejson.Node{Src: &doc.Src[0], Entry: &c.wide}).Float64(); ok {
+					} else if f, ok := (vibejson.Node{Src: &src[0], Entry: &c.wide}).Float64(); ok {
 						aggregate.Add(f)
 					}
-				} else if f, ok := (vibejson.Node{Src: &doc.Src[0], Entry: &c.wide}).Float64(); ok {
+				} else if f, ok := (vibejson.Node{Src: &src[0], Entry: &c.wide}).Float64(); ok {
 					aggregate.Add(f)
 				}
 			}
@@ -335,18 +410,47 @@ func (c *ShapeCache) ReduceFieldFloat64(s *Segment, name string) Float64Aggregat
 // worker.
 func (c *ShapeCache) AppendFieldBool(dst []bool, valid []bool, s *Segment, name string) ([]bool, []bool) {
 	fs := newFieldScan(name)
+	if s.mappedDocs == nil && len(s.tapeRefs) == 0 {
+		docs := s.docs
+		for i := range docs {
+			root := docs[i].Root()
+			if root.Entry == nil {
+				dst = append(dst, false)
+				valid = append(valid, false)
+				continue
+			}
+			var b bool
+			var ok bool
+			if e := fs.next(c, root); e != nil {
+				if e.Info&document.InfoKindMask == infoBoolKindBits {
+					b = byteview.SliceRange(root.Src, e.Start, e.Start+1)[0] == 't'
+					ok = true
+				}
+			} else if v, present := root.GetCompiled(fs.key); present {
+				b, ok = v.Bool()
+			}
+			dst = append(dst, b)
+			valid = append(valid, ok)
+		}
+		return dst, valid
+	}
 	var th shapeTapeHint
-	for i := 0; i < s.Len(); i++ {
+	docCount := s.Len()
+	for i := 0; i < docCount; i++ {
 		if r := s.ShapeTapeRefAt(i); r.Rec != nil {
 			var b bool
 			var ok bool
 			if ord := th.lookup(r.Rec, fs.key); ord >= 0 {
 				doc := s.DocAt(i)
 				if r.Narrow {
-					c.wide = s.NarrowAt(i, r, int(ord)).widen()
-					b, ok = (vibejson.Node{Src: &doc.Src[0], Entry: &c.wide}).Bool()
-				} else {
-					b, ok = (vibejson.Node{Src: &doc.Src[0], Entry: &doc.Entries[ord]}).Bool()
+					nv := s.NarrowAt(i, r, int(ord))
+					if nv.Info&document.InfoKindMask == infoBoolKindBits {
+						b = doc.Src[nv.Span&0xFFFF] == 't'
+						ok = true
+					}
+				} else if e := &doc.Entries[ord]; e.Info&document.InfoKindMask == infoBoolKindBits {
+					b = doc.Src[e.Start] == 't'
+					ok = true
 				}
 			}
 			dst = append(dst, b)
@@ -362,7 +466,10 @@ func (c *ShapeCache) AppendFieldBool(dst []bool, valid []bool, s *Segment, name 
 		var b bool
 		var ok bool
 		if e := fs.next(c, root); e != nil {
-			b, ok = (vibejson.Node{Src: root.Src, Entry: e}).Bool()
+			if e.Info&document.InfoKindMask == infoBoolKindBits {
+				b = byteview.SliceRange(root.Src, e.Start, e.Start+1)[0] == 't'
+				ok = true
+			}
 		} else if v, present := root.GetCompiled(fs.key); present {
 			b, ok = v.Bool()
 		}

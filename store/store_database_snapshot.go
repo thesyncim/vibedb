@@ -77,7 +77,13 @@ func (d *Database) Snapshot() DatabaseSnapshot {
 		return DatabaseSnapshot{}
 	}
 
-	collections := make([]*Collection, 0, len(d.collections))
+	var collBuf [defaultHeapMaxTxnCollections]*Collection
+	var collections []*Collection
+	if len(d.collections) <= len(collBuf) {
+		collections = collBuf[:0]
+	} else {
+		collections = make([]*Collection, 0, len(d.collections))
+	}
 	for _, collection := range d.collections {
 		collections = append(collections, collection)
 	}

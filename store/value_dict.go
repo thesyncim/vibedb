@@ -111,7 +111,7 @@ func (in *ValueInterner) Intern(value []byte) uint32 {
 
 // InternString is Intern for a value already held as a string.
 func (in *ValueInterner) InternString(value string) uint32 {
-	return in.intern(hashKeyContent(byteview.Bytes(value)), value)
+	return in.intern(hashKey(value), value)
 }
 
 // Lookup returns value's identifier without assigning one or bumping its count.
@@ -126,40 +126,55 @@ func (in *ValueInterner) Lookup(value []byte) (uint32, bool) {
 // costs a comparison but never misleads — the interner's trust boundary is its
 // own, exactly the key interner's.
 func (in *ValueInterner) lookup(hash uint32, value string) (uint32, bool) {
-	if len(in.table) == 0 {
+	table := in.table
+	if len(table) == 0 {
 		return 0, false
 	}
-	mask := uint32(len(in.table) - 1)
+	mask := uint32(len(table) - 1)
+	hashes := in.hashes
+	values := in.values
 	for slot := hash & mask; ; slot = (slot + 1) & mask {
-		stored := in.table[slot]
+		stored := table[slot]
 		if stored == 0 {
 			return 0, false
 		}
 		id := stored - 1
-		if in.hashes[id] == hash && byteview.String(in.values[id]) == value {
+		if hashes[id] == hash && byteview.String(values[id]) == value {
 			return id, true
 		}
 	}
 }
 
-// intern is the shared byte/string implementation. hash is value's content hash
-// under the tape's key-hash family, reused so a lookup and an insert probe
-// identically.
+// intern is the shared byte/string implementation. It probes once and reuses
+// the terminal empty slot on miss unless table growth requires rehashing.
 func (in *ValueInterner) intern(hash uint32, value string) uint32 {
-	if id, ok := in.lookup(hash, value); ok {
-		if in.counts[id] != ^uint32(0) {
-			in.counts[id]++
+	table := in.table
+	if len(table) != 0 {
+		mask := uint32(len(table) - 1)
+		hashes := in.hashes
+		values := in.values
+		for slot := hash & mask; ; slot = (slot + 1) & mask {
+			stored := table[slot]
+			if stored == 0 {
+				return in.insertAt(hash, value, slot, true)
+			}
+			id := stored - 1
+			if hashes[id] == hash && byteview.String(values[id]) == value {
+				if in.counts[id] != ^uint32(0) {
+					in.counts[id]++
+				}
+				return id
+			}
 		}
-		return id
 	}
-	return in.insert(hash, value)
+	return in.insertAt(hash, value, 0, false)
 }
 
-// insert assigns the next identifier to a value lookup just missed. It copies
+// insertAt assigns the next identifier to a value intern just missed. It copies
 // the raw span into the arena — never extending a chunk beyond its capacity, so
-// existing value bytes stay put — and records the id in the table, growing the
-// table first when the insertion would cross three-quarters load.
-func (in *ValueInterner) insert(hash uint32, value string) uint32 {
+// existing value bytes stay put — and records the id at slot (re-probing only
+// if growing the table invalidated slot).
+func (in *ValueInterner) insertAt(hash uint32, value string, slot uint32, haveSlot bool) uint32 {
 	if uint64(len(in.values)) >= 1<<32-1 {
 		// Table slots store id+1 in a uint32; the arena alone makes this
 		// unreachable in practice, so the guard only pins the invariant that a
@@ -168,6 +183,7 @@ func (in *ValueInterner) insert(hash uint32, value string) uint32 {
 	}
 	if (len(in.values)+1)*4 >= len(in.table)*3 {
 		in.grow()
+		haveSlot = false
 	}
 	if len(in.chunk)+len(value) > cap(in.chunk) {
 		size := max(2*cap(in.chunk), valueDictMinChunk)
@@ -186,10 +202,12 @@ func (in *ValueInterner) insert(hash uint32, value string) uint32 {
 	in.hashes = append(in.hashes, hash)
 	in.counts = append(in.counts, 1)
 	in.bytes += int64(len(value))
-	mask := uint32(len(in.table) - 1)
-	slot := hash & mask
-	for in.table[slot] != 0 {
-		slot = (slot + 1) & mask
+	if !haveSlot {
+		mask := uint32(len(in.table) - 1)
+		slot = hash & mask
+		for in.table[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
 	}
 	in.table[slot] = id + 1
 	return id

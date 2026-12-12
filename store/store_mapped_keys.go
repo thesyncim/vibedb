@@ -360,10 +360,12 @@ func (m *storeMappedKeys) insert(hash, ref uint64) bool {
 		matches := storeMappedKeyMatches(word, fingerprint)
 		for matches != 0 {
 			lane := uint(bits.TrailingZeros64(matches)) >> 3
-			slot := (index + uint64(lane)) & m.mask
-			if m.controls[index+uint64(lane)] == fingerprint && m.key(m.slotRef(slot)-1) == want {
-				runtime.KeepAlive(m)
-				return false
+			if byte(word>>(lane*8)) == fingerprint {
+				slot := (index + uint64(lane)) & m.mask
+				if m.key(m.slotRef(slot)-1) == want {
+					runtime.KeepAlive(m)
+					return false
+				}
 			}
 			matches &= matches - 1
 		}
@@ -392,6 +394,11 @@ func (m *storeMappedKeys) lookup(hash uint64, key string) (Location, bool) {
 	if m == nil || m.count == 0 {
 		return Location{}, false
 	}
+	// Fast monomorphic path for Builder's dense 8-byte ref layout with 32-bit
+	// table slots (the default for all bulk-built collections under 4 GiB).
+	if m.dense != nil && m.slots32 != nil {
+		return m.lookupDense32(hash, key)
+	}
 	// OpenStore's common layout has explicit 16-byte refs, packed locations,
 	// and 32-bit table ordinals. Keep that established read path monomorphic;
 	// the compact Builder layouts enter the equally exact flexible path.
@@ -400,18 +407,22 @@ func (m *storeMappedKeys) lookup(hash uint64, key string) (Location, bool) {
 	}
 	fingerprint := storeMappedKeyFingerprint(hash)
 	index := hash & m.mask
+	controls := m.controls
+	slots32 := m.slots32
+	refs := m.refs
+	source := m.source
+	mask := m.mask
+	keyLen := uint32(len(key))
 	for {
-		word := binary.LittleEndian.Uint64(m.controls[index : index+storeMappedKeyGroup])
+		word := binary.LittleEndian.Uint64(controls[index : index+storeMappedKeyGroup])
 		matches := storeMappedKeyMatches(word, fingerprint)
 		for matches != 0 {
 			lane := uint(bits.TrailingZeros64(matches)) >> 3
-			controlIndex := index + uint64(lane)
-			slot := controlIndex & m.mask
-			if m.controls[controlIndex] == fingerprint {
-				ref := uint64(m.slots32[slot]) - 1
-				r := m.refs[ref]
-				end := r.off + uint64(r.length)
-				if uint32(len(key)) == r.length && bytesEqualString(m.source[r.off:end], key) {
+			if byte(word>>(lane*8)) == fingerprint {
+				slot := (index + uint64(lane)) & mask
+				ref := uint64(slots32[slot]) - 1
+				r := refs[ref]
+				if keyLen == r.length && bytesEqualString(source[r.off:r.off+uint64(r.length)], key) {
 					loc := Location{
 						Chunk: r.loc >> storeMappedLocationSlotBits,
 						Slot:  uint8(r.loc & (1<<storeMappedLocationSlotBits - 1)),
@@ -426,7 +437,49 @@ func (m *storeMappedKeys) lookup(hash uint64, key string) (Location, bool) {
 			runtime.KeepAlive(m)
 			return Location{}, false
 		}
-		index = (index + storeMappedKeyGroup) & m.mask
+		index = (index + storeMappedKeyGroup) & mask
+	}
+}
+
+func (m *storeMappedKeys) lookupDense32(hash uint64, key string) (Location, bool) {
+	fingerprint := storeMappedKeyFingerprint(hash)
+	index := hash & m.mask
+	controls := m.controls
+	slots32 := m.slots32
+	dense := m.dense
+	source := m.source
+	mask := m.mask
+	denseShift := m.denseShift
+	slotMask := uint64((1 << denseShift) - 1)
+	keyLen := uint32(len(key))
+	for {
+		word := binary.LittleEndian.Uint64(controls[index : index+storeMappedKeyGroup])
+		matches := storeMappedKeyMatches(word, fingerprint)
+		for matches != 0 {
+			lane := uint(bits.TrailingZeros64(matches)) >> 3
+			if byte(word>>(lane*8)) == fingerprint {
+				slot := (index + uint64(lane)) & mask
+				ref := uint64(slots32[slot]) - 1
+				r := dense[ref]
+				if keyLen == r.length {
+					off := uint64(r.off)
+					if bytesEqualString(source[off:off+uint64(r.length)], key) {
+						loc := Location{
+							Chunk: uint32(ref >> denseShift),
+							Slot:  uint8(ref & slotMask),
+						}
+						runtime.KeepAlive(m)
+						return loc, true
+					}
+				}
+			}
+			matches &= matches - 1
+		}
+		if storeMappedKeyHasEmpty(word) {
+			runtime.KeepAlive(m)
+			return Location{}, false
+		}
+		index = (index + storeMappedKeyGroup) & mask
 	}
 }
 
@@ -441,9 +494,8 @@ func (m *storeMappedKeys) lookupFlexible(hash uint64, key string) (Location, boo
 		matches := storeMappedKeyMatches(word, fingerprint)
 		for matches != 0 {
 			lane := uint(bits.TrailingZeros64(matches)) >> 3
-			controlIndex := index + uint64(lane)
-			slot := controlIndex & m.mask
-			if m.controls[controlIndex] == fingerprint {
+			if byte(word>>(lane*8)) == fingerprint {
+				slot := (index + uint64(lane)) & m.mask
 				ref := m.slotRef(slot) - 1
 				var off uint64
 				var length uint32

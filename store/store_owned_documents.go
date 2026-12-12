@@ -173,8 +173,7 @@ func (b *Builder) compactDocuments(state *State) error {
 		// The arena free lists go with the arenas they recycle: this segment's
 		// documents now live in the owned block, and nothing will ever build
 		// into it again.
-		docs.srcPool.drop()
-		docs.entryPool.drop()
+		docs.pools = nil
 		docs.scratch = nil
 		docs.tapeRefs = nil
 		docs.narrow = nil
@@ -184,8 +183,8 @@ func (b *Builder) compactDocuments(state *State) error {
 		docs.mappedDocs = owned
 		docs.mappedShapes = b.shapes
 		docs.mappedBase = rowBase
-		docs.mappedCount = int(chunk.Count)
-		docs.mappedNarrow = narrow
+		docs.mappedCount = int32(chunk.Count)
+		docs.mappedNarrow = int32(narrow)
 		rowBase += uint64(chunk.Count)
 		return true
 	})

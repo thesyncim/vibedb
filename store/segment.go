@@ -48,57 +48,26 @@ func entryAt(base *vibejson.IndexEntry, offset uintptr) *vibejson.IndexEntry {
 // Appends. A failed Append leaves the segment unchanged. The zero Segment is empty
 // and ready to use. A Segment is not safe for concurrent use; concurrent reads
 // are safe once appending stops.
+type segmentArenaPools struct {
+	src   arenaPool[byte]
+	entry arenaPool[vibejson.IndexEntry]
+}
+
+const (
+	singleAppendTapeDefaultCap = 256
+	singleAppendTapeMaxCap     = 4096
+)
+
+var singleAppendTapePool = sync.Pool{
+	New: func() any {
+		buf := make([]vibejson.IndexEntry, 0, singleAppendTapeDefaultCap)
+		return &buf
+	},
+}
+
 type Segment struct {
-	// Options configures indexing, read at each Append. Set HashKeys before
-	// the first Append for lookup-heavy engines: enrichment costs one linear
-	// pass over the entries at build time and accelerates every Get after it.
-	Options document.IndexOptions
-
-	// ShapeTapes opts the segment into shape-deduplicated tapes, read at each
-	// Append like Options: a conforming document stores one entry per member
-	// value instead of the classic tape, roughly halving tape storage on
-	// shape-clustered corpora and letting the batch extractors index value
-	// arrays directly. Value entries are themselves dual-width: a document
-	// whose root span fits 16-bit offsets (under 64 KiB) stores 8-byte
-	// entries, halving the value array again; wider documents keep 16-byte
-	// entries. Semantics never change — every lookup, extractor, and Doc
-	// result is identical to classic storage — but Doc's cost does: its first
-	// call on a shape-taped document materializes and permanently caches the
-	// classic tape (see Doc). Set it before the first Append.
-	//
-	// Conformance decides whether the mode helps, and it is strict, so read it
-	// before enabling: a document conforms only if its root is a non-empty
-	// object whose every member value is a single tape entry — that is, a
-	// scalar or an empty container. One nested object or array anywhere at the
-	// root disqualifies the whole document, and its members are not considered
-	// separately. The root's key sequence must also byte-match a shape the
-	// segment's cache has already compiled, which takes a second sighting of that
-	// layout, and the layout must not repeat a decoded key name. Whatever
-	// fails is stored classic, unchanged and correct.
-	//
-	// The consequence is that the option is a lever for flat corpora, not a
-	// general one. On a flat corpus it is a large win; on a corpus whose
-	// documents all carry a nested value it can store nothing at all, and
-	// enabling it there buys a per-document conformance check that always
-	// fails. Measure rather than assume: Segment.Stats reports ShapeTaped, so a
-	// short ingest tells you which corpus you have. See segment_shape.go for
-	// the representation and its proof obligations.
-	ShapeTapes bool
-
-	// Postings opts the segment into the inverted existence and containment layer,
-	// read at each Append like Options: a document's top-level keys and scalar
-	// values are folded into Segment-owned postings so WhereExists and
-	// WhereContains answer selective predicates by probing a candidate set
-	// rather than scanning every document. Key existence resolves through the
-	// shape index, so it is most effective paired with ShapeTapes — with shapes
-	// off every document is the non-conforming remainder and existence stays
-	// correct but scans; value containment prunes regardless. Set it before the
-	// first Append: enabling it later leaves earlier documents unindexed, and
-	// the query paths detect the gap and fall back to a full scan. Ingest pays
-	// one pass over each document's top-level members. See segment_postings.go
-	// for the representation and its proof obligations.
-	Postings bool
-
+	// Pointer-bearing fields are placed first so Go's GC stops scanning at
+	// the end of this prefix and skips all scalar/flag/mutex metadata below.
 	docs []vibejson.Index
 	// mappedDocs is collection-only compact metadata for a Segment page reopened
 	// from a validated image. It replaces per-document slice and shape pointers
@@ -106,123 +75,64 @@ type Segment struct {
 	// layouts, not documents. Public Open keeps the ordinary representation.
 	mappedDocs   *storeMappedDocs
 	mappedShapes []*ShapeRecord
-	mappedBase   uint64
-	mappedCount  int
-	mappedNarrow int
 	srcChunk     []byte                // current source arena chunk
 	entryChunk   []vibejson.IndexEntry // current entry arena chunk
 	scratch      []vibejson.IndexEntry // spill tape for documents the entry chunk cannot hold
-
-	// The two arena recyclers. Chunks grow geometrically only up to a fixed
-	// maximum (segmentMaxSrcChunk, segmentMaxEntryChunk), so a fill whose
-	// documents need more than one chunk's worth necessarily supersedes the
-	// installed chunk and installs another. Retaining every chunk needed at the
-	// fill high-water mark prevents repeated arena growth for batches larger than
-	// one chunk. Reset's ownership contract makes recycling sound: every Index
-	// the segment handed out is invalid afterwards, so no superseded generation
-	// remains observable.
-	srcPool   arenaPool[byte]
-	entryPool arenaPool[vibejson.IndexEntry]
+	// source is the serialized image an Open'd segment borrows its arenas from:
+	// a segment reconstructed by Open holds the bytes here so zero-copy document
+	// sources and entry tapes viewing into them stay alive for the segment's
+	// lifetime, and it is nil for a segment built by Append.
+	source []byte
 
 	// Shape-tape state (segment_shape.go): tapeRefs is empty or docs-aligned
 	// and holds each document's dedup header; narrow is the slab of 8-byte
 	// value entries for narrow-width documents, addressed by each ref's
-	// offset (it relocates freely as it grows: no pointer into it ever
-	// leaves a call); shapes is the ingest conformance cache, allocated on
-	// first use and released by sealIngest — reads resolve through each
-	// ref's Rec pointer and mappedShapes, never through this cache, so a
-	// published chunk carries no ingest tables; widened caches the classic
-	// tapes Doc has re-materialized, under widenMu so concurrent reads stay
-	// safe once appending stops. wideValueTapes is the width test seam: it
-	// forces 16-byte value entries for narrow-eligible documents so the
-	// differential tests can hold the two widths against each other on
-	// identical documents; nothing outside tests sets it.
-	tapeRefs       []ShapeTapeRef
-	narrow         []ShapeNarrowValue
-	shapes         *ShapeCache
-	widened        map[int][]vibejson.IndexEntry
-	widenMu        sync.Mutex
-	wideValueTapes bool
+	// offset; shapes is the ingest conformance cache, allocated on first use
+	// and released by sealIngest; widened caches the classic tapes Doc has
+	// re-materialized, under widenMu so concurrent reads stay safe once
+	// appending stops.
+	tapeRefs []ShapeTapeRef
+	narrow   []ShapeNarrowValue
+	shapes   *ShapeCache
+	widened  map[int][]vibejson.IndexEntry
 
 	// postings is the inverted existence/containment layer (segment_postings.go),
 	// built at commit under the Postings opt-in and nil until the first indexed
-	// document. It owns its structures and is read by WhereExists and
-	// WhereContains; a partial index (Postings enabled late) is detected and
-	// bypassed, so the pointer being non-nil never forces a stale answer.
+	// document.
 	postings *docPostings
 
-	// Arena minima are internal construction hints. Zero preserves the bulk
-	// Segment policy below; bounded immutable collection chunks select smaller first
-	// allocations so a one-document rewrite does not buy stream-sized arenas.
-	// The branch is paid only when a new arena chunk is allocated, never on a
-	// read or on an Append that fits the current chunk.
-	arenaMinSrc     int
-	arenaMinEntries int
-	// dropEmptySpill is the bounded-collection policy: if shape compaction removes
-	// every entry from a spill-built document, retain no empty entry arena.
-	// A bulk Segment keeps that arena for its next Append; one collection rebuild has
-	// exactly one replacement Append, so the capacity has no future consumer.
+	// pools recycles superseded arena generations across Reset for scratch
+	// segments. Outlined lazily so published collection chunks pay one nil
+	// pointer instead of two arenaPool structs (112 B).
+	pools *segmentArenaPools
+
+	// valueDict holds opt-in ValueDict state (segment_valuedict.go). Outlined
+	// lazily so segments with ValueDict off pay one nil pointer instead of an
+	// inline ValueInterner and splice tables (~192 B).
+	valueDict *segmentValueDict
+
+	// Non-pointer metadata tail (never scanned by Go GC).
+	mappedBase uint64
+	widenMu    sync.Mutex
+	// Options configures indexing, read at each Append. Set HashKeys before
+	// the first Append for lookup-heavy engines: enrichment costs one linear
+	// pass over the entries at build time and accelerates every Get after it.
+	Options         document.IndexOptions
+	mappedCount     int32
+	mappedNarrow    int32
+	arenaMinSrc     int32
+	arenaMinEntries int32
+	valueFloor      uint32
+
+	// ShapeTapes opts the segment into shape-deduplicated tapes.
+	ShapeTapes bool
+	// Postings opts the segment into the inverted existence and containment layer.
+	Postings bool
+	// ValueDict opts the segment into the corpus-wide value dictionary.
+	ValueDict      bool
+	wideValueTapes bool
 	dropEmptySpill bool
-	// singleAppend states that at most one document is ever indexed into this
-	// segment through buildDoc, so the entry arena's growth policy has nothing left
-	// to amortize. A bulk Segment sizes a spilled document's replacement chunk
-	// for the appends that follow it; a chunk rebuilt by buildStoreChunk takes
-	// its other documents by reference through appendStoreDoc and parses only
-	// the one replacement, so spare entries bought here would be retained
-	// unwritten for the published chunk's whole live tenure. Only
-	// prepareStoreSegment sets it: a Builder page shares initChunkSegment
-	// but fills up to ChunkDocuments documents out of one entry arena, where
-	// the geometric policy still pays for itself.
-	singleAppend bool
-
-	// ValueDict opts the segment into the corpus-wide value dictionary, read at
-	// each Append like ShapeTapes: a value span that recurs across the segment —
-	// an enum string, a label, a repeated sub-object — is interned once into
-	// the shared arena, and each later occurrence records a compact reference
-	// in place of the bytes, from which a compacting store drops the repeated
-	// source while every value still resolves to a stable arena view in O(1)
-	// (no decompression). Shape tapes remove key redundancy; the dictionary
-	// removes value redundancy, and the two compose. Semantics never change:
-	// every read is byte-identical to classic storage, the arena holding bytes
-	// identical to the source they stand in for. Set it before the first
-	// Append.
-	//
-	// It costs memory rather than saving it, and this is structural, not a
-	// tuning failure. A live segment retains every document's verbatim source so
-	// that reads stay zero-copy, so enabling the dictionary removes nothing
-	// from the source: the arena, the splice records, and the sighting set are
-	// all additions on top of bytes that stay resident. Its payoff is entirely
-	// at rest: the repeated source it lets a compacting or persisting writer
-	// drop, which SegmentStats.DictSavedBytes models. Enable it when you are
-	// writing the segment out or compacting it, not to shrink a live segment.
-	// Measured tradeoffs live in docs/performance.md; see segment_valuedict.go
-	// for the representation, its read contract, and the read==source invariant.
-	ValueDict bool
-
-	// Value-dictionary state (segment_valuedict.go), populated only under
-	// ValueDict. values is the corpus-wide interner arena, never-moving like
-	// the ShapeCache; valueSplices is the segment-wide slab holding one record per
-	// dictionary-backed occurrence, in per-document source order; valueRefs is
-	// empty or docs-aligned and windows each document's records within the
-	// slab; valueSeen gates interning on a value's second sighting, so a
-	// singleton never costs an entry it cannot amortize. valueFloor is the
-	// interning length floor (zero selects valueDictMinSpan) — a test seam the
-	// exhaustive suite lowers to one so every repeated span is dictionary-
-	// backed and the arena read path is exercised on every value shape; nothing
-	// outside tests sets it.
-	values       ValueInterner
-	valueRefs    []valueDictRef
-	valueSplices []valueSplice
-	valueSeen    map[uint64]struct{}
-	valueFloor   uint32
-
-	// source is the serialized image an Open'd segment borrows its arenas from
-	// (segment_persist.go): a segment reconstructed by Open holds the bytes here so
-	// the zero-copy document sources and entry tapes that view into them stay
-	// alive for the segment's lifetime, and it is nil for a segment built by Append.
-	// The field pins the mapping; the caller owns keeping an underlying mmap
-	// mapped, and every borrowed view is invalid once it is unmapped.
-	source []byte
+	singleAppend   bool
 }
 
 // Arena chunks grow geometrically between fixed bounds, like the interner's:
@@ -237,22 +147,57 @@ const (
 
 func (s *Segment) sourceChunkMinimum() int {
 	if s.arenaMinSrc > 0 {
-		return s.arenaMinSrc
+		return int(s.arenaMinSrc)
 	}
 	return segmentMinSrcChunk
 }
 
 func (s *Segment) entryChunkMinimum() int {
 	if s.arenaMinEntries > 0 {
-		return s.arenaMinEntries
+		return int(s.arenaMinEntries)
 	}
 	return segmentMinEntryChunk
+}
+
+func (s *Segment) ensurePools() *segmentArenaPools {
+	if s.pools == nil {
+		s.pools = &segmentArenaPools{}
+	}
+	return s.pools
+}
+
+func (s *Segment) takeSrcChunk(need, prevCap, minCap, maxCap int) []byte {
+	if s.pools != nil {
+		return s.pools.src.take(need, prevCap, minCap, maxCap)
+	}
+	return make([]byte, 0, segmentChunkCap(prevCap, need, minCap, maxCap))
+}
+
+func (s *Segment) retireSrcChunk(chunk []byte) {
+	if cap(chunk) == 0 {
+		return
+	}
+	s.ensurePools().src.retire(chunk)
+}
+
+func (s *Segment) takeEntryChunk(need, prevCap, minCap, maxCap int) []vibejson.IndexEntry {
+	if s.pools != nil {
+		return s.pools.entry.take(need, prevCap, minCap, maxCap)
+	}
+	return make([]vibejson.IndexEntry, 0, segmentChunkCap(prevCap, need, minCap, maxCap))
+}
+
+func (s *Segment) retireEntryChunk(chunk []vibejson.IndexEntry) {
+	if cap(chunk) == 0 {
+		return
+	}
+	s.ensurePools().entry.retire(chunk)
 }
 
 // Len returns the number of stored documents.
 func (s *Segment) Len() int {
 	if s.mappedDocs != nil {
-		return s.mappedCount
+		return int(s.mappedCount)
 	}
 	return len(s.docs)
 }
@@ -295,12 +240,12 @@ func (s *Segment) Reserve(documents, sourceBytes, indexEntries int) {
 	}
 	s.docs = slices.Grow(s.docs, documents)
 	if sourceBytes > cap(s.srcChunk)-len(s.srcChunk) {
-		s.srcPool.retire(s.srcChunk)
-		s.srcChunk = s.srcPool.take(sourceBytes, cap(s.srcChunk), 1, segmentMaxSrcChunk)
+		s.retireSrcChunk(s.srcChunk)
+		s.srcChunk = s.takeSrcChunk(sourceBytes, cap(s.srcChunk), 1, segmentMaxSrcChunk)
 	}
 	if indexEntries > cap(s.entryChunk)-len(s.entryChunk) {
-		s.entryPool.retire(s.entryChunk)
-		s.entryChunk = s.entryPool.take(indexEntries, cap(s.entryChunk), 1, segmentMaxEntryChunk)
+		s.retireEntryChunk(s.entryChunk)
+		s.entryChunk = s.takeEntryChunk(indexEntries, cap(s.entryChunk), 1, segmentMaxEntryChunk)
 	}
 }
 
@@ -314,8 +259,8 @@ func (s *Segment) Append(src []byte) (int, error) {
 	// previously returned views survive; on failure the copied bytes are
 	// still uncommitted arena tail and restoring the length removes them.
 	if len(s.srcChunk)+len(src) > cap(s.srcChunk) {
-		s.srcPool.retire(s.srcChunk)
-		s.srcChunk = s.srcPool.take(
+		s.retireSrcChunk(s.srcChunk)
+		s.srcChunk = s.takeSrcChunk(
 			len(src), cap(s.srcChunk),
 			s.sourceChunkMinimum(), segmentMaxSrcChunk,
 		)
@@ -338,8 +283,8 @@ func (s *Segment) appendStoreSchema(
 	schema *Schema,
 ) (int, error) {
 	if len(s.srcChunk)+len(src) > cap(s.srcChunk) {
-		s.srcPool.retire(s.srcChunk)
-		s.srcChunk = s.srcPool.take(
+		s.retireSrcChunk(s.srcChunk)
+		s.srcChunk = s.takeSrcChunk(
 			len(src), cap(s.srcChunk),
 			s.sourceChunkMinimum(), segmentMaxSrcChunk,
 		)
@@ -368,7 +313,97 @@ func (s *Segment) appendStoreSchema(
 // entries never reach committed storage; the returned ref is its dedup header,
 // zero for classic documents. The spill path avoids a mandatory source
 // precount and therefore preserves the one-pass common case.
+// appendSingleWithScratch is the collection-writer counterpart of Append:
+// caller owns scratch under the collection mutex, so buildSingleDoc reuses it
+// with zero sync.Pool overhead and zero GC-flush re-allocations.
+func (s *Segment) appendSingleWithScratch(src []byte, schema *Schema, scratch *[]vibejson.IndexEntry) (int, error) {
+	if len(s.srcChunk)+len(src) > cap(s.srcChunk) {
+		s.retireSrcChunk(s.srcChunk)
+		s.srcChunk = s.takeSrcChunk(
+			len(src), cap(s.srcChunk),
+			s.sourceChunkMinimum(), segmentMaxSrcChunk,
+		)
+	}
+	mark := len(s.srcChunk)
+	s.srcChunk = append(s.srcChunk, src...)
+	index, ref, err := s.buildSingleDocWithScratch(
+		s.srcChunk[mark:len(s.srcChunk):len(s.srcChunk)],
+		schema,
+		scratch,
+	)
+	if err != nil {
+		s.srcChunk = s.srcChunk[:mark]
+		return 0, err
+	}
+	return s.commitDoc(index, ref), nil
+}
+
+func (s *Segment) buildSingleDocWithScratch(src []byte, schema *Schema, scratch *[]vibejson.IndexEntry) (vibejson.Index, ShapeTapeRef, error) {
+	if scratch == nil {
+		return s.buildSingleDoc(src, schema)
+	}
+	buf := *scratch
+	if cap(buf) == 0 {
+		buf = make([]vibejson.IndexEntry, 0, singleAppendTapeDefaultCap)
+	}
+	index, err := vibejson.BuildIndexOptions(src, buf[:0], s.Options)
+	if errors.Is(err, document.ErrIndexFull) {
+		need := len(src) + 2
+		if cap(buf) < need {
+			buf = make([]vibejson.IndexEntry, 0, need)
+		}
+		index, err = vibejson.BuildIndexOptions(src, buf[:0], s.Options)
+	}
+	if cap(buf) <= singleAppendTapeMaxCap {
+		*scratch = buf[:0]
+	}
+	if err != nil {
+		return vibejson.Index{}, ShapeTapeRef{}, err
+	}
+	if schema != nil {
+		if err := schema.ValidateIndex(index); err != nil {
+			return vibejson.Index{}, ShapeTapeRef{}, err
+		}
+	}
+	index, ref := s.shapeTapeCompact(index)
+	out, _ := s.exactSingleTape(src, index, ref)
+	return out, ref, nil
+}
+
+func (s *Segment) buildSingleDoc(src []byte, schema *Schema) (vibejson.Index, ShapeTapeRef, error) {
+	bufPtr := singleAppendTapePool.Get().(*[]vibejson.IndexEntry)
+	buf := (*bufPtr)[:0]
+	index, err := vibejson.BuildIndexOptions(src, buf, s.Options)
+	if errors.Is(err, document.ErrIndexFull) {
+		need := len(src) + 2
+		if cap(buf) < need {
+			buf = make([]vibejson.IndexEntry, 0, need)
+		}
+		index, err = vibejson.BuildIndexOptions(src, buf[:0], s.Options)
+	}
+	if cap(buf) <= singleAppendTapeMaxCap {
+		*bufPtr = buf[:0]
+	}
+	if err != nil {
+		singleAppendTapePool.Put(bufPtr)
+		return vibejson.Index{}, ShapeTapeRef{}, err
+	}
+	if schema != nil {
+		if err := schema.ValidateIndex(index); err != nil {
+			singleAppendTapePool.Put(bufPtr)
+			return vibejson.Index{}, ShapeTapeRef{}, err
+		}
+	}
+	index, ref := s.shapeTapeCompact(index)
+	out, _ := s.exactSingleTape(src, index, ref)
+	singleAppendTapePool.Put(bufPtr)
+	return out, ref, nil
+}
+
 func (s *Segment) buildDoc(src []byte) (vibejson.Index, ShapeTapeRef, error) {
+	if s.singleAppend {
+		return s.buildSingleDoc(src, nil)
+	}
 	if cap(s.entryChunk) == 0 {
 		s.entryChunk = make([]vibejson.IndexEntry, 0, s.entryChunkMinimum())
 	}
@@ -388,9 +423,6 @@ func (s *Segment) buildDoc(src []byte) (vibejson.Index, ShapeTapeRef, error) {
 		}
 		index.Entries = index.Entries[:n:n]
 		index, ref := s.shapeTapeCompact(index)
-		if out, ok := s.exactSingleTape(src, index, ref); ok {
-			return out, ref, nil
-		}
 		s.entryChunk = s.entryChunk[:used+len(index.Entries)]
 		return index, ref, nil
 	}
@@ -411,11 +443,8 @@ func (s *Segment) buildDoc(src []byte) (vibejson.Index, ShapeTapeRef, error) {
 	if n == 0 && s.dropEmptySpill {
 		return vibejson.Index{Src: src}, ref, nil
 	}
-	if out, ok := s.exactSingleTape(src, index, ref); ok {
-		return out, ref, nil
-	}
-	s.entryPool.retire(s.entryChunk)
-	chunk := s.entryPool.take(
+	s.retireEntryChunk(s.entryChunk)
+	chunk := s.takeEntryChunk(
 		n, cap(s.entryChunk),
 		s.entryChunkMinimum(), segmentMaxEntryChunk,
 	)[:n]
@@ -505,19 +534,17 @@ func (s *Segment) ensureShapeCache() *ShapeCache {
 
 func (s *Segment) sealIngest() {
 	s.scratch = nil
-	s.valueSeen = nil
+	if s.valueDict != nil {
+		s.valueDict.seen = nil
+	}
 	// The conformance cache compiled shapes for the ingest this seal closes.
 	// Rebuilds re-seed from the surviving rows' Rec pointers and reads never
 	// consult the cache, so retaining its table and arenas would pin
 	// page-local compilation memory for the chunk's whole published lifetime.
 	s.shapes = nil
 	// The arena free lists go unconditionally. They exist only to serve a later
-	// fill, and a sealed chunk takes no further document; the retired list in
-	// particular would otherwise keep a slice header per superseded generation
-	// alive for the chunk's whole published lifetime, for storage nothing will
-	// ever build into again.
-	s.srcPool.drop()
-	s.entryPool.drop()
+	// fill, and a sealed chunk takes no further document.
+	s.pools = nil
 	if len(s.entryChunk) == 0 {
 		s.entryChunk = nil
 	}
@@ -594,8 +621,10 @@ func (s *Segment) Reset() {
 	// so such a batch supersedes its chunk at the same point every time; keeping
 	// only the newest generation meant re-buying the replacement on every single
 	// fill. See srcFree/entryFree for the measurement.
-	s.srcPool.recycle(cap(s.srcChunk))
-	s.entryPool.recycle(cap(s.entryChunk))
+	if s.pools != nil {
+		s.pools.src.recycle(cap(s.srcChunk))
+		s.pools.entry.recycle(cap(s.entryChunk))
+	}
 	s.srcChunk = s.srcChunk[:0]
 	s.entryChunk = s.entryChunk[:0]
 	// The narrow value slab holds no pointers, so truncation alone releases
@@ -606,26 +635,17 @@ func (s *Segment) Reset() {
 	// previous batch's document — a wrong-answer bug, not a space one. Clearing
 	// keeps the map's buckets.
 	clear(s.widened)
-	// The postings index is dropped rather than emptied. Its shape-to-id map is
-	// keyed by ShapeRecord pointers and its key interner assigns dense ids in
-	// sighting order, so reusing it across fills would need every one of those
-	// tables reset in lockstep with the documents they describe; a nil pointer is
-	// the only state that cannot be subtly stale. Segment.Postings is documented
-	// as an ingest-time cost that only selective repeated probes amortize, and a
-	// batch indexed once and dropped is exactly the case it does not pay for, so
-	// nothing here is on a path worth complicating.
+	// The postings index is dropped rather than emptied.
 	s.postings = nil
-	// The value dictionary is dropped for space, not correctness: its arena
-	// interns value bytes copied out of documents this Reset discards, so
-	// retaining it would accumulate the bytes of every batch ever indexed while
-	// the splice records that reference them are truncated away. The
-	// first-sighting gate is cleared rather than dropped because its buckets cost
-	// nothing to keep and it must not outlive the arena it gates.
-	s.values = ValueInterner{}
-	clear(s.valueRefs)
-	s.valueRefs = s.valueRefs[:0]
-	s.valueSplices = s.valueSplices[:0]
-	clear(s.valueSeen)
+	// The value dictionary is dropped for space, not correctness; seen keeps
+	// its buckets when already allocated.
+	if s.valueDict != nil {
+		s.valueDict.values = ValueInterner{}
+		clear(s.valueDict.refs)
+		s.valueDict.refs = s.valueDict.refs[:0]
+		s.valueDict.splices = s.valueDict.splices[:0]
+		clear(s.valueDict.seen)
+	}
 	// scratch and shapes deliberately survive. scratch is the spill build buffer,
 	// whose contents are always copied into a document's own tape and never
 	// handed out, so it is pure reusable capacity. The ShapeCache owns its own
@@ -649,6 +669,9 @@ func (s *Segment) buildDocSchema(
 	src []byte,
 	schema *Schema,
 ) (vibejson.Index, ShapeTapeRef, error) {
+	if s.singleAppend {
+		return s.buildSingleDoc(src, schema)
+	}
 	if cap(s.entryChunk) == 0 {
 		s.entryChunk = make([]vibejson.IndexEntry, 0, s.entryChunkMinimum())
 	}
@@ -673,9 +696,6 @@ func (s *Segment) buildDocSchema(
 			return vibejson.Index{}, ShapeTapeRef{}, err
 		}
 		index, ref := s.shapeTapeCompact(index)
-		if out, ok := s.exactSingleTape(src, index, ref); ok {
-			return out, ref, nil
-		}
 		s.entryChunk = s.entryChunk[:used+len(index.Entries)]
 		return index, ref, nil
 	}
@@ -699,11 +719,8 @@ func (s *Segment) buildDocSchema(
 	if n == 0 && s.dropEmptySpill {
 		return vibejson.Index{Src: src}, ref, nil
 	}
-	if out, ok := s.exactSingleTape(src, index, ref); ok {
-		return out, ref, nil
-	}
-	s.entryPool.retire(s.entryChunk)
-	chunk := s.entryPool.take(
+	s.retireEntryChunk(s.entryChunk)
+	chunk := s.takeEntryChunk(
 		n, cap(s.entryChunk),
 		s.entryChunkMinimum(), segmentMaxEntryChunk,
 	)[:n]
@@ -880,15 +897,46 @@ func segmentChunkCap(prev, need, min, max int) int {
 // one memoized ordinal per shape, no key bytes touched — and descends any
 // remaining tokens from the value through the ordinary compiled-pointer
 // loop, so both storage forms share one resolution semantics.
+// emptyArraySrc and emptyArrayEntry represent a validated empty JSON array for
+// flat narrow shape-tape pointer descents: a flat shape value has no children,
+// so descending additional pointer tokens can only report absence or, for an
+// empty array, an invalid array-index token error. Reusing this immutable
+// descriptor avoids heap-escaping a local IndexEntry per row.
+var (
+	emptyArraySrc   = [2]byte{'[', ']'}
+	emptyArrayEntry = vibejson.IndexEntry{
+		Start: 0,
+		End:   2,
+		Next:  1,
+		Info:  document.PackInfo(0, document.Array, 0),
+	}
+)
+
 func (s *Segment) AppendPointer(dst []vibejson.RawValue, pointer vibejson.CompiledPointer) ([]vibejson.RawValue, error) {
 	mark := len(dst)
+	if s.mappedDocs == nil && len(s.tapeRefs) == 0 && !s.ValueDict {
+		docs := s.docs
+		for i := range docs {
+			node, ok, err := docs[i].PointerCompiled(pointer)
+			if err != nil {
+				return dst[:mark], err
+			}
+			if !ok {
+				dst = append(dst, vibejson.RawValue{})
+				continue
+			}
+			dst = append(dst, node.Raw())
+		}
+		return dst, nil
+	}
 	var hint shapeTapeHint
 	var templateHint storeTemplatePointerHint
 	var key0 vibejson.CompiledKey
 	if len(pointer.Tokens) > 0 {
 		key0 = vibejson.CompiledKey{Key: pointer.Tokens[0].Text, Hash: pointer.Tokens[0].Hash}
 	}
-	for i := 0; i < s.Len(); i++ {
+	n := s.Len()
+	for i := 0; i < n; i++ {
 		if template, templateOK := s.TemplateAt(i); templateOK {
 			ordinal, ok, err := templateHint.resolve(template, pointer)
 			if err != nil {
@@ -898,9 +946,8 @@ func (s *Segment) AppendPointer(dst []vibejson.RawValue, pointer vibejson.Compil
 				dst = append(dst, vibejson.RawValue{})
 				continue
 			}
-			span := s.TemplateSpan(i, template, ordinal)
-			doc := s.DocAt(i)
-			raw := vibejson.RawValue{Src: doc.Src[span&0xffff : span>>16]}
+			src, span := s.templateRowSpanRaw(i, template, ordinal)
+			raw := vibejson.RawValue{Src: src[span&0xffff : span>>16]}
 			if s.ValueDict {
 				raw = s.valueRaw(i, span&0xffff, raw)
 			}
@@ -947,17 +994,18 @@ func (s *Segment) AppendPointer(dst []vibejson.RawValue, pointer vibejson.Compil
 			}
 			// Deeper tokens descend into the value. A flat value has no
 			// children, so the descent resolves to absence except for an
-			// array-index token error on an empty-array value; only this
-			// uncommon path reconstitutes a narrow entry, which the descent
-			// never lets outlive the iteration.
-			var wide vibejson.IndexEntry
-			var node vibejson.Node
+			// array-index token error on an empty-array value.
 			if r.Narrow {
-				wide = s.NarrowAt(i, r, int(ord)).widen()
-				node = vibejson.Node{Src: &doc.Src[0], Entry: &wide}
-			} else {
-				node = vibejson.Node{Src: &doc.Src[0], Entry: &doc.Entries[ord]}
+				nv := s.NarrowAt(i, r, int(ord))
+				if document.Kind((nv.Info&document.InfoKindMask)>>document.InfoKindShift) == document.Array {
+					if _, _, err := (vibejson.Node{Src: &emptyArraySrc[0], Entry: &emptyArrayEntry}).PointerTokens(rest); err != nil {
+						return dst[:mark], err
+					}
+				}
+				dst = append(dst, vibejson.RawValue{})
+				continue
 			}
+			node := vibejson.Node{Src: &doc.Src[0], Entry: &doc.Entries[ord]}
 			next, ok, err := node.PointerTokens(rest)
 			if err != nil {
 				return dst[:mark], err
@@ -1004,6 +1052,21 @@ func (s *Segment) AppendPointer(dst []vibejson.RawValue, pointer vibejson.Compil
 // aggregate columns: its work is O(len(rows)), not O(s.Len()).
 func (s *Segment) AppendPointerRows(dst []vibejson.RawValue, rows []int, pointer vibejson.CompiledPointer) ([]vibejson.RawValue, error) {
 	mark := len(dst)
+	if s.mappedDocs == nil && len(s.tapeRefs) == 0 && !s.ValueDict {
+		docs := s.docs
+		for _, i := range rows {
+			node, ok, err := docs[i].PointerCompiled(pointer)
+			if err != nil {
+				return dst[:mark], err
+			}
+			if !ok {
+				dst = append(dst, vibejson.RawValue{})
+				continue
+			}
+			dst = append(dst, node.Raw())
+		}
+		return dst, nil
+	}
 	var hint shapeTapeHint
 	var templateHint storeTemplatePointerHint
 	var key0 vibejson.CompiledKey
@@ -1020,9 +1083,8 @@ func (s *Segment) AppendPointerRows(dst []vibejson.RawValue, rows []int, pointer
 				dst = append(dst, vibejson.RawValue{})
 				continue
 			}
-			span := s.TemplateSpan(i, template, ordinal)
-			doc := s.DocAt(i)
-			raw := vibejson.RawValue{Src: doc.Src[span&0xffff : span>>16]}
+			src, span := s.templateRowSpanRaw(i, template, ordinal)
+			raw := vibejson.RawValue{Src: src[span&0xffff : span>>16]}
 			if s.ValueDict {
 				raw = s.valueRaw(i, span&0xffff, raw)
 			}
@@ -1060,14 +1122,17 @@ func (s *Segment) AppendPointerRows(dst []vibejson.RawValue, rows []int, pointer
 				}
 				continue
 			}
-			var wide vibejson.IndexEntry
-			var node vibejson.Node
 			if r.Narrow {
-				wide = s.NarrowAt(i, r, int(ord)).widen()
-				node = vibejson.Node{Src: &doc.Src[0], Entry: &wide}
-			} else {
-				node = vibejson.Node{Src: &doc.Src[0], Entry: &doc.Entries[ord]}
+				nv := s.NarrowAt(i, r, int(ord))
+				if document.Kind((nv.Info&document.InfoKindMask)>>document.InfoKindShift) == document.Array {
+					if _, _, err := (vibejson.Node{Src: &emptyArraySrc[0], Entry: &emptyArrayEntry}).PointerTokens(rest); err != nil {
+						return dst[:mark], err
+					}
+				}
+				dst = append(dst, vibejson.RawValue{})
+				continue
 			}
+			node := vibejson.Node{Src: &doc.Src[0], Entry: &doc.Entries[ord]}
 			next, ok, err := node.PointerTokens(rest)
 			if err != nil {
 				return dst[:mark], err

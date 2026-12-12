@@ -140,37 +140,49 @@ func (in *KeyInterner) LookupString(key string) (uint32, bool) {
 // only after the stored hash and then the content bytes agree, so hash
 // collisions cost a comparison but never mislead.
 func (in *KeyInterner) lookup(hash uint32, key string) (uint32, bool) {
-	if len(in.table) == 0 {
+	table := in.table
+	if len(table) == 0 {
 		return 0, false
 	}
-	mask := uint32(len(in.table) - 1)
+	mask := uint32(len(table) - 1)
+	hashes := in.hashes
+	keys := in.keys
 	for slot := hash & mask; ; slot = (slot + 1) & mask {
-		stored := in.table[slot]
+		stored := table[slot]
 		if stored == 0 {
 			return 0, false
 		}
 		id := stored - 1
-		if in.hashes[id] == hash && byteview.String(in.keys[id]) == key {
+		if hashes[id] == hash && byteview.String(keys[id]) == key {
 			return id, true
 		}
 	}
 }
 
-// intern is the shared byte/string implementation: hash is key's content hash
-// under the tape's key-hash family, so a stored enrichment hash and a freshly
-// computed one probe identically.
+// intern is the shared byte/string implementation: it probes once and reuses
+// the empty slot on miss unless the table must grow.
 func (in *KeyInterner) intern(hash uint32, key string) uint32 {
-	if id, ok := in.lookup(hash, key); ok {
-		return id
+	table := in.table
+	if len(table) != 0 {
+		mask := uint32(len(table) - 1)
+		hashes := in.hashes
+		keys := in.keys
+		for slot := hash & mask; ; slot = (slot + 1) & mask {
+			stored := table[slot]
+			if stored == 0 {
+				return in.insertAt(hash, key, slot, true)
+			}
+			id := stored - 1
+			if hashes[id] == hash && byteview.String(keys[id]) == key {
+				return id
+			}
+		}
 	}
-	return in.insert(hash, key)
+	return in.insertAt(hash, key, 0, false)
 }
 
-// insert assigns the next identifier to a key lookup just missed. It copies
-// the content into the arena — never extending a chunk beyond its capacity, so
-// existing key bytes stay put — and records the id in the table, growing the
-// table first when the insertion would cross three-quarters load.
-func (in *KeyInterner) insert(hash uint32, key string) uint32 {
+// insertAt assigns the next identifier to a key intern just missed.
+func (in *KeyInterner) insertAt(hash uint32, key string, slot uint32, haveSlot bool) uint32 {
 	if uint64(len(in.keys)) >= 1<<32-1 {
 		// Table slots store id+1 in a uint32; the arena alone makes this
 		// unreachable in practice, so the guard only pins the invariant.
@@ -178,6 +190,7 @@ func (in *KeyInterner) insert(hash uint32, key string) uint32 {
 	}
 	if (len(in.keys)+1)*4 >= len(in.table)*3 {
 		in.grow()
+		haveSlot = false
 	}
 	if len(in.chunk)+len(key) > cap(in.chunk) {
 		in.nextChunk(len(key))
@@ -187,10 +200,12 @@ func (in *KeyInterner) insert(hash uint32, key string) uint32 {
 	id := uint32(len(in.keys))
 	in.keys = append(in.keys, in.chunk[start:len(in.chunk):len(in.chunk)])
 	in.hashes = append(in.hashes, hash)
-	mask := uint32(len(in.table) - 1)
-	slot := hash & mask
-	for in.table[slot] != 0 {
-		slot = (slot + 1) & mask
+	if !haveSlot {
+		mask := uint32(len(in.table) - 1)
+		slot = hash & mask
+		for in.table[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
 	}
 	in.table[slot] = id + 1
 	return id
@@ -264,38 +279,107 @@ func (in *KeyInterner) grow() {
 // so popping is one shift-and-compare against the walk position, and the
 // stack's top is always the current entry's innermost enclosing object.
 func (in *KeyInterner) AppendKeyIDs(dst []uint32, t vibejson.Index) []uint32 {
+	entries := t.Entries
+	if len(entries) == 0 {
+		return dst
+	}
 	src := t.Src
 	stack := in.stack[:0]
-	for i := range t.Entries {
-		e := &t.Entries[i]
-		// Containers cover the entry range [header, header+next); pop every
-		// object whose extent ended so the top is the innermost open object,
-		// which for a key entry is exactly its parent.
-		for len(stack) > 0 && stack[len(stack)-1]>>1 <= uint64(i) {
-			stack = stack[:len(stack)-1]
-		}
-		flags := e.Flags()
-		if flags&document.TapeFlagKey != 0 {
+	// Cache the top of stack in registers so the dominant case (keys inside an
+	// open object) pays no slice indexing on every entry.
+	var (
+		hasTop      bool
+		topEnd      uint64
+		topEnriched bool
+	)
+	table := in.table
+	hashes := in.hashes
+	keys := in.keys
+	mask := uint32(len(table) - 1)
+	const (
+		keyFlagBit     = uint32(document.TapeFlagKey) << document.InfoFlagsShift
+		escapedFlagBit = uint32(document.TapeFlagEscaped) << document.InfoFlagsShift
+		objectKindBits = uint32(document.Object) << document.InfoKindShift
+	)
+	for i := range entries {
+		e := &entries[i]
+		info := e.Info
+		if info&keyFlagBit != 0 {
+			if hasTop && topEnd <= uint64(i) {
+				for len(stack) > 0 && stack[len(stack)-1]>>1 <= uint64(i) {
+					stack = stack[:len(stack)-1]
+				}
+				if len(stack) > 0 {
+					w := stack[len(stack)-1]
+					topEnd = w >> 1
+					topEnriched = w&1 != 0
+					stack = stack[:len(stack)-1]
+				} else {
+					hasTop = false
+					topEnriched = false
+				}
+			}
 			content := src[e.Start+1 : e.End-1]
-			var id uint32
-			switch {
-			case flags&document.TapeFlagEscaped != 0:
+			var (
+				hash uint32
+				key  string
+			)
+			if info&escapedFlagBit != 0 {
 				in.scratch = vibejson.AppendDecodedJSONString(in.scratch[:0], content)
-				id = in.intern(hashKeyContent(in.scratch), byteview.String(in.scratch))
-			case len(stack) > 0 && stack[len(stack)-1]&1 != 0:
-				id = in.intern(e.Next, byteview.String(content))
-			default:
-				id = in.intern(hashKeyContent(content), byteview.String(content))
+				hash = hashKeyContent(in.scratch)
+				key = byteview.String(in.scratch)
+			} else if topEnriched {
+				hash = e.Next
+				key = byteview.String(content)
+			} else {
+				hash = hashKeyContent(content)
+				key = byteview.String(content)
+			}
+			var id uint32
+			if len(table) != 0 {
+				for slot := hash & mask; ; slot = (slot + 1) & mask {
+					stored := table[slot]
+					if stored == 0 {
+						id = in.insertAt(hash, key, slot, true)
+						table = in.table
+						hashes = in.hashes
+						keys = in.keys
+						mask = uint32(len(table) - 1)
+						break
+					}
+					cand := stored - 1
+					if hashes[cand] == hash && byteview.String(keys[cand]) == key {
+						id = cand
+						break
+					}
+				}
+			} else {
+				id = in.insertAt(hash, key, 0, false)
+				table = in.table
+				hashes = in.hashes
+				keys = in.keys
+				mask = uint32(len(table) - 1)
 			}
 			dst = append(dst, id)
 			continue
 		}
-		if e.Kind() == document.Object {
-			enriched := uint64(0)
-			if e.KeysHashed() {
-				enriched = 1
+		if info&document.InfoKindMask == objectKindBits {
+			if hasTop {
+				if topEnd > uint64(i) {
+					word := topEnd << 1
+					if topEnriched {
+						word |= 1
+					}
+					stack = append(stack, word)
+				} else {
+					for len(stack) > 0 && stack[len(stack)-1]>>1 <= uint64(i) {
+						stack = stack[:len(stack)-1]
+					}
+				}
 			}
-			stack = append(stack, (uint64(i)+uint64(e.Next))<<1|enriched)
+			hasTop = true
+			topEnd = uint64(i) + uint64(e.Next)
+			topEnriched = e.KeysHashed()
 		}
 	}
 	in.stack = stack

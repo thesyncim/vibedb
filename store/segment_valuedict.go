@@ -131,49 +131,119 @@ type valueDictRef struct {
 	n   uint32
 }
 
+// segmentValueDict holds a Segment's opt-in value-dictionary state. Outlining
+// it behind a pointer keeps the 200-byte dictionary tables out of every Segment
+// and published Chunk when ValueDict is off.
+type segmentValueDict struct {
+	values  ValueInterner
+	refs    []valueDictRef
+	splices []valueSplice
+	seen    map[uint64]struct{}
+}
+
+func (s *Segment) ensureValueDict() *segmentValueDict {
+	if s.valueDict == nil {
+		s.valueDict = &segmentValueDict{}
+	}
+	return s.valueDict
+}
+
 // valueDictAppend interns document i's repeated value spans and appends its
-// splice header, aligning valueRefs with the documents they window. It is the
-// ingest hook commitDoc calls under ValueDict, once the document is stored, so
-// it walks the document's classic tape: a classic document's entries directly,
-// a shape-taped document's synthesized transiently (uncached, so the shape
-// tape's at-rest space win is preserved). Only the walk's source offsets are
-// recorded, which are stable across both storage forms, so a later read
-// resolves through them whichever form the document is held in.
+// splice header, aligning refs with the documents they window. It is the
+// ingest hook commitDoc calls under ValueDict, once the document is stored.
+// Shape-taped flat documents walk their compact value arrays directly without
+// allocating or synthesizing a classic tape; classic documents walk their tape
+// iteratively without closure allocation.
 func (s *Segment) valueDictAppend(i int, ref ShapeTapeRef) {
-	if s.valueSeen == nil {
-		s.valueSeen = make(map[uint64]struct{})
+	vd := s.ensureValueDict()
+	if vd.seen == nil {
+		vd.seen = make(map[uint64]struct{})
 	}
-	idx := s.DocAt(i)
+	var vref valueDictRef
 	if ref.Rec != nil {
-		// A shape-taped document's classic tape no longer exists; synthesize it
-		// for the walk and drop it — never through Doc, which would cache it and
-		// re-buy the storage the shape tape dropped.
-		idx = vibejson.Index{Src: idx.Src, Entries: s.synthShapeTape(i, ref)}
+		vref = s.valueDictScanShape(vd, i, ref)
+	} else {
+		vref = s.valueDictScan(vd, s.DocAt(i))
 	}
-	vref := s.valueDictScan(idx)
-	for len(s.valueRefs) < i {
+	for len(vd.refs) < i {
 		// A classic-only prefix before ValueDict first produced a ref keeps the
 		// slice docs-aligned, exactly as commitDoc pads tapeRefs; under the
 		// documented "set before the first Append" contract the padding never
 		// binds, every document contributing a ref.
-		s.valueRefs = append(s.valueRefs, valueDictRef{})
+		vd.refs = append(vd.refs, valueDictRef{})
 	}
-	s.valueRefs = append(s.valueRefs, vref)
+	vd.refs = append(vd.refs, vref)
+}
+
+// valueDictScanShape walks a proven flat shape-taped document's member values
+// in source order directly from its narrow slab or wide value entries, avoiding
+// synthShapeTape allocation and backward key scanning.
+func (s *Segment) valueDictScanShape(vd *segmentValueDict, row int, ref ShapeTapeRef) valueDictRef {
+	off := uint32(len(vd.splices))
+	fields := len(ref.Rec.Fields)
+	if fields == 0 {
+		return valueDictRef{off: off}
+	}
+	idx := s.DocAt(row)
+	src := idx.Src
+	if len(src) == 0 {
+		return valueDictRef{off: off}
+	}
+	floor := s.valueFloor
+	if floor == 0 {
+		floor = valueDictMinSpan
+	}
+	base := &src[0]
+	if ref.Narrow {
+		for m := range fields {
+			nv := s.NarrowAt(row, ref, m)
+			start, end := nv.Span&0xFFFF, nv.Span>>16
+			if end-start < floor {
+				continue
+			}
+			span := byteview.SliceRange(base, start, end)
+			h := valueDictHash(span)
+			if _, sighted := vd.seen[h]; sighted {
+				id := vd.values.Intern(span)
+				vd.splices = append(vd.splices, valueSplice{start: start, id: id})
+				continue
+			}
+			vd.seen[h] = struct{}{}
+		}
+	} else {
+		entries := idx.Entries
+		for m := range fields {
+			e := &entries[m]
+			if e.End-e.Start < floor {
+				continue
+			}
+			span := byteview.SliceRange(base, e.Start, e.End)
+			h := valueDictHash(span)
+			if _, sighted := vd.seen[h]; sighted {
+				id := vd.values.Intern(span)
+				vd.splices = append(vd.splices, valueSplice{start: e.Start, id: id})
+				continue
+			}
+			vd.seen[h] = struct{}{}
+		}
+	}
+	return valueDictRef{off: off, n: uint32(len(vd.splices)) - off}
 }
 
 // valueDictScan is the greedy top-down interning walk over one classic tape. At
 // each value a repeated span at or above the floor is taken whole and its
-// subtree skipped, so a recurring sub-object is one reference rather than a
-// reference per scalar inside it; only a value not taken is descended, and only
-// into a container's member values, keys never — that redundancy belongs to the
-// shape layer. The root is descended, never interned: whole-document repetition
-// is an input property rather than a value-dictionary opportunity. It appends
-// the document's splices to the segment-wide slab in ascending source order and
-// returns the header windowing them.
-func (s *Segment) valueDictScan(idx vibejson.Index) valueDictRef {
-	off := uint32(len(s.valueSplices))
+// subtree skipped via Next, so a recurring sub-object is one reference rather
+// than a reference per scalar inside it; only a value not taken is descended,
+// and only into a container's member values, keys never — that redundancy
+// belongs to the shape layer. The root is descended, never interned. Running
+// iteratively over the pre-order tape avoids recursive closure allocation.
+func (s *Segment) valueDictScan(vd *segmentValueDict, idx vibejson.Index) valueDictRef {
+	off := uint32(len(vd.splices))
 	ent := idx.Entries
 	if len(ent) == 0 {
+		return valueDictRef{off: off}
+	}
+	if k := ent[0].Kind(); k != document.Object && k != document.Array {
 		return valueDictRef{off: off}
 	}
 	src := idx.Src
@@ -181,35 +251,31 @@ func (s *Segment) valueDictScan(idx vibejson.Index) valueDictRef {
 	if floor == 0 {
 		floor = valueDictMinSpan
 	}
-	var walk func(i int, mayIntern bool) int
-	walk = func(i int, mayIntern bool) int {
+	base := &src[0]
+	end := int(ent[0].Next)
+	if end > len(ent) {
+		end = len(ent)
+	}
+	for i := 1; i < end; {
 		e := &ent[i]
-		if mayIntern && e.End-e.Start >= floor {
-			span := byteview.SliceRange(&src[0], e.Start, e.End)
+		if e.Flags()&document.TapeFlagKey != 0 {
+			i++
+			continue
+		}
+		if e.End-e.Start >= floor {
+			span := byteview.SliceRange(base, e.Start, e.End)
 			h := valueDictHash(span)
-			if _, sighted := s.valueSeen[h]; sighted {
-				id := s.values.Intern(span)
-				s.valueSplices = append(s.valueSplices, valueSplice{start: e.Start, id: id})
-				return i + int(e.Next)
-			}
-			s.valueSeen[h] = struct{}{}
-		}
-		if k := e.Kind(); k != document.Object && k != document.Array {
-			return i + 1
-		}
-		j := i + 1
-		end := i + int(e.Next)
-		for j < end {
-			if ent[j].Flags()&document.TapeFlagKey != 0 {
-				j++ // step over the key to its value
+			if _, sighted := vd.seen[h]; sighted {
+				id := vd.values.Intern(span)
+				vd.splices = append(vd.splices, valueSplice{start: e.Start, id: id})
+				i += int(e.Next)
 				continue
 			}
-			j = walk(j, true)
+			vd.seen[h] = struct{}{}
 		}
-		return end
+		i++
 	}
-	walk(0, false)
-	return valueDictRef{off: off, n: uint32(len(s.valueSplices)) - off}
+	return valueDictRef{off: off, n: uint32(len(vd.splices)) - off}
 }
 
 // valueDictHash is the 64-bit sighting hash: it gates the second-sighting
@@ -231,14 +297,15 @@ func valueDictHash(b []byte) uint64 {
 // the document's ascending splice records — the walk appends them in source
 // order — so a value-dictionary read resolves a candidate in O(log splices).
 func (s *Segment) valueSpliceAt(doc int, start uint32) (uint32, bool) {
-	if uint(doc) >= uint(len(s.valueRefs)) {
+	vd := s.valueDict
+	if vd == nil || uint(doc) >= uint(len(vd.refs)) {
 		return 0, false
 	}
-	r := s.valueRefs[doc]
+	r := vd.refs[doc]
 	lo, hi := r.off, r.off+r.n
 	for lo < hi {
 		mid := lo + (hi-lo)/2
-		switch sp := s.valueSplices[mid]; {
+		switch sp := vd.splices[mid]; {
 		case sp.start == start:
 			return sp.id, true
 		case sp.start < start:
@@ -259,7 +326,7 @@ func (s *Segment) valueSpliceAt(doc int, start uint32) (uint32, bool) {
 // and Raw read it directly — no dictionary knowledge on the read path — which is
 // exactly what makes a dictionary read byte-identical to a source read.
 func (s *Segment) valueNode(id uint32, info uint32) vibejson.Node {
-	b := s.values.Value(id)
+	b := s.valueDict.values.Value(id)
 	return vibejson.Node{Src: &b[0], Entry: &vibejson.IndexEntry{Start: 0, End: uint32(len(b)), Next: 1, Info: info}}
 }
 
@@ -296,7 +363,7 @@ func (s *Segment) DocValue(doc int, v vibejson.Node) vibejson.Node {
 // dictionary-backed values transparently.
 func (s *Segment) valueRaw(doc int, start uint32, fallback vibejson.RawValue) vibejson.RawValue {
 	if id, ok := s.valueSpliceAt(doc, start); ok {
-		return vibejson.RawValue{Src: s.values.Value(id)}
+		return vibejson.RawValue{Src: s.valueDict.values.Value(id)}
 	}
 	return fallback
 }
@@ -305,11 +372,15 @@ func (s *Segment) valueRaw(doc int, start uint32, fallback vibejson.RawValue) vi
 // costs one pass over the splice slab and materializes no document, so Stats
 // stays safe for accounting at any point between appends.
 func (s *Segment) fillValueDictStats(st *SegmentStats) {
-	st.DictValues = s.values.Len()
-	st.DictBytes = s.values.Bytes()
-	st.DictSplices = int64(len(s.valueSplices))
-	for _, sp := range s.valueSplices {
-		st.DictSplicedBytes += int64(len(s.values.Value(sp.id)))
+	vd := s.valueDict
+	if vd == nil {
+		return
+	}
+	st.DictValues = vd.values.Len()
+	st.DictBytes = vd.values.Bytes()
+	st.DictSplices = int64(len(vd.splices))
+	for _, sp := range vd.splices {
+		st.DictSplicedBytes += int64(len(vd.values.Value(sp.id)))
 	}
 	// The modeled at-rest saving of a compacting store: the spliced source it
 	// drops, less the references it keeps and the arena it adds. The live segment

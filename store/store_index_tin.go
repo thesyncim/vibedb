@@ -356,11 +356,19 @@ func buildTinIndex(state *State, tdef tinDefinition) (*tin.Index, error) {
 	return ix, err
 }
 
+func sameRawSlice(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return len(a) == 0 || &a[0] == &b[0]
+}
+
 // buildTinIndexIncremental derives state's tin index from prevIx by diffing
 // persistent chunk pointers between prevState and state. Unchanged chunks
 // share identical *Chunk pointers and are skipped without decoding or
-// tokenizing. When more than half of the chunks changed, it declines so the
-// caller performs a fresh full scan instead.
+// tokenizing; within a changed chunk, surviving rows that share the exact same
+// immutable source slice are skipped as well. When more than half of the
+// chunks changed, it declines so the caller performs a fresh full scan.
 func buildTinIndexIncremental(
 	prevState *State,
 	prevIx *tin.Index,
@@ -371,8 +379,10 @@ func buildTinIndexIncremental(
 		return nil, false, nil
 	}
 	var (
-		changed     []uint32
-		removed     []uint32
+		changedBuf  [16]uint32
+		removedBuf  [16]uint32
+		changed     = changedBuf[:0]
+		removed     = removedBuf[:0]
 		totalChunks int
 		prevChunks  int
 	)
@@ -419,6 +429,10 @@ func buildTinIndexIncremental(
 		}
 		for live := nextChunk.Live; live != 0; live &= live - 1 {
 			slot := bits.TrailingZeros64(live)
+			if prevChunk != nil && prevChunk.Live&(uint64(1)<<uint(slot)) != 0 &&
+				sameRawSlice(prevChunk.Docs.RawAt(int(prevChunk.Ord[slot])), nextChunk.Docs.RawAt(int(nextChunk.Ord[slot]))) {
+				continue
+			}
 			text, nextScratch, ok := tinSlotBytes(nextChunk, slot, tdef.pointer, scratch)
 			if ok {
 				scratch = nextScratch
@@ -435,11 +449,46 @@ func buildTinIndexIncremental(
 // (chunk, slot) document identities, so segment builds over disjoint
 // chunk sets stay mutually disjoint and union exactly.
 func addChunkToIndex(ix *tin.Index, id uint32, chunk *Chunk, pointer vibejson.CompiledPointer) error {
+	if chunk == nil || chunk.Live == 0 {
+		return nil
+	}
 	// One decode buffer serves the chunk's escaped strings; unescaped
 	// strings alias the source and never touch it.
-	var scratch []byte
+	var (
+		scratch []byte
+		slots   [MaxChunkDocuments]uint8
+		ords    [MaxChunkDocuments]int
+		vals    [MaxChunkDocuments]vibejson.RawValue
+		n       int
+	)
 	for live := chunk.Live; live != 0; live &= live - 1 {
 		slot := bits.TrailingZeros64(live)
+		slots[n] = uint8(slot)
+		ords[n] = int(chunk.Ord[slot])
+		n++
+	}
+	extracted, err := chunk.Docs.AppendPointerRows(vals[:0], ords[:n], pointer)
+	if err == nil && len(extracted) == n {
+		for i := range n {
+			v := extracted[i]
+			if len(v.Bytes()) == 0 {
+				continue
+			}
+			if b, ok := v.StringBytes(); ok {
+				ix.AddBytes(TinDocID(id, int(slots[i])), b)
+				continue
+			}
+			dec, ok, decErr := v.AppendText(scratch[:0])
+			if decErr != nil || !ok {
+				continue
+			}
+			scratch = dec
+			ix.AddBytes(TinDocID(id, int(slots[i])), dec)
+		}
+		return nil
+	}
+	for i := range n {
+		slot := int(slots[i])
 		text, next, ok := tinSlotBytes(chunk, slot, pointer, scratch)
 		if !ok {
 			continue
@@ -544,8 +593,16 @@ func (c *Collection) TinSearch(s Snapshot, path, tinql string, topK int) ([]TinH
 	}
 	scored := ix.Score(q, topK, nil)
 	hits := make([]TinHit, 0, len(scored))
+	var (
+		cachedID uint32
+		chunk    *Chunk
+	)
 	for _, hit := range scored {
-		chunk := state.Chunks.Get(uint32(hit.Doc >> 32))
+		chunkID := uint32(hit.Doc >> 32)
+		if chunk == nil || chunkID != cachedID {
+			chunk = state.Chunks.Get(chunkID)
+			cachedID = chunkID
+		}
 		slot := int(hit.Doc & 0xffffffff)
 		if chunk == nil || slot < 0 || slot >= MaxChunkDocuments ||
 			chunk.Live&(uint64(1)<<uint(slot)) == 0 {

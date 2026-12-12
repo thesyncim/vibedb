@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storekey"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -63,7 +64,26 @@ const (
 	// key-position table once a batch holds two distinct keys. Power-of-two sizing
 	// keeps probing branch-light and avoids map/string allocations per key.
 	defaultHeapBatchPositionSlots = 16
+	// Upper bounds for detached WriteBatch staging buffers returned to the pool
+	// so unusually large transactions never pin oversized slices across commits.
+	writeBatchPoolMaxEntries  = 64
+	writeBatchPoolMaxPosTable = 128
+	writeBatchPoolMaxKeys     = 16 << 10
+	writeBatchPoolMaxValues   = 64 << 10
 )
+
+type writeBatchBuf struct {
+	entries  []writeBatchEntry
+	posTable []int32 // invariant: all zeros while in the pool
+	keys     []byte
+	values   []byte
+}
+
+var writeBatchBufPool = sync.Pool{
+	New: func() any {
+		return &writeBatchBuf{}
+	},
+}
 
 // WriteBatch accumulates the mutations one target contributes to an
 // UpdateCollections apply. Keys are deduplicated as they arrive; keys and
@@ -72,14 +92,17 @@ const (
 // batch is applied under the writer lock, matching [Collection.Put].
 type WriteBatch struct {
 	collection   *Collection
+	buf          *writeBatchBuf
 	entries      []writeBatchEntry
-	posSeed      maphash.Seed
 	posTable     []int32 // 1-based index into entries; 0 means empty
 	keys         []byte
 	values       []byte
-	active       bool
+	posSeed      maphash.Seed
 	maxDocuments int
 	maxBytes     int
+	active       bool
+	pooled       bool
+	posActive    bool
 }
 
 type writeBatchEntry struct {
@@ -104,7 +127,60 @@ func (b *WriteBatch) reset() {
 	b.entries = b.entries[:0]
 	b.keys = b.keys[:0]
 	b.values = b.values[:0]
-	clear(b.posTable)
+	if b.posActive {
+		clear(b.posTable)
+		b.posActive = false
+	}
+}
+
+func (b *WriteBatch) attachPoolBuf() {
+	if b.buf != nil || !b.pooled {
+		return
+	}
+	buf := writeBatchBufPool.Get().(*writeBatchBuf)
+	b.buf = buf
+	b.entries = buf.entries[:0]
+	b.keys = buf.keys[:0]
+	b.values = buf.values[:0]
+	b.posTable = buf.posTable
+	b.posActive = false
+}
+
+func (b *WriteBatch) close() {
+	b.active = false
+	if b.buf != nil {
+		buf := b.buf
+		b.buf = nil
+		if cap(b.entries) <= writeBatchPoolMaxEntries {
+			buf.entries = b.entries[:0]
+		} else {
+			buf.entries = nil
+		}
+		if cap(b.keys) <= writeBatchPoolMaxKeys {
+			buf.keys = b.keys[:0]
+		} else {
+			buf.keys = nil
+		}
+		if cap(b.values) <= writeBatchPoolMaxValues {
+			buf.values = b.values[:0]
+		} else {
+			buf.values = nil
+		}
+		if cap(b.posTable) <= writeBatchPoolMaxPosTable {
+			if b.posActive {
+				clear(b.posTable)
+			}
+			buf.posTable = b.posTable
+		} else {
+			buf.posTable = nil
+		}
+		writeBatchBufPool.Put(buf)
+	}
+	b.entries = nil
+	b.keys = nil
+	b.values = nil
+	b.posTable = nil
+	b.posActive = false
 }
 
 // Len reports how many distinct keys the batch will mutate.
@@ -174,17 +250,26 @@ func (b *WriteBatch) posInsert(key string, index int) {
 }
 
 func (b *WriteBatch) growPosTable(size int) {
-	b.posTable = make([]int32, size)
+	if cap(b.posTable) >= size {
+		b.posTable = b.posTable[:size]
+		clear(b.posTable)
+	} else {
+		b.posTable = make([]int32, size)
+	}
+	b.posActive = true
 	for i := range b.entries {
 		b.posInsert(b.keyView(b.entries[i]), i)
 	}
 }
 
 func (b *WriteBatch) record(key string, src []byte, remove bool) error {
+	if len(b.entries) == 0 && b.pooled && b.buf == nil {
+		b.attachPoolBuf()
+	}
 	if at, exists := b.positionOf(key); exists {
 		old := b.entries[at]
-		nextBytes := len(b.keys) + len(b.values) - old.valueLength
-		if len(src) > b.maxBytes-nextBytes {
+		usedBytes := int64(len(b.keys)) + int64(len(b.values)) - int64(old.valueLength)
+		if int64(len(src)) > int64(b.maxBytes)-usedBytes {
 			return ErrBatchTooLarge
 		}
 		b.replaceValue(at, src)
@@ -194,8 +279,9 @@ func (b *WriteBatch) record(key string, src []byte, remove bool) error {
 	if len(b.entries) >= b.maxDocuments {
 		return ErrBatchTooLarge
 	}
-	nextBytes := len(b.keys) + len(key) + len(b.values)
-	if len(src) > b.maxBytes-nextBytes {
+	usedBytes := int64(len(b.keys)) + int64(len(b.values))
+	if int64(len(key)) > int64(b.maxBytes)-usedBytes ||
+		int64(len(src)) > int64(b.maxBytes)-usedBytes-int64(len(key)) {
 		return ErrBatchTooLarge
 	}
 	entry := writeBatchEntry{
@@ -206,12 +292,16 @@ func (b *WriteBatch) record(key string, src []byte, remove bool) error {
 	b.values = append(b.values, src...)
 	b.entries = append(b.entries, entry)
 	if len(b.entries) > 1 {
-		if len(b.posTable) == 0 {
+		if len(b.entries) == 2 {
 			b.posSeed = maphash.MakeSeed()
-			b.growPosTable(defaultHeapBatchPositionSlots)
-		} else if len(b.entries) == 2 {
-			// posTable may have been retained and cleared by reset(); seed both
-			// initial entries now that the batch crossed the single-entry fast path.
+			if len(b.posTable) < defaultHeapBatchPositionSlots {
+				if cap(b.posTable) >= defaultHeapBatchPositionSlots {
+					b.posTable = b.posTable[:defaultHeapBatchPositionSlots]
+				} else {
+					b.posTable = make([]int32, defaultHeapBatchPositionSlots)
+				}
+			}
+			b.posActive = true
 			b.posInsert(b.keyView(b.entries[0]), 0)
 			b.posInsert(b.keyView(b.entries[1]), 1)
 		} else if len(b.entries)*2 > len(b.posTable) {
@@ -250,11 +340,9 @@ func (b *WriteBatch) replaceValue(at int, src []byte) {
 // DatabaseBatch is the per-apply staging handle passed to UpdateCollections.
 // Collection returns the WriteBatch for a target name.
 type DatabaseBatch struct {
-	byName map[string]*WriteBatch
-	// first serves the lone-target apply without map storage: single
-	// collection commits skip the map make and the first insert. The map
-	// is made lazily once a second distinct collection arrives.
-	first *WriteBatch
+	// batches is ordered by collection.name (capped at
+	// defaultHeapMaxTxnCollections = 16), so lookups need no map allocation.
+	batches []WriteBatch
 }
 
 // Collection returns the target WriteBatch for name.
@@ -262,14 +350,27 @@ func (b *DatabaseBatch) Collection(name string) (*WriteBatch, error) {
 	if b == nil {
 		return nil, ErrTxnCollection
 	}
-	if b.first != nil && b.first.collection != nil && b.first.collection.name == name {
-		return b.first, nil
-	}
-	batch, ok := b.byName[name]
-	if !ok || batch == nil {
+	if len(b.batches) <= 4 {
+		for i := range b.batches {
+			if b.batches[i].collection != nil && b.batches[i].collection.name == name {
+				return &b.batches[i], nil
+			}
+		}
 		return nil, fmt.Errorf("%w: %q", ErrTxnCollection, name)
 	}
-	return batch, nil
+	lo, hi := 0, len(b.batches)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if b.batches[mid].collection.name < name {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(b.batches) && b.batches[lo].collection.name == name {
+		return &b.batches[lo], nil
+	}
+	return nil, fmt.Errorf("%w: %q", ErrTxnCollection, name)
 }
 
 // UpdateCollections stages per-collection entry sets via fn, then holds every
@@ -288,7 +389,8 @@ func UpdateCollections(targets []*Collection, fn func(*DatabaseBatch) error) err
 	if fn == nil {
 		return errors.New("vibedb: UpdateCollections requires a function")
 	}
-	ordered, err := orderTxnCollectionRefs(targets)
+	var orderedBuf [defaultHeapMaxTxnCollections]*Collection
+	ordered, err := orderTxnCollectionRefs(orderedBuf[:0], targets)
 	if err != nil {
 		return err
 	}
@@ -299,38 +401,29 @@ func UpdateCollections(targets []*Collection, fn func(*DatabaseBatch) error) err
 		)
 	}
 
-	batch := &DatabaseBatch{}
-	batches := make([]*WriteBatch, len(ordered))
-	for i, collection := range ordered {
-		wb := &WriteBatch{
-			collection: collection,
-			active:     true,
-			// The position index stays nil until a second distinct key
-			// arrives (see record): single-key commits never buy map
-			// storage, and the byName map below stays nil for the
-			// lone-participant apply, which Collection serves from first.
-			maxDocuments: defaultHeapMaxBatchDocuments,
-			maxBytes:     defaultHeapMaxBatchBytes,
+	var batches []WriteBatch
+	if len(ordered) != 0 {
+		batches = make([]WriteBatch, len(ordered))
+		for i, collection := range ordered {
+			batches[i] = WriteBatch{
+				collection:   collection,
+				active:       true,
+				pooled:       true,
+				maxDocuments: defaultHeapMaxBatchDocuments,
+				maxBytes:     defaultHeapMaxBatchBytes,
+			}
 		}
-		batches[i] = wb
-		if i == 0 {
-			batch.first = wb
-			continue
-		}
-		if batch.byName == nil {
-			batch.byName = make(map[string]*WriteBatch, len(ordered))
-		}
-		batch.byName[collection.name] = wb
 	}
+	batch := DatabaseBatch{batches: batches}
 	defer closeHeapWriteBatches(batches)
 
-	if err := fn(batch); err != nil {
+	if err := fn(&batch); err != nil {
 		return err
 	}
 
 	dirty := false
-	for _, wb := range batches {
-		if wb.Len() > 0 {
+	for i := range batches {
+		if batches[i].Len() > 0 {
 			dirty = true
 			break
 		}
@@ -348,8 +441,10 @@ func UpdateCollections(targets []*Collection, fn func(*DatabaseBatch) error) err
 		}
 	}()
 
-	planned := make([]heapTxnPublish, 0, len(batches))
-	for _, wb := range batches {
+	var plannedBuf [defaultHeapMaxTxnCollections]heapTxnPublish
+	planned := plannedBuf[:0]
+	for i := range batches {
+		wb := &batches[i]
 		if wb.Len() == 0 {
 			continue
 		}
@@ -365,7 +460,7 @@ func UpdateCollections(targets []*Collection, fn func(*DatabaseBatch) error) err
 	// Publication is infallible once every participant has a planned next
 	// state: side effects and pointer flips run under the held writers.
 	for i := range planned {
-		planned[i].collection.publishWriteBatchLocked(planned[i])
+		planned[i].collection.publishWriteBatchLocked(&planned[i])
 	}
 	return nil
 }
@@ -381,20 +476,26 @@ func (d *Database) Update(fn func(*DatabaseBatch) error) error {
 	if fn == nil {
 		return errors.New("vibedb: Database.Update requires a function")
 	}
+	var targetsBuf [defaultHeapMaxTxnCollections]*Collection
 	d.mu.RLock()
-	targets := make([]*Collection, 0, len(d.collections))
+	var targets []*Collection
+	if len(d.collections) <= len(targetsBuf) {
+		targets = targetsBuf[:0]
+	} else {
+		targets = make([]*Collection, 0, len(d.collections))
+	}
 	for _, collection := range d.collections {
 		targets = append(targets, collection)
 	}
 	d.mu.RUnlock()
 	if len(targets) == 0 {
-		batch := &DatabaseBatch{byName: map[string]*WriteBatch{}}
-		return fn(batch)
+		var batch DatabaseBatch
+		return fn(&batch)
 	}
 	return UpdateCollections(targets, fn)
 }
 
-func orderTxnCollectionRefs(targets []*Collection) ([]*Collection, error) {
+func orderTxnCollectionRefs(dst []*Collection, targets []*Collection) ([]*Collection, error) {
 	if len(targets) == 0 {
 		return nil, nil
 	}
@@ -409,10 +510,9 @@ func orderTxnCollectionRefs(targets []*Collection) ([]*Collection, error) {
 		if only.name == "" {
 			return nil, fmt.Errorf("%w: unnamed collection", ErrTxnCollection)
 		}
-		return targets, nil
+		return append(dst[:0], only), nil
 	}
-	ordered := make([]*Collection, len(targets))
-	copy(ordered, targets)
+	ordered := append(dst[:0], targets...)
 	slices.SortFunc(ordered, func(a, b *Collection) int {
 		if a == nil && b == nil {
 			return 0
@@ -439,13 +539,9 @@ func orderTxnCollectionRefs(targets []*Collection) ([]*Collection, error) {
 	return ordered, nil
 }
 
-func closeHeapWriteBatches(batches []*WriteBatch) {
-	for _, batch := range batches {
-		if batch == nil {
-			continue
-		}
-		batch.active = false
-		batch.reset()
+func closeHeapWriteBatches(batches []WriteBatch) {
+	for i := range batches {
+		batches[i].close()
 	}
 }
 
@@ -457,10 +553,39 @@ type heapChunkEdit struct {
 }
 
 type heapTxnPublish struct {
-	collection *Collection
-	next       *State
-	edits      []heapChunkEdit
-	free       storeIDSet
+	collection  *Collection
+	next        *State
+	inlineEdits [2]heapChunkEdit
+	extraEdits  []heapChunkEdit
+	free        storeIDSet
+	inlineCount uint8
+}
+
+func (p *heapTxnPublish) addEdit(edit heapChunkEdit) {
+	if int(p.inlineCount) < len(p.inlineEdits) {
+		p.inlineEdits[p.inlineCount] = edit
+		p.inlineCount++
+		return
+	}
+	p.extraEdits = append(p.extraEdits, edit)
+}
+
+type heapChunkStage struct {
+	id          uint32
+	old         *Chunk
+	live        uint64
+	changed     uint64
+	replace     uint64
+	slotEntry   [MaxChunkDocuments]int32
+	newChunk    bool
+	keysChanged bool
+}
+
+type heapKeyOp struct {
+	hash   uint64
+	loc    Location
+	entry  int32
+	remove bool
 }
 
 func (c *Collection) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) {
@@ -470,45 +595,205 @@ func (c *Collection) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, er
 	}
 	working := *state
 	free := cowStoreIDSet{src: &c.free}
-	edits := make([]heapChunkEdit, 0, len(batch.entries))
-	for _, entry := range batch.entries {
+	nextChunkID := working.Chunks.Count
+	limitMask := ^uint64(0)
+	if working.StateOptions.ChunkDocuments < 64 {
+		limitMask = uint64(1)<<uint(working.StateOptions.ChunkDocuments) - 1
+	}
+
+	var stageIDsBuf [8]uint32
+	stageIDs := stageIDsBuf[:0]
+	var stagesBuf [4]heapChunkStage
+	stages := stagesBuf[:0]
+	var keyOpsBuf [16]heapKeyOp
+	keyOps := keyOpsBuf[:0]
+
+	findStage := func(id uint32) int {
+		for i, sid := range stageIDs {
+			if sid == id {
+				return i
+			}
+		}
+		return -1
+	}
+	getOrAddStage := func(id uint32, old *Chunk, newChunk bool) *heapChunkStage {
+		if idx := findStage(id); idx >= 0 {
+			return &stages[idx]
+		}
+		var live uint64
+		if old != nil {
+			live = old.Live
+		}
+		stageIDs = append(stageIDs, id)
+		stages = append(stages, heapChunkStage{
+			id:       id,
+			old:      old,
+			live:     live,
+			newChunk: newChunk,
+		})
+		return &stages[len(stages)-1]
+	}
+
+	// WriteBatch deduplicates keys as they arrive, so every entry in
+	// batch.entries addresses a distinct key. Resolving against the initial
+	// immutable state is therefore exact, and all slot mutations targeting the
+	// same chunk coalesce into a single rebuild below.
+	for entryIdx := range batch.entries {
+		entry := batch.entries[entryIdx]
 		key := batch.keyView(entry)
+		hash := maphash.String(state.seed, key)
+		old, loc, found := storeStateKeyLookupChunk(state, hash, key)
 		if entry.remove {
-			edit, ok, err := planDeleteEntry(c, &working, &free, key)
-			if err != nil {
-				return heapTxnPublish{}, err
+			if !found {
+				continue
 			}
-			if ok {
-				edits = append(edits, edit)
-			}
+			stage := getOrAddStage(loc.Chunk, old, false)
+			bit := uint64(1) << loc.Slot
+			stage.live &^= bit
+			stage.replace &^= bit
+			stage.changed |= bit
+			stage.keysChanged = true
+			free.add(loc.Chunk)
+			keyOps = append(keyOps, heapKeyOp{
+				hash:   hash,
+				entry:  int32(entryIdx),
+				remove: true,
+			})
+			working.Count--
 			continue
 		}
-		edit, err := planPutEntry(c, &working, &free, key, batch.value(entry))
-		if err != nil {
-			return heapTxnPublish{}, err
+		if found {
+			stage := getOrAddStage(loc.Chunk, old, false)
+			bit := uint64(1) << loc.Slot
+			stage.changed |= bit
+			stage.replace |= bit
+			stage.slotEntry[loc.Slot] = int32(entryIdx)
+			continue
 		}
-		edits = append(edits, edit)
+
+		var (
+			chunkID uint32
+			slot    int
+			stage   *heapChunkStage
+		)
+		if ids := free.ids(); len(ids) == 0 {
+			if nextChunkID == ^uint32(0) {
+				return heapTxnPublish{}, ErrTooLarge
+			}
+			chunkID = nextChunkID
+			nextChunkID++
+			stage = getOrAddStage(chunkID, nil, true)
+			slot = 0
+		} else {
+			chunkID = ids[len(ids)-1]
+			if idx := findStage(chunkID); idx >= 0 {
+				stage = &stages[idx]
+			} else {
+				stage = getOrAddStage(chunkID, state.Chunks.Get(chunkID), false)
+			}
+			freeMask := ^stage.live & limitMask
+			if freeMask == 0 {
+				panic("vibedb: full collection chunk in free set")
+			}
+			slot = bits.TrailingZeros64(freeMask)
+		}
+		bit := uint64(1) << uint(slot)
+		stage.live |= bit
+		stage.changed |= bit
+		stage.replace |= bit
+		stage.keysChanged = true
+		stage.slotEntry[slot] = int32(entryIdx)
+		if bits.OnesCount64(stage.live) == working.StateOptions.ChunkDocuments {
+			free.remove(chunkID)
+		} else {
+			free.add(chunkID)
+		}
+		keyOps = append(keyOps, heapKeyOp{
+			hash:  hash,
+			loc:   Location{Chunk: chunkID, Slot: uint8(slot)},
+			entry: int32(entryIdx),
+		})
+		working.Count++
 	}
-	if len(edits) == 0 {
+
+	if len(stages) == 0 {
 		// Every entry was a delete-miss; publish nothing for this participant.
 		return heapTxnPublish{}, nil
 	}
-	working.Generation = state.Generation + 1
-	return heapTxnPublish{
+
+	pub := heapTxnPublish{
 		collection: c,
-		next:       &working,
-		edits:      edits,
-		free:       free.result(),
-	}, nil
+	}
+	schema := c.options.Schema
+	postings := c.options.Postings
+	for i := range stages {
+		stage := &stages[i]
+		nextChunk, err := buildStoreChunkMulti(
+			working.StateOptions,
+			schema,
+			postings,
+			stage.old,
+			stage.live,
+			stage.replace,
+			!stage.keysChanged,
+			batch,
+			&stage.slotEntry,
+			&c.putScratch,
+		)
+		if err != nil {
+			return heapTxnPublish{}, err
+		}
+		if stage.newChunk {
+			working.Chunks, _ = working.Chunks.append(nextChunk)
+		} else {
+			working.Chunks = working.Chunks.set(stage.id, nextChunk)
+		}
+		if stage.old == nil && nextChunk != nil {
+			working.ChunkCount++
+		} else if stage.old != nil && nextChunk == nil {
+			working.ChunkCount--
+		}
+		pub.addEdit(heapChunkEdit{
+			id:      stage.id,
+			old:     stage.old,
+			next:    nextChunk,
+			changed: stage.changed,
+		})
+	}
+
+	// All documents validated and chunks built; now materialize key-directory
+	// mutations and take key ownership only for committed inserts.
+	for _, op := range keyOps {
+		entry := batch.entries[op.entry]
+		if op.remove {
+			working.keys = storekey.Delete(working.keys, op.hash, batch.keyView(entry))
+		} else {
+			working.keys = storekey.Insert(
+				working.keys, op.hash, strings.Clone(batch.keyView(entry)), op.loc,
+			)
+		}
+	}
+
+	working.Generation = state.Generation + 1
+	pub.next = &working
+	pub.free = free.result()
+	return pub, nil
 }
 
-func (c *Collection) publishWriteBatchLocked(pub heapTxnPublish) {
+func (c *Collection) publishWriteBatchLocked(pub *heapTxnPublish) {
 	if pub.next == nil {
 		return
 	}
 	c.free = pub.free
 	catalogChanged, secondaryChanged := false, false
-	for _, edit := range pub.edits {
+	for i := 0; i < int(pub.inlineCount); i++ {
+		edit := pub.inlineEdits[i]
+		c.noteChunkPostingsLocked(edit.id, edit.old, edit.next)
+		cat, sec := c.noteIndexesForChunkLocked(edit.id, edit.old, edit.next, edit.changed)
+		catalogChanged = catalogChanged || cat
+		secondaryChanged = secondaryChanged || sec
+	}
+	for _, edit := range pub.extraEdits {
 		c.noteChunkPostingsLocked(edit.id, edit.old, edit.next)
 		cat, sec := c.noteIndexesForChunkLocked(edit.id, edit.old, edit.next, edit.changed)
 		catalogChanged = catalogChanged || cat
@@ -521,115 +806,6 @@ func (c *Collection) publishWriteBatchLocked(pub heapTxnPublish) {
 		pub.next.secondary = c.indexSnapshotsLocked()
 	}
 	c.state.Store(pub.next)
-}
-
-func planPutEntry(
-	c *Collection,
-	state *State,
-	free *cowStoreIDSet,
-	key string,
-	src []byte,
-) (heapChunkEdit, error) {
-	hash := maphash.String(state.seed, key)
-	old, loc, found := storeStateKeyLookupChunk(state, hash, key)
-	if found {
-		storedKey := old.Key(int(loc.Slot))
-		var chunk *Chunk
-		var err error
-		if schema := c.options.Schema; schema != nil {
-			chunk, err = rebuildStoreChunkSchema(
-				state.StateOptions, schema,
-				c.options.Postings, old, int(loc.Slot),
-				storedKey, src,
-			)
-		} else {
-			chunk, err = rebuildStoreChunk(
-				state.StateOptions, c.options.Postings, old,
-				int(loc.Slot), storedKey, src, true,
-			)
-		}
-		if err != nil {
-			return heapChunkEdit{}, err
-		}
-		state.Chunks = state.Chunks.set(loc.Chunk, chunk)
-		return heapChunkEdit{
-			id: loc.Chunk, old: old, next: chunk,
-			changed: uint64(1) << loc.Slot,
-		}, nil
-	}
-
-	if len(free.ids()) == 0 && state.Chunks.Count == ^uint32(0) {
-		return heapChunkEdit{}, ErrTooLarge
-	}
-	chunkID, slot, old := allocateSlotFromFree(free.ids(), state)
-	var chunk *Chunk
-	var err error
-	if schema := c.options.Schema; schema != nil {
-		chunk, err = rebuildStoreChunkSchema(
-			state.StateOptions, schema, c.options.Postings,
-			old, slot, key, src,
-		)
-	} else {
-		chunk, err = rebuildStoreChunk(
-			state.StateOptions, c.options.Postings, old,
-			slot, key, src, true,
-		)
-	}
-	if err != nil {
-		return heapChunkEdit{}, err
-	}
-	key = strings.Clone(key)
-	state.Count++
-	loc = Location{Chunk: chunkID, Slot: uint8(slot)}
-	state.keys = storekey.Insert(state.keys, hash, key, loc)
-	if chunkID == state.Chunks.Count {
-		state.Chunks, _ = state.Chunks.append(chunk)
-	} else {
-		state.Chunks = state.Chunks.set(chunkID, chunk)
-	}
-	if old == nil {
-		state.ChunkCount++
-	}
-	if int(chunk.Count) == state.StateOptions.ChunkDocuments {
-		free.remove(chunkID)
-	} else {
-		free.add(chunkID)
-	}
-	return heapChunkEdit{
-		id: chunkID, old: old, next: chunk,
-		changed: uint64(1) << uint(slot),
-	}, nil
-}
-
-func planDeleteEntry(
-	c *Collection,
-	state *State,
-	free *cowStoreIDSet,
-	key string,
-) (heapChunkEdit, bool, error) {
-	hash := maphash.String(state.seed, key)
-	old, loc, found := storeStateKeyLookupChunk(state, hash, key)
-	if !found {
-		return heapChunkEdit{}, false, nil
-	}
-	nextChunk, err := rebuildStoreChunk(
-		state.StateOptions, c.options.Postings, old,
-		int(loc.Slot), "", nil, false,
-	)
-	if err != nil {
-		return heapChunkEdit{}, false, err
-	}
-	state.Count--
-	state.keys = storekey.Delete(state.keys, hash, key)
-	state.Chunks = state.Chunks.set(loc.Chunk, nextChunk)
-	if nextChunk == nil {
-		state.ChunkCount--
-	}
-	free.add(loc.Chunk)
-	return heapChunkEdit{
-		id: loc.Chunk, old: old, next: nextChunk,
-		changed: uint64(1) << loc.Slot,
-	}, true, nil
 }
 
 func cloneStoreIDSet(s storeIDSet) storeIDSet {
@@ -688,24 +864,4 @@ func (w *cowStoreIDSet) result() storeIDSet {
 		return w.set
 	}
 	return *w.src
-}
-
-func allocateSlotFromFree(ids []uint32, state *State) (uint32, int, *Chunk) {
-	if len(ids) == 0 {
-		return state.Chunks.Count, 0, nil
-	}
-	id := ids[len(ids)-1]
-	chunk := state.Chunks.Get(id)
-	if chunk == nil {
-		return id, 0, nil
-	}
-	limitMask := ^uint64(0)
-	if state.StateOptions.ChunkDocuments < 64 {
-		limitMask = uint64(1)<<uint(state.StateOptions.ChunkDocuments) - 1
-	}
-	freeMask := ^chunk.Live & limitMask
-	if freeMask == 0 {
-		panic("vibedb: full collection chunk in free set")
-	}
-	return id, bits.TrailingZeros64(freeMask), chunk
 }

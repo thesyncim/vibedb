@@ -107,11 +107,14 @@ func (b *Builder) Append(key string, src []byte) error {
 	if uint64(len(key)) > uint64(^uint32(0)) || len(key) > math.MaxInt-b.keyBytes {
 		return ErrCheckpointTooLarge
 	}
+	if b.current != nil && uint64(len(key)) > uint64(^uint32(0))-uint64(len(b.current.keyBytes)) {
+		return ErrCheckpointTooLarge
+	}
 	hash := maphash.String(b.seed, key)
 	if b.keyTable.contains(b, hash, key) {
 		return fmt.Errorf("%w %q", ErrDuplicateKey, key)
 	}
-	if uint64(b.count) >= storeBuilderKeyOrdinalMask {
+	if b.count >= math.MaxInt-1 || uint64(b.count) >= storeBuilderKeyOrdinalMask {
 		return ErrTooLarge
 	}
 	if b.current == nil {
@@ -148,7 +151,11 @@ func (b *Builder) Append(key string, src []byte) error {
 	// Grow before publishing the new key into the table. Rehashing sees only
 	// preceding rows, and every subsequent operation is bounded and infallible.
 	b.keyTable.reserve(b, b.count+1)
-	b.currentDocBytes += len(src)
+	if len(src) > math.MaxInt-b.currentDocBytes {
+		b.currentDocBytes = math.MaxInt
+	} else {
+		b.currentDocBytes += len(src)
+	}
 	keyStart := len(b.current.keyBytes)
 	b.current.keyBytes = append(b.current.keyBytes, key...)
 	b.keyBytes += len(key)
@@ -326,7 +333,9 @@ func compactStoreBuilderShapes(docs *Segment) {
 	}
 	if allCompact {
 		docs.entryChunk = nil
-		docs.entryPool.drop()
+		if docs.pools != nil {
+			docs.pools.entry.drop()
+		}
 		docs.scratch = nil
 	}
 }
@@ -340,6 +349,7 @@ func compactStoreBuilderShapes(docs *Segment) {
 // subsequent call returns ErrBuilderClosed.
 func (b *Builder) Build() (*Collection, error) {
 	return b.build(storeBuilderBuildSteps{
+		compactBaseKeys:  (*Builder).compactBaseKeys,
 		compactDocuments: (*Builder).compactDocuments,
 	})
 }
@@ -348,6 +358,7 @@ func (b *Builder) Build() (*Collection, error) {
 // builder. Tests can stop after a specific ownership transfer without a
 // process-wide hook that could race an unrelated Build.
 type storeBuilderBuildSteps struct {
+	compactBaseKeys  func(*Builder) (*storeMappedKeys, error)
 	compactDocuments func(*Builder, *State) error
 }
 
@@ -355,12 +366,22 @@ func (b *Builder) build(steps storeBuilderBuildSteps) (*Collection, error) {
 	if b == nil || b.closed {
 		return nil, ErrBuilderClosed
 	}
+	compactKeys := steps.compactBaseKeys
+	if compactKeys == nil {
+		compactKeys = (*Builder).compactBaseKeys
+	}
+	// Compact keys before flushing b.current or flipping b.closed so a key
+	// compaction failure leaves a partial trailing chunk in b.current rather
+	// than stranding it in b.chunks and breaking keyAt's fixed-stride layout.
+	baseKeys, err := compactKeys(b)
+	if err != nil {
+		return nil, err
+	}
 	if b.current != nil {
 		b.flush()
 	}
-	baseKeys, err := b.compactBaseKeys()
-	if err != nil {
-		return nil, err
+	if baseKeys != nil {
+		b.attachBaseKeys(baseKeys)
 	}
 	b.closed = true
 
@@ -428,14 +449,18 @@ func (b *Builder) compactBaseKeys() (*storeMappedKeys, error) {
 	if b.count == 0 {
 		return nil, nil
 	}
-	base, err := newStoreOwnedKeys(b.count, b.keyBytes, b.chunks.Count >= storeMappedLocationMaxChunk, b.options.ChunkDocuments)
+	totalChunks := uint64(b.chunks.Count)
+	if b.current != nil {
+		totalChunks++
+	}
+	base, err := newStoreOwnedKeys(b.count, b.keyBytes, totalChunks >= uint64(storeMappedLocationMaxChunk), b.options.ChunkDocuments)
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: compact Builder keys: %w", err)
 	}
 	position := 0
 	refBase := uint64(0)
 	valid := true
-	b.chunks.Each(func(id uint32, chunk *Chunk) bool {
+	visitChunk := func(id uint32, chunk *Chunk) bool {
 		for live := chunk.Live; live != 0; live &= live - 1 {
 			slot := bits.TrailingZeros64(live)
 			key := chunk.Key(slot)
@@ -455,12 +480,20 @@ func (b *Builder) compactBaseKeys() (*storeMappedKeys, error) {
 		}
 		refBase += uint64(chunk.Count)
 		return true
-	})
+	}
+	b.chunks.Each(visitChunk)
+	if valid && b.current != nil {
+		visitChunk(b.chunks.Count, b.current)
+	}
 	if !valid || position != len(base.source) || refBase != uint64(b.count) {
 		base.release()
 		return nil, errors.New("vibedb: Builder compact key invariant")
 	}
-	refBase = 0
+	return base, nil
+}
+
+func (b *Builder) attachBaseKeys(base *storeMappedKeys) {
+	refBase := uint64(0)
 	b.chunks.Each(func(_ uint32, chunk *Chunk) bool {
 		chunk.keySpans = nil
 		chunk.keyBytes = nil
@@ -469,7 +502,6 @@ func (b *Builder) compactBaseKeys() (*storeMappedKeys, error) {
 		refBase += uint64(chunk.Count)
 		return true
 	})
-	return base, nil
 }
 
 const (
@@ -524,6 +556,9 @@ func (t *storeBuilderKeyTable) reserve(b *Builder, entries int) {
 		capacity = storeBuilderKeyMinSlots
 	}
 	for entries > capacity-capacity/8 {
+		if capacity > math.MaxInt/2 {
+			panic("vibedb: Builder key table capacity overflow")
+		}
 		capacity *= 2
 	}
 	previous := t.slots
