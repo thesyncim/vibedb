@@ -7,139 +7,145 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
+const (
+	slotCtxActiveBit    uint32 = 1 << 0
+	slotCtxCancelingBit uint32 = 1 << 1
+	slotCtxEpochShift   uint32 = 2
+
+	muxServerWarmWorkers            = 4
+	muxServerBurstWorkerIdleTimeout = 5 * time.Second
+)
+
 // muxSlotContext is a reusable per-slot deadline context bound to a single
-// multiplexed connection's connCtx. On the non-canceled steady path it reuses
-// both its done channel and its time.Timer with zero allocations per RPC.
+// multiplexed connection's connCtx and lazy connection-wide deadline watchdog.
+// On the non-canceled steady path arm/disarm perform zero mutex acquisitions,
+// zero time.Timer resets/stops, and zero heap allocations per RPC.
 type muxSlotContext struct {
+	// 64-bit atomic first for 32-bit alignment safety.
+	deadlineMono atomic.Int64 // monotonic ns offset from mc.deadlineEpoch (>0 when active)
+	state        atomic.Uint32
+	canceled     atomic.Bool
+
+	mc     *muxServerConn
 	parent context.Context
 
-	mu          sync.Mutex
-	active      bool
-	canceled    bool
-	err         error
-	deadline    time.Time
-	hasDeadline bool
-	done        chan struct{}
-	timer       *time.Timer
-	onTimeoutFn func()
+	mu   sync.Mutex
+	err  error
+	done chan struct{}
 }
 
-func (c *muxSlotContext) init(parent context.Context) {
+func (c *muxSlotContext) init(mc *muxServerConn, parent context.Context) {
+	c.mc = mc
 	c.parent = parent
 	c.done = make(chan struct{})
-	c.onTimeoutFn = c.onTimeout
 }
 
 func (c *muxSlotContext) arm(timeout time.Duration) {
+	if c.mc.parentCanceled.Load() || c.parent.Err() != nil {
+		c.armCanceledSlow(context.Cause(c.parent), 0)
+		return
+	}
+	if timeout <= 0 {
+		c.armCanceledSlow(context.DeadlineExceeded, c.mc.monoNow())
+		return
+	}
+	nowMono := c.mc.monoNow()
+	dlMono := nowMono + int64(timeout)
+	if connDL := c.mc.connDeadlineMono; connDL > 0 && connDL < dlMono {
+		dlMono = connDL
+		if dlMono <= nowMono {
+			c.armCanceledSlow(context.DeadlineExceeded, dlMono)
+			return
+		}
+	}
+	c.deadlineMono.Store(dlMono)
+	epoch := c.state.Load() >> slotCtxEpochShift
+	activeState := (epoch << slotCtxEpochShift) | slotCtxActiveBit
+	c.state.Store(activeState)
+	// Close the race window if connCtx canceled concurrently before activeBit
+	// became visible to cancelAllSlots.
+	if c.mc.parentCanceled.Load() {
+		c.tryCancel(activeState, context.Cause(c.parent))
+		return
+	}
+	c.mc.ensureDeadlineWatchdog(dlMono)
+}
+
+func (c *muxSlotContext) armCanceledSlow(err error, dlMono int64) {
+	if err == nil {
+		err = context.Canceled
+	}
 	c.mu.Lock()
 	if c.done == nil {
 		c.done = make(chan struct{})
 	}
-	c.active = true
-	c.canceled = false
-	c.err = nil
-	if pErr := c.parent.Err(); pErr != nil {
-		c.hasDeadline = false
-		c.cancelLocked(context.Cause(c.parent))
-		c.mu.Unlock()
-		return
-	}
-	if timeout <= 0 {
-		c.deadline = time.Now()
-		c.hasDeadline = true
-		c.cancelLocked(context.DeadlineExceeded)
-		c.mu.Unlock()
-		return
-	}
-	deadline := time.Now().Add(timeout)
-	if pd, ok := c.parent.Deadline(); ok && pd.Before(deadline) {
-		deadline = pd
-		timeout = time.Until(deadline)
-		if timeout <= 0 {
-			c.deadline = deadline
-			c.hasDeadline = true
-			c.cancelLocked(context.DeadlineExceeded)
-			c.mu.Unlock()
-			return
-		}
-	}
-	c.deadline = deadline
-	c.hasDeadline = true
-	if c.timer == nil {
-		c.timer = time.AfterFunc(timeout, c.onTimeoutFn)
-	} else {
-		c.timer.Reset(timeout)
-	}
+	c.deadlineMono.Store(dlMono)
+	epoch := c.state.Load() >> slotCtxEpochShift
+	c.state.Store((epoch << slotCtxEpochShift) | slotCtxActiveBit | slotCtxCancelingBit)
+	c.err = err
+	c.canceled.Store(true)
+	close(c.done)
 	c.mu.Unlock()
 }
 
 func (c *muxSlotContext) disarm() {
+	cur := c.state.Load()
+	epoch := cur >> slotCtxEpochShift
+	nextState := (epoch + 1) << slotCtxEpochShift
+	if cur&slotCtxCancelingBit == 0 && c.state.CompareAndSwap(cur, nextState) {
+		return
+	}
 	c.mu.Lock()
-	c.active = false
-	if c.timer != nil {
-		c.timer.Stop()
-	}
-	if c.canceled {
-		// Channel was closed; next arm() will allocate a fresh one.
-		c.done = nil
-		c.canceled = false
-		c.err = nil
-	}
-	c.hasDeadline = false
+	c.done = make(chan struct{})
+	c.err = nil
+	c.canceled.Store(false)
+	c.deadlineMono.Store(0)
+	c.state.Store(nextState)
 	c.mu.Unlock()
 }
 
-func (c *muxSlotContext) stopTimer() {
+func (c *muxSlotContext) tryCancel(expectedState uint32, err error) {
+	if err == nil {
+		err = context.Canceled
+	}
+	if expectedState&slotCtxActiveBit == 0 || expectedState&slotCtxCancelingBit != 0 {
+		return
+	}
+	cancelingState := expectedState | slotCtxCancelingBit
+	if !c.state.CompareAndSwap(expectedState, cancelingState) {
+		return
+	}
 	c.mu.Lock()
-	c.active = false
-	if c.timer != nil {
-		c.timer.Stop()
-		c.timer = nil
+	if c.state.Load() == cancelingState {
+		c.err = err
+		c.canceled.Store(true)
+		if c.done != nil {
+			close(c.done)
+		}
 	}
 	c.mu.Unlock()
 }
 
 func (c *muxSlotContext) cancelFromParent(err error) {
-	if err == nil {
-		err = context.Canceled
-	}
-	c.mu.Lock()
-	if c.active {
-		c.cancelLocked(err)
-	}
-	c.mu.Unlock()
-}
-
-func (c *muxSlotContext) onTimeout() {
-	c.mu.Lock()
-	if c.active && !c.canceled && c.hasDeadline && !time.Now().Before(c.deadline) {
-		c.cancelLocked(context.DeadlineExceeded)
-	}
-	c.mu.Unlock()
-}
-
-func (c *muxSlotContext) cancelLocked(err error) {
-	if c.canceled {
-		return
-	}
-	c.canceled = true
-	c.err = err
-	if c.done != nil {
-		close(c.done)
-	}
+	c.tryCancel(c.state.Load(), err)
 }
 
 func (c *muxSlotContext) Deadline() (time.Time, bool) {
-	c.mu.Lock()
-	d, ok := c.deadline, c.hasDeadline
-	c.mu.Unlock()
-	return d, ok
+	if c.state.Load()&slotCtxActiveBit == 0 {
+		return time.Time{}, false
+	}
+	dlMono := c.deadlineMono.Load()
+	if dlMono <= 0 {
+		return time.Time{}, false
+	}
+	return c.mc.deadlineEpoch.Add(time.Duration(dlMono)), true
 }
 
 func (c *muxSlotContext) Done() <-chan struct{} {
@@ -150,6 +156,9 @@ func (c *muxSlotContext) Done() <-chan struct{} {
 }
 
 func (c *muxSlotContext) Err() error {
+	if !c.canceled.Load() {
+		return nil
+	}
 	c.mu.Lock()
 	err := c.err
 	c.mu.Unlock()
@@ -161,6 +170,7 @@ func (c *muxSlotContext) Value(key any) any {
 }
 
 type muxServerSlot struct {
+	reqCtx      muxSlotContext
 	req         ReplicatedRequest
 	resp        ReplicatedResponse
 	scratch     []byte
@@ -168,10 +178,12 @@ type muxServerSlot struct {
 	body        []byte
 	fromScratch bool
 	charged     int64
-	reqCtx      muxSlotContext
 }
 
 type muxServerConn struct {
+	// 64-bit atomics first for 32-bit alignment safety.
+	deadlineNext atomic.Int64 // next armed mono fire time (ns), 0 = dormant
+
 	server        *ReplicatedServer
 	conn          net.Conn
 	peer          rafttransport.NodeID
@@ -180,6 +192,14 @@ type muxServerConn struct {
 	connCtx       context.Context
 	cancelConn    context.CancelFunc
 	routes        *serverRouteTable
+
+	deadlineEpoch    time.Time
+	connDeadlineMono int64
+	parentCanceled   atomic.Bool
+	deadlineMu       sync.Mutex
+	deadlineTimer    *time.Timer
+	deadlineStopped  bool
+	deadlineWatchFn  func()
 
 	header [5]byte
 
@@ -190,13 +210,121 @@ type muxServerConn struct {
 	slotWake    chan struct{}
 	jobs        chan *muxServerSlot
 
-	spawnedWorkers int
+	warmWorkers    int
+	spawnedWorkers atomic.Int32
 	maxWorkers     int
 
 	writer       muxCoalescedWriter
 	writeErrOnce sync.Once
 	writeErr     error
 	wg           sync.WaitGroup
+}
+
+func (mc *muxServerConn) monoNow() int64 {
+	d := int64(time.Since(mc.deadlineEpoch))
+	if d < 1 {
+		return 1
+	}
+	return d
+}
+
+func (mc *muxServerConn) ensureDeadlineWatchdog(dlMono int64) {
+	if next := mc.deadlineNext.Load(); next != 0 && next <= dlMono {
+		return
+	}
+	mc.armDeadlineWatchdogSlow(dlMono)
+}
+
+func (mc *muxServerConn) armDeadlineWatchdogSlow(dlMono int64) {
+	mc.deadlineMu.Lock()
+	if mc.deadlineStopped {
+		mc.deadlineMu.Unlock()
+		return
+	}
+	if cur := mc.deadlineNext.Load(); cur != 0 && cur <= dlMono {
+		mc.deadlineMu.Unlock()
+		return
+	}
+	wait := time.Duration(dlMono - mc.monoNow())
+	if wait < time.Millisecond {
+		wait = time.Millisecond
+	}
+	mc.deadlineNext.Store(dlMono)
+	if mc.deadlineTimer == nil {
+		mc.deadlineTimer = time.AfterFunc(wait, mc.deadlineWatchFn)
+	} else {
+		mc.deadlineTimer.Reset(wait)
+	}
+	mc.deadlineMu.Unlock()
+}
+
+func (mc *muxServerConn) onDeadlineWatchdog() {
+	now := mc.monoNow()
+	var minNext int64
+	for i := range mc.slots {
+		c := &mc.slots[i].reqCtx
+		s := c.state.Load()
+		if s&slotCtxActiveBit == 0 || s&slotCtxCancelingBit != 0 {
+			continue
+		}
+		dl := c.deadlineMono.Load()
+		if dl > 0 && dl <= now {
+			c.tryCancel(s, context.DeadlineExceeded)
+			continue
+		}
+		if dl > 0 && (minNext == 0 || dl < minNext) {
+			minNext = dl
+		}
+	}
+	mc.deadlineMu.Lock()
+	if mc.deadlineStopped {
+		mc.deadlineNext.Store(0)
+		mc.deadlineMu.Unlock()
+		return
+	}
+	if minNext == 0 {
+		// Store-load fence: clear deadlineNext before re-scanning so any
+		// concurrent arm() either observes deadlineNext==0 or is observed here.
+		mc.deadlineNext.Store(0)
+		now = mc.monoNow()
+		for i := range mc.slots {
+			c := &mc.slots[i].reqCtx
+			s := c.state.Load()
+			if s&slotCtxActiveBit == 0 || s&slotCtxCancelingBit != 0 {
+				continue
+			}
+			dl := c.deadlineMono.Load()
+			if dl > 0 && dl <= now {
+				c.tryCancel(s, context.DeadlineExceeded)
+				continue
+			}
+			if dl > 0 && (minNext == 0 || dl < minNext) {
+				minNext = dl
+			}
+		}
+		if minNext == 0 {
+			mc.deadlineMu.Unlock()
+			return
+		}
+	}
+	wait := time.Duration(minNext - mc.monoNow())
+	if wait < time.Millisecond {
+		wait = time.Millisecond
+	}
+	mc.deadlineNext.Store(minNext)
+	mc.deadlineTimer.Reset(wait)
+	mc.deadlineMu.Unlock()
+}
+
+func (mc *muxServerConn) stopDeadlineWatchdog() {
+	mc.deadlineMu.Lock()
+	mc.deadlineStopped = true
+	mc.deadlineNext.Store(0)
+	if mc.deadlineTimer != nil {
+		mc.deadlineTimer.Stop()
+		mc.deadlineTimer = nil
+	}
+	mc.deadlineMu.Unlock()
 }
 
 func (mc *muxServerConn) writeMuxResponse(
@@ -253,6 +381,7 @@ func (mc *muxServerConn) recordWriteErr(err error) {
 }
 
 func (mc *muxServerConn) cancelAllSlots() {
+	mc.parentCanceled.Store(true)
 	err := context.Cause(mc.connCtx)
 	for i := range mc.slots {
 		mc.slots[i].reqCtx.cancelFromParent(err)
@@ -423,11 +552,38 @@ func (mc *muxServerConn) handleSlot(slot *muxServerSlot) {
 	}
 }
 
-func (mc *muxServerConn) worker(initial *muxServerSlot) {
+func (mc *muxServerConn) worker(initial *muxServerSlot, warm bool) {
 	defer mc.wg.Done()
+	defer mc.spawnedWorkers.Add(-1)
 	mc.handleSlot(initial)
-	for slot := range mc.jobs {
-		mc.handleSlot(slot)
+	if warm {
+		for slot := range mc.jobs {
+			mc.handleSlot(slot)
+		}
+		return
+	}
+	// Burst workers above the warm core retire cleanly after an idle interval
+	// so transient concurrency spikes never pin hundreds of idle goroutines on
+	// long-lived keepalive connections.
+	idle := time.NewTimer(muxServerBurstWorkerIdleTimeout)
+	defer idle.Stop()
+	for {
+		select {
+		case slot, ok := <-mc.jobs:
+			if !ok {
+				return
+			}
+			if !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
+				}
+			}
+			mc.handleSlot(slot)
+			idle.Reset(muxServerBurstWorkerIdleTimeout)
+		case <-idle.C:
+			return
+		}
 	}
 }
 
@@ -437,10 +593,14 @@ func (mc *muxServerConn) dispatch(slot *muxServerSlot) {
 		return
 	default:
 	}
-	if mc.spawnedWorkers < mc.maxWorkers {
-		mc.spawnedWorkers++
+	if int(mc.spawnedWorkers.Load()) < mc.maxWorkers {
+		warm := mc.warmWorkers < muxServerWarmWorkers
+		if warm {
+			mc.warmWorkers++
+		}
+		mc.spawnedWorkers.Add(1)
 		mc.wg.Add(1)
-		go mc.worker(slot)
+		go mc.worker(slot, warm)
 		return
 	}
 	mc.jobs <- slot
@@ -464,21 +624,30 @@ func (server *ReplicatedServer) serveReplicatedMuxConn(
 	defer cancelConn()
 
 	maxInFlight := DefaultReplicatedMuxMaxInFlight
-	mc := &muxServerConn{
-		server:        server,
-		conn:          conn,
-		peer:          peer,
-		authenticated: authenticated,
-		directoryPeer: directoryPeer,
-		connCtx:       connCtx,
-		cancelConn:    cancelConn,
-		routes:        newServerRouteTable(DefaultReplicatedMuxMaxRouteHandles),
-		slots:         make([]muxServerSlot, maxInFlight),
-		freeStack:     make([]*muxServerSlot, 0, maxInFlight),
-		slotWake:      make(chan struct{}, 1),
-		jobs:          make(chan *muxServerSlot),
-		maxWorkers:    maxInFlight,
+	deadlineEpoch := time.Now()
+	connDeadline, hasConnDeadline := connCtx.Deadline()
+	var connDeadlineMono int64
+	if hasConnDeadline {
+		connDeadlineMono = max(int64(connDeadline.Sub(deadlineEpoch)), 1)
 	}
+	mc := &muxServerConn{
+		server:           server,
+		conn:             conn,
+		peer:             peer,
+		authenticated:    authenticated,
+		directoryPeer:    directoryPeer,
+		connCtx:          connCtx,
+		cancelConn:       cancelConn,
+		routes:           newServerRouteTable(DefaultReplicatedMuxMaxRouteHandles),
+		deadlineEpoch:    deadlineEpoch,
+		connDeadlineMono: connDeadlineMono,
+		slots:            make([]muxServerSlot, maxInFlight),
+		freeStack:        make([]*muxServerSlot, 0, maxInFlight),
+		slotWake:         make(chan struct{}, 1),
+		jobs:             make(chan *muxServerSlot),
+		maxWorkers:       maxInFlight,
+	}
+	mc.deadlineWatchFn = mc.onDeadlineWatchdog
 	writeTimeout := server.requestTimeout
 	if writeTimeout <= 0 {
 		writeTimeout = DefaultReplicatedMuxWriteTimeout
@@ -487,19 +656,18 @@ func (server *ReplicatedServer) serveReplicatedMuxConn(
 	if server.frames.limit > 0 && server.frames.limit < int64(maxPendingBytes) {
 		maxPendingBytes = int(server.frames.limit)
 	}
-	connDeadline, _ := connCtx.Deadline()
 	mc.writer.init(conn, writeTimeout, maxPendingBytes, connDeadline, mc.recordWriteErr)
 	for i := range mc.slots {
-		mc.slots[i].reqCtx.init(connCtx)
+		mc.slots[i].reqCtx.init(mc, connCtx)
 		mc.freeStack = append(mc.freeStack, &mc.slots[i])
 	}
 
 	stopParentWatch := context.AfterFunc(connCtx, mc.cancelAllSlots)
 	defer func() {
 		stopParentWatch()
-		for i := range mc.slots {
-			mc.slots[i].reqCtx.stopTimer()
-		}
+		mc.stopDeadlineWatchdog()
+		mc.writer.stopTimers()
+		mc.writer.waitBackground()
 	}()
 
 	for {

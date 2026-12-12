@@ -99,6 +99,9 @@ func executeFencedSQLBudgetAsOf(
 		sem, typed, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
 		return fencedSQLResult{semantic: sem, typed: typed}, matErr
 	}
-	encoded, encErr := encodeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
+	encoded, encErr := encodeSQLReadCursorInto(frame.encodedBuf, cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
+	if encErr == nil {
+		frame.encodedBuf = encoded
+	}
 	return fencedSQLResult{encoded: encoded}, encErr
 }

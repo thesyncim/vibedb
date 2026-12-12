@@ -9,7 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
 
-func (server *ReplicatedServer) readRouteGate(ctx context.Context, request *ReplicatedRequest, wireState ReplicatedMemberState, authorize raftservice.ProposalAuthorization) *ReplicatedResponse {
+func (server *ReplicatedServer) readRouteGate(ctx context.Context, request *ReplicatedRequest, wireState ReplicatedMemberState, authorize raftservice.ProposalAuthorization, dst *ReplicatedResponse) *ReplicatedResponse {
 	result, readLease, readErr := server.owner.ReadRouteGate(ctx,
 		raftservice.RouteGateReadRequest{
 			Fence: raftservice.ServingFence{
@@ -31,7 +31,8 @@ func (server *ReplicatedServer) readRouteGate(ctx context.Context, request *Repl
 		wireState = replicatedReadState(wireState, request.Fence, result.Applied)
 		value, encodeErr := AppendReplicatedRouteGateReadValue(nil,
 			result.Status)
-		response := &ReplicatedResponse{
+		response := ensureReplicatedResponse(dst)
+		*response = ReplicatedResponse{
 			Kind: ReplicatedRouteGateReadResult, HasState: true, State: wireState,
 			ReadApplied: result.Applied, Value: value, readLease: readLease,
 		}
@@ -42,8 +43,9 @@ func (server *ReplicatedServer) readRouteGate(ctx context.Context, request *Repl
 		if readLease != nil {
 			readLease.Release()
 		}
-		return &ReplicatedResponse{Kind: ReplicatedRefusal,
+		*response = ReplicatedResponse{Kind: ReplicatedRefusal,
 			Refusal: ReplicatedRefusalUnavailable, HasState: true, State: wireState}
+		return response
 	}
 	if refreshed, refreshErr := server.owner.Probe(ctx, request.Fence.Group); refreshErr == nil {
 		wireState = replicatedWireState(refreshed)

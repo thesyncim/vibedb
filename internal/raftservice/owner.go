@@ -1010,8 +1010,9 @@ type Owner struct {
 	// reads may join. Both maps are owned by the serialized owner lane:
 	// handle registers, finishReadOutcomes and drain settle and remove. A
 	// lone read never waits for company; sharing adds no batching timer.
-	sharedBarrierWaiters  map[[16]byte][]*readDelivery
-	sharedReadWaiterCount int // includes abandoned deliveries until their barrier settles
+	sharedBarrierWaiters   map[[16]byte][]*readDelivery
+	sharedBarrierSlicePool [][]*readDelivery
+	sharedReadWaiterCount  int // includes abandoned deliveries until their barrier settles
 	inflightBarrier       map[raftmember.GroupKey]sharedReadBarrier
 	// parkedReads holds applied-floor follower reads whose floor the local
 	// replica has not applied yet. The lists are owned by the serialized owner
@@ -2983,7 +2984,11 @@ func (owner *Owner) handle(request ownerRequest) error {
 				if shared, ok := owner.sharedReadBarrierFor(request.group, delivery.generation, delivery.admission, status.Term); ok {
 					delivery.context = shared
 					delivery.contextSet = true
-					owner.sharedBarrierWaiters[shared] = append(owner.sharedBarrierWaiters[shared], delivery)
+					waiters := owner.sharedBarrierWaiters[shared]
+					if waiters == nil {
+						waiters = owner.acquireSharedBarrierSlice()
+					}
+					owner.sharedBarrierWaiters[shared] = append(waiters, delivery)
 					owner.sharedReadWaiterCount++
 					owner.metrics.observeReadIndexShared(request.group)
 					return nil
@@ -3439,6 +3444,33 @@ func putReadContext(context *[16]byte, incarnation, sequence uint64) {
 	binary.LittleEndian.PutUint64(context[8:], sequence)
 }
 
+const (
+	maxSharedBarrierSlicePoolSize = 64
+	maxSharedBarrierSlicePoolCap  = 128
+	sharedBarrierSliceInitCap     = 8
+)
+
+func (owner *Owner) acquireSharedBarrierSlice() []*readDelivery {
+	n := len(owner.sharedBarrierSlicePool)
+	if n > 0 {
+		s := owner.sharedBarrierSlicePool[n-1]
+		owner.sharedBarrierSlicePool[n-1] = nil
+		owner.sharedBarrierSlicePool = owner.sharedBarrierSlicePool[:n-1]
+		return s[:0]
+	}
+	return make([]*readDelivery, 0, sharedBarrierSliceInitCap)
+}
+
+func (owner *Owner) releaseSharedBarrierSlice(s []*readDelivery) {
+	if s == nil {
+		return
+	}
+	clear(s)
+	if cap(s) <= maxSharedBarrierSlicePoolCap && len(owner.sharedBarrierSlicePool) < maxSharedBarrierSlicePoolSize {
+		owner.sharedBarrierSlicePool = append(owner.sharedBarrierSlicePool, s[:0])
+	}
+}
+
 func (owner *Owner) finishReadOutcomes(outcomes []raftmodel.ReadOutcome) {
 	for index := range outcomes {
 		outcome := outcomes[index]
@@ -3454,11 +3486,14 @@ func (owner *Owner) finishReadOutcomes(outcomes []raftmodel.ReadOutcome) {
 		delete(owner.pendingReads, key)
 		group := delivery.serving.Identity.Group
 		owner.settleReadBarrierDelivery(delivery, outcome)
-		for _, waiter := range owner.sharedBarrierWaiters[key] {
-			owner.settleReadBarrierDelivery(waiter, outcome)
+		if waiters := owner.sharedBarrierWaiters[key]; len(waiters) != 0 {
+			for _, waiter := range waiters {
+				owner.settleReadBarrierDelivery(waiter, outcome)
+			}
+			owner.sharedReadWaiterCount -= len(waiters)
+			delete(owner.sharedBarrierWaiters, key)
+			owner.releaseSharedBarrierSlice(waiters)
 		}
-		owner.sharedReadWaiterCount -= len(owner.sharedBarrierWaiters[key])
-		delete(owner.sharedBarrierWaiters, key)
 		if shared, ok := owner.inflightBarrier[group]; ok && shared.context == key {
 			delete(owner.inflightBarrier, group)
 		}
@@ -4470,11 +4505,14 @@ func (owner *Owner) stop(cause error) error {
 		delete(owner.pendingReads, key)
 		group := delivery.serving.Identity.Group
 		owner.settleReadDelivery(delivery, closedErr)
-		for _, waiter := range owner.sharedBarrierWaiters[key] {
-			owner.settleReadDelivery(waiter, closedErr)
+		if waiters := owner.sharedBarrierWaiters[key]; len(waiters) != 0 {
+			for _, waiter := range waiters {
+				owner.settleReadDelivery(waiter, closedErr)
+			}
+			owner.sharedReadWaiterCount -= len(waiters)
+			delete(owner.sharedBarrierWaiters, key)
+			owner.releaseSharedBarrierSlice(waiters)
 		}
-		owner.sharedReadWaiterCount -= len(owner.sharedBarrierWaiters[key])
-		delete(owner.sharedBarrierWaiters, key)
 		if shared, ok := owner.inflightBarrier[group]; ok && shared.context == key {
 			delete(owner.inflightBarrier, group)
 		}

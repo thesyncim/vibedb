@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -61,12 +62,30 @@ type ReplicatedReplyLease interface {
 }
 
 type replicatedReplyLease struct {
+	replyBuf    ReplicatedReply
 	reply       *ReplicatedReply
 	readLease   interface{ Release() }
 	frameBudget *replicatedFrameByteBudget
 	frameBytes  int64
 	sqlOwned    bool
 	released    bool
+	detached    bool
+	pooled      bool
+}
+
+var replicatedReplyLeasePool = sync.Pool{
+	New: func() any {
+		return &replicatedReplyLease{pooled: true}
+	},
+}
+
+func acquireReplicatedReplyLease() *replicatedReplyLease {
+	lease := replicatedReplyLeasePool.Get().(*replicatedReplyLease)
+	lease.released = false
+	lease.detached = false
+	lease.sqlOwned = false
+	lease.pooled = true
+	return lease
 }
 
 func (lease *replicatedReplyLease) Reply() *ReplicatedReply {
@@ -91,6 +110,11 @@ func (lease *replicatedReplyLease) Release() {
 		lease.frameBudget = nil
 		lease.frameBytes = 0
 	}
+	if lease.pooled && !lease.detached {
+		lease.replyBuf = ReplicatedReply{}
+		lease.sqlOwned = false
+		replicatedReplyLeasePool.Put(lease)
+	}
 }
 
 // DetachReplicatedReply copies all borrowed response and SQL buffers and then
@@ -111,6 +135,7 @@ func DetachReplicatedReply(lease ReplicatedReplyLease) (*ReplicatedReply, error)
 		reply.Response.readLease = nil
 		reply.Response.sqlOwned = false
 		ownedLease.reply = nil
+		ownedLease.detached = true
 		ownedLease.Release()
 		return reply, nil
 	}
@@ -149,9 +174,12 @@ func (server *ReplicatedServer) DispatchReplicated(ctx context.Context, call Rep
 		// not installed yet, so the caller receives a bounded no-state
 		// availability reply and may retry discovery. A present gate continues
 		// through the normal identity and capability checks below.
-		return &replicatedReplyLease{reply: &ReplicatedReply{Response: ReplicatedResponse{
+		lease := acquireReplicatedReplyLease()
+		lease.replyBuf = ReplicatedReply{Response: ReplicatedResponse{
 			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable,
-		}}}, nil
+		}}
+		lease.reply = &lease.replyBuf
+		return lease, nil
 	}
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
@@ -166,9 +194,12 @@ func (server *ReplicatedServer) DispatchReplicated(ctx context.Context, call Rep
 		// Match a socket's refused request frame: nothing was admitted and no
 		// serving-state witness exists, so the answer is the state-free
 		// typed refusal the caller can retry later.
-		return &replicatedReplyLease{reply: &ReplicatedReply{Response: ReplicatedResponse{
+		lease := acquireReplicatedReplyLease()
+		lease.replyBuf = ReplicatedReply{Response: ReplicatedResponse{
 			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalFrameBudget,
-		}}}, nil
+		}}
+		lease.reply = &lease.replyBuf
+		return lease, nil
 	}
 	retained := false
 	defer func() {
@@ -208,16 +239,24 @@ func (server *ReplicatedServer) DispatchReplicated(ctx context.Context, call Rep
 	if call.Request.Fence.Group.ClusterID != binding.principal.TrustDomain.ClusterID ||
 		call.Request.Fence.Group.ClusterIncarnation != binding.principal.TrustDomain.ClusterIncarnation ||
 		!server.authorizeReplicatedPeerWithDirectoryRefresh(requestCtx, binding.servicePeer, &call.Request) {
-		return &replicatedReplyLease{reply: &ReplicatedReply{Response: ReplicatedResponse{
+		lease := acquireReplicatedReplyLease()
+		lease.replyBuf = ReplicatedReply{Response: ReplicatedResponse{
 			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnauthorized,
-		}}}, nil
+		}}
+		lease.reply = &lease.replyBuf
+		return lease, nil
 	}
 	// The resource watermark applies to in-process dispatch exactly as to a
 	// socket: the embedded gateway reaches this server from paths (catalog,
 	// distributed transactions, recovery) that do not all pass a gateway-side
 	// gate, so admission is enforced here, at the one shared entry.
 	if code := server.admitReplicatedResources(&call.Request); code != ReplicatedRefusalNone {
-		return &replicatedReplyLease{reply: &ReplicatedReply{Response: *replicatedResourceRefusal(code)}}, nil
+		lease := acquireReplicatedReplyLease()
+		lease.replyBuf = ReplicatedReply{Response: ReplicatedResponse{
+			Kind: ReplicatedRefusal, Refusal: code,
+		}}
+		lease.reply = &lease.replyBuf
+		return lease, nil
 	}
 	// SubmitOwned may outlive a canceled call. Its bytes become private only
 	// after grammar, size, authentication and shared admission have succeeded.
@@ -233,34 +272,44 @@ func (server *ReplicatedServer) DispatchReplicated(ctx context.Context, call Rep
 		request, semanticSQL = &owned.Request, owned.SQL
 	}
 	server.semanticDispatch.Add(1)
-	response := server.executeReplicatedAuthenticatedCallDirect(requestCtx, request, true, semanticSQL, true, call.DirectSQL)
+	lease := acquireReplicatedReplyLease()
+	response := server.executeReplicatedAuthenticatedCallDirectInto(requestCtx, request, true, semanticSQL, true, call.DirectSQL, &lease.replyBuf.Response)
 	if fastSyncSQLRead && (binding.generation != binding.storage.generationAtomic.Load() ||
 		server.local.Load() != binding || binding.ctx.Err() != nil ||
 		server.state.Load() == replicatedServerClosed) {
 		if response != nil && response.readLease != nil {
 			response.readLease.Release()
 		}
+		lease.Release()
 		return nil, ErrReplicatedAuthentication
 	}
-	reply, replyErr := semanticReplyFromExecutedResponse(response)
-	if replyErr != nil {
+	if err := fillSemanticReplyFromExecutedResponse(&lease.replyBuf, response); err != nil {
 		if response != nil && response.readLease != nil {
 			response.readLease.Release()
 		}
-		return nil, replyErr
+		lease.Release()
+		return nil, err
 	}
 	retained = true
-	return &replicatedReplyLease{reply: reply, readLease: response.readLease,
-		frameBudget: &server.frames, frameBytes: charge, sqlOwned: response.sqlOwned}, nil
+	lease.reply = &lease.replyBuf
+	lease.readLease = response.readLease
+	lease.frameBudget = &server.frames
+	lease.frameBytes = charge
+	lease.sqlOwned = response.sqlOwned
+	return lease, nil
 }
 
-func semanticReplyFromExecutedResponse(response *ReplicatedResponse) (*ReplicatedReply, error) {
+func fillSemanticReplyFromExecutedResponse(dst *ReplicatedReply, response *ReplicatedResponse) error {
 	if response == nil || !validReplicatedResponse(response) {
-		return nil, ErrReplicatedWire
+		return ErrReplicatedWire
 	}
-	reply := &ReplicatedReply{Response: *response, SQL: response.sqlResult, TypedCells: response.typedCells}
-	if response.Kind != ReplicatedQueryResult || reply.SQL != nil {
-		return reply, nil
+	if response != &dst.Response {
+		dst.Response = *response
+	}
+	dst.SQL = response.sqlResult
+	dst.TypedCells = response.typedCells
+	if response.Kind != ReplicatedQueryResult || dst.SQL != nil {
+		return nil
 	}
 	// The shared query executor emits the bounded SQL response frame directly.
 	// Remote calls decode that frame at the gateway boundary; do the same for an
@@ -268,11 +317,19 @@ func semanticReplyFromExecutedResponse(response *ReplicatedResponse) (*Replicate
 	// restore the transport-neutral typed reply shape.
 	result, err := DecodeReplicatedSQLResponse(response.Value)
 	if err != nil || result.Kind != ResponseRows && result.Kind != ResponseError {
-		return nil, ErrReplicatedWire
+		return ErrReplicatedWire
 	}
-	reply.Response.Value = nil
-	reply.Response.sqlResult = result
-	reply.SQL = result
+	dst.Response.Value = nil
+	dst.Response.sqlResult = result
+	dst.SQL = result
+	return nil
+}
+
+func semanticReplyFromExecutedResponse(response *ReplicatedResponse) (*ReplicatedReply, error) {
+	reply := new(ReplicatedReply)
+	if err := fillSemanticReplyFromExecutedResponse(reply, response); err != nil {
+		return nil, err
+	}
 	return reply, nil
 }
 

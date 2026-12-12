@@ -933,7 +933,7 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedInto(
 	dst *ReplicatedResponse,
 ) *ReplicatedResponse {
 	if code := server.admitReplicatedResources(request); code != ReplicatedRefusalNone {
-		return replicatedResourceRefusal(code)
+		return replicatedResourceRefusalInto(dst, code)
 	}
 	return server.executeReplicatedAuthenticatedCallDirectInto(ctx, request, authenticated, nil, false, nil, dst)
 }
@@ -944,6 +944,16 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedInto(
 // an unreachable leader.
 func replicatedResourceRefusal(code ReplicatedRefusalCode) *ReplicatedResponse {
 	return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: code}
+}
+
+func replicatedResourceRefusalInto(dst *ReplicatedResponse, code ReplicatedRefusalCode) *ReplicatedResponse {
+	response := ensureReplicatedResponse(dst)
+	*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: code}
+	return response
+}
+
+func allowAllServingState(raftservice.ServingState) bool {
+	return true
 }
 
 func ensureReplicatedResponse(dst *ReplicatedResponse) *ReplicatedResponse {
@@ -997,11 +1007,16 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 	// local semantic callers already supplied the typed request.
 	query := sql
 	queryValidated := semanticValidated
+	var pooledQuery *ShardRequest
 	if request.Operation == ReplicatedQueryLeader {
 		if query == nil {
-			decoded, decodeErr := DecodeReplicatedSQLRequest(request.Query)
-			if decodeErr == nil {
-				query, queryValidated = decoded, true
+			pooled := acquirePooledShardRequest()
+			if decodeErr := decodeReplicatedSQLRequestInto(request.Query, pooled); decodeErr == nil {
+				pooledQuery = pooled
+				defer releasePooledShardRequest(pooledQuery)
+				query, queryValidated = pooled, true
+			} else {
+				releasePooledShardRequest(pooled)
 			}
 		} else if !queryValidated && ValidateRequest(query) == nil {
 			queryValidated = true
@@ -1029,21 +1044,27 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 	fusedQuery := fusedPoint || fusedData
 	fusedRead := replicatedReadOperation(request.Operation) || fusedQuery
 	var readAuthorize raftservice.ProposalAuthorization
-	if (fusedRead || request.Operation == ReplicatedQueryLeader) &&
-		(server.serving != nil || (authenticated && server.transition != nil)) {
-		readAuthorize = func(candidate raftservice.ServingState) bool {
-			return server.serving == nil || server.serving(candidate) ||
-				(authenticated && server.transition != nil && server.transition(candidate, request))
+	if fusedRead || request.Operation == ReplicatedQueryLeader {
+		if authenticated && server.transition != nil {
+			readAuthorize = func(candidate raftservice.ServingState) bool {
+				return server.serving == nil || server.serving(candidate) ||
+					server.transition(candidate, request)
+			}
+		} else if server.serving != nil {
+			readAuthorize = server.serving
 		}
 	}
 	var concurrentReadAuthorize raftservice.ConcurrentReadAuthorization
 	if fusedQuery && (query == nil || (query.ReadPolicy != ReadStale && query.ReadPolicy != ReadFollower)) &&
 		server.serving != nil && server.concurrentServing != nil &&
 		(!authenticated || server.transition == nil || server.concurrentTransition != nil) {
-		concurrentReadAuthorize = func(candidate raftservice.ServingState) bool {
-			return server.concurrentServing(candidate) ||
-				(authenticated && server.concurrentTransition != nil &&
-					server.concurrentTransition(candidate, request))
+		if authenticated && server.concurrentTransition != nil {
+			concurrentReadAuthorize = func(candidate raftservice.ServingState) bool {
+				return server.concurrentServing(candidate) ||
+					server.concurrentTransition(candidate, request)
+			}
+		} else {
+			concurrentReadAuthorize = server.concurrentServing
 		}
 	}
 	var state raftservice.ServingState
@@ -1053,26 +1074,34 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 		state, stateErr = server.owner.Probe(ctx, request.Fence.Group)
 		wireState = replicatedWireState(state)
 		if stateErr != nil {
-			return &ReplicatedResponse{
+			response := ensureReplicatedResponse(dst)
+			*response = ReplicatedResponse{
 				Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable,
 			}
+			return response
 		}
 		if server.serving != nil && !server.serving(state) &&
 			(!authenticated || server.transition == nil || !server.transition(state, request)) {
-			return &ReplicatedResponse{
+			response := ensureReplicatedResponse(dst)
+			*response = ReplicatedResponse{
 				Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable,
 				HasState: true, State: wireState,
 			}
+			return response
 		}
 		if request.Fence.AllocationGeneration != state.Identity.AllocationGeneration {
-			return &ReplicatedResponse{
+			response := ensureReplicatedResponse(dst)
+			*response = ReplicatedResponse{
 				Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalStaleFence,
 				HasState: true, State: wireState,
 			}
+			return response
 		}
 	}
 	if request.Operation == ReplicatedProbe {
-		return &ReplicatedResponse{Kind: ReplicatedHandshake, HasState: true, State: wireState}
+		response := ensureReplicatedResponse(dst)
+		*response = ReplicatedResponse{Kind: ReplicatedHandshake, HasState: true, State: wireState}
+		return response
 	}
 	if request.Operation == ReplicatedMembership {
 		err := server.owner.ApplyMembership(ctx, raftservice.MembershipRequest{
@@ -1117,7 +1146,7 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 		}
 	}
 	if request.Operation == ReplicatedQueryLeader {
-		return server.executeReplicatedQueryCallDirect(ctx, request, state, query, readAuthorize, queryValidated, sql != nil, fusedQuery, directSQL, concurrentReadAuthorize)
+		return server.executeReplicatedQueryCallDirectInto(ctx, request, state, query, readAuthorize, queryValidated, sql != nil, fusedQuery, directSQL, concurrentReadAuthorize, dst)
 	}
 	if request.Operation == ReplicatedReadBarrier || request.Operation == ReplicatedReadBarrierStaleDemand {
 		return server.readLinearizableBarrier(ctx, request, wireState, readAuthorize, dst)
@@ -1413,7 +1442,7 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 		}
 	}
 	if request.Operation == ReplicatedRouteGateRead {
-		return server.readRouteGate(ctx, request, wireState, readAuthorize)
+		return server.readRouteGate(ctx, request, wireState, readAuthorize, dst)
 	}
 	if request.Operation == ReplicatedExecutionPinScan {
 		return server.scanExecutionPins(ctx, request, wireState, readAuthorize)
@@ -1506,12 +1535,19 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 	var result raftservice.Result
 	var err error
 	if fusedProposal {
-		result, err = authorizedOwner.SubmitOwnedAuthorized(
-			ctx, servingFence, request.Command,
-			func(candidate raftservice.ServingState) bool {
+		var proposalAuthorize raftservice.ProposalAuthorization
+		if authenticated && server.transition != nil {
+			proposalAuthorize = func(candidate raftservice.ServingState) bool {
 				return server.serving == nil || server.serving(candidate) ||
-					(authenticated && server.transition != nil && server.transition(candidate, request))
-			},
+					server.transition(candidate, request)
+			}
+		} else if server.serving != nil {
+			proposalAuthorize = server.serving
+		} else {
+			proposalAuthorize = allowAllServingState
+		}
+		result, err = authorizedOwner.SubmitOwnedAuthorized(
+			ctx, servingFence, request.Command, proposalAuthorize,
 		)
 		proposalState = replicatedWireState(result.State)
 		proposalState.Fence = request.Fence

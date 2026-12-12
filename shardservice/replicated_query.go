@@ -39,20 +39,24 @@ const (
 		replicatedSQLWorkingReservationBudgets*replicatedSQLWorkingBytes
 )
 
-const maxPooledPointReadScratchBytes = 64 << 10
+const (
+	maxPooledPointReadScratchBytes = 64 << 10
+	maxPooledSQLRequestSliceCap    = 32
+)
 
 type replicatedSQLLease struct {
-	budget    *replicatedFrameByteBudget
-	bytes     int64
-	directSQL *DirectSQLTarget
-	point     sqldriver.ReplicatedReadLease
-	cursor    sqldriver.Cursor
-	cancel    query.CancelFlag
+	budget     *replicatedFrameByteBudget
+	bytes      int64
+	directSQL  *DirectSQLTarget
+	point      sqldriver.ReplicatedReadLease
+	cursor     sqldriver.Cursor
+	cancel     query.CancelFlag
 	// memory is the attempt's reservation against the node query share.
 	memory nodemem.Reservation
 	// pointValue is the part of bytes charged for the located point value.
 	pointValue int64
 	pointBuf   []byte
+	encodedBuf []byte
 	pointCut   raftservice.LinearizablePointReadCut
 	dataCut    raftservice.LinearizableDataReadCut
 }
@@ -61,6 +65,44 @@ var replicatedSQLRequestPool = sync.Pool{
 	New: func() any {
 		return &ShardRequest{}
 	},
+}
+
+func acquirePooledShardRequest() *ShardRequest {
+	return replicatedSQLRequestPool.Get().(*ShardRequest)
+}
+
+func releasePooledShardRequest(req *ShardRequest) {
+	if req == nil {
+		return
+	}
+	params := req.Params
+	paramTypes := req.ParamTypes
+	pkKeys := req.PrimaryKeyRead.Keys
+	scopes := req.AccessScopes
+	giKeys := req.GlobalIndexLookup.KeyTuples
+
+	*req = ShardRequest{}
+	if cap(params) > 0 && cap(params) <= maxPooledSQLRequestSliceCap {
+		clear(params[:cap(params)])
+		req.Params = params[:0]
+	}
+	if cap(paramTypes) > 0 && cap(paramTypes) <= maxPooledSQLRequestSliceCap {
+		clear(paramTypes[:cap(paramTypes)])
+		req.ParamTypes = paramTypes[:0]
+	}
+	if cap(pkKeys) > 0 && cap(pkKeys) <= maxPooledSQLRequestSliceCap {
+		clear(pkKeys[:cap(pkKeys)])
+		req.PrimaryKeyRead.Keys = pkKeys[:0]
+	}
+	if cap(scopes) > 0 && cap(scopes) <= maxPooledSQLRequestSliceCap {
+		clear(scopes[:cap(scopes)])
+		req.AccessScopes = scopes[:0]
+	}
+	if cap(giKeys) > 0 && cap(giKeys) <= maxPooledSQLRequestSliceCap {
+		clear(giKeys[:cap(giKeys)])
+		req.GlobalIndexLookup.KeyTuples = giKeys[:0]
+	}
+	replicatedSQLRequestPool.Put(req)
 }
 
 var replicatedSQLLeasePool = sync.Pool{
@@ -115,6 +157,14 @@ func (l *replicatedSQLLease) Release() {
 		} else {
 			l.pointBuf = l.pointBuf[:0]
 		}
+		if len(l.encodedBuf) != 0 {
+			clear(l.encodedBuf)
+		}
+		if cap(l.encodedBuf) > maxPooledPointReadScratchBytes {
+			l.encodedBuf = nil
+		} else {
+			l.encodedBuf = l.encodedBuf[:0]
+		}
 		replicatedSQLLeasePool.Put(l)
 	}
 }
@@ -158,42 +208,58 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirect(
 	directSQL *DirectSQLTarget,
 	concurrentAuthorize ...raftservice.ConcurrentReadAuthorization,
 ) *ReplicatedResponse {
-	wireState := replicatedWireState(state)
-	refuse := func(code ReplicatedRefusalCode) *ReplicatedResponse {
-		return server.fusedPointRefusalResponse(ctx, request, fusedPoint, &wireState,
-			ReplicatedRefusal, code)
+	var directAuthorize raftservice.ConcurrentReadAuthorization
+	if len(concurrentAuthorize) != 0 {
+		directAuthorize = concurrentAuthorize[0]
 	}
+	return server.executeReplicatedQueryCallDirectInto(
+		ctx, request, state, semantic, authorize, semanticValidated,
+		inProcessSemantic, fusedPoint, directSQL, directAuthorize, nil,
+	)
+}
+
+func (server *ReplicatedServer) executeReplicatedQueryCallDirectInto(
+	ctx context.Context,
+	request *ReplicatedRequest,
+	state raftservice.ServingState,
+	semantic *ShardRequest,
+	authorize raftservice.ProposalAuthorization,
+	semanticValidated bool,
+	inProcessSemantic bool,
+	fusedPoint bool,
+	directSQL *DirectSQLTarget,
+	directAuthorize raftservice.ConcurrentReadAuthorization,
+	dst *ReplicatedResponse,
+) *ReplicatedResponse {
+	wireState := replicatedWireState(state)
 	if !fusedPoint && request.Fence != wireState.Fence {
-		return refuse(ReplicatedRefusalStaleFence)
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, dst)
 	}
 	inner := semantic
 	var err error
 	if inner == nil {
-		pooled := replicatedSQLRequestPool.Get().(*ShardRequest)
-		defer func() {
-			*pooled = ShardRequest{}
-			replicatedSQLRequestPool.Put(pooled)
-		}()
+		pooled := acquirePooledShardRequest()
+		defer releasePooledShardRequest(pooled)
 		err = decodeReplicatedSQLRequestInto(request.Query, pooled)
 		if err != nil {
-			return refuse(ReplicatedRefusalStaleFence)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, dst)
 		}
 		inner = pooled
 	} else if !semanticValidated {
 		err = ValidateRequest(inner)
 		if err != nil {
-			return refuse(ReplicatedRefusalStaleFence)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, dst)
 		}
 	}
 	if inner.Authority != request.Authority {
-		return refuse(ReplicatedRefusalStaleFence)
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, dst)
 	}
 	// A fused point call has no status probe to populate state. Its exact
 	// owner fence and the SQL allocation identity are checked immediately after
 	// ReadLinearizablePointInto returns the serialized owner cut. Until then,
 	// caller supplied Distribution and Shard names are only untrusted inputs.
 	if !fusedPoint && !replicatedSQLRequestMatchesState(request, inner, state) {
-		return refuse(ReplicatedRefusalStaleFence)
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, dst)
 	}
 	owner := any(server.owner)
 	if _, dataOK := owner.(replicatedSQLReadOwner); !dataOK {
@@ -213,16 +279,16 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirect(
 		// requiring the complete data-cut interface. Other requests still need
 		// their ordinary snapshot source below.
 		if !followerOK && !replicatedSQLPointReadEligible(inner) {
-			return refuse(ReplicatedRefusalUnavailable)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst)
 		}
 		if !followerOK {
 			if _, pointOK := owner.(replicatedSQLPointReadOwner); !pointOK {
-				return refuse(ReplicatedRefusalUnavailable)
+				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst)
 			}
 		}
 	}
 	if owner == nil {
-		return refuse(ReplicatedRefusalUnavailable)
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst)
 	}
 	// All attempts share the caller's original execution deadline. A larger
 	// tier never extends it and never holds a snapshot while waiting for memory.
@@ -239,14 +305,10 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirect(
 	}
 	key := hashSQLBudgetKey(inner.SQL)
 	semanticDirect := inProcessSemantic && semantic != nil && semanticValidated
-	var directAuthorize raftservice.ConcurrentReadAuthorization
-	if len(concurrentAuthorize) != 0 {
-		directAuthorize = concurrentAuthorize[0]
-	}
 	for tier := server.sqlHints.lookup(key); tier < len(replicatedSQLTiers); tier++ {
 		budget := replicatedSQLTiers[tier]
 		budget.resultBytes = min(budget.resultBytes, int(request.MaxValueBytes))
-		response, grow := server.executeReplicatedQueryTierCall(ctx, request, state, inner, owner, budget, maximum, authorize, fusedPoint, semanticDirect, directSQL, directAuthorize)
+		response, grow := server.executeReplicatedQueryTierCallInto(ctx, request, state, inner, owner, budget, maximum, authorize, fusedPoint, semanticDirect, directSQL, directAuthorize, dst)
 		if !grow {
 			if response.Kind == ReplicatedQueryResult {
 				server.sqlHints.record(key, tier)
@@ -254,7 +316,7 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirect(
 			return response
 		}
 	}
-	return refuse(ReplicatedRefusalReadBufferBound)
+	return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst)
 }
 
 // Hints affect only the initial reservation, never plans, rows, authorization,
@@ -450,89 +512,119 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 	authorize raftservice.ProposalAuthorization, fusedPoint, semanticDirect bool,
 	directSQL *DirectSQLTarget,
 	concurrentAuthorize ...raftservice.ConcurrentReadAuthorization) (*ReplicatedResponse, bool) {
-	wireState := replicatedWireState(state)
-	refuse := func(code ReplicatedRefusalCode) (*ReplicatedResponse, bool) {
-		return server.fusedPointRefusalResponse(ctx, request, fusedPoint, &wireState,
-			ReplicatedRefusal, code), false
+	var directAuthorize raftservice.ConcurrentReadAuthorization
+	if len(concurrentAuthorize) != 0 {
+		directAuthorize = concurrentAuthorize[0]
 	}
-	sqlErrorResponse := func(errResp *ShardResponse) (*ReplicatedResponse, bool) {
-		if !validReplicatedMemberState(wireState) {
-			if !fusedPoint || server.owner == nil || ctx == nil || context.Cause(ctx) != nil {
-				return refuse(ReplicatedRefusalUnavailable)
-			}
-			refreshed, probeErr := server.owner.Probe(ctx, request.Fence.Group)
-			if probeErr != nil {
-				return refuse(ReplicatedRefusalUnavailable)
-			}
-			candidate := replicatedWireState(refreshed)
-			if !validReplicatedMemberState(candidate) {
-				return refuse(ReplicatedRefusalUnavailable)
-			}
-			wireState = candidate
-			if authorize != nil && !authorize(refreshed) {
-				return refuse(ReplicatedRefusalUnavailable)
-			}
-			if !replicatedSQLRequestMatchesState(request, inner, refreshed) {
-				return refuse(ReplicatedRefusalStaleFence)
-			}
+	return server.executeReplicatedQueryTierCallInto(
+		ctx, request, state, inner, owner, budget, maximum,
+		authorize, fusedPoint, semanticDirect, directSQL, directAuthorize, nil,
+	)
+}
+
+func (server *ReplicatedServer) sqlQueryErrorResponseInto(
+	ctx context.Context,
+	request *ReplicatedRequest,
+	inner *ShardRequest,
+	authorize raftservice.ProposalAuthorization,
+	fusedPoint, semanticDirect bool,
+	resultBytes int,
+	wireState *ReplicatedMemberState,
+	errResp *ShardResponse,
+	dst *ReplicatedResponse,
+) (*ReplicatedResponse, bool) {
+	if !validReplicatedMemberState(*wireState) {
+		if !fusedPoint || server.owner == nil || ctx == nil || context.Cause(ctx) != nil {
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 		}
-		readApplied := wireState.Applied
-		if readApplied == 0 {
-			readApplied = 1
-			wireState.Applied = 1
+		refreshed, probeErr := server.owner.Probe(ctx, request.Fence.Group)
+		if probeErr != nil {
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 		}
-		if semanticDirect {
-			if !replicatedSQLResponseFits(errResp, budget.resultBytes) {
-				return refuse(ReplicatedRefusalReadBufferBound)
-			}
-			response := &ReplicatedResponse{
-				Kind: ReplicatedQueryResult, HasState: true, State: wireState,
-				ReadApplied: readApplied, sqlResult: errResp, sqlOwned: true,
-			}
-			if !validReplicatedResponse(response) {
-				return refuse(ReplicatedRefusalUnavailable)
-			}
-			return response, false
+		candidate := replicatedWireState(refreshed)
+		if !validReplicatedMemberState(candidate) {
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 		}
-		encoded, encErr := encodeSQLReadError(errResp, budget.resultBytes)
-		if encErr != nil {
-			return refuse(ReplicatedRefusalReadBufferBound)
+		*wireState = candidate
+		if authorize != nil && !authorize(refreshed) {
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 		}
-		response := &ReplicatedResponse{
-			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
-			ReadApplied: readApplied, Value: encoded,
+		if !replicatedSQLRequestMatchesState(request, inner, refreshed) {
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, dst), false
+		}
+	}
+	readApplied := wireState.Applied
+	if readApplied == 0 {
+		readApplied = 1
+		wireState.Applied = 1
+	}
+	if semanticDirect {
+		if !replicatedSQLResponseFits(errResp, resultBytes) {
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
+		}
+		response := ensureReplicatedResponse(dst)
+		*response = ReplicatedResponse{
+			Kind: ReplicatedQueryResult, HasState: true, State: *wireState,
+			ReadApplied: readApplied, sqlResult: errResp, sqlOwned: true,
 		}
 		if !validReplicatedResponse(response) {
-			return refuse(ReplicatedRefusalUnavailable)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 		}
 		return response, false
 	}
+	encoded, encErr := encodeSQLReadError(errResp, resultBytes)
+	if encErr != nil {
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
+	}
+	response := ensureReplicatedResponse(dst)
+	*response = ReplicatedResponse{
+		Kind: ReplicatedQueryResult, HasState: true, State: *wireState,
+		ReadApplied: readApplied, Value: encoded,
+	}
+	if !validReplicatedResponse(response) {
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
+	}
+	return response, false
+}
+
+func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.Context, request *ReplicatedRequest, state raftservice.ServingState,
+	inner *ShardRequest, owner any, budget replicatedSQLBudget, maximum int,
+	authorize raftservice.ProposalAuthorization, fusedPoint, semanticDirect bool,
+	directSQL *DirectSQLTarget,
+	directAuthorize raftservice.ConcurrentReadAuthorization,
+	dst *ReplicatedResponse) (*ReplicatedResponse, bool) {
+	wireState := replicatedWireState(state)
 	if !inner.ReadPolicy.valid() {
-		return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, ErrUnsupportedReadPolicy.Error()))
+		return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
+			NewErrorResponse(ErrorUnsupportedReadPolicy, ErrUnsupportedReadPolicy.Error()), dst)
 	}
 	var observedTS hlc.Timestamp
 	switch inner.ReadPolicy {
 	case ReadStale:
 		if inner.ExecutionMode != ExecutionReadOnly {
-			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadStale is only valid for read-only requests"))
+			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
+				NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadStale is only valid for read-only requests"), dst)
 		}
 		// An empty cut would mean "whatever this replica last closed", an
 		// unbounded staleness. A replicated ReadStale read always names the
 		// cut its caller minted from its staleness bound.
 		if inner.ReadCut.IsEmpty() {
-			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: replicated ReadStale requires an explicit read cut"))
+			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
+				NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: replicated ReadStale requires an explicit read cut"), dst)
 		}
 		// The owner admits the cut against the closed timestamp its
 		// replica published at its applied index; nothing is cached here.
 		observedTS = inner.ReadCut
 	case ReadFollower:
 		if inner.ExecutionMode != ExecutionReadOnly {
-			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadFollower is only valid for read-only requests"))
+			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
+				NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadFollower is only valid for read-only requests"), dst)
 		}
 		// The codec already binds the floor to the policy; a zero floor would
 		// admit any local state, so it is refused here independently.
 		if inner.ReadAppliedFloor == 0 {
-			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadFollower requires a leader-barrier applied floor"))
+			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
+				NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadFollower requires a leader-barrier applied floor"), dst)
 		}
 		// An optional cut is the same causal HLC observation as for ReadStrong;
 		// it never replaces the applied floor.
@@ -541,9 +633,10 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			if cutErr != nil {
 				var ae *AdmissionError
 				if errors.As(cutErr, &ae) {
-					return sqlErrorResponse(ae.Response())
+					return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState, ae.Response(), dst)
 				}
-				return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()))
+				return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
+					NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()), dst)
 			}
 			observedTS = obs
 		}
@@ -552,9 +645,10 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 		if cutErr != nil {
 			var ae *AdmissionError
 			if errors.As(cutErr, &ae) {
-				return sqlErrorResponse(ae.Response())
+				return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState, ae.Response(), dst)
 			}
-			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()))
+			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
+				NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()), dst)
 		}
 		observedTS = obs
 	case ReadStrong:
@@ -563,9 +657,10 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			if cutErr != nil {
 				var ae *AdmissionError
 				if errors.As(cutErr, &ae) {
-					return sqlErrorResponse(ae.Response())
+					return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState, ae.Response(), dst)
 				}
-				return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()))
+				return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
+					NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()), dst)
 			}
 			observedTS = obs
 		}
@@ -578,13 +673,13 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 	charge, chargeOK := budget.reservationBytesChecked(0)
 	pointRead := replicatedSQLPointReadEligible(inner)
 	if !chargeOK || charge > server.frames.sqlLimit() {
-		return refuse(ReplicatedRefusalReadBufferBound)
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 	}
 	admission := trace.StartRegion(ctx, "sql.read.admission")
 	admitted := server.frames.reserveSQL(ctx, charge)
 	admission.End()
 	if !admitted {
-		return refuse(ReplicatedRefusalAdmissionBound)
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalAdmissionBound, dst), false
 	}
 	lease := acquireReplicatedSQLLease(&server.frames, charge)
 	lease.directSQL = directSQL
@@ -594,15 +689,11 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			lease.Release()
 		}
 	}()
-	var directAuthorize raftservice.ConcurrentReadAuthorization
-	if len(concurrentAuthorize) != 0 {
-		directAuthorize = concurrentAuthorize[0]
-	}
 	if pointRead {
 		if pointOwner, ok := owner.(replicatedSQLPointReadOwner); ok {
 			return server.executeReplicatedPointQueryTierCall(
 				ctx, request, state, inner, pointOwner, budget, maximum,
-				authorize, directAuthorize, fusedPoint, semanticDirect, observedTS, lease, &retained,
+				authorize, directAuthorize, fusedPoint, semanticDirect, observedTS, lease, &retained, dst,
 			)
 		}
 	}
@@ -640,7 +731,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			}, cut)
 		} else {
 			quorum.End()
-			return refuse(ReplicatedRefusalUnavailable)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 		}
 	} else if inner.ReadPolicy == ReadStale {
 		if followerOwner, ok := owner.(ReplicatedSQLFollowerReadOwner); ok {
@@ -657,13 +748,14 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			// Only a follower read checks the cut against the replica's
 			// closed timestamp; a plain data read cannot.
 			quorum.End()
-			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, raftservice.ErrReadCutNotClosed.Error()))
+			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
+				NewErrorResponse(ErrorReadCutNotClosed, raftservice.ErrReadCutNotClosed.Error()), dst)
 		}
 	} else {
 		dataOwner, ok := owner.(replicatedSQLReadOwner)
 		if !ok {
 			quorum.End()
-			return refuse(ReplicatedRefusalUnavailable)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 		}
 		dataAuthorize := authorize
 		if directAuthorize != nil {
@@ -680,28 +772,30 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 		var asOfBound *replicatedstate.AsOfUndoBoundError
 		switch {
 		case errors.Is(err, raftservice.ErrReadCutNotClosed), errors.Is(err, replicatedstate.ErrAsOfNotClosed):
-			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, ErrReadCutNotClosed.Error()))
+			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
+				NewErrorResponse(ErrorReadCutNotClosed, ErrReadCutNotClosed.Error()), dst)
 		case errors.As(err, &asOfUnavail):
-			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, err.Error()))
+			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
+				NewErrorResponse(ErrorReadCutNotClosed, err.Error()), dst)
 		case errors.As(err, &asOfBound):
-			return refuse(ReplicatedRefusalReadBufferBound)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 		case errors.Is(err, raftmodel.ErrNotLeader), errors.Is(err, raftmodel.ErrReadLeadershipLost):
-			return server.fusedPointRefusalResponse(ctx, request, fusedPoint, &wireState,
-				ReplicatedNotLeader, ReplicatedRefusalNone), false
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState,
+				ReplicatedNotLeader, ReplicatedRefusalNone, dst), false
 		case errors.Is(err, raftservice.ErrServingFence):
-			return refuse(ReplicatedRefusalStaleFence)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, dst), false
 		case errors.Is(err, raftservice.ErrServingAuthorization):
-			return refuse(ReplicatedRefusalUnavailable)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 		case errors.Is(err, replicatedstate.ErrReadBehind):
-			return refuse(ReplicatedRefusalReadBehind)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBehind, dst), false
 		case errors.Is(err, replicatedstate.ErrReadBufferBound):
-			return refuse(ReplicatedRefusalReadBufferBound)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 		case errors.Is(err, replicatedstate.ErrTransactionIntentActive):
-			return refuse(ReplicatedRefusalReadIntentActive)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadIntentActive, dst), false
 		case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull):
-			return refuse(ReplicatedRefusalAdmissionBound)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalAdmissionBound, dst), false
 		default:
-			return refuse(ReplicatedRefusalUnavailable)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 		}
 	}
 	var (
@@ -718,7 +812,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			defer followerCut.Close()
 		}
 		if followerCut.Source == nil || followerCut.Data == nil {
-			return refuse(ReplicatedRefusalUnavailable)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 		}
 		source = followerCut.Source
 		dataCut = followerCut.Data
@@ -738,14 +832,14 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 				// non-leader; ReadFollower's floor, not leadership, fences it.
 				(inner.ReadPolicy != ReadStale && inner.ReadPolicy != ReadFollower &&
 					cutState.Status.LeaderID != cutState.Identity.MemberID) {
-				return refuse(ReplicatedRefusalStaleFence)
+				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, dst), false
 			}
 		}
 		if cut.IsAsOf() {
 			var asOfOK bool
 			asOfSource, asOfOK = cut.Source().(replicatedSQLAsOfReadSource)
 			if !asOfOK {
-				return refuse(ReplicatedRefusalUnavailable)
+				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 			}
 			asOfCut = cut.AsOf()
 			readApplied = asOfCut.Fence().Applied
@@ -755,7 +849,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 				NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
 			})
 			if !sourceOK {
-				return refuse(ReplicatedRefusalUnavailable)
+				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 			}
 			dataCut = cut.Data()
 			readApplied = dataCut.Fence().Applied
@@ -775,7 +869,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			return nil, true
 		}
 		if errors.Is(err, errSQLReadFrameBound) {
-			return refuse(ReplicatedRefusalReadBufferBound)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 		}
 		classified := classifyError(err)
 		if semanticDirect {
@@ -783,7 +877,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 				if budget.resultBytes < int(request.MaxValueBytes) && ctx.Err() == nil {
 					return nil, true
 				}
-				return refuse(ReplicatedRefusalReadBufferBound)
+				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 			}
 			res = fencedSQLResult{semantic: classified}
 		} else {
@@ -793,9 +887,9 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 					if budget.resultBytes < int(request.MaxValueBytes) && ctx.Err() == nil {
 						return nil, true
 					}
-					return refuse(ReplicatedRefusalReadBufferBound)
+					return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 				}
-				return refuse(ReplicatedRefusalUnavailable)
+				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 			}
 			res = fencedSQLResult{encoded: encoded}
 		}
@@ -806,35 +900,66 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 				res.semantic.SetObservedTimestamp(observedTS)
 			}
 		} else {
-			stamped, stampErr := stampEncodedSQLObservedTimestamp(res.encoded, observedTS, budget.resultBytes)
+			stamped, stampErr := stampEncodedSQLObservedTimestampInto(res.encoded, observedTS, budget.resultBytes)
 			if stampErr != nil {
 				if ctx.Err() == nil && budget.resultBytes < int(request.MaxValueBytes) {
 					return nil, true
 				}
-				return refuse(ReplicatedRefusalReadBufferBound)
+				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 			}
 			res.encoded = stamped
+			lease.encodedBuf = stamped
 		}
 	}
 	wireState = replicatedReadState(wireState, request.Fence, readApplied)
-	var response *ReplicatedResponse
+	response := ensureReplicatedResponse(dst)
 	if semanticDirect {
-		response = &ReplicatedResponse{
+		*response = ReplicatedResponse{
 			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
 			ReadApplied: readApplied,
 			sqlResult:   res.semantic, typedCells: res.typed, sqlOwned: true, readLease: lease,
 		}
 	} else {
-		response = &ReplicatedResponse{
+		*response = ReplicatedResponse{
 			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
 			ReadApplied: readApplied, Value: res.encoded, readLease: lease,
 		}
 	}
 	if !validReplicatedResponse(response) {
-		return refuse(ReplicatedRefusalUnavailable)
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 	}
 	retained = true
 	return response, false
+}
+
+func (server *ReplicatedServer) pointQueryRefusalResponseInto(
+	ctx context.Context,
+	request *ReplicatedRequest,
+	fusedPoint bool,
+	wireState *ReplicatedMemberState,
+	err error,
+	dst *ReplicatedResponse,
+) (*ReplicatedResponse, bool) {
+	switch {
+	case errors.Is(err, raftmodel.ErrNotLeader), errors.Is(err, raftmodel.ErrReadLeadershipLost):
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState,
+			ReplicatedNotLeader, ReplicatedRefusalNone, dst), false
+	case errors.Is(err, raftservice.ErrServingFence):
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, dst), false
+	case errors.Is(err, raftservice.ErrServingAuthorization):
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
+	case errors.Is(err, replicatedstate.ErrReadBehind):
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadBehind, dst), false
+	case errors.Is(err, replicatedstate.ErrReadBufferBound):
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
+	case errors.Is(err, replicatedstate.ErrTransactionIntentActive):
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadIntentActive, dst), false
+	case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull),
+		errors.Is(err, replicatedstate.ErrPointReadNotAdmitted):
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalAdmissionBound, dst), false
+	default:
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
+	}
 }
 
 func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
@@ -851,34 +976,9 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 	observedTS hlc.Timestamp,
 	lease *replicatedSQLLease,
 	retained *bool,
+	dst *ReplicatedResponse,
 ) (*ReplicatedResponse, bool) {
 	wireState := replicatedWireState(state)
-	refuse := func(code ReplicatedRefusalCode) (*ReplicatedResponse, bool) {
-		return server.fusedPointRefusalResponse(ctx, request, fusedPoint, &wireState,
-			ReplicatedRefusal, code), false
-	}
-	pointRefuse := func(err error) (*ReplicatedResponse, bool) {
-		switch {
-		case errors.Is(err, raftmodel.ErrNotLeader), errors.Is(err, raftmodel.ErrReadLeadershipLost):
-			return server.fusedPointRefusalResponse(ctx, request, fusedPoint, &wireState,
-				ReplicatedNotLeader, ReplicatedRefusalNone), false
-		case errors.Is(err, raftservice.ErrServingFence):
-			return refuse(ReplicatedRefusalStaleFence)
-		case errors.Is(err, raftservice.ErrServingAuthorization):
-			return refuse(ReplicatedRefusalUnavailable)
-		case errors.Is(err, replicatedstate.ErrReadBehind):
-			return refuse(ReplicatedRefusalReadBehind)
-		case errors.Is(err, replicatedstate.ErrReadBufferBound):
-			return refuse(ReplicatedRefusalReadBufferBound)
-		case errors.Is(err, replicatedstate.ErrTransactionIntentActive):
-			return refuse(ReplicatedRefusalReadIntentActive)
-		case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull),
-			errors.Is(err, replicatedstate.ErrPointReadNotAdmitted):
-			return refuse(ReplicatedRefusalAdmissionBound)
-		default:
-			return refuse(ReplicatedRefusalUnavailable)
-		}
-	}
 	primary := inner.PrimaryKeyRead
 	cut := &lease.pointCut
 	quorum := trace.StartRegion(ctx, "sql.read.quorum")
@@ -900,7 +1000,7 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 	}, cut)
 	quorum.End()
 	if err != nil {
-		return pointRefuse(err)
+		return server.pointQueryRefusalResponseInto(ctx, request, fusedPoint, &wireState, err, dst)
 	}
 	defer cut.Close()
 	cutState := cut.State()
@@ -908,7 +1008,7 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 	if !replicatedSQLRequestMatchesState(request, inner, cutState) ||
 		cutState.Status.MemberID != cutState.Identity.MemberID ||
 		cutState.Status.LeaderID != cutState.Identity.MemberID {
-		return refuse(ReplicatedRefusalStaleFence)
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, dst), false
 	}
 	point, err := cut.PointReadAdmittedInto(
 		ctx, primary.Relation, primary.Keys[0], int(primary.MaxDocumentBytes), lease.pointBuf[:0], lease,
@@ -921,11 +1021,11 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 	// both the result and any refusal emitted below.
 	wireState = replicatedWireState(cut.State())
 	if err != nil {
-		return pointRefuse(err)
+		return server.pointQueryRefusalResponseInto(ctx, request, fusedPoint, &wireState, err, dst)
 	}
 	source, ok := cut.Source().(replicatedSQLPointReadSource)
 	if !ok {
-		return refuse(ReplicatedRefusalUnavailable)
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 	}
 	execution := trace.StartRegion(ctx, "sql.read.execute")
 	res, err := executeFencedSQLPointBudget(
@@ -938,7 +1038,7 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 			return nil, true
 		}
 		if errors.Is(err, errSQLReadFrameBound) {
-			return refuse(ReplicatedRefusalReadBufferBound)
+			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 		}
 		classified := classifyError(err)
 		if semanticDirect {
@@ -946,7 +1046,7 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 				if budget.resultBytes < int(request.MaxValueBytes) && ctx.Err() == nil {
 					return nil, true
 				}
-				return refuse(ReplicatedRefusalReadBufferBound)
+				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 			}
 			res = fencedSQLResult{semantic: classified}
 		} else {
@@ -956,9 +1056,9 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 					if budget.resultBytes < int(request.MaxValueBytes) && ctx.Err() == nil {
 						return nil, true
 					}
-					return refuse(ReplicatedRefusalReadBufferBound)
+					return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 				}
-				return refuse(ReplicatedRefusalUnavailable)
+				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 			}
 			res = fencedSQLResult{encoded: encoded}
 		}
@@ -969,32 +1069,33 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 				res.semantic.SetObservedTimestamp(observedTS)
 			}
 		} else {
-			stamped, stampErr := stampEncodedSQLObservedTimestamp(res.encoded, observedTS, budget.resultBytes)
+			stamped, stampErr := stampEncodedSQLObservedTimestampInto(res.encoded, observedTS, budget.resultBytes)
 			if stampErr != nil {
 				if ctx.Err() == nil && budget.resultBytes < int(request.MaxValueBytes) {
 					return nil, true
 				}
-				return refuse(ReplicatedRefusalReadBufferBound)
+				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 			}
 			res.encoded = stamped
+			lease.encodedBuf = stamped
 		}
 	}
 	wireState = replicatedReadState(wireState, request.Fence, point.Fence.Applied)
-	var response *ReplicatedResponse
+	response := ensureReplicatedResponse(dst)
 	if semanticDirect {
-		response = &ReplicatedResponse{
+		*response = ReplicatedResponse{
 			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
 			ReadApplied: point.Fence.Applied,
 			sqlResult:   res.semantic, typedCells: res.typed, sqlOwned: true, readLease: lease,
 		}
 	} else {
-		response = &ReplicatedResponse{
+		*response = ReplicatedResponse{
 			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
 			ReadApplied: point.Fence.Applied, Value: res.encoded, readLease: lease,
 		}
 	}
 	if !validReplicatedResponse(response) {
-		return refuse(ReplicatedRefusalUnavailable)
+		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 	}
 	*retained = true
 	return response, false
@@ -1032,20 +1133,36 @@ func (server *ReplicatedServer) fusedPointRefusalResponse(
 	kind ReplicatedResponseKind,
 	code ReplicatedRefusalCode,
 ) *ReplicatedResponse {
+	return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, kind, code, nil)
+}
+
+func (server *ReplicatedServer) fusedPointRefusalResponseInto(
+	ctx context.Context,
+	request *ReplicatedRequest,
+	fusedPoint bool,
+	wireState *ReplicatedMemberState,
+	kind ReplicatedResponseKind,
+	code ReplicatedRefusalCode,
+	dst *ReplicatedResponse,
+) *ReplicatedResponse {
+	response := ensureReplicatedResponse(dst)
 	if wireState == nil || !validReplicatedMemberState(*wireState) {
 		if !fusedPoint || wireState == nil || server == nil || server.owner == nil ||
 			request == nil || ctx == nil || context.Cause(ctx) != nil {
-			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
+			*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
+			return response
 		}
 		refreshed, err := server.owner.Probe(ctx, request.Fence.Group)
 		if err != nil {
 			*wireState = ReplicatedMemberState{}
-			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
+			*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
+			return response
 		}
 		candidate := replicatedWireState(refreshed)
 		if !validReplicatedMemberState(candidate) {
 			*wireState = ReplicatedMemberState{}
-			return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
+			*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
+			return response
 		}
 		*wireState = candidate
 	}
@@ -1053,7 +1170,8 @@ func (server *ReplicatedServer) fusedPointRefusalResponse(
 		request != nil && wireState.Fence != request.Fence {
 		code = ReplicatedRefusalStaleFence
 	}
-	return &ReplicatedResponse{Kind: kind, Refusal: code, HasState: true, State: *wireState}
+	*response = ReplicatedResponse{Kind: kind, Refusal: code, HasState: true, State: *wireState}
+	return response
 }
 
 // These are the response shapes admitted by the RF3 SQL wire budget.
@@ -1210,7 +1328,7 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 			ctx, cut, req.SQL, req.ParamTypes, req.PartialAggregate, options,
 		)
 		if acquireErr == nil {
-			return executeFencedSQLLease(ctx, lease, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL)
+			return executeFencedSQLLease(ctx, lease, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL, &frame.encodedBuf)
 		}
 		if !errors.Is(acquireErr, sqldriver.ErrReplicatedReadReuseUnsupported) {
 			return fencedSQLResult{}, acquireErr
@@ -1248,7 +1366,10 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 		sem, typed, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
 		return fencedSQLResult{semantic: sem, typed: typed}, matErr
 	}
-	encoded, encErr := encodeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
+	encoded, encErr := encodeSQLReadCursorInto(frame.encodedBuf, cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
+	if encErr == nil {
+		frame.encodedBuf = encoded
+	}
 	return fencedSQLResult{encoded: encoded}, encErr
 }
 
@@ -1309,7 +1430,7 @@ func executeFencedSQLPointBudget(
 		err := reusable.AcquireReplicatedTrustedPointReadInto(ctx, primary.Relation, primary.Keys[0],
 			point, primary.PrimaryPath, req.SQL, req.ParamTypes, req.PartialAggregate, options, &frame.point)
 		if err == nil {
-			return executeFencedSQLLease(ctx, &frame.point, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL)
+			return executeFencedSQLLease(ctx, &frame.point, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL, &frame.encodedBuf)
 		}
 		if !errors.Is(err, sqldriver.ErrReplicatedReadReuseUnsupported) {
 			return fencedSQLResult{}, err
@@ -1322,7 +1443,7 @@ func executeFencedSQLPointBudget(
 		err := reusable.AcquireReplicatedPointReadInto(ctx, primary.Relation, primary.Keys[0],
 			point.Found, point.Value, primary.PrimaryPath, req.SQL, req.ParamTypes, req.PartialAggregate, options, &frame.point)
 		if err == nil {
-			return executeFencedSQLLease(ctx, &frame.point, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL)
+			return executeFencedSQLLease(ctx, &frame.point, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL, &frame.encodedBuf)
 		}
 		if !errors.Is(err, sqldriver.ErrReplicatedReadReuseUnsupported) {
 			return fencedSQLResult{}, err
@@ -1335,7 +1456,7 @@ func executeFencedSQLPointBudget(
 			options,
 		)
 		if acquireErr == nil {
-			return executeFencedSQLLease(ctx, lease, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL)
+			return executeFencedSQLLease(ctx, lease, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL, &frame.encodedBuf)
 		}
 		if !errors.Is(acquireErr, sqldriver.ErrReplicatedReadReuseUnsupported) {
 			return fencedSQLResult{}, acquireErr
@@ -1373,7 +1494,10 @@ func executeFencedSQLPointBudget(
 		sem, typed, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
 		return fencedSQLResult{semantic: sem, typed: typed}, matErr
 	}
-	encoded, encErr := encodeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
+	encoded, encErr := encodeSQLReadCursorInto(frame.encodedBuf, cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
+	if encErr == nil {
+		frame.encodedBuf = encoded
+	}
 	return fencedSQLResult{encoded: encoded}, encErr
 }
 
@@ -1386,6 +1510,7 @@ func executeFencedSQLLease(
 	cursor *sqldriver.Cursor,
 	semanticDirect bool,
 	directSQL *DirectSQLTarget,
+	encodedBuf *[]byte,
 ) (res fencedSQLResult, err error) {
 	if lease == nil {
 		return fencedSQLResult{}, sqldriver.ErrReplicatedReadLeaseClosed
@@ -1416,6 +1541,13 @@ func executeFencedSQLLease(
 				res.semantic, res.typed, err = materializeSQLReadCursor(
 					cursor.Snapshot(), lease.Columns(), budget.resultBytes, flag,
 				)
+			}
+		} else if encodedBuf != nil {
+			res.encoded, err = encodeSQLReadCursorInto(
+				*encodedBuf, cursor.Snapshot(), lease.Columns(), budget.resultBytes, flag,
+			)
+			if err == nil {
+				*encodedBuf = res.encoded
 			}
 		} else {
 			res.encoded, err = encodeSQLReadCursor(
