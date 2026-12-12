@@ -102,6 +102,7 @@ func (owner *Owner) settleParkedReads(group raftmember.GroupKey) {
 		// An abandoned delivery is never recycled into the pool, so its state
 		// remains readable; a settled one was already removed from this list.
 		if delivery.state.Load() != readDeliveryPending {
+			owner.parkedReadItems.Add(-1)
 			continue
 		}
 		reply, settle := owner.parkedReadOutcome(delivery, member, found, status, statusErr)
@@ -109,14 +110,16 @@ func (owner *Owner) settleParkedReads(group raftmember.GroupKey) {
 			kept = append(kept, delivery)
 			continue
 		}
-		// After a successful settle the caller may recycle delivery at once;
-		// it is not touched again.
+		// Decrement before waking the caller so ParkedFollowerReads reflects
+		// settlement as soon as the waiter receives its reply. After a
+		// successful settle the caller may recycle delivery at once; it is not
+		// touched again.
+		owner.parkedReadItems.Add(-1)
 		if !owner.settleReadDelivery(delivery, reply) && reply.read.generation != nil {
 			reply.read.generation.release()
 		}
 	}
 	clear(waiters[len(kept):])
-	owner.parkedReadItems.Add(-int64(len(waiters) - len(kept)))
 	owner.parkedReads[group] = kept
 }
 
@@ -174,11 +177,11 @@ func (owner *Owner) failParkedReads(group raftmember.GroupKey, err error) {
 	if !found {
 		return
 	}
+	delete(owner.parkedReads, group)
+	owner.parkedReadItems.Add(-int64(len(waiters)))
 	reply := ownerReply{err: err}
 	for _, delivery := range waiters {
 		owner.settleReadDelivery(delivery, reply)
 	}
 	clear(waiters)
-	owner.parkedReadItems.Add(-int64(len(waiters)))
-	delete(owner.parkedReads, group)
 }
