@@ -113,6 +113,14 @@ type PreparedPlan struct {
 	// avg holds the compile-once lowering from AVG(x) to shard-local
 	// (SUM(x), COUNT(x)) partial aggregates plus gateway finalization.
 	avg *preparedAVGPlan
+	// preparedDirectUpdateExactPK is true when this compiled write plan is an
+	// exact primary-key equality UPDATE (no RETURNING, ORDER BY, or LIMIT) on a
+	// replicated table in this catalog generation.
+	preparedDirectUpdateExactPK bool
+	// directMutationDisallowedInsert is true for INSERT ... SELECT or
+	// INSERT ... ON CONFLICT ... RETURNING, which are excluded from the blind
+	// single-target direct lane.
+	directMutationDisallowedInsert bool
 }
 
 type preparedGlobalIndexRead struct {
@@ -261,6 +269,11 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 		if err := s.prepareWrite(plan, sqlText); err != nil {
 			return nil, err
 		}
+		plan.preparedDirectUpdateExactPK = computePreparedDirectUpdateExactPK(s, &plan.statement)
+		plan.directMutationDisallowedInsert = plan.statement.Kind == sqlast.KindInsert &&
+			plan.statement.Insert != nil &&
+			(plan.statement.Insert.Source != nil ||
+				(plan.statement.Insert.Returning != nil && plan.statement.Insert.HasConflictAction()))
 		if cacheable {
 			return s.cachePreparedPlan(sqlText, hash, plan), nil
 		}

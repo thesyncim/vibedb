@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"hash"
 	"slices"
 	"strings"
 	"sync"
@@ -137,56 +138,183 @@ var (
 	rf3SQLCallerRequestDomain      = []byte("vibedb/rf3-sql-caller-request\x00")
 )
 
+const requestDigestStackBytes = 512
+
+type requestDigestStreamWorkspace struct {
+	hasher hash.Hash
+	buf    [1024]byte
+	digest replication.Digest
+}
+
+var requestDigestStreamPool = sync.Pool{
+	New: func() any {
+		return &requestDigestStreamWorkspace{
+			hasher: sha256.New(),
+		}
+	},
+}
+
 // replicatedSQLTransactionRequestDigest binds a request ID to the exact caller
 // input before any catalog pin or SQL lowering. It is intentionally independent
 // of routes and catalog generations so an exact retry survives topology change.
-// byteview.Bytes borrows SQL storage; hashing never materializes a string copy.
+// Small requests frame directly onto the stack and hash with sha256.Sum256;
+// larger batches stream through a pooled SHA-256 workspace with zero allocs.
 func replicatedSQLTransactionRequestDigest(queries []Query) replication.Digest {
-	hasher := sha256.New()
 	typed := false
 	for queryIndex := range queries {
-		typed = typed || len(queries[queryIndex].ParamTypes) != 0
+		if len(queries[queryIndex].ParamTypes) != 0 {
+			typed = true
+			break
+		}
 	}
+	domain := rf3SQLCallerRequestDomain
 	if typed {
-		_, _ = hasher.Write(rf3SQLTypedCallerRequestDomain)
-	} else {
-		_, _ = hasher.Write(rf3SQLCallerRequestDomain)
+		domain = rf3SQLTypedCallerRequestDomain
 	}
-	var fixed [16]byte
-	binary.LittleEndian.PutUint64(fixed[:8], uint64(len(queries)))
-	_, _ = hasher.Write(fixed[:8])
+	total := len(domain) + 8
+	overflow := false
 	for queryIndex := range queries {
-		query := &queries[queryIndex]
-		fixed[0] = byte(query.Class)
-		clear(fixed[1:])
-		binary.LittleEndian.PutUint64(fixed[8:], uint64(len(query.SQL)))
-		_, _ = hasher.Write(fixed[:])
-		_, _ = hasher.Write(byteview.Bytes(query.SQL))
-		binary.LittleEndian.PutUint64(fixed[:8], uint64(len(query.Params)))
-		_, _ = hasher.Write(fixed[:8])
-		for paramIndex := range query.Params {
-			param := &query.Params[paramIndex]
-			fixed[0] = byte(param.Kind)
-			fixed[1] = 0
-			if param.Bool {
-				fixed[1] = 1
+		q := &queries[queryIndex]
+		if len(q.SQL) > requestDigestStackBytes-total-24 {
+			overflow = true
+			break
+		}
+		total += 24 + len(q.SQL)
+		for paramIndex := range q.Params {
+			pBytes := len(q.Params[paramIndex].Bytes)
+			if pBytes > requestDigestStackBytes-total-16 {
+				overflow = true
+				break
 			}
-			clear(fixed[2:8])
-			binary.LittleEndian.PutUint64(fixed[8:], uint64(len(param.Bytes)))
-			_, _ = hasher.Write(fixed[:])
-			_, _ = hasher.Write(param.Bytes)
+			total += 16 + pBytes
+		}
+		if overflow {
+			break
 		}
 		if typed {
-			binary.LittleEndian.PutUint64(fixed[:8], uint64(len(query.ParamTypes)))
-			_, _ = hasher.Write(fixed[:8])
-			for _, parameterType := range query.ParamTypes {
-				fixed[0] = byte(parameterType)
-				_, _ = hasher.Write(fixed[:1])
+			if len(q.ParamTypes) > requestDigestStackBytes-total-8 {
+				overflow = true
+				break
+			}
+			total += 8 + len(q.ParamTypes)
+		}
+	}
+	if !overflow {
+		var stack [requestDigestStackBytes]byte
+		n := copy(stack[:], domain)
+		binary.LittleEndian.PutUint64(stack[n:n+8], uint64(len(queries)))
+		n += 8
+		for queryIndex := range queries {
+			q := &queries[queryIndex]
+			stack[n] = byte(q.Class)
+			binary.LittleEndian.PutUint64(stack[n+8:n+16], uint64(len(q.SQL)))
+			n += 16
+			n += copy(stack[n:], q.SQL)
+			binary.LittleEndian.PutUint64(stack[n:n+8], uint64(len(q.Params)))
+			n += 8
+			for paramIndex := range q.Params {
+				p := &q.Params[paramIndex]
+				stack[n] = byte(p.Kind)
+				if p.Bool {
+					stack[n+1] = 1
+				}
+				binary.LittleEndian.PutUint64(stack[n+8:n+16], uint64(len(p.Bytes)))
+				n += 16
+				n += copy(stack[n:], p.Bytes)
+			}
+			if typed {
+				binary.LittleEndian.PutUint64(stack[n:n+8], uint64(len(q.ParamTypes)))
+				n += 8
+				for _, parameterType := range q.ParamTypes {
+					stack[n] = byte(parameterType)
+					n++
+				}
+			}
+		}
+		return replication.Digest(sha256.Sum256(stack[:n]))
+	}
+	return replicatedSQLTransactionRequestDigestStream(queries, domain, typed)
+}
+
+func replicatedSQLTransactionRequestDigestStream(
+	queries []Query,
+	domain []byte,
+	typed bool,
+) replication.Digest {
+	ws := requestDigestStreamPool.Get().(*requestDigestStreamWorkspace)
+	h := ws.hasher
+	h.Reset()
+	n := 0
+	flush := func() {
+		if n > 0 {
+			_, _ = h.Write(ws.buf[:n])
+			n = 0
+		}
+	}
+	writeBytes := func(p []byte) {
+		if len(p) == 0 {
+			return
+		}
+		if len(p) <= len(ws.buf)-n {
+			n += copy(ws.buf[n:], p)
+			return
+		}
+		flush()
+		if len(p) >= len(ws.buf) {
+			_, _ = h.Write(p)
+			return
+		}
+		n = copy(ws.buf[:], p)
+	}
+	writeU64 := func(v uint64) {
+		if len(ws.buf)-n < 8 {
+			flush()
+		}
+		binary.LittleEndian.PutUint64(ws.buf[n:n+8], v)
+		n += 8
+	}
+	writeHeader16 := func(b0, b1 byte, v uint64) {
+		if len(ws.buf)-n < 16 {
+			flush()
+		}
+		ws.buf[n] = b0
+		ws.buf[n+1] = b1
+		clear(ws.buf[n+2 : n+8])
+		binary.LittleEndian.PutUint64(ws.buf[n+8:n+16], v)
+		n += 16
+	}
+	writeBytes(domain)
+	writeU64(uint64(len(queries)))
+	for queryIndex := range queries {
+		q := &queries[queryIndex]
+		writeHeader16(byte(q.Class), 0, uint64(len(q.SQL)))
+		writeBytes(byteview.Bytes(q.SQL))
+		writeU64(uint64(len(q.Params)))
+		for paramIndex := range q.Params {
+			p := &q.Params[paramIndex]
+			var b1 byte
+			if p.Bool {
+				b1 = 1
+			}
+			writeHeader16(byte(p.Kind), b1, uint64(len(p.Bytes)))
+			writeBytes(p.Bytes)
+		}
+		if typed {
+			writeU64(uint64(len(q.ParamTypes)))
+			for _, parameterType := range q.ParamTypes {
+				if n == len(ws.buf) {
+					flush()
+				}
+				ws.buf[n] = byte(parameterType)
+				n++
 			}
 		}
 	}
-	var digest replication.Digest
-	hasher.Sum(digest[:0])
+	flush()
+	h.Sum(ws.digest[:0])
+	digest := ws.digest
+	h.Reset()
+	requestDigestStreamPool.Put(ws)
 	return digest
 }
 
@@ -259,6 +387,21 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 	data *ReplicatedExecutor,
 	preimageMode replicatedSQLPreimageMode,
 ) (targets []ReplicatedTransactionTarget, handled bool, err error) {
+	return executor.planReplicatedSQLTransactionPrepared(
+		ctx, snapshot, queries, profile, data, preimageMode, false, nil,
+	)
+}
+
+func (executor *Executor) planReplicatedSQLTransactionPrepared(
+	ctx context.Context,
+	snapshot *Snapshot,
+	queries []Query,
+	profile Profile,
+	data *ReplicatedExecutor,
+	preimageMode replicatedSQLPreimageMode,
+	typedValidated bool,
+	outSinglePrepared **PreparedPlan,
+) (targets []ReplicatedTransactionTarget, handled bool, err error) {
 	if executor == nil || snapshot == nil ||
 		len(queries) == 0 {
 		return nil, false, nil
@@ -315,8 +458,10 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 	replicatedCount := 0
 	var encodedFlatBytes uint64
 	for index := range queries {
-		if err := validateTypedQuery(ctx, &queries[index]); err != nil {
-			return nil, false, err
+		if !typedValidated {
+			if err := validateTypedQuery(ctx, &queries[index]); err != nil {
+				return nil, false, err
+			}
 		}
 		var args []any
 		var err error
@@ -333,6 +478,9 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 		prepared, err := snapshot.Prepare(ctx, queries[index].SQL)
 		if err != nil {
 			return nil, false, err
+		}
+		if len(queries) == 1 && outSinglePrepared != nil {
+			*outSinglePrepared = prepared
 		}
 		if prepared.statement.Kind == sqlast.KindSelect {
 			return nil, false, ErrExecRequiresMutation
@@ -454,8 +602,9 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 		var conflictParameterTypes []query.ParameterType
 		if (hasComputedUpdateAssignments(&prepared.statement) && len(statements[index].int64Delta) == 0) ||
 			hasConflictExpressions(&prepared.statement) {
-			parameterTypes, typeErr := postgresQueryParameterTypes(
-				queries[index].ParamTypes, prepared.params,
+			var paramTypesBuf [maxCachedTypedValidationParams]query.ParameterType
+			parameterTypes, typeErr := resolveQueryParameterTypesInto(
+				paramTypesBuf[:0], queries[index].ParamTypes, prepared.params,
 			)
 			if typeErr != nil {
 				return nil, true, typeErr
@@ -1803,7 +1952,7 @@ func (s *replicatedSQLTargetSlab) allocBatchSlice() []replication.RelationMutati
 	if s != nil && len(s.batches) < cap(s.batches) {
 		start := len(s.batches)
 		s.batches = s.batches[:start+1]
-		return s.batches[start:start : start+1]
+		return s.batches[start : start : start+1]
 	}
 	return make([]replication.RelationMutationBatch, 0, 1)
 }

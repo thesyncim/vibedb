@@ -55,13 +55,14 @@ func (executor *DurableSQLRequestExecutor) PrepareDirect(ctx context.Context, ke
 	if err = validateQueryBatchAdmission(queries, profile); err != nil {
 		return nil, err
 	}
-	if err = validateTypedQueries(ctx, queries); err != nil {
+	if err = validateTypedQueriesSemantic(ctx, queries); err != nil {
 		return nil, err
 	}
 	opctx, cancel := tightenTimeout(ctx, profile.GlobalDeadline)
 	defer cancel()
 	var lease catalogLease
 	var targets []ReplicatedTransactionTarget
+	var singlePrepared *PreparedPlan
 	var handled bool
 	refreshedMiss := false
 	for {
@@ -73,13 +74,16 @@ func (executor *DurableSQLRequestExecutor) PrepareDirect(ctx context.Context, ke
 			lease.release()
 			return nil, ErrNoCatalog
 		}
-		targets, handled, err = executor.planner.planReplicatedSQLTransactionWithDataMode(
+		singlePrepared = nil
+		targets, handled, err = executor.planner.planReplicatedSQLTransactionPrepared(
 			opctx, lease.snapshot, queries, profile, executor.data,
-			replicatedSQLCommittedLeaderPreimage,
+			replicatedSQLCommittedLeaderPreimage, true, &singlePrepared,
 		)
 		if errors.Is(err, errPreparedDirectFallback) {
-			targets, handled, err = executor.planner.planReplicatedSQLTransactionWithData(
+			singlePrepared = nil
+			targets, handled, err = executor.planner.planReplicatedSQLTransactionPrepared(
 				opctx, lease.snapshot, queries, profile, executor.data,
+				replicatedSQLLinearizablePreimage, true, &singlePrepared,
 			)
 		}
 		if provesCatalogBehind(err) {
@@ -108,7 +112,7 @@ func (executor *DurableSQLRequestExecutor) PrepareDirect(ctx context.Context, ke
 	if err != nil {
 		return nil, err
 	}
-	if !handled || !preparedDirectEligibleWithSnapshot(lease.snapshot, queries, targets) {
+	if !handled || !preparedDirectEligibleWithPlan(lease.snapshot, singlePrepared, queries, targets) {
 		return nil, ErrDurableSQLDirectIneligible
 	}
 	if contextErr := context.Cause(opctx); contextErr != nil {
@@ -121,19 +125,8 @@ func preparedDirectEligible(queries []Query, targets []ReplicatedTransactionTarg
 	return preparedDirectEligibleWithSnapshot(nil, queries, targets)
 }
 
-func preparedDirectEligibleWithSnapshot(snapshot *Snapshot, queries []Query, targets []ReplicatedTransactionTarget) bool {
-	if directSQLMutationEligible(queries, targets) {
-		return true
-	}
-	// Only an exact primary-key equality UPDATE (no scan, ORDER BY, LIMIT, or
-	// RETURNING) has a single-row preimage guard covering its complete read set.
-	// Do not extend this to scans, multi-key reads or a missing preimage:
-	// omitted keys need absence guards, and PutPresent is not an absence guard.
-	if len(queries) != 1 || !preparedDirectFullRowGuard(targets) {
-		return false
-	}
-	statement, err := sqlast.ParseStatement(queries[0].SQL)
-	if err != nil || statement.Kind != sqlast.KindUpdate || statement.Update == nil ||
+func computePreparedDirectUpdateExactPK(snapshot *Snapshot, statement *sqlast.Statement) bool {
+	if statement == nil || statement.Kind != sqlast.KindUpdate || statement.Update == nil ||
 		statement.Update.Returning != nil || len(statement.Update.OrderBy) != 0 ||
 		statement.Update.Limit != nil {
 		return false
@@ -150,6 +143,75 @@ func preparedDirectEligibleWithSnapshot(snapshot *Snapshot, queries []Query, tar
 		return false
 	}
 	return replicatedSQLExactPrimaryFilter(statement.Update.Filter, profile.PrimaryKey)
+}
+
+func directSQLMutationEligibleWithPlan(
+	snapshot *Snapshot,
+	prepared *PreparedPlan,
+	queries []Query,
+	targets []ReplicatedTransactionTarget,
+) bool {
+	if len(queries) != 1 || len(targets) != 1 || len(targets[0].Batches) != 1 {
+		return false
+	}
+	mutations := targets[0].Batches[0].Mutations
+	if len(mutations) == 0 {
+		return false
+	}
+	for index := range mutations {
+		switch mutations[index].Kind {
+		case replication.MutationPut, replication.MutationPutAbsentOrEqual,
+			replication.MutationDelete, replication.MutationPutAbsent, replication.MutationPutIfAbsent,
+			replication.MutationPutConflict, replication.MutationJSONInt64Delta:
+		default:
+			return false
+		}
+	}
+	if !containsFoldASCII(queries[0].SQL, "SELECT") && !containsFoldASCII(queries[0].SQL, "RETURNING") {
+		return true
+	}
+	if prepared != nil {
+		return !prepared.directMutationDisallowedInsert
+	}
+	if snapshot != nil && len(queries[0].SQL) <= maxCachedSQLBytes {
+		if cached, _ := snapshot.cachedPreparedPlan(queries[0].SQL); cached != nil {
+			return !cached.directMutationDisallowedInsert
+		}
+	}
+	return directSQLMutationEligible(queries, targets)
+}
+
+func preparedDirectEligibleWithSnapshot(snapshot *Snapshot, queries []Query, targets []ReplicatedTransactionTarget) bool {
+	return preparedDirectEligibleWithPlan(snapshot, nil, queries, targets)
+}
+
+func preparedDirectEligibleWithPlan(snapshot *Snapshot, prepared *PreparedPlan, queries []Query, targets []ReplicatedTransactionTarget) bool {
+	if directSQLMutationEligibleWithPlan(snapshot, prepared, queries, targets) {
+		return true
+	}
+	// Only an exact primary-key equality UPDATE (no scan, ORDER BY, LIMIT, or
+	// RETURNING) has a single-row preimage guard covering its complete read set.
+	// Do not extend this to scans, multi-key reads or a missing preimage:
+	// omitted keys need absence guards, and PutPresent is not an absence guard.
+	if len(queries) != 1 || !preparedDirectFullRowGuard(targets) {
+		return false
+	}
+	if prepared != nil && snapshot != nil && prepared.generation == snapshot.Generation() {
+		return prepared.preparedDirectUpdateExactPK
+	}
+	if snapshot != nil && len(queries[0].SQL) <= maxCachedSQLBytes {
+		if cached, _ := snapshot.cachedPreparedPlan(queries[0].SQL); cached != nil {
+			return cached.preparedDirectUpdateExactPK
+		}
+		if compiled, err := snapshot.Prepare(context.Background(), queries[0].SQL); err == nil {
+			return compiled.preparedDirectUpdateExactPK
+		}
+	}
+	statement, err := sqlast.ParseStatement(queries[0].SQL)
+	if err != nil {
+		return false
+	}
+	return computePreparedDirectUpdateExactPK(snapshot, statement)
 }
 
 func preparedDirectFullRowGuard(targets []ReplicatedTransactionTarget) bool {

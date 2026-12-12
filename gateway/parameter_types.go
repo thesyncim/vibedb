@@ -3,6 +3,10 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"hash/maphash"
+	"slices"
+	"strings"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -11,9 +15,26 @@ import (
 )
 
 const (
-	maxGatewaySQLParameters      = 1 << 16
-	maxGatewaySQLBatchStatements = 10_000_000
-	maxGatewaySQLBatchBytes      = uint64(1 << 30)
+	maxGatewaySQLParameters          = 1 << 16
+	maxGatewaySQLBatchStatements     = 10_000_000
+	maxGatewaySQLBatchBytes          = uint64(1 << 30)
+	typedQueryValidationCacheSlots   = 1024
+	maxCachedTypedValidationSQLBytes = 4 << 10
+	maxCachedTypedValidationParams   = 64
+)
+
+// cachedTypedQueryValidation records a catalog-independent semantic validation
+// proof for a bounded (SQL, ParamTypes) pair. Transport parameter validation
+// (values, kinds, lengths) still runs on every invocation before consultation.
+type cachedTypedQueryValidation struct {
+	hash       uint64
+	sql        string
+	paramTypes []sqldriver.ParamType
+}
+
+var (
+	typedQueryValidationHashSeed = maphash.MakeSeed()
+	typedQueryValidationCache    [typedQueryValidationCacheSlots]atomic.Pointer[cachedTypedQueryValidation]
 )
 
 func validateQueryBatchAdmission(queries []Query, profile Profile) error {
@@ -85,6 +106,18 @@ func validateQueryBatchPhysicalAdmission(
 func validateTypedQueries(ctx context.Context, queries []Query) error {
 	for index := range queries {
 		if err := validateTypedQuery(ctx, &queries[index]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateTypedQueriesSemantic runs only the semantic portion of typed-query
+// validation for callers that already validated transport metadata via
+// validateQueryBatchAdmission or validateSQLParameterTypes.
+func validateTypedQueriesSemantic(ctx context.Context, queries []Query) error {
+	for index := range queries {
+		if err := validateTypedQuerySemantic(ctx, &queries[index]); err != nil {
 			return err
 		}
 	}
@@ -164,6 +197,125 @@ func validateSQLParameterTypes(
 	return nil
 }
 
+func typedQueryValidationHash(sqlText string, paramTypes []sqldriver.ParamType) uint64 {
+	var h maphash.Hash
+	h.SetSeed(typedQueryValidationHashSeed)
+	_, _ = h.WriteString(sqlText)
+	_ = h.WriteByte(0)
+	var buf [maxCachedTypedValidationParams]byte
+	for i, pt := range paramTypes {
+		buf[i] = byte(pt)
+	}
+	_, _ = h.Write(buf[:len(paramTypes)])
+	return h.Sum64()
+}
+
+func lookupTypedQueryValidationCache(sqlText string, paramTypes []sqldriver.ParamType) (uint64, bool, bool) {
+	if len(sqlText) > maxCachedTypedValidationSQLBytes || len(paramTypes) > maxCachedTypedValidationParams {
+		return 0, false, false
+	}
+	sum := typedQueryValidationHash(sqlText, paramTypes)
+	entry := typedQueryValidationCache[sum&(typedQueryValidationCacheSlots-1)].Load()
+	if entry != nil && entry.hash == sum && entry.sql == sqlText &&
+		slices.Equal(entry.paramTypes, paramTypes) {
+		return sum, true, true
+	}
+	return sum, true, false
+}
+
+func storeTypedQueryValidationCache(sum uint64, sqlText string, paramTypes []sqldriver.ParamType) {
+	slot := &typedQueryValidationCache[sum&(typedQueryValidationCacheSlots-1)]
+	if current := slot.Load(); current != nil && current.hash == sum &&
+		current.sql == sqlText && slices.Equal(current.paramTypes, paramTypes) {
+		return
+	}
+	slot.Store(&cachedTypedQueryValidation{
+		hash:       sum,
+		sql:        strings.Clone(sqlText),
+		paramTypes: slices.Clone(paramTypes),
+	})
+}
+
+func resolveQueryParameterTypesInto(
+	dst []query.ParameterType,
+	parameterTypes []sqldriver.ParamType,
+	params int,
+) ([]query.ParameterType, error) {
+	if len(parameterTypes) == 0 {
+		return nil, nil
+	}
+	if len(parameterTypes) > params {
+		return nil, fmt.Errorf(
+			"gateway: %d parameter type hints exceed %d placeholders",
+			len(parameterTypes), params,
+		)
+	}
+	hasType := false
+	for _, parameterType := range parameterTypes {
+		if parameterType >= sqldriver.ParamTypeInvalid {
+			return nil, fmt.Errorf(
+				"gateway: invalid parameter type hint %d", parameterType,
+			)
+		}
+		hasType = hasType || parameterType != sqldriver.ParamTypeUnspecified
+	}
+	if !hasType {
+		return nil, nil
+	}
+	if cap(dst) < len(parameterTypes) {
+		dst = make([]query.ParameterType, len(parameterTypes))
+	} else {
+		dst = dst[:len(parameterTypes)]
+	}
+	for index, parameterType := range parameterTypes {
+		switch parameterType {
+		case sqldriver.ParamTypeBool:
+			dst[index] = query.ParameterTypeBool
+		case sqldriver.ParamTypeText:
+			dst[index] = query.ParameterTypeText
+		case sqldriver.ParamTypeVarchar:
+			dst[index] = query.ParameterTypeVarchar
+		case sqldriver.ParamTypeName:
+			dst[index] = query.ParameterTypeName
+		case sqldriver.ParamTypeBPChar:
+			dst[index] = query.ParameterTypeBPChar
+		case sqldriver.ParamTypeOther:
+			dst[index] = query.ParameterTypeOther
+		default:
+			dst[index] = query.ParameterTypeUnspecified
+		}
+	}
+	return dst, nil
+}
+
+func checkTypedWriteDocumentParameters(parsed *sqlast.Statement, paramTypes []sqldriver.ParamType) error {
+	checkOp := func(op sqlast.Operand) error {
+		if op.Kind == sqlast.OperandParam && op.Ordinal < len(paramTypes) &&
+			paramTypes[op.Ordinal] != sqldriver.ParamTypeUnspecified {
+			return fmt.Errorf(
+				"%w: whole-document parameter %d has scalar SQL type %s",
+				ErrPlanParameters, op.Ordinal+1, paramTypes[op.Ordinal],
+			)
+		}
+		return nil
+	}
+	if parsed.Kind == sqlast.KindInsert && parsed.Insert != nil && len(parsed.Insert.Columns) == 0 {
+		for i := range parsed.Insert.Rows {
+			for j := range parsed.Insert.Rows[i].Values {
+				if err := checkOp(parsed.Insert.Rows[i].Values[j]); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if parsed.Kind == sqlast.KindUpdate && parsed.Update != nil && len(parsed.Update.Assignments) == 0 {
+		if err := checkOp(parsed.Update.Doc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // validateTypedQuery performs the optional typed path's complete semantic
 // preparation before routing, durable staging, or hashing can make the request
 // externally observable. Nil metadata returns immediately and preserves the
@@ -174,6 +326,22 @@ func validateTypedQuery(ctx context.Context, candidate *Query) error {
 	}
 	if err := validateSQLParameterTypes(candidate.Params, candidate.ParamTypes); err != nil {
 		return err
+	}
+	return validateTypedQuerySemantic(ctx, candidate)
+}
+
+func validateTypedQuerySemantic(ctx context.Context, candidate *Query) error {
+	if candidate == nil || len(candidate.ParamTypes) == 0 {
+		return nil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	sum, cacheable, hit := lookupTypedQueryValidationCache(candidate.SQL, candidate.ParamTypes)
+	if hit {
+		return nil
 	}
 
 	var parser sqlast.Parser
@@ -190,8 +358,9 @@ func validateTypedQuery(ctx context.Context, candidate *Query) error {
 			ErrPlanParameters, parsed.Params(), len(candidate.Params),
 		)
 	}
-	parameterTypes, err := postgresQueryParameterTypes(
-		candidate.ParamTypes, parsed.Params(),
+	var paramTypesBuf [maxCachedTypedValidationParams]query.ParameterType
+	parameterTypes, err := resolveQueryParameterTypesInto(
+		paramTypesBuf[:0], candidate.ParamTypes, parsed.Params(),
 	)
 	if err != nil {
 		return err
@@ -204,6 +373,9 @@ func validateTypedQuery(ctx context.Context, candidate *Query) error {
 			return err
 		}
 		statement.Release()
+		if cacheable {
+			storeTypedQueryValidationCache(sum, candidate.SQL, candidate.ParamTypes)
+		}
 		return nil
 	}
 	if parsed.Kind != sqlast.KindInsert && parsed.Kind != sqlast.KindUpdate &&
@@ -213,20 +385,17 @@ func validateTypedQuery(ctx context.Context, candidate *Query) error {
 			ErrPlanParameters, parsed.Kind,
 		)
 	}
-	for index := range postgresWriteDocumentParameters(&parsed) {
-		if index < len(candidate.ParamTypes) &&
-			candidate.ParamTypes[index] != sqldriver.ParamTypeUnspecified {
-			return fmt.Errorf(
-				"%w: whole-document parameter %d has scalar SQL type %s",
-				ErrPlanParameters, index+1, candidate.ParamTypes[index],
-			)
-		}
+	if err := checkTypedWriteDocumentParameters(&parsed, candidate.ParamTypes); err != nil {
+		return err
 	}
 	// Conflict columns require the live catalog to diagnose ambiguous bare
 	// names. Replicated mutation planning compiles and validates typed bindings
 	// immediately after catalog preparation, before routing or dispatch.
 	if parsed.Kind == sqlast.KindInsert && parsed.Insert != nil &&
 		parsed.Insert.OnConflictUpdate != nil {
+		if cacheable {
+			storeTypedQueryValidationCache(sum, candidate.SQL, candidate.ParamTypes)
+		}
 		return nil
 	}
 	statement, err := query.PrepareParsedDMLWithParameterTypes(
@@ -236,5 +405,8 @@ func validateTypedQuery(ctx context.Context, candidate *Query) error {
 		return err
 	}
 	statement.Release()
+	if cacheable {
+		storeTypedQueryValidationCache(sum, candidate.SQL, candidate.ParamTypes)
+	}
 	return nil
 }

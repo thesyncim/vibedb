@@ -37,7 +37,16 @@ const (
 	maxRetainedResolvedTxns                  = 4096
 	// Leave headroom below replication.MaxCommandBytes for command headers,
 	// transaction control metadata, relation batch headers, and checksum.
-	maxTargetBatchEstimatedBytes = replication.MaxCommandBytes - (64 << 10)
+	maxTargetBatchEstimatedBytes      = replication.MaxCommandBytes - (64 << 10)
+	defaultParticipantMVCCRetention   = 5 * time.Minute
+	defaultParticipantTxnReadMaxAge   = 5 * time.Minute
+	participantKeyCompactMinSlots     = 4096
+	participantTxnReadsCompactMinSize = 4096
+	maxParticipantScanSQLCacheEntries = 1024
+	txnReadLogLinearThreshold         = 16
+	txnReadLogMaxPoolEntries          = 128
+	txnReadLogMaxPoolKeyBytes         = 8 << 10
+	txnReadLogMaxPoolIndex            = 64
 )
 
 // ReplicatedShardParticipantStoreOptions configures a live RF3 shardservice RPC
@@ -101,6 +110,8 @@ type ReplicatedShardParticipantStore struct {
 	maxScanRows   int
 	maxScanBytes  int64
 	instanceSalt  [16]byte
+	txnReadMaxAge time.Duration
+	nowFn         func() time.Time
 	catalogIndex  atomic.Pointer[replicatedParticipantCatalogIndex]
 	beforePropose atomic.Pointer[participantProposeHook]
 
@@ -142,10 +153,143 @@ type replicatedStagedTxn struct {
 }
 
 type observedKeySnapshot struct {
-	found      bool
 	length     uint64
 	hash       [32]byte
+	found      bool
 	scalarKind replicatedKeyKind
+}
+
+type txnReadEntry struct {
+	keyOff uint32
+	keyLen uint32
+	obs    observedKeySnapshot
+}
+
+// txnReadLog stores one transaction's observed key snapshots on a shard group
+// in a pooled flat slice + byte arena. Small OLTP transactions (<= 16 keys)
+// avoid map allocations and per-read string conversions completely; larger
+// transactions lazily materialize an O(1) lookup index.
+type txnReadLog struct {
+	entries    []txnReadEntry
+	keyBuf     []byte
+	index      map[string]uint32
+	lastAccess int64
+}
+
+var txnReadLogPool = sync.Pool{
+	New: func() any {
+		return &txnReadLog{
+			entries: make([]txnReadEntry, 0, 8),
+			keyBuf:  make([]byte, 0, 256),
+		}
+	},
+}
+
+func acquireTxnReadLog() *txnReadLog {
+	log := txnReadLogPool.Get().(*txnReadLog)
+	log.entries = log.entries[:0]
+	log.keyBuf = log.keyBuf[:0]
+	if log.index != nil {
+		clear(log.index)
+	}
+	log.lastAccess = 0
+	return log
+}
+
+func releaseTxnReadLog(log *txnReadLog) {
+	if log == nil {
+		return
+	}
+	if cap(log.entries) > txnReadLogMaxPoolEntries {
+		log.entries = nil
+	} else {
+		log.entries = log.entries[:0]
+	}
+	if cap(log.keyBuf) > txnReadLogMaxPoolKeyBytes {
+		log.keyBuf = nil
+	} else {
+		log.keyBuf = log.keyBuf[:0]
+	}
+	if log.index != nil {
+		if len(log.index) > txnReadLogMaxPoolIndex {
+			log.index = nil
+		} else {
+			clear(log.index)
+		}
+	}
+	log.lastAccess = 0
+	txnReadLogPool.Put(log)
+}
+
+func (l *txnReadLog) len() int {
+	if l == nil {
+		return 0
+	}
+	return len(l.entries)
+}
+
+func (l *txnReadLog) lookup(key []byte) (observedKeySnapshot, bool) {
+	if l == nil || len(l.entries) == 0 {
+		return observedKeySnapshot{}, false
+	}
+	if l.index != nil {
+		if idx, ok := l.index[string(key)]; ok {
+			return l.entries[idx].obs, true
+		}
+		return observedKeySnapshot{}, false
+	}
+	for i := range l.entries {
+		e := &l.entries[i]
+		if int(e.keyLen) == len(key) &&
+			bytes.Equal(l.keyBuf[e.keyOff:e.keyOff+e.keyLen], key) {
+			return e.obs, true
+		}
+	}
+	return observedKeySnapshot{}, false
+}
+
+func (l *txnReadLog) record(key []byte, found bool, val []byte, scalarKind replicatedKeyKind, nowNano int64) {
+	l.lastAccess = nowNano
+	if _, exists := l.lookup(key); exists {
+		return
+	}
+	off := uint32(len(l.keyBuf))
+	l.keyBuf = append(l.keyBuf, key...)
+	idx := uint32(len(l.entries))
+	l.entries = append(l.entries, txnReadEntry{
+		keyOff: off,
+		keyLen: uint32(len(key)),
+		obs:    makeObservedKeySnapshot(found, val, scalarKind),
+	})
+	if l.index != nil {
+		l.index[string(key)] = idx
+	} else if len(l.entries) > txnReadLogLinearThreshold {
+		l.index = make(map[string]uint32, len(l.entries)*2)
+		for i := range l.entries {
+			e := &l.entries[i]
+			l.index[string(l.keyBuf[e.keyOff:e.keyOff+e.keyLen])] = uint32(i)
+		}
+	}
+}
+
+func (l *txnReadLog) clonePooled() *txnReadLog {
+	if l == nil || len(l.entries) == 0 {
+		return nil
+	}
+	dst := acquireTxnReadLog()
+	dst.entries = append(dst.entries[:0], l.entries...)
+	dst.keyBuf = append(dst.keyBuf[:0], l.keyBuf...)
+	dst.lastAccess = l.lastAccess
+	if len(dst.entries) > txnReadLogLinearThreshold {
+		if dst.index == nil {
+			dst.index = make(map[string]uint32, len(dst.entries)*2)
+		}
+		for i := range dst.entries {
+			e := &dst.entries[i]
+			dst.index[string(dst.keyBuf[e.keyOff:e.keyOff+e.keyLen])] = uint32(i)
+		}
+	}
+	return dst
 }
 
 func makeObservedKeySnapshot(found bool, val []byte, scalarKind replicatedKeyKind) observedKeySnapshot {
@@ -178,69 +322,113 @@ func (o observedKeySnapshot) canUseDigestCheck() bool {
 }
 
 type replicatedParticipantGroup struct {
-	mu            sync.RWMutex
-	keyIdx        map[string]uint32
-	keyStates     []replicatedMVCCKeyState
-	freeKeySlots  []uint32
-	stagedTxns    map[uint64]*replicatedStagedTxn
-	txnReads      map[uint64]map[string]observedKeySnapshot
-	resolvedTxns  map[uint64]bool
-	resolvedRing  [maxRetainedResolvedTxns]uint64
-	resolvedHead  int
-	resolvedCount int
-	gcCounter     uint64
+	mu                sync.RWMutex
+	keyIdx            map[string]uint32
+	keyStates         []replicatedMVCCKeyState
+	freeKeySlots      []uint32
+	keyIdxHighWater   int
+	stagedTxns        map[uint64]*replicatedStagedTxn
+	txnReads          map[uint64]*txnReadLog
+	txnReadsHighWater int
+	resolvedTxns      map[uint64]bool
+	resolvedRing      [maxRetainedResolvedTxns]uint64
+	resolvedHead      int
+	resolvedCount     int
+	gcCounter         uint64
 }
 
-func (g *replicatedParticipantGroup) recordTxnReadLocked(txnID uint64, key []byte, found bool, val []byte, scalarKind replicatedKeyKind) {
+func (g *replicatedParticipantGroup) recordTxnReadLocked(txnID uint64, key []byte, found bool, val []byte, scalarKind replicatedKeyKind, nowNano int64) {
 	if txnID == 0 {
 		return
 	}
 	if g.txnReads == nil {
-		g.txnReads = make(map[uint64]map[string]observedKeySnapshot)
+		g.txnReads = make(map[uint64]*txnReadLog)
 	}
 	reads := g.txnReads[txnID]
 	if reads == nil {
-		reads = make(map[string]observedKeySnapshot)
+		reads = acquireTxnReadLog()
 		g.txnReads[txnID] = reads
+		if len(g.txnReads) > g.txnReadsHighWater {
+			g.txnReadsHighWater = len(g.txnReads)
+		}
 	}
-	kstr := string(key)
-	if _, exists := reads[kstr]; !exists {
-		reads[kstr] = makeObservedKeySnapshot(found, val, scalarKind)
-	}
+	reads.record(key, found, val, scalarKind, nowNano)
 }
 
 func (g *replicatedParticipantGroup) txnReadLocked(txnID uint64, key []byte) (observedKeySnapshot, bool) {
 	if txnID == 0 || g.txnReads == nil {
 		return observedKeySnapshot{}, false
 	}
-	reads := g.txnReads[txnID]
-	if reads == nil {
-		return observedKeySnapshot{}, false
-	}
-	obs, ok := reads[string(key)]
-	return obs, ok
+	return g.txnReads[txnID].lookup(key)
 }
 
-func (g *replicatedParticipantGroup) snapshotTxnReadsLocked(txnID uint64) map[string]observedKeySnapshot {
+// takeTxnReadsLocked detaches and hands off txnID's pooled read log directly
+// without cloning. Caller owns the returned *txnReadLog and must release it
+// via releaseTxnReadLog.
+func (g *replicatedParticipantGroup) takeTxnReadsLocked(txnID uint64) *txnReadLog {
 	if txnID == 0 || g.txnReads == nil {
 		return nil
 	}
-	reads := g.txnReads[txnID]
-	if len(reads) == 0 {
+	reads, ok := g.txnReads[txnID]
+	if !ok {
 		return nil
 	}
-	cloned := make(map[string]observedKeySnapshot, len(reads))
-	for k, v := range reads {
-		cloned[k] = v
+	delete(g.txnReads, txnID)
+	if reads.len() == 0 {
+		releaseTxnReadLog(reads)
+		return nil
 	}
-	return cloned
+	return reads
+}
+
+// cloneTxnReadsLocked copies txnID's read log into a pooled *txnReadLog while
+// keeping g.txnReads[txnID] intact (used by 2PC StageIntents before ValidateReads).
+func (g *replicatedParticipantGroup) cloneTxnReadsLocked(txnID uint64) *txnReadLog {
+	if txnID == 0 || g.txnReads == nil {
+		return nil
+	}
+	return g.txnReads[txnID].clonePooled()
 }
 
 func (g *replicatedParticipantGroup) clearTxnReadsLocked(txnID uint64) {
 	if txnID == 0 || g.txnReads == nil {
 		return
 	}
-	delete(g.txnReads, txnID)
+	if reads, ok := g.txnReads[txnID]; ok {
+		delete(g.txnReads, txnID)
+		releaseTxnReadLog(reads)
+	}
+}
+
+func (g *replicatedParticipantGroup) sweepStaleTxnReadsLocked(cutoffNano int64) int {
+	if len(g.txnReads) == 0 {
+		return 0
+	}
+	swept := 0
+	for txnID, reads := range g.txnReads {
+		if _, staged := g.stagedTxns[txnID]; staged {
+			continue
+		}
+		if reads == nil || reads.lastAccess <= cutoffNano {
+			delete(g.txnReads, txnID)
+			releaseTxnReadLog(reads)
+			swept++
+		}
+	}
+	if g.txnReadsHighWater > participantTxnReadsCompactMinSize && len(g.txnReads)*4 < g.txnReadsHighWater {
+		if len(g.txnReads) == 0 {
+			g.txnReads = nil
+			g.txnReadsHighWater = 0
+		} else {
+			next := make(map[uint64]*txnReadLog, max(len(g.txnReads)*2, 64))
+			for txnID, reads := range g.txnReads {
+				next[txnID] = reads
+			}
+			g.txnReads = next
+			g.txnReadsHighWater = len(next)
+		}
+	}
+	return swept
 }
 
 func (g *replicatedParticipantGroup) lookupKey(key []byte) *replicatedMVCCKeyState {
@@ -264,6 +452,9 @@ func (g *replicatedParticipantGroup) getOrCreateKey(key []byte) *replicatedMVCCK
 		g.keyStates = append(g.keyStates, replicatedMVCCKeyState{})
 	}
 	g.keyIdx[string(key)] = idx
+	if len(g.keyIdx) > g.keyIdxHighWater {
+		g.keyIdxHighWater = len(g.keyIdx)
+	}
 	return &g.keyStates[idx]
 }
 
@@ -271,6 +462,40 @@ func (g *replicatedParticipantGroup) deleteKeyLocked(kstr string, idx uint32) {
 	delete(g.keyIdx, kstr)
 	g.keyStates[idx] = replicatedMVCCKeyState{}
 	g.freeKeySlots = append(g.freeKeySlots, idx)
+}
+
+// maybeCompactKeyStatesLocked shrinks g.keyStates, g.freeKeySlots, and g.keyIdx
+// after a traffic burst whenever live occupancy drops below 25% of high-water
+// above participantKeyCompactMinSlots. Must only be called while holding g.mu.Lock
+// and when no *replicatedMVCCKeyState pointers are retained across the call.
+func (g *replicatedParticipantGroup) maybeCompactKeyStatesLocked() bool {
+	live := len(g.keyIdx)
+	highWater := max(cap(g.keyStates), g.keyIdxHighWater)
+	if highWater <= participantKeyCompactMinSlots || live*4 >= highWater {
+		if len(g.freeKeySlots) == 0 && cap(g.freeKeySlots) > participantKeyCompactMinSlots {
+			g.freeKeySlots = nil
+		}
+		return false
+	}
+	if live == 0 {
+		g.keyStates = nil
+		g.freeKeySlots = nil
+		g.keyIdx = make(map[string]uint32)
+		g.keyIdxHighWater = 0
+		return true
+	}
+	newCap := max(live*2, 64)
+	newStates := make([]replicatedMVCCKeyState, 0, newCap)
+	newIdx := make(map[string]uint32, newCap)
+	for kstr, oldIdx := range g.keyIdx {
+		newIdx[kstr] = uint32(len(newStates))
+		newStates = append(newStates, g.keyStates[oldIdx])
+	}
+	g.keyStates = newStates
+	g.freeKeySlots = nil
+	g.keyIdx = newIdx
+	g.keyIdxHighWater = len(newStates)
+	return true
 }
 
 // NewReplicatedShardParticipantStore constructs a live RF3 shardservice RPC
@@ -335,6 +560,20 @@ func (s *ReplicatedShardParticipantStore) getOrCreateGroup(groupID uint64) *repl
 	return g
 }
 
+func (s *ReplicatedShardParticipantStore) nowNano() int64 {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn().UnixNano()
+	}
+	return time.Now().UnixNano()
+}
+
+func (s *ReplicatedShardParticipantStore) effectiveTxnReadMaxAge() time.Duration {
+	if s != nil && s.txnReadMaxAge > 0 {
+		return s.txnReadMaxAge
+	}
+	return defaultParticipantTxnReadMaxAge
+}
+
 func (s *ReplicatedShardParticipantStore) cachedScanSQL(table, pkCol string) string {
 	key := scanSQLKey{table: table, pkCol: pkCol}
 	s.mu.RLock()
@@ -347,8 +586,16 @@ func (s *ReplicatedShardParticipantStore) cachedScanSQL(table, pkCol string) str
 	s.mu.RUnlock()
 	q := "SELECT " + pkCol + " FROM " + table
 	s.mu.Lock()
-	if s.scanSQLCache == nil {
-		s.scanSQLCache = make(map[scanSQLKey]string, 8)
+	if s.scanSQLCache != nil {
+		if existing, ok := s.scanSQLCache[key]; ok {
+			s.mu.Unlock()
+			return existing
+		}
+	}
+	if s.scanSQLCache == nil || len(s.scanSQLCache) >= maxParticipantScanSQLCacheEntries {
+		// Reallocate on overflow so dropped/split tables never retain unbounded
+		// SQL strings or oversized map bucket arrays.
+		s.scanSQLCache = make(map[scanSQLKey]string, 16)
 	}
 	s.scanSQLCache[key] = q
 	s.mu.Unlock()
@@ -750,8 +997,12 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 		return distributedtxn.ParticipantReadResult{}, err
 	}
 
+	nowNano := s.nowNano()
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer func() {
+		s.maybeAmortizedGCLocked(g)
+		g.mu.Unlock()
+	}()
 	ks := g.getOrCreateKey(key)
 	if discoveredKind != replicatedKeyKindUnknown {
 		ks.scalarKind = discoveredKind
@@ -787,14 +1038,14 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 				}, nil
 			}
 			if !res.Found {
-				g.recordTxnReadLocked(readerTxnID, key, false, nil, ks.scalarKind)
+				g.recordTxnReadLocked(readerTxnID, key, false, nil, ks.scalarKind, nowNano)
 				return distributedtxn.ParticipantReadResult{
 					Decision:  hlc.ReadVisible,
 					Found:     false,
 					VersionTS: res.Entry.TS,
 				}, nil
 			}
-			g.recordTxnReadLocked(readerTxnID, key, true, res.Entry.Value, ks.scalarKind)
+			g.recordTxnReadLocked(readerTxnID, key, true, res.Entry.Value, ks.scalarKind, nowNano)
 			return distributedtxn.ParticipantReadResult{
 				Decision:  hlc.ReadVisible,
 				Found:     true,
@@ -804,13 +1055,13 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 		}
 	}
 	if !pt.Found {
-		g.recordTxnReadLocked(readerTxnID, key, false, nil, ks.scalarKind)
+		g.recordTxnReadLocked(readerTxnID, key, false, nil, ks.scalarKind, nowNano)
 		return distributedtxn.ParticipantReadResult{
 			Decision: hlc.ReadVisible,
 			Found:    false,
 		}, nil
 	}
-	g.recordTxnReadLocked(readerTxnID, key, true, pt.Value, ks.scalarKind)
+	g.recordTxnReadLocked(readerTxnID, key, true, pt.Value, ks.scalarKind, nowNano)
 	return distributedtxn.ParticipantReadResult{
 		Decision: hlc.ReadVisible,
 		Found:    true,
@@ -885,8 +1136,12 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 		return nil, err
 	}
 
+	nowNano := s.nowNano()
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer func() {
+		s.maybeAmortizedGCLocked(g)
+		g.mu.Unlock()
+	}()
 	for j, ans := range answers {
 		idx := queryIdx[j]
 		key := keys[idx]
@@ -925,7 +1180,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 					continue
 				}
 				if !res.Found {
-					g.recordTxnReadLocked(readerTxnID, key, false, nil, ks.scalarKind)
+					g.recordTxnReadLocked(readerTxnID, key, false, nil, ks.scalarKind, nowNano)
 					results[idx] = distributedtxn.ParticipantReadResult{
 						Decision:  hlc.ReadVisible,
 						Found:     false,
@@ -933,7 +1188,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 					}
 					continue
 				}
-				g.recordTxnReadLocked(readerTxnID, key, true, res.Entry.Value, ks.scalarKind)
+				g.recordTxnReadLocked(readerTxnID, key, true, res.Entry.Value, ks.scalarKind, nowNano)
 				results[idx] = distributedtxn.ParticipantReadResult{
 					Decision:  hlc.ReadVisible,
 					Found:     true,
@@ -944,14 +1199,14 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 			}
 		}
 		if !ans.pt.Found {
-			g.recordTxnReadLocked(readerTxnID, key, false, nil, ks.scalarKind)
+			g.recordTxnReadLocked(readerTxnID, key, false, nil, ks.scalarKind, nowNano)
 			results[idx] = distributedtxn.ParticipantReadResult{
 				Decision: hlc.ReadVisible,
 				Found:    false,
 			}
 			continue
 		}
-		g.recordTxnReadLocked(readerTxnID, key, true, ans.pt.Value, ks.scalarKind)
+		g.recordTxnReadLocked(readerTxnID, key, true, ans.pt.Value, ks.scalarKind, nowNano)
 		results[idx] = distributedtxn.ParticipantReadResult{
 			Decision: hlc.ReadVisible,
 			Found:    true,
@@ -1176,7 +1431,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	route ReplicatedRoute,
 	intents []distributedtxn.WriteIntent,
 	readKeys [][]byte,
-	txnReads map[string]observedKeySnapshot,
+	txnReads *txnReadLog,
 	g *replicatedParticipantGroup,
 	preImages map[string]replicatedPreImage,
 ) ([]replication.RelationMutationBatch, []distributedtxn.IntentScope, uint8, map[string]replicatedKeyKind, targetMutationBuildMeta, error) {
@@ -1199,7 +1454,11 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 
 	for _, intent := range intents {
 		if isDistributedGlobalIndexKey(intent.Key) {
-			rel, mut, b32, bits, observedCheck, gErr := s.buildGlobalIndexTargetMutation(snap, intent, txnReads, preImages)
+			var gidxReads map[string]observedKeySnapshot
+			if obs, hasObs := txnReads.lookup(intent.Key); hasObs {
+				gidxReads = map[string]observedKeySnapshot{string(intent.Key): obs}
+			}
+			rel, mut, b32, bits, observedCheck, gErr := s.buildGlobalIndexTargetMutation(snap, intent, gidxReads, preImages)
 			if gErr != nil {
 				return nil, nil, 0, nil, targetMutationBuildMeta{}, gErr
 			}
@@ -1237,7 +1496,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		}
 
 		keyStr := string(intent.Key)
-		obs, hasObs := txnReads[keyStr]
+		obs, hasObs := txnReads.lookup(intent.Key)
 
 		var scalar distribution.Scalar
 		var kind replicatedKeyKind
@@ -1367,7 +1626,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			}
 			seenReadKeys[rkStr] = struct{}{}
 
-			obs, hasObs := txnReads[rkStr]
+			obs, hasObs := txnReads.lookup(rk)
 			if !hasObs || (obs.found && !obs.canUseDigestCheck()) {
 				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 				continue
@@ -1559,7 +1818,7 @@ func (s *ReplicatedShardParticipantStore) validateFallbackReadKeys(
 	groupID uint64,
 	g *replicatedParticipantGroup,
 	keys [][]byte,
-	txnReads map[string]observedKeySnapshot,
+	txnReads *txnReadLog,
 ) error {
 	if len(keys) == 0 {
 		return nil
@@ -1573,7 +1832,7 @@ func (s *ReplicatedShardParticipantStore) validateFallbackReadKeys(
 		if !ok && !isDistributedGlobalIndexKey(key) {
 			continue
 		}
-		obs, hasObs := txnReads[string(key)]
+		obs, hasObs := txnReads.lookup(key)
 		hint := obs.scalarKind
 		if hint == replicatedKeyKindUnknown {
 			if ks := g.lookupKey(key); ks != nil {
@@ -2011,8 +2270,9 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			}
 		}
 	}
-	txnReads := g.snapshotTxnReadsLocked(txnID)
+	txnReads := g.cloneTxnReadsLocked(txnID)
 	g.mu.RUnlock()
+	defer releaseTxnReadLog(txnReads)
 
 	if snap == nil {
 		abortLocalStage()
@@ -2182,23 +2442,33 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 		return nil
 	}
 	g := s.getOrCreateGroup(groupID)
+	var txnReads *txnReadLog
+	readsTaken := false
 	defer func() {
+		if readsTaken {
+			releaseTxnReadLog(txnReads)
+			return
+		}
 		g.mu.Lock()
 		g.clearTxnReadsLocked(txnID)
 		g.mu.Unlock()
 	}()
 
 	var remoteCheck [][]byte
-	g.mu.RLock()
+	g.mu.Lock()
 	for _, key := range readKeys {
 		ks := g.lookupKey(key)
 		if ks != nil {
 			if ks.activeIntentTxn != 0 && ks.activeIntentTxn != txnID {
-				g.mu.RUnlock()
+				g.clearTxnReadsLocked(txnID)
+				readsTaken = true
+				g.mu.Unlock()
 				return distributedtxn.ErrSerializationFailure
 			}
 			if !ks.latestCommitted.IsEmpty() && readTS.Less(ks.latestCommitted) {
-				g.mu.RUnlock()
+				g.clearTxnReadsLocked(txnID)
+				readsTaken = true
+				g.mu.Unlock()
 				return distributedtxn.ErrSerializationFailure
 			}
 			if ks.activeIntentTxn == txnID {
@@ -2208,8 +2478,9 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 		}
 		remoteCheck = append(remoteCheck, key)
 	}
-	txnReads := g.snapshotTxnReadsLocked(txnID)
-	g.mu.RUnlock()
+	txnReads = g.takeTxnReadsLocked(txnID)
+	readsTaken = true
+	g.mu.Unlock()
 
 	if len(remoteCheck) == 0 {
 		return nil
@@ -2470,9 +2741,15 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 		return err
 	}
 	committed := false
+	var txnReads *txnReadLog
+	readsTaken := false
 	defer func() {
 		if !committed {
 			releaseLocalIntents(g, txnID, intents)
+		}
+		if readsTaken {
+			releaseTxnReadLog(txnReads)
+			return
 		}
 		g.mu.Lock()
 		g.clearTxnReadsLocked(txnID)
@@ -2480,11 +2757,13 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 	}()
 
 	preImages := s.capturePreImages(authCtx, groupID, txnID, g, intents)
-	g.mu.RLock()
+	g.mu.Lock()
+	txnReads = g.takeTxnReadsLocked(txnID)
+	readsTaken = true
+	g.mu.Unlock()
 	for _, intent := range intents {
-		if obs, hasObs := g.txnReadLocked(txnID, intent.Key); hasObs {
+		if obs, hasObs := txnReads.lookup(intent.Key); hasObs {
 			if pre, hasPre := preImages[string(intent.Key)]; hasPre && !obs.matches(pre.found, pre.value) {
-				g.mu.RUnlock()
 				if uqErr := checkPreImageUniqueGlobalIndexConflict(snap, intent, obs, pre); uqErr != nil {
 					return uqErr
 				}
@@ -2499,8 +2778,6 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 			}
 		}
 	}
-	txnReads := g.snapshotTxnReadsLocked(txnID)
-	g.mu.RUnlock()
 
 	if snap == nil {
 		return ErrNoCatalog
@@ -2610,6 +2887,7 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 				}
 			}
 			committed = true
+			s.maybeAmortizedGCLocked(g)
 			g.mu.Unlock()
 			return nil
 		case replicatedstate.ResultIntentBusy,
@@ -2664,16 +2942,23 @@ func (s *ReplicatedShardParticipantStore) GC(safeTS hlc.Timestamp) int {
 	s.mu.RUnlock()
 
 	pruned := 0
+	txnReadCutoff := s.nowNano() - s.effectiveTxnReadMaxAge().Nanoseconds()
 	for _, g := range groups {
 		g.mu.Lock()
 		for kstr, idx := range g.keyIdx {
 			ks := &g.keyStates[idx]
 			pruned += ks.chain.GC(safeTS)
-			if ks.activeIntentTxn == 0 && ks.chain.Len() == 0 &&
+			// The authoritative committed value resides on the RF3 shard; once
+			// safeTS has passed latestCommitted and no active intent remains,
+			// the chain holds at most a single redundant anchor and the entry
+			// can be evicted completely so bursts never leak memory.
+			if ks.activeIntentTxn == 0 && ks.chain.Len() <= 1 &&
 				(ks.latestCommitted.IsEmpty() || !safeTS.Less(ks.latestCommitted)) {
 				g.deleteKeyLocked(kstr, idx)
 			}
 		}
+		g.sweepStaleTxnReadsLocked(txnReadCutoff)
+		g.maybeCompactKeyStatesLocked()
 		g.mu.Unlock()
 	}
 	return pruned
@@ -2707,6 +2992,7 @@ func (s *ReplicatedShardParticipantStore) InvalidateTable(table string) {
 				g.deleteKeyLocked(kstr, idx)
 			}
 		}
+		g.maybeCompactKeyStatesLocked()
 		g.mu.Unlock()
 	}
 }
@@ -2725,18 +3011,37 @@ func (s *ReplicatedShardParticipantStore) recordResolvedLocked(g *replicatedPart
 		}
 	}
 	g.resolvedTxns[txnID] = commit
-	// Amortized bounded MVCC GC: prevent unbounded keyStates/VersionChain
-	// growth on long-lived gateways without requiring a separate background goroutine.
+	s.maybeAmortizedGCLocked(g)
+}
+
+// maybeAmortizedGCLocked performs bounded amortized MVCC pruning, key-slab
+// compaction, and stale orphaned txnReads sweeping across read/1PC/2PC paths
+// without requiring a dedicated background goroutine.
+func (s *ReplicatedShardParticipantStore) maybeAmortizedGCLocked(g *replicatedParticipantGroup) {
 	g.gcCounter++
-	if g.gcCounter&1023 == 0 && len(g.keyIdx) > 4096 {
-		cutoff := hlc.Timestamp{WallTime: time.Now().Add(-5 * time.Minute).UnixNano()}
+	if g.gcCounter&1023 != 0 {
+		return
+	}
+	needKeyGC := len(g.keyIdx) > participantKeyCompactMinSlots || cap(g.keyStates) > participantKeyCompactMinSlots
+	needTxnReadGC := len(g.txnReads) > 0
+	if !needKeyGC && !needTxnReadGC {
+		return
+	}
+	nowNano := s.nowNano()
+	if needKeyGC {
+		cutoff := hlc.Timestamp{WallTime: nowNano - defaultParticipantMVCCRetention.Nanoseconds()}
 		for kstr, idx := range g.keyIdx {
 			ks := &g.keyStates[idx]
 			ks.chain.GC(cutoff)
-			if ks.activeIntentTxn == 0 && ks.chain.Len() == 0 && ks.latestCommitted.Less(cutoff) {
+			if ks.activeIntentTxn == 0 && ks.chain.Len() <= 1 &&
+				ks.latestCommitted.Less(cutoff) && ks.lastReadTS.Less(cutoff) {
 				g.deleteKeyLocked(kstr, idx)
 			}
 		}
+		g.maybeCompactKeyStatesLocked()
+	}
+	if needTxnReadGC {
+		g.sweepStaleTxnReadsLocked(nowNano - s.effectiveTxnReadMaxAge().Nanoseconds())
 	}
 }
 
@@ -2762,6 +3067,7 @@ func (s *ReplicatedShardParticipantStore) CleanupTxn(txnID uint64) {
 	for _, g := range groups {
 		g.mu.Lock()
 		g.clearTxnReadsLocked(txnID)
+		s.maybeAmortizedGCLocked(g)
 		g.mu.Unlock()
 	}
 }
