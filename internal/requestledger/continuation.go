@@ -98,8 +98,8 @@ func AppendContinuation(dst []byte, record ContinuationRecord) ([]byte, error) {
 		return dst, ErrTooLarge
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, continuationHeaderBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, continuationHeaderBytes, total)
 	copy(out[:4], continuationMagic[:])
 	binary.LittleEndian.PutUint64(out[8:16], record.Revision)
 	binary.LittleEndian.PutUint64(out[16:24], record.SettledOrdinal)

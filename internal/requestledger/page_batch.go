@@ -43,9 +43,18 @@ func AppendPlanPageBatch(dst []byte, pages []PlanPageRecord) ([]byte, error) {
 	if len(pages) == 0 {
 		return dst, ErrCorrupt
 	}
+	totalEstimate := uint64(pageBatchHeaderBytes + checksumBytes)
+	for i := range pages {
+		add := uint64(4+pageHeaderBytes+checksumBytes) + uint64(len(pages[i].Data))
+		if add > uint64(MaxCommandBytes) || totalEstimate > uint64(MaxCommandBytes)-add {
+			totalEstimate = uint64(MaxCommandBytes)
+			break
+		}
+		totalEstimate += add
+	}
 	start := len(dst)
-	dst = append(dst, make([]byte, pageBatchHeaderBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, pageBatchHeaderBytes, int(totalEstimate))
 	copy(out[:4], pageBatchMagic[:])
 	binary.LittleEndian.PutUint64(out[8:16], uint64(len(pages)))
 	var previous PlanPageRecord

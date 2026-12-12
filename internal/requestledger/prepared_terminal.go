@@ -88,8 +88,8 @@ func AppendPreparedTerminal(dst []byte, record PreparedTerminalRecord) ([]byte, 
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, preparedTerminalHeaderBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, preparedTerminalHeaderBytes, preparedTerminalHeaderBytes+len(record.Result)+checksumBytes)
 	copy(out[:4], preparedTerminalMagic[:])
 	out[8] = byte(record.Outcome)
 	if record.AffectedRowsValid {

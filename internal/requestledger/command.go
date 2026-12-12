@@ -211,8 +211,8 @@ func AppendCommand(dst []byte, command Command) ([]byte, error) {
 		return dst, ErrTooLarge
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, commandHeaderBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, commandHeaderBytes, commandHeaderBytes+len(command.Payload)+checksumBytes)
 	copy(out[:4], commandMagic[:])
 	out[8] = byte(command.Operation)
 	if command.Seal {

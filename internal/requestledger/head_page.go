@@ -136,19 +136,16 @@ func defaultExecutionContract(root Digest) ExecutionContract {
 // NewHead constructs the canonical initial planning head. InlinePlan aliases
 // plan; AppendHead copies it into the destination.
 func NewHead(key RequestKey, plan []byte) (HeadRecord, error) {
+	if _, err := OpenPlan(plan); err != nil {
+		return HeadRecord{}, err
+	}
 	keyDigest, err := KeyDigest(key)
 	if err != nil {
 		return HeadRecord{}, err
 	}
-	root, err := PlanRoot(keyDigest, plan)
-	if err != nil {
-		return HeadRecord{}, err
-	}
-	return NewHeadWithContract(key, root, root, plan)
+	root := planRootValidated(keyDigest, plan)
+	return newHeadValidated(key, keyDigest, root, root, root, defaultExecutionContract(root), plan), nil
 }
-
-// NewHeadWithRequestDigest binds retries to the original canonical client
-// request independently of the derived outbound execution plan.
 
 // NewHeadWithContract binds terminal settlement to the exact catalog,
 // target, and result-shape contract selected before any outbound step.
@@ -158,17 +155,18 @@ func NewHeadWithContract(
 	terminalContractDigest Digest,
 	plan []byte,
 ) (HeadRecord, error) {
+	if _, err := OpenPlan(plan); err != nil {
+		return HeadRecord{}, err
+	}
 	keyDigest, err := KeyDigest(key)
 	if err != nil {
 		return HeadRecord{}, err
 	}
-	root, err := PlanRoot(keyDigest, plan)
-	if err != nil {
-		return HeadRecord{}, err
+	if !nonzeroDigest(requestDigest) || !nonzeroDigest(terminalContractDigest) {
+		return HeadRecord{}, ErrCorrupt
 	}
-	return NewHeadWithExecutionContract(
-		key, requestDigest, terminalContractDigest, defaultExecutionContract(root), plan,
-	)
+	root := planRootValidated(keyDigest, plan)
+	return newHeadValidated(key, keyDigest, requestDigest, terminalContractDigest, root, defaultExecutionContract(root), plan), nil
 }
 
 func NewHeadWithExecutionContract(
@@ -178,21 +176,29 @@ func NewHeadWithExecutionContract(
 	contract ExecutionContract,
 	plan []byte,
 ) (HeadRecord, error) {
-	_, err := OpenPlan(plan)
-	if err != nil {
+	if _, err := OpenPlan(plan); err != nil {
 		return HeadRecord{}, err
 	}
 	keyDigest, err := KeyDigest(key)
 	if err != nil {
 		return HeadRecord{}, err
 	}
-	root, err := PlanRoot(keyDigest, plan)
-	if err != nil {
-		return HeadRecord{}, err
-	}
 	if !nonzeroDigest(requestDigest) || !nonzeroDigest(terminalContractDigest) {
 		return HeadRecord{}, ErrCorrupt
 	}
+	root := planRootValidated(keyDigest, plan)
+	return newHeadValidated(key, keyDigest, requestDigest, terminalContractDigest, root, contract, plan), nil
+}
+
+func newHeadValidated(
+	key RequestKey,
+	keyDigest Digest,
+	requestDigest Digest,
+	terminalContractDigest Digest,
+	root Digest,
+	contract ExecutionContract,
+	plan []byte,
+) HeadRecord {
 	head := HeadRecord{
 		Key: key, KeyDigest: keyDigest, RequestDigest: requestDigest,
 		TerminalContractDigest: terminalContractDigest,
@@ -230,7 +236,7 @@ func NewHeadWithExecutionContract(
 	} else {
 		head.PlanPageCount = uint64((len(plan) + MaxPlanPageBytes - 1) / MaxPlanPageBytes)
 	}
-	return head, nil
+	return head
 }
 
 // NewPagedHead constructs Create state after a first streaming pass measured
@@ -300,8 +306,8 @@ func AppendHead(dst []byte, head HeadRecord) ([]byte, error) {
 		return dst, ErrTooLarge
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, headHeaderBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, headHeaderBytes, headHeaderBytes+len(head.InlinePlan)+checksumBytes)
 	copy(out[:4], headMagic[:])
 	out[8] = byte(head.Phase)
 	binary.LittleEndian.PutUint64(out[16:24], head.Revision)
@@ -501,8 +507,7 @@ func validateHead(head HeadRecord) error {
 			return ErrCorrupt
 		}
 		_, openErr := OpenPlan(head.InlinePlan)
-		root, rootErr := PlanRoot(head.KeyDigest, head.InlinePlan)
-		if openErr != nil || rootErr != nil || root != head.PlanRoot {
+		if openErr != nil || planRootValidated(head.KeyDigest, head.InlinePlan) != head.PlanRoot {
 			return ErrCorrupt
 		}
 	} else {
@@ -624,8 +629,8 @@ func AppendPlanPage(dst []byte, page PlanPageRecord) ([]byte, error) {
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, pageHeaderBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, pageHeaderBytes, pageHeaderBytes+len(page.Data)+checksumBytes)
 	copy(out[:4], pageMagic[:])
 	binary.LittleEndian.PutUint64(out[8:16], page.Ordinal)
 	binary.LittleEndian.PutUint64(out[16:24], page.Count)

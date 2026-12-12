@@ -124,8 +124,8 @@ func AppendTerminal(dst []byte, record TerminalRecord) ([]byte, error) {
 		return dst, ErrTooLarge
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, terminalHeaderBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, terminalHeaderBytes, terminalHeaderBytes+len(record.Result)+checksumBytes)
 	copy(out[:4], terminalMagic[:])
 	out[8] = byte(record.Outcome)
 	if record.AffectedRowsValid {

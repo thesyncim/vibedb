@@ -102,8 +102,8 @@ func AppendSchemaPinRelease(dst []byte, record SchemaPinReleaseRecord) ([]byte, 
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, schemaPinReleaseHeaderBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, schemaPinReleaseHeaderBytes, schemaPinReleaseHeaderBytes+len(record.Command)+len(record.Completion)+checksumBytes)
 	copy(out[:4], schemaPinReleaseMagic[:])
 	out[8] = byte(record.Phase)
 	binary.LittleEndian.PutUint64(out[16:24], record.Revision)
