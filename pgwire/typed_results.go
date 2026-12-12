@@ -1,22 +1,23 @@
 package pgwire
 
 import (
-	"encoding/binary"
 	"encoding/hex"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // pgEpochUnix is 2000-01-01 00:00:00 UTC in Unix seconds (PostgreSQL's binary
-// date/timestamp epoch).
-const pgEpochUnix int64 = 946684800
+// date/timestamp epoch), and pgEpochDays is the same date in days since Unix epoch.
+const (
+	pgEpochUnix int64 = 946684800
+	pgEpochDays int64 = 10957
+)
 
 func parseBoolGUC(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(strings.Trim(v, "'\""))) {
@@ -255,6 +256,51 @@ func parseUUIDBytes(s []byte, out *[16]byte) bool {
 	return err == nil
 }
 
+// daysFromCivil returns days since 1970-01-01 for a valid proleptic Gregorian
+// civil date (Howard Hinnant's civil-to-days algorithm), allocation-free and
+// exact across all 4-digit years 0000..9999.
+func daysFromCivil(y, m, d int) int64 {
+	if m <= 2 {
+		y--
+	}
+	era := y / 400
+	if y < 0 && y%400 != 0 {
+		era--
+	}
+	yoe := y - era*400
+	mp := m - 3
+	if m <= 2 {
+		mp = m + 9
+	}
+	doy := (153*mp+2)/5 + d - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return int64(era)*146097 + int64(doe) - 719468
+}
+
+func parsePGDateDays(text []byte) (int32, bool) {
+	trimmed := trimASCIIBytes(text)
+	if y, m, d, ok := parseISODateStrict(trimmed); ok {
+		return int32(daysFromCivil(y, m, d) - pgEpochDays), true
+	}
+	if y, m, d, _, _, _, _, _, ok := parsePGTimestampText(trimmed); ok {
+		return int32(daysFromCivil(y, m, d) - pgEpochDays), true
+	}
+	return 0, false
+}
+
+func parsePGTimestampMicros(text []byte, withTZ bool) (int64, bool) {
+	y, m, d, h, mi, se, micros, offsetSec, ok := parsePGTimestampText(trimASCIIBytes(text))
+	if !ok {
+		return 0, false
+	}
+	days := daysFromCivil(y, m, d) - pgEpochDays
+	sec := days*86400 + int64(h)*3600 + int64(mi)*60 + int64(se)
+	if withTZ {
+		sec -= int64(offsetSec)
+	}
+	return sec*1_000_000 + int64(micros), true
+}
+
 func dateCellWireSize(cell query.Cell, format int16) (int, error) {
 	text, ok := cell.TextBytes()
 	if !ok {
@@ -263,7 +309,7 @@ func dateCellWireSize(cell query.Cell, format int16) (int, error) {
 	if format == formatText {
 		return len(text), nil
 	}
-	if _, err := parsePGDate(string(text)); err != nil {
+	if _, ok := parsePGDateDays(text); !ok {
 		return 0, newError(sqlstateInvalidTextRepresentation, "invalid date value for binary wire format")
 	}
 	return 4, nil
@@ -283,33 +329,17 @@ func appendDateCell(dst []byte, cell query.Cell, format int16, rem int) ([]byte,
 		dst = append(dst, text...)
 		return dst, rem, nil
 	}
-	t, err := parsePGDate(string(text))
-	if err != nil {
+	days, ok := parsePGDateDays(text)
+	if !ok {
 		return dst, rem, newError(sqlstateInvalidTextRepresentation, "invalid date value for binary wire format")
 	}
 	if 4 > rem {
 		return dst, rem, newError(sqlstateProgramLimitExceeded, "a result row exceeds the PostgreSQL message bound")
 	}
 	rem -= 4
-	diffSec := t.UTC().Unix() - pgEpochUnix
-	days := diffSec / 86400
-	if diffSec < 0 && diffSec%86400 != 0 {
-		days--
-	}
-	dst = appendUint32(dst, 4)
-	dst = appendUint32(dst, uint32(int32(days)))
+	u := uint32(days)
+	dst = append(dst, 0, 0, 0, 4, byte(u>>24), byte(u>>16), byte(u>>8), byte(u))
 	return dst, rem, nil
-}
-
-func parsePGDate(s string) (time.Time, error) {
-	s = strings.TrimSpace(s)
-	if t, err := time.Parse("2006-01-02", s); err == nil {
-		return t, nil
-	}
-	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC), nil
-	}
-	return time.Time{}, strconv.ErrSyntax
 }
 
 func timeCellWireSize(cell query.Cell, format int16) (int, error) {
@@ -320,7 +350,7 @@ func timeCellWireSize(cell query.Cell, format int16) (int, error) {
 	if format == formatText {
 		return len(text), nil
 	}
-	if _, err := parsePGTimeMicros(string(text)); err != nil {
+	if _, ok := parsePGTimeText(trimASCIIBytes(text)); !ok {
 		return 0, newError(sqlstateInvalidTextRepresentation, "invalid time value for binary wire format")
 	}
 	return 8, nil
@@ -340,8 +370,8 @@ func appendTimeCell(dst []byte, cell query.Cell, format int16, rem int) ([]byte,
 		dst = append(dst, text...)
 		return dst, rem, nil
 	}
-	us, err := parsePGTimeMicros(string(text))
-	if err != nil {
+	us, ok := parsePGTimeText(trimASCIIBytes(text))
+	if !ok {
 		return dst, rem, newError(sqlstateInvalidTextRepresentation, "invalid time value for binary wire format")
 	}
 	if 8 > rem {
@@ -356,26 +386,60 @@ func appendTimeCell(dst []byte, cell query.Cell, format int16, rem int) ([]byte,
 	return dst, rem, nil
 }
 
-func parsePGTimeMicros(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	for _, layout := range []string{"15:04:05.999999999", "15:04:05", "15:04"} {
-		if t, err := time.Parse(layout, s); err == nil {
-			secs := int64(t.Hour()*3600 + t.Minute()*60 + t.Second())
-			return secs*1_000_000 + int64(t.Nanosecond()/1000), nil
-		}
+// civilFromDays is the exact inverse of daysFromCivil (Howard Hinnant's
+// days-to-civil algorithm), mapping days since 1970-01-01 to proleptic
+// Gregorian (y, m, d) without allocations.
+func civilFromDays(z int64) (y, m, d int) {
+	z += 719468
+	era := z / 146097
+	if z < 0 && z%146097 != 0 {
+		era--
 	}
-	return 0, strconv.ErrSyntax
+	doe := uint64(z - era*146097)
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365
+	y = int(int64(yoe) + era*400)
+	doy := doe - (365*yoe + yoe/4 - yoe/100)
+	mp := (5*doy + 2) / 153
+	d = int(doy - (153*mp+2)/5 + 1)
+	if mp < 10 {
+		m = int(mp + 3)
+	} else {
+		m = int(mp - 9)
+	}
+	if m <= 2 {
+		y++
+	}
+	return y, m, d
 }
 
 func formatPGTimestampText(scratch []byte, text []byte, withTZ bool) []byte {
-	t, err := parsePGTimestamp(byteview.String(text), withTZ)
-	if err != nil {
+	y, m, d, h, mi, se, micros, offsetSec, ok := parsePGTimestampText(trimASCIIBytes(text))
+	if !ok {
 		return text
 	}
-	if withTZ {
-		return t.UTC().AppendFormat(scratch[:0], "2006-01-02 15:04:05.999999+00")
+	if withTZ && offsetSec != 0 {
+		totalSec := daysFromCivil(y, m, d)*86400 + int64(h)*3600 + int64(mi)*60 + int64(se) - int64(offsetSec)
+		days := totalSec / 86400
+		rem := totalSec % 86400
+		if rem < 0 {
+			rem += 86400
+			days--
+		}
+		y, m, d = civilFromDays(days)
+		if y < 0 || y > 9999 {
+			return text
+		}
+		h = int(rem / 3600)
+		mi = int((rem % 3600) / 60)
+		se = int(rem % 60)
 	}
-	return t.AppendFormat(scratch[:0], "2006-01-02 15:04:05.999999")
+	out := appendISODate(scratch[:0], y, m, d)
+	out = append(out, ' ')
+	out = appendISOTime(out, h, mi, se, micros)
+	if withTZ {
+		out = append(out, '+', '0', '0')
+	}
+	return out
 }
 
 func timestampCellWireSize(cell query.Cell, format int16, withTZ bool) (int, error) {
@@ -387,7 +451,7 @@ func timestampCellWireSize(cell query.Cell, format int16, withTZ bool) (int, err
 		var scratch [64]byte
 		return len(formatPGTimestampText(scratch[:0], text, withTZ)), nil
 	}
-	if _, err := parsePGTimestamp(byteview.String(text), withTZ); err != nil {
+	if _, ok := parsePGTimestampMicros(text, withTZ); !ok {
 		return 0, newError(sqlstateInvalidTextRepresentation, "invalid timestamp value for binary wire format")
 	}
 	return 8, nil
@@ -409,44 +473,20 @@ func appendTimestampCell(dst []byte, cell query.Cell, format int16, rem int, wit
 		dst = append(dst, wire...)
 		return dst, rem, nil
 	}
-	t, err := parsePGTimestamp(byteview.String(text), withTZ)
-	if err != nil {
+	us, ok := parsePGTimestampMicros(text, withTZ)
+	if !ok {
 		return dst, rem, newError(sqlstateInvalidTextRepresentation, "invalid timestamp value for binary wire format")
 	}
 	if 8 > rem {
 		return dst, rem, newError(sqlstateProgramLimitExceeded, "a result row exceeds the PostgreSQL message bound")
 	}
 	rem -= 8
-	utc := t.UTC()
-	us := (utc.Unix()-pgEpochUnix)*1_000_000 + int64(utc.Nanosecond()/1000)
 	u := uint64(us)
 	dst = append(dst,
 		0, 0, 0, 8,
 		byte(u>>56), byte(u>>48), byte(u>>40), byte(u>>32),
 		byte(u>>24), byte(u>>16), byte(u>>8), byte(u))
 	return dst, rem, nil
-}
-
-func parsePGTimestamp(s string, withTZ bool) (time.Time, error) {
-	s = strings.TrimSpace(s)
-	layouts := []string{
-		time.RFC3339Nano,
-		"2006-01-02 15:04:05.999999999Z07:00",
-		"2006-01-02 15:04:05.999999999-07",
-		"2006-01-02 15:04:05.999999999",
-		"2006-01-02T15:04:05.999999999",
-		"2006-01-02 15:04:05",
-		"2006-01-02",
-	}
-	for _, layout := range layouts {
-		if t, err := time.Parse(layout, s); err == nil {
-			if withTZ {
-				return t.UTC(), nil
-			}
-			return t, nil
-		}
-	}
-	return time.Time{}, strconv.ErrSyntax
 }
 
 func numericCellRawBytes(cell query.Cell, scratch []byte) []byte {
@@ -471,12 +511,11 @@ func numericCellWireSize(cell query.Cell, format int16) (int, error) {
 	if format == formatText {
 		return len(raw), nil
 	}
-	var binBuf [128]byte
-	encoded, err := appendPGNumericBinary(binBuf[:0], string(raw))
+	spec, err := parsePGNumericSpec(raw)
 	if err != nil {
 		return 0, newError(sqlstateInvalidTextRepresentation, "invalid numeric value for binary wire format")
 	}
-	return len(encoded), nil
+	return spec.wireLen, nil
 }
 
 func appendNumericCell(dst []byte, cell query.Cell, format int16, rem int) ([]byte, int, error) {
@@ -491,123 +530,342 @@ func appendNumericCell(dst []byte, cell query.Cell, format int16, rem int) ([]by
 		dst = append(dst, raw...)
 		return dst, rem, nil
 	}
-	var binBuf [128]byte
-	encoded, err := appendPGNumericBinary(binBuf[:0], string(raw))
+	spec, err := parsePGNumericSpec(raw)
 	if err != nil {
 		return dst, rem, newError(sqlstateInvalidTextRepresentation, "invalid numeric value for binary wire format")
 	}
-	if len(encoded) > rem {
+	if spec.wireLen > rem {
 		return dst, rem, newError(sqlstateProgramLimitExceeded, "a result row exceeds the PostgreSQL message bound")
 	}
-	rem -= len(encoded)
-	dst = appendUint32(dst, uint32(len(encoded)))
-	dst = append(dst, encoded...)
+	rem -= spec.wireLen
+	dst = appendUint32(dst, uint32(spec.wireLen))
+	dst = appendPGNumericBinarySpec(dst, spec)
 	return dst, rem, nil
 }
 
-// appendPGNumericBinary encodes a decimal number string in PostgreSQL's binary
-// numeric wire format (ndigits, weight, sign, dscale, base-10000 digits).
-func appendPGNumericBinary(dst []byte, s string) ([]byte, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil, strconv.ErrSyntax
+type pgNumericSpec[S ~[]byte | ~string] struct {
+	intPart  S
+	fracPart S
+	exp      int64
+	firstNZ  int
+	lastNZ   int
+	weight   int16
+	ndigits  int
+	sign     uint16
+	dscale   uint16
+	wireLen  int
+	isNaN    bool
+	isZero   bool
+}
+
+var pgNumericPow10 = [4]uint16{1, 10, 100, 1000}
+
+func parseASCIIInt64[S ~[]byte | ~string](s S) (int64, error) {
+	if len(s) == 0 {
+		return 0, strconv.ErrSyntax
 	}
-	if strings.EqualFold(s, "nan") {
-		return append(dst, 0, 0, 0, 0, 0xC0, 0x00, 0, 0), nil
+	neg := false
+	i := 0
+	switch s[0] {
+	case '-':
+		neg = true
+		i = 1
+	case '+':
+		i = 1
+	}
+	if i >= len(s) {
+		return 0, strconv.ErrSyntax
+	}
+	var mag uint64
+	const maxNeg = uint64(1) << 63
+	for ; i < len(s); i++ {
+		b := s[i]
+		if b < '0' || b > '9' {
+			return 0, strconv.ErrSyntax
+		}
+		d := uint64(b - '0')
+		if mag > (maxNeg-d)/10 {
+			return 0, strconv.ErrRange
+		}
+		mag = mag*10 + d
+	}
+	if neg {
+		if mag == maxNeg {
+			return math.MinInt64, nil
+		}
+		return -int64(mag), nil
+	}
+	if mag > math.MaxInt64 {
+		return 0, strconv.ErrRange
+	}
+	return int64(mag), nil
+}
+
+func parsePGNumericSpec[S ~[]byte | ~string](raw S) (pgNumericSpec[S], error) {
+	start, end := 0, len(raw)
+	for start < end && isPGWhitespace(raw[start]) {
+		start++
+	}
+	for end > start && isPGWhitespace(raw[end-1]) {
+		end--
+	}
+	s := raw[start:end]
+	if len(s) == 0 {
+		return pgNumericSpec[S]{}, strconv.ErrSyntax
+	}
+	if len(s) == 3 && (s[0]|0x20) == 'n' && (s[1]|0x20) == 'a' && (s[2]|0x20) == 'n' {
+		return pgNumericSpec[S]{isNaN: true, wireLen: 8}, nil
 	}
 	var sign uint16
-	if s[0] == '-' {
-		sign = 0x4000
+	switch s[0] {
+	case '-':
+		sign = pgNumericNeg
 		s = s[1:]
-	} else if s[0] == '+' {
+	case '+':
 		s = s[1:]
 	}
-	exp := 0
-	if eIdx := strings.IndexAny(s, "eE"); eIdx >= 0 {
-		e, err := strconv.Atoi(s[eIdx+1:])
-		if err != nil {
-			return nil, err
-		}
-		exp = e
-		s = s[:eIdx]
+	if len(s) == 0 {
+		return pgNumericSpec[S]{}, strconv.ErrSyntax
 	}
-	intPart, fracPart := s, ""
-	if dot := strings.IndexByte(s, '.'); dot >= 0 {
-		intPart = s[:dot]
-		fracPart = s[dot+1:]
-	}
-	for i := 0; i < len(intPart); i++ {
-		if intPart[i] < '0' || intPart[i] > '9' {
-			return nil, strconv.ErrSyntax
-		}
-	}
-	for i := 0; i < len(fracPart); i++ {
-		if fracPart[i] < '0' || fracPart[i] > '9' {
-			return nil, strconv.ErrSyntax
-		}
-	}
-	if len(intPart) == 0 && len(fracPart) == 0 {
-		return nil, strconv.ErrSyntax
-	}
-	// Apply scientific exponent by shifting digits relative to decimal point.
-	allDigits := intPart + fracPart
-	decPos := len(intPart) + exp // number of digits before decimal point
-	if decPos < 0 {
-		allDigits = strings.Repeat("0", -decPos) + allDigits
-		decPos = 0
-	} else if decPos > len(allDigits) {
-		allDigits += strings.Repeat("0", decPos-len(allDigits))
-	}
-	intDigits := allDigits[:decPos]
-	fracDigits := allDigits[decPos:]
-	dscale := uint16(len(fracDigits))
 
-	// Strip leading zeros from intDigits.
-	intDigits = strings.TrimLeft(intDigits, "0")
-	// Pad intDigits on left to multiple of 4, fracDigits on right to multiple of 4.
-	if rem := len(intDigits) % 4; rem != 0 {
-		intDigits = strings.Repeat("0", 4-rem) + intDigits
+	dot := -1
+	eIdx := -1
+	firstNZ := -1
+	lastNZ := -1
+	digitIdx := 0
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= '0' && b <= '9' {
+			if b != '0' {
+				if firstNZ < 0 {
+					firstNZ = digitIdx
+				}
+				lastNZ = digitIdx
+			}
+			digitIdx++
+			continue
+		}
+		if b == '.' && dot < 0 {
+			dot = i
+			continue
+		}
+		if b == 'e' || b == 'E' {
+			eIdx = i
+			break
+		}
+		return pgNumericSpec[S]{}, strconv.ErrSyntax
 	}
-	if rem := len(fracDigits) % 4; rem != 0 {
-		fracDigits += strings.Repeat("0", 4-rem)
+	if digitIdx == 0 {
+		return pgNumericSpec[S]{}, strconv.ErrSyntax
 	}
-	intGroups := len(intDigits) / 4
-	fracGroups := len(fracDigits) / 4
-	digits := make([]uint16, 0, intGroups+fracGroups)
-	for i := 0; i < len(intDigits); i += 4 {
-		v := uint16(intDigits[i]-'0')*1000 + uint16(intDigits[i+1]-'0')*100 + uint16(intDigits[i+2]-'0')*10 + uint16(intDigits[i+3]-'0')
-		digits = append(digits, v)
+
+	mantEnd := len(s)
+	var exp int64
+	if eIdx >= 0 {
+		mantEnd = eIdx
+		var err error
+		exp, err = parseASCIIInt64(s[eIdx+1:])
+		if err != nil {
+			return pgNumericSpec[S]{}, err
+		}
 	}
-	for i := 0; i < len(fracDigits); i += 4 {
-		v := uint16(fracDigits[i]-'0')*1000 + uint16(fracDigits[i+1]-'0')*100 + uint16(fracDigits[i+2]-'0')*10 + uint16(fracDigits[i+3]-'0')
-		digits = append(digits, v)
+
+	var intPart, fracPart S
+	if dot >= 0 {
+		intPart = s[:dot]
+		fracPart = s[dot+1 : mantEnd]
+	} else {
+		intPart = s[:mantEnd]
 	}
-	weight := int16(intGroups - 1)
-	// Trim leading zero base-10000 groups.
-	for len(digits) > 0 && digits[0] == 0 {
-		digits = digits[1:]
-		weight--
+
+	nFrac := int64(len(fracPart))
+	var dscale64 int64
+	if exp < 0 {
+		if nFrac > math.MaxInt64+exp {
+			return pgNumericSpec[S]{}, strconv.ErrRange
+		}
+		dscale64 = nFrac - exp
+	} else if nFrac > exp {
+		dscale64 = nFrac - exp
 	}
-	// Trim trailing zero base-10000 groups.
-	for len(digits) > 0 && digits[len(digits)-1] == 0 {
-		digits = digits[:len(digits)-1]
+	if dscale64 > pgNumericMaxDScale {
+		return pgNumericSpec[S]{}, strconv.ErrRange
 	}
-	if len(digits) == 0 {
-		// Canonical zero: ndigits=0, weight=0, sign=0, dscale=dscale.
-		var hdr [8]byte
-		binary.BigEndian.PutUint16(hdr[6:8], dscale)
-		return append(dst, hdr[:]...), nil
+
+	if firstNZ < 0 {
+		return pgNumericSpec[S]{
+			isZero:  true,
+			dscale:  uint16(dscale64),
+			wireLen: 8,
+		}, nil
 	}
-	var hdr [8]byte
-	binary.BigEndian.PutUint16(hdr[0:2], uint16(len(digits)))
-	binary.BigEndian.PutUint16(hdr[2:4], uint16(weight))
-	binary.BigEndian.PutUint16(hdr[4:6], sign)
-	binary.BigEndian.PutUint16(hdr[6:8], dscale)
-	dst = append(dst, hdr[:]...)
-	for _, d := range digits {
-		dst = append(dst, byte(d>>8), byte(d))
+
+	nInt := int64(len(intPart))
+	pHiBase := nInt - 1 - int64(firstNZ)
+	pLoBase := nInt - 1 - int64(lastNZ)
+	if (exp > 0 && pHiBase > math.MaxInt64-exp) || (exp < 0 && pLoBase < math.MinInt64-exp) {
+		return pgNumericSpec[S]{}, strconv.ErrRange
 	}
-	return dst, nil
+	pHi := pHiBase + exp
+	pLo := pLoBase + exp
+
+	gHi := pHi >> 2
+	gLo := pLo >> 2
+	if gHi < math.MinInt16 || gHi > math.MaxInt16 {
+		return pgNumericSpec[S]{}, strconv.ErrRange
+	}
+	ndigits64 := gHi - gLo + 1
+	if ndigits64 < 0 || ndigits64 > math.MaxInt16 {
+		return pgNumericSpec[S]{}, strconv.ErrRange
+	}
+	ndigits := int(ndigits64)
+	return pgNumericSpec[S]{
+		intPart:  intPart,
+		fracPart: fracPart,
+		exp:      exp,
+		firstNZ:  firstNZ,
+		lastNZ:   lastNZ,
+		weight:   int16(gHi),
+		ndigits:  ndigits,
+		sign:     sign,
+		dscale:   uint16(dscale64),
+		wireLen:  8 + 2*ndigits,
+	}, nil
+}
+
+func appendPGNumericBinarySpec[S ~[]byte | ~string](dst []byte, spec pgNumericSpec[S]) []byte {
+	if spec.isNaN {
+		return append(dst, 0, 0, 0, 0, 0xC0, 0x00, 0, 0)
+	}
+	if spec.isZero {
+		return append(dst, 0, 0, 0, 0, 0, 0, byte(spec.dscale>>8), byte(spec.dscale))
+	}
+	dst = slices.Grow(dst, spec.wireLen)
+	start := len(dst)
+	dst = dst[:start+spec.wireLen]
+	out := dst[start:]
+
+	nd := uint16(spec.ndigits)
+	w := uint16(spec.weight)
+	out[0] = byte(nd >> 8)
+	out[1] = byte(nd)
+	out[2] = byte(w >> 8)
+	out[3] = byte(w)
+	out[4] = byte(spec.sign >> 8)
+	out[5] = byte(spec.sign)
+	out[6] = byte(spec.dscale >> 8)
+	out[7] = byte(spec.dscale)
+
+	pos := 8
+	nInt := len(spec.intPart)
+	pHi := int64(nInt-1-spec.firstNZ) + spec.exp
+	slot := int(pHi & 3)
+	var cur uint16
+
+	if spec.firstNZ < nInt {
+		endInt := spec.lastNZ
+		if endInt >= nInt {
+			endInt = nInt - 1
+		}
+		i := spec.firstNZ
+		for i <= endInt && slot != 3 {
+			cur = cur*10 + uint16(spec.intPart[i]-'0')
+			i++
+			if slot == 0 {
+				out[pos] = byte(cur >> 8)
+				out[pos+1] = byte(cur)
+				pos += 2
+				cur = 0
+				slot = 3
+				break
+			}
+			slot--
+		}
+		for i+3 <= endInt {
+			v := uint16(spec.intPart[i]-'0')*1000 +
+				uint16(spec.intPart[i+1]-'0')*100 +
+				uint16(spec.intPart[i+2]-'0')*10 +
+				uint16(spec.intPart[i+3]-'0')
+			out[pos] = byte(v >> 8)
+			out[pos+1] = byte(v)
+			pos += 2
+			i += 4
+		}
+		for ; i <= endInt; i++ {
+			cur = cur*10 + uint16(spec.intPart[i]-'0')
+			if slot == 0 {
+				out[pos] = byte(cur >> 8)
+				out[pos+1] = byte(cur)
+				pos += 2
+				cur = 0
+				slot = 3
+			} else {
+				slot--
+			}
+		}
+	}
+
+	if spec.lastNZ >= nInt {
+		startFrac := 0
+		if spec.firstNZ > nInt {
+			startFrac = spec.firstNZ - nInt
+		}
+		endFrac := spec.lastNZ - nInt
+		i := startFrac
+		for i <= endFrac && slot != 3 {
+			cur = cur*10 + uint16(spec.fracPart[i]-'0')
+			i++
+			if slot == 0 {
+				out[pos] = byte(cur >> 8)
+				out[pos+1] = byte(cur)
+				pos += 2
+				cur = 0
+				slot = 3
+				break
+			}
+			slot--
+		}
+		for i+3 <= endFrac {
+			v := uint16(spec.fracPart[i]-'0')*1000 +
+				uint16(spec.fracPart[i+1]-'0')*100 +
+				uint16(spec.fracPart[i+2]-'0')*10 +
+				uint16(spec.fracPart[i+3]-'0')
+			out[pos] = byte(v >> 8)
+			out[pos+1] = byte(v)
+			pos += 2
+			i += 4
+		}
+		for ; i <= endFrac; i++ {
+			cur = cur*10 + uint16(spec.fracPart[i]-'0')
+			if slot == 0 {
+				out[pos] = byte(cur >> 8)
+				out[pos+1] = byte(cur)
+				pos += 2
+				cur = 0
+				slot = 3
+			} else {
+				slot--
+			}
+		}
+	}
+
+	if slot != 3 {
+		cur *= pgNumericPow10[slot+1]
+		out[pos] = byte(cur >> 8)
+		out[pos+1] = byte(cur)
+	}
+	return dst
+}
+
+// appendPGNumericBinary encodes a decimal number in PostgreSQL's binary
+// numeric wire format (ndigits, weight, sign, dscale, base-10000 digits)
+// directly from raw bytes or string with zero allocations up to 128 digits.
+func appendPGNumericBinary[S ~[]byte | ~string](dst []byte, raw S) ([]byte, error) {
+	spec, err := parsePGNumericSpec(raw)
+	if err != nil {
+		return nil, err
+	}
+	return appendPGNumericBinarySpec(dst, spec), nil
 }
 
 // inferredColumnParamOID returns the PostgreSQL parameter OID advertised in
