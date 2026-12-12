@@ -304,10 +304,24 @@ type Database struct {
 	testAfterTxHistoryGuards     func()
 	testAfterTxnRevisionAssigned func(uint64)
 
-	// updateDepth tracks Update/View closure nesting per goroutine. Concurrent
-	// closures on distinct goroutines are allowed; re-entering Update on the
-	// same goroutine is a typed refusal (not a savepoint).
-	updateDepth sync.Map // uint64 goid → int depth
+	// memoryCatMu coordinates Memory-profile collection creation and teardown
+	// with read-only View cuts, allowing a database with <= 1 materialized
+	// Memory collection to capture an atomic snapshot without allocating
+	// slice storage in store.Database.Snapshot.
+	memoryCatMu sync.RWMutex
+	memoryColls []*Collection
+
+	// txPool reuses closure-scoped Tx shells and their bounded scratch across
+	// Database.Update and Database.View calls so warm closures allocate zero
+	// heap objects. Explicit Begin/BeginReadOnly calls always allocate a fresh
+	// non-pooled Tx.
+	txPool sync.Pool
+
+	// updateDepth tracks Update/View closure nesting per goroutine across 16
+	// inline-backed shards to eliminate sync.Map boxing and dirty-map churn.
+	// Concurrent closures on distinct goroutines are allowed; re-entering
+	// Update/View on the same goroutine is a typed refusal (not a savepoint).
+	updateDepth [updateClosureShardCount]updateClosureShard
 }
 
 // Open opens path using the Durable profile unless an option selects another
@@ -483,7 +497,10 @@ func (d *Database) releaseHandles() {
 		collection.resolveMu.Unlock()
 	}
 	d.handles = nil
+	d.memoryCatMu.Lock()
+	d.memoryColls = nil
 	d.heap = store.Database{}
+	d.memoryCatMu.Unlock()
 }
 
 // Collection is the profile-independent CRUD handle returned by
@@ -685,13 +702,22 @@ func (c *Collection) backend(create bool) (*store.Collection, *durable.Collectio
 		if db.profile == Memory {
 			memory, _ = db.heap.Collection(c.name)
 			if memory == nil && create {
+				db.memoryCatMu.Lock()
+				if db.closed.Load() {
+					db.memoryCatMu.Unlock()
+					return nil, nil, ErrClosed
+				}
 				var err error
 				memory, err = db.heap.CreateCollection(c.name, db.engine.Collection)
+				if err == nil && memory != nil {
+					c.memory.Store(memory)
+					db.memoryColls = append(db.memoryColls, c)
+				}
+				db.memoryCatMu.Unlock()
 				if err != nil {
 					return nil, nil, facadeError(err)
 				}
-			}
-			if memory != nil {
+			} else if memory != nil {
 				c.memory.Store(memory)
 			}
 		} else {
@@ -1032,14 +1058,19 @@ func (c *Collection) TinSearch(path, tinql string, topK int) ([]TinHit, error) {
 	if disk == nil {
 		return nil, store.ErrIndexNotFound
 	}
-	snapshot, err := disk.Snapshot()
+	snapshot := acquireDiskSnapshot()
+	if err := disk.SnapshotInto(snapshot); err != nil {
+		releaseDiskSnapshot(snapshot)
+		return nil, facadeError(err)
+	}
+	hits, err := disk.TinSearch(snapshot, path, tinql, topK)
+	closeErr := snapshot.Close()
+	releaseDiskSnapshot(snapshot)
 	if err != nil {
 		return nil, facadeError(err)
 	}
-	defer func() { _ = snapshot.Close() }()
-	hits, err := disk.TinSearch(snapshot, path, tinql, topK)
-	if err != nil {
-		return nil, facadeError(err)
+	if closeErr != nil {
+		return nil, facadeError(closeErr)
 	}
 	out := make([]TinHit, 0, len(hits))
 	for _, hit := range hits {

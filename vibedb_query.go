@@ -3,11 +3,30 @@ package vibedb
 import (
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
+
+var queryDiskSnapPool = sync.Pool{
+	New: func() any {
+		return new(durable.Snapshot)
+	},
+}
+
+func acquireDiskSnapshot() *durable.Snapshot {
+	return queryDiskSnapPool.Get().(*durable.Snapshot)
+}
+
+func releaseDiskSnapshot(snap *durable.Snapshot) {
+	if snap == nil {
+		return
+	}
+	_ = snap.Close()
+	queryDiskSnapPool.Put(snap)
+}
 
 // ErrInvalidQuery reports a nil compiled query passed to Run.
 var ErrInvalidQuery = errors.New("vibedb: invalid query")
@@ -36,14 +55,23 @@ func (c *Collection) Run(compiled *query.Query) (query.Result, error) {
 		return result, facadeError(runErr)
 	}
 	if disk != nil {
-		snapshot, err := disk.Snapshot()
-		if err != nil {
+		snapshot := acquireDiskSnapshot()
+		if err := disk.SnapshotInto(snapshot); err != nil {
+			releaseDiskSnapshot(snapshot)
 			return query.Result{}, facadeError(err)
 		}
 		result, runErr := compiled.Run(query.FromFile(snapshot))
-		return result, errors.Join(
-			facadeError(runErr), facadeError(snapshot.Close()),
-		)
+		closeErr := snapshot.Close()
+		releaseDiskSnapshot(snapshot)
+		runErr = facadeError(runErr)
+		closeErr = facadeError(closeErr)
+		if closeErr == nil {
+			return result, runErr
+		}
+		if runErr == nil {
+			return result, closeErr
+		}
+		return result, errors.Join(runErr, closeErr)
 	}
 	result, runErr := compiled.Run(query.FromSnapshot(store.Snapshot{}))
 	return result, facadeError(runErr)
@@ -100,7 +128,13 @@ func (s *Session) Run(compiled *query.Query) (*query.Result, error) {
 		err = facadeError(compiled.RunInto(
 			&s.exec, query.FromFile(&s.snapshot),
 		))
-		err = errors.Join(err, facadeError(s.snapshot.Close()))
+		if closeErr := facadeError(s.snapshot.Close()); closeErr != nil {
+			if err == nil {
+				err = closeErr
+			} else {
+				err = errors.Join(err, closeErr)
+			}
+		}
 	} else {
 		err = facadeError(compiled.RunInto(
 			&s.exec, query.FromSnapshot(store.Snapshot{}),
