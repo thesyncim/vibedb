@@ -54,14 +54,13 @@ func TestLiveRF3IdleReaperClearsStagedIntentsAndUnblocksSplitDrainBarrier(t *tes
 		Decisions:    distributedtxn.NewMemoryDecisionStore(),
 		Participants: store,
 		Isolation:    distributedtxn.IsolationSerializable,
-		IdleTimeout:  80 * time.Millisecond,
+		IdleTimeout:  150 * time.Millisecond,
 		ReapInterval: 15 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewInteractiveCoordinator: %v", err)
 	}
 	reaperCtx, reaperCancel := context.WithCancel(context.Background())
-	coord.StartReaper(reaperCtx)
 	defer func() {
 		reaperCancel()
 		_ = coord.Close()
@@ -125,9 +124,14 @@ func TestLiveRF3IdleReaperClearsStagedIntentsAndUnblocksSplitDrainBarrier(t *tes
 		t.Fatalf("right RF3 ActiveTransactionCount before reap = %d, want 1", got)
 	}
 
+	// Start the background reaper only after pre-reap staged intents are verified
+	// on both live RF3 shards so slow -race Raft commits never trigger reaping
+	// before the pre-reap assertions run.
+	coord.StartReaper(reaperCtx)
+
 	// Wait for the background reaper to abort the idle transaction and release
 	// both RF3 shard intents, unblocking BarrierSourceTransactionsActive.
-	waitForCondition(t, 3*time.Second, "RF3 idle reaper to clear staged intents and unblock split barrier", func() bool {
+	waitForCondition(t, 5*time.Second, "RF3 idle reaper to clear staged intents and unblock split barrier", func() bool {
 		return coord.ReapedCount() == 1 &&
 			coord.ActiveTxnCount() == 0 &&
 			store.PendingIntentCount(h.leftGroup) == 0 &&
