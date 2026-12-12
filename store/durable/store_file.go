@@ -185,7 +185,12 @@ type Collection struct {
 	// publication lane. Keeping that state separate avoids charging every later
 	// indexed read for a cut load and recheck.
 	packedLogicalCutDisabled atomic.Bool
-	visibilityMu             sync.Mutex
+	// nonColumnarGen caches the committed physical generation most recently
+	// proven to begin with a non-empty VCS1 compact leaf (no prior VCSB leaf),
+	// avoiding re-validating leaf 0's compact alphabet on every VCS1 FromFile
+	// query's columnar auto-detect probe.
+	nonColumnarGen atomic.Uint64
+	visibilityMu   sync.Mutex
 	pendingVisible           []filePendingState
 
 	committer *storeio.Committer

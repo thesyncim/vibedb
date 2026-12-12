@@ -457,12 +457,14 @@ func (x *verifyIndexCheck) finishUniqueTerm(w *verifyWalker, id int) {
 	state.uniqueTerm = state.uniqueTerm[:0]
 }
 
-// uniqueDuplicate reports two live rows carrying one term of a unique index.
-// Terms containing SQL NULL never conflict, as in validatePrimaryUniquePut.
+// uniqueDuplicate reports two live rows carrying one full-arity non-NULL term
+// of a unique index. Terms containing SQL NULL or truncated leading prefixes
+// (missing trailing columns) never conflict, as in validatePrimaryUniquePut.
 func (x *verifyIndexCheck) uniqueDuplicate(
 	w *verifyWalker, id int, term []byte, first, second uint64,
 ) {
-	if null, valid := storeio.IndexTermKeyContainsNull(term); !valid || null {
+	arity, null, valid := primaryExactTermArityAndNull(term)
+	if !valid || null || arity != int(x.indexes[id].N) {
 		return
 	}
 	x.postingFinding(w, id, "index-unique-duplicate",
@@ -664,7 +666,7 @@ func (x *verifyIndexCheck) nameDivergent(
 		if pass.probe == nil {
 			continue
 		}
-		if null, valid := storeio.IndexTermKeyContainsNull([]byte(row.term)); !valid || null {
+		if arity, null, valid := primaryExactTermArityAndNull([]byte(row.term)); !valid || null || arity != int(exact.N) {
 			continue
 		}
 		for _, other := range pass.probe[row.term] {
@@ -689,7 +691,7 @@ func (x *verifyIndexCheck) nameDivergent(
 			if !row.present || row.matched || len(pass.probe[row.term]) != 0 {
 				continue
 			}
-			if null, valid := storeio.IndexTermKeyContainsNull([]byte(row.term)); !valid || null {
+			if arity, null, valid := primaryExactTermArityAndNull([]byte(row.term)); !valid || null || arity != int(exact.N) {
 				continue
 			}
 			if first, ok := seen[row.term]; ok {

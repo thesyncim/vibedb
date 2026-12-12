@@ -356,6 +356,16 @@ func (w *Workspace) nextStoreMasks() []store.Mask {
 	return w.storeMasks[i][:0]
 }
 
+func (w *Workspace) allocStoreMaskSlot() int {
+	if w.storeMaskUsed == len(w.storeMasks) {
+		w.storeMasks = append(w.storeMasks, nil)
+	}
+	i := w.storeMaskUsed
+	w.storeMaskUsed++
+	w.storeMasks[i] = w.storeMasks[i][:0]
+	return i
+}
+
 func (w *Workspace) keepStoreMasks(masks []store.Mask) {
 	w.storeMasks[w.storeMaskUsed-1] = masks
 }

@@ -177,7 +177,7 @@ func TestDurableCompoundIndexPrefixAndRangeParity(t *testing.T) {
 				sql:          `SELECT id, a, b FROM t WHERE a = ? AND b IN (?, ?, ?) ORDER BY id`,
 				args:         []any{"us", 5, 10, 15},
 				wantBounded:  true,
-				wantLookups:  1,
+				wantLookups:  3,
 				wantScanLess: true,
 			},
 			{
@@ -213,11 +213,12 @@ func TestDurableCompoundIndexPrefixAndRangeParity(t *testing.T) {
 				wantScanLess: true,
 			},
 			{
-				name:        "2col_prefix_one_sided_gt_declines_for_container_soundness",
-				sql:         `SELECT id FROM t WHERE a = ? AND b > ? ORDER BY id`,
-				args:        []any{"us", 25},
-				wantBounded: false,
-				wantLookups: 0,
+				name:         "2col_prefix_one_sided_gt_sound_with_container",
+				sql:          `SELECT id FROM t WHERE a = ? AND b > ? ORDER BY id`,
+				args:         []any{"us", 25},
+				wantBounded:  true,
+				wantLookups:  1,
+				wantScanLess: true,
 			},
 			{
 				name:         "2col_leading_between_with_trailing_eq",
@@ -240,7 +241,7 @@ func TestDurableCompoundIndexPrefixAndRangeParity(t *testing.T) {
 				sql:          `SELECT id FROM t WHERE p = ? AND q = ? AND r IN (?, ?) ORDER BY id`,
 				args:         []any{"us", "active", 100, 200},
 				wantBounded:  true,
-				wantLookups:  1,
+				wantLookups:  2,
 				wantScanLess: true,
 			},
 			{
@@ -252,11 +253,12 @@ func TestDurableCompoundIndexPrefixAndRangeParity(t *testing.T) {
 				wantScanLess: true,
 			},
 			{
-				name:        "3col_prefix2_trailing_gt_declines_for_container_soundness",
-				sql:         `SELECT id, r FROM t WHERE p = ? AND q = ? AND r > ? ORDER BY r DESC, id ASC LIMIT 5`,
-				args:        []any{"us", "active", 200},
-				wantBounded: false,
-				wantLookups: 0,
+				name:         "3col_prefix2_trailing_gt_sound_with_container",
+				sql:          `SELECT id, r FROM t WHERE p = ? AND q = ? AND r > ? ORDER BY r DESC, id ASC LIMIT 5`,
+				args:         []any{"us", "active", 200},
+				wantBounded:  true,
+				wantLookups:  1,
+				wantScanLess: true,
 			},
 			{
 				name:         "3col_prefix2_trailing_between_limit_offset",
@@ -298,33 +300,45 @@ func TestDurableCompoundIndexPrefixAndRangeParity(t *testing.T) {
 				wantLookups:  1,
 				wantScanLess: true,
 			},
-			// Soundness: unconstrained trailing columns must decline compound index
-			// so documents with missing or non-scalar trailing columns are never dropped.
+			// Leftmost-prefix scans are now sound even with unconstrained, NULL,
+			// missing, or container trailing columns thanks to truncated leading-
+			// prefix indexing.
 			{
-				name:        "bare_2col_prefix_declines_for_sparse_soundness",
-				sql:         `SELECT id, a, b FROM t WHERE a = ? ORDER BY id`,
-				args:        []any{"us"},
-				wantBounded: false,
-				wantLookups: 0,
+				name:         "bare_2col_prefix_bounded",
+				sql:          `SELECT id, a, b FROM t WHERE a = ? ORDER BY id`,
+				args:         []any{"us"},
+				wantBounded:  true,
+				wantLookups:  1,
+				wantScanLess: true,
 			},
 			{
-				name:        "bare_2col_leading_range_declines_for_sparse_soundness",
-				sql:         `SELECT id, a FROM t WHERE a BETWEEN ? AND ? ORDER BY id`,
-				args:        []any{"eu", "latam"},
-				wantBounded: false,
-				wantLookups: 0,
+				name:         "bare_2col_leading_range_bounded",
+				sql:          `SELECT id, a FROM t WHERE a BETWEEN ? AND ? ORDER BY id`,
+				args:         []any{"eu", "latam"},
+				wantBounded:  true,
+				wantLookups:  1,
+				wantScanLess: true,
 			},
 			{
-				name:        "bare_3col_prefix2_declines_for_sparse_soundness",
-				sql:         `SELECT id FROM t WHERE p = ? AND q = ? ORDER BY id`,
-				args:        []any{"us", "active"},
-				wantBounded: false,
-				wantLookups: 0,
+				name:         "bare_3col_prefix2_bounded",
+				sql:          `SELECT id FROM t WHERE p = ? AND q = ? ORDER BY id`,
+				args:         []any{"us", "active"},
+				wantBounded:  true,
+				wantLookups:  1,
+				wantScanLess: true,
 			},
 			{
-				name:        "prefix_with_is_null_residual_declines_for_sparse_soundness",
-				sql:         `SELECT id FROM t WHERE a = ? AND b IS NULL ORDER BY id`,
-				args:        []any{"us"},
+				name:         "prefix_with_is_null_residual_bounded",
+				sql:          `SELECT id FROM t WHERE a = ? AND b IS NULL ORDER BY id`,
+				args:         []any{"us"},
+				wantBounded:  true,
+				wantLookups:  1,
+				wantScanLess: true,
+			},
+			{
+				name:        "bare_leading_open_upper_gt_declines_for_col0_container_soundness",
+				sql:         `SELECT id FROM t WHERE a > ? ORDER BY id`,
+				args:        []any{"eu"},
 				wantBounded: false,
 				wantLookups: 0,
 			},
@@ -473,9 +487,12 @@ func TestDurableCompoundIndexPrefixRangeExplain(t *testing.T) {
 		{`SELECT id FROM t WHERE a BETWEEN ? AND ? AND b = ?`, []any{"ap", "us", 10}, `"access_path":"adaptive-exact-index-or-scan"`},
 		{`SELECT id FROM t WHERE p = ? AND q = ? AND r >= ? AND r <= ?`, []any{"us", "active", 50, 200}, `"access_path":"adaptive-exact-index-or-scan"`},
 		{`SELECT id FROM t WHERE p = ? AND q = ? AND r < ?`, []any{"us", "active", 50}, `"access_path":"adaptive-exact-index-or-scan"`},
-		{`SELECT id FROM t WHERE p = ? AND q = ? AND r > ?`, []any{"us", "active", 50}, `"access_path":"full-scan"`},
-		{`SELECT id FROM t WHERE a = ?`, []any{"us"}, `"access_path":"full-scan"`},
-		{`SELECT id FROM t WHERE a BETWEEN ? AND ?`, []any{"ap", "us"}, `"access_path":"full-scan"`},
+		{`SELECT id FROM t WHERE p = ? AND q = ? AND r > ?`, []any{"us", "active", 50}, `"access_path":"adaptive-exact-index-or-scan"`},
+		{`SELECT id FROM t WHERE a = ?`, []any{"us"}, `"access_path":"adaptive-exact-index-or-scan"`},
+		{`SELECT id FROM t WHERE a BETWEEN ? AND ?`, []any{"ap", "us"}, `"access_path":"adaptive-exact-index-or-scan"`},
+		{`SELECT id FROM t WHERE a IN (?, ?)`, []any{"ap", "us"}, `"access_path":"adaptive-exact-index-or-scan"`},
+		{`SELECT id FROM t WHERE p = ? AND q = ?`, []any{"us", "active"}, `"access_path":"adaptive-exact-index-or-scan"`},
+		{`SELECT id FROM t WHERE a > ?`, []any{"eu"}, `"access_path":"full-scan"`},
 		{`SELECT id FROM t WHERE b = ?`, []any{10}, `"access_path":"full-scan"`},
 		{`SELECT id FROM t WHERE b >= ? AND b < ?`, []any{5, 20}, `"access_path":"full-scan"`},
 	}
@@ -540,13 +557,13 @@ func TestDurableCompoundIndexRangeMaxTermsFallback(t *testing.T) {
 		t.Fatalf("broad prefix+range RowCount = %d, want %d", res.RowCount, hotCount)
 	}
 
-	// 2. Broad prefix+IN exceeding primaryExactRangeMaxTerms must decline cleanly.
-	res, stats = runSQLPairParity(t, idxSnap, plnSnap, `SELECT id FROM t WHERE a = ? AND b IN (?, ?) ORDER BY id`, "hot", 10, 20)
+	// 2. Broad bare prefix exceeding primaryExactRangeMaxTerms must decline cleanly.
+	res, stats = runSQLPairParity(t, idxSnap, plnSnap, `SELECT id FROM t WHERE a = ? ORDER BY id`, "hot")
 	if stats.IndexBounded {
-		t.Fatalf("expected broad prefix+IN to decline, got bounded stats=%+v", stats)
+		t.Fatalf("expected broad bare prefix to decline, got bounded stats=%+v", stats)
 	}
-	if res.RowCount != 2 {
-		t.Fatalf("broad prefix+IN RowCount = %d, want 2", res.RowCount)
+	if res.RowCount != hotCount {
+		t.Fatalf("broad bare prefix RowCount = %d, want %d", res.RowCount, hotCount)
 	}
 
 	// 3. Narrow slice of the same "hot" prefix stays bounded via compound index!
@@ -555,10 +572,17 @@ func TestDurableCompoundIndexRangeMaxTermsFallback(t *testing.T) {
 		t.Fatalf("narrow hot prefix+range stats=%+v rows=%d", stats, res.RowCount)
 	}
 
-	// 4. Cold prefix+IN stays bounded via compound index!
-	res, stats = runSQLPairParity(t, idxSnap, plnSnap, `SELECT id FROM t WHERE a = ? AND b IN (?, ?) ORDER BY id`, "cold", 5, 10)
-	if !stats.IndexBounded || stats.IndexLookups != 1 || stats.CandidateRows != coldCount || res.RowCount != 2 {
-		t.Fatalf("cold prefix+IN stats=%+v rows=%d", stats, res.RowCount)
+	// 4. Full-arity hot prefix+IN executes 2 exact point probes (bypasses max-terms
+	//    prefix limit completely and touches only 2 candidate rows!).
+	res, stats = runSQLPairParity(t, idxSnap, plnSnap, `SELECT id FROM t WHERE a = ? AND b IN (?, ?) ORDER BY id`, "hot", 10, 20)
+	if !stats.IndexBounded || stats.IndexLookups != 2 || stats.CandidateRows != 2 || res.RowCount != 2 {
+		t.Fatalf("hot exact compound IN stats=%+v rows=%d", stats, res.RowCount)
+	}
+
+	// 5. Cold bare prefix stays bounded via compound index!
+	res, stats = runSQLPairParity(t, idxSnap, plnSnap, `SELECT id FROM t WHERE a = ? ORDER BY id`, "cold")
+	if !stats.IndexBounded || stats.IndexLookups != 1 || stats.CandidateRows != coldCount || res.RowCount != coldCount {
+		t.Fatalf("cold bare prefix stats=%+v rows=%d", stats, res.RowCount)
 	}
 }
 
@@ -681,6 +705,7 @@ func TestDurableCompoundIndexBoundedMemoryBudgetPrecision(t *testing.T) {
 	}{
 		{"single_col_eq", Select(Path("id")).Where(Cmp("c", Eq, "c3"))},
 		{"full_arity_compound_eq", Select(Path("id")).Where(And(Cmp("a", Eq, "g3"), Cmp("b", Eq, 3)))},
+		{"full_arity_compound_in", Select(Path("id")).Where(And(Cmp("a", Eq, "g3"), In("b", 3, 11)))},
 	} {
 		p, err := tc.q.compiled()
 		if err != nil {
@@ -695,14 +720,14 @@ func TestDurableCompoundIndexBoundedMemoryBudgetPrecision(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: fileCandidateMasksBounded failed: %v", tc.name, err)
 		}
-		if masks == nil || w.storeIndexProbes != 1 {
+		if masks == nil || w.storeIndexProbes == 0 {
 			t.Fatalf("%s: expected bounded exact probe under exactBudget=%d (rangeBudget=%d), got masks=%v planned=%d probes=%d", tc.name, exactBudget, rangeBudget, masks, planned, w.storeIndexProbes)
 		}
 	}
 
 	// A prefix-only compound probe DOES need RangeWorkspaceBytes, so it must
 	// decline cleanly under exactBudget and succeed under rangeBudget.
-	prefixQ := Select(Path("id")).Where(And(Cmp("a", Eq, "g3"), In("b", 3, 11)))
+	prefixQ := Select(Path("id")).Where(Cmp("a", Eq, "g3"))
 	prefixPlan, err := prefixQ.compiled()
 	if err != nil {
 		t.Fatal(err)
@@ -962,7 +987,7 @@ func BenchmarkDurableCompoundIndexPrefixRange(b *testing.B) {
 			if _, err := stmt.RunInto(&exec, FromFile(idxSnap), bc.args); err != nil {
 				b.Fatal(err)
 			}
-			if !exec.Stats.IndexBounded || exec.Stats.IndexLookups != 1 {
+			if !exec.Stats.IndexBounded || exec.Stats.IndexLookups == 0 {
 				b.Fatalf("expected bounded compound index probe, got stats=%+v", exec.Stats)
 			}
 			b.ReportAllocs()

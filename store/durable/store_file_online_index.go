@@ -895,14 +895,15 @@ func appendOnlineIndexDocumentTerm(
 	if !unique {
 		return appendPrimaryExactDocumentTerm(dst, components, exact, raw)
 	}
-	present := true
+	prefixLen := 0
+	stillPrefix := true
 	for i := 0; i < int(exact.N); i++ {
 		value, found, err := exact.Paths[i].GetRawTrusted(raw)
 		if err != nil {
 			return dst, false, err
 		}
 		if !found {
-			present = false
+			stillPrefix = false
 			continue
 		}
 		component, ok := primaryExactComponent(value)
@@ -912,12 +913,15 @@ func appendOnlineIndexDocumentTerm(
 				store.ErrIndexScalar, exact.Specs[i],
 			)
 		}
-		components[i] = component
+		if stillPrefix {
+			components[prefixLen] = component
+			prefixLen++
+		}
 	}
-	if !present {
+	if prefixLen == 0 {
 		return dst, false, nil
 	}
-	key, ok := storeio.AppendIndexTermKey(dst, components[:exact.N])
+	key, ok := storeio.AppendIndexTermKey(dst, components[:prefixLen])
 	if !ok {
 		return dst, false, fmt.Errorf(
 			"%w: exact term exceeds ordered-primary bound",
@@ -1206,7 +1210,7 @@ func (b *onlineIndexBuild) validateUnique() error {
 		sourceID := heap.pop()
 		source := &heap.sources[sourceID]
 		key := source.entries[source.at].key
-		containsNull, valid := storeio.IndexTermKeyContainsNull(
+		arity, containsNull, valid := primaryExactTermArityAndNull(
 			byteview.Bytes(key),
 		)
 		if !valid {
@@ -1214,9 +1218,10 @@ func (b *onlineIndexBuild) validateUnique() error {
 				"%w: canonical exact term", storeio.ErrInvalidWrite,
 			)
 		}
+		exempt := containsNull || arity != int(b.exact.N)
 		rows := 0
 		for {
-			if !containsNull && rows < 2 {
+			if !exempt && rows < 2 {
 				for _, bits := range source.termMasks[source.entries[source.at].termID] {
 					rows += mathbits.OnesCount64(bits)
 					if rows > 1 {

@@ -10,6 +10,7 @@ import (
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 
+	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -1261,35 +1262,6 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 	mergeWork := 0
 	postingPages := 0
 
-	appendTerm := func(key []byte) (bool, error) {
-		if bytes.Equal(last, key) {
-			return true, nil
-		}
-		if terms == primaryExactRangeMaxTerms {
-			return false, nil
-		}
-		last = append(last[:0], key...)
-		workspace.lastProbe = IndexProbeStats{}
-		var err error
-		probe, err = s.appendPrimaryExactMasksKey(
-			probe[:0], workspace, indexID, key,
-		)
-		if err != nil {
-			return false, err
-		}
-		postingPages += workspace.lastProbe.PostingPages
-		remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
-		if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
-			return false, nil
-		}
-		stepWork := len(acc) + len(probe)
-		mergeWork += stepWork
-		merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
-		acc, merge = merge, acc[:0]
-		terms++
-		return true, nil
-	}
-
 	// Start at the predecessor leaf because it may contain lower after a first
 	// term smaller than lower. Upper terminates the leaf walk before any later
 	// prefix-compressed key is reconstructed.
@@ -1300,65 +1272,223 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 			start = 0
 		}
 	}
-	for at := start; at < len(resident.leaves); at++ {
-		leaf := &resident.leaves[at]
-		if len(upper) != 0 && bytes.Compare(leaf.firstKey, upper) >= 0 {
-			break
-		}
-		iterator := leaf.view.Range(lower, upper)
-		for {
-			key, _, next := iterator.Next()
-			if !next {
+
+	noOverlay := epoch.termRecordCount.Load() == 0 && epoch.tileRecordCount.Load() == 0
+	if noOverlay {
+		// Post-fold fast path: the resident leaf iterator already hands back
+		// every matching term's decoded posting match in ascending key order,
+		// so we stream masks directly without per-term SipHash or re-probing
+		// the leaf router. Concurrent overlay publications strictly carry
+		// gen > atGen and remain invisible to this snapshot.
+		for at := start; at < len(resident.leaves); at++ {
+			leaf := &resident.leaves[at]
+			if len(upper) != 0 && bytes.Compare(leaf.firstKey, upper) >= 0 {
 				break
 			}
-			bounded, err := appendTerm(key)
-			if err != nil {
-				return dst, false, err
+			iterator := leaf.view.Range(lower, upper)
+			leafHit := false
+			for {
+				key, match, next := iterator.Next()
+				if !next {
+					break
+				}
+				leafHit = true
+				if !bytes.Equal(last, key) {
+					if terms == primaryExactRangeMaxTerms {
+						workspace.rangeProbe = probe
+						workspace.rangeAcc = acc
+						workspace.rangeMerge = merge
+						workspace.rangeLast = last
+						workspace.lastProbe = IndexProbeStats{}
+						return dst, false, nil
+					}
+					last = append(last[:0], key...)
+					terms++
+				}
+				probe = probe[:0]
+				maskIt := match.MaskIterator()
+				for {
+					tileID, mask, ok := maskIt.Next()
+					if !ok {
+						break
+					}
+					if mask.Chunk != 0 || mask.Bits == 0 ||
+						mask.Bits&^epoch.live.word(tileID) != 0 {
+						return dst, false, storeio.ErrPrimaryExactIndexCorrupt
+					}
+					probe = append(probe, store.Mask{Chunk: tileID, Bits: mask.Bits})
+				}
+				if len(probe) == 0 {
+					continue
+				}
+				remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
+				if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
+					workspace.rangeProbe = probe
+					workspace.rangeAcc = acc
+					workspace.rangeMerge = merge
+					workspace.rangeLast = last
+					workspace.lastProbe = IndexProbeStats{}
+					return dst, false, nil
+				}
+				mergeWork += len(acc) + len(probe)
+				if len(acc) == 0 {
+					acc, probe = probe, acc[:0]
+				} else {
+					merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
+					acc, merge = merge, acc[:0]
+				}
 			}
-			if !bounded {
-				workspace.rangeProbe = probe
-				workspace.rangeAcc = acc
-				workspace.rangeMerge = merge
-				workspace.rangeLast = last
-				workspace.lastProbe = IndexProbeStats{}
-				return dst, false, nil
+			if leafHit {
+				postingPages++
+			}
+		}
+	} else {
+		appendTerm := func(key []byte) (bool, error) {
+			if bytes.Equal(last, key) {
+				return true, nil
+			}
+			if terms == primaryExactRangeMaxTerms {
+				return false, nil
+			}
+			last = append(last[:0], key...)
+			workspace.lastProbe = IndexProbeStats{}
+			var err error
+			probe, err = s.appendPrimaryExactMasksKey(
+				probe[:0], workspace, indexID, key,
+			)
+			if err != nil {
+				return false, err
+			}
+			postingPages += workspace.lastProbe.PostingPages
+			remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
+			if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
+				return false, nil
+			}
+			stepWork := len(acc) + len(probe)
+			mergeWork += stepWork
+			if len(acc) == 0 {
+				acc, probe = probe, acc[:0]
+			} else {
+				merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
+				acc, merge = merge, acc[:0]
+			}
+			terms++
+			return true, nil
+		}
+
+		for at := start; at < len(resident.leaves); at++ {
+			leaf := &resident.leaves[at]
+			if len(upper) != 0 && bytes.Compare(leaf.firstKey, upper) >= 0 {
+				break
+			}
+			iterator := leaf.view.Range(lower, upper)
+			for {
+				key, _, next := iterator.Next()
+				if !next {
+					break
+				}
+				bounded, err := appendTerm(key)
+				if err != nil {
+					return dst, false, err
+				}
+				if !bounded {
+					workspace.rangeProbe = probe
+					workspace.rangeAcc = acc
+					workspace.rangeMerge = merge
+					workspace.rangeLast = last
+					workspace.lastProbe = IndexProbeStats{}
+					return dst, false, nil
+				}
+			}
+		}
+
+		// A term created after the fold base is absent from the resident leaf walk.
+		// Overlay entries are published atomically into a fixed table, so scanning
+		// its bounded slots is race-free. Base-backed entries were already resolved
+		// above and are skipped to avoid duplicate physical work.
+		if epoch.termRecordCount.Load() != 0 {
+			for slot := range epoch.termTable {
+				entryIdx := epoch.termTable[slot].Load()
+				if entryIdx == primaryExactNilIdx {
+					continue
+				}
+				entry := &epoch.termEntries[entryIdx-1]
+				if entry.indexID != indexID {
+					continue
+				}
+				key := epoch.termBytesFor(entry)
+				if !primaryExactRangeContains(key, lower, upper) ||
+					primaryExactResidentHasTerm(
+						resident, s.collection.storeID, key,
+					) ||
+					!primaryExactEntryVisible(epoch, entry, s.state.root.Generation) {
+					continue
+				}
+				bounded, err := appendTerm(key)
+				if err != nil {
+					return dst, false, err
+				}
+				if !bounded {
+					workspace.rangeProbe = probe
+					workspace.rangeAcc = acc
+					workspace.rangeMerge = merge
+					workspace.rangeLast = last
+					workspace.lastProbe = IndexProbeStats{}
+					return dst, false, nil
+				}
 			}
 		}
 	}
 
-	// A term created after the fold base is absent from the resident leaf walk.
-	// Overlay entries are published atomically into a fixed table, so scanning
-	// its bounded slots is race-free. Base-backed entries were already resolved
-	// above and are skipped to avoid duplicate physical work.
-	if epoch.termRecordCount.Load() != 0 {
-		for slot := range epoch.termTable {
-			entryIdx := epoch.termTable[slot].Load()
-			if entryIdx == primaryExactNilIdx {
-				continue
-			}
-			entry := &epoch.termEntries[entryIdx-1]
-			if entry.indexID != indexID {
-				continue
-			}
-			key := epoch.termBytesFor(entry)
-			if !primaryExactRangeContains(key, lower, upper) ||
-				primaryExactResidentHasTerm(
-					resident, s.collection.storeID, key,
-				) ||
-				!primaryExactEntryVisible(epoch, entry, s.state.root.Generation) {
-				continue
-			}
-			bounded, err := appendTerm(key)
+	// Open-upper-bound soundness on compound prefix+range (e.g. a = ? AND b > ?):
+	// JSON containers (arrays/objects) sort above all scalars under evalCmp, so
+	// documents with matching leading scalar prefix components[:prefixLen] and a
+	// container at column prefixLen are stored at the truncated prefix key
+	// [ver][c_0]...[c_{prefixLen-1}][0x00] which sorts strictly before lower.
+	// Union that single exact term so container values are never dropped.
+	if prefixLen > 0 && span.HasLower && !span.HasUpper {
+		truncKey, truncOK := storeio.AppendIndexTermKey(
+			workspace.needle[:0], components[:prefixLen],
+		)
+		if cap(truncKey) > cap(workspace.needle) {
+			workspace.needle = truncKey
+		}
+		if truncOK {
+			workspace.lastProbe = IndexProbeStats{}
+			var err error
+			probe, err = s.appendPrimaryExactMasksKey(
+				probe[:0], workspace, indexID, truncKey,
+			)
 			if err != nil {
 				return dst, false, err
 			}
-			if !bounded {
-				workspace.rangeProbe = probe
-				workspace.rangeAcc = acc
-				workspace.rangeMerge = merge
-				workspace.rangeLast = last
-				workspace.lastProbe = IndexProbeStats{}
-				return dst, false, nil
+			if len(probe) != 0 {
+				if terms == primaryExactRangeMaxTerms {
+					workspace.rangeProbe = probe
+					workspace.rangeAcc = acc
+					workspace.rangeMerge = merge
+					workspace.rangeLast = last
+					workspace.lastProbe = IndexProbeStats{}
+					return dst, false, nil
+				}
+				postingPages += workspace.lastProbe.PostingPages
+				remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
+				if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
+					workspace.rangeProbe = probe
+					workspace.rangeAcc = acc
+					workspace.rangeMerge = merge
+					workspace.rangeLast = last
+					workspace.lastProbe = IndexProbeStats{}
+					return dst, false, nil
+				}
+				mergeWork += len(acc) + len(probe)
+				if len(acc) == 0 {
+					acc, probe = probe, acc[:0]
+				} else {
+					merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
+					acc, merge = merge, acc[:0]
+				}
+				terms++
 			}
 		}
 	}
@@ -2122,30 +2252,43 @@ func buildPrimaryExactIndexes(
 // singleton leaf envelope. Production exact indexes stage packs instead;
 // this remains for tests and Open of unreleased singleton-leaf images.
 
-// appendPrimaryExactDocumentTerm canonicalizes one document's compound exact
-// term. present is false when any component path is missing or non-scalar, in
-// which case the document does not contribute to this index.
+// appendPrimaryExactDocumentTerm canonicalizes one document's exact index term.
+// For a compound index (c_0, ..., c_{N-1}), it indexes the longest contiguous
+// leading scalar prefix (1..N components): full-arity rows emit the exact N-ary
+// canonical key (zero space overhead), while documents whose trailing column k
+// (k >= 1) is missing or non-scalar emit the truncated k-component canonical
+// tuple [ver][c_0]...[c_{k-1}][0x00]. Because orderedkey ascending component tags
+// are all >= 0x10 and the tuple terminator is 0x00, truncated prefix keys sort
+// strictly inside [PrefixLower(c_0..c_{p-1}), PrefixUpper(c_0..c_{p-1})) for
+// every prefix length p <= k and never collide with full-arity keys, making
+// arbitrary leftmost-prefix equality and prefix+range scans sound without extra
+// index copies. present is false only when column 0 is missing or non-scalar.
 func appendPrimaryExactDocumentTerm(
 	dst []byte,
 	components []storeio.IndexTermComponent,
 	exact *store.ExactIndex,
 	raw []byte,
 ) ([]byte, bool, error) {
+	n := 0
 	for i := 0; i < int(exact.N); i++ {
 		value, found, err := exact.Paths[i].GetRawTrusted(raw)
 		if err != nil {
 			return dst, false, err
 		}
 		if !found {
-			return dst, false, nil
+			break
 		}
 		component, ok := primaryExactComponent(value)
 		if !ok {
-			return dst, false, nil
+			break
 		}
 		components[i] = component
+		n = i + 1
 	}
-	key, ok := storeio.AppendIndexTermKey(dst, components[:exact.N])
+	if n == 0 {
+		return dst, false, nil
+	}
+	key, ok := storeio.AppendIndexTermKey(dst, components[:n])
 	if !ok {
 		return dst, false, fmt.Errorf(
 			"%w: exact term exceeds ordered-primary bound",
@@ -2153,6 +2296,28 @@ func appendPrimaryExactDocumentTerm(
 		)
 	}
 	return key, true, nil
+}
+
+// primaryExactTermArityAndNull validates a canonical exact term and returns
+// its component count and whether any component is NULL. Unique constraints
+// only enforce full-arity (count == exact.N) non-NULL tuples; truncated
+// leading-prefix terms emitted for missing trailing columns never conflict.
+func primaryExactTermArityAndNull(term []byte) (count int, containsNull bool, valid bool) {
+	containsNull, valid = storeio.IndexTermKeyContainsNull(term)
+	if !valid {
+		return 0, false, false
+	}
+	body := term[1 : len(term)-1]
+	var scratch [storeio.IndexTermMaxKeyBytes + 32]byte
+	for offset := 0; offset < len(body); {
+		_, _, next, err := orderedkey.DecodeComponent(scratch[:0], body, offset)
+		if err != nil || next <= offset {
+			return 0, false, false
+		}
+		count++
+		offset = next
+	}
+	return count, containsNull, count != 0
 }
 
 // appendPrimaryExactNeedleTerm canonicalizes a lookup needle from the caller's
