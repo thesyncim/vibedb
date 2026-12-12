@@ -317,6 +317,12 @@ func (cut PreparedAckCut) canonicalizeAndMarshal() (
 		return PreparedAckCut{}, nil, replication.Digest{}, [32]byte{}, ErrPreparedAckWire
 	}
 	cut.ServiceDirectoryDigest = replication.Digest(digest)
+	if len(cut.SourceRoster) == 0 {
+		cut.SourceRoster = nil
+	}
+	if len(cut.Subjects) == 0 {
+		cut.Subjects = nil
+	}
 	raw, err = vibejson.Marshal(&cut)
 	if err != nil || len(raw) == 0 || len(raw) > MaxPreparedAckCutBytes {
 		return PreparedAckCut{}, nil, replication.Digest{}, [32]byte{}, ErrPreparedAckWire

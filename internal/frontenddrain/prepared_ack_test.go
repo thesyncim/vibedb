@@ -124,3 +124,43 @@ func TestPreparedAckResponseBindsRequestAndAppliedRevision(t *testing.T) {
 		t.Fatalf("zero applied revision accepted: %v", err)
 	}
 }
+
+func TestPreparedAckCutCanonicalizesEmptyOptionalSlices(t *testing.T) {
+	cutNil, grantDigest := preparedAckTestCut(t)
+	cutNil.SourceRoster = nil
+	cutNil.Subjects = nil
+
+	cutEmpty := cutNil
+	cutEmpty.SourceRoster = make([]PreparedAckSource, 0)
+	cutEmpty.Subjects = make([]PreparedAckSubject, 0)
+
+	if cutNil.Digest() != cutEmpty.Digest() {
+		t.Fatalf("empty non-nil slices changed PreparedAckCut digest: nil=%x empty=%x",
+			cutNil.Digest(), cutEmpty.Digest())
+	}
+	reqNil := PreparedAckRequest{
+		Nonce: [16]byte{25}, DrainID: [32]byte{9}, GrantDigest: grantDigest,
+		SourcePrincipal: rafttransport.NodeID{26}, SourcePrincipalKeyDigest: [32]byte{27},
+		ReceiverNode: rafttransport.NodeID{3}, ReceiverIncarnation: 2,
+		ReceiverServiceKeyDigest: [32]byte{10}, ReceiverNodeRevision: 28,
+		SourceCut: cutNil,
+	}
+	reqEmpty := reqNil
+	reqEmpty.SourceCut = cutEmpty
+
+	rawNil, err := reqNil.Marshal()
+	if err != nil {
+		t.Fatalf("marshal nil slices: %v", err)
+	}
+	rawEmpty, err := reqEmpty.Marshal()
+	if err != nil {
+		t.Fatalf("marshal empty slices: %v", err)
+	}
+	if !bytes.Equal(rawNil, rawEmpty) {
+		t.Fatal("empty non-nil SourceRoster/Subjects produced non-canonical marshaled bytes")
+	}
+	opened, err := OpenPreparedAckRequest(rawEmpty)
+	if err != nil || opened.SourceCut.Digest() != cutNil.Digest() {
+		t.Fatalf("OpenPreparedAckRequest(empty) = (%+v, %v)", opened, err)
+	}
+}

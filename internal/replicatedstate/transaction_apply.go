@@ -313,11 +313,11 @@ func transactionControlAtScratch(
 ) (TransactionControlView, bool, error) {
 	var dst []byte
 	if scratch != nil {
-		dst = scratch.decodeRead[:0]
+		dst = scratch.transactionControlRead[:0]
 	}
 	raw, found, err := snapshot.appendRaw(dst, key[:])
 	if scratch != nil {
-		scratch.decodeRead = raw
+		scratch.transactionControlRead = raw
 	}
 	if err != nil || !found {
 		return TransactionControlView{}, found, err

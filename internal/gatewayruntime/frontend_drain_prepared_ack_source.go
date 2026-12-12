@@ -548,6 +548,9 @@ func frontendDrainPreparedAckSubjects(source gateway.FrontendDrainRuntimeCut) []
 			Lifecycle: uint8(record.Lifecycle), DrainFenceDigest: [32]byte(record.DrainFence.FenceDigest),
 		})
 	}
+	if len(result) == 0 {
+		return nil
+	}
 	slices.SortFunc(result, func(left, right frontenddrain.PreparedAckSubject) int {
 		return bytes.Compare(left.DrainID[:], right.DrainID[:])
 	})

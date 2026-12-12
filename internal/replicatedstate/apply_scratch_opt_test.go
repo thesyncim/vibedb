@@ -76,10 +76,12 @@ func TestApplyNormalBatchScratchResetParityAndGCSafety(t *testing.T) {
 		s.authorityRecord = make([]byte, 256)
 		s.slotRead = make([]byte, 512)
 		s.decodeRead = make([]byte, 512)
+		s.fixedDecode = true
 		s.sessionRecord = make([]byte, 512)
 		s.slotRecord = make([]byte, 512)
 		s.currentValue = make([]byte, 4096)
 		s.descriptors = make([]mutationValueDescriptor, 8)
+		s.transactionControlRead = make([]byte, 256)
 		s.transactionControlRecord = make([]byte, 256)
 		s.transactionPayloads[0] = TransactionRelationPayloadView{raw: []byte("payload-0")}
 		s.transactionPayloads[1] = TransactionRelationPayloadView{raw: []byte("payload-1")}
@@ -95,6 +97,8 @@ func TestApplyNormalBatchScratchResetParityAndGCSafety(t *testing.T) {
 
 		s.release()
 		if len(s.sessionRead) != 0 || cap(s.sessionRead) != 512 ||
+			len(s.transactionControlRead) != 0 || cap(s.transactionControlRead) != 256 ||
+			s.fixedDecode ||
 			len(s.currentValue) != 0 || cap(s.currentValue) != 4096 ||
 			len(s.descriptors) != 0 || cap(s.descriptors) != 8 ||
 			len(s.transactionRows) != 0 || s.beforeImages != nil ||
@@ -113,12 +117,14 @@ func TestApplyNormalBatchScratchResetParityAndGCSafety(t *testing.T) {
 		// Oversized non-pointer and pointer slices must be dropped to nil.
 		s.currentValue = make([]byte, maxNormalBatchRetainedBufferBytes+1)
 		s.sessionRead = make([]byte, maxNormalBatchRetainedBufferBytes+1)
+		s.transactionControlRead = make([]byte, maxNormalBatchRetainedBufferBytes+1)
 		s.descriptors = make([]mutationValueDescriptor, maxNormalBatchRetainedOverlayEntries+1)
 		s.transactionRows = make([]transactionRowMutation, maxNormalBatchRetainedOverlayEntries+1)
 		s.release()
-		if s.currentValue != nil || s.sessionRead != nil || s.descriptors != nil || s.transactionRows != nil {
-			t.Fatalf("oversized scratch buffers retained: current=%d session=%d desc=%d rows=%d",
-				cap(s.currentValue), cap(s.sessionRead), cap(s.descriptors), cap(s.transactionRows))
+		if s.currentValue != nil || s.sessionRead != nil || s.transactionControlRead != nil ||
+			s.descriptors != nil || s.transactionRows != nil {
+			t.Fatalf("oversized scratch buffers retained: current=%d session=%d txRead=%d desc=%d rows=%d",
+				cap(s.currentValue), cap(s.sessionRead), cap(s.transactionControlRead), cap(s.descriptors), cap(s.transactionRows))
 		}
 	})
 

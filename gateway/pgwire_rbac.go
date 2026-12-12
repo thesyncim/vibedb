@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	rbacCASMaxRetries      = 32
-	rbacAuthLookupTimeout  = 5 * time.Second
+	rbacCASMaxRetries     = 32
+	rbacAuthLookupTimeout = 5 * time.Second
 )
 
 // clusterRBACManager coordinates durable CAS-backed SQL RBAC state and a
@@ -418,12 +418,12 @@ func (s *postgresSession) prepareRBAC(
 	return stmt, nil
 }
 
-func (p *postgresRBACControlStatement) Kind() sqlast.Kind                      { return p.kind }
-func (p *postgresRBACControlStatement) ReturnsRows() bool                      { return false }
-func (p *postgresRBACControlStatement) NumParams() int                         { return 0 }
-func (p *postgresRBACControlStatement) ParamKind(int) driver.ParamKind         { return driver.ParamInvalid }
-func (p *postgresRBACControlStatement) ParamPosition(int) int                  { return 0 }
-func (p *postgresRBACControlStatement) Columns() []string                      { return nil }
+func (p *postgresRBACControlStatement) Kind() sqlast.Kind              { return p.kind }
+func (p *postgresRBACControlStatement) ReturnsRows() bool              { return false }
+func (p *postgresRBACControlStatement) NumParams() int                 { return 0 }
+func (p *postgresRBACControlStatement) ParamKind(int) driver.ParamKind { return driver.ParamInvalid }
+func (p *postgresRBACControlStatement) ParamPosition(int) int          { return 0 }
+func (p *postgresRBACControlStatement) Columns() []string              { return nil }
 func (p *postgresRBACControlStatement) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 	return dst
 }
@@ -627,12 +627,12 @@ func (s *postgresSession) wrapRBACStatement(
 	}
 }
 
-func (p *postgresRBACStatement) Kind() sqlast.Kind              { return p.inner.Kind() }
-func (p *postgresRBACStatement) ReturnsRows() bool              { return p.inner.ReturnsRows() }
-func (p *postgresRBACStatement) NumParams() int                 { return p.inner.NumParams() }
+func (p *postgresRBACStatement) Kind() sqlast.Kind                { return p.inner.Kind() }
+func (p *postgresRBACStatement) ReturnsRows() bool                { return p.inner.ReturnsRows() }
+func (p *postgresRBACStatement) NumParams() int                   { return p.inner.NumParams() }
 func (p *postgresRBACStatement) ParamKind(i int) driver.ParamKind { return p.inner.ParamKind(i) }
-func (p *postgresRBACStatement) ParamPosition(i int) int        { return p.inner.ParamPosition(i) }
-func (p *postgresRBACStatement) Columns() []string              { return p.inner.Columns() }
+func (p *postgresRBACStatement) ParamPosition(i int) int          { return p.inner.ParamPosition(i) }
+func (p *postgresRBACStatement) Columns() []string                { return p.inner.Columns() }
 func (p *postgresRBACStatement) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 	return p.inner.AppendSchema(dst)
 }
@@ -664,6 +664,62 @@ func (p *postgresRBACStatement) ParamTypeTargetDefault(i int) bool {
 		return t.ParamTypeTargetDefault(i)
 	}
 	return false
+}
+
+func (p *postgresRBACStatement) SessionLocal() bool {
+	if p == nil || p.inner == nil {
+		return false
+	}
+	sl, ok := p.inner.(pgwire.BackendStatementSessionLocal)
+	return ok && sl.SessionLocal()
+}
+
+// RetainedBytes forwards the inner statement's exact retained-byte contract
+// plus an upper bound on this RBAC wrapper's owned metadata so RBAC-enabled
+// gateways preserve pgwire's exact prepared-input accounting for large VALUES
+// writes instead of falling back to the generic SQL*128 multiplier.
+func (p *postgresRBACStatement) RetainedBytes() (int, bool) {
+	if p == nil || p.inner == nil {
+		return 0, false
+	}
+	reporter, ok := p.inner.(pgwire.BackendStatementRetainedBytes)
+	if !ok {
+		return 0, false
+	}
+	innerBytes, ok := reporter.RetainedBytes()
+	if !ok || innerBytes < 0 {
+		return 0, false
+	}
+	const maxInt = int(^uint(0) >> 1)
+	const fixedBytes = 256
+	const checkSlotBytes = 32
+	add := func(total, n int) (int, bool) {
+		if n < 0 || total > maxInt-n {
+			return 0, false
+		}
+		return total + n, true
+	}
+	total, ok := add(innerBytes, fixedBytes)
+	if !ok {
+		return 0, false
+	}
+	if cap(p.plan.Checks) > (maxInt-total)/checkSlotBytes {
+		return 0, false
+	}
+	total += cap(p.plan.Checks) * checkSlotBytes
+	for _, check := range p.plan.Checks {
+		total, ok = add(total, len(check.Table))
+		if !ok {
+			return 0, false
+		}
+	}
+	for _, s := range [...]string{p.plan.Action, p.cleanup.dropName, p.cleanup.oldName, p.cleanup.newName} {
+		total, ok = add(total, len(s))
+		if !ok {
+			return 0, false
+		}
+	}
+	return total, true
 }
 
 func (p *postgresRBACStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {

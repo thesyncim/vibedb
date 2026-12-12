@@ -716,3 +716,102 @@ func TestPGWireRBACLiveRF3Cluster(t *testing.T) {
 		t.Fatal("live RF3 COPY FROM entered CopyIn mode despite missing INSERT privilege")
 	}
 }
+
+var (
+	_ pgwire.BackendStatementParseReuser              = (*postgresRBACStatement)(nil)
+	_ pgwire.BackendStatementSessionLocal             = (*postgresRBACStatement)(nil)
+	_ pgwire.BackendStatementRetainedBytes            = (*postgresRBACStatement)(nil)
+	_ pgwire.BackendStatementParamTyper               = (*postgresRBACStatement)(nil)
+	_ pgwire.BackendStatementParamTypePositioner      = (*postgresRBACStatement)(nil)
+	_ pgwire.BackendStatementParamTypeTargetDefaulter = (*postgresRBACStatement)(nil)
+)
+
+// TestPostgreSQLRBACWrappedLargeValuesWritePreservesRetainedBytes verifies that
+// RBAC statement wrapping forwards pgwire.BackendStatementRetainedBytes so a
+// large multi-row INSERT VALUES (~300 KiB, as used by node memory qualification)
+// stays under pgwire's 16 MiB prepared-input budget instead of falling back to
+// the generic len(sql)*128 multiplier and failing with SQLSTATE 54000.
+func TestPostgreSQLRBACWrappedLargeValuesWritePreservesRetainedBytes(t *testing.T) {
+	executor, _ := newSQLRF3TestExecutor(t)
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 1
+	writes := 0
+	backend := &PostgreSQLBackend{
+		Executor:  executor,
+		RBACStore: driver.NewMemoryRBACStore(),
+		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
+			return authority, nil
+		},
+		Write: func(context.Context, serviceauthz.Authority, Query) (*Result, error) {
+			writes++
+			return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 50}, nil
+		},
+	}
+
+	payload := strings.Repeat("x", 6<<10)
+	var b strings.Builder
+	b.WriteString("INSERT INTO messages (id, v) VALUES ")
+	for row := range 50 {
+		if row > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "('row-%02d', '%s')", row, payload)
+	}
+	largeSQL := b.String()
+	if len(largeSQL)*128 <= 16<<20 {
+		t.Fatalf("test SQL too small to exercise 16 MiB fallback: len=%d", len(largeSQL))
+	}
+
+	session, err := backend.NewSession(t.Context(), pgwire.SessionIdentity{User: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	stmt, err := session.Prepare(t.Context(), largeSQL)
+	if err != nil {
+		t.Fatalf("Prepare large VALUES with RBACStore: %v", err)
+	}
+	wrapped, ok := stmt.(*postgresRBACStatement)
+	if !ok {
+		t.Fatalf("expected *postgresRBACStatement wrapper when RBACStore is set, got %T", stmt)
+	}
+	retained, ok := wrapped.RetainedBytes()
+	if !ok || retained <= len(largeSQL) || retained > len(largeSQL)+(4<<10) {
+		t.Fatalf("RBAC wrapped RetainedBytes = (%d, %v), want exact bounded size near %d", retained, ok, len(largeSQL))
+	}
+	if err := stmt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := wrapped.RetainedBytes(); ok {
+		t.Fatal("closed RBAC-wrapped write still reported RetainedBytes=true")
+	}
+
+	// End-to-end extended Parse/Bind/Execute/Sync through pgwire.Server must not
+	// fail with SQLSTATE 54000.
+	server, err := pgwire.NewServerWithBackend(backend, pgwire.Options{
+		Auth:     pgwire.Trust(),
+		Database: "app",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	wire := openSQLDiagnosticWireSession(t, server)
+	var parseBody []byte
+	parseBody = append(parseBody, 0)
+	parseBody = append(parseBody, largeSQL...)
+	parseBody = append(parseBody, 0, 0, 0)
+	bindBody := []byte{0, 0, 0, 0, 0, 0, 0, 0}
+	execBody := []byte{0, 0, 0, 0, 0}
+	typedProtocolPipeline(wire.conn,
+		typedProtocolFrame('P', parseBody),
+		typedProtocolFrame('B', bindBody),
+		typedProtocolFrame('E', execBody),
+		typedProtocolFrame('S', nil),
+	)
+	msgs := sqlDiagnosticProtocolMessages(t, wire.conn, wire.reader)
+	wireRequireOK(t, msgs, 'I')
+	if len(msgs['C']) != 1 || writes != 1 {
+		t.Fatalf("extended large VALUES write: commandCompletes=%d writes=%d", len(msgs['C']), writes)
+	}
+}
