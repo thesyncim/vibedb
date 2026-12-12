@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -27,6 +28,8 @@ func stripRF3RuntimeOps(m rf3Manifest) rf3Manifest {
 	}
 	m.PITR = nil
 	m.ResourceGuard = nil
+	m.MetricsHTTPListenAddress = ""
+	m.Observability = gatewayruntime.ObservabilityConfig{}
 	return m
 }
 
@@ -237,6 +240,8 @@ func reloadPreparedRF3Groups(ctx context.Context, current *rf3Manifest, profile 
 	}
 	next.PITR = current.PITR
 	next.ResourceGuard = current.ResourceGuard
+	next.MetricsHTTPListenAddress = current.MetricsHTTPListenAddress
+	next.Observability = current.Observability
 	if err := validateRF3GroupTransition(*current, next); err != nil {
 		return err
 	}

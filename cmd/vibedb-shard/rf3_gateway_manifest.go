@@ -8,16 +8,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibejson"
 )
 
 type rf3ServeNodeRuntimeOps struct {
 	MetricsHTTPListenAddress string
 	FrontendDrainGracePeriod time.Duration
-	MaxMemoryBytes           uint64
-	MinFreeDiskBytes         uint64
-	DiskWatermarkPath        string
-	SlowQueryThreshold       time.Duration
+	MaxMemoryBytes                    uint64
+	MinFreeDiskBytes                  uint64
+	DiskWatermarkPath                 string
+	DiskSoftPressurePct               int
+	DiskHardReservePct                int
+	DiskMinFreeBytes                  uint64
+	SlowQueryThreshold                time.Duration
+	Observability                     gatewayruntime.ObservabilityConfig
 	ControllerLeaseDir                string
 	ControllerLeaseKey                string
 	ControllerLeaseTTL                time.Duration
