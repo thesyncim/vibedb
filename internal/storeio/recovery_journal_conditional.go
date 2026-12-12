@@ -384,11 +384,8 @@ func (rj *RecoveryJournal) AppendPreparedConditionalBatch(
 	end, ok := checkedSizeAdd(
 		rj.cursor, uint64(plan.padded), ^uint64(0),
 	)
-	if !ok || end > rj.header.Capacity {
+	if !ok || end > rj.capacityLimit() {
 		return 0, ErrRecoveryJournalFull
-	}
-	if cap(rj.scratch) < plan.padded {
-		rj.scratch = make([]byte, plan.padded)
 	}
 	rec := RecoveryRecord{
 		Sequence:   rj.nextSequence,
@@ -405,6 +402,12 @@ func (rj *RecoveryJournal) AppendPreparedConditionalBatch(
 		rj.validateAppendRecord(rec)
 	if err != nil {
 		return 0, err
+	}
+	if err := rj.ensureAppendCapacity(end); err != nil {
+		return 0, err
+	}
+	if cap(rj.scratch) < plan.padded {
+		rj.scratch = make([]byte, plan.padded)
 	}
 	if _, err := encodeRecoveryConditionalBatchRecordPrepared(
 		rj.scratch[:plan.padded], rj.header.SectorSize, rec, plan,

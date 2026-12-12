@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -100,11 +102,23 @@ const (
 	recoveryJournalMagic = "VJOURNAL"
 	recoveryRecordMagic  = uint32(0x44455256) // "VRED", little-endian.
 
+	// RecoveryJournalAdaptiveInitialCapacityBytes is the default compact
+	// starting record-region capacity (64 KiB) for adaptive growable journals.
+	// Tiny or idle tables start ~32x smaller than an eagerly preallocated 2 MiB
+	// journal and grow geometrically on demand up to MaxCapacity.
+	RecoveryJournalAdaptiveInitialCapacityBytes = uint64(64 << 10)
+	// recoveryJournalAdaptiveGrowthFactor scales an adaptive journal's
+	// preallocated capacity geometrically (64 KiB -> 256 KiB -> 1 MiB ->
+	// MaxCapacity) so write bursts amortize growth syncs without eager bloat.
+	recoveryJournalAdaptiveGrowthFactor = uint64(4)
+
 	// Sealed capacity fixes the file geometry. Bit 0 alone additionally requires
 	// private physical backing; bit 1 explicitly selects portable allocation.
-	// Older readers reject bit 1. Every other flag remains invalid.
-	recoveryJournalFlagSealedCapacity   = uint32(1)
-	recoveryJournalFlagPortableCapacity = uint32(2)
+	// Bit 2 enables adaptive growable capacity (mutually exclusive with bits 0
+	// and 1). Every other flag remains invalid.
+	recoveryJournalFlagSealedCapacity   = uint32(1 << 0)
+	recoveryJournalFlagPortableCapacity = uint32(1 << 1)
+	recoveryJournalFlagAdaptiveCapacity = uint32(1 << 2)
 
 	// RecordKindPut marks a same-size inline value replacement.
 	recoveryRecordKindPut = uint16(1)
@@ -233,6 +247,19 @@ type RecoveryJournalHeader struct {
 	// PortableCapacity retains the exact sealed size without requiring private
 	// physical reservation. It is valid only with SealedCapacity.
 	PortableCapacity bool
+	// AdaptiveCapacity enables compact initial preallocation (InitialCapacity,
+	// defaulting to 64 KiB clamped to MaxCapacity), automatic crash-safe
+	// geometric growth on append up to MaxCapacity (64 KiB -> 256 KiB -> 1 MiB
+	// -> MaxCapacity), and automatic truncation back to InitialCapacity on clean
+	// recycle. It is mutually exclusive with SealedCapacity/PortableCapacity.
+	AdaptiveCapacity bool
+	// InitialCapacity is the compact starting and post-recycle capacity for an
+	// AdaptiveCapacity journal. Must be zero when AdaptiveCapacity is false.
+	InitialCapacity uint64
+	// MaxCapacity is the upper capacity ceiling for an AdaptiveCapacity journal
+	// before Append reports ErrRecoveryJournalFull. Must be zero when
+	// AdaptiveCapacity is false.
+	MaxCapacity uint64
 	// RecycleCount is strictly monotonic across header publications (recycle or
 	// capacity growth). Recovery selects the semantically valid header slot with
 	// the highest count. A checksum-invalid torn publication may fall back; a
@@ -595,6 +622,9 @@ func validateRecoveryJournalHeader(h RecoveryJournalHeader) error {
 	if h.PortableCapacity && !h.SealedCapacity {
 		return fmt.Errorf("%w: portable capacity requires sealed geometry", ErrRecoveryJournalCorrupt)
 	}
+	if h.AdaptiveCapacity && (h.SealedCapacity || h.PortableCapacity) {
+		return fmt.Errorf("%w: adaptive capacity conflicts with sealed geometry", ErrRecoveryJournalCorrupt)
+	}
 	if h.Format != RecoveryJournalFormat {
 		return fmt.Errorf("%w: format", ErrRecoveryJournalCorrupt)
 	}
@@ -607,10 +637,25 @@ func validateRecoveryJournalHeader(h RecoveryJournalHeader) error {
 	if h.BaseGeneration == 0 {
 		return fmt.Errorf("%w: base generation", ErrRecoveryJournalCorrupt)
 	}
+	sector := uint64(h.SectorSize)
 	if h.Capacity == 0 ||
 		h.Capacity > RecoveryJournalMaxCapacityBytes ||
-		h.Capacity%uint64(h.SectorSize) != 0 {
+		h.Capacity%sector != 0 {
 		return fmt.Errorf("%w: capacity", ErrRecoveryJournalCorrupt)
+	}
+	if h.AdaptiveCapacity {
+		if h.InitialCapacity == 0 ||
+			h.InitialCapacity > RecoveryJournalMaxCapacityBytes ||
+			h.InitialCapacity%sector != 0 ||
+			h.MaxCapacity == 0 ||
+			h.MaxCapacity > RecoveryJournalMaxCapacityBytes ||
+			h.MaxCapacity%sector != 0 ||
+			h.InitialCapacity > h.MaxCapacity ||
+			h.Capacity < h.InitialCapacity {
+			return fmt.Errorf("%w: adaptive capacity bounds", ErrRecoveryJournalCorrupt)
+		}
+	} else if h.InitialCapacity != 0 || h.MaxCapacity != 0 {
+		return fmt.Errorf("%w: non-adaptive header carries adaptive bounds", ErrRecoveryJournalCorrupt)
 	}
 	if h.RecycleCount == 0 {
 		return fmt.Errorf("%w: recycle count", ErrRecoveryJournalCorrupt)
@@ -657,7 +702,14 @@ func EncodeRecoveryJournalHeader(dst []byte, h RecoveryJournalHeader) ([]byte, e
 	if h.PortableCapacity {
 		flags |= recoveryJournalFlagPortableCapacity
 	}
+	if h.AdaptiveCapacity {
+		flags |= recoveryJournalFlagAdaptiveCapacity
+	}
 	binary.LittleEndian.PutUint32(sector[88:92], flags)
+	if h.AdaptiveCapacity {
+		binary.LittleEndian.PutUint64(sector[92:100], h.MaxCapacity)
+		binary.LittleEndian.PutUint64(sector[100:108], h.InitialCapacity)
+	}
 	checksum := PageChecksum(sector[:RecoveryJournalHeaderSize-8])
 	binary.LittleEndian.PutUint32(sector[RecoveryJournalHeaderSize-8:RecoveryJournalHeaderSize-4], checksum)
 	binary.LittleEndian.PutUint32(sector[RecoveryJournalHeaderSize-4:], ^checksum)
@@ -696,14 +748,21 @@ func DecodeRecoveryJournalHeader(src []byte) (RecoveryJournalHeader, error) {
 	h.Capacity = binary.LittleEndian.Uint64(src[72:80])
 	h.RecycleCount = binary.LittleEndian.Uint64(src[80:88])
 	flags := binary.LittleEndian.Uint32(src[88:92])
-	if flags&^(recoveryJournalFlagSealedCapacity|recoveryJournalFlagPortableCapacity) != 0 {
+	if flags&^(recoveryJournalFlagSealedCapacity|recoveryJournalFlagPortableCapacity|recoveryJournalFlagAdaptiveCapacity) != 0 {
 		return RecoveryJournalHeader{}, fmt.Errorf("%w: header flags", ErrRecoveryJournalCorrupt)
-	}
-	if !allZero(src[92 : RecoveryJournalHeaderSize-8]) {
-		return RecoveryJournalHeader{}, fmt.Errorf("%w: header reserved bytes", ErrRecoveryJournalCorrupt)
 	}
 	h.SealedCapacity = flags&recoveryJournalFlagSealedCapacity != 0
 	h.PortableCapacity = flags&recoveryJournalFlagPortableCapacity != 0
+	h.AdaptiveCapacity = flags&recoveryJournalFlagAdaptiveCapacity != 0
+	if h.AdaptiveCapacity {
+		h.MaxCapacity = binary.LittleEndian.Uint64(src[92:100])
+		h.InitialCapacity = binary.LittleEndian.Uint64(src[100:108])
+		if !allZero(src[108 : RecoveryJournalHeaderSize-8]) {
+			return RecoveryJournalHeader{}, fmt.Errorf("%w: header reserved bytes", ErrRecoveryJournalCorrupt)
+		}
+	} else if !allZero(src[92 : RecoveryJournalHeaderSize-8]) {
+		return RecoveryJournalHeader{}, fmt.Errorf("%w: header reserved bytes", ErrRecoveryJournalCorrupt)
+	}
 	if err := validateRecoveryJournalHeader(h); err != nil {
 		return RecoveryJournalHeader{}, err
 	}
@@ -1328,10 +1387,19 @@ type RecoveryJournal struct {
 	// writeAt is injected so a fault seam can intercept the append write.
 	writeAt func(p []byte, off int64) (int, error)
 	// bufferedWrites coalesces sequential record appends in user space until
-	// the buffer fills or Flush/Sync/Replay/GrowCapacity/Close runs.
-	bufferedWrites bool
-	writeBuf       []byte
-	writeBufOff    int64
+	// the buffer fills or Flush/Sync/Replay/GrowCapacity/Close runs. writeBufMu
+	// and hasBufferedBytes synchronize Flush called concurrently from group-
+	// commit Sync against Recycle/writeRegionBytes without adding lock overhead
+	// when bufferedWrites is disabled.
+	bufferedWrites   atomic.Bool
+	hasBufferedBytes atomic.Bool
+	writeBufMu       sync.Mutex
+	writeBuf         []byte
+	writeBufOff      int64
+	// adaptivePowerSafe selects the header-sync barrier strength used when an
+	// AdaptiveCapacity journal grows automatically on append. Defaults to true
+	// (power-safe barrier) so tier transitions preserve full durability.
+	adaptivePowerSafe bool
 }
 
 const recoveryJournalWriteBufSize = 64 * 1024
@@ -1342,38 +1410,53 @@ func (rj *RecoveryJournal) SetBufferedWrites(enabled bool) error {
 	if rj == nil {
 		return nil
 	}
+	rj.writeBufMu.Lock()
+	defer rj.writeBufMu.Unlock()
 	if !enabled {
-		if err := rj.Flush(); err != nil {
+		if err := rj.flushLocked(); err != nil {
 			return err
 		}
 	}
-	rj.bufferedWrites = enabled
+	rj.bufferedWrites.Store(enabled)
 	return nil
 }
 
 // Flush writes any buffered record bytes to the underlying file descriptor
 // without issuing an OS fsync barrier.
 func (rj *RecoveryJournal) Flush() error {
-	if rj == nil || len(rj.writeBuf) == 0 {
+	if rj == nil || !rj.hasBufferedBytes.Load() {
+		return nil
+	}
+	rj.writeBufMu.Lock()
+	defer rj.writeBufMu.Unlock()
+	return rj.flushLocked()
+}
+
+func (rj *RecoveryJournal) flushLocked() error {
+	if len(rj.writeBuf) == 0 {
+		rj.hasBufferedBytes.Store(false)
 		return nil
 	}
 	err := writeRecoveryJournalFull(rj.writeAt, rj.writeBuf, rj.writeBufOff)
 	rj.writeBuf = rj.writeBuf[:0]
+	rj.hasBufferedBytes.Store(false)
 	return err
 }
 
 func (rj *RecoveryJournal) writeRegionBytes(data []byte, offset int64) error {
-	if !rj.bufferedWrites {
+	if !rj.bufferedWrites.Load() {
 		return writeRecoveryJournalFull(rj.writeAt, data, offset)
 	}
+	rj.writeBufMu.Lock()
+	defer rj.writeBufMu.Unlock()
 	if len(rj.writeBuf) > 0 && rj.writeBufOff+int64(len(rj.writeBuf)) != offset {
-		if err := rj.Flush(); err != nil {
+		if err := rj.flushLocked(); err != nil {
 			return err
 		}
 	}
 	if len(rj.writeBuf)+len(data) > recoveryJournalWriteBufSize {
 		if len(rj.writeBuf) > 0 {
-			if err := rj.Flush(); err != nil {
+			if err := rj.flushLocked(); err != nil {
 				return err
 			}
 		}
@@ -1388,6 +1471,7 @@ func (rj *RecoveryJournal) writeRegionBytes(data []byte, offset int64) error {
 		rj.writeBufOff = offset
 	}
 	rj.writeBuf = append(rj.writeBuf, data...)
+	rj.hasBufferedBytes.Store(len(rj.writeBuf) > 0)
 	return nil
 }
 
@@ -1463,38 +1547,132 @@ func (i *RecoveryJournalInspection) Close() error {
 	return err
 }
 
+func roundUpRecoveryCapacity(capacity, sector uint64) (uint64, bool) {
+	if capacity == 0 || capacity > RecoveryJournalMaxCapacityBytes || sector == 0 {
+		return 0, false
+	}
+	if remainder := capacity % sector; remainder != 0 {
+		return checkedSizeAdd(capacity, sector-remainder, RecoveryJournalMaxCapacityBytes)
+	}
+	return capacity, true
+}
+
+func nextAdaptiveJournalCapacity(current, needed, maxCap, sector uint64) (uint64, bool) {
+	if needed > maxCap || sector == 0 || current == 0 || maxCap > RecoveryJournalMaxCapacityBytes {
+		return 0, false
+	}
+	if needed <= current {
+		return current, true
+	}
+	target := current
+	for target < needed {
+		if target > maxCap/recoveryJournalAdaptiveGrowthFactor {
+			target = maxCap
+			break
+		}
+		next := target * recoveryJournalAdaptiveGrowthFactor
+		if next <= target {
+			target = maxCap
+			break
+		}
+		target = next
+	}
+	if target > maxCap {
+		target = maxCap
+	}
+	if target < needed {
+		target = needed
+	}
+	if remainder := target % sector; remainder != 0 {
+		var ok bool
+		target, ok = checkedSizeAdd(target, sector-remainder, maxCap)
+		if !ok {
+			target = maxCap
+		}
+	}
+	return target, target >= needed && target <= maxCap && target%sector == 0
+}
+
+// CreateAdaptiveRecoveryJournal creates a compact, crash-safe adaptive journal
+// that starts at InitialCapacity (defaulting to 64 KiB clamped to MaxCapacity)
+// and grows geometrically on demand (64 KiB -> 256 KiB -> 1 MiB -> MaxCapacity)
+// before automatically shrinking back on clean Recycle.
+func CreateAdaptiveRecoveryJournal(
+	file *os.File, h RecoveryJournalHeader,
+) (*RecoveryJournal, error) {
+	h.AdaptiveCapacity = true
+	return CreateRecoveryJournal(file, h)
+}
+
 // CreateRecoveryJournal preallocates a fresh journal file, writes its header,
 // and syncs both. capacity is the record-region byte budget; it is rounded up
 // to a whole sector. The file is preallocated to header+capacity so no append
 // extends it or commits filesystem metadata under an acknowledgement sync.
-// An ordinary journal may explicitly GrowCapacity before a later append
-// reaches its point of no return. A sealed journal is immutable.
+// When AdaptiveCapacity is set, the file starts compact at InitialCapacity
+// (default 64 KiB clamped to MaxCapacity) and grows geometrically up to
+// MaxCapacity on demand. An ordinary journal may explicitly GrowCapacity before
+// a later append reaches its point of no return. A sealed journal is immutable.
 func CreateRecoveryJournal(
 	file *os.File, h RecoveryJournalHeader,
 ) (*RecoveryJournal, error) {
 	if err := validateRecoveryJournalGeometry(h); err != nil {
 		return nil, err
 	}
-	if h.Capacity == 0 || h.Capacity > RecoveryJournalMaxCapacityBytes {
-		return nil, fmt.Errorf("%w: capacity", ErrRecoveryJournalCorrupt)
-	}
 	sector := uint64(h.SectorSize)
-	if remainder := h.Capacity % sector; remainder != 0 {
-		if h.SealedCapacity {
-			return nil, fmt.Errorf(
-				"%w: sealed recovery journal capacity is not sector aligned",
-				ErrSealedCapacityMismatch,
-			)
+	if h.AdaptiveCapacity {
+		if h.SealedCapacity || h.PortableCapacity {
+			return nil, fmt.Errorf("%w: adaptive capacity conflicts with sealed geometry", ErrRecoveryJournalCorrupt)
 		}
-		rounded, ok := checkedSizeAdd(
-			h.Capacity,
-			sector-remainder,
-			RecoveryJournalMaxCapacityBytes,
-		)
+		maxCap := h.MaxCapacity
+		inferredMax := false
+		if maxCap == 0 {
+			maxCap = h.Capacity
+			inferredMax = true
+		}
+		roundedMax, ok := roundUpRecoveryCapacity(maxCap, sector)
 		if !ok {
 			return nil, fmt.Errorf("%w: capacity", ErrRecoveryJournalCorrupt)
 		}
-		h.Capacity = rounded
+		h.MaxCapacity = roundedMax
+		if h.InitialCapacity == 0 {
+			h.InitialCapacity = min(h.MaxCapacity, RecoveryJournalAdaptiveInitialCapacityBytes)
+		} else {
+			roundedInit, ok := roundUpRecoveryCapacity(h.InitialCapacity, sector)
+			if !ok || roundedInit > h.MaxCapacity {
+				return nil, fmt.Errorf("%w: adaptive initial capacity", ErrRecoveryJournalCorrupt)
+			}
+			h.InitialCapacity = roundedInit
+		}
+		if inferredMax || h.Capacity == 0 {
+			h.Capacity = h.InitialCapacity
+		} else {
+			roundedStart, ok := roundUpRecoveryCapacity(h.Capacity, sector)
+			if !ok || roundedStart < h.InitialCapacity || roundedStart > h.MaxCapacity {
+				return nil, fmt.Errorf("%w: capacity", ErrRecoveryJournalCorrupt)
+			}
+			h.Capacity = roundedStart
+		}
+	} else {
+		if h.Capacity == 0 || h.Capacity > RecoveryJournalMaxCapacityBytes {
+			return nil, fmt.Errorf("%w: capacity", ErrRecoveryJournalCorrupt)
+		}
+		if remainder := h.Capacity % sector; remainder != 0 {
+			if h.SealedCapacity {
+				return nil, fmt.Errorf(
+					"%w: sealed recovery journal capacity is not sector aligned",
+					ErrSealedCapacityMismatch,
+				)
+			}
+			rounded, ok := checkedSizeAdd(
+				h.Capacity,
+				sector-remainder,
+				RecoveryJournalMaxCapacityBytes,
+			)
+			if !ok {
+				return nil, fmt.Errorf("%w: capacity", ErrRecoveryJournalCorrupt)
+			}
+			h.Capacity = rounded
+		}
 	}
 	h.RecycleCount = 1
 	if err := validateRecoveryJournalHeader(h); err != nil {
@@ -1655,6 +1833,17 @@ func openRecoveryJournal(
 	if err := recoveryJournalScanTail(rj); err != nil {
 		return nil, err
 	}
+	// If a crash occurred right after syncing a shrunk adaptive header and before
+	// file.Truncate completed, self-heal the unreferenced trailing suffix on
+	// mutable reopen so disk space is reclaimed cleanly.
+	if !inspectionOnly && header.AdaptiveCapacity {
+		want := int64(recoveryJournalRegionStart) + int64(header.Capacity)
+		if info, statErr := file.Stat(); statErr == nil && info.Mode().IsRegular() && info.Size() > want {
+			if err := file.Truncate(want); err == nil {
+				_ = file.Sync()
+			}
+		}
+	}
 	return rj, nil
 }
 
@@ -1674,14 +1863,64 @@ func requireExactRegularFileSize(file *os.File, expected int64) error {
 
 func newRecoveryJournalManager(file *os.File, h RecoveryJournalHeader) *RecoveryJournal {
 	rj := &RecoveryJournal{
-		file:            file,
-		header:          h,
-		scratch:         make([]byte, RecoveryJournalHeaderSize),
-		journalSync:     filesystemSync,
-		journalDataSync: dataSync,
+		file:              file,
+		header:            h,
+		scratch:           make([]byte, RecoveryJournalHeaderSize),
+		journalSync:       filesystemSync,
+		journalDataSync:   dataSync,
+		adaptivePowerSafe: true,
 	}
 	rj.writeAt = file.WriteAt
 	return rj
+}
+
+// SetAdaptiveGrowthPowerSafe selects the header-sync durability strength used
+// when an AdaptiveCapacity journal automatically grows on append. By default
+// automatic tier growth uses power-safe syncs.
+func (rj *RecoveryJournal) SetAdaptiveGrowthPowerSafe(powerSafe bool) {
+	if rj != nil {
+		rj.adaptivePowerSafe = powerSafe
+	}
+}
+
+// Capacity reports the current preallocated record-region byte capacity.
+func (rj *RecoveryJournal) Capacity() uint64 {
+	if rj == nil {
+		return 0
+	}
+	return rj.header.Capacity
+}
+
+// MaxCapacity reports the maximum record-region capacity this journal can grow
+// to automatically (MaxCapacity for adaptive journals, Capacity otherwise).
+func (rj *RecoveryJournal) MaxCapacity() uint64 {
+	if rj == nil {
+		return 0
+	}
+	return rj.capacityLimit()
+}
+
+func (rj *RecoveryJournal) capacityLimit() uint64 {
+	if rj.header.AdaptiveCapacity && rj.header.MaxCapacity > rj.header.Capacity {
+		return rj.header.MaxCapacity
+	}
+	return rj.header.Capacity
+}
+
+func (rj *RecoveryJournal) ensureAppendCapacity(end uint64) error {
+	if end <= rj.header.Capacity {
+		return nil
+	}
+	if !rj.header.AdaptiveCapacity || end > rj.header.MaxCapacity {
+		return ErrRecoveryJournalFull
+	}
+	target, ok := nextAdaptiveJournalCapacity(
+		rj.header.Capacity, end, rj.header.MaxCapacity, uint64(rj.header.SectorSize),
+	)
+	if !ok {
+		return ErrRecoveryJournalFull
+	}
+	return rj.GrowCapacity(target, rj.adaptivePowerSafe)
 }
 
 // Header returns the value-only journal identity and geometry.
@@ -1867,8 +2106,11 @@ func (rj *RecoveryJournal) Append(kind uint16, generation uint64, key, value []b
 		return 0, fmt.Errorf("%w: record key or value length", ErrInvalidWrite)
 	}
 	end, ok := checkedSizeAdd(rj.cursor, uint64(padded), ^uint64(0))
-	if !ok || end > rj.header.Capacity {
+	if !ok || end > rj.capacityLimit() {
 		return 0, ErrRecoveryJournalFull
+	}
+	if err := rj.ensureAppendCapacity(end); err != nil {
+		return 0, err
 	}
 	if cap(rj.scratch) < padded {
 		rj.scratch = make([]byte, padded)
@@ -1904,7 +2146,7 @@ func (rj *RecoveryJournal) Fits(keyLen, valueLen int) bool {
 		return false
 	}
 	end, ok := checkedSizeAdd(rj.cursor, uint64(padded), ^uint64(0))
-	return ok && end <= rj.header.Capacity
+	return ok && end <= rj.capacityLimit()
 }
 
 // GrowCapacity raises the preallocated record-region capacity to at least
@@ -2036,6 +2278,9 @@ func (rj *RecoveryJournal) ShrinkCapacity(
 	}
 	next := rj.header
 	next.Capacity = target
+	if next.AdaptiveCapacity && target < next.InitialCapacity {
+		next.InitialCapacity = target
+	}
 	next.RecycleCount++
 	slot := rj.headerSlot ^ 1
 	if err := rj.writeHeader(slot, next); err != nil {
@@ -2127,7 +2372,7 @@ func (rj *RecoveryJournal) PreparedBatchFits(plan RecoveryBatchPlan) bool {
 	end, ok := checkedSizeAdd(
 		rj.cursor, uint64(plan.padded), ^uint64(0),
 	)
-	return ok && end <= rj.header.Capacity
+	return ok && end <= rj.capacityLimit()
 }
 
 // AppendBatch writes one batch record carrying entries at the cursor and
@@ -2198,11 +2443,8 @@ func (rj *RecoveryJournal) appendPreparedBatch(
 	end, ok := checkedSizeAdd(
 		rj.cursor, uint64(plan.padded), ^uint64(0),
 	)
-	if !ok || end > rj.header.Capacity {
+	if !ok || end > rj.capacityLimit() {
 		return 0, ErrRecoveryJournalFull
-	}
-	if cap(rj.scratch) < plan.padded {
-		rj.scratch = make([]byte, plan.padded)
 	}
 	rec := RecoveryRecord{
 		Sequence:   rj.nextSequence,
@@ -2214,6 +2456,12 @@ func (rj *RecoveryJournal) appendPreparedBatch(
 		rj.validateAppendRecord(rec)
 	if err != nil {
 		return 0, err
+	}
+	if err := rj.ensureAppendCapacity(end); err != nil {
+		return 0, err
+	}
+	if cap(rj.scratch) < plan.padded {
+		rj.scratch = make([]byte, plan.padded)
 	}
 	if _, err := encodeRecoveryBatchRecordPrepared(
 		rj.scratch[:plan.padded], rj.header.SectorSize, rec, plan,
@@ -2443,11 +2691,18 @@ func (rj *RecoveryJournal) RecycleCertifiedPrefix(
 func (rj *RecoveryJournal) recycleHeader(
 	baseGeneration uint64, powerSafe bool,
 ) error {
-	// An empty journal already anchored at the requested durable generation is
-	// the exact target header: cursor zero also proves nextSequence-1 equals the
-	// retained BaseSequence, including the terminal Max/zero-sentinel pair. Do
-	// not spend an alternating-slot generation or issue a redundant barrier.
-	if rj.cursor == 0 && baseGeneration == rj.header.BaseGeneration {
+	var shrinkTarget uint64
+	if rj.header.AdaptiveCapacity &&
+		rj.header.InitialCapacity != 0 &&
+		rj.header.Capacity > rj.header.InitialCapacity {
+		shrinkTarget = rj.header.InitialCapacity
+	}
+	// An empty journal already anchored at the requested durable generation and
+	// compact target capacity is the exact target header: cursor zero also proves
+	// nextSequence-1 equals the retained BaseSequence, including the terminal
+	// Max/zero-sentinel pair. Do not spend an alternating-slot generation or
+	// issue a redundant barrier.
+	if rj.cursor == 0 && baseGeneration == rj.header.BaseGeneration && shrinkTarget == 0 {
 		return nil
 	}
 	// Stage the advanced header and commit it to memory only after the write and
@@ -2461,6 +2716,9 @@ func (rj *RecoveryJournal) recycleHeader(
 	next := rj.header
 	next.BaseGeneration = baseGeneration
 	next.BaseSequence = rj.nextSequence - 1
+	if shrinkTarget != 0 {
+		next.Capacity = shrinkTarget
+	}
 	next.RecycleCount++
 	slot := rj.headerSlot ^ 1
 	if err := rj.writeHeader(slot, next); err != nil {
@@ -2479,12 +2737,26 @@ func (rj *RecoveryJournal) recycleHeader(
 	rj.header = next
 	rj.headerSlot = slot
 	rj.cursor = 0
-	rj.writeBuf = rj.writeBuf[:0]
+	if rj.hasBufferedBytes.Load() {
+		rj.writeBufMu.Lock()
+		rj.writeBuf = rj.writeBuf[:0]
+		rj.hasBufferedBytes.Store(false)
+		rj.writeBufMu.Unlock()
+	}
 	rj.family = recoveryRecordFamilyEmpty
 	rj.deltaEndGeneration = baseGeneration
 	rj.atomicLastGeneration = 0
 	rj.atomicLastKind = 0
 	rj.conditionalChain = recoveryConditionalChain{}
+	if shrinkTarget != 0 {
+		if cap(rj.scratch) > max(int(shrinkTarget), 64<<10) {
+			rj.scratch = make([]byte, RecoveryJournalHeaderSize)
+		}
+		total := int64(recoveryJournalRegionStart) + int64(shrinkTarget)
+		if err := rj.file.Truncate(total); err == nil {
+			_ = rj.file.Sync()
+		}
+	}
 	return nil
 }
 
