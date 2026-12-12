@@ -475,10 +475,10 @@ func TestBufferedJournalDeltaUsesOverlaySizedJournal(t *testing.T) {
 		ackHeader.SectorSize, ack.options.MaxKeyBytes,
 		ack.options.InlineValueBytes, ack.options.MaxDocumentBytes, 0,
 	)
-	if got := ackHeader.Capacity; got != wantAckCapacity {
+	if !ackHeader.AdaptiveCapacity || ack.journal.MaxCapacity() != wantAckCapacity {
 		t.Fatalf(
-			"per-mutation ack journal capacity = %d, want cadence-sized %d",
-			got, wantAckCapacity,
+			"per-mutation ack journal max capacity = %d (adaptive=%t), want cadence-sized %d",
+			ack.journal.MaxCapacity(), ackHeader.AdaptiveCapacity, wantAckCapacity,
 		)
 	}
 	if ackHeader.Format != storeio.RecoveryJournalFormat {

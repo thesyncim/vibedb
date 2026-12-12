@@ -62,6 +62,15 @@ var buildgateBeforeLinearizableFollowerReadsWire = GrammarID{
 	0x22, 0xd7, 0x6d, 0xcb, 0xbe, 0xb9, 0x7f, 0xee,
 }
 
+// buildgateBeforeOverflowLZ4AndAdaptiveJournalDisk freezes the disk identity
+// immediately before PageOverflow LZ4 compression (OverflowFlagLZ4 bit 0) and
+// adaptive growable recovery journals (flag bit 2 + MaxCapacity/InitialCapacity)
+// were admitted. The wire grammar is intentionally unchanged.
+var buildgateBeforeOverflowLZ4AndAdaptiveJournalDisk = GrammarID{
+	0x53, 0x83, 0x9f, 0x6b, 0x01, 0x07, 0x8c, 0xb9,
+	0xba, 0xeb, 0x70, 0x26, 0x43, 0x06, 0x1b, 0x28,
+}
+
 func TestPreLinearizableFollowerReadWireGrammarIsRejected(t *testing.T) {
 	current := CurrentProfile()
 	if current.WireGrammar == buildgateBeforeLinearizableFollowerReadsWire {
@@ -237,5 +246,27 @@ func TestBeforeAtomicTerminalReleaseGrammarIsRejected(t *testing.T) {
 	}
 	if _, err := gate.AuthorizeDiskAdoption(DiskIdentity{Grammar: previous.DiskGrammar, Required: previous.Required}); !errors.Is(err, ErrDiskGrammar) {
 		t.Fatalf("old release state accepted: %v", err)
+	}
+}
+
+func TestPreOverflowLZ4AndAdaptiveJournalDiskGrammarIsRejected(t *testing.T) {
+	current := CurrentProfile()
+	if current.DiskGrammar == buildgateBeforeOverflowLZ4AndAdaptiveJournalDisk {
+		t.Fatal("current manifest retained the pre-overflow-LZ4/adaptive-journal disk grammar")
+	}
+	legacy := current
+	legacy.DiskGrammar = buildgateBeforeOverflowLZ4AndAdaptiveJournalDisk
+	if _, err := CheckCompatibility(current, legacy); !errors.Is(err, ErrDiskGrammar) {
+		t.Fatalf("pre-overflow-LZ4/current peer compatibility = %v, want ErrDiskGrammar", err)
+	}
+	gate, err := NewCurrentDiskGate(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gate.AuthorizeDiskAdoption(DiskIdentity{
+		Grammar:  buildgateBeforeOverflowLZ4AndAdaptiveJournalDisk,
+		Required: current.Required,
+	}); !errors.Is(err, ErrDiskGrammar) {
+		t.Fatalf("pre-overflow-LZ4 disk adoption = %v, want ErrDiskGrammar", err)
 	}
 }

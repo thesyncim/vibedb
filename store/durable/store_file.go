@@ -561,9 +561,11 @@ type Collection struct {
 	// when the checkpoint re-mints it durable or the exact index derives its terms.
 	// All three are writer-private and reused, so a steady-state buffered overflow
 	// Put allocates nothing here.
-	overflowRefScratch   []storeio.PageRef
-	overflowPageScratch  []byte
-	overflowValueScratch []byte
+	overflowRefScratch      []storeio.PageRef
+	overflowPageScratch     []byte
+	overflowValueScratch    []byte
+	overflowCompressScratch []byte
+	overflowPreparedScratch []storeio.OverflowPreparedPiece
 	// primaryMutationAdmitted tracks every buffered-dirty frame one
 	// single-document deferred-canonical mutation admits before its point of no
 	// return: the minted overflow-chain extents, then the rewritten leaf. A

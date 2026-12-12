@@ -457,7 +457,7 @@ func recoveryJournalInitialDocumentBytes(
 // writer and has not reached the mutation's point of no return.
 func (c *Collection) growJournalForRecordLocked(recordBytes int) error {
 	if !c.syncJournalLane() && !c.bufferedJournalAckLane() || recordBytes <= 0 ||
-		uint64(recordBytes) <= c.journal.Header().Capacity {
+		uint64(recordBytes) <= c.journal.MaxCapacity() {
 		return nil
 	}
 	header := c.journal.Header()
@@ -524,6 +524,9 @@ func (c *Collection) shrinkRecoveryJournalIfGrownLocked() error {
 		return nil
 	}
 	nominal := c.nominalRecoveryJournalCapacityLocked()
+	if header.AdaptiveCapacity && header.InitialCapacity != 0 {
+		nominal = header.InitialCapacity
+	}
 	if nominal == 0 || header.Capacity <= nominal {
 		return nil
 	}
@@ -557,6 +560,20 @@ func recoveryJournalHeaderFor(
 		header.Capacity = sealedCapacityBytes
 		header.SealedCapacity = true
 		header.PortableCapacity = portableCapacity
+	} else if deltaOverlayBytes == 0 {
+		// Unsealed synchronous and per-mutation acknowledgement journals start
+		// compact (64 KiB) and grow geometrically on demand up to their nominal
+		// cadence capacity, cutting small-table .rjournal bloat by ~31.5x.
+		// Ordinary buffered delta journals (deltaOverlayBytes > 0) are minted
+		// lazily only on mutation and rely on zero-sync unsynced carries across
+		// their fixed 2.5 MiB window, so they keep eager preallocation.
+		header.AdaptiveCapacity = true
+		header.MaxCapacity = header.Capacity
+		header.InitialCapacity = min(
+			header.MaxCapacity,
+			storeio.RecoveryJournalAdaptiveInitialCapacityBytes,
+		)
+		header.Capacity = header.InitialCapacity
 	}
 	return header
 }
@@ -636,6 +653,7 @@ func (c *Collection) openRecoveryJournalLocked(
 	}
 	c.journalID = journalID
 	c.journalPowerSafe = c.options.CheckpointStrength != CheckpointFilesystem
+	journal.SetAdaptiveGrowthPowerSafe(c.journalPowerSafe)
 	journal.SetSyncCounters(c.syncCounters)
 	c.journal = journal
 	c.journalReady.Store(true)
@@ -1709,7 +1727,7 @@ func (c *Collection) ensurePrimaryBatchJournalRoom(
 		if err != nil {
 			return err
 		}
-		if uint64(plan.PaddedSize()) > c.journal.Header().Capacity {
+		if uint64(plan.PaddedSize()) > c.journal.MaxCapacity() {
 			// The buffered acknowledgement lane publishes before depositing its
 			// kind-3 record. An oversized record deliberately takes that deposit's
 			// physical-checkpoint fallback; pre-publish checkpoint/replan would
@@ -1980,12 +1998,12 @@ func (c *Collection) bufferedJournalDeltaPhysicalDrainReason(
 		futureBytes,
 		int(recoveryJournalCompactFutureReserveBytes),
 	)
-	header := c.journal.Header()
+	capacity := c.journal.MaxCapacity()
 	cursor := c.journal.Cursor()
-	if cursor > header.Capacity {
+	if cursor > capacity {
 		return reason | bufferedJournalDeltaDrainJournal
 	}
-	remaining := header.Capacity - cursor
+	remaining := capacity - cursor
 	current := uint64(pendingBytes)
 	future := uint64(futureBytes)
 	if current > remaining || future > remaining-current {

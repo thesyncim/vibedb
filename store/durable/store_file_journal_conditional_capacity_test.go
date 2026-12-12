@@ -109,8 +109,9 @@ func TestConditionalJournalRoomGrowsAcknowledgementLanes(t *testing.T) {
 			if coll.journal.Cursor() != 0 {
 				t.Fatalf("initial journal cursor=%d, want 0", coll.journal.Cursor())
 			}
+			maxCap := coll.journal.MaxCapacity()
 			entries := journalBatchAtCapacity(
-				t, header.SectorSize, header.Capacity,
+				t, header.SectorSize, maxCap,
 			)
 			ordinary, err := coll.journal.PrepareBatch(entries)
 			if err != nil {
@@ -149,9 +150,9 @@ func TestConditionalJournalRoomGrowsAcknowledgementLanes(t *testing.T) {
 				t.Fatalf("prepare staged conditional batch: %v", err)
 			}
 			grown := coll.journal.Header()
-			if grown.Capacity <= header.Capacity {
+			if grown.Capacity <= maxCap {
 				t.Fatalf("conditional room left capacity=%d, want growth past %d",
-					grown.Capacity, header.Capacity)
+					grown.Capacity, maxCap)
 			}
 			if !coll.journal.PreparedBatchFits(conditional) {
 				t.Fatalf("conditional batch still does not fit grown capacity %d",
@@ -186,8 +187,9 @@ func TestOrdinaryBufferedAckBatchKeepsPhysicalFallback(t *testing.T) {
 		t.Fatal("expected buffered journal acknowledgement lane")
 	}
 	header := coll.journal.Header()
+	maxCap := coll.journal.MaxCapacity()
 	entries := journalBatchAtCapacity(
-		t, header.SectorSize, header.Capacity+uint64(header.SectorSize),
+		t, header.SectorSize, maxCap+uint64(header.SectorSize),
 	)
 	if coll.journal.FitsBatch(entries) {
 		t.Fatal("oversized ordinary kind-3 batch unexpectedly fits")
@@ -236,7 +238,8 @@ func TestOrdinaryBufferedDeltaFullBatchFallsBackWithoutGrowth(t *testing.T) {
 		coll.writer.Unlock()
 		t.Fatalf("rooted journal cursor=%d, want 0", coll.journal.Cursor())
 	}
-	entries := journalBatchAtCapacity(t, header.SectorSize, header.Capacity)
+	maxCap := coll.journal.MaxCapacity()
+	entries := journalBatchAtCapacity(t, header.SectorSize, maxCap)
 	plan, err := coll.journal.PrepareBatch(entries)
 	if err != nil {
 		coll.writer.Unlock()
@@ -256,21 +259,21 @@ func TestOrdinaryBufferedDeltaFullBatchFallsBackWithoutGrowth(t *testing.T) {
 		coll.writer.Unlock()
 		t.Fatalf("append full ordinary batch: %v", err)
 	}
-	if coll.journal.Cursor() != header.Capacity {
+	if coll.journal.Cursor() != maxCap {
 		coll.writer.Unlock()
-		t.Fatalf("full ordinary batch cursor=%d, want capacity %d",
-			coll.journal.Cursor(), header.Capacity)
+		t.Fatalf("full ordinary batch cursor=%d, want max capacity %d",
+			coll.journal.Cursor(), maxCap)
 	}
 	if err := coll.growJournalForRecordLocked(
-		int(header.Capacity) + int(header.SectorSize),
+		int(maxCap) + int(header.SectorSize),
 	); err != nil {
 		coll.writer.Unlock()
 		t.Fatalf("ordinary buffered growth gate: %v", err)
 	}
-	if got := coll.journal.Header().Capacity; got != header.Capacity {
+	if got := coll.journal.Header().Capacity; got != maxCap {
 		coll.writer.Unlock()
-		t.Fatalf("ordinary buffered journal grew from %d to %d",
-			header.Capacity, got)
+		t.Fatalf("ordinary buffered journal grew past max %d to %d",
+			maxCap, got)
 	}
 	coll.writer.Unlock()
 

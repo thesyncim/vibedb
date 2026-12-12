@@ -1988,15 +1988,16 @@ func (c *Collection) planPrimaryBatchOverflow(state *fileStoreState) error {
 			mutation.stored.Inline = mutation.value
 			continue
 		}
-		head, bytes, pages, err := c.planBufferedPrimaryOverflowChain(
-			mutation.value, generation, running, nextLogicalID,
+		head, bytes, dirtyBytes, pages, err := c.planBufferedPrimaryOverflowChainWithDirty(
+			mutation.value, generation, running, nextLogicalID, true,
 		)
 		if err != nil {
 			return err
 		}
 		mutation.stored.Overflow = head
 		if running > math.MaxUint64-bytes ||
-			uint64(pages) > math.MaxUint64-nextLogicalID {
+			uint64(pages) > math.MaxUint64-nextLogicalID ||
+			c.batchPrimaryOverflowDirty > math.MaxUint64-dirtyBytes {
 			return storeio.ErrInvalidWrite
 		}
 		running += bytes
@@ -2005,19 +2006,7 @@ func (c *Collection) planPrimaryBatchOverflow(state *fileStoreState) error {
 			return storeio.ErrInvalidWrite
 		}
 		c.batchPrimaryOverflowPages += pages
-		remaining := len(mutation.value)
-		for remaining != 0 {
-			piece, extent, ok := c.primaryOverflowExtentGeometry(remaining)
-			if !ok {
-				return storeio.ErrInvalidWrite
-			}
-			reserved := c.cache.ReservationBytes(extent)
-			if c.batchPrimaryOverflowDirty > math.MaxUint64-reserved {
-				return storeio.ErrInvalidWrite
-			}
-			c.batchPrimaryOverflowDirty += reserved
-			remaining -= piece
-		}
+		c.batchPrimaryOverflowDirty += dirtyBytes
 	}
 	c.batchPrimaryOverflowFileEnd = running
 	c.batchPrimaryNextLogicalID = nextLogicalID
