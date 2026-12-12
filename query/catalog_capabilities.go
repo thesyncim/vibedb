@@ -81,9 +81,9 @@ func (s *Statement) catalogCapabilities(depth int) statementCatalogCapabilities 
 	for i := range s.nested.subqueries {
 		merge(s.nested.subqueries[i].stmt)
 	}
-	if scalar := s.scalarStatement(); scalar != nil {
-		for i := range scalar.subqueries {
-			child := scalar.subqueries[i].stmt
+	if scalar := s.scalarStatement(); scalar != nil && scalar.subqueries != nil {
+		for i := range scalar.subqueries.entries {
+			child := scalar.subqueries.entries[i].stmt
 			if child == nil {
 				continue
 			}

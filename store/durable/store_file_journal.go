@@ -1389,17 +1389,30 @@ func (c *Collection) ensurePrimaryBatchConditionalJournalRoom(
 	if c.journalReplaying || !c.journalEnabled() {
 		return nil
 	}
+	if c.checkpointGroup.Load() != nil {
+		return c.ensurePrimaryBatchConditionalJournalRoomNoCheckpoint(entries)
+	}
 	plan, err := c.journal.PrepareConditionalBatch(entries)
 	if err != nil {
 		return err
 	}
-	if c.journal.PreparedBatchFits(plan) {
+	if c.journal.PreparedBatchFitsAllocated(plan) {
 		return nil
+	}
+	if c.journal.PreparedBatchFits(plan) {
+		if err := c.journal.EnsureAdaptiveCapacityForBatch(
+			plan, c.journalPowerSafe,
+		); err != nil {
+			return err
+		}
+		if c.journal.PreparedBatchFitsAllocated(plan) {
+			return nil
+		}
 	}
 	if err := c.growJournalForRecordLocked(plan.PaddedSize()); err != nil {
 		return err
 	}
-	if c.journal.PreparedBatchFits(plan) {
+	if c.journal.PreparedBatchFitsAllocated(plan) {
 		return nil
 	}
 	if err := c.checkpointBufferedLocked(); err != nil {
@@ -1410,10 +1423,23 @@ func (c *Collection) ensurePrimaryBatchConditionalJournalRoom(
 	if err != nil {
 		return err
 	}
+	if c.journal.PreparedBatchFitsAllocated(plan) {
+		return nil
+	}
+	if c.journal.PreparedBatchFits(plan) {
+		if err := c.journal.EnsureAdaptiveCapacityForBatch(
+			plan, c.journalPowerSafe,
+		); err != nil {
+			return err
+		}
+		if c.journal.PreparedBatchFitsAllocated(plan) {
+			return nil
+		}
+	}
 	if err := c.growJournalForRecordLocked(plan.PaddedSize()); err != nil {
 		return err
 	}
-	if !c.journal.PreparedBatchFits(plan) {
+	if !c.journal.PreparedBatchFitsAllocated(plan) {
 		return storeio.ErrRecoveryJournalFull
 	}
 	return nil

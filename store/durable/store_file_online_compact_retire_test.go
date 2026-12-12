@@ -600,7 +600,11 @@ func TestCompactOnlineRetirementNeverFreesAFabricatedPageInsideALivePage(t *test
 		}
 		want[string(key)] = string(value)
 	}
-	plain := bytes.Repeat([]byte{0xab}, valueBytes)
+	// Use deterministic incompressible bytes for both the surrounding value and
+	// the sealed PageMigrationPadding payload so LZ4 stores the multi-quantum
+	// overflow page raw and the fabricated page header lands verbatim on the
+	// second quantum boundary.
+	plain := deterministicIncompressibleBytes(0xabcdef01, valueBytes)
 	before := collection.state.Load().root.Generation
 	put(plain)
 	step := collection.state.Load().root.Generation - before
@@ -616,12 +620,16 @@ func TestCompactOnlineRetirementNeverFreesAFabricatedPageInsideALivePage(t *test
 		// migration's target is the root generation after this write plus two.
 		target = collection.state.Load().root.Generation + step + 2
 		header := make([]byte, 4096)
-		if _, err := storeio.InitPage(header, storeio.PageHeader{
+		payload, err := storeio.InitPage(header, storeio.PageHeader{
 			StoreID: collection.storeID, Generation: target, LogicalID: 1,
-			PageSize: 4096, Kind: storeio.PageMigrationPadding,
-		}); err != nil {
+			PageSize:      4096,
+			PayloadLength: 4096 - storeio.PageHeaderSize - storeio.PageTrailerSize,
+			Kind:          storeio.PageMigrationPadding,
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
+		copy(payload, deterministicIncompressibleBytes(target^0x9e3779b97f4a7c15, len(payload)))
 		if _, err := storeio.SealPage(header); err != nil {
 			t.Fatal(err)
 		}

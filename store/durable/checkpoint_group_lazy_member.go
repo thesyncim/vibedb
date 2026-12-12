@@ -491,6 +491,9 @@ func (g *CheckpointGroup) addMemberLegacyLocked(member NamedCollection) error {
 	if g.opts.BufferedJournalWrites && c.journal != nil {
 		_ = c.journal.SetBufferedWrites(true)
 	}
+	if !g.walBacked {
+		pinCheckpointGroupAdaptiveJournalLocked(c)
+	}
 	g.log.registerCollectionLocked(c)
 	c.checkpointGroup.Store(g)
 	g.sequence = nextCert.sequence

@@ -1526,6 +1526,66 @@ func TestInlineSpaceReclaimTailTrimToEmptyPreservesFreeSetMirror(t *testing.T) {
 	assertFreeSetMirror(t, c, "after tail trim to empty")
 }
 
+// deterministicIncompressibleBytes fills an n-byte slice with deterministic
+// high-entropy xorshift64* bytes that do not compress under LZ4 overflow page
+// compression.
+func deterministicIncompressibleBytes(seed uint64, n int) []byte {
+	out := make([]byte, n)
+	x := seed*0x9e3779b97f4a7c15 ^ 0x5a5a5a5a5a5a5a5a
+	if x == 0 {
+		x = 0x2545f4914f6cdd1d
+	}
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		x ^= x >> 12
+		x ^= x << 25
+		x ^= x >> 27
+		v := x * 0x2545f4914f6cdd1d
+		out[i] = byte(v)
+		out[i+1] = byte(v >> 8)
+		out[i+2] = byte(v >> 16)
+		out[i+3] = byte(v >> 24)
+		out[i+4] = byte(v >> 32)
+		out[i+5] = byte(v >> 40)
+		out[i+6] = byte(v >> 48)
+		out[i+7] = byte(v >> 56)
+	}
+	if i < n {
+		x ^= x >> 12
+		x ^= x << 25
+		x ^= x >> 27
+		v := x * 0x2545f4914f6cdd1d
+		for ; i < n; i++ {
+			out[i] = byte(v)
+			v >>= 8
+		}
+	}
+	return out
+}
+
+// deterministicIncompressibleASCII fills an n-byte slice with deterministic
+// 64-symbol JSON-safe ASCII characters that do not shrink by a quantum under
+// LZ4 overflow page compression.
+func deterministicIncompressibleASCII(seed uint64, n int) []byte {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	out := make([]byte, n)
+	x := seed*0x9e3779b97f4a7c15 ^ 0x5a5a5a5a5a5a5a5a
+	if x == 0 {
+		x = 0x2545f4914f6cdd1d
+	}
+	for i := 0; i < n; {
+		x ^= x >> 12
+		x ^= x << 25
+		x ^= x >> 27
+		v := x * 0x2545f4914f6cdd1d
+		for shift := 0; shift < 60 && i < n; shift += 6 {
+			out[i] = alphabet[(v>>shift)&63]
+			i++
+		}
+	}
+	return out
+}
+
 // TestInlineSpaceReclaimSingleCommitTailTrimCrashSafety tears a single commit
 // that actually lowers FileEnd via TrimTailFreeExtent + AllocateLow +
 // foldFreeLog on a >512 KiB store at every changed page and root write cut,
@@ -1552,7 +1612,7 @@ func TestInlineSpaceReclaimSingleCommitTailTrimCrashSafety(t *testing.T) {
 	const keepKeys = 10
 	for i := range nKeys {
 		key := fmt.Sprintf("key-%02d", i)
-		doc := []byte(fmt.Sprintf(`{"id":%d,"pad":%q}`, i, bytes.Repeat([]byte{'a' + byte(i%26)}, 16<<10)))
+		doc := []byte(fmt.Sprintf(`{"id":%d,"pad":%q}`, i, deterministicIncompressibleASCII(uint64(i+1)^0x12345678, 16<<10)))
 		if _, err := c.Put([]byte(key), doc); err != nil {
 			t.Fatal(err)
 		}

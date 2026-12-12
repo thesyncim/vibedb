@@ -363,8 +363,11 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// (#656): resultArena moves from []byte (24B) to byteSlabArena (80B,
 		// +56B) and the program gains the borrowed CatalogFuncProvider
 		// interface (+16B), cleared on return.
-		if got := unsafe.Sizeof(statementScalar{}); got != 1160 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1160", got)
+		// 1160 before SELECT scalar subqueries (#679): the program gains one
+		// cold *statementScalarSubqueries pointer (+8B), allocated lazily only
+		// when a statement compiles a scalar subquery.
+		if got := unsafe.Sizeof(statementScalar{}); got != 1168 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1168", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 72 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 72", got)
@@ -378,9 +381,10 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// 444 before sequences: the program gains the 8-byte borrowed
 		// SequenceProvider interface.
 		// 452 before SCORE() TextScratch, slab result arena (#630, +28B),
-		// and CatalogFuncProvider (#656, +8B); verified on GOARCH=386.
-		if got := unsafe.Sizeof(statementScalar{}); got != 596 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 596", got)
+		// CatalogFuncProvider (#656, +8B), and the cold *statementScalarSubqueries
+		// pointer (#679, +4B); verified on GOARCH=386.
+		if got := unsafe.Sizeof(statementScalar{}); got != 600 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 600", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 44 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 44", got)

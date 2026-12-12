@@ -1883,6 +1883,63 @@ func (rj *RecoveryJournal) SetAdaptiveGrowthPowerSafe(powerSafe bool) {
 	}
 }
 
+// PromoteAdaptiveToFixedCapacity expands an AdaptiveCapacity journal to its
+// full MaxCapacity and clears AdaptiveCapacity in the alternate durable header
+// slot so subsequent recycles and reopens keep the fixed nominal capacity
+// without shrinking back to InitialCapacity or issuing mid-apply growth syncs.
+// It is a no-op when the journal is already fixed-capacity.
+func (rj *RecoveryJournal) PromoteAdaptiveToFixedCapacity(powerSafe bool) error {
+	if rj == nil || rj.file == nil {
+		return fmt.Errorf("%w: nil recovery journal", ErrInvalidWrite)
+	}
+	if !rj.header.AdaptiveCapacity {
+		return nil
+	}
+	if rj.header.SealedCapacity {
+		return fmt.Errorf("%w: recovery journal is sealed", ErrSealedCapacityMismatch)
+	}
+	if rj.header.RecycleCount == ^uint64(0) {
+		return fmt.Errorf("%w: recycle count exhausted", ErrInvalidWrite)
+	}
+	target := max(rj.header.Capacity, rj.header.MaxCapacity)
+	sector := uint64(rj.header.SectorSize)
+	if sector == 0 || target == 0 || target > RecoveryJournalMaxCapacityBytes || target%sector != 0 {
+		return fmt.Errorf("%w: journal fixed capacity", ErrInvalidWrite)
+	}
+	if err := rj.Flush(); err != nil {
+		return err
+	}
+	if target > rj.header.Capacity {
+		total := int64(recoveryJournalRegionStart) + int64(target)
+		if err := recoveryJournalPreallocate(rj.file, total); err != nil {
+			return err
+		}
+	}
+	next := rj.header
+	next.Capacity = target
+	next.AdaptiveCapacity = false
+	next.InitialCapacity = 0
+	next.MaxCapacity = 0
+	next.RecycleCount++
+	slot := rj.headerSlot ^ 1
+	if err := rj.writeHeader(slot, next); err != nil {
+		return err
+	}
+	sync := rj.journalSync
+	if powerSafe {
+		sync = rj.journalDataSync
+	}
+	if rj.syncs != nil {
+		rj.syncs.JournalHeaderSyncs.Add(1)
+	}
+	if err := sync(rj.file); err != nil {
+		return err
+	}
+	rj.header = next
+	rj.headerSlot = slot
+	return nil
+}
+
 // Capacity reports the current preallocated record-region byte capacity.
 func (rj *RecoveryJournal) Capacity() uint64 {
 	if rj == nil {
@@ -2358,6 +2415,58 @@ func (rj *RecoveryJournal) PrepareDeltaBatch(
 		)
 	}
 	return plan, nil
+}
+
+// PreparedBatchFitsAllocated reports whether a prepared batch fits within the
+// journal's currently preallocated Capacity without requiring an adaptive
+// GrowCapacity header sync.
+func (rj *RecoveryJournal) PreparedBatchFitsAllocated(plan RecoveryBatchPlan) bool {
+	if rj.nextSequence == 0 {
+		return false
+	}
+	if !plan.validFor(rj.header.SectorSize, plan.entryCount) {
+		return false
+	}
+	end, ok := checkedSizeAdd(
+		rj.cursor, uint64(plan.padded), ^uint64(0),
+	)
+	return ok && end <= rj.header.Capacity
+}
+
+// EnsureAdaptiveCapacityForBatch pre-grows an AdaptiveCapacity journal to the
+// next geometric tier needed to fit plan at the current cursor. Callers that
+// must complete any journal growth before admitting dirty state (such as
+// conditional batch staging) call this ahead of time so the later append never
+// triggers GrowCapacity.
+func (rj *RecoveryJournal) EnsureAdaptiveCapacityForBatch(
+	plan RecoveryBatchPlan,
+	powerSafe bool,
+) error {
+	if rj.nextSequence == 0 {
+		return ErrRecoveryJournalFull
+	}
+	if !plan.validFor(rj.header.SectorSize, plan.entryCount) {
+		return fmt.Errorf("%w: batch plan", ErrInvalidWrite)
+	}
+	end, ok := checkedSizeAdd(
+		rj.cursor, uint64(plan.padded), ^uint64(0),
+	)
+	if !ok {
+		return ErrRecoveryJournalFull
+	}
+	if end <= rj.header.Capacity {
+		return nil
+	}
+	if !rj.header.AdaptiveCapacity || end > rj.header.MaxCapacity {
+		return ErrRecoveryJournalFull
+	}
+	target, ok := nextAdaptiveJournalCapacity(
+		rj.header.Capacity, end, rj.header.MaxCapacity, uint64(rj.header.SectorSize),
+	)
+	if !ok {
+		return ErrRecoveryJournalFull
+	}
+	return rj.GrowCapacity(target, powerSafe)
 }
 
 // PreparedBatchFits reports whether a prepared batch fits at the current

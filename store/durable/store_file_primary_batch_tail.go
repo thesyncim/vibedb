@@ -43,13 +43,31 @@ func (c *Collection) ensurePrimaryBatchConditionalJournalRoomNoCheckpoint(
 	if err != nil {
 		return err
 	}
-	if c.journal.PreparedBatchFits(plan) {
+	if c.journal.PreparedBatchFitsAllocated(plan) {
 		return nil
+	}
+	// A non-empty journal that cannot fit this batch in its currently allocated
+	// capacity must surface ErrCheckpointGroupPressure rather than issuing an
+	// adaptive GrowCapacity header sync outside a group checkpoint. Only an
+	// already-empty journal whose single record exceeds Capacity grows here
+	// before admitting dirty frames.
+	if c.journal.Cursor() != 0 {
+		return ErrCheckpointGroupPressure
+	}
+	if c.journal.PreparedBatchFits(plan) {
+		if err := c.journal.EnsureAdaptiveCapacityForBatch(
+			plan, c.journalPowerSafe,
+		); err != nil {
+			return err
+		}
+		if c.journal.PreparedBatchFitsAllocated(plan) {
+			return nil
+		}
 	}
 	if err := c.growJournalForRecordLocked(plan.PaddedSize()); err != nil {
 		return err
 	}
-	if c.journal.PreparedBatchFits(plan) {
+	if c.journal.PreparedBatchFitsAllocated(plan) {
 		return nil
 	}
 	return ErrCheckpointGroupPressure

@@ -583,3 +583,40 @@ func TestLexSimplexSQLGap6_DriverInColsAndOnConflictUnique(t *testing.T) {
 		t.Fatalf("after tx UPDATE FROM, qty=%d err=%v; want 27", gotQty, err)
 	}
 }
+
+func TestScalarSubqueryPrepareValidatesMissingTables(t *testing.T) {
+	db := openTestDB(t)
+	if _, err := db.Exec(`CREATE TABLE existing_docs (id BIGINT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "select_projection_missing_table",
+			sql:  `SELECT id, (SELECT v FROM missing_subquery_tbl WHERE k = existing_docs.id) FROM existing_docs`,
+		},
+		{
+			name: "select_projection_unknown_pg_catalog_table",
+			sql: `SELECT a.attname, (SELECT c.collname FROM pg_catalog.pg_collation c WHERE c.oid = a.attcollation) AS attcollation
+				FROM pg_catalog.pg_attribute a`,
+		},
+		{
+			name: "order_by_scalar_subquery_missing_table",
+			sql:  `SELECT id FROM existing_docs ORDER BY (SELECT v FROM missing_order_tbl LIMIT 1)`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := db.Prepare(tc.sql)
+			if err == nil {
+				_ = st.Close()
+				t.Fatalf("Prepare(%s) succeeded, want missing table error", tc.sql)
+			}
+			if !errors.Is(err, ErrTableNotFound) {
+				t.Fatalf("Prepare(%s) err = %v, want ErrTableNotFound", tc.sql, err)
+			}
+		})
+	}
+}

@@ -1644,7 +1644,7 @@ func (c *Collection) preparePrimaryBatchConditionalLocked(
 	if err != nil {
 		return err
 	}
-	if !c.journal.PreparedBatchFits(plan) {
+	if !c.journal.PreparedBatchFitsAllocated(plan) {
 		return storeio.ErrRecoveryJournalFull
 	}
 	if _, err := c.journal.AppendPreparedConditionalBatch(

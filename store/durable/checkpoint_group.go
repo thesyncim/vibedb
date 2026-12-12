@@ -1066,6 +1066,7 @@ func newCheckpointGroup(
 	}
 	log.checkpointGroup = group
 	group.enableBufferedJournalWritesLocked()
+	group.pinAdaptiveJournalsLocked()
 	return group, nil
 }
 
@@ -1292,7 +1293,34 @@ func (g *CheckpointGroup) attachLocked() error {
 	}
 	g.log.checkpointGroup = g
 	g.enableBufferedJournalWritesLocked()
+	g.pinAdaptiveJournalsLocked()
 	return nil
+}
+
+func (g *CheckpointGroup) pinAdaptiveJournalsLocked() {
+	if g == nil || g.walBacked {
+		return
+	}
+	for _, member := range g.members {
+		pinCheckpointGroupAdaptiveJournalLocked(member.collection)
+	}
+}
+
+// pinCheckpointGroupAdaptiveJournalLocked promotes a journal-backed checkpoint
+// group member's adaptive recovery journal to its fixed nominal MaxCapacity on
+// disk during group activation/attachment (while writer is held). Journal-backed
+// checkpoint groups amortize unsynced kind-4 conditional appends across their
+// full nominal window and must neither issue mid-apply GrowCapacity header
+// syncs without a group checkpoint nor shrink/re-grow across clean reopens.
+func pinCheckpointGroupAdaptiveJournalLocked(c *Collection) {
+	if c == nil || c.journal == nil {
+		return
+	}
+	header := c.journal.Header()
+	if !header.AdaptiveCapacity || header.RecycleCount == math.MaxUint64 {
+		return
+	}
+	_ = c.journal.PromoteAdaptiveToFixedCapacity(c.journalPowerSafe)
 }
 
 func (g *CheckpointGroup) enableBufferedJournalWritesLocked() {

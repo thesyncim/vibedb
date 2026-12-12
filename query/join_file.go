@@ -502,7 +502,7 @@ func (p *plan) runFileJoinedBatched(
 	if err := p.bindFileMatchesCached(&e.Workspace, tinScratch, snapshot, catalog); err != nil {
 		return err
 	}
-	if p.fanOutJoin >= 0 && len(p.joins) == 1 && len(p.marks) == 0 {
+	if p.matchCount > 0 && p.fanOutJoin >= 0 && len(p.joins) == 1 && len(p.marks) == 0 {
 		return p.runFileTinJoined(e, snapshot, catalog, n, stats)
 	}
 	// The durable driving scan has its own bounded batch/merge frontier. The
