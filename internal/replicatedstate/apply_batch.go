@@ -51,8 +51,10 @@ func (workspace *normalBatchWorkspace) release() uint64 {
 	if workspace == nil {
 		return 0
 	}
-	clear(workspace.keys)
-	workspace.keys = workspace.keys[:0]
+	if len(workspace.keys) != 0 {
+		clear(workspace.keys)
+		workspace.keys = workspace.keys[:0]
+	}
 	workspace.system.release()
 	workspace.user.release()
 	workspace.attempted.release()
@@ -65,25 +67,11 @@ func (workspace *normalBatchWorkspace) release() uint64 {
 		attemptedBank[i].release()
 	}
 	workspace.plan.release()
-	clear(workspace.relationMarks)
-	clear(workspace.attemptedMarks)
 	workspace.relationMarks = workspace.relationMarks[:0]
 	workspace.attemptedMarks = workspace.attemptedMarks[:0]
-	clear(workspace.state)
-	workspace.state = workspace.state[:0]
-	clear(workspace.conf)
-	workspace.conf = workspace.conf[:0]
-	clear(workspace.completion)
-	workspace.completion = workspace.completion[:0]
-	if cap(workspace.state) > maxNormalBatchRetainedBufferBytes {
-		workspace.state = nil
-	}
-	if cap(workspace.conf) > MaxStateEnvelopeBytes {
-		workspace.conf = nil
-	}
-	if cap(workspace.completion) > raftmodel.MaxNormalApplyCompletionBytes {
-		workspace.completion = nil
-	}
+	workspace.state = resetRetainedBytes(workspace.state, maxNormalBatchRetainedBufferBytes)
+	workspace.conf = resetRetainedBytes(workspace.conf, MaxStateEnvelopeBytes)
+	workspace.completion = resetRetainedBytes(workspace.completion, raftmodel.MaxNormalApplyCompletionBytes)
 	if cap(workspace.keys) > maxNormalBatchRetainedOverlayEntries {
 		workspace.keys = nil
 	}

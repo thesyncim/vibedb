@@ -385,9 +385,18 @@ func (queue *messageQueue) compactForPush() {
 	queue.compact()
 }
 
+// maxRetainedHostQueueCap bounds the backing slice capacity retained by warm
+// message, proposal, and outbound queues across empty transitions. Oversized
+// bursts drop back to nil on drain so a one-off spike never pins memory.
+const maxRetainedHostQueueCap = 128
+
 func (queue *messageQueue) compactAfterPop() {
 	if queue.head == len(queue.items) {
-		queue.items = nil
+		if cap(queue.items) <= maxRetainedHostQueueCap {
+			queue.items = queue.items[:0]
+		} else {
+			queue.items = nil
+		}
 		queue.head = 0
 		return
 	}
@@ -438,12 +447,22 @@ func (queue *proposalQueue) pop() (queuedProposal, bool) {
 	queue.items[queue.head] = queuedProposal{}
 	queue.head++
 	if queue.head == len(queue.items) {
-		queue.items = nil
+		if cap(queue.items) <= maxRetainedHostQueueCap {
+			queue.items = queue.items[:0]
+		} else {
+			queue.items = nil
+		}
 		queue.head = 0
 	} else if queue.head >= 64 && queue.head >= len(queue.items)/2 {
 		queue.compact()
 	}
 	return result, true
+}
+
+func (queue *proposalQueue) clear() {
+	clear(queue.items)
+	queue.items = nil
+	queue.head = 0
 }
 
 func (queue *proposalQueue) peek() (queuedProposal, bool) {
@@ -517,6 +536,10 @@ type groupState struct {
 	// one pointer, allocated with the group, so the ordinary tick and message
 	// paths do not carry it in groupState's footprint.
 	agreement *quiescenceAgreement
+	// readAuthoritySlot caches this group's per-group atomic read-authority
+	// slot when owned by an ExecutionLane and supported by runtime, avoiding
+	// map lookups in RunOne. Owned exclusively by lane.mu.
+	readAuthoritySlot *atomic.Pointer[laneReadAuthorityEntry]
 }
 
 // quiescenceAgreement is one group's agreement state. offer is the marker a
@@ -558,7 +581,11 @@ func (queue *outboundQueue) pop() (outboundItem, bool) {
 	queue.items[queue.head] = outboundItem{}
 	queue.head++
 	if queue.head == len(queue.items) {
-		queue.items = nil
+		if cap(queue.items) <= maxRetainedHostQueueCap {
+			queue.items = queue.items[:0]
+		} else {
+			queue.items = nil
+		}
 		queue.head = 0
 	} else if queue.head >= 64 && queue.head >= len(queue.items)/2 {
 		queue.compact()
@@ -2114,6 +2141,10 @@ func (host *Host) nextInputClass(group *groupState) (inputClass, bool) {
 // scans. A group blocked by outbox capacity does not prevent another group
 // from progressing.
 func (host *Host) RunOne() (Progress, bool, error) {
+	return host.runOneForLane(nil)
+}
+
+func (host *Host) runOneForLane(lane *executionLane) (Progress, bool, error) {
 	if host == nil || host.closed {
 		return Progress{}, false, ErrHostClosed
 	}
@@ -2128,147 +2159,167 @@ func (host *Host) RunOne() (Progress, bool, error) {
 			group.schemaQuiesced {
 			continue
 		}
-		if err := host.drainAuthorityOutbound(group); err != nil {
-			if errors.Is(err, ErrOutboxFull) {
-				blockedOutbox = true
-				host.wake(group)
-				continue
-			}
-			return Progress{Group: group.key, Kind: ProgressMessage}, true, err
+		slot := group.readAuthoritySlot
+		if lane != nil && slot != nil && slot.Load() != nil {
+			slot.Store(nil)
 		}
-		lateJoinQueued := 0
-		lateJoinMissed := false
-		if !group.lateJoinUsed {
-			if windowRuntime, ok := group.runtime.(proposalWindowRuntime); ok {
-				windowOpen, remainingEntries, remainingBytes := windowRuntime.NormalProposalWindow()
-				if windowOpen && group.proposals.len() != 0 {
-					lateJoinQueued = group.proposals.len()
-					if next, present := host.nextInputClass(group); present && next == inputProposal {
-						remainingEntries = min(remainingEntries, raftmodel.MaxProposalBatchEntries)
-						remainingBytes = min(remainingBytes, raftmodel.MaxProposalBatchBytes)
-						progress, consumed, inputErr := host.runInputBounded(
-							group, remainingEntries, remainingBytes, true,
-						)
-						if consumed {
-							group.lateJoinUsed = true
-							progress.LateJoinQueued = lateJoinQueued
-							progress.LateJoinUsed = true
-							progress.LateJoinEntries = progress.ProposalCount
-							if errors.Is(inputErr, raftmember.ErrRuntimeFailed) || errors.Is(inputErr, raftmember.ErrRuntimeClosed) {
-								group.failure = inputErr
-								progress.Kind = ProgressFault
-								host.purgeGroup(group)
-							} else {
-								if progress.Kind != ProgressProposal {
-									host.observeTrackedLeadership(group)
-								}
-								host.wake(group)
-							}
-							return progress, true, inputErr
-						}
-						// A queued proposal that cannot fit the remaining bounded
-						// window still consumes this one opportunity. Capture the
-						// existing Ready in this Host turn without retrying the same
-						// prefix indefinitely.
-						group.lateJoinUsed = true
-						lateJoinMissed = true
-					}
-					// A message, tick, or campaign is the next input class. Ready
-					// capture therefore wins and closes the normal-proposal window.
-					lateJoinMissed = true
-				}
+		progress, done, outboxFull, cont, err := host.runRunnableGroup(group)
+		if lane != nil {
+			if lane.host.snapshotRev != lane.readAuthorityRev {
+				lane.syncReadAuthorityTableLocked()
+			} else if slot != nil {
+				lane.storeReadAuthoritySlotLocked(group, slot)
 			}
 		}
-		host.readyGroup = group
-		ready, err := group.runtime.DriveReady(&host.ready, host.readySend, host.settle)
-		host.readyGroup = nil
-		if err != nil {
-			if errors.Is(err, ErrOutboxFull) {
-				blockedOutbox = true
-				host.wake(group)
-				continue
-			}
-			if failure := group.runtime.Failure(); failure != nil ||
-				errors.Is(err, raftmember.ErrRuntimeFailed) || errors.Is(err, raftmember.ErrRuntimeClosed) {
-				if failure != nil {
-					group.failure = failure
-				} else {
-					group.failure = err
-				}
-				host.purgeGroup(group)
-				progress := Progress{Group: group.key, Kind: ProgressFault}
-				host.observeCommitProgress(group, &progress)
-				return progress, true, err
-			}
-			// Persistence and other nonterminal boundary errors retain their exact
-			// Runtime phase. Re-wake the group so an explicit later RunOne can retry.
-			host.wake(group)
-			return Progress{Group: group.key, Kind: ProgressReady}, false, err
+		if outboxFull {
+			blockedOutbox = true
 		}
-		host.refreshTrackedPending(group)
-		host.observeTrackedLeadership(group)
-		if ready.Progressed() {
-			// Only the capture step closes the current normal-proposal window. A
-			// pipelined Runtime may first drain a retained outbound message or
-			// apply step while the Ready remains uncaptured; keep the marker through
-			// those lifecycle turns so the next proposal cannot join twice.
-			if ready.Kind == raftmember.DriveCaptured ||
-				ready.Kind == raftmember.DriveReadStatesFinished {
-				group.lateJoinUsed = false
-			}
-			host.wake(group)
-			progress := Progress{
-				Group: group.key, Kind: ProgressReady, ReadyKind: ready.Kind,
-				CapturedProposalCount: ready.ProposalCount,
-				CapturedProposalBytes: ready.ProposalBytes,
-				LateJoinQueued:        lateJoinQueued, LateJoinMissed: lateJoinMissed,
-				AppliedCount: ready.Applied.Len(), AppliedFirst: ready.Applied.FirstIndex(),
-				AppliedLast:  ready.Applied.LastIndex(),
-				ReadOutcomes: ready.ReadOutcomes,
-			}
-			host.observeCommitProgress(group, &progress)
-			if len(ready.ReadOutcomes) != 0 {
-				if len(ready.ReadOutcomes) >= group.idleReadIndexPending {
-					group.idleReadIndexPending = 0
-				} else {
-					group.idleReadIndexPending -= len(ready.ReadOutcomes)
-				}
-				host.recordActivity(group)
-			} else if ready.Applied.Len() != 0 || ready.ProposalCount != 0 ||
-				progress.CommitAdvancements != 0 || progress.CommittedEntries != 0 {
-				host.recordActivity(group)
-			}
-			return progress, true, nil
-		}
-		if group.lateJoinUsed {
-			// A late-join admission owns the next lifecycle turn even when an
-			// asynchronous Runtime has not exposed CaptureReady yet. Do not
-			// consume another proposal through the ordinary input path.
-			host.wake(group)
-			return Progress{}, false, nil
-		}
-
-		progress, consumed, inputErr := host.runInput(group)
-		if !consumed {
-			host.maybeEnterIdleQuiescence(group)
+		if cont {
 			continue
 		}
-		if errors.Is(inputErr, raftmember.ErrRuntimeFailed) || errors.Is(inputErr, raftmember.ErrRuntimeClosed) {
-			group.failure = inputErr
-			progress.Kind = ProgressFault
-			host.purgeGroup(group)
-		} else {
-			if progress.Kind != ProgressProposal {
-				host.observeTrackedLeadership(group)
-			}
-			host.wake(group)
-		}
-		return progress, true, inputErr
+		return progress, done, err
 	}
 	if blockedOutbox {
 		return Progress{}, false, ErrOutboxFull
 	}
 	return Progress{}, false, nil
+}
+
+func (host *Host) runRunnableGroup(group *groupState) (progress Progress, done, outboxFull, cont bool, err error) {
+	if err := host.drainAuthorityOutbound(group); err != nil {
+		if errors.Is(err, ErrOutboxFull) {
+			host.wake(group)
+			return Progress{}, false, true, true, nil
+		}
+		return Progress{Group: group.key, Kind: ProgressMessage}, true, false, false, err
+	}
+	lateJoinQueued := 0
+	lateJoinMissed := false
+	if !group.lateJoinUsed {
+		if windowRuntime, ok := group.runtime.(proposalWindowRuntime); ok {
+			windowOpen, remainingEntries, remainingBytes := windowRuntime.NormalProposalWindow()
+			if windowOpen && group.proposals.len() != 0 {
+				lateJoinQueued = group.proposals.len()
+				if next, present := host.nextInputClass(group); present && next == inputProposal {
+					remainingEntries = min(remainingEntries, raftmodel.MaxProposalBatchEntries)
+					remainingBytes = min(remainingBytes, raftmodel.MaxProposalBatchBytes)
+					progress, consumed, inputErr := host.runInputBounded(
+						group, remainingEntries, remainingBytes, true,
+					)
+					if consumed {
+						group.lateJoinUsed = true
+						progress.LateJoinQueued = lateJoinQueued
+						progress.LateJoinUsed = true
+						progress.LateJoinEntries = progress.ProposalCount
+						if errors.Is(inputErr, raftmember.ErrRuntimeFailed) || errors.Is(inputErr, raftmember.ErrRuntimeClosed) {
+							group.failure = inputErr
+							progress.Kind = ProgressFault
+							host.purgeGroup(group)
+						} else {
+							if progress.Kind != ProgressProposal {
+								host.observeTrackedLeadership(group)
+							}
+							host.wake(group)
+						}
+						return progress, true, false, false, inputErr
+					}
+					// A queued proposal that cannot fit the remaining bounded
+					// window still consumes this one opportunity. Capture the
+					// existing Ready in this Host turn without retrying the same
+					// prefix indefinitely.
+					group.lateJoinUsed = true
+					lateJoinMissed = true
+				}
+				// A message, tick, or campaign is the next input class. Ready
+				// capture therefore wins and closes the normal-proposal window.
+				lateJoinMissed = true
+			}
+		}
+	}
+	host.readyGroup = group
+	ready, err := group.runtime.DriveReady(&host.ready, host.readySend, host.settle)
+	host.readyGroup = nil
+	if err != nil {
+		if errors.Is(err, ErrOutboxFull) {
+			host.wake(group)
+			return Progress{}, false, true, true, nil
+		}
+		if failure := group.runtime.Failure(); failure != nil ||
+			errors.Is(err, raftmember.ErrRuntimeFailed) || errors.Is(err, raftmember.ErrRuntimeClosed) {
+			if failure != nil {
+				group.failure = failure
+			} else {
+				group.failure = err
+			}
+			host.purgeGroup(group)
+			progress := Progress{Group: group.key, Kind: ProgressFault}
+			host.observeCommitProgress(group, &progress)
+			return progress, true, false, false, err
+		}
+		// Persistence and other nonterminal boundary errors retain their exact
+		// Runtime phase. Re-wake the group so an explicit later RunOne can retry.
+		host.wake(group)
+		return Progress{Group: group.key, Kind: ProgressReady}, false, false, false, err
+	}
+	host.refreshTrackedPending(group)
+	host.observeTrackedLeadership(group)
+	if ready.Progressed() {
+		// Only the capture step closes the current normal-proposal window. A
+		// pipelined Runtime may first drain a retained outbound message or
+		// apply step while the Ready remains uncaptured; keep the marker through
+		// those lifecycle turns so the next proposal cannot join twice.
+		if ready.Kind == raftmember.DriveCaptured ||
+			ready.Kind == raftmember.DriveReadStatesFinished {
+			group.lateJoinUsed = false
+		}
+		host.wake(group)
+		progress := Progress{
+			Group: group.key, Kind: ProgressReady, ReadyKind: ready.Kind,
+			CapturedProposalCount: ready.ProposalCount,
+			CapturedProposalBytes: ready.ProposalBytes,
+			LateJoinQueued:        lateJoinQueued, LateJoinMissed: lateJoinMissed,
+			AppliedCount: ready.Applied.Len(), AppliedFirst: ready.Applied.FirstIndex(),
+			AppliedLast:  ready.Applied.LastIndex(),
+			ReadOutcomes: ready.ReadOutcomes,
+		}
+		host.observeCommitProgress(group, &progress)
+		if len(ready.ReadOutcomes) != 0 {
+			if len(ready.ReadOutcomes) >= group.idleReadIndexPending {
+				group.idleReadIndexPending = 0
+			} else {
+				group.idleReadIndexPending -= len(ready.ReadOutcomes)
+			}
+			host.recordActivity(group)
+		} else if ready.Applied.Len() != 0 || ready.ProposalCount != 0 ||
+			progress.CommitAdvancements != 0 || progress.CommittedEntries != 0 {
+			host.recordActivity(group)
+		}
+		return progress, true, false, false, nil
+	}
+	if group.lateJoinUsed {
+		// A late-join admission owns the next lifecycle turn even when an
+		// asynchronous Runtime has not exposed CaptureReady yet. Do not
+		// consume another proposal through the ordinary input path.
+		host.wake(group)
+		return Progress{}, false, false, false, nil
+	}
+
+	progress, consumed, inputErr := host.runInput(group)
+	if !consumed {
+		host.maybeEnterIdleQuiescence(group)
+		return Progress{}, false, false, true, nil
+	}
+	if errors.Is(inputErr, raftmember.ErrRuntimeFailed) || errors.Is(inputErr, raftmember.ErrRuntimeClosed) {
+		group.failure = inputErr
+		progress.Kind = ProgressFault
+		host.purgeGroup(group)
+	} else {
+		if progress.Kind != ProgressProposal {
+			host.observeTrackedLeadership(group)
+		}
+		host.wake(group)
+	}
+	return progress, true, false, false, inputErr
 }
 
 // settleNoLocalWaiters is the Host's explicit settlement sink while this
@@ -2392,6 +2443,7 @@ func (host *Host) purgeGroup(group *groupState) {
 		}
 		host.finishTrackedProposal(group, proposal, ErrGroupFaulted)
 	}
+	group.proposals.clear()
 	host.finishTrackedGroup(group, ProposalGroupFaulted)
 	host.queueItems -= group.items
 	host.queueBytes -= group.bytes
@@ -2809,6 +2861,7 @@ func (host *Host) clearQueues() {
 			}
 			host.finishTrackedProposal(group, proposal, ErrHostClosed)
 		}
+		group.proposals.clear()
 		host.finishTrackedGroup(group, ProposalHostClosed)
 		group.ticks = 0
 		group.campaigns = 0

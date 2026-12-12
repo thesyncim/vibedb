@@ -149,6 +149,8 @@ type commandPlanScratch struct {
 	descriptors               []mutationValueDescriptor
 	transactionPayloads       [replication.MaxRelationsPerBundle]TransactionRelationPayloadView
 	transactionRelationRecord [replication.MaxRelationsPerBundle][]byte
+	transactionPayloadsUsed   int
+	transactionRelationUsed   int
 	transactionControlRecord  []byte
 	transactionRows           []transactionRowMutation
 	// logicalValueReads counts mutation before-value reads in the current
@@ -172,10 +174,16 @@ type commandPlanScratch struct {
 	beforeImages *beforeImageStaging
 }
 
+func resetRetainedBytes(buf []byte, maxRetained int) []byte {
+	if cap(buf) > maxRetained {
+		return nil
+	}
+	return buf[:0]
+}
+
 func (s *commandPlanScratch) begin() {
 	if s != nil {
 		s.currentValue = s.currentValue[:0]
-		clear(s.descriptors)
 		s.descriptors = s.descriptors[:0]
 	}
 }
@@ -184,71 +192,46 @@ func (s *commandPlanScratch) release() {
 	if s == nil {
 		return
 	}
-	clear(s.sessionRead)
-	clear(s.authorityRead)
-	clear(s.authorityRecord)
-	clear(s.slotRead)
-	clear(s.decodeRead)
-	clear(s.sessionRecord)
-	clear(s.slotRecord)
-	clear(s.currentValue)
-	clear(s.descriptors)
-	clear(s.transactionPayloads[:])
-	for index := range s.transactionRelationRecord {
-		clear(s.transactionRelationRecord[index])
-		s.transactionRelationRecord[index] = s.transactionRelationRecord[index][:0]
-		if cap(s.transactionRelationRecord[index]) > maxNormalBatchRetainedBufferBytes {
-			s.transactionRelationRecord[index] = nil
-		}
-	}
-	clear(s.transactionControlRecord)
-	clear(s.transactionRows)
-	s.sessionRead = s.sessionRead[:0]
-	s.authorityRead = s.authorityRead[:0]
-	s.authorityRecord = s.authorityRecord[:0]
-	s.slotRead = s.slotRead[:0]
-	s.decodeRead = s.decodeRead[:0]
-	s.sessionRecord = s.sessionRecord[:0]
-	s.slotRecord = s.slotRecord[:0]
-	s.descriptors = s.descriptors[:0]
-	s.transactionControlRecord = s.transactionControlRecord[:0]
-	s.transactionRows = s.transactionRows[:0]
-	s.beforeImages = nil
-	if cap(s.sessionRead) > maxNormalBatchRetainedBufferBytes {
-		s.sessionRead = nil
-	}
-	if cap(s.authorityRead) > maxNormalBatchRetainedBufferBytes {
-		s.authorityRead = nil
-	}
-	if cap(s.authorityRecord) > maxNormalBatchRetainedBufferBytes {
-		s.authorityRecord = nil
-	}
-	if cap(s.slotRead) > maxNormalBatchRetainedBufferBytes {
-		s.slotRead = nil
-	}
-	if cap(s.decodeRead) > maxNormalBatchRetainedBufferBytes {
-		s.decodeRead = nil
-	}
-	if cap(s.sessionRecord) > maxNormalBatchRetainedBufferBytes {
-		s.sessionRecord = nil
-	}
-	if cap(s.slotRecord) > maxNormalBatchRetainedBufferBytes {
-		s.slotRecord = nil
-	}
-	if cap(s.currentValue) > maxNormalBatchRetainedBufferBytes {
-		s.currentValue = nil
-	} else {
-		s.currentValue = s.currentValue[:0]
-	}
+	// Non-pointer byte and value-descriptor buffers only reset length (or drop
+	// to nil if oversized) without zeroing backing arrays. Pointer-bearing
+	// slices/arrays (transactionPayloads, transactionRows, beforeImages) are
+	// explicitly cleared for GC safety.
+	s.sessionRead = resetRetainedBytes(s.sessionRead, maxNormalBatchRetainedBufferBytes)
+	s.authorityRead = resetRetainedBytes(s.authorityRead, maxNormalBatchRetainedBufferBytes)
+	s.authorityRecord = resetRetainedBytes(s.authorityRecord, maxNormalBatchRetainedBufferBytes)
+	s.slotRead = resetRetainedBytes(s.slotRead, maxNormalBatchRetainedBufferBytes)
+	s.decodeRead = resetRetainedBytes(s.decodeRead, maxNormalBatchRetainedBufferBytes)
+	s.sessionRecord = resetRetainedBytes(s.sessionRecord, maxNormalBatchRetainedBufferBytes)
+	s.slotRecord = resetRetainedBytes(s.slotRecord, maxNormalBatchRetainedBufferBytes)
+	s.currentValue = resetRetainedBytes(s.currentValue, maxNormalBatchRetainedBufferBytes)
 	if cap(s.descriptors) > maxNormalBatchRetainedOverlayEntries {
 		s.descriptors = nil
+	} else {
+		s.descriptors = s.descriptors[:0]
 	}
-	if cap(s.transactionControlRecord) > maxNormalBatchRetainedBufferBytes {
-		s.transactionControlRecord = nil
+	if s.transactionPayloadsUsed > 0 {
+		clear(s.transactionPayloads[:s.transactionPayloadsUsed])
+		s.transactionPayloadsUsed = 0
+	}
+	if s.transactionRelationUsed > 0 {
+		for index := 0; index < s.transactionRelationUsed; index++ {
+			s.transactionRelationRecord[index] = resetRetainedBytes(
+				s.transactionRelationRecord[index], maxNormalBatchRetainedBufferBytes,
+			)
+		}
+		s.transactionRelationUsed = 0
+	}
+	s.transactionControlRecord = resetRetainedBytes(
+		s.transactionControlRecord, maxNormalBatchRetainedBufferBytes,
+	)
+	if len(s.transactionRows) != 0 {
+		clear(s.transactionRows)
+		s.transactionRows = s.transactionRows[:0]
 	}
 	if cap(s.transactionRows) > maxNormalBatchRetainedOverlayEntries {
 		s.transactionRows = nil
 	}
+	s.beforeImages = nil
 }
 
 func (s *commandPlanScratch) appendSessionRecord(
@@ -2675,11 +2658,14 @@ func describeFinalMutation(
 }
 
 func (m *Machine) releaseMutationPlan() {
-	clear(m.mutationPlan)
-	m.mutationPlan = m.mutationPlan[:0]
-	clear(m.bundlePlan)
-	m.bundlePlan = m.bundlePlan[:0]
-	clear(m.bundleRelations)
+	if len(m.mutationPlan) != 0 {
+		clear(m.mutationPlan)
+		m.mutationPlan = m.mutationPlan[:0]
+	}
+	if len(m.bundlePlan) != 0 {
+		clear(m.bundlePlan)
+		m.bundlePlan = m.bundlePlan[:0]
+	}
 	m.bundleRelations = m.bundleRelations[:0]
 	m.canonicalMutations.release()
 }
