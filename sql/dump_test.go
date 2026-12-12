@@ -615,6 +615,10 @@ func dumpScalarOp(op ScalarOp) string {
 		return "<#>"
 	case ScalarOverlaps:
 		return "&&"
+	case ScalarSubscript:
+		return "[]"
+	case ScalarTSMatch:
+		return "@@"
 	default:
 		return fmt.Sprintf("op(%d)", op)
 	}

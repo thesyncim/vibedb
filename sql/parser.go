@@ -1203,7 +1203,7 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 		default:
 			switch agg, head, state := p.tryAggregate(); state {
 			case aggCall:
-				path, argScalar, distinctPos, aggSep, err := p.parseAggregateArgsAllowDistinct(agg)
+				path, argScalar, distinctPos, aggSep, aggOrder, err := p.parseAggregateArgsAllowDistinct(agg)
 				if err != nil {
 					return col, err
 				}
@@ -1242,6 +1242,7 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 					col.AggDistinct = distinctPos >= 0
 					col.AggFilter = aggFilter
 					col.AggSeparator = aggSep
+					col.AggOrder = aggOrder
 				}
 			case aggHeadOnly:
 				path, err := p.continuePath(head, true)
@@ -1496,7 +1497,7 @@ func (p *Parser) parseSelectPath() (*PathExpr, error) {
 // parseAggregateArgs parses an aggregate's argument list. The current token is
 // '('.
 func (p *Parser) parseAggregateArgs(agg AggKind) (*PathExpr, error) {
-	path, argScalar, distinctPos, _, err := p.parseAggregateArgsAllowDistinct(agg)
+	path, argScalar, distinctPos, _, _, err := p.parseAggregateArgsAllowDistinct(agg)
 	if err != nil {
 		return nil, err
 	}
@@ -1512,7 +1513,7 @@ func (p *Parser) parseAggregateArgs(agg AggKind) (*PathExpr, error) {
 	return path, nil
 }
 
-func (p *Parser) parseAggregateArgsAllowDistinct(agg AggKind) (*PathExpr, *ScalarExpr, int, string, error) {
+func (p *Parser) parseAggregateArgsAllowDistinct(agg AggKind) (*PathExpr, *ScalarExpr, int, string, []WindowOrderTerm, error) {
 	p.advance() // '('
 	distinctPos := -1
 	if p.atKeyword(kwDistinct) {
@@ -1521,35 +1522,52 @@ func (p *Parser) parseAggregateArgsAllowDistinct(agg AggKind) (*PathExpr, *Scala
 	}
 	if agg == AggCount && p.tok.kind == tokStar {
 		if distinctPos >= 0 {
-			return nil, nil, -1, "", p.errfAt(distinctPos, "COUNT(DISTINCT *) is not valid SQL")
+			return nil, nil, -1, "", nil, p.errfAt(distinctPos, "COUNT(DISTINCT *) is not valid SQL")
 		}
 		p.advance()
 		if err := p.expect(tokRParen, "')'"); err != nil {
-			return nil, nil, -1, "", err
+			return nil, nil, -1, "", nil, err
 		}
-		return nil, nil, -1, "", nil // COUNT(*) reads no path
+		return nil, nil, -1, "", nil, nil // COUNT(*) reads no path
 	}
 	path, argScalar, err := p.parseWindowScalarOrPath("aggregate argument cannot contain an aggregate or window function")
 	if err != nil {
-		return nil, nil, -1, "", err
+		return nil, nil, -1, "", nil, err
 	}
 	var sep string
 	if agg == AggStringAgg {
 		if err := p.expect(tokComma, "',' before STRING_AGG separator"); err != nil {
-			return nil, nil, -1, "", err
+			return nil, nil, -1, "", nil, err
 		}
 		if p.tok.kind != tokString {
-			return nil, nil, -1, "", p.errHere("STRING_AGG separator must be a string literal")
+			return nil, nil, -1, "", nil, p.errHere("STRING_AGG separator must be a string literal")
 		}
 		sep = p.tok.text
 		p.advance()
 	} else if p.tok.kind == tokComma {
-		return nil, nil, -1, "", p.errfHere("%s takes exactly one path", agg)
+		return nil, nil, -1, "", nil, p.errfHere("%s takes exactly one path", agg)
+	}
+	var orderBy []WindowOrderTerm
+	if p.acceptKeyword(kwOrder) {
+		if err := p.expectKeyword(kwBy, "BY after ORDER inside aggregate"); err != nil {
+			return nil, nil, -1, "", nil, err
+		}
+		for {
+			term, err := p.parseWindowOrderTerm()
+			if err != nil {
+				return nil, nil, -1, "", nil, err
+			}
+			orderBy = append(orderBy, term)
+			if p.tok.kind != tokComma {
+				break
+			}
+			p.advance()
+		}
 	}
 	if err := p.expect(tokRParen, "')'"); err != nil {
-		return nil, nil, -1, "", err
+		return nil, nil, -1, "", nil, err
 	}
-	return path, argScalar, distinctPos, sep, nil
+	return path, argScalar, distinctPos, sep, orderBy, nil
 }
 
 // parseColumnAlias follows PostgreSQL's target_el grammar: AS accepts any
@@ -2834,6 +2852,23 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 			}
 			return ref, nil
 		}
+		if tokenTextEqual(p.tok, "GENERATE_SERIES") {
+			head := p.tok
+			p.advance()
+			if p.tok.kind == tokLParen {
+				return p.parseGenerateSeriesTableRef(ref, head.pos)
+			}
+			ref.Name = p.internToken(head)
+			alias, err := p.parseTableAlias()
+			if err != nil {
+				return ref, err
+			}
+			ref.Alias, ref.HasAlias = ref.Name, alias != ""
+			if alias != "" {
+				ref.Alias = alias
+			}
+			return ref, nil
+		}
 		if err := p.checkNameable("a collection name"); err != nil {
 			return ref, err
 		}
@@ -2901,45 +2936,66 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 // The nested statement uses the same child-parser path as predicate subqueries,
 // which preserves independent FROM scope, arena ownership, nesting limits,
 // cancellation, position rebasing, and placeholder accounting in one place.
-// parseUnnestTableRef lowers PostgreSQL FROM unnest(ARRAY[e1, e2, ...]) [AS alias]
+// parseUnnestTableRef lowers PostgreSQL FROM unnest(ARRAY[...], ...) [WITH ORDINALITY] [AS alias [(c1, c2, ...)]]
 // directly into a native RelationDerived VALUES relation so joins, filters,
 // ordering, CTEs, and distributed execution work with zero extra runtime code.
 func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 	p.advance() // '('
-	var closeKind tokenKind
-	if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "ARRAY") {
+	var arrays [][]SetValue
+	maxLen := 0
+	for {
+		if len(arrays) >= 16 {
+			return ref, p.errHere("UNNEST(...) supports at most 16 array arguments")
+		}
+		if p.tok.kind != tokIdent || !tokenTextEqual(p.tok, "ARRAY") {
+			return ref, p.errHere("UNNEST(...) requires ARRAY[...] arguments")
+		}
 		p.advance()
 		if err := p.expect(tokLBracket, "'[' after ARRAY inside UNNEST"); err != nil {
 			return ref, err
 		}
-		closeKind = tokRBracket
-	} else {
-		return ref, p.errHere("UNNEST(...) requires an ARRAY[...] argument")
-	}
-	var values []SetValue
-	if p.tok.kind != closeKind {
-		for {
-			valPos := p.tok.pos
-			if p.acceptKeyword(kwNull) {
-				values = append(values, SetValue{Null: true, Pos: valPos})
-			} else {
-				op, err := p.parseOperand()
-				if err != nil {
-					return ref, err
+		var values []SetValue
+		if p.tok.kind != tokRBracket {
+			for {
+				valPos := p.tok.pos
+				if p.acceptKeyword(kwNull) {
+					values = append(values, SetValue{Null: true, Pos: valPos})
+				} else {
+					op, err := p.parseOperand()
+					if err != nil {
+						return ref, err
+					}
+					values = append(values, SetValue{Operand: op, Pos: valPos})
 				}
-				values = append(values, SetValue{Operand: op, Pos: valPos})
+				if p.tok.kind != tokComma {
+					break
+				}
+				p.advance()
 			}
-			if p.tok.kind != tokComma {
-				break
-			}
-			p.advance()
 		}
-	}
-	if err := p.expect(closeKind, "']' after ARRAY[...] in UNNEST"); err != nil {
-		return ref, err
+		if err := p.expect(tokRBracket, "']' after ARRAY[...] in UNNEST"); err != nil {
+			return ref, err
+		}
+		arrays = append(arrays, values)
+		if len(values) > maxLen {
+			maxLen = len(values)
+		}
+		if p.tok.kind != tokComma {
+			break
+		}
+		p.advance()
 	}
 	if err := p.expect(tokRParen, "')' after UNNEST(...)"); err != nil {
 		return ref, err
+	}
+	withOrdinality := false
+	if p.atKeyword(kwWith) {
+		peek := p.lx
+		if tokenTextEqual(peek.next(), "ORDINALITY") {
+			p.advance() // WITH
+			p.advance() // ORDINALITY
+			withOrdinality = true
+		}
 	}
 	alias, err := p.parseTableAlias()
 	if err != nil {
@@ -2948,48 +3004,214 @@ func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 	if alias == "" {
 		alias = "unnest"
 	}
-	colName := alias
+	numCols := len(arrays)
+	if withOrdinality {
+		numCols++
+	}
+	colNames := make([]string, numCols)
+	if numCols == 1 {
+		colNames[0] = alias
+	} else {
+		for i := 0; i < len(arrays); i++ {
+			colNames[i] = "column" + strconv.Itoa(i+1)
+		}
+		if withOrdinality {
+			colNames[numCols-1] = "ordinality"
+		}
+	}
 	if p.tok.kind == tokLParen {
 		p.advance()
-		colName, err = p.parseAliasName("column alias after UNNEST(...) AS alias(")
-		if err != nil {
-			return ref, err
+		var parsed []string
+		for {
+			cn, err := p.parseAliasName("column alias after UNNEST(...) AS alias(")
+			if err != nil {
+				return ref, err
+			}
+			parsed = append(parsed, cn)
+			if p.tok.kind != tokComma {
+				break
+			}
+			p.advance()
 		}
 		if err := p.expect(tokRParen, "')' after UNNEST column alias"); err != nil {
 			return ref, err
 		}
+		if len(parsed) > numCols {
+			return ref, p.errHere("too many column aliases for UNNEST(...)")
+		}
+		copy(colNames, parsed)
 	}
-	rows := make([]SetValuesRow, len(values))
-	for i, v := range values {
-		rows[i] = SetValuesRow{Values: []SetValue{v}, Pos: v.Pos}
+	rows := make([]SetValuesRow, maxLen)
+	for rowIdx := 0; rowIdx < maxLen; rowIdx++ {
+		vals := make([]SetValue, numCols)
+		rowPos := pos
+		for colIdx, arr := range arrays {
+			if rowIdx < len(arr) {
+				vals[colIdx] = arr[rowIdx]
+				if colIdx == 0 {
+					rowPos = arr[rowIdx].Pos
+				}
+			} else {
+				vals[colIdx] = SetValue{Null: true, Pos: pos}
+			}
+		}
+		if withOrdinality {
+			ordText := p.internLowerASCII(strconv.Itoa(rowIdx + 1))
+			vals[numCols-1] = SetValue{
+				Operand: Operand{Kind: OperandNumber, Text: ordText, Pos: pos},
+				Pos:     pos,
+			}
+		}
+		rows[rowIdx] = SetValuesRow{Values: vals, Pos: rowPos}
+	}
+	return p.buildDerivedValuesTableRef(ref, alias, colNames, rows, pos), nil
+}
+
+// parseGenerateSeriesTableRef lowers PostgreSQL FROM generate_series(start, stop [, step]) [AS alias [(col)]]
+// into a native RelationDerived VALUES relation.
+func (p *Parser) parseGenerateSeriesTableRef(ref TableRef, pos int) (TableRef, error) {
+	p.advance() // '('
+	parseIntArg := func(label string) (int64, error) {
+		neg := false
+		if p.tok.kind == tokMinus {
+			neg = true
+			p.advance()
+		} else if p.tok.kind == tokPlus {
+			p.advance()
+		}
+		if p.tok.kind != tokNumber {
+			return 0, p.errHere("generate_series " + label + " must be an integer literal")
+		}
+		v, err := strconv.ParseInt(p.tok.text, 10, 64)
+		if err != nil {
+			return 0, p.errHere("generate_series " + label + " must be a 64-bit integer")
+		}
+		if neg {
+			v = -v
+		}
+		p.advance()
+		return v, nil
+	}
+	startVal, err := parseIntArg("start")
+	if err != nil {
+		return ref, err
+	}
+	if err := p.expect(tokComma, "',' after generate_series start"); err != nil {
+		return ref, err
+	}
+	stopVal, err := parseIntArg("stop")
+	if err != nil {
+		return ref, err
+	}
+	stepVal := int64(1)
+	if p.tok.kind == tokComma {
+		p.advance()
+		stepVal, err = parseIntArg("step")
+		if err != nil {
+			return ref, err
+		}
+		if stepVal == 0 {
+			return ref, p.errHere("generate_series step size cannot equal zero")
+		}
+	}
+	if err := p.expect(tokRParen, "')' after generate_series(...)"); err != nil {
+		return ref, err
+	}
+	alias, err := p.parseTableAlias()
+	if err != nil {
+		return ref, err
+	}
+	if alias == "" {
+		alias = "generate_series"
+	}
+	colName := alias
+	if p.tok.kind == tokLParen {
+		p.advance()
+		colName, err = p.parseAliasName("column alias after generate_series(...) AS alias(")
+		if err != nil {
+			return ref, err
+		}
+		if err := p.expect(tokRParen, "')' after generate_series column alias"); err != nil {
+			return ref, err
+		}
+	}
+	const maxGenerateSeriesRows = 1_000_000
+	var rows []SetValuesRow
+	if stepVal > 0 && startVal <= stopVal {
+		count := (stopVal-startVal)/stepVal + 1
+		if count > maxGenerateSeriesRows {
+			return ref, p.errfHere("generate_series produces %d rows, exceeding maximum %d", count, maxGenerateSeriesRows)
+		}
+		rows = make([]SetValuesRow, 0, int(count))
+		for v := startVal; v <= stopVal; v += stepVal {
+			txt := p.internLowerASCII(strconv.FormatInt(v, 10))
+			rows = append(rows, SetValuesRow{
+				Values: []SetValue{{Operand: Operand{Kind: OperandNumber, Text: txt, Pos: pos}, Pos: pos}},
+				Pos:    pos,
+			})
+			if stopVal-v < stepVal {
+				break
+			}
+		}
+	} else if stepVal < 0 && startVal >= stopVal {
+		negStep := -stepVal
+		count := (startVal-stopVal)/negStep + 1
+		if count > maxGenerateSeriesRows {
+			return ref, p.errfHere("generate_series produces %d rows, exceeding maximum %d", count, maxGenerateSeriesRows)
+		}
+		rows = make([]SetValuesRow, 0, int(count))
+		for v := startVal; v >= stopVal; v += stepVal {
+			txt := p.internLowerASCII(strconv.FormatInt(v, 10))
+			rows = append(rows, SetValuesRow{
+				Values: []SetValue{{Operand: Operand{Kind: OperandNumber, Text: txt, Pos: pos}, Pos: pos}},
+				Pos:    pos,
+			})
+			if v-stopVal < negStep {
+				break
+			}
+		}
+	}
+	return p.buildDerivedValuesTableRef(ref, alias, []string{colName}, rows, pos), nil
+}
+
+func (p *Parser) buildDerivedValuesTableRef(
+	ref TableRef,
+	alias string,
+	colNames []string,
+	rows []SetValuesRow,
+	pos int,
+) TableRef {
+	cols := make([]ResultColumn, len(colNames))
+	outputs := make([]SetOutputColumn, len(colNames))
+	for i, cn := range colNames {
+		cols[i] = ResultColumn{Alias: cn, Pos: pos}
+		outputs[i] = SetOutputColumn{Name: cn, Pos: pos}
 	}
 	valuesOp := &SetValuesOperand{Rows: rows, Pos: pos}
-	first := &SelectStmt{
-		Columns: []ResultColumn{{Alias: colName, Pos: pos}},
-	}
+	first := &SelectStmt{Columns: cols}
 	root := &SetExpr{
 		Kind:    SetValuesExpr,
 		Values:  valuesOp,
 		First:   first,
-		Columns: 1,
+		Columns: len(colNames),
 		Pos:     pos,
 		End:     -1,
 	}
 	setExpr := &SetExpression{
 		Root:    root,
 		First:   first,
-		Outputs: []SetOutputColumn{{Name: colName, Pos: pos}},
+		Outputs: outputs,
 		Pos:     pos,
 	}
 	query := &SelectStmt{
-		Columns: []ResultColumn{{Alias: colName, Pos: pos}},
+		Columns: cols,
 		Set:     setExpr,
 	}
 	ref.Kind = RelationDerived
 	ref.Query = query
 	ref.Alias = alias
 	ref.HasAlias = true
-	return ref, nil
+	return ref
 }
 
 func (p *Parser) parseDerivedTableRef(

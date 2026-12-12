@@ -488,6 +488,8 @@ type ResultColumn struct {
 	AggFilter *Expr
 	// AggSeparator records the delimiter literal for STRING_AGG(x, sep).
 	AggSeparator string
+	// AggOrder records an optional ORDER BY clause inside ARRAY_AGG/STRING_AGG/JSON_AGG.
+	AggOrder []WindowOrderTerm
 	// Path is the projected or aggregated path. It is nil only for COUNT(*),
 	// which reads no path at all. A Path with no segments is the whole
 	// document — what '*' and 'alias.*' parse to.

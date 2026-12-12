@@ -1217,6 +1217,32 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 			c.hnswEfSearch = val
 		}
 		return result{}, nil
+	case "pg_trgm.similarity_threshold":
+		if stmt.Reset {
+			if stmt.Local && c.tx != nil {
+				c.tx.trgmSimThreshold = 0.3
+				c.tx.hasTrgmSimThreshold = true
+			} else if c.sidecars != nil {
+				c.sidecars.trgmSimThreshold = 0
+				c.sidecars.hasTrgmSimThreshold = false
+			}
+			return result{}, nil
+		}
+		f, err := strconv.ParseFloat(strings.TrimSpace(stmt.Value), 32)
+		if err != nil || f < 0 || f > 1 {
+			return nil, fmt.Errorf("vibedb: invalid value %q for parameter \"pg_trgm.similarity_threshold\" (expected float in [0, 1])", stmt.Value)
+		}
+		if stmt.Local && c.tx != nil {
+			c.tx.trgmSimThreshold = float32(f)
+			c.tx.hasTrgmSimThreshold = true
+		} else if !stmt.Local {
+			sc := c.ensureSidecars()
+			sc.trgmSimThreshold = float32(f)
+			sc.hasTrgmSimThreshold = true
+		}
+		return result{}, nil
+	case "pg_trgm.word_similarity_threshold", "ivfflat.probes":
+		return result{}, nil
 	default:
 		return nil, fmt.Errorf("vibedb: unrecognized configuration parameter %q", stmt.Name)
 	}

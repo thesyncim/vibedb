@@ -196,6 +196,8 @@ type CreateTableStmt struct {
 	// ForeignKeys holds all table-level and column-level FOREIGN KEY
 	// constraints in declaration order.
 	ForeignKeys []ForeignKeyDef
+	// Excludes holds table-level EXCLUDE [USING gist] (...) constraints.
+	Excludes []ExcludeConstraintDef
 	// AsQuery holds the source SELECT for CREATE TABLE [IF NOT EXISTS] name AS SELECT ...
 	AsQuery    *SelectStmt
 	AsQuerySQL string
@@ -332,6 +334,26 @@ type ForeignKeyDef struct {
 	Pos        int
 }
 
+// ExcludeElement represents one `<column> [opclass] WITH <operator>` entry in a
+// PostgreSQL EXCLUDE [USING gist] (...) constraint.
+type ExcludeElement struct {
+	Path     *PathExpr
+	OpClass  string
+	Operator string // "=", "&&", "<>", "@>", "<@", etc.
+	Pos      int
+}
+
+// ExcludeConstraintDef represents a PostgreSQL EXCLUDE [USING gist] (...)
+// table constraint (for example bi-temporal no-overlap constraints).
+type ExcludeConstraintDef struct {
+	Name     string
+	Method   string // default "gist"
+	Elements []ExcludeElement
+	Where    *Expr
+	WhereSQL string
+	Pos      int
+}
+
 // AlterTableAction identifies the specific ALTER TABLE operation.
 type AlterTableAction uint8
 
@@ -356,6 +378,7 @@ type AlterTableOp struct {
 	Action        AlterTableAction
 	Column        ColumnDef
 	ForeignKey    *ForeignKeyDef
+	Exclude       *ExcludeConstraintDef
 	UniqueColumns []*PathExpr
 	OldName       string
 	NewName       string
@@ -375,6 +398,7 @@ type AlterTableStmt struct {
 	Table         string
 	Column        ColumnDef
 	ForeignKey    *ForeignKeyDef
+	Exclude       *ExcludeConstraintDef
 	OldName       string
 	NewName       string
 	UsingExpr     *ScalarExpr

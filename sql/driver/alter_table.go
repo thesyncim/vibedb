@@ -361,6 +361,14 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			d.advanceLayoutEpochLocked()
 			return nil
 		}
+		if alt.Exclude != nil {
+			if err := d.registerTableExcludeConstraintsLocked(definition.Table, t, []sqlast.ExcludeConstraintDef{*alt.Exclude}); err != nil {
+				return err
+			}
+			t.schemaRev = d.nextTableSchemaRevLocked()
+			d.advanceLayoutEpochLocked()
+			return nil
+		}
 		if alt.Column.CheckSQL != "" {
 			t.meta.addCheckConstraint(alt.NewName, alt.Column.CheckSQL)
 			t.meta.invalidateCompiledConstraints()
@@ -397,6 +405,14 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 					d.advanceLayoutEpochLocked()
 				}
 				return pErr
+			}
+			t.schemaRev = d.nextTableSchemaRevLocked()
+			d.advanceLayoutEpochLocked()
+			return nil
+		}
+		if dropped, dErr := d.dropExcludeConstraintLocked(definition.Table, cname); dropped {
+			if dErr != nil {
+				return dErr
 			}
 			t.schemaRev = d.nextTableSchemaRevLocked()
 			d.advanceLayoutEpochLocked()

@@ -8,15 +8,10 @@ type FunctionParam struct {
 	Type string
 }
 
-// CreateFunctionStmt is one parsed CREATE [OR REPLACE] FUNCTION ... LANGUAGE wasm statement:
-//
-//	CREATE [OR REPLACE] FUNCTION name ( [ [argname] argtype [, ...] ] )
-//	    RETURNS rettype
-//	    LANGUAGE wasm
-//	    AS '<base64_or_file_uri>'
-//	    [SYMBOL '<export_name>']
-//	    [STRICT | IMMUTABLE | STABLE | VOLATILE]
+// CreateFunctionStmt is one parsed CREATE [OR REPLACE] FUNCTION statement
+// supporting LANGUAGE wasm, LANGUAGE sql, and LANGUAGE plpgsql.
 type CreateFunctionStmt struct {
+	Schema     string
 	Name       string
 	OrReplace  bool
 	Params     []FunctionParam
@@ -25,12 +20,16 @@ type CreateFunctionStmt struct {
 	Source     string
 	Symbol     string
 	Strict     bool
+	RawDDL     string
 	Pos        int
 }
 
-// DropFunctionStmt is one parsed DROP FUNCTION [IF EXISTS] name [(argtypes...)] [CASCADE | RESTRICT].
+// DropFunctionStmt is one parsed DROP FUNCTION [IF EXISTS] [schema.]name [(argtypes...)] [CASCADE | RESTRICT].
 type DropFunctionStmt struct {
+	Schema   string
 	Name     string
+	HasArity bool
+	Arity    int
 	IfExists bool
 	Cascade  bool
 	Restrict bool
@@ -125,6 +124,8 @@ func extScalarFuncName(s string) (string, bool) {
 			return "citext_hash", true
 		case equalFoldASCII(s, "citext_ne"):
 			return "citext_ne", true
+		case equalFoldASCII(s, "colbert_maxsim"):
+			return "colbert_maxsim", true
 		case equalFoldASCII(s, "cosine_distance"):
 			return "cosine_distance", true
 		case equalFoldASCII(s, "crypt"):
@@ -146,7 +147,10 @@ func extScalarFuncName(s string) (string, bool) {
 			return "hmac", true
 		}
 	case 'i':
-		if equalFoldASCII(s, "inner_product") {
+		switch {
+		case equalFoldASCII(s, "immutable_unaccent"):
+			return "immutable_unaccent", true
+		case equalFoldASCII(s, "inner_product"):
 			return "inner_product", true
 		}
 	case 'l':
@@ -157,15 +161,41 @@ func extScalarFuncName(s string) (string, bool) {
 			return "l2_distance", true
 		}
 	case 'p':
-		if equalFoldASCII(s, "pg_stat_statements_reset") {
+		switch {
+		case equalFoldASCII(s, "pg_stat_statements_reset"):
 			return "pg_stat_statements_reset", true
+		case equalFoldASCII(s, "phraseto_tsquery"):
+			return "phraseto_tsquery", true
+		case equalFoldASCII(s, "plainto_tsquery"):
+			return "plainto_tsquery", true
+		}
+	case 'r':
+		if equalFoldASCII(s, "rrf_score") {
+			return "rrf_score", true
 		}
 	case 's':
 		switch {
+		case equalFoldASCII(s, "setweight"):
+			return "setweight", true
 		case equalFoldASCII(s, "show_trgm"):
 			return "show_trgm", true
 		case equalFoldASCII(s, "similarity"):
 			return "similarity", true
+		case equalFoldASCII(s, "strip"):
+			return "strip", true
+		}
+	case 't':
+		switch {
+		case equalFoldASCII(s, "to_tsquery"):
+			return "to_tsquery", true
+		case equalFoldASCII(s, "to_tsvector"):
+			return "to_tsvector", true
+		case equalFoldASCII(s, "ts_headline"):
+			return "ts_headline", true
+		case equalFoldASCII(s, "ts_rank"):
+			return "ts_rank", true
+		case equalFoldASCII(s, "ts_rank_cd"):
+			return "ts_rank_cd", true
 		}
 	case 'u':
 		switch {
@@ -192,7 +222,10 @@ func extScalarFuncName(s string) (string, bool) {
 			return "vector_norm", true
 		}
 	case 'w':
-		if equalFoldASCII(s, "word_similarity") {
+		switch {
+		case equalFoldASCII(s, "websearch_to_tsquery"):
+			return "websearch_to_tsquery", true
+		case equalFoldASCII(s, "word_similarity"):
 			return "word_similarity", true
 		}
 	}
@@ -209,14 +242,27 @@ func normalizeFunctionSQLType(raw string) (string, bool) {
 		return "DOUBLE", true
 	case "REAL", "FLOAT4":
 		return "REAL", true
-	case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER":
+	case "TEXT", "STRING", "VARCHAR", "CHARACTER VARYING", "CHAR", "CHARACTER",
+		"DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "UUID", "CITEXT", "REGDICTIONARY", "REGCONFIG":
 		return "TEXT", true
 	case "BYTEA":
 		return "BYTEA", true
 	case "BOOL", "BOOLEAN":
 		return "BOOLEAN", true
+	case "JSON", "JSONB":
+		return "JSONB", true
 	case "VECTOR":
 		return "VECTOR", true
+	case "SPARSEVEC":
+		return "SPARSEVEC", true
+	case "DATERANGE":
+		return "DATERANGE", true
+	case "TSVECTOR":
+		return "TSVECTOR", true
+	case "TSQUERY":
+		return "TSQUERY", true
+	case "VOID":
+		return "VOID", true
 	default:
 		return "", false
 	}
@@ -234,8 +280,17 @@ func (p *Parser) parseFunctionTypeName() (string, error) {
 	} else if equalFoldASCII(base, "CHARACTER") && tokenTextEqual(p.tok, "VARYING") {
 		p.advance()
 		base = "CHARACTER VARYING"
+	} else if equalFoldASCII(base, "TIMESTAMP") && (tokenTextEqual(p.tok, "WITH") || tokenTextEqual(p.tok, "WITHOUT")) {
+		p.advance()
+		if tokenTextEqual(p.tok, "TIME") {
+			p.advance()
+		}
+		if tokenTextEqual(p.tok, "ZONE") {
+			p.advance()
+		}
+		base = "TIMESTAMPTZ"
 	}
-	// Accept optional type modifier like VARCHAR(255) or VECTOR(128).
+	// Accept optional type modifier like VARCHAR(255) or VECTOR(128) or SPARSEVEC(250002).
 	if p.tok.kind == tokLParen {
 		p.advance()
 		if p.tok.kind != tokNumber {
@@ -253,9 +308,20 @@ func (p *Parser) parseFunctionTypeName() (string, error) {
 			return "", err
 		}
 	}
+	isArray := false
+	if p.tok.kind == tokLBracket {
+		p.advance()
+		if err := p.expect(tokRBracket, "']' after '[' in array type"); err != nil {
+			return "", err
+		}
+		isArray = true
+	}
 	norm, ok := normalizeFunctionSQLType(base)
 	if !ok {
 		return "", p.errfHere("unsupported function type %q", base)
+	}
+	if isArray {
+		return norm + "[]", nil
 	}
 	return norm, nil
 }
@@ -264,12 +330,21 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 	p.createFunc = CreateFunctionStmt{
 		OrReplace: orReplace,
 		Strict:    true,
+		RawDDL:    p.lx.src,
 	}
 	p.advance() // FUNCTION
 
 	name, pos, err := p.parseExtensionName("a function name")
 	if err != nil {
 		return err
+	}
+	if p.tok.kind == tokDot {
+		p.createFunc.Schema = name
+		p.advance()
+		name, pos, err = p.parseExtensionName("a function name after '.'")
+		if err != nil {
+			return err
+		}
 	}
 	p.createFunc.Name, p.createFunc.Pos = name, pos
 
@@ -285,6 +360,13 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
 				return p.errHere("expected a parameter name or type")
 			}
+			// Optional parameter mode (IN / VARIADIC) before name or type.
+			if p.tok.kind == tokIdent && (tokenTextEqual(p.tok, "IN") || tokenTextEqual(p.tok, "VARIADIC")) {
+				peek := p.lx
+				if peek.next().kind == tokIdent || peek.next().kind == tokQuotedIdent {
+					p.advance()
+				}
+			}
 			// Decide whether this item is "<name> <type>" or just "<type>".
 			firstTok := p.tok
 			peek := p.lx
@@ -292,7 +374,10 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			var param FunctionParam
 			isNamed := nextTok.kind == tokIdent &&
 				!tokenTextEqual(nextTok, "PRECISION") &&
-				!tokenTextEqual(nextTok, "VARYING")
+				!tokenTextEqual(nextTok, "VARYING") &&
+				!tokenTextEqual(nextTok, "WITH") &&
+				!tokenTextEqual(nextTok, "WITHOUT") &&
+				!tokenTextEqual(nextTok, "DEFAULT")
 			if isNamed {
 				param.Name = p.internToken(firstTok)
 				p.advance()
@@ -307,6 +392,13 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 					return err
 				}
 				param.Type = typ
+			}
+			// Skip optional DEFAULT <expr> / = <expr> (parsed verbatim by internal/sqlfunc).
+			if p.tok.kind == tokEq || tokenTextEqual(p.tok, "DEFAULT") {
+				p.advance()
+				if _, err := p.parseScalarExpression(scalarSelect); err != nil {
+					return err
+				}
 			}
 			params = append(params, param)
 			if p.tok.kind != tokComma {
@@ -330,7 +422,7 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 	}
 	p.createFunc.ReturnType = retType
 
-	var hasLang, hasAs, hasSymbol bool
+	var hasLang, hasAs, hasSymbol, explicitStrict bool
 	for p.tok.kind != tokEOF && p.tok.kind != tokSemicolon {
 		switch {
 		case tokenTextEqual(p.tok, "LANGUAGE"):
@@ -344,8 +436,8 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			lang := strings.ToLower(p.internToken(p.tok))
 			langPos := p.tok.pos
 			p.advance()
-			if lang != "wasm" {
-				return newFeatureNotSupportedError(p.lx.src, langPos, "CREATE FUNCTION only supports LANGUAGE wasm")
+			if lang != "wasm" && lang != "sql" && lang != "plpgsql" {
+				return newFeatureNotSupportedError(p.lx.src, langPos, "CREATE FUNCTION only supports LANGUAGE wasm, sql, or plpgsql")
 			}
 			p.createFunc.Language = lang
 			hasLang = true
@@ -376,9 +468,31 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 
 		case tokenTextEqual(p.tok, "STRICT"):
 			p.createFunc.Strict = true
+			explicitStrict = true
 			p.advance()
 
 		case tokenTextEqual(p.tok, "IMMUTABLE"), tokenTextEqual(p.tok, "STABLE"), tokenTextEqual(p.tok, "VOLATILE"):
+			p.advance()
+
+		case tokenTextEqual(p.tok, "PARALLEL"):
+			p.advance()
+			if !tokenTextEqual(p.tok, "SAFE") && !tokenTextEqual(p.tok, "RESTRICTED") && !tokenTextEqual(p.tok, "UNSAFE") {
+				return p.errHere("expected SAFE, RESTRICTED, or UNSAFE after PARALLEL")
+			}
+			p.advance()
+
+		case tokenTextEqual(p.tok, "SECURITY"):
+			p.advance()
+			if !tokenTextEqual(p.tok, "DEFINER") && !tokenTextEqual(p.tok, "INVOKER") {
+				return p.errHere("expected DEFINER or INVOKER after SECURITY")
+			}
+			p.advance()
+
+		case tokenTextEqual(p.tok, "COST"), tokenTextEqual(p.tok, "ROWS"):
+			p.advance()
+			if p.tok.kind != tokNumber {
+				return p.errHere("expected numeric literal after COST/ROWS")
+			}
 			p.advance()
 
 		case tokenTextEqual(p.tok, "RETURNS"):
@@ -397,6 +511,7 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			}
 			p.advance()
 			p.createFunc.Strict = true
+			explicitStrict = true
 
 		case tokenTextEqual(p.tok, "CALLED"):
 			p.advance()
@@ -411,6 +526,7 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			}
 			p.advance()
 			p.createFunc.Strict = false
+			explicitStrict = true
 
 		default:
 			return p.errHere("unexpected token in CREATE FUNCTION")
@@ -418,10 +534,14 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 	}
 
 	if !hasLang {
-		return p.errHere("CREATE FUNCTION requires LANGUAGE wasm")
+		return p.errHere("CREATE FUNCTION requires LANGUAGE wasm, sql, or plpgsql")
+	}
+	if !explicitStrict && (p.createFunc.Language == "sql" || p.createFunc.Language == "plpgsql") {
+		// PostgreSQL defaults LANGUAGE sql/plpgsql functions to CALLED ON NULL INPUT.
+		p.createFunc.Strict = false
 	}
 	if !hasAs || strings.TrimSpace(p.createFunc.Source) == "" {
-		return p.errHere("CREATE FUNCTION requires AS '<wasm_source>'")
+		return p.errHere("CREATE FUNCTION requires AS '<source>'")
 	}
 	return p.expectEnd()
 }
@@ -441,11 +561,49 @@ func (p *Parser) parseDropFunction() error {
 	if err != nil {
 		return err
 	}
+	if p.tok.kind == tokDot {
+		p.dropFunc.Schema = name
+		p.advance() // optional schema qualifier (e.g. public.f)
+		name, pos, err = p.parseExtensionName("a function name after '.'")
+		if err != nil {
+			return err
+		}
+	}
 	p.dropFunc.Name, p.dropFunc.Pos = name, pos
 
-	// Optional PostgreSQL argument-type signature: DROP FUNCTION my_scale(BIGINT)
+	// Optional PostgreSQL argument-type signature: DROP FUNCTION [public.]my_scale(BIGINT, TEXT)
 	if p.tok.kind == tokLParen {
-		if err := p.consumeUnsupportedParenthesized(); err != nil {
+		p.dropFunc.HasArity = true
+		p.advance() // '('
+		arity := 0
+		if p.tok.kind != tokRParen {
+			for {
+				if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
+					return p.errHere("expected a parameter type in DROP FUNCTION signature")
+				}
+				// Optional IN/OUT/VARIADIC or parameter name before type.
+				firstTok := p.tok
+				peek := p.lx
+				nextTok := peek.next()
+				if nextTok.kind == tokIdent &&
+					!tokenTextEqual(nextTok, "PRECISION") &&
+					!tokenTextEqual(nextTok, "VARYING") &&
+					!tokenTextEqual(firstTok, "DOUBLE") &&
+					!tokenTextEqual(firstTok, "CHARACTER") {
+					p.advance()
+				}
+				if _, err := p.parseFunctionTypeName(); err != nil {
+					return err
+				}
+				arity++
+				if p.tok.kind != tokComma {
+					break
+				}
+				p.advance()
+			}
+		}
+		p.dropFunc.Arity = arity
+		if err := p.expect(tokRParen, "')' after DROP FUNCTION signature"); err != nil {
 			return err
 		}
 	}
@@ -459,7 +617,14 @@ func (p *Parser) parseDropFunction() error {
 	return p.expectEnd()
 }
 
-// parseSet dispatches SET ROLE and SET [LOCAL | SESSION] hnsw.<param> = <val>.
+func isSupportedConfigNamespace(s string) bool {
+	return equalFoldASCII(s, "hnsw") ||
+		equalFoldASCII(s, "pg_trgm") ||
+		equalFoldASCII(s, "ivfflat") ||
+		equalFoldASCII(s, "sparsevec")
+}
+
+// parseSet dispatches SET ROLE and SET [LOCAL | SESSION] <ns>.<param> = <val>.
 func (p *Parser) parseSet(dst *Statement) error {
 	setPos := p.tok.pos
 	p.advance() // SET
@@ -478,8 +643,8 @@ func (p *Parser) parseSet(dst *Statement) error {
 		dst.Kind, dst.SetRole = KindSetRole, &p.setRole
 		return p.parseSetRoleAfterKeyword(setPos)
 	}
-	// Accept SET [LOCAL | SESSION] hnsw.ef_search (= | TO) <value>.
-	if p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "hnsw") {
+	// Accept SET [LOCAL | SESSION] <ns>.<param> (= | TO) <value>.
+	if p.tok.kind == tokIdent && isSupportedConfigNamespace(p.tok.text) {
 		peek := p.lx
 		if peek.next().kind == tokDot {
 			dst.Kind, dst.SetConfig = KindSetConfig, &p.setConfig
@@ -491,14 +656,15 @@ func (p *Parser) parseSet(dst *Statement) error {
 
 func (p *Parser) parseSetHNSWConfig(setPos int, local bool) error {
 	p.setConfig = SetConfigStmt{Local: local, Pos: setPos}
-	p.advance() // hnsw
+	ns := strings.ToLower(p.internToken(p.tok))
+	p.advance() // ns
 	p.advance() // '.'
 	if p.tok.kind != tokIdent {
-		return p.errHere("expected HNSW parameter name after 'hnsw.'")
+		return p.errfHere("expected parameter name after '%s.'", ns)
 	}
 	param := strings.ToLower(p.internToken(p.tok))
 	p.advance()
-	p.setConfig.Name = "hnsw." + param
+	p.setConfig.Name = ns + "." + param
 	if p.tok.kind == tokEq || p.atKeyword(kwTo) {
 		p.advance()
 	} else {
@@ -526,18 +692,19 @@ func (p *Parser) parseReset(dst *Statement) error {
 		p.advance() // ROLE
 		return p.expectEnd()
 	}
-	if p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "hnsw") {
+	if p.tok.kind == tokIdent && isSupportedConfigNamespace(p.tok.text) {
 		peek := p.lx
 		if peek.next().kind == tokDot {
-			p.advance() // hnsw
+			ns := strings.ToLower(p.internToken(p.tok))
+			p.advance() // ns
 			p.advance() // '.'
 			if p.tok.kind != tokIdent {
-				return p.errHere("expected HNSW parameter name after 'hnsw.'")
+				return p.errfHere("expected parameter name after '%s.'", ns)
 			}
 			param := strings.ToLower(p.internToken(p.tok))
 			p.advance()
 			p.setConfig = SetConfigStmt{
-				Name:  "hnsw." + param,
+				Name:  ns + "." + param,
 				Reset: true,
 				Pos:   resetPos,
 			}

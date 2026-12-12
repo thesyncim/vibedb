@@ -419,7 +419,9 @@ func scalarDependencyKinds(expr *ScalarExpr) (path, aggregate bool) {
 	case ScalarPath:
 		path = true
 	case ScalarAggregate:
-		aggregate = true
+		// Aggregate arguments and ORDER BY keys inside Whens operate on
+		// pre-grouped input rows, not post-GROUP BY output columns.
+		return false, true
 	}
 	lp, la := scalarDependencyKinds(expr.Left)
 	rp, ra := scalarDependencyKinds(expr.Right)
@@ -478,6 +480,9 @@ func firstUngroupedScalarPath(p *Parser, expr *ScalarExpr) *PathExpr {
 				}
 			}
 		}
+		return nil
+	}
+	if expr.Kind == ScalarAggregate {
 		return nil
 	}
 	if expr.Kind == ScalarPath && !p.isGroupKey(expr.Path) {

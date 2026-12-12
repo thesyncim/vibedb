@@ -12,6 +12,7 @@ import (
 	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 
+	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -354,7 +355,13 @@ func applyColumnDefaultsAndIdentity(
 	if err != nil {
 		return nil, err
 	}
-	return applyGeneratedColumns(doc, meta, maxDocumentBytes, true)
+	var extMgr *ext.Manager
+	var customFuncs *wasmFuncRegistry
+	if css, ok := seqProvider.(*connSeqSession); ok && css.db != nil {
+		extMgr = css.db.extensions
+		customFuncs = css.db.wasmFuncs
+	}
+	return applyGeneratedColumnsWithRuntime(doc, meta, maxDocumentBytes, true, extMgr, customFuncs)
 }
 
 func applyColumnDefaultsAndIdentityOnly(

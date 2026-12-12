@@ -301,6 +301,7 @@ func (d *database) truncateTableStorageLockedContext(
 		return err
 	}
 	d.hnswOnTruncateTableLocked(name, d.tables[name])
+	d.sidecarsOnTruncateTableLocked(name, d.tables[name])
 	return nil
 }
 
@@ -413,6 +414,7 @@ func (d *database) truncateTablesLockedContext(
 			return err
 		}
 		d.hnswOnTruncateTableLocked(name, d.tables[name])
+		d.sidecarsOnTruncateTableLocked(name, d.tables[name])
 	}
 
 	if stmt.RestartIdentity {

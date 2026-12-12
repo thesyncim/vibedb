@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	PageCatalogMaxIndexColumns    = 4
+	PageCatalogMaxIndexColumns    = 8
 	PageCatalogMaxLogicalIndexes  = 4096
 	PageCatalogMaxPhysicalIndexes = 64
 	// PageCatalogMaxSkipIndexes bounds the compact min/max summaries carried by
@@ -27,9 +27,9 @@ const (
 	// same catalog the writer published.
 	PageCatalogMaxTinIndexes = 64
 	// PageCatalogMaxUniqueStrings is the exact sum of every independently
-	// addressable maximum: 4096 exact aliases, 64*4 physical paths, 8 skip
+	// addressable maximum: 4096 exact aliases, 64*8 physical paths, 8 skip
 	// paths, 4096 schema fields, and 64 tin names plus 64 tin paths.
-	PageCatalogMaxUniqueStrings  = 8584
+	PageCatalogMaxUniqueStrings  = 8840
 	PageCatalogMaxStringBytes    = 1<<16 - 1
 	PageCatalogMaxCanonicalBytes = 32 << 20
 	PageCatalogDigestSize        = 16

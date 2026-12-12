@@ -7,6 +7,8 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/sparsevec"
+	"github.com/thesyncim/vibedb/internal/trgm"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -79,8 +81,18 @@ type extEvalState struct {
 	nulls       []bool
 	staged      []Cell
 	vecBufA     []float32
-	vecCacheRaw []byte
-	vecCacheF32 []float32
+	vecCacheRaw      []byte
+	vecCacheF32      []float32
+	pgfts            *pgftsEvalScratch
+	trgmScratch      *trgm.WordScratch
+	trgmThreshold    float32
+	trgmThresholdSet bool
+	sparse           *sparseEvalScratch
+}
+
+type sparseEvalScratch struct {
+	a sparsevec.SparseVec
+	b sparsevec.SparseVec
 }
 
 func (r *statementScalar) extManager() *ext.Manager {
@@ -154,7 +166,7 @@ func builtinExtensionProvider(name string) string {
 	case "citext_eq", "citext_ne", "citext_cmp", "citext_hash":
 		return "citext"
 	case "l2_distance", "cosine_distance", "inner_product", "l1_distance",
-		"vector_dims", "vector_norm":
+		"vector_dims", "vector_norm", "colbert_maxsim", "rrf_score":
 		return "vector"
 	case "pg_stat_statements_reset":
 		return "pg_stat_statements"
@@ -178,7 +190,8 @@ func builtinExtensionProvider(name string) string {
 func isPGCoreExtFallback(name string) bool {
 	switch name {
 	case "to_char", "daterange", "lower_inf", "upper_inf", "isempty",
-		"daterange_contains_date", "daterange_overlaps", "daterange_contains_range":
+		"daterange_contains_date", "daterange_overlaps", "daterange_contains_range",
+		"immutable_unaccent":
 		return true
 	default:
 		return false
@@ -188,11 +201,14 @@ func isPGCoreExtFallback(name string) bool {
 // extScalarFuncValueType returns the output ValueType for a known built-in ext/
 // scalar function, or (TypeAny, false) if name is not an ext/ function.
 func extScalarFuncValueType(name string) (ValueType, bool) {
+	if vt, ok := pgftsScalarFuncValueType(name); ok {
+		return vt, true
+	}
 	switch name {
 	case "similarity", "word_similarity",
 		"citext_cmp", "citext_hash",
 		"l2_distance", "cosine_distance", "inner_product", "l1_distance",
-		"vector_dims", "vector_norm",
+		"vector_dims", "vector_norm", "colbert_maxsim", "rrf_score",
 		"levenshtein", "levenshtein_less_equal":
 		return TypeNumber, true
 	case "citext_eq", "citext_ne",
@@ -203,7 +219,7 @@ func extScalarFuncValueType(name string) (ValueType, bool) {
 		"uuid_ns_dns", "uuid_ns_url", "uuid_ns_oid", "uuid_ns_x500",
 		"digest", "hmac", "gen_random_bytes", "gen_salt", "crypt",
 		"show_trgm", "pg_stat_statements_reset",
-		"unaccent", "soundex", "dmetaphone", "dmetaphone_alt",
+		"unaccent", "immutable_unaccent", "soundex", "dmetaphone", "dmetaphone_alt",
 		"daterange", "to_char":
 		return TypeString, true
 	default:
@@ -235,7 +251,7 @@ func isBuiltinSQLStringFunc(name string) bool {
 // isExtOrCustomFunc reports whether name should bypass the core built-in strict
 // NULL short-circuit and dispatch directly through evalExtOrCustomFunc.
 func (r *statementScalar) isExtOrCustomFunc(name string) bool {
-	if builtinExtensionProvider(name) != "" {
+	if isPGFTSFuncName(name) || builtinExtensionProvider(name) != "" {
 		return true
 	}
 	if cf := r.customFuncProvider(); cf != nil {
@@ -261,6 +277,10 @@ func (r *statementScalar) evalExtOrCustomFunc(
 	argIdx []int32,
 	arena *[]byte,
 ) (statementScalarValue, error) {
+	// 0. PostgreSQL core built-in FTS functions backed by internal/pgfts (0 allocs/op warm).
+	if isPGFTSFuncName(name) {
+		return r.evalPGFTSFunc(name, argIdx, arena)
+	}
 	// 1. Built-in ext.Manager enabled function (lock-free, 0 allocs/op).
 	if extMgr := r.extManager(); extMgr != nil {
 		if def, ok := extMgr.LookupScalar(name); ok {
@@ -300,7 +320,21 @@ func (r *statementScalar) evalExtOrCustomFunc(
 		}
 	}
 
-	// 3. PostgreSQL 16 core built-ins implemented in ext/ (to_char, daterange*).
+	// 3. PostgreSQL 16 core built-ins implemented in ext/ (to_char, daterange*, immutable_unaccent).
+	if name == "immutable_unaccent" {
+		if len(argIdx) < 1 || len(argIdx) > 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: function immutable_unaccent expects 1..2 arguments, got %d", ErrScalarType, len(argIdx))
+		}
+		for _, idx := range argIdx {
+			if r.values[idx].isNull() {
+				return nullScalarValue(), nil
+			}
+		}
+		srcArg := scalarValueToExtArg(r.values[argIdx[len(argIdx)-1]])
+		start := len(*arena)
+		*arena = ext.AppendUnaccent(*arena, srcArg.Bytes)
+		return arenaStringValue(arena, start), nil
+	}
 	if isPGCoreExtFallback(name) {
 		if def, ok := lookupCorePGExtFunc(name); ok {
 			argc := len(argIdx)
@@ -382,13 +416,98 @@ func evalDateRangeBoundIfRange(s string, isUpper bool, arena *[]byte) (statement
 	return arenaStringValue(arena, start), true
 }
 
-// evalVectorBinaryOp evaluates pgvector's infix operators (<=>, <->, <#>) at
-// 0 B/op, 0 allocs/op using the enabled "vector" extension.
+// evalTrgmSimilarityOp evaluates PostgreSQL pg_trgm's `%` operator
+// (`a % b` -> `similarity(a, b) >= pg_trgm.similarity_threshold`) at 0 allocs/op
+// via internal/trgm.TextSimilarity.
+func (r *statementScalar) evalTrgmSimilarityOp(left, right statementScalarValue) (statementScalarValue, error) {
+	st := r.ensureExtState()
+	if st.trgmScratch == nil {
+		st.trgmScratch = &trgm.WordScratch{}
+	}
+	threshold := float32(0.3)
+	if st.trgmThresholdSet {
+		threshold = st.trgmThreshold
+	}
+	sim := trgm.TextSimilarity(left.value.sval, right.value.sval, trgm.ExtractOptions{}, st.trgmScratch)
+	return statementScalarValue{value: scalar{kind: kindBool, bval: sim >= threshold}}, nil
+}
+
+func isSparseVecLiteralBytes(b []byte) bool {
+	b = bytes.TrimSpace(b)
+	return len(b) > 0 && b[0] == '{'
+}
+
+func isDenseVecLiteralBytes(b []byte) bool {
+	b = bytes.TrimSpace(b)
+	return len(b) > 0 && b[0] == '['
+}
+
+// evalSparseVectorBinaryOp evaluates pgvector sparsevec infix operators
+// (<#>, <=>, <->) directly via internal/sparsevec at 0 B/op, 0 allocs/op.
+func (r *statementScalar) evalSparseVectorBinaryOp(
+	op sqlast.ScalarOp,
+	aBytes, bBytes []byte,
+	arena *[]byte,
+) (statementScalarValue, error) {
+	st := r.ensureExtState()
+	if st.sparse == nil {
+		st.sparse = &sparseEvalScratch{}
+	}
+	if err := sparsevec.ParseBytesInto(&st.sparse.a, aBytes); err != nil {
+		return statementScalarValue{}, err
+	}
+	if err := sparsevec.ParseBytesInto(&st.sparse.b, bBytes); err != nil {
+		return statementScalarValue{}, err
+	}
+	var dist float32
+	switch op {
+	case sqlast.ScalarVecInnerProduct:
+		dist = sparsevec.NegativeInnerProduct(st.sparse.a, st.sparse.b)
+	case sqlast.ScalarVecCosineDist:
+		dist = sparsevec.CosineDistance(st.sparse.a, st.sparse.b)
+	case sqlast.ScalarVecL2Dist:
+		dist = sparsevec.L2Distance(st.sparse.a, st.sparse.b)
+	default:
+		return statementScalarValue{}, fmt.Errorf("query: invalid sparsevec binary op %d", op)
+	}
+	f := float64(dist)
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return nullScalarValue(), nil
+	}
+	return statementScalarValue{value: arenaFloatScalar(arena, f)}, nil
+}
+
+// evalVectorBinaryOp evaluates pgvector's infix operators (<=>, <->, <#>) for
+// dense vectors (ext/vector) and sparsevec ({idx:val}/dim via internal/sparsevec),
+// as well as pg_trgm text distance (`a <-> b` = 1 - similarity(a, b)), all at
+// 0 B/op, 0 allocs/op on warm paths.
 func (r *statementScalar) evalVectorBinaryOp(
 	op sqlast.ScalarOp,
 	left, right statementScalarValue,
 	arena *[]byte,
 ) (statementScalarValue, error) {
+	argA := scalarValueToExtArg(left)
+	argB := scalarValueToExtArg(right)
+	// Fast path 1: sparsevec `{idx:val,...}/dim` literals via internal/sparsevec.
+	if (argA.Kind == ext.KindText || argA.Kind == ext.KindBytes) &&
+		(argB.Kind == ext.KindText || argB.Kind == ext.KindBytes) {
+		if isSparseVecLiteralBytes(argA.Bytes) || isSparseVecLiteralBytes(argB.Bytes) {
+			return r.evalSparseVectorBinaryOp(op, argA.Bytes, argB.Bytes, arena)
+		}
+		// Fast path 2: pg_trgm text distance `a <-> b` when operands are plain
+		// strings (not dense vector `[...]` literals).
+		if op == sqlast.ScalarVecL2Dist &&
+			!isDenseVecLiteralBytes(argA.Bytes) && !isDenseVecLiteralBytes(argB.Bytes) {
+			st := r.ensureExtState()
+			if st.trgmScratch == nil {
+				st.trgmScratch = &trgm.WordScratch{}
+			}
+			sim := trgm.TextSimilarity(byteview.String(argA.Bytes), byteview.String(argB.Bytes), trgm.ExtractOptions{}, st.trgmScratch)
+			dist := 1.0 - float64(sim)
+			return statementScalarValue{value: arenaFloatScalar(arena, dist)}, nil
+		}
+	}
+
 	var fnName string
 	negate := false
 	switch op {
@@ -410,8 +529,6 @@ func (r *statementScalar) evalVectorBinaryOp(
 	if !ok {
 		return statementScalarValue{}, &UndefinedFunctionError{Function: fnName, Extension: "vector"}
 	}
-	argA := scalarValueToExtArg(left)
-	argB := scalarValueToExtArg(right)
 	if v, fast := r.tryFastVectorBinaryNeg(fnName, negate, argA, argB, arena); fast {
 		return v, nil
 	}

@@ -48,6 +48,8 @@ func (r *statementScalar) evalCast(
 		return r.castScalarNumeric(node.pos, left, arena, budget)
 	case sqlast.ScalarCastJSON:
 		return castScalarJSON(node.pos, left, arena, intermediate, intermediateCharge)
+	case sqlast.ScalarCastArray:
+		return castScalarArray(node.pos, left, arena, intermediate, intermediateCharge)
 	default:
 		return statementScalarValue{}, fmt.Errorf("query: invalid scalar CAST target %d", node.cast)
 	}
@@ -174,6 +176,242 @@ func castScalarJSON(
 	raw := (*arena)[start:end:end]
 	value := classifyRawInto(vibejson.RawValue{Src: raw}, arena)
 	return statementScalarValue{value: value, cell: cellFromScalar(value), exact: true}, nil
+}
+
+// castScalarArray converts a PostgreSQL array text literal ('{}', '{a,b}',
+// '{"a,b","c\"d"}') or JSON array text ('[]', '["a","b"]') into a JSON array
+// value stored in *arena with zero heap allocations on warm runs.
+func castScalarArray(
+	pos int,
+	left statementScalarValue,
+	arena *[]byte,
+	intermediate *intermediateBudget,
+	intermediateCharge *int64,
+) (statementScalarValue, error) {
+	if left.value.kind == kindContainer && len(left.value.raw) > 0 && left.value.raw[0] == '[' {
+		return left, nil
+	}
+	if left.value.kind != kindString {
+		return statementScalarValue{}, &ScalarTypeError{
+			Pos: pos, Operation: "cast to array", Left: valueTypeOfScalar(left.value), Right: TypeAny,
+		}
+	}
+	text := trimSQLSpace(left.value.sval)
+	if len(text) < 2 {
+		return statementScalarValue{}, &ScalarInvalidTextError{Pos: pos, Target: "ARRAY"}
+	}
+	// Accept JSON array syntax directly when already formatted as '[...]'.
+	if text[0] == '[' && text[len(text)-1] == ']' {
+		return castScalarJSON(pos, left, arena, intermediate, intermediateCharge)
+	}
+	if text[0] != '{' || text[len(text)-1] != '}' {
+		return statementScalarValue{}, &ScalarInvalidTextError{Pos: pos, Target: "ARRAY"}
+	}
+	charge := saturatedProduct(int64(len(text))+2, 2)
+	if err := intermediate.reserve("scalar CAST ARRAY workspace", charge); err != nil {
+		return statementScalarValue{}, err
+	}
+	*intermediateCharge = saturatedBytes(*intermediateCharge, charge)
+
+	inner := text[1 : len(text)-1]
+	start := len(*arena)
+	*arena = append(*arena, '[')
+	if len(trimSQLSpace(inner)) > 0 {
+		first := true
+		for i := 0; i < len(inner); {
+			if !first {
+				*arena = append(*arena, ',')
+			}
+			first = false
+			for i < len(inner) && sqlSpace(inner[i]) {
+				i++
+			}
+			if i >= len(inner) {
+				*arena = (*arena)[:start]
+				return statementScalarValue{}, &ScalarInvalidTextError{Pos: pos, Target: "ARRAY"}
+			}
+			if inner[i] == '"' {
+				i++
+				*arena = append(*arena, '"')
+				closed := false
+				for i < len(inner) {
+					c := inner[i]
+					if c == '\\' && i+1 < len(inner) {
+						i++
+						c = inner[i]
+						*arena = appendJSONEscapedByte(*arena, c)
+						i++
+						continue
+					}
+					if c == '"' {
+						i++
+						closed = true
+						break
+					}
+					*arena = appendJSONEscapedByte(*arena, c)
+					i++
+				}
+				if !closed {
+					*arena = (*arena)[:start]
+					return statementScalarValue{}, &ScalarInvalidTextError{Pos: pos, Target: "ARRAY"}
+				}
+				*arena = append(*arena, '"')
+				for i < len(inner) && sqlSpace(inner[i]) {
+					i++
+				}
+				if i < len(inner) {
+					if inner[i] != ',' {
+						*arena = (*arena)[:start]
+						return statementScalarValue{}, &ScalarInvalidTextError{Pos: pos, Target: "ARRAY"}
+					}
+					i++
+				}
+				continue
+			}
+			elemStart := i
+			for i < len(inner) && inner[i] != ',' {
+				i++
+			}
+			elem := trimSQLSpace(inner[elemStart:i])
+			if i < len(inner) && inner[i] == ',' {
+				i++
+			}
+			if len(elem) == 4 &&
+				(elem[0]|0x20) == 'n' && (elem[1]|0x20) == 'u' &&
+				(elem[2]|0x20) == 'l' && (elem[3]|0x20) == 'l' {
+				*arena = append(*arena, "null"...)
+			} else {
+				*arena = append(*arena, '"')
+				for k := 0; k < len(elem); k++ {
+					*arena = appendJSONEscapedByte(*arena, elem[k])
+				}
+				*arena = append(*arena, '"')
+			}
+		}
+	}
+	*arena = append(*arena, ']')
+	end := len(*arena)
+	raw := (*arena)[start:end:end]
+	value := classifyRawInto(vibejson.RawValue{Src: raw}, arena)
+	return statementScalarValue{value: value, cell: cellFromScalar(value), exact: true}, nil
+}
+
+func appendJSONEscapedByte(dst []byte, c byte) []byte {
+	switch c {
+	case '"':
+		return append(dst, '\\', '"')
+	case '\\':
+		return append(dst, '\\', '\\')
+	case '\b':
+		return append(dst, '\\', 'b')
+	case '\f':
+		return append(dst, '\\', 'f')
+	case '\n':
+		return append(dst, '\\', 'n')
+	case '\r':
+		return append(dst, '\\', 'r')
+	case '\t':
+		return append(dst, '\\', 't')
+	default:
+		if c < 0x20 {
+			const hex = "0123456789abcdef"
+			return append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0x0f])
+		}
+		return append(dst, c)
+	}
+}
+
+// evalScalarSubscript evaluates PostgreSQL 1-based array subscripting expr[idx]
+// over JSON arrays (or PostgreSQL array text literals) with zero allocations.
+func evalScalarSubscript(
+	left, right statementScalarValue,
+	arena *[]byte,
+) (statementScalarValue, error) {
+	if left.isNull() || right.isNull() {
+		return nullScalarValue(), nil
+	}
+	var idx int64
+	switch {
+	case right.value.kind == kindNumber && right.value.isInt:
+		idx = right.value.ival
+	case right.value.kind == kindNumber && len(right.value.num) > 0:
+		v, err := parseStrictInt64Bytes(right.value.num)
+		if err != nil {
+			return nullScalarValue(), nil
+		}
+		idx = v
+	default:
+		return statementScalarValue{}, &ScalarTypeError{
+			Operation: "array subscript",
+			Left:      valueTypeOfScalar(left.value),
+			Right:     valueTypeOfScalar(right.value),
+		}
+	}
+	if idx < 1 {
+		return nullScalarValue(), nil
+	}
+	raw := left.value.raw
+	if len(raw) == 0 && (left.direct || left.exact) {
+		raw = left.cell.raw
+	}
+	if len(raw) == 0 && left.value.kind == kindString {
+		s := trimSQLSpace(left.value.sval)
+		if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
+			raw = byteview.Bytes(s)
+		}
+	}
+	if len(raw) < 2 || raw[0] != '[' {
+		return nullScalarValue(), nil
+	}
+	target := int(idx - 1)
+	var found vibejson.RawValue
+	hasFound := false
+	_ = vibejson.EachArray(raw, func(i int, elem vibejson.RawValue) error {
+		if i == target {
+			found = elem
+			hasFound = true
+		}
+		return nil
+	})
+	if !hasFound || len(found.Src) == 0 {
+		return nullScalarValue(), nil
+	}
+	val := classifyRawInto(found, arena)
+	return statementScalarValue{value: val, cell: cellFromScalar(val), exact: val.kind == kindContainer}, nil
+}
+
+func parseStrictInt64Bytes(b []byte) (int64, error) {
+	if len(b) == 0 {
+		return 0, ErrScalarInvalidText
+	}
+	neg := false
+	i := 0
+	if b[0] == '-' {
+		neg = true
+		i = 1
+	} else if b[0] == '+' {
+		i = 1
+	}
+	if i >= len(b) {
+		return 0, ErrScalarInvalidText
+	}
+	var acc uint64
+	for ; i < len(b); i++ {
+		if b[i] < '0' || b[i] > '9' {
+			return 0, ErrScalarInvalidText
+		}
+		acc = acc*10 + uint64(b[i]-'0')
+		if acc > 1<<63 {
+			return 0, ErrScalarInvalidText
+		}
+	}
+	if neg {
+		return -int64(acc), nil
+	}
+	if acc >= 1<<63 {
+		return 0, ErrScalarInvalidText
+	}
+	return int64(acc), nil
 }
 
 func trimSQLSpace(text string) string {

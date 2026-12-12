@@ -128,6 +128,8 @@ type tx struct {
 	ddl                  *txDDLState
 	hnswEfSearch         int
 	hasHNSWEfSearch      bool
+	trgmSimThreshold     float32
+	hasTrgmSimThreshold  bool
 }
 
 var (
@@ -1809,6 +1811,9 @@ func (t *tx) execMutationCore(
 	if err := validateTransactionUniqueStatement(ctx, state, staged); err != nil {
 		return nil, err
 	}
+	if err := t.conn.db.validateTxExcludeLocked(tableName, state, staged); err != nil {
+		return nil, err
+	}
 	if returning != nil {
 		if returned == nil {
 			return nil, errors.New(
@@ -2688,6 +2693,9 @@ func (t *tx) Commit() error {
 		); err != nil {
 			return err
 		}
+		if err := t.conn.db.validateTxExcludeLocked(dirty[i].name, dirty[i].state, nil); err != nil {
+			return err
+		}
 	}
 	if err := t.validateForeignKeysAtCommitLocked(dirty); err != nil {
 		return err
@@ -2773,6 +2781,7 @@ func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 	if collectionMutationPublished(collection, beforeGeneration, err) {
 		table.conflicts.recordTransaction(state)
 		t.conn.db.hnswOnTxTableCommitLocked(name, table, state)
+		t.conn.db.sidecarsOnTxTableCommitLocked(name, table, state)
 	}
 	return transactionBatchError(err)
 }
@@ -2865,6 +2874,7 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 		if collectionMutationPublished(collection, before[name], err) {
 			dirty[i].table.conflicts.recordTransaction(dirty[i].state)
 			t.conn.db.hnswOnTxTableCommitLocked(name, dirty[i].table, dirty[i].state)
+			t.conn.db.sidecarsOnTxTableCommitLocked(name, dirty[i].table, dirty[i].state)
 		}
 	}
 	return transactionBatchError(err)

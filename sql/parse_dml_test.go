@@ -599,7 +599,7 @@ func TestRejectsDefinitionsTheEngineCannotEnforce(t *testing.T) {
 		{"a unique index collation", `CREATE UNIQUE INDEX ON t (a COLLATE c)`, -1, "COLLATE is not supported"},
 		{"an index over the whole document", `CREATE INDEX ON t (*)`, -1, "must stand alone"},
 		{"a duplicate index path", `CREATE INDEX ON t (a, a)`, -1, "named twice"},
-		{"too many index paths", `CREATE INDEX ON t (a, b, c, d, e)`, -1, "at most 4"},
+		{"too many index paths", `CREATE INDEX ON t (a, b, c, d, e, f, g, h, i)`, -1, "at most 8"},
 		{"ALTER primary key", `ALTER TABLE t ADD COLUMN other TEXT PRIMARY KEY`, -1, "changing document identity"},
 	})
 }

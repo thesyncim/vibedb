@@ -508,6 +508,18 @@ func (j *statementRelationJoin) resolve(source int, name, relation string) (int,
 			matches++
 		}
 	}
+	if matches == 0 {
+		// Unaliased columns from a nested multi-table JOIN carry a range prefix
+		// (e.g. "c2.court"). Resolve unqualified outer references ("lat.court")
+		// when exactly one projected column ends with "."+name.
+		for i := range b.names {
+			bn := b.names[i]
+			if len(bn) > len(name)+1 && bn[len(bn)-len(name)-1] == '.' && bn[len(bn)-len(name):] == name {
+				found = b.offset + i
+				matches++
+			}
+		}
+	}
 	if matches != 1 {
 		return -1, &RelationColumnError{
 			Relation: relation, Column: name, Matches: matches,

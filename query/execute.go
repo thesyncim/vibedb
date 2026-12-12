@@ -67,7 +67,10 @@ type Workspace struct {
 	// keeps those variadic calls allocation-free across a generic dictionary
 	// dispatch, where Go's escape analysis otherwise can't prove a
 	// freshly-built variadic backing array stays off the heap.
-	needleScratch [store.MaxIndexColumns]vibejson.Index
+	// needleScratch backs 1..4-column AppendIndexMasks/AppendIndexCandidateMasks
+	// calls without growing Workspace or joinBinding past its pinned layout;
+	// 5..8-column probes borrow the caller's [store.MaxIndexColumns] scratch.
+	needleScratch [4]vibejson.Index
 
 	// eval is the calling goroutine's own evaluator scratch: the containment
 	// indexer's entry storage, plus the probe state a join leaf writes. The

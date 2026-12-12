@@ -211,7 +211,10 @@ func (lx *lexer) next() token {
 		if lx.accept('>') {
 			return token{kind: tokContains, pos: start}
 		}
-		return errorToken(start, "expected '>' after '@'; containment is spelled '@>'")
+		if lx.accept('@') {
+			return token{kind: tokTSMatch, pos: start}
+		}
+		return errorToken(start, "expected '>' or '@' after '@'; containment is spelled '@>' and text-search match is '@@'")
 	case '|':
 		if lx.accept('|') {
 			return token{kind: tokConcat, pos: start}

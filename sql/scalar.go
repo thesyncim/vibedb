@@ -63,6 +63,10 @@ const (
 	ScalarVecInnerProduct
 	// ScalarOverlaps is PostgreSQL's && range/array overlaps operator.
 	ScalarOverlaps
+	// ScalarSubscript is PostgreSQL's 1-based array subscript operator expr[idx].
+	ScalarSubscript
+	// ScalarTSMatch is PostgreSQL's @@ tsvector/tsquery full-text match operator.
+	ScalarTSMatch
 )
 
 // Conditional reports whether op selects among its operands. Variadic SQL

@@ -204,6 +204,10 @@ type pgCatalogSnapshot struct {
 	extensions          []ext.PGExtensionRow
 	availableExtensions []ext.PGAvailableExtensionRow
 	hnswIndexes         []hnswIndexMeta
+	rangeIndexes        []rangeIndexMeta
+	trgmIndexes         []trgmIndexMeta
+	sparseIndexes       []sparseIndexMeta
+	pgftsIndexes        []pgftsIndexMeta
 }
 
 func (s *pgCatalogSnapshot) catalogName() string {
@@ -380,6 +384,18 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 	d.snapshotEmbeddedExtensionsLocked(snap)
 	if d.hnsw != nil {
 		snap.hnswIndexes = d.hnsw.snapshotMetas()
+	}
+	if d.rangeIdx != nil {
+		snap.rangeIndexes = d.rangeIdx.snapshotMetas()
+	}
+	if d.trgmIdx != nil {
+		snap.trgmIndexes = d.trgmIdx.snapshotMetas()
+	}
+	if d.sparseIdx != nil {
+		snap.sparseIndexes = d.sparseIdx.snapshotMetas()
+	}
+	if d.pgftsIdx != nil {
+		snap.pgftsIndexes = d.pgftsIdx.snapshotMetas()
 	}
 
 	return snap
@@ -1289,7 +1305,11 @@ func populatePGIndexes(col *store.Collection, snap *pgCatalogSnapshot) error {
 			}
 		}
 	}
-	if _, _, err := populatePGHNSWIndexes(col, snap, seq, buf); err != nil {
+	seq, buf, err := populatePGHNSWIndexes(col, snap, seq, buf)
+	if err != nil {
+		return err
+	}
+	if _, _, err := populatePGSidecarIndexes(col, snap, seq, buf); err != nil {
 		return err
 	}
 	return nil
@@ -1315,6 +1335,7 @@ func populatePGAM(col *store.Collection) error {
 		{783, "gist", "gisthandler", "i"},
 		{2742, "gin", "ginhandler", "i"},
 		{4096, "hnsw", "hnswhandler", "i"},
+		{4097, "sparse", "sparsehandler", "i"},
 	}
 	var buf []byte
 	for i, r := range rows {

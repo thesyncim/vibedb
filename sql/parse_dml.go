@@ -155,12 +155,12 @@ func KindOf(src string) Kind {
 		if tokenTextEqual(next, "LOCAL") || tokenTextEqual(next, "SESSION") {
 			next = lx.next()
 		}
-		if next.kind == tokIdent && equalFoldASCII(next.text, "hnsw") {
+		if next.kind == tokIdent && isSupportedConfigNamespace(next.text) {
 			return KindSetConfig
 		}
 		return KindSetRole
 	case tokenTextEqual(tok, "RESET"):
-		if next := lx.next(); next.kind == tokIdent && equalFoldASCII(next.text, "hnsw") {
+		if next := lx.next(); next.kind == tokIdent && isSupportedConfigNamespace(next.text) {
 			return KindSetConfig
 		}
 		return KindResetRole

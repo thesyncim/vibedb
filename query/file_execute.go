@@ -93,6 +93,11 @@ type ExecOptions struct {
 	// CustomFuncs evaluates dynamically registered runtime scalar and batch
 	// functions (such as TinyGo WASM UDFs).
 	CustomFuncs CustomFuncProvider
+	// TrgmSimilarityThreshold overrides pg_trgm's default 0.3 similarity
+	// threshold for the string `%` operator when TrgmSimilarityThresholdSet is
+	// true (SET [LOCAL] pg_trgm.similarity_threshold = ...).
+	TrgmSimilarityThreshold    float32
+	TrgmSimilarityThresholdSet bool
 	// ResultRows bounds rows materialized before HAVING/OFFSET cursor filtering.
 	// ResultBytes bounds logical ResultColumn/Cell storage plus every cell's
 	// retained variable-width representation, including bytes borrowed from a

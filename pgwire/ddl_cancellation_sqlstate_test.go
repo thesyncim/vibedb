@@ -588,7 +588,7 @@ func TestDDLUnsupportedVariantsPreserveSQLSTATETaxonomy(t *testing.T) {
 	for _, statement := range []string{
 		`DROP VIEW docs CASCADE`,
 		`DROP MATERIALIZED VIEW docs CASCADE`,
-		`DROP FUNCTION public.f(integer, text)`,
+		`DROP PROCEDURE public.p(integer, text)`,
 		`DROP TRIGGER trg ON docs`,
 		`DROP DATABASE old_db WITH (FORCE)`,
 		`DROP TABLE docs, other`,

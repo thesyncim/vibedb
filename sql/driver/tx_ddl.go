@@ -763,7 +763,11 @@ func (t *tx) stageCreateTable(
 	}
 	var createdSeqs map[string]*sequenceMeta
 	if ct := statement.Tree().CreateTable; ct != nil {
-		if err := validateGeneratedColumnDefs(ct.Columns); err != nil {
+		var funcResolver func(string) bool
+		if d.wasmFuncs != nil && d.wasmFuncs.Count() > 0 {
+			funcResolver = d.wasmFuncs.HasFunc
+		}
+		if err := validateGeneratedColumnDefsWithResolver(ct.Columns, funcResolver); err != nil {
 			return nil, err
 		}
 		if schemaMetaVal != nil {

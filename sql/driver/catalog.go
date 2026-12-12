@@ -491,6 +491,10 @@ type database struct {
 	extensions               *ext.Manager
 	wasmFuncs                *wasmFuncRegistry
 	hnsw                     *hnswRegistry
+	rangeIdx                 *rangeRegistry
+	trgmIdx                  *trgmRegistry
+	sparseIdx                *sparseRegistry
+	pgftsIdx                 *pgftsRegistry
 	tableSchemaRevSeq        uint64
 }
 
@@ -972,6 +976,9 @@ func openDatabaseWithShardStorePolicy(
 		return nil, err
 	}
 	if _, err := d.hnswRegistryLocked(); err != nil {
+		return nil, err
+	}
+	if err := d.initSidecarRegistriesLocked(); err != nil {
 		return nil, err
 	}
 	// Publish the first immutable in-process layout only after catalog recovery,
@@ -2564,6 +2571,9 @@ func (d *database) closeWithPolicy(terminal bool) error {
 	d.closed = true
 	d.closedAtomic.Store(true)
 	if err := d.flushHNSWIndexesLocked(); err != nil {
+		result = errors.Join(result, err)
+	}
+	if err := d.flushSidecarIndexesLocked(); err != nil {
 		result = errors.Join(result, err)
 	}
 	d.closeWASMFuncsLocked()

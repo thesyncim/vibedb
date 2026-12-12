@@ -935,6 +935,24 @@ func init() {
 				Volatility: VolatilityImmutable,
 				Func:       ScalarFuncFunc(evalVectorNorm),
 			},
+			{
+				Name:       "colbert_maxsim",
+				MinArgs:    2,
+				MaxArgs:    3,
+				ReturnKind: KindFloat64,
+				Strict:     true,
+				Volatility: VolatilityImmutable,
+				Func:       ScalarFuncFunc(evalColBERTMaxSim),
+			},
+			{
+				Name:       "rrf_score",
+				MinArgs:    1,
+				MaxArgs:    2,
+				ReturnKind: KindFloat64,
+				Strict:     true,
+				Volatility: VolatilityImmutable,
+				Func:       ScalarFuncFunc(evalRRFScore),
+			},
 		},
 		BatchFuncs: []BatchFuncDef{
 			{

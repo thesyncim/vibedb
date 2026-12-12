@@ -19,7 +19,7 @@ import (
 // is extracted with fixed stack storage, so the bound is part of the no-
 // transient-allocation maintenance contract rather than an arbitrary parser
 // limit. Wider predicates can combine independent indexes with bitmap AND.
-const MaxIndexColumns = 4
+const MaxIndexColumns = 8
 
 // IndexDefinition declares one exact scalar index. Paths are RFC 6901
 // JSON Pointers. One path creates a column index; two or more create an

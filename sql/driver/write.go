@@ -375,6 +375,12 @@ func (c *conn) execMutationCoreContext(
 			}
 			return result{}, nil
 		}
+		if handled, scErr := d.tryDropSidecarIndexLocked(statement.Tree().DropIndex); handled {
+			if scErr != nil {
+				return nil, scErr
+			}
+			return result{}, nil
+		}
 		tableName, found, err := d.resolveDropIndexLocked(statement.Tree().DropIndex)
 		if err != nil {
 			return nil, err
@@ -570,6 +576,7 @@ func (d *database) dropTableLockedContext(
 		_ = d.deletePersistedSequenceEntries(ownedSeqNames)
 	}
 	d.hnswOnDropTableLocked(name)
+	d.sidecarsOnDropTableLocked(name)
 	d.advanceLayoutEpochLocked()
 	if err := d.settleDroppedTablesLocked(); err != nil {
 		return nil, err
@@ -700,7 +707,11 @@ func (d *database) createTableLockedContext(
 	}
 	var createdSequences map[string]*sequenceMeta
 	if ct := statement.Tree().CreateTable; ct != nil {
-		if err := validateGeneratedColumnDefs(ct.Columns); err != nil {
+		var funcResolver func(string) bool
+		if d.wasmFuncs != nil && d.wasmFuncs.Count() > 0 {
+			funcResolver = d.wasmFuncs.HasFunc
+		}
+		if err := validateGeneratedColumnDefsWithResolver(ct.Columns, funcResolver); err != nil {
 			return nil, err
 		}
 		if schemaMetaVal != nil {
@@ -947,6 +958,11 @@ func (d *database) createTableLockedContext(
 		d.seqMu.Unlock()
 		for seqName, seqMeta := range createdSequences {
 			_ = d.persistSequenceEntry(seqName, seqMeta.Start, false, seqMeta.Generation)
+		}
+	}
+	if ct := statement.Tree().CreateTable; ct != nil && len(ct.Excludes) > 0 {
+		if err := d.registerTableExcludeConstraintsLocked(definition.Name, d.tables[definition.Name], ct.Excludes); err != nil {
+			return nil, err
 		}
 	}
 	d.advanceLayoutEpochLocked()
@@ -1598,7 +1614,7 @@ func (c *conn) insertLocked(
 				if !matched {
 					continue
 				}
-				finalDocument, err = applyGeneratedColumns(finalDocument, t.meta, limits.MaxDocumentBytes, false)
+				finalDocument, err = applyGeneratedColumnsWithRuntime(finalDocument, t.meta, limits.MaxDocumentBytes, false, c.db.extensions, c.db.wasmFuncs)
 				if err != nil {
 					return nil, err
 				}
@@ -1648,6 +1664,9 @@ func (c *conn) insertLocked(
 	if err := validateTableUniquePostimages(ctx, t, seeds, nil); err != nil {
 		return nil, err
 	}
+	if err := c.db.validateExcludeConstraintsLocked(tree.Table, seeds, nil, tree.HasConflictAction()); err != nil {
+		return nil, err
+	}
 	fkUpsertCascade := conflictUpdate != nil && c.db.hasReferencingForeignKeysLocked(tree.Table)
 	if !fkUpsertCascade {
 		if err := c.db.validateInsertForeignKeysAutocommitLocked(ctx, tree.Table, t, seeds); err != nil {
@@ -1695,6 +1714,7 @@ func (c *conn) insertLocked(
 			// transaction that began before it.
 			t.conflicts.recordSeeds(seeds)
 			c.db.hnswOnPutSeedsLocked(tree.Table, t, seeds)
+			c.db.sidecarsOnPutSeedsLocked(tree.Table, t, seeds)
 		}
 		if err != nil {
 			return nil, err
@@ -1714,6 +1734,7 @@ func (c *conn) insertLocked(
 	if collectionMutationPublished(t.collection, beforeGeneration, err) {
 		t.conflicts.recordSeeds(seeds)
 		c.db.hnswOnPutSeedsLocked(tree.Table, t, seeds)
+		c.db.sidecarsOnPutSeedsLocked(tree.Table, t, seeds)
 	}
 	if err != nil {
 		return nil, err
@@ -1949,6 +1970,9 @@ func (c *conn) insertSelectLocked(
 	if err := validateTableUniquePostimages(ctx, t, seeds, nil); err != nil {
 		return nil, err
 	}
+	if err := c.db.validateExcludeConstraintsLocked(tree.Table, seeds, nil, tree.HasConflictAction()); err != nil {
+		return nil, err
+	}
 	if err := c.db.validateInsertForeignKeysAutocommitLocked(ctx, tree.Table, t, seeds); err != nil {
 		return nil, err
 	}
@@ -1976,6 +2000,7 @@ func (c *conn) insertSelectLocked(
 		if t.collection != nil {
 			t.conflicts.recordSeeds(seeds)
 			c.db.hnswOnPutSeedsLocked(tree.Table, t, seeds)
+			c.db.sidecarsOnPutSeedsLocked(tree.Table, t, seeds)
 		}
 		if err != nil {
 			return nil, err
@@ -1987,6 +2012,7 @@ func (c *conn) insertSelectLocked(
 	if collectionMutationPublished(t.collection, beforeGeneration, err) {
 		t.conflicts.recordSeeds(seeds)
 		c.db.hnswOnPutSeedsLocked(tree.Table, t, seeds)
+		c.db.sidecarsOnPutSeedsLocked(tree.Table, t, seeds)
 	}
 	if err != nil {
 		return nil, err
@@ -3409,7 +3435,7 @@ func (c *conn) updateLockedReturning(
 		}
 	}
 	seedsBuilt := false
-	if tableHasUniqueIndexes(t) {
+	if tableHasUniqueIndexes(t) || c.db.rangeIdx.hasExcludes(statement.Collection()) {
 		clear(c.insertSeeds)
 		c.insertSeeds = c.insertSeeds[:0]
 		defer c.resetInsertSeeds()
@@ -3417,7 +3443,12 @@ func (c *conn) updateLockedReturning(
 			c.insertSeeds = append(c.insertSeeds, seedDocument{key: key, document: document})
 		}
 		seedsBuilt = true
-		if err := validateTableUniquePostimages(ctx, t, c.insertSeeds, keys); err != nil {
+		if tableHasUniqueIndexes(t) {
+			if err := validateTableUniquePostimages(ctx, t, c.insertSeeds, keys); err != nil {
+				return nil, err
+			}
+		}
+		if err := c.db.validateExcludeConstraintsLocked(statement.Collection(), c.insertSeeds, keys, true); err != nil {
 			return nil, err
 		}
 	}
@@ -3493,6 +3524,7 @@ func (c *conn) updateLockedReturning(
 	) {
 		t.conflicts.recordKeys(keys)
 		c.db.hnswOnPutSingleDocLocked(statement.Collection(), t, keys, document)
+		c.db.sidecarsOnPutSingleDocLocked(statement.Collection(), t, keys, document)
 	}
 	if mutationErr != nil {
 		return nil, mapDurableUniqueConstraintError(mutationErr)
@@ -3592,7 +3624,7 @@ func (c *conn) updateColumnsLockedReturning(
 			if err != nil {
 				return nil, err
 			}
-			document, err = applyGeneratedColumns(document, t.meta, limits.MaxDocumentBytes, false)
+			document, err = applyGeneratedColumnsWithRuntime(document, t.meta, limits.MaxDocumentBytes, false, c.db.extensions, c.db.wasmFuncs)
 			if err != nil {
 				return nil, err
 			}
@@ -3644,6 +3676,9 @@ func (c *conn) updateColumnsLockedReturning(
 	if err := validateTableUniquePostimages(ctx, t, c.insertSeeds, keys); err != nil {
 		return nil, err
 	}
+	if err := c.db.validateExcludeConstraintsLocked(statement.Collection(), c.insertSeeds, keys, true); err != nil {
+		return nil, err
+	}
 	if returning != nil {
 		cursor, err := returning.RunInto(
 			&c.exec, query.FromSegment(&c.pointDocs), nil,
@@ -3672,6 +3707,7 @@ func (c *conn) updateColumnsLockedReturning(
 	) {
 		t.conflicts.recordKeys(keys)
 		c.db.hnswOnPutSeedsLocked(statement.Collection(), t, c.insertSeeds)
+		c.db.sidecarsOnPutSeedsLocked(statement.Collection(), t, c.insertSeeds)
 	}
 	if mutationErr != nil {
 		return nil, mutationErr
@@ -3746,6 +3782,7 @@ func (c *conn) deleteLockedReturning(
 	) {
 		t.conflicts.recordKeys(keys)
 		c.db.hnswOnDeleteKeysLocked(statement.Collection(), t, keys)
+		c.db.sidecarsOnDeleteKeysLocked(statement.Collection(), t, keys)
 	}
 	if mutationErr != nil {
 		return nil, mutationErr
@@ -3913,6 +3950,7 @@ func (c *conn) updateFromJoinLockedReturning(
 	if collectionMutationPublished(t.collection, beforeGeneration, mutationErr) {
 		t.conflicts.recordSeeds(seeds)
 		c.db.hnswOnPutSeedsLocked(statement.Collection(), t, seeds)
+		c.db.sidecarsOnPutSeedsLocked(statement.Collection(), t, seeds)
 	}
 	if mutationErr != nil {
 		return nil, mutationErr

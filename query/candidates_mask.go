@@ -1255,7 +1255,18 @@ func evalCompoundPlan[S store.IndexSource](
 	w *Workspace,
 	requireExact bool,
 ) ([]store.Mask, bool, bool, error) {
-	w.needleScratch = *values
+	var probeNeedles []vibejson.Index
+	if plan.prefixLen <= len(w.needleScratch) {
+		copy(w.needleScratch[:plan.prefixLen], values[:plan.prefixLen])
+		probeNeedles = w.needleScratch[:plan.prefixLen]
+	} else {
+		// Copy into an independent slice rather than aliasing values so Go's
+		// escape analysis keeps the caller's stack [store.MaxIndexColumns] array
+		// off the heap on the 1..4-column hot path.
+		wide := make([]vibejson.Index, plan.prefixLen)
+		copy(wide, values[:plan.prefixLen])
+		probeNeedles = wide
+	}
 	if plan.inPos < 0 {
 		compoundMasks := w.nextStoreMasks()
 		var bounded bool
@@ -1263,22 +1274,22 @@ func evalCompoundPlan[S store.IndexSource](
 		switch {
 		case plan.fullExact:
 			if requireExact {
-				compoundMasks, err = snapshot.AppendIndexMasks(compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...)
+				compoundMasks, err = snapshot.AppendIndexMasks(compoundMasks, plan.index.Name, probeNeedles...)
 			} else {
-				compoundMasks, err = snapshot.AppendIndexCandidateMasks(compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...)
+				compoundMasks, err = snapshot.AppendIndexCandidateMasks(compoundMasks, plan.index.Name, probeNeedles...)
 			}
 			bounded = true
 		case plan.hasRange:
 			var prefix []vibejson.Index
 			if plan.prefixLen > 0 {
-				prefix = w.needleScratch[:plan.prefixLen]
+				prefix = probeNeedles
 			}
 			compoundMasks, bounded, err = caps.prefixRanges.AppendIndexPrefixRangeCandidateMasks(
 				compoundMasks, plan.index.Name, prefix, plan.span,
 			)
 		default:
 			compoundMasks, bounded, err = caps.prefixRanges.AppendIndexPrefixCandidateMasks(
-				compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...,
+				compoundMasks, plan.index.Name, probeNeedles...,
 			)
 		}
 		if err != nil {
@@ -1297,25 +1308,25 @@ func evalCompoundPlan[S store.IndexSource](
 		return nil, false, false, nil
 	}
 	if len(needles) == 1 {
-		w.needleScratch[plan.inPos] = needles[0]
+		probeNeedles[plan.inPos] = needles[0]
 		compoundMasks := w.nextStoreMasks()
 		var bounded bool
 		var err error
 		switch {
 		case plan.fullExact:
 			if requireExact {
-				compoundMasks, err = snapshot.AppendIndexMasks(compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...)
+				compoundMasks, err = snapshot.AppendIndexMasks(compoundMasks, plan.index.Name, probeNeedles...)
 			} else {
-				compoundMasks, err = snapshot.AppendIndexCandidateMasks(compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...)
+				compoundMasks, err = snapshot.AppendIndexCandidateMasks(compoundMasks, plan.index.Name, probeNeedles...)
 			}
 			bounded = true
 		case plan.hasRange:
 			compoundMasks, bounded, err = caps.prefixRanges.AppendIndexPrefixRangeCandidateMasks(
-				compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen], plan.span,
+				compoundMasks, plan.index.Name, probeNeedles, plan.span,
 			)
 		default:
 			compoundMasks, bounded, err = caps.prefixRanges.AppendIndexPrefixCandidateMasks(
-				compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...,
+				compoundMasks, plan.index.Name, probeNeedles...,
 			)
 		}
 		if err != nil {
@@ -1334,25 +1345,25 @@ func evalCompoundPlan[S store.IndexSource](
 	mergeSlot := w.allocStoreMaskSlot()
 	var acc []store.Mask
 	for i := range needles {
-		w.needleScratch[plan.inPos] = needles[i]
+		probeNeedles[plan.inPos] = needles[i]
 		var probe []store.Mask
 		var bounded bool
 		var err error
 		switch {
 		case plan.fullExact:
 			if requireExact {
-				probe, err = snapshot.AppendIndexMasks(w.storeMasks[probeSlot][:0], plan.index.Name, w.needleScratch[:plan.prefixLen]...)
+				probe, err = snapshot.AppendIndexMasks(w.storeMasks[probeSlot][:0], plan.index.Name, probeNeedles...)
 			} else {
-				probe, err = snapshot.AppendIndexCandidateMasks(w.storeMasks[probeSlot][:0], plan.index.Name, w.needleScratch[:plan.prefixLen]...)
+				probe, err = snapshot.AppendIndexCandidateMasks(w.storeMasks[probeSlot][:0], plan.index.Name, probeNeedles...)
 			}
 			bounded = true
 		case plan.hasRange:
 			probe, bounded, err = caps.prefixRanges.AppendIndexPrefixRangeCandidateMasks(
-				w.storeMasks[probeSlot][:0], plan.index.Name, w.needleScratch[:plan.prefixLen], plan.span,
+				w.storeMasks[probeSlot][:0], plan.index.Name, probeNeedles, plan.span,
 			)
 		default:
 			probe, bounded, err = caps.prefixRanges.AppendIndexPrefixCandidateMasks(
-				w.storeMasks[probeSlot][:0], plan.index.Name, w.needleScratch[:plan.prefixLen]...,
+				w.storeMasks[probeSlot][:0], plan.index.Name, probeNeedles...,
 			)
 		}
 		w.storeMasks[probeSlot] = probe
