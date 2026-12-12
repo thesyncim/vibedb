@@ -45,7 +45,7 @@ func TestReplicatedBatchCeilingFitsConditionalJournal(t *testing.T) {
 		)
 	}
 	if got := canonicalReplicatedShardStoreSidecars(); got != (ReplicatedShardStoreSidecarProfile{
-		UserRecoveryJournalBytes: 16794624,
+		UserRecoveryJournalBytes: 16846336,
 		TransactionMarkerBytes:   262144,
 	}) {
 		t.Fatalf("canonical base sidecars = %+v", got)
@@ -168,7 +168,7 @@ func TestReplicatedSidecarProfilesStrictCurrentGrammar(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantBase = `{"user_recovery_journal_bytes":16794624,"transaction_marker_bytes":262144}`
+	const wantBase = `{"user_recovery_journal_bytes":16846336,"transaction_marker_bytes":262144}`
 	if string(baseRaw) != wantBase {
 		t.Fatalf("base sidecar JSON = %s, want %s", baseRaw, wantBase)
 	}
@@ -178,11 +178,11 @@ func TestReplicatedSidecarProfilesStrictCurrentGrammar(t *testing.T) {
 	}
 	baseCases := map[string]string{
 		"missing_user":   `{"transaction_marker_bytes":262144}`,
-		"missing_marker": `{"user_recovery_journal_bytes":16794624}`,
-		"unknown":        `{"unknown":1,"user_recovery_journal_bytes":16794624,"transaction_marker_bytes":262144}`,
-		"duplicate":      `{"user_recovery_journal_bytes":16794624,"user_recovery_journal_bytes":16794624,"transaction_marker_bytes":262144}`,
-		"wrong_user":     `{"user_recovery_journal_bytes":16794112,"transaction_marker_bytes":262144}`,
-		"wrong_marker":   `{"user_recovery_journal_bytes":16794624,"transaction_marker_bytes":512}`,
+		"missing_marker": `{"user_recovery_journal_bytes":16846336}`,
+		"unknown":        `{"unknown":1,"user_recovery_journal_bytes":16846336,"transaction_marker_bytes":262144}`,
+		"duplicate":      `{"user_recovery_journal_bytes":16846336,"user_recovery_journal_bytes":16846336,"transaction_marker_bytes":262144}`,
+		"wrong_user":     `{"user_recovery_journal_bytes":16845824,"transaction_marker_bytes":262144}`,
+		"wrong_marker":   `{"user_recovery_journal_bytes":16846336,"transaction_marker_bytes":512}`,
 		"null":           `null`,
 		"non_object":     `[]`,
 	}
@@ -1357,8 +1357,8 @@ func TestReplicatedShardStoreStrictIdentityDecode(t *testing.T) {
 			string(raw), `"transaction_marker_bytes":262144`, `"unused":262144`, 1,
 		)),
 		"sidecars_wrong_user_journal": []byte(strings.Replace(
-			string(raw), `"user_recovery_journal_bytes":16794624`,
-			`"user_recovery_journal_bytes":16794112`, 1,
+			string(raw), `"user_recovery_journal_bytes":16846336`,
+			`"user_recovery_journal_bytes":16845824`, 1,
 		)),
 		"sidecars_missing": missingSidecars,
 		"trailing":         append(bytes.Clone(raw), []byte(` {}`)...),

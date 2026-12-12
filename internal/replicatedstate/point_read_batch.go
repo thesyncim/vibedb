@@ -284,23 +284,27 @@ func (m *Machine) PointReadBatchAdmittedInto(
 	}
 	// This complete first pass is the atomic visibility gate. No user value is
 	// copied until every point is proven free of an active transaction intent.
-	err = request.each(func(_ uint32, relation replication.RelationID, key []byte) error {
-		_, blocked, lookupErr := lookupTransactionIntentOwner(
-			pointSnapshot{live: m.system.Collection}, relation, key,
-		)
-		if lookupErr != nil {
-			return lookupErr
+	// When the machine exclusively owns its collections via CheckpointGroup and
+	// tracks zero active intent rows, no intent key can exist in system.Collection.
+	if m.checkpointGroup == nil || m.state.TransactionIntentRows != 0 {
+		err = request.each(func(_ uint32, relation replication.RelationID, key []byte) error {
+			_, blocked, lookupErr := lookupTransactionIntentOwner(
+				pointSnapshot{live: m.system.Collection}, relation, key,
+			)
+			if lookupErr != nil {
+				return lookupErr
+			}
+			if blocked {
+				return ErrTransactionIntentActive
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, ErrTransactionIntentActive) {
+				return PointReadBatchResult{}, err
+			}
+			return PointReadBatchResult{}, m.fail(err)
 		}
-		if blocked {
-			return ErrTransactionIntentActive
-		}
-		return nil
-	})
-	if err != nil {
-		if errors.Is(err, ErrTransactionIntentActive) {
-			return PointReadBatchResult{}, err
-		}
-		return PointReadBatchResult{}, m.fail(err)
 	}
 	if admission != nil {
 		return m.pointReadBatchAdmitted(request, maxResultBytes, fixed, dst, admission)
@@ -309,7 +313,8 @@ func (m *Machine) PointReadBatchAdmittedInto(
 	dst = binary.LittleEndian.AppendUint32(dst, request.count)
 	bitmapStart := len(dst)
 	bitmapBytes := (int(request.count) + 7) / 8
-	dst = append(dst, make([]byte, bitmapBytes+int(request.count)*4)...)
+	dst = dst[:fixed]
+	clear(dst[bitmapStart:])
 	lengthStart := bitmapStart + bitmapBytes
 	var scratch []byte
 	err = request.each(func(ordinal uint32, relation replication.RelationID, key []byte) error {

@@ -331,6 +331,7 @@ func newMinimumProfileBatchFixture(t *testing.T) normalBatchFixture {
 	t.Cleanup(func() { _ = group.Close() })
 	binding, bootstrap := testBinding(), testBootstrap()
 	options := machineOptionsFor(user)
+	options.TxnLimits.MaxDocuments = max(options.TxnLimits.MaxDocuments, required.MaxDistinctMutations)
 	options.CheckpointGroup = group
 	options.RequestLedgerCapacityBytes, options.RequestLedgerCleanupReserveBytes = 1<<40, 1<<20
 	options.RequestLedgerRange = RequestLedgerRange{Identity: requestledger.Digest{0x91}}
@@ -376,7 +377,7 @@ func newMinimumProfileExecutionSessionReclaimAt(t *testing.T, w uint16, ledger b
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts.TxnLimits.MaxDocuments = docs
+	opts.TxnLimits.MaxDocuments = max(docs, required.MaxDistinctMutations)
 	if ledger {
 		opts.RequestLedgerCapacityBytes, opts.RequestLedgerCleanupReserveBytes = 1<<40, 1<<20
 		opts.RequestLedgerRange = RequestLedgerRange{Identity: requestledger.Digest{0x91}}

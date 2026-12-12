@@ -450,6 +450,7 @@ func TestExecutionSessionLapseRowsSurviveSnapshotInstall(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = stageLog.Close() })
 	options := machineOptionsFor(user)
+	options.TxnLimits.MaxDocuments = max(options.TxnLimits.MaxDocuments, machine.options.TxnLimits.MaxDocuments)
 	options.MaxSessions, options.RetryWindow = machine.options.MaxSessions, machine.options.RetryWindow
 	options.RequestLedgerCapacityBytes = machine.options.RequestLedgerCapacityBytes
 	options.RequestLedgerCleanupReserveBytes = machine.options.RequestLedgerCleanupReserveBytes

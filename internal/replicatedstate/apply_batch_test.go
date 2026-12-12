@@ -1696,7 +1696,7 @@ func BenchmarkApplyNormalBatchCommittedRunArmed(b *testing.B) {
 
 func benchmarkApplyNormalBatchCommittedRun(b *testing.B, entriesPerBatch int, armed bool) {
 	fixture := newNormalBatchFixtureWithSystemDocuments(
-		b, MaxDistinctMutations, 8, 2*entriesPerBatch+1,
+		b, MaxDistinctMutations, 8, 3*entriesPerBatch+1,
 	)
 	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 		b.Fatal(err)

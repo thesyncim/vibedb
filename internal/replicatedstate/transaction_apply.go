@@ -78,7 +78,15 @@ func (m *Machine) planTransactionCommand(
 		plan.command.resultCode = ResultStaleFence
 		return plan, nil
 	}
-	controlView, err := distributedtxn.OpenReplicatedCommand(command.TransactionBytes())
+	var controlView distributedtxn.ReplicatedCommandView
+	var err error
+	if scratch != nil {
+		controlView, err = distributedtxn.OpenReplicatedCommandInto(
+			command.TransactionBytes(), scratch.ensureTransactionCommandScopes(),
+		)
+	} else {
+		controlView, err = distributedtxn.OpenReplicatedCommand(command.TransactionBytes())
+	}
 	if err != nil {
 		return transactionCommandPlan{}, ErrTransactionStateCorrupt
 	}
@@ -95,7 +103,7 @@ func (m *Machine) planTransactionCommand(
 	if err != nil {
 		return transactionCommandPlan{}, err
 	}
-	existing, found, err := transactionControlAt(systemSnapshot, storageKey)
+	existing, found, err := transactionControlAtScratch(systemSnapshot, storageKey, scratch)
 	if err != nil {
 		return transactionCommandPlan{}, err
 	}
@@ -295,11 +303,31 @@ func transactionControlAt(
 	snapshot pointSnapshot,
 	key [transactionControlStorageKeyBytes]byte,
 ) (TransactionControlView, bool, error) {
-	raw, found, err := snapshot.appendRaw(nil, key[:])
+	return transactionControlAtScratch(snapshot, key, nil)
+}
+
+func transactionControlAtScratch(
+	snapshot pointSnapshot,
+	key [transactionControlStorageKeyBytes]byte,
+	scratch *commandPlanScratch,
+) (TransactionControlView, bool, error) {
+	var dst []byte
+	if scratch != nil {
+		dst = scratch.decodeRead[:0]
+	}
+	raw, found, err := snapshot.appendRaw(dst, key[:])
+	if scratch != nil {
+		scratch.decodeRead = raw
+	}
 	if err != nil || !found {
 		return TransactionControlView{}, found, err
 	}
-	view, err := OpenTransactionControl(raw)
+	var view TransactionControlView
+	if scratch != nil {
+		view, err = OpenTransactionControlInto(raw, scratch.ensureTransactionControlScopes())
+	} else {
+		view, err = OpenTransactionControl(raw)
+	}
 	if err != nil {
 		return TransactionControlView{}, false, err
 	}
@@ -1075,10 +1103,14 @@ func (m *Machine) planSingleTargetApply(
 	}
 	if scratch != nil {
 		scratch.transactionControlRecord = encoded
-	}
-	plan.rows = append(plan.rows, newTransactionPut(controlKey[:], encoded))
-	if scratch != nil {
+		scratch.transactionControlKey = controlKey
+		plan.rows = append(plan.rows, transactionRowMutation{
+			key:   scratch.transactionControlKey[:],
+			value: encoded,
+		})
 		scratch.transactionRows = plan.rows
+	} else {
+		plan.rows = append(plan.rows, newTransactionPut(controlKey[:], encoded))
 	}
 	plan.delta = transactionStateDelta{residentByte: int64(controlBytes)}
 	if found {

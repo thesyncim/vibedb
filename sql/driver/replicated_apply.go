@@ -569,7 +569,7 @@ func replicatedApplyTransactionByteFloor(
 		}
 		relationBytes = min(int64(replication.MaxCommandBytes), relationBytes+limit)
 	}
-	documents := defaultDriverTxnLimits().MaxDocuments
+	documents := max(defaultDriverTxnLimits().MaxDocuments, 4*replicatedMaxDistinctMutations)
 	if len(transactionDocuments) == 1 {
 		documents = transactionDocuments[0]
 	} else if len(transactionDocuments) != 0 {

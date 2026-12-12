@@ -6,10 +6,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"math"
 	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -152,6 +154,9 @@ type commandPlanScratch struct {
 	transactionPayloadsUsed   int
 	transactionRelationUsed   int
 	transactionControlRecord  []byte
+	transactionControlKey     [transactionControlStorageKeyBytes]byte
+	transactionCommandScopes  []distributedtxn.IntentScope
+	transactionControlScopes  []distributedtxn.IntentScope
 	transactionRows           []transactionRowMutation
 	// logicalValueReads counts mutation before-value reads in the current
 	// physical batch. It is retained only as bounded qualification telemetry.
@@ -231,7 +236,35 @@ func (s *commandPlanScratch) release() {
 	if cap(s.transactionRows) > maxNormalBatchRetainedOverlayEntries {
 		s.transactionRows = nil
 	}
+	if cap(s.transactionCommandScopes) > distributedtxn.MaxIntentScopes {
+		s.transactionCommandScopes = nil
+	} else {
+		s.transactionCommandScopes = s.transactionCommandScopes[:0]
+	}
+	if cap(s.transactionControlScopes) > distributedtxn.MaxIntentScopes {
+		s.transactionControlScopes = nil
+	} else {
+		s.transactionControlScopes = s.transactionControlScopes[:0]
+	}
 	s.beforeImages = nil
+}
+
+func (s *commandPlanScratch) ensureTransactionCommandScopes() []distributedtxn.IntentScope {
+	if cap(s.transactionCommandScopes) < distributedtxn.MaxIntentScopes {
+		s.transactionCommandScopes = make([]distributedtxn.IntentScope, distributedtxn.MaxIntentScopes)
+	} else {
+		s.transactionCommandScopes = s.transactionCommandScopes[:distributedtxn.MaxIntentScopes]
+	}
+	return s.transactionCommandScopes
+}
+
+func (s *commandPlanScratch) ensureTransactionControlScopes() []distributedtxn.IntentScope {
+	if cap(s.transactionControlScopes) < distributedtxn.MaxIntentScopes {
+		s.transactionControlScopes = make([]distributedtxn.IntentScope, distributedtxn.MaxIntentScopes)
+	} else {
+		s.transactionControlScopes = s.transactionControlScopes[:distributedtxn.MaxIntentScopes]
+	}
+	return s.transactionControlScopes
 }
 
 func (s *commandPlanScratch) appendSessionRecord(
@@ -313,7 +346,7 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		if len(data) > replication.MaxCommandBytes {
 			return raftmodel.Publication{}, ErrAdmissionBound
 		}
-		digest := normalEntryDigest(meta, data)
+		digest := m.entryHasher.sum(meta, data)
 		replay, err := m.checkTransition(meta, RecordSchema, digest)
 		if err != nil || !replay {
 			return raftmodel.Publication{}, errors.Join(ErrSchemaTransitionPending, err)
@@ -340,7 +373,7 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 	} else if schema {
 		kind = RecordSchema
 	}
-	digest := normalEntryDigest(meta, data)
+	digest := m.entryHasher.sum(meta, data)
 	if kind != RecordNormal && meta.Index == m.state.Applied && m.state.LastKind == RecordTransitionRefused {
 		kind = RecordTransitionRefused
 	}
@@ -836,7 +869,7 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 			return err
 		}
 		meta := raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal}
-		next := m.nextState(meta, RecordSchema, normalEntryDigest(meta, transition.Bytes()))
+		next := m.nextState(meta, RecordSchema, m.entryHasher.sum(meta, transition.Bytes()))
 		next.Binding = schemaTransitionBinding(transition)
 		next.ApplyContractDigest = transition.ToApplyContract
 		next.RelationPlacementDigest = transition.ToPlacementDigest
@@ -862,7 +895,7 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 			return err
 		}
 		meta := raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal}
-		next := m.nextState(meta, RecordOwnership, normalEntryDigest(meta, transition.Bytes()))
+		next := m.nextState(meta, RecordOwnership, m.entryHasher.sum(meta, transition.Bytes()))
 		next.Binding = binding
 		rows, err := archiveSessionFence(m.state, &next)
 		if err != nil {
@@ -899,7 +932,7 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		}
 		next := m.nextState(
 			raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal},
-			RecordNormal, normalEntryDigest(
+			RecordNormal, m.entryHasher.sum(
 				raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal},
 				command.Bytes(),
 			),
@@ -1009,7 +1042,7 @@ func (m *Machine) hypotheticalTransactionState(
 	plan transactionCommandPlan,
 ) (State, error) {
 	meta := raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal}
-	next := m.nextState(meta, RecordNormal, normalEntryDigest(meta, command.Bytes()))
+	next := m.nextState(meta, RecordNormal, m.entryHasher.sum(meta, command.Bytes()))
 	if err := applyCommandPlanToState(&next, plan.command); err != nil {
 		return State{}, err
 	}
@@ -1021,7 +1054,7 @@ func (m *Machine) hypotheticalTransactionState(
 
 func (m *Machine) hypotheticalState(command replication.CommandView, plan commandPlan) State {
 	meta := raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal}
-	next := m.nextState(meta, RecordNormal, normalEntryDigest(meta, command.Bytes()))
+	next := m.nextState(meta, RecordNormal, m.entryHasher.sum(meta, command.Bytes()))
 	if err := applyCommandPlanToState(&next, plan); err != nil {
 		return State{}
 	}
@@ -1163,19 +1196,35 @@ func raiseCommitClock(next *State, commitTimestamp hlc.Timestamp) {
 	}
 }
 
+// normalEntryHasher owns the reusable SHA-256 state and fixed framing arrays
+// for normalEntryDigest so normal-entry hashing crosses hash.Hash without
+// per-entry heap allocations.
+type normalEntryHasher struct {
+	h      hash.Hash
+	header [25]byte
+	digest [32]byte
+}
+
+func (n *normalEntryHasher) sum(meta raftmodel.ApplyMeta, data []byte) [32]byte {
+	if n.h == nil {
+		n.h = sha256.New()
+	} else {
+		n.h.Reset()
+	}
+	_, _ = n.h.Write(normalEntryDigestDomain)
+	binary.LittleEndian.PutUint64(n.header[0:8], meta.Index)
+	binary.LittleEndian.PutUint64(n.header[8:16], meta.Term)
+	n.header[16] = byte(meta.Type)
+	binary.LittleEndian.PutUint64(n.header[17:25], uint64(len(data)))
+	_, _ = n.h.Write(n.header[:])
+	_, _ = n.h.Write(data)
+	_ = n.h.Sum(n.digest[:0])
+	return n.digest
+}
+
 func normalEntryDigest(meta raftmodel.ApplyMeta, data []byte) [32]byte {
-	h := sha256.New()
-	_, _ = h.Write(normalEntryDigestDomain)
-	var header [25]byte
-	binary.LittleEndian.PutUint64(header[0:8], meta.Index)
-	binary.LittleEndian.PutUint64(header[8:16], meta.Term)
-	header[16] = byte(meta.Type)
-	binary.LittleEndian.PutUint64(header[17:25], uint64(len(data)))
-	_, _ = h.Write(header[:])
-	_, _ = h.Write(data)
-	var digest [32]byte
-	_ = h.Sum(digest[:0])
-	return digest
+	var hasher normalEntryHasher
+	return hasher.sum(meta, data)
 }
 
 func configurationEntryDigest(meta raftmodel.ApplyMeta, conf *pb.ConfState) ([32]byte, error) {

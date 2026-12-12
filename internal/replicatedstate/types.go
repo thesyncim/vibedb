@@ -109,7 +109,7 @@ const (
 	MaxSessionRetryWindow           = 256
 	MaxStaticBootstrapBytes         = 1 << 20
 	MaxStaticBootstrapEnvelopeBytes = MaxStaticBootstrapBytes + MaxStateEnvelopeBytes
-	MaxDistinctMutations            = 64
+	MaxDistinctMutations            = 256
 	MaxStaticBootstrapMembers       = 64
 )
 

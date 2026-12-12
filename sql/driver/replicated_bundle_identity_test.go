@@ -75,7 +75,12 @@ func prepareReservedReplicatedBundle(t *testing.T) (string, *Database, Replicate
 	}
 	for i, name := range []string{"docs", "emails", "names"} {
 		table := db.connector.db.tables[name]
-		options, err := durable.NormalizeOptions(durableOptions(table))
+		sealedOpts := durableOptions(table)
+		sealedOpts.SealedRecoveryJournalBytes = ReplicatedUserRecoveryJournalBytes
+		sealedOpts.PortableSealedCapacity = true
+		sealedOpts.MaxBatchDocuments = replicatedMaxDistinctMutations
+		sealedOpts.MaxBatchBytes = replicatedMaxBatchBytes
+		options, err := durable.NormalizeOptions(sealedOpts)
 		if err != nil {
 			t.Fatal(err)
 		}

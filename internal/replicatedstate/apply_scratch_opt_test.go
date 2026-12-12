@@ -291,7 +291,7 @@ func BenchmarkApplyNormalBatchScratchRelease(b *testing.B) {
 		ws.plan.slotRecord = make([]byte, 0, 4096)
 		ws.plan.descriptors = make([]mutationValueDescriptor, 0, 64)
 		ws.state = make([]byte, 0, 8<<10)
-		ws.conf = make([]byte, 0, 4<<10)
+		ws.controlArena = make([]byte, 0, 4<<10)
 		ws.completion = make([]byte, 0, 4<<10)
 		ws.keys = make([]finalMutation, 0, 64)
 

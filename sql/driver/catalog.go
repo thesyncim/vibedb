@@ -1383,6 +1383,10 @@ func durableOptions(t *table) durable.Options {
 		SealedRecoveryJournalBytes: t.meta.SealedRecoveryJournalBytes,
 		PortableSealedCapacity:     t.meta.SealedRecoveryJournalBytes != 0,
 	}
+	if t.meta != nil && t.meta.SealedRecoveryJournalBytes == ReplicatedUserRecoveryJournalBytes {
+		options.MaxBatchDocuments = replicatedMaxDistinctMutations
+		options.MaxBatchBytes = replicatedMaxBatchBytes
+	}
 	if t.meta != nil && t.meta.Columnar {
 		return options
 	}

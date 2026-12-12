@@ -6,6 +6,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 func openMutationCompletion(
@@ -65,7 +66,8 @@ func reopenRelationBundleFixture(t testing.TB, fixture relationBundleFixture) *M
 }
 
 func TestMultiJSONNormalAffectedRowsExactRetryAndReopen(t *testing.T) {
-	fixture := newMultiJSONRelationBundleFixture(t, true)
+	maxOpts := durable.Options{MaxBatchDocuments: MaxDistinctMutations}
+	fixture := newRelationBundleFixtureWithSecondKind(t, true, false, maxOpts, maxOpts, RelationJSON)
 	command := fixture.command(t, 1, multiJSONMutationBatches('n', MaxDistinctMutations)...)
 	if _, err := fixture.machine.ApplyNormal(normalMeta(3), command); err != nil {
 		t.Fatal(err)

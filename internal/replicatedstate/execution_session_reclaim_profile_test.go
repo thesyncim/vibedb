@@ -31,6 +31,7 @@ func newMinimumProfileExecutionSessionReclaim(t *testing.T) *executionSessionRec
 	t.Cleanup(func() { _ = log.Close() })
 	binding, bootstrap := testBinding(), testBootstrap()
 	options := machineOptionsFor(user)
+	options.TxnLimits.MaxDocuments = max(options.TxnLimits.MaxDocuments, required.MaxDistinctMutations)
 	options.RequestLedgerCapacityBytes, options.RequestLedgerCleanupReserveBytes = 1<<40, 1<<20
 	options.RequestLedgerRange = RequestLedgerRange{Identity: requestledger.Digest{0x91}}
 	machine, err := Open(binding, bootstrap, system, UserCollection{Name: "docs", Target: user}, log, options)

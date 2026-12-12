@@ -235,7 +235,7 @@ func newPersistentSessionLifecycleStore(
 // requests whose execution pins it acquires.
 func newPersistentPinLedgerStore(t testing.TB, window uint16, maxSessions uint64) *persistentSessionLifecycleStore {
 	t.Helper()
-	systemDocuments := max(7, 3*int(window)+3, executionSessionReclaimFloor(window))
+	systemDocuments := max(7, 3*int(window)+3, executionSessionReclaimFloor(window), MaxDistinctMutations+1)
 	store := &persistentSessionLifecycleStore{
 		dir: t.TempDir(),
 		systemOptions: durable.Options{OpaqueValues: true,

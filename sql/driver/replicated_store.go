@@ -28,7 +28,7 @@ const (
 	replicatedMaxIdentityBytes     = 255
 	replicatedMaxKeyBytes          = 256
 	replicatedMaxDocumentBytes     = 4 << 20
-	replicatedMaxDistinctMutations = 64
+	replicatedMaxDistinctMutations = 256
 	replicatedMaxBatchBytes        = replication.MaxCommandBytes +
 		replicatedMaxDistinctMutations*replicatedMaxKeyBytes
 )
@@ -684,7 +684,12 @@ func (d *database) validateReservedReplicatedBundleLocked(
 	}
 	for i, relation := range expected.Relations {
 		t := d.tables[relation.Table]
-		normalized, err := durable.NormalizeOptions(durableOptions(t))
+		sealedOptions := durableOptions(t)
+		sealedOptions.SealedRecoveryJournalBytes = sidecars.UserRecoveryJournalBytes
+		sealedOptions.PortableSealedCapacity = true
+		sealedOptions.MaxBatchDocuments = replicatedMaxDistinctMutations
+		sealedOptions.MaxBatchBytes = replicatedMaxBatchBytes
+		normalized, err := durable.NormalizeOptions(sealedOptions)
 		if err != nil {
 			return fmt.Errorf("%w: relation options: %v", ErrReplicatedShardStoreProfile, err)
 		}
