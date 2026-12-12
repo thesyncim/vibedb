@@ -112,6 +112,7 @@ type pgError struct {
 	message    string
 	detail     string
 	hint       string
+	where      string
 	schema     string
 	table      string
 	column     string
@@ -148,6 +149,7 @@ func fatal(code, message string) *pgError {
 
 func (e *pgError) withHint(hint string) *pgError     { e.hint = hint; return e }
 func (e *pgError) withDetail(detail string) *pgError { e.detail = detail; return e }
+func (e *pgError) withWhere(where string) *pgError   { e.where = where; return e }
 
 func (e *pgError) withCause(cause error) *pgError {
 	if e != nil && e.cause == nil && cause != nil {
@@ -282,6 +284,10 @@ func (w *writer) errorResponse(e *pgError) {
 	if e.hint != "" {
 		w.byte('H')
 		w.str(truncateErrorField(e.hint))
+	}
+	if e.where != "" {
+		w.byte('W')
+		w.str(truncateErrorField(e.where))
 	}
 	if e.position > 0 {
 		w.byte('P')

@@ -527,4 +527,76 @@ func legacyFlatInsertValue(operand sqlast.Operand, args []any) (any, error) {
 	}
 }
 
+func BenchmarkFlatInsertRawValue(b *testing.B) {
+	statement, err := query.PrepareDML(
+		"INSERT INTO docs (id, meta, tags) VALUES (?, ?, ?)",
+	)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer statement.Release()
+	insert := statement.Tree().Insert
+	row := &insert.Rows[0]
+	meta := vibejson.RawValue{Src: []byte(`{"env":"prod","region":"us-east-1","flags":{"a":true,"b":false},"metrics":[1,2,3,4,5,6,7,8]}`)}
+	tags := vibejson.RawValue{Src: []byte(`["alpha","beta","gamma","delta","epsilon","zeta"]`)}
+	args := []any{"doc-001", meta, tags}
+	encoded, err := encodeFlatInsertDocument(
+		statement.InsertFlatFieldOrdinals(), statement.InsertFlatKeyJSONBytes(),
+		insert, row, args, 1<<20,
+	)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(encoded)))
+	b.ResetTimer()
+	for range b.N {
+		flatInsertBenchmarkSink, err = encodeFlatInsertDocument(
+			statement.InsertFlatFieldOrdinals(), statement.InsertFlatKeyJSONBytes(),
+			insert, row, args, 1<<20,
+		)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkFlatInsertRawValueScratch(b *testing.B) {
+	statement, err := query.PrepareDML(
+		"INSERT INTO docs (id, meta, tags) VALUES (?, ?, ?)",
+	)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer statement.Release()
+	insert := statement.Tree().Insert
+	row := &insert.Rows[0]
+	meta := vibejson.RawValue{Src: []byte(`{"env":"prod","region":"us-east-1","flags":{"a":true,"b":false},"metrics":[1,2,3,4,5,6,7,8]}`)}
+	tags := vibejson.RawValue{Src: []byte(`["alpha","beta","gamma","delta","epsilon","zeta"]`)}
+	args := []any{"doc-001", meta, tags}
+	scratch := make([]byte, 0, 512)
+	encoded, err := encodeFlatInsertDocumentInto(
+		scratch[:0],
+		statement.InsertFlatFieldOrdinals(), statement.InsertFlatKeyJSONBytes(),
+		insert, row, args, 1<<20, true,
+	)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(encoded)))
+	b.ResetTimer()
+	for range b.N {
+		scratch, err = encodeFlatInsertDocumentInto(
+			scratch[:0],
+			statement.InsertFlatFieldOrdinals(), statement.InsertFlatKeyJSONBytes(),
+			insert, row, args, 1<<20, true,
+		)
+		if err != nil {
+			b.Fatal(err)
+		}
+		flatInsertBenchmarkSink = scratch
+	}
+}
+
 var flatInsertBenchmarkSink []byte

@@ -860,6 +860,26 @@ func (t *tx) beginQueryStatement(ctx context.Context, statement *stmt) error {
 	return nil
 }
 
+func (t *tx) beginVirtualCatalogQueryStatement(ctx context.Context, statement *stmt, physicalDeps []physicalDependency) error {
+	if len(physicalDeps) == 0 {
+		return nil
+	}
+	var views []viewDependency
+	if statement != nil && statement.views != nil {
+		views = statement.views.dependencies
+	}
+	if err := t.refreshStatementCut(ctx, physicalDeps[0].name, physicalDeps, views); err != nil {
+		return err
+	}
+	if t.isolation != IsolationSerializable {
+		return nil
+	}
+	for i := range physicalDeps {
+		t.markSerializableRead(physicalDeps[i].name)
+	}
+	return nil
+}
+
 func (t *tx) beginMutationStatement(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -1330,6 +1350,16 @@ func (t *tx) execMutationCore(
 		placement := t.conn.clusterBinding(tableName)
 		routeState := insertPreflightState{}
 		cancellable := contextCanCancel(ctx)
+		var txTableMeta *tableMeta
+		if tbl := t.conn.db.tables[tree.Table]; tbl != nil {
+			txTableMeta = tbl.meta
+		}
+		var batchBuf []byte
+		var batchBufPtr *[]byte
+		if len(tree.Rows) > 1 && len(tree.Columns) > 0 {
+			batchBuf = make([]byte, 0, min(len(tree.Rows)*128, 32<<10))
+			batchBufPtr = &batchBuf
+		}
 		for i := range tree.Rows {
 			if cancellable {
 				if err := contextCheckpoint(ctx); err != nil {
@@ -1337,13 +1367,11 @@ func (t *tx) execMutationCore(
 					return nil, err
 				}
 			}
-			var txTableMeta *tableMeta
-			if tbl := t.conn.db.tables[tree.Table]; tbl != nil {
-				txTableMeta = tbl.meta
-			}
-			document, key, err := resolveInsertRow(
+			document, key, err := resolveInsertRowInto(
+				batchBufPtr,
 				statement, tree, &tree.Rows[i], args,
 				txTableMeta, state.primary, limits, &t.conn.seqSession,
+				t.conn.argsRawValidated,
 			)
 			if err != nil {
 				return nil, err

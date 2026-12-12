@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -184,6 +185,161 @@ func TestPGWireClusterCopyFromStreamingChunks(t *testing.T) {
 	}
 	if h.participants.PendingIntentCount(h.leftGroup) != 0 || h.participants.PendingIntentCount(h.rightGroup) != 0 {
 		t.Fatal("chunked COPY left intents behind")
+	}
+}
+
+func wireErrorField(t *testing.T, messages map[byte][][]byte, field byte) string {
+	t.Helper()
+	errs := messages['E']
+	if len(errs) == 0 {
+		t.Fatalf("expected ErrorResponse, got none: %+v", messages)
+	}
+	body := errs[0]
+	for len(body) > 0 && body[0] != 0 {
+		kind := body[0]
+		body = body[1:]
+		end := bytes.IndexByte(body, 0)
+		if end < 0 {
+			break
+		}
+		val := string(body[:end])
+		body = body[end+1:]
+		if kind == field {
+			return val
+		}
+	}
+	return ""
+}
+
+// TestPGWireClusterCopyFromBatchedParityAndLineDiagnostics proves that batched
+// COPY FROM STDIN on the cluster preserves exact `COPY <table>, line N` error
+// diagnostics on mid-batch failures, exact CSV/TEXT/NULL parity, and full
+// atomicity both standalone and inside an explicit BEGIN/ROLLBACK block.
+func TestPGWireClusterCopyFromBatchedParityAndLineDiagnostics(t *testing.T) {
+	h, server, writes := newTxBoundaryServer(t)
+	client := openSQLDiagnosticWireSession(t, server)
+	defer func() {
+		if got := writes.Load(); got != 0 {
+			t.Fatalf("COPY committed %d rows through the per-row autocommit path", got)
+		}
+	}()
+
+	count := func() int {
+		wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+		n := len(wireRows(t, client.query(t, `SELECT id FROM messages`)))
+		wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
+		return n
+	}
+
+	// 1. Mid-batch duplicate PK on line 26 (CSV with HEADER) fails with 23505,
+	//    exact Where = "COPY messages, line 26", idle status, and 0 committed rows.
+	var dupCSV strings.Builder
+	dupCSV.WriteString("id,n\n")
+	for i := 1; i <= 40; i++ {
+		id := fmt.Sprintf("m-%04d", i)
+		if i == 25 {
+			id = "m-0005" // duplicates line 6 (row 5)
+		}
+		fmt.Fprintf(&dupCSV, "%s,%d\n", id, i)
+	}
+	failed := copyIn(t, client, `COPY messages (id, n) FROM STDIN WITH (FORMAT csv, HEADER true)`, dupCSV.String())
+	if got := wireErrorSQLState(t, failed); got != "23505" {
+		t.Fatalf("mid-batch duplicate COPY SQLSTATE = %s, want 23505", got)
+	}
+	if got := wireErrorField(t, failed, 'W'); got != "COPY messages, line 26" {
+		t.Fatalf("mid-batch duplicate COPY Where = %q, want %q", got, "COPY messages, line 26")
+	}
+	if got := wireReadyStatus(t, failed); got != 'I' {
+		t.Fatalf("after failed standalone COPY ReadyForQuery = %q, want 'I'", got)
+	}
+	if n := count(); n != 0 {
+		t.Fatalf("failed batched COPY committed %d rows, want 0", n)
+	}
+
+	// 2. Inside explicit BEGIN + SAVEPOINT: failing batched COPY reports exact
+	//    line, puts transaction in 'E' state, and ROLLBACK TO restores cleanly.
+	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+	wireRequireOK(t, client.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 100)`, h.leftKey)), 'T')
+	wireRequireOK(t, client.query(t, `SAVEPOINT sp_copy`), 'T')
+	var txDup strings.Builder
+	for i := 1; i <= 20; i++ {
+		id := fmt.Sprintf("tx-%04d", i)
+		if i == 12 {
+			id = h.leftKey // duplicates pre-savepoint row
+		}
+		fmt.Fprintf(&txDup, "%s\t%d\n", id, i)
+	}
+	txFailed := copyIn(t, client, `COPY messages (id, n) FROM STDIN`, txDup.String())
+	if got := wireErrorSQLState(t, txFailed); got != "23505" {
+		t.Fatalf("in-tx duplicate COPY SQLSTATE = %s, want 23505", got)
+	}
+	if got := wireErrorField(t, txFailed, 'W'); got != "COPY messages, line 12" {
+		t.Fatalf("in-tx duplicate COPY Where = %q, want %q", got, "COPY messages, line 12")
+	}
+	if got := wireReadyStatus(t, txFailed); got != 'E' {
+		t.Fatalf("after failed in-tx COPY ReadyForQuery = %q, want 'E'", got)
+	}
+	wireRequireOK(t, client.query(t, `ROLLBACK TO SAVEPOINT sp_copy`), 'T')
+	wireRequireOK(t, client.query(t, `COMMIT`), 'I')
+	if n := count(); n != 1 {
+		t.Fatalf("after ROLLBACK TO + COMMIT row count = %d, want 1", n)
+	}
+
+	// 3. Valid 64-row CSV batch (including NULL) commits atomically with 0 leftover intents.
+	var okCSV strings.Builder
+	okCSV.WriteString("id,n\n")
+	for i := 0; i < 64; i++ {
+		if i%10 == 0 {
+			fmt.Fprintf(&okCSV, "ok-%04d,\n", i)
+		} else {
+			fmt.Fprintf(&okCSV, "ok-%04d,%d\n", i, i)
+		}
+	}
+	wireRequireOK(t, copyIn(t, client, `COPY messages (id, n) FROM STDIN WITH (FORMAT csv, HEADER true)`, okCSV.String()), 'I')
+	if n := count(); n != 65 {
+		t.Fatalf("after 64-row batched COPY total rows = %d, want 65", n)
+	}
+	if h.participants.PendingIntentCount(h.leftGroup) != 0 || h.participants.PendingIntentCount(h.rightGroup) != 0 {
+		t.Fatal("batched COPY left intents behind")
+	}
+}
+
+func TestPGWireGatewayCatalogEpochChangesWithViews(t *testing.T) {
+	h := newDistributedPGWireTestHarness(t)
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 1
+	backend := &PostgreSQLBackend{
+		Executor: h.executor,
+		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
+			return authority, nil
+		},
+		DistributedTxn: h.coord,
+	}
+	sess, err := backend.NewSession(context.Background(), pgwire.SessionIdentity{User: "alice", Database: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	ep, ok := sess.(pgwire.BackendCatalogEpoch)
+	if !ok {
+		t.Fatal("postgresSession does not implement pgwire.BackendCatalogEpoch")
+	}
+	e1 := ep.CatalogEpoch()
+	if e1 == 0 {
+		t.Fatal("initial CatalogEpoch() = 0, want non-zero")
+	}
+	if again := ep.CatalogEpoch(); again != e1 {
+		t.Fatalf("CatalogEpoch() drifted without DDL: %d != %d", again, e1)
+	}
+	// Simulating a view DDL generation bump must advance CatalogEpoch immediately.
+	reg := backend.viewRegistry()
+	reg.mu.Lock()
+	reg.generation++
+	reg.mu.Unlock()
+	e2 := ep.CatalogEpoch()
+	if e2 == 0 || e2 == e1 {
+		t.Fatalf("CatalogEpoch() after view generation bump = %d, want distinct non-zero from %d", e2, e1)
 	}
 }
 

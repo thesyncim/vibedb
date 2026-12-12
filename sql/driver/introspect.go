@@ -101,6 +101,21 @@ type ViewInfo struct {
 	BackingTable string
 }
 
+// CatalogEpoch returns the current monotonic catalog layout epoch for
+// lock-free invalidation of protocol-layer metadata caches (such as pgwire's
+// RowDescription OID/column cache). Returns 0 if the session is closed or no
+// layout epoch is published.
+func (s *Session) CatalogEpoch() uint64 {
+	if s.live() != nil || s.conn.db == nil {
+		return 0
+	}
+	epoch := s.conn.db.layoutEpoch.Load()
+	if epoch == nil {
+		return 0
+	}
+	return epoch.version
+}
+
 // Views returns the cataloged SQL views sorted by name.
 func (s *Session) Views(ctx context.Context) ([]ViewInfo, error) {
 	if err := s.live(); err != nil {

@@ -774,6 +774,27 @@ func (s *postgresSession) Tables(ctx context.Context) ([]driver.TableInfo, error
 	return s.attachMatViewTableInfos(snapshot, replicatedTableInfos(snapshot, profiles)), nil
 }
 
+// CatalogEpoch implements pgwire.BackendCatalogEpoch by combining the current
+// distributed catalog generation with the distributed view/matview registry
+// generation into a non-zero 64-bit epoch.
+func (s *postgresSession) CatalogEpoch() uint64 {
+	if s == nil || s.state == driver.SessionClosed || s.backend == nil ||
+		s.backend.Executor == nil || s.backend.Executor.catalog == nil {
+		return 0
+	}
+	snapshot := s.backend.Executor.catalog.Current()
+	if snapshot == nil {
+		return 0
+	}
+	catGen := snapshot.Generation()
+	viewGen := s.backend.viewRegistry().currentGeneration()
+	epoch := (catGen+1)*0x9e3779b97f4a7c15 ^ ((viewGen + 1) * 0xbf58476d1ce4e5b9)
+	if epoch == 0 {
+		epoch = 1
+	}
+	return epoch
+}
+
 func replicatedTableInfos(snapshot *Snapshot, profiles []ReplicatedTableProfile) []driver.TableInfo {
 	tables := make([]driver.TableInfo, len(profiles))
 	for i, p := range profiles {

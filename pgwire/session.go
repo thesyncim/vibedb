@@ -182,6 +182,11 @@ type session struct {
 	// to resolve RowDescription table OIDs, attribute numbers, and optional
 	// native typed result OIDs without reallocating parser arenas per prepare.
 	rowDescParser *sqlast.Parser
+	// rowDescCat caches precomputed RowDescription table/view OIDs and O(1)
+	// column attribute maps pinned to rowDescEpoch when the backend implements
+	// BackendCatalogEpoch.
+	rowDescCat   *rowDescCatalog
+	rowDescEpoch uint64
 
 	// failed marks the extended-protocol error state: after an error, every
 	// message up to the next Sync is discarded. Losing this would let a client
@@ -1101,14 +1106,16 @@ func (s *session) release() {
 		st.release()
 	}
 	s.statements = nil
+	s.clearSimpleCache()
 	s.statementBytes = 0
+	s.statementBindBytes = 0
 	if s.connMemShare != nil && s.connMemReserved > 0 {
 		s.connMemShare.Release(s.connMemReserved)
 		s.connMemReserved = 0
 		s.connMemShare = nil
 	}
-	s.statementBindBytes = 0
-	s.clearSimpleCache()
+	s.rowDescCat = nil
+	s.rowDescEpoch = 0
 	if s.rowDescParser != nil {
 		s.rowDescParser.Release()
 		s.rowDescParser = nil
@@ -2047,17 +2054,23 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 }
 
 func (s *session) destroyUnnamed() {
+	changed := false
 	if stmt := s.statements[""]; stmt != nil {
 		s.closePortalsOf(stmt)
 		stmt.release()
 		delete(s.statements, "")
 		s.statementBytes -= stmt.retainedBytes
 		s.statementBindBytes -= stmt.bindBytes
+		changed = true
 	}
 	if p := s.portals[""]; p != nil {
 		p.release()
 		delete(s.portals, "")
 		s.portalBytes -= p.retainedBytes
+		changed = true
+	}
+	if changed {
+		_ = s.syncConnMem()
 	}
 }
 
@@ -3647,6 +3660,7 @@ func (s *session) invalidateRuntimePortals(current *portal) {
 // transaction boundary. Prepared statements survive; every bound runtime
 // portal and its copied arguments, result formats, snapshot, and cursor do not.
 func (s *session) closeRuntimePortals() {
+	changed := false
 	for name, candidate := range s.portals {
 		if candidate.stmt == nil || candidate.stmt.runtime == nil {
 			continue
@@ -3654,6 +3668,10 @@ func (s *session) closeRuntimePortals() {
 		candidate.release()
 		delete(s.portals, name)
 		s.portalBytes -= candidate.retainedBytes
+		changed = true
+	}
+	if changed {
+		_ = s.syncConnMem()
 	}
 }
 
@@ -3687,9 +3705,12 @@ func (s *session) discardAll() {
 		st.release()
 		delete(s.statements, name)
 	}
+	s.clearSimpleCache()
 	s.statementBytes = 0
 	s.statementBindBytes = 0
-	s.clearSimpleCache()
+	_ = s.syncConnMem()
+	s.rowDescCat = nil
+	s.rowDescEpoch = 0
 	s.clearDirectPoolCaches()
 	s.unlistenAll()
 }

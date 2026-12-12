@@ -1,11 +1,14 @@
 package pgwire
 
 import (
+	"context"
 	"fmt"
 	"hash/fnv"
 	"io"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -550,5 +553,163 @@ func TestWarmRowDescriptionWithTableOIDIsAllocationFree(t *testing.T) {
 	encode()
 	if allocs := testing.AllocsPerRun(200, encode); allocs != 0 {
 		t.Fatalf("warm rowDescription with tableOID/attrNum allocated %.2f times, want zero", allocs)
+	}
+}
+
+type countingTablesBackend struct {
+	Backend
+	tableCalls *atomic.Int64
+	withEpoch  bool
+}
+
+type countingTablesSession struct {
+	BackendSession
+	tableCalls *atomic.Int64
+}
+
+func (s *countingTablesSession) Tables(ctx context.Context) ([]sqldriver.TableInfo, error) {
+	s.tableCalls.Add(1)
+	return s.BackendSession.Tables(ctx)
+}
+
+type countingTablesEpochSession struct {
+	*countingTablesSession
+	epochProvider BackendCatalogEpoch
+}
+
+func (s *countingTablesEpochSession) CatalogEpoch() uint64 {
+	return s.epochProvider.CatalogEpoch()
+}
+
+func (b countingTablesBackend) NewSession(ctx context.Context, id SessionIdentity) (BackendSession, error) {
+	inner, err := b.Backend.NewSession(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	base := &countingTablesSession{BackendSession: inner, tableCalls: b.tableCalls}
+	if b.withEpoch {
+		if ep, ok := inner.(BackendCatalogEpoch); ok {
+			return &countingTablesEpochSession{countingTablesSession: base, epochProvider: ep}, nil
+		}
+	}
+	return base, nil
+}
+
+func TestRowDescCatalogGenerationCacheAndDDLInvalidation(t *testing.T) {
+	db, err := sqldriver.Open(filepath.Join(t.TempDir(), "rowdesc_cache.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var tableCalls atomic.Int64
+	srv, err := NewServerWithBackend(
+		countingTablesBackend{
+			Backend:    embeddedBackend{database: db},
+			tableCalls: &tableCalls,
+			withEpoch:  true,
+		},
+		Options{Auth: Trust(), Database: "cache"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c := dial(t, srv)
+	c.startup(map[string]string{"user": "tester", "database": "cache"})
+	requireWireOK(t, c.query(`CREATE TABLE t1 (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score DOUBLE PRECISION)`))
+	requireWireOK(t, c.query(`CREATE TABLE t2 (id INTEGER PRIMARY KEY, label TEXT)`))
+	requireWireOK(t, c.query(`SET vibedb.typed_results = on`))
+
+	relOIDs, attrs := loadPGCatalogRelAndAttrs(t, c)
+	tableCalls.Store(0)
+
+	// 20 distinct uncached Prepares on different SQL texts should hit the
+	// generation-pinned rowDescCatalog and invoke BackendSession.Tables() ONLY ONCE.
+	for i := 0; i < 20; i++ {
+		q := fmt.Sprintf(`SELECT id, name, score FROM t1 WHERE id = %d`, i)
+		msgs := c.query(q)
+		requireWireOK(t, msgs)
+		desc := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
+		assertRowDescOrigin(t, desc, 0, "id", relOIDs["t1"], attrs["t1"]["id"])
+		assertRowDescOrigin(t, desc, 1, "name", relOIDs["t1"], attrs["t1"]["name"])
+		assertRowDescOrigin(t, desc, 2, "score", relOIDs["t1"], attrs["t1"]["score"])
+		if desc[0].oid != oidInt8 || desc[1].oid != oidText || desc[2].oid != oidFloat8 {
+			t.Fatalf("iter %d: unexpected typed OIDs %+v", i, desc)
+		}
+	}
+	if got := tableCalls.Load(); got != 1 {
+		t.Fatalf("Tables() called %d times across 20 queries at same epoch, want 1", got)
+	}
+
+	// CREATE TABLE must advance CatalogEpoch and invalidate the cached catalog immediately.
+	requireWireOK(t, c.query(`CREATE TABLE t3 (id INTEGER PRIMARY KEY, tag TEXT)`))
+	relOIDs, attrs = loadPGCatalogRelAndAttrs(t, c)
+	tableCalls.Store(0)
+	msgs := c.query(`SELECT id, tag FROM t3`)
+	requireWireOK(t, msgs)
+	desc := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
+	assertRowDescOrigin(t, desc, 0, "id", relOIDs["t3"], attrs["t3"]["id"])
+	assertRowDescOrigin(t, desc, 1, "tag", relOIDs["t3"], attrs["t3"]["tag"])
+	if desc[0].oid != oidInt8 || desc[1].oid != oidText {
+		t.Fatalf("post-CREATE TABLE typed OIDs = %+v", desc)
+	}
+	if got := tableCalls.Load(); got != 1 {
+		t.Fatalf("Tables() after CREATE TABLE = %d, want 1", got)
+	}
+
+	// ALTER TABLE ADD COLUMN must invalidate the cache and expose the new column's OID/attnum/type.
+	requireWireOK(t, c.query(`ALTER TABLE t3 ADD COLUMN count INTEGER`))
+	relOIDs, attrs = loadPGCatalogRelAndAttrs(t, c)
+	tableCalls.Store(0)
+	msgs = c.query(`SELECT id, tag, count FROM t3`)
+	requireWireOK(t, msgs)
+	desc = decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
+	assertRowDescOrigin(t, desc, 2, "count", relOIDs["t3"], attrs["t3"]["count"])
+	if desc[2].oid != oidInt8 {
+		t.Fatalf("post-ALTER TABLE col[2] OID = %d, want oidInt8 (%d)", desc[2].oid, oidInt8)
+	}
+	if got := tableCalls.Load(); got != 1 {
+		t.Fatalf("Tables() after ALTER TABLE = %d, want 1", got)
+	}
+
+	// DROP TABLE must invalidate the cache and keep remaining table OIDs exact.
+	requireWireOK(t, c.query(`DROP TABLE t3`))
+	relOIDs, attrs = loadPGCatalogRelAndAttrs(t, c)
+	tableCalls.Store(0)
+	msgs = c.query(`SELECT id, label FROM t2`)
+	requireWireOK(t, msgs)
+	desc = decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
+	assertRowDescOrigin(t, desc, 0, "id", relOIDs["t2"], attrs["t2"]["id"])
+	assertRowDescOrigin(t, desc, 1, "label", relOIDs["t2"], attrs["t2"]["label"])
+	if got := tableCalls.Load(); got != 1 {
+		t.Fatalf("Tables() after DROP TABLE = %d, want 1", got)
+	}
+
+	// Custom backend WITHOUT BackendCatalogEpoch must cleanly fall back to Tables() per prepare.
+	var noEpochCalls atomic.Int64
+	fallbackSrv, err := NewServerWithBackend(
+		countingTablesBackend{
+			Backend:    embeddedBackend{database: db},
+			tableCalls: &noEpochCalls,
+			withEpoch:  false,
+		},
+		Options{Auth: Trust(), Database: "cache"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fallbackSrv.Close()
+	fc := dial(t, fallbackSrv)
+	fc.startup(map[string]string{"user": "tester", "database": "cache"})
+	for i := 0; i < 4; i++ {
+		msgs := fc.query(fmt.Sprintf(`SELECT id, label FROM t2 WHERE id = %d`, i))
+		requireWireOK(t, msgs)
+		desc := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
+		assertRowDescOrigin(t, desc, 0, "id", relOIDs["t2"], attrs["t2"]["id"])
+	}
+	if got := noEpochCalls.Load(); got != 4 {
+		t.Fatalf("fallback backend without BackendCatalogEpoch called Tables() %d times for 4 queries, want 4", got)
 	}
 }

@@ -304,6 +304,8 @@ type transactionTableLayout struct {
 // It must have nonzero size: distinct live tokens must have distinct addresses.
 type catalogLayoutIdentity struct{ _ uint64 }
 
+var nextCatalogLayoutEpochVersion atomic.Uint64
+
 // catalogLayoutEpoch is an immutable in-process catalog/layout generation.
 // Transactions retain one pointer instead of copying every table and view at
 // BEGIN. DDL is the cold copy-on-publish boundary: table layouts and the view
@@ -311,6 +313,7 @@ type catalogLayoutIdentity struct{ _ uint64 }
 // has no counter to wrap and no wall-clock dependency.
 type catalogLayoutEpoch struct {
 	identity *catalogLayoutIdentity
+	version  uint64
 	tables   map[string]transactionTableLayout
 	views    map[string]*viewMeta
 }
@@ -319,7 +322,10 @@ func newCatalogLayoutEpoch(
 	tables map[string]*table,
 	views map[string]*viewMeta,
 ) *catalogLayoutEpoch {
-	epoch := &catalogLayoutEpoch{identity: new(catalogLayoutIdentity)}
+	epoch := &catalogLayoutEpoch{
+		identity: new(catalogLayoutIdentity),
+		version:  nextCatalogLayoutEpochVersion.Add(1),
+	}
 	if len(tables) != 0 {
 		epoch.tables = make(map[string]transactionTableLayout, len(tables))
 		for name, table := range tables {

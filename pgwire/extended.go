@@ -317,9 +317,6 @@ func (s *session) handleParse() error {
 		_ = s.syncConnMem()
 	}
 	s.statements[ownedName] = stmt
-	if s.typedResults && len(stmt.cols) > 0 && stmt.lowered != "" && stmt.lowered != stmt.sql {
-		s.applyTypedResultColumns(stmt.cols, stmt.lowered)
-	}
 	stmt.pipelineDeferred = directPipelineEligible(s.sql, stmt)
 	if stmt.pipelineDeferred {
 		stmt.pipelineSpec = analyzeDirectPipelineSpec(stmt.lowered)
@@ -369,9 +366,13 @@ func (s *session) reuseUnnamedParse(old *prepared, m *frontendMessage) bool {
 	}
 	// Parse replacement destroys every portal derived from the prior unnamed
 	// statement even though its immutable plan can stay live.
+	prevPortalBytes := s.portalBytes
 	s.closePortalsOf(old)
 	s.statementBindBytes -= old.bindBytes
 	old.bindBytes = 0
+	if s.portalBytes != prevPortalBytes {
+		_ = s.syncConnMem()
+	}
 	return true
 }
 

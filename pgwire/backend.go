@@ -193,6 +193,17 @@ type BackendSessionTransactionChecker interface {
 	CheckTransaction() error
 }
 
+// BackendCatalogEpoch is an optional BackendSession interface reporting a
+// non-zero epoch that changes whenever catalog metadata affecting
+// RowDescription OIDs, attribute numbers, or column types (tables, columns,
+// indexes, views, or materialized views) changes.
+//
+// Returning 0 disables session-level RowDescription catalog caching and falls
+// back to querying Tables/Views on each prepare.
+type BackendCatalogEpoch interface {
+	CatalogEpoch() uint64
+}
+
 // DefaultReadStaleness is the vibedb.read_staleness a session starts with.
 const DefaultReadStaleness = 3 * time.Second
 

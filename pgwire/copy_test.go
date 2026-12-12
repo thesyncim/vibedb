@@ -1,10 +1,15 @@
 package pgwire
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
 	"math"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/thesyncim/vibejson"
@@ -496,6 +501,548 @@ func TestCopyCSVEdgeCasesChunkBoundariesForceWildcardAndSingleColNull(t *testing
 	if !has(errMsgs, msgErrorResponse) {
 		t.Fatalf("expected error for blank line in 3-col CSV, got %+v", errMsgs)
 	}
+}
+
+func TestCopyFromStdinBatchedMultiSizeTextAndCSV(t *testing.T) {
+	db, err := sqldriver.Open(filepath.Join(t.TempDir(), "copy_batched.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	srv, err := NewServer(db, Options{Database: "test", Auth: Trust()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c := dial(t, srv)
+	c.startup(map[string]string{"user": "postgres", "database": "test"})
+
+	requireWireOK(t, c.query(`CREATE TABLE batch_items (
+		id TEXT PRIMARY KEY,
+		name TEXT,
+		qty INTEGER DEFAULT 99,
+		score DOUBLE PRECISION,
+		active BOOLEAN,
+		meta OBJECT,
+		tags ARRAY
+	)`))
+
+	// Exercise boundary sizes around batchRows=64: 1, 2, 63, 64, 65, 130, 500.
+	sizes := []int{1, 2, 63, 64, 65, 130, 500}
+	for _, format := range []string{"text", "csv"} {
+		for _, n := range sizes {
+			t.Run(fmt.Sprintf("%s/n=%d", format, n), func(t *testing.T) {
+				requireWireOK(t, c.query(`DROP TABLE batch_items`))
+				requireWireOK(t, c.query(`CREATE TABLE batch_items (
+					id TEXT PRIMARY KEY,
+					name TEXT,
+					qty INTEGER DEFAULT 99,
+					score DOUBLE PRECISION,
+					active BOOLEAN,
+					meta OBJECT,
+					tags ARRAY
+				)`))
+				if n > 64 {
+					requireWireOK(t, c.query(`SET vibedb.copy_chunk_rows = 64`))
+				} else {
+					requireWireOK(t, c.query(`SET vibedb.copy_chunk_rows = 0`))
+				}
+
+				var copySQL string
+				var data strings.Builder
+				if format == "text" {
+					// Omit qty so DEFAULT 99 is applied on every row.
+					copySQL = `COPY batch_items (id, name, score, active, meta, tags) FROM STDIN`
+					for i := 0; i < n; i++ {
+						if i%7 == 0 {
+							fmt.Fprintf(&data, "t-%04d\t\\N\t%.2f\tf\t{\"k\":%d}\t[%d]\n", i, float64(i)+0.5, i, i)
+						} else {
+							fmt.Fprintf(&data, "t-%04d\tname\\t%d\t%.2f\tt\t{\"k\":%d}\t[%d,%d]\n", i, i, float64(i)+0.25, i, i, i+1)
+						}
+					}
+					data.WriteString("\\.\n")
+				} else {
+					copySQL = `COPY batch_items (id, name, score, active, meta, tags) FROM STDIN WITH (FORMAT csv, HEADER true)`
+					data.WriteString("id,name,score,active,meta,tags\n")
+					for i := 0; i < n; i++ {
+						if i%7 == 0 {
+							fmt.Fprintf(&data, "c-%04d,,%.2f,false,\"{\"\"k\"\":%d}\",\"[%d]\"\n", i, float64(i)+0.5, i, i)
+						} else {
+							fmt.Fprintf(&data, "c-%04d,\"name, %d\",%.2f,true,\"{\"\"k\"\":%d}\",\"[%d,%d]\"\n", i, i, float64(i)+0.25, i, i, i+1)
+						}
+					}
+				}
+
+				c.send(msgQuery, append([]byte(copySQL), 0))
+				if resp := c.recv(); resp.tag != msgCopyInResponse {
+					t.Fatalf("expected CopyInResponse, got %q", resp.tag)
+				}
+				// Send in multiple chunks to verify arena safety across CopyData messages.
+				raw := []byte(data.String())
+				for off := 0; off < len(raw); {
+					end := min(off+512, len(raw))
+					c.send(msgCopyData, raw[off:end])
+					off = end
+				}
+				c.send(msgCopyDone, nil)
+				doneMsgs := c.until(msgReadyForQuery)
+				wantTag := fmt.Sprintf("COPY %d", n)
+				if tag := copyCommandTag(t, doneMsgs); tag != wantTag {
+					t.Fatalf("tag = %q, want %q", tag, wantTag)
+				}
+
+				cntRows := rowsOf(t, c.query(`SELECT COUNT(*) FROM batch_items`))
+				if len(cntRows) != 1 || string(cntRows[0][0]) != strconv.Itoa(n) {
+					t.Fatalf("COUNT(*) = %q, want %d", cntRows, n)
+				}
+				// Spot-check first and last rows (including DEFAULT qty=99 and NULL handling).
+				firstID := fmt.Sprintf("%c-%04d", format[0], 0)
+				r0 := rowsOf(t, c.query(fmt.Sprintf(`SELECT name, qty, active FROM batch_items WHERE id = '%s'`, firstID)))
+				if len(r0) != 1 || r0[0][0] != nil || string(r0[0][1]) != "99" || string(r0[0][2]) != "false" {
+					t.Fatalf("first row = %q, want [nil 99 false]", r0)
+				}
+				lastIdx := n - 1
+				if lastIdx > 0 && lastIdx%7 != 0 {
+					lastID := fmt.Sprintf("%c-%04d", format[0], lastIdx)
+					rLast := rowsOf(t, c.query(fmt.Sprintf(`SELECT qty, active FROM batch_items WHERE id = '%s'`, lastID)))
+					if len(rLast) != 1 || string(rLast[0][0]) != "99" || string(rLast[0][1]) != "true" {
+						t.Fatalf("last row = %q, want [99 true]", rLast)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestCopyFromStdinBatchedForeignKeysAndExactLineDiagnostics(t *testing.T) {
+	db, err := sqldriver.Open(filepath.Join(t.TempDir(), "copy_fk_diag.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	srv, err := NewServer(db, Options{Database: "test", Auth: Trust()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c := dial(t, srv)
+	c.startup(map[string]string{"user": "postgres", "database": "test"})
+
+	requireWireOK(t, c.query(`CREATE TABLE parents (id INTEGER PRIMARY KEY, label TEXT)`))
+	requireWireOK(t, c.query(`CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parents(id), tag TEXT DEFAULT 'def')`))
+	requireWireOK(t, c.query(`INSERT INTO parents (id, label) VALUES (1, 'p1'), (2, 'p2')`))
+
+	runCopyExpectErr := func(copySQL, payload, wantCode, wantWhere string) {
+		t.Helper()
+		c.send(msgQuery, append([]byte(copySQL), 0))
+		if resp := c.recv(); resp.tag != msgCopyInResponse {
+			t.Fatalf("expected CopyInResponse, got %q", resp.tag)
+		}
+		c.send(msgCopyData, []byte(payload))
+		c.send(msgCopyDone, nil)
+		msgs := c.until(msgReadyForQuery)
+		errMsg := find(t, msgs, msgErrorResponse)
+		fields := errorFields(errMsg.body)
+		if fields['C'] != wantCode {
+			t.Fatalf("SQLSTATE = %q, want %q (msg=%q where=%q)", fields['C'], wantCode, fields['M'], fields['W'])
+		}
+		if fields['W'] != wantWhere {
+			t.Fatalf("ErrorResponse Where ('W') = %q, want %q (msg=%q)", fields['W'], wantWhere, fields['M'])
+		}
+	}
+
+	// 1. Mid-batch FK violation on line 37 of a 50-row batch -> 23503, exact line 37, 0 rows committed.
+	var fkData strings.Builder
+	for i := 1; i <= 50; i++ {
+		pid := 1
+		if i == 37 {
+			pid = 999 // missing parent
+		}
+		fmt.Fprintf(&fkData, "%d\t%d\n", i, pid)
+	}
+	runCopyExpectErr(`COPY children (id, parent_id) FROM STDIN`, fkData.String(), sqlstateForeignKeyViolation, "COPY children, line 37")
+	if cnt := rowsOf(t, c.query(`SELECT COUNT(*) FROM children`)); len(cnt) != 1 || string(cnt[0][0]) != "0" {
+		t.Fatalf("failed FK COPY committed rows: %q", cnt)
+	}
+
+	// 2. Mid-batch duplicate PK on line 25 (no header) -> 23505, exact line 25, 0 rows committed.
+	var dupData strings.Builder
+	for i := 1; i <= 40; i++ {
+		id := i
+		if i == 25 {
+			id = 5 // duplicates line 5
+		}
+		fmt.Fprintf(&dupData, "%d\t1\n", id)
+	}
+	runCopyExpectErr(`COPY children (id, parent_id) FROM STDIN`, dupData.String(), sqlstateUniqueViolation, "COPY children, line 25")
+	if cnt := rowsOf(t, c.query(`SELECT COUNT(*) FROM children`)); len(cnt) != 1 || string(cnt[0][0]) != "0" {
+		t.Fatalf("failed dup COPY committed rows: %q", cnt)
+	}
+
+	// 3. Mid-batch duplicate PK with CSV HEADER true on line 26 -> 23505, exact line 26.
+	var dupCSV strings.Builder
+	dupCSV.WriteString("id,parent_id\n")
+	for i := 1; i <= 40; i++ {
+		id := i
+		if i == 25 {
+			id = 5
+		}
+		fmt.Fprintf(&dupCSV, "%d,1\n", id)
+	}
+	runCopyExpectErr(`COPY children (id, parent_id) FROM STDIN WITH (FORMAT csv, HEADER true)`, dupCSV.String(), sqlstateUniqueViolation, "COPY children, line 26")
+
+	// 4. Mid-batch malformed integer on line 19 -> 22P02, exact line 19, 0 rows committed.
+	var badTypeData strings.Builder
+	for i := 1; i <= 30; i++ {
+		if i == 19 {
+			badTypeData.WriteString("not_an_int\t1\n")
+		} else {
+			fmt.Fprintf(&badTypeData, "%d\t1\n", i)
+		}
+	}
+	runCopyExpectErr(`COPY children (id, parent_id) FROM STDIN`, badTypeData.String(), sqlstateInvalidTextRepresentation, "COPY children, line 19")
+
+	// 5. Explicit BEGIN + SAVEPOINT + failing batched COPY (line 15) + ROLLBACK TO + COMMIT.
+	requireWireOK(t, c.query(`BEGIN`))
+	requireWireOK(t, c.query(`INSERT INTO children (id, parent_id, tag) VALUES (1000, 1, 'before_sp')`))
+	requireWireOK(t, c.query(`SAVEPOINT sp1`))
+	var txFailData strings.Builder
+	for i := 1; i <= 25; i++ {
+		id := i
+		if i == 15 {
+			id = 1000 // duplicates pre-savepoint row
+		}
+		fmt.Fprintf(&txFailData, "%d\t2\n", id)
+	}
+	runCopyExpectErr(`COPY children (id, parent_id) FROM STDIN`, txFailData.String(), sqlstateUniqueViolation, "COPY children, line 15")
+	// Transaction must be in failed state until ROLLBACK TO sp1.
+	if errMsgs := c.query(`SELECT 1`); !has(errMsgs, msgErrorResponse) || errorFields(find(t, errMsgs, msgErrorResponse).body)['C'] != sqlstateFailedTransaction {
+		t.Fatalf("expected 25P02 after failed COPY inside BEGIN, got %+v", errMsgs)
+	}
+	requireWireOK(t, c.query(`ROLLBACK TO SAVEPOINT sp1`))
+	requireWireOK(t, c.query(`COMMIT`))
+
+	// Only the pre-savepoint row (1000) may have committed; zero COPY prefix rows may leak.
+	afterRows := rowsOf(t, c.query(`SELECT id, tag FROM children ORDER BY id`))
+	if len(afterRows) != 1 || string(afterRows[0][0]) != "1000" || string(afterRows[0][1]) != `"before_sp"` {
+		t.Fatalf("after ROLLBACK TO + COMMIT rows = %q, want [[1000 \"before_sp\"]]", afterRows)
+	}
+
+	// 6. Valid 50-row batched COPY with FK + DEFAULT succeeds.
+	var okData strings.Builder
+	for i := 1; i <= 50; i++ {
+		fmt.Fprintf(&okData, "%d\t%d\n", i, (i%2)+1)
+	}
+	c.send(msgQuery, append([]byte(`COPY children (id, parent_id) FROM STDIN`), 0))
+	if resp := c.recv(); resp.tag != msgCopyInResponse {
+		t.Fatalf("expected CopyInResponse, got %q", resp.tag)
+	}
+	c.send(msgCopyData, []byte(okData.String()))
+	c.send(msgCopyDone, nil)
+	if tag := copyCommandTag(t, c.until(msgReadyForQuery)); tag != "COPY 50" {
+		t.Fatalf("valid FK batch tag = %q, want COPY 50", tag)
+	}
+	if defRows := rowsOf(t, c.query(`SELECT COUNT(*) FROM children WHERE tag = 'def'`)); len(defRows) != 1 || string(defRows[0][0]) != "50" {
+		t.Fatalf("expected 50 rows with default tag 'def', got %q", defRows)
+	}
+}
+
+func TestCopyToStdoutCoalescedFramesParity(t *testing.T) {
+	db, err := sqldriver.Open(filepath.Join(t.TempDir(), "copy_out_coalesce.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	srv, err := NewServer(db, Options{Database: "test", Auth: Trust()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c := dial(t, srv)
+	c.startup(map[string]string{"user": "postgres", "database": "test"})
+	requireWireOK(t, c.query(`CREATE TABLE out_items (id TEXT PRIMARY KEY, name TEXT, qty INTEGER)`))
+	requireWireOK(t, c.query(`SET vibedb.copy_chunk_rows = 64`))
+
+	const totalRows = 1500
+	var inData, wantText, wantCSV strings.Builder
+	wantCSV.WriteString("id,name,qty\n")
+	for i := 0; i < totalRows; i++ {
+		fmt.Fprintf(&inData, "id-%05d\titem-%05d\t%d\n", i, i, i*2)
+		fmt.Fprintf(&wantText, "id-%05d\titem-%05d\t%d\n", i, i, i*2)
+		fmt.Fprintf(&wantCSV, "id-%05d,item-%05d,%d\n", i, i, i*2)
+	}
+	c.send(msgQuery, append([]byte(`COPY out_items (id, name, qty) FROM STDIN`), 0))
+	if resp := c.recv(); resp.tag != msgCopyInResponse {
+		t.Fatalf("expected CopyInResponse, got %q", resp.tag)
+	}
+	c.send(msgCopyData, []byte(inData.String()))
+	c.send(msgCopyDone, nil)
+	if tag := copyCommandTag(t, c.until(msgReadyForQuery)); tag != fmt.Sprintf("COPY %d", totalRows) {
+		t.Fatalf("seed COPY tag = %q", tag)
+	}
+
+	// TEXT COPY TO STDOUT: verify exact output and coalesced frame count (far fewer than 1500 frames).
+	textMsgs := c.query(`COPY (SELECT id, name, qty FROM out_items ORDER BY id) TO STDOUT`)
+	var gotText strings.Builder
+	textFrames := 0
+	for _, m := range textMsgs {
+		if m.tag == msgErrorResponse {
+			t.Fatalf("COPY TO STDOUT error: %s", formatError(m.body))
+		}
+		if m.tag == msgCopyData {
+			textFrames++
+			gotText.Write(m.body)
+		}
+	}
+	if gotText.String() != wantText.String() {
+		t.Fatalf("COPY TO STDOUT text mismatch (got %d bytes, want %d bytes)", gotText.Len(), wantText.Len())
+	}
+	if textFrames == 0 || textFrames > 20 {
+		t.Fatalf("COPY TO STDOUT text frame count = %d, want coalesced frames in [1, 20] for %d rows", textFrames, totalRows)
+	}
+	if tag := copyCommandTag(t, textMsgs); tag != fmt.Sprintf("COPY %d", totalRows) {
+		t.Fatalf("COPY TO STDOUT text tag = %q", tag)
+	}
+
+	// CSV + HEADER COPY TO STDOUT: verify exact parity and coalescing.
+	csvMsgs := c.query(`COPY (SELECT id, name, qty FROM out_items ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER true)`)
+	var gotCSV strings.Builder
+	csvFrames := 0
+	for _, m := range csvMsgs {
+		if m.tag == msgErrorResponse {
+			t.Fatalf("COPY TO STDOUT csv error: %s", formatError(m.body))
+		}
+		if m.tag == msgCopyData {
+			csvFrames++
+			gotCSV.Write(m.body)
+		}
+	}
+	if gotCSV.String() != wantCSV.String() {
+		t.Fatalf("COPY TO STDOUT csv mismatch (got %d bytes, want %d bytes)", gotCSV.Len(), wantCSV.Len())
+	}
+	if csvFrames == 0 || csvFrames > 20 {
+		t.Fatalf("COPY TO STDOUT csv frame count = %d, want coalesced frames in [1, 20] for %d rows", csvFrames, totalRows)
+	}
+}
+
+type triggerCopyWriter struct {
+	writes   int
+	triggerN int
+	onWrite  func() error
+}
+
+func (w *triggerCopyWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes == w.triggerN && w.onWrite != nil {
+		if err := w.onWrite(); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+type largeCopyOutSession struct {
+	BackendSession
+	result *query.Result
+}
+
+func (s *largeCopyOutSession) Prepare(ctx context.Context, sql string) (BackendStatement, error) {
+	if strings.Contains(sql, "FROM big") {
+		return &largeCopyOutStmt{result: s.result}, nil
+	}
+	return s.BackendSession.Prepare(ctx, sql)
+}
+
+type largeCopyOutStmt struct {
+	result *query.Result
+}
+
+func (s *largeCopyOutStmt) Kind() sqlast.Kind                                       { return sqlast.KindSelect }
+func (s *largeCopyOutStmt) ReturnsRows() bool                                       { return true }
+func (s *largeCopyOutStmt) NumParams() int                                          { return 0 }
+func (s *largeCopyOutStmt) ParamKind(int) sqldriver.ParamKind                       { return sqldriver.ParamInvalid }
+func (s *largeCopyOutStmt) ParamPosition(int) int                                   { return -1 }
+func (s *largeCopyOutStmt) Columns() []string                                       { return []string{"id", "payload"} }
+func (s *largeCopyOutStmt) AppendSchema(d []query.OutputColumn) []query.OutputColumn { return d }
+func (s *largeCopyOutStmt) Exec(context.Context, []any) (sqldriver.Result, error) {
+	return sqldriver.Result{}, errors.New("not supported")
+}
+func (s *largeCopyOutStmt) QueryInto(_ context.Context, _ []any, dst *BackendRows) error {
+	cur, err := query.NewResultCursor(s.result)
+	if err != nil {
+		return err
+	}
+	return dst.SetMaterialized(cur, nil)
+}
+func (s *largeCopyOutStmt) Close() error { return nil }
+
+func TestCopyToStdoutPromptCancelAndClosedClientAbort(t *testing.T) {
+	// Build a 100,000-row materialized result (~4 MiB of COPY output) so
+	// spinning to completion would flush >100 frames; verify both cancellation
+	// (pg_cancel_backend / queryCancel) and closed client pipe abort promptly
+	// after the first few frames.
+	const totalRows = 100000
+	idCell, err := query.ParseJSONCell([]byte("12345"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadCell, err := query.ParseJSONCell([]byte(`"` + strings.Repeat("x", 32) + `"`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idCells := make([]query.Cell, totalRows)
+	payloadCells := make([]query.Cell, totalRows)
+	for i := 0; i < totalRows; i++ {
+		idCells[i] = idCell
+		payloadCells[i] = payloadCell
+	}
+	res := &query.Result{
+		RowCount: totalRows,
+		Columns: []query.ResultColumn{
+			{Header: "id", Cells: idCells},
+			{Header: "payload", Cells: payloadCells},
+		},
+	}
+
+	cmd, err := parseCopyCommand(`COPY (SELECT id, payload FROM big) TO STDOUT`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("query_cancel_aborts_promptly", func(t *testing.T) {
+		var writeCount atomic.Int64
+		var sess *session
+		tw := &triggerCopyWriter{
+			triggerN: 2,
+			onWrite: func() error {
+				sess.queryCancel.Cancel()
+				return nil
+			},
+		}
+		countingWriter := funcWriter(func(p []byte) (int, error) {
+			writeCount.Add(1)
+			return tw.Write(p)
+		})
+		sess = &session{
+			sql: &largeCopyOutSession{result: res},
+			w:   newWriter(countingWriter, 32<<10),
+		}
+		err := sess.executeCopyToStdout(cmd)
+		var pg *pgError
+		if !errors.As(err, &pg) || pg.code != sqlstateQueryCanceled {
+			t.Fatalf("executeCopyToStdout cancel err = %v, want SQLSTATE %s", err, sqlstateQueryCanceled)
+		}
+		if writes := writeCount.Load(); writes > 5 {
+			t.Fatalf("COPY TO STDOUT performed %d writes after cancel at write 2, want prompt abort (<=5)", writes)
+		}
+	})
+
+	t.Run("closed_client_pipe_aborts_promptly", func(t *testing.T) {
+		var writeCount atomic.Int64
+		tw := &triggerCopyWriter{
+			triggerN: 2,
+			onWrite: func() error {
+				return io.ErrClosedPipe
+			},
+		}
+		countingWriter := funcWriter(func(p []byte) (int, error) {
+			writeCount.Add(1)
+			return tw.Write(p)
+		})
+		sess := &session{
+			sql: &largeCopyOutSession{result: res},
+			w:   newWriter(countingWriter, 32<<10),
+		}
+		err := sess.executeCopyToStdout(cmd)
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("executeCopyToStdout closed pipe err = %v, want io.ErrClosedPipe", err)
+		}
+		if writes := writeCount.Load(); writes != 2 {
+			t.Fatalf("COPY TO STDOUT performed %d writes after closed pipe at write 2, want 2", writes)
+		}
+	})
+
+	t.Run("pg_cancel_backend_end_to_end", func(t *testing.T) {
+		// Wire-level test: client 1 invokes COPY TO STDOUT on a large result and
+		// pauses reading after CopyOutResponse so server write blocks; client 2
+		// cancels client 1 via SELECT pg_cancel_backend(pid), then client 1
+		// drains and observes ErrorResponse(57014) followed by a healthy session.
+		db := testDatabase(t, "big", nil)
+		baseBackend := embeddedBackend{database: db}
+		srv, err := NewServerWithBackend(
+			backendFunc(func(ctx context.Context, id SessionIdentity) (BackendSession, error) {
+				inner, err := baseBackend.NewSession(ctx, id)
+				if err != nil {
+					return nil, err
+				}
+				return &largeCopyOutSession{BackendSession: inner, result: res}, nil
+			}),
+			Options{Database: "test", Auth: Trust()},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		c1 := dial(t, srv)
+		c1.startup(map[string]string{"user": "postgres", "database": "test"})
+		c2 := dial(t, srv)
+		c2.startup(map[string]string{"user": "postgres", "database": "test"})
+
+		c1.send(msgQuery, append([]byte(`COPY (SELECT id, payload FROM big) TO STDOUT`), 0))
+		resp := c1.recv()
+		if resp.tag != msgCopyOutResponse {
+			t.Fatalf("expected CopyOutResponse, got %q", resp.tag)
+		}
+
+		// Cancel client 1 via SQL pg_cancel_backend(pid) from client 2.
+		cancelMsgs := c2.query(fmt.Sprintf(`SELECT pg_cancel_backend(%d)`, c1.pid))
+		requireWireOK(t, cancelMsgs)
+
+		// Drain client 1 until ReadyForQuery: must receive 57014 (not all 100k rows!).
+		var frames int
+		var sawCancelErr bool
+		for {
+			m := c1.recv()
+			switch m.tag {
+			case msgCopyData:
+				frames++
+			case msgErrorResponse:
+				if code := errorFields(m.body)['C']; code == sqlstateQueryCanceled {
+					sawCancelErr = true
+				} else {
+					t.Fatalf("unexpected error code %q: %s", code, formatError(m.body))
+				}
+			case msgReadyForQuery:
+				goto done
+			}
+		}
+	done:
+		if !sawCancelErr {
+			t.Fatalf("expected SQLSTATE 57014 ErrorResponse after pg_cancel_backend (saw %d CopyData frames)", frames)
+		}
+		if frames > 30 {
+			t.Fatalf("saw %d CopyData frames before cancel took effect, want prompt abort", frames)
+		}
+		// Session remains usable after canceled COPY TO STDOUT.
+		requireWireOK(t, c1.query(`SELECT 1`))
+	})
+}
+
+type funcWriter func([]byte) (int, error)
+
+func (f funcWriter) Write(p []byte) (int, error) { return f(p) }
+
+type backendFunc func(context.Context, SessionIdentity) (BackendSession, error)
+
+func (f backendFunc) NewSession(ctx context.Context, id SessionIdentity) (BackendSession, error) {
+	return f(ctx, id)
 }
 
 func TestCatalogDiscoveryShapesLoadedWithVibeJSON(t *testing.T) {
