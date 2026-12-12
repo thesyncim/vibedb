@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash"
+	"math/bits"
 
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/gateway"
@@ -57,6 +58,16 @@ type Policy struct {
 	Move                   topologyscheduler.ReplicaMovePolicy
 	MoveTriggerPressurePPM uint64
 	DisableMoves           bool
+	// MoveCooldownWindows suppresses repeated move nominations for the same
+	// source allocation for this many logical windows after a move is admitted,
+	// preventing rapid move oscillation/ping-pong. Zero preserves legacy
+	// behavior (unsplittable buckets still apply power-of-two backoff).
+	MoveCooldownWindows uint16
+	// MaxTargetDiskPPM is an optional hard headroom cap (in PPM of
+	// ResourceLiveBytes capacity) above which a node is masked ineligible as a
+	// replica-move target. Zero leaves node eligibility governed solely by
+	// topologyscheduler.ReplicaMovePolicy.
+	MaxTargetDiskPPM uint64
 }
 
 func DefaultPolicy() Policy {
@@ -109,11 +120,13 @@ type Sink interface {
 }
 
 type trackerEntry struct {
-	source autosplit.SourceIdentity
-	group  raftmember.GroupKey
-	track  autosplit.Tracker
-	stamp  uint64
-	used   bool
+	source       autosplit.SourceIdentity
+	group        raftmember.GroupKey
+	track        autosplit.Tracker
+	stamp        uint64
+	moveCooldown uint16
+	moveFailures uint8
+	used         bool
 }
 
 // Checkpoint is a fixed-space restart image. It intentionally contains no wall
@@ -127,11 +140,15 @@ type Checkpoint struct {
 }
 
 type CheckpointEntry struct {
-	Group   raftmember.GroupKey
-	Tracker autosplit.TrackerCheckpoint
-	Stamp   uint64
-	Used    bool
+	Group        raftmember.GroupKey
+	Tracker      autosplit.TrackerCheckpoint
+	Stamp        uint64
+	MoveCooldown uint16
+	MoveFailures uint8
+	Used         bool
 }
+
+const undoBitsetWords = (MaxReports + 63) / 64
 
 // Controller owns bounded tracker and scheduler scratch. Process is single-
 // owner; routed request hot paths only touch shard-local Recorder lanes.
@@ -142,13 +159,16 @@ type Controller struct {
 	authorityRevision uint64
 	stamp             uint64
 	count             uint16
+	freeCursor        uint16
 	index             [indexSlots]uint16
 	entries           [MaxReports]trackerEntry
 
 	// Undo makes a failed/ambiguous sink submission retryable byte-for-byte
-	// without allocating or partially consuming evidence.
+	// without allocating or partially consuming evidence. undoSaved turns
+	// deduplication from O(N^2) into O(1) per report.
 	undoSlots [MaxReports]uint16
 	undo      [MaxReports]trackerEntry
+	undoSaved [undoBitsetWords]uint64
 	undoCount uint16
 
 	// unsplittableWindows counts consumed evidence windows that recommended
@@ -162,6 +182,8 @@ type Controller struct {
 	splitSlots      [MaxReports]uint16
 	moveCandidates  [MaxReports]topologyscheduler.ReplicaMoveCandidate
 	moveGroups      [MaxReports]raftmember.GroupKey
+	moveSlots       [MaxReports]uint16
+	filteredNodes   []topologyscheduler.NodeCapacity
 	splitWorkspace  topologyscheduler.Workspace
 	moveWorkspace   topologyscheduler.ReplicaMoveWorkspace
 }
@@ -200,7 +222,8 @@ func Restore(policy Policy, checkpoint Checkpoint) (*Controller, error) {
 			return nil, ErrInvalidPressureCut
 		}
 		controller.entries[ordinal] = trackerEntry{
-			source: source, group: entry.Group, track: tracker, stamp: entry.Stamp, used: true,
+			source: source, group: entry.Group, track: tracker, stamp: entry.Stamp,
+			moveCooldown: entry.MoveCooldown, moveFailures: entry.MoveFailures, used: true,
 		}
 		controller.count++
 	}
@@ -226,6 +249,64 @@ func (c *Controller) Unsplittable() (sources uint16, windows uint64) {
 	return sources, c.unsplittableWindows
 }
 
+// Cursor returns the controller's committed catalog generation and authority
+// revision without copying the full fixed-capacity checkpoint image.
+func (c *Controller) Cursor() (catalogGeneration, authorityRevision uint64) {
+	if c == nil {
+		return 0, 0
+	}
+	return c.catalogGeneration, c.authorityRevision
+}
+
+// RecordSplitFailure engages capped exponential failure backoff on the tracked
+// source incarnation after a split fails or aborts, preventing tight retry
+// storms. It returns the resulting logical cooldown window count.
+func (c *Controller) RecordSplitFailure(source autosplit.SourceIdentity) uint16 {
+	if c == nil {
+		return 0
+	}
+	slot, found := c.find(source)
+	if !found {
+		return 0
+	}
+	return c.entries[slot].track.RecordFailure(c.policy.Tracker)
+}
+
+// RecordMoveFailure engages capped exponential move backoff on the tracked
+// source incarnation after a replica move fails or aborts.
+func (c *Controller) RecordMoveFailure(source autosplit.SourceIdentity) uint16 {
+	if c == nil {
+		return 0
+	}
+	slot, found := c.find(source)
+	if !found {
+		return 0
+	}
+	entry := &c.entries[slot]
+	if entry.moveFailures < 16 {
+		entry.moveFailures++
+	}
+	base := c.policy.MoveCooldownWindows
+	if base == 0 {
+		base = 2
+	}
+	ceiling := max(uint32(base)*16, 64)
+	if ceiling > uint32(^uint16(0)) {
+		ceiling = uint32(^uint16(0))
+	}
+	delay := uint32(base)
+	for step := uint8(1); step < entry.moveFailures && delay < ceiling; step++ {
+		delay <<= 1
+	}
+	if delay > ceiling {
+		delay = ceiling
+	}
+	if uint16(delay) > entry.moveCooldown {
+		entry.moveCooldown = uint16(delay)
+	}
+	return entry.moveCooldown
+}
+
 func (c *Controller) Checkpoint() Checkpoint {
 	if c == nil {
 		return Checkpoint{}
@@ -236,7 +317,8 @@ func (c *Controller) Checkpoint() Checkpoint {
 		entry := &c.entries[ordinal]
 		if entry.used {
 			out.Entries[ordinal] = CheckpointEntry{Group: entry.group,
-				Tracker: entry.track.Checkpoint(), Stamp: entry.stamp, Used: true}
+				Tracker: entry.track.Checkpoint(), Stamp: entry.stamp,
+				MoveCooldown: entry.moveCooldown, MoveFailures: entry.moveFailures, Used: true}
 		}
 	}
 	return out
@@ -258,7 +340,8 @@ func (c *Controller) Process(
 	if c.catalogGeneration != 0 && view.CatalogGeneration < c.catalogGeneration {
 		return Admission{}, ErrInvalidPressureCut
 	}
-	c.undoCount, c.undoUnsplittable = 0, c.unsplittableWindows
+	c.clearUndo()
+	c.undoUnsplittable = c.unsplittableWindows
 	oldStamp, oldCount := c.stamp, c.count
 	splitCount, moveCount, err := c.consumeReports(catalog, view)
 	if err != nil {
@@ -285,16 +368,29 @@ func (c *Controller) Process(
 	} else {
 		moveCount = c.removeSplitMoveCollisions(moveCount, decision)
 	}
+	moveNodes := view.Nodes
 	var moveCut topologyscheduler.ReplicaMoveCut
 	if moveCount != 0 {
+		moveNodes = c.effectiveMoveNodes(view.Nodes)
 		moveCut, err = topologyscheduler.SelectReplicaMoves(catalog,
-			c.moveCandidates[:moveCount], view.Nodes, c.policy.Move, &c.moveWorkspace)
+			c.moveCandidates[:moveCount], moveNodes, c.policy.Move, &c.moveWorkspace)
 		if err != nil {
 			c.rollback(oldStamp, oldCount)
 			return Admission{}, errors.Join(err, ErrInvalidPressureCut)
 		}
+		if c.policy.MoveCooldownWindows != 0 {
+			for index := 0; index < moveCut.Count(); index++ {
+				candidateOrdinal, _, _, ok := moveCut.MoveAt(index)
+				if ok && int(candidateOrdinal) < moveCount {
+					slot := c.moveSlots[candidateOrdinal]
+					if c.entries[slot].moveCooldown < c.policy.MoveCooldownWindows {
+						c.entries[slot].moveCooldown = c.policy.MoveCooldownWindows
+					}
+				}
+			}
+		}
 	}
-	admission, err := c.buildAdmission(catalog, view, moveCount, decision, moveCut)
+	admission, err := c.buildAdmission(catalog, view, moveNodes, moveCount, decision, moveCut)
 	if err != nil {
 		c.rollback(oldStamp, oldCount)
 		return Admission{}, err
@@ -306,7 +402,7 @@ func (c *Controller) Process(
 		}
 	}
 	c.catalogGeneration, c.authorityRevision = view.CatalogGeneration, view.AuthorityRevision
-	c.undoCount = 0
+	c.clearUndo()
 	return admission, nil
 }
 
@@ -330,7 +426,8 @@ func (c *Controller) removeSplitMoveCollisions(
 			continue
 		}
 		if out != move {
-			c.moveCandidates[out], c.moveGroups[out] = c.moveCandidates[move], c.moveGroups[move]
+			c.moveCandidates[out], c.moveGroups[out], c.moveSlots[out] =
+				c.moveCandidates[move], c.moveGroups[move], c.moveSlots[move]
 		}
 		out++
 	}
@@ -366,6 +463,7 @@ func (c *Controller) consumeReports(catalog *gateway.Snapshot, view View) (int, 
 				c.count++
 			}
 			entry.source, entry.group, entry.used = recommendation.Source, report.Group, true
+			entry.moveCooldown, entry.moveFailures = 0, 0
 			if !c.insertIndex(recommendation.Source, uint16(slot)) {
 				return 0, 0, ErrInvalidPressureCut
 			}
@@ -390,6 +488,10 @@ func (c *Controller) consumeReports(catalog *gateway.Snapshot, view View) (int, 
 		if unsplittable && consumed && c.unsplittableWindows != ^uint64(0) {
 			c.unsplittableWindows++
 		}
+		moveCooling := entry.moveCooldown != 0
+		if consumed && moveCooling {
+			entry.moveCooldown--
+		}
 		// Only a replica move can relieve an unsplittable hot bucket, but the
 		// bucket stays hot after the move is refused or lands on equally busy
 		// nodes. Nominate it at power-of-two streaks rather than every cut so
@@ -397,20 +499,60 @@ func (c *Controller) consumeReports(catalog *gateway.Snapshot, view View) (int, 
 		// A streak past the tracker's width keeps renominating once every
 		// autosplit.UnsplittableStreakPeriod windows.
 		streak := entry.track.UnsplittableStreak()
-		if !c.policy.DisableMoves && recommendation.CurrentPressurePPM >= c.policy.MoveTriggerPressurePPM &&
+		if !c.policy.DisableMoves && !moveCooling &&
+			recommendation.CurrentPressurePPM >= c.policy.MoveTriggerPressurePPM &&
 			report.Demand != (autosplit.CapacityVector{}) && (!unsplittable || streak&(streak-1) == 0) {
 			c.moveCandidates[moveCount] = topologyscheduler.ReplicaMoveCandidate{
 				CatalogGeneration: view.CatalogGeneration, Source: recommendation.Source,
 				Demand: report.Demand, MigrationBytes: report.MigrationBytes,
 			}
 			c.moveGroups[moveCount] = report.Group
+			c.moveSlots[moveCount] = uint16(slot)
 			moveCount++
 		}
 	}
 	return splitCount, moveCount, nil
 }
 
-func (c *Controller) buildAdmission(catalog *gateway.Snapshot, view View, moveCount int,
+func (c *Controller) effectiveMoveNodes(
+	nodes []topologyscheduler.NodeCapacity,
+) []topologyscheduler.NodeCapacity {
+	if c.policy.MaxTargetDiskPPM == 0 || len(nodes) == 0 {
+		return nodes
+	}
+	if cap(c.filteredNodes) < len(nodes) {
+		c.filteredNodes = make([]topologyscheduler.NodeCapacity, len(nodes))
+	} else {
+		c.filteredNodes = c.filteredNodes[:len(nodes)]
+	}
+	copy(c.filteredNodes, nodes)
+	for index := range c.filteredNodes {
+		node := &c.filteredNodes[index]
+		capacity := node.Capacity[autosplit.ResourceLiveBytes]
+		if capacity == 0 {
+			continue
+		}
+		if ratioPPMHot(node.Used[autosplit.ResourceLiveBytes], capacity) >= c.policy.MaxTargetDiskPPM {
+			node.Flags &^= topologyscheduler.NodePlacementReady
+		}
+	}
+	return c.filteredNodes
+}
+
+func ratioPPMHot(value, capacity uint64) uint64 {
+	if value == 0 || capacity == 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(value, autosplit.PPM)
+	if hi >= capacity {
+		return ^uint64(0)
+	}
+	q, _ := bits.Div64(hi, lo, capacity)
+	return q
+}
+
+func (c *Controller) buildAdmission(catalog *gateway.Snapshot, view View,
+	moveNodes []topologyscheduler.NodeCapacity, moveCount int,
 	decision topologyscheduler.Decision, moveCut topologyscheduler.ReplicaMoveCut,
 ) (Admission, error) {
 	out := Admission{CatalogGeneration: view.CatalogGeneration,
@@ -430,7 +572,7 @@ func (c *Controller) buildAdmission(catalog *gateway.Snapshot, view View, moveCo
 			return Admission{}, ErrInvalidPressureCut
 		}
 		selection, err := topologyscheduler.ResolveReplicaMove(catalog,
-			c.moveCandidates[:moveCount], view.Nodes, c.policy.Move, moveCut, index)
+			c.moveCandidates[:moveCount], moveNodes, c.policy.Move, moveCut, index)
 		if err != nil {
 			return Admission{}, errors.Join(err, ErrInvalidPressureCut)
 		}
@@ -493,13 +635,21 @@ func exactSource(catalog *gateway.Snapshot, source autosplit.SourceIdentity) boo
 }
 
 func (c *Controller) saveUndo(slot int) {
-	for index := 0; index < int(c.undoCount); index++ {
-		if int(c.undoSlots[index]) == slot {
-			return
-		}
+	word := slot >> 6
+	bit := uint64(1) << (uint(slot) & 63)
+	if c.undoSaved[word]&bit != 0 {
+		return
 	}
+	c.undoSaved[word] |= bit
 	c.undoSlots[c.undoCount], c.undo[c.undoCount] = uint16(slot), c.entries[slot]
 	c.undoCount++
+}
+
+func (c *Controller) clearUndo() {
+	for index := 0; index < int(c.undoCount); index++ {
+		c.undoSaved[c.undoSlots[index]>>6] = 0
+	}
+	c.undoCount = 0
 }
 
 func (c *Controller) rollback(stamp uint64, count uint16) {
@@ -513,6 +663,7 @@ func (c *Controller) rollback(stamp uint64, count uint16) {
 		if old.used {
 			_ = c.insertIndex(old.source, uint16(slot))
 		}
+		c.undoSaved[slot>>6] = 0
 	}
 	c.stamp, c.count = stamp, count
 	c.unsplittableWindows = c.undoUnsplittable
@@ -538,8 +689,11 @@ func (c *Controller) find(source autosplit.SourceIdentity) (int, bool) {
 
 func (c *Controller) allocate() (int, bool) {
 	if c.count < MaxReports {
-		for index := range c.entries {
+		start := int(c.freeCursor) % MaxReports
+		for offset := 0; offset < MaxReports; offset++ {
+			index := (start + offset) % MaxReports
 			if !c.entries[index].used {
+				c.freeCursor = uint16((index + 1) % MaxReports)
 				return index, true
 			}
 		}
@@ -593,30 +747,45 @@ func (c *Controller) deleteIndex(source autosplit.SourceIdentity) {
 }
 
 func sourceHash(source autosplit.SourceIdentity) uint64 {
-	value := uint64(1469598103934665603)
-	mix := func(bytes []byte) {
-		for _, b := range bytes {
-			value ^= uint64(b)
-			value *= 1099511628211
+	const (
+		fnvOffset = uint64(1469598103934665603)
+		fnvPrime  = uint64(1099511628211)
+	)
+	value := fnvOffset
+	for i := 0; i < len(source.Distribution); i++ {
+		value ^= uint64(source.Distribution[i])
+		value *= fnvPrime
+	}
+	value *= fnvPrime
+	for i := 0; i < len(source.Shard); i++ {
+		value ^= uint64(source.Shard[i])
+		value *= fnvPrime
+	}
+	value *= fnvPrime
+	for i := range source.Range.Start {
+		value ^= uint64(source.Range.Start[i])
+		value *= fnvPrime
+	}
+	for i := range source.Range.End.Point {
+		value ^= uint64(source.Range.End.Point[i])
+		value *= fnvPrime
+	}
+	for _, v := range [3]uint64{
+		uint64(source.AllocationGeneration),
+		uint64(source.RoutingVersion),
+		uint64(source.OwnershipEpoch),
+	} {
+		for shift := uint(0); shift < 64; shift += 8 {
+			value ^= (v >> shift) & 0xff
+			value *= fnvPrime
 		}
 	}
-	mix([]byte(source.Distribution))
-	mix([]byte{0})
-	mix([]byte(source.Shard))
-	mix([]byte{0})
-	mix(source.Range.Start[:])
-	mix(source.Range.End.Point[:])
-	var scalar [8]byte
-	for _, v := range []uint64{uint64(source.AllocationGeneration), uint64(source.RoutingVersion), uint64(source.OwnershipEpoch)} {
-		binary.LittleEndian.PutUint64(scalar[:], v)
-		mix(scalar[:])
-	}
 	if source.Range.End.Max {
-		mix([]byte{1})
-	} else {
-		mix([]byte{0})
+		value ^= 1
 	}
-	mix([]byte{source.BucketBits})
+	value *= fnvPrime
+	value ^= uint64(source.BucketBits)
+	value *= fnvPrime
 	return value
 }
 

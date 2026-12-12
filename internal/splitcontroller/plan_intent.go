@@ -157,19 +157,22 @@ func AppendPlanIntent(dst []byte, catalog *gateway.Snapshot, plan *Plan) ([]byte
 			AllocationGeneration: descriptor.AllocationGeneration,
 			OwnershipEpoch:       descriptor.OwnershipEpoch, Retained: descriptor.Retained,
 		}
-		for leader := 0; leader < int(plan.leaderCounts[child]); leader++ {
-			// Resolve against the split range in the target manifest rather than
-			// assuming the source shard was manifest ordinal zero.
-			ordinal, ordinalOK := plan.targetManifest.ShardOrdinalForRange(descriptor.Range)
-			if !ordinalOK {
-				return dst, ErrPlanIntent
-			}
-			shard, _ := plan.targetManifest.ShardInfo(ordinal)
-			if leader >= len(shard.Leaders) {
-				return dst, ErrPlanIntent
-			}
-			intent.Children[child].Leaders = append(intent.Children[child].Leaders, shard.Leaders[leader])
+		// Resolve against the split range in the target manifest once per child
+		// rather than repeating the lookup and leader clone for every replica.
+		ordinal, ordinalOK := plan.targetManifest.ShardOrdinalForRange(descriptor.Range)
+		if !ordinalOK {
+			return dst, ErrPlanIntent
 		}
+		leaderCount := int(plan.leaderCounts[child])
+		leaders := make([]distribution.EndpointID, leaderCount)
+		for leader := 0; leader < leaderCount; leader++ {
+			ep, leaderOK := plan.targetManifest.ShardLeaderAt(ordinal, leader)
+			if !leaderOK {
+				return dst, ErrPlanIntent
+			}
+			leaders[leader] = ep
+		}
+		intent.Children[child].Leaders = leaders
 		if target, targetOK := plan.Target(uint8(child)); targetOK {
 			intent.Targets = append(intent.Targets, persistedChildTarget{
 				Child: target.Child, Endpoint: target.Endpoint,
@@ -459,14 +462,7 @@ func reconstructPersistedSourceManifest(
 		len(children) > autosplit.MaxSplitChildren {
 		return nil, ErrPlanIntent
 	}
-	start := -1
-	for ordinal := 0; ordinal < target.ShardCount(); ordinal++ {
-		metadata, ok := target.ShardMetadataAt(ordinal)
-		if ok && metadata.Range.Start == source.Range.Start {
-			start = ordinal
-			break
-		}
-	}
+	start := findShardStartOrdinal(target, source.Range.Start)
 	if start < 0 || start+len(children) > target.ShardCount() {
 		return nil, ErrPlanIntent
 	}

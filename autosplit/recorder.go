@@ -180,6 +180,13 @@ func (r *Recorder) acquireLane() *recorderLane {
 // partly in two windows. The returned sketch is detached and immutable once
 // handed to the controller.
 func (r *Recorder) Rotate(nextSequence uint64) (*Sketch, error) {
+	return r.RotateInto(nextSequence, nil)
+}
+
+// RotateInto closes the current exact window and merges all lanes into dst
+// (allocating a new Sketch when dst is nil), avoiding per-shard heap churn when
+// rotating hundreds of ranges per tick.
+func (r *Recorder) RotateInto(nextSequence uint64, dst *Sketch) (*Sketch, error) {
 	if r == nil || len(r.lanes) == 0 || nextSequence == 0 {
 		return nil, ErrInvalidRecorder
 	}
@@ -197,12 +204,15 @@ func (r *Recorder) Rotate(nextSequence uint64) (*Sketch, error) {
 	if nextSequence <= sequence {
 		return nil, ErrInvalidSequence
 	}
-	out := &Sketch{source: r.source, sequence: sequence}
+	if dst == nil {
+		dst = &Sketch{}
+	}
+	*dst = Sketch{source: r.source, sequence: sequence}
 	for i := range r.lanes {
-		mergeSketch(out, &r.lanes[i].sketch)
+		mergeSketch(dst, &r.lanes[i].sketch)
 		r.lanes[i].sketch = Sketch{source: r.source, sequence: nextSequence}
 	}
-	return out, nil
+	return dst, nil
 }
 
 func mergeSketch(dst, src *Sketch) {
