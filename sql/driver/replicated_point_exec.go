@@ -113,7 +113,7 @@ func (s *stmt) queryPointExecution(ctx context.Context, args []any, path []byte,
 					return nil, err
 				}
 				budget := pointMaterializationBudget{limit: limit}
-				if err := budget.add(string(p.key), p.raw); err != nil {
+				if err := budget.addBytes(len(p.key), p.raw); err != nil {
 					return nil, err
 				}
 			}
@@ -136,7 +136,7 @@ func (s *stmt) queryPointExecution(ctx context.Context, args []any, path []byte,
 				if !bytes.Equal(key, p.key) {
 					continue
 				}
-				if err := budget.add(string(key), p.raw); err != nil {
+				if err := budget.addBytes(len(key), p.raw); err != nil {
 					return nil, err
 				}
 				if _, err := s.conn.pointDocs.Append(p.raw); err != nil {

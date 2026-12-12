@@ -294,28 +294,28 @@ func (c *dbConnector) releaseLocked() error {
 }
 
 type conn struct {
-	db             *database
-	exec           query.Exec
-	args           []any
-	pointDocs      store.Segment
-	pointSource    query.ValidatedRawSource
-	pointRead      *replicatedPointExecution
-	pointRaw       []byte
-	pointKeyRaw    []byte
-	pointKeyEnds   []int
-	pointKeys      []string
-	fileRange      query.FileRangeSource
-	matchKeys      []string
+	db               *database
+	exec             query.Exec
+	args             []any
+	pointDocs        store.Segment
+	pointSource      query.ValidatedRawSource
+	pointRead        *replicatedPointExecution
+	pointRaw         []byte
+	pointKeyRaw      []byte
+	pointKeyEnds     []int
+	pointKeys        []string
+	fileRange        query.FileRangeSource
+	matchKeys        []string
 	insertSeeds      []seedDocument
 	insertKeyRaw     []byte
 	insertSeen       map[string]struct{}
 	insertTape       []vibejson.IndexEntry
 	flatInsertBuf    []byte
 	argsRawValidated bool
-	joinCatalog     []durable.NamedCollection
-	joinSnapshot    durable.DatabaseSnapshot
-	joinIndexSource *driverJoinIndexSource
-	insertSnapshot  durable.Snapshot
+	joinCatalog      []durable.NamedCollection
+	joinSnapshot     durable.DatabaseSnapshot
+	joinIndexSource  *driverJoinIndexSource
+	insertSnapshot   durable.Snapshot
 	// tableSpare retains transaction table shells across transactions on
 	// this connection, each carrying its closed snapshot objects. Each
 	// begin resets and rebinds them instead of allocating; the list is
@@ -341,11 +341,15 @@ type conn struct {
 	// routing is the per-connection Router used by the cluster facade's write
 	// preflight. It is created on first placed write and stays nil for the
 	// default single-store path.
-	routing      *distribution.Router
-	seqSession   connSeqSession
-	temps        *tempCatalog
-	activeRole   string
-	columnarSnap durable.Snapshot
+	routing        *distribution.Router
+	seqSession     connSeqSession
+	temps          *tempCatalog
+	activeRole     string
+	columnarSnap   durable.Snapshot
+	querySnap      durable.Snapshot
+	querySnapInUse bool
+	colKeys        [][]byte
+	colDocs        [][]byte
 }
 
 var (
@@ -989,7 +993,7 @@ func (c *conn) Close() error {
 	c.exec.Release()
 	c.releaseJoinIndexSource()
 	snapshotErr := c.joinSnapshot.Close()
-	snapshotErr = errors.Join(snapshotErr, c.insertSnapshot.Close())
+	snapshotErr = errors.Join(snapshotErr, c.insertSnapshot.Close(), c.querySnap.Close(), c.columnarSnap.Close())
 	owner := c.owner
 	err := snapshotErr
 	if owner != nil {
@@ -1018,6 +1022,11 @@ func (c *conn) Close() error {
 	c.joinCatalog = nil
 	c.joinSnapshot = durable.DatabaseSnapshot{}
 	c.insertSnapshot = durable.Snapshot{}
+	c.querySnap = durable.Snapshot{}
+	c.querySnapInUse = false
+	c.columnarSnap = durable.Snapshot{}
+	c.colKeys = nil
+	c.colDocs = nil
 	c.rowset = rows{closed: true}
 	c.tx = nil
 	c.temps = nil

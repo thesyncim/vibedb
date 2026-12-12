@@ -288,6 +288,41 @@ func (a *ReplicatedApply) AcquireReplicatedDataRead(
 	partialAggregate bool,
 	options query.ExecOptions,
 ) (*ReplicatedReadLease, error) {
+	return a.acquireReplicatedDataRead(
+		ctx, cut, text, parameterTypes, partialAggregate, options, nil,
+	)
+}
+
+// AcquireReplicatedDataReadInto uses caller-owned lease storage. dst must be
+// zero or finished, must not be copied while active, and must remain alive until
+// Finish. The allocating API remains available for independently retained handles.
+func (a *ReplicatedApply) AcquireReplicatedDataReadInto(
+	ctx context.Context,
+	cut *replicatedstate.DataReadCut,
+	text string,
+	parameterTypes []ParamType,
+	partialAggregate bool,
+	options query.ExecOptions,
+	dst *ReplicatedReadLease,
+) error {
+	if dst == nil || dst.cache != nil || dst.slot != nil {
+		return ErrReplicatedReadLeaseClosed
+	}
+	_, err := a.acquireReplicatedDataRead(
+		ctx, cut, text, parameterTypes, partialAggregate, options, dst,
+	)
+	return err
+}
+
+func (a *ReplicatedApply) acquireReplicatedDataRead(
+	ctx context.Context,
+	cut *replicatedstate.DataReadCut,
+	text string,
+	parameterTypes []ParamType,
+	partialAggregate bool,
+	options query.ExecOptions,
+	dst *ReplicatedReadLease,
+) (*ReplicatedReadLease, error) {
 	if partialAggregate || !replicatedReadReuseTextBound(text) ||
 		!replicatedReadReuseParamTypesBound(parameterTypes) {
 		return nil, ErrReplicatedReadReuseUnsupported
@@ -300,10 +335,58 @@ func (a *ReplicatedApply) AcquireReplicatedDataRead(
 	if cache == nil {
 		return nil, ErrReplicatedApplyClosed
 	}
-	slot, lease, err := cache.reserve(key)
+	slot, lease, err := cache.reserveInto(key, dst)
 	if err != nil {
 		return nil, err
 	}
+	if lease != nil {
+		if bindErr := a.bindWarmDataReadSlot(ctx, cache, slot, lease, cut, key, options); bindErr != nil {
+			_ = cache.finish(lease, bindErr)
+			return nil, bindErr
+		}
+		return lease, nil
+	}
+	return a.acquireReplicatedDataReadCold(
+		ctx, cache, slot, cut, text, parameterTypes, key, options, dst,
+	)
+}
+
+func (a *ReplicatedApply) bindWarmDataReadSlot(
+	ctx context.Context,
+	cache *replicatedReadReuseCache,
+	slot *replicatedReadReuseSlot,
+	lease *ReplicatedReadLease,
+	cut *replicatedstate.DataReadCut,
+	key replicatedReadReuseKey,
+	options query.ExecOptions,
+) error {
+	defer retireReplicatedReadLeaseOnPanic(cache, slot, lease)
+	reader, constructErr := a.newDataReadSessionInto(
+		ctx, cut, options, slot.reader,
+	)
+	if constructErr != nil {
+		return constructErr
+	}
+	if reader != slot.reader {
+		return ErrReplicatedReadReuseUnsupported
+	}
+	if _, bindErr := a.bindReplicatedReadReuseKey(key, slot.prepared); bindErr != nil {
+		return bindErr
+	}
+	return nil
+}
+
+func (a *ReplicatedApply) acquireReplicatedDataReadCold(
+	ctx context.Context,
+	cache *replicatedReadReuseCache,
+	slot *replicatedReadReuseSlot,
+	cut *replicatedstate.DataReadCut,
+	text string,
+	parameterTypes []ParamType,
+	key replicatedReadReuseKey,
+	options query.ExecOptions,
+	dst *ReplicatedReadLease,
+) (*ReplicatedReadLease, error) {
 	var pendingReader *ReplicatedReadSession
 	defer func() {
 		if cause := recover(); cause != nil {
@@ -315,24 +398,6 @@ func (a *ReplicatedApply) AcquireReplicatedDataRead(
 			panic(cause)
 		}
 	}()
-	if lease != nil {
-		reader, constructErr := a.newDataReadSessionInto(
-			ctx, cut, options, slot.reader,
-		)
-		if constructErr != nil {
-			_ = cache.finish(lease, constructErr)
-			return nil, constructErr
-		}
-		if reader != slot.reader {
-			_ = cache.finish(lease, ErrReplicatedReadLeaseClosed)
-			return nil, ErrReplicatedReadReuseUnsupported
-		}
-		if _, bindErr := a.bindReplicatedReadReuseKey(key, slot.prepared); bindErr != nil {
-			_ = cache.finish(lease, bindErr)
-			return nil, bindErr
-		}
-		return lease, nil
-	}
 
 	reader, err := a.newDataReadSessionInto(ctx, cut, options, nil)
 	if err != nil {
@@ -358,7 +423,7 @@ func (a *ReplicatedApply) AcquireReplicatedDataRead(
 			cache.cancelReservation(slot)
 			return nil, err
 		}
-		return cache.leaseFor(slot), nil
+		return cache.leaseForInto(slot, dst), nil
 	}
 	key, err = a.bindReplicatedReadReuseKey(key, prepared)
 	if err != nil {
@@ -372,15 +437,14 @@ func (a *ReplicatedApply) AcquireReplicatedDataRead(
 			cache.cancelReservation(slot)
 			return nil, installErr
 		}
-		return cache.leaseFor(slot), nil
+		return cache.leaseForInto(slot, dst), nil
 	}
 	if err := cache.install(slot, key, reader, prepared, true); err != nil {
 		_ = reader.Close()
 		cache.cancelReservation(slot)
 		return nil, err
 	}
-	lease = cache.leaseFor(slot)
-	return lease, nil
+	return cache.leaseForInto(slot, dst), nil
 }
 
 // AcquireReplicatedPointRead is the point-read counterpart. Point bytes are
@@ -398,7 +462,7 @@ func (a *ReplicatedApply) AcquireReplicatedPointRead(
 	options query.ExecOptions,
 ) (*ReplicatedReadLease, error) {
 	return a.acquireReplicatedPointRead(ctx, relation, keyBytes, found, raw, primaryPath,
-		text, parameterTypes, partialAggregate, options, nil, false)
+		text, parameterTypes, partialAggregate, options, nil, false, [32]byte{}, false)
 }
 
 // AcquireReplicatedPointReadInto uses caller-owned lease storage. dst must be
@@ -413,7 +477,7 @@ func (a *ReplicatedApply) AcquireReplicatedPointReadInto(ctx context.Context,
 		return ErrReplicatedReadLeaseClosed
 	}
 	_, err := a.acquireReplicatedPointRead(ctx, relation, keyBytes, found, raw, primaryPath,
-		text, parameterTypes, partialAggregate, options, dst, false)
+		text, parameterTypes, partialAggregate, options, dst, false, [32]byte{}, false)
 	return err
 }
 
@@ -441,14 +505,14 @@ func (a *ReplicatedApply) AcquireReplicatedTrustedPointReadInto(ctx context.Cont
 		return ErrReplicatedApplyMismatch
 	}
 	_, err = a.acquireReplicatedPointRead(ctx, relation, keyBytes, point.Found, point.Value, primaryPath,
-		text, parameterTypes, partialAggregate, options, dst, true, manifest)
+		text, parameterTypes, partialAggregate, options, dst, true, manifest, true)
 	return err
 }
 
 func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
 	relation replication.RelationID, keyBytes []byte, found bool, raw, primaryPath []byte,
 	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
-	dst *ReplicatedReadLease, trustedPoint bool, knownManifest ...[32]byte,
+	dst *ReplicatedReadLease, trustedPoint bool, knownManifest [32]byte, hasManifest bool,
 ) (*ReplicatedReadLease, error) {
 	if partialAggregate || !replicatedReadReuseTextBound(text) ||
 		!replicatedReadReuseParamTypesBound(parameterTypes) ||
@@ -456,8 +520,8 @@ func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
 		return nil, ErrReplicatedReadReuseUnsupported
 	}
 	var manifest [32]byte
-	if len(knownManifest) > 0 {
-		manifest = knownManifest[0]
+	if hasManifest {
+		manifest = knownManifest
 	}
 	key, err := a.readReuseKey(
 		relation, byteview.String(primaryPath), text, parameterTypes, manifest,
@@ -473,6 +537,62 @@ func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	if lease != nil {
+		if bindErr := a.bindWarmPointReadSlot(
+			ctx, cache, slot, lease, relation, keyBytes, found,
+			raw, primaryPath, key, options, trustedPoint,
+		); bindErr != nil {
+			_ = cache.finish(lease, bindErr)
+			return nil, bindErr
+		}
+		return lease, nil
+	}
+	return a.acquireReplicatedPointReadCold(
+		ctx, cache, slot, relation, keyBytes, found, raw,
+		primaryPath, text, parameterTypes, key, options, dst,
+	)
+}
+
+func (a *ReplicatedApply) bindWarmPointReadSlot(
+	ctx context.Context,
+	cache *replicatedReadReuseCache,
+	slot *replicatedReadReuseSlot,
+	lease *ReplicatedReadLease,
+	relation replication.RelationID,
+	keyBytes []byte,
+	found bool,
+	raw, primaryPath []byte,
+	key replicatedReadReuseKey,
+	options query.ExecOptions,
+	trustedPoint bool,
+) error {
+	defer retireReplicatedReadLeaseOnPanic(cache, slot, lease)
+	if constructErr := a.bindPointExecutionChecked(
+		ctx, relation, keyBytes, found, raw, primaryPath,
+		options, slot.reader, trustedPoint,
+	); constructErr != nil {
+		return constructErr
+	}
+	if _, bindErr := a.bindReplicatedReadReuseKey(key, slot.prepared); bindErr != nil {
+		return bindErr
+	}
+	return nil
+}
+
+func (a *ReplicatedApply) acquireReplicatedPointReadCold(
+	ctx context.Context,
+	cache *replicatedReadReuseCache,
+	slot *replicatedReadReuseSlot,
+	relation replication.RelationID,
+	keyBytes []byte,
+	found bool,
+	raw, primaryPath []byte,
+	text string,
+	parameterTypes []ParamType,
+	key replicatedReadReuseKey,
+	options query.ExecOptions,
+	dst *ReplicatedReadLease,
+) (*ReplicatedReadLease, error) {
 	var pendingReader *ReplicatedReadSession
 	defer func() {
 		if cause := recover(); cause != nil {
@@ -484,18 +604,6 @@ func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
 			panic(cause)
 		}
 	}()
-	if lease != nil {
-		constructErr := a.bindPointExecutionChecked(ctx, relation, keyBytes, found, raw, primaryPath, options, slot.reader, trustedPoint)
-		if constructErr != nil {
-			_ = cache.finish(lease, constructErr)
-			return nil, constructErr
-		}
-		if _, bindErr := a.bindReplicatedReadReuseKey(key, slot.prepared); bindErr != nil {
-			_ = cache.finish(lease, bindErr)
-			return nil, bindErr
-		}
-		return lease, nil
-	}
 
 	reader, err := a.newPointReadSessionInto(
 		ctx, relation, keyBytes, found, raw, primaryPath, options, nil,
@@ -532,8 +640,7 @@ func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
 		cache.cancelReservation(slot)
 		return nil, err
 	}
-	lease = cache.leaseForInto(slot, dst)
-	return lease, nil
+	return cache.leaseForInto(slot, dst), nil
 }
 
 func setReadPreparationCancellation(parser *sqlast.Parser, ctx context.Context, cancel *query.CancelFlag) {
@@ -709,10 +816,67 @@ func (c *replicatedReadReuseCache) cancelReservation(
 	c.mu.Unlock()
 }
 
+func (c *replicatedReadReuseCache) retireAndClose(slot *replicatedReadReuseSlot) {
+	closeReplicatedReadSlot(c.retire(slot))
+}
+
+func retireReplicatedReadSlotOnPanic(c *replicatedReadReuseCache, slot *replicatedReadReuseSlot) {
+	if cause := recover(); cause != nil {
+		closeReplicatedReadSlot(c.retire(slot))
+		panic(cause)
+	}
+}
+
+func retireReplicatedReadLeaseOnPanic(
+	c *replicatedReadReuseCache,
+	slot *replicatedReadReuseSlot,
+	lease *ReplicatedReadLease,
+) {
+	if cause := recover(); cause != nil {
+		if lease != nil {
+			lease.slot = nil
+			lease.cache = nil
+		}
+		closeReplicatedReadSlot(c.retire(slot))
+		panic(cause)
+	}
+}
+
+func (c *replicatedReadReuseCache) detachAndMeasureSlot(
+	slot *replicatedReadReuseSlot,
+) (retained int64, keep bool, err error) {
+	defer retireReplicatedReadSlotOnPanic(c, slot)
+	if reader := slot.reader; reader != nil && reader.session.current != nil {
+		err = reader.session.current.Close()
+	}
+	if slot.reader != nil && slot.reader.conn.open {
+		err = errors.Join(err, ErrCursorOpen)
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if !slot.cacheable {
+		return 0, false, nil
+	}
+	if detachErr := detachReplicatedReadSlot(slot); detachErr != nil {
+		if errors.Is(detachErr, ErrReplicatedReadReuseUnsupported) {
+			// A stricter reset helper may decline an otherwise valid SQL read.
+			// Retention eligibility must never turn successful SQL into an error.
+			return 0, false, nil
+		}
+		return 0, false, detachErr
+	}
+	retained, ok := retainedReplicatedReadSlotBytes(slot)
+	if !ok || retained > replicatedReadReuseMaxBytes {
+		return 0, false, nil
+	}
+	return retained, true, nil
+}
+
 func (c *replicatedReadReuseCache) finish(
 	lease *ReplicatedReadLease,
 	executionErr error,
-) (err error) {
+) error {
 	if lease == nil || lease.cache != c || lease.slot == nil {
 		return nil
 	}
@@ -725,48 +889,14 @@ func (c *replicatedReadReuseCache) finish(
 	c.liveGen[idx].Store(0)
 	lease.slot = nil
 	lease.cache = nil
-	settled := false
-	retire := func() {
-		reader := c.retire(slot)
-		settled = true
-		closeReplicatedReadSlot(reader)
-	}
-	defer func() {
-		if !settled {
-			retire()
-		}
-	}()
-
-	if executionErr == nil {
-		if reader := slot.reader; reader != nil && reader.session.current != nil {
-			executionErr = reader.session.current.Close()
-		}
-		if slot.reader != nil && slot.reader.conn.open {
-			executionErr = errors.Join(executionErr, ErrCursorOpen)
-		}
-	}
-	if executionErr == nil && !slot.cacheable {
-		retire()
-		return nil
-	}
-	if executionErr == nil {
-		executionErr = detachReplicatedReadSlot(slot)
-		if errors.Is(executionErr, ErrReplicatedReadReuseUnsupported) {
-			// A stricter reset helper may decline an otherwise valid SQL read.
-			// Retention eligibility must never turn successful SQL into an error.
-			retire()
-			return nil
-		}
-	}
-
 	if executionErr != nil {
-		retire()
+		c.retireAndClose(slot)
 		return executionErr
 	}
-	retained, ok := retainedReplicatedReadSlotBytes(slot)
-	if !ok || retained > replicatedReadReuseMaxBytes {
-		retire()
-		return nil
+	retained, keep, detachErr := c.detachAndMeasureSlot(slot)
+	if !keep {
+		c.retireAndClose(slot)
+		return detachErr
 	}
 	// Lock-free fast return: when retained bytes are unchanged (steady state)
 	// and the cache is open, park the slot directly without acquiring c.mu.
@@ -776,17 +906,15 @@ func (c *replicatedReadReuseCache) finish(
 		slot.active = false
 		c.slotState[idx].v.Store(readReuseSlotParked)
 		if c.closedAtomic.Load() && c.slotState[idx].v.CompareAndSwap(readReuseSlotParked, readReuseSlotActive) {
-			retire()
-			return nil
+			c.retireAndClose(slot)
 		}
-		settled = true
 		return nil
 	}
 	c.mu.Lock()
 	if c.closed || !slot.active || slot.lease != lease || slot.generation != gen ||
 		c.retained-slot.retainedByte > replicatedReadReuseMaxBytes-retained {
 		c.mu.Unlock()
-		retire()
+		c.retireAndClose(slot)
 		return nil
 	}
 	c.retained += retained - slot.retainedByte
@@ -794,7 +922,6 @@ func (c *replicatedReadReuseCache) finish(
 	slot.lease = nil
 	slot.active = false
 	c.slotState[idx].v.Store(readReuseSlotParked)
-	settled = true
 	c.mu.Unlock()
 	return nil
 }
@@ -841,35 +968,38 @@ func retainedReplicatedReadSlotBytes(
 		return 0, false
 	}
 	retained += fixed
-	add := func(value int64) bool {
-		if value < 0 || retained > math.MaxInt64-value {
-			return false
-		}
-		retained += value
-		return true
-	}
-	if !add(slot.reader.conn.exec.ReadReuseCapacityBytes()) {
+	if !addRetainedBytes(&retained, slot.reader.conn.exec.ReadReuseCapacityBytes()) {
 		return 0, false
 	}
-	if !add(slot.reader.pointProof.retainedBytes()) {
+	if !addRetainedBytes(&retained, slot.reader.pointProof.retainedBytes()) {
 		return 0, false
 	}
-	if !add(int64(cap(slot.reader.pointExecution.key)) + int64(cap(slot.reader.pointExecution.raw))) {
+	if !addRetainedBytes(&retained, int64(cap(slot.reader.pointExecution.key))+int64(cap(slot.reader.pointExecution.raw))) {
 		return 0, false
 	}
-	if !add(int64(cap(slot.reader.conn.args)) * int64(unsafe.Sizeof(any(nil)))) {
+	if !addRetainedBytes(&retained, int64(cap(slot.reader.conn.args))*int64(unsafe.Sizeof(any(nil)))) {
 		return 0, false
 	}
-	if !add(int64(len(slot.key.sql))) || !add(int64(len(slot.key.primaryPath))) {
+	if !addRetainedBytes(&retained, int64(len(slot.key.sql))) || !addRetainedBytes(&retained, int64(len(slot.key.primaryPath))) {
 		return 0, false
 	}
-	paramBytes, overflow := boundedCapacityBytes(
-		cap(slot.key.paramTypes), unsafe.Sizeof(ParamType(0)),
-	)
-	if overflow || !add(paramBytes) {
+	if !addRetainedCapacityBytes(&retained, cap(slot.key.paramTypes), unsafe.Sizeof(ParamType(0))) {
 		return 0, false
 	}
 	return retained, true
+}
+
+func addRetainedBytes(total *int64, value int64) bool {
+	if value < 0 || *total > math.MaxInt64-value {
+		return false
+	}
+	*total += value
+	return true
+}
+
+func addRetainedCapacityBytes(total *int64, count int, element uintptr) bool {
+	bytes, overflow := boundedCapacityBytes(count, element)
+	return !overflow && addRetainedBytes(total, bytes)
 }
 
 func (c *replicatedReadReuseCache) detachSlotLocked(
@@ -1215,10 +1345,11 @@ func (s *stmt) resetReadForReuse() error {
 	if !ok {
 		return ErrReplicatedReadReuseUnsupported
 	}
-	if s.primaryRange != nil {
+	if s.primaryRange != nil && !s.primaryRangePathOwned {
 		// The program originally borrows a catalog primary-path string. Its
 		// idle copy must own only these bytes, not a larger catalog source.
 		s.primaryRange.path = strings.Clone(s.primaryRange.path)
+		s.primaryRangePathOwned = true
 	}
 	s.reuseRetainedBytes = queryBytes
 	s.closed = false
@@ -1241,32 +1372,19 @@ func (s *stmt) readReuseRetainedBytes() (int64, bool) {
 		return 0, false
 	}
 	total := parserBytes + queryBytes
-	add := func(value int64) bool {
-		if value < 0 || total > math.MaxInt64-value {
-			return false
-		}
-		total += value
-		return true
-	}
-	addCapacity := func(count int, element uintptr) bool {
-		bytes, overflow := boundedCapacityBytes(count, element)
-		return !overflow && add(bytes)
-	}
-	if !add(int64(unsafe.Sizeof(*s))) || !add(int64(unsafe.Sizeof(*s.tree))) ||
-		!add(int64(len(s.text))) || !add(int64(len(s.pointPath))) ||
-		!addCapacity(cap(s.paramKinds), unsafe.Sizeof(ParamKind(0))) ||
-		!addCapacity(cap(s.paramTypes), unsafe.Sizeof(ParamType(0))) ||
-		!addCapacity(cap(s.paramPositions), unsafe.Sizeof(int(0))) ||
-		!addCapacity(cap(s.paramTypePositions), unsafe.Sizeof(int(0))) ||
-		!addCapacity(cap(s.paramTypeTargetDefaults), unsafe.Sizeof(bool(false))) {
+	if !addRetainedBytes(&total, int64(unsafe.Sizeof(*s))) || !addRetainedBytes(&total, int64(unsafe.Sizeof(*s.tree))) ||
+		!addRetainedBytes(&total, int64(len(s.text))) || !addRetainedBytes(&total, int64(len(s.pointPath))) ||
+		!addRetainedCapacityBytes(&total, cap(s.paramKinds), unsafe.Sizeof(ParamKind(0))) ||
+		!addRetainedCapacityBytes(&total, cap(s.paramTypes), unsafe.Sizeof(ParamType(0))) ||
+		!addRetainedCapacityBytes(&total, cap(s.paramPositions), unsafe.Sizeof(int(0))) ||
+		!addRetainedCapacityBytes(&total, cap(s.paramTypePositions), unsafe.Sizeof(int(0))) ||
+		!addRetainedCapacityBytes(&total, cap(s.paramTypeTargetDefaults), unsafe.Sizeof(bool(false))) {
 		return 0, false
 	}
 	if s.primaryRange != nil {
-		termsBytes, overflow := boundedCapacityBytes(
-			cap(s.primaryRange.terms), unsafe.Sizeof(primaryRangeTerm{}),
-		)
-		if overflow || !add(int64(unsafe.Sizeof(*s.primaryRange))) ||
-			!add(termsBytes) || !add(int64(len(s.primaryRange.path))) {
+		if !addRetainedBytes(&total, int64(unsafe.Sizeof(*s.primaryRange))) ||
+			!addRetainedCapacityBytes(&total, cap(s.primaryRange.terms), unsafe.Sizeof(primaryRangeTerm{})) ||
+			!addRetainedBytes(&total, int64(len(s.primaryRange.path))) {
 			return 0, false
 		}
 	}
@@ -1314,7 +1432,7 @@ func (c *conn) resetForReadReuse() error {
 	// Preserve bounded, scrubbed result/scalar arrays. Snapshots, plans and
 	// cancellation pointers are released by the executor reset.
 	c.exec.ResetReadForReuse(replicatedReadReuseResultBytes)
-	err = errors.Join(err, c.joinSnapshot.Close(), c.insertSnapshot.Close())
+	err = errors.Join(err, c.joinSnapshot.Close(), c.insertSnapshot.Close(), c.querySnap.Close(), c.columnarSnap.Close())
 	clear(c.args[:cap(c.args)])
 	if cap(c.args) > replicatedReadReuseMaxParams {
 		c.args = nil
@@ -1337,6 +1455,11 @@ func (c *conn) resetForReadReuse() error {
 	c.joinCatalog = nil
 	c.joinSnapshot = durable.DatabaseSnapshot{}
 	c.insertSnapshot = durable.Snapshot{}
+	c.querySnap = durable.Snapshot{}
+	c.querySnapInUse = false
+	c.columnarSnap = durable.Snapshot{}
+	c.colKeys = nil
+	c.colDocs = nil
 	c.rowset = rows{closed: true}
 	c.tx = nil
 	c.routing = nil

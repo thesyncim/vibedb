@@ -210,6 +210,81 @@ type result struct{ affected int64 }
 
 var _ sqldriver.Result = result{}
 
+var cachedAffectedResults = [65]sqldriver.Result{
+	0:  result{affected: 0},
+	1:  result{affected: 1},
+	2:  result{affected: 2},
+	3:  result{affected: 3},
+	4:  result{affected: 4},
+	5:  result{affected: 5},
+	6:  result{affected: 6},
+	7:  result{affected: 7},
+	8:  result{affected: 8},
+	9:  result{affected: 9},
+	10: result{affected: 10},
+	11: result{affected: 11},
+	12: result{affected: 12},
+	13: result{affected: 13},
+	14: result{affected: 14},
+	15: result{affected: 15},
+	16: result{affected: 16},
+	17: result{affected: 17},
+	18: result{affected: 18},
+	19: result{affected: 19},
+	20: result{affected: 20},
+	21: result{affected: 21},
+	22: result{affected: 22},
+	23: result{affected: 23},
+	24: result{affected: 24},
+	25: result{affected: 25},
+	26: result{affected: 26},
+	27: result{affected: 27},
+	28: result{affected: 28},
+	29: result{affected: 29},
+	30: result{affected: 30},
+	31: result{affected: 31},
+	32: result{affected: 32},
+	33: result{affected: 33},
+	34: result{affected: 34},
+	35: result{affected: 35},
+	36: result{affected: 36},
+	37: result{affected: 37},
+	38: result{affected: 38},
+	39: result{affected: 39},
+	40: result{affected: 40},
+	41: result{affected: 41},
+	42: result{affected: 42},
+	43: result{affected: 43},
+	44: result{affected: 44},
+	45: result{affected: 45},
+	46: result{affected: 46},
+	47: result{affected: 47},
+	48: result{affected: 48},
+	49: result{affected: 49},
+	50: result{affected: 50},
+	51: result{affected: 51},
+	52: result{affected: 52},
+	53: result{affected: 53},
+	54: result{affected: 54},
+	55: result{affected: 55},
+	56: result{affected: 56},
+	57: result{affected: 57},
+	58: result{affected: 58},
+	59: result{affected: 59},
+	60: result{affected: 60},
+	61: result{affected: 61},
+	62: result{affected: 62},
+	63: result{affected: 63},
+	64: result{affected: 64},
+}
+
+func affectedResult(n int64) sqldriver.Result {
+	if n >= 0 && n < int64(len(cachedAffectedResults)) {
+		return cachedAffectedResults[n]
+	}
+	return result{affected: n}
+}
+
 func (result) LastInsertId() (int64, error) { return 0, errNoLastInsertID }
 func (r result) RowsAffected() (int64, error) {
 	return r.affected, nil
@@ -1272,6 +1347,30 @@ func (d *database) createIndexLockedContext(
 	return result{}, nil
 }
 
+func insertConflictTargetMatchesPrimary(insert *sqlast.InsertStmt, meta *tableMeta) bool {
+	if insert.ConflictTarget == nil && len(insert.ConflictTargets) == 0 {
+		return true
+	}
+	if meta == nil || len(meta.PrimaryKeys) > 1 {
+		return false
+	}
+	target := insert.ConflictTarget
+	if len(insert.ConflictTargets) == 1 {
+		target = insert.ConflictTargets[0]
+	} else if len(insert.ConflictTargets) > 1 || target == nil {
+		return false
+	}
+	pk := meta.PrimaryKey
+	if len(meta.PrimaryKeys) == 1 {
+		pk = meta.PrimaryKeys[0]
+	}
+	if pk == "" {
+		return false
+	}
+	var scratch [256]byte
+	return string(target.AppendPointer(scratch[:0])) == pk
+}
+
 func (c *conn) insertLocked(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -1282,9 +1381,13 @@ func (c *conn) insertLocked(
 	returned *query.Cursor,
 ) (sqldriver.Result, error) {
 	tree := statement.Tree().Insert
-	targetUniqueIdx, err := resolveInsertConflictTarget(statement.SQL(), tree, t.meta)
-	if err != nil {
-		return nil, err
+	var targetUniqueIdx *indexMeta
+	if !insertConflictTargetMatchesPrimary(tree, t.meta) {
+		var targetErr error
+		targetUniqueIdx, targetErr = resolveInsertConflictTarget(statement.SQL(), tree, t.meta)
+		if targetErr != nil {
+			return nil, targetErr
+		}
 	}
 	limits, err := tableMutationLimits(t)
 	if err != nil {
@@ -1339,34 +1442,41 @@ func (c *conn) insertLocked(
 	// branch it takes. Besides matching SQL constraint order, this lets routing
 	// preflight the authored INSERT batch rather than a set of post-images whose
 	// conflict updates could conceal a cross-shard candidate.
-	candidates := make([]seedDocument, 0, len(tree.Rows))
+	clear(c.insertSeeds)
+	c.insertSeeds = c.insertSeeds[:0]
+	useSeen := len(tree.Rows) > 1
+	dropSeen := len(tree.Rows) > maxRetainedInsertSeen
 	var seen map[string]struct{}
-	if len(tree.Rows) > 1 {
-		seen = make(map[string]struct{}, len(tree.Rows))
+	if useSeen {
+		if c.insertSeen == nil {
+			c.insertSeen = make(map[string]struct{}, len(tree.Rows))
+		} else {
+			clear(c.insertSeen)
+		}
+		seen = c.insertSeen
 	}
 	candidateBytes := 0
 	cancellable := contextCanCancel(ctx)
-	var flatBuf []byte
 	var flatBufPtr *[]byte
 	if returning == nil {
-		flatBuf = c.flatInsertBuf[:0]
-		flatBufPtr = &flatBuf
-		defer func() {
-			if cap(flatBuf) > maxRetainedFlatInsertBuf {
-				c.flatInsertBuf = nil
-			} else {
-				c.flatInsertBuf = flatBuf[:0]
-			}
-		}()
+		c.flatInsertBuf = c.flatInsertBuf[:0]
+		flatBufPtr = &c.flatInsertBuf
 	}
+	var keyBufPtr *[]byte
+	if len(t.primaries) <= 1 {
+		c.insertKeyRaw = c.insertKeyRaw[:0]
+		keyBufPtr = &c.insertKeyRaw
+	}
+	defer c.resetInsertScratch(returning == nil, useSeen, dropSeen)
 	for i := range tree.Rows {
 		if cancellable {
 			if err := contextCheckpoint(ctx); err != nil {
 				return nil, err
 			}
 		}
-		document, key, err := resolveInsertRowInto(
+		document, key, err := resolveInsertRowIntoWithKeyBuf(
 			flatBufPtr,
+			keyBufPtr,
 			statement, tree, &tree.Rows[i], args,
 			t.meta, t.primary, limits, &c.seqSession,
 			c.argsRawValidated,
@@ -1386,28 +1496,25 @@ func (c *conn) insertLocked(
 			); err != nil {
 				return nil, err
 			}
-			if err := validateCheckConstraints(t.meta, document); err != nil {
-				return nil, err
-			}
-		}
-		if _, duplicate := seen[key]; duplicate {
-			if targetUniqueIdx == nil {
-				if tree.OnConflictDoNothing {
-					continue
-				}
-				if conflictUpdate != nil {
-					return nil, fmt.Errorf(
-						"%w: candidate key %q appears twice in one VALUES batch",
-						ErrUpsertCardinality, key,
-					)
-				}
-			}
-			return nil, fmt.Errorf(
-				"%w: %q appears twice in one VALUES batch",
-				ErrDuplicatePrimaryKey, key,
-			)
 		}
 		if seen != nil {
+			if _, duplicate := seen[key]; duplicate {
+				if targetUniqueIdx == nil {
+					if tree.OnConflictDoNothing {
+						continue
+					}
+					if conflictUpdate != nil {
+						return nil, fmt.Errorf(
+							"%w: candidate key %q appears twice in one VALUES batch",
+							ErrUpsertCardinality, key,
+						)
+					}
+				}
+				return nil, fmt.Errorf(
+					"%w: %q appears twice in one VALUES batch",
+					ErrDuplicatePrimaryKey, key,
+				)
+			}
 			seen[key] = struct{}{}
 		}
 		if len(key) > maxInsertBytes-candidateBytes ||
@@ -1418,30 +1525,30 @@ func (c *conn) insertLocked(
 			)
 		}
 		candidateBytes += len(key) + len(document)
-		candidates = append(candidates, seedDocument{key: key, document: document})
+		c.insertSeeds = append(c.insertSeeds, seedDocument{key: key, document: document})
 	}
-	if err := c.routeInsertSeeds(tree.Table, candidates); err != nil {
+	if err := c.routeInsertSeeds(tree.Table, c.insertSeeds); err != nil {
 		return nil, err
 	}
 
-	seeds := candidates
+	seeds := c.insertSeeds
 	if targetUniqueIdx != nil {
 		seeds, err = c.resolveUniqueConflictCandidatesLocked(
-			ctx, statement, args, t, targetUniqueIdx, candidates, limits,
+			ctx, statement, args, t, targetUniqueIdx, c.insertSeeds, limits,
 		)
 		if err != nil {
 			return nil, err
 		}
 	} else if tree.HasConflictAction() && t.collection != nil {
-		snapshot, snapshotErr := t.collection.Snapshot()
-		if snapshotErr != nil {
+		if snapshotErr := t.collection.SnapshotInto(&c.insertSnapshot); snapshotErr != nil {
 			return nil, snapshotErr
 		}
-		defer snapshot.Close()
+		defer c.insertSnapshot.Close()
 
+		candidates := c.insertSeeds
 		seeds = candidates[:0]
-		scratch := c.pointRaw[:0]
-		defer func() { c.pointRaw = scratch[:0] }()
+		c.pointRaw = c.pointRaw[:0]
+		defer c.resetPointRaw()
 		stagedBytes := 0
 		for i := range candidates {
 			if cancellable {
@@ -1451,9 +1558,13 @@ func (c *conn) insertLocked(
 			}
 			candidate := candidates[i]
 			var found bool
-			scratch, found, err = snapshotAppendRawForTable(
-				t, snapshot, scratch[:0], byteview.Bytes(candidate.key),
-			)
+			if tree.OnConflictDoNothing && !t.isColumnar() {
+				found, err = c.insertSnapshot.ContainsKey(byteview.Bytes(candidate.key))
+			} else {
+				c.pointRaw, found, err = snapshotAppendRawForTable(
+					t, &c.insertSnapshot, c.pointRaw[:0], byteview.Bytes(candidate.key),
+				)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1463,7 +1574,7 @@ func (c *conn) insertLocked(
 			finalDocument := candidate.document
 			if found && conflictUpdate != nil {
 				var matched bool
-				finalDocument, matched, err = materializeConflictUpdateWithMeta(statement, &c.exec, scratch, candidate.document, args, limits.MaxDocumentBytes, t.meta, &c.seqSession)
+				finalDocument, matched, err = materializeConflictUpdateWithMeta(statement, &c.exec, c.pointRaw, candidate.document, args, limits.MaxDocumentBytes, t.meta, &c.seqSession)
 				if err != nil {
 					return nil, err
 				}
@@ -1488,7 +1599,7 @@ func (c *conn) insertLocked(
 				// tables. The explicit check preserves that invariant if placement
 				// grows beyond the present single-path key contract.
 				if err := c.checkUpsertShardKeyImmutable(
-					tree.Table, scratch, finalDocument,
+					tree.Table, c.pointRaw, finalDocument,
 				); err != nil {
 					return nil, err
 				}
@@ -1515,6 +1626,7 @@ func (c *conn) insertLocked(
 			})
 			stagedBytes += len(candidate.key) + len(finalDocument)
 		}
+		_ = c.insertSnapshot.Close()
 	}
 	if err := validateTableUniquePostimages(ctx, t, seeds, nil); err != nil {
 		return nil, err
@@ -1551,7 +1663,7 @@ func (c *conn) insertLocked(
 			if fkErr != nil {
 				return nil, fkErr
 			}
-			return result{affected: int64(len(seeds))}, nil
+			return affectedResult(int64(len(seeds))), nil
 		}
 	}
 	if t.collection == nil {
@@ -1569,7 +1681,7 @@ func (c *conn) insertLocked(
 		if err != nil {
 			return nil, err
 		}
-		return result{affected: int64(len(seeds))}, nil
+		return affectedResult(int64(len(seeds))), nil
 	}
 	if !tree.HasConflictAction() {
 		if err := c.rejectExistingSeedsForTable(ctx, t, seeds); err != nil {
@@ -1587,7 +1699,7 @@ func (c *conn) insertLocked(
 	if err != nil {
 		return nil, err
 	}
-	return result{affected: int64(len(seeds))}, nil
+	return affectedResult(int64(len(seeds))), nil
 }
 
 // insertSelectLocked is the two-phase INSERT ... SELECT executor. The source
@@ -1636,9 +1748,18 @@ func (c *conn) insertSelectLocked(
 		clear(c.insertSeen)
 	}
 	defer func() {
-		clear(seeds)
-		c.insertSeeds = seeds[:0]
-		clear(c.insertSeen)
+		if cap(seeds) > maxRetainedInsertSeeds {
+			c.insertSeeds = nil
+		} else {
+			clear(seeds)
+			c.insertSeeds = seeds[:0]
+		}
+		if len(c.insertSeen) > maxRetainedInsertSeen {
+			c.insertSeen = nil
+		} else {
+			clear(c.insertSeen)
+		}
+		c.resetInsertKeyRaw()
 	}()
 	c.pointDocs.Reset()
 	conflictScratch := c.pointRaw[:0]
@@ -2131,7 +2252,72 @@ func putSeedsAtomic(collection *durable.Collection, seeds []seedDocument) error 
 	}))
 }
 
-const maxRetainedFlatInsertBuf = 256 << 10
+const (
+	maxRetainedFlatInsertBuf = 256 << 10
+	maxRetainedInsertSeeds   = 256
+	maxRetainedInsertSeen    = 256
+	maxRetainedColScratch    = 256
+)
+
+func (c *conn) resetInsertSeeds() {
+	if cap(c.insertSeeds) > maxRetainedInsertSeeds {
+		c.insertSeeds = nil
+		return
+	}
+	clear(c.insertSeeds)
+	c.insertSeeds = c.insertSeeds[:0]
+}
+
+func (c *conn) resetInsertKeyRaw() {
+	if cap(c.insertKeyRaw) > maxRetainedFlatInsertBuf {
+		c.insertKeyRaw = nil
+	} else {
+		c.insertKeyRaw = c.insertKeyRaw[:0]
+	}
+}
+
+func (c *conn) resetInsertScratch(resetFlatBuf, resetSeen, dropSeen bool) {
+	c.resetInsertSeeds()
+	c.resetInsertKeyRaw()
+	if resetFlatBuf {
+		if cap(c.flatInsertBuf) > maxRetainedFlatInsertBuf {
+			c.flatInsertBuf = nil
+		} else {
+			c.flatInsertBuf = c.flatInsertBuf[:0]
+		}
+	}
+	if resetSeen && c.insertSeen != nil {
+		if dropSeen || len(c.insertSeen) > maxRetainedInsertSeen {
+			c.insertSeen = nil
+		} else {
+			clear(c.insertSeen)
+		}
+	}
+}
+
+func (c *conn) resetPointRaw() {
+	c.pointRaw = c.pointRaw[:0]
+}
+
+func (c *conn) resetColScratch() {
+	if cap(c.colKeys) > maxRetainedColScratch {
+		c.colKeys = nil
+	} else {
+		clear(c.colKeys)
+		c.colKeys = c.colKeys[:0]
+	}
+	if cap(c.colDocs) > maxRetainedColScratch {
+		c.colDocs = nil
+	} else {
+		clear(c.colDocs)
+		c.colDocs = c.colDocs[:0]
+	}
+}
+
+func (c *conn) tableHasUpdateForeignKeysLocked(tableName string, t *table) bool {
+	return (t.meta != nil && len(t.meta.ForeignKeys) > 0) ||
+		c.db.hasReferencingForeignKeysLocked(tableName)
+}
 
 func resolveInsertRow(
 	statement *query.DMLStatement,
@@ -2148,6 +2334,24 @@ func resolveInsertRow(
 
 func resolveInsertRowInto(
 	bufPtr *[]byte,
+	statement *query.DMLStatement,
+	insert *sqlast.InsertStmt,
+	row *sqlast.InsertRow,
+	args []any,
+	meta *tableMeta,
+	primary vibejson.CompiledPointer,
+	limits durable.Options,
+	seqProvider query.SequenceProvider,
+	rawValidated bool,
+) ([]byte, string, error) {
+	return resolveInsertRowIntoWithKeyBuf(
+		bufPtr, nil, statement, insert, row, args, meta, primary, limits, seqProvider, rawValidated,
+	)
+}
+
+func resolveInsertRowIntoWithKeyBuf(
+	bufPtr *[]byte,
+	keyBufPtr *[]byte,
 	statement *query.DMLStatement,
 	insert *sqlast.InsertStmt,
 	row *sqlast.InsertRow,
@@ -2202,6 +2406,13 @@ func resolveInsertRowInto(
 	}
 	if len(document) > limits.MaxDocumentBytes {
 		return nil, "", durable.ErrDocumentTooLarge
+	}
+	if keyBufPtr != nil {
+		var key string
+		*keyBufPtr, key, err = appendDocumentKey(
+			*keyBufPtr, document, meta.PrimaryKey, primary, limits.MaxKeyBytes,
+		)
+		return document, key, err
 	}
 	key, err := documentKey(
 		document, meta.PrimaryKey, primary, limits.MaxKeyBytes,
@@ -3155,7 +3366,16 @@ func (c *conn) updateLockedReturning(
 	if err != nil {
 		return nil, err
 	}
-	newKey, err := tableDocumentKey(t, document, limits.MaxKeyBytes)
+	var newKey string
+	if len(t.primaries) <= 1 {
+		c.insertKeyRaw = c.insertKeyRaw[:0]
+		defer c.resetInsertKeyRaw()
+		c.insertKeyRaw, newKey, err = appendDocumentKey(
+			c.insertKeyRaw, document, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes,
+		)
+	} else {
+		newKey, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -3167,17 +3387,16 @@ func (c *conn) updateLockedReturning(
 			)
 		}
 	}
+	seedsBuilt := false
 	if tableHasUniqueIndexes(t) {
 		clear(c.insertSeeds)
-		seeds := c.insertSeeds[:0]
-		defer func() {
-			clear(seeds)
-			c.insertSeeds = seeds[:0]
-		}()
+		c.insertSeeds = c.insertSeeds[:0]
+		defer c.resetInsertSeeds()
 		for _, key := range keys {
-			seeds = append(seeds, seedDocument{key: key, document: document})
+			c.insertSeeds = append(c.insertSeeds, seedDocument{key: key, document: document})
 		}
-		if err := validateTableUniquePostimages(ctx, t, seeds, keys); err != nil {
+		seedsBuilt = true
+		if err := validateTableUniquePostimages(ctx, t, c.insertSeeds, keys); err != nil {
 			return nil, err
 		}
 	}
@@ -3203,30 +3422,35 @@ func (c *conn) updateLockedReturning(
 		return nil, err
 	}
 	if t.collection == nil {
-		return result{}, nil
+		return affectedResult(0), nil
 	}
-	if len(keys) != 0 {
-		fkSeeds := make([]seedDocument, len(keys))
-		for i, k := range keys {
-			fkSeeds[i] = seedDocument{key: k, document: document}
+	if len(keys) != 0 && c.tableHasUpdateForeignKeysLocked(statement.Collection(), t) {
+		if !seedsBuilt {
+			clear(c.insertSeeds)
+			c.insertSeeds = c.insertSeeds[:0]
+			defer c.resetInsertSeeds()
+			for _, k := range keys {
+				c.insertSeeds = append(c.insertSeeds, seedDocument{key: k, document: document})
+			}
 		}
-		if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Collection(), t, fkSeeds); handled {
+		if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Collection(), t, c.insertSeeds); handled {
 			if fkErr != nil {
 				return nil, fkErr
 			}
-			return result{affected: int64(len(keys))}, nil
+			return affectedResult(int64(len(keys))), nil
 		}
 	}
 	beforeGeneration := t.collection.Generation()
 	var mutationErr error
 	if t.isColumnar() {
-		colKeys := make([][]byte, len(keys))
-		colDocs := make([][]byte, len(keys))
-		for i, key := range keys {
-			colKeys[i] = byteview.Bytes(key)
-			colDocs[i] = document
+		c.colKeys = c.colKeys[:0]
+		c.colDocs = c.colDocs[:0]
+		defer c.resetColScratch()
+		for _, key := range keys {
+			c.colKeys = append(c.colKeys, byteview.Bytes(key))
+			c.colDocs = append(c.colDocs, document)
 		}
-		mutationErr = putColumnarDocs(t, colKeys, colDocs)
+		mutationErr = putColumnarDocs(t, c.colKeys, c.colDocs)
 	} else {
 		switch len(keys) {
 		case 0:
@@ -3251,7 +3475,7 @@ func (c *conn) updateLockedReturning(
 	if mutationErr != nil {
 		return nil, mapDurableUniqueConstraintError(mutationErr)
 	}
-	return result{affected: int64(len(keys))}, nil
+	return affectedResult(int64(len(keys))), nil
 }
 
 func (c *conn) updateColumnsLockedReturning(
@@ -3295,11 +3519,9 @@ func (c *conn) updateColumnsLockedReturning(
 	}
 
 	clear(c.insertSeeds)
-	seeds := c.insertSeeds[:0]
-	defer func() {
-		clear(seeds)
-		c.insertSeeds = seeds[:0]
-	}()
+	c.insertSeeds = c.insertSeeds[:0]
+	defer c.resetInsertSeeds()
+	defer c.resetInsertKeyRaw()
 	if returning != nil {
 		if returned == nil {
 			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
@@ -3312,14 +3534,13 @@ func (c *conn) updateColumnsLockedReturning(
 				"vibedb: selected UPDATE keys have no materialized collection",
 			)
 		}
-		snapshot, snapshotErr := t.collection.Snapshot()
-		if snapshotErr != nil {
+		if snapshotErr := t.collection.SnapshotInto(&c.insertSnapshot); snapshotErr != nil {
 			return nil, snapshotErr
 		}
-		defer snapshot.Close()
+		defer c.insertSnapshot.Close()
 
-		scratch := c.pointRaw[:0]
-		defer func() { c.pointRaw = scratch[:0] }()
+		c.pointRaw = c.pointRaw[:0]
+		defer c.resetPointRaw()
 		stagedBytes := 0
 		cancellable := contextCanCancel(ctx)
 		for _, key := range keys {
@@ -3329,8 +3550,8 @@ func (c *conn) updateColumnsLockedReturning(
 				}
 			}
 			var found bool
-			scratch, found, err = snapshotAppendRawForTable(
-				t, snapshot, scratch[:0], byteview.Bytes(key),
+			c.pointRaw, found, err = snapshotAppendRawForTable(
+				t, &c.insertSnapshot, c.pointRaw[:0], byteview.Bytes(key),
 			)
 			if err != nil {
 				return nil, err
@@ -3339,7 +3560,7 @@ func (c *conn) updateColumnsLockedReturning(
 				return nil, ErrTransactionConflict
 			}
 			document, err := materializeColumnAssignments(
-				statement, &c.exec, scratch, assignments, args,
+				statement, &c.exec, c.pointRaw, assignments, args,
 				limits.MaxDocumentBytes,
 			)
 			if err != nil {
@@ -3364,7 +3585,14 @@ func (c *conn) updateColumnsLockedReturning(
 			if err := c.routeUpdate(statement, args, document); err != nil {
 				return nil, err
 			}
-			newKey, err := tableDocumentKey(t, document, limits.MaxKeyBytes)
+			var newKey string
+			if len(t.primaries) <= 1 {
+				c.insertKeyRaw, newKey, err = appendDocumentKey(
+					c.insertKeyRaw[:0], document, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes,
+				)
+			} else {
+				newKey, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -3381,7 +3609,7 @@ func (c *conn) updateColumnsLockedReturning(
 					limits.MaxBatchBytes, statement.Collection(), durable.ErrBatchTooLarge,
 				)
 			}
-			seeds = append(seeds, seedDocument{key: key, document: document})
+			c.insertSeeds = append(c.insertSeeds, seedDocument{key: key, document: document})
 			stagedBytes += len(key) + len(document)
 			if returning != nil {
 				if _, err := c.pointDocs.Append(document); err != nil {
@@ -3389,8 +3617,9 @@ func (c *conn) updateColumnsLockedReturning(
 				}
 			}
 		}
+		_ = c.insertSnapshot.Close()
 	}
-	if err := validateTableUniquePostimages(ctx, t, seeds, keys); err != nil {
+	if err := validateTableUniquePostimages(ctx, t, c.insertSeeds, keys); err != nil {
 		return nil, err
 	}
 	if returning != nil {
@@ -3405,17 +3634,17 @@ func (c *conn) updateColumnsLockedReturning(
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	if len(seeds) == 0 {
-		return result{}, nil
+	if len(c.insertSeeds) == 0 {
+		return affectedResult(0), nil
 	}
-	if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Collection(), t, seeds); handled {
+	if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Collection(), t, c.insertSeeds); handled {
 		if fkErr != nil {
 			return nil, fkErr
 		}
-		return result{affected: int64(len(seeds))}, nil
+		return affectedResult(int64(len(c.insertSeeds))), nil
 	}
 	beforeGeneration := t.collection.Generation()
-	mutationErr := putSeedsAtomicForTable(t, seeds)
+	mutationErr := putSeedsAtomicForTable(t, c.insertSeeds)
 	if collectionMutationPublished(
 		t.collection, beforeGeneration, mutationErr,
 	) {
@@ -3424,7 +3653,7 @@ func (c *conn) updateColumnsLockedReturning(
 	if mutationErr != nil {
 		return nil, mutationErr
 	}
-	return result{affected: int64(len(seeds))}, nil
+	return affectedResult(int64(len(c.insertSeeds))), nil
 }
 
 func (c *conn) deleteLocked(
@@ -3479,13 +3708,13 @@ func (c *conn) deleteLockedReturning(
 		*returned = cursor
 	}
 	if t.collection == nil {
-		return result{}, nil
+		return affectedResult(0), nil
 	}
 	if handled, fkAffected, fkErr := c.commitDeleteWithFKAutocommitLocked(ctx, statement.Collection(), t, keys); handled {
 		if fkErr != nil {
 			return nil, fkErr
 		}
-		return result{affected: fkAffected}, nil
+		return affectedResult(fkAffected), nil
 	}
 	beforeGeneration := t.collection.Generation()
 	affected, mutationErr := deleteKeysAtomicForTable(t, keys)
@@ -3497,7 +3726,7 @@ func (c *conn) deleteLockedReturning(
 	if mutationErr != nil {
 		return nil, mutationErr
 	}
-	return result{affected: int64(affected)}, nil
+	return affectedResult(int64(affected)), nil
 }
 
 // loadReturningDocuments captures the pre-delete documents in the same key
@@ -3510,22 +3739,25 @@ func (c *conn) loadReturningDocuments(t *table, keys []string) error {
 	if t.collection == nil {
 		return nil
 	}
-	snapshot, err := t.collection.Snapshot()
-	if err != nil {
+	if err := t.collection.SnapshotInto(&c.insertSnapshot); err != nil {
 		return err
 	}
-	defer snapshot.Close()
+	defer c.insertSnapshot.Close()
 	for _, key := range keys {
-		raw, found, err := snapshotAppendRawForTable(t, snapshot, c.pointRaw[:0], byteview.Bytes(key))
+		raw, found, err := snapshotAppendRawForTable(t, &c.insertSnapshot, c.pointRaw[:0], byteview.Bytes(key))
 		if err != nil {
+			c.pointRaw = raw[:0]
 			return err
 		}
 		if !found {
+			c.pointRaw = raw[:0]
 			continue
 		}
 		if _, err := c.pointDocs.Append(raw); err != nil {
+			c.pointRaw = raw[:0]
 			return err
 		}
+		c.pointRaw = raw[:0]
 	}
 	return nil
 }
@@ -3717,12 +3949,10 @@ func (c *conn) matchingKeysLocked(
 		present := keys[:0]
 		selector := newMutationKeySelector(window, limits.MaxBatchDocuments)
 		selector.keys = c.matchKeys[:0]
-		scratch := c.pointRaw[:0]
 		cancellable := ctx.Done() != nil
 		for _, key := range keys {
 			if cancellable {
 				if err := contextCheckpoint(ctx); err != nil {
-					c.pointRaw = scratch
 					return nil, err
 				}
 			}
@@ -3730,10 +3960,9 @@ func (c *conn) matchingKeysLocked(
 			if t.isColumnar() {
 				found, err = hasColumnarKeyInCollection(t.collection, byteview.Bytes(key))
 			} else {
-				scratch, found, err = t.collection.AppendRaw(scratch[:0], byteview.Bytes(key))
+				found, err = t.collection.ContainsKey(byteview.Bytes(key))
 			}
 			if err != nil {
-				c.pointRaw = scratch
 				return nil, err
 			}
 			if found {
@@ -3741,7 +3970,6 @@ func (c *conn) matchingKeysLocked(
 					selector.add(key)
 				} else {
 					if err := budget.admit(len(key)); err != nil {
-						c.pointRaw = scratch
 						return nil, err
 					}
 					present = append(present, key)
@@ -3749,7 +3977,6 @@ func (c *conn) matchingKeysLocked(
 			}
 		}
 		clear(keys[len(present):])
-		c.pointRaw = scratch
 		c.pointKeys = present
 		if !window.limited {
 			return present, nil
@@ -3793,16 +4020,16 @@ func (c *conn) matchingKeysLocked(
 		c.matchKeys = keys
 		return keys, nil
 	}
-	snapshot, err := t.collection.Snapshot()
-	if err != nil {
+	if err := t.collection.SnapshotInto(&c.insertSnapshot); err != nil {
 		return nil, err
 	}
-	defer snapshot.Close()
-	if err := rangeTableSnapshotRaw(t, snapshot, limits.MaxKeyBytes, func(key, document []byte) error {
+	defer c.insertSnapshot.Close()
+	if err := rangeTableSnapshotRaw(t, &c.insertSnapshot, limits.MaxKeyBytes, func(key, document []byte) error {
 		return filter.Add(key, document)
 	}); err != nil {
 		return nil, err
 	}
+	_ = c.insertSnapshot.Close()
 	if err := filter.Done(); err != nil {
 		return nil, err
 	}

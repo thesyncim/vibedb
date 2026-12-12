@@ -57,14 +57,15 @@ type stmt struct {
 	paramTypeTargetDefaults []bool
 	// paramPositions stores authored byte positions plus one for document
 	// placeholders only. It remains nil for the scalar-only path.
-	paramPositions []int
-	dependencies   []physicalDependency
-	rbacChecks     []rbacRequirement
-	rbacSuperuser  bool
-	rbacAction     string
-	explain        bool
-	analyze        bool
-	closed         bool
+	paramPositions        []int
+	dependencies          []physicalDependency
+	rbacChecks            []rbacRequirement
+	rbacSuperuser         bool
+	rbacAction            string
+	explain               bool
+	analyze               bool
+	closed                bool
+	primaryRangePathOwned bool
 	// reuseRetainedBytes is populated when the binding-specific query state is
 	// detached. It lets the cache account the query helper once without
 	// rebuilding or mutating it a second time while measuring the slot.
@@ -246,6 +247,7 @@ func (s *stmt) Close() error {
 	s.rbacAction = ""
 	s.explain = false
 	s.analyze = false
+	s.primaryRangePathOwned = false
 	s.conn = nil
 	s.text = ""
 	s.reuseRetainedBytes = 0
@@ -771,6 +773,7 @@ func (s *stmt) queryRowsCandidates(
 		source             query.Source
 		snapshot           *durable.Snapshot
 		inlineColumnarSnap bool
+		inlineQuerySnap    bool
 	)
 	pointPredicate := s.pointPredicate
 	if candidateRead || s.pointCandidate && s.pointPath == t.meta.PrimaryKey {
@@ -797,7 +800,7 @@ func (s *stmt) queryRowsCandidates(
 					ctx, t, keys, s.views == nil && !s.query.RequiresCatalog(),
 				)
 				if !candidateRead && errors.Is(err, errPointMaterializationTooLarge) {
-					snapshot, err = t.collection.Snapshot()
+					snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
 					if err == nil {
 						if t.isColumnar() {
 							source = query.FromFileColumnar(snapshot, t.columnarSchema)
@@ -822,12 +825,12 @@ func (s *stmt) queryRowsCandidates(
 			case empty || t.collection == nil:
 				source = query.FromSnapshot(store.Snapshot{})
 			case !eligible:
-				snapshot, err = t.collection.Snapshot()
+				snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
 				if err == nil {
 					source = query.FromFile(snapshot)
 				}
 			default:
-				snapshot, err = t.collection.Snapshot()
+				snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
 				if err == nil {
 					s.conn.fileRange.Bind(
 						bounds.lower, bounds.upper, bounds.lowerExclusive,
@@ -849,13 +852,9 @@ func (s *stmt) queryRowsCandidates(
 			source = query.FromFileColumnar(&s.conn.columnarSnap, t.columnarSchema)
 		}
 	} else {
-		// FromFile copies all result cells into Result-owned slabs before
-		// RunInto returns, so reusing the inline snapshot preserves warm
-		// maskGroups / overflow buffers across queries with zero allocs.
-		err = t.collection.SnapshotInto(&s.conn.columnarSnap)
+		snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
 		if err == nil {
-			inlineColumnarSnap = true
-			source = query.FromFile(&s.conn.columnarSnap)
+			source = query.FromFile(snapshot)
 		}
 	}
 	s.conn.db.mu.RUnlock()
@@ -881,19 +880,43 @@ func (s *stmt) queryRowsCandidates(
 		}
 	}
 	if err != nil {
-		if snapshot != nil {
-			_ = snapshot.Close()
-		}
+		s.conn.releaseQuerySnapshot(snapshot, inlineQuerySnap)
 		return nil, err
 	}
 	if err := contextCheckpoint(ctx); err != nil {
-		if snapshot != nil {
-			_ = snapshot.Close()
-		}
+		s.conn.releaseQuerySnapshot(snapshot, inlineQuerySnap)
 		return nil, err
 	}
 	s.conn.open = true
-	return s.conn.resetRows(s, cursor, snapshot), nil
+	rowset := s.conn.resetRows(s, cursor, snapshot)
+	if inlineQuerySnap {
+		s.conn.querySnapInUse = false
+	}
+	return rowset, nil
+}
+
+func (c *conn) acquireQuerySnapshot(collection *durable.Collection) (*durable.Snapshot, bool, error) {
+	if !c.querySnapInUse && c.rowset.snapshot != &c.querySnap {
+		if err := collection.SnapshotInto(&c.querySnap); err != nil {
+			return nil, false, err
+		}
+		c.querySnapInUse = true
+		return &c.querySnap, true, nil
+	}
+	snapshot, err := collection.Snapshot()
+	if err != nil {
+		return nil, false, err
+	}
+	return snapshot, false, nil
+}
+
+func (c *conn) releaseQuerySnapshot(snapshot *durable.Snapshot, inline bool) {
+	if snapshot != nil {
+		_ = snapshot.Close()
+	}
+	if inline {
+		c.querySnapInUse = false
+	}
 }
 
 func (c *conn) borrowPointCandidateKeys(
@@ -1329,7 +1352,7 @@ func (c *conn) pointCollectionSource(
 			found bool
 			err   error
 		)
-		document, found, err = collection.AppendRaw(document[:0], []byte(key))
+		document, found, err = collection.AppendRaw(document[:0], byteview.Bytes(key))
 		if err != nil {
 			c.pointRaw = document
 			return query.Source{}, err
@@ -1431,7 +1454,11 @@ type pointMaterializationBudget struct {
 }
 
 func (b *pointMaterializationBudget) add(key string, document []byte) error {
-	raw := int64(len(key)) + int64(len(document))
+	return b.addBytes(len(key), document)
+}
+
+func (b *pointMaterializationBudget) addBytes(keyBytes int, document []byte) error {
+	raw := int64(keyBytes) + int64(len(document))
 	remaining := b.limit - b.used
 	if remaining < joinMaterializationRowBytes ||
 		raw > (remaining-joinMaterializationRowBytes)/
