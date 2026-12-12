@@ -321,8 +321,12 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// join-pair budgets inside the binding's Workspace each gain a node
 		// account (reservation pointer, statement epoch, charged mark: 3 x 24
 		// bytes) so their growth charges the node query share.
-		if got := unsafe.Sizeof(joinBinding{}); got != 3856 {
-			t.Fatalf("joinBinding size = %d, want unchanged 3856", got)
+		// 3856 before store.Segment compaction (#655): outlining ingest-only
+		// arena pools and opt-in ValueDict state plus pointer-first packing
+		// shrinks embedded fileJoinSide.docs (store.Segment) from 616 to 304
+		// bytes (-312 bytes).
+		if got := unsafe.Sizeof(joinBinding{}); got != 3544 {
+			t.Fatalf("joinBinding size = %d, want unchanged 3544", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 8 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 8", got)
@@ -358,8 +362,10 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// 4-byte *columnBatchScratch pointer.
 		// 1900 before flat grouped-aggregation slabs: stringHash/stringSlot
 		// (12 + 12 bytes) move into one lazy 4-byte *groupedScratch pointer.
-		if got := unsafe.Sizeof(joinBinding{}); got != 1880 {
-			t.Fatalf("joinBinding size = %d, want unchanged 1880", got)
+		// 1880 before node memory accounting (#506), segmented ==> search,
+		// and store.Segment compaction (#655); verified on GOARCH=386.
+		if got := unsafe.Sizeof(joinBinding{}); got != 1984 {
+			t.Fatalf("joinBinding size = %d, want unchanged 1984", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 4 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 4", got)

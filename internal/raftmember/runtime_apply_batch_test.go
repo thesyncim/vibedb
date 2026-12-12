@@ -497,10 +497,17 @@ func TestRuntimeBatchesCommittedCommandsIntoCapturedResultRanges(t *testing.T) {
 	}
 	drainRuntime(t, fixture.runtime, nil)
 
-	// The transaction-capable system profile can hold eight commands in one
-	// commit. Use the full user-relation mutation budget so this still proves
-	// multiple bounded commits and exact settlement of every prefix.
-	const commandCount = replicatedstate.MaxDistinctMutations
+	// The transaction-capable system profile admits up to 134 single-mutation
+	// commands after MaxDistinctMutations was lifted to 256, exceeding both
+	// MaxProposalBatchEntries (64) and MaxNormalApplyBatchEntries (128). Propose
+	// one full coalescing batch where each command writes 10 disjoint user keys
+	// so the committed Ready exceeds UserLimits.MaxBatchDocuments (256) and
+	// proves multiple bounded commits (25, 25, 14) with exact settlement of
+	// every prefix.
+	const (
+		commandCount        = raftmodel.MaxProposalBatchEntries
+		mutationsPerCommand = 10
+	)
 	var epochs [commandCount]uint64
 	for index := range commandCount {
 		open := runtimeReplaySessionOpen(fixture.base, byte(index+10))
@@ -521,13 +528,23 @@ func TestRuntimeBatchesCommittedCommandsIntoCapturedResultRanges(t *testing.T) {
 
 	commands := make([][]byte, commandCount)
 	for index := range commandCount {
-		jsonKey := []byte(fmt.Sprintf("\"batch-%d\"", index%5))
-		key, ok := orderedkey.AppendJSONString(nil, jsonKey, orderedkey.Ascending)
-		if !ok {
-			t.Fatalf("encode key %d", index)
+		mutations := make([]replication.Mutation, mutationsPerCommand)
+		for m := range mutationsPerCommand {
+			jsonKey := []byte(fmt.Sprintf("\"batch-%02d-%02d\"", index, m))
+			key, ok := orderedkey.AppendJSONString(nil, jsonKey, orderedkey.Ascending)
+			if !ok {
+				t.Fatalf("encode key %d/%d", index, m)
+			}
+			document := []byte(fmt.Sprintf(`{"id":"batch-%02d-%02d","value":%d}`, index, m, index*mutationsPerCommand+m))
+			mutations[m] = replication.Mutation{
+				Kind: replication.MutationPut, Key: key, Value: document,
+			}
 		}
-		document := []byte(fmt.Sprintf(`{"id":"batch-%d","value":%d}`, index%5, index))
-		command := testApplyCommandValue(fixture.base, epochs[index], 2, key, document)
+		command := testApplyCommandValue(fixture.base, epochs[index], 2, nil, nil)
+		command.Batches = []replication.RelationMutationBatch{{
+			Relation:  1,
+			Mutations: mutations,
+		}}
 		command.ClientID = replication.ID128{byte(index + 10)}
 		command.Fingerprint = sha256.Sum256([]byte{0xb8, byte(index)})
 		encoded, err := replication.AppendCommand(nil, command)
@@ -536,10 +553,10 @@ func TestRuntimeBatchesCommittedCommandsIntoCapturedResultRanges(t *testing.T) {
 		}
 		commands[index] = encoded
 	}
-	// Every command updates one same-sized session header and adds one fixed
-	// retry slot. Derive the exact legal prefix from that durable geometry and
-	// the authenticated system profile, whose control-row bounds can evolve.
-	expectedPrefixEntries := runtimeBatchExpectedPrefix(t, fixture, commands)
+	// Every command updates one same-sized session header, adds one fixed retry
+	// slot, and writes mutationsPerCommand disjoint user keys. Derive the exact
+	// legal prefix from that durable geometry and the authenticated profiles.
+	expectedPrefixEntries := runtimeBatchExpectedPrefix(t, fixture, commands, mutationsPerCommand)
 	if expectedPrefixEntries < 2 || expectedPrefixEntries >= commandCount {
 		t.Fatalf("fixture must exercise multiple non-singleton prefixes, got maximum %d", expectedPrefixEntries)
 	}
@@ -668,7 +685,7 @@ func TestRuntimeBatchesCommittedCommandsIntoCapturedResultRanges(t *testing.T) {
 		settledCommands, settlementRanges, expectedPrefixEntries)
 }
 
-func runtimeBatchExpectedPrefix(t testing.TB, fixture runtimeFixture, commands [][]byte) int {
+func runtimeBatchExpectedPrefix(t testing.TB, fixture runtimeFixture, commands [][]byte, mutationsPerCommand int) int {
 	t.Helper()
 	cut, err := fixture.apply.SnapshotArtifactCut()
 	if err != nil {
@@ -711,16 +728,19 @@ func runtimeBatchExpectedPrefix(t testing.TB, fixture runtimeFixture, commands [
 		}
 		commandBytes = row.session + row.slot
 		// Canonical command bytes include every user key/value, making their sum
-		// a conservative upper bound for proving other profiles non-limiting.
+		// a conservative upper bound for proving byte limits non-limiting.
 		userBytes += len(raw)
 	}
 	count := len(commands)
-	if fixture.base.UserLimits.MaxBatchDocuments < count || fixture.base.UserLimits.MaxBatchBytes < userBytes ||
-		fixture.applyID.TxnLimits.MaxCollections < 2 || fixture.applyID.TxnLimits.MaxDocuments < 1+3*count ||
+	if fixture.base.UserLimits.MaxBatchBytes < userBytes ||
+		fixture.applyID.TxnLimits.MaxCollections < 2 ||
 		fixture.applyID.TxnLimits.MaxBytes < int64(stateBytes+commandBytes*count+userBytes) {
-		t.Fatal("fixture has another tighter bound than the system profile")
+		t.Fatal("fixture has an unexpected tighter byte/collection bound")
 	}
-	return runtimeBatchSystemPrefix(fixture.applyID.SystemLimits, stateBytes, commandBytes, count)
+	systemPrefix := runtimeBatchSystemPrefix(fixture.applyID.SystemLimits, stateBytes, commandBytes, count)
+	userPrefix := fixture.base.UserLimits.MaxBatchDocuments / mutationsPerCommand
+	txnPrefix := (fixture.applyID.TxnLimits.MaxDocuments - 1) / (2 + mutationsPerCommand)
+	return min(count, systemPrefix, userPrefix, txnPrefix)
 }
 
 func runtimeBatchSystemPrefix(limits sqldriver.ReplicatedShardStoreLimits, stateBytes, commandBytes, count int) int {

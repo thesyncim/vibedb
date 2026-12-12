@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash"
 	"slices"
 	"strings"
@@ -347,30 +348,89 @@ type replicatedSQLPlanWorkspace struct {
 	argsBuf     []any
 	numArgsBuf  []query.Number
 	strArgsBuf  []string
-	boundWrite  BoundWritePlan
+	boundWrites []BoundWritePlan
+	statements  []replicatedSQLBoundStatement
 	bindScratch sqldriver.ConstraintBindScratch
 }
 
 func (ws *replicatedSQLPlanWorkspace) reset() {
-	ws.boundWrite = BoundWritePlan{}
+	clear(ws.boundWrites)
+	if cap(ws.boundWrites) > 512 {
+		ws.boundWrites = nil
+	} else {
+		ws.boundWrites = ws.boundWrites[:0]
+	}
+	clear(ws.statements)
+	if cap(ws.statements) > 512 {
+		ws.statements = nil
+	} else {
+		ws.statements = ws.statements[:0]
+	}
 	clear(ws.argsBuf)
-	if cap(ws.argsBuf) > 256 {
+	if cap(ws.argsBuf) > 1024 {
 		ws.argsBuf = nil
 	} else {
 		ws.argsBuf = ws.argsBuf[:0]
 	}
 	clear(ws.numArgsBuf)
-	if cap(ws.numArgsBuf) > 256 {
+	if cap(ws.numArgsBuf) > 1024 {
 		ws.numArgsBuf = nil
 	} else {
 		ws.numArgsBuf = ws.numArgsBuf[:0]
 	}
 	clear(ws.strArgsBuf)
-	if cap(ws.strArgsBuf) > 256 {
+	if cap(ws.strArgsBuf) > 1024 {
 		ws.strArgsBuf = nil
 	} else {
 		ws.strArgsBuf = ws.strArgsBuf[:0]
 	}
+	ws.bindScratch.Reset()
+}
+
+func (ws *replicatedSQLPlanWorkspace) prepare(queryCount, totalParams int) {
+	if cap(ws.argsBuf) < totalParams {
+		ws.argsBuf = make([]any, 0, totalParams)
+	} else {
+		ws.argsBuf = ws.argsBuf[:0]
+	}
+	if cap(ws.numArgsBuf) < totalParams {
+		ws.numArgsBuf = make([]query.Number, 0, totalParams)
+	} else {
+		ws.numArgsBuf = ws.numArgsBuf[:0]
+	}
+	if cap(ws.strArgsBuf) < totalParams {
+		ws.strArgsBuf = make([]string, 0, totalParams)
+	} else {
+		ws.strArgsBuf = ws.strArgsBuf[:0]
+	}
+	if cap(ws.boundWrites) < queryCount {
+		ws.boundWrites = make([]BoundWritePlan, queryCount)
+	} else {
+		ws.boundWrites = ws.boundWrites[:queryCount]
+	}
+	ws.bindScratch.Reserve(queryCount, queryCount)
+}
+
+func (ws *replicatedSQLPlanWorkspace) appendRuntimeArgs(params []shardservice.Param) ([]any, error) {
+	if len(params) == 0 {
+		return nil, nil
+	}
+	start := len(ws.argsBuf)
+	end := start + len(params)
+	ws.argsBuf = ws.argsBuf[:end]
+	ws.numArgsBuf = ws.numArgsBuf[:end]
+	ws.strArgsBuf = ws.strArgsBuf[:end]
+	args := ws.argsBuf[start:end:end]
+	nums := ws.numArgsBuf[start:end:end]
+	strs := ws.strArgsBuf[start:end:end]
+	for i := range params {
+		if !params[i].Valid() {
+			return nil, fmt.Errorf("%w: parameter %d has invalid kind %d",
+				ErrPlanParameters, i+1, params[i].Kind)
+		}
+		args[i] = params[i].RuntimeRef(&nums[i], &strs[i])
+	}
+	return args, nil
 }
 
 var replicatedSQLPlanWorkspacePool = sync.Pool{
@@ -409,12 +469,27 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 	if preimageMode == replicatedSQLCommittedLeaderPreimage && len(queries) != 1 {
 		return nil, true, errPreparedDirectFallback
 	}
+	ws := replicatedSQLPlanWorkspacePool.Get().(*replicatedSQLPlanWorkspace)
+	defer func() {
+		ws.reset()
+		replicatedSQLPlanWorkspacePool.Put(ws)
+	}()
+	totalParams := 0
+	for index := range queries {
+		totalParams += len(queries[index].Params)
+	}
+	ws.prepare(len(queries), totalParams)
 	var inlineStatements [4]replicatedSQLBoundStatement
 	var statements []replicatedSQLBoundStatement
 	if len(queries) <= len(inlineStatements) {
 		statements = inlineStatements[:len(queries)]
 	} else {
-		statements = make([]replicatedSQLBoundStatement, len(queries))
+		if cap(ws.statements) < len(queries) {
+			ws.statements = make([]replicatedSQLBoundStatement, len(queries))
+		} else {
+			ws.statements = ws.statements[:len(queries)]
+		}
+		statements = ws.statements
 	}
 	var expressionCancel query.CancelFlag
 	committedPreimageRead := false
@@ -447,14 +522,6 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			}
 		}
 	}()
-	var singleWS *replicatedSQLPlanWorkspace
-	if len(queries) == 1 {
-		singleWS = replicatedSQLPlanWorkspacePool.Get().(*replicatedSQLPlanWorkspace)
-		defer func() {
-			singleWS.reset()
-			replicatedSQLPlanWorkspacePool.Put(singleWS)
-		}()
-	}
 	replicatedCount := 0
 	var encodedFlatBytes uint64
 	for index := range queries {
@@ -463,15 +530,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 				return nil, false, err
 			}
 		}
-		var args []any
-		var err error
-		if singleWS != nil {
-			args, singleWS.argsBuf, singleWS.numArgsBuf, singleWS.strArgsBuf, err = queryRuntimeArgsRefInto(
-				queries[index].Params, singleWS.argsBuf, singleWS.numArgsBuf, singleWS.strArgsBuf,
-			)
-		} else {
-			args, err = queryRuntimeArgs(queries[index].Params)
-		}
+		args, err := ws.appendRuntimeArgs(queries[index].Params)
 		if err != nil {
 			return nil, false, err
 		}
@@ -547,14 +606,9 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			if err != nil {
 				return nil, true, err
 			}
-		} else if singleWS != nil {
-			if err = prepared.bindWriteIntoWithScratch(args, &singleWS.boundWrite, &singleWS.bindScratch); err != nil {
-				return nil, false, err
-			}
-			bound = &singleWS.boundWrite
 		} else {
-			bound, err = prepared.BindWrite(args)
-			if err != nil {
+			bound = &ws.boundWrites[index]
+			if err = prepared.bindWriteAppendWithScratch(args, bound, &ws.bindScratch); err != nil {
 				return nil, false, err
 			}
 		}

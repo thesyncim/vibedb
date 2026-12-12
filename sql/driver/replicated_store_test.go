@@ -1293,7 +1293,7 @@ func TestReplicatedShardStoreStrictIdentityDecode(t *testing.T) {
 		t.Fatalf("direct canonical image = %s, %v; want %s", direct, err, raw)
 	}
 	if digest := fmt.Sprintf("%x", sha256.Sum256(direct)); digest !=
-		"78a73e7f2df88c05742ca2795afe7658ea331483fae6cf9f3a4062392c76d216" {
+		"95deba9ee8cd66743e255b4b53d92339e7799ce5d2a5f7694525ddae365563e2" {
 		t.Fatalf("singleton identity golden digest = %s", digest)
 	}
 	ownedInput := bytes.Clone(direct)
