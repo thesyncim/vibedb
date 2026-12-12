@@ -34,9 +34,10 @@ import (
 func bindFilePredMatches(
 	pd *compiledPredicate,
 	owner *plan,
-	resolve func(path string) (*durable.TinBuild, error),
+	snapshot *durable.Snapshot,
 	queries []tin.Query,
 	builds []*durable.TinBuild,
+	cache []fileTinParseCacheEntry,
 ) error {
 	if pd == nil {
 		return nil
@@ -47,7 +48,13 @@ func bindFilePredMatches(
 			return fmt.Errorf("query: ==> node names an uncompiled path or slot")
 		}
 		path := owner.valuePaths[pd.col].indexPath()
-		build, err := resolve(path)
+		if snapshot == nil {
+			return fmt.Errorf(
+				"query: ==> over %s names a collection with no durable snapshot to parse against",
+				path,
+			)
+		}
+		build, err := snapshot.TinBuildForPath(path)
 		if err != nil {
 			if errors.Is(err, store.ErrIndexNotFound) {
 				return fmt.Errorf(
@@ -63,15 +70,35 @@ func bindFilePredMatches(
 				path,
 			)
 		}
+		router := snapshot.PrimaryRouter()
+		gen := snapshot.Generation()
+		if router != nil && pd.slot < len(cache) {
+			ce := &cache[pd.slot]
+			if ce.router == router && ce.gen == gen && ce.path == path && ce.pattern == pd.pattern {
+				queries[pd.slot] = ce.query
+				builds[pd.slot] = build
+				goto recurse
+			}
+		}
 		q, err := build.ParseTINQL(pd.pattern)
 		if err != nil {
 			return fmt.Errorf("query: ==> over %s: invalid TINQL query: %v", path, err)
 		}
 		queries[pd.slot] = q
 		builds[pd.slot] = build
+		if router != nil && pd.slot < len(cache) {
+			cache[pd.slot] = fileTinParseCacheEntry{
+				router:  router,
+				gen:     gen,
+				path:    path,
+				pattern: pd.pattern,
+				query:   q,
+			}
+		}
 	}
+recurse:
 	for _, kid := range pd.kids {
-		if err := bindFilePredMatches(kid, owner, resolve, queries, builds); err != nil {
+		if err := bindFilePredMatches(kid, owner, snapshot, queries, builds, cache); err != nil {
 			return err
 		}
 	}
@@ -89,8 +116,9 @@ func bindFilePlanMatches(
 	catalog durable.DatabaseSnapshot,
 	queries []tin.Query,
 	builds []*durable.TinBuild,
+	cache []fileTinParseCacheEntry,
 ) error {
-	if err := bindFilePredMatches(p.where, p, fileTinResolver(snapshot), queries, builds); err != nil {
+	if err := bindFilePredMatches(p.where, p, snapshot, queries, builds, cache); err != nil {
 		return err
 	}
 	for i := range p.joins {
@@ -102,7 +130,7 @@ func bindFilePlanMatches(
 			)
 		}
 		if err := bindFilePlanMatches(
-			p.joins[i].inner, inner, catalog, queries, builds,
+			p.joins[i].inner, inner, catalog, queries, builds, cache,
 		); err != nil {
 			return err
 		}
@@ -116,7 +144,7 @@ func bindFilePlanMatches(
 			)
 		}
 		if err := bindFilePlanMatches(
-			p.marks[i].inner, inner, catalog, queries, builds,
+			p.marks[i].inner, inner, catalog, queries, builds, cache,
 		); err != nil {
 			return err
 		}
@@ -149,6 +177,15 @@ func fileTinResolver(
 // evaluator aliases.
 func (p *plan) bindFileMatches(
 	w *Workspace,
+	snapshot *durable.Snapshot,
+	catalog durable.DatabaseSnapshot,
+) error {
+	return p.bindFileMatchesCached(w, nil, snapshot, catalog)
+}
+
+func (p *plan) bindFileMatchesCached(
+	w *Workspace,
+	tinScratch *fileTinScratch,
 	snapshot *durable.Snapshot,
 	catalog durable.DatabaseSnapshot,
 ) error {
@@ -185,8 +222,15 @@ func (p *plan) bindFileMatches(
 	// addresses. The router is live per execution for the same reason.
 	w.matchIndexes = w.matchIndexes[:0]
 	w.matchTinRouter = snapshot.PrimaryRouter()
+	var cache []fileTinParseCacheEntry
+	if tinScratch != nil {
+		if len(tinScratch.parseCache) < p.matchCount {
+			tinScratch.parseCache = resize(tinScratch.parseCache, p.matchCount)
+		}
+		cache = tinScratch.parseCache[:p.matchCount]
+	}
 	queries := w.matchQueries
-	if err := bindFilePlanMatches(p, snapshot, catalog, queries, w.matchTinBuilds); err != nil {
+	if err := bindFilePlanMatches(p, snapshot, catalog, queries, w.matchTinBuilds, cache); err != nil {
 		return err
 	}
 	w.eval.bindMatches(queries)

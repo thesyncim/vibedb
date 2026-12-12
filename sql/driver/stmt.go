@@ -816,9 +816,13 @@ func (s *stmt) queryRowsCandidates(
 			source = query.FromFileColumnar(&s.conn.columnarSnap, t.columnarSchema)
 		}
 	} else {
-		snapshot, err = t.collection.Snapshot()
+		// FromFile copies all result cells into Result-owned slabs before
+		// RunInto returns, so reusing the inline snapshot preserves warm
+		// maskGroups / overflow buffers across queries with zero allocs.
+		err = t.collection.SnapshotInto(&s.conn.columnarSnap)
 		if err == nil {
-			source = query.FromFile(snapshot)
+			inlineColumnarSnap = true
+			source = query.FromFile(&s.conn.columnarSnap)
 		}
 	}
 	s.conn.db.mu.RUnlock()

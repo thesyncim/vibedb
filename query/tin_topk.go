@@ -41,22 +41,33 @@ var tinSegPool = tin.NewGatherPool(runtime.NumCPU())
 // never snapshot data, so a cached lowering stays valid across snapshots;
 // enforcement re-reads the execution's bound query and index.
 type tinTopKSpec struct {
-	set    bool
-	slot   int
-	desc   bool
-	offset int
-	limit  int
+	set            bool
+	slot           int
+	desc           bool
+	offset         int
+	limit          int
+	hasResidual    bool // WHERE has extra top-level AND conjuncts beyond ==> (and join bound)
+	forJoin        bool // 2-table legacy fan-out join (len(p.joins) == 1)
+	skipScoreCol   int  // p.columns index of SCORE()-only hidden text column, or -1
+	skipScoreValue int  // p.valuePaths index of match.col when skipScoreCol >= 0, or -1
 }
 
-// decideTinTopK recognizes WHERE <== single query> with a single ORDER BY
-// SCORE() key and a LIMIT. Every other shape — joins, marks, grouping,
-// aggregates, DISTINCT, HAVING, plan-level ordering, multi-key orders,
-// unordered or unlimited sorts, compound predicates — returns the zero spec
-// and keeps the ordinary scan. The caller runs inside bindScorePlan, where
-// the finished plan, the scalar program, and the numbered ==> slot are all
-// visible; match is the bound slot's predicate.
-func decideTinTopK(s *Statement, p *plan, r *statementScalar, match *compiledPredicate) tinTopKSpec {
+// decideTinTopK recognizes WHERE <==> [AND <residual>] with a single ORDER BY
+// SCORE() key and a LIMIT. Every other shape — multi-way joins, marks, grouping,
+// aggregates, DISTINCT, HAVING, scalar WHERE predicates, plan-level ordering,
+// multi-key orders, unordered or unlimited sorts, non-conjunctive ==> — returns
+// the zero spec and keeps the ordinary scan. The caller runs inside
+// bindScorePlan, where the finished plan, the scalar program, and the numbered
+// ==> slot are all visible; match is the bound slot's predicate, and
+// scoreDepOnly is the p.columns index used exclusively by SCORE() (or -1).
+func decideTinTopK(s *Statement, p *plan, r *statementScalar, match *compiledPredicate, scoreDepOnly int) tinTopKSpec {
 	if r == nil || r.ordered == nil || r.ordered.having != nil || len(r.ordered.order) != 1 {
+		return tinTopKSpec{}
+	}
+	// Scalar-stage WHERE predicates (e.g. LENGTH(body) > 10 or SCORE() < 1.5)
+	// drop rows after the scan, so scan-level Top-K must not truncate ahead of
+	// them.
+	if r.predicateNodes > 0 || len(r.predRoots) > 0 {
 		return tinTopKSpec{}
 	}
 	o := &r.ordered.order[0]
@@ -74,20 +85,113 @@ func decideTinTopK(s *Statement, p *plan, r *statementScalar, match *compiledPre
 	if r.hasAggregate || p.grouped || p.hasAggregate || p.singleRow || p.runtimeSQLPaths {
 		return tinTopKSpec{}
 	}
-	if len(p.joins) != 0 || len(p.marks) != 0 || p.fanOutJoin >= 0 || len(p.order) != 0 {
+	if len(p.marks) != 0 || len(p.order) != 0 {
 		return tinTopKSpec{}
 	}
-	// The WHERE must be exactly the bound ==> node: a bare predMatch with
-	// no kids. Anything else (conjunctions, disjunctions, NOT forms) admits
-	// rows the index ranking cannot place, so only the ranking itself may
-	// decide survivors.
-	if p.where == nil || p.where != match || p.where.kind != predMatch || len(p.where.kids) != 0 {
+	forJoin := false
+	if len(p.joins) == 0 && p.fanOutJoin < 0 {
+		forJoin = false
+	} else if len(p.joins) == 1 && p.fanOutJoin == 0 && !p.joins[0].anti && o.desc {
+		forJoin = true
+	} else {
 		return tinTopKSpec{}
 	}
-	if match.slot < 0 {
+	if p.where == nil || match == nil || match.slot < 0 {
 		return tinTopKSpec{}
 	}
-	return tinTopKSpec{set: true, slot: match.slot, desc: o.desc, offset: s.offset, limit: s.limit}
+	foundMatch, hasResidual := classifyTinWhere(p.where, match, forJoin)
+	if !foundMatch {
+		return tinTopKSpec{}
+	}
+	if hasResidual && !o.desc {
+		return tinTopKSpec{}
+	}
+	skipCol, skipVal := -1, -1
+	if scoreDepOnly >= 0 && scoreDepOnly < len(p.columns) && p.columns[scoreDepOnly].value == match.col &&
+		canSkipTinScoreValue(p, match, scoreDepOnly, forJoin) {
+		skipCol, skipVal = scoreDepOnly, match.col
+	}
+	return tinTopKSpec{
+		set:            true,
+		slot:           match.slot,
+		desc:           o.desc,
+		offset:         s.offset,
+		limit:          s.limit,
+		hasResidual:    hasResidual,
+		forJoin:        forJoin,
+		skipScoreCol:   skipCol,
+		skipScoreValue: skipVal,
+	}
+}
+
+// classifyTinWhere walks top-level predAnd chains from pd to prove that match
+// is a required top-level conjunct (never inside OR or NOT) and reports whether
+// any additional local driving-side residual predicates exist. Join membership
+// leaves (predInBound / predSQLInBound) are excluded when allowJoinBound is set.
+func classifyTinWhere(pd, match *compiledPredicate, allowJoinBound bool) (foundMatch, hasResidual bool) {
+	if pd == nil {
+		return false, false
+	}
+	if pd == match && pd.kind == predMatch && len(pd.kids) == 0 {
+		return true, false
+	}
+	if pd.kind == predAnd {
+		for _, kid := range pd.kids {
+			fm, hr := classifyTinWhere(kid, match, allowJoinBound)
+			if fm {
+				foundMatch = true
+			}
+			if hr {
+				hasResidual = true
+			}
+		}
+		return foundMatch, hasResidual
+	}
+	if allowJoinBound && (pd.kind == predInBound || pd.kind == predSQLInBound) {
+		return false, false
+	}
+	return false, true
+}
+
+// canSkipTinScoreValue reports whether match.col is referenced exclusively by
+// match and the single hidden SCORE() column at skipCol, allowing durable
+// pre-scored Top-K paths to skip decoding/copying the full text column.
+func canSkipTinScoreValue(p *plan, match *compiledPredicate, skipCol int, forJoin bool) bool {
+	if forJoin && p.joins[0].outerPath == match.col {
+		return false
+	}
+	for i := range p.columns {
+		if i == skipCol {
+			continue
+		}
+		if p.columns[i].value == match.col {
+			return false
+		}
+	}
+	return !predUsesValueColOtherThan(p.where, match, match.col)
+}
+
+func predUsesValueColOtherThan(pd, skip *compiledPredicate, col int) bool {
+	if pd == nil || pd == skip {
+		return false
+	}
+	switch pd.kind {
+	case predAnd, predOr, predNot, predCorrelationKnown:
+	case predCmpPath:
+		if pd.col == col || pd.slot == col {
+			return true
+		}
+	default:
+		if pd.col == col {
+			return true
+		}
+	}
+	for _, kid := range pd.kids {
+		if predUsesValueColOtherThan(kid, skip, col) {
+			return true
+		}
+	}
+	return false
 }
 
 // applyTinTopK fills the workspace's compact row list with the index's ranked
@@ -98,6 +202,9 @@ func decideTinTopK(s *Statement, p *plan, r *statementScalar, match *compiledPre
 // snapshot's own state, so the ranking describes exactly the rows the scan
 // would visit; the downstream ==> recheck still verdicts every survivor.
 func applyTinTopK(w *Workspace, spec tinTopKSpec) bool {
+	if spec.hasResidual || spec.forJoin {
+		return false
+	}
 	if spec.slot < 0 || spec.slot >= len(w.matchQueries) {
 		return false
 	}

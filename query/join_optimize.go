@@ -110,8 +110,9 @@ func (s *Statement) optimizeLegacyTwoWayJoin(
 	if key.Left == nil || key.Right == nil || key.Left.Source != 0 || key.Right.Source != 1 {
 		return nil
 	}
-	// Do not swap when joining on the programmatic JoinKey pseudo-column.
-	if isJoinKeyPath(key.Left) || isJoinKeyPath(key.Right) {
+	// Do not swap when joining on the programmatic JoinKey pseudo-column
+	// or when a ==> full-text predicate pins the driving side for SCORE().
+	if isJoinKeyPath(key.Left) || isJoinKeyPath(key.Right) || selectExprHasMatch(s.tree.Where) {
 		return nil
 	}
 

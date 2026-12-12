@@ -35,10 +35,18 @@ func (s *Statement) catalogCapabilities(depth int) statementCatalogCapabilities 
 	if s.tree != nil && len(s.tree.From) > 1 {
 		capabilities.joins += len(s.tree.From) - 1
 		if s.relationJoin() == nil {
-			// The legacy physical join may fan out. Its durable executor
-			// intentionally supports semi-joins only, so any wrapper containing
-			// this operator must retain the driver's coherent heap adapter.
-			capabilities.blocked = true
+			if !s.hasDecorrelatedExists() && selectSupportsDirectFileTinJoin(s.tree, s.swapLegacyJoin) {
+				// Durable TIN-driven 2-table joins execute directly over the
+				// coherent durable catalog cut via runFileTinJoined, pushing
+				// ==> and ORDER BY SCORE() DESC LIMIT K down to the driving
+				// table's TinBuild without copying tables into a heap builder.
+				capabilities.direct = true
+			} else {
+				// The legacy physical join may fan out. Its durable executor
+				// intentionally supports semi-joins only, so any wrapper containing
+				// this operator must retain the driver's coherent heap adapter.
+				capabilities.blocked = true
+			}
 		}
 	}
 	if s.relationJoin() != nil {

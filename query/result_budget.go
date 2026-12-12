@@ -90,6 +90,9 @@ func (r *Result) beginResultBudget(rows int, bytes int64) {
 	r.resultRowsLimit = rows
 	r.resultBytesLimit = bytes
 	r.resultBytesUsed = 0
+	r.tinScores = r.tinScores[:0]
+	r.tinScoresActive = false
+	r.tinSkipOffset = 0
 	r.fileData.reset()
 }
 
@@ -268,6 +271,9 @@ func (r *Result) abortResult() {
 		r.Columns[i].Cells = r.Columns[i].Cells[:0]
 	}
 	r.RowCount = 0
+	r.tinScores = r.tinScores[:0]
+	r.tinScoresActive = false
+	r.tinSkipOffset = 0
 	r.fileData.reset()
 	r.resultBytesUsed = 0
 }

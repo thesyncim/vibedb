@@ -53,6 +53,16 @@ type Result struct {
 
 	// node charges resultBytesUsed to the statement's node reservation.
 	node ownedNodeAccount
+
+	// tinScores carries precomputed per-row BM25 scores from durable TIN
+	// fast paths (single-table Top-K and TIN-driven joins), aligned 1:1 with
+	// Result rows. When tinScoresActive is true, SCORE() reads tinScores[row]
+	// directly without re-tokenizing text or refreshing score stats.
+	// tinSkipOffset records leading OFFSET rows already skipped by the
+	// durable Top-K fast path before row hydration.
+	tinScores       []float64
+	tinScoresActive bool
+	tinSkipOffset   int
 }
 
 // Release drops all storage retained by r. Reusing r through [Query.RunInto]
@@ -73,6 +83,9 @@ func (r *Result) Release() {
 	r.resultRowsLimit = 0
 	r.resultBytesLimit = 0
 	r.resultBytesUsed = 0
+	r.tinScores = nil
+	r.tinScoresActive = false
+	r.tinSkipOffset = 0
 	r.endRootIntermediate()
 }
 
