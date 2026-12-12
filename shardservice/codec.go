@@ -1983,7 +1983,11 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 	// Each parameter occupies at least a one-byte kind.
 	n := d.count(1, maxParams)
 	if n > 0 {
-		req.Params = make([]Param, n)
+		if cap(req.Params) >= n {
+			req.Params = req.Params[:n]
+		} else {
+			req.Params = make([]Param, n)
+		}
 		for i := 0; i < n; i++ {
 			kind := ParamKind(d.u8())
 			if d.bad() {
@@ -2009,6 +2013,8 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 			}
 			req.Params[i] = p
 		}
+	} else {
+		req.Params = nil
 	}
 	req.HasMinPosition, req.MinPosition, err = d.position()
 	if err != nil {
@@ -2019,14 +2025,22 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		req.BucketBits = d.u8()
 		count := d.count(8, distributedtxn.MaxIntentScopes)
 		if count != 0 {
-			req.AccessScopes = make([]distributedtxn.IntentScope, count)
+			if cap(req.AccessScopes) >= count {
+				req.AccessScopes = req.AccessScopes[:count]
+			} else {
+				req.AccessScopes = make([]distributedtxn.IntentScope, count)
+			}
 			for i := range req.AccessScopes {
 				req.AccessScopes[i] = distributedtxn.IntentScope{Start: d.u32(), End: d.u32()}
 			}
+		} else {
+			req.AccessScopes = nil
 		}
 		if d.bad() || !distributedtxn.ValidateIntentScopes(req.AccessScopes, req.BucketBits) {
 			return errBadTransaction
 		}
+	} else {
+		req.AccessScopes = nil
 	}
 	if len(d.b) != 0 && d.b[0] == readFenceMarker {
 		d.u8()
@@ -2042,10 +2056,16 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		req.GlobalIndexLookup.Incarnation = d.u64()
 		count := d.count(4, maxParams)
 		if count != 0 {
-			req.GlobalIndexLookup.KeyTuples = make([][]byte, count)
+			if cap(req.GlobalIndexLookup.KeyTuples) >= count {
+				req.GlobalIndexLookup.KeyTuples = req.GlobalIndexLookup.KeyTuples[:count]
+			} else {
+				req.GlobalIndexLookup.KeyTuples = make([][]byte, count)
+			}
 			for i := range req.GlobalIndexLookup.KeyTuples {
 				req.GlobalIndexLookup.KeyTuples[i] = d.slice()
 			}
+		} else {
+			req.GlobalIndexLookup.KeyTuples = nil
 		}
 		req.GlobalIndexLookup.LocatorCount = d.u8()
 		unique := d.u8()
@@ -2056,6 +2076,8 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		if d.bad() || !req.GlobalIndexLookup.canonical() {
 			return errBadGlobalIndexLookup
 		}
+	} else {
+		req.GlobalIndexLookup.KeyTuples = nil
 	}
 	if len(d.b) != 0 && (d.b[0] == primaryKeyReadMarker || d.b[0] == primaryKeyReadExtendedMarker) {
 		extended := d.b[0] == primaryKeyReadExtendedMarker
@@ -2067,17 +2089,25 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		req.PrimaryKeyRead.PrimaryPath = d.slice()
 		count := d.count(4, maxParams)
 		if count != 0 {
-			req.PrimaryKeyRead.Keys = make([][]byte, count)
+			if cap(req.PrimaryKeyRead.Keys) >= count {
+				req.PrimaryKeyRead.Keys = req.PrimaryKeyRead.Keys[:count]
+			} else {
+				req.PrimaryKeyRead.Keys = make([][]byte, count)
+			}
 			for i := range req.PrimaryKeyRead.Keys {
 				req.PrimaryKeyRead.Keys[i] = d.slice()
 				if len(req.PrimaryKeyRead.Keys[i]) == 0 {
 					return errBadPrimaryKeyRead
 				}
 			}
+		} else {
+			req.PrimaryKeyRead.Keys = nil
 		}
 		if d.bad() || !req.PrimaryKeyRead.canonical() {
 			return errBadPrimaryKeyRead
 		}
+	} else {
+		req.PrimaryKeyRead.Keys = nil
 	}
 	if len(d.b) != 0 && d.b[0] == mutationCaptureMarker {
 		d.u8()
@@ -2138,7 +2168,11 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		if count == 0 || count != len(req.Params) {
 			return errBadParameterTypes
 		}
-		req.ParamTypes = make([]sqldriver.ParamType, count)
+		if cap(req.ParamTypes) >= count {
+			req.ParamTypes = req.ParamTypes[:count]
+		} else {
+			req.ParamTypes = make([]sqldriver.ParamType, count)
+		}
 		for index := range req.ParamTypes {
 			req.ParamTypes[index] = sqldriver.ParamType(d.u8())
 		}
@@ -2146,6 +2180,8 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 			!validSQLParameterTypes(req.Params, req.ParamTypes) {
 			return errBadParameterTypes
 		}
+	} else {
+		req.ParamTypes = nil
 	}
 	if len(d.b) != 0 && d.b[0] == mutationImageMarker {
 		d.u8()

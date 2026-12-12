@@ -42,13 +42,10 @@ func releaseSQLReadEncodeBuf(bufPtr *[]byte, b []byte) {
 
 var errSQLReadFrameBound = errors.New("shardservice: encoded SQL result exceeds its frame budget")
 
-// encodeSQLReadCursor produces the ordinary ResponseRows grammar directly from
-// the borrowed cursor in a single pass. Visible rows (including HAVING, OFFSET,
-// and LIMIT) are encoded directly into a pooled scratch buffer while enforcing
-// every byte and row bound, then copied into one exact-sized owned frame. The
-// frame outlives the cursor without a detached row/cell matrix or a second
-// cursor scan.
-func encodeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel *query.CancelFlag) ([]byte, error) {
+// encodeSQLReadCursorInto produces the ordinary ResponseRows grammar directly
+// from the borrowed cursor in a single pass, writing into dst[:0] so callers
+// holding a reusable lease buffer avoid per-query frame allocations and copies.
+func encodeSQLReadCursorInto(dst []byte, cursor query.Cursor, names []string, limit int, cancel *query.CancelFlag) ([]byte, error) {
 	if len(names) > maxColumns {
 		return nil, errFieldTooLarge
 	}
@@ -68,8 +65,7 @@ func encodeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel 
 		headerSize += 8 + len(name)
 	}
 
-	bufPtr := sqlReadEncodePool.Get().(*[]byte)
-	b := (*bufPtr)[:0]
+	b := dst[:0]
 	if cap(b) < headerSize+1 {
 		wantCap := min(limit, max(headerSize+1, sqlReadEncodeInitialCap))
 		b = make([]byte, 0, wantCap)
@@ -89,7 +85,7 @@ func encodeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel 
 	for {
 		next, err := cursor.NextWithCancel(cancel)
 		if err != nil {
-			releaseSQLReadEncodeBuf(bufPtr, b)
+			clear(b)
 			return nil, err
 		}
 		if !next {
@@ -97,26 +93,26 @@ func encodeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel 
 		}
 		rows++
 		if rows > maxRows || len(names) == 0 {
-			releaseSQLReadEncodeBuf(bufPtr, b)
+			clear(b)
 			return nil, errSQLReadFrameBound
 		}
 		for col := range names {
 			cell := cursor.Cell(col)
 			if cell.IsNull() {
 				if len(b) >= maxPayloadEnd {
-					releaseSQLReadEncodeBuf(bufPtr, b)
+					clear(b)
 					return nil, errSQLReadFrameBound
 				}
 				b = append(b, 1)
 				continue
 			}
 			if maxPayloadEnd-len(b) < 5 {
-				releaseSQLReadEncodeBuf(bufPtr, b)
+				clear(b)
 				return nil, errSQLReadFrameBound
 			}
 			if payload := cell.Payload(); payload != nil {
 				if len(payload) > maxPayloadEnd-len(b)-5 {
-					releaseSQLReadEncodeBuf(bufPtr, b)
+					clear(b)
 					return nil, errSQLReadFrameBound
 				}
 				b = append(b, 0)
@@ -125,7 +121,7 @@ func encodeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel 
 				continue
 			}
 			if text, ok := cell.TextBytes(); ok && len(text)+2 > maxPayloadEnd-len(b)-5 {
-				releaseSQLReadEncodeBuf(bufPtr, b)
+				clear(b)
 				return nil, errSQLReadFrameBound
 			}
 			b = append(b, 0)
@@ -133,7 +129,7 @@ func encodeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel 
 			b = append(b, 0, 0, 0, 0)
 			b = cell.AppendJSON(b)
 			if len(b) > maxPayloadEnd {
-				releaseSQLReadEncodeBuf(bufPtr, b)
+				clear(b)
 				return nil, errSQLReadFrameBound
 			}
 			binary.BigEndian.PutUint32(b[lengthAt:lengthAt+4], uint32(len(b)-lengthAt-4))
@@ -142,7 +138,22 @@ func encodeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel 
 	binary.BigEndian.PutUint32(b[rowCountAt:rowCountAt+4], uint32(rows))
 	b = append(b, 0) // no inner read position; the RF3 envelope carries the fenced cut
 	binary.BigEndian.PutUint32(b[1:5], uint32(len(b)-1))
+	return b, nil
+}
 
+// encodeSQLReadCursor produces the ordinary ResponseRows grammar directly from
+// the borrowed cursor in a single pass. Visible rows (including HAVING, OFFSET,
+// and LIMIT) are encoded directly into a pooled scratch buffer while enforcing
+// every byte and row bound, then copied into one exact-sized owned frame. The
+// frame outlives the cursor without a detached row/cell matrix or a second
+// cursor scan.
+func encodeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel *query.CancelFlag) ([]byte, error) {
+	bufPtr := sqlReadEncodePool.Get().(*[]byte)
+	b, err := encodeSQLReadCursorInto(*bufPtr, cursor, names, limit, cancel)
+	if err != nil {
+		releaseSQLReadEncodeBuf(bufPtr, nil)
+		return nil, err
+	}
 	out := make([]byte, len(b))
 	copy(out, b)
 	releaseSQLReadEncodeBuf(bufPtr, b)
@@ -171,6 +182,28 @@ func stampEncodedSQLObservedTimestamp(encoded []byte, ts hlc.Timestamp, limit in
 	}
 	out := make([]byte, len(encoded), len(encoded)+extra)
 	copy(out, encoded)
+	out = append(out, observedTimestampMarker)
+	out = ts.AppendBinary(out)
+	binary.BigEndian.PutUint32(out[1:5], uint32(len(out)-1))
+	return out, nil
+}
+
+// stampEncodedSQLObservedTimestampInto appends the observed timestamp trailer
+// in place when the caller-owned encoded slice has sufficient spare capacity,
+// avoiding an extra allocation and full-frame copy on leased SQL responses.
+func stampEncodedSQLObservedTimestampInto(encoded []byte, ts hlc.Timestamp, limit int) ([]byte, error) {
+	if ts.IsEmpty() || len(encoded) < 5 {
+		return encoded, nil
+	}
+	extra := 1 + hlc.BinarySize
+	if len(encoded)+extra > min(limit, maxFrameBody+5) {
+		return nil, errSQLReadFrameBound
+	}
+	out := encoded
+	if cap(out)-len(out) < extra {
+		out = make([]byte, len(encoded), len(encoded)+extra)
+		copy(out, encoded)
+	}
 	out = append(out, observedTimestampMarker)
 	out = ts.AppendBinary(out)
 	binary.BigEndian.PutUint32(out[1:5], uint32(len(out)-1))

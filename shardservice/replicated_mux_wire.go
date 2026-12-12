@@ -236,6 +236,391 @@ func (d *deccur) uvarintSlice(maxLen int) []byte {
 	return out
 }
 
+func uvarintSize(v uint64) int {
+	switch {
+	case v < 1<<7:
+		return 1
+	case v < 1<<14:
+		return 2
+	case v < 1<<21:
+		return 3
+	case v < 1<<28:
+		return 4
+	default:
+		return 5
+	}
+}
+
+// appendReplicatedMuxRequestDirect appends a full multiplexed request frame ('X')
+// directly into sw.buf in a single pass with zero intermediate copies or pool
+// checkouts, enforcing sw.limit before growing sw.buf.
+func appendReplicatedMuxRequestDirect(
+	sw *muxSliceWriter,
+	streamID uint32,
+	registerHandle uint32,
+	request *ReplicatedRequest,
+) error {
+	if sw == nil || streamID == 0 || !validReplicatedRequest(request) {
+		return ErrReplicatedWire
+	}
+	var payload []byte
+	switch request.Operation {
+	case ReplicatedPropose:
+		payload = request.Command
+	case ReplicatedReadLeader, ReplicatedReadFollower:
+		payload = request.Key
+	case ReplicatedReadBatchLeader:
+		payload = request.BatchRead
+	case ReplicatedQueryLeader:
+		payload = request.Query
+	}
+	contBytes := frontendContinuationTailBytes(request)
+	// Upper bound check before touching sw.buf so an oversized frame under
+	// backpressure never grows pending.buf.
+	minFrameBytes := 5 + 250 + len(payload) + contBytes
+	if sw.limit > 0 && minFrameBytes > sw.limit-len(sw.buf) {
+		return ErrReplicatedMuxWriteBackpressure
+	}
+	frameStart := len(sw.buf)
+	e := encbuf{b: append(sw.buf, tagReplicatedMuxRequest, 0, 0, 0, 0)}
+	e.u8(replicatedWireVersion)
+	e.u32(streamID)
+	e.u32(registerHandle)
+	e.u8(uint8(request.Operation))
+	e.b = append(e.b, request.Authority.Node[:]...)
+	e.u64(request.Authority.Generation)
+	e.u64(uint64(request.Capability))
+	encodeReplicatedFence(&e, request.Fence)
+	switch request.Operation {
+	case ReplicatedProbe, ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand:
+	case ReplicatedPropose:
+		e.u32(uint32(len(payload)))
+	case ReplicatedMembership:
+		e.u32(0)
+		encodeReplicatedMembership(&e, request.Membership)
+	case ReplicatedReadLeader, ReplicatedReadFollower:
+		e.u8(uint8(request.Relation))
+		e.u64(request.MinimumApplied)
+		e.u32(request.MaxValueBytes)
+		e.u32(uint32(len(payload)))
+	case ReplicatedReadBatchLeader:
+		e.u64(request.MinimumApplied)
+		e.u32(request.MaxValueBytes)
+		e.u32(uint32(len(payload)))
+	case ReplicatedQueryLeader:
+		e.u32(request.MaxValueBytes)
+		e.u32(uint32(len(payload)))
+	case ReplicatedTransactionRead:
+		encodeReplicatedTransactionRead(&e, request.TransactionRead)
+	case ReplicatedRequestLedgerRead:
+		encodeReplicatedRequestLedgerRead(&e, request.RequestLedgerRead)
+	case ReplicatedRouteGateRead:
+		e.u64(request.MinimumApplied)
+	case ReplicatedExecutionPinRead:
+		encodeReplicatedExecutionPinRead(&e, request.ExecutionPinRead)
+	case ReplicatedExecutionPinScan:
+		encodeReplicatedExecutionPinScan(&e, request.ExecutionPinScan)
+	case ReplicatedOpenRequestScan:
+		encodeReplicatedOpenRequestScan(&e, request.OpenRequestScan)
+	}
+	totalFrame := (len(e.b) - frameStart) + len(payload) + contBytes
+	totalBody := totalFrame - 5
+	if e.err != nil || totalBody > maxFrameBody {
+		clear(e.b[frameStart:])
+		sw.buf = e.b[:frameStart]
+		return errFrameTooLarge
+	}
+	if sw.limit > 0 && totalFrame > sw.limit-frameStart {
+		clear(e.b[frameStart:])
+		sw.buf = e.b[:frameStart]
+		return ErrReplicatedMuxWriteBackpressure
+	}
+	if len(payload) != 0 {
+		e.b = append(e.b, payload...)
+	}
+	if request.Continuation != nil {
+		encodeFrontendContinuation(&e, request.Continuation)
+	}
+	if e.err != nil {
+		clear(e.b[frameStart:])
+		sw.buf = e.b[:frameStart]
+		return errFrameTooLarge
+	}
+	binary.BigEndian.PutUint32(e.b[frameStart+1:frameStart+5], uint32(len(e.b)-frameStart-1))
+	sw.buf = e.b
+	return nil
+}
+
+// appendReplicatedMuxCompactRequestDirect appends a compact multiplexed request
+// frame ('C') directly into sw.buf in a single pass.
+func appendReplicatedMuxCompactRequestDirect(
+	sw *muxSliceWriter,
+	streamID uint32,
+	routeHandle uint32,
+	request *ReplicatedRequest,
+) error {
+	if sw == nil || streamID == 0 || routeHandle == 0 || !canUseReplicatedRouteHandle(request) || !validReplicatedRequest(request) {
+		return ErrReplicatedWire
+	}
+	var payload []byte
+	switch request.Operation {
+	case ReplicatedPropose:
+		payload = request.Command
+	case ReplicatedReadLeader, ReplicatedReadFollower:
+		payload = request.Key
+	case ReplicatedReadBatchLeader:
+		payload = request.BatchRead
+	case ReplicatedQueryLeader:
+		payload = request.Query
+	}
+	minFrameBytes := 5 + muxCompactHeaderBytes + len(payload)
+	if sw.limit > 0 && minFrameBytes > sw.limit-len(sw.buf) {
+		return ErrReplicatedMuxWriteBackpressure
+	}
+	frameStart := len(sw.buf)
+	e := encbuf{b: append(sw.buf, tagReplicatedMuxCompact, 0, 0, 0, 0)}
+	e.u8(replicatedWireVersion)
+	e.u32(streamID)
+	e.u32(routeHandle)
+	e.u8(uint8(request.Operation))
+	switch request.Operation {
+	case ReplicatedReadLeader, ReplicatedReadFollower:
+		e.u8(uint8(request.Relation))
+		e.uvarint(request.MinimumApplied)
+		e.uvarint(uint64(request.MaxValueBytes))
+		e.uvarint(uint64(len(payload)))
+	case ReplicatedReadBatchLeader:
+		e.uvarint(request.MinimumApplied)
+		e.uvarint(uint64(request.MaxValueBytes))
+		e.uvarint(uint64(len(payload)))
+	case ReplicatedQueryLeader:
+		e.uvarint(uint64(request.MaxValueBytes))
+		e.uvarint(uint64(len(payload)))
+	case ReplicatedPropose:
+		e.uvarint(uint64(len(payload)))
+	case ReplicatedRouteGateRead:
+		e.uvarint(request.MinimumApplied)
+	default:
+		sw.buf = e.b[:frameStart]
+		return ErrReplicatedWire
+	}
+	totalFrame := (len(e.b) - frameStart) + len(payload)
+	totalBody := totalFrame - 5
+	if e.err != nil || totalBody > maxFrameBody {
+		clear(e.b[frameStart:])
+		sw.buf = e.b[:frameStart]
+		return errFrameTooLarge
+	}
+	if sw.limit > 0 && totalFrame > sw.limit-frameStart {
+		clear(e.b[frameStart:])
+		sw.buf = e.b[:frameStart]
+		return ErrReplicatedMuxWriteBackpressure
+	}
+	if len(payload) != 0 {
+		e.b = append(e.b, payload...)
+	}
+	binary.BigEndian.PutUint32(e.b[frameStart+1:frameStart+5], uint32(totalBody+4))
+	sw.buf = e.b
+	return nil
+}
+
+// appendReplicatedMuxResponseDirect appends a full multiplexed response frame ('Y')
+// directly into sw.buf in a single pass with zero intermediate arena copies.
+func appendReplicatedMuxResponseDirect(
+	sw *muxSliceWriter,
+	streamID uint32,
+	status uint8,
+	flags uint8,
+	response *ReplicatedResponse,
+) error {
+	if sw == nil || streamID == 0 {
+		return ErrReplicatedWire
+	}
+	frameStart := len(sw.buf)
+	if status == muxStatusUnknownRouteHandle {
+		const totalFrame = 5 + muxResponseHeaderBytes
+		if sw.limit > 0 && totalFrame > sw.limit-frameStart {
+			return ErrReplicatedMuxWriteBackpressure
+		}
+		e := encbuf{b: append(sw.buf, tagReplicatedMuxResponse, 0, 0, 0, 0)}
+		e.u8(replicatedWireVersion)
+		e.u32(streamID)
+		e.u8(status)
+		e.u8(flags)
+		binary.BigEndian.PutUint32(e.b[frameStart+1:frameStart+5], uint32(totalFrame-1))
+		sw.buf = e.b
+		return nil
+	}
+	if status != muxStatusOK || !validReplicatedResponse(response) {
+		return ErrReplicatedWire
+	}
+	isReadResponse := isReplicatedReadResponseKind(response.Kind)
+	minFrameBytes := 5 + muxResponseHeaderBytes + 60 + len(response.Completion)
+	if response.HasState {
+		minFrameBytes += 237
+	}
+	if isReadResponse {
+		minFrameBytes += 12 + len(response.Value)
+	}
+	if sw.limit > 0 && minFrameBytes > sw.limit-frameStart {
+		return ErrReplicatedMuxWriteBackpressure
+	}
+	e := encbuf{b: append(sw.buf, tagReplicatedMuxResponse, 0, 0, 0, 0)}
+	e.u8(replicatedWireVersion)
+	e.u32(streamID)
+	e.u8(muxStatusOK)
+	e.u8(flags)
+	e.u8(uint8(response.Kind))
+	e.u8(uint8(response.Refusal))
+	e.u8(uint8(response.Outcome.Code))
+	if response.HasState {
+		e.u8(1)
+		encodeReplicatedMemberState(&e, response.State)
+	} else {
+		e.u8(0)
+	}
+	e.u64(response.Outcome.AppliedIndex)
+	e.u64(response.Outcome.CompletionAppliedSequence)
+	encodeReplicatedDigest(&e, response.RequestDigest)
+	e.bytes(response.Completion)
+	if isReadResponse {
+		e.u64(response.ReadApplied)
+		if response.sqlResult != nil {
+			valueLenAt := len(e.b)
+			e.u32(0)
+			innerStart := len(e.b)
+			if err := appendEncodedShardResponseFrame(&e, response.sqlResult); err != nil {
+				clear(e.b[frameStart:])
+				sw.buf = e.b[:frameStart]
+				return err
+			}
+			innerLen := len(e.b) - innerStart
+			if innerLen > maxFrameBody {
+				clear(e.b[frameStart:])
+				sw.buf = e.b[:frameStart]
+				return errFieldTooLarge
+			}
+			binary.BigEndian.PutUint32(e.b[valueLenAt:valueLenAt+4], uint32(innerLen))
+		} else {
+			e.bytes(response.Value)
+		}
+	}
+	totalFrame := len(e.b) - frameStart
+	if e.err != nil || totalFrame < 5 || totalFrame-5 > maxFrameBody {
+		err := e.err
+		if err == nil {
+			err = errFrameTooLarge
+		}
+		clear(e.b[frameStart:])
+		sw.buf = e.b[:frameStart]
+		return err
+	}
+	if sw.limit > 0 && totalFrame > sw.limit-frameStart {
+		clear(e.b[frameStart:])
+		sw.buf = e.b[:frameStart]
+		return ErrReplicatedMuxWriteBackpressure
+	}
+	binary.BigEndian.PutUint32(e.b[frameStart+1:frameStart+5], uint32(totalFrame-1))
+	sw.buf = e.b
+	return nil
+}
+
+// appendReplicatedMuxCompactResponseDirect appends a compact read response ('Z')
+// directly into sw.buf in a single pass with zero intermediate arena copies.
+func appendReplicatedMuxCompactResponseDirect(
+	sw *muxSliceWriter,
+	streamID uint32,
+	flags uint8,
+	fence ReplicatedFence,
+	response *ReplicatedResponse,
+) error {
+	if sw == nil || streamID == 0 || !canEncodeReplicatedMuxCompactResponse(response, fence) || !validReplicatedResponse(response) {
+		return ErrReplicatedWire
+	}
+	customLeader := response.State.LeaderID != fence.MemberID
+	if customLeader {
+		flags |= muxFlagCustomLeader
+	} else {
+		flags &^= muxFlagCustomLeader
+	}
+	frameStart := len(sw.buf)
+	minFrameBytes := 5 + muxCompactRespHeaderBytes + 4 + len(response.Value)
+	if sw.limit > 0 && minFrameBytes > sw.limit-frameStart {
+		return ErrReplicatedMuxWriteBackpressure
+	}
+	e := encbuf{b: append(sw.buf, tagReplicatedMuxCompactResp, 0, 0, 0, 0)}
+	e.u8(replicatedWireVersion)
+	e.u32(streamID)
+	e.u8(flags)
+	e.u8(uint8(response.Kind))
+	if customLeader {
+		e.uvarint(response.State.LeaderID)
+	}
+	e.uvarint(response.ReadApplied)
+	e.uvarint(response.State.Applied - response.ReadApplied)
+	e.uvarint(response.State.Commit - response.State.Applied)
+	e.uvarint(response.State.Applied - response.State.CheckpointApplied)
+	if response.Kind != ReplicatedReadMissing {
+		if response.sqlResult != nil {
+			est := estimateShardResponseWireBytes(response.sqlResult)
+			predLen := uvarintSize(uint64(est))
+			lenPos := len(e.b)
+			for range predLen {
+				e.b = append(e.b, 0)
+			}
+			innerStart := len(e.b)
+			if err := appendEncodedShardResponseFrame(&e, response.sqlResult); err != nil {
+				clear(e.b[frameStart:])
+				sw.buf = e.b[:frameStart]
+				return err
+			}
+			innerLen := len(e.b) - innerStart
+			if innerLen > maxFrameBody {
+				clear(e.b[frameStart:])
+				sw.buf = e.b[:frameStart]
+				return errFieldTooLarge
+			}
+			var lenBuf [binary.MaxVarintLen32]byte
+			n := binary.PutUvarint(lenBuf[:], uint64(innerLen))
+			if n == predLen {
+				copy(e.b[lenPos:lenPos+n], lenBuf[:n])
+			} else if n < predLen {
+				copy(e.b[lenPos:lenPos+n], lenBuf[:n])
+				copy(e.b[lenPos+n:], e.b[innerStart:])
+				e.b = e.b[:len(e.b)-(predLen-n)]
+			} else {
+				diff := n - predLen
+				for range diff {
+					e.b = append(e.b, 0)
+				}
+				copy(e.b[lenPos+n:], e.b[innerStart:innerStart+innerLen])
+				copy(e.b[lenPos:lenPos+n], lenBuf[:n])
+			}
+		} else {
+			e.uvarint(uint64(len(response.Value)))
+			e.b = append(e.b, response.Value...)
+		}
+	}
+	totalFrame := len(e.b) - frameStart
+	if e.err != nil || totalFrame < 5 || totalFrame-5 > maxFrameBody {
+		err := e.err
+		if err == nil {
+			err = errFrameTooLarge
+		}
+		clear(e.b[frameStart:])
+		sw.buf = e.b[:frameStart]
+		return err
+	}
+	if sw.limit > 0 && totalFrame > sw.limit-frameStart {
+		clear(e.b[frameStart:])
+		sw.buf = e.b[:frameStart]
+		return ErrReplicatedMuxWriteBackpressure
+	}
+	binary.BigEndian.PutUint32(e.b[frameStart+1:frameStart+5], uint32(totalFrame-1))
+	sw.buf = e.b
+	return nil
+}
+
 // EncodeReplicatedMuxRequest encodes a full multiplexed request frame ('X')
 // carrying streamID and an optional registerHandle (0 if not registering).
 func (f *FrameEncoder) EncodeReplicatedMuxRequest(
@@ -244,6 +629,9 @@ func (f *FrameEncoder) EncodeReplicatedMuxRequest(
 	registerHandle uint32,
 	request *ReplicatedRequest,
 ) error {
+	if sw, ok := w.(*muxSliceWriter); ok {
+		return appendReplicatedMuxRequestDirect(sw, streamID, registerHandle, request)
+	}
 	if w == nil || streamID == 0 || !validReplicatedRequest(request) {
 		return ErrReplicatedWire
 	}
@@ -368,6 +756,9 @@ func (f *FrameEncoder) EncodeReplicatedMuxCompactRequest(
 	routeHandle uint32,
 	request *ReplicatedRequest,
 ) error {
+	if sw, ok := w.(*muxSliceWriter); ok {
+		return appendReplicatedMuxCompactRequestDirect(sw, streamID, routeHandle, request)
+	}
 	if w == nil || streamID == 0 || routeHandle == 0 || !canUseReplicatedRouteHandle(request) || !validReplicatedRequest(request) {
 		return ErrReplicatedWire
 	}
@@ -451,6 +842,9 @@ func (f *FrameEncoder) EncodeReplicatedMuxResponse(
 	flags uint8,
 	response *ReplicatedResponse,
 ) error {
+	if sw, ok := w.(*muxSliceWriter); ok {
+		return appendReplicatedMuxResponseDirect(sw, streamID, status, flags, response)
+	}
 	if w == nil || streamID == 0 {
 		return ErrReplicatedWire
 	}
@@ -526,6 +920,9 @@ func (f *FrameEncoder) EncodeReplicatedMuxCompactResponse(
 	fence ReplicatedFence,
 	response *ReplicatedResponse,
 ) error {
+	if sw, ok := w.(*muxSliceWriter); ok {
+		return appendReplicatedMuxCompactResponseDirect(sw, streamID, flags, fence, response)
+	}
 	if w == nil || streamID == 0 || !canEncodeReplicatedMuxCompactResponse(response, fence) || !validReplicatedResponse(response) {
 		return ErrReplicatedWire
 	}

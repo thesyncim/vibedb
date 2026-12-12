@@ -145,31 +145,30 @@ func (registry *StaticRegistry) preflightOutbound(
 		(outbound.Message.GetFrom() != outbound.From || outbound.Message.GetTo() != outbound.To) {
 		return outboundFramePlan{}, fmt.Errorf("%w: outer and protobuf member IDs differ", ErrInvalidFrame)
 	}
-	fromNode, err := registry.Node(outbound.Group, outbound.From)
-	if err != nil || fromNode != registry.LocalNode() {
+	fromNode, destination, fromOK, toOK, view, roster, hasRoster := registry.lookupGroupFrameContext(
+		outbound.Group, outbound.From, outbound.To,
+	)
+	if !fromOK || fromNode != registry.LocalNode() {
 		return outboundFramePlan{}, fmt.Errorf("%w: source member is not local", ErrUnauthorized)
 	}
-	destination, err := registry.Node(outbound.Group, outbound.To)
-	if err != nil || destination == registry.LocalNode() {
+	if !toOK || destination == registry.LocalNode() {
 		return outboundFramePlan{}, fmt.Errorf("%w: destination member is not remote", ErrUnauthorized)
 	}
-	view, ok := registry.currentAuthority(outbound.Group)
-	if !ok {
+	if view == nil {
 		return outboundFramePlan{}, fmt.Errorf("%w: missing committed authority", ErrUnauthorized)
 	}
 	if outbound.Quiescence.Present() && outbound.Message == nil {
 		return outboundFramePlan{}, fmt.Errorf("%w: quiescence marker without a heartbeat", ErrInvalidFrame)
 	}
 	if outbound.Authority != nil {
-		roster, ok := registry.rosterDigest(outbound.Group)
-		if !ok {
+		if !hasRoster {
 			return outboundFramePlan{}, fmt.Errorf("%w: missing group roster", ErrUnauthorized)
 		}
 		return registry.preflightAuthorityOutbound(outbound, view, destination, roster)
 	}
-	size, err := raftmember.MeasureOrdinaryMessage(outbound.Message)
+	size, err := validateAndMeasureOrdinaryMessage(outbound.Message)
 	if err != nil {
-		return outboundFramePlan{}, classifyOrdinaryError(err)
+		return outboundFramePlan{}, err
 	}
 	if err := validateAuthorizedMessage(view, outbound.Message, true); err != nil {
 		if retiredOutboundDestination(view, outbound.Message) {
@@ -213,8 +212,8 @@ func (registry *StaticRegistry) preflightAuthorityOutbound(
 	if err := validateAuthorityGroup(message.Request.Group); err != nil {
 		return outboundFramePlan{}, err
 	}
-	if view.version == 0 || view.roles[outbound.From] != MemberVoter ||
-		view.roles[outbound.To] != MemberVoter {
+	if view.version == 0 || view.roleOf(outbound.From) != MemberVoter ||
+		view.roleOf(outbound.To) != MemberVoter {
 		return outboundFramePlan{}, fmt.Errorf("%w: authority endpoints are not current voters", ErrUnauthorized)
 	}
 	request := message.Request
@@ -312,10 +311,7 @@ func (registry *StaticRegistry) appendOutbound(
 			return dst[:start], fmt.Errorf("%w: marshal authority message: %w", ErrInvalidFrame, err)
 		}
 	} else {
-		dst, err = (proto.MarshalOptions{Deterministic: true}).MarshalAppend(dst, outbound.Message)
-		if err != nil {
-			return dst[:start], fmt.Errorf("%w: marshal ordinary message: %w", ErrInvalidFrame, err)
-		}
+		dst = appendCanonicalOrdinaryMessage(dst, outbound.Message)
 	}
 	if len(dst) != start+plan.frameSize {
 		return dst[:start], fmt.Errorf("%w: payload size changed during encode", ErrInvalidFrame)
@@ -401,6 +397,25 @@ func validateQuiescenceMarker(marker raftmember.QuiescenceMarker, message *pb.Me
 // authenticated node comes from PeerTLS. This method neither performs TLS nor
 // derives identity from frame bytes.
 func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame []byte) (Inbound, error) {
+	return registry.decodeInbound(authenticated, frame, nil)
+}
+
+// DecodeInboundInto admits and decodes one complete canonical frame into slab
+// when non-nil, avoiding per-frame protobuf allocations for synchronous callers
+// that do not retain Inbound.Message or Inbound.Authority across calls.
+func (registry *StaticRegistry) DecodeInboundInto(
+	authenticated PeerIdentity,
+	frame []byte,
+	slab *InboundDecodeSlab,
+) (Inbound, error) {
+	return registry.decodeInbound(authenticated, frame, slab)
+}
+
+func (registry *StaticRegistry) decodeInbound(
+	authenticated PeerIdentity,
+	frame []byte,
+	slab *InboundDecodeSlab,
+) (Inbound, error) {
 	if registry == nil || !validPeerIdentity(authenticated) ||
 		authenticated.TrustDomain != registry.trustDomain {
 		return Inbound{}, fmt.Errorf("%w: missing registry or peer identity", ErrUnauthorized)
@@ -420,33 +435,27 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 		header.group.ClusterIncarnation != registry.trustDomain.ClusterIncarnation {
 		return Inbound{}, fmt.Errorf("%w: frame trust domain differs", ErrUnauthorized)
 	}
-	source, err := registry.Node(header.group, header.from)
-	if err != nil || source != authenticated.Node {
+	source, destination, srcOK, dstOK, view, roster, hasRoster := registry.lookupGroupFrameContext(
+		header.group, header.from, header.to,
+	)
+	if !srcOK || source != authenticated.Node {
 		return Inbound{}, fmt.Errorf("%w: authenticated source is not registered member", ErrUnauthorized)
 	}
-	destination, err := registry.Node(header.group, header.to)
-	if err != nil || destination != registry.LocalNode() {
+	if !dstOK || destination != registry.LocalNode() {
 		return Inbound{}, fmt.Errorf("%w: target member is not local", ErrUnauthorized)
 	}
 	if header.kind == frameKindAuthority {
-		roster, ok := registry.rosterDigest(header.group)
-		if !ok || header.roster != roster {
+		if !hasRoster || header.roster != roster {
 			return Inbound{}, fmt.Errorf("%w: read-authority enrollment digest differs", ErrUnauthorized)
 		}
-		inbound, err := registry.decodeAuthorityInbound(header, payload)
+		inbound, err := registry.decodeAuthorityInbound(header, payload, view, slab)
 		inbound.Node = authenticated.Node
 		return inbound, err
 	}
-	if err := preflightOrdinaryPayload(payload); err != nil {
-		return Inbound{}, err
-	}
 
-	message := new(pb.Message)
-	if err := (proto.UnmarshalOptions{DiscardUnknown: false, RecursionLimit: 8}).Unmarshal(payload, message); err != nil {
-		return Inbound{}, fmt.Errorf("%w: decode protobuf: %w", ErrInvalidFrame, err)
-	}
-	if message.GetFrom() != header.from || message.GetTo() != header.to {
-		return Inbound{}, fmt.Errorf("%w: outer and protobuf member IDs differ", ErrInvalidFrame)
+	message, err := decodeCanonicalOrdinaryMessage(payload, header.from, header.to, slab)
+	if err != nil {
+		return Inbound{}, err
 	}
 	var marker raftmember.QuiescenceMarker
 	if header.flags == frameFlagQuiescence {
@@ -455,14 +464,10 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 			return Inbound{}, err
 		}
 	}
-	measured, err := raftmember.MeasureOrdinaryMessage(message)
-	if err != nil {
-		return Inbound{}, classifyOrdinaryError(err)
-	}
-	view, ok := registry.currentAuthority(header.group)
-	if !ok {
+	if view == nil {
 		return Inbound{}, fmt.Errorf("%w: missing committed membership", ErrUnauthorized)
 	}
+	measured := len(payload)
 	// An append whose preceding index is already below our applied membership
 	// cut cannot append anything: Raft answers with its committed index. Strip
 	// the entire suffix before handing it to Raft, including any untrusted
@@ -486,14 +491,10 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 		}
 		return Inbound{}, authorityErr
 	}
-	// Canonical wire encoding (minimal tags/varints/lengths, strictly ascending
-	// field numbers, no duplicates or unknown fields, canonical enum/bool
-	// varints) is already verified by preflightOrdinaryPayload without a second
-	// MarshalAppend + bytes.Equal pass.
 	if discardCommittedPrefix {
 		message.Entries = nil
 		if len(entries) != 0 {
-			measured = proto.Size(message)
+			measured = sizeOrdinaryMessage(message)
 		}
 	}
 	inbound := Inbound{
@@ -509,15 +510,16 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 func (registry *StaticRegistry) decodeAuthorityInbound(
 	header frameHeader,
 	payload []byte,
+	view *authorityView,
+	slab *InboundDecodeSlab,
 ) (Inbound, error) {
 	if len(payload) != raftauthority.CanonicalMessageBytes {
 		return Inbound{}, fmt.Errorf("%w: authority payload bytes %d", ErrUnsupportedFrame, len(payload))
 	}
-	view, ok := registry.currentAuthority(header.group)
-	if !ok || view == nil || header.version != view.version {
+	if view == nil || header.version != view.version {
 		return Inbound{}, fmt.Errorf("%w: authority generation is not current", ErrUnauthorized)
 	}
-	if view.roles[header.from] != MemberVoter || view.roles[header.to] != MemberVoter {
+	if view.roleOf(header.from) != MemberVoter || view.roleOf(header.to) != MemberVoter {
 		return Inbound{}, fmt.Errorf("%w: authority endpoints are not current voters", ErrUnauthorized)
 	}
 	message, err := raftauthority.OpenCanonical(payload)
@@ -539,8 +541,17 @@ func (registry *StaticRegistry) decodeAuthorityInbound(
 	default:
 		return Inbound{}, fmt.Errorf("%w: unknown authority kind", ErrUnsupportedFrame)
 	}
+	if slab != nil {
+		slab.authority = message
+		return Inbound{
+			Group: header.group, From: header.from, Authority: &slab.authority,
+			payloadBytes: raftauthority.CanonicalMessageBytes,
+		}, nil
+	}
+	owned := new(raftauthority.Message)
+	*owned = message
 	return Inbound{
-		Group: header.group, From: header.from, Authority: &message,
+		Group: header.group, From: header.from, Authority: owned,
 		payloadBytes: raftauthority.CanonicalMessageBytes,
 	}, nil
 }
@@ -700,28 +711,34 @@ func validateAuthorizedMessage(
 	if view == nil {
 		return fmt.Errorf("%w: missing dynamic authority", ErrUnauthorized)
 	}
-	fromRole := view.roles[message.GetFrom()]
-	toRole := view.roles[message.GetTo()]
-	_, err := validateAuthorizedConfiguration(view, message.GetEntries())
-	if err != nil {
-		return err
+	fromRole := view.roleOf(message.GetFrom())
+	toRole := view.roleOf(message.GetTo())
+	if len(message.Entries) != 0 {
+		if _, err := validateAuthorizedConfiguration(view, message.Entries); err != nil {
+			return err
+		}
 	}
-	switch message.GetType() {
+	msgType := message.GetType()
+	switch msgType {
 	case pb.MsgApp, pb.MsgHeartbeat, pb.MsgAppResp, pb.MsgHeartbeatResp:
-		fromRole = replicationRole(view, message.GetFrom())
-		toRole = replicationRole(view, message.GetTo())
+		if fromRole == MemberEnrolled {
+			fromRole = replicationRole(view, message.GetFrom())
+		}
+		if toRole == MemberEnrolled {
+			toRole = replicationRole(view, message.GetTo())
+		}
 	}
 	if fromRole == MemberEnrolled || toRole == MemberEnrolled {
 		return fmt.Errorf("%w: member lacks committed role", ErrUnauthorized)
 	}
-	switch message.GetType() {
+	switch msgType {
 	case pb.MsgApp, pb.MsgHeartbeat:
 		// Raft members are authenticated, non-Byzantine participants. A
 		// receiver may still know a newly elected leader as a learner because
 		// it missed promotion. Admit replication to Raft so term/log checks
 		// can reconcile that state; do not publish a voter or serving role.
 		// The local producer still requires its own committed voter role.
-		if outbound && view.roles[message.GetFrom()] != MemberVoter ||
+		if outbound && view.roleOf(message.GetFrom()) != MemberVoter ||
 			fromRole != MemberVoter && fromRole != MemberLearner {
 			return fmt.Errorf("%w: learner cannot originate leader message", ErrUnauthorized)
 		}
@@ -733,7 +750,7 @@ func validateAuthorizedMessage(
 		if !votingMember(view, message.GetFrom()) || !votingMember(view, message.GetTo()) {
 			return fmt.Errorf("%w: vote traffic requires voters", ErrUnauthorized)
 		}
-		if outbound && (message.GetType() == pb.MsgVote || message.GetType() == pb.MsgPreVote) && fromRole != MemberVoter {
+		if outbound && (msgType == pb.MsgVote || msgType == pb.MsgPreVote) && fromRole != MemberVoter {
 			return fmt.Errorf("%w: local learner cannot campaign", ErrUnauthorized)
 		}
 	case pb.MsgTimeoutNow:
@@ -741,7 +758,7 @@ func validateAuthorizedMessage(
 			return fmt.Errorf("%w: leader-transfer traffic requires voters", ErrUnauthorized)
 		}
 	default:
-		return fmt.Errorf("%w: ordinary type %s", ErrUnsupportedFrame, message.GetType())
+		return fmt.Errorf("%w: ordinary type %s", ErrUnsupportedFrame, msgType)
 	}
 	return nil
 }
@@ -751,7 +768,7 @@ func validateAuthorizedMessage(
 // target becomes leader. Merely adding an endpoint or retaining an old grant
 // does not authorize it: the grant must still name this exact initial cut.
 func replicationRole(view *authorityView, member uint64) MemberRole {
-	if role := view.roles[member]; role != MemberEnrolled {
+	if role := view.roleOf(member); role != MemberEnrolled {
 		return role
 	}
 	if member == view.grant.TargetMember && view.grant.Valid() &&
@@ -763,10 +780,11 @@ func replicationRole(view *authorityView, member uint64) MemberRole {
 }
 
 func votingMember(view *authorityView, member uint64) bool {
-	if view.roles[member] == MemberVoter {
+	role := view.roleOf(member)
+	if role == MemberVoter {
 		return true
 	}
-	return view.roles[member] == MemberLearner && view.promotion != nil &&
+	return role == MemberLearner && view.promotion != nil &&
 		view.promotion.TargetMember == member && view.grant.TargetMember == member &&
 		view.promotion.AuthorizationDigest == view.grant.Digest() &&
 		view.promotion.Version > view.version

@@ -1070,22 +1070,93 @@ func EncodeReplicatedResponse(w io.Writer, response *ReplicatedResponse) error {
 	return (&FrameEncoder{}).EncodeReplicatedResponse(w, response)
 }
 
-// EncodeReplicatedResponse emits one canonical native response frame into
-// the encoder's owned arena, retaining it for the next call. Any in-process
-// semantic SQL result is encoded directly into the same arena before the
-// single Write, avoiding an intermediate bytes.Buffer allocation and copy.
+// EncodeReplicatedResponse emits one canonical native response frame. When
+// response.sqlResult is nil, small frames (<= replicatedBorrowedCoalesceBytes)
+// coalesce into a pooled scratch buffer for a single Write, while large
+// payloads (> replicatedBorrowedCoalesceBytes) scatter-write the fixed header
+// and borrowed payload without allocating or copying megabytes. Any in-process
+// semantic SQL result is encoded directly into the encoder's owned arena before
+// a single Write.
 func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *ReplicatedResponse) error {
 	if w == nil || !validReplicatedResponse(response) {
 		return ErrReplicatedWire
 	}
 	isReadResponse := isReplicatedReadResponseKind(response.Kind)
-	bodyHint := replicatedResponseFixedBodyBytes + len(response.Completion)
-	if isReadResponse {
-		bodyHint = replicatedReadResponseFixedBodyBytes + len(response.Value)
-		if response.sqlResult != nil {
-			bodyHint += estimateShardResponseWireBytes(response.sqlResult)
+	if response.sqlResult == nil {
+		var payload []byte
+		if isReadResponse {
+			payload = response.Value
+		} else {
+			payload = response.Completion
 		}
+		scratch := replicatedBorrowedScratchPool.Get().(*replicatedBorrowedScratch)
+		e := encbuf{b: scratch.bytes[:5]}
+		e.u8(replicatedWireVersion)
+		e.u8(uint8(response.Kind))
+		e.u8(uint8(response.Refusal))
+		e.u8(uint8(response.Outcome.Code))
+		if response.HasState {
+			e.u8(1)
+			encodeReplicatedMemberState(&e, response.State)
+		} else {
+			e.u8(0)
+		}
+		e.u64(response.Outcome.AppliedIndex)
+		e.u64(response.Outcome.CompletionAppliedSequence)
+		encodeReplicatedDigest(&e, response.RequestDigest)
+		if isReadResponse {
+			// validReplicatedResponse guarantees len(response.Completion) == 0.
+			e.u32(0)
+			e.u64(response.ReadApplied)
+		}
+		e.u32(uint32(len(payload)))
+		totalLen := len(e.b) + len(payload)
+		if e.err != nil || totalLen-5 > maxFrameBody {
+			releaseReplicatedBorrowedScratch(scratch, len(e.b))
+			if e.err != nil {
+				return e.err
+			}
+			return errFrameTooLarge
+		}
+		e.b[0] = tagReplicatedResponse
+		binary.BigEndian.PutUint32(e.b[1:5], uint32(totalLen-1))
+		if totalLen <= replicatedBorrowedCoalesceBytes {
+			e.b = append(e.b, payload...)
+			written, err := w.Write(e.b)
+			releaseReplicatedBorrowedScratch(scratch, len(e.b))
+			if err == nil && written != len(e.b) {
+				return io.ErrShortWrite
+			}
+			return err
+		}
+		var err error
+		if _, isConn := w.(net.Conn); isConn {
+			var bufsArr [2][]byte
+			bufsArr[0] = e.b
+			bufsArr[1] = payload
+			buffers := net.Buffers(bufsArr[:2])
+			var written int64
+			written, err = buffers.WriteTo(w)
+			if err == nil && written != int64(totalLen) {
+				err = io.ErrShortWrite
+			}
+		} else {
+			var n int
+			n, err = w.Write(e.b)
+			if err == nil && n != len(e.b) {
+				err = io.ErrShortWrite
+			}
+			if err == nil {
+				n, err = w.Write(payload)
+				if err == nil && n != len(payload) {
+					err = io.ErrShortWrite
+				}
+			}
+		}
+		releaseReplicatedBorrowedScratch(scratch, len(e.b))
+		return err
 	}
+	bodyHint := replicatedReadResponseFixedBodyBytes + estimateShardResponseWireBytes(response.sqlResult)
 	e := newFrameEncoder(f.arena, bodyHint)
 	defer func() { f.arena = keepFrameArena(e.b) }()
 	e.u8(replicatedWireVersion)
@@ -1104,23 +1175,19 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 	e.bytes(response.Completion)
 	if isReadResponse {
 		e.u64(response.ReadApplied)
-		if response.sqlResult != nil {
-			// This is the only response encoding boundary. The caller retains the
-			// reply lease through encoding and writing, including a slow socket writer.
-			valueLenAt := len(e.b)
-			e.u32(0)
-			innerStart := len(e.b)
-			if err := appendEncodedShardResponseFrame(&e, response.sqlResult); err != nil {
-				return err
-			}
-			innerLen := len(e.b) - innerStart
-			if innerLen > maxFrameBody {
-				return errFieldTooLarge
-			}
-			binary.BigEndian.PutUint32(e.b[valueLenAt:valueLenAt+4], uint32(innerLen))
-		} else {
-			e.bytes(response.Value)
+		// This is the only response encoding boundary. The caller retains the
+		// reply lease through encoding and writing, including a slow socket writer.
+		valueLenAt := len(e.b)
+		e.u32(0)
+		innerStart := len(e.b)
+		if err := appendEncodedShardResponseFrame(&e, response.sqlResult); err != nil {
+			return err
 		}
+		innerLen := len(e.b) - innerStart
+		if innerLen > maxFrameBody {
+			return errFieldTooLarge
+		}
+		binary.BigEndian.PutUint32(e.b[valueLenAt:valueLenAt+4], uint32(innerLen))
 	}
 	if e.err != nil {
 		return e.err

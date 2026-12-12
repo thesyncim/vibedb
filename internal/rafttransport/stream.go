@@ -332,33 +332,62 @@ func (receiver *OrdinaryReceiver) Serve(
 		if frameBytes < FrameHeaderBytes || frameBytes > MaxFrameBytes {
 			return ErrFrameTooLarge
 		}
-		ownedFrame := receiver.frames.get(int(frameBytes))
-		frame := ownedFrame.bytes
-		if !deadlineSet && reader.Buffered() < int(frameBytes) {
-			if err := connection.SetReadDeadline(deadline); err != nil {
+		frameLen := int(frameBytes)
+		var (
+			inbound   Inbound
+			decodeErr error
+		)
+		if reader.Buffered() >= frameLen {
+			// Frame is already resident in bufio.Reader: decode directly without
+			// pool checkout or an extra byte copy (DecodeInbound detaches all
+			// retained slices before returning).
+			frame, peekErr := reader.Peek(frameLen)
+			if peekErr != nil {
+				if contextErr := context.Cause(ctx); contextErr != nil {
+					return contextErr
+				}
+				return fmt.Errorf("%w: stream record body: %w", ErrInvalidFrame, peekErr)
+			}
+			if err := receiver.registry.VerifyPeerConnectionBinding(connection); err != nil &&
+				!errors.Is(err, ErrPeerUnauthorized) {
+				return err
+			}
+			inbound, decodeErr = receiver.registry.DecodeInbound(identity, frame)
+			if _, discardErr := reader.Discard(frameLen); discardErr != nil {
+				if contextErr := context.Cause(ctx); contextErr != nil {
+					return contextErr
+				}
+				return fmt.Errorf("%w: stream record body: %w", ErrInvalidFrame, discardErr)
+			}
+		} else {
+			ownedFrame := receiver.frames.get(frameLen)
+			frame := ownedFrame.bytes
+			if !deadlineSet {
+				if err := connection.SetReadDeadline(deadline); err != nil {
+					receiver.frames.put(ownedFrame)
+					return err
+				}
+			}
+			_, err = io.ReadFull(reader, frame)
+			if err != nil {
+				receiver.frames.put(ownedFrame)
+				if contextErr := context.Cause(ctx); contextErr != nil {
+					return contextErr
+				}
+				return fmt.Errorf("%w: stream record body: %w", ErrInvalidFrame, err)
+			}
+			// The directory may rotate while a complete frame is arriving. Keep
+			// the pre-read binding check so stale peers fail before consuming more
+			// traffic, and verify again at the frame boundary before decoding or
+			// delivering bytes received during that transition.
+			if err := receiver.registry.VerifyPeerConnectionBinding(connection); err != nil &&
+				!errors.Is(err, ErrPeerUnauthorized) {
 				receiver.frames.put(ownedFrame)
 				return err
 			}
-		}
-		_, err = io.ReadFull(reader, frame)
-		if err != nil {
+			inbound, decodeErr = receiver.registry.DecodeInbound(identity, frame)
 			receiver.frames.put(ownedFrame)
-			if contextErr := context.Cause(ctx); contextErr != nil {
-				return contextErr
-			}
-			return fmt.Errorf("%w: stream record body: %w", ErrInvalidFrame, err)
 		}
-		// The directory may rotate while a complete frame is arriving. Keep
-		// the pre-read binding check so stale peers fail before consuming more
-		// traffic, and verify again at the frame boundary before decoding or
-		// delivering bytes received during that transition.
-		if err := receiver.registry.VerifyPeerConnectionBinding(connection); err != nil &&
-			!errors.Is(err, ErrPeerUnauthorized) {
-			receiver.frames.put(ownedFrame)
-			return err
-		}
-		inbound, decodeErr := receiver.registry.DecodeInbound(identity, frame)
-		receiver.frames.put(ownedFrame)
 		if errors.Is(decodeErr, ErrRetiredSourceResponse) {
 			continue
 		}
@@ -411,7 +440,14 @@ func (pool *frameBufferPool) get(size int) *pooledFrameBuffer {
 		buffer = new(pooledFrameBuffer)
 	}
 	if cap(buffer.bytes) < size {
-		buffer.bytes = make([]byte, size)
+		allocCap := size
+		if pool.retain > 0 && size <= pool.retain {
+			allocCap, _, _ = frameBufferCapacity(max(size, 256), pool.retain)
+			if allocCap < size {
+				allocCap = size
+			}
+		}
+		buffer.bytes = make([]byte, size, allocCap)
 	} else {
 		buffer.bytes = buffer.bytes[:size]
 	}

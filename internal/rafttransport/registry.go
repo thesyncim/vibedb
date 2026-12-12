@@ -332,6 +332,38 @@ func (registry *StaticRegistry) OnPeerRetired(hook func(NodeID)) {
 	registry.retiredHooks = append(registry.retiredHooks, hook)
 }
 
+type groupMemberNode struct {
+	memberID uint64
+	node     NodeID
+}
+
+type groupReadSnapshot struct {
+	members   []groupMemberNode
+	authority *authoritySlot
+	digest    [sha256.Size]byte
+	hasDigest bool
+}
+
+func (g *groupReadSnapshot) lookupPair(from, to uint64) (fromNode, toNode NodeID, fromOK, toOK bool) {
+	for i := range g.members {
+		m := &g.members[i]
+		if m.memberID == from {
+			fromNode = m.node
+			fromOK = true
+			if toOK {
+				return
+			}
+		} else if m.memberID == to {
+			toNode = m.node
+			toOK = true
+			if fromOK {
+				return
+			}
+		}
+	}
+	return
+}
+
 // registryReadSnapshot is a pre-merged, immutable copy-on-write read view of
 // static + dynamic enrollment state. Writers publish a fresh snapshot under
 // dynamicMu while hot-path readers perform a single atomic pointer load and
@@ -344,6 +376,7 @@ type registryReadSnapshot struct {
 	digests              map[raftmember.GroupKey][sha256.Size]byte
 	legacyDigests        map[raftmember.GroupKey][sha256.Size]byte
 	authorities          map[raftmember.GroupKey]*authoritySlot
+	groups               map[raftmember.GroupKey]groupReadSnapshot
 	peerDigest           [sha256.Size]byte
 	hasDynamicPeerDigest bool
 	directoryRevision    uint64
@@ -437,7 +470,56 @@ func (registry *StaticRegistry) buildReadSnapshot(current *dynamicEnrollment) *r
 			snap.hasDynamicPeerDigest = true
 		}
 	}
+	// Pre-merge per-group routing + authority + digest into one compact lookup
+	// entry so EncodeOutbound and DecodeInbound resolve fromNode, toNode,
+	// authority, and roster digest in a single map lookup.
+	groupCount := max(len(snap.authorities), len(snap.digests))
+	if groupCount > 0 || len(snap.nodes) > 0 {
+		snap.groups = make(map[raftmember.GroupKey]groupReadSnapshot, groupCount)
+		for g, slot := range snap.authorities {
+			entry := snap.groups[g]
+			entry.authority = slot
+			snap.groups[g] = entry
+		}
+		for g, digest := range snap.digests {
+			entry := snap.groups[g]
+			entry.digest = digest
+			entry.hasDigest = true
+			snap.groups[g] = entry
+		}
+		for k, node := range snap.nodes {
+			entry := snap.groups[k.group]
+			entry.members = append(entry.members, groupMemberNode{memberID: k.memberID, node: node})
+			snap.groups[k.group] = entry
+		}
+	}
 	return snap
+}
+
+func (registry *StaticRegistry) lookupGroupFrameContext(
+	group raftmember.GroupKey,
+	from, to uint64,
+) (fromNode, toNode NodeID, fromOK, toOK bool, view *authorityView, roster [sha256.Size]byte, hasRoster bool) {
+	if snap := registry.readSnap.Load(); snap != nil {
+		if g, ok := snap.groups[group]; ok {
+			fromNode, toNode, fromOK, toOK = g.lookupPair(from, to)
+			if g.authority != nil {
+				view = g.authority.view.Load()
+			}
+			return fromNode, toNode, fromOK, toOK, view, g.digest, g.hasDigest
+		}
+		return NodeID{}, NodeID{}, false, false, nil, [sha256.Size]byte{}, false
+	}
+	var err error
+	if fromNode, err = registry.Node(group, from); err == nil {
+		fromOK = true
+	}
+	if toNode, err = registry.Node(group, to); err == nil {
+		toOK = true
+	}
+	view, _ = registry.currentAuthority(group)
+	roster, hasRoster = registry.rosterDigest(group)
+	return
 }
 
 func (registry *StaticRegistry) publishDynamic(next *dynamicEnrollment) {
@@ -478,15 +560,44 @@ type dynamicEnrollment struct {
 	retiredCount  int // retired tombstones that hide immutable mappings
 }
 
+type memberRoleEntry struct {
+	memberID uint64
+	role     MemberRole
+}
+
 type authorityView struct {
 	version      uint64
 	roles        map[uint64]MemberRole
+	roleList     []memberRoleEntry
 	grant        membershipgrant.Grant
 	revokedGrant membershipgrant.Grant
 	promotion    *raftmember.DurablePromotionProof
 	// replay belongs to the same durable Runtime incarnation. It proves old
 	// configuration bytes, never a historical sender role.
 	replay raftmember.CommittedConfigurationReplay
+}
+
+func buildRoleList(roles map[uint64]MemberRole) []memberRoleEntry {
+	if len(roles) == 0 {
+		return nil
+	}
+	list := make([]memberRoleEntry, 0, len(roles))
+	for id, role := range roles {
+		list = append(list, memberRoleEntry{memberID: id, role: role})
+	}
+	return list
+}
+
+func (v *authorityView) roleOf(memberID uint64) MemberRole {
+	if len(v.roleList) > 0 {
+		for i := range v.roleList {
+			if v.roleList[i].memberID == memberID {
+				return v.roleList[i].role
+			}
+		}
+		return MemberEnrolled
+	}
+	return v.roles[memberID]
 }
 
 type authoritySlot struct{ view atomic.Pointer[authorityView] }
@@ -605,7 +716,7 @@ func NewStaticRegistry(local NodeID, members []Member, limits Limits) (*StaticRe
 			}
 		}
 		slot := &authoritySlot{}
-		slot.view.Store(&authorityView{version: detached[first].ReplicaSetVersion, roles: roles})
+		slot.view.Store(&authorityView{version: detached[first].ReplicaSetVersion, roles: roles, roleList: buildRoleList(roles)})
 		registry.authorities[group] = slot
 		first = last
 	}
@@ -1601,7 +1712,7 @@ func (registry *StaticRegistry) installGroup(
 	if voters == 0 {
 		return ErrInvalidRole
 	}
-	view := &authorityView{version: version, roles: roles}
+	view := &authorityView{version: version, roles: roles, roleList: buildRoleList(roles)}
 	if grant != (membershipgrant.Grant{}) {
 		if grant.Group != group || !grantFitsCommittedCut(view, grant) {
 			return ErrReplicaSet
@@ -2190,7 +2301,7 @@ func (registry *StaticRegistry) publishCommittedAuthority(
 	if replay == nil {
 		replay = current.replay
 	}
-	slot.view.Store(&authorityView{version: version, roles: roles, grant: current.grant,
+	slot.view.Store(&authorityView{version: version, roles: roles, roleList: buildRoleList(roles), grant: current.grant,
 		revokedGrant: current.revokedGrant, replay: replay})
 	return nil
 }

@@ -193,6 +193,7 @@ func (t *clientRouteTable) activeCount() int {
 type muxStreamSlot struct {
 	mu            sync.Mutex
 	inUse         bool
+	wantsBuf      bool
 	gen           uint32
 	streamID      uint32
 	maxResp       int
@@ -338,6 +339,7 @@ func (c *ReplicatedMuxConn) Close() error {
 		return nil
 	}
 	c.fail(net.ErrClosed)
+	c.writer.stopTimers()
 	c.writer.waitBackground()
 	<-c.readerDone
 	return nil
@@ -541,6 +543,7 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 	}
 	streamID := (gen << c.slotBits) | slotIdx
 	slot.inUse = true
+	slot.wantsBuf = payloadBuf != nil
 	slot.streamID = streamID
 	slot.maxResp = maxResp
 	slot.maxValueBytes = maxCompactResponseValueBytes(request)
@@ -643,24 +646,16 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		if hasResp {
 			*dst = slot.respVal
 			if payloadBuf != nil {
-				buf := (*payloadBuf)[:0]
-				if len(slot.respVal.Completion) != 0 {
-					start := len(buf)
-					buf = append(buf, slot.respVal.Completion...)
-					dst.Completion = buf[start:len(buf):len(buf)]
-				}
-				if len(slot.respVal.Value) != 0 {
-					start := len(buf)
-					buf = append(buf, slot.respVal.Value...)
-					dst.Value = buf[start:len(buf):len(buf)]
-				}
-				*payloadBuf = buf
-			} else {
-				if len(slot.respVal.Completion) != 0 {
-					dst.Completion = detachReplicatedPayload(slot.respVal.Completion)
-				}
-				if len(slot.respVal.Value) != 0 {
-					dst.Value = detachReplicatedPayload(slot.respVal.Value)
+				// Zero-copy swap: readLoop populated slot.payloadBuf and pointed
+				// dst.Completion / dst.Value into it; hand that backing array to
+				// the caller and retain the caller's previous buffer (if within
+				// the bounded pool cap) for the next RPC on this slot.
+				callerPrev := *payloadBuf
+				*payloadBuf = slot.payloadBuf
+				if cap(callerPrev) <= replicatedReadScratchMaxPoolCap {
+					slot.payloadBuf = callerPrev[:0]
+				} else {
+					slot.payloadBuf = nil
 				}
 			}
 		} else {
@@ -668,6 +663,7 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		}
 		slot.hasResp = false
 		slot.respVal = ReplicatedResponse{}
+		slot.wantsBuf = false
 		if cap(slot.payloadBuf) > replicatedReadScratchMaxPoolCap {
 			slot.payloadBuf = nil
 		}
@@ -901,13 +897,28 @@ func (c *ReplicatedMuxConn) readLoop() {
 			return
 		}
 
-		body, fromScratch := allocReplicatedReadBody(readBuf, rem, true)
-		if _, err := io.ReadFull(c.reader, body); err != nil {
-			c.fail(err)
-			return
-		}
-		if !fromScratch && cap(body) <= replicatedReadScratchMaxPoolCap {
-			readBuf = body[:0]
+		var (
+			body   []byte
+			peeked bool
+		)
+		if c.reader.Buffered() >= rem {
+			var peekErr error
+			body, peekErr = c.reader.Peek(rem)
+			if peekErr != nil {
+				c.fail(peekErr)
+				return
+			}
+			peeked = true
+		} else {
+			var fromScratch bool
+			body, fromScratch = allocReplicatedReadBody(readBuf, rem, true)
+			if _, err := io.ReadFull(c.reader, body); err != nil {
+				c.fail(err)
+				return
+			}
+			if !fromScratch && cap(body) <= replicatedReadScratchMaxPoolCap {
+				readBuf = body[:0]
+			}
 		}
 
 		var (
@@ -935,18 +946,27 @@ func (c *ReplicatedMuxConn) readLoop() {
 			slot.hasResp = hasResp
 			if hasResp {
 				slot.respVal = c.readDecoded
-				buf := slot.payloadBuf[:0]
-				if len(c.readDecoded.Completion) != 0 {
-					start := len(buf)
-					buf = append(buf, c.readDecoded.Completion...)
-					slot.respVal.Completion = buf[start:len(buf):len(buf)]
+				if slot.wantsBuf {
+					buf := slot.payloadBuf[:0]
+					if len(c.readDecoded.Completion) != 0 {
+						start := len(buf)
+						buf = append(buf, c.readDecoded.Completion...)
+						slot.respVal.Completion = buf[start:len(buf):len(buf)]
+					}
+					if len(c.readDecoded.Value) != 0 {
+						start := len(buf)
+						buf = append(buf, c.readDecoded.Value...)
+						slot.respVal.Value = buf[start:len(buf):len(buf)]
+					}
+					slot.payloadBuf = buf
+				} else {
+					if len(c.readDecoded.Completion) != 0 {
+						slot.respVal.Completion = detachReplicatedPayload(c.readDecoded.Completion)
+					}
+					if len(c.readDecoded.Value) != 0 {
+						slot.respVal.Value = detachReplicatedPayload(c.readDecoded.Value)
+					}
 				}
-				if len(c.readDecoded.Value) != 0 {
-					start := len(buf)
-					buf = append(buf, c.readDecoded.Value...)
-					slot.respVal.Value = buf[start:len(buf):len(buf)]
-				}
-				slot.payloadBuf = buf
 			} else {
 				slot.respVal = ReplicatedResponse{}
 			}
@@ -957,5 +977,11 @@ func (c *ReplicatedMuxConn) readLoop() {
 		}
 		slot.mu.Unlock()
 		c.readDecoded = ReplicatedResponse{}
+		if peeked {
+			if _, err := c.reader.Discard(rem); err != nil {
+				c.fail(err)
+				return
+			}
+		}
 	}
 }

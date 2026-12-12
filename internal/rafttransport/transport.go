@@ -1353,6 +1353,7 @@ func (transport *OrdinaryTransport) PingIdlePeers(now time.Time, bootIncarnation
 			peers = append(peers, peer)
 		}
 	}
+	clear(peers[len(peers):cap(peers)])
 	transport.pingScratch = peers
 	transport.mu.Unlock()
 	at := transport.sinceEpoch(now)

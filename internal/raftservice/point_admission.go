@@ -40,6 +40,17 @@ type pointReadAdmissionHost interface {
 	) (attempted, admitted, authorized bool, result multiraft.PointReadAdmission, err error)
 }
 
+func makePointReadAuthorizeFn(
+	authorize ConcurrentReadAuthorization,
+	command CommandFence,
+) func(raftmember.RuntimeIdentity, raftmember.RuntimeStatus, raftauthority.AuthorityToken) bool {
+	return func(identity raftmember.RuntimeIdentity, status raftmember.RuntimeStatus, _ raftauthority.AuthorityToken) bool {
+		return authorize(ServingState{
+			Identity: identity, Command: command, Status: status,
+		})
+	}
+}
+
 // normalizePointReadRequest gives the serialized fallback the same decision
 // as a concurrent admission callback. The two callback forms are mutually
 // exclusive: accepting both would make a fallback trust an unverified claim
@@ -133,11 +144,7 @@ func (owner *Owner) tryReadLinearizableDataInto(
 	}
 	var authorizeFn func(raftmember.RuntimeIdentity, raftmember.RuntimeStatus, raftauthority.AuthorityToken) bool
 	if request.ConcurrentAuthorize != nil {
-		authorizeFn = func(identity raftmember.RuntimeIdentity, status raftmember.RuntimeStatus, token raftauthority.AuthorityToken) bool {
-			return request.ConcurrentAuthorize(ServingState{
-				Identity: identity, Command: view.command, Status: status,
-			})
-		}
+		authorizeFn = makePointReadAuthorizeFn(request.ConcurrentAuthorize, view.command)
 	}
 	attempted, admitted, authorized, admission, err := direct.TryReadPointAdmission(
 		request.Fence.Group, view.identity, request.Fence.Term, authorizeFn,
@@ -308,11 +315,7 @@ func (owner *Owner) tryReadLinearizablePointInto(
 	if direct, ok := owner.host.(pointReadAdmissionHost); ok {
 		var authorizeFn func(raftmember.RuntimeIdentity, raftmember.RuntimeStatus, raftauthority.AuthorityToken) bool
 		if request.ConcurrentAuthorize != nil {
-			authorizeFn = func(identity raftmember.RuntimeIdentity, status raftmember.RuntimeStatus, token raftauthority.AuthorityToken) bool {
-				return request.ConcurrentAuthorize(ServingState{
-					Identity: identity, Command: view.command, Status: status,
-				})
-			}
+			authorizeFn = makePointReadAuthorizeFn(request.ConcurrentAuthorize, view.command)
 		}
 		attempted, admitted, authorized, admission, err = direct.TryReadPointAdmission(
 			request.Fence.Group, view.identity, request.Fence.Term, authorizeFn,
