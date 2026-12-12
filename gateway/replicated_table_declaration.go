@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/query"
@@ -80,6 +81,7 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 		var uniqueConstraints [][]string
 		for _, column := range tree.CreateTable.Columns {
 			ptr := string(column.Path.AppendPointer(nil))
+			colName := strings.TrimPrefix(ptr, "/")
 			colInfo := driver.ColumnInfo{
 				Path:          ptr,
 				Types:         column.Type,
@@ -88,17 +90,34 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 				DefaultSQL:    column.DefaultSQL,
 				GeneratedExpr: column.GeneratedSQL,
 			}
-			if column.Identity == sqlast.IdentityAlways {
+			if column.Serial != sqlast.SerialNone {
+				seqName := input.Table + "_" + colName + "_seq"
+				colInfo.Serial = true
+				colInfo.IdentitySequence = seqName
+				if colInfo.DefaultSQL == "" {
+					colInfo.DefaultSQL = "nextval('" + strings.ReplaceAll(seqName, "'", "''") + "')"
+				}
+			} else if column.Identity == sqlast.IdentityAlways {
 				colInfo.Identity = "always"
+				colInfo.IdentitySequence = input.Table + "_" + colName + "_seq"
 			} else if column.Identity == sqlast.IdentityByDefault {
 				colInfo.Identity = "by_default"
+				colInfo.IdentitySequence = input.Table + "_" + colName + "_seq"
 			}
 			info.Columns = append(info.Columns, colInfo)
 			if column.Unique && ptr != profile.PrimaryKey {
 				uniqueConstraints = append(uniqueConstraints, []string{ptr})
 			}
 			if strings.TrimSpace(column.CheckSQL) != "" {
-				addCheck(column.CheckName, column.CheckSQL)
+				chkName := column.CheckName
+				if chkName == "" {
+					base := input.Table + "_" + colName + "_check"
+					chkName = base
+					for suffix := 1; slices.Contains(checkNames, chkName); suffix++ {
+						chkName = base + strconv.Itoa(suffix)
+					}
+				}
+				addCheck(chkName, column.CheckSQL)
 			}
 		}
 		for _, uc := range tree.CreateTable.UniqueConstraints {
@@ -187,6 +206,9 @@ func (s *Snapshot) declaredTableInfo(table string) (driver.TableInfo, bool) {
 	}
 	info := s.replicatedTableDeclarations[i].info
 	info.Columns = slices.Clone(info.Columns)
+	info.Checks = slices.Clone(info.Checks)
+	info.CheckNames = slices.Clone(info.CheckNames)
+	info.ForeignKeys = slices.Clone(info.ForeignKeys)
 	return info, true
 }
 

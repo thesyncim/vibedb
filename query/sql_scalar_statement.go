@@ -217,9 +217,10 @@ type statementScalar struct {
 	// sort only when the executing Workspace names this same plan,
 	// so a restriction can never skip work for a foreign plan.
 	tinTopKPlan *plan
-	// sequences is borrowed from ExecOptions.Sequences for the duration of
-	// execute and cleared on return.
-	sequences SequenceProvider
+	// sequences and catalogFuncs are borrowed from ExecOptions for the duration
+	// of execute and cleared on return.
+	sequences    SequenceProvider
+	catalogFuncs CatalogFuncProvider
 }
 
 // bindColumnarGroupPostOrder attaches a post-aggregation ORDER BY + LIMIT/OFFSET
@@ -1833,8 +1834,10 @@ func (r *statementScalar) execute(
 ) (cursor Cursor, err error) {
 	result := &exec.Result
 	r.sequences = options.Sequences
+	r.catalogFuncs = options.CatalogFuncs
 	defer func() {
 		r.sequences = nil
+		r.catalogFuncs = nil
 		r.clearValues()
 	}()
 	defer func() {

@@ -1187,22 +1187,18 @@ func TestAPositionCountsCharactersNotBytes(t *testing.T) {
 // grows the constructs they need, this test fails and the documentation gets
 // revisited instead of quietly becoming wrong.
 func TestCatalogQueriesAreRefused(t *testing.T) {
-	probes := map[string]string{
+	// psql's OPERATOR(pg_catalog.~) / COLLATE probe still lies outside the
+	// bounded SQL syntax and falls through to the cold catalog shim.
+	refusedProbes := map[string]string{
 		"psql \\d": `SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c ` +
 			`LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ` +
 			`WHERE c.relname OPERATOR(pg_catalog.~) '^(users)$' COLLATE pg_catalog.default ` +
 			`AND pg_catalog.pg_table_is_visible(c.oid) ORDER BY 2, 3`,
-		"psql \\d columns": `SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) ` +
-			`FROM pg_catalog.pg_attribute a WHERE a.attrelid = '16384' AND a.attnum > 0 ` +
-			`AND NOT a.attisdropped ORDER BY a.attnum`,
-		"information_schema": `SELECT table_name FROM information_schema.tables ` +
-			`WHERE table_schema = ANY (current_schemas(false))`,
-		"regclass cast": `SELECT 'users'::regclass::oid`,
 	}
-	for name, sql := range probes {
+	for name, sql := range refusedProbes {
 		_, err := sqlast.Parse(sql)
 		if err == nil {
-			t.Errorf("%s parsed; doc.go claims this dialect refuses catalog queries", name)
+			t.Errorf("%s parsed unexpectedly", name)
 			continue
 		}
 		var parse *sqlast.ParseError
@@ -1211,6 +1207,22 @@ func TestCatalogQueriesAreRefused(t *testing.T) {
 			continue
 		}
 		t.Logf("%s refused at %d:%d: %s", name, parse.Line, parse.Col, parse.Msg)
+	}
+
+	// First-class pg_catalog / information_schema / scalar-func / regclass
+	// queries now parse natively without needing the cold shim.
+	nativeProbes := map[string]string{
+		"psql \\d columns": `SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) ` +
+			`FROM pg_catalog.pg_attribute a WHERE a.attrelid = '16384' AND a.attnum > 0 ` +
+			`AND NOT a.attisdropped ORDER BY a.attnum`,
+		"information_schema": `SELECT table_name FROM information_schema.tables ` +
+			`WHERE table_schema = ANY (current_schemas(false))`,
+		"regclass cast": `SELECT 'users'::regclass::oid`,
+	}
+	for name, sql := range nativeProbes {
+		if _, err := sqlast.Parse(sql); err != nil {
+			t.Errorf("%s failed to parse natively: %v", name, err)
+		}
 	}
 }
 

@@ -2,7 +2,6 @@ package sql
 
 import (
 	"strconv"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -1293,6 +1292,31 @@ func (p *Parser) parseTypedHeadResultColumn(col ResultColumn) (ResultColumn, err
 	target, supported, _ := scalarTypedStringHead(p.tok)
 	head := p.tok
 	p.advance()
+	if fnNode, matched, err := p.tryPGCatalogScalarFunc(head, scalarSelect); matched {
+		if err != nil {
+			return col, err
+		}
+		expr, err := p.continueScalarExpression(fnNode, scalarSelect)
+		if err != nil {
+			return col, err
+		}
+		if p.booleanContinues() {
+			expr, err = p.continueSelectPredicate(col, expr)
+			if err != nil {
+				return col, err
+			}
+		}
+		col.Scalar = expr
+		alias, err := p.parseColumnAlias(true)
+		if err != nil {
+			return col, err
+		}
+		col.Alias = alias
+		if col.Alias == "" {
+			col.Alias = typedConstantOutputName(expr)
+		}
+		return col, nil
+	}
 	if p.tok.kind != tokString {
 		if err := p.rejectUnsupportedTypedStringSuffix(head); err != nil {
 			return col, err
@@ -2799,7 +2823,15 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 	p.advance()
 	defaultAlias := ref.Name
 	if p.tok.kind == tokDot {
-		if !equalFoldASCII(ref.Name, "pg_catalog") && !equalFoldASCII(ref.Name, "pg_temp") {
+		var schemaPrefix string
+		switch {
+		case equalFoldASCII(ref.Name, "pg_catalog"):
+			schemaPrefix = "pg_catalog"
+		case equalFoldASCII(ref.Name, "information_schema"):
+			schemaPrefix = "information_schema"
+		case equalFoldASCII(ref.Name, "pg_temp"):
+			schemaPrefix = "pg_temp"
+		default:
 			return ref, p.errHere("qualified collection names (schema.table) are not supported: a dotted name here would be indistinguishable from a range variable and a field")
 		}
 		p.advance() // '.'
@@ -2810,14 +2842,14 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 			}
 		case tokQuotedIdent:
 		default:
-			return ref, p.errHere("expected a catalog table name after pg_catalog.")
+			return ref, p.errHere("expected a catalog table name after " + schemaPrefix + ".")
 		}
 		if p.tok.text == "" {
 			return ref, p.errHere("a catalog table name may not be empty")
 		}
 		tableName := p.internToken(p.tok)
 		p.advance()
-		ref.Name = qualifySchemaCollection(strings.ToLower(ref.Name), tableName)
+		ref.Name = qualifySchemaCollection(schemaPrefix, tableName)
 		defaultAlias = tableName
 	}
 	alias, err := p.parseTableAlias()
@@ -3360,6 +3392,9 @@ func (p *Parser) startsComputedGroupKey() bool {
 		if _, ok := builtinScalarFuncName(p.tok); ok {
 			return true
 		}
+		if p.atPGCatalogScalarFunc() {
+			return true
+		}
 	}
 	return false
 }
@@ -3441,7 +3476,7 @@ func (p *Parser) parseOrderTerm(
 		}
 	} else {
 		_, conditional := conditionalScalarOp(p.tok)
-		if conditional || p.tok.kind == tokPlus || p.tok.kind == tokMinus || p.tok.kind == tokLParen || p.tok.kind == tokParam || p.tok.kind == tokString || p.atKeyword(kwCase) || p.atKeyword(kwCast) || p.atKeyword(kwScore) {
+		if conditional || p.atBuiltinScalarFuncCall() || p.atPGCatalogScalarFunc() || p.tok.kind == tokPlus || p.tok.kind == tokMinus || p.tok.kind == tokLParen || p.tok.kind == tokParam || p.tok.kind == tokString || p.atKeyword(kwCase) || p.atKeyword(kwCast) || p.atKeyword(kwScore) {
 			var err error
 			expression, err = p.parseScalarExpression(scalarOrder)
 			if err != nil {

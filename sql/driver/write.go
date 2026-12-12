@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -555,14 +556,31 @@ func (d *database) createTableLockedContext(
 	}
 	var uniqueIndexes []indexMeta
 	if ct := statement.Tree().CreateTable; ct != nil {
-		idxOrdinal := 0
 		addUnique := func(paths []string) {
 			if len(paths) == 0 || (len(paths) == 1 && paths[0] == pointer) {
 				return
 			}
-			idxOrdinal++
+			colNames := make([]string, len(paths))
+			for i, p := range paths {
+				colNames[i] = columnNameFromPointer(p)
+			}
+			base := fmt.Sprintf("%s_%s_key", definition.Name, strings.Join(colNames, "_"))
+			name := base
+			for suffix := 1; ; suffix++ {
+				dup := false
+				for _, existing := range uniqueIndexes {
+					if existing.Name == name {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					break
+				}
+				name = fmt.Sprintf("%s%d", base, suffix)
+			}
 			uniqueIndexes = append(uniqueIndexes, indexMeta{
-				Name:   fmt.Sprintf("%s_uq_%d", definition.Name, idxOrdinal),
+				Name:   name,
 				Paths:  paths,
 				Unique: true,
 			})
@@ -657,7 +675,16 @@ func (d *database) createTableLockedContext(
 					}
 				}
 				if col.CheckSQL != "" {
-					addCheck(col.CheckName, col.CheckSQL)
+					chkName := col.CheckName
+					if chkName == "" && col.Path != nil {
+						colName := columnNameFromPointer(string(col.Path.AppendPointer(nil)))
+						base := definition.Name + "_" + colName + "_check"
+						chkName = base
+						for suffix := 1; slices.Contains(checkNames, chkName); suffix++ {
+							chkName = fmt.Sprintf("%s%d", base, suffix)
+						}
+					}
+					addCheck(chkName, col.CheckSQL)
 				}
 			}
 			for i := range schemaMetaVal.Fields {
@@ -684,7 +711,16 @@ func (d *database) createTableLockedContext(
 		} else {
 			for _, col := range ct.Columns {
 				if col.CheckSQL != "" {
-					addCheck(col.CheckName, col.CheckSQL)
+					chkName := col.CheckName
+					if chkName == "" && col.Path != nil {
+						colName := columnNameFromPointer(string(col.Path.AppendPointer(nil)))
+						base := definition.Name + "_" + colName + "_check"
+						chkName = base
+						for suffix := 1; slices.Contains(checkNames, chkName); suffix++ {
+							chkName = fmt.Sprintf("%s%d", base, suffix)
+						}
+					}
+					addCheck(chkName, col.CheckSQL)
 				}
 			}
 		}
@@ -1413,16 +1449,12 @@ func (c *conn) insertLocked(
 			finalDocument := candidate.document
 			if found && conflictUpdate != nil {
 				var matched bool
-				finalDocument, matched, err = materializeConflictUpdate(statement, &c.exec, scratch, candidate.document, args, limits.MaxDocumentBytes)
+				finalDocument, matched, err = materializeConflictUpdateWithMeta(statement, &c.exec, scratch, candidate.document, args, limits.MaxDocumentBytes, t.meta, &c.seqSession)
 				if err != nil {
 					return nil, err
 				}
 				if !matched {
 					continue
-				}
-				finalDocument, err = applyUpdateAssignmentDefaults(finalDocument, conflictUpdate.Assignments, t.meta, limits.MaxDocumentBytes, &c.seqSession)
-				if err != nil {
-					return nil, err
 				}
 				finalDocument, err = applyGeneratedColumns(finalDocument, t.meta, limits.MaxDocumentBytes, false)
 				if err != nil {

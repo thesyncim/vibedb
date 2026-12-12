@@ -21,11 +21,26 @@ const (
 	pgSuperuserOID        int64 = 10
 )
 
-// canonicalVirtualCatalogTable maps a qualified (pg_catalog.<name>) or
-// unqualified (<name>) SQL relation name to its canonical virtual catalog
-// table name, or "" if it is not a built-in pg_catalog virtual table.
+// canonicalVirtualCatalogTable maps a qualified (pg_catalog.<name> or
+// information_schema.<name>) or unqualified pg_catalog (<name>) SQL relation
+// name to its canonical virtual catalog table name, or "" if it is not a
+// built-in virtual catalog table.
 func canonicalVirtualCatalogTable(name string) string {
 	lower := strings.ToLower(name)
+	switch lower {
+	case "information_schema.tables",
+		"information_schema.columns",
+		"information_schema.views",
+		"information_schema.table_constraints",
+		"information_schema.key_column_usage",
+		"information_schema.referential_constraints",
+		"information_schema.constraint_column_usage",
+		"information_schema.sequences",
+		"information_schema.schemata":
+		return lower
+	case "pg_catalog.information_schema_sequences":
+		return "information_schema.sequences"
+	}
 	lower = strings.TrimPrefix(lower, "pg_catalog.")
 	switch lower {
 	case "pg_namespace",
@@ -41,7 +56,11 @@ func canonicalVirtualCatalogTable(name string) string {
 		"pg_views",
 		"pg_indexes",
 		"pg_roles",
-		"pg_auth_members":
+		"pg_auth_members",
+		"pg_description",
+		"pg_am",
+		"pg_enum",
+		"pg_database":
 		return lower
 	default:
 		return ""
@@ -82,6 +101,7 @@ var pgBuiltinTypes = []pgTypeRow{
 	{1700, "numeric", -1, false, "b", "N", 1231},
 	{2950, "uuid", 16, false, "b", "U", 2951},
 	{3802, "jsonb", -1, false, "b", "U", 3807},
+	{1083, "time", 8, true, "b", "D", 1183},
 }
 
 func pgTypeForSchemaMask(mask uint16) pgTypeRow {
@@ -143,14 +163,16 @@ type pgCatalogTableSnap struct {
 }
 
 type pgCatalogColSnap struct {
-	attnum        int64
-	name          string
-	pointer       string
-	pgType        pgTypeRow
-	notNull       bool
-	defaultSQL    string
-	identity      string
-	generatedExpr string
+	attnum           int64
+	name             string
+	pointer          string
+	pgType           pgTypeRow
+	notNull          bool
+	defaultSQL       string
+	identity         string
+	identitySequence string
+	serial           bool
+	generatedExpr    string
 }
 
 type pgCatalogViewSnap struct {
@@ -160,6 +182,7 @@ type pgCatalogViewSnap struct {
 }
 
 type pgCatalogSeqSnap struct {
+	catalog   string
 	name      string
 	oid       int64
 	meta      sequenceMeta
@@ -168,12 +191,20 @@ type pgCatalogSeqSnap struct {
 }
 
 type pgCatalogSnapshot struct {
+	dbName     string
 	oids       *pgCatalogOIDAllocator
 	tables     []pgCatalogTableSnap
 	tableByNam map[string]*pgCatalogTableSnap
 	views      []pgCatalogViewSnap
 	sequences  []pgCatalogSeqSnap
 	roles      []RoleInfo
+}
+
+func (s *pgCatalogSnapshot) catalogName() string {
+	if s != nil && s.dbName != "" {
+		return s.dbName
+	}
+	return "vibedb"
 }
 
 func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
@@ -214,14 +245,16 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 				attnum := int64(len(cols) + 1)
 				_, isPK := pkSet[f.Path]
 				cols = append(cols, pgCatalogColSnap{
-					attnum:        attnum,
-					name:          columnNameFromPointer(f.Path),
-					pointer:       f.Path,
-					pgType:        pgTypeForSchemaMask(f.Types),
-					notNull:       f.Required || isPK,
-					defaultSQL:    f.DefaultSQL,
-					identity:      f.Identity,
-					generatedExpr: f.GeneratedExpr,
+					attnum:           attnum,
+					name:             columnNameFromPointer(f.Path),
+					pointer:          f.Path,
+					pgType:           pgTypeForSchemaField(f),
+					notNull:          f.Required || isPK,
+					defaultSQL:       f.DefaultSQL,
+					identity:         f.Identity,
+					identitySequence: f.IdentitySequence,
+					serial:           f.Identity == "" && f.IdentitySequence != "",
+					generatedExpr:    f.GeneratedExpr,
 				})
 				colByPtr[f.Path] = attnum
 			}
@@ -388,8 +421,11 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 			continue
 		}
 		seenDep[dep.name] = struct{}{}
+		lowerDep := strings.ToLower(dep.name)
 		isVirtual := isVirtualCatalogTable(dep.name) &&
-			(strings.HasPrefix(strings.ToLower(dep.name), "pg_catalog.") || s.conn.db.tables[dep.name] == nil)
+			(strings.HasPrefix(lowerDep, "pg_catalog.") ||
+				strings.HasPrefix(lowerDep, "information_schema.") ||
+				s.conn.db.tables[dep.name] == nil)
 		if isVirtual {
 			virtualDeps = append(virtualDeps, dep.name)
 		} else {
@@ -578,11 +614,14 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 		}
 	}
 
+	prevCatalogFuncs := s.conn.exec.Options.CatalogFuncs
+	s.conn.exec.Options.CatalogFuncs = newPGCatalogFuncProvider(catSnap, catSnap.catalogName(), "")
 	cursor, err := s.query.RunInto(
 		&s.conn.exec,
 		query.FromDatabase(virtualDB.Snapshot(), driving),
 		args,
 	)
+	s.conn.exec.Options.CatalogFuncs = prevCatalogFuncs
 	if err != nil {
 		return nil, err
 	}
@@ -623,6 +662,32 @@ func populateVirtualCatalogCollection(col *store.Collection, canonical string, s
 		return populatePGRoles(col, snap)
 	case "pg_auth_members":
 		return populatePGAuthMembers(col, snap)
+	case "pg_description":
+		return populatePGDescription(col)
+	case "pg_am":
+		return populatePGAM(col)
+	case "pg_enum":
+		return populatePGEnum(col)
+	case "pg_database":
+		return populatePGDatabase(col, snap)
+	case "information_schema.tables":
+		return populateInfoSchemaTables(col, snap)
+	case "information_schema.columns":
+		return populateInfoSchemaColumns(col, snap)
+	case "information_schema.views":
+		return populateInfoSchemaViews(col, snap)
+	case "information_schema.table_constraints":
+		return populateInfoSchemaTableConstraints(col, snap)
+	case "information_schema.key_column_usage":
+		return populateInfoSchemaKeyColumnUsage(col, snap)
+	case "information_schema.referential_constraints":
+		return populateInfoSchemaReferentialConstraints(col, snap)
+	case "information_schema.constraint_column_usage":
+		return populateInfoSchemaConstraintColumnUsage(col, snap)
+	case "information_schema.sequences":
+		return populateInfoSchemaSequencesFromSnap(col, snap)
+	case "information_schema.schemata":
+		return populateInfoSchemaSchemata(col, snap)
 	default:
 		return nil
 	}
@@ -753,12 +818,20 @@ func populatePGClass(col *store.Collection, snap *pgCatalogSnapshot) error {
 	seq := 0
 	emit := func(oid int64, relname, relkind string, relhasindex, relispopulated bool, relnatts, relchecks int, reltuples float64) error {
 		seq++
+		var relam int64
+		switch relkind {
+		case "r", "m":
+			relam = 2 // heap
+		case "i":
+			relam = 403 // btree
+		}
 		w := newPGJSONBuilder(buf[:0])
 		w = w.RawUnchecked(`{"oid":`).Int(oid).
 			RawUnchecked(`,"relname":`).String(relname).
 			RawUnchecked(`,"relnamespace":`).Int(pgNamespacePublicOID).
 			RawUnchecked(`,"reltype":0,"relowner":`).Int(pgSuperuserOID).
-			RawUnchecked(`,"relam":0,"relfilenode":`).Int(oid).
+			RawUnchecked(`,"relam":`).Int(relam).
+			RawUnchecked(`,"relfilenode":`).Int(oid).
 			RawUnchecked(`,"reltablespace":0,"relpages":0,"reltuples":`).Float64(reltuples).
 			RawUnchecked(`,"relallvisible":0,"reltoastrelid":0,"relhasindex":`).Bool(relhasindex).
 			RawUnchecked(`,"relisshared":false,"relpersistence":"p","relkind":`).String(relkind).
@@ -820,7 +893,7 @@ func populatePGAttribute(col *store.Collection, snap *pgCatalogSnapshot) error {
 			switch strings.ToUpper(c.identity) {
 			case "ALWAYS":
 				attIdent = "a"
-			case "BY DEFAULT":
+			case "BY DEFAULT", "BY_DEFAULT":
 				attIdent = "d"
 			}
 			attGen := ""
@@ -1000,7 +1073,11 @@ func populatePGConstraint(col *store.Collection, snap *pgCatalogSnapshot) error 
 			var confkey []int64
 			if refTbl := snap.tableByNam[fk.RefTable]; refTbl != nil {
 				refOID = refTbl.oid
-				confkey = attnumsForPointers(refTbl.colByPtr, fk.RefColumns)
+				refPtrs := fk.RefColumns
+				if len(refPtrs) == 0 {
+					refPtrs = tablePrimaryKeyPointers(refTbl.meta)
+				}
+				confkey = attnumsForPointers(refTbl.colByPtr, refPtrs)
 			}
 			conOID := snap.oids.oidFor("con:" + t.name + ":f:" + fk.Name)
 			if err := emit(
@@ -1202,24 +1279,810 @@ func populatePGIndexes(col *store.Collection, snap *pgCatalogSnapshot) error {
 }
 
 
+func populatePGDescription(_ *store.Collection) error {
+	// VibeDB does not persist COMMENT ON metadata; an empty pg_description
+	// relation allows ORM/psql/JDBC LEFT JOINs to resolve cleanly.
+	return nil
+}
+
+func populatePGAM(col *store.Collection) error {
+	rows := []struct {
+		oid     int64
+		name    string
+		handler string
+		amtype  string
+	}{
+		{2, "heap", "heap_tableam_handler", "t"},
+		{403, "btree", "bthandler", "i"},
+		{405, "hash", "hashhandler", "i"},
+		{783, "gist", "gisthandler", "i"},
+		{2742, "gin", "ginhandler", "i"},
+	}
+	var buf []byte
+	for i, r := range rows {
+		w := newPGJSONBuilder(buf[:0])
+		w = w.RawUnchecked(`{"oid":`).Int(r.oid).
+			RawUnchecked(`,"amname":`).String(r.name).
+			RawUnchecked(`,"amhandler":`).String(r.handler).
+			RawUnchecked(`,"amtype":`).String(r.amtype).
+			RawByteUnchecked('}')
+		buf = w.Bytes()
+		if err := putCatalogRow(col, i+1, buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func populatePGEnum(_ *store.Collection) error {
+	// VibeDB does not define user ENUM types; expose an empty pg_enum relation
+	// so Prisma/SQLAlchemy/GORM introspection queries execute without errors.
+	return nil
+}
+
+func populatePGDatabase(col *store.Collection, snap *pgCatalogSnapshot) error {
+	dbName := snap.catalogName()
+	oid := snap.oids.oidFor("db:" + dbName)
+	w := newPGJSONBuilder(nil)
+	w = w.RawUnchecked(`{"oid":`).Int(oid).
+		RawUnchecked(`,"datname":`).String(dbName).
+		RawUnchecked(`,"datdba":`).Int(pgSuperuserOID).
+		RawUnchecked(`,"encoding":6,"datcollate":"en_US.UTF-8","datctype":"en_US.UTF-8","datistemplate":false,"datallowconn":true,"datconnlimit":-1,"datlastsysoid":16383,"datfrozenxid":1,"datminmxid":1,"dattablespace":1663,"datacl":null}`)
+	return putCatalogRow(col, 1, w.Bytes())
+}
+
+func appendOptionalStringJSON(w pgJSONBuilder, s string, present bool) pgJSONBuilder {
+	if !present {
+		return w.RawUnchecked("null")
+	}
+	return w.String(s)
+}
+
+func infoSchemaDataType(t pgTypeRow) string {
+	switch t.oid {
+	case 16:
+		return "boolean"
+	case 17:
+		return "bytea"
+	case 19:
+		return "name"
+	case 20:
+		return "bigint"
+	case 21:
+		return "smallint"
+	case 23:
+		return "integer"
+	case 25:
+		return "text"
+	case 26:
+		return "oid"
+	case 114:
+		return "json"
+	case 700:
+		return "real"
+	case 701:
+		return "double precision"
+	case 1042:
+		return "character"
+	case 1043:
+		return "character varying"
+	case 1082:
+		return "date"
+	case 1083:
+		return "time without time zone"
+	case 1114:
+		return "timestamp without time zone"
+	case 1184:
+		return "timestamp with time zone"
+	case 1700:
+		return "numeric"
+	case 2950:
+		return "uuid"
+	case 3802:
+		return "jsonb"
+	default:
+		return t.name
+	}
+}
+
+func infoSchemaColumnDefault(c pgCatalogColSnap) string {
+	if c.serial && c.identitySequence != "" {
+		wantPlain := "nextval('" + escapeSQLSingleQuote(c.identitySequence) + "')"
+		if c.defaultSQL == "" || c.defaultSQL == wantPlain {
+			return "nextval('" + escapeSQLSingleQuote(c.identitySequence) + "'::regclass)"
+		}
+	}
+	return c.defaultSQL
+}
+
+func pgFKActionSQLName(action string) string {
+	switch strings.ToUpper(strings.TrimSpace(action)) {
+	case "RESTRICT":
+		return "RESTRICT"
+	case "CASCADE":
+		return "CASCADE"
+	case "SET NULL", "SET_NULL":
+		return "SET NULL"
+	case "SET DEFAULT", "SET_DEFAULT":
+		return "SET DEFAULT"
+	default:
+		return "NO ACTION"
+	}
+}
+
+func samePointerSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if slices.Equal(a, b) {
+		return true
+	}
+	for _, p := range a {
+		if !slices.Contains(b, p) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveReferencedUniqueConstraintSnap(refTable string, refPtrs []string, snap *pgCatalogSnapshot) (string, []string) {
+	refTbl := snap.tableByNam[refTable]
+	if refTbl == nil {
+		return refTable + "_pkey", refPtrs
+	}
+	pkPtrs := tablePrimaryKeyPointers(refTbl.meta)
+	if len(refPtrs) == 0 || samePointerSet(refPtrs, pkPtrs) {
+		return refTbl.name + "_pkey", pkPtrs
+	}
+	for _, idx := range refTbl.meta.Indexes {
+		if idx.Unique && samePointerSet(refPtrs, idx.Paths) {
+			return idx.Name, idx.Paths
+		}
+	}
+	return refTbl.name + "_pkey", pkPtrs
+}
+
+func checkConstraintNameAt(t *pgCatalogTableSnap, j int) string {
+	if j < len(t.meta.CheckNames) && t.meta.CheckNames[j] != "" {
+		return t.meta.CheckNames[j]
+	}
+	return fmt.Sprintf("%s_check_%d", t.name, j+1)
+}
+
+func populateInfoSchemaTables(col *store.Collection, snap *pgCatalogSnapshot) error {
+	dbName := snap.catalogName()
+	var buf []byte
+	seq := 0
+	for i := range snap.tables {
+		t := &snap.tables[i]
+		if t.meta.isMaterializedView() {
+			continue
+		}
+		seq++
+		w := newPGJSONBuilder(buf[:0])
+		w = w.RawUnchecked(`{"table_catalog":`).String(dbName).
+			RawUnchecked(`,"table_schema":"public","table_name":`).String(t.name).
+			RawUnchecked(`,"table_type":"BASE TABLE","self_referencing_column_name":null,"reference_generation":null,"user_defined_type_catalog":null,"user_defined_type_schema":null,"user_defined_type_name":null,"is_insertable_into":"YES","is_typed":"NO","commit_action":null}`)
+		buf = w.Bytes()
+		if err := putCatalogRow(col, seq, buf); err != nil {
+			return err
+		}
+	}
+	for i := range snap.views {
+		v := &snap.views[i]
+		seq++
+		w := newPGJSONBuilder(buf[:0])
+		w = w.RawUnchecked(`{"table_catalog":`).String(dbName).
+			RawUnchecked(`,"table_schema":"public","table_name":`).String(v.name).
+			RawUnchecked(`,"table_type":"VIEW","self_referencing_column_name":null,"reference_generation":null,"user_defined_type_catalog":null,"user_defined_type_schema":null,"user_defined_type_name":null,"is_insertable_into":"NO","is_typed":"NO","commit_action":null}`)
+		buf = w.Bytes()
+		if err := putCatalogRow(col, seq, buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func populateInfoSchemaColumns(col *store.Collection, snap *pgCatalogSnapshot) error {
+	dbName := snap.catalogName()
+	var buf []byte
+	seq := 0
+	for i := range snap.tables {
+		t := &snap.tables[i]
+		if t.meta.isMaterializedView() {
+			continue
+		}
+		for _, c := range t.cols {
+			seq++
+			nullable := "YES"
+			if c.notNull {
+				nullable = "NO"
+			}
+			colDefault := infoSchemaColumnDefault(c)
+			isIdentity := "NO"
+			idGen := ""
+			switch strings.ToUpper(c.identity) {
+			case "ALWAYS":
+				isIdentity = "YES"
+				idGen = "ALWAYS"
+			case "BY DEFAULT", "BY_DEFAULT":
+				isIdentity = "YES"
+				idGen = "BY DEFAULT"
+			}
+			isGenerated := "NEVER"
+			genExpr := ""
+			isUpdatable := "YES"
+			if c.generatedExpr != "" {
+				isGenerated = "ALWAYS"
+				genExpr = c.generatedExpr
+				isUpdatable = "NO"
+			}
+			var numPrec, numRadix, numScale int64
+			hasNumPrec := false
+			hasNumScale := false
+			switch c.pgType.oid {
+			case 21:
+				numPrec, numRadix, numScale, hasNumPrec, hasNumScale = 16, 2, 0, true, true
+			case 23:
+				numPrec, numRadix, numScale, hasNumPrec, hasNumScale = 32, 2, 0, true, true
+			case 20:
+				numPrec, numRadix, numScale, hasNumPrec, hasNumScale = 64, 2, 0, true, true
+			case 700:
+				numPrec, numRadix, hasNumPrec = 24, 2, true
+			case 701:
+				numPrec, numRadix, hasNumPrec = 53, 2, true
+			}
+			w := newPGJSONBuilder(buf[:0])
+			w = w.RawUnchecked(`{"table_catalog":`).String(dbName).
+				RawUnchecked(`,"table_schema":"public","table_name":`).String(t.name).
+				RawUnchecked(`,"column_name":`).String(c.name).
+				RawUnchecked(`,"ordinal_position":`).Int(c.attnum).
+				RawUnchecked(`,"column_default":`)
+			w = appendOptionalStringJSON(w, colDefault, colDefault != "")
+			w = w.RawUnchecked(`,"is_nullable":`).String(nullable).
+				RawUnchecked(`,"data_type":`).String(infoSchemaDataType(c.pgType)).
+				RawUnchecked(`,"character_maximum_length":null,"character_octet_length":null,"numeric_precision":`)
+			if hasNumPrec {
+				w = w.Int(numPrec)
+			} else {
+				w = w.RawUnchecked("null")
+			}
+			w = w.RawUnchecked(`,"numeric_precision_radix":`)
+			if hasNumPrec {
+				w = w.Int(numRadix)
+			} else {
+				w = w.RawUnchecked("null")
+			}
+			w = w.RawUnchecked(`,"numeric_scale":`)
+			if hasNumScale {
+				w = w.Int(numScale)
+			} else {
+				w = w.RawUnchecked("null")
+			}
+			w = w.RawUnchecked(`,"datetime_precision":null,"udt_catalog":`).String(dbName).
+				RawUnchecked(`,"udt_schema":"pg_catalog","udt_name":`).String(c.pgType.name).
+				RawUnchecked(`,"is_self_referencing":"NO","is_identity":`).String(isIdentity).
+				RawUnchecked(`,"identity_generation":`)
+			w = appendOptionalStringJSON(w, idGen, idGen != "")
+			w = w.RawUnchecked(`,"identity_start":null,"identity_increment":null,"identity_maximum":null,"identity_minimum":null,"identity_cycle":`)
+			w = appendOptionalStringJSON(w, "NO", isIdentity == "YES")
+			w = w.RawUnchecked(`,"is_generated":`).String(isGenerated).
+				RawUnchecked(`,"generation_expression":`)
+			w = appendOptionalStringJSON(w, genExpr, genExpr != "")
+			w = w.RawUnchecked(`,"is_updatable":`).String(isUpdatable).
+				RawByteUnchecked('}')
+			buf = w.Bytes()
+			if err := putCatalogRow(col, seq, buf); err != nil {
+				return err
+			}
+		}
+	}
+	for i := range snap.views {
+		v := &snap.views[i]
+		for j, outName := range v.meta.Outputs {
+			seq++
+			w := newPGJSONBuilder(buf[:0])
+			w = w.RawUnchecked(`{"table_catalog":`).String(dbName).
+				RawUnchecked(`,"table_schema":"public","table_name":`).String(v.name).
+				RawUnchecked(`,"column_name":`).String(outName).
+				RawUnchecked(`,"ordinal_position":`).Int(int64(j + 1)).
+				RawUnchecked(`,"column_default":null,"is_nullable":"YES","data_type":"text","character_maximum_length":null,"character_octet_length":null,"numeric_precision":null,"numeric_precision_radix":null,"numeric_scale":null,"datetime_precision":null,"udt_catalog":`).String(dbName).
+				RawUnchecked(`,"udt_schema":"pg_catalog","udt_name":"text","is_self_referencing":"NO","is_identity":"NO","identity_generation":null,"identity_start":null,"identity_increment":null,"identity_maximum":null,"identity_minimum":null,"identity_cycle":null,"is_generated":"NEVER","generation_expression":null,"is_updatable":"NO"}`)
+			buf = w.Bytes()
+			if err := putCatalogRow(col, seq, buf); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func populateInfoSchemaViews(col *store.Collection, snap *pgCatalogSnapshot) error {
+	dbName := snap.catalogName()
+	var buf []byte
+	for i := range snap.views {
+		v := &snap.views[i]
+		w := newPGJSONBuilder(buf[:0])
+		w = w.RawUnchecked(`{"table_catalog":`).String(dbName).
+			RawUnchecked(`,"table_schema":"public","table_name":`).String(v.name).
+			RawUnchecked(`,"view_definition":`).String(v.meta.Query).
+			RawUnchecked(`,"check_option":"NONE","is_updatable":"NO","is_insertable_into":"NO","is_trigger_updatable":"NO","is_trigger_deletable":"NO","is_trigger_insertable_into":"NO"}`)
+		buf = w.Bytes()
+		if err := putCatalogRow(col, i+1, buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func populateInfoSchemaTableConstraints(col *store.Collection, snap *pgCatalogSnapshot) error {
+	dbName := snap.catalogName()
+	var buf []byte
+	seq := 0
+	emit := func(conName, tblName, conType string) error {
+		seq++
+		w := newPGJSONBuilder(buf[:0])
+		w = w.RawUnchecked(`{"constraint_catalog":`).String(dbName).
+			RawUnchecked(`,"constraint_schema":"public","constraint_name":`).String(conName).
+			RawUnchecked(`,"table_catalog":`).String(dbName).
+			RawUnchecked(`,"table_schema":"public","table_name":`).String(tblName).
+			RawUnchecked(`,"constraint_type":`).String(conType).
+			RawUnchecked(`,"is_deferrable":"NO","initially_deferred":"NO","enforced":"YES"}`)
+		buf = w.Bytes()
+		return putCatalogRow(col, seq, buf)
+	}
+	for i := range snap.tables {
+		t := &snap.tables[i]
+		if t.meta.isMaterializedView() {
+			continue
+		}
+		if t.pkIdxOID != 0 {
+			if err := emit(t.name+"_pkey", t.name, "PRIMARY KEY"); err != nil {
+				return err
+			}
+		}
+		for _, idx := range t.meta.Indexes {
+			if !idx.Unique {
+				continue
+			}
+			if err := emit(idx.Name, t.name, "UNIQUE"); err != nil {
+				return err
+			}
+		}
+		for _, fk := range t.meta.ForeignKeys {
+			if err := emit(fk.Name, t.name, "FOREIGN KEY"); err != nil {
+				return err
+			}
+		}
+		for j := range t.meta.Checks {
+			if err := emit(checkConstraintNameAt(t, j), t.name, "CHECK"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func populateInfoSchemaKeyColumnUsage(col *store.Collection, snap *pgCatalogSnapshot) error {
+	dbName := snap.catalogName()
+	var buf []byte
+	seq := 0
+	emit := func(conName, tblName, colName string, ord int, posInUnique int) error {
+		seq++
+		w := newPGJSONBuilder(buf[:0])
+		w = w.RawUnchecked(`{"constraint_catalog":`).String(dbName).
+			RawUnchecked(`,"constraint_schema":"public","constraint_name":`).String(conName).
+			RawUnchecked(`,"table_catalog":`).String(dbName).
+			RawUnchecked(`,"table_schema":"public","table_name":`).String(tblName).
+			RawUnchecked(`,"column_name":`).String(colName).
+			RawUnchecked(`,"ordinal_position":`).Int(int64(ord)).
+			RawUnchecked(`,"position_in_unique_constraint":`)
+		if posInUnique > 0 {
+			w = w.Int(int64(posInUnique))
+		} else {
+			w = w.RawUnchecked("null")
+		}
+		w = w.RawByteUnchecked('}')
+		buf = w.Bytes()
+		return putCatalogRow(col, seq, buf)
+	}
+	for i := range snap.tables {
+		t := &snap.tables[i]
+		if t.meta.isMaterializedView() {
+			continue
+		}
+		if t.pkIdxOID != 0 {
+			for k, ptr := range tablePrimaryKeyPointers(t.meta) {
+				if err := emit(t.name+"_pkey", t.name, columnNameFromPointer(ptr), k+1, 0); err != nil {
+					return err
+				}
+			}
+		}
+		for _, idx := range t.meta.Indexes {
+			if !idx.Unique {
+				continue
+			}
+			for k, ptr := range idx.Paths {
+				if err := emit(idx.Name, t.name, columnNameFromPointer(ptr), k+1, 0); err != nil {
+					return err
+				}
+			}
+		}
+		for _, fk := range t.meta.ForeignKeys {
+			_, refUniquePtrs := resolveReferencedUniqueConstraintSnap(fk.RefTable, fk.RefColumns, snap)
+			for k, ptr := range fk.Columns {
+				pos := k + 1
+				if k < len(fk.RefColumns) {
+					if idx := slices.Index(refUniquePtrs, fk.RefColumns[k]); idx >= 0 {
+						pos = idx + 1
+					}
+				}
+				if err := emit(fk.Name, t.name, columnNameFromPointer(ptr), k+1, pos); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func populateInfoSchemaReferentialConstraints(col *store.Collection, snap *pgCatalogSnapshot) error {
+	dbName := snap.catalogName()
+	var buf []byte
+	seq := 0
+	for i := range snap.tables {
+		t := &snap.tables[i]
+		if t.meta.isMaterializedView() {
+			continue
+		}
+		for _, fk := range t.meta.ForeignKeys {
+			uniqName, _ := resolveReferencedUniqueConstraintSnap(fk.RefTable, fk.RefColumns, snap)
+			seq++
+			w := newPGJSONBuilder(buf[:0])
+			w = w.RawUnchecked(`{"constraint_catalog":`).String(dbName).
+				RawUnchecked(`,"constraint_schema":"public","constraint_name":`).String(fk.Name).
+				RawUnchecked(`,"unique_constraint_catalog":`).String(dbName).
+				RawUnchecked(`,"unique_constraint_schema":"public","unique_constraint_name":`).String(uniqName).
+				RawUnchecked(`,"match_option":"NONE","update_rule":`).String(pgFKActionSQLName(fk.OnUpdate)).
+				RawUnchecked(`,"delete_rule":`).String(pgFKActionSQLName(fk.OnDelete)).
+				RawByteUnchecked('}')
+			buf = w.Bytes()
+			if err := putCatalogRow(col, seq, buf); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func populateInfoSchemaConstraintColumnUsage(col *store.Collection, snap *pgCatalogSnapshot) error {
+	dbName := snap.catalogName()
+	var buf []byte
+	seq := 0
+	emit := func(tblName, colName, conName string) error {
+		seq++
+		w := newPGJSONBuilder(buf[:0])
+		w = w.RawUnchecked(`{"table_catalog":`).String(dbName).
+			RawUnchecked(`,"table_schema":"public","table_name":`).String(tblName).
+			RawUnchecked(`,"column_name":`).String(colName).
+			RawUnchecked(`,"constraint_catalog":`).String(dbName).
+			RawUnchecked(`,"constraint_schema":"public","constraint_name":`).String(conName).
+			RawByteUnchecked('}')
+		buf = w.Bytes()
+		return putCatalogRow(col, seq, buf)
+	}
+	for i := range snap.tables {
+		t := &snap.tables[i]
+		if t.meta.isMaterializedView() {
+			continue
+		}
+		if t.pkIdxOID != 0 {
+			for _, ptr := range tablePrimaryKeyPointers(t.meta) {
+				if err := emit(t.name, columnNameFromPointer(ptr), t.name+"_pkey"); err != nil {
+					return err
+				}
+			}
+		}
+		for _, idx := range t.meta.Indexes {
+			if !idx.Unique {
+				continue
+			}
+			for _, ptr := range idx.Paths {
+				if err := emit(t.name, columnNameFromPointer(ptr), idx.Name); err != nil {
+					return err
+				}
+			}
+		}
+		for _, fk := range t.meta.ForeignKeys {
+			refPtrs := fk.RefColumns
+			if len(refPtrs) == 0 {
+				if refTbl := snap.tableByNam[fk.RefTable]; refTbl != nil {
+					refPtrs = tablePrimaryKeyPointers(refTbl.meta)
+				}
+			}
+			for _, ptr := range refPtrs {
+				if err := emit(fk.RefTable, columnNameFromPointer(ptr), fk.Name); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func populateInfoSchemaSequencesFromSnap(col *store.Collection, snap *pgCatalogSnapshot) error {
+	defaultCatalog := snap.catalogName()
+	var buf []byte
+	for i, s := range snap.sequences {
+		catalogName := s.catalog
+		if catalogName == "" {
+			catalogName = defaultCatalog
+		}
+		dataType := strings.ToLower(s.meta.DataType)
+		if dataType == "" {
+			dataType = "bigint"
+		}
+		var precision int64 = 64
+		switch dataType {
+		case "smallint":
+			precision = 16
+		case "integer":
+			precision = 32
+		}
+		cycleOpt := "NO"
+		if s.meta.Cycle {
+			cycleOpt = "YES"
+		}
+		w := newPGJSONBuilder(buf[:0])
+		w = w.RawUnchecked(`{"sequence_catalog":`).String(catalogName).
+			RawUnchecked(`,"sequence_schema":"public","sequence_name":`).String(s.name).
+			RawUnchecked(`,"data_type":`).String(dataType).
+			RawUnchecked(`,"numeric_precision":`).Int(precision).
+			RawUnchecked(`,"numeric_precision_radix":2,"numeric_scale":0,"start_value":`).Int(s.meta.Start).
+			RawUnchecked(`,"minimum_value":`).Int(s.meta.MinValue).
+			RawUnchecked(`,"maximum_value":`).Int(s.meta.MaxValue).
+			RawUnchecked(`,"increment":`).Int(s.meta.Increment).
+			RawUnchecked(`,"cycle_option":`).String(cycleOpt).
+			RawByteUnchecked('}')
+		buf = w.Bytes()
+		if err := putCatalogRow(col, i+1, buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func populateInfoSchemaSchemata(col *store.Collection, snap *pgCatalogSnapshot) error {
+	dbName := snap.catalogName()
+	schemas := []string{"pg_catalog", "public", "information_schema"}
+	var buf []byte
+	for i, name := range schemas {
+		w := newPGJSONBuilder(buf[:0])
+		w = w.RawUnchecked(`{"catalog_name":`).String(dbName).
+			RawUnchecked(`,"schema_name":`).String(name).
+			RawUnchecked(`,"schema_owner":"postgres","default_character_set_catalog":null,"default_character_set_schema":null,"default_character_set_name":null,"sql_path":null}`)
+		buf = w.Bytes()
+		if err := putCatalogRow(col, i+1, buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pgCatalogFuncProvider implements query.CatalogFuncProvider over an immutable
+// pgCatalogSnapshot so pg_get_indexdef, pg_get_constraintdef,
+// pg_get_serial_sequence, current_database, current_user, and current_schema
+// resolve against live database/cluster catalog metadata.
+type pgCatalogFuncProvider struct {
+	snap   *pgCatalogSnapshot
+	dbName string
+	user   string
+}
+
+func newPGCatalogFuncProvider(snap *pgCatalogSnapshot, dbName, user string) query.CatalogFuncProvider {
+	return &pgCatalogFuncProvider{snap: snap, dbName: dbName, user: user}
+}
+
+func (p *pgCatalogFuncProvider) CurrentDatabase() string {
+	if p.dbName != "" {
+		return p.dbName
+	}
+	return "vibedb"
+}
+
+func (p *pgCatalogFuncProvider) CurrentUser() string {
+	if p.user != "" {
+		return p.user
+	}
+	return "postgres"
+}
+
+func (p *pgCatalogFuncProvider) CurrentSchema() string {
+	return "public"
+}
+
+func (p *pgCatalogFuncProvider) SerialSequence(table, column string) (string, bool) {
+	if p == nil || p.snap == nil {
+		return "", false
+	}
+	t := p.snap.tableByNam[table]
+	if t == nil {
+		for i := range p.snap.tables {
+			if strings.EqualFold(p.snap.tables[i].name, table) {
+				t = &p.snap.tables[i]
+				break
+			}
+		}
+	}
+	if t == nil {
+		return "", false
+	}
+	for _, c := range t.cols {
+		if strings.EqualFold(c.name, column) && c.identitySequence != "" {
+			return c.identitySequence, true
+		}
+	}
+	return "", false
+}
+
+func (p *pgCatalogFuncProvider) IndexDef(indexOID int64, columnNo int) (string, bool) {
+	if p == nil || p.snap == nil {
+		return "", false
+	}
+	for i := range p.snap.tables {
+		t := &p.snap.tables[i]
+		if t.pkIdxOID == indexOID {
+			pkPtrs := tablePrimaryKeyPointers(t.meta)
+			if columnNo > 0 {
+				if columnNo > len(pkPtrs) {
+					return "", false
+				}
+				return columnNameFromPointer(pkPtrs[columnNo-1]), true
+			}
+			cols := make([]string, len(pkPtrs))
+			for k, ptr := range pkPtrs {
+				cols[k] = columnNameFromPointer(ptr)
+			}
+			return fmt.Sprintf("CREATE UNIQUE INDEX %s_pkey ON public.%s USING btree (%s)", t.name, t.name, strings.Join(cols, ", ")), true
+		}
+		for j, oid := range t.idxOIDs {
+			if oid != indexOID {
+				continue
+			}
+			idx := t.meta.Indexes[j]
+			if columnNo > 0 {
+				if columnNo > len(idx.Paths) {
+					return "", false
+				}
+				return columnNameFromPointer(idx.Paths[columnNo-1]), true
+			}
+			cols := make([]string, len(idx.Paths))
+			for k, ptr := range idx.Paths {
+				cols[k] = columnNameFromPointer(ptr)
+			}
+			prefix := "CREATE INDEX"
+			if idx.Unique {
+				prefix = "CREATE UNIQUE INDEX"
+			}
+			method := "btree"
+			if idx.Method != "" {
+				method = idx.Method
+			}
+			return fmt.Sprintf("%s %s ON public.%s USING %s (%s)", prefix, idx.Name, t.name, method, strings.Join(cols, ", ")), true
+		}
+	}
+	return "", false
+}
+
+func (p *pgCatalogFuncProvider) ConstraintDef(conOID int64) (string, bool) {
+	if p == nil || p.snap == nil {
+		return "", false
+	}
+	for i := range p.snap.tables {
+		t := &p.snap.tables[i]
+		if t.pkIdxOID != 0 {
+			if p.snap.oids.oidFor("con:"+t.name+":"+t.name+"_pkey") == conOID {
+				pkPtrs := tablePrimaryKeyPointers(t.meta)
+				cols := make([]string, len(pkPtrs))
+				for k, ptr := range pkPtrs {
+					cols[k] = columnNameFromPointer(ptr)
+				}
+				return fmt.Sprintf("PRIMARY KEY (%s)", strings.Join(cols, ", ")), true
+			}
+		}
+		for _, idx := range t.meta.Indexes {
+			if !idx.Unique {
+				continue
+			}
+			if p.snap.oids.oidFor("con:"+t.name+":u:"+idx.Name) == conOID {
+				cols := make([]string, len(idx.Paths))
+				for k, ptr := range idx.Paths {
+					cols[k] = columnNameFromPointer(ptr)
+				}
+				return fmt.Sprintf("UNIQUE (%s)", strings.Join(cols, ", ")), true
+			}
+		}
+		for _, fk := range t.meta.ForeignKeys {
+			if p.snap.oids.oidFor("con:"+t.name+":f:"+fk.Name) == conOID {
+				cols := make([]string, len(fk.Columns))
+				for k, ptr := range fk.Columns {
+					cols[k] = columnNameFromPointer(ptr)
+				}
+				refPtrs := fk.RefColumns
+				if len(refPtrs) == 0 {
+					if refTbl := p.snap.tableByNam[fk.RefTable]; refTbl != nil {
+						refPtrs = tablePrimaryKeyPointers(refTbl.meta)
+					}
+				}
+				refCols := make([]string, len(refPtrs))
+				for k, ptr := range refPtrs {
+					refCols[k] = columnNameFromPointer(ptr)
+				}
+				var b strings.Builder
+				fmt.Fprintf(&b, "FOREIGN KEY (%s) REFERENCES %s(%s)", strings.Join(cols, ", "), fk.RefTable, strings.Join(refCols, ", "))
+				if upd := pgFKActionSQLName(fk.OnUpdate); upd != "NO ACTION" {
+					b.WriteString(" ON UPDATE ")
+					b.WriteString(upd)
+				}
+				if del := pgFKActionSQLName(fk.OnDelete); del != "NO ACTION" {
+					b.WriteString(" ON DELETE ")
+					b.WriteString(del)
+				}
+				return b.String(), true
+			}
+		}
+		for j, expr := range t.meta.Checks {
+			conName := checkConstraintNameAt(t, j)
+			if p.snap.oids.oidFor("con:"+t.name+":c:"+conName) == conOID {
+				return fmt.Sprintf("CHECK (%s)", expr), true
+			}
+		}
+	}
+	return "", false
+}
+
 // isVirtualCatalogTextColumn reports whether col is a text/name column on one
-// of the built-in pg_catalog virtual tables. Declaring OutputSQLText for these
-// columns lets pgwire advertise OID 25 (text) and emit unquoted strings rather
-// than JSON-quoted strings ("\"public\"").
+// of the built-in pg_catalog or information_schema virtual tables. Declaring
+// OutputSQLText for these columns lets pgwire advertise OID 25 (text) and emit
+// unquoted strings rather than JSON-quoted strings ("\"public\"").
 func isVirtualCatalogTextColumn(col string) bool {
 	switch strings.ToLower(col) {
 	case "nspname",
-		"typname", "typtype", "typcategory",
-		"relname", "relkind",
-		"attname",
-		"conname", "contype",
+		"typname", "typtype", "typcategory", "typdelim",
+		"relname", "relkind", "relpersistence", "relreplident",
+		"attname", "attidentity", "attgenerated",
+		"indkey",
+		"conname", "contype", "confupdtype", "confdeltype", "confmatchtype",
 		"adsrc", "adbin",
 		"schemaname", "sequencename", "sequenceowner", "data_type",
 		"matviewname", "matviewowner", "tablespace", "definition",
 		"tablename", "tableowner",
 		"viewname", "viewowner",
 		"indexname", "indexdef",
-		"rolname", "rolpassword", "rolvaliduntil":
+		"rolname", "rolpassword", "rolvaliduntil",
+		"description",
+		"amname", "amhandler", "amtype",
+		"enumlabel",
+		"datname", "datcollate", "datctype",
+		"table_catalog", "table_schema", "table_name", "table_type",
+		"self_referencing_column_name", "reference_generation",
+		"user_defined_type_catalog", "user_defined_type_schema", "user_defined_type_name",
+		"is_insertable_into", "is_typed", "commit_action",
+		"column_name", "column_default", "is_nullable",
+		"udt_catalog", "udt_schema", "udt_name",
+		"is_self_referencing", "is_identity", "identity_generation",
+		"identity_start", "identity_increment", "identity_maximum", "identity_minimum", "identity_cycle",
+		"is_generated", "generation_expression", "is_updatable",
+		"view_definition", "check_option",
+		"is_trigger_updatable", "is_trigger_deletable", "is_trigger_insertable_into",
+		"constraint_catalog", "constraint_schema", "constraint_name", "constraint_type",
+		"is_deferrable", "initially_deferred", "enforced",
+		"unique_constraint_catalog", "unique_constraint_schema", "unique_constraint_name",
+		"match_option", "update_rule", "delete_rule",
+		"sequence_catalog", "sequence_schema", "sequence_name", "cycle_option",
+		"catalog_name", "schema_name", "schema_owner",
+		"default_character_set_catalog", "default_character_set_schema", "default_character_set_name",
+		"sql_path":
 		return true
 	default:
 		return false

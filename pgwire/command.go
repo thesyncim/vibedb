@@ -69,6 +69,7 @@ const (
 	kindReset
 	kindShow
 	kindDiscard
+	kindDeallocate
 	kindCopy
 	kindListen
 	kindUnlisten
@@ -91,9 +92,8 @@ var unsupportedStatements = map[string]string{
 	"REINDEX": "storage maintenance is the owning application's, not a client's",
 	"CLUSTER": "storage maintenance is the owning application's, not a client's",
 
-	"PREPARE":    "SQL-level PREPARE is not supported: use the extended query protocol's Parse message, which every client library exposes",
-	"EXECUTE":    "SQL-level EXECUTE is not supported: use the extended query protocol's Bind and Execute messages",
-	"DEALLOCATE": "SQL-level DEALLOCATE is not supported: use the extended query protocol's Close message",
+	"PREPARE": "SQL-level PREPARE is not supported: use the extended query protocol's Parse message, which every client library exposes",
+	"EXECUTE": "SQL-level EXECUTE is not supported: use the extended query protocol's Bind and Execute messages",
 
 	"DECLARE": "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here",
 	"FETCH":   "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here",
@@ -183,6 +183,8 @@ func classifyCancelable(
 		return kindShow, "", nil
 	case strings.EqualFold(word, "DISCARD"):
 		return kindDiscard, "", nil
+	case strings.EqualFold(word, "DEALLOCATE"):
+		return kindDeallocate, "", nil
 	case strings.EqualFold(word, "COPY"):
 		return kindCopy, "", nil
 	case strings.EqualFold(word, "LISTEN"):
@@ -1504,6 +1506,69 @@ func parseDiscardCancelable(src string, check func() error) (err error) {
 	return nil
 }
 
+func parseDeallocateCancelable(src string, check func() error) (nameResult string, allResult bool, err error) {
+	s := newScanner(src, check)
+	defer func() {
+		if s.cancelErr != nil {
+			nameResult = ""
+			allResult = false
+			err = s.cancelErr
+		}
+	}()
+	s.word() // DEALLOCATE
+	if strings.EqualFold(s.peekWord(), "PREPARE") {
+		s.word()
+	}
+	s.skip()
+	if s.cancelErr != nil {
+		return "", false, s.cancelErr
+	}
+	if s.malformed || s.pos >= len(s.src) {
+		return "", false, newError(sqlstateSyntaxError,
+			"DEALLOCATE requires a prepared statement name or ALL")
+	}
+	if s.src[s.pos] == '"' {
+		s.pos++
+		var b strings.Builder
+		closed := false
+		for s.pos < len(s.src) {
+			if s.canceledAt(s.pos) {
+				return "", false, s.cancelErr
+			}
+			c := s.src[s.pos]
+			s.pos++
+			if c == '"' {
+				if s.pos < len(s.src) && s.src[s.pos] == '"' {
+					b.WriteByte('"')
+					s.pos++
+					continue
+				}
+				closed = true
+				break
+			}
+			b.WriteByte(c)
+		}
+		if !closed || b.Len() == 0 {
+			return "", false, newError(sqlstateSyntaxError,
+				"malformed quoted statement name in DEALLOCATE")
+		}
+		if !s.atEnd() {
+			return "", false, newError(sqlstateSyntaxError,
+				"DEALLOCATE has unexpected tokens after the statement name")
+		}
+		return b.String(), false, nil
+	}
+	tok := s.word()
+	if tok == "" || !s.atEnd() {
+		return "", false, newError(sqlstateSyntaxError,
+			"DEALLOCATE requires a prepared statement name or ALL")
+	}
+	if strings.EqualFold(tok, "ALL") {
+		return "", true, nil
+	}
+	return strings.ToLower(tok), false, nil
+}
+
 // unquote strips one layer of single quotes from a SET value.
 
 func unquoteCancelable(v string, check func() error) (string, error) {
@@ -1777,6 +1842,25 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 				return &v
 			},
 		}, true
+	}
+	if strings.EqualFold(word, "current_schemas") {
+		if !s.symbol('(') {
+			return shimColumn{}, false
+		}
+		arg := s.word()
+		if !s.symbol(')') {
+			return shimColumn{}, false
+		}
+		var v string
+		switch {
+		case strings.EqualFold(arg, "false"):
+			v = "{public}"
+		case strings.EqualFold(arg, "true"):
+			v = "{pg_catalog,public}"
+		default:
+			return shimColumn{}, false
+		}
+		return shimColumn{name: "current_schemas", value: &v, typ: columnType{oid: 1009, size: -1}}, true
 	}
 	// The remaining forms are function calls and must be followed by "()".
 	if !s.symbol('(') || !s.symbol(')') {

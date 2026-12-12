@@ -124,6 +124,9 @@ func qualifySchemaCollection(schema, table string) string {
 	if equalFoldASCII(schema, "pg_catalog") {
 		return "pg_catalog." + strings.ToLower(table)
 	}
+	if equalFoldASCII(schema, "information_schema") {
+		return "information_schema." + strings.ToLower(table)
+	}
 	return "pg_temp." + table
 }
 
@@ -1148,6 +1151,10 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 		sqlType = "BYTEA"
 	case "NUMERIC", "DECIMAL", "MONEY":
 		sqlType = "NUMERIC"
+	case "JSON":
+		sqlType = "JSON"
+	case "JSONB":
+		sqlType = "JSONB"
 	}
 	isDouble := string(name) == "DOUBLE"
 	isCharacter := string(name) == "CHARACTER"

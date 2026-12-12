@@ -204,8 +204,13 @@ func hasPGCatalogPrefix(name string) bool {
 	return len(name) >= len("pg_catalog.") && strings.EqualFold(name[:len("pg_catalog.")], "pg_catalog.")
 }
 
+func hasVirtualCatalogPrefix(name string) bool {
+	return hasPGCatalogPrefix(name) ||
+		(len(name) >= len("information_schema.") && strings.EqualFold(name[:len("information_schema.")], "information_schema."))
+}
+
 func (c *rowDescCatalog) findTable(name string) (int, bool) {
-	if name == "" || hasPGCatalogPrefix(name) || len(c.tables) == 0 {
+	if name == "" || hasVirtualCatalogPrefix(name) || len(c.tables) == 0 {
 		return -1, false
 	}
 	if c.tableByName != nil {
@@ -577,11 +582,13 @@ func appendColumnPointer(dst []byte, name string) []byte {
 }
 
 type colOrigin struct {
-	name       string
-	tableOID   uint32
-	attrNum    int16
-	colInfo    sqldriver.ColumnInfo
-	hasColInfo bool
+	name           string
+	tableOID       uint32
+	attrNum        int16
+	colInfo        sqldriver.ColumnInfo
+	hasColInfo     bool
+	virtualType    columnType
+	hasVirtualType bool
 }
 
 type sourceRelKind uint8
@@ -591,14 +598,16 @@ const (
 	sourceRelTable
 	sourceRelView
 	sourceRelDerived
+	sourceRelVirtualCatalog
 )
 
 type sourceRelation struct {
-	kind     sourceRelKind
-	oid      uint32
-	tableIdx int
-	viewIdx  int
-	derived  []colOrigin
+	kind         sourceRelKind
+	oid          uint32
+	tableIdx     int
+	viewIdx      int
+	derived      []colOrigin
+	virtualTable string
 }
 
 func directFieldPath(field *sqlast.ResultColumn) (*sqlast.PathExpr, bool) {
@@ -627,8 +636,12 @@ func hasCandidateColumn(sel *sqlast.SelectStmt) bool {
 }
 
 func hasPhysicalSource(sel *sqlast.SelectStmt, dmlTable string, depth int) bool {
+	return hasEnrichableSource(sel, dmlTable, false, depth)
+}
+
+func hasEnrichableSource(sel *sqlast.SelectStmt, dmlTable string, includeVirtual bool, depth int) bool {
 	if dmlTable != "" {
-		return !hasPGCatalogPrefix(dmlTable)
+		return !hasVirtualCatalogPrefix(dmlTable)
 	}
 	if sel == nil || depth > maxRowDescSubqueryDepth {
 		return false
@@ -637,13 +650,20 @@ func hasPhysicalSource(sel *sqlast.SelectStmt, dmlTable string, depth int) bool 
 		ref := &sel.From[i]
 		switch ref.Kind {
 		case sqlast.RelationCollection:
-			if ref.Name != "" && !hasPGCatalogPrefix(ref.Name) {
-				return true
+			if ref.Name != "" {
+				if !hasVirtualCatalogPrefix(ref.Name) {
+					return true
+				}
+				if includeVirtual {
+					if _, ok := canonicalVirtualCatalogName(ref.Name); ok {
+						return true
+					}
+				}
 			}
 		case sqlast.RelationDerived:
 			if ref.Query != nil {
 				sub := unwrapSingleSelect(ref.Query)
-				if sub != nil && hasPhysicalSource(sub, "", depth+1) {
+				if sub != nil && hasEnrichableSource(sub, "", includeVirtual, depth+1) {
 					return true
 				}
 			}
@@ -753,13 +773,23 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 	if sel == nil || len(sel.Columns) == 0 {
 		return
 	}
-	if !hasCandidateColumn(sel) || !hasPhysicalSource(sel, dmlTable, 0) {
+	hasPhys := hasPhysicalSource(sel, dmlTable, 0)
+	if !hasCandidateColumn(sel) || (!hasPhys && (!applyTyped || !hasEnrichableSource(sel, dmlTable, true, 0))) {
 		return
 	}
 
-	cat, ok := s.acquireRowDescCatalog()
-	if !ok {
-		return
+	var cat *rowDescCatalog
+	if hasPhys {
+		var ok bool
+		cat, ok = s.acquireRowDescCatalog()
+		if !ok {
+			if !applyTyped {
+				return
+			}
+			cat = &rowDescCatalog{session: s}
+		}
+	} else {
+		cat = &rowDescCatalog{session: s}
 	}
 
 	if mergeStmt != nil {
@@ -860,6 +890,12 @@ func (c *rowDescCatalog) buildSources(dst []sourceRelation, sel *sqlast.SelectSt
 					kind:    sourceRelView,
 					oid:     c.viewOID(vIdx),
 					viewIdx: vIdx,
+				}
+				any = true
+			} else if vt, ok := canonicalVirtualCatalogName(ref.Name); ok {
+				sources[i] = sourceRelation{
+					kind:         sourceRelVirtualCatalog,
+					virtualTable: vt,
 				}
 				any = true
 			}
@@ -1032,6 +1068,15 @@ func (c *rowDescCatalog) resolvePathOrigin(sel *sqlast.SelectStmt, sources []sou
 				}
 			}
 		}
+	case sourceRelVirtualCatalog:
+		if len(p.Segments) == 1 && !p.Segments[0].IsIndex {
+			if ct, ok := virtualCatalogColumnType(src.virtualTable, p.Segments[0].Key); ok {
+				return colOrigin{
+					virtualType:    ct,
+					hasVirtualType: true,
+				}
+			}
+		}
 	}
 	return colOrigin{}
 }
@@ -1041,9 +1086,13 @@ func applyColOrigin(col *column, origin colOrigin, allowOID, applyTyped bool) {
 		col.tableOID = origin.tableOID
 		col.attrNum = origin.attrNum
 	}
-	if applyTyped && col.typ == typeJSON && origin.hasColInfo {
-		if ct, ok := nativeColumnTypeForColumn(origin.colInfo); ok {
-			col.typ = ct
+	if applyTyped && col.typ == typeJSON {
+		if origin.hasColInfo {
+			if ct, ok := nativeColumnTypeForColumn(origin.colInfo); ok {
+				col.typ = ct
+			}
+		} else if origin.hasVirtualType {
+			col.typ = origin.virtualType
 		}
 	}
 }
@@ -1173,6 +1222,18 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 				// the physical table wildcard emits one whole-document column.
 				expanded = append(expanded, colOrigin{tableOID: src.oid, attrNum: 0})
 			}
+		case sourceRelVirtualCatalog:
+			if len(sel.Columns) == 1 {
+				for k := range cols {
+					if ct, ok := virtualCatalogColumnType(src.virtualTable, cols[k].name); ok {
+						expanded = append(expanded, colOrigin{virtualType: ct, hasVirtualType: true})
+					} else {
+						expanded = append(expanded, colOrigin{})
+					}
+				}
+			} else {
+				expanded = append(expanded, colOrigin{})
+			}
 		default:
 			aligned = false
 		}
@@ -1300,6 +1361,317 @@ func (c *rowDescCatalog) enrichMergeReturning(cols []column, sel *sqlast.SelectS
 				colInfo:    entry.colInfo,
 				hasColInfo: entry.hasColInfo,
 			}, allowOID, applyTyped)
+		}
+	}
+}
+
+// inferColumnParamOIDs inspects a lowered prepared statement and populates
+// p.colParamOIDs (for specialized typed columns and BOOL columns so Describe
+// advertises JSONB/UUID/BYTEA/DATE/TIME/TIMESTAMP/TIMESTAMPTZ/NUMERIC/BOOL)
+// and p.dmlValueParams (so INSERT/UPDATE/ON CONFLICT column assignments accept
+// JSON object/array parameters in both text and binary wire formats).
+func (s *session) inferColumnParamOIDs(p *prepared, sqlText string) {
+	if s == nil || s.sql == nil || p == nil || p.wireParams == 0 || sqlText == "" {
+		return
+	}
+	if s.rowDescParser == nil {
+		s.rowDescParser = new(sqlast.Parser)
+	}
+	if len(sqlText) > retainedBuffer {
+		defer func() {
+			s.rowDescParser.Release()
+			s.rowDescParser = nil
+		}()
+	}
+	var stmt sqlast.Statement
+	if err := s.rowDescParser.ParseStatement(&stmt, sqlText); err != nil {
+		return
+	}
+	needsPhysicalCatalog := true
+	if stmt.Kind == sqlast.KindSelect && stmt.Select != nil {
+		if single := unwrapSingleSelect(stmt.Select); single != nil && !hasPhysicalSource(single, "", 0) {
+			needsPhysicalCatalog = false
+		}
+	}
+	var cat *rowDescCatalog
+	if needsPhysicalCatalog {
+		var ok bool
+		cat, ok = s.acquireRowDescCatalog()
+		if !ok {
+			cat = &rowDescCatalog{session: s}
+		}
+	} else {
+		cat = &rowDescCatalog{session: s}
+	}
+
+	var (
+		colOIDs []int32
+		dmlVals []bool
+	)
+	record := func(occurrence int, oid int32, dmlValue bool) {
+		wire := occurrence
+		if p.paramOrder != nil {
+			if occurrence < 0 || occurrence >= len(p.paramOrder) {
+				return
+			}
+			wire = p.paramOrder[occurrence] - 1
+		}
+		if wire < 0 || wire >= p.wireParams {
+			return
+		}
+		if dmlValue {
+			if dmlVals == nil {
+				dmlVals = make([]bool, p.wireParams)
+			}
+			dmlVals[wire] = true
+		}
+		if oid != 0 {
+			if colOIDs == nil {
+				colOIDs = make([]int32, p.wireParams)
+			}
+			if colOIDs[wire] == 0 {
+				colOIDs[wire] = oid
+			} else if colOIDs[wire] != oid {
+				colOIDs[wire] = -1
+			}
+		}
+	}
+
+	lookupTableColOID := func(tblIdx int, hasTable bool, colName string, allowJSON bool) int32 {
+		if !hasTable || colName == "" {
+			return 0
+		}
+		var ptrBuf [128]byte
+		ptr := appendColumnPointer(ptrBuf[:0], colName)
+		if entry, found := cat.lookupTableColumnBytes(tblIdx, ptr); found && entry.hasColInfo {
+			return inferredColumnParamOID(entry.colInfo, allowJSON)
+		}
+		return 0
+	}
+
+	switch stmt.Kind {
+	case sqlast.KindInsert:
+		ins := stmt.Insert
+		if ins == nil {
+			return
+		}
+		tblIdx, hasTable := cat.findTable(ins.Table)
+		if len(ins.Columns) > 0 {
+			for ri := range ins.Rows {
+				row := &ins.Rows[ri]
+				for ci, op := range row.Values {
+					if ci >= len(ins.Columns) || ins.Columns[ci] == nil || len(ins.Columns[ci].Segments) != 1 || ins.Columns[ci].Segments[0].IsIndex {
+						continue
+					}
+					colName := ins.Columns[ci].Segments[0].Key
+					colOID := lookupTableColOID(tblIdx, hasTable, colName, true)
+					if op.Kind == sqlast.OperandParam {
+						record(op.Ordinal, colOID, true)
+					} else if ci < len(row.Exprs) && row.Exprs[ci] != nil {
+						walkDMLAssignedScalar(row.Exprs[ci], colOID, record)
+					}
+				}
+			}
+		}
+		if ins.OnConflictUpdate != nil {
+			for ai := range ins.OnConflictUpdate.Assignments {
+				a := &ins.OnConflictUpdate.Assignments[ai]
+				colOID := lookupTableColOID(tblIdx, hasTable, a.Column, true)
+				if a.Value.Kind == sqlast.OperandParam {
+					record(a.Value.Ordinal, colOID, true)
+				}
+				if a.Expr != nil {
+					walkDMLAssignedScalar(a.Expr, colOID, record)
+				}
+			}
+			if ins.OnConflictUpdate.Where != nil && hasTable {
+				singleSrc := []sourceRelation{{kind: sourceRelTable, oid: cat.tableOID(tblIdx), tableIdx: tblIdx}}
+				cat.walkExprForParamOIDs(nil, singleSrc, ins.OnConflictUpdate.Where, record, 0)
+			}
+		}
+		if ins.Source != nil {
+			cat.walkSelectForParamOIDs(ins.Source, record, 0)
+		}
+	case sqlast.KindUpdate:
+		upd := stmt.Update
+		if upd == nil {
+			return
+		}
+		tblIdx, hasTable := cat.findTable(upd.Table)
+		for ai := range upd.Assignments {
+			a := &upd.Assignments[ai]
+			colOID := lookupTableColOID(tblIdx, hasTable, a.Column, true)
+			if a.Value.Kind == sqlast.OperandParam {
+				record(a.Value.Ordinal, colOID, true)
+			}
+			if a.Expr != nil {
+				walkDMLAssignedScalar(a.Expr, colOID, record)
+			}
+		}
+		if upd.Filter != nil {
+			cat.walkSelectForParamOIDs(upd.Filter, record, 0)
+		}
+	case sqlast.KindDelete:
+		if stmt.Delete != nil && stmt.Delete.Filter != nil {
+			cat.walkSelectForParamOIDs(stmt.Delete.Filter, record, 0)
+		}
+	case sqlast.KindSelect:
+		if stmt.Select != nil {
+			cat.walkSelectForParamOIDs(stmt.Select, record, 0)
+		}
+	}
+
+	if colOIDs != nil {
+		any := false
+		for i := range colOIDs {
+			if colOIDs[i] < 0 {
+				colOIDs[i] = 0
+			} else if colOIDs[i] > 0 {
+				any = true
+			}
+		}
+		if any {
+			p.colParamOIDs = colOIDs
+		}
+	}
+	if dmlVals != nil {
+		p.dmlValueParams = dmlVals
+	}
+}
+
+func walkDMLAssignedScalar(expr *sqlast.ScalarExpr, colOID int32, record func(int, int32, bool)) {
+	if expr == nil {
+		return
+	}
+	switch expr.Kind {
+	case sqlast.ScalarLiteral:
+		if expr.Value.Kind == sqlast.OperandParam {
+			record(expr.Value.Ordinal, colOID, true)
+		}
+	case sqlast.ScalarCast:
+		if expr.Left != nil && expr.Left.Kind == sqlast.ScalarLiteral && expr.Left.Value.Kind == sqlast.OperandParam {
+			record(expr.Left.Value.Ordinal, colOID, true)
+		}
+	}
+}
+
+func (c *rowDescCatalog) walkSelectForParamOIDs(sel *sqlast.SelectStmt, record func(int, int32, bool), depth int) {
+	if sel == nil || depth > maxRowDescSubqueryDepth {
+		return
+	}
+	if sel.With != nil {
+		for i := range sel.With.CTEs {
+			if sel.With.CTEs[i].Query != nil {
+				c.walkSelectForParamOIDs(sel.With.CTEs[i].Query, record, depth+1)
+			}
+		}
+	}
+	if sel.Set != nil && sel.Set.Root != nil {
+		c.walkSetExprForParamOIDs(sel.Set.Root, record, depth+1)
+		return
+	}
+	var sourcesInline [4]sourceRelation
+	sources, _ := c.buildSources(sourcesInline[:0], sel, "", depth)
+	for i := range sel.From {
+		ref := &sel.From[i]
+		if ref.Kind == sqlast.RelationDerived && ref.Query != nil {
+			c.walkSelectForParamOIDs(ref.Query, record, depth+1)
+		}
+		if ref.On != nil && ref.On.Expr != nil {
+			c.walkExprForParamOIDs(sel, sources, ref.On.Expr, record, depth+1)
+		}
+	}
+	if sel.Where != nil {
+		c.walkExprForParamOIDs(sel, sources, sel.Where, record, depth+1)
+	}
+	if sel.Having != nil {
+		c.walkExprForParamOIDs(sel, sources, sel.Having, record, depth+1)
+	}
+}
+
+func (c *rowDescCatalog) walkSetExprForParamOIDs(node *sqlast.SetExpr, record func(int, int32, bool), depth int) {
+	if node == nil || depth > maxRowDescSubqueryDepth {
+		return
+	}
+	switch node.Kind {
+	case sqlast.SetSelectExpr, sqlast.SetTableExpr:
+		if node.Select != nil {
+			c.walkSelectForParamOIDs(node.Select, record, depth+1)
+		}
+	case sqlast.SetGroupExpr:
+		c.walkSetExprForParamOIDs(node.Child, record, depth+1)
+	case sqlast.SetBinaryExpr:
+		c.walkSetExprForParamOIDs(node.Left, record, depth+1)
+		c.walkSetExprForParamOIDs(node.Right, record, depth+1)
+	}
+}
+
+func (c *rowDescCatalog) resolvePredicatePathOID(sel *sqlast.SelectStmt, sources []sourceRelation, p *sqlast.PathExpr) int32 {
+	if p == nil || len(sources) == 0 {
+		return 0
+	}
+	var origin colOrigin
+	if sel != nil {
+		origin = c.resolvePathOrigin(sel, sources, p)
+	} else if len(sources) == 1 && sources[0].kind == sourceRelTable && len(p.Segments) > 0 {
+		var ptrBuf [128]byte
+		ptr := p.AppendPointer(ptrBuf[:0])
+		if entry, ok := c.lookupTableColumnBytes(sources[0].tableIdx, ptr); ok && entry.hasColInfo {
+			origin = colOrigin{colInfo: entry.colInfo, hasColInfo: true}
+		}
+	}
+	if origin.hasColInfo {
+		return inferredColumnParamOID(origin.colInfo, false)
+	}
+	if origin.hasVirtualType && origin.virtualType.oid == oidBool {
+		return oidBool
+	}
+	return 0
+}
+
+func (c *rowDescCatalog) walkExprForParamOIDs(
+	sel *sqlast.SelectStmt,
+	sources []sourceRelation,
+	expr *sqlast.Expr,
+	record func(int, int32, bool),
+	depth int,
+) {
+	if expr == nil || depth > maxRowDescSubqueryDepth*4 {
+		return
+	}
+	if expr.Subquery != nil {
+		c.walkSelectForParamOIDs(expr.Subquery, record, depth+1)
+	}
+	switch expr.Kind {
+	case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:
+		for _, kid := range expr.Kids {
+			c.walkExprForParamOIDs(sel, sources, kid, record, depth+1)
+		}
+	case sqlast.ExprCompare, sqlast.ExprScalarCompare:
+		if expr.Path != nil && expr.Value.Kind == sqlast.OperandParam {
+			if oid := c.resolvePredicatePathOID(sel, sources, expr.Path); oid != 0 {
+				record(expr.Value.Ordinal, oid, false)
+			}
+		} else if expr.ScalarLeft != nil && expr.ScalarRight != nil {
+			if expr.ScalarLeft.Kind == sqlast.ScalarPath && expr.ScalarRight.Kind == sqlast.ScalarLiteral && expr.ScalarRight.Value.Kind == sqlast.OperandParam {
+				if oid := c.resolvePredicatePathOID(sel, sources, expr.ScalarLeft.Path); oid != 0 {
+					record(expr.ScalarRight.Value.Ordinal, oid, false)
+				}
+			} else if expr.ScalarRight.Kind == sqlast.ScalarPath && expr.ScalarLeft.Kind == sqlast.ScalarLiteral && expr.ScalarLeft.Value.Kind == sqlast.OperandParam {
+				if oid := c.resolvePredicatePathOID(sel, sources, expr.ScalarRight.Path); oid != 0 {
+					record(expr.ScalarLeft.Value.Ordinal, oid, false)
+				}
+			}
+		}
+	case sqlast.ExprIn, sqlast.ExprBetween:
+		if expr.Path != nil {
+			if oid := c.resolvePredicatePathOID(sel, sources, expr.Path); oid != 0 {
+				for _, op := range expr.List {
+					if op.Kind == sqlast.OperandParam {
+						record(op.Ordinal, oid, false)
+					}
+				}
+			}
 		}
 	}
 }

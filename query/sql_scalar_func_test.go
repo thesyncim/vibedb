@@ -699,3 +699,193 @@ func BenchmarkScalarFuncConditionalCast(b *testing.B) {
 		FROM docs
 	`)
 }
+
+type stubCatalogFuncProvider struct{}
+
+func (stubCatalogFuncProvider) CurrentDatabase() string { return "appdb" }
+func (stubCatalogFuncProvider) CurrentUser() string     { return "alice" }
+func (stubCatalogFuncProvider) CurrentSchema() string   { return "public" }
+func (stubCatalogFuncProvider) SerialSequence(table, column string) (string, bool) {
+	if table == "users" && column == "id" {
+		return "users_id_seq", true
+	}
+	return "", false
+}
+func (stubCatalogFuncProvider) IndexDef(indexOID int64, columnNo int) (string, bool) {
+	if indexOID == 20001 {
+		if columnNo == 1 {
+			return "email", true
+		}
+		return "CREATE UNIQUE INDEX users_email_key ON public.users USING btree (email)", true
+	}
+	return "", false
+}
+func (stubCatalogFuncProvider) ConstraintDef(conOID int64) (string, bool) {
+	if conOID == 30001 {
+		return "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE", true
+	}
+	return "", false
+}
+
+func TestSQLScalarFuncORMCompatibility(t *testing.T) {
+	seg := FromSegment(mustSegment(t, `{"id":1,"adbin":"nextval('users_id_seq'::regclass)","adrelid":16384,"typ":23,"mod":-1}`))
+
+	// 1. Standalone defaults (no CatalogFuncProvider)
+	q1 := `SELECT
+		current_schema(),
+		pg_catalog.current_schema(),
+		current_database(),
+		current_user,
+		session_user,
+		version(),
+		pg_catalog.current_schemas(false),
+		pg_catalog.current_schemas(true),
+		pg_catalog.pg_table_is_visible(adrelid),
+		pg_catalog.pg_get_expr(adbin, adrelid),
+		pg_catalog.pg_get_expr(adbin, adrelid, true),
+		pg_catalog.obj_description(adrelid, 'pg_class'),
+		pg_catalog.col_description(adrelid, 1)
+	FROM docs`
+	res := mustRunScalarSQL(t, []string{`{"id":1,"adbin":"nextval('users_id_seq'::regclass)","adrelid":16384}`}, q1)
+	if res.RowCount != 1 {
+		t.Fatalf("row count = %d, want 1", res.RowCount)
+	}
+	wantStrings := map[int]string{
+		0:  "public",
+		1:  "public",
+		2:  "vibedb",
+		3:  "postgres",
+		4:  "postgres",
+		9:  "nextval('users_id_seq'::regclass)",
+		10: "nextval('users_id_seq'::regclass)",
+	}
+	for idx, want := range wantStrings {
+		got, ok := res.Columns[idx].Cells[0].Text()
+		if !ok || got != want {
+			t.Fatalf("col[%d] = %q (ok=%v), want %q", idx, got, ok, want)
+		}
+	}
+	if v, ok := res.Columns[5].Cells[0].Text(); !ok || !strings.Contains(v, "PostgreSQL") {
+		t.Fatalf("version() = %q, want PostgreSQL-compatible string", v)
+	}
+	if got := string(res.Columns[6].Cells[0].JSON()); got != `["public"]` {
+		t.Fatalf("current_schemas(false) = %s, want [\"public\"]", got)
+	}
+	if got := string(res.Columns[7].Cells[0].JSON()); got != `["pg_catalog","public"]` {
+		t.Fatalf("current_schemas(true) = %s, want [\"pg_catalog\",\"public\"]", got)
+	}
+	if b, ok := res.Columns[8].Cells[0].Bool(); !ok || !b {
+		t.Fatalf("pg_table_is_visible = (%v, %v), want true", b, ok)
+	}
+	if !res.Columns[11].Cells[0].IsNull() || !res.Columns[12].Cells[0].IsNull() {
+		t.Fatalf("obj_description/col_description expected NULL, got %s / %s", res.Columns[11].Cells[0].JSON(), res.Columns[12].Cells[0].JSON())
+	}
+
+	// 2. format_type across built-in PostgreSQL OIDs, typmods, arrays, and NULL typmod.
+	qFmt := `SELECT
+		pg_catalog.format_type(16, -1),
+		pg_catalog.format_type(17, -1),
+		pg_catalog.format_type(20, NULL),
+		pg_catalog.format_type(21, -1),
+		pg_catalog.format_type(23, -1),
+		pg_catalog.format_type(25, -1),
+		pg_catalog.format_type(700, -1),
+		pg_catalog.format_type(701, -1),
+		pg_catalog.format_type(1043, -1),
+		pg_catalog.format_type(1043, 259),
+		pg_catalog.format_type(1082, -1),
+		pg_catalog.format_type(1083, -1),
+		pg_catalog.format_type(1114, -1),
+		pg_catalog.format_type(1184, -1),
+		pg_catalog.format_type(1700, -1),
+		pg_catalog.format_type(1700, 655364),
+		pg_catalog.format_type(2950, -1),
+		pg_catalog.format_type(114, -1),
+		pg_catalog.format_type(3802, -1),
+		pg_catalog.format_type(1009, -1),
+		pg_catalog.format_type(NULL, -1)
+	FROM docs`
+	resFmt := mustRunScalarSQL(t, []string{`{"id":1}`}, qFmt)
+	if resFmt.RowCount != 1 {
+		t.Fatalf("format_type row count = %d, want 1", resFmt.RowCount)
+	}
+	wantTypes := []string{
+		"boolean",
+		"bytea",
+		"bigint",
+		"smallint",
+		"integer",
+		"text",
+		"real",
+		"double precision",
+		"character varying",
+		"character varying(255)",
+		"date",
+		"time without time zone",
+		"timestamp without time zone",
+		"timestamp with time zone",
+		"numeric",
+		"numeric(10,0)",
+		"uuid",
+		"json",
+		"jsonb",
+		"text[]",
+	}
+	for i, want := range wantTypes {
+		got, ok := resFmt.Columns[i].Cells[0].Text()
+		if !ok || got != want {
+			t.Fatalf("format_type[%d] = %q (ok=%v), want %q", i, got, ok, want)
+		}
+	}
+	if !resFmt.Columns[len(wantTypes)].Cells[0].IsNull() {
+		t.Fatalf("format_type(NULL, -1) = %s, want NULL", resFmt.Columns[len(wantTypes)].Cells[0].JSON())
+	}
+
+	// 3. With CatalogFuncProvider wired into ExecOptions.
+	qProv := `SELECT
+		current_database(),
+		current_user,
+		pg_catalog.pg_get_serial_sequence('users', 'id'),
+		pg_catalog.pg_get_serial_sequence('public.users', 'id'),
+		pg_catalog.pg_get_serial_sequence('users', 'missing'),
+		pg_catalog.pg_get_indexdef(20001),
+		pg_catalog.pg_get_indexdef(20001, 1, true),
+		pg_catalog.pg_get_constraintdef(30001),
+		pg_catalog.pg_get_constraintdef(30001, true)
+	FROM docs`
+	stmt, err := PrepareStatement(qProv)
+	if err != nil {
+		t.Fatalf("PrepareStatement(qProv): %v", err)
+	}
+	defer stmt.Release()
+	var exec Exec
+	exec.Options.Workers = 1
+	exec.Options.CatalogFuncs = stubCatalogFuncProvider{}
+	defer exec.Release()
+	curProv, err := stmt.RunInto(&exec, seg, nil)
+	if err != nil {
+		t.Fatalf("RunInto(qProv): %v", err)
+	}
+	if !curProv.Next() {
+		t.Fatal("qProv: missing row")
+	}
+	wantProv := map[int]string{
+		0: "appdb",
+		1: "alice",
+		2: "public.users_id_seq",
+		3: "public.users_id_seq",
+		5: "CREATE UNIQUE INDEX users_email_key ON public.users USING btree (email)",
+		6: "email",
+		7: "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE",
+		8: "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE",
+	}
+	for idx, want := range wantProv {
+		got, ok := curProv.Cell(idx).Text()
+		if !ok || got != want {
+			t.Fatalf("prov col[%d] = %q (ok=%v), want %q", idx, got, ok, want)
+		}
+	}
+	if !curProv.Cell(4).IsNull() {
+		t.Fatalf("missing serial sequence = %s, want NULL", curProv.Cell(4).JSON())
+	}
+}

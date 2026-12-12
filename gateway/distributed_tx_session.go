@@ -669,8 +669,17 @@ func (s *DistributedTxSession) execInsert(
 					return driver.Result{}, nil, rowErr
 				}
 				needsCanonical = true
-			} else if distributedRowHasRawJSON(&insert.Rows[i], args) {
-				needsCanonical = true
+			} else {
+				if constraints.HasJSONColumns() {
+					doc, rowErr = constraints.CoerceJSONColumns(doc, maxDocBytes)
+					if rowErr != nil {
+						return driver.Result{}, nil, rowErr
+					}
+					needsCanonical = true
+				}
+				if distributedRowHasRawJSON(&insert.Rows[i], args) {
+					needsCanonical = true
+				}
 			}
 			if needsCanonical {
 				doc, rowErr = vibejson.AppendCanonicalize(nil, doc)
@@ -702,6 +711,11 @@ func (s *DistributedTxSession) execInsert(
 			}
 			if constraints.HasDefaults() {
 				doc, rowErr = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, s.executor.clusterIDGen())
+				if rowErr != nil {
+					return driver.Result{}, nil, rowErr
+				}
+			} else if constraints.HasJSONColumns() {
+				doc, rowErr = constraints.CoerceJSONColumns(doc, maxDocBytes)
 				if rowErr != nil {
 					return driver.Result{}, nil, rowErr
 				}
@@ -1112,7 +1126,7 @@ func (s *DistributedTxSession) execUpdate(
 				if docErr != nil {
 					return driver.Result{}, nil, docErr
 				}
-				if constraints.HasGenerated() {
+				if constraints.HasGenerated() || constraints.HasJSONColumns() {
 					doc, docErr = constraints.ApplyGenerated(doc, maxDocBytes)
 					if docErr != nil {
 						return driver.Result{}, nil, docErr
@@ -1127,7 +1141,7 @@ func (s *DistributedTxSession) execUpdate(
 				if docErr != nil {
 					return driver.Result{}, nil, docErr
 				}
-				if constraints.HasGenerated() {
+				if constraints.HasGenerated() || constraints.HasJSONColumns() {
 					doc, docErr = constraints.ApplyGenerated(doc, maxDocBytes)
 					if docErr != nil {
 						return driver.Result{}, nil, docErr
@@ -1142,7 +1156,7 @@ func (s *DistributedTxSession) execUpdate(
 				if docErr != nil {
 					return driver.Result{}, nil, docErr
 				}
-				if constraints.HasGenerated() {
+				if constraints.HasGenerated() || constraints.HasJSONColumns() {
 					doc, docErr = constraints.ApplyGenerated(doc, maxDocBytes)
 					if docErr != nil {
 						return driver.Result{}, nil, docErr

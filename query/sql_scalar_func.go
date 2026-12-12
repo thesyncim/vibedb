@@ -29,11 +29,12 @@ func builtinScalarFuncValueType(name string) ValueType {
 		"array_length", "cardinality", "regexp_count",
 		"nextval", "currval", "setval", "lastval":
 		return TypeNumber
-	case "starts_with", "regexp_like":
+	case "starts_with", "regexp_like", "pg_table_is_visible":
 		return TypeBool
 	case "json_build_object", "jsonb_build_object", "json_build_array", "jsonb_build_array",
 		"to_json", "to_jsonb", "json_extract_path", "jsonb_extract_path",
-		"json_strip_nulls", "jsonb_strip_nulls", "jsonb_set", "json_set", "string_to_array":
+		"json_strip_nulls", "jsonb_strip_nulls", "jsonb_set", "json_set", "string_to_array",
+		"current_schemas":
 		return TypeAny
 	default:
 		return TypeString
@@ -401,6 +402,76 @@ func (r *statementScalar) evalFunc(
 			return nullScalarValue(), nil
 		}
 		return statementScalarValue{value: scalar{kind: kindString, sval: scalarJSONTypeOf(v)}}, nil
+	case "current_schema":
+		if argc != 0 {
+			return statementScalarValue{}, fmt.Errorf("%w: current_schema takes no arguments", ErrScalarType)
+		}
+		schema := "public"
+		if r.catalogFuncs != nil {
+			if s := r.catalogFuncs.CurrentSchema(); s != "" {
+				schema = s
+			}
+		}
+		return statementScalarValue{value: scalar{kind: kindString, sval: schema}}, nil
+	case "current_database":
+		if argc != 0 {
+			return statementScalarValue{}, fmt.Errorf("%w: current_database takes no arguments", ErrScalarType)
+		}
+		dbName := "vibedb"
+		if r.catalogFuncs != nil {
+			if d := r.catalogFuncs.CurrentDatabase(); d != "" {
+				dbName = d
+			}
+		}
+		return statementScalarValue{value: scalar{kind: kindString, sval: dbName}}, nil
+	case "current_user", "session_user":
+		if argc != 0 {
+			return statementScalarValue{}, fmt.Errorf("%w: %s takes no arguments", ErrScalarType, name)
+		}
+		userName := "postgres"
+		if r.catalogFuncs != nil {
+			if u := r.catalogFuncs.CurrentUser(); u != "" {
+				userName = u
+			}
+		}
+		return statementScalarValue{value: scalar{kind: kindString, sval: userName}}, nil
+	case "version":
+		if argc != 0 {
+			return statementScalarValue{}, fmt.Errorf("%w: version takes no arguments", ErrScalarType)
+		}
+		return statementScalarValue{value: scalar{kind: kindString, sval: "PostgreSQL 16.0 (vibedb)"}}, nil
+	case "format_type":
+		if argc != 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: format_type requires 2 arguments", ErrScalarType)
+		}
+		if r.values[argIdx[0]].isNull() {
+			return nullScalarValue(), nil
+		}
+		typeOID, err := requireOIDOrInt64Arg(name, r.values[argIdx[0]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		var typmod int64 = -1
+		if !r.values[argIdx[1]].isNull() {
+			typmod, err = requireOIDOrInt64Arg(name, r.values[argIdx[1]])
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+		}
+		formatted := formatPGType(typeOID, typmod)
+		start := len(*arena)
+		*arena = append(*arena, formatted...)
+		return arenaStringValue(arena, start), nil
+	case "obj_description":
+		if argc != 1 && argc != 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: obj_description requires 1 or 2 arguments", ErrScalarType)
+		}
+		return nullScalarValue(), nil
+	case "col_description":
+		if argc != 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: col_description requires 2 arguments", ErrScalarType)
+		}
+		return nullScalarValue(), nil
 	}
 
 	// Strict functions: any NULL argument yields NULL.
@@ -411,6 +482,127 @@ func (r *statementScalar) evalFunc(
 	}
 
 	switch name {
+	case "current_schemas":
+		if argc != 1 {
+			return statementScalarValue{}, fmt.Errorf("%w: current_schemas requires 1 argument", ErrScalarType)
+		}
+		includeImplicit, err := requireBoolArg(name, r.values[argIdx[0]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		raw := `["public"]`
+		if includeImplicit {
+			raw = `["pg_catalog","public"]`
+		}
+		start := len(*arena)
+		*arena = append(*arena, raw...)
+		return arenaJSONValue(arena, start), nil
+	case "pg_get_expr":
+		if argc != 2 && argc != 3 {
+			return statementScalarValue{}, fmt.Errorf("%w: pg_get_expr requires 2 or 3 arguments", ErrScalarType)
+		}
+		s, err := requireStringArg(name, r.values[argIdx[0]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		if argc == 3 {
+			if _, err := requireBoolArg(name, r.values[argIdx[2]]); err != nil {
+				return statementScalarValue{}, err
+			}
+		}
+		return statementScalarValue{value: scalar{kind: kindString, sval: s}}, nil
+	case "pg_table_is_visible":
+		if argc != 1 {
+			return statementScalarValue{}, fmt.Errorf("%w: pg_table_is_visible requires 1 argument", ErrScalarType)
+		}
+		if _, err := requireOIDOrInt64Arg(name, r.values[argIdx[0]]); err != nil {
+			return statementScalarValue{}, err
+		}
+		return statementScalarValue{value: scalar{kind: kindBool, bval: true}}, nil
+	case "pg_get_serial_sequence":
+		if argc != 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: pg_get_serial_sequence requires 2 arguments", ErrScalarType)
+		}
+		tbl, err := requireStringArg(name, r.values[argIdx[0]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		col, err := requireStringArg(name, r.values[argIdx[1]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		tblNorm := normalizePGIdentArg(tbl)
+		colNorm := normalizePGIdentArg(col)
+		if tblNorm == "" || colNorm == "" {
+			return nullScalarValue(), nil
+		}
+		if r.catalogFuncs != nil {
+			seqName, ok := r.catalogFuncs.SerialSequence(tblNorm, colNorm)
+			if !ok || seqName == "" {
+				return nullScalarValue(), nil
+			}
+			start := len(*arena)
+			*arena = append(*arena, "public."...)
+			*arena = append(*arena, seqName...)
+			return arenaStringValue(arena, start), nil
+		}
+		start := len(*arena)
+		*arena = append(*arena, "public."...)
+		*arena = append(*arena, tblNorm...)
+		*arena = append(*arena, '_')
+		*arena = append(*arena, colNorm...)
+		*arena = append(*arena, "_seq"...)
+		return arenaStringValue(arena, start), nil
+	case "pg_get_indexdef":
+		if argc < 1 || argc > 3 {
+			return statementScalarValue{}, fmt.Errorf("%w: pg_get_indexdef requires 1 to 3 arguments", ErrScalarType)
+		}
+		oid, err := requireOIDOrInt64Arg(name, r.values[argIdx[0]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		colNo := 0
+		if argc >= 2 {
+			n, err := requireOIDOrInt64Arg(name, r.values[argIdx[1]])
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+			colNo = int(n)
+		}
+		if argc == 3 {
+			if _, err := requireBoolArg(name, r.values[argIdx[2]]); err != nil {
+				return statementScalarValue{}, err
+			}
+		}
+		if r.catalogFuncs != nil {
+			if def, ok := r.catalogFuncs.IndexDef(oid, colNo); ok {
+				start := len(*arena)
+				*arena = append(*arena, def...)
+				return arenaStringValue(arena, start), nil
+			}
+		}
+		return nullScalarValue(), nil
+	case "pg_get_constraintdef":
+		if argc != 1 && argc != 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: pg_get_constraintdef requires 1 or 2 arguments", ErrScalarType)
+		}
+		oid, err := requireOIDOrInt64Arg(name, r.values[argIdx[0]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		if argc == 2 {
+			if _, err := requireBoolArg(name, r.values[argIdx[1]]); err != nil {
+				return statementScalarValue{}, err
+			}
+		}
+		if r.catalogFuncs != nil {
+			if def, ok := r.catalogFuncs.ConstraintDef(oid); ok {
+				start := len(*arena)
+				*arena = append(*arena, def...)
+				return arenaStringValue(arena, start), nil
+			}
+		}
+		return nullScalarValue(), nil
 	case "lower":
 		s, err := r.requireOneString(name, argIdx)
 		if err != nil {
@@ -3652,4 +3844,178 @@ func parseFlexibleTimestamp(s string) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("cannot parse timestamp %q", s)
+}
+
+func requireOIDOrInt64Arg(name string, v statementScalarValue) (int64, error) {
+	if v.value.kind == kindString {
+		s := strings.TrimSpace(v.value.sval)
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return n, nil
+		}
+		return 0, fmt.Errorf("%w: %s requires an integer OID argument", ErrScalarType, name)
+	}
+	return requireInt64Arg(name, v)
+}
+
+func normalizePGIdentArg(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Strip optional schema qualification (e.g. public.users or "public"."users").
+	if dot := strings.LastIndexByte(s, '.'); dot >= 0 {
+		s = strings.TrimSpace(s[dot+1:])
+	}
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return strings.ReplaceAll(s[1:len(s)-1], `""`, `"`)
+	}
+	return strings.ToLower(s)
+}
+
+// formatPGType maps a PostgreSQL type OID and optional typmod onto its canonical
+// PostgreSQL SQL type name, matching pg_catalog.format_type(oid, typmod).
+func formatPGType(oid, typmod int64) string {
+	switch oid {
+	case 0:
+		return "-"
+	case 16:
+		return "boolean"
+	case 17:
+		return "bytea"
+	case 18:
+		return `"char"`
+	case 19:
+		return "name"
+	case 20:
+		return "bigint"
+	case 21:
+		return "smallint"
+	case 23:
+		return "integer"
+	case 25:
+		return "text"
+	case 26:
+		return "oid"
+	case 114:
+		return "json"
+	case 142:
+		return "xml"
+	case 199:
+		return "json[]"
+	case 650:
+		return "cidr"
+	case 700:
+		return "real"
+	case 701:
+		return "double precision"
+	case 790:
+		return "money"
+	case 829:
+		return "macaddr"
+	case 869:
+		return "inet"
+	case 1000:
+		return "boolean[]"
+	case 1001:
+		return "bytea[]"
+	case 1003:
+		return "name[]"
+	case 1005:
+		return "smallint[]"
+	case 1007:
+		return "integer[]"
+	case 1009:
+		return "text[]"
+	case 1014:
+		return "character[]"
+	case 1015:
+		return "character varying[]"
+	case 1016:
+		return "bigint[]"
+	case 1021:
+		return "real[]"
+	case 1022:
+		return "double precision[]"
+	case 1028:
+		return "oid[]"
+	case 1042:
+		if typmod > 4 {
+			return fmt.Sprintf("character(%d)", typmod-4)
+		}
+		return "character"
+	case 1043:
+		if typmod > 4 {
+			return fmt.Sprintf("character varying(%d)", typmod-4)
+		}
+		return "character varying"
+	case 1082:
+		return "date"
+	case 1083:
+		if typmod >= 0 {
+			return fmt.Sprintf("time(%d) without time zone", typmod)
+		}
+		return "time without time zone"
+	case 1114:
+		if typmod >= 0 {
+			return fmt.Sprintf("timestamp(%d) without time zone", typmod)
+		}
+		return "timestamp without time zone"
+	case 1115:
+		return "timestamp without time zone[]"
+	case 1182:
+		return "date[]"
+	case 1183:
+		return "time without time zone[]"
+	case 1184:
+		if typmod >= 0 {
+			return fmt.Sprintf("timestamp(%d) with time zone", typmod)
+		}
+		return "timestamp with time zone"
+	case 1185:
+		return "timestamp with time zone[]"
+	case 1186:
+		return "interval"
+	case 1231:
+		return "numeric[]"
+	case 1266:
+		if typmod >= 0 {
+			return fmt.Sprintf("time(%d) with time zone", typmod)
+		}
+		return "time with time zone"
+	case 1560:
+		if typmod > 0 {
+			return fmt.Sprintf("bit(%d)", typmod)
+		}
+		return "bit"
+	case 1562:
+		if typmod > 0 {
+			return fmt.Sprintf("bit varying(%d)", typmod)
+		}
+		return "bit varying"
+	case 1700:
+		if typmod > 4 {
+			precision := ((typmod - 4) >> 16) & 0xffff
+			scale := (typmod - 4) & 0xffff
+			return fmt.Sprintf("numeric(%d,%d)", precision, scale)
+		}
+		return "numeric"
+	case 2205:
+		return "regclass"
+	case 2206:
+		return "regtype"
+	case 2950:
+		return "uuid"
+	case 2951:
+		return "uuid[]"
+	case 3614:
+		return "tsvector"
+	case 3615:
+		return "tsquery"
+	case 3802:
+		return "jsonb"
+	case 3807:
+		return "jsonb[]"
+	default:
+		return strconv.FormatInt(oid, 10)
+	}
 }

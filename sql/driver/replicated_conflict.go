@@ -20,6 +20,13 @@ const replicatedConflictWorkBytes = 16 << 20
 
 var errReplicatedConflictProgram = errors.New("vibedb: invalid replicated conflict program")
 
+// IsReplicatedConflictProgramError reports whether err indicates that an
+// ON CONFLICT DO UPDATE action uses expressions beyond the compact VUC3
+// replicated shard template codec (and should execute via DistributedTxSession).
+func IsReplicatedConflictProgramError(err error) bool {
+	return errors.Is(err, errReplicatedConflictProgram)
+}
+
 // ReplicatedConflictProgram identifies actions requiring atomic branch evaluation.
 // An unconditional whole-document replacement retains the ordinary put path.
 func ReplicatedConflictProgram(action *sqlast.InsertConflictUpdate) bool {

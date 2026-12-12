@@ -35,6 +35,7 @@ type ClusterTableConstraints struct {
 	hasIdentity   bool
 	hasGenerated  bool
 	hasCheck      bool
+	hasJSONCols   bool
 	hasSeqDefault bool                // explicit DEFAULT calling nextval(...)
 	identitySeqs  map[string]struct{} // SERIAL/IDENTITY implicit sequence names
 	fks           []ClusterForeignKey
@@ -76,6 +77,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	hasGenerated := false
 	hasIdentity := false
 	hasSeqDefault := false
+	hasJSONCols := false
 	markAuto := func(ptr string) {
 		if autoPaths == nil {
 			autoPaths = make(map[string]struct{}, 2)
@@ -127,6 +129,11 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 			if col.HasGenerated && strings.TrimSpace(col.GeneratedSQL) != "" {
 				f.GeneratedExpr = col.GeneratedSQL
 				hasGenerated = true
+				include = true
+			}
+			if sqlType := strings.ToUpper(strings.TrimSpace(col.SQLType)); sqlType == "JSON" || sqlType == "JSONB" {
+				f.SQLType = sqlType
+				hasJSONCols = true
 				include = true
 			}
 			if include {
@@ -206,6 +213,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		hasIdentity:   hasIdentity,
 		hasGenerated:  hasGenerated,
 		hasCheck:      len(cc.checks) != 0,
+		hasJSONCols:   hasJSONCols,
 		hasSeqDefault: hasSeqDefault,
 		identitySeqs:  identitySeqs,
 		fks:           fks,
@@ -272,6 +280,28 @@ func (c *ClusterTableConstraints) ForeignKeys() []ClusterForeignKey {
 // AS (...) STORED column.
 func (c *ClusterTableConstraints) HasGenerated() bool {
 	return c != nil && c.hasGenerated
+}
+
+// HasJSONColumns reports whether the table declares at least one JSON or JSONB column.
+func (c *ClusterTableConstraints) HasJSONColumns() bool {
+	return c != nil && c.hasJSONCols
+}
+
+// IsJSONColumn reports whether colName is declared as JSON or JSONB on the table.
+func (c *ClusterTableConstraints) IsJSONColumn(colName string) bool {
+	if c == nil || !c.hasJSONCols {
+		return false
+	}
+	return isJSONColumn(c.meta, colName)
+}
+
+// CoerceJSONColumns unwraps single-quoted JSON object/array string literals
+// written into declared JSON or JSONB columns into native JSON objects/arrays.
+func (c *ClusterTableConstraints) CoerceJSONColumns(document []byte, maxDocumentBytes int) ([]byte, error) {
+	if c == nil || !c.hasJSONCols {
+		return document, nil
+	}
+	return coerceJSONColumns(document, c.meta, maxDocumentBytes)
 }
 
 // HasChecks reports whether the table declares at least one CHECK constraint.
@@ -407,7 +437,7 @@ func (c *ClusterTableConstraints) ApplyDefaultsWithIdentity(
 	overriding vibesql.InsertOverriding,
 	seqProvider query.SequenceProvider,
 ) ([]byte, error) {
-	if c == nil || (!c.hasDefault && !c.hasIdentity && !c.hasGenerated) {
+	if c == nil || (!c.hasDefault && !c.hasIdentity && !c.hasGenerated && !c.hasJSONCols) {
 		return document, nil
 	}
 	resolved := c.resolveSequenceProvider(seqProvider)
@@ -415,9 +445,9 @@ func (c *ClusterTableConstraints) ApplyDefaultsWithIdentity(
 }
 
 // ApplyGenerated recomputes all GENERATED ALWAYS AS (...) STORED columns on
-// document after an UPDATE.
+// document after an UPDATE (and coerces JSON/JSONB string literals when present).
 func (c *ClusterTableConstraints) ApplyGenerated(document []byte, maxDocumentBytes int) ([]byte, error) {
-	if c == nil || !c.hasGenerated {
+	if c == nil || (!c.hasGenerated && !c.hasJSONCols) {
 		return document, nil
 	}
 	return applyGeneratedColumns(document, c.meta, maxDocumentBytes, false)

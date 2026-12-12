@@ -753,7 +753,7 @@ func (c *conn) prepareContextMode(
 					if !isVirtualCatalogTable(name) {
 						return false
 					}
-					if strings.HasPrefix(name, "pg_catalog.") {
+					if strings.HasPrefix(name, "pg_catalog.") || strings.HasPrefix(name, "information_schema.") {
 						return true
 					}
 					_, shadowed := c.db.tables[name]

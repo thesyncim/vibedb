@@ -18,6 +18,7 @@ import (
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -247,9 +248,22 @@ func (s *postgresSession) prepareWrite(
 		if returningStmt != nil {
 			directReturningLoses = computeDirectReturningLosesRows(parsed, snapshot)
 		}
-		if s.backend.DistributedTxn != nil && parsed.Kind == sqlast.KindInsert &&
-			parsed.Insert != nil && parsed.Insert.HasConflictAction() && snapshot.tableHasGlobalIndex(parsed.Table()) {
-			requireDistributedTx = true
+		if s.backend.DistributedTxn != nil {
+			tableName := parsed.Table()
+			constraints := snapshot.declaredTableConstraints(tableName)
+			if parsed.Kind == sqlast.KindInsert && parsed.Insert != nil {
+				if parsed.Insert.HasConflictAction() && snapshot.tableHasGlobalIndex(tableName) {
+					requireDistributedTx = true
+				}
+				if parsed.Insert.OnConflictUpdate != nil &&
+					(constraints.HasChecks() || constraints.HasGenerated() ||
+						len(constraints.ForeignKeys()) != 0 || len(snapshot.referencingForeignKeys(tableName)) != 0) {
+					requireDistributedTx = true
+				}
+			}
+			if (parsed.Kind == sqlast.KindInsert || parsed.Kind == sqlast.KindUpdate) && constraints.HasJSONColumns() {
+				requireDistributedTx = true
+			}
 		}
 	}
 	p := &postgresWriteStatement{
@@ -619,7 +633,7 @@ func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows
 	}
 	s := p.session
 	exec := &query.Exec{Options: query.ExecOptions{
-		Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate,
+		Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate, Sequences: s.sequenceSession(),
 	}}
 	cursor, err := p.returning.RunInto(exec, query.FromDatabase(db.Snapshot(), p.table), nil)
 	if err != nil {
@@ -659,7 +673,7 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 		return p.execDistributedWrite(ctx, args)
 	}
 	if s.state == driver.SessionIdle && s.backend != nil &&
-		s.backend.DistributedTxn != nil && p.requireDistributedTx {
+		s.backend.DistributedTxn != nil && (p.requireDistributedTx || argsHaveRawJSONContainer(args)) {
 		return p.execDistributedWrite(ctx, args)
 	}
 	// The durable autocommit path commits INSERT ... VALUES and exact
@@ -960,6 +974,8 @@ func postgresWriteParamInto(value any, document bool, textBuf *[]byte) (shardser
 		value = postgresParameterValue(v)
 	case *query.Number:
 		value = postgresParameterValue(v)
+	case *vibejson.RawValue:
+		value = postgresParameterValue(v)
 	}
 	var param shardservice.Param
 	switch v := value.(type) {
@@ -983,6 +999,15 @@ func postgresWriteParamInto(value any, document bool, textBuf *[]byte) (shardser
 		param = shardservice.NumberBytesParam((*textBuf)[start:end:end])
 	case query.Number:
 		param = shardservice.NumberParam(string(v))
+	case vibejson.RawValue:
+		raw := v.TrimSpace().Src
+		if document {
+			param = shardservice.DocumentBytesParam(raw)
+		} else if _, isNum := v.NumberBytes(); isNum {
+			param = shardservice.NumberBytesParam(raw)
+		} else {
+			param = shardservice.StringBytesParam(raw)
+		}
 	default:
 		return param, fmt.Errorf("gateway: unsupported PostgreSQL parameter %T", value)
 	}
@@ -1005,6 +1030,27 @@ func postgresParameterValue[T any](pointer *T) any {
 	return *pointer
 }
 
+func argsHaveRawJSONContainer(args []any) bool {
+	for _, arg := range args {
+		var rv vibejson.RawValue
+		switch v := arg.(type) {
+		case vibejson.RawValue:
+			rv = v
+		case *vibejson.RawValue:
+			if v == nil {
+				continue
+			}
+			rv = *v
+		default:
+			continue
+		}
+		if _, isNum := rv.NumberBytes(); !isNum {
+			return true
+		}
+	}
+	return false
+}
+
 // distributedWriteCanBypassCatalogPrepareErr reports whether err from the
 // single-shard autocommit catalog prepare is strictly an autocommit-only
 // restriction that DistributedTxSession handles natively (such as omitting a
@@ -1018,13 +1064,14 @@ func distributedWriteCanBypassCatalogPrepareErr(parsed *sqlast.Statement, err er
 		return true
 	}
 	if parsed.Kind == sqlast.KindInsert && parsed.Insert != nil {
-		if parsed.Insert.ConflictTarget != nil || len(parsed.Insert.ConflictTargets) != 0 {
+		if parsed.Insert.HasConflictAction() && distributedTxDMLShape(parsed, "") == nil {
 			var fns *sqlast.FeatureNotSupportedError
 			if errors.As(err, &fns) {
 				return true
 			}
 		}
-		if parsed.Insert.OnConflictUpdate != nil && errors.Is(err, ErrDistributedWriteUnsupported) {
+		if parsed.Insert.OnConflictUpdate != nil &&
+			(errors.Is(err, ErrDistributedWriteUnsupported) || driver.IsReplicatedConflictProgramError(err)) {
 			return true
 		}
 	}

@@ -369,10 +369,12 @@ func applyColumnAssignments(
 			}
 			kind := (vibejson.RawValue{Src: materialized[i].value}).Kind()
 			if kind == jsondoc.Object || kind == jsondoc.Array {
-				return nil, fmt.Errorf(
-					"vibedb: EXCLUDED column %q is not a scalar",
-					assignments[i].Value.Text,
-				)
+				if meta != nil && !isJSONColumn(meta, assignments[i].Value.Text) && !isJSONColumn(meta, assignments[i].Column) {
+					return nil, fmt.Errorf(
+						"vibedb: EXCLUDED column %q is not a scalar",
+						assignments[i].Value.Text,
+					)
+				}
 			}
 		}
 	}
@@ -1004,11 +1006,11 @@ encode:
 		}
 		return []byte(v), nil
 	case vibejson.RawValue:
-		number, ok := v.NumberBytes()
+		raw, ok := flatInsertRawValueBytes(v)
 		if !ok {
 			return nil, errors.New("vibedb: invalid numeric parameter")
 		}
-		return number, nil
+		return raw, nil
 	}
 	return appendScalarJSON(nil, value)
 }

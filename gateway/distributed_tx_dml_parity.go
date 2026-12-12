@@ -179,6 +179,11 @@ func (s *DistributedTxSession) materializeInteractiveInsertSelectDocs(
 			if err != nil {
 				return nil, err
 			}
+		} else if constraints.HasJSONColumns() {
+			raw, err = constraints.CoerceJSONColumns(raw, maxDocBytes)
+			if err != nil {
+				return nil, err
+			}
 		}
 		doc, err := vibejson.AppendCanonicalize(nil, raw)
 		if err != nil {
@@ -267,7 +272,8 @@ func materializeInteractiveConflictUpdate(
 				}
 			case a.Value.Kind == sqlast.OperandExcluded:
 				var exErr error
-				val, exErr = extractInteractiveExcludedScalar(candidateDoc, a.Value.Text)
+				allowJSON := constraints.IsJSONColumn(a.Value.Text) || constraints.IsJSONColumn(a.Column)
+				val, exErr = extractInteractiveExcludedScalar(candidateDoc, a.Value.Text, allowJSON)
 				if exErr != nil {
 					return nil, false, exErr
 				}
@@ -293,7 +299,7 @@ func materializeInteractiveConflictUpdate(
 		}
 	}
 
-	if constraints.HasGenerated() {
+	if constraints.HasGenerated() || constraints.HasJSONColumns() {
 		doc, err = constraints.ApplyGenerated(doc, maxDocBytes)
 		if err != nil {
 			return nil, false, err
@@ -530,7 +536,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 		if patchErr != nil {
 			return nil, patchErr
 		}
-		if constraints.HasGenerated() {
+		if constraints.HasGenerated() || constraints.HasJSONColumns() {
 			newDoc, patchErr = constraints.ApplyGenerated(newDoc, maxDocBytes)
 			if patchErr != nil {
 				return nil, patchErr
@@ -684,7 +690,7 @@ func patchInteractiveJSONObject(doc []byte, patches []interactiveJSONPatch, maxB
 	return out, nil
 }
 
-func extractInteractiveExcludedScalar(candidateDoc []byte, column string) ([]byte, error) {
+func extractInteractiveExcludedScalar(candidateDoc []byte, column string, allowJSON bool) ([]byte, error) {
 	parsed, err := vibejson.ParseOptions(candidateDoc, vibejson.Options{ZeroCopy: true})
 	if err != nil {
 		return nil, fmt.Errorf("gateway: EXCLUDED requires an object document: %w", err)
@@ -723,9 +729,11 @@ func extractInteractiveExcludedScalar(candidateDoc []byte, column string) ([]byt
 	if !found {
 		return []byte("null"), nil
 	}
-	kind := (vibejson.RawValue{Src: matchedVal}).Kind()
-	if kind == jsondoc.Object || kind == jsondoc.Array {
-		return nil, fmt.Errorf("gateway: EXCLUDED column %q is not a scalar", column)
+	if !allowJSON {
+		kind := (vibejson.RawValue{Src: matchedVal}).Kind()
+		if kind == jsondoc.Object || kind == jsondoc.Array {
+			return nil, fmt.Errorf("gateway: EXCLUDED column %q is not a scalar", column)
+		}
 	}
 	return bytes.Clone(matchedVal), nil
 }
