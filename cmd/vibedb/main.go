@@ -27,6 +27,8 @@ func run(args []string) int {
 		return runClusterPolicy(args[3:])
 	case "version":
 		return runClusterVersion(args[3:])
+	case "upgrade":
+		return runClusterUpgrade(args[3:])
 	case "pitr":
 		return runClusterPITR(args[3:])
 	case "backup":
@@ -46,7 +48,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  vibedb cluster init-node --ca-cert <pem> --ca-key <pem> (--trust-domain-from <cert.pem> | --cluster-id <hex> --cluster-incarnation <hex>) --root <abs-path> --out-dir <abs-path> --policy <abs-path> --failure-domain <name> --peer <host:port> --native <host:port> --snapshot <host:port> --control <host:port> --grant-node <hex>[,<hex>...]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster rotate-cert --ca-cert <pem> --ca-key <pem> --cert <pem> --key <pem> [--reuse-key] [--valid-for 8760h] [--node-descriptor <path>]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster policy (show|grant|revoke) --policy <path> [--node-id <hex>] [--capabilities <csv> | --all]")
-	fmt.Fprintln(os.Stderr, "  vibedb cluster version [--json] [--check-peers <v1,v2,...>] [--active <v>]")
+	fmt.Fprintln(os.Stderr, "  vibedb cluster version [--json] [--check-peers <v1,v2,...>] [--endpoints <url1,url2,...>] [--active <v>]")
+	fmt.Fprintln(os.Stderr, "  vibedb cluster upgrade (status|plan|prepare|advance|finalize|abort) --endpoints <url1,url2,...> [--target <v>] [--json]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster nodes --profile <auth-client.vibejson> [--json] [--wait duration]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster join --profile <auth-client.vibejson> --node-file <public-node.vibejson> [--json] [--request-id hex] [--wait duration]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster rebalance --profile <auth-client.vibejson> [--json] [--request-id hex] [--wait duration]")

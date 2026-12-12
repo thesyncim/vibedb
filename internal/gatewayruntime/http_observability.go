@@ -61,6 +61,10 @@ type ObservabilitySource struct {
 	// TLS lists the process's live renewable profiles. Scrapes read each
 	// published credential's expiry lock-free, so reloads need no update.
 	TLS []ObservedTLSProfile
+	// UpgradeCoordinator enables /admin/v1/upgrade/* HTTP control endpoints and
+	// exports negotiated active cluster version and upgrade node state metrics
+	// on /metrics.
+	UpgradeCoordinator *UpgradeCoordinator
 }
 
 // ObservedTLSProfile names one live profile for expiry metrics. Name is a
@@ -166,6 +170,9 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 			writePrometheusInteractiveTxnMetrics(&buf, src.InteractiveTxn())
 		}
 		writePrometheusClusterVersionMetrics(&buf, clusterversion.LocalNodeVersion())
+		if src.UpgradeCoordinator != nil {
+			writePrometheusClusterUpgradeMetrics(&buf, src.UpgradeCoordinator.MetricsSnapshot(r.Context()))
+		}
 		writePrometheusTLSMetrics(&buf, src.TLS)
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -174,6 +181,9 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 			_, _ = w.Write(buf.Bytes())
 		}
 	})
+	if src.UpgradeCoordinator != nil {
+		RegisterUpgradeAdminHandlers(mux, src.UpgradeCoordinator)
+	}
 	return mux
 }
 
@@ -376,8 +386,9 @@ func writePrometheusControllerLeaseMetrics(buf *bytes.Buffer, st controllerlease
 }
 
 // writePrometheusClusterVersionMetrics exports the running binary's version
-// window. No runtime component negotiates a cluster-wide active version, so
-// none is exported.
+// window. When an UpgradeCoordinator is configured on ObservabilitySource,
+// writePrometheusClusterUpgradeMetrics additionally exports the negotiated
+// cluster-wide active version and per-state node counts.
 func writePrometheusClusterVersionMetrics(buf *bytes.Buffer, local clusterversion.NodeVersion) {
 	buf.WriteString("# HELP vibedb_cluster_binary_version_info Running VibeDB binary cluster protocol version window.\n")
 	buf.WriteString("# TYPE vibedb_cluster_binary_version_info gauge\n")
@@ -388,6 +399,31 @@ func writePrometheusClusterVersionMetrics(buf *bytes.Buffer, local clusterversio
 		local.MinSupported.String(),
 		local.MaxSupported.String(),
 	)
+}
+
+func writePrometheusClusterUpgradeMetrics(buf *bytes.Buffer, snap UpgradeMetricsSnapshot) {
+	buf.WriteString("# HELP vibedb_cluster_active_version_info Negotiated cluster-wide active protocol version, upgrade target version, and upgrade phase.\n")
+	buf.WriteString("# TYPE vibedb_cluster_active_version_info gauge\n")
+	fmt.Fprintf(
+		buf,
+		"vibedb_cluster_active_version_info{active_version=%q,target_version=%q,phase=%q} 1\n",
+		snap.ActiveVersion,
+		snap.TargetVersion,
+		string(snap.Phase),
+	)
+
+	buf.WriteString("# HELP vibedb_cluster_upgrade_nodes_total Number of cluster nodes observed in each rolling-upgrade state.\n")
+	buf.WriteString("# TYPE vibedb_cluster_upgrade_nodes_total gauge\n")
+	orderedStates := [...]clusterversion.NodeUpgradeState{
+		clusterversion.NodeStateReady,
+		clusterversion.NodeStateDraining,
+		clusterversion.NodeStateUpgraded,
+		clusterversion.NodeStateUnreachable,
+		clusterversion.NodeStateIncompatible,
+	}
+	for _, st := range orderedStates {
+		fmt.Fprintf(buf, "vibedb_cluster_upgrade_nodes_total{state=%q} %d\n", string(st), snap.NodeStateCounts[st])
+	}
 }
 
 func writePrometheusTLSMetrics(buf *bytes.Buffer, profiles []ObservedTLSProfile) {
