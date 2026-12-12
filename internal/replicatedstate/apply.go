@@ -140,11 +140,15 @@ type relationPointSnapshots struct {
 // overlays before the next call reuses these buffers. Singleton planning passes
 // nil and retains its existing ownership behavior.
 type commandPlanScratch struct {
-	authorityRead             []byte
-	authorityRecord           []byte
-	sessionRead               []byte
-	slotRead                  []byte
+	authorityRead   []byte
+	authorityRecord []byte
+	sessionRead     []byte
+	slotRead        []byte
+	// decodeRead and fixedDecode are used only by CompletionLookupWorkspace,
+	// where sessionRead/slotRead alias fixed-capacity arrays and front-compressed
+	// point reads decode transiently into decodeRead before copying into them.
 	decodeRead                []byte
+	fixedDecode               bool
 	sessionRecord             []byte
 	slotRecord                []byte
 	currentValue              []byte
@@ -153,6 +157,7 @@ type commandPlanScratch struct {
 	transactionRelationRecord [replication.MaxRelationsPerBundle][]byte
 	transactionPayloadsUsed   int
 	transactionRelationUsed   int
+	transactionControlRead    []byte
 	transactionControlRecord  []byte
 	transactionControlKey     [transactionControlStorageKeyBytes]byte
 	transactionCommandScopes  []distributedtxn.IntentScope
@@ -206,6 +211,7 @@ func (s *commandPlanScratch) release() {
 	s.authorityRecord = resetRetainedBytes(s.authorityRecord, maxNormalBatchRetainedBufferBytes)
 	s.slotRead = resetRetainedBytes(s.slotRead, maxNormalBatchRetainedBufferBytes)
 	s.decodeRead = resetRetainedBytes(s.decodeRead, maxNormalBatchRetainedBufferBytes)
+	s.fixedDecode = false
 	s.sessionRecord = resetRetainedBytes(s.sessionRecord, maxNormalBatchRetainedBufferBytes)
 	s.slotRecord = resetRetainedBytes(s.slotRecord, maxNormalBatchRetainedBufferBytes)
 	s.currentValue = resetRetainedBytes(s.currentValue, maxNormalBatchRetainedBufferBytes)
@@ -226,6 +232,9 @@ func (s *commandPlanScratch) release() {
 		}
 		s.transactionRelationUsed = 0
 	}
+	s.transactionControlRead = resetRetainedBytes(
+		s.transactionControlRead, maxNormalBatchRetainedBufferBytes,
+	)
 	s.transactionControlRecord = resetRetainedBytes(
 		s.transactionControlRecord, maxNormalBatchRetainedBufferBytes,
 	)
@@ -2874,7 +2883,7 @@ func sessionAt(
 	decodeCopy := false
 	if scratch != nil {
 		dst = scratch.sessionRead[:0]
-		if cap(scratch.decodeRead) != 0 {
+		if scratch.fixedDecode && cap(scratch.decodeRead) != 0 {
 			dst = scratch.decodeRead[:0]
 			decodeCopy = true
 		}
@@ -2934,7 +2943,7 @@ func sessionSlotAt(
 	decodeCopy := false
 	if scratch != nil {
 		dst = scratch.slotRead[:0]
-		if cap(scratch.decodeRead) != 0 {
+		if scratch.fixedDecode && cap(scratch.decodeRead) != 0 {
 			dst = scratch.decodeRead[:0]
 			decodeCopy = true
 		}

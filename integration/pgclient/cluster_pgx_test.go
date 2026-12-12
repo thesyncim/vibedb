@@ -253,35 +253,36 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	}
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 1)
 
-	// 0A000 inside BEGIN: the block fails, nothing commits, and the next
-	// statement reports 25P02 until ROLLBACK.
+	// Transactional DDL inside BEGIN stages cleanly and is discarded on ROLLBACK.
 	tx, err = conn.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustTxExec(t, ctx, tx, `INSERT INTO ledger (id, account, amount) VALUES ($1, $2, $3)`, "entry-3", "acct-1", int64(7))
-	_, err = tx.Exec(ctx, `CREATE TABLE tx_bad (id TEXT PRIMARY KEY)`)
-	expectCode(t, "DDL inside BEGIN", "0A000", err)
-	_, err = tx.Exec(ctx, `SELECT 1 FROM accounts`)
-	expectCode(t, "statement after a refused one", "25P02", err)
+	mustTxExec(t, ctx, tx, `CREATE TABLE tx_rolled_back (id TEXT PRIMARY KEY)`)
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 1)
 
-	// The cluster takes no row locks, so FOR UPDATE is refused, standalone
-	// and inside a block.
+	// The cluster takes no row locks, so FOR UPDATE is refused with 0A000 both
+	// standalone and inside a block; inside BEGIN the block fails, nothing
+	// commits, and the next statement reports 25P02 until ROLLBACK.
 	_, err = conn.Exec(ctx, `SELECT id FROM accounts WHERE id = $1 FOR UPDATE`, "acct-0")
 	expectCode(t, "standalone FOR UPDATE", "0A000", err)
 	tx, err = conn.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	mustTxExec(t, ctx, tx, `INSERT INTO ledger (id, account, amount) VALUES ($1, $2, $3)`, "entry-3", "acct-1", int64(7))
 	_, err = tx.Exec(ctx, `SELECT id FROM accounts WHERE id = $1 FOR UPDATE`, "acct-0")
 	expectCode(t, "FOR UPDATE inside BEGIN", "0A000", err)
+	_, err = tx.Exec(ctx, `SELECT 1 FROM accounts`)
+	expectCode(t, "statement after a refused one", "25P02", err)
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
+	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 1)
 
 	// COPY FROM is atomic: a failing row commits nothing, and a load past the
 	// transaction bound is refused with 54000 before anything is written.
@@ -318,7 +319,6 @@ func mustTxExec(t *testing.T, ctx context.Context, tx pgx.Tx, sql string, args .
 		t.Fatalf("%s: %v", sql, err)
 	}
 }
-
 
 func expectRows(t *testing.T, ctx context.Context, conn *pgx.Conn, sql string, want int64) {
 	t.Helper()

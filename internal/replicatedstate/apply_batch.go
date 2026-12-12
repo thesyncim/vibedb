@@ -138,7 +138,7 @@ func (workspace *normalBatchWorkspace) retainedBytes() uintptr {
 			uintptr(cap(overlay.undo))*unsafe.Sizeof(logicalOverlayUndo{})
 	}
 	plan := &workspace.plan
-	transactionBytes := cap(plan.transactionControlRecord)
+	transactionBytes := cap(plan.transactionControlRead) + cap(plan.transactionControlRecord)
 	for index := range plan.transactionRelationRecord {
 		transactionBytes += cap(plan.transactionRelationRecord[index])
 	}

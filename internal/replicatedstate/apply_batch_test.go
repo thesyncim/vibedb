@@ -291,6 +291,7 @@ func assertNormalBatchWorkspaceReleased(t testing.TB, workspace *normalBatchWork
 		len(workspace.relationExtra) != 0 || len(workspace.attemptedExtra) != 0 ||
 		len(workspace.relationMarks) != 0 || len(workspace.attemptedMarks) != 0 ||
 		len(workspace.plan.sessionRead) != 0 || len(workspace.plan.slotRead) != 0 ||
+		len(workspace.plan.transactionControlRead) != 0 || workspace.plan.fixedDecode ||
 		len(workspace.plan.sessionRecord) != 0 || len(workspace.plan.slotRecord) != 0 ||
 		len(workspace.plan.currentValue) != 0 || len(workspace.plan.descriptors) != 0 ||
 		len(workspace.state) != 0 ||

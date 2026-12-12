@@ -133,6 +133,7 @@ func (m *Machine) beginCompletionLookupBatch(
 	workspace.scratch.authorityRead = workspace.authorityRead[:0]
 	workspace.scratch.slotRead = workspace.slotRead[:0]
 	workspace.scratch.decodeRead = workspace.decodeRead[:0]
+	workspace.scratch.fixedDecode = true
 	workspace.snapshot = pointSnapshot{live: m.system.Collection}
 	workspace.owner = m
 	return nil
@@ -217,6 +218,7 @@ func (m *Machine) EndCompletionLookupBatch(
 	workspace.scratch.authorityRead = workspace.authorityRead[:0]
 	workspace.scratch.slotRead = workspace.slotRead[:0]
 	workspace.scratch.decodeRead = workspace.decodeRead[:0]
+	workspace.scratch.fixedDecode = false
 	m.mu.Unlock()
 	return nil
 }
