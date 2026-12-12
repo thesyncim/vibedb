@@ -31,6 +31,8 @@ func run(args []string) int {
 		return runClusterPITR(args[3:])
 	case "backup":
 		return runClusterBackup(args[3:])
+	case "doctor":
+		return runClusterDoctor(args[3:])
 	case "nodes", "join", "rebalance", "decommission", "status":
 		return runClusterControl("cluster_"+args[2], args[3:])
 	default:
@@ -54,4 +56,5 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  vibedb cluster status --profile <auth-client.vibejson> --operation <operation-id> [--json] [--wait duration]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster pitr (status|prune|export) --archive <path|s3://...> [...]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster backup [create|list|status|release] --profile <auth-client.vibejson> [--backup-id <hex>] [--consistent] [--snapshot-timestamp <ns>] [--snapshot-logical <n>] [--json]")
+	fmt.Fprintln(os.Stderr, "  vibedb cluster doctor [--gateways <url,...>] [--shards <url,...>] [--endpoints <url,...>] [--cluster-root <dir>] [--ca-cert <pem>] [--cert <pem> --key <pem>] [--timeout 5s] [--json]")
 }
