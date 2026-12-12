@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -34,6 +35,7 @@ type bestEffortTestHost struct {
 	runOneOnce     sync.Once
 	validateEntry  func(*pb.Message) error
 	validationErrs atomic.Int64
+	campaigns      atomic.Uint64
 }
 
 func (h *bestEffortTestHost) AdoptMessage(_ raftmember.GroupKey, message *pb.Message) error {
@@ -94,6 +96,19 @@ func (h *bestEffortTestHost) RunOne() (multiraft.Progress, bool, error) {
 		<-h.blockRunOne
 	}
 	return multiraft.Progress{}, false, nil
+}
+
+func (h *bestEffortTestHost) RequestCampaign(raftmember.GroupKey) error {
+	h.campaigns.Add(1)
+	return nil
+}
+
+func (h *bestEffortTestHost) Status(raftmember.GroupKey) (raftmember.RuntimeStatus, error) {
+	return raftmember.RuntimeStatus{MemberID: 2, LeaderID: 2, Term: 3}, nil
+}
+
+func (h *bestEffortTestHost) Publication(raftmember.GroupKey) (raftmodel.Publication, error) {
+	return raftmodel.Publication{}, nil
 }
 
 func (h *bestEffortTestHost) Close() error { return nil }
@@ -303,7 +318,7 @@ func TestExecutionOwnersStalledLaneDoesNotBlockHealthySiblingOnSharedStream(t *t
 	}
 	wire := appendTestStreamRecord(nil, hello)
 
-	// Send 8 frames to the stalled lane (cap=2 -> at least 6 dropped immediately)
+	// Send 8 frames to the stalled lane (cap=2, 75% best-effort ceiling=1 -> at least 7 dropped immediately)
 	// interleaved with 8 heartbeats/votes to the healthy sibling lane on the SAME stream.
 	const stalledCount = 8
 	const healthyCount = 8
@@ -353,8 +368,8 @@ func TestExecutionOwnersStalledLaneDoesNotBlockHealthySiblingOnSharedStream(t *t
 	}
 
 	// Verify stalled lane dropped the overflow packets while keeping the stream alive.
-	if got := owners.InboundDropped(); got < stalledCount-2 {
-		t.Fatalf("owners.InboundDropped() = %d, want >= %d", got, stalledCount-2)
+	if got := owners.InboundDropped(); got < stalledCount-1 {
+		t.Fatalf("owners.InboundDropped() = %d, want >= %d", got, stalledCount-1)
 	}
 	if got := stalledOwner.InboundDropped(); got != owners.InboundDropped() {
 		t.Fatalf("stalledOwner.InboundDropped()=%d != owners.InboundDropped()=%d", got, owners.InboundDropped())
@@ -397,16 +412,14 @@ func TestExecutionOwnersStalledLaneDoesNotBlockHealthySiblingOnSharedStream(t *t
 		t.Fatal("ServeTLS did not finish after clean EOF")
 	}
 
-	// Unblock Lane 0 and verify it drains its 2 queued frames cleanly and stays alive.
+	// Unblock Lane 0 and verify it drains its 1 queued frame (the 75% ceiling of cap=2) cleanly and stays alive.
 	close(unblockStalled)
-	for i := range 2 {
-		select {
-		case <-stalledHost.adoptCh:
-		case err := <-stalledDone:
-			t.Fatalf("stalled lane stopped after unblocking: %v", err)
-		case <-ctx.Done():
-			t.Fatalf("stalled lane did not drain queued frame %d after unblocking", i)
-		}
+	select {
+	case <-stalledHost.adoptCh:
+	case err := <-stalledDone:
+		t.Fatalf("stalled lane stopped after unblocking: %v", err)
+	case <-ctx.Done():
+		t.Fatal("stalled lane did not drain queued frame after unblocking")
 	}
 
 	cancel()
@@ -1087,4 +1100,192 @@ func TestOwnerInboundPayloadBytesUsesMeasuredDecodeAndRejectsInvalidSynthetic(t 
 	if _, err := inboundPayloadBytes(rafttransport.Inbound{Group: group, From: 1, Message: snap}); err == nil {
 		t.Fatal("synthetic MsgSnap was unexpectedly accepted")
 	}
+}
+
+// TestOwnerTryInboundBestEffortReservesSyncIngressHeadroom proves that a
+// best-effort inbound Raft flood drops at the 75% item/byte ceiling while
+// synchronous local callers (Probe/Status, Campaign, HandleInbound) still
+// succeed using the reserved 25% headroom.
+func TestOwnerTryInboundBestEffortReservesSyncIngressHeadroom(t *testing.T) {
+	group := peerServerTestGroup()
+
+	t.Run("item headroom reserved for sync callers", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		unblock := make(chan struct{})
+		entered := make(chan struct{})
+		host := &bestEffortTestHost{
+			adoptCh:       make(chan *pb.Message, 16),
+			blockRunOne:   unblock,
+			runOneEntered: entered,
+		}
+		// MaxIngressItems=8 -> best-effort ceiling is 6, leaving 2 slots for sync callers.
+		owner := newBestEffortTestOwner(host, group, Limits{
+			MaxIngressItems: 8, MaxIngressBytes: 64 << 10, MaxPendingOutboundBytes: 64 << 10,
+		})
+		owner.members = map[raftmember.GroupKey]ownerMember{
+			group: {identity: raftmember.RuntimeIdentity{Group: group, MemberID: 2}},
+		}
+		done := make(chan error, 1)
+		go func() { done <- owner.Run(ctx) }()
+		<-owner.Started()
+		<-entered
+
+		// Flood 12 best-effort inbound messages while RunOne is stalled:
+		// exactly 6 are queued (75%) and 6 are dropped cleanly.
+		for i := range 12 {
+			if err := owner.TryInboundBestEffort(ctx, rafttransport.Inbound{
+				Group:   group,
+				From:    1,
+				Message: bestEffortTestMessage(pb.MsgHeartbeat, 1, 2, 3, uint64(i+1)),
+			}); err != nil {
+				t.Fatalf("flood %d err = %v", i, err)
+			}
+		}
+		if got := owner.ingressItems.Load(); got != 6 {
+			t.Fatalf("ingressItems after best-effort flood = %d, want 6", got)
+		}
+		if got := owner.InboundDropped(); got != 6 {
+			t.Fatalf("InboundDropped after best-effort flood = %d, want 6", got)
+		}
+
+		// Launch synchronous Probe (Status) and Campaign concurrently while
+		// ingress is held at the 75% best-effort ceiling: both MUST enqueue into
+		// the 2 reserved sync slots without returning ErrIngressFull!
+		probeErrCh := make(chan error, 1)
+		campaignErrCh := make(chan error, 1)
+		go func() {
+			_, err := owner.Probe(ctx, group)
+			probeErrCh <- err
+		}()
+		go func() {
+			campaignErrCh <- owner.Campaign(ctx, group)
+		}()
+
+		// Wait until both sync requests are enqueued (filling the 2 reserved slots to 8/8).
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if owner.ingressItems.Load() == 8 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if got := owner.ingressItems.Load(); got != 8 {
+			t.Fatalf("sync callers did not enqueue into reserved headroom: ingressItems=%d, want 8", got)
+		}
+
+		// A 9th synchronous caller hits the real 100% cap cleanly.
+		if err := owner.HandleInbound(ctx, rafttransport.Inbound{
+			Group:   group,
+			From:    1,
+			Message: bestEffortTestMessage(pb.MsgHeartbeat, 1, 2, 3, 99),
+		}); !errors.Is(err, ErrIngressFull) {
+			t.Fatalf("sync caller above 100%% cap err = %v, want ErrIngressFull", err)
+		}
+
+		// Unblock RunOne and confirm both reserved synchronous calls succeed cleanly.
+		close(unblock)
+		if err := <-probeErrCh; err != nil {
+			t.Fatalf("Probe in reserved headroom failed: %v", err)
+		}
+		if err := <-campaignErrCh; err != nil {
+			t.Fatalf("Campaign in reserved headroom failed: %v", err)
+		}
+		if host.campaigns.Load() != 1 {
+			t.Fatalf("campaigns = %d, want 1", host.campaigns.Load())
+		}
+
+		// Drain all 6 queued inbound messages and verify clean shutdown.
+		for i := range 6 {
+			select {
+			case <-host.adoptCh:
+			case <-ctx.Done():
+				t.Fatalf("did not adopt queued inbound %d", i)
+			}
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("owner shutdown = %v", err)
+		}
+	})
+
+	t.Run("byte headroom reserved for sync callers", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		unblock := make(chan struct{})
+		entered := make(chan struct{})
+		host := &bestEffortTestHost{
+			adoptCh:       make(chan *pb.Message, 16),
+			blockRunOne:   unblock,
+			runOneEntered: entered,
+		}
+		// MaxIngressBytes=400 -> best-effort byte ceiling is 300, leaving 100 bytes for sync callers.
+		owner := newBestEffortTestOwner(host, group, Limits{
+			MaxIngressItems: 16, MaxIngressBytes: 400, MaxPendingOutboundBytes: 64 << 10,
+		})
+		done := make(chan error, 1)
+		go func() { done <- owner.Run(ctx) }()
+		<-owner.Started()
+		<-entered
+
+		makeEntryMsg := func(index uint64, payloadLen int) *pb.Message {
+			msg := bestEffortTestMessage(pb.MsgApp, 1, 2, 3, index)
+			msg.Entries = []*pb.Entry{{
+				Type:  pb.EntryNormal.Enum(),
+				Term:  peerServerU64(3),
+				Index: peerServerU64(index + 1),
+				Data:  bytes.Repeat([]byte("b"), payloadLen),
+			}}
+			return msg
+		}
+		// Each ~110-byte message fits twice under the 300-byte ceiling (~220 bytes);
+		// a 3rd (~330 > 300) MUST drop via best-effort byte headroom.
+		for i := range 5 {
+			if err := owner.TryInboundBestEffort(ctx, rafttransport.Inbound{
+				Group:   group,
+				From:    1,
+				Message: makeEntryMsg(uint64(i+1), 90),
+			}); err != nil {
+				t.Fatalf("byte flood %d err = %v", i, err)
+			}
+		}
+		if got := owner.ingressBytes.Load(); got == 0 || got > 300 {
+			t.Fatalf("best-effort ingressBytes = %d, want (0, 300]", got)
+		}
+		if owner.InboundDropped() == 0 {
+			t.Fatal("expected best-effort drops at 75% byte ceiling")
+		}
+
+		// Synchronous HandleInbound with a ~110-byte message exceeds 300 bytes
+		// total (~330 bytes) but fits under MaxIngressBytes=400!
+		syncErrCh := make(chan error, 1)
+		go func() {
+			syncErrCh <- owner.HandleInbound(ctx, rafttransport.Inbound{
+				Group:   group,
+				From:    1,
+				Message: makeEntryMsg(99, 90),
+			})
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if owner.ingressBytes.Load() > 300 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if got := owner.ingressBytes.Load(); got <= 300 || got > 400 {
+			t.Fatalf("sync HandleInbound did not use reserved byte headroom: ingressBytes=%d, want (300, 400]", got)
+		}
+
+		close(unblock)
+		if err := <-syncErrCh; err != nil {
+			t.Fatalf("sync HandleInbound in reserved byte headroom failed: %v", err)
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("owner shutdown = %v", err)
+		}
+	})
 }

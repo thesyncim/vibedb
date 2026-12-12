@@ -930,14 +930,16 @@ func runRF3CatalogGenesis(
 	}
 }
 
-// rf3CatalogGenesisRetryable keeps an outcome-unknown private command from
-// becoming a permanent startup failure. The journal is the exact replay
-// authority in that case; the next owner term retries the same bytes. This is
-// deliberately narrower than retrying arbitrary initializer errors.
+// rf3CatalogGenesisRetryable keeps an outcome-unknown private command or
+// transient owner ingress backpressure from becoming a permanent startup
+// failure. The journal is the exact replay authority for unknown outcomes; the
+// next owner term retries the same bytes. This is deliberately narrower than
+// retrying arbitrary initializer errors.
 func rf3CatalogGenesisRetryable(err error) bool {
 	return errors.Is(err, errRF3CatalogGenesisNotLeader) ||
 		errors.Is(err, raftmodel.ErrNotLeader) ||
 		errors.Is(err, raftmodel.ErrReadLeadershipLost) ||
+		errors.Is(err, raftservice.ErrIngressFull) ||
 		errors.Is(err, raftservice.ErrOwnerClosed) ||
 		errors.Is(err, raftservice.ErrOutcomeUnknown) ||
 		rf3CatalogGenesisFenceMoved(err)

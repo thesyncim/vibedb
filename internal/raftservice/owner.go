@@ -5127,6 +5127,13 @@ func (owner *Owner) releasePendingRead(bytes int64) {
 	owner.pendingReadItems.Add(-1)
 }
 
+func bestEffortIngressLimit(limit int64) int64 {
+	if limit <= 1 {
+		return limit
+	}
+	return max(int64(1), (limit/4)*3+((limit%4)*3)/4)
+}
+
 // publish reserves and enqueues atomically under the lifecycle mutex. Because
 // channel capacity equals the item budget, a successful reservation always has
 // one immediate slot. This prevents a producer that raced stop from publishing
@@ -5135,6 +5142,15 @@ func (owner *Owner) publish(request ownerRequest) error {
 	bytes := request.bytes
 	if owner == nil || (!request.async && request.reply == nil) || bytes < 0 || bytes > owner.limits.MaxIngressBytes {
 		return ErrIngressFull
+	}
+	itemLimit := int64(owner.limits.MaxIngressItems)
+	byteLimit := owner.limits.MaxIngressBytes
+	if request.dropTransient {
+		// Reserve 25% of the ingress item and byte budgets for local
+		// synchronous callers (catalog genesis, Campaign, Submit, ReadIndex)
+		// so a best-effort inbound Raft burst cannot starve local operations.
+		itemLimit = bestEffortIngressLimit(itemLimit)
+		byteLimit = bestEffortIngressLimit(byteLimit)
 	}
 	owner.publishMu.RLock()
 	if owner.stateAtomic.Load() != uint32(ownerRunning) {
@@ -5147,7 +5163,7 @@ func (owner *Owner) publish(request ownerRequest) error {
 			return errors.Join(ErrOwnerClosed, failure)
 		}
 	}
-	if owner.ingressItems.Add(1) > int64(owner.limits.MaxIngressItems) {
+	if owner.ingressItems.Add(1) > itemLimit {
 		owner.ingressItems.Add(-1)
 		owner.publishMu.RUnlock()
 		return ErrIngressFull
@@ -5155,7 +5171,7 @@ func (owner *Owner) publish(request ownerRequest) error {
 	if bytes > 0 {
 		for {
 			cur := owner.ingressBytes.Load()
-			if bytes > owner.limits.MaxIngressBytes-cur {
+			if cur >= byteLimit || bytes > byteLimit-cur {
 				owner.ingressItems.Add(-1)
 				owner.publishMu.RUnlock()
 				return ErrIngressFull
