@@ -75,6 +75,7 @@ const (
 	statementScalarScore
 	statementScalarFunc
 	statementScalarPredicateNode
+	statementScalarSubqueryNode
 )
 
 type statementScalarNode struct {
@@ -94,8 +95,13 @@ type statementScalarNode struct {
 	representation   OutputRepresentation
 	funcName         string
 	funcArgs         []int32
-	compiledRegex    *compiledPGRegexp
-	boundRegex       *compiledPGRegexp
+	compiledRegex     *compiledPGRegexp
+	boundRegex        *compiledPGRegexp
+	arrayParam        bool
+	boundArray        []scalar
+	boundArrayHasNull bool
+	boundArrayIsNull  bool
+	subqueryIndex     int32
 }
 
 type statementScalarDependencySpec struct {
@@ -221,6 +227,8 @@ type statementScalar struct {
 	// of execute and cleared on return.
 	sequences    SequenceProvider
 	catalogFuncs CatalogFuncProvider
+	subqueries   []statementScalarSubquery
+	subqueryCtx  scalarSubqueryExecContext
 }
 
 // bindColumnarGroupPostOrder attaches a post-aggregation ORDER BY + LIMIT/OFFSET
@@ -345,7 +353,9 @@ func exprHasScalar(expr *sqlast.Expr) bool {
 		return false
 	}
 	if expr.Kind == sqlast.ExprScalarCompare || expr.Kind == sqlast.ExprScalarIsNull ||
-		expr.Kind == sqlast.ExprScalarTruth {
+		expr.Kind == sqlast.ExprScalarTruth ||
+		(expr.Kind == sqlast.ExprArrayQuant && expr.ScalarLeft != nil) ||
+		(expr.Kind == sqlast.ExprLike && (expr.ScalarLeft != nil || expr.ScalarRight != nil)) {
 		return true
 	}
 	for _, kid := range expr.Kids {
@@ -628,7 +638,7 @@ func (r *statementScalar) compileHavingDependencies(s *Statement, expr *sqlast.E
 }
 
 func scalarHasAggregate(expr *sqlast.ScalarExpr) bool {
-	if expr == nil {
+	if expr == nil || expr.Kind == sqlast.ScalarSubquery {
 		return false
 	}
 	if expr.Kind == sqlast.ScalarAggregate || scalarHasAggregate(expr.Left) ||
@@ -682,7 +692,10 @@ func firstScalarExprPos(expr *sqlast.Expr) int {
 	if expr == nil {
 		return 0
 	}
-	if expr.Kind == sqlast.ExprScalarCompare || expr.Kind == sqlast.ExprScalarIsNull {
+	if expr.Kind == sqlast.ExprScalarCompare || expr.Kind == sqlast.ExprScalarIsNull ||
+		expr.Kind == sqlast.ExprScalarTruth ||
+		(expr.Kind == sqlast.ExprArrayQuant && expr.ScalarLeft != nil) ||
+		(expr.Kind == sqlast.ExprLike && (expr.ScalarLeft != nil || expr.ScalarRight != nil)) {
 		return expr.Pos
 	}
 	for _, kid := range expr.Kids {
@@ -794,6 +807,8 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		})
 	case sqlast.ScalarPredicate:
 		return r.compileScalarPredicate(s, expr)
+	case sqlast.ScalarSubquery:
+		return r.compileScalarSubquery(s, expr)
 	default:
 		return 0, fmt.Errorf("query: invalid scalar expression kind %d", expr.Kind)
 	}
@@ -1005,6 +1020,10 @@ func exprEntirelyScalar(expr *sqlast.Expr) bool {
 	switch expr.Kind {
 	case sqlast.ExprScalarCompare, sqlast.ExprScalarIsNull, sqlast.ExprScalarTruth:
 		return true
+	case sqlast.ExprArrayQuant:
+		return expr.ScalarLeft != nil
+	case sqlast.ExprLike:
+		return expr.ScalarLeft != nil || expr.ScalarRight != nil
 	case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:
 		for _, kid := range expr.Kids {
 			if !exprEntirelyScalar(kid) {
@@ -1055,6 +1074,59 @@ func (r *statementScalar) compilePredicate(s *Statement, expr *sqlast.Expr) (int
 		}
 		r.nodes = append(r.nodes, statementScalarNode{kind: statementScalarBooleanNode, left: left, pos: expr.Pos})
 		node.left = int32(len(r.nodes) - 1)
+	case sqlast.ExprArrayQuant:
+		left, err := r.compileExpr(s, expr.ScalarLeft)
+		if err != nil {
+			return 0, err
+		}
+		node.left = left
+		node.insensitive = expr.Insensitive
+		node.pos = expr.Pos
+		if expr.ScalarRight != nil {
+			rhsIdx, err := r.compileExpr(s, expr.ScalarRight)
+			if err != nil {
+				return 0, err
+			}
+			r.nodes[rhsIdx].arrayParam = true
+			node.right = rhsIdx
+		} else if expr.Path != nil {
+			rhsIdx, err := r.compileDependency(s, expr.Path, sqlast.AggNone, expr.Pos)
+			if err != nil {
+				return 0, err
+			}
+			node.right = rhsIdx
+		} else {
+			return 0, fmt.Errorf("query: malformed scalar ANY/ALL predicate")
+		}
+	case sqlast.ExprLike:
+		var left int32
+		var err error
+		if expr.ScalarLeft != nil {
+			left, err = r.compileExpr(s, expr.ScalarLeft)
+		} else {
+			left, err = r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
+		}
+		if err != nil {
+			return 0, err
+		}
+		var right int32
+		if expr.ScalarRight != nil {
+			right, err = r.compileExpr(s, expr.ScalarRight)
+			if err != nil {
+				return 0, err
+			}
+		} else {
+			right = r.compileCaseOperand(expr.Value)
+		}
+		node.left = left
+		node.right = right
+		node.insensitive = expr.Insensitive
+		node.pos = expr.Pos
+		if expr.ScalarRight == nil && expr.Value.Kind == sqlast.OperandString {
+			if err := validateLikePattern(expr.Value.Text); err != nil {
+				return 0, fmt.Errorf("query: invalid LIKE pattern: %w", err)
+			}
+		}
 	default:
 		return 0, fmt.Errorf("query: invalid scalar predicate kind %d", expr.Kind)
 	}
@@ -1076,6 +1148,39 @@ func (r *statementScalar) buildColumns(s *Statement, args []any) error {
 			continue
 		}
 		if node.kind != statementScalarLiteral {
+			continue
+		}
+		if node.arrayParam {
+			if s.prepareMode && node.operand.Kind == sqlast.OperandParam {
+				node.boundArray = node.boundArray[:0]
+				node.boundArrayHasNull = false
+				node.boundArrayIsNull = false
+				node.known = true
+				continue
+			}
+			var rawArg any
+			switch node.operand.Kind {
+			case sqlast.OperandParam:
+				rawArg = args[node.operand.Ordinal]
+			case sqlast.OperandString:
+				rawArg = node.operand.Text
+			case sqlast.OperandNull:
+				node.boundArray = node.boundArray[:0]
+				node.boundArrayHasNull = false
+				node.boundArrayIsNull = true
+				node.known = false
+				continue
+			default:
+				return fmt.Errorf("%w: ANY/ALL array operand must be an array parameter or literal", ErrParameterType)
+			}
+			parsed, hasNull, isNull, err := parseArrayParamScalars(node.boundArray, &s.c, rawArg)
+			if err != nil {
+				return err
+			}
+			node.boundArray = parsed
+			node.boundArrayHasNull = hasNull
+			node.boundArrayIsNull = isNull
+			node.known = !isNull
 			continue
 		}
 		value, known, err := s.operand(node.operand, args)
@@ -1212,6 +1317,8 @@ func (r *statementScalar) nodeType(root int32) ValueType {
 		return builtinScalarFuncValueType(node.funcName)
 	case statementScalarPredicateNode:
 		return TypeBool
+	case statementScalarSubqueryNode:
+		return r.subqueries[node.subqueryIndex].outType
 	default:
 		return TypeAny
 	}
@@ -1266,6 +1373,8 @@ func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 		return builtinScalarFuncRepresentation(node.funcName)
 	case statementScalarPredicateNode:
 		return OutputSQLBool
+	case statementScalarSubqueryNode:
+		return r.subqueries[node.subqueryIndex].outRepr
 	default:
 		return OutputJSON
 	}
@@ -1470,6 +1579,12 @@ func (r *statementScalar) evalNodes(
 				return fmt.Errorf("query: malformed scalar predicate program range")
 			}
 			i = int(node.skip) - 1
+		case statementScalarSubqueryNode:
+			var err error
+			value, err = r.evalScalarSubqueryNode(node, result, row, arena)
+			if err != nil {
+				return err
+			}
 		}
 		r.values[write] = value
 	}
@@ -1733,6 +1848,47 @@ func (r *statementScalar) evalPredicate(index int32) tri {
 		} else {
 			out = boolTri(value.kind == kindBool && value.bval)
 		}
+	case sqlast.ExprArrayQuant:
+		left := r.values[node.left].value
+		rhsNode := &r.nodes[node.right]
+		if rhsNode.arrayParam {
+			out = evalArrayQuantScalars(left, rhsNode.boundArray, rhsNode.boundArrayHasNull, rhsNode.boundArrayIsNull, Op(node.op), node.insensitive)
+		} else {
+			rightVal := r.values[node.right]
+			if rightVal.value.kind == kindNull {
+				out = triUnknown
+			} else {
+				raw := rightVal.value.raw
+				if rightVal.value.kind == kindString {
+					raw = byteview.Bytes(rightVal.value.sval)
+				}
+				if len(raw) == 0 && rightVal.direct {
+					raw = rightVal.cell.raw
+				}
+				if len(raw) == 0 {
+					out = triFalse
+				} else {
+					tapes := getScalarJSONTapes()
+					idx, err := buildPooledJSONIndex(&tapes.haystack, raw)
+					if err != nil {
+						out = triFalse
+					} else {
+						out = evalArrayQuantTri(idx.Root(), left, Op(node.op), node.insensitive)
+					}
+					putScalarJSONTapes(tapes)
+				}
+			}
+		}
+	case sqlast.ExprLike:
+		left := r.values[node.left].value
+		right := r.values[node.right].value
+		if left.kind == kindNull || right.kind == kindNull {
+			out = triUnknown
+		} else if right.kind != kindString || validateLikePattern(right.sval) != nil {
+			out = triFalse
+		} else {
+			out = boolTri(left.kind == kindString && likeMatch(right.sval, left.sval, node.insensitive))
+		}
 	default:
 		left, right := r.values[node.left].value, r.values[node.right].value
 		if left.kind == kindNull || right.kind == kindNull {
@@ -1828,6 +1984,8 @@ func (r *statementScalar) resultCell(value statementScalarValue, arena *byteSlab
 func (r *statementScalar) execute(
 	s *Statement,
 	exec *Exec,
+	src Source,
+	args []any,
 	frame *statementFrame,
 	options ExecOptions,
 	intermediateResource string,
@@ -1835,9 +1993,20 @@ func (r *statementScalar) execute(
 	result := &exec.Result
 	r.sequences = options.Sequences
 	r.catalogFuncs = options.CatalogFuncs
+	r.subqueryCtx = scalarSubqueryExecContext{
+		owner:   s,
+		parent:  exec,
+		src:     src,
+		args:    args,
+		frame:   frame,
+		options: options,
+	}
+	r.resetSubqueryCache()
 	defer func() {
 		r.sequences = nil
 		r.catalogFuncs = nil
+		r.subqueryCtx = scalarSubqueryExecContext{}
+		r.releaseSubqueryRelations(frame)
 		r.clearValues()
 	}()
 	defer func() {

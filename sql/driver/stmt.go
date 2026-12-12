@@ -433,9 +433,13 @@ func (s *stmt) queryRowsCandidates(
 		}
 		var cursor query.Cursor
 		if s.conn.tx != nil {
-			cursor, err = s.conn.tx.execPreparedMutationReturningContext(
-				ctx, s, args,
-			)
+			if handled, cur, txErr := s.conn.tx.tryExecExtendedMutationReturningContext(ctx, s, args); handled {
+				cursor, err = cur, txErr
+			} else {
+				cursor, err = s.conn.tx.execPreparedMutationReturningContext(
+					ctx, s, args,
+				)
+			}
 		} else {
 			cursor, err = s.conn.preparedMutationReturningContext(
 				ctx, s, args,
@@ -1541,6 +1545,9 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 	if s.conn.tx != nil {
 		if err := contextCheckpoint(ctx); err != nil {
 			return nil, err
+		}
+		if handled, res, txErr := s.conn.tx.tryExecExtendedMutationNoReturningContext(ctx, s, args); handled {
+			return res, txErr
 		}
 		return s.conn.tx.execPreparedMutationContext(ctx, s, args)
 	}

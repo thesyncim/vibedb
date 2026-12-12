@@ -1,0 +1,701 @@
+package query
+
+import (
+	"fmt"
+	"strconv"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+type scalarSubqueryArgSlot struct {
+	b   bool
+	i64 int64
+	num Number
+	str string
+}
+
+type statementScalarSubquery struct {
+	tree       *sqlast.SelectStmt
+	stmt       *Statement
+	exec       Exec
+	correlated bool
+	paramBase  int
+	origParams int
+	outType    ValueType
+	outRepr    OutputRepresentation
+
+	depIndices []int32
+	bindingPos []int
+	args       []any
+	slots      []scalarSubqueryArgSlot
+
+	cached      statementScalarValue
+	cachedArena []byte
+	cachedValid bool
+}
+
+type scalarSubqueryExecContext struct {
+	owner   *Statement
+	parent  *Exec
+	src     Source
+	args    []any
+	frame   *statementFrame
+	options ExecOptions
+}
+
+func (r *statementScalar) compileScalarSubquery(
+	s *Statement,
+	expr *sqlast.ScalarExpr,
+) (int32, error) {
+	sub := expr.Subquery()
+	if sub == nil {
+		return 0, fmt.Errorf("query: nil scalar subquery expression")
+	}
+
+	var (
+		childStmt  *Statement
+		err        error
+		correlated bool
+		depIndices []int32
+		bindingPos []int
+	)
+	if sub.Correlation != nil && len(sub.Correlation.Bindings) > 0 {
+		correlated = true
+		depIndices = make([]int32, len(sub.Correlation.Bindings))
+		bindingPos = make([]int, len(sub.Correlation.Bindings))
+		for i := range sub.Correlation.Bindings {
+			b := &sub.Correlation.Bindings[i]
+			if b.Depth != 1 {
+				return 0, sqlast.NewFeatureNotSupportedError(
+					s.text, b.Pos,
+					"multi-level outer correlation inside SELECT scalar subqueries is not supported yet",
+				)
+			}
+			outerPath := &sqlast.PathExpr{
+				Source:   b.Source,
+				Segments: b.Segments,
+				Pos:      b.Pos,
+			}
+			nodeIdx, depErr := r.compileDependency(s, outerPath, sqlast.AggNone, b.Pos)
+			if depErr != nil {
+				return 0, depErr
+			}
+			depIndices[i] = r.nodes[nodeIdx].dependency
+			bindingPos[i] = b.Pos
+		}
+		cloned, cloneErr := cloneCorrelatedScalarSubquery(s.text, sub)
+		if cloneErr != nil {
+			return 0, cloneErr
+		}
+		childStmt, err = prepareTreeInContext(
+			s.text, &cloned, 2, s.cteCatalog(),
+			s.paramBase+sub.ParamBase, nil,
+		)
+	} else {
+		childStmt, err = prepareTreeInContext(
+			s.text, sub, 2, s.cteCatalog(),
+			s.paramBase+sub.ParamBase, s.parameterTypeHints,
+		)
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	outType := TypeAny
+	outRepr := OutputJSON
+	if schema := childStmt.AppendSchema(nil); len(schema) == 1 {
+		outType = schema[0].Type
+		outRepr = schema[0].Representation
+	}
+
+	totalArgs := sub.Params + len(depIndices)
+	entry := statementScalarSubquery{
+		tree:       sub,
+		stmt:       childStmt,
+		correlated: correlated,
+		paramBase:  sub.ParamBase,
+		origParams: sub.Params,
+		outType:    outType,
+		outRepr:    outRepr,
+		depIndices: depIndices,
+		bindingPos: bindingPos,
+	}
+	if totalArgs > 0 {
+		entry.args = make([]any, totalArgs)
+	}
+	if len(depIndices) > 0 {
+		entry.slots = make([]scalarSubqueryArgSlot, len(depIndices))
+	}
+
+	if childStmt.Collection() != "" || childStmt.RequiresCatalog() {
+		s.requiresCatalog = true
+	}
+	subIdx := int32(len(r.subqueries))
+	r.subqueries = append(r.subqueries, entry)
+	r.nodes = append(r.nodes, statementScalarNode{
+		kind:          statementScalarSubqueryNode,
+		left:          -1,
+		right:         -1,
+		subqueryIndex: subIdx,
+		pos:           expr.Pos,
+	})
+	return int32(len(r.nodes) - 1), nil
+}
+
+func (r *statementScalar) requiresCatalog() bool {
+	if r == nil {
+		return false
+	}
+	for i := range r.subqueries {
+		child := r.subqueries[i].stmt
+		if child != nil && (child.Collection() != "" || child.RequiresCatalog()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *statementScalar) resetSubqueryCache() {
+	if r == nil {
+		return
+	}
+	for i := range r.subqueries {
+		r.subqueries[i].cachedValid = false
+	}
+}
+
+func (r *statementScalar) evalScalarSubqueryNode(
+	node *statementScalarNode,
+	result *Result,
+	row int,
+	arena *[]byte,
+) (statementScalarValue, error) {
+	sub := &r.subqueries[node.subqueryIndex]
+	if !sub.correlated {
+		if sub.cachedValid {
+			return sub.cached, nil
+		}
+		sub.cachedArena = sub.cachedArena[:0]
+		val, err := runScalarSubquerySingle(sub, &r.subqueryCtx, result, row, &sub.cachedArena)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		sub.cached = val
+		sub.cachedValid = true
+		return val, nil
+	}
+	return runScalarSubquerySingle(sub, &r.subqueryCtx, result, row, arena)
+}
+
+func runScalarSubquerySingle(
+	sub *statementScalarSubquery,
+	ctx *scalarSubqueryExecContext,
+	result *Result,
+	row int,
+	arena *[]byte,
+) (statementScalarValue, error) {
+	if ctx.owner == nil || ctx.frame == nil {
+		return statementScalarValue{}, fmt.Errorf("query: missing scalar subquery execution context")
+	}
+	if sub.paramBase < 0 || sub.paramBase+sub.origParams > len(ctx.args) {
+		return statementScalarValue{}, fmt.Errorf("query: invalid scalar subquery placeholder range")
+	}
+	if sub.origParams > 0 {
+		copy(sub.args[:sub.origParams], ctx.args[sub.paramBase:sub.paramBase+sub.origParams])
+	}
+	for b, depIdx := range sub.depIndices {
+		cell := result.Columns[depIdx].Cells[row]
+		val, err := bindScalarSubqueryCorrelationCell(cell, &sub.slots[b], b, sub.bindingPos[b])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		sub.args[sub.origParams+b] = val
+	}
+
+	var nestedSource Source
+	if sub.stmt.Collection() == "" && !sub.stmt.RequiresCatalog() {
+		nestedSource = sourceIndependentSQLSource()
+	} else if sub.stmt.Collection() == "" {
+		nestedSource = ctx.src
+	} else {
+		var err error
+		nestedSource, err = ctx.src.subquerySource(ctx.owner.Collection(), sub.stmt.Collection())
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+	}
+
+	sub.exec.Options = ctx.options
+	sub.exec.Options.ResultRows = -1
+	sub.exec.Options.ResultBytes = -1
+
+	cursor, err := sub.stmt.runIntoFrame(
+		&sub.exec, nestedSource, sub.args, ctx.frame, "scalar subquery result",
+	)
+	if err != nil {
+		clearExecBorrowedViews(&sub.exec)
+		sub.stmt.releaseRelations(ctx.frame)
+		return statementScalarValue{}, err
+	}
+
+	cancel := ctx.options.Cancel
+	hasFirst, err := cursor.NextWithCancel(cancel)
+	if err != nil {
+		clearExecBorrowedViews(&sub.exec)
+		sub.stmt.releaseRelations(ctx.frame)
+		return statementScalarValue{}, err
+	}
+	if !hasFirst {
+		clearExecBorrowedViews(&sub.exec)
+		sub.stmt.releaseRelations(ctx.frame)
+		return statementScalarValue{value: scalar{kind: kindNull}}, nil
+	}
+
+	val := copyScalarSubqueryCell(cursor.Cell(0), arena)
+
+	hasSecond, err := cursor.NextWithCancel(cancel)
+	clearExecBorrowedViews(&sub.exec)
+	sub.stmt.releaseRelations(ctx.frame)
+	if err != nil {
+		return statementScalarValue{}, err
+	}
+	if hasSecond {
+		return statementScalarValue{}, &CardinalityViolationError{}
+	}
+	return val, nil
+}
+
+func bindScalarSubqueryCorrelationCell(
+	cell Cell,
+	slot *scalarSubqueryArgSlot,
+	bindingIdx int,
+	pos int,
+) (any, error) {
+	switch cell.Kind() {
+	case TypeNull:
+		return nil, nil
+	case TypeBool:
+		b, _ := cell.Bool()
+		slot.b = b
+		return &slot.b, nil
+	case TypeNumber:
+		if i, ok := cell.Int64(); ok {
+			slot.i64 = i
+			return &slot.i64, nil
+		}
+		raw := cell.JSON()
+		slot.num = Number(string(raw))
+		return &slot.num, nil
+	case TypeString:
+		s, _ := cell.Text()
+		slot.str = s
+		return &slot.str, nil
+	default:
+		return nil, &LateralBindingValueError{
+			Binding: bindingIdx,
+			Pos:     pos,
+			Kind:    cell.Kind(),
+		}
+	}
+}
+
+func copyScalarSubqueryCell(cell Cell, arena *[]byte) statementScalarValue {
+	switch cell.Kind() {
+	case TypeNull:
+		return statementScalarValue{value: scalar{kind: kindNull}}
+	case TypeBool:
+		b, _ := cell.Bool()
+		return statementScalarValue{value: scalar{kind: kindBool, bval: b}}
+	case TypeNumber:
+		if i, ok := cell.Int64(); ok {
+			start := len(*arena)
+			*arena = strconv.AppendInt(*arena, i, 10)
+			raw := (*arena)[start:len(*arena):len(*arena)]
+			return statementScalarValue{
+				value: scalar{kind: kindNumber, isInt: true, ival: i, num: raw, raw: raw},
+				cell:  Cell{kind: TypeNumber, flag: cellInteger, word: uint64(i), raw: raw},
+				exact: true,
+			}
+		}
+		start := len(*arena)
+		*arena = cell.AppendJSON(*arena)
+		raw := (*arena)[start:len(*arena):len(*arena)]
+		return statementScalarValue{
+			value: classifyComputedNumber(raw),
+			cell:  Cell{kind: TypeNumber, flag: cellNumberRaw, raw: raw},
+			exact: true,
+		}
+	case TypeString:
+		s, _ := cell.Text()
+		start := len(*arena)
+		*arena = append(*arena, s...)
+		copied := byteview.String((*arena)[start:len(*arena):len(*arena)])
+		return statementScalarValue{value: scalar{kind: kindString, sval: copied}}
+	default:
+		start := len(*arena)
+		*arena = cell.AppendJSON(*arena)
+		raw := (*arena)[start:len(*arena):len(*arena)]
+		return statementScalarValue{
+			value: scalar{kind: kindContainer, raw: raw},
+			cell:  Cell{kind: TypeJSON, raw: raw},
+			exact: true,
+		}
+	}
+}
+
+func (r *statementScalar) releaseSubqueries() {
+	if r == nil {
+		return
+	}
+	for i := range r.subqueries {
+		r.subqueries[i].stmt.Release()
+		r.subqueries[i].exec.Release()
+		r.subqueries[i].cachedArena = nil
+		r.subqueries[i].args = nil
+		r.subqueries[i].slots = nil
+	}
+	r.subqueries = nil
+}
+
+func (r *statementScalar) releaseSubqueryRelations(frame *statementFrame) {
+	if r == nil {
+		return
+	}
+	for i := range r.subqueries {
+		clearExecBorrowedViews(&r.subqueries[i].exec)
+		r.subqueries[i].stmt.releaseRelations(frame)
+		r.subqueries[i].cachedValid = false
+	}
+}
+
+func (r *statementScalar) discardSubqueryRelations() {
+	if r == nil {
+		return
+	}
+	for i := range r.subqueries {
+		clearExecBorrowedViews(&r.subqueries[i].exec)
+		r.subqueries[i].stmt.discardRelations()
+		r.subqueries[i].cachedValid = false
+	}
+}
+
+// --- Correlated Scalar Subquery Cloner ---------------------------------------
+
+type scalarSubqueryCloner struct {
+	text      string
+	paramBase int
+	refs      map[*sqlast.PathExpr]int
+}
+
+func cloneCorrelatedScalarSubquery(src string, sub *sqlast.SelectStmt) (sqlast.SelectStmt, error) {
+	c := &scalarSubqueryCloner{
+		text:      src,
+		paramBase: sub.Params,
+		refs:      make(map[*sqlast.PathExpr]int, len(sub.Correlation.References)),
+	}
+	for i := range sub.Correlation.References {
+		ref := &sub.Correlation.References[i]
+		c.refs[ref.Path] = ref.Binding
+	}
+
+	out := *sub
+	out.Correlation = nil
+	out.ParamBase = 0
+	out.Params = sub.Params + len(sub.Correlation.Bindings)
+
+	if len(sub.Columns) > 0 {
+		out.Columns = make([]sqlast.ResultColumn, len(sub.Columns))
+		for i := range sub.Columns {
+			col, err := c.cloneResultColumn(&sub.Columns[i])
+			if err != nil {
+				return sqlast.SelectStmt{}, err
+			}
+			out.Columns[i] = col
+		}
+	}
+	if len(sub.From) > 0 {
+		out.From = make([]sqlast.TableRef, len(sub.From))
+		for i := range sub.From {
+			ref := sub.From[i]
+			if ref.On != nil {
+				onCopy := *ref.On
+				if onCopy.Expr != nil {
+					clonedExpr, err := c.cloneExpr(onCopy.Expr)
+					if err != nil {
+						return sqlast.SelectStmt{}, err
+					}
+					onCopy.Expr = clonedExpr
+				}
+				ref.On = &onCopy
+			}
+			out.From[i] = ref
+		}
+	}
+	if sub.Where != nil {
+		w, err := c.cloneExpr(sub.Where)
+		if err != nil {
+			return sqlast.SelectStmt{}, err
+		}
+		out.Where = w
+	}
+	if sub.Having != nil {
+		h, err := c.cloneExpr(sub.Having)
+		if err != nil {
+			return sqlast.SelectStmt{}, err
+		}
+		out.Having = h
+	}
+	if len(sub.OrderBy) > 0 {
+		out.OrderBy = make([]sqlast.OrderTerm, len(sub.OrderBy))
+		for i := range sub.OrderBy {
+			term := sub.OrderBy[i]
+			if term.Scalar != nil {
+				sc, err := c.cloneScalar(term.Scalar)
+				if err != nil {
+					return sqlast.SelectStmt{}, err
+				}
+				term.Scalar = sc
+			}
+			out.OrderBy[i] = term
+		}
+	}
+	return out, nil
+}
+
+func (c *scalarSubqueryCloner) paramOperand(binding, pos int) sqlast.Operand {
+	return sqlast.Operand{
+		Kind:    sqlast.OperandParam,
+		Ordinal: c.paramBase + binding,
+		Pos:     pos,
+	}
+}
+
+func (c *scalarSubqueryCloner) paramScalar(binding, pos int) *sqlast.ScalarExpr {
+	return &sqlast.ScalarExpr{
+		Kind:  sqlast.ScalarLiteral,
+		Value: c.paramOperand(binding, pos),
+		Pos:   pos,
+	}
+}
+
+func (c *scalarSubqueryCloner) cloneResultColumn(col *sqlast.ResultColumn) (sqlast.ResultColumn, error) {
+	out := *col
+	if col.AggFilter != nil {
+		f, err := c.cloneExpr(col.AggFilter)
+		if err != nil {
+			return sqlast.ResultColumn{}, err
+		}
+		out.AggFilter = f
+	}
+	if col.Scalar != nil {
+		sc, err := c.cloneScalar(col.Scalar)
+		if err != nil {
+			return sqlast.ResultColumn{}, err
+		}
+		out.Scalar = sc
+		return out, nil
+	}
+	if col.Agg == sqlast.AggNone && col.Path != nil {
+		if binding, ok := c.refs[col.Path]; ok {
+			out.Path = nil
+			out.Scalar = c.paramScalar(binding, col.Path.Pos)
+		}
+	}
+	return out, nil
+}
+
+func (c *scalarSubqueryCloner) cloneScalar(sc *sqlast.ScalarExpr) (*sqlast.ScalarExpr, error) {
+	if sc == nil {
+		return nil, nil
+	}
+	if sc.Kind == sqlast.ScalarPath && sc.Path != nil {
+		if binding, ok := c.refs[sc.Path]; ok {
+			return c.paramScalar(binding, sc.Pos), nil
+		}
+	}
+	out := *sc
+	var err error
+	if sc.Left != nil {
+		if out.Left, err = c.cloneScalar(sc.Left); err != nil {
+			return nil, err
+		}
+	}
+	if sc.Right != nil {
+		if out.Right, err = c.cloneScalar(sc.Right); err != nil {
+			return nil, err
+		}
+	}
+	if sc.Else != nil {
+		if out.Else, err = c.cloneScalar(sc.Else); err != nil {
+			return nil, err
+		}
+	}
+	if len(sc.Whens) > 0 {
+		out.Whens = make([]sqlast.ScalarWhen, len(sc.Whens))
+		for i := range sc.Whens {
+			arm := sc.Whens[i]
+			if arm.Predicate != nil {
+				if arm.Predicate, err = c.cloneExpr(arm.Predicate); err != nil {
+					return nil, err
+				}
+			}
+			if arm.Match != nil {
+				if arm.Match, err = c.cloneScalar(arm.Match); err != nil {
+					return nil, err
+				}
+			}
+			if arm.Result != nil {
+				if arm.Result, err = c.cloneScalar(arm.Result); err != nil {
+					return nil, err
+				}
+			}
+			out.Whens[i] = arm
+		}
+	}
+	return &out, nil
+}
+
+func (c *scalarSubqueryCloner) cloneExpr(e *sqlast.Expr) (*sqlast.Expr, error) {
+	if e == nil {
+		return nil, nil
+	}
+	out := *e
+	var err error
+	if len(e.Kids) > 0 {
+		out.Kids = make([]*sqlast.Expr, len(e.Kids))
+		for i, kid := range e.Kids {
+			if out.Kids[i], err = c.cloneExpr(kid); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if e.ScalarLeft != nil {
+		if out.ScalarLeft, err = c.cloneScalar(e.ScalarLeft); err != nil {
+			return nil, err
+		}
+	}
+	if e.ScalarRight != nil {
+		if out.ScalarRight, err = c.cloneScalar(e.ScalarRight); err != nil {
+			return nil, err
+		}
+	}
+
+	leftBinding, leftCorr := c.refs[e.Path]
+	rightBinding, rightCorr := c.refs[e.RightPath]
+
+	switch e.Kind {
+	case sqlast.ExprCompare:
+		if leftCorr && rightCorr {
+			return &sqlast.Expr{
+				Kind:        sqlast.ExprScalarCompare,
+				Op:          e.Op,
+				Negated:     e.Negated,
+				Column:      -1,
+				ScalarLeft:  c.paramScalar(leftBinding, e.Path.Pos),
+				ScalarRight: c.paramScalar(rightBinding, e.RightPath.Pos),
+				Pos:         e.Pos,
+			}, nil
+		}
+		if rightCorr && e.Path != nil {
+			out.RightPath = nil
+			out.Value = c.paramOperand(rightBinding, e.RightPath.Pos)
+			return &out, nil
+		}
+		if leftCorr {
+			if e.RightPath != nil {
+				out.Path = e.RightPath
+				out.RightPath = nil
+				out.Op = reverseSQLCmpOp(e.Op)
+				out.Value = c.paramOperand(leftBinding, e.Path.Pos)
+				return &out, nil
+			}
+			rhs := &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: e.Value, Pos: e.Value.Pos}
+			if e.Value.Kind == sqlast.OperandNull {
+				rhs.Kind = sqlast.ScalarNull
+			}
+			return &sqlast.Expr{
+				Kind:        sqlast.ExprScalarCompare,
+				Op:          e.Op,
+				Negated:     e.Negated,
+				Column:      -1,
+				ScalarLeft:  c.paramScalar(leftBinding, e.Path.Pos),
+				ScalarRight: rhs,
+				Pos:         e.Pos,
+			}, nil
+		}
+	case sqlast.ExprIsNull:
+		if leftCorr {
+			return &sqlast.Expr{
+				Kind:       sqlast.ExprScalarIsNull,
+				Negated:    e.Negated,
+				Column:     -1,
+				ScalarLeft: c.paramScalar(leftBinding, e.Path.Pos),
+				Pos:        e.Pos,
+			}, nil
+		}
+	case sqlast.ExprLike:
+		if leftCorr {
+			out.Path = nil
+			out.ScalarLeft = c.paramScalar(leftBinding, e.Path.Pos)
+			return &out, nil
+		}
+	case sqlast.ExprIn:
+		if leftCorr && e.Subquery == nil {
+			if len(e.List) == 0 {
+				return &sqlast.Expr{
+					Kind:   sqlast.ExprConstant,
+					Column: -1,
+					Value:  sqlast.Operand{Kind: sqlast.OperandBool, Bool: e.Negated, Pos: e.Pos},
+					Pos:    e.Pos,
+				}, nil
+			}
+			leftSc := c.paramScalar(leftBinding, e.Path.Pos)
+			kids := make([]*sqlast.Expr, len(e.List))
+			for i, item := range e.List {
+				rhs := &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: item, Pos: item.Pos}
+				if item.Kind == sqlast.OperandNull {
+					rhs.Kind = sqlast.ScalarNull
+				}
+				kids[i] = &sqlast.Expr{
+					Kind:        sqlast.ExprScalarCompare,
+					Op:          sqlast.OpEq,
+					Column:      -1,
+					ScalarLeft:  leftSc,
+					ScalarRight: rhs,
+					Pos:         e.Pos,
+				}
+			}
+			res := &sqlast.Expr{Kind: sqlast.ExprOr, Column: -1, Kids: kids, Pos: e.Pos}
+			if len(kids) == 1 {
+				res = kids[0]
+			}
+			if e.Negated {
+				return &sqlast.Expr{Kind: sqlast.ExprNot, Column: -1, Kids: []*sqlast.Expr{res}, Pos: e.Pos}, nil
+			}
+			return res, nil
+		}
+	case sqlast.ExprArrayQuant:
+		if leftCorr && e.ScalarLeft == nil && e.ScalarRight != nil {
+			out.Path = nil
+			out.ScalarLeft = c.paramScalar(leftBinding, e.Path.Pos)
+			return &out, nil
+		}
+	}
+	return &out, nil
+}
+
+func reverseSQLCmpOp(op sqlast.CmpOp) sqlast.CmpOp {
+	switch op {
+	case sqlast.OpLt:
+		return sqlast.OpGt
+	case sqlast.OpLe:
+		return sqlast.OpGe
+	case sqlast.OpGt:
+		return sqlast.OpLt
+	case sqlast.OpGe:
+		return sqlast.OpLe
+	default:
+		return op
+	}
+}

@@ -1282,7 +1282,8 @@ func (c *conn) insertLocked(
 	returned *query.Cursor,
 ) (sqldriver.Result, error) {
 	tree := statement.Tree().Insert
-	if err := validateInsertConflictTarget(statement.SQL(), tree, t.meta); err != nil {
+	targetUniqueIdx, err := resolveInsertConflictTarget(statement.SQL(), tree, t.meta)
+	if err != nil {
 		return nil, err
 	}
 	limits, err := tableMutationLimits(t)
@@ -1390,14 +1391,16 @@ func (c *conn) insertLocked(
 			}
 		}
 		if _, duplicate := seen[key]; duplicate {
-			if tree.OnConflictDoNothing {
-				continue
-			}
-			if conflictUpdate != nil {
-				return nil, fmt.Errorf(
-					"%w: candidate key %q appears twice in one VALUES batch",
-					ErrUpsertCardinality, key,
-				)
+			if targetUniqueIdx == nil {
+				if tree.OnConflictDoNothing {
+					continue
+				}
+				if conflictUpdate != nil {
+					return nil, fmt.Errorf(
+						"%w: candidate key %q appears twice in one VALUES batch",
+						ErrUpsertCardinality, key,
+					)
+				}
 			}
 			return nil, fmt.Errorf(
 				"%w: %q appears twice in one VALUES batch",
@@ -1422,7 +1425,14 @@ func (c *conn) insertLocked(
 	}
 
 	seeds := candidates
-	if tree.HasConflictAction() && t.collection != nil {
+	if targetUniqueIdx != nil {
+		seeds, err = c.resolveUniqueConflictCandidatesLocked(
+			ctx, statement, args, t, targetUniqueIdx, candidates, limits,
+		)
+		if err != nil {
+			return nil, err
+		}
+	} else if tree.HasConflictAction() && t.collection != nil {
 		snapshot, snapshotErr := t.collection.Snapshot()
 		if snapshotErr != nil {
 			return nil, snapshotErr
@@ -1607,6 +1617,15 @@ func (c *conn) insertSelectLocked(
 	}
 	sourceRootBytes := c.exec.Result.RetainedBytes()
 	tree := statement.Tree().Insert
+	targetUniqueIdx, err := resolveInsertConflictTarget(statement.SQL(), tree, t.meta)
+	if err != nil {
+		return nil, err
+	}
+	uniqueMatcher, err := newUniqueInsertSelectMatcher(t, targetUniqueIdx)
+	if err != nil {
+		return nil, err
+	}
+	defer uniqueMatcher.close()
 	placement := c.clusterBinding(tree.Table)
 	clear(c.insertSeeds)
 	seeds := c.insertSeeds[:0]
@@ -1705,7 +1724,7 @@ func (c *conn) insertSelectLocked(
 		if _, duplicate := c.insertSeen[key]; duplicate {
 			c.insertKeyRaw = c.insertKeyRaw[:keyStart]
 			intermediate.release(keyCharge)
-			if tree.OnConflictDoNothing {
+			if tree.OnConflictDoNothing && uniqueMatcher == nil {
 				row++
 				continue
 			}
@@ -1715,8 +1734,21 @@ func (c *conn) insertSelectLocked(
 				ErrDuplicatePrimaryKey, key,
 			)
 		}
+		if uniqueMatcher != nil && tree.OnConflictDoNothing {
+			skip, skipErr := uniqueMatcher.shouldSkipRow(ctx, document, limits.MaxKeyBytes)
+			if skipErr != nil {
+				c.pointRaw = conflictScratch
+				return nil, skipErr
+			}
+			if skip {
+				c.insertKeyRaw = c.insertKeyRaw[:keyStart]
+				intermediate.release(keyCharge)
+				row++
+				continue
+			}
+		}
 		c.insertSeen[key] = struct{}{}
-		if tree.OnConflictDoNothing && t.collection != nil {
+		if tree.OnConflictDoNothing && uniqueMatcher == nil && t.collection != nil {
 			var found bool
 			found, err = collectionContainsKeyForTable(t, byteview.Bytes(key))
 			if err != nil {
@@ -1766,7 +1798,7 @@ func (c *conn) insertSelectLocked(
 		row++
 	}
 	c.pointRaw = conflictScratch
-	if !tree.OnConflictDoNothing && t.collection != nil {
+	if (!tree.OnConflictDoNothing || uniqueMatcher != nil) && t.collection != nil {
 		if err := c.rejectExistingSeedsForTable(ctx, t, seeds); err != nil {
 			return nil, err
 		}
@@ -3504,19 +3536,20 @@ func (c *conn) runJoinFilterLocked(
 	jf *query.Statement,
 	args []any,
 ) (query.Cursor, error) {
-	deps := make([]physicalDependency, 0, len(filterTree.From))
-	for _, ref := range filterTree.From {
-		if ref.Kind == sqlast.RelationCollection {
-			deps = append(deps, physicalDependency{name: ref.Name, pos: ref.Pos})
-		}
-	}
+	deps := appendSelectScalarSubqueryDependencies(
+		selectExecutablePhysicalDependencies(filterTree), filterTree,
+	)
 	clear(c.joinCatalog)
 	collections := c.joinCatalog[:0]
+	hasColumnarDep := false
 	for _, dep := range deps {
 		tbl := c.db.tables[dep.name]
 		if tbl == nil {
 			c.releaseJoinCatalog(collections)
 			return query.Cursor{}, missingTableDependency(dep.name, dep.pos, false)
+		}
+		if tbl.isColumnar() {
+			hasColumnarDep = true
 		}
 		collections = append(collections, durable.NamedCollection{
 			Name: dep.name, Collection: tbl.collection,
@@ -3531,7 +3564,7 @@ func (c *conn) runJoinFilterLocked(
 		cursor query.Cursor
 		err    error
 	)
-	if jf.UsesDirectCatalogExecution() {
+	if jf.UsesDirectCatalogExecution() && !hasColumnarDep {
 		cursor, err = jf.RunInto(&c.exec, query.FromFileDatabase(c.joinSnapshot, jf.Collection()), args)
 	} else {
 		var src query.Source
@@ -3587,74 +3620,13 @@ func (c *conn) updateFromJoinLockedReturning(
 	returning *query.Statement,
 	returned *query.Cursor,
 ) (sqldriver.Result, error) {
-	cursor, err := c.runJoinFilterLocked(ctx, statement.Tree().Update.Filter, jf, args)
+	keys, seeds, err := c.materializeUpdateFromJoinLocked(
+		ctx, statement, jf, args, t, assignments, limits, false,
+	)
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[string]struct{})
-	var seeds []seedDocument
-	var keys []string
-	var patchBuf [8]jsonObjectPatch
-	patches := patchBuf[:0]
-	if len(assignments) > len(patchBuf) {
-		patches = make([]jsonObjectPatch, len(assignments))
-	} else {
-		patches = patchBuf[:len(assignments)]
-	}
-	for cursor.Next() {
-		oldDoc := cursor.Cell(0).Payload()
-		key, err := tableDocumentKey(t, oldDoc, limits.MaxKeyBytes)
-		if err != nil {
-			return nil, err
-		}
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		for i, a := range assignments {
-			cell := cursor.Cell(1 + i)
-			val := cell.JSON()
-			if cell.IsNull() || len(val) == 0 {
-				val = jsonNullBytes
-			} else if cell.Kind() == query.TypeNumber {
-				if integer, ok := canonicalComputedInteger(val, limits.MaxDocumentBytes); ok {
-					val = integer
-				}
-			}
-			patches[i] = jsonObjectPatch{
-				column: a.Column,
-				value:  val,
-			}
-		}
-		patched, err := patchJSONObject(oldDoc, patches, limits.MaxDocumentBytes)
-		if err != nil {
-			return nil, err
-		}
-		patched, err = applyGeneratedColumns(patched, t.meta, limits.MaxDocumentBytes, false)
-		if err != nil {
-			return nil, err
-		}
-		if err := validateDocument(t.schema, patched, limits.MaxDocumentBytes, &c.insertTape); err != nil {
-			return nil, err
-		}
-		if err := validateCheckConstraints(t.meta, patched); err != nil {
-			return nil, err
-		}
-		newKey, err := tableDocumentKey(t, patched, limits.MaxKeyBytes)
-		if err != nil {
-			return nil, err
-		}
-		if newKey != key {
-			return nil, fmt.Errorf("%w: replacement key %q does not match selected key %q", ErrUpdatePrimaryKey, newKey, key)
-		}
-		keys = append(keys, key)
-		seeds = append(seeds, seedDocument{key: key, document: patched})
-	}
-	if tableHasUniqueIndexes(t) && len(seeds) > 0 {
-		if err := validateTableUniquePostimages(ctx, t, seeds, keys); err != nil {
-			return nil, err
-		}
-	}
+	_ = keys
 	if returning != nil {
 		if returned == nil {
 			return nil, errors.New("vibedb: internal RETURNING cursor is nil")

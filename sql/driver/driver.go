@@ -737,7 +737,9 @@ func (c *conn) prepareContextMode(
 			// ordinary execution path, so it must retain the same join catalog or
 			// primary-point fact as SELECT.
 			if s.query.RequiresCatalog() || tree.Select.With != nil || s.hasTempDep {
-				s.dependencies = selectExecutablePhysicalDependencies(tree.Select)
+				s.dependencies = appendSelectScalarSubqueryDependencies(
+					selectExecutablePhysicalDependencies(tree.Select), tree.Select,
+				)
 				s.catalogJoin = selectContainsJoin(tree.Select)
 			}
 			// Detect references to virtual pg_catalog introspection tables
@@ -778,7 +780,9 @@ func (c *conn) prepareContextMode(
 				if hasVirtual && !s.hasTempDep {
 					s.virtualCatalog = true
 					if len(s.dependencies) == 0 {
-						s.dependencies = selectExecutablePhysicalDependencies(tree.Select)
+						s.dependencies = appendSelectScalarSubqueryDependencies(
+							selectExecutablePhysicalDependencies(tree.Select), tree.Select,
+						)
 					}
 				}
 				if !s.query.RequiresCatalog() && !s.virtualCatalog && !s.hasTempDep {
@@ -841,7 +845,9 @@ func (c *conn) prepareContextMode(
 			)
 		}
 		if err == nil {
-			s.dependencies = dmlExecutablePhysicalDependencies(tree)
+			s.dependencies = appendDMLScalarSubqueryDependencies(
+				dmlExecutablePhysicalDependencies(tree), tree,
+			)
 		}
 		if err == nil && tree.Kind == sqlast.KindInsert &&
 			tree.Insert.Source != nil {
@@ -850,10 +856,12 @@ func (c *conn) prepareContextMode(
 		if err == nil && tree.Kind == sqlast.KindInsert &&
 			tree.Insert.Source != nil {
 			s.insertSource = &insertSelectPlan{
-				statement:    s.mutation.InsertSource(),
-				tree:         tree.Insert.Source,
-				dependencies: selectExecutablePhysicalDependencies(tree.Insert.Source),
-				catalogJoin:  selectContainsJoin(tree.Insert.Source),
+				statement: s.mutation.InsertSource(),
+				tree:      tree.Insert.Source,
+				dependencies: appendSelectScalarSubqueryDependencies(
+					selectExecutablePhysicalDependencies(tree.Insert.Source), tree.Insert.Source,
+				),
+				catalogJoin: selectContainsJoin(tree.Insert.Source),
 			}
 		}
 		if err == nil && tree.Kind == sqlast.KindInsert &&

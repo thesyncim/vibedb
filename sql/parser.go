@@ -216,6 +216,7 @@ type Parser struct {
 	// lowering the literal to a whole-document projection avoids inventing a
 	// constant-expression executor for a value that is discarded.
 	existsProjection bool
+	deferResolve     bool
 	nesting          int
 	outerCTEs        *cteScope
 	activeCTEs       cteScope
@@ -557,6 +558,7 @@ func (p *Parser) reset(src string) {
 	p.mutationLimit = nil
 	if p.nested != nil {
 		p.nested.used = 0
+		p.nested.deferredSelect = p.nested.deferredSelect[:0]
 	}
 	if p.window != nil {
 		p.window.reset()
@@ -581,9 +583,17 @@ func (p *Parser) reset(src string) {
 	p.advance()
 }
 
+type deferredSelectSubquery struct {
+	child  *Parser
+	sub    *SelectStmt
+	start  int
+	openAt int
+}
+
 type nestedParsers struct {
-	parsers []*Parser
-	used    int
+	parsers        []*Parser
+	used           int
+	deferredSelect []deferredSelectSubquery
 }
 
 type windowParserState struct {
@@ -893,10 +903,13 @@ func (p *Parser) parseStatement() error {
 	if err := p.expectEnd(); err != nil {
 		return err
 	}
+	p.out.Params = p.params
+	if p.deferResolve {
+		return nil
+	}
 	if err := p.resolvePaths(); err != nil {
 		return err
 	}
-	p.out.Params = p.params
 	return p.validate()
 }
 

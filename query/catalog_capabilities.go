@@ -20,6 +20,18 @@ func (s *Statement) catalogCapabilities(depth int) statementCatalogCapabilities 
 	if set := s.setSQL(); set != nil {
 		return set.catalogCapabilities(depth)
 	}
+	if s.distinctOn != nil {
+		if depth >= maxStatementCatalogCapabilityDepth {
+			return statementCatalogCapabilities{requires: s.requiresCatalog}
+		}
+		return s.distinctOn.input.catalogCapabilities(depth + 1)
+	}
+	if s.extAgg != nil {
+		if depth >= maxStatementCatalogCapabilityDepth {
+			return statementCatalogCapabilities{requires: s.requiresCatalog}
+		}
+		return s.extAgg.input.catalogCapabilities(depth + 1)
+	}
 	if window := s.window(); window != nil {
 		if depth >= maxStatementCatalogCapabilityDepth {
 			return statementCatalogCapabilities{requires: s.requiresCatalog}
@@ -68,6 +80,19 @@ func (s *Statement) catalogCapabilities(depth int) statementCatalogCapabilities 
 
 	for i := range s.nested.subqueries {
 		merge(s.nested.subqueries[i].stmt)
+	}
+	if scalar := s.scalarStatement(); scalar != nil {
+		for i := range scalar.subqueries {
+			child := scalar.subqueries[i].stmt
+			if child == nil {
+				continue
+			}
+			if child.Collection() != "" || child.RequiresCatalog() {
+				capabilities.requires = true
+				capabilities.direct = true
+			}
+			merge(child)
+		}
 	}
 	if derived := s.derived(); derived != nil {
 		merge(derived.stmt)

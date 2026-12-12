@@ -967,12 +967,15 @@ func prepareExtendedAggregateStatement(
 	ext.input = inputStmt
 
 	s := &Statement{
-		text:    src,
-		tree:    tree,
-		params:  tree.Params,
-		names:   ext.names,
-		outputs: len(ext.names),
-		extAgg:  ext,
+		text:            src,
+		tree:            tree,
+		params:          tree.Params,
+		paramBase:       argBase,
+		names:           ext.names,
+		outputs:         len(ext.names),
+		requiresCatalog: inputStmt.RequiresCatalog(),
+		correlation:     inputStmt.correlation,
+		extAgg:          ext,
 	}
 	return s, nil
 }
@@ -1046,11 +1049,14 @@ func (ext *statementExtAgg) appendZeroStates(
 
 func (s *Statement) runExtAggInto(e *Exec, src Source, args []any) (Cursor, error) {
 	ext := s.extAgg
+	ext.input.discardRelations()
 	if err := ext.frame.begin(e.Options); err != nil {
 		ext.resetExecution()
 		return Cursor{}, err
 	}
-	cur, _, err := s.runExtAggIntoFrame(e, src, args, &ext.frame, false)
+	ext.frame.args = args
+	defer func() { ext.frame.args = nil }()
+	cur, _, err := s.runExtAggIntoFrame(e, src, args, &ext.frame, false, nil, true)
 	return cur, err
 }
 
@@ -1060,6 +1066,8 @@ func (s *Statement) runExtAggIntoFrame(
 	args []any,
 	frame *statementFrame,
 	rootIntermediate bool,
+	correlations []scalar,
+	bindPlan bool,
 ) (Cursor, int64, error) {
 	ext := s.extAgg
 	ext.resetExecution()
@@ -1077,6 +1085,7 @@ func (s *Statement) runExtAggIntoFrame(
 	var inputCharged int64
 	releaseAll := func() {
 		clearExecBorrowedViews(&ext.inExec)
+		ext.input.releaseRelations(frame)
 		if inputCharged > 0 {
 			budget.release(inputCharged)
 			inputCharged = 0
@@ -1104,7 +1113,10 @@ func (s *Statement) runExtAggIntoFrame(
 		ext.inExec.Options.ResultBytes = -1
 	}
 
-	cursor, err := ext.input.RunInto(&ext.inExec, src, args)
+	cursor, err := ext.input.runIntoFrameMode(
+		&ext.inExec, src, args, frame, "extended aggregate input",
+		correlations, bindPlan,
+	)
 	e.Stats = ext.inExec.Stats
 	if err != nil {
 		var resErr *ResultBudgetError
@@ -1326,6 +1338,7 @@ func (s *Statement) runExtAggIntoFrame(
 	// Input cursor is fully consumed; release input buffers and intermediate charge
 	// before materializing finalized group rows.
 	clearExecBorrowedViews(&ext.inExec)
+	ext.input.releaseRelations(frame)
 	if inputCharged > 0 {
 		budget.release(inputCharged)
 		inputCharged = 0

@@ -38,13 +38,23 @@ func TestScalarExpressionASTPrecedenceParametersAndReuse(t *testing.T) {
 }
 
 func TestScalarUnsupportedContextIsTypedAndUTF8Positioned(t *testing.T) {
-	source := `SELECT docs.é + 1 FROM docs JOIN more ON docs.id = more.id AND docs.é + 1 = 2`
-	_, err := Parse(source)
+	// Computed scalar expressions in JOIN ON are now supported.
+	supported, err := Parse(`SELECT docs.é + 1 FROM docs JOIN more ON docs.id = more.id AND docs.é + 1 = 2`)
+	if err != nil {
+		t.Fatalf("computed JOIN ON scalar should parse: %v", err)
+	}
+	if !supported.From[1].On.Residual {
+		t.Fatalf("expected Residual=true for computed JOIN ON predicate")
+	}
+
+	// Subqueries in JOIN ON remain explicitly refused with UTF-8 byte positioning.
+	source := `SELECT docs.é + 1 FROM docs JOIN more ON docs.id = more.id AND EXISTS (SELECT 1 FROM other)`
+	_, err = Parse(source)
 	var unsupported *FeatureNotSupportedError
 	if !errors.As(err, &unsupported) {
 		t.Fatalf("error = %T %v", err, err)
 	}
-	want := strings.LastIndex(source, "docs.é")
+	want := strings.LastIndex(source, "EXISTS")
 	if unsupported.Pos != want {
 		t.Fatalf("position = %d, want UTF-8 byte %d", unsupported.Pos, want)
 	}

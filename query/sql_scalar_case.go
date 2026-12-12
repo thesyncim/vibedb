@@ -850,19 +850,32 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr, 
 		node.kids = append(node.kids, low, high)
 		node.end = int32(len(r.nodes))
 	case sqlast.ExprLike:
-		if !allowLike {
+		if !allowLike && expr.ScalarLeft == nil && expr.ScalarRight == nil {
 			return 0, sqlast.NewFeatureNotSupportedError(
 				s.text, expr.Pos,
 				"this searched CASE predicate is not executable yet; use boolean comparisons, IS NULL, AND, OR, or NOT",
 			)
 		}
 		node.start = int32(len(r.nodes))
-		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
+		var left int32
+		var err error
+		if expr.ScalarLeft != nil {
+			left, err = r.compileExpr(s, expr.ScalarLeft)
+		} else {
+			left, err = r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
+		}
 		if err != nil {
 			return 0, err
 		}
 		node.left = left
-		node.right = r.compileCaseOperand(expr.Value)
+		if expr.ScalarRight != nil {
+			node.right, err = r.compileExpr(s, expr.ScalarRight)
+			if err != nil {
+				return 0, err
+			}
+		} else {
+			node.right = r.compileCaseOperand(expr.Value)
+		}
 		node.insensitive = expr.Insensitive
 		node.end = int32(len(r.nodes))
 		node.leftDom, node.rightDom = r.nodeDomain(node.left), r.nodeDomain(node.right)
@@ -872,7 +885,7 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr, 
 				s.text, expr.Pos, "LIKE predicate requires string operands",
 			)
 		}
-		if expr.Value.Kind == sqlast.OperandString {
+		if expr.ScalarRight == nil && expr.Value.Kind == sqlast.OperandString {
 			if err := validateLikePattern(expr.Value.Text); err != nil {
 				return 0, fmt.Errorf("query: invalid LIKE pattern: %w", err)
 			}
@@ -884,14 +897,53 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr, 
 			return 0, err
 		}
 		node.left = left
-		rhs := expr.Value
-		if rhs.Kind == sqlast.OperandJSON {
-			if err := vibejson.Validate(byteview.Bytes(rhs.Text)); err != nil {
-				return 0, fmt.Errorf("query: Contains literal: %w", err)
+		if len(expr.List) > 0 {
+			for i := range expr.List {
+				node.kids = append(node.kids, r.compileCaseOperand(expr.List[i]))
 			}
-			rhs = sqlast.Operand{Kind: sqlast.OperandString, Text: rhs.Text, Pos: rhs.Pos}
+		} else {
+			rhs := expr.Value
+			if rhs.Kind == sqlast.OperandJSON {
+				if err := vibejson.Validate(byteview.Bytes(rhs.Text)); err != nil {
+					return 0, fmt.Errorf("query: Contains literal: %w", err)
+				}
+				rhs = sqlast.Operand{Kind: sqlast.OperandString, Text: rhs.Text, Pos: rhs.Pos}
+			}
+			node.right = r.compileCaseOperand(rhs)
 		}
-		node.right = r.compileCaseOperand(rhs)
+		node.end = int32(len(r.nodes))
+	case sqlast.ExprArrayQuant:
+		node.start = int32(len(r.nodes))
+		node.insensitive = expr.Insensitive
+		if expr.ScalarLeft != nil {
+			left, err := r.compileExpr(s, expr.ScalarLeft)
+			if err != nil {
+				return 0, err
+			}
+			node.left = left
+		} else if expr.ScalarRight != nil {
+			left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
+			if err != nil {
+				return 0, err
+			}
+			node.left = left
+		} else {
+			node.left = r.compileCaseOperand(expr.Value)
+		}
+		if expr.ScalarRight != nil {
+			rhsIdx, err := r.compileExpr(s, expr.ScalarRight)
+			if err != nil {
+				return 0, err
+			}
+			r.nodes[rhsIdx].arrayParam = true
+			node.right = rhsIdx
+		} else {
+			rhsIdx, err := r.compileDependency(s, expr.Path, sqlast.AggNone, expr.Pos)
+			if err != nil {
+				return 0, err
+			}
+			node.right = rhsIdx
+		}
 		node.end = int32(len(r.nodes))
 	case sqlast.ExprJSONExists:
 		node.start = int32(len(r.nodes))
@@ -1204,14 +1256,50 @@ func (r *statementScalar) evalCasePredicate(
 			value = boolTri(left.value.kind == kindString && likeMatch(right.value.sval, left.value.sval, node.insensitive))
 		}
 	case sqlast.ExprContains:
-		right := r.values[node.right]
-		if right.value.kind == kindNull {
-			value = triUnknown
-		} else if right.value.kind != kindString {
-			return triFalse, &ScalarTypeError{
-				Pos: node.pos, Operation: "'@>' operand",
-				Left: valueTypeOfScalar(right.value), Right: TypeString,
+		var needleRaw []byte
+		var needleNull bool
+		if len(node.kids) > 0 {
+			start := len(*arena)
+			*arena = append(*arena, '[')
+			for idx, kid := range node.kids {
+				if idx > 0 {
+					*arena = append(*arena, ',')
+				}
+				kv := r.values[kid].value
+				switch kv.kind {
+				case kindNull:
+					*arena = append(*arena, "null"...)
+				case kindBool:
+					if kv.bval {
+						*arena = append(*arena, "true"...)
+					} else {
+						*arena = append(*arena, "false"...)
+					}
+				case kindNumber:
+					*arena = append(*arena, kv.num...)
+				case kindString:
+					*arena = appendQueryJSONQuoted(*arena, kv.sval)
+				default:
+					*arena = append(*arena, kv.raw...)
+				}
 			}
+			*arena = append(*arena, ']')
+			needleRaw = (*arena)[start:]
+		} else {
+			right := r.values[node.right]
+			if right.value.kind == kindNull {
+				needleNull = true
+			} else if right.value.kind != kindString {
+				return triFalse, &ScalarTypeError{
+					Pos: node.pos, Operation: "'@>' operand",
+					Left: valueTypeOfScalar(right.value), Right: TypeString,
+				}
+			} else {
+				needleRaw = byteview.Bytes(right.value.sval)
+			}
+		}
+		if needleNull {
+			value = triUnknown
 		} else {
 			raw := left.value.raw
 			if len(raw) == 0 && left.direct && left.cell.flag != cellMissing {
@@ -1226,7 +1314,7 @@ func (r *statementScalar) evalCasePredicate(
 				value = triFalse
 			} else {
 				tapes := getScalarJSONTapes()
-				needle, err := buildPooledJSONIndex(&tapes.needle, byteview.Bytes(right.value.sval))
+				needle, err := buildPooledJSONIndex(&tapes.needle, needleRaw)
 				if err != nil {
 					putScalarJSONTapes(tapes)
 					return triFalse, fmt.Errorf("query: Contains literal: %w", err)
@@ -1238,6 +1326,36 @@ func (r *statementScalar) evalCasePredicate(
 					value = boolTri(haystack.Root().Contains(needle.Root()))
 				}
 				putScalarJSONTapes(tapes)
+			}
+		}
+	case sqlast.ExprArrayQuant:
+		rhsNode := &r.nodes[node.right]
+		if rhsNode.arrayParam {
+			value = evalArrayQuantScalars(left.value, rhsNode.boundArray, rhsNode.boundArrayHasNull, rhsNode.boundArrayIsNull, Op(node.op), node.insensitive)
+		} else {
+			rightVal := r.values[node.right]
+			if rightVal.value.kind == kindNull {
+				value = triUnknown
+			} else {
+				raw := rightVal.value.raw
+				if rightVal.value.kind == kindString {
+					raw = byteview.Bytes(rightVal.value.sval)
+				}
+				if len(raw) == 0 && rightVal.direct {
+					raw = rightVal.cell.raw
+				}
+				if len(raw) == 0 {
+					value = triFalse
+				} else {
+					tapes := getScalarJSONTapes()
+					idx, err := buildPooledJSONIndex(&tapes.haystack, raw)
+					if err != nil {
+						value = triFalse
+					} else {
+						value = evalArrayQuantTri(idx.Root(), left.value, Op(node.op), node.insensitive)
+					}
+					putScalarJSONTapes(tapes)
+				}
 			}
 		}
 	case sqlast.ExprJSONExists:

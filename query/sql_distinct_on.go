@@ -95,12 +95,15 @@ func prepareDistinctOnStatement(
 		offsetOperand: tree.Offset,
 	}
 	return &Statement{
-		text:       src,
-		tree:       tree,
-		params:     tree.Params,
-		names:      visNames,
-		outputs:    visibleCount,
-		distinctOn: d,
+		text:            src,
+		tree:            tree,
+		params:          tree.Params,
+		paramBase:       argBase,
+		names:           visNames,
+		outputs:         visibleCount,
+		requiresCatalog: inputStmt.RequiresCatalog(),
+		correlation:     inputStmt.correlation,
+		distinctOn:      d,
 	}, nil
 }
 
@@ -130,11 +133,14 @@ func (d *statementDistinctOn) resetExecution(names []string) {
 
 func (s *Statement) runDistinctOnInto(e *Exec, src Source, args []any) (Cursor, error) {
 	d := s.distinctOn
+	d.input.discardRelations()
 	if err := d.frame.begin(e.Options); err != nil {
 		d.resetExecution(s.names)
 		return Cursor{}, err
 	}
-	cur, _, err := s.runDistinctOnIntoFrame(e, src, args, &d.frame, false)
+	d.frame.args = args
+	defer func() { d.frame.args = nil }()
+	cur, _, err := s.runDistinctOnIntoFrame(e, src, args, &d.frame, false, nil, true)
 	return cur, err
 }
 
@@ -144,6 +150,8 @@ func (s *Statement) runDistinctOnIntoFrame(
 	args []any,
 	frame *statementFrame,
 	rootIntermediate bool,
+	correlations []scalar,
+	bindPlan bool,
 ) (Cursor, int64, error) {
 	d := s.distinctOn
 	d.resetExecution(s.names)
@@ -161,6 +169,7 @@ func (s *Statement) runDistinctOnIntoFrame(
 	var inputCharged int64
 	releaseAll := func() {
 		clearExecBorrowedViews(&d.inExec)
+		d.input.releaseRelations(frame)
 		if inputCharged > 0 {
 			budget.release(inputCharged)
 			inputCharged = 0
@@ -198,7 +207,10 @@ func (s *Statement) runDistinctOnIntoFrame(
 		d.inExec.Options.ResultBytes = -1
 	}
 
-	cursor, err := d.input.RunInto(&d.inExec, src, args)
+	cursor, err := d.input.runIntoFrameMode(
+		&d.inExec, src, args, frame, "DISTINCT ON input",
+		correlations, bindPlan,
+	)
 	e.Stats = d.inExec.Stats
 	if err != nil {
 		var resErr *ResultBudgetError
@@ -291,6 +303,7 @@ func (s *Statement) runDistinctOnIntoFrame(
 	}
 
 	clearExecBorrowedViews(&d.inExec)
+	d.input.releaseRelations(frame)
 	if inputCharged > 0 {
 		budget.release(inputCharged)
 		inputCharged = 0

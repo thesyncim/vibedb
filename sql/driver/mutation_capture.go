@@ -296,9 +296,24 @@ func (s *stmt) captureMutationInto(
 	} else if err := s.conn.routeDelete(s.mutation, args); err != nil {
 		return err
 	}
-	keys, err := s.conn.matchingKeysLocked(
-		ctx, s.mutation, args, t, limits, valueBytes,
-	)
+	var keys []string
+	joinUpdatePreflighted := false
+	if jf := s.mutation.JoinFilter(); jf != nil {
+		if s.mutation.Kind() == query.DMLUpdate {
+			keys, _, err = s.conn.materializeUpdateFromJoinLocked(
+				ctx, s.mutation, jf, args, t, assignments, limits, false,
+			)
+			joinUpdatePreflighted = true
+		} else {
+			keys, err = s.conn.matchingJoinKeysLocked(
+				ctx, s.mutation.Tree().Delete.Filter, jf, args, t, limits,
+			)
+		}
+	} else {
+		keys, err = s.conn.matchingKeysLocked(
+			ctx, s.mutation, args, t, limits, valueBytes,
+		)
+	}
 	if err != nil {
 		return err
 	}
@@ -334,7 +349,7 @@ func (s *stmt) captureMutationInto(
 	defer snapshot.Close()
 	scratch := s.conn.pointRaw[:0]
 	defer func() { s.conn.pointRaw = scratch[:0] }()
-	if len(assignments) != 0 {
+	if len(assignments) != 0 && !joinUpdatePreflighted {
 		// Preflight every post-image before exposing any old row to the visitor.
 		// A later invalid replacement must not leave the caller with a prefix of
 		// a capture that cannot describe one atomic mutation.
@@ -457,9 +472,11 @@ func (s *stmt) captureMutationImagesInto(
 		return s.captureInsertConflictImagesLocked(ctx, args, t, limits, visit)
 	}
 	var (
-		assignments []sqlast.UpdateAssignment
-		document    []byte
-		keys        []string
+		assignments        []sqlast.UpdateAssignment
+		document           []byte
+		keys               []string
+		joinUpdateSeeds    []seedDocument
+		hasJoinUpdateSeeds bool
 	)
 	switch s.mutation.Kind() {
 	case query.DMLUpdate:
@@ -482,9 +499,16 @@ func (s *stmt) captureMutationImagesInto(
 			if err := s.conn.routeDelete(s.mutation, args); err != nil {
 				return err
 			}
-			keys, err = s.conn.matchingKeysLocked(
-				ctx, s.mutation, args, t, limits, 0,
-			)
+			if jf := s.mutation.JoinFilter(); jf != nil {
+				keys, joinUpdateSeeds, err = s.conn.materializeUpdateFromJoinLocked(
+					ctx, s.mutation, jf, args, t, assignments, limits, true,
+				)
+				hasJoinUpdateSeeds = true
+			} else {
+				keys, err = s.conn.matchingKeysLocked(
+					ctx, s.mutation, args, t, limits, 0,
+				)
+			}
 		} else {
 			document, err = operandDocument(
 				s.mutation, s.mutation.Tree().Update.Doc, args,
@@ -505,9 +529,15 @@ func (s *stmt) captureMutationImagesInto(
 		}
 	case query.DMLDelete:
 		if err = s.conn.routeDelete(s.mutation, args); err == nil {
-			keys, err = s.conn.matchingKeysLocked(
-				ctx, s.mutation, args, t, limits, 0,
-			)
+			if jf := s.mutation.JoinFilter(); jf != nil {
+				keys, err = s.conn.matchingJoinKeysLocked(
+					ctx, s.mutation.Tree().Delete.Filter, jf, args, t, limits,
+				)
+			} else {
+				keys, err = s.conn.matchingKeysLocked(
+					ctx, s.mutation, args, t, limits, 0,
+				)
+			}
 		}
 	default:
 		return errors.New(
@@ -553,7 +583,9 @@ func (s *stmt) captureMutationImagesInto(
 	defer func() { s.conn.pointRaw = scratch[:0] }()
 	postimages := make([]seedDocument, 0, len(keys))
 	if s.mutation.Kind() == query.DMLUpdate {
-		if len(assignments) == 0 {
+		if hasJoinUpdateSeeds {
+			postimages = joinUpdateSeeds
+		} else if len(assignments) == 0 {
 			if err := validateDocument(
 				t.schema, document, limits.MaxDocumentBytes,
 				&s.conn.insertTape,
@@ -662,10 +694,12 @@ func (s *stmt) captureMutationImagesInto(
 				stagedBytes += len(key) + len(replacement)
 			}
 		}
-		if err := validateTableUniquePostimages(
-			ctx, t, postimages, keys,
-		); err != nil {
-			return err
+		if !hasJoinUpdateSeeds {
+			if err := validateTableUniquePostimages(
+				ctx, t, postimages, keys,
+			); err != nil {
+				return err
+			}
 		}
 	} else {
 		// DELETE has no postimage to stage, but every old row must still be
@@ -875,6 +909,13 @@ func (s *stmt) captureInsertConflictImagesLocked(
 		return errors.New("vibedb: mutation image capture requires INSERT ON CONFLICT")
 	}
 	c := s.conn
+	targetUniqueIdx, err := resolveInsertConflictTarget(statement.SQL(), tree, t.meta)
+	if err != nil {
+		return err
+	}
+	if targetUniqueIdx != nil {
+		return s.captureUniqueInsertConflictImagesLocked(ctx, args, t, targetUniqueIdx, limits, visit)
+	}
 	conflictUpdate := tree.OnConflictUpdate
 	if conflictUpdate != nil {
 		if err := validateUpsertConflictAction(

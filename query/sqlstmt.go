@@ -556,6 +556,9 @@ func prepareTreeInCorrelationContext(
 			// than manufacturing a second collection cut.
 			s.requiresCatalog = true
 		}
+		if scalar := s.scalarStatement(); scalar != nil && scalar.requiresCatalog() {
+			s.requiresCatalog = true
+		}
 		s.drivingPredicate = s.resolveDrivingPredicate()
 	}
 	if s.nested != nil {
@@ -634,6 +637,12 @@ func (s *Statement) ParameterType(index int) ParameterType {
 	if s == nil || index < 0 || index >= s.params {
 		return ParameterTypeInvalid
 	}
+	if s.distinctOn != nil {
+		return s.distinctOn.input.ParameterType(index)
+	}
+	if s.extAgg != nil {
+		return s.extAgg.input.ParameterType(index)
+	}
 	if index >= len(s.paramTypes) {
 		return ParameterTypeUnspecified
 	}
@@ -644,8 +653,16 @@ func (s *Statement) ParameterType(index int) ParameterType {
 // a placeholder acquired its analyzed type. A declared-only, unspecified, or
 // out-of-range parameter returns -1.
 func (s *Statement) ParameterTypePosition(index int) int {
-	if s == nil || index < 0 || index >= s.params ||
-		index >= len(s.paramTypePositions) || s.paramTypePositions[index] == 0 {
+	if s == nil || index < 0 || index >= s.params {
+		return -1
+	}
+	if s.distinctOn != nil {
+		return s.distinctOn.input.ParameterTypePosition(index)
+	}
+	if s.extAgg != nil {
+		return s.extAgg.input.ParameterTypePosition(index)
+	}
+	if index >= len(s.paramTypePositions) || s.paramTypePositions[index] == 0 {
 		return -1
 	}
 	return s.paramTypePositions[index] - 1
@@ -656,8 +673,16 @@ func (s *Statement) ParameterTypePosition(index int) int {
 // consolidated before these defaults when several occurrences represent one
 // numbered protocol parameter.
 func (s *Statement) ParameterTypeTargetDefault(index int) bool {
-	return s != nil && index >= 0 && index < s.params &&
-		index < len(s.paramTypeTargetDefaults) &&
+	if s == nil || index < 0 || index >= s.params {
+		return false
+	}
+	if s.distinctOn != nil {
+		return s.distinctOn.input.ParameterTypeTargetDefault(index)
+	}
+	if s.extAgg != nil {
+		return s.extAgg.input.ParameterTypeTargetDefault(index)
+	}
+	return index < len(s.paramTypeTargetDefaults) &&
 		s.paramTypeTargetDefaults[index]
 }
 
@@ -889,6 +914,12 @@ func (s *Statement) UsesGeneralizedRelationJoin() bool {
 	if s == nil {
 		return false
 	}
+	if s.distinctOn != nil {
+		return s.distinctOn.input.UsesGeneralizedRelationJoin()
+	}
+	if s.extAgg != nil {
+		return s.extAgg.input.UsesGeneralizedRelationJoin()
+	}
 	if window := s.window(); window != nil {
 		return window.input.UsesGeneralizedRelationJoin()
 	}
@@ -923,7 +954,7 @@ func (s *Statement) AppendSchema(dst []OutputColumn) []OutputColumn {
 		return dst
 	}
 	if s.extAgg != nil {
-		for i, sp := range s.extAgg.specs {
+		for i, sp := range s.extAgg.specs[:s.extAgg.visibleCount] {
 			col := OutputColumn{Header: sp.header, Ordinal: uint32(i), Type: TypeAny}
 			switch sp.agg {
 			case sqlast.AggCount:
@@ -1054,6 +1085,9 @@ func (s *Statement) Release() {
 		if s.nested.set != nil {
 			s.nested.set.Release()
 		}
+		if s.nested.scalar != nil {
+			s.nested.scalar.releaseSubqueries()
+		}
 		s.nested.scalar = nil
 		for i := range s.nested.subqueries {
 			s.nested.subqueries[i].stmt.Release()
@@ -1174,19 +1208,25 @@ func (s *Statement) RunIntermediateInto(
 
 	if s.distinctOn != nil {
 		d := s.distinctOn
+		d.input.discardRelations()
 		if err = d.frame.begin(e.Options); err != nil {
 			d.resetExecution(s.names)
 			return Cursor{}, 0, err
 		}
-		return s.runDistinctOnIntoFrame(e, src, args, &d.frame, true)
+		d.frame.args = args
+		defer func() { d.frame.args = nil }()
+		return s.runDistinctOnIntoFrame(e, src, args, &d.frame, true, nil, true)
 	}
 	if s.extAgg != nil {
 		ext := s.extAgg
+		ext.input.discardRelations()
 		if err = ext.frame.begin(e.Options); err != nil {
 			ext.resetExecution()
 			return Cursor{}, 0, err
 		}
-		return s.runExtAggIntoFrame(e, src, args, &ext.frame, true)
+		ext.frame.args = args
+		defer func() { ext.frame.args = nil }()
+		return s.runExtAggIntoFrame(e, src, args, &ext.frame, true, nil, true)
 	}
 	if s.nested == nil {
 		e.Result.beginRootIntermediate(nil, limit)
@@ -1318,11 +1358,11 @@ func (s *Statement) runIntoFrameMode(
 			s.params, len(args))
 	}
 	if s.distinctOn != nil {
-		cur, _, err := s.runDistinctOnIntoFrame(e, src, args, frame, false)
+		cur, _, err := s.runDistinctOnIntoFrame(e, src, args, frame, false, correlations, bindPlan)
 		return cur, err
 	}
 	if s.extAgg != nil {
-		cur, _, err := s.runExtAggIntoFrame(e, src, args, frame, false)
+		cur, _, err := s.runExtAggIntoFrame(e, src, args, frame, false, correlations, bindPlan)
 		return cur, err
 	}
 	if set := s.setSQL(); set != nil {
@@ -1425,7 +1465,7 @@ func (s *Statement) runIntoFrameMode(
 			}
 			return Cursor{}, err
 		}
-		cursor, err := scalar.execute(s, e, frame, options, intermediateResource)
+		cursor, err := scalar.execute(s, e, src, args, frame, options, intermediateResource)
 		if err != nil {
 			s.releaseRelations(frame)
 		}
@@ -1454,7 +1494,16 @@ func (s *Statement) runIntoFrameMode(
 }
 
 func (s *Statement) sourceIndependent() bool {
-	return s != nil && s.tree != nil && s.tree.Set == nil && len(s.tree.From) == 0
+	if s == nil {
+		return false
+	}
+	if s.distinctOn != nil {
+		return s.distinctOn.input.sourceIndependent()
+	}
+	if s.extAgg != nil {
+		return s.extAgg.input.sourceIndependent()
+	}
+	return s.tree != nil && s.tree.Set == nil && len(s.tree.From) == 0
 }
 
 func (s *Statement) prepareSubqueries(argBase int) error {

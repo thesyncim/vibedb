@@ -30,6 +30,11 @@ const (
 	// in Whens[0].Predicate so ScalarExpr keeps its 136-byte footprint and
 	// zero-alloc arena storage.
 	ScalarPredicate
+	// ScalarSubquery evaluates a scalar SELECT subquery (returning 0 or 1 row
+	// and exactly 1 column) as a scalar expression. Its *SelectStmt is stored in
+	// Whens[0].Predicate.Subquery so ScalarExpr keeps its 136-byte footprint and
+	// all existing AST walkers and position shifters traverse it automatically.
+	ScalarSubquery
 )
 
 // ScalarOp is an arithmetic, sign, concatenation, or conditional operation.
@@ -129,6 +134,15 @@ func (e *ScalarExpr) Predicate() *Expr {
 		return nil
 	}
 	return e.Whens[0].Predicate
+}
+
+// Subquery returns the wrapped scalar SELECT subquery for a ScalarSubquery node,
+// or nil for any other kind.
+func (e *ScalarExpr) Subquery() *SelectStmt {
+	if e == nil || e.Kind != ScalarSubquery || len(e.Whens) == 0 || e.Whens[0].Predicate == nil {
+		return nil
+	}
+	return e.Whens[0].Predicate.Subquery
 }
 
 // ScalarWhen is one ordered CASE arm. Predicate retains SQL three-valued

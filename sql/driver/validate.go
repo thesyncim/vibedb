@@ -39,7 +39,7 @@ func (c *conn) validateSurfaceContext(
 		}
 		return nil
 	case sqlast.KindInsert:
-		if statement.Insert.ConflictTarget != nil {
+		if statement.Insert.ConflictTarget != nil || len(statement.Insert.ConflictTargets) != 0 {
 			if c.db != nil {
 				if err := rlockContext(ctx, &c.db.mu); err != nil {
 					return err
@@ -52,7 +52,12 @@ func (c *conn) validateSurfaceContext(
 				}
 				return fmt.Errorf("%w: %q", ErrTableNotFound, statement.Insert.Table)
 			}
-			err := validateInsertConflictTarget(source, statement.Insert, t.meta)
+			var err error
+			if c.lookupTempTable(statement.Insert.Table) != nil {
+				err = validateInsertConflictTarget(source, statement.Insert, t.meta)
+			} else {
+				_, err = resolveInsertConflictTarget(source, statement.Insert, t.meta)
+			}
 			if c.db != nil {
 				c.db.mu.RUnlock()
 			}

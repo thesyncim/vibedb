@@ -24,12 +24,24 @@ func TestConflictTargetValidatesPrimaryAndRemainsAtomic(t *testing.T) {
 		ON CONFLICT (id) DO UPDATE SET n = GREATEST(target_docs.n, EXCLUDED.n) RETURNING n`).Scan(&n); err != nil || n != 4 {
 		t.Fatalf("target upsert = %d: %v", n, err)
 	}
-	for _, target := range []string{"other", "missing"} {
+	for _, target := range []string{"n", "missing"} {
 		_, err := db.Exec(`INSERT INTO target_docs (id, other, n) VALUES ('b', 'second', 2) ON CONFLICT (` + target + `) DO NOTHING`)
 		var unsupported *sqlast.FeatureNotSupportedError
 		if !errors.As(err, &unsupported) {
 			t.Fatalf("invalid target %s = %v", target, err)
 		}
+	}
+	// Secondary UNIQUE index target is supported in autocommit mode and preserves the existing primary key.
+	if err := db.QueryRow(`INSERT INTO target_docs (id, other, n) VALUES ('z', 'first', 7)
+		ON CONFLICT (other) DO UPDATE SET n = EXCLUDED.n RETURNING n`).Scan(&n); err != nil || n != 7 {
+		t.Fatalf("secondary unique target upsert = %d: %v", n, err)
+	}
+	if _, err := db.Exec(`INSERT INTO target_docs (id, other, n) VALUES ('z', 'first', 99) ON CONFLICT (other) DO NOTHING`); err != nil {
+		t.Fatalf("secondary unique target DO NOTHING = %v", err)
+	}
+	// Restore n=4 before the subsequent batch atomicity check.
+	if _, err := db.Exec(`UPDATE target_docs SET n = 4 WHERE id = 'a'`); err != nil {
+		t.Fatal(err)
 	}
 	// The explicit primary target must not turn an unrelated unique violation
 	// into a skipped row, and the earlier row in the batch must roll back.

@@ -19,6 +19,7 @@ import (
 // whenever SQL has more than one FROM item. The ordinary no-join statement
 // keeps this pointer nil and reaches none of this state or dispatch.
 type statementRelationJoin struct {
+	owner    *Statement
 	operands []relationJoinOperand
 	sources  []relationJoinSource
 	stages   []relationJoinStage
@@ -169,6 +170,7 @@ type relationJoinStage struct {
 	contains        []relationJoinContains
 	regexes         []relationJoinRegex
 	comparisons     []relationJoinComparison
+	onScalars       *joinOnScalarProgram
 	algorithm       string
 	leftOutOffsets  []int
 	rightOutOffsets []int
@@ -239,7 +241,7 @@ func (s *Statement) prepareRelationJoin(
 	if len(s.tree.From) <= 1 {
 		return nil
 	}
-	j := new(statementRelationJoin)
+	j := &statementRelationJoin{owner: s}
 	s.ensureNested().relationJoin = j
 	j.operands = make([]relationJoinOperand, len(s.tree.From))
 	j.sources = make([]relationJoinSource, len(s.tree.From))
@@ -597,6 +599,9 @@ func appendRelationJoinPointer(dst []byte, segments []sqlast.Segment) []byte {
 func (j *statementRelationJoin) prepareExpr(expr *sqlast.Expr, stage *relationJoinStage) error {
 	if expr == nil {
 		return nil
+	}
+	if handled, err := j.prepareJoinOnScalarExpr(expr, stage); handled {
+		return err
 	}
 	if expr.Path != nil {
 		if _, err := j.preparePath(expr.Path); err != nil {
@@ -2123,6 +2128,9 @@ func (j *statementRelationJoin) evalJoinExpr(
 		value, err := j.evalJoinExpr(stage, expr.Kids[0], left, right, lrow, rrow, args)
 		return notTri(value), err
 	}
+	if handled, val, err := j.evalJoinOnScalarExpr(stage, expr, left, right, lrow, rrow, args); handled {
+		return val, err
+	}
 
 	cell, err := j.joinExprPath(stage, expr.Path, left, right, lrow, rrow, &j.leftText)
 	if err != nil {
@@ -2493,6 +2501,9 @@ func (j *statementRelationJoin) resetTransientBuffers() {
 	j.rightText = resetOrDropSlice(j.rightText, 1)
 	j.literalText = resetOrDropSlice(j.literalText, 1)
 	j.inlj.resetTransient()
+	for i := range j.stages {
+		j.stages[i].onScalars.resetBind()
+	}
 }
 
 func (j *statementRelationJoin) releaseExecution(frame *statementFrame) {
@@ -2574,6 +2585,9 @@ func (j *statementRelationJoin) release() {
 		j.spools[i].release()
 	}
 	j.inlj.release()
+	for i := range j.stages {
+		j.stages[i].onScalars.release()
+	}
 	*j = statementRelationJoin{}
 }
 
