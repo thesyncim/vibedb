@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"slices"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -112,35 +113,54 @@ type adjustedExponent[S ~[]byte | ~string] struct {
 // the whole exponent is complemented, because a larger exponent then means a
 // more negative value that must sort earlier.
 func appendExponent(dst []byte, adjusted int64, negative bool) []byte {
-	start := len(dst)
-	switch {
-	case adjusted == 0:
-		dst = append(dst, expHeaderZero)
-	case adjusted > 0:
-		var buf [8]byte
-		binary.BigEndian.PutUint64(buf[:], uint64(adjusted))
-		i := 0
-		for buf[i] == 0 {
-			i++
-		}
-		dst = append(dst, expHeaderZero+byte(8-i))
-		dst = append(dst, buf[i:]...)
-	default:
-		var buf [8]byte
-		binary.BigEndian.PutUint64(buf[:], uint64(-adjusted))
-		i := 0
-		for buf[i] == 0 {
-			i++
-		}
-		dst = append(dst, expHeaderZero-byte(8-i))
-		for _, b := range buf[i:] {
-			dst = append(dst, ^b)
-		}
-	}
+	var xorMask byte
 	if negative {
-		invert(dst[start:])
+		xorMask = 0xff
 	}
-	return dst
+	return appendExponentMasked(dst, adjusted, xorMask)
+}
+
+// appendExponentMasked writes a compact adjusted exponent XORed with xorMask
+// (0xff when negative-number XOR descending is set).
+func appendExponentMasked(dst []byte, adjusted int64, xorMask byte) []byte {
+	if adjusted == 0 {
+		return append(dst, expHeaderZero^xorMask)
+	}
+	if adjusted > 0 {
+		if adjusted <= 0xff {
+			return append(dst, (expHeaderZero+1)^xorMask, byte(adjusted)^xorMask)
+		}
+		u := uint64(adjusted)
+		leadZeroBytes := bits.LeadingZeros64(u) >> 3
+		n := 8 - leadZeroBytes
+		var buf [9]byte
+		buf[0] = (expHeaderZero + byte(n)) ^ xorMask
+		var word [8]byte
+		binary.BigEndian.PutUint64(word[:], u)
+		if xorMask == 0 {
+			copy(buf[1:1+n], word[leadZeroBytes:])
+		} else {
+			for k := 0; k < n; k++ {
+				buf[1+k] = word[leadZeroBytes+k] ^ xorMask
+			}
+		}
+		return append(dst, buf[:1+n]...)
+	}
+	if adjusted >= -0xff {
+		return append(dst, (expHeaderZero-1)^xorMask, (^byte(-adjusted))^xorMask)
+	}
+	u := uint64(-adjusted)
+	leadZeroBytes := bits.LeadingZeros64(u) >> 3
+	n := 8 - leadZeroBytes
+	payloadMask := ^xorMask
+	var buf [9]byte
+	buf[0] = (expHeaderZero - byte(n)) ^ xorMask
+	var word [8]byte
+	binary.BigEndian.PutUint64(word[:], u)
+	for k := 0; k < n; k++ {
+		buf[1+k] = word[leadZeroBytes+k] ^ payloadMask
+	}
+	return append(dst, buf[:1+n]...)
 }
 
 type decodedExponent struct {
@@ -215,7 +235,7 @@ func decodeExponent(key []byte, i int, mask byte) (decodedExponent, int, error) 
 		end := i + int(n)
 		for j := i; j < end; j++ {
 			digit := key[j] ^ payloadMask
-			if digit < '0' || digit > '9' || j == i && digit == '0' {
+			if uint(digit-'0') > 9 || (j == i && digit == '0') {
 				return decodedExponent{}, 0, ErrMalformedKey
 			}
 		}
@@ -256,10 +276,10 @@ func AppendNull(dst []byte, direction Direction) ([]byte, bool) {
 	if direction > Descending {
 		return dst, false
 	}
-	start := len(dst)
-	dst = append(dst, tagNull)
-	invertDescending(dst[start:], direction)
-	return dst, true
+	if direction == Descending {
+		return append(dst, ^tagNull), true
+	}
+	return append(dst, tagNull), true
 }
 
 // AppendBool appends one prefix-free Boolean component.
@@ -267,14 +287,14 @@ func AppendBool(dst []byte, value bool, direction Direction) ([]byte, bool) {
 	if direction > Descending {
 		return dst, false
 	}
-	start := len(dst)
 	tag := byte(tagFalse)
 	if value {
 		tag = tagTrue
 	}
-	dst = append(dst, tag)
-	invertDescending(dst[start:], direction)
-	return dst, true
+	if direction == Descending {
+		tag = ^tag
+	}
+	return append(dst, tag), true
 }
 
 // AppendNumber canonicalizes one validated JSON number into order-preserving
@@ -308,68 +328,79 @@ func appendNumber[S ~[]byte | ~string](dst []byte, number S, direction Direction
 	if direction > Descending {
 		return dst, false
 	}
-	start := len(dst)
 	negative, integerDigits, first, last, explicitExponent, ok := numberParts(number)
 	if !ok {
 		return dst, false
 	}
-	dst = append(dst, tagNumber)
+	dirMask := byte(0)
+	if direction == Descending {
+		dirMask = 0xff
+	}
 	if first < 0 {
-		dst = append(dst, tagNumberZero)
-		invertDescending(dst[start:], direction)
-		return dst, true
+		return append(dst, tagNumber^dirMask, tagNumberZero^dirMask), true
 	}
 	delta := int64(integerDigits) - int64(first)
 	adjusted := makeAdjustedExponent(explicitExponent, delta)
 	sign := byte(tagNumberPositive)
-	if negative {
-		sign = tagNumberNegative
-	}
-	dst = append(dst, sign)
-	dst = appendAdjustedExponent(dst, adjusted, negative)
-
+	xorMask := dirMask
 	intStart := 0
 	if negative {
+		sign = tagNumberNegative
+		xorMask = ^dirMask
 		intStart = 1
 	}
-	xorMask := byte(0)
-	if negative {
-		xorMask = 0xff
+
+	pairCount := (last-first)/2 + 1
+	if adjusted.compact {
+		// Pre-grow once for the entire compact component: tag(1)+sign(1)+exp(<=9)+pairs+term(1).
+		dst = slices.Grow(dst, 12+pairCount)
 	}
+	dst = append(dst, tagNumber^dirMask, sign^dirMask)
+	dst = appendAdjustedExponent(dst, adjusted, xorMask)
+
 	// Forward magnitude: pairs 00..99 mapped to 1..100 (0x01..0x64) + 0x00.
-	// Negative magnitude: bitwise complement 254..155 (0xfe..0x9b) + 0xff.
+	// Negative magnitude / descending direction compose into a single xorMask.
+	start := len(dst)
+	if cap(dst)-start < pairCount+1 {
+		dst = slices.Grow(dst, pairCount+1)
+	}
+	out := dst[start : start+pairCount+1]
+	_ = out[pairCount]
 	switch {
 	case last < integerDigits:
-		dst = appendBase100Pairs(dst, number[intStart+first:intStart+last+1], xorMask)
+		writeBase100Pairs(out, number[intStart+first:intStart+last+1], xorMask)
 	case first >= integerDigits:
-		dst = appendBase100Pairs(dst, number[intStart+first+1:intStart+last+2], xorMask)
+		writeBase100Pairs(out, number[intStart+first+1:intStart+last+2], xorMask)
 	default:
 		intPart := number[intStart+first : intStart+integerDigits]
 		fracPart := number[intStart+integerDigits+1 : intStart+last+2]
 		i := 0
+		k := 0
 		for ; i+1 < len(intPart); i += 2 {
-			dst = append(dst, ((intPart[i]-'0')*10+(intPart[i+1]-'0')+1)^xorMask)
+			out[k] = ((intPart[i]-'0')*10 + (intPart[i+1] - '0') + 1) ^ xorMask
+			k++
 		}
 		if i < len(intPart) {
-			dst = append(dst, ((intPart[i]-'0')*10+(fracPart[0]-'0')+1)^xorMask)
+			out[k] = ((intPart[i]-'0')*10 + (fracPart[0] - '0') + 1) ^ xorMask
+			k++
 			fracPart = fracPart[1:]
 		}
-		dst = appendBase100Pairs(dst, fracPart, xorMask)
+		writeBase100Pairs(out[k:], fracPart, xorMask)
 	}
-	dst = append(dst, xorMask)
-	invertDescending(dst[start:], direction)
-	return dst, true
+	out[pairCount] = xorMask
+	return dst[:start+pairCount+1], true
 }
 
-func appendBase100Pairs[S ~[]byte | ~string](dst []byte, digits S, xorMask byte) []byte {
+func writeBase100Pairs[S ~[]byte | ~string](out []byte, digits S, xorMask byte) {
 	i := 0
+	k := 0
 	for ; i+1 < len(digits); i += 2 {
-		dst = append(dst, ((digits[i]-'0')*10+(digits[i+1]-'0')+1)^xorMask)
+		out[k] = ((digits[i]-'0')*10 + (digits[i+1] - '0') + 1) ^ xorMask
+		k++
 	}
 	if i < len(digits) {
-		dst = append(dst, ((digits[i]-'0')*10+1)^xorMask)
+		out[k] = ((digits[i]-'0')*10 + 1) ^ xorMask
 	}
-	return dst
 }
 
 // NumberEncodedSize reports the exact byte length AppendNumber would append.
@@ -509,26 +540,25 @@ func finishAdjustedExponent[S ~[]byte | ~string](
 	}
 }
 
-func appendAdjustedExponent[S ~[]byte | ~string](dst []byte, adjusted adjustedExponent[S], negativeNumber bool) []byte {
+func appendAdjustedExponent[S ~[]byte | ~string](dst []byte, adjusted adjustedExponent[S], xorMask byte) []byte {
 	if adjusted.compact {
-		return appendExponent(dst, adjusted.value, negativeNumber)
+		return appendExponentMasked(dst, adjusted.value, xorMask)
 	}
-	start := len(dst)
 	header := byte(expHeaderWidePositive)
+	payloadMask := xorMask
 	if adjusted.negative {
 		header = expHeaderWideNegative
+		payloadMask = ^xorMask
 	}
-	dst = append(dst, header)
+	dst = slices.Grow(dst, 1+expWideLengthBytes+adjusted.digits)
+	dst = append(dst, header^xorMask)
 	payloadStart := len(dst)
 	var length [expWideLengthBytes]byte
 	binary.BigEndian.PutUint64(length[:], uint64(adjusted.digits))
 	dst = append(dst, length[:]...)
 	dst = appendMagnitude(dst, adjusted)
-	if adjusted.negative {
+	if payloadMask != 0 {
 		invert(dst[payloadStart:])
-	}
-	if negativeNumber {
-		invert(dst[start:])
 	}
 	return dst
 }
@@ -547,12 +577,7 @@ func adjustedEncodedSize[S ~[]byte | ~string](adjusted adjustedExponent[S]) (int
 	if adjusted.value < 0 {
 		magnitude = uint64(-adjusted.value)
 	}
-	size := 2 // header plus at least one byte
-	for magnitude > 0xff {
-		size++
-		magnitude >>= 8
-	}
-	return size, true
+	return 1 + ((bits.Len64(magnitude) + 7) >> 3), true
 }
 
 func absInt64(value int64) uint64 {
@@ -862,38 +887,188 @@ func appendRepeatedByte(dst []byte, b byte, n int) []byte {
 // component; embedded zero is escaped as zero-0xff. This is prefix-free and
 // preserves byte order.
 func AppendString(dst, decoded []byte, direction Direction) ([]byte, bool) {
-	if direction > Descending || !utf8.Valid(decoded) {
+	if direction > Descending {
 		return dst, false
 	}
+	n := len(decoded)
 	start := len(dst)
-	dst = append(dst, tagString)
-	dst = appendEscapedStringBytes(dst, decoded)
+	if cap(dst)-start < n+3 {
+		dst = slices.Grow(dst, n+3)
+	}
+	out := dst[start : start+n+3]
+
+	mask := byte(0)
+	mask64 := uint64(0)
+	if direction == Descending {
+		mask = 0xff
+		mask64 = ^uint64(0)
+	}
+	out[0] = tagString ^ mask
+	payload := out[1 : 1+n]
+
+	// Single-pass 32-byte/8-byte SWAR fast path: fuses UTF-8 check, zero-byte
+	// check, copy, and descending complement. Every byte in w is in [0x01, 0x7f]
+	// iff ((w | (w - 0x0101010101010101)) & 0x8080808080808080) == 0.
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		sw := decoded[i : i+32 : i+32]
+		ow := payload[i : i+32 : i+32]
+		w0 := binary.LittleEndian.Uint64(sw[0:8])
+		w1 := binary.LittleEndian.Uint64(sw[8:16])
+		w2 := binary.LittleEndian.Uint64(sw[16:24])
+		w3 := binary.LittleEndian.Uint64(sw[24:32])
+		bad := (w0 | (w0 - 0x0101010101010101)) |
+			(w1 | (w1 - 0x0101010101010101)) |
+			(w2 | (w2 - 0x0101010101010101)) |
+			(w3 | (w3 - 0x0101010101010101))
+		if bad&0x8080808080808080 != 0 {
+			break
+		}
+		binary.LittleEndian.PutUint64(ow[0:8], w0^mask64)
+		binary.LittleEndian.PutUint64(ow[8:16], w1^mask64)
+		binary.LittleEndian.PutUint64(ow[16:24], w2^mask64)
+		binary.LittleEndian.PutUint64(ow[24:32], w3^mask64)
+	}
+	for ; i+8 <= n; i += 8 {
+		w := binary.LittleEndian.Uint64(decoded[i : i+8])
+		if (w|(w-0x0101010101010101))&0x8080808080808080 != 0 {
+			goto slow
+		}
+		binary.LittleEndian.PutUint64(payload[i:i+8], w^mask64)
+	}
+	for ; i < n; i++ {
+		b := decoded[i]
+		if b == 0 || b >= 0x80 {
+			goto slow
+		}
+		payload[i] = b ^ mask
+	}
+	out[1+n] = mask
+	out[2+n] = mask
+	return dst[:start+n+3], true
+
+slow:
+	if !utf8.Valid(decoded[i:]) {
+		return dst[:start], false
+	}
+	dst = dst[:start+1+i]
+	tailStart := len(dst)
+	for rem := decoded[i:]; len(rem) > 0; {
+		idx := bytes.IndexByte(rem, 0)
+		if idx < 0 {
+			dst = append(dst, rem...)
+			break
+		}
+		dst = append(dst, rem[:idx]...)
+		dst = append(dst, 0, 0xff)
+		rem = rem[idx+1:]
+	}
 	dst = append(dst, 0, 0)
-	invertDescending(dst[start:], direction)
+	if mask != 0 {
+		invert(dst[tailStart:])
+	}
 	return dst, true
 }
 
-func appendEscapedStringBytes(dst, decoded []byte) []byte {
-	for {
-		idx := bytes.IndexByte(decoded, 0)
-		if idx < 0 {
-			return append(dst, decoded...)
-		}
-		dst = append(dst, decoded[:idx]...)
-		dst = append(dst, 0, 0xff)
-		decoded = decoded[idx+1:]
+// AppendStringString is identical to AppendString but reads decoded UTF-8 bytes
+// directly from a string without allocating a temporary byte slice.
+func AppendStringString(dst []byte, decoded string, direction Direction) ([]byte, bool) {
+	if direction > Descending {
+		return dst, false
 	}
+	n := len(decoded)
+	start := len(dst)
+	if cap(dst)-start < n+3 {
+		dst = slices.Grow(dst, n+3)
+	}
+	out := dst[start : start+n+3]
+
+	mask := byte(0)
+	mask64 := uint64(0)
+	if direction == Descending {
+		mask = 0xff
+		mask64 = ^uint64(0)
+	}
+	out[0] = tagString ^ mask
+	payload := out[1 : 1+n]
+
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		w := uint64(decoded[i]) |
+			uint64(decoded[i+1])<<8 |
+			uint64(decoded[i+2])<<16 |
+			uint64(decoded[i+3])<<24 |
+			uint64(decoded[i+4])<<32 |
+			uint64(decoded[i+5])<<40 |
+			uint64(decoded[i+6])<<48 |
+			uint64(decoded[i+7])<<56
+		if (w|(w-0x0101010101010101))&0x8080808080808080 != 0 {
+			goto slow
+		}
+		binary.LittleEndian.PutUint64(payload[i:i+8], w^mask64)
+	}
+	for ; i < n; i++ {
+		b := decoded[i]
+		if b == 0 || b >= 0x80 {
+			goto slow
+		}
+		payload[i] = b ^ mask
+	}
+	out[1+n] = mask
+	out[2+n] = mask
+	return dst[:start+n+3], true
+
+slow:
+	if !utf8.ValidString(decoded[i:]) {
+		return dst[:start], false
+	}
+	dst = dst[:start+1+i]
+	tailStart := len(dst)
+	for j := i; j < n; j++ {
+		b := decoded[j]
+		if b == 0 {
+			dst = append(dst, 0, 0xff)
+		} else {
+			dst = append(dst, b)
+		}
+	}
+	dst = append(dst, 0, 0)
+	if mask != 0 {
+		invert(dst[tailStart:])
+	}
+	return dst, true
 }
 
 // StringEncodedSize reports the exact byte length AppendString would append.
 // It permits callers to reject an impossible durable key without first
 // allocating an encoding proportional to attacker-controlled input.
 func StringEncodedSize(decoded []byte) (int, bool) {
-	if !utf8.Valid(decoded) || len(decoded) > math.MaxInt-3 {
+	n := len(decoded)
+	if n > math.MaxInt-3 {
 		return 0, false
 	}
-	size := 3 + len(decoded) // tag and two-byte terminator
-	for rem := decoded; len(rem) > 0; {
+	// Fast single-pass SWAR check: pure ASCII with no NUL bytes.
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		w := binary.LittleEndian.Uint64(decoded[i : i+8])
+		if (w|(w-0x0101010101010101))&0x8080808080808080 != 0 {
+			goto slow
+		}
+	}
+	for ; i < n; i++ {
+		b := decoded[i]
+		if b == 0 || b >= 0x80 {
+			goto slow
+		}
+	}
+	return n + 3, true
+
+slow:
+	if !utf8.Valid(decoded[i:]) {
+		return 0, false
+	}
+	size := 3 + n // tag and two-byte terminator
+	for rem := decoded[i:]; len(rem) > 0; {
 		idx := bytes.IndexByte(rem, 0)
 		if idx < 0 {
 			break
@@ -915,15 +1090,22 @@ func AppendJSONString(dst, raw []byte, direction Direction) ([]byte, bool) {
 	if direction > Descending {
 		return dst, false
 	}
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return dst, false
+	}
 	start := len(dst)
-	dst = append(dst, tagString)
+	dst = slices.Grow(dst, len(raw)+1)
+	mask := byte(0)
+	if direction == Descending {
+		mask = 0xff
+	}
+	dst = append(dst, tagString^mask)
 	var ok bool
-	dst, _, ok = appendJSONStringContent(dst, raw, true)
+	dst, _, ok = appendJSONStringContent(dst, raw, true, mask)
 	if !ok {
 		return dst[:start], false
 	}
-	dst = append(dst, 0, 0)
-	invertDescending(dst[start:], direction)
+	dst = append(dst, mask, mask)
 	return dst, true
 }
 
@@ -932,68 +1114,109 @@ func AppendJSONString(dst, raw []byte, direction Direction) ([]byte, bool) {
 // a caller can reject a large escaped key without first allocating its decoded
 // text or its proportional ordered encoding.
 func JSONStringEncodedSize(raw []byte) (int, bool) {
-	_, contentBytes, ok := appendJSONStringContent(nil, raw, false)
+	_, contentBytes, ok := appendJSONStringContent(nil, raw, false, 0)
 	if !ok || contentBytes > math.MaxInt-3 {
 		return 0, false
 	}
 	return contentBytes + 3, true
 }
 
+var hexDigitTable = [256]uint8{
+	'0': 0x10, '1': 0x11, '2': 0x12, '3': 0x13, '4': 0x14,
+	'5': 0x15, '6': 0x16, '7': 0x17, '8': 0x18, '9': 0x19,
+	'a': 0x1a, 'b': 0x1b, 'c': 0x1c, 'd': 0x1d, 'e': 0x1e, 'f': 0x1f,
+	'A': 0x1a, 'B': 0x1b, 'C': 0x1c, 'D': 0x1d, 'E': 0x1e, 'F': 0x1f,
+}
+
 func appendJSONStringContent(
 	dst, raw []byte,
 	emit bool,
+	mask byte,
 ) ([]byte, int, bool) {
-	if len(raw) < 2 || raw[0] != '"' ||
-		raw[len(raw)-1] != '"' || !utf8.Valid(raw) {
+	end := len(raw) - 1
+	if len(raw) < 2 || raw[0] != '"' || raw[end] != '"' {
 		return dst, 0, false
 	}
 	encodedBytes := 0
-	for i := 1; i < len(raw)-1; {
-		b := raw[i]
-		if b != '\\' {
-			if b < 0x20 || b == '"' {
-				return dst, 0, false
+	utf8Checked := false
+	for i := 1; i < end; {
+		// Scan maximal clean printable ASCII run (valid UTF-8, non-zero, unescaped).
+		runStart := i
+		for i < end {
+			b := raw[i]
+			if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
+				break
 			}
-			dst, encodedBytes = appendJSONStringByte(
-				dst, b, encodedBytes, emit,
-			)
 			i++
+		}
+		if i > runStart {
+			runLen := i - runStart
+			encodedBytes += runLen
+			if emit {
+				if mask == 0 {
+					dst = append(dst, raw[runStart:i]...)
+				} else {
+					pos := len(dst)
+					dst = append(dst, raw[runStart:i]...)
+					invert(dst[pos:])
+				}
+			}
+			if i == end {
+				break
+			}
+		}
+
+		b := raw[i]
+		if b >= 0x80 {
+			if !utf8Checked {
+				if !utf8.Valid(raw[i:end]) {
+					return dst, 0, false
+				}
+				utf8Checked = true
+			}
+			nonASCIIStart := i
+			i++
+			for i < end && raw[i] >= 0x80 {
+				i++
+			}
+			encodedBytes += i - nonASCIIStart
+			if emit {
+				if mask == 0 {
+					dst = append(dst, raw[nonASCIIStart:i]...)
+				} else {
+					pos := len(dst)
+					dst = append(dst, raw[nonASCIIStart:i]...)
+					invert(dst[pos:])
+				}
+			}
 			continue
 		}
+		if b != '\\' {
+			// b < 0x20 or b == '"' (unescaped control byte or unescaped quote)
+			return dst, 0, false
+		}
 		i++
-		if i >= len(raw)-1 {
+		if i >= end {
 			return dst, 0, false
 		}
 		switch raw[i] {
 		case '"', '\\', '/':
-			dst, encodedBytes = appendJSONStringByte(
-				dst, raw[i], encodedBytes, emit,
-			)
+			dst, encodedBytes = appendJSONStringByte(dst, raw[i], encodedBytes, emit, mask)
 			i++
 		case 'b':
-			dst, encodedBytes = appendJSONStringByte(
-				dst, '\b', encodedBytes, emit,
-			)
+			dst, encodedBytes = appendJSONStringByte(dst, '\b', encodedBytes, emit, mask)
 			i++
 		case 'f':
-			dst, encodedBytes = appendJSONStringByte(
-				dst, '\f', encodedBytes, emit,
-			)
+			dst, encodedBytes = appendJSONStringByte(dst, '\f', encodedBytes, emit, mask)
 			i++
 		case 'n':
-			dst, encodedBytes = appendJSONStringByte(
-				dst, '\n', encodedBytes, emit,
-			)
+			dst, encodedBytes = appendJSONStringByte(dst, '\n', encodedBytes, emit, mask)
 			i++
 		case 'r':
-			dst, encodedBytes = appendJSONStringByte(
-				dst, '\r', encodedBytes, emit,
-			)
+			dst, encodedBytes = appendJSONStringByte(dst, '\r', encodedBytes, emit, mask)
 			i++
 		case 't':
-			dst, encodedBytes = appendJSONStringByte(
-				dst, '\t', encodedBytes, emit,
-			)
+			dst, encodedBytes = appendJSONStringByte(dst, '\t', encodedBytes, emit, mask)
 			i++
 		case 'u':
 			high, next, ok := decodeHex4(raw, i+1)
@@ -1003,7 +1226,7 @@ func appendJSONStringContent(
 			i = next
 			r := rune(high)
 			if 0xd800 <= high && high <= 0xdbff {
-				if i+2 > len(raw)-1 || raw[i] != '\\' || raw[i+1] != 'u' {
+				if i+2 > end || raw[i] != '\\' || raw[i+1] != 'u' {
 					return dst, 0, false
 				}
 				low, lowNext, lowOK := decodeHex4(raw, i+2)
@@ -1015,12 +1238,25 @@ func appendJSONStringContent(
 			} else if 0xdc00 <= high && high <= 0xdfff {
 				return dst, 0, false
 			}
-			var encoded [utf8.UTFMax]byte
-			n := utf8.EncodeRune(encoded[:], r)
-			for _, out := range encoded[:n] {
-				dst, encodedBytes = appendJSONStringByte(
-					dst, out, encodedBytes, emit,
-				)
+			if r == 0 {
+				encodedBytes += 2
+				if emit {
+					dst = append(dst, 0^mask, 0xff^mask)
+				}
+			} else if r < utf8.RuneSelf {
+				encodedBytes++
+				if emit {
+					dst = append(dst, byte(r)^mask)
+				}
+			} else {
+				var encoded [utf8.UTFMax]byte
+				n := utf8.EncodeRune(encoded[:], r)
+				encodedBytes += n
+				if emit {
+					for _, out := range encoded[:n] {
+						dst = append(dst, out^mask)
+					}
+				}
 			}
 		default:
 			return dst, 0, false
@@ -1034,13 +1270,18 @@ func appendJSONStringByte(
 	value byte,
 	encodedBytes int,
 	emit bool,
+	mask byte,
 ) ([]byte, int) {
 	encodedBytes++
 	if value == 0 {
 		encodedBytes++
+		if emit {
+			dst = append(dst, 0^mask, 0xff^mask)
+		}
+		return dst, encodedBytes
 	}
 	if emit {
-		dst = appendStringByte(dst, value)
+		dst = append(dst, value^mask)
 	}
 	return dst, encodedBytes
 }
@@ -1052,14 +1293,13 @@ func appendStringByte(dst []byte, b byte) []byte {
 	return append(dst, b)
 }
 
-func invertDescending(component []byte, direction Direction) {
-	if direction == Descending {
-		invert(component)
-	}
-}
-
 func invert(value []byte) {
-	for i := range value {
+	i := 0
+	for ; i+8 <= len(value); i += 8 {
+		w := binary.LittleEndian.Uint64(value[i : i+8])
+		binary.LittleEndian.PutUint64(value[i:i+8], ^w)
+	}
+	for ; i < len(value); i++ {
 		value[i] = ^value[i]
 	}
 }
@@ -1074,33 +1314,39 @@ func numberParts[S ~[]byte | ~string](number S) (
 	exponent decimalExponent[S],
 	ok bool,
 ) {
-	if len(number) == 0 {
+	n := len(number)
+	if n == 0 {
 		return false, 0, 0, 0, decimalExponent[S]{}, false
 	}
 	i := 0
 	if number[0] == '-' {
 		negative = true
-		i++
-		if i == len(number) {
+		i = 1
+		if i == n {
 			return false, 0, 0, 0, decimalExponent[S]{}, false
 		}
 	}
 	integerStart := i
 	first, last = -1, -1
 	digitIndex := 0
-	if number[i] == '0' {
+	c0 := number[i]
+	if c0 == '0' {
 		i++
 		digitIndex = 1
-		if i < len(number) && number[i] >= '0' && number[i] <= '9' {
+		if i < n && uint(number[i]-'0') <= 9 {
 			return false, 0, 0, 0, decimalExponent[S]{}, false
 		}
-	} else if number[i] >= '1' && number[i] <= '9' {
+	} else if uint(c0-'1') <= 8 {
 		first = 0
 		last = 0
 		i++
 		digitIndex = 1
-		for i < len(number) && number[i] >= '0' && number[i] <= '9' {
-			if number[i] != '0' {
+		for i < n {
+			c := number[i]
+			if uint(c-'0') > 9 {
+				break
+			}
+			if c != '0' {
 				last = digitIndex
 			}
 			digitIndex++
@@ -1110,11 +1356,15 @@ func numberParts[S ~[]byte | ~string](number S) (
 		return false, 0, 0, 0, decimalExponent[S]{}, false
 	}
 	integerDigits = i - integerStart
-	if i < len(number) && number[i] == '.' {
+	if i < n && number[i] == '.' {
 		i++
 		fracStart := i
-		for i < len(number) && number[i] >= '0' && number[i] <= '9' {
-			if number[i] != '0' {
+		for i < n {
+			c := number[i]
+			if uint(c-'0') > 9 {
+				break
+			}
+			if c != '0' {
 				if first < 0 {
 					first = digitIndex
 				}
@@ -1127,26 +1377,26 @@ func numberParts[S ~[]byte | ~string](number S) (
 			return false, 0, 0, 0, decimalExponent[S]{}, false
 		}
 	}
-	if i == len(number) {
+	if i == n {
 		return negative, integerDigits, first, last, decimalExponent[S]{}, true
 	}
 	if number[i] != 'e' && number[i] != 'E' {
 		return false, 0, 0, 0, decimalExponent[S]{}, false
 	}
 	i++ // e/E
-	if i < len(number) && (number[i] == '+' || number[i] == '-') {
+	if i < n && (number[i] == '+' || number[i] == '-') {
 		exponent.negative = number[i] == '-'
 		i++
 	}
 	expStart := i
-	for i < len(number) && number[i] == '0' {
+	for i < n && number[i] == '0' {
 		i++
 	}
 	sigStart := i
-	for i < len(number) && number[i] >= '0' && number[i] <= '9' {
+	for i < n && uint(number[i]-'0') <= 9 {
 		i++
 	}
-	if i == expStart || i != len(number) {
+	if i == expStart || i != n {
 		return false, 0, 0, 0, decimalExponent[S]{}, false
 	}
 	if sigStart < i {
@@ -1161,19 +1411,13 @@ func decodeHex4(raw []byte, start int) (uint16, int, bool) {
 	if start < 0 || start+4 > len(raw)-1 {
 		return 0, start, false
 	}
-	var value uint16
-	for _, b := range raw[start : start+4] {
-		value <<= 4
-		switch {
-		case b >= '0' && b <= '9':
-			value |= uint16(b - '0')
-		case b >= 'a' && b <= 'f':
-			value |= uint16(b-'a') + 10
-		case b >= 'A' && b <= 'F':
-			value |= uint16(b-'A') + 10
-		default:
-			return 0, start, false
-		}
+	h0 := hexDigitTable[raw[start]]
+	h1 := hexDigitTable[raw[start+1]]
+	h2 := hexDigitTable[raw[start+2]]
+	h3 := hexDigitTable[raw[start+3]]
+	if h0&h1&h2&h3&0x10 == 0 {
+		return 0, start, false
 	}
+	value := uint16(h0&0x0f)<<12 | uint16(h1&0x0f)<<8 | uint16(h2&0x0f)<<4 | uint16(h3&0x0f)
 	return value, start + 4, true
 }

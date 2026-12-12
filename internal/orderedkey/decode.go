@@ -2,7 +2,9 @@ package orderedkey
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"slices"
 	"strconv"
 	"unicode/utf8"
 )
@@ -196,15 +198,14 @@ func DecodeComponent(dst, key []byte, off int) (Component, []byte, int, error) {
 		return c, dst, off + 1, nil
 	case tagString:
 		c.Kind = KindString
-		out, next, err := decodeString(dst, key, off+1, mask)
+		out, next, allASCII, err := decodeString(dst, key, off+1, mask)
 		if err != nil {
 			return Component{}, dst[:], 0, err
 		}
 		// AppendString only ever encodes valid UTF-8, so content that is not
-		// valid UTF-8 did not come from this encoder. Rejecting it keeps the
-		// set decode accepts equal to the set encode can produce, which is what
-		// makes "anything that decodes re-encodes to the same bytes" true.
-		if !utf8.Valid(out[c.PayloadStart:]) {
+		// valid UTF-8 did not come from this encoder. Pure-ASCII strings were
+		// already verified during single-pass SWAR decoding.
+		if !allASCII && !utf8.Valid(out[c.PayloadStart:]) {
 			return Component{}, dst[:], 0, ErrMalformedKey
 		}
 		c.PayloadEnd = len(out)
@@ -220,56 +221,105 @@ func DecodeComponent(dst, key []byte, off int) (Component, []byte, int, error) {
 	}
 }
 
-func decodeString(dst, key []byte, i int, mask byte) ([]byte, int, error) {
-	if mask == 0x00 {
-		for i < len(key) {
-			idx := bytes.IndexByte(key[i:], 0)
-			if idx < 0 {
-				return dst, 0, ErrKeyTruncated
-			}
-			dst = append(dst, key[i:i+idx]...)
-			i += idx
-			if i+1 >= len(key) {
-				return dst, 0, ErrKeyTruncated
-			}
-			switch key[i+1] {
-			case 0x00:
-				return dst, i + 2, nil
-			case 0xff:
-				dst = append(dst, 0)
-				i += 2
-			default:
-				return dst, 0, ErrMalformedKey
-			}
-		}
-		return dst, 0, ErrKeyTruncated
+func decodeString(dst, key []byte, i int, mask byte) ([]byte, int, bool, error) {
+	keyLen := len(key)
+	mask64 := uint64(0)
+	if mask != 0 {
+		mask64 = ^uint64(0)
 	}
-	// Descending: every byte is XORed with 0xff, so escaped/terminator lead byte
-	// 0x00 appears as 0xff, terminator 0x00,0x00 as 0xff,0xff, and escape
-	// 0x00,0xff as 0xff,0x00.
-	for i < len(key) {
-		idx := bytes.IndexByte(key[i:], 0xff)
-		if idx < 0 {
-			return dst, 0, ErrKeyTruncated
+	allASCII := true
+
+	for i < keyLen {
+		// Single-pass 8-byte SWAR ASCII loop: pre-size output span once per chunk
+		// so the inner loop has zero capacity checks or slice reslicing.
+		for remKey := keyLen - i; remKey >= 8; remKey = keyLen - i {
+			pos := len(dst)
+			avail := cap(dst) - pos
+			if avail < 8 {
+				grow := remKey
+				if grow > 64 {
+					grow = 64
+				}
+				dst = slices.Grow(dst, grow)
+				avail = cap(dst) - pos
+			}
+			limit := remKey
+			if avail < limit {
+				limit = avail
+			}
+			src := key[i : i+limit]
+			out := dst[pos : pos+limit]
+			j := 0
+			for ; j+32 <= limit; j += 32 {
+				sw := src[j : j+32 : j+32]
+				ow := out[j : j+32 : j+32]
+				w0 := binary.LittleEndian.Uint64(sw[0:8]) ^ mask64
+				w1 := binary.LittleEndian.Uint64(sw[8:16]) ^ mask64
+				w2 := binary.LittleEndian.Uint64(sw[16:24]) ^ mask64
+				w3 := binary.LittleEndian.Uint64(sw[24:32]) ^ mask64
+				bad := (w0 | (w0 - 0x0101010101010101)) |
+					(w1 | (w1 - 0x0101010101010101)) |
+					(w2 | (w2 - 0x0101010101010101)) |
+					(w3 | (w3 - 0x0101010101010101))
+				if bad&0x8080808080808080 != 0 {
+					break
+				}
+				binary.LittleEndian.PutUint64(ow[0:8], w0)
+				binary.LittleEndian.PutUint64(ow[8:16], w1)
+				binary.LittleEndian.PutUint64(ow[16:24], w2)
+				binary.LittleEndian.PutUint64(ow[24:32], w3)
+			}
+			for ; j+8 <= limit; j += 8 {
+				w := binary.LittleEndian.Uint64(src[j:j+8]) ^ mask64
+				if (w|(w-0x0101010101010101))&0x8080808080808080 != 0 {
+					break
+				}
+				binary.LittleEndian.PutUint64(out[j:j+8], w)
+			}
+			dst = dst[:pos+j]
+			i += j
+			if j+8 <= limit {
+				break
+			}
 		}
-		dstStart := len(dst)
-		dst = append(dst, key[i:i+idx]...)
-		invert(dst[dstStart:])
-		i += idx
-		if i+1 >= len(key) {
-			return dst, 0, ErrKeyTruncated
-		}
-		switch key[i+1] {
-		case 0xff:
-			return dst, i + 2, nil
-		case 0x00:
-			dst = append(dst, 0)
-			i += 2
-		default:
-			return dst, 0, ErrMalformedKey
+		for i < keyLen {
+			b := key[i] ^ mask
+			if b == 0 {
+				if i+1 >= keyLen {
+					return dst, 0, false, ErrKeyTruncated
+				}
+				switch key[i+1] ^ mask {
+				case 0x00:
+					return dst, i + 2, allASCII, nil
+				case 0xff:
+					dst = append(dst, 0)
+					i += 2
+				default:
+					return dst, 0, false, ErrMalformedKey
+				}
+				break
+			}
+			if b >= 0x80 {
+				allASCII = false
+				// Copy remaining non-zero bytes up to next sentinel in bulk.
+				sentinel := mask // 0x00 ascending, 0xff descending
+				idx := bytes.IndexByte(key[i:], sentinel)
+				if idx < 0 {
+					return dst, 0, false, ErrKeyTruncated
+				}
+				pos := len(dst)
+				dst = append(dst, key[i:i+idx]...)
+				if mask != 0 {
+					invert(dst[pos:])
+				}
+				i += idx
+				continue
+			}
+			dst = append(dst, b)
+			i++
 		}
 	}
-	return dst, 0, ErrKeyTruncated
+	return dst, 0, false, ErrKeyTruncated
 }
 
 // decodeNumber rebuilds canonical decimal text. The encoded form is a sign, an
@@ -321,14 +371,27 @@ func decodeNumber(dst, key []byte, i int, mask byte) ([]byte, int, error) {
 		// 0.<digits> contributes no exponent adjustment when it is encoded,
 		// so this compact scientific spelling reproduces even an exponent far
 		// outside any machine integer without arithmetic or a temporary copy.
+		expLen := exponent.digitsEnd - exponent.digitsStart
+		need := 3 + n + expLen
+		if exponent.negative {
+			need++
+		}
+		dst = slices.Grow(dst, need)
 		dst = append(dst, '0', '.')
 		dst = appendDecodedPairs(dst, pairs, valMask, n)
 		dst = append(dst, 'e')
 		if exponent.negative {
 			dst = append(dst, '-')
 		}
-		for j := exponent.digitsStart; j < exponent.digitsEnd; j++ {
-			dst = append(dst, key[j]^exponent.digitMask)
+		pos := len(dst)
+		dst = dst[:pos+expLen]
+		outExp := dst[pos : pos+expLen]
+		if exponent.digitMask == 0 {
+			copy(outExp, key[exponent.digitsStart:exponent.digitsEnd])
+		} else {
+			for j := 0; j < expLen; j++ {
+				outExp[j] = key[exponent.digitsStart+j] ^ exponent.digitMask
+			}
 		}
 		return dst, end, nil
 	}
@@ -336,24 +399,41 @@ func decodeNumber(dst, key []byte, i int, mask byte) ([]byte, int, error) {
 	switch {
 	case adjusted >= int64(n) && adjusted <= 21:
 		// Plain integer with trailing zeros: 0.125*10^5 is 12500.
-		dst = appendDecodedPairs(dst, pairs, valMask, n)
-		for j := int64(n); j < adjusted; j++ {
-			dst = append(dst, '0')
+		total := int(adjusted)
+		pos := len(dst)
+		if cap(dst)-pos < total {
+			dst = slices.Grow(dst, total)
+		}
+		dst = dst[:pos+total]
+		out := dst[pos : pos+total]
+		writeDecodedPairs(out, pairs, valMask, n)
+		for j := n; j < total; j++ {
+			out[j] = '0'
 		}
 	case adjusted > 0 && adjusted < int64(n):
 		dst = appendDecodedPairsWithDot(dst, pairs, valMask, n, int(adjusted))
 	case adjusted <= 0 && adjusted >= -6:
-		dst = append(dst, '0', '.')
-		for j := int64(0); j < -adjusted; j++ {
-			dst = append(dst, '0')
+		zeros := int(-adjusted)
+		total := 2 + zeros + n
+		pos := len(dst)
+		if cap(dst)-pos < total {
+			dst = slices.Grow(dst, total)
 		}
-		dst = appendDecodedPairs(dst, pairs, valMask, n)
+		dst = dst[:pos+total]
+		out := dst[pos : pos+total]
+		out[0] = '0'
+		out[1] = '.'
+		for j := 0; j < zeros; j++ {
+			out[2+j] = '0'
+		}
+		writeDecodedPairs(out[2+zeros:], pairs, valMask, n)
 	default:
 		// Scientific notation keeps extreme exponents compact. The spelling is
 		// "0.<digits>e<adjusted>" rather than the more usual
 		// "<d0>.<rest>e<adjusted-1>" precisely so the exponent written out is
 		// adjusted itself: re-encoding "0.D" contributes a delta of zero, so no
 		// ±1 is needed, including at the machine-integer boundaries.
+		dst = slices.Grow(dst, 3+n+20)
 		dst = append(dst, '0', '.')
 		dst = appendDecodedPairs(dst, pairs, valMask, n)
 		dst = append(dst, 'e')
@@ -363,46 +443,76 @@ func decodeNumber(dst, key []byte, i int, mask byte) ([]byte, int, error) {
 }
 
 func appendDecodedPairs(dst, pairs []byte, valMask byte, n int) []byte {
+	pos := len(dst)
+	if cap(dst)-pos < n {
+		dst = slices.Grow(dst, n)
+	}
+	dst = dst[:pos+n]
+	writeDecodedPairs(dst[pos:pos+n], pairs, valMask, n)
+	return dst
+}
+
+func writeDecodedPairs(out, pairs []byte, valMask byte, n int) {
 	last := len(pairs) - 1
+	pos := 0
 	for k := 0; k < last; k++ {
 		d := base100Digits[(pairs[k]^valMask)-1]
-		dst = append(dst, d[0], d[1])
+		out[pos] = d[0]
+		out[pos+1] = d[1]
+		pos += 2
 	}
 	d := base100Digits[(pairs[last]^valMask)-1]
-	if n&1 == 1 {
-		return append(dst, d[0])
+	out[pos] = d[0]
+	if n&1 == 0 {
+		out[pos+1] = d[1]
 	}
-	return append(dst, d[0], d[1])
 }
 
 func appendDecodedPairsWithDot(dst, pairs []byte, valMask byte, n, dotAt int) []byte {
+	total := n + 1
+	start := len(dst)
+	if cap(dst)-start < total {
+		dst = slices.Grow(dst, total)
+	}
+	dst = dst[:start+total]
+	out := dst[start : start+total]
+
 	fullBefore := dotAt / 2
+	pos := 0
 	for k := 0; k < fullBefore; k++ {
 		d := base100Digits[(pairs[k]^valMask)-1]
-		dst = append(dst, d[0], d[1])
+		out[pos] = d[0]
+		out[pos+1] = d[1]
+		pos += 2
 	}
 	k := fullBefore
 	if dotAt&1 == 1 {
 		d := base100Digits[(pairs[k]^valMask)-1]
-		dst = append(dst, d[0], '.')
+		out[pos] = d[0]
+		out[pos+1] = '.'
+		pos += 2
 		if k*2+1 < n {
-			dst = append(dst, d[1])
+			out[pos] = d[1]
+			pos++
 		}
 		k++
 	} else {
-		dst = append(dst, '.')
+		out[pos] = '.'
+		pos++
 	}
 	last := len(pairs) - 1
 	for ; k < last; k++ {
 		d := base100Digits[(pairs[k]^valMask)-1]
-		dst = append(dst, d[0], d[1])
+		out[pos] = d[0]
+		out[pos+1] = d[1]
+		pos += 2
 	}
 	if k == last {
 		d := base100Digits[(pairs[last]^valMask)-1]
-		if n&1 == 1 {
-			return append(dst, d[0])
+		out[pos] = d[0]
+		if n&1 == 0 {
+			out[pos+1] = d[1]
 		}
-		return append(dst, d[0], d[1])
 	}
 	return dst
 }

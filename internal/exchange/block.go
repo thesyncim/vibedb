@@ -391,8 +391,9 @@ func (b *BlockBuilder) AppendRow(row []Cell) error {
 	limitBudget := uint64(b.maxBytes) - uint64(blockHeader) - uint64(b.rawPayloadBytes)
 	limitExceeded := rowDelta > limitBudget
 	for i := range row {
-		if row[i].Null {
-			if len(row[i].Bytes) != 0 {
+		cell := &row[i]
+		if cell.Null {
+			if len(cell.Bytes) != 0 {
 				return ErrBlockShape
 			}
 			continue
@@ -400,12 +401,18 @@ func (b *BlockBuilder) AppendRow(row []Cell) error {
 		if limitExceeded {
 			continue
 		}
-		vlen := uint64(len(row[i].Bytes))
+		vlen := uint64(len(cell.Bytes))
 		if vlen > limitBudget {
 			limitExceeded = true
 			continue
 		}
-		cellBytes := uint64(uvarintLen(vlen)) + vlen
+		var ulen uint64
+		if vlen < 0x80 {
+			ulen = 1
+		} else {
+			ulen = uint64(uvarintLen(vlen))
+		}
+		cellBytes := ulen + vlen
 		if cellBytes > limitBudget-rowDelta {
 			limitExceeded = true
 			continue
@@ -417,12 +424,13 @@ func (b *BlockBuilder) AppendRow(row []Cell) error {
 	}
 
 	maxPayload := int(b.maxBytes) - blockHeader
-	maxBitset := min((int(b.maxRows)+7)>>3, maxPayload)
 	byteIdx := int(b.rows >> 3)
 	bitMask := byte(1 << (b.rows & 7))
-	for i := range row {
-		cb := &b.cols[i]
-		if needNewBitsetByte {
+	cols := b.cols[:len(row)]
+	if needNewBitsetByte {
+		maxBitset := min((int(b.maxRows)+7)>>3, maxPayload)
+		for i := range cols {
+			cb := &cols[i]
 			if len(cb.bitset) < cap(cb.bitset) {
 				cb.bitset = cb.bitset[:len(cb.bitset)+1]
 				cb.bitset[byteIdx] = 0
@@ -430,14 +438,17 @@ func (b *BlockBuilder) AppendRow(row []Cell) error {
 				b.growColBitset(cb, maxBitset)
 			}
 		}
-		if row[i].Null {
+	}
+	for i := range row {
+		cell := &row[i]
+		if cell.Null {
 			continue
 		}
+		cb := &cols[i]
 		cb.bitset[byteIdx] |= bitMask
-		vlen := len(row[i].Bytes)
+		vlen := len(cell.Bytes)
 		if vlen < 0x80 {
-			if len(cb.lengths) < cap(cb.lengths) {
-				n := len(cb.lengths)
+			if n := len(cb.lengths); n < cap(cb.lengths) {
 				cb.lengths = cb.lengths[:n+1]
 				cb.lengths[n] = byte(vlen)
 			} else {
@@ -446,12 +457,11 @@ func (b *BlockBuilder) AppendRow(row []Cell) error {
 		} else {
 			b.appendColLengthUvarint(cb, uint64(vlen), maxPayload)
 		}
-		if len(cb.data)+vlen <= cap(cb.data) {
-			n := len(cb.data)
+		if n := len(cb.data); n+vlen <= cap(cb.data) {
 			cb.data = cb.data[:n+vlen]
-			copy(cb.data[n:], row[i].Bytes)
+			copy(cb.data[n:], cell.Bytes)
 		} else {
-			b.growColData(cb, row[i].Bytes, maxPayload)
+			b.growColData(cb, cell.Bytes, maxPayload)
 		}
 	}
 	b.rows++
@@ -514,37 +524,37 @@ func (b *BlockBuilder) Bytes() ([]byte, uint32) {
 		return b.out, b.rows
 	}
 
-	// LZ4-eligible path: stage contiguous columnar payload into a pooled
-	// scratch buffer. When b.out already has room for totalUncompressed,
-	// compress directly into b.out[20:] (eliminating the copy-back pass).
-	// Otherwise compress into pooled compBuf first so b.out is allocated to
-	// the exact compressed wire size instead of maxBytes.
-	state := lz4CompPool.Get().(*lz4CompState)
-	if cap(state.rawBuf) < b.rawPayloadBytes {
-		state.rawBuf = make([]byte, b.rawPayloadBytes, growBoundedCap(cap(state.rawBuf), b.rawPayloadBytes, int(MaxBatchBytes)))
-	}
-	raw := state.rawBuf[:b.rawPayloadBytes]
-	b.copyPayloadTo(raw)
-
-	// Only accept LZ4 when 4 (uncompressedLen) + compressedLen < len(raw).
+	// LZ4-eligible path.
+	// Only accept LZ4 when 4 (uncompressedLen) + compressedLen < rawPayloadBytes.
 	// Note blockHeader + 4 + maxComp == totalUncompressed.
+	state := lz4CompPool.Get().(*lz4CompState)
 	maxComp := b.rawPayloadBytes - 4
+	if cap(state.compBuf) < maxComp {
+		state.compBuf = make([]byte, maxComp, growBoundedCap(cap(state.compBuf), maxComp, int(MaxBatchBytes)))
+	}
+	dst := state.compBuf[:maxComp]
+
 	if cap(b.out) >= totalUncompressed {
+		// Stage directly into b.out[blockHeader:] so incompressible blocks
+		// finish with zero extra copy and never allocate state.rawBuf.
 		b.out = b.out[:totalUncompressed]
-		n, err := state.comp.CompressBlock(raw, b.out[blockHeader+4:totalUncompressed])
+		raw := b.out[blockHeader:totalUncompressed]
+		b.copyPayloadTo(raw)
+		n, err := state.comp.CompressBlock(raw, dst)
 		if err == nil && n > 0 && n < maxComp {
 			b.writeHeader(blockFlagLZ4)
 			binary.BigEndian.PutUint32(b.out[blockHeader:blockHeader+4], uint32(len(raw)))
+			copy(b.out[blockHeader+4:blockHeader+4+n], dst[:n])
 			b.out = b.out[:blockHeader+4+n]
 		} else {
 			b.writeHeader(0)
-			copy(b.out[blockHeader:totalUncompressed], raw)
 		}
 	} else {
-		if cap(state.compBuf) < maxComp {
-			state.compBuf = make([]byte, maxComp, growBoundedCap(cap(state.compBuf), maxComp, int(MaxBatchBytes)))
+		if cap(state.rawBuf) < b.rawPayloadBytes {
+			state.rawBuf = make([]byte, b.rawPayloadBytes, growBoundedCap(cap(state.rawBuf), b.rawPayloadBytes, int(MaxBatchBytes)))
 		}
-		dst := state.compBuf[:maxComp]
+		raw := state.rawBuf[:b.rawPayloadBytes]
+		b.copyPayloadTo(raw)
 		n, err := state.comp.CompressBlock(raw, dst)
 		if err == nil && n > 0 && n < maxComp {
 			wireLen := blockHeader + 4 + n
@@ -575,10 +585,17 @@ func (b *BlockBuilder) Bytes() ([]byte, uint32) {
 	return b.out, b.rows
 }
 
+const (
+	colFlagAllPresent uint8 = 1 << 0
+	colFlagAllNull    uint8 = 1 << 1
+	colFlagSmallLens  uint8 = 1 << 2
+)
+
 type colCursor struct {
 	bitsetOff uint32
 	lenOff    uint32
 	dataOff   uint32
+	flags     uint8
 }
 
 // BlockDecoder is a reusable, zero-allocation decoder for exchange blocks.
@@ -600,13 +617,14 @@ func (d *BlockDecoder) Open(data []byte) (Block, error) {
 // validation once; NextInto can then decode rows without error branches or
 // allocation. A Block value is single-consumer.
 type Block struct {
-	data       []byte
-	columns    uint32
-	rows       uint32
-	row        uint32
-	compressed bool
-	inlineCols [inlineBlockColumns]colCursor
-	extraCols  []colCursor
+	data             []byte
+	columns          uint32
+	rows             uint32
+	row              uint32
+	compressed       bool
+	allDenseSmallLen bool
+	inlineCols       [inlineBlockColumns]colCursor
+	extraCols        []colCursor
 }
 
 // OpenBlock validates data and returns a borrowed decoder. Uncompressed blocks
@@ -711,8 +729,10 @@ func openBlock(data []byte, dec *BlockDecoder) (Block, error) {
 	}
 
 	pos := 0
+	payloadLen := len(payload)
+	allDenseSmall := true
 	for c := range cols {
-		if len(payload)-pos < bitsetBytes {
+		if payloadLen-pos < bitsetBytes {
 			return Block{}, ErrBlockData
 		}
 		bitsetOff := pos
@@ -721,15 +741,41 @@ func openBlock(data []byte, dec *BlockDecoder) (Block, error) {
 			return Block{}, ErrBlockData
 		}
 		present := 0
-		for _, bb := range bitset {
-			present += bits.OnesCount8(bb)
+		bi := 0
+		for ; bi+8 <= bitsetBytes; bi += 8 {
+			present += bits.OnesCount64(binary.LittleEndian.Uint64(bitset[bi : bi+8]))
+		}
+		for ; bi < bitsetBytes; bi++ {
+			present += bits.OnesCount8(bitset[bi])
 		}
 		pos += bitsetBytes
 
 		lenOff := pos
 		var colDataBytes uint64
-		for range present {
-			if pos >= len(payload) {
+		allSmall := true
+		remCells := present
+		for remCells > 0 {
+			// SWAR 8-byte fast path: validate and sum 8 single-byte (<128) uvarint lengths at once.
+			if remCells >= 8 && pos+8 <= payloadLen {
+				for remCells >= 8 && pos+8 <= payloadLen {
+					w := binary.LittleEndian.Uint64(payload[pos : pos+8])
+					if w&0x8080808080808080 != 0 {
+						break
+					}
+					s := (w & 0x00FF00FF00FF00FF) + ((w >> 8) & 0x00FF00FF00FF00FF)
+					s = (s + (s >> 16)) & 0x0000FFFF0000FFFF
+					colDataBytes += (s + (s >> 32)) & 0xFFFF
+					pos += 8
+					remCells -= 8
+				}
+				if colDataBytes > uint64(payloadLen-pos) {
+					return Block{}, ErrBlockData
+				}
+				if remCells == 0 {
+					break
+				}
+			}
+			if pos >= payloadLen {
 				return Block{}, ErrBlockData
 			}
 			var v uint64
@@ -737,6 +783,7 @@ func openBlock(data []byte, dec *BlockDecoder) (Block, error) {
 				v = uint64(first)
 				pos++
 			} else {
+				allSmall = false
 				var n int
 				v, n = binary.Uvarint(payload[pos:])
 				if n <= 0 || (n > 1 && payload[pos+n-1] == 0) {
@@ -744,25 +791,40 @@ func openBlock(data []byte, dec *BlockDecoder) (Block, error) {
 				}
 				pos += n
 			}
-			rem := uint64(len(payload) - pos)
+			rem := uint64(payloadLen - pos)
 			if v > rem || colDataBytes > rem-v {
 				return Block{}, ErrBlockData
 			}
 			colDataBytes += v
+			remCells--
 		}
 
 		dataOff := pos
 		pos += int(colDataBytes)
+		var cflags uint8
+		if present == int(rows) {
+			cflags |= colFlagAllPresent
+		} else if present == 0 {
+			cflags |= colFlagAllNull
+		}
+		if allSmall {
+			cflags |= colFlagSmallLens
+		}
+		if cflags != colFlagAllPresent|colFlagSmallLens {
+			allDenseSmall = false
+		}
 		cols[c] = colCursor{
 			bitsetOff: uint32(bitsetOff),
 			lenOff:    uint32(lenOff),
 			dataOff:   uint32(dataOff),
+			flags:     cflags,
 		}
 	}
 
-	if pos != len(payload) {
+	if pos != payloadLen {
 		return Block{}, ErrBlockData
 	}
+	b.allDenseSmallLen = allDenseSmall
 	return b, nil
 }
 
@@ -802,16 +864,37 @@ func (b *Block) NextInto(row []Cell) bool {
 		cols = b.inlineCols[:b.columns]
 	}
 	payload := b.data
+	if b.allDenseSmallLen {
+		for i := range cols {
+			cur := &cols[i]
+			size := uint32(payload[cur.lenOff])
+			cur.lenOff++
+			end := cur.dataOff + size
+			row[i] = Cell{Bytes: payload[cur.dataOff:end:end]}
+			cur.dataOff = end
+		}
+		b.row++
+		return true
+	}
+
 	byteIdx := b.row >> 3
 	bitMask := byte(1 << (b.row & 7))
-	for i := range row {
+	for i := range cols {
 		cur := &cols[i]
-		if payload[cur.bitsetOff+byteIdx]&bitMask == 0 {
+		flags := cur.flags
+		if flags&colFlagAllNull != 0 {
+			row[i] = Cell{Null: true}
+			continue
+		}
+		if flags&colFlagAllPresent == 0 && payload[cur.bitsetOff+byteIdx]&bitMask == 0 {
 			row[i] = Cell{Null: true}
 			continue
 		}
 		var size uint32
-		if first := payload[cur.lenOff]; first < 0x80 {
+		if flags&colFlagSmallLens != 0 {
+			size = uint32(payload[cur.lenOff])
+			cur.lenOff++
+		} else if first := payload[cur.lenOff]; first < 0x80 {
 			size = uint32(first)
 			cur.lenOff++
 		} else {

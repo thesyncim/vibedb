@@ -29,7 +29,7 @@ type Manifest struct {
 	distribution DistributionName
 	version      RoutingVersion
 	shards       []Shard
-	starts       []KeyspacePoint // shards[i].Range.Start, retained for binary search
+	starts       []uint64 // big-endian decoded shards[i].Range.Start for fast binary search
 }
 
 // ShardMetadata is the immutable scalar identity of one manifest shard. It
@@ -114,7 +114,7 @@ func NewManifest(distribution DistributionName, version RoutingVersion, shards [
 	}
 
 	cp := make([]Shard, len(shards))
-	starts := make([]KeyspacePoint, len(shards))
+	starts := make([]uint64, len(shards))
 	for i := range shards {
 		cp[i] = shards[i]
 		cp[i].ID = ShardID(strings.Clone(string(shards[i].ID)))
@@ -122,7 +122,7 @@ func NewManifest(distribution DistributionName, version RoutingVersion, shards [
 		for j := range shards[i].Leaders {
 			cp[i].Leaders[j] = EndpointID(strings.Clone(string(shards[i].Leaders[j])))
 		}
-		starts[i] = shards[i].Range.Start
+		starts[i] = pointUint64(shards[i].Range.Start)
 	}
 	return &Manifest{
 		distribution: DistributionName(strings.Clone(string(distribution))),
@@ -196,9 +196,9 @@ func (m *Manifest) ReplaceShard(
 		shards[ordinal+index] = cloneManifestShard(replacements[index])
 	}
 	copy(shards[ordinal+len(replacements):], m.shards[ordinal+1:])
-	starts := make([]KeyspacePoint, len(shards))
+	starts := make([]uint64, len(shards))
 	for index := range shards {
-		starts[index] = shards[index].Range.Start
+		starts[index] = pointUint64(shards[index].Range.Start)
 	}
 	return &Manifest{
 		distribution: m.distribution, version: version,
@@ -360,16 +360,38 @@ func (m *Manifest) Equal(other *Manifest) bool {
 // p precedes every start. It is a closure-free binary search, O(log n) and
 // allocation-free.
 func (m *Manifest) searchStart(p KeyspacePoint) int {
-	lo, hi := 0, len(m.starts)
+	target := pointUint64(p)
+	starts := m.starts
+	lo, hi := 0, len(starts)
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if ComparePoints(m.starts[mid], p) <= 0 {
+		if starts[mid] <= target {
 			lo = mid + 1
 		} else {
 			hi = mid
 		}
 	}
 	return lo - 1
+}
+
+// searchEnd returns the lowest index whose range start is >= end, or
+// len(m.starts) when end is Max or exceeds all shard starts.
+func (m *Manifest) searchEnd(end KeyspaceEnd) int {
+	starts := m.starts
+	if end.Max {
+		return len(starts)
+	}
+	target := pointUint64(end.Point)
+	lo, hi := 0, len(starts)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if starts[mid] < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
 }
 
 // ResolvePoint returns the id of the shard owning p, in O(log shard_count) via
@@ -403,29 +425,59 @@ func (m *Manifest) ResolvePointTarget(p KeyspacePoint) (Target, bool) {
 	}, true
 }
 
+func (m *Manifest) rangeBounds(r KeyRange) (startIdx, endIdx int) {
+	startIdx = m.searchStart(r.Start)
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	endIdx = m.searchEnd(r.End)
+	for startIdx < endIdx && !pointBelowEnd(r.Start, m.shards[startIdx].Range.End) {
+		startIdx++
+	}
+	return startIdx, endIdx
+}
+
 // ResolveRange returns the ids of every shard overlapping r, in keyspace
-// order, in O(log shard_count + overlapping_shards): one binary search to the
-// first candidate followed by a forward walk that stops at the first shard
-// starting at or after r.End. ok is false when r is malformed.
+// order, in O(log shard_count + overlapping_shards). Two binary searches bound
+// the exact overlap window so the returned slice is allocated once at exact
+// capacity. ok is false when r is malformed.
 func (m *Manifest) ResolveRange(r KeyRange) ([]ShardID, bool) {
 	if !r.Valid() {
 		return nil, false
 	}
-	i := m.searchStart(r.Start)
-	if i < 0 {
-		i = 0
+	startIdx, endIdx := m.rangeBounds(r)
+	if startIdx >= endIdx {
+		return nil, true
 	}
-	var out []ShardID
-	for ; i < len(m.shards); i++ {
-		s := m.shards[i]
-		if !pointBelowEnd(s.Range.Start, r.End) {
-			break // shard starts at or after r.End: no further overlap
-		}
-		if pointBelowEnd(r.Start, s.Range.End) {
-			out = append(out, s.ID)
-		}
+	out := make([]ShardID, endIdx-startIdx)
+	shards := m.shards[startIdx:endIdx]
+	for k := range shards {
+		out[k] = shards[k].ID
 	}
 	return out, true
+}
+
+// ResolveRangeInto resolves r like [Manifest.ResolveRange], writing matching
+// shard IDs into dst[:0] with zero allocations when cap(dst) is sufficient.
+func (m *Manifest) ResolveRangeInto(r KeyRange, dst []ShardID) ([]ShardID, bool) {
+	if !r.Valid() {
+		return dst[:0], false
+	}
+	startIdx, endIdx := m.rangeBounds(r)
+	n := endIdx - startIdx
+	if n <= 0 {
+		return dst[:0], true
+	}
+	if cap(dst) < n {
+		dst = make([]ShardID, n)
+	} else {
+		dst = dst[:n]
+	}
+	shards := m.shards[startIdx:endIdx]
+	for k := range shards {
+		dst[k] = shards[k].ID
+	}
+	return dst, true
 }
 
 // ResolveDestinationSet unions point and range resolution into a deduplicated
@@ -434,43 +486,33 @@ func (m *Manifest) ResolveRange(r KeyRange) ([]ShardID, bool) {
 // Work is bounded by the destinations and the shards they touch, never a scan
 // of every shard.
 func (m *Manifest) ResolveDestinationSet(d DestinationSet) ([]ShardID, error) {
-	var idx []int
-	for _, p := range d.Points {
-		i := m.searchStart(p)
-		if i < 0 || !m.shards[i].Range.Contains(p) {
-			continue
-		}
-		idx = append(idx, i)
-	}
-	for _, r := range d.Ranges {
-		if !r.Valid() {
-			return nil, &DestinationError{Reason: "range start is not below its end"}
-		}
-		i := m.searchStart(r.Start)
-		if i < 0 {
-			i = 0
-		}
-		for ; i < len(m.shards); i++ {
-			if !pointBelowEnd(m.shards[i].Range.Start, r.End) {
-				break
-			}
-			if pointBelowEnd(r.Start, m.shards[i].Range.End) {
-				idx = append(idx, i)
-			}
-		}
-	}
-	if len(idx) == 0 {
-		return nil, nil
-	}
-	slices.Sort(idx)
-	out := make([]ShardID, 0, len(idx))
-	prev := -1
-	for _, i := range idx {
-		if i == prev {
-			continue
-		}
-		out = append(out, m.shards[i].ID)
-		prev = i
+	out, err := m.ResolveDestinationSetInto(d, nil)
+	if err != nil || len(out) == 0 {
+		return nil, err
 	}
 	return out, nil
+}
+
+// ResolveDestinationSetInto resolves d like [Manifest.ResolveDestinationSet],
+// appending deduplicated shard IDs into dst[:0]. Small destination sets stay
+// allocation-free when cap(dst) is sufficient.
+func (m *Manifest) ResolveDestinationSetInto(d DestinationSet, dst []ShardID) ([]ShardID, error) {
+	var stackIdx [32]int
+	idx, err := resolveShardIndices(m, d, stackIdx[:0])
+	if err != nil {
+		return dst[:0], err
+	}
+	n := len(idx)
+	if n == 0 {
+		return dst[:0], nil
+	}
+	if cap(dst) < n {
+		dst = make([]ShardID, n)
+	} else {
+		dst = dst[:n]
+	}
+	for k, i := range idx {
+		dst[k] = m.shards[i].ID
+	}
+	return dst, nil
 }

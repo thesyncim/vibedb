@@ -608,8 +608,16 @@ type Batch struct {
 
 	// Reusable codec scratch buffers to achieve 0 B/op, 0 allocs/op on warm decode.
 	scratch     []byte
-	dictRefs    []uint64
 	dictIndices []uint32
+}
+
+func (b *Batch) resizeDictIndices(rows int) []uint32 {
+	if cap(b.dictIndices) >= rows {
+		b.dictIndices = b.dictIndices[:rows]
+	} else {
+		b.dictIndices = make([]uint32, rows)
+	}
+	return b.dictIndices
 }
 
 var batchPool = sync.Pool{

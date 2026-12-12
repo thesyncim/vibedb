@@ -59,6 +59,52 @@ func isASCIIDigit(c byte) bool {
 	return c-'0' <= 9
 }
 
+// validNumberSpelling reports whether spelling is exactly one well-formed JSON
+// number literal without constructing a numberDecimal decomposition or
+// arbitrary-precision exponent weight.
+func validNumberSpelling(s string) bool {
+	n := len(s)
+	i := 0
+	if i < n && s[i] == '-' {
+		i++
+	}
+	if i >= n || !isASCIIDigit(s[i]) {
+		return false
+	}
+	if s[i] == '0' {
+		i++
+	} else {
+		i++
+		for i < n && isASCIIDigit(s[i]) {
+			i++
+		}
+	}
+	if i < n && s[i] == '.' {
+		i++
+		fracStart := i
+		for i < n && isASCIIDigit(s[i]) {
+			i++
+		}
+		if i == fracStart {
+			return false
+		}
+	}
+	if i < n && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < n && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expStart := i
+		for i < n && isASCIIDigit(s[i]) {
+			i++
+		}
+		if i == expStart {
+			return false
+		}
+	}
+	return i == n
+}
+
 // parseNumberSpelling validates that spelling is exactly one well-formed JSON
 // number literal and fills d with its canonical decomposition. d must be the
 // zero value on entry; on error d is left partially written and the caller

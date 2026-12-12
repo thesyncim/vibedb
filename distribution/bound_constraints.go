@@ -147,13 +147,26 @@ func (b *ConstraintBuilder) mergePredicate() {
 // proven bindable contradiction wins over an unbindable value, so a provably
 // empty ordinal still short-circuits to RouteEmpty.
 func (b *ConstraintBuilder) Domain() ValueDomain {
+	return b.DomainInto(nil)
+}
+
+// DomainInto reduces the accumulated predicates like [ConstraintBuilder.Domain]
+// while reusing dst when its capacity can hold the finite value set, avoiding
+// allocation on the hot path.
+func (b *ConstraintBuilder) DomainInto(dst []Scalar) ValueDomain {
 	if b.empty {
 		return EmptyDomain()
 	}
 	if b.unbindable || !b.haveFinite {
 		return UnknownDomain()
 	}
-	values := make([]Scalar, len(b.running.items))
+	n := len(b.running.items)
+	var values []Scalar
+	if cap(dst) >= n {
+		values = dst[:n]
+	} else {
+		values = make([]Scalar, n)
+	}
 	for i := range b.running.items {
 		values[i] = b.running.items[i].scalar
 	}
@@ -203,16 +216,13 @@ func (s *canonSet) add(codec TupleCodec, value Scalar) error {
 	return nil
 }
 
-// sortDedup orders items by canonical bytes and drops adjacent duplicates. A
-// set of one or zero items is already canonical and skips the sort, which keeps
-// the single-value route free of the sort closure allocation.
+// sortDedup orders items by canonical bytes and drops adjacent duplicates.
+// Uses a closure-free sort so multi-value domains never allocate a sort closure.
 func (s *canonSet) sortDedup() {
 	if len(s.items) <= 1 {
 		return
 	}
-	slices.SortFunc(s.items, func(a, b canonItem) int {
-		return bytes.Compare(s.arena[a.start:a.end], s.arena[b.start:b.end])
-	})
+	sortCanonItems(s.items, s.arena)
 	w := 1
 	for i := 1; i < len(s.items); i++ {
 		if !bytes.Equal(s.bytesAt(i), s.bytesAt(w-1)) {
@@ -221,6 +231,53 @@ func (s *canonSet) sortDedup() {
 		}
 	}
 	s.items = s.items[:w]
+}
+
+// sortCanonItems sorts items in ascending order of their canonical arena bytes
+// using insertion sort for small slices and heapsort otherwise (O(n log n)
+// worst case, guaranteed 0 allocations and 0 closures).
+func sortCanonItems(items []canonItem, arena []byte) {
+	n := len(items)
+	if n <= 16 {
+		for i := 1; i < n; i++ {
+			cur := items[i]
+			curB := arena[cur.start:cur.end]
+			j := i - 1
+			for j >= 0 && bytes.Compare(arena[items[j].start:items[j].end], curB) > 0 {
+				items[j+1] = items[j]
+				j--
+			}
+			items[j+1] = cur
+		}
+		return
+	}
+	// Build max-heap.
+	for i := n/2 - 1; i >= 0; i-- {
+		siftDownCanon(items, arena, i, n)
+	}
+	// Extract elements from heap.
+	for end := n - 1; end > 0; end-- {
+		items[0], items[end] = items[end], items[0]
+		siftDownCanon(items, arena, 0, end)
+	}
+}
+
+func siftDownCanon(items []canonItem, arena []byte, root, limit int) {
+	for {
+		child := 2*root + 1
+		if child >= limit {
+			return
+		}
+		if right := child + 1; right < limit &&
+			bytes.Compare(arena[items[child].start:items[child].end], arena[items[right].start:items[right].end]) < 0 {
+			child = right
+		}
+		if bytes.Compare(arena[items[root].start:items[root].end], arena[items[child].start:items[child].end]) >= 0 {
+			return
+		}
+		items[root], items[child] = items[child], items[root]
+		root = child
+	}
 }
 
 // intersect keeps only the items whose canonical bytes also appear in other.

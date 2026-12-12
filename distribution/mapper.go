@@ -1,6 +1,10 @@
 package distribution
 
-import "github.com/cespare/xxhash/v2"
+import (
+	"math/bits"
+
+	"github.com/cespare/xxhash/v2"
+)
 
 // MapperVersion identifies a mapper's frozen mapping revision. It is part of
 // placement identity.
@@ -34,15 +38,17 @@ func (s PrefixSet) Contains(prefixLen int) bool {
 // or 0 when none is supported. It is how the router picks the longest bound
 // leading prefix a mapper can map.
 func (s PrefixSet) LongestAtMost(max int) int {
+	if max <= 0 {
+		return 0
+	}
 	if max > 63 {
 		max = 63
 	}
-	for l := max; l >= 1; l-- {
-		if s&(1<<uint(l)) != 0 {
-			return l
-		}
+	masked := uint64(s) & ((^uint64(0) >> uint(63-max)) &^ 1)
+	if masked == 0 {
+		return 0
 	}
-	return 0
+	return bits.Len64(masked) - 1
 }
 
 // Mapper maps an ordered leading prefix of typed shard-key values to explicit

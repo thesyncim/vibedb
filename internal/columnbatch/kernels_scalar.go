@@ -1,6 +1,10 @@
 package columnbatch
 
-import "math"
+import (
+	"encoding/binary"
+	"math"
+	"math/bits"
+)
 
 func addInt64Checked(a, b int64) (int64, bool) {
 	sum := a + b
@@ -536,4 +540,277 @@ func hashInt64DenseScalar(vals []int64, hashesOut []uint64) {
 	for i, v := range vals {
 		hashesOut[i] = mixHash64(hashesOut[i], uint64(v))
 	}
+}
+
+func fillSeqUint16Scalar(n int, selOut []uint16) []uint16 {
+	var dst []uint16
+	if cap(selOut) >= n {
+		dst = selOut[:n]
+	} else {
+		dst = make([]uint16, n)
+	}
+	for i := 0; i < n; i++ {
+		dst[i] = uint16(i)
+	}
+	return dst
+}
+
+func filterBitsetDenseScalar(words []uint64, rows int, invertBits bool, selOut []uint16) []uint16 {
+	if rows == 0 {
+		return selOut[:0]
+	}
+	var dst []uint16
+	if cap(selOut) >= rows {
+		dst = selOut[:rows]
+	} else {
+		dst = make([]uint16, rows)
+	}
+	pos := 0
+	fullWords := rows >> 6
+	for w := 0; w < fullWords; w++ {
+		word := words[w]
+		if invertBits {
+			word = ^word
+		}
+		if word == 0 {
+			continue
+		}
+		base := uint16(w << 6)
+		if word == ^uint64(0) {
+			d := dst[pos : pos+64 : pos+64]
+			for k := uint16(0); k < 64; k++ {
+				d[k] = base + k
+			}
+			pos += 64
+			continue
+		}
+		for word != 0 {
+			tz := uint16(bits.TrailingZeros64(word))
+			dst[pos] = base + tz
+			pos++
+			word &= word - 1
+		}
+	}
+	if rem := rows & 63; rem != 0 {
+		word := words[fullWords]
+		if invertBits {
+			word = ^word
+		}
+		word &= (uint64(1) << uint(rem)) - 1
+		base := uint16(fullWords << 6)
+		for word != 0 {
+			tz := uint16(bits.TrailingZeros64(word))
+			dst[pos] = base + tz
+			pos++
+			word &= word - 1
+		}
+	}
+	return dst[:pos]
+}
+
+func filterDictCodeSingleDenseScalar(col *Column, code uint32, selOut []uint16) []uint16 {
+	codes := col.DictCodes[:col.Rows]
+	n := len(codes)
+	if n == 0 {
+		return selOut[:0]
+	}
+	var dst []uint16
+	if cap(selOut) >= n {
+		dst = selOut[:n]
+	} else {
+		dst = make([]uint16, n)
+	}
+	pos := 0
+	if !col.hasNulls {
+		for i, c := range codes {
+			if c == code {
+				dst[pos] = uint16(i)
+				pos++
+			}
+		}
+		return dst[:pos]
+	}
+	nulls := col.Nulls
+	for i, c := range codes {
+		if c == code && (nulls[i>>6]>>(uint(i)&63))&1 == 0 {
+			dst[pos] = uint16(i)
+			pos++
+		}
+	}
+	return dst[:pos]
+}
+
+func filterDictCodeDualDenseScalar(col *Column, c0, c1 uint32, selOut []uint16) []uint16 {
+	codes := col.DictCodes[:col.Rows]
+	n := len(codes)
+	if n == 0 {
+		return selOut[:0]
+	}
+	var dst []uint16
+	if cap(selOut) >= n {
+		dst = selOut[:n]
+	} else {
+		dst = make([]uint16, n)
+	}
+	pos := 0
+	if !col.hasNulls {
+		for i, c := range codes {
+			if c == c0 || c == c1 {
+				dst[pos] = uint16(i)
+				pos++
+			}
+		}
+		return dst[:pos]
+	}
+	nulls := col.Nulls
+	for i, c := range codes {
+		if (c == c0 || c == c1) && (nulls[i>>6]>>(uint(i)&63))&1 == 0 {
+			dst[pos] = uint16(i)
+			pos++
+		}
+	}
+	return dst[:pos]
+}
+
+func analyzeInt64StatsDenseScalar(vals []int64) (minV, maxV, deltaMin, deltaMax int64, runs int) {
+	if len(vals) == 0 {
+		return 0, 0, 0, 0, 0
+	}
+	if len(vals) == 1 {
+		return vals[0], vals[0], 0, 0, 1
+	}
+	v0, v1 := vals[0], vals[1]
+	minV, maxV = v0, v0
+	if v1 < minV {
+		minV = v1
+	} else if v1 > maxV {
+		maxV = v1
+	}
+	d0 := int64(uint64(v1) - uint64(v0))
+	deltaMin, deltaMax = d0, d0
+	runs = 1
+	if v1 != v0 {
+		runs = 2
+	}
+	prev := v1
+	for _, v := range vals[2:] {
+		if v < minV {
+			minV = v
+		} else if v > maxV {
+			maxV = v
+		}
+		d := int64(uint64(v) - uint64(prev))
+		if d < deltaMin {
+			deltaMin = d
+		} else if d > deltaMax {
+			deltaMax = d
+		}
+		if v != prev {
+			runs++
+			prev = v
+		}
+	}
+	return minV, maxV, deltaMin, deltaMax, runs
+}
+
+func unpackFORInt64BW8Scalar(dst []int64, packed []byte, baseU uint64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	for i, b := range packed[:n] {
+		dst[i] = int64(baseU + uint64(b))
+	}
+}
+
+func unpackFORInt64BW16Scalar(dst []int64, packed []byte, baseU uint64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = packed[n*2-1]
+	for i := range dst {
+		dst[i] = int64(baseU + uint64(binary.LittleEndian.Uint16(packed[i*2:i*2+2])))
+	}
+}
+
+func unpackFORInt64BW32Scalar(dst []int64, packed []byte, baseU uint64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = packed[n*4-1]
+	for i := range dst {
+		dst[i] = int64(baseU + uint64(binary.LittleEndian.Uint32(packed[i*4:i*4+4])))
+	}
+}
+
+func unpackUint32BW4Scalar(dst []uint32, packed []byte) {
+	n := len(dst)
+	fullBytes := n >> 1
+	if fullBytes > 0 {
+		_ = packed[fullBytes-1]
+		for bi := 0; bi < fullBytes; bi++ {
+			b := uint32(packed[bi])
+			j := bi << 1
+			d := dst[j : j+2 : j+2]
+			d[0] = b & 0x0f
+			d[1] = b >> 4
+		}
+	}
+	if n&1 != 0 {
+		dst[n-1] = uint32(packed[fullBytes] & 0x0f)
+	}
+}
+
+func unpackUint32BW8Scalar(dst []uint32, packed []byte) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	p := packed[:n]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		d := dst[i : i+4 : i+4]
+		s := p[i : i+4 : i+4]
+		d[0] = uint32(s[0])
+		d[1] = uint32(s[1])
+		d[2] = uint32(s[2])
+		d[3] = uint32(s[3])
+	}
+	for ; i < n; i++ {
+		dst[i] = uint32(p[i])
+	}
+}
+
+func unpackUint32BW16Scalar(dst []uint32, packed []byte) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = packed[n*2-1]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		d := dst[i : i+4 : i+4]
+		s := packed[i*2 : i*2+8 : i*2+8]
+		d[0] = uint32(binary.LittleEndian.Uint16(s[0:2]))
+		d[1] = uint32(binary.LittleEndian.Uint16(s[2:4]))
+		d[2] = uint32(binary.LittleEndian.Uint16(s[4:6]))
+		d[3] = uint32(binary.LittleEndian.Uint16(s[6:8]))
+	}
+	for ; i < n; i++ {
+		dst[i] = uint32(binary.LittleEndian.Uint16(packed[i*2 : i*2+2]))
+	}
+}
+
+func maxUint32SliceScalar(vals []uint32) uint32 {
+	var mx uint32
+	for _, v := range vals {
+		if v > mx {
+			mx = v
+		}
+	}
+	return mx
 }

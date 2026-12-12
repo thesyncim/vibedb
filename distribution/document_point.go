@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
-	"github.com/thesyncim/vibejson/x/byteview"
+
+	"github.com/thesyncim/vibedb/internal/orderedkey"
 )
 
 // ErrDocumentPoint reports a document that cannot produce the complete,
@@ -29,9 +31,11 @@ var documentPointProgramDomain = []byte("vibedb/document-point-program\x00")
 // storage. One workspace may be reused serially; it must not be shared by
 // concurrent calls.
 type DocumentPointWorkspace struct {
-	entries []vibejson.IndexEntry
-	text    []byte
-	scalars [KeyspaceWidth]Scalar
+	entries    []vibejson.IndexEntry
+	text       []byte
+	encoded    []byte
+	encodedBuf [256]byte
+	scalars    [KeyspaceWidth]Scalar
 }
 
 // CompileDocumentPointProgram compiles one complete ordered placement tuple.
@@ -114,9 +118,12 @@ func (p *DocumentPointProgram) Point(
 		return KeyspacePoint{}, fmt.Errorf("%w: invalid JSON: %v", ErrDocumentPoint, err)
 	}
 	root := index.Root()
-	workspace.text = workspace.text[:0]
-	scalars := workspace.scalars[:len(p.pointers)]
-	defer workspace.releaseScalars()
+	var enc []byte
+	if cap(workspace.encoded) >= len(workspace.encodedBuf) {
+		enc = workspace.encoded[:0]
+	} else {
+		enc = workspace.encodedBuf[:0]
+	}
 	for ordinal, pointer := range p.pointers {
 		node, found, pointerErr := root.PointerCompiled(pointer)
 		if pointerErr != nil {
@@ -132,21 +139,20 @@ func (p *DocumentPointProgram) Point(
 		switch node.Kind() {
 		case jsondoc.String:
 			if text, ok := node.StringBytes(); ok {
-				scalars[ordinal] = NewString(byteview.String(text))
+				enc = appendStringScalarBytes(enc, text)
 				continue
 			}
 			if cap(workspace.text) < len(document) {
 				workspace.text = make([]byte, 0, len(document))
 			}
-			start := len(workspace.text)
 			var ok bool
-			workspace.text, ok = node.AppendText(workspace.text)
+			workspace.text, ok = node.AppendText(workspace.text[:0])
 			if !ok {
 				return KeyspacePoint{}, fmt.Errorf(
 					"%w: column %d has an invalid string", ErrDocumentPoint, ordinal,
 				)
 			}
-			scalars[ordinal] = NewString(byteview.String(workspace.text[start:]))
+			enc = appendStringScalarBytes(enc, workspace.text)
 		case jsondoc.Number:
 			number, ok := node.NumberBytes()
 			if !ok {
@@ -154,20 +160,26 @@ func (p *DocumentPointProgram) Point(
 					"%w: column %d has an invalid number", ErrDocumentPoint, ordinal,
 				)
 			}
-			scalar, numberErr := NewNumber(byteview.String(number))
-			if numberErr != nil {
+			var numOK bool
+			enc, numOK = orderedkey.AppendNumber(enc, number, orderedkey.Ascending)
+			if !numOK {
 				return KeyspacePoint{}, fmt.Errorf(
-					"%w: column %d: %v", ErrDocumentPoint, ordinal, numberErr,
+					"%w: column %d: %v", ErrDocumentPoint, ordinal, &InvalidNumberError{Spelling: string(number)},
 				)
 			}
-			scalars[ordinal] = scalar
 		default:
 			return KeyspacePoint{}, fmt.Errorf(
 				"%w: column %d is not a string or number", ErrDocumentPoint, ordinal,
 			)
 		}
 	}
-	return p.mapper.PointFor(scalars)
+	if cap(enc) <= 64<<10 {
+		workspace.encoded = enc[:0]
+	} else {
+		workspace.encoded = workspace.encodedBuf[:0]
+	}
+	_, point, _ := VirtualBucketForHash(xxhash.Sum64(enc), p.mapper.bucketBits)
+	return point, nil
 }
 
 func (workspace *DocumentPointWorkspace) releaseScalars() {
