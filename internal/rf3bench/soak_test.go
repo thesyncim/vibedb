@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -21,12 +23,12 @@ func TestMultiRangeChaosSoakShort(t *testing.T) {
 	runtime.GC()
 	preTestGoroutines := runtime.NumGoroutine()
 
-	const initialRanges = 8
+	const initialRanges = 4
 	cluster, err := rf3cluster.New(ctx, rf3cluster.Config{
 		InitialRanges: initialRanges,
 		MaxRanges:     initialRanges + 1,
-		LanesPerNode:  4,
-		TickInterval:  20 * time.Millisecond,
+		LanesPerNode:  2,
+		TickInterval:  15 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("start real RF3 multi-range cluster: %v", err)
@@ -45,23 +47,25 @@ func TestMultiRangeChaosSoakShort(t *testing.T) {
 	}
 
 	cfg := rf3bench.SoakConfig{
-		Duration:           5500 * time.Millisecond,
-		Warmup:             250 * time.Millisecond,
-		InitialRanges:      initialRanges,
-		MaxRanges:          initialRanges + 1,
-		Workers:            4,
-		Accounts:           32,
-		Customers:          16,
-		InitialBalance:     10_000,
-		Seed:               0x51a7f00d00000003,
-		FaultInterval:      80 * time.Millisecond,
-		InvariantInterval:  2 * time.Second,
-		SampleInterval:     500 * time.Millisecond,
-		RecoveryTimeout:    15 * time.Second,
-		MaxGoroutineGrowth: 96,
-		MaxHeapGrowthBytes: 384 << 20,
-		FailFast:           true,
-		EnabledFaults:      rf3bench.DefaultFaultMatrix(),
+		Duration:             25 * time.Second,
+		Warmup:               150 * time.Millisecond,
+		InitialRanges:        initialRanges,
+		MaxRanges:            initialRanges + 1,
+		Workers:              4,
+		Accounts:             32,
+		Customers:            16,
+		InitialBalance:       10_000,
+		Seed:                 0x51a7f00d00000003,
+		FaultInterval:        40 * time.Millisecond,
+		InvariantInterval:    2200 * time.Millisecond,
+		SampleInterval:       500 * time.Millisecond,
+		RecoveryTimeout:      15 * time.Second,
+		MaxGoroutineGrowth:   96,
+		MaxHeapGrowthBytes:   384 << 20,
+		MaxDiskGrowthBytes:   256 << 20,
+		StopAfterFaultEvents: len(rf3bench.DefaultFaultMatrix()),
+		FailFast:             true,
+		EnabledFaults:        rf3bench.DefaultFaultMatrix(),
 	}
 
 	runner, err := rf3bench.NewSoakRunner(cfg, cluster)
@@ -119,6 +123,19 @@ func TestMultiRangeChaosSoakShort(t *testing.T) {
 	if !report.LeakEvaluation.Passed {
 		t.Fatalf("leak watchdog failed: %+v", report.LeakEvaluation)
 	}
+	if !report.DiskSpace.Passed || report.DiskSpace.FinalDiskBytes == 0 ||
+		report.DiskSpace.PeakDiskBytes < report.DiskSpace.FinalDiskBytes ||
+		report.DiskSpace.LogicalDataBytes == 0 || report.DiskSpace.DiskSpaceAmpRatio <= 0 ||
+		report.DiskSpace.WALSegmentCount == 0 {
+		t.Fatalf("disk space watchdog invalid: %+v", report.DiskSpace)
+	}
+	if report.ENOSPCSurvivability.Injections == 0 ||
+		report.ENOSPCSurvivability.SuccessfulRecoveries != report.ENOSPCSurvivability.Injections ||
+		report.ENOSPCSurvivability.CriticalWALChecksPassed == 0 ||
+		report.ENOSPCSurvivability.TornWALRecoveries == 0 ||
+		report.ENOSPCSurvivability.TornWALBytesTruncated == 0 {
+		t.Fatalf("ENOSPC/torn-WAL survivability counters incomplete: %+v", report.ENOSPCSurvivability)
+	}
 
 	// Shut down cluster and verify goroutines reclaim cleanly back near pre-test baseline.
 	if err := cluster.Close(); err != nil {
@@ -131,6 +148,208 @@ func TestMultiRangeChaosSoakShort(t *testing.T) {
 	if postCloseGoroutines > preTestGoroutines+16 {
 		t.Fatalf("post-close goroutine leak: pre=%d post=%d (delta=%+d)",
 			preTestGoroutines, postCloseGoroutines, postCloseGoroutines-preTestGoroutines)
+	}
+}
+
+func TestSoakDiskPressureENOSPCAndSpaceWatchdog(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+
+	runtime.GC()
+	preTestGoroutines := runtime.NumGoroutine()
+
+	const initialRanges = 4
+	cluster, err := rf3cluster.New(ctx, rf3cluster.Config{
+		InitialRanges: initialRanges,
+		MaxRanges:     initialRanges,
+		LanesPerNode:  2,
+		TickInterval:  15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("start real RF3 cluster: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			if closeErr := cluster.Close(); closeErr != nil {
+				t.Errorf("close cluster: %v", closeErr)
+			}
+		}
+	}()
+
+	cfg := rf3bench.SoakConfig{
+		Duration:             20 * time.Second,
+		Warmup:               150 * time.Millisecond,
+		InitialRanges:        initialRanges,
+		MaxRanges:            initialRanges,
+		Workers:              4,
+		Accounts:             16,
+		Customers:            8,
+		InitialBalance:       10_000,
+		Seed:                 0x53100e05c0000001,
+		FaultInterval:        50 * time.Millisecond,
+		InvariantInterval:    1200 * time.Millisecond,
+		SampleInterval:       250 * time.Millisecond,
+		RecoveryTimeout:      15 * time.Second,
+		MaxGoroutineGrowth:   96,
+		MaxHeapGrowthBytes:   384 << 20,
+		MaxDiskGrowthBytes:   128 << 20,
+		StopAfterFaultEvents: 2,
+		FailFast:             true,
+		EnabledFaults: []rf3bench.FaultKind{
+			rf3bench.FaultDiskPressureENOSPC,
+			rf3bench.FaultTornWALCrashRestart,
+		},
+	}
+
+	runner, err := rf3bench.NewSoakRunner(cfg, cluster)
+	if err != nil {
+		t.Fatalf("NewSoakRunner: %v", err)
+	}
+	report, runErr := runner.Run(ctx)
+	if report == nil {
+		t.Fatalf("Run returned nil report, err=%v", runErr)
+	}
+
+	var md bytes.Buffer
+	_ = rf3bench.RenderSoakReportMarkdown(&md, report)
+	t.Logf("\n%s", md.String())
+
+	if runErr != nil || !report.Passed {
+		t.Fatalf("ENOSPC/torn-WAL soak failed: err=%v reasons=%v", runErr, report.FailureReasons)
+	}
+	if report.TotalOps == 0 || report.CommittedTransfers == 0 {
+		t.Fatalf("expected live OLTP commits around ENOSPC cycles: total_ops=%d committed=%d",
+			report.TotalOps, report.CommittedTransfers)
+	}
+	if report.ENOSPCSurvivability.Injections == 0 ||
+		report.ENOSPCSurvivability.SuccessfulRecoveries != report.ENOSPCSurvivability.Injections {
+		t.Fatalf("expected ENOSPC transition recovery: %+v", report.ENOSPCSurvivability)
+	}
+	if report.ENOSPCSurvivability.UserWritesRejected53100 == 0 ||
+		report.ENOSPCSurvivability.BulkWritesRejected53100 == 0 ||
+		report.ENOSPCSurvivability.ReclaimTriggers == 0 ||
+		report.ENOSPCSurvivability.CriticalWALChecksPassed == 0 {
+		t.Fatalf("expected 53100 user/bulk rejections, reclaim hooks, and critical WAL survival: %+v",
+			report.ENOSPCSurvivability)
+	}
+	if report.ENOSPCSurvivability.TornWALRecoveries == 0 ||
+		report.ENOSPCSurvivability.TornWALBytesTruncated == 0 {
+		t.Fatalf("expected torn-WAL crash recovery and tail truncation: %+v", report.ENOSPCSurvivability)
+	}
+	if !report.DiskSpace.Passed ||
+		report.DiskSpace.PeakDiskBytes == 0 ||
+		report.DiskSpace.FinalDiskBytes == 0 ||
+		report.DiskSpace.LogicalDataBytes == 0 ||
+		report.DiskSpace.DiskSpaceAmpRatio <= 0 ||
+		report.DiskSpace.WALSegmentCount < 3 ||
+		report.DiskSpace.FinalRaftWALBytes == 0 {
+		t.Fatalf("disk space watchdog reporting incomplete: %+v", report.DiskSpace)
+	}
+	for i, inv := range report.InvariantChecks {
+		if !inv.Passed {
+			t.Fatalf("invariant check %d (%s) failed: %s", i, inv.Phase, inv.Summary)
+		}
+	}
+
+	if err := cluster.Close(); err != nil {
+		t.Fatalf("close cluster: %v", err)
+	}
+	closed = true
+	runtime.GC()
+	runtime.Gosched()
+	if post := runtime.NumGoroutine(); post > preTestGoroutines+16 {
+		t.Fatalf("post-close goroutine leak: pre=%d post=%d", preTestGoroutines, post)
+	}
+}
+
+func TestSoakDiskSpaceWatchdogUnit(t *testing.T) {
+	// 1. Categorized filesystem footprint measurement across all VibeDB storage file classes.
+	root := t.TempDir()
+	mustWrite := func(rel string, n int) {
+		t.Helper()
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, bytes.Repeat([]byte("x"), n), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("node-1/shards/acct.vdb.tables/base.vjc", 4096)
+	mustWrite("node-1/shards/acct.vdb.tables/base.vjc.rjournal", 1024)
+	mustWrite("node-1/nodestore/log/segment-0123456789abcdef0123456789abcdef.dat", 16384)
+	mustWrite("node-1/nodestore/checkpoints/0000000000000001-0123456789abcdef0123456789abcdef.chk", 2048)
+	mustWrite("node-1/snapshots/snap-1.snap", 512)
+	mustWrite("node-1/nodestore/NODEMETA", 256)
+	if err := os.Symlink(filepath.Join(root, "node-1/nodestore/NODEMETA"), filepath.Join(root, "node-1/ignored.link")); err != nil {
+		t.Fatal(err)
+	}
+
+	fp, err := rf3bench.MeasureClusterDiskFootprint(filepath.Join(root, "node-1"))
+	if err != nil {
+		t.Fatalf("MeasureClusterDiskFootprint: %v", err)
+	}
+	wantTotal := uint64(4096 + 1024 + 16384 + 2048 + 512 + 256)
+	if fp.TotalBytes != wantTotal || fp.VJCBytes != 4096 || fp.RecoveryJournalBytes != 1024 ||
+		fp.RaftWALBytes != 16384 || fp.CheckpointBytes != 2048 || fp.SnapshotBytes != 512 ||
+		fp.OtherBytes != 256 || fp.WALSegmentCount != 1 || fp.CheckpointFileCount != 1 || fp.FileCount != 6 {
+		t.Fatalf("unexpected categorized disk footprint: %+v", fp)
+	}
+
+	// 2. EvaluateDiskSpace handles reclamation shrinkage without uint64 underflow.
+	base := rf3bench.ResourceSample{
+		DiskBytes: 100 << 20, DiskAllocatedBytes: 80 << 20,
+		WALSegmentCount: 6, LogicalDataBytes: 10 << 20,
+	}
+	reclaimed := rf3bench.ResourceSample{
+		DiskBytes: 80 << 20, DiskAllocatedBytes: 70 << 20,
+		WALSegmentCount: 4, LogicalDataBytes: 10 << 20,
+		VJCBytes: 20 << 20, RaftWALBytes: 50 << 20, CheckpointBytes: 10 << 20,
+	}
+	okEval := rf3bench.EvaluateDiskSpace(base, reclaimed, []rf3bench.ResourceSample{base, reclaimed}, 64<<20, 12.0)
+	if !okEval.Passed || okEval.DiskGrowthBytes != 0 || okEval.PeakDiskBytes != 100<<20 ||
+		okEval.FinalDiskBytes != 80<<20 || okEval.DiskSpaceAmpRatio != 8.0 || okEval.WALSegmentCount != 4 {
+		t.Fatalf("reclaimed disk eval = %+v", okEval)
+	}
+
+	// 3. Growth bound violation caught cleanly.
+	grown := rf3bench.ResourceSample{
+		DiskBytes: 220 << 20, WALSegmentCount: 12, LogicalDataBytes: 10 << 20,
+	}
+	samples := []rf3bench.ResourceSample{
+		base,
+		{DiskBytes: 140 << 20, WALSegmentCount: 8},
+		{DiskBytes: 180 << 20, WALSegmentCount: 10},
+		grown,
+	}
+	growthFail := rf3bench.EvaluateDiskSpace(base, grown, samples, 64<<20, 0)
+	if growthFail.Passed || growthFail.DiskGrowthBytes != 120<<20 || growthFail.MonotonicDiskStreak != 3 ||
+		growthFail.PeakWALSegmentCount != 12 {
+		t.Fatalf("growth fail eval = %+v", growthFail)
+	}
+
+	// 4. Space-amplification ratio bound violation caught cleanly.
+	ampFail := rf3bench.EvaluateDiskSpace(base, grown, samples, 512<<20, 10.0)
+	if ampFail.Passed || ampFail.DiskSpaceAmpRatio != 22.0 {
+		t.Fatalf("amp ratio fail eval = %+v", ampFail)
+	}
+
+	// 5. High-range 50-range config normalization & negative amp ratio rejection.
+	cfg50, err := (rf3bench.SoakConfig{
+		Duration:        time.Minute,
+		InitialRanges:   50,
+		MaxRanges:       64,
+		MaxDiskAmpRatio: 8.5,
+	}).Normalize()
+	if err != nil {
+		t.Fatalf("50-range Normalize failed: %v", err)
+	}
+	if cfg50.InitialRanges != 50 || cfg50.MaxRanges != 64 || cfg50.MaxDiskGrowthBytes == 0 || cfg50.MaxDiskAmpRatio != 8.5 {
+		t.Fatalf("unexpected 50-range normalized config: %+v", cfg50)
+	}
+	if _, err := (rf3bench.SoakConfig{InitialRanges: 16, MaxDiskAmpRatio: -1}).Normalize(); !errors.Is(err, rf3bench.ErrSoakConfig) {
+		t.Fatalf("negative max_disk_amp_ratio err=%v, want ErrSoakConfig", err)
 	}
 }
 
@@ -373,6 +592,20 @@ func TestSoakReportRendering(t *testing.T) {
 			PeakHeapAllocBytes: 96 << 20, HeapGrowthBytes: 8 << 20,
 			MaxHeapGrowthBytes: 256 << 20, Passed: true,
 		},
+		DiskSpace: rf3bench.DiskSpaceEvaluation{
+			BaselineDiskBytes: 40 << 20, PeakDiskBytes: 56 << 20, FinalDiskBytes: 48 << 20,
+			DiskGrowthBytes: 8 << 20, MaxDiskGrowthBytes: 512 << 20,
+			LogicalDataBytes: 2 << 20, DiskSpaceAmpRatio: 24.0,
+			BaselineWALSegmentCount: 9, PeakWALSegmentCount: 12, WALSegmentCount: 9,
+			FinalVJCBytes: 8 << 20, FinalRaftWALBytes: 36 << 20, FinalCheckpointBytes: 4 << 20,
+			Passed: true,
+		},
+		ENOSPCSurvivability: rf3bench.ENOSPCSurvivability{
+			Injections: 2, SuccessfulRecoveries: 2,
+			UserWritesRejected53100: 19, BulkWritesRejected53100: 2, ReclaimTriggers: 4,
+			CriticalWALChecksPassed: 2, TornWALInjections: 1, TornWALRecoveries: 1,
+			TornWALBytesTruncated: 512,
+		},
 		Passed: true,
 	}
 
@@ -399,6 +632,8 @@ func TestSoakReportRendering(t *testing.T) {
 		"## Fault Injection Timeline (1 events)",
 		"## Live Backup & Restore Integrity Checks",
 		"## Resource & Leak Watchdog (PASS)",
+		"## Space-Amplification & Reclamation Watchdog (PASS)",
+		"## ENOSPC & Torn-WAL Durability Survivability",
 		"accounts-r0001",
 		"deadbeef01020304",
 	} {

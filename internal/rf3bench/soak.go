@@ -20,6 +20,7 @@ const (
 	DefaultSoakRecoveryTimeout    = 20 * time.Second
 	DefaultSoakMaxGoroutineGrowth = 64
 	DefaultSoakMaxHeapGrowthBytes = uint64(256 << 20)
+	DefaultSoakMaxDiskGrowthBytes = uint64(512 << 20)
 )
 
 var (
@@ -29,6 +30,8 @@ var (
 	ErrSoakInvariantViolation = errors.New("rf3bench: soak invariant violation")
 	// ErrSoakLeakDetected reports unbounded goroutine or heap growth past configured bounds.
 	ErrSoakLeakDetected = errors.New("rf3bench: soak resource leak detected")
+	// ErrSoakSpaceBoundExceeded reports on-disk growth or space-amplification past configured bounds.
+	ErrSoakSpaceBoundExceeded = errors.New("rf3bench: soak disk space bound exceeded")
 	// ErrSoakRecoveryTimeout reports that the cluster failed to regain quorum/liveness within RecoveryTimeout.
 	ErrSoakRecoveryTimeout = errors.New("rf3bench: soak cluster recovery timeout")
 )
@@ -52,7 +55,10 @@ type SoakConfig struct {
 	RecoveryTimeout    time.Duration `json:"recovery_timeout"`
 	MaxGoroutineGrowth int           `json:"max_goroutine_growth"`
 	MaxHeapGrowthBytes uint64        `json:"max_heap_growth_bytes"`
-	FailFast           bool          `json:"fail_fast"`
+	MaxDiskGrowthBytes   uint64        `json:"max_disk_growth_bytes"`
+	MaxDiskAmpRatio      float64       `json:"max_disk_amp_ratio,omitempty"`
+	StopAfterFaultEvents int           `json:"stop_after_fault_events,omitempty"`
+	FailFast             bool          `json:"fail_fast"`
 	EnabledFaults      []FaultKind   `json:"enabled_faults"`
 }
 
@@ -76,6 +82,7 @@ func DefaultSoakConfig() SoakConfig {
 		RecoveryTimeout:    DefaultSoakRecoveryTimeout,
 		MaxGoroutineGrowth: DefaultSoakMaxGoroutineGrowth,
 		MaxHeapGrowthBytes: DefaultSoakMaxHeapGrowthBytes,
+		MaxDiskGrowthBytes: DefaultSoakMaxDiskGrowthBytes,
 		FailFast:           true,
 		EnabledFaults:      DefaultFaultMatrix(),
 	}
@@ -153,6 +160,15 @@ func (cfg SoakConfig) Normalize() (SoakConfig, error) {
 	if cfg.MaxHeapGrowthBytes == 0 {
 		cfg.MaxHeapGrowthBytes = DefaultSoakMaxHeapGrowthBytes
 	}
+	if cfg.MaxDiskGrowthBytes == 0 {
+		cfg.MaxDiskGrowthBytes = DefaultSoakMaxDiskGrowthBytes
+	}
+	if cfg.MaxDiskAmpRatio < 0 {
+		return SoakConfig{}, fmt.Errorf("%w: max_disk_amp_ratio=%f cannot be negative", ErrSoakConfig, cfg.MaxDiskAmpRatio)
+	}
+	if cfg.StopAfterFaultEvents < 0 {
+		return SoakConfig{}, fmt.Errorf("%w: stop_after_fault_events=%d cannot be negative", ErrSoakConfig, cfg.StopAfterFaultEvents)
+	}
 	if len(cfg.EnabledFaults) == 0 {
 		cfg.EnabledFaults = DefaultFaultMatrix()
 	} else {
@@ -203,6 +219,12 @@ type SoakCluster interface {
 	FailoverGateway(ctx context.Context) (FaultTargetInfo, error)
 	BackupAndVerifyRestore(ctx context.Context, expectedTotal int64, expectedAccounts int, initialBalance int64) (BackupVerifyInfo, error)
 	InjectLatencyAndCancelStorm(ctx context.Context, nodeIdx int, delay time.Duration, cancelOps int) (FaultTargetInfo, error)
+	InjectDiskPressureENOSPC(ctx context.Context, hold time.Duration) (FaultTargetInfo, error)
+	CrashWithTornWALAndRestartNode(ctx context.Context, nodeIdx int, hold time.Duration, seq uint64) (FaultTargetInfo, error)
+
+	// Space-efficiency & disk-guard telemetry.
+	MeasureDiskFootprint() (DiskFootprintSample, error)
+	DiskGuardStats() DiskGuardTelemetry
 
 	// Health & lifecycle.
 	WaitClusterHealthy(ctx context.Context) error
@@ -271,7 +293,8 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 	}
 
 	tracker := newWorkloadTracker(r.config, customers, accounts)
-	initialCheck := r.runInvariantCheck(ctx, tracker, "baseline", started)
+	invScratch := newInvariantCheckScratch(r.config.Accounts)
+	initialCheck := r.runInvariantCheck(ctx, tracker, &invScratch, "baseline", started)
 	report.InvariantChecks = append(report.InvariantChecks, initialCheck)
 	if !initialCheck.Passed {
 		report.FinishedAt = time.Now().UTC()
@@ -315,7 +338,7 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 	}
 	warmupTimer.Stop()
 
-	baselineSample := captureResourceSample(started, tracker, r.cluster.RangeCount(), true)
+	baselineSample := captureResourceSample(started, tracker, r.cluster, true)
 	reportMu.Lock()
 	report.BaselineResource = baselineSample
 	report.ResourceSamples = append(report.ResourceSamples, baselineSample)
@@ -336,7 +359,7 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 			case now := <-ticker.C:
 				curOps := tracker.totalOps()
 				dt := now.Sub(prevTime).Seconds()
-				sample := captureResourceSample(started, tracker, r.cluster.RangeCount(), false)
+				sample := captureResourceSample(started, tracker, r.cluster, false)
 				if dt > 0 && curOps >= prevOps {
 					sample.WindowTPS = float64(curOps-prevOps) / dt
 				}
@@ -362,7 +385,7 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 			case <-ticker.C:
 				seq++
 				checkCtx, cancel := context.WithTimeout(ctx, r.config.RecoveryTimeout)
-				check := r.runInvariantCheck(checkCtx, tracker, fmt.Sprintf("periodic-%d", seq), started)
+				check := r.runInvariantCheck(checkCtx, tracker, &invScratch, fmt.Sprintf("periodic-%d", seq), started)
 				cancel()
 				reportMu.Lock()
 				report.InvariantChecks = append(report.InvariantChecks, check)
@@ -380,7 +403,7 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 	loopWG.Add(1)
 	go func() {
 		defer loopWG.Done()
-		r.runFaultLoop(soakCtx, ctx, started, schedule, &reportMu, report, triggerFailFast)
+		r.runFaultLoop(soakCtx, ctx, started, schedule, &reportMu, report, triggerFailFast, cancelSoak)
 	}()
 
 	// Wait for soak duration (or fail-fast cancellation) and quiesce all goroutines.
@@ -420,7 +443,7 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 	}
 
 	finalCheckCtx, cancelFinalCheck := context.WithTimeout(ctx, max(r.config.RecoveryTimeout, 30*time.Second))
-	finalCheck := r.runInvariantCheck(finalCheckCtx, tracker, "final", started)
+	finalCheck := r.runInvariantCheck(finalCheckCtx, tracker, &invScratch, "final", started)
 	cancelFinalCheck()
 	reportMu.Lock()
 	report.InvariantChecks = append(report.InvariantChecks, finalCheck)
@@ -429,8 +452,9 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 	}
 	reportMu.Unlock()
 
-	// 8. Finalize stats, capture post-quiesce GC resource sample, and run leak watchdog.
-	finalSample := captureResourceSample(started, tracker, r.cluster.RangeCount(), true)
+	// 8. Finalize stats, capture post-quiesce GC resource & disk footprint sample,
+	// and run heap/goroutine leak + disk space-amplification watchdogs.
+	finalSample := captureResourceSample(started, tracker, r.cluster, true)
 	reportMu.Lock()
 	report.FinalResource = finalSample
 	report.ResourceSamples = append(report.ResourceSamples, finalSample)
@@ -452,6 +476,24 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 		report.FailureReasons = append(report.FailureReasons, leakEval.Reasons...)
 	}
 
+	diskEval := EvaluateDiskSpace(
+		report.BaselineResource,
+		report.FinalResource,
+		report.ResourceSamples,
+		r.config.MaxDiskGrowthBytes,
+		r.config.MaxDiskAmpRatio,
+	)
+	report.DiskSpace = diskEval
+	if !diskEval.Passed {
+		report.FailureReasons = append(report.FailureReasons, diskEval.Reasons...)
+	}
+
+	report.ENOSPCSurvivability = summarizeENOSPCSurvivability(
+		report.FaultEvents,
+		r.cluster.DiskGuardStats(),
+		tracker.diskFullRejections.Load(),
+	)
+
 	report.Passed = len(report.FailureReasons) == 0
 	var retErr error
 	if !report.Passed {
@@ -459,6 +501,8 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 			retErr = fmt.Errorf("%w: %s", ErrSoakInvariantViolation, report.FailureReasons[0])
 		} else if !leakEval.Passed {
 			retErr = fmt.Errorf("%w: %s", ErrSoakLeakDetected, report.FailureReasons[0])
+		} else if !diskEval.Passed {
+			retErr = fmt.Errorf("%w: %s", ErrSoakSpaceBoundExceeded, report.FailureReasons[0])
 		} else if finalHealthErr != nil {
 			retErr = fmt.Errorf("%w: %v", ErrSoakRecoveryTimeout, finalHealthErr)
 		} else {

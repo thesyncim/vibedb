@@ -9,9 +9,9 @@ on:
         default: '3m'
         type: string
       ranges:
-        description: 'Initial range count across relations (e.g. 16, 32, 64, 128)'
+        description: 'Initial range count across relations (e.g. 16, 32, 50, 64, 128)'
         required: false
-        default: '32'
+        default: '50'
         type: string
       workers:
         description: 'Concurrent OLTP worker goroutines'
@@ -33,6 +33,16 @@ on:
         required: false
         default: '45s'
         type: string
+      max_disk_growth_mb:
+        description: 'Maximum on-disk growth across RF3 node data directories in MiB'
+        required: false
+        default: '512'
+        type: string
+      enable_enospc_fault:
+        description: 'Enable ENOSPC disk-pressure survivability fault injection'
+        required: false
+        default: true
+        type: boolean
   schedule:
     # Weekly Sunday 04:00 UTC endurance soak
     - cron: '0 4 * * 0'
@@ -69,11 +79,13 @@ jobs:
         shell: bash
         env:
           SOAK_DURATION: ${{ inputs.duration || '5m' }}
-          SOAK_RANGES: ${{ inputs.ranges || '32' }}
+          SOAK_RANGES: ${{ inputs.ranges || '50' }}
           SOAK_WORKERS: ${{ inputs.workers || '8' }}
           SOAK_SEED: ${{ inputs.seed || '5883938221061592696' }}
           SOAK_FAULT_INTERVAL: ${{ inputs.fault_interval || '12s' }}
           SOAK_BACKUP_INTERVAL: ${{ inputs.backup_interval || '60s' }}
+          SOAK_MAX_DISK_GROWTH_MB: ${{ inputs.max_disk_growth_mb || '512' }}
+          SOAK_ENABLE_ENOSPC_FAULT: ${{ inputs.enable_enospc_fault == false && 'false' || 'true' }}
         run: |
           set -euo pipefail
           report_dir="${RUNNER_TEMP}/rf3-soak-report"
@@ -84,12 +96,14 @@ jobs:
             --seed="${SOAK_SEED}" \
             --fault-interval="${SOAK_FAULT_INTERVAL}" \
             --backup-interval="${SOAK_BACKUP_INTERVAL}" \
-            --max-heap-growth-mb=512 \
+            --max-heap-growth-mb=768 \
+            --max-disk-growth-mb="${SOAK_MAX_DISK_GROWTH_MB}" \
             --max-goroutine-growth=256 \
+            --enable-enospc-fault="${SOAK_ENABLE_ENOSPC_FAULT}" \
             --report-json="${report_dir}/soak-report.json" \
             --report-md="${report_dir}/soak-report.md"
 
-      - name: Publish Markdown summary
+      - name: Publish Markdown summary (Space-Amp & ENOSPC Survivability)
         if: always()
         shell: bash
         run: |

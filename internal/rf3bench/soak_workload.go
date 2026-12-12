@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 )
 
 const (
@@ -71,6 +73,9 @@ const (
 	TransferOutcomeAbortedInsufficientFunds
 	// TransferOutcomeAbortedTransient means a definite pre-commit abort due to fault/unavailable.
 	TransferOutcomeAbortedTransient
+	// TransferOutcomeAbortedDiskFull means a clean retryable SQLSTATE 53100 (ErrDiskHardReserve)
+	// pre-commit rejection under ENOSPC disk pressure.
+	TransferOutcomeAbortedDiskFull
 )
 
 // ConsistencySnapshot is a globally consistent snapshot of accounts, ledger rows,
@@ -100,6 +105,30 @@ type InvariantResult struct {
 	Summary            string `json:"summary"`
 }
 
+// invariantCheckScratch retains bounded reusable maps and slices across periodic
+// conservation-of-money checks so the soak harness itself does not generate GC
+// noise that distorts heap measurements.
+type invariantCheckScratch struct {
+	seenAccounts map[string]AccountRecord
+	ledgerDeltas map[string]int64
+	seenLedger   map[string]struct{}
+	committedIDs []string
+	abortedIDs   []string
+	violations   []string
+}
+
+func newInvariantCheckScratch(expectedAccounts int) invariantCheckScratch {
+	n := max(expectedAccounts, 16)
+	return invariantCheckScratch{
+		seenAccounts: make(map[string]AccountRecord, n),
+		ledgerDeltas: make(map[string]int64, n),
+		seenLedger:   make(map[string]struct{}, n*4),
+		committedIDs: make([]string, 0, soakRecentTransferRingSize),
+		abortedIDs:   make([]string, 0, soakRecentAbortedRingSize),
+		violations:   make([]string, 0, 8),
+	}
+}
+
 // EvaluateConsistencySnapshot runs the complete zero-tolerance conservation-of-money
 // and ledger-reconciliation check against snap. Exported for direct unit testing.
 func EvaluateConsistencySnapshot(
@@ -111,6 +140,30 @@ func EvaluateConsistencySnapshot(
 	recentCommitted []string,
 	recentAborted []string,
 ) InvariantResult {
+	scratch := newInvariantCheckScratch(max(len(snap.Accounts), expectedAccounts))
+	res, _ := evaluateConsistencySnapshotWithScratch(
+		phase,
+		elapsedMS,
+		snap,
+		expectedAccounts,
+		initialBalance,
+		recentCommitted,
+		recentAborted,
+		&scratch,
+	)
+	return res
+}
+
+func evaluateConsistencySnapshotWithScratch(
+	phase string,
+	elapsedMS int64,
+	snap ConsistencySnapshot,
+	expectedAccounts int,
+	initialBalance int64,
+	recentCommitted []string,
+	recentAborted []string,
+	scratch *invariantCheckScratch,
+) (InvariantResult, uint64) {
 	expectedTotal := int64(expectedAccounts) * initialBalance
 	res := InvariantResult{
 		Phase:              phase,
@@ -125,23 +178,28 @@ func EvaluateConsistencySnapshot(
 		ZeroPhantomCommits: true,
 	}
 
-	var violations []string
+	clear(scratch.seenAccounts)
+	clear(scratch.ledgerDeltas)
+	clear(scratch.seenLedger)
+	violations := scratch.violations[:0]
+
 	if len(snap.Accounts) != expectedAccounts {
 		violations = append(violations, fmt.Sprintf("account count=%d want=%d", len(snap.Accounts), expectedAccounts))
 	}
 
-	seenAccounts := make(map[string]AccountRecord, len(snap.Accounts))
 	var sum int64
+	var logicalBytes uint64
 	minBal := int64(math.MaxInt64)
 	for _, acct := range snap.Accounts {
-		if _, dup := seenAccounts[acct.ID]; dup {
+		if _, dup := scratch.seenAccounts[acct.ID]; dup {
 			violations = append(violations, fmt.Sprintf("duplicate account %q across ranges", acct.ID))
 		}
-		seenAccounts[acct.ID] = acct
+		scratch.seenAccounts[acct.ID] = acct
 		sum += acct.Balance
 		if acct.Balance < minBal {
 			minBal = acct.Balance
 		}
+		logicalBytes += estimateAccountLogicalBytes(acct)
 	}
 	if len(snap.Accounts) == 0 {
 		minBal = 0
@@ -161,36 +219,35 @@ func EvaluateConsistencySnapshot(
 	}
 
 	// Reconcile immutable ledger entries against account balances.
-	ledgerDeltas := make(map[string]int64, len(snap.Accounts))
-	seenLedger := make(map[string]struct{}, len(snap.LedgerEntries))
 	for _, entry := range snap.LedgerEntries {
-		if _, dup := seenLedger[entry.ID]; dup {
+		if _, dup := scratch.seenLedger[entry.ID]; dup {
 			res.LedgerReconciled = false
 			violations = append(violations, fmt.Sprintf("duplicate ledger entry %q", entry.ID))
 			continue
 		}
-		seenLedger[entry.ID] = struct{}{}
+		scratch.seenLedger[entry.ID] = struct{}{}
+		logicalBytes += estimateLedgerLogicalBytes(entry)
 		if entry.Amount <= 0 || entry.FromAccount == entry.ToAccount {
 			res.LedgerReconciled = false
 			violations = append(violations, fmt.Sprintf("corrupt ledger entry %q: from=%q to=%q amount=%d",
 				entry.ID, entry.FromAccount, entry.ToAccount, entry.Amount))
 			continue
 		}
-		ledgerDeltas[entry.FromAccount] -= entry.Amount
-		ledgerDeltas[entry.ToAccount] += entry.Amount
+		scratch.ledgerDeltas[entry.FromAccount] -= entry.Amount
+		scratch.ledgerDeltas[entry.ToAccount] += entry.Amount
 	}
 
-	for id, acct := range seenAccounts {
-		wantBalance := initialBalance + ledgerDeltas[id]
+	for id, acct := range scratch.seenAccounts {
+		wantBalance := initialBalance + scratch.ledgerDeltas[id]
 		if acct.Balance != wantBalance {
 			res.LedgerReconciled = false
 			violations = append(violations, fmt.Sprintf("account %q balance=%d != initial(%d)+ledger_delta(%d)=%d",
-				id, acct.Balance, initialBalance, ledgerDeltas[id], wantBalance))
+				id, acct.Balance, initialBalance, scratch.ledgerDeltas[id], wantBalance))
 			break // cap violation text length while preserving failure signal
 		}
 	}
-	for id := range ledgerDeltas {
-		if _, ok := seenAccounts[id]; !ok {
+	for id := range scratch.ledgerDeltas {
+		if _, ok := scratch.seenAccounts[id]; !ok {
 			res.LedgerReconciled = false
 			violations = append(violations, fmt.Sprintf("ledger references missing account %q", id))
 			break
@@ -201,7 +258,7 @@ func EvaluateConsistencySnapshot(
 		if id == "" {
 			continue
 		}
-		if _, ok := seenLedger[id]; !ok {
+		if _, ok := scratch.seenLedger[id]; !ok {
 			res.ZeroLostCommits = false
 			violations = append(violations, fmt.Sprintf("lost committed transfer %q missing from ledger", id))
 			break
@@ -211,13 +268,14 @@ func EvaluateConsistencySnapshot(
 		if id == "" {
 			continue
 		}
-		if _, ok := seenLedger[id]; ok {
+		if _, ok := scratch.seenLedger[id]; ok {
 			res.ZeroPhantomCommits = false
 			violations = append(violations, fmt.Sprintf("phantom aborted transfer %q appeared in ledger", id))
 			break
 		}
 	}
 
+	scratch.violations = violations
 	if len(violations) == 0 {
 		res.Passed = true
 		res.Summary = fmt.Sprintf("OK accounts=%d total=%d ledger=%d min=%d ranges=%d",
@@ -226,7 +284,22 @@ func EvaluateConsistencySnapshot(
 		res.Passed = false
 		res.Summary = strings.Join(violations, "; ")
 	}
-	return res
+	return res, logicalBytes
+}
+
+func estimateCustomerLogicalBytes(c CustomerRecord) uint64 {
+	// {"id":"...","name":"...","tier":"...","version":123}
+	return uint64(len(c.ID) + len(c.Name) + len(c.Tier) + 48)
+}
+
+func estimateAccountLogicalBytes(a AccountRecord) uint64 {
+	// {"id":"...","customer_id":"...","balance":10000,"version":1}
+	return uint64(len(a.ID) + len(a.CustomerID) + 56)
+}
+
+func estimateLedgerLogicalBytes(l LedgerRecord) uint64 {
+	// {"id":"...","from_account":"...","to_account":"...","amount":100,"seq":1}
+	return uint64(len(l.ID) + len(l.FromAccount) + len(l.ToAccount) + 64)
 }
 
 // boundedLatencyHistogram records latencies in O(1) memory using logarithmic
@@ -253,12 +326,16 @@ func init() {
 
 func (h *boundedLatencyHistogram) observe(d time.Duration) {
 	ns := uint64(max(d.Nanoseconds(), 1))
-	idx := sort.Search(soakHistBucketCount, func(i int) bool {
-		return latencyBucketUpperNS[i] >= ns
-	})
-	if idx >= soakHistBucketCount {
-		idx = soakHistBucketCount - 1
+	lo, hi := 0, soakHistBucketCount-1
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if latencyBucketUpperNS[mid] < ns {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
 	}
+	idx := lo
 	h.mu.Lock()
 	h.buckets[idx]++
 	h.count++
@@ -296,25 +373,46 @@ func (h *boundedLatencyHistogram) percentilesMS() (p50, p95, p99, maxMS float64)
 	return quantile(0.50), quantile(0.95), quantile(0.99), float64(h.maxNS) / float64(time.Millisecond)
 }
 
-type workloadTracker struct {
-	config    SoakConfig
-	customers []CustomerRecord
-	accounts  []AccountRecord
-	nextSeq   atomic.Int64
+type soakOpKind uint8
 
-	totalOpsCount    atomic.Uint64
-	committedTxCount atomic.Uint64
-	abortedConflicts atomic.Uint64
-	abortedTransient atomic.Uint64
-	ambiguousChecked atomic.Uint64
-	ambiguousCommit  atomic.Uint64
-	ambiguousAbort   atomic.Uint64
-	readYourWritesOK atomic.Uint64
+const (
+	soakOpTransfer soakOpKind = iota
+	soakOpPointRead
+	soakOpSecondaryIndexRead
+	soakOpRangeScan
+	soakOpBatchCustomerUpdate
+	soakOpKindCount
+)
+
+var soakOpNames = [soakOpKindCount]string{
+	soakOpTransfer:            "transfer",
+	soakOpPointRead:           "point_read",
+	soakOpSecondaryIndexRead:  "secondary_index_read",
+	soakOpRangeScan:           "range_scan",
+	soakOpBatchCustomerUpdate: "batch_customer_update",
+}
+
+type workloadTracker struct {
+	config                SoakConfig
+	customers             []CustomerRecord
+	accounts              []AccountRecord
+	customerLogicalBytes  uint64
+	nextSeq               atomic.Int64
+	totalOpsCount         atomic.Uint64
+	opCounts              [soakOpKindCount]atomic.Uint64
+	committedTxCount      atomic.Uint64
+	abortedConflicts      atomic.Uint64
+	abortedTransient      atomic.Uint64
+	diskFullRejections    atomic.Uint64
+	ambiguousChecked      atomic.Uint64
+	ambiguousCommit       atomic.Uint64
+	ambiguousAbort        atomic.Uint64
+	readYourWritesOK      atomic.Uint64
+	logicalDataBytesCount atomic.Uint64
 
 	hist boundedLatencyHistogram
 
 	mu              sync.Mutex
-	opCounts        map[string]uint64
 	errorCounts     map[string]uint64
 	committedRing   [soakRecentTransferRingSize]string
 	committedCursor int
@@ -323,25 +421,45 @@ type workloadTracker struct {
 }
 
 func newWorkloadTracker(cfg SoakConfig, customers []CustomerRecord, accounts []AccountRecord) *workloadTracker {
-	return &workloadTracker{
-		config:      cfg,
-		customers:   customers,
-		accounts:    accounts,
-		opCounts:    make(map[string]uint64, 8),
-		errorCounts: make(map[string]uint64, 16),
+	var custBytes, acctBytes uint64
+	for _, c := range customers {
+		custBytes += estimateCustomerLogicalBytes(c)
 	}
+	for _, a := range accounts {
+		acctBytes += estimateAccountLogicalBytes(a)
+	}
+	t := &workloadTracker{
+		config:               cfg,
+		customers:            customers,
+		accounts:             accounts,
+		customerLogicalBytes: custBytes,
+		errorCounts:          make(map[string]uint64, 24),
+	}
+	t.logicalDataBytesCount.Store(custBytes + acctBytes)
+	return t
 }
 
 func (t *workloadTracker) totalOps() uint64 {
 	return t.totalOpsCount.Load()
 }
 
-func (t *workloadTracker) recordOp(kind string, latency time.Duration) {
+func (t *workloadTracker) logicalDataBytes() uint64 {
+	return t.logicalDataBytesCount.Load()
+}
+
+func (t *workloadTracker) setSnapshotLogicalBytes(accountsAndLedgerBytes uint64) {
+	total := t.customerLogicalBytes + accountsAndLedgerBytes
+	if total > 0 {
+		t.logicalDataBytesCount.Store(total)
+	}
+}
+
+func (t *workloadTracker) recordOp(kind soakOpKind, latency time.Duration) {
 	t.totalOpsCount.Add(1)
+	if kind < soakOpKindCount {
+		t.opCounts[kind].Add(1)
+	}
 	t.hist.observe(latency)
-	t.mu.Lock()
-	t.opCounts[kind]++
-	t.mu.Unlock()
 }
 
 func (t *workloadTracker) recordError(category string) {
@@ -352,6 +470,9 @@ func (t *workloadTracker) recordError(category string) {
 
 func (t *workloadTracker) recordCommittedTransfer(transferID string) {
 	t.committedTxCount.Add(1)
+	// Account balances update in-place; each committed transfer appends one
+	// immutable ledger row (~100 bytes logical payload).
+	t.logicalDataBytesCount.Add(uint64(len(transferID) + 84))
 	t.mu.Lock()
 	t.committedRing[t.committedCursor%soakRecentTransferRingSize] = transferID
 	t.committedCursor++
@@ -365,18 +486,18 @@ func (t *workloadTracker) recordAbortedTransfer(transferID string) {
 	t.mu.Unlock()
 }
 
-func (t *workloadTracker) snapshotRecentTransferIDs() (committed, aborted []string) {
+func (t *workloadTracker) snapshotRecentTransferIDsInto(committedDst, abortedDst []string) (committed, aborted []string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	cLen := min(t.committedCursor, soakRecentTransferRingSize)
-	committed = make([]string, 0, cLen)
+	committed = committedDst[:0]
 	for i := 0; i < cLen; i++ {
 		if id := t.committedRing[i]; id != "" {
 			committed = append(committed, id)
 		}
 	}
 	aLen := min(t.abortedCursor, soakRecentAbortedRingSize)
-	aborted = make([]string, 0, aLen)
+	aborted = abortedDst[:0]
 	for i := 0; i < aLen; i++ {
 		if id := t.abortedRing[i]; id != "" {
 			aborted = append(aborted, id)
@@ -396,6 +517,7 @@ func (t *workloadTracker) populateReport(report *SoakReport, elapsed time.Durati
 	report.CommittedTransfers = t.committedTxCount.Load()
 	report.AbortedConflicts = t.abortedConflicts.Load()
 	report.AbortedTransient = t.abortedTransient.Load()
+	report.AbortedDiskFull = t.diskFullRejections.Load()
 	report.AmbiguousVerified = t.ambiguousChecked.Load()
 	report.AmbiguousCommitted = t.ambiguousCommit.Load()
 	report.AmbiguousAborted = t.ambiguousAbort.Load()
@@ -406,10 +528,12 @@ func (t *workloadTracker) populateReport(report *SoakReport, elapsed time.Durati
 	report.LatencyP99MS = p99
 	report.LatencyMaxMS = maxMS
 
-	t.mu.Lock()
-	for k, v := range t.opCounts {
-		report.OpBreakdown[k] = v
+	for kind := soakOpKind(0); kind < soakOpKindCount; kind++ {
+		if count := t.opCounts[kind].Load(); count > 0 {
+			report.OpBreakdown[soakOpNames[kind]] = count
+		}
 	}
+	t.mu.Lock()
 	for k, v := range t.errorCounts {
 		report.ErrorBreakdown[k] = v
 	}
@@ -439,7 +563,13 @@ func generateInitialDataset(rng *rand.Rand, cfg SoakConfig) ([]CustomerRecord, [
 	return customers, accounts
 }
 
-func (r *SoakRunner) runInvariantCheck(ctx context.Context, tracker *workloadTracker, phase string, started time.Time) InvariantResult {
+func (r *SoakRunner) runInvariantCheck(
+	ctx context.Context,
+	tracker *workloadTracker,
+	scratch *invariantCheckScratch,
+	phase string,
+	started time.Time,
+) InvariantResult {
 	snap, err := r.cluster.SnapshotTotals(ctx)
 	if err != nil {
 		return InvariantResult{
@@ -451,8 +581,10 @@ func (r *SoakRunner) runInvariantCheck(ctx context.Context, tracker *workloadTra
 			Summary:         fmt.Sprintf("snapshot totals failed: %v", err),
 		}
 	}
-	committed, aborted := tracker.snapshotRecentTransferIDs()
-	return EvaluateConsistencySnapshot(
+	committed, aborted := tracker.snapshotRecentTransferIDsInto(scratch.committedIDs, scratch.abortedIDs)
+	scratch.committedIDs = committed
+	scratch.abortedIDs = aborted
+	res, accountsAndLedgerBytes := evaluateConsistencySnapshotWithScratch(
 		phase,
 		time.Since(started).Milliseconds(),
 		snap,
@@ -460,19 +592,50 @@ func (r *SoakRunner) runInvariantCheck(ctx context.Context, tracker *workloadTra
 		r.config.InitialBalance,
 		committed,
 		aborted,
+		scratch,
 	)
+	tracker.setSnapshotLogicalBytes(accountsAndLedgerBytes)
+	return res
+}
+
+// workerScratch holds bounded per-worker scratch buffers so OLTP workload loops
+// avoid unnecessary per-op heap allocations and GC noise.
+type workerScratch struct {
+	idBuf  [32]byte
+	batch  []CustomerRecord
+	picked [8]int
+}
+
+func (ws *workerScratch) formatTransferID(workerID int, seq int64) string {
+	buf := ws.idBuf[:0]
+	buf = append(buf, "tx-w"...)
+	if workerID < 10 {
+		buf = append(buf, '0')
+	}
+	buf = strconv.AppendInt(buf, int64(workerID), 10)
+	buf = append(buf, '-')
+	var numBuf [20]byte
+	digits := strconv.AppendInt(numBuf[:0], seq, 10)
+	for pad := 9 - len(digits); pad > 0; pad-- {
+		buf = append(buf, '0')
+	}
+	buf = append(buf, digits...)
+	return string(buf)
 }
 
 func (r *SoakRunner) runWorker(ctx context.Context, workerID int, tracker *workloadTracker) {
 	rng := newDeterministicRNG(r.config.Seed, uint64(workerID+1))
 	numAccounts := len(tracker.accounts)
 	numCustomers := len(tracker.customers)
+	scratch := workerScratch{
+		batch: make([]CustomerRecord, 0, 8),
+	}
 
 	for ctx.Err() == nil {
 		roll := rng.IntN(100)
 		switch {
 		case roll < 45:
-			r.execWorkerTransfer(ctx, workerID, rng, numAccounts, tracker)
+			r.execWorkerTransfer(ctx, workerID, rng, numAccounts, tracker, &scratch)
 		case roll < 65:
 			r.execWorkerPointRead(ctx, rng, numAccounts, tracker)
 		case roll < 80:
@@ -480,7 +643,7 @@ func (r *SoakRunner) runWorker(ctx context.Context, workerID int, tracker *workl
 		case roll < 90:
 			r.execWorkerRangeScan(ctx, rng, tracker)
 		default:
-			r.execWorkerBatchCustomerUpdate(ctx, rng, numCustomers, tracker)
+			r.execWorkerBatchCustomerUpdate(ctx, rng, numCustomers, tracker, &scratch)
 		}
 	}
 }
@@ -491,6 +654,7 @@ func (r *SoakRunner) execWorkerTransfer(
 	rng *rand.Rand,
 	numAccounts int,
 	tracker *workloadTracker,
+	scratch *workerScratch,
 ) {
 	fromIdx := rng.IntN(numAccounts)
 	toIdx := rng.IntN(numAccounts - 1)
@@ -499,7 +663,7 @@ func (r *SoakRunner) execWorkerTransfer(
 	}
 	seq := tracker.nextSeq.Add(1)
 	op := TransferOp{
-		TransferID:  fmt.Sprintf("tx-w%02d-%09d", workerID, seq),
+		TransferID:  scratch.formatTransferID(workerID, seq),
 		FromAccount: tracker.accounts[fromIdx].ID,
 		ToAccount:   tracker.accounts[toIdx].ID,
 		Amount:      int64(1 + rng.IntN(250)),
@@ -515,7 +679,7 @@ func (r *SoakRunner) execWorkerTransfer(
 	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		return
 	}
-	tracker.recordOp("transfer", latency)
+	tracker.recordOp(soakOpTransfer, latency)
 
 	switch outcome {
 	case TransferOutcomeCommitted:
@@ -536,14 +700,23 @@ func (r *SoakRunner) execWorkerTransfer(
 	case TransferOutcomeAbortedInsufficientFunds:
 		tracker.recordError("insufficient_funds")
 		tracker.recordAbortedTransfer(op.TransferID)
+	case TransferOutcomeAbortedDiskFull:
+		tracker.diskFullRejections.Add(1)
+		tracker.recordError("disk_full_53100")
+		tracker.recordAbortedTransfer(op.TransferID)
 	case TransferOutcomeAbortedTransient:
-		tracker.abortedTransient.Add(1)
-		tracker.recordError(classifySoakError(err))
+		if isDiskFullSoakError(err) {
+			tracker.diskFullRejections.Add(1)
+			tracker.recordError("disk_full_53100")
+		} else {
+			tracker.abortedTransient.Add(1)
+			tracker.recordError(classifySoakError(err))
+		}
 		tracker.recordAbortedTransfer(op.TransferID)
 	default:
 		// Ambiguous outcome during failover/crash/timeout: reconcile via immutable ledger_entries.
 		tracker.ambiguousChecked.Add(1)
-		tracker.recordError("ambiguous_" + classifySoakError(err))
+		tracker.recordError(scopedSoakErrorKey(errScopeAmbiguous, err))
 		r.reconcileAmbiguousTransfer(ctx, op.TransferID, tracker)
 	}
 }
@@ -583,9 +756,9 @@ func (r *SoakRunner) execWorkerPointRead(ctx context.Context, rng *rand.Rand, nu
 	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		return
 	}
-	tracker.recordOp("point_read", latency)
+	tracker.recordOp(soakOpPointRead, latency)
 	if err != nil {
-		tracker.recordError("point_read_" + classifySoakError(err))
+		tracker.recordError(scopedSoakErrorKey(errScopePointRead, err))
 		return
 	}
 	if !found || acct.Balance < 0 {
@@ -609,9 +782,9 @@ func (r *SoakRunner) execWorkerSecondaryIndexRead(ctx context.Context, rng *rand
 	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		return
 	}
-	tracker.recordOp("secondary_index_read", latency)
+	tracker.recordOp(soakOpSecondaryIndexRead, latency)
 	if err != nil {
-		tracker.recordError("secondary_index_" + classifySoakError(err))
+		tracker.recordError(scopedSoakErrorKey(errScopeSecondaryIndex, err))
 	}
 }
 
@@ -625,22 +798,36 @@ func (r *SoakRunner) execWorkerRangeScan(ctx context.Context, rng *rand.Rand, tr
 	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		return
 	}
-	tracker.recordOp("range_scan", latency)
+	tracker.recordOp(soakOpRangeScan, latency)
 	if err != nil {
-		tracker.recordError("range_scan_" + classifySoakError(err))
+		tracker.recordError(scopedSoakErrorKey(errScopeRangeScan, err))
 	}
 }
 
-func (r *SoakRunner) execWorkerBatchCustomerUpdate(ctx context.Context, rng *rand.Rand, numCustomers int, tracker *workloadTracker) {
-	batchSize := min(2+rng.IntN(3), numCustomers)
-	seen := make(map[int]struct{}, batchSize)
-	batch := make([]CustomerRecord, 0, batchSize)
+func (r *SoakRunner) execWorkerBatchCustomerUpdate(
+	ctx context.Context,
+	rng *rand.Rand,
+	numCustomers int,
+	tracker *workloadTracker,
+	scratch *workerScratch,
+) {
+	batchSize := min(2+rng.IntN(3), min(numCustomers, len(scratch.picked)))
+	batch := scratch.batch[:0]
+	pickedCount := 0
 	for len(batch) < batchSize {
 		idx := rng.IntN(numCustomers)
-		if _, dup := seen[idx]; dup {
+		dup := false
+		for i := 0; i < pickedCount; i++ {
+			if scratch.picked[i] == idx {
+				dup = true
+				break
+			}
+		}
+		if dup {
 			continue
 		}
-		seen[idx] = struct{}{}
+		scratch.picked[pickedCount] = idx
+		pickedCount++
 		base := tracker.customers[idx]
 		batch = append(batch, CustomerRecord{
 			ID:      base.ID,
@@ -649,6 +836,8 @@ func (r *SoakRunner) execWorkerBatchCustomerUpdate(ctx context.Context, rng *ran
 			Version: tracker.nextSeq.Add(1),
 		})
 	}
+	scratch.batch = batch
+
 	opCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	started := time.Now()
 	err := r.cluster.BatchUpsertCustomers(opCtx, batch)
@@ -657,33 +846,162 @@ func (r *SoakRunner) execWorkerBatchCustomerUpdate(ctx context.Context, rng *ran
 	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		return
 	}
-	tracker.recordOp("batch_customer_update", latency)
+	tracker.recordOp(soakOpBatchCustomerUpdate, latency)
 	if err != nil {
-		tracker.recordError("batch_update_" + classifySoakError(err))
+		if isDiskFullSoakError(err) {
+			tracker.diskFullRejections.Add(1)
+			tracker.recordError("batch_update_disk_full_53100")
+			return
+		}
+		tracker.recordError(scopedSoakErrorKey(errScopeBatchUpdate, err))
 	}
 }
 
-func classifySoakError(err error) string {
+type soakErrScope uint8
+
+const (
+	errScopeAmbiguous soakErrScope = iota
+	errScopePointRead
+	errScopeSecondaryIndex
+	errScopeRangeScan
+	errScopeBatchUpdate
+	errScopeCount
+)
+
+type soakErrClass uint8
+
+const (
+	errClassNone soakErrClass = iota
+	errClassTimeout
+	errClassCanceled
+	errClassDiskFull
+	errClassConflict
+	errClassLeaderChange
+	errClassTransport
+	errClassTopologyRefresh
+	errClassOther
+	errClassCount
+)
+
+var soakErrClassNames = [errClassCount]string{
+	errClassNone:            "none",
+	errClassTimeout:         "timeout",
+	errClassCanceled:        "canceled",
+	errClassDiskFull:        "disk_full_53100",
+	errClassConflict:        "conflict",
+	errClassLeaderChange:    "leader_change",
+	errClassTransport:       "transport",
+	errClassTopologyRefresh: "topology_refresh",
+	errClassOther:           "other",
+}
+
+var soakScopedErrKeys = [errScopeCount][errClassCount]string{
+	errScopeAmbiguous: {
+		errClassNone:            "ambiguous_none",
+		errClassTimeout:         "ambiguous_timeout",
+		errClassCanceled:        "ambiguous_canceled",
+		errClassDiskFull:        "ambiguous_disk_full_53100",
+		errClassConflict:        "ambiguous_conflict",
+		errClassLeaderChange:    "ambiguous_leader_change",
+		errClassTransport:       "ambiguous_transport",
+		errClassTopologyRefresh: "ambiguous_topology_refresh",
+		errClassOther:           "ambiguous_other",
+	},
+	errScopePointRead: {
+		errClassNone:            "point_read_none",
+		errClassTimeout:         "point_read_timeout",
+		errClassCanceled:        "point_read_canceled",
+		errClassDiskFull:        "point_read_disk_full_53100",
+		errClassConflict:        "point_read_conflict",
+		errClassLeaderChange:    "point_read_leader_change",
+		errClassTransport:       "point_read_transport",
+		errClassTopologyRefresh: "point_read_topology_refresh",
+		errClassOther:           "point_read_other",
+	},
+	errScopeSecondaryIndex: {
+		errClassNone:            "secondary_index_none",
+		errClassTimeout:         "secondary_index_timeout",
+		errClassCanceled:        "secondary_index_canceled",
+		errClassDiskFull:        "secondary_index_disk_full_53100",
+		errClassConflict:        "secondary_index_conflict",
+		errClassLeaderChange:    "secondary_index_leader_change",
+		errClassTransport:       "secondary_index_transport",
+		errClassTopologyRefresh: "secondary_index_topology_refresh",
+		errClassOther:           "secondary_index_other",
+	},
+	errScopeRangeScan: {
+		errClassNone:            "range_scan_none",
+		errClassTimeout:         "range_scan_timeout",
+		errClassCanceled:        "range_scan_canceled",
+		errClassDiskFull:        "range_scan_disk_full_53100",
+		errClassConflict:        "range_scan_conflict",
+		errClassLeaderChange:    "range_scan_leader_change",
+		errClassTransport:       "range_scan_transport",
+		errClassTopologyRefresh: "range_scan_topology_refresh",
+		errClassOther:           "range_scan_other",
+	},
+	errScopeBatchUpdate: {
+		errClassNone:            "batch_update_none",
+		errClassTimeout:         "batch_update_timeout",
+		errClassCanceled:        "batch_update_canceled",
+		errClassDiskFull:        "batch_update_disk_full_53100",
+		errClassConflict:        "batch_update_conflict",
+		errClassLeaderChange:    "batch_update_leader_change",
+		errClassTransport:       "batch_update_transport",
+		errClassTopologyRefresh: "batch_update_topology_refresh",
+		errClassOther:           "batch_update_other",
+	},
+}
+
+func isDiskFullSoakError(err error) bool {
 	if err == nil {
-		return "none"
+		return false
+	}
+	if errors.Is(err, resourceguard.ErrDiskHardReserve) ||
+		errors.Is(err, resourceguard.ErrDiskSoftPressure) ||
+		errors.Is(err, resourceguard.ErrDiskWatermarkExceeded) {
+		return true
+	}
+	var sqlStater interface{ SQLState() string }
+	if errors.As(err, &sqlStater) && sqlStater.SQLState() == resourceguard.SQLStateDiskFull {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, resourceguard.SQLStateDiskFull) || strings.Contains(msg, "hard reserve")
+}
+
+func classifySoakErrorKind(err error) soakErrClass {
+	if err == nil {
+		return errClassNone
+	}
+	if isDiskFullSoakError(err) {
+		return errClassDiskFull
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return "timeout"
+		return errClassTimeout
 	}
 	if errors.Is(err, context.Canceled) {
-		return "canceled"
+		return errClassCanceled
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(msg, "40001") || strings.Contains(msg, "conflict") || strings.Contains(msg, "intent"):
-		return "conflict"
+		return errClassConflict
 	case strings.Contains(msg, "not leader") || strings.Contains(msg, "leader") || strings.Contains(msg, "fence"):
-		return "leader_change"
+		return errClassLeaderChange
 	case strings.Contains(msg, "eof") || strings.Contains(msg, "closed") || strings.Contains(msg, "refused") || strings.Contains(msg, "isolated"):
-		return "transport"
+		return errClassTransport
 	case strings.Contains(msg, "stale") || strings.Contains(msg, "generation"):
-		return "topology_refresh"
+		return errClassTopologyRefresh
 	default:
-		return "other"
+		return errClassOther
 	}
+}
+
+func classifySoakError(err error) string {
+	return soakErrClassNames[classifySoakErrorKind(err)]
+}
+
+func scopedSoakErrorKey(scope soakErrScope, err error) string {
+	return soakScopedErrKeys[scope][classifySoakErrorKind(err)]
 }

@@ -41,6 +41,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/rf3bench"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -54,7 +55,67 @@ const (
 	topologyRecoveryEpoch = uint64(3)
 	defaultLanesPerNode   = 4
 	defaultTickInterval   = 25 * time.Millisecond
+
+	diskProbeTotalBytes      = uint64(10) << 30 // 10 GiB virtual filesystem size
+	diskProbeNormalAvail     = uint64(8) << 30  // 8 GiB free (well above SoftClearBytes)
+	diskProbeSoftReserve     = uint64(128) << 20
+	diskProbeHardReserve     = uint64(64) << 20
+	diskProbeHysteresis      = uint64(4) << 20
+	diskProbeSoftInjectAvail = uint64(96) << 20 // inside SoftPressure band [64 MiB, 128 MiB)
+	diskProbeHardInjectAvail = uint64(16) << 20 // inside HardReserve band < 64 MiB
 )
+
+// controllableDiskProbe provides a lock-free, zero-alloc Statfs probe so the
+// RF3 soak harness can deterministically drive resourceguard.DiskSpaceGuard
+// through Normal -> SoftPressure -> HardReserve -> Normal transitions.
+type controllableDiskProbe struct {
+	totalBytes atomic.Uint64
+	availBytes atomic.Uint64
+}
+
+func newControllableDiskProbe() *controllableDiskProbe {
+	p := &controllableDiskProbe{}
+	p.totalBytes.Store(diskProbeTotalBytes)
+	p.availBytes.Store(diskProbeNormalAvail)
+	return p
+}
+
+func (p *controllableDiskProbe) setNormal() {
+	p.availBytes.Store(diskProbeNormalAvail)
+}
+
+func (p *controllableDiskProbe) setSoftPressure() {
+	p.availBytes.Store(diskProbeSoftInjectAvail)
+}
+
+func (p *controllableDiskProbe) setHardReserve() {
+	p.availBytes.Store(diskProbeHardInjectAvail)
+}
+
+func (p *controllableDiskProbe) Probe(_ string) (resourceguard.DiskStat, error) {
+	avail := p.availBytes.Load()
+	return resourceguard.DiskStat{
+		TotalBytes:     p.totalBytes.Load(),
+		AvailableBytes: avail,
+		FreeBytes:      avail,
+	}, nil
+}
+
+// diskGuardAdmission adapts resourceguard.DiskSpaceGuard to gateway.ResourceAdmissionGuard:
+// reads stay available under ENOSPC pressure while user writes cleanly fail
+// with retryable SQLSTATE 53100 (ErrDiskHardReserve).
+type diskGuardAdmission struct {
+	guard *resourceguard.DiskSpaceGuard
+}
+
+func (d diskGuardAdmission) AdmitRead() error { return nil }
+
+func (d diskGuardAdmission) AdmitWrite() error {
+	if d.guard == nil {
+		return nil
+	}
+	return d.guard.AdmitUserWrite()
+}
 
 var (
 	soakPeerIdentityOID = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 32473, 1, 1}
@@ -398,6 +459,11 @@ type Cluster struct {
 	gwMu           sync.RWMutex
 	gw             *gatewayStack
 
+	// ENOSPC disk headroom guard and controllable fault probe.
+	diskProbe     *controllableDiskProbe
+	diskGuard     *resourceguard.DiskSpaceGuard
+	diskAdmission diskGuardAdmission
+
 	// cutoverMu serializes brief split cutover, snapshot pinning, and gateway failover
 	// against active transactions without blocking concurrent OLTP workers during steady state.
 	cutoverMu sync.RWMutex
@@ -485,13 +551,14 @@ func New(ctx context.Context, cfg Config) (*Cluster, error) {
 	nodeStoreOpts := raftstore.NodeStoreOptions{
 		SegmentBytes:       4 << 20,
 		MaxWaveBytes:       2 << 20,
-		MaxSegmentEvents:   2048,
-		RecentWaves:        128,
+		MaxSegmentEvents:   max(maxGroupSlots*32, 2048),
+		RecentWaves:        max(maxGroupSlots*2, 128),
 		MaxEntriesPerGroup: 512,
 		ReaderSlots:        4,
 		MaxGroups:          maxGroupSlots,
 	}
 
+	diskProbe := newControllableDiskProbe()
 	c := &Cluster{
 		cfg:           cfg,
 		rootDir:       rootDir,
@@ -508,6 +575,7 @@ func New(ctx context.Context, cfg Config) (*Cluster, error) {
 		tables:        make(map[string]*tableTopology, 3),
 		tableOrder:    []string{"accounts", "ledger_entries", "customers"},
 		journalPath:   filepath.Join(rootDir, "gateway.txn-decisions"),
+		diskProbe:     diskProbe,
 		stopPulse:     make(chan struct{}),
 		pulseDone:     make(chan struct{}),
 	}
@@ -560,6 +628,26 @@ func New(ctx context.Context, cfg Config) (*Cluster, error) {
 			State:            rafttransport.PeerEnrolled,
 		}
 	}
+
+	// Configure the cluster-wide DiskSpaceGuard monitoring all 3 RF3 node data/WAL
+	// directories with live compaction/reclaim triggers on soft/hard pressure.
+	monitoredPaths := make([]string, 0, rf3Voters+1)
+	monitoredPaths = append(monitoredPaths, rootDir)
+	for i := 0; i < rf3Voters; i++ {
+		monitoredPaths = append(monitoredPaths, c.nodes[i].storeDir)
+	}
+	c.diskGuard = resourceguard.NewDiskSpaceGuard(resourceguard.DiskSpaceOptions{
+		Paths:            monitoredPaths,
+		HardReserveBytes: diskProbeHardReserve,
+		SoftReserveBytes: diskProbeSoftReserve,
+		HysteresisBytes:  diskProbeHysteresis,
+		SampleInterval:   25 * time.Millisecond,
+		Probe:            c.diskProbe.Probe,
+		OnReclaim: func(_ resourceguard.DiskPressureEvent) {
+			c.triggerLiveReclamation()
+		},
+	})
+	c.diskAdmission = diskGuardAdmission{guard: c.diskGuard}
 
 	// Partition InitialRanges across accounts (~50%), ledger_entries (~25%), customers (~25%).
 	acctRanges, ledgerRanges, custRanges := splitInitialRangeCounts(cfg.InitialRanges)
@@ -659,7 +747,8 @@ func New(ctx context.Context, cfg Config) (*Cluster, error) {
 	go c.pulseLoop()
 
 	// Campaign & elect leaders across all initial ranges in parallel.
-	electCtx, cancelElect := context.WithTimeout(ctx, 30*time.Second)
+	electTimeout := max(30*time.Second, time.Duration(cfg.InitialRanges)*time.Second)
+	electCtx, cancelElect := context.WithTimeout(ctx, electTimeout)
 	defer cancelElect()
 	if err := c.electAllRanges(electCtx, allInitialRanges); err != nil {
 		_ = c.Close()
@@ -704,7 +793,11 @@ func New(ctx context.Context, cfg Config) (*Cluster, error) {
 		return nil, fmt.Errorf("rf3cluster: new replicated executor: %w", err)
 	}
 	c.replicatedExec = replicatedExec
-	c.executor = gateway.NewExecutor(&gateway.ReplicatedSQLTransport{Executor: replicatedExec}, c.holder, gateway.Options{})
+	c.executor = gateway.NewExecutor(
+		&gateway.ReplicatedSQLTransport{Executor: replicatedExec},
+		c.holder,
+		gateway.Options{ResourceGuard: c.diskAdmission},
+	)
 
 	stack, err := c.openGatewayStack()
 	if err != nil {
@@ -1607,6 +1700,54 @@ func (c *Cluster) RangeIDs() []string {
 // NodeCount returns the physical RF3 voter node count (3).
 func (c *Cluster) NodeCount() int {
 	return rf3Voters
+}
+
+// MeasureDiskFootprint samples exact on-disk bytes across all RF3 node data
+// directories (.vjc, .rjournal, Raft WAL segments, checkpoints, snapshots) and
+// the durable gateway transaction decision journal, excluding transient
+// out-of-band backup verification scratch directories.
+func (c *Cluster) MeasureDiskFootprint() (rf3bench.DiskFootprintSample, error) {
+	roots := [rf3Voters + 1]string{
+		c.nodes[0].rootDir,
+		c.nodes[1].rootDir,
+		c.nodes[2].rootDir,
+		c.journalPath,
+	}
+	return rf3bench.MeasureClusterDiskFootprint(roots[:]...)
+}
+
+// DiskGuardStats exposes live resourceguard.DiskSpaceGuard telemetry.
+func (c *Cluster) DiskGuardStats() rf3bench.DiskGuardTelemetry {
+	if c.diskGuard == nil {
+		return rf3bench.DiskGuardTelemetry{Tier: resourceguard.DiskTierNormal.String()}
+	}
+	snap := c.diskGuard.Snapshot()
+	return rf3bench.DiskGuardTelemetry{
+		Tier:            snap.Tier.String(),
+		UserRejections:  snap.UserRejections,
+		BulkRejections:  snap.BulkRejections,
+		ReclaimTriggers: snap.ReclaimTriggers,
+	}
+}
+
+// triggerLiveReclamation drives non-blocking Raft WAL dead-prefix and checkpoint
+// reclamation across all currently running RF3 nodes when disk pressure activates.
+func (c *Cluster) triggerLiveReclamation() {
+	for i := 0; i < rf3Voters; i++ {
+		node := c.nodes[i]
+		if node == nil {
+			continue
+		}
+		node.mu.Lock()
+		store := node.store
+		down := node.down
+		node.mu.Unlock()
+		if down || store == nil {
+			continue
+		}
+		_ = store.ReclaimCheckpoints()
+		_ = store.StartReclaimDeadNodeLogPrefix()
+	}
 }
 
 // WaitClusterHealthy blocks until every active range has an elected leader

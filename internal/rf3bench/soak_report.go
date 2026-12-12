@@ -7,28 +7,88 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
-const SoakReportSchemaVersion = 1
+const SoakReportSchemaVersion = 2
 
-// ResourceSample is one point-in-time memory, goroutine, FD, and throughput cut.
+// ResourceSample is one point-in-time memory, goroutine, FD, disk-footprint,
+// and throughput cut.
 type ResourceSample struct {
-	ElapsedMS      int64   `json:"elapsed_ms"`
-	HeapAllocBytes uint64  `json:"heap_alloc_bytes"`
-	HeapInuseBytes uint64  `json:"heap_inuse_bytes"`
-	HeapObjects    uint64  `json:"heap_objects"`
-	SysBytes       uint64  `json:"sys_bytes"`
-	NumGC          uint32  `json:"num_gc"`
-	Goroutines     int     `json:"goroutines"`
-	OpenFDs        int     `json:"open_fds"`
-	CommittedOps   uint64  `json:"committed_ops"`
-	WindowTPS      float64 `json:"window_tps"`
-	P50MS          float64 `json:"p50_ms"`
-	P95MS          float64 `json:"p95_ms"`
-	P99MS          float64 `json:"p99_ms"`
-	ActiveRanges   int     `json:"active_ranges"`
+	ElapsedMS            int64   `json:"elapsed_ms"`
+	HeapAllocBytes       uint64  `json:"heap_alloc_bytes"`
+	HeapInuseBytes       uint64  `json:"heap_inuse_bytes"`
+	HeapObjects          uint64  `json:"heap_objects"`
+	SysBytes             uint64  `json:"sys_bytes"`
+	NumGC                uint32  `json:"num_gc"`
+	Goroutines           int     `json:"goroutines"`
+	OpenFDs              int     `json:"open_fds"`
+	DiskBytes            uint64  `json:"disk_bytes"`
+	DiskAllocatedBytes   uint64  `json:"disk_allocated_bytes"`
+	VJCBytes             uint64  `json:"vjc_bytes"`
+	RecoveryJournalBytes uint64  `json:"recovery_journal_bytes"`
+	RaftWALBytes         uint64  `json:"raft_wal_bytes"`
+	CheckpointBytes      uint64  `json:"checkpoint_bytes"`
+	SnapshotBytes        uint64  `json:"snapshot_bytes"`
+	WALSegmentCount      int     `json:"wal_segment_count"`
+	LogicalDataBytes     uint64  `json:"logical_data_bytes"`
+	CommittedOps         uint64  `json:"committed_ops"`
+	WindowTPS            float64 `json:"window_tps"`
+	P50MS                float64 `json:"p50_ms"`
+	P95MS                float64 `json:"p95_ms"`
+	P99MS                float64 `json:"p99_ms"`
+	ActiveRanges         int     `json:"active_ranges"`
+}
+
+// DiskGuardTelemetry exposes live resourceguard.DiskSpaceGuard counters from the cluster.
+type DiskGuardTelemetry struct {
+	Tier            string `json:"tier"`
+	UserRejections  uint64 `json:"user_rejections"`
+	BulkRejections  uint64 `json:"bulk_rejections"`
+	ReclaimTriggers uint64 `json:"reclaim_triggers"`
+}
+
+// DiskSpaceEvaluation captures on-disk growth, space amplification, and live
+// WAL/checkpoint reclamation verification across all RF3 node data directories.
+type DiskSpaceEvaluation struct {
+	BaselineDiskBytes         uint64   `json:"baseline_disk_bytes"`
+	PeakDiskBytes             uint64   `json:"peak_disk_bytes"`
+	FinalDiskBytes            uint64   `json:"final_disk_bytes"`
+	DiskGrowthBytes           uint64   `json:"disk_growth_bytes"`
+	MaxDiskGrowthBytes        uint64   `json:"max_disk_growth_bytes"`
+	BaselineAllocatedBytes    uint64   `json:"baseline_allocated_bytes"`
+	PeakAllocatedBytes        uint64   `json:"peak_allocated_bytes"`
+	FinalAllocatedBytes       uint64   `json:"final_allocated_bytes"`
+	LogicalDataBytes          uint64   `json:"logical_data_bytes"`
+	DiskSpaceAmpRatio         float64  `json:"disk_space_amp_ratio"`
+	MaxDiskAmpRatio           float64  `json:"max_disk_amp_ratio,omitempty"`
+	BaselineWALSegmentCount   int      `json:"baseline_wal_segment_count"`
+	PeakWALSegmentCount       int      `json:"peak_wal_segment_count"`
+	WALSegmentCount           int      `json:"wal_segment_count"`
+	FinalVJCBytes             uint64   `json:"final_vjc_bytes"`
+	FinalRecoveryJournalBytes uint64   `json:"final_recovery_journal_bytes"`
+	FinalRaftWALBytes         uint64   `json:"final_raft_wal_bytes"`
+	FinalCheckpointBytes      uint64   `json:"final_checkpoint_bytes"`
+	FinalSnapshotBytes        uint64   `json:"final_snapshot_bytes"`
+	MonotonicDiskStreak       int      `json:"monotonic_disk_streak"`
+	Passed                    bool     `json:"passed"`
+	Reasons                   []string `json:"reasons,omitempty"`
+}
+
+// ENOSPCSurvivability summarizes ENOSPC disk-pressure tier survivability and
+// power-loss torn-WAL crash-restart durability outcomes across the soak run.
+type ENOSPCSurvivability struct {
+	Injections              int    `json:"injections"`
+	SuccessfulRecoveries    int    `json:"successful_recoveries"`
+	UserWritesRejected53100 uint64 `json:"user_writes_rejected_53100"`
+	BulkWritesRejected53100 uint64 `json:"bulk_writes_rejected_53100"`
+	ReclaimTriggers         uint64 `json:"reclaim_triggers"`
+	CriticalWALChecksPassed int    `json:"critical_wal_checks_passed"`
+	TornWALInjections       int    `json:"torn_wal_injections"`
+	TornWALRecoveries       int    `json:"torn_wal_recoveries"`
+	TornWALBytesTruncated   uint64 `json:"torn_wal_bytes_truncated"`
 }
 
 // LeakEvaluation captures the post-quiesce goroutine and heap leak verdict.
@@ -66,33 +126,36 @@ type SoakReport struct {
 	FinalRanges          int                `json:"final_ranges"`
 	InitialByTable       map[string]int     `json:"initial_ranges_by_table,omitempty"`
 	FinalByTable         map[string]int     `json:"final_ranges_by_table,omitempty"`
-	TotalOps             uint64             `json:"total_ops"`
-	CommittedTransfers   uint64             `json:"committed_transfers"`
-	AbortedConflicts     uint64             `json:"aborted_conflicts"`
-	AbortedTransient     uint64             `json:"aborted_transient"`
-	AmbiguousVerified    uint64             `json:"ambiguous_verified"`
-	AmbiguousCommitted   uint64             `json:"ambiguous_committed"`
-	AmbiguousAborted     uint64             `json:"ambiguous_aborted"`
-	ReadYourWritesChecks uint64             `json:"read_your_writes_checks"`
-	ThroughputOpsPerSec  float64            `json:"throughput_ops_per_sec"`
-	LatencyP50MS         float64            `json:"latency_p50_ms"`
-	LatencyP95MS         float64            `json:"latency_p95_ms"`
-	LatencyP99MS         float64            `json:"latency_p99_ms"`
-	LatencyMaxMS         float64            `json:"latency_max_ms"`
-	OpBreakdown          map[string]uint64  `json:"op_breakdown"`
-	ErrorBreakdown       map[string]uint64  `json:"error_breakdown"`
-	InvariantChecks      []InvariantResult  `json:"invariant_checks"`
-	FaultEvents          []FaultEvent       `json:"fault_events"`
-	BackupChecks         []BackupVerifyInfo `json:"backup_checks"`
-	BaselineResource     ResourceSample     `json:"baseline_resource"`
-	FinalResource        ResourceSample     `json:"final_resource"`
-	ResourceSamples      []ResourceSample   `json:"resource_samples"`
-	LeakEvaluation       LeakEvaluation     `json:"leak_evaluation"`
-	Passed               bool               `json:"passed"`
-	FailureReasons       []string           `json:"failure_reasons,omitempty"`
+	TotalOps             uint64              `json:"total_ops"`
+	CommittedTransfers   uint64              `json:"committed_transfers"`
+	AbortedConflicts     uint64              `json:"aborted_conflicts"`
+	AbortedTransient     uint64              `json:"aborted_transient"`
+	AbortedDiskFull      uint64              `json:"aborted_disk_full"`
+	AmbiguousVerified    uint64              `json:"ambiguous_verified"`
+	AmbiguousCommitted   uint64              `json:"ambiguous_committed"`
+	AmbiguousAborted     uint64              `json:"ambiguous_aborted"`
+	ReadYourWritesChecks uint64              `json:"read_your_writes_checks"`
+	ThroughputOpsPerSec  float64             `json:"throughput_ops_per_sec"`
+	LatencyP50MS         float64             `json:"latency_p50_ms"`
+	LatencyP95MS         float64             `json:"latency_p95_ms"`
+	LatencyP99MS         float64             `json:"latency_p99_ms"`
+	LatencyMaxMS         float64             `json:"latency_max_ms"`
+	OpBreakdown          map[string]uint64   `json:"op_breakdown"`
+	ErrorBreakdown       map[string]uint64   `json:"error_breakdown"`
+	InvariantChecks      []InvariantResult   `json:"invariant_checks"`
+	FaultEvents          []FaultEvent        `json:"fault_events"`
+	BackupChecks         []BackupVerifyInfo  `json:"backup_checks"`
+	BaselineResource     ResourceSample      `json:"baseline_resource"`
+	FinalResource        ResourceSample      `json:"final_resource"`
+	ResourceSamples      []ResourceSample    `json:"resource_samples"`
+	LeakEvaluation       LeakEvaluation      `json:"leak_evaluation"`
+	DiskSpace            DiskSpaceEvaluation `json:"disk_space"`
+	ENOSPCSurvivability  ENOSPCSurvivability `json:"enospc_survivability"`
+	Passed               bool                `json:"passed"`
+	FailureReasons       []string            `json:"failure_reasons,omitempty"`
 }
 
-func captureResourceSample(started time.Time, tracker *workloadTracker, activeRanges int, forceGC bool) ResourceSample {
+func captureResourceSample(started time.Time, tracker *workloadTracker, cluster SoakCluster, forceGC bool) ResourceSample {
 	if forceGC {
 		runtime.GC()
 		// Allow brief scheduler yield for closing goroutines to exit cleanly.
@@ -102,20 +165,43 @@ func captureResourceSample(started time.Time, tracker *workloadTracker, activeRa
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	p50, p95, p99, _ := tracker.hist.percentilesMS()
+	var disk DiskFootprintSample
+	if cluster != nil {
+		if measured, err := cluster.MeasureDiskFootprint(); err == nil {
+			disk = measured
+		}
+	}
+	logicalBytes := tracker.logicalDataBytes()
+	if disk.LogicalDataBytes > logicalBytes {
+		logicalBytes = disk.LogicalDataBytes
+	}
+	activeRanges := 0
+	if cluster != nil {
+		activeRanges = cluster.RangeCount()
+	}
 	return ResourceSample{
-		ElapsedMS:      time.Since(started).Milliseconds(),
-		HeapAllocBytes: ms.HeapAlloc,
-		HeapInuseBytes: ms.HeapInuse,
-		HeapObjects:    ms.HeapObjects,
-		SysBytes:       ms.Sys,
-		NumGC:          ms.NumGC,
-		Goroutines:     runtime.NumGoroutine(),
-		OpenFDs:        countOpenFDs(),
-		CommittedOps:   tracker.totalOps(),
-		P50MS:          p50,
-		P95MS:          p95,
-		P99MS:          p99,
-		ActiveRanges:   activeRanges,
+		ElapsedMS:            time.Since(started).Milliseconds(),
+		HeapAllocBytes:       ms.HeapAlloc,
+		HeapInuseBytes:       ms.HeapInuse,
+		HeapObjects:          ms.HeapObjects,
+		SysBytes:             ms.Sys,
+		NumGC:                ms.NumGC,
+		Goroutines:           runtime.NumGoroutine(),
+		OpenFDs:              countOpenFDs(),
+		DiskBytes:            disk.TotalBytes,
+		DiskAllocatedBytes:   disk.AllocatedBytes,
+		VJCBytes:             disk.VJCBytes,
+		RecoveryJournalBytes: disk.RecoveryJournalBytes,
+		RaftWALBytes:         disk.RaftWALBytes,
+		CheckpointBytes:      disk.CheckpointBytes,
+		SnapshotBytes:        disk.SnapshotBytes,
+		WALSegmentCount:      disk.WALSegmentCount,
+		LogicalDataBytes:     logicalBytes,
+		CommittedOps:         tracker.totalOps(),
+		P50MS:                p50,
+		P95MS:                p95,
+		P99MS:                p99,
+		ActiveRanges:         activeRanges,
 	}
 }
 
@@ -211,6 +297,119 @@ func EvaluateLeaks(
 	return eval
 }
 
+// EvaluateDiskSpace evaluates on-disk growth, space amplification, and WAL
+// segment reclamation bounds across all sampled RF3 node data directories
+// without unsigned underflow when live reclamation shrinks disk footprint.
+func EvaluateDiskSpace(
+	baseline ResourceSample,
+	final ResourceSample,
+	samples []ResourceSample,
+	maxDiskGrowthBytes uint64,
+	maxDiskAmpRatio float64,
+) DiskSpaceEvaluation {
+	eval := DiskSpaceEvaluation{
+		BaselineDiskBytes:         baseline.DiskBytes,
+		PeakDiskBytes:             max(baseline.DiskBytes, final.DiskBytes),
+		FinalDiskBytes:            final.DiskBytes,
+		MaxDiskGrowthBytes:        maxDiskGrowthBytes,
+		BaselineAllocatedBytes:    baseline.DiskAllocatedBytes,
+		PeakAllocatedBytes:        max(baseline.DiskAllocatedBytes, final.DiskAllocatedBytes),
+		FinalAllocatedBytes:       final.DiskAllocatedBytes,
+		LogicalDataBytes:          final.LogicalDataBytes,
+		MaxDiskAmpRatio:           maxDiskAmpRatio,
+		BaselineWALSegmentCount:   baseline.WALSegmentCount,
+		PeakWALSegmentCount:       max(baseline.WALSegmentCount, final.WALSegmentCount),
+		WALSegmentCount:           final.WALSegmentCount,
+		FinalVJCBytes:             final.VJCBytes,
+		FinalRecoveryJournalBytes: final.RecoveryJournalBytes,
+		FinalRaftWALBytes:         final.RaftWALBytes,
+		FinalCheckpointBytes:      final.CheckpointBytes,
+		FinalSnapshotBytes:        final.SnapshotBytes,
+		Passed:                    true,
+	}
+	if final.DiskBytes > baseline.DiskBytes {
+		eval.DiskGrowthBytes = final.DiskBytes - baseline.DiskBytes
+	}
+	if eval.FinalDiskBytes > 0 && eval.LogicalDataBytes > 0 {
+		eval.DiskSpaceAmpRatio = float64(eval.FinalDiskBytes) / float64(eval.LogicalDataBytes)
+	}
+
+	dStreak, maxDStreak := 0, 0
+	for i, s := range samples {
+		if s.DiskBytes > eval.PeakDiskBytes {
+			eval.PeakDiskBytes = s.DiskBytes
+		}
+		if s.DiskAllocatedBytes > eval.PeakAllocatedBytes {
+			eval.PeakAllocatedBytes = s.DiskAllocatedBytes
+		}
+		if s.WALSegmentCount > eval.PeakWALSegmentCount {
+			eval.PeakWALSegmentCount = s.WALSegmentCount
+		}
+		if i > 0 {
+			if s.DiskBytes > samples[i-1].DiskBytes {
+				dStreak++
+				if dStreak > maxDStreak {
+					maxDStreak = dStreak
+				}
+			} else {
+				dStreak = 0
+			}
+		}
+	}
+	eval.MonotonicDiskStreak = maxDStreak
+
+	if maxDiskGrowthBytes > 0 && eval.DiskGrowthBytes > maxDiskGrowthBytes {
+		eval.Passed = false
+		eval.Reasons = append(eval.Reasons, fmt.Sprintf(
+			"disk growth bound exceeded: growth=%d bytes (baseline=%d final=%d peak=%d) exceeds max=%d bytes",
+			eval.DiskGrowthBytes, baseline.DiskBytes, final.DiskBytes, eval.PeakDiskBytes, maxDiskGrowthBytes,
+		))
+	}
+	if maxDiskAmpRatio > 0 && eval.DiskSpaceAmpRatio > maxDiskAmpRatio {
+		eval.Passed = false
+		eval.Reasons = append(eval.Reasons, fmt.Sprintf(
+			"disk space amplification exceeded: ratio=%.2fx (final=%d logical=%d) exceeds max=%.2fx",
+			eval.DiskSpaceAmpRatio, eval.FinalDiskBytes, eval.LogicalDataBytes, maxDiskAmpRatio,
+		))
+	}
+	return eval
+}
+
+func summarizeENOSPCSurvivability(
+	events []FaultEvent,
+	guardStats DiskGuardTelemetry,
+	workerDiskFullRejections uint64,
+) ENOSPCSurvivability {
+	out := ENOSPCSurvivability{
+		UserWritesRejected53100: max(guardStats.UserRejections, workerDiskFullRejections),
+		BulkWritesRejected53100: guardStats.BulkRejections,
+		ReclaimTriggers:         guardStats.ReclaimTriggers,
+	}
+	for _, ev := range events {
+		switch ev.Kind {
+		case FaultDiskPressureENOSPC:
+			out.Injections++
+			if ev.Success {
+				out.SuccessfulRecoveries++
+				if ev.Details["critical_wal_alive"] == "true" {
+					out.CriticalWALChecksPassed++
+				}
+			}
+		case FaultTornWALCrashRestart:
+			out.TornWALInjections++
+			if ev.Success {
+				out.TornWALRecoveries++
+				if raw := ev.Details["torn_bytes"]; raw != "" {
+					if n, err := strconv.ParseUint(raw, 10, 64); err == nil {
+						out.TornWALBytesTruncated += n
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
 // RenderSoakReportJSON encodes report as deterministic indented JSON.
 func RenderSoakReportJSON(w io.Writer, report *SoakReport) error {
 	if w == nil || report == nil {
@@ -244,8 +443,8 @@ func RenderSoakReportMarkdown(w io.Writer, report *SoakReport) error {
 	fmt.Fprintf(&b, "| Runtime | `%s` (`%s/%s`, GOMAXPROCS=%d) |\n", report.GoVersion, report.GOOS, report.GOARCH, report.GOMAXPROCS)
 	fmt.Fprintf(&b, "| Total Ops | `%d` (`%.1f ops/s`) |\n", report.TotalOps, report.ThroughputOpsPerSec)
 	fmt.Fprintf(&b, "| Committed Transfers | `%d` (RYW checks: `%d`) |\n", report.CommittedTransfers, report.ReadYourWritesChecks)
-	fmt.Fprintf(&b, "| Retriable Aborts | conflicts=`%d`, transient=`%d`, ambiguous_verified=`%d` (committed=`%d`, aborted=`%d`) |\n",
-		report.AbortedConflicts, report.AbortedTransient, report.AmbiguousVerified, report.AmbiguousCommitted, report.AmbiguousAborted)
+	fmt.Fprintf(&b, "| Retriable Aborts | conflicts=`%d`, transient=`%d`, disk_full_53100=`%d`, ambiguous_verified=`%d` (committed=`%d`, aborted=`%d`) |\n",
+		report.AbortedConflicts, report.AbortedTransient, report.AbortedDiskFull, report.AmbiguousVerified, report.AmbiguousCommitted, report.AmbiguousAborted)
 	fmt.Fprintf(&b, "| Latency (ms) | p50=`%.2f` p95=`%.2f` p99=`%.2f` max=`%.2f` |\n\n",
 		report.LatencyP50MS, report.LatencyP95MS, report.LatencyP99MS, report.LatencyMaxMS)
 
@@ -330,8 +529,52 @@ func RenderSoakReportMarkdown(w io.Writer, report *SoakReport) error {
 		bytesToMiB(leak.BaselineHeapAllocBytes), bytesToMiB(leak.FinalHeapAllocBytes),
 		bytesToMiB(leak.PeakHeapAllocBytes), bytesToMiB(leak.HeapGrowthBytes),
 		bytesToMiB(leak.MaxHeapGrowthBytes))
-	fmt.Fprintf(&b, "| Open FDs | %d | %d | - | %+d | informational |\n",
+	fmt.Fprintf(&b, "| Open FDs | %d | %d | - | %+d | informational |\n\n",
 		leak.BaselineOpenFDs, leak.FinalOpenFDs, leak.FinalOpenFDs-leak.BaselineOpenFDs)
+
+	disk := report.DiskSpace
+	diskVerdict := "PASS"
+	if !disk.Passed {
+		diskVerdict = "FAIL"
+	}
+	ampLimit := "informational"
+	if disk.MaxDiskAmpRatio > 0 {
+		ampLimit = fmt.Sprintf("<= %.2fx", disk.MaxDiskAmpRatio)
+	}
+	growthLimit := "informational"
+	if disk.MaxDiskGrowthBytes > 0 {
+		growthLimit = fmt.Sprintf("<= %.2f MiB", bytesToMiB(disk.MaxDiskGrowthBytes))
+	}
+	fmt.Fprintf(&b, "## Space-Amplification & Reclamation Watchdog (%s)\n\n", diskVerdict)
+	fmt.Fprintf(&b, "| Storage Metric | Baseline | Final | Peak | Delta / Ratio | Limit |\n")
+	fmt.Fprintf(&b, "|---|---:|---:|---:|---:|---:|\n")
+	fmt.Fprintf(&b, "| Total Disk (MiB) | %.2f | %.2f | %.2f | +%.2f MiB | %s |\n",
+		bytesToMiB(disk.BaselineDiskBytes), bytesToMiB(disk.FinalDiskBytes),
+		bytesToMiB(disk.PeakDiskBytes), bytesToMiB(disk.DiskGrowthBytes), growthLimit)
+	fmt.Fprintf(&b, "| Allocated Blocks (MiB) | %.2f | %.2f | %.2f | - | informational |\n",
+		bytesToMiB(disk.BaselineAllocatedBytes), bytesToMiB(disk.FinalAllocatedBytes),
+		bytesToMiB(disk.PeakAllocatedBytes))
+	fmt.Fprintf(&b, "| Logical Data / Space Amp | - | %.2f KiB | - | %.2fx | %s |\n",
+		float64(disk.LogicalDataBytes)/1024.0, disk.DiskSpaceAmpRatio, ampLimit)
+	fmt.Fprintf(&b, "| Raft WAL Segments | %d | %d | %d | %+d | bounded |\n",
+		disk.BaselineWALSegmentCount, disk.WALSegmentCount, disk.PeakWALSegmentCount,
+		disk.WALSegmentCount-disk.BaselineWALSegmentCount)
+	fmt.Fprintf(&b, "| Breakdown (Final MiB) | `.vjc`=%.2f | `.rjournal`=%.2f | `WAL`=%.2f | `chk`=%.2f | `snap`=%.2f |\n\n",
+		bytesToMiB(disk.FinalVJCBytes), bytesToMiB(disk.FinalRecoveryJournalBytes),
+		bytesToMiB(disk.FinalRaftWALBytes), bytesToMiB(disk.FinalCheckpointBytes),
+		bytesToMiB(disk.FinalSnapshotBytes))
+
+	enospc := report.ENOSPCSurvivability
+	fmt.Fprintf(&b, "## ENOSPC & Torn-WAL Durability Survivability\n\n")
+	fmt.Fprintf(&b, "| Durability Metric | Value |\n|---|---|\n")
+	fmt.Fprintf(&b, "| ENOSPC Disk-Pressure Cycles | `%d/%d` recovered (`Normal -> SoftPressure -> HardReserve -> Normal`) |\n",
+		enospc.SuccessfulRecoveries, enospc.Injections)
+	fmt.Fprintf(&b, "| Clean `53100` Rejections | user=`%d`, bulk=`%d`, reclaim_triggers=`%d` |\n",
+		enospc.UserWritesRejected53100, enospc.BulkWritesRejected53100, enospc.ReclaimTriggers)
+	fmt.Fprintf(&b, "| Critical Raft WAL Liveness During HardReserve | `%d` verified |\n",
+		enospc.CriticalWALChecksPassed)
+	fmt.Fprintf(&b, "| Torn-WAL Crash-Restart Recoveries | `%d/%d` recovered (`%d` torn tail bytes truncated) |\n",
+		enospc.TornWALRecoveries, enospc.TornWALInjections, enospc.TornWALBytesTruncated)
 
 	_, err := io.WriteString(w, b.String())
 	return err
