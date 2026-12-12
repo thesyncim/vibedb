@@ -441,8 +441,8 @@ func (c *Collection) appendPrimaryOverflowValueWithReserve(
 		if err != nil {
 			return dst, false, err
 		}
-		view, err := storeio.OpenOverflowPage(
-			lease.Page(), bounds.FileEnd, bounds.NextLogicalID,
+		view, err := storeio.AdmittedCachedOverflowPage(
+			lease.Header(), lease.Payload(), bounds.FileEnd, bounds.NextLogicalID,
 			bounds.AllocationQuantum,
 		)
 		if err != nil {
@@ -523,8 +523,8 @@ func (c *Collection) collectPrimaryOverflowExtents(
 		if err != nil {
 			return dst, err
 		}
-		view, err := storeio.OpenOverflowPage(
-			lease.Page(), bounds.FileEnd, bounds.NextLogicalID,
+		view, err := storeio.AdmittedCachedOverflowPage(
+			lease.Header(), lease.Payload(), bounds.FileEnd, bounds.NextLogicalID,
 			bounds.AllocationQuantum,
 		)
 		if err != nil {

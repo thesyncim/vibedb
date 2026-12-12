@@ -70,7 +70,7 @@ func newCollectionResources(
 		PrefetchQueue: options.PrefetchQueue, ReadConcurrency: options.ReadConcurrency,
 		ReadQueueDepth: options.ReadQueueDepth,
 		Backend:        storeio.Backend(options.Backend),
-		Validate:       pageValidator.validate,
+		ValidateLoaded: pageValidator.validateLoaded,
 	})
 	if err != nil {
 		if readFile != file {

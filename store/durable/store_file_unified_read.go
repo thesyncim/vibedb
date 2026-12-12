@@ -455,12 +455,12 @@ func (s *Snapshot) AppendField(
 		return dst, false, err
 	}
 	defer leafLease.Release()
-	page := leafLease.Page()
-	if storeio.PrimaryLeafClass(page) != storeio.CommonPrimaryLeafCompact {
+	payload := leafLease.Payload()
+	if storeio.PrimaryLeafClassPayload(payload) != storeio.CommonPrimaryLeafCompact {
 		return s.appendFieldFallback(dst, p, key)
 	}
-	stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-		page, state.root.StoreID, route.Bucket,
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+		leafLease.Header(), payload, state.root.StoreID, route.Bucket,
 	)
 	if !ok {
 		return dst, false, fmt.Errorf(

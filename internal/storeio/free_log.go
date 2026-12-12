@@ -232,8 +232,26 @@ func EncodeFreeDeltaPage(
 
 // OpenFreeImagePage validates one image page.
 func OpenFreeImagePage(src []byte, fileEnd, nextLogicalID uint64) (FreeImageView, error) {
-	header, payload, count, err := openFreeLogPage(
-		src, PageFreeImage, FreeImageRecordSize, FreeImagePayloadHeaderSize, nextLogicalID)
+	pageHeader, payload, err := OpenPage(src)
+	if err != nil {
+		return FreeImageView{}, fmt.Errorf("%w: %w", ErrFreeLogCorrupt, err)
+	}
+	return openFreeImagePagePayload(pageHeader, payload, fileEnd, nextLogicalID)
+}
+
+// ValidateFreeImagePageLoaded validates an already CRC-verified free-image
+// page payload during PageCache admission.
+func ValidateFreeImagePageLoaded(pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64) error {
+	if pageHeader.PayloadLength != uint32(len(payload)) {
+		return fmt.Errorf("%w: page bounds", ErrFreeLogCorrupt)
+	}
+	_, err := openFreeImagePagePayload(pageHeader, payload, fileEnd, nextLogicalID)
+	return err
+}
+
+func openFreeImagePagePayload(pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64) (FreeImageView, error) {
+	header, payload, count, err := openFreeLogPagePayload(
+		pageHeader, payload, PageFreeImage, FreeImageRecordSize, FreeImagePayloadHeaderSize, nextLogicalID)
 	if err != nil {
 		return FreeImageView{}, err
 	}
@@ -252,8 +270,26 @@ func OpenFreeImagePage(src []byte, fileEnd, nextLogicalID uint64) (FreeImageView
 
 // OpenFreeDeltaPage validates one delta page.
 func OpenFreeDeltaPage(src []byte, fileEnd, nextLogicalID uint64) (FreeDeltaView, error) {
-	header, payload, count, err := openFreeLogPage(
-		src, PageFreeDelta, FreeDeltaRecordSize, FreeDeltaPayloadHeaderSize, nextLogicalID)
+	pageHeader, payload, err := OpenPage(src)
+	if err != nil {
+		return FreeDeltaView{}, fmt.Errorf("%w: %w", ErrFreeLogCorrupt, err)
+	}
+	return openFreeDeltaPagePayload(pageHeader, payload, fileEnd, nextLogicalID)
+}
+
+// ValidateFreeDeltaPageLoaded validates an already CRC-verified free-delta
+// page payload during PageCache admission.
+func ValidateFreeDeltaPageLoaded(pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64) error {
+	if pageHeader.PayloadLength != uint32(len(payload)) {
+		return fmt.Errorf("%w: page bounds", ErrFreeLogCorrupt)
+	}
+	_, err := openFreeDeltaPagePayload(pageHeader, payload, fileEnd, nextLogicalID)
+	return err
+}
+
+func openFreeDeltaPagePayload(pageHeader PageHeader, payload []byte, fileEnd, nextLogicalID uint64) (FreeDeltaView, error) {
+	header, payload, count, err := openFreeLogPagePayload(
+		pageHeader, payload, PageFreeDelta, FreeDeltaRecordSize, FreeDeltaPayloadHeaderSize, nextLogicalID)
 	if err != nil {
 		return FreeDeltaView{}, err
 	}
@@ -329,13 +365,9 @@ func encodeFreeLogPayloadHeader(payload []byte, header FreeLogHeader, count int)
 	binary.LittleEndian.PutUint16(payload[6:8], uint16(count))
 }
 
-func openFreeLogPage(
-	src []byte, kind PageKind, recordSize, payloadHeaderSize int, nextLogicalID uint64,
+func openFreeLogPagePayload(
+	pageHeader PageHeader, payload []byte, kind PageKind, recordSize, payloadHeaderSize int, nextLogicalID uint64,
 ) (FreeLogHeader, []byte, int, error) {
-	pageHeader, payload, err := OpenPage(src)
-	if err != nil {
-		return FreeLogHeader{}, nil, 0, fmt.Errorf("%w: %w", ErrFreeLogCorrupt, err)
-	}
 	if pageHeader.Kind != kind || len(payload) < payloadHeaderSize ||
 		binary.LittleEndian.Uint32(payload[0:4]) != freeLogVersion ||
 		!allZero(payload[4:6]) || !allZero(payload[8:16]) {

@@ -43,7 +43,7 @@ func (c *PageCache) ReplaceCanonicalDirty(
 	if err != nil {
 		return err
 	}
-	afterHeader, _, err := OpenPage(after)
+	afterHeader, afterPayload, err := OpenPage(after)
 	if err != nil {
 		return err
 	}
@@ -51,7 +51,11 @@ func (c *PageCache) ReplaceCanonicalDirty(
 		!canonicalPageHeaderMatchesRef(afterHeader, ref, c.options.StoreID) {
 		return fmt.Errorf("%w: canonical image identity does not match reference", ErrPageCacheReference)
 	}
-	if c.options.Validate != nil {
+	if c.options.ValidateLoaded != nil {
+		if err := c.options.ValidateLoaded(afterHeader, afterPayload, ref); err != nil {
+			return err
+		}
+	} else if c.options.Validate != nil {
 		if err := c.options.Validate(after, ref); err != nil {
 			return err
 		}
@@ -116,7 +120,7 @@ func (c *PageCache) RestoreCanonicalDirty(
 	}
 	before = before[:int(ref.Length)]
 	after = after[:int(ref.Length)]
-	header, _, err := OpenPage(before)
+	header, beforePayload, err := OpenPage(before)
 	if err != nil {
 		return err
 	}
@@ -127,7 +131,11 @@ func (c *PageCache) RestoreCanonicalDirty(
 	if err != nil || !canonicalPageHeaderMatchesRef(afterHeader, ref, c.options.StoreID) {
 		return fmt.Errorf("%w: canonical replacement identity does not match reference", ErrPageCacheReference)
 	}
-	if c.options.Validate != nil {
+	if c.options.ValidateLoaded != nil {
+		if err := c.options.ValidateLoaded(header, beforePayload, ref); err != nil {
+			return err
+		}
+	} else if c.options.Validate != nil {
 		if err := c.options.Validate(before, ref); err != nil {
 			return err
 		}

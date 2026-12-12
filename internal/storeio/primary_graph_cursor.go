@@ -331,6 +331,17 @@ func (c *PrimaryGraphCursor) CurrentUnifiedLeafPage() (
 	return c.leafBucket, c.leafLease.Page(), true
 }
 
+// CurrentUnifiedLeafHeaderPayload returns the admitted PageHeader and
+// capacity-clipped payload for the cursor's currently pinned leaf.
+func (c *PrimaryGraphCursor) CurrentUnifiedLeafHeaderPayload() (
+	BucketID, PageHeader, []byte, bool,
+) {
+	if c == nil || c.done || c.leafLease.Page() == nil {
+		return 0, PageHeader{}, nil, false
+	}
+	return c.leafBucket, c.leafLease.Header(), c.leafLease.Payload(), true
+}
+
 // VisitCurrentLeafInlineUntil drains the current unbounded leaf's base rows up
 // to the exact lexical rank limit through the fused sequential decoder. An
 // overflow row stops the drain and returns its borrowed key and chain head;

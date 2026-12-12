@@ -414,12 +414,12 @@ func (c *Collection) primaryTailBatchBaseRows(
 	if err != nil {
 		return nil, storeio.PageLease{}, err
 	}
-	if storeio.PrimaryLeafClass(lease.Page()) != storeio.CommonPrimaryLeafCompact {
+	if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
 		lease.Release()
 		return nil, storeio.PageLease{}, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-		lease.Page(), c.storeID, leaf.resident.Bucket,
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+		lease.Header(), lease.Payload(), c.storeID, leaf.resident.Bucket,
 	)
 	if !ok {
 		lease.Release()

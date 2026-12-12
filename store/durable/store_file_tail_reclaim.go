@@ -501,11 +501,12 @@ func (c *Collection) relocateHighestTailLeafLocked(state *fileStoreState) (moved
 				continue
 			}
 			page := lease.Page()
-			if storeio.PrimaryLeafClass(page) == storeio.CommonPrimaryLeafColumnar {
+			payload := lease.Payload()
+			if storeio.PrimaryLeafClassPayload(payload) == storeio.CommonPrimaryLeafColumnar {
 				// Columnar "VCSB" leaves are self-contained and hold no overflow chains.
-			} else if storeio.PrimaryLeafClass(page) == storeio.CommonPrimaryLeafCompact {
-				if stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-					page, c.storeID, route.Bucket,
+			} else if storeio.PrimaryLeafClassPayload(payload) == storeio.CommonPrimaryLeafCompact {
+				if stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+					lease.Header(), payload, c.storeID, route.Bucket,
 				); ok && stripe.HasOverflowRows() {
 					for row := range stripe.Len() {
 						ref, isOv := stripe.OverflowRef(row)
@@ -637,9 +638,9 @@ func (c *Collection) relocateHighestTailLeafLocked(state *fileStoreState) (moved
 		); err != nil {
 			return false, err
 		}
-	} else if storeio.PrimaryLeafClass(srcLeafPage) == storeio.CommonPrimaryLeafCompact {
-		stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-			srcLeafPage, c.storeID, path.leafRoute.Bucket,
+	} else if storeio.PrimaryLeafClassPayload(path.leafLease.Payload()) == storeio.CommonPrimaryLeafCompact {
+		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+			path.leafLease.Header(), path.leafLease.Payload(), c.storeID, path.leafRoute.Bucket,
 		)
 		if !ok {
 			err = storeio.ErrCommonPrimaryLeafCorrupt

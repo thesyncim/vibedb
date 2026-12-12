@@ -1097,14 +1097,14 @@ func (c *Collection) diffOnlineCompactionChangedLeavesLocked(
 			srcLease.Release()
 			return nil, false, acqErr
 		}
-		if storeio.PrimaryLeafClass(srcLease.Page()) != storeio.CommonPrimaryLeafCompact ||
-			storeio.PrimaryLeafClass(curLease.Page()) != storeio.CommonPrimaryLeafCompact {
+		if storeio.PrimaryLeafClassPayload(srcLease.Payload()) != storeio.CommonPrimaryLeafCompact ||
+			storeio.PrimaryLeafClassPayload(curLease.Payload()) != storeio.CommonPrimaryLeafCompact {
 			curLease.Release()
 			srcLease.Release()
 			return nil, false, nil
 		}
-		srcStripe, srcOK := storeio.AdmittedCompactPrimaryStripe(srcLease.Page(), c.storeID, pair.src.Bucket)
-		curStripe, curOK := storeio.AdmittedCompactPrimaryStripe(curLease.Page(), c.storeID, pair.cur.Bucket)
+		srcStripe, srcOK := storeio.AdmittedCachedCompactPrimaryStripe(srcLease.Header(), srcLease.Payload(), c.storeID, pair.src.Bucket)
+		curStripe, curOK := storeio.AdmittedCachedCompactPrimaryStripe(curLease.Header(), curLease.Payload(), c.storeID, pair.cur.Bucket)
 		if !srcOK || !curOK {
 			curLease.Release()
 			srcLease.Release()
@@ -1234,13 +1234,12 @@ func (c *Collection) catchupOnlineCompactionDirtyLeavesLocked(
 		if pathErr := c.acquirePrimaryRoutingPath(&path, stagedState, routeKey, targetRoute); pathErr != nil {
 			return nil, false, pathErr
 		}
-		srcLeafPage := path.leafLease.Page()
-		if storeio.PrimaryLeafClass(srcLeafPage) != storeio.CommonPrimaryLeafCompact {
+		if storeio.PrimaryLeafClassPayload(path.leafLease.Payload()) != storeio.CommonPrimaryLeafCompact {
 			path.Release()
 			return nil, false, nil
 		}
-		stripe, stripeOK := storeio.AdmittedCompactPrimaryStripe(
-			srcLeafPage, c.storeID, bucket,
+		stripe, stripeOK := storeio.AdmittedCachedCompactPrimaryStripe(
+			path.leafLease.Header(), path.leafLease.Payload(), c.storeID, bucket,
 		)
 		if !stripeOK {
 			path.Release()

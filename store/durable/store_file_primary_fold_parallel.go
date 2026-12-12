@@ -282,12 +282,12 @@ func (c *Collection) preparePrimaryNativeFold(
 		return
 	}
 	defer lease.Release()
-	if storeio.PrimaryLeafClass(lease.Page()) != storeio.CommonPrimaryLeafCompact {
+	if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
 		context.err = storeio.ErrCommonPrimaryLeafCorrupt
 		return
 	}
-	stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-		lease.Page(), c.storeID, pending.leafRoute.Bucket,
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripePage(
+		lease.Header(), lease.Page(), c.storeID, pending.leafRoute.Bucket,
 	)
 	if !ok {
 		context.err = fmt.Errorf(

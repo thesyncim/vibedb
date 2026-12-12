@@ -579,8 +579,8 @@ func (c *Collection) repartitionPrimaryForExactIndexLocked(ctx context.Context) 
 			if err != nil {
 				return err
 			}
-			stripe, admitted := storeio.AdmittedCompactPrimaryStripe(
-				lease.Page(), c.storeID, route.Bucket,
+			stripe, admitted := storeio.AdmittedCachedCompactPrimaryStripe(
+				lease.Header(), lease.Payload(), c.storeID, route.Bucket,
 			)
 			if !admitted {
 				lease.Release()
@@ -788,8 +788,8 @@ func (b *onlineIndexBuild) scanBucket(
 		bucket.termMasks[termID][quadrant] |= bit
 		return nil
 	}
-	stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-		lease.Page(), state.root.StoreID, route.Bucket,
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+		lease.Header(), lease.Payload(), state.root.StoreID, route.Bucket,
 	)
 	if !ok || stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
 		return onlineIndexBucket{}, storeio.ErrPrimaryExactIndexCorrupt

@@ -55,6 +55,11 @@ type PageCacheOptions struct {
 	// waiting for the first malformed offset. Leaving Validate nil is safe and
 	// simply keeps the descents on the fully validating openers.
 	Validate func([]byte, PageRef) error
+	// ValidateLoaded is the zero-rehash equivalent of Validate. When non-nil,
+	// page admission invokes it with the PageHeader and capacity-clipped
+	// payload already checksum-verified by OpenPage, avoiding redundant
+	// full-page CRC32C hashes on cold cache misses. When nil, Validate is used.
+	ValidateLoaded func(PageHeader, []byte, PageRef) error
 	// PageSize is the Store allocation quantum and the exact size of metadata
 	// pages. Document and overflow extents may be larger whole multiples.
 	PageSize int
@@ -1232,14 +1237,18 @@ func (c *PageCache) load(ref PageRef, pin, prefetch bool) (PageLease, error) {
 }
 
 func (c *PageCache) validateLoadedPage(page []byte, ref PageRef) (PageHeader, error) {
-	header, _, err := OpenPage(page)
+	header, payload, err := OpenPage(page)
 	if err == nil && (header.StoreID != c.options.StoreID || header.PageSize != ref.Length ||
 		header.LogicalID != ref.LogicalID || header.Generation != ref.Generation ||
 		header.Kind != ref.Kind) {
 		err = fmt.Errorf("%w: physical page identity does not match reference", ErrPageCacheReference)
 	}
-	if err == nil && c.options.Validate != nil {
-		err = c.options.Validate(page, ref)
+	if err == nil {
+		if c.options.ValidateLoaded != nil {
+			err = c.options.ValidateLoaded(header, payload, ref)
+		} else if c.options.Validate != nil {
+			err = c.options.Validate(page, ref)
+		}
 	}
 	return header, err
 }

@@ -1453,8 +1453,8 @@ func (c *Collection) structuralSplitPrimaryLeaf(keyBytes []byte) error {
 			[]storeio.SegmentedTabletRouterLeaf, []storeio.PageRef,
 			*primaryLocalizedLeafSplit, error,
 		) {
-			stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-				path.leafLease.Page(), c.storeID, route.Bucket,
+			stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+				path.leafLease.Header(), path.leafLease.Payload(), c.storeID, route.Bucket,
 			)
 			if !ok {
 				return nil, nil, nil, storeio.ErrCommonPrimaryLeafCorrupt
@@ -1698,8 +1698,8 @@ func (c *Collection) structuralSplitPrimaryMacroTablet(
 				if err != nil {
 					return nil, nil, nil, err
 				}
-				stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-					lease.Page(), c.storeID, source.bucket,
+				stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+					lease.Header(), lease.Payload(), c.storeID, source.bucket,
 				)
 				if !ok {
 					lease.Release()
@@ -1800,8 +1800,8 @@ func (c *Collection) structuralRemoveEmptyPrimaryLeaf(keyBytes []byte) error {
 	if sourceIndex < 0 {
 		return storeio.ErrSegmentedTabletRouterCorrupt
 	}
-	stripe, ok := storeio.AdmittedCompactPrimaryStripe(
-		path.leafLease.Page(), c.storeID, route.Bucket,
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+		path.leafLease.Header(), path.leafLease.Payload(), c.storeID, route.Bucket,
 	)
 	if !ok {
 		return storeio.ErrCommonPrimaryLeafCorrupt
@@ -1833,8 +1833,8 @@ func (c *Collection) primaryLeafEmpty(keyBytes []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	view, ok := storeio.AdmittedCompactPrimaryStripe(
-		lease.Page(), c.storeID, route.Bucket,
+	view, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
 	)
 	if !ok {
 		lease.Release()
@@ -2197,11 +2197,11 @@ func (c *Collection) structuralMergeUnderfilledPrimaryLeaf(
 	}
 	defer rightLease.Release()
 
-	leftStripe, leftOK := storeio.AdmittedCompactPrimaryStripe(
-		leftLease.Page(), c.storeID, left.bucket,
+	leftStripe, leftOK := storeio.AdmittedCachedCompactPrimaryStripe(
+		leftLease.Header(), leftLease.Payload(), c.storeID, left.bucket,
 	)
-	rightStripe, rightOK := storeio.AdmittedCompactPrimaryStripe(
-		rightLease.Page(), c.storeID, right.bucket,
+	rightStripe, rightOK := storeio.AdmittedCachedCompactPrimaryStripe(
+		rightLease.Header(), rightLease.Payload(), c.storeID, right.bucket,
 	)
 	if !leftOK || !rightOK {
 		return false, nil
