@@ -480,7 +480,7 @@ func durableReclaimCrashImage(t *testing.T) (string, []SegmentMeta) {
 	e, removed, _ := newReclaimableEngine(t, dir)
 	injected := errors.New("durable reclaim cut")
 	reclaimPublishHook = func(phase reclaimPublishPhase) error {
-		if phase == reclaimDurablePublished {
+		if phase == reclaimDurablePublished || phase == reclaimFileRemoved {
 			return injected
 		}
 		return nil
@@ -488,10 +488,10 @@ func durableReclaimCrashImage(t *testing.T) (string, []SegmentMeta) {
 	if err := e.ReclaimDeadPrefix(); !errors.Is(err, injected) {
 		t.Fatal(err)
 	}
-	reclaimPublishHook = nil
 	if err := e.Close(); err != nil {
 		t.Fatal(err)
 	}
+	reclaimPublishHook = nil
 	return dir, removed
 }
 
@@ -854,7 +854,7 @@ func TestDurableCrashCarriesPreAnchorCheckpointRetirements(t *testing.T) {
 	e.reclaimMinSegments = 1
 	injected := errors.New("crash after durable reclaim")
 	reclaimPublishHook = func(phase reclaimPublishPhase) error {
-		if phase == reclaimDurablePublished {
+		if phase == reclaimDurablePublished || phase == reclaimFileRemoved {
 			return injected
 		}
 		return nil

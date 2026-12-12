@@ -154,8 +154,8 @@ func (s *NodeStore) reclaimCheckpointsOnce() error {
 		s.stateMu.RUnlock()
 		return err
 	}
-	for i := range s.descriptors {
-		d := s.descriptors[i]
+	for _, idx := range s.descriptorOrder {
+		d := s.descriptors[idx]
 		if isRetiredGroupDescriptor(d) {
 			continue
 		}
@@ -234,7 +234,7 @@ func (s *NodeStore) reclaimSupersededCheckpoint(group uint64, id [16]byte) {
 	}
 	s.maintenance.Add(1)
 	key := groupCheckpointKey{group: group, id: id}
-	if _, active := s.descriptorForLogKey(group); active {
+	if s.isActiveLogKeyLocked(group) {
 		if meta, ok := s.engine.Metadata(group); ok && meta.Checkpoint.ID == id {
 			s.stateMu.RUnlock()
 			s.maintenance.Done()

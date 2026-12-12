@@ -402,6 +402,21 @@ func (q *NodeSubmissionSequencer) MaintainNodeLog() error {
 			return err
 		}
 	}
+	for _, deadKey := range s.deadLogKeysNeedingTruncate() {
+		var sub Submission
+		if err := sub.Initialize(); err != nil {
+			return err
+		}
+		if err := sub.prepareTruncateDeadGroup(deadKey); err != nil {
+			return err
+		}
+		if _, err := q.TrySubmit(&sub); err != nil {
+			return err
+		}
+		if _, err := sub.Wait(); err != nil {
+			return err
+		}
+	}
 	if err := s.ReclaimCheckpoints(); err != nil {
 		return err
 	}
@@ -431,7 +446,7 @@ func (q *NodeSubmissionSequencer) NodeMaintenanceRetryNeeded() bool {
 	dirty := exists && metadata.Checkpoint.Index < uint64(len(s.descriptors))
 	engine := s.engine
 	s.mu.Unlock()
-	return dirty || q.maintenanceRetry.Load() || engine.MaintenanceRetryNeeded()
+	return dirty || len(s.deadLogKeysNeedingTruncate()) > 0 || q.maintenanceRetry.Load() || engine.MaintenanceRetryNeeded()
 }
 
 func (s *NodeStore) publishDescriptorCatalogReference(candidate descriptorCatalogCandidate) error {
@@ -601,11 +616,14 @@ func (s *NodeStore) removeUnreferencedDescriptorCatalogs(keep [16]byte) error {
 	if err != nil {
 		return err
 	}
-	keepName := descriptorCatalogName(keep)
+	keepName := ""
+	if keep != ([16]byte{}) {
+		keepName = descriptorCatalogName(keep)
+	}
 	removed := false
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == keepName || !isDescriptorCatalogArtifact(name) {
+		if (keepName != "" && name == keepName) || !isDescriptorCatalogArtifact(name) {
 			continue
 		}
 		if err = os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {

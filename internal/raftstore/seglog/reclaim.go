@@ -201,7 +201,7 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 		}
 		return ticket, nil
 	}
-	if e.maintenanceBusy || e.log == nil || e.log.usable() != nil || e.log.metadata == nil || e.log.metadata.needsHealing || e.log.metadata.slot.HasPending || e.log.metadata.slot.ReclaimPhase != reclaimNone {
+	if e.cleanupTicket != nil || e.maintenanceBusy || e.log == nil || e.log.usable() != nil || e.log.metadata == nil || e.log.metadata.needsHealing || e.log.metadata.slot.HasPending || e.log.metadata.slot.ReclaimPhase != reclaimNone {
 		e.metaMu.Unlock()
 		return nil, errBoundsReclaimBusy
 	}
@@ -245,7 +245,7 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 
 	anchor := removed[len(removed)-1]
 	record := catalogRecord{Kind: catalogAnchor, AnchorID: anchor.ID, AnchorGeneration: anchor.Generation, AnchorHash: anchor.Hash}
-	tail, catalogHash, err := e.log.metadata.previewRecord(record, baseSlot.Generation+1)
+	tail, catalogHash, err := e.log.metadata.previewRecordFromSlot(baseSlot, record, baseSlot.Generation+1)
 	if err != nil {
 		return nil, fmt.Errorf("reclaim preview anchor: %w", err)
 	}

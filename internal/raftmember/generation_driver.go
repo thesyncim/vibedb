@@ -333,7 +333,7 @@ func (runtime *Runtime) walGenerationCaptureEligible(pressure bool) (bool, error
 	if _, err := runtime.WALRetentionInput(); err != nil {
 		return false, err
 	}
-	base, err := runtime.wal.Snapshot()
+	baseIndex, err := runtime.wal.SnapshotIndex()
 	if err != nil {
 		return false, err
 	}
@@ -342,7 +342,7 @@ func (runtime *Runtime) walGenerationCaptureEligible(pressure bool) (bool, error
 	// A journal-durable apply can advance beyond the last folded certificate.
 	// CaptureWALBase seals that exact settled apply before creating a candidate;
 	// requiring the old certificate to advance first would strand compaction.
-	return base.GetMetadata() != nil && runtime.apply.Applied() > base.GetMetadata().GetIndex(), nil
+	return baseIndex != 0 && runtime.apply.Applied() > baseIndex, nil
 }
 
 func (runtime *Runtime) prepareWALGenerationBuild(driver *walGenerationDriver) error {
@@ -363,11 +363,11 @@ func (runtime *Runtime) prepareWALGenerationBuild(driver *walGenerationDriver) e
 // hard-pressure path, which holds the lane by design (see
 // reserveReadyWithWALMaintenance).
 func (runtime *Runtime) captureWALGenerationInline(driver *walGenerationDriver) (walGenerationBuildResult, bool) {
-	base, err := runtime.wal.Snapshot()
+	baseIndex, err := runtime.wal.SnapshotIndex()
 	if err != nil {
 		return walGenerationBuildResult{err: err}, true
 	}
-	if base.GetMetadata() == nil || runtime.apply.Applied() <= base.GetMetadata().GetIndex() {
+	if baseIndex == 0 || runtime.apply.Applied() <= baseIndex {
 		return walGenerationBuildResult{}, false
 	}
 	runtime.dispatchWALGenerationBuild(driver)
@@ -444,7 +444,7 @@ func runWALGenerationBuild(
 			}
 		}
 	}()
-	base, err := wal.Snapshot()
+	baseIndex, err := wal.SnapshotIndex()
 	if err != nil {
 		return walGenerationBuildResult{err: err}
 	}
@@ -458,8 +458,8 @@ func runWALGenerationBuild(
 	if err != nil {
 		return walGenerationBuildResult{err: err}
 	}
-	if input.Snapshot.GetMetadata() == nil || base.GetMetadata() == nil ||
-		input.Snapshot.GetMetadata().GetIndex() <= base.GetMetadata().GetIndex() {
+	if input.Snapshot.GetMetadata() == nil || baseIndex == 0 ||
+		input.Snapshot.GetMetadata().GetIndex() <= baseIndex {
 		return walGenerationBuildResult{}
 	}
 	checkpoint := input.Snapshot.GetMetadata().GetIndex()
