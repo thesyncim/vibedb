@@ -32,18 +32,26 @@ import (
 func (ix *Index) ParseTINQL(input string) (Query, error) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	return parseTINQLWithDict(ix, input)
+	return parseTINQLWithAnalyzer(ix, input, ix.analyzer)
 }
 
 func parseTINQLWithDict(dict dictExpander, input string) (Query, error) {
-	p := &tinParser{ix: dict, s: input}
+	return parseTINQLWithAnalyzer(dict, input, AnalyzerDefault)
+}
+
+func parseTINQLWithAnalyzer(dict dictExpander, input string, analyzer Analyzer) (Query, error) {
+	p := &tinParser{ix: dict, s: input, analyzer: analyzer}
 	p.skipWS()
 	if p.eof() {
 		return Query{Op: OpOr}, nil
 	}
 	if !hasSyntax(input) {
 		var n int
-		scanString(input, func(uint64, uint32) { n++ })
+		if analyzer == AnalyzerDefault {
+			scanString(input, func(uint64, uint32) { n++ })
+		} else {
+			scanPortugueseString(input, analyzer == AnalyzerPortugueseStop, nil, func(uint64, uint32, []byte) { n++ })
+		}
 		if n == 0 {
 			return Query{Op: OpOr}, nil
 		}
@@ -99,6 +107,8 @@ type tinParser struct {
 	// where commas are literal term characters rather than alternative
 	// separators.
 	commaInWord bool
+	// analyzer mirrors Index.analyzer so query terms match indexed stems.
+	analyzer Analyzer
 }
 
 // rejectSpanStar errors when a span, relation, or positional operator
@@ -254,10 +264,21 @@ func unescapeWord(raw string) (unescaped string, sawWild bool, err error) {
 	return string(sb), sawWild, nil
 }
 
-// foldTokens folds raw term text to its token hashes.
+// foldTokens folds raw term text to its token hashes under AnalyzerDefault.
 func foldTokens(raw string) []uint64 {
 	var out []uint64
 	scanString(raw, func(h uint64, _ uint32) { out = append(out, h) })
+	return out
+}
+
+func (p *tinParser) foldTermTokens(raw string) []uint64 {
+	if p.analyzer == AnalyzerDefault {
+		return foldTokens(raw)
+	}
+	var out []uint64
+	scanPortugueseString(raw, p.analyzer == AnalyzerPortugueseStop, nil, func(h uint64, _ uint32, _ []byte) {
+		out = append(out, h)
+	})
 	return out
 }
 
@@ -912,7 +933,7 @@ func (p *tinParser) parseBareTerm(w string) (Query, error) {
 	if sawWild {
 		return p.finishWildcard(unescaped)
 	}
-	hashes := foldTokens(unescaped)
+	hashes := p.foldTermTokens(unescaped)
 	switch len(hashes) {
 	case 0:
 		return Query{}, p.errorf("term %q analyzes to no tokens", w)
@@ -1035,7 +1056,7 @@ func (p *tinParser) finishWildcard(unescaped string) (Query, error) {
 					return Query{}, err
 				}
 			} else {
-				h, n := FoldTerm(pc.text)
+				h, n := FoldTermWithAnalyzer(pc.text, p.analyzer)
 				if n != 1 {
 					// Unreachable: exact pieces hold no glob chars
 					// and split at every tokenizer boundary.
@@ -1302,7 +1323,7 @@ func (p *tinParser) parseContains() (Query, error) {
 	if sawWild {
 		return p.wholeWildcard(unescaped)
 	}
-	hashes := foldTokens(unescaped)
+	hashes := p.foldTermTokens(unescaped)
 	switch len(hashes) {
 	case 0:
 		return Query{}, p.errorf("CONTAINS needs exactly one term")
@@ -1703,7 +1724,7 @@ func (p *tinParser) phraseSlots(inner, raw string, rawBase int, innerRaw []int) 
 			// Inside a phrase `*?~^` are literal text: keywords,
 			// wildcards, and modifiers keep no special meaning
 			// here, so the tokenizer simply folds them away.
-			hashes := foldTokens(word)
+			hashes := p.foldTermTokens(word)
 			for _, h := range hashes {
 				slots = append(slots, PhrasePos{Alts: []uint64{h}})
 			}
