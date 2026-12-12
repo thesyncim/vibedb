@@ -118,6 +118,8 @@ type nodeReadWorkspace struct {
 	cryptoWork    objectCryptoWorkspace
 	aad           [40]byte
 	nonce         [12]byte
+	locsBuf       [128]seglog.EntryLocation
+	lease         seglog.ReadLease
 	cipherBuf     []byte
 	plainBuf      []byte
 	lz4Buf        []byte
@@ -456,6 +458,13 @@ func OpenNodeStore(dir string, expected NodeIdentity, key Key, options NodeStore
 			if err == nil {
 				err = store.reclaimCheckpointsOnce()
 			}
+			if err == nil {
+				var keepCatalog [16]byte
+				if descMeta, ok := engine.Metadata(nodeDescriptorGroup); ok {
+					keepCatalog = descMeta.Checkpoint.ID
+				}
+				err = store.removeUnreferencedDescriptorCatalogs(keepCatalog)
+			}
 		}
 	}
 	if err != nil {
@@ -657,8 +666,20 @@ func (s *NodeStore) getReadWorkspace() *nodeReadWorkspace {
 	}
 }
 
+const maxRetainedReadWorkspaceBufBytes = 256 << 10
+
 func (s *NodeStore) putReadWorkspace(ws *nodeReadWorkspace) {
+	ws.lease.Close()
 	ws.cacheValid = false
+	if cap(ws.cipherBuf) > maxRetainedReadWorkspaceBufBytes {
+		ws.cipherBuf = nil
+	}
+	if cap(ws.plainBuf) > maxRetainedReadWorkspaceBufBytes {
+		ws.plainBuf = nil
+	}
+	if cap(ws.lz4Buf) > maxRetainedReadWorkspaceBufBytes {
+		ws.lz4Buf = nil
+	}
 	select {
 	case s.readSlots <- ws:
 	default:
@@ -2016,47 +2037,56 @@ func (s *NodeStore) registerGroupSequencedAt(
 	descriptor GroupDescriptor, snapshot *pb.Snapshot, incarnation uint64, replaces *GroupDescriptor,
 ) (GroupIncarnation, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.usable(); err != nil {
+		s.mu.Unlock()
 		return GroupIncarnation{}, err
 	}
 	if s.sequencer == nil {
+		s.mu.Unlock()
 		return GroupIncarnation{}, ErrInvalid
 	}
-	return s.registerGroupLockedMode(descriptor, snapshot, incarnation, true, replaces)
+	result, previousCP, err := s.registerGroupLockedMode(descriptor, snapshot, incarnation, true, replaces)
+	s.mu.Unlock()
+	if err == nil && previousCP.id != ([16]byte{}) {
+		s.reclaimSupersededCheckpoint(previousCP.group, previousCP.id)
+	}
+	return result, err
 }
 
 func (s *NodeStore) registerGroupLocked(descriptor GroupDescriptor, snapshot *pb.Snapshot) (GroupIncarnation, error) {
-	return s.registerGroupLockedMode(descriptor, snapshot, 1, false, nil)
+	result, _, err := s.registerGroupLockedMode(descriptor, snapshot, 1, false, nil)
+	return result, err
 }
 
 func (s *NodeStore) registerGroupLockedAt(
 	descriptor GroupDescriptor, snapshot *pb.Snapshot, incarnation uint64,
 ) (GroupIncarnation, error) {
-	return s.registerGroupLockedMode(descriptor, snapshot, incarnation, true, nil)
+	result, _, err := s.registerGroupLockedMode(descriptor, snapshot, incarnation, true, nil)
+	return result, err
 }
 
 // Ordinary descriptor retries preserve the existing incarnation. Dynamic installs
 // must additionally match the incarnation committed by their controller.
-func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot *pb.Snapshot, incarnation uint64, exactIncarnation bool, replaces *GroupDescriptor) (GroupIncarnation, error) {
+func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot *pb.Snapshot, incarnation uint64, exactIncarnation bool, replaces *GroupDescriptor) (GroupIncarnation, groupCheckpointKey, error) {
 	if descriptor.LogKey != 0 || validateGroupDescriptor(descriptor, true) != nil {
-		return GroupIncarnation{}, ErrBounds
+		return GroupIncarnation{}, groupCheckpointKey{}, ErrBounds
 	}
 	if incarnation == 0 {
-		return GroupIncarnation{}, ErrInvalid
+		return GroupIncarnation{}, groupCheckpointKey{}, ErrInvalid
 	}
 	if snapshot != nil {
 		if err := validateSnapshotBase(snapshot, descriptor.MemberID); err != nil {
-			return GroupIncarnation{}, err
+			return GroupIncarnation{}, groupCheckpointKey{}, err
 		}
 	}
 	position, found := slices.BinarySearchFunc(s.descriptorOrder, descriptor.GroupID, func(index uint32, target [16]byte) int {
 		return bytes.Compare(s.descriptors[index].GroupID[:], target[:])
 	})
 	var previous GroupDescriptor
+	var previousCP groupCheckpointKey
 	var retiredIncarnation uint64
 	if !found && replaces != nil {
-		return GroupIncarnation{}, ErrIdentityMismatch
+		return GroupIncarnation{}, groupCheckpointKey{}, ErrIdentityMismatch
 	}
 	if found && replaces != nil {
 		existing := s.descriptors[s.descriptorOrder[position]]
@@ -2073,24 +2103,24 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 				}
 			}
 			if predecessor != *replaces {
-				return GroupIncarnation{}, ErrIdentityMismatch
+				return GroupIncarnation{}, groupCheckpointKey{}, ErrIdentityMismatch
 			}
 		} else {
 			if existing != *replaces || !replacementDescriptor(existing, descriptor) || snapshot == nil {
-				return GroupIncarnation{}, ErrIdentityMismatch
+				return GroupIncarnation{}, groupCheckpointKey{}, ErrIdentityMismatch
 			}
 			conf := snapshot.GetMetadata().GetConfState()
 			if slices.Contains(conf.Voters, existing.MemberID) || slices.Contains(conf.Learners, existing.MemberID) ||
 				len(conf.VotersOutgoing) != 0 || len(conf.LearnersNext) != 0 || conf.GetAutoLeave() {
-				return GroupIncarnation{}, ErrIdentityMismatch
+				return GroupIncarnation{}, groupCheckpointKey{}, ErrIdentityMismatch
 			}
 			state, ok := s.engine.Summary(existing.LogKey)
 			if !ok || state.NodeIncarnation == math.MaxUint64 {
-				return GroupIncarnation{}, ErrCorrupt
+				return GroupIncarnation{}, groupCheckpointKey{}, ErrCorrupt
 			}
 			metadata, ok := s.engine.Metadata(existing.LogKey)
 			if !ok || snapshot.GetMetadata().GetIndex() < metadata.Hard.Commit {
-				return GroupIncarnation{}, ErrRetryConflict
+				return GroupIncarnation{}, groupCheckpointKey{}, ErrRetryConflict
 			}
 			for _, retained := range s.descriptors {
 				if isRetiredGroupDescriptor(retained) {
@@ -2098,10 +2128,13 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 				}
 				if retained.GroupID == descriptor.GroupID &&
 					(retained.MemberID == descriptor.MemberID || retained.StoreID == descriptor.StoreID) {
-					return GroupIncarnation{}, ErrIdentityMismatch
+					return GroupIncarnation{}, groupCheckpointKey{}, ErrIdentityMismatch
 				}
 			}
 			previous, retiredIncarnation = existing, state.NodeIncarnation+1
+			if metadata.Checkpoint.ID != ([16]byte{}) {
+				previousCP = groupCheckpointKey{group: existing.LogKey, id: metadata.Checkpoint.ID}
+			}
 		}
 	}
 	if found && previous.LogKey == 0 {
@@ -2109,49 +2142,49 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 		request := descriptor
 		request.LogKey = existing.LogKey
 		if existing != request {
-			return GroupIncarnation{}, ErrIdentityMismatch
+			return GroupIncarnation{}, groupCheckpointKey{}, ErrIdentityMismatch
 		}
 		state, ok := s.engine.Summary(existing.LogKey)
 		// CreateNodeStore installs initial groups before their first runtime
 		// incarnation. Zero is valid here: an exact retry must return the
 		// retained fence, not reject or silently mint a new one.
 		if !ok {
-			return GroupIncarnation{}, ErrCorrupt
+			return GroupIncarnation{}, groupCheckpointKey{}, ErrCorrupt
 		}
 		if snapshot != nil {
 			metadata, ok := s.engine.Metadata(existing.LogKey)
 			if !ok {
-				return GroupIncarnation{}, ErrCorrupt
+				return GroupIncarnation{}, groupCheckpointKey{}, ErrCorrupt
 			}
 			if metadata.Checkpoint.Index != snapshot.GetMetadata().GetIndex() ||
 				metadata.Checkpoint.Term != snapshot.GetMetadata().GetTerm() {
-				return GroupIncarnation{}, ErrRetryConflict
+				return GroupIncarnation{}, groupCheckpointKey{}, ErrRetryConflict
 			}
 			retained, err := s.loadCheckpoint(existing.LogKey, metadata.Checkpoint)
 			if err != nil {
-				return GroupIncarnation{}, err
+				return GroupIncarnation{}, groupCheckpointKey{}, err
 			}
 			// Compare the canonical wire payload, not protobuf pointer presence.
 			want, err := marshalSnapshot(snapshot)
 			if err != nil {
-				return GroupIncarnation{}, err
+				return GroupIncarnation{}, groupCheckpointKey{}, err
 			}
 			got, err := marshalSnapshot(retained)
 			if err != nil {
-				return GroupIncarnation{}, err
+				return GroupIncarnation{}, groupCheckpointKey{}, err
 			}
 			if !bytes.Equal(got, want) {
-				return GroupIncarnation{}, ErrRetryConflict
+				return GroupIncarnation{}, groupCheckpointKey{}, ErrRetryConflict
 			}
 		}
 		if exactIncarnation && state.NodeIncarnation != incarnation {
-			return GroupIncarnation{}, ErrRetryConflict
+			return GroupIncarnation{}, groupCheckpointKey{}, ErrRetryConflict
 		}
-		return GroupIncarnation{GroupID: existing.LogKey, Incarnation: state.NodeIncarnation}, nil
+		return GroupIncarnation{GroupID: existing.LogKey, Incarnation: state.NodeIncarnation}, groupCheckpointKey{}, nil
 	}
 	// Capacity limits apply to new groups, not exact unknown-outcome retries.
 	if len(s.descriptors) == cap(s.descriptors) || s.nextLogKey == 0 || s.nextLogKey >= nodeDescriptorGroup {
-		return GroupIncarnation{}, ErrBounds
+		return GroupIncarnation{}, groupCheckpointKey{}, ErrBounds
 	}
 	descriptor.LogKey = s.nextLogKey
 	var checkpoint seglog.Checkpoint
@@ -2159,23 +2192,23 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 		var err error
 		checkpoint, err = s.publishCheckpointPinnedKey(descriptor.LogKey, snapshot)
 		if err != nil {
-			return GroupIncarnation{}, err
+			return GroupIncarnation{}, groupCheckpointKey{}, err
 		}
 		defer s.unpinCheckpoint(descriptor.LogKey, checkpoint.ID)
 		if s.checkpointHookTest != nil {
 			if err = s.checkpointHookTest(CheckpointBeforeLogReference); err != nil {
-				return GroupIncarnation{}, err
+				return GroupIncarnation{}, groupCheckpointKey{}, err
 			}
 		}
 	}
 	if err := s.engine.ReserveGroup(descriptor.LogKey, int(s.bounds.maxEntriesPerGroup)); err != nil {
-		return GroupIncarnation{}, err
+		return GroupIncarnation{}, groupCheckpointKey{}, err
 	}
 	s.plainArena = s.plainArena[:0]
 	var err error
 	s.plainArena, err = appendGroupDescriptor(s.plainArena, descriptor)
 	if err != nil {
-		return GroupIncarnation{}, err
+		return GroupIncarnation{}, groupCheckpointKey{}, err
 	}
 	s.waveEntryArena[0] = seglog.Entry{Index: descriptor.LogKey, Term: 1, DataOffset: 0, DataBytes: uint64(len(s.plainArena))}
 	s.waveBatches[0] = seglog.ReadyBatch{GroupID: descriptor.LogKey, BeginIncarnation: incarnation}
@@ -2204,18 +2237,18 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 		s.waveBatches[0], s.waveBatches[1], s.waveBatches[2] = s.waveBatches[2], s.waveBatches[0], s.waveBatches[1]
 	}
 	if err = s.packWaveExtents(waveID, waveCount); err != nil {
-		return GroupIncarnation{}, err
+		return GroupIncarnation{}, groupCheckpointKey{}, err
 	}
 	if err = s.engine.PersistWave(seglog.Wave{ID: waveID, Batches: s.waveBatches[:waveCount], Blob: s.cipherArena}); err != nil {
 		if fatal := s.engine.FatalError(); fatal != nil {
 			s.poisonWithStateLock(fatal)
-			return GroupIncarnation{}, errors.Join(ErrPersistenceUnknown, err, fatal)
+			return GroupIncarnation{}, groupCheckpointKey{}, errors.Join(ErrPersistenceUnknown, err, fatal)
 		}
-		return GroupIncarnation{}, err
+		return GroupIncarnation{}, groupCheckpointKey{}, err
 	}
 	if err = s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
-		return GroupIncarnation{}, errors.Join(ErrPersistenceUnknown, err)
+		return GroupIncarnation{}, groupCheckpointKey{}, errors.Join(ErrPersistenceUnknown, err)
 	}
 	s.stateMu.Lock()
 	s.descriptors = append(s.descriptors, descriptor)
@@ -2228,10 +2261,20 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 	s.publishCoordinatesLocked(nodeDescriptorGroup, nil, nil)
 	s.publishCoordinatesLocked(descriptor.LogKey, nil, nil)
 	if previous.LogKey != 0 {
-		s.publishCoordinatesLocked(previous.LogKey, nil, nil)
+		delete(s.commitHints, previous.LogKey)
+		s.coordinateMu.Lock()
+		delete(s.coordinates, previous.LogKey)
+		s.coordinateMu.Unlock()
 	}
 	s.stateMu.Unlock()
-	return GroupIncarnation{GroupID: descriptor.LogKey, Incarnation: incarnation}, nil
+	if previous.LogKey != 0 {
+		// Unpin sealed WAL segments held by the superseded replica so dead
+		// segments remain reclaimable. Backpressure defers safely to MaintainNodeLog.
+		if truncErr := s.truncateDeadLogKeyLocked(previous.LogKey); truncErr != nil && errors.Is(truncErr, ErrPersistenceUnknown) {
+			return GroupIncarnation{}, previousCP, truncErr
+		}
+	}
+	return GroupIncarnation{GroupID: descriptor.LogKey, Incarnation: incarnation}, previousCP, nil
 }
 
 // RetireGroup durably unregisters an active group from the node-wide log and
@@ -2359,7 +2402,138 @@ func (s *NodeStore) retireGroupLocked(groupID [16]byte) (groupCheckpointKey, err
 	s.coordinateMu.Unlock()
 	s.publishCoordinatesLocked(nodeDescriptorGroup, nil, nil)
 	s.stateMu.Unlock()
+	// Immediately unpin sealed WAL segments held by the retired group so
+	// dead segments past the retired group remain reclaimable. Backpressure
+	// defers safely to MaintainNodeLog (or a direct WaitSeal retry).
+	if truncErr := s.truncateDeadLogKeyLocked(existing.LogKey); truncErr != nil && errors.Is(truncErr, ErrPersistenceUnknown) {
+		return retiredCP, truncErr
+	}
 	return retiredCP, nil
+}
+
+// isActiveLogKeyLocked reports whether logKey is currently the active
+// descriptor for its Raft GroupID. Requires s.stateMu (RLock or Lock).
+func (s *NodeStore) isActiveLogKeyLocked(logKey uint64) bool {
+	if logKey == 0 || logKey > uint64(len(s.descriptors)) {
+		return false
+	}
+	d := s.descriptors[logKey-1]
+	if isRetiredGroupDescriptor(d) {
+		return false
+	}
+	if _, retired := s.retiredLogKeys[logKey]; retired {
+		return false
+	}
+	position, found := slices.BinarySearchFunc(s.descriptorOrder, d.GroupID, func(index uint32, target [16]byte) int {
+		return bytes.Compare(s.descriptors[index].GroupID[:], target[:])
+	})
+	return found && s.descriptors[s.descriptorOrder[position]].LogKey == logKey
+}
+
+func (s *NodeStore) deadLogKeysNeedingTruncate() []uint64 {
+	if s == nil {
+		return nil
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	if s.usableReadLocked() != nil || s.engine == nil {
+		return nil
+	}
+	var dead []uint64
+	for i := range s.descriptors {
+		d := s.descriptors[i]
+		if isRetiredGroupDescriptor(d) || s.isActiveLogKeyLocked(d.LogKey) {
+			continue
+		}
+		if meta, ok := s.engine.Metadata(d.LogKey); ok && meta.LastIndex != 0 && meta.FirstIndex <= meta.LastIndex {
+			dead = append(dead, d.LogKey)
+		}
+	}
+	return dead
+}
+
+func (s *NodeStore) truncateDeadLogKeySequenced(logKey uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return err
+	}
+	if s.sequencer == nil {
+		return ErrInvalid
+	}
+	s.stateMu.RLock()
+	active := s.isActiveLogKeyLocked(logKey)
+	s.stateMu.RUnlock()
+	if active {
+		return nil
+	}
+	return s.truncateDeadLogKeyLocked(logKey)
+}
+
+// truncateDeadLogKeyLocked truncates all retained WAL entries of an already
+// fenced (retired or replaced) log key through its LastIndex so seglog drops
+// all sealedRunRefs and never pins dead WAL segments behind the dead group.
+// Requires s.mu.Lock() and must NOT hold s.stateMu.
+func (s *NodeStore) truncateDeadLogKeyLocked(logKey uint64) error {
+	if logKey == 0 || logKey >= nodeDescriptorGroup || s.engine == nil {
+		return nil
+	}
+	meta, ok := s.engine.Metadata(logKey)
+	if !ok || meta.LastIndex == 0 || meta.FirstIndex > meta.LastIndex {
+		return nil
+	}
+	_, lastTerm, compacted, found, err := s.engine.LookupExact(logKey, meta.LastIndex)
+	if err != nil {
+		if errors.Is(err, seglog.ErrBackpressure) {
+			return errors.Join(ErrDurabilityBackpressure, err)
+		}
+		return err
+	}
+	if !found || compacted || lastTerm == 0 {
+		return nil
+	}
+	if err = s.proveNamespace(); err != nil {
+		s.poisonWithStateLock(err)
+		return errors.Join(ErrPersistenceUnknown, err)
+	}
+	s.waveBatches[0] = seglog.ReadyBatch{
+		GroupID:       logKey,
+		TruncateIndex: meta.LastIndex,
+		TruncateTerm:  lastTerm,
+	}
+	if meta.Hard.Commit < meta.LastIndex {
+		h := meta.Hard
+		if lastTerm > h.Term {
+			h.Term = lastTerm
+			h.Vote = 0
+		}
+		h.Commit = meta.LastIndex
+		s.waveHard[0] = h
+		s.waveBatches[0].Hard = &s.waveHard[0]
+	}
+	var canonical [48]byte
+	copy(canonical[:24], []byte("vibedb/dead-log-truncate"))
+	binary.LittleEndian.PutUint64(canonical[24:32], logKey)
+	binary.LittleEndian.PutUint64(canonical[32:40], meta.LastIndex)
+	binary.LittleEndian.PutUint64(canonical[40:48], lastTerm)
+	digest := sha256.Sum256(canonical[:])
+	var waveID seglog.WaveID
+	copy(waveID[:], digest[:16])
+	if err = s.engine.PersistWave(seglog.Wave{ID: waveID, Batches: s.waveBatches[:1]}); err != nil {
+		if fatal := s.engine.FatalError(); fatal != nil {
+			s.poisonWithStateLock(fatal)
+			return errors.Join(ErrPersistenceUnknown, err, fatal)
+		}
+		if errors.Is(err, seglog.ErrBackpressure) {
+			return errors.Join(ErrDurabilityBackpressure, err)
+		}
+		return err
+	}
+	if err = s.proveNamespace(); err != nil {
+		s.poisonWithStateLock(err)
+		return errors.Join(ErrPersistenceUnknown, err)
+	}
+	return nil
 }
 
 func nodeWaveID(ready []NodeReady) seglog.WaveID {
@@ -2871,6 +3045,44 @@ func (v *GroupView) Snapshot() (*pb.Snapshot, error) {
 	return s.loadCheckpointForMember(v.group, descriptor.MemberID, cp)
 }
 
+// CheckpointIndex returns the durable checkpoint base index for this group
+// without reading, decrypting, or unmarshaling the checkpoint file from disk.
+func (v *GroupView) CheckpointIndex() (uint64, error) {
+	if v == nil || v.store == nil {
+		return 0, ErrInvalid
+	}
+	cp, found, err := v.cachedCheckpoint()
+	if err != nil {
+		return 0, err
+	}
+	if found {
+		if cp.ID == ([16]byte{}) {
+			return 0, nil
+		}
+		return cp.Index, nil
+	}
+	s := v.store
+	s.stateMu.RLock()
+	if err := s.usableReadLocked(); err != nil {
+		s.stateMu.RUnlock()
+		return 0, err
+	}
+	state, ok := s.engine.Metadata(v.group)
+	if !ok {
+		s.stateMu.RUnlock()
+		return 0, raft.ErrUnavailable
+	}
+	if _, validDesc := s.descriptorForLogKey(v.group); !validDesc {
+		s.stateMu.RUnlock()
+		return 0, ErrCorrupt
+	}
+	s.stateMu.RUnlock()
+	if state.Checkpoint.ID == ([16]byte{}) {
+		return 0, nil
+	}
+	return state.Checkpoint.Index, nil
+}
+
 func entriesInitialCap(count, maxSize uint64) int {
 	if count == 0 {
 		return 0
@@ -3004,118 +3216,107 @@ func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 		return buf
 	}
 
-	for index := lo; index < hi; index++ {
-		loc, _, compacted, found, lookupErr := s.engine.LookupExact(v.group, index)
+	for index := lo; index < hi; {
+		count, compacted, lookupErr := s.engine.LookupRangeInto(v.group, index, hi, ws.locsBuf[:], &ws.lease)
 		if lookupErr != nil {
+			ws.lease.Close()
 			if readErr := s.coordinateReadError(); readErr != nil {
 				return nil, readErr
 			}
 			return nil, lookupErr
 		}
 		if compacted {
+			ws.lease.Close()
 			return nil, raft.ErrCompacted
 		}
-		if !found {
+		if count == 0 {
+			ws.lease.Close()
 			return nil, raft.ErrUnavailable
 		}
-		if loc.Index != index {
-			// Concurrent checkpoint/truncation advanced base to index.
-			return nil, raft.ErrCompacted
-		}
-		var codec byte = nodeExtentCodecRaw
-		var origLen int
-		var encoded []byte
-		if loc.Bytes != 0 {
-			if !ws.cacheValid || ws.cachedSegment != loc.SegmentID || ws.cachedOffset != loc.Offset || ws.cachedBatch != loc.BatchID || ws.cachedExtent != loc.ExtentID {
-				if loc.Bytes > s.bounds.maxWaveBytes || loc.Bytes > uint64(math.MaxInt) {
-					return nil, ErrBounds
-				}
-				if uint64(cap(ws.cipherBuf)) < loc.Bytes {
-					ws.cipherBuf = make([]byte, int(loc.Bytes))
-				}
-				ciphertext, readErr := s.engine.ReadLocation(loc, ws.cipherBuf[:int(loc.Bytes)])
-				if readErr != nil && errors.Is(readErr, seglog.ErrBounds) {
-					// Reader was evicted, rotated, or reclaimed between LookupExact and ReadLocation;
-					// re-resolve with a pinned lease.
-					var lease seglog.ReadLease
-					loc, _, compacted, found, lease, lookupErr = s.engine.LookupExactLease(v.group, index)
-					if lookupErr != nil {
-						lease.Close()
+		stopped := false
+		for i := 0; i < count; i++ {
+			loc := ws.locsBuf[i]
+			wantIndex := index + uint64(i)
+			if loc.Index != wantIndex {
+				ws.lease.Close()
+				return nil, raft.ErrCompacted
+			}
+			var codec byte = nodeExtentCodecRaw
+			var origLen int
+			var encoded []byte
+			if loc.Bytes != 0 {
+				if !ws.cacheValid || ws.cachedSegment != loc.SegmentID || ws.cachedOffset != loc.Offset || ws.cachedBatch != loc.BatchID || ws.cachedExtent != loc.ExtentID {
+					if loc.Bytes > s.bounds.maxWaveBytes || loc.Bytes > uint64(math.MaxInt) {
+						ws.lease.Close()
+						return nil, ErrBounds
+					}
+					if uint64(cap(ws.cipherBuf)) < loc.Bytes {
+						ws.cipherBuf = make([]byte, int(loc.Bytes))
+					}
+					var ciphertext []byte
+					var readErr error
+					if ws.lease.Valid() {
+						ciphertext, readErr = ws.lease.Read(loc, ws.cipherBuf[:int(loc.Bytes)])
+					} else {
+						ciphertext, readErr = s.engine.ReadLocation(loc, ws.cipherBuf[:int(loc.Bytes)])
+					}
+					if readErr != nil {
+						ws.lease.Close()
 						if coordErr := s.coordinateReadError(); coordErr != nil {
 							return nil, coordErr
 						}
-						return nil, lookupErr
+						return nil, readErr
 					}
-					if compacted {
-						lease.Close()
-						return nil, raft.ErrCompacted
-					}
-					if !found {
-						lease.Close()
-						return nil, raft.ErrUnavailable
-					}
-					if loc.Index != index {
-						lease.Close()
-						return nil, raft.ErrCompacted
-					}
-					if loc.Bytes != 0 {
-						if err := s.loadExtentWithLease(ws, loc, lease); err != nil {
-							if coordErr := s.coordinateReadError(); coordErr != nil {
-								return nil, coordErr
-							}
-							return nil, err
-						}
-					} else {
-						lease.Close()
-					}
-				} else if readErr != nil {
-					if coordErr := s.coordinateReadError(); coordErr != nil {
-						return nil, coordErr
-					}
-					return nil, readErr
-				} else {
 					if err := s.decryptExtentIntoWorkspace(ws, loc, ciphertext); err != nil {
+						ws.lease.Close()
 						return nil, err
 					}
 				}
-			}
-			if loc.Bytes != 0 {
 				if loc.DataOffset > uint64(len(ws.plainBuf)) || loc.DataBytes > uint64(len(ws.plainBuf))-loc.DataOffset {
+					ws.lease.Close()
 					return nil, ErrCorrupt
 				}
 				var inspectErr error
 				codec, origLen, encoded, inspectErr = s.inspectExtentEntry(ws.plainBuf[loc.DataOffset : loc.DataOffset+loc.DataBytes])
 				if inspectErr != nil {
+					ws.lease.Close()
 					return nil, inspectErr
 				}
 			}
+			entrySize := entryWireBytes(loc.Type, loc.Term, loc.Index, origLen)
+			if len(result) > 0 && (size > math.MaxUint64-entrySize || size+entrySize > maxSize) {
+				stopped = true
+				break
+			}
+			var data []byte
+			if origLen > 0 {
+				data = allocPayload(origLen)
+				if codec == nodeExtentCodecLZ4 {
+					n, err := lz4.UncompressBlock(encoded, data)
+					if err != nil || n != origLen {
+						ws.lease.Close()
+						return nil, ErrCorrupt
+					}
+				} else {
+					copy(data, encoded)
+				}
+			}
+			slab := allocSlab()
+			slab.term = loc.Term
+			slab.index = loc.Index
+			slab.entryType = loc.Type
+			slab.entry.Term = &slab.term
+			slab.entry.Index = &slab.index
+			slab.entry.Type = &slab.entryType
+			slab.entry.Data = data
+			size += entrySize
+			result = append(result, &slab.entry)
 		}
-		entrySize := entryWireBytes(loc.Type, loc.Term, loc.Index, origLen)
-		if len(result) > 0 && (size > math.MaxUint64-entrySize || size+entrySize > maxSize) {
+		ws.lease.Close()
+		if stopped {
 			break
 		}
-		var data []byte
-		if origLen > 0 {
-			data = allocPayload(origLen)
-			if codec == nodeExtentCodecLZ4 {
-				n, err := lz4.UncompressBlock(encoded, data)
-				if err != nil || n != origLen {
-					return nil, ErrCorrupt
-				}
-			} else {
-				copy(data, encoded)
-			}
-		}
-		slab := allocSlab()
-		slab.term = loc.Term
-		slab.index = loc.Index
-		slab.entryType = loc.Type
-		slab.entry.Term = &slab.term
-		slab.entry.Index = &slab.index
-		slab.entry.Type = &slab.entryType
-		slab.entry.Data = data
-		size += entrySize
-		result = append(result, &slab.entry)
+		index += uint64(count)
 	}
 	if readErr := s.coordinateReadError(); readErr != nil {
 		return nil, readErr

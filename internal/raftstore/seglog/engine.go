@@ -377,7 +377,28 @@ func (lease ReadLease) Close() {
 	if lease.state == nil || lease.state.released.Swap(true) {
 		return
 	}
-	lease.state.engine.releaseReaderLease(lease.state.reader)
+	reader := lease.state.reader
+	lease.state.reader = nil
+	lease.state.engine.releaseReaderLease(reader)
+}
+
+func (e *Engine) bindLease(dst *ReadLease, reader *segmentReader) {
+	if dst == nil {
+		if reader != nil {
+			e.releaseReaderLease(reader)
+		}
+		return
+	}
+	if reader == nil {
+		dst.Close()
+		return
+	}
+	if dst.state == nil {
+		dst.state = &readLeaseState{}
+	}
+	dst.state.reader = reader
+	dst.state.engine = e
+	dst.state.released.Store(false)
 }
 
 // Read reads one entry through the pinned reader generation. The caller must
@@ -1626,6 +1647,150 @@ func (e *Engine) LookupExactLease(group, index uint64) (location EntryLocation, 
 	return location, term, compacted, ok, ReadLease{state: &readLeaseState{reader: reader, engine: e}}, nil
 }
 
+// LookupRangeInto resolves up to len(dst) contiguous entry locations starting
+// at lo (bounded by hi and the covering segment/run) under a single metadata
+// lock and binds one pinned ReadLease covering the returned segment into lease.
+// The caller must call lease.Close() when done reading from the segment; reusing
+// the same ReadLease across calls avoids heap allocation.
+func (e *Engine) LookupRangeInto(group, lo, hi uint64, dst []EntryLocation, lease *ReadLease) (n int, compacted bool, err error) {
+	if lease != nil {
+		lease.Close()
+	}
+	if e == nil {
+		return 0, false, ErrRaftState
+	}
+	if lo >= hi || len(dst) == 0 {
+		return 0, false, nil
+	}
+	for attempt := 0; attempt < 4; attempt++ {
+		e.metaMu.RLock()
+		if e.log == nil {
+			e.metaMu.RUnlock()
+			return 0, false, ErrRaftState
+		}
+		if err := e.log.usable(); err != nil {
+			e.metaMu.RUnlock()
+			return 0, false, err
+		}
+		if e.closing {
+			e.metaMu.RUnlock()
+			return 0, false, os.ErrClosed
+		}
+		g, exists := e.groups[group]
+		if !exists {
+			e.metaMu.RUnlock()
+			return 0, false, nil
+		}
+		base := max(g.Checkpoint.Index, g.TruncateIndex)
+		if lo <= base {
+			e.metaMu.RUnlock()
+			return 0, true, nil
+		}
+		wantEnd := hi
+		if limit := lo + uint64(len(dst)); limit > lo && limit < wantEnd {
+			wantEnd = limit
+		}
+		position := sort.Search(len(g.Entries), func(i int) bool { return g.Entries[i].Index >= lo })
+		if position < len(g.Entries) && g.Entries[position].Index == lo {
+			segID := g.Entries[position].SegmentID
+			count := 0
+			anyBytes := false
+			for position+count < len(g.Entries) {
+				entry := g.Entries[position+count]
+				if entry.Index != lo+uint64(count) || entry.Index >= wantEnd || entry.SegmentID != segID {
+					break
+				}
+				dst[count] = entry
+				if entry.Bytes != 0 {
+					anyBytes = true
+				}
+				count++
+			}
+			if !anyBytes {
+				e.metaMu.RUnlock()
+				return count, false, nil
+			}
+			if segID == e.log.state.ActiveID {
+				e.readerMu.Lock()
+				ar := e.activeReader
+				if ar != nil && ar.id == segID && ar.file != nil && ar.state == segmentReaderAccepting {
+					ar.leases.Add(1)
+					e.readerMu.Unlock()
+					e.metaMu.RUnlock()
+					e.bindLease(lease, ar)
+					return count, false, nil
+				}
+				e.readerMu.Unlock()
+				e.metaMu.RUnlock()
+				return count, false, nil
+			}
+			e.readerMu.Lock()
+			cached, acquired := e.acquireReaderRefLocked(segID)
+			e.readerMu.Unlock()
+			e.metaMu.RUnlock()
+			if acquired {
+				e.bindLease(lease, cached)
+				return count, false, nil
+			}
+			prepared, _, prepErr := e.prepareAndAcquireReader(segID, true)
+			if prepErr != nil {
+				if errors.Is(prepErr, errBoundsReclaimedSegment) {
+					continue
+				}
+				return 0, false, prepErr
+			}
+			if prepared == nil {
+				continue
+			}
+			e.bindLease(lease, prepared)
+			return count, false, nil
+		}
+		var run sealedRunRef
+		foundRun := false
+		for i := len(g.sealed) - 1; i >= 0; i-- {
+			candidate := g.sealed[i]
+			if lo >= candidate.First && lo <= candidate.Last {
+				run = candidate
+				foundRun = true
+				break
+			}
+		}
+		if !foundRun {
+			e.metaMu.RUnlock()
+			return 0, false, nil
+		}
+		batchEnd := min(wantEnd, run.Last+1)
+		count := int(batchEnd - lo)
+		e.readerMu.Lock()
+		pinned, acquired := e.acquireReaderRefLocked(run.SegmentID)
+		e.readerMu.Unlock()
+		e.metaMu.RUnlock()
+		if !acquired {
+			var prepErr error
+			pinned, _, prepErr = e.prepareAndAcquireReader(run.SegmentID, true)
+			if prepErr != nil {
+				if errors.Is(prepErr, errBoundsReclaimedSegment) {
+					continue
+				}
+				return 0, false, prepErr
+			}
+			if pinned == nil {
+				continue
+			}
+		}
+		pinned.routesMu.Lock()
+		routeErr := pinned.routes.RangeInto(run, lo, batchEnd, dst[:count])
+		pinned.routesMu.Unlock()
+		if routeErr != nil {
+			e.releaseReaderLease(pinned)
+			return 0, false, routeErr
+		}
+		e.bindLease(lease, pinned)
+		return count, false, nil
+	}
+	return 0, false, ErrBounds
+}
+
 // LookupAndRead fuses location resolution with reader acquisition for both
 // active and sealed read paths without allocating a ReadLease handle.
 func (e *Engine) LookupAndRead(group, index uint64, dst []byte) (location EntryLocation, data []byte, term uint64, compacted, ok bool, err error) {
@@ -2727,6 +2892,19 @@ func (e *Engine) releaseWaveReference(id WaveID) {
 	e.waves[id] = state
 }
 
+func (g *engineGroup) shrinkSealedRuns() {
+	if len(g.sealed) == 0 {
+		g.sealed = nil
+		return
+	}
+	if cap(g.sealed) <= 64 || cap(g.sealed) <= 4*len(g.sealed) {
+		return
+	}
+	grown := make([]sealedRunRef, len(g.sealed), max(len(g.sealed)*2, 16))
+	copy(grown, g.sealed)
+	g.sealed = grown
+}
+
 func (g *engineGroup) clipSealedSuffix(last uint64) {
 	kept := g.sealed[:0]
 	for i := range g.sealed {
@@ -2741,6 +2919,7 @@ func (g *engineGroup) clipSealedSuffix(last uint64) {
 		kept = append(kept, run)
 	}
 	g.sealed = kept
+	g.shrinkSealedRuns()
 }
 
 func (g *engineGroup) clipSealedThrough(index uint64) {
@@ -2757,6 +2936,7 @@ func (g *engineGroup) clipSealedThrough(index uint64) {
 		kept = append(kept, run)
 	}
 	g.sealed = kept
+	g.shrinkSealedRuns()
 }
 
 func (g *engineGroup) addSealedRun(run sealedRunRef) {
@@ -3136,6 +3316,8 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 		}
 		return err
 	}
+	var unusedReserveFile *os.File
+	var unusedReservePath, unusedReserveDir string
 	e.metaMu.Lock()
 	e.log.metadata.commitPublished(prepared)
 	if hook != nil {
@@ -3148,7 +3330,6 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 		}
 		e.metaMu.Lock()
 	}
-	defer e.metaMu.Unlock()
 	state := e.log.state
 	if grownSegments != nil {
 		copy(grownFences, e.reclaimAfter)
@@ -3161,7 +3342,9 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 		state.Reserves[reserveIndex] = reserve
 		e.log.reserveFiles[reserveIndex] = reserveFile
 	} else if reserveFile != nil {
-		cleanupUnpublishedFile(reserveFile, segmentPath(e.log.dir, reserve.FileID), e.log.dir)
+		unusedReserveFile = reserveFile
+		unusedReservePath = segmentPath(e.log.dir, reserve.FileID)
+		unusedReserveDir = e.log.dir
 	}
 	e.log.state = state
 	if deferMaintenance {
@@ -3214,6 +3397,10 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 			groups: make([]segmentGroupBuild, 0, entryArenaCapacity(needed, cap(e.log.events))),
 		}
 	}
+	e.metaMu.Unlock()
+	if unusedReserveFile != nil {
+		cleanupUnpublishedFile(unusedReserveFile, unusedReservePath, unusedReserveDir)
+	}
 	return nil
 }
 
@@ -3231,7 +3418,7 @@ func (e *Engine) runMetadataMaintenance() {
 		_, _ = e.beginReclaim()
 		return
 	}
-	if e.maintenanceBusy || e.log == nil || e.log.usable() != nil || e.log.metadata == nil || e.log.metadata.slot.HasPending {
+	if e.cleanupTicket != nil || e.maintenanceBusy || e.log == nil || e.log.usable() != nil || e.log.metadata == nil || e.log.metadata.slot.HasPending {
 		e.metaMu.Unlock()
 		return
 	}
@@ -3254,7 +3441,8 @@ func (e *Engine) runMetadataMaintenance() {
 		return
 	}
 	missing := [2]bool{}
-	needWork := e.log.metadata.needsHealing || catalogSuffixRecords(e.log.metadata.slot) >= catalogCheckpointSoftRecords || len(e.log.state.Segments) == cap(e.log.state.Segments)
+	needsHealing := e.log.metadata.needsHealing
+	needWork := needsHealing || catalogSuffixRecords(e.log.metadata.slot) >= catalogCheckpointSoftRecords || len(e.log.state.Segments) == cap(e.log.state.Segments)
 	for i := range missing {
 		missing[i] = !e.log.metadata.slot.Reserves[i].Ready || e.log.reserveFiles[i] == nil
 		needWork = needWork || missing[i]
@@ -3287,7 +3475,7 @@ func (e *Engine) runMetadataMaintenance() {
 	var checkpointID fileID
 	var checkpointHash [32]byte
 	var checkpointCandidate catalogCheckpoint
-	if e.log.metadata.needsHealing || catalogSuffixRecords(baseSlot) >= catalogCheckpointSoftRecords {
+	if needsHealing || catalogSuffixRecords(baseSlot) >= catalogCheckpointSoftRecords {
 		candidateID := derivedCheckpointID(e.authKey, logID, baseSlot.Generation, baseSlot.CatalogTail, baseSlot.CatalogHash, baseSlot.AnchorID, baseSlot.AnchorGeneration, baseSlot.AnchorHash, checkpointRoleOrdinary)
 		checkpointCandidate = catalogCheckpoint{ID: candidateID, LogID: logID, Generation: baseSlot.Generation, Tail: baseSlot.CatalogTail, CatalogHash: baseSlot.CatalogHash, AnchorID: baseSlot.AnchorID, AnchorGeneration: baseSlot.AnchorGeneration, AnchorHash: baseSlot.AnchorHash, Segments: segments, BaseSequence: e.sealedSequence, GroupIDs: e.sealedSummaryOrder, GroupSummaries: e.sealedSummaries}
 		if digest, writeErr := catalogCheckpointWriter(dir, checkpointCandidate, e.authKey); writeErr == nil {
@@ -3443,6 +3631,10 @@ func openEngineAuthenticatedObserved(dir string, startupSync func(*os.File) erro
 		return nil, err
 	}
 	if err = e.resumeReclaim(); err != nil {
+		_ = l.Close()
+		return nil, err
+	}
+	if err = e.sweepStartupOrphans(); err != nil {
 		_ = l.Close()
 		return nil, err
 	}
@@ -3719,7 +3911,7 @@ func (e *Engine) rebuild() error {
 		}
 		total, headerErr := inspectWaveHeader(frameHeader)
 		if headerErr != nil {
-			if !pendingSeal && off >= sealMarker && e.isTornActiveTail(off, scanEnd) {
+			if !pendingSeal && off >= sealMarker && e.isTornWaveHeader(frameHeader, off, scanEnd) && e.isTornActiveTail(off, scanEnd) {
 				break
 			}
 			return headerErr
@@ -3833,6 +4025,56 @@ func isTornWavePayload(frame []byte, off uint64) bool {
 		return true
 	}
 	return tz > 0 && (off+uint64(len(frame)-tz))%512 == 0
+}
+
+// isTornWaveHeader distinguishes an un-acked EOF wave whose header was zeroed
+// or partially written before crash from bit-rot inside a previously committed
+// complete wave's header.
+func (e *Engine) isTornWaveHeader(frameHeader []byte, off, scanEnd uint64) bool {
+	const maxTornActiveTailBytes = maxRecordBytes + (64 << 10)
+	if scanEnd <= off || scanEnd-off > maxTornActiveTailBytes {
+		return false
+	}
+	// Too short to hold a minimal complete wave (40B header + 32B digest).
+	if scanEnd-off < 72 {
+		return true
+	}
+	// Completely unwritten header block (e.g. inode EOF grew, blocks zero-filled).
+	if isAllZeroBytes(frameHeader) {
+		return true
+	}
+	// Header straddles a 512-byte sector boundary and one half stayed unwritten.
+	if off/512 != (off+recordHeaderBytes-1)/512 {
+		split := 512 - int(off%512)
+		if split > 0 && split < len(frameHeader) && (isAllZeroBytes(frameHeader[:split]) || isAllZeroBytes(frameHeader[split:])) {
+			return true
+		}
+	}
+	// Partial header write where no payload bytes ever landed after the header.
+	return e.isAllZeroActiveRange(off+recordHeaderBytes, scanEnd)
+}
+
+func (e *Engine) isAllZeroActiveRange(start, end uint64) bool {
+	if end <= start {
+		return true
+	}
+	const chunkBytes = 64 << 10
+	buf := make([]byte, min(chunkBytes, int(end-start)))
+	for pos := start; pos < end; {
+		toRead := min(uint64(len(buf)), end-pos)
+		n, err := e.log.active.ReadAt(buf[:toRead], int64(pos))
+		if n <= 0 {
+			return false
+		}
+		if !isAllZeroBytes(buf[:n]) {
+			return false
+		}
+		pos += uint64(n)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false
+		}
+	}
+	return true
 }
 
 // isTornActiveTail verifies that [off, scanEnd) can be a single un-acked torn

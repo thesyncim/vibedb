@@ -408,15 +408,22 @@ func catalogSuffixRecords(slot metadataSlot) uint64 {
 }
 
 func (store *metadataStore) previewRecord(record catalogRecord, generation uint64) (uint64, [32]byte, error) {
-	if store == nil || generation != store.slot.Generation+1 {
+	if store == nil {
+		return 0, [32]byte{}, ErrCorrupt
+	}
+	return store.previewRecordFromSlot(store.slot, record, generation)
+}
+
+func (store *metadataStore) previewRecordFromSlot(base metadataSlot, record catalogRecord, generation uint64) (uint64, [32]byte, error) {
+	if store == nil || generation != base.Generation+1 {
 		return 0, [32]byte{}, ErrCorrupt
 	}
 	record.Generation = generation
-	record.PreviousTail = store.slot.CatalogTail
-	record.PreviousHash = store.slot.CatalogHash
+	record.PreviousTail = base.CatalogTail
+	record.PreviousHash = base.CatalogHash
 	var encoded [catalogRecordBytes]byte
 	digest, err := marshalCatalogRecord(encoded[:], record, store.key)
-	return store.slot.CatalogTail + catalogRecordBytes, digest, err
+	return base.CatalogTail + catalogRecordBytes, digest, err
 }
 
 type preparedMetadataPublish struct {

@@ -261,6 +261,7 @@ type Registry struct {
 	tenantArena       []byte
 	completionArena   []byte
 	settlementScratch []byte
+	settlementWork    *settlementWorkspace
 	settlementLookup  raftmember.AppliedBatchCompletionWorkspace
 
 	freeEntry   uint32
@@ -346,6 +347,7 @@ func initRegistryState(
 	registry.tenantArena = make([]byte, tenantBytes)
 	registry.completionArena = make([]byte, completionBytes)
 	registry.settlementScratch = make([]byte, completionSlotBytes)
+	registry.settlementWork = &settlementWorkspace{}
 	registry.freeEntry = 0
 	registry.freeAttempt = 0
 	registry.freeWaiter = 0
@@ -1881,9 +1883,7 @@ func (registry *Registry) allocateEntryLocked(
 	}
 	groupSlot.entryHead = index
 	tenant := registry.tenantSlot(index)
-	clear(tenant)
 	copy(tenant, identity.tenant)
-	clear(registry.completionSlot(index))
 	registry.table[tableIndex] = positionSlot{
 		hash: hash, entry: index, generation: generation, state: tableOccupied,
 	}
@@ -2321,8 +2321,8 @@ func (registry *Registry) removeEntryLocked(index uint32) bool {
 	if !registry.deleteTableSlotLocked(entry.tableSlot) {
 		return false
 	}
-	clear(registry.tenantSlot(index))
-	clear(registry.completionSlot(index))
+	clear(registry.tenantSlot(index)[:entry.tenantLen])
+	clear(registry.completionSlot(index)[:entry.completionLen])
 	registry.stats.RetainedCompletionBytes -= int(entry.completionLen)
 	generation := entry.generation
 	*entry = entryRecord{
@@ -2561,6 +2561,9 @@ func (registry *Registry) resetClosedLocked() {
 	clear(registry.tenantArena)
 	clear(registry.completionArena)
 	clear(registry.settlementScratch)
+	if registry.settlementWork != nil {
+		*registry.settlementWork = settlementWorkspace{}
+	}
 	for index := range registry.entries {
 		generation := registry.entries[index].generation
 		registry.entries[index] = entryRecord{

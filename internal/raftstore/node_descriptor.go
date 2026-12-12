@@ -131,12 +131,14 @@ func appendGroupDescriptor(dst []byte, d GroupDescriptor) ([]byte, error) {
 	if validateStoredGroupDescriptor(d) != nil {
 		return dst, ErrInvalid
 	}
-	if nodeDescriptorFixed+len(d.Distribution)+len(d.Shard) > cap(dst)-len(dst) {
+	n := nodeDescriptorFixed + len(d.Distribution) + len(d.Shard)
+	if n > cap(dst)-len(dst) {
 		return dst, ErrBounds
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, nodeDescriptorFixed+len(d.Distribution)+len(d.Shard))...)
+	dst = dst[:start+n]
 	b := dst[start:]
+	clear(b)
 	binary.LittleEndian.PutUint64(b[0:8], d.LogKey)
 	binary.LittleEndian.PutUint64(b[8:16], d.TopologyRecoveryEpoch)
 	binary.LittleEndian.PutUint64(b[16:24], d.AllocationGeneration)

@@ -2260,21 +2260,22 @@ func (runtime *Runtime) Close() error {
 		runtime.schemaWALResume = nil
 	}
 	runtime.node = nil
+	var closeErr error
 	if runtime.apply != nil {
 		if err := runtime.apply.Close(); err != nil {
-			return errors.Join(checkpointErr, err)
+			closeErr = errors.Join(closeErr, err)
 		}
 		runtime.apply = nil
 	}
 	if runtime.database != nil {
 		if err := runtime.database.Close(); err != nil {
-			return errors.Join(checkpointErr, err)
+			closeErr = errors.Join(closeErr, err)
 		}
 		runtime.database = nil
 	}
 	if runtime.wal != nil {
 		if err := runtime.wal.Close(); err != nil {
-			return errors.Join(checkpointErr, err)
+			closeErr = errors.Join(closeErr, err)
 		}
 		runtime.wal = nil
 	}
@@ -2287,5 +2288,5 @@ func (runtime *Runtime) Close() error {
 		runtime.memoryBaseGrant = 0
 		runtime.memory = nil
 	}
-	return checkpointErr
+	return errors.Join(checkpointErr, closeErr)
 }

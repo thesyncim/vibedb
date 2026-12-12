@@ -52,6 +52,17 @@ type settlementIndexSlot struct {
 	used bool
 }
 
+type settlementWorkspace struct {
+	attempts         [raftmodel.MaxNormalApplyBatchEntries]settlementAttemptItem
+	entries          [raftmodel.MaxNormalApplyBatchEntries]settlementEntryItem
+	lookups          [raftmodel.MaxNormalApplyBatchEntries]settlementLookupItem
+	identities       [raftmodel.MaxNormalApplyBatchEntries]commandIdentity
+	attemptTable     [settlementIndexSlots]settlementIndexSlot
+	entryTable       [settlementIndexSlots]settlementIndexSlot
+	attemptTableUsed [raftmodel.MaxNormalApplyBatchEntries]uint16
+	entryTableUsed   [raftmodel.MaxNormalApplyBatchEntries]uint16
+}
+
 type appliedBatchView interface {
 	Len() int
 	Group() raftmember.GroupKey
@@ -123,11 +134,22 @@ func settleAppliedBatchWithOwner[Batch appliedBatchView](
 		return err
 	}
 
-	var attempts [raftmodel.MaxNormalApplyBatchEntries]settlementAttemptItem
-	var entries [raftmodel.MaxNormalApplyBatchEntries]settlementEntryItem
-	var lookups [raftmodel.MaxNormalApplyBatchEntries]settlementLookupItem
-	var attemptTable [settlementIndexSlots]settlementIndexSlot
-	var entryTable [settlementIndexSlots]settlementIndexSlot
+	work := registry.settlementWork
+	if work == nil {
+		work = &settlementWorkspace{}
+		registry.settlementWork = work
+	}
+	attemptCount, entryCount, lookupCount := 0, 0, 0
+	defer func() {
+		for i := 0; i < attemptCount; i++ {
+			work.attemptTable[work.attemptTableUsed[i]] = settlementIndexSlot{}
+		}
+		for i := 0; i < entryCount; i++ {
+			work.entryTable[work.entryTableUsed[i]] = settlementIndexSlot{}
+		}
+		// Clear borrowed tenant/executionPin slices so batch buffers are never retained.
+		clear(work.identities[:lookupCount])
+	}()
 	registry.mu.Lock()
 	if registry.closed {
 		registry.mu.Unlock()
@@ -152,12 +174,13 @@ func settleAppliedBatchWithOwner[Batch appliedBatchView](
 		registry.mu.Unlock()
 		return ErrSourceOwnerMismatch
 	}
-	attemptCount, entryCount, lookupCount, stageErr := stageSettlementLocked(
-		registry, batch, ownerEpoch, &attempts, &entries, &lookups, &attemptTable, &entryTable,
+	var stageErr error
+	attemptCount, entryCount, lookupCount, stageErr = stageSettlementLocked(
+		registry, batch, ownerEpoch, work,
 	)
 	if stageErr != nil {
 		rollbackErr := rollbackSettlementLocked(
-			registry, &attempts, attemptCount, &entries, entryCount,
+			registry, &work.attempts, attemptCount, &work.entries, entryCount,
 		)
 		if rollbackErr == nil && errors.Is(stageErr, ErrRegistryCorrupt) {
 			stageErr = registry.corruptLocked(stageErr)
@@ -175,13 +198,13 @@ func settleAppliedBatchWithOwner[Batch appliedBatchView](
 	registry.mu.Unlock()
 
 	lookupErr := lookupSettlementBatch(
-		registry, batch, &attempts, &entries, &lookups, lookupCount,
+		registry, batch, work, lookupCount,
 	)
 
 	registry.mu.Lock()
 	if lookupErr != nil || registry.closed || registry.failure != nil {
 		rollbackErr := rollbackSettlementLocked(
-			registry, &attempts, attemptCount, &entries, entryCount,
+			registry, &work.attempts, attemptCount, &work.entries, entryCount,
 		)
 		if lookupErr == nil {
 			switch {
@@ -198,11 +221,11 @@ func settleAppliedBatchWithOwner[Batch appliedBatchView](
 		return lookupErr
 	}
 	commitErr := commitSettlementLocked(
-		registry, batch.Group(), &attempts, attemptCount, &entries, entryCount,
+		registry, batch.Group(), &work.attempts, attemptCount, &work.entries, entryCount,
 	)
 	if commitErr != nil && registry.failure == nil {
 		rollbackErr := rollbackSettlementLocked(
-			registry, &attempts, attemptCount, &entries, entryCount,
+			registry, &work.attempts, attemptCount, &work.entries, entryCount,
 		)
 		if rollbackErr != nil {
 			commitErr = rollbackErr
@@ -218,12 +241,13 @@ func stageSettlementLocked[Batch appliedBatchView](
 	registry *Registry,
 	batch Batch,
 	ownerEpoch uint64,
-	attempts *[raftmodel.MaxNormalApplyBatchEntries]settlementAttemptItem,
-	entries *[raftmodel.MaxNormalApplyBatchEntries]settlementEntryItem,
-	lookups *[raftmodel.MaxNormalApplyBatchEntries]settlementLookupItem,
-	attemptTable *[settlementIndexSlots]settlementIndexSlot,
-	entryTable *[settlementIndexSlots]settlementIndexSlot,
+	work *settlementWorkspace,
 ) (attemptCount, entryCount, lookupCount int, err error) {
+	attempts := &work.attempts
+	entries := &work.entries
+	lookups := &work.lookups
+	attemptTable := &work.attemptTable
+	entryTable := &work.entryTable
 	for offset := 0; offset < batch.Len(); offset++ {
 		entry, ok := batch.Entry(offset)
 		if !ok || entry.Meta.Type != pb.EntryNormal ||
@@ -331,7 +355,7 @@ func stageSettlementLocked[Batch appliedBatchView](
 			if attempt.state == attemptPending {
 				attempt.state = attemptSettling
 			}
-			settlementIndexInsert(attemptTable, attemptIndex, stagedAttempt)
+			work.attemptTableUsed[attemptCount] = settlementIndexInsert(attemptTable, attemptIndex, stagedAttempt)
 			attemptCount++
 		} else {
 			item := &attempts[stagedAttempt]
@@ -358,7 +382,7 @@ func stageSettlementLocked[Batch appliedBatchView](
 				originalCompletionApplied: logical.completionApplied,
 				originalCompletionBytes:   logical.completionLen,
 			}
-			settlementIndexInsert(entryTable, entryIndex, stagedEntry)
+			work.entryTableUsed[entryCount] = settlementIndexInsert(entryTable, entryIndex, stagedEntry)
 			entryCount++
 		} else if entries[stagedEntry].entryGeneration != logical.generation {
 			return attemptCount, entryCount, lookupCount,
@@ -367,6 +391,7 @@ func stageSettlementLocked[Batch appliedBatchView](
 		lookups[lookupCount] = settlementLookupItem{
 			offset: uint16(offset), attempt: stagedAttempt, entry: stagedEntry,
 		}
+		work.identities[lookupCount] = identity
 		lookupCount++
 	}
 	return attemptCount, entryCount, lookupCount, nil
@@ -375,27 +400,19 @@ func stageSettlementLocked[Batch appliedBatchView](
 func lookupSettlementBatch[Batch appliedBatchView](
 	registry *Registry,
 	batch Batch,
-	attempts *[raftmodel.MaxNormalApplyBatchEntries]settlementAttemptItem,
-	entries *[raftmodel.MaxNormalApplyBatchEntries]settlementEntryItem,
-	lookups *[raftmodel.MaxNormalApplyBatchEntries]settlementLookupItem,
+	work *settlementWorkspace,
 	lookupCount int,
 ) error {
+	attempts := &work.attempts
+	entries := &work.entries
+	lookups := &work.lookups
 	if err := batch.BeginCompletionLookup(&registry.settlementLookup); err != nil {
 		return unexpectedSettlementError(err)
 	}
 	var lookupErr error
 	for index := 0; index < lookupCount; index++ {
 		item := lookups[index]
-		entry, ok := batch.Entry(int(item.offset))
-		if !ok || len(entry.Data) == 0 {
-			lookupErr = ErrSettlementRange
-			break
-		}
-		identity, identityErr := openCommandIdentity(batch.Group(), entry.Data)
-		if identityErr != nil {
-			lookupErr = fmt.Errorf("%w: command: %v", ErrSettlementResult, identityErr)
-			break
-		}
+		identity := work.identities[index]
 		stagedEntry := &entries[item.entry]
 		dst := registry.settlementScratch[:0]
 		direct := stagedEntry.originalCompletionBytes == 0 && stagedEntry.completionBytes == 0
@@ -411,7 +428,9 @@ func lookupSettlementBatch[Batch appliedBatchView](
 			resultErr = ErrSettlementResult
 		}
 		if resultErr != nil {
-			clear(registry.settlementScratch)
+			if !direct {
+				clear(registry.settlementScratch)
+			}
 			lookupErr = resultErr
 			break
 		}
@@ -458,7 +477,9 @@ func lookupSettlementBatch[Batch appliedBatchView](
 				}
 			}
 		}
-		clear(registry.settlementScratch)
+		if !direct {
+			clear(registry.settlementScratch)
+		}
 		if lookupErr != nil {
 			break
 		}
@@ -705,13 +726,13 @@ func settlementIndexInsert(
 	table *[settlementIndexSlots]settlementIndexSlot,
 	key uint32,
 	item uint16,
-) {
+) uint16 {
 	start := uint32(uint64(key) * 11400714819323198485 >> 56)
 	for offset := uint32(0); offset < settlementIndexSlots; offset++ {
 		index := (start + offset) & (settlementIndexSlots - 1)
 		if !table[index].used {
 			table[index] = settlementIndexSlot{key: key, item: item, used: true}
-			return
+			return uint16(index)
 		}
 	}
 	panic("raftserve: bounded settlement index overflow")

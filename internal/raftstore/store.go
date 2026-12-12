@@ -1969,6 +1969,17 @@ func (store *Store) Snapshot() (*pb.Snapshot, error) {
 	return cloneSnapshot(store.header.snapshot), nil
 }
 
+// SnapshotIndex returns the base index of the sealed immutable snapshot without
+// cloning its payload.
+func (store *Store) SnapshotIndex() (uint64, error) {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	if err := store.checkLocked(); err != nil {
+		return 0, err
+	}
+	return store.header.snapshot.GetMetadata().GetIndex(), nil
+}
+
 // Identity returns a detached copy of the sealed immutable identity.
 func (store *Store) Identity() Identity {
 	store.mu.RLock()

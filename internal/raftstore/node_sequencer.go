@@ -39,6 +39,7 @@ const (
 	submissionRetireGroup
 	submissionDescriptorCatalog
 	submissionCheckpoint
+	submissionTruncateDeadGroup
 )
 
 // Submission is caller-owned storage for one immutable group Ready and its
@@ -320,6 +321,18 @@ func (s *Submission) prepareDescriptorCatalog(candidate descriptorCatalogCandida
 		return ErrInvalid
 	}
 	s.catalog = candidate
+	return nil
+}
+
+func (s *Submission) prepareTruncateDeadGroup(logKey uint64) error {
+	if err := s.prepareControl(submissionTruncateDeadGroup, 1); err != nil {
+		return err
+	}
+	if logKey == 0 || logKey >= nodeDescriptorGroup {
+		s.invalidatePrepare()
+		return ErrInvalid
+	}
+	s.groups[0] = logKey
 	return nil
 }
 
@@ -1006,6 +1019,8 @@ func (q *NodeSubmissionSequencer) observeControlPersist(s *Submission) (err erro
 		return retireErr
 	case submissionDescriptorCatalog:
 		return q.store.publishDescriptorCatalogReferenceLocked(s.catalog, true)
+	case submissionTruncateDeadGroup:
+		return q.store.truncateDeadLogKeySequenced(s.groups[0])
 	case submissionCheckpoint:
 		err = q.store.publishGroupCheckpointSequenced(s.groups[0], s.snapshot)
 		if err == nil {

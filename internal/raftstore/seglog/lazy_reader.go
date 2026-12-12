@@ -3,6 +3,8 @@ package seglog
 import (
 	"encoding/binary"
 	"io"
+
+	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 // sealedRunRef is the only per-segment/group entry routing state retained by
@@ -130,6 +132,65 @@ func newLazyRouteReader(reader io.ReaderAt, key [32]byte, logID [16]byte, segmen
 
 func (r *LazyRouteReader) Metrics() RouteReadMetrics { return r.metrics }
 
+func (r *LazyRouteReader) loadBlock(run sealedRunRef, routeFirst, routeLast uint64, ordinal uint32) ([]routeEntry, error) {
+	if entries, ok := r.cache.get(run.SegmentID, run.GroupID, ordinal); ok {
+		r.metrics.CacheHits++
+		return entries, nil
+	}
+	r.metrics.CacheMisses++
+	if run.DescriptorBase > sealedMaxSegmentBytes || uint64(ordinal)*sealedRouteDescriptorBytes > sealedMaxSegmentBytes-run.DescriptorBase {
+		return nil, ErrCorrupt
+	}
+	descriptorOffset := run.DescriptorBase + uint64(ordinal)*sealedRouteDescriptorBytes
+	if err := r.readAt(r.descriptor[:], descriptorOffset); err != nil {
+		return nil, err
+	}
+	payloadBytes := binary.LittleEndian.Uint32(r.descriptor[4:8])
+	if payloadBytes == 0 || payloadBytes > sealedMaxBlockRouteBytes {
+		return nil, ErrCorrupt
+	}
+	payloadOffset := binary.LittleEndian.Uint32(r.descriptor[0:4])
+	if uint64(payloadOffset)+uint64(payloadBytes) > sealedMaxSegmentBytes {
+		return nil, ErrCorrupt
+	}
+	payload := r.routeBuffer[:payloadBytes]
+	if err := r.readAt(payload, uint64(payloadOffset)); err != nil {
+		return nil, err
+	}
+	descriptor, err := r.auth.unmarshalRouteDescriptor(r.descriptor[:], payload, r.logID, run.SegmentID, run.GroupID, ordinal)
+	if err != nil || descriptor.Entries > uint32(len(r.decode)) {
+		return nil, ErrCorrupt
+	}
+	first := routeFirst + uint64(ordinal)*uint64(run.BlockEntries)
+	if first > routeLast {
+		return nil, ErrCorrupt
+	}
+	expected := min(uint64(run.BlockEntries), routeLast-first+1)
+	descriptorExtentEnd, runExtentEnd := uint64(descriptor.ExtentOffset)+uint64(descriptor.ExtentBytes), run.ExtentOffset+run.ExtentBytes
+	if uint64(descriptor.Entries) != expected || uint64(descriptor.ExtentOffset) < run.ExtentOffset || descriptorExtentEnd < uint64(descriptor.ExtentOffset) || runExtentEnd < run.ExtentOffset || descriptorExtentEnd > runExtentEnd {
+		return nil, ErrCorrupt
+	}
+	decoded, err := decodeRoutePayload(payload, descriptor.Entries, r.decode[:0])
+	if err != nil {
+		return nil, err
+	}
+	for i := range decoded {
+		end := decoded[i].ExtentOffset + decoded[i].ExtentBytes
+		if decoded[i].ExtentOffset < uint64(descriptor.ExtentOffset) || end < decoded[i].ExtentOffset || end > descriptorExtentEnd {
+			return nil, ErrCorrupt
+		}
+	}
+	slot := r.cache.victim(len(decoded))
+	if slot == nil {
+		return decoded, nil
+	}
+	slot.entries = slot.entries[:r.cache.entriesBlock]
+	copy(slot.entries, decoded)
+	slot.entries = slot.entries[:len(decoded)]
+	slot.segmentID, slot.groupID, slot.ordinal, slot.used = run.SegmentID, run.GroupID, ordinal, true
+	return slot.entries, nil
+}
+
 func (r *LazyRouteReader) Point(run sealedRunRef, index uint64) (routeEntry, error) {
 	routeFirst, routeLast := run.RouteFirst, run.RouteLast
 	if routeFirst == 0 {
@@ -154,68 +215,89 @@ func (r *LazyRouteReader) Point(run sealedRunRef, index uint64) (routeEntry, err
 	if ordinal64 >= uint64(run.DescriptorCount) || ordinal64 > uint64(^uint32(0)) {
 		return routeEntry{}, ErrCorrupt
 	}
-	ordinal := uint32(ordinal64)
-	entries, ok := r.cache.get(run.SegmentID, run.GroupID, ordinal)
-	if ok {
-		r.metrics.CacheHits++
-		position := index - (routeFirst + ordinal64*uint64(run.BlockEntries))
-		if position >= uint64(len(entries)) {
-			return routeEntry{}, ErrCorrupt
-		}
-		return entries[position], nil
-	}
-	r.metrics.CacheMisses++
-	if run.DescriptorBase > sealedMaxSegmentBytes || uint64(ordinal)*sealedRouteDescriptorBytes > sealedMaxSegmentBytes-run.DescriptorBase {
-		return routeEntry{}, ErrCorrupt
-	}
-	descriptorOffset := run.DescriptorBase + uint64(ordinal)*sealedRouteDescriptorBytes
-	if err := r.readAt(r.descriptor[:], descriptorOffset); err != nil {
-		return routeEntry{}, err
-	}
-	payloadBytes := binary.LittleEndian.Uint32(r.descriptor[4:8])
-	if payloadBytes == 0 || payloadBytes > sealedMaxBlockRouteBytes {
-		return routeEntry{}, ErrCorrupt
-	}
-	payloadOffset := binary.LittleEndian.Uint32(r.descriptor[0:4])
-	if uint64(payloadOffset)+uint64(payloadBytes) > sealedMaxSegmentBytes {
-		return routeEntry{}, ErrCorrupt
-	}
-	payload := r.routeBuffer[:payloadBytes]
-	if err := r.readAt(payload, uint64(payloadOffset)); err != nil {
-		return routeEntry{}, err
-	}
-	descriptor, err := r.auth.unmarshalRouteDescriptor(r.descriptor[:], payload, r.logID, run.SegmentID, run.GroupID, ordinal)
-	if err != nil || descriptor.Entries > uint32(len(r.decode)) {
-		return routeEntry{}, ErrCorrupt
-	}
-	first := routeFirst + ordinal64*uint64(run.BlockEntries)
-	if first > routeLast {
-		return routeEntry{}, ErrCorrupt
-	}
-	expected := min(uint64(run.BlockEntries), routeLast-first+1)
-	descriptorExtentEnd, runExtentEnd := uint64(descriptor.ExtentOffset)+uint64(descriptor.ExtentBytes), run.ExtentOffset+run.ExtentBytes
-	if uint64(descriptor.Entries) != expected || index-first >= expected || uint64(descriptor.ExtentOffset) < run.ExtentOffset || descriptorExtentEnd < uint64(descriptor.ExtentOffset) || runExtentEnd < run.ExtentOffset || descriptorExtentEnd > runExtentEnd {
-		return routeEntry{}, ErrCorrupt
-	}
-	decoded, err := decodeRoutePayload(payload, descriptor.Entries, r.decode[:0])
+	entries, err := r.loadBlock(run, routeFirst, routeLast, uint32(ordinal64))
 	if err != nil {
 		return routeEntry{}, err
 	}
-	for i := range decoded {
-		end := decoded[i].ExtentOffset + decoded[i].ExtentBytes
-		if decoded[i].ExtentOffset < uint64(descriptor.ExtentOffset) || end < decoded[i].ExtentOffset || end > descriptorExtentEnd {
-			return routeEntry{}, ErrCorrupt
+	position := index - (routeFirst + ordinal64*uint64(run.BlockEntries))
+	if position >= uint64(len(entries)) {
+		return routeEntry{}, ErrCorrupt
+	}
+	return entries[position], nil
+}
+
+// RangeInto resolves a contiguous index range [lo, hi) within one sealed run
+// into dst without per-entry lock/cache overhead. Caller guarantees len(dst) == hi-lo.
+func (r *LazyRouteReader) RangeInto(run sealedRunRef, lo, hi uint64, dst []EntryLocation) error {
+	if lo >= hi || uint64(len(dst)) != hi-lo {
+		return ErrBounds
+	}
+	routeFirst, routeLast := run.RouteFirst, run.RouteLast
+	if routeFirst == 0 {
+		routeFirst, routeLast = run.First, run.Last
+	}
+	if run.SegmentID != r.segmentID || lo < run.First || hi-1 > run.Last || run.First == 0 {
+		return errBoundsRouteRun
+	}
+	if run.DescriptorCount == 0 {
+		if run.First != run.Last || lo != run.First || hi != lo+1 || !validRouteEntry(run.Inline) {
+			return ErrCorrupt
 		}
+		route := run.Inline
+		dst[0] = EntryLocation{
+			SegmentID:  run.SegmentID,
+			Offset:     route.ExtentOffset,
+			Bytes:      route.ExtentBytes,
+			Index:      lo,
+			Term:       route.Term,
+			Type:       pb.EntryType(route.Type),
+			DataOffset: route.DataOffset,
+			DataBytes:  route.DataBytes,
+			BatchID:    route.BatchID,
+			ExtentID:   route.ExtentID,
+		}
+		return nil
 	}
-	slot := r.cache.victim(len(decoded))
-	if slot == nil {
-		return decoded[index-first], nil
+	if run.BlockEntries == 0 || lo < routeFirst || hi-1 > routeLast {
+		return ErrCorrupt
 	}
-	slot.entries = slot.entries[:r.cache.entriesBlock]
-	copy(slot.entries, decoded)
-	slot.entries = slot.entries[:len(decoded)]
-	slot.segmentID, slot.groupID, slot.ordinal, slot.used = run.SegmentID, run.GroupID, ordinal, true
-	return slot.entries[index-first], nil
+	blockSize := uint64(run.BlockEntries)
+	out := 0
+	for index := lo; index < hi; {
+		ordinal64 := (index - routeFirst) / blockSize
+		if ordinal64 >= uint64(run.DescriptorCount) || ordinal64 > uint64(^uint32(0)) {
+			return ErrCorrupt
+		}
+		entries, err := r.loadBlock(run, routeFirst, routeLast, uint32(ordinal64))
+		if err != nil {
+			return err
+		}
+		blockFirst := routeFirst + ordinal64*blockSize
+		pos := index - blockFirst
+		if pos >= uint64(len(entries)) {
+			return ErrCorrupt
+		}
+		avail := uint64(len(entries)) - pos
+		take := min(avail, hi-index)
+		for i := uint64(0); i < take; i++ {
+			route := entries[pos+i]
+			dst[out] = EntryLocation{
+				SegmentID:  run.SegmentID,
+				Offset:     route.ExtentOffset,
+				Bytes:      route.ExtentBytes,
+				Index:      index + i,
+				Term:       route.Term,
+				Type:       pb.EntryType(route.Type),
+				DataOffset: route.DataOffset,
+				DataBytes:  route.DataBytes,
+				BatchID:    route.BatchID,
+				ExtentID:   route.ExtentID,
+			}
+			out++
+		}
+		index += take
+	}
+	return nil
 }
 
 func (r *LazyRouteReader) readAt(dst []byte, offset uint64) error {

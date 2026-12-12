@@ -1,6 +1,7 @@
 package raftstore
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -296,6 +297,10 @@ func recoverReadyTail(
 		}
 		minimumReadyID = current.retry.readyID + 1
 	}
+	fileEnd := options.maxFileBytes
+	if stat, statErr := file.Stat(); statErr == nil && stat.Size() < fileEnd {
+		fileEnd = stat.Size()
+	}
 	for sequence := current.recordSequence + 1; sequence <= options.maxRecords; sequence++ {
 		prefix := make([]byte, recordPrefixBytes)
 		if _, err := file.ReadAt(prefix, offset); err != nil {
@@ -305,10 +310,39 @@ func recoverReadyTail(
 			return currentState{}, logImage{}, fmt.Errorf("%w: read Ready tail prefix: %v", ErrCorrupt, err)
 		}
 		if allZero(prefix) {
+			nextOff, ok := addInt64(offset, recordDamageGranule)
+			if ok && nextOff+recordPrefixBytes <= fileEnd {
+				nextPrefix := make([]byte, recordPrefixBytes)
+				if _, nextErr := file.ReadAt(nextPrefix, nextOff); nextErr == nil && !allZero(nextPrefix) {
+					return currentState{}, logImage{}, fmt.Errorf("%w: nonzero Ready tail data follows zeroed granule at %d", ErrCorrupt, offset)
+				} else if nextErr != nil && !errors.Is(nextErr, io.EOF) {
+					return currentState{}, logImage{}, fmt.Errorf("%w: inspect Ready tail granule after zero: %v", ErrCorrupt, nextErr)
+				}
+			}
 			break
 		}
 		envelope, err := inspectRecordPrefix(prefix, header, options)
 		if err != nil {
+			subsequent, subErr := hasSubsequentReadyRecord(file, offset+recordDamageGranule, fileEnd, sequence, current.currentIncarnation, header, options)
+			if subErr != nil {
+				return currentState{}, logImage{}, fmt.Errorf("%w: scan Ready tail after corrupt prefix: %v", ErrCorrupt, subErr)
+			}
+			if subsequent {
+				return currentState{}, logImage{}, fmt.Errorf("%w: corrupt interior Ready tail prefix: %v", ErrCorrupt, err)
+			}
+			// A genuine partial write that tore the 160-byte prefix never reaches
+			// the keyID/ciphertext bytes in the remainder of the same 512-byte sector.
+			// Nonzero bytes immediately following a corrupt prefix therefore prove
+			// prefix corruption of an emitted record rather than a torn tail write.
+			const sectorBytes = 512
+			if tailLen := int(min(int64(sectorBytes-recordPrefixBytes), fileEnd-(offset+recordPrefixBytes))); tailLen > 0 {
+				sectorTail := make([]byte, tailLen)
+				if _, tailErr := file.ReadAt(sectorTail, offset+recordPrefixBytes); tailErr == nil && !allZero(sectorTail) {
+					return currentState{}, logImage{}, fmt.Errorf("%w: corrupt Ready tail prefix with populated record body: %v", ErrCorrupt, err)
+				} else if tailErr != nil && !errors.Is(tailErr, io.EOF) {
+					return currentState{}, logImage{}, fmt.Errorf("%w: inspect Ready tail sector after corrupt prefix: %v", ErrCorrupt, tailErr)
+				}
+			}
 			break
 		}
 		if envelope.kind != recordKindReady || envelope.sequence != sequence ||
@@ -322,6 +356,10 @@ func recoverReadyTail(
 		}
 		end, ok := addInt64(offset, envelope.total)
 		if !ok || end > options.maxFileBytes {
+			subsequent, subErr := hasSubsequentReadyRecord(file, offset+recordDamageGranule, fileEnd, sequence, current.currentIncarnation, header, options)
+			if subErr != nil || subsequent {
+				return currentState{}, logImage{}, fmt.Errorf("%w: out-of-bounds interior Ready tail record", ErrCorrupt)
+			}
 			break
 		}
 		data := make([]byte, envelope.total)
@@ -335,13 +373,21 @@ func recoverReadyTail(
 		if err != nil {
 			// A crash can leave only one incomplete final record because the
 			// writer does not begin its successor until this record's sync has
-			// succeeded. Nonzero bytes at the next framed boundary therefore
-			// prove corruption of an interior acknowledged record.
+			// succeeded. Nonzero bytes at the next framed boundary or any valid
+			// subsequent Ready record therefore prove corruption of an interior
+			// acknowledged record.
 			nextPrefix := make([]byte, recordPrefixBytes)
 			if _, nextErr := file.ReadAt(nextPrefix, end); nextErr == nil && !allZero(nextPrefix) {
 				return currentState{}, logImage{}, fmt.Errorf("%w: invalid interior Ready tail record: %v", ErrCorrupt, err)
 			} else if nextErr != nil && !errors.Is(nextErr, io.EOF) {
 				return currentState{}, logImage{}, fmt.Errorf("%w: inspect Ready tail successor: %v", ErrCorrupt, nextErr)
+			}
+			subsequent, subErr := hasSubsequentReadyRecord(file, end, fileEnd, sequence, current.currentIncarnation, header, options)
+			if subErr != nil {
+				return currentState{}, logImage{}, fmt.Errorf("%w: scan Ready tail successors: %v", ErrCorrupt, subErr)
+			}
+			if subsequent {
+				return currentState{}, logImage{}, fmt.Errorf("%w: invalid interior Ready tail record: %v", ErrCorrupt, err)
 			}
 			break
 		}
@@ -371,6 +417,49 @@ func recoverReadyTail(
 		minimumReadyID = record.envelope.readyID + 1
 	}
 	return current, image, nil
+}
+
+// hasSubsequentReadyRecord scans 4 KiB record granules in [start, fileEnd) for
+// any valid subsequent Ready record belonging to this file and incarnation. It
+// runs only when tail recovery encounters a corrupt or malformed candidate so
+// clean opens incur zero extra I/O.
+func hasSubsequentReadyRecord(
+	file *os.File,
+	start, fileEnd int64,
+	minSequence, incarnation uint64,
+	header headerState,
+	options normalizedOptions,
+) (bool, error) {
+	if start < HeaderBytes || start >= fileEnd {
+		return false, nil
+	}
+	const chunkGranules = 16
+	buf := make([]byte, chunkGranules*recordDamageGranule)
+	for pos := start; pos+recordPrefixBytes <= fileEnd; {
+		want := min(int64(len(buf)), fileEnd-pos)
+		n, err := file.ReadAt(buf[:want], pos)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, err
+		}
+		if n < recordPrefixBytes {
+			break
+		}
+		for off := 0; off+recordPrefixBytes <= n; off += recordDamageGranule {
+			if buf[off] != recordMagic[0] || !bytes.Equal(buf[off:off+len(recordMagic)], recordMagic[:]) {
+				continue
+			}
+			env, envErr := inspectRecordPrefix(buf[off:off+recordPrefixBytes], header, options)
+			if envErr == nil && env.kind == recordKindReady &&
+				env.sequence > minSequence && env.incarnation == incarnation {
+				return true, nil
+			}
+		}
+		pos += int64(n)
+		if err != nil {
+			break
+		}
+	}
+	return false, nil
 }
 
 func validateRecoveredGenerationSeal(

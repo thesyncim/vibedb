@@ -484,14 +484,14 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 			driver.result = nodeCheckpointBuildResult{}
 			return nil
 		}
-		base, err := runtime.nodePersistence.stable.Snapshot()
+		baseIndex, err := runtime.nodePersistence.stable.CheckpointIndex()
 		if err != nil {
 			return err
 		}
-		if base.GetMetadata() == nil || result.snapshot.GetMetadata() == nil {
+		if baseIndex == 0 || result.snapshot.GetMetadata() == nil {
 			return sqldriver.ErrWALBasePreparation
 		}
-		if result.snapshot.GetMetadata().GetIndex() <= base.GetMetadata().GetIndex() {
+		if result.snapshot.GetMetadata().GetIndex() <= baseIndex {
 			driver.phase = nodeCheckpointIdle
 			driver.result = nodeCheckpointBuildResult{}
 			return nil
@@ -520,11 +520,11 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 	if !runtime.walGenerationQuiescent() {
 		return nil
 	}
-	base, err := runtime.nodePersistence.stable.Snapshot()
+	baseIndex, err := runtime.nodePersistence.stable.CheckpointIndex()
 	if err != nil {
 		return err
 	}
-	if base.GetMetadata() == nil || runtime.apply.Applied() <= base.GetMetadata().GetIndex() {
+	if baseIndex == 0 || runtime.apply.Applied() <= baseIndex {
 		return nil
 	}
 	if !confStateHasMember(runtime.node.Published().ConfState, runtime.identity.MemberID) {
