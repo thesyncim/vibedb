@@ -751,8 +751,10 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 				}
 				if constraints.HasDefaults() && len(prepared.writeGlobalIndexes) != 0 {
 					docs := bound.insertDocs
+					var singleDoc [1][]byte
 					if len(docs) == 0 {
-						docs = [][]byte{bound.insertDoc}
+						singleDoc[0] = bound.insertDoc
+						docs = singleDoc[:]
 					}
 					if idxErr := prepared.bindGlobalIndexInsertDocuments(bound, docs); idxErr != nil {
 						return nil, true, idxErr
@@ -781,7 +783,9 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 					}
 					bound.insertDoc = document
 					if len(prepared.writeGlobalIndexes) != 0 {
-						if idxErr := prepared.bindGlobalIndexInsertDocuments(bound, [][]byte{bound.insertDoc}); idxErr != nil {
+						var singleDoc [1][]byte
+						singleDoc[0] = bound.insertDoc
+						if idxErr := prepared.bindGlobalIndexInsertDocuments(bound, singleDoc[:]); idxErr != nil {
 							return nil, true, idxErr
 						}
 					}

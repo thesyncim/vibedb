@@ -12,6 +12,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 type buildTestFunc func(context.Context, BuildRequest, string) (sqldriver.ReplicatedSchemaDDLTarget, error)
@@ -190,6 +191,122 @@ func TestSchemaShadowBuildAuthenticatedClient(t *testing.T) {
 	if serveErr := <-done; err != nil || serveErr != nil || !noOp {
 		t.Fatalf("shadow no-op=%t err=%v serve=%v", noOp, err, serveErr)
 	}
+}
+
+func TestSchemaShadowBuildErrorMappingAndTransientOpen(t *testing.T) {
+	deadline := func() time.Time { return time.Now().Add(time.Second) }
+	cases := []struct {
+		name           string
+		builderErr     error
+		wantErr        error
+		wantNotUnknown bool
+	}{
+		{
+			name:           "ddl-conflict-maps-to-conflict",
+			builderErr:     sqldriver.ErrReplicatedSchemaDDLConflict,
+			wantErr:        ErrConflict,
+			wantNotUnknown: true,
+		},
+		{
+			name:           "tx-conflict-maps-to-conflict",
+			builderErr:     sqldriver.ErrTransactionConflict,
+			wantErr:        ErrConflict,
+			wantNotUnknown: true,
+		},
+		{
+			name:           "catalog-image-maps-to-invalid",
+			builderErr:     sqldriver.ErrReplicatedSchemaCatalogImage,
+			wantErr:        ErrInvalid,
+			wantNotUnknown: true,
+		},
+		{
+			name:       "commit-outcome-unknown-maps-to-outcome-unknown",
+			builderErr: durable.ErrCommitOutcomeUnknown,
+			wantErr:    ErrOutcomeUnknown,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			request, sql, peer := buildFixture()
+			request.Shadow, request.SourceApplied = true, 0
+			service, err := NewBuildControlService(BuildControlOptions{
+				Builder: shadowBuildTestFunc(func(context.Context, BuildRequest, string) (bool, error) {
+					return false, tc.builderErr
+				}),
+				Authorize: func(identity rafttransport.PeerIdentity, got BuildRequest) bool {
+					return identity == peer && got == request
+				},
+				ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 1, BuildTimeout: time.Second,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			client, err := NewClient(ClientOptions{ReadDeadline: deadline, WriteDeadline: deadline,
+				Opener: buildTestOpener(func(context.Context, rafttransport.NodeID) (rafttransport.PeerConnection, error) {
+					local, remote := net.Pipe()
+					go func() { done <- service.Serve(t.Context(), &schemaPeerConnection{Conn: remote, identity: peer}) }()
+					return &schemaPeerConnection{Conn: local, identity: peer}, nil
+				})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.BuildShadow(t.Context(), peer.Node, request, sql)
+			<-done
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("BuildShadow err=%v, want %v", err, tc.wantErr)
+			}
+			if tc.wantNotUnknown && errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatalf("BuildShadow deterministically returned %v wrapped in ErrOutcomeUnknown: %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	t.Run("build-preserves-invalid-without-outcome-unknown", func(t *testing.T) {
+		request, sql, peer := buildFixture()
+		service, err := NewBuildControlService(BuildControlOptions{
+			Builder: buildTestFunc(func(context.Context, BuildRequest, string) (sqldriver.ReplicatedSchemaDDLTarget, error) {
+				return sqldriver.ReplicatedSchemaDDLTarget{}, sqldriver.ErrReplicatedSchemaCatalogImage
+			}),
+			Authorize:    func(rafttransport.PeerIdentity, BuildRequest) bool { return true },
+			ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 1, BuildTimeout: time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		client, err := NewClient(ClientOptions{ReadDeadline: deadline, WriteDeadline: deadline,
+			Opener: buildTestOpener(func(context.Context, rafttransport.NodeID) (rafttransport.PeerConnection, error) {
+				local, remote := net.Pipe()
+				go func() { done <- service.Serve(t.Context(), &schemaPeerConnection{Conn: remote, identity: peer}) }()
+				return &schemaPeerConnection{Conn: local, identity: peer}, nil
+			})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Build(t.Context(), peer.Node, request, sql)
+		<-done
+		if !errors.Is(err, ErrInvalid) || errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("Build err=%v, want ErrInvalid without ErrOutcomeUnknown", err)
+		}
+	})
+
+	t.Run("shadow-transient-open-is-marked-retryable", func(t *testing.T) {
+		request, sql, peer := buildFixture()
+		request.Shadow, request.SourceApplied = true, 0
+		reset := platformControlOpenResetError()
+		client, err := NewClient(ClientOptions{ReadDeadline: deadline, WriteDeadline: deadline,
+			Opener: buildTestOpener(func(context.Context, rafttransport.NodeID) (rafttransport.PeerConnection, error) {
+				return nil, reset
+			})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.BuildShadow(t.Context(), peer.Node, request, sql)
+		if !errors.Is(err, ErrTransientControlOpen) || !errors.Is(err, ErrMissing) {
+			t.Fatalf("BuildShadow transient open err=%v, want ErrTransientControlOpen + ErrMissing", err)
+		}
+	})
 }
 
 func TestSchemaBuildSQLDigestAndExecutionDeadline(t *testing.T) {

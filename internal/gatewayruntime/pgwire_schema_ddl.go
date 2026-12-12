@@ -181,7 +181,7 @@ func (r *gatewaySchemaDDLRuntime) drainProof(ctx context.Context, result gateway
 	binary.BigEndian.PutUint64(scalar[:], uint64(len(ordered)))
 	_, _ = hasher.Write(scalar[:])
 	for _, gate := range ordered {
-		observed, err := r.executor.ReadRouteGate(ctx, gate.route, gate.applied)
+		observed, err := r.readRouteGate(ctx, gate.route, gate.applied)
 		if err != nil {
 			return schemainstall.DrainProof{}, err
 		}
@@ -262,6 +262,18 @@ func (r *gatewaySchemaDDLRuntime) retryDirectoryAuthorization(
 	}
 }
 
+func (r *gatewaySchemaDDLRuntime) readRouteGate(
+	ctx context.Context, route gateway.ReplicatedRoute, minApplied uint64,
+) (gateway.ReplicatedRouteGateReadResult, error) {
+	var observed gateway.ReplicatedRouteGateReadResult
+	err := r.retryDirectoryAuthorization(ctx, func() error {
+		var readErr error
+		observed, readErr = r.executor.ReadRouteGate(ctx, route, minApplied)
+		return readErr
+	})
+	return observed, err
+}
+
 // buildOrResume closes the stateless-coordinator cut between durable replica
 // materialization and replicated catalog intent publication. A replacement
 // gateway deterministically mints the same operation, but has no local journal
@@ -299,6 +311,58 @@ func (r *gatewaySchemaDDLRuntime) buildOrResume(ctx context.Context,
 	return retained, retainedTarget, nil
 }
 
+func (r *gatewaySchemaDDLRuntime) resumeBuild(ctx context.Context, node rafttransport.NodeID,
+	operation [32]byte, group raftmember.GroupKey,
+) (schemainstall.BuildRequest, string, sqldriver.ReplicatedSchemaDDLTarget, bool, error) {
+	if r == nil {
+		return schemainstall.BuildRequest{}, "", sqldriver.ReplicatedSchemaDDLTarget{}, false, gateway.ErrSchemaRollout
+	}
+	if r.resumer != nil {
+		return r.resumer.ResumeBuild(ctx, node, operation, group)
+	}
+	if r.client != nil {
+		return r.client.ResumeBuild(ctx, node, operation, group)
+	}
+	return schemainstall.BuildRequest{}, "", sqldriver.ReplicatedSchemaDDLTarget{}, false, gateway.ErrSchemaRollout
+}
+
+func (r *gatewaySchemaDDLRuntime) drainPredecessors(
+	ctx context.Context,
+	controller *gateway.SchemaRolloutController,
+	plans []gateway.SchemaRolloutReplicaPlan,
+	authorization schemainstall.Authorization,
+	proof schemainstall.DrainProof,
+) error {
+	if controller == nil || ctx == nil {
+		return gateway.ErrSchemaRollout
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	var lastRetry error
+	for {
+		if cause := context.Cause(ctx); cause != nil {
+			return errors.Join(lastRetry, cause)
+		}
+		err := controller.Drain(ctx, plans, authorization, proof)
+		if err == nil {
+			return nil
+		}
+		if cause := context.Cause(ctx); cause != nil {
+			return errors.Join(err, cause)
+		}
+		if !errors.Is(err, schemainstall.ErrOutcomeUnknown) &&
+			!errors.Is(err, schemainstall.ErrTransientControlOpen) {
+			return err
+		}
+		lastRetry = err
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, context.Cause(ctx))
+		case <-ticker.C:
+		}
+	}
+}
+
 func (r *gatewaySchemaDDLRuntime) buildShadow(ctx context.Context, node rafttransport.NodeID,
 	request schemainstall.BuildRequest, sql string,
 ) (bool, error) {
@@ -309,7 +373,8 @@ func (r *gatewaySchemaDDLRuntime) buildShadow(ctx context.Context, node rafttran
 	defer ticker.Stop()
 	for {
 		noOp, err := r.client.BuildShadow(ctx, node, request, sql)
-		if !errors.Is(err, schemainstall.ErrOutcomeUnknown) {
+		if !errors.Is(err, schemainstall.ErrOutcomeUnknown) &&
+			!errors.Is(err, schemainstall.ErrTransientControlOpen) {
 			return noOp, err
 		}
 		select {
@@ -416,6 +481,14 @@ func (r *gatewaySchemaDDLRuntime) retainedOperation(ctx context.Context,
 		if candidate == ([32]byte{}) || candidate == current {
 			continue
 		}
+		if r.authority != nil {
+			if record, readErr := r.authority.ReadOperation(ctx, candidate); readErr == nil &&
+				record.Kind == gateway.ReplicatedOperationSchema &&
+				(record.State == gateway.ReplicatedOperationComplete ||
+					record.State == gateway.ReplicatedOperationCancelled) {
+				continue
+			}
+		}
 		retainedSQL, recoveryErr := r.recoverySQL(ctx, descriptors, candidate)
 		if recoveryErr != nil || retainedSQL != sql {
 			continue
@@ -500,17 +573,18 @@ func (r *gatewaySchemaDDLRuntime) acquireGate(ctx context.Context,
 			resultErr = errors.Join(resultErr, r.releaseAbandonedDrain(ctx, operation, route.Group))
 		}
 	}()
-	observed, err := r.executor.ReadRouteGate(ctx, route, 1)
+	observed, err := r.readRouteGate(ctx, route, 1)
 	if err != nil {
 		return gatewaySchemaDDLGate{}, err
 	}
 	drain := observed.Status.Drain
-	if drain.State == routegate.DrainActive && (drain.Identity != identity || drain.Binding != binding) {
+	if (drain.State == routegate.DrainActive || drain.State == routegate.DrainPending) &&
+		(drain.Identity != identity || drain.Binding != binding) {
 		released, releaseErr := r.releaseCompletedSchemaGate(ctx, route, observed)
 		if releaseErr != nil || !released {
 			return gatewaySchemaDDLGate{}, errors.Join(releaseErr, gateway.ErrSchemaRolloutConflict)
 		}
-		observed, err = r.executor.ReadRouteGate(ctx, route, observed.Applied)
+		observed, err = r.readRouteGate(ctx, route, observed.Applied)
 		if err != nil {
 			return gatewaySchemaDDLGate{}, err
 		}
@@ -530,7 +604,7 @@ func (r *gatewaySchemaDDLRuntime) acquireGate(ctx context.Context,
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		observed, err = r.executor.ReadRouteGate(ctx, route, 1)
+		observed, err = r.readRouteGate(ctx, route, 1)
 		if err != nil {
 			return gatewaySchemaDDLGate{}, err
 		}
@@ -545,7 +619,7 @@ func (r *gatewaySchemaDDLRuntime) acquireGate(ctx context.Context,
 			if err := session.RetireReleaseAndDestroy(ctx); err != nil {
 				return gatewaySchemaDDLGate{}, err
 			}
-			observed, err = r.executor.ReadRouteGate(ctx, route, observed.Applied)
+			observed, err = r.readRouteGate(ctx, route, observed.Applied)
 			if err != nil {
 				return gatewaySchemaDDLGate{}, err
 			}
@@ -599,7 +673,7 @@ func (r *gatewaySchemaDDLRuntime) releaseAbandonedDrain(ctx context.Context,
 		if !ok || route.Group != group {
 			return gateway.ErrReplicatedRoute
 		}
-		observed, err := r.executor.ReadRouteGate(ctx, route, 1)
+		observed, err := r.readRouteGate(ctx, route, 1)
 		if err != nil {
 			return fmt.Errorf("observe abandoned schema drain: %w", err)
 		}
@@ -622,7 +696,7 @@ func (r *gatewaySchemaDDLRuntime) releaseAbandonedDrain(ctx context.Context,
 		if releaseErr = errors.Join(releaseErr, session.RetireReleaseAndDestroy(ctx)); releaseErr != nil {
 			return releaseErr
 		}
-		observed, err = r.executor.ReadRouteGate(ctx, route, observed.Applied)
+		observed, err = r.readRouteGate(ctx, route, observed.Applied)
 		if err != nil {
 			return fmt.Errorf("observe released schema drain: %w", err)
 		}
@@ -707,7 +781,7 @@ func (r *gatewaySchemaDDLRuntime) releaseCompletedSchemaGate(ctx context.Context
 	route gateway.ReplicatedRoute, observed gateway.ReplicatedRouteGateReadResult,
 ) (bool, error) {
 	drain := observed.Status.Drain
-	if drain.State != routegate.DrainActive {
+	if drain.State != routegate.DrainActive && drain.State != routegate.DrainPending {
 		return false, nil
 	}
 	ids, err := r.authority.ReadOperationIDs(ctx)
@@ -749,12 +823,15 @@ func (r *gatewaySchemaDDLRuntime) releaseGate(ctx context.Context,
 	if !ok {
 		return gateway.ErrReplicatedRoute
 	}
-	observed, err := r.executor.ReadRouteGate(ctx, route, 1)
+	observed, err := r.readRouteGate(ctx, route, 1)
 	if err != nil {
 		return err
 	}
-	if observed.Status.Drain.State == routegate.DrainReleased ||
-		observed.Status.Drain.State == routegate.DrainNone {
+	drain := observed.Status.Drain
+	if drain.State == routegate.DrainReleased ||
+		drain.State == routegate.DrainNone ||
+		drain.Identity != gate.identity ||
+		drain.Binding != gate.binding {
 		return nil
 	}
 	session, err := r.openGateSession(ctx, operation, route, "release")
@@ -762,7 +839,7 @@ func (r *gatewaySchemaDDLRuntime) releaseGate(ctx context.Context,
 		return err
 	}
 	command := routegate.Command{Operation: routegate.OperationReleaseExclusive,
-		Epoch: observed.Status.Epoch, Identity: gate.identity, Binding: gate.binding}
+		Epoch: drain.Epoch, Identity: gate.identity, Binding: gate.binding}
 	releaseErr := r.retryDirectoryAuthorization(ctx, func() error {
 		_, routeErr := session.RouteGate(ctx, command)
 		return routeErr
@@ -786,14 +863,33 @@ func (r *gatewaySchemaDDLRuntime) Recover(ctx context.Context) error {
 	if err := r.releaseOrphanedDrains(ctx); err != nil {
 		return fmt.Errorf("release orphaned schema drains: %w", err)
 	}
+	r.mu.Lock()
+	_, recoverErr := r.recoverPendingSchemaOperationsLocked(ctx, [32]byte{})
+	r.mu.Unlock()
+	if recoverErr != nil {
+		return recoverErr
+	}
+	return r.recoverRetainedTableDrop(ctx)
+}
+
+func (r *gatewaySchemaDDLRuntime) recoverPendingSchemaOperationsLocked(
+	ctx context.Context, skipOperation [32]byte,
+) (bool, error) {
+	if r == nil || r.authority == nil {
+		return false, gateway.ErrSchemaRollout
+	}
 	operations, err := r.authority.ReadOperationIDs(ctx)
 	if err != nil {
-		return fmt.Errorf("read schema recovery directory: %w", err)
+		return false, fmt.Errorf("read schema recovery directory: %w", err)
 	}
+	settled := false
 	for _, operation := range operations {
+		if operation == skipOperation {
+			continue
+		}
 		record, readErr := r.authority.ReadOperation(ctx, operation)
 		if readErr != nil {
-			return fmt.Errorf("read schema recovery operation %x: %w", operation, readErr)
+			return settled, fmt.Errorf("read schema recovery operation %x: %w", operation, readErr)
 		}
 		if record.Kind != gateway.ReplicatedOperationSchema ||
 			(record.State != gateway.ReplicatedOperationPlanned &&
@@ -802,25 +898,36 @@ func (r *gatewaySchemaDDLRuntime) Recover(ctx context.Context) error {
 		}
 		current, readErr := r.authority.Read(ctx)
 		if readErr != nil {
-			return fmt.Errorf("read schema recovery catalog: %w", readErr)
+			return settled, fmt.Errorf("read schema recovery catalog: %w", readErr)
 		}
 		sql, findErr := r.recoverySQL(ctx, current.ReplicatedShardDescriptors(), operation)
 		if findErr != nil {
-			return fmt.Errorf("recover schema operation %x: %w", operation, findErr)
+			return settled, fmt.Errorf("recover schema operation %x: %w", operation, findErr)
 		}
 		table, resolveErr := gateway.ResolveReplicatedSchemaDDLTable(current, sql)
 		derived, operationErr := gatewaySchemaDDLOperation(current, table, sql)
 		_, legacyJournalErr := os.Stat(filepath.Join(r.journal, hex.EncodeToString(operation[:])))
 		legacyBound := legacyJournalErr == nil
 		if resolveErr != nil || operationErr != nil || table == "" || derived != operation && !legacyBound {
-			return fmt.Errorf("recover schema operation %x SQL binding: %w",
+			return settled, fmt.Errorf("recover schema operation %x SQL binding: %w",
 				operation, errors.Join(resolveErr, operationErr, legacyJournalErr, gateway.ErrSchemaRolloutConflict))
 		}
-		if executeErr := r.Execute(ctx, sql); executeErr != nil {
-			return fmt.Errorf("resume schema operation %x: %w", operation, executeErr)
+		formattedSQL, uniqueIndexName, formatErr := gateway.FormatReplicatedSchemaDDLSQL(current, table, sql)
+		if formatErr != nil {
+			return settled, fmt.Errorf("format recovered schema operation %x: %w", operation, formatErr)
 		}
+		noOp, executeErr := r.executeSchemaRolloutLocked(ctx, formattedSQL)
+		if executeErr != nil {
+			return settled, fmt.Errorf("resume schema operation %x: %w", operation, executeErr)
+		}
+		if !noOp && uniqueIndexName != "" {
+			if completeErr := r.completeOnlineUniqueIndexLocked(ctx, table, uniqueIndexName); completeErr != nil {
+				return settled, fmt.Errorf("complete recovered unique index operation %x: %w", operation, completeErr)
+			}
+		}
+		settled = true
 	}
-	return r.recoverRetainedTableDrop(ctx)
+	return settled, nil
 }
 
 func (r *gatewaySchemaDDLRuntime) recoverRetainedTableDrop(ctx context.Context) error {
@@ -876,7 +983,7 @@ func (r *gatewaySchemaDDLRuntime) recoverRetainedTableDrop(ctx context.Context) 
 			if !ok {
 				return gateway.ErrReplicatedRoute
 			}
-			observed, readErr := r.executor.ReadRouteGate(ctx, route, 1)
+			observed, readErr := r.readRouteGate(ctx, route, 1)
 			if readErr != nil {
 				return readErr
 			}
@@ -906,6 +1013,10 @@ func (r *gatewaySchemaDDLRuntime) recoverySQL(ctx context.Context,
 	}
 	var retained string
 	for _, descriptor := range descriptors {
+		if descriptor.Distribution == gateway.ReplicatedCatalogDistribution ||
+			len(descriptor.RequestLedgerRanges) != 0 {
+			continue
+		}
 		for _, replica := range descriptor.Replicas {
 			request, sql, target, _, err := r.resumer.ResumeBuild(ctx, replica.Node, operation, descriptor.Group)
 			if errors.Is(err, schemainstall.ErrMissing) {
@@ -953,6 +1064,29 @@ func (r *gatewaySchemaDDLRuntime) Execute(ctx context.Context, sql string) (resu
 	current, err := r.authority.Read(ctx)
 	if err != nil {
 		return fmt.Errorf("read schema catalog head: %w", err)
+	}
+	var skipOperation [32]byte
+	if probeTable, resolveErr := gateway.ResolveReplicatedSchemaDDLTable(current, sql); resolveErr == nil && probeTable != "" {
+		if probeFormatted, _, formatErr := gateway.FormatReplicatedSchemaDDLSQL(current, probeTable, sql); formatErr == nil {
+			if derived, opErr := gatewaySchemaDDLOperation(current, probeTable, probeFormatted); opErr == nil {
+				skipOperation = derived
+				if retained, retErr := r.retainedOperation(ctx, current.ReplicatedShardDescriptors(), probeFormatted, derived); retErr == nil {
+					skipOperation = retained
+				}
+			}
+		}
+	}
+	// Settle any prior nonterminal (Planned/Running) schema rollout owned by a
+	// different operation before launching a new one. Without this barrier, a
+	// previous rollout that timed out after partial replica activation leaves
+	// members ahead of the catalog head and wedges subsequent DDL with 40001.
+	if settled, recoverErr := r.recoverPendingSchemaOperationsLocked(ctx, skipOperation); recoverErr != nil {
+		return fmt.Errorf("settle pending schema rollout: %w", recoverErr)
+	} else if settled {
+		current, err = r.authority.Read(ctx)
+		if err != nil {
+			return fmt.Errorf("read schema catalog head after recovery: %w", err)
+		}
 	}
 	table, err := gateway.ResolveReplicatedSchemaDDLTable(current, sql)
 	if err != nil {
@@ -1107,28 +1241,34 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 		}
 	}()
 	existing, operationErr := r.authority.ReadOperation(ctx, operation)
+	terminal := operationErr == nil && existing.Kind == gateway.ReplicatedOperationSchema &&
+		(existing.State == gateway.ReplicatedOperationComplete ||
+			existing.State == gateway.ReplicatedOperationCancelled)
 	recovering := operationErr == nil && existing.Kind == gateway.ReplicatedOperationSchema &&
-		existing.State == gateway.ReplicatedOperationRunning
+		(existing.State == gateway.ReplicatedOperationRunning ||
+			existing.State == gateway.ReplicatedOperationPlanned)
 	if operationErr != nil && !errors.Is(operationErr, gateway.ErrReplicatedOperationMissing) {
 		return false, fmt.Errorf("read durable schema operation: %w", operationErr)
 	}
-	if !recovering {
+	if !recovering && !terminal {
 		_, statErr := os.Stat(filepath.Join(r.journal, hex.EncodeToString(operation[:])))
 		recovering = statErr == nil
 		if statErr != nil && !os.IsNotExist(statErr) {
 			return false, fmt.Errorf("inspect local schema operation journal: %w", statErr)
 		}
 	}
-	// A crash may leave every replica on the authenticated target while the
-	// gateway catalog still names the source generation. Reading that stale
-	// data route cannot work—and must not be used as evidence. First obtain a
-	// read-only resume receipt from every control endpoint. Only when all RF3
-	// replicas prove this exact operation locally active may the controller
-	// replay its idempotent receipts and finish the catalog CAS without opening
-	// or reacquiring a traffic gate. If even one replica is not active, fall
-	// through to the ordinary gated recovery path.
+	// A crash or timeout after Running may leave all or some replicas committed/
+	// fenced or already on the authenticated target while the gateway catalog
+	// still names the source generation. Reading that stale/fenced data route
+	// cannot work—and must not be used as evidence. First obtain read-only
+	// resume receipts from every control endpoint. When all RF3 replicas prove
+	// this exact operation locally active, OR when the replicated operation is
+	// already Running (past the no-return boundary with its source gate fenced)
+	// and every RF3 replica proves its retained build receipt, replay the
+	// idempotent controller directly without touching the fenced source route.
 	if recovering {
 		allActive := true
+		allResumed := true
 		matched := 0
 		resumed := make([]gateway.SchemaDDLReplicaBuild, 0, gateway.ServingReplicaCount)
 		for _, descriptor := range descriptors {
@@ -1138,9 +1278,10 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 			matched++
 			for _, replica := range descriptor.Replicas {
 				request, retainedSQL, replicaTarget, active, resumeErr :=
-					r.client.ResumeBuild(ctx, replica.Node, operation, descriptor.Group)
+					r.resumeBuild(ctx, replica.Node, operation, descriptor.Group)
 				if errors.Is(resumeErr, schemainstall.ErrMissing) {
 					allActive = false
+					allResumed = false
 					break
 				}
 				if resumeErr != nil {
@@ -1159,54 +1300,58 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 				resumed = append(resumed, gateway.SchemaDDLReplicaBuild{Node: replica.Node,
 					Member: replica.Member, Request: request, Target: replicaTarget})
 			}
-			if !allActive {
+			if !allResumed {
 				break
 			}
 		}
-		if allActive && matched != 0 {
-			reconciled, applied, reconcileErr := gateway.ReconcileAppliedReplicatedSchemaDDLCatalog(
-				current, operation, table, sql, resumed,
-			)
-			if reconcileErr != nil {
-				return false, fmt.Errorf("reconcile applied schema catalog: %w", reconcileErr)
-			}
-			if applied {
-				for reconciled != current {
-					publishErr := r.authority.Publish(ctx, current.Generation(), reconciled)
-					if !errors.Is(publishErr, gateway.ErrReplicatedCatalogPending) {
-						if publishErr != nil {
-							return false, fmt.Errorf("publish reconciled schema catalog: %w", publishErr)
+		runningCompleteSet := operationErr == nil && existing.Kind == gateway.ReplicatedOperationSchema &&
+			existing.State == gateway.ReplicatedOperationRunning && allResumed
+		if (allActive || runningCompleteSet) && matched != 0 {
+			if allActive {
+				reconciled, applied, reconcileErr := gateway.ReconcileAppliedReplicatedSchemaDDLCatalog(
+					current, operation, table, sql, resumed,
+				)
+				if reconcileErr != nil {
+					return false, fmt.Errorf("reconcile applied schema catalog: %w", reconcileErr)
+				}
+				if applied {
+					for reconciled != current {
+						publishErr := r.authority.Publish(ctx, current.Generation(), reconciled)
+						if !errors.Is(publishErr, gateway.ErrReplicatedCatalogPending) {
+							if publishErr != nil {
+								return false, fmt.Errorf("publish reconciled schema catalog: %w", publishErr)
+							}
+							break
 						}
-						break
+						if retryErr := r.authority.RetryPending(ctx); retryErr != nil &&
+							!errors.Is(retryErr, gateway.ErrReplicatedCatalogPending) {
+							return false, errors.Join(publishErr, retryErr)
+						}
+						if ctx.Err() != nil {
+							return false, errors.Join(publishErr, context.Cause(ctx))
+						}
 					}
-					if retryErr := r.authority.RetryPending(ctx); retryErr != nil &&
-						!errors.Is(retryErr, gateway.ErrReplicatedCatalogPending) {
-						return false, errors.Join(publishErr, retryErr)
+					latest, readErr := r.authority.Read(ctx)
+					if readErr != nil {
+						return false, readErr
 					}
-					if ctx.Err() != nil {
-						return false, errors.Join(publishErr, context.Cause(ctx))
+					for _, descriptor := range descriptors {
+						if descriptor.Distribution != placement.Distribution {
+							continue
+						}
+						identity, binding := gatewaySchemaDDLGateIdentity(operation, descriptor.Group)
+						gate := gatewaySchemaDDLGate{route: gateway.ReplicatedRoute{
+							Distribution: descriptor.Distribution, Shard: descriptor.Shard, Group: descriptor.Group,
+						}, identity: identity, binding: binding}
+						if releaseErr := r.releaseGate(ctx, operation, gate, latest); releaseErr != nil {
+							return false, releaseErr
+						}
 					}
+					if err := r.refresh(ctx); err != nil {
+						return false, fmt.Errorf("refresh live control directory after recovered schema publication: %w", err)
+					}
+					return false, nil
 				}
-				latest, readErr := r.authority.Read(ctx)
-				if readErr != nil {
-					return false, readErr
-				}
-				for _, descriptor := range descriptors {
-					if descriptor.Distribution != placement.Distribution {
-						continue
-					}
-					identity, binding := gatewaySchemaDDLGateIdentity(operation, descriptor.Group)
-					gate := gatewaySchemaDDLGate{route: gateway.ReplicatedRoute{
-						Distribution: descriptor.Distribution, Shard: descriptor.Shard, Group: descriptor.Group,
-					}, identity: identity, binding: binding}
-					if releaseErr := r.releaseGate(ctx, operation, gate, latest); releaseErr != nil {
-						return false, releaseErr
-					}
-				}
-				if err := r.refresh(ctx); err != nil {
-					return false, fmt.Errorf("refresh live control directory after recovered schema publication: %w", err)
-				}
-				return false, nil
 			}
 			target, plans, planErr := gateway.BuildReplicatedSchemaDDLPlan(current, operation, table, sql, resumed)
 			if planErr != nil {
@@ -1218,13 +1363,47 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 			if controllerErr != nil {
 				return false, controllerErr
 			}
-			_, controllerErr = controller.Execute(ctx, operation, target, plans)
+			result, controllerErr := controller.Execute(ctx, operation, target, plans)
 			if controllerErr != nil {
 				return false, fmt.Errorf("publish completed schema plan: %w", controllerErr)
 			}
 			latest, readErr := r.authority.Read(ctx)
 			if readErr != nil {
 				return false, readErr
+			}
+			recoveredGates := make([]gatewaySchemaDDLGate, 0, matched)
+			for _, descriptor := range descriptors {
+				if descriptor.Distribution != placement.Distribution {
+					continue
+				}
+				var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
+				latestRoute, ok := latest.ResolveReplicatedRoute(descriptor.Distribution, descriptor.Shard, replicas[:0])
+				if !ok {
+					return false, gateway.ErrReplicatedRoute
+				}
+				identity, binding := gatewaySchemaDDLGateIdentity(operation, descriptor.Group)
+				observed, observeErr := r.readRouteGate(ctx, latestRoute, 1)
+				if observeErr != nil {
+					return false, observeErr
+				}
+				drain := observed.Status.Drain
+				if drain.State == routegate.DrainActive &&
+					drain.Identity == identity && drain.Binding == binding &&
+					observed.Status.ActivePins == 0 {
+					recoveredGates = append(recoveredGates, gatewaySchemaDDLGate{
+						route: latestRoute, identity: identity, binding: binding,
+						epoch: drain.Epoch, applied: observed.Applied,
+					})
+				}
+			}
+			if len(recoveredGates) == matched {
+				proof, proofErr := r.drainProof(ctx, result, recoveredGates, plans)
+				if proofErr != nil {
+					return false, fmt.Errorf("certify recovered distributed schema drain: %w", proofErr)
+				}
+				if drainErr := r.drainPredecessors(ctx, controller, plans, result.Authorization, proof); drainErr != nil {
+					return false, fmt.Errorf("drain recovered distributed schema predecessors: %w", drainErr)
+				}
 			}
 			for _, descriptor := range descriptors {
 				if descriptor.Distribution != placement.Distribution {
@@ -1299,7 +1478,7 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 		}
 		if recovering {
 			identity, binding := gatewaySchemaDDLGateIdentity(operation, route.Group)
-			observed, observeErr := r.executor.ReadRouteGate(ctx, route, 1)
+			observed, observeErr := r.readRouteGate(ctx, route, 1)
 			if observeErr != nil {
 				return false, fmt.Errorf("observe recovering schema route gate: %w", observeErr)
 			}
@@ -1310,7 +1489,7 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 					return false, fmt.Errorf("recovering schema route gate is owned by another operation: %w",
 						errors.Join(releaseErr, gateway.ErrSchemaRolloutConflict))
 				}
-				observed, observeErr = r.executor.ReadRouteGate(ctx, route, observed.Applied)
+				observed, observeErr = r.readRouteGate(ctx, route, observed.Applied)
 				if observeErr != nil {
 					return false, fmt.Errorf("observe released predecessor schema gate: %w", observeErr)
 				}
@@ -1360,7 +1539,7 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 		}
 		for _, replica := range descriptor.Replicas {
 			if recovering {
-				request, retainedSQL, target, _, err := r.client.ResumeBuild(ctx, replica.Node, operation, descriptor.Group)
+				request, retainedSQL, target, _, err := r.resumeBuild(ctx, replica.Node, operation, descriptor.Group)
 				if errors.Is(err, schemainstall.ErrMissing) {
 					request = schemainstall.BuildRequest{Operation: operation, Group: descriptor.Group,
 						AllocationGeneration:       descriptor.AllocationGeneration,
@@ -1423,7 +1602,7 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 	if err != nil {
 		return false, fmt.Errorf("certify distributed schema drain: %w", err)
 	}
-	if err = controller.Drain(ctx, plans, result.Authorization, proof); err != nil {
+	if err = r.drainPredecessors(ctx, controller, plans, result.Authorization, proof); err != nil {
 		return false, fmt.Errorf("drain distributed schema predecessors: %w", err)
 	}
 	if err = r.refresh(ctx); err != nil {

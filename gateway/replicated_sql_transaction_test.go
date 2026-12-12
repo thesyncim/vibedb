@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson"
 )
 
 type replicatedSQLIndexedReadClient struct {
@@ -1346,4 +1347,279 @@ func replicatedSQLTransactionFixture(
 	}
 	executor := NewExecutor(nil, NewCatalogHolder(snapshot), Options{})
 	return snapshot, executor
+}
+
+func bigSerialUniqueTransactionFixture(t testing.TB, createTableSQL string) (*Snapshot, *Executor) {
+	t.Helper()
+	config, endpoints, descriptor, profile := testReplicatedTableInput(t)
+	profile.Table = "gorm_users"
+	profile.PrimaryKey = "/id"
+	config.Placements[0].Table = "gorm_users"
+	config.Placements[0].Columns = []string{"/id"}
+
+	indexManifest, err := distribution.NewManifest(
+		"gorm-users-email", 1, []distribution.Shard{{
+			ID: "gorm-users-email-all", AllocationGeneration: 1,
+			Range: distribution.KeyRange{
+				Start: distribution.KeyspacePoint{}, End: distribution.KeyspaceEnd{Max: true},
+			},
+			Leaders: []distribution.EndpointID{
+				"gorm-users-email-a", "gorm-users-email-b", "gorm-users-email-c",
+			}, Epoch: 1,
+		}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Distributions = append(config.Distributions, distribution.DistributionSpec{
+		Name: "gorm-users-email", Arity: 1, MapperVersion: distribution.NativeMapperVersion,
+	})
+	config.Manifests = append(config.Manifests, indexManifest)
+	config.Placements = append(config.Placements, distribution.TablePlacement{
+		Table: "gorm_users__uq_email", Distribution: "gorm-users-email", Columns: []string{"/email"},
+	})
+	for ordinal, letter := range []string{"a", "b", "c"} {
+		endpoints[distribution.EndpointID("gorm-users-email-"+letter)] =
+			"127.0.0.1:" + string(rune('1'+ordinal)) + "401"
+		endpoints[distribution.EndpointID("gorm-users-email-native-"+letter)] =
+			"127.0.0.1:" + string(rune('1'+ordinal)) + "411"
+		endpoints[distribution.EndpointID("gorm-users-email-control-"+letter)] =
+			"127.0.0.1:" + string(rune('1'+ordinal)) + "421"
+	}
+	indexDescriptor := descriptor
+	indexDescriptor.Replicas = append([]ReplicatedReplicaDescriptor(nil), descriptor.Replicas...)
+	indexDescriptor.Distribution, indexDescriptor.Shard = "gorm-users-email", "gorm-users-email-all"
+	indexDescriptor.Group.ShardIncarnation[0] += 5
+	indexDescriptor.Group.GroupID[0] += 5
+	indexDescriptor.Command.OwnershipEpoch = 1
+	indexDescriptor.Command.RoutingVersion = 1
+	for ordinal := range indexDescriptor.Replicas {
+		letter := string(rune('a' + ordinal))
+		indexDescriptor.Replicas[ordinal].Endpoint = distribution.EndpointID("gorm-users-email-" + letter)
+		indexDescriptor.Replicas[ordinal].NativeEndpoint = distribution.EndpointID("gorm-users-email-native-" + letter)
+		indexDescriptor.Replicas[ordinal].ControlEndpoint = distribution.EndpointID("gorm-users-email-control-" + letter)
+		indexDescriptor.Replicas[ordinal].StoreID[0] += 90
+	}
+	indexes := []IndexDescriptor{{
+		IndexID: 21, Incarnation: 1, Table: "gorm_users", Name: "uq_email",
+		Relation: "gorm_users__uq_email", Paths: []string{"/email"},
+		LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+		Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
+	}}
+	profiles := []ReplicatedTableProfile{
+		profile,
+		{
+			Table: "gorm_users__uq_email", Relation: 1, PrimaryKey: "/email",
+			SchemaGeneration: profile.SchemaGeneration, LogicalSchemaDigest: profile.LogicalSchemaDigest,
+			MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20,
+		},
+	}
+	snapshot, err := NewSnapshotWithReplicatedTableMetadata(
+		config, endpoints, 7, indexes, nil,
+		[]ReplicatedShardDescriptor{descriptor, indexDescriptor},
+		profiles,
+		[]ReplicatedTableDeclaration{{Table: "gorm_users", CreateTable: createTableSQL}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := NewExecutor(nil, NewCatalogHolder(snapshot), Options{})
+	return snapshot, executor
+}
+
+func TestReplicatedSQLBigSerialPrimaryKeyWithUniqueOmitID(t *testing.T) {
+	variants := []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "BIGSERIAL",
+			ddl: `CREATE TABLE gorm_users (
+				id BIGSERIAL PRIMARY KEY,
+				email TEXT UNIQUE,
+				name TEXT NOT NULL,
+				role TEXT NOT NULL DEFAULT 'member'
+			)`,
+		},
+		{
+			name: "SERIAL",
+			ddl: `CREATE TABLE gorm_users (
+				id SERIAL PRIMARY KEY,
+				email TEXT UNIQUE,
+				name TEXT NOT NULL,
+				role TEXT NOT NULL DEFAULT 'member'
+			)`,
+		},
+		{
+			name: "IDENTITY",
+			ddl: `CREATE TABLE gorm_users (
+				id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+				email TEXT UNIQUE,
+				name TEXT NOT NULL,
+				role TEXT NOT NULL DEFAULT 'member'
+			)`,
+		},
+	}
+
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot, executor := bigSerialUniqueTransactionFixture(t, tc.ddl)
+			profile := executor.profileFor(ClassBatch)
+
+			// 1. Single-row INSERT omitting auto-generated PK + RETURNING id.
+			singleTargets, handled, err := executor.planReplicatedSQLTransactionWithData(
+				t.Context(), snapshot,
+				[]Query{{
+					SQL: `INSERT INTO gorm_users (email, name) VALUES (?, ?) RETURNING id`,
+					Params: []shardservice.Param{
+						shardservice.StringParam("alice@gorm.dev"),
+						shardservice.StringParam("Alice"),
+					},
+				}},
+				profile, nil,
+			)
+			if err != nil || !handled {
+				t.Fatalf("single omit-id INSERT failed: handled=%t err=%v", handled, err)
+			}
+			if len(singleTargets) != 2 {
+				t.Fatalf("single omit-id targets=%d, want 2 (base + unique index)", len(singleTargets))
+			}
+			if len(singleTargets[0].ReturningDocs) != 1 {
+				t.Fatalf("single omit-id ReturningDocs=%d, want 1", len(singleTargets[0].ReturningDocs))
+			}
+			decodeID := func(raw []byte) int64 {
+				t.Helper()
+				var doc struct {
+					ID int64 `json:"id"`
+				}
+				if uErr := vibejson.Unmarshal(raw, &doc); uErr != nil {
+					t.Fatalf("unmarshal %s: %v", raw, uErr)
+				}
+				return doc.ID
+			}
+			locatorMatchesID := func(raw []byte, want int64) bool {
+				t.Helper()
+				var loc []int64
+				if uErr := vibejson.Unmarshal(raw, &loc); uErr != nil || len(loc) != 1 {
+					t.Fatalf("unmarshal locator %s: len=%d err=%v", raw, len(loc), uErr)
+				}
+				return loc[0] == want
+			}
+			retDoc := singleTargets[0].ReturningDocs[0]
+			genID := decodeID(retDoc)
+			if genID <= 0 {
+				t.Fatalf("generated /id missing or non-positive in %s: id=%d", retDoc, genID)
+			}
+			// Verify the global unique index locator payload carries the exact generated /id.
+			var indexLocator []byte
+			for _, tgt := range singleTargets {
+				if tgt.Route.Distribution == "gorm-users-email" {
+					for _, batch := range tgt.Batches {
+						for _, m := range batch.Mutations {
+							if m.Kind == replication.MutationPutAbsentOrEqual {
+								indexLocator = m.Value
+							}
+						}
+					}
+				}
+			}
+			if len(indexLocator) == 0 {
+				t.Fatal("missing global unique index MutationPutAbsentOrEqual")
+			}
+			if !locatorMatchesID(indexLocator, genID) {
+				t.Fatalf("global unique index locator %s does not match generated /id=%d", indexLocator, genID)
+			}
+
+			// 2. Multi-row INSERT omitting auto-generated PK + RETURNING id.
+			multiTargets, handled, err := executor.planReplicatedSQLTransactionWithData(
+				t.Context(), snapshot,
+				[]Query{{
+					SQL: `INSERT INTO gorm_users (email, name) VALUES (?, ?), (?, ?) RETURNING id`,
+					Params: []shardservice.Param{
+						shardservice.StringParam("bob@gorm.dev"),
+						shardservice.StringParam("Bob"),
+						shardservice.StringParam("carol@gorm.dev"),
+						shardservice.StringParam("Carol"),
+					},
+				}},
+				profile, nil,
+			)
+			if err != nil || !handled {
+				t.Fatalf("multi-row omit-id INSERT failed: handled=%t err=%v", handled, err)
+			}
+			if len(multiTargets) != 2 || len(multiTargets[0].ReturningDocs) != 2 {
+				t.Fatalf("multi-row omit-id targets=%d returning=%d, want 2/2", len(multiTargets), len(multiTargets[0].ReturningDocs))
+			}
+			id0 := decodeID(multiTargets[0].ReturningDocs[0])
+			id1 := decodeID(multiTargets[0].ReturningDocs[1])
+			if id0 <= 0 || id1 <= 0 || id0 == id1 {
+				t.Fatalf("multi-row generated IDs invalid: id0=%d id1=%d", id0, id1)
+			}
+			var matched0, matched1 bool
+			locCount := 0
+			for _, tgt := range multiTargets {
+				if tgt.Route.Distribution == "gorm-users-email" {
+					for _, batch := range tgt.Batches {
+						for _, m := range batch.Mutations {
+							if m.Kind == replication.MutationPutAbsentOrEqual {
+								locCount++
+								if locatorMatchesID(m.Value, id0) {
+									matched0 = true
+								}
+								if locatorMatchesID(m.Value, id1) {
+									matched1 = true
+								}
+							}
+						}
+					}
+				}
+			}
+			if !matched0 || !matched1 || locCount != 2 {
+				t.Fatalf("multi-row global unique index locators: matched0=%t matched1=%t count=%d, want true/true/2", matched0, matched1, locCount)
+			}
+
+			// 3. Explicit VALUES (DEFAULT, ?, ?) RETURNING id.
+			defTargets, handled, err := executor.planReplicatedSQLTransactionWithData(
+				t.Context(), snapshot,
+				[]Query{{
+					SQL: `INSERT INTO gorm_users (id, email, name) VALUES (DEFAULT, ?, ?) RETURNING id`,
+					Params: []shardservice.Param{
+						shardservice.StringParam("dave@gorm.dev"),
+						shardservice.StringParam("Dave"),
+					},
+				}},
+				profile, nil,
+			)
+			if err != nil || !handled || len(defTargets) != 2 || len(defTargets[0].ReturningDocs) != 1 {
+				t.Fatalf("explicit DEFAULT PK INSERT failed: handled=%t targets=%d err=%v", handled, len(defTargets), err)
+			}
+
+			// 4. Omitting PK with NULL unique column emits base put only (no unique index put).
+			nullTargets, handled, err := executor.planReplicatedSQLTransactionWithData(
+				t.Context(), snapshot,
+				[]Query{{
+					SQL: `INSERT INTO gorm_users (email, name) VALUES (NULL, ?) RETURNING id`,
+					Params: []shardservice.Param{
+						shardservice.StringParam("NullEmail"),
+					},
+				}},
+				profile, nil,
+			)
+			if err != nil || !handled || len(nullTargets) != 1 || len(nullTargets[0].ReturningDocs) != 1 {
+				t.Fatalf("NULL unique omit-id INSERT failed: handled=%t targets=%d err=%v", handled, len(nullTargets), err)
+			}
+		})
+	}
+
+	// 5. Fail-closed: table WITHOUT auto-value PK still rejects omitted locator path.
+	t.Run("FailClosedWithoutAutoPK", func(t *testing.T) {
+		snapshot, _ := bigSerialUniqueTransactionFixture(t, `CREATE TABLE gorm_users (
+			id BIGINT PRIMARY KEY,
+			email TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL
+		)`)
+		if _, err := snapshot.Prepare(t.Context(), `INSERT INTO gorm_users (email, name) VALUES (?, ?)`); !errors.Is(err, ErrGlobalIndexMaintenanceUnsupported) {
+			t.Fatalf("omitted non-auto PK error=%v, want ErrGlobalIndexMaintenanceUnsupported", err)
+		}
+	})
 }
