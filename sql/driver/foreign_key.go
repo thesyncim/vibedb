@@ -928,7 +928,7 @@ func (p *fkMutationPlan) getSnapshot(name string) (*durable.Snapshot, error) {
 			return nil, err
 		}
 		st := p.tx.tables[name]
-		if st == nil {
+		if st == nil || st.truncated {
 			return nil, nil
 		}
 		return st.snapshot, nil
@@ -1274,7 +1274,11 @@ func (p *fkMutationPlan) findReferencingChildren(
 				}
 			}
 		} else {
-			if err := rangeTableSnapshotRaw(childTable, snap, childTable.collection.MaxKeyBytes(), func(key, doc []byte) error {
+			maxKeyBytes := durableOptions(childTable).MaxKeyBytes
+			if childTable.collection != nil {
+				maxKeyBytes = childTable.collection.MaxKeyBytes()
+			}
+			if err := rangeTableSnapshotRaw(childTable, snap, maxKeyBytes, func(key, doc []byte) error {
 				if err := contextCheckpoint(ctx); err != nil {
 					return err
 				}
@@ -1348,7 +1352,12 @@ func (p *fkMutationPlan) propagateDelete(
 	if depth > maxFKCascadeDepth {
 		return fmt.Errorf("%w: foreign key cascade depth exceeded maximum (%d)", ErrForeignKeyViolation, maxFKCascadeDepth)
 	}
-	refs := p.db.referencingForeignKeysLocked(parentName)
+	var refs []referencingFK
+	if p.tx != nil && p.tx.ddl != nil {
+		refs = p.tx.referencingShadowForeignKeysLocked(parentName)
+	} else {
+		refs = p.db.referencingForeignKeysLocked(parentName)
+	}
 	if len(refs) == 0 {
 		return nil
 	}
@@ -1443,7 +1452,12 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 	if depth > maxFKCascadeDepth {
 		return fmt.Errorf("%w: foreign key cascade depth exceeded maximum (%d)", ErrForeignKeyViolation, maxFKCascadeDepth)
 	}
-	refs := p.db.referencingForeignKeysLocked(parentName)
+	var refs []referencingFK
+	if p.tx != nil && p.tx.ddl != nil {
+		refs = p.tx.referencingShadowForeignKeysLocked(parentName)
+	} else {
+		refs = p.db.referencingForeignKeysLocked(parentName)
+	}
 	if len(refs) == 0 {
 		return nil
 	}
@@ -2193,7 +2207,12 @@ func (t *tx) commitTxStagedWithFK(
 	}
 	hasOutgoing := state.incarnation != nil && state.incarnation.meta != nil && len(state.incarnation.meta.ForeignKeys) > 0
 	t.conn.db.mu.RLock()
-	hasIncoming := t.conn.db.hasReferencingForeignKeysLocked(tableName)
+	var hasIncoming bool
+	if t.ddl != nil {
+		hasIncoming = t.hasReferencingShadowForeignKeysLocked(tableName)
+	} else {
+		hasIncoming = t.conn.db.hasReferencingForeignKeysLocked(tableName)
+	}
 	t.conn.db.mu.RUnlock()
 	if !hasOutgoing && !hasIncoming {
 		return false, nil

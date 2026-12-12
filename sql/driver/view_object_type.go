@@ -385,6 +385,15 @@ func (t *tx) validateViewTableTarget(statement *sqlast.Statement) error {
 		return err
 	}
 	t.conn.db.mu.RLock()
+	if t.ddl != nil {
+		effTables := t.effectiveTablesLocked()
+		err := wrongMaterializedViewTableTarget(statement, effTables)
+		if err == nil {
+			err = rejectReboundPreparedDMLViewReferences(statement, t.views)
+		}
+		t.conn.db.mu.RUnlock()
+		return err
+	}
 	err := wrongMaterializedViewTableTarget(statement, t.conn.db.tables)
 	if err == nil {
 		err = wrongViewTableTarget(statement, t.conn.db.catalog.Views)

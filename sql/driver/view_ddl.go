@@ -33,9 +33,15 @@ func (c *conn) prepareViewDDL(
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return nil, err
 		}
+		catalogTables := c.db.tables
+		catalogViews := c.db.catalog.Views
+		if c.tx != nil && c.tx.ddl != nil {
+			catalogTables = c.tx.effectiveTablesLocked()
+			catalogViews = c.tx.views
+		}
 		if tree.CreateView.Materialized {
 			if tree.CreateView.IfNotExists {
-				if t, exists := c.db.tables[tree.CreateView.Name]; exists && t.meta.isMaterializedView() {
+				if t, exists := catalogTables[tree.CreateView.Name]; exists && t.meta.isMaterializedView() {
 					c.db.mu.RUnlock()
 					return prepared, nil
 				}
@@ -45,8 +51,8 @@ func (c *conn) prepareViewDDL(
 				tree.CreateView.Name,
 				tree.CreateView.QuerySQL,
 				tree.CreateView.Columns,
-				c.db.catalog.Views,
-				c.db.tables,
+				catalogViews,
+				catalogTables,
 				tree.CreateView.QueryPos,
 			)
 			c.db.mu.RUnlock()
@@ -56,7 +62,7 @@ func (c *conn) prepareViewDDL(
 			return prepared, nil
 		}
 		if tree.CreateView.OrReplace {
-			if t, exists := c.db.tables[tree.CreateView.Name]; exists {
+			if t, exists := catalogTables[tree.CreateView.Name]; exists {
 				c.db.mu.RUnlock()
 				return nil, wrongCreateOrReplaceViewObjectType(
 					tree.CreateView.Name, tree.CreateView.Pos, t,
@@ -68,8 +74,8 @@ func (c *conn) prepareViewDDL(
 			tree.CreateView.Name,
 			tree.CreateView.QuerySQL,
 			tree.CreateView.Columns,
-			c.db.catalog.Views,
-			c.db.tables,
+			catalogViews,
+			catalogTables,
 			tree.CreateView.QueryPos,
 		)
 		c.db.mu.RUnlock()
@@ -84,8 +90,14 @@ func (c *conn) prepareViewDDL(
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return nil, err
 		}
-		_, viewExists := c.db.catalog.Views[tree.DropView.Name]
-		tbl, tableExists := c.db.tables[tree.DropView.Name]
+		catalogTables := c.db.tables
+		catalogViews := c.db.catalog.Views
+		if c.tx != nil && c.tx.ddl != nil {
+			catalogTables = c.tx.effectiveTablesLocked()
+			catalogViews = c.tx.views
+		}
+		_, viewExists := catalogViews[tree.DropView.Name]
+		tbl, tableExists := catalogTables[tree.DropView.Name]
 		c.db.mu.RUnlock()
 		if tree.DropView.Materialized {
 			if viewExists {
@@ -119,8 +131,14 @@ func (c *conn) prepareViewDDL(
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return nil, err
 		}
-		_, viewExists := c.db.catalog.Views[tree.RefreshMaterializedView.Name]
-		tbl, tableExists := c.db.tables[tree.RefreshMaterializedView.Name]
+		catalogTables := c.db.tables
+		catalogViews := c.db.catalog.Views
+		if c.tx != nil && c.tx.ddl != nil {
+			catalogTables = c.tx.effectiveTablesLocked()
+			catalogViews = c.tx.views
+		}
+		_, viewExists := catalogViews[tree.RefreshMaterializedView.Name]
+		tbl, tableExists := catalogTables[tree.RefreshMaterializedView.Name]
 		c.db.mu.RUnlock()
 		if viewExists {
 			return nil, wrongRefreshMaterializedViewObjectType(
@@ -186,7 +204,10 @@ func (c *conn) execViewDDL(
 		return nil, fmt.Errorf("vibedb: missing prepared view DDL")
 	}
 	if c.tx != nil {
-		return nil, ErrDDLInTransaction
+		if prepared.analyze != nil {
+			return nil, ErrDDLInTransaction
+		}
+		return c.tx.execViewDDL(ctx, prepared)
 	}
 	if prepared.create != nil && prepared.create.Materialized {
 		return c.execCreateMaterializedView(ctx, prepared.create)

@@ -365,29 +365,57 @@ func TestAlterTableAddColumnOnUnmaterializedTable(t *testing.T) {
 	}
 }
 
-func TestAlterTableAddColumnRejectedInTransaction(t *testing.T) {
+func TestAlterTableAddColumnTransactional(t *testing.T) {
 	db := openTestDB(t)
 	if _, err := db.Exec(`CREATE TABLE docs (id STRING PRIMARY KEY)`); err != nil {
 		t.Fatal(err)
 	}
+	// READ ONLY transaction refuses ALTER TABLE.
+	roTx, err := db.BeginTx(context.Background(), &stdsql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := roTx.Exec(
+		`ALTER TABLE docs ADD COLUMN score INTEGER`,
+	); !errors.Is(err, ErrReadOnlyTransaction) {
+		_ = roTx.Rollback()
+		t.Fatalf("read-only ALTER = %v, want ErrReadOnlyTransaction", err)
+	}
+	_ = roTx.Rollback()
+
+	// Rollback discards staged ALTER TABLE cleanly (and RYOW works before rollback).
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Exec(
-		`ALTER TABLE docs ADD COLUMN score INTEGER`,
-	); !errors.Is(err, ErrDDLInTransaction) {
+	if _, err := tx.Exec(`ALTER TABLE docs ADD COLUMN score INTEGER`); err != nil {
 		_ = tx.Rollback()
-		t.Fatalf("transactional ALTER = %v, want ErrDDLInTransaction", err)
+		t.Fatalf("transactional ALTER = %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO docs VALUES ('{"id":"a","score":7}')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("INSERT after transactional ALTER = %v", err)
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`UPDATE docs SET score = 1 WHERE id = 'absent'`); err == nil {
-		t.Fatal("rejected transactional ALTER declared the column")
+		t.Fatal("rolled-back transactional ALTER declared the column")
 	}
-	if _, err := db.Exec(`ALTER TABLE docs ADD COLUMN score INTEGER`); err != nil {
-		t.Fatalf("autocommit ALTER after rollback: %v", err)
+	// Commit publishes transactional ALTER TABLE cleanly.
+	tx2, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx2.Exec(`ALTER TABLE docs ADD COLUMN score INTEGER`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("transactional ALTER for commit = %v", err)
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Fatalf("commit transactional ALTER: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE docs SET score = 1 WHERE id = 'absent'`); err != nil {
+		t.Fatalf("UPDATE using committed ALTER column: %v", err)
 	}
 }
 

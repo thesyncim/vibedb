@@ -994,7 +994,7 @@ func (s *stmt) explainOptions(ctx context.Context) (query.ExplainOptions, error)
 		if !ok {
 			return query.ExplainOptions{}, s.missingDependency(collection, true)
 		}
-		if state.snapshot != nil {
+		if state.snapshot != nil && !state.truncated {
 			options.IndexRanges = true
 			options.Indexes = state.snapshot.AppendIndexes(options.Indexes)
 		}
@@ -1550,7 +1550,7 @@ func (t *tx) execSavepointStatement(tree *sqlast.Statement) error {
 // Serializable admission remains unchanged; this is only a physical source
 // choice after the existing transaction checks.
 func (s *stmt) transactionPrimaryRangeEligible(state *txTable) bool {
-	return state != nil && state.snapshot != nil && len(state.pending) == 0 &&
+	return state != nil && state.snapshot != nil && !state.truncated && len(state.pending) == 0 &&
 		(state.readCut == nil || state.readCut.FullOwnership()) &&
 		s.primaryRange != nil && s.primaryRange.path == state.primaryKey
 }

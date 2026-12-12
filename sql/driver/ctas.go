@@ -18,12 +18,20 @@ func (c *conn) execCreateTableAsSelect(
 	if ct == nil || ct.AsQuerySQL == "" {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE AS requires a SELECT query")
 	}
+	if c.tx != nil && c.tx.readOnly {
+		return nil, ErrReadOnlyTransaction
+	}
 	// Check IF NOT EXISTS before executing the source query.
 	if ct.IfNotExists {
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return nil, err
 		}
-		_, exists := c.db.tables[ct.Table]
+		var exists bool
+		if c.tx != nil && c.tx.ddl != nil {
+			_, exists = c.tx.shadowTableLocked(ct.Table)
+		} else {
+			_, exists = c.db.tables[ct.Table]
+		}
 		c.db.mu.RUnlock()
 		if exists {
 			return result{}, nil

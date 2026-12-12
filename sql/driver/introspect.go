@@ -117,10 +117,17 @@ func (s *Session) CatalogEpoch() uint64 {
 	if epoch == nil {
 		return tEpoch
 	}
-	if tEpoch == 0 {
+	hasDDL := s.conn.tx != nil && s.conn.tx.ddl != nil
+	if tEpoch == 0 && !hasDDL {
 		return epoch.version
 	}
-	combined := epoch.version ^ ((tEpoch + 1) * 0x9e3779b97f4a7c15)
+	combined := epoch.version
+	if tEpoch != 0 {
+		combined ^= (tEpoch + 1) * 0x9e3779b97f4a7c15
+	}
+	if hasDDL {
+		combined ^= uint64(s.conn.tx.ddl.opCount+1) * 0x517cc1b727220a95
+	}
 	if combined == 0 {
 		combined = 1
 	}
@@ -139,6 +146,9 @@ func (s *Session) Views(ctx context.Context) ([]ViewInfo, error) {
 	defer d.mu.RUnlock()
 	if d.closed {
 		return nil, ErrDatabaseClosed
+	}
+	if s.conn.tx != nil && s.conn.tx.ddl != nil {
+		return s.conn.tx.shadowViewsInfoLocked(), nil
 	}
 	out := make([]ViewInfo, 0, len(d.catalog.Views))
 	for name, meta := range d.catalog.Views {
@@ -171,22 +181,27 @@ func (s *Session) Tables(ctx context.Context) ([]TableInfo, error) {
 	if d.closed {
 		return nil, ErrDatabaseClosed
 	}
-	if s.conn.temps == nil || len(s.conn.temps.tables) == 0 {
-		out := make([]TableInfo, 0, len(d.catalog.Tables))
+	var perm []TableInfo
+	if s.conn.tx != nil && s.conn.tx.ddl != nil {
+		perm = s.conn.tx.shadowTablesInfoLocked()
+	} else {
+		perm = make([]TableInfo, 0, len(d.catalog.Tables))
 		for name, meta := range d.catalog.Tables {
-			out = append(out, tableInfoFromMeta(name, meta))
+			perm = append(perm, tableInfoFromMeta(name, meta))
 		}
-		slices.SortFunc(out, func(a, b TableInfo) int {
+	}
+	if s.conn.temps == nil || len(s.conn.temps.tables) == 0 {
+		slices.SortFunc(perm, func(a, b TableInfo) int {
 			return strings.Compare(a.Name, b.Name)
 		})
-		return out, nil
+		return perm, nil
 	}
-	out := make([]TableInfo, 0, len(d.catalog.Tables)+len(s.conn.temps.tables))
-	for name, meta := range d.catalog.Tables {
-		if s.conn.temps.tables[name] != nil {
+	out := make([]TableInfo, 0, len(perm)+len(s.conn.temps.tables))
+	for _, info := range perm {
+		if s.conn.temps.tables[info.Name] != nil {
 			continue // shadowed by session temporary table
 		}
-		out = append(out, tableInfoFromMeta(name, meta))
+		out = append(out, info)
 	}
 	for name, tbl := range s.conn.temps.tables {
 		out = append(out, tableInfoFromMeta(name, tbl.meta))

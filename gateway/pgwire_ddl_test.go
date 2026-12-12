@@ -123,15 +123,16 @@ func TestPostgreSQLDDLUsesCoordinatorOnlyAtExecution(t *testing.T) {
 			t.Fatalf("lost uncertain outcome: %v", err)
 		}
 		failure = nil
-		if err := s.Begin(ctx, driver.TxOptions{}); err != nil {
+		// READ ONLY transaction refuses every DDL statement with 25006 and never dispatches.
+		if err := s.Begin(ctx, driver.TxOptions{ReadOnly: true}); err != nil {
 			t.Fatal(err)
 		}
 		before = len(calls)
-		if _, err := p.Exec(ctx, nil); err == nil {
-			t.Fatal("DDL inside transaction accepted")
+		if _, err := p.Exec(ctx, nil); !errors.Is(err, driver.ErrReadOnlyTransaction) {
+			t.Fatalf("read-only transactional %s = %v, want ErrReadOnlyTransaction", text, err)
 		}
 		if len(calls) != before {
-			t.Fatal("transactional DDL dispatched")
+			t.Fatal("read-only transactional DDL dispatched")
 		}
 		if err := s.Rollback(ctx); err != nil {
 			t.Fatal(err)
@@ -142,6 +143,49 @@ func TestPostgreSQLDDLUsesCoordinatorOnlyAtExecution(t *testing.T) {
 		if _, err := p.Exec(ctx, nil); !errors.Is(err, driver.ErrSessionClosed) {
 			t.Fatal(err)
 		}
+	}
+	// Read-write transaction stages DDL without dispatching until COMMIT, and
+	// discards staged DDL with zero dispatches on ROLLBACK.
+	if err := s.Begin(ctx, driver.TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	beforeTx := len(calls)
+	pCreate, err := s.Prepare(ctx, `CREATE TABLE tx_tmp (id TEXT PRIMARY KEY, v INTEGER)`)
+	if err != nil {
+		t.Fatalf("Prepare transactional CREATE TABLE: %v", err)
+	}
+	if _, err := pCreate.Exec(ctx, nil); err != nil {
+		t.Fatalf("Exec transactional CREATE TABLE: %v", err)
+	}
+	_ = pCreate.Close()
+	if len(calls) != beforeTx {
+		t.Fatalf("transactional CREATE TABLE dispatched before COMMIT: got %d calls", len(calls)-beforeTx)
+	}
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != beforeTx {
+		t.Fatalf("rolled-back transactional DDL dispatched: got %d calls", len(calls)-beforeTx)
+	}
+	if err := s.Begin(ctx, driver.TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pCreate2, err := s.Prepare(ctx, `CREATE TABLE tx_tmp (id TEXT PRIMARY KEY, v INTEGER)`)
+	if err != nil {
+		t.Fatalf("Prepare transactional CREATE TABLE for commit: %v", err)
+	}
+	if _, err := pCreate2.Exec(ctx, nil); err != nil {
+		t.Fatalf("Exec transactional CREATE TABLE for commit: %v", err)
+	}
+	_ = pCreate2.Close()
+	if len(calls) != beforeTx {
+		t.Fatalf("transactional CREATE TABLE dispatched before COMMIT")
+	}
+	if err := s.Commit(ctx); err != nil {
+		t.Fatalf("COMMIT transactional DDL: %v", err)
+	}
+	if len(calls) != beforeTx+1 || calls[beforeTx] != `CREATE TABLE tx_tmp (id TEXT PRIMARY KEY, v INTEGER)` {
+		t.Fatalf("COMMIT did not dispatch staged DDL once: calls=%v", calls[beforeTx:])
 	}
 	if transport.queries != 0 {
 		t.Fatal("DDL reached row query path")

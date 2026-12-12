@@ -166,6 +166,10 @@ func (c *conn) validateSurfaceContext(
 			return err
 		}
 		defer c.db.mu.RUnlock()
+		if c.tx != nil && c.tx.ddl != nil {
+			_, _, err := c.tx.resolveShadowDropIndexLocked(statement.DropIndex)
+			return err
+		}
 		_, _, err := c.db.resolveDropIndexLocked(statement.DropIndex)
 		return err
 	}
@@ -186,6 +190,12 @@ func (c *conn) validateSurfaceContext(
 	}
 	if c.db == nil {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
+	}
+	if c.tx != nil && c.tx.ddl != nil {
+		if _, exists := c.tx.shadowTableLocked(statement.Table()); !exists {
+			return fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
+		}
+		return nil
 	}
 	if _, exists := c.db.tables[statement.Table()]; !exists {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
@@ -249,6 +259,9 @@ func (c *conn) mutationValidationTableLocked(name string) (*table, bool) {
 		}
 	}
 	if c != nil && c.tx != nil {
+		if c.tx.isDroppedTable(name) {
+			return nil, false
+		}
 		if layout, exists := c.tx.tableLayoutAtBegin(name); exists &&
 			layout.incarnation != nil {
 			return layout.incarnation, true
@@ -364,6 +377,9 @@ func (c *conn) selectTableExists(name string) bool {
 		return false
 	}
 	if c.tx != nil {
+		if c.tx.isDroppedTable(name) {
+			return isVirtualCatalogTable(name)
+		}
 		if _, exists := c.tx.tableLayoutAtBegin(name); exists {
 			return true
 		}

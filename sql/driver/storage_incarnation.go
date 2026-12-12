@@ -658,6 +658,7 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	meta.Materialized = false
 	candidate := &table{
 		meta: meta, schema: schema, primary: old.primary, primaries: old.primaries,
+		schemaRev: d.nextTableSchemaRevLocked(),
 	}
 	if err := candidate.initColumnarLayout(); err != nil {
 		return fmt.Errorf("vibedb: replacement table %q: %w", name, err)

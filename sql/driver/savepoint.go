@@ -24,6 +24,7 @@ type savepointFrame struct {
 	name       string
 	tables     map[string]*savepointTableMark
 	rowLockLen int
+	ddlBackup  *txSavepointDDLBackup
 }
 
 func (t *tx) savepoint(name string) error {
@@ -52,6 +53,9 @@ func (t *tx) savepoint(name string) error {
 			stagedBytes: state.stagedBytes,
 			undo:        make(map[string]*txMutation),
 		}
+	}
+	if t.ddl != nil {
+		frame.ddlBackup = t.captureDDLSavepoint()
 	}
 	t.savepoints = append(t.savepoints, frame)
 	if t.conn != nil && t.conn.temps != nil {
@@ -110,6 +114,28 @@ func (t *tx) rollbackToSavepoint(name string) error {
 	frame := t.savepoints[index]
 	if t.conn != nil && t.conn.db != nil && frame.rowLockLen < len(t.rowLocks) {
 		t.conn.db.rowLocks.releaseFrom(t, frame.rowLockLen)
+	}
+	if frame.ddlBackup != nil {
+		t.restoreDDLSavepoint(frame.ddlBackup)
+		// Keep the named mark; discard every mark established after it.
+		clear(t.savepoints[index+1:])
+		t.savepoints = t.savepoints[:index+1]
+		// Rebuild table marks and refresh the DDL backup so repeated ROLLBACK TO
+		// to the same savepoint starts from a fresh copy of the restored state.
+		restored := &t.savepoints[index]
+		restored.tables = make(map[string]*savepointTableMark, len(t.tables))
+		for tableName, state := range t.tables {
+			restored.tables[tableName] = &savepointTableMark{
+				orderLen:    len(state.order),
+				stagedBytes: state.stagedBytes,
+				undo:        make(map[string]*txMutation),
+			}
+		}
+		restored.ddlBackup = t.captureDDLSavepoint()
+		if t.conn != nil && t.conn.temps != nil {
+			_ = t.conn.temps.rollbackToSavepoint(name)
+		}
+		return nil
 	}
 	for tableName, mark := range frame.tables {
 		state := t.tables[tableName]

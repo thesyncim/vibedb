@@ -124,7 +124,7 @@ func TestDropIndexIfExistsQualificationAndAmbiguity(t *testing.T) {
 	}
 }
 
-func TestStorageReplacementDDLRejectedInTransactions(t *testing.T) {
+func TestStorageReplacementDDLTransactional(t *testing.T) {
 	db := openTestDB(t)
 	if _, err := db.Exec(`CREATE TABLE docs (id STRING PRIMARY KEY)`); err != nil {
 		t.Fatal(err)
@@ -137,6 +137,7 @@ func TestStorageReplacementDDLRejectedInTransactions(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
+	// Rollback of transactional TRUNCATE and DROP INDEX leaves table and index intact.
 	for _, statement := range []string{
 		`TRUNCATE docs`,
 		`DROP INDEX by_kind ON docs`,
@@ -145,9 +146,20 @@ func TestStorageReplacementDDLRejectedInTransactions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.Exec(statement); !errors.Is(err, ErrDDLInTransaction) {
+		if _, err := tx.Exec(statement); err != nil {
 			_ = tx.Rollback()
-			t.Fatalf("transactional %s = %v, want ErrDDLInTransaction", statement, err)
+			t.Fatalf("transactional %s = %v, want nil", statement, err)
+		}
+		if statement == `TRUNCATE docs` {
+			var txCount int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM docs`).Scan(&txCount); err != nil {
+				_ = tx.Rollback()
+				t.Fatalf("RYOW COUNT after TRUNCATE: %v", err)
+			}
+			if txCount != 0 {
+				_ = tx.Rollback()
+				t.Fatalf("RYOW COUNT after TRUNCATE = %d, want 0", txCount)
+			}
 		}
 		if err := tx.Rollback(); err != nil {
 			t.Fatal(err)
@@ -158,10 +170,43 @@ func TestStorageReplacementDDLRejectedInTransactions(t *testing.T) {
 		t.Fatal(err)
 	}
 	if count != 1 {
-		t.Fatalf("rejected transactional DDL changed row count to %d", count)
+		t.Fatalf("rolled-back transactional DDL changed row count to %d", count)
 	}
-	if _, err := db.Exec(`DROP INDEX by_kind ON docs`); err != nil {
-		t.Fatalf("rejected transactional DROP changed index: %v", err)
+	// READ ONLY transaction still refuses storage-replacement DDL.
+	roTx, err := db.BeginTx(context.Background(), &stdsql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := roTx.Exec(`TRUNCATE docs`); !errors.Is(err, ErrReadOnlyTransaction) {
+		_ = roTx.Rollback()
+		t.Fatalf("read-only TRUNCATE = %v, want ErrReadOnlyTransaction", err)
+	}
+	_ = roTx.Rollback()
+
+	// Commit of transactional TRUNCATE + DROP INDEX applies atomically.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`TRUNCATE docs`); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`DROP INDEX by_kind ON docs`); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit transactional storage DDL: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM docs`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("committed transactional TRUNCATE left %d rows", count)
+	}
+	if _, err := db.Exec(`DROP INDEX by_kind ON docs`); !errors.Is(err, ErrIndexNotFound) {
+		t.Fatalf("DROP already-dropped index = %v, want ErrIndexNotFound", err)
 	}
 }
 
@@ -190,11 +235,12 @@ func TestTypedRuntimeStorageDDLFailedTransactionState(t *testing.T) {
 	}
 	truncate := runtimePrepare(t, session, `TRUNCATE docs`)
 	drop := runtimePrepare(t, session, `DROP INDEX by_kind ON docs`)
-	if err := session.Begin(ctx, TxOptions{}); err != nil {
+	// READ ONLY transaction refuses TRUNCATE and enters failed state.
+	if err := session.Begin(ctx, TxOptions{ReadOnly: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := truncate.Exec(ctx, nil); !errors.Is(err, ErrDDLInTransaction) {
-		t.Fatalf("typed transactional TRUNCATE = %v", err)
+	if _, err := truncate.Exec(ctx, nil); !errors.Is(err, ErrReadOnlyTransaction) {
+		t.Fatalf("typed read-only TRUNCATE = %v, want ErrReadOnlyTransaction", err)
 	}
 	if _, err := drop.Exec(ctx, nil); !errors.Is(err, ErrTransactionFailed) {
 		t.Fatalf("typed failed-state DROP INDEX = %v", err)
@@ -202,6 +248,26 @@ func TestTypedRuntimeStorageDDLFailedTransactionState(t *testing.T) {
 	if err := session.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// Read-write transaction supports TRUNCATE + SAVEPOINT + ROLLBACK TO SAVEPOINT.
+	if err := session.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Savepoint(ctx, "before_ddl"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := truncate.Exec(ctx, nil); err != nil {
+		t.Fatalf("typed transactional TRUNCATE = %v", err)
+	}
+	if _, err := drop.Exec(ctx, nil); err != nil {
+		t.Fatalf("typed transactional DROP INDEX = %v", err)
+	}
+	if err := session.RollbackTo(ctx, "before_ddl"); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Commit(ctx); err != nil {
+		t.Fatalf("commit after savepoint rollback: %v", err)
+	}
+	// Because DDL was rolled back to savepoint, the index and row still exist.
 	if _, err := truncate.Exec(ctx, nil); err != nil {
 		t.Fatalf("typed autocommit TRUNCATE after rollback: %v", err)
 	}
