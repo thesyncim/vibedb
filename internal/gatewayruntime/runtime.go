@@ -138,6 +138,12 @@ type Config struct {
 	// Prometheus /metrics. Loopback-only unless MetricsHTTPTLSConfig is set.
 	MetricsHTTPListenAddress string
 	MetricsHTTPTLSConfig     *tls.Config
+	// Optional cluster version negotiation and rolling-upgrade coordinator.
+	// When nil and MetricsHTTPListenAddress is configured, Runtime creates a
+	// local durable coordinator backed by UpgradeStatePath (or a sibling file
+	// next to CatalogSessionJournal, falling back to an in-memory CAS store).
+	UpgradeCoordinator *UpgradeCoordinator
+	UpgradeStatePath   string
 	// Optional CAS-fenced controller lease elector. When set, its live
 	// leadership status and monotonic epoch are exposed on /metrics and the
 	// lease is gracefully released during BeginFrontendDrain.
@@ -211,14 +217,14 @@ type Config struct {
 	// target and public preparation-spec adapters. They are supplied by the
 	// node-control/bootstrap owner; a missing adapter leaves a durable operator
 	// blocker and never activates a learner from a guessed manifest.
-	ScalingProvisioner     gateway.NodeProvisioner
-	ScalingReadiness       ScalingNodeReadiness
-	ScalingEnrollment      ScalingEnrollmentBuilder
-	BackupRepositoryPath   string
-	BackupMaxBackups       int
-	BackupMaxArtifacts     int
-	BackupMaxArtifactBytes uint64
-	BackupMaxDiskBytes     uint64
+	ScalingProvisioner         gateway.NodeProvisioner
+	ScalingReadiness           ScalingNodeReadiness
+	ScalingEnrollment          ScalingEnrollmentBuilder
+	BackupRepositoryPath       string
+	BackupMaxBackups           int
+	BackupMaxArtifacts         int
+	BackupMaxArtifactBytes     uint64
+	BackupMaxDiskBytes         uint64
 	ControllerInterval         time.Duration
 	FrontendDrainGracePeriod   time.Duration
 	DistributedTxnGCInterval   time.Duration
@@ -227,7 +233,7 @@ type Config struct {
 	DistributedTxnMaxLifetime  time.Duration
 	DistributedTxnReapInterval time.Duration
 	SchemaRolloutPlan          string
-	SchemaRolloutOnce         bool
+	SchemaRolloutOnce          bool
 
 	Logf func(format string, args ...any)
 }
@@ -270,6 +276,7 @@ type Runtime struct {
 	observabilityHTTP     *http.Server
 	observabilityListener net.Listener
 	observabilityDone     <-chan struct{}
+	upgradeCoordinator    *UpgradeCoordinator
 
 	replicaControlManifest  *gatewayReplicaControlManifest
 	provisionedSplitSources []gatewayProvisionedSplitSource
@@ -629,7 +636,18 @@ func (config Config) validate() error {
 			return fmt.Errorf("%w: observability HTTP endpoint without TLS: %v", ErrInvalidConfig, err)
 		}
 	}
+	if err := validateGatewayConfigPath("upgrade state path", config.UpgradeStatePath, false); err != nil {
+		return err
+	}
 	return nil
+}
+
+// UpgradeCoordinator returns the runtime's rolling-upgrade coordinator, if initialized.
+func (runtime *Runtime) UpgradeCoordinator() *UpgradeCoordinator {
+	if runtime == nil {
+		return nil
+	}
+	return runtime.upgradeCoordinator
 }
 
 func validateGatewayConfigPath(label, path string, required bool) error {

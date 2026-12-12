@@ -210,6 +210,44 @@ func (runtime *Runtime) runServe() {
 				}
 			}
 		}
+		upgradeCoord := runtime.config.UpgradeCoordinator
+		if upgradeCoord == nil {
+			var upgradeStore UpgradeStateStore
+			statePath := runtime.config.UpgradeStatePath
+			if statePath == "" && runtime.config.CatalogSessionJournal != "" {
+				statePath = runtime.config.CatalogSessionJournal + ".upgrade-state"
+			}
+			if statePath != "" {
+				fileStore, storeErr := NewFileUpgradeStateStore(statePath)
+				if storeErr != nil {
+					runtime.setServeError(storeErr)
+					return
+				}
+				upgradeStore = fileStore
+			} else {
+				upgradeStore = NewMemoryUpgradeStateStore()
+			}
+			nodeID := fmt.Sprintf("%x", runtime.config.InternalAuthority.Node)
+			if runtime.config.InternalAuthority.Node == ([16]byte{}) {
+				nodeID = "gateway-local"
+			}
+			var initErr error
+			upgradeCoord, initErr = NewUpgradeCoordinator(runtime.ctx, UpgradeCoordinatorConfig{
+				NodeID:    nodeID,
+				Endpoint:  runtime.config.MetricsHTTPListenAddress,
+				Store:     upgradeStore,
+				TLSConfig: runtime.config.MetricsHTTPTLSConfig,
+				IsDraining: func() bool {
+					return runtime.frontend != nil && runtime.frontend.isDraining()
+				},
+			})
+			if initErr != nil {
+				runtime.setServeError(initErr)
+				return
+			}
+		}
+		runtime.upgradeCoordinator = upgradeCoord
+		obsSrc.UpgradeCoordinator = upgradeCoord
 		obsHandler := NewObservabilityHandler(obsSrc)
 		obsSrv, obsLn, obsDone, err := startGatewayObservabilityHTTP(
 			runtime.ctx, runtime.config.MetricsHTTPListenAddress,

@@ -127,6 +127,9 @@ const (
 	FeatureGatewayLatencyHistograms
 	FeatureRemoteSCRAMPGWire
 	FeatureGlobalIndexSplitPrune
+	FeatureMultiColumnUnique
+	FeatureBatchedCopy
+	FeatureRollingUpgradeV1
 )
 
 // FeatureMinVersion returns the minimum active cluster version required to
@@ -138,11 +141,72 @@ func FeatureMinVersion(f Feature) Version {
 	case FeatureTinPersistedSidecar,
 		FeatureGatewayLatencyHistograms,
 		FeatureRemoteSCRAMPGWire,
-		FeatureGlobalIndexSplitPrune:
+		FeatureGlobalIndexSplitPrune,
+		FeatureMultiColumnUnique,
+		FeatureBatchedCopy,
+		FeatureRollingUpgradeV1:
 		return V1_1
 	default:
 		return Version{Major: ^uint16(0), Minor: ^uint16(0)}
 	}
+}
+
+type featureSpec struct {
+	name    string
+	feature Feature
+}
+
+var builtinFeatureSpecs = []featureSpec{
+	{name: "base_rf3", feature: FeatureBaseRF3},
+	{name: "tin_persisted_sidecar", feature: FeatureTinPersistedSidecar},
+	{name: "gateway_latency_histograms", feature: FeatureGatewayLatencyHistograms},
+	{name: "remote_scram_pgwire", feature: FeatureRemoteSCRAMPGWire},
+	{name: "global_index_split_prune", feature: FeatureGlobalIndexSplitPrune},
+	{name: "multi_column_unique", feature: FeatureMultiColumnUnique},
+	{name: "batched_copy", feature: FeatureBatchedCopy},
+	{name: "rolling_upgrade_v1", feature: FeatureRollingUpgradeV1},
+}
+
+// FeatureName returns the canonical snake_case identifier for f, or empty string
+// if f is unknown.
+func FeatureName(f Feature) string {
+	for _, spec := range builtinFeatureSpecs {
+		if spec.feature == f {
+			return spec.name
+		}
+	}
+	return ""
+}
+
+// ParseFeature resolves a canonical feature name to its Feature bitflag.
+func ParseFeature(name string) (Feature, bool) {
+	for _, spec := range builtinFeatureSpecs {
+		if spec.name == name {
+			return spec.feature, true
+		}
+	}
+	return 0, false
+}
+
+// AllFeatures returns every registered built-in cluster Feature in stable order.
+func AllFeatures() []Feature {
+	out := make([]Feature, len(builtinFeatureSpecs))
+	for i, spec := range builtinFeatureSpecs {
+		out[i] = spec.feature
+	}
+	return out
+}
+
+// EnabledFeatureNames returns the canonical names of every built-in feature
+// active at the given cluster version.
+func EnabledFeatureNames(active Version) []string {
+	out := make([]string, 0, len(builtinFeatureSpecs))
+	for _, spec := range builtinFeatureSpecs {
+		if spec.feature.Enabled(active) {
+			out = append(out, spec.name)
+		}
+	}
+	return out
 }
 
 // Enabled reports whether f is active at the given cluster active version.
