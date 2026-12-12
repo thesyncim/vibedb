@@ -1,6 +1,9 @@
 package requestledger
 
-import "bytes"
+import (
+	"bytes"
+	"encoding/binary"
+)
 
 // MaterializeCreate converts the sole canonical Create template into the
 // operational head persisted by replicated apply. The lease is measured in
@@ -54,15 +57,31 @@ func SameCreateBytes(persistedRaw, templateRaw []byte) bool {
 	if len(persistedRaw) != len(templateRaw) || len(persistedRaw) < headHeaderBytes+checksumBytes {
 		return false
 	}
-	persisted, persistedErr := OpenHead(persistedRaw)
+	if !bytes.Equal(persistedRaw[:640], templateRaw[:640]) ||
+		!bytes.Equal(persistedRaw[648:864], templateRaw[648:864]) ||
+		!bytes.Equal(persistedRaw[872:len(persistedRaw)-checksumBytes],
+			templateRaw[872:len(templateRaw)-checksumBytes]) {
+		return false
+	}
+	if !checksumOK(persistedRaw) {
+		return false
+	}
 	template, templateErr := OpenHead(templateRaw)
-	return persistedErr == nil && templateErr == nil &&
-		persisted.PlanningLeaseExpiryIndex > persisted.PlanningLeaseSpan &&
-		template.PlanningLeaseExpiryIndex == UnmaterializedPlanningLeaseExpiryIndex &&
-		template.PlanningLeaseExpiryNanos == 0 &&
-		(persisted.PlanningLeaseExpiryNanos == 0 || persisted.PlanningLeaseExpiryNanos > persisted.PlanningLeaseDurationNanos) &&
-		bytes.Equal(persistedRaw[:640], templateRaw[:640]) &&
-		bytes.Equal(persistedRaw[648:864], templateRaw[648:864]) &&
-		bytes.Equal(persistedRaw[872:len(persistedRaw)-checksumBytes],
-			templateRaw[872:len(templateRaw)-checksumBytes])
+	if templateErr != nil {
+		return false
+	}
+	if template.PlanningLeaseExpiryIndex != UnmaterializedPlanningLeaseExpiryIndex ||
+		template.PlanningLeaseExpiryNanos != 0 {
+		return false
+	}
+	persistedExpiryIndex := binary.LittleEndian.Uint64(persistedRaw[640:648])
+	persistedExpiryNanos := binary.LittleEndian.Uint64(persistedRaw[864:872])
+	if persistedExpiryIndex <= template.PlanningLeaseSpan {
+		return false
+	}
+	if persistedExpiryNanos != 0 &&
+		(template.PlanningLeaseDurationNanos == 0 || persistedExpiryNanos <= template.PlanningLeaseDurationNanos) {
+		return false
+	}
+	return true
 }

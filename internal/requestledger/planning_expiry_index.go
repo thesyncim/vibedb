@@ -56,8 +56,8 @@ func AppendPlanningExpiryIndex(dst []byte, r PlanningExpiryIndexRecord) ([]byte,
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, PlanningExpiryRecordBytes-checksumBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, PlanningExpiryRecordBytes-checksumBytes, PlanningExpiryRecordBytes)
 	copy(out[:4], planningExpiryIndexMagic[:])
 	binary.LittleEndian.PutUint64(out[8:16], r.ExpiryAppliedIndex)
 	binary.LittleEndian.PutUint64(out[16:24], r.LeaseGeneration)

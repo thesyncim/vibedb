@@ -82,8 +82,8 @@ func AppendPlanningRestartRequest(dst []byte, request PlanningRestartRequest) ([
 		return dst, ErrCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, PlanningRestartRequestBytes-checksumBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, PlanningRestartRequestBytes-checksumBytes, PlanningRestartRequestBytes)
 	copy(out[:4], planningRestartMagic[:])
 	binary.LittleEndian.PutUint64(out[8:16], request.ObservedAppliedIndex)
 	binary.LittleEndian.PutUint64(out[16:24], request.NextLeaseExpiryIndex)
@@ -152,8 +152,8 @@ func AppendPlanningCleanupRequest(dst []byte, request PlanningCleanupRequest) ([
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, PlanningCleanupRequestBytes-checksumBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, PlanningCleanupRequestBytes-checksumBytes, PlanningCleanupRequestBytes)
 	copy(out[:4], planningCleanupMagic[:])
 	binary.LittleEndian.PutUint64(out[8:16], request.BuildGeneration)
 	binary.LittleEndian.PutUint16(out[16:18], request.MaxRows)

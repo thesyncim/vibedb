@@ -49,8 +49,8 @@ func AppendGCRequest(dst []byte, request GCRequest) ([]byte, error) {
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, GCRequestBytes-checksumBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, GCRequestBytes-checksumBytes, GCRequestBytes)
 	copy(out[:4], gcRequestMagic[:])
 	binary.LittleEndian.PutUint16(out[4:6], request.MaxRows)
 	binary.LittleEndian.PutUint32(out[8:12], request.MaxBytes)

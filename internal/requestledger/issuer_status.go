@@ -49,8 +49,8 @@ func AppendIssuerLaneStatus(dst []byte, status IssuerLaneStatus) ([]byte, error)
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, IssuerLaneStatusBytes-checksumBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, IssuerLaneStatusBytes-checksumBytes, IssuerLaneStatusBytes)
 	copy(out[:4], issuerLaneStatusMagic[:])
 	if status.NextFound {
 		out[4] = 1
@@ -128,24 +128,21 @@ func OpenIssuerLaneStatus(raw []byte) (IssuerLaneStatus, error) {
 }
 
 func issuerLaneStatusDigest(status IssuerLaneStatus) Digest {
-	var framed [16 + 4*sha256.Size]byte
+	const domain = "vibedb/request-ledger/issuer-lane-status\x00"
+	var framed [len(domain) + 16 + 4*sha256.Size]byte
+	at := copy(framed[:], issuerLaneStatusDigestDomain)
 	if status.NextFound {
-		framed[0] = 1
+		framed[at] = 1
 	}
 	if status.AdvanceReady {
-		framed[1] = 1
+		framed[at+1] = 1
 	}
-	binary.LittleEndian.PutUint64(framed[8:16], status.Highwater.HighwaterSequence)
-	copy(framed[16:48], status.RangeIdentity[:])
-	copy(framed[48:80], status.Highwater.HighwaterDigest[:])
-	copy(framed[80:112], status.Sequence.RecordDigest[:])
-	copy(framed[112:144], status.Ack.AckDigest[:])
-	hash := sha256.New()
-	_, _ = hash.Write(issuerLaneStatusDigestDomain)
-	_, _ = hash.Write(framed[:])
-	var digest Digest
-	_ = hash.Sum(digest[:0])
-	return digest
+	binary.LittleEndian.PutUint64(framed[at+8:at+16], status.Highwater.HighwaterSequence)
+	copy(framed[at+16:at+48], status.RangeIdentity[:])
+	copy(framed[at+48:at+80], status.Highwater.HighwaterDigest[:])
+	copy(framed[at+80:at+112], status.Sequence.RecordDigest[:])
+	copy(framed[at+112:at+144], status.Ack.AckDigest[:])
+	return Digest(sha256.Sum256(framed[:]))
 }
 
 func validateIssuerLaneStatus(status IssuerLaneStatus) error {

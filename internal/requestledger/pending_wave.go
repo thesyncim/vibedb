@@ -112,8 +112,8 @@ func AppendPendingWave(dst []byte, record PendingWaveRecord) ([]byte, error) {
 		return dst, ErrTooLarge
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, pendingWaveHeaderBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, pendingWaveHeaderBytes, total)
 	copy(out[:4], pendingWaveMagic[:])
 	binary.LittleEndian.PutUint64(out[8:16], record.Revision)
 	binary.LittleEndian.PutUint64(out[16:24], record.WaveOrdinal)
