@@ -245,6 +245,15 @@ func checkDataRows(cursor query.Cursor, cols []column, formats []int16) error {
 		return newError(sqlstateProgramLimitExceeded,
 			"a result row has too many columns for the PostgreSQL message bound")
 	}
+	uniformFormat := int16(formatText)
+	perColFormat := false
+	switch len(formats) {
+	case 0:
+	case 1:
+		uniformFormat = formats[0]
+	default:
+		perColFormat = true
+	}
 	for cursor.Next() {
 		size := framing
 		for i := range cols {
@@ -252,7 +261,11 @@ func checkDataRows(cursor query.Cursor, cols []column, formats []int16) error {
 			if cell.IsNull() {
 				continue
 			}
-			n, err := cellWireSize(cell, cols[i].typ, formatFor(formats, i))
+			format := uniformFormat
+			if perColFormat && i < len(formats) {
+				format = formats[i]
+			}
+			n, err := cellWireSize(cell, cols[i].typ, format)
 			if err != nil {
 				return err
 			}
