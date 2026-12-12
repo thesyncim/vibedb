@@ -75,7 +75,13 @@ func runServe(args []string) (exitCode int) {
 	distTxnMaxLifetime := fs.Duration("distributed-txn-max-lifetime", DefaultDistributedTxnMaxLifetime, "interactive distributed transaction maximum total lifetime before the coordinator reaper aborts it (0 disables)")
 	pgIdleInTxTimeout := fs.Duration("pg-idle-in-transaction-timeout", 0, "default PostgreSQL idle_in_transaction_session_timeout for new sessions (0 disables)")
 	pgStatementTimeout := fs.Duration("pg-statement-timeout", 0, "default PostgreSQL statement_timeout for new sessions (0 disables)")
+	obsFlags := RegisterObservabilityFlags(fs, defaultGatewayOTLPServiceName)
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	obsCfg, err := obsFlags.Config()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "gateway: observability flags: %v\n", err)
 		return 2
 	}
 	if *distTxnIdleTimeout < 0 || *distTxnMaxLifetime < 0 || *pgIdleInTxTimeout < 0 || *pgStatementTimeout < 0 {
@@ -155,6 +161,7 @@ func runServe(args []string) (exitCode int) {
 			distTxnMaxLifetime: cliDistributedTxnTimeout(*distTxnMaxLifetime),
 			pgIdleInTxTimeout:  *pgIdleInTxTimeout,
 			pgStatementTimeout: *pgStatementTimeout,
+			observability:      obsCfg,
 		},
 	)
 	if !handled {

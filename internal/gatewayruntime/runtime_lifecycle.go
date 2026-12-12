@@ -204,6 +204,12 @@ func (runtime *Runtime) runServe() {
 				guard.MaybeRefresh()
 				return guard.Snapshot()
 			}
+			if dg := guard.DiskGuard(); dg != nil {
+				obsSrc.DiskGuard = func() *resourceguard.DiskSpaceGuard {
+					dg.MaybeRefresh()
+					return dg
+				}
+			}
 		}
 		obsSrc.NodeMetrics = runtime.config.NodeMetrics
 		if pgMetrics, ok := runtime.pg.(interface{ MetricsSnapshot() pgwire.MetricsSnapshot }); ok {
@@ -257,7 +263,7 @@ func (runtime *Runtime) runServe() {
 		}
 		runtime.upgradeCoordinator = upgradeCoord
 		obsSrc.UpgradeCoordinator = upgradeCoord
-		obsHandler := NewObservabilityHandler(obsSrc)
+		obsHandler := runtime.newObservabilityHTTPHandler(obsSrc)
 		obsSrv, obsLn, obsDone, err := startGatewayObservabilityHTTP(
 			runtime.ctx, runtime.config.MetricsHTTPListenAddress,
 			runtime.config.MetricsHTTPTLSConfig, obsHandler, logf,
@@ -458,7 +464,14 @@ func (runtime *Runtime) waitOptionalServices() {
 		<-runtime.distMVCCGCDone
 	}
 	if runtime.observabilityHTTP != nil {
-		runtime.setDrainError(stopGatewayObservabilityHTTP(runtime.observabilityHTTP, runtime.observabilityDone))
+		if err := stopGatewayObservabilityHTTP(runtime.observabilityHTTP, runtime.observabilityDone); err != nil {
+			runtime.setDrainError(fmt.Errorf("stop observability HTTP: %w", err))
+		}
+	}
+	if runtime.liveObs != nil {
+		if err := runtime.liveObs.Shutdown(nil); err != nil {
+			runtime.setDrainError(fmt.Errorf("shutdown live observability: %w", err))
+		}
 	}
 	if runtime.pgWriter != nil {
 		runtime.setDrainError(runtime.pgWriter.Close())
@@ -538,6 +551,9 @@ func (runtime *Runtime) closeResources() error {
 	}
 	if runtime.distDecisionJournal != nil {
 		err = errors.Join(err, runtime.distDecisionJournal.Close())
+	}
+	if runtime.liveObs != nil {
+		err = errors.Join(err, runtime.liveObs.Shutdown(nil))
 	}
 	// Recovery identities remain exclusively owned until every frontend user,
 	// route handoff and owned transport has finished closing. Keep the lock

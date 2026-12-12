@@ -38,16 +38,19 @@ func TestRF3ResourceFlagsKeepDefaultBehaviourWithoutHostLimit(t *testing.T) {
 		t.Skip("process runs under a finite cgroup memory limit")
 	}
 	manifestPath := filepath.Join(t.TempDir(), "serve-rf3.vibejson")
+	manifestDir := filepath.Dir(manifestPath)
 	for _, test := range []struct {
 		args      []string
 		guard     bool
+		diskGuard bool
 		maxMemory uint64
 		diskPath  string
 	}{
-		{args: nil},
-		{args: []string{"-max-memory-bytes=0"}},
-		{args: []string{"-max-memory-bytes=1073741824"}, guard: true, maxMemory: 1 << 30},
-		{args: []string{"-min-free-disk-bytes=1"}, guard: true, diskPath: filepath.Dir(manifestPath)},
+		{args: nil, guard: true, diskGuard: true, diskPath: manifestDir},
+		{args: []string{"-max-memory-bytes=0", "-disk-soft-pressure-pct=0", "-disk-hard-reserve-pct=0", "-disk-min-free-bytes=0"}},
+		{args: []string{"-max-memory-bytes=1073741824", "-disk-soft-pressure-pct=0", "-disk-hard-reserve-pct=0", "-disk-min-free-bytes=0"}, guard: true, maxMemory: 1 << 30},
+		{args: []string{"-max-memory-bytes=1073741824"}, guard: true, diskGuard: true, maxMemory: 1 << 30, diskPath: manifestDir},
+		{args: []string{"-min-free-disk-bytes=1"}, guard: true, diskGuard: true, diskPath: manifestDir},
 	} {
 		fs := flag.NewFlagSet("serve-rf3", flag.ContinueOnError)
 		flags := registerRF3ResourceFlags(fs)
@@ -58,9 +61,11 @@ func TestRF3ResourceFlagsKeepDefaultBehaviourWithoutHostLimit(t *testing.T) {
 		// the process default afterwards.
 		t.Setenv("GOMEMLIMIT", "off")
 		guard, plan, diskPath := flags.configure(manifestPath)
-		if (guard != nil) != test.guard || plan.MaxMemoryBytes != test.maxMemory || plan.Derived ||
+		if (guard != nil) != test.guard || (guard != nil && (guard.DiskGuard() != nil) != test.diskGuard) ||
+			plan.MaxMemoryBytes != test.maxMemory || plan.Derived ||
 			plan.GoMemoryLimitSet || diskPath != test.diskPath {
-			t.Fatalf("args %v: guard=%v plan=%+v disk=%q", test.args, guard != nil, plan, diskPath)
+			t.Fatalf("args %v: guard=%v diskGuard=%v plan=%+v disk=%q", test.args, guard != nil, guard != nil && guard.DiskGuard() != nil, plan, diskPath)
 		}
+		resourceguard.InstallGuard(nil)
 	}
 }

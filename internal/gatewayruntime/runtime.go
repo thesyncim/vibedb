@@ -139,10 +139,14 @@ type Config struct {
 	// cluster SQL roles and grants. When nil and CatalogSessionJournal is set,
 	// a sibling FileRBACStore (<CatalogSessionJournal>.rbac) is opened.
 	RBACStore sqldriver.RBACStore
-	// Optional HTTP observability endpoint serving /healthz, /readyz, and
-	// Prometheus /metrics. Loopback-only unless MetricsHTTPTLSConfig is set.
+	// Optional HTTP observability endpoint serving /healthz, /readyz,
+	// Prometheus /metrics, /debug/v1/stat_statements, and /debug/v1/stat_activity.
+	// Loopback-only unless MetricsHTTPTLSConfig is set.
 	MetricsHTTPListenAddress string
 	MetricsHTTPTLSConfig     *tls.Config
+	// Optional live OpenTelemetry tracing, bounded stat_statements registry,
+	// live stat_activity tracker, and peer gateway observability fan-out.
+	Observability ObservabilityConfig
 	// Optional cluster version negotiation and rolling-upgrade coordinator.
 	// When nil and MetricsHTTPListenAddress is configured, Runtime creates a
 	// local durable coordinator backed by UpgradeStatePath (or a sibling file
@@ -281,6 +285,7 @@ type Runtime struct {
 	observabilityHTTP     *http.Server
 	observabilityListener net.Listener
 	observabilityDone     <-chan struct{}
+	liveObs               *LiveObservability
 	upgradeCoordinator    *UpgradeCoordinator
 
 	replicaControlManifest  *gatewayReplicaControlManifest
@@ -642,6 +647,9 @@ func (config Config) validate() error {
 		}
 	}
 	if err := validateGatewayConfigPath("upgrade state path", config.UpgradeStatePath, false); err != nil {
+		return err
+	}
+	if err := config.Observability.validate(); err != nil {
 		return err
 	}
 	return nil

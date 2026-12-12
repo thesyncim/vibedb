@@ -1033,6 +1033,29 @@ func checkMemoryAndPageCache(p targetProbe, opts doctorOptions) DoctorFinding {
 	if v, ok := metricWithLabel(p.metrics, "vibedb_resource_watermark_tripped", "kind", "disk"); ok && v >= 1 {
 		crits = append(crits, "hard free-disk watermark tripped")
 	}
+	if tier, ok := firstMetricValue(p.metrics, "vibedb_disk_guard_tier"); ok {
+		freeBytes, hasFree := firstMetricValue(p.metrics, "vibedb_disk_guard_free_bytes")
+		usedRatio, hasRatio := firstMetricValue(p.metrics, "vibedb_disk_guard_used_ratio")
+		switch {
+		case tier >= 2:
+			crits = append(crits, formatDiskGuardFinding("disk guard hard_reserve (user writes rejected with SQLSTATE 53100)", freeBytes, hasFree, usedRatio, hasRatio))
+		case tier >= 1:
+			warns = append(warns, formatDiskGuardFinding("disk guard soft_pressure (bulk writes shed; reclamation triggered)", freeBytes, hasFree, usedRatio, hasRatio))
+		default:
+			if hasRatio {
+				info = append(info, fmt.Sprintf("disk=%.1f%%", usedRatio*100))
+			}
+		}
+	}
+	if rejSamples := findMetrics(p.metrics, "vibedb_disk_guard_rejections_total"); len(rejSamples) > 0 {
+		var totalRej float64
+		for _, s := range rejSamples {
+			totalRej += s.value
+		}
+		if totalRej > 0 {
+			warns = append(warns, fmt.Sprintf("disk guard rejections=%.0f", totalRej))
+		}
+	}
 	if v, ok := firstMetricValue(p.metrics, "vibedb_memory_shedding"); ok && v >= 1 {
 		crits = append(crits, "node is actively shedding statements due to memory pressure")
 	}
@@ -1126,6 +1149,20 @@ func checkMemoryAndPageCache(p targetProbe, opts doctorOptions) DoctorFinding {
 		Summary: "memory and page-cache utilization within thresholds",
 		Detail:  strings.Join(info, ", "),
 	}
+}
+
+func formatDiskGuardFinding(prefix string, freeBytes float64, hasFree bool, usedRatio float64, hasRatio bool) string {
+	var parts []string
+	if hasRatio {
+		parts = append(parts, fmt.Sprintf("used=%.1f%%", usedRatio*100))
+	}
+	if hasFree {
+		parts = append(parts, fmt.Sprintf("free=%.0f MiB", freeBytes/(1<<20)))
+	}
+	if len(parts) == 0 {
+		return prefix
+	}
+	return fmt.Sprintf("%s (%s)", prefix, strings.Join(parts, ", "))
 }
 
 // --- Check 6: Replication / WAL Retention & Backup Freshness ---

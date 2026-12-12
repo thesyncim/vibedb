@@ -32,6 +32,7 @@ type standaloneOpsFlags struct {
 	distTxnMaxLifetime time.Duration
 	pgIdleInTxTimeout  time.Duration
 	pgStatementTimeout time.Duration
+	observability      ObservabilityConfig
 }
 
 // runServeThroughRuntime is the sole standalone serving entry point. It keeps
@@ -117,8 +118,9 @@ func runServeThroughRuntime(
 		}
 	}
 	config := Config{
-		InitialNodeDirectory:     initialNodes,
+		InitialNodeDirectory:              initialNodes,
 		MetricsHTTPListenAddress:          ops.metricsHTTPListen,
+		Observability:                     ops.observability,
 		FrontendDrainGracePeriod:          ops.frontendDrainGrace,
 		ResourceGuard:                     guard,
 		SlowQueryThreshold:                ops.slowQueryThreshold,

@@ -51,6 +51,7 @@ type ObservabilitySource struct {
 	Controller      func() *gatewayControllerMetrics
 	ControllerLease func() controllerlease.Status
 	ResourceGuard   func() resourceguard.Snapshot
+	DiskGuard       func() *resourceguard.DiskSpaceGuard
 	PGWire          func() pgwire.MetricsSnapshot
 	InteractiveTxn  func() InteractiveTxnMetricsSnapshot
 	DurableRequests func() gateway.DurableRequestStallSnapshot
@@ -153,6 +154,11 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 		}
 		if src.ResourceGuard != nil {
 			writePrometheusResourceGuardMetrics(&buf, src.ResourceGuard())
+		}
+		if src.DiskGuard != nil {
+			if dg := src.DiskGuard(); dg != nil {
+				WriteDiskSpaceGuardPrometheusMetrics(&buf, dg)
+			}
 		}
 		writePrometheusProcessResourceMetrics(&buf)
 		if src.NodeMetrics != nil {

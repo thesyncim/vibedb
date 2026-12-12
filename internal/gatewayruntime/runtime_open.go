@@ -137,6 +137,9 @@ func (runtime *Runtime) open() error {
 		runtime.clientTLS = clientTLS
 	}
 
+	if err := runtime.initLiveObservability(); err != nil {
+		return err
+	}
 	var shardDial gateway.DialFunc = config.ShardDial
 	if shardDial == nil {
 		shardDial = func(ctx context.Context, address string) (net.Conn, error) {

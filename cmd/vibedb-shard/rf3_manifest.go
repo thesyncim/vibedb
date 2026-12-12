@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -69,6 +70,11 @@ type rf3Manifest struct {
 	// ResourceGuard is the CLI-built process watermark bound to the native
 	// service (and the embedded gateway in serve-node). Never persisted.
 	ResourceGuard *resourceguard.Guard
+	// MetricsHTTPListenAddress and Observability are CLI-built shard HTTP
+	// observability and OTel tracing settings for standalone serve-rf3.
+	// Never persisted.
+	MetricsHTTPListenAddress string
+	Observability            gatewayruntime.ObservabilityConfig
 }
 
 type rf3ManifestGroup struct {

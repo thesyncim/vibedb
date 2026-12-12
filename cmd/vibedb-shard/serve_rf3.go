@@ -117,11 +117,22 @@ func runServeRF3(args []string) int {
 	manifestPath := fs.String("manifest", "", "canonical prepared RF3 member manifest")
 	reload := fs.Bool("reload-prepared-groups", false, "allow SIGHUP to append durably prepared groups from the same manifest")
 	executionLanes := fs.Int("execution-lanes", rf3DefaultExecutionLanes, "power-of-two Raft execution lanes")
+	metricsHTTPListen := fs.String("metrics-http-listen", "", "optional loopback HTTP observability listen address serving /healthz, /readyz, and Prometheus /metrics")
 	resourceFlags := registerRF3ResourceFlags(fs)
+	otelFlags := gatewayruntime.RegisterOTELFlags(fs, defaultShardOTLPServiceName)
 	pitrFlags := registerPITRFlags(fs)
 	if err := fs.Parse(args); err != nil || *manifestPath == "" || fs.NArg() != 0 ||
 		!validRF3ExecutionLanes(*executionLanes) {
 		usage()
+		return 2
+	}
+	if err := resourceFlags.validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "error disk guard configuration: %v\n", err)
+		return 2
+	}
+	otelCfg, err := otelFlags.Config()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error observability configuration: %v\n", err)
 		return 2
 	}
 	pitrCfg, err := pitrFlags.config()
@@ -135,7 +146,14 @@ func runServeRF3(args []string) int {
 		return 2
 	}
 	manifest.PITR = pitrCfg
-	manifest.ResourceGuard, _, _ = resourceFlags.configure(*manifestPath)
+	manifest.MetricsHTTPListenAddress = *metricsHTTPListen
+	manifest.Observability = otelCfg
+	guard, _, _, err := resourceFlags.configureForManifest(*manifestPath, &manifest)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error resource guard configuration: %v\n", err)
+		return 2
+	}
+	manifest.ResourceGuard = guard
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	stopReload := configureRF3ManifestReload(&manifest, *manifestPath, *reload)
@@ -617,6 +635,11 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	opening := sqldriver.ReplicatedOpenOptions{
 		WriterLockContext: parent, WriterLockDeadline: time.Now().Add(rf3StartupWriterLockWait),
 	}
+	if manifest.ResourceGuard != nil && manifest.ResourceGuard.DiskGuard() != nil {
+		diskMonitor := startRF3DiskGuardMonitor(manifest.ResourceGuard, defaultDiskGuardPollInterval)
+		defer diskMonitor.Close()
+	}
+	var shardReady atomic.Bool
 	if err := validateRF3Addresses(manifest); err != nil {
 		return err
 	}
@@ -703,6 +726,29 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	defer func() { resultErr = errors.Join(resultErr, nodeOwner.Close()) }()
 	// The checkpoint hold must be installed before any group Runtime ticks.
 	preparePITRRuntime(manifest.PITR, profile, nodeOwner)
+	if embeddedGateway == nil && (manifest.MetricsHTTPListenAddress != "" || manifest.Observability.OTLPEndpoint != "") {
+		shardObs, obsErr := startRF3ShardObservability(parent, rf3ShardObservabilityConfig{
+			ListenAddress: manifest.MetricsHTTPListenAddress,
+			ResourceGuard: manifest.ResourceGuard,
+			NodeMetrics:   manifest.PITR.prometheusWriter(),
+			TLS:           []gatewayruntime.ObservedTLSProfile{{Name: "node", Profile: profile}},
+			Alive:         func() bool { return parent.Err() == nil },
+			Ready: func() (bool, string) {
+				if parent.Err() != nil {
+					return false, "closing"
+				}
+				if !shardReady.Load() {
+					return false, "starting"
+				}
+				return true, ""
+			},
+			OTEL: manifest.Observability,
+		})
+		if obsErr != nil {
+			return obsErr
+		}
+		defer func() { resultErr = errors.Join(resultErr, shardObs.Close()) }()
+	}
 	enrollmentPeerStore, err := openRF3EnrollmentPeerStore(manifest.ReplicaControl.SourceDataRoot)
 	if err != nil {
 		return err
@@ -1622,6 +1668,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		topology = "RF1-development-only-no-HA"
 	}
 	if primary == nil && !frontendStartupCanceled {
+		shardReady.Store(true)
 		gatewayAddress := "disabled"
 		if embeddedGatewayState != nil && embeddedGatewayState.runtime.Listener() != nil {
 			gatewayAddress = embeddedGatewayState.runtime.Listener().Addr().String()

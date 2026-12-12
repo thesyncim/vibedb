@@ -296,11 +296,21 @@ func runServeNode(args []string) int {
 	distTxnMaxLifetime := fs.Duration("distributed-txn-max-lifetime", gatewayruntime.DefaultDistributedTxnMaxLifetime, "interactive distributed transaction maximum total lifetime before the coordinator reaper aborts it (0 disables)")
 	pgIdleInTxTimeout := fs.Duration("pg-idle-in-transaction-timeout", 0, "default PostgreSQL idle_in_transaction_session_timeout for new sessions (0 disables)")
 	pgStatementTimeout := fs.Duration("pg-statement-timeout", 0, "default PostgreSQL statement_timeout for new sessions (0 disables)")
+	obsFlags := gatewayruntime.RegisterObservabilityFlags(fs, "vibedb-node")
 	pitrFlags := registerPITRFlags(fs)
 	if err := fs.Parse(args); err != nil || *manifestPath == "" || fs.NArg() != 0 ||
 		!validRF3ExecutionLanes(*executionLanes) || *frontendDrainGrace < 0 || *slowQueryThreshold < 0 || *controllerLeaseTTL < 0 ||
 		*distTxnIdleTimeout < 0 || *distTxnMaxLifetime < 0 || *pgIdleInTxTimeout < 0 || *pgStatementTimeout < 0 {
 		usage()
+		return 2
+	}
+	if err := resourceFlags.validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "error disk guard configuration: %v\n", err)
+		return 2
+	}
+	obsCfg, err := obsFlags.Config()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error observability configuration: %v\n", err)
 		return 2
 	}
 	pitrCfg, err := pitrFlags.config()
@@ -320,7 +330,11 @@ func runServeNode(args []string) int {
 	}
 	// One guard serves both the native service and the embedded gateway, so
 	// their watermarks and rejection counters are the same process view.
-	guard, memory, diskPath := resourceFlags.configure(*manifestPath)
+	guard, memory, diskPath, err := resourceFlags.configureForManifest(*manifestPath, &manifest)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error resource guard configuration: %v\n", err)
+		return 2
+	}
 	manifest.ResourceGuard = guard
 	if manifest.Gateway != nil {
 		distIdle := *distTxnIdleTimeout
@@ -337,7 +351,11 @@ func runServeNode(args []string) int {
 			MaxMemoryBytes:                    memory.MaxMemoryBytes,
 			MinFreeDiskBytes:                  *resourceFlags.minFreeDiskBytes,
 			DiskWatermarkPath:                 diskPath,
+			DiskSoftPressurePct:               *resourceFlags.diskSoftPressurePct,
+			DiskHardReservePct:                *resourceFlags.diskHardReservePct,
+			DiskMinFreeBytes:                  resourceFlags.effectiveDiskMinFreeBytes(),
 			SlowQueryThreshold:                *slowQueryThreshold,
+			Observability:                     obsCfg,
 			DistributedTxnIdleTimeout:         distIdle,
 			DistributedTxnMaxLifetime:         distMaxLife,
 			PGIdleInTransactionSessionTimeout: *pgIdleInTxTimeout,
@@ -478,11 +496,32 @@ func prepareRF3EmbeddedGateway(
 		}
 	}
 	admissionGuard := manifest.ResourceGuard
-	if admissionGuard == nil && (encoded.RuntimeOps.MaxMemoryBytes > 0 || encoded.RuntimeOps.MinFreeDiskBytes > 0) {
+	if admissionGuard == nil && (encoded.RuntimeOps.MaxMemoryBytes > 0 || encoded.RuntimeOps.MinFreeDiskBytes > 0 ||
+		encoded.RuntimeOps.DiskSoftPressurePct > 0 || encoded.RuntimeOps.DiskHardReservePct > 0 || encoded.RuntimeOps.DiskMinFreeBytes > 0) {
+		var diskGuard *resourceguard.DiskSpaceGuard
+		if encoded.RuntimeOps.DiskSoftPressurePct > 0 || encoded.RuntimeOps.DiskHardReservePct > 0 || encoded.RuntimeOps.DiskMinFreeBytes > 0 {
+			paths := rf3DiskGuardPaths(&manifest, "", encoded.RuntimeOps.DiskWatermarkPath)
+			var dgErr error
+			diskGuard, dgErr = newRF3DiskSpaceGuard(rf3DiskGuardConfig{
+				Paths:           paths,
+				SoftPressurePct: encoded.RuntimeOps.DiskSoftPressurePct,
+				HardReservePct:  encoded.RuntimeOps.DiskHardReservePct,
+				MinFreeBytes:    encoded.RuntimeOps.DiskMinFreeBytes,
+			})
+			if dgErr != nil {
+				_ = remote.Close()
+				return nil, fmt.Errorf("%w: embedded gateway disk guard: %v", errRF3Serving, dgErr)
+			}
+		}
+		minFree := encoded.RuntimeOps.MinFreeDiskBytes
+		if diskGuard != nil {
+			minFree = 0
+		}
 		admissionGuard = resourceguard.New(resourceguard.Options{
 			MaxMemoryBytes:   encoded.RuntimeOps.MaxMemoryBytes,
 			DiskPath:         encoded.RuntimeOps.DiskWatermarkPath,
-			MinFreeDiskBytes: encoded.RuntimeOps.MinFreeDiskBytes,
+			MinFreeDiskBytes: minFree,
+			DiskGuard:        diskGuard,
 		})
 	}
 	var leaseElector *controllerlease.Elector
@@ -527,6 +566,7 @@ func prepareRF3EmbeddedGateway(
 		Transport: client, RequireServiceDirectoryBinding: true,
 		ListenAddress:            encoded.ListenAddress,
 		MetricsHTTPListenAddress:          encoded.RuntimeOps.MetricsHTTPListenAddress,
+		Observability:                     encoded.RuntimeOps.Observability,
 		FrontendDrainGracePeriod:          encoded.RuntimeOps.FrontendDrainGracePeriod,
 		ResourceGuard:                     admissionGuard,
 		NodeMetrics:                       manifest.PITR.prometheusWriter(),
