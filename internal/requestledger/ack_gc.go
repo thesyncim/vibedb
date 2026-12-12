@@ -112,8 +112,8 @@ func AppendAck(dst []byte, record AckRecord) ([]byte, error) {
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, AckRecordBytes-checksumBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, AckRecordBytes-checksumBytes, AckRecordBytes)
 	copy(out[:4], ackMagic[:])
 	out[8], out[16] = byte(record.GCPhase), byte(record.Key.Scope)
 	binary.LittleEndian.PutUint64(out[24:32], record.Revision)

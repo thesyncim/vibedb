@@ -70,8 +70,8 @@ func AppendPlanningExpiryRequest(dst []byte, r PlanningExpiryRequest) ([]byte, e
 		return dst, ErrCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, PlanningExpiryRequestBytes-checksumBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, PlanningExpiryRequestBytes-checksumBytes, PlanningExpiryRequestBytes)
 	copy(out[:4], planningExpiryMagic[:])
 	binary.LittleEndian.PutUint64(out[8:16], r.ObservedAppliedIndex)
 	binary.LittleEndian.PutUint64(out[16:24], r.LeaseGeneration)

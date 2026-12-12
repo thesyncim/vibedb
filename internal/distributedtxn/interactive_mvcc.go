@@ -30,6 +30,11 @@ const (
 	// MaxDecisionParticipants caps the number of participant group IDs in a
 	// single encoded decision record to keep binary decoding strictly bounded.
 	MaxDecisionParticipants = 4096
+
+	// DefaultMaxResolvedDecisions caps the number of resolved historical
+	// decisions retained in MemoryDecisionStore to guarantee bounded memory
+	// under sustained 2PC workloads. Unresolved decisions are never evicted.
+	DefaultMaxResolvedDecisions = 65536
 )
 
 var (
@@ -387,6 +392,10 @@ type WriteConflictError struct {
 	Key           []byte
 	ConflictTxnID uint64
 	ConflictTS    hlc.Timestamp
+	// ReadTimestampOnly is true when the conflict was caused solely by a
+	// participant's timestamp-cache (lastReadTS/absentReadTS) with no active
+	// intent and no newer committed write, allowing safe commit-TS bumping.
+	ReadTimestampOnly bool
 }
 
 func (e *WriteConflictError) Error() string {
@@ -395,6 +404,24 @@ func (e *WriteConflictError) Error() string {
 
 func (e *WriteConflictError) Unwrap() error {
 	return ErrWriteConflict
+}
+
+// SerializationFailureError wraps ErrSerializationFailure with structured
+// conflict metadata so coordinators can resolve orphaned intents or apply
+// Wait-Die priority ordering during serializable read-set validation.
+type SerializationFailureError struct {
+	GroupID       uint64
+	Key           []byte
+	ConflictTxnID uint64
+	ConflictTS    hlc.Timestamp
+}
+
+func (e *SerializationFailureError) Error() string {
+	return ErrSerializationFailure.Error()
+}
+
+func (e *SerializationFailureError) Unwrap() error {
+	return ErrSerializationFailure
 }
 
 // DecisionStore persists the atomic transaction decision record (PENDING -> COMMITTED | ABORTED).
@@ -465,18 +492,69 @@ type ParticipantBatchReader interface {
 	ReadMVCCBatch(ctx context.Context, groupID uint64, keys [][]byte, cut hlc.ReadCut, readerTxnID uint64) ([]ParticipantReadResult, error)
 }
 
-// MemoryDecisionStore is a thread-safe in-memory DecisionStore backed by the compact
-// binary DecisionRecord codec to enforce strict durable invariants.
-type MemoryDecisionStore struct {
-	mu      sync.RWMutex
-	records map[uint64][]byte
+type memoryDecisionEntry struct {
+	raw      []byte
+	status   TxnDecisionStatus
+	commitTS hlc.Timestamp
+	resolved bool
 }
 
-// NewMemoryDecisionStore constructs a new MemoryDecisionStore.
+// MemoryDecisionStore is a thread-safe in-memory DecisionStore backed by the compact
+// binary DecisionRecord codec to enforce strict durable invariants while keeping
+// resolved-decision memory strictly bounded.
+type MemoryDecisionStore struct {
+	mu            sync.RWMutex
+	records       map[uint64]memoryDecisionEntry
+	unresolved    map[uint64]struct{}
+	resolvedOrder []uint64
+	resolvedHead  int
+	maxResolved   int
+	maxTxnID      uint64
+}
+
+// NewMemoryDecisionStore constructs a new MemoryDecisionStore with bounded
+// resolved-decision retention (DefaultMaxResolvedDecisions).
 func NewMemoryDecisionStore() *MemoryDecisionStore {
 	return &MemoryDecisionStore{
-		records: make(map[uint64][]byte),
+		records:     make(map[uint64]memoryDecisionEntry),
+		unresolved:  make(map[uint64]struct{}),
+		maxResolved: DefaultMaxResolvedDecisions,
 	}
+}
+
+// SetMaxResolved configures the maximum number of resolved historical decisions
+// retained in memory (<= 0 disables eviction). Unresolved decisions are never evicted.
+func (s *MemoryDecisionStore) SetMaxResolved(limit int) {
+	s.mu.Lock()
+	s.maxResolved = limit
+	s.evictResolvedLocked()
+	s.mu.Unlock()
+}
+
+// Len returns the number of decision records currently retained in memory.
+func (s *MemoryDecisionStore) Len() int {
+	s.mu.RLock()
+	n := len(s.records)
+	s.mu.RUnlock()
+	return n
+}
+
+// PruneResolvedBefore removes resolved decisions whose CommitTS is at or before
+// safeTS and returns the number of pruned records. Unresolved decisions are untouched.
+func (s *MemoryDecisionStore) PruneResolvedBefore(safeTS hlc.Timestamp) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pruned := 0
+	for id, entry := range s.records {
+		if entry.resolved && entry.commitTS.LessEq(safeTS) {
+			delete(s.records, id)
+			pruned++
+		}
+	}
+	if pruned > 0 {
+		s.compactResolvedOrderLocked()
+	}
+	return pruned
 }
 
 // PutDecision durably records or transitions a transaction decision record.
@@ -498,21 +576,24 @@ func (s *MemoryDecisionStore) PutDecision(ctx context.Context, rec DecisionRecor
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if existingRaw, ok := s.records[rec.TxnID]; ok {
-		var scratch [16]uint64
-		existing, decErr := DecodeDecisionRecordInto(existingRaw, scratch[:0])
-		if decErr != nil {
-			return decErr
-		}
-		if !existing.Status.CanTransitionTo(rec.Status) {
+	if existing, ok := s.records[rec.TxnID]; ok {
+		if !existing.status.CanTransitionTo(rec.Status) {
 			return ErrDecisionConflict
 		}
-		if existing.Status == rec.Status {
+		if existing.status == rec.Status {
 			// Idempotent retry on identical state.
 			return nil
 		}
 	}
-	s.records[rec.TxnID] = stored
+	s.records[rec.TxnID] = memoryDecisionEntry{
+		raw:      stored,
+		status:   rec.Status,
+		commitTS: rec.CommitTS,
+	}
+	s.unresolved[rec.TxnID] = struct{}{}
+	if rec.TxnID > s.maxTxnID {
+		s.maxTxnID = rec.TxnID
+	}
 	return nil
 }
 
@@ -522,16 +603,79 @@ func (s *MemoryDecisionStore) GetDecision(ctx context.Context, txnID uint64) (De
 		return DecisionRecord{}, false, err
 	}
 	s.mu.RLock()
-	raw, ok := s.records[txnID]
+	entry, ok := s.records[txnID]
 	s.mu.RUnlock()
 	if !ok {
 		return DecisionRecord{}, false, nil
 	}
-	rec, err := DecodeDecisionRecord(raw)
+	rec, err := DecodeDecisionRecord(entry.raw)
 	if err != nil {
 		return DecisionRecord{}, false, err
 	}
 	return rec, true, nil
+}
+
+// MarkDecisionResolved marks a terminal decision as resolved so recovery and
+// reaper scans skip it and bounded retention may eventually reclaim it.
+func (s *MemoryDecisionStore) MarkDecisionResolved(ctx context.Context, txnID uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if txnID == 0 {
+		return ErrInvalidState
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.records[txnID]
+	if !ok {
+		return ErrJournalNotFound
+	}
+	if entry.resolved {
+		return nil
+	}
+	if entry.status != TxnDecisionCommitted && entry.status != TxnDecisionAborted {
+		return ErrInvalidState
+	}
+	entry.resolved = true
+	s.records[txnID] = entry
+	delete(s.unresolved, txnID)
+	s.resolvedOrder = append(s.resolvedOrder, txnID)
+	s.evictResolvedLocked()
+	return nil
+}
+
+func (s *MemoryDecisionStore) evictResolvedLocked() {
+	if s.maxResolved <= 0 {
+		return
+	}
+	for len(s.resolvedOrder)-s.resolvedHead > s.maxResolved {
+		victim := s.resolvedOrder[s.resolvedHead]
+		s.resolvedOrder[s.resolvedHead] = 0
+		s.resolvedHead++
+		if entry, ok := s.records[victim]; ok && entry.resolved {
+			delete(s.records, victim)
+		}
+	}
+	if s.resolvedHead > 0 && s.resolvedHead*2 >= len(s.resolvedOrder) {
+		remaining := copy(s.resolvedOrder, s.resolvedOrder[s.resolvedHead:])
+		clear(s.resolvedOrder[remaining:])
+		s.resolvedOrder = s.resolvedOrder[:remaining]
+		s.resolvedHead = 0
+	}
+}
+
+func (s *MemoryDecisionStore) compactResolvedOrderLocked() {
+	write := 0
+	for i := s.resolvedHead; i < len(s.resolvedOrder); i++ {
+		id := s.resolvedOrder[i]
+		if entry, ok := s.records[id]; ok && entry.resolved {
+			s.resolvedOrder[write] = id
+			write++
+		}
+	}
+	clear(s.resolvedOrder[write:])
+	s.resolvedOrder = s.resolvedOrder[:write]
+	s.resolvedHead = 0
 }
 
 // ListDecisions returns all stored decision records sorted by TxnID ascending.
@@ -541,11 +685,38 @@ func (s *MemoryDecisionStore) ListDecisions(ctx context.Context) ([]DecisionReco
 	}
 	s.mu.RLock()
 	raws := make([][]byte, 0, len(s.records))
-	for _, raw := range s.records {
-		raws = append(raws, raw)
+	for _, entry := range s.records {
+		raws = append(raws, entry.raw)
 	}
 	s.mu.RUnlock()
+	return decodeAndSortDecisions(raws)
+}
 
+// ListUnresolvedDecisions returns only unresolved decision records sorted by
+// TxnID ascending in O(unresolved) time.
+func (s *MemoryDecisionStore) ListUnresolvedDecisions(ctx context.Context) ([]DecisionRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	if len(s.unresolved) == 0 {
+		s.mu.RUnlock()
+		return nil, nil
+	}
+	raws := make([][]byte, 0, len(s.unresolved))
+	for id := range s.unresolved {
+		if entry, ok := s.records[id]; ok && !entry.resolved {
+			raws = append(raws, entry.raw)
+		}
+	}
+	s.mu.RUnlock()
+	return decodeAndSortDecisions(raws)
+}
+
+func decodeAndSortDecisions(raws [][]byte) ([]DecisionRecord, error) {
+	if len(raws) == 0 {
+		return nil, nil
+	}
 	out := make([]DecisionRecord, 0, len(raws))
 	for _, raw := range raws {
 		rec, err := DecodeDecisionRecord(raw)
@@ -567,18 +738,19 @@ func (s *MemoryDecisionStore) ListDecisions(ctx context.Context) ([]DecisionReco
 	return out, nil
 }
 
-// MaxDecisionTxnID returns the highest TxnID recorded in the store.
+// MaxDecisionTxnID returns the highest TxnID recorded in the store in O(1).
 func (s *MemoryDecisionStore) MaxDecisionTxnID() uint64 {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var maxID uint64
-	for id := range s.records {
-		if id > maxID {
-			maxID = id
-		}
-	}
+	maxID := s.maxTxnID
+	s.mu.RUnlock()
 	return maxID
 }
+
+var (
+	_ DecisionStore           = (*MemoryDecisionStore)(nil)
+	_ DecisionEnumerator      = (*MemoryDecisionStore)(nil)
+	_ DecisionResolutionStore = (*MemoryDecisionStore)(nil)
+)
 
 type mvccKeyState struct {
 	chain           hlc.VersionChain[[]byte]
@@ -674,7 +846,10 @@ func (s *MemoryParticipantStore) DirectDelete(groupID uint64, key []byte, ts hlc
 	}
 }
 
-// GC prunes shadowed committed versions at or before safeTS in groupID.
+// GC prunes shadowed committed versions at or before safeTS in groupID and
+// reclaims empty key-state entries whose versions and tombstones have been
+// fully collected (propagating lastReadTS into absentReadTS first so
+// timestamp-cache guarantees remain intact).
 func (s *MemoryParticipantStore) GC(groupID uint64, safeTS hlc.Timestamp) int {
 	g := s.getGroup(groupID)
 	if g == nil {
@@ -683,10 +858,29 @@ func (s *MemoryParticipantStore) GC(groupID uint64, safeTS hlc.Timestamp) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	pruned := 0
-	for _, ks := range g.keys {
+	for k, ks := range g.keys {
 		pruned += ks.chain.GC(safeTS)
+		if ks.chain.Len() == 0 && ks.activeIntentTxn == 0 &&
+			ks.latestCommitted.LessEq(safeTS) && ks.lastReadTS.LessEq(safeTS) {
+			if g.absentReadTS.Less(ks.lastReadTS) {
+				g.absentReadTS = ks.lastReadTS
+			}
+			delete(g.keys, k)
+		}
 	}
 	return pruned
+}
+
+// KeyCount returns the number of distinct key-state entries currently tracked on groupID.
+func (s *MemoryParticipantStore) KeyCount(groupID uint64) int {
+	g := s.getGroup(groupID)
+	if g == nil {
+		return 0
+	}
+	g.mu.RLock()
+	n := len(g.keys)
+	g.mu.RUnlock()
+	return n
 }
 
 // PendingIntentCount returns the number of unresolved write intents currently
@@ -766,6 +960,51 @@ func (s *MemoryParticipantStore) ReadMVCC(ctx context.Context, groupID uint64, k
 	}, nil
 }
 
+// ReadMVCCBatch implements ParticipantBatchReader, acquiring the group lock
+// once for the entire batch instead of once per key.
+func (s *MemoryParticipantStore) ReadMVCCBatch(ctx context.Context, groupID uint64, keys [][]byte, cut hlc.ReadCut, readerTxnID uint64) ([]ParticipantReadResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	g := s.getOrCreateGroup(groupID)
+	out := make([]ParticipantReadResult, len(keys))
+
+	g.mu.Lock()
+	for i, key := range keys {
+		ks := g.keys[string(key)]
+		if ks == nil {
+			if g.absentReadTS.Less(cut.ReadTS) {
+				g.absentReadTS = cut.ReadTS
+			}
+			out[i] = ParticipantReadResult{Decision: hlc.ReadVisible, Found: false}
+			continue
+		}
+		res := ks.chain.Read(cut, readerTxnID)
+		if res.Decision == hlc.ReadVisible && !res.IntentConflict {
+			if ks.lastReadTS.Less(cut.ReadTS) {
+				ks.lastReadTS = cut.ReadTS
+			}
+		}
+		var valCopy []byte
+		if res.Found && len(res.Entry.Value) > 0 {
+			valCopy = bytes.Clone(res.Entry.Value)
+		}
+		out[i] = ParticipantReadResult{
+			Decision:       res.Decision,
+			Value:          valCopy,
+			VersionTS:      res.Entry.TS,
+			Found:          res.Found,
+			IntentConflict: res.IntentConflict,
+			ConflictTxnID:  res.Entry.TxnID,
+		}
+	}
+	g.mu.Unlock()
+	return out, nil
+}
+
 // StageIntents implements ParticipantStore.
 func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint64, txnID uint64, readTS hlc.Timestamp, commitTS hlc.Timestamp, intents []WriteIntent) error {
 	if err := ctx.Err(); err != nil {
@@ -791,9 +1030,10 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 		if ks == nil {
 			if commitTS.LessEq(g.absentReadTS) {
 				return &WriteConflictError{
-					GroupID:    groupID,
-					Key:        bytes.Clone(intents[i].Key),
-					ConflictTS: g.absentReadTS,
+					GroupID:           groupID,
+					Key:               bytes.Clone(intents[i].Key),
+					ConflictTS:        g.absentReadTS,
+					ReadTimestampOnly: true,
 				}
 			}
 			continue
@@ -818,9 +1058,10 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 		// lost updates across shards).
 		if commitTS.LessEq(ks.lastReadTS) {
 			return &WriteConflictError{
-				GroupID:    groupID,
-				Key:        bytes.Clone(intents[i].Key),
-				ConflictTS: ks.lastReadTS,
+				GroupID:           groupID,
+				Key:               bytes.Clone(intents[i].Key),
+				ConflictTS:        ks.lastReadTS,
+				ReadTimestampOnly: true,
 			}
 		}
 	}
@@ -889,11 +1130,20 @@ func (s *MemoryParticipantStore) ValidateReads(ctx context.Context, groupID uint
 		}
 		// Another transaction has an active intent on a key we read.
 		if ks.activeIntentTxn != 0 && ks.activeIntentTxn != txnID {
-			return ErrSerializationFailure
+			return &SerializationFailureError{
+				GroupID:       groupID,
+				Key:           bytes.Clone(key),
+				ConflictTxnID: ks.activeIntentTxn,
+				ConflictTS:    ks.activeIntentTS,
+			}
 		}
 		// A committed version newer than our readTS appeared on a key we read.
 		if readTS.Less(ks.latestCommitted) {
-			return ErrSerializationFailure
+			return &SerializationFailureError{
+				GroupID:    groupID,
+				Key:        bytes.Clone(key),
+				ConflictTS: ks.latestCommitted,
+			}
 		}
 	}
 	return nil
@@ -962,10 +1212,19 @@ func (s *MemoryParticipantStore) CommitSingleGroup(ctx context.Context, groupID 
 			continue
 		}
 		if ks.activeIntentTxn != 0 && ks.activeIntentTxn != txnID {
-			return ErrSerializationFailure
+			return &SerializationFailureError{
+				GroupID:       groupID,
+				Key:           bytes.Clone(key),
+				ConflictTxnID: ks.activeIntentTxn,
+				ConflictTS:    ks.activeIntentTS,
+			}
 		}
 		if readTS.Less(ks.latestCommitted) {
-			return ErrSerializationFailure
+			return &SerializationFailureError{
+				GroupID:    groupID,
+				Key:        bytes.Clone(key),
+				ConflictTS: ks.latestCommitted,
+			}
 		}
 	}
 
@@ -978,9 +1237,10 @@ func (s *MemoryParticipantStore) CommitSingleGroup(ctx context.Context, groupID 
 		if ks == nil {
 			if commitTS.LessEq(g.absentReadTS) {
 				return &WriteConflictError{
-					GroupID:    groupID,
-					Key:        bytes.Clone(intents[i].Key),
-					ConflictTS: g.absentReadTS,
+					GroupID:           groupID,
+					Key:               bytes.Clone(intents[i].Key),
+					ConflictTS:        g.absentReadTS,
+					ReadTimestampOnly: true,
 				}
 			}
 			continue
@@ -1002,9 +1262,10 @@ func (s *MemoryParticipantStore) CommitSingleGroup(ctx context.Context, groupID 
 		}
 		if commitTS.LessEq(ks.lastReadTS) {
 			return &WriteConflictError{
-				GroupID:    groupID,
-				Key:        bytes.Clone(intents[i].Key),
-				ConflictTS: ks.lastReadTS,
+				GroupID:           groupID,
+				Key:               bytes.Clone(intents[i].Key),
+				ConflictTS:        ks.lastReadTS,
+				ReadTimestampOnly: true,
 			}
 		}
 	}

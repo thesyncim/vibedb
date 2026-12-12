@@ -54,12 +54,13 @@ func AppendCreateAcquire(dst []byte, head HeadRecord, pinCommand []byte) ([]byte
 // CreateAcquireDigest binds the Create template's contract and the exact pin
 // command one fused Create-and-Acquire carries.
 func CreateAcquireDigest(head HeadRecord, pinCommand []byte) Digest {
-	material := make([]byte, 0, len(createAcquireDomain)+2*sha256.Size)
-	material = append(material, createAcquireDomain...)
-	material = append(material, head.TerminalContractDigest[:]...)
+	const domain = "vibedb/request-ledger/create-acquire-execution-pin\x00"
+	var material [len(domain) + 2*sha256.Size]byte
+	at := copy(material[:], createAcquireDomain)
+	at += copy(material[at:], head.TerminalContractDigest[:])
 	pin := sha256.Sum256(pinCommand)
-	material = append(material, pin[:]...)
-	return Digest(sha256.Sum256(material))
+	copy(material[at:], pin[:])
+	return Digest(sha256.Sum256(material[:]))
 }
 
 func openCreateAcquire(raw []byte) (CreateAcquireView, error) {

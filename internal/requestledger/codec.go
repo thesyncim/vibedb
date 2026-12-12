@@ -3,9 +3,25 @@ package requestledger
 import (
 	"encoding/binary"
 	"hash/crc32"
+	"slices"
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// growZeroed extends dst by n zeroed bytes (reserving totalExtra bytes of
+// capacity from len(dst) when totalExtra > n so callers with a pre-sized
+// buffer allocate zero times and nil callers allocate once).
+func growZeroed(dst []byte, n, totalExtra int) ([]byte, []byte) {
+	start := len(dst)
+	if totalExtra < n {
+		totalExtra = n
+	}
+	dst = slices.Grow(dst, totalExtra)
+	dst = dst[:start+n]
+	out := dst[start:]
+	clear(out)
+	return dst, out
+}
 
 func appendChecksum(dst []byte, start int) []byte {
 	return binary.LittleEndian.AppendUint32(dst, crc32.Checksum(dst[start:], castagnoli))

@@ -31,6 +31,30 @@ const (
 	// DefaultIntentConflictRetries bounds intent-resolution retries on a single Read.
 	DefaultIntentConflictRetries = 4
 
+	// DefaultPendingTxnTTL is the default age after which an unresolved PENDING
+	// coordinator decision is considered abandoned and eligible for deterministic
+	// push-abort by competing transactions or the background reaper.
+	DefaultPendingTxnTTL = 10 * time.Second
+
+	// DefaultContentionWaitTimeout bounds how long a higher-priority transaction
+	// or reader waits for a live local in-flight commit to finish resolving
+	// conflicting intents before failing fast with ErrWriteConflict.
+	DefaultContentionWaitTimeout = 25 * time.Millisecond
+
+	// DefaultContentionBackoffBase is the initial backoff used by ContentionBackoff
+	// and RunWithRetry after a retryable transaction conflict.
+	DefaultContentionBackoffBase = 200 * time.Microsecond
+
+	// DefaultContentionBackoffMax caps exponential contention backoff.
+	DefaultContentionBackoffMax = 10 * time.Millisecond
+
+	// DefaultMaxCommitTSBumps bounds commit-timestamp bumping retries caused by
+	// pure participant timestamp-cache pushes (lastReadTS / absentReadTS).
+	DefaultMaxCommitTSBumps = 4
+
+	activeTxnShards   = 64
+	coordCacheLinePad = 128
+
 	// txnArenaMaxMultiplier bounds the append-only workspace arena against
 	// pathological repeated overwrites of the same key within one transaction.
 	txnArenaMaxMultiplier int64 = 4
@@ -103,6 +127,29 @@ type InteractiveConfig struct {
 
 	MaxUncertaintyRestarts int
 	IntentConflictRetries  int
+
+	// PendingTxnTTL controls when unresolved PENDING decisions expire for
+	// deterministic push-abort and reaper cleanup. Zero uses DefaultPendingTxnTTL;
+	// negative disables automatic push-abort on PENDING decisions.
+	PendingTxnTTL time.Duration
+
+	// ContentionWaitTimeout bounds Wait-Die and reader waits on live local
+	// in-flight 2PC commits. Zero uses DefaultContentionWaitTimeout; negative
+	// disables waiting.
+	ContentionWaitTimeout time.Duration
+
+	// ContentionBackoffBase and ContentionBackoffMax bound jittered exponential
+	// backoff returned by ContentionBackoff and used by RunWithRetry.
+	ContentionBackoffBase time.Duration
+	ContentionBackoffMax  time.Duration
+}
+
+// ReapReport summarizes one pass of InteractiveCoordinator.ReapExpiredDecisions.
+type ReapReport struct {
+	Scanned               int
+	ExpiredPendingAborted int
+	RolledForward         int
+	RolledBack            int
 }
 
 // BeginOptions allows per-transaction overrides on BeginWithOptions.
@@ -111,13 +158,33 @@ type BeginOptions struct {
 	ReadCut   *hlc.ReadCut
 }
 
+type activeTxnShard struct {
+	mu   sync.Mutex
+	txns map[uint64]hlc.Timestamp
+	_    [coordCacheLinePad]byte
+}
+
+type inFlightCommitEntry struct {
+	done chan struct{}
+}
+
+type commitWaiterShard struct {
+	mu      sync.Mutex
+	entries map[uint64]*inFlightCommitEntry
+	_       [coordCacheLinePad]byte
+}
+
 // InteractiveCoordinator coordinates multi-statement interactive distributed
 // transactions with HLC global MVCC read cuts and atomic 2-phase write-intent commits.
 type InteractiveCoordinator struct {
-	cfg        InteractiveConfig
-	nextTxnID  atomic.Uint64
-	activeMu   sync.Mutex
-	activeTxns map[uint64]hlc.Timestamp
+	cfg           InteractiveConfig
+	nextTxnID     atomic.Uint64
+	backoffJitter atomic.Uint64
+
+	_ [coordCacheLinePad]byte
+
+	activeShards [activeTxnShards]activeTxnShard
+	commitShards [activeTxnShards]commitWaiterShard
 }
 
 // NewInteractiveCoordinator validates cfg and constructs an InteractiveCoordinator.
@@ -140,10 +207,25 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 	if cfg.IntentConflictRetries <= 0 {
 		cfg.IntentConflictRetries = DefaultIntentConflictRetries
 	}
-	coord := &InteractiveCoordinator{
-		cfg:        cfg,
-		activeTxns: make(map[uint64]hlc.Timestamp),
+	if cfg.PendingTxnTTL == 0 {
+		cfg.PendingTxnTTL = DefaultPendingTxnTTL
 	}
+	if cfg.ContentionWaitTimeout == 0 {
+		cfg.ContentionWaitTimeout = DefaultContentionWaitTimeout
+	}
+	if cfg.ContentionBackoffBase <= 0 {
+		cfg.ContentionBackoffBase = DefaultContentionBackoffBase
+	}
+	if cfg.ContentionBackoffMax <= 0 {
+		cfg.ContentionBackoffMax = DefaultContentionBackoffMax
+	}
+	if cfg.ContentionBackoffMax < cfg.ContentionBackoffBase {
+		cfg.ContentionBackoffMax = cfg.ContentionBackoffBase
+	}
+	coord := &InteractiveCoordinator{
+		cfg: cfg,
+	}
+	coord.backoffJitter.Store(0x9e3779b97f4a7c15)
 	if maxProvider, ok := cfg.Decisions.(interface{ MaxDecisionTxnID() uint64 }); ok {
 		if maxID := maxProvider.MaxDecisionTxnID(); maxID > 0 {
 			coord.advanceNextTxnID(maxID)
@@ -165,30 +247,109 @@ func (c *InteractiveCoordinator) advanceNextTxnID(minID uint64) {
 }
 
 func (c *InteractiveCoordinator) registerActive(txnID uint64, readTS hlc.Timestamp) {
-	c.activeMu.Lock()
-	c.activeTxns[txnID] = readTS
-	c.activeMu.Unlock()
+	shard := &c.activeShards[txnID&(activeTxnShards-1)]
+	shard.mu.Lock()
+	if shard.txns == nil {
+		shard.txns = make(map[uint64]hlc.Timestamp)
+	}
+	shard.txns[txnID] = readTS
+	shard.mu.Unlock()
 }
 
 func (c *InteractiveCoordinator) updateActiveReadTS(txnID uint64, readTS hlc.Timestamp) {
-	c.activeMu.Lock()
-	if _, ok := c.activeTxns[txnID]; ok {
-		c.activeTxns[txnID] = readTS
+	shard := &c.activeShards[txnID&(activeTxnShards-1)]
+	shard.mu.Lock()
+	if shard.txns != nil {
+		if _, ok := shard.txns[txnID]; ok {
+			shard.txns[txnID] = readTS
+		}
 	}
-	c.activeMu.Unlock()
+	shard.mu.Unlock()
 }
 
 func (c *InteractiveCoordinator) unregisterActive(txnID uint64) {
-	c.activeMu.Lock()
-	delete(c.activeTxns, txnID)
-	c.activeMu.Unlock()
+	shard := &c.activeShards[txnID&(activeTxnShards-1)]
+	shard.mu.Lock()
+	if shard.txns != nil {
+		delete(shard.txns, txnID)
+	}
+	shard.mu.Unlock()
+}
+
+func (c *InteractiveCoordinator) startInFlightCommit(txnID uint64) {
+	shard := &c.commitShards[txnID&(activeTxnShards-1)]
+	shard.mu.Lock()
+	if shard.entries == nil {
+		shard.entries = make(map[uint64]*inFlightCommitEntry)
+	}
+	shard.entries[txnID] = &inFlightCommitEntry{}
+	shard.mu.Unlock()
+}
+
+func (c *InteractiveCoordinator) finishInFlightCommit(txnID uint64) {
+	shard := &c.commitShards[txnID&(activeTxnShards-1)]
+	shard.mu.Lock()
+	var done chan struct{}
+	if shard.entries != nil {
+		if entry := shard.entries[txnID]; entry != nil {
+			done = entry.done
+			delete(shard.entries, txnID)
+		}
+	}
+	shard.mu.Unlock()
+	if done != nil {
+		close(done)
+	}
+}
+
+func (c *InteractiveCoordinator) isInFlightCommit(txnID uint64) bool {
+	shard := &c.commitShards[txnID&(activeTxnShards-1)]
+	shard.mu.Lock()
+	present := shard.entries != nil && shard.entries[txnID] != nil
+	shard.mu.Unlock()
+	return present
+}
+
+func (c *InteractiveCoordinator) waitForInFlightCommit(ctx context.Context, conflictTxnID uint64, maxWait time.Duration) bool {
+	if maxWait <= 0 || conflictTxnID == 0 {
+		return false
+	}
+	shard := &c.commitShards[conflictTxnID&(activeTxnShards-1)]
+	shard.mu.Lock()
+	var done chan struct{}
+	if shard.entries != nil {
+		if entry := shard.entries[conflictTxnID]; entry != nil {
+			if entry.done == nil {
+				entry.done = make(chan struct{})
+			}
+			done = entry.done
+		}
+	}
+	shard.mu.Unlock()
+	if done == nil {
+		return false
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
 }
 
 // ActiveTxnCount returns the number of currently open interactive transactions.
 func (c *InteractiveCoordinator) ActiveTxnCount() int {
-	c.activeMu.Lock()
-	n := len(c.activeTxns)
-	c.activeMu.Unlock()
+	n := 0
+	for i := range c.activeShards {
+		shard := &c.activeShards[i]
+		shard.mu.Lock()
+		n += len(shard.txns)
+		shard.mu.Unlock()
+	}
 	return n
 }
 
@@ -223,17 +384,20 @@ func (c *InteractiveCoordinator) SafeGCTimestamp(retentionWindow time.Duration) 
 	}
 	safe := hlc.Timestamp{WallTime: now.WallTime - maxOff - int64(retentionWindow), Logical: 0}
 
-	c.activeMu.Lock()
-	for _, readTS := range c.activeTxns {
-		if readTS.IsEmpty() {
-			c.activeMu.Unlock()
-			return hlc.Timestamp{}
+	for i := range c.activeShards {
+		shard := &c.activeShards[i]
+		shard.mu.Lock()
+		for _, readTS := range shard.txns {
+			if readTS.IsEmpty() {
+				shard.mu.Unlock()
+				return hlc.Timestamp{}
+			}
+			if readTS.Less(safe) {
+				safe = readTS
+			}
 		}
-		if readTS.Less(safe) {
-			safe = readTS
-		}
+		shard.mu.Unlock()
 	}
-	c.activeMu.Unlock()
 	return safe
 }
 
@@ -384,7 +548,227 @@ func (c *InteractiveCoordinator) RecoverTransaction(ctx context.Context, txnID u
 	if err := c.resolveAllParticipants(ctx, rec.Participants, rec.TxnID, rec.CommitTS, commit); err != nil {
 		return rec.Status, err
 	}
+	if commit && !rec.CommitTS.IsEmpty() {
+		c.cfg.Clock.Absorb(rec.CommitTS)
+	}
+	c.markDecisionResolvedBestEffort(ctx, rec.TxnID)
 	return rec.Status, nil
+}
+
+func (c *InteractiveCoordinator) isPendingDecisionExpired(rec DecisionRecord) bool {
+	if rec.Status != TxnDecisionPending || c.cfg.PendingTxnTTL <= 0 || rec.CommitTS.IsEmpty() {
+		return false
+	}
+	now := c.cfg.Clock.PeekNow()
+	if now.WallTime <= rec.CommitTS.WallTime {
+		return false
+	}
+	return uint64(now.WallTime)-uint64(rec.CommitTS.WallTime) >= uint64(c.cfg.PendingTxnTTL)
+}
+
+// ReapExpiredDecisions scans unresolved coordinator decisions and:
+//   - deterministically aborts PENDING decisions older than PendingTxnTTL and
+//     cleans up all participant intents;
+//   - finishes resolving leftover COMMITTED or ABORTED decisions whose intents
+//     were stranded by a crash or transient Phase 3 failure.
+func (c *InteractiveCoordinator) ReapExpiredDecisions(ctx context.Context) (ReapReport, error) {
+	if err := ctx.Err(); err != nil {
+		return ReapReport{}, err
+	}
+	var (
+		decisions []DecisionRecord
+		err       error
+	)
+	if resStore, ok := c.cfg.Decisions.(DecisionResolutionStore); ok {
+		decisions, err = resStore.ListUnresolvedDecisions(ctx)
+	} else if enum, ok := c.cfg.Decisions.(DecisionEnumerator); ok {
+		decisions, err = enum.ListDecisions(ctx)
+	} else {
+		return ReapReport{}, nil
+	}
+	if err != nil {
+		return ReapReport{}, err
+	}
+	var (
+		report  ReapReport
+		reapErr error
+	)
+	for _, rec := range decisions {
+		if err := ctx.Err(); err != nil {
+			return report, errors.Join(reapErr, err)
+		}
+		report.Scanned++
+		switch rec.Status {
+		case TxnDecisionPending:
+			if !c.isPendingDecisionExpired(rec) {
+				continue
+			}
+			status, rerr := c.RecoverTransaction(ctx, rec.TxnID)
+			if rerr != nil {
+				reapErr = errors.Join(reapErr, rerr)
+				continue
+			}
+			if status == TxnDecisionCommitted {
+				report.RolledForward++
+			} else if status == TxnDecisionAborted {
+				report.ExpiredPendingAborted++
+			}
+		case TxnDecisionCommitted, TxnDecisionAborted:
+			// Let a live local Phase 3 finish naturally without racing it.
+			if c.isInFlightCommit(rec.TxnID) {
+				continue
+			}
+			status, rerr := c.RecoverTransaction(ctx, rec.TxnID)
+			if rerr != nil {
+				reapErr = errors.Join(reapErr, rerr)
+				continue
+			}
+			if status == TxnDecisionCommitted {
+				report.RolledForward++
+			} else if status == TxnDecisionAborted {
+				report.RolledBack++
+			}
+		}
+	}
+	return report, reapErr
+}
+
+// StartReaper starts a single background goroutine that periodically runs
+// ReapExpiredDecisions until ctx is canceled or the returned stop function is
+// called. Calling stop cancels the reaper and blocks until the goroutine exits,
+// guaranteeing zero goroutine leaks.
+func (c *InteractiveCoordinator) StartReaper(ctx context.Context, interval time.Duration) (stop func()) {
+	if interval <= 0 {
+		interval = time.Second
+		if c.cfg.PendingTxnTTL > 0 && c.cfg.PendingTxnTTL/2 < interval {
+			interval = c.cfg.PendingTxnTTL / 2
+		}
+		if interval < 10*time.Millisecond {
+			interval = 10 * time.Millisecond
+		}
+	}
+	reapCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-reapCtx.Done():
+				return
+			case <-ticker.C:
+				_, _ = c.ReapExpiredDecisions(reapCtx)
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+}
+
+// ContentionBackoff computes a bounded, jittered exponential backoff duration
+// for retry attempt (0-based) to break hot-key livelock without CPU spinning.
+func (c *InteractiveCoordinator) ContentionBackoff(attempt int, txnID uint64) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	base := c.cfg.ContentionBackoffBase
+	if base <= 0 {
+		base = DefaultContentionBackoffBase
+	}
+	maxBackoff := c.cfg.ContentionBackoffMax
+	if maxBackoff < base {
+		maxBackoff = base
+	}
+	shift := min(attempt, 16)
+	capDur := base << shift
+	if capDur <= 0 || capDur > maxBackoff {
+		capDur = maxBackoff
+	}
+	// Equal jitter in [capDur/2, capDur] using lock-free splitmix64 mixing.
+	x := c.backoffJitter.Add(0x9e3779b97f4a7c15) ^ (txnID * 0xbf58476d1ce4e5b9)
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	x ^= x >> 31
+	half := capDur / 2
+	if half <= 0 {
+		return capDur
+	}
+	return half + time.Duration(x%uint64(half+1))
+}
+
+// RunWithRetry executes fn inside an interactive transaction, automatically
+// retrying on retryable contention/serialization/uncertainty errors with
+// bounded jittered contention backoff.
+func (c *InteractiveCoordinator) RunWithRetry(
+	ctx context.Context,
+	maxAttempts int,
+	fn func(tx *InteractiveTxn) error,
+) (hlc.Timestamp, error) {
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return hlc.Timestamp{}, err
+		}
+		tx, err := c.Begin(ctx)
+		if err != nil {
+			return hlc.Timestamp{}, err
+		}
+		txnID := tx.ID()
+		if err := fn(tx); err != nil {
+			_ = tx.Rollback(ctx)
+			lastErr = err
+			if !isRetryableInteractiveErr(err) || attempt+1 >= maxAttempts {
+				return hlc.Timestamp{}, err
+			}
+			if !sleepContext(ctx, c.ContentionBackoff(attempt, txnID)) {
+				return hlc.Timestamp{}, ctx.Err()
+			}
+			continue
+		}
+		commitTS, err := tx.Commit(ctx)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			lastErr = err
+			if !isRetryableInteractiveErr(err) || attempt+1 >= maxAttempts {
+				return hlc.Timestamp{}, err
+			}
+			if !sleepContext(ctx, c.ContentionBackoff(attempt, txnID)) {
+				return hlc.Timestamp{}, ctx.Err()
+			}
+			continue
+		}
+		return commitTS, nil
+	}
+	return hlc.Timestamp{}, lastErr
+}
+
+func isRetryableInteractiveErr(err error) bool {
+	return errors.Is(err, ErrWriteConflict) ||
+		errors.Is(err, ErrSerializationFailure) ||
+		errors.Is(err, ErrTxnRestartRequired)
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (c *InteractiveCoordinator) resolveAllParticipants(ctx context.Context, groups []uint64, txnID uint64, commitTS hlc.Timestamp, commit bool) error {
@@ -800,13 +1184,15 @@ func (t *InteractiveTxn) Read(ctx context.Context, groupID uint64, key []byte) (
 		}
 
 		if res.IntentConflict {
-			resolved, resolveErr := t.tryResolveConflictingIntent(ctx, groupID, res.ConflictTxnID, res.VersionTS)
-			if resolveErr != nil {
-				return nil, false, resolveErr
-			}
-			if resolved && intentRetries < t.coord.cfg.IntentConflictRetries {
-				intentRetries++
-				continue
+			if intentRetries < t.coord.cfg.IntentConflictRetries {
+				resolved, resolveErr := t.coord.resolveConflictingIntent(ctx, groupID, res.ConflictTxnID, res.VersionTS, 0, true)
+				if resolveErr != nil {
+					return nil, false, resolveErr
+				}
+				if resolved {
+					intentRetries++
+					continue
+				}
 			}
 			t.bumpConflictTSLocked(res.VersionTS)
 			return nil, false, &WriteConflictError{
@@ -850,26 +1236,70 @@ func (t *InteractiveTxn) Read(ctx context.Context, groupID uint64, key []byte) (
 	}
 }
 
-func (t *InteractiveTxn) tryResolveConflictingIntent(ctx context.Context, groupID uint64, conflictTxnID uint64, intentTS hlc.Timestamp) (bool, error) {
+// resolveConflictingIntent resolves a conflicting intent on groupID owned by
+// conflictTxnID:
+//   - If already COMMITTED or ABORTED in DecisionStore, resolves the intent on groupID.
+//   - If PENDING and past PendingTxnTTL, pushes/aborts via RecoverTransaction.
+//   - If PENDING, live, and allowWait is true, applies Wait-Die (readers or
+//     pre-stage writers with selfTxnID==0, or older writers with selfTxnID < conflictTxnID)
+//     to wait boundedly for the local in-flight commit to finish.
+func (c *InteractiveCoordinator) resolveConflictingIntent(
+	ctx context.Context,
+	groupID uint64,
+	conflictTxnID uint64,
+	intentTS hlc.Timestamp,
+	selfTxnID uint64,
+	allowWait bool,
+) (bool, error) {
 	if conflictTxnID == 0 {
 		return false, nil
 	}
-	rec, found, err := t.coord.cfg.Decisions.GetDecision(ctx, conflictTxnID)
+	rec, found, err := c.cfg.Decisions.GetDecision(ctx, conflictTxnID)
 	if err != nil {
 		return false, err
 	}
-	if !found || rec.Status == TxnDecisionPending {
+	if !found {
 		return false, nil
 	}
-	commit := rec.Status == TxnDecisionCommitted
-	ts := rec.CommitTS
-	if ts.IsEmpty() {
-		ts = intentTS
+	if rec.Status == TxnDecisionCommitted || rec.Status == TxnDecisionAborted {
+		commit := rec.Status == TxnDecisionCommitted
+		ts := rec.CommitTS
+		if ts.IsEmpty() {
+			ts = intentTS
+		}
+		if err := c.cfg.Participants.ResolveIntent(ctx, groupID, conflictTxnID, ts, commit); err != nil {
+			return false, err
+		}
+		if commit && !ts.IsEmpty() {
+			c.cfg.Clock.Absorb(ts)
+		}
+		return true, nil
 	}
-	if err := t.coord.cfg.Participants.ResolveIntent(ctx, groupID, conflictTxnID, ts, commit); err != nil {
-		return false, err
+	if rec.Status == TxnDecisionPending {
+		if c.isPendingDecisionExpired(rec) {
+			status, rerr := c.RecoverTransaction(ctx, conflictTxnID)
+			if rerr != nil {
+				return false, rerr
+			}
+			// Ensure groupID itself is resolved even if not present in rec.Participants.
+			if !slices.Contains(rec.Participants, groupID) && status != TxnDecisionUnknown {
+				ts := rec.CommitTS
+				if ts.IsEmpty() {
+					ts = intentTS
+				}
+				if err := c.cfg.Participants.ResolveIntent(ctx, groupID, conflictTxnID, ts, status == TxnDecisionCommitted); err != nil {
+					return false, err
+				}
+			}
+			return true, nil
+		}
+		if allowWait && c.cfg.ContentionWaitTimeout > 0 && (selfTxnID == 0 || selfTxnID < conflictTxnID) {
+			if c.waitForInFlightCommit(ctx, conflictTxnID, c.cfg.ContentionWaitTimeout) {
+				return true, nil
+			}
+		}
 	}
-	return true, nil
+	return false, nil
 }
 
 func (t *InteractiveTxn) bumpConflictTSLocked(ts hlc.Timestamp) {
@@ -948,46 +1378,86 @@ func (t *InteractiveTxn) ReadBatch(ctx context.Context, groupID uint64, keys [][
 		return vals, founds, nil
 	}
 
-	batchRes, err := batchReader.ReadMVCCBatch(ctx, groupID, remoteKeys, cut, txnID)
-	if err != nil || len(batchRes) != len(remoteKeys) {
-		if err != nil {
-			return nil, nil, err
+	uncertaintyRestarts := 0
+	for {
+		batchRes, err := batchReader.ReadMVCCBatch(ctx, groupID, remoteKeys, cut, txnID)
+		if err != nil || len(batchRes) != len(remoteKeys) {
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, nil, ErrTxnClosed
 		}
-		return nil, nil, ErrTxnClosed
-	}
-	var fallback []int
-	t.mu.Lock()
-	if t.state != txnActive {
-		t.mu.Unlock()
-		return nil, nil, ErrTxnClosed
-	}
-	for j, res := range batchRes {
-		if res.IntentConflict || res.Decision != hlc.ReadVisible {
-			fallback = append(fallback, j)
-			continue
-		}
-		idx := remoteIdx[j]
-		if err := t.recordReadLocked(groupID, remoteKeys[j]); err != nil {
+		var fallback []int
+		t.mu.Lock()
+		if t.state != txnActive {
 			t.mu.Unlock()
-			return nil, nil, err
+			return nil, nil, ErrTxnClosed
 		}
-		if res.Found {
-			vals[idx] = bytes.Clone(res.Value)
-			founds[idx] = true
+		if !t.readCut.ReadTS.Equal(cut.ReadTS) {
+			// ReadCut changed concurrently; fall back to Read so all keys observe the current cut.
+			t.mu.Unlock()
+			for j, idx := range remoteIdx {
+				val, found, rerr := t.Read(ctx, groupID, remoteKeys[j])
+				if rerr != nil {
+					return nil, nil, rerr
+				}
+				vals[idx] = val
+				founds[idx] = found
+			}
+			return vals, founds, nil
 		}
-	}
-	t.mu.Unlock()
+		// If clean and any key in this batch hit ReadUncertainRestart without
+		// an intent conflict, advance ReadCut past the maximum uncertain TS and
+		// re-read the entire batch so keys in the batch never mix snapshots.
+		if t.readKeys == 0 && t.writeKeys == 0 && uncertaintyRestarts < t.coord.cfg.MaxUncertaintyRestarts {
+			var maxUncertain hlc.Timestamp
+			for _, res := range batchRes {
+				if !res.IntentConflict && res.Decision == hlc.ReadUncertainRestart && maxUncertain.Less(res.VersionTS) {
+					maxUncertain = res.VersionTS
+				}
+			}
+			if !maxUncertain.IsEmpty() {
+				_, _ = t.coord.cfg.Clock.Update(maxUncertain)
+				t.bumpConflictTSLocked(maxUncertain)
+				nextCut := t.readCut.Restart(maxUncertain)
+				if !nextCut.ReadTS.Equal(t.readCut.ReadTS) {
+					t.readCut = nextCut
+					t.coord.updateActiveReadTS(t.id, t.readCut.ReadTS)
+					cut = nextCut
+					uncertaintyRestarts++
+					t.mu.Unlock()
+					continue
+				}
+			}
+		}
+		for j, res := range batchRes {
+			if res.IntentConflict || res.Decision != hlc.ReadVisible {
+				fallback = append(fallback, j)
+				continue
+			}
+			idx := remoteIdx[j]
+			if err := t.recordReadLocked(groupID, remoteKeys[j]); err != nil {
+				t.mu.Unlock()
+				return nil, nil, err
+			}
+			if res.Found {
+				vals[idx] = bytes.Clone(res.Value)
+				founds[idx] = true
+			}
+		}
+		t.mu.Unlock()
 
-	for _, j := range fallback {
-		idx := remoteIdx[j]
-		val, found, err := t.Read(ctx, groupID, remoteKeys[j])
-		if err != nil {
-			return nil, nil, err
+		for _, j := range fallback {
+			idx := remoteIdx[j]
+			val, found, err := t.Read(ctx, groupID, remoteKeys[j])
+			if err != nil {
+				return nil, nil, err
+			}
+			vals[idx] = val
+			founds[idx] = found
 		}
-		vals[idx] = val
-		founds[idx] = found
+		return vals, founds, nil
 	}
-	return vals, founds, nil
 }
 
 // ScanPrefix returns all live key-value pairs in groupID whose keys begin with
@@ -1243,6 +1713,9 @@ func (t *InteractiveTxn) RollbackTo(name string) error {
 				delete(g.writeMap, string(ws.slice(cur.key)))
 			}
 			g.writes[entry.writeIdx].active = false
+			if entry.writeIdx == len(g.writes)-1 {
+				g.writes = g.writes[:entry.writeIdx]
+			}
 			g.activeWrites--
 			t.writeKeys--
 			t.writeBytes -= cur.byteSize()
@@ -1355,13 +1828,17 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		return t.readCut.ReadTS, nil
 	}
 
-	minCommitTS := t.readCut.ReadTS.Next()
-	if !t.maxConflictTS.IsEmpty() {
-		if nextConflict := t.maxConflictTS.Next(); minCommitTS.Less(nextConflict) {
-			minCommitTS = nextConflict
-		}
+	minFloor := t.readCut.ReadTS
+	if minFloor.Less(t.maxConflictTS) {
+		minFloor = t.maxConflictTS
 	}
-	commitTS := maxTimestamp(minCommitTS, t.coord.cfg.Clock.Now(), hlc.Timestamp{})
+	commitTS := t.coord.cfg.Clock.Now()
+	if !minFloor.Less(commitTS) {
+		// Ensure the coordinator clock advances past any explicit future
+		// ReadCut or conflict timestamp so subsequent Begin() calls causally
+		// observe this commit.
+		commitTS = t.coord.cfg.Clock.Absorb(minFloor)
+	}
 
 	// Collect sorted dirty groups using workspace buffer.
 	ws := t.ws
@@ -1390,17 +1867,36 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 				ws.readKeysBuf = readKeys
 			}
 
-			if err := committer.CommitSingleGroup(ctx, gid, t.id, t.readCut.ReadTS, commitTS, readKeys, intents); err != nil {
+			intentRetries := 0
+			tsBumps := 0
+			maxIntentRetries := max(t.coord.cfg.IntentConflictRetries, 8)
+			for {
+				err := committer.CommitSingleGroup(ctx, gid, t.id, t.readCut.ReadTS, commitTS, readKeys, intents)
+				if err == nil {
+					t.clearLocalStateLocked()
+					t.state = txnCommitted
+					return commitTS, nil
+				}
+				if nextTS, retry, resolveErr := t.handleSingleGroupConflictLocked(ctx, gid, err, commitTS, &intentRetries, maxIntentRetries, &tsBumps); resolveErr != nil {
+					err = resolveErr
+				} else if retry {
+					commitTS = nextTS
+					continue
+				}
 				t.observeConflictError(err)
 				t.clearLocalStateLocked()
 				t.state = txnAborted
 				return hlc.Timestamp{}, err
 			}
-			t.clearLocalStateLocked()
-			t.state = txnCommitted
-			return commitTS, nil
 		}
 	}
+
+	// Register this 2PC transaction in the local in-flight commit waiter table
+	// so higher-priority transactions and readers can wait cleanly instead of
+	// spinning or livelocking. finishInFlightCommit runs via defer AFTER all
+	// participant intent resolution completes.
+	t.coord.startInFlightCommit(t.id)
+	defer t.coord.finishInFlightCommit(t.id)
 
 	// Multi-shard Atomic 2-Phase Parallel-Commit / Write-Intent Protocol.
 	// Phase 0: Durably record PENDING decision with exact sorted participant list.
@@ -1418,8 +1914,27 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	}
 
 	// Phase 1: Stage intents on all dirty groups + validate read set in parallel.
-	if err := t.executePhase1Locked(ctx, dirtyGroups, commitTS); err != nil {
-		t.observeConflictError(err)
+	// Pure timestamp-cache pushes (ReadTimestampOnly, no write-write conflict)
+	// safely bump commitTS and re-stage up to DefaultMaxCommitTSBumps times.
+	var phase1Err error
+	for tsBumps := 0; ; tsBumps++ {
+		phase1Err = t.executePhase1Locked(ctx, dirtyGroups, commitTS)
+		if phase1Err == nil {
+			break
+		}
+		var wce *WriteConflictError
+		if tsBumps < DefaultMaxCommitTSBumps &&
+			errors.As(phase1Err, &wce) &&
+			wce.ConflictTxnID == 0 &&
+			wce.ReadTimestampOnly &&
+			!wce.ConflictTS.IsEmpty() {
+			commitTS = t.coord.cfg.Clock.Absorb(wce.ConflictTS)
+			continue
+		}
+		break
+	}
+	if phase1Err != nil {
+		t.observeConflictError(phase1Err)
 		cleanupCtx := context.WithoutCancel(ctx)
 		abortRec := DecisionRecord{
 			TxnID:        t.id,
@@ -1433,7 +1948,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		}
 		t.clearLocalStateLocked()
 		t.state = txnAborted
-		return hlc.Timestamp{}, err
+		return hlc.Timestamp{}, phase1Err
 	}
 
 	// Phase 2: Atomic durable commit point (PENDING -> COMMITTED).
@@ -1568,6 +2083,103 @@ func (t *InteractiveTxn) collectGroupReadKeysLocked(groupID uint64, dst [][]byte
 	return dst
 }
 
+func (t *InteractiveTxn) handleSingleGroupConflictLocked(
+	ctx context.Context,
+	gid uint64,
+	err error,
+	commitTS hlc.Timestamp,
+	intentRetries *int,
+	maxIntentRetries int,
+	tsBumps *int,
+) (hlc.Timestamp, bool, error) {
+	var wce *WriteConflictError
+	if errors.As(err, &wce) {
+		if wce.ConflictTxnID != 0 && *intentRetries < maxIntentRetries {
+			resolved, rerr := t.coord.resolveConflictingIntent(ctx, gid, wce.ConflictTxnID, wce.ConflictTS, 0, true)
+			if rerr != nil {
+				return commitTS, false, rerr
+			}
+			if resolved {
+				*intentRetries++
+				return commitTS, true, nil
+			}
+			return commitTS, false, nil
+		}
+		if wce.ConflictTxnID == 0 && wce.ReadTimestampOnly && !wce.ConflictTS.IsEmpty() && *tsBumps < DefaultMaxCommitTSBumps {
+			*tsBumps++
+			return t.coord.cfg.Clock.Absorb(wce.ConflictTS), true, nil
+		}
+		return commitTS, false, nil
+	}
+	var sfe *SerializationFailureError
+	if errors.As(err, &sfe) && sfe.ConflictTxnID != 0 && *intentRetries < maxIntentRetries {
+		resolved, rerr := t.coord.resolveConflictingIntent(ctx, gid, sfe.ConflictTxnID, sfe.ConflictTS, 0, true)
+		if rerr != nil {
+			return commitTS, false, rerr
+		}
+		if resolved {
+			*intentRetries++
+			return commitTS, true, nil
+		}
+	}
+	return commitTS, false, nil
+}
+
+func (t *InteractiveTxn) stageGroupWithRetry(
+	ctx context.Context,
+	groupID uint64,
+	intents []WriteIntent,
+	commitTS hlc.Timestamp,
+) error {
+	maxRetries := max(t.coord.cfg.IntentConflictRetries, 8)
+	for attempt := 0; ; attempt++ {
+		err := t.coord.cfg.Participants.StageIntents(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, intents)
+		if err == nil {
+			return nil
+		}
+		var wce *WriteConflictError
+		if attempt < maxRetries && errors.As(err, &wce) && wce.ConflictTxnID != 0 {
+			// Wait-Die: older txn (t.id < wce.ConflictTxnID) waits boundedly for
+			// younger in-flight commits; younger txn dies immediately to break
+			// multi-shard deadlocks and symmetric livelock.
+			resolved, rerr := t.coord.resolveConflictingIntent(ctx, groupID, wce.ConflictTxnID, wce.ConflictTS, t.id, true)
+			if rerr != nil {
+				return rerr
+			}
+			if resolved {
+				continue
+			}
+		}
+		return err
+	}
+}
+
+func (t *InteractiveTxn) validateReadsGroupWithRetry(
+	ctx context.Context,
+	groupID uint64,
+	readKeys [][]byte,
+	commitTS hlc.Timestamp,
+) error {
+	maxRetries := max(t.coord.cfg.IntentConflictRetries, 8)
+	for attempt := 0; ; attempt++ {
+		err := t.coord.cfg.Participants.ValidateReads(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, readKeys)
+		if err == nil {
+			return nil
+		}
+		var sfe *SerializationFailureError
+		if attempt < maxRetries && errors.As(err, &sfe) && sfe.ConflictTxnID != 0 {
+			resolved, rerr := t.coord.resolveConflictingIntent(ctx, groupID, sfe.ConflictTxnID, sfe.ConflictTS, t.id, true)
+			if rerr != nil {
+				return rerr
+			}
+			if resolved {
+				continue
+			}
+		}
+		return err
+	}
+}
+
 func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []uint64, commitTS hlc.Timestamp) error {
 	ws := t.ws
 	// Phase 1a: Stage write intents across all dirty groups in parallel.
@@ -1576,7 +2188,7 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	if len(dirtyGroups) == 1 {
 		intents := t.collectGroupIntentsLocked(dirtyGroups[0], ws.intentsBuf[:0])
 		ws.intentsBuf = intents
-		if err := t.coord.cfg.Participants.StageIntents(ctx, dirtyGroups[0], t.id, t.readCut.ReadTS, commitTS, intents); err != nil {
+		if err := t.stageGroupWithRetry(ctx, dirtyGroups[0], intents, commitTS); err != nil {
 			return err
 		}
 	} else {
@@ -1601,28 +2213,32 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 			firstErr  error
 			fanoutCtx = sharedFanoutContext{Context: ctx}
 		)
+		phaseCtx, cancelPhase := context.WithCancel(fanoutCtx)
+		defer cancelPhase()
+
+		recordErr := func(err error) {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = err
+				cancelPhase()
+			}
+			errMu.Unlock()
+		}
+
 		wg.Add(len(ranges) - 1)
 		for i := 1; i < len(ranges); i++ {
 			r := ranges[i]
 			batch := allIntents[r.start:r.end:r.end]
 			go func(groupID uint64, b []WriteIntent) {
 				defer wg.Done()
-				if err := t.coord.cfg.Participants.StageIntents(fanoutCtx, groupID, t.id, t.readCut.ReadTS, commitTS, b); err != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					errMu.Unlock()
+				if err := t.stageGroupWithRetry(phaseCtx, groupID, b, commitTS); err != nil {
+					recordErr(err)
 				}
 			}(r.gid, batch)
 		}
 		// Run group 0 inline on caller goroutine.
-		if err := t.coord.cfg.Participants.StageIntents(fanoutCtx, ranges[0].gid, t.id, t.readCut.ReadTS, commitTS, allIntents[ranges[0].start:ranges[0].end:ranges[0].end]); err != nil {
-			errMu.Lock()
-			if firstErr == nil {
-				firstErr = err
-			}
-			errMu.Unlock()
+		if err := t.stageGroupWithRetry(phaseCtx, ranges[0].gid, allIntents[ranges[0].start:ranges[0].end:ranges[0].end], commitTS); err != nil {
+			recordErr(err)
 		}
 		wg.Wait()
 		if firstErr != nil {
@@ -1658,7 +2274,7 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	}
 	if len(readRanges) == 1 {
 		r := readRanges[0]
-		return t.coord.cfg.Participants.ValidateReads(ctx, r.gid, t.id, t.readCut.ReadTS, commitTS, allReadKeys[r.start:r.end:r.end])
+		return t.validateReadsGroupWithRetry(ctx, r.gid, allReadKeys[r.start:r.end:r.end], commitTS)
 	}
 
 	var (
@@ -1667,27 +2283,31 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 		firstErr  error
 		fanoutCtx = sharedFanoutContext{Context: ctx}
 	)
+	phaseCtx, cancelPhase := context.WithCancel(fanoutCtx)
+	defer cancelPhase()
+
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancelPhase()
+		}
+		errMu.Unlock()
+	}
+
 	wg.Add(len(readRanges) - 1)
 	for i := 1; i < len(readRanges); i++ {
 		r := readRanges[i]
 		keys := allReadKeys[r.start:r.end:r.end]
 		go func(groupID uint64, readKeys [][]byte) {
 			defer wg.Done()
-			if err := t.coord.cfg.Participants.ValidateReads(fanoutCtx, groupID, t.id, t.readCut.ReadTS, commitTS, readKeys); err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
+			if err := t.validateReadsGroupWithRetry(phaseCtx, groupID, readKeys, commitTS); err != nil {
+				recordErr(err)
 			}
 		}(r.gid, keys)
 	}
-	if err := t.coord.cfg.Participants.ValidateReads(fanoutCtx, readRanges[0].gid, t.id, t.readCut.ReadTS, commitTS, allReadKeys[readRanges[0].start:readRanges[0].end:readRanges[0].end]); err != nil {
-		errMu.Lock()
-		if firstErr == nil {
-			firstErr = err
-		}
-		errMu.Unlock()
+	if err := t.validateReadsGroupWithRetry(phaseCtx, readRanges[0].gid, allReadKeys[readRanges[0].start:readRanges[0].end:readRanges[0].end], commitTS); err != nil {
+		recordErr(err)
 	}
 	wg.Wait()
 	return firstErr
@@ -1704,16 +2324,10 @@ func (t *InteractiveTxn) observeConflictError(err error) {
 	var wce *WriteConflictError
 	if errors.As(err, &wce) && !wce.ConflictTS.IsEmpty() {
 		_, _ = t.coord.cfg.Clock.Update(wce.ConflictTS)
+		return
 	}
-}
-
-func maxTimestamp(a, b, c hlc.Timestamp) hlc.Timestamp {
-	out := a
-	if out.Less(b) {
-		out = b
+	var sfe *SerializationFailureError
+	if errors.As(err, &sfe) && !sfe.ConflictTS.IsEmpty() {
+		_, _ = t.coord.cfg.Clock.Update(sfe.ConflictTS)
 	}
-	if out.Less(c) {
-		out = c
-	}
-	return out
 }

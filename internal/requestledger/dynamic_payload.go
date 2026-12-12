@@ -100,8 +100,8 @@ func AppendPayloadBuild(dst []byte, record PayloadBuildRecord) ([]byte, error) {
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, payloadBuildBytes-checksumBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, payloadBuildBytes-checksumBytes, payloadBuildBytes)
 	copy(out[:4], payloadBuildMagic[:])
 	out[8] = byte(record.Phase)
 	binary.LittleEndian.PutUint64(out[16:24], record.WaveOrdinal)
@@ -178,8 +178,8 @@ func AppendPayloadChunk(dst []byte, r PayloadChunkRecord) ([]byte, error) {
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, payloadChunkHeaderBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, payloadChunkHeaderBytes, payloadChunkHeaderBytes+len(r.Data)+checksumBytes)
 	copy(out[:4], payloadChunkMagic[:])
 	binary.LittleEndian.PutUint64(out[8:16], r.Ordinal)
 	binary.LittleEndian.PutUint64(out[16:24], r.Count)

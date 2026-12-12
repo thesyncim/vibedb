@@ -28,8 +28,8 @@ func AppendPayloadCleanupRequest(dst []byte, r PayloadCleanupRequest) ([]byte, e
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, PayloadCleanupRequestBytes-checksumBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, PayloadCleanupRequestBytes-checksumBytes, PayloadCleanupRequestBytes)
 	copy(out[:4], payloadCleanupMagic[:])
 	binary.LittleEndian.PutUint16(out[8:10], r.MaxRows)
 	binary.LittleEndian.PutUint32(out[12:16], r.MaxBytes)

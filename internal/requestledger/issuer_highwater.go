@@ -149,8 +149,8 @@ func AppendIssuerHighwater(dst []byte, record IssuerHighwaterRecord) ([]byte, er
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, IssuerHighwaterRecordBytes-checksumBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, IssuerHighwaterRecordBytes-checksumBytes, IssuerHighwaterRecordBytes)
 	copy(out[:4], issuerHighwaterMagic[:])
 	out[8] = byte(record.Identity.Scope)
 	binary.LittleEndian.PutUint64(out[16:24], record.Revision)
@@ -376,8 +376,8 @@ func AppendIssuerSequence(dst []byte, record IssuerSequenceRecord) ([]byte, erro
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, IssuerSequenceRecordBytes-checksumBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, IssuerSequenceRecordBytes-checksumBytes, IssuerSequenceRecordBytes)
 	copy(out[:4], issuerSequenceMagic[:])
 	out[8] = byte(record.Phase)
 	out[9] = byte(record.Identity.Scope)
@@ -496,8 +496,8 @@ func AppendIssuerAdvanceRequest(dst []byte, request IssuerAdvanceRequest) ([]byt
 		return dst, err
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, IssuerAdvanceRequestBytes-checksumBytes)...)
-	out := dst[start:]
+	var out []byte
+	dst, out = growZeroed(dst, IssuerAdvanceRequestBytes-checksumBytes, IssuerAdvanceRequestBytes)
 	copy(out[:4], issuerAdvanceMagic[:])
 	binary.LittleEndian.PutUint64(out[8:16], request.Sequence)
 	putDigest(out[16:48], request.IssuerDigest)
@@ -590,19 +590,25 @@ func SameIssuerAdvance(highwater IssuerHighwaterRecord, request IssuerAdvanceReq
 // been retired by its issuer lane. It is the anti-resurrection admission check
 // performed before looking up a per-request row. Arbitrary-ID keys never match.
 func IssuerHighwaterCoversKey(highwater IssuerHighwaterRecord, key RequestKey) bool {
-	if validateIssuerHighwater(highwater) != nil || key.IssuerEpoch == 0 ||
-		key.IssuerSequence == 0 || key.IssuerSequence > highwater.HighwaterSequence {
+	if key.IssuerEpoch == 0 || key.IssuerSequence == 0 ||
+		key.IssuerSequence > highwater.HighwaterSequence {
 		return false
 	}
 	identity, err := IssuerIdentityFor(key)
-	return err == nil && identity == highwater.Identity
+	if err != nil || identity != highwater.Identity {
+		return false
+	}
+	return validateIssuerHighwater(highwater) == nil
 }
 
 func IssuerHighwaterCoversAck(highwater IssuerHighwaterRecord, ack AckRecord) bool {
-	if validateIssuerHighwater(highwater) != nil || validateAck(ack) != nil || ack.GCPhase != AckGCComplete ||
-		ack.Key.IssuerEpoch == 0 ||
+	if ack.GCPhase != AckGCComplete || ack.Key.IssuerEpoch == 0 ||
 		ack.Key.IssuerSequence == 0 || ack.Key.IssuerSequence > highwater.HighwaterSequence {
 		return false
 	}
-	return IssuerHighwaterCoversKey(highwater, ack.Key)
+	identity, err := IssuerIdentityFor(ack.Key)
+	if err != nil || identity != highwater.Identity {
+		return false
+	}
+	return validateIssuerHighwater(highwater) == nil && validateAck(ack) == nil
 }

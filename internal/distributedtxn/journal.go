@@ -193,11 +193,12 @@ type journalCommitOp struct {
 type Journal struct {
 	mu               sync.RWMutex
 	file             *os.File
-	coordinators     map[ID]*journalRecord
-	targets          map[ID]*journalRecord
-	manifests        map[ID]*journalManifest
-	decisions        map[uint64]*journalDecisionRecord
-	maxDecisionTxnID uint64
+	coordinators        map[ID]*journalRecord
+	targets             map[ID]*journalRecord
+	manifests           map[ID]*journalManifest
+	decisions           map[uint64]*journalDecisionRecord
+	unresolvedDecisions map[uint64]struct{}
+	maxDecisionTxnID    uint64
 	retainedBytes  uint64
 	manifestBytes  uint64
 	controlReserve uint64
@@ -368,8 +369,9 @@ func OpenJournal(path string) (*Journal, error) {
 	j := &Journal{
 		file: file, coordinators: make(map[ID]*journalRecord),
 		targets: make(map[ID]*journalRecord), manifests: make(map[ID]*journalManifest),
-		decisions:      make(map[uint64]*journalDecisionRecord),
-		barrierChanged: make(chan struct{}), path: path,
+		decisions:           make(map[uint64]*journalDecisionRecord),
+		unresolvedDecisions: make(map[uint64]struct{}),
+		barrierChanged:      make(chan struct{}), path: path,
 		inFlightIDs: make(map[ID]chan struct{}),
 		pendingBuf:  make([]byte, 0, 4096),
 		flushBuf:    make([]byte, 0, 4096),

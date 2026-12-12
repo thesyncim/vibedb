@@ -3,6 +3,7 @@ package requestledger
 import (
 	"encoding/binary"
 	"hash/crc32"
+	"slices"
 )
 
 const planHeaderBytes = 24
@@ -31,7 +32,7 @@ func (framer *PlanStreamFramer) AppendHeader(dst []byte) ([]byte, error) {
 		return dst, ErrInvalidState
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, planHeaderBytes)...)
+	dst, _ = growZeroed(dst, planHeaderBytes, planHeaderBytes)
 	copy(dst[start:start+4], planMagic[:])
 	binary.LittleEndian.PutUint64(dst[start+8:start+16], framer.recipeBytes+planHeaderBytes+checksumBytes)
 	binary.LittleEndian.PutUint64(dst[start+16:start+24], framer.recipeBytes)
@@ -76,6 +77,7 @@ func AppendPlan(dst, recipe []byte) ([]byte, error) {
 	if err != nil {
 		return dst, err
 	}
+	dst = slices.Grow(dst, int(framer.TotalBytes()))
 	dst, err = framer.AppendHeader(dst)
 	if err != nil {
 		return dst, err
@@ -111,6 +113,10 @@ func PlanRoot(key Digest, raw []byte) (Digest, error) {
 	if !nonzeroDigest(key) {
 		return Digest{}, ErrCorrupt
 	}
+	return planRootValidated(key, raw), nil
+}
+
+func planRootValidated(key Digest, raw []byte) Digest {
 	count := uint64((len(raw) + MaxPlanPageBytes - 1) / MaxPlanPageBytes)
 	var chain Digest
 	for ordinal, offset := uint64(0), 0; offset < len(raw); ordinal++ {
@@ -118,7 +124,7 @@ func PlanRoot(key Digest, raw []byte) (Digest, error) {
 		chain = PlanPageChain(key, ordinal, count, uint64(offset), uint64(len(raw)), chain, raw[offset:end])
 		offset = end
 	}
-	return chain, nil
+	return chain
 }
 
 // PlanRootAccumulator computes the identical root from exact 512 KiB chunks.

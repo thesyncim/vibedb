@@ -222,7 +222,8 @@ type ReadResult[T any] struct {
 	IntentConflict bool
 }
 
-// VersionChain is a lightweight, descending-timestamp-ordered MVCC version chain
+// VersionChain is a lightweight, ascending-timestamp-ordered MVCC version chain
+// (O(1) append for monotonic writes, O(1) reverse read for latest versions)
 // supporting committed versions, tombstones, write intents, read-uncertainty
 // restarts, and closed-timestamp garbage collection.
 type VersionChain[T any] struct {
@@ -257,8 +258,19 @@ func (vc *VersionChain[T]) DeleteIntent(ts Timestamp, txnID uint64) {
 // ResolveIntent commits (commit=true) or aborts (commit=false) the write intent
 // matching (ts, txnID). It returns true if a matching intent was found and resolved.
 func (vc *VersionChain[T]) ResolveIntent(ts Timestamp, txnID uint64, commit bool) bool {
-	for i := range vc.entries {
+	for i := len(vc.entries) - 1; i >= 0; i-- {
+		if vc.entries[i].TS.Less(ts) {
+			return false
+		}
 		if vc.entries[i].TS.Equal(ts) && vc.entries[i].Intent && vc.entries[i].TxnID == txnID {
+			if commit {
+				samePrev := i > 0 && vc.entries[i-1].TS.Equal(ts)
+				sameNext := i+1 < len(vc.entries) && vc.entries[i+1].TS.Equal(ts)
+				if !samePrev && !sameNext {
+					vc.entries[i].Intent = false
+					return true
+				}
+			}
 			resolved := vc.entries[i]
 			copy(vc.entries[i:], vc.entries[i+1:])
 			var zero VersionEntry[T]
@@ -277,7 +289,8 @@ func (vc *VersionChain[T]) ResolveIntent(ts Timestamp, txnID uint64, commit bool
 // Read evaluates MVCC snapshot visibility at cut for readerTxnID (use 0 for read-only
 // snapshots without an active transaction ID).
 func (vc *VersionChain[T]) Read(cut ReadCut, readerTxnID uint64) ReadResult[T] {
-	for _, entry := range vc.entries {
+	for i := len(vc.entries) - 1; i >= 0; i-- {
+		entry := vc.entries[i]
 		decision := cut.Classify(entry.TS)
 		switch decision {
 		case ReadInvisible:
@@ -331,67 +344,110 @@ func (vc *VersionChain[T]) GC(safeTS Timestamp) int {
 	if len(vc.entries) == 0 {
 		return 0
 	}
-	kept := vc.entries[:0]
-	seenCommittedAtOrBeforeSafe := false
-	pruned := 0
-
-	for i, entry := range vc.entries {
-		if entry.Intent || !entry.TS.LessEq(safeTS) {
-			kept = append(kept, entry)
-			continue
+	// Locate the newest (highest-index) committed entry with TS <= safeTS.
+	anchor := -1
+	for i := len(vc.entries) - 1; i >= 0; i-- {
+		if !vc.entries[i].Intent && vc.entries[i].TS.LessEq(safeTS) {
+			anchor = i
+			break
 		}
-		if !seenCommittedAtOrBeforeSafe {
-			seenCommittedAtOrBeforeSafe = true
-			if entry.Deleted {
-				hasOlderIntent := false
-				for _, older := range vc.entries[i+1:] {
-					if older.Intent {
-						hasOlderIntent = true
-						break
-					}
-				}
-				if !hasOlderIntent {
-					// Tombstone at or before safeTS shadows all older committed versions and needs no retention.
-					pruned++
-					continue
-				}
+	}
+	if anchor < 0 {
+		return 0
+	}
+	keepAnchor := true
+	if vc.entries[anchor].Deleted {
+		hasOlderIntent := false
+		for j := 0; j < anchor; j++ {
+			if vc.entries[j].Intent {
+				hasOlderIntent = true
+				break
 			}
-			kept = append(kept, entry)
-			continue
 		}
+		if !hasOlderIntent {
+			// Tombstone at or before safeTS shadows all older committed versions and needs no retention.
+			keepAnchor = false
+		}
+	}
+	if anchor == 0 && keepAnchor {
+		return 0
+	}
+
+	kept := vc.entries[:0]
+	pruned := 0
+	for i := 0; i < anchor; i++ {
+		if vc.entries[i].Intent {
+			kept = append(kept, vc.entries[i])
+		} else {
+			pruned++
+		}
+	}
+	if keepAnchor {
+		kept = append(kept, vc.entries[anchor])
+	} else {
 		pruned++
 	}
+	if pruned == 0 {
+		return 0
+	}
+	if anchor+1 < len(vc.entries) {
+		kept = append(kept, vc.entries[anchor+1:]...)
+	}
 	clear(vc.entries[len(kept):])
-	vc.entries = kept
+	if len(kept) == 0 {
+		vc.entries = nil
+	} else if cap(vc.entries) > 64 && len(kept)*4 < cap(vc.entries) {
+		shrunk := make([]VersionEntry[T], len(kept))
+		copy(shrunk, kept)
+		vc.entries = shrunk
+	} else {
+		vc.entries = kept
+	}
 	return pruned
 }
 
 func (vc *VersionChain[T]) upsert(entry VersionEntry[T]) {
-	// Maintain descending TS order (newest first).
-	// At the same TS, uncommitted intents precede the committed version so reads
-	// detect intent conflicts (or own-txn writes) before falling through to committed data.
-	idx := 0
-	for idx < len(vc.entries) && entry.TS.Less(vc.entries[idx].TS) {
-		idx++
+	// Maintain ascending TS order (oldest first, newest at tail) so monotonic
+	// MVCC writes are O(1) appends instead of O(N) front-shifts. At equal TS,
+	// committed entries precede uncommitted intents so reverse-order reads
+	// observe intents before committed versions.
+	n := len(vc.entries)
+	if n == 0 || vc.entries[n-1].TS.Less(entry.TS) {
+		vc.entries = append(vc.entries, entry)
+		return
+	}
+	hi := n
+	for hi > 0 && entry.TS.Less(vc.entries[hi-1].TS) {
+		hi--
+	}
+	lo := hi
+	for lo > 0 && vc.entries[lo-1].TS.Equal(entry.TS) {
+		lo--
 	}
 	if entry.Intent {
-		for idx < len(vc.entries) && vc.entries[idx].TS.Equal(entry.TS) && vc.entries[idx].Intent {
-			if vc.entries[idx].TxnID == entry.TxnID {
-				vc.entries[idx] = entry
+		for i := hi - 1; i >= lo; i-- {
+			if !vc.entries[i].Intent {
+				break
+			}
+			if vc.entries[i].TxnID == entry.TxnID {
+				vc.entries[i] = entry
 				return
 			}
+		}
+		idx := lo
+		if idx < hi && !vc.entries[idx].Intent {
 			idx++
 		}
-	} else {
-		for idx < len(vc.entries) && vc.entries[idx].TS.Equal(entry.TS) && vc.entries[idx].Intent {
-			idx++
-		}
-		if idx < len(vc.entries) && vc.entries[idx].TS.Equal(entry.TS) {
-			vc.entries[idx] = entry
-			return
-		}
+		vc.entries = append(vc.entries, VersionEntry[T]{})
+		copy(vc.entries[idx+1:], vc.entries[idx:])
+		vc.entries[idx] = entry
+		return
+	}
+	if lo < hi && !vc.entries[lo].Intent {
+		vc.entries[lo] = entry
+		return
 	}
 	vc.entries = append(vc.entries, VersionEntry[T]{})
-	copy(vc.entries[idx+1:], vc.entries[idx:])
-	vc.entries[idx] = entry
+	copy(vc.entries[lo+1:], vc.entries[lo:])
+	vc.entries[lo] = entry
 }
