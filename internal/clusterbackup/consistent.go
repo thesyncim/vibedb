@@ -463,6 +463,140 @@ func verifyOpenedConsistentSidecar(file *os.File, missing bool, record backupRec
 	return cc, true, nil
 }
 
+// CollectConsistentIncrementalLive coordinates a cluster-wide HLC-consistent
+// backup while also using content-addressed chunk deduplication, incremental
+// parent chaining, bounded concurrency, bandwidth throttling, retries, and
+// optional resumable checkpointing.
+func (r *BackupRepository) CollectConsistentIncrementalLive(
+	ctx context.Context,
+	operation [sha256.Size]byte,
+	authority CatalogCut,
+	snapshotTimestamp hlc.Timestamp,
+	sources []ConsistentArtifactSource,
+	certify CertifyCuts,
+	opts BackupPublishOptions,
+) (ConsistentCertificate, error) {
+	if r == nil || ctx == nil || certify == nil || operation == ([sha256.Size]byte{}) ||
+		len(sources) == 0 || len(sources) != len(authority.Groups) || len(sources) > AbsoluteMaxGroupCuts {
+		return ConsistentCertificate{}, ErrCatalogCut
+	}
+	if !validHLC(snapshotTimestamp, true) {
+		return ConsistentCertificate{}, ErrConsistentTimestamp
+	}
+	explicitTimestamp := !snapshotTimestamp.IsEmpty()
+	if existing, found, err := r.findPublishedConsistent(operation, authority, snapshotTimestamp, explicitTimestamp); err != nil {
+		return ConsistentCertificate{}, err
+	} else if found {
+		return existing, nil
+	}
+	for i, src := range sources {
+		if src.Exporter == nil || src.SourceMember == 0 || src.Group != authority.Groups[i] {
+			return ConsistentCertificate{}, ErrCatalogCut
+		}
+	}
+	if !explicitTimestamp {
+		var err error
+		snapshotTimestamp, err = ChooseConsistentTimestamp(ctx, sources)
+		if err != nil {
+			return ConsistentCertificate{}, err
+		}
+	}
+	groupTimestamps := make([]hlc.Timestamp, len(sources))
+	liveSources := make([]LiveArtifactSource, len(sources))
+	for i, src := range sources {
+		idx := i
+		exporter := src.Exporter
+		liveSources[i] = LiveArtifactSource{
+			Group:        src.Group,
+			SourceMember: src.SourceMember,
+			Exporter: liveConsistentAdapter{fn: func(ctx context.Context, req LiveRequest, dst io.Writer) (GroupCut, error) {
+				ccut, err := exporter.ExportAt(ctx, ConsistentLiveRequest{
+					LiveRequest:       req,
+					SnapshotTimestamp: snapshotTimestamp,
+				}, dst)
+				if err != nil {
+					return GroupCut{}, err
+				}
+				if ccut.SnapshotTimestamp != snapshotTimestamp ||
+					ccut.CutTimestamp == (hlc.Timestamp{}) || ccut.CutTimestamp.Less(snapshotTimestamp) {
+					return GroupCut{}, fmt.Errorf("%w: group %d cut=%v snap=%v want=%v",
+						ErrConsistentTimestamp, idx, ccut.CutTimestamp, ccut.SnapshotTimestamp, snapshotTimestamp)
+				}
+				// Disjoint index per group; CollectIncrementalLive joins all
+				// workers via wg.Wait() before reading groupTimestamps.
+				groupTimestamps[idx] = ccut.CutTimestamp
+				return ccut.Cut, nil
+			}},
+		}
+	}
+	cert, err := r.CollectIncrementalLive(ctx, operation, authority, liveSources, certify, opts)
+	if err != nil {
+		return ConsistentCertificate{}, err
+	}
+	// When resumed or idempotent, any group whose timestamp wasn't populated
+	// in this attempt defaults to snapshotTimestamp (consistent bound).
+	for i := range groupTimestamps {
+		if groupTimestamps[i] == (hlc.Timestamp{}) {
+			groupTimestamps[i] = snapshotTimestamp
+		}
+	}
+	cc := ConsistentCertificate{
+		Certificate:       cloneCertificate(cert),
+		SnapshotTimestamp: snapshotTimestamp,
+		GroupTimestamps:   groupTimestamps,
+		Digest:            computeConsistentCertificateDigest(cert.Digest, snapshotTimestamp, groupTimestamps),
+	}
+	if err := VerifyConsistentCertificate(cc); err != nil {
+		return ConsistentCertificate{}, err
+	}
+	encoded, err := AppendConsistentCertificate(nil, cc)
+	if err != nil {
+		return ConsistentCertificate{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.failed {
+		return ConsistentCertificate{}, ErrRepository
+	}
+	rec, ok := r.records[cert.Digest]
+	if !ok {
+		return ConsistentCertificate{}, ErrRepository
+	}
+	if rec.consistent {
+		existing, verified, vErr := r.verifyConsistentSidecarLocked(rec)
+		if vErr != nil {
+			return ConsistentCertificate{}, vErr
+		}
+		if !verified {
+			return ConsistentCertificate{}, ErrConsistentTimestamp
+		}
+		if explicitTimestamp && existing.SnapshotTimestamp != snapshotTimestamp {
+			return ConsistentCertificate{}, fmt.Errorf("%w: published snapshot timestamp %v differs from requested %v",
+				ErrConsistentTimestamp, existing.SnapshotTimestamp, snapshotTimestamp)
+		}
+		return existing, nil
+	}
+	sidecarLen := uint64(len(encoded))
+	usedDisk := r.diskBytes + r.stagedDiskBytes
+	if usedDisk > r.limits.MaxDiskBytes || sidecarLen > r.limits.MaxDiskBytes-usedDisk {
+		return ConsistentCertificate{}, ErrBound
+	}
+	sidecar := consistentSidecarName(cert.Digest)
+	if err := writeBackupSidecarStage(r.root, sidecar, encoded); err != nil {
+		return ConsistentCertificate{}, err
+	}
+	if err := syncBackupRoot(r.root); err != nil {
+		return ConsistentCertificate{}, err
+	}
+	rec.sidecarBytes = sidecarLen
+	rec.rawBytes += sidecarLen
+	rec.consistent = true
+	rec.snapshotTimestamp = snapshotTimestamp
+	r.records[cert.Digest] = rec
+	r.diskBytes += sidecarLen
+	return cc, nil
+}
+
 // ReadConsistentCertificate loads and verifies the persisted consistency
 // sidecar for a certified backup.
 func (r *BackupRepository) ReadConsistentCertificate(base Certificate) (ConsistentCertificate, error) {

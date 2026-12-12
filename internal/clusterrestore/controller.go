@@ -73,6 +73,12 @@ type Options struct {
 	Installer GroupInstaller
 	Catalog   CatalogPublisher
 	Fault     func(FaultPoint) error
+	// BytesPerSecond and BurstBytes optionally throttle restore artifact reads.
+	BytesPerSecond int64
+	BurstBytes     int64
+	// Retry optionally retries transient I/O errors during idempotent artifact
+	// open and group installation before witness publication.
+	Retry clusterbackup.RetryPolicy
 }
 
 type activationSource interface {
@@ -139,18 +145,40 @@ func activateFromSource(ctx context.Context, options Options, source activationS
 	if err != nil {
 		return ServingPermit{}, err
 	}
+	limiter := clusterbackup.NewRateLimiter(options.BytesPerSecond, options.BurstBytes)
 	for ordinal := len(progress.Roots); ordinal < len(opened.Targets); ordinal++ {
 		if cause := context.Cause(ctx); cause != nil {
 			return ServingPermit{}, cause
 		}
-		artifact, openErr := source.openArtifact(opened.Certificate.Digest, ordinal)
-		if openErr != nil {
-			return ServingPermit{}, openErr
-		}
-		witness, installErr := options.Installer.Install(ctx, opened, uint32(ordinal), artifact)
-		closeErr := artifact.Close()
-		if installErr != nil || closeErr != nil || !validRootWitness(opened, ordinal, witness) {
-			return ServingPermit{}, errors.Join(ErrActivation, installErr, closeErr)
+		var witness RootWitness
+		installRetryErr := clusterbackup.Retry(ctx, options.Retry, func(_ int) error {
+			artifact, openErr := source.openArtifact(opened.Certificate.Digest, ordinal)
+			if openErr != nil {
+				return openErr
+			}
+			throttled := clusterbackup.ThrottleReader(ctx, artifact, limiter)
+			gotWitness, installErr := options.Installer.Install(ctx, opened, uint32(ordinal), throttled)
+			closeErr := artifact.Close()
+			if installErr != nil {
+				return installErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			if !validRootWitness(opened, ordinal, gotWitness) {
+				return ErrActivation
+			}
+			witness = gotWitness
+			return nil
+		})
+		if installRetryErr != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return ServingPermit{}, cause
+			}
+			if errors.Is(installRetryErr, ErrActivation) {
+				return ServingPermit{}, installRetryErr
+			}
+			return ServingPermit{}, errors.Join(ErrActivation, installRetryErr)
 		}
 		progress.Roots = append(progress.Roots, witness)
 		if err = writeProgress(root, progress); err != nil {

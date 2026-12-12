@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
+	"bytes"
 	"sort"
 	"strings"
 	"sync"
@@ -30,6 +32,15 @@ var (
 	ErrInvalidTarget = errors.New("pitr: invalid recovery target")
 	// ErrConflict is returned when an archive write conflicts with an existing different object.
 	ErrConflict = errors.New("pitr: archive conflict")
+	// ErrInvalidChain is returned when an incremental backup manifest references
+	// a missing, cyclic, or inconsistent parent/base backup chain.
+	ErrInvalidChain = errors.New("pitr: invalid incremental backup chain")
+	// ErrBackupHasDependents is returned when an operation attempts to delete a
+	// backup still required by one or more retained incremental backups.
+	ErrBackupHasDependents = errors.New("pitr: backup has dependent incremental backups")
+	// ErrTransientIO marks a transient object-store I/O error eligible for
+	// idempotent retry with exponential backoff.
+	ErrTransientIO = errors.New("pitr: transient I/O error")
 )
 
 // ObjectInfo describes metadata about an object in an ObjectStore.
@@ -54,6 +65,12 @@ type ObjectStore interface {
 // redundant hashing (e.g., S3 SigV4 X-Amz-Content-Sha256 or ETag generation).
 type PrehashedPutter interface {
 	PutWithSHA256(ctx context.Context, key string, data []byte, sha256HexDigest string) error
+}
+
+// StreamingObjectStore is an optional ObjectStore extension that streams an
+// object body without buffering the entire payload in memory.
+type StreamingObjectStore interface {
+	Open(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error)
 }
 
 // ValidateKey validates an object key against path traversal and malformed segments.
@@ -175,6 +192,32 @@ func (m *MemoryStore) Get(ctx context.Context, key string) ([]byte, error) {
 	copy(out, obj.data)
 	m.mu.RUnlock()
 	return out, nil
+}
+
+// Open implements StreamingObjectStore over a copy of the stored object bytes.
+func (m *MemoryStore) Open(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, ObjectInfo{}, err
+	}
+	if err := ValidateKey(key); err != nil {
+		return nil, ObjectInfo{}, err
+	}
+	m.mu.RLock()
+	obj, ok := m.objects[key]
+	if !ok {
+		m.mu.RUnlock()
+		return nil, ObjectInfo{}, ErrNotFound
+	}
+	copied := make([]byte, len(obj.data))
+	copy(copied, obj.data)
+	info := ObjectInfo{
+		Key:     key,
+		Size:    int64(len(obj.data)),
+		ETag:    obj.etag,
+		ModTime: obj.modTime,
+	}
+	m.mu.RUnlock()
+	return io.NopCloser(bytes.NewReader(copied)), info, nil
 }
 
 func (m *MemoryStore) Head(ctx context.Context, key string) (ObjectInfo, error) {

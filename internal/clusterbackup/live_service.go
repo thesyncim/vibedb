@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -93,6 +94,11 @@ func OpenLiveResponse(raw []byte, operation [sha256.Size]byte) (GroupCut, error)
 type LiveClient struct {
 	Open                        func(context.Context) (rafttransport.PeerConnection, error)
 	ReadDeadline, WriteDeadline rafttransport.DeadlineFunc
+	// Limiter optionally caps bytes/sec streamed over the wire.
+	Limiter *RateLimiter
+	// Retry optionally retries transient connection/handshake errors before any
+	// artifact byte is written to destination.
+	Retry RetryPolicy
 }
 
 func (client LiveClient) Export(ctx context.Context, request LiveRequest, destination io.Writer) (GroupCut, error) {
@@ -100,29 +106,69 @@ func (client LiveClient) Export(ctx context.Context, request LiveRequest, destin
 		client.ReadDeadline == nil || client.WriteDeadline == nil {
 		return GroupCut{}, ErrLiveBackup
 	}
-	connection, err := client.Open(ctx)
-	if err != nil || connection == nil {
-		return GroupCut{}, errors.Join(ErrLiveBackup, err)
+	if cause := context.Cause(ctx); cause != nil {
+		return GroupCut{}, cause
+	}
+	var connection rafttransport.PeerConnection
+	var cut GroupCut
+	if err := Retry(ctx, client.Retry, func(_ int) error {
+		conn, err := client.Open(ctx)
+		if err != nil || conn == nil {
+			return errors.Join(ErrLiveBackup, err)
+		}
+		stopCancel := context.AfterFunc(ctx, func() {
+			_ = conn.SetDeadline(time.Now())
+			_ = conn.Close()
+		})
+		if err = conn.SetWriteDeadline(client.WriteDeadline()); err != nil {
+			stopCancel()
+			_ = conn.Close()
+			return err
+		}
+		raw := AppendLiveRequest(request)
+		if err = writeFull(conn, raw[:]); err != nil {
+			stopCancel()
+			_ = conn.Close()
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return errors.Join(ErrLiveBackup, err)
+		}
+		if err = conn.SetReadDeadline(client.ReadDeadline()); err != nil {
+			stopCancel()
+			_ = conn.Close()
+			return err
+		}
+		var response [LiveResponseBytes]byte
+		if _, err = io.ReadFull(conn, response[:]); err != nil {
+			stopCancel()
+			_ = conn.Close()
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return errors.Join(ErrLiveBackup, err)
+		}
+		openedCut, err := OpenLiveResponse(response[:], request.Operation)
+		if err != nil || openedCut.Group != request.Group || openedCut.SourceMember != request.SourceMember {
+			stopCancel()
+			_ = conn.Close()
+			return ErrLiveBackup
+		}
+		stopCancel()
+		connection = conn
+		cut = openedCut
+		return nil
+	}); err != nil {
+		return GroupCut{}, err
 	}
 	defer connection.Close()
-	if err = connection.SetWriteDeadline(client.WriteDeadline()); err != nil {
-		return GroupCut{}, err
-	}
-	raw := AppendLiveRequest(request)
-	if err = writeFull(connection, raw[:]); err != nil {
-		return GroupCut{}, errors.Join(ErrLiveBackup, err)
-	}
-	if err = connection.SetReadDeadline(client.ReadDeadline()); err != nil {
-		return GroupCut{}, err
-	}
-	var response [LiveResponseBytes]byte
-	if _, err = io.ReadFull(connection, response[:]); err != nil {
-		return GroupCut{}, errors.Join(ErrLiveBackup, err)
-	}
-	cut, err := OpenLiveResponse(response[:], request.Operation)
-	if err != nil || cut.Group != request.Group || cut.SourceMember != request.SourceMember {
-		return GroupCut{}, ErrLiveBackup
-	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = connection.SetDeadline(time.Now())
+		_ = connection.Close()
+	})
+	defer stopCancel()
+
+	throttledDst := ThrottleWriter(ctx, destination, client.Limiter)
 	digest := sha256.New()
 	var buffer [32 << 10]byte
 	remaining := cut.ArtifactBytes
@@ -131,19 +177,22 @@ func (client LiveClient) Export(ctx context.Context, request LiveRequest, destin
 		if cause := context.Cause(ctx); cause != nil {
 			return GroupCut{}, cause
 		}
-		if err = connection.SetReadDeadline(client.ReadDeadline()); err != nil {
+		if err := connection.SetReadDeadline(client.ReadDeadline()); err != nil {
 			return GroupCut{}, err
 		}
 		chunk := buffer[:min(uint64(len(buffer)), remaining)]
 		n, readErr := io.ReadFull(connection, chunk)
 		if n > 0 {
-			if writeErr := writeFull(destination, chunk[:n]); writeErr != nil {
+			if writeErr := writeFull(throttledDst, chunk[:n]); writeErr != nil {
 				return GroupCut{}, writeErr
 			}
 			_, _ = digest.Write(chunk[:n])
 			remaining -= uint64(n)
 		}
 		if readErr != nil && remaining != 0 {
+			if cause := context.Cause(ctx); cause != nil {
+				return GroupCut{}, cause
+			}
 			return GroupCut{}, errors.Join(ErrLiveBackup, readErr)
 		}
 		streamTerminal = readErr != nil
