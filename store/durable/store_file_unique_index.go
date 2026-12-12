@@ -11,6 +11,53 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
+// appendPrimaryUniqueDocumentTerm extracts the full-arity canonical unique term
+// for constraint enforcement. Any container at any indexed column is rejected
+// with store.ErrIndexScalar; any missing or NULL column exempts the row from
+// uniqueness enforcement (returning present=false), while the physical exact
+// index still indexes its longest leading scalar prefix for prefix scans.
+func appendPrimaryUniqueDocumentTerm(
+	dst []byte,
+	components []storeio.IndexTermComponent,
+	exact *store.ExactIndex,
+	raw []byte,
+) ([]byte, bool, error) {
+	present := true
+	hasNull := false
+	for i := 0; i < int(exact.N); i++ {
+		value, found, err := exact.Paths[i].GetRawTrusted(raw)
+		if err != nil {
+			return dst, false, err
+		}
+		if !found {
+			present = false
+			continue
+		}
+		component, ok := primaryExactComponent(value)
+		if !ok {
+			return dst, false, fmt.Errorf(
+				"%w: unique index path %q resolves to a container",
+				store.ErrIndexScalar, exact.Specs[i],
+			)
+		}
+		if component.Kind == storeio.IndexTermNull {
+			hasNull = true
+		}
+		components[i] = component
+	}
+	if !present || hasNull {
+		return dst, false, nil
+	}
+	key, ok := storeio.AppendIndexTermKey(dst, components[:exact.N])
+	if !ok {
+		return dst, false, fmt.Errorf(
+			"%w: exact term exceeds ordered-primary bound",
+			ErrPrimaryCutoverUnsupported,
+		)
+	}
+	return key, true, nil
+}
+
 type primaryUniqueTermSpan struct {
 	offset int
 	length int
@@ -66,20 +113,13 @@ func (c *Collection) validatePrimaryUniquePut(
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
 	for _, indexID := range indexIDs {
 		exact := c.options.indexes[indexID]
-		term, present, termErr := appendOnlineIndexDocumentTerm(
-			canonical[:0], components[:], exact, src, true,
+		term, present, termErr := appendPrimaryUniqueDocumentTerm(
+			canonical[:0], components[:], exact, src,
 		)
 		if termErr != nil {
 			return termErr
 		}
 		if !present {
-			continue
-		}
-		containsNull, valid := storeio.IndexTermKeyContainsNull(term)
-		if !valid {
-			return storeio.ErrPrimaryExactIndexCorrupt
-		}
-		if containsNull {
 			continue
 		}
 		ignoredTile := ^uint32(0)
@@ -141,20 +181,13 @@ func (c *Collection) validatePrimaryUniqueRecoveryBatch(
 			if entry.Kind == storeio.RecoveryRecordKindDelete {
 				continue
 			}
-			term, present, termErr := appendOnlineIndexDocumentTerm(
-				canonical[:0], components[:], exact, entry.Value, true,
+			term, present, termErr := appendPrimaryUniqueDocumentTerm(
+				canonical[:0], components[:], exact, entry.Value,
 			)
 			if termErr != nil {
 				return termErr
 			}
 			if !present {
-				continue
-			}
-			containsNull, valid := storeio.IndexTermKeyContainsNull(term)
-			if !valid {
-				return storeio.ErrPrimaryExactIndexCorrupt
-			}
-			if containsNull {
 				continue
 			}
 			start := len(arena)
@@ -287,20 +320,13 @@ func (c *Collection) validatePrimaryUniqueBatch() error {
 			if mutation.remove {
 				continue
 			}
-			term, present, termErr := appendOnlineIndexDocumentTerm(
-				canonical[:0], components[:], exact, mutation.value, true,
+			term, present, termErr := appendPrimaryUniqueDocumentTerm(
+				canonical[:0], components[:], exact, mutation.value,
 			)
 			if termErr != nil {
 				return termErr
 			}
 			if !present {
-				continue
-			}
-			containsNull, valid := storeio.IndexTermKeyContainsNull(term)
-			if !valid {
-				return storeio.ErrPrimaryExactIndexCorrupt
-			}
-			if containsNull {
 				continue
 			}
 			start := len(arena)
@@ -399,21 +425,14 @@ func validatePrimaryBulkUnique(
 		termArena = termArena[:0]
 		seen := make(map[string]struct{}, len(records))
 		for i := range records {
-			term, present, termErr := appendOnlineIndexDocumentTerm(
+			term, present, termErr := appendPrimaryUniqueDocumentTerm(
 				canonical[:0], components[:], exact,
-				byteview.Bytes(records[i].Value), true,
+				byteview.Bytes(records[i].Value),
 			)
 			if termErr != nil {
 				return termErr
 			}
 			if !present {
-				continue
-			}
-			containsNull, valid := storeio.IndexTermKeyContainsNull(term)
-			if !valid {
-				return storeio.ErrPrimaryExactIndexCorrupt
-			}
-			if containsNull {
 				continue
 			}
 			if _, exists := seen[string(term)]; exists {

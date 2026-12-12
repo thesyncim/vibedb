@@ -546,13 +546,14 @@ func heapPredicateBufferUpperBound(p *compiledPredicate) int64 {
 	if p == nil {
 		return 0
 	}
-	// Two buffers per node cover its leaf result and a parent merge. Membership
-	// may perform one probe and one union per exact needle.
+	// Two buffers per node cover its leaf result and a parent merge.
+	// Membership multi-probe (single-column or compound IN) reuses a constant
+	// 3-buffer ping-pong (acc, probe, merge) plus a parent merge buffer,
+	// avoiding O(k) mask-buffer growth for large IN lists.
 	total := int64(2)
-	total = saturatedBytes(
-		total,
-		saturatedProduct(int64(len(p.needles)), 2),
-	)
+	if p.kind == predIn || p.kind == predInBound || p.kind == predSQLInBound {
+		total = 4
+	}
 	for _, child := range p.kids {
 		total = saturatedBytes(total, heapPredicateBufferUpperBound(child))
 	}

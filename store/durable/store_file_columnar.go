@@ -80,6 +80,9 @@ func (s *Snapshot) ScanColumnarInto(
 	if s.state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return nil
 	}
+	if gen := s.state.root.Generation; gen != 0 && s.collection.nonColumnarGen.Load() == gen {
+		return ErrColumnarLeafMismatch
+	}
 	return s.collection.scanColumnarAtState(s.state, cols, dst, fn)
 }
 
@@ -103,6 +106,9 @@ func (s *Snapshot) ScanColumnarParallel(
 	}
 	if s.state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return nil
+	}
+	if gen := s.state.root.Generation; gen != 0 && s.collection.nonColumnarGen.Load() == gen {
+		return ErrColumnarLeafMismatch
 	}
 	if workers <= 1 {
 		dst := columnbatch.GetBatch()
@@ -162,9 +168,11 @@ func (s *Snapshot) ScanColumnarParallel(
 	}
 	decodeAt := func(idx int, dst *columnbatch.Batch, cb func(*columnbatch.Batch) error) error {
 		if useRouter {
-			return c.decodeColumnarResidentRoute(router, residentRoutes[idx], cols, dst, cb)
+			_, err := c.decodeColumnarResidentRoute(router, residentRoutes[idx], cols, dst, cb)
+			return err
 		}
-		return c.decodeColumnarLeafRoute(catalogRoutes[idx], cols, dst, cb)
+		_, err := c.decodeColumnarLeafRoute(catalogRoutes[idx], cols, dst, cb)
+		return err
 	}
 	if totalRoutes == 1 {
 		dst := columnbatch.GetBatch()
@@ -233,10 +241,10 @@ func (c *Collection) decodeColumnarResidentRoute(
 	cols []int,
 	dst *columnbatch.Batch,
 	fn func(*columnbatch.Batch) error,
-) error {
+) (bool, error) {
 	lease, err := router.AcquireLeaf(c.cache, route)
 	if err != nil {
-		return err
+		return false, err
 	}
 	return c.decodeColumnarLeafLease(&lease, route.Bucket, cols, dst, fn)
 }
@@ -246,10 +254,10 @@ func (c *Collection) decodeColumnarLeafRoute(
 	cols []int,
 	dst *columnbatch.Batch,
 	fn func(*columnbatch.Batch) error,
-) error {
+) (bool, error) {
 	lease, err := c.cache.Acquire(route.Ref)
 	if err != nil {
-		return err
+		return false, err
 	}
 	return c.decodeColumnarLeafLease(&lease, route.Bucket, cols, dst, fn)
 }
@@ -260,7 +268,7 @@ func (c *Collection) decodeColumnarLeafLease(
 	cols []int,
 	dst *columnbatch.Batch,
 	fn func(*columnbatch.Batch) error,
-) error {
+) (bool, error) {
 	payload := lease.Payload()
 	cls := storeio.PrimaryLeafClassPayload(payload)
 	if cls == storeio.CommonPrimaryLeafCompact {
@@ -269,34 +277,34 @@ func (c *Collection) decodeColumnarLeafLease(
 		)
 		lease.Release()
 		if !ok {
-			return storeio.ErrCommonPrimaryLeafCorrupt
+			return false, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		if stripe.Len() == 0 {
-			return nil
+			return false, nil
 		}
-		return ErrColumnarLeafMismatch
+		return false, ErrColumnarLeafMismatch
 	}
 	if cls != storeio.CommonPrimaryLeafColumnar {
 		lease.Release()
-		return storeio.ErrCommonPrimaryLeafCorrupt
+		return false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
 		lease.Header(), payload, c.storeID, bucket,
 	)
 	if !ok {
 		lease.Release()
-		return storeio.ErrCommonPrimaryLeafCorrupt
+		return false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	if view.Len() == 0 {
 		lease.Release()
-		return nil
+		return false, nil
 	}
 	err := view.DecodeProjectedInto(dst, cols)
 	lease.Release()
 	if err != nil {
-		return err
+		return false, err
 	}
-	return fn(dst)
+	return true, fn(dst)
 }
 
 func (c *Collection) scanColumnarAtState(
@@ -305,12 +313,16 @@ func (c *Collection) scanColumnarAtState(
 	dst *columnbatch.Batch,
 	fn func(*columnbatch.Batch) error,
 ) error {
+	if gen := state.root.Generation; gen != 0 && c.nonColumnarGen.Load() == gen {
+		return ErrColumnarLeafMismatch
+	}
 	catBounds := storeio.GlobalTabletCatalogBounds{
 		StoreID:                c.storeID,
 		SelectedRootGeneration: state.root.Generation,
 		FileEnd:                state.fileEnd,
 		NextLogicalID:          state.root.NextLogicalID,
 	}
+	sawColumnar := false
 	if router := c.primaryRouter.Load(); router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
 		n := router.Len()
 		for rank := 0; rank < n; rank++ {
@@ -319,7 +331,14 @@ func (c *Collection) scanColumnarAtState(
 				return storeio.ErrSegmentedTabletRouterCorrupt
 			}
 			if route.Ref.Generation <= state.root.Generation {
-				if err := c.decodeColumnarResidentRoute(router, route, cols, dst, fn); err != nil {
+				emitted, err := c.decodeColumnarResidentRoute(router, route, cols, dst, fn)
+				if emitted {
+					sawColumnar = true
+				}
+				if err != nil {
+					if !sawColumnar && errors.Is(err, ErrColumnarLeafMismatch) && state.root.Generation != 0 {
+						c.nonColumnarGen.Store(state.root.Generation)
+					}
 					return err
 				}
 				continue
@@ -335,15 +354,30 @@ func (c *Collection) scanColumnarAtState(
 			if err != nil {
 				return err
 			}
-			if err := c.decodeColumnarLeafRoute(rootedRoute, cols, dst, fn); err != nil {
+			emitted, err := c.decodeColumnarLeafRoute(rootedRoute, cols, dst, fn)
+			if emitted {
+				sawColumnar = true
+			}
+			if err != nil {
+				if !sawColumnar && errors.Is(err, ErrColumnarLeafMismatch) && state.root.Generation != 0 {
+					c.nonColumnarGen.Store(state.root.Generation)
+				}
 				return err
 			}
 		}
 		return nil
 	}
-	return c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
-		return c.decodeColumnarLeafRoute(route, cols, dst, fn)
+	err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+		emitted, err := c.decodeColumnarLeafRoute(route, cols, dst, fn)
+		if emitted {
+			sawColumnar = true
+		}
+		return err
 	})
+	if !sawColumnar && errors.Is(err, ErrColumnarLeafMismatch) && state.root.Generation != 0 {
+		c.nonColumnarGen.Store(state.root.Generation)
+	}
+	return err
 }
 
 // maxPrimaryCatalogDepth bounds the global tablet catalog hierarchy (Root ->

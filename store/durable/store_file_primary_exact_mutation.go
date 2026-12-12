@@ -1027,55 +1027,55 @@ func (c *Collection) preparePrimaryExactDeltaRaw(
 			var oldTerm, newTerm []byte
 			oldPresent, newPresent := false, false
 			if found {
-				oldPresent = true
+				oldLen := 0
 				for ci := 0; ci < n; ci++ {
 					cSlot := indexCols[indexID][ci]
 					if !oldHas[cSlot] {
-						oldPresent = false
 						break
 					}
 					comp, compOK := primaryExactComponent(oldVals[cSlot])
 					if !compOK {
-						oldPresent = false
 						break
 					}
 					oldComponents[ci] = comp
+					oldLen = ci + 1
 				}
-				if oldPresent {
+				if oldLen > 0 {
 					var keyOK bool
-					oldTerm, keyOK = storeio.AppendIndexTermKey(oldCanonical[:0], oldComponents[:n])
+					oldTerm, keyOK = storeio.AppendIndexTermKey(oldCanonical[:0], oldComponents[:oldLen])
 					if !keyOK {
 						return false, fmt.Errorf(
 							"%w: exact term exceeds ordered-primary bound",
 							ErrPrimaryCutoverUnsupported,
 						)
 					}
+					oldPresent = true
 				}
 			}
 			if !deleting {
-				newPresent = true
+				newLen := 0
 				for ci := 0; ci < n; ci++ {
 					cSlot := indexCols[indexID][ci]
 					if !newHas[cSlot] {
-						newPresent = false
 						break
 					}
 					comp, compOK := primaryExactComponent(newVals[cSlot])
 					if !compOK {
-						newPresent = false
 						break
 					}
 					newComponents[ci] = comp
+					newLen = ci + 1
 				}
-				if newPresent {
+				if newLen > 0 {
 					var keyOK bool
-					newTerm, keyOK = storeio.AppendIndexTermKey(newCanonical[:0], newComponents[:n])
+					newTerm, keyOK = storeio.AppendIndexTermKey(newCanonical[:0], newComponents[:newLen])
 					if !keyOK {
 						return false, fmt.Errorf(
 							"%w: exact term exceeds ordered-primary bound",
 							ErrPrimaryCutoverUnsupported,
 						)
 					}
+					newPresent = true
 				}
 			}
 			if oldPresent && newPresent && bytes.Equal(oldTerm, newTerm) {
