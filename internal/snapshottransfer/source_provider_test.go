@@ -493,9 +493,11 @@ func TestRetainedSourceProviderTerminalizesPermanentExportFailure(t *testing.T) 
 	if _, err = exporter.ExportReplicaMoveSnapshot(context.Background(), request); !errors.Is(err, ErrStaleFence) {
 		t.Fatalf("permanent export error=%v, want ErrStaleFence", err)
 	}
-	pin := provider.pins[request]
-	if pin == nil || pin.snapshot != nil || !errors.Is(pin.terminalErr, ErrStaleFence) || pin.busy {
-		t.Fatalf("permanent failure did not close cut and retain terminal request: %+v", pin)
+	if pin := provider.pins[request]; pin != nil || len(provider.pins) != 0 {
+		t.Fatalf("permanent failure retained live pin slot: pin=%+v len=%d", pin, len(provider.pins))
+	}
+	if terminalErr := provider.failedPins[request]; !errors.Is(terminalErr, ErrStaleFence) {
+		t.Fatalf("permanent failure did not record terminal tombstone: %v", terminalErr)
 	}
 	if metrics := budget.Metrics(); metrics.Active != 0 || metrics.BufferUsedBytes != 0 {
 		t.Fatalf("permanent failure retained budget credits: %+v", metrics)
@@ -506,6 +508,240 @@ func TestRetainedSourceProviderTerminalizesPermanentExportFailure(t *testing.T) 
 	if source.calls != 1 {
 		t.Fatalf("exact retry minted another source cut: calls=%d", source.calls)
 	}
+}
+
+func TestRetainedSourceProviderPermanentFailuresNeverWedgeMaxConcurrent(t *testing.T) {
+	t.Run("pin-time-stale-fence", func(t *testing.T) {
+		cut, machine, fixture := sourceExportFixtureWithMachine(t, sourceExportLimits())
+		if err := cut.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Advance membership version on the donor so requests for the older
+		// ReplicaSetVersion hit the pin-time ErrStaleFence branch (failExportPin
+		// directly inside PinSourceExport, without a returned plan.Release).
+		baseCut, err := machine.Snapshot("docs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer baseCut.Close()
+		fixture.ExpectedFence = baseCut.Fence()
+		// Make requests ask for a stale target member that is not in learners,
+		// so PinSourceExport hits the exact failExportPin branch at line 388.
+		root := t.TempDir()
+		node := rafttransport.NodeID{61}
+		freshCuts := 0
+		providerCut := sourceArtifactCutFunc(func() (*replicatedstate.ReadSnapshot, error) {
+			freshCuts++
+			return machine.Snapshot("docs")
+		})
+		options := retainedSourceOptions(fixture, root, filepath.Join(root, "artifacts"), node, providerCut)
+		options.DynamicTarget = true
+		options.TargetMember = 0
+		options.TargetStore = [16]byte{}
+		options.TargetIncarnation = 0
+		options.MaxConcurrent = 2
+		provider, err := OpenRetainedSourceExportProvider(options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer provider.Close()
+
+		const failures = 7 // MaxConcurrent (2) + 5
+		failedRequests := make([]SourceControlRequest, 0, failures)
+		for i := range failures {
+			req := retainedSourceRequest(fixture, node)
+			req.Operation[0] = byte(i + 1)
+			req.Step[0] = byte(i + 1)
+			req.TargetMember = 99 // not a learner in ConfState -> ErrStaleFence in PinSourceExport
+			_, pinErr := provider.PinSourceExport(context.Background(), req)
+			if !errors.Is(pinErr, ErrStaleFence) {
+				t.Fatalf("failure %d: err=%v, want ErrStaleFence (must not wedge with ErrBound)", i, pinErr)
+			}
+			if errors.Is(pinErr, ErrBound) {
+				t.Fatalf("failure %d wedged with ErrBound: %v", i, pinErr)
+			}
+			if len(provider.pins) != 0 {
+				t.Fatalf("failure %d leaked live pin slot: len(pins)=%d", i, len(provider.pins))
+			}
+			failedRequests = append(failedRequests, req)
+		}
+		cutsAfterFailures := freshCuts
+		// Every previously failed request must still return its terminal ErrStaleFence
+		// without minting a new snapshot cut or leaking a live slot.
+		for i, req := range failedRequests {
+			_, retryErr := provider.PinSourceExport(context.Background(), req)
+			if !errors.Is(retryErr, ErrStaleFence) {
+				t.Fatalf("retry %d: err=%v, want ErrStaleFence", i, retryErr)
+			}
+		}
+		if freshCuts != cutsAfterFailures {
+			t.Fatalf("retries minted fresh cuts: got=%d want=%d", freshCuts, cutsAfterFailures)
+		}
+
+		// Subsequent valid export must succeed cleanly with zero ErrBound.
+		validReq := retainedSourceRequest(fixture, node)
+		validReq.Operation[0] = 200
+		validReq.Step[0] = 200
+		descriptor, exportErr := (PinnedSourceControlExporter{Provider: provider}).
+			ExportReplicaMoveSnapshot(context.Background(), validReq)
+		if exportErr != nil || !descriptorMatchesSourceRequest(descriptor, validReq) {
+			t.Fatalf("valid export after %d permanent failures failed: descriptor=%+v err=%v", failures, descriptor, exportErr)
+		}
+		if len(provider.pins) != 0 {
+			t.Fatalf("completed export retained live pin: len(pins)=%d", len(provider.pins))
+		}
+	})
+
+	t.Run("finalize-time-permanent-failure", func(t *testing.T) {
+		cut, machine, fixture := sourceExportFixtureWithMachine(t, sourceExportLimits())
+		if err := cut.Close(); err != nil {
+			t.Fatal(err)
+		}
+		root := t.TempDir()
+		node := rafttransport.NodeID{62}
+		cuts := 0
+		providerCut := sourceArtifactCutFunc(func() (*replicatedstate.ReadSnapshot, error) {
+			cuts++
+			return machine.Snapshot("docs")
+		})
+		options := retainedSourceOptions(fixture, root, filepath.Join(root, "artifacts"), node, providerCut)
+		options.MaxConcurrent = 2
+		config := transferBudgetConfig(2, 1<<30, MinChunkBytes)
+		config.BufferBytes = 4 * MinChunkBytes
+		budget, err := migrationbudget.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options.Budget = budget
+		provider, err := OpenRetainedSourceExportProvider(options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer provider.Close()
+
+		const failures = 7 // MaxConcurrent (2) + 5
+		staleExporter := PinnedSourceControlExporter{Provider: staleFenceSourcePlanProvider{provider}}
+		failedRequests := make([]SourceControlRequest, 0, failures)
+		for i := range failures {
+			req := retainedSourceRequest(fixture, node)
+			req.Operation[0] = byte(i + 1)
+			req.Step[0] = byte(i + 1)
+			_, failErr := staleExporter.ExportReplicaMoveSnapshot(context.Background(), req)
+			if !errors.Is(failErr, ErrStaleFence) || errors.Is(failErr, ErrBound) {
+				t.Fatalf("finalize failure %d: err=%v, want ErrStaleFence", i, failErr)
+			}
+			if len(provider.pins) != 0 {
+				t.Fatalf("finalize failure %d retained live pin: len(pins)=%d", i, len(provider.pins))
+			}
+			failedRequests = append(failedRequests, req)
+		}
+		if metrics := budget.Metrics(); metrics.Active != 0 || metrics.BufferUsedBytes != 0 {
+			t.Fatalf("permanent failures leaked budget credits: %+v", metrics)
+		}
+		cutsBeforeRetries := cuts
+		for i, req := range failedRequests {
+			if _, retryErr := staleExporter.ExportReplicaMoveSnapshot(context.Background(), req); !errors.Is(retryErr, ErrStaleFence) {
+				t.Fatalf("retry %d: err=%v, want ErrStaleFence", i, retryErr)
+			}
+		}
+		if cuts != cutsBeforeRetries {
+			t.Fatalf("retries minted fresh cuts: got=%d want=%d", cuts, cutsBeforeRetries)
+		}
+
+		// Subsequent valid export succeeds without ErrBound.
+		validReq := retainedSourceRequest(fixture, node)
+		validReq.Operation[0] = 201
+		validReq.Step[0] = 201
+		descriptor, exportErr := (PinnedSourceControlExporter{Provider: provider}).
+			ExportReplicaMoveSnapshot(context.Background(), validReq)
+		if exportErr != nil || !descriptorMatchesSourceRequest(descriptor, validReq) {
+			t.Fatalf("valid export after finalize failures: descriptor=%+v err=%v", descriptor, exportErr)
+		}
+		if metrics := budget.Metrics(); metrics.Active != 0 || metrics.BufferUsedBytes != 0 {
+			t.Fatalf("completed export leaked budget credits: %+v", metrics)
+		}
+	})
+}
+
+func TestRetainedSourceProviderFailedPinTombstoneRingIsBounded(t *testing.T) {
+	cut, machine, fixture := sourceExportFixtureWithMachine(t, sourceExportLimits())
+	if err := cut.Close(); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	node := rafttransport.NodeID{63}
+	cuts := 0
+	providerCut := sourceArtifactCutFunc(func() (*replicatedstate.ReadSnapshot, error) {
+		cuts++
+		return machine.Snapshot("docs")
+	})
+	options := retainedSourceOptions(fixture, root, filepath.Join(root, "artifacts"), node, providerCut)
+	options.DynamicTarget = true
+	options.TargetMember = 0
+	options.TargetStore = [16]byte{}
+	options.TargetIncarnation = 0
+	options.MaxConcurrent = 1
+	provider, err := OpenRetainedSourceExportProvider(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Close()
+
+	const extra = 12
+	total := maxFailedExportPinTombstones + extra
+	requests := make([]SourceControlRequest, 0, total)
+	for i := range total {
+		req := retainedSourceRequest(fixture, node)
+		req.Operation[0] = byte(i + 1)
+		req.Operation[1] = byte((i + 1) >> 8)
+		req.Step[0] = byte(i + 1)
+		req.TargetMember = 99 // stale -> ErrStaleFence
+		_, pinErr := provider.PinSourceExport(context.Background(), req)
+		if !errors.Is(pinErr, ErrStaleFence) {
+			t.Fatalf("request %d err=%v, want ErrStaleFence", i, pinErr)
+		}
+		if len(provider.pins) != 0 {
+			t.Fatalf("request %d leaked live pin: len=%d", i, len(provider.pins))
+		}
+		if len(provider.failedPins) > maxFailedExportPinTombstones {
+			t.Fatalf("failedPins exceeded bound: %d > %d", len(provider.failedPins), maxFailedExportPinTombstones)
+		}
+		requests = append(requests, req)
+	}
+	if len(provider.failedPins) != maxFailedExportPinTombstones {
+		t.Fatalf("failedPins len=%d, want %d", len(provider.failedPins), maxFailedExportPinTombstones)
+	}
+	// Oldest `extra` entries were evicted in FIFO order.
+	for i := range extra {
+		if _, exists := provider.failedPins[requests[i]]; exists {
+			t.Fatalf("oldest tombstone %d was not evicted", i)
+		}
+	}
+	// Newest `maxFailedExportPinTombstones` entries are still cached and return
+	// ErrStaleFence without taking a new snapshot cut.
+	cutsBeforeRetries := cuts
+	for i := extra; i < total; i++ {
+		if _, retryErr := provider.PinSourceExport(context.Background(), requests[i]); !errors.Is(retryErr, ErrStaleFence) {
+			t.Fatalf("retained tombstone %d retry err=%v, want ErrStaleFence", i, retryErr)
+		}
+	}
+	if cuts != cutsBeforeRetries {
+		t.Fatalf("retained tombstone retries took new cuts: got=%d want=%d", cuts, cutsBeforeRetries)
+	}
+	// Valid export still succeeds with MaxConcurrent=1!
+	validReq := retainedSourceRequest(fixture, node)
+	validReq.Operation[2] = 0xff
+	validReq.Step[2] = 0xff
+	if descriptor, exportErr := (PinnedSourceControlExporter{Provider: provider}).
+		ExportReplicaMoveSnapshot(context.Background(), validReq); exportErr != nil || !descriptorMatchesSourceRequest(descriptor, validReq) {
+		t.Fatalf("valid export after ring saturation: descriptor=%+v err=%v", descriptor, exportErr)
+	}
+}
+
+type sourceArtifactCutFunc func() (*replicatedstate.ReadSnapshot, error)
+
+func (fn sourceArtifactCutFunc) SnapshotArtifactCut() (*replicatedstate.ReadSnapshot, error) {
+	return fn()
 }
 
 func TestRetainedSourceProviderReservesBothWorkspacesAtomically(t *testing.T) {

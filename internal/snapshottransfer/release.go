@@ -64,13 +64,13 @@ func (r *Repository) ReleasePublished(q ArtifactReleaseRequest) error {
 	if rec.descriptor != d {
 		return ErrStaleFence
 	}
-	if rec.finishing {
+	if rec.finishing || rec.appending {
 		return ErrArtifactBusy
 	}
 	if !rec.complete {
 		return ErrStaleFence
 	}
-	if rec.readers != 0 {
+	if rec.readers.Load() != 0 {
 		return ErrArtifactBusy
 	}
 	if rec.file != nil {
@@ -149,11 +149,17 @@ func (r *Repository) AbandonArtifact(w ArtifactAbandonmentWitness) (uint64, erro
 	if rec.descriptor != d {
 		return 0, ErrStaleFence
 	}
-	if rec.finishing {
+	if rec.finishing || rec.appending {
 		return 0, ErrArtifactBusy
 	}
-	if rec.readers != 0 {
+	if rec.readers.Load() != 0 {
 		return 0, ErrArtifactBusy
+	}
+	if rec.stageFile != nil {
+		if err := rec.stageFile.Close(); err != nil {
+			return 0, err
+		}
+		rec.stageFile = nil
 	}
 	if rec.file != nil {
 		if err := rec.file.Close(); err != nil {
