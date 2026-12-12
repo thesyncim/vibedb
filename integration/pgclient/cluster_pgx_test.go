@@ -265,24 +265,53 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	}
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 1)
 
-	// The cluster takes no row locks, so FOR UPDATE is refused with 0A000 both
-	// standalone and inside a block; inside BEGIN the block fails, nothing
-	// commits, and the next statement reports 25P02 until ROLLBACK.
-	_, err = conn.Exec(ctx, `SELECT id FROM accounts WHERE id = $1 FOR UPDATE`, "acct-0")
-	expectCode(t, "standalone FOR UPDATE", "0A000", err)
+	// 0A000 inside BEGIN: the block fails, nothing commits, and the next
+	// statement reports 25P02 until ROLLBACK. FOR UPDATE with DISTINCT is
+	// permanently refused with 0A000 per PostgreSQL semantics.
 	tx, err = conn.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	mustTxExec(t, ctx, tx, `INSERT INTO ledger (id, account, amount) VALUES ($1, $2, $3)`, "entry-3", "acct-1", int64(7))
-	_, err = tx.Exec(ctx, `SELECT id FROM accounts WHERE id = $1 FOR UPDATE`, "acct-0")
-	expectCode(t, "FOR UPDATE inside BEGIN", "0A000", err)
+	_, err = tx.Exec(ctx, `SELECT DISTINCT id FROM accounts FOR UPDATE`)
+	expectCode(t, "FOR UPDATE with DISTINCT inside BEGIN", "0A000", err)
 	_, err = tx.Exec(ctx, `SELECT 1 FROM accounts`)
 	expectCode(t, "statement after a refused one", "25P02", err)
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 1)
+
+	// Distributed pessimistic row locks: FOR UPDATE / NOWAIT / SKIP LOCKED work
+	// both standalone and inside interactive transactions across cluster connections.
+	var lockedID string
+	if err := conn.QueryRow(ctx, `SELECT id FROM accounts WHERE id = $1 FOR UPDATE`, "acct-0").Scan(&lockedID); err != nil || lockedID != `"acct-0"` {
+		t.Fatalf("standalone FOR UPDATE: id=%q err=%v", lockedID, err)
+	}
+	tx, err = conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.QueryRow(ctx, `SELECT id FROM accounts WHERE id = $1 FOR UPDATE`, "acct-0").Scan(&lockedID); err != nil || lockedID != `"acct-0"` {
+		t.Fatalf("tx FOR UPDATE: id=%q err=%v", lockedID, err)
+	}
+	conn2, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgx connect second session: %v", err)
+	}
+	defer conn2.Close(ctx)
+	_, err = conn2.Exec(ctx, `SELECT id FROM accounts WHERE id = $1 FOR UPDATE NOWAIT`, "acct-0")
+	expectCode(t, "concurrent FOR UPDATE NOWAIT", "55P03", err)
+	var skippedID string
+	if err := conn2.QueryRow(ctx, `SELECT id FROM accounts ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&skippedID); err != nil || skippedID != `"acct-1"` {
+		t.Fatalf("concurrent FOR UPDATE SKIP LOCKED: id=%q err=%v, want \"acct-1\"", skippedID, err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn2.QueryRow(ctx, `SELECT id FROM accounts WHERE id = $1 FOR UPDATE NOWAIT`, "acct-0").Scan(&lockedID); err != nil || lockedID != `"acct-0"` {
+		t.Fatalf("FOR UPDATE NOWAIT after rollback: id=%q err=%v", lockedID, err)
+	}
 
 	// COPY FROM is atomic: a failing row commits nothing, and a load past the
 	// transaction bound is refused with 54000 before anything is written.

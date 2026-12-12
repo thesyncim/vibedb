@@ -1,0 +1,1345 @@
+package distributedtxn
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/hlc"
+)
+
+var (
+	// ErrRowLocked is returned when a row lock cannot be acquired (NOWAIT or lock_timeout).
+	ErrRowLocked = errors.New("distributed transaction row locked")
+
+	// ErrDeadlockDetected is returned when Wait-Die or local cycle detection aborts a
+	// lock acquisition to prevent a distributed deadlock (SQLSTATE 40P01).
+	ErrDeadlockDetected = errors.New("distributed transaction deadlock detected")
+)
+
+// RowLockStrength classifies SQL row-level lock modes.
+type RowLockStrength uint8
+
+const (
+	RowLockStrengthNone        RowLockStrength = 0
+	RowLockStrengthKeyShare    RowLockStrength = 1
+	RowLockStrengthShare       RowLockStrength = 2
+	RowLockStrengthNoKeyUpdate RowLockStrength = 3
+	RowLockStrengthUpdate      RowLockStrength = 4
+)
+
+// IsExclusive reports whether the lock strength conflicts with other writers and shared locks.
+func (s RowLockStrength) IsExclusive() bool {
+	return s == RowLockStrengthNoKeyUpdate || s == RowLockStrengthUpdate
+}
+
+// RowLockWaitMode controls contention behavior during lock acquisition.
+type RowLockWaitMode uint8
+
+const (
+	RowLockWaitBlock      RowLockWaitMode = 0
+	RowLockWaitNoWait     RowLockWaitMode = 1
+	RowLockWaitSkipLocked RowLockWaitMode = 2
+)
+
+// DefaultRowLockLeaseTTL is the default shard-leader lock lease duration.
+const DefaultRowLockLeaseTTL = 30 * time.Second
+
+// RowLockAcquireRequest describes one shard-group lock acquisition batch.
+type RowLockAcquireRequest struct {
+	Keys          [][]byte
+	Strength      RowLockStrength
+	WaitMode      RowLockWaitMode
+	HasPriorLocks bool
+	LeaseTTL      time.Duration
+	WaitTimeout   time.Duration
+}
+
+// RowLockResult reports the outcome of a shard-group row-lock RPC.
+type RowLockResult struct {
+	OwnerActive   bool
+	Term          uint64
+	KeyCount      int
+	AcquiredCount int
+	AcquiredMask  []byte
+}
+
+// Acquired reports whether request key index i was acquired or verified.
+func (r RowLockResult) Acquired(i int) bool {
+	if i < 0 || i >= r.KeyCount {
+		return false
+	}
+	byteIdx := i >> 3
+	if byteIdx >= len(r.AcquiredMask) {
+		return false
+	}
+	return r.AcquiredMask[byteIdx]&(1<<(uint(i)&7)) != 0
+}
+
+// ParticipantRowLocker is an optional ParticipantStore extension implemented by
+// shard participant backends that support distributed pessimistic row locks.
+type ParticipantRowLocker interface {
+	AcquireRowLocks(ctx context.Context, groupID uint64, txnID uint64, ownerTS hlc.Timestamp, req RowLockAcquireRequest) (RowLockResult, error)
+	ReleaseRowLocks(ctx context.Context, groupID uint64, txnID uint64, keys [][]byte) error
+	RenewRowLocks(ctx context.Context, groupID uint64, txnID uint64, leaseTTL time.Duration) (bool, error)
+	VerifyRowLocks(ctx context.Context, groupID uint64, txnID uint64, keys [][]byte) (RowLockResult, error)
+}
+
+type stagedRowLock struct {
+	key      arenaSpan
+	strength RowLockStrength
+	active   bool
+}
+
+type lockLogEntry struct {
+	groupIdx     int
+	lockIdx      int
+	existed      bool
+	prevStrength RowLockStrength
+}
+
+func (ws *txnWorkspace) findLock(g *txnGroupState, key []byte) int {
+	if g.lockMap != nil {
+		if idx, ok := g.lockMap[string(key)]; ok {
+			return idx
+		}
+		return -1
+	}
+	for i := range g.locks {
+		if g.locks[i].active && bytes.Equal(ws.slice(g.locks[i].key), key) {
+			return i
+		}
+	}
+	return -1
+}
+
+// HasRowLocks reports whether this transaction currently holds any active row locks.
+func (t *InteractiveTxn) HasRowLocks() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	has := t.lockKeys > 0
+	t.mu.Unlock()
+	return has
+}
+
+// LockLogLen returns the current length of the transaction's row-lock undo log,
+// allowing callers to release newly acquired locks if a statement re-evaluation
+// drops candidate rows without disturbing locks acquired by earlier statements.
+func (t *InteractiveTxn) LockLogLen() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	n := 0
+	if t.ws != nil {
+		n = len(t.ws.lockLog)
+	}
+	t.mu.Unlock()
+	return n
+}
+
+// LockedGroups returns a sorted slice of shard group IDs where this transaction
+// currently holds at least one row lock.
+func (t *InteractiveTxn) LockedGroups() []uint64 {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	groups := t.collectLockedGroupsLocked(nil)
+	t.mu.Unlock()
+	return groups
+}
+
+func (t *InteractiveTxn) collectLockedGroupsLocked(dst []uint64) []uint64 {
+	if t.ws == nil || t.lockKeys == 0 {
+		return dst
+	}
+	for i := range t.ws.groups {
+		if t.ws.groups[i].activeLocks > 0 {
+			dst = append(dst, t.ws.groups[i].groupID)
+		}
+	}
+	if len(dst) > 1 {
+		slices.Sort(dst)
+	}
+	return dst
+}
+
+// AcquireRowLocks acquires pessimistic row locks on keys in groupID for this transaction.
+// Locks are recorded in the transaction's lock log so ROLLBACK TO SAVEPOINT, ROLLBACK,
+// COMMIT, and coordinator reaping all release locks cleanly without leaks.
+func (t *InteractiveTxn) AcquireRowLocks(
+	ctx context.Context,
+	groupID uint64,
+	keys [][]byte,
+	strength RowLockStrength,
+	waitMode RowLockWaitMode,
+	waitTimeout time.Duration,
+) (RowLockResult, error) {
+	if err := ctx.Err(); err != nil {
+		return RowLockResult{}, err
+	}
+	if len(keys) == 0 {
+		return RowLockResult{OwnerActive: true}, nil
+	}
+	locker, ok := t.coord.cfg.Participants.(ParticipantRowLocker)
+	if !ok {
+		return RowLockResult{}, errors.New("participant store does not support distributed row locks")
+	}
+
+	t.mu.Lock()
+	if err := t.checkActiveLocked(); err != nil {
+		t.mu.Unlock()
+		return RowLockResult{}, err
+	}
+	t.touchActivityLocked()
+	txnID := t.id
+	ownerTS := t.readCut.ReadTS
+	hasPriorLocks := t.lockKeys > 0
+	t.mu.Unlock()
+
+	res, err := locker.AcquireRowLocks(ctx, groupID, txnID, ownerTS, RowLockAcquireRequest{
+		Keys:          keys,
+		Strength:      strength,
+		WaitMode:      waitMode,
+		HasPriorLocks: hasPriorLocks,
+		LeaseTTL:      DefaultRowLockLeaseTTL,
+		WaitTimeout:   waitTimeout,
+	})
+	if err != nil {
+		return RowLockResult{}, err
+	}
+	if res.AcquiredCount == 0 {
+		return res, nil
+	}
+
+	t.mu.Lock()
+	if activeErr := t.checkActiveLocked(); activeErr != nil {
+		t.mu.Unlock()
+		// Transaction closed or expired while waiting for locks; immediately release.
+		toRelease := make([][]byte, 0, res.AcquiredCount)
+		for i, k := range keys {
+			if res.Acquired(i) {
+				toRelease = append(toRelease, k)
+			}
+		}
+		if len(toRelease) > 0 {
+			_ = locker.ReleaseRowLocks(context.WithoutCancel(ctx), groupID, txnID, toRelease)
+		}
+		return RowLockResult{}, activeErr
+	}
+	t.touchActivityLocked()
+	ws := t.ensureWorkspaceLocked()
+	gidx := ws.getOrCreateGroup(groupID)
+	g := &ws.groups[gidx]
+	for i, key := range keys {
+		if !res.Acquired(i) {
+			continue
+		}
+		lidx := ws.findLock(g, key)
+		if lidx >= 0 {
+			prev := g.locks[lidx].strength
+			if strength > prev {
+				g.locks[lidx].strength = strength
+				ws.lockLog = append(ws.lockLog, lockLogEntry{
+					groupIdx:     gidx,
+					lockIdx:      lidx,
+					existed:      true,
+					prevStrength: prev,
+				})
+			}
+			continue
+		}
+		if err := t.ensureArenaRoomLocked(int64(len(key))); err != nil {
+			t.mu.Unlock()
+			return res, err
+		}
+		span := ws.appendBytes(key)
+		lidx = len(g.locks)
+		g.locks = append(g.locks, stagedRowLock{
+			key:      span,
+			strength: strength,
+			active:   true,
+		})
+		g.activeLocks++
+		t.lockKeys++
+		if g.lockMap != nil {
+			g.lockMap[string(key)] = lidx
+		} else if len(g.locks) > txnGroupLinearThreshold {
+			g.lockMap = make(map[string]int, len(g.locks)*2)
+			for j := range g.locks {
+				if g.locks[j].active {
+					g.lockMap[string(ws.slice(g.locks[j].key))] = j
+				}
+			}
+		}
+		ws.lockLog = append(ws.lockLog, lockLogEntry{
+			groupIdx: gidx,
+			lockIdx:  lidx,
+			existed:  false,
+		})
+	}
+	t.mu.Unlock()
+	return res, nil
+}
+
+// ReleaseRowLocksSince releases specific keys in groupID ONLY if they were newly
+// acquired after sinceLockLogLen (preserving any lock already held by an earlier
+// statement in this transaction).
+func (t *InteractiveTxn) ReleaseRowLocksSince(ctx context.Context, sinceLockLogLen int, groupID uint64, keys [][]byte) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	locker, ok := t.coord.cfg.Participants.(ParticipantRowLocker)
+	if !ok {
+		return nil
+	}
+	keySet := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		keySet[string(k)] = struct{}{}
+	}
+
+	t.mu.Lock()
+	if err := t.checkActiveLocked(); err != nil {
+		t.mu.Unlock()
+		return err
+	}
+	if t.ws == nil || sinceLockLogLen < 0 || sinceLockLogLen >= len(t.ws.lockLog) {
+		t.mu.Unlock()
+		return nil
+	}
+	ws := t.ws
+	gidx := ws.findGroup(groupID)
+	if gidx < 0 {
+		t.mu.Unlock()
+		return nil
+	}
+	g := &ws.groups[gidx]
+	txnID := t.id
+
+	var toRelease [][]byte
+	for i := len(ws.lockLog) - 1; i >= sinceLockLogLen; i-- {
+		entry := ws.lockLog[i]
+		if entry.groupIdx != gidx || entry.existed {
+			continue
+		}
+		if entry.lockIdx < 0 || entry.lockIdx >= len(g.locks) || !g.locks[entry.lockIdx].active {
+			continue
+		}
+		kBytes := ws.slice(g.locks[entry.lockIdx].key)
+		if _, match := keySet[string(kBytes)]; !match {
+			continue
+		}
+		toRelease = append(toRelease, bytes.Clone(kBytes))
+		if g.lockMap != nil {
+			delete(g.lockMap, string(kBytes))
+		}
+		g.locks[entry.lockIdx].active = false
+		g.activeLocks--
+		t.lockKeys--
+	}
+	t.mu.Unlock()
+
+	if len(toRelease) == 0 {
+		return nil
+	}
+	return locker.ReleaseRowLocks(context.WithoutCancel(ctx), groupID, txnID, toRelease)
+}
+
+// RenewRowLocks refreshes row-lock leases across all shard groups currently locked
+// by this transaction. Returns false if any locked shard reports the lease was lost.
+func (t *InteractiveTxn) RenewRowLocks(ctx context.Context, leaseTTL time.Duration) (bool, error) {
+	if t == nil {
+		return true, nil
+	}
+	locker, ok := t.coord.cfg.Participants.(ParticipantRowLocker)
+	if !ok {
+		return true, nil
+	}
+	t.mu.Lock()
+	if txnLifecycleState(t.state.Load()) != txnActive || t.lockKeys == 0 {
+		t.mu.Unlock()
+		return true, nil
+	}
+	txnID := t.id
+	groups := t.collectLockedGroupsLocked(nil)
+	t.mu.Unlock()
+
+	if len(groups) == 0 {
+		return true, nil
+	}
+	allActive := true
+	for _, gid := range groups {
+		active, err := locker.RenewRowLocks(ctx, gid, txnID, leaseTTL)
+		if err != nil {
+			return false, err
+		}
+		if !active {
+			allActive = false
+		}
+	}
+	return allActive, nil
+}
+
+// VerifyRowLocks verifies that all currently locked keys across every locked shard
+// group remain actively held by this transaction on each shard leader.
+func (t *InteractiveTxn) VerifyRowLocks(ctx context.Context) (bool, error) {
+	if t == nil {
+		return true, nil
+	}
+	locker, ok := t.coord.cfg.Participants.(ParticipantRowLocker)
+	if !ok {
+		return true, nil
+	}
+	type groupKeys struct {
+		groupID uint64
+		keys    [][]byte
+	}
+	t.mu.Lock()
+	if txnLifecycleState(t.state.Load()) != txnActive || t.lockKeys == 0 || t.ws == nil {
+		t.mu.Unlock()
+		return true, nil
+	}
+	txnID := t.id
+	var checks []groupKeys
+	for i := range t.ws.groups {
+		g := &t.ws.groups[i]
+		if g.activeLocks == 0 {
+			continue
+		}
+		keys := make([][]byte, 0, g.activeLocks)
+		for j := range g.locks {
+			if g.locks[j].active {
+				keys = append(keys, bytes.Clone(t.ws.slice(g.locks[j].key)))
+			}
+		}
+		if len(keys) > 0 {
+			checks = append(checks, groupKeys{groupID: g.groupID, keys: keys})
+		}
+	}
+	t.mu.Unlock()
+
+	for _, chk := range checks {
+		res, err := locker.VerifyRowLocks(ctx, chk.groupID, txnID, chk.keys)
+		if err != nil {
+			return false, err
+		}
+		if !res.OwnerActive || res.AcquiredCount != len(chk.keys) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+type groupReleaseBatch struct {
+	groupID uint64
+	keys    [][]byte
+}
+
+func (t *InteractiveTxn) undoLocksToLocked(targetLen int) []groupReleaseBatch {
+	if t.ws == nil || targetLen >= len(t.ws.lockLog) {
+		return nil
+	}
+	ws := t.ws
+	var byGroup map[uint64][][]byte
+	for i := len(ws.lockLog) - 1; i >= targetLen; i-- {
+		entry := ws.lockLog[i]
+		g := &ws.groups[entry.groupIdx]
+		if entry.lockIdx < 0 || entry.lockIdx >= len(g.locks) {
+			continue
+		}
+		if entry.existed {
+			// Restore pre-savepoint strength locally (do not release key on shard
+			// since an earlier statement before the savepoint still holds it).
+			if g.locks[entry.lockIdx].active {
+				g.locks[entry.lockIdx].strength = entry.prevStrength
+			}
+			continue
+		}
+		if !g.locks[entry.lockIdx].active {
+			continue
+		}
+		kBytes := ws.slice(g.locks[entry.lockIdx].key)
+		if byGroup == nil {
+			byGroup = make(map[uint64][][]byte, 2)
+		}
+		byGroup[g.groupID] = append(byGroup[g.groupID], bytes.Clone(kBytes))
+		if g.lockMap != nil {
+			delete(g.lockMap, string(kBytes))
+		}
+		g.locks[entry.lockIdx].active = false
+		if entry.lockIdx == len(g.locks)-1 {
+			g.locks = g.locks[:entry.lockIdx]
+		}
+		g.activeLocks--
+		t.lockKeys--
+	}
+	ws.lockLog = ws.lockLog[:targetLen]
+	if len(byGroup) == 0 {
+		return nil
+	}
+	batches := make([]groupReleaseBatch, 0, len(byGroup))
+	for gid, keys := range byGroup {
+		batches = append(batches, groupReleaseBatch{groupID: gid, keys: keys})
+	}
+	if len(batches) > 1 {
+		slices.SortFunc(batches, func(a, b groupReleaseBatch) int {
+			switch {
+			case a.groupID < b.groupID:
+				return -1
+			case a.groupID > b.groupID:
+				return 1
+			default:
+				return 0
+			}
+		})
+	}
+	return batches
+}
+
+func (c *InteractiveCoordinator) releaseAllRowLocks(ctx context.Context, groups []uint64, txnID uint64) {
+	if c == nil || len(groups) == 0 || txnID == 0 {
+		return
+	}
+	locker, ok := c.cfg.Participants.(ParticipantRowLocker)
+	if !ok {
+		return
+	}
+	releaseCtx := context.WithoutCancel(ctx)
+	if len(groups) == 1 {
+		_ = locker.ReleaseRowLocks(releaseCtx, groups[0], txnID, nil)
+		return
+	}
+	var wg sync.WaitGroup
+	for _, gid := range groups {
+		wg.Add(1)
+		go func(groupID uint64) {
+			defer wg.Done()
+			_ = locker.ReleaseRowLocks(releaseCtx, groupID, txnID, nil)
+		}(gid)
+	}
+	wg.Wait()
+}
+
+func (c *InteractiveCoordinator) releaseRowLocksNotIn(ctx context.Context, lockedGroups, excludeGroups []uint64, txnID uint64) {
+	if len(lockedGroups) == 0 {
+		return
+	}
+	if len(excludeGroups) == 0 {
+		c.releaseAllRowLocks(ctx, lockedGroups, txnID)
+		return
+	}
+	var remaining []uint64
+	for _, gid := range lockedGroups {
+		if !slices.Contains(excludeGroups, gid) {
+			remaining = append(remaining, gid)
+		}
+	}
+	if len(remaining) > 0 {
+		c.releaseAllRowLocks(ctx, remaining, txnID)
+	}
+}
+
+// --- MemoryParticipantStore implementation of ParticipantRowLocker ---
+
+var _ ParticipantRowLocker = (*MemoryParticipantStore)(nil)
+
+type memRowLockHolder struct {
+	txnID    uint64
+	ownerTS  hlc.Timestamp
+	strength RowLockStrength
+	expires  time.Time
+}
+
+type memRowLockSlot struct {
+	holders []memRowLockHolder
+	waiters []*memRowLockWaiter
+}
+
+type memRowLockWaiter struct {
+	txnID    uint64
+	ownerTS  hlc.Timestamp
+	strength RowLockStrength
+	wake     chan struct{}
+}
+
+type memRowLockTable struct {
+	mu        sync.Mutex
+	active    atomic.Int64
+	slots     map[string]*memRowLockSlot
+	ownerKeys map[uint64]map[string]struct{}
+	waitingOn map[uint64]map[uint64]struct{}
+}
+
+func newMemRowLockTable() *memRowLockTable {
+	return &memRowLockTable{
+		slots:     make(map[string]*memRowLockSlot),
+		ownerKeys: make(map[uint64]map[string]struct{}),
+		waitingOn: make(map[uint64]map[uint64]struct{}),
+	}
+}
+
+func memOwnerOlder(tsA hlc.Timestamp, idA uint64, tsB hlc.Timestamp, idB uint64) bool {
+	if tsA != tsB {
+		return tsA.Less(tsB)
+	}
+	return idA < idB
+}
+
+func (t *memRowLockTable) reapSlotLocked(key string, slot *memRowLockSlot, now time.Time) bool {
+	if slot == nil {
+		return true
+	}
+	n := 0
+	removed := false
+	for _, h := range slot.holders {
+		if !h.expires.IsZero() && !now.Before(h.expires) {
+			if okm := t.ownerKeys[h.txnID]; okm != nil {
+				delete(okm, key)
+				if len(okm) == 0 {
+					delete(t.ownerKeys, h.txnID)
+				}
+			}
+			removed = true
+			continue
+		}
+		slot.holders[n] = h
+		n++
+	}
+	slot.holders = slot.holders[:n]
+	if removed {
+		t.wakeSlotWaitersLocked(slot)
+	}
+	if len(slot.holders) == 0 && len(slot.waiters) == 0 {
+		delete(t.slots, key)
+		t.active.Store(int64(len(t.slots)))
+		return true
+	}
+	return false
+}
+
+func (t *memRowLockTable) wakeSlotWaitersLocked(slot *memRowLockSlot) {
+	for _, w := range slot.waiters {
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (t *memRowLockTable) slotConflictLocked(slot *memRowLockSlot, txnID uint64, strength RowLockStrength) (bool, memRowLockHolder) {
+	if slot == nil || len(slot.holders) == 0 {
+		return false, memRowLockHolder{}
+	}
+	wantExcl := strength.IsExclusive()
+	for _, h := range slot.holders {
+		if h.txnID == txnID {
+			continue
+		}
+		if wantExcl || h.strength.IsExclusive() {
+			return true, h
+		}
+	}
+	return false, memRowLockHolder{}
+}
+
+func (t *memRowLockTable) wouldCycleLocked(waiter uint64, blocker uint64) bool {
+	if waiter == blocker {
+		return true
+	}
+	visited := make(map[uint64]struct{}, 8)
+	stack := []uint64{blocker}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur == waiter {
+			return true
+		}
+		if _, seen := visited[cur]; seen {
+			continue
+		}
+		visited[cur] = struct{}{}
+		for next := range t.waitingOn[cur] {
+			stack = append(stack, next)
+		}
+	}
+	return false
+}
+
+func (t *memRowLockTable) grantKeyLocked(key string, txnID uint64, ownerTS hlc.Timestamp, strength RowLockStrength, expires time.Time) {
+	slot := t.slots[key]
+	if slot == nil {
+		slot = &memRowLockSlot{}
+		t.slots[key] = slot
+	}
+	for i := range slot.holders {
+		if slot.holders[i].txnID == txnID {
+			if strength > slot.holders[i].strength {
+				slot.holders[i].strength = strength
+			}
+			slot.holders[i].expires = expires
+			return
+		}
+	}
+	slot.holders = append(slot.holders, memRowLockHolder{
+		txnID:    txnID,
+		ownerTS:  ownerTS,
+		strength: strength,
+		expires:  expires,
+	})
+	okm := t.ownerKeys[txnID]
+	if okm == nil {
+		okm = make(map[string]struct{}, 4)
+		t.ownerKeys[txnID] = okm
+	}
+	okm[key] = struct{}{}
+	t.active.Store(int64(len(t.slots)))
+}
+
+func (s *MemoryParticipantStore) getOrCreateLockTable(g *memoryGroupStore) *memRowLockTable {
+	g.mu.Lock()
+	if g.locks == nil {
+		g.locks = newMemRowLockTable()
+	}
+	lt := g.locks
+	g.mu.Unlock()
+	return lt
+}
+
+func (s *MemoryParticipantStore) getLockTable(g *memoryGroupStore) *memRowLockTable {
+	g.mu.RLock()
+	lt := g.locks
+	g.mu.RUnlock()
+	return lt
+}
+
+// AcquireRowLocks implements ParticipantRowLocker on MemoryParticipantStore.
+func (s *MemoryParticipantStore) AcquireRowLocks(
+	ctx context.Context,
+	groupID uint64,
+	txnID uint64,
+	ownerTS hlc.Timestamp,
+	req RowLockAcquireRequest,
+) (RowLockResult, error) {
+	if err := ctx.Err(); err != nil {
+		return RowLockResult{}, err
+	}
+	if len(req.Keys) == 0 {
+		return RowLockResult{OwnerActive: true}, nil
+	}
+	leaseTTL := req.LeaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = DefaultRowLockLeaseTTL
+	}
+	g := s.getOrCreateGroup(groupID)
+	lt := s.getOrCreateLockTable(g)
+
+	// Deduplicate and canonicalize keys while preserving original index map.
+	type keyRef struct {
+		key     string
+		origIdx int
+	}
+	refs := make([]keyRef, len(req.Keys))
+	for i, k := range req.Keys {
+		refs[i] = keyRef{key: string(k), origIdx: i}
+	}
+	slices.SortFunc(refs, func(a, b keyRef) int {
+		if a.key < b.key {
+			return -1
+		}
+		if a.key > b.key {
+			return 1
+		}
+		return a.origIdx - b.origIdx
+	})
+	uniqueKeys := make([]string, 0, len(refs))
+	for i := range refs {
+		if i == 0 || refs[i].key != refs[i-1].key {
+			uniqueKeys = append(uniqueKeys, refs[i].key)
+		}
+	}
+
+	bitmapBytes := (len(req.Keys) + 7) / 8
+	bitmap := make([]byte, bitmapBytes)
+
+	if req.WaitMode == RowLockWaitSkipLocked {
+		lt.mu.Lock()
+		now := time.Now()
+		expires := now.Add(leaseTTL)
+		acquiredSet := make(map[string]struct{}, len(uniqueKeys))
+		for _, k := range uniqueKeys {
+			slot := lt.slots[k]
+			lt.reapSlotLocked(k, slot, now)
+			slot = lt.slots[k]
+			conflict, _ := lt.slotConflictLocked(slot, txnID, req.Strength)
+			if conflict {
+				continue
+			}
+			lt.grantKeyLocked(k, txnID, ownerTS, req.Strength, expires)
+			acquiredSet[k] = struct{}{}
+		}
+		lt.mu.Unlock()
+		count := 0
+		for i, k := range req.Keys {
+			if _, ok := acquiredSet[string(k)]; ok {
+				bitmap[i>>3] |= 1 << (uint(i) & 7)
+				count++
+			}
+		}
+		return RowLockResult{
+			OwnerActive:   true,
+			Term:          1,
+			KeyCount:      len(req.Keys),
+			AcquiredCount: count,
+			AcquiredMask:  bitmap,
+		}, nil
+	}
+
+	var deadline time.Time
+	if req.WaitTimeout > 0 {
+		deadline = time.Now().Add(req.WaitTimeout)
+	}
+	if ctxDeadline, ok := ctx.Deadline(); ok && (deadline.IsZero() || ctxDeadline.Before(deadline)) {
+		deadline = ctxDeadline
+	}
+
+	for {
+		lt.mu.Lock()
+		now := time.Now()
+		expires := now.Add(leaseTTL)
+
+		var (
+			conflictKey     string
+			conflictSlot    *memRowLockSlot
+			conflictHolders []memRowLockHolder
+			earliestExpiry  time.Time
+		)
+		for _, k := range uniqueKeys {
+			slot := lt.slots[k]
+			lt.reapSlotLocked(k, slot, now)
+			slot = lt.slots[k]
+			if slot == nil {
+				continue
+			}
+			conflict, _ := lt.slotConflictLocked(slot, txnID, req.Strength)
+			if !conflict {
+				continue
+			}
+			conflictKey = k
+			conflictSlot = slot
+			for _, h := range slot.holders {
+				if h.txnID == txnID {
+					continue
+				}
+				if req.Strength.IsExclusive() || h.strength.IsExclusive() {
+					conflictHolders = append(conflictHolders, h)
+					if !h.expires.IsZero() && (earliestExpiry.IsZero() || h.expires.Before(earliestExpiry)) {
+						earliestExpiry = h.expires
+					}
+				}
+			}
+			break
+		}
+
+		if conflictSlot == nil {
+			for _, k := range uniqueKeys {
+				lt.grantKeyLocked(k, txnID, ownerTS, req.Strength, expires)
+			}
+			lt.mu.Unlock()
+			for i := range req.Keys {
+				bitmap[i>>3] |= 1 << (uint(i) & 7)
+			}
+			return RowLockResult{
+				OwnerActive:   true,
+				Term:          1,
+				KeyCount:      len(req.Keys),
+				AcquiredCount: len(req.Keys),
+				AcquiredMask:  bitmap,
+			}, nil
+		}
+
+		if req.WaitMode == RowLockWaitNoWait {
+			lt.mu.Unlock()
+			return RowLockResult{}, ErrRowLocked
+		}
+
+		// Local cycle check + cross-shard Wait-Die when requester already holds locks.
+		hasPrior := req.HasPriorLocks || len(lt.ownerKeys[txnID]) > 0
+		for _, h := range conflictHolders {
+			if lt.wouldCycleLocked(txnID, h.txnID) {
+				lt.mu.Unlock()
+				return RowLockResult{}, ErrDeadlockDetected
+			}
+			if hasPrior && !memOwnerOlder(ownerTS, txnID, h.ownerTS, h.txnID) {
+				lt.mu.Unlock()
+				return RowLockResult{}, ErrDeadlockDetected
+			}
+		}
+
+		// Register waiter and wait-for edges.
+		w := &memRowLockWaiter{
+			txnID:    txnID,
+			ownerTS:  ownerTS,
+			strength: req.Strength,
+			wake:     make(chan struct{}, 1),
+		}
+		conflictSlot.waiters = append(conflictSlot.waiters, w)
+		edges := lt.waitingOn[txnID]
+		if edges == nil {
+			edges = make(map[uint64]struct{}, len(conflictHolders))
+			lt.waitingOn[txnID] = edges
+		}
+		for _, h := range conflictHolders {
+			edges[h.txnID] = struct{}{}
+		}
+		lt.mu.Unlock()
+
+		waitUntil := deadline
+		if !earliestExpiry.IsZero() && (waitUntil.IsZero() || earliestExpiry.Before(waitUntil)) {
+			waitUntil = earliestExpiry
+		}
+
+		var waitErr error
+		if !waitUntil.IsZero() {
+			rem := time.Until(waitUntil)
+			if rem <= 0 {
+				if !deadline.IsZero() && !time.Now().Before(deadline) {
+					waitErr = ErrRowLocked
+				}
+			} else {
+				timer := time.NewTimer(rem)
+				select {
+				case <-w.wake:
+				case <-ctx.Done():
+					waitErr = ctx.Err()
+				case <-timer.C:
+					if !deadline.IsZero() && !time.Now().Before(deadline) {
+						waitErr = ErrRowLocked
+					}
+				}
+				timer.Stop()
+			}
+		} else {
+			select {
+			case <-w.wake:
+			case <-ctx.Done():
+				waitErr = ctx.Err()
+			}
+		}
+
+		// Cleanup waiter registration.
+		lt.mu.Lock()
+		if curSlot := lt.slots[conflictKey]; curSlot != nil {
+			for i, cand := range curSlot.waiters {
+				if cand == w {
+					curSlot.waiters = append(curSlot.waiters[:i], curSlot.waiters[i+1:]...)
+					break
+				}
+			}
+			if len(curSlot.holders) == 0 && len(curSlot.waiters) == 0 {
+				delete(lt.slots, conflictKey)
+				lt.active.Store(int64(len(lt.slots)))
+			}
+		}
+		delete(lt.waitingOn, txnID)
+		lt.mu.Unlock()
+
+		if waitErr != nil {
+			if errors.Is(waitErr, context.DeadlineExceeded) && ctx.Err() == nil {
+				return RowLockResult{}, ErrRowLocked
+			}
+			return RowLockResult{}, waitErr
+		}
+	}
+}
+
+// ReleaseRowLocks implements ParticipantRowLocker on MemoryParticipantStore.
+func (s *MemoryParticipantStore) ReleaseRowLocks(_ context.Context, groupID uint64, txnID uint64, keys [][]byte) error {
+	g := s.getGroup(groupID)
+	if g == nil {
+		return nil
+	}
+	lt := s.getLockTable(g)
+	if lt == nil || lt.active.Load() == 0 {
+		return nil
+	}
+	lt.mu.Lock()
+	defer lt.mu.Unlock()
+	if len(keys) == 0 {
+		lt.releaseAllLocked(txnID)
+		return nil
+	}
+	okm := lt.ownerKeys[txnID]
+	for _, k := range keys {
+		ks := string(k)
+		slot := lt.slots[ks]
+		if slot != nil {
+			n := 0
+			for _, h := range slot.holders {
+				if h.txnID == txnID {
+					continue
+				}
+				slot.holders[n] = h
+				n++
+			}
+			slot.holders = slot.holders[:n]
+			lt.wakeSlotWaitersLocked(slot)
+			if len(slot.holders) == 0 && len(slot.waiters) == 0 {
+				delete(lt.slots, ks)
+			}
+		}
+		if okm != nil {
+			delete(okm, ks)
+		}
+	}
+	if okm != nil && len(okm) == 0 {
+		delete(lt.ownerKeys, txnID)
+	}
+	lt.active.Store(int64(len(lt.slots)))
+	return nil
+}
+
+func (t *memRowLockTable) releaseAllLocked(txnID uint64) {
+	okm := t.ownerKeys[txnID]
+	if len(okm) == 0 {
+		return
+	}
+	for ks := range okm {
+		slot := t.slots[ks]
+		if slot == nil {
+			continue
+		}
+		n := 0
+		for _, h := range slot.holders {
+			if h.txnID == txnID {
+				continue
+			}
+			slot.holders[n] = h
+			n++
+		}
+		slot.holders = slot.holders[:n]
+		t.wakeSlotWaitersLocked(slot)
+		if len(slot.holders) == 0 && len(slot.waiters) == 0 {
+			delete(t.slots, ks)
+		}
+	}
+	delete(t.ownerKeys, txnID)
+	t.active.Store(int64(len(t.slots)))
+}
+
+// RenewRowLocks implements ParticipantRowLocker on MemoryParticipantStore.
+func (s *MemoryParticipantStore) RenewRowLocks(_ context.Context, groupID uint64, txnID uint64, leaseTTL time.Duration) (bool, error) {
+	g := s.getGroup(groupID)
+	if g == nil {
+		return false, nil
+	}
+	lt := s.getLockTable(g)
+	if lt == nil {
+		return false, nil
+	}
+	if leaseTTL <= 0 {
+		leaseTTL = DefaultRowLockLeaseTTL
+	}
+	lt.mu.Lock()
+	defer lt.mu.Unlock()
+	okm := lt.ownerKeys[txnID]
+	if len(okm) == 0 {
+		return false, nil
+	}
+	now := time.Now()
+	expires := now.Add(leaseTTL)
+	active := false
+	for ks := range okm {
+		slot := lt.slots[ks]
+		lt.reapSlotLocked(ks, slot, now)
+		slot = lt.slots[ks]
+		if slot == nil {
+			continue
+		}
+		for i := range slot.holders {
+			if slot.holders[i].txnID == txnID {
+				slot.holders[i].expires = expires
+				active = true
+			}
+		}
+	}
+	return active, nil
+}
+
+// VerifyRowLocks implements ParticipantRowLocker on MemoryParticipantStore.
+func (s *MemoryParticipantStore) VerifyRowLocks(_ context.Context, groupID uint64, txnID uint64, keys [][]byte) (RowLockResult, error) {
+	g := s.getGroup(groupID)
+	if g == nil {
+		return RowLockResult{KeyCount: len(keys)}, nil
+	}
+	lt := s.getLockTable(g)
+	if lt == nil {
+		return RowLockResult{KeyCount: len(keys)}, nil
+	}
+	lt.mu.Lock()
+	defer lt.mu.Unlock()
+	now := time.Now()
+	bitmap := make([]byte, (len(keys)+7)/8)
+	count := 0
+	for i, k := range keys {
+		ks := string(k)
+		slot := lt.slots[ks]
+		lt.reapSlotLocked(ks, slot, now)
+		slot = lt.slots[ks]
+		if slot == nil {
+			continue
+		}
+		for _, h := range slot.holders {
+			if h.txnID == txnID {
+				bitmap[i>>3] |= 1 << (uint(i) & 7)
+				count++
+				break
+			}
+		}
+	}
+	return RowLockResult{
+		OwnerActive:   len(lt.ownerKeys[txnID]) > 0,
+		Term:          1,
+		KeyCount:      len(keys),
+		AcquiredCount: count,
+		AcquiredMask:  bitmap,
+	}, nil
+}
+
+// ReadLatest reads the latest committed value of key on groupID (checking own
+// staged writes first) using a fresh coordinator ReadCut. Used after acquiring
+// pessimistic row locks to implement READ COMMITTED re-evaluation and
+// REPEATABLE READ/SERIALIZABLE concurrent-update detection.
+func (t *InteractiveTxn) ReadLatest(ctx context.Context, groupID uint64, key []byte) (value []byte, found bool, versionTS hlc.Timestamp, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, hlc.Timestamp{}, err
+	}
+	t.mu.Lock()
+	if err := t.checkActiveLocked(); err != nil {
+		t.mu.Unlock()
+		return nil, false, hlc.Timestamp{}, err
+	}
+	t.touchActivityLocked()
+	// Own staged writes always win (read-your-writes).
+	if t.ws != nil {
+		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
+			g := &t.ws.groups[gidx]
+			if widx := t.ws.findWrite(g, key); widx >= 0 {
+				staged := g.writes[widx]
+				if staged.op == WriteOpDelete {
+					t.mu.Unlock()
+					return nil, false, hlc.Timestamp{}, nil
+				}
+				val := bytes.Clone(t.ws.slice(staged.value))
+				t.mu.Unlock()
+				return val, true, hlc.Timestamp{}, nil
+			}
+		}
+	}
+	txnID := t.id
+	t.mu.Unlock()
+
+	intentRetries := 0
+	for {
+		nowTS := t.coord.cfg.Clock.Now()
+		freshCut := hlc.ReadCut{ReadTS: nowTS, MaxTS: nowTS}
+		res, readErr := t.coord.cfg.Participants.ReadMVCC(ctx, groupID, key, freshCut, txnID)
+		if readErr != nil {
+			return nil, false, hlc.Timestamp{}, readErr
+		}
+		if res.IntentConflict {
+			if intentRetries < t.coord.cfg.IntentConflictRetries {
+				resolved, resolveErr := t.coord.resolveConflictingIntent(ctx, groupID, res.ConflictTxnID, res.VersionTS, 0, true)
+				if resolveErr != nil {
+					return nil, false, hlc.Timestamp{}, resolveErr
+				}
+				if resolved {
+					intentRetries++
+					continue
+				}
+			}
+			return nil, false, res.VersionTS, &WriteConflictError{
+				GroupID:       groupID,
+				Key:           bytes.Clone(key),
+				ConflictTxnID: res.ConflictTxnID,
+				ConflictTS:    res.VersionTS,
+			}
+		}
+		if !res.VersionTS.IsEmpty() {
+			t.coord.cfg.Clock.Absorb(res.VersionTS)
+		}
+		if !res.Found {
+			return nil, false, res.VersionTS, nil
+		}
+		return bytes.Clone(res.Value), true, res.VersionTS, nil
+	}
+}
+
+// AdvanceReadCut advances the transaction's ReadCut to at least minTS (or a fresh
+// coordinator clock cut). Used in READ COMMITTED mode after waking from a row lock
+// so subsequent writes against the newly observed committed row do not hit stale-snapshot
+// write-write conflicts.
+func (t *InteractiveTxn) AdvanceReadCut(minTS hlc.Timestamp) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if txnLifecycleState(t.state.Load()) != txnActive {
+		return
+	}
+	if !minTS.IsEmpty() {
+		t.coord.cfg.Clock.Absorb(minTS)
+	}
+	nextCut := t.coord.cfg.Clock.NewReadCut()
+	if !minTS.IsEmpty() && nextCut.ReadTS.Less(minTS) {
+		nextCut.ReadTS = minTS
+		if nextCut.MaxTS.Less(minTS) {
+			nextCut.MaxTS = minTS
+		}
+	}
+	if t.readCut.ReadTS.Less(nextCut.ReadTS) {
+		t.readCut = nextCut
+		t.coord.updateActiveReadTS(t.id, t.readCut.ReadTS)
+	}
+}
+
+// gateMemoryRowLocks ensures writes in StageIntents / CommitSingleGroup wait for
+// conflicting pessimistic row locks held by other transactions without acquiring
+// a persistent lock of their own.
+func (s *MemoryParticipantStore) gateMemoryRowLocks(ctx context.Context, groupID uint64, txnID uint64, ownerTS hlc.Timestamp, intents []WriteIntent) error {
+	if len(intents) == 0 {
+		return nil
+	}
+	g := s.getGroup(groupID)
+	if g == nil {
+		return nil
+	}
+	lt := s.getLockTable(g)
+	if lt == nil || lt.active.Load() == 0 {
+		return nil
+	}
+	for {
+		lt.mu.Lock()
+		now := time.Now()
+		var (
+			conflictKey     string
+			conflictSlot    *memRowLockSlot
+			conflictHolders []memRowLockHolder
+			earliestExpiry  time.Time
+		)
+		for i := range intents {
+			ks := string(intents[i].Key)
+			slot := lt.slots[ks]
+			if slot == nil {
+				continue
+			}
+			lt.reapSlotLocked(ks, slot, now)
+			slot = lt.slots[ks]
+			if slot == nil {
+				continue
+			}
+			conflict, _ := lt.slotConflictLocked(slot, txnID, RowLockStrengthUpdate)
+			if !conflict {
+				continue
+			}
+			conflictKey = ks
+			conflictSlot = slot
+			for _, h := range slot.holders {
+				if h.txnID == txnID {
+					continue
+				}
+				conflictHolders = append(conflictHolders, h)
+				if !h.expires.IsZero() && (earliestExpiry.IsZero() || h.expires.Before(earliestExpiry)) {
+					earliestExpiry = h.expires
+				}
+			}
+			break
+		}
+		if conflictSlot == nil {
+			lt.mu.Unlock()
+			return nil
+		}
+		hasPrior := len(lt.ownerKeys[txnID]) > 0
+		for _, h := range conflictHolders {
+			if txnID != 0 && lt.wouldCycleLocked(txnID, h.txnID) {
+				lt.mu.Unlock()
+				return ErrDeadlockDetected
+			}
+			if hasPrior && !memOwnerOlder(ownerTS, txnID, h.ownerTS, h.txnID) {
+				lt.mu.Unlock()
+				return ErrDeadlockDetected
+			}
+		}
+		w := &memRowLockWaiter{
+			txnID:    txnID,
+			ownerTS:  ownerTS,
+			strength: RowLockStrengthUpdate,
+			wake:     make(chan struct{}, 1),
+		}
+		conflictSlot.waiters = append(conflictSlot.waiters, w)
+		if txnID != 0 {
+			edges := lt.waitingOn[txnID]
+			if edges == nil {
+				edges = make(map[uint64]struct{}, len(conflictHolders))
+				lt.waitingOn[txnID] = edges
+			}
+			for _, h := range conflictHolders {
+				edges[h.txnID] = struct{}{}
+			}
+		}
+		lt.mu.Unlock()
+
+		var waitErr error
+		if !earliestExpiry.IsZero() {
+			rem := time.Until(earliestExpiry)
+			if rem > 0 {
+				timer := time.NewTimer(rem)
+				select {
+				case <-w.wake:
+				case <-ctx.Done():
+					waitErr = ctx.Err()
+				case <-timer.C:
+				}
+				timer.Stop()
+			}
+		} else {
+			select {
+			case <-w.wake:
+			case <-ctx.Done():
+				waitErr = ctx.Err()
+			}
+		}
+
+		lt.mu.Lock()
+		if curSlot := lt.slots[conflictKey]; curSlot != nil {
+			for i, cand := range curSlot.waiters {
+				if cand == w {
+					curSlot.waiters = append(curSlot.waiters[:i], curSlot.waiters[i+1:]...)
+					break
+				}
+			}
+			if len(curSlot.holders) == 0 && len(curSlot.waiters) == 0 {
+				delete(lt.slots, conflictKey)
+				lt.active.Store(int64(len(lt.slots)))
+			}
+		}
+		if txnID != 0 {
+			delete(lt.waitingOn, txnID)
+		}
+		lt.mu.Unlock()
+
+		if waitErr != nil {
+			if errors.Is(waitErr, context.DeadlineExceeded) {
+				return ErrRowLocked
+			}
+			return waitErr
+		}
+	}
+}

@@ -78,7 +78,7 @@ func canUseReplicatedRouteHandle(req *ReplicatedRequest) bool {
 	switch req.Operation {
 	case ReplicatedReadLeader, ReplicatedReadFollower,
 		ReplicatedReadBatchLeader, ReplicatedQueryLeader,
-		ReplicatedPropose, ReplicatedRouteGateRead:
+		ReplicatedPropose, ReplicatedRouteGateRead, ReplicatedRowLock:
 		return true
 	default:
 		return false
@@ -273,6 +273,8 @@ func appendReplicatedMuxRequestDirect(
 		payload = request.BatchRead
 	case ReplicatedQueryLeader:
 		payload = request.Query
+	case ReplicatedRowLock:
+		payload = request.RowLock
 	}
 	contBytes := frontendContinuationTailBytes(request)
 	// Upper bound check before touching sw.buf so an oversized frame under
@@ -322,6 +324,8 @@ func appendReplicatedMuxRequestDirect(
 		encodeReplicatedExecutionPinScan(&e, request.ExecutionPinScan)
 	case ReplicatedOpenRequestScan:
 		encodeReplicatedOpenRequestScan(&e, request.OpenRequestScan)
+	case ReplicatedRowLock:
+		e.u32(uint32(len(payload)))
 	}
 	totalFrame := (len(e.b) - frameStart) + len(payload) + contBytes
 	totalBody := totalFrame - 5
@@ -372,6 +376,8 @@ func appendReplicatedMuxCompactRequestDirect(
 		payload = request.BatchRead
 	case ReplicatedQueryLeader:
 		payload = request.Query
+	case ReplicatedRowLock:
+		payload = request.RowLock
 	}
 	minFrameBytes := 5 + muxCompactHeaderBytes + len(payload)
 	if sw.limit > 0 && minFrameBytes > sw.limit-len(sw.buf) {
@@ -400,6 +406,8 @@ func appendReplicatedMuxCompactRequestDirect(
 		e.uvarint(uint64(len(payload)))
 	case ReplicatedRouteGateRead:
 		e.uvarint(request.MinimumApplied)
+	case ReplicatedRowLock:
+		e.uvarint(uint64(len(payload)))
 	default:
 		sw.buf = e.b[:frameStart]
 		return ErrReplicatedWire
@@ -645,6 +653,8 @@ func (f *FrameEncoder) EncodeReplicatedMuxRequest(
 		payload = request.BatchRead
 	case ReplicatedQueryLeader:
 		payload = request.Query
+	case ReplicatedRowLock:
+		payload = request.RowLock
 	}
 	var scratch *replicatedBorrowedScratch
 	var e encbuf
@@ -701,6 +711,8 @@ func (f *FrameEncoder) EncodeReplicatedMuxRequest(
 		encodeReplicatedExecutionPinScan(&e, request.ExecutionPinScan)
 	case ReplicatedOpenRequestScan:
 		encodeReplicatedOpenRequestScan(&e, request.OpenRequestScan)
+	case ReplicatedRowLock:
+		e.u32(uint32(len(payload)))
 	}
 	var continuation encbuf
 	if request.Continuation != nil {
@@ -772,6 +784,8 @@ func (f *FrameEncoder) EncodeReplicatedMuxCompactRequest(
 		payload = request.BatchRead
 	case ReplicatedQueryLeader:
 		payload = request.Query
+	case ReplicatedRowLock:
+		payload = request.RowLock
 	}
 	// Use the encoder's owned arena for small frames (zero allocs, single Write),
 	// falling back to scatter writev for large payloads.
@@ -801,6 +815,8 @@ func (f *FrameEncoder) EncodeReplicatedMuxCompactRequest(
 		e.uvarint(uint64(len(payload)))
 	case ReplicatedRouteGateRead:
 		e.uvarint(request.MinimumApplied)
+	case ReplicatedRowLock:
+		e.uvarint(uint64(len(payload)))
 	default:
 		return ErrReplicatedWire
 	}
@@ -988,7 +1004,8 @@ func isReplicatedReadResponseKind(kind ReplicatedResponseKind) bool {
 		kind == ReplicatedRequestLedgerReadResult ||
 		kind == ReplicatedExecutionPinReadResult || kind == ReplicatedRouteGateReadResult ||
 		kind == ReplicatedReadBarrierResult ||
-		kind == ReplicatedExecutionPinScanResult || kind == ReplicatedOpenRequestScanResult
+		kind == ReplicatedExecutionPinScanResult || kind == ReplicatedOpenRequestScanResult ||
+		kind == ReplicatedRowLockResult
 }
 
 type decodedMuxRequest struct {
@@ -1150,6 +1167,8 @@ func decodeReplicatedMuxRequestIntoReuse(
 			req.Command = d.uvarintSlice(replication.MaxCommandBytes)
 		case ReplicatedRouteGateRead:
 			req.MinimumApplied = d.uvarint()
+		case ReplicatedRowLock:
+			req.RowLock = d.uvarintSlice(MaxReplicatedRowLockRequestBytes)
 		default:
 			d.fail(ErrReplicatedWire)
 		}
@@ -1163,6 +1182,7 @@ func decodeReplicatedMuxRequestIntoReuse(
 		req.Key = clipReplicatedPayload(req.Key)
 		req.BatchRead = clipReplicatedPayload(req.BatchRead)
 		req.Query = clipReplicatedPayload(req.Query)
+		req.RowLock = clipReplicatedPayload(req.RowLock)
 		if !validReplicatedRequest(req) {
 			if budget != nil {
 				budget.release(charged)
@@ -1222,6 +1242,8 @@ func decodeReplicatedMuxRequestIntoReuse(
 		req.ExecutionPinScan = decodeReplicatedExecutionPinScan(&d)
 	case ReplicatedOpenRequestScan:
 		req.OpenRequestScan = decodeReplicatedOpenRequestScan(&d)
+	case ReplicatedRowLock:
+		req.RowLock = d.slice()
 	}
 	if len(d.b) != 0 {
 		if len(d.b) != continuationEnvelopeBytes {
@@ -1240,6 +1262,7 @@ func decodeReplicatedMuxRequestIntoReuse(
 	req.Key = clipReplicatedPayload(req.Key)
 	req.BatchRead = clipReplicatedPayload(req.BatchRead)
 	req.Query = clipReplicatedPayload(req.Query)
+	req.RowLock = clipReplicatedPayload(req.RowLock)
 	if !validReplicatedRequest(req) {
 		if budget != nil {
 			budget.release(charged)

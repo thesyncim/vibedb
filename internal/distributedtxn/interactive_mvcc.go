@@ -778,6 +778,7 @@ type memoryGroupStore struct {
 	keys         map[string]*mvccKeyState
 	txnIntents   map[uint64][]stagedIntentRef
 	absentReadTS hlc.Timestamp
+	locks        *memRowLockTable
 }
 
 // MemoryParticipantStore is a thread-safe multi-group MVCC ParticipantStore
@@ -1024,6 +1025,9 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 	if len(intents) == 0 {
 		return nil
 	}
+	if err := s.gateMemoryRowLocks(ctx, groupID, txnID, readTS, intents); err != nil {
+		return err
+	}
 
 	g := s.getOrCreateGroup(groupID)
 	g.mu.Lock()
@@ -1167,8 +1171,17 @@ func (s *MemoryParticipantStore) ResolveIntent(ctx context.Context, groupID uint
 		return nil
 	}
 
+	var releaseLT *memRowLockTable
+	defer func() {
+		if releaseLT != nil && releaseLT.active.Load() > 0 {
+			releaseLT.mu.Lock()
+			releaseLT.releaseAllLocked(txnID)
+			releaseLT.mu.Unlock()
+		}
+	}()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	releaseLT = g.locks
 
 	refs, ok := g.txnIntents[txnID]
 	if !ok {
@@ -1209,7 +1222,18 @@ func (s *MemoryParticipantStore) CommitSingleGroup(ctx context.Context, groupID 
 	if txnID == 0 {
 		return ErrInvalidState
 	}
+	if err := s.gateMemoryRowLocks(ctx, groupID, txnID, readTS, intents); err != nil {
+		return err
+	}
 	g := s.getOrCreateGroup(groupID)
+	var releaseLT *memRowLockTable
+	defer func() {
+		if releaseLT != nil && releaseLT.active.Load() > 0 {
+			releaseLT.mu.Lock()
+			releaseLT.releaseAllLocked(txnID)
+			releaseLT.mu.Unlock()
+		}
+	}()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -1298,5 +1322,6 @@ func (s *MemoryParticipantStore) CommitSingleGroup(ctx context.Context, groupID 
 			ks.latestCommitted = commitTS
 		}
 	}
+	releaseLT = g.locks
 	return nil
 }

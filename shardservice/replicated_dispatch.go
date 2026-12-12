@@ -444,6 +444,7 @@ func cloneReplicatedRequest(request ReplicatedRequest) ReplicatedRequest {
 	request.Key = slices.Clone(request.Key)
 	request.BatchRead = slices.Clone(request.BatchRead)
 	request.Query = slices.Clone(request.Query)
+	request.RowLock = slices.Clone(request.RowLock)
 	if request.Continuation != nil {
 		copy := *request.Continuation
 		request.Continuation = &copy

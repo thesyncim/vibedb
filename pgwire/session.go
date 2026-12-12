@@ -82,16 +82,17 @@ type session struct {
 	directCancel      context.CancelFunc
 	directCtx         context.Context
 	statementTimeout  time.Duration
+	lockTimeout       time.Duration
 	statementDeadline time.Time
 	statementTimer    *time.Timer
 	statementTimerFn  func()
 	statementTimedOut bool
 	// Activity telemetry read concurrently by pg_stat_activity under cancelMu.
-	startedAt        time.Time
-	clientAddr       string
-	activityAppName  string
-	activityState    string
-	activityQuery    string
+	startedAt       time.Time
+	clientAddr      string
+	activityAppName string
+	activityState   string
+	activityQuery   string
 
 	// idleSessionTimeout and idleInTxTimeout cache idle_session_timeout and
 	// idle_in_transaction_session_timeout so the message loop never parses a
@@ -142,8 +143,8 @@ type session struct {
 	// TRANSACTION may change the block's modes only while it is unused.
 	transactionReadOnly bool
 	transactionUsed     bool
-	txSavedParams        map[string]string
-	txLocalParams        map[string]string
+	txSavedParams       map[string]string
+	txLocalParams       map[string]string
 	// readPolicy is the session's vibedb.read_policy; appliedReadPolicy is
 	// the policy the backend last accepted. They differ only inside an
 	// explicit transaction block, whose reads run strong whatever the session
@@ -903,9 +904,13 @@ func (s *session) updateCachedParam(name, value string) {
 		return
 	}
 	var target *time.Duration
+	isLockTimeout := false
 	switch name {
 	case "statement_timeout":
 		target = &s.statementTimeout
+	case "lock_timeout":
+		target = &s.lockTimeout
+		isLockTimeout = true
 	case "idle_session_timeout":
 		target = &s.idleSessionTimeout
 	case "idle_in_transaction_session_timeout":
@@ -914,11 +919,15 @@ func (s *session) updateCachedParam(name, value string) {
 		return
 	}
 	*target = 0
-	if value == "" || value == "0" {
-		return
+	if value != "" && value != "0" {
+		if ms, err := parsePGDurationMillis(value); err == nil && ms > 0 {
+			*target = time.Duration(ms) * time.Millisecond
+		}
 	}
-	if ms, err := parsePGDurationMillis(value); err == nil && ms > 0 {
-		*target = time.Duration(ms) * time.Millisecond
+	if isLockTimeout && s.sql != nil {
+		if setter, ok := s.sql.(BackendSessionLockTimeoutSetter); ok {
+			_ = setter.SetLockTimeout(s.lockTimeout)
+		}
 	}
 }
 
@@ -3681,7 +3690,6 @@ func detachBoundArgsInto(args []any, outPtr *[]any, slotsPtr *[]boundValueSlot, 
 	}
 	return out
 }
-
 
 // drainDirectPendingIfAny is drainDirectPending guarded by a length check,
 // for call sites on a path that doesn't already know the queue is non-empty.

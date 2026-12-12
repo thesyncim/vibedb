@@ -127,23 +127,23 @@ type Parser struct {
 	// rule every other thing a Parser returns already carries. sel doubles as
 	// the synthetic SELECT an UPDATE or a DELETE selects its rows with; see
 	// parse_dml.go.
-	sel              SelectStmt
-	selectExt        SelectExtensions
-	with             WithClause
-	returning        SelectStmt
-	ins              InsertStmt
-	conflict         InsertConflictUpdate
-	upd              UpdateStmt
-	del              DeleteStmt
-	merge            MergeStmt
-	tbl              CreateTableStmt
-	idx              CreateIndexStmt
-	alter            AlterTableStmt
-	drop             DropTableStmt
-	truncate         TruncateStmt
-	truncateTables   []string
-	truncatePositions []int
-	dropIndex        DropIndexStmt
+	sel                   SelectStmt
+	selectExt             SelectExtensions
+	with                  WithClause
+	returning             SelectStmt
+	ins                   InsertStmt
+	conflict              InsertConflictUpdate
+	upd                   UpdateStmt
+	del                   DeleteStmt
+	merge                 MergeStmt
+	tbl                   CreateTableStmt
+	idx                   CreateIndexStmt
+	alter                 AlterTableStmt
+	drop                  DropTableStmt
+	truncate              TruncateStmt
+	truncateTables        []string
+	truncatePositions     []int
+	dropIndex             DropIndexStmt
 	view                  CreateViewStmt
 	dropView              DropViewStmt
 	refreshMatView        RefreshMaterializedViewStmt
@@ -165,6 +165,7 @@ type Parser struct {
 	dropExt               DropExtensionStmt
 	allowTrailingWithData bool
 	trailingWithDataPos   int
+	lockPos               int
 
 	// DML filters and RETURNING projections reuse the clause buffers below.
 	// These retained copies keep a filter's slice headers valid while a
@@ -548,6 +549,9 @@ func (p *Parser) reset(src string) {
 	p.selectExt.DistinctOn = p.selectExt.DistinctOn[:0]
 	p.selectExt.GroupByScalars = p.selectExt.GroupByScalars[:0]
 	p.selectExt.AsOf = nil
+	clear(p.selectExt.LockTables)
+	p.selectExt.LockTables = p.selectExt.LockTables[:0]
+	p.lockPos = 0
 	p.conflict = InsertConflictUpdate{}
 	p.with = WithClause{}
 	p.filterColumns = p.filterColumns[:0]
@@ -893,6 +897,12 @@ func (p *Parser) parseStatement() error {
 		return err
 	}
 	if isSetOperatorToken(p.tok) {
+		if p.out.LockMode != RowLockNone {
+			return newFeatureNotSupportedError(
+				p.lx.src, p.lockPos,
+				"FOR UPDATE/SHARE is not allowed with UNION/INTERSECT/EXCEPT",
+			)
+		}
 		return p.parseSetStatement(statementPos)
 	}
 	if p.allowTrailingWithData && tokenTextEqual(p.tok, "WITH") {
@@ -3279,6 +3289,9 @@ func (p *Parser) extensions() *SelectExtensions {
 	if p.out.Extensions == nil {
 		p.selectExt.DistinctOn = p.selectExt.DistinctOn[:0]
 		p.selectExt.GroupByScalars = p.selectExt.GroupByScalars[:0]
+		p.selectExt.AsOf = nil
+		clear(p.selectExt.LockTables)
+		p.selectExt.LockTables = p.selectExt.LockTables[:0]
 		p.out.Extensions = &p.selectExt
 	}
 	return p.out.Extensions
@@ -3658,6 +3671,7 @@ func (p *Parser) parseLockingClause() error {
 	if !tokenTextEqual(p.tok, "FOR") {
 		return nil
 	}
+	p.lockPos = p.tok.pos
 	p.advance() // FOR
 	switch {
 	case p.atKeyword(kwUpdate):
@@ -3687,9 +3701,15 @@ func (p *Parser) parseLockingClause() error {
 	}
 	if tokenTextEqual(p.tok, "OF") {
 		p.advance()
+		ext := p.extensions()
 		for {
-			if _, _, err := p.parseCollectionName(); err != nil {
+			name, _, err := p.parseCollectionName()
+			if err != nil {
 				return err
+			}
+			ext.LockTables = append(ext.LockTables, name)
+			if len(ext.LockTables) > maxClauseItems {
+				return p.errfAt(p.lockPos, "FOR ... OF may name at most %d tables", maxClauseItems)
 			}
 			if p.tok.kind != tokComma {
 				break

@@ -42,31 +42,60 @@ func newTxBoundaryServer(t *testing.T) (*distributedPGWireTestHarness, *pgwire.S
 	return h, server, &writes
 }
 
-// The cluster takes no row locks, and a standalone write to a row a block
-// read does not stop that block from committing, so a locking SELECT is
-// refused by name everywhere rather than run as a plain read that locks
-// nothing. Inside a block the refusal fails the block.
-func TestPGWireLockingSelectIsRefused(t *testing.T) {
+// Locking SELECT clauses (FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE,
+// NOWAIT, SKIP LOCKED) execute on the cluster endpoint both standalone and inside
+// interactive transactions, enforcing exclusive/shared row locks across sessions.
+func TestPGWireLockingSelectEnforcesRowLocks(t *testing.T) {
 	h, server, _ := newTxBoundaryServer(t)
 	client := openSQLDiagnosticWireSession(t, server)
-	refused := func(t *testing.T, sql string, status byte) {
-		t.Helper()
-		msgs := client.query(t, sql)
-		if got := wireErrorSQLState(t, msgs); got != "0A000" {
-			t.Fatalf("%s: SQLSTATE %s, want 0A000: %q", sql, got, msgs['E'])
-		}
-		if got := wireReadyStatus(t, msgs); got != status {
-			t.Fatalf("%s: ReadyForQuery %q, want %q", sql, got, status)
-		}
-	}
+	client2 := openSQLDiagnosticWireSession(t, server)
+
+	// Seed rows inside an interactive transaction so they land in h.coord
+	// (newTxBoundaryServer's standalone Write callback is a stub counter).
+	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+	wireRequireOK(t, client.query(t, fmt.Sprintf(
+		`INSERT INTO messages (id, n) VALUES ('%s', 10), ('%s', 20)`, h.leftKey, h.rightKey)), 'T')
+	wireRequireOK(t, client.query(t, `COMMIT`), 'I')
+
+	wantLeft := fmt.Sprintf("%q", h.leftKey)
+	wantRight := fmt.Sprintf("%q", h.rightKey)
 	base := fmt.Sprintf(`SELECT id, n FROM messages WHERE id = '%s'`, h.leftKey)
 	for _, clause := range []string{" FOR UPDATE", " FOR NO KEY UPDATE", " FOR SHARE", " FOR KEY SHARE", " FOR UPDATE SKIP LOCKED", " FOR UPDATE NOWAIT"} {
-		refused(t, base+clause, 'I')
+		rows := wireRows(t, client.query(t, base+clause))
+		if len(rows) != 1 || rows[0][0] != wantLeft {
+			t.Fatalf("standalone %s: rows=%v, want [[%s 10]]", clause, rows, wantLeft)
+		}
 		for _, begin := range []string{`BEGIN`, `BEGIN ISOLATION LEVEL SERIALIZABLE`, `BEGIN ISOLATION LEVEL REPEATABLE READ`} {
 			wireRequireOK(t, client.query(t, begin), 'T')
-			refused(t, base+clause, 'E')
+			rows = wireRows(t, client.query(t, base+clause))
+			if len(rows) != 1 || rows[0][0] != wantLeft {
+				t.Fatalf("%s + %s: rows=%v", begin, clause, rows)
+			}
 			wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
 		}
+	}
+
+	// Cross-session lock enforcement: client holds FOR UPDATE on leftKey;
+	// client2 gets 55P03 on NOWAIT and skips leftKey on SKIP LOCKED.
+	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+	rows := wireRows(t, client.query(t, base+` FOR UPDATE`))
+	if len(rows) != 1 || rows[0][0] != wantLeft {
+		t.Fatalf("client FOR UPDATE rows=%v", rows)
+	}
+	msgs := client2.query(t, base+` FOR UPDATE NOWAIT`)
+	if got := wireErrorSQLState(t, msgs); got != "55P03" {
+		t.Fatalf("client2 NOWAIT SQLSTATE = %s, want 55P03: %q", got, msgs['E'])
+	}
+	rows = wireRows(t, client2.query(t, `SELECT id FROM messages ORDER BY id FOR UPDATE SKIP LOCKED`))
+	if len(rows) != 1 || rows[0][0] != wantRight {
+		t.Fatalf("client2 SKIP LOCKED rows=%v, want [[%s]]", rows, wantRight)
+	}
+	wireRequireOK(t, client.query(t, `COMMIT`), 'I')
+
+	// After COMMIT, client2 acquires FOR UPDATE NOWAIT cleanly.
+	rows = wireRows(t, client2.query(t, base+` FOR UPDATE NOWAIT`))
+	if len(rows) != 1 || rows[0][0] != wantLeft {
+		t.Fatalf("client2 NOWAIT after COMMIT rows=%v", rows)
 	}
 }
 

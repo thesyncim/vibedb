@@ -145,6 +145,7 @@ type SelectExtensions struct {
 	DistinctOn     []*PathExpr
 	GroupByScalars []*ScalarExpr
 	AsOf           *AsOfSystemTime
+	LockTables     []string
 }
 
 // DistinctOnPaths returns the DISTINCT ON key paths, or nil when absent.
@@ -169,6 +170,15 @@ func (s *SelectStmt) AsOfSystemTimeClause() *AsOfSystemTime {
 		return nil
 	}
 	return s.Extensions.AsOf
+}
+
+// LockTables returns the table names or aliases named by FOR ... OF <tables>,
+// or nil when no OF clause was written.
+func (s *SelectStmt) LockTables() []string {
+	if s == nil || s.Extensions == nil {
+		return nil
+	}
+	return s.Extensions.LockTables
 }
 
 // A WithClause owns the common table expressions declared for one SELECT. Its

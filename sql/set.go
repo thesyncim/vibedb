@@ -335,6 +335,12 @@ func (s *setExpressionParser) parseQuery(
 			s.tok.text,
 		)
 	}
+	if tokenTextEqual(s.tok, "FOR") {
+		return nil, nil, newFeatureNotSupportedError(
+			s.owner.lx.src, s.tok.pos,
+			"FOR UPDATE/SHARE is not allowed with UNION/INTERSECT/EXCEPT",
+		)
+	}
 	return root, tail, nil
 }
 
@@ -770,6 +776,12 @@ scanned:
 	if query.Set != nil {
 		return nil, s.owner.errAt(start,
 			"an unparenthesized set operand must be one SELECT")
+	}
+	if query.LockMode != RowLockNone {
+		return nil, newFeatureNotSupportedError(
+			s.owner.lx.src, start,
+			"FOR UPDATE/SHARE is not allowed with UNION/INTERSECT/EXCEPT",
+		)
 	}
 	if s.params > maxParams-query.Params {
 		return nil, s.owner.errfAt(

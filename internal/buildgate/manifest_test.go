@@ -88,6 +88,29 @@ func TestPreLinearizableFollowerReadWireGrammarIsRejected(t *testing.T) {
 	}
 }
 
+// buildgateBeforeRowLocksWire freezes the wire identity immediately before the
+// ReplicatedRowLock operation (Op-18), ReplicatedRowLockResult (Kind-19), and
+// row-lock/deadlock refusals (22, 23) were admitted.
+var buildgateBeforeRowLocksWire = GrammarID{
+	0xbd, 0x61, 0xb4, 0xd6, 0xe5, 0x59, 0x37, 0x0c,
+	0x8f, 0xaa, 0x75, 0xa8, 0x0a, 0x49, 0x91, 0x09,
+}
+
+func TestPreRowLocksWireGrammarIsRejected(t *testing.T) {
+	current := CurrentProfile()
+	if current.WireGrammar == buildgateBeforeRowLocksWire {
+		t.Fatal("current manifest retained the pre-row-locks wire grammar")
+	}
+	legacy := current
+	legacy.WireGrammar = buildgateBeforeRowLocksWire
+	if _, err := CheckCompatibility(current, legacy); !errors.Is(err, ErrWireGrammar) {
+		t.Fatalf("pre-row-locks/current peer compatibility = %v, want ErrWireGrammar", err)
+	}
+	if _, err := CheckCompatibility(legacy, current); !errors.Is(err, ErrWireGrammar) {
+		t.Fatalf("current/pre-row-locks peer compatibility = %v, want ErrWireGrammar", err)
+	}
+}
+
 // TestCurrentProfileDerivesFromManifestAndLedgerSemantics reads the manifest
 // from disk, independently of the embedded copy, and proves the current
 // identities are exactly its derivation under the live request-ledger

@@ -148,6 +148,17 @@ func FrontendContinuationScopeForReplicatedRequestWithProtocol(
 		} else {
 			return serviceauthz.FrontendContinuationScopeRecord{}, false
 		}
+	case ReplicatedRowLock:
+		switch request.Capability {
+		case serviceauthz.CapabilityDataWrite:
+			scope.Action, scope.Operation = serviceauthz.FrontendActionForwardedData,
+				serviceauthz.ServiceOperationForwardedWrite
+		case serviceauthz.CapabilityDataRead:
+			scope.Action, scope.Operation = serviceauthz.FrontendActionForwardedData,
+				serviceauthz.ServiceOperationForwardedRead
+		default:
+			return serviceauthz.FrontendContinuationScopeRecord{}, false
+		}
 	default:
 		return serviceauthz.FrontendContinuationScopeRecord{}, false
 	}

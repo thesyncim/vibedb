@@ -157,6 +157,7 @@ type observedKeySnapshot struct {
 	hash       [32]byte
 	found      bool
 	scalarKind replicatedKeyKind
+	locked     bool
 }
 
 type txnReadEntry struct {
@@ -1610,13 +1611,28 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	}
 
 	// Attach atomic shard-side read assertions (MutationCheckDigestEqual /
-	// MutationCheckAbsent) for serializable read-only keys that fit within the
-	// shard's MaxDistinctMutations and command bounds. Any key that was also
-	// written in this batch is already checked by its write mutation above and
-	// must never be paired with a separate check mutation on the same key.
-	if len(readKeys) > 0 {
-		seenReadKeys := make(map[string]struct{}, len(readKeys))
-		for _, rk := range readKeys {
+	// MutationCheckAbsent) for serializable read-only keys and locked preimages
+	// (protecting against silent lost updates across Raft leader failover) that
+	// fit within the shard's MaxDistinctMutations and command bounds. Any key
+	// that was also written in this batch is already checked by its write
+	// mutation above and must never be paired with a separate check mutation on
+	// the same key.
+	checkKeys := readKeys
+	if txnReads != nil && len(txnReads.entries) > 0 {
+		for i := range txnReads.entries {
+			if txnReads.entries[i].obs.locked {
+				e := &txnReads.entries[i]
+				if len(checkKeys) == len(readKeys) {
+					checkKeys = make([][]byte, len(readKeys), len(readKeys)+4)
+					copy(checkKeys, readKeys)
+				}
+				checkKeys = append(checkKeys, txnReads.keyBuf[e.keyOff:e.keyOff+e.keyLen])
+			}
+		}
+	}
+	if len(checkKeys) > 0 {
+		seenReadKeys := make(map[string]struct{}, len(checkKeys))
+		for _, rk := range checkKeys {
 			rkStr := string(rk)
 			if writeCounts[rkStr] > 0 {
 				continue
@@ -2293,6 +2309,12 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			abortLocalStage()
 			return buildErr
 		}
+		if len(meta.fallbackReadKeys) > 0 {
+			if fbErr := s.validateFallbackReadKeys(authCtx, groupID, g, meta.fallbackReadKeys, txnReads); fbErr != nil {
+				abortLocalStage()
+				return fbErr
+			}
+		}
 		scalarKinds = kinds
 		mutationDigest, digErr := replication.TransactionMutationDigest(batches)
 		if digErr != nil {
@@ -2327,6 +2349,10 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			if next, ok := s.maybeRefresh(authCtx, snap, propErr); ok {
 				snap = next
 				continue
+			}
+			if isReplicatedRowLockRefusal(propErr) {
+				abortLocalStage()
+				return mapReplicatedRowLockError(propErr)
 			}
 			if isReplicatedWriteConflictRefusal(propErr) {
 				abortLocalStage()
@@ -2832,6 +2858,9 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 			if next, ok := s.maybeRefresh(authCtx, snap, propErr); ok {
 				snap = next
 				continue
+			}
+			if isReplicatedRowLockRefusal(propErr) {
+				return mapReplicatedRowLockError(propErr)
 			}
 			if isReplicatedWriteConflictRefusal(propErr) {
 				if meta.hasReadChecks || (len(readKeys) > 0 && meta.hasObservedWriteChecks) {

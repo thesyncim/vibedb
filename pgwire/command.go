@@ -1042,7 +1042,7 @@ var parameters = map[string]*parameter{
 	},
 	"lock_timeout": {
 		initial: "0", check: requireDurationGUC,
-		why: "accepted for client/ORM compatibility; non-blocking MVCC reads do not acquire row locks",
+		why: "enforced on pessimistic row-lock waits (SELECT ... FOR UPDATE/SHARE) returning SQLSTATE 55P03 when > 0",
 	},
 	"idle_in_transaction_session_timeout": {
 		initial: "0", check: requireDurationGUC,
