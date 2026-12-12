@@ -635,6 +635,69 @@ type copyValueSlot struct {
 	str     string
 }
 
+const (
+	defaultCopyBatchRows      = 64
+	copyBatchSavepointName    = "__vibedb_copy_batch"
+	copyBatchMaxRetainedArena = 1 << 20
+	copyOutFrameBytes         = 32 << 10
+)
+
+func buildCopyInsertSQL(table string, cols []string, rows int) string {
+	var sb strings.Builder
+	sb.WriteString("INSERT INTO ")
+	sb.WriteString(quoteCopyIdent(table))
+	wholeDoc := len(cols) == 1 && cols[0] == "$doc"
+	if !wholeDoc {
+		sb.WriteString(" (")
+		for i, c := range cols {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(quoteCopyIdent(c))
+		}
+		sb.WriteByte(')')
+	}
+	sb.WriteString(" VALUES ")
+	for r := 0; r < rows; r++ {
+		if r > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteByte('(')
+		if wholeDoc {
+			sb.WriteByte('?')
+		} else {
+			for i := range cols {
+				if i > 0 {
+					sb.WriteString(", ")
+				}
+				sb.WriteByte('?')
+			}
+		}
+		sb.WriteByte(')')
+	}
+	return sb.String()
+}
+
+func copyLineError(err error, table string, lineNum int64) *pgError {
+	pg := asPGError(err)
+	if pg.where == "" && lineNum > 0 {
+		pg.where = fmt.Sprintf("COPY %s, line %d", table, lineNum)
+	}
+	return pg
+}
+
+func copyColumnRetainsBytes(col sqldriver.ColumnInfo) bool {
+	switch col.Types &^ sqlast.TypeNull {
+	case sqlast.TypeInteger,
+		sqlast.TypeNumber,
+		sqlast.TypeInteger | sqlast.TypeNumber,
+		sqlast.TypeBool:
+		return false
+	default:
+		return true
+	}
+}
+
 func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 	cols, colMap, err := s.resolveCopyColumns(cmd)
 	if err != nil {
@@ -648,9 +711,12 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 	if err != nil {
 		return err
 	}
-	colInfos := make([]sqldriver.ColumnInfo, len(cols))
+	numCols := len(cols)
+	colInfos := make([]sqldriver.ColumnInfo, numCols)
+	colRetains := make([]bool, numCols)
 	for i, colName := range cols {
 		colInfos[i] = colMap[strings.ToLower(colName)]
+		colRetains[i] = copyColumnRetainsBytes(colInfos[i])
 	}
 	ctx := s.operationContext()
 	if autocommitWrites(s.sql) {
@@ -661,36 +727,14 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 	}
 	rowLimit := copyRowLimit(s.sql)
 
-	// Build prepared INSERT INTO table (c1, c2, ...) VALUES (?, ?, ...),
-	// or whole-document INSERT INTO table VALUES (?) for COPY tbl ("$doc").
-	var sb strings.Builder
-	sb.WriteString("INSERT INTO ")
-	sb.WriteString(quoteCopyIdent(cmd.table))
-	if len(cols) == 1 && cols[0] == "$doc" {
-		sb.WriteString(" VALUES (?)")
-	} else {
-		sb.WriteString(" (")
-		for i, c := range cols {
-			if i > 0 {
-				sb.WriteString(", ")
-			}
-			sb.WriteString(quoteCopyIdent(c))
-		}
-		sb.WriteString(") VALUES (")
-		for i := range cols {
-			if i > 0 {
-				sb.WriteString(", ")
-			}
-			sb.WriteByte('?')
-		}
-		sb.WriteByte(')')
-	}
-
-	stmt, err := s.sql.Prepare(ctx, sb.String())
+	// Prepare the 1-row INSERT up front to validate target table/columns and
+	// permissions before entering CopyIn mode. This statement also serves 1-row
+	// tails and row-by-row diagnostic replay when a multi-row batch fails.
+	stmt1, err := s.sql.Prepare(ctx, buildCopyInsertSQL(cmd.table, cols, 1))
 	if err != nil {
 		return asPGError(err)
 	}
-	defer stmt.Close()
+	defer stmt1.Close()
 
 	// COPY FROM is one statement and commits atomically: outside a block it
 	// runs in its own transaction, inside one it joins the block. A backend
@@ -705,7 +749,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 	}
 
 	// Send CopyInResponse and flush so the client begins streaming CopyData.
-	s.w.copyInResponse(formatText, len(cols))
+	s.w.copyInResponse(formatText, numCols)
 	if err := s.w.flush(); err != nil {
 		if startedTx {
 			_ = s.sql.Rollback(ctx)
@@ -728,17 +772,161 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 		}
 	}
 
+	batchRows := defaultCopyBatchRows
+	if maxByParams := maxParameters / numCols; maxByParams < batchRows {
+		batchRows = maxByParams
+	}
+	if chunkLimit > 0 && chunkLimit < batchRows {
+		batchRows = chunkLimit
+	}
+	if rowLimit > 0 && rowLimit < batchRows {
+		batchRows = rowLimit
+	}
+	if batchRows < 1 {
+		batchRows = 1
+	}
+
+	var stmtBatch BackendStatement
+	defer func() {
+		if stmtBatch != nil {
+			_ = stmtBatch.Close()
+		}
+	}()
+
 	var (
-		pending   []byte
-		rowCount  int64
-		chunkRows int
-		lineNum   int64
-		eofMarker bool
-		copyErr   error
-		parser    = copyLineParser{fields: make([]copyField, 0, len(cols))}
-		slots     = make([]copyValueSlot, len(cols))
-		args      = make([]any, len(cols))
+		pending    []byte
+		rowCount   int64
+		chunkRows  int
+		lineNum    int64
+		eofMarker  bool
+		copyErr    error
+		parser     = copyLineParser{fields: make([]copyField, 0, numCols)}
+		batchSlots = make([]copyValueSlot, batchRows*numCols)
+		batchArgs  = make([]any, batchRows*numCols)
+		batchLines = make([]int64, batchRows)
+		batchCount int
+		batchArena []byte
 	)
+	if batchRows > 1 {
+		batchArena = make([]byte, 0, min(batchRows*128, 32<<10))
+	}
+
+	flushBatch := func() error {
+		if batchCount == 0 {
+			return nil
+		}
+		n := batchCount
+		defer func() {
+			clear(batchArgs[:n*numCols])
+			clear(batchSlots[:n*numCols])
+			batchCount = 0
+			if cap(batchArena) > copyBatchMaxRetainedArena {
+				batchArena = nil
+			} else {
+				batchArena = batchArena[:0]
+			}
+		}()
+
+		if s.takeCancel() {
+			return s.queryCanceledError()
+		}
+
+		if n == 1 {
+			if _, execErr := stmt1.Exec(ctx, batchArgs[:numCols]); execErr != nil {
+				return copyLineError(execErr, cmd.table, batchLines[0])
+			}
+			rowCount++
+			chunkRows++
+			return nil
+		}
+
+		var execStmt BackendStatement
+		var closeTemp bool
+		if n == batchRows {
+			if stmtBatch == nil {
+				var prepErr error
+				stmtBatch, prepErr = s.sql.Prepare(ctx, buildCopyInsertSQL(cmd.table, cols, batchRows))
+				if prepErr != nil {
+					return asPGError(prepErr)
+				}
+			}
+			execStmt = stmtBatch
+		} else {
+			var prepErr error
+			execStmt, prepErr = s.sql.Prepare(ctx, buildCopyInsertSQL(cmd.table, cols, n))
+			if prepErr != nil {
+				return asPGError(prepErr)
+			}
+			closeTemp = true
+		}
+		if closeTemp {
+			defer execStmt.Close()
+		}
+
+		saved := false
+		if s.sql.State() == sqldriver.SessionInTransaction {
+			if spErr := s.sql.Savepoint(ctx, copyBatchSavepointName); spErr == nil {
+				saved = true
+			} else {
+				// Savepoint unavailable (e.g. caller exhausted nested savepoint
+				// frames or custom backend without savepoint support): fall back
+				// to 1-row execution when the transaction is still healthy so
+				// line diagnostics remain exact without risking partial replay.
+				if s.sql.State() != sqldriver.SessionInTransaction {
+					return asPGError(spErr)
+				}
+				for i := 0; i < n; i++ {
+					if _, rowErr := stmt1.Exec(ctx, batchArgs[i*numCols:(i+1)*numCols]); rowErr != nil {
+						return copyLineError(rowErr, cmd.table, batchLines[i])
+					}
+					rowCount++
+					chunkRows++
+				}
+				return nil
+			}
+		}
+
+		_, execErr := execStmt.Exec(ctx, batchArgs[:n*numCols])
+		if execErr == nil {
+			if saved {
+				if relErr := s.sql.ReleaseSavepoint(ctx, copyBatchSavepointName); relErr != nil {
+					return asPGError(relErr)
+				}
+			}
+			rowCount += int64(n)
+			chunkRows += n
+			return nil
+		}
+
+		// Batch execution failed. Only replay row-by-row when protected by our
+		// savepoint and not canceled, so we preserve both transaction atomicity
+		// and exact `COPY <table>, line N` diagnostics.
+		if !saved || ctx.Err() != nil {
+			return asPGError(execErr)
+		}
+		if rbErr := s.sql.RollbackTo(ctx, copyBatchSavepointName); rbErr != nil {
+			return asPGError(execErr)
+		}
+		var diagErr *pgError
+		for i := 0; i < n; i++ {
+			if _, rowErr := stmt1.Exec(ctx, batchArgs[i*numCols:(i+1)*numCols]); rowErr != nil {
+				diagErr = copyLineError(rowErr, cmd.table, batchLines[i])
+				break
+			}
+		}
+		// Rewind any prefix rows staged during diagnostic replay and drop our
+		// internal savepoint so an outer BEGIN block stays clean (with its own
+		// savepoints intact) and enters the failed-transaction state.
+		_ = s.sql.RollbackTo(ctx, copyBatchSavepointName)
+		_ = s.sql.ReleaseSavepoint(ctx, copyBatchSavepointName)
+		if !startedTx {
+			s.sql.MarkFailed()
+		}
+		if diagErr != nil {
+			return diagErr
+		}
+		return asPGError(execErr)
+	}
 
 	processLine := func(line []byte) error {
 		lineNum++
@@ -748,15 +936,18 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 		}
 		if cmd.format == copyFormatText && len(line) == 2 && line[0] == '\\' && line[1] == '.' {
 			eofMarker = true
-			return nil
+			return flushBatch()
 		}
 		if cmd.header && lineNum == 1 {
 			return nil
 		}
 		if parseErr := parser.parseLine(line, cmd, forceNull, forceNotNull); parseErr != nil {
-			return parseErr
+			return copyLineError(parseErr, cmd.table, lineNum)
 		}
-		if chunkLimit > 0 && chunkRows >= chunkLimit {
+		if chunkLimit > 0 && chunkRows+batchCount >= chunkLimit {
+			if flushErr := flushBatch(); flushErr != nil {
+				return flushErr
+			}
 			if diskErr := resourceguard.CheckDiskWatermark(); diskErr != nil {
 				return asPGError(diskErr)
 			}
@@ -770,38 +961,51 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 			}
 			startedTx = true
 			chunkRows = 0
-		} else if rowCount > 0 && rowCount%64 == 0 {
+		} else if total := rowCount + int64(batchCount); total > 0 && total%64 == 0 {
 			if diskErr := resourceguard.CheckDiskWatermark(); diskErr != nil {
 				return asPGError(diskErr)
 			}
 		}
-		if chunkLimit == 0 && rowLimit > 0 && rowCount >= int64(rowLimit) {
+		if chunkLimit == 0 && rowLimit > 0 && rowCount+int64(batchCount) >= int64(rowLimit) {
 			return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
 				"COPY FROM on this endpoint is atomic and carries at most %d rows in one transaction; "+
 					"the load was rolled back with nothing written: split it into loads of at most %d rows or SET vibedb.copy_chunk_rows = %d",
 				rowLimit, rowLimit, rowLimit))
 		}
-		if len(parser.fields) != len(cols) {
+		if len(parser.fields) != numCols {
 			return newError(sqlstateCopyDataException,
-				fmt.Sprintf("COPY line %d: expected %d columns, got %d", lineNum, len(cols), len(parser.fields)))
+				fmt.Sprintf("COPY line %d: expected %d columns, got %d", lineNum, numCols, len(parser.fields))).
+				withWhere(fmt.Sprintf("COPY %s, line %d", cmd.table, lineNum))
 		}
+		base := batchCount * numCols
 		for i, f := range parser.fields {
 			if f.isNull {
-				args[i] = nil
+				batchArgs[base+i] = nil
 				continue
 			}
-			val, convErr := convertCopyFieldSlot(f.data, colInfos[i], &slots[i])
+			raw := f.data
+			if batchRows > 1 && colRetains[i] {
+				if len(raw) == 0 {
+					raw = nil
+				} else {
+					start := len(batchArena)
+					batchArena = append(batchArena, raw...)
+					raw = batchArena[start:len(batchArena):len(batchArena)]
+				}
+			}
+			val, convErr := convertCopyFieldSlot(raw, colInfos[i], &batchSlots[base+i])
 			if convErr != nil {
 				return newError(sqlstateInvalidTextRepresentation,
-					fmt.Sprintf("COPY line %d, column %s: %v", lineNum, cols[i], convErr))
+					fmt.Sprintf("COPY line %d, column %s: %v", lineNum, cols[i], convErr)).
+					withWhere(fmt.Sprintf("COPY %s, line %d", cmd.table, lineNum))
 			}
-			args[i] = val
+			batchArgs[base+i] = val
 		}
-		if _, execErr := stmt.Exec(ctx, args); execErr != nil {
-			return asPGError(execErr)
+		batchLines[batchCount] = lineNum
+		batchCount++
+		if batchCount >= batchRows {
+			return flushBatch()
 		}
-		rowCount++
-		chunkRows++
 		return nil
 	}
 
@@ -862,6 +1066,9 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 			if copyErr == nil && !eofMarker && len(pending) > 0 {
 				copyErr = processLine(pending)
 			}
+			if copyErr == nil {
+				copyErr = flushBatch()
+			}
 			if copyErr != nil {
 				rollbackIfNeeded()
 				return copyErr
@@ -872,7 +1079,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 				}
 				startedTx = false
 			}
-			s.w.commandCompleteCopy(int64(rowCount))
+			s.w.commandCompleteCopy(rowCount)
 			return nil
 		case msgCopyFail:
 			rollbackIfNeeded()
@@ -930,31 +1137,75 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 	colNames := stmt.Columns()
 	s.w.copyOutResponse(formatText, len(colNames))
 
-	lineBuf := make([]byte, 0, 256)
 	cellScratch := make([]byte, 0, 64)
+	s.w.begin(msgCopyData)
 	if cmd.header {
-		lineBuf = appendCopyHeaderRow(lineBuf[:0], colNames, cmd)
-		s.w.copyData(lineBuf)
+		s.w.buf = appendCopyHeaderRow(s.w.buf, colNames, cmd)
+		if len(s.w.buf) >= copyOutFrameBytes+5 {
+			s.w.end()
+			if cap(s.w.buf) > retainedBuffer {
+				s.w.buf = nil
+			}
+			if s.w.err != nil {
+				return s.w.err
+			}
+			s.w.begin(msgCopyData)
+		}
 	}
 
 	var count int64
 	for rows.Next() {
-		lineBuf = lineBuf[:0]
+		if count&63 == 0 {
+			if s.w.err != nil {
+				s.w.buf = s.w.buf[:0]
+				return s.w.err
+			}
+			if s.takeCancel() {
+				s.w.buf = s.w.buf[:0]
+				return s.queryCanceledError()
+			}
+		}
 		for i := range colNames {
 			if i > 0 {
-				lineBuf = append(lineBuf, cmd.delimiter)
+				s.w.buf = append(s.w.buf, cmd.delimiter)
 			}
-			lineBuf, cellScratch = appendCopyCell(lineBuf, cellScratch, rows.Cell(i), cmd)
+			s.w.buf, cellScratch = appendCopyCell(s.w.buf, cellScratch, rows.Cell(i), cmd)
 		}
-		lineBuf = append(lineBuf, '\n')
-		s.w.copyData(lineBuf)
+		s.w.buf = append(s.w.buf, '\n')
 		count++
+		if len(s.w.buf) >= copyOutFrameBytes+5 {
+			s.w.end()
+			if cap(s.w.buf) > retainedBuffer {
+				s.w.buf = nil
+			}
+			if s.w.err != nil {
+				return s.w.err
+			}
+			s.w.begin(msgCopyData)
+		}
 	}
 	if err := rows.Close(); err != nil {
-		return asPGError(err)
+		s.w.buf = s.w.buf[:0]
+		_ = s.takeCancel()
+		return s.backendError(err, selectSQL)
+	}
+	if s.takeCancel() {
+		s.w.buf = s.w.buf[:0]
+		return s.queryCanceledError()
+	}
+	if len(s.w.buf) > 5 {
+		s.w.end()
+		if cap(s.w.buf) > retainedBuffer {
+			s.w.buf = nil
+		}
+		if s.w.err != nil {
+			return s.w.err
+		}
+	} else {
+		s.w.buf = s.w.buf[:0]
 	}
 	s.w.copyDone()
-	s.w.commandCompleteCopy(int64(count))
+	s.w.commandCompleteCopy(count)
 	return nil
 }
 

@@ -38,3 +38,13 @@ func (e *FlatInsertEncoder) Encode(row *sqlast.InsertRow, args []any, maxBytes i
 	}
 	return encodeFlatInsertDocument(e.ordinals, e.keyBytes, e.insert, row, args, maxBytes)
 }
+
+// EncodeInto appends the canonical flat INSERT JSON document for row onto dst
+// and returns the extended slice, allowing multi-row callers to pack a batch
+// into one reusable arena.
+func (e *FlatInsertEncoder) EncodeInto(dst []byte, row *sqlast.InsertRow, args []any, maxBytes int) ([]byte, error) {
+	if e == nil || row == nil {
+		return dst, errors.New("vibedb: invalid flat INSERT encoder")
+	}
+	return encodeFlatInsertDocumentInto(dst, e.ordinals, e.keyBytes, e.insert, row, args, maxBytes, false)
+}

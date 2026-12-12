@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 const (
@@ -344,6 +345,13 @@ func columnNameFromPointer(ptr string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(trimmed, "~1", "/"), "~0", "~")
 }
 
+const pgCatalogJoinIntermediateResource = "pg_catalog user-table join materialization"
+
+// pgCatalogJoinScanHook is an internal test-only hook invoked after db.mu.RLock
+// is released and before scanning user tables into the temporary catalog-join
+// database. Nil in production.
+var pgCatalogJoinScanHook func()
+
 func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
@@ -383,7 +391,56 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 			physicalDeps = append(physicalDeps, dep)
 		}
 	}
+
+	// Acquire immutable user-table snapshot handles under db.mu.RLock and
+	// release db.mu immediately before scanning or copying rows so concurrent
+	// writers and DDL are never stalled behind a catalog-join table scan.
+	type physicalTableSnap struct {
+		name        string
+		table       *table
+		snap        *durable.Snapshot
+		maxKeyBytes int
+	}
+	var physicalSnaps []physicalTableSnap
+	closePhysicalSnaps := func() {
+		for i := range physicalSnaps {
+			if physicalSnaps[i].snap != nil {
+				_ = physicalSnaps[i].snap.Close()
+				physicalSnaps[i].snap = nil
+			}
+		}
+	}
+	if len(physicalDeps) > 0 && s.conn.tx == nil {
+		physicalSnaps = make([]physicalTableSnap, 0, len(physicalDeps))
+		for _, dep := range physicalDeps {
+			t, ok := s.conn.db.tables[dep.name]
+			if !ok {
+				closePhysicalSnaps()
+				s.conn.db.mu.RUnlock()
+				return nil, missingTableDependency(dep.name, dep.pos, false)
+			}
+			var snap *durable.Snapshot
+			var maxKeyBytes int
+			if t.collection != nil {
+				var snapErr error
+				snap, snapErr = t.collection.Snapshot()
+				if snapErr != nil {
+					closePhysicalSnaps()
+					s.conn.db.mu.RUnlock()
+					return nil, snapErr
+				}
+				maxKeyBytes = t.collection.MaxKeyBytes()
+			}
+			physicalSnaps = append(physicalSnaps, physicalTableSnap{
+				name:        dep.name,
+				table:       t,
+				snap:        snap,
+				maxKeyBytes: maxKeyBytes,
+			})
+		}
+	}
 	s.conn.db.mu.RUnlock()
+	defer closePhysicalSnaps()
 
 	var virtualDB store.Database
 	for _, depName := range virtualDeps {
@@ -397,10 +454,50 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 	}
 
 	// If the query joins pg_catalog with any user tables, copy those user tables
-	// into the same in-memory store.Database.
+	// into the same in-memory store.Database outside db.mu.RLock, checking
+	// cancellation periodically and enforcing the IntermediateBytes budget.
 	if len(physicalDeps) > 0 {
+		budgetLimit := s.conn.exec.Options.IntermediateBytes
+		switch {
+		case budgetLimit < -1:
+			return nil, fmt.Errorf(
+				"query: IntermediateBytes must be -1, zero, or positive, got %d",
+				budgetLimit,
+			)
+		case budgetLimit == 0:
+			budgetLimit = query.DefaultIntermediateBytes
+		}
+		cancelFlag := s.conn.exec.Options.Cancel
+		var materializedBytes int64
+		var rowsCopied int
+		checkRow := func(keyLen, docLen int) error {
+			if rowsCopied&63 == 0 {
+				if err := contextCheckpoint(ctx); err != nil {
+					return err
+				}
+				if cancelFlag != nil && cancelFlag.Canceled() {
+					return query.ErrCanceled
+				}
+			}
+			rowsCopied++
+			if budgetLimit < 0 {
+				return nil
+			}
+			rowBytes := insertSelectSaturatedAdd(int64(keyLen)+int64(docLen), 64)
+			next := insertSelectSaturatedAdd(materializedBytes, rowBytes)
+			if next > budgetLimit {
+				return &query.IntermediateBudgetError{
+					Resource: pgCatalogJoinIntermediateResource,
+					Bytes:    next,
+					Limit:    budgetLimit,
+				}
+			}
+			materializedBytes = next
+			return nil
+		}
+
 		if s.conn.tx != nil {
-			if err := s.conn.tx.beginQueryStatement(ctx, s); err != nil {
+			if err := s.conn.tx.beginVirtualCatalogQueryStatement(ctx, s, physicalDeps); err != nil {
 				return nil, err
 			}
 			for _, dep := range physicalDeps {
@@ -420,6 +517,9 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 						if !state.Keep(key) {
 							return nil
 						}
+						if err := checkRow(len(key), len(doc)); err != nil {
+							return err
+						}
 						if _, err := col.Put(string(key), doc); err != nil {
 							return err
 						}
@@ -433,47 +533,43 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 					if m.remove {
 						continue
 					}
+					if err := checkRow(len(key), len(m.document)); err != nil {
+						return nil, err
+					}
 					if _, err := col.Put(key, m.document); err != nil {
 						return nil, err
 					}
 				}
 			}
 		} else {
-			if err := rlockContext(ctx, &s.conn.db.mu); err != nil {
-				return nil, err
+			if hook := pgCatalogJoinScanHook; hook != nil {
+				hook()
 			}
-			for _, dep := range physicalDeps {
-				t, ok := s.conn.db.tables[dep.name]
-				if !ok {
-					s.conn.db.mu.RUnlock()
-					return nil, missingTableDependency(dep.name, dep.pos, false)
-				}
-				snap, err := t.collection.Snapshot()
+			for i := range physicalSnaps {
+				ps := &physicalSnaps[i]
+				col, err := virtualDB.CreateCollection(ps.name, store.Options{})
 				if err != nil {
-					s.conn.db.mu.RUnlock()
 					return nil, err
 				}
-				col, err := virtualDB.CreateCollection(dep.name, store.Options{})
-				if err != nil {
-					_ = snap.Close()
-					s.conn.db.mu.RUnlock()
-					return nil, err
+				if ps.snap == nil {
+					continue
 				}
-				rangeErr := rangeTableSnapshotRaw(t, snap, t.collection.MaxKeyBytes(), func(key, doc []byte) error {
+				rangeErr := rangeTableSnapshotRaw(ps.table, ps.snap, ps.maxKeyBytes, func(key, doc []byte) error {
+					if err := checkRow(len(key), len(doc)); err != nil {
+						return err
+					}
 					_, putErr := col.Put(string(key), doc)
 					return putErr
 				})
-				closeErr := snap.Close()
+				closeErr := ps.snap.Close()
+				ps.snap = nil
 				if rangeErr != nil {
-					s.conn.db.mu.RUnlock()
 					return nil, rangeErr
 				}
 				if closeErr != nil {
-					s.conn.db.mu.RUnlock()
 					return nil, closeErr
 				}
 			}
-			s.conn.db.mu.RUnlock()
 		}
 	}
 

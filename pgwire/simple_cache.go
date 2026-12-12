@@ -71,12 +71,14 @@ func simpleCacheInput(text string) (string, bool) {
 // the statement was stored; over-budget statements simply run uncached, so
 // caching can never fail a query that would otherwise succeed.
 func (s *session) storeSimple(text string, stmt *prepared) bool {
+	evicted := false
 	if old, ok := s.simpleCache[text]; ok {
 		// A generation boundary retired this entry; drop it before the
 		// fresh preparation replaces the slot, keeping the byte budget
 		// and the FIFO order exact.
 		old.release()
 		s.statementBytes -= old.retainedBytes
+		evicted = true
 		delete(s.simpleCache, text)
 		for i, key := range s.simpleOrder {
 			if key == text {
@@ -87,6 +89,9 @@ func (s *session) storeSimple(text string, stmt *prepared) bool {
 	}
 	charge := preparedInputCharge("", text, 0) + preparedDerivedCharge(stmt)
 	if charge > maxPreparedInputBytes {
+		if evicted {
+			_ = s.syncConnMem()
+		}
 		return false
 	}
 	if s.simpleCache == nil {
@@ -98,16 +103,28 @@ func (s *session) storeSimple(text string, stmt *prepared) bool {
 		if old, ok := s.simpleCache[victim]; ok {
 			old.release()
 			s.statementBytes -= old.retainedBytes
+			evicted = true
 		}
 		delete(s.simpleCache, victim)
 		s.simpleOrder = append(s.simpleOrder[:0], s.simpleOrder[1:]...)
 	}
-	// NOTE: the byte charge is returned to statementBytes only here at
-	// eviction time. clearSimpleCache never adjusts the budget itself: both
-	// of its callers (DISCARD ALL, session teardown) zero the budget around
-	// it.
 	if len(s.simpleOrder) >= simpleCacheMaxEntries ||
 		s.statementBytes+charge > maxPreparedInputBytes {
+		if evicted {
+			_ = s.syncConnMem()
+		}
+		return false
+	}
+	prevStatementBytes := s.statementBytes
+	s.statementBytes += charge
+	if err := s.syncConnMem(); err != nil {
+		// Node connection share is full: run this query uncached rather than
+		// failing a query that would otherwise succeed, while keeping
+		// statementBytes and ShareConnections exactly synchronized.
+		s.statementBytes = prevStatementBytes
+		if evicted {
+			_ = s.syncConnMem()
+		}
 		return false
 	}
 	// prepareSimple owns text before compiling and passes this same allocation
@@ -118,17 +135,27 @@ func (s *session) storeSimple(text string, stmt *prepared) bool {
 	stmt.retainedBytes = charge
 	s.simpleCache[key] = stmt
 	s.simpleOrder = append(s.simpleOrder, key)
-	s.statementBytes += charge
 	return true
 }
 
-// clearSimpleCache releases every cached simple preparation. DISCARD ALL
-// honors it like the named tables: a pooled client must be sure it got a
-// clean connection.
+// clearSimpleCache releases every cached simple preparation and returns its
+// retained-byte charge to statementBytes and the node connection memory share.
+// Both SET vibedb.typed_results toggles and DISCARD ALL rely on this keeping
+// statementBytes and ShareConnections free of drift.
 func (s *session) clearSimpleCache() {
+	if len(s.simpleCache) == 0 && len(s.simpleOrder) == 0 {
+		return
+	}
 	for _, stmt := range s.simpleCache {
-		stmt.release()
+		if stmt != nil {
+			s.statementBytes -= stmt.retainedBytes
+			stmt.release()
+		}
+	}
+	if s.statementBytes < 0 {
+		s.statementBytes = 0
 	}
 	s.simpleCache = nil
 	s.simpleOrder = nil
+	_ = s.syncConnMem()
 }

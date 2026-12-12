@@ -139,17 +139,40 @@ func (a *pgCatalogOIDAlloc) alloc(key pgCatalogOIDKey) uint32 {
 	}
 }
 
+type rowDescTableCol struct {
+	attrNum    int16
+	colInfo    sqldriver.ColumnInfo
+	hasColInfo bool
+}
+
 type rowDescCatalog struct {
-	session         *session
-	tables          []sqldriver.TableInfo
-	tableOIDsInline [16]uint32
-	tableOIDsExtra  []uint32
-	tableOIDDone    int
-	views           []sqldriver.ViewInfo
-	viewsLoaded     bool
-	viewOIDs        []uint32
-	viewOIDDone     int
-	alloc           pgCatalogOIDAlloc
+	session            *session
+	epoch              uint64
+	epochProvider      BackendCatalogEpoch
+	cached             bool
+	tables             []sqldriver.TableInfo
+	tableByName        map[string]int
+	hasMixedCaseTables bool
+	tableCols          []map[string]rowDescTableCol
+	tableOIDsInline    [16]uint32
+	tableOIDsExtra     []uint32
+	tableOIDDone       int
+	views              []sqldriver.ViewInfo
+	viewByName         map[string]int
+	hasMixedCaseViews  bool
+	viewsLoaded        bool
+	viewOIDs           []uint32
+	viewOIDDone        int
+	alloc              pgCatalogOIDAlloc
+}
+
+func hasASCIIUpper(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *rowDescCatalog) initTables(tables []sqldriver.TableInfo) {
@@ -165,6 +188,16 @@ func (c *rowDescCatalog) initTables(tables []sqldriver.TableInfo) {
 	if len(tables) > len(c.tableOIDsInline) {
 		c.tableOIDsExtra = make([]uint32, len(tables)-len(c.tableOIDsInline))
 	}
+	if c.cached && len(tables) > 0 {
+		c.tableByName = make(map[string]int, len(tables))
+		for i := range tables {
+			name := tables[i].Name
+			c.tableByName[name] = i
+			if !c.hasMixedCaseTables && hasASCIIUpper(name) {
+				c.hasMixedCaseTables = true
+			}
+		}
+	}
 }
 
 func hasPGCatalogPrefix(name string) bool {
@@ -173,6 +206,19 @@ func hasPGCatalogPrefix(name string) bool {
 
 func (c *rowDescCatalog) findTable(name string) (int, bool) {
 	if name == "" || hasPGCatalogPrefix(name) || len(c.tables) == 0 {
+		return -1, false
+	}
+	if c.tableByName != nil {
+		if idx, ok := c.tableByName[name]; ok {
+			return idx, true
+		}
+		if c.hasMixedCaseTables || hasASCIIUpper(name) {
+			for i := range c.tables {
+				if strings.EqualFold(c.tables[i].Name, name) {
+					return i, true
+				}
+			}
+		}
 		return -1, false
 	}
 	if idx, ok := slices.BinarySearchFunc(c.tables, name, func(t sqldriver.TableInfo, target string) int {
@@ -233,7 +279,23 @@ func (c *rowDescCatalog) loadViews() {
 		return
 	}
 	views, err := lister.Views(c.session.operationContext())
-	if err != nil || len(views) == 0 {
+	if err != nil {
+		// Do not pin an error result across future queries.
+		if c.cached {
+			c.viewsLoaded = false
+		}
+		return
+	}
+	if c.cached && c.epochProvider != nil && c.epoch != 0 && c.epochProvider.CatalogEpoch() != c.epoch {
+		// DDL raced with lazy view loading: drop the stale session cache entry
+		// so the next query rebuilds at the new epoch.
+		if c.session.rowDescCat == c {
+			c.session.rowDescCat = nil
+			c.session.rowDescEpoch = 0
+		}
+		c.cached = false
+	}
+	if len(views) == 0 {
 		return
 	}
 	if !slices.IsSortedFunc(views, func(a, b sqldriver.ViewInfo) int {
@@ -246,6 +308,16 @@ func (c *rowDescCatalog) loadViews() {
 	}
 	c.views = views
 	c.viewOIDs = make([]uint32, len(views))
+	if c.cached {
+		c.viewByName = make(map[string]int, len(views))
+		for i := range views {
+			name := views[i].Name
+			c.viewByName[name] = i
+			if !c.hasMixedCaseViews && hasASCIIUpper(name) {
+				c.hasMixedCaseViews = true
+			}
+		}
+	}
 }
 
 func (c *rowDescCatalog) findView(name string) (int, bool) {
@@ -254,6 +326,19 @@ func (c *rowDescCatalog) findView(name string) (int, bool) {
 	}
 	c.loadViews()
 	if len(c.views) == 0 {
+		return -1, false
+	}
+	if c.viewByName != nil {
+		if idx, ok := c.viewByName[name]; ok {
+			return idx, true
+		}
+		if c.hasMixedCaseViews || hasASCIIUpper(name) {
+			for i := range c.views {
+				if strings.EqualFold(c.views[i].Name, name) {
+					return i, true
+				}
+			}
+		}
 		return -1, false
 	}
 	if idx, ok := slices.BinarySearchFunc(c.views, name, func(v sqldriver.ViewInfo, target string) int {
@@ -281,6 +366,89 @@ func (c *rowDescCatalog) viewOID(idx int) uint32 {
 		c.viewOIDDone++
 	}
 	return c.viewOIDs[idx]
+}
+
+func (c *rowDescCatalog) ensureTableCols(idx int) map[string]rowDescTableCol {
+	if idx < 0 || idx >= len(c.tables) {
+		return nil
+	}
+	if c.tableCols == nil {
+		c.tableCols = make([]map[string]rowDescTableCol, len(c.tables))
+	}
+	if cols := c.tableCols[idx]; cols != nil {
+		return cols
+	}
+	info := &c.tables[idx]
+	cols := make(map[string]rowDescTableCol, len(info.Columns)+1)
+	attnum := int32(0)
+	// 1. Declared schema columns in canonical order, skipping duplicates.
+	for i := range info.Columns {
+		p := info.Columns[i].Path
+		if _, dup := cols[p]; dup {
+			continue
+		}
+		attnum++
+		if attnum > math.MaxInt16 {
+			break
+		}
+		cols[p] = rowDescTableCol{
+			attrNum:    int16(attnum),
+			colInfo:    info.Columns[i],
+			hasColInfo: true,
+		}
+	}
+	// 2. Primary key pointer (e.g. schema-free table with PRIMARY KEY (id)).
+	if info.PrimaryKey != "" && attnum < math.MaxInt16 {
+		if _, seen := cols[info.PrimaryKey]; !seen {
+			attnum++
+			cols[info.PrimaryKey] = rowDescTableCol{
+				attrNum: int16(attnum),
+			}
+		}
+	}
+	// 3. Indexed pointers not in schema or primary key.
+	for ii := range info.Indexes {
+		if attnum >= math.MaxInt16 {
+			break
+		}
+		for _, ptr := range info.Indexes[ii].Paths {
+			if _, seen := cols[ptr]; seen {
+				continue
+			}
+			attnum++
+			if attnum > math.MaxInt16 {
+				break
+			}
+			cols[ptr] = rowDescTableCol{
+				attrNum: int16(attnum),
+			}
+		}
+	}
+	c.tableCols[idx] = cols
+	return cols
+}
+
+func (c *rowDescCatalog) lookupTableColumnBytes(idx int, ptr []byte) (rowDescTableCol, bool) {
+	if idx < 0 || idx >= len(c.tables) {
+		return rowDescTableCol{}, false
+	}
+	if c.cached || len(c.tables[idx].Columns) >= 16 {
+		cols := c.ensureTableCols(idx)
+		if cols == nil {
+			return rowDescTableCol{}, false
+		}
+		entry, ok := cols[string(ptr)]
+		return entry, ok
+	}
+	attrNum, colInfo, hasCol, ok := lookupTableColumn(c.tables[idx], string(ptr))
+	if !ok {
+		return rowDescTableCol{}, false
+	}
+	return rowDescTableCol{
+		attrNum:    attrNum,
+		colInfo:    colInfo,
+		hasColInfo: hasCol,
+	}, true
 }
 
 // lookupTableColumn finds pointer's 1-based pg_attribute.attnum and declared
@@ -426,11 +594,11 @@ const (
 )
 
 type sourceRelation struct {
-	kind    sourceRelKind
-	oid     uint32
-	table   sqldriver.TableInfo
-	view    sqldriver.ViewInfo
-	derived []colOrigin
+	kind     sourceRelKind
+	oid      uint32
+	tableIdx int
+	viewIdx  int
+	derived  []colOrigin
 }
 
 func directFieldPath(field *sqlast.ResultColumn) (*sqlast.PathExpr, bool) {
@@ -589,26 +757,67 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 		return
 	}
 
-	tables, err := s.sql.Tables(s.operationContext())
-	if err != nil {
+	cat, ok := s.acquireRowDescCatalog()
+	if !ok {
 		return
 	}
-	if len(tables) == 0 {
-		if _, hasViews := s.sql.(interface {
-			Views(context.Context) ([]sqldriver.ViewInfo, error)
-		}); !hasViews {
-			return
-		}
-	}
-	var cat rowDescCatalog
-	cat.session = s
-	cat.initTables(tables)
 
 	if mergeStmt != nil {
 		cat.enrichMergeReturning(cols, sel, mergeStmt, allowOID, applyTyped)
 		return
 	}
 	cat.enrichSelect(cols, sel, dmlTable, allowOID, applyTyped)
+}
+
+func (s *session) acquireRowDescCatalog() (*rowDescCatalog, bool) {
+	if provider, hasEpoch := s.sql.(BackendCatalogEpoch); hasEpoch {
+		epoch := provider.CatalogEpoch()
+		if epoch != 0 {
+			if s.rowDescCat != nil && s.rowDescEpoch == epoch {
+				if len(s.rowDescCat.tables) == 0 && !s.hasViewLister() {
+					return nil, false
+				}
+				return s.rowDescCat, true
+			}
+			tables, err := s.sql.Tables(s.operationContext())
+			if err != nil {
+				return nil, false
+			}
+			cat := &rowDescCatalog{
+				session:       s,
+				epoch:         epoch,
+				epochProvider: provider,
+				cached:        true,
+			}
+			cat.initTables(tables)
+			if provider.CatalogEpoch() == epoch {
+				s.rowDescCat = cat
+				s.rowDescEpoch = epoch
+			}
+			if len(cat.tables) == 0 && !s.hasViewLister() {
+				return nil, false
+			}
+			return cat, true
+		}
+	}
+
+	tables, err := s.sql.Tables(s.operationContext())
+	if err != nil {
+		return nil, false
+	}
+	if len(tables) == 0 && !s.hasViewLister() {
+		return nil, false
+	}
+	cat := &rowDescCatalog{session: s}
+	cat.initTables(tables)
+	return cat, true
+}
+
+func (s *session) hasViewLister() bool {
+	_, ok := s.sql.(interface {
+		Views(context.Context) ([]sqldriver.ViewInfo, error)
+	})
+	return ok
 }
 
 func (c *rowDescCatalog) buildSources(dst []sourceRelation, sel *sqlast.SelectStmt, dmlTable string, depth int) ([]sourceRelation, bool) {
@@ -618,9 +827,9 @@ func (c *rowDescCatalog) buildSources(dst []sourceRelation, sel *sqlast.SelectSt
 			return nil, false
 		}
 		dst = append(dst[:0], sourceRelation{
-			kind:  sourceRelTable,
-			oid:   c.tableOID(idx),
-			table: c.tables[idx],
+			kind:     sourceRelTable,
+			oid:      c.tableOID(idx),
+			tableIdx: idx,
 		})
 		return dst, true
 	}
@@ -641,16 +850,16 @@ func (c *rowDescCatalog) buildSources(dst []sourceRelation, sel *sqlast.SelectSt
 		case sqlast.RelationCollection:
 			if idx, ok := c.findTable(ref.Name); ok {
 				sources[i] = sourceRelation{
-					kind:  sourceRelTable,
-					oid:   c.tableOID(idx),
-					table: c.tables[idx],
+					kind:     sourceRelTable,
+					oid:      c.tableOID(idx),
+					tableIdx: idx,
 				}
 				any = true
 			} else if vIdx, ok := c.findView(ref.Name); ok {
 				sources[i] = sourceRelation{
-					kind: sourceRelView,
-					oid:  c.viewOID(vIdx),
-					view: c.views[vIdx],
+					kind:    sourceRelView,
+					oid:     c.viewOID(vIdx),
+					viewIdx: vIdx,
 				}
 				any = true
 			}
@@ -709,7 +918,7 @@ func (c *rowDescCatalog) resolveDerivedOutputs(q *sqlast.SelectStmt, depth int) 
 			case sourceRelDerived:
 				out = append(out, src.derived...)
 			case sourceRelView:
-				for j, name := range src.view.Outputs {
+				for j, name := range c.views[src.viewIdx].Outputs {
 					if j+1 > math.MaxInt16 {
 						return nil, false
 					}
@@ -735,7 +944,7 @@ func (c *rowDescCatalog) resolveDerivedOutputs(q *sqlast.SelectStmt, depth int) 
 			}
 			continue
 		}
-		origin := resolvePathOrigin(single, sources, path)
+		origin := c.resolvePathOrigin(single, sources, path)
 		origin.name = derivedFieldName(field, path)
 		out = append(out, origin)
 	}
@@ -783,7 +992,7 @@ func sourceForPath(sel *sqlast.SelectStmt, sources []sourceRelation, p *sqlast.P
 	return &sources[srcIdx]
 }
 
-func resolvePathOrigin(sel *sqlast.SelectStmt, sources []sourceRelation, p *sqlast.PathExpr) colOrigin {
+func (c *rowDescCatalog) resolvePathOrigin(sel *sqlast.SelectStmt, sources []sourceRelation, p *sqlast.PathExpr) colOrigin {
 	src := sourceForPath(sel, sources, p)
 	if src == nil || len(p.Segments) == 0 {
 		return colOrigin{}
@@ -791,13 +1000,13 @@ func resolvePathOrigin(sel *sqlast.SelectStmt, sources []sourceRelation, p *sqla
 	switch src.kind {
 	case sourceRelTable:
 		var ptrBuf [128]byte
-		ptr := string(p.AppendPointer(ptrBuf[:0]))
-		if attrNum, colInfo, hasCol, ok := lookupTableColumn(src.table, ptr); ok {
+		ptr := p.AppendPointer(ptrBuf[:0])
+		if entry, ok := c.lookupTableColumnBytes(src.tableIdx, ptr); ok {
 			return colOrigin{
 				tableOID:   src.oid,
-				attrNum:    attrNum,
-				colInfo:    colInfo,
-				hasColInfo: hasCol,
+				attrNum:    entry.attrNum,
+				colInfo:    entry.colInfo,
+				hasColInfo: entry.hasColInfo,
 			}
 		}
 		if len(p.Segments) == 1 && !p.Segments[0].IsIndex && p.Segments[0].Key == sqlast.DocumentColumn {
@@ -805,7 +1014,7 @@ func resolvePathOrigin(sel *sqlast.SelectStmt, sources []sourceRelation, p *sqla
 		}
 	case sourceRelView:
 		if len(p.Segments) == 1 && !p.Segments[0].IsIndex {
-			if attrNum, ok := lookupViewColumn(src.view, p.Segments[0].Key); ok {
+			if attrNum, ok := lookupViewColumn(c.views[src.viewIdx], p.Segments[0].Key); ok {
 				return colOrigin{tableOID: src.oid, attrNum: attrNum}
 			}
 		}
@@ -864,7 +1073,7 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 			if !ok {
 				continue
 			}
-			applyColOrigin(&cols[i], resolvePathOrigin(sel, sources, p), allowOID, applyTyped)
+			applyColOrigin(&cols[i], c.resolvePathOrigin(sel, sources, p), allowOID, applyTyped)
 		}
 		return
 	}
@@ -897,7 +1106,7 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 					}
 					continue
 				}
-				applyColOrigin(&cols[i], resolvePathOrigin(sel, sources, p), allowOID, applyTyped)
+				applyColOrigin(&cols[i], c.resolvePathOrigin(sel, sources, p), allowOID, applyTyped)
 			}
 			return
 		}
@@ -914,7 +1123,7 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 			continue
 		}
 		if len(p.Segments) != 0 {
-			expanded = append(expanded, resolvePathOrigin(sel, sources, p))
+			expanded = append(expanded, c.resolvePathOrigin(sel, sources, p))
 			continue
 		}
 		src := sourceForPath(sel, sources, p)
@@ -926,7 +1135,7 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 		case sourceRelDerived:
 			expanded = append(expanded, src.derived...)
 		case sourceRelView:
-			for j, outName := range src.view.Outputs {
+			for j, outName := range c.views[src.viewIdx].Outputs {
 				if j+1 > math.MaxInt16 {
 					aligned = false
 					break
@@ -947,13 +1156,13 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 						expanded = append(expanded, colOrigin{tableOID: src.oid, attrNum: 0})
 						continue
 					}
-					ptr := string(appendColumnPointer(ptrBuf[:0], cols[k].name))
-					if attrNum, colInfo, hasCol, ok := lookupTableColumn(src.table, ptr); ok {
+					ptr := appendColumnPointer(ptrBuf[:0], cols[k].name)
+					if entry, ok := c.lookupTableColumnBytes(src.tableIdx, ptr); ok {
 						expanded = append(expanded, colOrigin{
 							tableOID:   src.oid,
-							attrNum:    attrNum,
-							colInfo:    colInfo,
-							hasColInfo: hasCol,
+							attrNum:    entry.attrNum,
+							colInfo:    entry.colInfo,
+							hasColInfo: entry.hasColInfo,
 						})
 					} else {
 						expanded = append(expanded, colOrigin{})
@@ -989,20 +1198,20 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 		if name == "" || name == "*" || strings.HasSuffix(name, ".*") {
 			continue
 		}
-		ptr := string(appendColumnPointer(ptrBuf[:0], name))
+		ptr := appendColumnPointer(ptrBuf[:0], name)
 		var matched colOrigin
 		found := 0
 		for si := range sources {
 			if sources[si].kind != sourceRelTable {
 				continue
 			}
-			if attrNum, colInfo, hasCol, ok := lookupTableColumn(sources[si].table, ptr); ok {
+			if entry, ok := c.lookupTableColumnBytes(sources[si].tableIdx, ptr); ok {
 				if found == 0 {
 					matched = colOrigin{
 						tableOID:   sources[si].oid,
-						attrNum:    attrNum,
-						colInfo:    colInfo,
-						hasColInfo: hasCol,
+						attrNum:    entry.attrNum,
+						colInfo:    entry.colInfo,
+						hasColInfo: entry.hasColInfo,
 					}
 					found = 1
 				} else {
@@ -1083,13 +1292,13 @@ func (c *rowDescCatalog) enrichMergeReturning(cols []column, sel *sqlast.SelectS
 		default:
 			continue
 		}
-		ptr := string(appendColumnPointer(ptrBuf[:0], colName))
-		if attrNum, colInfo, hasCol, ok := lookupTableColumn(c.tables[tblIdx], ptr); ok {
+		ptr := appendColumnPointer(ptrBuf[:0], colName)
+		if entry, ok := c.lookupTableColumnBytes(tblIdx, ptr); ok {
 			applyColOrigin(&cols[i], colOrigin{
 				tableOID:   tblOID,
-				attrNum:    attrNum,
-				colInfo:    colInfo,
-				hasColInfo: hasCol,
+				attrNum:    entry.attrNum,
+				colInfo:    entry.colInfo,
+				hasColInfo: entry.hasColInfo,
 			}, allowOID, applyTyped)
 		}
 	}

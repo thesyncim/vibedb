@@ -62,15 +62,6 @@ func nativeColumnTypeForJSONType(jt sqlast.JSONType) (columnType, bool) {
 	}
 }
 
-// applyTypedResultColumns upgrades plain typeJSON projections in cols to native
-// PostgreSQL wire types (text, int8, float8, bool, date, time, timestamp,
-// timestamptz, uuid, bytea, numeric) using declared table schemas when
-// vibedb.typed_results is enabled. Covers SELECT projections, table aliases,
-// joins, SELECT *, and INSERT/UPDATE/DELETE ... RETURNING.
-func (s *session) applyTypedResultColumns(cols []column, sqlText string) {
-	s.enrichResultColumns(cols, sqlText, true)
-}
-
 func nativeTypedCellWireSize(cell query.Cell, oid int32, format int16) (int, error) {
 	switch oid {
 	case oidNumeric:

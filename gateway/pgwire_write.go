@@ -694,6 +694,13 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 			if err != nil {
 				return nil, err
 			}
+			// Own borrowed string/document slices so buffered writes stay valid
+			// across subsequent statements (such as batched COPY FROM STDIN).
+			if (params[i].Kind == shardservice.ParamString || params[i].Kind == shardservice.ParamDocument) && len(params[i].Bytes) > 0 {
+				start := len(txParamBuf)
+				txParamBuf = append(txParamBuf, params[i].Bytes...)
+				params[i].Bytes = txParamBuf[start:len(txParamBuf):len(txParamBuf)]
+			}
 		}
 		s.txWrites = append(s.txWrites, Query{
 			SQL: p.text, Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,

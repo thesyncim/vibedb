@@ -1305,15 +1305,30 @@ func (c *conn) insertLocked(
 	}
 	candidateBytes := 0
 	cancellable := contextCanCancel(ctx)
+	var flatBuf []byte
+	var flatBufPtr *[]byte
+	if returning == nil {
+		flatBuf = c.flatInsertBuf[:0]
+		flatBufPtr = &flatBuf
+		defer func() {
+			if cap(flatBuf) > maxRetainedFlatInsertBuf {
+				c.flatInsertBuf = nil
+			} else {
+				c.flatInsertBuf = flatBuf[:0]
+			}
+		}()
+	}
 	for i := range tree.Rows {
 		if cancellable {
 			if err := contextCheckpoint(ctx); err != nil {
 				return nil, err
 			}
 		}
-		document, key, err := resolveInsertRow(
+		document, key, err := resolveInsertRowInto(
+			flatBufPtr,
 			statement, tree, &tree.Rows[i], args,
 			t.meta, t.primary, limits, &c.seqSession,
+			c.argsRawValidated,
 		)
 		if err == nil && len(t.primaries) > 1 {
 			key, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
@@ -2048,6 +2063,8 @@ func putSeedsAtomic(collection *durable.Collection, seeds []seedDocument) error 
 	}))
 }
 
+const maxRetainedFlatInsertBuf = 256 << 10
+
 func resolveInsertRow(
 	statement *query.DMLStatement,
 	insert *sqlast.InsertStmt,
@@ -2058,6 +2075,21 @@ func resolveInsertRow(
 	limits durable.Options,
 	seqProvider query.SequenceProvider,
 ) ([]byte, string, error) {
+	return resolveInsertRowInto(nil, statement, insert, row, args, meta, primary, limits, seqProvider, false)
+}
+
+func resolveInsertRowInto(
+	bufPtr *[]byte,
+	statement *query.DMLStatement,
+	insert *sqlast.InsertStmt,
+	row *sqlast.InsertRow,
+	args []any,
+	meta *tableMeta,
+	primary vibejson.CompiledPointer,
+	limits durable.Options,
+	seqProvider query.SequenceProvider,
+	rawValidated bool,
+) ([]byte, string, error) {
 	var document []byte
 	var err error
 	if len(insert.Columns) == 0 {
@@ -2066,11 +2098,29 @@ func resolveInsertRow(
 		document, err = encodeFlatInsertDocumentWithExprs(
 			statement.SQL(), insert, row, args, limits.MaxDocumentBytes, seqProvider,
 		)
-	} else {
-		document, err = encodeFlatInsertDocument(
+	} else if bufPtr != nil {
+		start := len(*bufPtr)
+		var next []byte
+		next, err = encodeFlatInsertDocumentInto(
+			*bufPtr,
 			statement.InsertFlatFieldOrdinals(), statement.InsertFlatKeyJSONBytes(),
 			insert, row, args,
 			limits.MaxDocumentBytes,
+			rawValidated,
+		)
+		if err != nil {
+			*bufPtr = next[:start]
+			return nil, "", err
+		}
+		*bufPtr = next
+		document = next[start:len(next):len(next)]
+	} else {
+		document, err = encodeFlatInsertDocumentInto(
+			nil,
+			statement.InsertFlatFieldOrdinals(), statement.InsertFlatKeyJSONBytes(),
+			insert, row, args,
+			limits.MaxDocumentBytes,
+			rawValidated,
 		)
 	}
 	if err != nil {
@@ -2136,7 +2186,7 @@ func (d *flatInsertDocument) MarshalVibeJSON(
 			w = w.Null()
 			continue
 		}
-		value, err := flatInsertOperandValue(d.row.Values[ordinal], d.args)
+		value, err := operandValueWithValidation(d.row.Values[ordinal], d.args, false, false)
 		if err == nil {
 			w, err = appendFlatInsertScalar(w, value)
 		}
@@ -2240,11 +2290,24 @@ func encodeFlatInsertDocument(
 	args []any,
 	maxDocumentBytes int,
 ) ([]byte, error) {
+	return encodeFlatInsertDocumentInto(nil, ordinals, keyJSONBytes, insert, row, args, maxDocumentBytes, false)
+}
+
+func encodeFlatInsertDocumentInto(
+	dst []byte,
+	ordinals []uint32,
+	keyJSONBytes uint64,
+	insert *sqlast.InsertStmt,
+	row *sqlast.InsertRow,
+	args []any,
+	maxDocumentBytes int,
+	rawValidated bool,
+) ([]byte, error) {
 	if len(ordinals) == 0 || len(insert.Columns) != len(row.Values) {
-		return nil, errors.New("vibedb: internal flat INSERT shape is incomplete")
+		return dst, errors.New("vibedb: internal flat INSERT shape is incomplete")
 	}
 	if maxDocumentBytes < 0 {
-		return nil, durable.ErrDocumentTooLarge
+		return dst, durable.ErrDocumentTooLarge
 	}
 	maxBytes := uint64(maxDocumentBytes)
 	encodedBytes := uint64(2)                      // opening and closing object braces
@@ -2256,35 +2319,41 @@ func encodeFlatInsertDocument(
 		if row.Values[index].Kind == sqlast.OperandDefault {
 			continue
 		}
-		value, err := flatInsertOperandValue(row.Values[index], args)
+		value, err := operandValueWithValidation(row.Values[index], args, false, false)
 		if err != nil {
-			return nil, err
+			return dst, err
 		}
-		scalarBytes, err := flatScalarEncodedCapacity(value, maxBytes)
+		scalarBytes, err := flatScalarEncodedCapacityWithRaw(value, maxBytes, rawValidated)
 		if err != nil {
-			return nil, err
+			return dst, err
 		}
 		if !addFlatEncodedBytes(&encodedBytes, scalarBytes, maxBytes) {
-			return nil, durable.ErrDocumentTooLarge
+			return dst, durable.ErrDocumentTooLarge
 		}
 	}
 	// Inspect operands before rejecting immutable key/structure overhead so an
 	// unbound or malformed scalar retains binding-error priority.
 	if !addFlatEncodedBytes(&encodedBytes, keyJSONBytes, maxBytes) ||
 		!addFlatEncodedBytes(&encodedBytes, structuralBytes, maxBytes) {
-		return nil, durable.ErrDocumentTooLarge
+		return dst, durable.ErrDocumentTooLarge
 	}
 	document := flatInsertDocumentPool.Get().(*flatInsertDocument)
 	*document = flatInsertDocument{
 		insert: insert, row: row, args: args, ordinals: ordinals,
 	}
-	encoded, err := flatInsertEncoder.AppendJSON(
-		make([]byte, 0, int(encodedBytes)), document,
-	)
+	need := int(encodedBytes)
+	if dst == nil {
+		dst = make([]byte, 0, need)
+	} else if cap(dst)-len(dst) < need {
+		grown := make([]byte, len(dst), len(dst)+max(need, cap(dst)))
+		copy(grown, dst)
+		dst = grown
+	}
+	encoded, err := flatInsertEncoder.AppendJSON(dst, document)
 	documentErr := document.err
 	releaseFlatInsertDocument(document)
 	if documentErr != nil {
-		return nil, documentErr
+		return dst, documentErr
 	}
 	return encoded, err
 }
@@ -2295,6 +2364,10 @@ func releaseFlatInsertDocument(document *flatInsertDocument) {
 }
 
 func flatScalarEncodedCapacity(value any, limit uint64) (uint64, error) {
+	return flatScalarEncodedCapacityWithRaw(value, limit, false)
+}
+
+func flatScalarEncodedCapacityWithRaw(value any, limit uint64, rawValidated bool) (uint64, error) {
 	var encoded uint64
 	switch value := value.(type) {
 	case nil:
@@ -2336,11 +2409,15 @@ func flatScalarEncodedCapacity(value any, limit uint64) (uint64, error) {
 	case query.Number:
 		encoded = uint64(len(value))
 	case vibejson.RawValue:
-		raw, ok := flatInsertRawValueBytes(value)
-		if !ok {
-			return 0, errors.New("vibedb: raw scalar parameter must be a JSON number, object, or array")
+		if rawValidated {
+			encoded = uint64(len(value.TrimSpace().Src))
+		} else {
+			raw, ok := flatInsertRawValueBytes(value)
+			if !ok {
+				return 0, errors.New("vibedb: raw scalar parameter must be a JSON number, object, or array")
+			}
+			encoded = uint64(len(raw))
 		}
-		encoded = uint64(len(raw))
 	case *bool:
 		if *value {
 			encoded = 4
@@ -2487,13 +2564,9 @@ func appendFlatInsertScalar(
 	case query.Number:
 		return appendFlatInsertNumber(w, byteview.Bytes(string(value)))
 	case vibejson.RawValue:
-		// RawValue carries zero-copy exact JSON numbers or validated JSON
-		// objects/arrays (e.g. for COPY FROM into typed OBJECT/ARRAY/ANY columns).
-		raw, ok := flatInsertRawValueBytes(value)
-		if !ok {
-			return w, errors.New("vibedb: raw scalar parameter must be a JSON number, object, or array")
-		}
-		return w.RawBytesUnchecked(raw), nil
+		// RawValue was already validated during the capacity pass
+		// (flatScalarEncodedCapacityWithRaw / runtimeValues); avoid re-parsing.
+		return w.RawBytesUnchecked(value.TrimSpace().Src), nil
 	case *bool:
 		return w.Bool(*value), nil
 	case *int64:
@@ -2523,14 +2596,17 @@ func appendFlatInsertNumber(
 // INSERT encoding: exact JSON numbers (zero-copy) or validated JSON objects
 // and arrays (for typed OBJECT/ARRAY/ANY/JSON columns).
 func flatInsertRawValueBytes(value vibejson.RawValue) ([]byte, bool) {
-	if raw, ok := value.NumberBytes(); ok {
-		return raw, true
-	}
 	raw := value.TrimSpace().Src
-	if len(raw) > 0 && (raw[0] == '{' || raw[0] == '[') && vibejson.Valid(raw) {
-		return raw, true
+	if len(raw) == 0 {
+		return nil, false
 	}
-	return nil, false
+	if raw[0] == '{' || raw[0] == '[' {
+		if vibejson.Valid(raw) {
+			return raw, true
+		}
+		return nil, false
+	}
+	return value.NumberBytes()
 }
 
 func tableMutationLimits(t *table) (durable.Options, error) {
@@ -2566,17 +2642,18 @@ func operandDocument(statement *query.DMLStatement, operand sqlast.Operand, args
 }
 
 func operandValue(operand sqlast.Operand, args []any) (any, error) {
-	return operandValueWithUTF8(operand, args, true)
+	return operandValueWithValidation(operand, args, true, true)
 }
 
 func flatInsertOperandValue(operand sqlast.Operand, args []any) (any, error) {
-	return operandValueWithUTF8(operand, args, false)
+	return operandValueWithValidation(operand, args, false, true)
 }
 
-func operandValueWithUTF8(
+func operandValueWithValidation(
 	operand sqlast.Operand,
 	args []any,
 	validateUTF8 bool,
+	validateRaw bool,
 ) (any, error) {
 	switch operand.Kind {
 	case sqlast.OperandParam:
@@ -2613,9 +2690,11 @@ func operandValueWithUTF8(
 		case query.Number:
 			return arg, nil
 		case vibejson.RawValue:
-			if _, ok := flatInsertRawValueBytes(value); !ok {
-				return nil, errors.New(
-					"vibedb: raw scalar parameter must be a JSON number, object, or array")
+			if validateRaw {
+				if _, ok := flatInsertRawValueBytes(value); !ok {
+					return nil, errors.New(
+						"vibedb: raw scalar parameter must be a JSON number, object, or array")
+				}
 			}
 			return arg, nil
 		case []byte:

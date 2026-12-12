@@ -922,7 +922,9 @@ func (p *Prepared) queryInto(
 			_ = scope.finish(nil)
 		}
 	}()
+	p.session.conn.argsRawValidated = true
 	rowset, err := p.statement.queryRowsCandidates(ctx, args, primaryPath, keys)
+	p.session.conn.argsRawValidated = false
 	finished = true
 	err = scope.finish(err)
 	if err != nil {
@@ -957,7 +959,9 @@ func (p *Prepared) Exec(ctx context.Context, values []any) (Result, error) {
 		clear(args)
 		return Result{}, p.fail(err)
 	}
+	p.session.conn.argsRawValidated = true
 	driverResult, err := p.statement.exec(ctx, args)
+	p.session.conn.argsRawValidated = false
 	err = scope.finish(err)
 	if err != nil {
 		return Result{}, p.fail(err)

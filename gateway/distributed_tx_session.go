@@ -571,6 +571,20 @@ func (s *DistributedTxSession) scanTable(ctx context.Context, snap *Snapshot, ta
 	return rows, nil
 }
 
+func distributedRowHasRawJSON(row *sqlast.InsertRow, args []any) bool {
+	for i := range row.Values {
+		op := row.Values[i]
+		if op.Kind == sqlast.OperandParam && op.Ordinal < len(args) {
+			if rv, ok := args[op.Ordinal].(vibejson.RawValue); ok {
+				if _, isNum := rv.NumberBytes(); !isNum {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (s *DistributedTxSession) execInsert(
 	ctx context.Context,
 	snap *Snapshot,
@@ -625,20 +639,44 @@ func (s *DistributedTxSession) execInsert(
 		if encErr != nil {
 			return driver.Result{}, nil, encErr
 		}
+		hasDefaults := constraints.HasDefaults()
+		var docArena []byte
+		if len(insert.Rows) > 1 {
+			docArena = make([]byte, 0, min(len(insert.Rows)*128, 32<<10))
+		}
 		for i := range insert.Rows {
-			doc, rowErr := encoder.Encode(&insert.Rows[i], args, maxDocBytes)
-			if rowErr != nil {
-				return driver.Result{}, nil, rowErr
-			}
-			if constraints.HasDefaults() {
-				doc, rowErr = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, s.executor.clusterIDGen())
+			var (
+				doc    []byte
+				rowErr error
+			)
+			if len(insert.Rows) > 1 {
+				start := len(docArena)
+				docArena, rowErr = encoder.EncodeInto(docArena, &insert.Rows[i], args, maxDocBytes)
+				if rowErr != nil {
+					return driver.Result{}, nil, rowErr
+				}
+				doc = docArena[start:len(docArena):len(docArena)]
+			} else {
+				doc, rowErr = encoder.Encode(&insert.Rows[i], args, maxDocBytes)
 				if rowErr != nil {
 					return driver.Result{}, nil, rowErr
 				}
 			}
-			doc, rowErr = vibejson.AppendCanonicalize(nil, doc)
-			if rowErr != nil {
-				return driver.Result{}, nil, rowErr
+			needsCanonical := false
+			if hasDefaults {
+				doc, rowErr = constraints.ApplyDefaultsWithIdentity(doc, maxDocBytes, insert.Overriding, s.executor.clusterIDGen())
+				if rowErr != nil {
+					return driver.Result{}, nil, rowErr
+				}
+				needsCanonical = true
+			} else if distributedRowHasRawJSON(&insert.Rows[i], args) {
+				needsCanonical = true
+			}
+			if needsCanonical {
+				doc, rowErr = vibejson.AppendCanonicalize(nil, doc)
+				if rowErr != nil {
+					return driver.Result{}, nil, rowErr
+				}
 			}
 			if constraints.HasSchema() {
 				if schemaErr := constraints.ValidateSchema(doc, maxDocBytes); schemaErr != nil {

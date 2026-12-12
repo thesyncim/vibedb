@@ -305,10 +305,12 @@ type conn struct {
 	pointKeys      []string
 	fileRange      query.FileRangeSource
 	matchKeys      []string
-	insertSeeds    []seedDocument
-	insertKeyRaw   []byte
-	insertSeen     map[string]struct{}
-	insertTape     []vibejson.IndexEntry
+	insertSeeds      []seedDocument
+	insertKeyRaw     []byte
+	insertSeen       map[string]struct{}
+	insertTape       []vibejson.IndexEntry
+	flatInsertBuf    []byte
+	argsRawValidated bool
 	joinCatalog    []durable.NamedCollection
 	joinSnapshot   durable.DatabaseSnapshot
 	insertSnapshot durable.Snapshot
