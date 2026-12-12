@@ -749,7 +749,9 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		if expr.Op.Conditional() {
 			return r.compileConditional(s, expr)
 		}
-		if expr.Op > sqlast.ScalarConcat && !expr.Op.VectorDistance() {
+		if expr.Op > sqlast.ScalarConcat && !expr.Op.VectorDistance() &&
+			expr.Op != sqlast.ScalarSubscript && expr.Op != sqlast.ScalarTSMatch &&
+			expr.Op != sqlast.ScalarOverlaps {
 			return 0, fmt.Errorf("query: invalid scalar binary operation %d", expr.Op)
 		}
 		left, err := r.compileExpr(s, expr.Left)
@@ -760,8 +762,13 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		if err != nil {
 			return 0, err
 		}
-		if expr.Op.VectorDistance() {
+		if expr.Op.VectorDistance() || expr.Op == sqlast.ScalarTSMatch || expr.Op == sqlast.ScalarOverlaps {
 			r.hasExtOrCustom = true
+		} else if expr.Op == sqlast.ScalarModulo {
+			ld, rd := r.nodeDomain(left), r.nodeDomain(right)
+			if ld != caseDomainNumeric && rd != caseDomainNumeric {
+				r.hasExtOrCustom = true
+			}
 		}
 		r.nodes = append(r.nodes, statementScalarNode{
 			kind: statementScalarBinary, op: expr.Op, left: left, right: right, pos: expr.Pos,
@@ -1304,6 +1311,22 @@ func (r *statementScalar) nodeType(root int32) ValueType {
 		if node.op == sqlast.ScalarConcat {
 			return TypeString
 		}
+		if node.op == sqlast.ScalarSubscript {
+			return TypeAny
+		}
+		if node.op == sqlast.ScalarTSMatch || node.op == sqlast.ScalarOverlaps {
+			return TypeBool
+		}
+		if node.op == sqlast.ScalarModulo {
+			ld, rd := r.nodeDomain(node.left), r.nodeDomain(node.right)
+			if ld == caseDomainText || rd == caseDomainText {
+				return TypeBool
+			}
+			if ld == caseDomainNumeric || rd == caseDomainNumeric {
+				return TypeNumber
+			}
+			return TypeAny
+		}
 		return TypeNumber
 	case statementScalarCast:
 		switch node.cast {
@@ -1359,6 +1382,22 @@ func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 	case statementScalarBinary:
 		if node.op == sqlast.ScalarConcat {
 			return OutputSQLText
+		}
+		if node.op == sqlast.ScalarSubscript {
+			return OutputJSON
+		}
+		if node.op == sqlast.ScalarTSMatch || node.op == sqlast.ScalarOverlaps {
+			return OutputSQLBool
+		}
+		if node.op == sqlast.ScalarModulo {
+			ld, rd := r.nodeDomain(node.left), r.nodeDomain(node.right)
+			if ld == caseDomainText || rd == caseDomainText {
+				return OutputSQLBool
+			}
+			if ld == caseDomainNumeric || rd == caseDomainNumeric {
+				return OutputSQLNumber
+			}
+			return OutputJSON
 		}
 		return OutputSQLNumber
 	case statementScalarCast:
@@ -1474,6 +1513,30 @@ func (r *statementScalar) evalNodes(
 				value.value = scalar{kind: kindNull}
 				break
 			}
+			if node.op == sqlast.ScalarSubscript {
+				subVal, subErr := evalScalarSubscript(left, right, arena)
+				if subErr != nil {
+					return subErr
+				}
+				value = subVal
+				break
+			}
+			if node.op == sqlast.ScalarTSMatch {
+				tsVal, tsErr := r.evalTSMatch(left, right)
+				if tsErr != nil {
+					return tsErr
+				}
+				value = tsVal
+				break
+			}
+			if node.op == sqlast.ScalarOverlaps {
+				ovVal, ovErr := evalScalarOverlaps(left, right)
+				if ovErr != nil {
+					return ovErr
+				}
+				value = ovVal
+				break
+			}
 			if node.op.VectorDistance() {
 				vecVal, vecErr := r.evalVectorBinaryOp(node.op, left, right, arena)
 				if vecErr != nil {
@@ -1483,6 +1546,14 @@ func (r *statementScalar) evalNodes(
 				break
 			}
 			if node.op == sqlast.ScalarConcat {
+				if r.isTSVectorScalarNode(node.left) || r.isTSVectorScalarNode(node.right) {
+					tsvVal, tsvErr := r.evalTSVectorConcat(left, right, arena)
+					if tsvErr != nil {
+						return tsvErr
+					}
+					value = tsvVal
+					break
+				}
 				if left.value.kind != kindString || right.value.kind != kindString {
 					return &ScalarTypeError{Pos: node.pos, Operation: "concatenation", Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
 				}
@@ -1503,6 +1574,15 @@ func (r *statementScalar) evalNodes(
 					value.value = out
 					break
 				}
+			}
+			if node.op == sqlast.ScalarModulo &&
+				left.value.kind == kindString && right.value.kind == kindString {
+				simVal, simErr := r.evalTrgmSimilarityOp(left, right)
+				if simErr != nil {
+					return simErr
+				}
+				value = simVal
+				break
 			}
 			if left.value.kind != kindNumber || right.value.kind != kindNumber {
 				return &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
@@ -1752,6 +1832,12 @@ func scalarOperationName(op sqlast.ScalarOp) string {
 		return "modulo"
 	case sqlast.ScalarConcat:
 		return "concatenation"
+	case sqlast.ScalarSubscript:
+		return "array subscript"
+	case sqlast.ScalarTSMatch:
+		return "text search match"
+	case sqlast.ScalarOverlaps:
+		return "overlaps"
 	case sqlast.ScalarPositive:
 		return "unary plus"
 	default:
@@ -2029,10 +2115,12 @@ func (r *statementScalar) execute(
 		}
 		r.resetSubqueryCache()
 	}
-	if r.hasExtOrCustom && (options.Extensions != nil || options.CustomFuncs != nil) {
+	if r.hasExtOrCustom && (options.Extensions != nil || options.CustomFuncs != nil || options.TrgmSimilarityThresholdSet) {
 		st := r.ensureExtState()
 		st.extensions = options.Extensions
 		st.customFuncs = options.CustomFuncs
+		st.trgmThreshold = options.TrgmSimilarityThreshold
+		st.trgmThresholdSet = options.TrgmSimilarityThresholdSet
 	}
 	defer func() {
 		r.sequences = nil
@@ -2044,6 +2132,8 @@ func (r *statementScalar) execute(
 		if r.extState != nil {
 			r.extState.extensions = nil
 			r.extState.customFuncs = nil
+			r.extState.trgmThreshold = 0
+			r.extState.trgmThresholdSet = false
 		}
 		r.clearValues()
 	}()

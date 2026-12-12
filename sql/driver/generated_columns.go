@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 
+	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -53,6 +54,10 @@ func isGeneratedColumn(meta *tableMeta, colName string) bool {
 // validateGeneratedColumnDefs validates all GENERATED ALWAYS AS (...) STORED
 // columns in a CREATE TABLE statement at DDL time.
 func validateGeneratedColumnDefs(columns []sqlast.ColumnDef) error {
+	return validateGeneratedColumnDefsWithResolver(columns, nil)
+}
+
+func validateGeneratedColumnDefsWithResolver(columns []sqlast.ColumnDef, funcResolver func(string) bool) error {
 	var genSet map[string]struct{}
 	var knownCols map[string]struct{}
 	for i := range columns {
@@ -80,7 +85,7 @@ func validateGeneratedColumnDefs(columns []sqlast.ColumnDef) error {
 			continue
 		}
 		colName := strings.TrimPrefix(string(columns[i].Path.AppendPointer(nil)), "/")
-		if err := validateSingleGeneratedExpr(colName, columns[i].GeneratedSQL, columns[i].GeneratedExpr, genSet, knownCols); err != nil {
+		if err := validateSingleGeneratedExpr(colName, columns[i].GeneratedSQL, columns[i].GeneratedExpr, genSet, knownCols, funcResolver); err != nil {
 			return err
 		}
 	}
@@ -108,7 +113,7 @@ func validateAddedGeneratedColumn(existing *schemaMeta, col sqlast.ColumnDef) er
 			}
 		}
 	}
-	return validateSingleGeneratedExpr(colName, col.GeneratedSQL, col.GeneratedExpr, genSet, knownCols)
+	return validateSingleGeneratedExpr(colName, col.GeneratedSQL, col.GeneratedExpr, genSet, knownCols, nil)
 }
 
 func validateSingleGeneratedExpr(
@@ -117,6 +122,7 @@ func validateSingleGeneratedExpr(
 	exprAST *sqlast.ScalarExpr,
 	genSet map[string]struct{},
 	knownCols map[string]struct{},
+	funcResolver func(string) bool,
 ) error {
 	if strings.TrimSpace(exprSQL) == "" {
 		return fmt.Errorf("vibedb: generated column %q has an empty generation expression", colName)
@@ -126,12 +132,28 @@ func validateSingleGeneratedExpr(
 			return err
 		}
 	}
-	stmt, err := query.PrepareStatement("SELECT (" + exprSQL + ") FROM _gen")
+	stmt, err := prepareGeneratedEvalStmt("SELECT ("+exprSQL+") FROM _gen", funcResolver)
 	if err != nil {
 		return fmt.Errorf("vibedb: invalid generation expression for column %q: %w", colName, err)
 	}
 	stmt.Release()
 	return nil
+}
+
+func prepareGeneratedEvalStmt(sqlText string, funcResolver func(string) bool) (*query.Statement, error) {
+	if funcResolver == nil {
+		return query.PrepareStatement(sqlText)
+	}
+	var p sqlast.Parser
+	p.SetFuncResolver(funcResolver)
+	var parsed sqlast.Statement
+	if err := p.ParseStatement(&parsed, sqlText); err != nil {
+		return nil, err
+	}
+	if parsed.Kind != sqlast.KindSelect || parsed.Select == nil {
+		return nil, fmt.Errorf("vibedb: invalid generated expression statement")
+	}
+	return query.PrepareParsedStatement(sqlText, parsed.Select)
 }
 
 func validateGeneratedScalarAST(colName string, expr *sqlast.ScalarExpr, genSet, knownCols map[string]struct{}) error {
@@ -434,6 +456,17 @@ func applyGeneratedColumns(
 	maxDocumentBytes int,
 	rejectExplicit bool,
 ) ([]byte, error) {
+	return applyGeneratedColumnsWithRuntime(document, meta, maxDocumentBytes, rejectExplicit, nil, nil)
+}
+
+func applyGeneratedColumnsWithRuntime(
+	document []byte,
+	meta *tableMeta,
+	maxDocumentBytes int,
+	rejectExplicit bool,
+	extMgr *ext.Manager,
+	customFuncs *wasmFuncRegistry,
+) ([]byte, error) {
 	if hasJSONColumns(meta) {
 		var err error
 		document, err = coerceJSONColumns(document, meta, maxDocumentBytes)
@@ -519,7 +552,11 @@ func applyGeneratedColumns(
 	}
 	sb.WriteString(" FROM _gen")
 
-	stmt, err := query.PrepareStatement(sb.String())
+	var funcResolver func(string) bool
+	if customFuncs != nil && customFuncs.Count() > 0 {
+		funcResolver = customFuncs.HasFunc
+	}
+	stmt, err := prepareGeneratedEvalStmt(sb.String(), funcResolver)
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: compile generated column expressions: %w", err)
 	}
@@ -529,6 +566,10 @@ func applyGeneratedColumns(
 	rawSrc.Bind(document)
 	src := query.FromValidatedRaw(&rawSrc)
 	var exec query.Exec
+	exec.Options.Extensions = extMgr
+	if customFuncs != nil {
+		exec.Options.CustomFuncs = customFuncs
+	}
 	defer exec.Release()
 
 	cur, err := stmt.RunInto(&exec, src, nil)

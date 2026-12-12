@@ -32,6 +32,7 @@ type stmt struct {
 	funcDDL            *preparedWASMFuncDDL
 	hnswDDL            *preparedHNSWIndexDDL
 	hnswPlan           *hnswQueryPlan
+	sidecar            *stmtSidecarState
 	pointPredicate     *sqlast.Expr
 	pointPath          string
 	pointCandidate     bool
@@ -190,7 +191,7 @@ func (s *stmt) preflightExec(got int) error {
 	if s.tree != nil && (isSavepointKind(s.tree.Kind) || isRBACStatementKind(s.tree.Kind) || s.tree.Kind == sqlast.KindSetConfig) {
 		return s.checkArgumentCount(got)
 	}
-	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil && s.extDDL == nil && s.funcDDL == nil && s.hnswDDL == nil {
+	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil && s.extDDL == nil && s.funcDDL == nil && s.hnswDDL == nil && (s.sidecar == nil || s.sidecar.ddl == nil) {
 		return errors.New("vibedb: SELECT returns rows; use Query")
 	}
 	if s.query != nil || s.explain || (s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil) {
@@ -229,11 +230,15 @@ func (s *stmt) Close() error {
 	if s.hnswPlan != nil {
 		s.hnswPlan.release()
 	}
+	if s.sidecar != nil {
+		s.sidecar.release()
+	}
 	s.seqDDL = nil
 	s.extDDL = nil
 	s.funcDDL = nil
 	s.hnswDDL = nil
 	s.hnswPlan = nil
+	s.sidecar = nil
 	s.pointPredicate = nil
 	s.pointPath = ""
 	s.pointCandidate = false
@@ -634,6 +639,12 @@ func (s *stmt) queryRowsCandidates(
 					ctx, s.hnswPlan, state.incarnation, state.snapshot, args,
 				)
 			}
+			if !hnswUsed && err == nil && s.sidecar != nil && state.snapshot != nil && !state.truncated && len(state.pending) == 0 &&
+				(state.readCut == nil || state.readCut.FullOwnership()) {
+				source, hnswUsed, err = s.conn.sidecarQuerySource(
+					ctx, s.sidecar, state.incarnation, state.snapshot, args,
+				)
+			}
 			if !hnswUsed && err == nil {
 				source, err = s.conn.tx.querySource(s.query.Collection())
 			}
@@ -659,6 +670,7 @@ func (s *stmt) queryRowsCandidates(
 			s.conn.exec.Options.Extensions = s.conn.db.hnsw.vectorFallbackExt(prevExt)
 			defer func() { s.conn.exec.Options.Extensions = prevExt }()
 		}
+		s.conn.applyTrgmExecOptions()
 		cursor, err := s.query.RunInto(&s.conn.exec, source, args)
 		if err != nil {
 			return nil, err
@@ -877,6 +889,11 @@ func (s *stmt) queryRowsCandidates(
 				ctx, s.hnswPlan, t, nil, args,
 			)
 		}
+		if !hnswUsed && err == nil && s.sidecar != nil {
+			source, hnswUsed, err = s.conn.sidecarQuerySource(
+				ctx, s.sidecar, t, nil, args,
+			)
+		}
 		if !hnswUsed && err == nil {
 			if t.isColumnar() {
 				err = t.collection.SnapshotInto(&s.conn.columnarSnap)
@@ -912,6 +929,7 @@ func (s *stmt) queryRowsCandidates(
 		s.conn.exec.Options.Extensions = s.conn.db.hnsw.vectorFallbackExt(prevExt)
 		defer func() { s.conn.exec.Options.Extensions = prevExt }()
 	}
+	s.conn.applyTrgmExecOptions()
 	cursor, err := s.query.RunInto(&s.conn.exec, source, args)
 	if inlineColumnarSnap {
 		closeErr := s.conn.columnarSnap.Close()
@@ -1595,12 +1613,12 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 		}
 		return result{}, nil
 	}
-	if s.mutation != nil || (s.views != nil && s.views.ddl != nil) || s.seqDDL != nil || s.extDDL != nil || s.funcDDL != nil || s.hnswDDL != nil {
+	if s.mutation != nil || (s.views != nil && s.views.ddl != nil) || s.seqDDL != nil || s.extDDL != nil || s.funcDDL != nil || s.hnswDDL != nil || (s.sidecar != nil && s.sidecar.ddl != nil) {
 		if err := s.conn.requireDirectWriteAllowed(); err != nil {
 			return nil, err
 		}
 	}
-	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil && s.extDDL == nil && s.funcDDL == nil && s.hnswDDL == nil {
+	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil && s.extDDL == nil && s.funcDDL == nil && s.hnswDDL == nil && (s.sidecar == nil || s.sidecar.ddl == nil) {
 		return nil, errors.New("vibedb: SELECT returns rows; use Query")
 	}
 	if s.views != nil && s.views.ddl != nil {
@@ -1617,6 +1635,9 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 	}
 	if s.hnswDDL != nil {
 		return s.conn.execHNSWIndexDDL(ctx, s.hnswDDL)
+	}
+	if s.sidecar != nil && s.sidecar.ddl != nil {
+		return s.conn.execSidecarIndexDDL(ctx, s.sidecar.ddl)
 	}
 	if s.conn.tx != nil {
 		if err := contextCheckpoint(ctx); err != nil {

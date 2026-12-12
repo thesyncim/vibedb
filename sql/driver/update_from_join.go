@@ -123,5 +123,10 @@ func (c *conn) materializeUpdateFromJoinLocked(
 			return nil, nil, err
 		}
 	}
+	if len(seeds) > 0 {
+		if err := c.db.validateExcludeConstraintsLocked(statement.Collection(), seeds, keys, true); err != nil {
+			return nil, nil, err
+		}
+	}
 	return keys, seeds, nil
 }

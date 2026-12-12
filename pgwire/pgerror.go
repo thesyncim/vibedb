@@ -88,6 +88,7 @@ const (
 	sqlstateForeignKeyViolation           = "23503"
 	sqlstateInvalidForeignKey             = "42830"
 	sqlstateCheckViolation                = "23514"
+	sqlstateExclusionViolation            = "23P01"
 	sqlstateNotNullViolation              = "23502"
 	sqlstateSerializationFailure          = "40001"
 	sqlstateStatementCompletionUnknown    = "40003"
@@ -534,6 +535,8 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	case errors.Is(err, store.ErrSchemaViolation),
 		errors.Is(err, sqldriver.ErrCheckViolation):
 		return newError(sqlstateCheckViolation, err.Error())
+	case errors.Is(err, sqldriver.ErrExclusionViolation):
+		return newError(sqlstateExclusionViolation, err.Error())
 	case errors.Is(err, store.ErrSchemaDefinition),
 		errors.Is(err, store.ErrIndexDefinition):
 		return newError(sqlstateInvalidObjectDefinition, err.Error())

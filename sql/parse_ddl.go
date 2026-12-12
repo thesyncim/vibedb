@@ -246,6 +246,7 @@ func (p *Parser) mirrorPrimaryAlterOp(op AlterTableOp) {
 	p.alter.Action = op.Action
 	p.alter.Column = op.Column
 	p.alter.ForeignKey = op.ForeignKey
+	p.alter.Exclude = op.Exclude
 	p.alter.OldName = op.OldName
 	p.alter.NewName = op.NewName
 	p.alter.UsingExpr = op.UsingExpr
@@ -321,7 +322,7 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 			}
 			return p.parseAlterAddConstraintOp(op.Pos, cname)
 		}
-		if p.atKeyword(kwUnique) || tokenTextEqual(p.tok, "CHECK") || tokenTextEqual(p.tok, "FOREIGN") {
+		if p.atKeyword(kwUnique) || tokenTextEqual(p.tok, "CHECK") || tokenTextEqual(p.tok, "FOREIGN") || tokenTextEqual(p.tok, "EXCLUDE") {
 			return p.parseAlterAddConstraintOp(op.Pos, "")
 		}
 		if tokenTextEqual(p.tok, "COLUMN") {
@@ -520,6 +521,12 @@ func (p *Parser) parseAlterAddConstraintOp(pos int, constraintName string) (Alte
 			return op, err
 		}
 		op.ForeignKey = &fk
+	case tokenTextEqual(p.tok, "EXCLUDE"):
+		ex, err := p.parseExcludeConstraint(constraintName)
+		if err != nil {
+			return op, err
+		}
+		op.Exclude = &ex
 	default:
 		return op, p.errHere("expected UNIQUE, CHECK, or FOREIGN KEY in ADD CONSTRAINT")
 	}
@@ -703,8 +710,12 @@ func (p *Parser) parseTableItems() error {
 				return err
 			}
 			p.tbl.ForeignKeys = append(p.tbl.ForeignKeys, fk)
-		} else if err := p.rejectTableConstraint(); err != nil {
-			return err
+		} else if tokenTextEqual(p.tok, "EXCLUDE") {
+			ex, err := p.parseExcludeConstraint(constraintName)
+			if err != nil {
+				return err
+			}
+			p.tbl.Excludes = append(p.tbl.Excludes, ex)
 		} else {
 			column, err := p.parseColumnDef()
 			if err != nil {
@@ -740,17 +751,102 @@ func (p *Parser) parseTableItems() error {
 	return p.expect(tokRParen, "')'")
 }
 
-// rejectTableConstraint rejects EXCLUDE constraints which have no counterpart.
-func (p *Parser) rejectTableConstraint() error {
-	if p.tok.kind != tokIdent {
-		return nil
+// parseExcludeConstraint parses PostgreSQL EXCLUDE [USING <method>]
+// (elem1 WITH <op1>, ...) [WHERE (<expr>)].
+func (p *Parser) parseExcludeConstraint(constraintName string) (ExcludeConstraintDef, error) {
+	ex := ExcludeConstraintDef{
+		Name:   constraintName,
+		Method: "gist",
+		Pos:    p.tok.pos,
 	}
-	var fold [maxTypeNameLen]byte
-	switch string(foldASCII(&fold, p.tok.text)) {
-	case "EXCLUDE":
-		return p.errfHere("%s is not supported: the engine validates a document's shape against declared types and enforces nothing else", p.tok.text)
+	p.advance() // EXCLUDE
+	if p.acceptKeyword(kwUsing) {
+		method, err := p.parseIndexMethod()
+		if err != nil {
+			return ExcludeConstraintDef{}, err
+		}
+		if method == "" {
+			method = "btree"
+		}
+		ex.Method = method
 	}
-	return nil
+	if err := p.expect(tokLParen, "'(' after EXCLUDE"); err != nil {
+		return ExcludeConstraintDef{}, err
+	}
+	for {
+		elemPos := p.tok.pos
+		path, err := p.parsePath(false)
+		if err != nil {
+			return ExcludeConstraintDef{}, err
+		}
+		var opClass string
+		if p.tok.kind == tokIdent && !p.atKeyword(kwWith) && p.tok.kw == kwNone {
+			opClass = p.internString(p.tok.text)
+			p.advance()
+		}
+		if !p.acceptKeyword(kwWith) {
+			return ExcludeConstraintDef{}, p.errHere("expected WITH <operator> in EXCLUDE element")
+		}
+		var op string
+		switch p.tok.kind {
+		case tokEq:
+			op = "="
+		case tokOverlaps:
+			op = "&&"
+		case tokNe:
+			op = "<>"
+		case tokContains:
+			op = "@>"
+		case tokContainedBy:
+			op = "<@"
+		case tokLt:
+			op = "<"
+		case tokLe:
+			op = "<="
+		case tokGt:
+			op = ">"
+		case tokGe:
+			op = ">="
+		default:
+			return ExcludeConstraintDef{}, p.errHere("expected comparison or range operator after WITH in EXCLUDE")
+		}
+		p.advance()
+		ex.Elements = append(ex.Elements, ExcludeElement{
+			Path:     path,
+			OpClass:  opClass,
+			Operator: op,
+			Pos:      elemPos,
+		})
+		if len(ex.Elements) > maxIndexColumns {
+			return ExcludeConstraintDef{}, p.errfAt(elemPos, "EXCLUDE constraint may name at most %d elements", maxIndexColumns)
+		}
+		if p.tok.kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+	if err := p.expect(tokRParen, "')' after EXCLUDE element list"); err != nil {
+		return ExcludeConstraintDef{}, err
+	}
+	if p.acceptKeyword(kwWhere) {
+		if err := p.expect(tokLParen, "'(' after WHERE in EXCLUDE"); err != nil {
+			return ExcludeConstraintDef{}, err
+		}
+		start := p.tok.pos
+		whereExpr, err := p.parseExpr(ctxWhere)
+		if err != nil {
+			return ExcludeConstraintDef{}, err
+		}
+		end := p.tok.pos
+		if err := p.expect(tokRParen, "')' after EXCLUDE WHERE expression"); err != nil {
+			return ExcludeConstraintDef{}, err
+		}
+		ex.Where = whereExpr
+		if start >= 0 && end >= start && end <= len(p.lx.src) {
+			ex.WhereSQL = strings.TrimSpace(p.lx.src[start:end])
+		}
+	}
+	return ex, nil
 }
 
 func (p *Parser) parseColumnPathList(clause string) ([]*PathExpr, error) {
@@ -1239,14 +1335,19 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 		sqlType = "DATERANGE"
 	case "TSVECTOR":
 		sqlType = "TSVECTOR"
+	case "TSQUERY":
+		sqlType = "TSQUERY"
 	case "VECTOR":
 		sqlType = "VECTOR"
+	case "SPARSEVEC":
+		sqlType = "SPARSEVEC"
 	}
 	isDouble := string(name) == "DOUBLE"
 	isCharacter := string(name) == "CHARACTER"
 	isTimestampOrTime := string(name) == "TIMESTAMP" || string(name) == "TIME"
 	isTimestamp := string(name) == "TIMESTAMP"
 	isVector := string(name) == "VECTOR"
+	isSparseVec := string(name) == "SPARSEVEC"
 	var vectorDim int
 	p.advance()
 	// Handle standard PostgreSQL multi-word type spellings:
@@ -1276,6 +1377,15 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 			}
 			if p.tok.kind == tokComma {
 				return 0, SerialNone, false, "", 0, p.errHere("VECTOR accepts a single positive integer dimension")
+			}
+			vectorDim = dim
+		} else if isSparseVec {
+			dim, valid := parsePositiveSparseOrVectorDim(modTok.text)
+			if !valid {
+				return 0, SerialNone, false, "", 0, p.errAt(modTok.pos, "SPARSEVEC dimension must be a positive integer between 1 and 1000000")
+			}
+			if p.tok.kind == tokComma {
+				return 0, SerialNone, false, "", 0, p.errHere("SPARSEVEC accepts a single positive integer dimension")
 			}
 			vectorDim = dim
 		} else if p.tok.kind == tokComma {
@@ -1322,8 +1432,17 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 }
 
 const maxVectorDim = 65536
+const maxSparseVecDim = 1000000
 
 func parsePositiveVectorDim(text string) (int, bool) {
+	return parsePositiveBoundedDim(text, maxVectorDim)
+}
+
+func parsePositiveSparseOrVectorDim(text string) (int, bool) {
+	return parsePositiveBoundedDim(text, maxSparseVecDim)
+}
+
+func parsePositiveBoundedDim(text string, maxDim int) (int, bool) {
 	if len(text) == 0 || text[0] == '-' {
 		return 0, false
 	}
@@ -1334,7 +1453,7 @@ func parsePositiveVectorDim(text string) (int, bool) {
 			return 0, false
 		}
 		n = n*10 + int(c-'0')
-		if n > maxVectorDim {
+		if n > maxDim {
 			return 0, false
 		}
 	}
@@ -1355,7 +1474,7 @@ func jsonTypeOf(name []byte) (JSONType, bool) {
 		return TypeInteger, true
 	case "STRING", "TEXT", "VARCHAR", "CLOB", "CHAR", "CHARACTER", "NCHAR", "BPCHAR", "NAME",
 		"DATE", "TIME", "DATETIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL",
-		"DATERANGE", "TSVECTOR",
+		"DATERANGE", "TSVECTOR", "TSQUERY", "SPARSEVEC",
 		"UUID", "BYTEA", "INET", "CIDR", "MACADDR", "XML":
 		return TypeString, true
 	case "ARRAY", "VECTOR":
@@ -1565,12 +1684,12 @@ indexDone:
 	if p.idx.Method == "tin" && len(p.idx.Paths) != 1 {
 		return p.errHere("USING tin indexes one text path; compound full-text indexes are not supported")
 	}
-	if p.idx.Method == "hnsw" {
+	if p.idx.Method == "hnsw" || p.idx.Method == "sparse" {
 		if len(p.idx.Paths) != 1 {
-			return p.errHere("USING hnsw indexes one vector path; compound HNSW indexes are not supported")
+			return p.errfHere("USING %s indexes one vector path; compound indexes are not supported", p.idx.Method)
 		}
 		if p.idx.Unique {
-			return p.errHere("USING hnsw does not support UNIQUE")
+			return p.errfHere("USING %s does not support UNIQUE", p.idx.Method)
 		}
 	}
 	if err := p.expectEnd(); err != nil {
@@ -1669,8 +1788,12 @@ func (p *Parser) parseIndexMethod() (string, error) {
 		return "gin", nil
 	case equalFoldASCII(name, "gist"):
 		return "gist", nil
+	case equalFoldASCII(name, "sparse"):
+		return "sparse", nil
+	case equalFoldASCII(name, "ivfflat"):
+		return "ivfflat", nil
 	default:
-		return "", p.errHere("INDEX ... USING names an unknown method: supported methods are btree, tin, hnsw, gin, and gist")
+		return "", p.errHere("INDEX ... USING names an unknown method: supported methods are btree, tin, hnsw, gin, gist, sparse, and ivfflat")
 	}
 }
 
@@ -1757,7 +1880,7 @@ func firstScalarPath(expr *ScalarExpr) *PathExpr {
 // so this package keeps depending on nothing outside the standard library, and
 // so the rejection carries a position; store.CompileExactIndex enforces the
 // same bound without one.
-const maxIndexColumns = 4
+const maxIndexColumns = 8
 
 func (p *Parser) parseIfNotExists() (bool, error) {
 	if !p.acceptKeyword(kwIf) {

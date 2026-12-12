@@ -52,6 +52,8 @@ type statementLateral struct {
 	slots        []lateralBindingSlot
 	values       []scalar
 	argUse       []bool
+	argParamIdx  []int
+	hasSynthArgs bool
 	bindingUse   []bool
 	inherited    []lateralInheritedBinding
 	bindingReady bool
@@ -91,6 +93,8 @@ type lateralClone struct {
 	seen        []bool
 	bindingUse  []bool
 	argUse      []bool
+	argParamIdx []int
+	nextParam   int
 	projection  []lateralProjection
 	gates       []lateralGateExpr
 	hidden      int
@@ -167,9 +171,14 @@ func prepareStatementLateral(
 
 	cloner := lateralClone{
 		text: owner.text, spec: spec,
-		seen:       make([]bool, len(spec.References)),
-		bindingUse: make([]bool, len(spec.Bindings)),
-		argUse:     make([]bool, len(spec.Bindings)),
+		seen:        make([]bool, len(spec.References)),
+		bindingUse:  make([]bool, len(spec.Bindings)),
+		argUse:      make([]bool, len(spec.Bindings)),
+		argParamIdx: make([]int, len(spec.Bindings)),
+		nextParam:   ref.Query.Params,
+	}
+	for i := range cloner.argParamIdx {
+		cloner.argParamIdx[i] = -1
 	}
 	cloner.group.program.countColumn = -1
 	if err := cloner.validateReferences(); err != nil {
@@ -209,15 +218,19 @@ func prepareStatementLateral(
 	if err := cloner.finish(); err != nil {
 		return nil, nil, err
 	}
+	clone.Params = cloner.nextParam
+	hasSynthArgs := cloner.nextParam > ref.Query.Params
 	lateral := &statementLateral{
 		spec: spec, params: ref.Query.Params,
-		bindings:   make([]relationJoinPath, len(spec.Bindings)),
-		bindingAST: make([]sqlast.PathExpr, len(spec.Bindings)),
-		args:       make([]any, clone.Params),
-		slots:      make([]lateralBindingSlot, len(spec.Bindings)),
-		values:     make([]scalar, len(spec.Bindings)),
-		argUse:     cloner.argUse,
-		bindingUse: cloner.bindingUse,
+		bindings:     make([]relationJoinPath, len(spec.Bindings)),
+		bindingAST:   make([]sqlast.PathExpr, len(spec.Bindings)),
+		args:         make([]any, clone.Params),
+		slots:        make([]lateralBindingSlot, len(spec.Bindings)),
+		values:       make([]scalar, len(spec.Bindings)),
+		argUse:       cloner.argUse,
+		argParamIdx:  cloner.argParamIdx,
+		hasSynthArgs: hasSynthArgs,
+		bindingUse:   cloner.bindingUse,
 		inherited:  make([]lateralInheritedBinding, len(spec.Bindings)),
 		gates:      cloner.gates,
 		group:      cloner.group.program,
@@ -474,10 +487,25 @@ func (c *lateralClone) cloneColumns(
 		column := &query.Columns[i]
 		reference, binding, outer := c.reference(column.Path)
 		if !outer {
+			clonedCol := *column
+			if clonedCol.Scalar != nil {
+				sc, err := c.cloneScalar(clonedCol.Scalar)
+				if err != nil {
+					return nil, err
+				}
+				clonedCol.Scalar = sc
+			}
+			if clonedCol.AggFilter != nil {
+				af, err := c.cloneExpr(clonedCol.AggFilter)
+				if err != nil {
+					return nil, err
+				}
+				clonedCol.AggFilter = af
+			}
 			c.projection = append(c.projection, lateralProjection{
 				local: len(columns), binding: -1,
 			})
-			columns = append(columns, *column)
+			columns = append(columns, clonedCol)
 			continue
 		}
 		if query.Distinct {
@@ -834,11 +862,98 @@ func (c *lateralClone) compileGate(expr *sqlast.Expr) (lateralGateExpr, error) {
 	return gate, nil
 }
 
+func (c *lateralClone) synthParamFor(reference, binding, pos int) sqlast.Operand {
+	if c.argParamIdx[binding] < 0 {
+		c.argParamIdx[binding] = c.nextParam
+		c.nextParam++
+	}
+	c.mark(reference, binding, true)
+	return sqlast.Operand{
+		Kind:    sqlast.OperandParam,
+		Ordinal: c.argParamIdx[binding],
+		Pos:     pos,
+	}
+}
+
+func (c *lateralClone) cloneScalar(sc *sqlast.ScalarExpr) (*sqlast.ScalarExpr, error) {
+	if sc == nil {
+		return nil, nil
+	}
+	if sc.Kind == sqlast.ScalarPath && sc.Path != nil {
+		if ref, binding, outer := c.reference(sc.Path); outer {
+			return &sqlast.ScalarExpr{
+				Kind:  sqlast.ScalarLiteral,
+				Value: c.synthParamFor(ref, binding, sc.Pos),
+				Pos:   sc.Pos,
+			}, nil
+		}
+	}
+	clone := *sc
+	var err error
+	if clone.Left != nil {
+		clone.Left, err = c.cloneScalar(sc.Left)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if clone.Right != nil {
+		clone.Right, err = c.cloneScalar(sc.Right)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if clone.Else != nil {
+		clone.Else, err = c.cloneScalar(sc.Else)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(sc.Whens) > 0 {
+		clone.Whens = make([]sqlast.ScalarWhen, len(sc.Whens))
+		for i := range sc.Whens {
+			arm := sc.Whens[i]
+			if arm.Predicate != nil {
+				arm.Predicate, err = c.cloneExpr(arm.Predicate)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if arm.Match != nil {
+				arm.Match, err = c.cloneScalar(arm.Match)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if arm.Result != nil {
+				arm.Result, err = c.cloneScalar(arm.Result)
+				if err != nil {
+					return nil, err
+				}
+			}
+			clone.Whens[i] = arm
+		}
+	}
+	return &clone, nil
+}
+
 func (c *lateralClone) cloneExpr(expr *sqlast.Expr) (*sqlast.Expr, error) {
 	if expr == nil {
 		return nil, nil
 	}
 	clone := *expr
+	var err error
+	if expr.ScalarLeft != nil {
+		clone.ScalarLeft, err = c.cloneScalar(expr.ScalarLeft)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if expr.ScalarRight != nil {
+		clone.ScalarRight, err = c.cloneScalar(expr.ScalarRight)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if len(expr.Kids) != 0 {
 		clone.Kids = make([]*sqlast.Expr, len(expr.Kids))
 		for i := range expr.Kids {
@@ -852,6 +967,20 @@ func (c *lateralClone) cloneExpr(expr *sqlast.Expr) (*sqlast.Expr, error) {
 	leftRef, leftBinding, leftOuter := c.reference(expr.Path)
 	rightRef, rightBinding, rightOuter := c.reference(expr.RightPath)
 	if !leftOuter && !rightOuter {
+		return &clone, nil
+	}
+	if expr.Kind == sqlast.ExprCompare && expr.ScalarLeft != nil && rightOuter && !leftOuter {
+		clone.RightPath = nil
+		clone.Value = c.synthParamFor(rightRef, rightBinding, expr.RightPath.Pos)
+		return &clone, nil
+	}
+	if expr.Kind == sqlast.ExprCompare && expr.ScalarRight != nil && leftOuter && !rightOuter {
+		clone.Path = nil
+		clone.ScalarLeft = &sqlast.ScalarExpr{
+			Kind:  sqlast.ScalarLiteral,
+			Value: c.synthParamFor(leftRef, leftBinding, expr.Path.Pos),
+			Pos:   expr.Path.Pos,
+		}
 		return &clone, nil
 	}
 	if expr.Kind != sqlast.ExprCompare || leftOuter == rightOuter {
@@ -1139,13 +1268,13 @@ func (l *statementLateral) evalGate(
 }
 
 func (l *statementLateral) bindArguments(rootArgs []any, base int) error {
-	if l == nil || len(l.args) != l.params {
+	if l == nil || len(l.args) < l.params {
 		return fmt.Errorf("query: invalid prepared LATERAL argument state")
 	}
 	if base < 0 || base+l.params > len(rootArgs) {
 		return fmt.Errorf("query: invalid LATERAL placeholder range")
 	}
-	copy(l.args, rootArgs[base:base+l.params])
+	copy(l.args[:l.params], rootArgs[base:base+l.params])
 	return nil
 }
 
@@ -1183,9 +1312,12 @@ func (l *statementLateral) bind(
 		slot.value = value
 		l.values[i] = value
 		if l.argUse[i] {
-			_, err := slot.argument(value, i, l.spec.Bindings[i].Pos)
+			argVal, err := slot.argument(value, i, l.spec.Bindings[i].Pos)
 			if err != nil {
 				return err
+			}
+			if i < len(l.argParamIdx) && l.argParamIdx[i] >= 0 && l.argParamIdx[i] < len(l.args) {
+				l.args[l.argParamIdx[i]] = argVal
 			}
 		}
 	}
@@ -1486,7 +1618,7 @@ func (l *statementLateral) materializeRights(
 			return err
 		}
 		op.exec.Options = parent.Options
-		bindPlan := l.childEpoch != frame.epoch
+		bindPlan := l.hasSynthArgs || l.childEpoch != frame.epoch
 		cursor, err := op.stmt.runIntoCorrelationFrame(
 			&op.exec, nestedSource, l.args, frame, "LATERAL child result",
 			l.values, bindPlan,

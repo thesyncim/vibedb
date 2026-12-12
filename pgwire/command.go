@@ -622,13 +622,14 @@ func (s *scanner) word() string {
 }
 
 // parameterName returns the next run-time parameter name for SET, RESET, and
-// SHOW. It is word, extended by exactly one qualifier: vibedb immediately
-// followed by '.' and a word. Any other dotted name stops at its first dot, so
-// foo.bar and vibedb.a.b fall into the callers' existing syntax errors rather
-// than becoming placeholder settings this server would store and ignore.
+// SHOW. It is word, extended by exactly one qualifier for recognized namespaces
+// (vibedb, hnsw, pg_trgm, ivfflat, sparsevec) immediately followed by '.' and a
+// word. Any other dotted name stops at its first dot, so foo.bar and
+// vibedb.a.b fall into the callers' existing syntax errors rather than becoming
+// placeholder settings this server would store and ignore.
 func (s *scanner) parameterName() string {
 	w := s.word()
-	if !strings.EqualFold(w, "vibedb") || s.pos >= len(s.src) || s.src[s.pos] != '.' {
+	if !isQualifiedParameterNamespace(w) || s.pos >= len(s.src) || s.src[s.pos] != '.' {
 		return w
 	}
 	start, end := s.pos-len(w), s.pos+1
@@ -643,6 +644,14 @@ func (s *scanner) parameterName() string {
 	}
 	s.pos = end
 	return s.src[start:end]
+}
+
+func isQualifiedParameterNamespace(w string) bool {
+	return strings.EqualFold(w, "vibedb") ||
+		strings.EqualFold(w, "hnsw") ||
+		strings.EqualFold(w, "pg_trgm") ||
+		strings.EqualFold(w, "ivfflat") ||
+		strings.EqualFold(w, "sparsevec")
 }
 
 // peekWord returns the next word without consuming it.
@@ -1096,16 +1105,60 @@ var parameters = map[string]*parameter{
 		initial: "0", check: requireCopyChunkRows,
 		why: "when positive and outside an explicit transaction block, COPY FROM commits in streaming chunks of at most this many rows instead of one atomic transaction",
 	},
+	hnswEfSearchParameter: {
+		initial: "40", check: requirePositiveRangeGUC(hnswEfSearchParameter, 1, 65536),
+		why: "controls HNSW beam width (ef_search) for vector ANN index searches",
+	},
+	ivfflatProbesParameter: {
+		initial: "1", check: requirePositiveRangeGUC(ivfflatProbesParameter, 1, 65536),
+		why: "controls IVFFlat probe count for vector ANN index searches",
+	},
+	pgTrgmSimThresholdParameter: {
+		initial: "0.3", check: requireUnitFloatGUC(pgTrgmSimThresholdParameter),
+		why: "minimum trigram similarity threshold for the pg_trgm % operator",
+	},
+	pgTrgmWordSimThresholdParameter: {
+		initial: "0.6", check: requireUnitFloatGUC(pgTrgmWordSimThresholdParameter),
+		why: "minimum trigram word similarity threshold for pg_trgm <% and %> operators",
+	},
 }
 
 // readPolicyParameter, readStalenessParameter, typedResultsParameter, and
 // copyChunkRowsParameter are the dot-qualified VibeDB session parameters.
 const (
-	readPolicyParameter    = "vibedb.read_policy"
-	readStalenessParameter = "vibedb.read_staleness"
-	typedResultsParameter  = "vibedb.typed_results"
-	copyChunkRowsParameter = "vibedb.copy_chunk_rows"
+	readPolicyParameter             = "vibedb.read_policy"
+	readStalenessParameter          = "vibedb.read_staleness"
+	typedResultsParameter           = "vibedb.typed_results"
+	copyChunkRowsParameter          = "vibedb.copy_chunk_rows"
+	hnswEfSearchParameter           = "hnsw.ef_search"
+	ivfflatProbesParameter          = "ivfflat.probes"
+	pgTrgmSimThresholdParameter     = "pg_trgm.similarity_threshold"
+	pgTrgmWordSimThresholdParameter = "pg_trgm.word_similarity_threshold"
 )
+
+func requirePositiveRangeGUC(name string, minVal, maxVal int) func(string) error {
+	return func(v string) error {
+		s := strings.TrimSpace(strings.Trim(v, "'\""))
+		n, err := strconv.Atoi(s)
+		if err != nil || n < minVal || n > maxVal {
+			return newError(sqlstateInvalidParameterValue,
+				fmt.Sprintf("%s must be an integer between %d and %d", name, minVal, maxVal))
+		}
+		return nil
+	}
+}
+
+func requireUnitFloatGUC(name string) func(string) error {
+	return func(v string) error {
+		s := strings.TrimSpace(strings.Trim(v, "'\""))
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || f < 0 || f > 1 {
+			return newError(sqlstateInvalidParameterValue,
+				fmt.Sprintf("%s must be a number between 0 and 1", name))
+		}
+		return nil
+	}
+}
 
 func requireCopyChunkRows(v string) error {
 	s := strings.TrimSpace(strings.Trim(v, "'\""))

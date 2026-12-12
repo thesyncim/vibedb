@@ -18,15 +18,19 @@ import (
 )
 
 type extAggColumnSpec struct {
-	header      string
-	agg         sqlast.AggKind
-	distinct    bool
-	separator   string
-	inputCol    int // >= 0 for group key or aggregate argument path
-	filterCol   int // >= 0 if FILTER (WHERE ...) is attached
-	isGroupKey  bool
-	groupKeyIdx int
-	hidden      bool // true for HAVING-only aggregate/group-key dependencies
+	header        string
+	agg           sqlast.AggKind
+	distinct      bool
+	separator     string
+	inputCol      int // >= 0 for group key or aggregate argument path
+	filterCol     int // >= 0 if FILTER (WHERE ...) is attached
+	isGroupKey    bool
+	groupKeyIdx   int
+	hidden        bool // true for HAVING-only aggregate/group-key dependencies
+	orderCols     []extAggOrderSpec
+	subscript     int // 1-based PostgreSQL array subscript (0 = none)
+	wholeRowCols  []int
+	wholeRowNames []string
 }
 
 type extAggOrderSpec struct {
@@ -660,7 +664,10 @@ type statementExtAgg struct {
 	states        []extAggState
 	strArena      []byte
 	strNodes      []extAggStrNode
+	strOrderKeys  []Cell
 	elemNodes     []extAggElemNode
+	elemOrderKeys []Cell
+	sortScratch   []uint32
 	finalCells    []Cell
 	surviving     []int32
 	ratScratch    big.Rat
@@ -687,8 +694,13 @@ func (ext *statementExtAgg) release() {
 	ext.states = nil
 	ext.strArena = nil
 	ext.strNodes = nil
+	clear(ext.strOrderKeys)
+	ext.strOrderKeys = nil
 	clear(ext.elemNodes)
 	ext.elemNodes = nil
+	clear(ext.elemOrderKeys)
+	ext.elemOrderKeys = nil
+	ext.sortScratch = nil
 	clear(ext.finalCells)
 	ext.finalCells = nil
 	ext.surviving = nil
@@ -722,11 +734,101 @@ func hasExtendedAggregate(tree *sqlast.SelectStmt) bool {
 	}
 	for i := range tree.Columns {
 		c := &tree.Columns[i]
-		if c.AggDistinct || c.AggFilter != nil || c.Agg > sqlast.AggMax {
+		if c.AggDistinct || c.AggFilter != nil || c.Agg > sqlast.AggMax || len(c.AggOrder) > 0 {
+			return true
+		}
+		if _, _, ok := unwrapScalarExtendedAgg(c.Scalar); ok {
 			return true
 		}
 	}
 	return false
+}
+
+// unwrapScalarExtendedAgg recognizes a ScalarExpr wrapping an extended or
+// ordered aggregate — specifically `agg(...)` or `(agg(... ORDER BY ...))[k]`
+// with a constant positive integer subscript k.
+func unwrapScalarExtendedAgg(expr *sqlast.ScalarExpr) (aggNode *sqlast.ScalarExpr, subscript int, ok bool) {
+	if expr == nil {
+		return nil, 0, false
+	}
+	if expr.Kind == sqlast.ScalarBinary && expr.Op == sqlast.ScalarSubscript &&
+		expr.Left != nil && expr.Left.Kind == sqlast.ScalarAggregate &&
+		expr.Right != nil && expr.Right.Kind == sqlast.ScalarLiteral &&
+		expr.Right.Value.Kind == sqlast.OperandNumber {
+		idx, err := strconv.Atoi(expr.Right.Value.Text)
+		if err == nil && idx >= 1 {
+			return expr.Left, idx, true
+		}
+	}
+	if expr.Kind == sqlast.ScalarAggregate &&
+		(expr.Agg > sqlast.AggMax || expr.TypedConstant || len(expr.Whens) > 0) {
+		return expr, 0, true
+	}
+	return nil, 0, false
+}
+
+func decodeScalarAggOrderWhens(whens []sqlast.ScalarWhen) []sqlast.WindowOrderTerm {
+	if len(whens) == 0 {
+		return nil
+	}
+	out := make([]sqlast.WindowOrderTerm, 0, len(whens))
+	for _, w := range whens {
+		term := sqlast.WindowOrderTerm{Pos: w.Pos}
+		if w.Match != nil {
+			if w.Match.Kind == sqlast.ScalarPath && w.Match.Path != nil {
+				term.Path = w.Match.Path
+			} else {
+				term.Scalar = w.Match
+			}
+		}
+		if w.Result != nil && w.Result.Kind == sqlast.ScalarLiteral {
+			switch w.Result.Value.Text {
+			case "D":
+				term.Desc = true
+			case "DF":
+				term.Desc = true
+				term.Nulls = sqlast.WindowNullsFirst
+			case "DL":
+				term.Desc = true
+				term.Nulls = sqlast.WindowNullsLast
+			case "AF":
+				term.Nulls = sqlast.WindowNullsFirst
+			case "AL":
+				term.Nulls = sqlast.WindowNullsLast
+			}
+		}
+		out = append(out, term)
+	}
+	return out
+}
+
+func relationOutputNames(ref *sqlast.TableRef) []string {
+	if ref == nil || ref.Query == nil {
+		return nil
+	}
+	q := ref.Query
+	if q.Set != nil && len(q.Set.Outputs) > 0 {
+		names := make([]string, len(q.Set.Outputs))
+		for i, o := range q.Set.Outputs {
+			names[i] = o.Name
+		}
+		return names
+	}
+	if len(q.Columns) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(q.Columns))
+	for i := range q.Columns {
+		c := &q.Columns[i]
+		if c.Alias != "" {
+			names = append(names, c.Alias)
+		} else if c.Path != nil && len(c.Path.Segments) > 0 {
+			names = append(names, c.Path.Segments[len(c.Path.Segments)-1].Key)
+		} else {
+			return nil
+		}
+	}
+	return names
 }
 
 func prepareExtendedAggregateStatement(
@@ -801,7 +903,21 @@ func prepareExtendedAggregateStatement(
 			inputCol:  -1,
 			filterCol: -1,
 		}
+		aggOrder := col.AggOrder
+		aggPath := col.Path
 		if col.Agg == sqlast.AggNone {
+			if aggNode, subIdx, isScalarAgg := unwrapScalarExtendedAgg(col.Scalar); isScalarAgg {
+				spec.agg = aggNode.Agg
+				spec.distinct = aggNode.TypedConstant
+				if aggNode.Value.Kind == sqlast.OperandString {
+					spec.separator = aggNode.Value.Text
+				}
+				spec.subscript = subIdx
+				aggPath = aggNode.Path
+				aggOrder = decodeScalarAggOrderWhens(aggNode.Whens)
+			}
+		}
+		if spec.agg == sqlast.AggNone {
 			spec.isGroupKey = true
 			spec.groupKeyIdx = -1
 			if col.Scalar != nil {
@@ -830,9 +946,63 @@ func prepareExtendedAggregateStatement(
 				}
 			}
 		} else {
-			if col.Path != nil {
+			wholeRowHandled := false
+			if spec.agg == sqlast.AggJsonAgg && aggPath != nil && len(aggPath.Segments) == 1 &&
+				aggPath.Source >= 0 && aggPath.Source < len(tree.From) {
+				ref := &tree.From[aggPath.Source]
+				if ref.Kind != sqlast.RelationCollection && strings.EqualFold(aggPath.Segments[0].Key, ref.Alias) {
+					if outNames := relationOutputNames(ref); len(outNames) > 0 {
+						hasSameCol := false
+						for _, nm := range outNames {
+							if strings.EqualFold(nm, ref.Alias) {
+								hasSameCol = true
+								break
+							}
+						}
+						if !hasSameCol {
+							wholeRowHandled = true
+							spec.wholeRowCols = make([]int, len(outNames))
+							spec.wholeRowNames = outNames
+							for k, nm := range outNames {
+								idx := len(inputTree.Columns)
+								inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{
+									Path: &sqlast.PathExpr{
+										Source:   aggPath.Source,
+										Segments: []sqlast.Segment{{Key: nm}},
+										Pos:      aggPath.Pos,
+									},
+									Pos: aggPath.Pos,
+								})
+								spec.wholeRowCols[k] = idx
+							}
+						}
+					}
+				}
+			}
+			if !wholeRowHandled && aggPath != nil {
 				spec.inputCol = len(inputTree.Columns)
-				inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Path: col.Path, Pos: col.Pos})
+				inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Path: aggPath, Pos: col.Pos})
+			}
+			for _, oterm := range aggOrder {
+				oColIdx := len(inputTree.Columns)
+				if oterm.Scalar != nil {
+					inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Scalar: oterm.Scalar, Pos: oterm.Pos})
+				} else if oterm.Path != nil {
+					inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{Path: oterm.Path, Pos: oterm.Pos})
+				} else {
+					continue
+				}
+				nullsFirst := oterm.Desc
+				if oterm.Nulls == sqlast.WindowNullsFirst {
+					nullsFirst = true
+				} else if oterm.Nulls == sqlast.WindowNullsLast {
+					nullsFirst = false
+				}
+				spec.orderCols = append(spec.orderCols, extAggOrderSpec{
+					colIdx:     oColIdx,
+					desc:       oterm.Desc,
+					nullsFirst: nullsFirst,
+				})
 			}
 			if col.AggFilter != nil {
 				spec.filterCol = len(inputTree.Columns)
@@ -988,7 +1158,10 @@ func (ext *statementExtAgg) resetWorkingSlabs() {
 	ext.states = clearOrDropSlice(ext.states, extAggStateBytes)
 	ext.strArena = resetOrDropSlice(ext.strArena, 1)
 	ext.strNodes = resetOrDropSlice(ext.strNodes, extAggStrNodeBytes)
+	ext.strOrderKeys = clearOrDropSlice(ext.strOrderKeys, resultCellBytes)
 	ext.elemNodes = clearOrDropSlice(ext.elemNodes, extAggElemNodeBytes)
+	ext.elemOrderKeys = clearOrDropSlice(ext.elemOrderKeys, resultCellBytes)
+	ext.sortScratch = resetOrDropSlice(ext.sortScratch, 4)
 	ext.finalCells = clearOrDropSlice(ext.finalCells, resultCellBytes)
 	ext.surviving = resetOrDropSlice(ext.surviving, int32Bytes)
 }
@@ -1226,9 +1399,26 @@ func (s *Statement) runExtAggIntoFrame(
 				st.count++
 				continue
 			}
-			cell := cursor.Cell(sp.inputCol)
-			if cell.IsNull() {
-				continue
+			var cell Cell
+			if len(sp.wholeRowCols) > 0 {
+				objStart := len(ext.valArena)
+				ext.valArena = append(ext.valArena, '{')
+				for k, cIdx := range sp.wholeRowCols {
+					if k > 0 {
+						ext.valArena = append(ext.valArena, ',')
+					}
+					ext.valArena = append(ext.valArena, '"')
+					ext.valArena, _ = appendJSONStringContent(ext.valArena, byteview.Bytes(sp.wholeRowNames[k]))
+					ext.valArena = append(ext.valArena, '"', ':')
+					ext.valArena = cursor.Cell(cIdx).AppendJSON(ext.valArena)
+				}
+				ext.valArena = append(ext.valArena, '}')
+				cell = Cell{kind: TypeJSON, raw: ext.valArena[objStart:len(ext.valArena):len(ext.valArena)]}
+			} else {
+				cell = cursor.Cell(sp.inputCol)
+				if cell.IsNull() {
+					continue
+				}
 			}
 			if sp.distinct {
 				_, inserted, err := ext.distinctTable.findOrInsertDistinctCell(
@@ -1289,6 +1479,14 @@ func (s *Statement) runExtAggIntoFrame(
 				ln := uint32(len(ext.strArena)) - off
 				nodeID := uint32(len(ext.strNodes)) + 1
 				ext.strNodes = append(ext.strNodes, extAggStrNode{off: off, length: ln})
+				if len(sp.orderCols) > 0 {
+					for len(ext.strOrderKeys) < int(nodeID)-1 {
+						ext.strOrderKeys = append(ext.strOrderKeys, NullCell())
+					}
+					var oKey Cell
+					oKey, ext.valArena = ownResultCellInto(ext.valArena, cursor.Cell(sp.orderCols[0].colIdx))
+					ext.strOrderKeys = append(ext.strOrderKeys, oKey)
+				}
 				if st.strHead == 0 {
 					st.strHead = nodeID
 				} else {
@@ -1304,9 +1502,21 @@ func (s *Statement) runExtAggIntoFrame(
 					return Cursor{}, 0, err
 				}
 				var detached Cell
-				detached, ext.valArena = ownResultCellInto(ext.valArena, cell)
+				if len(sp.wholeRowCols) > 0 {
+					detached = cell
+				} else {
+					detached, ext.valArena = ownResultCellInto(ext.valArena, cell)
+				}
 				nodeID := uint32(len(ext.elemNodes)) + 1
 				ext.elemNodes = append(ext.elemNodes, extAggElemNode{cell: detached})
+				if len(sp.orderCols) > 0 {
+					for len(ext.elemOrderKeys) < int(nodeID)-1 {
+						ext.elemOrderKeys = append(ext.elemOrderKeys, NullCell())
+					}
+					var oKey Cell
+					oKey, ext.valArena = ownResultCellInto(ext.valArena, cursor.Cell(sp.orderCols[0].colIdx))
+					ext.elemOrderKeys = append(ext.elemOrderKeys, oKey)
+				}
 				if st.elemHead == 0 {
 					st.elemHead = nodeID
 				} else {
@@ -1650,12 +1860,31 @@ func (ext *statementExtAgg) finalizeState(sp *extAggColumnSpec, st *extAggState)
 		if st.strHead == 0 {
 			return NullCell()
 		}
+		var ordered []uint32
+		if len(sp.orderCols) > 0 {
+			ordered = ext.sortScratch[:0]
+			for idx := st.strHead; idx != 0; idx = ext.strNodes[idx-1].next {
+				ordered = append(ordered, idx)
+			}
+			ord := sp.orderCols[0]
+			slices.SortStableFunc(ordered, func(a, b uint32) int {
+				var ca, cb Cell
+				if int(a-1) < len(ext.strOrderKeys) {
+					ca = ext.strOrderKeys[a-1]
+				}
+				if int(b-1) < len(ext.strOrderKeys) {
+					cb = ext.strOrderKeys[b-1]
+				}
+				return compareExtAggOrderCells(ca, cb, ord.desc, ord.nullsFirst)
+			})
+			ext.sortScratch = ordered
+		}
 		rawStart := len(ext.valArena)
 		ext.valArena = append(ext.valArena, '"')
 		escaped := false
 		sepBytes := byteview.Bytes(sp.separator)
 		first := true
-		for idx := st.strHead; idx != 0; idx = ext.strNodes[idx-1].next {
+		appendOneStr := func(idx uint32) {
 			if !first && len(sepBytes) > 0 {
 				var sepEsc bool
 				ext.valArena, sepEsc = appendJSONStringContent(ext.valArena, sepBytes)
@@ -1667,6 +1896,15 @@ func (ext *statementExtAgg) finalizeState(sp *extAggColumnSpec, st *extAggState)
 			ext.valArena, segEsc = appendJSONStringContent(ext.valArena, ext.strArena[nd.off:nd.off+nd.length])
 			escaped = escaped || segEsc
 		}
+		if len(sp.orderCols) > 0 {
+			for _, idx := range ordered {
+				appendOneStr(idx)
+			}
+		} else {
+			for idx := st.strHead; idx != 0; idx = ext.strNodes[idx-1].next {
+				appendOneStr(idx)
+			}
+		}
 		ext.valArena = append(ext.valArena, '"')
 		raw := ext.valArena[rawStart:len(ext.valArena):len(ext.valArena)]
 		var text string
@@ -1675,13 +1913,22 @@ func (ext *statementExtAgg) finalizeState(sp *extAggColumnSpec, st *extAggState)
 		} else {
 			textStart := len(ext.valArena)
 			first = true
-			for idx := st.strHead; idx != 0; idx = ext.strNodes[idx-1].next {
+			appendRawStr := func(idx uint32) {
 				if !first && len(sepBytes) > 0 {
 					ext.valArena = append(ext.valArena, sepBytes...)
 				}
 				first = false
 				nd := ext.strNodes[idx-1]
 				ext.valArena = append(ext.valArena, ext.strArena[nd.off:nd.off+nd.length]...)
+			}
+			if len(sp.orderCols) > 0 {
+				for _, idx := range ordered {
+					appendRawStr(idx)
+				}
+			} else {
+				for idx := st.strHead; idx != 0; idx = ext.strNodes[idx-1].next {
+					appendRawStr(idx)
+				}
 			}
 			text = byteview.String(ext.valArena[textStart:len(ext.valArena):len(ext.valArena)])
 		}
@@ -1690,15 +1937,61 @@ func (ext *statementExtAgg) finalizeState(sp *extAggColumnSpec, st *extAggState)
 		if st.elemHead == 0 {
 			return NullCell()
 		}
+		var ordered []uint32
+		if len(sp.orderCols) > 0 {
+			ordered = ext.sortScratch[:0]
+			for idx := st.elemHead; idx != 0; idx = ext.elemNodes[idx-1].next {
+				ordered = append(ordered, idx)
+			}
+			ord := sp.orderCols[0]
+			slices.SortStableFunc(ordered, func(a, b uint32) int {
+				var ca, cb Cell
+				if int(a-1) < len(ext.elemOrderKeys) {
+					ca = ext.elemOrderKeys[a-1]
+				}
+				if int(b-1) < len(ext.elemOrderKeys) {
+					cb = ext.elemOrderKeys[b-1]
+				}
+				return compareExtAggOrderCells(ca, cb, ord.desc, ord.nullsFirst)
+			})
+			ext.sortScratch = ordered
+		}
+		if sp.subscript > 0 {
+			target := sp.subscript - 1
+			if len(sp.orderCols) > 0 {
+				if target >= len(ordered) {
+					return NullCell()
+				}
+				return ext.elemNodes[ordered[target]-1].cell
+			}
+			cur := 0
+			for idx := st.elemHead; idx != 0; idx = ext.elemNodes[idx-1].next {
+				if cur == target {
+					return ext.elemNodes[idx-1].cell
+				}
+				cur++
+			}
+			return NullCell()
+		}
 		start := len(ext.valArena)
 		ext.valArena = append(ext.valArena, '[')
 		first := true
-		for idx := st.elemHead; idx != 0; idx = ext.elemNodes[idx-1].next {
-			if !first {
-				ext.valArena = append(ext.valArena, ',')
+		if len(sp.orderCols) > 0 {
+			for _, idx := range ordered {
+				if !first {
+					ext.valArena = append(ext.valArena, ',')
+				}
+				first = false
+				ext.valArena = ext.elemNodes[idx-1].cell.AppendJSON(ext.valArena)
 			}
-			first = false
-			ext.valArena = ext.elemNodes[idx-1].cell.AppendJSON(ext.valArena)
+		} else {
+			for idx := st.elemHead; idx != 0; idx = ext.elemNodes[idx-1].next {
+				if !first {
+					ext.valArena = append(ext.valArena, ',')
+				}
+				first = false
+				ext.valArena = ext.elemNodes[idx-1].cell.AppendJSON(ext.valArena)
+			}
 		}
 		ext.valArena = append(ext.valArena, ']')
 		return Cell{kind: TypeJSON, raw: ext.valArena[start:len(ext.valArena):len(ext.valArena)]}
@@ -2045,4 +2338,28 @@ func compareExtAggCells(a, b Cell) int {
 	ba := a.AppendJSON(scratchA[:0])
 	bb := b.AppendJSON(scratchB[:0])
 	return bytes.Compare(ba, bb)
+}
+
+func compareExtAggOrderCells(a, b Cell, desc, nullsFirst bool) int {
+	aNull, bNull := a.IsNull(), b.IsNull()
+	if aNull || bNull {
+		if aNull && bNull {
+			return 0
+		}
+		if aNull {
+			if nullsFirst {
+				return -1
+			}
+			return 1
+		}
+		if nullsFirst {
+			return 1
+		}
+		return -1
+	}
+	c := compareExtAggCells(a, b)
+	if desc {
+		return -c
+	}
+	return c
 }

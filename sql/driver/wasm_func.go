@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/internal/wasmext"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -53,16 +54,19 @@ type persistedWASMFunc struct {
 }
 
 type wasmFuncSnapshot struct {
-	byName map[string]*compiledWASMFunc
+	byName    map[string]*compiledWASMFunc
+	sqlByName map[string]*compiledSQLFunc
 }
 
 var emptyWASMFuncSnapshot = &wasmFuncSnapshot{}
 
-// wasmFuncRegistry manages per-database compiled runtime TinyGo/WASM UDFs with
-// lock-free 0-alloc lookups on query paths and instant teardown on DROP FUNCTION.
+// wasmFuncRegistry manages per-database compiled runtime TinyGo/WASM UDFs and
+// LANGUAGE sql / LANGUAGE plpgsql stored functions with lock-free 0-alloc
+// lookups on query paths and instant teardown on DROP FUNCTION.
 type wasmFuncRegistry struct {
-	mu   sync.Mutex
-	snap atomic.Pointer[wasmFuncSnapshot]
+	mu     sync.Mutex
+	sqlReg *sqlfunc.Registry
+	snap   atomic.Pointer[wasmFuncSnapshot]
 }
 
 func newWASMFuncRegistry() *wasmFuncRegistry {
@@ -75,14 +79,19 @@ func (r *wasmFuncRegistry) Count() int {
 	if r == nil {
 		return 0
 	}
-	return len(r.snap.Load().byName)
+	s := r.snap.Load()
+	return len(s.byName) + len(s.sqlByName)
 }
 
 func (r *wasmFuncRegistry) HasFunc(name string) bool {
 	if r == nil {
 		return false
 	}
-	_, ok := lookupWASMFuncMap(r.snap.Load().byName, name)
+	s := r.snap.Load()
+	if _, ok := lookupWASMFuncMap(s.byName, name); ok {
+		return true
+	}
+	_, ok := lookupSQLFuncMap(s.sqlByName, name)
 	return ok
 }
 
@@ -90,11 +99,45 @@ func (r *wasmFuncRegistry) LookupCustomFunc(name string) (query.CustomFunc, bool
 	if r == nil {
 		return nil, false
 	}
-	fn, ok := lookupWASMFuncMap(r.snap.Load().byName, name)
-	if !ok {
+	s := r.snap.Load()
+	if fn, ok := lookupWASMFuncMap(s.byName, name); ok {
+		return fn, true
+	}
+	if fn, ok := lookupSQLFuncMap(s.sqlByName, name); ok {
+		return fn, true
+	}
+	return nil, false
+}
+
+func lookupSQLFuncMap(m map[string]*compiledSQLFunc, name string) (*compiledSQLFunc, bool) {
+	if len(m) == 0 || len(name) == 0 {
 		return nil, false
 	}
-	return fn, true
+	hasUpper := false
+	for i := 0; i < len(name); i++ {
+		if name[i] >= 'A' && name[i] <= 'Z' {
+			hasUpper = true
+			break
+		}
+	}
+	if !hasUpper {
+		v, ok := m[name]
+		return v, ok
+	}
+	if len(name) <= 64 {
+		var buf [64]byte
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		v, ok := m[string(buf[:len(name)])]
+		return v, ok
+	}
+	v, ok := m[strings.ToLower(name)]
+	return v, ok
 }
 
 func lookupWASMFuncMap(m map[string]*compiledWASMFunc, name string) (*compiledWASMFunc, bool) {
@@ -791,6 +834,12 @@ func (c *conn) execWASMFuncDDL(ctx context.Context, prepared *preparedWASMFuncDD
 	switch {
 	case prepared.create != nil:
 		stmt := prepared.create
+		if stmt.Language == "sql" || stmt.Language == "plpgsql" {
+			if err := c.db.execCreateSQLFuncLocked(reg, cur, stmt, prepared.source); err != nil {
+				return nil, err
+			}
+			return result{}, nil
+		}
 		canon := strings.ToLower(strings.TrimSpace(stmt.Name))
 		if canon == "" {
 			return nil, fmt.Errorf("vibedb: function name may not be empty")
@@ -828,7 +877,7 @@ func (c *conn) execWASMFuncDDL(ctx context.Context, prepared *preparedWASMFuncDD
 			compiled.Close()
 			return nil, err
 		}
-		reg.snap.Store(&wasmFuncSnapshot{byName: nextMap})
+		reg.snap.Store(&wasmFuncSnapshot{byName: nextMap, sqlByName: cur.sqlByName})
 		if oldFn != nil {
 			oldFn.Close()
 		}
@@ -836,6 +885,11 @@ func (c *conn) execWASMFuncDDL(ctx context.Context, prepared *preparedWASMFuncDD
 
 	case prepared.drop != nil:
 		stmt := prepared.drop
+		if dropped, err := c.db.tryDropSQLFuncLocked(reg, cur, stmt); err != nil {
+			return nil, err
+		} else if dropped {
+			return result{}, nil
+		}
 		canon := strings.ToLower(strings.TrimSpace(stmt.Name))
 		oldFn, exists := cur.byName[canon]
 		if !exists {
@@ -856,7 +910,7 @@ func (c *conn) execWASMFuncDDL(ctx context.Context, prepared *preparedWASMFuncDD
 		if err := c.db.persistWASMFuncsLocked(nextMap); err != nil {
 			return nil, err
 		}
-		reg.snap.Store(&wasmFuncSnapshot{byName: nextMap})
+		reg.snap.Store(&wasmFuncSnapshot{byName: nextMap, sqlByName: cur.sqlByName})
 		oldFn.Close()
 		return result{}, nil
 
@@ -877,6 +931,7 @@ func (d *database) wasmFuncRegistryLocked() (*wasmFuncRegistry, error) {
 		return d.wasmFuncs, nil
 	}
 	reg := newWASMFuncRegistry()
+	var loadedWASM map[string]*compiledWASMFunc
 	if path := d.wasmFuncsFilePath(); path != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -906,8 +961,20 @@ func (d *database) wasmFuncRegistryLocked() (*wasmFuncRegistry, error) {
 				}
 				loaded[strings.ToLower(rec.Name)] = compiled
 			}
-			reg.snap.Store(&wasmFuncSnapshot{byName: loaded})
+			loadedWASM = loaded
 		}
+	}
+	if err := d.loadSQLFuncsIntoLocked(reg); err != nil {
+		for _, fn := range loadedWASM {
+			fn.Close()
+		}
+		return nil, err
+	}
+	if len(loadedWASM) > 0 || (reg.sqlReg != nil && reg.sqlReg.Count() > 0) {
+		reg.snap.Store(&wasmFuncSnapshot{
+			byName:    loadedWASM,
+			sqlByName: rebuildSQLFuncMap(reg.sqlReg),
+		})
 	}
 	d.wasmFuncs = reg
 	return reg, nil

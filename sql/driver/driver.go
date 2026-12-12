@@ -359,6 +359,7 @@ type conn struct {
 	hnswSnap       durable.Snapshot
 	hnswFilter     hnswFilterEval
 	hnswFilterFn   func(uint64) bool
+	sidecars       *connSidecarState
 }
 
 var (
@@ -704,14 +705,25 @@ func (c *conn) prepareContextMode(
 	if tree.Kind == sqlast.KindSetConfig {
 		return s, nil
 	}
-	if tree.Kind == sqlast.KindCreateIndex && tree.CreateIndex != nil && tree.CreateIndex.Method == "hnsw" {
-		var ddl *preparedHNSWIndexDDL
-		ddl, err = c.prepareHNSWIndexDDL(tree)
-		if err != nil {
-			return nil, err
+	if tree.Kind == sqlast.KindCreateIndex && tree.CreateIndex != nil {
+		if scKind, isSidecar := c.classifySidecarCreateIndex(ctx, tree.CreateIndex); isSidecar {
+			var ddl *preparedSidecarIndexDDL
+			ddl, err = c.prepareSidecarIndexDDL(scKind, tree)
+			if err != nil {
+				return nil, err
+			}
+			s.sidecar = &stmtSidecarState{ddl: ddl}
+			return s, nil
 		}
-		s.hnswDDL = ddl
-		return s, nil
+		if tree.CreateIndex.Method == "hnsw" {
+			var ddl *preparedHNSWIndexDDL
+			ddl, err = c.prepareHNSWIndexDDL(tree)
+			if err != nil {
+				return nil, err
+			}
+			s.hnswDDL = ddl
+			return s, nil
+		}
 	}
 	if isSavepointKind(tree.Kind) {
 		return s, nil
@@ -882,6 +894,7 @@ func (c *conn) prepareContextMode(
 					}
 					if tree.Kind == sqlast.KindSelect && tree.Select != nil {
 						s.hnswPlan = compileHNSWQueryPlan(src, tree.Select)
+						s.sidecar = compileSidecarQueryPlans(src, tree.Select)
 					}
 					c.db.mu.RUnlock()
 				}

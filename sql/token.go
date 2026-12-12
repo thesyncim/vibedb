@@ -51,6 +51,7 @@ const (
 	tokVecL2Dist       // <->
 	tokVecInnerProduct // <#>
 	tokOverlaps        // &&
+	tokTSMatch         // @@
 )
 
 // A token is one lexeme. text is a slice of the source for identifiers,

@@ -1566,10 +1566,25 @@ func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
 	case statementScalarUnary:
 		return caseDomainNumeric
 	case statementScalarBinary:
-		if node.op == sqlast.ScalarConcat {
+		switch node.op {
+		case sqlast.ScalarConcat:
 			return caseDomainText
+		case sqlast.ScalarTSMatch, sqlast.ScalarOverlaps:
+			return caseDomainBoolean
+		case sqlast.ScalarSubscript:
+			return caseDomainDynamic
+		case sqlast.ScalarModulo:
+			ld, rd := r.nodeDomain(node.left), r.nodeDomain(node.right)
+			if ld == caseDomainText || rd == caseDomainText {
+				return caseDomainBoolean
+			}
+			if ld == caseDomainNumeric || rd == caseDomainNumeric {
+				return caseDomainNumeric
+			}
+			return caseDomainDynamic
+		default:
+			return caseDomainNumeric
 		}
-		return caseDomainNumeric
 	case statementScalarCast:
 		switch node.cast {
 		case sqlast.ScalarCastText:

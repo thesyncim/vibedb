@@ -505,6 +505,17 @@ func (p *plan) runFileJoinedBatched(
 	if p.matchCount > 0 && p.fanOutJoin >= 0 && len(p.joins) == 1 && len(p.marks) == 0 {
 		return p.runFileTinJoined(e, snapshot, catalog, n, stats)
 	}
+	if compiledPredicateAlwaysFalse(p.where) &&
+		p.fanOutJoin >= 0 && len(p.joins) == 1 && len(p.marks) == 0 {
+		if _, ok := catalog.Collection(p.joins[0].collection); !ok {
+			return fmt.Errorf(
+				"query: join: collection %q is not in the database snapshot",
+				p.joins[0].collection,
+			)
+		}
+		e.Stats = stats
+		return prepareResult(&e.Result, p, 0)
+	}
 	// The durable driving scan has its own bounded batch/merge frontier. The
 	// joined side is bound before that scan exists, so arm the configured
 	// admission account for its data-dependent candidate plan, membership,
@@ -557,6 +568,23 @@ func (p *plan) runFileJoinedBatched(
 		return probeErr
 	}
 	return e.Workspace.checkCanceled()
+}
+
+func compiledPredicateAlwaysFalse(cp *compiledPredicate) bool {
+	if cp == nil {
+		return false
+	}
+	if cp.kind == predOr {
+		return len(cp.kids) == 0
+	}
+	if cp.kind == predAnd {
+		for _, kid := range cp.kids {
+			if compiledPredicateAlwaysFalse(kid) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // collectFileJoinStats folds every durable worker's probe tallies into the

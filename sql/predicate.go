@@ -331,7 +331,7 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 				}
 				return nil, p.errfHere("an aggregate is not allowed in %s: rows are filtered before they are reduced; use HAVING", ctx)
 			}
-			arg, argScalar, distinctPos, _, err := p.parseAggregateArgsAllowDistinct(kind)
+			arg, argScalar, distinctPos, _, _, err := p.parseAggregateArgsAllowDistinct(kind)
 			if err != nil {
 				return nil, err
 			}
@@ -505,6 +505,9 @@ func (p *Parser) parseScalarCondition(
 	}
 	if p.tok.kind == tokOverlaps {
 		return p.parseOverlapsTail(ctx, left, pos)
+	}
+	if p.tok.kind == tokTSMatch {
+		return p.parseTSMatchTail(ctx, left, pos)
 	}
 	if isRegexOp(p.tok.kind) {
 		return p.parseRegexTail(scalarCtx, left, pos)
@@ -732,6 +735,12 @@ func (p *Parser) parseLeafTail(
 		}
 		return p.parseOverlapsTail(ctx, p.scalarFromColumn(ResultColumn{Path: path, Pos: pos}), pos)
 	}
+	if p.tok.kind == tokTSMatch {
+		if agg != AggNone {
+			return nil, p.errHere("@@ does not apply to an aggregate result")
+		}
+		return p.parseTSMatchTail(ctx, p.scalarFromColumn(ResultColumn{Path: path, Pos: pos}), pos)
+	}
 	if p.tok.kind == tokMatch {
 		return p.parseMatchTail(agg, path, pos, negated)
 	}
@@ -846,7 +855,7 @@ func (p *Parser) parseLeafTail(
 			right := p.newScalar(ScalarCast, value.Pos)
 			right.Cast, right.Left, right.TargetPos = target, literal, head.pos
 			right.TypedConstant = true
-			right, err = p.parseScalarTypecasts(right)
+			right, err = p.parseScalarTypecasts(right, scalarWhere)
 			if err != nil {
 				return nil, err
 			}
@@ -1320,6 +1329,20 @@ func (p *Parser) parseOverlapsTail(ctx exprContext, left *ScalarExpr, pos int) (
 	}
 	cmp := p.newScalar(ScalarBinary, opPos)
 	cmp.Op, cmp.Left, cmp.Right = ScalarOverlaps, left, right
+	node := p.exprs.one()
+	*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: cmp, Pos: pos}
+	return node, nil
+}
+
+func (p *Parser) parseTSMatchTail(ctx exprContext, left *ScalarExpr, pos int) (*Expr, error) {
+	opPos := p.tok.pos
+	p.advance() // @@
+	right, err := p.parseScalarExpression(scalarContextForPredicate(ctx))
+	if err != nil {
+		return nil, err
+	}
+	cmp := p.newScalar(ScalarBinary, opPos)
+	cmp.Op, cmp.Left, cmp.Right = ScalarTSMatch, left, right
 	node := p.exprs.one()
 	*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: cmp, Pos: pos}
 	return node, nil
@@ -3511,7 +3534,7 @@ func (p *Parser) parseTypedOperandAfterHead(
 	expr := p.newScalar(ScalarCast, value.Pos)
 	expr.Cast, expr.Left, expr.TargetPos = target, literal, head.pos
 	expr.TypedConstant = true
-	expr, err = p.parseScalarTypecasts(expr)
+	expr, err = p.parseScalarTypecasts(expr, scalarWhere)
 	if err != nil {
 		return Operand{}, err
 	}

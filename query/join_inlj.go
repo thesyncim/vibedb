@@ -435,6 +435,11 @@ func (s *Statement) tryPromoteTwoWayINLJ(
 		s.distinctOn != nil || s.extAgg != nil {
 		return nil
 	}
+	if selectExprHasMatch(s.tree.Where) {
+		// Preserve dedicated TIN-driven 2-table join (runFileTinJoined) so
+		// ==> and SCORE() bind cleanly to the driving table's TinBuild.
+		return nil
+	}
 	if !s.provenJoinDomains {
 		return nil
 	}

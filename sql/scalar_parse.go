@@ -109,7 +109,7 @@ func (p *Parser) atBooleanTruthTerminator() bool {
 
 func (p *Parser) booleanContinues() bool {
 	switch p.tok.kind {
-	case tokEq, tokNe, tokLt, tokLe, tokGt, tokGe, tokContains, tokOverlaps, tokParam, tokJSONAnyKey, tokJSONAllKeys:
+	case tokEq, tokNe, tokLt, tokLe, tokGt, tokGe, tokContains, tokOverlaps, tokTSMatch, tokParam, tokJSONAnyKey, tokJSONAllKeys:
 		return true
 	case tokIdent:
 		switch p.tok.kw {
@@ -418,7 +418,7 @@ func (p *Parser) typedStringOperand(
 func scalarContinues(tok token) bool {
 	switch tok.kind {
 	case tokPlus, tokMinus, tokStar, tokSlash, tokPercent, tokConcat, tokDoubleColon, tokJSONText,
-		tokVecCosineDist, tokVecL2Dist, tokVecInnerProduct:
+		tokVecCosineDist, tokVecL2Dist, tokVecInnerProduct, tokLBracket:
 		return true
 	case tokNumber:
 		// The legacy lexer keeps a directly adjacent negative sign in a JSON
@@ -438,7 +438,50 @@ func (p *Parser) scalarFromColumn(col ResultColumn) *ScalarExpr {
 	}
 	node := p.newScalar(kind, col.Pos)
 	node.Path, node.Agg = col.Path, col.Agg
+	if col.Agg != AggNone {
+		node.TypedConstant = col.AggDistinct
+		if col.AggSeparator != "" {
+			node.Value = Operand{Kind: OperandString, Text: col.AggSeparator, Pos: col.Pos}
+		}
+		if len(col.AggOrder) > 0 {
+			node.Whens = p.encodeAggOrderWhens(col.AggOrder)
+		}
+	}
 	return node
+}
+
+func (p *Parser) encodeAggOrderWhens(order []WindowOrderTerm) []ScalarWhen {
+	if len(order) == 0 {
+		return nil
+	}
+	whens := make([]ScalarWhen, len(order))
+	for i, term := range order {
+		matchExpr := term.Scalar
+		if matchExpr == nil && term.Path != nil {
+			matchExpr = p.newScalar(ScalarPath, term.Path.Pos)
+			matchExpr.Path = term.Path
+		}
+		var dirTag string
+		switch {
+		case term.Desc && term.Nulls == WindowNullsFirst:
+			dirTag = "DF"
+		case term.Desc && term.Nulls == WindowNullsLast:
+			dirTag = "DL"
+		case term.Desc:
+			dirTag = "D"
+		case term.Nulls == WindowNullsFirst:
+			dirTag = "AF"
+		case term.Nulls == WindowNullsLast:
+			dirTag = "AL"
+		}
+		var resExpr *ScalarExpr
+		if dirTag != "" {
+			resExpr = p.newScalar(ScalarLiteral, term.Pos)
+			resExpr.Value = Operand{Kind: OperandString, Text: dirTag, Pos: term.Pos}
+		}
+		whens[i] = ScalarWhen{Match: matchExpr, Result: resExpr, Pos: term.Pos}
+	}
+	return whens
 }
 
 func (p *Parser) parseScalarExpression(ctx scalarExprContext) (*ScalarExpr, error) {
@@ -463,7 +506,7 @@ func (p *Parser) parseScalarBinary(
 	if left == nil {
 		left, err = p.parseScalarUnary(ctx)
 	} else {
-		left, err = p.parseScalarTypecasts(left)
+		left, err = p.parseScalarTypecasts(left, ctx)
 	}
 	if err != nil {
 		return nil, err
@@ -563,7 +606,7 @@ func (p *Parser) parseScalarUnary(ctx scalarExprContext) (*ScalarExpr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return p.parseScalarTypecasts(left)
+		return p.parseScalarTypecasts(left, ctx)
 	}
 	pos, op := p.tok.pos, ScalarPositive
 	if p.tok.kind == tokMinus {
@@ -584,10 +627,25 @@ func (p *Parser) parseScalarUnary(ctx scalarExprContext) (*ScalarExpr, error) {
 // it as `a_expr TYPECAST Typename`, so casts chain left-to-right and bind before
 // unary signs and every arithmetic operator. Keeping the wrappers in the
 // parser-owned scalar arena adds no per-parse or execution allocation.
-func (p *Parser) parseScalarTypecasts(left *ScalarExpr) (*ScalarExpr, error) {
-	for depth := 0; p.tok.kind == tokDoubleColon; depth++ {
+func (p *Parser) parseScalarTypecasts(left *ScalarExpr, ctx scalarExprContext) (*ScalarExpr, error) {
+	for depth := 0; p.tok.kind == tokDoubleColon || p.tok.kind == tokLBracket; depth++ {
 		if depth >= maxExprDepth {
 			return nil, p.errHere("a scalar expression may nest at most 64 levels")
+		}
+		if p.tok.kind == tokLBracket {
+			bracketPos := p.tok.pos
+			p.advance() // '['
+			idxExpr, err := p.parseScalarExpression(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expect(tokRBracket, "']' after array subscript"); err != nil {
+				return nil, err
+			}
+			node := p.newScalar(ScalarBinary, bracketPos)
+			node.Op, node.Left, node.Right = ScalarSubscript, left, idxExpr
+			left = node
+			continue
 		}
 		pos := p.tok.pos
 		p.advance()
@@ -625,8 +683,8 @@ func (p *Parser) parseScalarTypecasts(left *ScalarExpr) (*ScalarExpr, error) {
 			if p.tok.kind != tokNumber {
 				return nil, p.errHere("expected positive integer vector dimension in cast")
 			}
-			if _, ok := parsePositiveVectorDim(p.tok.text); !ok {
-				return nil, p.errHere("VECTOR dimension must be a positive integer between 1 and 65536")
+			if _, ok := parsePositiveSparseOrVectorDim(p.tok.text); !ok {
+				return nil, p.errHere("VECTOR/SPARSEVEC dimension must be a positive integer between 1 and 1000000")
 			}
 			p.advance()
 			if err := p.expect(tokRParen, "')' after VECTOR dimension"); err != nil {
@@ -886,12 +944,28 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 				"an aggregate is not allowed in "+ctx.clause()+" because the expression is evaluated once per input row",
 			)
 		}
-		path, err := p.parseAggregateArgs(agg)
+		path, argScalar, distinctPos, aggSep, aggOrder, err := p.parseAggregateArgsAllowDistinct(agg)
 		if err != nil {
 			return nil, err
 		}
+		if argScalar != nil {
+			return nil, newFeatureNotSupportedError(
+				p.lx.src, argScalar.Pos,
+				"scalar expressions inside grouped aggregates are not supported yet; use OVER (...) for window expressions or project a subquery",
+			)
+		}
+		if distinctPos >= 0 && agg <= AggMax {
+			return nil, p.errfAt(distinctPos, "%s(DISTINCT ...) is not supported: the engine's reductions have no distinct variant", agg)
+		}
 		node := p.newScalar(ScalarAggregate, head.pos)
 		node.Agg, node.Path = agg, path
+		node.TypedConstant = distinctPos >= 0
+		if aggSep != "" {
+			node.Value = Operand{Kind: OperandString, Text: aggSep, Pos: head.pos}
+		}
+		if len(aggOrder) > 0 {
+			node.Whens = p.encodeAggOrderWhens(aggOrder)
+		}
 		return node, nil
 	case aggHeadOnly:
 		path, err := p.continuePath(head, false)
@@ -1055,8 +1129,8 @@ func (p *Parser) parseScalarCast(ctx scalarExprContext) (*ScalarExpr, error) {
 		if p.tok.kind != tokNumber {
 			return nil, p.errHere("expected positive integer vector dimension in CAST")
 		}
-		if _, ok := parsePositiveVectorDim(p.tok.text); !ok {
-			return nil, p.errHere("VECTOR dimension must be a positive integer between 1 and 65536")
+		if _, ok := parsePositiveSparseOrVectorDim(p.tok.text); !ok {
+			return nil, p.errHere("VECTOR/SPARSEVEC dimension must be a positive integer between 1 and 1000000")
 		}
 		p.advance()
 		if err := p.expect(tokRParen, "')' after VECTOR dimension"); err != nil {
@@ -1105,7 +1179,9 @@ func scalarCastTargetOf(text string) (ScalarCastTarget, bool) {
 		equalFoldASCII(text, "timestamp"),
 		equalFoldASCII(text, "timestamptz"),
 		equalFoldASCII(text, "daterange"),
-		equalFoldASCII(text, "tsvector"):
+		equalFoldASCII(text, "tsvector"),
+		equalFoldASCII(text, "tsquery"),
+		equalFoldASCII(text, "regconfig"):
 		return ScalarCastText, true
 	case equalFoldASCII(text, "boolean"), equalFoldASCII(text, "bool"):
 		return ScalarCastBoolean, true
@@ -1127,7 +1203,7 @@ func scalarCastTargetOf(text string) (ScalarCastTarget, bool) {
 		return ScalarCastNumeric, true
 	case equalFoldASCII(text, "json"), equalFoldASCII(text, "jsonb"):
 		return ScalarCastJSON, true
-	case equalFoldASCII(text, "vector"):
+	case equalFoldASCII(text, "vector"), equalFoldASCII(text, "sparsevec"):
 		return ScalarCastVector, true
 	default:
 		return 0, false
