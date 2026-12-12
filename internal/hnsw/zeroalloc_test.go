@@ -48,6 +48,30 @@ func TestZeroAllocDistanceKernels(t *testing.T) {
 	check("dotSQ8SignedBytes", func() { sinkI32 = dotSQ8SignedBytes(as, bs) })
 	check("dotF32SQ8SignedBytes", func() { sinkF32 = dotF32SQ8SignedBytes(af, bs) })
 	check("l2SqF32SQ8SignedBytes", func() { sinkF32 = l2SqF32SQ8SignedBytes(af, bs, 0.1, 0.01) })
+
+	pa := make([]byte, sq4PackedLen(dim))
+	pb := make([]byte, sq4PackedLen(dim))
+	qEven := make([]byte, sq4PackedLen(dim))
+	qOdd := make([]byte, sq4PackedLen(dim))
+	recon := make([]float32, dim)
+	QuantizeSQ4(af, pa)
+	QuantizeSQ4(bf, pb)
+	quantizeQuerySymI8Split(af, qEven, qOdd)
+
+	check("QuantizeSQ4", func() {
+		m, s := QuantizeSQ4(af, pa)
+		sinkF32 = m + s
+	})
+	check("DecompressSQ4", func() { DecompressSQ4(pa, dim, -0.5, 0.1, recon) })
+	check("DotSQ4", func() { sinkU32 = DotSQ4(pa, pb, dim) })
+	check("dotAndSumSQ4", func() {
+		d, sa, sb := dotAndSumSQ4(pa, pb, dim)
+		sinkU32 = d + sa + sb
+	})
+	check("dotI8SQ4Split", func() { sinkI32 = dotI8SQ4Split(qEven, qOdd, pb, dim) })
+	check("DotF32SQ4", func() { sinkF32 = DotF32SQ4(af, pb, dim) })
+	check("L2SqF32SQ4", func() { sinkF32 = L2SqF32SQ4(af, pb, dim, -0.5, 0.1) })
+	check("l2SqSQ4Nodes", func() { sinkF32 = l2SqSQ4Nodes(pa, pb, dim, -0.5, 0.1, -0.4, 0.1) })
 	_, _, _ = sinkF32, sinkU32, sinkI32
 }
 
@@ -93,6 +117,31 @@ func TestZeroAllocSearch(t *testing.T) {
 		{
 			name: "Cosine_SQ8_Pure",
 			cfg:  Config{Dim: dim, Metric: MetricCosine, Quantization: QuantSQ8, KeepFloat32: false, M: 16, EfConstruction: 64, EfSearch: ef},
+		},
+		{
+			name: "Cosine_SQ4_Pure",
+			cfg:  Config{Dim: dim, Metric: MetricCosine, Quantization: QuantSQ4, KeepFloat32: false, M: 16, EfConstruction: 64, EfSearch: ef},
+		},
+		{
+			name: "L2_SQ4_Pure",
+			cfg:  Config{Dim: dim, Metric: MetricL2, Quantization: QuantSQ4, KeepFloat32: false, M: 16, EfConstruction: 64, EfSearch: ef},
+		},
+		{
+			name: "InnerProduct_SQ4_Pure",
+			cfg:  Config{Dim: dim, Metric: MetricInnerProduct, Quantization: QuantSQ4, KeepFloat32: false, M: 16, EfConstruction: 64, EfSearch: ef},
+		},
+		{
+			name: "Cosine_SQ4_Rerank",
+			cfg:  Config{Dim: dim, Metric: MetricCosine, Quantization: QuantSQ4, KeepFloat32: true, RerankFactor: 4, M: 16, EfConstruction: 64, EfSearch: ef},
+		},
+		{
+			name: "L2_SQ4_Rerank",
+			cfg:  Config{Dim: dim, Metric: MetricL2, Quantization: QuantSQ4, KeepFloat32: true, RerankFactor: 4, M: 16, EfConstruction: 64, EfSearch: ef},
+		},
+		{
+			name: "Cosine_SQ4_WithTombstones",
+			cfg:  Config{Dim: dim, Metric: MetricCosine, Quantization: QuantSQ4, KeepFloat32: false, M: 16, EfConstruction: 64, EfSearch: ef},
+			del:  true,
 		},
 		{
 			name: "Cosine_F32_WithTombstones",

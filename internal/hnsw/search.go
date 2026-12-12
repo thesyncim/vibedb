@@ -1,18 +1,18 @@
 package hnsw
 
-// acquireScratch retrieves a reusable searchScratch via a 1-slot lock-free
+// acquireScratch retrieves a reusable SearchScratch via a 1-slot lock-free
 // atomic cache (immune to GC clearing) with sync.Pool overflow for concurrent readers.
-func (idx *Index) acquireScratch(numNodes int) *searchScratch {
+func (idx *Index) acquireScratch(numNodes int) *SearchScratch {
 	if s := idx.fastScratch.Swap(nil); s != nil {
 		return s
 	}
 	if v := idx.scratchPool.Get(); v != nil {
-		return v.(*searchScratch)
+		return v.(*SearchScratch)
 	}
-	return newSearchScratch(idx.dim, idx.cfg.Quantization == QuantSQ8, numNodes)
+	return newSearchScratch(idx.dim, idx.cfg.Quantization, numNodes)
 }
 
-func (idx *Index) releaseScratch(s *searchScratch) {
+func (idx *Index) releaseScratch(s *SearchScratch) {
 	if !idx.fastScratch.CompareAndSwap(nil, s) {
 		idx.scratchPool.Put(s)
 	}
@@ -50,6 +50,87 @@ func (idx *Index) SearchFiltered(query []float32, k, ef int, filter func(docID u
 // When cap(dst) >= k on a warm index and filter does not escape, SearchFilteredInto
 // executes with 0 B/op, 0 allocs/op.
 func (idx *Index) SearchFilteredInto(query []float32, k, ef int, filter func(docID uint64) bool, dst []SearchResult) ([]SearchResult, error) {
+	return idx.searchFilteredCore(query, k, ef, filter, nil, false, dst)
+}
+
+// SearchFilteredWithScratch finds up to k approximate nearest neighbors matching
+// filter using caller-owned scratch memory (or pooled scratch when scratch == nil).
+// Using a caller-owned SearchScratch eliminates cross-goroutine pool contention
+// and runs with 0 B/op, 0 allocs/op once warmed.
+func (idx *Index) SearchFilteredWithScratch(query []float32, k, ef int, filter func(docID uint64) bool, scratch *SearchScratch, dst []SearchResult) ([]SearchResult, error) {
+	return idx.searchFilteredCore(query, k, ef, filter, scratch, false, dst)
+}
+
+// SearchCoarseFilteredWithScratch runs quantized HNSW graph traversal without
+// local exact float32 reranking, intended for Phase 1 of 2-phase distributed
+// scatter-gather reranking where exact float32 scoring runs only on global winners.
+// For QuantNone indexes, behaves identically to SearchFilteredWithScratch.
+func (idx *Index) SearchCoarseFilteredWithScratch(query []float32, k, ef int, filter func(docID uint64) bool, scratch *SearchScratch, dst []SearchResult) ([]SearchResult, error) {
+	return idx.searchFilteredCore(query, k, ef, filter, scratch, true, dst)
+}
+
+// ScoreExactBatchWithScratch computes exact distances (using float32 when
+// Config.KeepFloat32 is true, or asymmetric quantized scoring otherwise) for a
+// batch of docIDs under a single RLock acquisition with 0 B/op, 0 allocs/op.
+// outDists and outFound must each have length >= len(docIDs).
+func (idx *Index) ScoreExactBatchWithScratch(query []float32, docIDs []uint64, scratch *SearchScratch, outDists []float32, outFound []bool) error {
+	if err := validateVector(query, idx.dim); err != nil {
+		return err
+	}
+	if len(outDists) < len(docIDs) || len(outFound) < len(docIDs) {
+		return ErrInvalidConfig
+	}
+	if len(docIDs) == 0 {
+		return nil
+	}
+
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+
+	qf := query
+	if idx.cfg.Metric == MetricCosine {
+		s := scratch
+		if s == nil {
+			s = idx.acquireScratch(0)
+			defer idx.releaseScratch(s)
+		} else {
+			s.ensureQueryBuffers(idx.dim, idx.cfg.Quantization)
+		}
+		normalizeL2Into(query, s.queryF32[:idx.dim])
+		qf = s.queryF32[:idx.dim]
+	}
+
+	var sumQ float32
+	if !idx.store.keepF32 && idx.cfg.Metric != MetricL2 {
+		var s64 float64
+		for _, v := range qf {
+			s64 += float64(v)
+		}
+		sumQ = float32(s64)
+	}
+
+	for i, docID := range docIDs {
+		nodeID, ok := idx.idToNode[docID]
+		if !ok {
+			outFound[i] = false
+			outDists[i] = 0
+			continue
+		}
+		outFound[i] = true
+		var raw float32
+		if idx.store.keepF32 {
+			raw = idx.store.distQueryF32(qf, nodeID)
+		} else if idx.cfg.Quantization == QuantSQ4 {
+			raw = idx.store.distQuerySQ4Asymmetric(qf, sumQ, nodeID)
+		} else {
+			raw = idx.store.distQuerySQ8Asymmetric(qf, sumQ, nodeID)
+		}
+		outDists[i] = idx.store.finalizeDistance(raw)
+	}
+	return nil
+}
+
+func (idx *Index) searchFilteredCore(query []float32, k, ef int, filter func(docID uint64) bool, scratch *SearchScratch, coarse bool, dst []SearchResult) ([]SearchResult, error) {
 	if k < 1 {
 		return nil, ErrInvalidK
 	}
@@ -73,8 +154,11 @@ func (idx *Index) SearchFilteredInto(query []float32, k, ef int, filter func(doc
 		ef = k
 	}
 
-	rerankF32 := idx.cfg.Quantization == QuantSQ8 && idx.cfg.KeepFloat32
-	rerankAsymSQ8 := idx.cfg.Quantization == QuantSQ8 && !idx.cfg.KeepFloat32
+	quant := idx.cfg.Quantization
+	rerankF32 := !coarse && (quant == QuantSQ8 || quant == QuantSQ4) && idx.cfg.KeepFloat32
+	rerankAsymSQ8 := !coarse && quant == QuantSQ8 && !idx.cfg.KeepFloat32
+	rerankAsymSQ4Cand := !coarse && quant == QuantSQ4 && !idx.cfg.KeepFloat32 && idx.cfg.Metric != MetricL2
+
 	rerankK := k
 	if rerankF32 {
 		rerankK = k * idx.cfg.RerankFactor
@@ -94,28 +178,64 @@ func (idx *Index) SearchFilteredInto(query []float32, k, ef int, filter func(doc
 		if ef < rerankK {
 			ef = rerankK
 		}
+	} else if rerankAsymSQ4Cand {
+		// Asymmetric exact-query reranking of top min(ef, k*4) candidates removes
+		// symmetric int8 query quantization noise with zero extra RAM or disk footprint.
+		rerankK = k * 4
+		if rerankK < 32 {
+			rerankK = 32
+		}
+		if ef < rerankK {
+			ef = rerankK
+		}
 	}
 
-	s := idx.acquireScratch(idx.store.count)
-	defer idx.releaseScratch(s)
+	s := scratch
+	if s == nil {
+		s = idx.acquireScratch(idx.store.count)
+		defer idx.releaseScratch(s)
+	} else {
+		s.ensureQueryBuffers(idx.dim, quant)
+	}
 
-	// Prepare query representation in pooled scratch buffers (0 allocs).
+	// Prepare query representation in scratch buffers (0 allocs).
 	var q searchQuery
 	q.dimF = idx.store.dimF
 	if idx.cfg.Metric == MetricCosine {
-		normalizeL2Into(query, s.queryF32)
-		q.f32 = s.queryF32
+		qf := s.queryF32[:idx.dim]
+		normalizeL2Into(query, qf)
+		q.f32 = qf
 	} else {
 		q.f32 = query
 	}
-	if idx.cfg.Quantization == QuantSQ8 {
-		q.meta = quantizeSQ8Signed(q.f32, s.querySQ8)
+	switch quant {
+	case QuantSQ8:
+		qSQ8 := s.querySQ8[:idx.dim]
+		q.meta = quantizeSQ8Signed(q.f32, qSQ8)
 		if idx.cfg.Metric == MetricCosine {
 			q.meta = q.meta.normalizeUnit(idx.dim)
 		}
-		q.sq8 = s.querySQ8
+		q.sq8 = qSQ8
 		q.dimOa = q.dimF * q.meta.offset
+	case QuantSQ4:
+		if idx.cfg.Metric != MetricL2 {
+			stride := idx.store.sq4Stride
+			qEven := s.querySQ4Even[:stride]
+			qOdd := s.querySQ4Odd[:stride]
+			scale, sumQ, scaledSumQ8, ok := quantizeQuerySymI8Split(q.f32, qEven, qOdd)
+			q.sumQ = sumQ
+			if ok {
+				q.sq4Even = qEven
+				q.sq4Odd = qOdd
+				q.sq4QScale = scale
+				q.sq4QSum = scaledSumQ8
+				q.sq4UseI8 = true
+			}
+		}
 	}
+
+	// Only run Phase-3 asymmetric SQ4 rerank if traversal actually used int8 query quantization.
+	rerankAsymSQ4 := rerankAsymSQ4Cand && q.sq4UseI8
 
 	// Phase 1: Greedy descent on upper layers maxLevel..1.
 	currObj := uint32(idx.entryPoint)
@@ -141,9 +261,9 @@ func (idx *Index) SearchFilteredInto(query []float32, k, ef int, filter func(doc
 		return dst, nil
 	}
 
-	// Phase 3: Rerank top rerankK SQ8 candidates using exact float32 (if kept)
-	// or exact float32 query vs 1-byte SQ8 codes (pure SQ8 mode).
-	if rerankF32 || rerankAsymSQ8 {
+	// Phase 3: Rerank top rerankK quantized candidates using exact float32 (if kept)
+	// or exact float32 query vs quantized codes (pure SQ8/SQ4 mode).
+	if rerankF32 || rerankAsymSQ8 || rerankAsymSQ4 {
 		sortCandidates(items)
 		m := n
 		if m > rerankK {
@@ -153,6 +273,10 @@ func (idx *Index) SearchFilteredInto(query []float32, k, ef int, filter func(doc
 		if rerankF32 {
 			for i := range top {
 				top[i].dist = idx.store.distQueryF32(q.f32, top[i].id)
+			}
+		} else if rerankAsymSQ4 {
+			for i := range top {
+				top[i].dist = idx.store.distQuerySQ4Asymmetric(q.f32, q.sumQ, top[i].id)
 			}
 		} else {
 			var sumQ float32
@@ -234,7 +358,7 @@ func (idx *Index) greedyDescentLayer(q *searchQuery, currObj uint32, currDist fl
 
 // searchLayer0Fast runs the zero-alloc unfiltered Layer-0 HNSW beam search
 // when no tombstones and no filter predicate are present.
-func (idx *Index) searchLayer0Fast(q *searchQuery, ep uint32, epDist float32, ef int, s *searchScratch) {
+func (idx *Index) searchLayer0Fast(q *searchQuery, ep uint32, epDist float32, ef int, s *SearchScratch) {
 	gen := s.nextVisitGen(idx.store.count)
 	visited := s.visited
 	cands := &s.candidates
@@ -279,7 +403,7 @@ func (idx *Index) searchLayer0Fast(q *searchQuery, ep uint32, epDist float32, ef
 // Maintaining a separate overall navigation beam (width ef) alongside the
 // matching-result heap (capacity resCap) prevents premature local-minima
 // termination while avoiding full-graph scans on moderately selective filters.
-func (idx *Index) searchLayer0Filtered(q *searchQuery, ep uint32, epDist float32, ef, resCap int, filter func(docID uint64) bool, s *searchScratch) {
+func (idx *Index) searchLayer0Filtered(q *searchQuery, ep uint32, epDist float32, ef, resCap int, filter func(docID uint64) bool, s *SearchScratch) {
 	gen := s.nextVisitGen(idx.store.count)
 	visited := s.visited
 	cands := &s.candidates
