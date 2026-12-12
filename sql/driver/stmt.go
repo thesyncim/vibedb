@@ -509,6 +509,27 @@ func (s *stmt) queryRowsCandidates(
 					)
 				}
 			}
+			if s.txDirectJoinEligible() {
+				txJoinSrc := s.conn.bindTransactionJoinIndexSource(s.conn.tx, s.dependencies)
+				txJoinRows := maxTransactionDependencyRows(s.conn.tx, s.dependencies)
+				prevWorkers := s.conn.exec.Options.Workers
+				if w := driverDynamicWorkers(prevWorkers, txJoinRows, false); w != prevWorkers {
+					s.conn.exec.Options.Workers = w
+				}
+				s.conn.exec.Options.JoinIndexSource = txJoinSrc
+				cursor, err := s.query.RunInto(&s.conn.exec, query.Source{}, args)
+				s.conn.exec.Options.JoinIndexSource = nil
+				s.conn.exec.Options.Workers = prevWorkers
+				s.conn.unbindJoinIndexSource()
+				if err != nil {
+					return nil, err
+				}
+				if err := contextCheckpoint(ctx); err != nil {
+					return nil, err
+				}
+				s.conn.open = true
+				return s.conn.resetRows(s, cursor, nil), nil
+			}
 			source, err := s.conn.materializeTransactionJoinSource(
 				ctx, s.conn.tx, s.query.Collection(), s.dependencies)
 			if err != nil {
@@ -656,9 +677,13 @@ func (s *stmt) queryRowsCandidates(
 				depKeyMeta[dep.name] = km
 			}
 		}
+		if s.usesDirectDurableCatalog() && !hasColumnarDep {
+			s.conn.prepareJoinIndexSourceMetaLocked(s.dependencies)
+		}
 		catalog, snapshotErr := s.snapshotCatalogDependenciesLocked(ctx)
 		s.conn.db.mu.RUnlock()
 		if snapshotErr != nil {
+			s.conn.unbindJoinIndexSource()
 			return nil, snapshotErr
 		}
 		if s.usesDirectDurableCatalog() && !hasColumnarDep {
@@ -668,17 +693,21 @@ func (s *stmt) queryRowsCandidates(
 			// durable scan/index path. The catalog is needed only until RunInto
 			// returns: durable cells are copied into result- or relation-owned
 			// storage before then.
+			joinIdxSrc := s.conn.bindDurableJoinIndexSource(catalog)
 			catalogRows := maxCatalogDependencyRows(catalog, s.dependencies)
 			prevWorkers := s.conn.exec.Options.Workers
 			if w := driverDynamicWorkers(prevWorkers, catalogRows, false); w != prevWorkers {
 				s.conn.exec.Options.Workers = w
-				defer func() { s.conn.exec.Options.Workers = prevWorkers }()
 			}
+			s.conn.exec.Options.JoinIndexSource = joinIdxSrc
 			cursor, runErr := s.query.RunInto(
 				&s.conn.exec,
 				query.FromFileDatabase(*catalog, s.query.Collection()),
 				args,
 			)
+			s.conn.exec.Options.JoinIndexSource = nil
+			s.conn.exec.Options.Workers = prevWorkers
+			s.conn.unbindJoinIndexSource()
 			closeErr := catalog.Close()
 			if runErr != nil {
 				if closeErr != nil {
@@ -939,6 +968,9 @@ func analyzeAccessPath(
 		case stats.JoinMemberships != 0:
 			return "join-membership"
 		case stats.JoinLookups != 0:
+			if s.query != nil && s.query.UsesGeneralizedRelationJoin() {
+				return "index-nested-loop"
+			}
 			return "join-key-lookup"
 		default:
 			return "join-no-matches"

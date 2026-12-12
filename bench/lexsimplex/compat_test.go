@@ -257,7 +257,8 @@ func TestLexSimplexJoinMaterializationAndPlans(t *testing.T) {
 		_ = rows.Close()
 	}
 
-	// 1. Verify exact SQL join materialization OOM wall on 4,000-row article_versions and 1,500-row court_decisions.
+	// 1. Verify direct SQL joins on 4,000-row article_versions and 1,500-row court_decisions
+	// succeed via streaming Index Nested-Loop Join without hitting the 64 MiB materialization cap.
 	joinWallCases := []struct {
 		name string
 		sql  string
@@ -277,20 +278,21 @@ func TestLexSimplexJoinMaterializationAndPlans(t *testing.T) {
 	for _, jc := range joinWallCases {
 		rows, jErr := db.Query(jc.sql, jc.args...)
 		if jErr != nil {
-			t.Logf("[JOIN WALL] %s -> %v", jc.name, jErr)
-		} else {
-			cnt := 0
-			for rows.Next() {
-				cnt++
-			}
-			rErr := rows.Err()
-			_ = rows.Close()
-			if rErr != nil {
-				t.Logf("[JOIN WALL] %s -> %v", jc.name, rErr)
-			} else {
-				t.Logf("[JOIN OK] %s -> %d rows (join pushdown/streaming now works!)", jc.name, cnt)
-			}
+			t.Fatalf("[JOIN WALL] %s -> %v", jc.name, jErr)
 		}
+		cnt := 0
+		for rows.Next() {
+			cnt++
+		}
+		rErr := rows.Err()
+		_ = rows.Close()
+		if rErr != nil {
+			t.Fatalf("[JOIN WALL] %s -> %v", jc.name, rErr)
+		}
+		if cnt == 0 {
+			t.Fatalf("[JOIN EMPTY] %s returned 0 rows", jc.name)
+		}
+		t.Logf("[JOIN OK] %s -> %d rows (INLJ streaming verified)", jc.name, cnt)
 	}
 
 	// 2. Capture EXPLAIN plans across core LexSimplex query shapes.
@@ -324,6 +326,9 @@ func TestLexSimplexJoinMaterializationAndPlans(t *testing.T) {
 		}
 		_ = rows.Close()
 		t.Logf("[EXPLAIN] %-32s => %s", pq.name, plan.String())
+		if pq.name == "Join_TemporalState_Diplomas" && !strings.Contains(plan.String(), `"index-nested-loop"`) {
+			t.Fatalf("expected %s EXPLAIN to use index-nested-loop, got: %s", pq.name, plan.String())
+		}
 	}
 }
 

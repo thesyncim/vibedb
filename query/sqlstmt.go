@@ -169,9 +169,10 @@ type Statement struct {
 	// args is the argument vector the last bind used, retained only so a
 	// prepare-time validation pass has somewhere to put its placeholder
 	// stand-ins without allocating.
-	args           []any
-	prepareMode    bool
-	swapLegacyJoin bool
+	args              []any
+	prepareMode       bool
+	swapLegacyJoin    bool
+	provenJoinDomains bool
 
 	// nested is allocated only for a statement that actually contains a
 	// subquery. Keeping one pointer here instead of three slice words makes

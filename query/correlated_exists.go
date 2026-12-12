@@ -39,7 +39,11 @@ const (
 func (s *Statement) ProveSQLPathComparisonDomains(
 	resolve func(collection, pointer string) SQLPathDomain,
 ) {
-	if s == nil || s.nested == nil || resolve == nil {
+	if s == nil || resolve == nil {
+		return
+	}
+	s.proveJoinDomains(resolve)
+	if s.nested == nil {
 		return
 	}
 	joinSlot := 0

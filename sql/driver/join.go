@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 
+	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -669,7 +672,7 @@ func (c *conn) optimizePreparedJoins(
 	if c.db.closed {
 		return nil
 	}
-	return statement.OptimizeJoins(func(tableName string) (planner.JoinTableStats, bool) {
+	if err := statement.OptimizeJoins(func(tableName string) (planner.JoinTableStats, bool) {
 		var t *table
 		if c.tx != nil {
 			if layout, exists := c.tx.tableLayoutAtBegin(tableName); exists {
@@ -715,7 +718,706 @@ func (c *conn) optimizePreparedJoins(
 			}, true
 		}
 		return planner.JoinTableStats{}, false
+	}); err != nil {
+		return err
+	}
+	return statement.ConfigureJoinIndexes(func(tableName string) (query.JoinTableIndexMeta, bool) {
+		var t *table
+		if c.tx != nil {
+			if layout, exists := c.tx.tableLayoutAtBegin(tableName); exists {
+				t = layout.incarnation
+			}
+		}
+		if t == nil {
+			t = c.db.tables[tableName]
+		}
+		if t == nil || t.isColumnar() || t.meta == nil {
+			return query.JoinTableIndexMeta{}, false
+		}
+		var rows uint64
+		if t.collection != nil {
+			rows = t.collection.Len()
+		} else if t.meta.Stats != nil {
+			rows = t.meta.Stats.RowCount
+		}
+		indexes := make([]query.JoinIndexInfo, 0, 1+len(t.meta.Indexes))
+		pkCols := tablePrimaryKeyPointers(t.meta)
+		if len(pkCols) > 0 && len(pkCols) <= store.MaxIndexColumns {
+			var info query.JoinIndexInfo
+			info.Primary = true
+			info.Unique = true
+			info.ColumnCount = uint8(len(pkCols))
+			for i, col := range pkCols {
+				info.Columns[i] = col
+			}
+			indexes = append(indexes, info)
+		}
+		for i := range t.meta.Indexes {
+			idx := &t.meta.Indexes[i]
+			if idx.Method != "" || len(idx.Paths) == 0 || len(idx.Paths) > store.MaxIndexColumns {
+				continue
+			}
+			var info query.JoinIndexInfo
+			info.Name = idx.Name
+			info.Unique = idx.Unique
+			info.ColumnCount = uint8(len(idx.Paths))
+			info.Prefixable = true
+			for k, p := range idx.Paths {
+				info.Columns[k] = p
+			}
+			indexes = append(indexes, info)
+		}
+		return query.JoinTableIndexMeta{
+			Indexes:        indexes,
+			RowCount:       rows,
+			EstimatedBytes: estimateTableMaterializedBytes(t, rows),
+		}, true
 	})
+}
+
+func estimateTableMaterializedBytes(t *table, rows uint64) int64 {
+	estBytes := int64(rows) * joinMaterializationRowBytes
+	if t != nil && t.collection != nil && rows >= 256 {
+		// Use the O(1) PhysicalHighWaterBytes read instead of Collection.Stats()
+		// which acquires the exclusive writer lock and walks PageCache.Stats().
+		hw := t.collection.PhysicalHighWaterBytes()
+		const fixedOverhead = uint64(2 << 20)
+		if hw > fixedOverhead {
+			if dataEst := int64(hw-fixedOverhead) * 8; dataEst > estBytes {
+				estBytes = dataEst
+			}
+		}
+	}
+	return estBytes
+}
+
+func copyTablePrimaryKeyPointers(meta *tableMeta, dst *[store.MaxIndexColumns]string) uint8 {
+	if meta == nil {
+		return 0
+	}
+	if len(meta.PrimaryKeys) > 1 {
+		if len(meta.PrimaryKeys) > store.MaxIndexColumns {
+			return 0
+		}
+		for i, col := range meta.PrimaryKeys {
+			dst[i] = col
+		}
+		return uint8(len(meta.PrimaryKeys))
+	}
+	if meta.PrimaryKey != "" {
+		dst[0] = meta.PrimaryKey
+		return 1
+	}
+	return 0
+}
+
+// driverJoinIndexSource is a connection-owned, zero-alloc IndexedJoinSource and
+// JoinTableSourceProvider bound to one coherent pinned durable catalog or
+// transaction cut for the duration of a single SQL join execution.
+type driverJoinIndexSource struct {
+	catalog *durable.DatabaseSnapshot
+	tx      *tx
+	probers []*driverDurableJoinProber
+	count   int
+}
+
+var (
+	_ query.IndexedJoinSource       = (*driverJoinIndexSource)(nil)
+	_ query.JoinTableSourceProvider = (*driverJoinIndexSource)(nil)
+)
+
+func (c *conn) ensureJoinIndexSource() *driverJoinIndexSource {
+	if c.joinIndexSource == nil {
+		c.joinIndexSource = new(driverJoinIndexSource)
+	}
+	return c.joinIndexSource
+}
+
+// prepareJoinIndexSourceMetaLocked records immutable per-table primary-key and
+// size metadata while c.db.mu is already held for reading, before capturing the
+// coherent durable snapshot cut. Warm reuse performs zero heap allocations.
+func (c *conn) prepareJoinIndexSourceMetaLocked(dependencies []physicalDependency) {
+	src := c.ensureJoinIndexSource()
+	src.catalog = nil
+	src.tx = nil
+	need := len(dependencies)
+	for len(src.probers) < need {
+		p := new(driverDurableJoinProber)
+		p.visitDocFn = p.visitDoc
+		p.visitTxDocFn = p.visitTxDoc
+		src.probers = append(src.probers, p)
+	}
+	src.count = 0
+	for i := range dependencies {
+		name := dependencies[i].name
+		t, ok := c.db.tables[name]
+		if !ok || t == nil || t.meta == nil {
+			continue
+		}
+		p := src.probers[src.count]
+		p.resetBinding()
+		p.name = name
+		p.columnar = t.isColumnar()
+		p.primaryCount = copyTablePrimaryKeyPointers(t.meta, &p.primaryCols)
+		if limits, err := tableMutationLimits(t); err == nil {
+			p.maxKeyBytes = limits.MaxKeyBytes
+		}
+		var rows uint64
+		if t.collection != nil {
+			rows = t.collection.Len()
+		}
+		p.estBytes = estimateTableMaterializedBytes(t, rows)
+		src.count++
+	}
+}
+
+// bindDurableJoinIndexSource attaches the pinned durable catalog snapshots to
+// the pre-registered table probers. Every probe reads exclusively from catalog.
+func (c *conn) bindDurableJoinIndexSource(catalog *durable.DatabaseSnapshot) *driverJoinIndexSource {
+	src := c.ensureJoinIndexSource()
+	src.catalog = catalog
+	src.tx = nil
+	for i := 0; i < src.count; i++ {
+		p := src.probers[i]
+		snap, ok := catalog.Collection(p.name)
+		if !ok {
+			p.snapshot = nil
+			p.indexSession.Reset(nil)
+			p.indexes = p.indexes[:0]
+			continue
+		}
+		p.snapshot = snap
+		p.indexSession.Reset(snap)
+		if snap != nil {
+			p.indexes = snap.AppendIndexes(p.indexes[:0])
+		} else {
+			p.indexes = p.indexes[:0]
+		}
+	}
+	return src
+}
+
+// bindTransactionJoinIndexSource binds the probers directly to transaction's
+// coherent pinned snapshots and staged write overlays (preserving exact MVCC
+// isolation and read-your-writes without full-table heap materialization).
+func (c *conn) bindTransactionJoinIndexSource(
+	transaction *tx,
+	dependencies []physicalDependency,
+) *driverJoinIndexSource {
+	src := c.ensureJoinIndexSource()
+	src.catalog = nil
+	src.tx = transaction
+	need := len(dependencies)
+	for len(src.probers) < need {
+		p := new(driverDurableJoinProber)
+		p.visitDocFn = p.visitDoc
+		p.visitTxDocFn = p.visitTxDoc
+		src.probers = append(src.probers, p)
+	}
+	src.count = 0
+	for i := range dependencies {
+		name := dependencies[i].name
+		state, ok := transaction.tables[name]
+		if !ok || state == nil || state.incarnation == nil || state.incarnation.meta == nil {
+			continue
+		}
+		p := src.probers[src.count]
+		p.resetBinding()
+		p.name = name
+		p.columnar = state.incarnation.isColumnar()
+		p.txState = state
+		p.snapshot = state.snapshot
+		p.maxKeyBytes = state.limits.MaxKeyBytes
+		p.primaryCount = copyTablePrimaryKeyPointers(state.incarnation.meta, &p.primaryCols)
+		var rows uint64
+		if state.snapshot != nil && !state.truncated {
+			rows = state.snapshot.Len()
+		}
+		p.estBytes = estimateTableMaterializedBytes(state.incarnation, rows)
+		if !state.truncated && state.snapshot != nil {
+			p.indexSession.Reset(state.snapshot)
+			p.indexes = state.snapshot.AppendIndexes(p.indexes[:0])
+		}
+		src.count++
+	}
+	return src
+}
+
+func (c *conn) unbindJoinIndexSource() {
+	if c == nil || c.joinIndexSource == nil {
+		return
+	}
+	src := c.joinIndexSource
+	src.catalog = nil
+	src.tx = nil
+	for i := 0; i < src.count; i++ {
+		src.probers[i].resetBinding()
+	}
+	src.count = 0
+}
+
+func (c *conn) releaseJoinIndexSource() {
+	if c == nil || c.joinIndexSource == nil {
+		return
+	}
+	src := c.joinIndexSource
+	for i := range src.probers {
+		src.probers[i].release()
+	}
+	src.probers = nil
+	src.count = 0
+	src.catalog = nil
+	src.tx = nil
+	c.joinIndexSource = nil
+}
+
+func (s *driverJoinIndexSource) JoinProber(tableName string) (query.JoinKeyProber, bool) {
+	for i := 0; i < s.count; i++ {
+		if s.probers[i].name == tableName {
+			if s.probers[i].columnar {
+				return nil, false
+			}
+			return s.probers[i], true
+		}
+	}
+	return nil, false
+}
+
+func (s *driverJoinIndexSource) TableSource(tableName string) (query.Source, error) {
+	if s.tx != nil {
+		return s.tx.querySource(tableName)
+	}
+	if s.catalog != nil {
+		return query.FromFileDatabase(*s.catalog, tableName), nil
+	}
+	return query.Source{}, fmt.Errorf("%w: %q is absent from the join source", ErrTableNotFound, tableName)
+}
+
+type driverDurableJoinProber struct {
+	name         string
+	primaryCols  [store.MaxIndexColumns]string
+	primaryCount uint8
+	maxKeyBytes  int
+	estBytes     int64
+	columnar     bool
+	snapshot     *durable.Snapshot
+	txState      *txTable
+	indexSession durable.IndexSession
+	indexes      []store.IndexInfo
+	masks        []store.Mask
+	keyBuf       []byte
+	needleText   []byte
+	entries      [store.MaxIndexColumns]vibejson.IndexEntry
+	needles      [store.MaxIndexColumns]vibejson.Index
+	scanScratch  []byte
+	curDst       *query.JoinProbeResult
+	visitDocFn   func(key, value []byte) error
+	visitTxDocFn func(key, value []byte) error
+}
+
+func (p *driverDurableJoinProber) resetBinding() {
+	p.name = ""
+	p.primaryCount = 0
+	p.maxKeyBytes = 0
+	p.estBytes = 0
+	p.columnar = false
+	p.snapshot = nil
+	p.txState = nil
+	p.indexSession.Reset(nil)
+	p.indexes = p.indexes[:0]
+	p.curDst = nil
+}
+
+func (p *driverDurableJoinProber) release() {
+	p.resetBinding()
+	p.indexSession.Release()
+	p.indexes = nil
+	p.masks = nil
+	p.keyBuf = nil
+	p.needleText = nil
+	p.scanScratch = nil
+}
+
+func (p *driverDurableJoinProber) visitDoc(_, value []byte) error {
+	p.curDst.AppendDocument(value)
+	return nil
+}
+
+func (p *driverDurableJoinProber) visitTxDoc(key, value []byte) error {
+	if _, shadowed := p.txState.pending[byteview.String(key)]; shadowed {
+		return nil
+	}
+	if !p.txState.Keep(key) {
+		return nil
+	}
+	p.curDst.AppendDocument(value)
+	return nil
+}
+
+func (p *driverDurableJoinProber) TableName() string { return p.name }
+
+func (p *driverDurableJoinProber) RowCount() uint64 {
+	if p.txState != nil {
+		if p.txState.truncated {
+			var live uint64
+			for _, k := range p.txState.order {
+				if !p.txState.pending[k].remove {
+					live++
+				}
+			}
+			return live
+		}
+		var base uint64
+		if p.txState.snapshot != nil {
+			base = p.txState.snapshot.Len()
+		}
+		if delta := p.txState.LenDelta(); delta >= 0 {
+			return base + uint64(delta)
+		} else if uint64(-delta) >= base {
+			return 0
+		} else {
+			return base - uint64(-delta)
+		}
+	}
+	if p.snapshot == nil {
+		return 0
+	}
+	return p.snapshot.Len()
+}
+
+func (p *driverDurableJoinProber) EstimatedBytes() int64 { return p.estBytes }
+
+func (p *driverDurableJoinProber) AppendJoinIndexes(dst []query.JoinIndexInfo) []query.JoinIndexInfo {
+	if p.columnar {
+		return dst
+	}
+	if p.primaryCount > 0 {
+		dst = append(dst, query.JoinIndexInfo{
+			Primary:     true,
+			Unique:      true,
+			Columns:     p.primaryCols,
+			ColumnCount: p.primaryCount,
+			Prefixable:  false,
+		})
+	}
+	for i := range p.indexes {
+		info := &p.indexes[i]
+		if info.Kind != store.IndexExact || info.State != store.IndexReady || info.ColumnCount == 0 {
+			continue
+		}
+		dst = append(dst, query.JoinIndexInfo{
+			Name:        info.Name,
+			Primary:     false,
+			Unique:      info.Unique,
+			Columns:     info.Columns,
+			ColumnCount: info.ColumnCount,
+			Prefixable:  true,
+		})
+	}
+	return dst
+}
+
+func (p *driverDurableJoinProber) ProbePrimaryInto(
+	keys []query.JoinKeyValue,
+	dst *query.JoinProbeResult,
+) (bool, error) {
+	if p.columnar || p.primaryCount == 0 || len(keys) != int(p.primaryCount) {
+		return false, nil
+	}
+	maxBytes := p.maxKeyBytes
+	if maxBytes <= 0 {
+		maxBytes = int(^uint(0) >> 1)
+	}
+	p.keyBuf = p.keyBuf[:0]
+	for i := range keys {
+		var ok bool
+		p.keyBuf, ok = appendJoinKeyOrdered(p.keyBuf, keys[i], maxBytes-len(p.keyBuf))
+		if !ok {
+			return false, nil
+		}
+	}
+	if p.txState != nil {
+		if !p.txState.Keep(p.keyBuf) {
+			return false, nil
+		}
+		if mut, shadowed := p.txState.pending[byteview.String(p.keyBuf)]; shadowed {
+			if mut.remove {
+				return false, nil
+			}
+			dst.AppendDocument(mut.document)
+			return true, nil
+		}
+		if p.txState.truncated || p.txState.snapshot == nil {
+			return false, nil
+		}
+		start := len(dst.Data)
+		data, found, err := p.txState.snapshot.AppendRaw(dst.Data, p.keyBuf)
+		if err != nil || !found {
+			dst.Data = data[:start]
+			return false, err
+		}
+		dst.Data = data
+		dst.Ends = append(dst.Ends, len(dst.Data))
+		return true, nil
+	}
+	if p.snapshot == nil {
+		return false, nil
+	}
+	start := len(dst.Data)
+	data, found, err := p.snapshot.AppendRaw(dst.Data, p.keyBuf)
+	if err != nil || !found {
+		dst.Data = data[:start]
+		return false, err
+	}
+	dst.Data = data
+	dst.Ends = append(dst.Ends, len(dst.Data))
+	return true, nil
+}
+
+func (p *driverDurableJoinProber) buildNeedles(keys []query.JoinKeyValue) (int, bool) {
+	if len(keys) == 0 || len(keys) > store.MaxIndexColumns {
+		return 0, false
+	}
+	p.needleText = p.needleText[:0]
+	var starts, ends [store.MaxIndexColumns]int
+	for i, k := range keys {
+		starts[i] = len(p.needleText)
+		switch k.Kind {
+		case query.TypeBool:
+			if k.Bool {
+				p.needleText = append(p.needleText, "true"...)
+			} else {
+				p.needleText = append(p.needleText, "false"...)
+			}
+		case query.TypeNumber:
+			if k.IsInt {
+				p.needleText = strconv.AppendInt(p.needleText, k.Int64, 10)
+			} else if len(k.Number) > 0 {
+				p.needleText = append(p.needleText, k.Number...)
+			} else {
+				return 0, false
+			}
+		case query.TypeString:
+			p.needleText = appendDriverJSONString(p.needleText, k.String)
+		default:
+			return 0, false
+		}
+		ends[i] = len(p.needleText)
+	}
+	for i := range keys {
+		src := p.needleText[starts[i]:ends[i]:ends[i]]
+		idx, err := vibejson.BuildIndex(src, p.entries[i:i+1:i+1])
+		if err != nil {
+			return 0, false
+		}
+		p.needles[i] = idx
+	}
+	return len(keys), true
+}
+
+func (p *driverDurableJoinProber) ProbeIndexInto(
+	indexName string,
+	keys []query.JoinKeyValue,
+	dst *query.JoinProbeResult,
+) error {
+	if p.columnar {
+		return nil
+	}
+	n, ok := p.buildNeedles(keys)
+	if !ok {
+		return nil
+	}
+	if p.txState != nil {
+		if !p.txState.truncated && p.txState.snapshot != nil {
+			if err := p.probeSnapshotIndex(p.txState.snapshot, indexName, n, dst, p.visitTxDocFn); err != nil {
+				return err
+			}
+		}
+		for _, k := range p.txState.order {
+			mut := p.txState.pending[k]
+			if mut.remove {
+				continue
+			}
+			dst.AppendDocument(mut.document)
+		}
+		return nil
+	}
+	if p.snapshot == nil {
+		return nil
+	}
+	return p.probeSnapshotIndex(p.snapshot, indexName, n, dst, p.visitDocFn)
+}
+
+func (p *driverDurableJoinProber) probeSnapshotIndex(
+	snap *durable.Snapshot,
+	indexName string,
+	arity int,
+	dst *query.JoinProbeResult,
+	visit func(key, value []byte) error,
+) error {
+	colCount := 0
+	for i := range p.indexes {
+		if p.indexes[i].Name == indexName {
+			colCount = int(p.indexes[i].ColumnCount)
+			break
+		}
+	}
+	if colCount == 0 {
+		return fmt.Errorf("vibedb: join index %q not found on %q", indexName, p.name)
+	}
+	var err error
+	if arity == colCount {
+		p.masks, err = p.indexSession.AppendIndexCandidateMasks(p.masks[:0], indexName, p.needles[:arity]...)
+		if err != nil {
+			return err
+		}
+	} else {
+		var bounded bool
+		p.masks, bounded, err = p.indexSession.AppendIndexPrefixCandidateMasks(p.masks[:0], indexName, p.needles[:arity]...)
+		if err != nil {
+			return err
+		}
+		if !bounded {
+			p.curDst = dst
+			p.scanScratch, err = snap.RangeRawBuffer(p.scanScratch[:0], visit)
+			p.curDst = nil
+			return err
+		}
+	}
+	if len(p.masks) == 0 {
+		return nil
+	}
+	p.curDst = dst
+	p.scanScratch, err = snap.RangeMasksRawBuffer(p.masks, p.scanScratch[:0], visit)
+	p.curDst = nil
+	return err
+}
+
+func appendJoinKeyOrdered(dst []byte, k query.JoinKeyValue, remaining int) ([]byte, bool) {
+	if remaining <= 0 {
+		return dst, false
+	}
+	switch k.Kind {
+	case query.TypeBool:
+		if remaining < 1 {
+			return dst, false
+		}
+		out, ok := orderedkey.AppendBool(dst, k.Bool, orderedkey.Ascending)
+		return out, ok
+	case query.TypeString:
+		raw := byteview.Bytes(k.String)
+		size, ok := orderedkey.StringEncodedSize(raw)
+		if !ok || size > remaining {
+			return dst, false
+		}
+		out, ok := orderedkey.AppendString(dst, raw, orderedkey.Ascending)
+		return out, ok
+	case query.TypeNumber:
+		var numBuf [32]byte
+		var num []byte
+		if k.IsInt {
+			num = strconv.AppendInt(numBuf[:0], k.Int64, 10)
+		} else {
+			num = k.Number
+		}
+		size, ok := orderedkey.NumberEncodedSize(num)
+		if !ok || size > remaining {
+			return dst, false
+		}
+		out, ok := orderedkey.AppendNumber(dst, num, orderedkey.Ascending)
+		return out, ok
+	default:
+		return dst, false
+	}
+}
+
+func appendDriverJSONString(dst []byte, s string) []byte {
+	const hex = "0123456789abcdef"
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 0x20 && b != '"' && b != '\\' {
+			continue
+		}
+		if i > start {
+			dst = append(dst, s[start:i]...)
+		}
+		switch b {
+		case '"', '\\':
+			dst = append(dst, '\\', b)
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			dst = append(dst, '\\', 'u', '0', '0', hex[b>>4], hex[b&0x0f])
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
+// txDirectJoinEligible reports whether a prepared statement inside an open
+// transaction can run directly via JoinIndexSource + JoinTableSourceProvider
+// over the transaction's pinned snapshots and staged overlays without copying
+// entire tables into the 64 MiB heap join materializer.
+func (s *stmt) txDirectJoinEligible() bool {
+	if s == nil || s.conn == nil || s.conn.tx == nil || s.query == nil {
+		return false
+	}
+	if !s.usesDirectDurableCatalog() || !s.query.UsesGeneralizedRelationJoin() {
+		return false
+	}
+	if s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil {
+		return false
+	}
+	sel := s.tree.Select
+	if sel.With != nil || sel.Set != nil || len(sel.From) < 2 {
+		return false
+	}
+	for i := range sel.From {
+		if sel.From[i].Kind != sqlast.RelationCollection {
+			return false
+		}
+		if sel.From[i].On != nil && exprContainsSubquery(sel.From[i].On.Expr) {
+			return false
+		}
+	}
+	if exprContainsSubquery(sel.Where) || exprContainsSubquery(sel.Having) {
+		return false
+	}
+	for _, dep := range s.dependencies {
+		st, ok := s.conn.tx.tables[dep.name]
+		if !ok || st == nil || st.incarnation == nil || st.incarnation.isColumnar() {
+			return false
+		}
+	}
+	return true
+}
+
+func exprContainsSubquery(e *sqlast.Expr) bool {
+	if e == nil {
+		return false
+	}
+	if e.Subquery != nil {
+		return true
+	}
+	for _, k := range e.Kids {
+		if exprContainsSubquery(k) {
+			return true
+		}
+	}
+	return false
 }
 
 func maxCatalogDependencyRows(

@@ -56,6 +56,8 @@ type relationSpoolJoinStats struct {
 	builds    int
 	buildRows uint64
 	pairs     uint64
+	lookups   int
+	probes    uint64
 }
 
 func (s *relationSpool) dataBytes() int {

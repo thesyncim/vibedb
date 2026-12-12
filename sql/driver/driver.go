@@ -312,9 +312,10 @@ type conn struct {
 	insertTape       []vibejson.IndexEntry
 	flatInsertBuf    []byte
 	argsRawValidated bool
-	joinCatalog    []durable.NamedCollection
-	joinSnapshot   durable.DatabaseSnapshot
-	insertSnapshot durable.Snapshot
+	joinCatalog     []durable.NamedCollection
+	joinSnapshot    durable.DatabaseSnapshot
+	joinIndexSource *driverJoinIndexSource
+	insertSnapshot  durable.Snapshot
 	// tableSpare retains transaction table shells across transactions on
 	// this connection, each carrying its closed snapshot objects. Each
 	// begin resets and rebinds them instead of allocating; the list is
@@ -978,6 +979,7 @@ func (c *conn) Close() error {
 		_ = c.tx.Rollback()
 	}
 	c.exec.Release()
+	c.releaseJoinIndexSource()
 	snapshotErr := c.joinSnapshot.Close()
 	snapshotErr = errors.Join(snapshotErr, c.insertSnapshot.Close())
 	owner := c.owner
