@@ -27,7 +27,8 @@ type DistributedViewStore interface {
 }
 
 // FileViewStore is a crash-safe, SHA-256-checksummed canonical binary store for
-// distributed SQL view definitions. Writes use temp-file + fsync + atomic rename.
+// distributed SQL view definitions. Writes use temp-file + chmod(0600) + fsync +
+// atomic rename + directory fsync.
 type FileViewStore struct {
 	path string
 	mu   sync.Mutex
@@ -255,6 +256,10 @@ func (s *FileViewStore) Save(ctx context.Context, views []driver.ViewInfo) error
 			_ = os.Remove(tmpPath)
 		}
 	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
 		return err
@@ -270,9 +275,8 @@ func (s *FileViewStore) Save(ctx context.Context, views []driver.ViewInfo) error
 		return err
 	}
 	cleanup = false
-	if df, derr := os.Open(dir); derr == nil {
-		_ = df.Sync()
-		_ = df.Close()
+	if err := fsyncDirHook(dir); err != nil {
+		return fmt.Errorf("gateway: sync view store directory %q: %w: %w", dir, ErrCommitOutcomeUnknown, err)
 	}
 	return nil
 }

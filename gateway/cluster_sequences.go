@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
@@ -61,13 +62,20 @@ type CASDistributedSequenceStore interface {
 	CompareAndSave(ctx context.Context, expectedVersion uint64, sequences []ClusterSequenceRecord) (newVersion uint64, err error)
 }
 
+// fsyncDirHook is the directory-sync primitive used by gateway file-backed
+// metadata stores (FileSequenceStore, FileStatisticsStore, FileViewStore).
+// Tests may override it to deterministically inject EIO/ENOSPC on parent
+// directory sync after atomic rename.
+var fsyncDirHook = fsyncDir
+
 // FileSequenceStore is a crash-safe, SHA-256-checksummed canonical binary
 // store for distributed SQL sequence definitions and durable high-water marks.
 // Writes use temp-file + chmod(0600) + fsync + atomic rename + directory sync.
 type FileSequenceStore struct {
-	path    string
-	mu      sync.Mutex
-	version uint64
+	path       string
+	mu         sync.Mutex
+	version    uint64
+	durableErr error // non-nil after post-rename fsyncDir failure; cleared only by a clean LoadVersioned
 }
 
 var _ CASDistributedSequenceStore = (*FileSequenceStore)(nil)
@@ -265,10 +273,19 @@ func (s *FileSequenceStore) LoadVersioned(ctx context.Context) (uint64, []Cluste
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.durableErr != nil {
+		dir := filepath.Dir(s.path)
+		if syncErr := fsyncDirHook(dir); syncErr != nil {
+			durErr := fmt.Errorf("gateway: sync sequence store directory %q: %w: %w", dir, ErrCommitOutcomeUnknown, syncErr)
+			s.durableErr = durErr
+			return 0, nil, durErr
+		}
+	}
 	file, err := os.Open(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.version = 0
+			s.durableErr = nil
 			return 0, nil, nil
 		}
 		return 0, nil, err
@@ -298,6 +315,7 @@ func (s *FileSequenceStore) LoadVersioned(ctx context.Context) (uint64, []Cluste
 		return 0, nil, err
 	}
 	s.version = version
+	s.durableErr = nil
 	return version, records, nil
 }
 
@@ -307,6 +325,9 @@ func (s *FileSequenceStore) Save(ctx context.Context, sequences []ClusterSequenc
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.durableErr != nil {
+		return s.durableErr
+	}
 	_, err := s.saveLocked(s.version+1, sequences)
 	return err
 }
@@ -321,6 +342,9 @@ func (s *FileSequenceStore) CompareAndSave(
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.durableErr != nil {
+		return 0, s.durableErr
+	}
 	if expectedVersion != s.version {
 		return 0, ErrSequenceStoreConflict
 	}
@@ -363,9 +387,10 @@ func (s *FileSequenceStore) saveLocked(nextVersion uint64, sequences []ClusterSe
 		return 0, err
 	}
 	cleanup = false
-	if df, derr := os.Open(dir); derr == nil {
-		_ = df.Sync()
-		_ = df.Close()
+	if err := fsyncDirHook(dir); err != nil {
+		durErr := fmt.Errorf("gateway: sync sequence store directory %q: %w: %w", dir, ErrCommitOutcomeUnknown, err)
+		s.durableErr = durErr
+		return 0, durErr
 	}
 	s.version = nextVersion
 	return nextVersion, nil
@@ -397,7 +422,102 @@ type clusterSequenceManager struct {
 	casStore     CASDistributedSequenceStore
 	storeVersion uint64
 
-	loadErr error
+	loadErr   error
+	poisonErr atomic.Pointer[error]
+}
+
+func (m *clusterSequenceManager) durableFailure() error {
+	if m == nil {
+		return nil
+	}
+	if p := m.poisonErr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (m *clusterSequenceManager) poison(err error) {
+	if m == nil || err == nil {
+		return
+	}
+	cp := err
+	m.poisonErr.CompareAndSwap(nil, &cp)
+}
+
+// Reload reconciles the manager's in-memory sequence state against its backing
+// DistributedSequenceStore and clears any prior durability poison only after a
+// clean, checksum-verified load succeeds.
+func (m *clusterSequenceManager) Reload(ctx context.Context) error {
+	if m == nil || m.store == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Drain any in-flight per-sequence operations (which acquire rt.mu while
+	// holding m.mu.RLock) before taking persistMu so lock order m.mu -> rt.mu ->
+	// persistMu is preserved and no stale runtime sequence can persist after reload.
+	for _, rt := range m.sequences {
+		rt.mu.Lock()
+		rt.mu.Unlock()
+	}
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
+	var (
+		version uint64
+		loaded  []ClusterSequenceRecord
+		err     error
+	)
+	if m.casStore != nil {
+		version, loaded, err = m.casStore.LoadVersioned(ctx)
+	} else {
+		loaded, err = m.store.Load(ctx)
+	}
+	if err != nil {
+		if errors.Is(err, ErrCommitOutcomeUnknown) {
+			cp := err
+			m.poisonErr.Store(&cp)
+		} else {
+			m.loadErr = err
+		}
+		return err
+	}
+	newSeqs := make(map[string]*runtimeClusterSequence, len(loaded))
+	newPersisted := make(map[string]ClusterSequenceRecord, len(loaded))
+	maxGen := m.nextGen
+	for _, rec := range loaded {
+		if rec.DataType == "" {
+			rec.DataType = "BIGINT"
+		}
+		if err := validateClusterSequenceRecord(rec); err != nil {
+			corruptErr := fmt.Errorf("%w: %v", driver.ErrSequenceStateCorrupt, err)
+			m.loadErr = corruptErr
+			return corruptErr
+		}
+		if rec.Generation > maxGen {
+			maxGen = rec.Generation
+		}
+		newSeqs[rec.Name] = &runtimeClusterSequence{
+			meta:           rec,
+			curValue:       rec.LastValue,
+			curCalled:      rec.IsCalled,
+			blockRemaining: 0,
+		}
+		newPersisted[rec.Name] = rec
+	}
+	m.sequences = newSeqs
+	m.persisted = newPersisted
+	m.storeVersion = version
+	m.nextGen = maxGen
+	m.loadErr = nil
+	m.poisonErr.Store(nil)
+	return nil
 }
 
 var _ query.SequenceProvider = (*clusterSequenceManager)(nil)
@@ -653,6 +773,9 @@ func buildClusterSequenceRecord(name string, opts sqlast.SequenceOptions, gen ui
 func (m *clusterSequenceManager) persistUpsert(ctx context.Context, rec ClusterSequenceRecord) error {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
+	if err := m.durableFailure(); err != nil {
+		return err
+	}
 	prev, hadPrev := m.persisted[rec.Name]
 	m.persisted[rec.Name] = rec
 	if err := m.savePersistedLocked(ctx); err != nil {
@@ -669,6 +792,9 @@ func (m *clusterSequenceManager) persistUpsert(ctx context.Context, rec ClusterS
 func (m *clusterSequenceManager) persistDelete(ctx context.Context, name string) error {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
+	if err := m.durableFailure(); err != nil {
+		return err
+	}
 	prev, hadPrev := m.persisted[name]
 	if !hadPrev {
 		return nil
@@ -692,12 +818,21 @@ func (m *clusterSequenceManager) savePersistedLocked(ctx context.Context) error 
 	if m.casStore != nil {
 		nextVersion, err := m.casStore.CompareAndSave(ctx, m.storeVersion, snapshot)
 		if err != nil {
+			if errors.Is(err, ErrCommitOutcomeUnknown) {
+				m.poison(err)
+			}
 			return err
 		}
 		m.storeVersion = nextVersion
 		return nil
 	}
-	return m.store.Save(ctx, snapshot)
+	if err := m.store.Save(ctx, snapshot); err != nil {
+		if errors.Is(err, ErrCommitOutcomeUnknown) {
+			m.poison(err)
+		}
+		return err
+	}
+	return nil
 }
 
 func (m *clusterSequenceManager) CreateSequence(
@@ -720,6 +855,9 @@ func (m *clusterSequenceManager) CreateSequence(
 	defer m.mu.Unlock()
 	if m.loadErr != nil {
 		return m.loadErr
+	}
+	if err := m.durableFailure(); err != nil {
+		return err
 	}
 	if _, exists := m.sequences[name]; exists {
 		if stmt.IfNotExists {
@@ -771,6 +909,9 @@ func (m *clusterSequenceManager) AlterSequence(
 	defer m.mu.Unlock()
 	if m.loadErr != nil {
 		return m.loadErr
+	}
+	if err := m.durableFailure(); err != nil {
+		return err
 	}
 	rt, exists := m.sequences[name]
 	if !exists {
@@ -920,6 +1061,9 @@ func (m *clusterSequenceManager) DropSequence(
 	if m.loadErr != nil {
 		return m.loadErr
 	}
+	if err := m.durableFailure(); err != nil {
+		return err
+	}
 	rt, exists := m.sequences[name]
 	if !exists {
 		if stmt.IfExists {
@@ -969,11 +1113,16 @@ func (m *clusterSequenceManager) NextVal(rawName string) (int64, error) {
 	if m == nil {
 		return 0, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, rawName)
 	}
-	if m.loadErr != nil {
-		return 0, m.loadErr
+	if err := m.durableFailure(); err != nil {
+		return 0, err
 	}
 	name := normalizeClusterSequenceName(rawName)
 	m.mu.RLock()
+	if m.loadErr != nil {
+		err := m.loadErr
+		m.mu.RUnlock()
+		return 0, err
+	}
 	rt, ok := m.sequences[name]
 	if !ok {
 		m.mu.RUnlock()
@@ -983,6 +1132,9 @@ func (m *clusterSequenceManager) NextVal(rawName string) (int64, error) {
 	m.mu.RUnlock()
 	defer rt.mu.Unlock()
 
+	if err := m.durableFailure(); err != nil {
+		return 0, err
+	}
 	if rt.dropped {
 		return 0, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
 	}
@@ -1061,11 +1213,16 @@ func (m *clusterSequenceManager) SetVal(rawName string, value int64, isCalled bo
 	if m == nil {
 		return 0, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, rawName)
 	}
-	if m.loadErr != nil {
-		return 0, m.loadErr
+	if err := m.durableFailure(); err != nil {
+		return 0, err
 	}
 	name := normalizeClusterSequenceName(rawName)
 	m.mu.RLock()
+	if m.loadErr != nil {
+		err := m.loadErr
+		m.mu.RUnlock()
+		return 0, err
+	}
 	rt, ok := m.sequences[name]
 	if !ok {
 		m.mu.RUnlock()
@@ -1075,6 +1232,9 @@ func (m *clusterSequenceManager) SetVal(rawName string, value int64, isCalled bo
 	m.mu.RUnlock()
 	defer rt.mu.Unlock()
 
+	if err := m.durableFailure(); err != nil {
+		return 0, err
+	}
 	if rt.dropped {
 		return 0, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
 	}
@@ -1111,11 +1271,15 @@ func (m *clusterSequenceManager) LastVal() (int64, error) {
 }
 
 func (m *clusterSequenceManager) Exists(rawName string) bool {
-	if m == nil || m.loadErr != nil {
+	if m == nil {
 		return false
 	}
 	name := normalizeClusterSequenceName(rawName)
 	m.mu.RLock()
+	if m.loadErr != nil {
+		m.mu.RUnlock()
+		return false
+	}
 	rt, ok := m.sequences[name]
 	if !ok {
 		m.mu.RUnlock()
@@ -1136,6 +1300,9 @@ func (m *clusterSequenceManager) ListSequences() ([]driver.SequenceInfo, error) 
 	defer m.mu.RUnlock()
 	if m.loadErr != nil {
 		return nil, m.loadErr
+	}
+	if err := m.durableFailure(); err != nil {
+		return nil, err
 	}
 	if len(m.sequences) == 0 {
 		return nil, nil

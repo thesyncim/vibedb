@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // analyzeTestCluster is a multi-shard cluster backed by real shardservice
@@ -956,4 +958,108 @@ func TestClusterAnalyzeSampledMergeWeightingAndConcurrency(t *testing.T) {
 	// Silence unused imports if any future refactor trims direct sentinel checks.
 	_ = driver.ErrTableNotFound
 	_ = query.ErrUndefinedColumn
+}
+
+func TestFileStatisticsStoreFsyncDirFailurePermissionsAndCleanup(t *testing.T) {
+	dir := t.TempDir()
+	statsPath := filepath.Join(dir, "fault.stats")
+	setFsyncErr, syncCalls := installFsyncDirInjector(t, dir)
+
+	store, err := NewFileStatisticsStore(statsPath)
+	if err != nil {
+		t.Fatalf("NewFileStatisticsStore: %v", err)
+	}
+
+	sample := []TableStatistics{
+		{
+			Table:    "orders",
+			Rows:     queryplanner.ExactEstimate(42),
+			RowBytes: queryplanner.ExactEstimate(128),
+		},
+	}
+
+	// Normal Save writes 0600 file, invokes fsyncDirHook, and leaves no temp files.
+	if err := store.Save(context.Background(), sample); err != nil {
+		t.Fatalf("Save initial: %v", err)
+	}
+	assertStoreFileMode0600(t, statsPath)
+	assertNoLeftoverTempFiles(t, dir, ".stats-")
+	if syncCalls.Load() != 1 {
+		t.Fatalf("fsyncDirHook calls = %d, want 1", syncCalls.Load())
+	}
+
+	// Inject EIO on parent directory sync after rename -> Save MUST propagate error.
+	errEIO := errors.New("injected EIO on statistics dir fsync")
+	setFsyncErr(errEIO)
+	updated := []TableStatistics{
+		{
+			Table:    "orders",
+			Rows:     queryplanner.ExactEstimate(99),
+			RowBytes: queryplanner.ExactEstimate(256),
+		},
+	}
+	saveErr := store.Save(context.Background(), updated)
+	if !errors.Is(saveErr, errEIO) || !errors.Is(saveErr, durable.ErrCommitOutcomeUnknown) {
+		t.Fatalf("Save with fsyncDir EIO = %v, want ErrCommitOutcomeUnknown wrapping EIO", saveErr)
+	}
+	assertNoLeftoverTempFiles(t, dir, ".stats-")
+
+	// Concurrent Save/Load under -race while toggling directory sync errors.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	for w := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 10 {
+				if id == 0 && i == 5 {
+					setFsyncErr(nil)
+				}
+				if sErr := store.Save(context.Background(), updated); sErr != nil && !errors.Is(sErr, errEIO) {
+					errCh <- fmt.Errorf("unexpected Save err: %w", sErr)
+					return
+				}
+				if _, lErr := store.Load(context.Background()); lErr != nil {
+					errCh <- fmt.Errorf("unexpected Load err: %w", lErr)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Clean Save after recovery persists cleanly with 0600 permissions.
+	setFsyncErr(nil)
+	if err := store.Save(context.Background(), updated); err != nil {
+		t.Fatalf("Save after recovery: %v", err)
+	}
+	assertStoreFileMode0600(t, statsPath)
+	assertNoLeftoverTempFiles(t, dir, ".stats-")
+	loaded, err := store.Load(context.Background())
+	if err != nil || len(loaded) != 1 || loaded[0].Rows.Value != 99 {
+		t.Fatalf("Load after recovery = (%+v, %v), want 1 table with 99 rows", loaded, err)
+	}
+
+	// Pre-rename failure (target path blocked by a directory) cleans up temp file cleanly.
+	blockedDir := t.TempDir()
+	blockedPath := filepath.Join(blockedDir, "blocked.stats")
+	blockedStore, err := NewFileStatisticsStore(blockedPath)
+	if err != nil {
+		t.Fatalf("NewFileStatisticsStore blocked: %v", err)
+	}
+	if err := os.Mkdir(blockedPath, 0o700); err != nil {
+		t.Fatalf("Mkdir blocking target: %v", err)
+	}
+	renameErr := blockedStore.Save(context.Background(), sample)
+	if renameErr == nil {
+		t.Fatal("expected Save error when target path is a directory")
+	}
+	if errors.Is(renameErr, durable.ErrCommitOutcomeUnknown) {
+		t.Fatalf("pre-rename Save error must not wrap ErrCommitOutcomeUnknown: %v", renameErr)
+	}
+	assertNoLeftoverTempFiles(t, blockedDir, ".stats-")
 }
