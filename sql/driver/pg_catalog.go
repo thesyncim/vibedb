@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -38,7 +39,9 @@ func canonicalVirtualCatalogTable(name string) string {
 		"pg_matviews",
 		"pg_tables",
 		"pg_views",
-		"pg_indexes":
+		"pg_indexes",
+		"pg_roles",
+		"pg_auth_members":
 		return lower
 	default:
 		return ""
@@ -170,6 +173,7 @@ type pgCatalogSnapshot struct {
 	tableByNam map[string]*pgCatalogTableSnap
 	views      []pgCatalogViewSnap
 	sequences  []pgCatalogSeqSnap
+	roles      []RoleInfo
 }
 
 func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
@@ -333,6 +337,7 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 		snap.sequences = append(snap.sequences, entry)
 	}
 	d.seqMu.RUnlock()
+	snap.roles = d.snapshotEmbeddedRolesLocked(snap.oids)
 
 	return snap
 }
@@ -614,6 +619,10 @@ func populateVirtualCatalogCollection(col *store.Collection, canonical string, s
 		return populatePGViews(col, snap)
 	case "pg_indexes":
 		return populatePGIndexes(col, snap)
+	case "pg_roles":
+		return populatePGRoles(col, snap)
+	case "pg_auth_members":
+		return populatePGAuthMembers(col, snap)
 	default:
 		return nil
 	}
@@ -1209,31 +1218,79 @@ func isVirtualCatalogTextColumn(col string) bool {
 		"matviewname", "matviewowner", "tablespace", "definition",
 		"tablename", "tableowner",
 		"viewname", "viewowner",
-		"indexname", "indexdef":
+		"indexname", "indexdef",
+		"rolname", "rolpassword", "rolvaliduntil":
 		return true
 	default:
 		return false
 	}
 }
 
+func isVirtualCatalogBoolColumn(col string) bool {
+	switch strings.ToLower(col) {
+	case "rolsuper", "rolinherit", "rolcreaterole", "rolcreatedb",
+		"rolcanlogin", "rolreplication", "rolbypassrls",
+		"admin_option", "inherit_option", "set_option":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVirtualCatalogInt8Column(col string, isRoleTable bool) bool {
+	switch strings.ToLower(col) {
+	case "rolconnlimit", "roleid", "member", "grantor":
+		return true
+	case "oid":
+		return isRoleTable
+	default:
+		return false
+	}
+}
+
+func selectTargetsRoleCatalog(tree *sqlast.SelectStmt) bool {
+	if tree == nil {
+		return false
+	}
+	for i := range tree.From {
+		if tree.From[i].Kind == sqlast.RelationCollection {
+			c := canonicalVirtualCatalogTable(tree.From[i].Name)
+			if c == "pg_roles" || c == "pg_auth_members" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func applyVirtualCatalogOutputSchema(s *stmt, cols []query.OutputColumn) {
 	if s == nil || !s.virtualCatalog {
 		return
 	}
+	var tree *sqlast.SelectStmt
+	if s.tree != nil {
+		tree = s.tree.Select
+	}
+	isRoleTable := selectTargetsRoleCatalog(tree)
 	for i := range cols {
 		if cols[i].Representation != 0 || cols[i].Reduction != query.ReductionNone {
 			continue
 		}
 		name := cols[i].Header
-		if s.tree != nil && s.tree.Select != nil && i < len(s.tree.Select.Columns) {
-			if path := s.tree.Select.Columns[i].Path; path != nil && len(path.Segments) > 0 {
+		if tree != nil && i < len(tree.Columns) {
+			if path := tree.Columns[i].Path; path != nil && len(path.Segments) > 0 {
 				if seg := path.Segments[len(path.Segments)-1]; !seg.IsIndex {
 					name = seg.Key
 				}
 			}
 		}
-		if isVirtualCatalogTextColumn(name) {
+		switch {
+		case isVirtualCatalogTextColumn(name):
 			cols[i].Representation = query.OutputSQLText
+		case isVirtualCatalogBoolColumn(name):
+			cols[i].Representation = query.OutputSQLBool
+		case isVirtualCatalogInt8Column(name, isRoleTable):
+			cols[i].Reduction = query.ReductionWindowInteger
 		}
 	}
 }

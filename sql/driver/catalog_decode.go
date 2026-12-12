@@ -53,7 +53,7 @@ var catalogVibeEncoder = func() vibejson.Encoder[catalogFileVibe] {
 
 var (
 	catalogRootFields        = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences", "roles", "grants", "format_version")
-	roleMetaFields           = vibejson.MakeFieldSet("superuser", "login", "createdb", "in_roles")
+	roleMetaFields           = vibejson.MakeFieldSet("superuser", "login", "createdb", "in_roles", "createrole", "no_inherit", "bypassrls", "replication", "connlimit", "password_hash", "valid_until")
 	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats", "columnar", "check_names")
 	materializedViewMetaFields = vibejson.MakeFieldSet("query", "columns", "outputs", "populated")
 	tableStatsFields           = vibejson.MakeFieldSet("row_count", "updated_unix_nano", "columns")

@@ -685,6 +685,24 @@ func (c *conn) prepareContextMode(
 		return nil, err
 	}
 	if tree.Kind.IsQuery() {
+		if tree.Kind == sqlast.KindSelect && tree.Select != nil {
+			if expandedRoles, ok := ExpandVirtualPGRolesStar(src, tree.Select); ok {
+				relName := tree.Select.From[0].Name
+				isShadowed := false
+				if !strings.HasPrefix(strings.ToLower(relName), "pg_catalog.") {
+					if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
+						_, isShadowed = c.db.tables[relName]
+						c.db.mu.RUnlock()
+					}
+				}
+				if !isShadowed {
+					if roleParsed, parseErr := sqlast.ParseStatement(expandedRoles); parseErr == nil && roleParsed != nil && roleParsed.Kind == sqlast.KindSelect && roleParsed.Select != nil {
+						src = expandedRoles
+						*tree = *roleParsed
+					}
+				}
+			}
+		}
 		s.query, err = query.PrepareParsedStatementWithParameterTypes(
 			src, tree.Select, queryParameterTypes,
 		)

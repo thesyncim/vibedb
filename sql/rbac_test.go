@@ -304,3 +304,73 @@ func TestRBACParserReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestParseRBACExtendedOptionsAndObjectTypes(t *testing.T) {
+	stmt, err := ParseStatement(`CREATE ROLE svc WITH LOGIN CREATEROLE NOINHERIT BYPASSRLS REPLICATION CONNECTION LIMIT 5 ENCRYPTED PASSWORD 'secret-pw' VALID UNTIL '2030-01-01T00:00:00Z'`)
+	if err != nil {
+		t.Fatalf("CREATE ROLE extended: %v", err)
+	}
+	r := stmt.CreateRole
+	if r == nil || r.Name != "svc" || !r.Login || !r.CreateRole || r.Inherit || !r.HasInherit ||
+		!r.BypassRLS || !r.Replication || !r.HasConnLimit || r.ConnLimit != 5 ||
+		!r.HasPassword || r.Password != "secret-pw" || r.PasswordNull ||
+		!r.HasValidUntil || r.ValidUntil != "2030-01-01T00:00:00Z" {
+		t.Fatalf("CreateRole extended = %+v", r)
+	}
+
+	alter, err := ParseStatement(`ALTER ROLE svc WITH PASSWORD NULL VALID UNTIL NULL INHERIT NOCREATEROLE NOBYPASSRLS NOREPLICATION CONNECTION LIMIT -1`)
+	if err != nil {
+		t.Fatalf("ALTER ROLE extended: %v", err)
+	}
+	a := alter.AlterRole
+	if a == nil || !a.HasPassword || !a.PasswordNull || !a.HasValidUntil || !a.ValidUntilNull ||
+		!a.HasInherit || !a.Inherit || !a.HasCreateRole || a.CreateRole ||
+		!a.HasBypassRLS || a.BypassRLS || !a.HasReplication || a.Replication ||
+		!a.HasConnLimit || a.ConnLimit != -1 {
+		t.Fatalf("AlterRole extended = %+v", a)
+	}
+
+	gs, err := ParseStatement(`GRANT USAGE, CREATE ON SCHEMA public TO svc`)
+	if err != nil {
+		t.Fatalf("GRANT ON SCHEMA: %v", err)
+	}
+	if gs.Grant.ObjectType != GrantObjectSchema || gs.Grant.Privileges != (PrivUsage|PrivCreate) ||
+		!slices.Equal(gs.Grant.Objects, []string{"public"}) {
+		t.Fatalf("Grant schema = %+v", *gs.Grant)
+	}
+
+	gseq, err := ParseStatement(`GRANT ALL ON SEQUENCE order_seq TO svc`)
+	if err != nil {
+		t.Fatalf("GRANT ALL ON SEQUENCE: %v", err)
+	}
+	if gseq.Grant.ObjectType != GrantObjectSequence || gseq.Grant.Privileges != PrivAllSequence ||
+		!slices.Equal(gseq.Grant.Objects, []string{"order_seq"}) {
+		t.Fatalf("Grant seq = %+v", *gseq.Grant)
+	}
+
+	gdb, err := ParseStatement(`GRANT ALL PRIVILEGES ON DATABASE vibedb TO svc`)
+	if err != nil {
+		t.Fatalf("GRANT ON DATABASE: %v", err)
+	}
+	if gdb.Grant.ObjectType != GrantObjectDatabase || gdb.Grant.Privileges != PrivAllDatabase ||
+		!slices.Equal(gdb.Grant.Objects, []string{"vibedb"}) {
+		t.Fatalf("Grant db = %+v", *gdb.Grant)
+	}
+
+	gref, err := ParseStatement(`GRANT REFERENCES ON TABLE docs TO svc`)
+	if err != nil {
+		t.Fatalf("GRANT REFERENCES: %v", err)
+	}
+	if gref.Grant.ObjectType != GrantObjectTable || gref.Grant.Privileges != PrivReferences {
+		t.Fatalf("Grant references = %+v", *gref.Grant)
+	}
+
+	// Non-reserved privilege word used as a role name in role-grant position.
+	grole, err := ParseStatement(`GRANT usage TO svc`)
+	if err != nil {
+		t.Fatalf("GRANT usage TO svc: %v", err)
+	}
+	if !grole.Grant.IsRoleGrant || !slices.Equal(grole.Grant.Roles, []string{"usage"}) {
+		t.Fatalf("Grant role named usage = %+v", *grole.Grant)
+	}
+}

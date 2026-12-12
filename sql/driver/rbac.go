@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
@@ -14,10 +15,28 @@ import (
 
 // roleMeta is the durable catalog definition of one SQL role.
 type roleMeta struct {
-	Superuser bool     `json:"superuser,omitempty"`
-	Login     bool     `json:"login,omitempty"`
-	CreateDB  bool     `json:"createdb,omitempty"`
-	InRoles   []string `json:"in_roles,omitempty"`
+	Superuser    bool     `json:"superuser,omitempty"`
+	Login        bool     `json:"login,omitempty"`
+	CreateDB     bool     `json:"createdb,omitempty"`
+	CreateRole   bool     `json:"createrole,omitempty"`
+	NoInherit    bool     `json:"no_inherit,omitempty"`
+	BypassRLS    bool     `json:"bypassrls,omitempty"`
+	Replication  bool     `json:"replication,omitempty"`
+	HasConnLimit bool     `json:"-"`
+	ConnLimit    int32    `json:"connlimit,omitempty"`
+	PasswordHash string   `json:"password_hash,omitempty"`
+	ValidUntil   string   `json:"valid_until,omitempty"`
+	InRoles      []string `json:"in_roles,omitempty"`
+}
+
+func (m *roleMeta) effectiveConnLimit() int32 {
+	if m == nil {
+		return -1
+	}
+	if !m.HasConnLimit && m.ConnLimit == 0 {
+		return -1
+	}
+	return m.ConnLimit
 }
 
 // rbacRoleEntry is the pre-flattened, immutable per-role privilege record stored
@@ -75,28 +94,54 @@ func appendCatalogRoles(w vibejson.TrustedAppender, roles map[string]*roleMeta) 
 func appendRoleMeta(w vibejson.TrustedAppender, meta *roleMeta) vibejson.TrustedAppender {
 	w = w.RawByteUnchecked('{')
 	first := true
-	if meta.Superuser {
-		w = w.RawUnchecked(`"superuser":true`)
+	comma := func() {
+		if !first {
+			w = w.RawByteUnchecked(',')
+		}
 		first = false
+	}
+	if meta.Superuser {
+		comma()
+		w = w.RawUnchecked(`"superuser":true`)
 	}
 	if meta.Login {
-		if !first {
-			w = w.RawByteUnchecked(',')
-		}
+		comma()
 		w = w.RawUnchecked(`"login":true`)
-		first = false
 	}
 	if meta.CreateDB {
-		if !first {
-			w = w.RawByteUnchecked(',')
-		}
+		comma()
 		w = w.RawUnchecked(`"createdb":true`)
-		first = false
+	}
+	if meta.CreateRole {
+		comma()
+		w = w.RawUnchecked(`"createrole":true`)
+	}
+	if meta.NoInherit {
+		comma()
+		w = w.RawUnchecked(`"no_inherit":true`)
+	}
+	if meta.BypassRLS {
+		comma()
+		w = w.RawUnchecked(`"bypassrls":true`)
+	}
+	if meta.Replication {
+		comma()
+		w = w.RawUnchecked(`"replication":true`)
+	}
+	if meta.HasConnLimit || meta.ConnLimit != 0 {
+		comma()
+		w = w.RawUnchecked(`"connlimit":`).Int(int64(meta.ConnLimit))
+	}
+	if meta.PasswordHash != "" {
+		comma()
+		w = w.RawUnchecked(`"password_hash":`).String(meta.PasswordHash)
+	}
+	if meta.ValidUntil != "" {
+		comma()
+		w = w.RawUnchecked(`"valid_until":`).String(meta.ValidUntil)
 	}
 	if len(meta.InRoles) != 0 {
-		if !first {
-			w = w.RawByteUnchecked(',')
-		}
+		comma()
 		w = w.RawUnchecked(`"in_roles":`)
 		w = appendStringArray(w, meta.InRoles)
 	}
@@ -209,6 +254,34 @@ func decodeRoleMetaVibe(c *vibejson.DecodeCursor, dst *roleMeta) error {
 			err = c.Bool(&decoded.CreateDB)
 		case 3:
 			err = decodeStringListVibe(c, &decoded.InRoles, maxCatalogRoles, "role in_roles")
+		case 4:
+			err = c.Bool(&decoded.CreateRole)
+		case 5:
+			err = c.Bool(&decoded.NoInherit)
+		case 6:
+			err = c.Bool(&decoded.BypassRLS)
+		case 7:
+			err = c.Bool(&decoded.Replication)
+		case 8:
+			var limit int64
+			err = c.Int(&limit)
+			if err == nil {
+				if limit < -1 || limit > (1<<31)-1 {
+					return fmt.Errorf("vibedb: invalid role connlimit %d", limit)
+				}
+				decoded.HasConnLimit = true
+				decoded.ConnLimit = int32(limit)
+			}
+		case 9:
+			err = c.String(&decoded.PasswordHash)
+			if err == nil {
+				decoded.PasswordHash = strings.Clone(decoded.PasswordHash)
+			}
+		case 10:
+			err = c.String(&decoded.ValidUntil)
+			if err == nil {
+				decoded.ValidUntil = strings.Clone(decoded.ValidUntil)
+			}
 		}
 		if err != nil {
 			return err
@@ -263,7 +336,7 @@ func decodeCatalogGrants(c *vibejson.DecodeCursor, dst *map[string]map[string]ui
 			if err := c.Uint(&mask); err != nil {
 				return fmt.Errorf("grant %q on %q: %w", roleName, tblName, err)
 			}
-			if mask == 0 || mask > uint64(sqlast.PrivAll) {
+			if mask == 0 || mask > uint64(sqlast.PrivAllAny) {
 				return fmt.Errorf("vibedb: SQL catalog grant bitmask %d for role %q on %q is invalid", mask, roleName, tblName)
 			}
 			tablePrivs[strings.Clone(tblName)] = uint8(mask)
@@ -316,7 +389,7 @@ func validateRBACCatalog(roles map[string]*roleMeta, grants map[string]map[strin
 			}
 		}
 		for tbl, mask := range tablePrivs {
-			if tbl == "" || mask == 0 || mask & ^uint8(sqlast.PrivAll) != 0 {
+			if tbl == "" || mask == 0 || mask & ^uint8(sqlast.PrivAllAny) != 0 {
 				return fmt.Errorf("vibedb: invalid SQL privilege bitmask %d for role %q on %q", mask, grantee, tbl)
 			}
 		}
@@ -399,8 +472,31 @@ func buildRBACSnapshot(roles map[string]*roleMeta, grants map[string]map[string]
 		}
 
 		// Pre-flatten all effective table privileges for this role:
-		// PUBLIC | direct(name) | union(direct(parent) for parent in memberOf).
+		// PUBLIC | direct(name) | union(direct(parent) for inherited parents).
 		if !meta.Superuser {
+			var inherited map[string]struct{}
+			if !meta.NoInherit && len(meta.InRoles) != 0 {
+				inherited = make(map[string]struct{}, len(meta.InRoles))
+				stack := make([]string, 0, len(meta.InRoles))
+				for _, p := range meta.InRoles {
+					if _, seen := inherited[p]; !seen {
+						inherited[p] = struct{}{}
+						stack = append(stack, p)
+					}
+				}
+				for len(stack) > 0 {
+					cur := stack[len(stack)-1]
+					stack = stack[:len(stack)-1]
+					if pMeta := roles[cur]; pMeta != nil && !pMeta.NoInherit {
+						for _, gp := range pMeta.InRoles {
+							if _, seen := inherited[gp]; !seen {
+								inherited[gp] = struct{}{}
+								stack = append(stack, gp)
+							}
+						}
+					}
+				}
+			}
 			var merged map[string]uint8
 			mergeFrom := func(src map[string]uint8) {
 				if len(src) == 0 {
@@ -417,7 +513,7 @@ func buildRBACSnapshot(roles map[string]*roleMeta, grants map[string]map[string]
 			}
 			mergeFrom(snap.publicPrivs)
 			mergeFrom(grants[name])
-			for parent := range memberOf {
+			for parent := range inherited {
 				mergeFrom(grants[parent])
 			}
 			entry.privs = merged
@@ -461,6 +557,15 @@ func formatPrivilegeMask(mask uint8) string {
 	}
 	if mask&uint8(sqlast.PrivTruncate) != 0 {
 		parts = append(parts, "TRUNCATE")
+	}
+	if mask&uint8(sqlast.PrivReferences) != 0 {
+		parts = append(parts, "REFERENCES")
+	}
+	if mask&uint8(sqlast.PrivCreate) != 0 {
+		parts = append(parts, "CREATE")
+	}
+	if mask&uint8(sqlast.PrivUsage) != 0 {
+		parts = append(parts, "USAGE")
 	}
 	if len(parts) == 0 {
 		return "NONE"
@@ -906,15 +1011,45 @@ func (c *conn) execCreateRole(ctx context.Context, s *sqlast.CreateRoleStmt) err
 		}
 		slices.Sort(inRoles)
 	}
+	var passwordHash string
+	if s.HasPassword && !s.PasswordNull {
+		var err error
+		passwordHash, err = NormalizeSCRAMPassword(s.Password)
+		if err != nil {
+			return err
+		}
+	}
+	var validUntil string
+	if s.HasValidUntil {
+		ts, err := ParseValidUntil(s.ValidUntil)
+		if err != nil {
+			return err
+		}
+		if ts != nil {
+			validUntil = ts.UTC().Format(time.RFC3339)
+		}
+	}
 	if c.db.catalog.Roles == nil {
 		c.db.catalog.Roles = make(map[string]*roleMeta)
 	}
 	roleName := strings.Clone(s.Name)
+	connLimit := int32(-1)
+	if s.HasConnLimit {
+		connLimit = s.ConnLimit
+	}
 	c.db.catalog.Roles[roleName] = &roleMeta{
-		Superuser: s.Superuser,
-		Login:     s.Login,
-		CreateDB:  s.CreateDB,
-		InRoles:   inRoles,
+		Superuser:    s.Superuser,
+		Login:        s.Login,
+		CreateDB:     s.CreateDB,
+		CreateRole:   s.CreateRole,
+		NoInherit:    s.HasInherit && !s.Inherit,
+		BypassRLS:    s.BypassRLS,
+		Replication:  s.Replication,
+		HasConnLimit: true,
+		ConnLimit:    connLimit,
+		PasswordHash: passwordHash,
+		ValidUntil:   validUntil,
+		InRoles:      inRoles,
 	}
 	published, err := c.db.persistCatalogLocked()
 	if err != nil {
@@ -954,6 +1089,50 @@ func (c *conn) execAlterRole(ctx context.Context, s *sqlast.AlterRoleStmt) error
 	}
 	if s.HasCreateDB {
 		meta.CreateDB = s.CreateDB
+	}
+	if s.HasCreateRole {
+		meta.CreateRole = s.CreateRole
+	}
+	if s.HasInherit {
+		meta.NoInherit = !s.Inherit
+	}
+	if s.HasBypassRLS {
+		meta.BypassRLS = s.BypassRLS
+	}
+	if s.HasReplication {
+		meta.Replication = s.Replication
+	}
+	if s.HasConnLimit {
+		meta.HasConnLimit = true
+		meta.ConnLimit = s.ConnLimit
+	}
+	if s.HasPassword {
+		if s.PasswordNull {
+			meta.PasswordHash = ""
+		} else {
+			hash, err := NormalizeSCRAMPassword(s.Password)
+			if err != nil {
+				*meta = prev
+				return err
+			}
+			meta.PasswordHash = hash
+		}
+	}
+	if s.HasValidUntil {
+		if s.ValidUntilNull {
+			meta.ValidUntil = ""
+		} else {
+			ts, err := ParseValidUntil(s.ValidUntil)
+			if err != nil {
+				*meta = prev
+				return err
+			}
+			if ts == nil {
+				meta.ValidUntil = ""
+			} else {
+				meta.ValidUntil = ts.UTC().Format(time.RFC3339)
+			}
+		}
 	}
 	published, err := c.db.persistCatalogLocked()
 	if err != nil {

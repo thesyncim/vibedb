@@ -267,6 +267,7 @@ type catalogAnswer struct {
 	user     string
 	tables   []sqldriver.TableInfo
 	views    []sqldriver.ViewInfo
+	roles    []sqldriver.RoleInfo
 	oids     []catalogOIDEntry
 	oidMap   map[string]uint32
 }
@@ -360,8 +361,14 @@ func (s *session) catalogShim(
 			views = v
 		}
 	}
+	var roles []sqldriver.RoleInfo
+	if lister, ok := s.sql.(BackendRoleLister); ok {
+		if r, rErr := lister.Roles(s.operationContext()); rErr == nil {
+			roles = r
+		}
+	}
 	answer := catalogAnswer{
-		database: s.database, user: s.user, tables: tables, views: views, oids: s.catalogOIDs,
+		database: s.database, user: s.user, tables: tables, views: views, roles: roles, oids: s.catalogOIDs,
 	}
 	fixed := shape.respond(&answer, capture)
 	if fixed == nil {
@@ -481,25 +488,51 @@ func respondListFunctions(*catalogAnswer, string) *fixedResult {
 	)
 }
 
-func respondListRoles(*catalogAnswer, string) *fixedResult {
-	// There is no role system: authentication authorizes the configured
-	// database as one unit. An empty pg_roles is the honest answer; a
-	// fabricated superuser row would claim ALTER ROLE could exist.
-	return catalogResult(
-		[]column{
-			{name: "rolname", typ: typeText},
-			{name: "rolsuper", typ: typeBool},
-			{name: "rolinherit", typ: typeBool},
-			{name: "rolcreaterole", typ: typeBool},
-			{name: "rolcreatedb", typ: typeBool},
-			{name: "rolcanlogin", typ: typeBool},
-			{name: "rolconnlimit", typ: typeInt8},
-			{name: "rolvaliduntil", typ: typeText},
-			{name: "rolreplication", typ: typeBool},
-			{name: "rolbypassrls", typ: typeBool},
-		},
-		nil,
-	)
+func respondListRoles(a *catalogAnswer, _ string) *fixedResult {
+	cols := []column{
+		{name: "rolname", typ: typeText},
+		{name: "rolsuper", typ: typeBool},
+		{name: "rolinherit", typ: typeBool},
+		{name: "rolcreaterole", typ: typeBool},
+		{name: "rolcreatedb", typ: typeBool},
+		{name: "rolcanlogin", typ: typeBool},
+		{name: "rolconnlimit", typ: typeInt8},
+		{name: "rolvaliduntil", typ: typeText},
+		{name: "rolreplication", typ: typeBool},
+		{name: "rolbypassrls", typ: typeBool},
+	}
+	if a == nil || len(a.roles) == 0 {
+		return catalogResult(cols, nil)
+	}
+	pgBool := func(b bool) *string {
+		if b {
+			return strPtr("t")
+		}
+		return strPtr("f")
+	}
+	rows := make([][]*string, 0, len(a.roles))
+	for _, r := range a.roles {
+		if strings.HasPrefix(r.Name, "pg_") {
+			continue
+		}
+		var validUntil *string
+		if r.ValidUntil != "" {
+			validUntil = strPtr(r.ValidUntil)
+		}
+		rows = append(rows, []*string{
+			strPtr(r.Name),
+			pgBool(r.Superuser),
+			pgBool(r.Inherit),
+			pgBool(r.CreateRole),
+			pgBool(r.CreateDB),
+			pgBool(r.CanLogin),
+			strPtr(strconv.FormatInt(int64(r.ConnLimit), 10)),
+			validUntil,
+			pgBool(r.Replication),
+			pgBool(r.BypassRLS),
+		})
+	}
+	return catalogResult(cols, rows)
 }
 
 func respondListIndexes(a *catalogAnswer, _ string) *fixedResult {

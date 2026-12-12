@@ -204,6 +204,25 @@ type BackendCatalogEpoch interface {
 	CatalogEpoch() uint64
 }
 
+// BackendRoleLister is optionally implemented by a BackendSession to expose
+// live SQL roles to pg_catalog.pg_roles and psql \du.
+type BackendRoleLister interface {
+	Roles(context.Context) ([]sqldriver.RoleInfo, error)
+}
+
+// BackendActiveRoleProvider is optionally implemented by a BackendSession to
+// report the session's current active SQL role (used by current_user and
+// direct-pipeline safety).
+type BackendActiveRoleProvider interface {
+	ActiveRole() string
+}
+
+// BackendPrivilegeChecker is optionally implemented by a BackendSession to
+// preflight table-level privileges before streaming commands such as COPY.
+type BackendPrivilegeChecker interface {
+	CheckTablePrivilege(ctx context.Context, table string, priv sqlast.TablePrivilege) error
+}
+
 // DefaultReadStaleness is the vibedb.read_staleness a session starts with.
 const DefaultReadStaleness = 3 * time.Second
 

@@ -56,37 +56,7 @@ func BuildVirtualPGCatalogDBWithSequences(
 	sequences []SequenceInfo,
 	depNames []string,
 ) (*store.Database, error) {
-	snap := snapshotPGCatalogFromInfoWithSequences(tables, views, sequences)
-	var db store.Database
-	seen := make(map[string]struct{}, len(depNames))
-	for _, depName := range depNames {
-		if _, dup := seen[depName]; dup {
-			continue
-		}
-		seen[depName] = struct{}{}
-		if isInfoSchemaSequencesTable(depName) {
-			col, err := db.CreateCollection(depName, store.Options{})
-			if err != nil {
-				return nil, err
-			}
-			if err := populateInfoSchemaSequences(col, snap, sequences); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		canonical := canonicalVirtualCatalogTable(depName)
-		if canonical == "" {
-			continue
-		}
-		col, err := db.CreateCollection(depName, store.Options{})
-		if err != nil {
-			return nil, err
-		}
-		if err := populateVirtualCatalogCollection(col, canonical, snap); err != nil {
-			return nil, err
-		}
-	}
-	return &db, nil
+	return BuildVirtualPGCatalogDBWithCatalog(tables, views, sequences, nil, depNames)
 }
 
 // ApplyVirtualPGCatalogOutputSchema marks text/name output columns projected
@@ -94,6 +64,7 @@ func BuildVirtualPGCatalogDBWithSequences(
 // query.OutputSQLText so pgwire emits unquoted text (OID 25) matching
 // PostgreSQL and the embedded VibeDB endpoint.
 func ApplyVirtualPGCatalogOutputSchema(tree *vibesql.SelectStmt, cols []query.OutputColumn) {
+	isRoleTable := selectTargetsRoleCatalog(tree)
 	for i := range cols {
 		if cols[i].Representation != 0 || cols[i].Reduction != query.ReductionNone {
 			continue
@@ -106,8 +77,13 @@ func ApplyVirtualPGCatalogOutputSchema(tree *vibesql.SelectStmt, cols []query.Ou
 				}
 			}
 		}
-		if isVirtualCatalogTextColumn(name) || isInfoSchemaSequenceTextColumn(name) {
+		switch {
+		case isVirtualCatalogTextColumn(name) || isInfoSchemaSequenceTextColumn(name):
 			cols[i].Representation = query.OutputSQLText
+		case isVirtualCatalogBoolColumn(name):
+			cols[i].Representation = query.OutputSQLBool
+		case isVirtualCatalogInt8Column(name, isRoleTable):
+			cols[i].Reduction = query.ReductionWindowInteger
 		}
 	}
 }

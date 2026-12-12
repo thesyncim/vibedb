@@ -122,12 +122,18 @@ type PostgreSQLBackend struct {
 	// nil, pgwire delivers notifications purely within the local Server with
 	// zero additional overhead.
 	NotificationBus pgwire.NotificationBroker
+	// RBACStore optionally persists SQL roles, memberships, and object grants
+	// durably across gateway restarts and shares them across multiple gateways
+	// via linearizable CAS.
+	RBACStore driver.RBACStore
 
 	viewsOnce     sync.Once
 	views         *distributedViewRegistry
 	sequencesOnce sync.Once
 	sequences     *clusterSequenceManager
 	statsOnce     sync.Once
+	rbacOnce      sync.Once
+	rbac          *clusterRBACManager
 }
 
 // NotificationBroker implements pgwire.BackendNotificationBroker so
@@ -166,11 +172,18 @@ func (b *PostgreSQLBackend) NewSession(ctx context.Context, identity pgwire.Sess
 	// first INSERT after a gateway restart.
 	b.sequenceManager()
 	b.loadPersistedStatistics()
+	loginRole, activeRole, rbacErr := b.initSessionRole(ctx, identity.User)
+	if rbacErr != nil {
+		return nil, rbacErr
+	}
 	session := &postgresSession{
 		backend:      b,
 		authority:    authority,
 		capabilities: capabilities,
 		database:     identity.Database,
+		sessionUser:  identity.User,
+		loginRole:    loginRole,
+		activeRole:   activeRole,
 		state:        driver.SessionIdle,
 		statements:   make(map[pgwire.BackendStatement]struct{}),
 		rows:         100000,
@@ -204,6 +217,9 @@ type postgresSession struct {
 	authority           serviceauthz.Authority
 	capabilities        serviceauthz.Capability
 	database            string
+	sessionUser         string
+	loginRole           string
+	activeRole          string
 	state               driver.SessionState
 	flag                *query.CancelFlag
 	rows                int
@@ -271,6 +287,7 @@ type postgresReadCache struct {
 	catalogGeneration uint64
 	statsEpoch        uint64
 	viewGeneration    uint64
+	rbacChecks        []driver.RBACRequirement
 	execution         preparedQueryExecution
 }
 
@@ -710,6 +727,7 @@ func (s *postgresSession) takeCachedRead(
 			catalogGeneration:   c.catalogGeneration,
 			statsEpoch:          c.statsEpoch,
 			viewGeneration:      c.viewGeneration,
+			rbacChecks:          c.rbacChecks,
 			execution:           c.execution,
 		}
 		*c = postgresReadCache{}
@@ -754,6 +772,7 @@ func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 		catalogGeneration: statement.catalogGeneration,
 		statsEpoch:        statement.statsEpoch,
 		viewGeneration:    statement.viewGeneration,
+		rbacChecks:        statement.rbacChecks,
 		execution:         statement.execution,
 	}
 	statement.compiled = nil
@@ -846,8 +865,10 @@ func (s *postgresSession) prepare(
 	if cached := s.takeCachedRead(text, parameterTypes); cached != nil {
 		return cached, nil
 	}
-	if cached := s.takeCachedWrite(text, parameterTypes); cached != nil {
-		return cached, nil
+	if !s.backend.rbacEnabled() {
+		if cached := s.takeCachedWrite(text, parameterTypes); cached != nil {
+			return cached, nil
+		}
 	}
 	// Wire request storage may be reused after this call. The compiled tree and
 	// retained routing must share an owned, immutable SQL identity. Cache hits
@@ -866,11 +887,23 @@ func (s *postgresSession) prepare(
 	if err != nil {
 		return nil, err
 	}
+	if isClusterRBACStatementKind(parsed.Kind) {
+		return s.prepareRBAC(ctx, text, &parsed)
+	}
+	rbacPlan := driver.ExtractStatementRBAC(&parsed)
 	if parsed.Kind == sqlast.KindAnalyze {
-		return s.prepareAnalyze(ctx, text, parsed.AnalyzeStmt)
+		stmt, analyzeErr := s.prepareAnalyze(ctx, text, parsed.AnalyzeStmt)
+		if analyzeErr != nil {
+			return nil, analyzeErr
+		}
+		return s.wrapRBACStatement(stmt, &parsed, rbacPlan), nil
 	}
 	if parsed.Kind != sqlast.KindSelect {
-		return s.prepareWrite(ctx, text, &parsed, queryParameterTypes)
+		stmt, writeErr := s.prepareWrite(ctx, text, &parsed, queryParameterTypes)
+		if writeErr != nil {
+			return nil, writeErr
+		}
+		return s.wrapRBACStatement(stmt, &parsed, rbacPlan), nil
 	}
 	if err := s.requireCapability(serviceauthz.CapabilityDataRead); err != nil {
 		return nil, err
@@ -935,6 +968,25 @@ func (s *postgresSession) prepare(
 							tree = matParsed.Select
 						}
 					}
+				} else if expandedRoles, changedRoles := driver.ExpandVirtualPGRolesStar(text, tree); changedRoles {
+					var roleParser sqlast.Parser
+					var roleParsed sqlast.Statement
+					if roleParseErr := roleParser.ParseStatement(&roleParsed, expandedRoles); roleParseErr == nil && roleParsed.Kind == sqlast.KindSelect && roleParsed.Select != nil {
+						var roleCompiled *query.Statement
+						var roleCompErr error
+						if len(queryParameterTypes) == 0 {
+							roleCompiled, roleCompErr = query.PrepareParsedStatement(expandedRoles, roleParsed.Select)
+						} else {
+							roleCompiled, roleCompErr = query.PrepareParsedStatementWithParameterTypes(
+								expandedRoles, roleParsed.Select, queryParameterTypes,
+							)
+						}
+						if roleCompErr == nil {
+							compiled.Release()
+							compiled = roleCompiled
+							tree = roleParsed.Select
+						}
+					}
 				}
 				statement := &postgresStatement{
 					session:            s,
@@ -945,6 +997,7 @@ func (s *postgresSession) prepare(
 					analyze:            parsed.Analyze,
 					paramTypes:         postgresSelectParameterTypes(compiled),
 					viewGeneration:     viewGeneration,
+					rbacChecks:         cloneRBACRequirements(rbacPlan.Checks),
 				}
 				s.statements[statement] = struct{}{}
 				return statement, nil
@@ -968,6 +1021,7 @@ func (s *postgresSession) prepare(
 		catalogGeneration: catalogGeneration,
 		statsEpoch:        statsEpoch,
 		viewGeneration:    viewGeneration,
+		rbacChecks:        cloneRBACRequirements(rbacPlan.Checks),
 		execution:         execution,
 	}
 	if !local && len(text) <= maxPostgresReadCacheSQLBytes &&
@@ -1081,6 +1135,7 @@ type postgresStatement struct {
 	catalogGeneration   uint64
 	statsEpoch          uint64
 	viewGeneration      uint64
+	rbacChecks          []driver.RBACRequirement
 	execution           preparedQueryExecution
 }
 
@@ -1188,6 +1243,9 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	if err := p.lockingReadError(); err != nil {
 		return err
 	}
+	if err := s.checkSelectRBAC(ctx, p.rbacChecks); err != nil {
+		return err
+	}
 	ctx, err = s.beginStatement(ctx)
 	if err != nil {
 		return err
@@ -1206,7 +1264,11 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		if seqErr != nil {
 			return seqErr
 		}
-		virtualDB, dbErr := driver.BuildVirtualPGCatalogDBWithSequences(tables, views, sequences, p.virtualCatalogDeps)
+		roles, roleErr := s.Roles(ctx)
+		if roleErr != nil {
+			return roleErr
+		}
+		virtualDB, dbErr := driver.BuildVirtualPGCatalogDBWithCatalog(tables, views, sequences, roles, p.virtualCatalogDeps)
 		if dbErr != nil {
 			return dbErr
 		}
