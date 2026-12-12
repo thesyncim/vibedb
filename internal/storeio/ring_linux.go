@@ -469,6 +469,13 @@ func (r *Ring) requireOperations() error {
 // Features returns the setup features accepted by the running kernel.
 func (r *Ring) Features() Features { return r.features }
 
+func (r *Ring) submissionCapacity() int {
+	if r == nil || r.closed || r.sqEntries == nil {
+		return 0
+	}
+	return int(*r.sqEntries)
+}
+
 func (r *Ring) vectorWriteCapacity() int {
 	if !r.writeVectorSupported {
 		return 0
@@ -532,7 +539,11 @@ func (r *Ring) RegisterBuffers(count, size int) error {
 	r.buffers = count
 	r.bufferBusy = make([]bool, count)
 	if r.writeVectorSupported {
-		vectorCount := min(count, ioVectorMax)
+		sqEntries := 0
+		if r.sqEntries != nil {
+			sqEntries = int(*r.sqEntries)
+		}
+		vectorCount := min(max(count, sqEntries), ioVectorMax)
 		vectorBytes := vectorCount * int(unsafe.Sizeof(ioVector{}))
 		vectorMap, vectorErr := allocateArena(vectorBytes)
 		if vectorErr == nil {
