@@ -607,6 +607,15 @@ func (s *postgresSession) Sequences(ctx context.Context) ([]driver.SequenceInfo,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if s.txDDL != nil {
+		seqs := s.txDDL.sequenceInfos()
+		if s.database != "" {
+			for i := range seqs {
+				seqs[i].Catalog = s.database
+			}
+		}
+		return seqs, nil
+	}
 	if s.backend == nil {
 		return nil, nil
 	}
@@ -1355,7 +1364,22 @@ func (s *clusterSequenceSession) NextVal(rawName string) (int64, error) {
 		}
 	}
 	name := normalizeClusterSequenceName(rawName)
-	val, err := s.mgr.NextVal(name)
+	var (
+		val int64
+		err error
+	)
+	if s.session != nil && s.session.txDDL != nil {
+		if sv, handled, sErr := s.session.txDDL.nextShadowSequenceValue(name); handled {
+			if sErr != nil {
+				return 0, sErr
+			}
+			val = sv
+		} else {
+			val, err = s.mgr.NextVal(name)
+		}
+	} else {
+		val, err = s.mgr.NextVal(name)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -1372,7 +1396,20 @@ func (s *clusterSequenceSession) NextVal(rawName string) (int64, error) {
 
 func (s *clusterSequenceSession) CurrVal(rawName string) (int64, error) {
 	name := normalizeClusterSequenceName(rawName)
-	if s == nil || s.mgr == nil || !s.mgr.Exists(name) {
+	if s == nil || s.mgr == nil {
+		return 0, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
+	}
+	exists := false
+	if s.session != nil && s.session.txDDL != nil {
+		if ex, handled := s.session.txDDL.shadowSequenceExists(name); handled {
+			exists = ex
+		} else {
+			exists = s.mgr.Exists(name)
+		}
+	} else {
+		exists = s.mgr.Exists(name)
+	}
+	if !exists {
 		return 0, fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
 	}
 	s.mu.Lock()
@@ -1394,7 +1431,22 @@ func (s *clusterSequenceSession) SetVal(rawName string, value int64, isCalled bo
 		}
 	}
 	name := normalizeClusterSequenceName(rawName)
-	val, err := s.mgr.SetVal(name, value, isCalled)
+	var (
+		val int64
+		err error
+	)
+	if s.session != nil && s.session.txDDL != nil {
+		if sv, handled, sErr := s.session.txDDL.setShadowSequenceValue(name, value, isCalled); handled {
+			if sErr != nil {
+				return 0, sErr
+			}
+			val = sv
+		} else {
+			val, err = s.mgr.SetVal(name, value, isCalled)
+		}
+	} else {
+		val, err = s.mgr.SetVal(name, value, isCalled)
+	}
 	if err != nil {
 		return 0, err
 	}

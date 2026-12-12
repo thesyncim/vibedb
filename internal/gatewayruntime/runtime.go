@@ -272,6 +272,7 @@ type Runtime struct {
 	pgWriter              interface{ Close() error }
 	pgWriterDone          <-chan struct{}
 	pgDDL                 func(context.Context, serviceauthz.Authority, string) error
+	pgDDLBatch            func(context.Context, serviceauthz.Authority, uint64, []string) error
 	distDecisionJournal   *distributedtxn.Journal
 	distCoord             *distributedtxn.InteractiveCoordinator
 	distParticipants      *gateway.ReplicatedShardParticipantStore

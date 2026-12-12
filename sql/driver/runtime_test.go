@@ -308,17 +308,41 @@ func TestTypedRuntimeTransactionStateAndRollback(t *testing.T) {
 
 	createExtra := runtimePrepare(t, session,
 		`CREATE TABLE extra (id STRING PRIMARY KEY)`)
-	if err := session.Begin(ctx, TxOptions{}); err != nil {
+	// READ ONLY transaction refuses CREATE TABLE and enters failed state.
+	if err := session.Begin(ctx, TxOptions{ReadOnly: true}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := createExtra.Exec(ctx, nil); !errors.Is(err, ErrDDLInTransaction) {
-		t.Fatalf("DDL in transaction = %v", err)
+	if _, err := createExtra.Exec(ctx, nil); !errors.Is(err, ErrReadOnlyTransaction) {
+		t.Fatalf("read-only DDL in transaction = %v, want ErrReadOnlyTransaction", err)
 	}
 	if session.State() != SessionFailedTransaction {
-		t.Fatalf("state after DDL error = %s", session.State())
+		t.Fatalf("state after read-only DDL error = %s", session.State())
 	}
 	if err := session.Rollback(ctx); err != nil {
 		t.Fatal(err)
+	}
+	// Read-write transaction stages CREATE TABLE and discards it on ROLLBACK.
+	if err := session.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := createExtra.Exec(ctx, nil); err != nil {
+		t.Fatalf("transactional CREATE TABLE = %v", err)
+	}
+	if session.State() != SessionInTransaction {
+		t.Fatalf("state after transactional CREATE TABLE = %s", session.State())
+	}
+	if err := session.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// After rollback, extra does not exist; re-creating and committing succeeds.
+	if err := session.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := createExtra.Exec(ctx, nil); err != nil {
+		t.Fatalf("transactional CREATE TABLE after rollback = %v", err)
+	}
+	if err := session.Commit(ctx); err != nil {
+		t.Fatalf("commit transactional CREATE TABLE = %v", err)
 	}
 }
 

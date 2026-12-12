@@ -93,6 +93,7 @@ type txTable struct {
 	highWaterBytes int
 	keyChunk       []byte
 	keyChunks      [][]byte
+	truncated      bool
 }
 
 // tx owns one coherent generation-leased cut. Read Committed replaces its base
@@ -124,6 +125,7 @@ type tx struct {
 	distributedTarget    *distributedTargetCommit
 	primaryMutationGuard *primaryMutationGuard
 	rowLocks             []rowLockKey
+	ddl                  *txDDLState
 }
 
 var (
@@ -386,6 +388,9 @@ func (t *tx) tableLayoutAtBegin(
 	if t == nil {
 		return transactionTableLayout{}, false
 	}
+	if t.isDroppedTable(name) {
+		return transactionTableLayout{}, false
+	}
 	if state := t.tables[name]; state != nil {
 		return transactionTableLayout{
 			incarnation:   state.incarnation,
@@ -468,6 +473,15 @@ func (t *tx) refreshStatementCut(
 	if db.layoutEpoch.Load() != t.layoutEpoch {
 		for i := range viewDependencies {
 			dependency := &viewDependencies[i]
+			if t.ddl != nil && (t.ddl.createdViews[dependency.name] || t.ddl.droppedViews[dependency.name]) {
+				if t.views[dependency.name] != dependency.meta {
+					return fail(&viewDependencyError{
+						name: dependency.name, pos: dependency.pos,
+						transaction: true,
+					})
+				}
+				continue
+			}
 			if t.views[dependency.name] != dependency.meta ||
 				db.catalog.Views[dependency.name] != dependency.meta {
 				return fail(&viewDependencyError{
@@ -488,6 +502,27 @@ func (t *tx) refreshStatementCut(
 	}
 	capture := func(name string, pos int) error {
 		if name == "" {
+			return nil
+		}
+		if t.isDroppedTable(name) {
+			return missingTableDependency(name, pos, true)
+		}
+		if t.isShadowManagedTable(name) {
+			state := t.tables[name]
+			if state == nil {
+				return missingTableDependency(name, pos, true)
+			}
+			info := t.ddl.tableInfo[name]
+			if info.originName != "" {
+				base := t.ddl.baseTables[info.originName]
+				current := db.tables[info.originName]
+				if current == nil || current != base.incarnation || current.schemaRev != base.schemaRev {
+					return fmt.Errorf(
+						"%w: table %q was dropped or replaced during a READ COMMITTED transaction",
+						ErrTransactionConflict, info.originName,
+					)
+				}
+			}
 			return nil
 		}
 		state := t.tables[name]
@@ -1039,7 +1074,7 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 			"%w: %q was not present when the transaction began",
 			ErrTableNotFound, tableName)
 	}
-	if state.snapshot != nil {
+	if state.snapshot != nil && !state.truncated {
 		if state.incarnation.isColumnar() {
 			if len(state.pending) == 0 {
 				return query.FromFileColumnar(state.snapshot, state.incarnation.columnarSchema), nil
@@ -1166,7 +1201,7 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 		}
 		return append(dst, mutation.document...), true, nil
 	}
-	if s.snapshot == nil {
+	if s.snapshot == nil || s.truncated {
 		return dst, false, nil
 	}
 	if s.incarnation.isColumnar() {
@@ -1182,7 +1217,7 @@ func (s *txTable) contains(key string) (bool, error) {
 	if mutation, ok := s.pending[key]; ok {
 		return !mutation.remove, nil
 	}
-	if s.snapshot == nil {
+	if s.snapshot == nil || s.truncated {
 		return false, nil
 	}
 	if s.incarnation.isColumnar() {
@@ -1264,7 +1299,7 @@ func (t *tx) execMutationCore(
 	switch statement.Kind() {
 	case query.DDLCreateTable, query.DDLCreateIndex, query.DDLAlterTable, query.DDLDropTable,
 		query.DDLTruncate, query.DDLDropIndex:
-		return nil, ErrDDLInTransaction
+		return t.execDDLStatement(ctx, statement)
 	}
 	// Object-kind and prepared view-rebind errors are more specific than a
 	// missing physical table in a lazily captured Read Committed cut. Run this
@@ -1283,10 +1318,7 @@ func (t *tx) execMutationCore(
 			"%w: %q was not present when the transaction began",
 			ErrTableNotFound, tableName)
 	}
-	t.conn.db.mu.RLock()
-	_, exists := t.conn.db.tables[tableName]
-	t.conn.db.mu.RUnlock()
-	if !exists {
+	if !t.shadowTableExists(tableName) {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tableName)
 	}
 	limits := state.limits
@@ -1357,7 +1389,9 @@ func (t *tx) execMutationCore(
 		routeState := insertPreflightState{}
 		cancellable := contextCanCancel(ctx)
 		var txTableMeta *tableMeta
-		if tbl := t.conn.db.tables[tree.Table]; tbl != nil {
+		if state.incarnation != nil {
+			txTableMeta = state.incarnation.meta
+		} else if tbl := t.conn.db.tables[tree.Table]; tbl != nil {
 			txTableMeta = tbl.meta
 		}
 		var batchBuf []byte
@@ -1905,7 +1939,9 @@ func (t *tx) stageInsertSelect(
 	insert := statement.Tree().Insert
 	placement := c.clusterBinding(insert.Table)
 	var txTableMeta *tableMeta
-	if tbl := c.db.tables[insert.Table]; tbl != nil {
+	if state.incarnation != nil {
+		txTableMeta = state.incarnation.meta
+	} else if tbl := c.db.tables[insert.Table]; tbl != nil {
 		txTableMeta = tbl.meta
 	}
 	var colKeyJSON [][]byte
@@ -2231,7 +2267,7 @@ func (c *conn) matchingKeysTransaction(
 	if err != nil {
 		return nil, err
 	}
-	if state.snapshot != nil {
+	if state.snapshot != nil && !state.truncated {
 		if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, document []byte) error {
 			if mutation, shadowed := state.pending[string(key)]; shadowed {
 				if mutation.remove {
@@ -2246,7 +2282,7 @@ func (c *conn) matchingKeysTransaction(
 	}
 	for _, key := range state.order {
 		mutation := state.pending[key]
-		if mutation.existed || mutation.remove {
+		if (mutation.existed && !state.truncated) || mutation.remove {
 			continue
 		}
 		if err := filter.Add(byteview.Bytes(key), mutation.document); err != nil {
@@ -2327,7 +2363,7 @@ func (t *tx) stage(state *txTable, key string, document []byte, remove bool) err
 		existed = entry.existed
 	} else {
 		t.trackSerializablePointRead(state, key)
-		if state.snapshot != nil {
+		if state.snapshot != nil && !state.truncated {
 			var found bool
 			var err error
 			if state.incarnation.isColumnar() {
@@ -2390,7 +2426,7 @@ func (t *tx) resolveStagedMutationsContext(
 			continue
 		}
 		t.trackSerializablePointRead(state, mutation.key)
-		if state.snapshot == nil {
+		if state.snapshot == nil || state.truncated {
 			continue
 		}
 		var found bool
@@ -2515,6 +2551,13 @@ func (t *tx) Commit() error {
 	}()
 	if t.primaryMutationGuard != nil {
 		return ErrDistributedTransactionConflict
+	}
+	if t.hasPendingDDL() {
+		if err := t.commitWithDDL(); err != nil {
+			return err
+		}
+		committed = true
+		return nil
 	}
 	dirtyNames := t.dirtyTableNames()
 	if len(dirtyNames) == 0 && t.distributedTarget == nil {
@@ -2942,6 +2985,7 @@ func (t *tx) finish() {
 	t.refreshStates = nil
 	t.refreshStaged = nil
 	t.savepoints = nil
+	t.ddl = nil
 }
 
 // maxConnTableSpare bounds the transaction table shells one connection
@@ -2975,21 +3019,39 @@ func (t *tx) releaseSnapshots() {
 		return
 	}
 	t.shellsKept = true
+	closedSnaps := make(map[*durable.Snapshot]struct{}, len(t.tables))
 	for _, table := range t.tables {
 		// Leases are closed but their objects stay attached to the shell:
 		// the next transaction rebinds them with SnapshotInto. Shells from
-		// borrowed-snapshot transactions are dropped instead: their
-		// snapshots belong to another cut.
+		// borrowed-snapshot or DDL transactions are dropped instead.
 		if table.snapshot != nil && !t.borrowedSnapshots {
-			_ = table.snapshot.Close()
+			if _, done := closedSnaps[table.snapshot]; !done {
+				closedSnaps[table.snapshot] = struct{}{}
+				_ = table.snapshot.Close()
+			}
 		}
 		if table.refreshSnapshot != nil {
-			_ = table.refreshSnapshot.Close()
+			if _, done := closedSnaps[table.refreshSnapshot]; !done {
+				closedSnaps[table.refreshSnapshot] = struct{}{}
+				_ = table.refreshSnapshot.Close()
+			}
 		}
 		table.refreshCaptured = false
-		if !t.borrowedSnapshots {
+		if !t.borrowedSnapshots && t.ddl == nil {
 			t.conn.keepTable(table)
 		}
+	}
+	if t.ddl != nil && !t.borrowedSnapshots {
+		for _, snap := range t.ddl.retainedSnapshots {
+			if snap == nil {
+				continue
+			}
+			if _, done := closedSnaps[snap]; !done {
+				closedSnaps[snap] = struct{}{}
+				_ = snap.Close()
+			}
+		}
+		t.ddl.retainedSnapshots = nil
 	}
 	clear(t.refreshStates)
 	t.refreshStates = t.refreshStates[:0]

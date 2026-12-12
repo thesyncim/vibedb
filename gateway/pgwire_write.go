@@ -41,6 +41,7 @@ type postgresWriteStatement struct {
 	directReturningLoses      bool
 	distributedTxCompatible   bool
 	requireDistributedTx      bool
+	txDDLTarget               bool
 	paramTypes                []driver.ParamType
 	catalogGeneration         uint64
 	closed                    bool
@@ -82,7 +83,17 @@ func (s *postgresSession) prepareWrite(
 			return nil, err
 		}
 	}
-	if s.backend != nil {
+	if s.txDDL != nil {
+		if info, ok := s.txDDL.shadowViews[parsed.Table()]; ok {
+			if info.Materialized {
+				return nil, fmt.Errorf("%w: cannot modify materialized view %q", driver.ErrWrongObjectType, info.Name)
+			}
+			return nil, fmt.Errorf("%w: cannot modify view %q", driver.ErrWrongObjectType, info.Name)
+		}
+		if s.txDDL.droppedTables[parsed.Table()] {
+			return nil, fmt.Errorf("%w: %q", driver.ErrTableNotFound, parsed.Table())
+		}
+	} else if s.backend != nil {
 		if info, ok := s.backend.viewRegistry().lookupRelation(parsed.Table()); ok {
 			if info.Materialized {
 				return nil, fmt.Errorf("%w: cannot modify materialized view %q", driver.ErrWrongObjectType, info.Name)
@@ -90,7 +101,7 @@ func (s *postgresSession) prepareWrite(
 			return nil, fmt.Errorf("%w: cannot modify view %q", driver.ErrWrongObjectType, info.Name)
 		}
 	}
-	if s.backend.Write == nil && s.backend.DistributedTxn == nil {
+	if s.backend.Write == nil && s.backend.WriteBatch == nil && s.backend.DistributedTxn == nil {
 		return nil, driver.ErrReadOnlyTransaction
 	}
 	if parsed.Kind != sqlast.KindInsert && parsed.Kind != sqlast.KindUpdate && parsed.Kind != sqlast.KindDelete {
@@ -195,11 +206,24 @@ func (s *postgresSession) prepareWrite(
 			compiled = nil
 		}
 	}
-	// The catalog prepare below compiles routing only and never analyzes scalar
-	// input types. The typed DML compile above is the sole semantic authority.
-	if insertSelectSQL != "" {
-		if coordinatorHasPhysicalReferences(parsed.Insert.Source) {
-			if _, _, err := s.backend.Executor.prepareCatalogWithRefresh(ctx, insertSelectSQL); err != nil {
+	txDDLTarget := s.txDDL != nil && (s.txDDL.createdTables[parsed.Table()] ||
+		s.txDDL.alteredTables[parsed.Table()] || s.txDDL.truncatedTables[parsed.Table()])
+	if !txDDLTarget {
+		// The catalog prepare below compiles routing only and never analyzes scalar
+		// input types. The typed DML compile above is the sole semantic authority.
+		if insertSelectSQL != "" {
+			if coordinatorHasPhysicalReferences(parsed.Insert.Source) {
+				if _, _, err := s.backend.Executor.prepareCatalogWithRefresh(ctx, insertSelectSQL); err != nil {
+					if compiled != nil {
+						compiled.Release()
+					}
+					if returningStmt != nil {
+						returningStmt.Release()
+					}
+					return nil, err
+				}
+			}
+			if err := s.backend.Executor.validateDistributedWriteTables(ctx, parsed); err != nil {
 				if compiled != nil {
 					compiled.Release()
 				}
@@ -208,36 +232,27 @@ func (s *postgresSession) prepareWrite(
 				}
 				return nil, err
 			}
-		}
-		if err := s.backend.Executor.validateDistributedWriteTables(ctx, parsed); err != nil {
-			if compiled != nil {
-				compiled.Release()
-			}
-			if returningStmt != nil {
-				returningStmt.Release()
-			}
-			return nil, err
-		}
-	} else if _, err := s.backend.Executor.validateCatalogPrepare(ctx, text); err != nil {
-		if s.backend.DistributedTxn != nil && distributedWriteCanBypassCatalogPrepareErr(parsed, err) {
-			if tableErr := s.backend.Executor.validateDistributedWriteTables(ctx, parsed); tableErr != nil {
+		} else if _, err := s.backend.Executor.validateCatalogPrepare(ctx, text); err != nil {
+			if s.backend.DistributedTxn != nil && distributedWriteCanBypassCatalogPrepareErr(parsed, err) {
+				if tableErr := s.backend.Executor.validateDistributedWriteTables(ctx, parsed); tableErr != nil {
+					if compiled != nil {
+						compiled.Release()
+					}
+					if returningStmt != nil {
+						returningStmt.Release()
+					}
+					return nil, tableErr
+				}
+				requireDistributedTx = true
+			} else {
 				if compiled != nil {
 					compiled.Release()
 				}
 				if returningStmt != nil {
 					returningStmt.Release()
 				}
-				return nil, tableErr
+				return nil, err
 			}
-			requireDistributedTx = true
-		} else {
-			if compiled != nil {
-				compiled.Release()
-			}
-			if returningStmt != nil {
-				returningStmt.Release()
-			}
-			return nil, err
 		}
 	}
 	var catalogGeneration uint64
@@ -264,6 +279,7 @@ func (s *postgresSession) prepareWrite(
 		directReturningLoses:    directReturningLoses,
 		distributedTxCompatible: distributedTxDMLShape(parsed, text) == nil,
 		requireDistributedTx:    requireDistributedTx,
+		txDDLTarget:             txDDLTarget,
 		documents:               documents,
 		paramTypes:              resolvedParameterTypes,
 		catalogGeneration:       catalogGeneration,
@@ -498,7 +514,8 @@ func (p *postgresWriteStatement) ParamTypeTargetDefault(i int) bool {
 		p.compiled.ParameterTypeTargetDefault(i)
 }
 func (p *postgresWriteStatement) ReusableForParse() bool {
-	if p == nil || p.closed || p.session == nil ||
+	if p == nil || p.closed || p.txDDLTarget || p.session == nil ||
+		p.session.txDDL != nil ||
 		p.session.state == driver.SessionClosed ||
 		p.session.state == driver.SessionFailedTransaction {
 		return false
@@ -522,7 +539,7 @@ func (s *postgresSession) takeCachedWrite(
 	text string,
 	parameterTypes []driver.ParamType,
 ) *postgresWriteStatement {
-	if len(parameterTypes) != 0 || s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
+	if s.txDDL != nil || len(parameterTypes) != 0 || s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
 		return nil
 	}
 	snapshot := s.backend.Executor.catalog.Current()
@@ -556,7 +573,8 @@ func (s *postgresSession) takeCachedWrite(
 }
 
 func (s *postgresSession) retainWrite(statement *postgresWriteStatement) {
-	if s == nil || s.state == driver.SessionClosed || statement == nil ||
+	if s == nil || s.txDDL != nil || s.state == driver.SessionClosed || statement == nil ||
+		statement.txDDLTarget ||
 		statement.text == "" || statement.compiled != nil || statement.returning != nil ||
 		statement.documents != nil || statement.paramTypes != nil ||
 		statement.insertSelectSQL != "" || statement.insertColumns != nil ||
@@ -651,6 +669,13 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	}
 	if s.distTx != nil && s.distTx.Expired() {
 		return nil, distributedtxn.ErrTransactionExpired
+	}
+	// Writes targeting a table created, altered, truncated, or dropped inside
+	// the current DDL transaction execute against the session's shadow state.
+	if s.state == driver.SessionInTransaction && s.txDDL != nil &&
+		(p.txDDLTarget || s.txDDL.createdTables[p.table] || s.txDDL.alteredTables[p.table] ||
+			s.txDDL.truncatedTables[p.table] || s.txDDL.droppedTables[p.table]) {
+		return s.execTxDDLWrite(ctx, p, args)
 	}
 	// Inside an explicit transaction every write is staged in the interactive
 	// transaction or refused there. Nothing falls back to the autocommit path:

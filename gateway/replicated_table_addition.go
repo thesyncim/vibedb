@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
+	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -151,6 +153,89 @@ func BuildReplicatedTableAddition(current, addition *Snapshot) (*Snapshot, error
 	// The addition's index IDs were fixed at preparation; the lifetime
 	// high-water check in advanceCatalogState rejects any reused below it.
 	nextIndexes := append(current.indexDescriptors(), indexes...)
+	next, err := NewSnapshotWithReplicatedTableMetadata(config, endpoints, current.generation+1, nextIndexes, current.statistics.Descriptors(), descriptors, nextProfiles, declarations)
+	if err != nil {
+		return nil, err
+	}
+	return advanceCatalogState(current, next)
+}
+
+// BuildReplicatedTableAdditionBatch merges one or more explicitly provisioned
+// independent RF3 table distributions into current in a single atomic catalog
+// generation cut (current.generation + 1). All additions are validated together
+// so multi-table transactional CREATE TABLE commits publish atomically with zero
+// partial visibility.
+func BuildReplicatedTableAdditionBatch(current *Snapshot, additions []*Snapshot) (*Snapshot, error) {
+	if current == nil || len(additions) == 0 || current.generation == math.MaxUint64 {
+		return nil, &CatalogError{Reason: "table addition batch requires a live catalog and at least one provisioned RF3 table"}
+	}
+	if len(additions) == 1 {
+		return BuildReplicatedTableAddition(current, additions[0])
+	}
+	config := cloneConfig(current.config)
+	endpoints := cloneEndpoints(current.endpoints)
+	descriptors := current.replicatedDescriptors()
+	nextProfiles := current.replicatedTableProfiles()
+	declarations := current.ReplicatedTableDeclarations()
+	nextIndexes := current.indexDescriptors()
+
+	seenDist := make(map[distribution.DistributionName]struct{}, len(additions))
+	seenRel := make(map[string]struct{}, len(additions))
+	addedAny := false
+
+	for _, addition := range additions {
+		if addition == nil || len(addition.config.Distributions) != 1 || len(addition.config.Placements) == 0 ||
+			len(addition.config.Manifests) != 1 || len(addition.replicatedTables) != len(addition.config.Placements) ||
+			len(addition.replicatedShards) != 1 || addition.durableRequestLedgerTopology != nil {
+			return nil, &CatalogError{Reason: "table addition batch requires independent provisioned RF3 tables"}
+		}
+		profiles := addition.replicatedTableProfiles()
+		profile, placement, err := replicatedProvisionBase(addition, profiles)
+		if err != nil {
+			return nil, err
+		}
+		indexes := addition.indexDescriptors()
+		if err := validateReplicatedProvisionRelations(addition, profile, profiles, indexes); err != nil {
+			return nil, err
+		}
+		if current.tableRetirement != nil && (current.tableRetirement.Table == profile.Table ||
+			current.tableRetirement.Distribution == placement.Distribution) {
+			return nil, &CatalogError{Reason: "table addition batch conflicts with pending retirement cleanup"}
+		}
+		if _, exists := current.Spec(placement.Distribution); exists {
+			return nil, &CatalogError{Reason: "table addition distribution already exists"}
+		}
+		if _, dup := seenDist[placement.Distribution]; dup {
+			return nil, &CatalogError{Reason: "table addition batch repeats distribution"}
+		}
+		seenDist[placement.Distribution] = struct{}{}
+		for _, added := range addition.config.Placements {
+			if _, exists := current.Placement(added.Table); exists {
+				return nil, &CatalogError{Reason: "table addition relation name already exists"}
+			}
+			if _, dup := seenRel[added.Table]; dup {
+				return nil, &CatalogError{Reason: "table addition batch repeats relation name"}
+			}
+			seenRel[added.Table] = struct{}{}
+		}
+		for id, address := range addition.endpoints {
+			if previous, ok := endpoints[id]; ok && previous != address {
+				return nil, &CatalogError{Reason: "table addition changes an endpoint"}
+			}
+			endpoints[id] = address
+		}
+		config.Distributions = append(config.Distributions, addition.config.Distributions...)
+		config.Placements = append(config.Placements, addition.config.Placements...)
+		config.Manifests = append(config.Manifests, addition.config.Manifests...)
+		descriptors = append(descriptors, addition.replicatedDescriptors()...)
+		nextProfiles = append(nextProfiles, profiles...)
+		declarations = append(declarations, addition.ReplicatedTableDeclarations()...)
+		nextIndexes = append(nextIndexes, indexes...)
+		addedAny = true
+	}
+	if !addedAny {
+		return current, nil
+	}
 	next, err := NewSnapshotWithReplicatedTableMetadata(config, endpoints, current.generation+1, nextIndexes, current.statistics.Descriptors(), descriptors, nextProfiles, declarations)
 	if err != nil {
 		return nil, err
@@ -331,6 +416,82 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTable(ctx contex
 	}
 	if next != current {
 		return ErrReplicatedCatalogConflict
+	}
+	return nil
+}
+
+// RegisterProvisionedTableBatch verifies expectedCatalogGen (aborting with
+// driver.ErrTransactionConflict / 40001 on mismatch), probes the linearizable
+// serving fence of every prepared RF3 table group in additions, and publishes
+// all additions in ONE single atomic catalog generation cut.
+func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTableBatch(
+	ctx context.Context,
+	expectedCatalogGen uint64,
+	additions []*Snapshot,
+) error {
+	if len(additions) == 0 {
+		return nil
+	}
+	current, err := authority.Read(ctx)
+	if err != nil {
+		return err
+	}
+	if expectedCatalogGen != 0 && current.generation != expectedCatalogGen {
+		return fmt.Errorf("%w: catalog generation advanced from %d to %d", driver.ErrTransactionConflict, expectedCatalogGen, current.generation)
+	}
+	next, err := BuildReplicatedTableAdditionBatch(current, additions)
+	if err != nil {
+		return err
+	}
+	if next == current {
+		return nil
+	}
+	authorized, err := authority.authorizedContext(ctx)
+	if err != nil {
+		return err
+	}
+	key, ok := orderedkey.AppendString(nil, []byte("provisioning-readiness-probe"), orderedkey.Ascending)
+	if !ok {
+		return ErrReplicatedRoute
+	}
+	for _, addition := range additions {
+		var replicas [ServingReplicaCount]ReplicatedEndpoint
+		route, ok := addition.ReplicatedRouteAt(0, replicas[:0])
+		if !ok {
+			return ErrReplicatedRoute
+		}
+		base, _, err := replicatedProvisionBase(addition, addition.replicatedTableProfiles())
+		if err != nil {
+			return err
+		}
+		if _, err := authority.executor.ReadPoint(authorized, route, ReplicatedPointRead{
+			Relation: base.Relation, Key: key, MinimumApplied: 1,
+			MaxValueBytes: base.MaxDocumentBytes, Linearizable: true,
+		}); err != nil {
+			return err
+		}
+	}
+	err = authority.Publish(ctx, current.generation, next)
+	retried := false
+	for retry := 0; retry < 3 && errors.Is(err, ErrReplicatedCatalogPending); retry++ {
+		retried = true
+		err = authority.RetryPending(ctx)
+	}
+	if err != nil || !retried {
+		return err
+	}
+	current, err = authority.Read(ctx)
+	if err != nil {
+		return errors.Join(ErrReplicatedCatalogPending, err)
+	}
+	for _, addition := range additions {
+		base, _, bErr := replicatedProvisionBase(addition, addition.replicatedTableProfiles())
+		if bErr != nil {
+			return errors.Join(ErrReplicatedCatalogConflict, bErr)
+		}
+		if _, exists := current.Placement(base.Table); !exists {
+			return ErrReplicatedCatalogConflict
+		}
 	}
 	return nil
 }

@@ -876,6 +876,9 @@ func (s *postgresSession) Views(ctx context.Context) ([]driver.ViewInfo, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if s.txDDL != nil {
+		return s.txDDL.viewInfos(), nil
+	}
 	if s.backend == nil {
 		return nil, nil
 	}

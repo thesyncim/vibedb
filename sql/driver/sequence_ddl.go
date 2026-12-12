@@ -56,7 +56,7 @@ func (c *conn) execSequenceDDL(
 		return nil, fmt.Errorf("vibedb: missing prepared sequence DDL")
 	}
 	if c.tx != nil {
-		return nil, ErrDDLInTransaction
+		return c.tx.execSequenceDDL(ctx, prepared)
 	}
 	if err := lockContext(ctx, &c.db.mu); err != nil {
 		return nil, err

@@ -284,6 +284,7 @@ type table struct {
 	conflicts      txConflictClock
 	columnarCols   []columnbatch.ColSpec
 	columnarSchema *query.ColumnarSchema
+	schemaRev      uint64
 }
 
 // transactionTableLayout is the immutable part of one table incarnation that
@@ -299,6 +300,7 @@ type transactionTableLayout struct {
 	uniqueIndexes []indexMeta
 	limits        durable.Options
 	limitsErr     error
+	schemaRev     uint64
 }
 
 // catalogLayoutIdentity can outlive its epoch without retaining the catalog.
@@ -339,6 +341,7 @@ func newCatalogLayoutEpoch(
 				uniqueIndexes: cloneUniqueIndexMeta(table.meta.Indexes),
 				limits:        limits,
 				limitsErr:     err,
+				schemaRev:     table.schemaRev,
 			}
 		}
 	}
@@ -486,6 +489,12 @@ type database struct {
 	distributedTxnFile       *os.File
 	distributedTxnCollection *durable.Collection
 	extensions               *ext.Manager
+	tableSchemaRevSeq        uint64
+}
+
+func (d *database) nextTableSchemaRevLocked() uint64 {
+	d.tableSchemaRevSeq++
+	return d.tableSchemaRevSeq
 }
 
 func (d *database) advanceLayoutEpochLocked() {

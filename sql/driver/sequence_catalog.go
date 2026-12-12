@@ -535,6 +535,7 @@ func (d *database) sequenceExists(name string) bool {
 type connSeqSession struct {
 	mu      sync.Mutex
 	db      *database
+	conn    *conn
 	currval map[string]int64
 	hasLast bool
 	lastval int64
@@ -546,7 +547,20 @@ func (s *connSeqSession) NextVal(name string) (int64, error) {
 	if s == nil || s.db == nil {
 		return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 	}
-	val, err := s.db.nextSequenceValue(name)
+	var val int64
+	var err error
+	if s.conn != nil && s.conn.tx != nil && s.conn.tx.ddl != nil {
+		if sv, handled, sErr := s.conn.tx.ddl.nextShadowSequenceValue(name); handled {
+			if sErr != nil {
+				return 0, sErr
+			}
+			val = sv
+		} else {
+			val, err = s.db.nextSequenceValue(name)
+		}
+	} else {
+		val, err = s.db.nextSequenceValue(name)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -562,7 +576,20 @@ func (s *connSeqSession) NextVal(name string) (int64, error) {
 }
 
 func (s *connSeqSession) CurrVal(name string) (int64, error) {
-	if s == nil || s.db == nil || !s.db.sequenceExists(name) {
+	if s == nil || s.db == nil {
+		return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
+	}
+	exists := false
+	if s.conn != nil && s.conn.tx != nil && s.conn.tx.ddl != nil {
+		if ex, handled := s.conn.tx.ddl.shadowSequenceExists(name); handled {
+			exists = ex
+		} else {
+			exists = s.db.sequenceExists(name)
+		}
+	} else {
+		exists = s.db.sequenceExists(name)
+	}
+	if !exists {
 		return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 	}
 	s.mu.Lock()
@@ -578,7 +605,20 @@ func (s *connSeqSession) SetVal(name string, value int64, isCalled bool) (int64,
 	if s == nil || s.db == nil {
 		return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 	}
-	val, err := s.db.setSequenceValue(name, value, isCalled)
+	var val int64
+	var err error
+	if s.conn != nil && s.conn.tx != nil && s.conn.tx.ddl != nil {
+		if sv, handled, sErr := s.conn.tx.ddl.setShadowSequenceValue(name, value, isCalled); handled {
+			if sErr != nil {
+				return 0, sErr
+			}
+			val = sv
+		} else {
+			val, err = s.db.setSequenceValue(name, value, isCalled)
+		}
+	} else {
+		val, err = s.db.setSequenceValue(name, value, isCalled)
+	}
 	if err != nil {
 		return 0, err
 	}

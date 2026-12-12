@@ -1236,7 +1236,7 @@ func handleConnPolicyDurable(ctx context.Context, conn net.Conn, exec *gateway.E
 	var requestScratch serveRequestDecodeScratch
 	for scanner.Scan() {
 		line := scanner.Bytes()
-		if exactOperationCandidate(line, []byte(`"ddl_forward"`)) {
+		if exactOperationCandidate(line, []byte(`"ddl_forward"`)) || exactOperationCandidate(line, []byte(`"ddl_batch_forward"`)) {
 			owner, _ := ctx.Value(gatewayDDLForwardContextKey{}).(*gatewayDDLForwardOwner)
 			serveGatewayDDLForward(ctx, conn, owner, line)
 			return

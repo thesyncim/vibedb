@@ -277,3 +277,76 @@ func TestRuntimeDDLForwardLostReplyRemainsUnknown(t *testing.T) {
 type runtimeLostDDLReply struct{ net.Conn }
 
 func (runtimeLostDDLReply) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestRuntimeParticipantDDLBatchForwardsAuthenticatedActorAndConflict40001(t *testing.T) {
+	var batchCalls atomic.Int32
+	var conflictMode atomic.Int32
+	type receivedBatch struct {
+		expectedGen uint64
+		stmts       []string
+	}
+	dispatched := make(chan receivedBatch, 4)
+
+	fixture := runtimeForwardDDLFixture(t, func(context.Context, serviceauthz.Authority, string) error {
+		t.Error("single DDL handler should not be invoked for DDLBatch")
+		return nil
+	})
+	fixture.owner.ddlForwardOwner.runBatch = func(ctx context.Context, actor serviceauthz.Authority, expectedGen uint64, stmts []string) error {
+		batchCalls.Add(1)
+		fromContext, ok := serviceauthz.FromContext(ctx)
+		if !ok || fromContext != actor || actor.Node != (rafttransport.NodeID{23}) || actor.Generation != 1 {
+			t.Errorf("forwarded batch actor changed: %+v context=%+v", actor, fromContext)
+		}
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > gatewayDDLForwardTimeout {
+			t.Error("DDL owner lost bounded deadline on batch")
+		}
+		dispatched <- receivedBatch{expectedGen: expectedGen, stmts: append([]string(nil), stmts...)}
+		if conflictMode.Load() == 1 {
+			return sqldriver.ErrTransactionConflict
+		}
+		return nil
+	}
+
+	if fixture.participant.pgDDLBatch == nil {
+		t.Fatal("participant did not wire pgDDLBatch")
+	}
+
+	stmts := []string{
+		"CREATE TABLE alpha (id STRING PRIMARY KEY)",
+		"CREATE TABLE beta (id STRING PRIMARY KEY)",
+		"ALTER TABLE alpha ADD COLUMN note TEXT",
+	}
+	if err := fixture.participant.pgDDLBatch(t.Context(), fixture.actor, 7, stmts); err != nil {
+		t.Fatalf("pgDDLBatch: %v", err)
+	}
+	got := <-dispatched
+	if got.expectedGen != 7 || len(got.stmts) != 3 || got.stmts[0] != stmts[0] || got.stmts[2] != stmts[2] {
+		t.Fatalf("received batch = %+v, want gen=7 stmts=%v", got, stmts)
+	}
+
+	// Concurrent conflict propagates SQLSTATE 40001 and errors.Is(ErrTransactionConflict)!
+	conflictMode.Store(1)
+	err := fixture.participant.pgDDLBatch(t.Context(), fixture.actor, 7, []string{"ALTER TABLE alpha ADD COLUMN c INTEGER"})
+	var diagnostic interface{ SQLState() string }
+	if !errors.Is(err, sqldriver.ErrTransactionConflict) || !errors.As(err, &diagnostic) || diagnostic.SQLState() != "40001" {
+		t.Fatalf("forwarded 40001 conflict = %v, want ErrTransactionConflict with SQLSTATE 40001", err)
+	}
+
+	// Invalid statement in batch is rejected BEFORE dialing owner.
+	if err := fixture.participant.pgDDLBatch(t.Context(), fixture.actor, 7, []string{
+		"CREATE TABLE ok_t (id STRING PRIMARY KEY)",
+		"SELECT 1",
+	}); err == nil {
+		t.Fatal("non-DDL statement in batch was accepted")
+	}
+	if batchCalls.Load() != 2 {
+		t.Fatalf("batchCalls = %d, want 2 (refused batch must not reach owner)", batchCalls.Load())
+	}
+	if err := fixture.participant.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = awaitRuntimeError(t, fixture.served, "DDL owner Serve")
+}

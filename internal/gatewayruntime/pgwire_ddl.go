@@ -26,12 +26,94 @@ func newGatewayDevDDL(socket string, authority *gateway.ReplicatedCatalogAuthori
 	refreshDirectory func(context.Context) error,
 	loggers ...func(string, ...any),
 ) func(context.Context, serviceauthz.Authority, string) error {
+	single, _ := newGatewayDevDDLWithBatch(socket, authority, schema, registerSource, refreshDirectory, loggers...)
+	return single
+}
+
+func newGatewayDevDDLWithBatch(socket string, authority *gateway.ReplicatedCatalogAuthority,
+	schema *gatewaySchemaDDLRuntime,
+	registerSource func(*gateway.Snapshot, gatewaySplitSource) error,
+	refreshDirectory func(context.Context) error,
+	loggers ...func(string, ...any),
+) (
+	func(context.Context, serviceauthz.Authority, string) error,
+	func(context.Context, serviceauthz.Authority, uint64, []string) error,
+) {
 	var mu sync.Mutex
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	}}
 	client := &http.Client{Transport: transport, Timeout: 2 * time.Minute}
-	return func(ctx context.Context, principal serviceauthz.Authority, text string) error {
+
+	dropTableCleanup := func(ctx context.Context, tableName, text string) {
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancelCleanup()
+		request, requestErr := http.NewRequestWithContext(cleanupCtx, http.MethodPost, "http://dev/drop-table", strings.NewReader(text))
+		if requestErr != nil {
+			fmt.Fprintf(os.Stderr, "committed DROP TABLE cleanup deferred table=%q: %v\n", tableName, requestErr)
+			return
+		}
+		response, requestErr := client.Do(request)
+		if requestErr != nil {
+			fmt.Fprintf(os.Stderr, "committed DROP TABLE cleanup deferred table=%q: %v\n", tableName, requestErr)
+			return
+		}
+		defer response.Body.Close()
+		raw, readErr := io.ReadAll(io.LimitReader(response.Body, (4<<20)+1))
+		if readErr != nil {
+			fmt.Fprintf(os.Stderr, "committed DROP TABLE cleanup response unreadable table=%q: %v\n", tableName, readErr)
+			return
+		}
+		if response.StatusCode != http.StatusNoContent {
+			fmt.Fprintf(os.Stderr, "committed DROP TABLE cleanup deferred table=%q status=%s: %s\n",
+				tableName, response.Status, strings.TrimSpace(string(raw)))
+			return
+		}
+		if authority != nil {
+			if confirmErr := authority.ConfirmProvisionedTableRetirement(cleanupCtx, tableName); confirmErr != nil {
+				fmt.Fprintf(os.Stderr, "committed DROP TABLE cleanup confirmation deferred table=%q: %v\n",
+					tableName, confirmErr)
+			}
+		}
+	}
+
+	provisionCreateTable := func(ctx context.Context, text string, create *sqlast.CreateTableStmt) (*gateway.Snapshot, error) {
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://dev/create-table", strings.NewReader(text))
+		if err != nil {
+			return nil, err
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			return nil, err
+		}
+		defer response.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(response.Body, (4<<20)+1))
+		if err != nil {
+			return nil, err
+		}
+		if response.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("DDL provisioning failed: %s", strings.TrimSpace(string(raw)))
+		}
+		addition, source, err := openGatewayDDLProvision(raw)
+		if err != nil {
+			return nil, err
+		}
+		declarations := addition.ReplicatedTableDeclarations()
+		if len(declarations) != 1 || declarations[0].Table != create.Table {
+			return nil, gateway.ErrInvalidCatalog
+		}
+		if source != nil {
+			if registerSource == nil {
+				return nil, errGatewayHotSplitSourceRegistration
+			}
+			if err := registerSource(addition, *source); err != nil {
+				return nil, err
+			}
+		}
+		return addition, nil
+	}
+
+	runSingle := func(ctx context.Context, principal serviceauthz.Authority, text string) error {
 		var err error
 		if ctx, err = serviceauthz.WithAuthority(ctx, principal); err != nil {
 			return err
@@ -47,33 +129,7 @@ func newGatewayDevDDL(socket string, authority *gateway.ReplicatedCatalogAuthori
 			if err = schema.DropTable(ctx, tree.DropTable.Table, tree.DropTable.IfExists); err != nil {
 				return err
 			}
-			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancelCleanup()
-			request, requestErr := http.NewRequestWithContext(cleanupCtx, http.MethodPost, "http://dev/drop-table", strings.NewReader(text))
-			if requestErr != nil {
-				fmt.Fprintf(os.Stderr, "committed DROP TABLE cleanup deferred table=%q: %v\n", tree.DropTable.Table, requestErr)
-				return nil
-			}
-			response, requestErr := client.Do(request)
-			if requestErr != nil {
-				fmt.Fprintf(os.Stderr, "committed DROP TABLE cleanup deferred table=%q: %v\n", tree.DropTable.Table, requestErr)
-				return nil
-			}
-			defer response.Body.Close()
-			raw, readErr := io.ReadAll(io.LimitReader(response.Body, (4<<20)+1))
-			if readErr != nil {
-				fmt.Fprintf(os.Stderr, "committed DROP TABLE cleanup response unreadable table=%q: %v\n", tree.DropTable.Table, readErr)
-				return nil
-			}
-			if response.StatusCode != http.StatusNoContent {
-				fmt.Fprintf(os.Stderr, "committed DROP TABLE cleanup deferred table=%q status=%s: %s\n",
-					tree.DropTable.Table, response.Status, strings.TrimSpace(string(raw)))
-				return nil
-			}
-			if confirmErr := authority.ConfirmProvisionedTableRetirement(cleanupCtx, tree.DropTable.Table); confirmErr != nil {
-				fmt.Fprintf(os.Stderr, "committed DROP TABLE cleanup confirmation deferred table=%q: %v\n",
-					tree.DropTable.Table, confirmErr)
-			}
+			dropTableCleanup(ctx, tree.DropTable.Table, text)
 			return nil
 		}
 		if tree.CreateTable == nil {
@@ -102,37 +158,9 @@ func newGatewayDevDDL(socket string, authority *gateway.ReplicatedCatalogAuthori
 		if err := gateway.ValidateClusterCreateTableForeignKeys(current, tree.CreateTable); err != nil {
 			return err
 		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://dev/create-table", strings.NewReader(text))
+		addition, err := provisionCreateTable(ctx, text, tree.CreateTable)
 		if err != nil {
 			return err
-		}
-		response, err := client.Do(request)
-		if err != nil {
-			return err
-		}
-		defer response.Body.Close()
-		raw, err := io.ReadAll(io.LimitReader(response.Body, (4<<20)+1))
-		if err != nil {
-			return err
-		}
-		if response.StatusCode != http.StatusOK {
-			return fmt.Errorf("DDL provisioning failed: %s", strings.TrimSpace(string(raw)))
-		}
-		addition, source, err := openGatewayDDLProvision(raw)
-		if err != nil {
-			return err
-		}
-		declarations := addition.ReplicatedTableDeclarations()
-		if len(declarations) != 1 || declarations[0].Table != tree.CreateTable.Table {
-			return gateway.ErrInvalidCatalog
-		}
-		if source != nil {
-			if registerSource == nil {
-				return errGatewayHotSplitSourceRegistration
-			}
-			if err := registerSource(addition, *source); err != nil {
-				return err
-			}
 		}
 		if err := registerGatewayDevTable(ctx, func(ctx context.Context) error {
 			return authority.RegisterProvisionedTable(ctx, addition)
@@ -144,6 +172,151 @@ func newGatewayDevDDL(socket string, authority *gateway.ReplicatedCatalogAuthori
 		}
 		return refreshDirectory(ctx)
 	}
+
+	runBatch := func(ctx context.Context, principal serviceauthz.Authority, expectedCatalogGen uint64, statements []string) error {
+		var err error
+		if ctx, err = serviceauthz.WithAuthority(ctx, principal); err != nil {
+			return err
+		}
+		effective, _, err := gateway.CoalesceClusterDDLBatch(statements)
+		if err != nil {
+			return err
+		}
+		if len(effective) == 0 {
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+
+		// Preflight catalog-generation CAS conflict check before executing any step.
+		if expectedCatalogGen != 0 && authority != nil {
+			current, readErr := authority.Read(ctx)
+			if readErr != nil {
+				return readErr
+			}
+			if current.Generation() != expectedCatalogGen {
+				return fmt.Errorf("%w: catalog generation advanced from %d to %d", sqldriver.ErrTransactionConflict, expectedCatalogGen, current.Generation())
+			}
+		}
+
+		parsed := make([]*sqlast.Statement, len(effective))
+		for i, text := range effective {
+			tree, pErr := sqlast.ParseStatement(text)
+			if pErr != nil {
+				return pErr
+			}
+			parsed[i] = tree
+		}
+
+		var createdTables []string
+		compensate := func() {
+			if len(createdTables) == 0 || schema == nil {
+				return
+			}
+			compCtx, cancelComp := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancelComp()
+			for i := len(createdTables) - 1; i >= 0; i-- {
+				tbl := createdTables[i]
+				dropSQL := `DROP TABLE IF EXISTS "` + strings.ReplaceAll(tbl, `"`, `""`) + `"`
+				if dropErr := schema.DropTable(compCtx, tbl, true); dropErr == nil {
+					dropTableCleanup(compCtx, tbl, dropSQL)
+				}
+			}
+		}
+
+		for i := 0; i < len(effective); {
+			tree := parsed[i]
+			if tree.CreateTable != nil {
+				// Group consecutive CREATE TABLE statements into ONE atomic
+				// RegisterProvisionedTableBatch catalog publication!
+				j := i
+				for j < len(effective) && parsed[j].CreateTable != nil {
+					j++
+				}
+				current, readErr := authority.Read(ctx)
+				if readErr != nil {
+					compensate()
+					return readErr
+				}
+				var additions []*gateway.Snapshot
+				var batchNames []string
+				for k := i; k < j; k++ {
+					ct := parsed[k].CreateTable
+					if _, exists := current.Placement(ct.Table); exists {
+						if ct.IfNotExists {
+							continue
+						}
+						compensate()
+						return fmt.Errorf("%w: %s", sqldriver.ErrTableExists, ct.Table)
+					}
+					if err := gateway.ValidateClusterCreateTableForeignKeys(current, ct); err != nil {
+						compensate()
+						return err
+					}
+					addition, provErr := provisionCreateTable(ctx, effective[k], ct)
+					if provErr != nil {
+						compensate()
+						return provErr
+					}
+					additions = append(additions, addition)
+					batchNames = append(batchNames, ct.Table)
+				}
+				if len(additions) > 0 {
+					stepExpectedGen := uint64(0)
+					if i == 0 {
+						stepExpectedGen = expectedCatalogGen
+					}
+					if regErr := registerGatewayDevTable(ctx, func(ctx context.Context) error {
+						return authority.RegisterProvisionedTableBatch(ctx, stepExpectedGen, additions)
+					}, loggers...); regErr != nil {
+						compensate()
+						return regErr
+					}
+					createdTables = append(createdTables, batchNames...)
+				}
+				if refreshDirectory != nil {
+					if refErr := refreshDirectory(ctx); refErr != nil {
+						compensate()
+						return refErr
+					}
+				}
+				i = j
+				continue
+			}
+
+			if tree.DropTable != nil {
+				if schema == nil {
+					compensate()
+					return sqlast.NewFeatureNotSupportedError(effective[i], 0, "distributed table retirement is unavailable")
+				}
+				if err := schema.DropTable(ctx, tree.DropTable.Table, tree.DropTable.IfExists); err != nil {
+					compensate()
+					return err
+				}
+				dropTableCleanup(ctx, tree.DropTable.Table, effective[i])
+				i++
+				continue
+			}
+
+			if schema == nil {
+				compensate()
+				return sqlast.NewFeatureNotSupportedError(effective[i], 0, "distributed schema rollout is unavailable")
+			}
+			if err := schema.Execute(ctx, effective[i]); err != nil {
+				compensate()
+				return err
+			}
+			i++
+		}
+		if refreshDirectory != nil {
+			return refreshDirectory(ctx)
+		}
+		return nil
+	}
+
+	return runSingle, runBatch
 }
 
 // openGatewayDDLProvision selects the explicit bundle grammar when the

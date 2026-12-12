@@ -772,6 +772,7 @@ func (d *database) createTableLockedContext(
 	}
 	candidate := &table{
 		meta: meta, schema: definition.Schema, primary: primary, primaries: tablePrimaries,
+		schemaRev: d.nextTableSchemaRevLocked(),
 	}
 	if err := candidate.initColumnarLayout(); err != nil {
 		return nil, err
@@ -1058,6 +1059,7 @@ func (d *database) createIndexContext(
 	// The durable index publication is already visible through snapshots of
 	// this exact table object, even if refreshing or persisting its SQL mirror
 	// fails below.
+	t.schemaRev = d.nextTableSchemaRevLocked()
 	d.advanceLayoutEpochLocked()
 	if _, syncErr := syncTableIndexMeta(t); syncErr != nil {
 		d.catalogWritePending = true
@@ -1142,6 +1144,7 @@ func (d *database) createUniqueIndexMaterializedLockedContext(
 			durable.ErrCommitOutcomeUnknown, syncErr,
 		)
 	}
+	t.schemaRev = d.nextTableSchemaRevLocked()
 	d.advanceLayoutEpochLocked()
 	published, persistErr := d.persistCatalogLocked()
 	if persistErr != nil {
@@ -1228,6 +1231,7 @@ func (d *database) createIndexLockedContext(
 		}
 		return nil, err
 	}
+	t.schemaRev = d.nextTableSchemaRevLocked()
 	d.advanceLayoutEpochLocked()
 	return result{}, nil
 }

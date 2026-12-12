@@ -235,6 +235,7 @@ func (c *dbConnector) Connect(ctx context.Context) (sqldriver.Conn, error) {
 		}},
 		seqSession: connSeqSession{db: c.db},
 	}
+	cn.seqSession.conn = cn
 	cn.exec.Options.Sequences = &cn.seqSession
 	return cn, nil
 }
@@ -756,6 +757,10 @@ func (c *conn) prepareContextMode(
 					if strings.HasPrefix(name, "pg_catalog.") {
 						return true
 					}
+					if c.tx != nil && c.tx.ddl != nil {
+						_, shadowed := c.tx.shadowTableLocked(name)
+						return !shadowed
+					}
 					_, shadowed := c.db.tables[name]
 					return !shadowed
 				}
@@ -782,7 +787,9 @@ func (c *conn) prepareContextMode(
 					}
 					var t *table
 					if c.tx != nil {
-						if layout, exists := c.tx.tableLayoutAtBegin(
+						if c.tx.ddl != nil {
+							t, _ = c.tx.shadowTableLocked(s.query.Collection())
+						} else if layout, exists := c.tx.tableLayoutAtBegin(
 							s.query.Collection(),
 						); exists {
 							t = layout.incarnation

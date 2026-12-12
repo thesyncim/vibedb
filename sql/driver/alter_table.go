@@ -296,6 +296,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 					if _, err := d.persistCatalogLocked(); err != nil {
 						return err
 					}
+					t.schemaRev = d.nextTableSchemaRevLocked()
 					d.advanceLayoutEpochLocked()
 					return nil
 				}
@@ -318,6 +319,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 					if _, err := d.persistCatalogLocked(); err != nil {
 						return err
 					}
+					t.schemaRev = d.nextTableSchemaRevLocked()
 					d.advanceLayoutEpochLocked()
 					return nil
 				}
@@ -347,6 +349,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 				}
 				return pErr
 			}
+			t.schemaRev = d.nextTableSchemaRevLocked()
 			d.advanceLayoutEpochLocked()
 			return nil
 		}
@@ -356,6 +359,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			if _, err := d.persistCatalogLocked(); err != nil {
 				return err
 			}
+			t.schemaRev = d.nextTableSchemaRevLocked()
 			d.advanceLayoutEpochLocked()
 		}
 		return nil
@@ -386,6 +390,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 				}
 				return pErr
 			}
+			t.schemaRev = d.nextTableSchemaRevLocked()
 			d.advanceLayoutEpochLocked()
 			return nil
 		}
@@ -398,10 +403,12 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 					t.meta.CheckNames = prevNames
 					t.meta.invalidateCompiledConstraints()
 				} else {
+					t.schemaRev = d.nextTableSchemaRevLocked()
 					d.advanceLayoutEpochLocked()
 				}
 				return pErr
 			}
+			t.schemaRev = d.nextTableSchemaRevLocked()
 			d.advanceLayoutEpochLocked()
 			return nil
 		}
@@ -430,6 +437,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 					}
 					return pErr
 				}
+				t.schemaRev = d.nextTableSchemaRevLocked()
 				d.advanceLayoutEpochLocked()
 				return nil
 			}
@@ -441,10 +449,12 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 					t.meta.CheckNames = prevNames
 					t.meta.invalidateCompiledConstraints()
 				} else {
+					t.schemaRev = d.nextTableSchemaRevLocked()
 					d.advanceLayoutEpochLocked()
 				}
 				return pErr
 			}
+			t.schemaRev = d.nextTableSchemaRevLocked()
 			d.advanceLayoutEpochLocked()
 			return nil
 		}
@@ -488,6 +498,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if grantsChanged {
 			d.publishRBACSnapshotLocked()
 		}
+		t.schemaRev = d.nextTableSchemaRevLocked()
 		d.advanceLayoutEpochLocked()
 		return nil
 	default:

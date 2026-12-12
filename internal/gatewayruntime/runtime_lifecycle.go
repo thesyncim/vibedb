@@ -137,6 +137,7 @@ func (runtime *Runtime) runServe() {
 			StatsStore:                      statsStore,
 			NotificationBus:                 notifyBus,
 			RBACStore:                       rbacStore,
+			DDLBatch:                        runtime.pgDDLBatch,
 		}, runtime.exec, runtime.config.InternalAuthority, writer.Write, logf, runtime.frontend, runtime.pgDDL)
 		if err != nil {
 			if owned := runtime.notifyBus.Swap(nil); owned != nil {

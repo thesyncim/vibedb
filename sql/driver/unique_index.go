@@ -459,9 +459,105 @@ func validateTransactionUniqueStatement(
 	if len(postimages) == 0 {
 		return nil
 	}
-	return validateUniquePostimages(
-		ctx, state.uniqueIndexes, state.snapshot, postimages, affected,
-	)
+	snap := state.snapshot
+	if state.truncated {
+		snap = nil
+	}
+	if snap == nil {
+		return validateUniquePostimages(
+			ctx, state.uniqueIndexes, nil, postimages, affected,
+		)
+	}
+	// Partition unique indexes into those physically present in snap and those
+	// staged by transactional CREATE UNIQUE INDEX (not yet built in snap).
+	snapInfos := snap.AppendIndexes(nil)
+	inSnap := make(map[string]struct{}, len(snapInfos))
+	for _, info := range snapInfos {
+		inSnap[info.Name] = struct{}{}
+	}
+	var backed, stagedOnly []indexMeta
+	for _, idx := range state.uniqueIndexes {
+		if _, ok := inSnap[idx.Name]; ok {
+			backed = append(backed, idx)
+		} else {
+			stagedOnly = append(stagedOnly, idx)
+		}
+	}
+	if len(backed) > 0 {
+		if err := validateUniquePostimages(ctx, backed, snap, postimages, affected); err != nil {
+			return err
+		}
+	}
+	if len(stagedOnly) > 0 {
+		if err := validateStagedUniqueIndexesAgainstSnapshot(ctx, state, stagedOnly, snap, postimages, affected); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateStagedUniqueIndexesAgainstSnapshot(
+	ctx context.Context,
+	state *txTable,
+	indexes []indexMeta,
+	snap *durable.Snapshot,
+	postimages []seedDocument,
+	affectedKeys []string,
+) error {
+	compiled, err := compileUniqueIndexes(indexes)
+	if err != nil {
+		return err
+	}
+	if len(compiled) == 0 {
+		return nil
+	}
+	affected := make(map[string]struct{}, len(affectedKeys))
+	for _, k := range affectedKeys {
+		affected[k] = struct{}{}
+	}
+	var tupleBuf [128]byte
+	for _, idx := range compiled {
+		seen := make(map[string]string, len(postimages))
+		for i := range postimages {
+			tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], postimages[i].document, idx)
+			if err != nil {
+				return err
+			}
+			if !present {
+				continue
+			}
+			ts := string(tuple)
+			if prevKey, dup := seen[ts]; dup && prevKey != postimages[i].key {
+				return uniqueConstraintError(idx.name, postimages[i].key)
+			}
+			seen[ts] = postimages[i].key
+		}
+		if snap == nil || len(seen) == 0 {
+			continue
+		}
+		if err := rangeTableSnapshotRaw(state.incarnation, snap, state.limits.MaxKeyBytes, func(key, doc []byte) error {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+			if _, shadowed := affected[string(key)]; shadowed {
+				return nil
+			}
+			tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], doc, idx)
+			if err != nil {
+				return err
+			}
+			if !present {
+				return nil
+			}
+			if conflictKey, dup := seen[string(tuple)]; dup {
+				return uniqueConstraintError(idx.name, conflictKey)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateTransactionUniqueCommit(

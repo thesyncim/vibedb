@@ -106,6 +106,9 @@ type PostgreSQLBackend struct {
 	// DDL is a cold, coordinated schema operation. It must return success only
 	// after the serving catalog is durable; it is never a replica-local Exec.
 	DDL func(context.Context, serviceauthz.Authority, string) error
+	// DDLBatch executes an ordered transactional DDL batch serialized under the
+	// DDL owner lock with catalog-generation CAS conflict detection (40001).
+	DDLBatch func(ctx context.Context, actor serviceauthz.Authority, expectedCatalogGen uint64, statements []string) error
 	// ViewStore optionally persists CREATE VIEW / DROP VIEW definitions durably
 	// (e.g. a crash-safe file or replicated catalog store) across gateway restarts.
 	ViewStore DistributedViewStore
@@ -253,6 +256,8 @@ type postgresSession struct {
 	txReadOnly          bool
 	savepoints          []postgresSavepoint
 	distTx              *DistributedTxSession
+	txDDL               *sessionDDLState
+	ddlSavepoints       []sessionDDLSavepoint
 	seqSession          *clusterSequenceSession
 	tempSession         *driver.Session
 	tempSavepointNames  []string
@@ -485,6 +490,8 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 		s.txReadOnly = options.ReadOnly
 		s.txWrites = s.txWrites[:0]
 		s.savepoints = s.savepoints[:0]
+		s.txDDL = nil
+		s.ddlSavepoints = s.ddlSavepoints[:0]
 		if err := s.beginTempTx(ctx, options); err != nil {
 			_ = dtx.Rollback(ctx)
 			s.distTx = nil
@@ -499,6 +506,8 @@ func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) e
 	s.txReadOnly = options.ReadOnly
 	s.txWrites = s.txWrites[:0]
 	s.savepoints = s.savepoints[:0]
+	s.txDDL = nil
+	s.ddlSavepoints = s.ddlSavepoints[:0]
 	if err := s.beginTempTx(ctx, options); err != nil {
 		return err
 	}
@@ -509,6 +518,9 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 	if s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed
 	}
+	txDDL := s.txDDL
+	s.txDDL = nil
+	s.ddlSavepoints = nil
 	if s.distTx != nil {
 		dtx := s.distTx
 		s.distTx = nil
@@ -535,6 +547,15 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 			err = s.statementError(err)
 			s.endStatement()
 		}()
+		if txDDL != nil {
+			err = s.commitTxDDL(stmtCtx, txDDL, dtx, nil)
+			if err != nil {
+				s.rollbackTempTx(ctx)
+			} else {
+				s.commitTempTx(ctx)
+			}
+			return err
+		}
 		_, err = dtx.Commit(stmtCtx)
 		if err != nil {
 			// Ensure an early ctx.Err() return from Commit cannot strand an
@@ -556,7 +577,7 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 		s.rollbackTempTx(ctx)
 		return driver.ErrTransactionFailed
 	}
-	if len(pending) == 0 {
+	if txDDL == nil && len(pending) == 0 {
 		s.commitTempTx(ctx)
 		return nil
 	}
@@ -569,6 +590,15 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 		err = s.statementError(err)
 		s.endStatement()
 	}()
+	if txDDL != nil {
+		err = s.commitTxDDL(stmtCtx, txDDL, nil, pending)
+		if err != nil {
+			s.rollbackTempTx(ctx)
+		} else {
+			s.commitTempTx(ctx)
+		}
+		return err
+	}
 	// A block's buffered writes are sent at COMMIT, several requests for one
 	// block, so no failure proves the block applied nothing: an unavailable
 	// group here is an unknown outcome.
@@ -603,6 +633,8 @@ func (s *postgresSession) Rollback(ctx context.Context) error {
 	if s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed
 	}
+	s.txDDL = nil
+	s.ddlSavepoints = nil
 	if s.distTx != nil {
 		dtx := s.distTx
 		s.distTx = nil
@@ -640,7 +672,14 @@ func (s *postgresSession) Savepoint(ctx context.Context, name string) error {
 		if err := s.distTx.Savepoint(name); err != nil {
 			return err
 		}
-		return s.savepointTempTx(ctx, name)
+		if err := s.savepointTempTx(ctx, name); err != nil {
+			return err
+		}
+		s.ddlSavepoints = append(s.ddlSavepoints, sessionDDLSavepoint{
+			name:  name,
+			state: s.txDDL.clone(),
+		})
+		return nil
 	}
 	if len(s.savepoints) >= maxPostgresSavepoints {
 		return driver.ErrTooManySavepoints
@@ -649,7 +688,15 @@ func (s *postgresSession) Savepoint(ctx context.Context, name string) error {
 		name:       name,
 		writeCount: len(s.txWrites),
 	})
-	return s.savepointTempTx(ctx, name)
+	if err := s.savepointTempTx(ctx, name); err != nil {
+		s.savepoints = s.savepoints[:len(s.savepoints)-1]
+		return err
+	}
+	s.ddlSavepoints = append(s.ddlSavepoints, sessionDDLSavepoint{
+		name:  name,
+		state: s.txDDL.clone(),
+	})
+	return nil
 }
 func (s *postgresSession) ReleaseSavepoint(ctx context.Context, name string) error {
 	if s.state == driver.SessionClosed {
@@ -669,12 +716,24 @@ func (s *postgresSession) ReleaseSavepoint(ctx context.Context, name string) err
 			return err
 		}
 		s.releaseSavepointTempTx(ctx, name)
+		for i := len(s.ddlSavepoints) - 1; i >= 0; i-- {
+			if s.ddlSavepoints[i].name == name {
+				s.ddlSavepoints = s.ddlSavepoints[:i]
+				break
+			}
+		}
 		return nil
 	}
 	for i := len(s.savepoints) - 1; i >= 0; i-- {
 		if s.savepoints[i].name == name {
 			s.savepoints = s.savepoints[:i]
 			s.releaseSavepointTempTx(ctx, name)
+			for j := len(s.ddlSavepoints) - 1; j >= 0; j-- {
+				if s.ddlSavepoints[j].name == name {
+					s.ddlSavepoints = s.ddlSavepoints[:j]
+					break
+				}
+			}
 			return nil
 		}
 	}
@@ -687,11 +746,24 @@ func (s *postgresSession) RollbackTo(ctx context.Context, name string) error {
 	if s.state != driver.SessionInTransaction && s.state != driver.SessionFailedTransaction {
 		return driver.ErrNoTransaction
 	}
+	restoreDDL := func() {
+		for j := len(s.ddlSavepoints) - 1; j >= 0; j-- {
+			if s.ddlSavepoints[j].name == name {
+				s.txDDL = s.ddlSavepoints[j].state.clone()
+				if s.txDDL != nil {
+					s.txDDL.epoch++
+				}
+				s.ddlSavepoints = s.ddlSavepoints[:j+1]
+				return
+			}
+		}
+	}
 	if s.distTx != nil {
 		if err := s.distTx.RollbackTo(name); err != nil {
 			return err
 		}
 		s.rollbackToTempTx(ctx, name)
+		restoreDDL()
 		s.state = driver.SessionInTransaction
 		return nil
 	}
@@ -700,6 +772,7 @@ func (s *postgresSession) RollbackTo(ctx context.Context, name string) error {
 			s.txWrites = s.txWrites[:s.savepoints[i].writeCount]
 			s.savepoints = s.savepoints[:i+1]
 			s.rollbackToTempTx(ctx, name)
+			restoreDDL()
 			s.state = driver.SessionInTransaction
 			return nil
 		}
@@ -708,6 +781,8 @@ func (s *postgresSession) RollbackTo(ctx context.Context, name string) error {
 }
 func (s *postgresSession) Close() error {
 	s.Cancel()
+	s.txDDL = nil
+	s.ddlSavepoints = nil
 	if s.stmtCtx != nil {
 		s.stmtCtx.close()
 	}
@@ -750,7 +825,7 @@ func (s *postgresSession) takeCachedRead(
 	text string,
 	parameterTypes []driver.ParamType,
 ) *postgresStatement {
-	if s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
+	if s.txDDL != nil || s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
 		return nil
 	}
 	snapshot := s.backend.Executor.catalog.Current()
@@ -794,8 +869,8 @@ func (s *postgresSession) takeCachedRead(
 }
 
 func (s *postgresSession) retainRead(statement *postgresStatement) bool {
-	if s == nil || s.state == driver.SessionClosed || statement == nil ||
-		statement.compiled == nil || statement.local || len(statement.virtualCatalogDeps) != 0 ||
+	if s == nil || s.txDDL != nil || s.state == driver.SessionClosed || statement == nil ||
+		statement.compiled == nil || statement.local || statement.txDDLLocal || len(statement.virtualCatalogDeps) != 0 ||
 		len(statement.compiled.SQL()) > maxPostgresReadCacheSQLBytes ||
 		statement.compiled.NumParams() > maxPostgresReadCacheParameters {
 		return false
@@ -833,6 +908,9 @@ func (s *postgresSession) Tables(ctx context.Context) ([]driver.TableInfo, error
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if s.txDDL != nil {
+		return s.mergeTempTableInfos(ctx, s.txDDL.tableInfos()), nil
+	}
 	snapshot := s.backend.Executor.catalog.Current()
 	if snapshot == nil {
 		return nil, ErrNoCatalog
@@ -858,6 +936,9 @@ func (s *postgresSession) CatalogEpoch() uint64 {
 	viewGen := s.backend.viewRegistry().currentGeneration()
 	tempGen := s.tempCatalogEpoch()
 	epoch := (catGen+1)*0x9e3779b97f4a7c15 ^ ((viewGen + 1) * 0xbf58476d1ce4e5b9) ^ ((tempGen + 1) * 0x94d049bb133111eb)
+	if s.txDDL != nil {
+		epoch ^= (s.txDDL.epoch + 1) * 0x517cc1b727220a95
+	}
 	if epoch == 0 {
 		epoch = 1
 	}
@@ -964,7 +1045,20 @@ func (s *postgresSession) prepare(
 		return nil, err
 	}
 	var viewGeneration uint64
-	if s.backend != nil {
+	if s.txDDL != nil {
+		expanded, changed, expErr := s.txDDL.expandViews(text, parsed.Select)
+		if expErr != nil {
+			return nil, expErr
+		}
+		if changed {
+			var expandedParsed sqlast.Statement
+			var expandedParser sqlast.Parser
+			if parseErr := expandedParser.ParseStatement(&expandedParsed, expanded); parseErr == nil && expandedParsed.Kind == sqlast.KindSelect {
+				text = expanded
+				parsed = expandedParsed
+			}
+		}
+	} else if s.backend != nil {
 		reg := s.backend.viewRegistry()
 		viewGeneration = reg.currentGeneration()
 		expanded, changed, expErr := reg.expandViewAndMatViewSQL(text, parsed.Select)
@@ -993,6 +1087,24 @@ func (s *postgresSession) prepare(
 		return nil, err
 	}
 	local := !coordinatorHasPhysicalReferences(tree)
+	if !local && s.txDDL != nil {
+		if _, localNeeded, ddlErr := s.txDDLQueryTables(tree); ddlErr != nil {
+			compiled.Release()
+			return nil, ddlErr
+		} else if localNeeded {
+			statement := &postgresStatement{
+				session:    s,
+				compiled:   compiled,
+				tree:       tree,
+				txDDLLocal: true,
+				explain:    parsed.Explain,
+				analyze:    parsed.Analyze,
+				paramTypes: postgresSelectParameterTypes(compiled),
+			}
+			s.statements[statement] = struct{}{}
+			return statement, nil
+		}
+	}
 	var catalogGeneration uint64
 	var statsEpoch uint64
 	var execution preparedQueryExecution
@@ -1178,6 +1290,7 @@ type postgresStatement struct {
 	compiled           *query.Statement
 	tree               *sqlast.SelectStmt
 	local              bool
+	txDDLLocal         bool
 	virtualCatalogDeps []string
 	explain            bool
 	analyze            bool
@@ -1227,7 +1340,8 @@ func (p *postgresStatement) ParamTypeTargetDefault(i int) bool {
 		p.compiled.ParameterTypeTargetDefault(i)
 }
 func (p *postgresStatement) ReusableForParse() bool {
-	if p == nil || p.session == nil || p.compiled == nil || p.local ||
+	if p == nil || p.session == nil || p.compiled == nil || p.local || p.txDDLLocal ||
+		p.session.txDDL != nil ||
 		p.session.state == driver.SessionClosed ||
 		p.session.state == driver.SessionFailedTransaction {
 		return false
@@ -1313,6 +1427,12 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		err = s.statementError(err)
 		s.endStatement()
 	}()
+	if p.txDDLLocal {
+		if s.txDDL == nil {
+			return driver.ErrTransactionFailed
+		}
+		return s.queryTxDDLLocalInto(ctx, p, args, rows)
+	}
 	if len(p.virtualCatalogDeps) != 0 {
 		tables, tErr := s.Tables(ctx)
 		if tErr != nil {

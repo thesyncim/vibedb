@@ -273,7 +273,7 @@ func (c *conn) materializeTransactionJoinSource(
 					dependency.name, dependency.pos, true,
 				)
 			}
-			if state.snapshot != nil {
+			if state.snapshot != nil && !state.truncated {
 				if state.incarnation.isColumnar() {
 					if err := scanColumnarSnapshotDocs(state.snapshot, func(document []byte) error {
 						if err := ctx.Err(); err != nil {

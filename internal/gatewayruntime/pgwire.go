@@ -61,6 +61,7 @@ type PGEndpointOptions struct {
 	StatsStore                      gateway.DistributedStatisticsStore
 	NotificationBus                 pgwire.NotificationBroker
 	RBACStore                       sqldriver.RBACStore
+	DDLBatch                        func(context.Context, serviceauthz.Authority, uint64, []string) error
 }
 
 func validatePGEndpointOptions(opts PGEndpointOptions) error {
@@ -150,6 +151,7 @@ func startGatewayPostgreSQLWithOptions(
 	backend := &gateway.PostgreSQLBackend{
 		Executor:        executor,
 		Write:           write,
+		DDLBatch:        opts.DDLBatch,
 		DistributedTxn:  opts.DistributedTxn,
 		ViewStore:       opts.ViewStore,
 		StatsStore:      opts.StatsStore,

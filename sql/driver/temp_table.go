@@ -1163,7 +1163,7 @@ func (c *conn) buildMixedStoreDB(
 			if err != nil {
 				return nil, err
 			}
-			if state.snapshot != nil {
+			if state.snapshot != nil && !state.truncated {
 				if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
 					if _, shadowed := state.pending[string(key)]; shadowed {
 						return nil

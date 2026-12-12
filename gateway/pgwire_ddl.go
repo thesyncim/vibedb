@@ -41,7 +41,23 @@ func ValidateClusterDDL(text string, statement *sqlast.Statement) error {
 func (s *postgresSession) rejectExistingColumn(statement *sqlast.Statement) error {
 	if statement == nil || statement.Kind != sqlast.KindAlterTable || statement.AlterTable == nil ||
 		statement.AlterTable.Action != sqlast.AlterAddColumn || statement.AlterTable.IfNotExists ||
-		statement.AlterTable.Column.Path == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
+		statement.AlterTable.Column.Path == nil {
+		return nil
+	}
+	path := string(statement.AlterTable.Column.Path.AppendPointer(nil))
+	if s.txDDL != nil {
+		info, ok := s.txDDL.shadowTables[statement.AlterTable.Table]
+		if !ok {
+			return nil
+		}
+		for _, column := range info.Columns {
+			if column.Path == path {
+				return fmt.Errorf("%w: %q", driver.ErrColumnExists, statement.AlterTable.Column.Path.Spec())
+			}
+		}
+		return nil
+	}
+	if s.backend.Executor == nil || s.backend.Executor.catalog == nil {
 		return nil
 	}
 	snapshot := s.backend.Executor.catalog.Current()
@@ -52,7 +68,6 @@ func (s *postgresSession) rejectExistingColumn(statement *sqlast.Statement) erro
 	if !ok {
 		return nil
 	}
-	path := string(statement.AlterTable.Column.Path.AppendPointer(nil))
 	for _, column := range info.Columns {
 		if column.Path == path {
 			return fmt.Errorf("%w: %q", driver.ErrColumnExists, statement.AlterTable.Column.Path.Spec())
@@ -77,12 +92,18 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 		return nil, err
 	}
 	if parsed.Kind == sqlast.KindCreateTable && parsed.CreateTable != nil {
-		var snap *Snapshot
-		if s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
-			snap = s.backend.Executor.catalog.Current()
-		}
-		if err := ValidateClusterCreateTableForeignKeys(snap, parsed.CreateTable); err != nil {
-			return nil, err
+		if s.txDDL != nil {
+			if err := validateShadowCreateTableForeignKeys(s.txDDL, parsed.CreateTable); err != nil {
+				return nil, err
+			}
+		} else {
+			var snap *Snapshot
+			if s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
+				snap = s.backend.Executor.catalog.Current()
+			}
+			if err := ValidateClusterCreateTableForeignKeys(snap, parsed.CreateTable); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := s.rejectExistingColumn(parsed); err != nil {
@@ -98,7 +119,7 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 		parsed.Kind == sqlast.KindDropSequence
 	isExtensionDDL := parsed.Kind == sqlast.KindCreateExtension ||
 		parsed.Kind == sqlast.KindDropExtension
-	if !isOrdinaryViewDDL && !isSequenceDDL && !isExtensionDDL && s.backend.DDL == nil {
+	if !isOrdinaryViewDDL && !isSequenceDDL && !isExtensionDDL && s.backend.DDL == nil && s.backend.DDLBatch == nil {
 		return nil, sqlast.NewFeatureNotSupportedError(text, 0, "coordinated SQL DDL is not configured for this endpoint")
 	}
 	p := &postgresDDLStatement{postgresWriteStatement: postgresWriteStatement{
@@ -120,6 +141,24 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (driver.Res
 	}
 	if s.state == driver.SessionFailedTransaction {
 		return driver.Result{}, driver.ErrTransactionFailed
+	}
+	if s.state == driver.SessionInTransaction {
+		if len(args) != 0 {
+			return driver.Result{}, ErrPlanParameters
+		}
+		if err := ctx.Err(); err != nil {
+			return driver.Result{}, err
+		}
+		if s.flag.Canceled() {
+			return driver.Result{}, query.ErrCanceled
+		}
+		if p.kind == sqlast.KindCreateExtension || p.kind == sqlast.KindDropExtension {
+			if s.txReadOnly || (s.distTx != nil && s.distTx.ReadOnly()) {
+				return driver.Result{}, fmt.Errorf("%w: cannot execute %s in a read-only transaction", driver.ErrReadOnlyTransaction, p.kind.String())
+			}
+			return driver.Result{}, driver.ErrDDLInTransaction
+		}
+		return s.execTransactionalDDL(ctx, p)
 	}
 	if s.state != driver.SessionIdle {
 		return driver.Result{}, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed schema changes require auto-commit mode")
@@ -278,14 +317,20 @@ func (s *postgresSession) validateDDLViewObjectType(parsed *sqlast.Statement) er
 	if parsed == nil || s == nil || s.backend == nil {
 		return nil
 	}
-	reg := s.backend.viewRegistry()
-	if !reg.hasAny() {
+	lookupView := func(name string) (driver.ViewInfo, bool) {
+		if s.txDDL != nil {
+			info, ok := s.txDDL.shadowViews[name]
+			return info, ok
+		}
+		return s.backend.viewRegistry().lookupRelation(name)
+	}
+	if s.txDDL == nil && !s.backend.viewRegistry().hasAny() {
 		return nil
 	}
 	switch parsed.Kind {
 	case sqlast.KindDropTable:
 		if parsed.DropTable != nil {
-			if info, ok := reg.lookupRelation(parsed.DropTable.Table); ok {
+			if info, ok := lookupView(parsed.DropTable.Table); ok {
 				if info.Materialized {
 					return fmt.Errorf("%w: %q is a materialized view, not a table", driver.ErrWrongObjectType, info.Name)
 				}
@@ -299,7 +344,7 @@ func (s *postgresSession) validateDDLViewObjectType(parsed *sqlast.Statement) er
 				tables = []string{parsed.Truncate.Table}
 			}
 			for _, tbl := range tables {
-				if info, ok := reg.lookupRelation(tbl); ok {
+				if info, ok := lookupView(tbl); ok {
 					if info.Materialized {
 						return fmt.Errorf("%w: cannot TRUNCATE materialized view %q", driver.ErrWrongObjectType, info.Name)
 					}
@@ -309,7 +354,7 @@ func (s *postgresSession) validateDDLViewObjectType(parsed *sqlast.Statement) er
 		}
 	case sqlast.KindAlterTable:
 		if parsed.AlterTable != nil {
-			if info, ok := reg.lookupRelation(parsed.AlterTable.Table); ok {
+			if info, ok := lookupView(parsed.AlterTable.Table); ok {
 				if info.Materialized {
 					return fmt.Errorf("%w: %q is a materialized view, not a table", driver.ErrWrongObjectType, info.Name)
 				}
@@ -318,19 +363,19 @@ func (s *postgresSession) validateDDLViewObjectType(parsed *sqlast.Statement) er
 		}
 	case sqlast.KindCreateIndex:
 		if parsed.CreateIndex != nil {
-			if info, ok := reg.lookupRelation(parsed.CreateIndex.Table); ok && !info.Materialized {
+			if info, ok := lookupView(parsed.CreateIndex.Table); ok && !info.Materialized {
 				return fmt.Errorf("%w: cannot create index on view %q", driver.ErrWrongObjectType, info.Name)
 			}
 		}
 	case sqlast.KindDropIndex:
 		if parsed.DropIndex != nil && parsed.DropIndex.HasTable {
-			if info, ok := reg.lookupRelation(parsed.DropIndex.Table); ok && !info.Materialized {
+			if info, ok := lookupView(parsed.DropIndex.Table); ok && !info.Materialized {
 				return fmt.Errorf("%w: %q is a view, not a table or materialized view", driver.ErrWrongObjectType, info.Name)
 			}
 		}
 	case sqlast.KindCreateTable:
 		if parsed.CreateTable != nil && !parsed.CreateTable.IfNotExists {
-			if reg.hasRelation(parsed.CreateTable.Table) {
+			if _, ok := lookupView(parsed.CreateTable.Table); ok {
 				return fmt.Errorf("%w: %q", driver.ErrTableExists, parsed.CreateTable.Table)
 			}
 		}
