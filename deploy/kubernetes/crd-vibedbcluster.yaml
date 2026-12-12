@@ -1,0 +1,276 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: vibedbclusters.vibedb.io
+  labels:
+    app.kubernetes.io/part-of: vibedb
+    app.kubernetes.io/managed-by: vibedb-operator
+spec:
+  group: vibedb.io
+  names:
+    kind: VibeDBCluster
+    listKind: VibeDBClusterList
+    plural: vibedbclusters
+    singular: vibedbcluster
+    shortNames:
+      - vdb
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Shards
+          type: integer
+          jsonPath: .status.readyShards
+        - name: Gateways
+          type: integer
+          jsonPath: .status.readyGateways
+        - name: Image
+          type: string
+          jsonPath: .status.currentImage
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: VibeDBCluster declares a managed, quorum-safe VibeDB distributed SQL cluster.
+          required:
+            - spec
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - image
+              properties:
+                image:
+                  type: string
+                  minLength: 1
+                  description: Container image reference for VibeDB shard, gateway, and maintenance containers.
+                paused:
+                  type: boolean
+                  default: false
+                  description: Pauses reconciliation when true without modifying running workloads.
+                shards:
+                  type: object
+                  properties:
+                    replicas:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      default: 3
+                      description: Desired Raft shard replicas. Production RF3 clusters require at least 3 replicas.
+                    storageSize:
+                      type: string
+                      default: 20Gi
+                      description: PersistentVolumeClaim storage size requested per shard pod.
+                    storageClassName:
+                      type: string
+                      description: Optional Kubernetes StorageClass name for shard PVCs.
+                    memoryBudgetBytes:
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      description: Optional explicit node memory budget in bytes passed to shard processes.
+                    allowUnsafeScaleBelowQuorum:
+                      type: boolean
+                      default: false
+                      description: Explicit override permitting shard replica counts below 3.
+                    manifestConfigMap:
+                      type: string
+                      description: Optional ConfigMap name containing shard bootstrap manifests.
+                    resources:
+                      type: object
+                      properties:
+                        requests:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        limits:
+                          type: object
+                          additionalProperties:
+                            type: string
+                gateways:
+                  type: object
+                  properties:
+                    replicas:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      default: 2
+                      description: Desired stateless VibeDB SQL gateway Deployment replicas.
+                    serviceType:
+                      type: string
+                      enum:
+                        - ClusterIP
+                        - NodePort
+                        - LoadBalancer
+                      default: ClusterIP
+                      description: Kubernetes Service type for exposing the gateway SQL endpoint.
+                    configMap:
+                      type: string
+                      description: Optional ConfigMap name containing gateway catalog and policy config.
+                    resources:
+                      type: object
+                      properties:
+                        requests:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        limits:
+                          type: object
+                          additionalProperties:
+                            type: string
+                tls:
+                  type: object
+                  properties:
+                    secretName:
+                      type: string
+                      description: Secret holding cluster mTLS certificates and keys.
+                    rotationInterval:
+                      type: string
+                      description: Go duration string specifying certificate rotation warning window (e.g. 720h).
+                backup:
+                  type: object
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: false
+                    schedule:
+                      type: string
+                      description: Five-field cron schedule for automated backups.
+                    repositoryURI:
+                      type: string
+                      description: Destination object store or archive URI (e.g. s3://bucket/prefix).
+                    retentionDays:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      default: 7
+                restore:
+                  type: object
+                  properties:
+                    backupURI:
+                      type: string
+                      description: Source backup URI for one-shot restore.
+                    pointInTime:
+                      type: string
+                      format: date-time
+                      description: Optional RFC3339 timestamp for point-in-time recovery.
+                    operationID:
+                      type: string
+                      description: Unique idempotency key for this restore operation.
+                    rootDir:
+                      type: string
+                      description: Optional canonical local destination root for RestoreGroup staging.
+                    templatePath:
+                      type: string
+                      description: Optional path to canonical restore-schema.vibejson.
+                    operationPath:
+                      type: string
+                      description: Optional path to authenticated binary restore operation.
+                    artifactPath:
+                      type: string
+                      description: Optional path to certified snapshot artifact.
+                    groupOrdinal:
+                      type: integer
+                      format: int64
+                      minimum: 0
+                upgradePolicy:
+                  type: object
+                  properties:
+                    maxUnavailable:
+                      type: integer
+                      format: int32
+                      minimum: 1
+                      default: 1
+                      description: Maximum shard pods rolled concurrently, strictly clamped by Raft quorum guard.
+                    drainTimeout:
+                      type: string
+                      default: 60s
+                      description: Go duration string bounding Raft leader transfer and node drain.
+                    verifyQuorumBeforeRoll:
+                      type: boolean
+                      default: true
+                      description: Refuses to delete or roll any shard pod unless Raft quorum is healthy.
+                    readinessTimeout:
+                      type: string
+                      default: 5m
+                      description: Go duration string bounding replacement pod readiness and Raft catch-up.
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                  enum:
+                    - Pending
+                    - Bootstrapping
+                    - Running
+                    - Upgrading
+                    - Scaling
+                    - Restoring
+                    - Degraded
+                observedGeneration:
+                  type: integer
+                  format: int64
+                readyShards:
+                  type: integer
+                  format: int32
+                readyGateways:
+                  type: integer
+                  format: int32
+                currentImage:
+                  type: string
+                activeVersion:
+                  type: string
+                lastBackupTime:
+                  type: string
+                  format: date-time
+                lastRestoreOperation:
+                  type: string
+                tlsSecretHash:
+                  type: string
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - type
+                      - status
+                    properties:
+                      type:
+                        type: string
+                        enum:
+                          - Ready
+                          - QuorumHealthy
+                          - Upgrading
+                          - BackupHealthy
+                          - TLSCertsValid
+                      status:
+                        type: string
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      reason:
+                        type: string
+                      message:
+                        type: string

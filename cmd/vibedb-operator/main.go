@@ -19,7 +19,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: vibedb-operator adopt-restore|bootstrap|render|prepare|prepare-gateway|restore-group|validate")
+		fmt.Fprintln(os.Stderr, "usage: vibedb-operator adopt-restore|bootstrap|reconcile|render|prepare|prepare-gateway|restore-group|validate")
 		os.Exit(2)
 	}
 	var err error
@@ -28,6 +28,8 @@ func main() {
 		err = adoptRestore(os.Args[2:])
 	case "bootstrap":
 		err = bootstrap(os.Args[2:])
+	case "reconcile":
+		err = reconcile(os.Args[2:])
 	case "render":
 		err = render(os.Args[2:])
 	case "prepare":
