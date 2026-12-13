@@ -222,6 +222,7 @@ SELECT pg_stat_statements_reset();
   the gateway's request deadline the statement is `40001`, never admitted.
   A statement whose own `statement_timeout` or cancellation fired
   keeps `57014`, except a write that may have applied, which is `40003`.
+  A statement whose execution budget elapsed on a shard is `57014` as well.
 
 ## Parameters, results, and default bounds
 

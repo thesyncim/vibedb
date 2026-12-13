@@ -90,6 +90,21 @@ func TestResultLimitCarriesProgramLimitState(t *testing.T) {
 	}
 }
 
+// A statement whose execution budget elapsed on the shard is not an internal
+// error: clients see query_canceled, as for a PostgreSQL statement timeout.
+func TestShardDeadlineCarriesQueryCanceledState(t *testing.T) {
+	frame := shardError(shardservice.NewErrorResponse(shardservice.ErrorDeadlineExceeded,
+		"context deadline exceeded"))
+	if !errors.Is(frame, ErrShardDeadlineExceeded) || frame.SQLState() != "57014" {
+		t.Fatalf("shard deadline %v reports %q", frame, frame.SQLState())
+	}
+	var diagnostic interface{ SQLState() string }
+	wrapped := fmt.Errorf("shard right: %w", frame)
+	if !errors.As(wrapped, &diagnostic) || diagnostic.SQLState() != "57014" {
+		t.Fatalf("wrapped shard deadline %v does not carry 57014", wrapped)
+	}
+}
+
 // resourcePressureClient answers probes with the leader's state and every
 // data operation with one typed resource refusal.
 type resourcePressureClient struct {

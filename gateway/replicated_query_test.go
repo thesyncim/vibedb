@@ -22,6 +22,10 @@ type sqlRF3TestTransport struct {
 	queries     int
 	probes      int
 	noStateOnce bool
+	// goneOnQuery, when set, runs as the replica is about to answer a read and
+	// the read is then answered with the state-free Unavailable refusal, the
+	// answer of a replica whose read was canceled under it.
+	goneOnQuery func()
 	// admissionRefusals answers that many reads with a full read admission.
 	admissionRefusals int
 	fail              bool
@@ -61,6 +65,10 @@ func (c *sqlRF3TestTransport) DoReplicated(ctx context.Context, endpoint Replica
 	}
 	if c.noStateOnce {
 		c.noStateOnce = false
+		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal, Refusal: shardservice.ReplicatedRefusalUnavailable}, nil
+	}
+	if c.goneOnQuery != nil {
+		c.goneOnQuery()
 		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal, Refusal: shardservice.ReplicatedRefusalUnavailable}, nil
 	}
 	if c.admissionRefusals > 0 {
@@ -124,6 +132,41 @@ func TestRF3SQLRetriesNoStateUnavailableAfterRefreshingLeaderHint(t *testing.T) 
 	result, err = executor.Query(ctx, query)
 	if err != nil || result == nil || len(result.Rows) != 1 || client.queries != 2 || client.probes-primingProbes < 2 {
 		t.Fatalf("retry result=%+v err=%v queries=%d probes=%d priming=%d", result, err, client.queries, client.probes, primingProbes)
+	}
+}
+
+// A replica whose read is canceled under it answers with the state-free
+// Unavailable refusal, whoever canceled it. When it was the statement's own
+// caller, the statement reports that cancellation, not an unavailable group:
+// the refusal only sends the gateway back to its own context.
+func TestRF3SQLCallerCancelDuringAStateFreeRefusalReportsTheCancellation(t *testing.T) {
+	executor, client := newSQLRF3TestExecutor(t)
+	base, err := serviceauthz.WithAuthority(t.Context(), serviceauthz.Authority{
+		Node: [16]byte{0x71}, Generation: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := Query{SQL: `SELECT id FROM messages WHERE id = 'a'`, Class: ClassBatch}
+	if result, err := executor.Query(base, query); err != nil || result == nil || len(result.Rows) != 1 {
+		t.Fatalf("priming result=%+v err=%v", result, err)
+	}
+	ctx, cancel := context.WithCancel(base)
+	defer cancel()
+	answered := 0
+	client.goneOnQuery = func() {
+		answered++
+		cancel()
+	}
+	result, err := executor.Query(ctx, query)
+	if result != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("result=%+v err=%v, want the caller's cancellation", result, err)
+	}
+	if errors.Is(err, ErrReplicatedLeader) {
+		t.Fatalf("err=%v reports an unavailable group for a canceled statement", err)
+	}
+	if answered != 1 {
+		t.Fatalf("replica answered %d reads after the caller canceled, want 1", answered)
 	}
 }
 
