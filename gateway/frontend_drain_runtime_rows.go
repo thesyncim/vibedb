@@ -149,12 +149,25 @@ type FrontendDrainRuntimeRow struct {
 // read only the closed control-plane rows above and must return a complete
 // serving fence for each point. Implementations must use a quorum/linearizable
 // owner read; local applied bytes or a static gateway policy are insufficient.
+//
+// ReadFrontendDrainRuntimeRows fills dst[i] with keys[i]. Every row of one call
+// must come from one applied state under one serving fence, so a cross-row
+// invariant checked over one call's rows can only fail on committed bytes; a
+// concurrent commit lands entirely before or entirely after the call. Separate
+// calls carry no such guarantee. A single row is a one-key call.
 type FrontendDrainRuntimeCutRowReader interface {
 	ReadFrontendDrainRuntimeCatalogRoute(context.Context) (FrontendDrainRuntimeCatalogRoute, error)
-	ReadFrontendDrainRuntimeRow(context.Context, FrontendDrainRuntimeRowKey) (FrontendDrainRuntimeRow, error)
+	ReadFrontendDrainRuntimeRows(context.Context, []FrontendDrainRuntimeRowKey, []FrontendDrainRuntimeRow) error
 }
 
 var errFrontendDrainRuntimeRowsChanged = errors.New("gateway: canonical frontend drain source rows changed")
+
+// ErrFrontendDrainRuntimeRowsUnsettled reports that every bounded attempt of
+// ReadFrontendDrainRuntimeCutFromRows saw the canonical rows move underneath
+// it. That is concurrent catalog progress, not a judgment about committed
+// state: nothing was validated and found wrong, so it is never a catalog
+// conflict. A level-triggered caller reads again from a fresh probe.
+var ErrFrontendDrainRuntimeRowsUnsettled = errors.New("gateway: canonical frontend drain source rows did not settle")
 
 func servingFenceMatchesFrontendDrainRuntimeRoute(
 	row FrontendDrainRuntimeRow, route FrontendDrainRuntimeCatalogRoute,
@@ -173,18 +186,44 @@ func readFrontendDrainRuntimeRow(
 	ctx context.Context, reader FrontendDrainRuntimeCutRowReader,
 	key FrontendDrainRuntimeRowKey, route FrontendDrainRuntimeCatalogRoute,
 ) (FrontendDrainRuntimeRow, error) {
-	if ctx == nil || reader == nil || !key.valid() || !route.valid() {
-		return FrontendDrainRuntimeRow{}, ErrReplicatedCatalog
-	}
-	row, err := reader.ReadFrontendDrainRuntimeRow(ctx, key)
-	if err != nil {
+	var rows [1]FrontendDrainRuntimeRow
+	if err := readFrontendDrainRuntimeRows(ctx, reader, []FrontendDrainRuntimeRowKey{key}, route, rows[:]); err != nil {
 		return FrontendDrainRuntimeRow{}, err
 	}
-	if !servingFenceMatchesFrontendDrainRuntimeRoute(row, route) ||
-		(!row.Found && len(row.Value) != 0) || (row.Found && len(row.Value) == 0) {
-		return FrontendDrainRuntimeRow{}, errors.Join(ErrReplicatedCatalogConflict, errFrontendDrainRuntimeRowsChanged)
+	return rows[0], nil
+}
+
+// readFrontendDrainRuntimeRows reads keys through one reader call and checks
+// that the rows really share one owner cut. A row outside route, or rows that
+// disagree on fence or applied index, are a moved owner or a reader contract
+// breach; both are retried as changed rows rather than judged as catalog
+// state. Read errors are returned unchanged.
+func readFrontendDrainRuntimeRows(
+	ctx context.Context, reader FrontendDrainRuntimeCutRowReader,
+	keys []FrontendDrainRuntimeRowKey, route FrontendDrainRuntimeCatalogRoute,
+	dst []FrontendDrainRuntimeRow,
+) error {
+	if ctx == nil || reader == nil || len(keys) == 0 || len(dst) != len(keys) || !route.valid() {
+		return ErrReplicatedCatalog
 	}
-	return row, nil
+	for _, key := range keys {
+		if !key.valid() {
+			return ErrReplicatedCatalog
+		}
+	}
+	if err := reader.ReadFrontendDrainRuntimeRows(ctx, keys, dst); err != nil {
+		return err
+	}
+	for index := range dst {
+		row := dst[index]
+		if !servingFenceMatchesFrontendDrainRuntimeRoute(row, route) ||
+			(!row.Found && len(row.Value) != 0) || (row.Found && len(row.Value) == 0) ||
+			row.Applied != dst[0].Applied || !sameFrontendDrainRuntimeServingFence(row.Fence, dst[0].Fence) {
+			clear(dst)
+			return errors.Join(ErrReplicatedCatalogConflict, errFrontendDrainRuntimeRowsChanged)
+		}
+	}
+	return nil
 }
 
 func openFrontendDrainRuntimeNodeDirectory(raw []byte) (scalingNodeDirectory, []scalingNodeDirectoryEntry, error) {
@@ -219,48 +258,52 @@ func openFrontendDrainRuntimeCatalogHead(raw []byte) (*Snapshot, error) {
 	return snapshot, nil
 }
 
+// readFrontendDrainRuntimeCatalogProof reads head, genesis proof and head
+// witness in one reader call, so all three rows belong to one applied state.
+// A publication commits all three atomically, so a mismatch among rows of one
+// state is committed corruption and is returned as ErrReplicatedCatalogConflict.
+// A read error is returned unchanged and is never reclassified as a conflict.
 func readFrontendDrainRuntimeCatalogProof(
 	ctx context.Context, reader FrontendDrainRuntimeCutRowReader,
-	route FrontendDrainRuntimeCatalogRoute, head FrontendDrainRuntimeRow,
-) (*Snapshot, replication.Digest, error) {
+	route FrontendDrainRuntimeCatalogRoute,
+) (FrontendDrainRuntimeRow, *Snapshot, replication.Digest, error) {
+	keys := [3]FrontendDrainRuntimeRowKey{
+		{Kind: FrontendDrainRuntimeCatalogHeadRow},
+		{Kind: FrontendDrainRuntimeCatalogGenesisRow},
+		{Kind: FrontendDrainRuntimeCatalogWitnessRow},
+	}
+	var rows [3]FrontendDrainRuntimeRow
+	if err := readFrontendDrainRuntimeRows(ctx, reader, keys[:], route, rows[:]); err != nil {
+		return FrontendDrainRuntimeRow{}, nil, replication.Digest{}, err
+	}
+	head, genesis, witness := rows[0], rows[1], rows[2]
 	if !head.Found {
-		genesis, genesisErr := readFrontendDrainRuntimeRow(ctx, reader, FrontendDrainRuntimeRowKey{Kind: FrontendDrainRuntimeCatalogGenesisRow}, route)
-		if genesisErr != nil {
-			return nil, replication.Digest{}, genesisErr
-		}
-		witness, witnessErr := readFrontendDrainRuntimeRow(ctx, reader, FrontendDrainRuntimeRowKey{Kind: FrontendDrainRuntimeCatalogWitnessRow}, route)
-		if witnessErr != nil {
-			return nil, replication.Digest{}, witnessErr
-		}
 		if !genesis.Found && !witness.Found {
-			return nil, replication.Digest{}, ErrReplicatedCatalogMissing
+			return FrontendDrainRuntimeRow{}, nil, replication.Digest{}, ErrReplicatedCatalogMissing
 		}
-		return nil, replication.Digest{}, ErrReplicatedCatalogConflict
+		return FrontendDrainRuntimeRow{}, nil, replication.Digest{}, ErrReplicatedCatalogConflict
 	}
 	snapshot, err := openFrontendDrainRuntimeCatalogHead(head.Value)
 	if err != nil {
-		return nil, replication.Digest{}, err
+		return FrontendDrainRuntimeRow{}, nil, replication.Digest{}, err
 	}
-	genesis, err := readFrontendDrainRuntimeRow(ctx, reader, FrontendDrainRuntimeRowKey{Kind: FrontendDrainRuntimeCatalogGenesisRow}, route)
-	if err != nil || !genesis.Found {
-		return nil, replication.Digest{}, errors.Join(err, ErrReplicatedCatalogConflict)
+	if !genesis.Found {
+		return FrontendDrainRuntimeRow{}, nil, replication.Digest{}, ErrReplicatedCatalogConflict
 	}
 	genesisHead := []byte(nil)
 	if snapshot.Generation() == 1 {
 		genesisHead = head.Value
 	}
 	if err = validateReplicatedCatalogGenesis(genesis.Value, genesisHead); err != nil {
-		return nil, replication.Digest{}, ErrReplicatedCatalogConflict
+		return FrontendDrainRuntimeRow{}, nil, replication.Digest{}, errors.Join(err, ErrReplicatedCatalogConflict)
 	}
-	witness, err := readFrontendDrainRuntimeRow(ctx, reader, FrontendDrainRuntimeRowKey{Kind: FrontendDrainRuntimeCatalogWitnessRow}, route)
-	if err != nil || !witness.Found || validateReplicatedCatalogHeadWitness(witness.Value, snapshot.Generation(), head.Value) != nil {
-		return nil, replication.Digest{}, ErrReplicatedCatalogConflict
+	if !witness.Found {
+		return FrontendDrainRuntimeRow{}, nil, replication.Digest{}, ErrReplicatedCatalogConflict
 	}
-	if !sameFrontendDrainRuntimeServingFence(head.Fence, genesis.Fence) ||
-		!sameFrontendDrainRuntimeServingFence(head.Fence, witness.Fence) {
-		return nil, replication.Digest{}, errFrontendDrainRuntimeRowsChanged
+	if err = validateReplicatedCatalogHeadWitness(witness.Value, snapshot.Generation(), head.Value); err != nil {
+		return FrontendDrainRuntimeRow{}, nil, replication.Digest{}, errors.Join(err, ErrReplicatedCatalogConflict)
 	}
-	return snapshot, scalingDigest(head.Value), nil
+	return head, snapshot, scalingDigest(head.Value), nil
 }
 
 func readFrontendDrainRuntimeNodeCut(
@@ -389,15 +432,7 @@ func ReadFrontendDrainRuntimeCutFromRows(
 			}
 			return FrontendDrainRuntimeCut{}, fmt.Errorf("canonical rows node cut attempt %d route=%+v: %w", attempt+1, route, err)
 		}
-		head, err := readFrontendDrainRuntimeRow(ctx, reader, FrontendDrainRuntimeRowKey{Kind: FrontendDrainRuntimeCatalogHeadRow}, route)
-		if err != nil {
-			if errors.Is(err, errFrontendDrainRuntimeRowsChanged) {
-				lastRetry = fmt.Sprintf("attempt %d catalog head changed: %v", attempt+1, err)
-				continue
-			}
-			return FrontendDrainRuntimeCut{}, fmt.Errorf("canonical rows catalog head attempt %d route=%+v: %w", attempt+1, route, err)
-		}
-		catalog, headDigest, err := readFrontendDrainRuntimeCatalogProof(ctx, reader, route, head)
+		head, catalog, headDigest, err := readFrontendDrainRuntimeCatalogProof(ctx, reader, route)
 		if err != nil {
 			if errors.Is(err, errFrontendDrainRuntimeRowsChanged) {
 				lastRetry = fmt.Sprintf("attempt %d catalog proof changed: %v", attempt+1, err)
@@ -487,5 +522,5 @@ func ReadFrontendDrainRuntimeCutFromRows(
 	if lastRetry == "" {
 		lastRetry = "no coherent row epoch"
 	}
-	return FrontendDrainRuntimeCut{}, fmt.Errorf("canonical rows conflict after four attempts: %s: %w", lastRetry, ErrReplicatedCatalogConflict)
+	return FrontendDrainRuntimeCut{}, fmt.Errorf("canonical rows still moving after four attempts: %s: %w", lastRetry, ErrFrontendDrainRuntimeRowsUnsettled)
 }

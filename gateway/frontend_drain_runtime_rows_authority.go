@@ -3,19 +3,22 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
 // FrontendDrainRuntimeCatalogRowReader is the local canonical source used
 // during embedded-gateway recovery. It obtains the serving fence from the
-// catalog owner itself and admits each fixed control-plane point through the
-// linearizable read lane. It deliberately has no arbitrary relation or key
-// escape hatch.
+// catalog owner itself and reads each call's fixed control-plane points as one
+// linearizable point batch: one ReadIndex and one applied state of the owner's
+// machine. It deliberately has no arbitrary relation or key escape hatch.
 type FrontendDrainRuntimeCatalogRowReader struct {
 	owner   frontendDrainRuntimeCatalogOwner
 	group   FrontendDrainRuntimeCatalogRoute
@@ -27,7 +30,7 @@ type FrontendDrainRuntimeCatalogRowReader struct {
 // peer. Production construction uses *raftservice.ExecutionOwners.
 type frontendDrainRuntimeCatalogOwner interface {
 	Probe(context.Context, raftmember.GroupKey) (raftservice.ServingState, error)
-	ReadLinearizablePointInto(context.Context, raftservice.LinearizablePointReadRequest, *raftservice.LinearizablePointReadCut) error
+	ReadPointBatch(context.Context, raftservice.PointReadBatchRequest) (raftservice.PointReadBatchResult, raftservice.PointReadLease, error)
 }
 
 // NewFrontendDrainRuntimeCatalogRowReader binds one local ExecutionOwners
@@ -95,7 +98,8 @@ func (reader *FrontendDrainRuntimeCatalogRowReader) probe(
 		return raftservice.ServingState{}, FrontendDrainRuntimeCatalogRoute{}, fmt.Errorf("%w: catalog row owner member mismatch identity=%d status=%d", ErrReplicatedCatalogConflict, state.Identity.MemberID, state.Status.MemberID)
 	}
 	if state.Status.LeaderID != state.Identity.MemberID {
-		return raftservice.ServingState{}, FrontendDrainRuntimeCatalogRoute{}, fmt.Errorf("%w: catalog row owner is not leader identity=%d leader=%d term=%d", ErrReplicatedCatalogConflict, state.Identity.MemberID, state.Status.LeaderID, state.Status.Term)
+		// Leadership is transient owner state, not catalog corruption.
+		return raftservice.ServingState{}, FrontendDrainRuntimeCatalogRoute{}, fmt.Errorf("%w: catalog row owner is not leader identity=%d leader=%d term=%d", raftmodel.ErrNotLeader, state.Identity.MemberID, state.Status.LeaderID, state.Status.Term)
 	}
 	if !catalogCommandProgression(reader.command, fence.Command) {
 		return raftservice.ServingState{}, FrontendDrainRuntimeCatalogRoute{}, fmt.Errorf("%w: catalog row owner command regressed floor=%+v got=%+v", ErrReplicatedCatalogConflict, reader.command, fence.Command)
@@ -115,58 +119,80 @@ func (reader *FrontendDrainRuntimeCatalogRowReader) ReadFrontendDrainRuntimeCata
 	return route, err
 }
 
-// ReadFrontendDrainRuntimeRow reads one closed control-plane row under one
-// exact serving fence. The caller receives detached bytes only after the
-// point cut has passed its final authority check.
-func (reader *FrontendDrainRuntimeCatalogRowReader) ReadFrontendDrainRuntimeRow(
-	ctx context.Context, key FrontendDrainRuntimeRowKey,
-) (FrontendDrainRuntimeRow, error) {
-	if reader == nil || ctx == nil || !key.Valid() {
-		return FrontendDrainRuntimeRow{}, ErrReplicatedCatalog
+// ReadFrontendDrainRuntimeRows reads every key in one linearizable point
+// batch under one exact serving fence. The owner takes one ReadIndex and the
+// machine copies every point under one hold of its publication lock, so all
+// rows come from one applied state; separate point reads would each see the
+// newest state and could straddle a commit in the same term. The caller
+// receives detached bytes only after the batch has passed its final authority
+// check. Owner and transport errors are returned unchanged.
+func (reader *FrontendDrainRuntimeCatalogRowReader) ReadFrontendDrainRuntimeRows(
+	ctx context.Context, keys []FrontendDrainRuntimeRowKey, dst []FrontendDrainRuntimeRow,
+) error {
+	if reader == nil || ctx == nil || len(keys) == 0 || len(dst) != len(keys) {
+		return ErrReplicatedCatalog
 	}
 	state, route, err := reader.probe(ctx)
 	if err != nil {
-		return FrontendDrainRuntimeRow{}, err
+		return err
 	}
-	encoded, ok := key.EncodedKey()
-	if !ok || len(encoded) == 0 || key.MaxValueBytes() == 0 {
-		return FrontendDrainRuntimeRow{}, ErrReplicatedCatalog
+	reads := make([]replicatedstate.PointRead, len(keys))
+	// The batch result is the positional header plus every value. Each value is
+	// bounded by its own canonical row envelope; the batch lane admits values
+	// by exact length, so no relation document ceiling is reserved here.
+	maxResultBytes := 4 + (len(keys)+7)/8 + 4*len(keys)
+	for index, key := range keys {
+		encoded, ok := key.EncodedKey()
+		if !ok || len(encoded) == 0 || key.MaxValueBytes() == 0 {
+			return ErrReplicatedCatalog
+		}
+		reads[index] = replicatedstate.PointRead{Relation: route.Relation, Key: encoded}
+		maxResultBytes += key.MaxValueBytes()
+	}
+	if maxResultBytes > replicatedstate.MaxPointReadBatchBytes {
+		return ErrReplicatedCatalog
+	}
+	packed, err := replicatedstate.AppendPointReadBatch(nil, reads)
+	if err != nil {
+		return errors.Join(err, ErrReplicatedCatalog)
 	}
 	fence := state.Fence()
-	var cut raftservice.LinearizablePointReadCut
-	err = reader.owner.ReadLinearizablePointInto(ctx, raftservice.LinearizablePointReadRequest{
-		Fence: fence, Capability: serviceauthz.CapabilityDataRead,
+	result, lease, err := reader.owner.ReadPointBatch(ctx, raftservice.PointReadBatchRequest{
+		Fence: fence, Capability: serviceauthz.CapabilityDataRead, Packed: packed,
+		MinimumApplied: 1, MaxResultBytes: maxResultBytes,
 		Authorize: func(current raftservice.ServingState) bool {
 			return current.Fence() == fence
 		},
-	}, &cut)
+	})
+	if lease != nil {
+		defer lease.Release()
+	}
 	if err != nil {
-		return FrontendDrainRuntimeRow{}, err
+		return err
 	}
-	defer cut.Close()
-	if cut.State().Fence() != fence {
-		return FrontendDrainRuntimeRow{}, ErrReplicatedCatalogConflict
+	if result.State.Fence() != fence {
+		return fmt.Errorf("%w: catalog row batch served under a different fence", raftservice.ErrServingFence)
 	}
-	// The machine admits a point read against the relation's frozen document
-	// limit, even when this closed control-plane row has a tighter canonical
-	// envelope bound. Use the full relation ceiling for admission (the same
-	// reservation as ReplicatedCatalogAuthority.readRaw), then enforce the
-	// row-specific bound on the detached result below. Passing the smaller
-	// envelope bound to PointReadInto would reject every control row on a
-	// relation whose user document limit is the canonical 4 MiB ceiling.
-	point, err := cut.PointReadInto(ctx, route.Relation, encoded, maxReplicatedCatalogBytes, nil)
-	if err != nil {
-		return FrontendDrainRuntimeRow{}, err
+	value, err := replicatedstate.OpenPointReadBatchValue(result.Data)
+	if err != nil || result.Applied == 0 || value.Count() != len(keys) {
+		return errors.Join(err, ErrReplicatedCatalogConflict)
 	}
-	if point.Fence.Applied == 0 || (point.Found && len(point.Value) == 0) || (!point.Found && len(point.Value) != 0) {
-		return FrontendDrainRuntimeRow{}, ErrReplicatedCatalogConflict
+	cursor := value.Cursor()
+	for index, key := range keys {
+		raw, found, ok := cursor.Next()
+		if !ok || (found && len(raw) == 0) || (!found && len(raw) != 0) {
+			clear(dst)
+			return ErrReplicatedCatalogConflict
+		}
+		if len(raw) > key.MaxValueBytes() {
+			clear(dst)
+			return ErrReplicatedCatalog
+		}
+		dst[index] = FrontendDrainRuntimeRow{
+			Applied: result.Applied, Found: found, Value: bytes.Clone(raw), Fence: fence,
+		}
 	}
-	if len(point.Value) > key.MaxValueBytes() {
-		return FrontendDrainRuntimeRow{}, ErrReplicatedCatalog
-	}
-	return FrontendDrainRuntimeRow{
-		Applied: point.Fence.Applied, Found: point.Found, Value: bytes.Clone(point.Value), Fence: fence,
-	}, nil
+	return nil
 }
 
 var _ FrontendDrainRuntimeCutRowReader = (*FrontendDrainRuntimeCatalogRowReader)(nil)
