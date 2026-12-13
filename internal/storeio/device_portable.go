@@ -20,6 +20,7 @@ type portableDevice struct {
 	materializationBarrier   func(*os.File) error
 	materializationFinalSync func(*os.File) error
 	syncs                    *SyncCounters
+	deferral                 *SyncDeferral
 	closed                   bool
 }
 
@@ -53,6 +54,7 @@ func openPortableDevice(file *os.File, options DeviceOptions) (*portableDevice, 
 		materializationBarrier:   materializationPhaseBarrier,
 		materializationFinalSync: materializationSync,
 		syncs:                    options.SyncCounters,
+		deferral:                 options.SyncDeferral,
 	}, nil
 }
 
@@ -94,6 +96,9 @@ func (d *portableDevice) Commit(pages []Write, root Write) error {
 		d.frameArena, d.frameSize, pages,
 	); err != nil {
 		return err
+	}
+	if d.deferral.skip() {
+		return commitOutcomeUnknown(d.write(root))
 	}
 	if len(pages) != 0 {
 		barrier := d.checkpointBarrier

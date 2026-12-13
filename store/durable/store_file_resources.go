@@ -32,11 +32,13 @@ func newCollectionResources(
 		return nil, err
 	}
 	syncCounters := new(storeio.SyncCounters)
+	syncDeferral := new(storeio.SyncDeferral)
 	committer, err := storeCommitterFactory(writeFile, storeio.DeviceOptions{
 		Backend: storeio.Backend(options.Backend), BufferCount: options.BufferCount,
 		BufferSize: max(options.MaxPageSize, os.Getpagesize()), QueueDepth: options.BufferCount,
 		CheckpointSync: storeio.CheckpointSync(options.CheckpointStrength),
 		SyncCounters:   syncCounters,
+		SyncDeferral:   syncDeferral,
 	}, storeio.CommitterOptions{
 		FrameNativeStaging: true,
 		QueueSlots:         options.QueueSlots, MaxPagesPerBatch: options.maxTransactionPages,
@@ -281,6 +283,7 @@ func newCollectionResources(
 		file: file, options: options, storeID: storeID, committer: committer, cache: cache,
 		holePunchDisabled: options.PhysicalCapacityBytes != 0,
 		syncCounters:      syncCounters,
+		syncDeferral:      syncDeferral,
 		primaryUnifiedOverlay: newLazyPrimaryUnifiedOverlay(
 			options.primaryUnifiedOverlayBytes,
 			options.primaryUnifiedOverlayBuckets,

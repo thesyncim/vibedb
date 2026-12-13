@@ -139,6 +139,11 @@ func ImportPGWireConn(
 		return Stats{}, errors.New("pgdump: nil io.Reader")
 	}
 	cfg := resolveOptions(opts)
+	if cfg.Bulk {
+		// The server owns durability; pgwire has no session command that defers
+		// it behind a server-side marker and fences it again before success.
+		return Stats{}, fmt.Errorf("%w over pgwire; use an embedded --db target", ErrBulkUnsupported)
+	}
 	start := time.Now()
 	lastProgress := start
 

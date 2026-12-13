@@ -95,6 +95,11 @@ type DeviceOptions struct {
 	// Device issues, by role. It is shared with the owning Store's recovery
 	// journal so one snapshot reports every sync of that Store.
 	SyncCounters *SyncCounters
+	// SyncDeferral, when non-nil and deferred, suspends every Commit barrier:
+	// data pages and the alternate root are still written in order, but the
+	// commit returns without waiting for data-integrity completion. See
+	// SyncDeferral for the owner's obligations.
+	SyncDeferral *SyncDeferral
 }
 
 func (o DeviceOptions) normalized() (DeviceOptions, error) {

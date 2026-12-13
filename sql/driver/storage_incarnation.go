@@ -1018,6 +1018,7 @@ func (d *database) publishTableStorageLocked(
 		_, _, cleanupErr := cleanup(errors.Join(err, closeErr))
 		return nil, nil, cleanupErr
 	}
+	d.deferPublishedSyncsLocked(finalCollection)
 	return finalFile, finalCollection, nil
 }
 

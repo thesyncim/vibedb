@@ -335,8 +335,11 @@ type Collection struct {
 	// durable sync either issues, by role, for Stats.
 	// journalID mirrors the root identity so recovery cannot pair a stray file;
 	// journalPowerSafe selects the barrier strength from CheckpointStrength.
+	// syncDeferral is shared by the Device and the journal; DeferSyncs and
+	// ResumeSyncs switch it for an explicitly crash-unsafe bulk load.
 	journal          *storeio.RecoveryJournal
 	syncCounters     *storeio.SyncCounters
+	syncDeferral     *storeio.SyncDeferral
 	journalID        [16]byte
 	journalPowerSafe bool
 	journalReady     atomic.Bool
