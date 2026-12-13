@@ -176,6 +176,42 @@ func graphTreeLinkUnpinned(base *Reader, delta *DeltaOverlay, id uint32) (TreeLi
 	return base.treeLinks[id], true
 }
 
+func nodeInSubtree(delta *DeltaOverlay, lo, hi, u uint32) bool {
+	if u >= lo && u <= hi {
+		return true
+	}
+	if delta == nil || u < delta.baseNodeCount || u >= delta.totalNodeCount {
+		return false
+	}
+	idx := u - delta.baseNodeCount
+	if lo < delta.baseNodeCount {
+		if idx >= uint32(len(delta.addedNodeBaseAnc)) {
+			return false
+		}
+		anc := delta.addedNodeBaseAnc[idx]
+		return anc != InvalidNodeID && anc >= lo && anc <= hi
+	}
+	if len(delta.addedNodeParent) == 0 {
+		return false
+	}
+	cur := u
+	for cur >= delta.baseNodeCount {
+		cIdx := cur - delta.baseNodeCount
+		if cIdx >= uint32(len(delta.addedNodeParent)) {
+			return false
+		}
+		p := delta.addedNodeParent[cIdx]
+		if p == InvalidNodeID || p < delta.baseNodeCount {
+			return false
+		}
+		if p >= lo && p <= hi {
+			return true
+		}
+		cur = p
+	}
+	return false
+}
+
 func subtreeUnionIntersectInto(
 	base *Reader,
 	delta *DeltaOverlay,
@@ -218,7 +254,7 @@ func subtreeUnionIntersectInto(
 			return
 		}
 		seen[u] = epoch
-		if u >= lo && u <= hi {
+		if nodeInSubtree(delta, lo, hi, u) {
 			emitted[u] = epoch
 			dst = append(dst, u)
 		} else if !directOnly {
@@ -280,10 +316,17 @@ func subtreeUnionIntersectInto(
 	//       the subtree is pure sealed CSR without overlay deltas; vs.
 	//   (B) probing OutEdges of each candidate u (O(sum out-degree(u))).
 	if !directOnly && len(candidates) > 0 {
+		var attached []addedAncestorEntry
+		if delta != nil && lo < delta.baseNodeCount && len(delta.addedByBaseAnc) > 0 {
+			attached = delta.attachedAddedInRange(lo, hi)
+		}
 		useSubtreeScan := false
 		if base != nil && hi < base.header.NodeCount && len(base.inOffsets) > 0 &&
 			(delta == nil || !delta.hasDeltaInRange(lo, hi)) {
 			subtreeInWork := base.inOffsets[hi+1] - base.inOffsets[lo]
+			for i := range attached {
+				subtreeInWork += delta.inDegreeEstimate(attached[i].nodeID)
+			}
 			var anchorOutWork uint64
 			for _, u := range candidates {
 				if delta == nil || !delta.nodeHasDelta(u) {
@@ -315,6 +358,18 @@ func subtreeUnionIntersectInto(
 					e := inSlice[i]
 					u := e.Target
 					if seen[u] == epoch && emitted[u] != epoch && filter.Matches(e) {
+						emitted[u] = epoch
+						dst = append(dst, u)
+					}
+				}
+			}
+			// Always read overlay-attached incoming edges via inEdgesIntoUnpinned
+			// so liveness, tombstones, and edge filters match path B identically.
+			for i := range attached {
+				scratch.edgeBuf = delta.inEdgesIntoUnpinned(attached[i].nodeID, filter, scratch.edgeBuf[:0])
+				for j := range scratch.edgeBuf {
+					u := scratch.edgeBuf[j].Target
+					if u < n && seen[u] == epoch && emitted[u] != epoch {
 						emitted[u] = epoch
 						dst = append(dst, u)
 					}
@@ -352,7 +407,7 @@ func subtreeUnionIntersectInto(
 					scratch.edgeBuf = delta.outEdgesIntoUnpinned(u, filter, scratch.edgeBuf[:0])
 					for i := range scratch.edgeBuf {
 						t := scratch.edgeBuf[i].Target
-						if t >= lo && t <= hi {
+						if nodeInSubtree(delta, lo, hi, t) {
 							emitted[u] = epoch
 							dst = append(dst, u)
 							break

@@ -63,6 +63,21 @@ func (b *DeltaBuilder) AddNode(meta NodeMeta) (NodeID, error) {
 	return NodeID(id), err
 }
 
+// SetAddedNodeBaseAncestor logically attaches an overlay-added node under
+// ancestorID (either a sealed base node or another overlay-added node whose
+// parent chain reaches a base node at Build time) without renumbering the
+// sealed base tree. DeriveDeltaBuilder preserves all explicit attachments
+// across copy-on-write generations; callers compacting a DeltaOverlay into a
+// fresh VGraphBuilder should reconstruct pre-order TreeLinks from
+// AddedNodeParent / AddedNodeBaseAncestor. Passing ancestorID == InvalidNodeID
+// clears any explicit attachment.
+func (b *DeltaBuilder) SetAddedNodeBaseAncestor(addedID, ancestorID NodeID) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.SetAddedNodeBaseAncestor(uint32(addedID), uint32(ancestorID))
+}
+
 // AmendNode replaces hot metadata and TreeLink for an existing node.
 func (b *DeltaBuilder) AmendNode(id NodeID, meta NodeMeta) error {
 	if b == nil || b.inner == nil {
@@ -114,6 +129,15 @@ func (b *DeltaBuilder) AddEdge(src NodeID, e Edge) error {
 		return vgraph.ErrClosed
 	}
 	return b.inner.AddEdge(uint32(src), toVGraphEdge(e))
+}
+
+// RemoveAddedEdgeMatching removes the first overlay-added outgoing edge from
+// src equal to e along with its mirror incoming edge.
+func (b *DeltaBuilder) RemoveAddedEdgeMatching(src NodeID, e Edge) (bool, error) {
+	if b == nil || b.inner == nil {
+		return false, vgraph.ErrClosed
+	}
+	return b.inner.RemoveAddedEdgeMatching(uint32(src), toVGraphEdge(e))
 }
 
 // TombstoneBaseEdge atomically tombstones sealed base OutEdges[baseOutPos] on
@@ -240,7 +264,30 @@ func (d *DeltaOverlay) NodeMeta(id NodeID) (NodeMeta, bool) {
 	return fromVGraphNodeMeta(m), true
 }
 
-// SubtreeContains reports in O(1) time whether node lies inside ancestor's subtree.
+// AddedNodeBaseAncestor returns the effective base-tree ancestor attached to an
+// overlay-added node id, or (InvalidNodeID, false) if none is attached.
+func (d *DeltaOverlay) AddedNodeBaseAncestor(id NodeID) (NodeID, bool) {
+	if d == nil || d.inner == nil {
+		return InvalidNodeID, false
+	}
+	anc, ok := d.inner.AddedNodeBaseAncestor(uint32(id))
+	return NodeID(anc), ok
+}
+
+// AddedNodeParent returns the immediate logical parent of an overlay-added node
+// id (explicit SetAddedNodeBaseAncestor taking precedence over TreeLink.Parent),
+// or (InvalidNodeID, false) if id is not an overlay-added node or has no parent.
+func (d *DeltaOverlay) AddedNodeParent(id NodeID) (NodeID, bool) {
+	if d == nil || d.inner == nil {
+		return InvalidNodeID, false
+	}
+	p, ok := d.inner.AddedNodeParent(uint32(id))
+	return NodeID(p), ok
+}
+
+// SubtreeContains reports whether node lies inside ancestor's subtree,
+// including overlay-added nodes logically attached under either a base ancestor
+// or an overlay-added ancestor.
 func (d *DeltaOverlay) SubtreeContains(ancestor, node NodeID) bool {
 	if d == nil || d.inner == nil {
 		return false
@@ -502,6 +549,113 @@ func (d *DeltaOverlay) PPRInto(
 		dst = append(dst, PPRScore{Node: NodeID(sc.Node), Score: sc.Score})
 	}
 	return dst
+}
+
+// PushPPRInto runs O(1/(alpha*epsilon)) sparse FIFO Forward-Push PPR over base + overlay.
+func (d *DeltaOverlay) PushPPRInto(
+	seeds []NodeID,
+	cfg PushPPRConfig,
+	scratch *PushPPRScratch,
+	dst []PPRScore,
+) []PPRScore {
+	if d == nil || d.inner == nil || len(seeds) == 0 {
+		if scratch != nil {
+			scratch.inner.ResetStats()
+		}
+		return dst
+	}
+	if scratch == nil {
+		scratch = &PushPPRScratch{}
+	}
+	scratch.seedBuf = scratch.seedBuf[:0]
+	for _, s := range seeds {
+		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
+	}
+	if cfg.HubLookup != nil {
+		defer scratch.clearHubLookup()
+	}
+	scratch.resBuf = d.inner.PushPPRInto(
+		scratch.seedBuf, toVGraphPushPPRConfig(cfg, scratch), &scratch.inner, scratch.resBuf[:0],
+	)
+	for _, sc := range scratch.resBuf {
+		dst = append(dst, PPRScore{Node: NodeID(sc.Node), Score: sc.Score})
+	}
+	return dst
+}
+
+// TypedWalkInto executes a bounded multi-hop DFA traversal over base + overlay,
+// returning (out, truncatedFlags, err).
+func (d *DeltaOverlay) TypedWalkInto(
+	dfa *WalkDFA,
+	seeds []NodeID,
+	asOf Day,
+	scratch *WalkScratch,
+	out []WalkHit,
+) ([]WalkHit, uint32, error) {
+	if d == nil || d.inner == nil {
+		if scratch != nil {
+			scratch.inner.ResetStats()
+		}
+		return out, WalkTruncatedNone, vgraph.ErrClosed
+	}
+	if dfa == nil {
+		if scratch != nil {
+			scratch.inner.ResetStats()
+		}
+		return out, WalkTruncatedNone, ErrInvalidDFA
+	}
+	if scratch == nil {
+		scratch = &WalkScratch{}
+	}
+	populateVGraphWalkDFA(dfa, scratch)
+	scratch.seedBuf = scratch.seedBuf[:0]
+	for _, s := range seeds {
+		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
+	}
+	var trunc uint32
+	var err error
+	scratch.hitBuf, trunc, err = d.inner.TypedWalkInto(
+		&scratch.innerDFA, scratch.seedBuf, int32(asOf), &scratch.inner, scratch.hitBuf[:0],
+	)
+	if err != nil {
+		return out, trunc, err
+	}
+	for i := range scratch.hitBuf {
+		out = append(out, fromVGraphWalkHit(scratch.hitBuf[i]))
+	}
+	return out, trunc, nil
+}
+
+// SignedComponentsInto runs Davis clusterability decomposition over the induced
+// subgraph on nodes across base + overlay.
+func (d *DeltaOverlay) SignedComponentsInto(
+	nodes []NodeID,
+	posEdgeMask, negEdgeMask uint64,
+	asOf Day,
+	scratch *SignedScratch,
+) (SignedResult, error) {
+	if d == nil || d.inner == nil {
+		return SignedResult{}, vgraph.ErrClosed
+	}
+	if scratch == nil {
+		scratch = &SignedScratch{}
+	}
+	scratch.inner.FixedCapacity = scratch.FixedCapacity
+	scratch.inner.TypeClass = scratch.TypeClass
+	if scratch.FixedCapacity && (len(nodes) > scratch.Capacity() || cap(scratch.nodeBuf) < len(nodes)) {
+		return SignedResult{}, ErrScratchTooSmall
+	}
+	scratch.nodeBuf = scratch.nodeBuf[:0]
+	for _, id := range nodes {
+		scratch.nodeBuf = append(scratch.nodeBuf, uint32(id))
+	}
+	raw, err := d.inner.SignedComponentsInto(
+		scratch.nodeBuf, posEdgeMask, negEdgeMask, int32(asOf), &scratch.inner,
+	)
+	if err != nil {
+		return SignedResult{}, err
+	}
+	return copySignedResultIntoScratch(raw, scratch)
 }
 
 // TraverseTypedInto performs bounded-hop deterministic BFS over base + overlay.

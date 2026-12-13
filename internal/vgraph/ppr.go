@@ -56,13 +56,24 @@ type PPRScore struct {
 	Score uint64
 }
 
-// PPRStats records exact fixed-point accounting from the most recent PPRInto run.
+// PPRStats records exact fixed-point accounting from the most recent PPRInto
+// or PushPPRInto run. Exact mass conservation holds:
+//   - PPRInto:     MassP + MassR == PPRScale
+//   - PushPPRInto: MassP + MassR + Lost == PPRScale
 type PPRStats struct {
-	Pushes       int
-	Touched      int
+	Pushes  int
+	Touched int
+	Touches uint64
+	// DanglingLeak holds dangling-node mass redistributed back to teleport
+	// seeds by PPRInto (zero in PushPPRInto).
 	DanglingLeak uint64
-	MassP        uint64
-	MassR        uint64
+	// DanglingAbsorbed holds dangling-node mass absorbed directly into p[u]
+	// in closed form by PushPPRInto (zero in PPRInto).
+	DanglingAbsorbed uint64
+	HubMass          uint64
+	Lost             uint64
+	MassP            uint64
+	MassR            uint64
 }
 
 // PPRScratch holds reusable uint32 epoch-stamped p/r working arrays and ring
