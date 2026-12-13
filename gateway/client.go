@@ -99,18 +99,29 @@ func (resultLimitError) SQLState() string { return "54000" }
 
 // SQLState exposes an authenticated shard SQL diagnostic to protocol
 // adapters. A resource-limit frame without a diagnostic is a configured row
-// or byte cap and reports 54000 like ErrResultLimit. It is empty for legacy
-// malformed-request errors, which therefore retain their fail-closed XX000
-// behavior.
+// or byte cap and reports 54000 like ErrResultLimit. A deadline frame without
+// a diagnostic is the statement's execution budget elapsing on the shard and
+// reports 57014 (query_canceled), the state PostgreSQL gives a statement that
+// ran out of time: the statement is well-formed and may be run again. It is
+// empty for legacy malformed-request errors, which therefore retain their
+// fail-closed XX000 behavior.
 func (e *ShardError) SQLState() string {
 	if e == nil {
 		return ""
 	}
-	if e.sqlState == "" && e.Kind == shardservice.ErrorResourceLimit {
-		return resultLimitError{}.SQLState()
+	if e.sqlState == "" {
+		switch e.Kind {
+		case shardservice.ErrorResourceLimit:
+			return resultLimitError{}.SQLState()
+		case shardservice.ErrorDeadlineExceeded:
+			return shardDeadlineSQLState
+		}
 	}
 	return e.sqlState
 }
+
+// shardDeadlineSQLState is PostgreSQL's query_canceled.
+const shardDeadlineSQLState = "57014"
 
 // SQLHint returns the optional PostgreSQL hint carried by a shard diagnostic.
 func (e *ShardError) SQLHint() string {
