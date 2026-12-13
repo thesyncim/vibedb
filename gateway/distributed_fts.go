@@ -108,7 +108,7 @@ func planDistributedFTS(stmt *sqlast.SelectStmt, sqlText string) (*preparedFTSPl
 	if stmt == nil || len(stmt.From) != 1 || stmt.From[0].Kind != sqlast.RelationCollection {
 		return nil, nil, false
 	}
-	if stmt.Distinct || len(stmt.DistinctOnPaths()) != 0 ||
+	if stmt.Distinct || len(stmt.DistinctOnExprs()) != 0 ||
 		len(stmt.GroupBy) != 0 || len(stmt.GroupByScalarExprs()) != 0 || stmt.Having != nil ||
 		len(stmt.Windows) != 0 || stmt.Set != nil || stmt.With != nil ||
 		selectHasPhysicalPredicateSubquery(stmt) {

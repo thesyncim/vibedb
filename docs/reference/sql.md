@@ -181,6 +181,11 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   (absence only), `IS [NOT] DISTINCT FROM`, `IS [NOT] TRUE/FALSE`, `IN`,
   `BETWEEN`, `@>`, `LIKE`/`ILIKE`, `==>`, `SCORE()`, `EXISTS`, scalar
   subqueries. Authored `x = NULL` is rejected.
+- **`DISTINCT`:** `SELECT DISTINCT` deduplicates computed outputs too, and
+  its `ORDER BY` terms must appear in the select list. `DISTINCT ON (...)`
+  keys are expressions, output aliases, or output ordinals; they must match
+  the leftmost `ORDER BY` terms, and keys missing from `ORDER BY` extend the
+  sort. Placeholders are not accepted as `DISTINCT ON` keys.
 - **Joins, CTEs, sets, windows:** `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`,
   `USING`, `LATERAL`; `WITH RECURSIVE` (cap: 1,000 iters, 100,000 rows, 64 MiB);
   `UNION`/`INTERSECT`/`EXCEPT [ALL|DISTINCT]`; window functions

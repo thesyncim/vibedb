@@ -201,6 +201,9 @@ type Parser struct {
 	// funcArgScopes marks the pending paths read inside a FROM table
 	// function's arguments; they may see only the FROM items before it.
 	funcArgScopes []funcArgScope
+	// distinctOnAt is where the DISTINCT ON key list starts, awaiting the
+	// SELECT list; nil when absent.
+	distinctOnAt *distinctOnResume
 	// selectSRF is the set-returning unnest(...) SELECT item awaiting its
 	// FROM item, or nil. It is cold: only such a statement allocates it.
 	selectSRF *selectSRF
@@ -257,6 +260,112 @@ type cteScope struct {
 // correlationRangeScope is parse-time-only lexical visibility. limit freezes
 // the visible FROM prefix: at the LATERAL token for a derived relation, or the
 // complete outer FROM for a predicate subquery.
+type distinctOnResume struct {
+	lx  lexer
+	tok token
+}
+
+// skipDistinctOnKeys advances past the balanced DISTINCT ON key list and its
+// closing ')'. A placeholder there is refused: placeholders are numbered by
+// occurrence, and the keys are parsed after the SELECT list.
+func (p *Parser) skipDistinctOnKeys() error {
+	depth := 0
+	for {
+		switch p.tok.kind {
+		case tokEOF:
+			return p.errHere("expected ')' after DISTINCT ON expressions")
+		case tokParam:
+			return newFeatureNotSupportedError(p.lx.src, p.tok.pos,
+				"placeholders in DISTINCT ON expressions are not supported")
+		case tokLParen:
+			depth++
+		case tokRParen:
+			if depth == 0 {
+				p.advance()
+				return nil
+			}
+			depth--
+		}
+		p.advance()
+	}
+}
+
+// parseDistinctOnKeys parses the deferred DISTINCT ON keys. Like ORDER BY, a
+// bare name that is a SELECT output alias, or an integer ordinal, denotes that
+// output column; anything else is an expression over the FROM items.
+func (p *Parser) parseDistinctOnKeys() error {
+	at := p.distinctOnAt
+	if at == nil {
+		return nil
+	}
+	p.distinctOnAt = nil
+	resumeLexer, resumeTok := p.lx, p.tok
+	p.lx, p.tok = at.lx, at.tok
+	var keys []*ScalarExpr
+	for {
+		key, err := p.parseDistinctOnKey()
+		if err != nil {
+			return err
+		}
+		keys = append(keys, key)
+		if len(keys) > maxClauseItems {
+			return p.errfAt(key.Pos, "DISTINCT ON accepts at most %d expressions", maxClauseItems)
+		}
+		if p.tok.kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+	if err := p.expect(tokRParen, "')' after DISTINCT ON expressions"); err != nil {
+		return err
+	}
+	p.lx, p.tok = resumeLexer, resumeTok
+	p.extensions().DistinctOn = append(p.extensions().DistinctOn[:0], keys...)
+	return nil
+}
+
+func (p *Parser) parseDistinctOnKey() (*ScalarExpr, error) {
+	peek := p.lx
+	next := peek.next()
+	ends := next.kind == tokComma || next.kind == tokRParen
+	if ends && p.tok.kind == tokNumber {
+		ordinal, err := strconv.Atoi(p.tok.text)
+		if err != nil || ordinal < 1 || ordinal > len(p.columns) {
+			return nil, p.errfHere("DISTINCT ON position %s is not in select list", p.tok.text)
+		}
+		pos := p.tok.pos
+		p.advance()
+		return p.outputColumnKey(ordinal-1, pos)
+	}
+	if ends && (p.tok.kind == tokIdent || p.tok.kind == tokQuotedIdent) {
+		for i := range p.columns {
+			alias := p.columns[i].Alias
+			if alias != "" && (alias == p.tok.text ||
+				p.tok.kind == tokIdent && equalFoldASCII(alias, p.tok.text)) {
+				pos := p.tok.pos
+				p.advance()
+				return p.outputColumnKey(i, pos)
+			}
+		}
+	}
+	return p.parseScalarExpression(scalarSelect)
+}
+
+// outputColumnKey is the DISTINCT ON key for SELECT output i.
+func (p *Parser) outputColumnKey(i int, pos int) (*ScalarExpr, error) {
+	column := &p.columns[i]
+	switch {
+	case column.Scalar != nil:
+		return column.Scalar, nil
+	case column.Path != nil && column.Agg == AggNone && column.Window == nil:
+		node := p.newScalar(ScalarPath, pos)
+		node.Path = column.Path
+		return node, nil
+	}
+	return nil, newFeatureNotSupportedError(p.lx.src, pos,
+		"DISTINCT ON an aggregate or window output is not supported")
+}
+
 // selectSRF records a SELECT-list unnest(...) item. PostgreSQL evaluates a
 // set-returning function in the select list once per input row, emitting one
 // output row per element after WHERE and before DISTINCT, ORDER BY, and
@@ -578,6 +687,7 @@ func (p *Parser) reset(src string) {
 	p.pending = p.pending[:0]
 	p.funcArgScopes = p.funcArgScopes[:0]
 	p.selectSRF = nil
+	p.distinctOnAt = nil
 	p.returning = SelectStmt{}
 	p.selectExt.DistinctOn = p.selectExt.DistinctOn[:0]
 	p.selectExt.GroupByScalars = p.selectExt.GroupByScalars[:0]
@@ -838,25 +948,13 @@ func (p *Parser) parseStatement() error {
 		if err := p.expect(tokLParen, "'(' after DISTINCT ON"); err != nil {
 			return err
 		}
-		var onPaths []*PathExpr
-		for {
-			path, err := p.parsePath(false)
-			if err != nil {
-				return err
-			}
-			onPaths = append(onPaths, path)
-			if len(onPaths) > maxClauseItems {
-				return p.errfAt(path.Pos, "DISTINCT ON accepts at most %d paths", maxClauseItems)
-			}
-			if p.tok.kind != tokComma {
-				break
-			}
-			p.advance()
-		}
-		if err := p.expect(tokRParen, "')' after DISTINCT ON paths"); err != nil {
+		// The keys may name SELECT-list outputs by alias or ordinal, so they
+		// are parsed once the list is known; skip them for now.
+		distinctOnLexer, distinctOnTok := p.lx, p.tok
+		if err := p.skipDistinctOnKeys(); err != nil {
 			return err
 		}
-		p.extensions().DistinctOn = append(p.extensions().DistinctOn[:0], onPaths...)
+		p.distinctOnAt = &distinctOnResume{lx: distinctOnLexer, tok: distinctOnTok}
 		p.out.Distinct = false
 	}
 	if p.out.Distinct && p.atKeyword(kwAll) {
@@ -866,6 +964,9 @@ func (p *Parser) parseStatement() error {
 		p.acceptKeyword(kwAll) // SELECT ALL is the default, so it is a no-op
 	}
 	if err := p.parseResultColumns(); err != nil {
+		return err
+	}
+	if err := p.parseDistinctOnKeys(); err != nil {
 		return err
 	}
 	if p.acceptKeyword(kwFrom) {
@@ -900,14 +1001,17 @@ func (p *Parser) parseStatement() error {
 		if len(p.out.GroupBy) != 0 {
 			return p.errHere("SELECT DISTINCT with GROUP BY is not supported when grouping changes the projected tuple")
 		}
-		hasAggregate := false
+		hasAggregate, hasScalar := false, false
 		for i := range p.out.Columns {
 			if p.out.Columns[i].Agg != AggNone {
 				hasAggregate = true
 				break
 			}
+			hasScalar = hasScalar || p.out.Columns[i].Scalar != nil
 		}
-		if !hasAggregate && !p.hasWindowColumns() {
+		// DISTINCT over plain paths lowers to grouping by them; a computed
+		// output is deduplicated after evaluation instead.
+		if !hasAggregate && !hasScalar && !p.hasWindowColumns() {
 			p.groupBy = p.groupBy[:0]
 			for i := range p.out.Columns {
 				if p.out.Columns[i].Path != nil {

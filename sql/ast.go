@@ -142,14 +142,15 @@ type AsOfSystemTime struct {
 }
 
 type SelectExtensions struct {
-	DistinctOn     []*PathExpr
+	// DistinctOn holds the DISTINCT ON keys; a plain column is a ScalarPath.
+	DistinctOn     []*ScalarExpr
 	GroupByScalars []*ScalarExpr
 	AsOf           *AsOfSystemTime
 	LockTables     []string
 }
 
-// DistinctOnPaths returns the DISTINCT ON key paths, or nil when absent.
-func (s *SelectStmt) DistinctOnPaths() []*PathExpr {
+// DistinctOnExprs returns the DISTINCT ON keys, or nil when absent.
+func (s *SelectStmt) DistinctOnExprs() []*ScalarExpr {
 	if s == nil || s.Extensions == nil {
 		return nil
 	}

@@ -48,35 +48,67 @@ func prepareDistinctOnStatement(
 	correlation *lateralPrepareFrame,
 	parameterTypes []ParameterType,
 ) (*Statement, error) {
-	distinctOn := tree.DistinctOnPaths()
+	distinctOn := tree.DistinctOnExprs()
 	inputTree := *tree
 	inputTree.Extensions = nil
 	inputTree.Distinct = false
 	inputTree.Limit = nil
 	inputTree.Offset = nil
 	inputTree.Columns = append([]sqlast.ResultColumn(nil), tree.Columns...)
+	if tree.Distinct {
+		// SELECT DISTINCT over computed output: every visible column is a key.
+		// The parser's path-only GROUP BY lowering does not apply here.
+		inputTree.GroupBy = nil
+	}
+	if tree.Extensions != nil && (len(tree.Extensions.GroupByScalars) != 0 ||
+		tree.Extensions.AsOf != nil || len(tree.Extensions.LockTables) != 0) {
+		ext := *tree.Extensions
+		ext.DistinctOn = nil
+		inputTree.Extensions = &ext
+	}
 
 	visibleCount := len(tree.Columns)
-	onIndices := make([]int, len(distinctOn))
-	for i, onPath := range distinctOn {
+	var onIndices []int
+	if tree.Distinct {
+		onIndices = make([]int, visibleCount)
+		for i := range onIndices {
+			onIndices[i] = i
+		}
+	} else {
+		onIndices = make([]int, len(distinctOn))
+	}
+	for i, key := range distinctOn {
 		found := -1
 		for ci := range tree.Columns {
 			c := &tree.Columns[ci]
-			if c.Agg == sqlast.AggNone && c.Scalar == nil && c.Window == nil &&
-				c.Path != nil && onPath != nil && c.Path.Spec() == onPath.Spec() {
+			if c.Agg != sqlast.AggNone || c.Window != nil {
+				continue
+			}
+			if key.Kind == sqlast.ScalarPath && key.Path != nil {
+				if c.Scalar == nil && c.Path != nil && c.Path.Spec() == key.Path.Spec() &&
+					c.Path.Source == key.Path.Source {
+					found = ci
+					break
+				}
+				continue
+			}
+			if c.Scalar != nil && sqlast.SameScalarExpr(c.Scalar, key) {
 				found = ci
 				break
 			}
 		}
 		if found >= 0 {
 			onIndices[i] = found
-		} else {
-			onIndices[i] = len(inputTree.Columns)
-			inputTree.Columns = append(inputTree.Columns, sqlast.ResultColumn{
-				Path: onPath,
-				Pos:  onPath.Pos,
-			})
+			continue
 		}
+		onIndices[i] = len(inputTree.Columns)
+		hidden := sqlast.ResultColumn{Pos: key.Pos}
+		if key.Kind == sqlast.ScalarPath && key.Path != nil {
+			hidden.Path = key.Path
+		} else {
+			hidden.Scalar = key
+		}
+		inputTree.Columns = append(inputTree.Columns, hidden)
 	}
 
 	inputStmt, err := prepareTreeInCorrelationContext(

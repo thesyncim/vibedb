@@ -425,6 +425,12 @@ func (p *Parser) validate() error {
 	if err := p.validateJoins(); err != nil {
 		return err
 	}
+	if err := p.validateDistinctOnOrder(); err != nil {
+		return err
+	}
+	if err := p.validateDistinctOrder(); err != nil {
+		return err
+	}
 	grouped := len(p.out.GroupBy) > 0 || len(p.out.GroupByScalarExprs()) > 0
 	aggregates, projections := 0, 0
 	firstProjection := -1
@@ -506,7 +512,7 @@ func (p *Parser) validateLocking(grouped, hasAggregate bool) error {
 	if p.out.LockMode == RowLockNone {
 		return nil
 	}
-	if p.out.Distinct || len(p.out.DistinctOnPaths()) > 0 {
+	if p.out.Distinct || len(p.out.DistinctOnExprs()) > 0 {
 		return newFeatureNotSupportedError(
 			p.lx.src, p.lockPos,
 			"FOR UPDATE/SHARE is not allowed with DISTINCT clause",
@@ -1147,4 +1153,137 @@ func (p *Parser) projectionColumn(path *PathExpr) int {
 		}
 	}
 	return -1
+}
+
+// validateDistinctOnOrder applies PostgreSQL's rule that the DISTINCT ON keys
+// must match the leftmost ORDER BY terms, in any order among themselves: no
+// key may follow an ORDER BY term that is not a key, and a key absent from
+// ORDER BY is allowed only when every ORDER BY term is a key (the missing keys
+// then extend the sort).
+func (p *Parser) validateDistinctOnOrder() error {
+	keys := p.out.DistinctOnExprs()
+	if len(keys) == 0 || len(p.out.OrderBy) == 0 {
+		return nil
+	}
+	skipped := false
+	matched := 0
+	var seen [maxClauseItems]bool
+	for i := range p.out.OrderBy {
+		term := &p.out.OrderBy[i]
+		k := p.distinctOnKeyOf(term, keys)
+		if k < 0 {
+			skipped = true
+			continue
+		}
+		if skipped {
+			return p.errfAt(term.Pos, "SELECT DISTINCT ON expressions must match initial ORDER BY expressions")
+		}
+		if k < len(seen) && !seen[k] {
+			seen[k] = true
+			matched++
+		}
+	}
+	if skipped && matched < len(keys) {
+		return p.errfAt(keys[0].Pos, "SELECT DISTINCT ON expressions must match initial ORDER BY expressions")
+	}
+	// Keys absent from ORDER BY extend the sort, as in PostgreSQL, so each
+	// DISTINCT ON group is contiguous and the output follows the keys.
+	for k, key := range keys {
+		if k < len(seen) && seen[k] {
+			continue
+		}
+		term := OrderTerm{Pos: key.Pos}
+		if key.Kind == ScalarPath && key.Path != nil {
+			term.Path = key.Path
+		} else {
+			term.Scalar = key
+		}
+		p.out.OrderBy = append(p.out.OrderBy, term)
+	}
+	return nil
+}
+
+// distinctOnKeyOf answers the index of the DISTINCT ON key an ORDER BY term
+// sorts by, or -1.
+func (p *Parser) distinctOnKeyOf(term *OrderTerm, keys []*ScalarExpr) int {
+	var path *PathExpr
+	var scalar *ScalarExpr
+	switch {
+	case term.Output > 0 && term.Output <= len(p.out.Columns):
+		column := &p.out.Columns[term.Output-1]
+		path, scalar = column.Path, column.Scalar
+	case term.Scalar != nil:
+		scalar = term.Scalar
+	default:
+		path = term.Path
+	}
+	for k, key := range keys {
+		if scalar != nil && SameScalarExpr(scalar, key) {
+			return k
+		}
+		if key.Kind == ScalarPath && key.Path != nil {
+			if (path != nil && sameSpec(path, key.Path)) ||
+				(scalar != nil && scalar.Kind == ScalarPath && sameSpec(scalar.Path, key.Path)) {
+				return k
+			}
+			continue
+		}
+		if path != nil && key.Kind != ScalarPath {
+			continue
+		}
+	}
+	// A key naming an output column by its alias resolves like ORDER BY does.
+	if term.Output > 0 {
+		for k, key := range keys {
+			if key.Kind == ScalarPath && key.Path != nil && len(key.Path.Segments) == 1 &&
+				p.out.Columns[term.Output-1].Alias == key.Path.Segments[0].Key {
+				return k
+			}
+		}
+	}
+	return -1
+}
+
+// validateDistinctOrder applies PostgreSQL's rule that with SELECT DISTINCT
+// every ORDER BY expression must appear in the select list; otherwise the
+// sort would read a value the deduplication discarded.
+func (p *Parser) validateDistinctOrder() error {
+	if !p.out.Distinct || p.out.Set != nil {
+		return nil
+	}
+	for i := range p.out.OrderBy {
+		term := &p.out.OrderBy[i]
+		if term.Output > 0 || p.orderTermInSelectList(term) {
+			continue
+		}
+		return p.errfAt(term.Pos, "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+	}
+	return nil
+}
+
+func (p *Parser) orderTermInSelectList(term *OrderTerm) bool {
+	for i := range p.out.Columns {
+		column := &p.out.Columns[i]
+		if column.Agg != AggNone || column.Window != nil {
+			continue
+		}
+		switch {
+		case term.Scalar != nil && column.Scalar != nil:
+			if SameScalarExpr(term.Scalar, column.Scalar) {
+				return true
+			}
+		case term.Scalar != nil && term.Scalar.Kind == ScalarPath && column.Path != nil:
+			if sameSpec(term.Scalar.Path, column.Path) {
+				return true
+			}
+		case term.Path != nil && column.Path != nil:
+			if sameSpec(term.Path, column.Path) ||
+				len(column.Path.Segments) == 0 && column.Path.Source == term.Path.Source {
+				return true
+			}
+		case term.Path != nil && column.Path == nil && column.Scalar == nil:
+			return true // a whole-document or star projection carries every field
+		}
+	}
+	return false
 }

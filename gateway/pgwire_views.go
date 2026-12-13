@@ -1202,7 +1202,7 @@ func isTransparentViewSelect(v *sqlast.SelectStmt) bool {
 		v.Correlation != nil ||
 		v.Params != 0 ||
 		v.Distinct ||
-		len(v.DistinctOnPaths()) != 0 ||
+		len(v.DistinctOnExprs()) != 0 ||
 		len(v.GroupBy) != 0 ||
 		len(v.GroupByScalarExprs()) != 0 ||
 		v.Having != nil ||
@@ -1411,8 +1411,8 @@ func validateOuterAgainstTransparentView(outer *sqlast.SelectStmt, resolved reso
 			return false, false
 		}
 	}
-	for _, p := range outer.DistinctOnPaths() {
-		if !checkPath(p, false) {
+	for _, key := range outer.DistinctOnExprs() {
+		if !checkScalar(key) {
 			return false, false
 		}
 	}
