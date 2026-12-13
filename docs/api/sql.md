@@ -64,8 +64,10 @@ is rejected.
 | Serializable | Cut at `BEGIN` | Write conflicts + exact/coarse read dependencies |
 
 - Multi-table commits are crash-atomic via the catalog decision log. Conflicts
-  are first-committer-wins (SQLSTATE `40001` via `pgwire`). DDL inside a
-  transaction is refused.
+  are first-committer-wins (SQLSTATE `40001` via `pgwire`). Transactional DDL
+  (`CREATE`/`ALTER`/`DROP TABLE`/`INDEX`/`VIEW`/`SEQUENCE`, `TRUNCATE`) stages
+  in transaction shadow state with read-your-own-DDL visibility, savepoint
+  rollback, and atomic commit (`READ ONLY` transactions reject DDL with `25006`).
 - Up to 64 savepoints per transaction (`SAVEPOINT`, `RELEASE`, `ROLLBACK TO`).
 - Close or exhaust `Rows` before the next operation on the same `*sql.Tx`. On
   an unknown commit outcome, close, reopen, and reconcile before retrying.
@@ -107,6 +109,31 @@ if cur.Next() {
   tables / 256 docs / ~64 MiB total; clause items ≤ 1,024; defaults 100,000
   rows / 64 MiB result / 64 MiB intermediates.
 
+## Extensions, UDFs, SIMD search/vector engines, and `pg_dump` import
+
+- **Extensions (`ext/`):** Compile-time zero-alloc registry supporting
+  `CREATE EXTENSION [IF NOT EXISTS]` / `DROP EXTENSION`: `uuid-ossp`,
+  `pgcrypto`, `citext`, `pg_trgm`, `pg_stat_statements`, `vector`, `unaccent`,
+  `fuzzystrmatch`, `btree_gist`, and `plpgsql` (plus `daterange` and
+  `pg_compat_format`).
+- **Stored functions & TinyGo WASM UDFs:** `CREATE [OR REPLACE] FUNCTION`
+  supports zero-alloc `LANGUAGE sql` and `LANGUAGE plpgsql` (`internal/sqlfunc`)
+  as well as sandboxed, zero-alloc batched columnar WebAssembly 2.0 + SIMD JIT
+  UDFs built with TinyGo (`internal/wasmext`, `sdk/wasmext`).
+- **SIMD search, vector, trigram, and range indexes:** Embedded SQL wires live
+  SIMD sidecar engines alongside `.tin`: HNSW vector search (`internal/hnsw`:
+  `F32`/`SQ8`/`SQ4`, `.vhnsw`, distributed scatter-gather), BGE-M3 `SPARSEVEC`
+  (`.vspv` WAND) + ColBERT `MaxSim` (`.vcolb`) + 4-signal `RRF`
+  (`internal/hybrid`), PostgreSQL FTS (`to_tsvector`/`ts_rank_cd`/`@@` + `.vfts`
+  Portuguese `TIN`, `internal/pgfts`), `pg_trgm` BP128 (`.vtrgm`
+  `ILIKE`/`%`/`<->`, `internal/trgm`), and bi-temporal `DATERANGE`
+  `EXCLUDE USING gist` (`.vrng`, SQLSTATE `23P01`, `internal/rangeidx`).
+- **Query acceleration & `pg_dump` import:** Zero-alloc INLJ streaming joins,
+  composite leftmost-prefix (up to 8 columns) and multi-probe `IN` index scans,
+  SQL `TIN ==>` Top-K and JOIN pushdown, `information_schema` & `pg_catalog`,
+  and PG16 `pg_dump` compatibility with the zero-alloc streaming `vibedb import`
+  CLI (`internal/pgdump`).
+
 ## Distributed RF3 differences
 
 RF3 SQL via the gateway runs a standalone write as one durable statement
@@ -122,14 +149,17 @@ global MVCC live in `internal/distributedtxn`. See
 ## Limitations
 
 - Single-process catalog lock; fixed synchronous durability (no buffered mode).
-- DDL inside transactions, triggers, stored procedures, and collations are
-  unsupported (composite primary keys up to 4 columns, `DEFAULT`, `CHECK`,
-  `FOREIGN KEY`, sequences/`SERIAL`/identity, `GENERATED ... STORED`, views,
-  materialized views, `ANALYZE`, `MERGE INTO`, and SQL roles/RBAC are supported;
-  see [SQL reference](../reference/sql.md)).
+- Triggers and locale collations are unsupported (composite primary keys and
+  exact indexes up to 8 columns, `DEFAULT`, `CHECK`, `FOREIGN KEY`,
+  `EXCLUDE USING gist` on `DATERANGE`, sequences/`SERIAL`/identity,
+  `GENERATED ... STORED`, views, materialized views, `ANALYZE`, `MERGE INTO`,
+  transactional DDL, extensions, `LANGUAGE sql`/`plpgsql`/WASM functions,
+  session temp tables, and SQL roles/RBAC are supported; see
+  [SQL reference](../reference/sql.md)).
 
 ## Source map
 
 - Adapter & runtime: [sql/driver/driver.go](../../sql/driver/driver.go), [sql/driver/runtime.go](../../sql/driver/runtime.go), [sql/driver/catalog.go](../../sql/driver/catalog.go)
-- Transactions & writes: [sql/driver/tx.go](../../sql/driver/tx.go), [sql/driver/savepoint.go](../../sql/driver/savepoint.go), [sql/driver/write.go](../../sql/driver/write.go)
+- Transactions, transactional DDL & writes: [sql/driver/tx.go](../../sql/driver/tx.go), [sql/driver/tx_ddl.go](../../sql/driver/tx_ddl.go), [sql/driver/savepoint.go](../../sql/driver/savepoint.go), [sql/driver/write.go](../../sql/driver/write.go)
+- Extensions, UDFs & import: [ext/registry.go](../../ext/registry.go), [internal/sqlfunc/builtins.go](../../internal/sqlfunc/builtins.go), [internal/wasmext/runtime.go](../../internal/wasmext/runtime.go), [internal/pgdump/importer.go](../../internal/pgdump/importer.go)
 - RF3 SQL execution: [gateway/replicated_sql_transaction.go](../../gateway/replicated_sql_transaction.go), [gateway/durable_sql_request_executor.go](../../gateway/durable_sql_request_executor.go)

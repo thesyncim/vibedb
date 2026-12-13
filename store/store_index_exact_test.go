@@ -438,11 +438,17 @@ func TestStoreExactIndexDefinitionErrors(t *testing.T) {
 		{Name: "x"},
 		{Name: "x", Paths: []string{"not-a-pointer"}},
 		{Name: "x", Paths: []string{"/a", "/a"}},
-		{Name: "x", Paths: []string{"/a", "/b", "/c", "/d", "/e"}},
+		{Name: "x", Paths: []string{"/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i"}},
 	} {
 		if _, err := collection.CreateIndex(def); err == nil {
 			t.Fatalf("CreateIndex(%+v) succeeded", def)
 		}
+	}
+	if _, err := collection.CreateIndex(IndexDefinition{
+		Name:  "max_cols",
+		Paths: []string{"/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h"},
+	}); err != nil {
+		t.Fatalf("CreateIndex(%d paths) failed: %v", MaxIndexColumns, err)
 	}
 	if _, err := collection.CreateIndex(IndexDefinition{Name: "x", Paths: []string{"/a"}}); err != nil {
 		t.Fatal(err)

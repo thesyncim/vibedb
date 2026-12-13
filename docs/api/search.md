@@ -63,9 +63,10 @@ LIMIT 10;
 - `path ==> 'tinql'` accepts a `?` parameter; non-string, null, and missing
   values never match (and are excluded under `NOT`).
 - `SCORE()` returns the row's BM25 score (or `0` on non-match) and works in
-  `SELECT`, `ORDER BY`, and `WHERE`. It requires **exactly one** top-level
-  `==>` predicate and is unsupported with `GROUP BY`, aggregates, joins,
-  subqueries, or set operations.
+  `SELECT`, `ORDER BY`, `WHERE`, and `JOIN` pushdown queries alongside
+  Block-Max WAND Top-K pushdown (`query/tin_topk.go`). It requires **exactly
+  one** top-level `==>` predicate per ranked table and is unsupported with
+  `GROUP BY`, aggregates, subqueries, or set operations.
 - A durable catalog holds up to 64 tin declarations; declarations survive
   reopen and `TRUNCATE`, and are removed by `DROP INDEX`.
 
@@ -187,6 +188,21 @@ documents before any heap push (`TestLayeredDeadSkippedBeforePush`).
   after 1,000 writes on 100,000 documents (Apple M4 Max, darwin/arm64; the
   100,000-document figure varies with how far compaction lags the writes).
 
+## Vector, hybrid, PostgreSQL FTS, trigram, and range engines
+
+Alongside `.tin`, VibeDB provides zero-allocation SIMD index engines wired into
+SQL execution and persisted in crash-safe sidecars:
+
+| Engine | Package & sidecar | Capabilities |
+| --- | --- | --- |
+| Dense HNSW vector search | `internal/hnsw` (`.vhnsw`) | Zero-alloc SIMD AVX2/NEON HNSW with `F32`, 8-bit `SQ8`, and 4-bit `SQ4` quantization plus zero-alloc distributed multi-shard scatter-gather (`DistributedIndex`, qualified across 8+ shards) |
+| BGE-M3 sparse lexical search | `internal/sparsevec` (`.vspv`) | Zero-alloc SIMD `SPARSEVEC` inverted index with Block-Max WAND top-K pruning |
+| ColBERT late-interaction reranking | `internal/colbert` (`.vcolb`) | Zero-alloc SIMD `MaxSim` multi-vector token reranking |
+| 4-signal hybrid retrieval | `internal/hybrid` | Composes Dense HNSW + Sparse BGE-M3 + BM25 `tin` + ColBERT `MaxSim` via Reciprocal Rank Fusion (`RRF`) or weighted linear blending in reusable scratch buffers |
+| PostgreSQL FTS bridge | `internal/pgfts` (`.vfts`) | Zero-alloc `to_tsvector`, `to_tsquery` / `plainto_tsquery` / `phraseto_tsquery` / `websearch_to_tsquery`, `ts_rank` / `ts_rank_cd`, `@@`, `setweight`, and `strip`, bridged to `tin` with `simple`, `english`, and Portuguese (`internal/tin/portuguese.go`) analyzers |
+| Trigram fuzzy search | `internal/trgm` (`.vtrgm`) | Zero-alloc SIMD `pg_trgm` engine with BP128-compressed postings accelerating `ILIKE`, `%`, `<->`, `similarity()`, and `word_similarity()` |
+| Bi-temporal range & exclusion | `internal/rangeidx` (`.vrng`) | Zero-alloc SIMD `DATERANGE` interval index enforcing non-overlapping `EXCLUDE USING gist` constraints with PostgreSQL SQLSTATE `23P01` |
+
 ## Limitations
 
 - **Write amplification and metadata copies:** A reopened durable collection
@@ -239,22 +255,22 @@ documents before any heap push (`TestLayeredDeadSkippedBeforePush`).
   `TestTinBuildHandleWarmZeroAlloc`).
   A `*tin.Index` from `TinIndex`/`TinIndexForPath` lives in the Go heap
   and reads no base file, so it stays usable after the snapshot closes.
-- **Single path:** One string path per index; no string arrays or multi-field
-  weighting.
-- **Fixed analyzer:** No stemming, stop words, or custom analyzers; Latin-1
-  folding only.
-- **Unbounded expansion:** Wildcards, regexes, and fuzzy terms scan the full
-  vocabulary per query.
-- **No snippets or facets:** Highlighting, snippets, and faceted counts are not
-  implemented.
+- **Single path per `.tin` index:** Each SQL `USING tin` index covers one
+  string path; weighted multi-field BM25F is available via `internal/tin`
+  `MultiFieldIndex`.
+- **Analyzers:** `tin` supports the default Latin-1 folding analyzer and the
+  Portuguese legal analyzer (`internal/tin/portuguese.go`); `internal/pgfts`
+  adds `simple`, `english`, and `portuguese` `regconfig` bridging. Faceted
+  counts are not implemented.
 - **Distributed search qualification:** distributed `==>`/`SCORE()` is
   covered by `gateway` and `shardservice` tests, not by a Linux multi-process
   chaos gate.
 
 ## Source map
 
-- Analyzer, TINQL, BM25: [internal/tin/tin.go](../../internal/tin/tin.go), [parse.go](../../internal/tin/parse.go), [bm25.go](../../internal/tin/bm25.go)
+- Analyzer, TINQL, BM25, Portuguese: [internal/tin/tin.go](../../internal/tin/tin.go), [parse.go](../../internal/tin/parse.go), [bm25.go](../../internal/tin/bm25.go), [portuguese.go](../../internal/tin/portuguese.go)
 - Heap & durable index builds: [store/store_index_tin.go](../../store/store_index_tin.go), [store/durable/store_file_tin.go](../../store/durable/store_file_tin.go), [store/durable/store_file_tin_compact.go](../../store/durable/store_file_tin_compact.go)
 - Layered view and streaming merge: [internal/tin/layered.go](../../internal/tin/layered.go), [layered_write.go](../../internal/tin/layered_write.go), [tombstones.go](../../internal/tin/tombstones.go)
+- Vector, sparse, ColBERT, hybrid, PG FTS, trigram & range: [internal/hnsw/index.go](../../internal/hnsw/index.go), [internal/hnsw/distributed.go](../../internal/hnsw/distributed.go), [internal/sparsevec/wand.go](../../internal/sparsevec/wand.go), [internal/colbert/index.go](../../internal/colbert/index.go), [internal/hybrid/engine.go](../../internal/hybrid/engine.go), [internal/pgfts/config.go](../../internal/pgfts/config.go), [internal/trgm/index.go](../../internal/trgm/index.go), [internal/rangeidx/partitioned_index.go](../../internal/rangeidx/partitioned_index.go)
 - Query binding & scoring: [query/match.go](../../query/match.go), [query/tin_topk.go](../../query/tin_topk.go), [query/score.go](../../query/score.go)
 - Tests: [internal/tin/parse_parity_test.go](../../internal/tin/parse_parity_test.go), [sql/driver/tin_fulltext_test.go](../../sql/driver/tin_fulltext_test.go), [vibedb_tin_test.go](../../vibedb_tin_test.go)

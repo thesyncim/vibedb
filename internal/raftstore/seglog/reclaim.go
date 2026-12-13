@@ -115,17 +115,8 @@ func (e *Engine) StartReclaimDeadPrefix() error {
 func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 	e.metaMu.Lock()
 	if e.sealPending {
-		select {
-		case sealErr := <-e.sealResults:
-			e.sealPending = false
-			if sealErr != nil {
-				e.metaMu.Unlock()
-				return nil, sealErr
-			}
-		default:
-			e.metaMu.Unlock()
-			return nil, errBoundsReclaimSealPending
-		}
+		e.metaMu.Unlock()
+		return nil, errBoundsReclaimSealPending
 	}
 	if e.closing {
 		e.metaMu.Unlock()
@@ -237,7 +228,11 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 		copy(compacted, retained)
 		compactedFences = make([]uint64, len(retained), newCapacity)
 	}
+	maintenanceHeld := true
 	defer func() {
+		if !maintenanceHeld {
+			return
+		}
 		e.metaMu.Lock()
 		e.maintenanceBusy = false
 		e.metaMu.Unlock()
@@ -329,6 +324,7 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 	slot := e.log.metadata.slot
 	ticket := &reclaimTicket{slot: slot, retired: append([]retiredDescriptor(nil), slot.Retired[:slot.RetiredCount]...), done: make(chan error, 1)}
 	e.maintenanceBusy = false
+	maintenanceHeld = false
 	e.cleanupTicket = ticket
 	e.metaMu.Unlock()
 	if err := e.enqueueCleanupTicket(ticket); err != nil {

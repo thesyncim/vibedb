@@ -12,17 +12,22 @@ endpoint's narrower surface is in [PostgreSQL wire](../api/pgwire.md).
 
 ## Implemented capabilities
 
-- **DDL, types & constraints:** Composite primary keys (up to 4 columns),
+- **DDL, types & constraints:** Composite primary keys and exact indexes (up to
+  8 columns), transactional DDL (`BEGIN ... COMMIT`/`ROLLBACK`/`SAVEPOINT`),
   `TIMESTAMP`/`INTERVAL` type names (string-valued; see
   [types](../reference/sql.md)), `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`,
   `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`, `GENERATED ALWAYS AS (...)
   STORED`, `DEFAULT`, `CHECK` (`23514`), `FOREIGN KEY ... REFERENCES` (all 5
   `ON DELETE`/`ON UPDATE` actions, `SAVEPOINT` atomicity, `DROP TABLE
-  CASCADE|RESTRICT`, `23503`), durable sequences (`CREATE`/`ALTER`/`DROP
+  CASCADE|RESTRICT`, `23503`), bi-temporal `DATERANGE` `EXCLUDE USING gist`
+  (`.vrng`, SQLSTATE `23P01`), durable sequences (`CREATE`/`ALTER`/`DROP
   SEQUENCE`, `nextval`/`currval`/`setval`/`lastval`), full `ALTER TABLE`
   column/constraint mutations, `CREATE [OR REPLACE] VIEW`, materialized views,
-  `ANALYZE`, extended indexes (`WHERE`, expression, `INCLUDE`, `DESC`/`NULLS`),
-  and durable SQL roles/table-level RBAC.
+  session temp tables (`ON COMMIT`), `ANALYZE`, extended indexes (`WHERE`,
+  expression, `INCLUDE`, `DESC`/`NULLS`), built-in `ext/` extensions,
+  `LANGUAGE sql`/`plpgsql` (`internal/sqlfunc`) and TinyGo WASM UDFs
+  (`internal/wasmext`), PG16 `pg_dump` + `vibedb import` (`internal/pgdump`),
+  and durable SQL roles/RBAC (embedded and cluster-wide CAS RBAC).
 - **Conditional & null-safe expressions:** `COALESCE`, `GREATEST`, `LEAST`,
   `NULLIF`, `IS [NOT] TRUE/FALSE`, `IS [NOT] DISTINCT FROM` (up to 1,024
   variadic args; exact numeric, text, and Boolean domains).
@@ -36,7 +41,14 @@ endpoint's narrower surface is in [PostgreSQL wire](../api/pgwire.md).
   primary key, single or composite (including `WHERE` predicates and
   branch-aware global-index maintenance in embedded and RF3 SQL).
 - **Row locking:** `SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE`
-  with `NOWAIT` and `SKIP LOCKED` in the embedded engine.
+  (with `OF <tables>`, `NOWAIT`, and `SKIP LOCKED`) in both the embedded engine
+  and the RF3 cluster gateway (Op-18 linearizable shard-leader locks, Wait-Die
+  `40P01`, `lock_timeout` `55P03`, savepoint release, and failover digest-CAS).
+- **Search, vector, hybrid & PG FTS:** `USING tin` / `==>` / `SCORE()` (with
+  Top-K Block-Max WAND and JOIN pushdown), PostgreSQL FTS (`to_tsvector` /
+  `ts_rank_cd` / `@@`, `.vfts` Portuguese `TIN`), SIMD HNSW (`.vhnsw`
+  `F32`/`SQ8`/`SQ4` + distributed scatter-gather), BGE-M3 `SPARSEVEC` (`.vspv`)
+  + ColBERT `MaxSim` (`.vcolb`) + 4-signal `RRF`, and `pg_trgm` BP128 (`.vtrgm`).
 - **Distributed reads, DML & `pgwire` parity:** Coordinator-side evaluation
   over bounded shard source relations for non-colocated joins, CTEs, windows,
   `UNION`, `HAVING`, and global aggregates, plus RF3 distributed DML (non-PK
@@ -50,9 +62,7 @@ endpoint's narrower surface is in [PostgreSQL wire](../api/pgwire.md).
 | --- | --- | --- |
 | `non_primary_key_conflict_target` | `ON CONFLICT` on columns other than the declared primary key (a secondary unique key) | Unique-index conflict arbitration in embedded and RF3 upsert paths |
 | `database_sql_copy` | `COPY` through `database/sql` | `database/sql` has no copy channel; `pgwire` implements `COPY ... FROM STDIN / TO STDOUT`, and file-path `COPY` is refused everywhere |
-| Cluster row locking | `FOR UPDATE`/`FOR SHARE` on the cluster endpoint | Refused with `0A000`: the cluster takes no row locks and no commit path validates a locked row against standalone writes |
-| Procedural & collations | Stored procedures, triggers, collations | Procedural runtime, trigger execution, locale collations |
-| Excluded | PostgreSQL FTS (`tsvector`/`tsquery`) | VibeDB uses its own `USING tin` / `==>` / `SCORE()` surface ([search](../api/search.md)) |
+| Triggers & collations | `CREATE TRIGGER`, locale collations | Trigger execution engine and ICU/locale collation sorting |
 
 ## Validation
 
