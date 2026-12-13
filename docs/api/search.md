@@ -195,7 +195,7 @@ SQL execution and persisted in crash-safe sidecars:
 
 | Engine | Package & sidecar | Capabilities |
 | --- | --- | --- |
-| Dense HNSW vector search | `internal/hnsw` (`.vhnsw`) | Zero-alloc SIMD AVX2/NEON HNSW with `F32`, 8-bit `SQ8`, and 4-bit `SQ4` quantization plus zero-alloc distributed multi-shard scatter-gather (`DistributedIndex`, qualified across 8+ shards) |
+| Dense HNSW vector search | `internal/hnsw` (`.vhnsw`) | Zero-alloc SIMD AVX2/NEON HNSW with `F32`, 8-bit `SQ8`, and 4-bit `SQ4` quantization plus zero-alloc distributed multi-shard scatter-gather (`DistributedIndex`, qualified across 8+ shards); `CREATE INDEX ... USING hnsw` and rebuilds extract vectors and link the graph on `GOMAXPROCS` workers (`ParallelBuilder`: per-node striped locks, serial level assignment, same `.vhnsw` format; searches wait for each bulk batch) |
 | BGE-M3 sparse lexical search | `internal/sparsevec` (`.vspv`) | Zero-alloc SIMD `SPARSEVEC` inverted index with Block-Max WAND top-K pruning |
 | ColBERT late-interaction reranking | `internal/colbert` (`.vcolb`) | Zero-alloc SIMD `MaxSim` multi-vector token reranking |
 | 4-signal hybrid retrieval | `internal/hybrid` | Composes Dense HNSW + Sparse BGE-M3 + BM25 `tin` + ColBERT `MaxSim` via Reciprocal Rank Fusion (`RRF`) or weighted linear blending in reusable scratch buffers |

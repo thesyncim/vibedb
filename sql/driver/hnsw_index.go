@@ -13,10 +13,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/hnsw"
@@ -58,22 +60,22 @@ type hnswCatalogFile struct {
 }
 
 type hnswIndexEntry struct {
-	mu          sync.RWMutex
-	meta        hnswIndexMeta
-	metric      hnsw.Metric
-	quant       hnsw.Quantization
-	vhnswPath   string
-	mapPath     string
-	colPtr      vibejson.CompiledPointer
-	idx         *hnsw.Index
-	nextDocID   uint64
-	docIDToKey  []string // dense 1-based docID -> storage key (slot 0 unused)
-	keyToDocID  map[string]uint64
-	parseBuf    []float32
-	strBuf      []byte
-	dirty       bool
-	metaDirty   bool
-	dirtyOps    int
+	mu         sync.RWMutex
+	meta       hnswIndexMeta
+	metric     hnsw.Metric
+	quant      hnsw.Quantization
+	vhnswPath  string
+	mapPath    string
+	colPtr     vibejson.CompiledPointer
+	idx        *hnsw.Index
+	nextDocID  uint64
+	docIDToKey []string // dense 1-based docID -> storage key (slot 0 unused)
+	keyToDocID map[string]uint64
+	parseBuf   []float32
+	strBuf     []byte
+	dirty      bool
+	metaDirty  bool
+	dirtyOps   int
 }
 
 type hnswRegistry struct {
@@ -492,8 +494,11 @@ func (d *database) hnswRegistryLocked() (*hnswRegistry, error) {
 			}
 		}
 		if !loaded {
-			// Crash-consistency auto-reconciliation: rebuild deterministically from
-			// the authoritative durable table collection and save atomically.
+			// Crash-consistency auto-reconciliation: rebuild from the authoritative
+			// durable table collection and save atomically. The rebuilt graph has
+			// the same nodes, levels and docIDs every time, but its links depend on
+			// worker scheduling, so two rebuilds of one table are equivalent in
+			// recall rather than byte-identical.
 			if err := d.rebuildHNSWEntryLocked(entry, t); err != nil {
 				return nil, fmt.Errorf("vibedb: rebuild HNSW index %q on open: %w", meta.Name, err)
 			}
@@ -600,6 +605,63 @@ func extractVectorFromJSON(colPtr vibejson.CompiledPointer, doc []byte, dst []fl
 	}
 }
 
+// HNSW rebuild pipeline bounds. The scan copies rows into one of two
+// rotating chunks of at most hnswBuildChunkRows rows / hnswBuildChunkBytes of
+// key+document bytes (a single larger row still forms its own chunk), so the
+// rebuild holds at most two chunks of raw rows plus one chunk of parsed
+// vectors outside the index's own storage, independent of table size.
+const (
+	hnswBuildChunkRows  = 4096
+	hnswBuildChunkBytes = 32 << 20
+	hnswExtractBlock    = 16 // rows claimed per extract-worker step
+)
+
+// hnswBuildChunk is one batch of scanned rows plus their extracted vectors.
+type hnswBuildChunk struct {
+	arena  []byte // row r: key = arena[start(r):keyEnd[r]], doc = arena[keyEnd[r]:docEnd[r]]
+	keyEnd []int
+	docEnd []int
+
+	// Extraction results per row, filled by extract workers.
+	vecWorker []int32 // worker arena holding the vector, -1 when the row has none
+	vecOff    []int
+	vecLen    []int
+	rowErr    []error
+}
+
+func (c *hnswBuildChunk) reset() {
+	c.arena = c.arena[:0]
+	c.keyEnd = c.keyEnd[:0]
+	c.docEnd = c.docEnd[:0]
+}
+
+func (c *hnswBuildChunk) rows() int { return len(c.docEnd) }
+
+func (c *hnswBuildChunk) row(r int) (key, doc []byte) {
+	start := 0
+	if r > 0 {
+		start = c.docEnd[r-1]
+	}
+	return c.arena[start:c.keyEnd[r]], c.arena[c.keyEnd[r]:c.docEnd[r]]
+}
+
+// hnswExtractWorker holds one extract worker's reusable buffers. arena holds
+// the worker's vectors for the current chunk; offsets are recorded per row
+// because arena may grow while the worker appends.
+type hnswExtractWorker struct {
+	parse []float32
+	str   []byte
+	arena []float32
+}
+
+// rebuildHNSWEntryLocked rebuilds e from a snapshot of t.
+//
+// Pipeline: the scan (serial, in key order) copies rows into bounded chunks;
+// a processing goroutine extracts each chunk's vectors from JSON with
+// GOMAXPROCS workers, then assigns docIDs and the key<->docID map serially in
+// scan order (identical to a serial rebuild, including which row's error is
+// reported first), then links the chunk into the graph with a parallel
+// hnsw.ParallelBuilder. Scanning the next chunk overlaps processing.
 func (d *database) rebuildHNSWEntryLocked(e *hnswIndexEntry, t *table) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -636,76 +698,65 @@ func (d *database) rebuildHNSWEntryLocked(e *hnswIndexEntry, t *table) error {
 	e.docIDToKey = make([]string, 1, estRows+1)
 	e.keyToDocID = make(map[string]uint64, estRows)
 
-	const batchSize = 256
-	batchIDs := make([]uint64, 0, batchSize)
-	batchVecs := make([][]float32, 0, batchSize)
-	var batchSlab []float32
-
-	flushBatch := func() error {
-		if len(batchIDs) == 0 {
-			return nil
-		}
-		if err := e.idx.InsertBatch(batchIDs, batchVecs); err != nil {
-			return err
-		}
-		batchIDs = batchIDs[:0]
-		batchVecs = batchVecs[:0]
-		batchSlab = batchSlab[:0]
-		return nil
+	workers := runtime.GOMAXPROCS(0)
+	b := &hnswRebuild{
+		e:       e,
+		estRows: estRows,
+		dim:     e.meta.Dim,
+		workers: make([]hnswExtractWorker, workers),
 	}
 
-	dim := e.meta.Dim
-	scanErr := rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
-		vec, strBuf, hasVec, parseErr := extractVectorFromJSON(e.colPtr, doc, e.parseBuf, e.strBuf)
-		e.parseBuf = vec
-		e.strBuf = strBuf
-		if parseErr != nil {
-			return parseErr
-		}
-		if !hasVec {
-			return nil
-		}
-		if dim == 0 {
-			dim = len(vec)
-			e.meta.Dim = dim
-			idx, newErr := hnsw.New(e.hnswConfig(dim, estRows))
-			if newErr != nil {
-				return newErr
+	free := make(chan *hnswBuildChunk, 2)
+	free <- &hnswBuildChunk{}
+	free <- &hnswBuildChunk{}
+	work := make(chan *hnswBuildChunk, 2)
+	var failed atomic.Bool
+	var procErr error
+	procDone := make(chan struct{})
+	go func() {
+		defer close(procDone)
+		for c := range work {
+			if procErr == nil {
+				if err := b.processChunk(c); err != nil {
+					procErr = err
+					failed.Store(true)
+				}
 			}
-			e.idx = idx
-			batchSlab = make([]float32, 0, batchSize*dim)
-		} else if e.idx == nil {
-			idx, newErr := hnsw.New(e.hnswConfig(dim, estRows))
-			if newErr != nil {
-				return newErr
-			}
-			e.idx = idx
-			batchSlab = make([]float32, 0, batchSize*dim)
+			free <- c
 		}
-		if len(vec) != dim {
-			return fmt.Errorf("vibedb: HNSW index %q dimension mismatch: expected %d, got %d", e.meta.Name, dim, len(vec))
-		}
-		e.nextDocID++
-		docID := e.nextDocID
-		keyStr := string(key)
-		e.docIDToKey = append(e.docIDToKey, keyStr)
-		e.keyToDocID[keyStr] = docID
+	}()
 
-		start := len(batchSlab)
-		batchSlab = append(batchSlab, vec...)
-		batchIDs = append(batchIDs, docID)
-		batchVecs = append(batchVecs, batchSlab[start:start+dim])
-		if len(batchIDs) == batchSize {
-			return flushBatch()
+	errStopped := errors.New("hnsw rebuild stopped")
+	cur := <-free
+	cur.reset()
+	scanErr := rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+		if failed.Load() {
+			return errStopped
+		}
+		cur.arena = append(cur.arena, key...)
+		cur.keyEnd = append(cur.keyEnd, len(cur.arena))
+		cur.arena = append(cur.arena, doc...)
+		cur.docEnd = append(cur.docEnd, len(cur.arena))
+		if cur.rows() >= hnswBuildChunkRows || len(cur.arena) >= hnswBuildChunkBytes {
+			work <- cur
+			cur = <-free
+			cur.reset()
 		}
 		return nil
 	})
+	if scanErr == nil && cur.rows() > 0 {
+		work <- cur
+	}
+	close(work)
+	<-procDone
+	if procErr != nil {
+		return procErr
+	}
 	if scanErr != nil {
 		return scanErr
 	}
-	if err := flushBatch(); err != nil {
-		return err
-	}
+
+	dim := b.dim
 	if e.idx == nil && dim > 0 {
 		idx, err := hnsw.New(e.hnswConfig(dim, 0))
 		if err != nil {
@@ -714,6 +765,106 @@ func (d *database) rebuildHNSWEntryLocked(e *hnswIndexEntry, t *table) error {
 		e.idx = idx
 	}
 	return nil
+}
+
+// hnswRebuild is the state of one rebuildHNSWEntryLocked call, owned by the
+// processing goroutine.
+type hnswRebuild struct {
+	e       *hnswIndexEntry
+	estRows int
+	dim     int
+	workers []hnswExtractWorker
+	builder *hnsw.ParallelBuilder
+	ids     []uint64
+	vecs    [][]float32
+}
+
+// processChunk extracts c's vectors in parallel, assigns docIDs in row order
+// and links the chunk's vectors into the index.
+func (b *hnswRebuild) processChunk(c *hnswBuildChunk) error {
+	e := b.e
+	n := c.rows()
+	c.vecWorker = slices.Grow(c.vecWorker[:0], n)[:n]
+	c.vecOff = slices.Grow(c.vecOff[:0], n)[:n]
+	c.vecLen = slices.Grow(c.vecLen[:0], n)[:n]
+	c.rowErr = slices.Grow(c.rowErr[:0], n)[:n]
+
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	nw := min(len(b.workers), (n+hnswExtractBlock-1)/hnswExtractBlock)
+	wg.Add(nw)
+	for w := 0; w < nw; w++ {
+		go func(w int) {
+			defer wg.Done()
+			ws := &b.workers[w]
+			ws.arena = ws.arena[:0]
+			for {
+				lo := int(next.Add(hnswExtractBlock)) - hnswExtractBlock
+				if lo >= n {
+					return
+				}
+				hi := min(lo+hnswExtractBlock, n)
+				for r := lo; r < hi; r++ {
+					_, doc := c.row(r)
+					vec, strBuf, hasVec, err := extractVectorFromJSON(e.colPtr, doc, ws.parse, ws.str)
+					ws.parse = vec
+					ws.str = strBuf
+					c.rowErr[r] = err
+					c.vecWorker[r] = -1
+					if err != nil || !hasVec {
+						continue
+					}
+					c.vecWorker[r] = int32(w)
+					c.vecOff[r] = len(ws.arena)
+					c.vecLen[r] = len(vec)
+					ws.arena = append(ws.arena, vec...)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	b.ids = b.ids[:0]
+	b.vecs = b.vecs[:0]
+	for r := 0; r < n; r++ {
+		if err := c.rowErr[r]; err != nil {
+			return err
+		}
+		w := c.vecWorker[r]
+		if w < 0 {
+			continue
+		}
+		vec := b.workers[w].arena[c.vecOff[r] : c.vecOff[r]+c.vecLen[r]]
+		if b.dim == 0 {
+			b.dim = len(vec)
+			e.meta.Dim = b.dim
+		}
+		if e.idx == nil {
+			idx, err := hnsw.New(e.hnswConfig(b.dim, b.estRows))
+			if err != nil {
+				return err
+			}
+			e.idx = idx
+		}
+		if len(vec) != b.dim {
+			return fmt.Errorf("vibedb: HNSW index %q dimension mismatch: expected %d, got %d", e.meta.Name, b.dim, len(vec))
+		}
+		key, _ := c.row(r)
+		e.nextDocID++
+		docID := e.nextDocID
+		keyStr := string(key)
+		e.docIDToKey = append(e.docIDToKey, keyStr)
+		e.keyToDocID[keyStr] = docID
+		b.ids = append(b.ids, docID)
+		b.vecs = append(b.vecs, vec)
+	}
+	if len(b.ids) == 0 {
+		return nil
+	}
+	if b.builder == nil {
+		b.builder = e.idx.NewParallelBuilder(len(b.workers))
+	}
+	return b.builder.InsertBatch(b.ids, b.vecs)
 }
 
 // --- DDL: CREATE INDEX ... USING hnsw & DROP INDEX ---------------------------

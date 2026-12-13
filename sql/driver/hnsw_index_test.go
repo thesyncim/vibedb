@@ -806,3 +806,166 @@ func BenchmarkSQLHNSW2000x128PushdownZeroAlloc(b *testing.B) {
 		}
 	}
 }
+
+// TestHNSWRebuildParallelPipeline checks the chunked parallel rebuild across
+// several pipeline chunks: docIDs are assigned densely in scan order skipping
+// rows without a vector (exactly what a serial rebuild assigns), the
+// key<->docID maps agree, every vector is findable under its own key, and the
+// first failing row in scan order decides the error.
+func TestHNSWRebuildParallelPipeline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hnsw_rebuild_pipeline.db")
+	db, err := openDatabase(path)
+	if err != nil {
+		t.Fatalf("openDatabase: %v", err)
+	}
+	defer db.close()
+	conn := &conn{db: db}
+	conn.exec.Options.Workers = 1
+	conn.exec.Options.Extensions = db.extensions
+	conn.exec.Options.CustomFuncs = db.wasmFuncs
+	ctx := context.Background()
+	execSQL := func(q string, args ...any) error {
+		t.Helper()
+		s, err := conn.prepareContext(ctx, q)
+		if err != nil {
+			return err
+		}
+		defer s.Close()
+		_, err = s.exec(ctx, args)
+		return err
+	}
+	mustExec := func(q string, args ...any) {
+		t.Helper()
+		if err := execSQL(q, args...); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+
+	const dim = 8
+	numRows := 2*hnswBuildChunkRows + 1300
+	if isDriverRaceDetector() {
+		numRows = hnswBuildChunkRows + 700
+	}
+	vecs := makeUnitVectors(numRows, dim, 8080)
+	hasVec := func(i int) bool { return i%7 != 3 }
+
+	mustExec(`CREATE EXTENSION vector`)
+	mustExec(`CREATE TABLE docs (id INTEGER PRIMARY KEY, embedding VECTOR(8))`)
+	mustExec(`CREATE TABLE raw (id INTEGER PRIMARY KEY, emb TEXT)`)
+	const batch = 64 // durable write-batch bound
+	for start := 0; start < numRows; start += batch {
+		end := min(start+batch, numRows)
+		var docsSQL, rawSQL strings.Builder
+		docsSQL.WriteString("INSERT INTO docs (id, embedding) VALUES ")
+		rawSQL.WriteString("INSERT INTO raw (id, emb) VALUES ")
+		var docsArgs, rawArgs []any
+		for i := start; i < end; i++ {
+			if i > start {
+				docsSQL.WriteByte(',')
+				rawSQL.WriteByte(',')
+			}
+			docsSQL.WriteString("(?, ?)")
+			rawSQL.WriteString("(?, ?)")
+			if hasVec(i) {
+				docsArgs = append(docsArgs, int64(i+1), formatVecText(vecs[i]))
+			} else {
+				docsArgs = append(docsArgs, int64(i+1), nil)
+			}
+			text := formatVecText(vecs[i])
+			switch i {
+			case numRows - 900: // first failure in scan order: wrong dimension
+				text = "[1,2,3]"
+			case numRows - 400: // later failure: malformed
+				text = "[1,2,oops]"
+			}
+			rawArgs = append(rawArgs, int64(i+1), text)
+		}
+		mustExec(docsSQL.String(), docsArgs...)
+		mustExec(rawSQL.String(), rawArgs...)
+	}
+
+	mustExec(`CREATE INDEX idx_pipe ON docs (embedding) USING hnsw WITH (quantization = 'f32', metric = 'l2')`)
+	entry := db.hnsw.lookupForQuery("docs", "/embedding", hnsw.MetricL2)
+	if entry == nil || entry.idx == nil {
+		t.Fatal("expected live HNSW index entry")
+	}
+
+	// Serial reference: scan order, rows with a vector only.
+	tbl := db.tables["docs"]
+	limits, err := tableMutationLimits(tbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := tbl.collection.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantKeys []string
+	var parseBuf []float32
+	var strBuf []byte
+	err = rangeTableSnapshotRaw(tbl, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+		vec, sb, ok, perr := extractVectorFromJSON(entry.colPtr, doc, parseBuf, strBuf)
+		parseBuf, strBuf = vec, sb
+		if perr != nil {
+			return perr
+		}
+		if ok {
+			wantKeys = append(wantKeys, string(key))
+		}
+		return nil
+	})
+	snap.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(entry.docIDToKey[1:], wantKeys) {
+		t.Fatalf("docIDToKey differs from serial scan order (%d vs %d keys)", len(entry.docIDToKey)-1, len(wantKeys))
+	}
+	if entry.nextDocID != uint64(len(wantKeys)) || len(entry.keyToDocID) != len(wantKeys) || entry.idx.Len() != len(wantKeys) {
+		t.Fatalf("nextDocID=%d keyToDocID=%d idx.Len=%d, want %d", entry.nextDocID, len(entry.keyToDocID), entry.idx.Len(), len(wantKeys))
+	}
+	for i, k := range wantKeys {
+		if entry.keyToDocID[k] != uint64(i+1) {
+			t.Fatalf("keyToDocID[%q] = %d, want %d", k, entry.keyToDocID[k], i+1)
+		}
+	}
+	// Every sampled vector must be its own nearest neighbour, and the docID
+	// must map to the key of the row that stores that vector.
+	snap, err = tbl.collection.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	var docBuf []byte
+	for i := 0; i < numRows; i += 37 {
+		if !hasVec(i) {
+			continue
+		}
+		res, err := entry.idx.Search(vecs[i], 1, 64)
+		if err != nil || len(res) != 1 {
+			t.Fatalf("Search row %d: %v %v", i, res, err)
+		}
+		if res[0].Distance > 1e-5 {
+			t.Fatalf("row %d nearest distance %g, want ~0", i, res[0].Distance)
+		}
+		var found bool
+		docBuf, found, err = snapshotAppendRawForTable(tbl, snap, docBuf[:0], []byte(entry.docIDToKey[res[0].ID]))
+		if err != nil || !found {
+			t.Fatalf("row %d: key of docID %d not found: %v", i, res[0].ID, err)
+		}
+		stored, _, ok, err := extractVectorFromJSON(entry.colPtr, docBuf, nil, nil)
+		if err != nil || !ok {
+			t.Fatalf("row %d: stored vector: ok=%v err=%v", i, ok, err)
+		}
+		for d := range stored {
+			if math.Abs(float64(stored[d]-vecs[i][d])) > 1e-5 {
+				t.Fatalf("row %d: docID %d maps to a row holding a different vector", i, res[0].ID)
+			}
+		}
+	}
+
+	err = execSQL(`CREATE INDEX idx_raw ON raw (emb) USING hnsw WITH (quantization = 'f32', metric = 'l2')`)
+	if err == nil || !strings.Contains(err.Error(), "dimension mismatch") {
+		t.Fatalf("CREATE INDEX on raw = %v, want the first (dimension mismatch) error in scan order", err)
+	}
+}

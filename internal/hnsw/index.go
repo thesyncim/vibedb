@@ -526,6 +526,14 @@ func (idx *Index) setNeighborsLocked(nodeID uint32, lc int, selected []candidate
 }
 
 func (idx *Index) addLinkLocked(from, to uint32, dist float32, lc, layerCap int) {
+	idx.addLinkWith(&idx.ins, from, to, dist, lc, layerCap)
+}
+
+// addLinkWith adds the directed link from->to at layer lc using scratch s for
+// diversity pruning when from's list is full. The caller must exclusively own
+// from's neighbor lists (idx.mu write lock, or from's stripe lock during a
+// parallel build).
+func (idx *Index) addLinkWith(s *insertScratch, from, to uint32, dist float32, lc, layerCap int) {
 	if lc == 0 {
 		base := int(from) * idx.maxM0
 		deg := int(idx.l0Count[from])
@@ -541,13 +549,13 @@ func (idx *Index) addLinkLocked(from, to uint32, dist float32, lc, layerCap int)
 			return
 		}
 		// Neighbor list full: prune with diversity heuristic.
-		work := idx.ins.workBuf[:0]
+		work := s.workBuf[:0]
 		work = append(work, candidate{id: to, dist: dist})
 		for _, existing := range nbrs {
 			work = append(work, candidate{id: existing, dist: idx.store.distNodes(from, existing)})
 		}
-		idx.ins.workBuf = work
-		selected := idx.selectNeighborsHeuristicLocked(work, layerCap)
+		s.workBuf = work
+		selected := idx.selectNeighborsHeuristicWith(s, work, layerCap)
 		idx.setNeighborsLocked(from, 0, selected)
 		return
 	}
@@ -566,13 +574,13 @@ func (idx *Index) addLinkLocked(from, to uint32, dist float32, lc, layerCap int)
 		idx.upperCounts[slot] = uint16(deg + 1)
 		return
 	}
-	work := idx.ins.workBuf[:0]
+	work := s.workBuf[:0]
 	work = append(work, candidate{id: to, dist: dist})
 	for _, existing := range nbrs {
 		work = append(work, candidate{id: existing, dist: idx.store.distNodes(from, existing)})
 	}
-	idx.ins.workBuf = work
-	selected := idx.selectNeighborsHeuristicLocked(work, layerCap)
+	s.workBuf = work
+	selected := idx.selectNeighborsHeuristicWith(s, work, layerCap)
 	idx.setNeighborsLocked(from, lc, selected)
 }
 
@@ -581,15 +589,22 @@ func (idx *Index) addLinkLocked(from, to uint32, dist float32, lc, layerCap int)
 // Mutates work in place (sorting ascending by distance) and returns a slice
 // backed by idx.ins.selected.
 func (idx *Index) selectNeighborsHeuristicLocked(work []candidate, maxConn int) []candidate {
+	return idx.selectNeighborsHeuristicWith(&idx.ins, work, maxConn)
+}
+
+// selectNeighborsHeuristicWith is selectNeighborsHeuristicLocked with explicit
+// scratch; the returned slice is backed by s.selected. It reads only immutable
+// vector data, so parallel builders call it with per-worker scratch.
+func (idx *Index) selectNeighborsHeuristicWith(s *insertScratch, work []candidate, maxConn int) []candidate {
 	sortCandidates(work)
 	if len(work) <= maxConn {
-		sel := idx.ins.selected[:0]
+		sel := s.selected[:0]
 		sel = append(sel, work...)
-		idx.ins.selected = sel
+		s.selected = sel
 		return sel
 	}
-	sel := idx.ins.selected[:0]
-	disc := idx.ins.discarded[:0]
+	sel := s.selected[:0]
+	disc := s.discarded[:0]
 
 	for _, e := range work {
 		if len(sel) >= maxConn {
@@ -616,8 +631,8 @@ func (idx *Index) selectNeighborsHeuristicLocked(work []candidate, maxConn int) 
 		}
 		sel = append(sel, d)
 	}
-	idx.ins.selected = sel
-	idx.ins.discarded = disc
+	s.selected = sel
+	s.discarded = disc
 	return sel
 }
 
