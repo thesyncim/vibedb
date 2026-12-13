@@ -321,7 +321,9 @@ func encodeOverflowPageStored(
 		return nil, err
 	}
 	payloadLength := OverflowPagePayloadHeaderSize + len(stored)
-	payload, err := InitPage(dst, PageHeader{
+	// The payload header and stored bytes below fill the payload exactly, so
+	// the page is written in one pass rather than cleared and then overwritten.
+	payload, err := initPageAroundPayload(dst, PageHeader{
 		StoreID: header.StoreID, Generation: header.Generation, LogicalID: header.LogicalID,
 		PageSize: header.PageSize, PayloadLength: uint32(payloadLength), Kind: PageOverflow,
 	})
