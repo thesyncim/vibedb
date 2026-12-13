@@ -11,6 +11,15 @@ package durable
 // while deferred the file set may hold any mixture of old and new pages, and it
 // must not be trusted. Close does not fence a deferred collection.
 //
+// Because nothing written while deferred is ever recovered, a journal-backed
+// synchronous collection also stops writing what exists only for recovery: it
+// appends no recovery-journal record, so the journal neither grows nor forces
+// a checkpoint to make room (journalBypassed), and no checkpoint punches holes
+// for the extents it frees (punchDurableFreeExtentsBatchLocked). Checkpoints
+// still run, driven by page-cache and pending-parent pressure, and still
+// recycle the empty journal to the durable generation. Close folds every
+// acknowledged mutation into a root as it always does.
+//
 // It exists for bulk loads whose owner makes an interrupted load detectable
 // before calling it (for example with a durable in-progress marker) and calls
 // ResumeSyncs before reporting the load complete. The mode is runtime-only and
@@ -19,7 +28,13 @@ func (c *Collection) DeferSyncs() error {
 	if c == nil || c.committer == nil {
 		return ErrClosed
 	}
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	if c.closed {
+		return ErrClosed
+	}
 	c.syncDeferral.SetDeferred(true)
+	c.journalBypass = true
 	return nil
 }
 
@@ -32,6 +47,9 @@ func (c *Collection) DeferSyncs() error {
 func (c *Collection) ResumeSyncs() error {
 	if c == nil || c.committer == nil {
 		return ErrClosed
+	}
+	if err := c.endJournalBypass(); err != nil {
+		return err
 	}
 	c.syncDeferral.SetDeferred(false)
 	if err := c.Flush(); err != nil {
@@ -48,6 +66,75 @@ func (c *Collection) ResumeSyncs() error {
 		}
 	}
 	return c.syncDeferral.Fence(c.file)
+}
+
+// endJournalBypass ends the journal bypass inside one writer hold: the
+// checkpoint folds every mutation published without a recovery record into a
+// root and recycles the journal to that root's generation, so the first record
+// any later mutation appends starts a valid chain over a root that already
+// holds the bypassed mutations. Clearing the flag before that fold would let a
+// concurrent mutation journal a record whose replay, after a crash, skips
+// them. A failure leaves the bypass in place.
+func (c *Collection) endJournalBypass() error {
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	if !c.journalBypass {
+		return nil
+	}
+	if c.closed {
+		return ErrClosed
+	}
+	if c.syncJournalLane() {
+		if err := c.checkpointBufferedLocked(); err != nil {
+			return err
+		}
+	}
+	c.journalBypass = false
+	return nil
+}
+
+// bypassedFoldWindowShare bounds a bypassed lane's buffered window to one
+// quarter of the page cache; see ensureBypassedFoldHeadroomLocked.
+const bypassedFoldWindowShare = 4
+
+// ensureBypassedFoldHeadroomLocked is the checkpoint cadence of a bypassed
+// lane. With records, the journal-backed lane folds whenever a record does not
+// fit its journal, which keeps the buffered window to about one batch. Without
+// them nothing else folds the window before the page cache is full, and the
+// fold that publishes it stages a durable copy of every buffered extent while
+// the originals stay dirty: it needs about as much free cache again as the
+// window holds, and a full cache refuses it (a structural split's fold is the
+// first to meet that). So fold first when the dirty window plus need, the
+// cache the caller is about to reserve, would pass a quarter of the cache. The
+// fold's copy then fits in another quarter, and half the cache is left for its
+// parent pages, the free log and the placement slack between extents. When
+// nothing is buffered or awaiting a flush the write alone is the smallest
+// window there is and is admitted. It reports whether it checkpointed, which
+// leaves the caller's plan stale. The caller holds writer.
+func (c *Collection) ensureBypassedFoldHeadroomLocked(
+	need uint64, checkpointOnPressure bool,
+) (bool, error) {
+	if !c.journalBypassed() || c.cache == nil {
+		return false, nil
+	}
+	dirty, capacity := c.cache.DirtyWindow()
+	if dirty <= capacity && need <= capacity-dirty &&
+		dirty+need <= capacity/bypassedFoldWindowShare {
+		return false, nil
+	}
+	if len(c.primaryPendingParents) == 0 && c.primaryTailSplit == nil &&
+		!c.primaryUnifiedOverlay.hasPending() &&
+		c.committer.PublishedGeneration() <= c.committer.DurableGeneration() {
+		return false, nil
+	}
+	if !checkpointOnPressure {
+		return false, ErrCheckpointGroupPressure
+	}
+	if err := c.checkpointBufferedLocked(); err != nil {
+		return false, err
+	}
+	c.automaticCheckpoints.Add(1)
+	return true, nil
 }
 
 // SyncsDeferred reports whether DeferSyncs is in effect.

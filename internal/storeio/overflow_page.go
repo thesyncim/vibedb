@@ -321,7 +321,9 @@ func encodeOverflowPageStored(
 		return nil, err
 	}
 	payloadLength := OverflowPagePayloadHeaderSize + len(stored)
-	payload, err := InitPage(dst, PageHeader{
+	// The payload header and stored bytes below fill the payload exactly, so
+	// the page is written in one pass rather than cleared and then overwritten.
+	payload, err := initPageAroundPayload(dst, PageHeader{
 		StoreID: header.StoreID, Generation: header.Generation, LogicalID: header.LogicalID,
 		PageSize: header.PageSize, PayloadLength: uint32(payloadLength), Kind: PageOverflow,
 	})
@@ -399,6 +401,45 @@ func PeekAdmittedCachedOverflowHeader(pageHeader PageHeader, payload []byte, fil
 		return OverflowPageHeader{}, err
 	}
 	return header, nil
+}
+
+// CarryAdmittedCachedOverflowPiece validates an already CRC-admitted overflow
+// page's structure and bounds, appends its stored bytes to arena, and returns
+// its header and a prepared piece that borrows the appended copy, with the
+// grown arena. The stored bytes are carried, not decoded: encoding the piece
+// under a new identity with EncodePreparedOverflowPage writes them unchanged,
+// so moving a chain to new extents costs no LZ4 work, and the page equals the
+// one PrepareOverflowPiece and EncodePreparedOverflowPage make from the
+// piece's uncompressed bytes. Readers verify the LZ4 stream of the new page as
+// they do of any page. Earlier pieces stay valid when arena grows.
+func CarryAdmittedCachedOverflowPiece(
+	arena []byte, pageHeader PageHeader, payload []byte,
+	fileEnd, nextLogicalID uint64, allocationQuantum uint32,
+) (OverflowPageHeader, OverflowPreparedPiece, []byte, error) {
+	if pageHeader.PayloadLength != uint32(len(payload)) {
+		return OverflowPageHeader{}, OverflowPreparedPiece{}, arena,
+			fmt.Errorf("%w: header, version, or reserved bytes", ErrOverflowPageCorrupt)
+	}
+	header, stored, uncompressedLen, flags, err := parseOverflowPagePayload(
+		pageHeader, payload, fileEnd, nextLogicalID, allocationQuantum,
+	)
+	if err != nil {
+		return OverflowPageHeader{}, OverflowPreparedPiece{}, arena, err
+	}
+	extent, ok := overflowExtentForStored(len(stored), allocationQuantum)
+	if !ok || flags&OverflowFlagLZ4 != 0 &&
+		!overflowLZ4SavesSpace(len(stored), int(uncompressedLen)) {
+		return OverflowPageHeader{}, OverflowPreparedPiece{}, arena,
+			fmt.Errorf("%w: carried piece layout", ErrOverflowPageCorrupt)
+	}
+	start := len(arena)
+	arena = append(arena, stored...)
+	return header, OverflowPreparedPiece{
+		stored:          arena[start:len(arena):len(arena)],
+		uncompressedLen: int(uncompressedLen),
+		flags:           flags,
+		extentSize:      extent,
+	}, arena, nil
 }
 
 // ReadOverflowPage validates one overflow page and appends its uncompressed

@@ -297,9 +297,15 @@ func (c *Collection) punchDurableFreeExtentsLocked() error {
 	return err
 }
 
+// punchDurableFreeExtentsBatchLocked does nothing while DeferSyncs is in
+// effect. Neither fence it must follow has been issued then, and the load that
+// deferred them reuses the freed extents it would punch, so the punch would
+// only be paid for twice. The pass returns authority zero, so the first
+// physical generation after ResumeSyncs runs it as usual.
 func (c *Collection) punchDurableFreeExtentsBatchLocked() (uint64, error) {
 	if c == nil || c.file == nil || c.committer == nil || c.reclaimer == nil ||
 		c.holePunchDisabled || c.holePunchInBackoff() ||
+		c.syncDeferral.Deferred() ||
 		(cap(c.freeImageScratch) == 0 && c.freeImageScratchCapacity == 0) {
 		return 0, nil
 	}

@@ -133,17 +133,45 @@ func InitPage(dst []byte, header PageHeader) ([]byte, error) {
 	}
 	page := dst[:int(header.PageSize)]
 	clear(page)
+	writePageHeader(page, header)
+	end := PageHeaderSize + int(header.PayloadLength)
+	return page[PageHeaderSize:end:end], nil
+}
+
+// initPageAroundPayload is InitPage for an encoder that overwrites every
+// payload byte before sealing: it writes the whole header, reserved bytes
+// included, and zeroes only the padding between the payload and the trailer,
+// so each byte of the page is written once. The returned window aliases dst
+// and still holds whatever dst held; sealing it before the caller has filled
+// all of it makes those bytes durable.
+func initPageAroundPayload(dst []byte, header PageHeader) ([]byte, error) {
+	if err := validatePageHeader(header); err != nil {
+		return nil, err
+	}
+	if uint64(len(dst)) < uint64(header.PageSize) {
+		return nil, fmt.Errorf("%w: page buffer has %d bytes, need %d", ErrInvalidWrite, len(dst), header.PageSize)
+	}
+	page := dst[:int(header.PageSize)]
+	writePageHeader(page, header)
+	end := PageHeaderSize + int(header.PayloadLength)
+	clear(page[end : len(page)-PageTrailerSize])
+	return page[PageHeaderSize:end:end], nil
+}
+
+// writePageHeader writes every byte of the canonical header, the reserved
+// ranges as zero.
+func writePageHeader(page []byte, header PageHeader) {
 	copy(page[0:8], pageMagic)
 	binary.LittleEndian.PutUint16(page[8:10], pageVersion)
 	binary.LittleEndian.PutUint16(page[10:12], PageHeaderSize)
 	page[12] = byte(header.Kind)
+	clear(page[13:16])
 	binary.LittleEndian.PutUint32(page[16:20], header.PageSize)
 	binary.LittleEndian.PutUint32(page[20:24], header.PayloadLength)
 	binary.LittleEndian.PutUint64(page[24:32], header.Generation)
 	binary.LittleEndian.PutUint64(page[32:40], header.LogicalID)
 	copy(page[40:56], header.StoreID[:])
-	end := PageHeaderSize + int(header.PayloadLength)
-	return page[PageHeaderSize:end:end], nil
+	clear(page[56:PageHeaderSize])
 }
 
 // SealPage validates a page initialized by InitPage and writes its CRC32C

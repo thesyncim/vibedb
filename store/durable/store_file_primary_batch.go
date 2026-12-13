@@ -1642,6 +1642,11 @@ func (c *Collection) preparePrimaryBatchConditionalLocked(
 			ErrConditionalPrepareUnsupportedJournal,
 		)
 	}
+	if c.journalBypassed() {
+		// The prepare record exists only for recovery to resolve against the
+		// decision log, and nothing written while bypassed is recovered.
+		return nil
+	}
 	plan, err := c.journal.PrepareConditionalBatch(c.batchJournalEntries)
 	if err != nil {
 		return err
@@ -2124,6 +2129,12 @@ func (c *Collection) ensurePrimaryBatchCapacityWithPolicy(
 		}
 		c.automaticCheckpoints.Add(1)
 		return true, nil
+	}
+	// A bypassed lane reserves no journal room below; this is its cadence.
+	if checkpointed, err := c.ensureBypassedFoldHeadroomLocked(
+		requiredDirty, checkpointOnPressure,
+	); err != nil || checkpointed {
+		return checkpointed, err
 	}
 	var journalErr error
 	if conditional {
