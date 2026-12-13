@@ -389,6 +389,8 @@ func TestLexSimplexWarmParseZeroAllocs(t *testing.T) {
 		{"vector cosine order by", `SELECT id, embedding <=> '[0.1,0.2,0.3]'::vector FROM article_versions ORDER BY embedding <=> '[0.1,0.2,0.3]'::vector LIMIT 10`},
 		{"daterange overlaps", `SELECT id FROM article_versions WHERE valid_range && '[2020-01-01,2021-01-01)'::daterange`},
 		{"daterange contains date", `SELECT id FROM article_versions WHERE valid_range @> DATE '2018-06-15'`},
+		{"daterange contains cast date", `SELECT id FROM article_versions WHERE valid_range @> '2018-06-15'::date`},
+		{"daterange contains cast parameter", `SELECT id FROM article_versions WHERE valid_range @> ?::date`},
 		{"array contains literal", `SELECT id FROM court_decisions WHERE cited_articles @> ARRAY['CC:art_442']`},
 	}
 	for _, tc := range cases {

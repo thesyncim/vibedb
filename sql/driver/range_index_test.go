@@ -89,6 +89,23 @@ func TestRangeIdxExcludeAndGiSTEndToEnd(t *testing.T) {
 	if gotID != 2 {
 		t.Fatalf("point @> got id = %d, want 2", gotID)
 	}
+	// The cast spellings of the element operand name the same date.
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`SELECT id FROM article_versions WHERE valid_range @> '2023-06-01'::date`, nil},
+		{`SELECT id FROM article_versions WHERE valid_range @> '2023-06-01'::pg_catalog.date`, nil},
+		{`SELECT id FROM article_versions WHERE valid_range @> ?::date`, []any{"2023-06-01"}},
+	} {
+		gotID = 0
+		if err := db.QueryRow(q.sql, q.args...).Scan(&gotID); err != nil {
+			t.Fatalf("%s: %v", q.sql, err)
+		}
+		if gotID != 2 {
+			t.Fatalf("%s got id = %d, want 2", q.sql, gotID)
+		}
+	}
 
 	var count int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM article_versions WHERE valid_range && '[2021-01-01,2021-06-01)'`).Scan(&count); err != nil {
