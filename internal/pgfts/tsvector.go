@@ -2,7 +2,10 @@ package pgfts
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"hash/maphash"
+	"slices"
 	"strconv"
 	"unicode"
 	"unicode/utf8"
@@ -26,7 +29,7 @@ func ToTSVectorInto(dst *TSVector, cfg Config, text string) *TSVector {
 
 	switch cfg {
 	case ConfigPortuguese:
-		dst.portToks, dst.rawArena = (tin.PortugueseAnalyzer{RemoveStopwords: true}).TokenizeInto(text, dst.portToks, dst.rawArena)
+		dst.portToks, dst.rawArena = (tin.PortugueseAnalyzer{RemoveStopwords: true}).TokenizeCachedInto(text, dst.portToks, dst.rawArena, &dst.portWords)
 		for _, pt := range dst.portToks {
 			pos := pt.Pos + 1
 			if pos > uint32(MaxPosition) {
@@ -62,7 +65,7 @@ func ToTSVectorBytesInto(dst *TSVector, cfg Config, text []byte) *TSVector {
 
 	switch cfg {
 	case ConfigPortuguese:
-		dst.portToks, dst.rawArena = (tin.PortugueseAnalyzer{RemoveStopwords: true}).TokenizeBytesInto(text, dst.portToks, dst.rawArena)
+		dst.portToks, dst.rawArena = (tin.PortugueseAnalyzer{RemoveStopwords: true}).TokenizeBytesCachedInto(text, dst.portToks, dst.rawArena, &dst.portWords)
 		for _, pt := range dst.portToks {
 			pos := pt.Pos + 1
 			if pos > uint32(MaxPosition) {
@@ -216,154 +219,137 @@ func scanTSVectorBytes(dst *TSVector, cfg Config, text []byte) {
 	flush()
 }
 
-// finalizeTSVector sorts dst.rawToks and compacts unique lexemes and sorted
-// deduplicated positions into dst.Entries, dst.Positions, and dst.Arena.
+// lexemeHashSeed keys the grouping hash of finalizeTSVector. The hash only
+// decides which staged tokens are compared, never the output, so a per-process
+// seed is sound.
+var lexemeHashSeed = maphash.MakeSeed()
+
+// lexemeOrderKey returns the first eight bytes of lex as a big-endian integer,
+// zero-padded. Two keys that differ order their lexemes exactly as
+// bytes.Compare does; equal keys decide nothing.
+func lexemeOrderKey(lex []byte) uint64 {
+	if len(lex) >= 8 {
+		return binary.BigEndian.Uint64(lex)
+	}
+	var key uint64
+	for i, c := range lex {
+		key |= uint64(c) << (56 - 8*uint(i))
+	}
+	return key
+}
+
+// finalizeTSVector turns the staged tokens in dst.rawToks into the vector:
+// each distinct lexeme once, in byte order, with its positions ascending and
+// deduplicated (of two entries at one position the higher weight is kept).
+//
+// A document repeats its vocabulary, so tokens are first grouped by lexeme in
+// a hash table and only the distinct lexemes are sorted. Tokens of one lexeme
+// are chained in staging order, which is ascending position order for every
+// tokenizer; a chain that is not ascending (a parsed literal can list
+// positions in any order) is sorted on its own.
 func finalizeTSVector(dst *TSVector) {
-	n := len(dst.rawToks)
+	toks := dst.rawToks
+	n := len(toks)
 	if n == 0 {
 		return
 	}
-	sortRawLexPos(dst.rawToks, dst.rawArena)
-
 	rawArena := dst.rawArena
-	toks := dst.rawToks
-	i := 0
-	for i < n {
-		first := toks[i]
-		lex := rawArena[first.off : first.off+first.length]
-		arenaOff := uint32(len(dst.Arena))
-		dst.Arena = append(dst.Arena, lex...)
-		posOff := uint32(len(dst.Positions))
 
-		j := i
-		for j < n {
-			cur := toks[j]
-			if j > i {
-				curLex := rawArena[cur.off : cur.off+cur.length]
-				if !bytes.Equal(lex, curLex) {
-					break
-				}
+	size := 16
+	for size < 2*n {
+		size <<= 1
+	}
+	if cap(dst.lexSlots) < size {
+		dst.lexSlots = make([]uint32, size)
+	}
+	slots := dst.lexSlots[:size]
+	clear(slots)
+	if cap(dst.lexNext) < n {
+		dst.lexNext = make([]uint32, n, max(n, 2*cap(dst.lexNext)))
+	}
+	next := dst.lexNext[:n]
+	groups := dst.lexGroups[:0]
+	mask := uint32(size - 1)
+
+	for i := range toks {
+		t := toks[i]
+		lex := rawArena[t.off : t.off+t.length]
+		h := maphash.Bytes(lexemeHashSeed, lex)
+		hi := uint32(h >> 32)
+		self := uint32(i) + 1
+		next[i] = 0
+		for slot := uint32(h) & mask; ; slot = (slot + 1) & mask {
+			gi := slots[slot]
+			if gi == 0 {
+				groups = append(groups, lexGroup{
+					key: lexemeOrderKey(lex), off: t.off, length: t.length,
+					head: self, tail: self, hash: hi,
+				})
+				slots[slot] = uint32(len(groups))
+				break
 			}
-			if cur.pos != 0 {
-				pLen := len(dst.Positions)
-				if pLen > int(posOff) && dst.Positions[pLen-1].Pos() == cur.pos.Pos() {
-					// Keep the higher weight (cur.pos >= prev because sorted ascending).
-					if cur.pos > dst.Positions[pLen-1] {
-						dst.Positions[pLen-1] = cur.pos
-					}
-				} else {
-					dst.Positions = append(dst.Positions, cur.pos)
-				}
+			g := &groups[gi-1]
+			if g.hash == hi && g.length == t.length && bytes.Equal(rawArena[g.off:g.off+g.length], lex) {
+				next[g.tail-1] = self
+				g.tail = self
+				break
 			}
-			j++
 		}
+	}
+	dst.lexGroups = groups
+
+	slices.SortFunc(groups, func(a, b lexGroup) int {
+		if a.key != b.key {
+			if a.key < b.key {
+				return -1
+			}
+			return 1
+		}
+		return bytes.Compare(rawArena[a.off:a.off+a.length], rawArena[b.off:b.off+b.length])
+	})
+
+	for gi := range groups {
+		g := &groups[gi]
+		arenaOff := uint32(len(dst.Arena))
+		dst.Arena = append(dst.Arena, rawArena[g.off:g.off+g.length]...)
+		posOff := len(dst.Positions)
+
+		ascending := true
+		var last PosEntry
+		for ti := g.head; ti != 0; ti = next[ti-1] {
+			pos := toks[ti-1].pos
+			if pos == 0 {
+				continue
+			}
+			if pos < last {
+				ascending = false
+			}
+			last = pos
+			dst.Positions = append(dst.Positions, pos)
+		}
+		positions := dst.Positions[posOff:]
+		if !ascending {
+			slices.Sort(positions)
+		}
+		// Entries at one position are adjacent and ascending by weight, so the
+		// last of each run is the one to keep.
+		kept := 0
+		for _, pos := range positions {
+			if kept > 0 && positions[kept-1].Pos() == pos.Pos() {
+				positions[kept-1] = pos
+				continue
+			}
+			positions[kept] = pos
+			kept++
+		}
+		dst.Positions = dst.Positions[:posOff+kept]
 
 		dst.Entries = append(dst.Entries, LexemeEntry{
 			ArenaOff: arenaOff,
-			ArenaLen: first.length,
-			PosOff:   posOff,
-			PosLen:   uint32(len(dst.Positions)) - posOff,
+			ArenaLen: g.length,
+			PosOff:   uint32(posOff),
+			PosLen:   uint32(kept),
 		})
-		i = j
-	}
-}
-
-// --- Zero-Alloc Introsort for rawLexPos --------------------------------------
-
-func lessRawLexPos(a, b rawLexPos, arena []byte) bool {
-	cmp := bytes.Compare(arena[a.off:a.off+a.length], arena[b.off:b.off+b.length])
-	if cmp != 0 {
-		return cmp < 0
-	}
-	return a.pos < b.pos
-}
-
-func sortRawLexPos(toks []rawLexPos, arena []byte) {
-	n := len(toks)
-	if n < 2 {
-		return
-	}
-	maxDepth := 0
-	for m := n; m > 0; m >>= 1 {
-		maxDepth++
-	}
-	introSortRawLexPos(toks, arena, 0, n, maxDepth*2)
-}
-
-func introSortRawLexPos(toks []rawLexPos, arena []byte, lo, hi, depth int) {
-	for hi-lo > 16 {
-		if depth == 0 {
-			heapSortRawLexPos(toks[lo:hi], arena)
-			return
-		}
-		depth--
-		mid := lo + (hi-lo)/2
-		// Median-of-three pivot selection into hi-1.
-		if lessRawLexPos(toks[mid], toks[lo], arena) {
-			toks[lo], toks[mid] = toks[mid], toks[lo]
-		}
-		if lessRawLexPos(toks[hi-1], toks[lo], arena) {
-			toks[lo], toks[hi-1] = toks[hi-1], toks[lo]
-		}
-		if lessRawLexPos(toks[mid], toks[hi-1], arena) {
-			toks[mid], toks[hi-1] = toks[hi-1], toks[mid]
-		}
-		pivot := toks[hi-1]
-		i := lo
-		for j := lo; j < hi-1; j++ {
-			if lessRawLexPos(toks[j], pivot, arena) {
-				toks[i], toks[j] = toks[j], toks[i]
-				i++
-			}
-		}
-		toks[i], toks[hi-1] = toks[hi-1], toks[i]
-
-		// Recurse on smaller partition, tail-loop on larger.
-		if i-lo < hi-(i+1) {
-			introSortRawLexPos(toks, arena, lo, i, depth)
-			lo = i + 1
-		} else {
-			introSortRawLexPos(toks, arena, i+1, hi, depth)
-			hi = i
-		}
-	}
-	// Insertion sort for small subarrays.
-	for i := lo + 1; i < hi; i++ {
-		key := toks[i]
-		j := i - 1
-		for j >= lo && lessRawLexPos(key, toks[j], arena) {
-			toks[j+1] = toks[j]
-			j--
-		}
-		toks[j+1] = key
-	}
-}
-
-func heapSortRawLexPos(toks []rawLexPos, arena []byte) {
-	n := len(toks)
-	for i := n/2 - 1; i >= 0; i-- {
-		siftDownRawLexPos(toks, arena, i, n)
-	}
-	for i := n - 1; i > 0; i-- {
-		toks[0], toks[i] = toks[i], toks[0]
-		siftDownRawLexPos(toks, arena, 0, i)
-	}
-}
-
-func siftDownRawLexPos(toks []rawLexPos, arena []byte, root, end int) {
-	for {
-		child := 2*root + 1
-		if child >= end {
-			return
-		}
-		if child+1 < end && lessRawLexPos(toks[child], toks[child+1], arena) {
-			child++
-		}
-		if !lessRawLexPos(toks[root], toks[child], arena) {
-			return
-		}
-		toks[root], toks[child] = toks[child], toks[root]
-		root = child
 	}
 }
 

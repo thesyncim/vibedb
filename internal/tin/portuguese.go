@@ -178,6 +178,14 @@ func StemInto(dst []byte, word string) []byte {
 // spellings into arena. Warm calls with pre-sized dst and arena execute with
 // 0 B/op, 0 allocs/op.
 func (a PortugueseAnalyzer) TokenizeInto(text string, dst []PortToken, arena []byte) ([]PortToken, []byte) {
+	return a.TokenizeCachedInto(text, dst, arena, nil)
+}
+
+// TokenizeCachedInto is TokenizeInto with a caller-owned word cache: each
+// distinct word is checked against the stopword list and stemmed once, and
+// later occurrences reuse the result. The tokens are identical to
+// TokenizeInto's. A nil cache analyses every occurrence.
+func (a PortugueseAnalyzer) TokenizeCachedInto(text string, dst []PortToken, arena []byte, cache *PortWordCache) ([]PortToken, []byte) {
 	dst = dst[:0]
 	arena = arena[:0]
 	var wordBuf [128]byte
@@ -186,6 +194,17 @@ func (a PortugueseAnalyzer) TokenizeInto(text string, dst []PortToken, arena []b
 
 	flush := func() {
 		if len(w) == 0 {
+			return
+		}
+		if cache != nil && len(w) <= portWordCacheMaxWord {
+			stem, h, stop := cache.analyze(w, a.RemoveStopwords)
+			if !stop {
+				off := uint32(len(arena))
+				arena = append(arena, stem...)
+				dst = append(dst, PortToken{Hash: h, Pos: pos, ArenaOff: off, ArenaLen: uint32(len(stem))})
+			}
+			pos++
+			w = w[:0]
 			return
 		}
 		if a.RemoveStopwords && IsPortugueseStopword(w) {
@@ -248,6 +267,11 @@ func (a PortugueseAnalyzer) TokenizeInto(text string, dst []PortToken, arena []b
 // TokenizeBytesInto is the []byte twin of TokenizeInto, executing with
 // 0 B/op, 0 allocs/op on warm caller-owned buffers.
 func (a PortugueseAnalyzer) TokenizeBytesInto(text []byte, dst []PortToken, arena []byte) ([]PortToken, []byte) {
+	return a.TokenizeBytesCachedInto(text, dst, arena, nil)
+}
+
+// TokenizeBytesCachedInto is the []byte twin of TokenizeCachedInto.
+func (a PortugueseAnalyzer) TokenizeBytesCachedInto(text []byte, dst []PortToken, arena []byte, cache *PortWordCache) ([]PortToken, []byte) {
 	dst = dst[:0]
 	arena = arena[:0]
 	var wordBuf [128]byte
@@ -256,6 +280,17 @@ func (a PortugueseAnalyzer) TokenizeBytesInto(text []byte, dst []PortToken, aren
 
 	flush := func() {
 		if len(w) == 0 {
+			return
+		}
+		if cache != nil && len(w) <= portWordCacheMaxWord {
+			stem, h, stop := cache.analyze(w, a.RemoveStopwords)
+			if !stop {
+				off := uint32(len(arena))
+				arena = append(arena, stem...)
+				dst = append(dst, PortToken{Hash: h, Pos: pos, ArenaOff: off, ArenaLen: uint32(len(stem))})
+			}
+			pos++
+			w = w[:0]
 			return
 		}
 		if a.RemoveStopwords && IsPortugueseStopword(w) {
