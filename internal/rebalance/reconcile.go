@@ -433,6 +433,16 @@ func targetPublicationApplied(observed Observation) bool {
 		proto.Equal(observed.TargetState.ConfState, observed.Publication.ConfState)
 }
 
+// ownershipFenceOpen reports an observation in which the leader has applied
+// this move's ownership step while the catalog still names the source route.
+func (p *Plan) ownershipFenceOpen(observed Observation) bool {
+	if !p.targetBinding(observed.LeaderState.Binding) {
+		return false
+	}
+	catalog, err := p.catalogStageObserved(observed.Catalog, observed.TransitionReceipt, observed.TransitionReceiptFound)
+	return err == nil && catalog == catalogSource
+}
+
 func (p *Plan) sourceBindingApplied(state replicatedstate.State) bool {
 	return p.snapshotInstalled(state) && p.sourceBinding(state.Binding)
 }

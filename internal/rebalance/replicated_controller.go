@@ -152,9 +152,12 @@ const ownershipPublicationSteps = 4
 // command, so that window must not wait for the caller's next turn: a
 // controller pass starts the next turn only after every other move's step has
 // returned, and another group's step can wait out a read-authority promise.
-// The chain stops at the publication, at the first error or barrier, and when
-// Reconcile derives the action that just ran again (no progress); the next
-// turn resumes from the journal and a fresh observation either way.
+// A turn that starts with the window already open (the leader applied the
+// ownership step and the catalog still names the previous route: a restart,
+// a lost reply, or a previous turn that ended without progress) continues the
+// same way. The chain stops at the publication, at the first error or barrier,
+// and when Reconcile derives the action that just ran again (no progress);
+// the next turn resumes from the journal and a fresh observation either way.
 func ExecuteReplicatedMoveTurn(
 	ctx context.Context,
 	operation OperationID,
@@ -162,12 +165,13 @@ func ExecuteReplicatedMoveTurn(
 	observer ReplicatedMoveObserver,
 	executor ReplicatedMoveActionExecutor,
 ) (Action, error) {
-	action, err := ExecuteReplicatedMoveStep(ctx, operation, nil, journal, observer, executor)
-	if err != nil || action.Kind != ActionAdvanceOwnership {
+	var fenceOpen bool
+	action, err := executeReplicatedMoveStep(ctx, operation, nil, journal, observer, executor, &fenceOpen)
+	if err != nil || action.Kind != ActionAdvanceOwnership && !fenceOpen {
 		return action, err
 	}
 	for range ownershipPublicationSteps {
-		next, err := ExecuteReplicatedMoveStep(ctx, operation, nil, journal, observer, executor)
+		next, err := executeReplicatedMoveStep(ctx, operation, nil, journal, observer, executor, &fenceOpen)
 		switch {
 		case err == nil && next.Kind == ActionPublishCatalog:
 			return next, nil
@@ -205,6 +209,26 @@ func ExecuteReplicatedMoveStep(
 	observer ReplicatedMoveObserver,
 	executor ReplicatedMoveActionExecutor,
 ) (Action, error) {
+	return executeReplicatedMoveStep(ctx, operation, initial, journal, observer, executor, nil)
+}
+
+// executeReplicatedMoveStep is ExecuteReplicatedMoveStep. When ownershipFence
+// is not nil it also reports whether the observation that derived the step
+// shows the group's ownership step applied on its leader while the catalog
+// still names the previous route: the window in which the group's replicas
+// refuse statements routed with the previous command.
+func executeReplicatedMoveStep(
+	ctx context.Context,
+	operation OperationID,
+	initial *Plan,
+	journal ReplicatedOperationJournal,
+	observer ReplicatedMoveObserver,
+	executor ReplicatedMoveActionExecutor,
+	ownershipFence *bool,
+) (Action, error) {
+	if ownershipFence != nil {
+		*ownershipFence = false
+	}
 	if ctx == nil || operation == (OperationID{}) || journal == nil || observer == nil ||
 		executor == nil || initial != nil && initial.OperationID() != operation {
 		return Action{}, ErrReplicatedMove
@@ -252,6 +276,9 @@ func ExecuteReplicatedMoveStep(
 	action, err := Reconcile(plan, cut.Observation)
 	if err != nil {
 		return Action{}, fmt.Errorf("rebalance: reconcile move: %w", err)
+	}
+	if ownershipFence != nil {
+		*ownershipFence = plan.ownershipFenceOpen(cut.Observation)
 	}
 	if (action.Kind == ActionRefreshCatalogFence) != (action.ReplicaSetVersion != 0) ||
 		action.ReplicaSetVersion != 0 &&

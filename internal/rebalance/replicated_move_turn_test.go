@@ -20,6 +20,9 @@ type ownershipApplyingExecutor struct {
 	observer    *fixedMoveObserver
 	apply       bool
 	publishErrs []error
+	// awaitApplies, when set, is the state the target reaches while a
+	// catch-up wait runs.
+	awaitApplies *replicatedstate.State
 }
 
 func (executor *ownershipApplyingExecutor) ExecuteReplicaMove(
@@ -31,6 +34,12 @@ func (executor *ownershipApplyingExecutor) ExecuteReplicaMove(
 	}
 	if err := executor.moveActionExecutor.ExecuteReplicaMove(ctx, operation, plan, execution); err != nil {
 		return err
+	}
+	if execution.Action.Kind == ActionAwaitCatchUp && executor.awaitApplies != nil {
+		cut := &executor.observer.cut
+		cut.TargetState = *executor.awaitApplies
+		cut.TargetStatus.Applied = cut.TargetState.Applied
+		cut.TargetProgress.Match, cut.TargetProgress.Next = cut.TargetState.Applied, cut.TargetState.Applied+1
 	}
 	if execution.Action.Kind == ActionAdvanceOwnership && executor.apply {
 		cut := &executor.observer.cut
@@ -145,5 +154,37 @@ func TestReplicatedMoveTurnStopsWithoutProgressOrOnFailure(t *testing.T) {
 	action, err = ExecuteReplicatedMoveTurn(t.Context(), plan.OperationID(), journal, executor.observer, executor)
 	if kinds := executedKinds(executor); !errors.Is(err, failed) || action.Kind != ActionPublishCatalog || len(kinds) != 2 {
 		t.Fatalf("failed publication turn action=%v executed=%v err=%v", action.Kind, kinds, err)
+	}
+}
+
+// A turn that starts inside the window (the leader applied the ownership step
+// in an earlier turn, the target has not yet, and the catalog still names the
+// previous route) waits for the target and publishes in the same turn: the
+// window is keyed on the observed state, not on the action the turn ran.
+func TestReplicatedMoveTurnClosesOwnershipWindowOpenedEarlier(t *testing.T) {
+	plan, journal, observer, executor := newOwnershipTurnFixture(t)
+	executor.apply = false
+	if action, err := ExecuteReplicatedMoveTurn(t.Context(), plan.OperationID(), journal, observer, executor); err != nil ||
+		action.Kind != ActionAdvanceOwnership {
+		t.Fatalf("first turn action=%v err=%v", action.Kind, err)
+	}
+	// The leader applied the ownership step after the first turn returned;
+	// the target has not, so Reconcile derives a catch-up wait first.
+	cut := &observer.cut
+	applied := cut.TargetState
+	applied.Binding.OwnershipEpoch++
+	applied.Binding.RoutingVersion++
+	applied.Binding.RouteGeneration++
+	applied.Applied++
+	cut.LeaderState = applied
+	cut.Publication.Applied = applied.Applied
+	cut.LeaderStatus.Applied, cut.LeaderStatus.Commit = applied.Applied, applied.Applied
+	executor.awaitApplies = &applied
+	executor.executions = nil
+	action, err := ExecuteReplicatedMoveTurn(t.Context(), plan.OperationID(), journal, observer, executor)
+	kinds := executedKinds(executor)
+	if err != nil || action.Kind != ActionPublishCatalog || len(kinds) != 2 ||
+		kinds[0] != ActionAwaitCatchUp || kinds[1] != ActionPublishCatalog {
+		t.Fatalf("turn inside the ownership window action=%v executed=%v err=%v", action.Kind, kinds, err)
 	}
 }
