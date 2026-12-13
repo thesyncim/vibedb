@@ -1980,6 +1980,7 @@ func (c *Collection) planPrimaryBatchOverflow(state *fileStoreState) error {
 	nextLogicalID := state.root.NextLogicalID
 	c.batchPrimaryOverflowPages = 0
 	c.batchPrimaryOverflowDirty = 0
+	c.resetBatchOverflowPrepared(0)
 	if c.isColumnar() {
 		for i := range c.batchPrimaryMutations {
 			mutation := &c.batchPrimaryMutations[i]
@@ -1992,6 +1993,19 @@ func (c *Collection) planPrimaryBatchOverflow(state *fileStoreState) error {
 		c.batchPrimaryNextLogicalID = nextLogicalID
 		return nil
 	}
+	arenaBytes := 0
+	for i := range c.batchPrimaryMutations {
+		mutation := &c.batchPrimaryMutations[i]
+		if mutation.remove || c.primaryOverflowValueIsInline(len(mutation.value)) {
+			continue
+		}
+		bound, ok := c.primaryOverflowCompressBound(len(mutation.value))
+		if !ok || arenaBytes > math.MaxInt-bound {
+			return storeio.ErrInvalidWrite
+		}
+		arenaBytes += bound
+	}
+	c.resetBatchOverflowPrepared(arenaBytes)
 	for i := range c.batchPrimaryMutations {
 		mutation := &c.batchPrimaryMutations[i]
 		mutation.stored = storeio.CommonPrimaryLeafValue{}
@@ -2002,8 +2016,8 @@ func (c *Collection) planPrimaryBatchOverflow(state *fileStoreState) error {
 			mutation.stored.Inline = mutation.value
 			continue
 		}
-		head, bytes, dirtyBytes, pages, err := c.planBufferedPrimaryOverflowChainWithDirty(
-			mutation.value, generation, running, nextLogicalID, true,
+		head, bytes, dirtyBytes, pages, err := c.planPreparedPrimaryOverflowChain(
+			mutation.value, generation, running, nextLogicalID,
 		)
 		if err != nil {
 			return err
@@ -2677,6 +2691,9 @@ func (c *Collection) primaryBatchProspectiveSplitKey(
 // so any encode/cache/exact/WAL failure can discard all staged frames.
 func (c *Collection) admitPrimaryBatchOverflow() error {
 	generation := uint64(0)
+	next := 0
+	// The prepared pieces serve one admission; a repeated admission compresses.
+	defer func() { c.batchOverflowChains = c.batchOverflowChains[:0] }()
 	for i := range c.batchPrimaryMutations {
 		mutation := &c.batchPrimaryMutations[i]
 		if mutation.remove || !mutation.stored.IsOverflow() {
@@ -2686,6 +2703,24 @@ func (c *Collection) admitPrimaryBatchOverflow() error {
 			generation = mutation.stored.Overflow.Generation
 		} else if generation != mutation.stored.Overflow.Generation {
 			return storeio.ErrGenerationOrder
+		}
+		// The plan compressed this value's pieces already; a value the plan did
+		// not prepare (or prepared from other bytes) is compressed here.
+		if next < len(c.batchOverflowChains) {
+			chain := c.batchOverflowChains[next]
+			if chain.value == &mutation.value[0] && chain.length == len(mutation.value) {
+				next++
+				if err := c.admitPreparedPrimaryOverflowChain(
+					mutation.value, generation, mutation.stored.Overflow,
+					c.batchPrimaryFileEnd, c.batchPrimaryNextLogicalID,
+					&c.batchPrimaryAdmitted, chain.totalBytes,
+					c.batchOverflowPieces[chain.first:chain.first+chain.count],
+					c.batchOverflowOffsets[chain.first:chain.first+chain.count],
+				); err != nil {
+					return err
+				}
+				continue
+			}
 		}
 		if err := c.admitBufferedPrimaryOverflowChain(
 			mutation.value, generation, mutation.stored.Overflow,

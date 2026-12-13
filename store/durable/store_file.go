@@ -571,6 +571,15 @@ type Collection struct {
 	overflowValueScratch    []byte
 	overflowCompressScratch []byte
 	overflowPreparedScratch []storeio.OverflowPreparedPiece
+	// batchOverflow* hold every out-of-line value of the batch being planned in
+	// its stored form: planPrimaryBatchOverflow compresses each piece once into
+	// batchOverflowArena and admitPrimaryBatchOverflow encodes from there. They
+	// are writer-private and reused across batches.
+	batchOverflowArena     []byte
+	batchOverflowArenaUsed int
+	batchOverflowPieces    []storeio.OverflowPreparedPiece
+	batchOverflowOffsets   []int
+	batchOverflowChains    []primaryBatchOverflowChain
 	// primaryMutationAdmitted tracks every buffered-dirty frame one
 	// single-document deferred-canonical mutation admits before its point of no
 	// return: the minted overflow-chain extents, then the rewritten leaf. A

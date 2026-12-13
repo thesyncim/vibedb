@@ -216,6 +216,127 @@ func (c *Collection) planBufferedPrimaryOverflowChainWithDirty(
 	return head, offset - baseOffset, dirtyBytes, pages, nil
 }
 
+// primaryBatchOverflowChain records one batch value whose overflow pieces were
+// compressed while the batch was planned: pieces [first, first+count) of
+// batchOverflowPieces, for the value whose first byte is at value.
+type primaryBatchOverflowChain struct {
+	value      *byte
+	length     int
+	first      int
+	count      int
+	totalBytes uint64
+}
+
+// maxRetainedBatchOverflowArena caps the compression arena kept between
+// batches; a batch that needs more gets a one-off arena.
+const maxRetainedBatchOverflowArena = 16 << 20
+
+// resetBatchOverflowPrepared empties the batch's prepared overflow pieces and
+// sizes the arena for arenaBytes of worst-case compressed output.
+func (c *Collection) resetBatchOverflowPrepared(arenaBytes int) {
+	c.batchOverflowPieces = c.batchOverflowPieces[:0]
+	c.batchOverflowOffsets = c.batchOverflowOffsets[:0]
+	c.batchOverflowChains = c.batchOverflowChains[:0]
+	c.batchOverflowArenaUsed = 0
+	if cap(c.batchOverflowArena) < arenaBytes ||
+		(cap(c.batchOverflowArena) > maxRetainedBatchOverflowArena &&
+			arenaBytes <= maxRetainedBatchOverflowArena) {
+		c.batchOverflowArena = make([]byte, arenaBytes)
+	}
+	c.batchOverflowArena = c.batchOverflowArena[:arenaBytes]
+}
+
+// primaryOverflowCompressBound returns the arena bytes that compressing every
+// piece of an n-byte out-of-line value can need.
+func (c *Collection) primaryOverflowCompressBound(n int) (int, bool) {
+	perPage := c.options.MaxPageSize - primaryOverflowPageOverhead
+	if perPage <= 0 || n <= 0 {
+		return 0, false
+	}
+	total := 0
+	for remaining := n; remaining > 0; {
+		piece := min(perPage, remaining)
+		bound := storeio.OverflowCompressBlockBound(piece)
+		if bound <= 0 || total > math.MaxInt-bound {
+			return 0, false
+		}
+		total += bound
+		remaining -= piece
+	}
+	return total, true
+}
+
+// planPreparedPrimaryOverflowChain is planBufferedPrimaryOverflowChainWithDirty
+// for a batch value: it assigns the chain the same identities and extents, and
+// keeps each compressed piece in the batch arena so admitPrimaryBatchOverflow
+// encodes it without compressing the value a second time.
+func (c *Collection) planPreparedPrimaryOverflowChain(
+	value []byte, generation, baseOffset, baseLogicalID uint64,
+) (head storeio.PageRef, totalBytes, dirtyBytes uint64, pages int, err error) {
+	if len(value) == 0 || len(value) > c.options.MaxDocumentBytes ||
+		generation == 0 || baseLogicalID == 0 || c.options.PageSize <= 0 ||
+		baseOffset%uint64(c.options.PageSize) != 0 {
+		return storeio.PageRef{}, 0, 0, 0, fmt.Errorf(
+			"%w: overflow value layout", storeio.ErrInvalidWrite,
+		)
+	}
+	perPage := c.options.MaxPageSize - primaryOverflowPageOverhead
+	if perPage <= 0 {
+		return storeio.PageRef{}, 0, 0, 0, storeio.ErrInvalidWrite
+	}
+	quantum := uint32(c.options.PageSize)
+	maxExtent := uint32(c.options.MaxPageSize)
+	first := len(c.batchOverflowPieces)
+	offset := baseOffset
+	logicalID := baseLogicalID
+	for valueOffset := 0; valueOffset < len(value); {
+		piece := min(perPage, len(value)-valueOffset)
+		bound := storeio.OverflowCompressBlockBound(piece)
+		used := c.batchOverflowArenaUsed
+		if bound <= 0 || bound > len(c.batchOverflowArena)-used {
+			return storeio.PageRef{}, 0, 0, 0, storeio.ErrInvalidWrite
+		}
+		prep, prepErr := storeio.PrepareOverflowPiece(
+			c.batchOverflowArena[used:used+bound:used+bound],
+			value[valueOffset:valueOffset+piece], quantum,
+		)
+		if prepErr != nil {
+			return storeio.PageRef{}, 0, 0, 0, prepErr
+		}
+		extent := prep.ExtentSize()
+		if extent < quantum || extent > maxExtent ||
+			offset > math.MaxUint64-uint64(extent) || logicalID == math.MaxUint64 {
+			return storeio.PageRef{}, 0, 0, 0, storeio.ErrInvalidWrite
+		}
+		if prep.Compressed() {
+			c.batchOverflowArenaUsed += prep.StoredLen()
+		}
+		if pages == 0 {
+			head = storeio.PageRef{
+				Offset: offset, LogicalID: logicalID,
+				Generation: generation, Length: extent,
+				Kind: storeio.PageOverflow,
+			}
+		}
+		reserved := c.cache.ReservationBytes(extent)
+		if dirtyBytes > math.MaxUint64-reserved {
+			return storeio.PageRef{}, 0, 0, 0, storeio.ErrInvalidWrite
+		}
+		dirtyBytes += reserved
+		c.batchOverflowPieces = append(c.batchOverflowPieces, prep)
+		c.batchOverflowOffsets = append(c.batchOverflowOffsets, valueOffset)
+		offset += uint64(extent)
+		logicalID++
+		pages++
+		valueOffset += piece
+	}
+	c.batchOverflowChains = append(c.batchOverflowChains, primaryBatchOverflowChain{
+		value: &value[0], length: len(value),
+		first: first, count: pages, totalBytes: offset - baseOffset,
+	})
+	return head, offset - baseOffset, dirtyBytes, pages, nil
+}
+
 // admitBufferedPrimaryOverflowChain encodes and admits a chain whose identities
 // were fixed by planBufferedPrimaryOverflowChain. admitted is updated after
 // each successful frame, so a later failure can discard the exact staged prefix
@@ -233,10 +354,31 @@ func (c *Collection) admitBufferedPrimaryOverflowChain(
 	if err != nil {
 		return err
 	}
-	pages := len(c.overflowPreparedScratch)
+	return c.admitPreparedPrimaryOverflowChain(
+		value, generation, head, fileEnd, nextLogicalID, admitted,
+		totalBytes, c.overflowPreparedScratch, c.overflowOffsetScratch,
+	)
+}
+
+// admitPreparedPrimaryOverflowChain encodes and admits a chain from pieces that
+// were already compressed: prepared[i] is the stored form of the piece starting
+// at uncompressed offset offsets[i] of value, and totalBytes is the sum of
+// their extents. The pieces must describe exactly the chain planned at head.
+func (c *Collection) admitPreparedPrimaryOverflowChain(
+	value []byte, generation uint64, head storeio.PageRef,
+	fileEnd, nextLogicalID uint64, admitted *[]storeio.PageRef,
+	totalBytes uint64, prepared []storeio.OverflowPreparedPiece, offsets []int,
+) error {
+	if len(value) == 0 || len(value) > c.options.MaxDocumentBytes ||
+		generation == 0 || head.LogicalID == 0 || c.options.PageSize <= 0 ||
+		head.Offset%uint64(c.options.PageSize) != 0 ||
+		len(prepared) == 0 || len(prepared) != len(offsets) {
+		return storeio.ErrInvalidWrite
+	}
+	pages := len(prepared)
 	planned := storeio.PageRef{
 		Offset: head.Offset, LogicalID: head.LogicalID,
-		Generation: generation, Length: c.overflowPreparedScratch[0].ExtentSize(),
+		Generation: generation, Length: prepared[0].ExtentSize(),
 		Kind: storeio.PageOverflow,
 	}
 	if planned != head || head.Offset > math.MaxUint64-totalBytes ||
@@ -251,8 +393,8 @@ func (c *Collection) admitBufferedPrimaryOverflowChain(
 	offset := head.Offset
 	logicalID := head.LogicalID
 	quantum := uint32(c.options.PageSize)
-	for i := range c.overflowPreparedScratch {
-		prep := c.overflowPreparedScratch[i]
+	for i := range prepared {
+		prep := prepared[i]
 		extent := prep.ExtentSize()
 		ref := storeio.PageRef{
 			Offset: offset, LogicalID: logicalID,
@@ -263,7 +405,7 @@ func (c *Collection) admitBufferedPrimaryOverflowChain(
 		if i+1 < pages {
 			next = storeio.PageRef{
 				Offset: offset + uint64(extent), LogicalID: logicalID + 1,
-				Generation: generation, Length: c.overflowPreparedScratch[i+1].ExtentSize(),
+				Generation: generation, Length: prepared[i+1].ExtentSize(),
 				Kind: storeio.PageOverflow,
 			}
 		}
@@ -271,7 +413,7 @@ func (c *Collection) admitBufferedPrimaryOverflowChain(
 		header := storeio.OverflowPageHeader{
 			StoreID: c.storeID, Generation: generation,
 			LogicalID: logicalID, PageSize: extent,
-			Total: uint64(len(value)), Offset: uint64(c.overflowOffsetScratch[i]), Next: next,
+			Total: uint64(len(value)), Offset: uint64(offsets[i]), Next: next,
 		}
 		if _, err := storeio.EncodePreparedOverflowPage(
 			buf, header, prep, fileEnd, nextLogicalID, quantum,
