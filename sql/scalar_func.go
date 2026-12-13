@@ -288,6 +288,8 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "to_json", true
 		case equalFoldASCII(s, "to_jsonb"):
 			return "to_jsonb", true
+		case equalFoldASCII(s, "to_timestamp"):
+			return "to_timestamp", true
 		case equalFoldASCII(s, "translate"):
 			return "translate", true
 		case equalFoldASCII(s, "trim"):

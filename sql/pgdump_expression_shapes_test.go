@@ -22,6 +22,7 @@ func TestPGDumpDeparsedExpressionShapesParse(t *testing.T) {
 		`SELECT 1 FROM t WHERE (a) = 1 AND (b + 1) * 2 > 3 OR ((c)) IS NULL`,
 		`SELECT 1 FROM t WHERE a = (b + 1)`,
 		`SELECT 1 FROM t WHERE a = 1 + 2`,
+		`CREATE TABLE t (name text NOT NULL, until timestamp with time zone DEFAULT to_timestamp((0)::double precision) NOT NULL)`,
 	} {
 		if _, err := ParseStatement(src); err != nil {
 			t.Errorf("%s\n\t%v", src, err)

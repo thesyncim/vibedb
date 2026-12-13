@@ -1208,6 +1208,24 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, ErrScalarNumericRange
 		}
 		return statementScalarValue{value: arenaFloatScalar(arena, res)}, nil
+	case "to_timestamp":
+		if argc != 1 {
+			return statementScalarValue{}, fmt.Errorf("%w: to_timestamp takes 1 argument, seconds since 1970-01-01 00:00:00 UTC; to_timestamp(text, text) is not supported", ErrScalarType)
+		}
+		if r.values[argIdx[0]].isNull() {
+			return nullScalarValue(), nil
+		}
+		secs, err := requireNumberArg(name, r.values[argIdx[0]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		tm, err := timestampFromEpochSeconds(secs)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		start := len(*arena)
+		*arena = tm.AppendFormat(*arena, time.RFC3339Nano)
+		return arenaStringValue(arena, start), nil
 	case "date_trunc":
 		if argc != 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: date_trunc requires 2 arguments", ErrScalarType)
@@ -3881,6 +3899,35 @@ func scalarJSONTypeOf(v statementScalarValue) string {
 	default:
 		return jsonTypeFromRaw(v.value.raw)
 	}
+}
+
+const (
+	// postgresEpochUnixSeconds is 2000-01-01 00:00:00 UTC, the epoch
+	// PostgreSQL counts timestamps from.
+	postgresEpochUnixSeconds = 946684800
+	// minTimestampUnixMicros and endTimestampUnixMicros bound the timestamps
+	// the engine represents: 0001-01-01 00:00:00 UTC up to, and not
+	// including, 10000-01-01 00:00:00 UTC.
+	minTimestampUnixMicros = -62135596800 * 1_000_000
+	endTimestampUnixMicros = 253402300800 * 1_000_000
+)
+
+// timestampFromEpochSeconds converts seconds since 1970-01-01 00:00:00 UTC to
+// a UTC timestamp the way PostgreSQL's to_timestamp(double precision) does:
+// the value is shifted to the 2000-01-01 epoch and then rounded to the nearest
+// microsecond, ties to even. The shift comes first because it decides how the
+// floating-point product rounds.
+func timestampFromEpochSeconds(secs float64) (time.Time, error) {
+	// Bound the input before converting, so the product below cannot overflow
+	// int64. NaN fails both comparisons and is rejected here too.
+	if !(secs >= -62135596801 && secs <= 253402300801) {
+		return time.Time{}, fmt.Errorf("%w: timestamp out of range", ErrScalarNumericRange)
+	}
+	micros := int64(math.RoundToEven((secs-postgresEpochUnixSeconds)*1e6)) + postgresEpochUnixSeconds*1_000_000
+	if micros < minTimestampUnixMicros || micros >= endTimestampUnixMicros {
+		return time.Time{}, fmt.Errorf("%w: timestamp out of range", ErrScalarNumericRange)
+	}
+	return time.UnixMicro(micros).UTC(), nil
 }
 
 func parseFlexibleTimestamp(s string) (time.Time, error) {
