@@ -29,7 +29,7 @@ func ToTSVectorInto(dst *TSVector, cfg Config, text string) *TSVector {
 
 	switch cfg {
 	case ConfigPortuguese:
-		dst.portToks, dst.rawArena = (tin.PortugueseAnalyzer{RemoveStopwords: true}).TokenizeInto(text, dst.portToks, dst.rawArena)
+		dst.portToks, dst.rawArena = (tin.PortugueseAnalyzer{RemoveStopwords: true}).TokenizeCachedInto(text, dst.portToks, dst.rawArena, &dst.portWords)
 		for _, pt := range dst.portToks {
 			pos := pt.Pos + 1
 			if pos > uint32(MaxPosition) {
@@ -65,7 +65,7 @@ func ToTSVectorBytesInto(dst *TSVector, cfg Config, text []byte) *TSVector {
 
 	switch cfg {
 	case ConfigPortuguese:
-		dst.portToks, dst.rawArena = (tin.PortugueseAnalyzer{RemoveStopwords: true}).TokenizeBytesInto(text, dst.portToks, dst.rawArena)
+		dst.portToks, dst.rawArena = (tin.PortugueseAnalyzer{RemoveStopwords: true}).TokenizeBytesCachedInto(text, dst.portToks, dst.rawArena, &dst.portWords)
 		for _, pt := range dst.portToks {
 			pos := pt.Pos + 1
 			if pos > uint32(MaxPosition) {

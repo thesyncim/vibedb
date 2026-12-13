@@ -164,6 +164,7 @@ type TSVector struct {
 
 	// Reusable build scratch (zero pointers, never mutated by readers).
 	portToks     []tin.PortToken
+	portWords    tin.PortWordCache // stopword and stem results, kept across documents
 	rawToks      []rawLexPos
 	rawArena     []byte
 	lexGroups    []lexGroup // distinct lexemes of the staged tokens
