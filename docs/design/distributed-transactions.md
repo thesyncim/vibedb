@@ -143,7 +143,7 @@ lane).
   through the interactive coordinator (`internal/distributedtxn`) with HLC
   global MVCC; a statement it cannot stage is refused inside the block, never
   committed on its own ([PostgreSQL wire](../api/pgwire.md)). One block
-  commits at most 64 written rows per table per shard group
+  commits at most 256 written rows per table per shard group
   (`replicatedstate.MaxDistinctMutations`).
 - Targets prepare sequentially in the fused write-program lane (latency scales
   linearly with participant count).

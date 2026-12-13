@@ -8,11 +8,11 @@ runtime failures exit `1` (`vibedb-operator` exits `2` on all errors;
 
 | Binary | Role |
 | --- | --- |
-| `vibedb` | Local RF3 cluster launcher (`cluster dev`) and operator CLI (PKI, policy, version, scaling) |
+| `vibedb` | Local RF3 cluster launcher (`cluster dev`), PG16 `pg_dump` streaming importer (`import`), cluster diagnostics (`cluster doctor`), and operator CLI (PKI, policy, version, scaling, PITR, backup) |
 | `vibedb-shard` | Physical-node (`serve-node`), RF3 member (`serve-rf3`), and static shard server |
 | `vibedb-gateway` | Standalone gateway, schema rollout, restore activation, and offline backup repository list/release |
 | `vibedb-verify` | Offline `verify`, `salvage`, and `repack` for durable store files |
-| `vibedb-operator` | Kind manifest renderer/bootstrapper and RF3 restore helpers |
+| `vibedb-operator` | `VibeDBCluster` Kubernetes reconciling operator (`reconcile`), Kind manifest renderer/bootstrapper, and RF3 restore helpers |
 | `vibedb-kube-qualify` | Kind qualification probe (`write`, `verify`, `measure`, `dns`) |
 
 ## `vibedb`
@@ -55,6 +55,31 @@ no uniqueness build runs; online `CREATE UNIQUE INDEX` stays refused, a table
 with a global index cannot be dropped, and a duplicate unique value is
 reported as a transaction conflict (`40001`). SQL lookups by an indexed column
 are still scatter reads: the replicated read path has no global-index plan.
+
+### `import` (`pg_dump` streaming loader)
+
+Streams PG16 `pg_dump` SQL dumps (including `COPY ... FROM stdin` and
+`--inserts`) into an embedded database or live `pgwire` server in O(1) RAM with
+zero-alloc TSV decoding (`internal/pgdump`):
+
+```sh
+vibedb import (--db <path> | --dsn <postgres://...>) \
+  [--file <dump.sql | ->] [--batch-size 2000] [--batch-bytes 4194304] \
+  [--insert-batch N] [--skip-unsupported] [--progress] [--json] [dump.sql | -]
+```
+
+### `cluster doctor`
+
+Probes gateway and shard observability endpoints (`/healthz`, `/readyz`,
+`/metrics`, TLS certificates) to report endpoint health, Raft quorum, leader
+balance, version skew, memory/page-cache utilization, `DiskSpaceGuard` headroom,
+WAL/PITR/backup lag, TLS certificate expiry, and query health:
+
+```sh
+vibedb cluster doctor [--gateways <url,...>] [--shards <url,...>] \
+  [--endpoints <url,...>] [--cluster-root <dir>] \
+  [--ca-cert <pem>] [--cert <pem> --key <pem>] [--timeout 5s] [--json]
+```
 
 ### PKI, policy, and version
 
@@ -141,6 +166,7 @@ All CLI `RuntimeOps` flags are preserved across `SIGHUP` manifest reloads:
 | `-pitr-archive-dir` / `-pitr-s3-bucket` | `""` / `""` | Raft log archive target, filesystem or S3-compatible, one per node (mutually exclusive; neither disables archiving); `-pitr-s3-endpoint`, `-pitr-s3-region`, `-pitr-s3-prefix`, `-pitr-s3-path-style` configure S3 ([archive](../operations/backup-restore.md#raft-log-archiving-and-wal-export)) |
 | `-pitr-interval` / `-pitr-max-segment-records` | `5s` / `4096` | Archive flush interval and records per `VPIT` segment |
 | `-pitr-retention-ceiling-bytes` | `1073741824` | Retained node-log bytes up to which checkpoints wait for a failing archiver; above it they proceed and the archive records a gap |
+| `-otel-endpoint` / `-otel-service-name` / `-otel-sample-ratio` | `""` / service default / `1.0` | Optional OTLP/HTTP OpenTelemetry trace export (also reads `OTEL_EXPORTER_OTLP_*` / `OTEL_SERVICE_NAME`; empty uses 0-alloc `NoopTracer`); `vibedb-gateway serve` also supports `-stat-statements-max` and `-peer-observability-endpoint` |
 
 Signals: `SIGUSR1` dumps `rf3-diagnostics.json`; `SIGINT`/`SIGTERM` stop
 cleanly. `SIGHUP` reloads TLS credentials from the manifest's certificate, key,
@@ -176,7 +202,7 @@ vibedb-verify salvage <store-file> <output-file>  # read-only partial inline sal
 vibedb-verify repack  <store-file> <output-file>  # opens source read/write; use a copy!
 ```
 
-- `vibedb-operator`: `bootstrap`, `render`, `validate`, `prepare`,
+- `vibedb-operator`: `reconcile`, `bootstrap`, `render`, `validate`, `prepare`,
   `prepare-gateway`, `restore-group`, `adopt-restore` ([Kubernetes](../operations/kubernetes.md),
   [backup/restore](../operations/backup-restore.md)).
 - `vibedb-kube-qualify`: `write`, `verify`, `measure`, `dns` (Kind lane probes).

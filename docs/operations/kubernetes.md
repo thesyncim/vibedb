@@ -1,15 +1,18 @@
-# Kubernetes RF3 qualification lane
+# Kubernetes RF3 qualification lane and reconciling operator
 
-[Documentation](../README.md) / [Operations](README.md) / Kind qualification
+[Documentation](../README.md) / [Operations](README.md) / Kubernetes
 
-`deploy/kubernetes/qualify-kind.sh` creates a disposable 4-node Kind cluster
-(1 control plane, 3 workers, pinned K8s `v1.34.8`) and validates a fixed RF3
-topology across rolling StatefulSet restarts. `cmd/vibedb-operator`
-(`internal/kubeoperator`) is a one-shot command for this lane: `bootstrap`,
-`render`, `validate`, `prepare`, and `prepare-gateway` produce test PKI,
-deterministic manifests, and per-ordinal volume state, and `restore-group` and
-`adopt-restore` build restored roots. It runs no watch loop and never talks to
-the Kubernetes API; there is no reconciling operator.
+VibeDB ships both a disposable Kind qualification lane
+(`deploy/kubernetes/qualify-kind.sh`, 4-node Kind cluster with pinned K8s
+`v1.34.8`) and a Kubernetes reconciling controller (`vibedb-operator reconcile`,
+`internal/kubeoperator`) for `VibeDBCluster` custom resources. One-shot
+subcommands (`bootstrap`, `render`, `validate`, `prepare`, `prepare-gateway`,
+`restore-group`, `adopt-restore`) produce test PKI, deterministic manifests,
+per-ordinal volume state, and restored roots; `reconcile` runs a full watch
+loop with leader election, quorum-safe rolling upgrades (wired to
+`UpgradeControlClient`), safe scaling, TLS certificate expiry checks, and
+scheduled backup/restore convergence. Raft and the replicated catalog retain
+consensus and topology authority.
 
 ## Topology and checks
 
@@ -53,10 +56,14 @@ state_dir="$(mktemp -d)" && chmod 0700 "$state_dir"
 
 - Distroless non-root image (`UID/GID 65532`), dropped capabilities, seccomp
   `RuntimeDefault`, read-only Secrets/ConfigMaps, PDBs, and shard anti-affinity.
-- The Kind qualification lane does **not** exercise CPU/memory limits, NetworkPolicies,
-  production PKI, mixed-build upgrades, or multi-zone failure qualification.
-  Run in CI by the `kubernetes-rf3` job in `.github/workflows/ci.yml`.
+- Reconciling operator convergence, quorum-safe rolling upgrades, scaling, TLS
+  rotation, and backup/restore lifecycle are covered by E2E tests in
+  `internal/kubeoperator` (`reconciler_test.go`, `operator_upgrade_e2e_test.go`)
+  and `cmd/vibedb-kube-qualify` (`reconcile_qualify_test.go`). The Kind lane
+  (`kubernetes-rf3` job in `.github/workflows/ci.yml`) does **not** exercise
+  CPU/memory limits, NetworkPolicies, production PKI, or multi-zone failure
+  qualification.
 
 ## Source map
 
-- [deploy/kubernetes/qualify-kind.sh](../../deploy/kubernetes/qualify-kind.sh) · [Dockerfile](../../deploy/kubernetes/Dockerfile) · [cmd/vibedb-operator/](../../cmd/vibedb-operator) · [internal/kubeoperator/render.go](../../internal/kubeoperator/render.go)
+- [deploy/kubernetes/qualify-kind.sh](../../deploy/kubernetes/qualify-kind.sh) · [Dockerfile](../../deploy/kubernetes/Dockerfile) · [cmd/vibedb-operator/](../../cmd/vibedb-operator) · [internal/kubeoperator/render.go](../../internal/kubeoperator/render.go) · [internal/kubeoperator/reconciler.go](../../internal/kubeoperator/reconciler.go) · [internal/kubeoperator/upgrade_control.go](../../internal/kubeoperator/upgrade_control.go)

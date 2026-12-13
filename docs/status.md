@@ -10,13 +10,13 @@ keep binaries, documentation, and data directories on the same build.
 
 | Interface | Current scope | Primary boundary |
 | --- | --- | --- |
-| Native Go (`vibedb`) | JSON collections, exact indexes, `tin` full-text indexes, typed queries, serializable transactions, space reclaimed inline at commit and checkpoint with file tail truncation (no background compactor) | API and disk format can change |
-| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with slab-packed key arena, COW layered key/slot tables across derived generations, inline hapax postings, raw `tinF` streaming passthrough, self-written reopen fast-path skipping redundant full-file CRC, `io.ReaderAt` `SealedReader` streaming, incremental overflow-doc leaf diffing, staged-transaction overlay `==>` search (`ParseTINQLWithOverlay`), bounded pattern expansion (`MaxPatternExpansionTerms = 4096`), UTF-8 highlighting/snippets, weighted `MultiFieldIndex` BM25F, and offline `Verify()` sidecar/skip-index integrity checks | Durable saves rewrite the sidecar; old snapshots older than later writes rebuild by scan |
-| Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
-| `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, transactions, savepoints (`COPY` exists only on the wire) | Bounded dialect; see [SQL reference](reference/sql.md) |
-| PostgreSQL wire (`pgwire`) | v3 simple and extended protocol, TLS + SCRAM, text & binary typed parameter binding (`numeric`, `date`, `time`, `timestamp`, `timestamptz`, `uuid`, `bytea`), real `RowDescription` `pg_class.oid`/`attnum`, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify` (including cross-gateway RF3 peer fanout), `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `idle_session_timeout` (idle sessions are never closed by default), `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend`; real-driver CI with `pgx`/`lib/pq`/`psql` (embedded) and `pgx` (cluster endpoint) | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility; plain projections default to `json` (`OID 114`); cluster endpoint limits are listed in [PostgreSQL wire](api/pgwire.md) |
-| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (the manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven; quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `UPDATE ... FROM`, `DELETE ... USING`, `INSERT ... SELECT`, `ON CONFLICT ... RETURNING`, `MERGE INTO ... RETURNING`, transactional `EXPLAIN ANALYZE SELECT`), full RF3 `ALTER TABLE` parity and online single-column `CREATE UNIQUE INDEX`, standalone distributed sequences, transparent view inlining and distributed materialized views (`REFRESH [CONCURRENTLY]`), distributed `ANALYZE` and live planner statistics, cross-gateway `LISTEN`/`NOTIFY`, RF3 global-index reads, parallel hash-repartitioned `GROUP BY`, coordinator projection pushdown, distributed `LIMIT+OFFSET` top-N & `AVG` pushdown, distributed FTS, Cascades/DPhyp cost-based query planner, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), atomic shard-side SSI validation (`IsolationSerializable`), idle/lifetime transaction reaping (`25P03`), and startup recovery (`InteractiveCoordinator.Recover`), durable checksummed view/sequence/stats persistence, linearizable follower reads (`SET vibedb.read_policy = 'follower'`) with EWMA-band round-robin follower balancing, closed timestamps with bounded-staleness `ReadStale` and end-to-end `AS OF SYSTEM TIME` historical snapshots (`AsOfReadCut`), end-to-end HLC-consistent live backups (`vibedb cluster backup --consistent`, LZ4, parallel collect, streaming verify), per-node Raft log archiving + `vibedb cluster pitr restore` (`internal/pitr` `"VPIT"`), seglog straggler fast-track checkpointing, lazy split-capture collections and WAL-backed tail `ftruncate` reclamation, online split catalog rebase & highest-term source leader failover, bounded `TransactionControl` reclamation, online splits/rebalance with base-replacement recovery, online 3↔4 scaling, active-standby controller leases (POSIX file, `ReplicatedStore`, and `HTTPStore`) | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
-| Kubernetes | Disposable Kind qualification lane: `cmd/vibedb-operator` renders, validates, bootstraps, and prepares a static RF3 topology | No reconciling operator |
+| Native Go (`vibedb`) | JSON collections, composite exact indexes (up to 8 columns), `tin` full-text indexes, typed queries, serializable transactions, transparent LZ4 overflow page compression and adaptive growable `.rjournal` (`internal/storeio`), space reclaimed inline at commit and checkpoint with file tail truncation (no background compactor) | API and disk format can change |
+| Search, vector & hybrid (`tin`, `hnsw`, `sparsevec`, `colbert`, `hybrid`, `pgfts`, `trgm`, `rangeidx`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL (Top-K Block-Max WAND & JOIN pushdown), `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON); CRC32C-checksummed `.tin` sidecars with COW layered key/slot tables, inline hapax postings, raw `tinF` streaming, `SealedReader`, staged-tx overlay, UTF-8 highlighting/snippets, BM25F, and offline `Verify()`; zero-alloc SIMD HNSW (`internal/hnsw`: `F32`/`SQ8`/`SQ4`, `.vhnsw`, 8-shard distributed scatter-gather), BGE-M3 `SPARSEVEC` (`.vspv` WAND) + ColBERT `MaxSim` (`.vcolb`) + 4-signal `RRF` (`internal/hybrid`), PG FTS (`to_tsvector`/`ts_rank_cd`/`@@`, `.vfts` Portuguese `TIN`), `pg_trgm` BP128 (`.vtrgm` `ILIKE`/`%`/`<->`), and bi-temporal `DATERANGE` `EXCLUDE USING gist` (`.vrng`, SQLSTATE `23P01`) | Durable `.tin` saves rewrite the sidecar; snapshots older than later writes rebuild by scan |
+| Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces, zero-alloc INLJ streaming joins, composite leftmost-prefix & multi-probe `IN` index scans, and SQL `TIN ==>` Top-K / JOIN pushdown | Source capabilities and result lifetimes differ |
+| `database/sql` & UDFs | Embedded VibeDB SQL, transactional DDL (`BEGIN ... COMMIT`/`ROLLBACK`/`SAVEPOINT`), composite PKs/exact indexes (up to 8 columns), sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, views, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC, compile-time zero-alloc `ext/` (`uuid-ossp`, `pgcrypto`, `citext`, `pg_trgm`, `pg_stat_statements`, `vector`, `unaccent`, `fuzzystrmatch`, `btree_gist`, `plpgsql`), zero-alloc `LANGUAGE sql`/`LANGUAGE plpgsql` (`internal/sqlfunc`), batched columnar TinyGo WASM 2.0 + SIMD JIT UDFs (`internal/wasmext`, `sdk/wasmext`), `MERGE INTO ... RETURNING`, `pg_dump` compatibility + streaming `vibedb import` CLI (`internal/pgdump`), transactions, savepoints (`COPY` exists only on the wire) | Bounded dialect; see [SQL reference](reference/sql.md) |
+| PostgreSQL wire (`pgwire`) | v3 simple and extended protocol, TLS + SCRAM, text & binary typed parameter binding (`numeric`, `date`, `time`, `timestamp`, `timestamptz`, `uuid`, `bytea`), real `RowDescription` `pg_class.oid`/`attnum`, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify` (including cross-gateway RF3 peer fanout), `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, PG16 `pg_dump` compatibility + `vibedb import`, `information_schema.*` and `pg_catalog.*` (`pg_roles`, `pg_sequences`, `pg_matviews`, `pg_tables`, `pg_views`, `pg_indexes`), `statement_timeout`, `idle_in_transaction_session_timeout`, `idle_session_timeout` (idle sessions are never closed by default), `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend`; real-driver CI with `pgx`/`lib/pq`/`psql` (embedded) and `pgx` (cluster endpoint) | Not full upstream PostgreSQL parity; plain projections default to `json` (`OID 114`); cluster endpoint limits are listed in [PostgreSQL wire](api/pgwire.md) |
+| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (the manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven; quiescent idle ranges), exactly-once writes (`MaxDistinctMutations = 256`), RF3 distributed DML (`UPDATE`/`DELETE`, `UPDATE ... FROM`, `DELETE ... USING`, `INSERT ... SELECT`, `ON CONFLICT ... RETURNING`, `MERGE INTO ... RETURNING`, transactional `EXPLAIN ANALYZE SELECT`), distributed pessimistic row locks (Op-18 `FOR UPDATE`/`FOR NO KEY UPDATE`/`FOR SHARE`/`FOR KEY SHARE`, `OF <tables>`, `NOWAIT`/`SKIP LOCKED`, Wait-Die `40P01`, `lock_timeout` `55P03`), transactional DDL, full RF3 `ALTER TABLE` parity and online single-column `CREATE UNIQUE INDEX`, cluster-wide durable CAS RBAC (`pg_roles`, `\du`, SCRAM), session-scoped temp tables (`ON COMMIT`), extensions (`CREATE`/`DROP EXTENSION`), standalone distributed sequences, transparent view inlining and distributed materialized views (`REFRESH [CONCURRENTLY]`), distributed `ANALYZE` and live planner statistics, cross-gateway `LISTEN`/`NOTIFY`, RF3 global-index reads, parallel hash-repartitioned `GROUP BY`, coordinator projection pushdown, distributed `LIMIT+OFFSET` top-N & `AVG` pushdown, distributed FTS, Cascades/DPhyp cost-based query planner, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), atomic shard-side SSI validation (`IsolationSerializable`), idle/lifetime transaction reaping (`25P03`), startup recovery (`InteractiveCoordinator.Recover`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`) with EWMA-band follower balancing, closed timestamps with `ReadStale` and `AS OF SYSTEM TIME` (`AsOfReadCut`), HLC-consistent live backups (`vibedb cluster backup --consistent`, LZ4, parallel collect, streaming verify), Raft log archiving + `vibedb cluster pitr restore` (`internal/pitr` `"VPIT"`), OTel OTLP/HTTP tracing + `vibedb cluster doctor`, mixed-version rolling upgrade coordination (`internal/clusterversion`), online splits/rebalance, online 3↔4 scaling, active-standby controller leases | Development-grade; Linux process qualifications; cross-grammar restore refuses mismatched builds |
+| Kubernetes | Disposable Kind qualification lane (`deploy/kubernetes/qualify-kind.sh`) plus `VibeDBCluster` reconciling operator (`cmd/vibedb-operator reconcile`, `internal/kubeoperator`) supporting quorum-safe rolling upgrades, scaling, TLS rotation, and backup/restore | Development-grade; Kind & in-process E2E qualified |
 
 Generated ledgers link features directly to code and tests:
 [embedded capabilities](capabilities.md) and
@@ -26,12 +26,16 @@ evidence levels.
 
 ## Build and data compatibility
 
-- Reopen data only with the exact commit that wrote it. Rolling mixed-build
-  upgrades and downgrades are not qualified end-to-end, and RF3 restore
-  refuses a backup whose recorded wire or disk grammar differs from the
-  running build. `vibedb cluster version --check-peers` validates version
-  strings you supply against this binary's window; it does not query running
-  nodes.
+- On-disk catalog compatibility uses an explicit
+  `[MinReadableFormatVersion, CurrentFormatVersion]` window (`1.0..1.1` in
+  `internal/clusterversion`) with forward migration on open and fail-closed
+  refusal of unknown future versions. Mixed-version rolling upgrade
+  coordination and operator rollouts are qualified in E2E suites
+  (`internal/gatewayruntime/rolling_upgrade_e2e_test.go`,
+  `internal/kubeoperator/operator_upgrade_e2e_test.go`), while RF3 restore still
+  refuses a backup whose recorded wire or disk grammar differs from the running
+  build. `vibedb cluster version --check-peers` validates version strings you
+  supply against this binary's window; it does not query running nodes.
 - Build identities require matching wire/disk grammar and symmetric capability
   agreement.
 - Always take a restorable backup ([embedded](operations/embedded-backup.md) or
@@ -88,18 +92,25 @@ See [durability](durability.md) for per-platform sync barriers.
   single-table view inlining for shard pruning), distributed materialized views
   (`CREATE`/`REFRESH [CONCURRENTLY]`/`DROP MATERIALIZED VIEW`, `pg_matviews`),
   distributed `ANALYZE`, cross-gateway `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`,
-  `DROP`, and `TRUNCATE`, plus queryable `pg_catalog.*` virtual tables.
+  cluster-wide durable CAS RBAC (`CREATE`/`ALTER`/`DROP ROLE`, `GRANT`/`REVOKE`,
+  SCRAM login, `pg_roles`, `\du`), session-scoped temporary tables (`CREATE TEMP
+  TABLE ... ON COMMIT PRESERVE ROWS | DELETE ROWS | DROP`), transactional DDL
+  (`BEGIN ... COMMIT`/`ROLLBACK`/`SAVEPOINT`), `CREATE`/`DROP EXTENSION`,
+  `DROP`, and `TRUNCATE`, plus queryable `pg_catalog.*` and
+  `information_schema.*` virtual tables.
   Standalone and interactive DML support `INSERT VALUES`, `INSERT ... SELECT`,
   `ON CONFLICT DO NOTHING/UPDATE` (including `RETURNING`), `UPDATE ... FROM`,
-  `DELETE ... USING`, `MERGE INTO ... RETURNING`, subqueries, CTEs,
+  `DELETE ... USING`, `MERGE INTO ... RETURNING`, distributed pessimistic row
+  locks (`SELECT ... FOR UPDATE`/`FOR NO KEY UPDATE`/`FOR SHARE`/`FOR KEY SHARE`,
+  `OF <tables>`, `NOWAIT`/`SKIP LOCKED`, Wait-Die deadlock detection `40P01`,
+  `lock_timeout` `55P03`), subqueries, CTEs,
   `ORDER BY`/`LIMIT`, `EXPLAIN ANALYZE SELECT`, global `UNIQUE` index
   maintenance, atomic shard-side SSI validation (`IsolationSerializable`), and
   coordinator idle/lifetime reaping (`25P03`). Refused with `0A000`: composite
   or missing primary keys, multi-column `UNIQUE`/`FOREIGN KEY` or
   multi-column/partial/`INCLUDE` `CREATE UNIQUE INDEX`, `CREATE TABLE ... USING`,
   `ALTER TABLE ADD CONSTRAINT FOREIGN KEY`, `ALTER TABLE ADD COLUMN` with
-  `NOT NULL`/defaults/constraints, `INSERT ... SELECT ... ON CONFLICT DO UPDATE`,
-  `SELECT ... FOR UPDATE/SHARE`, and DDL inside a transaction block.
+  `NOT NULL`/defaults/constraints, and `INSERT ... SELECT ... ON CONFLICT DO UPDATE`.
   Interactive multi-shard `BEGIN ... COMMIT` / `ROLLBACK` transactions are
   covered by process-level restart fault testing
   (`TestPostgreSQLDevInteractiveMultiShardTxnProcessFault`). Plain projections
@@ -108,10 +119,11 @@ See [durability](durability.md) for per-platform sync barriers.
   `timestamptz`, `uuid`, `bytea`, `numeric`) under
   `SET vibedb.typed_results = on`, with `RowDescription` populating real
   `pg_class.oid` and 1-based `pg_attribute.attnum` for resolved columns. A
-  transaction block commits at most 64 written rows per table per shard group;
-  default autocommit `COPY FROM` stays strictly atomic at 64 rows (`54000` past
+  transaction block commits at most 256 written rows per table per shard group
+  (`replicatedstate.MaxDistinctMutations`);
+  default autocommit `COPY FROM` stays strictly atomic at 256 rows (`54000` past
   it), while `SET vibedb.copy_chunk_rows = N` streams and commits multi-chunk
-  loads past 64 rows in O(1) memory.
+  loads past 256 rows in O(1) memory.
 
 - **Failed online DDL:** `SchemaRolloutController.Execute` invokes
   `AbortSchemaRollout` when a schema rollout fails before authorization

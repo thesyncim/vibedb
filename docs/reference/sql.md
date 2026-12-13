@@ -18,11 +18,14 @@ here is unsupported.
 | --- | --- |
 | Query | `SELECT`, `VALUES`, `TABLE`, `UNION`, `INTERSECT`, `EXCEPT`, `EXPLAIN [ANALYZE]` |
 | DML | `INSERT` (`OVERRIDING {SYSTEM\|USER} VALUE`, `ON CONFLICT`), `UPDATE` (`UPDATE ... FROM`), `DELETE` (`DELETE ... USING`), `MERGE INTO`, `RETURNING`, modifying CTEs |
-| DDL & Maintenance | `CREATE TABLE [AS SELECT]`, `ALTER TABLE`, `DROP TABLE [CASCADE\|RESTRICT]`, `TRUNCATE`, `CREATE [UNIQUE] INDEX [... USING tin]`, `DROP INDEX`, `CREATE [OR REPLACE] VIEW`, `DROP VIEW`, `CREATE`/`REFRESH`/`DROP MATERIALIZED VIEW`, `CREATE`/`ALTER`/`DROP SEQUENCE`, `ANALYZE` |
+| DDL & Maintenance | `CREATE [TEMP] TABLE [AS SELECT]`, `ALTER TABLE`, `DROP TABLE [CASCADE\|RESTRICT]`, `TRUNCATE`, `CREATE [UNIQUE] INDEX [... USING tin\|hnsw\|gin\|gist]`, `DROP INDEX`, `CREATE [OR REPLACE] VIEW`, `DROP VIEW`, `CREATE`/`REFRESH`/`DROP MATERIALIZED VIEW`, `CREATE`/`ALTER`/`DROP SEQUENCE`, `CREATE`/`DROP EXTENSION`, `CREATE [OR REPLACE]`/`DROP FUNCTION` (`LANGUAGE sql`/`plpgsql`/`wasm`), `ANALYZE` |
 | Roles & RBAC | `CREATE`/`ALTER`/`DROP ROLE` (`USER`), `GRANT`, `REVOKE`, `SET ROLE`, `RESET ROLE` |
-| Wire & Tx | `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `pgwire` `COPY ... FROM STDIN / TO STDOUT`, `pgwire` `LISTEN`/`UNLISTEN`/`NOTIFY` & `pg_notify()` |
+| Wire & Tx | `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, transactional DDL, `pgwire` `COPY ... FROM STDIN / TO STDOUT`, `pgwire` `LISTEN`/`UNLISTEN`/`NOTIFY` & `pg_notify()` |
 
-DDL cannot run inside a transaction and operates on one object per statement.
+Transactional DDL (`CREATE`/`ALTER`/`DROP TABLE`/`INDEX`/`VIEW`/`SEQUENCE`,
+`TRUNCATE`) is supported inside explicit transaction blocks (with `SAVEPOINT` /
+`ROLLBACK TO` and `READ ONLY` `25006` refusal) on both embedded `sql/driver` and
+the RF3 cluster gateway.
 
 ## DDL: tables, indexes, and views
 
@@ -54,39 +57,52 @@ CREATE INDEX accounts_bio_tin ON accounts(profile.bio) USING tin;
   such strings when they are evaluated. `JSONB` declares `ANY` and keeps
   the JSON text as written. `BLOB`/`BINARY`/`VARBINARY`, `ENUM`, `NVARCHAR`,
   `RECORD`/`STRUCT`, and `GEOMETRY`/`GEOGRAPHY`/`POINT` are refused by name.
-- **Table constraints & DDL:** Composite primary keys (up to 4 columns),
+- **Table constraints & DDL:** Composite primary keys (up to 8 columns),
   `UNIQUE`, `DEFAULT`, `CHECK` (`23514`), `FOREIGN KEY ... REFERENCES` (all 5
   `ON DELETE`/`ON UPDATE` actions: `NO ACTION`, `RESTRICT`, `CASCADE`,
   `SET NULL`, `SET DEFAULT`, atomic multi-table and `SAVEPOINT` enforcement,
-  `DROP TABLE CASCADE|RESTRICT`, `pgwire` SQLSTATE `23503`),
+  `DROP TABLE CASCADE|RESTRICT`, `pgwire` SQLSTATE `23503`), bi-temporal
+  `DATERANGE` `EXCLUDE USING gist` (`.vrng`, SQLSTATE `23P01`),
   `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`, `GENERATED ALWAYS AS (...)
-  STORED` columns, `ALTER TABLE` (`ADD`/`DROP`/`RENAME`/`SET TYPE`/
+  STORED` columns, session-scoped `CREATE TEMP TABLE ... ON COMMIT PRESERVE ROWS
+  | DELETE ROWS | DROP`, `ALTER TABLE` (`ADD`/`DROP`/`RENAME`/`SET TYPE`/
   `SET NOT NULL`/`DROP NOT NULL`/`SET DEFAULT`/`DROP DEFAULT`/
   `ADD CONSTRAINT CHECK`/`RENAME TO`), and `CREATE TABLE ... AS SELECT`.
   These are the embedded engine's; the cluster endpoint accepts a narrower
   set and refuses the rest by name
   ([cluster DDL](../api/pgwire.md#protocol-timeouts-and-live-introspection)).
   `CREATE INDEX` parses `WHERE`, expression keys, `INCLUDE`, and
-  `DESC`/`NULLS` but builds an ordinary exact index: an expression key indexes
-  its first referenced path, and the predicate, covering list, and ordering are
-  not stored. Collations are unsupported.
+  `DESC`/`NULLS` and wires specialized SIMD index engines (`USING tin`, HNSW
+  `.vhnsw`, BGE-M3 `SPARSEVEC` `.vspv`, PG FTS `.vfts`, `pg_trgm` `.vtrgm`,
+  and `DATERANGE` `.vrng`). Locale collations are unsupported.
+- **Extensions & functions:** Compile-time zero-alloc `CREATE`/`DROP EXTENSION`
+  (`ext/`: `uuid-ossp`, `pgcrypto`, `citext`, `pg_trgm`, `pg_stat_statements`,
+  `vector`, `unaccent`, `fuzzystrmatch`, `btree_gist`, `plpgsql`), zero-alloc
+  `LANGUAGE sql` / `LANGUAGE plpgsql` stored functions (`internal/sqlfunc`), and
+  zero-alloc batched columnar TinyGo WASM 2.0 + SIMD JIT UDFs
+  (`internal/wasmext`, `sdk/wasmext`).
 - **Sequences:** Durable `CREATE`/`ALTER`/`DROP SEQUENCE` with `nextval()`,
   `currval()`, `setval()`, and `lastval()`, backing `SMALLSERIAL`/`SERIAL`/
   `BIGSERIAL` and `GENERATED ... AS IDENTITY` columns.
-- **Exact indexes:** 1–4 scalar paths (indexes null; omits missing paths and
-  containers; unique rejects duplicate tuples that contain no null).
-- **Full-text (`USING tin`):** Single string path for `==>` and `SCORE()` (max
-  64 per collection; `UNIQUE` refused; incremental `.tin` sidecar; SIMD AVX2/NEON
-  and Block-Max WAND; distributed `==>`/`SCORE()` with exact global BM25 in
-  RF3 gateway). See [search](../api/search.md).
+- **Exact indexes:** 1–8 scalar paths (`store.MaxIndexColumns = 8`), supporting
+  composite leftmost-prefix scans, multi-probe `IN` index scans, and zero-alloc
+  INLJ streaming joins (indexes null; omits missing paths and containers; unique
+  rejects duplicate tuples that contain no null).
+- **Full-text (`USING tin` & PG FTS):** Single string path for `==>` and
+  `SCORE()` (max 64 per collection; `UNIQUE` refused; incremental `.tin`
+  sidecar; SIMD AVX2/NEON, Block-Max WAND Top-K & JOIN pushdown; distributed
+  `==>`/`SCORE()` with exact global BM25 in RF3 gateway), plus PostgreSQL FTS
+  (`to_tsvector`, `ts_rank_cd`, `@@`, `.vfts` Portuguese `TIN`). See
+  [search](../api/search.md).
 - **Views, materialized views, and `ANALYZE`:** Durable read-only
   `CREATE [OR REPLACE] VIEW` (no params; expansion cap: depth 32, 1,024 refs,
   16 MiB), durable `CREATE`/`REFRESH`/`DROP MATERIALIZED VIEW`, and `ANALYZE`
   (O(1)-memory HyperLogLog table/column statistics).
 - **Roles & RBAC:** Durable `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`/`REVOKE`
-  table-level privileges (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`,
-  `ALL`) and role membership, and `SET ROLE`/`RESET ROLE` backed by lock-free
-  COW snapshots.
+  table/view/sequence/schema/database privileges and role membership, and
+  `SET ROLE`/`RESET ROLE` backed by lock-free COW snapshots (embedded) and
+  cluster-wide durable CAS RBAC with SCRAM login, `pg_roles`, and `\du` (RF3
+  gateway).
 
 ## INSERT and upsert
 
@@ -137,7 +153,7 @@ WITH [RECURSIVE] ...
 SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 [FROM relation] [WHERE predicate] [GROUP BY ...] [HAVING predicate]
 [WINDOW name AS (...)] [ORDER BY key [ASC|DESC] [NULLS FIRST|LAST]]
-[LIMIT n] [OFFSET n] [FOR UPDATE | FOR SHARE];
+[LIMIT n] [OFFSET n] [FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF table, ...] [NOWAIT | SKIP LOCKED]];
 ```
 
 - **Paths & JSON:** Dotted/bracket paths (`profile.name`, `items[0]`,

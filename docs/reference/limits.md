@@ -95,6 +95,7 @@ killer and `EMFILE` remain the hard ceilings.
 | Multi-collection Tx | 16 collections / 256 docs / 67,174,400 B | default |
 | Exact serializable read tracking | 4,096 keys & 1 MiB (then coarse); 128 collections | threshold / hard |
 | Conflict history per collection | 4,096 written keys | hard |
+| Exact scalar / composite index width | 8 paths (`store.MaxIndexColumns`, `PageCatalogMaxIndexColumns`) | hard |
 | Tin full-text indexes | 1 path/index; 64 declarations/collection; 4 cached generations; parallel ≥32,768 docs (≤8 segments) | hard / threshold |
 
 ## Query, SQL, and `pgwire`
@@ -142,7 +143,7 @@ killer and `EMFILE` remain the hard ceilings.
 | RF3 batch point-read charge | 826 B + 2 × the fixed result header (4 B count, the found bitmap, 4 B per point) + 16,382 B at admission; before each value is copied, its bytes once for the response frame plus any result-buffer growth it forces (at most twice the larger of the old capacity and the new length, + 8,191 B). The request's result ceiling is a bound, never a charge | invariant |
 | RF3 SQL point-read charge | the tier reservation (first tier 1 MiB); the located row's value bytes are added before it is copied, never the relation's document bound. A reservation larger than the SQL budget is refused as a buffer bound; a full budget as an admission bound | invariant |
 | RF3 frame-budget refusal | a request frame the in-flight frame budget cannot hold is read and discarded unparsed and answered with a state-free `FrameBudget` refusal; the connection stays open | invariant |
-| Replicated command / result / user relations / mutations | 16 MiB / 16 MiB / 59 / 65,536 | hard |
+| Replicated command / result / user relations / mutations / distinct mutations per table-group | 16 MiB / 16 MiB / 59 / 65,536 / 256 (`MaxDistinctMutations`) | hard |
 | Request-ledger admission per request | head + open-request row + plan + largest wave command + fixed future rows: 11,317 B for the two-target test write, so the development budget (64 MiB capacity, 8 MiB cleanup reserve) admits 5,188 concurrent requests | derived |
 | Exactly-once sessions per group (`max_sessions` in the RF3 apply profile) | 128 in the dev cluster (max 1,048,576); with that many sessions a group refuses a new session Open before Raft until a session is released or reclaimed, or until the leader's next-stamp estimate reaches the earliest execution-session lapse deadline (the Open is then proposed and reclaims that session at apply); a gateway opens its pin session again on its next renewal or recovery attempt | default |
 | Exactly-once client identities per group | no bound beyond live sessions: an identity's authority binding (the class it is bound to) is deleted with its session's release or reclaim, so released identities leave nothing; while its session lives, the identity cannot open a session of another class | invariant |

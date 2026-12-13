@@ -245,7 +245,9 @@ type Engine struct {
 	cleanupErr          error
 	reclaimMinSegments  int
 	reclaimMaxSegments  int
-	sealResults         chan error
+	sealCond            *sync.Cond
+	sealGen             uint64
+	sealErr             error
 	sealStop            chan struct{}
 	sealerDone          chan struct{}
 	sealPending         bool
@@ -472,7 +474,7 @@ func (e *Engine) startSealer() {
 	e.cleanupRequests = make(chan *reclaimTicket, 1)
 	e.cleanupStop = make(chan struct{})
 	e.cleanupDone = make(chan struct{})
-	e.sealResults = make(chan error, 1)
+	e.sealCond = sync.NewCond(&e.metaMu)
 	e.sealStop = make(chan struct{})
 	e.sealerDone = make(chan struct{})
 	go e.runCleanupWorker()
@@ -480,16 +482,30 @@ func (e *Engine) startSealer() {
 		defer close(e.sealerDone)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
+		handleSeal := func(request sealRequest) {
+			err := e.finishFrozenSeal(request.base, request.pending, request.events, request.build, request.hook, false)
+			e.metaMu.Lock()
+			if err != nil {
+				e.log.poison(err)
+			}
+			e.sealErr = err
+			e.sealPending = false
+			e.sealCond.Broadcast()
+			e.metaMu.Unlock()
+		}
 		for {
+			// Prioritize any queued seal before reclaim/maintenance so a queued
+			// reclaim request does not fail with errBoundsReclaimSealPending
+			// when its prerequisite seal is already ready on this lane.
 			select {
 			case request := <-e.sealRequests:
-				err := e.finishFrozenSeal(request.base, request.pending, request.events, request.build, request.hook, false)
-				if err != nil {
-					e.metaMu.Lock()
-					e.log.poison(err)
-					e.metaMu.Unlock()
-				}
-				e.sealResults <- err
+				handleSeal(request)
+				continue
+			default:
+			}
+			select {
+			case request := <-e.sealRequests:
+				handleSeal(request)
 			case request := <-e.reclaimRequests:
 				ticket, err := e.beginReclaim()
 				if err != nil || ticket == nil {
@@ -536,14 +552,13 @@ func (e *Engine) Close() error {
 		return nil
 	}
 	e.closing = true
-	sealPending := e.sealPending
-	e.metaMu.Unlock()
-	if sealPending {
-		err = <-e.sealResults
-		e.metaMu.Lock()
-		e.sealPending = false
-		e.metaMu.Unlock()
+	if e.sealPending {
+		for e.sealPending {
+			e.sealCond.Wait()
+		}
+		err = e.sealErr
 	}
+	e.metaMu.Unlock()
 	if e.sealStop != nil {
 		close(e.sealStop)
 		<-e.sealerDone
@@ -622,19 +637,21 @@ func (e *Engine) readersHaveLeasesLocked() bool {
 // not wait for it.
 func (e *Engine) WaitSeal() error {
 	e.metaMu.Lock()
+	defer e.metaMu.Unlock()
 	if !e.sealPending {
-		err := e.log.usable()
-		e.metaMu.Unlock()
-		return err
+		return e.log.usable()
 	}
-	e.metaMu.Unlock()
-	err := <-e.sealResults
-	e.metaMu.Lock()
-	e.sealPending = false
+	target := e.sealGen
+	for e.sealPending && e.sealGen == target {
+		e.sealCond.Wait()
+	}
+	var err error
+	if e.sealGen == target {
+		err = e.sealErr
+	}
 	if err == nil {
 		err = e.log.usable()
 	}
-	e.metaMu.Unlock()
 	return err
 }
 
@@ -3020,16 +3037,11 @@ func (e *Engine) publishMetadataLocked(next metadataSlot, record *catalogRecord,
 }
 
 func (e *Engine) rotateLocked(hook func(RotationPhase) error) error {
+	if err := e.log.usable(); err != nil {
+		return err
+	}
 	if e.sealPending {
-		select {
-		case err := <-e.sealResults:
-			e.sealPending = false
-			if err != nil {
-				return e.log.poison(err)
-			}
-		default:
-			return ErrBackpressure
-		}
+		return ErrBackpressure
 	}
 	l := e.log
 	if e.maintenanceBusy || e.cleanupErr != nil || l.metadata.needsHealing || l.metadata.slot.ReclaimPhase == reclaimPrepared || len(l.state.Segments) == cap(l.state.Segments) || catalogSuffixRecords(l.metadata.slot) >= catalogCheckpointHardRecords || !l.state.Reserves[0].Ready || !l.state.Reserves[1].Ready || l.reserveFiles[0] == nil || l.reserveFiles[1] == nil {
@@ -3110,7 +3122,9 @@ func (e *Engine) rotateLocked(hook func(RotationPhase) error) error {
 			return l.poison(err)
 		}
 	}
+	e.sealGen++
 	e.sealPending = true
+	e.sealErr = nil
 	e.sealRequests <- sealRequest{base: next, pending: pending, events: frozenEvents, hook: hook, build: frozenBuild}
 	return nil
 }

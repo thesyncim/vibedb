@@ -27,11 +27,15 @@ reconstructs it), and **physically rooted** (primary root points to it).
   committer; `Flush` waits for the sampled generation. A writer that outruns
   the committer waits for it at two bounds: the commit queue, and the page
   cache (below).
-- **Recovery journal (`.rjournal`):** Cross-bound by identity to its primary
-  root with alternating headers and checksummed records. Missing journal or
-  identity mismatch fails closed. Recovery replays contiguous valid records,
-  checkpoints, then recycles. Always keep primary + `.rjournal` + `txn.vtm`
-  together.
+- **Recovery journal (`.rjournal`) & LZ4 overflow compression:** `.rjournal` is
+  cross-bound by identity to its primary root with alternating headers,
+  checksummed records, and adaptive growable sizing (`internal/storeio`) to
+  avoid unnecessary preallocation on small tables while scaling for large
+  batches. Large document overflow pages use transparent LZ4 compression
+  (`internal/storeio/overflow_page.go`) when compression shrinks the extent.
+  Missing journal or identity mismatch fails closed. Recovery replays
+  contiguous valid records, checkpoints, then recycles. Always keep primary +
+  `.rjournal` + `txn.vtm` together.
 - **Fixed-capacity RF3 sidecars:** RF3 journals and `txn.vtm` use portable
   fixed-capacity allocation on macOS and Linux (validated at reopen without
   rewriting). Strict private physical allocation is opt-in on Linux

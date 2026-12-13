@@ -49,7 +49,7 @@ psql 'postgresql://app@127.0.0.1:PORT/app?sslmode=disable' -c 'SELECT 1'
 | Embedded transactions | `BEGIN`/`COMMIT`/`ROLLBACK`, `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`; Read Committed, Repeatable Read, Serializable; `READ ONLY`/`WRITE` |
 | Transaction modes | `BEGIN`, `SET TRANSACTION` (before the block's first statement; `25001` after it, `25P01` outside a block), and `SET SESSION CHARACTERISTICS AS TRANSACTION` (sets `default_transaction_*`) take the same modes: `ISOLATION LEVEL READ COMMITTED / REPEATABLE READ / SERIALIZABLE`, `READ ONLY / READ WRITE`. `READ UNCOMMITTED`, `DEFERRABLE`, and `SET TRANSACTION SNAPSHOT` are `0A000`; the backend may refuse a level it does not run |
 | Timeouts & cancellation | `statement_timeout`, `idle_in_transaction_session_timeout` (FATAL `25P03`), `idle_session_timeout` (FATAL `57P05`), out-of-band `CancelRequest`, `pg_cancel_backend(pid)`, `pg_terminate_backend(pid)` |
-| Virtual catalog tables | `pg_stat_activity`, `pg_stat_statements` (+ `pg_stat_statements_reset()`), `pg_tables`, `pg_views`, `pg_matviews`, `pg_indexes`, `pg_sequences`, `information_schema.{tables,columns,views,sequences,table_constraints,key_column_usage,referential_constraints}` |
+| Virtual catalog tables | `pg_stat_activity`, `pg_stat_statements` (+ `pg_stat_statements_reset()`), `pg_roles`, `pg_tables`, `pg_views`, `pg_matviews`, `pg_indexes`, `pg_sequences`, `pg_extension`, `pg_class`, `pg_namespace`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_type`, `information_schema.{tables,columns,views,sequences,table_constraints,key_column_usage,referential_constraints}` |
 | Pub/sub notifications | `LISTEN`, `UNLISTEN`, `NOTIFY`, and `pg_notify(channel, payload)` (`pgwire`-only; cross-gateway peer fanout on RF3 clusters via `ClusterNotificationBus`) |
 | Session settings (`SET`/`SHOW`/`RESET`/`DISCARD ALL`) | Enforced: `search_path` (`public`), `client_encoding` and `server_encoding` (`UTF8`), `standard_conforming_strings` and `integer_datetimes` (`on`), `statement_timeout`, `idle_in_transaction_session_timeout`, `idle_session_timeout`, `default_transaction_isolation`, `default_transaction_read_only`, `vibedb.read_policy`, `vibedb.read_staleness`, `vibedb.typed_results`, `vibedb.copy_chunk_rows`. Accepted and reported with no effect on results: `application_name`, `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `bytea_output`, `lock_timeout`, `client_min_messages`, `synchronous_commit`, `work_mem`. Any other name is `0A000` |
 | Discovery shims | Exact captured queries for `psql` 18.4 (`\l`, `\dn`, `\dt`, `\di`, `\d`, `\df`, `\du`, `\dv`), GoLand, and JDBC |
@@ -91,22 +91,26 @@ SELECT pg_stat_statements_reset();
   transactions are bounded by coordinator idle and lifetime reaping
   (`DistributedTxnIdleTimeout` default `5m`, `DistributedTxnMaxLifetime`
   default `30m`), surfacing expired transactions as SQLSTATE `25P03`. A block
-  commits at most 64 written rows per table per shard group
+  commits at most 256 written rows per table per shard group
   (`replicatedstate.MaxDistinctMutations`); past that, `COMMIT` fails with
-  `40001`. `SELECT ... FOR UPDATE/NO KEY UPDATE/SHARE/KEY SHARE` (with or
-  without `NOWAIT`/`SKIP LOCKED`) is `0A000`, standalone and inside a block:
-  the cluster takes no row locks. Default autocommit `COPY ... FROM STDIN` is
-  one atomic transaction of at most 64 rows (`54000` past it with nothing
+  `40001`. Cluster distributed pessimistic row locking supports
+  `SELECT ... FOR UPDATE / FOR NO KEY UPDATE / FOR SHARE / FOR KEY SHARE`
+  (including `OF <tables>`, `NOWAIT`, and `SKIP LOCKED`) via shard-leader
+  linearizable locks (native wire Op-18), Wait-Die deadlock detection (`40P01`),
+  `lock_timeout` (`55P03`), savepoint lock release, and post-lock digest-CAS
+  fencing across Raft failover. Default autocommit `COPY ... FROM STDIN` is
+  one atomic transaction of at most 256 rows (`54000` past it with nothing
   written); `SET vibedb.copy_chunk_rows = N` enables streaming multi-chunk
-  `COPY FROM` past the 64-row cap. A gateway without the replicated catalog
+  `COPY FROM` past the 256-row cap. A gateway without the replicated catalog
   rejects explicit multi-statement write transactions and `COPY FROM`.
-- **Cluster DDL:** `CREATE TABLE` with exactly one single-column
-  `PRIMARY KEY`, column types, `NOT NULL`, literal/expression `DEFAULT`
-  (including `DEFAULT nextval(...)`), column/table `CHECK`, single-column
-  `UNIQUE` (lowered to colocated global unique indexes), single-column
-  `REFERENCES`/`FOREIGN KEY` (`RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL`),
-  `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`, `GENERATED ALWAYS/BY DEFAULT AS IDENTITY`,
-  and `GENERATED ALWAYS AS (...) STORED`; online single-column
+- **Cluster DDL, RBAC, temp tables & extensions:** `CREATE TABLE` with exactly
+  one single-column `PRIMARY KEY`, column types, `NOT NULL`, literal/expression
+  `DEFAULT` (including `DEFAULT nextval(...)`), column/table `CHECK`,
+  single-column `UNIQUE` (lowered to colocated global unique indexes),
+  single-column `REFERENCES`/`FOREIGN KEY` (`RESTRICT`/`NO ACTION`/`CASCADE`/
+  `SET NULL`), `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`,
+  `GENERATED ALWAYS/BY DEFAULT AS IDENTITY`, and
+  `GENERATED ALWAYS AS (...) STORED`; online single-column
   `CREATE UNIQUE INDEX` on populated tables (with SQL-standard multiple
   `NULL`s and online backfill) as well as non-unique `CREATE INDEX` and
   `DROP INDEX`; full `ALTER TABLE` (`ADD COLUMN` of a nullable, unconstrained
@@ -119,12 +123,18 @@ SELECT pg_stat_statements_reset();
   view inlining for shard pruning and pushdown) and distributed materialized
   views (`CREATE`/`REFRESH [CONCURRENTLY]`/`DROP MATERIALIZED VIEW`,
   `pg_matviews`); `DROP TABLE`; `TRUNCATE`; `CREATE TABLE ... AS SELECT`;
-  distributed `ANALYZE [table [(cols)]]`; and cross-gateway distributed
-  `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`. Refused with `0A000`: composite or
-  missing primary keys, multi-column `UNIQUE`/`FOREIGN KEY`, multi-column or
-  partial/`INCLUDE` `CREATE UNIQUE INDEX`, `CREATE TABLE ... USING`,
-  `ALTER TABLE ADD CONSTRAINT FOREIGN KEY`, `ALTER TABLE ADD COLUMN` with
-  `NOT NULL`/defaults/constraints, and DDL inside a transaction block. A schema
+  distributed `ANALYZE [table [(cols)]]`; cross-gateway distributed
+  `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`; cluster-wide durable CAS RBAC
+  (`CREATE`/`ALTER`/`DROP ROLE`, `GRANT`/`REVOKE`, SCRAM login, `pg_roles`,
+  `\du`); session-scoped temporary tables (`CREATE TEMP TABLE ... ON COMMIT
+  PRESERVE ROWS | DELETE ROWS | DROP`); `CREATE`/`DROP EXTENSION` (`ext/`); and
+  transactional DDL (`BEGIN ... COMMIT`/`ROLLBACK`/`SAVEPOINT`) staged in a
+  session shadow catalog with savepoint restore and zero-RPC rollback. Refused
+  with `0A000`: composite or missing primary keys, multi-column
+  `UNIQUE`/`FOREIGN KEY`, multi-column or partial/`INCLUDE`
+  `CREATE UNIQUE INDEX`, `CREATE TABLE ... USING`,
+  `ALTER TABLE ADD CONSTRAINT FOREIGN KEY`, and `ALTER TABLE ADD COLUMN` with
+  `NOT NULL`/defaults/constraints. A schema
   DDL or `DROP TABLE` returns only after every transaction prepared on the
   table's groups has settled; while it drains a group, a write that would
   prepare or apply there fails with `40001`. Such a write, if it coordinates
@@ -165,8 +175,10 @@ SELECT pg_stat_statements_reset();
   cluster endpoint too, for every statement kind and at Parse when the
   statement names the table), `0A000` unsupported, `23502`
   `NOT NULL` violation, `23503` foreign key violation, `23505` unique, `23514`
-  check constraint or a value of the wrong column type, `40001`
-  serialization, `54000` resource cap, `53200` node memory (a share
+  check constraint or a value of the wrong column type, `23P01` exclusion
+  constraint violation (bi-temporal `DATERANGE` `EXCLUDE USING gist`), `40001`
+  serialization, `40P01` deadlock detected (Wait-Die row lock conflict), `55P03`
+  lock not available (`NOWAIT` / `lock_timeout`), `54000` resource cap, `53200` node memory (a share
   refusal, a shed statement, a tripped memory watermark at the gateway or
   an RF3 shard, a shard whose in-flight frame budget could not hold the
   request, a shard read whose bounded read admission stayed full
@@ -249,23 +261,25 @@ SELECT pg_stat_statements_reset();
 
 ## Limitations
 
-- Not PostgreSQL: no file-path `COPY`, logical replication, large objects,
-  extensions, holdable cursors, or arbitrary `pg_catalog` joins. Both the
-  embedded server and the cluster endpoint support
-  `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, views and materialized views,
-  sequences, foreign keys, generated columns, `MERGE INTO`, and `ANALYZE`;
-  durable SQL roles and COW table-level RBAC are embedded-only (cluster
-  endpoints use SCRAM users with explicit capability masks).
-- `pg_catalog`: both the embedded engine and the cluster endpoint expose
-  SQL-queryable `pg_catalog.*` virtual tables (`pg_class`, `pg_namespace`,
-  `pg_attribute`, `pg_index`, `pg_constraint`, `pg_type`, `pg_tables`,
-  `pg_views`, `pg_matviews`, `pg_sequences`, etc.) alongside the captured
-  `psql` discovery shims.
+- Not full upstream PostgreSQL: no file-path `COPY`, logical replication, large
+  objects, holdable cursors, or arbitrary `pg_catalog` joins. Both the embedded
+  server and the cluster endpoint support `LISTEN`/`UNLISTEN`/`NOTIFY`/
+  `pg_notify`, views and materialized views, sequences, foreign keys, generated
+  columns, `MERGE INTO`, `ANALYZE`, built-in `ext/` extensions, session
+  temporary tables (`ON COMMIT`), transactional DDL, distributed pessimistic row
+  locks (`FOR UPDATE`/`SKIP LOCKED`/`NOWAIT`), durable SQL roles & RBAC, and
+  PG16 `pg_dump` import (`vibedb import`).
+- `pg_catalog` & `information_schema`: both the embedded engine and the cluster
+  endpoint expose SQL-queryable `pg_catalog.*` (`pg_class`, `pg_namespace`,
+  `pg_attribute`, `pg_index`, `pg_constraint`, `pg_type`, `pg_roles`,
+  `pg_tables`, `pg_views`, `pg_matviews`, `pg_sequences`, `pg_extension`) and
+  `information_schema.*` virtual tables alongside the captured `psql` discovery
+  shims.
 - Native wire OIDs & streaming `COPY`: `SET vibedb.typed_results = on` emits
   native PostgreSQL text and binary wire OIDs (`text`, `int8`, `float8`, `bool`,
   `date`, `time`, `timestamp`, `timestamptz`, `uuid`, `bytea`, `numeric`), and
   `SET vibedb.copy_chunk_rows = N` enables streaming multi-chunk `COPY FROM`
-  past the 64-row atomic cap on cluster endpoints.
+  past the 256-row atomic cap on cluster endpoints.
 - CI runs `pgx` v5, `lib/pq`, and `psql` 18.4 against the embedded server, and
   `pgx` v5 against the cluster endpoint started by `vibedb cluster dev
   --pg-listen` (`integration/pgclient`). The JDBC 42.7.3 probe in

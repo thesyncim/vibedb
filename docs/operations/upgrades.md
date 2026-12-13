@@ -2,10 +2,18 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Upgrades
 
-VibeDB currently requires **one exact build per cluster**. Rolling mixed-build
-upgrades, downgrades, and in-place format migration are not yet qualified
-end-to-end. An RF3 backup restores only on a build with the same wire and disk
-grammar identities; restore refuses any other backup before reading it.
+VibeDB defines an explicit compatibility window
+(`[MinReadableFormatVersion, CurrentFormatVersion]`, `1.0..1.1` in
+`internal/clusterversion`) with forward catalog migration on open and
+fail-closed refusal of unknown future versions. Mixed-version rolling upgrade
+coordination (leader drain, quorum-safe sequencing, feature-gate fencing,
+mid-roll crash recovery, and Kubernetes `VibeDBCluster` operator rollouts) is
+qualified in E2E suites (`internal/clusterversion/qualification_test.go`,
+`internal/gatewayruntime/rolling_upgrade_e2e_test.go`,
+`internal/kubeoperator/operator_upgrade_e2e_test.go`). Outside a compatible
+wire/disk grammar window—and for RF3 backup restores, which require matching
+wire and disk grammar identities—reopening or restoring fails closed. Always
+take a verified backup before upgrading.
 
 ## Build checks and pre-flight verification
 
@@ -39,4 +47,4 @@ grammar identities; restore refuses any other backup before reading it.
 
 ## Source map
 
-- [internal/buildgate/profile.go](../../internal/buildgate/profile.go) · [internal/clusterversion/](../../internal/clusterversion/) · [cmd/vibedb/cluster_version.go](../../cmd/vibedb/cluster_version.go)
+- [internal/buildgate/profile.go](../../internal/buildgate/profile.go) · [internal/clusterversion/](../../internal/clusterversion/) · [internal/gatewayruntime/rolling_upgrade_e2e_test.go](../../internal/gatewayruntime/rolling_upgrade_e2e_test.go) · [internal/kubeoperator/upgrade_control.go](../../internal/kubeoperator/upgrade_control.go) · [cmd/vibedb/cluster_version.go](../../cmd/vibedb/cluster_version.go)

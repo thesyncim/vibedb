@@ -2,14 +2,16 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Observability
 
-VibeDB exposes four observation surfaces. All counters are process-local and
+VibeDB exposes six observation surfaces. All counters are process-local and
 reset on restart; derive rates and alerting externally.
 
 ## Observation surfaces
 
 | Surface | Endpoint / trigger | What it exposes |
 | --- | --- | --- |
-| **Prometheus & probes** | `-metrics-http-listen` (`/metrics`, `/healthz`, `/readyz`) on `vibedb-gateway serve` and `vibedb-shard serve-node` | Prometheus v0.0.4 metrics, cumulative read/write histograms, and drain-aware readiness |
+| **Prometheus & probes** | `-metrics-http-listen` (`/metrics`, `/healthz`, `/readyz`, `/debug/v1/stat_statements`, `/debug/v1/stat_activity`) on `vibedb-gateway serve` and `vibedb-shard serve-node` | Prometheus v0.0.4 metrics, cumulative read/write histograms, drain-aware readiness, and optional `?cluster=true` peer fan-out |
+| **OpenTelemetry tracing** | `--otel-endpoint` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`), `--otel-service-name`, `--otel-sample-ratio` | OTLP/HTTP distributed trace spans across gateway and shard runtime (falls back to a zero-allocation `NoopTracer` when unset) |
+| **Cluster diagnostics CLI** | `vibedb cluster doctor` (`--gateways`, `--shards`, `--endpoints`, or `--cluster-root`) | Live health, Raft quorum, leader balance, version skew, memory/page-cache, DiskSpaceGuard, WAL/backup lag, TLS cert expiry, and query health checks (`--json` supported) |
 | **SQL live introspection** | `pg_stat_activity`, `pg_stat_statements`, `pg_stat_statements_reset()` over `pgwire` | Active sessions, backend PIDs, and lock-free normalized SQL latency/call/row stats |
 | **Slow-query observer** | `-slow-query-threshold <duration>` | Structured stderr log entries for reads/writes exceeding the latency threshold |
 | **Native `metrics` RPC & `SIGUSR1`** | `{"op":"metrics"}` (mTLS, `topology` capability) / `kill -USR1 <serve-node-pid>` | JSON gateway/RF3/controller snapshot; detached `<node-dir>/rf3-diagnostics.json` |
@@ -175,15 +177,15 @@ run `vibedb cluster status --json`.
 - Successful live backups report `backup_scan_bytes = 2 × backup_logical_bytes`
   (two-pass hash + stream). `wal_syncs` counts durability phases (2 per Ready),
   not raw device flushes.
-- Pair VibeDB metrics with host CPU, disk, and network telemetry; memory and
-  descriptor headroom are exported above. Shard-only `serve-rf3` has no
-  Prometheus endpoint.
-- There is no distributed tracing: no command or library package creates or
-  exports a span.
+- Pair VibeDB metrics with host CPU, disk, and network telemetry; memory,
+  `DiskSpaceGuard` free-disk headroom, and descriptor limits are exported above.
+  OpenTelemetry tracing (`internal/telemetry`) stays zero-allocation (`NoopTracer`)
+  until `--otel-endpoint` or `OTEL_EXPORTER_OTLP_*` is configured.
 
 ## Source map
 
-- HTTP `/metrics`, `/healthz`, `/readyz`: [internal/gatewayruntime/http_observability.go](../../internal/gatewayruntime/http_observability.go), [serve_metrics.go](../../internal/gatewayruntime/serve_metrics.go)
+- HTTP `/metrics`, `/healthz`, `/readyz`, OTel & debug fan-out: [internal/gatewayruntime/http_observability.go](../../internal/gatewayruntime/http_observability.go), [internal/gatewayruntime/live_observability.go](../../internal/gatewayruntime/live_observability.go), [cmd/vibedb-shard/rf3_observability_http.go](../../cmd/vibedb-shard/rf3_observability_http.go)
+- Cluster doctor CLI: [cmd/vibedb/cluster_doctor.go](../../cmd/vibedb/cluster_doctor.go)
 - Gateway & distributed counters: [gateway/metrics.go](../../gateway/metrics.go), [gateway/replicated_read_serving_metrics.go](../../gateway/replicated_read_serving_metrics.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [gateway/replicated_request_recovery.go](../../gateway/replicated_request_recovery.go), [gateway/distributed_metrics.go](../../gateway/distributed_metrics.go), [internal/servicemetrics/service.go](../../internal/servicemetrics/service.go)
 - Node diagnostics & `pg_stat_*`: [cmd/vibedb-shard/rf3_diagnostics.go](../../cmd/vibedb-shard/rf3_diagnostics.go), [pgwire/catalog_virtual_tables.go](../../pgwire/catalog_virtual_tables.go)
 - Raft log archive metrics: [cmd/vibedb-shard/pitr_archiver.go](../../cmd/vibedb-shard/pitr_archiver.go)
