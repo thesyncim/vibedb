@@ -65,8 +65,59 @@ zero-alloc TSV decoding (`internal/pgdump`):
 ```sh
 vibedb import (--db <path> | --dsn <postgres://...>) \
   [--file <dump.sql | ->] [--batch-size 2000] [--batch-bytes 4194304] \
-  [--insert-batch N] [--skip-unsupported] [--progress] [--json] [dump.sql | -]
+  [--insert-batch N] [--skip-unsupported] [--bulk] [--progress] [--json] [dump.sql | -]
 ```
+
+An ordinary import commits every COPY batch (at most 64 rows into the
+embedded store) with a power-safe journal sync (`F_FULLFSYNC` on macOS).
+`--bulk` (embedded `--db` only) defers those barriers for the whole import:
+
+- The target database must have no tables. Before any barrier is deferred the
+  importer writes and fences `<db>.bulkload` beside the catalog.
+- Table files are written without fsync; `ALTER TABLE ... ADD PRIMARY KEY`
+  rebuilds and `CREATE INDEX` leaf splits skip their checkpoint barriers too.
+- At the end every table is checkpointed and fenced at power-safe strength, the
+  catalog and table directories are fenced, and only then is the marker removed.
+  The command reports success after that, so a successful `--bulk` import is as
+  durable as an ordinary one.
+- If the import fails, is cancelled, or the process or machine dies before the
+  end, the marker stays and every later open of the database fails with
+  `database was left by an interrupted bulk load`. Delete `<db>`, `<db>.tables`,
+  and `<db>.bulkload` and run the import again.
+- `--bulk` with `--dsn` is rejected: a pgwire server owns its own durability.
+
+Independently of `--bulk`, the replacement table built by a post-data
+`ADD PRIMARY KEY` is private until it is published, so it is fenced once before
+publication instead of once per 64-row batch, and duplicate keys are detected
+from the replacement's row count instead of an in-memory set of every key.
+
+Measurements below were taken on an Apple M4 Max (macOS, APFS) while the
+machine ran heavy unrelated work (load average 60-113 on 16 cores), so they are
+noisy and understate what an idle machine does; treat the ratios, not the
+absolute rates, as the result.
+
+`vibedb import` CLI, synthetic dump of one 200,000-row table (18.19 MiB) with a
+post-data `ADD PRIMARY KEY` and two `CREATE INDEX`, two runs each:
+
+| Build | rows/s | MiB/s | wall | user CPU |
+|---|---|---|---|---|
+| before this change | 952 / 1,118 | 0.09 / 0.10 | 210 s / 179 s | 42.0 s / 41.5 s |
+| ordinary import | 1,260 / 1,530 | 0.11 / 0.14 | 159 s / 131 s | 41.3 s / 41.3 s |
+| `--bulk` | 1,681 / 2,280 | 0.15 / 0.21 | 119 s / 88 s | 41.3 s / 41.1 s |
+
+`BenchmarkImportPGDumpShape` (`internal/pgdump`, 200,000 events, 20,001 accounts, 4
+`--inserts` rows, a materialized view, and post-data PK/UNIQUE/FK/indexes), three interleaved runs, best
+run: ordinary 1,538 rows/s, `--bulk` 2,191 rows/s.
+
+On the 1,905-row LexSimplex benchmark dump (`BenchmarkLexSimplex_PGDumpImport`
+and `...ImportBulk`) `--bulk` was slower in every run (for example 428 vs 308
+rows/s): the dump is dominated by per-statement DDL cost, and `--bulk` adds a
+fixed cost (the marker plus one checkpoint and power-safe fence per table at
+the end) that its few COPY batches do not repay.
+
+A CPU profile of a `--bulk` import shows the remaining per-row cost: most COPY
+CPU, and most of the `ADD PRIMARY KEY` rebuild, re-renders and re-encodes the
+target compact primary leaf for every 64-row batch.
 
 ### `cluster doctor`
 

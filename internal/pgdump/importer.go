@@ -58,6 +58,7 @@ type Options struct {
 	MaxBatchBytes    int
 	InsertBatchRows  int
 	SkipUnsupported  bool
+	Bulk             bool
 	OnSkipped        func(sqlText string, err error)
 	ProgressInterval time.Duration
 	OnProgress       func(Progress)
@@ -99,6 +100,19 @@ func WithInsertBatchRows(rows int) Option {
 func WithSkipUnsupported(skip bool) Option {
 	return func(o *Options) {
 		o.SkipUnsupported = skip
+	}
+}
+
+// WithBulk selects bulk-load mode for Import. The target driver must support
+// it (embedded VibeDB does) and the database must hold no tables. Per-commit
+// durability barriers are deferred for the whole import behind a durable
+// in-progress marker, and Import makes every table durable and removes the
+// marker before it returns success: a successful bulk import is exactly as
+// durable as an ordinary one, while an interrupted one leaves a database that
+// refuses to open. ImportPGWire rejects it.
+func WithBulk(bulk bool) Option {
+	return func(o *Options) {
+		o.Bulk = bulk
 	}
 }
 
@@ -153,6 +167,31 @@ type copyBatchLimiter interface {
 	CopyBatchLimits() (maxRows int, maxBytes int)
 }
 
+type bulkLoader interface {
+	BeginBulkLoad(ctx context.Context) error
+	EndBulkLoad(ctx context.Context) error
+}
+
+// ErrBulkUnsupported reports WithBulk(true) against a target that cannot defer
+// durability for a bulk load.
+var ErrBulkUnsupported = errors.New("pgdump: bulk import is not supported by this target")
+
+func withBulkLoader(conn *sql.Conn, fn func(bulkLoader) error) error {
+	found := false
+	err := conn.Raw(func(driverConn any) error {
+		loader, ok := driverConn.(bulkLoader)
+		if !ok {
+			return nil
+		}
+		found = true
+		return fn(loader)
+	})
+	if err == nil && !found {
+		return ErrBulkUnsupported
+	}
+	return err
+}
+
 func probeDriverCopyLimits(conn *sql.Conn) (maxRows, maxBytes int) {
 	_ = conn.Raw(func(driverConn any) error {
 		if lim, ok := driverConn.(copyBatchLimiter); ok {
@@ -195,6 +234,12 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 		}
 		if drvMaxBytes > 0 && cfg.MaxBatchBytes > drvMaxBytes/2 {
 			cfg.MaxBatchBytes = drvMaxBytes / 2
+		}
+	}
+
+	if cfg.Bulk {
+		if err := withBulkLoader(conn, func(l bulkLoader) error { return l.BeginBulkLoad(ctx) }); err != nil {
+			return Stats{}, fmt.Errorf("pgdump: begin bulk import: %w", err)
 		}
 	}
 
@@ -359,6 +404,15 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 		stats.BytesRead = sr.BytesRead()
 		stats.Duration = time.Since(start)
 		return stats, fmt.Errorf("pgdump: final INSERT batch commit: %w", err)
+	}
+	if cfg.Bulk {
+		// The final durable fence: success is reported only after every table
+		// is fenced and the in-progress marker is gone.
+		if err := withBulkLoader(conn, func(l bulkLoader) error { return l.EndBulkLoad(ctx) }); err != nil {
+			stats.BytesRead = sr.BytesRead()
+			stats.Duration = time.Since(start)
+			return stats, fmt.Errorf("pgdump: finish bulk import: %w", err)
+		}
 	}
 
 	stats.BytesRead = sr.BytesRead()

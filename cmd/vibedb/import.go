@@ -33,6 +33,7 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		maxBatchBytes    int
 		insertBatchRows  int
 		skipUnsupported  bool
+		bulk             bool
 		showProgress     bool
 		progressInterval time.Duration
 		jsonOutput       bool
@@ -44,12 +45,13 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.IntVar(&maxBatchBytes, "batch-bytes", pgdump.DefaultMaxBatchBytes, "maximum COPY payload bytes committed per transaction")
 	fs.IntVar(&insertBatchRows, "insert-batch", pgdump.DefaultInsertBatchRows, "rows per multi-row INSERT statement during COPY")
 	fs.BoolVar(&skipUnsupported, "skip-unsupported", false, "skip unsupported statements (e.g. CREATE POLICY, CREATE TRIGGER) instead of failing")
+	fs.BoolVar(&bulk, "bulk", false, "embedded --db only: defer per-commit fsync for the whole import and fence every table once at the end; the database must be new, and an interrupted bulk import leaves a database that refuses to open")
 	fs.BoolVar(&showProgress, "progress", false, "periodically log live import progress to stderr")
 	fs.DurationVar(&progressInterval, "progress-interval", 5*time.Second, "interval between progress lines when --progress is set")
 	fs.BoolVar(&jsonOutput, "json", false, "output final import statistics as JSON")
 
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: vibedb import (--db <path> | --dsn <postgres://...>) [--file <dump.sql | ->] [--batch-size 2000] [--batch-bytes 4194304] [--skip-unsupported] [--progress] [--json] [dump.sql | -]")
+		fmt.Fprintln(stderr, "usage: vibedb import (--db <path> | --dsn <postgres://...>) [--file <dump.sql | ->] [--batch-size 2000] [--batch-bytes 4194304] [--skip-unsupported] [--bulk] [--progress] [--json] [dump.sql | -]")
 		fs.PrintDefaults()
 	}
 
@@ -59,6 +61,10 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if (dbPath == "" && dsn == "") || (dbPath != "" && dsn != "") {
 		fmt.Fprintln(stderr, "vibedb import: specify exactly one of --db <path> or --dsn <postgres://...>")
 		fs.Usage()
+		return 2
+	}
+	if bulk && dsn != "" {
+		fmt.Fprintln(stderr, "vibedb import: --bulk requires --db; a pgwire server owns its own durability")
 		return 2
 	}
 	if filePath == "" && fs.NArg() > 0 {
@@ -90,6 +96,7 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		pgdump.WithMaxBatchBytes(maxBatchBytes),
 		pgdump.WithInsertBatchRows(insertBatchRows),
 		pgdump.WithSkipUnsupported(skipUnsupported),
+		pgdump.WithBulk(bulk),
 	}
 	if skipUnsupported {
 		opts = append(opts, pgdump.WithOnSkipped(func(sqlText string, err error) {

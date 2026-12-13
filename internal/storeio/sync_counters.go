@@ -94,3 +94,17 @@ func (s *SyncCounters) materializationRootSyncs() *atomic.Uint64 {
 	}
 	return &s.MaterializationRootSyncs
 }
+
+func (s *SyncCounters) journalSyncs() *atomic.Uint64 {
+	if s == nil {
+		return nil
+	}
+	return &s.JournalSyncs
+}
+
+func (s *SyncCounters) journalHeaderSyncs() *atomic.Uint64 {
+	if s == nil {
+		return nil
+	}
+	return &s.JournalHeaderSyncs
+}

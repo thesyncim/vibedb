@@ -44,6 +44,7 @@ type ringDevice struct {
 	dsyncOff   bool
 	closed     bool
 	syncs      *SyncCounters
+	deferral   *SyncDeferral
 }
 
 func (d *ringDevice) ioRing() ringQueue {
@@ -74,6 +75,7 @@ func openRingDevice(file *os.File, options DeviceOptions) (*ringDevice, error) {
 		seen:       make([]uint64, (options.BufferCount+63)/64),
 		powerSafe:  options.CheckpointSync == CheckpointSyncPowerSafe,
 		syncs:      options.SyncCounters,
+		deferral:   options.SyncDeferral,
 	}, nil
 }
 
@@ -149,6 +151,9 @@ func (d *ringDevice) Commit(pages []Write, root Write) error {
 	}
 	if err := validateCommit(d.buffers, d.bufferSize, d.seen, pages, root); err != nil {
 		return err
+	}
+	if d.deferral.skip() {
+		return d.commitDeferred(pages, root)
 	}
 	if d.vectorCommitEligible(pages, root) {
 		return d.commitVector(pages, root)
@@ -237,6 +242,33 @@ func (d *ringDevice) Commit(pages []Write, root Write) error {
 		return d.commitRootWithSync(root, false)
 	}
 	return commitOutcomeUnknown(rootErr)
+}
+
+// commitDeferred writes the data pages and then the alternate root without any
+// barrier, for a Device whose SyncDeferral is on.
+func (d *ringDevice) commitDeferred(pages []Write, root Write) error {
+	if len(pages) != 0 {
+		if err := d.submitDataWrites(pages); err != nil {
+			return err
+		}
+	}
+	ring := d.ioRing()
+	if err := ring.PrepareWriteFixed(
+		0, int(root.Buffer), int(root.Length), root.Offset, ringRootTag, false,
+	); err != nil {
+		return err
+	}
+	if err := ring.SubmitAndWait(1); err != nil {
+		return commitOutcomeUnknown(err)
+	}
+	completions, err := ring.PopBatch(1)
+	if err != nil {
+		return commitOutcomeUnknown(err)
+	}
+	if len(completions) != 1 || completions[0].UserData != ringRootTag {
+		return commitOutcomeUnknown(ErrOverflow)
+	}
+	return commitOutcomeUnknown(completionResult(completions[0], root.Length))
 }
 
 // commitRootWithSync is the compatibility path for filesystems that reject

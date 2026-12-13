@@ -423,6 +423,8 @@ type database struct {
 	catalogWritePending  bool
 	catalogFencePending  bool
 	tableDirFencePending bool
+	bulkLoad             bool // see beginBulkLoadLocked
+	bulkDeferred         []*durable.Collection
 	closed               bool
 	closedAtomic         atomic.Bool
 	closeDone            bool
@@ -560,6 +562,10 @@ func openDatabaseWithShardStorePolicy(
 	if err := shardPolicy.openOptions.lockWriter(lockFile); err != nil {
 		_ = lockFile.Close()
 		return nil, fmt.Errorf("vibedb: lock SQL catalog %s: %w", absolute, err)
+	}
+	if err := checkBulkLoadMarker(absolute); err != nil {
+		_ = lockFile.Close()
+		return nil, err
 	}
 	d := &database{
 		path: absolute, dataDir: absolute + ".tables", lockFile: lockFile,

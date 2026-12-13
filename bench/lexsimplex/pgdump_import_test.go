@@ -1381,6 +1381,16 @@ func TestLexSimplexLivePGDumpPipe(t *testing.T) {
 }
 
 func BenchmarkLexSimplex_PGDumpImport(b *testing.B) {
+	benchmarkLexSimplexPGDumpImport(b)
+}
+
+// BenchmarkLexSimplex_PGDumpImportBulk is the same import with
+// pgdump.WithBulk(true): per-commit barriers deferred, one fence at the end.
+func BenchmarkLexSimplex_PGDumpImportBulk(b *testing.B) {
+	benchmarkLexSimplexPGDumpImport(b, pgdump.WithBulk(true))
+}
+
+func benchmarkLexSimplexPGDumpImport(b *testing.B, opts ...pgdump.Option) {
 	ctx := context.Background()
 	cfg := ScaleConfig{
 		Diplomas:   200,
@@ -1416,7 +1426,7 @@ func BenchmarkLexSimplex_PGDumpImport(b *testing.B) {
 		var mBefore, mAfter runtime.MemStats
 		runtime.ReadMemStats(&mBefore)
 		t0 := time.Now()
-		stats, err := pgdump.Import(ctx, db, bytes.NewReader(dumpBytes))
+		stats, err := pgdump.Import(ctx, db, bytes.NewReader(dumpBytes), opts...)
 		elapsed := time.Since(t0)
 		runtime.ReadMemStats(&mAfter)
 		if err != nil {

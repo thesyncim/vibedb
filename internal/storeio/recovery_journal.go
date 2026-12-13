@@ -1384,6 +1384,9 @@ type RecoveryJournal struct {
 	journalDataSync func(*os.File) error
 	// syncs, when set, counts record and header fences; see SyncCounters.
 	syncs *SyncCounters
+	// deferral, when set and deferred, suspends record and header fences; see
+	// SyncDeferral.
+	deferral *SyncDeferral
 	// writeAt is injected so a fault seam can intercept the append write.
 	writeAt func(p []byte, off int64) (int, error)
 	// bufferedWrites coalesces sequential record appends in user space until
@@ -1929,10 +1932,7 @@ func (rj *RecoveryJournal) PromoteAdaptiveToFixedCapacity(powerSafe bool) error 
 	if powerSafe {
 		sync = rj.journalDataSync
 	}
-	if rj.syncs != nil {
-		rj.syncs.JournalHeaderSyncs.Add(1)
-	}
-	if err := sync(rj.file); err != nil {
+	if err := rj.fence(sync, rj.syncs.journalHeaderSyncs()); err != nil {
 		return err
 	}
 	rj.header = next
@@ -2275,10 +2275,7 @@ func (rj *RecoveryJournal) GrowCapacity(
 	if powerSafe {
 		sync = rj.journalDataSync
 	}
-	if rj.syncs != nil {
-		rj.syncs.JournalHeaderSyncs.Add(1)
-	}
-	if err := sync(rj.file); err != nil {
+	if err := rj.fence(sync, rj.syncs.journalHeaderSyncs()); err != nil {
 		return err
 	}
 	rj.header = next
@@ -2347,10 +2344,7 @@ func (rj *RecoveryJournal) ShrinkCapacity(
 	if powerSafe {
 		sync = rj.journalDataSync
 	}
-	if rj.syncs != nil {
-		rj.syncs.JournalHeaderSyncs.Add(1)
-	}
-	if err := sync(rj.file); err != nil {
+	if err := rj.fence(sync, rj.syncs.journalHeaderSyncs()); err != nil {
 		return err
 	}
 	rj.header = next
@@ -2611,17 +2605,35 @@ func (rj *RecoveryJournal) SetSyncCounters(counters *SyncCounters) {
 	}
 }
 
+// SetSyncDeferral directs this journal's later record and header fences to
+// deferral. The owning Store passes the deferral it shares with its Device. It
+// must be called by the journal owner before concurrent use.
+func (rj *RecoveryJournal) SetSyncDeferral(deferral *SyncDeferral) {
+	if rj != nil {
+		rj.deferral = deferral
+	}
+}
+
+// fence counts and issues sync on the journal file unless the owner deferred
+// barriers.
+func (rj *RecoveryJournal) fence(
+	sync func(*os.File) error, counter *atomic.Uint64,
+) error {
+	if rj.deferral.skip() {
+		return nil
+	}
+	countSync(counter)
+	return sync(rj.file)
+}
+
 func (rj *RecoveryJournal) Sync(powerSafe bool) error {
 	if err := rj.Flush(); err != nil {
 		return err
 	}
-	if rj.syncs != nil {
-		rj.syncs.JournalSyncs.Add(1)
-	}
 	if powerSafe {
-		return rj.journalDataSync(rj.file)
+		return rj.fence(rj.journalDataSync, rj.syncs.journalSyncs())
 	}
-	return rj.journalSync(rj.file)
+	return rj.fence(rj.journalSync, rj.syncs.journalSyncs())
 }
 
 // Recycle advances the journal head past a checkpointed generation. It rewrites
@@ -2837,10 +2849,7 @@ func (rj *RecoveryJournal) recycleHeader(
 	if powerSafe {
 		sync = rj.journalDataSync
 	}
-	if rj.syncs != nil {
-		rj.syncs.JournalHeaderSyncs.Add(1)
-	}
-	if err := sync(rj.file); err != nil {
+	if err := rj.fence(sync, rj.syncs.journalHeaderSyncs()); err != nil {
 		return err
 	}
 	rj.header = next

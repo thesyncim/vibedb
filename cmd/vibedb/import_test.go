@@ -133,3 +133,34 @@ func TestPGDumpImportCLIPGWireDSN(t *testing.T) {
 		t.Fatalf("count=%d err=%v, want 2", count, err)
 	}
 }
+
+func TestPGDumpImportCLIBulk(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "bulk.vdb")
+	var out, errBuf bytes.Buffer
+	code := runImportIO([]string{"--db", dbPath, "--bulk", "-"}, strings.NewReader(testCLIDump), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("runImportIO(--bulk) exit=%d stderr=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(dbPath + ".bulkload"); !os.IsNotExist(err) {
+		t.Fatalf("bulk marker after successful import: %v", err)
+	}
+	db, err := sql.Open("vibedb", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM articles`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("count=%d err=%v, want 2", n, err)
+	}
+
+	// A pgwire server owns its own durability: --bulk with --dsn is a usage error
+	// reported before any connection is attempted.
+	out.Reset()
+	errBuf.Reset()
+	code = runImportIO([]string{"--dsn", "postgres://postgres@127.0.0.1:1/db", "--bulk", "-"}, strings.NewReader(testCLIDump), &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "--bulk requires --db") {
+		t.Fatalf("--bulk --dsn exit=%d stderr=%s", code, errBuf.String())
+	}
+}

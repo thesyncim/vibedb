@@ -498,13 +498,19 @@ func (d *database) buildRekeyedReplacementStorageLocked(
 	}
 	tmpPath := file.Name()
 	collection, err := durable.Create(file, durableOptions(candidate))
+	// The replacement stays private until publishTableStorageLocked renames it
+	// into place, so its bounded batches need no per-batch barrier: they are
+	// deferred and ResumeSyncs fences the whole file once before publication.
+	if err == nil {
+		err = collection.DeferSyncs()
+	}
+	var copied uint64
 	if err == nil && old.collection != nil {
 		var snapshot *durable.Snapshot
 		snapshot, err = old.collection.Snapshot()
 		if err == nil {
 			batch := make([]seedDocument, 0, collection.MaxBatchDocuments())
 			batchBytes := 0
-			seenKeys := make(map[string]struct{})
 			var tape []vibejson.IndexEntry
 			flush := func() error {
 				if len(batch) == 0 {
@@ -544,10 +550,7 @@ func (d *database) buildRekeyedReplacementStorageLocked(
 				if keyErr != nil {
 					return keyErr
 				}
-				if _, dup := seenKeys[newKey]; dup {
-					return fmt.Errorf("%w: table %q contains duplicate primary key values", ErrDuplicatePrimaryKey, name)
-				}
-				seenKeys[newKey] = struct{}{}
+				copied++
 				docCopy := append([]byte(nil), document...)
 				entryBytes := len(newKey) + len(docCopy)
 				if entryBytes > collection.MaxBatchBytes() {
@@ -570,6 +573,15 @@ func (d *database) buildRekeyedReplacementStorageLocked(
 				err = errors.Join(err, closeErr)
 			}
 		}
+	}
+	// A repeated new key overwrites its earlier row, so the replacement holds
+	// fewer rows than were copied exactly when the new key is not unique. This
+	// costs no per-row memory, unlike a set of every key seen.
+	if err == nil && collection.Len() != copied {
+		err = fmt.Errorf("%w: table %q contains duplicate primary key values", ErrDuplicatePrimaryKey, name)
+	}
+	if err == nil {
+		err = collection.ResumeSyncs()
 	}
 	if err != nil {
 		return errors.Join(err, d.discardUnpublishedStorageLocked(collection, file, tmpPath))
