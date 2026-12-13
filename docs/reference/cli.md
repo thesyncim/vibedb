@@ -65,8 +65,48 @@ zero-alloc TSV decoding (`internal/pgdump`):
 ```sh
 vibedb import (--db <path> | --dsn <postgres://...>) \
   [--file <dump.sql | ->] [--batch-size 2000] [--batch-bytes 4194304] \
-  [--insert-batch N] [--skip-unsupported] [--progress] [--json] [dump.sql | -]
+  [--insert-batch N] [--skip-unsupported] [--bulk] [--progress] [--json] [dump.sql | -]
 ```
+
+An ordinary import commits every COPY batch (at most 64 rows into the
+embedded store) with a power-safe journal sync (`F_FULLFSYNC` on macOS).
+`--bulk` (embedded `--db` only) defers those barriers for the whole import:
+
+- The target database must have no tables. Before any barrier is deferred the
+  importer writes and fences `<db>.bulkload` beside the catalog.
+- Table files are written without fsync; `ALTER TABLE ... ADD PRIMARY KEY`
+  rebuilds and `CREATE INDEX` leaf splits skip their checkpoint barriers too.
+- At the end every table is checkpointed and fenced at power-safe strength, the
+  catalog and table directories are fenced, and only then is the marker removed.
+  The command reports success after that, so a successful `--bulk` import is as
+  durable as an ordinary one.
+- If the import fails, is cancelled, or the process or machine dies before the
+  end, the marker stays and every later open of the database fails with
+  `database was left by an interrupted bulk load`. Delete `<db>`, `<db>.tables`,
+  and `<db>.bulkload` and run the import again.
+- `--bulk` with `--dsn` is rejected: a pgwire server owns its own durability.
+
+Independently of `--bulk`, the replacement table built by a post-data
+`ADD PRIMARY KEY` is private until it is published, so it is fenced once before
+publication instead of once per 64-row batch, and duplicate keys are detected
+from the replacement's row count instead of an in-memory set of every key.
+
+Measured on an Apple M4 Max (macOS, APFS) with the machine under heavy
+unrelated load (load average 60-100), two runs each, on a synthetic dump of one
+200,000-row table (18.19 MiB) with a post-data `ADD PRIMARY KEY` and two
+`CREATE INDEX`:
+
+| Build | rows/s | MiB/s | wall | user CPU |
+|---|---|---|---|---|
+| before this change | 952 / 1,118 | 0.09 / 0.10 | 210 s / 179 s | 42.0 s / 41.5 s |
+| ordinary import | 1,260 / 1,530 | 0.11 / 0.14 | 159 s / 131 s | 41.3 s / 41.3 s |
+| `--bulk` | 1,681 / 2,280 | 0.15 / 0.21 | 119 s / 88 s | 41.3 s / 41.1 s |
+
+User CPU is the same in all three, so on this input the remaining cost is CPU,
+not fsync: most of it re-encodes the target compact primary leaf for every
+64-row batch (during COPY and during the `ADD PRIMARY KEY` rebuild). On the
+1,905-row LexSimplex benchmark dump all three take 6-11 s, dominated by
+per-statement DDL cost, and `--bulk` shows no measurable difference.
 
 ### `cluster doctor`
 
