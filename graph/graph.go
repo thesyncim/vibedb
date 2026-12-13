@@ -253,6 +253,12 @@ type View interface {
 	// HyperByContextInto appends 3-ary hyperedges attached to contextID
 	// matching filter to dst and returns the extended slice.
 	HyperByContextInto(contextID NodeID, filter HyperFilter, dst []HyperTuple) []HyperTuple
+
+	// ColdRecordInto appends the optional opaque cold payload for node id into
+	// dst while pinned, returning (extendedDst, true) if present. With
+	// pre-sized dst, this performs zero heap allocations and the copied bytes
+	// remain safe after Close.
+	ColdRecordInto(id NodeID, dst []byte) ([]byte, bool)
 }
 
 // Reader is an owned View whose lifecycle ends when Close is called.
@@ -296,6 +302,11 @@ func (r EmptyReader) Span(SpanID) (Span, bool) { return Span{}, false }
 // HyperByContextInto returns dst unchanged.
 func (r EmptyReader) HyperByContextInto(_ NodeID, _ HyperFilter, dst []HyperTuple) []HyperTuple {
 	return dst
+}
+
+// ColdRecordInto always reports not found and returns dst unchanged.
+func (r EmptyReader) ColdRecordInto(_ NodeID, dst []byte) ([]byte, bool) {
+	return dst, false
 }
 
 // Close is a no-op returning nil.
@@ -379,6 +390,11 @@ func (h *Handle) Span(spanID SpanID) (Span, bool) {
 // HyperByContextInto implements View.
 func (h *Handle) HyperByContextInto(contextID NodeID, filter HyperFilter, dst []HyperTuple) []HyperTuple {
 	return h.effective().HyperByContextInto(contextID, filter, dst)
+}
+
+// ColdRecordInto implements View.
+func (h *Handle) ColdRecordInto(id NodeID, dst []byte) ([]byte, bool) {
+	return h.effective().ColdRecordInto(id, dst)
 }
 
 // Closed reports whether Close has already been invoked on h.
