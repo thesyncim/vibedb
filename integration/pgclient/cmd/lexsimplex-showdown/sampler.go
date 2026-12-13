@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math/rand/v2"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -122,7 +123,12 @@ func (s *sampler) probe(table, pk, probeSQL string) ([][]any, error) {
 		if len(r) == 0 || r[0][0] == nil {
 			return nil, fmt.Errorf("%s is empty", table)
 		}
-		b = [2]int64{r[0][0].(int64), r[0][1].(int64)}
+		lo, err1 := asInt64(r[0][0])
+		hi, err2 := asInt64(r[0][1])
+		if err1 != nil || err2 != nil {
+			return nil, fmt.Errorf("%s bounds: %v %v", key, err1, err2)
+		}
+		b = [2]int64{lo, hi}
 		s.bounds[key] = b
 	}
 	var out [][]any
@@ -195,6 +201,19 @@ func (s *sampler) typo(word string) string {
 	i := 1 + s.rng.IntN(len(r)-2)
 	r[i] = rune('a' + s.rng.IntN(26))
 	return string(r)
+}
+
+// asInt64 accepts an integer delivered either as a number or as text: an
+// engine that describes a bigint result column as text still yields usable
+// bounds.
+func asInt64(v any) (int64, error) {
+	switch x := v.(type) {
+	case int64:
+		return x, nil
+	case string:
+		return strconv.ParseInt(x, 10, 64)
+	}
+	return 0, fmt.Errorf("not an integer: %T %v", v, v)
 }
 
 func oneLine(sql string) string {

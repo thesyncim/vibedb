@@ -119,6 +119,8 @@ Useful flags:
 | `--param-sets`, `--seed` | Control parameter sampling. |
 | `--explain=false`, `--probes=false`, `--count-tables=false` | Skip the plan check, the feature probes, or the table counts. |
 | `--pg-container` | Container name for `docker stats`. |
+| `--sample-from vibedb` | pgwire modes only. Samples parameters from VibeDB instead of PostgreSQL, so keys exist on both engines when the VibeDB database holds only a subset of the PostgreSQL rows. |
+| `--embedded-rewrite-placeholders` | Embedded mode only. Rewrites `$n` to `?`, because the embedded driver accepts only `?` placeholders. The queries are then no longer verbatim, and the report says so. |
 
 The JSON report goes to `--out`, and a Markdown report with the same base name
 is written next to it. Both reports contain sampled parameter values and can

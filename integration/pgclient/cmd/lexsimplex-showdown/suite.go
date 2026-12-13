@@ -74,7 +74,14 @@ func featureProbes() []featureProbe {
 		{"daterange_contains", `SELECT daterange('2020-01-01', '2021-01-01') @> $1::date`},
 		{"array_contains", `SELECT ARRAY['a','b']::text[] @> ARRAY[$1]::text[]`},
 		{"unnest", `SELECT count(*) FROM unnest(ARRAY['a','b','c']) AS d`},
-		{"count_filter", `SELECT count(*) FILTER (WHERE x > 1) FROM (VALUES (1), (2), (3)) AS t(x)`},
+		{"count_filter", `SELECT count(*) FILTER (WHERE x > 1) FROM unnest(ARRAY[1, 2, 3]) AS x`},
+		{"values_in_from", `SELECT count(*) FROM (VALUES (1), (2), (3)) AS t(x)`},
+		{"table_function_in_from", `SELECT q::text FROM websearch_to_tsquery('portuguese', 'contrato') AS q`},
+		{"comma_join_table_function", `SELECT count(*) FROM unnest(ARRAY['a']) AS t, websearch_to_tsquery('portuguese', 'contrato') AS q`},
+		{"lateral_unnest_column", `SELECT count(*) FROM (SELECT ARRAY['a','b']::text[] AS d) AS c, unnest(c.d) AS e`},
+		{"text_order_collation", `SELECT string_agg(x, ',' ORDER BY x) FROM unnest(ARRAY['Ave', 'Açores', 'Angra', '3/21', '321/1']) AS x`},
+		{"text_param_numeric_looking", `SELECT count(*) FROM unnest(ARRAY['9.76', 'abc']) AS x WHERE x = $1`},
+		{"vector_null_order", `SELECT string_agg(coalesce(i::text, 'null'), ',' ORDER BY v <=> '[1,0]'::vector) FROM (SELECT 1 AS i, '[1,0]'::vector AS v UNION ALL SELECT 2, NULL::vector UNION ALL SELECT 3, '[0,1]'::vector) AS t`},
 		{"vector_cosine", `SELECT round(('[1,0,0]'::vector <=> '[0,1,0]'::vector)::numeric, 4)`},
 		{"vector_l2", `SELECT round(('[1,0,0]'::vector <-> '[0,1,0]'::vector)::numeric, 4)`},
 		{"vector_param", `SELECT round(('[1,2,3]'::vector <=> $1::vector)::numeric, 4)`},
@@ -90,6 +97,8 @@ func probeArgs(p featureProbe) []any {
 		return []any{"2020-06-01"}
 	case strings.Contains(p.sql, "$1::vector"):
 		return []any{"[3,2,1]"}
+	case strings.Contains(p.sql, "ARRAY['9.76'"):
+		return []any{"9.76"}
 	case strings.Contains(p.sql, "$1"):
 		return []any{"digo"}
 	}

@@ -191,10 +191,11 @@ func isDecimalLiteral(s string) bool {
 			return false
 		}
 	}
-	// Leading zeros would make an identifier such as "007" look numeric on
-	// one engine only if the engines disagreed on type, which never applies to
-	// two text values; canonicalising both sides the same way is what matters.
-	return digits > 0 && digits <= 17
+	// A fractional literal of any length is a number (the embedded driver
+	// renders numeric aggregates such as avg() with up to 34 digits). An
+	// integer literal longer than float64 can hold exactly stays text so two
+	// distinct long integers never collapse to one rounded value.
+	return digits > 0 && (dot || digits <= 15)
 }
 
 func canonTime(t time.Time) string {
@@ -455,4 +456,45 @@ func printableRow(r string) string {
 		return r[:limit] + "..."
 	}
 	return r
+}
+
+// floatTolerance is the relative difference under which two numeric cells
+// count as equal when the exact canonical forms differ.
+const floatTolerance = 1e-5
+
+// rowsClose reports whether two canonical result sets have the same shape
+// and every cell is identical or numerically within floatTolerance. Rounding
+// to fixed significant digits cannot absorb values that straddle a rounding
+// boundary (0.0959459 vs 0.095946); this does.
+func rowsClose(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] == b[i] {
+			continue
+		}
+		ca := strings.Split(a[i], cellSeparator)
+		cb := strings.Split(b[i], cellSeparator)
+		if len(ca) != len(cb) {
+			return false
+		}
+		for j := range ca {
+			if ca[j] != cb[j] && !cellsClose(ca[j], cb[j]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func cellsClose(a, b string) bool {
+	x, errA := strconv.ParseFloat(a, 64)
+	y, errB := strconv.ParseFloat(b, 64)
+	if errA != nil || errB != nil {
+		return false
+	}
+	diff := math.Abs(x - y)
+	scale := math.Max(math.Abs(x), math.Abs(y))
+	return diff <= floatTolerance*scale || diff < 1e-12
 }

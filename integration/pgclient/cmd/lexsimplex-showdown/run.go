@@ -63,20 +63,24 @@ func execQuery(ctx context.Context, s session, q querySpec, p []any) ([][]any, e
 }
 
 type verification struct {
-	Status      string   `json:"status"`
-	ParamSets   int      `json:"param_sets"`
-	Matched     int      `json:"matched_param_sets"`
-	PGRows      int      `json:"pg_rows_total"`
-	VDBRows     int      `json:"vibedb_rows_total"`
-	PGEmptySets int      `json:"pg_empty_param_sets"`
-	MinOverlap  float64  `json:"min_overlap,omitempty"`
-	MeanOverlap float64  `json:"mean_overlap,omitempty"`
-	PGHash      string   `json:"pg_hash"`
-	VDBHash     string   `json:"vibedb_hash,omitempty"`
-	Detail      string   `json:"detail,omitempty"`
-	Error       string   `json:"error,omitempty"`
-	FailingSQL  string   `json:"failing_sql,omitempty"`
-	FailingArgs []string `json:"failing_args,omitempty"`
+	Status      string `json:"status"`
+	ParamSets   int    `json:"param_sets"`
+	Matched     int    `json:"matched_param_sets"`
+	PGRows      int    `json:"pg_rows_total"`
+	VDBRows     int    `json:"vibedb_rows_total"`
+	PGEmptySets int    `json:"pg_empty_param_sets"`
+	// FloatTolerant counts matched parameter sets whose rows agree only
+	// within floatTolerance (for example real columns stored as float4 by
+	// PostgreSQL and at higher precision by VibeDB).
+	FloatTolerant int      `json:"float_tolerant_param_sets,omitempty"`
+	MinOverlap    float64  `json:"min_overlap,omitempty"`
+	MeanOverlap   float64  `json:"mean_overlap,omitempty"`
+	PGHash        string   `json:"pg_hash"`
+	VDBHash       string   `json:"vibedb_hash,omitempty"`
+	Detail        string   `json:"detail,omitempty"`
+	Error         string   `json:"error,omitempty"`
+	FailingSQL    string   `json:"failing_sql,omitempty"`
+	FailingArgs   []string `json:"failing_args,omitempty"`
 }
 
 type planInfo struct {
@@ -251,6 +255,12 @@ func (r *runner) verify(q querySpec, params [][]any, v *verification) (pgFirst, 
 		vdbAll = append(vdbAll, "")
 		if hashRows(pgCanon) == hashRows(vdbCanon) {
 			v.Matched++
+			overlapSum++
+			continue
+		}
+		if rowsClose(pgCanon, vdbCanon) {
+			v.Matched++
+			v.FloatTolerant++
 			overlapSum++
 			continue
 		}

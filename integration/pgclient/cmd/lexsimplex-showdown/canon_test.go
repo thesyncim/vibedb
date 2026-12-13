@@ -26,6 +26,7 @@ func TestCanonValueUnifiesDriverTypes(t *testing.T) {
 		{"numeric text", pgtype.Numeric{Int: big.NewInt(123450), Exp: -2, Valid: true}, 1234.5},
 		{"numeric positive exp", pgtype.Numeric{Int: big.NewInt(12), Exp: 3, Valid: true}, int64(12000)},
 		{"avg rounding", 0.33333333333333337, 0.3333333333333333},
+		{"long numeric text", 89.96186666666667, "89.96186666666666666666666666666667"},
 		{"date", day, "2004-07-25"},
 		{"bytes", "abc", []byte("abc")},
 		{"null", nil, nil},
@@ -57,6 +58,7 @@ func TestCanonValueKeepsDistinctValuesDistinct(t *testing.T) {
 		{map[string]any{"a": "1"}, map[string]any{"a": float64(1)}},
 		{`{a,b}`, `{a,c}`},
 		{"[2004-07-25,)", "(2004-07-25,)"},
+		{"12345678901234567890", "12345678901234567891"},
 	}
 	for _, p := range pairs {
 		if canonValue(p[0]) == canonValue(p[1]) {
@@ -157,5 +159,38 @@ func TestFirstDifference(t *testing.T) {
 	}
 	if got := firstDifference(a, a[:1]); got != "row count pg=2 vibedb=1" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestRowsClose(t *testing.T) {
+	pg := canonRows([][]any{{"CPC:ART_474", int64(71), float32(0.09594595), float32(6.150255)}}, false)
+	vdb := canonRows([][]any{{"CPC:ART_474", int64(71), 0.09594596, 6.1502549}}, false)
+	if !rowsClose(pg, vdb) {
+		t.Fatalf("float cells within tolerance must compare close: %q vs %q", pg, vdb)
+	}
+	for _, other := range [][]any{
+		{"CPC:ART_475", int64(71), 0.09594596, 6.1502549},
+		{"CPC:ART_474", int64(72), 0.09594596, 6.1502549},
+		{"CPC:ART_474", int64(71), 0.0961, 6.1502549},
+	} {
+		if rowsClose(pg, canonRows([][]any{other}, false)) {
+			t.Fatalf("%v must not compare close to %q", other, pg)
+		}
+	}
+	if rowsClose(pg, nil) {
+		t.Fatal("different row counts must not compare close")
+	}
+}
+
+func TestRewritePlaceholders(t *testing.T) {
+	got, order := rewritePlaceholders(`SELECT '$1', "a$2", x FROM t WHERE a = $2 AND b <=> $1::vector -- $3
+ AND c = $10 AND d = 'it''s $4'`)
+	want := `SELECT '$1', "a$2", x FROM t WHERE a = ? AND b <=> ?::vector -- $3
+ AND c = ? AND d = 'it''s $4'`
+	if got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+	if len(order) != 3 || order[0] != 2 || order[1] != 1 || order[2] != 10 {
+		t.Fatalf("order = %v", order)
 	}
 }

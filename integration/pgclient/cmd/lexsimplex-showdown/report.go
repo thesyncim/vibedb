@@ -27,6 +27,7 @@ type reportConfig struct {
 	TimeoutSec      float64 `json:"timeout_seconds"`
 	Only            string  `json:"only,omitempty"`
 	Skip            string  `json:"skip,omitempty"`
+	SampleFrom      string  `json:"sample_from"`
 }
 
 type report struct {

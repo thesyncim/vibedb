@@ -8,6 +8,7 @@ import (
 	"net"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/jackc/pgx/v5"
@@ -133,9 +134,13 @@ func (s *pgxSession) close() { _ = s.conn.Close(context.Background()) }
 
 type sqlEngine struct {
 	db *sql.DB
+	// rewrite translates PostgreSQL $n placeholders to the driver's '?'
+	// form. Off by default: the suite is meant to run verbatim, and the
+	// embedded driver's rejection of $n is itself a reported result.
+	rewrite bool
 }
 
-func newEmbeddedEngine(path string, conns int) (*sqlEngine, error) {
+func newEmbeddedEngine(path string, conns int, rewrite bool) (*sqlEngine, error) {
 	db, err := sql.Open("vibedb", path)
 	if err != nil {
 		return nil, err
@@ -146,7 +151,7 @@ func newEmbeddedEngine(path string, conns int) (*sqlEngine, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &sqlEngine{db: db}, nil
+	return &sqlEngine{db: db, rewrite: rewrite}, nil
 }
 
 func (e *sqlEngine) label() string { return "vibedb" }
@@ -156,25 +161,43 @@ func (e *sqlEngine) newSession(ctx context.Context) (session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &sqlSession{conn: conn, stmts: map[string]*sql.Stmt{}}, nil
+	return &sqlSession{conn: conn, stmts: map[string]*sql.Stmt{}, rewrite: e.rewrite, order: map[string][]int{}}, nil
 }
 
 func (e *sqlEngine) close() error { return e.db.Close() }
 
 type sqlSession struct {
-	conn  *sql.Conn
-	stmts map[string]*sql.Stmt
+	conn    *sql.Conn
+	stmts   map[string]*sql.Stmt
+	rewrite bool
+	order   map[string][]int
 }
 
 func (s *sqlSession) query(ctx context.Context, text string, args []any) ([][]any, error) {
 	stmt, ok := s.stmts[text]
 	if !ok {
+		prepared := text
+		if s.rewrite {
+			var order []int
+			prepared, order = rewritePlaceholders(text)
+			s.order[text] = order
+		}
 		var err error
-		stmt, err = s.conn.PrepareContext(ctx, text)
+		stmt, err = s.conn.PrepareContext(ctx, prepared)
 		if err != nil {
 			return nil, err
 		}
 		s.stmts[text] = stmt
+	}
+	if order, ok := s.order[text]; ok {
+		expanded := make([]any, len(order))
+		for i, n := range order {
+			if n < 1 || n > len(args) {
+				return nil, fmt.Errorf("placeholder $%d has no argument", n)
+			}
+			expanded[i] = args[n-1]
+		}
+		args = expanded
 	}
 	rows, err := stmt.QueryContext(ctx, args...)
 	if err != nil {
@@ -255,4 +278,51 @@ func newLoopbackPGWireEngine(path string, conns int) (*pgxEngine, error) {
 		return err
 	}
 	return e, nil
+}
+
+// rewritePlaceholders replaces each $n outside string literals, quoted
+// identifiers and comments with '?', returning the parameter number each '?'
+// takes, so a parameter used twice is passed twice.
+func rewritePlaceholders(text string) (string, []int) {
+	var b strings.Builder
+	var order []int
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		switch {
+		case c == '\'' || c == '"':
+			j := i + 1
+			for j < len(text) {
+				if text[j] == c {
+					if j+1 < len(text) && text[j+1] == c {
+						j += 2
+						continue
+					}
+					break
+				}
+				j++
+			}
+			end := min(j+1, len(text))
+			b.WriteString(text[i:end])
+			i = end - 1
+		case c == '-' && i+1 < len(text) && text[i+1] == '-':
+			j := strings.IndexByte(text[i:], '\n')
+			if j < 0 {
+				j = len(text) - i
+			}
+			b.WriteString(text[i : i+j])
+			i += j - 1
+		case c == '$' && i+1 < len(text) && text[i+1] >= '0' && text[i+1] <= '9':
+			j := i + 1
+			for j < len(text) && text[j] >= '0' && text[j] <= '9' {
+				j++
+			}
+			n, _ := strconv.Atoi(text[i+1 : j])
+			order = append(order, n)
+			b.WriteByte('?')
+			i = j - 1
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String(), order
 }

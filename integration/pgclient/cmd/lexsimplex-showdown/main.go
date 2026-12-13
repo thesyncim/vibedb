@@ -47,6 +47,8 @@ type config struct {
 	only, skip      string
 	out             string
 	pgContainer     string
+	sampleFrom      string
+	rewriteParams   bool
 }
 
 func parseFlags() config {
@@ -71,6 +73,8 @@ func parseFlags() config {
 	flag.StringVar(&c.only, "only", "", "regexp: run only matching query names")
 	flag.StringVar(&c.skip, "skip", "", "regexp: skip matching query names")
 	flag.StringVar(&c.out, "out", filepath.Join(os.TempDir(), "lexsimplex-showdown.json"), "JSON report path; the Markdown report is written next to it with a .md extension")
+	flag.StringVar(&c.sampleFrom, "sample-from", "pg", "engine that parameters are sampled from: pg, or vibedb (pgwire modes only; for a VibeDB database holding a subset of the PostgreSQL rows, so sampled keys exist on both engines)")
+	flag.BoolVar(&c.rewriteParams, "embedded-rewrite-placeholders", false, "embedded mode only: rewrite $n placeholders to '?' because the embedded driver rejects $n (the queries are then no longer run verbatim; the report says so)")
 	flag.StringVar(&c.pgContainer, "pg-container", "lexsimplex-postgres", "docker container running PostgreSQL, for docker stats (empty disables)")
 	flag.Parse()
 	return c
@@ -117,7 +121,7 @@ func run(cfg config) error {
 	rep.Config = reportConfig{
 		Seed: cfg.seed, ParamSets: cfg.paramSets, Iterations: cfg.iterations, HeavyIterations: cfg.heavyIterations,
 		Warmup: cfg.warmup, Concurrency: cfg.concurrency, PhaseBudgetSec: cfg.phaseBudget.Seconds(),
-		TimeoutSec: cfg.timeout.Seconds(), Only: cfg.only, Skip: cfg.skip,
+		TimeoutSec: cfg.timeout.Seconds(), Only: cfg.only, Skip: cfg.skip, SampleFrom: cfg.sampleFrom,
 	}
 
 	pgEng, err := newPGXEngine("postgres", cfg.pgURL, true)
@@ -133,23 +137,6 @@ func run(cfg config) error {
 	tables := suiteTables(suite)
 	rep.PG = collectPG(ctx, meta, tables, cfg.pgContainer)
 	log.Printf("postgres: %s", rep.PG.Version)
-
-	// Sample parameters before opening VibeDB so both engines see the same
-	// list and sampling cost stays out of every measurement.
-	params := make(map[string][][]any, len(suite))
-	sampleErrs := map[string]string{}
-	smp := newSampler(ctx, meta, cfg.seed, cfg.paramSets)
-	for _, q := range suite {
-		smp.forQuery(q.name)
-		p, err := q.sample(smp)
-		if err != nil {
-			sampleErrs[q.name] = err.Error()
-			log.Printf("sample %s: %v", q.name, err)
-			continue
-		}
-		params[q.name] = p
-	}
-	log.Printf("sampled parameters for %d/%d queries", len(params), len(suite))
 
 	r := &runner{cfg: cfg}
 	r.pg, err = openPool(ctx, pgEng, cfg.concurrency)
@@ -180,13 +167,16 @@ func run(cfg config) error {
 		rep.Config.Mode = "pgwire-loopback"
 		rep.VibeDB = vibedbEnvironment{Mode: "in-process pgwire server on 127.0.0.1, queried through pgx", Path: cfg.vibedbPath}
 	case cfg.vibedbMode == "embedded":
-		e, err := newEmbeddedEngine(cfg.vibedbPath, cfg.concurrency)
+		e, err := newEmbeddedEngine(cfg.vibedbPath, cfg.concurrency, cfg.rewriteParams)
 		if err != nil {
 			return fmt.Errorf("open vibedb: %w", err)
 		}
 		vdbEng = e
 		rep.Config.Mode = "embedded"
 		rep.VibeDB = vibedbEnvironment{Mode: "embedded database/sql driver \"vibedb\" (prepared statements)", Path: cfg.vibedbPath}
+		if cfg.rewriteParams {
+			rep.VibeDB.Mode += "; $n placeholders rewritten to '?'"
+		}
 	default:
 		return fmt.Errorf("unknown --vibedb-mode %q", cfg.vibedbMode)
 	}
@@ -210,6 +200,38 @@ func run(cfg config) error {
 		}
 	}
 	rep.Caveats = caveats(cfg, rep.Config.Mode)
+
+	// Sample parameters once, before any measurement, so both engines see the
+	// same list and sampling cost stays out of every timing.
+	sampleConn := meta
+	if cfg.sampleFrom == "vibedb" {
+		pe, ok := vdbEng.(*pgxEngine)
+		if !ok {
+			return fmt.Errorf("--sample-from vibedb needs --vibedb-mode pgwire or --vibedb-dsn")
+		}
+		sc, err := pgx.ConnectConfig(ctx, pe.cfg.Copy())
+		if err != nil {
+			return fmt.Errorf("connect vibedb for sampling: %w", err)
+		}
+		defer sc.Close(ctx)
+		sampleConn = sc
+	} else if cfg.sampleFrom != "pg" {
+		return fmt.Errorf("unknown --sample-from %q", cfg.sampleFrom)
+	}
+	params := make(map[string][][]any, len(suite))
+	sampleErrs := map[string]string{}
+	smp := newSampler(ctx, sampleConn, cfg.seed, cfg.paramSets)
+	for _, q := range suite {
+		smp.forQuery(q.name)
+		p, err := safeSample(q, smp)
+		if err != nil {
+			sampleErrs[q.name] = err.Error()
+			log.Printf("sample %s: %v", q.name, err)
+			continue
+		}
+		params[q.name] = p
+	}
+	log.Printf("sampled parameters for %d/%d queries", len(params), len(suite))
 
 	if cfg.countTables {
 		rep.TableCounts = r.tableCounts(tables)
@@ -240,6 +262,17 @@ func run(cfg config) error {
 	}
 	rep.ElapsedSec = time.Since(started).Seconds()
 	return writeReports(cfg.out, rep)
+}
+
+// safeSample turns a sampler panic (for example an unexpected value type
+// from the sampling engine) into a per-query sample error.
+func safeSample(q querySpec, s *sampler) (p [][]any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			p, err = nil, fmt.Errorf("sampler panic: %v", r)
+		}
+	}()
+	return q.sample(s)
 }
 
 func serialP50(l *engineLatency) int64 {
@@ -325,6 +358,12 @@ func caveats(cfg config, mode string) []string {
 	}
 	if cfg.concurrency > 1 {
 		c = append(c, fmt.Sprintf("The concurrent phase runs %d clients against each engine in turn, never both engines at once.", cfg.concurrency))
+	}
+	if cfg.rewriteParams && mode == "embedded" {
+		c = append(c, "Embedded VibeDB received each query with its $n placeholders rewritten to '?' (--embedded-rewrite-placeholders), because the embedded driver rejects $n; everything else in the statement text is unchanged.")
+	}
+	if cfg.sampleFrom == "vibedb" {
+		c = append(c, "Parameters were sampled from the VibeDB database (--sample-from vibedb), which is meant for a VibeDB database holding a subset of the PostgreSQL rows; sampled keys then exist on both engines.")
 	}
 	c = append(c, "Top-K full-text and vector queries report key overlap with PostgreSQL's result (recall) instead of failing: ranking functions and approximate HNSW search may legitimately order ties or neighbours differently.")
 	return c
