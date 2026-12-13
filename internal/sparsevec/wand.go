@@ -18,6 +18,7 @@ const (
 // instance or pool them externally.
 type SearchScratch struct {
 	cursors      []listCursor
+	sealedLists  []postingList
 	prefixMax    []float32
 	winPrefixMax []float32
 	scores       [searchWinSize]float32
@@ -27,10 +28,24 @@ type SearchScratch struct {
 	hits         []Hit
 }
 
+// clearSealedRefs zeroes cursor and staged postingList headers so a reused
+// SearchScratch never retains mmap-aliasing slices after a sealed search returns.
+func (s *SearchScratch) clearSealedRefs() {
+	if len(s.cursors) > 0 {
+		clear(s.cursors)
+		s.cursors = s.cursors[:0]
+	}
+	if len(s.sealedLists) > 0 {
+		clear(s.sealedLists)
+		s.sealedLists = s.sealedLists[:0]
+	}
+}
+
 // NewSearchScratch allocates a reusable SearchScratch sized for typical queries.
 func NewSearchScratch() *SearchScratch {
 	return &SearchScratch{
 		cursors:      make([]listCursor, 0, 128),
+		sealedLists:  make([]postingList, 0, 128),
 		prefixMax:    make([]float32, 0, 128),
 		winPrefixMax: make([]float32, 0, 128),
 		cands:        make([]windowCand, 0, searchWinSize),
@@ -477,14 +492,49 @@ func (idx *SparseIndex) SearchWithOptionsInto(query SparseVec, k int, filter fun
 	}
 	scratch.cursors = cursors
 
+	return searchCursorsInto(
+		numDocs,
+		idx.docIDs,
+		idx.deleted,
+		idx.deletedCount > 0,
+		idx.quant,
+		idx.hasNegative,
+		queryHasNeg,
+		totalQMass,
+		k,
+		filter,
+		opts,
+		scratch,
+	), nil
+}
+
+// searchCursorsInto executes SIMD Windowed Block-Max MaxScore/WAND (or exact
+// signed DAAT when negative weights exist) over scratch.cursors with 0 allocs/op.
+// Shared identically by SparseIndex and SealedIndexV2 to guarantee exact parity.
+func searchCursorsInto(
+	numDocs uint32,
+	docIDs []uint64,
+	deleted []uint64,
+	hasDeleted bool,
+	quant Quantization,
+	hasNegative bool,
+	queryHasNeg bool,
+	totalQMass float32,
+	k int,
+	filter func(docID uint64) bool,
+	opts SearchOptions,
+	scratch *SearchScratch,
+) []Hit {
+	defer scratch.clearSealedRefs()
+	cursors := scratch.cursors
 	if len(cursors) == 0 {
-		return scratch.hits, nil
+		return scratch.hits
 	}
 
 	// If index or query has negative weights, upper-bound pruning is invalid;
 	// run exact DAAT accumulation with 0 allocs.
-	if idx.hasNegative || queryHasNeg {
-		return idx.searchExactSignedLocked(k, filter, scratch), nil
+	if hasNegative || queryHasNeg {
+		return searchExactSignedCursors(docIDs, deleted, hasDeleted, quant, k, filter, scratch)
 	}
 
 	// Optional Seismic-style query term pruning (QueryMassCut / MaxQueryTerms).
@@ -539,10 +589,6 @@ func (idx *SparseIndex) SearchWithOptionsInto(query SparseVec, k int, filter fun
 	}
 
 	heap := scratch.heap[:0]
-	quant := idx.quant
-	docIDs := idx.docIDs
-	deleted := idx.deleted
-	hasDeleted := idx.deletedCount > 0
 
 	nonEss := 0
 	var pruneThresh float32
@@ -759,19 +805,15 @@ func (idx *SparseIndex) SearchWithOptionsInto(query SparseVec, k int, filter fun
 	}
 
 	scratch.heap = heap
-	return finalizeHits(heap, scratch), nil
+	return finalizeHits(heap, scratch)
 }
 
-// searchExactSignedLocked runs exact DAAT accumulation across all matching
+// searchExactSignedCursors runs exact DAAT accumulation across all matching
 // lists without upper-bound pruning when negative weights are present.
-func (idx *SparseIndex) searchExactSignedLocked(k int, filter func(docID uint64) bool, scratch *SearchScratch) []Hit {
+func searchExactSignedCursors(docIDs []uint64, deleted []uint64, hasDeleted bool, quant Quantization, k int, filter func(docID uint64) bool, scratch *SearchScratch) []Hit {
 	cursors := scratch.cursors
 	T := len(cursors)
 	heap := scratch.heap[:0]
-	quant := idx.quant
-	docIDs := idx.docIDs
-	deleted := idx.deleted
-	hasDeleted := idx.deletedCount > 0
 
 	for {
 		candDoc := sentinelDoc

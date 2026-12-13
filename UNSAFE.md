@@ -32,7 +32,7 @@ modules, dependencies, Cgo, and the Git directory. It is an import inventory,
 not a proof that all transitive code is memory-safe.
 
 <!-- unsafe-file-list:start -->
-The root module contains 90 non-test Go files that import `unsafe`:
+The root module contains 95 non-test Go files that import `unsafe`:
 
 ```text
 autosplit/recorder.go
@@ -41,8 +41,10 @@ gateway/index_metadata.go
 gateway/pgwire_write.go
 gateway/replicated_request_ledger_stream_reader.go
 gateway/replicated_table.go
+internal/colbert/sealed_v2.go
 internal/distributedtxn/replicated_codec.go
 internal/gatewayruntime/serve_request_wire.go
+internal/hnsw/sealed_v2.go
 internal/raftstore/namespace_proof_darwin.go
 internal/raftstore/namespace_proof_linux.go
 internal/raftstore/preallocate_windows.go
@@ -53,6 +55,7 @@ internal/replicatedstate/codec_overlap.go
 internal/replicatedstate/mutation_canonical.go
 internal/replication/completion.go
 internal/replication/types.go
+internal/sparsevec/sealed_v2.go
 internal/storeio/common_primary_leaf.go
 internal/storeio/common_primary_unified_scalar_capacity.go
 internal/storeio/compact_primary_integer_groups.go
@@ -69,6 +72,8 @@ internal/storeio/resident_primary_router_index.go
 internal/storeio/resident_primary_router_tree.go
 internal/storeio/retired_interval_index.go
 internal/storeio/ring_linux.go
+internal/storeio/sealed_mmap.go
+internal/storeio/sealed_mmap_windows.go
 internal/storeio/unified_canonical_form.go
 internal/tin/fold_wide.go
 pgwire/extended.go
