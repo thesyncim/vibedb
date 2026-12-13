@@ -258,15 +258,17 @@ func (controller *Controller) prepareSet(ctx context.Context, plans []*rebalance
 	return records, ids, nil
 }
 
-// Resume executes one journaled step for an already submitted move.
+// Resume executes one turn of an already submitted move: one journaled step,
+// or, after its ownership step, every step up to its catalog publication
+// (rebalance.ExecuteReplicatedMoveTurn).
 func (controller *Controller) Resume(
 	ctx context.Context, operation rebalance.OperationID,
 ) (rebalance.Action, error) {
 	if controller == nil || ctx == nil || operation == (rebalance.OperationID{}) {
 		return rebalance.Action{}, ErrControllerConfig
 	}
-	return rebalance.ExecuteReplicatedMoveStep(
-		ctx, operation, nil, controller.journal, controller.observer,
+	return rebalance.ExecuteReplicatedMoveTurn(
+		ctx, operation, controller.journal, controller.observer,
 		controller.executor,
 	)
 }
