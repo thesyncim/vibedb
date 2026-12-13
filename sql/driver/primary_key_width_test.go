@@ -11,11 +11,12 @@ import (
 // CONSTRAINT ... PRIMARY KEY after the table and its data), is enforced as
 // one composite key: the full tuple is unique, any shorter prefix is not.
 func TestFiveColumnPrimaryKeyAddedAfterCreate(t *testing.T) {
-	db, err := sql.Open("vibedb", filepath.Join(t.TempDir(), "pk5.vdb"))
+	path := filepath.Join(t.TempDir(), "pk5.vdb")
+	db, err := sql.Open("vibedb", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { db.Close() }()
 	for _, stmt := range []string{
 		`CREATE TABLE public.edges (src_type text NOT NULL, src_key text NOT NULL, relation text NOT NULL, dst_type text NOT NULL, dst_key text NOT NULL, weight integer)`,
 		`INSERT INTO public.edges (src_type, src_key, relation, dst_type, dst_key, weight) VALUES ('a','1','cites','b','2',1), ('a','1','cites','b','3',2)`,
@@ -30,6 +31,17 @@ func TestFiveColumnPrimaryKeyAddedAfterCreate(t *testing.T) {
 		!strings.Contains(err.Error(), "primary key already exists") {
 		t.Fatalf("duplicate five-column key error = %v, want a unique violation", err)
 	}
+	// The key survives a close and reopen: the catalog stores all five paths.
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if db, err = sql.Open("vibedb", path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO public.edges (src_type, src_key, relation, dst_type, dst_key, weight) VALUES ('a','1','cites','b','3',9)`); err == nil ||
+		!strings.Contains(err.Error(), "primary key already exists") {
+		t.Fatalf("duplicate after reopen error = %v, want a unique violation", err)
+	}
 	var weight int
 	if err := db.QueryRow(`SELECT weight FROM public.edges WHERE src_type = 'a' AND src_key = '1' AND relation = 'cites' AND dst_type = 'b' AND dst_key = '3'`).Scan(&weight); err != nil || weight != 2 {
 		t.Fatalf("point lookup weight=%d err=%v, want 2", weight, err)
@@ -42,11 +54,12 @@ func TestFiveColumnPrimaryKeyAddedAfterCreate(t *testing.T) {
 
 // The grammar and the driver agree on the widest key: eight columns work.
 func TestEightColumnPrimaryKeyIsAccepted(t *testing.T) {
-	db, err := sql.Open("vibedb", filepath.Join(t.TempDir(), "pk8.vdb"))
+	path := filepath.Join(t.TempDir(), "pk8.vdb")
+	db, err := sql.Open("vibedb", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { db.Close() }()
 	cols := make([]string, maxPrimaryKeyColumns)
 	defs := make([]string, len(cols))
 	for i := range cols {
@@ -62,5 +75,14 @@ func TestEightColumnPrimaryKeyIsAccepted(t *testing.T) {
 	}
 	if _, err = db.Exec(insert); err == nil {
 		t.Fatal("duplicate eight-column key was accepted")
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if db, err = sql.Open("vibedb", path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(insert); err == nil {
+		t.Fatal("duplicate eight-column key was accepted after reopen")
 	}
 }

@@ -950,7 +950,7 @@ func decodeTableMetaVibe(c *vibejson.DecodeCursor, dst *tableMeta) error {
 		case 5:
 			err = c.Uint(&decoded.SealedRecoveryJournalBytes)
 		case 6:
-			err = decodeStringListVibe(c, &decoded.PrimaryKeys, 4, "primary keys")
+			err = decodeStringListVibe(c, &decoded.PrimaryKeys, maxPrimaryKeyColumns, "primary keys")
 		case 7:
 			err = decodeStringListVibe(c, &decoded.Checks, 64, "check constraints")
 		case 8:
