@@ -241,6 +241,10 @@ type followerTestOwner struct {
 	readIndexCalls   atomic.Int64
 	followerCutCalls atomic.Int64
 	followerErr      error
+	// source, when set, replaces the sentinel read source handed to execution.
+	source interface {
+		NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
+	}
 }
 
 func (o *followerTestOwner) Probe(context.Context, raftmember.GroupKey) (raftservice.ServingState, error) {
@@ -281,11 +285,15 @@ func (o *followerTestOwner) ReadFollowerData(_ context.Context, _ raftservice.Se
 	if closed := o.state.Status.ClosedTimestamp; closed.IsEmpty() || !readCut.LessEq(closed) {
 		return nil, raftservice.ErrReadCutNotClosed
 	}
-	return &ReplicatedFollowerDataCut{
-		State: o.state,
+	cut := &ReplicatedFollowerDataCut{
+		State:  o.state,
 		Source: followerSentinelReadSource{},
-		Data:  &replicatedstate.DataReadCut{},
-	}, nil
+		Data:   &replicatedstate.DataReadCut{},
+	}
+	if o.source != nil {
+		cut.Source = o.source
+	}
+	return cut, nil
 }
 
 var errFollowerSnapshotReached = errors.New("follower snapshot reached without ReadIndex")

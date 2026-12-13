@@ -799,6 +799,8 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadIntentActive, dst), false
 		case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull):
 			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalAdmissionBound, dst), false
+		case replicatedReadSourceGone(ctx, err):
+			return replicatedReadSourceGoneResponseInto(dst), false
 		default:
 			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 		}
@@ -875,6 +877,9 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 		}
 		if errors.Is(err, errSQLReadFrameBound) {
 			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
+		}
+		if replicatedReadSourceGone(ctx, err) {
+			return replicatedReadSourceGoneResponseInto(dst), false
 		}
 		classified := classifyError(err)
 		if semanticDirect {
@@ -962,6 +967,8 @@ func (server *ReplicatedServer) pointQueryRefusalResponseInto(
 	case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull),
 		errors.Is(err, replicatedstate.ErrPointReadNotAdmitted):
 		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalAdmissionBound, dst), false
+	case replicatedReadSourceGone(ctx, err):
+		return replicatedReadSourceGoneResponseInto(dst), false
 	default:
 		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
 	}
@@ -1044,6 +1051,9 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 		}
 		if errors.Is(err, errSQLReadFrameBound) {
 			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
+		}
+		if replicatedReadSourceGone(ctx, err) {
+			return replicatedReadSourceGoneResponseInto(dst), false
 		}
 		classified := classifyError(err)
 		if semanticDirect {
@@ -1572,6 +1582,40 @@ func executeFencedSQLLease(
 }
 
 // Preserve context errors for both query execution and result encoding.
+// replicatedReadSourceGone reports a read that stopped because this replica
+// can no longer answer it, not because the statement failed: its context was
+// canceled from outside (the server or the binding that carried the call is
+// closing, the caller aborted the call to retry elsewhere, or the caller is
+// gone), or the raft owner behind it has closed. A read whose own budget
+// elapsed reports context.DeadlineExceeded and keeps its deadline error.
+func replicatedReadSourceGone(ctx context.Context, err error) bool {
+	if errors.Is(err, raftservice.ErrOwnerClosed) {
+		return true
+	}
+	// A caller may cancel with a cause of its own: a gateway that aborts an
+	// attempt because the hinted leader's term was superseded reports that
+	// cause from Err. Everything but the deadline is a cancellation.
+	done := ctx.Err()
+	if done == nil || errors.Is(done, context.DeadlineExceeded) {
+		return false
+	}
+	return errors.Is(err, done) || errors.Is(err, context.Canceled) || errors.Is(err, query.ErrCanceled)
+}
+
+// replicatedReadSourceGoneResponseInto answers such a read with the state-free
+// Unavailable refusal: nothing was admitted and no member state is vouched
+// for. That is the form a caller already treats as "probe another physical
+// source", so a gateway drops its leader hint and retries, and the gateway's
+// own context decides whether the statement itself was canceled. A query
+// result carrying the cancellation would present this replica's shutdown as
+// the statement's outcome; a refusal carrying this replica's state would be
+// taken as the group's answer.
+func replicatedReadSourceGoneResponseInto(dst *ReplicatedResponse) *ReplicatedResponse {
+	response := ensureReplicatedResponse(dst)
+	*response = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
+	return response
+}
+
 func replicatedSQLContextError(ctx context.Context, err error) error {
 	if contextErr := ctx.Err(); contextErr != nil && (err == nil || errors.Is(err, query.ErrCanceled)) {
 		return contextErr
