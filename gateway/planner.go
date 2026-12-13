@@ -760,9 +760,9 @@ func multiShardSemanticBoundary(
 	limitOffsetSupported bool,
 ) string {
 	switch {
-	case stmt.Distinct && !groupedAggregateSupported:
+	case stmt.Distinct && (!groupedAggregateSupported || !stmt.DistinctGrouped):
 		return firstPlanReason(reason, "DISTINCT requires a bounded global deduplicator")
-	case len(stmt.DistinctOnPaths()) != 0:
+	case len(stmt.DistinctOnExprs()) != 0:
 		return firstPlanReason(reason, "DISTINCT ON requires a bounded global deduplicator")
 	case len(stmt.GroupByScalarExprs()) != 0:
 		return firstPlanReason(reason, "computed GROUP BY expressions require coordinator evaluation")

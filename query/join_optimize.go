@@ -219,7 +219,7 @@ func (j *statementRelationJoin) optimizeInnerJoinPrefix(
 prefixLoop:
 	for i := 1; i < len(j.operands); i++ {
 		ref := j.operands[i].ref
-		if ref == nil || ref.Lateral != nil || j.operands[i].lateral != nil {
+		if ref == nil || ref.Lateral != nil || j.operands[i].lateral != nil || j.operands[i].fn != nil {
 			break
 		}
 		switch ref.Join {

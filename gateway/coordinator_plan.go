@@ -1449,7 +1449,7 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 		// (SELECT 1 FROM ...) to a dummy empty-segment path. Skipping bare
 		// whole-doc projections here keeps EXISTS subqueries prunable while
 		// still walking any expressions/aggregates/filters that can affect rows.
-		discardExistsWholeDoc := inExists && !s.Distinct && len(s.DistinctOnPaths()) == 0 && s.Offset == nil
+		discardExistsWholeDoc := inExists && !s.Distinct && len(s.DistinctOnExprs()) == 0 && s.Offset == nil
 		for _, c := range s.Columns {
 			if !(discardExistsWholeDoc && c.Agg == sqlast.AggNone && c.Path != nil && len(c.Path.Segments) == 0 && c.Scalar == nil && c.Window == nil) {
 				addPath(c.Path)
@@ -1467,8 +1467,8 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 		}
 		walkExpr(s.Where)
 		walkExpr(s.Having)
-		for _, d := range s.DistinctOnPaths() {
-			addPath(d)
+		for _, d := range s.DistinctOnExprs() {
+			walkScalar(d)
 		}
 		for _, g := range s.GroupBy {
 			addPath(g)

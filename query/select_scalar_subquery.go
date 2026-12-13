@@ -16,9 +16,11 @@ type scalarSubqueryArgSlot struct {
 }
 
 type statementScalarSubquery struct {
-	tree       *sqlast.SelectStmt
-	stmt       *Statement
-	exec       Exec
+	tree *sqlast.SelectStmt
+	stmt *Statement
+	exec Exec
+	// exists evaluates EXISTS (subquery): TRUE when a row is produced.
+	exists     bool
 	correlated bool
 	paramBase  int
 	origParams int
@@ -27,8 +29,11 @@ type statementScalarSubquery struct {
 
 	depIndices []int32
 	bindingPos []int
-	args       []any
-	slots      []scalarSubqueryArgSlot
+	// containerOK marks bindings read only as FROM function arguments
+	// (unnest), which may carry an array value into the child.
+	containerOK []bool
+	args        []any
+	slots       []scalarSubqueryArgSlot
 
 	cached      statementScalarValue
 	cachedArena []byte
@@ -56,6 +61,11 @@ func (r *statementScalar) compileScalarSubquery(
 	sub := expr.Subquery()
 	if sub == nil {
 		return 0, fmt.Errorf("query: nil scalar subquery expression")
+	}
+	exists := expr.IsExists()
+	childLimit := uint8(2)
+	if exists {
+		childLimit = 1
 	}
 
 	var (
@@ -94,12 +104,12 @@ func (r *statementScalar) compileScalarSubquery(
 			return 0, cloneErr
 		}
 		childStmt, err = prepareTreeInContext(
-			s.text, &cloned, 2, s.cteCatalog(),
+			s.text, &cloned, childLimit, s.cteCatalog(),
 			s.paramBase+sub.ParamBase, nil,
 		)
 	} else {
 		childStmt, err = prepareTreeInContext(
-			s.text, sub, 2, s.cteCatalog(),
+			s.text, sub, childLimit, s.cteCatalog(),
 			s.paramBase+sub.ParamBase, s.parameterTypeHints,
 		)
 	}
@@ -109,7 +119,9 @@ func (r *statementScalar) compileScalarSubquery(
 
 	outType := TypeAny
 	outRepr := OutputJSON
-	if schema := childStmt.AppendSchema(nil); len(schema) == 1 {
+	if exists {
+		outType, outRepr = TypeBool, OutputSQLBool
+	} else if schema := childStmt.AppendSchema(nil); len(schema) == 1 {
 		outType = schema[0].Type
 		outRepr = schema[0].Representation
 	}
@@ -127,6 +139,7 @@ func (r *statementScalar) compileScalarSubquery(
 	r.subqueries.entries = append(r.subqueries.entries, statementScalarSubquery{
 		tree:       sub,
 		stmt:       childStmt,
+		exists:     exists,
 		correlated: correlated,
 		paramBase:  sub.ParamBase,
 		origParams: sub.Params,
@@ -136,6 +149,9 @@ func (r *statementScalar) compileScalarSubquery(
 		bindingPos: bindingPos,
 	})
 	entry := &r.subqueries.entries[subIdx]
+	if correlated {
+		entry.containerOK = correlationContainerBindings(sub)
+	}
 	if totalArgs > 0 {
 		entry.args = make([]any, totalArgs)
 	}
@@ -215,7 +231,8 @@ func runScalarSubquerySingle(
 	}
 	for b, depIdx := range sub.depIndices {
 		cell := result.Columns[depIdx].Cells[row]
-		val, err := bindScalarSubqueryCorrelationCell(cell, &sub.slots[b], b, sub.bindingPos[b])
+		val, err := bindScalarSubqueryCorrelationCell(cell, &sub.slots[b], b, sub.bindingPos[b],
+			b < len(sub.containerOK) && sub.containerOK[b])
 		if err != nil {
 			return statementScalarValue{}, err
 		}
@@ -255,6 +272,11 @@ func runScalarSubquerySingle(
 		sub.stmt.releaseRelations(ctx.frame)
 		return statementScalarValue{}, err
 	}
+	if sub.exists {
+		clearExecBorrowedViews(&sub.exec)
+		sub.stmt.releaseRelations(ctx.frame)
+		return statementScalarValue{value: scalar{kind: kindBool, bval: hasFirst}}, nil
+	}
 	if !hasFirst {
 		clearExecBorrowedViews(&sub.exec)
 		sub.stmt.releaseRelations(ctx.frame)
@@ -280,7 +302,14 @@ func bindScalarSubqueryCorrelationCell(
 	slot *scalarSubqueryArgSlot,
 	bindingIdx int,
 	pos int,
+	containerOK bool,
 ) (any, error) {
+	if containerOK && cell.Kind() == TypeJSON {
+		// The child reads this binding only as an unnest argument, which
+		// accepts the array's JSON text; no comparison can observe it as text.
+		slot.str = byteview.String(cell.JSON())
+		return &slot.str, nil
+	}
 	switch cell.Kind() {
 	case TypeNull:
 		return nil, nil
@@ -395,13 +424,46 @@ type scalarSubqueryCloner struct {
 	text      string
 	paramBase int
 	refs      map[*sqlast.PathExpr]int
+	// used records each outer reference the clone rewrote to a parameter.
+	used map[*sqlast.PathExpr]struct{}
+}
+
+// use returns the parameter binding of an outer reference and records that
+// the clone rewrote it.
+func (c *scalarSubqueryCloner) use(path *sqlast.PathExpr) int {
+	c.used[path] = struct{}{}
+	return c.refs[path]
+}
+
+// checkAllRewritten refuses a clone that left an outer reference in a part
+// of the subquery it does not rewrite (a set operand, a nested WITH body,
+// GROUP BY, ...): running it would read the outer column as unbound.
+func (c *scalarSubqueryCloner) checkAllRewritten(sub *sqlast.SelectStmt) error {
+	for i := range sub.Correlation.References {
+		path := sub.Correlation.References[i].Path
+		if _, ok := c.used[path]; ok {
+			continue
+		}
+		return sqlast.NewFeatureNotSupportedError(c.text, path.Pos,
+			"an outer reference in this part of a correlated scalar or EXISTS subquery is not supported")
+	}
+	return nil
 }
 
 func cloneCorrelatedScalarSubquery(src string, sub *sqlast.SelectStmt) (sqlast.SelectStmt, error) {
+	if sub.Set != nil {
+		pos := sub.Correlation.Pos
+		if len(sub.Correlation.References) != 0 {
+			pos = sub.Correlation.References[0].Path.Pos
+		}
+		return sqlast.SelectStmt{}, sqlast.NewFeatureNotSupportedError(src, pos,
+			"a correlated scalar or EXISTS subquery over UNION/INTERSECT/EXCEPT is not supported")
+	}
 	c := &scalarSubqueryCloner{
 		text:      src,
 		paramBase: sub.Params,
 		refs:      make(map[*sqlast.PathExpr]int, len(sub.Correlation.References)),
+		used:      make(map[*sqlast.PathExpr]struct{}, len(sub.Correlation.References)),
 	}
 	for i := range sub.Correlation.References {
 		ref := &sub.Correlation.References[i]
@@ -438,6 +500,18 @@ func cloneCorrelatedScalarSubquery(src string, sub *sqlast.SelectStmt) (sqlast.S
 				}
 				ref.On = &onCopy
 			}
+			if ref.Function != nil {
+				fn := *ref.Function
+				fn.Args = make([]*sqlast.ScalarExpr, len(ref.Function.Args))
+				for k, arg := range ref.Function.Args {
+					cloned, err := c.cloneScalar(arg)
+					if err != nil {
+						return sqlast.SelectStmt{}, err
+					}
+					fn.Args[k] = cloned
+				}
+				ref.Function = &fn
+			}
 			out.From[i] = ref
 		}
 	}
@@ -468,6 +542,9 @@ func cloneCorrelatedScalarSubquery(src string, sub *sqlast.SelectStmt) (sqlast.S
 			}
 			out.OrderBy[i] = term
 		}
+	}
+	if err := c.checkAllRewritten(sub); err != nil {
+		return sqlast.SelectStmt{}, err
 	}
 	return out, nil
 }
@@ -506,9 +583,9 @@ func (c *scalarSubqueryCloner) cloneResultColumn(col *sqlast.ResultColumn) (sqla
 		return out, nil
 	}
 	if col.Agg == sqlast.AggNone && col.Path != nil {
-		if binding, ok := c.refs[col.Path]; ok {
+		if _, ok := c.refs[col.Path]; ok {
 			out.Path = nil
-			out.Scalar = c.paramScalar(binding, col.Path.Pos)
+			out.Scalar = c.paramScalar(c.use(col.Path), col.Path.Pos)
 		}
 	}
 	return out, nil
@@ -519,8 +596,8 @@ func (c *scalarSubqueryCloner) cloneScalar(sc *sqlast.ScalarExpr) (*sqlast.Scala
 		return nil, nil
 	}
 	if sc.Kind == sqlast.ScalarPath && sc.Path != nil {
-		if binding, ok := c.refs[sc.Path]; ok {
-			return c.paramScalar(binding, sc.Pos), nil
+		if _, ok := c.refs[sc.Path]; ok {
+			return c.paramScalar(c.use(sc.Path), sc.Pos), nil
 		}
 	}
 	out := *sc
@@ -590,8 +667,8 @@ func (c *scalarSubqueryCloner) cloneExpr(e *sqlast.Expr) (*sqlast.Expr, error) {
 		}
 	}
 
-	leftBinding, leftCorr := c.refs[e.Path]
-	rightBinding, rightCorr := c.refs[e.RightPath]
+	_, leftCorr := c.refs[e.Path]
+	_, rightCorr := c.refs[e.RightPath]
 
 	switch e.Kind {
 	case sqlast.ExprCompare:
@@ -601,14 +678,14 @@ func (c *scalarSubqueryCloner) cloneExpr(e *sqlast.Expr) (*sqlast.Expr, error) {
 				Op:          e.Op,
 				Negated:     e.Negated,
 				Column:      -1,
-				ScalarLeft:  c.paramScalar(leftBinding, e.Path.Pos),
-				ScalarRight: c.paramScalar(rightBinding, e.RightPath.Pos),
+				ScalarLeft:  c.paramScalar(c.use(e.Path), e.Path.Pos),
+				ScalarRight: c.paramScalar(c.use(e.RightPath), e.RightPath.Pos),
 				Pos:         e.Pos,
 			}, nil
 		}
 		if rightCorr && e.Path != nil {
 			out.RightPath = nil
-			out.Value = c.paramOperand(rightBinding, e.RightPath.Pos)
+			out.Value = c.paramOperand(c.use(e.RightPath), e.RightPath.Pos)
 			return &out, nil
 		}
 		if leftCorr {
@@ -616,7 +693,7 @@ func (c *scalarSubqueryCloner) cloneExpr(e *sqlast.Expr) (*sqlast.Expr, error) {
 				out.Path = e.RightPath
 				out.RightPath = nil
 				out.Op = reverseSQLCmpOp(e.Op)
-				out.Value = c.paramOperand(leftBinding, e.Path.Pos)
+				out.Value = c.paramOperand(c.use(e.Path), e.Path.Pos)
 				return &out, nil
 			}
 			rhs := &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: e.Value, Pos: e.Value.Pos}
@@ -628,7 +705,7 @@ func (c *scalarSubqueryCloner) cloneExpr(e *sqlast.Expr) (*sqlast.Expr, error) {
 				Op:          e.Op,
 				Negated:     e.Negated,
 				Column:      -1,
-				ScalarLeft:  c.paramScalar(leftBinding, e.Path.Pos),
+				ScalarLeft:  c.paramScalar(c.use(e.Path), e.Path.Pos),
 				ScalarRight: rhs,
 				Pos:         e.Pos,
 			}, nil
@@ -639,14 +716,14 @@ func (c *scalarSubqueryCloner) cloneExpr(e *sqlast.Expr) (*sqlast.Expr, error) {
 				Kind:       sqlast.ExprScalarIsNull,
 				Negated:    e.Negated,
 				Column:     -1,
-				ScalarLeft: c.paramScalar(leftBinding, e.Path.Pos),
+				ScalarLeft: c.paramScalar(c.use(e.Path), e.Path.Pos),
 				Pos:        e.Pos,
 			}, nil
 		}
 	case sqlast.ExprLike:
 		if leftCorr {
 			out.Path = nil
-			out.ScalarLeft = c.paramScalar(leftBinding, e.Path.Pos)
+			out.ScalarLeft = c.paramScalar(c.use(e.Path), e.Path.Pos)
 			return &out, nil
 		}
 	case sqlast.ExprIn:
@@ -659,7 +736,7 @@ func (c *scalarSubqueryCloner) cloneExpr(e *sqlast.Expr) (*sqlast.Expr, error) {
 					Pos:    e.Pos,
 				}, nil
 			}
-			leftSc := c.paramScalar(leftBinding, e.Path.Pos)
+			leftSc := c.paramScalar(c.use(e.Path), e.Path.Pos)
 			kids := make([]*sqlast.Expr, len(e.List))
 			for i, item := range e.List {
 				rhs := &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: item, Pos: item.Pos}
@@ -685,9 +762,24 @@ func (c *scalarSubqueryCloner) cloneExpr(e *sqlast.Expr) (*sqlast.Expr, error) {
 			return res, nil
 		}
 	case sqlast.ExprArrayQuant:
-		if leftCorr && e.ScalarLeft == nil && e.ScalarRight != nil {
+		if leftCorr && e.ScalarRight != nil {
 			out.Path = nil
-			out.ScalarLeft = c.paramScalar(leftBinding, e.Path.Pos)
+			out.ScalarLeft = c.paramScalar(c.use(e.Path), e.Path.Pos)
+			return &out, nil
+		}
+		if leftCorr && e.ScalarRight == nil {
+			// x = ANY(outer.array): the outer array arrives as a parameter,
+			// which is the scalar-operand form ANY(?) already evaluates.
+			out.Path = nil
+			out.ScalarRight = c.paramScalar(c.use(e.Path), e.Path.Pos)
+			if out.ScalarLeft == nil {
+				lhs := &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: e.Value, Pos: e.Value.Pos}
+				if e.Value.Kind == sqlast.OperandNull {
+					lhs.Kind = sqlast.ScalarNull
+				}
+				out.ScalarLeft = lhs
+				out.Value = sqlast.Operand{}
+			}
 			return &out, nil
 		}
 	}
@@ -707,4 +799,102 @@ func reverseSQLCmpOp(op sqlast.CmpOp) sqlast.CmpOp {
 	default:
 		return op
 	}
+}
+
+// correlationContainerBindings marks each correlation binding of sub whose
+// every reference reads it as a whole array: a path inside a FROM function
+// argument, or the array operand of ANY/ALL(path). Such a binding may carry
+// an array value into the child as its JSON text.
+func correlationContainerBindings(sub *sqlast.SelectStmt) []bool {
+	if sub == nil || sub.Correlation == nil {
+		return nil
+	}
+	var inArgs []*sqlast.PathExpr
+	for i := range sub.From {
+		if fn := sub.From[i].Function; fn != nil {
+			for _, arg := range fn.Args {
+				inArgs = appendScalarPaths(inArgs, arg)
+			}
+		}
+		if on := sub.From[i].On; on != nil {
+			inArgs = appendArrayQuantPaths(inArgs, on.Expr)
+		}
+	}
+	inArgs = appendArrayQuantPaths(inArgs, sub.Where)
+	inArgs = appendArrayQuantPaths(inArgs, sub.Having)
+	if len(inArgs) == 0 {
+		return nil
+	}
+	ok := make([]bool, len(sub.Correlation.Bindings))
+	seen := make([]bool, len(ok))
+	for _, ref := range sub.Correlation.References {
+		if ref.Binding < 0 || ref.Binding >= len(ok) {
+			continue
+		}
+		inArg := false
+		for _, path := range inArgs {
+			if path == ref.Path {
+				inArg = true
+				break
+			}
+		}
+		if !seen[ref.Binding] {
+			seen[ref.Binding] = true
+			ok[ref.Binding] = inArg
+		} else if !inArg {
+			ok[ref.Binding] = false
+		}
+	}
+	return ok
+}
+
+// appendScalarPaths appends every path read directly by expr (not inside a
+// nested subquery) to dst.
+func appendScalarPaths(dst []*sqlast.PathExpr, expr *sqlast.ScalarExpr) []*sqlast.PathExpr {
+	if expr == nil {
+		return dst
+	}
+	if expr.Path != nil {
+		dst = append(dst, expr.Path)
+	}
+	dst = appendScalarPaths(dst, expr.Left)
+	dst = appendScalarPaths(dst, expr.Right)
+	dst = appendScalarPaths(dst, expr.Else)
+	for i := range expr.Whens {
+		dst = appendScalarPaths(dst, expr.Whens[i].Match)
+		dst = appendScalarPaths(dst, expr.Whens[i].Result)
+	}
+	return dst
+}
+
+// appendArrayQuantPaths appends the array operand path of every ANY/ALL(path)
+// in expr's boolean tree.
+func appendArrayQuantPaths(dst []*sqlast.PathExpr, expr *sqlast.Expr) []*sqlast.PathExpr {
+	if expr == nil {
+		return dst
+	}
+	if expr.Kind == sqlast.ExprArrayQuant && expr.ScalarRight == nil && expr.Path != nil {
+		dst = append(dst, expr.Path)
+	}
+	for _, kid := range expr.Kids {
+		dst = appendArrayQuantPaths(dst, kid)
+	}
+	return dst
+}
+
+// existsTruth lowers an EXISTS predicate to the truth of its boolean scalar
+// subquery, so it evaluates per row wherever scalar predicates do.
+func existsTruth(expr *sqlast.Expr) *sqlast.Expr {
+	holder := *expr
+	holder.Negated = false
+	value := &sqlast.ScalarExpr{
+		Kind:  sqlast.ScalarSubquery,
+		Whens: []sqlast.ScalarWhen{{Predicate: &holder, Pos: expr.Pos}},
+		Pos:   expr.Pos,
+	}
+	truth := &sqlast.Expr{Kind: sqlast.ExprScalarTruth, Column: -1, ScalarLeft: value, Pos: expr.Pos}
+	if expr.Negated {
+		return &sqlast.Expr{Kind: sqlast.ExprNot, Column: -1, Kids: []*sqlast.Expr{truth}, Pos: expr.Pos}
+	}
+	return truth
 }

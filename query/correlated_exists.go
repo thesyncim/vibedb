@@ -177,6 +177,11 @@ func (s *Statement) prepareDecorrelatedExists() error {
 		}
 		proved, err := s.proveCorrelatedPredicate(conjunct, predicate, directNot)
 		if err != nil {
+			if predicate.Kind == sqlast.ExprExists {
+				// An EXISTS that is not a provable semi-join runs per row
+				// as a boolean scalar subquery (lowerCorrelatedExists).
+				continue
+			}
 			return err
 		}
 		s.ensureNested().decorrelated = append(
@@ -864,4 +869,50 @@ func (s *Statement) buildDecorrelatedExists(args []any) error {
 		s.q.joins = append(s.q.joins, join)
 	}
 	return nil
+}
+
+// lowerCorrelatedExists replaces each correlated EXISTS in WHERE that was not
+// proved as a semi-join with the truth of a per-row EXISTS scalar subquery.
+// The caller's tree is immutable, so the rewritten WHERE lives on a copy.
+func (s *Statement) lowerCorrelatedExists() {
+	if s == nil || s.tree == nil || s.tree.Where == nil {
+		return
+	}
+	where, changed := s.lowerCorrelatedExistsExpr(s.tree.Where)
+	if !changed {
+		return
+	}
+	tree := *s.tree
+	tree.Where = where
+	s.tree = &tree
+}
+
+func (s *Statement) lowerCorrelatedExistsExpr(expr *sqlast.Expr) (*sqlast.Expr, bool) {
+	if expr == nil {
+		return nil, false
+	}
+	if expr.Kind == sqlast.ExprExists && expr.Subquery != nil &&
+		expr.Subquery.Correlation != nil && s.decorrelatedExistsFor(expr) == nil {
+		return existsTruth(expr), true
+	}
+	if len(expr.Kids) == 0 || s.decorrelatedExistsFor(expr) != nil {
+		return expr, false
+	}
+	var kids []*sqlast.Expr
+	for i, kid := range expr.Kids {
+		lowered, changed := s.lowerCorrelatedExistsExpr(kid)
+		if !changed {
+			continue
+		}
+		if kids == nil {
+			kids = append([]*sqlast.Expr(nil), expr.Kids...)
+		}
+		kids[i] = lowered
+	}
+	if kids == nil {
+		return expr, false
+	}
+	out := *expr
+	out.Kids = kids
+	return &out, true
 }

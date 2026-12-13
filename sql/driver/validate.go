@@ -338,6 +338,9 @@ func (w *selectTableValidation) selectStmt(selectStmt *sqlast.SelectStmt) error 
 			if err := w.selectStmt(relation.Query); err != nil {
 				return err
 			}
+		case sqlast.RelationFunction:
+			// A FROM function reads no table; its argument paths name earlier
+			// FROM items, which this loop validates on their own.
 		default:
 			return fmt.Errorf("vibedb: unsupported relation kind %d", relation.Kind)
 		}

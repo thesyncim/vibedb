@@ -36,6 +36,14 @@ var (
 	pgRegexpCache   = make(map[pgRegexpKey]*compiledPGRegexp)
 )
 
+// regexFlags answers the cache flags for a ~ / ~* (and negated) operator.
+func regexFlags(insensitive bool) string {
+	if insensitive {
+		return "i"
+	}
+	return ""
+}
+
 func cachedPGRegexp(pat, flags string) (*regexp.Regexp, error) {
 	cr, err := cachedCompiledPGRegexp(pat, flags)
 	if err != nil {

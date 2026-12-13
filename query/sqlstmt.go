@@ -440,7 +440,7 @@ func prepareTreeInCorrelationContext(
 	if len(unknownModes) != 0 {
 		mode = unknownModes[0]
 	}
-	if len(tree.DistinctOnPaths()) > 0 {
+	if len(tree.DistinctOnExprs()) > 0 || selectNeedsOutputDistinct(tree) {
 		return prepareDistinctOnStatement(src, tree, subqueryLimit, ctes, argBase, correlation, parameterTypes)
 	}
 	if hasExtendedAggregate(tree) {
@@ -1510,6 +1510,7 @@ func (s *Statement) prepareSubqueries(argBase int) error {
 	if err := s.prepareDecorrelatedExists(); err != nil {
 		return err
 	}
+	s.lowerCorrelatedExists()
 	if err := s.collectSubqueries(s.tree.Where, argBase); err != nil {
 		return err
 	}

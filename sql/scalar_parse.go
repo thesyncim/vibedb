@@ -88,6 +88,42 @@ func (p *Parser) newScalarPredicate(pred *Expr, pos int) *ScalarExpr {
 	return node
 }
 
+// parseScalarExists parses EXISTS (subquery) as a boolean scalar: TRUE when
+// the subquery yields a row, otherwise FALSE (never NULL). It is a
+// ScalarSubquery whose holder is the ExprExists predicate.
+func (p *Parser) parseScalarExists(ctx scalarExprContext) (*ScalarExpr, error) {
+	pos := p.tok.pos
+	p.advance() // EXISTS
+	openPos := p.tok.pos
+	p.advance() // '('
+	if !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) {
+		return nil, p.errHere("expected SELECT after EXISTS (")
+	}
+	if ctx == scalarUpdate || ctx == scalarJoin {
+		return nil, newFeatureNotSupportedError(p.lx.src, pos,
+			"EXISTS (SELECT ...) is not supported in "+ctx.clause())
+	}
+	var sub *SelectStmt
+	var err error
+	if ctx == scalarSelect || p.inSelectList {
+		sub, err = p.parseDeferredSelectScalarSubquery(openPos, true)
+	} else {
+		sub, err = p.parsePredicateSubquery(true)
+	}
+	if err != nil {
+		return nil, err
+	}
+	node := p.newScalarSubquery(sub, pos)
+	node.Whens[0].Predicate.Kind = ExprExists
+	return node, nil
+}
+
+// IsExists reports whether a ScalarSubquery node is EXISTS (subquery).
+func (e *ScalarExpr) IsExists() bool {
+	return e != nil && e.Kind == ScalarSubquery && len(e.Whens) != 0 &&
+		e.Whens[0].Predicate != nil && e.Whens[0].Predicate.Kind == ExprExists
+}
+
 func (p *Parser) newScalarSubquery(sub *SelectStmt, pos int) *ScalarExpr {
 	node := p.newScalar(ScalarSubquery, pos)
 	holder := p.exprs.one()
@@ -858,6 +894,11 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 		node.Path = path
 		return node, nil
 	}
+	if p.atKeyword(kwExists) {
+		if peek := p.lx; peek.next().kind == tokLParen {
+			return p.parseScalarExists(ctx)
+		}
+	}
 	switch {
 	case p.tok.kind == tokLParen:
 		openPos := p.tok.pos
@@ -872,8 +913,8 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 					"scalar subqueries are not supported in UPDATE SET; compute the value before the mutation",
 				)
 			}
-			if ctx == scalarSelect {
-				sub, err := p.parseDeferredSelectScalarSubquery(openPos)
+			if ctx == scalarSelect || p.inSelectList {
+				sub, err := p.parseDeferredSelectScalarSubquery(openPos, false)
 				if err != nil {
 					return nil, err
 				}

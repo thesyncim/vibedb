@@ -92,8 +92,8 @@ CREATE INDEX accounts_bio_tin ON accounts(profile.bio) USING tin;
   `SCORE()` (max 64 per collection; `UNIQUE` refused; incremental `.tin`
   sidecar; SIMD AVX2/NEON, Block-Max WAND Top-K & JOIN pushdown; distributed
   `==>`/`SCORE()` with exact global BM25 in RF3 gateway), plus PostgreSQL FTS
-  (`to_tsvector`, `ts_rank_cd`, `@@`, `.vfts` Portuguese `TIN`). See
-  [search](../api/search.md).
+  (`to_tsvector`, `ts_rank_cd`, `tsvector_to_array`, `@@`, `.vfts` Portuguese
+  `TIN`). See [search](../api/search.md).
 - **Views, materialized views, and `ANALYZE`:** Durable read-only
   `CREATE [OR REPLACE] VIEW` (no params; expansion cap: depth 32, 1,024 refs,
   16 MiB), durable `CREATE`/`REFRESH`/`DROP MATERIALIZED VIEW`, and `ANALYZE`
@@ -158,9 +158,20 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 
 - **Paths & JSON:** Dotted/bracket paths (`profile.name`, `items[0]`,
   `"$doc"`), `->`/`->>`, JSONB `?`/`?|`/`?&`/`jsonb_set`, `ARRAY[...]`/`ANY`/
-  `ALL`/`UNNEST`, row-value comparisons.
+  `ALL` (over a placeholder, a literal, a path, or a computed array such as
+  `string_to_array(...)` or `tsvector_to_array(...)`), row-value comparisons.
+- **`unnest`:** `unnest(array_expr [, ...]) [WITH ORDINALITY] [AS a [(c, ...)]]`
+  as a FROM item reads earlier FROM items (implicitly `LATERAL`; also
+  `CROSS JOIN LATERAL` and `LEFT JOIN LATERAL ... ON true`), placeholders such
+  as `?::text[]`, and outer columns inside a correlated scalar subquery.
+  Several arguments are zipped and NULL-padded. A single-argument `unnest(...)`
+  as a whole SELECT item expands each row like the equivalent lateral FROM
+  item; it must be a `GROUP BY` key in an aggregated SELECT. NULL and empty
+  arrays produce no rows.
 - **Expressions:** Exact decimal arithmetic (`+ - * / %`), `||`, `CAST`/
-  `::` (`TEXT`, `BOOL`, `NUMERIC`, `JSON`), `CASE` (≤1,024 arms per statement), `COALESCE`,
+  `::` (`TEXT`, `BOOL`, `NUMERIC`, `JSON`), `CASE` (≤1,024 arms per statement;
+  searched `WHEN` conditions accept comparisons, `IN`, `LIKE`/`ILIKE`, regex
+  `~`/`~*`/`!~`/`!~*`, and `AND`/`OR`/`NOT`), `COALESCE`,
   `GREATEST`, `LEAST`, `NULLIF`, `TIMESTAMP`/`NOW() + INTERVAL`.
 - **Aggregates:** `COUNT(*)`, `COUNT(path)`, `SUM`, `AVG`, `MIN`, `MAX` (with
   `DISTINCT` and `FILTER (WHERE ...)`), `STRING_AGG`, `ARRAY_AGG`, `JSON_AGG`/
@@ -169,7 +180,19 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 - **Predicates & 3VL:** Comparisons, `IS [NOT] NULL`, `IS [NOT] MISSING`
   (absence only), `IS [NOT] DISTINCT FROM`, `IS [NOT] TRUE/FALSE`, `IN`,
   `BETWEEN`, `@>`, `LIKE`/`ILIKE`, `==>`, `SCORE()`, `EXISTS`, scalar
-  subqueries. Authored `x = NULL` is rejected.
+  subqueries. Authored `x = NULL` is rejected. `EXISTS (subquery)` is also a
+  boolean value (never NULL) in the select list, `CASE`, and under
+  `NOT`/`AND`/`OR`. A correlated `EXISTS` that is not a plain equality
+  semi-join (under `OR`, a non-equality correlation, a join or `unnest` in
+  either query) runs once per outer row. Correlated scalar or `EXISTS`
+  subqueries over `UNION`/`INTERSECT`/`EXCEPT`, and outer references more
+  than one level up, are refused.
+- **`DISTINCT`:** `SELECT DISTINCT` deduplicates computed outputs too, and
+  with `GROUP BY`/`HAVING` it deduplicates the grouped output rows; its
+  `ORDER BY` terms must appear in the select list. `DISTINCT ON (...)`
+  keys are expressions, output aliases, or output ordinals; they must match
+  the leftmost `ORDER BY` terms, and keys missing from `ORDER BY` extend the
+  sort. Placeholders are not accepted as `DISTINCT ON` keys.
 - **Joins, CTEs, sets, windows:** `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`,
   `USING`, `LATERAL`; `WITH RECURSIVE` (cap: 1,000 iters, 100,000 rows, 64 MiB);
   `UNION`/`INTERSECT`/`EXCEPT [ALL|DISTINCT]`; window functions

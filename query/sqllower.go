@@ -240,6 +240,9 @@ func (s *Statement) resolveDrivingCollection() string {
 		return ref.def.stmt.Collection()
 	}
 	if derived := s.derived(); derived != nil {
+		if derived.stmt == nil {
+			return ""
+		}
 		return derived.stmt.Collection()
 	}
 	if s.tree == nil || len(s.tree.From) == 0 {

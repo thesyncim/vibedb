@@ -152,3 +152,30 @@ GROUP BY dept
 ----
 eng	["laptop","mouse"]
 hr	["chair"]
+
+# DISTINCT ON keys may be expressions; the first row of each group in ORDER BY
+# order is kept, and SELECT DISTINCT deduplicates computed outputs.
+statement ok
+CREATE TABLE dist_on (id INT PRIMARY KEY, a TEXT, b TEXT, c INT)
+
+statement ok
+INSERT INTO dist_on (id, a, b, c) VALUES (1, 'x', 'Foo', 1), (2, 'x', 'FOO', 5), (3, 'x', 'bar', 2), (4, 'y', 'foo', 3), (5, 'y', 'Bar', 9)
+
+query TTI
+SELECT DISTINCT ON (a, upper(b)) a, b, c FROM dist_on ORDER BY a, upper(b), c DESC
+----
+x	bar	2
+x	FOO	5
+y	Bar	9
+y	foo	3
+
+query TT
+SELECT DISTINCT upper(b) AS u, a FROM dist_on ORDER BY a, u
+----
+BAR	x
+FOO	x
+BAR	y
+FOO	y
+
+statement error must match initial ORDER BY expressions
+SELECT DISTINCT ON (a) a, c FROM dist_on ORDER BY c

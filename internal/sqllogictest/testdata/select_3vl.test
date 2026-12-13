@@ -350,3 +350,20 @@ SELECT id FROM t3vl WHERE s NOT ILIKE 'alpha'
 3
 4
 6
+
+# Searched CASE conditions accept LIKE/NOT LIKE/ILIKE, regular expressions,
+# IN lists, and computed comparisons, in the select list and in ORDER BY.
+# s: 1 Alpha, 2 alpha, 3 BETA, 4 '', 5 NULL, 6 a_b%c
+query IIT
+SELECT id,
+       CASE WHEN s NOT LIKE 'A%' AND s NOT ILIKE 'b%' THEN 0 WHEN s LIKE 'A%' THEN 1 ELSE 3 END,
+       CASE WHEN s ~ '^[a-z]' THEN 'lower' WHEN s ~* '^b' THEN 'b' WHEN lower(COALESCE(s, 'x')) IN ('', 'x') THEN 'empty' ELSE '-' END
+FROM t3vl
+ORDER BY CASE WHEN s LIKE 'a\_%' THEN 0 WHEN a IN (10) AND s ILIKE '%ha' THEN 1 ELSE 2 END, id
+----
+6	0	lower
+1	1	-
+2	0	lower
+3	3	b
+4	0	empty
+5	3	empty

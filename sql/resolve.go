@@ -36,11 +36,18 @@ func (p *Parser) resolvePaths() error {
 	for i := range p.pending {
 		entry := &p.pending[i]
 		path := entry.path
+		limit := p.funcArgLimit(i)
 		if entry.eligible {
-			if source := p.rangeVar(path.Segments[0].Key); source >= 0 {
+			if source := p.rangeVarBefore(path.Segments[0].Key, limit); source >= 0 {
 				path.Source = source
 				path.Segments = path.Segments[1:]
 				continue
+			}
+			if limit < len(p.out.From) &&
+				p.rangeVarBefore(path.Segments[0].Key, len(p.out.From)) >= 0 {
+				return p.errfAt(path.Pos,
+					"a FROM function argument may read only earlier FROM items, but %q is declared after it",
+					path.Segments[0].Key)
 			}
 			if source, depth, ok := p.outerRangeVar(path.Segments[0].Key); ok {
 				path.Source = source
@@ -69,6 +76,20 @@ func (p *Parser) resolvePaths() error {
 			path.MergedUsing = merged
 			continue
 		}
+		if !p.hasTableFunction() {
+			// Fast path: no FROM item has a statically known column list.
+		} else if source, ok := p.uniqueColumnCandidate(path, p.out.From, limit); ok {
+			path.Source = source
+			continue
+		} else if source < 0 {
+			// No local relation can own the name (every visible FROM item is a
+			// table function with other columns): it is an outer reference.
+			if source, depth, ok := p.outerColumnCandidate(path); ok {
+				path.Source = source
+				p.bindCorrelationPath(path, depth, source)
+				continue
+			}
+		}
 		if len(p.out.From) == 0 {
 			return newFeatureNotSupportedError(
 				p.lx.src, path.Pos,
@@ -87,6 +108,131 @@ func (p *Parser) resolvePaths() error {
 		path.Source = 0
 	}
 	return p.resolveDeferredSelectSubqueries()
+}
+
+// funcArgLimit answers how many FROM items pending path i may see: all of
+// them, or only those before the table function whose argument it is.
+func (p *Parser) funcArgLimit(i int) int {
+	for _, scope := range p.funcArgScopes {
+		if i >= scope.start && i < scope.end {
+			return scope.limit
+		}
+	}
+	return len(p.out.From)
+}
+
+func (p *Parser) rangeVarBefore(name string, limit int) int {
+	for i := 0; i < limit && i < len(p.out.From); i++ {
+		if p.out.From[i].Alias == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func (p *Parser) hasTableFunction() bool {
+	for i := range p.out.From {
+		if p.out.From[i].Kind == RelationFunction {
+			return true
+		}
+	}
+	return p.outerHasTableFunction()
+}
+
+func (p *Parser) outerHasTableFunction() bool {
+	if p.correlation == nil {
+		return false
+	}
+	for scope := p.correlation.outerRanges; scope != nil; scope = scope.outer {
+		if scope.parser == nil {
+			continue
+		}
+		limit := min(scope.limit, len(scope.parser.from))
+		for i := 0; i < limit; i++ {
+			if scope.parser.from[i].Kind == RelationFunction {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// uniqueColumnCandidate resolves an unqualified path among the first limit
+// relations of from. A table function's columns are known statically, so it
+// owns the name exactly when one of its columns is spelled that way, and such
+// a match wins; otherwise any other relation might own it. ok reports exactly
+// one candidate; otherwise source is -1 for none and 0 for several.
+func (p *Parser) uniqueColumnCandidate(path *PathExpr, from []TableRef, limit int) (source int, ok bool) {
+	if len(path.Segments) == 0 || path.Segments[0].IsIndex {
+		return 0, false
+	}
+	name := path.Segments[0].Key
+	found, matches := -1, 0
+	fnFound, fnMatches := -1, 0
+	for i := 0; i < limit && i < len(from); i++ {
+		ref := &from[i]
+		if ref.Kind == RelationFunction {
+			if tableFunctionHasColumn(ref.Function, name) {
+				fnFound = i
+				fnMatches++
+			}
+			continue
+		}
+		found = i
+		matches++
+	}
+	// A table function's column list is static, so a name it declares is a
+	// certain match; schemaless relations are only possible matches.
+	switch fnMatches {
+	case 0:
+	case 1:
+		return fnFound, true
+	default:
+		return 0, false
+	}
+	switch matches {
+	case 0:
+		return -1, false
+	case 1:
+		return found, true
+	default:
+		return 0, false
+	}
+}
+
+func tableFunctionHasColumn(fn *TableFunction, name string) bool {
+	if fn == nil {
+		return false
+	}
+	for _, column := range fn.Columns {
+		if column == name {
+			return true
+		}
+	}
+	return false
+}
+
+// outerColumnCandidate resolves an unqualified name that no local relation
+// can own against the nearest enclosing SELECT that has exactly one candidate.
+func (p *Parser) outerColumnCandidate(path *PathExpr) (source, depth int, ok bool) {
+	if p.correlation == nil {
+		return 0, 0, false
+	}
+	depth = 1
+	for scope := p.correlation.outerRanges; scope != nil; scope = scope.outer {
+		if scope.parser != nil {
+			limit := min(scope.limit, len(scope.parser.from))
+			source, ok := p.uniqueColumnCandidate(path, scope.parser.from, limit)
+			if ok {
+				return source, depth, true
+			}
+			if source == 0 {
+				return 0, 0, false
+			}
+		}
+		depth++
+	}
+	return 0, 0, false
 }
 
 func (p *Parser) outerRangeVar(name string) (source, depth int, ok bool) {
@@ -279,6 +425,12 @@ func (p *Parser) validate() error {
 	if err := p.validateJoins(); err != nil {
 		return err
 	}
+	if err := p.validateDistinctOnOrder(); err != nil {
+		return err
+	}
+	if err := p.validateDistinctOrder(); err != nil {
+		return err
+	}
 	grouped := len(p.out.GroupBy) > 0 || len(p.out.GroupByScalarExprs()) > 0
 	aggregates, projections := 0, 0
 	firstProjection := -1
@@ -360,7 +512,7 @@ func (p *Parser) validateLocking(grouped, hasAggregate bool) error {
 	if p.out.LockMode == RowLockNone {
 		return nil
 	}
-	if p.out.Distinct || len(p.out.DistinctOnPaths()) > 0 {
+	if p.out.Distinct || len(p.out.DistinctOnExprs()) > 0 {
 		return newFeatureNotSupportedError(
 			p.lx.src, p.lockPos,
 			"FOR UPDATE/SHARE is not allowed with DISTINCT clause",
@@ -1001,4 +1153,154 @@ func (p *Parser) projectionColumn(path *PathExpr) int {
 		}
 	}
 	return -1
+}
+
+// validateDistinctOnOrder applies PostgreSQL's rule that the DISTINCT ON keys
+// must match the leftmost ORDER BY terms, in any order among themselves: no
+// key may follow an ORDER BY term that is not a key, and a key absent from
+// ORDER BY is allowed only when every ORDER BY term is a key (the missing keys
+// then extend the sort).
+func (p *Parser) validateDistinctOnOrder() error {
+	keys := p.out.DistinctOnExprs()
+	if len(keys) == 0 || len(p.out.OrderBy) == 0 {
+		return nil
+	}
+	skipped := false
+	matched := 0
+	var seen [maxClauseItems]bool
+	for i := range p.out.OrderBy {
+		term := &p.out.OrderBy[i]
+		k := p.distinctOnKeyOf(term, keys)
+		if k < 0 {
+			skipped = true
+			continue
+		}
+		if skipped {
+			return p.errfAt(term.Pos, "SELECT DISTINCT ON expressions must match initial ORDER BY expressions")
+		}
+		if k < len(seen) && !seen[k] {
+			seen[k] = true
+			matched++
+		}
+	}
+	if skipped && matched < len(keys) {
+		return p.errfAt(keys[0].Pos, "SELECT DISTINCT ON expressions must match initial ORDER BY expressions")
+	}
+	// Keys absent from ORDER BY extend the sort, as in PostgreSQL, so each
+	// DISTINCT ON group is contiguous and the output follows the keys.
+	for k, key := range keys {
+		if k < len(seen) && seen[k] {
+			continue
+		}
+		term := OrderTerm{Pos: key.Pos}
+		if key.Kind == ScalarPath && key.Path != nil {
+			term.Path = key.Path
+		} else {
+			term.Scalar = key
+		}
+		p.out.OrderBy = append(p.out.OrderBy, term)
+	}
+	return nil
+}
+
+// distinctOnKeyOf answers the index of the DISTINCT ON key an ORDER BY term
+// sorts by, or -1.
+func (p *Parser) distinctOnKeyOf(term *OrderTerm, keys []*ScalarExpr) int {
+	var path *PathExpr
+	var scalar *ScalarExpr
+	switch {
+	case term.Output > 0 && term.Output <= len(p.out.Columns):
+		column := &p.out.Columns[term.Output-1]
+		path, scalar = column.Path, column.Scalar
+	case term.Scalar != nil:
+		scalar = term.Scalar
+	default:
+		path = term.Path
+	}
+	for k, key := range keys {
+		if scalar != nil && SameScalarExpr(scalar, key) {
+			return k
+		}
+		if key.Kind == ScalarPath && key.Path != nil {
+			if (path != nil && sameSpec(path, key.Path)) ||
+				(scalar != nil && scalar.Kind == ScalarPath && sameSpec(scalar.Path, key.Path)) {
+				return k
+			}
+			continue
+		}
+		if path != nil && key.Kind != ScalarPath {
+			continue
+		}
+	}
+	// A key naming an output column by its alias resolves like ORDER BY does.
+	if term.Output > 0 {
+		for k, key := range keys {
+			if key.Kind == ScalarPath && key.Path != nil && len(key.Path.Segments) == 1 &&
+				p.out.Columns[term.Output-1].Alias == key.Path.Segments[0].Key {
+				return k
+			}
+		}
+	}
+	return -1
+}
+
+// validateDistinctOrder applies PostgreSQL's rule that with SELECT DISTINCT
+// every ORDER BY expression must appear in the select list; otherwise the
+// sort would read a value the deduplication discarded.
+func (p *Parser) validateDistinctOrder() error {
+	if !p.out.Distinct || p.out.Set != nil {
+		return nil
+	}
+	for i := range p.out.OrderBy {
+		term := &p.out.OrderBy[i]
+		if term.Output > 0 || p.orderTermInSelectList(term) {
+			continue
+		}
+		return p.errfAt(term.Pos, "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+	}
+	return nil
+}
+
+func (p *Parser) orderTermInSelectList(term *OrderTerm) bool {
+	if term.Scalar != nil && term.Scalar.Kind == ScalarAggregate &&
+		len(term.Scalar.Whens) == 0 && term.Scalar.Value.Text == "" {
+		// A plain aggregate sort key matches the same aggregate output.
+		for i := range p.out.Columns {
+			column := &p.out.Columns[i]
+			if column.Agg != term.Scalar.Agg || column.Window != nil || column.Scalar != nil ||
+				column.AggDistinct != term.Scalar.TypedConstant ||
+				column.AggFilter != nil || column.AggSeparator != "" || len(column.AggOrder) != 0 {
+				continue
+			}
+			if column.Path == nil && term.Scalar.Path == nil ||
+				column.Path != nil && term.Scalar.Path != nil && sameSpec(column.Path, term.Scalar.Path) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range p.out.Columns {
+		column := &p.out.Columns[i]
+		if column.Agg != AggNone || column.Window != nil {
+			continue
+		}
+		switch {
+		case term.Scalar != nil && column.Scalar != nil:
+			if SameScalarExpr(term.Scalar, column.Scalar) {
+				return true
+			}
+		case term.Scalar != nil && term.Scalar.Kind == ScalarPath && column.Path != nil:
+			if sameSpec(term.Scalar.Path, column.Path) {
+				return true
+			}
+		case term.Path != nil && column.Path != nil:
+			if sameSpec(term.Path, column.Path) ||
+				len(column.Path.Segments) == 0 && column.Path.Source == term.Path.Source {
+				return true
+			}
+		case term.Path != nil && column.Path == nil && column.Scalar == nil:
+			return true // a whole-document or star projection carries every field
+		}
+	}
+	return false
 }

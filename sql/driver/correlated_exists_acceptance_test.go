@@ -539,6 +539,43 @@ func TestCorrelatedExistsOneByteShortWorkBudgetPublishesNoCursorAndReuses(t *tes
 	}
 }
 
+// Correlated EXISTS shapes that are not a provable equality semi-join run
+// once per outer row with PostgreSQL results.
+func TestCorrelatedExistsUnprovedShapesRunPerRow(t *testing.T) {
+	db := openTestDB(t)
+	seedCorrelatedExistsDriver(t, db)
+	if _, err := db.Exec(`INSERT INTO ce_nested VALUES ('{"id":"n1","owner":"i3"}')`); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name   string
+		source string
+		want   []string
+	}{
+		{
+			name: "correlation below OR",
+			source: `SELECT o.id FROM ce_outer AS o WHERE o.enabled = FALSE OR EXISTS (` +
+				`SELECT 1 FROM ce_inner AS i WHERE i.match_key = o.match_key AND i.active = TRUE) ORDER BY o.id`,
+			want: []string{"a_dup", "b_filtered", "c_local_reject"},
+		},
+		{
+			name: "nested predicate subquery",
+			source: `SELECT o.id FROM ce_outer AS o WHERE EXISTS (` +
+				`SELECT 1 FROM ce_inner AS i WHERE i.match_key = o.match_key AND EXISTS (` +
+				`SELECT 1 FROM ce_nested AS n WHERE n.owner = i.id)) ORDER BY o.id`,
+			want: []string{"b_filtered"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := correlatedExistsDriverIDs(t, db, test.source)
+			if strings.Join(got, ",") != strings.Join(test.want, ",") {
+				t.Fatalf("ids = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func TestCorrelatedExistsUnsupportedShapesAreTypedAndPositioned(t *testing.T) {
 	db := openTestDB(t)
 	seedCorrelatedExistsDriver(t, db)
@@ -548,20 +585,6 @@ func TestCorrelatedExistsUnsupportedShapesAreTypedAndPositioned(t *testing.T) {
 		marker string
 		last   bool
 	}{
-		{
-			name: "correlation below OR",
-			source: `SELECT o.id FROM ce_outer AS o WHERE o.enabled = TRUE OR EXISTS (` +
-				`SELECT 1 FROM ce_inner AS i WHERE i.match_key = o.match_key)`,
-			marker: "EXISTS",
-		},
-		{
-			name: "nested predicate subquery",
-			source: `SELECT o.id FROM ce_outer AS o WHERE EXISTS (` +
-				`SELECT 1 FROM ce_inner AS i WHERE i.match_key = o.match_key AND EXISTS (` +
-				`SELECT 1 FROM ce_nested AS n WHERE n.owner = i.id))`,
-			marker: "EXISTS",
-			last:   true,
-		},
 		{
 			name: "correlated predicate in JOIN ON",
 			source: `SELECT o.id FROM ce_outer AS o JOIN ce_inner AS i ON EXISTS (` +

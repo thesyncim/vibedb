@@ -683,7 +683,7 @@ func (j *statementRelationJoin) configureINLJ(
 			opIdx = j.execPlan.rightOperand[i]
 		}
 		op := &j.operands[opIdx]
-		if op.lateral != nil {
+		if op.lateral != nil || op.fn != nil {
 			continue
 		}
 
@@ -1497,7 +1497,7 @@ func (j *statementRelationJoin) runWithINLJ(
 
 	if canUseINLJ && idxSource != nil && !reordered && len(j.stages) > 0 &&
 		j.stages[0].ref.Join == sqlast.JoinRight &&
-		j.operands[0].physical && j.operands[1].lateral == nil {
+		j.operands[0].physical && j.operands[1].lateral == nil && j.operands[1].fn == nil {
 		if err := j.materializeOperandSmart(owner, parent, src, idxSource, args, frame, 1, canUseINLJ); err != nil {
 			j.releaseExecution(frame)
 			return Source{}, err
@@ -1564,6 +1564,13 @@ func (j *statementRelationJoin) runWithINLJ(
 				left, &j.spools[target], frame,
 			)
 			buildRows = op.boundRows()
+			buildRight = true
+			algo = stage.algorithm
+		} else if op.fn != nil {
+			charge, pairs, err = op.fn.runStage(
+				j, stage, owner, parent, args, left, &j.spools[target], frame,
+			)
+			buildRows = op.fn.elems.rows
 			buildRight = true
 			algo = stage.algorithm
 		} else {

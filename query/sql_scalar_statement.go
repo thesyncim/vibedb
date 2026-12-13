@@ -1056,6 +1056,9 @@ func exprEntirelyScalar(expr *sqlast.Expr) bool {
 }
 
 func (r *statementScalar) compilePredicate(s *Statement, expr *sqlast.Expr) (int32, error) {
+	if expr.Kind == sqlast.ExprExists {
+		return r.compilePredicate(s, existsTruth(expr))
+	}
 	node := statementScalarPredicate{kind: expr.Kind, op: expr.Op, left: -1, right: -1, negated: expr.Negated}
 	switch expr.Kind {
 	case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:
@@ -1106,7 +1109,9 @@ func (r *statementScalar) compilePredicate(s *Statement, expr *sqlast.Expr) (int
 			if err != nil {
 				return 0, err
 			}
-			r.nodes[rhsIdx].arrayParam = true
+			// A literal or placeholder is bound once as an element list; a
+			// computed array (a function result) is read per row as JSON.
+			r.nodes[rhsIdx].arrayParam = r.nodes[rhsIdx].kind == statementScalarLiteral
 			node.right = rhsIdx
 		} else if expr.Path != nil {
 			rhsIdx, err := r.compileDependency(s, expr.Path, sqlast.AggNone, expr.Pos)

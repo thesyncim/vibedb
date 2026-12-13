@@ -196,6 +196,8 @@ func extScalarFuncName(s string) (string, bool) {
 			return "ts_rank", true
 		case equalFoldASCII(s, "ts_rank_cd"):
 			return "ts_rank_cd", true
+		case equalFoldASCII(s, "tsvector_to_array"):
+			return "tsvector_to_array", true
 		}
 	case 'u':
 		switch {

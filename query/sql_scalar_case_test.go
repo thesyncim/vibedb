@@ -782,7 +782,7 @@ func unsupportedCasePos(err *sqlast.FeatureNotSupportedError) int {
 }
 
 func TestSQLScalarCaseUnsupportedPredicateAndDerivedResolutionArePositioned(t *testing.T) {
-	source := `SELECT CASE WHEN name LIKE 'a%' THEN 1 ELSE 0 END FROM docs`
+	source := `SELECT CASE WHEN name ==> 'a' THEN 1 ELSE 0 END FROM docs`
 	_, err := PrepareStatement(source)
 	var unsupported *sqlast.FeatureNotSupportedError
 	if !errors.As(err, &unsupported) || unsupported.Pos != strings.Index(source, "name") {
@@ -1053,4 +1053,93 @@ func FuzzSQLScalarCaseNeverPanics(f *testing.F) {
 		var exec Exec
 		_, _ = statement.RunInto(&exec, FromSegment(mustSegment(t, `{}`)), []any{value, value, value})
 	})
+}
+
+// Searched CASE conditions accept the same path predicates as WHERE: LIKE,
+// NOT LIKE, ILIKE, POSIX regular expressions, IN lists, and their boolean
+// composition. An UNKNOWN condition is not true, so NULL codes fall through.
+func TestSQLScalarCaseSearchedLikeRegexAndInConditions(t *testing.T) {
+	segment := mustSegment(t,
+		`{"id":1,"code":"A_x","kind":"k1","body":"hello world"}`,
+		`{"id":2,"code":"B_y","kind":"k2","body":"foo"}`,
+		`{"id":3,"code":"Cz","kind":"k1","body":null}`,
+		`{"id":4,"code":null,"kind":"k3","body":"bar baz"}`,
+		`{"id":5,"code":"AAx","kind":"k2","body":"HELLO"}`,
+	)
+	statement, err := PrepareStatement(`SELECT id,
+		CASE WHEN code NOT LIKE 'A\_%' AND code NOT LIKE 'B\_%' THEN 0
+			WHEN code LIKE 'A\_%' THEN 1 ELSE 3 END AS tier,
+		CASE WHEN body ~* ? THEN 'ci' WHEN body ~ 'ba' THEN 're' WHEN body !~ 'o' THEN 'no' ELSE '-' END AS rx,
+		CASE WHEN code ILIKE 'a%' AND kind IN ('k1', 'k2') THEN 'a' WHEN kind NOT IN ('k1') THEN 'n' END AS kin
+		FROM docs ORDER BY tier, id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"3|0|\"-\"|null",
+		"5|0|\"ci\"|\"a\"",
+		"1|1|\"ci\"|\"a\"",
+		"2|3|\"-\"|\"n\"",
+		"4|3|\"re\"|\"n\"",
+	}
+	var exec Exec
+	var got []string
+	run := func() {
+		cursor, runErr := statement.RunInto(&exec, FromSegment(segment), []any{"HEL+O"})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+		got = got[:0]
+		for cursor.Next() {
+			if len(got) == len(want) {
+				t.Fatal("too many rows")
+			}
+			var row string
+			for col := 0; col < 4; col++ {
+				if col > 0 {
+					row += "|"
+				}
+				row += string(cursor.Cell(col).JSON())
+			}
+			got = append(got, row)
+		}
+	}
+	run()
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("rows =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	_, err = PrepareStatement(`SELECT CASE WHEN body ~ '(' THEN 1 END FROM docs`)
+	if err == nil || !strings.Contains(err.Error(), "invalid regex pattern") {
+		t.Fatalf("invalid literal regex in CASE = %v", err)
+	}
+}
+
+func TestSQLScalarCaseSearchedLikeRegexWarmZeroAlloc(t *testing.T) {
+	segment := mustSegment(t,
+		`{"code":"A_x","body":"hello world"}`,
+		`{"code":"B_y","body":"bar"}`,
+	)
+	statement, err := PrepareStatement(`SELECT
+		CASE WHEN code LIKE 'A\_%' AND body ~* ? THEN 1 WHEN body ~ 'ba' THEN 2 ELSE 0 END
+		FROM docs`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exec Exec
+	args := []any{"WORLD$"}
+	run := func() {
+		cursor, runErr := statement.RunInto(&exec, FromSegment(segment), args)
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+		if !cursor.Next() || string(cursor.Cell(0).JSON()) != "1" ||
+			!cursor.Next() || string(cursor.Cell(0).JSON()) != "2" || cursor.Next() {
+			t.Fatal("unexpected warmed LIKE/regex CASE result")
+		}
+	}
+	run()
+	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+		t.Fatalf("warmed LIKE/regex CASE allocated %.2f/run", allocs)
+	}
 }

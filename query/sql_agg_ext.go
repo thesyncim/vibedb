@@ -841,6 +841,8 @@ func prepareExtendedAggregateStatement(
 	parameterTypes []ParameterType,
 ) (*Statement, error) {
 	groupByScalars := tree.GroupByScalarExprs()
+	authored, visible := tree, len(tree.Columns)
+	tree = withHiddenExtAggOrderColumns(tree)
 	inputTree := *tree
 	inputTree.GroupBy = nil
 	inputTree.Extensions = nil
@@ -1091,41 +1093,31 @@ func prepareExtendedAggregateStatement(
 		collectHaving(ext.having)
 	}
 
-	// 3. Resolve ORDER BY terms against output columns.
-	for _, term := range tree.OrderBy {
-		colIdx := -1
-		if term.Output > 0 && term.Output <= len(ext.specs) {
-			colIdx = term.Output - 1
-		} else if term.Path != nil {
-			spec := term.Path.Spec()
-			for i, col := range tree.Columns {
-				if (col.Alias != "" && col.Alias == spec) ||
-					(col.Agg == sqlast.AggNone && col.Path != nil && col.Path.Spec() == spec) {
-					colIdx = i
-					break
-				}
+	// 3. Resolve ORDER BY terms against output columns (hidden ones included).
+	for i := range tree.OrderBy {
+		term := &tree.OrderBy[i]
+		colIdx := extAggOrderColumn(tree.Columns, term)
+		if colIdx < 0 {
+			pos := term.Pos
+			if term.Scalar != nil {
+				pos = term.Scalar.Pos
+			} else if term.Path != nil {
+				pos = term.Path.Pos
 			}
-		} else if term.Scalar != nil {
-			for i, col := range tree.Columns {
-				if col.Scalar != nil && sqlast.SameScalarExpr(col.Scalar, term.Scalar) {
-					colIdx = i
-					break
-				}
-			}
+			return nil, sqlast.NewFeatureNotSupportedError(src, pos,
+				"ORDER BY in a query grouped by computed expressions must name a SELECT-list output")
 		}
-		if colIdx >= 0 {
-			nullsFirst := term.Desc
-			if term.Nulls == sqlast.WindowNullsFirst {
-				nullsFirst = true
-			} else if term.Nulls == sqlast.WindowNullsLast {
-				nullsFirst = false
-			}
-			ext.orderBy = append(ext.orderBy, extAggOrderSpec{
-				colIdx:     colIdx,
-				desc:       term.Desc,
-				nullsFirst: nullsFirst,
-			})
+		nullsFirst := term.Desc
+		if term.Nulls == sqlast.WindowNullsFirst {
+			nullsFirst = true
+		} else if term.Nulls == sqlast.WindowNullsLast {
+			nullsFirst = false
 		}
+		ext.orderBy = append(ext.orderBy, extAggOrderSpec{
+			colIdx:     colIdx,
+			desc:       term.Desc,
+			nullsFirst: nullsFirst,
+		})
 	}
 
 	inputStmt, err := prepareTreeInCorrelationContext(
@@ -1138,11 +1130,11 @@ func prepareExtendedAggregateStatement(
 
 	s := &Statement{
 		text:            src,
-		tree:            tree,
+		tree:            authored,
 		params:          tree.Params,
 		paramBase:       argBase,
 		names:           ext.names,
-		outputs:         len(ext.names),
+		outputs:         visible,
 		requiresCatalog: inputStmt.RequiresCatalog(),
 		correlation:     inputStmt.correlation,
 		extAgg:          ext,
@@ -2362,4 +2354,99 @@ func compareExtAggOrderCells(a, b Cell, desc, nullsFirst bool) int {
 		return -c
 	}
 	return c
+}
+
+// sameAggregateOutput reports whether a plain aggregate sort key (no FILTER,
+// separator, or inner ORDER BY) computes the same value as an aggregate
+// output column.
+func sameAggregateOutput(col *sqlast.ResultColumn, key *sqlast.ScalarExpr) bool {
+	if key.Kind != sqlast.ScalarAggregate || len(key.Whens) != 0 || key.Value.Text != "" ||
+		col.Agg != key.Agg || col.Scalar != nil || col.Window != nil ||
+		col.AggDistinct != key.TypedConstant || col.AggFilter != nil ||
+		col.AggSeparator != "" || len(col.AggOrder) != 0 {
+		return false
+	}
+	if col.Path == nil || key.Path == nil {
+		return col.Path == nil && key.Path == nil
+	}
+	return col.Path.Spec() == key.Path.Spec() && col.Path.Source == key.Path.Source
+}
+
+// withHiddenExtAggOrderColumns appends a hidden output column for each ORDER
+// BY term that names no SELECT-list output (a GROUP BY key or an aggregate),
+// so the grouped rows sort by it; the statement exposes only the authored
+// outputs. The authored tree is not modified.
+func withHiddenExtAggOrderColumns(tree *sqlast.SelectStmt) *sqlast.SelectStmt {
+	var out *sqlast.SelectStmt
+	for i := range tree.OrderBy {
+		term := &tree.OrderBy[i]
+		if term.Output > 0 {
+			continue
+		}
+		columns := tree.Columns
+		if out != nil {
+			columns = out.Columns
+		}
+		if extAggOrderColumn(columns, term) >= 0 {
+			continue
+		}
+		var hidden sqlast.ResultColumn
+		switch {
+		case term.Path != nil:
+			hidden = sqlast.ResultColumn{Path: term.Path, Pos: term.Path.Pos}
+		case term.Scalar != nil && term.Scalar.Kind == sqlast.ScalarAggregate &&
+			len(term.Scalar.Whens) == 0 && term.Scalar.Value.Text == "":
+			hidden = sqlast.ResultColumn{
+				Agg: term.Scalar.Agg, Path: term.Scalar.Path,
+				AggDistinct: term.Scalar.TypedConstant, Pos: term.Scalar.Pos,
+			}
+		case term.Scalar != nil && term.Scalar.Kind == sqlast.ScalarPath && term.Scalar.Path != nil:
+			hidden = sqlast.ResultColumn{Path: term.Scalar.Path, Pos: term.Scalar.Pos}
+		case term.Scalar != nil:
+			hidden = sqlast.ResultColumn{Scalar: term.Scalar, Pos: term.Scalar.Pos}
+		default:
+			continue
+		}
+		if out == nil {
+			copied := *tree
+			copied.Columns = append([]sqlast.ResultColumn(nil), tree.Columns...)
+			out = &copied
+		}
+		out.Columns = append(out.Columns, hidden)
+	}
+	if out == nil {
+		return tree
+	}
+	return out
+}
+
+// extAggOrderColumn answers the output column an ORDER BY term sorts by, or -1.
+func extAggOrderColumn(columns []sqlast.ResultColumn, term *sqlast.OrderTerm) int {
+	if term.Output > 0 && term.Output <= len(columns) {
+		return term.Output - 1
+	}
+	if term.Path != nil {
+		spec := term.Path.Spec()
+		for i, col := range columns {
+			if (col.Alias != "" && col.Alias == spec) ||
+				(col.Agg == sqlast.AggNone && col.Path != nil && col.Path.Spec() == spec &&
+					col.Path.Source == term.Path.Source) {
+				return i
+			}
+		}
+		return -1
+	}
+	if term.Scalar != nil {
+		for i := range columns {
+			col := &columns[i]
+			if col.Scalar != nil && sqlast.SameScalarExpr(col.Scalar, term.Scalar) ||
+				sameAggregateOutput(col, term.Scalar) ||
+				term.Scalar.Kind == sqlast.ScalarPath && term.Scalar.Path != nil &&
+					col.Agg == sqlast.AggNone && col.Scalar == nil && col.Path != nil &&
+					col.Path.Spec() == term.Scalar.Path.Spec() && col.Path.Source == term.Scalar.Path.Source {
+				return i
+			}
+		}
+	}
+	return -1
 }

@@ -163,7 +163,7 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 					return 0, err
 				}
 			} else {
-				arm.condition, err = r.compileCasePredicate(s, authored.Predicate, false)
+				arm.condition, err = r.compileCasePredicate(s, authored.Predicate)
 				if err != nil {
 					return 0, err
 				}
@@ -569,7 +569,7 @@ func (r *statementScalar) probeCasePredicate(
 ) (err error) {
 	mark := r.caseCompileMark()
 	defer r.rewindCaseCompile(mark)
-	_, err = r.compileCasePredicate(s, expr, false)
+	_, err = r.compileCasePredicate(s, expr)
 	if err == nil {
 		r.recordCaseSemanticDependencies(mark.dependencies)
 	}
@@ -732,7 +732,7 @@ func (r *statementScalar) compileScalarPredicate(s *Statement, expr *sqlast.Scal
 		dependency: -1, caseIndex: -1, conditionalIndex: -1, skip: -1,
 		pos: expr.Pos,
 	})
-	predIdx, err := r.compileCasePredicate(s, pred, true)
+	predIdx, err := r.compileCasePredicate(s, pred)
 	if err != nil {
 		return 0, err
 	}
@@ -741,13 +741,17 @@ func (r *statementScalar) compileScalarPredicate(s *Statement, expr *sqlast.Scal
 	return root, nil
 }
 
-func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr, allowLike bool) (int32, error) {
+func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) (int32, error) {
 	if expr == nil {
 		return 0, fmt.Errorf("query: nil searched CASE predicate")
 	}
 	node := statementScalarPredicate{
 		kind: expr.Kind, op: expr.Op, left: -1, right: -1,
 		negated: expr.Negated, pos: expr.Pos,
+	}
+	if expr.Kind == sqlast.ExprExists {
+		// EXISTS (subquery) is a boolean scalar evaluated per row.
+		return r.compileCasePredicate(s, existsTruth(expr))
 	}
 	switch expr.Kind {
 	case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:
@@ -756,7 +760,7 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr, 
 			return 0, fmt.Errorf("query: malformed searched CASE boolean predicate")
 		}
 		for _, kid := range expr.Kids {
-			index, err := r.compileCasePredicate(s, kid, allowLike)
+			index, err := r.compileCasePredicate(s, kid)
 			if err != nil {
 				return 0, err
 			}
@@ -850,12 +854,6 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr, 
 		node.kids = append(node.kids, low, high)
 		node.end = int32(len(r.nodes))
 	case sqlast.ExprLike:
-		if !allowLike && expr.ScalarLeft == nil && expr.ScalarRight == nil {
-			return 0, sqlast.NewFeatureNotSupportedError(
-				s.text, expr.Pos,
-				"this searched CASE predicate is not executable yet; use boolean comparisons, IS NULL, AND, OR, or NOT",
-			)
-		}
 		node.start = int32(len(r.nodes))
 		var left int32
 		var err error
@@ -888,6 +886,28 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr, 
 		if expr.ScalarRight == nil && expr.Value.Kind == sqlast.OperandString {
 			if err := validateLikePattern(expr.Value.Text); err != nil {
 				return 0, fmt.Errorf("query: invalid LIKE pattern: %w", err)
+			}
+		}
+	case sqlast.ExprRegex:
+		node.start = int32(len(r.nodes))
+		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
+		if err != nil {
+			return 0, err
+		}
+		node.left = left
+		node.right = r.compileCaseOperand(expr.Value)
+		node.insensitive = expr.Insensitive
+		node.end = int32(len(r.nodes))
+		node.leftDom, node.rightDom = r.nodeDomain(node.left), r.nodeDomain(node.right)
+		if caseDomainsConflict(node.leftDom, caseDomainText) ||
+			caseDomainsConflict(node.rightDom, caseDomainText) {
+			return 0, sqlast.NewFeatureNotSupportedError(
+				s.text, expr.Pos, "regular-expression match requires string operands",
+			)
+		}
+		if expr.Value.Kind == sqlast.OperandString {
+			if _, err := cachedPGRegexp(expr.Value.Text, regexFlags(expr.Insensitive)); err != nil {
+				return 0, fmt.Errorf("query: invalid regex pattern: %w", err)
 			}
 		}
 	case sqlast.ExprContains:
@@ -935,7 +955,9 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr, 
 			if err != nil {
 				return 0, err
 			}
-			r.nodes[rhsIdx].arrayParam = true
+			// A literal or placeholder is bound once as an element list; a
+			// computed array (a function result) is read per row as JSON.
+			r.nodes[rhsIdx].arrayParam = r.nodes[rhsIdx].kind == statementScalarLiteral
 			node.right = rhsIdx
 		} else {
 			rhsIdx, err := r.compileDependency(s, expr.Path, sqlast.AggNone, expr.Pos)
@@ -1254,6 +1276,22 @@ func (r *statementScalar) evalCasePredicate(
 			return triFalse, fmt.Errorf("query: invalid LIKE pattern: %w", err)
 		} else {
 			value = boolTri(left.value.kind == kindString && likeMatch(right.value.sval, left.value.sval, node.insensitive))
+		}
+	case sqlast.ExprRegex:
+		right := r.values[node.right]
+		if left.value.kind == kindNull || right.value.kind == kindNull {
+			value = triUnknown
+		} else if right.value.kind != kindString {
+			return triFalse, &ScalarTypeError{
+				Pos: node.pos, Operation: "regular-expression pattern",
+				Left: valueTypeOfScalar(right.value), Right: TypeString,
+			}
+		} else {
+			re, err := cachedPGRegexp(right.value.sval, regexFlags(node.insensitive))
+			if err != nil {
+				return triFalse, fmt.Errorf("query: invalid regex pattern: %w", err)
+			}
+			value = boolTri(left.value.kind == kindString && re.MatchString(left.value.sval))
 		}
 	case sqlast.ExprContains:
 		var needleRaw []byte

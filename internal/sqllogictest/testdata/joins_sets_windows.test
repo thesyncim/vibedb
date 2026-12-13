@@ -281,3 +281,87 @@ ORDER BY grp, id
 4	A	30	4	4	3	20	NULL	80
 5	B	5	1	1	1	NULL	15	5
 6	B	15	2	2	2	5	NULL	20
+
+# A bare boolean-valued function or column ends a JOIN ... ON condition before
+# WHERE, the next JOIN, or the end of the FROM list.
+query ITT rowsort
+SELECT l.k, l.lv, r.rv
+FROM left_t l
+JOIN right_t r ON l.k = r.k AND starts_with(r.rv, 'R2') AND NOT starts_with(r.rv, 'R2b')
+WHERE l.id > 0
+----
+20	L2	R2a
+
+query ITT rowsort
+SELECT l.k, l.lv, r.rv
+FROM left_t l
+LEFT JOIN right_t r ON l.k = r.k AND starts_with(r.rv, 'R2b')
+JOIN right_t r2 ON r2.id = l.id AND starts_with(r2.rv, 'R')
+WHERE l.id < 4
+----
+10	L1	NULL
+20	L2	R2b
+30	L3	NULL
+
+# unnest over an array column is an implicitly LATERAL row source. NULL and
+# empty arrays produce no rows; LEFT JOIN LATERAL ... ON true keeps them.
+statement ok
+CREATE TABLE tagged (id INT PRIMARY KEY, tags TEXT[])
+
+statement ok
+INSERT INTO tagged (id, tags) VALUES (1, ARRAY['x', 'y', 'x']), (2, ARRAY[]::TEXT[]), (3, NULL), (4, ARRAY['z'])
+
+query TI
+SELECT t, count(*) FROM tagged, unnest(tagged.tags) AS t GROUP BY t ORDER BY count(*) DESC, t
+----
+x	2
+y	1
+z	1
+
+query IT
+SELECT tagged.id, t FROM tagged LEFT JOIN LATERAL unnest(tagged.tags) AS t ON true WHERE tagged.id > 1 ORDER BY tagged.id
+----
+2	NULL
+3	NULL
+4	z
+
+query ITI
+SELECT tagged.id, u.t, u.n FROM tagged CROSS JOIN LATERAL unnest(tagged.tags) WITH ORDINALITY AS u(t, n) WHERE tagged.id = 1 ORDER BY u.n
+----
+1	x	1
+1	y	2
+1	x	3
+
+query TI
+SELECT unnest(tags) AS t, count(*) AS n FROM tagged GROUP BY 1 ORDER BY n DESC, t LIMIT 1
+----
+x	2
+
+query II
+SELECT id, (SELECT count(*) FROM unnest(tagged.tags) AS u WHERE u <> 'y') FROM tagged ORDER BY id
+----
+1	2
+2	0
+3	0
+4	1
+
+# EXISTS (subquery) is a boolean value; a correlated EXISTS that is not an
+# equality semi-join runs once per outer row.
+query IT
+SELECT id, EXISTS (SELECT 1 FROM unnest(tagged.tags) AS u WHERE u = 'z') FROM tagged ORDER BY id
+----
+1	false
+2	false
+3	false
+4	true
+
+query T
+SELECT EXISTS (SELECT 1 FROM tagged WHERE id > 9) OR NOT EXISTS (SELECT 1 FROM tagged WHERE id = 2)
+----
+false
+
+query I
+SELECT id FROM tagged WHERE id = 2 OR EXISTS (SELECT 1 FROM unnest(tagged.tags) AS u WHERE u = 'y') ORDER BY id
+----
+1
+2
