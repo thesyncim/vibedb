@@ -8,6 +8,7 @@ import (
 	"math/bits"
 	"regexp"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -2672,6 +2673,9 @@ func (s *Statement) explainRelationJoins(analyze bool) []explainJoin {
 			item.AccessPath = "lateral-apply"
 		} else if j.operands[stage.index].fn != nil {
 			item.AccessPath = "function-apply"
+			// A SELECT-list unnest(...) item has an internal, unspellable
+			// alias; show the function name.
+			item.Collection = strings.TrimPrefix(collection, "\x00")
 		} else if algo == joinAlgoIndexNestedLoop || stage.algorithm == joinAlgoIndexNestedLoop {
 			item.AccessPath = joinAlgoIndexNestedLoop
 			item.Algorithm = joinAlgoIndexNestedLoop

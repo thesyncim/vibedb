@@ -154,6 +154,70 @@ func TestSQLUnnestSelectListSetReturningFunction(t *testing.T) {
 	}
 }
 
+// The hidden FROM item of a SELECT-list unnest(...) is unnameable: an input
+// column that shares the item's output alias still resolves to the authored
+// relation everywhere except where PostgreSQL consults output aliases.
+func TestSQLUnnestSelectListOutputDoesNotCaptureInputColumns(t *testing.T) {
+	docs := []string{
+		`{"id":1,"tag":"x","tags":["a","b"]}`,
+		`{"id":2,"tag":"y","tags":["x","c"]}`,
+		`{"id":3,"tag":"x","tags":["x"]}`,
+	}
+	cases := []struct {
+		name string
+		sql  string
+		want []string
+	}{
+		{
+			name: "WHERE reads the input column",
+			sql:  `SELECT unnest(tags) AS tag FROM docs WHERE tag = 'x' ORDER BY 1`,
+			want: []string{`"a"`, `"b"`, `"x"`},
+		},
+		{
+			name: "another SELECT item reads the input column",
+			sql:  `SELECT unnest(tags) AS tag, upper(tag) FROM docs WHERE id = 2 ORDER BY 1`,
+			want: []string{`"c"|"Y"`, `"x"|"Y"`},
+		},
+		{
+			name: "ORDER BY sees the output alias",
+			sql:  `SELECT id, unnest(tags) AS tag FROM docs ORDER BY tag DESC, id`,
+			want: []string{`2|"x"`, `3|"x"`, `2|"c"`, `1|"b"`, `1|"a"`},
+		},
+		{
+			name: "JOIN ON reads the authored relations",
+			sql:  `SELECT unnest(d.tags) AS tag, e.id FROM docs d JOIN docs e ON e.tag = d.tag AND e.id <> d.id ORDER BY 1, 2`,
+			want: []string{`"a"|3`, `"b"|3`, `"x"|1`},
+		},
+		{
+			name: "GROUP BY output alias with an input-column filter",
+			sql:  `SELECT unnest(tags) AS u, count(*) FROM docs WHERE tag = 'x' GROUP BY u ORDER BY u`,
+			want: []string{`"a"|1`, `"b"|1`, `"x"|1`},
+		},
+		{
+			name: "GROUP BY an input column beside the output",
+			sql:  `SELECT unnest(tags) AS u, tag FROM docs GROUP BY 1, tag ORDER BY 1, 2`,
+			want: []string{`"a"|"x"`, `"b"|"x"`, `"c"|"y"`, `"x"|"x"`, `"x"|"y"`},
+		},
+		{
+			name: "HAVING over the grouped output",
+			sql:  `SELECT unnest(tags) AS tag, count(*) FROM docs GROUP BY 1 HAVING count(*) >= 2`,
+			want: []string{`"x"|2`},
+		},
+		{
+			name: "the default output name is not a column",
+			sql:  `SELECT unnest(tags) FROM docs WHERE unnest = 'x'`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tableFunctionRows(t, tc.sql, nil, docs...)
+			if strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+				t.Fatalf("rows =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(tc.want, "\n"))
+			}
+		})
+	}
+}
+
 func TestSQLUnnestRejectsUnsupportedForms(t *testing.T) {
 	for _, tc := range []struct {
 		sql  string

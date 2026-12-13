@@ -1785,10 +1785,14 @@ func (p *Parser) parseSelectUnnestColumn(col ResultColumn) (ResultColumn, error)
 	if name == "" {
 		name = "unnest"
 	}
-	fn.Columns = []string{name}
+	// The hidden FROM item and its column carry a name no identifier can
+	// spell, so only this SELECT item reaches them: WHERE, GROUP BY, JOIN ON
+	// and other items resolve names against the authored FROM items, and
+	// ORDER BY / GROUP BY see the output only through its alias or ordinal.
+	fn.Columns = []string{selectSRFName}
 	path := p.paths.one()
 	segments := p.segs.allocDirty(1)
-	segments[0] = Segment{Key: name}
+	segments[0] = Segment{Key: selectSRFName}
 	*path = PathExpr{Segments: segments, Pos: pos}
 	p.selectSRF = &selectSRF{
 		fn: fn, path: path, column: len(p.columns), scope: scope, pos: pos,
@@ -1797,6 +1801,10 @@ func (p *Parser) parseSelectUnnestColumn(col ResultColumn) (ResultColumn, error)
 	col.Alias = name
 	return col, nil
 }
+
+// selectSRFName names the hidden FROM item of a SELECT-list unnest(...) and
+// its column. The NUL byte cannot appear in an identifier.
+const selectSRFName = "\x00unnest"
 
 func selectItemEnds(tok token) bool {
 	switch tok.kind {
@@ -1819,22 +1827,8 @@ func (p *Parser) appendSelectSRF() error {
 		join = JoinNone
 	}
 	limit := len(p.from)
-	alias := srf.fn.Columns[0]
-	for i := range p.from {
-		if p.from[i].Alias == alias {
-			// The output name only labels the column; the hidden FROM item
-			// must not shadow an authored range variable.
-			alias = "unnest"
-			if p.from[i].Alias == alias {
-				return newFeatureNotSupportedError(
-					p.lx.src, srf.pos,
-					"a SELECT-list unnest(...) needs an output name distinct from every FROM alias",
-				)
-			}
-		}
-	}
 	ref := TableRef{
-		Kind: RelationFunction, Function: srf.fn, Alias: alias,
+		Kind: RelationFunction, Function: srf.fn, Alias: selectSRFName,
 		Join: join, Pos: srf.pos,
 	}
 	if err := p.appendFromRef(ref); err != nil {
