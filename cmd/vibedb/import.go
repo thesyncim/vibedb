@@ -45,7 +45,7 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.IntVar(&maxBatchBytes, "batch-bytes", pgdump.DefaultMaxBatchBytes, "maximum COPY payload bytes committed per transaction")
 	fs.IntVar(&insertBatchRows, "insert-batch", pgdump.DefaultInsertBatchRows, "rows per multi-row INSERT statement during COPY")
 	fs.BoolVar(&skipUnsupported, "skip-unsupported", false, "skip unsupported statements (e.g. CREATE POLICY, CREATE TRIGGER) instead of failing")
-	fs.BoolVar(&bulk, "bulk", false, "embedded --db only: defer per-commit fsync for the whole import and fence every table once at the end; the database must be new, and an interrupted bulk import leaves a database that refuses to open")
+	fs.BoolVar(&bulk, "bulk", false, "embedded --db only: defer per-commit fsync for the whole import and fence every table once at the end; the database must be new, and an interrupted bulk import leaves a database that refuses to open; post-data statements other than PRIMARY KEY are replayed after the data, so the schema may be piped before the data")
 	fs.BoolVar(&showProgress, "progress", false, "periodically log live import progress to stderr")
 	fs.DurationVar(&progressInterval, "progress-interval", 5*time.Second, "interval between progress lines when --progress is set")
 	fs.BoolVar(&jsonOutput, "json", false, "output final import statistics as JSON")
@@ -119,6 +119,13 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			mb := float64(p.BytesRead) / (1024 * 1024)
 			mbps := mb / sec
 			rps := float64(p.RowsImported) / sec
+			if p.Phase == pgdump.PhasePostData {
+				fmt.Fprintf(stderr,
+					"[vibedb import] elapsed=%s phase=%s stmt=%d/%d rows=%d: %s\n",
+					p.Elapsed.Round(100*time.Millisecond), p.Phase, p.Replay, p.ReplayTotal, p.RowsImported, oneLine(p.Statement),
+				)
+				return
+			}
 			table := p.Table
 			if table == "" {
 				table = "(sql)"
@@ -156,6 +163,16 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	if bulk && stats.EarlyReplays > 0 {
+		fmt.Fprintf(stderr, "vibedb import: deferred post-data replayed early (%d time(s)) before: %s\n",
+			stats.EarlyReplays, oneLine(stats.EarlyReplayCause))
+	}
+	if bulk && stats.PrimaryKeyRewrites > 0 {
+		fmt.Fprintf(stderr, "vibedb import: %d table(s) were rewritten to add a primary key after their rows; "+
+			"pipe the schema (pg_dump --schema-only) before the data (--data-only) to load them under their key directly\n",
+			stats.PrimaryKeyRewrites)
+	}
+
 	if jsonOutput {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
@@ -176,6 +193,14 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if stats.SkippedStatements > 0 {
 		fmt.Fprintf(stdout, ", %d skipped", stats.SkippedStatements)
 	}
+	if stats.DeferredStatements > 0 {
+		fmt.Fprintf(stdout, ", %d post-data deferred", stats.DeferredStatements)
+	}
 	fmt.Fprintln(stdout, ")")
 	return 0
+}
+
+// oneLine collapses a statement snippet's whitespace runs to single spaces.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }

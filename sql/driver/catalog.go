@@ -425,9 +425,13 @@ type database struct {
 	tableDirFencePending bool
 	bulkLoad             bool // see beginBulkLoadLocked
 	bulkDeferred         []*durable.Collection
-	closed               bool
-	closedAtomic         atomic.Bool
-	closeDone            bool
+	// primaryKeyRewrites counts ALTER TABLE ADD PRIMARY KEY statements that
+	// rebuilt a populated table's storage under the new key; see
+	// (*conn).PrimaryKeyRewrites.
+	primaryKeyRewrites atomic.Uint64
+	closed             bool
+	closedAtomic       atomic.Bool
+	closeDone          bool
 	// txnLog is the caller-owned decision log for multi-table commits. Initial
 	// recovery opens the complete hidden+user collection set as one private
 	// phase before this handle becomes reachable.

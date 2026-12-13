@@ -209,6 +209,15 @@ func (c *conn) CopyBatchLimits() (maxRows int, maxBytes int) {
 	return store.MaxChunkDocuments, 16 << 20
 }
 
+// PrimaryKeyRewrites reports how many ALTER TABLE ADD PRIMARY KEY statements
+// have rebuilt a populated table's storage under the new key since the
+// database was opened. Adding a primary key to a table that holds no rows yet
+// only updates the catalog and is not counted. Streaming importers read it
+// through (*sql.Conn).Raw to report load orders that rewrite tables.
+func (c *conn) PrimaryKeyRewrites() uint64 {
+	return c.db.primaryKeyRewrites.Load()
+}
+
 // replaceTablePrimaryKeyLockedContext promotes a PK-less table (whose storage
 // key is syntheticRowIDPath) to a declared 1..4 column PRIMARY KEY, validating
 // NOT NULL and uniqueness across all existing rows and atomically rekeying the
@@ -474,6 +483,7 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 		return errors.Join(persistErr, oldAdoptErr, d.discardTableStorageLocked(name, candidate))
 	}
 	d.advanceLayoutEpochLocked()
+	d.primaryKeyRewrites.Add(1)
 	if persistErr != nil {
 		return persistErr
 	}

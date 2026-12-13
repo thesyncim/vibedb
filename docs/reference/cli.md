@@ -91,6 +91,78 @@ Independently of `--bulk`, the replacement table built by a post-data
 publication instead of once per 64-row batch, and duplicate keys are detected
 from the replacement's row count instead of an in-memory set of every key.
 
+#### Schema first, then data (`--bulk`)
+
+`pg_dump` writes primary keys in its post-data section, after the rows, so a
+dump loaded in its own order adds every primary key to a populated table and
+rewrites that table under the new key: a second full load. With `--bulk` the
+schema can be piped first instead:
+
+```sh
+{ pg_dump --schema-only --no-owner --no-privileges ...
+  pg_dump --data-only ...; } | vibedb import --bulk --db new.vdb -
+```
+
+In `--bulk` mode the importer treats post-data statements by kind:
+
+- `ALTER TABLE ... ADD [CONSTRAINT name] PRIMARY KEY` runs when it arrives. On
+  a table that holds no rows yet it only changes the catalog, so the rows then
+  load under their final key. On a populated table it is the same rewrite as
+  before.
+- Every other post-data statement is queued as text and replayed in its
+  original order after the last statement of the stream, before the final
+  durable fence: `CREATE [UNIQUE] INDEX`, `ADD CONSTRAINT` of a `UNIQUE`,
+  `FOREIGN KEY`, `EXCLUDE` or `CHECK`, `ALTER TABLE ... CLUSTER ON`,
+  `REPLICA IDENTITY`, `ENABLE`/`DISABLE ... TRIGGER`/`RULE`,
+  `ENABLE ROW LEVEL SECURITY`, `ALTER INDEX`, `CREATE [CONSTRAINT] TRIGGER`,
+  `CREATE RULE`, `CREATE POLICY`, `CREATE`/`ALTER STATISTICS`,
+  `CREATE`/`ALTER EVENT TRIGGER`, `CREATE`/`ALTER PUBLICATION` and
+  `SUBSCRIPTION`, `REFRESH MATERIALIZED VIEW`, and `COMMENT ON` or
+  `SECURITY LABEL ON` such objects. COPY therefore maintains no secondary index
+  and checks no deferred constraint, and a materialized view is refreshed over
+  the loaded rows.
+- Session settings (`SET`, `RESET`), `pg_dump`'s `SELECT pg_catalog.setval(...)`
+  and `set_config(...)` calls, `COPY`, plain `INSERT ... VALUES` with literal
+  values, and `GRANT`/`REVOKE`/`ALTER DEFAULT PRIVILEGES` run immediately.
+- Any other statement (for example `UPDATE`, `DELETE`, `INSERT ... ON CONFLICT`,
+  `INSERT ... SELECT`, another `SELECT`, `CALL`, `DO`, DDL) could observe a queued
+  index, constraint or trigger, so the queue is replayed before it runs and
+  the import reports `deferred post-data replayed early`. Later post-data
+  statements are queued again. Statements inside an explicit `BEGIN ... COMMIT`
+  are never deferred.
+
+The same rule serves `pg_dump`'s own order: there the queue simply replays at
+the end, so both orders build the same catalog, rows and indexes. A violated
+`UNIQUE` or `FOREIGN KEY` is reported when its statement replays, as
+`deferred post-data statement i of n`, after all rows were loaded; a duplicate
+primary key fails the `COPY` itself in the schema-first order.
+`--skip-unsupported` applies to replayed statements as to any other. The queue
+holds statement text only and is bounded at 64 MiB; a stream that exceeds it
+fails and must be imported in `pg_dump`'s own order. `--progress` prints one
+line per replayed statement (`phase=post-data stmt=i/n`) at most once per
+interval, and repeats the line of a statement still running, so a long index
+build stays visible. After a `--bulk` import that rewrote populated tables to
+add their primary keys, the command says how many. Without `--bulk` nothing is
+deferred.
+
+Measured on a real PG16 dump of one wide table (42,034 rows, about 9 KiB each,
+with a `tsvector` and a `vector(1024)` column, five secondary indexes) plus the
+1,616 parent rows its foreign key needs, and the schema's full post-data (188
+statements), one run each (two in `pg_dump` order) on the loaded machine
+described below (load average 60-100), so wall times are noisy:
+
+| Order | rows loaded (COPY done) | post-data replay starts | total wall | user CPU |
+|---|---|---|---|---|
+| `pg_dump` order, before this change | - | - | 242 s | 73.6 s |
+| `pg_dump` order | 45 s / 61 s | 76 s / 106 s | 353 s / 335 s | 75.0 s / 72.9 s |
+| schema first | 42 s | 47 s | 146 s | 61.5 s |
+| schema first, before this change | - | - | 425 s | 107.5 s |
+
+In `pg_dump` order the gap between the end of COPY and the replay is the
+primary-key rewrite of the loaded table; schema first it is gone. Before this
+change the schema-first order maintained every index during COPY. Most of the
+replay is the serial `hnsw` index build.
+
 Measurements below were taken on an Apple M4 Max (macOS, APFS) while the
 machine ran heavy unrelated work (load average 60-113 on 16 cores), so they are
 noisy and understate what an idle machine does; treat the ratios, not the
