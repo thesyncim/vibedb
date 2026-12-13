@@ -160,7 +160,9 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   `"$doc"`), `->`/`->>`, JSONB `?`/`?|`/`?&`/`jsonb_set`, `ARRAY[...]`/`ANY`/
   `ALL`/`UNNEST`, row-value comparisons.
 - **Expressions:** Exact decimal arithmetic (`+ - * / %`), `||`, `CAST`/
-  `::` (`TEXT`, `BOOL`, `NUMERIC`, `JSON`), `CASE` (≤1,024 arms per statement), `COALESCE`,
+  `::` (`TEXT`, `BOOL`, `NUMERIC`, `JSON`), `CASE` (≤1,024 arms per statement;
+  searched `WHEN` conditions accept comparisons, `IN`, `LIKE`/`ILIKE`, regex
+  `~`/`~*`/`!~`/`!~*`, and `AND`/`OR`/`NOT`), `COALESCE`,
   `GREATEST`, `LEAST`, `NULLIF`, `TIMESTAMP`/`NOW() + INTERVAL`.
 - **Aggregates:** `COUNT(*)`, `COUNT(path)`, `SUM`, `AVG`, `MIN`, `MAX` (with
   `DISTINCT` and `FILTER (WHERE ...)`), `STRING_AGG`, `ARRAY_AGG`, `JSON_AGG`/

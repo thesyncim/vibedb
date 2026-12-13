@@ -281,3 +281,24 @@ ORDER BY grp, id
 4	A	30	4	4	3	20	NULL	80
 5	B	5	1	1	1	NULL	15	5
 6	B	15	2	2	2	5	NULL	20
+
+# A bare boolean-valued function or column ends a JOIN ... ON condition before
+# WHERE, the next JOIN, or the end of the FROM list.
+query ITT rowsort
+SELECT l.k, l.lv, r.rv
+FROM left_t l
+JOIN right_t r ON l.k = r.k AND starts_with(r.rv, 'R2') AND NOT starts_with(r.rv, 'R2b')
+WHERE l.id > 0
+----
+20	L2	R2a
+
+query ITT rowsort
+SELECT l.k, l.lv, r.rv
+FROM left_t l
+LEFT JOIN right_t r ON l.k = r.k AND starts_with(r.rv, 'R2b')
+JOIN right_t r2 ON r2.id = l.id AND starts_with(r2.rv, 'R')
+WHERE l.id < 4
+----
+10	L1	NULL
+20	L2	R2b
+30	L3	NULL

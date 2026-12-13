@@ -3632,14 +3632,18 @@ func (p *Parser) parseTypedOperandAfterHead(
 }
 
 func predicateTruthTerminator(tok token) bool {
-	if tok.kind == tokEOF || tok.kind == tokSemicolon || tok.kind == tokRParen {
+	if tok.kind == tokEOF || tok.kind == tokSemicolon || tok.kind == tokRParen || tok.kind == tokComma {
 		return true
 	}
 	if tok.kind != tokIdent {
 		return false
 	}
 	switch tok.kw {
-	case kwAnd, kwOr, kwGroup, kwHaving, kwOrder, kwLimit, kwOffset, kwReturning, kwWindow, kwUnion, kwIntersect, kwExcept:
+	case kwAnd, kwOr, kwGroup, kwHaving, kwOrder, kwLimit, kwOffset, kwReturning, kwWindow, kwUnion, kwIntersect, kwExcept,
+		// A JOIN ... ON condition is followed by the next FROM item or clause.
+		kwWhere, kwJoin, kwLeft, kwRight, kwInner, kwFull, kwCross, kwNatural, kwFetch,
+		// A searched CASE condition is followed by THEN.
+		kwThen:
 		return true
 	}
 	return false
