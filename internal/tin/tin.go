@@ -68,8 +68,15 @@ type Index struct {
 	// pointer-free so the Go GC does not scan the vocabulary. Spellings are
 	// never pruned on Remove: a removed term keeps its spelling but its posting
 	// list is gone, so expansions over it simply match nothing.
+	//
+	// A new term is appended to spellIdx; its last spellTail entries are the
+	// terms learned since the table was last ordered, in arrival order.
+	// orderVocabulary merges them in under the write lock, and every reader
+	// of spellIdx takes its lock through rlockVocab or rlockSorted, so
+	// readers only ever see the table fully ordered.
 	dict       map[uint64]spellSpan
 	spellIdx   []spellEntry
+	spellTail  int
 	spellArena []byte
 	// maxSpell bounds fuzzy DP scratch; it only grows with the vocabulary.
 	maxSpell int
@@ -198,17 +205,29 @@ func (sc *queryScratch) dropRefs() {
 }
 
 // rlockSorted acquires a shared read lock on ix, ensuring all posting lists
-// are sorted. In steady state (ix.sorted == true, including all sealed
-// indexes) this takes only RLock with zero exclusive-lock contention.
+// are sorted and the vocabulary is ordered. In steady state (ix.sorted ==
+// true and no newly learned terms, including all sealed indexes) this takes
+// only RLock with zero exclusive-lock contention.
 func (ix *Index) rlockSorted() {
 	ix.mu.RLock()
-	if ix.sorted {
-		return
-	}
-	for !ix.sorted {
+	for !ix.sorted || ix.spellTail != 0 {
 		ix.mu.RUnlock()
 		ix.mu.Lock()
 		ix.ensureSorted()
+		ix.mu.Unlock()
+		ix.mu.RLock()
+	}
+}
+
+// rlockVocab acquires a shared read lock on ix, ensuring the vocabulary is
+// ordered. Query parsing expands patterns over the vocabulary without
+// reading a posting list's order, so it does not pay for the posting sort.
+func (ix *Index) rlockVocab() {
+	ix.mu.RLock()
+	for ix.spellTail != 0 {
+		ix.mu.RUnlock()
+		ix.mu.Lock()
+		ix.orderVocabulary()
 		ix.mu.Unlock()
 		ix.mu.RLock()
 	}
@@ -652,10 +671,11 @@ func (ix *Index) compactDocTermsLocked() {
 	ix.deadDocTerms = 0
 }
 
-// ensureSorted orders every posting list by document. Adds append in
-// document-id order only by luck, so the first Match or Score after a batch
-// of Adds pays one amortized sort.
+// ensureSorted orders every posting list by document and the vocabulary by
+// spelling. Adds append in document-id order only by luck, so the first
+// Match or Score after a batch of Adds pays one amortized sort.
 func (ix *Index) ensureSorted() {
+	ix.orderVocabulary()
 	if ix.sorted {
 		return
 	}

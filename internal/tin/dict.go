@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"regexp"
+	"slices"
 	"sort"
 	"unicode"
 	"unicode/utf8"
@@ -15,8 +16,13 @@ import (
 // shape, while evaluation over the expanded hashes stays steady-state.
 
 // learnLocked records hash's spelling on first sight into ix.spellArena with
-// zero string allocations and one sorted vocabulary insert. Steady-state
+// zero string allocations and one append to the vocabulary table. Steady-state
 // indexing (known terms) does neither.
+//
+// The new entry joins the table's unordered tail. Placing it at its ordered
+// slot here would move every later entry, which makes building a vocabulary
+// of n terms cost n*n/4 entry moves; orderVocabulary pays for the order once
+// per batch of new terms instead.
 func (ix *Index) learnLocked(hash uint64, spelling []byte) {
 	if _, ok := ix.dict[hash]; ok {
 		return
@@ -25,15 +31,49 @@ func (ix *Index) learnLocked(hash uint64, spelling []byte) {
 	length := uint32(len(spelling))
 	ix.spellArena = append(ix.spellArena, spelling...)
 	ix.dict[hash] = spellSpan{off: off, length: length}
-	at := sort.Search(len(ix.spellIdx), func(i int) bool {
-		e := ix.spellIdx[i]
-		return bytes.Compare(ix.spellArena[e.off:e.off+e.length], spelling) >= 0
-	})
-	ix.spellIdx = append(ix.spellIdx, spellEntry{})
-	copy(ix.spellIdx[at+1:], ix.spellIdx[at:])
-	ix.spellIdx[at] = spellEntry{off: off, length: length, hash: hash}
+	ix.spellIdx = append(ix.spellIdx, spellEntry{off: off, length: length, hash: hash})
+	ix.spellTail++
 	if len(spelling) > ix.maxSpell {
 		ix.maxSpell = len(spelling)
+	}
+}
+
+// orderVocabulary merges the terms learned since the table was last ordered
+// into spelling order. The caller holds the write lock. A term's hash is a
+// function of its spelling, so spellings are unique and the result is the
+// same table a sorted insert per term would have built.
+//
+// The tail sorts on its own and then merges backward into the ordered
+// prefix, so t new terms over a table of n cost O(t log t + n) rather than
+// a full sort. The merge's copy of the tail is released when it returns.
+func (ix *Index) orderVocabulary() {
+	tail := ix.spellTail
+	if tail == 0 {
+		return
+	}
+	ix.spellTail = 0
+	arena := ix.spellArena
+	less := func(a, b spellEntry) int {
+		return bytes.Compare(
+			arena[a.off:a.off+a.length], arena[b.off:b.off+b.length],
+		)
+	}
+	ordered := len(ix.spellIdx) - tail
+	fresh := ix.spellIdx[ordered:]
+	slices.SortFunc(fresh, less)
+	if ordered == 0 || less(ix.spellIdx[ordered-1], fresh[0]) < 0 {
+		return
+	}
+	pending := append([]spellEntry(nil), fresh...)
+	at, from := len(ix.spellIdx)-1, ordered-1
+	for next := tail - 1; next >= 0; at-- {
+		if from >= 0 && less(ix.spellIdx[from], pending[next]) > 0 {
+			ix.spellIdx[at] = ix.spellIdx[from]
+			from--
+			continue
+		}
+		ix.spellIdx[at] = pending[next]
+		next--
 	}
 }
 

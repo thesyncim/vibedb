@@ -121,9 +121,9 @@ func (ix *Index) ParseTINQLWithOverlay(input string, extra *Index) (Query, error
 	if extra == nil || extra.nDocs == 0 {
 		return ix.ParseTINQL(input)
 	}
-	ix.mu.RLock()
+	ix.rlockVocab()
 	defer ix.mu.RUnlock()
-	extra.mu.RLock()
+	extra.rlockVocab()
 	defer extra.mu.RUnlock()
 	return parseTINQLWithDict(&unionDict{base: ix, extra: extra}, input)
 }
@@ -134,7 +134,7 @@ func (sr *SealedReader) ParseTINQLWithOverlay(input string, extra *Index) (Query
 	if extra == nil || extra.nDocs == 0 {
 		return sr.ParseTINQL(input)
 	}
-	extra.mu.RLock()
+	extra.rlockVocab()
 	defer extra.mu.RUnlock()
 	return parseTINQLWithDict(&unionDict{base: sr, extra: extra}, input)
 }
@@ -145,7 +145,7 @@ func (l *Layered) ParseTINQLWithOverlay(input string, extra *Index) (Query, erro
 	if extra == nil || extra.nDocs == 0 {
 		return l.ParseTINQL(input)
 	}
-	extra.mu.RLock()
+	extra.rlockVocab()
 	defer extra.mu.RUnlock()
 	if l.plain() {
 		return parseTINQLWithDict(&unionDict{base: l.base, extra: extra}, input)
