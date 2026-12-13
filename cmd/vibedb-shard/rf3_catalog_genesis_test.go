@@ -506,12 +506,14 @@ func TestRF3CatalogGenesisRetryableTransientOutcomes(t *testing.T) {
 		// Transient local owner ingress backpressure during startup/freeze bursts.
 		raftservice.ErrIngressFull,
 		fmt.Errorf("RF3 catalog genesis: %w", raftservice.ErrIngressFull),
+		// Catalog publications kept moving the rows through every read attempt.
+		fmt.Errorf("existing catalog read: %w", gateway.ErrFrontendDrainRuntimeRowsUnsettled),
 	} {
 		if !rf3CatalogGenesisRetryable(err) {
 			t.Fatalf("transient error %v was not retryable", err)
 		}
 	}
-	for _, err := range []error{errRF3CatalogGenesis, context.Canceled, multiraft.ErrGroupNotFound} {
+	for _, err := range []error{errRF3CatalogGenesis, context.Canceled, multiraft.ErrGroupNotFound, gateway.ErrReplicatedCatalogConflict} {
 		if rf3CatalogGenesisRetryable(err) {
 			t.Fatalf("terminal error %v became retryable", err)
 		}

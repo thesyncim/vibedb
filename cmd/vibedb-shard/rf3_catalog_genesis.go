@@ -942,6 +942,7 @@ func rf3CatalogGenesisRetryable(err error) bool {
 		errors.Is(err, raftservice.ErrIngressFull) ||
 		errors.Is(err, raftservice.ErrOwnerClosed) ||
 		errors.Is(err, raftservice.ErrOutcomeUnknown) ||
+		errors.Is(err, gateway.ErrFrontendDrainRuntimeRowsUnsettled) ||
 		rf3CatalogGenesisFenceMoved(err)
 }
 

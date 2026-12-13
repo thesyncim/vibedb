@@ -150,7 +150,10 @@ func TestReadFrontendDrainRuntimeCutFromRowsRejectsFenceAndMissingServiceRows(t 
 		row := fixture.rows[string(encoded)]
 		row.Fence.MemberID++
 		fixture.rows[string(encoded)] = row
-		if _, err := ReadFrontendDrainRuntimeCutFromRows(context.Background(), fixture); !errors.Is(err, ErrReplicatedCatalogConflict) {
+		// A row served outside the probed route is a moved owner, not a verdict
+		// on committed catalog bytes.
+		_, err := ReadFrontendDrainRuntimeCutFromRows(context.Background(), fixture)
+		if !errors.Is(err, ErrFrontendDrainRuntimeRowsUnsettled) || errors.Is(err, ErrReplicatedCatalogConflict) {
 			t.Fatalf("wrong owner fence error=%v", err)
 		}
 	})
@@ -269,6 +272,44 @@ func TestReadFrontendDrainRuntimeCutFromRowsPublicationAfterHeadIsNotConflict(t 
 	if !reader.published || cut.Catalog == nil || cut.Catalog.Generation() != 6 ||
 		cut.CatalogHeadDigest != scalingDigest(head) {
 		t.Fatalf("published=%v cut catalog=%+v", reader.published, cut.Catalog)
+	}
+}
+
+// republishingRowsFixture commits a new catalog generation after every proof
+// read, so no attempt ever sees the head it read survive to its final check.
+type republishingRowsFixture struct {
+	*frontendDrainRuntimeRowsFixture
+	t          *testing.T
+	generation uint64
+}
+
+func (fixture *republishingRowsFixture) ReadFrontendDrainRuntimeRows(
+	ctx context.Context, keys []FrontendDrainRuntimeRowKey, dst []FrontendDrainRuntimeRow,
+) error {
+	err := fixture.frontendDrainRuntimeRowsFixture.ReadFrontendDrainRuntimeRows(ctx, keys, dst)
+	if err != nil || len(keys) != 3 {
+		return err
+	}
+	fixture.generation++
+	head, witness := frontendDrainRuntimeCatalogPublication(fixture.t, fixture.generation)
+	fixture.set(FrontendDrainRuntimeCatalogHeadRow, head)
+	fixture.set(FrontendDrainRuntimeCatalogWitnessRow, witness)
+	return nil
+}
+
+// Rows that keep moving through every bounded attempt are concurrent catalog
+// progress. Nothing was validated and found wrong, so the result must not be
+// a catalog conflict: RF3 catalog genesis treats a conflict as fatal.
+func TestReadFrontendDrainRuntimeCutFromRowsSustainedPublicationIsUnsettledNotConflict(t *testing.T) {
+	reader := &republishingRowsFixture{
+		frontendDrainRuntimeRowsFixture: newFrontendDrainRuntimeRowsFixture(t), t: t, generation: 5,
+	}
+	_, err := ReadFrontendDrainRuntimeCutFromRows(context.Background(), reader)
+	if !errors.Is(err, ErrFrontendDrainRuntimeRowsUnsettled) || errors.Is(err, ErrReplicatedCatalogConflict) {
+		t.Fatalf("sustained publication error=%v", err)
+	}
+	if reader.generation != 9 {
+		t.Fatalf("proof reads=%d, want four attempts", reader.generation-5)
 	}
 }
 

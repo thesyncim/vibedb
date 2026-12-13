@@ -162,6 +162,13 @@ type FrontendDrainRuntimeCutRowReader interface {
 
 var errFrontendDrainRuntimeRowsChanged = errors.New("gateway: canonical frontend drain source rows changed")
 
+// ErrFrontendDrainRuntimeRowsUnsettled reports that every bounded attempt of
+// ReadFrontendDrainRuntimeCutFromRows saw the canonical rows move underneath
+// it. That is concurrent catalog progress, not a judgment about committed
+// state: nothing was validated and found wrong, so it is never a catalog
+// conflict. A level-triggered caller reads again from a fresh probe.
+var ErrFrontendDrainRuntimeRowsUnsettled = errors.New("gateway: canonical frontend drain source rows did not settle")
+
 func servingFenceMatchesFrontendDrainRuntimeRoute(
 	row FrontendDrainRuntimeRow, route FrontendDrainRuntimeCatalogRoute,
 ) bool {
@@ -515,5 +522,5 @@ func ReadFrontendDrainRuntimeCutFromRows(
 	if lastRetry == "" {
 		lastRetry = "no coherent row epoch"
 	}
-	return FrontendDrainRuntimeCut{}, fmt.Errorf("canonical rows conflict after four attempts: %s: %w", lastRetry, ErrReplicatedCatalogConflict)
+	return FrontendDrainRuntimeCut{}, fmt.Errorf("canonical rows still moving after four attempts: %s: %w", lastRetry, ErrFrontendDrainRuntimeRowsUnsettled)
 }
