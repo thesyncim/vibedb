@@ -344,3 +344,24 @@ SELECT id, (SELECT count(*) FROM unnest(tagged.tags) AS u WHERE u <> 'y') FROM t
 2	0
 3	0
 4	1
+
+# EXISTS (subquery) is a boolean value; a correlated EXISTS that is not an
+# equality semi-join runs once per outer row.
+query IT
+SELECT id, EXISTS (SELECT 1 FROM unnest(tagged.tags) AS u WHERE u = 'z') FROM tagged ORDER BY id
+----
+1	false
+2	false
+3	false
+4	true
+
+query T
+SELECT EXISTS (SELECT 1 FROM tagged WHERE id > 9) OR NOT EXISTS (SELECT 1 FROM tagged WHERE id = 2)
+----
+false
+
+query I
+SELECT id FROM tagged WHERE id = 2 OR EXISTS (SELECT 1 FROM unnest(tagged.tags) AS u WHERE u = 'y') ORDER BY id
+----
+1
+2

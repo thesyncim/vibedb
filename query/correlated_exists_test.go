@@ -812,37 +812,41 @@ func TestCorrelatedExistsLeavesOrdinaryBuilderJoinPlanUnchanged(t *testing.T) {
 	}
 }
 
-func TestSQLCorrelatedExistsUnsupportedProofShapesArePositioned(t *testing.T) {
+// Shapes that are not a provable equality semi-join (EXISTS under OR, a
+// non-equality correlation) run per outer row as boolean scalar subqueries.
+func TestSQLCorrelatedExistsUnprovedShapesRunPerRow(t *testing.T) {
 	tests := []struct {
 		source string
-		at     string
+		want   []string
 	}{
 		{
-			`SELECT o.id FROM ce_outer o WHERE o.enabled = TRUE OR EXISTS (` +
-				`SELECT 1 FROM ce_inner i WHERE i.k = o.k)`,
-			"EXISTS",
+			`SELECT o.id FROM ce_outer o WHERE o.enabled = FALSE OR EXISTS (` +
+				`SELECT 1 FROM ce_inner i WHERE i.k = o.k) ORDER BY o.id`,
+			[]string{"decimal", "wide"},
 		},
 		{
 			`SELECT o.id FROM ce_outer o WHERE EXISTS (` +
-				`SELECT 1 FROM ce_inner i WHERE i.k > o.k)`,
-			"i.k",
+				`SELECT 1 FROM ce_inner i WHERE i.k > o.k) ORDER BY o.id`,
+			[]string{"decimal"},
 		},
 	}
+	db := correlatedExistsHeapDatabase(
+		t, correlatedExistsNumberOuterDocs, correlatedExistsNumberInnerDocs, false,
+	)
+	catalog := db.Snapshot()
 	for _, test := range tests {
-		_, err := PrepareStatement(test.source)
-		var unsupported *sqlast.FeatureNotSupportedError
-		if !errors.As(err, &unsupported) || unsupported.Pos != strings.Index(test.source, test.at) {
-			t.Fatalf("%s: error=%T %v position=%d want=%d",
-				test.source, err, err, unsupportedPosition(unsupported), strings.Index(test.source, test.at))
+		statement, err := PrepareStatement(test.source)
+		if err != nil {
+			t.Fatalf("%s: prepare: %v", test.source, err)
+		}
+		var exec Exec
+		got := correlatedStatementIDs(t, statement, FromDatabase(catalog, "ce_outer"), &exec)
+		exec.Release()
+		statement.Release()
+		if !slices.Equal(got, test.want) {
+			t.Fatalf("%s: ids = %v, want %v", test.source, got, test.want)
 		}
 	}
-}
-
-func unsupportedPosition(err *sqlast.FeatureNotSupportedError) int {
-	if err == nil {
-		return -1
-	}
-	return err.Pos
 }
 
 func TestSQLCorrelatedExistsWarmExecutionIsAllocationFree(t *testing.T) {

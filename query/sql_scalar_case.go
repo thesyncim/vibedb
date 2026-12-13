@@ -749,6 +749,10 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 		kind: expr.Kind, op: expr.Op, left: -1, right: -1,
 		negated: expr.Negated, pos: expr.Pos,
 	}
+	if expr.Kind == sqlast.ExprExists {
+		// EXISTS (subquery) is a boolean scalar evaluated per row.
+		return r.compileCasePredicate(s, existsTruth(expr))
+	}
 	switch expr.Kind {
 	case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:
 		if expr.Kind == sqlast.ExprNot && len(expr.Kids) != 1 ||

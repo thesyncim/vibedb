@@ -1510,6 +1510,7 @@ func (s *Statement) prepareSubqueries(argBase int) error {
 	if err := s.prepareDecorrelatedExists(); err != nil {
 		return err
 	}
+	s.lowerCorrelatedExists()
 	if err := s.collectSubqueries(s.tree.Where, argBase); err != nil {
 		return err
 	}

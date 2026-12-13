@@ -201,6 +201,9 @@ type Parser struct {
 	// funcArgScopes marks the pending paths read inside a FROM table
 	// function's arguments; they may see only the FROM items before it.
 	funcArgScopes []funcArgScope
+	// inSelectList is set while the SELECT list is parsed, before FROM is
+	// known: a subquery there must defer its path resolution.
+	inSelectList bool
 	// distinctOnAt is where the DISTINCT ON key list starts, awaiting the
 	// SELECT list; nil when absent.
 	distinctOnAt *distinctOnResume
@@ -688,6 +691,7 @@ func (p *Parser) reset(src string) {
 	p.funcArgScopes = p.funcArgScopes[:0]
 	p.selectSRF = nil
 	p.distinctOnAt = nil
+	p.inSelectList = false
 	p.returning = SelectStmt{}
 	p.selectExt.DistinctOn = p.selectExt.DistinctOn[:0]
 	p.selectExt.GroupByScalars = p.selectExt.GroupByScalars[:0]
@@ -734,7 +738,10 @@ type deferredSelectSubquery struct {
 	child  *Parser
 	sub    *SelectStmt
 	start  int
+	end    int
 	openAt int
+	// exists marks an EXISTS (...) operand, which may project any columns.
+	exists bool
 }
 
 type nestedParsers struct {
@@ -1155,6 +1162,13 @@ func (p *Parser) expectEnd() error {
 // --- SELECT list -----------------------------------------------------------
 
 func (p *Parser) parseResultColumns() error {
+	p.inSelectList = true
+	err := p.parseResultColumnList()
+	p.inSelectList = false
+	return err
+}
+
+func (p *Parser) parseResultColumnList() error {
 	for {
 		col, err := p.parseResultColumn()
 		if err != nil {
@@ -1281,7 +1295,7 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 	if _, _, known := scalarTypedStringHead(p.tok); known {
 		return p.parseTypedHeadResultColumn(col)
 	}
-	if p.scalarStarts(p.tok) {
+	if p.scalarStarts(p.tok) || p.atKeyword(kwExists) {
 		expr, err := p.parseScalarExpression(scalarSelect)
 		if err != nil {
 			return col, err
@@ -1616,7 +1630,9 @@ func typedConstantOutputName(expr *ScalarExpr) string {
 // when an EXISTS body has a physical FROM source. A FROM-less body must keep
 // its scalar literal so Statement can evaluate it over the synthetic unit row.
 func (p *Parser) discardExistsLiteralProjection() {
-	if !p.existsProjection {
+	// A bare whole-row path names one relation; a joined body keeps its
+	// literal projection.
+	if !p.existsProjection || len(p.out.From) != 1 {
 		return
 	}
 	for i := range p.out.Columns {

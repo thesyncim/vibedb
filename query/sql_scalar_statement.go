@@ -1056,6 +1056,9 @@ func exprEntirelyScalar(expr *sqlast.Expr) bool {
 }
 
 func (r *statementScalar) compilePredicate(s *Statement, expr *sqlast.Expr) (int32, error) {
+	if expr.Kind == sqlast.ExprExists {
+		return r.compilePredicate(s, existsTruth(expr))
+	}
 	node := statementScalarPredicate{kind: expr.Kind, op: expr.Op, left: -1, right: -1, negated: expr.Negated}
 	switch expr.Kind {
 	case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:

@@ -180,7 +180,13 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 - **Predicates & 3VL:** Comparisons, `IS [NOT] NULL`, `IS [NOT] MISSING`
   (absence only), `IS [NOT] DISTINCT FROM`, `IS [NOT] TRUE/FALSE`, `IN`,
   `BETWEEN`, `@>`, `LIKE`/`ILIKE`, `==>`, `SCORE()`, `EXISTS`, scalar
-  subqueries. Authored `x = NULL` is rejected.
+  subqueries. Authored `x = NULL` is rejected. `EXISTS (subquery)` is also a
+  boolean value (never NULL) in the select list, `CASE`, and under
+  `NOT`/`AND`/`OR`. A correlated `EXISTS` that is not a plain equality
+  semi-join (under `OR`, a non-equality correlation, a join or `unnest` in
+  either query) runs once per outer row. Correlated scalar or `EXISTS`
+  subqueries over `UNION`/`INTERSECT`/`EXCEPT`, and outer references more
+  than one level up, are refused.
 - **`DISTINCT`:** `SELECT DISTINCT` deduplicates computed outputs too, and
   with `GROUP BY`/`HAVING` it deduplicates the grouped output rows; its
   `ORDER BY` terms must appear in the select list. `DISTINCT ON (...)`

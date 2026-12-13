@@ -291,10 +291,19 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 	case p.atKeyword(kwExists):
 		pos := p.tok.pos
 		p.advance()
+		openPos := p.tok.pos
 		if err := p.expect(tokLParen, "'(' after EXISTS"); err != nil {
 			return nil, err
 		}
-		sub, err := p.parsePredicateSubquery(true)
+		var sub *SelectStmt
+		var err error
+		if p.inSelectList {
+			// A SELECT-list condition resolves its outer references once
+			// the FROM clause is known.
+			sub, err = p.parseDeferredSelectScalarSubquery(openPos, true)
+		} else {
+			sub, err = p.parsePredicateSubquery(true)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2768,7 +2777,7 @@ func (p *Parser) parseSubqueryScopedInternal(
 // stays exact across the whole statement, while path resolution and correlation
 // capture are finalized inside resolveDeferredSelectSubqueries once outer FROM
 // is populated.
-func (p *Parser) parseDeferredSelectScalarSubquery(openPos int) (*SelectStmt, error) {
+func (p *Parser) parseDeferredSelectScalarSubquery(openPos int, exists bool) (*SelectStmt, error) {
 	start := p.tok.pos
 	if p.nesting >= maxSubqueryDepth {
 		return nil, p.errfAt(start, "subqueries nest deeper than %d levels", maxSubqueryDepth)
@@ -2825,7 +2834,9 @@ func (p *Parser) parseDeferredSelectScalarSubquery(openPos int) (*SelectStmt, er
 		child:  child,
 		sub:    sub,
 		start:  start,
+		end:    end,
 		openAt: openPos,
+		exists: exists,
 	})
 	p.advance() // consume ')'
 	return sub, nil
@@ -2873,7 +2884,27 @@ func (p *Parser) resolveDeferredSelectSubqueries() error {
 			shiftSelectPositions(ds.sub, ds.start)
 			ds.sub.Correlation = p.finishCorrelationCapture(capture, false, false)
 		} else {
+			// A set operation resolves each operand while parsing, so it is
+			// parsed again now that the outer FROM scope is known; the first
+			// pass only fixed its syntax and placeholder count.
+			capture := p.beginPredicateCorrelation()
+			capture.pos = ds.start
+			paramBase, params := ds.sub.ParamBase, ds.sub.Params
+			if err := ds.child.parseSelectText(
+				ds.sub, p.lx.src[ds.start:ds.end], &p.activeCTEs,
+				&capture.scope, capture, p.nesting+1, ds.exists,
+			); err != nil {
+				return p.rebaseSubqueryError(err, ds.start)
+			}
+			if ds.sub.Params != params {
+				return p.errfAt(ds.start, "set subquery placeholder count changed on resolution")
+			}
+			ds.sub.ParamBase = paramBase
 			shiftSelectPositions(ds.sub, ds.start)
+			ds.sub.Correlation = p.finishCorrelationCapture(capture, false, false)
+		}
+		if ds.exists {
+			continue
 		}
 		if err := p.validateScalarSubqueryColumns(ds.sub, ds.openAt); err != nil {
 			return err

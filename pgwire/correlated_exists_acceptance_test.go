@@ -333,19 +333,19 @@ func TestPGWireCorrelatedExistsDroppedDependencyAndRefusalRecovery(t *testing.T)
 			extended bool
 		}{
 			{
-				name: "OR simple",
+				name: "OR over a set operation simple",
 				source: `/* préfix */ SELECT o.id FROM ce_wire_outer AS o ` +
 					`WHERE o.id = 'a_dup' OR EXISTS (` +
-					`SELECT 1 FROM ce_wire_inner AS i WHERE i.match_key = o.match_key)`,
-				marker: "EXISTS",
+					`SELECT i.id FROM ce_wire_inner AS i WHERE i.match_key = o.match_key ` +
+					`UNION SELECT n.id FROM ce_wire_outer AS n)`,
+				marker: "o.match_key",
 			},
 			{
-				name: "nested simple",
-				source: `/* préfix */ SELECT o.id FROM ce_wire_outer AS o WHERE EXISTS (` +
-					`SELECT 1 FROM ce_wire_inner AS i WHERE i.match_key = o.match_key AND EXISTS (` +
-					`SELECT 1 FROM ce_wire_outer AS n WHERE n.id = i.id))`,
-				marker: "EXISTS",
-				last:   true,
+				name: "select-list set operation simple",
+				source: `/* préfix */ SELECT o.id, EXISTS (` +
+					`SELECT i.id FROM ce_wire_inner AS i WHERE i.match_key = o.match_key ` +
+					`UNION ALL SELECT n.id FROM ce_wire_outer AS n) FROM ce_wire_outer AS o`,
+				marker: "o.match_key",
 			},
 			{
 				name: "JOIN ON extended",
@@ -394,14 +394,15 @@ func TestPGWireCorrelatedExistsDroppedDependencyAndRefusalRecovery(t *testing.T)
 		begin := c.query("BEGIN")
 		requireCorrelatedExistsWireCycle(t, c, begin, statusInTx)
 		unsupported := `/* préfix */ SELECT o.id FROM ce_wire_outer AS o WHERE o.enabled = TRUE OR EXISTS (` +
-			`SELECT 1 FROM ce_wire_inner AS i WHERE i.match_key = o.match_key)`
+			`SELECT i.id FROM ce_wire_inner AS i WHERE i.match_key = o.match_key ` +
+			`UNION SELECT n.id FROM ce_wire_outer AS n)`
 		c.send(msgParse, parseMsg("unsupported-in-transaction", unsupported))
 		c.send(msgSync, nil)
 		failure := c.until(msgReadyForQuery)
 		fields := requireCorrelatedExistsWireFailure(
 			t, failure, sqlstateFeatureNotSupported, statusFailedT,
 		)
-		bytePosition := strings.Index(unsupported, "EXISTS")
+		bytePosition := strings.Index(unsupported, "o.match_key")
 		wantPosition := utf8.RuneCountInString(unsupported[:bytePosition]) + 1
 		if fields['P'] != strconv.Itoa(wantPosition) {
 			t.Fatalf("failed-transaction position = %q, want %d", fields['P'], wantPosition)

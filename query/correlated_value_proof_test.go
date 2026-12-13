@@ -347,18 +347,6 @@ func TestCorrelatedValueProofRefusalsAreTypedAndPositioned(t *testing.T) {
 			"i.k >",
 		},
 		{
-			"captured projection is not a key",
-			`SELECT o.id FROM outer_docs o WHERE EXISTS (` +
-				`SELECT o.secret FROM inner_docs i WHERE i.k = o.k)`,
-			"o.secret",
-		},
-		{
-			"local path residual",
-			`SELECT o.id FROM outer_docs o WHERE EXISTS (` +
-				`SELECT 1 FROM inner_docs i WHERE i.k = o.k AND i.a = i.b)`,
-			"i.a =",
-		},
-		{
 			"multiple value projections",
 			`SELECT o.id FROM outer_docs o WHERE o.v IN (` +
 				`SELECT i.v, i.other FROM inner_docs i WHERE i.k = o.k)`,
@@ -371,56 +359,16 @@ func TestCorrelatedValueProofRefusalsAreTypedAndPositioned(t *testing.T) {
 			"i.v +",
 		},
 		{
-			"aggregate projection",
-			`SELECT o.id FROM outer_docs o WHERE EXISTS (` +
-				`SELECT COUNT(*) FROM inner_docs i WHERE i.k = o.k)`,
-			"COUNT",
-		},
-		{
-			"child join",
-			`SELECT o.id FROM outer_docs o WHERE EXISTS (` +
-				`SELECT i.v FROM inner_docs i JOIN tags t ON i.tag = t.id ` +
-				`WHERE i.k = o.k)`,
-			"tags",
-		},
-		{
-			"child CTE",
-			`SELECT o.id FROM outer_docs o WHERE EXISTS (` +
-				`WITH seed AS (SELECT i.v FROM inner_docs i) ` +
-				`SELECT s.v FROM seed s WHERE s.v = o.v)`,
-			"WITH",
-		},
-		{
-			"child set expression",
-			`SELECT o.id FROM outer_docs o WHERE EXISTS ((` +
-				`SELECT i.v FROM inner_docs i WHERE i.k = o.k) UNION ALL ` +
-				`SELECT a.v FROM archive_docs a)`,
-			"(SELECT i.v",
-		},
-		{
 			"child distinct",
 			`SELECT o.id FROM outer_docs o WHERE o.v IN (` +
 				`SELECT DISTINCT i.v FROM inner_docs i WHERE i.k = o.k)`,
 			"i.v FROM",
 		},
 		{
-			"child grouping",
-			`SELECT o.id FROM outer_docs o WHERE EXISTS (` +
-				`SELECT i.v FROM inner_docs i WHERE i.k = o.k GROUP BY i.v)`,
-			"i.v)",
-		},
-		{
 			"child ordering",
 			`SELECT o.id FROM outer_docs o WHERE o.v IN (` +
 				`SELECT i.v FROM inner_docs i WHERE i.k = o.k ORDER BY i.v)`,
 			"i.v)",
-		},
-		{
-			"child window",
-			`SELECT o.id FROM outer_docs o WHERE EXISTS (` +
-				`SELECT ROW_NUMBER() OVER (ORDER BY i.v) FROM inner_docs i ` +
-				`WHERE i.k = o.k)`,
-			"ROW_NUMBER",
 		},
 		{
 			"child limit",
@@ -433,19 +381,6 @@ func TestCorrelatedValueProofRefusalsAreTypedAndPositioned(t *testing.T) {
 			`SELECT o.id FROM outer_docs o WHERE o.v IN (` +
 				`SELECT i.v FROM inner_docs i WHERE i.k = o.k OFFSET 2)`,
 			"2)",
-		},
-		{
-			"nested predicate subquery",
-			`SELECT o.id FROM outer_docs o WHERE EXISTS (` +
-				`SELECT i.v FROM inner_docs i WHERE i.k = o.k AND EXISTS (` +
-				`SELECT x.v FROM deep_docs x WHERE x.v = o.v))`,
-			"EXISTS (SELECT x",
-		},
-		{
-			"outer is a join pipeline",
-			`SELECT o.id FROM outer_docs o JOIN peers p ON o.id = p.id WHERE EXISTS (` +
-				`SELECT i.v FROM inner_docs i WHERE i.k = o.k)`,
-			"EXISTS",
 		},
 	}
 	for _, test := range tests {
