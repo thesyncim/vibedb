@@ -79,7 +79,7 @@ func featureProbes() []featureProbe {
 		{"table_function_in_from", `SELECT q::text FROM websearch_to_tsquery('portuguese', 'contrato') AS q`},
 		{"comma_join_table_function", `SELECT count(*) FROM unnest(ARRAY['a']) AS t, websearch_to_tsquery('portuguese', 'contrato') AS q`},
 		{"lateral_unnest_column", `SELECT count(*) FROM (SELECT ARRAY['a','b']::text[] AS d) AS c, unnest(c.d) AS e`},
-		{"text_order_collation", `SELECT string_agg(x, ',' ORDER BY x) FROM unnest(ARRAY['Ave', 'Açores', 'Angra', '3/21', '321/1']) AS x`},
+		{"text_order_collation", `SELECT string_agg(x, ',' ORDER BY x) FROM unnest(ARRAY['Azz', 'Açz', 'Abz', 'a-c', 'ab']) AS x`},
 		{"text_param_numeric_looking", `SELECT count(*) FROM unnest(ARRAY['9.76', 'abc']) AS x WHERE x = $1`},
 		{"vector_null_order", `SELECT string_agg(coalesce(i::text, 'null'), ',' ORDER BY v <=> '[1,0]'::vector) FROM (SELECT 1 AS i, '[1,0]'::vector AS v UNION ALL SELECT 2, NULL::vector UNION ALL SELECT 3, '[0,1]'::vector) AS t`},
 		{"vector_cosine", `SELECT round(('[1,0,0]'::vector <=> '[0,1,0]'::vector)::numeric, 4)`},
