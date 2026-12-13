@@ -2607,6 +2607,17 @@ func (c *PageCache) DirtyReservedBytes() uint64 {
 	return dirty
 }
 
+// DirtyWindow reports the frame-arena bytes held by dirty pages and the arena
+// capacity they are drawn from, read together under one lock.
+func (c *PageCache) DirtyWindow() (dirty, capacity uint64) {
+	if c == nil {
+		return 0, 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dirtyReservedBytes, uint64(len(c.frames)) * uint64(c.options.PageSize)
+}
+
 // Close stops admission and prefetch, then releases the fixed arena. If a
 // caller still owns a lease, Close returns ErrPageCachePinned without releasing
 // the arena; release those leases and call Close again.

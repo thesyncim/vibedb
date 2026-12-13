@@ -636,6 +636,15 @@ func (c *Collection) ensureSyncJournalMutationRoomLocked(
 	if !c.syncJournalLane() {
 		return false, nil
 	}
+	if c.journalBypass {
+		// No record to make room for; keep the bypassed lane's fold cadence
+		// with this mutation's leaf image and out-of-line pages as the need.
+		need := c.cache.ReservationBytes(storeio.CommonPrimaryLeafWideBytes)
+		if valueLen > c.options.InlineValueBytes {
+			need += uint64(valueLen) + uint64(c.options.MaxPageSize)
+		}
+		return c.ensureBypassedFoldHeadroomLocked(need, true)
+	}
 	valueBytes := max(c.options.InlineValueBytes, valueLen)
 	if c.journal.Fits(c.options.MaxKeyBytes, valueBytes) {
 		return false, nil

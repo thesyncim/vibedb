@@ -95,9 +95,21 @@ func TestBulkLoadDefersBarriersUntilEnd(t *testing.T) {
 		t.Fatal("table published during bulk load is not deferred")
 	}
 	base := bulkBarriers(pkless)
+	baseRecords := pkless.Stats().JournalStrictRecords
 	insertBulkRows(t, db, "items", 64, 3000)
 	if got := bulkBarriers(pkless) - base; got != 0 {
 		t.Fatalf("bulk COPY-sized load issued %d barriers", got)
+	}
+	if got := pkless.Stats().JournalStrictRecords - baseRecords; got != 0 {
+		t.Fatalf("bulk COPY-sized load appended %d recovery records", got)
+	}
+	// A checkpoint inside the load, as cache pressure forces in a large one,
+	// writes the rows without a barrier.
+	if err := pkless.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got := bulkBarriers(pkless) - base; got != 0 {
+		t.Fatalf("checkpoint inside the bulk load issued %d barriers", got)
 	}
 	if pkless.DeferredSyncsSkipped() == 0 {
 		t.Fatal("no barrier was deferred")

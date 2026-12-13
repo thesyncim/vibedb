@@ -347,6 +347,10 @@ type Collection struct {
 	// records through the ordinary mutation path: those records are already
 	// durable, and the recycle that follows replay discards them regardless.
 	journalReplaying bool
+	// journalBypass is set by DeferSyncs and cleared by ResumeSyncs, both under
+	// c.writer. While it is set the journal-backed synchronous lane appends no
+	// recovery record and reserves no journal room; see journalBypassed.
+	journalBypass bool
 	// primaryUniqueReplayValidated is a record-local Open-only certificate: the
 	// complete final image of one oversized atomic journal batch has already
 	// passed unique validation. Its sequential point applications still maintain
