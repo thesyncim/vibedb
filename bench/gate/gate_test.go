@@ -38,6 +38,41 @@ func TestParseBenchmarksReadsAllocsAndBytesPastCustomMetrics(t *testing.T) {
 	}
 }
 
+// A benchmark measured several times is judged on its smallest counts: one
+// stray runtime allocation inside a timed section must not read as a
+// regression, and a real one shows in every measurement.
+func TestParseBenchmarksKeepsTheSmallestOfRepeatedMeasurements(t *testing.T) {
+	const repeated = `BenchmarkWarmRead-4   	      20	   1200 ns/op	       6 B/op	       0 allocs/op
+BenchmarkWarmRead-4   	      20	   1100 ns/op	       0 B/op	       0 allocs/op
+BenchmarkWarmRead-4   	      20	   1300 ns/op	      48 B/op	       1 allocs/op
+BenchmarkRegressed-4  	      20	   1200 ns/op	     112 B/op	       2 allocs/op
+BenchmarkRegressed-4  	      20	   1100 ns/op	      96 B/op	       3 allocs/op
+BenchmarkRegressed-4  	      20	   1300 ns/op	     118 B/op	       2 allocs/op
+`
+	got, err := parseBenchmarks(repeated)
+	if err != nil {
+		t.Fatalf("parseBenchmarks: %v", err)
+	}
+	if warm := got["BenchmarkWarmRead"]; len(got) != 2 || warm.allocs != 0 || warm.bytes != 0 {
+		t.Fatalf("WarmRead = %+v of %d benchmarks, want 0 allocs / 0 B", warm, len(got))
+	}
+	// Each metric takes its own minimum; they need not come from one line.
+	if regressed := got["BenchmarkRegressed"]; regressed.allocs != 2 || regressed.bytes != 96 {
+		t.Fatalf("Regressed = %+v, want 2 allocs / 96 B", regressed)
+	}
+	// A regression present in every measurement still fails the gate.
+	bench := []curatedBench{{name: "BenchmarkRegressed", policy: metricPolicy{gateAllocs: true, gateBytes: true}}}
+	base := map[string]result{"BenchmarkRegressed": {name: "BenchmarkRegressed"}}
+	if verdict := compare(bench, base, got); !regressed(verdict) {
+		t.Fatalf("a regression in every measurement passed: %+v", verdict)
+	}
+	bench[0].name = "BenchmarkWarmRead"
+	base = map[string]result{"BenchmarkWarmRead": {name: "BenchmarkWarmRead"}}
+	if verdict := compare(bench, base, got); regressed(verdict) {
+		t.Fatalf("one noisy measurement failed the gate: %+v", verdict)
+	}
+}
+
 func TestParseBenchmarksFailsClosedWithoutBenchmem(t *testing.T) {
 	// A benchmark line missing B/op and allocs/op (no -benchmem) must be an
 	// error, not a silently dropped row.
