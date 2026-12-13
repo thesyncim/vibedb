@@ -630,8 +630,10 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		}
 		// A failed write may have left partial bytes on the TCP stream.
 		c.fail(writeErr)
-		if ctx.Err() != nil && isMuxWriteTimeoutError(writeErr) {
-			return false, 0, 0, wrapMuxTransportError(request, errors.Join(context.Cause(ctx), writeErr))
+		if isMuxWriteTimeoutError(writeErr) {
+			if cause := muxCallerExpiry(ctx); cause != nil {
+				return false, 0, 0, wrapMuxTransportError(request, errors.Join(cause, writeErr))
+			}
 		}
 		return false, 0, 0, wrapMuxTransportError(request, writeErr)
 	}

@@ -300,6 +300,9 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 		report.FinishedAt = time.Now().UTC()
 		report.ElapsedMS = time.Since(started).Milliseconds()
 		report.FailureReasons = append(report.FailureReasons, "baseline invariant failed: "+initialCheck.Summary)
+		if initialCheck.Unobserved {
+			return report, fmt.Errorf("%w: baseline: %s", ErrSoakRecoveryTimeout, initialCheck.Summary)
+		}
 		return report, fmt.Errorf("%w: baseline: %s", ErrSoakInvariantViolation, initialCheck.Summary)
 	}
 
@@ -497,8 +500,10 @@ func (r *SoakRunner) Run(ctx context.Context) (*SoakReport, error) {
 	report.Passed = len(report.FailureReasons) == 0
 	var retErr error
 	if !report.Passed {
-		if !finalCheck.Passed || hasInvariantFailure(report.InvariantChecks) {
+		if hasInvariantFailure(report.InvariantChecks) {
 			retErr = fmt.Errorf("%w: %s", ErrSoakInvariantViolation, report.FailureReasons[0])
+		} else if hasUnobservedInvariant(report.InvariantChecks) {
+			retErr = fmt.Errorf("%w: %s", ErrSoakRecoveryTimeout, report.FailureReasons[0])
 		} else if !leakEval.Passed {
 			retErr = fmt.Errorf("%w: %s", ErrSoakLeakDetected, report.FailureReasons[0])
 		} else if !diskEval.Passed {
@@ -533,9 +538,21 @@ func cloneRangeMap(src map[string]int) map[string]int {
 	return out
 }
 
+// hasInvariantFailure reports an observed snapshot that violated an invariant.
 func hasInvariantFailure(checks []InvariantResult) bool {
 	for i := range checks {
-		if !checks[i].Passed {
+		if !checks[i].Passed && !checks[i].Unobserved {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnobservedInvariant reports a check that could not observe the cluster
+// within its recovery budget.
+func hasUnobservedInvariant(checks []InvariantResult) bool {
+	for i := range checks {
+		if checks[i].Unobserved {
 			return true
 		}
 	}

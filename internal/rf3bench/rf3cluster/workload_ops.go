@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rf3bench"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -443,27 +444,63 @@ func (c *Cluster) SnapshotTotals(ctx context.Context) (rf3bench.ConsistencySnaps
 	}, nil
 }
 
+// openRangeLeaderSnapshot pins one linearizable snapshot of r from its current
+// leader. Leadership can move between resolving the leader and serving the
+// ReadIndex barrier (chaos transfers and crashes run concurrently). A definite
+// leadership refusal means the barrier was never served and nothing was
+// observed, so the snapshot is re-addressed to the successor leadership: a
+// leader confirmed in term T that refuses can only be succeeded in a term
+// greater than T, which is the barrier waited on before reissuing. ctx bounds
+// the whole observation; expiry is returned to the caller.
 func (c *Cluster) openRangeLeaderSnapshot(ctx context.Context, r *rangeInfo) (*raftservice.LinearizableSnapshotCut, uint64, error) {
-	leaderIdx, err := c.waitRangeLeader(ctx, r.groupKey, 0)
-	if err != nil {
-		return nil, 0, err
+	var minTerm uint64
+	for {
+		leaderIdx, err := c.waitRangeLeader(ctx, r.groupKey, minTerm)
+		if err != nil {
+			return nil, 0, err
+		}
+		owners := c.nodeOwners(leaderIdx)
+		if owners == nil {
+			// Crashed after waitRangeLeader confirmed it; that wait only
+			// confirms a leader on a live node.
+			continue
+		}
+		state, err := owners.Probe(ctx, r.groupKey)
+		if err != nil {
+			if errors.Is(err, raftservice.ErrOwnerClosed) {
+				continue
+			}
+			return nil, 0, err
+		}
+		if state.Status.LeaderID != state.Status.MemberID {
+			// Leadership already moved; the successor is known to this
+			// member's term, so wait for a confirmed leader there.
+			minTerm = max(minTerm, state.Status.Term)
+			continue
+		}
+		cut, err := owners.ReadLinearizableSnapshot(ctx, raftservice.LinearizableSnapshotRequest{
+			Fence:      state.Fence(),
+			Capability: serviceauthz.CapabilityBackup,
+		})
+		if err == nil {
+			return cut, uint64(leaderIdx + 1), nil
+		}
+		if !isSnapshotLeadershipRefusal(err) {
+			return nil, 0, err
+		}
+		minTerm = max(minTerm, state.Status.Term+1)
 	}
-	owners := c.nodeOwners(leaderIdx)
-	if owners == nil {
-		return nil, 0, fmt.Errorf("leader node %d unavailable", leaderIdx+1)
-	}
-	state, err := owners.Probe(ctx, r.groupKey)
-	if err != nil {
-		return nil, 0, err
-	}
-	cut, err := owners.ReadLinearizableSnapshot(ctx, raftservice.LinearizableSnapshotRequest{
-		Fence:      state.Fence(),
-		Capability: serviceauthz.CapabilityBackup,
-	})
-	if err != nil {
-		return nil, 0, err
-	}
-	return cut, uint64(leaderIdx + 1), nil
+}
+
+// isSnapshotLeadershipRefusal reports a linearizable snapshot read refused
+// because the fenced leadership (term and incarnation) is no longer current.
+// Snapshot reads run under cutoverMu, so no split can change the allocation
+// behind the fence.
+func isSnapshotLeadershipRefusal(err error) bool {
+	return errors.Is(err, raftmodel.ErrNotLeader) ||
+		errors.Is(err, raftmodel.ErrReadLeadershipLost) ||
+		errors.Is(err, raftservice.ErrServingFence) ||
+		errors.Is(err, raftservice.ErrOwnerClosed)
 }
 
 func routeTableStringPK(snap *gateway.Snapshot, table, pk string) (uint64, error) {

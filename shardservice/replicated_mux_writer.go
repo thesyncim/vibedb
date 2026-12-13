@@ -504,6 +504,24 @@ func isMuxWriteTimeoutError(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+// muxCallerExpiry reports why the caller's context no longer admits the
+// write: its cause once done, or context.DeadlineExceeded once its deadline
+// instant has passed. The flusher installs the caller's deadline as the conn
+// write deadline, so the conn deadline and the context timer name the same
+// instant but fire on independent timers; the conn can report
+// os.ErrDeadlineExceeded before the context timer has run. Classifying by the
+// deadline instant rather than by ctx.Err() makes the result independent of
+// which timer the scheduler runs first.
+func muxCallerExpiry(ctx context.Context) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if dl, ok := ctx.Deadline(); ok && !time.Now().Before(dl) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 func writeFullNetConn(conn net.Conn, buf []byte) error {
 	for len(buf) > 0 {
 		n, err := conn.Write(buf)

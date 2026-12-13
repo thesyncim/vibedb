@@ -102,7 +102,11 @@ type InvariantResult struct {
 	ZeroLostCommits    bool   `json:"zero_lost_commits"`
 	ZeroPhantomCommits bool   `json:"zero_phantom_commits"`
 	Passed             bool   `json:"passed"`
-	Summary            string `json:"summary"`
+	// Unobserved marks a check that could not read the cluster within its
+	// recovery budget. It fails the soak as a liveness failure, never as a
+	// data or conservation violation, which only an observed snapshot can show.
+	Unobserved bool   `json:"unobserved"`
+	Summary    string `json:"summary"`
 }
 
 // invariantCheckScratch retains bounded reusable maps and slices across periodic
@@ -578,7 +582,8 @@ func (r *SoakRunner) runInvariantCheck(
 			ActiveRanges:    r.cluster.RangeCount(),
 			ExpectedBalance: r.config.ExpectedTotalBalance(),
 			Passed:          false,
-			Summary:         fmt.Sprintf("snapshot totals failed: %v", err),
+			Unobserved:      true,
+			Summary:         fmt.Sprintf("snapshot totals unobservable: %v", err),
 		}
 	}
 	committed, aborted := tracker.snapshotRecentTransferIDsInto(scratch.committedIDs, scratch.abortedIDs)
