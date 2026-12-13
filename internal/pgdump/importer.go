@@ -30,7 +30,15 @@ const (
 	DefaultInsertBatchRows = 64
 	// maxParamsPerInsert caps parameter count per prepared multi-row INSERT.
 	maxParamsPerInsert = 16384
+	// DefaultMaxDeferredBytes bounds the statement text a bulk import holds
+	// back for its post-data replay. A real schema's post-data is tens to
+	// hundreds of KiB; the bound only stops a pathological stream.
+	DefaultMaxDeferredBytes = 64 << 20
 )
+
+// PhasePostData is Progress.Phase while a bulk import replays its deferred
+// post-data statements.
+const PhasePostData = "post-data"
 
 // Stats reports summary counters for a completed pg_dump import.
 type Stats struct {
@@ -40,6 +48,17 @@ type Stats struct {
 	RowsImported      int64         `json:"rows_imported"`
 	BytesRead         int64         `json:"bytes_read"`
 	Duration          time.Duration `json:"duration_ns"`
+	// DeferredStatements counts post-data statements a bulk import held back
+	// and replayed (or skipped) after the data. See WithBulk.
+	DeferredStatements int64 `json:"deferred_statements,omitempty"`
+	// EarlyReplays counts replays of the deferred queue forced before the
+	// end of the stream by a statement that could observe deferred objects;
+	// EarlyReplayCause is the first such statement, abbreviated.
+	EarlyReplays     int64  `json:"early_replays,omitempty"`
+	EarlyReplayCause string `json:"early_replay_cause,omitempty"`
+	// PrimaryKeyRewrites counts ADD PRIMARY KEY statements that rebuilt a
+	// table already holding rows (embedded targets only).
+	PrimaryKeyRewrites int64 `json:"primary_key_rewrites,omitempty"`
 }
 
 // Progress reports live import progress during streaming ingestion.
@@ -50,6 +69,13 @@ type Progress struct {
 	RowsImported int64
 	BytesRead    int64
 	Elapsed      time.Duration
+	// Phase is PhasePostData while deferred post-data statements replay,
+	// otherwise empty. Replay (1-based) and ReplayTotal locate the running
+	// statement in the queue and Statement abbreviates it.
+	Phase       string
+	Replay      int
+	ReplayTotal int
+	Statement   string
 }
 
 // Options configures Import and ImportPGWire.
@@ -59,6 +85,7 @@ type Options struct {
 	InsertBatchRows  int
 	SkipUnsupported  bool
 	Bulk             bool
+	MaxDeferredBytes int
 	OnSkipped        func(sqlText string, err error)
 	ProgressInterval time.Duration
 	OnProgress       func(Progress)
@@ -110,9 +137,35 @@ func WithSkipUnsupported(skip bool) Option {
 // marker before it returns success: a successful bulk import is exactly as
 // durable as an ordinary one, while an interrupted one leaves a database that
 // refuses to open. ImportPGWire rejects it.
+//
+// Bulk mode also defers post-data. ALTER TABLE ... ADD PRIMARY KEY runs when
+// it arrives; every other post-data statement (indexes, UNIQUE, FOREIGN KEY,
+// EXCLUDE and CHECK constraints, triggers, rules, policies, statistics,
+// publications, subscriptions, event triggers, REFRESH MATERIALIZED VIEW, and
+// comments or ALTERs on those objects) is queued and replayed in its original
+// order after the last statement of the stream, before the final durable
+// fence. A stream may therefore carry the whole schema before the data
+// (pg_dump --schema-only, then --data-only): rows load under their final
+// primary key with no index or constraint maintenance, and the result is the
+// database the pre-data, data, post-data order builds. A statement that could
+// observe a queued one (anything but session settings, pg_dump's setval and
+// set_config calls, plain INSERT ... VALUES, COPY, and GRANT/REVOKE) replays
+// the queue first. Statements inside an explicit BEGIN ... COMMIT are never
+// deferred.
 func WithBulk(bulk bool) Option {
 	return func(o *Options) {
 		o.Bulk = bulk
+	}
+}
+
+// WithMaxDeferredBytes bounds the statement text a bulk import queues for its
+// post-data replay (default DefaultMaxDeferredBytes); exceeding it fails the
+// import.
+func WithMaxDeferredBytes(n int) Option {
+	return func(o *Options) {
+		if n > 0 {
+			o.MaxDeferredBytes = n
+		}
 	}
 }
 
@@ -125,7 +178,9 @@ func WithOnSkipped(fn func(sqlText string, err error)) Option {
 }
 
 // WithProgress installs a periodic progress callback invoked at most once per
-// interval during streaming import.
+// interval during streaming import. While a deferred post-data statement
+// replays, the callback is also invoked once per interval from a timer
+// goroutine; calls are never concurrent.
 func WithProgress(interval time.Duration, fn func(Progress)) Option {
 	return func(o *Options) {
 		o.ProgressInterval = interval
@@ -135,9 +190,10 @@ func WithProgress(interval time.Duration, fn func(Progress)) Option {
 
 func resolveOptions(opts []Option) Options {
 	cfg := Options{
-		BatchSize:       DefaultBatchSize,
-		MaxBatchBytes:   DefaultMaxBatchBytes,
-		InsertBatchRows: DefaultInsertBatchRows,
+		BatchSize:        DefaultBatchSize,
+		MaxBatchBytes:    DefaultMaxBatchBytes,
+		InsertBatchRows:  DefaultInsertBatchRows,
+		MaxDeferredBytes: DefaultMaxDeferredBytes,
 	}
 	for _, fn := range opts {
 		if fn != nil {
@@ -156,6 +212,9 @@ func resolveOptions(opts []Option) Options {
 	if cfg.InsertBatchRows > cfg.BatchSize {
 		cfg.InsertBatchRows = cfg.BatchSize
 	}
+	if cfg.MaxDeferredBytes <= 0 {
+		cfg.MaxDeferredBytes = DefaultMaxDeferredBytes
+	}
 	return cfg
 }
 
@@ -165,6 +224,10 @@ type tableIntrospector interface {
 
 type copyBatchLimiter interface {
 	CopyBatchLimits() (maxRows int, maxBytes int)
+}
+
+type primaryKeyRewriteCounter interface {
+	PrimaryKeyRewrites() uint64
 }
 
 type bulkLoader interface {
@@ -190,6 +253,16 @@ func withBulkLoader(conn *sql.Conn, fn func(bulkLoader) error) error {
 		return ErrBulkUnsupported
 	}
 	return err
+}
+
+func probePrimaryKeyRewrites(conn *sql.Conn) (n uint64, ok bool) {
+	_ = conn.Raw(func(driverConn any) error {
+		if c, has := driverConn.(primaryKeyRewriteCounter); has {
+			n, ok = c.PrimaryKeyRewrites(), true
+		}
+		return nil
+	})
+	return n, ok
 }
 
 func probeDriverCopyLimits(conn *sql.Conn) (maxRows, maxBytes int) {
@@ -243,8 +316,14 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 		}
 	}
 
+	rewritesBefore, countsRewrites := probePrimaryKeyRewrites(conn)
+
 	sr := NewStreamReader(r)
 	var stats Stats
+	// deferred holds bulk mode's post-data statements, in stream order, until
+	// replayDeferred runs them.
+	var deferred []string
+	var deferredBytes int
 	var rowScratch CopyRowScratch
 	var batchArena []byte
 	var argsBuf []any
@@ -289,6 +368,68 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 		})
 	}
 
+	// replayDeferred runs the deferred post-data statements in their
+	// original order and empties the queue. cause is the statement that forced
+	// an early replay, empty at the end of the stream.
+	replayDeferred := func(cause string) error {
+		if len(deferred) == 0 {
+			return nil
+		}
+		if err := flushInsertTx(); err != nil {
+			return fmt.Errorf("pgdump: commit INSERT batch: %w", err)
+		}
+		if cause != "" {
+			stats.EarlyReplays++
+			if stats.EarlyReplayCause == "" {
+				stats.EarlyReplayCause = truncateSnippet(cause, 120)
+			}
+		}
+		total := len(deferred)
+		for i, sqlText := range deferred {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			p := Progress{
+				Statements:   stats.Statements,
+				CopyTables:   stats.CopyTables,
+				RowsImported: stats.RowsImported,
+				BytesRead:    sr.BytesRead(),
+				Phase:        PhasePostData,
+				Replay:       i + 1,
+				ReplayTotal:  total,
+				Statement:    truncateSnippet(sqlText, 96),
+			}
+			if cfg.OnProgress != nil {
+				now := time.Now()
+				if i == 0 || cfg.ProgressInterval <= 0 || now.Sub(lastProgress) >= cfg.ProgressInterval {
+					lastProgress = now
+					p.Elapsed = now.Sub(start)
+					cfg.OnProgress(p)
+				}
+			}
+			var execErr error
+			run := withProgressHeartbeat(cfg, start, p, &lastProgress, func() {
+				_, execErr = execDumpSQL(ctx, conn, sqlText)
+			})
+			run()
+			stats.DeferredStatements++
+			if execErr != nil {
+				if cfg.SkipUnsupported && isSkippableDumpError(sqlText, execErr) {
+					stats.SkippedStatements++
+					if cfg.OnSkipped != nil {
+						cfg.OnSkipped(sqlText, execErr)
+					}
+					continue
+				}
+				return fmt.Errorf("pgdump: deferred post-data statement %d of %d (%s): %w", i+1, total, truncateSnippet(sqlText, 120), execErr)
+			}
+			stats.Statements++
+		}
+		deferred = nil
+		deferredBytes = 0
+		return nil
+	}
+
 	for {
 		if err := ctx.Err(); err != nil {
 			stats.BytesRead = sr.BytesRead()
@@ -308,6 +449,28 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 		switch kind {
 		case ChunkSQL:
 			sqlText := string(sqlBytes)
+			if cfg.Bulk && !inUserTx {
+				switch classifyDumpStatement(sqlBytes) {
+				case stmtDeferred:
+					if deferredBytes+len(sqlText) > cfg.MaxDeferredBytes {
+						stats.BytesRead = sr.BytesRead()
+						stats.Duration = time.Since(start)
+						return stats, fmt.Errorf(
+							"pgdump: bulk import: deferred post-data statements exceed %d bytes at statement %q; "+
+								"import the dump in pg_dump's own order (pre-data, data, post-data) instead",
+							cfg.MaxDeferredBytes, truncateSnippet(sqlText, 120))
+					}
+					deferred = append(deferred, sqlText)
+					deferredBytes += len(sqlText)
+					continue
+				case stmtBarrier:
+					if err := replayDeferred(sqlText); err != nil {
+						stats.BytesRead = sr.BytesRead()
+						stats.Duration = time.Since(start)
+						return stats, err
+					}
+				}
+			}
 			isInsert := hasLeadingKeywordFold(sqlBytes, "INSERT") && !strings.Contains(strings.ToUpper(sqlText), "RETURNING")
 			if isInsert && !inUserTx {
 				if insertTx != nil && (insertTxCount >= cfg.BatchSize || insertTxBytes+len(sqlBytes) > cfg.MaxBatchBytes) {
@@ -405,6 +568,16 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 		stats.Duration = time.Since(start)
 		return stats, fmt.Errorf("pgdump: final INSERT batch commit: %w", err)
 	}
+	if err := replayDeferred(""); err != nil {
+		stats.BytesRead = sr.BytesRead()
+		stats.Duration = time.Since(start)
+		return stats, err
+	}
+	if countsRewrites {
+		if after, ok := probePrimaryKeyRewrites(conn); ok && after >= rewritesBefore {
+			stats.PrimaryKeyRewrites = int64(after - rewritesBefore)
+		}
+	}
 	if cfg.Bulk {
 		// The final durable fence: success is reported only after every table
 		// is fenced and the in-progress marker is gone.
@@ -419,6 +592,44 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 	stats.Duration = time.Since(start)
 	reportProgress("", true)
 	return stats, nil
+}
+
+// withProgressHeartbeat returns a function that runs fn and, while it runs,
+// reports p once per progress interval from a timer goroutine, so a long
+// replayed statement (an index build) stays visible. The returned function
+// waits for the goroutine before it returns, so progress calls never overlap
+// with the caller's, and records the last report in *lastProgress.
+func withProgressHeartbeat(cfg Options, start time.Time, p Progress, lastProgress *time.Time, fn func()) func() {
+	if cfg.OnProgress == nil || cfg.ProgressInterval <= 0 {
+		return fn
+	}
+	return func() {
+		stop := make(chan struct{})
+		done := make(chan time.Time, 1)
+		go func() {
+			var last time.Time
+			ticker := time.NewTicker(cfg.ProgressInterval)
+			defer func() {
+				ticker.Stop()
+				done <- last
+			}()
+			for {
+				select {
+				case <-stop:
+					return
+				case now := <-ticker.C:
+					p.Elapsed = now.Sub(start)
+					cfg.OnProgress(p)
+					last = now
+				}
+			}
+		}()
+		fn()
+		close(stop)
+		if last := <-done; !last.IsZero() {
+			*lastProgress = last
+		}
+	}
 }
 
 func execDumpSQL(ctx context.Context, conn *sql.Conn, sqlText string) (int64, error) {
@@ -681,14 +892,14 @@ func importCopyBlock(
 	}
 
 	var (
-		tx          *sql.Tx
-		fullStmt    *sql.Stmt
-		oneStmt     *sql.Stmt
-		txRows      int
-		txBytes     int
-		batchRows   int
-		totalRows   int64
-		lineNum     int64
+		tx        *sql.Tx
+		fullStmt  *sql.Stmt
+		oneStmt   *sql.Stmt
+		txRows    int
+		txBytes   int
+		batchRows int
+		totalRows int64
+		lineNum   int64
 	)
 
 	closeTxStmts := func() {
@@ -884,15 +1095,15 @@ func importCopyBlockDirect(
 	oneInsertSQL := buildBatchInsertSQL(hdr.Table, cols, 1)
 
 	var (
-		fullStmt  *sql.Stmt
-		oneStmt   *sql.Stmt
-		arena     = (*arenaPtr)[:0]
-		staged    = make([]stagedCopyVal, 0, batchLimit*numCols)
-		args      = (*argsPtr)[:0]
-		batchRows int
+		fullStmt   *sql.Stmt
+		oneStmt    *sql.Stmt
+		arena      = (*arenaPtr)[:0]
+		staged     = make([]stagedCopyVal, 0, batchLimit*numCols)
+		args       = (*argsPtr)[:0]
+		batchRows  int
 		batchBytes int
-		totalRows int64
-		lineNum   int64
+		totalRows  int64
+		lineNum    int64
 	)
 	if cap(args) < batchLimit*numCols {
 		args = make([]any, 0, batchLimit*numCols)

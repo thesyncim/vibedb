@@ -155,6 +155,31 @@ func TestPGDumpImportCLIBulk(t *testing.T) {
 		t.Fatalf("count=%d err=%v, want 2", n, err)
 	}
 
+	// Schema first: the post-data index is deferred and its replay is shown
+	// by --progress, and the primary key rewrites no table.
+	schema := testCLIDump[:strings.Index(testCLIDump, "COPY public.articles")]
+	data := testCLIDump[strings.Index(testCLIDump, "COPY public.articles"):strings.Index(testCLIDump, "ALTER TABLE ONLY public.articles ADD CONSTRAINT")]
+	post := "ALTER TABLE ONLY public.articles ADD CONSTRAINT articles_pkey PRIMARY KEY (id);\nCREATE INDEX articles_title_idx ON public.articles USING btree (title);\n"
+	out.Reset()
+	errBuf.Reset()
+	firstPath := filepath.Join(dir, "first.vdb")
+	code = runImportIO([]string{"--db", firstPath, "--bulk", "--progress", "--progress-interval", "1h", "-"}, strings.NewReader(schema+post+data), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("runImportIO(--bulk schema first) exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "phase=post-data stmt=1/1 rows=2: CREATE INDEX articles_title_idx") {
+		t.Fatalf("progress lacks the post-data replay line:\n%s", errBuf.String())
+	}
+	if strings.Contains(errBuf.String(), "rewritten to add a primary key") || !strings.Contains(out.String(), "1 post-data deferred") {
+		t.Fatalf("schema-first summary stdout=%q stderr=%q", out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = runImportIO([]string{"--db", filepath.Join(dir, "classic.vdb"), "--bulk", "-"}, strings.NewReader(schema+data+post), &out, &errBuf)
+	if code != 0 || !strings.Contains(errBuf.String(), "1 table(s) were rewritten to add a primary key") {
+		t.Fatalf("classic order exit=%d stderr=%s", code, errBuf.String())
+	}
+
 	// A pgwire server owns its own durability: --bulk with --dsn is a usage error
 	// reported before any connection is attempted.
 	out.Reset()
