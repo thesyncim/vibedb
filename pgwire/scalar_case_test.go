@@ -37,15 +37,21 @@ func TestScalarCaseRowsDescriptionsErrorsAndRecovery(t *testing.T) {
 	if fields['P'] == "" {
 		t.Fatal("CASE datatype mismatch omitted position")
 	}
-	for _, source := range []string{
-		`SELECT CASE WHEN TRUE THEN 1 ELSE 'x' END FROM users`,
-		`SELECT CASE WHEN name LIKE 'a%' THEN 1 ELSE 0 END FROM users`,
-	} {
-		failure = c.query(source)
-		fields = expectError(t, failure, sqlstateFeatureNotSupported)
-		assertReadyStatus(t, failure, statusIdle)
-		if fields['P'] == "" {
-			t.Fatalf("CASE refusal %q omitted position", source)
+	failure = c.query(`SELECT CASE WHEN TRUE THEN 1 ELSE 'x' END FROM users`)
+	fields = expectError(t, failure, sqlstateFeatureNotSupported)
+	assertReadyStatus(t, failure, statusIdle)
+	if fields['P'] == "" {
+		t.Fatal("CASE refusal omitted position")
+	}
+	// A pattern predicate is an ordinary searched-CASE condition.
+	messages = c.query(`SELECT CASE WHEN name LIKE 'a%' THEN 1 ELSE 0 END FROM users WHERE id <= 2 ORDER BY id`)
+	rows = rowsOf(t, messages)
+	if has(messages, msgErrorResponse) || len(rows) != 2 {
+		t.Fatalf("CASE with LIKE = %s / %q", tags(messages), rows)
+	}
+	for _, row := range rows {
+		if value := string(row[0]); value != "0" && value != "1" {
+			t.Fatalf("CASE with LIKE rows = %q", rows)
 		}
 	}
 	messages = c.query(`SELECT CASE WHEN TRUE THEN 1 ELSE 0 END FROM users WHERE id = 1`)
