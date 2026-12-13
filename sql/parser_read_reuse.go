@@ -81,6 +81,7 @@ func (p *Parser) ReadPreparationRetainedBytes() (retainedBytes int64, ok bool) {
 	addSlice(readReuseSliceBytes(p.kidStack))
 	addSlice(readReuseSliceBytes(p.opScratch))
 	addSlice(readReuseSliceBytes(p.pending))
+	addSlice(readReuseSliceBytes(p.funcArgScopes))
 	addSlice(readReuseSliceBytes(p.tmp))
 	if !ok {
 		return 0, false
@@ -101,6 +102,7 @@ func readReuseParserShape(p *Parser) bool {
 		p.correlation == nil &&
 		p.set == nil &&
 		p.scalar == nil &&
+		p.selectSRF == nil &&
 		p.hiddenMutationTable == "" && p.hiddenMutationAlias == "" &&
 		p.outerCTEs == nil &&
 		p.activeCTEs.outer == nil &&

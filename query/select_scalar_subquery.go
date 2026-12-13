@@ -27,7 +27,10 @@ type statementScalarSubquery struct {
 
 	depIndices []int32
 	bindingPos []int
-	args       []any
+	// containerOK marks bindings read only as FROM function arguments
+	// (unnest), which may carry an array value into the child.
+	containerOK []bool
+	args        []any
 	slots      []scalarSubqueryArgSlot
 
 	cached      statementScalarValue
@@ -136,6 +139,9 @@ func (r *statementScalar) compileScalarSubquery(
 		bindingPos: bindingPos,
 	})
 	entry := &r.subqueries.entries[subIdx]
+	if correlated {
+		entry.containerOK = correlationContainerBindings(sub)
+	}
 	if totalArgs > 0 {
 		entry.args = make([]any, totalArgs)
 	}
@@ -215,7 +221,8 @@ func runScalarSubquerySingle(
 	}
 	for b, depIdx := range sub.depIndices {
 		cell := result.Columns[depIdx].Cells[row]
-		val, err := bindScalarSubqueryCorrelationCell(cell, &sub.slots[b], b, sub.bindingPos[b])
+		val, err := bindScalarSubqueryCorrelationCell(cell, &sub.slots[b], b, sub.bindingPos[b],
+			b < len(sub.containerOK) && sub.containerOK[b])
 		if err != nil {
 			return statementScalarValue{}, err
 		}
@@ -280,7 +287,14 @@ func bindScalarSubqueryCorrelationCell(
 	slot *scalarSubqueryArgSlot,
 	bindingIdx int,
 	pos int,
+	containerOK bool,
 ) (any, error) {
+	if containerOK && cell.Kind() == TypeJSON {
+		// The child reads this binding only as an unnest argument, which
+		// accepts the array's JSON text; no comparison can observe it as text.
+		slot.str = byteview.String(cell.JSON())
+		return &slot.str, nil
+	}
 	switch cell.Kind() {
 	case TypeNull:
 		return nil, nil
@@ -437,6 +451,18 @@ func cloneCorrelatedScalarSubquery(src string, sub *sqlast.SelectStmt) (sqlast.S
 					onCopy.Expr = clonedExpr
 				}
 				ref.On = &onCopy
+			}
+			if ref.Function != nil {
+				fn := *ref.Function
+				fn.Args = make([]*sqlast.ScalarExpr, len(ref.Function.Args))
+				for k, arg := range ref.Function.Args {
+					cloned, err := c.cloneScalar(arg)
+					if err != nil {
+						return sqlast.SelectStmt{}, err
+					}
+					fn.Args[k] = cloned
+				}
+				ref.Function = &fn
 			}
 			out.From[i] = ref
 		}
@@ -707,4 +733,63 @@ func reverseSQLCmpOp(op sqlast.CmpOp) sqlast.CmpOp {
 	default:
 		return op
 	}
+}
+
+// correlationContainerBindings marks each correlation binding of sub whose
+// every reference is a path inside a FROM function argument of sub itself.
+func correlationContainerBindings(sub *sqlast.SelectStmt) []bool {
+	if sub == nil || sub.Correlation == nil {
+		return nil
+	}
+	var inArgs []*sqlast.PathExpr
+	for i := range sub.From {
+		if fn := sub.From[i].Function; fn != nil {
+			for _, arg := range fn.Args {
+				inArgs = appendScalarPaths(inArgs, arg)
+			}
+		}
+	}
+	if len(inArgs) == 0 {
+		return nil
+	}
+	ok := make([]bool, len(sub.Correlation.Bindings))
+	seen := make([]bool, len(ok))
+	for _, ref := range sub.Correlation.References {
+		if ref.Binding < 0 || ref.Binding >= len(ok) {
+			continue
+		}
+		inArg := false
+		for _, path := range inArgs {
+			if path == ref.Path {
+				inArg = true
+				break
+			}
+		}
+		if !seen[ref.Binding] {
+			seen[ref.Binding] = true
+			ok[ref.Binding] = inArg
+		} else if !inArg {
+			ok[ref.Binding] = false
+		}
+	}
+	return ok
+}
+
+// appendScalarPaths appends every path read directly by expr (not inside a
+// nested subquery) to dst.
+func appendScalarPaths(dst []*sqlast.PathExpr, expr *sqlast.ScalarExpr) []*sqlast.PathExpr {
+	if expr == nil {
+		return dst
+	}
+	if expr.Path != nil {
+		dst = append(dst, expr.Path)
+	}
+	dst = appendScalarPaths(dst, expr.Left)
+	dst = appendScalarPaths(dst, expr.Right)
+	dst = appendScalarPaths(dst, expr.Else)
+	for i := range expr.Whens {
+		dst = appendScalarPaths(dst, expr.Whens[i].Match)
+		dst = appendScalarPaths(dst, expr.Whens[i].Result)
+	}
+	return dst
 }

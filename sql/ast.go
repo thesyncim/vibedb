@@ -282,7 +282,34 @@ const (
 	// expression. [TableRef.Query] points at the exact definition body, giving
 	// lowerers stable identity without a name lookup or per-reference object.
 	RelationCTE
+	// RelationFunction is a set-returning table function in FROM, such as
+	// unnest(<array expression>). [TableRef.Function] holds the call. Its
+	// argument expressions may read any earlier FROM item (PostgreSQL's
+	// implicit LATERAL for function calls) or, inside a subquery, an outer
+	// relation through the correlation sidecar.
+	RelationFunction
 )
+
+// TableFunctionKind names a set-returning function usable as a FROM item.
+type TableFunctionKind uint8
+
+const (
+	// TableFunctionUnnest expands one or more arrays into rows, element i of
+	// every argument forming row i; shorter arrays are padded with NULL.
+	TableFunctionUnnest TableFunctionKind = iota + 1
+)
+
+// TableFunction is the payload of a RelationFunction FROM item.
+type TableFunction struct {
+	Kind TableFunctionKind
+	// Args are the authored argument expressions, in order.
+	Args []*ScalarExpr
+	// Ordinality appends a 1-based bigint row-number column (WITH ORDINALITY).
+	Ordinality bool
+	// Columns are the output column names: one per argument, then
+	// "ordinality" when requested, after any AS alias(c1, ...) renaming.
+	Columns []string
+}
 
 // CTEReferenceKind classifies a physical-looking relation reference that may
 // instead be an illegal self or forward CTE reference if catalog lookup fails.
@@ -385,6 +412,8 @@ type TableRef struct {
 	// owns both the stable outer-value slots and every correlated path occurrence
 	// that consumes one.
 	Lateral *LateralSpec
+	// Function is the call of a RelationFunction item and nil otherwise.
+	Function *TableFunction
 	// Join is JoinNone for From[0] and the requested join kind for the rest.
 	Join JoinKind
 	// On is the equi-join condition, or nil for From[0]. Left always binds to

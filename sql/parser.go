@@ -198,6 +198,12 @@ type Parser struct {
 	opScratch  []Operand
 	pending    []pendingPath
 	tmp        []byte
+	// funcArgScopes marks the pending paths read inside a FROM table
+	// function's arguments; they may see only the FROM items before it.
+	funcArgScopes []funcArgScope
+	// selectSRF is the set-returning unnest(...) SELECT item awaiting its
+	// FROM item, or nil. It is cold: only such a statement allocates it.
+	selectSRF *selectSRF
 	// nested is allocated only when the statement contains a subquery, keeping
 	// ordinary Parser values at one pointer of added state rather than a slice.
 	nested *nestedParsers
@@ -251,6 +257,25 @@ type cteScope struct {
 // correlationRangeScope is parse-time-only lexical visibility. limit freezes
 // the visible FROM prefix: at the LATERAL token for a derived relation, or the
 // complete outer FROM for a predicate subquery.
+// selectSRF records a SELECT-list unnest(...) item. PostgreSQL evaluates a
+// set-returning function in the select list once per input row, emitting one
+// output row per element after WHERE and before DISTINCT, ORDER BY, and
+// LIMIT; that is exactly an implicitly LATERAL FROM item appended after every
+// authored FROM item, which is how it is represented.
+type selectSRF struct {
+	fn     *TableFunction
+	path   *PathExpr
+	column int
+	scope  funcArgScope
+	pos    int
+}
+
+// funcArgScope is the pending-path range [start, end) of one FROM table
+// function's arguments and the number of FROM items declared before it.
+type funcArgScope struct {
+	start, end, limit int
+}
+
 type correlationRangeScope struct {
 	parser *Parser
 	limit  int
@@ -551,6 +576,8 @@ func (p *Parser) reset(src string) {
 	p.kidStack = p.kidStack[:0]
 	p.opScratch = p.opScratch[:0]
 	p.pending = p.pending[:0]
+	p.funcArgScopes = p.funcArgScopes[:0]
+	p.selectSRF = nil
 	p.returning = SelectStmt{}
 	p.selectExt.DistinctOn = p.selectExt.DistinctOn[:0]
 	p.selectExt.GroupByScalars = p.selectExt.GroupByScalars[:0]
@@ -849,6 +876,13 @@ func (p *Parser) parseStatement() error {
 		if err := p.parseAsOfSystemTime(); err != nil {
 			return err
 		}
+		if err := p.appendSelectSRF(); err != nil {
+			return err
+		}
+	} else if p.selectSRF != nil {
+		if err := p.appendSelectSRF(); err != nil {
+			return err
+		}
 	} else if err := p.validateSourceIndependentColumns(); err != nil {
 		return err
 	}
@@ -924,6 +958,9 @@ func (p *Parser) parseStatement() error {
 		return nil
 	}
 	if err := p.resolvePaths(); err != nil {
+		return err
+	}
+	if err := p.validateSelectSRF(); err != nil {
 		return err
 	}
 	return p.validate()
@@ -1119,6 +1156,12 @@ func (p *Parser) tryScore(ctx scalarExprContext) (*ScalarExpr, token, scoreState
 
 func (p *Parser) parseResultColumn() (ResultColumn, error) {
 	col := ResultColumn{Pos: p.tok.pos}
+	if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "UNNEST") {
+		peek := p.lx
+		if peek.next().kind == tokLParen {
+			return p.parseSelectUnnestColumn(col)
+		}
+	}
 	standaloneStar := false
 	if p.atKeyword(kwNot) {
 		expr, err := p.parseSelectPredicate()
@@ -1594,6 +1637,160 @@ func (p *Parser) parseColumnAlias(aliasable bool) (string, error) {
 		return p.parseAliasName("an output name")
 	}
 	return "", nil
+}
+
+// parseSelectUnnestColumn parses a SELECT item unnest(array_expr) [[AS] name].
+// The item becomes a path to the single column of a FROM item appended by
+// appendSelectSRF once FROM has been read.
+func (p *Parser) parseSelectUnnestColumn(col ResultColumn) (ResultColumn, error) {
+	pos := p.tok.pos
+	if p.selectSRF != nil {
+		return col, newFeatureNotSupportedError(
+			p.lx.src, pos,
+			"only one set-returning unnest(...) item per SELECT list is supported",
+		)
+	}
+	p.advance() // UNNEST
+	p.advance() // '('
+	fn := &TableFunction{Kind: TableFunctionUnnest}
+	scope := funcArgScope{start: len(p.pending)}
+	arg, err := p.parseScalarExpression(scalarJoin)
+	if err != nil {
+		return col, err
+	}
+	if p.tok.kind == tokComma {
+		return col, newFeatureNotSupportedError(
+			p.lx.src, p.tok.pos,
+			"multi-argument unnest(...) in the SELECT list is not supported; write it as a FROM item",
+		)
+	}
+	if err := p.expect(tokRParen, "')' after unnest(...)"); err != nil {
+		return col, err
+	}
+	scope.end = len(p.pending)
+	fn.Args = []*ScalarExpr{arg}
+	if !selectItemEnds(p.tok) {
+		return col, newFeatureNotSupportedError(
+			p.lx.src, pos,
+			"a set-returning unnest(...) must be a whole SELECT item, not part of a larger expression",
+		)
+	}
+	alias, err := p.parseColumnAlias(true)
+	if err != nil {
+		return col, err
+	}
+	name := alias
+	if name == "" {
+		name = "unnest"
+	}
+	fn.Columns = []string{name}
+	path := p.paths.one()
+	segments := p.segs.allocDirty(1)
+	segments[0] = Segment{Key: name}
+	*path = PathExpr{Segments: segments, Pos: pos}
+	p.selectSRF = &selectSRF{
+		fn: fn, path: path, column: len(p.columns), scope: scope, pos: pos,
+	}
+	col.Path = path
+	col.Alias = name
+	return col, nil
+}
+
+func selectItemEnds(tok token) bool {
+	switch tok.kind {
+	case tokComma, tokEOF, tokSemicolon, tokRParen, tokIdent, tokQuotedIdent:
+		return true
+	}
+	return false
+}
+
+// appendSelectSRF appends the pending SELECT-list unnest(...) as a CROSS
+// JOIN FROM item after every authored item, so its argument may read all of
+// them, and binds the SELECT item's path to it.
+func (p *Parser) appendSelectSRF() error {
+	srf := p.selectSRF
+	if srf == nil {
+		return nil
+	}
+	join := JoinCross
+	if len(p.from) == 0 {
+		join = JoinNone
+	}
+	limit := len(p.from)
+	alias := srf.fn.Columns[0]
+	for i := range p.from {
+		if p.from[i].Alias == alias {
+			// The output name only labels the column; the hidden FROM item
+			// must not shadow an authored range variable.
+			alias = "unnest"
+			if p.from[i].Alias == alias {
+				return newFeatureNotSupportedError(
+					p.lx.src, srf.pos,
+					"a SELECT-list unnest(...) needs an output name distinct from every FROM alias",
+				)
+			}
+		}
+	}
+	ref := TableRef{
+		Kind: RelationFunction, Function: srf.fn, Alias: alias,
+		Join: join, Pos: srf.pos,
+	}
+	if err := p.appendFromRef(ref); err != nil {
+		return err
+	}
+	srf.path.Source = len(p.from) - 1
+	if srf.scope.end > srf.scope.start {
+		srf.scope.limit = limit
+		p.funcArgScopes = append(p.funcArgScopes, srf.scope)
+	}
+	return nil
+}
+
+// validateSelectSRF keeps the FROM-item rewrite exact. A grouped or
+// aggregated SELECT evaluates its set-returning item after aggregation unless
+// the item is itself a grouping key, so only that shape is accepted.
+func (p *Parser) validateSelectSRF() error {
+	srf := p.selectSRF
+	if srf == nil {
+		return nil
+	}
+	for i := range p.out.Columns {
+		if p.out.Columns[i].Window != nil {
+			return newFeatureNotSupportedError(
+				p.lx.src, srf.pos,
+				"a set-returning unnest(...) cannot be combined with window functions",
+			)
+		}
+	}
+	aggregated := len(p.out.GroupBy) > 0 || len(p.out.GroupByScalarExprs()) > 0 ||
+		p.out.Having != nil
+	if !aggregated {
+		for i := range p.out.Columns {
+			column := &p.out.Columns[i]
+			if column.Agg != AggNone {
+				aggregated = true
+				break
+			}
+			if column.Scalar != nil {
+				if _, hasAggregate := scalarDependencyKinds(column.Scalar); hasAggregate {
+					aggregated = true
+					break
+				}
+			}
+		}
+	}
+	if !aggregated {
+		return nil
+	}
+	for _, key := range p.out.GroupBy {
+		if key == srf.path || (key.Source == srf.path.Source && sameSegments(key.Segments, srf.path.Segments)) {
+			return nil
+		}
+	}
+	return newFeatureNotSupportedError(
+		p.lx.src, srf.pos,
+		"a set-returning unnest(...) in an aggregated SELECT must also be a GROUP BY key",
+	)
 }
 
 // postgresAliasRequiresAS mirrors every AS_LABEL entry in PostgreSQL 18.6's
@@ -2827,9 +3024,19 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 			)
 		}
 		p.advance()
+		if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "UNNEST") {
+			// A FROM function call is implicitly LATERAL; the keyword is a no-op.
+			head := p.tok
+			p.advance()
+			if p.tok.kind != tokLParen {
+				return ref, p.errHere("expected '(' after LATERAL UNNEST")
+			}
+			ref.Pos = head.pos
+			return p.parseUnnestTableRef(ref, head.pos)
+		}
 		if p.tok.kind != tokLParen {
 			return ref, p.errHere(
-				"LATERAL must be followed by a parenthesized SELECT derived table",
+				"LATERAL must be followed by a parenthesized SELECT derived table or a function call",
 			)
 		}
 		ref.Pos = p.tok.pos
@@ -2954,6 +3161,9 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 // ordering, CTEs, and distributed execution work with zero extra runtime code.
 func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 	p.advance() // '('
+	if !p.unnestArgsAreLiteralArrays() {
+		return p.parseUnnestFunctionRef(ref, pos)
+	}
 	var arrays [][]SetValue
 	maxLen := 0
 	for {
@@ -2961,7 +3171,7 @@ func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 			return ref, p.errHere("UNNEST(...) supports at most 16 array arguments")
 		}
 		if p.tok.kind != tokIdent || !tokenTextEqual(p.tok, "ARRAY") {
-			return ref, p.errHere("UNNEST(...) requires ARRAY[...] arguments")
+			return ref, p.errHere("UNNEST(...) cannot mix ARRAY[...] literal arguments with array expressions")
 		}
 		p.advance()
 		if err := p.expect(tokLBracket, "'[' after ARRAY inside UNNEST"); err != nil {
@@ -3078,6 +3288,143 @@ func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 		rows[rowIdx] = SetValuesRow{Values: vals, Pos: rowPos}
 	}
 	return p.buildDerivedValuesTableRef(ref, alias, colNames, rows, pos), nil
+}
+
+// atArrayConstructor reports whether the next tokens are ARRAY '['.
+// unnestArgsAreLiteralArrays reports whether every UNNEST argument ahead is an
+// ARRAY[...] of literals, NULLs, and placeholders. That form lowers to a
+// VALUES relation; anything else is a general array expression.
+func (p *Parser) unnestArgsAreLiteralArrays() bool {
+	lx := p.lx
+	tok := p.tok
+	for {
+		if tok.kind != tokIdent || !tokenTextEqual(tok, "ARRAY") {
+			return false
+		}
+		if tok = lx.next(); tok.kind != tokLBracket {
+			return false
+		}
+		tok = lx.next()
+		for tok.kind != tokRBracket {
+			switch {
+			case tok.kind == tokString, tok.kind == tokNumber, tok.kind == tokParam,
+				tok.kind == tokMinus, tok.kind == tokComma:
+			case tok.kind == tokIdent && (tok.kw == kwNull || tok.kw == kwTrue || tok.kw == kwFalse):
+			default:
+				return false
+			}
+			tok = lx.next()
+		}
+		tok = lx.next()
+		switch tok.kind {
+		case tokRParen:
+			return true
+		case tokComma:
+			tok = lx.next()
+		default:
+			return false
+		}
+	}
+}
+
+func (p *Parser) atArrayConstructor() bool {
+	if p.tok.kind != tokIdent || !tokenTextEqual(p.tok, "ARRAY") {
+		return false
+	}
+	peek := p.lx
+	return peek.next().kind == tokLBracket
+}
+
+// parseUnnestFunctionRef parses FROM unnest(expr [, ...]) [WITH ORDINALITY]
+// [AS alias [(c1, ...)]] whose arguments are array expressions rather than
+// ARRAY[...] literal lists. The call stays a RelationFunction item evaluated
+// at execution time; argument paths may name earlier FROM items (implicit
+// LATERAL) or, inside a subquery, outer relations.
+func (p *Parser) parseUnnestFunctionRef(ref TableRef, pos int) (TableRef, error) {
+	fn := &TableFunction{Kind: TableFunctionUnnest}
+	scope := funcArgScope{start: len(p.pending), limit: len(p.from)}
+	for {
+		if len(fn.Args) >= 16 {
+			return ref, p.errHere("UNNEST(...) supports at most 16 array arguments")
+		}
+		arg, err := p.parseScalarExpression(scalarJoin)
+		if err != nil {
+			return ref, err
+		}
+		fn.Args = append(fn.Args, arg)
+		if p.tok.kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+	if err := p.expect(tokRParen, "')' after UNNEST(...)"); err != nil {
+		return ref, err
+	}
+	scope.end = len(p.pending)
+	if scope.end > scope.start {
+		p.funcArgScopes = append(p.funcArgScopes, scope)
+	}
+	if p.atKeyword(kwWith) {
+		peek := p.lx
+		if tokenTextEqual(peek.next(), "ORDINALITY") {
+			p.advance() // WITH
+			p.advance() // ORDINALITY
+			fn.Ordinality = true
+		}
+	}
+	alias, err := p.parseTableAlias()
+	if err != nil {
+		return ref, err
+	}
+	hasAlias := alias != ""
+	if !hasAlias {
+		alias = "unnest"
+	}
+	numCols := len(fn.Args)
+	if fn.Ordinality {
+		numCols++
+	}
+	fn.Columns = make([]string, numCols)
+	for i := range fn.Args {
+		// PostgreSQL names a single-column function's output after the table
+		// alias, and every unaliased unnest column "unnest".
+		fn.Columns[i] = "unnest"
+		if len(fn.Args) == 1 {
+			fn.Columns[i] = alias
+		}
+	}
+	if fn.Ordinality {
+		fn.Columns[numCols-1] = "ordinality"
+	}
+	if p.tok.kind == tokLParen {
+		p.advance()
+		n := 0
+		for {
+			cn, err := p.parseAliasName("column alias after UNNEST(...) AS alias(")
+			if err != nil {
+				return ref, err
+			}
+			if n >= numCols {
+				return ref, p.errHere("too many column aliases for UNNEST(...)")
+			}
+			fn.Columns[n] = cn
+			n++
+			if p.tok.kind != tokComma {
+				break
+			}
+			p.advance()
+		}
+		if err := p.expect(tokRParen, "')' after UNNEST column alias"); err != nil {
+			return ref, err
+		}
+	}
+	ref.Kind = RelationFunction
+	ref.Function = fn
+	ref.Name = ""
+	ref.Alias = alias
+	ref.HasAlias = hasAlias
+	ref.Pos = pos
+	return ref, p.rejectDuplicateRangeAlias(ref)
 }
 
 // parseGenerateSeriesTableRef lowers PostgreSQL FROM generate_series(start, stop [, step]) [AS alias [(col)]]

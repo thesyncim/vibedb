@@ -36,11 +36,18 @@ func (p *Parser) resolvePaths() error {
 	for i := range p.pending {
 		entry := &p.pending[i]
 		path := entry.path
+		limit := p.funcArgLimit(i)
 		if entry.eligible {
-			if source := p.rangeVar(path.Segments[0].Key); source >= 0 {
+			if source := p.rangeVarBefore(path.Segments[0].Key, limit); source >= 0 {
 				path.Source = source
 				path.Segments = path.Segments[1:]
 				continue
+			}
+			if limit < len(p.out.From) &&
+				p.rangeVarBefore(path.Segments[0].Key, len(p.out.From)) >= 0 {
+				return p.errfAt(path.Pos,
+					"a FROM function argument may read only earlier FROM items, but %q is declared after it",
+					path.Segments[0].Key)
 			}
 			if source, depth, ok := p.outerRangeVar(path.Segments[0].Key); ok {
 				path.Source = source
@@ -69,6 +76,20 @@ func (p *Parser) resolvePaths() error {
 			path.MergedUsing = merged
 			continue
 		}
+		if !p.hasTableFunction() {
+			// Fast path: no FROM item has a statically known column list.
+		} else if source, ok := p.uniqueColumnCandidate(path, p.out.From, limit); ok {
+			path.Source = source
+			continue
+		} else if source < 0 {
+			// No local relation can own the name (every visible FROM item is a
+			// table function with other columns): it is an outer reference.
+			if source, depth, ok := p.outerColumnCandidate(path); ok {
+				path.Source = source
+				p.bindCorrelationPath(path, depth, source)
+				continue
+			}
+		}
 		if len(p.out.From) == 0 {
 			return newFeatureNotSupportedError(
 				p.lx.src, path.Pos,
@@ -87,6 +108,131 @@ func (p *Parser) resolvePaths() error {
 		path.Source = 0
 	}
 	return p.resolveDeferredSelectSubqueries()
+}
+
+// funcArgLimit answers how many FROM items pending path i may see: all of
+// them, or only those before the table function whose argument it is.
+func (p *Parser) funcArgLimit(i int) int {
+	for _, scope := range p.funcArgScopes {
+		if i >= scope.start && i < scope.end {
+			return scope.limit
+		}
+	}
+	return len(p.out.From)
+}
+
+func (p *Parser) rangeVarBefore(name string, limit int) int {
+	for i := 0; i < limit && i < len(p.out.From); i++ {
+		if p.out.From[i].Alias == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func (p *Parser) hasTableFunction() bool {
+	for i := range p.out.From {
+		if p.out.From[i].Kind == RelationFunction {
+			return true
+		}
+	}
+	return p.outerHasTableFunction()
+}
+
+func (p *Parser) outerHasTableFunction() bool {
+	if p.correlation == nil {
+		return false
+	}
+	for scope := p.correlation.outerRanges; scope != nil; scope = scope.outer {
+		if scope.parser == nil {
+			continue
+		}
+		limit := min(scope.limit, len(scope.parser.from))
+		for i := 0; i < limit; i++ {
+			if scope.parser.from[i].Kind == RelationFunction {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// uniqueColumnCandidate resolves an unqualified path among the first limit
+// relations of from. A table function's columns are known statically, so it
+// owns the name exactly when one of its columns is spelled that way, and such
+// a match wins; otherwise any other relation might own it. ok reports exactly
+// one candidate; otherwise source is -1 for none and 0 for several.
+func (p *Parser) uniqueColumnCandidate(path *PathExpr, from []TableRef, limit int) (source int, ok bool) {
+	if len(path.Segments) == 0 || path.Segments[0].IsIndex {
+		return 0, false
+	}
+	name := path.Segments[0].Key
+	found, matches := -1, 0
+	fnFound, fnMatches := -1, 0
+	for i := 0; i < limit && i < len(from); i++ {
+		ref := &from[i]
+		if ref.Kind == RelationFunction {
+			if tableFunctionHasColumn(ref.Function, name) {
+				fnFound = i
+				fnMatches++
+			}
+			continue
+		}
+		found = i
+		matches++
+	}
+	// A table function's column list is static, so a name it declares is a
+	// certain match; schemaless relations are only possible matches.
+	switch fnMatches {
+	case 0:
+	case 1:
+		return fnFound, true
+	default:
+		return 0, false
+	}
+	switch matches {
+	case 0:
+		return -1, false
+	case 1:
+		return found, true
+	default:
+		return 0, false
+	}
+}
+
+func tableFunctionHasColumn(fn *TableFunction, name string) bool {
+	if fn == nil {
+		return false
+	}
+	for _, column := range fn.Columns {
+		if column == name {
+			return true
+		}
+	}
+	return false
+}
+
+// outerColumnCandidate resolves an unqualified name that no local relation
+// can own against the nearest enclosing SELECT that has exactly one candidate.
+func (p *Parser) outerColumnCandidate(path *PathExpr) (source, depth int, ok bool) {
+	if p.correlation == nil {
+		return 0, 0, false
+	}
+	depth = 1
+	for scope := p.correlation.outerRanges; scope != nil; scope = scope.outer {
+		if scope.parser != nil {
+			limit := min(scope.limit, len(scope.parser.from))
+			source, ok := p.uniqueColumnCandidate(path, scope.parser.from, limit)
+			if ok {
+				return source, depth, true
+			}
+			if source == 0 {
+				return 0, 0, false
+			}
+		}
+		depth++
+	}
+	return 0, 0, false
 }
 
 func (p *Parser) outerRangeVar(name string) (source, depth int, ok bool) {

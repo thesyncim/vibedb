@@ -90,6 +90,7 @@ type relationJoinOperand struct {
 	cursor  Statement
 	stmt    *Statement
 	lateral *statementLateral
+	fn      *statementTableFunction
 	cte     *statementCTEReference
 	exec    Exec
 	spool   relationSpool
@@ -314,6 +315,17 @@ func (s *Statement) prepareRelationJoin(
 			op.names = def.names
 			schema = def.schema
 			op.columns = len(op.names)
+		case sqlast.RelationFunction:
+			// Columns are named before the arguments are compiled so an
+			// argument may resolve earlier sources through this binding table.
+			fn, err := prepareTableFunction(s, j, ref)
+			if err != nil {
+				return err
+			}
+			op.fn = fn
+			op.names = fn.names
+			schema = fn.schema
+			op.columns = len(op.names)
 		default:
 			return fmt.Errorf("query: unknown relation kind %d", ref.Kind)
 		}
@@ -349,7 +361,7 @@ func (s *Statement) prepareRelationJoin(
 		cond := stage.ref.On
 		if stage.ref.Join == sqlast.JoinCross {
 			stage.algorithm = "nested-loop-cross"
-			if j.operands[stage.index].lateral != nil {
+			if j.operands[stage.index].lateral != nil || j.operands[stage.index].fn != nil {
 				stage.algorithm = "bounded-lateral-apply"
 			}
 			continue
@@ -378,7 +390,7 @@ func (s *Statement) prepareRelationJoin(
 		if len(stage.keys) != 0 {
 			stage.algorithm = "composite-hash"
 		}
-		if j.operands[stage.index].lateral != nil {
+		if j.operands[stage.index].lateral != nil || j.operands[stage.index].fn != nil {
 			stage.algorithm = "bounded-lateral-apply"
 		}
 		if cond.Using {
@@ -721,6 +733,13 @@ func (j *statementRelationJoin) materializeOperand(
 	op.active = 0
 	if err := cancellationError(parent.Options.Cancel); err != nil {
 		return err
+	}
+	if op.fn != nil {
+		if err := op.fn.fill(owner, nil, args, frame, parent.Options.Cancel, "FROM function relation"); err != nil {
+			return err
+		}
+		op.bound = &op.fn.elems
+		return nil
 	}
 	if op.cte != nil {
 		ref := op.cte
@@ -2535,6 +2554,7 @@ func (j *statementRelationJoin) releaseExecution(frame *statementFrame) {
 		if op.lateral != nil {
 			op.lateral.releaseExecution(frame)
 		}
+		op.fn.release(frame)
 		op.spool.reset()
 		frame.intermediate.release(op.active)
 		op.active = 0
@@ -2566,6 +2586,7 @@ func (j *statementRelationJoin) discardExecution() {
 		if op.lateral != nil {
 			op.lateral.discardExecution()
 		}
+		op.fn.discard()
 		op.spool.reset()
 		op.active = 0
 		op.bound = nil
@@ -2649,6 +2670,8 @@ func (s *Statement) explainRelationJoins(analyze bool) []explainJoin {
 		}
 		if j.operands[stage.index].lateral != nil {
 			item.AccessPath = "lateral-apply"
+		} else if j.operands[stage.index].fn != nil {
+			item.AccessPath = "function-apply"
 		} else if algo == joinAlgoIndexNestedLoop || stage.algorithm == joinAlgoIndexNestedLoop {
 			item.AccessPath = joinAlgoIndexNestedLoop
 			item.Algorithm = joinAlgoIndexNestedLoop

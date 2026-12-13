@@ -94,7 +94,7 @@ func (s *Statement) catalogCapabilities(depth int) statementCatalogCapabilities 
 			merge(child)
 		}
 	}
-	if derived := s.derived(); derived != nil {
+	if derived := s.derived(); derived != nil && derived.stmt != nil {
 		merge(derived.stmt)
 	}
 	if reference := s.cteReference(); reference != nil && reference.def != nil {

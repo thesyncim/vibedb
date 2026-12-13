@@ -302,3 +302,45 @@ WHERE l.id < 4
 10	L1	NULL
 20	L2	R2b
 30	L3	NULL
+
+# unnest over an array column is an implicitly LATERAL row source. NULL and
+# empty arrays produce no rows; LEFT JOIN LATERAL ... ON true keeps them.
+statement ok
+CREATE TABLE tagged (id INT PRIMARY KEY, tags TEXT[])
+
+statement ok
+INSERT INTO tagged (id, tags) VALUES (1, ARRAY['x', 'y', 'x']), (2, ARRAY[]::TEXT[]), (3, NULL), (4, ARRAY['z'])
+
+query TI
+SELECT t, count(*) FROM tagged, unnest(tagged.tags) AS t GROUP BY t ORDER BY count(*) DESC, t
+----
+x	2
+y	1
+z	1
+
+query IT
+SELECT tagged.id, t FROM tagged LEFT JOIN LATERAL unnest(tagged.tags) AS t ON true WHERE tagged.id > 1 ORDER BY tagged.id
+----
+2	NULL
+3	NULL
+4	z
+
+query ITI
+SELECT tagged.id, u.t, u.n FROM tagged CROSS JOIN LATERAL unnest(tagged.tags) WITH ORDINALITY AS u(t, n) WHERE tagged.id = 1 ORDER BY u.n
+----
+1	x	1
+1	y	2
+1	x	3
+
+query TI
+SELECT unnest(tags) AS t, count(*) AS n FROM tagged GROUP BY 1 ORDER BY n DESC, t LIMIT 1
+----
+x	2
+
+query II
+SELECT id, (SELECT count(*) FROM unnest(tagged.tags) AS u WHERE u <> 'y') FROM tagged ORDER BY id
+----
+1	2
+2	0
+3	0
+4	1

@@ -158,7 +158,15 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 
 - **Paths & JSON:** Dotted/bracket paths (`profile.name`, `items[0]`,
   `"$doc"`), `->`/`->>`, JSONB `?`/`?|`/`?&`/`jsonb_set`, `ARRAY[...]`/`ANY`/
-  `ALL`/`UNNEST`, row-value comparisons.
+  `ALL`, row-value comparisons.
+- **`unnest`:** `unnest(array_expr [, ...]) [WITH ORDINALITY] [AS a [(c, ...)]]`
+  as a FROM item reads earlier FROM items (implicitly `LATERAL`; also
+  `CROSS JOIN LATERAL` and `LEFT JOIN LATERAL ... ON true`), placeholders such
+  as `?::text[]`, and outer columns inside a correlated scalar subquery.
+  Several arguments are zipped and NULL-padded. A single-argument `unnest(...)`
+  as a whole SELECT item expands each row like the equivalent lateral FROM
+  item; it must be a `GROUP BY` key in an aggregated SELECT. NULL and empty
+  arrays produce no rows.
 - **Expressions:** Exact decimal arithmetic (`+ - * / %`), `||`, `CAST`/
   `::` (`TEXT`, `BOOL`, `NUMERIC`, `JSON`), `CASE` (≤1,024 arms per statement;
   searched `WHEN` conditions accept comparisons, `IN`, `LIKE`/`ILIKE`, regex

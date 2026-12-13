@@ -61,6 +61,9 @@ func (e *RelationColumnError) Unwrap() error {
 type statementDerived struct {
 	tree *sqlast.SelectStmt
 	stmt *Statement
+	// fn is the sole FROM item when it is a table function; tree and stmt
+	// are then nil and the relation is produced without a child plan.
+	fn   *statementTableFunction
 	exec Exec
 
 	spool relationSpool
@@ -176,7 +179,7 @@ func (s *Statement) markInsertDocumentRelation(
 		}
 		return
 	}
-	if derived := s.derived(); derived != nil {
+	if derived := s.derived(); derived != nil && derived.stmt != nil {
 		derived.stmt.markInsertDocumentOutput(
 			output, argBase+derived.tree.ParamBase, positions, depth+1,
 		)
@@ -188,6 +191,19 @@ func (s *Statement) markInsertDocumentRelation(
 }
 
 func (s *Statement) prepareDerived(argBase int) error {
+	if len(s.tree.From) == 1 && s.tree.From[0].Kind == sqlast.RelationFunction {
+		fn, err := prepareTableFunction(s, nil, &s.tree.From[0])
+		if err != nil {
+			return err
+		}
+		if s.nested == nil {
+			s.nested = new(nestedStatements)
+		}
+		s.nested.derived = &statementDerived{
+			fn: fn, names: fn.names, schema: fn.schema, ordinalSpec: fn.ordinalSpec,
+		}
+		return s.validateRelationReferences()
+	}
 	if len(s.tree.From) == 0 || s.tree.From[0].Kind != sqlast.RelationDerived {
 		return nil
 	}
@@ -485,6 +501,12 @@ func (s *Statement) runDerived(
 	if d == nil {
 		return src, nil
 	}
+	if d.fn != nil {
+		if err := d.fn.fill(s, nil, args, frame, parent.Options.Cancel, "FROM function relation"); err != nil {
+			return Source{}, err
+		}
+		return fromRelationSpool(&d.fn.elems), nil
+	}
 	// The previous successful result was invalidated by runIntoFrame before
 	// this reset, so no surviving cursor can still borrow the old relation.
 	d.spool.reset()
@@ -538,6 +560,10 @@ func (s *Statement) releaseDerived(frame *statementFrame) {
 	if d == nil {
 		return
 	}
+	if d.fn != nil {
+		d.fn.release(frame)
+		return
+	}
 	clearExecBorrowedViews(&d.exec)
 	d.stmt.releaseDerived(frame)
 	d.spool.reset()
@@ -552,6 +578,10 @@ func (s *Statement) releaseDerived(frame *statementFrame) {
 func (s *Statement) discardDerived() {
 	d := s.derived()
 	if d == nil {
+		return
+	}
+	if d.fn != nil {
+		d.fn.discard()
 		return
 	}
 	clearExecBorrowedViews(&d.exec)
