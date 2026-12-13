@@ -133,11 +133,23 @@ type LexemeEntry struct {
 }
 
 // rawLexPos is an intermediate (lexeme span, packed pos+weight) pair staged in
-// TSVector scratch before sorting and deduplication.
+// TSVector scratch before grouping and deduplication.
 type rawLexPos struct {
 	off    uint32
 	length uint32
 	pos    PosEntry // 0 means positionless (stripped)
+}
+
+// lexGroup is one distinct lexeme of a vector under construction: where its
+// bytes are staged, the chain of staged tokens that carry it, and what is
+// needed to order it without touching those bytes in the common case.
+type lexGroup struct {
+	key    uint64 // first eight lexeme bytes, big-endian, zero-padded
+	off    uint32 // span of the first staged occurrence in rawArena
+	length uint32
+	head   uint32 // first staged token of the lexeme, index+1
+	tail   uint32 // last staged token of the lexeme, index+1
+	hash   uint32 // high hash bits; filters probe collisions before a byte compare
 }
 
 // TSVector is a compact, GC-noscan PostgreSQL tsvector backed by flat slices.
@@ -154,6 +166,9 @@ type TSVector struct {
 	portToks     []tin.PortToken
 	rawToks      []rawLexPos
 	rawArena     []byte
+	lexGroups    []lexGroup // distinct lexemes of the staged tokens
+	lexSlots     []uint32   // open-addressing table over lexGroups, index+1
+	lexNext      []uint32   // per staged token: next token of its lexeme, index+1
 	tmpEntries   []LexemeEntry
 	tmpPositions []PosEntry
 	tmpArena     []byte
