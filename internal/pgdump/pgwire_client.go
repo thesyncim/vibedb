@@ -144,6 +144,9 @@ func ImportPGWireConn(
 		// it behind a server-side marker and fences it again before success.
 		return Stats{}, fmt.Errorf("%w over pgwire; use an embedded --db target", ErrBulkUnsupported)
 	}
+	if cfg.ContinueOnError {
+		return Stats{}, fmt.Errorf("%w over pgwire; use an embedded --db target", ErrContinueOnErrorUnsupported)
+	}
 	start := time.Now()
 	lastProgress := start
 
