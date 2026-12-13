@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -30,11 +31,11 @@ func (a *ReplicatedApply) NewPointReadSession(
 	key []byte,
 	found bool,
 	raw []byte,
-	primaryPath []byte,
+	primaryPaths [][]byte,
 	options query.ExecOptions,
 ) (*ReplicatedReadSession, error) {
 	return a.newPointReadSessionInto(
-		ctx, relation, key, found, raw, primaryPath, options, nil,
+		ctx, relation, key, found, raw, primaryPaths, options, nil,
 	)
 }
 
@@ -47,7 +48,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	key []byte,
 	found bool,
 	raw []byte,
-	primaryPath []byte,
+	primaryPaths [][]byte,
 	options query.ExecOptions,
 	reuse *ReplicatedReadSession,
 ) (*ReplicatedReadSession, error) {
@@ -82,7 +83,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 		)
 	}
 	layout, _, _, err := a.pointReadSessionLayoutLocked(
-		relation, primaryPath, key, found, raw, &reader.pointProof,
+		relation, primaryPaths, key, found, raw, &reader.pointProof,
 	)
 	if err != nil {
 		return nil, err
@@ -146,14 +147,14 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 func (a *ReplicatedApply) NewPointReadSessionAtPath(
 	ctx context.Context,
 	relation replication.RelationID,
-	primaryPath []byte,
+	primaryPaths [][]byte,
 	key []byte,
 	found bool,
 	raw []byte,
 	options query.ExecOptions,
 ) (*ReplicatedReadSession, error) {
 	return a.NewPointReadSession(
-		ctx, relation, key, found, raw, primaryPath, options,
+		ctx, relation, key, found, raw, primaryPaths, options,
 	)
 }
 
@@ -162,17 +163,19 @@ func (a *ReplicatedApply) NewPointReadSessionAtPath(
 // check and must not use the returned layout after changing the catalog.
 func (a *ReplicatedApply) pointReadSessionLayoutLocked(
 	relation replication.RelationID,
-	primaryPath, key []byte,
+	primaryPaths [][]byte,
+	key []byte,
 	found bool,
 	raw []byte,
 	proof *replicatedPointSessionProof,
 ) (transactionTableLayout, *table, ReplicatedShardRelationIdentity, error) {
-	return a.pointReadSessionLayoutCheckedLocked(relation, primaryPath, key, found, raw, proof, false)
+	return a.pointReadSessionLayoutCheckedLocked(relation, primaryPaths, key, found, raw, proof, false)
 }
 
 func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	relation replication.RelationID,
-	primaryPath, key []byte,
+	primaryPaths [][]byte,
+	key []byte,
 	found bool,
 	raw []byte,
 	proof *replicatedPointSessionProof,
@@ -183,7 +186,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
 			ErrReplicatedApplyMismatch
 	}
-	warmProof := proof.valid && proof.base.Equal(*base) && proof.apply == a.identity
+	warmProof := proof.valid && proof.base.Equal(*base) && proof.apply.Equal(a.identity)
 	if !warmProof {
 		if err := validateReplicatedShardStoreIdentity(*base); err != nil {
 			return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
@@ -212,7 +215,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 
 	table := a.database.tables[base.UserTable]
 	if table == nil || table != a.table || table.meta == nil ||
-		table.meta.PrimaryKey != base.UserPrimaryKey ||
+		!slices.Equal(tableMetaPrimaryKeys(table.meta), base.UserPrimaryKeys) ||
 		!openedReplicatedRelationMatches(table, descriptor, base.Sidecars) {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
 			fmt.Errorf("%w: live replicated relation metadata differs", ErrReplicatedApplyMismatch)
@@ -223,7 +226,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 			fmt.Errorf("%w: live catalog layout is unavailable", ErrReplicatedApplyMismatch)
 	}
 	layout, ok := epoch.tables[base.UserTable]
-	if !ok || layout.incarnation != table || layout.primaryKey != base.UserPrimaryKey ||
+	if !ok || layout.incarnation != table || !layoutPrimaryKeysMatch(layout, base.UserPrimaryKeys) ||
 		layout.schema != table.schema {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
 			fmt.Errorf("%w: live catalog layout differs from the apply relation", ErrReplicatedApplyMismatch)
@@ -250,7 +253,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 		proof.apply.Placement = ownedReplicatedPlacementProfile(a.identity.Placement)
 		proof.manifest, proof.valid = expectedManifest, true
 	}
-	if len(primaryPath) == 0 || string(primaryPath) != base.UserPrimaryKey {
+	if !primaryPathsMatchStrings(primaryPaths, base.UserPrimaryKeys) {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
 			fmt.Errorf("%w: primary path does not match the live relation", ErrReplicatedApplyMismatch)
 	}
@@ -274,17 +277,18 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	// This protects the constructor if a caller supplies bytes that did not come
 	// directly from PointReadInto, and keeps malformed or stale keys fail-closed.
 	validator := &proof.validator
-	if validator.placement.mapper == nil {
-		validator.placement.mapper = distribution.NewNativeMapper(1)
+	arity := len(base.UserPrimaryKeys)
+	if validator.placement.mapper == nil || len(validator.primaryKeys) != arity {
+		validator.placement.mapper = distribution.NewNativeMapper(arity)
 	}
-	validator.primaryKey, validator.primary = base.UserPrimaryKey, table.primary
+	validator.primaryKeys, validator.primary, validator.primaries = base.UserPrimaryKeys, table.primary, table.primaries
 	validator.maxKeyBytes = base.UserLimits.MaxKeyBytes
 	validator.schema, validator.maxDocumentBytes = table.schema, base.UserLimits.MaxDocumentBytes
 	validator.placement.target = a.identity.Placement.Range
 	defer func() {
 		// The slot owns scratch, but the schema and compiled primary pointer
 		// belong to this live catalog check and must not survive it.
-		validator.primaryKey, validator.primary, validator.schema = "", vibejson.CompiledPointer{}, nil
+		validator.primaryKeys, validator.primary, validator.primaries, validator.schema = nil, vibejson.CompiledPointer{}, nil, nil
 		clear(validator.keyScratch[:cap(validator.keyScratch)])
 		clear(validator.decodeScratch[:cap(validator.decodeScratch)])
 		clear(validator.schemaTape[:cap(validator.schemaTape)])
@@ -333,8 +337,14 @@ func (p *replicatedPointSessionProof) retainedBytes() int64 {
 	}
 	n := int64(cap(p.base.Relations)) * int64(unsafe.Sizeof(ReplicatedShardRelationIdentity{}))
 	for _, s := range []string{p.base.Binding.Distribution, p.base.Binding.Shard,
-		p.base.UserTable, p.base.UserStorage, p.base.UserPrimaryKey,
-		p.apply.Storage, p.apply.CaptureStorage, p.apply.Placement.ShardKey} {
+		p.base.UserTable, p.base.UserStorage,
+		p.apply.Storage, p.apply.CaptureStorage} {
+		n += int64(len(s))
+	}
+	for _, s := range p.base.UserPrimaryKeys {
+		n += int64(len(s))
+	}
+	for _, s := range p.apply.Placement.ShardKeys {
 		n += int64(len(s))
 	}
 	for _, r := range p.base.Relations {
@@ -350,7 +360,14 @@ var _ interface {
 		[]byte,
 		bool,
 		[]byte,
-		[]byte,
+		[][]byte,
 		query.ExecOptions,
 	) (*ReplicatedReadSession, error)
 } = (*ReplicatedApply)(nil)
+
+func layoutPrimaryKeysMatch(layout transactionTableLayout, want []string) bool {
+	if len(want) == 1 && len(layout.primaryKeys) <= 1 {
+		return layout.primaryKey == want[0]
+	}
+	return slices.Equal(layout.primaryKeys, want)
+}

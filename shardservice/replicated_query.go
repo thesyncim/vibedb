@@ -77,6 +77,7 @@ func releasePooledShardRequest(req *ShardRequest) {
 	}
 	params := req.Params
 	paramTypes := req.ParamTypes
+	pkPaths := req.PrimaryKeyRead.PrimaryPaths
 	pkKeys := req.PrimaryKeyRead.Keys
 	scopes := req.AccessScopes
 	giKeys := req.GlobalIndexLookup.KeyTuples
@@ -89,6 +90,10 @@ func releasePooledShardRequest(req *ShardRequest) {
 	if cap(paramTypes) > 0 && cap(paramTypes) <= maxPooledSQLRequestSliceCap {
 		clear(paramTypes[:cap(paramTypes)])
 		req.ParamTypes = paramTypes[:0]
+	}
+	if cap(pkPaths) > 0 && cap(pkPaths) <= MaxPrimaryKeyPaths {
+		clear(pkPaths[:cap(pkPaths)])
+		req.PrimaryKeyRead.PrimaryPaths = pkPaths[:0]
 	}
 	if cap(pkKeys) > 0 && cap(pkKeys) <= maxPooledSQLRequestSliceCap {
 		clear(pkKeys[:cap(pkKeys)])
@@ -465,7 +470,7 @@ type replicatedSQLPointReadSource interface {
 		[]byte,
 		bool,
 		[]byte,
-		[]byte,
+		[][]byte,
 		query.ExecOptions,
 	) (*sqldriver.ReplicatedReadSession, error)
 }
@@ -479,7 +484,7 @@ type replicatedSQLDataReadReuseSource interface {
 
 type replicatedSQLPointReadReuseSource interface {
 	AcquireReplicatedPointRead(
-		context.Context, replication.RelationID, []byte, bool, []byte, []byte,
+		context.Context, replication.RelationID, []byte, bool, []byte, [][]byte,
 		string, []sqldriver.ParamType, bool, query.ExecOptions,
 	) (*sqldriver.ReplicatedReadLease, error)
 }
@@ -1349,7 +1354,7 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 	cursor := &frame.cursor
 	defer cursor.Close()
 	if req.PrimaryKeyRead.present() {
-		err = prepared.QueryCandidateKeysInto(ctx, runtimeArgs(req.Params), req.PrimaryKeyRead.PrimaryPath, req.PrimaryKeyRead.Keys, cursor)
+		err = prepared.QueryCandidateKeysInto(ctx, runtimeArgs(req.Params), req.PrimaryKeyRead.PrimaryPaths, req.PrimaryKeyRead.Keys, cursor)
 	} else {
 		err = prepared.QueryInto(ctx, runtimeArgs(req.Params), cursor)
 	}
@@ -1425,10 +1430,10 @@ func executeFencedSQLPointBudget(
 	defer func() { err = endReplicatedSQLMemory(&frame.memory, flag, err) }()
 	if reusable, ok := source.(interface {
 		AcquireReplicatedTrustedPointReadInto(context.Context, replication.RelationID, []byte,
-			replicatedstate.PointReadResult, []byte, string, []sqldriver.ParamType, bool, query.ExecOptions, *sqldriver.ReplicatedReadLease) error
+			replicatedstate.PointReadResult, [][]byte, string, []sqldriver.ParamType, bool, query.ExecOptions, *sqldriver.ReplicatedReadLease) error
 	}); ok && point.Fence.Applied != 0 && point.Fence.RelationManifestDigest != ([32]byte{}) {
 		err := reusable.AcquireReplicatedTrustedPointReadInto(ctx, primary.Relation, primary.Keys[0],
-			point, primary.PrimaryPath, req.SQL, req.ParamTypes, req.PartialAggregate, options, &frame.point)
+			point, primary.PrimaryPaths, req.SQL, req.ParamTypes, req.PartialAggregate, options, &frame.point)
 		if err == nil {
 			return executeFencedSQLLease(ctx, &frame.point, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL, &frame.encodedBuf)
 		}
@@ -1438,10 +1443,10 @@ func executeFencedSQLPointBudget(
 	}
 	if reusable, ok := source.(interface {
 		AcquireReplicatedPointReadInto(context.Context, replication.RelationID, []byte, bool,
-			[]byte, []byte, string, []sqldriver.ParamType, bool, query.ExecOptions, *sqldriver.ReplicatedReadLease) error
+			[]byte, [][]byte, string, []sqldriver.ParamType, bool, query.ExecOptions, *sqldriver.ReplicatedReadLease) error
 	}); ok {
 		err := reusable.AcquireReplicatedPointReadInto(ctx, primary.Relation, primary.Keys[0],
-			point.Found, point.Value, primary.PrimaryPath, req.SQL, req.ParamTypes, req.PartialAggregate, options, &frame.point)
+			point.Found, point.Value, primary.PrimaryPaths, req.SQL, req.ParamTypes, req.PartialAggregate, options, &frame.point)
 		if err == nil {
 			return executeFencedSQLLease(ctx, &frame.point, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL, &frame.encodedBuf)
 		}
@@ -1452,7 +1457,7 @@ func executeFencedSQLPointBudget(
 	if reusable, ok := source.(replicatedSQLPointReadReuseSource); ok {
 		lease, acquireErr := reusable.AcquireReplicatedPointRead(
 			ctx, primary.Relation, primary.Keys[0], point.Found, point.Value,
-			primary.PrimaryPath, req.SQL, req.ParamTypes, req.PartialAggregate,
+			primary.PrimaryPaths, req.SQL, req.ParamTypes, req.PartialAggregate,
 			options,
 		)
 		if acquireErr == nil {
@@ -1464,7 +1469,7 @@ func executeFencedSQLPointBudget(
 	}
 	session, err := source.NewPointReadSession(
 		ctx, primary.Relation, primary.Keys[0], point.Found, point.Value,
-		primary.PrimaryPath, options,
+		primary.PrimaryPaths, options,
 	)
 	if err != nil {
 		return fencedSQLResult{}, err
@@ -1480,7 +1485,7 @@ func executeFencedSQLPointBudget(
 	cursor := &frame.cursor
 	defer cursor.Close()
 	if err := prepared.QueryCandidateKeysInto(
-		ctx, runtimeArgs(req.Params), primary.PrimaryPath, primary.Keys, cursor,
+		ctx, runtimeArgs(req.Params), primary.PrimaryPaths, primary.Keys, cursor,
 	); err != nil {
 		return fencedSQLResult{}, err
 	}
@@ -1524,7 +1529,7 @@ func executeFencedSQLLease(
 	defer func() { _ = cursor.Close() }()
 	if req.PrimaryKeyRead.present() {
 		err = lease.QueryCandidateKeysInto(
-			ctx, runtimeArgs(req.Params), req.PrimaryKeyRead.PrimaryPath,
+			ctx, runtimeArgs(req.Params), req.PrimaryKeyRead.PrimaryPaths,
 			req.PrimaryKeyRead.Keys, cursor,
 		)
 	} else {

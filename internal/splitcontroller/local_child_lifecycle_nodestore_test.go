@@ -178,7 +178,7 @@ func newStagedSplitChildFixture(t *testing.T, salt byte) stagedSplitChildFixture
 		TxnLimits:   durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format:        sqldriver.ReplicatedPlacementProfileFormat,
-			ShardKey:      "/tenant",
+			ShardKeys:     []string{"/tenant"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         plan.children[1].Range,

@@ -186,7 +186,7 @@ func NewDurableCatalog(options DurableCatalogOptions) (DurableCatalog, error) {
 			return DurableCatalog{}, ErrDurableCatalogFixture
 		}
 		profiles = append(profiles, gateway.ReplicatedTableProfile{
-			Table: group.Table, Relation: group.Relation, PrimaryKey: group.PrimaryKey,
+			Table: group.Table, Relation: group.Relation, PrimaryKeys: []string{group.PrimaryKey},
 			SchemaGeneration:    route.Command.SchemaGeneration,
 			LogicalSchemaDigest: route.LogicalSchemaDigest,
 			MaxKeyBytes:         group.MaxKeyBytes, MaxDocumentBytes: group.MaxDocumentBytes,
@@ -205,7 +205,7 @@ func NewDurableCatalog(options DurableCatalogOptions) (DurableCatalog, error) {
 				Columns: []string{table.PrimaryKey},
 			})
 			profiles = append(profiles, gateway.ReplicatedTableProfile{
-				Table: table.Table, Relation: table.Relation, PrimaryKey: table.PrimaryKey,
+				Table: table.Table, Relation: table.Relation, PrimaryKeys: []string{table.PrimaryKey},
 				SchemaGeneration:    route.Command.SchemaGeneration,
 				LogicalSchemaDigest: route.LogicalSchemaDigest,
 				MaxKeyBytes:         table.MaxKeyBytes,

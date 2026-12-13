@@ -45,22 +45,22 @@ type persistedGatewaySplitSource struct {
 const gatewaySplitDescendantRootsNested = "nested"
 
 type persistedGatewaySplitPlacement struct {
-	Format        uint16  `json:"format"`
-	ShardKey      string  `json:"shard_key"`
-	TupleVersion  uint16  `json:"tuple_version"`
-	MapperVersion uint16  `json:"mapper_version"`
-	RangeStart    [8]byte `json:"range_start"`
-	RangeEnd      [8]byte `json:"range_end"`
-	RangeEndMax   bool    `json:"range_end_max"`
+	Format        uint16   `json:"format"`
+	ShardKeys     []string `json:"shard_keys"`
+	TupleVersion  uint16   `json:"tuple_version"`
+	MapperVersion uint16   `json:"mapper_version"`
+	RangeStart    [8]byte  `json:"range_start"`
+	RangeEnd      [8]byte  `json:"range_end"`
+	RangeEndMax   bool     `json:"range_end_max"`
 }
 
 func persistGatewaySplitPlacement(p sqldriver.ReplicatedPlacementProfile) persistedGatewaySplitPlacement {
-	return persistedGatewaySplitPlacement{Format: p.Format, ShardKey: p.ShardKey, TupleVersion: uint16(p.TupleVersion), MapperVersion: uint16(p.MapperVersion),
+	return persistedGatewaySplitPlacement{Format: p.Format, ShardKeys: slices.Clone(p.ShardKeys), TupleVersion: uint16(p.TupleVersion), MapperVersion: uint16(p.MapperVersion),
 		RangeStart: p.Range.Start, RangeEnd: p.Range.End.Point, RangeEndMax: p.Range.End.Max}
 }
 
 func (p persistedGatewaySplitPlacement) open() sqldriver.ReplicatedPlacementProfile {
-	return sqldriver.ReplicatedPlacementProfile{Format: p.Format, ShardKey: p.ShardKey, TupleVersion: distribution.TupleVersion(p.TupleVersion), MapperVersion: distribution.MapperVersion(p.MapperVersion),
+	return sqldriver.ReplicatedPlacementProfile{Format: p.Format, ShardKeys: slices.Clone(p.ShardKeys), TupleVersion: distribution.TupleVersion(p.TupleVersion), MapperVersion: distribution.MapperVersion(p.MapperVersion),
 		Range: distribution.KeyRange{Start: p.RangeStart, End: distribution.KeyspaceEnd{Point: p.RangeEnd, Max: p.RangeEndMax}}}
 }
 
@@ -204,14 +204,15 @@ func gatewayHotSplitSources(manifest gatewayReplicaControlManifest, catalog *gat
 		profile, tableFound := byTable[source.Table]
 		placement, placed := catalog.Placement(source.Table)
 		if !found || !tableFound || !placed || placement.Distribution != descriptor.Distribution ||
-			len(placement.Columns) != 1 || placement.Columns[0] != source.Template.ShardKey ||
+			len(placement.Columns) < 1 || len(placement.Columns) > distribution.KeyspaceWidth ||
+			!slices.Equal(placement.Columns, source.Template.ShardKeys) ||
 			!gatewaySplitSourceMatches(source, descriptor, profile) || !validGatewaySplitTemplate(source.Template) ||
 			len(descriptor.Replicas) != gateway.ServingReplicaCount {
 			return nil, fmt.Errorf("%w: source %x catalog %d group/schema placement", hotshard.ErrInvalidPressureCut, source.Group.GroupID, catalog.Generation())
 		}
 		if !gatewaySplitSourceSQLIdentityMatches(source) || !gatewaySplitSourceProfilesMatch(source, byDistribution[descriptor.Distribution]) || source.SQL.Binding.Distribution != string(descriptor.Distribution) ||
 			source.SQL.Binding.Shard != string(descriptor.Shard) || source.SQL.Binding.AllocationGeneration != uint64(descriptor.AllocationGeneration) ||
-			source.SQL.UserPrimaryKey != profile.PrimaryKey || source.SQL.UserLimits.MaxKeyBytes != int(profile.MaxKeyBytes) ||
+			!slices.Equal(source.SQL.UserPrimaryKeys, profile.PrimaryKeys) || source.SQL.UserLimits.MaxKeyBytes != int(profile.MaxKeyBytes) ||
 			source.SQL.UserLimits.MaxDocumentBytes != int(profile.MaxDocumentBytes) ||
 			source.SQL.UserLimits.MaxBatchDocuments != source.Template.MaxBatchDocuments || source.SQL.UserLimits.MaxBatchBytes != source.Template.MaxBatchBytes {
 			return nil, fmt.Errorf("%w: source %x SQL identity/profile", hotshard.ErrInvalidPressureCut, source.Group.GroupID)
@@ -268,7 +269,7 @@ func gatewayHotSplitSources(manifest gatewayReplicaControlManifest, catalog *gat
 
 func gatewaySplitSourcePlacementMatches(source gatewaySplitSource) bool {
 	p, t := source.Placement, source.Template
-	return p.Format == t.Format && p.ShardKey == t.ShardKey && uint16(p.TupleVersion) == t.TupleVersion && uint16(p.MapperVersion) == t.MapperVersion
+	return p.Format == t.Format && slices.Equal(p.ShardKeys, t.ShardKeys) && uint16(p.TupleVersion) == t.TupleVersion && uint16(p.MapperVersion) == t.MapperVersion
 }
 
 func gatewaySplitSourceRetainedRangeMatches(source gatewaySplitSource, descriptor gateway.ReplicatedShardDescriptor, current distribution.KeyRange) bool {
@@ -338,7 +339,7 @@ func gatewaySplitSourceProfilesMatch(source gatewaySplitSource, profiles []gatew
 			return false
 		}
 		if profile.Relation == 1 {
-			if relation.Kind != sqldriver.ReplicatedShardRelationJSON || profile.PrimaryKey != source.SQL.UserPrimaryKey {
+			if relation.Kind != sqldriver.ReplicatedShardRelationJSON || !slices.Equal(profile.PrimaryKeys, source.SQL.UserPrimaryKeys) {
 				return false
 			}
 			base++

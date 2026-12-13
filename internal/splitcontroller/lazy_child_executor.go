@@ -289,7 +289,7 @@ func (executor *LazyReplicatedChildExecutor) open(
 		reserved, present, reservationErr := database.ReplicatedChildApplyReservation(
 			executor.options.Replica.SQL,
 		)
-		if reservationErr != nil || !present || reserved != identity {
+		if reservationErr != nil || !present || !reserved.Equal(identity) {
 			_ = database.Close()
 			return errors.Join(ErrRuntimeStore, reservationErr)
 		}
@@ -299,7 +299,7 @@ func (executor *LazyReplicatedChildExecutor) open(
 			replicatedApplyOptions(executor.options.Replica.Apply),
 		)
 	}
-	if err != nil || identity != executor.options.Replica.Apply {
+	if err != nil || !identity.Equal(executor.options.Replica.Apply) {
 		if database != nil {
 			_ = database.Close()
 		}

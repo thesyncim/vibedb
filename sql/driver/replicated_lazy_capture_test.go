@@ -180,7 +180,7 @@ func TestReplicatedApplyLazyCaptureZeroFilesBeforeSplit(t *testing.T) {
 			}
 			defer reopened.Close()
 			reopenedClaim, reopenedID, err := reopened.OpenReplicatedApply(base, bootstrap, options)
-			if err != nil || reopenedID != identity {
+			if err != nil || !reopenedID.Equal(identity) {
 				t.Fatalf("reopened OpenReplicatedApply = (%+v, %v)", reopenedID, err)
 			}
 			defer reopenedClaim.Close()

@@ -130,7 +130,7 @@ func TestGatewayAutomaticReplicaReplacementProcesses(t *testing.T) {
 		TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024,
 			MaxBytes: 384 << 20}, Placement: sqldriver.ReplicatedPlacementProfile{
 			Format:        sqldriver.ReplicatedPlacementProfileFormat,
-			ShardKey:      gateway.ReplicatedCatalogPrimaryKey,
+			ShardKeys:     []string{gateway.ReplicatedCatalogPrimaryKey},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -788,7 +788,7 @@ func replicaProcessCatalog(t testing.TB, nodes [5]rafttransport.NodeID,
 	snapshot, err := gateway.NewSnapshotWithReplicatedTableMetadata(config, endpoints, 1, nil, nil,
 		[]gateway.ReplicatedShardDescriptor{descriptor, secondaryDescriptor},
 		[]gateway.ReplicatedTableProfile{{Table: gateway.ReplicatedCatalogTable, Relation: 1,
-			PrimaryKey: gateway.ReplicatedCatalogPrimaryKey, SchemaGeneration: authority.SchemaGeneration,
+			PrimaryKeys: []string{gateway.ReplicatedCatalogPrimaryKey}, SchemaGeneration: authority.SchemaGeneration,
 			LogicalSchemaDigest: replication.Digest(logicalDigest), MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20}})
 	if err != nil {
 		t.Fatal(err)

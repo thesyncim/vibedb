@@ -35,7 +35,7 @@ func TestDevTableSchemaGrammarDerivesLocalAndGlobalIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if table.Table != "dev_indexed" || table.PrimaryKey != "/id" ||
+	if table.Table != "dev_indexed" || !slices.Equal(table.PrimaryKeys, []string{"/id"}) ||
 		table.CreateTable != "CREATE TABLE dev_indexed (id TEXT PRIMARY KEY, email TEXT NOT NULL, team TEXT NOT NULL, kind TEXT NOT NULL)" ||
 		len(table.Indexes) != 3 || !slices.Equal(table.GlobalIndexes, []string{"by_team"}) {
 		t.Fatalf("declaration=%+v", table)
@@ -50,7 +50,7 @@ func TestDevTableSchemaGrammarDerivesLocalAndGlobalIndexes(t *testing.T) {
 	if !slices.Equal(schema.statements, wantStatements) {
 		t.Fatalf("statements=%q", schema.statements)
 	}
-	relations := schema.globalRelations()
+	relations := schema.globalRelations(len(table.PrimaryKeys))
 	if len(relations) != 2 || relations[0].Relation != 2 || relations[0].Table != "dev_indexed__by_email" || !relations[0].Unique ||
 		relations[0].IndexID != devTableIndexID(4, 1) || relations[1].Relation != 3 || relations[1].Unique ||
 		relations[1].IndexID != devTableIndexID(4, 2) || relations[1].BucketBits != distribution.DefaultVirtualBucketBits {
@@ -148,6 +148,8 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, c TEXT, UNIQUE (a, b, c))",
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES other (x, y) ON DELETE CASCADE)",
+		"CREATE TABLE t (a TEXT, b TEXT, PRIMARY KEY (a, b))",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT) USING columnar",
 	} {
 		if _, err := declareDevTableSchema(accepted, nil); err != nil {
 			t.Fatalf("expected %q to be accepted, got %v", accepted, err)
@@ -161,8 +163,8 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 		reason string
 	}{
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a INTEGER DEFAULT currval('s'))", "sequence-backed column DEFAULT"},
-		{"CREATE TABLE t (a TEXT, b TEXT, PRIMARY KEY (a, b))", "exactly one single-column PRIMARY KEY"},
-		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT) USING hash", "CREATE TABLE ... USING is not supported"},
+		{"CREATE TABLE t (a TEXT, b BOOLEAN, PRIMARY KEY (a, b))", "must be a string or numeric type"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT) USING hash", "CREATE TABLE ... USING hash is not supported"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT); CREATE UNIQUE INDEX i ON t (a) WHERE a IS NOT NULL", "no access method, WHERE, or INCLUDE"},
 		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES other (x, y) ON DELETE SET DEFAULT)", "ON DELETE SET DEFAULT"},
 	} {
@@ -180,12 +182,12 @@ func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
 	// The shard preparer, which every provisioning path (dev, serve manifests,
 	// the operator) reaches, requires UNIQUE to be lowered into global index
 	// relations rather than passed raw to a shard's local CREATE TABLE.
-	err := sqldriver.ValidateReplicatedChildSchemaDefinition("t", "/id",
+	err := sqldriver.ValidateReplicatedChildSchemaDefinition("t", []string{"/id"},
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT UNIQUE)", nil, nil)
 	if err == nil || !errors.Is(err, sqldriver.ErrReplicatedShardStoreProfile) || !strings.Contains(err.Error(), "global index relation") {
 		t.Fatalf("preparer accepted an unlowered inline UNIQUE constraint: %v", err)
 	}
-	if err := sqldriver.ValidateReplicatedChildSchemaDefinition("t", "/id",
+	if err := sqldriver.ValidateReplicatedChildSchemaDefinition("t", []string{"/id"},
 		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x', n INTEGER CHECK (n > 0))", nil, nil); err != nil {
 		t.Fatalf("preparer refused enforced DEFAULT/CHECK: %v", err)
 	}
@@ -301,7 +303,7 @@ func TestDevTableSchemaMultiColumnUniqueLoweringAndProofs(t *testing.T) {
 		!slices.Equal(schema.globals[1].Paths, []string{"/a", "/b", "/c"}) {
 		t.Fatalf("globals = %+v", schema.globals)
 	}
-	relations := schema.globalRelations()
+	relations := schema.globalRelations(len(table.PrimaryKeys))
 	if len(relations) != 2 || relations[0].KeyArity != 2 || relations[1].KeyArity != 3 {
 		t.Fatalf("relations = %+v, want KeyArity 2 and 3", relations)
 	}
@@ -353,8 +355,8 @@ func TestDevTableSchemaMultiColumnUniqueLoweringAndProofs(t *testing.T) {
 	}
 	for _, global := range fxSchema.globals {
 		placement, ok := addition.Placement(global.Relation)
-		if !ok || !slices.Equal(placement.Columns, []string{global.Paths[0]}) {
-			t.Fatalf("relation %q placement=%+v ok=%t, want colocated single-column placement on %q", global.Relation, placement, ok, global.Paths[0])
+		if !ok || !placement.Colocated || !slices.Equal(placement.Columns, global.Paths) {
+			t.Fatalf("relation %q placement=%+v ok=%t, want colocated placement on %q", global.Relation, placement, ok, global.Paths)
 		}
 		if _, err := addition.CompileGlobalIndex(fixture.table.Table, global.Name); err != nil {
 			t.Fatalf("CompileGlobalIndex(%q): %v", global.Name, err)
@@ -455,14 +457,14 @@ func newDevIndexedTestFixture(t *testing.T, source string, globals []string) dev
 		bootstrap.TopologyRecoveryEpoch = group.TopologyRecoveryEpoch
 		prepared, err := rf3testfixture.PrepareMember(rf3testfixture.MemberOptions{
 			Root: member.GroupRoot, Table: table.Table, CreateTable: table.CreateTable,
-			SchemaStatements: schema.statements, GlobalIndexes: schema.globalRelations(),
+			SchemaStatements: schema.statements, GlobalIndexes: schema.globalRelations(len(table.PrimaryKeys)),
 			Identity: raftstore.Identity{ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
 				Distribution: table.Distribution, Shard: "all", AllocationGeneration: 1, ShardIncarnation: group.ShardIncarnation,
 				GroupID: group.GroupID, MemberID: member.Member, StoreID: store},
 			Key: key, WAL: minimumDevTestWALOptions(), Bootstrap: bootstrap, Authority: authority,
 			Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: 128, RetryWindow: 8,
 				TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 4096, MaxBytes: 384 << 20},
-				Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: table.PrimaryKey,
+				Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: table.PrimaryKeys,
 					TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 					Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}},
 		})
@@ -487,10 +489,10 @@ func newDevIndexedTestFixture(t *testing.T, source string, globals []string) dev
 			ClusterID: hex.EncodeToString(group.ClusterID[:]), ClusterIncarnation: hex.EncodeToString(group.ClusterIncarnation[:]),
 			TopologyRecoveryEpoch: group.TopologyRecoveryEpoch, AllocationGeneration: 1,
 			ShardIncarnation: table.ShardIncarnation, GroupID: table.GroupID, MemberID: member.Member, StoreID: member.Store,
-			Table: table.Table, CreateTable: table.CreateTable, SchemaStatements: schema.statements, GlobalIndexes: schema.globalRelations(),
+			Table: table.Table, CreateTable: table.CreateTable, SchemaStatements: schema.statements, GlobalIndexes: schema.globalRelations(len(table.PrimaryKeys)),
 			Authority: devPrepareAuthority{ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: 1,
 				RoutingVersion: 1, RouteGeneration: 1},
-			Apply: devPrepareApplyProfile(table.PrimaryKey, [32]byte{})}
+			Apply: devPrepareApplyProfile(table.PrimaryKeys, [32]byte{})}
 		for _, peer := range members {
 			prepare.Members = append(prepare.Members, devPrepareMember{MemberID: peer.Member, NodeID: peer.Node, PeerAddress: peer.Peer})
 		}

@@ -699,7 +699,7 @@ func mergeChildPlanObservations(
 
 func sameChildObservationBase(left, right ChildObservation) bool {
 	return left.Child == right.Child && left.Phase == right.Phase &&
-		left.ApplyIdentity == right.ApplyIdentity && left.ApplyProfile == right.ApplyProfile &&
+		left.ApplyIdentity.Equal(right.ApplyIdentity) && left.ApplyProfile == right.ApplyProfile &&
 		left.WALBinding == right.WALBinding && left.RuntimeIdentity == right.RuntimeIdentity
 }
 

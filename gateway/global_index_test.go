@@ -53,7 +53,7 @@ func testGlobalIndexDescriptor() IndexDescriptor {
 		IndexID: 51, Incarnation: 2, Table: "messages", Name: "by_email",
 		Relation: "messages_email_index", Paths: []string{"/email"},
 		LocatorPaths: []string{"/tenant_id", "/id"},
-		PrimaryPath:  "/id",
+		PrimaryPaths: []string{"/id"},
 		Flags:        IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
 	}
 }
@@ -110,7 +110,7 @@ func TestGlobalIndexMetadataPersistenceAndFences(t *testing.T) {
 		t.Fatal("same global index incarnation changed locator order")
 	}
 	changed = testGlobalIndexDescriptor()
-	changed.PrimaryPath = "/tenant_id"
+	changed.PrimaryPaths = []string{"/tenant_id"}
 	next, err = NewSnapshotWithIndexes(config, endpoints, 10, []IndexDescriptor{changed})
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +130,7 @@ func TestGlobalIndexMetadataPersistenceAndFences(t *testing.T) {
 		t.Fatal("global locator missing base placement path succeeded")
 	}
 	changed = testGlobalIndexDescriptor()
-	changed.PrimaryPath = ""
+	changed.PrimaryPaths = nil
 	if _, err := NewSnapshotWithIndexes(config, endpoints, 10, []IndexDescriptor{changed}); err == nil {
 		t.Fatal("global locator without a certified primary path succeeded")
 	}
@@ -393,7 +393,7 @@ func TestGlobalIndexBaseCallsCarrySortedNativePrimaryCandidates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(calls) != 1 || string(calls[0].req.PrimaryKeyRead.PrimaryPath) != "/id" ||
+	if len(calls) != 1 || len(calls[0].req.PrimaryKeyRead.PrimaryPaths) != 1 || string(calls[0].req.PrimaryKeyRead.PrimaryPaths[0]) != "/id" ||
 		len(calls[0].req.PrimaryKeyRead.Keys) != 2 ||
 		bytes.Compare(calls[0].req.PrimaryKeyRead.Keys[0], calls[0].req.PrimaryKeyRead.Keys[1]) >= 0 {
 		t.Fatalf("base candidate calls = %+v", calls)

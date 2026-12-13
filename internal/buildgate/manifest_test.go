@@ -293,3 +293,49 @@ func TestPreOverflowLZ4AndAdaptiveJournalDiskGrammarIsRejected(t *testing.T) {
 		t.Fatalf("pre-overflow-LZ4 disk adoption = %v, want ErrDiskGrammar", err)
 	}
 }
+
+// buildgateBeforeCompositePKAndColumnar freezes the wire and disk identities
+// immediately before composite PRIMARY KEY (arity 1..4) placement/wire frames
+// and VCSB columnar primary-stripe storage were admitted.
+var buildgateBeforeCompositePKAndColumnar = Profile{
+	WireGrammar: GrammarID{
+		0x67, 0x78, 0xc8, 0xaf, 0xa1, 0xfd, 0x28, 0x6d,
+		0x60, 0x8d, 0x29, 0x44, 0xd9, 0x79, 0x76, 0xa1,
+	},
+	DiskGrammar: GrammarID{
+		0x64, 0x7c, 0xcc, 0x17, 0xf0, 0x8b, 0xa6, 0x02,
+		0x2d, 0x35, 0xea, 0xd1, 0x86, 0x67, 0x5c, 0xab,
+	},
+	Provided: CapabilitySet{
+		1<<CapabilityRaftTransport | 1<<CapabilityGatewayShardTransport,
+	},
+	Required: CapabilitySet{
+		1<<CapabilityRaftTransport | 1<<CapabilityGatewayShardTransport,
+	},
+}
+
+func TestPreCompositePKAndColumnarGrammarIsRejected(t *testing.T) {
+	current := CurrentProfile()
+	legacy := buildgateBeforeCompositePKAndColumnar
+	if current.WireGrammar == legacy.WireGrammar || current.DiskGrammar == legacy.DiskGrammar {
+		t.Fatal("current manifest retained the pre-composite-pk/columnar grammar identity")
+	}
+	if _, err := CheckCompatibility(current, legacy); !errors.Is(err, ErrWireGrammar) {
+		t.Fatalf("pre-composite-pk/current peer compatibility = %v, want ErrWireGrammar", err)
+	}
+	diskOnlyLegacy := current
+	diskOnlyLegacy.DiskGrammar = legacy.DiskGrammar
+	if _, err := CheckCompatibility(current, diskOnlyLegacy); !errors.Is(err, ErrDiskGrammar) {
+		t.Fatalf("pre-composite-pk disk-only compatibility = %v, want ErrDiskGrammar", err)
+	}
+	gate, err := NewCurrentDiskGate(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gate.AuthorizeDiskAdoption(DiskIdentity{
+		Grammar:  legacy.DiskGrammar,
+		Required: legacy.Required,
+	}); !errors.Is(err, ErrDiskGrammar) {
+		t.Fatalf("pre-composite-pk disk adoption = %v, want ErrDiskGrammar", err)
+	}
+}

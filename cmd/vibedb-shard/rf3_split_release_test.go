@@ -214,7 +214,7 @@ func rf3SplitReleaseSource(t *testing.T) (*replicatedstate.Machine, *gateway.Sna
 		RequestLedgerRanges: []gateway.DurableRequestLedgerRangeDescriptor{{Identity: replication.Digest{0x91}}},
 		Replicas:            replicas,
 	}}, []gateway.ReplicatedTableProfile{{Table: gateway.ReplicatedCatalogTable, Relation: 1,
-		PrimaryKey: gateway.ReplicatedCatalogPrimaryKey, SchemaGeneration: 1, LogicalSchemaDigest: logical,
+		PrimaryKeys: []string{gateway.ReplicatedCatalogPrimaryKey}, SchemaGeneration: 1, LogicalSchemaDigest: logical,
 		MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20}})
 	if err != nil {
 		t.Fatal(err)

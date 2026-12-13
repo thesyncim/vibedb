@@ -65,7 +65,7 @@ func (owner *rf3NodeOwner) ensurePreparedGroup(manifest rf3Manifest, base sqldri
 	if err != nil {
 		return nil, errors.Join(err, database.Close())
 	}
-	if actual != applyID || claim.Applied() != index || !proto.Equal(claim.Published().ConfState, expected.GetMetadata().GetConfState()) {
+	if !actual.Equal(applyID) || claim.Applied() != index || !proto.Equal(claim.Published().ConfState, expected.GetMetadata().GetConfState()) {
 		return nil, errors.Join(errPrepareRF3, claim.Close(), database.Close())
 	}
 	descriptor := raftstore.GroupDescriptor{TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch, AllocationGeneration: binding.AllocationGeneration, MemberID: binding.MemberID, GroupID: binding.GroupID, ShardIncarnation: binding.ShardIncarnation, StoreID: binding.StoreID, Distribution: binding.Distribution, Shard: binding.Shard}

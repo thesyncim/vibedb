@@ -726,7 +726,7 @@ func (t *tx) stageCreateTable(
 		pointer = pointers[0]
 		primary = primaries[0]
 	}
-	if err := d.cluster.validatePlacementLocality(definition.Name, pointer); err != nil {
+	if err := d.cluster.validatePlacementLocality(definition.Name, pointers); err != nil {
 		return nil, err
 	}
 
@@ -734,7 +734,7 @@ func (t *tx) stageCreateTable(
 	if ct := statement.Tree().CreateTable; ct != nil {
 		idxOrdinal := 0
 		addUnique := func(paths []string) {
-			if len(paths) == 0 || (len(paths) == 1 && paths[0] == pointer) {
+			if len(paths) == 0 || slices.Equal(paths, pointers) {
 				return
 			}
 			idxOrdinal++
@@ -886,11 +886,8 @@ func (t *tx) stageCreateTable(
 	if ct := statement.Tree().CreateTable; ct != nil && ct.AccessMethod != "" {
 		switch ct.AccessMethod {
 		case "columnar":
-			if d.checkpointGroup != nil {
-				return nil, errors.New("vibedb: USING columnar is not supported on replicated checkpoint-group tables")
-			}
 			columnar = true
-		case "heap", "document":
+		case "row", "heap", "document":
 		default:
 			return nil, fmt.Errorf("vibedb: unsupported table access method %q", ct.AccessMethod)
 		}

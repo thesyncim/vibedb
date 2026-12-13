@@ -36,8 +36,8 @@ func preparedDirectInt64Delta(
 		return nil, false
 	}
 	update := statement.prepared.statement.Update
-	if !replicatedSQLExactPrimaryFilter(update.Filter, profile.PrimaryKey) ||
-		replicatedSQLUpdateAssignsPrimary(update, profile.PrimaryKey) {
+	if !replicatedSQLExactPrimaryFilter(update.Filter, profile.PrimaryKeys) ||
+		replicatedSQLUpdateAssignsPrimary(update, profile.PrimaryKeys) {
 		return nil, false
 	}
 	if constraints := snapshot.declaredTableConstraints(profile.Table); constraints.HasGenerated() || len(constraints.ForeignKeys()) != 0 || len(snapshot.referencingForeignKeys(profile.Table)) != 0 {

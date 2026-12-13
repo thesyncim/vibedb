@@ -191,7 +191,7 @@ func newRF3PointReadRequest(
 		MaxRows:              1, MaxResultBytes: 4096,
 		PrimaryKeyRead: shardservice.PrimaryKeyReadRequest{
 			Relation: 1, MaxDocumentBytes: 4 << 20,
-			PrimaryPath: []byte("/id"), Keys: [][]byte{key},
+			PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{key},
 		},
 	}
 	var encoded bytes.Buffer

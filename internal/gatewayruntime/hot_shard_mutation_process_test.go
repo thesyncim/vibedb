@@ -123,7 +123,7 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 	apply := sqldriver.ReplicatedApplyOptions{MaxSessions: 64, RetryWindow: 16,
 		TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024,
 			MaxBytes: 384 << 20}, Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: "/id",
+			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -223,7 +223,7 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 				Lifecycle: gateway.IndexReady},
 			{IndexID: 41, Incarnation: 7, Table: "messages", Name: "by_email",
 				Relation: "messages_email", Paths: []string{"/email"},
-				LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+				LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
 				Flags:     gateway.IndexGlobal | gateway.IndexUnique | gateway.IndexOrdered,
 				Lifecycle: gateway.IndexReady},
 		},
@@ -1342,7 +1342,7 @@ func hotMutationControlManifest(t *testing.T, root string, groupNodes [3][5]raft
 			}
 			entry.LocalIndexes = []persistedGatewaySplitIndex{{Name: "by_kind", Paths: []string{"/kind"}}}
 			entry.Template.MaxSessions, entry.Template.RetryWindow, entry.Template.TxnLimits = apply.MaxSessions, apply.RetryWindow, apply.TxnLimits
-			entry.Template.Format, entry.Template.ShardKey = apply.Placement.Format, placement.Columns[0]
+			entry.Template.Format, entry.Template.ShardKeys = apply.Placement.Format, append([]string(nil), placement.Columns...)
 			entry.Placement = persistGatewaySplitPlacement(apply.Placement)
 			entry.Template.TupleVersion, entry.Template.MapperVersion = uint16(apply.Placement.TupleVersion), uint16(apply.Placement.MapperVersion)
 			for _, replica := range source.Replicas {

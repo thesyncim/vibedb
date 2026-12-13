@@ -796,7 +796,7 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 	}
 	selected, _, err := openReplicatedSchemaCatalogImage(raw)
 	if err != nil || selected.ReplicatedShardStore == nil || selected.ReplicatedApply == nil ||
-		!selected.ReplicatedShardStore.Equal(expected) || selected.ReplicatedApply.identity() != expectedApply {
+		!selected.ReplicatedShardStore.Equal(expected) || !selected.ReplicatedApply.identity().Equal(expectedApply) {
 		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	committedApplied, err := replicatedSchemaActivationCommittedApplied(record, marker.sourceApplied)

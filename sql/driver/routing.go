@@ -90,13 +90,13 @@ func newPlacementBinding(cfg distribution.ClusterConfig, table string) (*placeme
 // keyContainsShardColumns for their compound paths. Pointer spellings are
 // compared directly, matching the driver's column identity. It returns
 // ErrShardKeyNotLocal on violation, failing closed.
-func validateShardKeyLocality(table string, shardColumns []string, primaryKey string) error {
-	if keyContainsShardColumns([]string{primaryKey}, shardColumns) {
+func validateShardKeyLocality(table string, shardColumns, primaryKeys []string) error {
+	if keyContainsShardColumns(primaryKeys, shardColumns) {
 		return nil
 	}
 	return fmt.Errorf(
-		"%w: table %q primary key %q does not contain shard-key columns %v",
-		ErrShardKeyNotLocal, table, primaryKey, shardColumns)
+		"%w: table %q primary key %v does not contain shard-key columns %v",
+		ErrShardKeyNotLocal, table, primaryKeys, shardColumns)
 }
 
 // keyContainsShardColumns reports whether every shard-key column appears in the

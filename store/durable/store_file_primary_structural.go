@@ -320,6 +320,9 @@ func (c *Collection) fitStructuralLeaf(
 	bucket storeio.BucketID,
 	rows []storeio.CommonPrimaryLeafRecord,
 ) (int, error) {
+	if c.isColumnar() {
+		return c.fitColumnarStructuralLeaf(generation, bucket, rows)
+	}
 	if len(rows) <= storeio.CommonPrimaryLeafWideSlots {
 		if err := storeio.PlaceCommonPrimaryLeafRecords(
 			storeio.CommonPrimaryLeafWide, c.storeID, rows,
@@ -1443,6 +1446,9 @@ func (c *Collection) structuralSplitPrimaryLeaf(keyBytes []byte) error {
 		return storeio.ErrSegmentedTabletRouterCorrupt
 	}
 	if _, ok := structuralFreeLocalID(current); !ok {
+		if c.isColumnar() {
+			return c.structuralSplitColumnarMacroTablet(state, &path, current)
+		}
 		return c.structuralSplitPrimaryMacroTablet(state, &path, current)
 	}
 	tabletID := path.tabletID()
@@ -1453,33 +1459,43 @@ func (c *Collection) structuralSplitPrimaryLeaf(keyBytes []byte) error {
 			[]storeio.SegmentedTabletRouterLeaf, []storeio.PageRef,
 			*primaryLocalizedLeafSplit, error,
 		) {
-			stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-				path.leafLease.Header(), path.leafLease.Payload(), c.storeID, route.Bucket,
-			)
-			if !ok {
-				return nil, nil, nil, storeio.ErrCommonPrimaryLeafCorrupt
-			}
-			if c.primaryExactActive() {
-				// The left half keeps the source bucket: capture its
-				// pre-split contribution so the commit diffs old against
-				// new. The right half is a fresh bucket.
-				if err := c.captureStructuralOldLocked(
-					route.Bucket, path.leafLease.Page(),
-					storeio.CommonPrimaryLeafBounds{
-						FileEnd:           tx.FileEnd(),
-						NextLogicalID:     tx.NextLogicalID(),
-						AllocationQuantum: uint32(c.options.PageSize),
-					},
-				); err != nil {
-					return nil, nil, nil, err
+			var rows []storeio.CommonPrimaryLeafRecord
+			if c.isColumnar() {
+				var decErr error
+				rows, decErr = c.decodeColumnarLeafRecords(&path.leafLease, route.Bucket)
+				if decErr != nil {
+					return nil, nil, nil, decErr
 				}
-				c.structuralExactOldReady = true
-			}
-			rows, renderErr := stripe.RenderRecordsWithScratch(
-				c.primaryLeafMutationScratch,
-			)
-			if renderErr != nil {
-				return nil, nil, nil, renderErr
+			} else {
+				stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+					path.leafLease.Header(), path.leafLease.Payload(), c.storeID, route.Bucket,
+				)
+				if !ok {
+					return nil, nil, nil, storeio.ErrCommonPrimaryLeafCorrupt
+				}
+				if c.primaryExactActive() {
+					// The left half keeps the source bucket: capture its
+					// pre-split contribution so the commit diffs old against
+					// new. The right half is a fresh bucket.
+					if err := c.captureStructuralOldLocked(
+						route.Bucket, path.leafLease.Page(),
+						storeio.CommonPrimaryLeafBounds{
+							FileEnd:           tx.FileEnd(),
+							NextLogicalID:     tx.NextLogicalID(),
+							AllocationQuantum: uint32(c.options.PageSize),
+						},
+					); err != nil {
+						return nil, nil, nil, err
+					}
+					c.structuralExactOldReady = true
+				}
+				var renderErr error
+				rows, renderErr = stripe.RenderRecordsWithScratch(
+					c.primaryLeafMutationScratch,
+				)
+				if renderErr != nil {
+					return nil, nil, nil, renderErr
+				}
 			}
 			if len(rows) < 2 {
 				return nil, nil, nil, fmt.Errorf(
@@ -2080,7 +2096,7 @@ func (c *Collection) recordEmptyPrimaryLeafLocked(key []byte) {
 func (c *Collection) reclaimEmptyPrimaryLeavesLocked() {
 	count := c.primaryEmptyCount
 	c.primaryEmptyCount = 0
-	if count == 0 || c.closed {
+	if count == 0 || c.closed || c.isColumnar() {
 		return
 	}
 	prev := c.primaryStructuralActive
@@ -2112,7 +2128,7 @@ func (c *Collection) recordUnderfilledPrimaryLeafLocked(key []byte) {
 func (c *Collection) mergeUnderfilledPrimaryLeavesLocked() {
 	count := c.primaryUnderfilledCount
 	c.primaryUnderfilledCount = 0
-	if count == 0 || c.closed {
+	if count == 0 || c.closed || c.isColumnar() {
 		return
 	}
 	if state := c.state.Load(); state != nil && state.root.IndexCount != 0 {

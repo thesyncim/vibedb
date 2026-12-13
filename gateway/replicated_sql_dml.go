@@ -15,7 +15,7 @@ import (
 )
 
 type replicatedSQLScannedRow struct {
-	scalar   distribution.Scalar
+	tuple    replicatedSQLKeyTuple
 	document []byte
 }
 
@@ -121,7 +121,7 @@ func buildSelectFromUpdate(sqlText, table string) (string, int, bool) {
 func bindReplicatedBypassWritePlan(
 	prepared *PreparedPlan,
 	args []any,
-	primaryKey string,
+	primaryKeys []string,
 ) (*BoundWritePlan, error) {
 	if prepared == nil || prepared.manifest == nil {
 		return nil, &PlanError{Reason: "incomplete prepared write plan", cause: ErrDistributedWriteUnsupported}
@@ -137,12 +137,12 @@ func bindReplicatedBypassWritePlan(
 		return nil, err
 	}
 	pointers := prepared.writeKeyPointers
-	if len(pointers) == 0 {
-		ptr, err := vibejson.CompilePointer(primaryKey)
+	if len(pointers) != len(primaryKeys) {
+		compiled, err := compileReplicatedKeyPointers(primaryKeys)
 		if err != nil {
 			return nil, ErrReplicatedSQLTransactionUnsupported
 		}
-		pointers = []vibejson.CompiledPointer{ptr}
+		pointers = compiled
 	}
 	bound := &BoundWritePlan{
 		generation:   prepared.generation,
@@ -168,18 +168,32 @@ func bindReplicatedBypassWritePlan(
 	return bound, nil
 }
 
+func compileReplicatedKeyPointers(primaryKeys []string) ([]vibejson.CompiledPointer, error) {
+	if len(primaryKeys) < 1 || len(primaryKeys) > distribution.KeyspaceWidth {
+		return nil, ErrReplicatedSQLTransactionUnsupported
+	}
+	pointers := make([]vibejson.CompiledPointer, len(primaryKeys))
+	for i, pk := range primaryKeys {
+		ptr, err := vibejson.CompilePointer(pk)
+		if err != nil {
+			return nil, ErrReplicatedSQLTransactionUnsupported
+		}
+		pointers[i] = ptr
+	}
+	return pointers, nil
+}
+
 func ensureReplicatedKeyPointers(
 	bound *BoundWritePlan,
-	primaryKey string,
+	primaryKeys []string,
 ) ([]vibejson.CompiledPointer, error) {
-	if bound != nil && len(bound.keyPointers) == 1 {
+	if bound != nil && len(bound.keyPointers) == len(primaryKeys) && len(primaryKeys) > 0 {
 		return bound.keyPointers, nil
 	}
-	ptr, err := vibejson.CompilePointer(primaryKey)
+	pointers, err := compileReplicatedKeyPointers(primaryKeys)
 	if err != nil {
 		return nil, ErrReplicatedSQLTransactionUnsupported
 	}
-	pointers := []vibejson.CompiledPointer{ptr}
 	if bound != nil {
 		bound.keyPointers = pointers
 	}
@@ -274,7 +288,7 @@ func (executor *Executor) scanReplicatedSQLStatement(
 		statement.scannedRows = nil
 		return 0, nil
 	}
-	pointers, err := ensureReplicatedKeyPointers(statement.bound, statement.profile.PrimaryKey)
+	pointers, err := ensureReplicatedKeyPointers(statement.bound, statement.profile.PrimaryKeys)
 	if err != nil {
 		return 0, err
 	}
@@ -292,12 +306,12 @@ func (executor *Executor) scanReplicatedSQLStatement(
 			return 0, ErrTransactionByteLimit
 		}
 		seenBytes += uint64(len(doc))
-		scalar, scalarErr := replicatedSQLDocumentPrimaryScalar(doc, pointers, workspace)
-		if scalarErr != nil {
-			return 0, scalarErr
+		tuple, tupleErr := replicatedSQLDocumentPrimaryTupleOwned(doc, pointers, workspace)
+		if tupleErr != nil {
+			return 0, tupleErr
 		}
 		rows = append(rows, replicatedSQLScannedRow{
-			scalar:   scalar,
+			tuple:    tuple,
 			document: doc,
 		})
 	}
@@ -358,7 +372,7 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 		statement.bound.insertDocs = nil
 		return 0, nil
 	}
-	pointers, err := ensureReplicatedKeyPointers(statement.bound, statement.profile.PrimaryKey)
+	pointers, err := ensureReplicatedKeyPointers(statement.bound, statement.profile.PrimaryKeys)
 	if err != nil {
 		return 0, err
 	}
@@ -396,11 +410,13 @@ func (executor *Executor) materializeReplicatedInsertSelect(
 			return 0, ErrTransactionByteLimit
 		}
 		materializedBytes += uint64(len(doc))
-		scalar, scalarErr := replicatedSQLDocumentPrimaryScalar(doc, pointers, workspace)
-		if scalarErr != nil {
-			return 0, scalarErr
+		tuple, tupleErr := replicatedSQLDocumentPrimaryTupleOwned(doc, pointers, workspace)
+		if tupleErr != nil {
+			return 0, tupleErr
 		}
-		rowKeys[i] = []distribution.Scalar{scalar}
+		rowKey := make([]distribution.Scalar, tuple.arity)
+		copy(rowKey, tuple.slice())
+		rowKeys[i] = rowKey
 		docs[i] = doc
 	}
 	statement.bound.rowKeys = rowKeys
@@ -516,34 +532,38 @@ func (p *PreparedPlan) bindGlobalIndexInsertDocuments(
 func isReplicatedExactPKUpdate(
 	prepared *PreparedPlan,
 	bound *BoundWritePlan,
-	primaryKey string,
+	primaryKeys []string,
 ) bool {
 	if prepared == nil || bound == nil || prepared.statement.Kind != sqlast.KindUpdate {
 		return false
 	}
 	update := prepared.statement.Update
 	if update == nil || len(update.OrderBy) != 0 || update.Limit != nil ||
-		!replicatedSQLExactPrimaryFilter(update.Filter, primaryKey) {
+		!replicatedSQLExactPrimaryFilter(update.Filter, primaryKeys) {
 		return false
 	}
-	_, ok := replicatedSQLExactConstraint(bound.constraints)
+	_, ok := replicatedSQLExactConstraint(bound.constraints, len(primaryKeys))
 	return ok
 }
 
 func isReplicatedFinitePKDelete(
 	prepared *PreparedPlan,
 	bound *BoundWritePlan,
-	primaryKey string,
+	primaryKeys []string,
 ) bool {
 	if prepared == nil || bound == nil || prepared.statement.Kind != sqlast.KindDelete {
 		return false
 	}
 	del := prepared.statement.Delete
 	if del == nil || del.All || len(del.OrderBy) != 0 || del.Limit != nil ||
-		!replicatedSQLFinitePrimaryFilter(del.Filter, primaryKey) {
+		!replicatedSQLFinitePrimaryFilter(del.Filter, primaryKeys) {
 		return false
 	}
-	return len(bound.constraints) == 1 &&
-		bound.constraints[0].Kind == distribution.DomainFinite &&
-		len(bound.constraints[0].Values) > 0
+	if len(primaryKeys) == 1 {
+		return len(bound.constraints) == 1 &&
+			bound.constraints[0].Kind == distribution.DomainFinite &&
+			len(bound.constraints[0].Values) > 0
+	}
+	_, ok := replicatedSQLExactConstraint(bound.constraints, len(primaryKeys))
+	return ok
 }

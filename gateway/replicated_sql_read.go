@@ -264,16 +264,16 @@ func lowerReplicatedSQLBatchReadInto(
 		}
 		profile, ok := snapshot.replicatedTableProfileAt(entry)
 		if !ok || !replicatedSQLWholeDocumentPointSelect(
-			prepared.statement.Select, profile.PrimaryKey,
+			prepared.statement.Select, profile.PrimaryKeys,
 		) {
 			return nil, ErrReplicatedSQLReadUnsupported
 		}
-		scalar, ok := replicatedSQLExactConstraint(bound.constraints)
+		tuple, ok := replicatedSQLExactConstraint(bound.constraints, len(profile.PrimaryKeys))
 		if !ok {
 			return nil, ErrReplicatedSQLReadUnsupported
 		}
 		start := len(keyArena)
-		appended, ok := appendReplicatedSQLScalarKey(keyArena, scalar)
+		appended, ok := appendReplicatedSQLTupleKey(keyArena, tuple.slice())
 		keyLen := len(appended) - start
 		if !ok || keyLen == 0 || keyLen > int(profile.MaxKeyBytes) || keyLen > replication.MaxMutationKeyBytes {
 			return nil, ErrReplicatedSQLReadUnsupported
@@ -293,11 +293,11 @@ func lowerReplicatedSQLBatchReadInto(
 
 func replicatedSQLWholeDocumentPointSelect(
 	statement *sqlast.SelectStmt,
-	primary string,
+	primaries []string,
 ) bool {
 	if statement == nil || statement.Distinct || len(statement.Windows) != 0 ||
 		statement.Correlation != nil || len(statement.Columns) != 1 ||
-		!replicatedSQLExactPrimaryFilter(statement, primary) {
+		!replicatedSQLExactPrimaryFilter(statement, primaries) {
 		return false
 	}
 	column := statement.Columns[0]

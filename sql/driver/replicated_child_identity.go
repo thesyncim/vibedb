@@ -14,7 +14,8 @@ import (
 func NewReplicatedChildShardStoreIdentity(
 	local ShardStoreIdentity,
 	binding ReplicatedShardStoreBinding,
-	userTable, userStorage, primaryKey string,
+	userTable, userStorage string,
+	primaryKeys []string,
 	limits ReplicatedShardStoreLimits,
 ) (ReplicatedShardStoreIdentity, error) {
 	if err := validateShardStoreIdentity(local); err != nil {
@@ -33,7 +34,7 @@ func NewReplicatedChildShardStoreIdentity(
 	identity := ReplicatedShardStoreIdentity{
 		Format: ReplicatedShardStoreFormat, Binding: ownedReplicatedShardStoreBinding(binding),
 		LogID: local.LogID, UserTable: strings.Clone(userTable),
-		UserStorage: strings.Clone(userStorage), UserPrimaryKey: strings.Clone(primaryKey),
+		UserStorage: strings.Clone(userStorage), UserPrimaryKeys: cloneStringSlice(primaryKeys),
 		UserLimits: limits, Sidecars: sidecars, RelationCount: 1,
 		RelationSchemaGeneration: binding.Authority.SchemaGeneration,
 		Relations:                make([]ReplicatedShardRelationIdentity, 1),
@@ -66,7 +67,7 @@ func NewReplicatedChildShardStoreBundleIdentity(local ShardStoreIdentity,
 		binding.TopologyRecoveryEpoch != source.Binding.TopologyRecoveryEpoch || binding.Distribution != source.Binding.Distribution {
 		return ReplicatedShardStoreIdentity{}, ErrReplicatedShardStoreProfile
 	}
-	identity, err := NewReplicatedChildShardStoreIdentity(local, binding, source.UserTable, storages[0], source.UserPrimaryKey, source.UserLimits)
+	identity, err := NewReplicatedChildShardStoreIdentity(local, binding, source.UserTable, storages[0], source.UserPrimaryKeys, source.UserLimits)
 	if err != nil {
 		return ReplicatedShardStoreIdentity{}, err
 	}

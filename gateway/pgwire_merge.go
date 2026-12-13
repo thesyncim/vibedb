@@ -939,11 +939,14 @@ func (s *DistributedTxSession) execPreparedMergeLocked(
 				})
 			}
 		case mergeRowInsert:
-			groupID, _, routeErr := s.routeTableScalar(snap, table, act.pkScalar)
+			groupID, _, routeErr := s.routeTableTuple(snap, table, act.pkScalars)
 			if routeErr != nil {
 				return mergeExecStats{}, routeErr
 			}
-			key := EncodeDistributedKey(table, act.pk)
+			key, _, keyErr := encodeTableDistributedKey(table, act.pkScalars, act.pkOrderedKey)
+			if keyErr != nil {
+				return mergeExecStats{}, keyErr
+			}
 			if err := s.txn.Put(ctx, groupID, key, act.newDoc); err != nil {
 				return mergeExecStats{}, wrapDistributedTxError(err)
 			}
@@ -1059,7 +1062,7 @@ func (p *postgresMergeStatement) execMergeStandaloneWrite(
 	s := p.session
 	m := p.plan.merge
 	table := m.TargetTable
-	pkPointer, _, _ := tableMetaFromSnapshot(snap, table)
+	pkPointers, _, _ := tableMetaFromSnapshot(snap, table)
 
 	// 1. Read full target table snapshot.
 	targetRes, err := s.backend.Executor.queryForMutation(ctx, Query{
@@ -1074,13 +1077,13 @@ func (p *postgresMergeStatement) execMergeStandaloneWrite(
 		if len(row) != 1 || row[0].Null {
 			return mergeExecStats{}, ErrMalformedRequest
 		}
-		_, pkStr, pkErr := extractDistributedPrimaryKey(row[0].Bytes, pkPointer)
+		_, _, pkKey, pkErr := extractDistributedPrimaryTuple(row[0].Bytes, pkPointers)
 		if pkErr != nil {
 			return mergeExecStats{}, pkErr
 		}
 		cp := append([]byte(nil), row[0].Bytes...)
 		targetRows = append(targetRows, distributedCandidateRow{
-			pk:  pkStr,
+			pk:  pkKey,
 			doc: cp,
 		})
 	}
@@ -1109,32 +1112,54 @@ func (p *postgresMergeStatement) execMergeStandaloneWrite(
 	}
 
 	// 5. Build exact-PK mutation queries.
-	pkPath, err := pointerToSQLPath(pkPointer)
-	if err != nil {
-		return mergeExecStats{}, err
+	pkPaths := make([]string, len(pkPointers))
+	for i, ptr := range pkPointers {
+		pkPath, err := pointerToSQLPath(ptr)
+		if err != nil {
+			return mergeExecStats{}, err
+		}
+		pkPaths[i] = pkPath
 	}
+	var wherePK strings.Builder
+	for i, pkPath := range pkPaths {
+		if i > 0 {
+			wherePK.WriteString(" AND ")
+		}
+		wherePK.WriteString(pkPath)
+		wherePK.WriteString(" = ?")
+	}
+	wherePKSQL := wherePK.String()
 	qTable := quoteSQLIdentifier(table)
 	batch := make([]Query, 0, len(eval.actions))
 	for _, act := range eval.actions {
 		switch act.op {
 		case mergeRowDelete:
-			pkParam, ok := scalarToShardParam(act.pkScalar)
-			if !ok {
-				return mergeExecStats{}, ErrMalformedRequest
+			pkParams := make([]shardservice.Param, len(act.pkScalars))
+			for i, sc := range act.pkScalars {
+				p, ok := scalarToShardParam(sc)
+				if !ok {
+					return mergeExecStats{}, ErrMalformedRequest
+				}
+				pkParams[i] = p
 			}
 			batch = append(batch, Query{
-				SQL:    "DELETE FROM " + qTable + " WHERE " + pkPath + " = ?",
-				Params: []shardservice.Param{pkParam},
+				SQL:    "DELETE FROM " + qTable + " WHERE " + wherePKSQL,
+				Params: pkParams,
 				Class:  ClassBatch,
 			})
 		case mergeRowUpdate:
-			pkParam, ok := scalarToShardParam(act.pkScalar)
-			if !ok {
-				return mergeExecStats{}, ErrMalformedRequest
+			params := make([]shardservice.Param, 1+len(act.pkScalars))
+			params[0] = shardservice.DocumentBytesParam(act.newDoc)
+			for i, sc := range act.pkScalars {
+				p, ok := scalarToShardParam(sc)
+				if !ok {
+					return mergeExecStats{}, ErrMalformedRequest
+				}
+				params[1+i] = p
 			}
 			batch = append(batch, Query{
-				SQL:    `UPDATE ` + qTable + ` SET "$doc" = ? WHERE ` + pkPath + ` = ?`,
-				Params: []shardservice.Param{shardservice.DocumentBytesParam(act.newDoc), pkParam},
+				SQL:    `UPDATE ` + qTable + ` SET "$doc" = ? WHERE ` + wherePKSQL,
+				Params: params,
 				Class:  ClassBatch,
 			})
 		case mergeRowInsert:
@@ -1461,9 +1486,13 @@ func checkStandaloneReferencingChildren(
 	for start := 0; start < len(tuples); start += batchSize {
 		end := min(start+batchSize, len(tuples))
 		chunk := tuples[start:end]
+		childCol := "id"
+		if len(ref.childPKs) > 0 {
+			childCol = unescapePointerColumn(ref.childPKs[0])
+		}
 		var sb strings.Builder
 		sb.WriteString("SELECT ")
-		sb.WriteString(quoteSQLIdentifier(unescapePointerColumn(ref.childPK)))
+		sb.WriteString(quoteSQLIdentifier(childCol))
 		sb.WriteString(" FROM ")
 		sb.WriteString(quoteSQLIdentifier(ref.childTable))
 		sb.WriteString(" WHERE ")
@@ -1502,13 +1531,14 @@ const (
 )
 
 type mergeRowAction struct {
-	op       mergeRowOp
-	groupID  uint64
-	key      []byte
-	pk       string
-	pkScalar distribution.Scalar
-	oldDoc   []byte
-	newDoc   []byte
+	op           mergeRowOp
+	groupID      uint64
+	key          []byte
+	pk           string
+	pkScalars    []distribution.Scalar
+	pkOrderedKey []byte
+	oldDoc       []byte
+	newDoc       []byte
 }
 
 type mergeEvalResult struct {
@@ -1531,7 +1561,7 @@ func evaluateClusterMerge(
 ) (*mergeEvalResult, error) {
 	m := plan.merge
 	table := m.TargetTable
-	pkPointer, _, maxDocBytes := tableMetaFromSnapshot(snap, table)
+	pkPointers, _, maxDocBytes := tableMetaFromSnapshot(snap, table)
 	constraints := snap.declaredTableConstraints(table)
 	schema := snap.declaredTableSchema(table)
 	hasOutgoingFKs := len(constraints.ForeignKeys()) != 0
@@ -1555,11 +1585,14 @@ func evaluateClusterMerge(
 		if _, err := targetCol.Put(strconv.Itoa(i), row.doc); err != nil {
 			return nil, err
 		}
-		pkScalar, _, pkErr := extractDistributedPrimaryKey(row.doc, pkPointer)
+		pkScalars, _, _, pkErr := extractDistributedPrimaryTuple(row.doc, pkPointers)
 		if pkErr != nil {
 			return nil, pkErr
 		}
-		canonPK := canonicalScalarKey(pkScalar)
+		canonPK, kErr := canonicalScalarTupleKey(pkScalars)
+		if kErr != nil {
+			return nil, kErr
+		}
 		targetByPK[canonPK] = row
 		liveDocsByPK[canonPK] = row.doc
 	}
@@ -1596,16 +1629,19 @@ func evaluateClusterMerge(
 		var matchedTargets []matchedTarget
 		for cur.Next() {
 			raw := cur.Cell(0).JSON()
-			pkScalar, pkStr, pkErr := extractDistributedPrimaryKey(raw, pkPointer)
+			pkScalars, _, pkKey, pkErr := extractDistributedPrimaryTuple(raw, pkPointers)
 			if pkErr != nil {
 				return nil, pkErr
 			}
-			canonPK := canonicalScalarKey(pkScalar)
+			canonPK, kErr := canonicalScalarTupleKey(pkScalars)
+			if kErr != nil {
+				return nil, kErr
+			}
 			row, found := targetByPK[canonPK]
 			if !found {
 				cp := make([]byte, len(raw))
 				copy(cp, raw)
-				row = distributedCandidateRow{pk: pkStr, doc: cp}
+				row = distributedCandidateRow{pk: pkKey, doc: cp}
 			}
 			matchedTargets = append(matchedTargets, matchedTarget{row: row, canonPK: canonPK})
 		}
@@ -1658,18 +1694,19 @@ func evaluateClusterMerge(
 							return nil, driver.ErrMergeCardinality
 						}
 						affectedTargetKeys[targetCanonPK] = struct{}{}
-						pkScalar, _, pkErr := extractDistributedPrimaryKey(targetRow.doc, pkPointer)
+						pkScalars, pkOrderedKey, _, pkErr := extractDistributedPrimaryTuple(targetRow.doc, pkPointers)
 						if pkErr != nil {
 							return nil, pkErr
 						}
 						delete(liveDocsByPK, targetCanonPK)
 						out.actions = append(out.actions, mergeRowAction{
-							op:       mergeRowDelete,
-							groupID:  targetRow.groupID,
-							key:      targetRow.key,
-							pk:       targetRow.pk,
-							pkScalar: pkScalar,
-							oldDoc:   targetRow.doc,
+							op:           mergeRowDelete,
+							groupID:      targetRow.groupID,
+							key:          targetRow.key,
+							pk:           targetRow.pk,
+							pkScalars:    pkScalars,
+							pkOrderedKey: pkOrderedKey,
+							oldDoc:       targetRow.doc,
 						})
 						if hasReferencingFKs {
 							out.deletedDocs = append(out.deletedDocs, targetRow.doc)
@@ -1709,22 +1746,27 @@ func evaluateClusterMerge(
 								return nil, err
 							}
 						}
-						newScalar, _, pkErr := extractDistributedPrimaryKey(newDoc, pkPointer)
+						newScalars, newOrderedKey, _, pkErr := extractDistributedPrimaryTuple(newDoc, pkPointers)
 						if pkErr != nil {
 							return nil, pkErr
 						}
-						if canonicalScalarKey(newScalar) != targetCanonPK {
+						newCanonPK, kErr := canonicalScalarTupleKey(newScalars)
+						if kErr != nil {
+							return nil, kErr
+						}
+						if newCanonPK != targetCanonPK {
 							return nil, driver.ErrUpdatePrimaryKey
 						}
 						liveDocsByPK[targetCanonPK] = newDoc
 						out.actions = append(out.actions, mergeRowAction{
-							op:       mergeRowUpdate,
-							groupID:  targetRow.groupID,
-							key:      targetRow.key,
-							pk:       targetRow.pk,
-							pkScalar: newScalar,
-							oldDoc:   targetRow.doc,
-							newDoc:   newDoc,
+							op:           mergeRowUpdate,
+							groupID:      targetRow.groupID,
+							key:          targetRow.key,
+							pk:           targetRow.pk,
+							pkScalars:    newScalars,
+							pkOrderedKey: newOrderedKey,
+							oldDoc:       targetRow.doc,
+							newDoc:       newDoc,
 						})
 						if hasOutgoingFKs {
 							out.writtenDocs = append(out.writtenDocs, newDoc)
@@ -1799,20 +1841,24 @@ func evaluateClusterMerge(
 						return nil, err
 					}
 				}
-				pkScalar, pkStr, pkErr := extractDistributedPrimaryKey(doc, pkPointer)
+				pkScalars, pkOrderedKey, pkKey, pkErr := extractDistributedPrimaryTuple(doc, pkPointers)
 				if pkErr != nil {
 					return nil, pkErr
 				}
-				canonPK := canonicalScalarKey(pkScalar)
+				canonPK, kErr := canonicalScalarTupleKey(pkScalars)
+				if kErr != nil {
+					return nil, kErr
+				}
 				if _, exists := liveDocsByPK[canonPK]; exists {
 					return nil, driver.ErrDuplicatePrimaryKey
 				}
 				liveDocsByPK[canonPK] = doc
 				out.actions = append(out.actions, mergeRowAction{
-					op:       mergeRowInsert,
-					pk:       pkStr,
-					pkScalar: pkScalar,
-					newDoc:   doc,
+					op:           mergeRowInsert,
+					pk:           pkKey,
+					pkScalars:    pkScalars,
+					pkOrderedKey: pkOrderedKey,
+					newDoc:       doc,
 				})
 				if hasOutgoingFKs {
 					out.writtenDocs = append(out.writtenDocs, doc)
@@ -2113,14 +2159,14 @@ func extractUniqueComponentKey(doc []byte, ptr vibejson.CompiledPointer) (string
 	}
 }
 
-func tableMetaFromSnapshot(snap *Snapshot, table string) (pkPointer string, pkColumn string, maxDocBytes int) {
-	pkPointer = "/id"
+func tableMetaFromSnapshot(snap *Snapshot, table string) (pkPointers []string, pkColumns []string, maxDocBytes int) {
+	pkPointers = []string{"/id"}
 	maxDocBytes = defaultDistributedMaxDocBytes
 	if snap != nil {
 		if entry, ok := snap.replicatedTableAtBytes(byteview.Bytes(table)); ok {
 			if profile, ok := snap.replicatedTableProfileAt(entry); ok {
-				if profile.PrimaryKey != "" {
-					pkPointer = profile.PrimaryKey
+				if len(profile.PrimaryKeys) > 0 {
+					pkPointers = profile.PrimaryKeys
 				}
 				if profile.MaxDocumentBytes > 0 {
 					maxDocBytes = int(profile.MaxDocumentBytes)
@@ -2128,8 +2174,11 @@ func tableMetaFromSnapshot(snap *Snapshot, table string) (pkPointer string, pkCo
 			}
 		}
 	}
-	pkColumn = unescapePointerColumn(pkPointer)
-	return pkPointer, pkColumn, maxDocBytes
+	pkColumns = make([]string, len(pkPointers))
+	for i, ptr := range pkPointers {
+		pkColumns[i] = unescapePointerColumn(ptr)
+	}
+	return pkPointers, pkColumns, maxDocBytes
 }
 
 func isDirectMergeValues(tree *sqlast.SelectStmt) *sqlast.SetValuesOperand {

@@ -132,13 +132,26 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 		return nil, ErrReplicatedSQLTransactionUnsupported
 	}
 	tableProfile, ok := snap.replicatedTableProfileAt(entry)
-	if !ok || tableProfile.PrimaryKey == "" {
+	if !ok || len(tableProfile.PrimaryKeys) == 0 {
 		return nil, ErrReplicatedSQLTransactionUnsupported
 	}
-	pkPath, err := pointerToSQLPath(tableProfile.PrimaryKey)
-	if err != nil {
-		return nil, ErrReplicatedSQLTransactionUnsupported
+	pkPaths := make([]string, len(tableProfile.PrimaryKeys))
+	for i, pkPtr := range tableProfile.PrimaryKeys {
+		pkSQL, err := pointerToSQLPath(pkPtr)
+		if err != nil {
+			return nil, ErrReplicatedSQLTransactionUnsupported
+		}
+		pkPaths[i] = pkSQL
 	}
+	var pkWhereClause strings.Builder
+	for i, pkSQL := range pkPaths {
+		if i > 0 {
+			pkWhereClause.WriteString(" AND ")
+		}
+		pkWhereClause.WriteString(pkSQL)
+		pkWhereClause.WriteString(" = ?")
+	}
+	pkWhere := pkWhereClause.String()
 
 	switch p.kind {
 	case sqlast.KindDelete:
@@ -155,28 +168,86 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 		if len(matched.Rows) == 0 {
 			return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 0}, nil
 		}
-		pkParams := make([]shardservice.Param, 0, len(matched.Rows))
+		if len(pkPaths) == 1 {
+			pkParams := make([]shardservice.Param, 0, len(matched.Rows))
+			var b strings.Builder
+			b.WriteString("DELETE FROM ")
+			b.WriteString(quoteSQLIdentifier(p.table))
+			b.WriteString(" WHERE ")
+			b.WriteString(pkPaths[0])
+			b.WriteString(" IN (")
+			for i, row := range matched.Rows {
+				if len(row) != 1 || row[0].Null {
+					return nil, ErrMalformedRequest
+				}
+				pkParam, err := extractPrimaryKeyParam(row[0].Bytes, tableProfile.PrimaryKeys[0])
+				if err != nil {
+					return nil, err
+				}
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteByte('?')
+				pkParams = append(pkParams, pkParam)
+			}
+			b.WriteByte(')')
+			if p.returning != nil {
+				b.WriteString(` RETURNING "$doc"`)
+			}
+			return s.backend.Write(ctx, s.authority, Query{
+				SQL: b.String(), Params: pkParams, Class: ClassBatch,
+			})
+		}
+		if p.returning == nil && s.backend.WriteBatch != nil && len(matched.Rows) > 1 {
+			delSQL := "DELETE FROM " + quoteSQLIdentifier(p.table) + " WHERE " + pkWhere
+			batch := make([]Query, 0, len(matched.Rows))
+			for _, row := range matched.Rows {
+				if len(row) != 1 || row[0].Null {
+					return nil, ErrMalformedRequest
+				}
+				rowParams := make([]shardservice.Param, 0, len(tableProfile.PrimaryKeys))
+				for _, pkPtr := range tableProfile.PrimaryKeys {
+					pkParam, err := extractPrimaryKeyParam(row[0].Bytes, pkPtr)
+					if err != nil {
+						return nil, err
+					}
+					rowParams = append(rowParams, pkParam)
+				}
+				batch = append(batch, Query{
+					SQL:    delSQL,
+					Params: rowParams,
+					Class:  ClassBatch,
+				})
+			}
+			return s.backend.WriteBatch(ctx, s.authority, batch)
+		}
+		pkParams := make([]shardservice.Param, 0, len(matched.Rows)*len(tableProfile.PrimaryKeys))
 		var b strings.Builder
 		b.WriteString("DELETE FROM ")
 		b.WriteString(quoteSQLIdentifier(p.table))
 		b.WriteString(" WHERE ")
-		b.WriteString(pkPath)
-		b.WriteString(" IN (")
 		for i, row := range matched.Rows {
 			if len(row) != 1 || row[0].Null {
 				return nil, ErrMalformedRequest
 			}
-			pkParam, err := extractPrimaryKeyParam(row[0].Bytes, tableProfile.PrimaryKey)
-			if err != nil {
-				return nil, err
-			}
 			if i > 0 {
-				b.WriteString(", ")
+				b.WriteString(" OR ")
 			}
-			b.WriteByte('?')
-			pkParams = append(pkParams, pkParam)
+			if len(matched.Rows) > 1 {
+				b.WriteByte('(')
+			}
+			b.WriteString(pkWhere)
+			if len(matched.Rows) > 1 {
+				b.WriteByte(')')
+			}
+			for _, pkPtr := range tableProfile.PrimaryKeys {
+				pkParam, err := extractPrimaryKeyParam(row[0].Bytes, pkPtr)
+				if err != nil {
+					return nil, err
+				}
+				pkParams = append(pkParams, pkParam)
+			}
 		}
-		b.WriteByte(')')
 		if p.returning != nil {
 			b.WriteString(` RETURNING "$doc"`)
 		}
@@ -205,7 +276,7 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 		if len(matched.Rows) == 0 {
 			return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 0}, nil
 		}
-		updateSQL := setPrefix + " WHERE " + pkPath + " = ?"
+		updateSQL := setPrefix + " WHERE " + pkWhere
 		if p.returning != nil {
 			updateSQL += ` RETURNING "$doc"`
 		}
@@ -224,16 +295,18 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 				if len(row) != 1 || row[0].Null {
 					return nil, ErrMalformedRequest
 				}
-				pkParam, err := extractPrimaryKeyParam(row[0].Bytes, tableProfile.PrimaryKey)
-				if err != nil {
-					return nil, err
-				}
-				callParams := make([]shardservice.Param, 0, len(setParams)+1)
+				callParams := make([]shardservice.Param, 0, len(setParams)+len(tableProfile.PrimaryKeys))
 				callParams = append(callParams, setParams...)
-				callParams = append(callParams, pkParam)
+				for _, pkPtr := range tableProfile.PrimaryKeys {
+					pkParam, err := extractPrimaryKeyParam(row[0].Bytes, pkPtr)
+					if err != nil {
+						return nil, err
+					}
+					callParams = append(callParams, pkParam)
+				}
 				var callTypes []driver.ParamType
 				if len(setParamTypes) > 0 {
-					callTypes = make([]driver.ParamType, len(setParamTypes)+1)
+					callTypes = make([]driver.ParamType, len(setParamTypes)+len(tableProfile.PrimaryKeys))
 					copy(callTypes, setParamTypes)
 				}
 				batch = append(batch, Query{
@@ -250,16 +323,18 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 			if len(row) != 1 || row[0].Null {
 				return nil, ErrMalformedRequest
 			}
-			pkParam, err := extractPrimaryKeyParam(row[0].Bytes, tableProfile.PrimaryKey)
-			if err != nil {
-				return nil, err
-			}
-			callParams := make([]shardservice.Param, 0, len(setParams)+1)
+			callParams := make([]shardservice.Param, 0, len(setParams)+len(tableProfile.PrimaryKeys))
 			callParams = append(callParams, setParams...)
-			callParams = append(callParams, pkParam)
+			for _, pkPtr := range tableProfile.PrimaryKeys {
+				pkParam, err := extractPrimaryKeyParam(row[0].Bytes, pkPtr)
+				if err != nil {
+					return nil, err
+				}
+				callParams = append(callParams, pkParam)
+			}
 			var callTypes []driver.ParamType
 			if len(setParamTypes) > 0 {
-				callTypes = make([]driver.ParamType, len(setParamTypes)+1)
+				callTypes = make([]driver.ParamType, len(setParamTypes)+len(tableProfile.PrimaryKeys))
 				copy(callTypes, setParamTypes)
 			}
 			res, err := s.backend.Write(ctx, s.authority, Query{

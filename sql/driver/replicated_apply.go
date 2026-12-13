@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,15 +56,30 @@ var (
 
 var replicatedApplyProfileDomain = []byte("vibedb/sql/replicated-apply-profile\x00")
 
-// ReplicatedPlacementProfile freezes the only placement proof supported by
-// replicated apply: one primary-key/shard-key scalar mapped by the native
-// tuple/mapper revisions into one exact half-open shard range.
+// ReplicatedPlacementProfile freezes the placement proof supported by
+// replicated apply: 1 to 4 ordered primary-key/shard-key scalars mapped by the
+// native tuple/mapper revisions into one exact half-open shard range.
 type ReplicatedPlacementProfile struct {
 	Format        uint16
-	ShardKey      string
+	ShardKeys     []string
 	TupleVersion  distribution.TupleVersion
 	MapperVersion distribution.MapperVersion
 	Range         distribution.KeyRange
+}
+
+// Equal compares two placement profiles by logical value.
+func (p ReplicatedPlacementProfile) Equal(other ReplicatedPlacementProfile) bool {
+	return p.Format == other.Format &&
+		slices.Equal(p.ShardKeys, other.ShardKeys) &&
+		p.TupleVersion == other.TupleVersion &&
+		p.MapperVersion == other.MapperVersion &&
+		p.Range == other.Range
+}
+
+// Clone returns an independent copy of p with owned shard-key storage.
+func (p ReplicatedPlacementProfile) Clone() ReplicatedPlacementProfile {
+	p.ShardKeys = cloneStringSlice(p.ShardKeys)
+	return p
 }
 
 // ReplicatedApplyOptions fixes the bounded hidden state and cross-collection
@@ -94,6 +110,20 @@ type ReplicatedApplyOptions struct {
 	RequestLedgerRangeIdentity [sha256.Size]byte
 }
 
+// Equal compares two apply option profiles by logical value.
+func (o ReplicatedApplyOptions) Equal(other ReplicatedApplyOptions) bool {
+	return o.MaxSessions == other.MaxSessions &&
+		o.RetryWindow == other.RetryWindow &&
+		o.TxnLimits == other.TxnLimits &&
+		o.Placement.Equal(other.Placement) &&
+		o.WALBacked == other.WALBacked &&
+		o.RequestLedgerCapacityBytes == other.RequestLedgerCapacityBytes &&
+		o.RequestLedgerCleanupReserveBytes == other.RequestLedgerCleanupReserveBytes &&
+		o.RequestLedgerRangeStart == other.RequestLedgerRangeStart &&
+		o.RequestLedgerRangeEnd == other.RequestLedgerRangeEnd &&
+		o.RequestLedgerRangeIdentity == other.RequestLedgerRangeIdentity
+}
+
 // ReplicatedApplyIdentity is the complete retained identity of the private
 // state-machine target. Storage is random local namespace identity; the
 // remaining fields freeze the portable validation and bounded apply profile.
@@ -116,6 +146,32 @@ type ReplicatedApplyIdentity struct {
 	RequestLedgerRangeEnd            [sha256.Size]byte
 	RequestLedgerRangeIdentity       [sha256.Size]byte
 	Sidecars                         ReplicatedApplySidecarProfile
+}
+
+// Equal compares two complete apply identities by logical value.
+func (i ReplicatedApplyIdentity) Equal(other ReplicatedApplyIdentity) bool {
+	return i.Format == other.Format &&
+		i.Storage == other.Storage &&
+		i.CaptureStorage == other.CaptureStorage &&
+		i.ValidationProfile == other.ValidationProfile &&
+		i.ValidationDigest == other.ValidationDigest &&
+		i.SystemLimits == other.SystemLimits &&
+		i.CaptureLimits == other.CaptureLimits &&
+		i.MaxSessions == other.MaxSessions &&
+		i.RetryWindow == other.RetryWindow &&
+		i.TxnLimits == other.TxnLimits &&
+		i.Placement.Equal(other.Placement) &&
+		i.RequestLedgerCapacityBytes == other.RequestLedgerCapacityBytes &&
+		i.RequestLedgerCleanupReserveBytes == other.RequestLedgerCleanupReserveBytes &&
+		i.RequestLedgerRangeStart == other.RequestLedgerRangeStart &&
+		i.RequestLedgerRangeEnd == other.RequestLedgerRangeEnd &&
+		i.RequestLedgerRangeIdentity == other.RequestLedgerRangeIdentity &&
+		i.Sidecars == other.Sidecars
+}
+
+// IsZero reports whether no retained apply identity is present.
+func (i ReplicatedApplyIdentity) IsZero() bool {
+	return i.Equal(ReplicatedApplyIdentity{})
 }
 
 // ReplicatedApplyCapacityProfile is the detached, constant-size apply cut used
@@ -245,6 +301,28 @@ type replicatedApplyMeta struct {
 	RequestLedgerRangeEnd            [sha256.Size]byte
 	RequestLedgerRangeIdentity       [sha256.Size]byte
 	Sidecars                         ReplicatedApplySidecarProfile
+}
+
+func (m replicatedApplyMeta) equal(other replicatedApplyMeta) bool {
+	return m.Format == other.Format &&
+		m.Storage == other.Storage &&
+		m.CaptureStorage == other.CaptureStorage &&
+		m.ValidationProfile == other.ValidationProfile &&
+		m.ValidationDigest == other.ValidationDigest &&
+		m.SystemLimits == other.SystemLimits &&
+		m.CaptureLimits == other.CaptureLimits &&
+		m.MaxSessions == other.MaxSessions &&
+		m.RetryWindow == other.RetryWindow &&
+		m.TxnMaxCollections == other.TxnMaxCollections &&
+		m.TxnMaxDocuments == other.TxnMaxDocuments &&
+		m.TxnMaxBytes == other.TxnMaxBytes &&
+		m.Placement.Equal(other.Placement) &&
+		m.RequestLedgerCapacityBytes == other.RequestLedgerCapacityBytes &&
+		m.RequestLedgerCleanupReserveBytes == other.RequestLedgerCleanupReserveBytes &&
+		m.RequestLedgerRangeStart == other.RequestLedgerRangeStart &&
+		m.RequestLedgerRangeEnd == other.RequestLedgerRangeEnd &&
+		m.RequestLedgerRangeIdentity == other.RequestLedgerRangeIdentity &&
+		m.Sidecars == other.Sidecars
 }
 
 // OpenReplicatedShardStoreWithApply opens an activated root only when both the
@@ -799,7 +877,7 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 // authenticates them in the schema-generation contract, and binds them to the
 // already-open collection handle.
 func replicatedApplyLocalIndexes(t *table) []store.IndexDefinition {
-	if t == nil || t.meta == nil || len(t.meta.Indexes) == 0 {
+	if t == nil || t.meta == nil || t.meta.Columnar || len(t.meta.Indexes) == 0 {
 		return nil
 	}
 	result := make([]store.IndexDefinition, len(t.meta.Indexes))
@@ -1097,7 +1175,7 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 	if err != nil {
 		return ReplicatedApplyIdentity{}, err
 	}
-	if reserved != nil && identity != reserved.identity() {
+	if reserved != nil && !identity.Equal(reserved.identity()) {
 		return ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
 	previousPending := d.catalogWritePending
@@ -1346,8 +1424,9 @@ type replicatedSQLMutationValidator struct {
 	// validator concurrently. The mutex gives the reusable owned scratch one
 	// caller at a time; request-backed placement Scalars remain stack-local.
 	mu               sync.Mutex
-	primaryKey       string
+	primaryKeys      []string
 	primary          vibejson.CompiledPointer
+	primaries        []vibejson.CompiledPointer
 	maxKeyBytes      int
 	placement        replicatedSQLPlacementValidator
 	keyScratch       []byte
@@ -1373,16 +1452,51 @@ func newReplicatedSQLMutationValidator(
 	table *table,
 	profile ReplicatedPlacementProfile,
 ) *replicatedSQLMutationValidator {
+	primaries := table.primaries
+	if len(primaries) == 0 && len(identity.UserPrimaryKeys) > 1 {
+		primaries = make([]vibejson.CompiledPointer, len(identity.UserPrimaryKeys))
+		for i, pk := range identity.UserPrimaryKeys {
+			cp, _ := vibejson.CompilePointer(pk)
+			primaries[i] = cp
+		}
+	}
 	validator := &replicatedSQLMutationValidator{
-		primaryKey: identity.UserPrimaryKey, primary: table.primary,
+		primaryKeys: cloneStringSlice(identity.UserPrimaryKeys),
+		primary:     table.primary,
+		primaries:   primaries,
 		maxKeyBytes: identity.UserLimits.MaxKeyBytes,
 		schema:      table.schema, meta: table.meta, maxDocumentBytes: identity.UserLimits.MaxDocumentBytes,
 	}
-	mapper := distribution.NewNativeMapper(1)
+	arity := len(identity.UserPrimaryKeys)
+	if arity < 1 {
+		arity = 1
+	}
+	mapper := distribution.NewNativeMapper(arity)
 	validator.placement = replicatedSQLPlacementValidator{
 		mapper: mapper, target: profile.Range,
 	}
 	return validator
+}
+
+func (v *replicatedSQLMutationValidator) appendEncodedKeyLocked(value []byte) ([]byte, error) {
+	if len(v.primaryKeys) <= 1 {
+		encoded, _, err := appendDocumentKey(
+			v.keyScratch[:0], value, v.primaryKeys[0], v.primary, v.maxKeyBytes,
+		)
+		v.keyScratch = encoded
+		return encoded, err
+	}
+	buf := v.keyScratch[:0]
+	for i, cp := range v.primaries {
+		var err error
+		buf, _, err = appendDocumentKey(buf, value, v.primaryKeys[i], cp, v.maxKeyBytes-len(buf))
+		if err != nil {
+			v.keyScratch = buf
+			return nil, err
+		}
+	}
+	v.keyScratch = buf
+	return buf, nil
 }
 
 // replicatedSchemaValidation classifies a refused document. A declared
@@ -1420,10 +1534,7 @@ func (v *replicatedSQLMutationValidator) ValidatePut(
 			return replicatedstate.MutationValidationInvalid
 		}
 	}
-	encoded, _, err := appendDocumentKey(
-		v.keyScratch[:0], value, v.primaryKey, v.primary, v.maxKeyBytes,
-	)
-	v.keyScratch = encoded
+	encoded, err := v.appendEncodedKeyLocked(value)
 	if errors.Is(err, durable.ErrKeyTooLarge) {
 		return replicatedstate.MutationValidationTargetBound
 	}
@@ -1480,10 +1591,7 @@ func (v *replicatedSQLMutationValidator) ValidatePutOwnership(
 			return replicatedstate.MutationValidationInvalid
 		}
 	}
-	encoded, _, err := appendDocumentKey(
-		v.keyScratch[:0], value, v.primaryKey, v.primary, v.maxKeyBytes,
-	)
-	v.keyScratch = encoded
+	encoded, err := v.appendEncodedKeyLocked(value)
 	if errors.Is(err, durable.ErrKeyTooLarge) {
 		return replicatedstate.MutationValidationTargetBound
 	}
@@ -1536,27 +1644,46 @@ func (v *replicatedSQLMutationValidator) validateOwnedKeyLocked(
 func (v *replicatedSQLMutationValidator) pointForEncodedKeyLocked(
 	key []byte,
 ) (distribution.KeyspacePoint, bool) {
-	component, decoded, next, err := orderedkey.DecodeComponent(v.decodeScratch[:0], key, 0)
-	v.decodeScratch = decoded
-	if err != nil || next != len(key) || component.Descending || component.Kind == orderedkey.KindNull {
+	arity := len(v.primaryKeys)
+	if arity < 1 || arity > distribution.KeyspaceWidth {
 		return distribution.KeyspacePoint{}, false
 	}
-	var scalar distribution.Scalar
-	payload := decoded[component.PayloadStart:component.PayloadEnd]
-	switch component.Kind {
-	case orderedkey.KindString:
-		scalar = distribution.NewString(byteview.String(payload))
-	case orderedkey.KindNumber:
-		var scalarErr error
-		scalar, scalarErr = distribution.NewNumber(byteview.String(payload))
-		if scalarErr != nil {
+	var scalars [distribution.KeyspaceWidth]distribution.Scalar
+	decoded := v.decodeScratch[:0]
+	offset := 0
+	for i := 0; i < arity; i++ {
+		if offset >= len(key) {
+			v.decodeScratch = decoded
 			return distribution.KeyspacePoint{}, false
 		}
-	default:
+		component, nextDecoded, next, err := orderedkey.DecodeComponent(decoded, key, offset)
+		decoded = nextDecoded
+		if err != nil || component.Descending || component.Kind == orderedkey.KindNull {
+			v.decodeScratch = decoded
+			return distribution.KeyspacePoint{}, false
+		}
+		payload := decoded[component.PayloadStart:component.PayloadEnd]
+		switch component.Kind {
+		case orderedkey.KindString:
+			scalars[i] = distribution.NewString(byteview.String(payload))
+		case orderedkey.KindNumber:
+			var scalarErr error
+			scalars[i], scalarErr = distribution.NewNumber(byteview.String(payload))
+			if scalarErr != nil {
+				v.decodeScratch = decoded
+				return distribution.KeyspacePoint{}, false
+			}
+		default:
+			v.decodeScratch = decoded
+			return distribution.KeyspacePoint{}, false
+		}
+		offset = next
+	}
+	v.decodeScratch = decoded
+	if offset != len(key) {
 		return distribution.KeyspacePoint{}, false
 	}
-	scalarScratch := [1]distribution.Scalar{scalar}
-	point, err := v.placement.mapper.PointFor(scalarScratch[:])
+	point, err := v.placement.mapper.PointFor(scalars[:arity])
 	if err != nil {
 		return distribution.KeyspacePoint{}, false
 	}
@@ -2707,7 +2834,7 @@ func replicatedApplyProfileDigest(
 	binary.LittleEndian.PutUint16(keyProfile[:], replicatedApplyKeyProfile)
 	_, _ = h.Write(keyProfile[:])
 	writeReplicatedApplyHashFrame(h, []byte(identity.UserTable))
-	writeReplicatedApplyHashFrame(h, []byte(identity.UserPrimaryKey))
+	writeReplicatedApplyHashStringSlice(h, identity.UserPrimaryKeys)
 	var limits [32]byte
 	binary.LittleEndian.PutUint64(limits[0:8], uint64(identity.UserLimits.MaxKeyBytes))
 	binary.LittleEndian.PutUint64(limits[8:16], uint64(identity.UserLimits.MaxDocumentBytes))
@@ -2727,7 +2854,7 @@ func replicatedApplyProfileDigest(
 	binary.LittleEndian.PutUint32(placementVersions[2:6], uint32(placement.TupleVersion))
 	binary.LittleEndian.PutUint32(placementVersions[6:10], uint32(placement.MapperVersion))
 	_, _ = h.Write(placementVersions[:])
-	writeReplicatedApplyHashFrame(h, []byte(placement.ShardKey))
+	writeReplicatedApplyHashStringSlice(h, placement.ShardKeys)
 	_, _ = h.Write(placement.Range.Start[:])
 	_, _ = h.Write(placement.Range.End.Point[:])
 	if placement.Range.End.Max {
@@ -2753,6 +2880,15 @@ func writeReplicatedApplyHashFrame(h hash.Hash, value []byte) {
 	binary.LittleEndian.PutUint64(length[:], uint64(len(value)))
 	_, _ = h.Write(length[:])
 	_, _ = h.Write(value)
+}
+
+func writeReplicatedApplyHashStringSlice(h hash.Hash, values []string) {
+	var count [8]byte
+	binary.LittleEndian.PutUint64(count[:], uint64(len(values)))
+	_, _ = h.Write(count[:])
+	for _, value := range values {
+		writeReplicatedApplyHashFrame(h, []byte(value))
+	}
 }
 
 func newReplicatedApplyMeta(
@@ -2860,9 +2996,9 @@ func validateReplicatedPlacementProfile(
 	identity ReplicatedShardStoreIdentity,
 ) error {
 	if validateReplicatedPlacementProfileGrammar(profile) != nil ||
-		profile.ShardKey != identity.UserPrimaryKey {
+		!slices.Equal(profile.ShardKeys, identity.UserPrimaryKeys) {
 		return fmt.Errorf(
-			"%w: unsupported or non-canonical one-primary-key placement profile",
+			"%w: unsupported or non-canonical primary-key placement profile",
 			ErrReplicatedApplyMismatch,
 		)
 	}
@@ -2870,15 +3006,14 @@ func validateReplicatedPlacementProfile(
 }
 
 func validateReplicatedPlacementProfileGrammar(profile ReplicatedPlacementProfile) error {
-	shardKey, err := vibejson.CompilePointer(profile.ShardKey)
 	if profile.Format != ReplicatedPlacementProfileFormat ||
-		err != nil || len(shardKey.Tokens) == 0 || shardKey.String() != profile.ShardKey ||
+		validateReplicatedPrimaryKeyPointers(profile.ShardKeys) != nil ||
 		profile.TupleVersion != distribution.CurrentTupleVersion ||
 		profile.MapperVersion != distribution.NativeMapperVersion ||
 		!profile.Range.Valid() ||
 		(profile.Range.End.Max && profile.Range.End.Point != (distribution.KeyspacePoint{})) {
 		return fmt.Errorf(
-			"%w: unsupported or non-canonical one-primary-key placement profile",
+			"%w: unsupported or non-canonical primary-key placement profile",
 			ErrReplicatedApplyMismatch,
 		)
 	}
@@ -2886,7 +3021,7 @@ func validateReplicatedPlacementProfileGrammar(profile ReplicatedPlacementProfil
 }
 
 func ownedReplicatedPlacementProfile(profile ReplicatedPlacementProfile) ReplicatedPlacementProfile {
-	profile.ShardKey = strings.Clone(profile.ShardKey)
+	profile.ShardKeys = cloneStringSlice(profile.ShardKeys)
 	return profile
 }
 
@@ -2899,7 +3034,7 @@ func replicatedApplyMetaMatchesOptions(
 		return false
 	}
 	want := newReplicatedApplyMeta(identity, meta.Storage, meta.CaptureStorage, options)
-	if *meta == want {
+	if meta.equal(want) {
 		return true
 	}
 	// SystemLimits and Sidecars are frozen at initial shard activation and stay
@@ -2908,7 +3043,7 @@ func replicatedApplyMetaMatchesOptions(
 	if validateReplicatedApplyMeta(meta, &identity) == nil {
 		want.SystemLimits = meta.SystemLimits
 		want.Sidecars = meta.Sidecars
-		return *meta == want
+		return meta.equal(want)
 	}
 	return false
 }

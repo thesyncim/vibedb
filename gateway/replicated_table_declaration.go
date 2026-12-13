@@ -57,17 +57,22 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 				break
 			}
 		}
-		if !found || len(tree.CreateTable.PrimaryKey) != 1 ||
-			string(tree.CreateTable.PrimaryKey[0].AppendPointer(nil)) != profile.PrimaryKey {
+		if !found || len(tree.CreateTable.PrimaryKey) != len(profile.PrimaryKeys) {
 			return &CatalogError{Reason: "replicated table declaration has no matching routing profile"}
+		}
+		for pkIdx, pkPath := range tree.CreateTable.PrimaryKey {
+			if pkPath == nil || string(pkPath.AppendPointer(nil)) != profile.PrimaryKeys[pkIdx] {
+				return &CatalogError{Reason: "replicated table declaration has no matching routing profile"}
+			}
 		}
 		constraints, err := driver.CompileClusterTableConstraints(input.CreateTable)
 		if err != nil {
 			return err
 		}
 		info := driver.TableInfo{
-			Name:       strings.Clone(input.Table),
-			PrimaryKey: profile.PrimaryKey,
+			Name:        strings.Clone(input.Table),
+			PrimaryKey:  profile.PrimaryKeys[0],
+			PrimaryKeys: slices.Clone(profile.PrimaryKeys),
 		}
 		var checkNames []string
 		addCheck := func(name, sqlText string) {
@@ -105,7 +110,7 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 				colInfo.IdentitySequence = input.Table + "_" + colName + "_seq"
 			}
 			info.Columns = append(info.Columns, colInfo)
-			if column.Unique && ptr != profile.PrimaryKey {
+			if column.Unique && !(len(profile.PrimaryKeys) == 1 && ptr == profile.PrimaryKeys[0]) {
 				uniqueConstraints = append(uniqueConstraints, []string{ptr})
 			}
 			if strings.TrimSpace(column.CheckSQL) != "" {
@@ -130,7 +135,7 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 					ptrs = append(ptrs, string(p.AppendPointer(nil)))
 				}
 			}
-			if len(ptrs) == 1 && ptrs[0] == profile.PrimaryKey {
+			if slices.Equal(ptrs, profile.PrimaryKeys) {
 				continue
 			}
 			if len(ptrs) > 0 {
@@ -205,6 +210,7 @@ func (s *Snapshot) declaredTableInfo(table string) (driver.TableInfo, bool) {
 		return driver.TableInfo{}, false
 	}
 	info := s.replicatedTableDeclarations[i].info
+	info.PrimaryKeys = slices.Clone(info.PrimaryKeys)
 	info.Columns = slices.Clone(info.Columns)
 	info.Checks = slices.Clone(info.Checks)
 	info.CheckNames = slices.Clone(info.CheckNames)
@@ -247,7 +253,7 @@ func (s *Snapshot) declaredTableUniqueConstraints(table string) [][]string {
 
 type referencingClusterFK struct {
 	childTable string
-	childPK    string
+	childPKs   []string
 	fk         driver.ClusterForeignKey
 }
 
@@ -263,9 +269,13 @@ func (s *Snapshot) referencingForeignKeys(parentTable string) []referencingClust
 		}
 		for _, fk := range decl.constraints.ForeignKeys() {
 			if strings.EqualFold(fk.RefTable, parentTable) {
+				childPKs := decl.info.PrimaryKeys
+				if len(childPKs) == 0 && decl.info.PrimaryKey != "" {
+					childPKs = []string{decl.info.PrimaryKey}
+				}
 				refs = append(refs, referencingClusterFK{
 					childTable: decl.declaration.Table,
-					childPK:    decl.info.PrimaryKey,
+					childPKs:   slices.Clone(childPKs),
 					fk:         fk,
 				})
 			}

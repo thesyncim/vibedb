@@ -1380,16 +1380,18 @@ func (c *Collection) stagePrimaryBatchForJournalLocked(
 	if suppressTailOnce {
 		c.primaryTailFallbackOnce = false
 	}
-	if c.primaryTailSplit == nil && conditional {
-		if staged, handled, err := c.stagePrimaryBatchUnifiedOverlayLocked(batch); handled {
-			return staged, err
-		}
-		if staged, handled, err := c.stagePrimaryBatchConditionalOverlayLocked(batch); handled {
-			return staged, err
-		}
-	} else if c.primaryTailSplit == nil {
-		if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
-			return staged, err
+	if !c.isColumnar() {
+		if c.primaryTailSplit == nil && conditional {
+			if staged, handled, err := c.stagePrimaryBatchUnifiedOverlayLocked(batch); handled {
+				return staged, err
+			}
+			if staged, handled, err := c.stagePrimaryBatchConditionalOverlayLocked(batch); handled {
+				return staged, err
+			}
+		} else if c.primaryTailSplit == nil {
+			if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
+				return staged, err
+			}
 		}
 	}
 	c.absorbOverlayOnCOW = false
@@ -1436,7 +1438,7 @@ func (c *Collection) stagePrimaryBatchForJournalLocked(
 				return stagedPrimaryBatch{}, err
 			}
 		}
-		tailCandidate := !c.absorbOverlayOnCOW && !suppressTailOnce &&
+		tailCandidate := !c.isColumnar() && !c.absorbOverlayOnCOW && !suppressTailOnce &&
 			c.primaryTailBatchCandidate(state, conditional)
 		if c.primaryTailSplit != nil && !tailCandidate {
 			return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
@@ -1978,6 +1980,18 @@ func (c *Collection) planPrimaryBatchOverflow(state *fileStoreState) error {
 	nextLogicalID := state.root.NextLogicalID
 	c.batchPrimaryOverflowPages = 0
 	c.batchPrimaryOverflowDirty = 0
+	if c.isColumnar() {
+		for i := range c.batchPrimaryMutations {
+			mutation := &c.batchPrimaryMutations[i]
+			mutation.stored = storeio.CommonPrimaryLeafValue{}
+			if !mutation.remove {
+				mutation.stored.Inline = mutation.value
+			}
+		}
+		c.batchPrimaryOverflowFileEnd = running
+		c.batchPrimaryNextLogicalID = nextLogicalID
+		return nil
+	}
 	for i := range c.batchPrimaryMutations {
 		mutation := &c.batchPrimaryMutations[i]
 		mutation.stored = storeio.CommonPrimaryLeafValue{}
@@ -2335,6 +2349,9 @@ func (c *Collection) buildPrimaryBatchLeaf(
 		leaf.pending = c.primaryPendingParents[leaf.pendingIndex]
 		page = lease.Page()
 		leafLease = &lease
+	}
+	if c.isColumnar() {
+		return c.buildColumnarPrimaryBatchLeaf(baseGen, leaf, leafLease)
 	}
 	if storeio.PrimaryLeafClassPayload(leafLease.Payload()) != storeio.CommonPrimaryLeafCompact {
 		return nil, storeio.ErrCommonPrimaryLeafCorrupt

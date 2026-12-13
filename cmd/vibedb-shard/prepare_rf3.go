@@ -109,10 +109,10 @@ type prepareRF3Apply struct {
 	MaxSessions                      uint64 `json:"max_sessions"`
 	RetryWindow                      uint16 `json:"retry_window"`
 	MaxCollections                   int    `json:"max_collections"`
-	MaxDocuments                     int    `json:"max_documents"`
-	MaxBytes                         int64  `json:"max_bytes"`
-	ShardKey                         string `json:"shard_key"`
-	RequestLedgerCapacityBytes       uint64 `json:"request_ledger_capacity_bytes"`
+	MaxDocuments                     int      `json:"max_documents"`
+	MaxBytes                         int64    `json:"max_bytes"`
+	ShardKeys                        []string `json:"shard_keys"`
+	RequestLedgerCapacityBytes       uint64   `json:"request_ledger_capacity_bytes"`
 	RequestLedgerCleanupReserveBytes uint64 `json:"request_ledger_cleanup_reserve_bytes"`
 	RequestLedgerRangeStart          string `json:"request_ledger_range_start"`
 	RequestLedgerRangeEnd            string `json:"request_ledger_range_end"`
@@ -186,9 +186,9 @@ type persistedRF3SplitChildApply struct {
 	RequestLedgerRangeStart          string `json:"request_ledger_range_start"`
 	RequestLedgerRangeEnd            string `json:"request_ledger_range_end"`
 	RequestLedgerRangeIdentity       string `json:"request_ledger_range_identity"`
-	Format                           uint16 `json:"format"`
-	ShardKey                         string `json:"shard_key"`
-	TupleVersion                     uint32 `json:"tuple_version"`
+	Format                           uint16   `json:"format"`
+	ShardKeys                        []string `json:"shard_keys"`
+	TupleVersion                     uint32   `json:"tuple_version"`
 	MapperVersion                    uint32 `json:"mapper_version"`
 }
 
@@ -633,13 +633,13 @@ func validatePrepareRF3(input prepareRF3Manifest) (raftstore.Identity, sqldriver
 	bad := func() (raftstore.Identity, sqldriver.ReplicatedAuthorityProfile, [3]rafttransport.NodeID, raftstore.Options, sqldriver.ReplicatedApplyOptions, []byte, error) {
 		return raftstore.Identity{}, sqldriver.ReplicatedAuthorityProfile{}, [3]rafttransport.NodeID{}, raftstore.Options{}, sqldriver.ReplicatedApplyOptions{}, nil, errPrepareRF3
 	}
-	if !filepath.IsAbs(input.Root) || filepath.Clean(input.Root) != input.Root || input.Root == string(filepath.Separator) || input.Distribution == "" || input.Shard == "" || input.MemberID == 0 || input.AllocationGeneration == 0 || input.TopologyRecoveryEpoch == 0 || input.Table == "" || input.CreateTable == "" || input.Apply.ShardKey == "" {
+	if !filepath.IsAbs(input.Root) || filepath.Clean(input.Root) != input.Root || input.Root == string(filepath.Separator) || input.Distribution == "" || input.Shard == "" || input.MemberID == 0 || input.AllocationGeneration == 0 || input.TopologyRecoveryEpoch == 0 || input.Table == "" || input.CreateTable == "" || len(input.Apply.ShardKeys) == 0 {
 		return bad()
 	}
 	if input.MigrationBudget != nil && input.MigrationBudget.config().Validate() != nil {
 		return bad()
 	}
-	if sqldriver.ValidateReplicatedChildSchemaDefinition(input.Table, input.Apply.ShardKey,
+	if sqldriver.ValidateReplicatedChildSchemaDefinition(input.Table, input.Apply.ShardKeys,
 		input.CreateTable, input.SchemaStatements, input.GlobalIndexes) != nil {
 		return bad()
 	}
@@ -765,7 +765,7 @@ func prepareRF3ApplyOptions(input prepareRF3Apply) (sqldriver.ReplicatedApplyOpt
 			MaxBytes: input.MaxBytes,
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: input.ShardKey,
+			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: append([]string(nil), input.ShardKeys...),
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -819,7 +819,7 @@ func buildPreparedRF3Manifest(input prepareRF3Manifest, nodes [3]rafttransport.N
 		RequestLedgerRangeEnd:            input.Apply.RequestLedgerRangeEnd,
 		RequestLedgerRangeIdentity:       input.Apply.RequestLedgerRangeIdentity,
 		Format:                           sqldriver.ReplicatedPlacementProfileFormat,
-		ShardKey:                         input.Apply.ShardKey,
+		ShardKeys:                        append([]string(nil), input.Apply.ShardKeys...),
 		TupleVersion:                     uint32(distribution.CurrentTupleVersion),
 		MapperVersion:                    uint32(distribution.NativeMapperVersion),
 	}

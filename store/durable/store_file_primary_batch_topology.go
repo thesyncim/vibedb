@@ -128,17 +128,25 @@ func (c *Collection) preparePrimaryBatchTopology(
 		return storeio.ErrSegmentedTabletRouterCorrupt
 	}
 
-	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-		path.leafLease.Header(), path.leafLease.Payload(), c.storeID, route.Bucket,
-	)
-	if !ok {
-		return storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	baseRows, err := stripe.RenderRecordsWithScratch(
-		c.primaryLeafMutationScratch,
-	)
-	if err != nil {
-		return err
+	var baseRows []storeio.CommonPrimaryLeafRecord
+	if c.isColumnar() {
+		baseRows, err = c.decodeColumnarLeafRecords(&path.leafLease, route.Bucket)
+		if err != nil {
+			return err
+		}
+	} else {
+		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+			path.leafLease.Header(), path.leafLease.Payload(), c.storeID, route.Bucket,
+		)
+		if !ok {
+			return storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		baseRows, err = stripe.RenderRecordsWithScratch(
+			c.primaryLeafMutationScratch,
+		)
+		if err != nil {
+			return err
+		}
 	}
 	if absorb {
 		baseRows = slices.Grow(baseRows, storeio.CommonPrimaryLeafWideSlots)
@@ -163,9 +171,14 @@ func (c *Collection) preparePrimaryBatchTopology(
 	}
 	c.structuralRows = prospective
 
-	cuts, unionKeys, err := c.planPrimaryBatchTopologyCuts(
-		baseRows, prospective, c.primaryBatchMaintainOverlaySlots(state.root),
-	)
+	var cuts, unionKeys [][]byte
+	if c.isColumnar() {
+		cuts, unionKeys, err = c.planColumnarPrimaryBatchTopologyCuts(baseRows, prospective)
+	} else {
+		cuts, unionKeys, err = c.planPrimaryBatchTopologyCuts(
+			baseRows, prospective, c.primaryBatchMaintainOverlaySlots(state.root),
+		)
+	}
 	if err != nil {
 		return err
 	}
@@ -454,6 +467,9 @@ func (c *Collection) spillPrimaryBatchTopologyTablet(
 	if absorb {
 		path.Release()
 		return c.flushPendingForStructural()
+	}
+	if c.isColumnar() {
+		return c.structuralSplitColumnarMacroTablet(state, path, currentLeaves)
 	}
 	return c.structuralSplitPrimaryMacroTablet(state, path, currentLeaves)
 }

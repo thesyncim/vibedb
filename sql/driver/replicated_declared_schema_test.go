@@ -91,7 +91,7 @@ func TestReplicatedDeclaredSchemaBindReopen(t *testing.T) {
 		t.Fatalf("roundtrip: %v", err)
 	}
 	initial, err := InitialReplicatedLogicalSchemaDigest(binding, testReplicatedApplyOptions().Placement,
-		InitialReplicatedRelationSchema{Table: "employees", PrimaryKey: "/id", Limits: identity.UserLimits, Schema: declaredEmployeeSchema(t)})
+		InitialReplicatedRelationSchema{Table: "employees", PrimaryKeys: []string{"/id"}, Limits: identity.UserLimits, Schema: declaredEmployeeSchema(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +280,7 @@ func employeeValidator(t testing.TB) (*replicatedSQLMutationValidator, []byte, [
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity := ReplicatedShardStoreIdentity{UserPrimaryKey: "/id", UserLimits: ReplicatedShardStoreLimits{MaxKeyBytes: 256, MaxDocumentBytes: 4096}}
+	identity := ReplicatedShardStoreIdentity{UserPrimaryKeys: []string{"/id"}, UserLimits: ReplicatedShardStoreLimits{MaxKeyBytes: 256, MaxDocumentBytes: 4096}}
 	validator := newReplicatedSQLMutationValidator(identity, &table{primary: primary, schema: declaredEmployeeSchema(t)}, testReplicatedApplyOptions().Placement)
 	value := []byte(`{"id":"employee-0001","name":"Alex","team":"Platform","city":"Lisbon","score":92,"active":true}`)
 	key, err := documentKey(value, "/id", primary, 256)

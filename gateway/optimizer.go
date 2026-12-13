@@ -822,19 +822,23 @@ func populateCoordinatorJoinRelationMetadata(snap *Snapshot, table string, spec 
 
 	// 1. Replicated table primary key.
 	if entry, replicated := snap.replicatedTableAtBytes(byteview.Bytes(table)); replicated {
-		if profile, ok := snap.replicatedTableProfileAt(entry); ok && profile.PrimaryKey != "" {
-			if pkCol, ok := pointerTopLevelColumn(profile.PrimaryKey); ok {
-				addUniqueKey([]string{pkCol})
-				addIndex("primary_key", []string{pkCol}, true)
+		if profile, ok := snap.replicatedTableProfileAt(entry); ok && len(profile.PrimaryKeys) > 0 {
+			if pkCols, allTop := extractTopLevelPaths(profile.PrimaryKeys); len(pkCols) > 0 && allTop {
+				addUniqueKey(pkCols)
+				addIndex("primary_key", pkCols, true)
 			}
 		}
 	}
 
 	// 2. Declared SQL table schema (primary key and declared unique/secondary indexes).
 	if info, ok := snap.declaredTableInfo(table); ok {
-		if pkCol, ok := pointerTopLevelColumn(info.PrimaryKey); ok {
-			addUniqueKey([]string{pkCol})
-			addIndex("primary_key", []string{pkCol}, true)
+		pkPaths := info.PrimaryKeys
+		if len(pkPaths) == 0 && info.PrimaryKey != "" {
+			pkPaths = []string{info.PrimaryKey}
+		}
+		if pkCols, allTop := extractTopLevelPaths(pkPaths); len(pkCols) > 0 && allTop {
+			addUniqueKey(pkCols)
+			addIndex("primary_key", pkCols, true)
 		}
 		for _, idx := range info.Indexes {
 			cols, allTop := extractTopLevelPaths(idx.Paths)

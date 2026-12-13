@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // A warm point execution consumes the detached result directly. It has no
@@ -15,7 +17,9 @@ import (
 type replicatedPointExecution struct {
 	key, raw    []byte
 	found       bool
-	table, path string
+	table       string
+	paths       [distribution.KeyspaceWidth]string
+	pathCount   uint8
 	maxKeyBytes int
 	layout      *catalogLayoutIdentity
 }
@@ -31,13 +35,13 @@ func (p *replicatedPointExecution) reset() {
 }
 
 func (a *ReplicatedApply) bindPointExecution(ctx context.Context, relation replication.RelationID,
-	key []byte, found bool, raw, path []byte, options query.ExecOptions, reader *ReplicatedReadSession,
+	key []byte, found bool, raw []byte, paths [][]byte, options query.ExecOptions, reader *ReplicatedReadSession,
 ) error {
-	return a.bindPointExecutionChecked(ctx, relation, key, found, raw, path, options, reader, false)
+	return a.bindPointExecutionChecked(ctx, relation, key, found, raw, paths, options, reader, false)
 }
 
 func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relation replication.RelationID,
-	key []byte, found bool, raw, path []byte, options query.ExecOptions, reader *ReplicatedReadSession,
+	key []byte, found bool, raw []byte, paths [][]byte, options query.ExecOptions, reader *ReplicatedReadSession,
 	trustedPoint bool,
 ) error {
 	if a == nil || a.database == nil || ctx == nil || reader == nil {
@@ -64,7 +68,7 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 	if !capacity.Initialized {
 		return ErrReplicatedApplyMismatch
 	}
-	layout, _, _, err := a.pointReadSessionLayoutCheckedLocked(relation, path, key, found, raw, &reader.pointProof, trustedPoint)
+	layout, _, _, err := a.pointReadSessionLayoutCheckedLocked(relation, paths, key, found, raw, &reader.pointProof, trustedPoint)
 	if err != nil {
 		return err
 	}
@@ -77,7 +81,10 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 	p := &reader.pointExecution
 	p.key = append(p.key[:0], key...)
 	p.raw = append(p.raw[:0], raw...)
-	p.found, p.table, p.path = found, reader.pointProof.base.UserTable, reader.pointProof.base.UserPrimaryKey
+	p.found, p.table = found, reader.pointProof.base.UserTable
+	p.paths = [distribution.KeyspaceWidth]string{}
+	p.pathCount = uint8(len(reader.pointProof.base.UserPrimaryKeys))
+	copy(p.paths[:], reader.pointProof.base.UserPrimaryKeys)
 	p.maxKeyBytes, p.layout = layout.limits.MaxKeyBytes, layoutIdentityToken(a.database.layoutEpoch.Load())
 	reader.conn.pointRead = p
 	reader.conn.exec.Options = options
@@ -85,14 +92,14 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 	return nil
 }
 
-func (s *stmt) queryPointExecution(ctx context.Context, args []any, path []byte, keys [][]byte) (*rows, error) {
+func (s *stmt) queryPointExecution(ctx context.Context, args []any, paths [][]byte, keys [][]byte) (*rows, error) {
 	p := s.conn.pointRead
 	if !s.replicatedReadReuseEligible() || s.query.Collection() != p.table {
 		return nil, ErrReplicatedReadReuseUnsupported
 	}
 	found := p.found
 	if keys != nil {
-		if string(path) != p.path {
+		if !primaryPathsMatchStrings(paths, p.paths[:p.pathCount]) {
 			return nil, errors.New("vibedb: candidate primary path does not match the live table")
 		}
 		for _, key := range keys {
@@ -155,4 +162,23 @@ func (s *stmt) queryPointExecution(ctx context.Context, args []any, path []byte,
 	}
 	s.conn.open = true
 	return s.conn.resetRows(s, cursor, nil), nil
+}
+
+func primaryPathsMatchStrings(paths [][]byte, want []string) bool {
+	if len(paths) == 0 || len(paths) != len(want) {
+		return false
+	}
+	for i := range want {
+		if !bytes.Equal(paths[i], byteview.Bytes(want[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+func primaryPathsMatchTable(paths [][]byte, primaryKey string, primaryKeys []string) bool {
+	if len(primaryKeys) > 1 {
+		return primaryPathsMatchStrings(paths, primaryKeys)
+	}
+	return len(paths) == 1 && bytes.Equal(paths[0], byteview.Bytes(primaryKey))
 }

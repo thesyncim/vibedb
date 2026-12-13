@@ -209,7 +209,7 @@ func TestReplicatedTableRegistrationWitnessReadFailureDoesNotPermitWriteReplay(t
 }
 
 func TestReplicatedProvisionProfileAcceptsSchemaSuccessor(t *testing.T) {
-	origin := ReplicatedTableProfile{Table: "employees", Relation: 1, PrimaryKey: "/id",
+	origin := ReplicatedTableProfile{Table: "employees", Relation: 1, PrimaryKeys: []string{"/id"},
 		SchemaGeneration: 1, LogicalSchemaDigest: [32]byte{1}, MaxKeyBytes: 256,
 		MaxDocumentBytes: 4 << 20}
 	current := origin
@@ -220,7 +220,7 @@ func TestReplicatedProvisionProfileAcceptsSchemaSuccessor(t *testing.T) {
 	}
 	for _, mutate := range []func(*ReplicatedTableProfile){
 		func(p *ReplicatedTableProfile) { p.Relation++ },
-		func(p *ReplicatedTableProfile) { p.PrimaryKey = "/other" },
+		func(p *ReplicatedTableProfile) { p.PrimaryKeys = []string{"/other"} },
 		func(p *ReplicatedTableProfile) { p.MaxDocumentBytes++ },
 		func(p *ReplicatedTableProfile) { p.SchemaGeneration = 0 },
 	} {

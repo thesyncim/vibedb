@@ -541,7 +541,7 @@ func rf3SplitChildTemplateMatchesRetained(
 		registry.Apply.RequestLedgerRangeEnd == apply.RequestLedgerRangeEnd &&
 		registry.Apply.RequestLedgerRangeIdentity == apply.RequestLedgerRangeIdentity &&
 		registry.Apply.Format == apply.Placement.Format &&
-		registry.Apply.ShardKey == apply.Placement.ShardKey &&
+		slices.Equal(registry.Apply.ShardKeys, apply.Placement.ShardKeys) &&
 		registry.Apply.TupleVersion == apply.Placement.TupleVersion &&
 		registry.Apply.MapperVersion == apply.Placement.MapperVersion
 }
@@ -1968,7 +1968,7 @@ func rf3SchemaSuccessorMismatch(
 	published sqldriver.ReplicatedShardStoreIdentity,
 	publishedApply sqldriver.ReplicatedApplyIdentity,
 ) error {
-	if retained.Equal(published) && retainedApply == publishedApply {
+	if retained.Equal(published) && retainedApply.Equal(publishedApply) {
 		return nil
 	}
 	if retained.Binding.Authority.SchemaGeneration == ^uint64(0) ||
@@ -1992,13 +1992,13 @@ func rf3SchemaSuccessorMismatch(
 		return fmt.Errorf("schema successor store mismatch: log=%t table=%t",
 			published.LogID == retained.LogID, tableValid)
 	}
-	if publishedApply != wantApply {
+	if !publishedApply.Equal(wantApply) {
 		return fmt.Errorf("schema successor apply mismatch: storage=%t capture=%t profile=%t limits=%t placement=%t digest=%t",
 			publishedApply.Storage == wantApply.Storage,
 			publishedApply.CaptureStorage == wantApply.CaptureStorage,
 			publishedApply.ValidationProfile == wantApply.ValidationProfile,
 			publishedApply.SystemLimits == wantApply.SystemLimits && publishedApply.CaptureLimits == wantApply.CaptureLimits,
-			publishedApply.Placement == wantApply.Placement,
+			publishedApply.Placement.Equal(wantApply.Placement),
 			publishedApply.ValidationDigest == wantApply.ValidationDigest)
 	}
 	return nil

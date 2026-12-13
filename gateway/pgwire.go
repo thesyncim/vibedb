@@ -966,7 +966,11 @@ func replicatedTableInfos(snapshot *Snapshot, profiles []ReplicatedTableProfile)
 	profiles = filterGlobalIndexShadowProfiles(snapshot, profiles)
 	tables := make([]driver.TableInfo, len(profiles))
 	for i, p := range profiles {
-		tables[i] = driver.TableInfo{Name: p.Table, PrimaryKey: p.PrimaryKey}
+		pk := ""
+		if len(p.PrimaryKeys) > 0 {
+			pk = p.PrimaryKeys[0]
+		}
+		tables[i] = driver.TableInfo{Name: p.Table, PrimaryKey: pk, PrimaryKeys: slices.Clone(p.PrimaryKeys)}
 		if declared, ok := snapshot.declaredTableInfo(p.Table); ok {
 			tables[i] = declared
 		}

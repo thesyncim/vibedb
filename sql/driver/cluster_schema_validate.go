@@ -54,10 +54,48 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 			return nil
 		}
 		if create.AccessMethod != "" {
-			return refuse(create.Pos, "CREATE TABLE ... USING is not supported on the cluster endpoint")
+			switch strings.ToLower(create.AccessMethod) {
+			case "columnar":
+				if len(create.Columns) == 0 {
+					return refuse(create.Pos, "CREATE TABLE ... USING columnar requires declared typed columns")
+				}
+				for i := range create.Columns {
+					col := &create.Columns[i]
+					if col.Path == nil || len(col.Path.Segments) != 1 || col.Path.Segments[0].IsIndex {
+						return refuse(col.Pos, "CREATE TABLE ... USING columnar requires top-level columns")
+					}
+				}
+			case "row", "heap", "document":
+			default:
+				return refuse(create.Pos, "CREATE TABLE ... USING "+create.AccessMethod+" is not supported on the cluster endpoint")
+			}
 		}
-		if len(create.PrimaryKey) != 1 {
-			return refuse(create.Pos, "a cluster table requires exactly one single-column PRIMARY KEY, which is its placement key")
+		const maxClusterPrimaryKeyColumns = 4
+		if len(create.PrimaryKey) < 1 || len(create.PrimaryKey) > maxClusterPrimaryKeyColumns {
+			return refuse(create.Pos, "a cluster table requires a PRIMARY KEY of 1 to 4 columns, which is its placement key")
+		}
+		var pkPtrs [maxClusterPrimaryKeyColumns]string
+		for i, pkPath := range create.PrimaryKey {
+			if pkPath == nil || len(pkPath.Segments) == 0 {
+				return refuse(create.Pos, "PRIMARY KEY column path on the cluster endpoint must be non-empty")
+			}
+			ptr := string(pkPath.AppendPointer(nil))
+			for j := 0; j < i; j++ {
+				if pkPtrs[j] == ptr {
+					return refuse(create.Pos, "PRIMARY KEY on the cluster endpoint cannot repeat column "+strings.TrimPrefix(ptr, "/"))
+				}
+			}
+			pkPtrs[i] = ptr
+			for ci := range create.Columns {
+				col := &create.Columns[ci]
+				if col.Path != nil && string(col.Path.AppendPointer(nil)) == ptr {
+					nonNull := col.Type &^ vibesql.TypeNull
+					if nonNull != 0 && (nonNull&(vibesql.TypeString|vibesql.TypeNumber|vibesql.TypeInteger)) == 0 {
+						return refuse(col.Pos, "PRIMARY KEY column "+strings.TrimPrefix(ptr, "/")+" on the cluster endpoint must be a string or numeric type")
+					}
+					break
+				}
+			}
 		}
 		if len(create.UniqueConstraints) != 0 {
 			for _, uq := range create.UniqueConstraints {
@@ -189,11 +227,14 @@ func clusterColumnRefusal(text string, column *vibesql.ColumnDef, added bool) er
 		}
 	}
 	if column.HasDefault {
-		if added {
-			return refuse("a column DEFAULT on ALTER TABLE ADD COLUMN")
-		}
 		if err := validateClusterDefaultExpression(text, column.Pos, column); err != nil {
 			return err
+		}
+		if added {
+			lowerDef := strings.ToLower(strings.TrimSpace(column.DefaultSQL))
+			if containsSQLFuncCall(lowerDef, "nextval") {
+				return refuse("a sequence-backed column DEFAULT on ALTER TABLE ADD COLUMN")
+			}
 		}
 	}
 	if column.CheckExpr != nil {
@@ -204,9 +245,13 @@ func clusterColumnRefusal(text string, column *vibesql.ColumnDef, added bool) er
 			return err
 		}
 	}
-	if added && (column.PrimaryKey || column.Required) {
+	if added && column.PrimaryKey {
 		return vibesql.NewFeatureNotSupportedError(text, column.Pos,
-			"ALTER TABLE ... ADD COLUMN on the cluster endpoint adds a nullable column only: existing rows have no value for a NOT NULL or PRIMARY KEY column")
+			"ALTER TABLE ... ADD COLUMN PRIMARY KEY is not supported on the cluster endpoint")
+	}
+	if added && column.Required && !column.HasDefault {
+		return vibesql.NewFeatureNotSupportedError(text, column.Pos,
+			"ALTER TABLE ... ADD COLUMN on the cluster endpoint adds a nullable column only unless a DEFAULT is specified: existing rows have no value for a NOT NULL column")
 	}
 	return nil
 }

@@ -726,7 +726,7 @@ func TestParticipantStoreScanSQLCacheStrictlyBoundedRace(t *testing.T) {
 
 	for i := range totalTables {
 		table := "tbl_" + strconv.Itoa(i)
-		got := store.cachedScanSQL(table, "id")
+		got := store.cachedScanSQL(table, []string{"id"})
 		want := "SELECT id FROM " + table
 		if got != want {
 			t.Fatalf("cachedScanSQL(%s) = %q, want %q", table, got, want)
@@ -748,7 +748,7 @@ func TestParticipantStoreScanSQLCacheStrictlyBoundedRace(t *testing.T) {
 			for i := range 500 {
 				table := fmt.Sprintf("conc_%d_%d", id, i)
 				want := "SELECT pk FROM " + table
-				if got := store.cachedScanSQL(table, "pk"); got != want {
+				if got := store.cachedScanSQL(table, []string{"pk"}); got != want {
 					t.Errorf("cachedScanSQL(%s) = %q, want %q", table, got, want)
 					return
 				}

@@ -1702,7 +1702,7 @@ func (c *shardConn) executeQuery(
 	)
 	if primaryRead.present() {
 		err = prep.QueryCandidateKeysInto(
-			ctx, args, primaryRead.PrimaryPath, primaryRead.Keys, &cur,
+			ctx, args, primaryRead.PrimaryPaths, primaryRead.Keys, &cur,
 		)
 	} else {
 		err = prep.QueryInto(ctx, args, &cur)
@@ -1748,7 +1748,7 @@ func (c *shardConn) executeQueryBatches(
 	)
 	if primaryRead.present() {
 		err = prep.QueryCandidateKeysInto(
-			ctx, args, primaryRead.PrimaryPath, primaryRead.Keys, &cur,
+			ctx, args, primaryRead.PrimaryPaths, primaryRead.Keys, &cur,
 		)
 	} else {
 		err = prep.QueryInto(ctx, args, &cur)

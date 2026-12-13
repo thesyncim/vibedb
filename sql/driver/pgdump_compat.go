@@ -250,7 +250,7 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 		pointers[i] = ptr
 		primaries[i] = compiled
 	}
-	if err := d.cluster.validatePlacementLocality(name, pointers[0]); err != nil {
+	if err := d.cluster.validatePlacementLocality(name, pointers); err != nil {
 		return err
 	}
 

@@ -204,7 +204,7 @@ func TestRF3SemanticLocalTLSQueriesAndRevocation(t *testing.T) {
 		}
 		call.SQL.PrimaryKeyRead = shardservice.PrimaryKeyReadRequest{
 			Relation: 1, MaxDocumentBytes: uint32(cluster.groups[0].bases[leader].UserLimits.MaxDocumentBytes),
-			PrimaryPath: []byte("/id"), Keys: [][]byte{key},
+			PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{key},
 		}
 		return call
 	}

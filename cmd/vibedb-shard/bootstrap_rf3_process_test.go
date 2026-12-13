@@ -356,7 +356,7 @@ func TestPrepareRF3ColdTargetProcessHarness(t *testing.T) {
 		TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format:        sqldriver.ReplicatedPlacementProfileFormat,
-			ShardKey:      gateway.ReplicatedCatalogPrimaryKey,
+			ShardKeys:     []string{gateway.ReplicatedCatalogPrimaryKey},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},

@@ -295,6 +295,7 @@ type table struct {
 type transactionTableLayout struct {
 	incarnation   *table
 	primaryKey    string
+	primaryKeys   []string
 	primary       vibejson.CompiledPointer
 	schema        *store.Schema
 	uniqueIndexes []indexMeta
@@ -336,6 +337,7 @@ func newCatalogLayoutEpoch(
 			epoch.tables[name] = transactionTableLayout{
 				incarnation:   table,
 				primaryKey:    table.meta.PrimaryKey,
+				primaryKeys:   table.meta.PrimaryKeys,
 				primary:       table.primary,
 				schema:        table.schema,
 				uniqueIndexes: cloneUniqueIndexMeta(table.meta.Indexes),
@@ -729,7 +731,7 @@ func openDatabaseWithShardStorePolicy(
 			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyUninitialized, absolute)
 		}
 		if !d.catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) ||
-			d.catalog.ReplicatedApply.identity() != shardPolicy.expectedReplicatedApply {
+			!d.catalog.ReplicatedApply.identity().Equal(shardPolicy.expectedReplicatedApply) {
 			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyMismatch, absolute)
 		}
 	case shardStoreOpenReplicatedSnapshotTarget:
@@ -741,7 +743,7 @@ func openDatabaseWithShardStorePolicy(
 		if d.catalog.ReplicatedApply != nil {
 			retained = d.catalog.ReplicatedApply
 		}
-		if retained == nil || retained.identity() != shardPolicy.expectedReplicatedApply {
+		if retained == nil || !retained.identity().Equal(shardPolicy.expectedReplicatedApply) {
 			return nil, ErrReplicatedApplyMismatch
 		}
 	case shardStoreOpenReplicatedApplySettlement, shardStoreOpenReplicatedChildStageResume:
@@ -841,10 +843,12 @@ func openDatabaseWithShardStorePolicy(
 		if schemaErr != nil {
 			return nil, fmt.Errorf("vibedb: SQL catalog table %q schema: %w", name, schemaErr)
 		}
-		if schemaErr := validatePrimarySchema(meta.PrimaryKey, schema); schemaErr != nil {
-			return nil, fmt.Errorf(
-				"vibedb: SQL catalog table %q primary key: %w",
-				name, schemaErr)
+		for _, pkPtr := range tableMetaPrimaryKeys(meta) {
+			if schemaErr := validatePrimarySchema(pkPtr, schema); schemaErr != nil {
+				return nil, fmt.Errorf(
+					"vibedb: SQL catalog table %q primary key: %w",
+					name, schemaErr)
+			}
 		}
 		for _, index := range meta.Indexes {
 			if _, indexErr := store.CompileExactIndex(store.IndexDefinition{
@@ -1415,6 +1419,7 @@ func durableOptions(t *table) durable.Options {
 		options.MaxBatchBytes = replicatedMaxBatchBytes
 	}
 	if t.meta != nil && t.meta.Columnar {
+		options.ColumnarCols = t.columnarCols
 		return options
 	}
 	for _, index := range t.meta.Indexes {
@@ -2051,17 +2056,24 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 			}
 			relationBytes += part
 		}
+		primaryKeyBytes := 16
+		for _, pk := range r.UserPrimaryKeys {
+			primaryKeyBytes += encodedJSONStringBytes(pk) + 4
+		}
 		if !add(encodedJSONStringBytes(r.Binding.Distribution) +
 			encodedJSONStringBytes(r.Binding.Shard) +
 			encodedJSONStringBytes(r.UserTable) +
 			encodedJSONStringBytes(r.UserStorage) +
-			encodedJSONStringBytes(r.UserPrimaryKey) + relationBytes + 4096) {
+			primaryKeyBytes + relationBytes + 4096) {
 			return size, catalogSizeError(size)
 		}
 	}
 	if catalog.ReplicatedApply != nil {
 		apply := catalog.ReplicatedApply
-		placementBytes := encodedJSONStringBytes(apply.Placement.ShardKey)
+		placementBytes := 16
+		for _, sk := range apply.Placement.ShardKeys {
+			placementBytes += encodedJSONStringBytes(sk) + 4
+		}
 		if !add(encodedJSONStringBytes(apply.Storage) +
 			encodedJSONStringBytes(apply.CaptureStorage) + placementBytes + 3072) {
 			return size, catalogSizeError(size)
@@ -2069,7 +2081,10 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 	}
 	if catalog.ReplicatedChildApply != nil {
 		apply := catalog.ReplicatedChildApply
-		placementBytes := encodedJSONStringBytes(apply.Placement.ShardKey)
+		placementBytes := 16
+		for _, sk := range apply.Placement.ShardKeys {
+			placementBytes += encodedJSONStringBytes(sk) + 4
+		}
 		if !add(encodedJSONStringBytes(apply.Storage) +
 			encodedJSONStringBytes(apply.CaptureStorage) + placementBytes + 3072) {
 			return size, catalogSizeError(size)

@@ -19,7 +19,7 @@ import (
 const prepareRF3FixtureShardKey = "/id"
 
 func TestPrepareRF3FixturePlacementPreflight(t *testing.T) {
-	options, err := prepareRF3ApplyOptions(prepareRF3Apply{ShardKey: prepareRF3FixtureShardKey})
+	options, err := prepareRF3ApplyOptions(prepareRF3Apply{ShardKeys: []string{prepareRF3FixtureShardKey}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,8 +31,8 @@ func TestPrepareRF3FixturePlacementPreflight(t *testing.T) {
 		t.Fatalf("fixture schema: %v", err)
 	}
 	segments := statement.CreateTable.PrimaryKey[0].Segments
-	if len(segments) != 1 || segments[0].IsIndex || options.Placement.ShardKey != "/"+segments[0].Key {
-		t.Fatalf("placement %q disagrees with primary key %+v", options.Placement.ShardKey, segments)
+	if len(segments) != 1 || segments[0].IsIndex || len(options.Placement.ShardKeys) != 1 || options.Placement.ShardKeys[0] != "/"+segments[0].Key {
+		t.Fatalf("placement %q disagrees with primary key %+v", options.Placement.ShardKeys, segments)
 	}
 }
 
@@ -73,7 +73,7 @@ func TestPrepareRF3PublishesCompleteRestartableMemberAndReopensExactly(t *testin
 		WAL:       prepareRF3WAL{KeyID: "test-key", KeyMaterialPath: keySource, WrappedKey: "opaque-test-key", MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes, MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes},
 		Apply: prepareRF3Apply{
 			MaxSessions: 32, RetryWindow: 8, MaxCollections: 16,
-			MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKey: prepareRF3FixtureShardKey,
+			MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKeys: []string{prepareRF3FixtureShardKey},
 			RequestLedgerCapacityBytes:       64 << 20,
 			RequestLedgerCleanupReserveBytes: 8 << 20,
 			RequestLedgerRangeStart:          idString(requestLedgerStart[:]),
@@ -269,7 +269,7 @@ func TestPrepareRF3RequestLedgerApplyProfileIsStrictAndAllOrNothing(t *testing.T
 	identity := [32]byte{0x5a}
 	valid := prepareRF3Apply{
 		MaxSessions: 32, RetryWindow: 8, MaxCollections: 16,
-		MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKey: "/id",
+		MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKeys: []string{"/id"},
 		RequestLedgerCapacityBytes:       64 << 20,
 		RequestLedgerCleanupReserveBytes: 8 << 20,
 		RequestLedgerRangeStart:          idString(start[:]),

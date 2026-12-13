@@ -461,7 +461,7 @@ func newDropTableRuntimeFixture(t *testing.T, refresh func(context.Context) erro
 		Manifests:  []*distribution.Manifest{manifest, ledgerManifest},
 	}
 	profile := gateway.ReplicatedTableProfile{Table: "drop_messages", Relation: 1,
-		PrimaryKey: "/id", SchemaGeneration: 1, LogicalSchemaDigest: logical,
+		PrimaryKeys: []string{"/id"}, SchemaGeneration: 1, LogicalSchemaDigest: logical,
 		MaxKeyBytes: 256, MaxDocumentBytes: 1 << 20}
 	current, err := gateway.NewSnapshotWithReplicatedTableMetadata(config, endpoints, 1,
 		nil, nil, []gateway.ReplicatedShardDescriptor{descriptor, ledgerDescriptor},

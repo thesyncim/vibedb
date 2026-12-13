@@ -279,7 +279,7 @@ func restoreApplyOptions() sqldriver.ReplicatedApplyOptions {
 			MaxCollections: 16, MaxDocuments: 4 * replicatedstate.MaxDistinctMutations, MaxBytes: 384 << 20,
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
-			ShardKey: "/id", TupleVersion: distribution.CurrentTupleVersion,
+			ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		},

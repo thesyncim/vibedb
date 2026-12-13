@@ -208,6 +208,9 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		if err != nil {
 			return result, err
 		}
+		if err := candidate.initColumnarLayout(); err != nil {
+			return result, err
+		}
 		path := filepath.Join(directory, relation.Storage+".vjc")
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 		if err != nil {
@@ -389,11 +392,13 @@ func UniqueGlobalIndexRelationName(table, indexName string) string {
 }
 
 type schemaDDLTransform struct {
-	truncate     bool
-	renameOldKey string
-	renameNewKey string
-	dropKey      string
-	typeConv     *AlterTypeConverter
+	truncate      bool
+	renameOldKey  string
+	renameNewKey  string
+	dropKey       string
+	addDefaultKey string
+	addDefaultVal []byte
+	typeConv      *AlterTypeConverter
 }
 
 func (t *schemaDDLTransform) close() {
@@ -450,15 +455,39 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			if nextSchema != nil && alt.Column.Path != nil {
 				colPtr := string(alt.Column.Path.AppendPointer(nil))
+				var defaultSQL string
+				var defaultVal []byte
+				if alt.Column.HasDefault && strings.TrimSpace(alt.Column.DefaultSQL) != "" {
+					defaultSQL = strings.TrimSpace(alt.Column.DefaultSQL)
+					var evalErr error
+					defaultVal, evalErr = evalClusterAddedColumnDefault(&alt.Column, target.ReplicatedShardStore.UserLimits.MaxDocumentBytes)
+					if evalErr != nil {
+						return transform, false, evalErr
+					}
+					if alt.Column.Required && bytes.Equal(bytes.TrimSpace(defaultVal), jsonNullBytes) {
+						return transform, false, fmt.Errorf("%w: column %q of relation %q cannot have a NULL default when NOT NULL", store.ErrSchemaViolation, strings.TrimPrefix(colPtr, "/"), name)
+					}
+				}
 				for i := range nextSchema.Fields {
 					if nextSchema.Fields[i].Path == colPtr {
 						nextSchema.Fields[i].ExactNumeric = alt.Column.ExactNumeric
 						nextSchema.Fields[i].SQLType = alt.Column.SQLType
+						if defaultSQL != "" {
+							nextSchema.Fields[i].DefaultSQL = defaultSQL
+						}
 						break
+					}
+				}
+				if len(defaultVal) != 0 {
+					addCol := strings.TrimPrefix(colPtr, "/")
+					if !strings.Contains(addCol, "/") {
+						transform.addDefaultKey = addCol
+						transform.addDefaultVal = defaultVal
 					}
 				}
 			}
 			meta.Schema = nextSchema
+			meta.invalidateCompiledConstraints()
 		case sqlast.AlterRenameTable:
 			newName := alt.NewName
 			if err := ValidateReplicatedUserTableName(newName); err != nil {
@@ -481,7 +510,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 		case sqlast.AlterDropColumn:
 			colPtr := definition.Field.Path
 			dropCol := strings.TrimPrefix(colPtr, "/")
-			if colPtr == meta.PrimaryKey {
+			if slices.Contains(tableMetaPrimaryKeys(meta), colPtr) {
 				return transform, false, fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", ErrDependentObjects, colPtr)
 			}
 			for _, idx := range meta.Indexes {
@@ -547,7 +576,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 		case sqlast.AlterRenameColumn:
 			colPtr := definition.Field.Path
-			if colPtr == meta.PrimaryKey {
+			if slices.Contains(tableMetaPrimaryKeys(meta), colPtr) {
 				return transform, false, sqlast.NewFeatureNotSupportedError(statement.SQL(), alt.Pos,
 					fmt.Sprintf("ALTER TABLE cannot rename primary key column %q on a cluster table", strings.TrimPrefix(colPtr, "/")))
 			}
@@ -636,7 +665,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			}
 			meta.Schema = nextSchema
 		case sqlast.AlterDropNotNull:
-			if definition.Field.Path == meta.PrimaryKey {
+			if slices.Contains(tableMetaPrimaryKeys(meta), definition.Field.Path) {
 				return transform, false, fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", ErrInvalidTableDefinition, definition.Field.Path)
 			}
 			if prevSchema != nil {
@@ -679,7 +708,7 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			oldSQLType := jsonTypeFromStore(store.SchemaType(oldField.Types))
 			newSQLType := alt.Column.Type
 			usingSQL := strings.TrimSpace(alt.UsingSQL)
-			if colPtr == meta.PrimaryKey {
+			if slices.Contains(tableMetaPrimaryKeys(meta), colPtr) {
 				if (oldSQLType&^sqlast.TypeNull) != (newSQLType&^sqlast.TypeNull) || usingSQL != "" {
 					return transform, false, sqlast.NewFeatureNotSupportedError(statement.SQL(), alt.Pos,
 						fmt.Sprintf("ALTER TABLE cannot change data type of primary key column %q on a cluster table", colName))
@@ -1036,6 +1065,8 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 			doc, rewriteErr = rewriteJSONDocumentRenameColumn(value, transform.renameOldKey, transform.renameNewKey, maxDocumentBytes)
 		case transform != nil && transform.dropKey != "":
 			doc, rewriteErr = RewriteJSONDocumentDropColumn(value, transform.dropKey, maxDocumentBytes)
+		case transform != nil && transform.addDefaultKey != "":
+			doc, rewriteErr = RewriteJSONDocumentAddDefaultColumn(value, transform.addDefaultKey, transform.addDefaultVal, maxDocumentBytes)
 		case transform != nil && transform.typeConv != nil:
 			doc, rewriteErr = transform.typeConv.ConvertDocument(value, maxDocumentBytes)
 		default:

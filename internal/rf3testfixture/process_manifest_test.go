@@ -29,7 +29,7 @@ func TestProcessMemberManifestIsCanonicalJSONWithColdEnrollment(t *testing.T) {
 			RequestLedgerCapacityBytes: 64 << 20, RequestLedgerCleanupReserveBytes: 8 << 20,
 			RequestLedgerRangeStart: [32]byte{0x20}, RequestLedgerRangeEnd: [32]byte{0x90},
 			RequestLedgerRangeIdentity: [32]byte{0x5a},
-			Placement: sqldriver.ReplicatedPlacementProfile{ShardKey: "/home",
+			Placement: sqldriver.ReplicatedPlacementProfile{ShardKeys: []string{"/home"},
 				Format: sqldriver.ReplicatedPlacementProfileFormat, TupleVersion: distribution.CurrentTupleVersion,
 				MapperVersion: distribution.NativeMapperVersion}},
 		Key: raftstore.Key{ID: "rf3-command-key"},
@@ -81,7 +81,10 @@ func TestProcessMemberManifestIsCanonicalJSONWithColdEnrollment(t *testing.T) {
 		t.Fatalf("split child WAL key=%q", got)
 	}
 	childApply, found := registry.Get("apply")
-	if !found || processManifestTestText(t, childApply, "shard_key") != "/home" {
+	shardKeysVal, hasKeys := childApply.Get("shard_keys")
+	firstKey, hasFirst := shardKeysVal.Index(0)
+	firstText, okText := firstKey.Text()
+	if !found || !hasKeys || !hasFirst || !okText || firstText != "/home" {
 		t.Fatal("child apply lost role-specific canonical primary key")
 	}
 	for _, field := range []string{"request_ledger_capacity_bytes", "request_ledger_cleanup_reserve_bytes",

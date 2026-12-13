@@ -37,7 +37,7 @@ func TestGatewayHotSplitComposedLocalGlobalBundle(t *testing.T) {
 				WAL: rf3testfixture.DurableGatewayWALOptions(), Key: raftstore.Key{ID: "composed-schema-key", Wrapped: []byte("wrapped")},
 				Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: entry.Template.MaxSessions, RetryWindow: entry.Template.RetryWindow,
 					TxnLimits: entry.Template.TxnLimits, Placement: sqldriver.ReplicatedPlacementProfile{Format: entry.Template.Format,
-						ShardKey: "/id", TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
+						ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 						Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}}
 			options.Bootstrap.TopologyRecoveryEpoch = source.Group.TopologyRecoveryEpoch
 			options.Key.Material[0] = 7
@@ -79,7 +79,7 @@ func TestGatewayHotSplitComposedLocalGlobalBundle(t *testing.T) {
 			if global {
 				relation := entry.SQL.Relations[1]
 				config.Placements = append(config.Placements, distribution.TablePlacement{Table: relation.Table, Distribution: source.Distribution, Columns: []string{"/key"}})
-				profiles = append(profiles, gateway.ReplicatedTableProfile{Table: relation.Table, Relation: replication.RelationID(relation.Relation), PrimaryKey: "/key",
+				profiles = append(profiles, gateway.ReplicatedTableProfile{Table: relation.Table, Relation: replication.RelationID(relation.Relation), PrimaryKeys: []string{"/key"},
 					SchemaGeneration: profile.SchemaGeneration, LogicalSchemaDigest: profile.LogicalSchemaDigest,
 					MaxKeyBytes: uint16(relation.Limits.MaxKeyBytes), MaxDocumentBytes: uint32(relation.Limits.MaxDocumentBytes)})
 			}
@@ -98,7 +98,7 @@ func TestGatewayHotSplitComposedLocalGlobalBundle(t *testing.T) {
 				t.Fatal(err)
 			}
 			selected, selectedProfile, _, err := gatewayHotSplitSource(catalog, work)
-			if err != nil || selected.Group != source.Group || selectedProfile != profile {
+			if err != nil || selected.Group != source.Group || !selectedProfile.Equal(profile) {
 				t.Fatalf("actual public bundle source selection: %v", err)
 			}
 			inventory := gatewayReplicaControlManifest{SplitSources: []gatewaySplitSource{entry}}

@@ -532,7 +532,7 @@ func (l *LocalChildLifecycle) validateActivation(
 ) error {
 	activation := l.activation
 	if activation.Apply == nil || activation.SnapshotBase == nil ||
-		activation.ApplyIdentity == (sqldriver.ReplicatedApplyIdentity{}) ||
+		activation.ApplyIdentity.IsZero() ||
 		l.certificateDigest == ([32]byte{}) ||
 		l.certificateDigest != certificate.Digest() {
 		return ErrTopologyConflict
@@ -541,7 +541,7 @@ func (l *LocalChildLifecycle) validateActivation(
 	profile, profileErr := activation.Apply.CapacityQualificationProfile()
 	base, baseErr := replicatedstate.OpenSnapshotBase(activation.SnapshotBase)
 	if identityErr != nil || profileErr != nil || baseErr != nil ||
-		identity != activation.ApplyIdentity || profile.Binding != l.options.SQL.Binding ||
+		!identity.Equal(activation.ApplyIdentity) || profile.Binding != l.options.SQL.Binding ||
 		!profile.Initialized || profile.Applied != certificate.SourceCut().Applied ||
 		profile.SessionEpochHighWater != certificate.SourceCut().Applied ||
 		profile.SessionCount != 0 || profile.SessionSlotCount != 0 ||
@@ -559,7 +559,7 @@ func (l *LocalChildLifecycle) validateAdopted(
 	if l.adopted == (raftmember.RuntimeIdentity{}) ||
 		!l.runtimeIdentityMatches(target, l.adopted) ||
 		l.walBinding != l.options.SQL.Binding ||
-		l.applyID == (sqldriver.ReplicatedApplyIdentity{}) ||
+		l.applyID.IsZero() ||
 		l.certificateDigest == ([32]byte{}) ||
 		l.certificateDigest != certificate.Digest() ||
 		l.profile.Binding != l.options.SQL.Binding ||

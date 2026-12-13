@@ -692,7 +692,7 @@ func newRF3FaultFixtureWithStorage(t testing.TB, maxRecords uint64, nodeLog bool
 			Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
 				TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
 				Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
-					ShardKey: gateway.ReplicatedCatalogPrimaryKey, TupleVersion: distribution.CurrentTupleVersion,
+					ShardKeys: []string{gateway.ReplicatedCatalogPrimaryKey}, TupleVersion: distribution.CurrentTupleVersion,
 					MapperVersion: distribution.NativeMapperVersion, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}})
 		if errors.Is(prepareErr, storeio.ErrStrictAllocationUnsupported) || errors.Is(prepareErr, raftstore.ErrPlatformUnsupported) {
 			t.Skipf("RF3 strict durable allocation unsupported: %v", prepareErr)

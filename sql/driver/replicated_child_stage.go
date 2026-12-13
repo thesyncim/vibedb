@@ -188,7 +188,7 @@ func validateReplicatedChildArtifactProfile(
 		return ErrReplicatedChildStageProof
 	}
 	program, err := distribution.CompileDocumentPointProgram(
-		[]string{options.Placement.ShardKey}, distribution.DefaultVirtualBucketBits,
+		options.Placement.ShardKeys, distribution.DefaultVirtualBucketBits,
 	)
 	if err != nil || program.Digest() != artifact.PlacementDigest {
 		return errors.Join(ErrReplicatedChildStageProof, err)
@@ -345,7 +345,7 @@ func (s *ReplicatedChildStage) activate(
 	// A zero identity means descriptor publication failed definitively and the
 	// unpublished participant was discharged, so that case remains resumable as
 	// an ordinary pre-activation stage.
-	if identity != (ReplicatedApplyIdentity{}) {
+	if !identity.IsZero() {
 		core.replicatedSeedPending = true
 	}
 	if err != nil {

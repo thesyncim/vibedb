@@ -806,7 +806,7 @@ func TestReplicatedBatchLiteResolveMatchesFullResolve(t *testing.T) {
 	if replicatedRouteAuthority(lite.Route) != replicatedRouteAuthority(full.Route) {
 		t.Fatal("lite resolve authority differs from full resolve")
 	}
-	if lite.Profile != full.Profile || lite.Point != full.Point {
+	if !lite.Profile.Equal(full.Profile) || lite.Point != full.Point {
 		t.Fatal("lite resolve profile/point differs from full resolve")
 	}
 	prep, ok := lease.snapshot.replicatedTableResolvePrepFor([]byte("messages"))
@@ -824,7 +824,7 @@ func TestReplicatedBatchLiteResolveMatchesFullResolve(t *testing.T) {
 		t.Fatal("prepared reuse resolve failed for a resolvable key")
 	}
 	if replicatedRouteAuthority(again.Route) != replicatedRouteAuthority(full.Route) ||
-		again.Profile != full.Profile || again.Point != full.Point {
+		!again.Profile.Equal(full.Profile) || again.Point != full.Point {
 		t.Fatal("prepared reuse resolve differs from full resolve")
 	}
 	prepMiss, ok := lease.snapshot.replicatedTableResolvePrepFor([]byte("no-such-table"))

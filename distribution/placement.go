@@ -38,6 +38,10 @@ type TablePlacement struct {
 	// for colocated joins and transactions. Empty retains the distribution-wide
 	// legacy colocation contract.
 	AffinityGroup string
+	// Colocated marks a hidden global-index relation that shares a distribution
+	// (and shard boundaries) with its base table while hashing its own 1..8
+	// indexed columns independent of the base distribution's arity.
+	Colocated bool
 }
 
 // ClusterConfig is the static placement metadata a local cluster facade
@@ -129,7 +133,11 @@ func (c ClusterConfig) Validate() error {
 		if !ok {
 			return &PlacementError{Reason: "table " + p.Table + " references unknown distribution " + string(p.Distribution)}
 		}
-		if len(p.Columns) != spec.Arity {
+		if p.Colocated {
+			if len(p.Columns) < 1 || len(p.Columns) > KeyspaceWidth {
+				return &PlacementError{Reason: "colocated table " + p.Table + " has " + strconv.Itoa(len(p.Columns)) + " shard-key columns outside 1.." + strconv.Itoa(KeyspaceWidth)}
+			}
+		} else if len(p.Columns) != spec.Arity {
 			return &PlacementError{Reason: "table " + p.Table + " has " + strconv.Itoa(len(p.Columns)) + " shard-key columns but distribution " + string(spec.Name) + " has arity " + strconv.Itoa(spec.Arity)}
 		}
 		seen := make(map[string]struct{}, len(p.Columns))

@@ -158,7 +158,7 @@ func newRF3PreparationSource(schemas *rf3SchemaActivator, registry *rafttranspor
 			Intent: intent, InitialVoters: voters, Target: target,
 			Log:   nodecontrol.PreparationLogProfile{MaxFileBytes: wal.MaxFileBytes, MaxRecordBytes: wal.MaxRecordBytes, MaxRecords: wal.MaxRecords, MaxEntries: wal.MaxEntries, MaxLiveBytes: wal.MaxLiveBytes},
 			Table: template.Table, CreateTable: template.CreateTable, SchemaStatements: template.SchemaStatements, GlobalIndexes: indexes, SourceBootstrap: bootstrap,
-			Apply: nodecontrol.PreparationApplyProfile{MaxSessions: apply.MaxSessions, RetryWindow: apply.RetryWindow, MaxCollections: apply.TxnLimits.MaxCollections, MaxDocuments: apply.TxnLimits.MaxDocuments, MaxBytes: apply.TxnLimits.MaxBytes, ShardKey: apply.Placement.ShardKey, RequestLedgerCapacityBytes: apply.RequestLedgerCapacityBytes, RequestLedgerCleanupReserveBytes: apply.RequestLedgerCleanupReserveBytes, RequestLedgerRangeStart: apply.RequestLedgerRangeStart, RequestLedgerRangeEnd: apply.RequestLedgerRangeEnd, RequestLedgerRangeIdentity: apply.RequestLedgerRangeIdentity},
+			Apply: nodecontrol.PreparationApplyProfile{MaxSessions: apply.MaxSessions, RetryWindow: apply.RetryWindow, MaxCollections: apply.TxnLimits.MaxCollections, MaxDocuments: apply.TxnLimits.MaxDocuments, MaxBytes: apply.TxnLimits.MaxBytes, ShardKeys: append([]string(nil), apply.Placement.ShardKeys...), RequestLedgerCapacityBytes: apply.RequestLedgerCapacityBytes, RequestLedgerCleanupReserveBytes: apply.RequestLedgerCleanupReserveBytes, RequestLedgerRangeStart: apply.RequestLedgerRangeStart, RequestLedgerRangeEnd: apply.RequestLedgerRangeEnd, RequestLedgerRangeIdentity: apply.RequestLedgerRangeIdentity},
 		})
 		if err != nil {
 			return nil, err

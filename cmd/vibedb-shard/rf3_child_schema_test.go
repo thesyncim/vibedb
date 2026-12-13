@@ -111,7 +111,7 @@ func TestRF3RenderRetainedCreateTablePreservesFKSerialIdentityAndNamedChecks(t *
 	if !rf3RetainedCreateTableMatches(rendered, info) {
 		t.Fatalf("rf3RetainedCreateTableMatches(%q) = false, want true", rendered)
 	}
-	if err := sqldriver.ValidateReplicatedChildSchemaDefinition("orders", "/id", rendered, nil, nil); err != nil {
+	if err := sqldriver.ValidateReplicatedChildSchemaDefinition("orders", []string{"/id"}, rendered, nil, nil); err != nil {
 		t.Fatalf("ValidateReplicatedChildSchemaDefinition(%q): %v", rendered, err)
 	}
 	// Changing FK or dropping SERIAL/IDENTITY makes rf3RetainedCreateTableMatches return false.

@@ -739,8 +739,10 @@ func tableAnalyzeColumnList(snap *Snapshot, table string, requested []string) (c
 	}
 	for _, prof := range snap.ReplicatedTableProfiles() {
 		if prof.Table == table {
-			if name, top := pointerTopLevelColumn(prof.PrimaryKey); top {
-				cols = append(cols, name)
+			for _, pk := range prof.PrimaryKeys {
+				if name, top := pointerTopLevelColumn(pk); top {
+					cols = append(cols, name)
+				}
 			}
 			break
 		}

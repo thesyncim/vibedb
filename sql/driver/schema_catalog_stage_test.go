@@ -484,7 +484,7 @@ func testReplicatedSchemaTargetRollover(t *testing.T, path string, database *Dat
 		}
 	}
 	verifyRows()
-	if gotApplyIdentity != targetApplyIdentity ||
+	if !gotApplyIdentity.Equal(targetApplyIdentity) ||
 		activatedClaim.Applied() != prepared.SourceApplied+1 {
 		t.Fatalf("target activation identity=%+v applied=%d err=%v",
 			gotApplyIdentity, activatedClaim.Applied(), err)

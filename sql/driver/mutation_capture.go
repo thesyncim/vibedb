@@ -324,9 +324,7 @@ func (s *stmt) captureMutationInto(
 		if documentErr != nil {
 			return documentErr
 		}
-		newKey, keyErr := documentKey(
-			document, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes,
-		)
+		newKey, keyErr := tableDocumentKey(t, document, limits.MaxKeyBytes)
 		if keyErr != nil {
 			return keyErr
 		}
@@ -388,10 +386,7 @@ func (s *stmt) captureMutationInto(
 				return err
 			}
 			if !isSyntheticRowID(t.meta.PrimaryKey) {
-				newKey, err := documentKey(
-					replacement, t.meta.PrimaryKey, t.primary,
-					limits.MaxKeyBytes,
-				)
+				newKey, err := tableDocumentKey(t, replacement, limits.MaxKeyBytes)
 				if err != nil {
 					return err
 				}
@@ -551,10 +546,7 @@ func (s *stmt) captureMutationImagesInto(
 	}
 	var wholeDocumentKey string
 	if s.mutation.Kind() == query.DMLUpdate && len(assignments) == 0 && !isSyntheticRowID(t.meta.PrimaryKey) {
-		wholeDocumentKey, err = documentKey(
-			document, t.meta.PrimaryKey, t.primary,
-			limits.MaxKeyBytes,
-		)
+		wholeDocumentKey, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
 		if err != nil {
 			return err
 		}
@@ -670,10 +662,7 @@ func (s *stmt) captureMutationImagesInto(
 					return err
 				}
 				if !isSyntheticRowID(t.meta.PrimaryKey) {
-					newKey, keyErr := documentKey(
-						replacement, t.meta.PrimaryKey, t.primary,
-						limits.MaxKeyBytes,
-					)
+					newKey, keyErr := tableDocumentKey(t, replacement, limits.MaxKeyBytes)
 					if keyErr != nil {
 						return keyErr
 					}
@@ -829,7 +818,7 @@ func (s *Session) validatePrimaryDocumentDigests(
 		return s.fail(fmt.Errorf("%w: %q", ErrTableNotFound, relation))
 	}
 	if relation == "" || len(primaryPath) == 0 ||
-		!bytes.Equal(primaryPath, byteview.Bytes(state.primaryKey)) ||
+		!primaryPathBytesMatchTable(primaryPath, state.primaryKey, state.primaryKeys) ||
 		len(keys) != len(digests) || tx.primaryMutationGuard != nil {
 		return s.fail(ErrDistributedTransactionConflict)
 	}
@@ -1103,4 +1092,24 @@ func (s *stmt) captureInsertConflictImagesLocked(
 		}
 	}
 	return nil
+}
+
+func primaryPathBytesMatchTable(encoded []byte, primaryKey string, primaryKeys []string) bool {
+	if len(primaryKeys) <= 1 {
+		return bytes.Equal(encoded, byteview.Bytes(primaryKey))
+	}
+	offset := 0
+	for i, pk := range primaryKeys {
+		if i != 0 {
+			if offset >= len(encoded) || encoded[offset] != 0 {
+				return false
+			}
+			offset++
+		}
+		if len(encoded)-offset < len(pk) || !bytes.Equal(encoded[offset:offset+len(pk)], byteview.Bytes(pk)) {
+			return false
+		}
+		offset += len(pk)
+	}
+	return offset == len(encoded)
 }

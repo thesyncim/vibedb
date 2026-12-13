@@ -291,7 +291,7 @@ func TestZeroAllocHotPathsWireCursorAndMux(t *testing.T) {
 		req.PrimaryKeyRead = PrimaryKeyReadRequest{
 			Relation:         1,
 			MaxDocumentBytes: 4096,
-			PrimaryPath:      []byte("id"),
+			PrimaryPaths:     [][]byte{[]byte("id")},
 			Keys:             [][]byte{[]byte("user-42")},
 		}
 		raw, err := EncodeRequestBytes(req)
@@ -649,7 +649,7 @@ func BenchmarkShardServiceZeroAllocHotPaths(b *testing.B) {
 		req.PrimaryKeyRead = PrimaryKeyReadRequest{
 			Relation:         1,
 			MaxDocumentBytes: 4096,
-			PrimaryPath:      []byte("id"),
+			PrimaryPaths:     [][]byte{[]byte("id")},
 			Keys:             [][]byte{[]byte("user-42")},
 		}
 		raw, err := EncodeRequestBytes(req)

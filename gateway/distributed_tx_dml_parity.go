@@ -31,7 +31,7 @@ type distributedConflictTarget struct {
 
 func resolveDistributedConflictTarget(
 	table string,
-	pkPointer string,
+	pkPointers []string,
 	insert *sqlast.InsertStmt,
 	programs []GlobalIndexProgram,
 ) (distributedConflictTarget, error) {
@@ -55,7 +55,7 @@ func resolveDistributedConflictTarget(
 		}
 		targetPtrs[i] = string(path.AppendPointer(nil))
 	}
-	if len(targetPtrs) == 1 && targetPtrs[0] == pkPointer {
+	if len(targetPtrs) == len(pkPointers) && matchPointerSets(pkPointers, targetPtrs) {
 		return distributedConflictTarget{kind: distributedConflictTargetPrimaryKey}, nil
 	}
 	for i := range programs {
@@ -409,7 +409,7 @@ func (s *DistributedTxSession) selectDistributedMutationCandidates(
 	ctx context.Context,
 	snap *Snapshot,
 	table string,
-	pkPointer string,
+	pkPointers []string,
 	text string,
 	pos int,
 	filter *sqlast.SelectStmt,
@@ -438,22 +438,26 @@ func (s *DistributedTxSession) selectDistributedMutationCandidates(
 	var rows []distributedCandidateRow
 	for cursor.Next() {
 		doc := bytes.Clone(cursor.Cell(0).Payload())
-		scalar, pkStr, pkErr := extractDistributedPrimaryKey(doc, pkPointer)
+		scalars, orderedKey, pkKey, pkErr := extractDistributedPrimaryTuple(doc, pkPointers)
 		if pkErr != nil {
 			return nil, pkErr
 		}
-		if _, dup := seen[pkStr]; dup {
+		if _, dup := seen[pkKey]; dup {
 			continue
 		}
-		seen[pkStr] = struct{}{}
-		groupID, _, routeErr := s.routeTableScalar(snap, table, scalar)
+		seen[pkKey] = struct{}{}
+		groupID, _, routeErr := s.routeTableTuple(snap, table, scalars)
 		if routeErr != nil {
 			return nil, routeErr
 		}
+		distKey, _, keyErr := encodeTableDistributedKey(table, scalars, orderedKey)
+		if keyErr != nil {
+			return nil, keyErr
+		}
 		rows = append(rows, distributedCandidateRow{
 			groupID: groupID,
-			key:     EncodeDistributedKey(table, pkStr),
-			pk:      pkStr,
+			key:     distKey,
+			pk:      pkKey,
 			doc:     doc,
 		})
 	}
@@ -468,7 +472,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 	ctx context.Context,
 	snap *Snapshot,
 	table string,
-	pkPointer string,
+	pkPointers []string,
 	maxDocBytes int,
 	update *sqlast.UpdateStmt,
 	text string,
@@ -497,14 +501,14 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 	var staged []stagedRowUpdate
 	for cursor.Next() {
 		oldDoc := bytes.Clone(cursor.Cell(0).Payload())
-		scalar, pkStr, pkErr := extractDistributedPrimaryKey(oldDoc, pkPointer)
+		scalars, orderedKey, pkKey, pkErr := extractDistributedPrimaryTuple(oldDoc, pkPointers)
 		if pkErr != nil {
 			return nil, pkErr
 		}
-		if _, dup := seen[pkStr]; dup {
+		if _, dup := seen[pkKey]; dup {
 			continue
 		}
-		seen[pkStr] = struct{}{}
+		seen[pkKey] = struct{}{}
 
 		for i := range update.Assignments {
 			a := &update.Assignments[i]
@@ -549,11 +553,11 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 		if len(newDoc) > maxDocBytes {
 			return nil, durable.ErrDocumentTooLarge
 		}
-		_, newPK, newPKErr := extractDistributedPrimaryKey(newDoc, pkPointer)
+		_, _, newPK, newPKErr := extractDistributedPrimaryTuple(newDoc, pkPointers)
 		if newPKErr != nil {
 			return nil, newPKErr
 		}
-		if newPK != pkStr {
+		if newPK != pkKey {
 			return nil, driver.ErrUpdatePrimaryKey
 		}
 		if constraints.HasSchema() {
@@ -566,15 +570,19 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 				return nil, checkErr
 			}
 		}
-		groupID, _, routeErr := s.routeTableScalar(snap, table, scalar)
+		groupID, _, routeErr := s.routeTableTuple(snap, table, scalars)
 		if routeErr != nil {
 			return nil, routeErr
+		}
+		distKey, _, keyErr := encodeTableDistributedKey(table, scalars, orderedKey)
+		if keyErr != nil {
+			return nil, keyErr
 		}
 		staged = append(staged, stagedRowUpdate{
 			row: distributedCandidateRow{
 				groupID: groupID,
-				key:     EncodeDistributedKey(table, pkStr),
-				pk:      pkStr,
+				key:     distKey,
+				pk:      pkKey,
 				doc:     oldDoc,
 			},
 			newDoc: newDoc,

@@ -37,7 +37,8 @@ type GlobalIndexProgram struct {
 	locatorPointers []vibejson.CompiledPointer
 	baseOrdinals    [distribution.KeyspaceWidth]uint8
 	baseArity       uint8
-	primary         uint8
+	primaryOrdinals [distribution.KeyspaceWidth]uint8
+	primaryCount    uint8
 }
 
 // GlobalIndexWorkspace owns reusable document-tape, scalar, decoded-string,
@@ -143,7 +144,10 @@ func (s *Snapshot) compileGlobalIndex(
 		keyPointers:     s.plannerGlobalIndexPointers[keyBase:locatorBase],
 		locatorPointers: s.plannerGlobalIndexPointers[locatorBase : locatorBase+uint32(pointerProgram.locatorCount)],
 		baseArity:       uint8(len(basePlacement.Columns)),
-		primary:         pointerProgram.primary,
+		primaryCount:    pointerProgram.primaryCount(),
+	}
+	for pi := uint8(0); pi < program.primaryCount; pi++ {
+		program.primaryOrdinals[pi] = pointerProgram.primaryOrdinal(pi)
 	}
 	for i, path := range basePlacement.Columns {
 		found := false
@@ -423,8 +427,8 @@ func (p GlobalIndexProgram) RouteLocatorValue(
 	if err != nil {
 		return GlobalIndexRoute{}, fmt.Errorf("%w: encode locator: %v", ErrGlobalIndexDocument, err)
 	}
-	workspace.primaryKey, err = appendGlobalIndexPrimaryKey(
-		workspace.primaryKey[:0], locator[p.primary],
+	workspace.primaryKey, err = p.appendBasePrimaryKey(
+		workspace.primaryKey[:0], locator,
 	)
 	if err != nil {
 		return GlobalIndexRoute{}, err
@@ -458,8 +462,8 @@ func (p GlobalIndexProgram) routeScalars(
 	if err != nil {
 		return GlobalIndexRoute{}, fmt.Errorf("%w: encode locator: %v", ErrGlobalIndexDocument, err)
 	}
-	workspace.primaryKey, err = appendGlobalIndexPrimaryKey(
-		workspace.primaryKey[:0], locator[p.primary],
+	workspace.primaryKey, err = p.appendBasePrimaryKey(
+		workspace.primaryKey[:0], locator,
 	)
 	if err != nil {
 		return GlobalIndexRoute{}, err
@@ -503,6 +507,50 @@ func (p GlobalIndexProgram) routeScalars(
 		BaseAddress: baseOwner.address, BaseBucketBits: baseOwner.bits,
 		BaseScope: baseOwner.scope,
 	}, nil
+}
+
+func (p GlobalIndexProgram) appendBasePrimaryKey(
+	dst []byte,
+	locator []distribution.Scalar,
+) ([]byte, error) {
+	out := dst
+	var err error
+	for i := uint8(0); i < p.primaryCount; i++ {
+		out, err = appendGlobalIndexPrimaryKey(out, locator[p.primaryOrdinals[i]])
+		if err != nil {
+			return dst, err
+		}
+	}
+	return out, nil
+}
+
+func (p GlobalIndexProgram) primaryPaths() []string {
+	out := make([]string, p.primaryCount)
+	for i := uint8(0); i < p.primaryCount; i++ {
+		out[i] = p.metadata.LocatorPaths[p.primaryOrdinals[i]]
+	}
+	return out
+}
+
+func encodePrimaryPathBytes(paths []string) []byte {
+	if len(paths) == 0 {
+		return nil
+	}
+	if len(paths) == 1 {
+		return []byte(paths[0])
+	}
+	total := len(paths) - 1
+	for _, p := range paths {
+		total += len(p)
+	}
+	out := make([]byte, 0, total)
+	for i, p := range paths {
+		if i != 0 {
+			out = append(out, 0)
+		}
+		out = append(out, p...)
+	}
+	return out
 }
 
 func appendGlobalIndexPrimaryKey(

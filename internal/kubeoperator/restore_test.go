@@ -204,6 +204,6 @@ func validRestoreTestTemplate() restoreSchemaTemplate {
 		Format: 1, Distribution: "data", Shard: "data-0", AllocationGeneration: 1,
 		BaseTable: "items", DDL: []string{"CREATE TABLE items (PRIMARY KEY (id))"},
 		Apply: bootstrapApply{MaxSessions: 1, RetryWindow: 1, MaxCollections: 1,
-			MaxDocuments: 1, MaxBytes: 1024, ShardKey: "id"},
+			MaxDocuments: 1, MaxBytes: 1024, ShardKeys: []string{"id"}},
 	}
 }

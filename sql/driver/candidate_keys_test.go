@@ -45,7 +45,7 @@ func TestPreparedCandidateKeysReplaceOnlyPhysicalScan(t *testing.T) {
 	}
 	var cursor Cursor
 	if err := query.QueryCandidateKeysInto(ctx, []any{"x@example.com", int64(2)},
-		[]byte("/id"), [][]byte{[]byte(a), []byte(b)}, &cursor); err != nil {
+		[][]byte{[]byte("/id")}, [][]byte{[]byte(a), []byte(b)}, &cursor); err != nil {
 		t.Fatal(err)
 	}
 	if !cursor.Next() {
@@ -64,7 +64,7 @@ func TestPreparedCandidateKeysReplaceOnlyPhysicalScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := query.QueryCandidateKeysInto(ctx, []any{"x@example.com", int64(2)},
-		[]byte("/tenant_id"), [][]byte{[]byte(b)}, &cursor); err == nil {
+		[][]byte{[]byte("/tenant_id")}, [][]byte{[]byte(b)}, &cursor); err == nil {
 		t.Fatal("candidate query accepted a primary path that disagrees with the live table")
 	}
 }

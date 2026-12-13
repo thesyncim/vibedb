@@ -106,29 +106,34 @@ func preparedDirectUpdateCandidate(
 	if prepared.statement.Kind != sqlast.KindUpdate || bound.kind != sqlast.KindUpdate ||
 		update == nil || len(update.Assignments) == 0 || len(bound.updateAssignments) == 0 ||
 		len(prepared.writeGlobalIndexes) != 0 ||
-		!replicatedSQLExactPrimaryFilter(update.Filter, profile.PrimaryKey) ||
-		replicatedSQLUpdateAssignsPrimary(update, profile.PrimaryKey) {
+		!replicatedSQLExactPrimaryFilter(update.Filter, profile.PrimaryKeys) ||
+		replicatedSQLUpdateAssignsPrimary(update, profile.PrimaryKeys) {
 		return false
 	}
-	_, ok := replicatedSQLExactConstraint(bound.constraints)
+	_, ok := replicatedSQLExactConstraint(bound.constraints, len(profile.PrimaryKeys))
 	return ok
 }
 
-func replicatedSQLUpdateAssignsPrimary(update *sqlast.UpdateStmt, primary string) bool {
-	if update == nil || len(update.Assignments) == 0 || len(primary) < 2 || primary[0] != '/' {
+func replicatedSQLUpdateAssignsPrimary(update *sqlast.UpdateStmt, primaries []string) bool {
+	if update == nil || len(update.Assignments) == 0 || len(primaries) == 0 {
 		return false
 	}
-	encoded := primary[1:]
-	if strings.IndexByte(encoded, '/') >= 0 {
-		return false
-	}
-	column := encoded
-	if strings.IndexByte(encoded, '~') >= 0 {
-		column = strings.ReplaceAll(strings.ReplaceAll(encoded, "~1", "/"), "~0", "~")
-	}
-	for _, assignment := range update.Assignments {
-		if assignment.Column == column {
-			return true
+	for _, primary := range primaries {
+		if len(primary) < 2 || primary[0] != '/' {
+			continue
+		}
+		encoded := primary[1:]
+		if strings.IndexByte(encoded, '/') >= 0 {
+			continue
+		}
+		column := encoded
+		if strings.IndexByte(encoded, '~') >= 0 {
+			column = strings.ReplaceAll(strings.ReplaceAll(encoded, "~1", "/"), "~0", "~")
+		}
+		for _, assignment := range update.Assignments {
+			if assignment.Column == column {
+				return true
+			}
 		}
 	}
 	return false
@@ -602,7 +607,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			if data == nil {
 				return nil, true, ErrReplicatedSQLTransactionUnsupported
 			}
-			bound, err = bindReplicatedBypassWritePlan(prepared, args, tableProfile.PrimaryKey)
+			bound, err = bindReplicatedBypassWritePlan(prepared, args, tableProfile.PrimaryKeys)
 			if err != nil {
 				return nil, true, err
 			}
@@ -626,14 +631,14 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			statements[index].insertSelect = true
 			preimageMode = replicatedSQLLinearizablePreimage
 		} else if prepared.statement.Kind == sqlast.KindUpdate &&
-			!isReplicatedExactPKUpdate(prepared, bound, tableProfile.PrimaryKey) {
+			!isReplicatedExactPKUpdate(prepared, bound, tableProfile.PrimaryKeys) {
 			if data == nil {
 				return nil, true, ErrReplicatedSQLTransactionUnsupported
 			}
 			statements[index].distributedScan = true
 			preimageMode = replicatedSQLLinearizablePreimage
 		} else if prepared.statement.Kind == sqlast.KindDelete &&
-			!isReplicatedFinitePKDelete(prepared, bound, tableProfile.PrimaryKey) {
+			!isReplicatedFinitePKDelete(prepared, bound, tableProfile.PrimaryKeys) {
 			if data == nil {
 				return nil, true, ErrReplicatedSQLTransactionUnsupported
 			}
@@ -729,18 +734,20 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 							return nil, true, encodeErr
 						}
 					}
-					if len(bound.rowKeys[row]) == 0 {
-						pointers, ptrErr := ensureReplicatedKeyPointers(bound, tableProfile.PrimaryKey)
+					if len(bound.rowKeys[row]) != len(tableProfile.PrimaryKeys) {
+						pointers, ptrErr := ensureReplicatedKeyPointers(bound, tableProfile.PrimaryKeys)
 						if ptrErr != nil {
 							return nil, true, ptrErr
 						}
 						ws := acquireReplicatedSQLDocumentWorkspace()
-						scalar, scalarErr := replicatedSQLDocumentPrimaryScalar(document, pointers, ws)
+						tuple, tupleErr := replicatedSQLDocumentPrimaryTupleOwned(document, pointers, ws)
 						releaseReplicatedSQLDocumentWorkspace(ws)
-						if scalarErr != nil {
-							return nil, true, scalarErr
+						if tupleErr != nil {
+							return nil, true, tupleErr
 						}
-						bound.rowKeys[row] = []distribution.Scalar{scalar}
+						rowKey := make([]distribution.Scalar, tuple.arity)
+						copy(rowKey, tuple.slice())
+						bound.rowKeys[row] = rowKey
 					}
 					encodedFlatBytes += uint64(len(document))
 					if len(insert.Rows) == 1 {
@@ -960,32 +967,32 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			}
 		}
 		var (
-			fkCheckDocs    [][]byte
-			parentUpdates  []parentUpdateDocs
-			deletedScalars []distribution.Scalar
-			deletedDocs    [][]byte
+			fkCheckDocs   [][]byte
+			parentUpdates []parentUpdateDocs
+			deletedTuples [][]distribution.Scalar
+			deletedDocs   [][]byte
 		)
 		for inputOrdinal := 0; inputOrdinal < inputCount; inputOrdinal++ {
-			scalar, document, kind, inputErr := replicatedSQLMutationInput(statement, inputOrdinal)
+			tuple, document, kind, inputErr := replicatedSQLMutationInput(statement, inputOrdinal)
 			if inputErr != nil {
 				return nil, true, inputErr
 			}
 
 			var encodedKey [replication.MaxMutationKeyBytes]byte
-			key, ok := appendReplicatedSQLScalarKey(encodedKey[:0], scalar)
+			key, ok := appendReplicatedSQLTupleKey(encodedKey[:0], tuple.slice())
 			if !ok || len(key) == 0 || len(key) > int(statement.profile.MaxKeyBytes) {
 				return nil, true, ErrReplicatedSQLTransactionUnsupported
 			}
 			if kind == replication.MutationPutPresent && len(document) != 0 {
-				replacement, replacementErr := replicatedSQLDocumentPrimaryScalar(
+				replacement, replacementErr := replicatedSQLDocumentPrimaryTuple(
 					document, statement.bound.keyPointers, documentWorkspace,
 				)
 				if replacementErr != nil {
 					return nil, true, replacementErr
 				}
 				var replacementKey [replication.MaxMutationKeyBytes]byte
-				encodedReplacement, replacementOK := appendReplicatedSQLScalarKey(
-					replacementKey[:0], replacement,
+				encodedReplacement, replacementOK := appendReplicatedSQLTupleKey(
+					replacementKey[:0], replacement.slice(),
 				)
 				if !replacementOK || !bytes.Equal(key, encodedReplacement) {
 					return nil, true, ErrWriteShardKeyMove
@@ -999,9 +1006,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 					statement.bound.spec.Arity, statement.bound.spec.EffectiveBucketBits(),
 				)
 			}
-			var tuple [1]distribution.Scalar
-			tuple[0] = scalar
-			point, pointErr := statementMapper.PointFor(tuple[:])
+			point, pointErr := statementMapper.PointFor(tuple.slice())
 			if pointErr != nil {
 				return nil, true, ErrReplicatedSQLTransactionUnsupported
 			}
@@ -1191,18 +1196,18 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 								ExpectedValueDigest: replication.Digest(sha256.Sum256(oldDocument)),
 							}
 						} else {
-							pointers, ptrErr := ensureReplicatedKeyPointers(statement.bound, statement.profile.PrimaryKey)
+							pointers, ptrErr := ensureReplicatedKeyPointers(statement.bound, statement.profile.PrimaryKeys)
 							if ptrErr != nil {
 								return nil, true, ptrErr
 							}
-							replacement, replacementErr := replicatedSQLDocumentPrimaryScalar(
+							replacement, replacementErr := replicatedSQLDocumentPrimaryTuple(
 								updatedDoc, pointers, documentWorkspace,
 							)
 							if replacementErr != nil {
 								return nil, true, replacementErr
 							}
 							var replacementKey [replication.MaxMutationKeyBytes]byte
-							encodedReplacement, replacementOK := appendReplicatedSQLScalarKey(replacementKey[:0], replacement)
+							encodedReplacement, replacementOK := appendReplicatedSQLTupleKey(replacementKey[:0], replacement.slice())
 							if !replacementOK || !bytes.Equal(ownedKey, encodedReplacement) {
 								return nil, true, ErrWriteShardKeyMove
 							}
@@ -1344,14 +1349,14 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 					}
 				}
 				if kind == replication.MutationPutPresent && !missingPartial {
-					replacement, replacementErr := replicatedSQLDocumentPrimaryScalar(
+					replacement, replacementErr := replicatedSQLDocumentPrimaryTuple(
 						document, statement.bound.keyPointers, documentWorkspace,
 					)
 					if replacementErr != nil {
 						return nil, true, replacementErr
 					}
 					var replacementKey [replication.MaxMutationKeyBytes]byte
-					encodedReplacement, replacementOK := appendReplicatedSQLScalarKey(replacementKey[:0], replacement)
+					encodedReplacement, replacementOK := appendReplicatedSQLTupleKey(replacementKey[:0], replacement.slice())
 					if !replacementOK || !bytes.Equal(key, encodedReplacement) {
 						return nil, true, ErrWriteShardKeyMove
 					}
@@ -1366,7 +1371,9 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 					fkCheckDocs = append(fkCheckDocs, document)
 				}
 				if statement.bound.kind == sqlast.KindDelete && hasReferencingFKs {
-					deletedScalars = append(deletedScalars, scalar)
+					rowTuple := make([]distribution.Scalar, tuple.arity)
+					copy(rowTuple, tuple.slice())
+					deletedTuples = append(deletedTuples, rowTuple)
 					if len(oldDocument) > 0 {
 						deletedDocs = append(deletedDocs, oldDocument)
 					}
@@ -1585,8 +1592,8 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 				return nil, true, fkErr
 			}
 		}
-		if len(deletedScalars) > 0 {
-			if fkErr := executor.validateClusterForeignKeysOnDeleteAutocommit(ctx, snapshot, data, statement.profile.Table, deletedScalars, deletedDocs, profile); fkErr != nil {
+		if len(deletedTuples) > 0 {
+			if fkErr := executor.validateClusterForeignKeysOnDeleteAutocommit(ctx, snapshot, data, statement.profile.Table, deletedTuples, deletedDocs, profile); fkErr != nil {
 				return nil, true, fkErr
 			}
 		}
@@ -1667,6 +1674,10 @@ func replicatedSQLMutationInputCountWithReturning(
 		statement.profile.Relation == 0 {
 		return 0, ErrReplicatedSQLTransactionUnsupported
 	}
+	arity := len(statement.profile.PrimaryKeys)
+	if arity < 1 || arity > distribution.KeyspaceWidth {
+		return 0, ErrReplicatedSQLTransactionUnsupported
+	}
 	prepared, bound := statement.prepared, statement.bound
 	switch prepared.statement.Kind {
 	case sqlast.KindInsert:
@@ -1688,7 +1699,7 @@ func replicatedSQLMutationInputCountWithReturning(
 				return 0, ErrReplicatedSQLTransactionUnsupported
 			}
 			if rowCount == 1 {
-				if len(bound.rowKeys[0]) != 1 || len(bound.insertDoc) == 0 {
+				if len(bound.rowKeys[0]) != arity || len(bound.insertDoc) == 0 {
 					return 0, ErrReplicatedSQLTransactionUnsupported
 				}
 			} else {
@@ -1696,7 +1707,7 @@ func replicatedSQLMutationInputCountWithReturning(
 					return 0, ErrReplicatedSQLTransactionUnsupported
 				}
 				for ordinal := range bound.rowKeys {
-					if len(bound.rowKeys[ordinal]) != 1 || len(bound.insertDocs[ordinal]) == 0 {
+					if len(bound.rowKeys[ordinal]) != arity || len(bound.insertDocs[ordinal]) == 0 {
 						return 0, ErrReplicatedSQLTransactionUnsupported
 					}
 				}
@@ -1709,7 +1720,7 @@ func replicatedSQLMutationInputCountWithReturning(
 			return 0, ErrReplicatedSQLTransactionUnsupported
 		}
 		if len(insert.Rows) == 1 {
-			if len(bound.rowKeys[0]) != 1 || len(bound.insertDoc) == 0 {
+			if len(bound.rowKeys[0]) != arity || len(bound.insertDoc) == 0 {
 				return 0, ErrReplicatedSQLTransactionUnsupported
 			}
 		} else {
@@ -1717,7 +1728,7 @@ func replicatedSQLMutationInputCountWithReturning(
 				return 0, ErrReplicatedSQLTransactionUnsupported
 			}
 			for ordinal := range bound.rowKeys {
-				if len(bound.rowKeys[ordinal]) != 1 || len(bound.insertDocs[ordinal]) == 0 {
+				if len(bound.rowKeys[ordinal]) != arity || len(bound.insertDocs[ordinal]) == 0 {
 					return 0, ErrReplicatedSQLTransactionUnsupported
 				}
 			}
@@ -1733,11 +1744,11 @@ func replicatedSQLMutationInputCountWithReturning(
 			return len(statement.scannedRows), nil
 		}
 		if len(update.OrderBy) != 0 || update.Limit != nil || !replicatedSQLExactPrimaryFilter(
-			update.Filter, statement.profile.PrimaryKey,
+			update.Filter, statement.profile.PrimaryKeys,
 		) {
 			return 0, ErrReplicatedSQLTransactionUnsupported
 		}
-		if _, ok := replicatedSQLExactConstraint(bound.constraints); !ok {
+		if _, ok := replicatedSQLExactConstraint(bound.constraints, arity); !ok {
 			return 0, ErrReplicatedSQLTransactionUnsupported
 		}
 		return 1, nil
@@ -1751,16 +1762,22 @@ func replicatedSQLMutationInputCountWithReturning(
 		}
 		if len(deleteStatement.OrderBy) != 0 || deleteStatement.Limit != nil ||
 			deleteStatement.All || !replicatedSQLFinitePrimaryFilter(
-			deleteStatement.Filter, statement.profile.PrimaryKey,
+			deleteStatement.Filter, statement.profile.PrimaryKeys,
 		) {
 			return 0, ErrReplicatedSQLTransactionUnsupported
 		}
-		if len(bound.constraints) != 1 ||
-			bound.constraints[0].Kind != distribution.DomainFinite ||
-			len(bound.constraints[0].Values) == 0 {
+		if arity == 1 {
+			if len(bound.constraints) != 1 ||
+				bound.constraints[0].Kind != distribution.DomainFinite ||
+				len(bound.constraints[0].Values) == 0 {
+				return 0, ErrReplicatedSQLTransactionUnsupported
+			}
+			return len(bound.constraints[0].Values), nil
+		}
+		if _, ok := replicatedSQLExactConstraint(bound.constraints, arity); !ok {
 			return 0, ErrReplicatedSQLTransactionUnsupported
 		}
-		return len(bound.constraints[0].Values), nil
+		return 1, nil
 	default:
 		return 0, ErrReplicatedSQLTransactionUnsupported
 	}
@@ -1769,20 +1786,21 @@ func replicatedSQLMutationInputCountWithReturning(
 func replicatedSQLMutationInput(
 	statement *replicatedSQLBoundStatement,
 	ordinal int,
-) (distribution.Scalar, []byte, replication.MutationKind, error) {
-	if ordinal < 0 {
-		return distribution.Scalar{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
+) (replicatedSQLKeyTuple, []byte, replication.MutationKind, error) {
+	arity := len(statement.profile.PrimaryKeys)
+	if ordinal < 0 || arity < 1 || arity > distribution.KeyspaceWidth {
+		return replicatedSQLKeyTuple{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
 	}
 	prepared, bound := statement.prepared, statement.bound
 	switch prepared.statement.Kind {
 	case sqlast.KindInsert:
-		if ordinal >= len(bound.rowKeys) || len(bound.rowKeys[ordinal]) != 1 {
-			return distribution.Scalar{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
+		if ordinal >= len(bound.rowKeys) || len(bound.rowKeys[ordinal]) != arity {
+			return replicatedSQLKeyTuple{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
 		}
 		document := bound.insertDoc
 		if len(bound.rowKeys) > 1 {
 			if ordinal >= len(bound.insertDocs) {
-				return distribution.Scalar{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
+				return replicatedSQLKeyTuple{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
 			}
 			document = bound.insertDocs[ordinal]
 		}
@@ -1797,41 +1815,54 @@ func replicatedSQLMutationInput(
 		} else if sqldriver.ReplicatedConflictProgram(prepared.statement.Insert.OnConflictUpdate) {
 			kind = replication.MutationPutConflict
 		}
-		return bound.rowKeys[ordinal][0], document, kind, nil
+		var tuple replicatedSQLKeyTuple
+		tuple.arity = uint8(arity)
+		copy(tuple.values[:arity], bound.rowKeys[ordinal])
+		return tuple, document, kind, nil
 	case sqlast.KindUpdate:
 		if statement.distributedScan {
 			if ordinal >= len(statement.scannedRows) {
-				return distribution.Scalar{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
+				return replicatedSQLKeyTuple{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
 			}
 			var doc []byte
 			if len(bound.updateAssignments) == 0 {
 				doc = bound.updateDoc
 			}
-			return statement.scannedRows[ordinal].scalar, doc, replication.MutationPutPresent, nil
+			return statement.scannedRows[ordinal].tuple, doc, replication.MutationPutPresent, nil
 		}
-		scalar, ok := replicatedSQLExactConstraint(bound.constraints)
+		tuple, ok := replicatedSQLExactConstraint(bound.constraints, arity)
 		if !ok || ordinal != 0 {
-			return distribution.Scalar{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
+			return replicatedSQLKeyTuple{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
 		}
 		if len(statement.int64Delta) != 0 {
-			return scalar, statement.int64Delta, replication.MutationJSONInt64Delta, nil
+			return tuple, statement.int64Delta, replication.MutationJSONInt64Delta, nil
 		}
-		return scalar, bound.updateDoc, replication.MutationPutPresent, nil
+		return tuple, bound.updateDoc, replication.MutationPutPresent, nil
 	case sqlast.KindDelete:
 		if statement.distributedScan {
 			if ordinal >= len(statement.scannedRows) {
-				return distribution.Scalar{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
+				return replicatedSQLKeyTuple{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
 			}
-			return statement.scannedRows[ordinal].scalar, nil, replication.MutationDelete, nil
+			return statement.scannedRows[ordinal].tuple, nil, replication.MutationDelete, nil
 		}
-		if len(bound.constraints) != 1 ||
-			bound.constraints[0].Kind != distribution.DomainFinite ||
-			ordinal >= len(bound.constraints[0].Values) {
-			return distribution.Scalar{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
+		if arity == 1 {
+			if len(bound.constraints) != 1 ||
+				bound.constraints[0].Kind != distribution.DomainFinite ||
+				ordinal >= len(bound.constraints[0].Values) {
+				return replicatedSQLKeyTuple{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
+			}
+			var tuple replicatedSQLKeyTuple
+			tuple.arity = 1
+			tuple.values[0] = bound.constraints[0].Values[ordinal]
+			return tuple, nil, replication.MutationDelete, nil
 		}
-		return bound.constraints[0].Values[ordinal], nil, replication.MutationDelete, nil
+		tuple, ok := replicatedSQLExactConstraint(bound.constraints, arity)
+		if !ok || ordinal != 0 {
+			return replicatedSQLKeyTuple{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
+		}
+		return tuple, nil, replication.MutationDelete, nil
 	default:
-		return distribution.Scalar{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
+		return replicatedSQLKeyTuple{}, nil, 0, ErrReplicatedSQLTransactionUnsupported
 	}
 }
 
@@ -2102,35 +2133,88 @@ func admitReplicatedSQLMutation(
 	return nil
 }
 
-func replicatedSQLExactPrimaryFilter(filter *sqlast.SelectStmt, primary string) bool {
+type replicatedSQLKeyTuple struct {
+	values [distribution.KeyspaceWidth]distribution.Scalar
+	arity  uint8
+}
+
+func (t *replicatedSQLKeyTuple) slice() []distribution.Scalar {
+	return t.values[:t.arity]
+}
+
+func replicatedSQLExactPrimaryFilter(filter *sqlast.SelectStmt, primaries []string) bool {
 	if filter == nil || filter.Where == nil || filter.With != nil || filter.Set != nil ||
 		len(filter.From) != 1 ||
 		filter.Having != nil || len(filter.GroupBy) != 0 || len(filter.OrderBy) != 0 ||
-		filter.Limit != nil || filter.Offset != nil {
+		filter.Limit != nil || filter.Offset != nil ||
+		len(primaries) < 1 || len(primaries) > distribution.KeyspaceWidth {
 		return false
 	}
-	where := filter.Where
-	if path, value, ok := sqlast.NullSafeEqualityPathOperand(where); ok {
-		where = &sqlast.Expr{Kind: sqlast.ExprCompare, Op: sqlast.OpEq, Path: path, Value: value, Column: -1}
+	if len(primaries) == 1 {
+		where := filter.Where
+		if path, value, ok := sqlast.NullSafeEqualityPathOperand(where); ok {
+			where = &sqlast.Expr{Kind: sqlast.ExprCompare, Op: sqlast.OpEq, Path: path, Value: value, Column: -1}
+		}
+		if where.Kind != sqlast.ExprCompare || where.Op != sqlast.OpEq || where.Negated ||
+			where.Agg != sqlast.AggNone || where.Column != -1 || where.Path == nil ||
+			where.Path.Source != 0 || where.Path.MergedUsing != 0 || where.RightPath != nil ||
+			where.Subquery != nil || len(where.Kids) != 0 {
+			return false
+		}
+		var pointer [replication.MaxIdentityBytes]byte
+		encoded := where.Path.AppendPointer(pointer[:0])
+		return string(encoded) == primaries[0]
 	}
-	if where.Kind != sqlast.ExprCompare || where.Op != sqlast.OpEq || where.Negated ||
-		where.Agg != sqlast.AggNone || where.Column != -1 || where.Path == nil ||
-		where.Path.Source != 0 || where.Path.MergedUsing != 0 || where.RightPath != nil ||
-		where.Subquery != nil || len(where.Kids) != 0 {
+	var seenMask uint8
+	leafCount := 0
+	var walk func(*sqlast.Expr) bool
+	walk = func(expr *sqlast.Expr) bool {
+		if expr == nil {
+			return false
+		}
+		if expr.Kind == sqlast.ExprAnd {
+			if expr.Negated || len(expr.Kids) == 0 {
+				return false
+			}
+			for _, kid := range expr.Kids {
+				if !walk(kid) {
+					return false
+				}
+			}
+			return true
+		}
+		if path, value, ok := sqlast.NullSafeEqualityPathOperand(expr); ok {
+			expr = &sqlast.Expr{Kind: sqlast.ExprCompare, Op: sqlast.OpEq, Path: path, Value: value, Column: -1}
+		}
+		if expr.Kind != sqlast.ExprCompare || expr.Op != sqlast.OpEq || expr.Negated ||
+			expr.Agg != sqlast.AggNone || expr.Column != -1 || expr.Path == nil ||
+			expr.Path.Source != 0 || expr.Path.MergedUsing != 0 || expr.RightPath != nil ||
+			expr.Subquery != nil || len(expr.Kids) != 0 {
+			return false
+		}
+		var pointer [replication.MaxIdentityBytes]byte
+		encoded := string(expr.Path.AppendPointer(pointer[:0]))
+		idx := slices.Index(primaries, encoded)
+		if idx < 0 || seenMask&(uint8(1)<<idx) != 0 {
+			return false
+		}
+		seenMask |= uint8(1) << idx
+		leafCount++
+		return true
+	}
+	if !walk(filter.Where) {
 		return false
 	}
-	var pointer [replication.MaxIdentityBytes]byte
-	encoded := where.Path.AppendPointer(pointer[:0])
-	return string(encoded) == primary
+	return leafCount == len(primaries) && seenMask == uint8((1<<len(primaries))-1)
 }
 
-// replicatedSQLFinitePrimaryFilter accepts exactly one positive primary-key
-// equality or membership predicate and no residual SQL operator. The bound
-// constraint must still prove a non-empty finite domain before lowering. This
-// makes DELETE ... IN (...) a native set of exact conditional mutations rather
-// than a read-before-write scatter.
-func replicatedSQLFinitePrimaryFilter(filter *sqlast.SelectStmt, primary string) bool {
-	if filter == nil || filter.Where == nil || filter.With != nil || filter.Set != nil ||
+// replicatedSQLFinitePrimaryFilter accepts a positive primary-key equality or
+// (for single-column PK) IN-membership predicate and no residual SQL operator.
+func replicatedSQLFinitePrimaryFilter(filter *sqlast.SelectStmt, primaries []string) bool {
+	if len(primaries) > 1 {
+		return replicatedSQLExactPrimaryFilter(filter, primaries)
+	}
+	if len(primaries) != 1 || filter == nil || filter.Where == nil || filter.With != nil || filter.Set != nil ||
 		len(filter.From) != 1 || filter.Having != nil || len(filter.GroupBy) != 0 ||
 		len(filter.OrderBy) != 0 || filter.Limit != nil || filter.Offset != nil {
 		return false
@@ -2158,17 +2242,43 @@ func replicatedSQLFinitePrimaryFilter(filter *sqlast.SelectStmt, primary string)
 	}
 	var pointer [replication.MaxIdentityBytes]byte
 	encoded := where.Path.AppendPointer(pointer[:0])
-	return string(encoded) == primary
+	return string(encoded) == primaries[0]
 }
 
 func replicatedSQLExactConstraint(
 	constraints distribution.BoundConstraints,
-) (distribution.Scalar, bool) {
-	if len(constraints) != 1 || constraints[0].Kind != distribution.DomainFinite ||
-		len(constraints[0].Values) != 1 {
-		return distribution.Scalar{}, false
+	arity int,
+) (replicatedSQLKeyTuple, bool) {
+	if arity < 1 || arity > distribution.KeyspaceWidth || len(constraints) != arity {
+		return replicatedSQLKeyTuple{}, false
 	}
-	return constraints[0].Values[0], true
+	var tuple replicatedSQLKeyTuple
+	tuple.arity = uint8(arity)
+	for i := 0; i < arity; i++ {
+		if constraints[i].Kind != distribution.DomainFinite || len(constraints[i].Values) != 1 {
+			return replicatedSQLKeyTuple{}, false
+		}
+		tuple.values[i] = constraints[i].Values[0]
+	}
+	return tuple, true
+}
+
+func appendReplicatedSQLTupleKey(
+	destination []byte,
+	scalars []distribution.Scalar,
+) ([]byte, bool) {
+	if len(scalars) == 0 {
+		return destination, false
+	}
+	out := destination
+	for i := range scalars {
+		var ok bool
+		out, ok = appendReplicatedSQLScalarKey(out, scalars[i])
+		if !ok {
+			return destination, false
+		}
+	}
+	return out, true
 }
 
 func appendReplicatedSQLScalarKey(
@@ -2222,13 +2332,31 @@ func releaseReplicatedSQLDocumentWorkspace(workspace *GlobalIndexWorkspace) {
 	replicatedSQLDocumentWorkspacePool.Put(workspace)
 }
 
-func replicatedSQLDocumentPrimaryScalar(
+func replicatedSQLDocumentPrimaryTuple(
 	document []byte,
 	pointers []vibejson.CompiledPointer,
 	workspace *GlobalIndexWorkspace,
-) (distribution.Scalar, error) {
-	if len(document) == 0 || len(pointers) != 1 || workspace == nil {
-		return distribution.Scalar{}, ErrReplicatedSQLTransactionUnsupported
+) (replicatedSQLKeyTuple, error) {
+	return extractReplicatedSQLDocumentPrimaryTuple(document, pointers, workspace, false)
+}
+
+func replicatedSQLDocumentPrimaryTupleOwned(
+	document []byte,
+	pointers []vibejson.CompiledPointer,
+	workspace *GlobalIndexWorkspace,
+) (replicatedSQLKeyTuple, error) {
+	return extractReplicatedSQLDocumentPrimaryTuple(document, pointers, workspace, true)
+}
+
+func extractReplicatedSQLDocumentPrimaryTuple(
+	document []byte,
+	pointers []vibejson.CompiledPointer,
+	workspace *GlobalIndexWorkspace,
+	cloneEscaped bool,
+) (replicatedSQLKeyTuple, error) {
+	arity := len(pointers)
+	if len(document) == 0 || arity < 1 || arity > distribution.KeyspaceWidth || workspace == nil {
+		return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
 	}
 	if cap(workspace.entries) == 0 {
 		workspace.entries = make([]vibejson.IndexEntry, 64)
@@ -2237,7 +2365,7 @@ func replicatedSQLDocumentPrimaryScalar(
 	if errors.Is(err, jsondoc.ErrIndexFull) {
 		needed, reqErr := vibejson.RequiredIndexEntries(document)
 		if reqErr != nil {
-			return distribution.Scalar{}, ErrReplicatedSQLTransactionUnsupported
+			return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
 		}
 		if cap(workspace.entries) < needed {
 			workspace.entries = make([]vibejson.IndexEntry, needed)
@@ -2247,38 +2375,62 @@ func replicatedSQLDocumentPrimaryScalar(
 		index, err = vibejson.BuildIndex(document, workspace.entries)
 	}
 	if err != nil {
-		return distribution.Scalar{}, ErrReplicatedSQLTransactionUnsupported
+		return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
 	}
-	node, found, err := index.Root().PointerCompiled(pointers[0])
-	if err != nil || !found || node.Raw().IsNull() {
-		return distribution.Scalar{}, ErrReplicatedSQLTransactionUnsupported
+	var tuple replicatedSQLKeyTuple
+	tuple.arity = uint8(arity)
+	workspace.decoded = workspace.decoded[:0]
+	type decodedSpan struct {
+		start, end int
+		used       bool
 	}
-	value := node.Raw()
-	switch value.Kind() {
-	case jsondoc.String:
-		if text, ok := value.StringBytes(); ok {
-			return distribution.NewString(byteview.String(text)), nil
+	var spans [distribution.KeyspaceWidth]decodedSpan
+	root := index.Root()
+	for i := 0; i < arity; i++ {
+		node, found, ptrErr := root.PointerCompiled(pointers[i])
+		if ptrErr != nil || !found || node.Raw().IsNull() {
+			return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
 		}
-		workspace.decoded = workspace.decoded[:0]
-		decoded, ok, decodeErr := value.AppendText(workspace.decoded)
-		if decodeErr != nil || !ok {
-			return distribution.Scalar{}, ErrReplicatedSQLTransactionUnsupported
+		value := node.Raw()
+		switch value.Kind() {
+		case jsondoc.String:
+			if text, ok := value.StringBytes(); ok {
+				tuple.values[i] = distribution.NewString(byteview.String(text))
+				continue
+			}
+			start := len(workspace.decoded)
+			decoded, ok, decodeErr := value.AppendText(workspace.decoded)
+			if decodeErr != nil || !ok {
+				return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
+			}
+			workspace.decoded = decoded
+			spans[i] = decodedSpan{start: start, end: len(decoded), used: true}
+		case jsondoc.Number:
+			number, ok := value.NumberText()
+			if !ok {
+				return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
+			}
+			scalar, numberErr := distribution.NewNumber(number)
+			if numberErr != nil {
+				return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
+			}
+			tuple.values[i] = scalar
+		default:
+			return replicatedSQLKeyTuple{}, ErrReplicatedSQLTransactionUnsupported
 		}
-		workspace.decoded = decoded
-		return distribution.NewString(byteview.String(decoded)), nil
-	case jsondoc.Number:
-		number, ok := value.NumberText()
-		if !ok {
-			return distribution.Scalar{}, ErrReplicatedSQLTransactionUnsupported
-		}
-		scalar, numberErr := distribution.NewNumber(number)
-		if numberErr != nil {
-			return distribution.Scalar{}, ErrReplicatedSQLTransactionUnsupported
-		}
-		return scalar, nil
-	default:
-		return distribution.Scalar{}, ErrReplicatedSQLTransactionUnsupported
 	}
+	for i := 0; i < arity; i++ {
+		if !spans[i].used {
+			continue
+		}
+		raw := workspace.decoded[spans[i].start:spans[i].end]
+		if cloneEscaped {
+			tuple.values[i] = distribution.NewString(string(raw))
+		} else {
+			tuple.values[i] = distribution.NewString(byteview.String(raw))
+		}
+	}
+	return tuple, nil
 }
 
 func replicatedSQLTargetIndex(

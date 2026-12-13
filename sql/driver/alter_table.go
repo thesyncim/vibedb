@@ -26,9 +26,11 @@ func compileAddedColumnSchema(
 	}
 	definition := store.SchemaDefinition{Root: store.SchemaObject}
 	if meta.Schema == nil {
-		definition.Fields = append(definition.Fields, store.SchemaField{
-			Path: meta.PrimaryKey, Types: primaryKeySchemaTypes, Required: true,
-		})
+		for _, pkPtr := range tableMetaPrimaryKeys(meta) {
+			definition.Fields = append(definition.Fields, store.SchemaField{
+				Path: pkPtr, Types: primaryKeySchemaTypes, Required: true,
+			})
+		}
 	} else {
 		definition.Root = store.SchemaType(meta.Schema.Root)
 		definition.Fields = make([]store.SchemaField, len(meta.Schema.Fields))
@@ -54,8 +56,10 @@ func compileAddedColumnSchema(
 	if err != nil {
 		return nil, false, fmt.Errorf("vibedb: ALTER TABLE ADD COLUMN: %w", err)
 	}
-	if err := validatePrimarySchema(meta.PrimaryKey, schema); err != nil {
-		return nil, false, fmt.Errorf("vibedb: ALTER TABLE primary key: %w", err)
+	for _, pkPtr := range tableMetaPrimaryKeys(meta) {
+		if err := validatePrimarySchema(pkPtr, schema); err != nil {
+			return nil, false, fmt.Errorf("vibedb: ALTER TABLE primary key: %w", err)
+		}
 	}
 	return schema, false, nil
 }
@@ -149,7 +153,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		return nil
 	case sqlast.AlterDropColumn:
-		if definition.Field.Path == t.meta.PrimaryKey {
+		if slices.Contains(tableMetaPrimaryKeys(t.meta), definition.Field.Path) {
 			return fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", ErrDependentObjects, definition.Field.Path)
 		}
 		if refTable, fkName := d.columnReferencedByForeignKeyLocked(definition.Table, definition.Field.Path); fkName != "" {
@@ -185,7 +189,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		return d.replaceTableStorageLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true)
 	case sqlast.AlterDropNotNull:
-		if definition.Field.Path == t.meta.PrimaryKey {
+		if slices.Contains(tableMetaPrimaryKeys(t.meta), definition.Field.Path) {
 			return fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", ErrInvalidTableDefinition, definition.Field.Path)
 		}
 		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
@@ -226,7 +230,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			},
 		)
 	case sqlast.AlterRenameColumn:
-		if definition.Field.Path == t.meta.PrimaryKey {
+		if slices.Contains(tableMetaPrimaryKeys(t.meta), definition.Field.Path) {
 			return fmt.Errorf("vibedb: ALTER TABLE cannot rename primary key column %q", definition.Field.Path)
 		}
 		if genCol := columnReferencedByGenerated(t.meta, definition.Field.Path); genCol != "" {
@@ -581,8 +585,10 @@ func compileMutatedColumnSchema(
 	if err != nil {
 		return nil, false, fmt.Errorf("vibedb: ALTER TABLE: %w", err)
 	}
-	if err := validatePrimarySchema(meta.PrimaryKey, schema); err != nil {
-		return nil, false, fmt.Errorf("vibedb: ALTER TABLE primary key: %w", err)
+	for _, pkPtr := range tableMetaPrimaryKeys(meta) {
+		if err := validatePrimarySchema(pkPtr, schema); err != nil {
+			return nil, false, fmt.Errorf("vibedb: ALTER TABLE primary key: %w", err)
+		}
 	}
 	return schema, false, nil
 }

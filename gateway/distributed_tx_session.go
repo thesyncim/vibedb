@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,12 +15,15 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -34,6 +38,19 @@ func EncodeDistributedKey(table, pk string) []byte {
 	copy(key, table)
 	key[len(table)] = 0
 	copy(key[len(table)+1:], pk)
+	return key
+}
+
+// EncodeDistributedOrderedKey encodes (table, orderedKey) for composite primary
+// keys using a leading NUL sentinel after the table separator so it never
+// collides with single-column string keys while staying inside
+// EncodeDistributedTablePrefix(table).
+func EncodeDistributedOrderedKey(table string, orderedKey []byte) []byte {
+	key := make([]byte, len(table)+2+len(orderedKey))
+	copy(key, table)
+	key[len(table)] = 0
+	key[len(table)+1] = 0
+	copy(key[len(table)+2:], orderedKey)
 	return key
 }
 
@@ -52,6 +69,90 @@ func DecodeDistributedKey(encoded []byte) (table, pk string, ok bool) {
 		return "", "", false
 	}
 	return string(encoded[:sep]), string(encoded[sep+1:]), true
+}
+
+// DecodeDistributedKeyAny splits an encoded distributed key into (table, raw, isOrdered).
+// When isOrdered is true, raw holds canonical orderedkey bytes for a composite key.
+func DecodeDistributedKeyAny(encoded []byte) (table string, raw []byte, isOrdered bool, ok bool) {
+	sep := bytes.IndexByte(encoded, 0)
+	if sep <= 0 || sep+1 >= len(encoded) {
+		return "", nil, false, false
+	}
+	if encoded[sep+1] == 0 {
+		if sep+2 >= len(encoded) {
+			return "", nil, false, false
+		}
+		return string(encoded[:sep]), encoded[sep+2:], true, true
+	}
+	return string(encoded[:sep]), encoded[sep+1:], false, true
+}
+
+func encodeOrderedTupleKey(scalars []distribution.Scalar) ([]byte, error) {
+	var buf [replication.MaxMutationKeyBytes]byte
+	key, ok := appendReplicatedSQLTupleKey(buf[:0], scalars)
+	if !ok || len(key) == 0 {
+		return nil, ErrReplicatedTransaction
+	}
+	return bytes.Clone(key), nil
+}
+
+func encodeTableDistributedKey(table string, scalars []distribution.Scalar, orderedKey []byte) ([]byte, string, error) {
+	if len(scalars) == 1 {
+		pkStr, ok := scalarToDistributedPKString(scalars[0])
+		if !ok {
+			return nil, "", ErrReplicatedTransaction
+		}
+		return EncodeDistributedKey(table, pkStr), pkStr, nil
+	}
+	if len(orderedKey) == 0 {
+		var err error
+		orderedKey, err = encodeOrderedTupleKey(scalars)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	return EncodeDistributedOrderedKey(table, orderedKey), "\x00" + string(orderedKey), nil
+}
+
+func pointForOrderedCompositeKey(orderedKey []byte, arity int, bucketBits uint8) (distribution.KeyspacePoint, error) {
+	if arity < 1 || arity > distribution.KeyspaceWidth || len(orderedKey) == 0 {
+		return distribution.KeyspacePoint{}, ErrReplicatedTransaction
+	}
+	var (
+		scalars   [distribution.KeyspaceWidth]distribution.Scalar
+		decodeBuf [256]byte
+	)
+	decoded := decodeBuf[:0]
+	offset := 0
+	for i := 0; i < arity; i++ {
+		if offset >= len(orderedKey) {
+			return distribution.KeyspacePoint{}, ErrReplicatedTransaction
+		}
+		comp, nextDecoded, nextOff, err := orderedkey.DecodeComponent(decoded, orderedKey, offset)
+		decoded = nextDecoded
+		if err != nil || comp.Descending || comp.Kind == orderedkey.KindNull {
+			return distribution.KeyspacePoint{}, ErrReplicatedTransaction
+		}
+		payload := decoded[comp.PayloadStart:comp.PayloadEnd]
+		switch comp.Kind {
+		case orderedkey.KindString:
+			scalars[i] = distribution.NewString(byteview.String(payload))
+		case orderedkey.KindNumber:
+			sc, numErr := distribution.NewNumber(byteview.String(payload))
+			if numErr != nil {
+				return distribution.KeyspacePoint{}, numErr
+			}
+			scalars[i] = sc
+		default:
+			return distribution.KeyspacePoint{}, ErrReplicatedTransaction
+		}
+		offset = nextOff
+	}
+	if offset != len(orderedKey) {
+		return distribution.KeyspacePoint{}, ErrReplicatedTransaction
+	}
+	mapper := distribution.NewNativeMapperWithBucketBits(arity, bucketBits)
+	return mapper.PointFor(scalars[:arity])
 }
 
 // DistributedShardGroupID maps a (distribution, shard) pair deterministically to
@@ -558,13 +659,13 @@ func (s *DistributedTxSession) execParsedWithReturning(
 	return res, returningDocs, nil
 }
 
-func (s *DistributedTxSession) tableMeta(snap *Snapshot, table string) (pkPointer string, pkColumn string, maxDocBytes int) {
-	pkPointer = "/id"
+func (s *DistributedTxSession) tableMeta(snap *Snapshot, table string) (pkPointers []string, pkColumns []string, maxDocBytes int) {
+	pkPointers = []string{"/id"}
 	maxDocBytes = defaultDistributedMaxDocBytes
 	for _, profile := range snap.replicatedTableProfiles() {
 		if profile.Table == table {
-			if profile.PrimaryKey != "" {
-				pkPointer = profile.PrimaryKey
+			if len(profile.PrimaryKeys) > 0 {
+				pkPointers = profile.PrimaryKeys
 			}
 			if profile.MaxDocumentBytes > 0 {
 				maxDocBytes = int(profile.MaxDocumentBytes)
@@ -572,11 +673,15 @@ func (s *DistributedTxSession) tableMeta(snap *Snapshot, table string) (pkPointe
 			break
 		}
 	}
-	pkColumn = strings.TrimPrefix(pkPointer, "/")
-	if strings.Contains(pkColumn, "~") {
-		pkColumn = strings.ReplaceAll(strings.ReplaceAll(pkColumn, "~1", "/"), "~0", "~")
+	pkColumns = make([]string, len(pkPointers))
+	for i, ptr := range pkPointers {
+		col := strings.TrimPrefix(ptr, "/")
+		if strings.Contains(col, "~") {
+			col = strings.ReplaceAll(strings.ReplaceAll(col, "~1", "/"), "~0", "~")
+		}
+		pkColumns[i] = col
 	}
-	return pkPointer, pkColumn, maxDocBytes
+	return pkPointers, pkColumns, maxDocBytes
 }
 
 func (s *DistributedTxSession) routeTableScalar(
@@ -584,14 +689,22 @@ func (s *DistributedTxSession) routeTableScalar(
 	table string,
 	scalar distribution.Scalar,
 ) (uint64, distribution.ShardID, error) {
+	var tuple [1]distribution.Scalar
+	tuple[0] = scalar
+	return s.routeTableTuple(snap, table, tuple[:])
+}
+
+func (s *DistributedTxSession) routeTableTuple(
+	snap *Snapshot,
+	table string,
+	scalars []distribution.Scalar,
+) (uint64, distribution.ShardID, error) {
 	placement, spec, manifest, ok := snap.plannerTableFor(table)
 	if !ok || manifest == nil {
 		return 0, "", &CatalogError{Reason: fmt.Sprintf("table %q has no placement in pinned catalog generation", table)}
 	}
 	mapper := distribution.NewNativeMapperWithBucketBits(spec.Arity, spec.EffectiveBucketBits())
-	var tuple [1]distribution.Scalar
-	tuple[0] = scalar
-	point, err := mapper.PointFor(tuple[:])
+	point, err := mapper.PointFor(scalars)
 	if err != nil {
 		return 0, "", err
 	}
@@ -688,14 +801,14 @@ func (s *DistributedTxSession) execInsert(
 		return driver.Result{}, nil, ErrPlanParameters
 	}
 	table := parsed.Table()
-	pkPointer, _, maxDocBytes := s.tableMeta(snap, table)
+	pkPointers, _, maxDocBytes := s.tableMeta(snap, table)
 	constraints := snap.declaredTableConstraints(table)
 
 	globalIndexes, err := compileTableGlobalIndexes(snap, table)
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
-	conflictTarget, err := resolveDistributedConflictTarget(table, pkPointer, insert, globalIndexes)
+	conflictTarget, err := resolveDistributedConflictTarget(table, pkPointers, insert, globalIndexes)
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
@@ -840,18 +953,22 @@ func (s *DistributedTxSession) execInsert(
 	}
 	preparedRows := make([]preparedInsertRow, 0, len(docs))
 	for _, doc := range docs {
-		scalar, pkStr, pkErr := extractDistributedPrimaryKey(doc, pkPointer)
+		scalars, orderedKey, _, pkErr := extractDistributedPrimaryTuple(doc, pkPointers)
 		if pkErr != nil {
 			return driver.Result{}, nil, pkErr
 		}
-		groupID, _, routeErr := s.routeTableScalar(snap, table, scalar)
+		groupID, _, routeErr := s.routeTableTuple(snap, table, scalars)
 		if routeErr != nil {
 			return driver.Result{}, nil, routeErr
 		}
+		distKey, pkKey, keyErr := encodeTableDistributedKey(table, scalars, orderedKey)
+		if keyErr != nil {
+			return driver.Result{}, nil, keyErr
+		}
 		preparedRows = append(preparedRows, preparedInsertRow{
 			groupID: groupID,
-			key:     EncodeDistributedKey(table, pkStr),
-			pk:      pkStr,
+			key:     distKey,
+			pk:      pkKey,
 			doc:     doc,
 		})
 	}
@@ -955,7 +1072,7 @@ func (s *DistributedTxSession) execInsert(
 					continue
 				}
 			case distributedConflictTargetUniqueIndex:
-				_, _, uqConflict, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, &gidxWS)
+				_, _, _, uqConflict, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, &gidxWS)
 				if uqErr != nil {
 					return driver.Result{}, nil, uqErr
 				}
@@ -1002,16 +1119,19 @@ func (s *DistributedTxSession) execInsert(
 				existingDoc   []byte
 			)
 			if conflictTarget.kind == distributedConflictTargetUniqueIndex {
-				existScalar, existPK, uqHit, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, &gidxWS)
+				existScalars, existOrderedKey, existPK, uqHit, uqErr := s.findUniqueGlobalIndexConflict(ctx, table, conflictTarget.uniqueProgram, r.doc, &gidxWS)
 				if uqErr != nil {
 					return driver.Result{}, nil, uqErr
 				}
 				if uqHit {
-					existGroupID, _, routeErr := s.routeTableScalar(snap, table, existScalar)
+					existGroupID, _, routeErr := s.routeTableTuple(snap, table, existScalars)
 					if routeErr != nil {
 						return driver.Result{}, nil, routeErr
 					}
-					existKey := EncodeDistributedKey(table, existPK)
+					existKey, _, keyErr := encodeTableDistributedKey(table, existScalars, existOrderedKey)
+					if keyErr != nil {
+						return driver.Result{}, nil, keyErr
+					}
 					existDoc, existFound, readErr := s.txn.Read(ctx, existGroupID, existKey)
 					if readErr != nil {
 						return driver.Result{}, nil, wrapDistributedTxError(readErr)
@@ -1062,7 +1182,7 @@ func (s *DistributedTxSession) execInsert(
 				if !matched {
 					continue
 				}
-				_, updatedPK, pkErr := extractDistributedPrimaryKey(updatedDoc, pkPointer)
+				_, _, updatedPK, pkErr := extractDistributedPrimaryTuple(updatedDoc, pkPointers)
 				if pkErr != nil {
 					return driver.Result{}, nil, pkErr
 				}
@@ -1146,7 +1266,7 @@ func (s *DistributedTxSession) execUpdate(
 		return driver.Result{}, nil, ErrPlanParameters
 	}
 	table := parsed.Table()
-	pkPointer, pkCol, maxDocBytes := s.tableMeta(snap, table)
+	pkPointers, pkCols, maxDocBytes := s.tableMeta(snap, table)
 	constraints := snap.declaredTableConstraints(table)
 	if err := constraints.ValidateUpdateAssignments(update.Assignments); err != nil {
 		return driver.Result{}, nil, err
@@ -1160,7 +1280,7 @@ func (s *DistributedTxSession) execUpdate(
 	isJoinUpdate := update.Filter != nil && (len(update.Filter.From) > 1 || update.Filter.With != nil)
 	if isJoinUpdate && len(update.Assignments) > 0 {
 		stagedUpdates, err = s.evalDistributedUpdateFromJoin(
-			ctx, snap, table, pkPointer, maxDocBytes, update, text, args, constraints,
+			ctx, snap, table, pkPointers, maxDocBytes, update, text, args, constraints,
 		)
 		if err != nil {
 			return driver.Result{}, nil, err
@@ -1169,14 +1289,14 @@ func (s *DistributedTxSession) execUpdate(
 		var matched []distributedCandidateRow
 		if updateNeedsSelectEvaluation(update) {
 			matched, err = s.selectDistributedMutationCandidates(
-				ctx, snap, table, pkPointer, text, update.Pos,
+				ctx, snap, table, pkPointers, text, update.Pos,
 				update.Filter, update.OrderBy, update.Limit, args,
 			)
 			if err != nil {
 				return driver.Result{}, nil, err
 			}
 		} else {
-			candidates, candErr := s.selectDMLCandidates(ctx, snap, table, pkPointer, pkCol, update.Filter, args)
+			candidates, candErr := s.selectDMLCandidates(ctx, snap, table, pkPointers, pkCols, update.Filter, args)
 			if candErr != nil {
 				return driver.Result{}, nil, candErr
 			}
@@ -1258,7 +1378,7 @@ func (s *DistributedTxSession) execUpdate(
 					return driver.Result{}, nil, docErr
 				}
 			}
-			_, newPK, pkErr := extractDistributedPrimaryKey(newDoc, pkPointer)
+			_, _, newPK, pkErr := extractDistributedPrimaryTuple(newDoc, pkPointers)
 			if pkErr != nil {
 				return driver.Result{}, nil, pkErr
 			}
@@ -1337,7 +1457,7 @@ func (s *DistributedTxSession) execDelete(
 		return driver.Result{}, nil, ErrPlanParameters
 	}
 	table := parsed.Table()
-	pkPointer, pkCol, _ := s.tableMeta(snap, table)
+	pkPointers, pkCols, _ := s.tableMeta(snap, table)
 	globalIndexes, err := compileTableGlobalIndexes(snap, table)
 	if err != nil {
 		return driver.Result{}, nil, err
@@ -1346,14 +1466,14 @@ func (s *DistributedTxSession) execDelete(
 	var matched []distributedCandidateRow
 	if deleteNeedsSelectEvaluation(del) {
 		matched, err = s.selectDistributedMutationCandidates(
-			ctx, snap, table, pkPointer, text, del.Pos,
+			ctx, snap, table, pkPointers, text, del.Pos,
 			del.Filter, del.OrderBy, del.Limit, args,
 		)
 		if err != nil {
 			return driver.Result{}, nil, err
 		}
 	} else {
-		candidates, candErr := s.selectDMLCandidates(ctx, snap, table, pkPointer, pkCol, del.Filter, args)
+		candidates, candErr := s.selectDMLCandidates(ctx, snap, table, pkPointers, pkCols, del.Filter, args)
 		if candErr != nil {
 			return driver.Result{}, nil, candErr
 		}
@@ -1401,30 +1521,33 @@ func (s *DistributedTxSession) execDelete(
 	return driver.Result{RowsAffected: affected}, returningDocs, nil
 }
 
-func (s *DistributedTxSession) tableShardedByPrimaryKey(snap *Snapshot, table, pkPointer string) bool {
+func (s *DistributedTxSession) tableShardedByPrimaryKey(snap *Snapshot, table string, pkPointers []string) bool {
 	placement, spec, manifest, ok := snap.plannerTableFor(table)
-	if !ok || manifest == nil || spec.Arity != 1 || len(placement.Columns) != 1 {
+	if !ok || manifest == nil || len(pkPointers) == 0 || spec.Arity != len(pkPointers) {
 		return false
 	}
-	return placement.Columns[0] == pkPointer
+	return slices.Equal(placement.Columns, pkPointers)
 }
 
 func (s *DistributedTxSession) selectDMLCandidates(
 	ctx context.Context,
 	snap *Snapshot,
 	table string,
-	pkPointer string,
-	pkCol string,
+	pkPointers []string,
+	pkCols []string,
 	filter *sqlast.SelectStmt,
 	args []any,
 ) ([]distributedCandidateRow, error) {
-	if filter != nil && !exprHasSubquery(filter.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointer) {
-		if scalar, pkStr, ok := extractExactPKFromExpr(filter.Where, pkCol, args); ok {
-			groupID, _, err := s.routeTableScalar(snap, table, scalar)
+	if filter != nil && !exprHasSubquery(filter.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
+		if scalars, orderedKey, _, ok := extractExactPKTupleFromExpr(filter.Where, pkCols, args); ok {
+			groupID, _, err := s.routeTableTuple(snap, table, scalars)
 			if err != nil {
 				return nil, err
 			}
-			key := EncodeDistributedKey(table, pkStr)
+			key, pkKey, keyErr := encodeTableDistributedKey(table, scalars, orderedKey)
+			if keyErr != nil {
+				return nil, keyErr
+			}
 			doc, found, err := s.txn.Read(ctx, groupID, key)
 			if err != nil {
 				return nil, wrapDistributedTxError(err)
@@ -1435,7 +1558,7 @@ func (s *DistributedTxSession) selectDMLCandidates(
 			return []distributedCandidateRow{{
 				groupID: groupID,
 				key:     key,
-				pk:      pkStr,
+				pk:      pkKey,
 				doc:     doc,
 			}}, nil
 		}
@@ -1570,25 +1693,28 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 		if err != nil {
 			return query.Cursor{}, nil, distributedTxQueryStats{}, err
 		}
-		pkPointer, pkCol, _ := s.tableMeta(snap, table)
+		pkPointers, pkCols, _ := s.tableMeta(snap, table)
 		var rows []distributedCandidateRow
 		if len(tables) == 1 && tree != nil && tree.With == nil && tree.Set == nil &&
 			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationCollection &&
-			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointer) {
-			if scalar, pkStr, ok := extractExactPKFromExpr(tree.Where, pkCol, args); ok {
-				groupID, _, routeErr := s.routeTableScalar(snap, table, scalar)
+			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
+			if scalars, orderedKey, _, ok := extractExactPKTupleFromExpr(tree.Where, pkCols, args); ok {
+				groupID, _, routeErr := s.routeTableTuple(snap, table, scalars)
 				if routeErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
 				touchedGroups[groupID] = struct{}{}
 				pointLookup = true
-				key := EncodeDistributedKey(table, pkStr)
+				key, pkKey, keyErr := encodeTableDistributedKey(table, scalars, orderedKey)
+				if keyErr != nil {
+					return query.Cursor{}, nil, distributedTxQueryStats{}, keyErr
+				}
 				doc, found, readErr := s.txn.Read(ctx, groupID, key)
 				if readErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, wrapDistributedTxError(readErr)
 				}
 				if found {
-					rows = append(rows, distributedCandidateRow{pk: pkStr, doc: doc})
+					rows = append(rows, distributedCandidateRow{pk: pkKey, doc: doc})
 				}
 				for _, r := range rows {
 					if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
@@ -1813,6 +1939,90 @@ func exprHasSubquery(expr *sqlast.Expr) bool {
 	return false
 }
 
+func extractExactPKTupleFromExpr(expr *sqlast.Expr, pkCols []string, args []any) ([]distribution.Scalar, []byte, string, bool) {
+	if expr == nil || len(pkCols) == 0 || len(pkCols) > distribution.KeyspaceWidth {
+		return nil, nil, "", false
+	}
+	if len(pkCols) == 1 {
+		scalar, pkStr, ok := extractExactPKFromExpr(expr, pkCols[0], args)
+		if !ok {
+			return nil, nil, "", false
+		}
+		return []distribution.Scalar{scalar}, nil, pkStr, true
+	}
+	scalars := make([]distribution.Scalar, len(pkCols))
+	found := make([]bool, len(pkCols))
+	conflict := false
+	var collect func(e *sqlast.Expr)
+	collect = func(e *sqlast.Expr) {
+		if e == nil || conflict {
+			return
+		}
+		if path, value, ok := sqlast.NullSafeEqualityPathOperand(e); ok {
+			if path == nil {
+				return
+			}
+			spec := path.Spec()
+			for i, col := range pkCols {
+				if spec == col || spec == "/"+col {
+					sc, _, valOK := operandToDistributedScalar(value, args)
+					if !valOK {
+						return
+					}
+					if found[i] && scalars[i] != sc {
+						conflict = true
+						return
+					}
+					scalars[i] = sc
+					found[i] = true
+					return
+				}
+			}
+			return
+		}
+		switch e.Kind {
+		case sqlast.ExprAnd:
+			for _, kid := range e.Kids {
+				collect(kid)
+			}
+		case sqlast.ExprCompare:
+			if e.Op != sqlast.OpEq || e.Negated || e.Path == nil || e.RightPath != nil {
+				return
+			}
+			spec := e.Path.Spec()
+			for i, col := range pkCols {
+				if spec == col || spec == "/"+col {
+					sc, _, valOK := operandToDistributedScalar(e.Value, args)
+					if !valOK {
+						return
+					}
+					if found[i] && scalars[i] != sc {
+						conflict = true
+						return
+					}
+					scalars[i] = sc
+					found[i] = true
+					return
+				}
+			}
+		}
+	}
+	collect(expr)
+	if conflict {
+		return nil, nil, "", false
+	}
+	for _, ok := range found {
+		if !ok {
+			return nil, nil, "", false
+		}
+	}
+	orderedKey, err := encodeOrderedTupleKey(scalars)
+	if err != nil {
+		return nil, nil, "", false
+	}
+	return scalars, orderedKey, "\x00" + string(orderedKey), true
+}
+
 func extractExactPKFromExpr(expr *sqlast.Expr, pkCol string, args []any) (distribution.Scalar, string, bool) {
 	if expr == nil || pkCol == "" {
 		return distribution.Scalar{}, "", false
@@ -1904,6 +2114,74 @@ func operandToDistributedScalar(op sqlast.Operand, args []any) (distribution.Sca
 	default:
 		return distribution.Scalar{}, "", false
 	}
+}
+
+func extractDistributedPrimaryTuple(doc []byte, pkPointers []string) ([]distribution.Scalar, []byte, string, error) {
+	if len(pkPointers) == 0 || len(pkPointers) > distribution.KeyspaceWidth {
+		return nil, nil, "", fmt.Errorf("gateway: invalid primary key arity %d", len(pkPointers))
+	}
+	if len(pkPointers) == 1 {
+		sc, pkStr, err := extractDistributedPrimaryKey(doc, pkPointers[0])
+		if err != nil {
+			return nil, nil, "", err
+		}
+		return []distribution.Scalar{sc}, nil, pkStr, nil
+	}
+	entries := make([]vibejson.IndexEntry, 64)
+	idx, err := vibejson.BuildIndex(doc, entries)
+	if errors.Is(err, jsondoc.ErrIndexFull) {
+		needed, reqErr := vibejson.RequiredIndexEntries(doc)
+		if reqErr != nil {
+			return nil, nil, "", reqErr
+		}
+		entries = make([]vibejson.IndexEntry, needed)
+		idx, err = vibejson.BuildIndex(doc, entries)
+	}
+	if err != nil {
+		return nil, nil, "", err
+	}
+	root := idx.Root()
+	scalars := make([]distribution.Scalar, len(pkPointers))
+	for i, pkPointer := range pkPointers {
+		ptr, ptrErr := vibejson.CompilePointer(pkPointer)
+		if ptrErr != nil {
+			return nil, nil, "", ptrErr
+		}
+		node, found, pErr := root.PointerCompiled(ptr)
+		if pErr != nil || !found || node.Raw().IsNull() {
+			return nil, nil, "", fmt.Errorf("gateway: document missing primary key %s", pkPointer)
+		}
+		val := node.Raw()
+		switch val.Kind() {
+		case jsondoc.String:
+			if text, ok := val.StringBytes(); ok {
+				scalars[i] = distribution.NewString(string(text))
+			} else {
+				decoded, ok, decErr := val.AppendText(nil)
+				if decErr != nil || !ok {
+					return nil, nil, "", fmt.Errorf("gateway: invalid string primary key %s", pkPointer)
+				}
+				scalars[i] = distribution.NewString(string(decoded))
+			}
+		case jsondoc.Number:
+			raw, ok := val.NumberText()
+			if !ok {
+				return nil, nil, "", fmt.Errorf("gateway: invalid numeric primary key %s", pkPointer)
+			}
+			scalar, numErr := distribution.NewNumber(raw)
+			if numErr != nil {
+				return nil, nil, "", numErr
+			}
+			scalars[i] = scalar
+		default:
+			return nil, nil, "", fmt.Errorf("gateway: unsupported primary key type %v", val.Kind())
+		}
+	}
+	orderedKey, keyErr := encodeOrderedTupleKey(scalars)
+	if keyErr != nil {
+		return nil, nil, "", keyErr
+	}
+	return scalars, orderedKey, "\x00" + string(orderedKey), nil
 }
 
 func extractDistributedPrimaryKey(doc []byte, pkPointer string) (distribution.Scalar, string, error) {

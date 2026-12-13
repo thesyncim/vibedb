@@ -46,7 +46,7 @@ func TestGatewayHotSplitDevIndexedSourceRegistersAndPlans(t *testing.T) {
 		WAL: rf3testfixture.DurableGatewayWALOptions(), Key: raftstore.Key{ID: "dev-indexed-key", Wrapped: []byte("wrapped")},
 		Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: entry.Template.MaxSessions, RetryWindow: entry.Template.RetryWindow,
 			TxnLimits: entry.Template.TxnLimits, Placement: sqldriver.ReplicatedPlacementProfile{Format: entry.Template.Format,
-				ShardKey: "/id", TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
+				ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}}
 	options.Bootstrap.TopologyRecoveryEpoch = source.Group.TopologyRecoveryEpoch
 	options.Key.Material[0] = 7
@@ -80,14 +80,14 @@ func TestGatewayHotSplitDevIndexedSourceRegistersAndPlans(t *testing.T) {
 	route, _ := initial.Manifest(source.Distribution)
 	config := distribution.ClusterConfig{Distributions: []distribution.DistributionSpec{spec}, Manifests: []*distribution.Manifest{route},
 		Placements: []distribution.TablePlacement{placement, {Table: relationTable, Distribution: source.Distribution, Columns: []string{"/email"}}}}
-	profiles := []gateway.ReplicatedTableProfile{profile, {Table: relationTable, Relation: 2, PrimaryKey: "/email",
+	profiles := []gateway.ReplicatedTableProfile{profile, {Table: relationTable, Relation: 2, PrimaryKeys: []string{"/email"},
 		SchemaGeneration: profile.SchemaGeneration, LogicalSchemaDigest: profile.LogicalSchemaDigest,
 		MaxKeyBytes: uint16(relation.Limits.MaxKeyBytes), MaxDocumentBytes: uint32(relation.Limits.MaxDocumentBytes)}}
 	indexes := []gateway.IndexDescriptor{
 		{IndexID: 3<<32 | 1, Incarnation: 1, Table: profile.Table, Name: "by_kind", Paths: []string{"/kind"},
 			Flags: gateway.IndexLocal, Lifecycle: gateway.IndexReady},
 		{IndexID: 3<<32 | 2, Incarnation: 1, Table: profile.Table, Name: "by_email", Relation: relationTable,
-			Paths: []string{"/email"}, LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+			Paths: []string{"/email"}, LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
 			Flags: gateway.IndexGlobal | gateway.IndexUnique | gateway.IndexOrdered, Lifecycle: gateway.IndexReady},
 	}
 	addresses := make(map[distribution.EndpointID]string)

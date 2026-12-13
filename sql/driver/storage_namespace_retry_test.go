@@ -144,7 +144,7 @@ func TestReplicatedApplyActivationRetainsNamespaceAfterRemoveFailure(t *testing.
 	if injectedCleanupErr != nil {
 		t.Fatalf("install replicated cleanup blocker: %v", injectedCleanupErr)
 	}
-	if claim != nil || identity != (ReplicatedApplyIdentity{}) ||
+	if claim != nil || !identity.IsZero() ||
 		!errors.Is(err, injected) ||
 		!errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		t.Fatalf("failed activation = %p,%+v,%v", claim, identity, err)

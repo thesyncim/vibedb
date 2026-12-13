@@ -489,7 +489,7 @@ func benchmarkGlobalIndexSet(
 			IndexID: uint64(51 + i), Incarnation: 2,
 			Table: "messages", Name: "by_email_" + suffix, Relation: relation,
 			Paths: []string{"/email"}, LocatorPaths: []string{"/tenant_id", "/id"},
-			PrimaryPath: "/id",
+			PrimaryPaths: []string{"/id"},
 			Flags:       IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
 		}
 	}

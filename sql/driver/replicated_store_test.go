@@ -317,7 +317,7 @@ func TestReplicatedShardStoreBindOpenIdentityAndDirectFence(t *testing.T) {
 	identity := requireReplicatedShardStoreBind(t, database, binding, "docs")
 	if identity.Format != ReplicatedShardStoreFormat || identity.LogID != local.LogID ||
 		identity.Binding != binding || identity.UserTable != "docs" ||
-		len(identity.UserStorage) != storageIdentityBytes*2 || identity.UserPrimaryKey != "/id" ||
+		len(identity.UserStorage) != storageIdentityBytes*2 || len(identity.UserPrimaryKeys) != 1 || identity.UserPrimaryKeys[0] != "/id" ||
 		identity.Sidecars != canonicalReplicatedShardStoreSidecars() {
 		t.Fatalf("bound identity = %+v, local = %+v", identity, local)
 	}
@@ -384,7 +384,7 @@ func TestReplicatedShardStoreBindOpenIdentityAndDirectFence(t *testing.T) {
 			i.Relations[0].Storage = i.UserStorage
 			i.RelationManifestDigest = replicatedRelationManifestDigest(*i)
 		}, ErrReplicatedShardStoreIdentityMismatch},
-		{"primary", func(i *ReplicatedShardStoreIdentity) { i.UserPrimaryKey = "/other" }, ErrReplicatedShardStoreIdentityMismatch},
+		{"primary", func(i *ReplicatedShardStoreIdentity) { i.UserPrimaryKeys = []string{"/other"} }, ErrReplicatedShardStoreIdentityMismatch},
 		{"limits", func(i *ReplicatedShardStoreIdentity) {
 			i.UserLimits.MaxBatchBytes--
 			i.Relations[0].Limits = i.UserLimits
@@ -1240,7 +1240,7 @@ func TestReplicatedShardStoreStrictIdentityDecode(t *testing.T) {
 		Binding:   testReplicatedBinding(77),
 		LogID:     [16]byte{0xab, 1},
 		UserTable: "docs", UserStorage: strings.Repeat("a", storageIdentityBytes*2),
-		UserPrimaryKey: "/id",
+		UserPrimaryKeys: []string{"/id"},
 		UserLimits: ReplicatedShardStoreLimits{
 			MaxKeyBytes: replicatedMaxKeyBytes, MaxDocumentBytes: replicatedMaxDocumentBytes,
 			MaxBatchDocuments: replicatedMaxDistinctMutations, MaxBatchBytes: replicatedMaxBatchBytes,
@@ -1293,7 +1293,7 @@ func TestReplicatedShardStoreStrictIdentityDecode(t *testing.T) {
 		t.Fatalf("direct canonical image = %s, %v; want %s", direct, err, raw)
 	}
 	if digest := fmt.Sprintf("%x", sha256.Sum256(direct)); digest !=
-		"95deba9ee8cd66743e255b4b53d92339e7799ce5d2a5f7694525ddae365563e2" {
+		"2a1bb5d2873801895fce17dd249abf30c8face7c7423acdad0b82fe3fa009685" {
 		t.Fatalf("singleton identity golden digest = %s", digest)
 	}
 	ownedInput := bytes.Clone(direct)
@@ -1434,7 +1434,7 @@ func TestReplicatedShardRelationManifestCanonicalRoundTripAndRejection(t *testin
 	identity := ReplicatedShardStoreIdentity{
 		Format: ReplicatedShardStoreFormat, Binding: testReplicatedBinding(78),
 		LogID: [16]byte{0xac, 1}, UserTable: "docs",
-		UserStorage: strings.Repeat("a", storageIdentityBytes*2), UserPrimaryKey: "/id",
+		UserStorage: strings.Repeat("a", storageIdentityBytes*2), UserPrimaryKeys: []string{"/id"},
 		UserLimits: ReplicatedShardStoreLimits{
 			MaxKeyBytes: replicatedMaxKeyBytes, MaxDocumentBytes: replicatedMaxDocumentBytes,
 			MaxBatchDocuments: replicatedMaxDistinctMutations, MaxBatchBytes: replicatedMaxBatchBytes,
@@ -1548,7 +1548,7 @@ func TestReplicatedShardStoreIdentityMarshalRejectsOversizedRelationCountWithout
 		Binding:   testReplicatedBinding(79),
 		LogID:     [16]byte{0xad, 1},
 		UserTable: "docs", UserStorage: strings.Repeat("a", storageIdentityBytes*2),
-		UserPrimaryKey: "/id",
+		UserPrimaryKeys: []string{"/id"},
 		UserLimits: ReplicatedShardStoreLimits{
 			MaxKeyBytes: replicatedMaxKeyBytes, MaxDocumentBytes: replicatedMaxDocumentBytes,
 			MaxBatchDocuments: replicatedMaxDistinctMutations, MaxBatchBytes: replicatedMaxBatchBytes,
@@ -1630,7 +1630,7 @@ func TestReplicatedCatalogStrictRootAndProfileDecode(t *testing.T) {
 			return strings.Replace(raw, `"version":0`, `"version":null`, 1)
 		}, nil},
 		{"profile_primary", func(raw string) string {
-			return strings.Replace(raw, `"user_primary_key":"/id"`, `"user_primary_key":"/other"`, 1)
+			return strings.Replace(raw, `"user_primary_keys":["/id"]`, `"user_primary_keys":["/other"]`, 1)
 		}, ErrReplicatedShardStoreProfile},
 	}
 	for _, mutation := range mutations {

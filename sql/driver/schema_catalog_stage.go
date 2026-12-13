@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -308,10 +309,10 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 		targetIdentity.RelationSchemaGeneration != wantBinding.Authority.SchemaGeneration ||
 		targetIdentity.LogID != current.LogID ||
 		ValidateReplicatedUserTableName(targetIdentity.UserTable) != nil ||
-		targetIdentity.UserPrimaryKey != current.UserPrimaryKey ||
+		!slices.Equal(targetIdentity.UserPrimaryKeys, current.UserPrimaryKeys) ||
 		targetCatalog.ShardStore == nil ||
 		*targetCatalog.ShardStore != *a.database.catalog.ShardStore ||
-		*targetCatalog.ReplicatedApply != wantApply {
+		!targetCatalog.ReplicatedApply.equal(wantApply) {
 		a.database.mu.RUnlock()
 		return proof, ErrReplicatedSchemaCatalogImage
 	}

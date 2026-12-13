@@ -35,6 +35,7 @@ type TableInfo struct {
 	CheckNames       []string
 	ForeignKeys      []ForeignKeyInfo
 	MaterializedView *MaterializedViewInfo
+	Columnar         bool
 }
 
 // ForeignKeyInfo describes one declared FOREIGN KEY constraint.
@@ -228,6 +229,7 @@ func tableInfoFromMeta(name string, meta *tableMeta) TableInfo {
 		PrimaryKeys: pks,
 		Checks:      slices.Clone(meta.Checks),
 		CheckNames:  slices.Clone(meta.CheckNames),
+		Columnar:    meta.Columnar,
 	}
 	if meta.Schema != nil {
 		info.Columns = make([]ColumnInfo, 0, len(meta.Schema.Fields))

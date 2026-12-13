@@ -69,7 +69,7 @@ func TestReplicatedSQLMutationValidatorEnforcesCheckConstraints(t *testing.T) {
 	}
 	identity := ReplicatedShardStoreIdentity{
 		UserTable:      "accounts",
-		UserPrimaryKey: "/id",
+		UserPrimaryKeys: []string{"/id"},
 		UserLimits:     ReplicatedShardStoreLimits{MaxKeyBytes: 1024, MaxDocumentBytes: 64 << 10},
 	}
 	tbl := &table{

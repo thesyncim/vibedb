@@ -327,7 +327,7 @@ func replicatedProvisionIndexesRetained(currentGeneration, originGeneration uint
 			return have.IndexID == want.IndexID && have.Incarnation == want.Incarnation &&
 				have.Table == want.Table && have.Name == want.Name && have.Relation == want.Relation &&
 				slices.Equal(have.Paths, want.Paths) && slices.Equal(have.LocatorPaths, want.LocatorPaths) &&
-				have.PrimaryPath == want.PrimaryPath && have.Flags == want.Flags && have.Lifecycle == want.Lifecycle
+				slices.Equal(have.PrimaryPaths, want.PrimaryPaths) && have.Flags == want.Flags && have.Lifecycle == want.Lifecycle
 		}) {
 			return false
 		}
@@ -337,13 +337,28 @@ func replicatedProvisionIndexesRetained(currentGeneration, originGeneration uint
 
 func replicatedProvisionProfileMatches(current, origin ReplicatedTableProfile) bool {
 	if current.Table != origin.Table || current.Relation != origin.Relation ||
-		current.PrimaryKey != origin.PrimaryKey || current.MaxKeyBytes != origin.MaxKeyBytes ||
+		!slices.Equal(current.PrimaryKeys, origin.PrimaryKeys) || current.MaxKeyBytes != origin.MaxKeyBytes ||
 		current.MaxDocumentBytes != origin.MaxDocumentBytes ||
 		current.SchemaGeneration < origin.SchemaGeneration {
 		return false
 	}
 	return current.SchemaGeneration != origin.SchemaGeneration ||
 		current.LogicalSchemaDigest == origin.LogicalSchemaDigest
+}
+
+func appendProvisioningReadinessProbeKey(arity int) ([]byte, bool) {
+	if arity < 1 || arity > distribution.KeyspaceWidth {
+		return nil, false
+	}
+	var key []byte
+	for i := 0; i < arity; i++ {
+		var ok bool
+		key, ok = orderedkey.AppendString(key, []byte("provisioning-readiness-probe"), orderedkey.Ascending)
+		if !ok {
+			return nil, false
+		}
+	}
+	return key, true
 }
 
 // RegisterProvisionedTable publishes only after a linearizable native read
@@ -377,13 +392,13 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTable(ctx contex
 	if !ok {
 		return ErrReplicatedRoute
 	}
-	key, ok := orderedkey.AppendString(nil, []byte("provisioning-readiness-probe"), orderedkey.Ascending)
-	if !ok {
-		return ErrReplicatedRoute
-	}
 	base, _, err := replicatedProvisionBase(addition, addition.replicatedTableProfiles())
 	if err != nil {
 		return err
+	}
+	key, ok := appendProvisioningReadinessProbeKey(len(base.PrimaryKeys))
+	if !ok {
+		return ErrReplicatedRoute
 	}
 	_, err = authority.executor.ReadPoint(authorized, route, ReplicatedPointRead{
 		Relation: base.Relation, Key: key, MinimumApplied: 1,
@@ -450,10 +465,6 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTableBatch(
 	if err != nil {
 		return err
 	}
-	key, ok := orderedkey.AppendString(nil, []byte("provisioning-readiness-probe"), orderedkey.Ascending)
-	if !ok {
-		return ErrReplicatedRoute
-	}
 	for _, addition := range additions {
 		var replicas [ServingReplicaCount]ReplicatedEndpoint
 		route, ok := addition.ReplicatedRouteAt(0, replicas[:0])
@@ -463,6 +474,10 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTableBatch(
 		base, _, err := replicatedProvisionBase(addition, addition.replicatedTableProfiles())
 		if err != nil {
 			return err
+		}
+		key, ok := appendProvisioningReadinessProbeKey(len(base.PrimaryKeys))
+		if !ok {
+			return ErrReplicatedRoute
 		}
 		if _, err := authority.executor.ReadPoint(authorized, route, ReplicatedPointRead{
 			Relation: base.Relation, Key: key, MinimumApplied: 1,

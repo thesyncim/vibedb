@@ -110,7 +110,7 @@ func TestDevClusterManifestResumeIsCanonicalAndDoesNotReprovision(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		profile, _, err := readDevReplicatedTableProfile(member, role.distributionName, role.shard, role.table, role.primaryKey, role.group, role.requestLedgerIdentity, image)
+		profile, _, err := readDevReplicatedTableProfile(member, role.distributionName, role.shard, role.table, []string{role.primaryKey}, role.group, role.requestLedgerIdentity, image)
 		if err != nil || profile.LogicalSchemaDigest == (replication.Digest{}) {
 			t.Fatalf("prepared %s logical schema: %+v, %v", role.distributionName, profile, err)
 		}
@@ -297,7 +297,7 @@ func TestInitializeDevClusterEmitsThreeIndependentApplyRoles(t *testing.T) {
 		prepared["ledger"].Distribution != string(devLedgerDistribution) ||
 		prepared["data"].Distribution != string(devDataDistribution) ||
 		prepared["data"].Table != devDataTable ||
-		prepared["data"].Apply.ShardKey != devDataPrimaryKey {
+		len(prepared["data"].Apply.ShardKeys) != 1 || prepared["data"].Apply.ShardKeys[0] != devDataPrimaryKey {
 		t.Fatalf("prepared roles=%+v", prepared)
 	}
 	for _, role := range []string{"catalog", "data"} {
@@ -404,11 +404,12 @@ func TestInitializeDevRF3BindsHotSplitSourceToDataGroup(t *testing.T) {
 	if source.Table != devDataTable || source.SchemaGeneration != 1 || source.RelationManifestDigest == ([32]byte{}) || len(source.Replicas) != 3 || len(source.LocalIndexes) != 0 {
 		t.Fatalf("source=%+v", source)
 	}
-	if source.Placement != (devReplicaSplitPlacement{
-		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: devDataPrimaryKey,
-		TupleVersion: uint16(distribution.CurrentTupleVersion), MapperVersion: uint16(distribution.NativeMapperVersion),
-		RangeEndMax: true,
-	}) {
+	if source.Placement.Format != sqldriver.ReplicatedPlacementProfileFormat ||
+		len(source.Placement.ShardKeys) != 1 || source.Placement.ShardKeys[0] != devDataPrimaryKey ||
+		source.Placement.TupleVersion != uint16(distribution.CurrentTupleVersion) ||
+		source.Placement.MapperVersion != uint16(distribution.NativeMapperVersion) ||
+		!source.Placement.RangeEndMax || source.Placement.RangeStart != (distribution.KeyspacePoint{}) ||
+		source.Placement.RangeEnd != (distribution.KeyspacePoint{}) {
 		t.Fatalf("source lost its immutable prepared full-keyspace placement: %+v", source.Placement)
 	}
 	identityRaw, err := os.ReadFile(filepath.Join(prepare.Root, "sql-identity.vibejson"))
@@ -634,7 +635,7 @@ func TestDevRequestLedgerPrepareProfileMatchesCatalogHomeAndKeepsCatalogDisabled
 		TopologyRecoveryEpoch: 3, ShardIncarnation: [16]byte{4}, GroupID: [16]byte{5},
 	}
 	home := deriveDevLedgerHomeIdentity(group)
-	ledger := devPrepareApplyProfile("/id", home)
+	ledger := devPrepareApplyProfile([]string{"/id"}, home)
 	const zeroDigest = "0000000000000000000000000000000000000000000000000000000000000000"
 	if ledger.RequestLedgerCapacityBytes != devLedgerCapacityBytes ||
 		ledger.RequestLedgerCleanupReserveBytes != devLedgerCleanupReserveBytes ||
@@ -643,14 +644,14 @@ func TestDevRequestLedgerPrepareProfileMatchesCatalogHomeAndKeepsCatalogDisabled
 		ledger.RequestLedgerRangeIdentity != idStringForDev(home[:]) {
 		t.Fatalf("ledger apply profile=%+v home=%x", ledger, home)
 	}
-	catalog := devPrepareApplyProfile("/id", replication.Digest{})
+	catalog := devPrepareApplyProfile([]string{"/id"}, replication.Digest{})
 	if catalog.RequestLedgerCapacityBytes != 0 ||
 		catalog.RequestLedgerCleanupReserveBytes != 0 ||
 		catalog.RequestLedgerRangeStart != "" || catalog.RequestLedgerRangeEnd != "" ||
 		catalog.RequestLedgerRangeIdentity != "" {
 		t.Fatalf("catalog unexpectedly enabled request ledger: %+v", catalog)
 	}
-	data := devPrepareApplyProfile(devDataPrimaryKey, replication.Digest{})
+	data := devPrepareApplyProfile([]string{devDataPrimaryKey}, replication.Digest{})
 	if data.RequestLedgerCapacityBytes != 0 ||
 		data.RequestLedgerCleanupReserveBytes != 0 ||
 		data.RequestLedgerRangeStart != "" || data.RequestLedgerRangeEnd != "" ||
@@ -722,7 +723,7 @@ func prepareDevTestReplica(
 			MaxCollections: 16, MaxDocuments: 4096, MaxBytes: 384 << 20,
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: primaryKey,
+			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{primaryKey},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -867,7 +868,7 @@ func TestDevNonphysicalBundleValidationPrecedesFragmentRestore(t *testing.T) {
 			t.Fatal(err)
 		}
 		prepareDevTestReplica(t, prepared, customGroup, distribution.DistributionName(table.distribution()),
-			distribution.ShardID("all"), table.Table, table.PrimaryKey, replication.Digest{})
+			distribution.ShardID("all"), table.Table, table.PrimaryKeys[0], replication.Digest{})
 		basePrepareRaw, err := os.ReadFile(filepath.Join(root,
 			"prepare-data-member-"+itoa(index+1)+".vibejson"))
 		if err != nil {
@@ -885,7 +886,7 @@ func TestDevNonphysicalBundleValidationPrecedesFragmentRestore(t *testing.T) {
 		customPrepare.StoreID = table.Stores[index]
 		customPrepare.Table = table.Table
 		customPrepare.CreateTable = table.CreateTable
-		customPrepare.Apply.ShardKey = table.PrimaryKey
+		customPrepare.Apply.ShardKeys = table.PrimaryKeys
 		customPrepareRaw, err := vibejson.Marshal(&customPrepare)
 		if err != nil {
 			t.Fatal(err)
@@ -1004,7 +1005,7 @@ func writeDevTestProcessManifest(
 	apply := sqldriver.ReplicatedApplyOptions{MaxSessions: prepare.Apply.MaxSessions, RetryWindow: prepare.Apply.RetryWindow,
 		TxnLimits: durable.TxnLimits{MaxCollections: prepare.Apply.MaxCollections, MaxDocuments: prepare.Apply.MaxDocuments, MaxBytes: prepare.Apply.MaxBytes},
 		Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
-			ShardKey: prepare.Apply.ShardKey, TupleVersion: distribution.CurrentTupleVersion,
+			ShardKeys: prepare.Apply.ShardKeys, TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}
 	bootstrap := rf3testfixture.InitialBootstrap([]uint64{1, 2, 3})
@@ -1047,7 +1048,7 @@ func TestDevReplicatedTableProfileUsesPortableSchemaAcrossReplicaLocalStores(t *
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format:   sqldriver.ReplicatedPlacementProfileFormat,
-			ShardKey: devDataPrimaryKey, TupleVersion: distribution.CurrentTupleVersion,
+			ShardKeys: []string{devDataPrimaryKey}, TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		},
@@ -1131,7 +1132,7 @@ func TestDevReplicatedTableProfileUsesPortableSchemaAcrossReplicaLocalStores(t *
 				Member: uint64(index + 1), Store: idStringForDev(store[:]),
 				ServeManifest: filepath.Join(root, "serve-rf3.vibejson"),
 			},
-			devDataDistribution, devDataShard, devDataTable, devDataPrimaryKey,
+			devDataDistribution, devDataShard, devDataTable, []string{devDataPrimaryKey},
 			group, replication.Digest{}, portable[index],
 		)
 		if err != nil {
@@ -1148,11 +1149,11 @@ func TestDevReplicatedTableProfileUsesPortableSchemaAcrossReplicaLocalStores(t *
 		}
 		if portable[index].RelationManifestDigest != portable[0].RelationManifestDigest ||
 			portable[index].ApplyProfileDigest != portable[0].ApplyProfileDigest ||
-			profiles[index] != profiles[0] || machine[index] != machine[0] {
+			!profiles[index].Equal(profiles[0]) || machine[index] != machine[0] {
 			t.Fatalf("portable profile diverged: %+v != %+v", profiles[index], profiles[0])
 		}
 	}
-	if profiles[0].Table != devDataTable || profiles[0].PrimaryKey != devDataPrimaryKey ||
+	if profiles[0].Table != devDataTable || len(profiles[0].PrimaryKeys) != 1 || profiles[0].PrimaryKeys[0] != devDataPrimaryKey ||
 		profiles[0].Relation != 1 || profiles[0].SchemaGeneration != 1 ||
 		profiles[0].LogicalSchemaDigest == replication.Digest(machine[0]) ||
 		profiles[0].LogicalSchemaDigest != replication.Digest(logical[0]) {
@@ -1201,7 +1202,7 @@ func testDevCatalogSnapshot(
 	ledgerRoute := newRoute("ledger", 0x32, 0x51)
 	dataRoute := newRoute("data", 0x33, 0x61)
 	dataRoute.table = gateway.ReplicatedTableProfile{
-		Table: devDataTable, Relation: 1, PrimaryKey: devDataPrimaryKey,
+		Table: devDataTable, Relation: 1, PrimaryKeys: []string{devDataPrimaryKey},
 		SchemaGeneration: 1, LogicalSchemaDigest: replication.Digest{0x73},
 		MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20,
 	}
@@ -1234,7 +1235,7 @@ func TestDevCatalogPublishesOnlyThePortableDataTableProfile(t *testing.T) {
 	resolved, found := loaded.ResolveReplicatedTableKey(
 		[]byte(devDataTable), key, scratch[:0], replicas[:0],
 	)
-	if !found || resolved.Profile != dataRoute.table || resolved.Route.Group != groups[2] ||
+	if !found || !resolved.Profile.Equal(dataRoute.table) || resolved.Route.Group != groups[2] ||
 		resolved.Route.Command.RelationManifestDigest != dataRoute.digest ||
 		resolved.Route.LogicalSchemaDigest != dataRoute.table.LogicalSchemaDigest ||
 		resolved.Route.LogicalSchemaDigest == replication.Digest(resolved.Route.Command.RelationManifestDigest) ||

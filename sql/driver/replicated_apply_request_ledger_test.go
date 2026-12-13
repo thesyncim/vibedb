@@ -76,7 +76,7 @@ func TestReplicatedApplyRequestLedgerCatalogRoundTripAndMachinePlumbing(t *testi
 		t.Fatalf("request-ledger fields are not canonical and adjacent: %s", encoded)
 	}
 	var decoded ReplicatedApplyIdentity
-	if err := decoded.UnmarshalJSON(encoded); err != nil || decoded != identity {
+	if err := decoded.UnmarshalJSON(encoded); err != nil || !decoded.Equal(identity) {
 		t.Fatalf("request-ledger identity round trip = %+v, %v", decoded, err)
 	}
 	reencoded, err := decoded.MarshalJSON()
@@ -94,7 +94,7 @@ func TestReplicatedApplyRequestLedgerCatalogRoundTripAndMachinePlumbing(t *testi
 		t.Fatal(err)
 	}
 	reopenedClaim, reopenedIdentity, err := reopened.OpenReplicatedApply(base, bootstrap, options)
-	if err != nil || reopenedIdentity != identity {
+	if err != nil || !reopenedIdentity.Equal(identity) {
 		t.Fatalf("request-ledger catalog reopen = %+v, %v", reopenedIdentity, err)
 	}
 	if err := reopenedClaim.Close(); err != nil {
@@ -151,7 +151,7 @@ func TestReplicatedApplyRequestLedgerGeometryIsBoundedAndCanonical(t *testing.T)
 			t.Fatal(err)
 		}
 		var decoded ReplicatedApplyIdentity
-		if err = decoded.UnmarshalJSON(raw); err != nil || decoded != meta.identity() {
+		if err = decoded.UnmarshalJSON(raw); err != nil || !decoded.Equal(meta.identity()) {
 			t.Fatalf("ledger geometry canonical decode=%+v err=%v", decoded, err)
 		}
 		reencoded, err := decoded.MarshalJSON()

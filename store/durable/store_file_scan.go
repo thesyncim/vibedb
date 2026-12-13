@@ -265,6 +265,9 @@ func (c *Collection) rangeRawCurrentAt(
 	scratch []byte,
 	fn func(key, value []byte) error,
 ) ([]byte, error) {
+	if c.isColumnar() {
+		return c.rangeColumnarPrimaryGraphBuffer(view.state, view.generation, nil, nil, nil, scratch, fn)
+	}
 	state := view.state
 	catalogBounds := storeio.GlobalTabletCatalogBounds{
 		StoreID:                state.root.StoreID,
@@ -727,6 +730,11 @@ func (s *Snapshot) rangePrimaryGraphBuffer(
 	lower, upper, prefix, scratch []byte,
 	fn func(key, value []byte) error,
 ) ([]byte, error) {
+	if s.collection.isColumnar() {
+		return s.collection.rangeColumnarPrimaryGraphBuffer(
+			s.state, s.state.root.Generation, lower, upper, prefix, scratch, fn,
+		)
+	}
 	state := s.state
 	catalogBounds := storeio.GlobalTabletCatalogBounds{
 		StoreID:                state.root.StoreID,

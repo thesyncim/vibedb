@@ -277,11 +277,33 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 	if stmt.Kind == sqlast.KindInsert && (stmt.Insert.ConflictTarget != nil || len(stmt.Insert.ConflictTargets) != 0) {
 		if entry, replicated := s.replicatedTableAtBytes(byteview.Bytes(plan.table)); replicated {
 			profile, ok := s.replicatedTableProfileAt(entry)
-			if !ok || len(stmt.Insert.ConflictTargets) > 1 || stmt.Insert.ConflictTarget == nil ||
-				!bytes.Equal(stmt.Insert.ConflictTarget.AppendPointer(nil), []byte(profile.PrimaryKey)) {
+			targets := stmt.Insert.ConflictTargets
+			if len(targets) == 0 && stmt.Insert.ConflictTarget != nil {
+				targets = []*sqlast.PathExpr{stmt.Insert.ConflictTarget}
+			}
+			matched := ok && len(targets) == len(profile.PrimaryKeys)
+			if matched {
+				var seenMask uint8
+				for _, tgt := range targets {
+					if tgt == nil {
+						matched = false
+						break
+					}
+					ptr := string(tgt.AppendPointer(nil))
+					idx := slices.Index(profile.PrimaryKeys, ptr)
+					if idx < 0 || seenMask&(uint8(1)<<idx) != 0 {
+						matched = false
+						break
+					}
+					seenMask |= uint8(1) << idx
+				}
+			}
+			if !matched {
 				pos := stmt.Insert.OnConflictPos
 				if stmt.Insert.ConflictTarget != nil {
 					pos = stmt.Insert.ConflictTarget.Pos
+				} else if len(targets) > 0 && targets[0] != nil {
+					pos = targets[0].Pos
 				}
 				return sqlast.NewFeatureNotSupportedError(source, pos,
 					"ON CONFLICT target must be the declared primary key")
@@ -811,17 +833,17 @@ func (p *PreparedPlan) bindGlobalIndexCapture(
 		return ErrGlobalIndexMaintenanceUnsupported
 	}
 	firstProgram := &p.writeGlobalIndexes[0].program
-	primaryPath := firstProgram.metadata.LocatorPaths[firstProgram.primary]
-	if primaryPath == "" {
+	primaryPaths := firstProgram.primaryPaths()
+	if len(primaryPaths) == 0 {
 		return ErrGlobalIndexMaintenanceUnsupported
 	}
 	for i := range p.writeGlobalIndexes {
 		program := &p.writeGlobalIndexes[i].program
-		if program.metadata.LocatorPaths[program.primary] != primaryPath {
+		if !slices.Equal(program.primaryPaths(), primaryPaths) {
 			return &CatalogError{Reason: "READY global indexes disagree on the base primary path"}
 		}
 	}
-	bound.primaryPath = byteview.Bytes(primaryPath)
+	bound.primaryPath = encodePrimaryPathBytes(primaryPaths)
 	expected := make([]capturedPrimaryExpectation, 0, len(rows))
 	bound.globalIndexes = make(
 		[]boundGlobalIndexMutation, 0, len(rows)*len(p.writeGlobalIndexes)*2,

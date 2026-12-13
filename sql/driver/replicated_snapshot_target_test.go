@@ -78,7 +78,7 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 				t.Fatalf("read catalog: exists=%t err=%v", exists, err)
 			}
 			var decoded catalogFileVibe
-			if err = decodeCatalogJSON(raw, &decoded); err != nil || decoded.ReplicatedApply != nil || decoded.ReplicatedChildApply == nil || decoded.ReplicatedChildApply.identity() != reserved {
+			if err = decodeCatalogJSON(raw, &decoded); err != nil || decoded.ReplicatedApply != nil || decoded.ReplicatedChildApply == nil || !decoded.ReplicatedChildApply.identity().Equal(reserved) {
 				t.Fatalf("exact empty reservation not durable: %v", err)
 			}
 			wrong := reserved
@@ -186,7 +186,7 @@ func TestReplicatedSnapshotTargetPrepareColdOpenInstallReopen(t *testing.T) {
 		t.Fatalf("cold opener authorized apply: %v", applyErr)
 	}
 	stage, actualIdentity, err := target.OpenReplicatedSnapshotStage(base, manifest, nil, options, replicatedstate.SnapshotArtifactStageOptions{})
-	if err != nil || actualIdentity != reserved {
+	if err != nil || !actualIdentity.Equal(reserved) {
 		t.Fatalf("stage identity=%+v err=%v", actualIdentity, err)
 	}
 	var cursor []byte
@@ -217,7 +217,7 @@ func TestReplicatedSnapshotTargetPrepareColdOpenInstallReopen(t *testing.T) {
 	if err != nil || activation.Apply == nil {
 		t.Fatalf("activation: %v", err)
 	}
-	if got, identityErr := activation.Apply.Identity(); identityErr != nil || got != reserved {
+	if got, identityErr := activation.Apply.Identity(); identityErr != nil || !got.Equal(reserved) {
 		t.Fatalf("installed identity: %+v %v", got, identityErr)
 	}
 	if err = errors.Join(activation.Apply.Close(), stage.Close(), target.Close()); err != nil {
@@ -377,7 +377,7 @@ func TestReplicatedSnapshotTargetResumesCertifiedActivationCuts(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if activation.Apply == nil || activation.ApplyIdentity != identity {
+			if activation.Apply == nil || !activation.ApplyIdentity.Equal(identity) {
 				t.Fatal("recovery substituted apply identity")
 			}
 			if err = activation.Apply.Close(); err != nil {

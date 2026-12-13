@@ -1191,7 +1191,7 @@ func runFullControllerSplit(
 				ValidationDigest: sha256.Sum256([]byte("e2e-apply-validation")),
 				MaxSessions:      128, RetryWindow: 8,
 				Placement: sqldriver.ReplicatedPlacementProfile{
-					ShardKey: "/id",
+					ShardKeys: []string{"/id"},
 					Range:    rightIdent.Range,
 				},
 			},
@@ -2304,7 +2304,7 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 				Storage: "apply-1", CaptureStorage: "capture-1",
 				ValidationDigest: sha256.Sum256([]byte("e2e-apply-validation")),
 				MaxSessions:      128, RetryWindow: 8,
-				Placement: sqldriver.ReplicatedPlacementProfile{ShardKey: "/id", Range: rightIdent.Range},
+				Placement: sqldriver.ReplicatedPlacementProfile{ShardKeys: []string{"/id"}, Range: rightIdent.Range},
 			},
 			CertificateDigest: sha256.Sum256([]byte("e2e-cert")),
 		}},

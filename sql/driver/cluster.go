@@ -69,7 +69,7 @@ func (cr *clusterRouting) validateOpenedSchema(d *database) error {
 			continue
 		}
 		if err := validateShardKeyLocality(
-			table, binding.placement.Columns, meta.PrimaryKey,
+			table, binding.placement.Columns, tableMetaPrimaryKeys(meta),
 		); err != nil {
 			return err
 		}
@@ -93,7 +93,7 @@ func (cr *clusterRouting) validateOpenedSchema(d *database) error {
 // single table at CREATE TABLE time, before the table is persisted. It is a
 // no-op for an unplaced table and for a database opened without a cluster
 // configuration, so the default non-distributed CREATE TABLE path is unchanged.
-func (cr *clusterRouting) validatePlacementLocality(table, primaryKey string) error {
+func (cr *clusterRouting) validatePlacementLocality(table string, primaryKeys []string) error {
 	if cr == nil {
 		return nil
 	}
@@ -101,7 +101,7 @@ func (cr *clusterRouting) validatePlacementLocality(table, primaryKey string) er
 	if binding == nil {
 		return nil
 	}
-	return validateShardKeyLocality(table, binding.placement.Columns, primaryKey)
+	return validateShardKeyLocality(table, binding.placement.Columns, primaryKeys)
 }
 
 // validateUniqueIndexLocality rejects a local unique index that could admit the

@@ -249,7 +249,7 @@ func validRestoreTemplate(t restoreSchemaTemplate) bool {
 	if t.Format != 1 || t.Distribution == "" || t.Shard == "" || t.AllocationGeneration == 0 ||
 		t.BaseTable == "" || len(t.DDL) == 0 || t.Apply.MaxSessions == 0 ||
 		t.Apply.RetryWindow == 0 || t.Apply.MaxCollections == 0 ||
-		t.Apply.MaxDocuments == 0 || t.Apply.MaxBytes == 0 || t.Apply.ShardKey == "" {
+		t.Apply.MaxDocuments == 0 || t.Apply.MaxBytes == 0 || len(t.Apply.ShardKeys) == 0 {
 		return false
 	}
 	for index, ddl := range t.DDL {
@@ -404,7 +404,7 @@ func (f *restoreReplicaFactory) OpenReplica(
 		}
 		var applyIdentity sqldriver.ReplicatedApplyIdentity
 		database, applyIdentity, err = sqldriver.OpenReplicatedShardStoreWithApplyForSettlement(path, identity, options)
-		if err != nil || applyIdentity != receipt.Apply {
+		if err != nil || !applyIdentity.Equal(receipt.Apply) {
 			if database != nil {
 				_ = database.Close()
 			}
@@ -545,8 +545,8 @@ func restoreApplyOptions(in bootstrapApply) (sqldriver.ReplicatedApplyOptions, e
 		MaxSessions: in.MaxSessions, RetryWindow: in.RetryWindow,
 		TxnLimits: durable.TxnLimits{MaxCollections: in.MaxCollections, MaxDocuments: in.MaxDocuments, MaxBytes: in.MaxBytes},
 		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format:   sqldriver.ReplicatedPlacementProfileFormat,
-			ShardKey: in.ShardKey, TupleVersion: distribution.CurrentTupleVersion,
+			Format:    sqldriver.ReplicatedPlacementProfileFormat,
+			ShardKeys: append([]string(nil), in.ShardKeys...), TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		},

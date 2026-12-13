@@ -63,7 +63,7 @@ type rf3ManifestSplitChildApply struct {
 	RequestLedgerRangeEnd            [sha256.Size]byte
 	RequestLedgerRangeIdentity       [sha256.Size]byte
 	Format                           uint16
-	ShardKey                         string
+	ShardKeys                        []string
 	TupleVersion                     distribution.TupleVersion
 	MapperVersion                    distribution.MapperVersion
 }
@@ -406,11 +406,11 @@ func parseRF3ManifestSplitChildApply(node vibejson.Node) (rf3ManifestSplitChildA
 		return rf3ManifestSplitChildApply{}, errInvalidRF3Manifest
 	}
 	result.Format = uint16(format)
-	value, err = nextRF3Field(&fields, `"shard_key"`)
+	value, err = nextRF3Field(&fields, `"shard_keys"`)
 	if err != nil {
 		return result, err
 	}
-	if result.ShardKey, err = rf3ManifestString(value, maxRF3ManifestStringBytes); err != nil {
+	if result.ShardKeys, err = parseRF3ShardKeys(value); err != nil {
 		return result, err
 	}
 	value, err = nextRF3Field(&fields, `"tuple_version"`)
@@ -435,6 +435,27 @@ func parseRF3ManifestSplitChildApply(node vibejson.Node) (rf3ManifestSplitChildA
 		return rf3ManifestSplitChildApply{}, errInvalidRF3Manifest
 	}
 	return result, nil
+}
+
+func parseRF3ShardKeys(node vibejson.Node) ([]string, error) {
+	count, ok := node.ArrayLen()
+	if !ok || count < 1 || count > distribution.KeyspaceWidth {
+		return nil, errInvalidRF3Manifest
+	}
+	keys := make([]string, 0, count)
+	iter, _ := node.ArrayIter()
+	for range count {
+		elem, present := iter.Next()
+		if !present {
+			return nil, errInvalidRF3Manifest
+		}
+		key, err := rf3ManifestString(elem, maxRF3ManifestStringBytes)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, nil
 }
 
 func rf3ManifestCanonicalAbsolutePath(node vibejson.Node) (string, error) {

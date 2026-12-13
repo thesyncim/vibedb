@@ -874,23 +874,29 @@ func (c *conn) prepareContextMode(
 					} else {
 						t = c.db.tables[s.query.Collection()]
 					}
-					if t != nil && len(t.primaries) <= 1 {
+					if t != nil {
 						drivingPredicate := s.query.DrivingPredicate()
-						s.primaryRange = compilePrimaryRangeProgram(
-							drivingPredicate, t.meta.PrimaryKey,
-						)
-						s.pointPredicate = compilePrimaryPointPredicate(
-							drivingPredicate, t.meta.PrimaryKey,
-						)
-						s.pointPath, s.pointCandidate = primaryPredicateIdentity(
-							s.pointPredicate,
-						)
-						s.serialPointSafe = s.pointCandidate &&
-							serializableDirectRelationSelect(
-								tree.Select, s.query.Collection(),
+						if len(t.primaries) <= 1 {
+							s.primaryRange = compilePrimaryRangeProgram(
+								drivingPredicate, t.meta.PrimaryKey,
 							)
-						s.primaryPoint = s.pointCandidate &&
-							s.pointPath == t.meta.PrimaryKey
+							s.pointPredicate = compilePrimaryPointPredicate(
+								drivingPredicate, t.meta.PrimaryKey,
+							)
+							s.pointPath, s.pointCandidate = primaryPredicateIdentity(
+								s.pointPredicate,
+							)
+							s.serialPointSafe = s.pointCandidate &&
+								serializableDirectRelationSelect(
+									tree.Select, s.query.Collection(),
+								)
+							s.primaryPoint = s.pointCandidate &&
+								s.pointPath == t.meta.PrimaryKey
+						} else {
+							s.primaryRange = compileCompositePrimaryRangeProgram(
+								drivingPredicate, tableMetaPrimaryKeys(t.meta),
+							)
+						}
 					}
 					if tree.Kind == sqlast.KindSelect && tree.Select != nil {
 						s.hnswPlan = compileHNSWQueryPlan(src, tree.Select)

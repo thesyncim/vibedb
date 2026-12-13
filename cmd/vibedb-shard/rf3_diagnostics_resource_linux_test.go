@@ -73,7 +73,7 @@ func TestRF3DiagnosticRealApplyCurrentSchemaAndDynamicCoverage(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = current.Close(); _ = currentDB.Close() })
-	if base.Binding.Authority.SchemaGeneration != 2 || applyID == f.applies[0] {
+	if base.Binding.Authority.SchemaGeneration != 2 || applyID.Equal(f.applies[0]) {
 		t.Fatal("fixture did not recover the committed successor schema")
 	}
 	if _, err := source.ResourceStats(); !errors.Is(err, sqldriver.ErrReplicatedApplyClosed) {

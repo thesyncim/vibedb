@@ -52,7 +52,7 @@ func testRF3DynamicTemplateFixture(t *testing.T) rf3DynamicTemplateFixture {
 			Options: raftstore.Options{MaxFileBytes: 256 << 20, MaxRecordBytes: 16 << 20, MaxRecords: 4096, MaxEntries: 4096, MaxLiveBytes: 128 << 20}},
 		Apply: rf3ManifestSplitChildApply{
 			MaxSessions: 32, RetryWindow: 8, TxnLimits: limits, Format: sqldriver.ReplicatedPlacementProfileFormat,
-			ShardKey: "/id", TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
+			ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		},
 		ReplicaSetVersion: 1, MemberCount: 3,
 	}
@@ -86,7 +86,7 @@ func testRF3DynamicTemplateFixture(t *testing.T) rf3DynamicTemplateFixture {
 		}
 		sqlIdentity, err := sqldriver.NewReplicatedChildShardStoreIdentity(sqldriver.ShardStoreIdentity{
 			Distribution: "orders", Shard: "child", AllocationGeneration: 8, LogID: [16]byte{byte(60 + index)},
-		}, binding, "docs", strings.Repeat(number, 64), "/id", sqldriver.ReplicatedShardStoreLimits{
+		}, binding, "docs", strings.Repeat(number, 64), []string{"/id"}, sqldriver.ReplicatedShardStoreLimits{
 			MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20, MaxBatchDocuments: replicatedstate.MaxDistinctMutations,
 			MaxBatchBytes: replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*replication.MaxMutationKeyBytes,
 		})
@@ -96,7 +96,7 @@ func testRF3DynamicTemplateFixture(t *testing.T) rf3DynamicTemplateFixture {
 		applyIdentity, err := sqldriver.NewReplicatedChildApplyIdentity(sqlIdentity, strings.Repeat("a"+number, 32), strings.Repeat("b"+number, 32), sqldriver.ReplicatedApplyOptions{
 			MaxSessions: registry.Apply.MaxSessions, RetryWindow: registry.Apply.RetryWindow, TxnLimits: limits,
 			Placement: sqldriver.ReplicatedPlacementProfile{
-				Format: registry.Apply.Format, ShardKey: registry.Apply.ShardKey, Range: descriptor.Range,
+				Format: registry.Apply.Format, ShardKeys: registry.Apply.ShardKeys, Range: descriptor.Range,
 				TupleVersion: registry.Apply.TupleVersion, MapperVersion: registry.Apply.MapperVersion,
 			},
 		})

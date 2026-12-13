@@ -471,7 +471,7 @@ func cloneShardRequest(request *ShardRequest) *ShardRequest {
 	clone.AccessScopes = slices.Clone(request.AccessScopes)
 	clone.GlobalIndexLookup.Relation = slices.Clone(request.GlobalIndexLookup.Relation)
 	clone.GlobalIndexLookup.KeyTuples = cloneByteMatrix(request.GlobalIndexLookup.KeyTuples)
-	clone.PrimaryKeyRead.PrimaryPath = slices.Clone(request.PrimaryKeyRead.PrimaryPath)
+	clone.PrimaryKeyRead.PrimaryPaths = cloneByteMatrix(request.PrimaryKeyRead.PrimaryPaths)
 	clone.PrimaryKeyRead.Keys = cloneByteMatrix(request.PrimaryKeyRead.Keys)
 	clone.DocumentScan.Relation = slices.Clone(request.DocumentScan.Relation)
 	clone.DocumentScan.After = slices.Clone(request.DocumentScan.After)

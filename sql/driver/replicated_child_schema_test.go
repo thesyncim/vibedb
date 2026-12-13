@@ -15,7 +15,7 @@ func childSchemaIdentity(t *testing.T, localIndex, globalIndex bool) (Replicated
 	identity, err := NewReplicatedChildShardStoreIdentity(ShardStoreIdentity{
 		Distribution: distribution.DistributionName(binding.Distribution), Shard: distribution.ShardID(binding.Shard),
 		AllocationGeneration: distribution.ShardAllocationGeneration(binding.AllocationGeneration), LogID: [16]byte{71},
-	}, binding, "docs", strings.Repeat("a1", 32), "/id", ReplicatedShardStoreLimits{
+	}, binding, "docs", strings.Repeat("a1", 32), []string{"/id"}, ReplicatedShardStoreLimits{
 		MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20, MaxBatchDocuments: replicatedMaxDistinctMutations, MaxBatchBytes: replicatedMaxBatchBytes,
 	})
 	if err != nil {
@@ -163,7 +163,7 @@ func TestReplicatedChildSchemaReplaysTinIndex(t *testing.T) {
 		identity, err := NewReplicatedChildShardStoreIdentity(ShardStoreIdentity{
 			Distribution: distribution.DistributionName(binding.Distribution), Shard: distribution.ShardID(binding.Shard),
 			AllocationGeneration: distribution.ShardAllocationGeneration(binding.AllocationGeneration), LogID: [16]byte{71},
-		}, binding, "docs", strings.Repeat("a1", 32), "/id", ReplicatedShardStoreLimits{
+		}, binding, "docs", strings.Repeat("a1", 32), []string{"/id"}, ReplicatedShardStoreLimits{
 			MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20, MaxBatchDocuments: replicatedMaxDistinctMutations, MaxBatchBytes: replicatedMaxBatchBytes,
 		})
 		if err != nil {

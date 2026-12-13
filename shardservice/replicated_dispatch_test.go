@@ -57,7 +57,7 @@ func TestRequestFrameBytesMatchesEveryOptionalRequestEnvelope(t *testing.T) {
 		}},
 		{name: "primary keys", mutate: func(request *ShardRequest) {
 			request.PrimaryKeyRead = PrimaryKeyReadRequest{
-				PrimaryPath: []byte("id"), Keys: [][]byte{{1}, {2}},
+				PrimaryPaths: [][]byte{[]byte("id")}, Keys: [][]byte{{1}, {2}},
 			}
 		}},
 		{name: "mutation capture", mutate: func(request *ShardRequest) {

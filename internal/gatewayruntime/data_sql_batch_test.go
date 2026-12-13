@@ -173,7 +173,7 @@ func newSQLBatchWireFixture(
 			relation = replication.RelationID(pointIndex + 1)
 		}
 		profiles = append(profiles, gateway.ReplicatedTableProfile{
-			Table: table, Relation: relation, PrimaryKey: "/id", SchemaGeneration: 8,
+			Table: table, Relation: relation, PrimaryKeys: []string{"/id"}, SchemaGeneration: 8,
 			LogicalSchemaDigest: replication.Digest{0x19}, MaxKeyBytes: 256,
 			MaxDocumentBytes: 1 << 20,
 		})

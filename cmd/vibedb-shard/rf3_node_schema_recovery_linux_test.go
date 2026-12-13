@@ -102,7 +102,7 @@ func TestRF3NodeSchemaStartupCommitBoundary(t *testing.T) {
 						t.Fatal("target kept source validation profile")
 					}
 				} else {
-					if !base.Equal(f.bases[0]) || id != f.applies[0] {
+					if !base.Equal(f.bases[0]) || !id.Equal(f.applies[0]) {
 						t.Fatal("uncommitted source identity changed")
 					}
 					if _, published, err := sqldriver.ObservePublishedReplicatedSchemaTransition(f.paths[0]); err != nil || published {

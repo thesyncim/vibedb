@@ -64,13 +64,13 @@ func (d *Database) reserveReplicatedChildApply(
 		core.replicatedSeedPending = true
 	}
 	if core.catalog.ReplicatedApply != nil {
-		if core.catalog.ReplicatedApply.identity() == reserved {
+		if core.catalog.ReplicatedApply.identity().Equal(reserved) {
 			return core.settleCatalogLocked()
 		}
 		return ErrReplicatedApplyMismatch
 	}
 	if current := core.catalog.ReplicatedChildApply; current != nil {
-		if current.identity() == reserved {
+		if current.identity().Equal(reserved) {
 			return core.settleCatalogLocked()
 		}
 		return ErrReplicatedApplyMismatch

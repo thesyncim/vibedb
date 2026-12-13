@@ -51,20 +51,23 @@ func devTableIndexID(placementOrdinal uint64, declaration int) uint64 {
 	return (placementOrdinal+1)<<32 | uint64(declaration+1)
 }
 
-func devTableRelationSQL(index devTableGlobalIndex) sqldriver.ReplicatedGlobalIndexRelation {
+func devTableRelationSQL(index devTableGlobalIndex, locatorCount int) sqldriver.ReplicatedGlobalIndexRelation {
+	if locatorCount < 1 {
+		locatorCount = 1
+	}
 	return sqldriver.ReplicatedGlobalIndexRelation{Table: index.Relation, IndexID: index.IndexID, Incarnation: 1,
-		LocatorCount: 1, Unique: index.Unique, KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: uint8(len(index.Paths)),
+		LocatorCount: uint8(locatorCount), Unique: index.Unique, KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: uint8(len(index.Paths)),
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		BucketBits: distribution.DefaultVirtualBucketBits}
 }
 
-func (schema devTableSchema) globalRelations() []sqldriver.ReplicatedGlobalIndexRelation {
+func (schema devTableSchema) globalRelations(locatorCount int) []sqldriver.ReplicatedGlobalIndexRelation {
 	if len(schema.globals) == 0 {
 		return nil
 	}
 	relations := make([]sqldriver.ReplicatedGlobalIndexRelation, len(schema.globals))
 	for i, index := range schema.globals {
-		relations[i] = devTableRelationSQL(index)
+		relations[i] = devTableRelationSQL(index, locatorCount)
 		relations[i].Relation = uint16(i + 2)
 	}
 	return relations
@@ -86,7 +89,7 @@ func (schema devTableSchema) indexDescriptors(table devTableProvision) []gateway
 		}
 		descriptors = append(descriptors, gateway.IndexDescriptor{IndexID: global.IndexID, Incarnation: 1,
 			Table: table.Table, Name: global.Name, Relation: global.Relation, Paths: slices.Clone(global.Paths),
-			LocatorPaths: []string{table.PrimaryKey}, PrimaryPath: table.PrimaryKey, Flags: flags, Lifecycle: gateway.IndexReady})
+			LocatorPaths: slices.Clone(table.PrimaryKeys), PrimaryPaths: slices.Clone(table.PrimaryKeys), Flags: flags, Lifecycle: gateway.IndexReady})
 	}
 	return descriptors
 }
@@ -115,11 +118,11 @@ func validDevTableIdentifier(name string) bool {
 }
 
 // parseDevTableDDL is the live /create-table grammar: exactly one CREATE
-// TABLE with one primary key and no index. Creation-time indexes exist only
-// through --table-schema; a live caller cannot widen its schema.
-func parseDevTableDDL(source string) (string, string, error) {
+// TABLE with 1..4 ordered primary key columns and no index. Creation-time
+// indexes exist only through --table-schema; a live caller cannot widen its schema.
+func parseDevTableDDL(source string) (string, []string, error) {
 	table, err := declareDevTable(source, nil, nil)
-	return table.Table, table.PrimaryKey, err
+	return table.Table, table.PrimaryKeys, err
 }
 
 // declareDevTableSchema accepts one CREATE TABLE followed by zero or more
@@ -142,14 +145,21 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 			return devTableProvision{}, fmt.Errorf("%w: %w", errDevCluster, err)
 		}
 	}
-	if err != nil || tree.CreateTable == nil || tree.CreateTable.IfNotExists || len(tree.CreateTable.PrimaryKey) != 1 {
-		return devTableProvision{}, fmt.Errorf("%w: one CREATE TABLE with one primary key is required", errDevCluster)
+	if err != nil || tree.CreateTable == nil || tree.CreateTable.IfNotExists ||
+		len(tree.CreateTable.PrimaryKey) < 1 || len(tree.CreateTable.PrimaryKey) > distribution.KeyspaceWidth {
+		return devTableProvision{}, fmt.Errorf("%w: one CREATE TABLE with 1 to 4 primary key columns is required", errDevCluster)
 	}
 	name := tree.CreateTable.Table
 	if name == devDataTable || name == devLedgerTable || name == gateway.ReplicatedCatalogTable || !validDevTableIdentifier(name) {
 		return devTableProvision{}, errDevCluster
 	}
-	primaryKey := string(tree.CreateTable.PrimaryKey[0].AppendPointer(nil))
+	primaryKeys := make([]string, len(tree.CreateTable.PrimaryKey))
+	for i, pkPath := range tree.CreateTable.PrimaryKey {
+		if pkPath == nil {
+			return devTableProvision{}, fmt.Errorf("%w: invalid primary key column", errDevCluster)
+		}
+		primaryKeys[i] = string(pkPath.AppendPointer(nil))
+	}
 	effectiveIndexes := slices.Clone(indexes)
 	effectiveCreateTable := createTable
 
@@ -160,7 +170,7 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 	var uniquePathSets [][]string
 	seenUniqueSet := make(map[string]bool)
 	addUniqueSet := func(ptrs []string) {
-		if len(ptrs) == 0 || (len(ptrs) == 1 && ptrs[0] == primaryKey) {
+		if len(ptrs) == 0 || slices.Equal(ptrs, primaryKeys) {
 			return
 		}
 		key := strings.Join(ptrs, "\x00")
@@ -254,7 +264,7 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 		}
 	}
 
-	table := devTableProvision{Table: name, PrimaryKey: primaryKey,
+	table := devTableProvision{Table: name, PrimaryKeys: primaryKeys,
 		CreateTable: effectiveCreateTable, Indexes: effectiveIndexes}
 	declared := make(map[string]bool, len(effectiveIndexes))
 	for _, source := range effectiveIndexes {
@@ -336,7 +346,7 @@ func devTableSchemaOf(table devTableProvision) (devTableSchema, error) {
 				return devTableSchema{}, fmt.Errorf("%w: global index %q repeats column %q", errDevCluster, index.Name, strings.TrimPrefix(p, "/"))
 			}
 		}
-		if len(paths) == 1 && paths[0] == table.PrimaryKey {
+		if slices.Equal(paths, table.PrimaryKeys) {
 			return devTableSchema{}, fmt.Errorf("%w: global index %q repeats the primary key", errDevCluster, index.Name)
 		}
 		relation := table.Table + "__" + index.Name
@@ -356,8 +366,8 @@ func devTableSchemaOf(table devTableProvision) (devTableSchema, error) {
 	for _, global := range schema.globals {
 		schema.statements = append(schema.statements, "CREATE TABLE "+global.Relation+" (PRIMARY KEY (key))")
 	}
-	if err := sqldriver.ValidateReplicatedChildSchemaDefinition(table.Table, table.PrimaryKey, table.CreateTable,
-		schema.statements, schema.globalRelations()); err != nil {
+	if err := sqldriver.ValidateReplicatedChildSchemaDefinition(table.Table, table.PrimaryKeys, table.CreateTable,
+		schema.statements, schema.globalRelations(len(table.PrimaryKeys))); err != nil {
 		return devTableSchema{}, err
 	}
 	return schema, nil

@@ -1059,7 +1059,7 @@ func (runtime *Runtime) InstallSQLGeneration(
 		return errors.Join(ErrSchemaGenerationSwap, err)
 	}
 	actualApply, err := apply.Identity()
-	if err != nil || actualApply != expectedApply {
+	if err != nil || !actualApply.Equal(expectedApply) {
 		return errors.Join(ErrSchemaGenerationSwap, err)
 	}
 	manifest, err := apply.RangeSplitRelationManifestDigest()

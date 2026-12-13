@@ -46,7 +46,7 @@ func TestGatewayHotSplitFactoryFreezesPortableAndReplicaLocalIdentity(t *testing
 	if !ok || descriptor.Retained {
 		t.Fatalf("child=%+v ok=%t", descriptor, ok)
 	}
-	partitioner, err := rangesplit.NewPartitioner(split, profile.Table, []string{profile.PrimaryKey}, distribution.DefaultVirtualBucketBits)
+	partitioner, err := rangesplit.NewPartitioner(split, profile.Table, profile.PrimaryKeys, distribution.DefaultVirtualBucketBits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -467,7 +467,7 @@ func gatewaySplitSourceFixture(t testing.TB, source gateway.ReplicatedShardDescr
 	entry := gatewaySplitSource{Group: source.Group, SchemaGeneration: profile.SchemaGeneration,
 		RelationManifestDigest: source.Command.RelationManifestDigest, Table: profile.Table, Template: gatewaySplitTemplateFixture()}
 	entry.SQL = gatewaySplitSourceSQLFixture(t, source, profile)
-	entry.Placement = sqldriver.ReplicatedPlacementProfile{Format: entry.Template.Format, ShardKey: entry.Template.ShardKey,
+	entry.Placement = sqldriver.ReplicatedPlacementProfile{Format: entry.Template.Format, ShardKeys: entry.Template.ShardKeys,
 		TupleVersion: distribution.TupleVersion(entry.Template.TupleVersion), MapperVersion: distribution.MapperVersion(entry.Template.MapperVersion),
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}
 	logical, err := sqldriver.ReplicatedRelationManifestDigest(entry.SQL)
@@ -492,7 +492,7 @@ func gatewaySplitSourceSQLFixture(t testing.TB, source gateway.ReplicatedShardDe
 			RoutingVersion: source.Command.RoutingVersion, RouteGeneration: source.Command.RouteGeneration}}
 	template := gatewaySplitTemplateFixture()
 	base, err := sqldriver.NewReplicatedChildShardStoreIdentity(sqldriver.ShardStoreIdentity{Distribution: source.Distribution, Shard: source.Shard,
-		AllocationGeneration: source.AllocationGeneration, LogID: [16]byte{0x81}}, binding, profile.Table, strings.Repeat("91", 32), profile.PrimaryKey,
+		AllocationGeneration: source.AllocationGeneration, LogID: [16]byte{0x81}}, binding, profile.Table, strings.Repeat("91", 32), profile.PrimaryKeys,
 		sqldriver.ReplicatedShardStoreLimits{MaxKeyBytes: int(profile.MaxKeyBytes), MaxDocumentBytes: int(profile.MaxDocumentBytes),
 			MaxBatchDocuments: template.MaxBatchDocuments, MaxBatchBytes: template.MaxBatchBytes})
 	if err != nil {
@@ -505,7 +505,7 @@ func gatewaySplitSourceDigestFixture(t testing.TB, source gateway.ReplicatedShar
 	t.Helper()
 	template := gatewaySplitTemplateFixture()
 	digest, err := sqldriver.ReplicatedSchemaManifest(gatewaySplitSourceSQLFixture(t, source, profile),
-		sqldriver.ReplicatedPlacementProfile{Format: template.Format, ShardKey: template.ShardKey,
+		sqldriver.ReplicatedPlacementProfile{Format: template.Format, ShardKeys: template.ShardKeys,
 			TupleVersion: distribution.TupleVersion(template.TupleVersion), MapperVersion: distribution.MapperVersion(template.MapperVersion),
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}, nil)
 	if err != nil {
@@ -544,7 +544,7 @@ func gatewayHotSplitFactoryFixture(
 		ForwardingRuleDigest: replication.Digest{0x63}, Replicas: replicas,
 	}
 	profile := gateway.ReplicatedTableProfile{
-		Table: "messages", Relation: 1, PrimaryKey: "/id", SchemaGeneration: 1,
+		Table: "messages", Relation: 1, PrimaryKeys: []string{"/id"}, SchemaGeneration: 1,
 		LogicalSchemaDigest: replication.Digest{0x51}, MaxKeyBytes: 256,
 		MaxDocumentBytes: 4 << 20,
 	}

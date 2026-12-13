@@ -5,6 +5,7 @@ package gatewayruntime
 import (
 	"errors"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -55,8 +56,8 @@ func TestDurableRF3FixturePreparedProfilesPreflight(t *testing.T) {
 			}
 			segments := statement.CreateTable.PrimaryKey[0].Segments
 			if len(segments) != 1 || segments[0].IsIndex ||
-				options.Apply.Placement.ShardKey != "/"+segments[0].Key {
-				t.Fatalf("schema primary=%+v placement=%q", segments, options.Apply.Placement.ShardKey)
+				len(options.Apply.Placement.ShardKeys) != 1 || options.Apply.Placement.ShardKeys[0] != "/"+segments[0].Key {
+				t.Fatalf("schema primary=%+v placement=%q", segments, options.Apply.Placement.ShardKeys)
 			}
 			if len(options.SeedDocuments) != 0 {
 				t.Fatal("replicated bundle must be unmaterialized; seed through shipped gateway")
@@ -83,9 +84,9 @@ func TestDurableRF3FixturePreparedProfilesPreflight(t *testing.T) {
 					t.Fatal(err)
 				}
 			}()
-			if prepared.Base.UserPrimaryKey != options.Apply.Placement.ShardKey {
-				t.Fatalf("prepared primary key=%q placement=%q", prepared.Base.UserPrimaryKey,
-					options.Apply.Placement.ShardKey)
+			if !slices.Equal(prepared.Base.UserPrimaryKeys, options.Apply.Placement.ShardKeys) {
+				t.Fatalf("prepared primary key=%q placement=%q", prepared.Base.UserPrimaryKeys,
+					options.Apply.Placement.ShardKeys)
 			}
 			if len(prepared.Base.Relations) != 1+len(options.GlobalIndexes) {
 				t.Fatalf("prepared relations=%d want=%d", len(prepared.Base.Relations), 1+len(options.GlobalIndexes))

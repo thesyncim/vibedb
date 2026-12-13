@@ -93,15 +93,15 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 	idxProfile := profile
 	idxProfile.Table = "messages__uq_email"
 	idxProfile.Relation = 2
-	idxProfile.PrimaryKey = "/email"
+	idxProfile.PrimaryKeys = []string{"/email"}
 	ordersProfile := profile
 	ordersProfile.Table = "orders"
 	ordersProfile.Relation = 1
-	ordersProfile.PrimaryKey = "/id"
+	ordersProfile.PrimaryKeys = []string{"/id"}
 
 	indexes := []IndexDescriptor{
 		{IndexID: 10, Incarnation: 1, Table: "messages", Name: "by_tag", Paths: []string{"/tag"}, Flags: IndexLocal, Lifecycle: IndexReady},
-		{IndexID: 11, Incarnation: 1, Table: "messages", Name: "uq_email", Relation: "messages__uq_email", Paths: []string{"/email"}, LocatorPaths: []string{"/id"}, PrimaryPath: "/id", Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady},
+		{IndexID: 11, Incarnation: 1, Table: "messages", Name: "uq_email", Relation: "messages__uq_email", Paths: []string{"/email"}, LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"}, Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady},
 	}
 	stats := []TableStatistics{{
 		Table:    "messages",
@@ -352,7 +352,7 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 		if err != nil || noOp {
 			t.Fatalf("DROP COLUMN legacy: noOp=%t err=%v", noOp, err)
 		}
-		info, ok := declaredTableInfoFromDeclarations(decls, "messages", "/id")
+		info, ok := declaredTableInfoFromDeclarations(decls, "messages", []string{"/id"})
 		if !ok {
 			t.Fatal("declaredTableInfoFromDeclarations failed")
 		}
@@ -439,7 +439,7 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 		if err != nil || noOp {
 			t.Fatalf("legacy TEXT -> INTEGER: noOp=%t err=%v", noOp, err)
 		}
-		info, ok := declaredTableInfoFromDeclarations(decls, "messages", "/id")
+		info, ok := declaredTableInfoFromDeclarations(decls, "messages", []string{"/id"})
 		if !ok {
 			t.Fatal("declaredTableInfoFromDeclarations failed")
 		}
@@ -534,7 +534,7 @@ func startLiveRF3AlterShardGroup(
 		TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 2048, MaxBytes: 64 << 20},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format:        sqldriver.ReplicatedPlacementProfileFormat,
-			ShardKey:      "/id",
+			ShardKeys:     []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         keyRange,
@@ -1037,7 +1037,7 @@ func startLiveRF3AlterShardGroup(
 	g.profile = ReplicatedTableProfile{
 		Table:               g.replicas[0].base.UserTable,
 		Relation:            1,
-		PrimaryKey:          g.replicas[0].base.UserPrimaryKey,
+		PrimaryKeys:         g.replicas[0].base.UserPrimaryKeys,
 		SchemaGeneration:    auth0.SchemaGeneration,
 		LogicalSchemaDigest: logicalDigest,
 		MaxKeyBytes:         uint16(g.replicas[0].base.UserLimits.MaxKeyBytes),
@@ -1657,9 +1657,9 @@ func (c *liveRF3AlterCluster) executeDDL(ctx context.Context, _ serviceauthz.Aut
 				return snapErr
 			}
 			nextApply, gotApplyID, appErr := verified[m].OpenActivatedApply(nextDB, targetBase, bootstrap, rep.applyOpts)
-			if appErr != nil || gotApplyID != targetApply {
+			if appErr != nil || !gotApplyID.Equal(targetApply) {
 				_ = nextDB.Close()
-				return fmt.Errorf("OpenActivatedApply %s/%d: match=%t err=%v", g.shard, rep.memberID, gotApplyID == targetApply, appErr)
+				return fmt.Errorf("OpenActivatedApply %s/%d: match=%t err=%v", g.shard, rep.memberID, gotApplyID.Equal(targetApply), appErr)
 			}
 			if instErr := rep.owner.InstallSchemaGeneration(ctx, g.group, nextDB, nextApply, targetBase, targetApply); instErr != nil {
 				_ = nextApply.Close()

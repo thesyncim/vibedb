@@ -471,7 +471,7 @@ func gatewayHotShardSnapshotForLogical(t testing.TB, fixture gatewayHotShardLive
 		Replicas:            replicas, EnrolledTarget: &target,
 	}
 	profile := gateway.ReplicatedTableProfile{Table: gateway.ReplicatedCatalogTable,
-		Relation: 1, PrimaryKey: gateway.ReplicatedCatalogPrimaryKey,
+		Relation: 1, PrimaryKeys: []string{gateway.ReplicatedCatalogPrimaryKey},
 		SchemaGeneration:    command.SchemaGeneration,
 		LogicalSchemaDigest: replication.Digest(logical),
 		MaxKeyBytes:         256, MaxDocumentBytes: 4 << 20}

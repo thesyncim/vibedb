@@ -378,7 +378,7 @@ func TestValidateShardKeyLocality(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := validateShardKeyLocality("t", c.shardColumns, c.primaryKey)
+			err := validateShardKeyLocality("t", c.shardColumns, []string{c.primaryKey})
 			if c.wantErr {
 				if !errors.Is(err, ErrShardKeyNotLocal) {
 					t.Fatalf("err = %v, want ErrShardKeyNotLocal", err)

@@ -289,7 +289,7 @@ func TestReplicatedSchemaLineageRepeatedDDLAndRestart(t *testing.T) {
 			}
 			// The original external files remain byte-identical across all DDL.
 			retained, retainedApply, found, err := RetainedReplicatedSchemaLineageIdentity(path, original, originalApply)
-			if err != nil || !found || !retained.Equal(base) || retainedApply != applyID {
+			if err != nil || !found || !retained.Equal(base) || !retainedApply.Equal(applyID) {
 				t.Fatalf("retained identity after step %d: %v", step, err)
 			}
 			foreign := original.Clone()

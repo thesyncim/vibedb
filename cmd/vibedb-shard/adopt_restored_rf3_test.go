@@ -234,7 +234,7 @@ func TestAdoptRestoredRF3MultiRelationBundleLazyCapture(t *testing.T) {
 
 	baseApply := prepareRF3Apply{
 		MaxSessions: 32, RetryWindow: 8, MaxCollections: 16,
-		MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKey: "/id",
+		MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKeys: []string{"/id"},
 	}
 	schemas := [2]adoptTestRestoreSchema{
 		{
@@ -402,20 +402,20 @@ func TestAdoptRestoredRF3MultiRelationBundleLazyCapture(t *testing.T) {
 			}}
 		}
 		profiles = append(profiles, gateway.ReplicatedTableProfile{
-			Table: schema.BaseTable, Relation: 1, PrimaryKey: "/id",
+			Table: schema.BaseTable, Relation: 1, PrimaryKeys: []string{"/id"},
 			SchemaGeneration: authority.SchemaGeneration, LogicalSchemaDigest: logicalDigests[ord],
 			MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20,
 		})
 		for _, g := range schema.GlobalIndexes {
 			profiles = append(profiles, gateway.ReplicatedTableProfile{
-				Table: g.Table, Relation: replication.RelationID(g.Relation), PrimaryKey: "/email",
+				Table: g.Table, Relation: replication.RelationID(g.Relation), PrimaryKeys: []string{"/email"},
 				SchemaGeneration: authority.SchemaGeneration, LogicalSchemaDigest: logicalDigests[ord],
 				MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20,
 			})
 			indexes = append(indexes, gateway.IndexDescriptor{
 				IndexID: g.IndexID, Incarnation: g.Incarnation, Table: schema.BaseTable,
 				Name: "by_email_global", Relation: g.Table,
-				Paths: []string{"/email"}, LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+				Paths: []string{"/email"}, LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
 				Flags: gateway.IndexGlobal | gateway.IndexOrdered | gateway.IndexUnique, Lifecycle: gateway.IndexReady,
 			})
 		}

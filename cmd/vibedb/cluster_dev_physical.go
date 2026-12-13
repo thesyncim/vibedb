@@ -337,10 +337,10 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 			for memberIndex := range storageNodes {
 				sharedMembers[memberIndex] = devPrepareMember{MemberID: uint64(memberIndex + 1), NodeID: devIDString(storageNodes[memberIndex][:]), PeerAddress: ports[1+memberIndex*6]}
 			}
-			apply := devPrepareApplyProfile(role.shardKey, replication.Digest{})
+			apply := devPrepareApplyProfile([]string{role.shardKey}, replication.Digest{})
 			if role.requestLedger {
 				ledgerGroup := raftmember.GroupKey{ClusterID: clusterID, ClusterIncarnation: clusterIncarnation, TopologyRecoveryEpoch: 1, ShardIncarnation: role.shardIncarnation, GroupID: role.groupID}
-				apply = devPrepareApplyProfile(role.shardKey, deriveDevLedgerHomeIdentity(ledgerGroup))
+				apply = devPrepareApplyProfile([]string{role.shardKey}, deriveDevLedgerHomeIdentity(ledgerGroup))
 			}
 			prep := devPrepareManifest{
 				Root: groupRoot, Distribution: role.distribution, Shard: role.shard, ClusterID: devIDString(clusterID[:]), ClusterIncarnation: devIDString(clusterIncarnation[:]),

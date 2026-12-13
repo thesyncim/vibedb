@@ -252,6 +252,9 @@ func (c *Collection) appendPrimaryLeafValue(
 	bounds storeio.CommonPrimaryLeafBounds,
 	admission ReadAdmission,
 ) ([]byte, bool, error) {
+	if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafColumnar {
+		return c.appendColumnarLeafValue(dst, lease, storeID, bucket, keyBytes, admission)
+	}
 	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
 		lease.Header(), lease.Payload(), storeID, bucket,
 	)
@@ -342,6 +345,9 @@ func primaryLeafContains(
 	key []byte,
 	bounds storeio.CommonPrimaryLeafBounds,
 ) (bool, error) {
+	if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafColumnar {
+		return columnarLeafContains(lease, storeID, bucket, key)
+	}
 	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
 		lease.Header(), lease.Payload(), storeID, bucket,
 	)

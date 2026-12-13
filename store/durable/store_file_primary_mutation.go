@@ -2574,53 +2574,61 @@ func (c *Collection) materializePrimaryParentsOnceLocked() (err error) {
 				return allocateErr
 			}
 			header.Generation = generation
-			payload, initErr := storeio.InitPage(
-				page.Bytes(), header,
-			)
-			if initErr == nil {
-				copy(payload, lease.Payload())
-				// A leaf carrying a volatile overflow head must have its chain minted
-				// durable in this checkpoint transaction and its head patched to the
-				// durable one in place before the leaf seals; a head the base already
-				// made durable is carried forward untouched. Reading the volatile chain
-				// resolves against the visible bounds it was minted under.
-				view := storeio.AdmittedCommonPrimaryLeaf(
-					lease.Page(), c.storeID, pending.leafRoute.Bucket,
-					c.primaryLeafBounds(visible),
+			var initErr error
+			if storeio.PrimaryLeafClassPayload(lease.Payload()) == storeio.CommonPrimaryLeafColumnar {
+				initErr = storeio.RestampColumnarPrimaryLeafPage(
+					page.Bytes(), lease.Page(), generation, pending.leafRoute.Bucket,
 				)
-				if view.HasOverflowRows() {
-					initErr = view.RewriteOverflowRefs(
-						payload, func(head storeio.PageRef) (storeio.PageRef, error) {
-							if head.Offset < base.fileEnd {
-								return head, nil
-							}
-							resolved, rErr := c.appendPrimaryOverflowValue(
-								c.overflowValueScratch[:0], head,
-								c.primaryLeafBounds(visible),
-							)
-							if rErr != nil {
-								return storeio.PageRef{}, rErr
-							}
-							c.overflowValueScratch = resolved
-							// The volatile chain is now superseded by the durable one
-							// minted below; record its extents so their memory-only frames
-							// drop once this checkpoint publishes.
-							extents, cErr := c.collectPrimaryOverflowExtents(
-								c.primaryCheckpointVolatileOverflow, head,
-								c.primaryLeafBounds(visible),
-							)
-							if cErr != nil {
-								return storeio.PageRef{}, cErr
-							}
-							c.primaryCheckpointVolatileOverflow = extents
-							return c.stagePrimaryOverflowChain(
-								tx, resolved, generation,
-							)
-						},
-					)
-				}
+			} else {
+				var payload []byte
+				payload, initErr = storeio.InitPage(
+					page.Bytes(), header,
+				)
 				if initErr == nil {
-					_, initErr = storeio.SealPage(page.Bytes())
+					copy(payload, lease.Payload())
+					// A leaf carrying a volatile overflow head must have its chain minted
+					// durable in this checkpoint transaction and its head patched to the
+					// durable one in place before the leaf seals; a head the base already
+					// made durable is carried forward untouched. Reading the volatile chain
+					// resolves against the visible bounds it was minted under.
+					view := storeio.AdmittedCommonPrimaryLeaf(
+						lease.Page(), c.storeID, pending.leafRoute.Bucket,
+						c.primaryLeafBounds(visible),
+					)
+					if view.HasOverflowRows() {
+						initErr = view.RewriteOverflowRefs(
+							payload, func(head storeio.PageRef) (storeio.PageRef, error) {
+								if head.Offset < base.fileEnd {
+									return head, nil
+								}
+								resolved, rErr := c.appendPrimaryOverflowValue(
+									c.overflowValueScratch[:0], head,
+									c.primaryLeafBounds(visible),
+								)
+								if rErr != nil {
+									return storeio.PageRef{}, rErr
+								}
+								c.overflowValueScratch = resolved
+								// The volatile chain is now superseded by the durable one
+								// minted below; record its extents so their memory-only frames
+								// drop once this checkpoint publishes.
+								extents, cErr := c.collectPrimaryOverflowExtents(
+									c.primaryCheckpointVolatileOverflow, head,
+									c.primaryLeafBounds(visible),
+								)
+								if cErr != nil {
+									return storeio.PageRef{}, cErr
+								}
+								c.primaryCheckpointVolatileOverflow = extents
+								return c.stagePrimaryOverflowChain(
+									tx, resolved, generation,
+								)
+							},
+						)
+					}
+					if initErr == nil {
+						_, initErr = storeio.SealPage(page.Bytes())
+					}
 				}
 			}
 			lease.Release()

@@ -146,7 +146,7 @@ func setupOnlineUniqueIndexTestCluster(
 		IndexID: 91, Incarnation: 1, Table: "messages", Name: "by_n",
 		Relation: "messages_by_n", Paths: []string{"/n"},
 		LocatorPaths: []string{"/tenant_id"},
-		PrimaryPath:  "/tenant_id",
+		PrimaryPaths: []string{"/tenant_id"},
 		Flags:        IndexGlobal | IndexUnique | IndexOrdered,
 		Lifecycle:    IndexBuilding,
 	}
@@ -408,7 +408,7 @@ func TestOnlineCreateUniqueIndexPlanLifecycleAndDropGlobalIndex(t *testing.T) {
 			MaxSessions: 96, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
 			Placement: sqldriver.ReplicatedPlacementProfile{
-				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: "/id",
+				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: shard.Range,
 			},
@@ -426,7 +426,7 @@ func TestOnlineCreateUniqueIndexPlanLifecycleAndDropGlobalIndex(t *testing.T) {
 				t.Fatal(err)
 			}
 			manifestDigest, err := sqldriver.ReplicatedSchemaManifest(base, sqldriver.ReplicatedPlacementProfile{
-				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: "/id",
+				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: shard.Range,
 			}, nil)
@@ -534,11 +534,11 @@ func TestReplicatedSQLTransactionGlobalUniqueIndexNullHandling(t *testing.T) {
 	idxProfile := profile
 	idxProfile.Table = "messages__uq_email"
 	idxProfile.Relation = 2
-	idxProfile.PrimaryKey = "/email"
+	idxProfile.PrimaryKeys = []string{"/email"}
 	indexes := []IndexDescriptor{{
 		IndexID: 55, Incarnation: 1, Table: "messages", Name: "uq_email",
 		Relation: "messages__uq_email", Paths: []string{"/email"},
-		LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+		LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
 		Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
 	}}
 	snapshot, err := NewSnapshotWithReplicatedTableMetadata(
@@ -611,18 +611,18 @@ func TestClusterAlterTableRenameConstraintAndRenameColumnPlan(t *testing.T) {
 	idxProfile := profile
 	idxProfile.Table = "messages__uq_email"
 	idxProfile.Relation = 2
-	idxProfile.PrimaryKey = "/email"
+	idxProfile.PrimaryKeys = []string{"/email"}
 	childProfile := profile
 	childProfile.Table = "children"
 	childProfile.Relation = 3
-	childProfile.PrimaryKey = "/id"
+	childProfile.PrimaryKeys = []string{"/id"}
 
 	initialCreate := `CREATE TABLE messages (id TEXT PRIMARY KEY, score INTEGER NOT NULL DEFAULT 10 CONSTRAINT chk_inline CHECK (score >= 0), email TEXT, tag TEXT, doubled INTEGER GENERATED ALWAYS AS (score * 2) STORED, parent_id TEXT REFERENCES parents (id) ON DELETE CASCADE, CONSTRAINT chk_max CHECK (score <= 100), CONSTRAINT fk_owner FOREIGN KEY (tag) REFERENCES owners (id))`
 	childCreate := `CREATE TABLE children (id TEXT PRIMARY KEY, msg_note TEXT REFERENCES messages (note))`
 
 	indexes := []IndexDescriptor{
 		{IndexID: 10, Incarnation: 1, Table: "messages", Name: "by_tag", Paths: []string{"/tag"}, Flags: IndexLocal, Lifecycle: IndexReady},
-		{IndexID: 11, Incarnation: 1, Table: "messages", Name: "uq_email", Relation: "messages__uq_email", Paths: []string{"/email"}, LocatorPaths: []string{"/id"}, PrimaryPath: "/id", Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady},
+		{IndexID: 11, Incarnation: 1, Table: "messages", Name: "uq_email", Relation: "messages__uq_email", Paths: []string{"/email"}, LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"}, Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady},
 	}
 
 	makeSnap := func(t *testing.T, decl string) *Snapshot {
@@ -736,7 +736,7 @@ func TestClusterAlterTableRenameConstraintAndRenameColumnPlan(t *testing.T) {
 		if err != nil || parsed.CreateTable == nil {
 			t.Fatalf("re-parse rendered CreateTable %q: %v", msgDecl, err)
 		}
-		info, ok := declaredTableInfoFromDeclarations(decls, "messages", "/id")
+		info, ok := declaredTableInfoFromDeclarations(decls, "messages", []string{"/id"})
 		if !ok {
 			t.Fatal("declaredTableInfoFromDeclarations failed")
 		}

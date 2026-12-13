@@ -67,7 +67,7 @@ func TestReplicatedSplitAuthenticatesDistinctSourceChildAndLocalSchemas(t *testi
 	for name, mutate := range map[string]func(*ChildTarget){
 		"copied source digest": func(c *ChildTarget) { c.RelationManifestDigest = plan.relationDigest },
 		"replica local digest": func(c *ChildTarget) { c.RelationManifestDigest = c.SQL.RelationManifestDigest },
-		"wrong placement":      func(c *ChildTarget) { c.Replicas[1].Apply.Placement.ShardKey = "/other" },
+		"wrong placement":      func(c *ChildTarget) { c.Replicas[1].Apply.Placement.ShardKeys = []string{"/other"} },
 		"wrong schema":         func(c *ChildTarget) { c.Replicas[1].SQL.Binding.Authority.SchemaGeneration++ },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -179,13 +179,13 @@ func bindProjectionSourceAndChildSchemas(t testing.TB, source *gateway.Replicate
 		Authority: sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: command.ActivePolicyGeneration, ProtectionEpoch: command.ProtectionEpoch,
 			OwnershipEpoch: command.OwnershipEpoch, SchemaGeneration: command.SchemaGeneration, RoutingVersion: command.RoutingVersion, RouteGeneration: command.RouteGeneration}}
 	base, err := sqldriver.NewReplicatedChildShardStoreIdentity(sqldriver.ShardStoreIdentity{Distribution: source.Distribution,
-		Shard: source.Shard, AllocationGeneration: source.AllocationGeneration, LogID: testID(99)}, binding, "docs", fmt.Sprintf("%064x", 11), "/tenant",
+		Shard: source.Shard, AllocationGeneration: source.AllocationGeneration, LogID: testID(99)}, binding, "docs", fmt.Sprintf("%064x", 11), []string{"/tenant"},
 		sqldriver.ReplicatedShardStoreLimits{MaxKeyBytes: 256, MaxDocumentBytes: 1 << 20, MaxBatchDocuments: replicatedstate.MaxDistinctMutations, MaxBatchBytes: replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*replication.MaxMutationKeyBytes})
 	if err != nil {
 		t.Fatal(err)
 	}
 	schema := PlanSourceSchema{SQL: base, Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
-		ShardKey: "/tenant", TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
+		ShardKeys: []string{"/tenant"}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}
 	source.Command.RelationManifestDigest, err = sqldriver.ReplicatedSchemaManifest(schema.SQL, schema.Placement, nil)
 	if err != nil {

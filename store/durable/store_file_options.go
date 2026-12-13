@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
@@ -207,6 +208,13 @@ type Options struct {
 	// a container, oversized scalar, or overflow row makes only that stripe/path
 	// unprunable and never affects query correctness.
 	SkipIndexes []string
+	// ColumnarCols enables native "VCSB" typed columnar primary leaves for all
+	// batch, CheckpointGroup, point, and range operations on this collection.
+	// When non-empty, each JSON object written via WriteBatch or Put is encoded
+	// directly into typed VCSB leaves matching these column specs, and AppendRaw,
+	// ContainsKey, and RangeRaw transparently project rows back from VCSB leaves.
+	// Columnar collections do not maintain local exact/skip indexes or opaque values.
+	ColumnarCols []columnbatch.ColSpec
 	// PageSize is the base page of the ordered primary graph. It must be 4096:
 	// every tree, root, directory, and metadata page is exactly one base page.
 	// Zero defaults to 4096; any other value is rejected on Create with
@@ -1004,7 +1012,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	}
 	o.Collection = storeOptions
 	if o.OpaqueValues &&
-		(len(o.Indexes) != 0 || len(o.SkipIndexes) != 0 ||
+		(len(o.Indexes) != 0 || len(o.SkipIndexes) != 0 || len(o.ColumnarCols) != 0 ||
 			o.Collection.Schema != nil || o.Collection.ShapeTapes ||
 			o.Collection.Postings || o.Collection.ValueDict ||
 			o.Collection.IndexOptions.MaxDepth != 0 ||
@@ -1012,6 +1020,23 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		return normalizedFileStoreOptions{}, fmt.Errorf(
 			"vibedb: opaque values cannot enable JSON schema, index, or representation options",
 		)
+	}
+	if len(o.ColumnarCols) != 0 {
+		if len(o.Indexes) != 0 || len(o.SkipIndexes) != 0 {
+			return normalizedFileStoreOptions{}, fmt.Errorf(
+				"vibedb: columnar collections do not support local exact or skip indexes",
+			)
+		}
+		cloned := make([]columnbatch.ColSpec, len(o.ColumnarCols))
+		for i, spec := range o.ColumnarCols {
+			if spec.Name == "" || !spec.Type.Valid() {
+				return normalizedFileStoreOptions{}, fmt.Errorf(
+					"vibedb: invalid columnar column spec at ordinal %d", i,
+				)
+			}
+			cloned[i] = spec
+		}
+		o.ColumnarCols = cloned
 	}
 	if o.PageSize == 0 {
 		o.PageSize = 4096

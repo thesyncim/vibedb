@@ -39,7 +39,7 @@ func indexedTableAdditionFixture(t *testing.T, mutate func(*indexedTableAddition
 	descriptor.Group.ShardIncarnation[0] ^= 0x80
 	profile.Table = "added_table"
 	relation := profile
-	relation.Table, relation.Relation, relation.PrimaryKey = "added_table__by_email", 2, "/email"
+	relation.Table, relation.Relation, relation.PrimaryKeys = "added_table__by_email", 2, []string{"/email"}
 	input := indexedTableAdditionInput{
 		config: config, endpoints: endpoints, descriptor: descriptor,
 		profiles: []ReplicatedTableProfile{profile, relation},
@@ -48,7 +48,7 @@ func indexedTableAdditionFixture(t *testing.T, mutate func(*indexedTableAddition
 				Paths: []string{"/kind"}, Flags: IndexLocal, Lifecycle: IndexReady},
 			{IndexID: 1<<32 | 2, Incarnation: 1, Table: "added_table", Name: "by_email",
 				Relation: "added_table__by_email", Paths: []string{"/email"}, LocatorPaths: []string{"/id"},
-				PrimaryPath: "/id", Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady},
+				PrimaryPaths: []string{"/id"}, Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady},
 		},
 		declaration: ReplicatedTableDeclaration{Table: "added_table", CreateTable: "CREATE TABLE added_table (id TEXT PRIMARY KEY, email TEXT, kind TEXT)"},
 	}
@@ -183,7 +183,7 @@ func TestReplicatedTableAdditionRejectsForeignRelationsAndReusedIndexIDs(t *test
 		t.Fatalf("changed index on resume err=%v", err)
 	}
 	moved, err := indexedTableAdditionFixture(t, func(input *indexedTableAdditionInput) {
-		input.config.Placements[1].Columns, input.profiles[1].PrimaryKey = []string{"/key"}, "/key"
+		input.config.Placements[1].Columns, input.profiles[1].PrimaryKeys = []string{"/key"}, []string{"/key"}
 	})
 	if err != nil {
 		t.Fatal(err)

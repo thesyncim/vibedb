@@ -82,7 +82,7 @@ func executeFencedSQLBudgetAsOf(
 	cursor := &frame.cursor
 	defer cursor.Close()
 	if req.PrimaryKeyRead.present() {
-		err = prepared.QueryCandidateKeysInto(ctx, runtimeArgs(req.Params), req.PrimaryKeyRead.PrimaryPath, req.PrimaryKeyRead.Keys, cursor)
+		err = prepared.QueryCandidateKeysInto(ctx, runtimeArgs(req.Params), req.PrimaryKeyRead.PrimaryPaths, req.PrimaryKeyRead.Keys, cursor)
 	} else {
 		err = prepared.QueryInto(ctx, runtimeArgs(req.Params), cursor)
 	}

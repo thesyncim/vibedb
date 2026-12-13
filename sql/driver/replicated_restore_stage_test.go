@@ -183,7 +183,7 @@ func TestReplicatedRestoreStageDiscardsAuthorityAndResumesBundle(t *testing.T) {
 	reopened, actualApply, err := OpenReplicatedShardStoreWithApplyForSettlement(
 		targetPath, targetIdentity, testReplicatedApplyOptions(),
 	)
-	if err != nil || actualApply != activation.ApplyIdentity {
+	if err != nil || !actualApply.Equal(activation.ApplyIdentity) {
 		t.Fatalf("OpenReplicatedShardStoreWithApplyForSettlement: apply=%+v want=%+v err=%v", actualApply, activation.ApplyIdentity, err)
 	}
 	defer reopened.Close()
@@ -198,7 +198,7 @@ func TestReplicatedRestoreStageDiscardsAuthorityAndResumesBundle(t *testing.T) {
 	resumedActivation, resumed, err := reopened.ResumeReplicatedSnapshotActivation(
 		targetIdentity, certificate.Manifest, restoredStatic, testReplicatedApplyOptions(),
 	)
-	if err != nil || !resumed || resumedActivation.ApplyIdentity != activation.ApplyIdentity {
+	if err != nil || !resumed || !resumedActivation.ApplyIdentity.Equal(activation.ApplyIdentity) {
 		t.Fatalf("ResumeReplicatedSnapshotActivation(bundle): resumed=%v apply=%+v err=%v", resumed, resumedActivation.ApplyIdentity, err)
 	}
 	defer resumedActivation.Apply.Close()

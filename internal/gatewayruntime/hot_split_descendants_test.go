@@ -227,7 +227,7 @@ func TestGatewayHotSplitDerivesAcrossRepeatedSplits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retained child after its own split: %v", err)
 	}
-	if !reflect.DeepEqual(again.SQL, first.SQL) || again.Placement != first.Placement || again.Replicas != first.Replicas {
+	if !reflect.DeepEqual(again.SQL, first.SQL) || !again.Placement.Equal(first.Placement) || again.Replicas != first.Replicas {
 		t.Fatal("retained child derivation followed its live state instead of its creation checkpoint")
 	}
 	derived, err := factory.resolveSource(t.Context(), second, grandchild)
@@ -296,7 +296,7 @@ func TestGatewayHotSplitDerivesNonRetainedChildSourceFromCatalog(t *testing.T) {
 	}
 	target, _ := fixture.plan.Target(1)
 	if !reflect.DeepEqual(derived.SQL, target.SQL) || derived.RelationManifestDigest != target.RelationManifestDigest ||
-		derived.Placement != target.Replicas[0].Apply.Placement || derived.Template != fixture.manifest.SplitSources[0].Template {
+		!derived.Placement.Equal(target.Replicas[0].Apply.Placement) || !reflect.DeepEqual(derived.Template, fixture.manifest.SplitSources[0].Template) {
 		t.Fatalf("derived source differs from the creating plan's child binding")
 	}
 	operation := hex.EncodeToString(fixture.operation[:])

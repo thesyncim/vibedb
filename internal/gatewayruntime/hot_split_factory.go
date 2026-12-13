@@ -172,8 +172,12 @@ func gatewayHotSplitSourceVersionKey(source gatewaySplitSource) gatewayHotSplitS
 func cloneGatewayHotSplitSource(source gatewaySplitSource) gatewaySplitSource {
 	source.Table = strings.Clone(source.Table)
 	source.SQL = source.SQL.Clone()
+	source.Placement = source.Placement.Clone()
 	source.LocalIndexes = cloneGatewaySplitIndexes(source.LocalIndexes)
-	source.Template.ShardKey = strings.Clone(source.Template.ShardKey)
+	source.Template.ShardKeys = slices.Clone(source.Template.ShardKeys)
+	for i := range source.Template.ShardKeys {
+		source.Template.ShardKeys[i] = strings.Clone(source.Template.ShardKeys[i])
+	}
 	for index := range source.Replicas {
 		source.Replicas[index].Root = strings.Clone(source.Replicas[index].Root)
 		source.Replicas[index].Snapshot = strings.Clone(source.Replicas[index].Snapshot)
@@ -282,7 +286,7 @@ func gatewayHotSplitSource(
 	}
 	if count != 1 || profile.Relation != 1 || profile.SchemaGeneration != source.Command.SchemaGeneration ||
 		profile.LogicalSchemaDigest != source.LogicalSchemaDigest ||
-		len(placement.Columns) != 1 {
+		len(placement.Columns) < 1 || len(placement.Columns) > distribution.KeyspaceWidth {
 		return source, profile, placement, hotshard.ErrInvalidPressureCut
 	}
 	return source, profile, placement, nil
@@ -454,7 +458,7 @@ func gatewayHotSplitChildReplicaIdentity(
 			TxnLimits:   template.TxnLimits,
 			Placement: sqldriver.ReplicatedPlacementProfile{
 				Format:        template.Format,
-				ShardKey:      template.ShardKey,
+				ShardKeys:     slices.Clone(template.ShardKeys),
 				TupleVersion:  distribution.TupleVersion(template.TupleVersion),
 				MapperVersion: distribution.MapperVersion(template.MapperVersion),
 				Range:         childRange,

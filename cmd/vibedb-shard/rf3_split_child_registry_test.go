@@ -51,7 +51,7 @@ func TestRF3SplitChildTemplateMatchesExactRetainedApply(t *testing.T) {
 	limits := durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20}
 	ledgerStart, ledgerEnd, ledgerIdentity := [32]byte{0x20}, [32]byte{0x90}, [32]byte{0x5a}
 	registry := rf3ManifestSplitChildRegistry{Table: "docs", Apply: rf3ManifestSplitChildApply{
-		MaxSessions: 32, RetryWindow: 8, TxnLimits: limits, ShardKey: "id",
+		MaxSessions: 32, RetryWindow: 8, TxnLimits: limits, ShardKeys: []string{"id"},
 		RequestLedgerCapacityBytes: 64 << 20, RequestLedgerCleanupReserveBytes: 8 << 20,
 		RequestLedgerRangeStart: ledgerStart, RequestLedgerRangeEnd: ledgerEnd,
 		RequestLedgerRangeIdentity: ledgerIdentity,
@@ -64,7 +64,7 @@ func TestRF3SplitChildTemplateMatchesExactRetainedApply(t *testing.T) {
 		RequestLedgerRangeStart: ledgerStart, RequestLedgerRangeEnd: ledgerEnd,
 		RequestLedgerRangeIdentity: ledgerIdentity,
 		Placement: sqldriver.ReplicatedPlacementProfile{
-			ShardKey: "id", TupleVersion: distribution.CurrentTupleVersion,
+			ShardKeys: []string{"id"}, TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 		},
 	}
