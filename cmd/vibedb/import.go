@@ -37,6 +37,7 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		showProgress     bool
 		progressInterval time.Duration
 		jsonOutput       bool
+		continueOnError  bool
 	)
 	fs.StringVar(&dbPath, "db", "", "path to embedded VibeDB database file")
 	fs.StringVar(&dsn, "dsn", "", "PostgreSQL/pgwire connection URI (e.g. postgres://user@127.0.0.1:5432/db)")
@@ -45,6 +46,7 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.IntVar(&maxBatchBytes, "batch-bytes", pgdump.DefaultMaxBatchBytes, "maximum COPY payload bytes committed per transaction")
 	fs.IntVar(&insertBatchRows, "insert-batch", pgdump.DefaultInsertBatchRows, "rows per multi-row INSERT statement during COPY")
 	fs.BoolVar(&skipUnsupported, "skip-unsupported", false, "skip unsupported statements (e.g. CREATE POLICY, CREATE TRIGGER) instead of failing")
+	fs.BoolVar(&continueOnError, "continue-on-error", false, "pass over a statement or COPY block that fails and go on, like psql without ON_ERROR_STOP; a failed COPY keeps the rows committed before the failure; every failure is reported and the exit status is 1")
 	fs.BoolVar(&bulk, "bulk", false, "embedded --db only: defer per-commit fsync for the whole import and fence every table once at the end; the database must be new, and an interrupted bulk import leaves a database that refuses to open; post-data statements other than PRIMARY KEY are replayed after the data, so the schema may be piped before the data")
 	fs.BoolVar(&showProgress, "progress", false, "periodically log live import progress to stderr")
 	fs.DurationVar(&progressInterval, "progress-interval", 5*time.Second, "interval between progress lines when --progress is set")
@@ -65,6 +67,10 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if bulk && dsn != "" {
 		fmt.Fprintln(stderr, "vibedb import: --bulk requires --db; a pgwire server owns its own durability")
+		return 2
+	}
+	if continueOnError && dsn != "" {
+		fmt.Fprintln(stderr, "vibedb import: --continue-on-error requires --db")
 		return 2
 	}
 	if filePath == "" && fs.NArg() > 0 {
@@ -106,6 +112,14 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 			fmt.Fprintf(stderr, "vibedb import: skipped unsupported statement (%v): %s\n", err, snippet)
 		}))
+	}
+	if continueOnError {
+		opts = append(opts,
+			pgdump.WithContinueOnError(true),
+			pgdump.WithOnFailure(func(f pgdump.Failure) {
+				fmt.Fprintf(stderr, "vibedb import: failed, continuing: %s\n", describeFailure(f))
+			}),
+		)
 	}
 	if showProgress {
 		if progressInterval <= 0 {
@@ -173,11 +187,19 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			stats.PrimaryKeyRewrites)
 	}
 
+	// As with pg_restore, failures passed over leave a non-zero exit status.
+	status := 0
+	if stats.FailureCount > 0 {
+		status = 1
+		fmt.Fprintf(stderr, "vibedb import: %d statement(s) or COPY block(s) failed and were passed over (--continue-on-error)\n",
+			stats.FailureCount)
+	}
+
 	if jsonOutput {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(stats)
-		return 0
+		return status
 	}
 
 	sec := stats.Duration.Seconds()
@@ -196,11 +218,30 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if stats.DeferredStatements > 0 {
 		fmt.Fprintf(stdout, ", %d post-data deferred", stats.DeferredStatements)
 	}
+	if stats.FailureCount > 0 {
+		fmt.Fprintf(stdout, ", %d failed", stats.FailureCount)
+	}
 	fmt.Fprintln(stdout, ")")
-	return 0
+	return status
 }
 
 // oneLine collapses a statement snippet's whitespace runs to single spaces.
 func oneLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+// describeFailure renders one passed-over failure on a single line.
+func describeFailure(f pgdump.Failure) string {
+	var b strings.Builder
+	if f.Phase != "" {
+		b.WriteString(f.Phase)
+		b.WriteString(": ")
+	}
+	b.WriteString(oneLine(f.Statement))
+	if f.Table != "" {
+		fmt.Fprintf(&b, " (kept %d rows)", f.RowsKept)
+	}
+	b.WriteString(": ")
+	b.WriteString(oneLine(f.Error))
+	return b.String()
 }

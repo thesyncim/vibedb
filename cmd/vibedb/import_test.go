@@ -189,3 +189,68 @@ func TestPGDumpImportCLIBulk(t *testing.T) {
 		t.Fatalf("--bulk --dsn exit=%d stderr=%s", code, errBuf.String())
 	}
 }
+
+func TestPGDumpImportCLIContinueOnError(t *testing.T) {
+	dump := `CREATE TABLE public.kept (
+    id bigint NOT NULL,
+    v text
+);
+
+COPY public.never_created (id) FROM stdin;
+1
+2
+\.
+
+COPY public.kept (id, v) FROM stdin;
+1	one
+2	two
+\.
+
+CREATE INDEX never_created_idx ON public.never_created USING btree (id);
+`
+	dir := t.TempDir()
+	var out, errBuf bytes.Buffer
+	code := runImportIO([]string{"--db", filepath.Join(dir, "strict.vdb"), "-"}, strings.NewReader(dump), &out, &errBuf)
+	if code != 1 || !strings.Contains(errBuf.String(), "never_created") || out.Len() != 0 {
+		t.Fatalf("strict import exit=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	dbPath := filepath.Join(dir, "continue.vdb")
+	code = runImportIO([]string{"--db", dbPath, "--continue-on-error", "--json", "-"}, strings.NewReader(dump), &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("--continue-on-error exit=%d, want 1 after passed-over failures; stderr=%s", code, errBuf.String())
+	}
+	for _, want := range []string{
+		"failed, continuing: COPY never_created (kept 0 rows):",
+		"failed, continuing: CREATE INDEX never_created_idx",
+		"2 statement(s) or COPY block(s) failed and were passed over (--continue-on-error)",
+	} {
+		if !strings.Contains(errBuf.String(), want) {
+			t.Fatalf("stderr lacks %q:\n%s", want, errBuf.String())
+		}
+	}
+	var stats pgdump.Stats
+	if err := json.Unmarshal(out.Bytes(), &stats); err != nil {
+		t.Fatalf("stats JSON: %v\n%s", err, out.String())
+	}
+	if stats.FailureCount != 2 || len(stats.Failures) != 2 || stats.RowsImported != 2 || stats.CopyTables != 1 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	db, err := sql.Open("vibedb", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM kept`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("kept count=%d err=%v, want 2", n, err)
+	}
+
+	errBuf.Reset()
+	code = runImportIO([]string{"--dsn", "postgres://u@127.0.0.1:1/d", "--continue-on-error", "-"}, strings.NewReader(dump), &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "--continue-on-error requires --db") {
+		t.Fatalf("--dsn with --continue-on-error exit=%d stderr=%q", code, errBuf.String())
+	}
+}

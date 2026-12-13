@@ -65,7 +65,8 @@ zero-alloc TSV decoding (`internal/pgdump`):
 ```sh
 vibedb import (--db <path> | --dsn <postgres://...>) \
   [--file <dump.sql | ->] [--batch-size 2000] [--batch-bytes 4194304] \
-  [--insert-batch N] [--skip-unsupported] [--bulk] [--progress] [--json] [dump.sql | -]
+  [--insert-batch N] [--skip-unsupported] [--continue-on-error] [--bulk] \
+  [--progress] [--json] [dump.sql | -]
 ```
 
 An ordinary import commits every COPY batch (at most 64 rows into the
@@ -144,6 +145,24 @@ interval, and repeats the line of a statement still running, so a long index
 build stays visible. After a `--bulk` import that rewrote populated tables to
 add their primary keys, the command says how many. Without `--bulk` nothing is
 deferred.
+
+By default the import stops at the first statement or COPY block that fails.
+`--continue-on-error` (embedded `--db` only) passes over the failure and goes
+on with the next statement, as `psql` does without `ON_ERROR_STOP`:
+
+- Each failure is printed to stderr when it happens and counted in the final
+  summary. The exit status is 1 when anything was passed over, and `--json`
+  lists the first 256 failures under `failure_list`.
+- A failed COPY block keeps the rows committed before the failing batch and
+  discards the rest of the block, so that table holds a prefix of its rows.
+  The failure line says how many rows were kept.
+- Row-by-row `INSERT` statements commit one at a time in this mode, so a
+  failing row takes no other row with it.
+- With `--bulk`, failed post-data statements are passed over the same way and
+  the database is still fenced and left openable.
+- The import still stops on a failure of the input stream (for example a COPY
+  block cut off before its terminator), on cancellation, and at an explicit
+  `BEGIN ... COMMIT` block that fails.
 
 Measured on a real PG16 dump of one wide table (42,034 rows, about 9 KiB each,
 with a `tsvector` and a `vector(1024)` column, five secondary indexes) plus the

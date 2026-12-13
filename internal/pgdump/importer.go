@@ -59,6 +59,32 @@ type Stats struct {
 	// PrimaryKeyRewrites counts ADD PRIMARY KEY statements that rebuilt a
 	// table already holding rows (embedded targets only).
 	PrimaryKeyRewrites int64 `json:"primary_key_rewrites,omitempty"`
+	// FailureCount counts the statements and COPY blocks that failed and were
+	// passed over under WithContinueOnError; Failures holds the first
+	// MaxRecordedFailures of them, in stream order.
+	FailureCount int64     `json:"failures,omitempty"`
+	Failures     []Failure `json:"failure_list,omitempty"`
+}
+
+// MaxRecordedFailures bounds Stats.Failures. Stats.FailureCount keeps counting.
+const MaxRecordedFailures = 256
+
+// Failure describes one statement or COPY block that failed and was passed
+// over under WithContinueOnError.
+type Failure struct {
+	// Statement abbreviates the failed statement; a COPY block is
+	// "COPY <table>".
+	Statement string `json:"statement"`
+	// Table is set for a COPY block.
+	Table string `json:"table,omitempty"`
+	// Phase is PhasePostData for a deferred post-data statement of a bulk
+	// import, otherwise empty.
+	Phase string `json:"phase,omitempty"`
+	// RowsKept counts the rows of a failed COPY block that were committed
+	// before the failure. The rest of the block was discarded, so the table
+	// holds a prefix of its rows.
+	RowsKept int64  `json:"rows_kept,omitempty"`
+	Error    string `json:"error"`
 }
 
 // Progress reports live import progress during streaming ingestion.
@@ -87,6 +113,8 @@ type Options struct {
 	Bulk             bool
 	MaxDeferredBytes int
 	OnSkipped        func(sqlText string, err error)
+	ContinueOnError  bool
+	OnFailure        func(Failure)
 	ProgressInterval time.Duration
 	OnProgress       func(Progress)
 }
@@ -169,6 +197,31 @@ func WithMaxDeferredBytes(n int) Option {
 	}
 }
 
+// WithContinueOnError makes Import pass over a statement or COPY block that
+// fails, as psql does without ON_ERROR_STOP: the failure is recorded in
+// Stats.Failures and the import goes on with the next statement. A failed
+// COPY block keeps the rows committed before the failure and discards the
+// rest of the block. Import then returns a nil error; the caller must check
+// Stats.FailureCount.
+//
+// Three failures still stop the import: a failure of the input stream itself,
+// a cancelled context, and a failure inside an explicit transaction block
+// (BEGIN ... COMMIT in the dump), whose later statements depend on it.
+func WithContinueOnError(on bool) Option {
+	return func(o *Options) {
+		o.ContinueOnError = on
+	}
+}
+
+// WithOnFailure installs an optional callback invoked for every failure
+// passed over under WithContinueOnError, including those beyond
+// MaxRecordedFailures.
+func WithOnFailure(fn func(Failure)) Option {
+	return func(o *Options) {
+		o.OnFailure = fn
+	}
+}
+
 // WithOnSkipped installs an optional callback invoked whenever a statement is
 // skipped under WithSkipUnsupported(true).
 func WithOnSkipped(fn func(sqlText string, err error)) Option {
@@ -234,6 +287,10 @@ type bulkLoader interface {
 	BeginBulkLoad(ctx context.Context) error
 	EndBulkLoad(ctx context.Context) error
 }
+
+// ErrContinueOnErrorUnsupported reports WithContinueOnError(true) against a
+// target whose import path stops at the first failure.
+var ErrContinueOnErrorUnsupported = errors.New("pgdump: continue-on-error is not supported by this target")
 
 // ErrBulkUnsupported reports WithBulk(true) against a target that cannot defer
 // durability for a bulk load.
@@ -368,6 +425,24 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 		})
 	}
 
+	// passOver records a failure that WithContinueOnError allows the import
+	// to continue past. It reports false when the import must stop instead.
+	passOver := func(f Failure, cause error) bool {
+		if !cfg.ContinueOnError || ctx.Err() != nil || errors.Is(cause, context.Canceled) ||
+			errors.Is(cause, context.DeadlineExceeded) {
+			return false
+		}
+		f.Error = cause.Error()
+		stats.FailureCount++
+		if len(stats.Failures) < MaxRecordedFailures {
+			stats.Failures = append(stats.Failures, f)
+		}
+		if cfg.OnFailure != nil {
+			cfg.OnFailure(f)
+		}
+		return true
+	}
+
 	// replayDeferred runs the deferred post-data statements in their
 	// original order and empties the queue. cause is the statement that forced
 	// an early replay, empty at the end of the stream.
@@ -421,6 +496,9 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 					}
 					continue
 				}
+				if passOver(Failure{Statement: truncateSnippet(sqlText, 120), Phase: PhasePostData}, execErr) {
+					continue
+				}
 				return fmt.Errorf("pgdump: deferred post-data statement %d of %d (%s): %w", i+1, total, truncateSnippet(sqlText, 120), execErr)
 			}
 			stats.Statements++
@@ -472,7 +550,9 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 				}
 			}
 			isInsert := hasLeadingKeywordFold(sqlBytes, "INSERT") && !strings.Contains(strings.ToUpper(sqlText), "RETURNING")
-			if isInsert && !inUserTx {
+			// Under WithContinueOnError each INSERT commits on its own, so a
+			// failing row cannot take the rest of a shared batch with it.
+			if isInsert && !inUserTx && !cfg.ContinueOnError {
 				if insertTx != nil && (insertTxCount >= cfg.BatchSize || insertTxBytes+len(sqlBytes) > cfg.MaxBatchBytes) {
 					if err := flushInsertTx(); err != nil {
 						stats.BytesRead = sr.BytesRead()
@@ -527,6 +607,9 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 					}
 					continue
 				}
+				if !inUserTx && passOver(Failure{Statement: truncateSnippet(sqlText, 120)}, execErr) {
+					continue
+				}
 				stats.BytesRead = sr.BytesRead()
 				stats.Duration = time.Since(start)
 				return stats, fmt.Errorf("pgdump: statement #%d (%s): %w", stats.Statements+1, truncateSnippet(sqlText, 120), execErr)
@@ -543,20 +626,38 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 				stats.Duration = time.Since(start)
 				return stats, fmt.Errorf("pgdump: commit INSERT batch: %w", err)
 			}
+			var blockRows int64
 			rows, err := importCopyBlock(
 				ctx, conn, sr, copyHdr, cfg,
 				&rowScratch, &batchArena, &argsBuf,
 				func(delta int64) {
+					blockRows += delta
 					stats.RowsImported += delta
 					reportProgress(copyHdr.Table, false)
 				},
 			)
 			if err != nil {
+				var stream *copyStreamError
+				if !errors.As(err, &stream) &&
+					passOver(Failure{Statement: "COPY " + copyHdr.Table, Table: copyHdr.Table, RowsKept: rows}, err) {
+					// rows counts what was committed; rows inserted in the
+					// batch that failed were rolled back with it.
+					stats.RowsImported -= blockRows - rows
+					var tail *copyTailError
+					if !errors.As(err, &tail) {
+						if skipErr := skipCopyBlock(sr); skipErr != nil {
+							stats.BytesRead = sr.BytesRead()
+							stats.Duration = time.Since(start)
+							return stats, fmt.Errorf("pgdump: COPY %s: skip the rest of the failed block: %w", copyHdr.Table, skipErr)
+						}
+					}
+					reportProgress(copyHdr.Table, false)
+					continue
+				}
 				stats.BytesRead = sr.BytesRead()
 				stats.Duration = time.Since(start)
 				return stats, fmt.Errorf("pgdump: COPY %s: %w", copyHdr.Table, err)
 			}
-			_ = rows
 			stats.CopyTables++
 			stats.Statements++
 			reportProgress(copyHdr.Table, false)
@@ -842,6 +943,42 @@ type stagedCopyVal struct {
 	end   int
 }
 
+// copyStreamError marks a COPY failure of the input stream itself: a read
+// error or a missing terminator. The block cannot be skipped, so the import
+// stops there even under WithContinueOnError.
+type copyStreamError struct{ err error }
+
+func (e *copyStreamError) Error() string { return e.err.Error() }
+func (e *copyStreamError) Unwrap() error { return e.err }
+
+// copyTailError marks a COPY failure raised after the block's terminator was
+// consumed: the stream already stands at the next statement.
+type copyTailError struct{ err error }
+
+func (e *copyTailError) Error() string { return e.err.Error() }
+func (e *copyTailError) Unwrap() error { return e.err }
+
+// copyReadError wraps a ReadCopyLine failure as a copyStreamError.
+func copyReadError(err error) error {
+	if errors.Is(err, io.EOF) {
+		err = errors.New("unexpected EOF before COPY terminator \\.")
+	}
+	return &copyStreamError{err: err}
+}
+
+// skipCopyBlock discards the rest of a COPY data block through its terminator.
+func skipCopyBlock(sr *StreamReader) error {
+	for {
+		line, err := sr.ReadCopyLine()
+		if err != nil {
+			return copyReadError(err)
+		}
+		if IsCopyTerminator(line) {
+			return nil
+		}
+	}
+}
+
 func importCopyBlock(
 	ctx context.Context,
 	conn *sql.Conn,
@@ -899,6 +1036,9 @@ func importCopyBlock(
 		txBytes   int
 		batchRows int
 		totalRows int64
+		// committed counts the rows whose transaction committed; it is what
+		// a failed block leaves in the table.
+		committed int64
 		lineNum   int64
 	)
 
@@ -990,6 +1130,9 @@ func importCopyBlock(
 		tx = nil
 		txRows = 0
 		txBytes = 0
+		if cErr == nil {
+			committed = totalRows
+		}
 		return cErr
 	}
 
@@ -1014,20 +1157,17 @@ func importCopyBlock(
 	for {
 		line, err := sr.ReadCopyLine()
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return totalRows, errors.New("unexpected EOF before COPY terminator \\.")
-			}
-			return totalRows, err
+			return committed, copyReadError(err)
 		}
 		if IsCopyTerminator(line) {
 			break
 		}
 		lineNum++
 		if err := DecodeCopyRow(line, scratch); err != nil {
-			return totalRows, fmt.Errorf("line %d: %w", lineNum, err)
+			return committed, fmt.Errorf("line %d: %w", lineNum, err)
 		}
 		if len(scratch.Fields) != numCols {
-			return totalRows, fmt.Errorf("line %d: expected %d columns, got %d", lineNum, numCols, len(scratch.Fields))
+			return committed, fmt.Errorf("line %d: expected %d columns, got %d", lineNum, numCols, len(scratch.Fields))
 		}
 
 		// If adding this row would push the active transaction over MaxBatchBytes,
@@ -1035,7 +1175,7 @@ func importCopyBlock(
 		rowApproxBytes := len(line) + 64
 		if (txRows+batchRows) > 0 && (txBytes+rowApproxBytes > cfg.MaxBatchBytes || txRows+batchRows >= cfg.BatchSize) {
 			if err := commitTx(); err != nil {
-				return totalRows, fmt.Errorf("commit batch before line %d: %w", lineNum, err)
+				return committed, fmt.Errorf("commit batch before line %d: %w", lineNum, err)
 			}
 		}
 
@@ -1048,7 +1188,7 @@ func importCopyBlock(
 			var sv stagedCopyVal
 			arena, sv, err = stageCopyField(arena, f.Data, colInfos[i])
 			if err != nil {
-				return totalRows, fmt.Errorf("line %d column %q: %w", lineNum, cols[i], err)
+				return committed, fmt.Errorf("line %d column %q: %w", lineNum, cols[i], err)
 			}
 			staged = append(staged, sv)
 		}
@@ -1057,18 +1197,18 @@ func importCopyBlock(
 
 		if batchRows >= insertBatch {
 			if err := flushInsertBatch(); err != nil {
-				return totalRows, fmt.Errorf("insert batch at line %d: %w", lineNum, err)
+				return committed, fmt.Errorf("insert batch at line %d: %w", lineNum, err)
 			}
 		}
 		if txRows >= cfg.BatchSize || txBytes >= cfg.MaxBatchBytes {
 			if err := commitTx(); err != nil {
-				return totalRows, fmt.Errorf("commit at line %d: %w", lineNum, err)
+				return committed, fmt.Errorf("commit at line %d: %w", lineNum, err)
 			}
 		}
 	}
 
 	if err := commitTx(); err != nil {
-		return totalRows, fmt.Errorf("final commit: %w", err)
+		return committed, &copyTailError{err: fmt.Errorf("final commit: %w", err)}
 	}
 	return totalRows, nil
 }
@@ -1178,10 +1318,7 @@ func importCopyBlockDirect(
 	for {
 		line, err := sr.ReadCopyLine()
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return totalRows, errors.New("unexpected EOF before COPY terminator \\.")
-			}
-			return totalRows, err
+			return totalRows, copyReadError(err)
 		}
 		if IsCopyTerminator(line) {
 			break
@@ -1225,7 +1362,7 @@ func importCopyBlockDirect(
 	}
 
 	if err := flush(); err != nil {
-		return totalRows, fmt.Errorf("final flush: %w", err)
+		return totalRows, &copyTailError{err: fmt.Errorf("final flush: %w", err)}
 	}
 	return totalRows, nil
 }
