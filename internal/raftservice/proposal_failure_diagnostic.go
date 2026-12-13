@@ -2,6 +2,9 @@ package raftservice
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -10,6 +13,8 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
 )
+
+var diagUnclassified atomic.Int64
 
 // ProposalFailureReason is a bounded diagnostic, not a retry or admission
 // decision. It deliberately omits raw error text, which can contain input.
@@ -58,6 +63,9 @@ func (metrics *ProgressMetrics) observeProposalFailure(group raftmember.GroupKey
 			reason = ProposalFailureReason(i)
 			break
 		}
+	}
+	if reason == 0 && diagUnclassified.Add(1) <= 40 {
+		fmt.Fprintf(os.Stderr, "RF3 DIAG unclassified proposal failure group=%x type=%T err=%v\n", group.GroupID, err, err)
 	}
 	bit := uint64(1) << reason
 	if metrics.proposalFailureSeen.Or(bit)&bit == 0 {
