@@ -997,10 +997,7 @@ func (p *Parser) parseStatement() error {
 	if err := p.parseGroupBy(); err != nil {
 		return err
 	}
-	if p.out.Distinct {
-		if len(p.out.GroupBy) != 0 {
-			return p.errHere("SELECT DISTINCT with GROUP BY is not supported when grouping changes the projected tuple")
-		}
+	if p.out.Distinct && len(p.out.GroupBy) == 0 && len(p.out.GroupByScalarExprs()) == 0 {
 		hasAggregate, hasScalar := false, false
 		for i := range p.out.Columns {
 			if p.out.Columns[i].Agg != AggNone {
@@ -1019,6 +1016,7 @@ func (p *Parser) parseStatement() error {
 				}
 			}
 			p.out.GroupBy = p.groupBy
+			p.out.DistinctGrouped = true
 		}
 	}
 	if p.acceptKeyword(kwHaving) {

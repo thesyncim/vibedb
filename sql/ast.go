@@ -48,6 +48,11 @@ type SelectStmt struct {
 	LockMode   RowLockMode
 	SkipLocked bool
 	NoWait     bool
+	// DistinctGrouped is set only by the parser's DISTINCT lowering: GROUP BY
+	// holds the projection paths and already implements DISTINCT. A DISTINCT
+	// without it is applied to the output rows, after any grouping the query
+	// authored itself.
+	DistinctGrouped bool
 
 	// From holds the range variables. It is empty for a source-independent
 	// one-row SELECT. Otherwise From[0] is the driving relation; each later entry

@@ -182,7 +182,8 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   `BETWEEN`, `@>`, `LIKE`/`ILIKE`, `==>`, `SCORE()`, `EXISTS`, scalar
   subqueries. Authored `x = NULL` is rejected.
 - **`DISTINCT`:** `SELECT DISTINCT` deduplicates computed outputs too, and
-  its `ORDER BY` terms must appear in the select list. `DISTINCT ON (...)`
+  with `GROUP BY`/`HAVING` it deduplicates the grouped output rows; its
+  `ORDER BY` terms must appear in the select list. `DISTINCT ON (...)`
   keys are expressions, output aliases, or output ordinals; they must match
   the leftmost `ORDER BY` terms, and keys missing from `ORDER BY` extend the
   sort. Placeholders are not accepted as `DISTINCT ON` keys.

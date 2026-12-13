@@ -440,8 +440,7 @@ func prepareTreeInCorrelationContext(
 	if len(unknownModes) != 0 {
 		mode = unknownModes[0]
 	}
-	if len(tree.DistinctOnExprs()) > 0 ||
-		tree.Distinct && tree.Set == nil && selectHasScalar(tree) && !selectHasWindows(tree) {
+	if len(tree.DistinctOnExprs()) > 0 || selectNeedsOutputDistinct(tree) {
 		return prepareDistinctOnStatement(src, tree, subqueryLimit, ctes, argBase, correlation, parameterTypes)
 	}
 	if hasExtendedAggregate(tree) {

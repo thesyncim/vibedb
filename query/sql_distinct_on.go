@@ -55,11 +55,6 @@ func prepareDistinctOnStatement(
 	inputTree.Limit = nil
 	inputTree.Offset = nil
 	inputTree.Columns = append([]sqlast.ResultColumn(nil), tree.Columns...)
-	if tree.Distinct {
-		// SELECT DISTINCT over computed output: every visible column is a key.
-		// The parser's path-only GROUP BY lowering does not apply here.
-		inputTree.GroupBy = nil
-	}
 	if tree.Extensions != nil && (len(tree.Extensions.GroupByScalars) != 0 ||
 		tree.Extensions.AsOf != nil || len(tree.Extensions.LockTables) != 0) {
 		ext := *tree.Extensions
@@ -405,4 +400,15 @@ func evalRowBoundOperand(op *sqlast.Operand, args []any) (int, error) {
 	default:
 		return 0, fmt.Errorf("query: unsupported row count operand")
 	}
+}
+
+// selectNeedsOutputDistinct reports a SELECT DISTINCT that the parser did not
+// lower to GROUP BY: DISTINCT over computed outputs, or over the output rows
+// of a query that groups by its own GROUP BY. Both deduplicate the evaluated
+// output rows, after grouping, aggregation and HAVING.
+func selectNeedsOutputDistinct(tree *sqlast.SelectStmt) bool {
+	if !tree.Distinct || tree.DistinctGrouped || tree.Set != nil || selectHasWindows(tree) {
+		return false
+	}
+	return selectHasScalar(tree) || len(tree.GroupBy) != 0 || len(tree.GroupByScalarExprs()) != 0
 }

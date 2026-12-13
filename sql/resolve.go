@@ -1262,6 +1262,23 @@ func (p *Parser) validateDistinctOrder() error {
 }
 
 func (p *Parser) orderTermInSelectList(term *OrderTerm) bool {
+	if term.Scalar != nil && term.Scalar.Kind == ScalarAggregate &&
+		len(term.Scalar.Whens) == 0 && term.Scalar.Value.Text == "" {
+		// A plain aggregate sort key matches the same aggregate output.
+		for i := range p.out.Columns {
+			column := &p.out.Columns[i]
+			if column.Agg != term.Scalar.Agg || column.Window != nil || column.Scalar != nil ||
+				column.AggDistinct != term.Scalar.TypedConstant ||
+				column.AggFilter != nil || column.AggSeparator != "" || len(column.AggOrder) != 0 {
+				continue
+			}
+			if column.Path == nil && term.Scalar.Path == nil ||
+				column.Path != nil && term.Scalar.Path != nil && sameSpec(column.Path, term.Scalar.Path) {
+				return true
+			}
+		}
+		return false
+	}
 	for i := range p.out.Columns {
 		column := &p.out.Columns[i]
 		if column.Agg != AggNone || column.Window != nil {
