@@ -1,0 +1,84 @@
+//go:build !race
+
+package graph
+
+import (
+	"runtime"
+	"testing"
+)
+
+func TestMemoryReaderHotPathsZeroAlloc(t *testing.T) {
+	b := NewMemoryBuilder(1)
+	sp0, err := b.AddSpan(Span{DocOrd: 7, StartByte: 0, EndByte: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n0, err := b.AddNode(NodeMeta{KeyHash: 0xabc1, Kind: 1, FromDay: -30000, ToDay: UnknownDay})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n1, err := b.AddNode(NodeMeta{KeyHash: 0xabc2, Kind: 2, FromDay: 0, ToDay: UnknownDay})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddEdge(n0, Edge{Target: n1, Span: sp0, FromDay: -30000, Type: 2, Confidence: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddHyper(HyperTuple{Context: n0, Subject: n0, Object: n1, Span: sp0, FromDay: -30000, Type: 4, Role: 1}); err != nil {
+		t.Fatal(err)
+	}
+	mr, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mr.Close()
+
+	var v View = mr
+	edges := make([]Edge, 0, 8)
+	hypers := make([]HyperTuple, 0, 8)
+	filter := EdgeFilter{HasType: true, Type: 2, HasMaxFromDay: true, MaxFromDay: -10000}
+	hFilter := HyperFilter{HasType: true, Type: 4, HasRole: true, Role: 1}
+
+	run := func() {
+		id, ok := v.LookupByHash(0xabc1)
+		if !ok || id != n0 {
+			panic("lookup failed")
+		}
+		if _, ok := v.NodeMeta(id); !ok {
+			panic("meta failed")
+		}
+		if _, ok := v.Span(sp0); !ok {
+			panic("span failed")
+		}
+		edges = v.OutEdgesInto(n0, filter, edges[:0])
+		if len(edges) != 1 {
+			panic("out edges failed")
+		}
+		edges = v.InEdgesInto(n1, filter, edges[:0])
+		if len(edges) != 1 {
+			panic("in edges failed")
+		}
+		hypers = v.HyperByContextInto(n0, hFilter, hypers[:0])
+		if len(hypers) != 1 {
+			panic("hyper failed")
+		}
+	}
+
+	// Warm up once before measuring.
+	run()
+
+	allocs := testing.AllocsPerRun(200, run)
+	if allocs != 0 {
+		t.Fatalf("graph.View hot-path queries allocated %v allocs/op, want 0", allocs)
+	}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range 200 {
+		run()
+	}
+	runtime.ReadMemStats(&after)
+	if delta := after.Mallocs - before.Mallocs; delta != 0 {
+		t.Fatalf("graph.View hot-path queries caused %d total mallocs across 200 runs, want 0", delta)
+	}
+}
