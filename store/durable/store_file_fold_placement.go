@@ -161,17 +161,26 @@ func (c *Collection) primaryFoldPlacementLocked(
 	quanta := write.placeValues + valueCopies + fixedQuanta
 	base := write.place + zoneCopies + fixed + (quanta+zoneSlots-1)/zoneSlots +
 		primaryFoldParentLevels*unrouted
-	// Each routed leaf adds at most one page per parent level, and each
-	// pending parent at most one copy beyond the unfenced frames. That bound
-	// settles the common case without walking the window; only a window near
-	// the limit pays for the exact count of distinct parents and of pending
-	// parents without a buffered frame.
+	// Each pending parent adds at most one copy beyond the unfenced frames and
+	// each routed leaf at most one page per parent level. Three bounds of
+	// rising cost settle the answer: that per-leaf bound; the cached distinct
+	// parents of the pending window; and, only when those do not fit, a walk
+	// for the entries without a buffered frame and an exact recount. A
+	// recount refreshes the cache, and each append spends a fixed number of
+	// zones of the cached bound's margin while the exact need grows by fewer,
+	// so a growing window recounts a number of times logarithmic in its free
+	// zones rather than on every write.
 	pending := len(c.primaryPendingParents)
-	routed := pending
+	batchLeaves := 0
 	if write.batch {
-		routed += len(c.batchPrimaryLeaves)
+		batchLeaves = len(c.batchPrimaryLeaves)
 	}
-	if need = base + pending + primaryFoldParentLevels*routed; need <= free {
+	if need = base + pending + primaryFoldParentLevels*(pending+batchLeaves); need <= free {
+		return need, free
+	}
+	batchParents := primaryFoldParentLevels * batchLeaves
+	parents, exact := c.primaryPendingFoldParentsLocked(false)
+	if need = base + pending + batchParents + parents; need <= free {
 		return need, free
 	}
 	unbuffered := 0
@@ -180,7 +189,36 @@ func (c *Collection) primaryFoldPlacementLocked(
 			unbuffered++
 		}
 	}
-	return base + unbuffered + c.countPrimaryFoldParentsLocked(write.batch), free
+	if write.batch {
+		return base + unbuffered + c.countPrimaryFoldParentsLocked(true), free
+	}
+	if !exact {
+		parents, _ = c.primaryPendingFoldParentsLocked(true)
+	}
+	return base + unbuffered + parents, free
+}
+
+// primaryPendingFoldParentsLocked bounds the distinct parent pages of the
+// pending window by the last exact count plus primaryFoldParentLevels for each
+// entry appended since. It recounts, and reports the count exact, when refresh
+// is set or the cached count no longer describes the window.
+func (c *Collection) primaryPendingFoldParentsLocked(refresh bool) (parents int, exact bool) {
+	n := len(c.primaryPendingParents)
+	cached := &c.foldParents
+	if !refresh && cached.version == c.primaryPendingRoutesVersion && n >= cached.len {
+		return cached.count + primaryFoldParentLevels*(n-cached.len), n == cached.len
+	}
+	cached.count = c.countPrimaryFoldParentsLocked(false)
+	cached.len, cached.version = n, c.primaryPendingRoutesVersion
+	return cached.count, true
+}
+
+// samePrimaryFoldParents reports whether two entries for one leaf name the
+// same parent pages, so replacing one with the other keeps the cached count.
+func samePrimaryFoldParents(a, b *filePrimaryPendingParent) bool {
+	return a.anchorRoute.Ref == b.anchorRoute.Ref &&
+		a.tabletRoute.Ref == b.tabletRoute.Ref && a.catalogRef == b.catalogRef &&
+		a.hasBranch == b.hasBranch && a.branchRef == b.branchRef
 }
 
 // primaryFoldFixedZones is the fold's demand that does not scale with the

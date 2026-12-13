@@ -2887,6 +2887,11 @@ func (c *Collection) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 		if leaf.pendingIndex < 0 {
 			c.primaryPendingParents = append(c.primaryPendingParents, leaf.pending)
 		} else {
+			if !samePrimaryFoldParents(
+				&c.primaryPendingParents[leaf.pendingIndex], &leaf.pending,
+			) {
+				c.primaryPendingRoutesVersion++
+			}
 			c.primaryPendingParents[leaf.pendingIndex] = leaf.pending
 		}
 		c.batchPrimaryPrevVolatile = append(c.batchPrimaryPrevVolatile, prev)

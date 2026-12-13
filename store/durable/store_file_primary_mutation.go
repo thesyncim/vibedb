@@ -1639,6 +1639,9 @@ func (c *Collection) cowBufferedPrimaryMutation(
 			c.primaryPendingParents, pending,
 		)
 	} else {
+		if !samePrimaryFoldParents(&c.primaryPendingParents[pendingIndex], &pending) {
+			c.primaryPendingRoutesVersion++
+		}
 		c.primaryPendingParents[pendingIndex] = pending
 	}
 
@@ -2199,6 +2202,9 @@ func (c *Collection) materializePrimaryParentsOnceLocked() (err error) {
 		!overlayPending && c.primaryTailSplit == nil {
 		return nil
 	}
+	// The fold sorts and rewrites pending entries in place and may fail part
+	// way, so fold admission recounts their parents afterwards.
+	c.primaryPendingRoutesVersion++
 	if overlayPending {
 		c.primaryOverlayMaterializationAttempts.Add(1)
 		defer func() {
@@ -3321,6 +3327,7 @@ stageCheckpointExactAndState:
 	c.inlineFree = nextInline
 	clear(c.primaryPendingParents)
 	c.primaryPendingParents = c.primaryPendingParents[:0]
+	c.primaryPendingRoutesVersion++
 	c.clearPrimaryPendingOverflowRetireLocked()
 	// Record the published cut so the next materialize derives its base from it
 	// rather than a durableState a flush has not yet advanced. A following

@@ -1143,6 +1143,7 @@ func (c *Collection) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) 
 		c.primaryPendingParents[0] = lineage.source
 		clear(c.primaryPendingParents[1:])
 		c.primaryPendingParents = c.primaryPendingParents[:1]
+		c.primaryPendingRoutesVersion++
 	}
 	c.primaryTailSplit = lineage
 	c.installPrimaryExactResidentLocked(staged.preparedExact)

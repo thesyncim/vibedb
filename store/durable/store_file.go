@@ -514,6 +514,16 @@ type Collection struct {
 	// foldParentScratch collects parent-page offsets when fold placement
 	// admission counts the distinct parents of a window near its limit.
 	foldParentScratch []uint64
+	// foldParents keeps the last such count for the pending window alone. It
+	// remains an upper bound while entries are only appended, each adding at
+	// most primaryFoldParentLevels parents, and is recounted once
+	// primaryPendingRoutesVersion moves: an entry's parent pages change, the
+	// window is truncated, or a fold starts rewriting it in place.
+	foldParents struct {
+		count, len int
+		version    uint64
+	}
+	primaryPendingRoutesVersion uint64
 
 	retireScratch []storeio.FreeExtent
 	// retireRefScratch mirrors exact PageRefs opportunistically for cache
