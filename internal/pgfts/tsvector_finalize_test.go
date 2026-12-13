@@ -2,7 +2,9 @@ package pgfts
 
 import (
 	"bytes"
+	"cmp"
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -51,16 +53,12 @@ func referenceFinalizeTSVector(dst *TSVector) {
 }
 
 func sortRawLexPosReference(toks []rawLexPos, arena []byte) {
-	for i := 1; i < len(toks); i++ {
-		for j := i; j > 0; j-- {
-			a, b := toks[j-1], toks[j]
-			c := bytes.Compare(arena[a.off:a.off+a.length], arena[b.off:b.off+b.length])
-			if c < 0 || c == 0 && a.pos <= b.pos {
-				break
-			}
-			toks[j-1], toks[j] = toks[j], toks[j-1]
+	slices.SortFunc(toks, func(a, b rawLexPos) int {
+		if c := bytes.Compare(arena[a.off:a.off+a.length], arena[b.off:b.off+b.length]); c != 0 {
+			return c
 		}
-	}
+		return cmp.Compare(a.pos, b.pos)
+	})
 }
 
 func equalTSVectorOutput(a, b *TSVector) bool {
@@ -171,7 +169,7 @@ responsabilidade civil prescrição obrigação termos artigo código recurso ap
 sentença decisão fundamento matéria facto direito prova testemunha documento prazo despacho processo
 autor réu pedido causa ação execução embargos penhora crédito dívida juros mora incumprimento cláusula
 nulidade anulabilidade caducidade competência jurisdição instância relação supremo constitucional
-norma princípio interpretação aplicação lei decreto regulamento portaria diploma publicação vigência
+norma princípio interpretação aplicação lei decreto regulamento portaria estatuto publicação vigência
 revogação sociedade comercial sócio gerente assembleia deliberação capital quota trabalhador empregador
 despedimento salário férias subsídio contraordenação coima arguido crime pena prisão multa suspensão
 propriedade posse usucapião servidão hipoteca registo predial herança sucessão testamento legítima`)
@@ -204,6 +202,47 @@ propriedade posse usucapião servidão hipoteca registo predial herança sucess�
 		}
 	}
 	return sb.String()
+}
+
+// TestToTSVectorLongDocumentMatchesReference checks whole documents, where a
+// frequent lexeme has over a thousand occurrences and positions run past
+// MaxPosition and are clamped, against the reference on the tokens the call
+// itself staged.
+func TestToTSVectorLongDocumentMatchesReference(t *testing.T) {
+	for _, size := range []int{4 << 10, 32 << 10, 256 << 10} {
+		text := longPortugueseDocument(size)
+		data := []byte(text)
+		for _, cfg := range []Config{ConfigPortuguese, ConfigSimple, ConfigEnglish} {
+			var got, want, fromString TSVector
+			ToTSVectorBytesInto(&got, cfg, data)
+			want.rawToks = append(want.rawToks[:0], got.rawToks...)
+			want.rawArena = append(want.rawArena[:0], got.rawArena...)
+			referenceFinalizeTSVector(&want)
+			if !equalTSVectorOutput(&got, &want) {
+				t.Fatalf("%d-byte document, config %v: to_tsvector differs from the reference (%d lexemes and %d positions, want %d and %d)",
+					size, cfg, len(got.Entries), len(got.Positions), len(want.Entries), len(want.Positions))
+			}
+			ToTSVectorInto(&fromString, cfg, text)
+			if !equalTSVectorOutput(&fromString, &got) {
+				t.Fatalf("%d-byte document, config %v: string and []byte entry points differ", size, cfg)
+			}
+			if size == 256<<10 {
+				most, clamped := 0, 0
+				for _, e := range got.Entries {
+					most = max(most, int(e.PosLen))
+				}
+				for _, p := range got.Positions {
+					if p.Pos() == MaxPosition {
+						clamped++
+					}
+				}
+				if most < 1000 || clamped == 0 {
+					t.Fatalf("config %v: 256 KiB document has at most %d positions per lexeme and %d clamped positions; the test no longer reaches long-document scale",
+						cfg, most, clamped)
+				}
+			}
+		}
+	}
 }
 
 func TestToTSVectorIntoLongDocumentZeroAllocs(t *testing.T) {
@@ -262,6 +301,8 @@ func BenchmarkFinalizeTSVector32K(b *testing.B) {
 	toks := append([]rawLexPos(nil), staged.rawToks...)
 	var v TSVector
 	v.rawArena = append(v.rawArena, staged.rawArena...)
+	v.rawToks = append(v.rawToks[:0], toks...)
+	finalizeTSVector(&v)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
