@@ -406,6 +406,44 @@ func TestReplicatedMuxClientStalledWriteTimeoutAndWakeWaiters(t *testing.T) {
 		}
 	})
 
+	t.Run("caller_deadline_expires_before_ctx_timer_fires", func(t *testing.T) {
+		// The conn write deadline is installed from the caller's deadline;
+		// the caller's context timer never fires here, which pins the
+		// ordering in which the conn reports the timeout first.
+		clientRaw, serverRaw := net.Pipe()
+		defer serverRaw.Close()
+		tc := newDeadlineTrackingConn(clientRaw)
+
+		mux, err := NewReplicatedMuxConn(tc, ReplicatedMuxOptions{
+			MaxInFlight:  8,
+			WriteTimeout: 10 * time.Second,
+		})
+		if err != nil {
+			_ = clientRaw.Close()
+			t.Fatal(err)
+		}
+		defer mux.Close()
+
+		ctx := expiredUnfiredCtx{Context: context.Background(), deadline: time.Now().Add(20 * time.Millisecond)}
+		errCh := make(chan error, 1)
+		go func() {
+			_, callErr := mux.RoundTrip(ctx, testMuxPointReadRequest(state, []byte("unfired-dl")))
+			errCh <- callErr
+		}()
+		var callErr error
+		select {
+		case callErr = <-errCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("write deadline from caller deadline never tripped")
+		}
+		if ctx.Err() != nil {
+			t.Fatal("caller ctx timer must not have fired")
+		}
+		if !errors.Is(callErr, context.DeadlineExceeded) || !errors.Is(callErr, os.ErrDeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded + os.ErrDeadlineExceeded", callErr)
+		}
+	})
+
 	t.Run("caller_ctx_cancel_while_flushing", func(t *testing.T) {
 		clientRaw, serverRaw := net.Pipe()
 		defer serverRaw.Close()
@@ -477,6 +515,39 @@ func TestReplicatedMuxClientStalledWriteTimeoutAndWakeWaiters(t *testing.T) {
 			t.Fatal("expected mux conn closed after interrupted flush")
 		}
 	})
+}
+
+// expiredUnfiredCtx models a caller context whose deadline instant has passed
+// but whose timer has not run yet: the window in which a conn write deadline
+// installed from the same instant can already report os.ErrDeadlineExceeded.
+type expiredUnfiredCtx struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c expiredUnfiredCtx) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func TestMuxCallerExpiryClassifiesByDeadlineInstant(t *testing.T) {
+	past := expiredUnfiredCtx{Context: context.Background(), deadline: time.Now().Add(-time.Millisecond)}
+	if past.Err() != nil {
+		t.Fatal("test context must model an unfired timer")
+	}
+	if got := muxCallerExpiry(past); !errors.Is(got, context.DeadlineExceeded) {
+		t.Fatalf("expired deadline with unfired timer = %v, want context.DeadlineExceeded", got)
+	}
+	future := expiredUnfiredCtx{Context: context.Background(), deadline: time.Now().Add(time.Hour)}
+	if got := muxCallerExpiry(future); got != nil {
+		t.Fatalf("future deadline = %v, want nil (write timeout belongs to the transport)", got)
+	}
+	if got := muxCallerExpiry(context.Background()); got != nil {
+		t.Fatalf("no deadline = %v, want nil", got)
+	}
+	canceled, cancel := context.WithCancelCause(context.Background())
+	cause := errors.New("caller gone")
+	cancel(cause)
+	if got := muxCallerExpiry(canceled); !errors.Is(got, cause) {
+		t.Fatalf("canceled ctx = %v, want its cause", got)
+	}
 }
 
 func TestReplicatedMuxClientPendingBufferCapTripsAndCloses(t *testing.T) {
