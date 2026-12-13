@@ -113,7 +113,7 @@ func TestTypedResultsVirtualCatalogsAndParameterizedReturning(t *testing.T) {
 	descMsgs := c.until(msgReadyForQuery)
 	requireWireOK(t, descMsgs)
 	gotParamOIDs := decodeParameterDescription(t, find(t, descMsgs, msgParameterDesc).body)
-	wantParamOIDs := []int32{0, 0, oidBool, oidJSONB, oidTimestamptz, oidUUID, oidBytea}
+	wantParamOIDs := []int32{0, oidText, oidBool, oidJSONB, oidTimestamptz, oidUUID, oidBytea}
 	if !slices.Equal(gotParamOIDs, wantParamOIDs) {
 		t.Fatalf("ins_orm ParameterDescription = %v, want %v", gotParamOIDs, wantParamOIDs)
 	}

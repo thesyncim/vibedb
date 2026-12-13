@@ -1587,6 +1587,129 @@ func (c *rowDescCatalog) walkSelectForParamOIDs(sel *sqlast.SelectStmt, record f
 	if sel.Having != nil {
 		c.walkExprForParamOIDs(sel, sources, sel.Having, record, depth+1)
 	}
+	for i := range sel.Columns {
+		c.walkScalarForParamOIDs(sel, sources, sel.Columns[i].Scalar, record, depth+1)
+	}
+	for i := range sel.OrderBy {
+		c.walkScalarForParamOIDs(sel, sources, sel.OrderBy[i].Scalar, record, depth+1)
+	}
+}
+
+// isBareParam reports whether expr is exactly one parameter placeholder.
+func isBareParam(expr *sqlast.ScalarExpr) bool {
+	return expr != nil && expr.Kind == sqlast.ScalarLiteral &&
+		expr.Value.Kind == sqlast.OperandParam
+}
+
+// builtinTextArgument reports whether argument arg of a call to the named
+// built-in with argc arguments has PostgreSQL type text. A bare parameter in
+// such a position is text: PostgreSQL resolves it from the function's
+// signature, and no overload of these functions accepts a number there.
+func builtinTextArgument(name string, arg, argc int) bool {
+	switch name {
+	case "upper", "lower", "initcap", "length", "char_length", "character_length",
+		"octet_length", "md5", "ascii", "reverse", "ltrim", "rtrim", "trim", "btrim",
+		"starts_with", "strpos", "translate", "replace", "string_to_array",
+		"regexp_like", "regexp_count", "regexp_substr", "regexp_replace",
+		"regexp_match", "regexp_matches", "regexp_split_to_array",
+		"unaccent", "similarity", "word_similarity", "strict_word_similarity",
+		"soundex", "metaphone", "dmetaphone", "dmetaphone_alt", "difference",
+		"quote_literal", "quote_ident", "quote_nullable", "bit_length":
+		return true
+	case "left", "right", "repeat", "substring", "substr", "date_trunc",
+		"nextval", "currval", "setval":
+		return arg == 0
+	case "split_part":
+		return arg < 2
+	case "lpad", "rpad":
+		return arg != 1
+	case "levenshtein", "levenshtein_less_equal":
+		return arg < 2
+	case "array_to_string":
+		return arg >= 1
+	case "to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery",
+		"websearch_to_tsquery":
+		// The one-argument form takes the document or query text; the
+		// two-argument form takes the configuration first.
+		return arg == argc-1
+	}
+	return false
+}
+
+// builtinReturnsText reports whether the named built-in returns text, so a
+// bare parameter compared with its result is text as well.
+func builtinReturnsText(name string) bool {
+	switch name {
+	case "upper", "lower", "initcap", "md5", "reverse", "ltrim", "rtrim", "trim",
+		"btrim", "translate", "replace", "left", "right", "repeat", "substring",
+		"substr", "split_part", "lpad", "rpad", "array_to_string", "unaccent",
+		"soundex", "metaphone", "dmetaphone", "dmetaphone_alt", "concat",
+		"concat_ws", "regexp_replace", "regexp_substr", "quote_literal",
+		"quote_ident", "quote_nullable", "to_char", "format":
+		return true
+	}
+	return false
+}
+
+// walkScalarForParamOIDs records text for bare parameters that a computed
+// scalar passes to a text argument of a built-in function, and descends into
+// nested scalars, predicates, and subqueries.
+func (c *rowDescCatalog) walkScalarForParamOIDs(
+	sel *sqlast.SelectStmt,
+	sources []sourceRelation,
+	expr *sqlast.ScalarExpr,
+	record func(int, int32, bool),
+	depth int,
+) {
+	if expr == nil || depth > maxRowDescSubqueryDepth*4 {
+		return
+	}
+	switch expr.Kind {
+	case sqlast.ScalarFunc:
+		for i := range expr.Whens {
+			arg := expr.Whens[i].Result
+			if isBareParam(arg) {
+				if builtinTextArgument(expr.Value.Text, i, len(expr.Whens)) {
+					record(arg.Value.Ordinal, oidText, false)
+				}
+				continue
+			}
+			c.walkScalarForParamOIDs(sel, sources, arg, record, depth+1)
+		}
+		return
+	case sqlast.ScalarPredicate:
+		c.walkExprForParamOIDs(sel, sources, expr.Predicate(), record, depth+1)
+		return
+	case sqlast.ScalarSubquery:
+		if sub := expr.Subquery(); sub != nil {
+			c.walkSelectForParamOIDs(sub, record, depth+1)
+		}
+		return
+	case sqlast.ScalarCase:
+		for i := range expr.Whens {
+			c.walkExprForParamOIDs(sel, sources, expr.Whens[i].Predicate, record, depth+1)
+			c.walkScalarForParamOIDs(sel, sources, expr.Whens[i].Match, record, depth+1)
+			c.walkScalarForParamOIDs(sel, sources, expr.Whens[i].Result, record, depth+1)
+		}
+	}
+	c.walkScalarForParamOIDs(sel, sources, expr.Left, record, depth+1)
+	c.walkScalarForParamOIDs(sel, sources, expr.Right, record, depth+1)
+	c.walkScalarForParamOIDs(sel, sources, expr.Else, record, depth+1)
+}
+
+// scalarIsText reports whether a computed comparison operand is known to be
+// text without consulting a bound value.
+func (c *rowDescCatalog) scalarIsText(sel *sqlast.SelectStmt, sources []sourceRelation, expr *sqlast.ScalarExpr) bool {
+	if expr == nil {
+		return false
+	}
+	switch expr.Kind {
+	case sqlast.ScalarFunc:
+		return builtinReturnsText(expr.Value.Text)
+	case sqlast.ScalarPath:
+		return c.resolvePredicatePathOID(sel, sources, expr.Path) == oidText
+	}
+	return false
 }
 
 func (c *rowDescCatalog) walkSetExprForParamOIDs(node *sqlast.SetExpr, record func(int, int32, bool), depth int) {
@@ -1661,8 +1784,20 @@ func (c *rowDescCatalog) walkExprForParamOIDs(
 				if oid := c.resolvePredicatePathOID(sel, sources, expr.ScalarRight.Path); oid != 0 {
 					record(expr.ScalarLeft.Value.Ordinal, oid, false)
 				}
+			} else if isBareParam(expr.ScalarRight) && c.scalarIsText(sel, sources, expr.ScalarLeft) {
+				record(expr.ScalarRight.Value.Ordinal, oidText, false)
+			} else if isBareParam(expr.ScalarLeft) && c.scalarIsText(sel, sources, expr.ScalarRight) {
+				record(expr.ScalarLeft.Value.Ordinal, oidText, false)
 			}
 		}
+		c.walkScalarForParamOIDs(sel, sources, expr.ScalarLeft, record, depth+1)
+		c.walkScalarForParamOIDs(sel, sources, expr.ScalarRight, record, depth+1)
+	case sqlast.ExprLike, sqlast.ExprRegex:
+		// A pattern is text whatever it spells.
+		if expr.Value.Kind == sqlast.OperandParam {
+			record(expr.Value.Ordinal, oidText, false)
+		}
+		c.walkScalarForParamOIDs(sel, sources, expr.ScalarLeft, record, depth+1)
 	case sqlast.ExprIn, sqlast.ExprBetween:
 		if expr.Path != nil {
 			if oid := c.resolvePredicatePathOID(sel, sources, expr.Path); oid != 0 {

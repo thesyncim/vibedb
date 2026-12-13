@@ -54,8 +54,8 @@ func TestSQLCatalogSimpleAndExtendedLifecycle(t *testing.T) {
 		t.Fatalf("flat INSERT tag = %q", got)
 	}
 	if got := decodeParameterDescription(t,
-		find(t, flat, msgParameterDesc).body); !slices.Equal(got, []int32{0, 0, 0, 0}) {
-		t.Fatalf("flat ParameterDescription = %v, want four unspecified scalars", got)
+		find(t, flat, msgParameterDesc).body); !slices.Equal(got, []int32{oidText, oidText, oidText, 0}) {
+		t.Fatalf("flat ParameterDescription = %v, want three text parameters and one unspecified scalar", got)
 	}
 
 	rows := rowsOf(t, c.query(
@@ -76,8 +76,8 @@ func TestSQLCatalogSimpleAndExtendedLifecycle(t *testing.T) {
 		t.Fatalf("UPDATE tag = %q", got)
 	}
 	if got := decodeParameterDescription(t,
-		find(t, update, msgParameterDesc).body); !slices.Equal(got, []int32{oidJSON, 0}) {
-		t.Fatalf("UPDATE ParameterDescription = %v, want [json unspecified]", got)
+		find(t, update, msgParameterDesc).body); !slices.Equal(got, []int32{oidJSON, oidText}) {
+		t.Fatalf("UPDATE ParameterDescription = %v, want [json text]", got)
 	}
 
 	remove := extendedSQL(c, `DELETE FROM docs WHERE id = $1`,
