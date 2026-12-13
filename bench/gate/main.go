@@ -5,6 +5,14 @@
 // counts are reproducible across machine load, while timing is not, so timing
 // has no place in a pass/fail gate.
 //
+// Each benchmark is measured several times per revision and judged on the
+// smallest count seen. A benchmark's own allocations repeat exactly, but the
+// runtime's background work (a timer, a GC worker, a goroutine started by the
+// test binary) can allocate inside a timed section, and at a small fixed
+// iteration count one such allocation is visible: 120 stray bytes over 20
+// iterations report 6 B/op against a zero-allocation baseline. That noise only
+// ever adds, so the minimum is the benchmark's own cost.
+//
 // The comparison is A/B by construction. There is no checked-in baseline file
 // because allocation counts legitimately differ across GOOS (a darwin-only
 // hole-punch path allocates differently than its linux fallback), so a baseline
@@ -36,6 +44,10 @@ const (
 	bytesToleranceNumerator   = 105
 	bytesToleranceDenominator = 100
 )
+
+// measurements is how many times each benchmark runs per revision. The gate
+// keeps the smallest allocs/op and B/op of them: see the package comment.
+const measurements = 3
 
 // metricPolicy records which measured metrics a curated benchmark is gated on.
 // A metric that is measured but not gated is still printed for context.
@@ -253,15 +265,15 @@ func benchExperiment() string {
 }
 
 // goTestBench runs one benchmark group and returns its stdout. It fixes
-// -run '^$' (no tests), -count=1 (no result caching), and -benchmem (so B/op
-// and allocs/op are always present).
+// -run '^$' (no tests), -count=measurements (an explicit count also disables
+// result caching), and -benchmem (so B/op and allocs/op are always present).
 func goTestBench(dir, pkg, pattern, benchtime string) (string, error) {
 	cmd := exec.Command("go", "test",
 		"-run", "^$",
 		"-bench", pattern,
 		"-benchmem",
 		"-benchtime", benchtime,
-		"-count=1",
+		"-count="+strconv.Itoa(measurements),
 		pkg,
 	)
 	cmd.Dir = dir
@@ -274,8 +286,9 @@ func goTestBench(dir, pkg, pattern, benchtime string) (string, error) {
 }
 
 // parseBenchmarks reads go test -benchmem output and returns the allocs/op and
-// B/op for every reported benchmark line. It fails closed: a benchmark line
-// without both metrics is an error, not a silently dropped row.
+// B/op for every reported benchmark. A benchmark reported more than once
+// (-count) keeps the smallest value of each metric. It fails closed: a
+// benchmark line without both metrics is an error, not a silently dropped row.
 func parseBenchmarks(text string) (map[string]result, error) {
 	out := map[string]result{}
 	sc := bufio.NewScanner(strings.NewReader(text))
@@ -313,6 +326,10 @@ func parseBenchmarks(text string) (map[string]result, error) {
 		}
 		if !haveAllocs || !haveBytes {
 			return nil, fmt.Errorf("benchmark %q line lacks -benchmem metrics: %q", name, line)
+		}
+		if seen, ok := out[name]; ok {
+			r.allocs = min(r.allocs, seen.allocs)
+			r.bytes = min(r.bytes, seen.bytes)
 		}
 		out[name] = r
 	}

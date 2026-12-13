@@ -6,6 +6,13 @@ Compares `allocs/op` and `B/op` against a Git base built in a temporary
 detached worktree on the same machine (`GOEXPERIMENT=simd` default; set
 `GOEXPERIMENT=nosimd` for portable). Never gates elapsed time.
 
+Each benchmark runs three times per revision and is judged on the smallest
+`allocs/op` and `B/op` seen. A benchmark's own allocations repeat exactly;
+the runtime's background work can add an allocation to a timed section, and at
+5 or 20 iterations a single one is visible (120 stray bytes over 20 iterations
+read as 6 B/op). That noise only adds, so the minimum is the benchmark's own
+cost, and a regression still shows in every measurement.
+
 ## Run
 
 ```sh

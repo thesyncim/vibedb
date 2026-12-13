@@ -2704,8 +2704,11 @@ func TestConcurrentPrimaryContextPoolExhaustionWakesWithoutLoss(t *testing.T) {
 
 	const waiting = 64
 	acquired := make(chan uint8, waiting)
+	var released sync.WaitGroup
+	released.Add(waiting)
 	for range waiting {
 		go func() {
+			defer released.Done()
 			context := pool.acquire()
 			acquired <- context.poolSlot
 			pool.release(context)
@@ -2733,6 +2736,10 @@ func TestConcurrentPrimaryContextPoolExhaustionWakesWithoutLoss(t *testing.T) {
 			t.Fatalf("waiter %d remained blocked after chained releases", i)
 		}
 	}
+	// A waiter reports its slot before it releases it, so the last report can
+	// arrive while that waiter still holds slot 0. The free mask is only
+	// meaningful once every waiter has returned.
+	released.Wait()
 	for _, context := range held[1:] {
 		pool.release(context)
 	}
