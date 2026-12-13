@@ -196,10 +196,10 @@ func (failingCanonicalRowReader) ReadFrontendDrainRuntimeCatalogRoute(
 	return gateway.FrontendDrainRuntimeCatalogRoute{}, gateway.ErrReplicatedCatalogConflict
 }
 
-func (failingCanonicalRowReader) ReadFrontendDrainRuntimeRow(
-	context.Context, gateway.FrontendDrainRuntimeRowKey,
-) (gateway.FrontendDrainRuntimeRow, error) {
-	return gateway.FrontendDrainRuntimeRow{}, gateway.ErrReplicatedCatalogConflict
+func (failingCanonicalRowReader) ReadFrontendDrainRuntimeRows(
+	context.Context, []gateway.FrontendDrainRuntimeRowKey, []gateway.FrontendDrainRuntimeRow,
+) error {
+	return gateway.ErrReplicatedCatalogConflict
 }
 
 func TestReadLiveControlDirectoryFallsBackWhenLocalRowsAreNotLeader(t *testing.T) {

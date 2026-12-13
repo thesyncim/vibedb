@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -22,19 +25,26 @@ func (fixture *frontendDrainRuntimeRowsFixture) ReadFrontendDrainRuntimeCatalogR
 	return fixture.route, nil
 }
 
-func (fixture *frontendDrainRuntimeRowsFixture) ReadFrontendDrainRuntimeRow(
-	_ context.Context, key FrontendDrainRuntimeRowKey,
-) (FrontendDrainRuntimeRow, error) {
-	encoded, ok := key.EncodedKey()
-	if !ok {
-		return FrontendDrainRuntimeRow{}, ErrReplicatedCatalog
+func (fixture *frontendDrainRuntimeRowsFixture) ReadFrontendDrainRuntimeRows(
+	_ context.Context, keys []FrontendDrainRuntimeRowKey, dst []FrontendDrainRuntimeRow,
+) error {
+	if len(keys) != len(dst) {
+		return ErrReplicatedCatalog
 	}
-	row, found := fixture.rows[string(encoded)]
-	if !found {
-		return FrontendDrainRuntimeRow{Applied: 1, Fence: fixture.rowFence()}, nil
+	for index, key := range keys {
+		encoded, ok := key.EncodedKey()
+		if !ok {
+			return ErrReplicatedCatalog
+		}
+		row, found := fixture.rows[string(encoded)]
+		if !found {
+			dst[index] = FrontendDrainRuntimeRow{Applied: 100, Fence: fixture.rowFence()}
+			continue
+		}
+		row.Value = bytes.Clone(row.Value)
+		dst[index] = row
 	}
-	row.Value = bytes.Clone(row.Value)
-	return row, nil
+	return nil
 }
 
 func (fixture *frontendDrainRuntimeRowsFixture) rowFence() raftservice.ServingFence {
@@ -186,6 +196,144 @@ func TestFrontendDrainRuntimeRowKeyIsClosedAndCanonical(t *testing.T) {
 		}
 		if encoded, ok := key.EncodedKey(); ok || encoded != nil {
 			t.Fatalf("invalid key encoded: %+v -> %x", key, encoded)
+		}
+	}
+}
+
+// frontendDrainRuntimeCatalogPublication returns the head and witness rows a
+// catalog publication of generation commits together.
+func frontendDrainRuntimeCatalogPublication(t *testing.T, generation uint64) (head, witness []byte) {
+	t.Helper()
+	snapshot := testCatalogAuthoritySnapshot(t, generation)
+	head, err := appendReplicatedCatalogDocument(nil, snapshot, maxReplicatedCatalogBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness, err = appendReplicatedCatalogHeadWitness(nil, snapshot.Generation(), head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return head, witness
+}
+
+func (fixture *frontendDrainRuntimeRowsFixture) set(kind FrontendDrainRuntimeRowKind, value []byte) {
+	encoded, ok := (FrontendDrainRuntimeRowKey{Kind: kind}).EncodedKey()
+	if !ok {
+		panic("frontend drain runtime row kind did not encode")
+	}
+	row := fixture.rows[string(encoded)]
+	row.Found, row.Value = value != nil, bytes.Clone(value)
+	fixture.rows[string(encoded)] = row
+}
+
+// publishingRowsFixture applies one catalog publication right after the first
+// reader call that returned the head row. Like the catalog owner, it lets a
+// commit land between two reader calls but never inside one.
+type publishingRowsFixture struct {
+	*frontendDrainRuntimeRowsFixture
+	head, witness []byte
+	published     bool
+}
+
+func (fixture *publishingRowsFixture) ReadFrontendDrainRuntimeRows(
+	ctx context.Context, keys []FrontendDrainRuntimeRowKey, dst []FrontendDrainRuntimeRow,
+) error {
+	err := fixture.frontendDrainRuntimeRowsFixture.ReadFrontendDrainRuntimeRows(ctx, keys, dst)
+	if err != nil || fixture.published || !slices.ContainsFunc(keys, func(key FrontendDrainRuntimeRowKey) bool {
+		return key.Kind == FrontendDrainRuntimeCatalogHeadRow
+	}) {
+		return err
+	}
+	fixture.published = true
+	for key, row := range fixture.rows {
+		row.Applied++
+		fixture.rows[key] = row
+	}
+	fixture.set(FrontendDrainRuntimeCatalogHeadRow, fixture.head)
+	fixture.set(FrontendDrainRuntimeCatalogWitnessRow, fixture.witness)
+	return nil
+}
+
+// A catalog publication that commits right after the head is read must never
+// be judged corruption. The proof reads head, genesis and witness in one call,
+// so the publication falls after all three; the final head re-check then sees
+// the newer head and the next attempt reads the published generation.
+func TestReadFrontendDrainRuntimeCutFromRowsPublicationAfterHeadIsNotConflict(t *testing.T) {
+	fixture := newFrontendDrainRuntimeRowsFixture(t)
+	head, witness := frontendDrainRuntimeCatalogPublication(t, 6)
+	reader := &publishingRowsFixture{frontendDrainRuntimeRowsFixture: fixture, head: head, witness: witness}
+	cut, err := ReadFrontendDrainRuntimeCutFromRows(context.Background(), reader)
+	if err != nil {
+		t.Fatalf("publication after the head read failed the proof: %v", err)
+	}
+	if !reader.published || cut.Catalog == nil || cut.Catalog.Generation() != 6 ||
+		cut.CatalogHeadDigest != scalingDigest(head) {
+		t.Fatalf("published=%v cut catalog=%+v", reader.published, cut.Catalog)
+	}
+}
+
+func TestReadFrontendDrainRuntimeCutFromRowsCommittedProofCorruptionIsConflict(t *testing.T) {
+	_, staleWitness := frontendDrainRuntimeCatalogPublication(t, 4)
+	for _, test := range []struct {
+		name  string
+		kind  FrontendDrainRuntimeRowKind
+		value []byte
+	}{
+		{name: "witness of another generation", kind: FrontendDrainRuntimeCatalogWitnessRow, value: staleWitness},
+		{name: "missing witness", kind: FrontendDrainRuntimeCatalogWitnessRow},
+		{name: "malformed genesis", kind: FrontendDrainRuntimeCatalogGenesisRow, value: []byte("not a genesis proof")},
+		{name: "missing genesis", kind: FrontendDrainRuntimeCatalogGenesisRow},
+		{name: "missing head beside proof", kind: FrontendDrainRuntimeCatalogHeadRow},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newFrontendDrainRuntimeRowsFixture(t)
+			fixture.set(test.kind, test.value)
+			_, err := ReadFrontendDrainRuntimeCutFromRows(context.Background(), fixture)
+			if !errors.Is(err, ErrReplicatedCatalogConflict) || errors.Is(err, errFrontendDrainRuntimeRowsChanged) ||
+				!strings.Contains(err.Error(), "catalog proof attempt 1") {
+				t.Fatalf("committed proof corruption error=%v", err)
+			}
+		})
+	}
+	t.Run("empty catalog relation", func(t *testing.T) {
+		fixture := newFrontendDrainRuntimeRowsFixture(t)
+		for _, kind := range []FrontendDrainRuntimeRowKind{FrontendDrainRuntimeCatalogHeadRow,
+			FrontendDrainRuntimeCatalogGenesisRow, FrontendDrainRuntimeCatalogWitnessRow} {
+			fixture.set(kind, nil)
+		}
+		_, err := ReadFrontendDrainRuntimeCutFromRows(context.Background(), fixture)
+		if !errors.Is(err, ErrReplicatedCatalogMissing) || errors.Is(err, ErrReplicatedCatalogConflict) {
+			t.Fatalf("empty catalog error=%v", err)
+		}
+	})
+}
+
+// failingProofRowsFixture fails every reader call that includes kind.
+type failingProofRowsFixture struct {
+	*frontendDrainRuntimeRowsFixture
+	kind FrontendDrainRuntimeRowKind
+	err  error
+}
+
+func (fixture *failingProofRowsFixture) ReadFrontendDrainRuntimeRows(
+	ctx context.Context, keys []FrontendDrainRuntimeRowKey, dst []FrontendDrainRuntimeRow,
+) error {
+	for _, key := range keys {
+		if key.Kind == fixture.kind {
+			return fixture.err
+		}
+	}
+	return fixture.frontendDrainRuntimeRowsFixture.ReadFrontendDrainRuntimeRows(ctx, keys, dst)
+}
+
+func TestReadFrontendDrainRuntimeCutFromRowsProofReadErrorIsNotConflict(t *testing.T) {
+	for _, kind := range []FrontendDrainRuntimeRowKind{FrontendDrainRuntimeCatalogGenesisRow,
+		FrontendDrainRuntimeCatalogWitnessRow} {
+		reader := &failingProofRowsFixture{frontendDrainRuntimeRowsFixture: newFrontendDrainRuntimeRowsFixture(t),
+			kind: kind, err: raftmodel.ErrReadLeadershipLost}
+		_, err := ReadFrontendDrainRuntimeCutFromRows(context.Background(), reader)
+		if !errors.Is(err, raftmodel.ErrReadLeadershipLost) || errors.Is(err, ErrReplicatedCatalogConflict) {
+			t.Fatalf("kind %d read error=%v", kind, err)
 		}
 	}
 }

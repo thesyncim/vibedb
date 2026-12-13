@@ -236,14 +236,14 @@ func (reader *rf3DynamicCatalogRows) ReadFrontendDrainRuntimeCatalogRoute(
 	return active.ReadFrontendDrainRuntimeCatalogRoute(ctx)
 }
 
-func (reader *rf3DynamicCatalogRows) ReadFrontendDrainRuntimeRow(
-	ctx context.Context, key gateway.FrontendDrainRuntimeRowKey,
-) (gateway.FrontendDrainRuntimeRow, error) {
+func (reader *rf3DynamicCatalogRows) ReadFrontendDrainRuntimeRows(
+	ctx context.Context, keys []gateway.FrontendDrainRuntimeRowKey, dst []gateway.FrontendDrainRuntimeRow,
+) error {
 	active, err := reader.resolve(ctx)
 	if err != nil {
-		return gateway.FrontendDrainRuntimeRow{}, err
+		return err
 	}
-	return active.ReadFrontendDrainRuntimeRow(ctx, key)
+	return active.ReadFrontendDrainRuntimeRows(ctx, keys, dst)
 }
 
 var _ gateway.FrontendDrainRuntimeCutRowReader = (*rf3DynamicCatalogRows)(nil)
