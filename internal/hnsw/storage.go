@@ -116,6 +116,48 @@ func (s *vectorStore) appendPrepared(prepared []float32, sq8Scratch, sq4Scratch 
 	return id, nil
 }
 
+// growTo extends every slab to hold exactly n vectors without writing their
+// contents, so parallel builders can fill disjoint slots with writePreparedAt.
+// The caller must have reserved capacity for n vectors (so no slab
+// reallocates) and validated n against the int32 node-id limit.
+func (s *vectorStore) growTo(n int) {
+	if s.keepF32 {
+		s.f32 = s.f32[:n*s.dim]
+	}
+	switch s.quant {
+	case QuantSQ8:
+		s.sq8 = s.sq8[:n*s.dim]
+		s.meta = s.meta[:n]
+	case QuantSQ4:
+		s.sq4 = s.sq4[:n*s.sq4Stride]
+		s.sq4Meta = s.sq4Meta[:n]
+	}
+	s.count = n
+}
+
+// writePreparedAt stores an already validated (and, for MetricCosine,
+// L2-normalized) vector into slot id created by growTo. It produces exactly
+// the bytes appendPrepared would and touches only slot id, so distinct slots
+// may be written concurrently.
+func (s *vectorStore) writePreparedAt(id uint32, prepared []float32, sq8Scratch, sq4Scratch []byte) {
+	if s.keepF32 {
+		copy(s.vecF32(id), prepared)
+	}
+	switch s.quant {
+	case QuantSQ8:
+		m := quantizeSQ8Signed(prepared, sq8Scratch[:s.dim])
+		if s.metric == MetricCosine {
+			m = m.normalizeUnit(s.dim)
+		}
+		copy(s.vecSQ8(id), sq8Scratch[:s.dim])
+		s.meta[id] = m
+	case QuantSQ4:
+		m := quantizeSQ4Meta(prepared, sq4Scratch[:s.sq4Stride], s.metric == MetricCosine)
+		copy(s.vecSQ4(id), sq4Scratch[:s.sq4Stride])
+		s.sq4Meta[id] = m
+	}
+}
+
 func (s *vectorStore) vecF32(id uint32) []float32 {
 	base := int(id) * s.dim
 	return s.f32[base : base+s.dim]

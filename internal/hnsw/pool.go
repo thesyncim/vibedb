@@ -352,6 +352,11 @@ type insertScratch struct {
 	sq4Buf     []byte
 	sq4Even    []byte
 	sq4Odd     []byte
+
+	// Parallel-build only: neighbor ids copied out under a stripe lock, and
+	// per-layer neighbor selections held until the node is linked bottom-up.
+	nbBuf    []uint32
+	levelSel [][]candidate
 }
 
 func newInsertScratch(dim int, quant Quantization, initNodes int) insertScratch {
