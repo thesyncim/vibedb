@@ -791,8 +791,8 @@ func TestMultiColumnUniqueOnlineDDLPlanBuildAlterAndDropDependencies(t *testing.
 		t.Fatalf("planned multi-column unique index = %+v ok=%t", idxMeta, ok)
 	}
 	relPlacement, ok := nextSnap.Placement(idxMeta.Relation)
-	if !ok || !slices.Equal(relPlacement.Columns, []string{"/a"}) {
-		t.Fatalf("global index placement = %+v ok=%t, want colocated Columns=[/a]", relPlacement, ok)
+	if !ok || !relPlacement.Colocated || !slices.Equal(relPlacement.Columns, []string{"/a", "/b"}) {
+		t.Fatalf("global index placement = %+v ok=%t, want colocated Columns=[/a /b]", relPlacement, ok)
 	}
 	readySnap, err := BuildGlobalIndexLifecycleTransition(nextSnap, "messages", "uq_ab", IndexReady)
 	if err != nil {

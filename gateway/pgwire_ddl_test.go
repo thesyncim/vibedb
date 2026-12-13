@@ -220,6 +220,9 @@ func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
 	accepted := []string{
 		`CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER NOT NULL, s TEXT, amount NUMERIC)`,
 		`CREATE TABLE t (id TEXT, n INTEGER, PRIMARY KEY (id))`,
+		`CREATE TABLE t (a TEXT, b INTEGER, PRIMARY KEY (a, b))`,
+		`CREATE TABLE t (a TEXT, b INTEGER, c TEXT, d BIGINT, v TEXT, PRIMARY KEY (a, b, c, d))`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER NOT NULL) USING columnar`,
 		`CREATE TABLE t (id TEXT PRIMARY KEY, s TEXT DEFAULT 'x')`,
 		`CREATE TABLE t (id TEXT PRIMARY KEY, s INTEGER DEFAULT nextval('t_s_seq'))`,
 		`CREATE TABLE t (id TEXT PRIMARY KEY, c INTEGER CHECK (c > 0))`,
@@ -237,6 +240,8 @@ func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
 		`CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES parent (x, y) ON DELETE CASCADE)`,
 		`ALTER TABLE t ADD COLUMN c TEXT`,
 		`ALTER TABLE t ADD COLUMN IF NOT EXISTS c INTEGER`,
+		`ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'x'`,
+		`ALTER TABLE t ADD COLUMN c TEXT NOT NULL DEFAULT 'x'`,
 		`ALTER TABLE t DROP COLUMN c`,
 		`ALTER TABLE t DROP COLUMN IF EXISTS c`,
 		`ALTER TABLE t ALTER COLUMN c SET NOT NULL`,
@@ -256,7 +261,8 @@ func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
 	}
 	refused := []string{
 		`CREATE TABLE t (id TEXT PRIMARY KEY, s INTEGER DEFAULT currval('t_s_seq'))`,
-		`CREATE TABLE t (a TEXT, b INTEGER, PRIMARY KEY (a, b))`,
+		`CREATE TABLE t (a TEXT, b TEXT, c TEXT, d TEXT, e TEXT, PRIMARY KEY (a, b, c, d, e))`,
+		`CREATE TABLE t (id BOOLEAN PRIMARY KEY)`,
 		`CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT) USING hash`,
 		`CREATE TABLE t (id TEXT)`,
 		`CREATE UNIQUE INDEX uq_part ON t (a) WHERE a > 0`,
@@ -267,7 +273,7 @@ func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
 		`ALTER TABLE t ALTER COLUMN a.b TYPE TEXT`,
 		`ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (p) REFERENCES parent (id)`,
 		`ALTER TABLE t ADD COLUMN c INTEGER NOT NULL`,
-		`ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'x'`,
+		`ALTER TABLE t ADD COLUMN c INTEGER DEFAULT nextval('t_c_seq')`,
 		`ALTER TABLE t ADD COLUMN c INTEGER CHECK (c > 0)`,
 		`ALTER TABLE t ADD COLUMN c TEXT UNIQUE`,
 		`ALTER TABLE t ADD COLUMN c SERIAL`,

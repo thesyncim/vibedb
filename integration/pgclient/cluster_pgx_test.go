@@ -54,7 +54,8 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	for _, refused := range []string{
 		`CREATE TABLE bad (id TEXT PRIMARY KEY, a TEXT) USING hash`,
 		`CREATE TABLE bad (id TEXT PRIMARY KEY, s INTEGER DEFAULT currval('s'))`,
-		`CREATE TABLE bad (a TEXT, b TEXT, PRIMARY KEY (a, b))`,
+		`CREATE TABLE bad (a TEXT, b TEXT, c TEXT, d TEXT, e TEXT, PRIMARY KEY (a, b, c, d, e))`,
+		`CREATE TABLE bad (id BOOLEAN PRIMARY KEY)`,
 		`CREATE UNIQUE INDEX uq_accounts_partial ON accounts (owner) WHERE balance > 0`,
 		`ALTER TABLE accounts DROP COLUMN owner CASCADE`,
 		`ALTER TABLE accounts ADD CONSTRAINT fk_acct FOREIGN KEY (owner) REFERENCES ledger (id)`,
@@ -77,6 +78,16 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	_, err = conn.Exec(ctx, `INSERT INTO uq_profiles (id, email, age) VALUES ($1, $2, $3)`, "u-3", "b@example.com", int64(-1))
 	expectCode(t, "CHECK violation", "23514", err)
 
+	// Composite PRIMARY KEY (k1..k4) enforces end-to-end over pgx across the RF3 cluster.
+	mustExec(t, ctx, conn, `CREATE TABLE comp_edges (src TEXT, dst TEXT, weight INTEGER NOT NULL, PRIMARY KEY (src, dst))`)
+	mustExec(t, ctx, conn, `INSERT INTO comp_edges (src, dst, weight) VALUES ($1, $2, $3)`, "n1", "n2", int64(42))
+	var weight int64
+	if err := conn.QueryRow(ctx, `SELECT weight FROM comp_edges WHERE src = $1 AND dst = $2`, "n1", "n2").Scan(&weight); err != nil || weight != 42 {
+		t.Fatalf("composite PK SELECT = %d, %v; want 42", weight, err)
+	}
+	_, err = conn.Exec(ctx, `INSERT INTO comp_edges (src, dst, weight) VALUES ($1, $2, $3)`, "n1", "n2", int64(99))
+	expectCode(t, "duplicate composite PK", "23505", err)
+
 	mustExec(t, ctx, conn, `ALTER TABLE accounts ADD COLUMN region TEXT`)
 	_, err = conn.Exec(ctx, `ALTER TABLE accounts ADD COLUMN region TEXT`)
 	expectCode(t, "duplicate ADD COLUMN", "42701", err)
@@ -88,7 +99,7 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM accounts`, 0)
 	// A refused DDL statement leaves no table behind and does not block the
 	// next one on the same connection.
-	_, err = conn.Exec(ctx, `CREATE TABLE bad (a TEXT, b TEXT, PRIMARY KEY (a, b))`)
+	_, err = conn.Exec(ctx, `CREATE TABLE bad (a TEXT, b TEXT, c TEXT, d TEXT, e TEXT, PRIMARY KEY (a, b, c, d, e))`)
 	expectCode(t, "refused CREATE TABLE", "0A000", err)
 	mustExec(t, ctx, conn, `CREATE TABLE audit (id TEXT PRIMARY KEY, note TEXT)`)
 	mustExec(t, ctx, conn, `INSERT INTO audit (id, note) VALUES ($1, $2)`, "a-1", "after a refused DDL")

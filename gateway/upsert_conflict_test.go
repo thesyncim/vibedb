@@ -70,7 +70,7 @@ func TestReplicatedSQLMutationInputCountAcceptsComputedConflictUpdate(t *testing
 	statement := replicatedSQLBoundStatement{
 		prepared: &PreparedPlan{statement: *parsed},
 		bound:    &BoundWritePlan{rowKeys: make([][]distribution.Scalar, 1), insertDoc: []byte(`{"id":"a","value":"b"}`)},
-		profile:  ReplicatedTableProfile{Relation: 1},
+		profile:  ReplicatedTableProfile{Relation: 1, PrimaryKeys: []string{"/id"}},
 	}
 	statement.bound.rowKeys[0] = make([]distribution.Scalar, 1)
 	count, err := replicatedSQLMutationInputCount(&statement)
