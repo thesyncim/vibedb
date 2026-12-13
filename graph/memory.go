@@ -317,6 +317,11 @@ func (r *MemoryReader) HyperByContextInto(contextID NodeID, filter HyperFilter, 
 	return dst
 }
 
+// ColdRecordInto implements View (MemoryReader does not store cold records).
+func (r *MemoryReader) ColdRecordInto(_ NodeID, dst []byte) ([]byte, bool) {
+	return dst, false
+}
+
 // Closed reports whether Close has been called on r.
 func (r *MemoryReader) Closed() bool {
 	if r == nil {

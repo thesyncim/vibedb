@@ -1,0 +1,176 @@
+//go:build !race
+
+package graph
+
+import (
+	"runtime"
+	"testing"
+)
+
+func assertGraphZeroAlloc(t *testing.T, name string, runs int, fn func()) {
+	t.Helper()
+	fn()
+
+	allocs := testing.AllocsPerRun(runs, fn)
+	if allocs != 0 {
+		t.Fatalf("%s allocated %v allocs/op, want 0", name, allocs)
+	}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		fn()
+	}
+	runtime.ReadMemStats(&after)
+	if delta := after.Mallocs - before.Mallocs; delta != 0 {
+		t.Fatalf("%s caused %d total heap mallocs across %d runs, want 0", name, delta, runs)
+	}
+}
+
+func TestVGraphAndDeltaHotPathsZeroAlloc(t *testing.T) {
+	const seed uint64 = 0xfeedfacecafebeef
+	vb := NewVGraphBuilder(1)
+	if err := vb.SetHashSeed(seed); err != nil {
+		t.Fatal(err)
+	}
+	sp0, err := vb.AddSpan(Span{DocOrd: 7, StartByte: 0, EndByte: 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k0 := HashKey(seed, []byte("n0"))
+	k1 := HashKey(seed, []byte("n1"))
+	k2 := HashKey(seed, []byte("n2"))
+	k3 := HashKey(seed, []byte("n3"))
+
+	n0, err := vb.AddNode(NodeMeta{
+		KeyHash: k0, Kind: 1, FromDay: -30000, ToDay: UnknownDay,
+		Tree: TreeLink{Parent: InvalidNodeID, SubtreeEnd: 1, DocSpanStart: 0, DocSpanCount: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n1, err := vb.AddNode(NodeMeta{
+		KeyHash: k1, Kind: 2, FromDay: -1461, ToDay: UnknownDay,
+		Tree: TreeLink{Parent: n0, SubtreeEnd: 1, DocSpanStart: 1, DocSpanCount: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2, err := vb.AddNode(NodeMeta{KeyHash: k2, Kind: 3, FromDay: 0, ToDay: UnknownDay})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n3, err := vb.AddNode(NodeMeta{KeyHash: k3, Kind: 4, FromDay: 100, ToDay: UnknownDay})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vb.AddEdge(n0, Edge{Target: n1, Span: sp0, FromDay: -30000, Type: 2, Confidence: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vb.AddEdge(n2, Edge{Target: n1, Span: sp0, FromDay: -1461, Type: 2, Confidence: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vb.AddEdge(n2, Edge{Target: n3, Span: sp0, FromDay: -100, Type: 2, Confidence: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vb.AddEdge(n3, Edge{Target: n1, Span: sp0, FromDay: 0, Type: 2, Confidence: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vb.AddHyper(HyperTuple{Context: n0, Subject: n2, Object: n1, Span: sp0, FromDay: -1461, Type: 4, Role: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vb.SetColdRecord(n0, []byte("zero-alloc-cold-payload")); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := vb.SealBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vr, err := OpenVGraphBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vr.Close()
+
+	// Build a DeltaOverlay mutating n3 while leaving n0/n1/n2 fast-path or mixed.
+	db, err := NewDeltaBuilder(vr, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AppendDocSpan(n3, DocSpanRange{Start: 90, Count: 2, Source: DocSpanSourceImplicit}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddEdge(n3, Edge{Target: n0, Span: sp0, FromDay: 0, Type: 2, Confidence: 200}); err != nil {
+		t.Fatal(err)
+	}
+	ov, err := db.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ov.Close()
+
+	edges := make([]Edge, 0, 16)
+	hypers := make([]HyperTuple, 0, 16)
+	nodes := make([]NodeID, 0, 16)
+	spans := make([]DocSpanRange, 0, 8)
+	scores := make([]PPRScore, 0, 16)
+	cold := make([]byte, 0, 64)
+
+	var is IntersectScratch
+	is.Prepare(vr.NodeCount())
+	var ts TraverseScratch
+	ts.Prepare(vr.NodeCount())
+	var ps PPRScratch
+	ps.Prepare(vr.NodeCount())
+
+	ef := EdgeFilter{HasType: true, Type: 2, HasMaxFromDay: true, MaxFromDay: 0}
+	hf := HyperFilter{HasType: true, Type: 4, HasRole: true, Role: 1}
+	seeds := []NodeID{n2}
+	pprCfg := PPRConfig{TopK: 4, MaxPushes: 512}
+
+	assertGraphZeroAlloc(t, "VGraphReader.View+Traversals", 200, func() {
+		if id, ok := vr.LookupByHash(k0); !ok || id != n0 {
+			panic("lookup")
+		}
+		if _, ok := vr.NodeMeta(n0); !ok {
+			panic("meta")
+		}
+		edges = vr.OutEdgesInto(n0, ef, edges[:0])
+		edges = vr.InEdgesInto(n1, ef, edges[:0])
+		hypers = vr.HyperByContextInto(n0, hf, hypers[:0])
+		spans = vr.DocSpansInto(n0, spans[:0])
+		var okCold bool
+		cold, okCold = vr.ColdRecordInto(n0, cold[:0])
+		nodes = vr.SubtreeUnionIntersectInto(n2, n0, ef, &is, nodes[:0])
+		scores = vr.PPRInto(seeds, pprCfg, &ps, scores[:0])
+		nodes = vr.TraverseTypedInto(seeds, 2, DirBoth, ef, &ts, nodes[:0])
+		if !okCold || len(cold) == 0 || len(edges) == 0 || len(hypers) == 0 || len(spans) == 0 || len(nodes) == 0 || len(scores) == 0 {
+			panic("empty")
+		}
+	})
+
+	assertGraphZeroAlloc(t, "DeltaOverlay.View+Traversals", 200, func() {
+		if id, ok := ov.LookupByHash(k0); !ok || id != n0 {
+			panic("delta lookup")
+		}
+		if _, ok := ov.NodeMeta(n1); !ok {
+			panic("delta meta fast")
+		}
+		// Unmodified fast-path node n2 & mutated node n3.
+		edges = ov.OutEdgesInto(n2, ef, edges[:0])
+		edges = ov.OutEdgesInto(n3, ef, edges[:0])
+		edges = ov.InEdgesInto(n1, ef, edges[:0])
+		edges = ov.InEdgesInto(n0, ef, edges[:0])
+		hypers = ov.HyperByContextInto(n0, hf, hypers[:0])
+		spans = ov.DocSpansInto(n3, spans[:0])
+		var okCold bool
+		cold, okCold = ov.ColdRecordInto(n0, cold[:0])
+		nodes = ov.SubtreeUnionIntersectInto(n2, n0, ef, &is, nodes[:0])
+		scores = ov.PPRInto(seeds, pprCfg, &ps, scores[:0])
+		nodes = ov.TraverseTypedInto(seeds, 2, DirBoth, ef, &ts, nodes[:0])
+		if !okCold || len(cold) == 0 || len(edges) == 0 || len(hypers) == 0 || len(spans) == 0 || len(nodes) == 0 || len(scores) == 0 {
+			panic("delta empty")
+		}
+	})
+}

@@ -1,0 +1,583 @@
+package graph
+
+import "github.com/thesyncim/vibedb/internal/vgraph"
+
+// DeltaBuilder constructs an immutable Copy-on-Write DeltaOverlay layered over
+// a sealed VGraphReader or derived from a parent DeltaOverlay.
+type DeltaBuilder struct {
+	inner *vgraph.DeltaBuilder
+}
+
+// NewDeltaBuilder creates a DeltaBuilder layered on top of base.
+func NewDeltaBuilder(base *VGraphReader, generation uint64) (*DeltaBuilder, error) {
+	if base == nil || base.inner == nil {
+		return nil, vgraph.ErrClosed
+	}
+	b, err := vgraph.NewDeltaBuilder(base.inner, generation)
+	if err != nil {
+		return nil, err
+	}
+	return &DeltaBuilder{inner: b}, nil
+}
+
+// NewDeltaBuilderWithExpectedBase verifies base's full content SHA-256 matches
+// expectedBaseSHA256 before initializing the builder.
+func NewDeltaBuilderWithExpectedBase(base *VGraphReader, expectedBaseSHA256 [32]byte, generation uint64) (*DeltaBuilder, error) {
+	if base == nil || base.inner == nil {
+		return nil, vgraph.ErrClosed
+	}
+	b, err := vgraph.NewDeltaBuilderWithExpectedBase(base.inner, expectedBaseSHA256, generation)
+	if err != nil {
+		return nil, err
+	}
+	return &DeltaBuilder{inner: b}, nil
+}
+
+// DeriveDeltaBuilder creates a new generation DeltaBuilder derived copy-on-write
+// from parent, sharing unchanged 4096-bit Out/In tombstone chunks.
+func DeriveDeltaBuilder(parent *DeltaOverlay, generation uint64) (*DeltaBuilder, error) {
+	if parent == nil || parent.inner == nil {
+		return nil, vgraph.ErrClosed
+	}
+	b, err := vgraph.DeriveDeltaBuilder(parent.inner, generation)
+	if err != nil {
+		return nil, err
+	}
+	return &DeltaBuilder{inner: b}, nil
+}
+
+// SetOnClose attaches an optional teardown hook executed once on Close.
+func (b *DeltaBuilder) SetOnClose(fn func() error) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.SetOnClose(fn)
+}
+
+// AddNode appends a new node in the overlay generation and returns its NodeID.
+func (b *DeltaBuilder) AddNode(meta NodeMeta) (NodeID, error) {
+	if b == nil || b.inner == nil {
+		return InvalidNodeID, vgraph.ErrClosed
+	}
+	id, err := b.inner.AddNode(toVGraphNodeMeta(meta))
+	return NodeID(id), err
+}
+
+// AmendNode replaces hot metadata and TreeLink for an existing node.
+func (b *DeltaBuilder) AmendNode(id NodeID, meta NodeMeta) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.AmendNode(uint32(id), toVGraphNodeMeta(meta))
+}
+
+// SetColdRecord overrides the cold payload bytes for node id.
+func (b *DeltaBuilder) SetColdRecord(id NodeID, payload []byte) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.SetColdRecord(uint32(id), payload)
+}
+
+// AppendDocSpan attaches an explicitly tagged non-contiguous DocSpanRange to id.
+func (b *DeltaBuilder) AppendDocSpan(id NodeID, span DocSpanRange) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.AppendDocSpan(uint32(id), vgraph.DocSpanRange{
+		Start:  span.Start,
+		Count:  span.Count,
+		Source: vgraph.DocSpanSource(span.Source),
+	})
+}
+
+// AppendDocOrds appends explicit dense doc ordinals and attaches their overlay range to id.
+func (b *DeltaBuilder) AppendDocOrds(id NodeID, docOrds []uint32) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.AppendDocOrds(uint32(id), docOrds)
+}
+
+// AddSpan appends a provenance span in the overlay generation.
+func (b *DeltaBuilder) AddSpan(sp Span) (SpanID, error) {
+	if b == nil || b.inner == nil {
+		return InvalidSpanID, vgraph.ErrClosed
+	}
+	id, err := b.inner.AddSpan(toVGraphSpan(sp))
+	return SpanID(id), err
+}
+
+// AddEdge records a directed edge and its reverse incoming edge in the overlay.
+func (b *DeltaBuilder) AddEdge(src NodeID, e Edge) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.AddEdge(uint32(src), toVGraphEdge(e))
+}
+
+// TombstoneBaseEdge atomically tombstones sealed base OutEdges[baseOutPos] on
+// src and its mirror entry in base InEdges[target].
+func (b *DeltaBuilder) TombstoneBaseEdge(src NodeID, baseOutPos uint64) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.TombstoneBaseEdge(uint32(src), baseOutPos)
+}
+
+// TombstoneBaseEdgeMatching finds and tombstones the first live sealed base
+// outgoing edge from src equal to e (along with its mirror incoming edge).
+func (b *DeltaBuilder) TombstoneBaseEdgeMatching(src NodeID, e Edge) (bool, error) {
+	if b == nil || b.inner == nil {
+		return false, vgraph.ErrClosed
+	}
+	return b.inner.TombstoneBaseEdgeMatching(uint32(src), toVGraphEdge(e))
+}
+
+// AddHyper records a 3-ary contextual hyperedge in the overlay.
+func (b *DeltaBuilder) AddHyper(h HyperTuple) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.AddHyper(toVGraphHyper(h))
+}
+
+// Discard abandons an unbuilt DeltaBuilder and releases its held pin on the
+// base VGraphReader. Safe to call multiple times or after Build.
+func (b *DeltaBuilder) Discard() {
+	if b == nil || b.inner == nil {
+		return
+	}
+	b.inner.Discard()
+}
+
+// Build finalizes b into an immutable DeltaOverlay implementing graph.Reader.
+// Ownership of b's base VGraphReader pin transfers to the built DeltaOverlay
+// (or is released immediately if Build fails).
+func (b *DeltaBuilder) Build() (*DeltaOverlay, error) {
+	if b == nil || b.inner == nil {
+		return nil, vgraph.ErrClosed
+	}
+	d, err := b.inner.Build()
+	if err != nil {
+		return nil, err
+	}
+	return &DeltaOverlay{inner: d}, nil
+}
+
+// DeltaOverlay is an immutable copy-on-write delta generation layered over a
+// sealed VGraphReader. It implements graph.Reader directly so it attaches
+// seamlessly to corpus.Snapshot.
+type DeltaOverlay struct {
+	inner *vgraph.DeltaOverlay
+}
+
+var (
+	_ View   = (*DeltaOverlay)(nil)
+	_ Reader = (*DeltaOverlay)(nil)
+)
+
+func (*DeltaOverlay) graphViewSealed() {}
+
+// ValidateBase verifies base's full SHA-256 matches the BaseContentSHA256 bound to d.
+func (d *DeltaOverlay) ValidateBase(base *VGraphReader) error {
+	if d == nil || d.inner == nil || base == nil || base.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return d.inner.ValidateBase(base.inner)
+}
+
+// BaseContentSHA256 returns the sealed base SHA-256 bound to d.
+func (d *DeltaOverlay) BaseContentSHA256() [32]byte {
+	if d == nil || d.inner == nil {
+		return [32]byte{}
+	}
+	return d.inner.BaseContentSHA256()
+}
+
+// Generation implements View.
+func (d *DeltaOverlay) Generation() uint64 {
+	if d == nil || d.inner == nil {
+		return 0
+	}
+	return d.inner.Generation()
+}
+
+// NodeCount implements View.
+func (d *DeltaOverlay) NodeCount() uint32 {
+	if d == nil || d.inner == nil {
+		return 0
+	}
+	return d.inner.NodeCount()
+}
+
+// EdgeCount implements View.
+func (d *DeltaOverlay) EdgeCount() uint64 {
+	if d == nil || d.inner == nil {
+		return 0
+	}
+	return d.inner.EdgeCount()
+}
+
+// LookupByHash implements View with zero allocations.
+func (d *DeltaOverlay) LookupByHash(keyHash uint64) (NodeID, bool) {
+	if d == nil || d.inner == nil {
+		return InvalidNodeID, false
+	}
+	id, ok := d.inner.LookupByHash(keyHash)
+	return NodeID(id), ok
+}
+
+// NodeMeta implements View with zero allocations.
+func (d *DeltaOverlay) NodeMeta(id NodeID) (NodeMeta, bool) {
+	if d == nil || d.inner == nil {
+		return NodeMeta{}, false
+	}
+	m, ok := d.inner.NodeMeta(uint32(id))
+	if !ok {
+		return NodeMeta{}, false
+	}
+	return fromVGraphNodeMeta(m), true
+}
+
+// SubtreeContains reports in O(1) time whether node lies inside ancestor's subtree.
+func (d *DeltaOverlay) SubtreeContains(ancestor, node NodeID) bool {
+	if d == nil || d.inner == nil {
+		return false
+	}
+	return d.inner.SubtreeContains(uint32(ancestor), uint32(node))
+}
+
+// ColdRecordInto implements View by appending node id's cold payload into dst
+// while holding a live pin. Zero allocations when dst has cap; copied bytes
+// remain safely valid after Close.
+func (d *DeltaOverlay) ColdRecordInto(id NodeID, dst []byte) ([]byte, bool) {
+	if d == nil || d.inner == nil {
+		return dst, false
+	}
+	return d.inner.ColdRecordInto(uint32(id), dst)
+}
+
+// ColdRecord returns an owned copy of node id's cold payload (copied while
+// pinned so it remains safe after Close). For zero-allocation reads, use
+// ColdRecordInto with a reusable buffer.
+func (d *DeltaOverlay) ColdRecord(id NodeID) ([]byte, bool) {
+	if d == nil || d.inner == nil {
+		return nil, false
+	}
+	return d.inner.ColdRecord(uint32(id))
+}
+
+// DocSpansInto appends primary and non-contiguous overlay doc span ranges
+// (tagged with explicit DocSpanSource) for id to dst with zero allocations
+// under a single outer pin.
+func (d *DeltaOverlay) DocSpansInto(id NodeID, dst []DocSpanRange) []DocSpanRange {
+	if d == nil || d.inner == nil || !d.inner.Pin() {
+		return dst
+	}
+	defer d.inner.Unpin()
+	tr, ok := d.inner.NodeTreeLinkUnpinned(uint32(id))
+	if ok && tr.DocSpanCount > 0 {
+		src := DocSpanSourceImplicit
+		if d.inner.Base().HasDocSpanTable() {
+			src = DocSpanSourceBaseTable
+		}
+		dst = append(dst, DocSpanRange{Start: tr.DocSpanStart, Count: tr.DocSpanCount, Source: src})
+	}
+	if d.inner.NodeHasDelta(uint32(id)) {
+		for _, sp := range d.inner.ExtraDocSpans(uint32(id)) {
+			dst = append(dst, DocSpanRange{
+				Start:  sp.Start,
+				Count:  sp.Count,
+				Source: DocSpanSource(sp.Source),
+			})
+		}
+	}
+	return dst
+}
+
+// DocOrdsInto expands all primary and overlay dense doc ordinals for id into dst.
+func (d *DeltaOverlay) DocOrdsInto(id NodeID, dst []uint32) []uint32 {
+	if d == nil || d.inner == nil {
+		return dst
+	}
+	return d.inner.DocOrdsInto(uint32(id), dst)
+}
+
+// OutEdgesInto implements View with zero allocations under a lock-free pin.
+// Unmodified nodes execute on the sealed base fast path via a single hasDelta bit probe.
+func (d *DeltaOverlay) OutEdgesInto(id NodeID, filter EdgeFilter, dst []Edge) []Edge {
+	if d == nil || d.inner == nil || !d.inner.Pin() {
+		return dst
+	}
+	defer d.inner.Unpin()
+	uid := uint32(id)
+	noFilter := !filter.HasType && !filter.HasMaxFromDay && filter.MinConfidence == 0
+	if !d.inner.NodeHasDelta(uid) {
+		raw := d.inner.Base().RawOutEdges(uid)
+		if noFilter {
+			for i := range raw {
+				dst = append(dst, fromVGraphEdge(raw[i]))
+			}
+			return dst
+		}
+		for i := range raw {
+			e := fromVGraphEdge(raw[i])
+			if filter.Matches(e) {
+				dst = append(dst, e)
+			}
+		}
+		return dst
+	}
+
+	base := d.inner.Base()
+	if start, end, ok := base.OutEdgeRangeUnpinned(uid); ok {
+		raw := base.RawOutEdges(uid)
+		for idx := uint64(0); idx < end-start; idx++ {
+			if d.inner.OutTombstoned(start + idx) {
+				continue
+			}
+			e := fromVGraphEdge(raw[idx])
+			if noFilter || filter.Matches(e) {
+				dst = append(dst, e)
+			}
+		}
+	}
+	added := d.inner.AddedOutEdges(uid)
+	for i := range added {
+		e := fromVGraphEdge(added[i])
+		if noFilter || filter.Matches(e) {
+			dst = append(dst, e)
+		}
+	}
+	return dst
+}
+
+// InEdgesInto implements View with zero allocations under a lock-free pin.
+// Unmodified nodes execute on the sealed base fast path via a single hasDelta bit probe.
+func (d *DeltaOverlay) InEdgesInto(id NodeID, filter EdgeFilter, dst []Edge) []Edge {
+	if d == nil || d.inner == nil || !d.inner.Pin() {
+		return dst
+	}
+	defer d.inner.Unpin()
+	uid := uint32(id)
+	noFilter := !filter.HasType && !filter.HasMaxFromDay && filter.MinConfidence == 0
+	if !d.inner.NodeHasDelta(uid) {
+		raw := d.inner.Base().RawInEdges(uid)
+		if noFilter {
+			for i := range raw {
+				dst = append(dst, fromVGraphEdge(raw[i]))
+			}
+			return dst
+		}
+		for i := range raw {
+			e := fromVGraphEdge(raw[i])
+			if filter.Matches(e) {
+				dst = append(dst, e)
+			}
+		}
+		return dst
+	}
+
+	base := d.inner.Base()
+	if start, end, ok := base.InEdgeRangeUnpinned(uid); ok {
+		raw := base.RawInEdges(uid)
+		for idx := uint64(0); idx < end-start; idx++ {
+			if d.inner.InTombstoned(start + idx) {
+				continue
+			}
+			e := fromVGraphEdge(raw[idx])
+			if noFilter || filter.Matches(e) {
+				dst = append(dst, e)
+			}
+		}
+	}
+	added := d.inner.AddedInEdges(uid)
+	for i := range added {
+		e := fromVGraphEdge(added[i])
+		if noFilter || filter.Matches(e) {
+			dst = append(dst, e)
+		}
+	}
+	return dst
+}
+
+// Span implements View with zero allocations.
+func (d *DeltaOverlay) Span(spanID SpanID) (Span, bool) {
+	if d == nil || d.inner == nil {
+		return Span{}, false
+	}
+	sp, ok := d.inner.Span(uint32(spanID))
+	if !ok {
+		return Span{}, false
+	}
+	return fromVGraphSpan(sp), true
+}
+
+// HyperByContextInto implements View with zero allocations under a lock-free pin.
+func (d *DeltaOverlay) HyperByContextInto(contextID NodeID, filter HyperFilter, dst []HyperTuple) []HyperTuple {
+	if d == nil || d.inner == nil || !d.inner.Pin() {
+		return dst
+	}
+	defer d.inner.Unpin()
+	uid := uint32(contextID)
+	noFilter := !filter.HasType && !filter.HasRole && !filter.HasMaxFromDay
+	raw := d.inner.Base().RawHypers(uid)
+	if len(raw) > 0 {
+		if noFilter {
+			for i := range raw {
+				dst = append(dst, fromVGraphHyper(raw[i]))
+			}
+		} else {
+			for i := range raw {
+				h := fromVGraphHyper(raw[i])
+				if filter.Matches(h) {
+					dst = append(dst, h)
+				}
+			}
+		}
+	}
+	if !d.inner.NodeHasDelta(uid) {
+		return dst
+	}
+	added := d.inner.AddedHypers(uid)
+	for i := range added {
+		h := fromVGraphHyper(added[i])
+		if noFilter || filter.Matches(h) {
+			dst = append(dst, h)
+		}
+	}
+	return dst
+}
+
+// SubtreeUnionIntersectInto runs SubtreeUnionIntersectInto over base + overlay.
+func (d *DeltaOverlay) SubtreeUnionIntersectInto(
+	anchor, subtreeRoot NodeID,
+	filter EdgeFilter,
+	scratch *IntersectScratch,
+	dst []NodeID,
+) []NodeID {
+	if d == nil || d.inner == nil {
+		return dst
+	}
+	if scratch == nil {
+		scratch = &IntersectScratch{}
+	}
+	scratch.inner.Dir = vgraph.Direction(scratch.Dir)
+	scratch.inner.DirectOnly = scratch.DirectOnly
+	scratch.outBuf = d.inner.SubtreeUnionIntersectInto(
+		uint32(anchor), uint32(subtreeRoot),
+		toVGraphEdgeFilter(filter), &scratch.inner, scratch.outBuf[:0],
+	)
+	for _, id := range scratch.outBuf {
+		dst = append(dst, NodeID(id))
+	}
+	return dst
+}
+
+// PPRInto runs deterministic fixed-point Forward-Push PPR over base + overlay.
+func (d *DeltaOverlay) PPRInto(
+	seeds []NodeID,
+	cfg PPRConfig,
+	scratch *PPRScratch,
+	dst []PPRScore,
+) []PPRScore {
+	if d == nil || d.inner == nil || len(seeds) == 0 {
+		if scratch != nil {
+			scratch.inner.ResetStats()
+		}
+		return dst
+	}
+	if scratch == nil {
+		scratch = &PPRScratch{}
+	}
+	scratch.seedBuf = scratch.seedBuf[:0]
+	for _, s := range seeds {
+		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
+	}
+	scratch.resBuf = d.inner.PPRInto(
+		scratch.seedBuf, toVGraphPPRConfig(cfg), &scratch.inner, scratch.resBuf[:0],
+	)
+	for _, sc := range scratch.resBuf {
+		dst = append(dst, PPRScore{Node: NodeID(sc.Node), Score: sc.Score})
+	}
+	return dst
+}
+
+// TraverseTypedInto performs bounded-hop deterministic BFS over base + overlay.
+func (d *DeltaOverlay) TraverseTypedInto(
+	seeds []NodeID,
+	maxHops int,
+	dir Direction,
+	filter EdgeFilter,
+	scratch *TraverseScratch,
+	dst []NodeID,
+) []NodeID {
+	if d == nil || d.inner == nil || len(seeds) == 0 {
+		return dst
+	}
+	if scratch == nil {
+		scratch = &TraverseScratch{}
+	}
+	scratch.seedBuf = scratch.seedBuf[:0]
+	for _, s := range seeds {
+		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
+	}
+	scratch.outBuf = d.inner.TraverseTypedInto(
+		scratch.seedBuf, maxHops, vgraph.Direction(dir),
+		toVGraphEdgeFilter(filter), &scratch.inner, scratch.outBuf[:0],
+	)
+	for _, id := range scratch.outBuf {
+		dst = append(dst, NodeID(id))
+	}
+	return dst
+}
+
+// ShortestPath computes deterministic shortest path over base + overlay.
+func (d *DeltaOverlay) ShortestPath(
+	src, dst NodeID,
+	dir Direction,
+	filter EdgeFilter,
+	weightFn func(Edge) uint64,
+) ([]NodeID, uint64, bool) {
+	if d == nil || d.inner == nil {
+		return nil, 0, false
+	}
+	var vw func(vgraph.CSREdge) uint64
+	if weightFn != nil {
+		vw = func(e vgraph.CSREdge) uint64 { return weightFn(fromVGraphEdge(e)) }
+	}
+	raw, cost, ok := d.inner.ShortestPath(uint32(src), uint32(dst), vgraph.Direction(dir), toVGraphEdgeFilter(filter), vw)
+	if !ok {
+		return nil, 0, false
+	}
+	path := make([]NodeID, len(raw))
+	for i, id := range raw {
+		path[i] = NodeID(id)
+	}
+	return path, cost, true
+}
+
+// StronglyConnectedComponents computes Tarjan SCCs over base + overlay.
+func (d *DeltaOverlay) StronglyConnectedComponents(filter EdgeFilter) [][]NodeID {
+	if d == nil || d.inner == nil {
+		return nil
+	}
+	return convertSCCs(d.inner.StronglyConnectedComponents(toVGraphEdgeFilter(filter)))
+}
+
+// Closed reports whether Close has already been initiated on d.
+func (d *DeltaOverlay) Closed() bool {
+	if d == nil || d.inner == nil {
+		return true
+	}
+	return d.inner.Closed()
+}
+
+// Close implements Reader idempotently.
+func (d *DeltaOverlay) Close() error {
+	if d == nil || d.inner == nil {
+		return nil
+	}
+	return d.inner.Close()
+}
