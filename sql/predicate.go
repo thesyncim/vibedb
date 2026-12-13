@@ -153,6 +153,52 @@ func (p *Parser) parseNot(ctx exprContext) (*Expr, error) {
 	return e, nil
 }
 
+// finishParenScalarOperand handles a parenthesized group that turned out to be
+// a scalar value rather than a condition: "(a + b) >= 5" or "(x)::numeric = 1".
+// The group parsed as a bare scalar truth; when a comparison or scalar operator
+// follows the closing parenthesis, that scalar is the left operand of the
+// condition that continues here. Any other group is returned unchanged.
+func (p *Parser) finishParenScalarOperand(ctx exprContext, inner *Expr, openPos int) (*Expr, error) {
+	if inner == nil || inner.Kind != ExprScalarTruth || inner.Negated || inner.ScalarLeft == nil {
+		return inner, nil
+	}
+	if _, isCmp := comparisonOp(p.tok.kind); !isCmp && !scalarContinues(p.tok) &&
+		!p.atKeyword(kwIs) && !p.atKeyword(kwIn) && !p.atKeyword(kwBetween) &&
+		!p.atKeyword(kwLike) && !p.atKeyword(kwIlike) {
+		return inner, nil
+	}
+	return p.parseScalarCondition(ctx, inner.ScalarLeft, openPos)
+}
+
+// compareWithScalarRight builds the comparison of a stored path or aggregate
+// with a computed right operand. A right side that folds to a typed constant
+// ('x'::text, ('5'::bigint)::numeric is not one, 'true'::bool is) keeps the
+// native path/literal lane so index planning still sees a plain comparison.
+func (p *Parser) compareWithScalarRight(
+	op CmpOp, agg AggKind, path *PathExpr, right *ScalarExpr, operatorPos, pos int,
+) *Expr {
+	e := p.exprs.one()
+	if value, ok := directTypedConstantOperand(right); ok {
+		*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: value, Pos: pos}
+		return e
+	}
+	// 'x'::text is the string itself: a text-domain cast applied directly to
+	// a string literal converts nothing.
+	if right.Kind == ScalarCast && right.Cast == ScalarCastText && right.Left != nil &&
+		right.Left.Kind == ScalarLiteral && right.Left.Value.Kind == OperandString {
+		*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: right.Left.Value, Pos: pos}
+		return e
+	}
+	*e = Expr{
+		Kind: ExprScalarCompare, Op: op, Column: -1,
+		ScalarLeft:  p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos}),
+		ScalarRight: right,
+		Value:       Operand{Pos: operatorPos},
+		Pos:         pos,
+	}
+	return e
+}
+
 // parsePrimary parses a parenthesized predicate or a path-led leaf.
 func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 	if op, ok := conditionalScalarOp(p.tok); ok {
@@ -232,7 +278,7 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 			if err := p.expect(tokRParen, "')'"); err != nil {
 				return nil, err
 			}
-			return inner, nil
+			return p.finishParenScalarOperand(ctx, inner, openPos)
 		}
 		inner, err := p.parseOr(ctx)
 		if err != nil {
@@ -241,7 +287,7 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 		if err := p.expect(tokRParen, "')'"); err != nil {
 			return nil, err
 		}
-		return inner, nil
+		return p.finishParenScalarOperand(ctx, inner, openPos)
 	case p.atKeyword(kwExists):
 		pos := p.tok.pos
 		p.advance()
@@ -921,6 +967,15 @@ func (p *Parser) parseLeafTail(
 		return e, nil
 	}
 	if p.tok.kind == tokLParen {
+		peek := p.lx
+		if next := peek.next(); !(next.kind == tokIdent && (next.kw == kwSelect || next.kw == kwWith)) {
+			// A parenthesized value: x >= (100)::numeric, x = (a + b).
+			right, err := p.parseScalarExpression(scalarContextForPredicate(ctx))
+			if err != nil {
+				return nil, err
+			}
+			return p.compareWithScalarRight(op, agg, path, right, operatorPos, pos), nil
+		}
 		subqueryPos := p.tok.pos
 		p.advance()
 		if p.atKeyword(kwSelect) || p.atKeyword(kwWith) {
@@ -945,6 +1000,16 @@ func (p *Parser) parseLeafTail(
 	value, err := p.parseOperand()
 	if err != nil {
 		return nil, err
+	}
+	if scalarContinues(p.tok) {
+		// A literal that continues as an expression: s <> ''::text, n = 1 + 2.
+		literal := p.newScalar(ScalarLiteral, value.Pos)
+		literal.Value = value
+		right, err := p.continueScalarExpression(literal, scalarContextForPredicate(ctx))
+		if err != nil {
+			return nil, err
+		}
+		return p.compareWithScalarRight(op, agg, path, right, operatorPos, pos), nil
 	}
 	e := p.exprs.one()
 	*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: value, Pos: pos}

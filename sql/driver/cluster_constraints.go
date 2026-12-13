@@ -58,6 +58,10 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		return nil, nil
 	}
 	ct := stmt.CreateTable
+	if len(ct.PrimaryKey) > maxClusterPrimaryKeyColumns {
+		return nil, fmt.Errorf("%w: PRIMARY KEY on the cluster endpoint supports at most %d columns",
+			ErrInvalidTableDefinition, maxClusterPrimaryKeyColumns)
+	}
 	var fields []schemaFieldMeta
 	var checks []string
 	var fks []ClusterForeignKey

@@ -1699,6 +1699,23 @@ func (p *parser) parsePostfix() (exprNode, error) {
 		if err != nil {
 			return nil, err
 		}
+		if pk.kind == tokLBracket {
+			// Array element access: m[1], regexp_match(...)[2].
+			_, _ = p.l.next()
+			index, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			rb, err := p.l.next()
+			if err != nil {
+				return nil, err
+			}
+			if rb.kind != tokRBracket {
+				return nil, fmt.Errorf("%w: expected ']' after array subscript, got %q", ErrCompile, rb.raw)
+			}
+			expr = &callExpr{name: arraySubscriptBuiltinName, args: []exprNode{expr, index}}
+			continue
+		}
 		if pk.kind != tokColonCast {
 			return expr, nil
 		}

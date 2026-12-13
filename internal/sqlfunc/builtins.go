@@ -40,6 +40,7 @@ const (
 	builtinArrayLength
 	builtinCardinality
 	builtinStringToArray
+	builtinArraySubscript
 	builtinNullIf
 	builtinAbs
 	builtinRound
@@ -101,6 +102,8 @@ func lookupBuiltin(schema, name string) (builtinID, bool) {
 		return builtinCardinality, true
 	case "string_to_array":
 		return builtinStringToArray, true
+	case arraySubscriptBuiltinName:
+		return builtinArraySubscript, true
 	case "nullif":
 		return builtinNullIf, true
 	case "abs":
@@ -564,6 +567,30 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 			return NullValue(), err
 		}
 		return Int64Value(n), nil
+
+	case builtinArraySubscript:
+		if len(args) != 2 {
+			return NullValue(), fmt.Errorf("%w: array subscript expects an array and one index", ErrArityMismatch)
+		}
+		if args[0].Kind == KindNull || args[1].Kind == KindNull {
+			return NullValue(), nil
+		}
+		rawArr, err := requireTextOrArrayBytes(args[0])
+		if err != nil {
+			return NullValue(), err
+		}
+		index, err := valueAsInt64(args[1])
+		if err != nil {
+			return NullValue(), err
+		}
+		start := len(s.arena)
+		var found bool
+		s.arena, found, err = appendArrayElement(s.arena, rawArr, index)
+		if err != nil || !found {
+			s.arena = s.arena[:start]
+			return NullValue(), err
+		}
+		return TextValue(s.arena[start:]), nil
 
 	case builtinStringToArray:
 		if len(args) < 2 || len(args) > 3 {

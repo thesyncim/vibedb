@@ -1089,7 +1089,7 @@ func TestErrorClassification(t *testing.T) {
 		{`SELECT FROM users`, sqlstateSyntaxError},
 		{`SELECT name FROM users WHERE name LIKE 'a%' BOGUS '!'`, sqlstateSyntaxError},
 		{`INSERT INTO users VALUES (1)`, sqlstateSyntaxError},
-		{`CREATE TABLE t (a int, b int, c int, d int, e int, PRIMARY KEY (a, b, c, d, e))`, sqlstateInternalError},
+		{`CREATE TABLE t (a int, b int, c int, d int, e int, f int, g int, h int, i int, PRIMARY KEY (a, b, c, d, e, f, g, h, i))`, sqlstateSyntaxError},
 		{`COPY users TO '/tmp/x'`, sqlstateFeatureNotSupported},
 		{`DECLARE c CURSOR FOR SELECT 1`, sqlstateFeatureNotSupported},
 		{`WITH RECURSIVE x(id) AS (` +

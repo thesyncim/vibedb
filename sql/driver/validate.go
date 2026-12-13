@@ -19,11 +19,11 @@ func (c *conn) validateSurfaceContext(
 			return nil
 		}
 		if statement.CreateTable.Temporary {
-			if len(statement.CreateTable.PrimaryKey) > 4 {
-				return fmt.Errorf("vibedb: CREATE TEMP TABLE supports at most 4 PRIMARY KEY JSON paths")
+			if len(statement.CreateTable.PrimaryKey) > maxPrimaryKeyColumns {
+				return fmt.Errorf("vibedb: CREATE TEMP TABLE supports at most %d PRIMARY KEY JSON paths", maxPrimaryKeyColumns)
 			}
-		} else if len(statement.CreateTable.PrimaryKey) > 4 {
-			return fmt.Errorf("vibedb: CREATE TABLE requires at most 4 PRIMARY KEY JSON paths")
+		} else if len(statement.CreateTable.PrimaryKey) > maxPrimaryKeyColumns {
+			return fmt.Errorf("vibedb: CREATE TABLE requires at most %d PRIMARY KEY JSON paths", maxPrimaryKeyColumns)
 		}
 		for i := range statement.CreateTable.Columns {
 			if pseudoDocumentPath(statement.CreateTable.Columns[i].Path) {

@@ -5,6 +5,12 @@ package sql
 // immediately followed by '(', so bare field names like "length", "left",
 // "right", "trim", or "lower" remain ordinary JSON paths.
 func builtinScalarFuncName(tok token) (string, bool) {
+	// LEFT and RIGHT are keywords in PostgreSQL's grammar, so pg_dump always
+	// emits the functions as "left"(...) and "right"(...). A quoted name is
+	// case-exact; only those two lower-case spellings name the built-ins.
+	if tok.kind == tokQuotedIdent && (tok.text == "left" || tok.text == "right") {
+		return tok.text, true
+	}
 	if tok.kind != tokIdent || len(tok.text) < 2 || len(tok.text) > 25 {
 		return "", false
 	}

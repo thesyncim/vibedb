@@ -789,3 +789,108 @@ func parseHex4(b []byte) (uint16, bool) {
 	}
 	return v, true
 }
+
+// arraySubscriptBuiltinName is the internal call name the parser gives an
+// array subscript expression. "[]" cannot be lexed as a function name, so no
+// user function can shadow or invoke it directly.
+const arraySubscriptBuiltinName = "[]"
+
+// appendArrayElement appends the text of the index-th (1-based, as in
+// PostgreSQL) top-level element of a JSON or PostgreSQL array literal to dst.
+// found is false for an out-of-range index, a NULL element, or an element
+// that is itself an array: PostgreSQL yields NULL for each of those when a
+// one-dimensional subscript is applied.
+func appendArrayElement(dst, raw []byte, index int64) (out []byte, found bool, err error) {
+	i := skipASCIISpace(raw, 0)
+	if i >= len(raw) || (raw[i] != '[' && raw[i] != '{') {
+		return dst, false, fmt.Errorf("%w: expected '[' or '{'", ErrTypeMismatch)
+	}
+	open := raw[i]
+	closeByte := byte(']')
+	if open == '{' {
+		closeByte = '}'
+	}
+	if index < 1 {
+		return dst, false, nil
+	}
+	i = skipASCIISpace(raw, i+1)
+	if i < len(raw) && raw[i] == closeByte {
+		return dst, false, nil
+	}
+	for position := int64(1); ; position++ {
+		start := i
+		depth := 0
+		quoted := false
+	scan:
+		for ; i < len(raw); i++ {
+			c := raw[i]
+			switch {
+			case quoted:
+				if c == '\\' {
+					i++
+				} else if c == '"' {
+					quoted = false
+				}
+			case c == '"':
+				quoted = true
+			case c == '[' || c == '{':
+				depth++
+			case c == ']' || c == '}':
+				if depth == 0 {
+					break scan
+				}
+				depth--
+			case c == ',' && depth == 0:
+				break scan
+			}
+		}
+		if i >= len(raw) {
+			return dst, false, fmt.Errorf("%w: unterminated array", ErrTypeMismatch)
+		}
+		if position == index {
+			return appendArrayElementText(dst, trimASCIISpace(raw[start:i]), open == '[')
+		}
+		if raw[i] != ',' {
+			return dst, false, nil
+		}
+		i = skipASCIISpace(raw, i+1)
+	}
+}
+
+// appendArrayElementText decodes one top-level element span.
+func appendArrayElementText(dst, elem []byte, isJSON bool) ([]byte, bool, error) {
+	if len(elem) == 0 {
+		return dst, false, fmt.Errorf("%w: empty array element", ErrTypeMismatch)
+	}
+	startLen := len(dst)
+	switch elem[0] {
+	case '[', '{':
+		return dst, false, nil
+	case '"':
+		if isJSON {
+			out, _, err := appendJSONStringUnescaped(dst, elem, 0, startLen)
+			if err != nil {
+				return dst, false, err
+			}
+			return out, true, nil
+		}
+		if len(elem) < 2 || elem[len(elem)-1] != '"' {
+			return dst, false, fmt.Errorf("%w: unterminated quoted array element", ErrTypeMismatch)
+		}
+		for j := 1; j < len(elem)-1; j++ {
+			if elem[j] == '\\' && j+1 < len(elem)-1 {
+				j++
+			}
+			dst = append(dst, elem[j])
+		}
+	default:
+		if (isJSON && string(elem) == "null") || (!isJSON && equalASCIIFoldBytes(elem, "NULL")) {
+			return dst, false, nil
+		}
+		dst = append(dst, elem...)
+	}
+	if len(dst)-startLen > MaxOutputBytes {
+		return dst[:startLen], false, ErrOutputLimit
+	}
+	return dst, true, nil
+}

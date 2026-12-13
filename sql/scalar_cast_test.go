@@ -101,7 +101,6 @@ func TestScalarCastUnsupportedTargetsAndFormsArePositioned0A000(t *testing.T) {
 		at     string
 	}{
 		{`SELECT CAST(a AS numeric(10, 2)) FROM docs`, "(10"},
-		{`SELECT CAST(a AS double precision) FROM docs`, "precision"},
 		{`SELECT CAST(a AS "text") FROM docs`, `"text"`},
 		{`SELECT a::numeric(10, 2) FROM docs`, "(10"},
 		{`SELECT a::"text" FROM docs`, `"text"`},
