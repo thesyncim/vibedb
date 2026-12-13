@@ -53,8 +53,11 @@ CREATE INDEX accounts_bio_tin ON accounts(profile.bio) USING tin;
   `MACADDR`, and `XML` are accepted and declare a `STRING` column: the value is
   a JSON string, compared and ordered as text, and never validated as a date,
   time, UUID, byte, or address value on write. Scalar functions such as
-  `now()`, `current_date`, and timestamp-interval arithmetic produce and parse
-  such strings when they are evaluated. `JSONB` declares `ANY` and keeps
+  `now()`, `current_date`, `to_timestamp(seconds)`, and timestamp-interval
+  arithmetic produce and parse such strings when they are evaluated.
+  `to_timestamp` takes seconds since 1970-01-01 00:00:00 UTC, rounds to the
+  microsecond as PostgreSQL does, and covers years 1 through 9999; the
+  `to_timestamp(text, text)` form is not supported. `JSONB` declares `ANY` and keeps
   the JSON text as written. `BLOB`/`BINARY`/`VARBINARY`, `ENUM`, `NVARCHAR`,
   `RECORD`/`STRUCT`, and `GEOMETRY`/`GEOGRAPHY`/`POINT` are refused by name.
 - **Table constraints & DDL:** Composite primary keys (up to 8 columns),

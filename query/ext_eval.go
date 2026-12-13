@@ -135,7 +135,7 @@ func maybeExtOrCustomFuncName(name string) bool {
 		"repeat", "replace", "reverse", "right", "round", "rpad", "rtrim",
 		"session_user", "setval", "sign", "split_part", "sqrt", "starts_with",
 		"statement_timestamp", "string_to_array", "strpos", "substr", "substring",
-		"to_json", "to_jsonb", "translate", "trim", "trunc", "upper", "version":
+		"to_json", "to_jsonb", "to_timestamp", "translate", "trim", "trunc", "upper", "version":
 		return false
 	default:
 		return true
@@ -240,7 +240,7 @@ func isBuiltinSQLStringFunc(name string) bool {
 		"pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence",
 		"regexp_replace", "regexp_substr", "repeat", "replace", "reverse", "right",
 		"rpad", "rtrim", "session_user", "split_part", "statement_timestamp",
-		"substr", "substring", "translate", "trim", "upper", "version",
+		"substr", "substring", "to_timestamp", "translate", "trim", "upper", "version",
 		"json_typeof", "jsonb_typeof", "array_to_string":
 		return true
 	default:
