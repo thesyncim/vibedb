@@ -454,11 +454,95 @@ func (c *Collection) stagePrimaryOverflowChainLow(
 func (c *Collection) stagePrimaryOverflowChainWithPlacement(
 	tx *storeio.WriteTransaction, value []byte, generation uint64, lowEnd bool,
 ) (storeio.PageRef, error) {
-	quantum := uint32(c.options.PageSize)
 	if _, err := c.preparePrimaryOverflowPieces(value); err != nil {
 		return storeio.PageRef{}, err
 	}
-	total := uint64(len(value))
+	return c.stagePreparedPrimaryOverflowChain(
+		tx, uint64(len(value)), generation, lowEnd,
+	)
+}
+
+// restagePrimaryOverflowChain carries the volatile overflow chain rooted at
+// head into tx as the durable chain a checkpoint mints for it, and appends the
+// volatile extents to c.primaryCheckpointVolatileOverflow so their memory-only
+// frames drop once the checkpoint publishes. Each piece keeps its stored bytes,
+// so nothing is decompressed or compressed again. The volatile chain was cut
+// and compressed by preparePrimaryOverflowPieces' rule, so the durable chain is
+// byte for byte the one stagePrimaryOverflowChain mints from the resolved
+// value. The walk proves the chain contiguous and complete as the resolver
+// does.
+func (c *Collection) restagePrimaryOverflowChain(
+	tx *storeio.WriteTransaction, head storeio.PageRef,
+	bounds storeio.CommonPrimaryLeafBounds, generation uint64,
+) (storeio.PageRef, error) {
+	c.overflowPreparedScratch = c.overflowPreparedScratch[:0]
+	c.overflowOffsetScratch = c.overflowOffsetScratch[:0]
+	arena := c.overflowCarryScratch[:0]
+	extents := c.primaryCheckpointVolatileOverflow
+	ref := head
+	var total, have uint64
+	for pages := 0; ref != (storeio.PageRef{}); pages++ {
+		if pages > 0 && uint64(pages) > total {
+			return storeio.PageRef{}, ErrOverflowChainCorrupt
+		}
+		lease, err := c.cache.Acquire(ref)
+		if err != nil {
+			return storeio.PageRef{}, err
+		}
+		var (
+			header storeio.OverflowPageHeader
+			piece  storeio.OverflowPreparedPiece
+		)
+		header, piece, arena, err = storeio.CarryAdmittedCachedOverflowPiece(
+			arena, lease.Header(), lease.Payload(), bounds.FileEnd,
+			bounds.NextLogicalID, bounds.AllocationQuantum,
+		)
+		lease.Release()
+		if err != nil {
+			return storeio.PageRef{}, err
+		}
+		if pages == 0 {
+			if header.Offset != 0 || header.Total == 0 ||
+				header.Total > uint64(c.options.MaxDocumentBytes) {
+				return storeio.PageRef{}, ErrOverflowChainCorrupt
+			}
+			total = header.Total
+		} else if header.Total != total || header.Offset != have {
+			return storeio.PageRef{}, ErrOverflowChainCorrupt
+		}
+		pieceLen := uint64(piece.UncompressedLen())
+		if pieceLen > total-have {
+			return storeio.PageRef{}, ErrOverflowChainCorrupt
+		}
+		c.overflowPreparedScratch = append(c.overflowPreparedScratch, piece)
+		c.overflowOffsetScratch = append(c.overflowOffsetScratch, int(have))
+		extents = append(extents, ref)
+		have += pieceLen
+		ref = header.Next
+	}
+	if cap(arena) <= maxRetainedOverflowCompressScratch {
+		c.overflowCarryScratch = arena[:0]
+	} else {
+		c.overflowCarryScratch = nil
+	}
+	if have != total {
+		return storeio.PageRef{}, ErrOverflowChainCorrupt
+	}
+	c.primaryCheckpointVolatileOverflow = extents
+	return c.stagePreparedPrimaryOverflowChain(tx, total, generation, false)
+}
+
+// stagePreparedPrimaryOverflowChain allocates the chain that
+// c.overflowPreparedScratch and c.overflowOffsetScratch describe for a value of
+// total bytes from tx and encodes every piece into its extent.
+func (c *Collection) stagePreparedPrimaryOverflowChain(
+	tx *storeio.WriteTransaction, total, generation uint64, lowEnd bool,
+) (storeio.PageRef, error) {
+	quantum := uint32(c.options.PageSize)
+	if len(c.overflowPreparedScratch) == 0 ||
+		len(c.overflowPreparedScratch) != len(c.overflowOffsetScratch) {
+		return storeio.PageRef{}, storeio.ErrInvalidWrite
+	}
 	c.overflowChainScratch = c.overflowChainScratch[:0]
 	// Reserve every extent first so each piece's Next can name a later, higher-
 	// LogicalID extent that already exists.

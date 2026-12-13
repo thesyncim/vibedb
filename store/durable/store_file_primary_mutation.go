@@ -2488,26 +2488,10 @@ func (c *Collection) materializePrimaryParentsOnceLocked() (err error) {
 						if !records[row].Value.IsOverflow() || head.Offset < base.fileEnd {
 							continue
 						}
-						var resolved []byte
-						resolved, renderErr = c.appendPrimaryOverflowValue(
-							c.overflowValueScratch[:0], head,
-							c.primaryLeafBounds(visible),
-						)
-						if renderErr != nil {
-							break
-						}
-						c.overflowValueScratch = resolved
-						var extents []storeio.PageRef
-						extents, renderErr = c.collectPrimaryOverflowExtents(
-							c.primaryCheckpointVolatileOverflow, head,
-							c.primaryLeafBounds(visible),
-						)
-						if renderErr != nil {
-							break
-						}
-						c.primaryCheckpointVolatileOverflow = extents
 						records[row].Value.Overflow, renderErr =
-							c.stagePrimaryOverflowChain(tx, resolved, generation)
+							c.restagePrimaryOverflowChain(
+								tx, head, c.primaryLeafBounds(visible), generation,
+							)
 						if renderErr != nil {
 							break
 						}
@@ -2610,27 +2594,11 @@ func (c *Collection) materializePrimaryParentsOnceLocked() (err error) {
 								if head.Offset < base.fileEnd {
 									return head, nil
 								}
-								resolved, rErr := c.appendPrimaryOverflowValue(
-									c.overflowValueScratch[:0], head,
-									c.primaryLeafBounds(visible),
-								)
-								if rErr != nil {
-									return storeio.PageRef{}, rErr
-								}
-								c.overflowValueScratch = resolved
-								// The volatile chain is now superseded by the durable one
-								// minted below; record its extents so their memory-only frames
-								// drop once this checkpoint publishes.
-								extents, cErr := c.collectPrimaryOverflowExtents(
-									c.primaryCheckpointVolatileOverflow, head,
-									c.primaryLeafBounds(visible),
-								)
-								if cErr != nil {
-									return storeio.PageRef{}, cErr
-								}
-								c.primaryCheckpointVolatileOverflow = extents
-								return c.stagePrimaryOverflowChain(
-									tx, resolved, generation,
+								// The volatile chain is superseded by the durable one minted
+								// here; restaging records its extents so their memory-only
+								// frames drop once this checkpoint publishes.
+								return c.restagePrimaryOverflowChain(
+									tx, head, c.primaryLeafBounds(visible), generation,
 								)
 							},
 						)
