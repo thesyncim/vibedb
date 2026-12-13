@@ -873,6 +873,47 @@ func (idx *SealedIndexV2) WithOrdinals(fn func(storeio.OrdinalTable) error) erro
 	return fn(idx.ordinals)
 }
 
+// WithOrdinalView pins the underlying mmap region for the duration of fn and
+// invokes fn with read-only views of the dense external DocIDs and tombstone
+// bitset (nil when no tombstones exist) without copying. Returns
+// storeio.ErrSealedClosed if idx has been closed. Callers must not retain the
+// slices after fn returns.
+func (idx *SealedIndexV2) WithOrdinalView(fn func(extIDs []uint64, deleted []uint64) error) error {
+	if fn == nil {
+		return nil
+	}
+	if !idx.pin() {
+		return storeio.ErrSealedClosed
+	}
+	defer idx.unpin()
+	var del []uint64
+	if idx.deletedCount > 0 {
+		del = idx.deleted
+	}
+	return fn(idx.ordinals.ExternalIDs(), del)
+}
+
+// IsLiveOrdinal reports whether dense ordinal ord exists and is not tombstoned,
+// holding a lock-free reader pin on the mapped region (0 allocs). Returns false
+// if ord is out of range or idx has been closed.
+func (idx *SealedIndexV2) IsLiveOrdinal(ord uint32) bool {
+	if !idx.pin() {
+		return false
+	}
+	defer idx.unpin()
+	if ord >= idx.ordinals.Count() {
+		return false
+	}
+	if idx.deletedCount == 0 {
+		return true
+	}
+	w := int(ord >> 6)
+	if w >= len(idx.deleted) {
+		return true
+	}
+	return (idx.deleted[w] & (uint64(1) << (ord & 63))) == 0
+}
+
 // Len returns the number of live (non-deleted) documents.
 func (idx *SealedIndexV2) Len() int { return int(idx.ordinals.Count()) - idx.deletedCount }
 

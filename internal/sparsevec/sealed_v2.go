@@ -8,8 +8,11 @@ import (
 	"math"
 	"math/bits"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/filterset"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -196,6 +199,10 @@ type SealedIndexV2 struct {
 	ordinalFP    storeio.OrdinalFingerprint
 	deleted      []uint64
 	deletedCount int
+
+	idMapMu sync.Mutex
+	idMode  atomic.Uint32 // 0=unknown, 1=identity, 2=map
+	idToOrd map[uint64]uint32
 
 	terms      []vspvTermEntry
 	blkMaxDoc  []uint32
@@ -1134,9 +1141,120 @@ func (idx *SealedIndexV2) SearchInto(query SparseVec, k int, filter func(docID u
 	return idx.SearchWithOptionsInto(query, k, filter, SearchOptions{}, scratch)
 }
 
+// ResolveOrdinal resolves an external uint64 docID to its live dense uint32
+// ordinal while holding a lock-free reader pin on the mapped region. Identity
+// detection and reverse map construction happen lazily on first use (zero eager
+// page faults at OpenSealedV2). For identity-mapped ordinal tables
+// (extIDs[i] == i), this runs in O(1) with zero map construction and zero allocs.
+func (idx *SealedIndexV2) ResolveOrdinal(docID uint64) (uint32, bool) {
+	if !idx.pin() {
+		return 0, false
+	}
+	defer idx.unpin()
+	mode := idx.idMode.Load()
+	if mode == 0 {
+		mode = idx.initIDModePinned()
+	}
+	if mode == 1 {
+		if docID >= uint64(idx.ordinals.Count()) {
+			return 0, false
+		}
+		ord := uint32(docID)
+		if idx.deletedCount > 0 && (idx.deleted[ord>>6]&(uint64(1)<<(ord&63))) != 0 {
+			return 0, false
+		}
+		return ord, true
+	}
+	ord, ok := idx.idToOrd[docID]
+	return ord, ok
+}
+
+func (idx *SealedIndexV2) initIDModePinned() uint32 {
+	idx.idMapMu.Lock()
+	defer idx.idMapMu.Unlock()
+	if m := idx.idMode.Load(); m != 0 {
+		return m
+	}
+	extIDs := idx.ordinals.ExternalIDs()
+	identity := true
+	for i, id := range extIDs {
+		if id != uint64(i) {
+			identity = false
+			break
+		}
+	}
+	if identity {
+		idx.idMode.Store(1)
+		return 1
+	}
+	count := len(extIDs)
+	live := count - idx.deletedCount
+	m := make(map[uint64]uint32, live)
+	hasDel := idx.deletedCount > 0
+	for u := 0; u < count; u++ {
+		if hasDel && (idx.deleted[u>>6]&(uint64(1)<<(u&63))) != 0 {
+			continue
+		}
+		m[extIDs[u]] = uint32(u)
+	}
+	idx.idToOrd = m
+	idx.idMode.Store(2)
+	return 2
+}
+
+// WithOrdinalView pins the underlying mmap region for the duration of fn and
+// invokes fn with read-only views of the dense external IDs and tombstone bitset
+// (nil when no tombstones exist) without copying. Callers must not retain the
+// slices after fn returns.
+func (idx *SealedIndexV2) WithOrdinalView(fn func(extIDs []uint64, deleted []uint64) error) error {
+	if fn == nil {
+		return nil
+	}
+	if !idx.pin() {
+		return storeio.ErrSealedClosed
+	}
+	defer idx.unpin()
+	var del []uint64
+	if idx.deletedCount > 0 {
+		del = idx.deleted
+	}
+	return fn(idx.ordinals.ExternalIDs(), del)
+}
+
+// OrdinalSnapshot returns defensive copies of the sealed index's dense external
+// DocID table and tombstone bitmap (nil when no tombstones exist) while pinned,
+// so callers never retain mmap-aliasing slices.
+func (idx *SealedIndexV2) OrdinalSnapshot() (extIDs []uint64, deleted []uint64) {
+	if !idx.pin() {
+		return nil, nil
+	}
+	defer idx.unpin()
+	if raw := idx.ordinals.ExternalIDs(); len(raw) > 0 {
+		extIDs = make([]uint64, len(raw))
+		copy(extIDs, raw)
+	}
+	if idx.deletedCount > 0 && len(idx.deleted) > 0 {
+		deleted = make([]uint64, len(idx.deleted))
+		copy(deleted, idx.deleted)
+	}
+	return extIDs, deleted
+}
+
 // SearchWithOptionsInto runs Block-Max MaxScore / WAND search with opts and
 // 0 allocs/op on warm calls.
 func (idx *SealedIndexV2) SearchWithOptionsInto(query SparseVec, k int, filter func(docID uint64) bool, opts SearchOptions, scratch *SearchScratch) ([]Hit, error) {
+	return idx.SearchFilterSetWithOptionsInto(query, k, nil, filter, opts, scratch)
+}
+
+// SearchFilterSetInto runs Block-Max MaxScore / WAND search pushing fs directly
+// into the 4096-doc window loop and 128-doc block skipper at 0 B/op, 0 allocs/op.
+func (idx *SealedIndexV2) SearchFilterSetInto(query SparseVec, k int, fs *filterset.FilterSet, scratch *SearchScratch) ([]Hit, error) {
+	return idx.SearchFilterSetWithOptionsInto(query, k, fs, nil, SearchOptions{}, scratch)
+}
+
+// SearchFilterSetWithOptionsInto runs Block-Max MaxScore / WAND search pushing
+// fs into the 4096-doc window loop alongside optional legacy filter and opts.
+func (idx *SealedIndexV2) SearchFilterSetWithOptionsInto(query SparseVec, k int, fs *filterset.FilterSet, filter func(docID uint64) bool, opts SearchOptions, scratch *SearchScratch) ([]Hit, error) {
 	if !idx.pin() {
 		return nil, storeio.ErrSealedClosed
 	}
@@ -1156,7 +1274,7 @@ func (idx *SealedIndexV2) SearchWithOptionsInto(query SparseVec, k int, filter f
 
 	scratch.hits = scratch.hits[:0]
 	numDocs := idx.ordinals.Count()
-	if int(numDocs)-idx.deletedCount <= 0 || len(query.Indices) == 0 {
+	if int(numDocs)-idx.deletedCount <= 0 || len(query.Indices) == 0 || (fs != nil && fs.Popcount() == 0) {
 		return scratch.hits, nil
 	}
 
@@ -1234,6 +1352,7 @@ func (idx *SealedIndexV2) SearchWithOptionsInto(query SparseVec, k int, filter f
 		queryHasNeg,
 		totalQMass,
 		k,
+		fs,
 		filter,
 		opts,
 		scratch,

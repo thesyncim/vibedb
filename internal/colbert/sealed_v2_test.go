@@ -593,3 +593,66 @@ func FuzzOpenSealedV2ColBERT(f *testing.F) {
 		}
 	})
 }
+
+func TestSealedV2WithOrdinalViewAndIsLiveOrdinal(t *testing.T) {
+	rng := rand.New(rand.NewSource(9091))
+	idx, err := New(Config{Dim: 16, Quantization: QuantSQ8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 16; i++ {
+		toks := make([]float32, 3*16)
+		for j := range toks {
+			toks[j] = rng.Float32() - 0.5
+		}
+		if err := idx.Insert(uint64(100+i), toks); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx.Delete(103)
+	idx.Delete(111)
+
+	p := filepath.Join(t.TempDir(), "ordview.vcolb2")
+	if err := SealV2(p, idx, WithSealGeneration(2)); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := OpenSealedV2(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotCount int
+	var gotDel3, gotDel11, gotDel4 bool
+	if err := sealed.WithOrdinalView(func(extIDs []uint64, deleted []uint64) error {
+		gotCount = len(extIDs)
+		if len(deleted) == 0 {
+			return errors.New("expected non-nil deleted bitmap")
+		}
+		gotDel3 = (deleted[3>>6] & (uint64(1) << (3 & 63))) != 0
+		gotDel11 = (deleted[11>>6] & (uint64(1) << (11 & 63))) != 0
+		gotDel4 = (deleted[4>>6] & (uint64(1) << (4 & 63))) != 0
+		return nil
+	}); err != nil {
+		t.Fatalf("WithOrdinalView: %v", err)
+	}
+	if gotCount != 16 || !gotDel3 || !gotDel11 || gotDel4 {
+		t.Fatalf("WithOrdinalView got count=%d del3=%v del11=%v del4=%v", gotCount, gotDel3, gotDel11, gotDel4)
+	}
+
+	if sealed.IsLiveOrdinal(3) || sealed.IsLiveOrdinal(11) || sealed.IsLiveOrdinal(16) {
+		t.Fatal("IsLiveOrdinal returned true for tombstoned or out-of-range ordinal")
+	}
+	if !sealed.IsLiveOrdinal(0) || !sealed.IsLiveOrdinal(4) || !sealed.IsLiveOrdinal(15) {
+		t.Fatal("IsLiveOrdinal returned false for live ordinal")
+	}
+
+	if err := sealed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sealed.WithOrdinalView(func([]uint64, []uint64) error { return nil }); !errors.Is(err, storeio.ErrSealedClosed) {
+		t.Fatalf("closed WithOrdinalView err = %v, want ErrSealedClosed", err)
+	}
+	if sealed.IsLiveOrdinal(0) {
+		t.Fatal("closed IsLiveOrdinal returned true")
+	}
+}

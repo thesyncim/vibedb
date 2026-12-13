@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+
+	"github.com/thesyncim/vibedb/internal/filterset"
 )
 
 // Streaming on-disk sealed index format ("tinF") and io.ReaderAt reader.
@@ -1428,6 +1430,27 @@ func (sr *SealedReader) ParseTINQL(input string) (Query, error) {
 	return parseTINQLWithDict(sr, input)
 }
 
+// ParseNaturalQuery builds a BM25 OR query from free-text input using the
+// standard TIN tokenizer, matching Index.ParseNaturalQuery under AnalyzerDefault.
+func (sr *SealedReader) ParseNaturalQuery(text string) Query {
+	return parseNaturalDefault(text)
+}
+
+func parseNaturalDefault(text string) Query {
+	var kids []Query
+	scanString(text, func(h uint64, _ uint32) {
+		kids = append(kids, Query{Op: OpTerm, Term: h})
+	})
+	switch len(kids) {
+	case 0:
+		return Query{Op: OpOr}
+	case 1:
+		return kids[0]
+	default:
+		return Query{Op: OpOr, Kids: kids}
+	}
+}
+
 func (sr *SealedReader) dictLookup(term uint64) (string, bool) {
 	if sr.dictSharedHashes {
 		i, ok := sr.findTermIndex(term)
@@ -1742,6 +1765,18 @@ func (sr *SealedReader) TopKTerm(
 	return sr.TopKTermWithStats(term, idf(int(sr.nDocs), int(entry.docFreq)), sr.AvgDocLen(), boost, topK, scratch, out)
 }
 
+// AppendLiveDocIDs appends all document IDs in sr's doc-length table in
+// ascending order to dst.
+func (sr *SealedReader) AppendLiveDocIDs(dst []DocID) []DocID {
+	if sr == nil {
+		return dst
+	}
+	for i := range sr.lenVals {
+		dst = append(dst, sr.docAt(i))
+	}
+	return dst
+}
+
 // TopKTermWithStats executes a streaming Block-Max WAND single-term Top-K query
 // using caller-supplied global (idfV, avg) statistics (e.g., for distributed
 // cluster-wide BM25 scoring directly over on-disk sealed shards).
@@ -1755,25 +1790,27 @@ func (sr *SealedReader) TopKTermWithStats(
 ) ([]Scored, StreamStats, error) {
 	sc, pooled := borrowScratch(scratch)
 	defer releaseScratch(sc, pooled)
-	return sr.topKTermStats(term, idfV, avg, boost, topK, nil, sc, out)
+	return sr.topKTermStats(term, idfV, avg, boost, topK, nil, nil, nil, sc, out)
 }
 
 // topKTermStats is TopKTermWithStats over the reader's live documents:
-// dead (nil for a plain reader) drops tombstoned rows before any heap
-// push, so a dead document can never raise the threshold that prunes live
-// blocks. Block bounds stay sound under tombstones: (maxTF, minDocLen) of
-// a block's live rows can only be lower and longer than the header's, and
-// the bound is computed from the caller's statistics, not the reader's.
+// dead (nil for a plain reader) drops tombstoned rows and (fs, res) (nil fs for
+// unfiltered queries) drops non-matching ordinals before any BM25 scoring or
+// heap push, so filtered/dead documents never raise the threshold that prunes
+// live blocks. In identity mode (res == nil), blocks whose entire DocID span
+// contains zero fs survivors are skipped before ReadAt.
 func (sr *SealedReader) topKTermStats(
 	term uint64,
 	idfV, avg, boost float64,
 	topK int,
 	dead *Tombstones,
+	fs *filterset.FilterSet,
+	res OrdinalResolver,
 	sc *SealedReadScratch,
 	out []Scored,
 ) ([]Scored, StreamStats, error) {
 	var stats StreamStats
-	if sr.nDocs == 0 {
+	if sr.nDocs == 0 || (fs != nil && fs.Popcount() == 0) {
 		return out, stats, nil
 	}
 	entry, ok := sr.findTerm(term)
@@ -1782,7 +1819,7 @@ func (sr *SealedReader) topKTermStats(
 	}
 	if entry.isInlineHapax() {
 		doc := entry.inlineDocID()
-		if dead.Has(doc) {
+		if dead.Has(doc) || !filterAllowsDoc(fs, res, doc) {
 			return out, stats, nil
 		}
 		dl := float64(sr.docLength(doc))
@@ -1807,6 +1844,21 @@ func (sr *SealedReader) topKTermStats(
 
 	for b := range sc.blkHdrs {
 		bl := &sc.blkHdrs[b]
+		if fs != nil && res == nil {
+			maxOrd := uint64(fs.MaxOrd())
+			if bl.firstDocID >= maxOrd {
+				stats.BlocksSkipped += len(sc.blkHdrs) - b
+				break
+			}
+			hi := maxOrd
+			if b+1 < len(sc.blkHdrs) && sc.blkHdrs[b+1].firstDocID < hi {
+				hi = sc.blkHdrs[b+1].firstDocID
+			}
+			if !fs.AnyInRange(uint32(bl.firstDocID), uint32(hi)) {
+				stats.BlocksSkipped++
+				continue
+			}
+		}
 		minLen := bl.minDocLen
 		if minLen == 0 {
 			minLen = sr.minDocLen
@@ -1823,7 +1875,10 @@ func (sr *SealedReader) topKTermStats(
 		stats.BlocksRead++
 		stats.BytesRead += nRead
 
-		rows := compactLive(dead, sc.ids[:], sc.cnts[:], int(bl.rows))
+		rows := compactLiveFiltered(dead, fs, res, sc.ids[:], sc.cnts[:], int(bl.rows))
+		if rows == 0 {
+			continue
+		}
 		tf = extendN(tf[:0], rows)
 		dl = extendN(dl[:0], rows)
 		u32ToF64(sc.cnts[:rows], tf)
@@ -1882,7 +1937,7 @@ func (sr *SealedReader) TopKOrWANDWithStats(
 ) ([]Scored, StreamStats, error) {
 	sc, pooled := borrowScratch(scratch)
 	defer releaseScratch(sc, pooled)
-	return sr.topKOrWAND(kids, outerBoost, topK, nDocs, avg, sc.fillKidDF(kids, df), nil, sc, out)
+	return sr.topKOrWAND(kids, outerBoost, topK, nDocs, avg, sc.fillKidDF(kids, df), nil, nil, nil, sc, out)
 }
 
 // fillKidDF stages one document frequency per kid, in kid order, so the
@@ -1910,11 +1965,13 @@ func (sr *SealedReader) topKOrWAND(
 	avg float64,
 	dfs []int,
 	dead *Tombstones,
+	fs *filterset.FilterSet,
+	res OrdinalResolver,
 	sc *SealedReadScratch,
 	out []Scored,
 ) ([]Scored, StreamStats, error) {
 	var stats StreamStats
-	if sr.nDocs == 0 || nDocs == 0 || len(kids) == 0 || !allTerms(kids) {
+	if sr.nDocs == 0 || nDocs == 0 || len(kids) == 0 || !allTerms(kids) || (fs != nil && fs.Popcount() == 0) {
 		return out, stats, nil
 	}
 	wandHdrs := sc.wandHdrs[:0]
@@ -2052,11 +2109,30 @@ func (sr *SealedReader) topKOrWAND(
 		}
 
 		if curs[0].doc == pivot {
+			if fs != nil && res == nil && !fs.HasUint64(uint64(pivot)) {
+				if uint64(pivot) >= uint64(fs.MaxOrd()) {
+					break
+				}
+				nextSet, ok := fs.NextSet(uint32(pivot) + 1)
+				if !ok {
+					break
+				}
+				target := DocID(nextSet)
+				for j := range curs {
+					if curs[j].doc >= target {
+						break
+					}
+					if err := sr.streamWandAdvance(&curs[j], wandHdrs, target, negBoost, sc, &stats); err != nil {
+						return out, stats, err
+					}
+				}
+				continue
+			}
 			i := 0
 			for i < len(curs) && curs[i].doc == pivot {
 				i++
 			}
-			if !dead.Has(pivot) {
+			if !dead.Has(pivot) && filterAllowsDoc(fs, res, pivot) {
 				dl := float64(sr.docLength(pivot))
 				sum := 0.0
 				for j := 0; j < i; j++ {
@@ -2135,13 +2211,12 @@ func (sr *SealedReader) TopKAndWithStats(
 ) ([]Scored, StreamStats, error) {
 	sc, pooled := borrowScratch(scratch)
 	defer releaseScratch(sc, pooled)
-	return sr.topKAnd(kids, outerBoost, topK, nDocs, avg, sc.fillKidDF(kids, df), nil, sc, out)
+	return sr.topKAnd(kids, outerBoost, topK, nDocs, avg, sc.fillKidDF(kids, df), nil, nil, nil, sc, out)
 }
 
 // topKAnd is TopKAndWithStats over the reader's live documents, with
-// dfs[i] kid i's document frequency. A dead intersection document (dead
-// nil for a plain reader) advances every cursor without scoring, before
-// any heap push.
+// dfs[i] kid i's document frequency. A dead or filtered-out intersection
+// document advances cursors without scoring, before any heap push.
 func (sr *SealedReader) topKAnd(
 	kids []Query,
 	outerBoost float64,
@@ -2150,11 +2225,13 @@ func (sr *SealedReader) topKAnd(
 	avg float64,
 	dfs []int,
 	dead *Tombstones,
+	fs *filterset.FilterSet,
+	res OrdinalResolver,
 	sc *SealedReadScratch,
 	out []Scored,
 ) ([]Scored, StreamStats, error) {
 	var stats StreamStats
-	if sr.nDocs == 0 || nDocs == 0 || len(kids) == 0 || !allTerms(kids) {
+	if sr.nDocs == 0 || nDocs == 0 || len(kids) == 0 || !allTerms(kids) || (fs != nil && fs.Popcount() == 0) {
 		return out, stats, nil
 	}
 	// Reorder shortest-first by df (matching scoreAndTopKCore); the
@@ -2247,8 +2324,31 @@ func (sr *SealedReader) topKAnd(
 		if maxDoc == wandExhausted {
 			break
 		}
+		if fs != nil && res == nil {
+			if uint64(maxDoc) >= uint64(fs.MaxOrd()) {
+				goto done
+			}
+			if !fs.Has(uint32(maxDoc)) {
+				nextSet, ok := fs.NextSet(uint32(maxDoc))
+				if !ok {
+					goto done
+				}
+				target := DocID(nextSet)
+				for i := range curs {
+					if curs[i].doc < target {
+						if err := sr.streamWandAdvance(&curs[i], wandHdrs, target, true, sc, &stats); err != nil {
+							return out, stats, err
+						}
+						if curs[i].doc == wandExhausted {
+							goto done
+						}
+					}
+				}
+				continue
+			}
+		}
 		if allEqual {
-			if !dead.Has(maxDoc) {
+			if !dead.Has(maxDoc) && filterAllowsDoc(fs, res, maxDoc) {
 				dl := float64(sr.docLength(maxDoc))
 				sum := 0.0
 				// Fold in query-kid order (cursor short holds kid 0
@@ -2689,8 +2789,29 @@ func (sr *SealedReader) phraseCollect(
 // phraseTopK scores a phrase's matched documents from their occurrence
 // counts under (idfV, avg) and appends the ranked top-K.
 func (sr *SealedReader) phraseTopK(sc *SealedReadScratch, matched []DocID, tf, dl []float64, idfV, avg, boost float64, topK int, out []Scored) []Scored {
-	if len(matched) == 0 {
+	return sr.phraseTopKFiltered(sc, matched, tf, dl, idfV, avg, boost, topK, nil, nil, out)
+}
+
+func (sr *SealedReader) phraseTopKFiltered(sc *SealedReadScratch, matched []DocID, tf, dl []float64, idfV, avg, boost float64, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored) []Scored {
+	if len(matched) == 0 || (fs != nil && fs.Popcount() == 0) {
+		sc.tf, sc.dl = tf[:0], dl[:0]
 		return out
+	}
+	if fs != nil {
+		w := 0
+		for i, d := range matched {
+			if filterAllowsDoc(fs, res, d) {
+				matched[w] = d
+				tf[w] = tf[i]
+				dl[w] = dl[i]
+				w++
+			}
+		}
+		matched, tf, dl = matched[:w], tf[:w], dl[:w]
+		if w == 0 {
+			sc.tf, sc.dl = tf[:0], dl[:0]
+			return out
+		}
 	}
 	scores := bm25Scores(idfV, avg, boost, tf, dl, sc.sc[:0])
 	h := sc.heap[:0]
@@ -2718,21 +2839,101 @@ func (sr *SealedReader) Score(
 	scratch *SealedReadScratch,
 	out []Scored,
 ) ([]Scored, StreamStats, error) {
+	return sr.ScoreFilteredWithResolver(q, topK, nil, nil, scratch, out)
+}
+
+// ScoreFiltered executes q directly against io.ReaderAt restricted to ordinals
+// set in fs (nil means unfiltered), pruning non-matching ordinals before BM25
+// scoring and heap insertion with 0 B/op, 0 allocs/op on warm scratch.
+func (sr *SealedReader) ScoreFiltered(
+	q Query,
+	topK int,
+	fs *filterset.FilterSet,
+	scratch *SealedReadScratch,
+	out []Scored,
+) ([]Scored, StreamStats, error) {
+	return sr.ScoreFilteredWithResolver(q, topK, fs, nil, scratch, out)
+}
+
+// ScoreFilteredWithResolver executes q against io.ReaderAt restricted to
+// documents permitted by (fs, res). When res == nil, uint64(DocID) is tested
+// directly as the FilterSet ordinal (identity mode).
+func (sr *SealedReader) ScoreFilteredWithResolver(
+	q Query,
+	topK int,
+	fs *filterset.FilterSet,
+	res OrdinalResolver,
+	scratch *SealedReadScratch,
+	out []Scored,
+) ([]Scored, StreamStats, error) {
+	if fs != nil && fs.Popcount() == 0 {
+		return out, StreamStats{}, nil
+	}
 	switch q.Op {
 	case OpTerm:
-		return sr.TopKTerm(q.Term, q.boostOf(), topK, scratch, out)
+		if sr.nDocs == 0 {
+			return out, StreamStats{}, nil
+		}
+		entry, ok := sr.findTerm(q.Term)
+		if !ok || entry.docFreq == 0 {
+			return out, StreamStats{}, nil
+		}
+		sc, pooled := borrowScratch(scratch)
+		defer releaseScratch(sc, pooled)
+		return sr.topKTermStats(q.Term, idf(int(sr.nDocs), int(entry.docFreq)), sr.AvgDocLen(), q.boostOf(), topK, nil, fs, res, sc, out)
 	case OpOr:
 		if len(q.Kids) > 0 && allTerms(q.Kids) {
-			return sr.TopKOrWAND(q.Kids, q.boostOf(), topK, scratch, out)
+			sc, pooled := borrowScratch(scratch)
+			defer releaseScratch(sc, pooled)
+			dfs := sc.kidDF[:0]
+			for _, k := range q.Kids {
+				dfs = append(dfs, int(sr.DocFreq(k.Term)))
+			}
+			sc.kidDF = dfs
+			return sr.topKOrWAND(q.Kids, q.boostOf(), topK, int(sr.nDocs), sr.AvgDocLen(), dfs, nil, fs, res, sc, out)
 		}
 	case OpAnd:
 		if len(q.Kids) > 0 && allTerms(q.Kids) {
-			return sr.TopKAnd(q.Kids, q.boostOf(), topK, scratch, out)
+			sc, pooled := borrowScratch(scratch)
+			defer releaseScratch(sc, pooled)
+			dfs := sc.kidDF[:0]
+			for _, k := range q.Kids {
+				dfs = append(dfs, int(sr.DocFreq(k.Term)))
+			}
+			sc.kidDF = dfs
+			return sr.topKAnd(q.Kids, q.boostOf(), topK, int(sr.nDocs), sr.AvgDocLen(), dfs, nil, fs, res, sc, out)
 		}
 	case OpPhrase:
-		return sr.TopKPhrase(q.Phrase, q.Slop, q.boostOf(), topK, scratch, out)
+		var stats StreamStats
+		if sr.nDocs == 0 || len(q.Phrase) == 0 {
+			return out, stats, nil
+		}
+		if !sr.hasPositions {
+			return out, stats, errNoPositions
+		}
+		sc, pooled := borrowScratch(scratch)
+		defer releaseScratch(sc, pooled)
+		matched, tf, dl, err := sr.phraseCollect(q.Phrase, q.Slop, nil, sc, &stats)
+		if err != nil {
+			return out, stats, err
+		}
+		return sr.phraseTopKFiltered(sc, matched, tf, dl, idf(int(sr.nDocs), len(matched)), sr.AvgDocLen(), q.boostOf(), topK, fs, res, out), stats, nil
 	}
-	return sr.scoreGeneric(q, topK, scratch, out)
+	return sr.scoreGenericFiltered(q, topK, fs, res, scratch, out)
+}
+
+// ScoreFilteredInto scores q restricted to (fs, res) using scratch and
+// appending hits to out with 0 allocs/op on warm calls.
+func (sr *SealedReader) ScoreFilteredInto(
+	q Query,
+	topK int,
+	fs *filterset.FilterSet,
+	res OrdinalResolver,
+	scratch *SealedReadScratch,
+	out []Scored,
+) ([]Scored, error) {
+	scored, _, err := sr.ScoreFilteredWithResolver(q, topK, fs, res, scratch, out)
+	return scored, err
 }
 
 // MaterializeIndex reconstructs a full sealed in-memory *Index (including

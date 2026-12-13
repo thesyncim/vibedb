@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/thesyncim/vibedb/graph"
 	"github.com/thesyncim/vibedb/internal/colbert"
@@ -18,20 +19,24 @@ import (
 // Once Build or Discard runs, Builder is sealed and refuses further mutations
 // so built Snapshots remain strictly immutable.
 type Builder struct {
-	generation uint64
-	dense      *hnsw.Index
-	denseDim   int
-	sparse     *sparsevec.SparseIndex
-	sparseDim  uint32
-	colbert    *colbert.Index
-	colbertDim int
-	text       *tin.Index
-	rangeIdx   *rangeidx.RangeIndex
-	seen       map[uint64]struct{}
-	graph      graph.Reader
-	closers    []io.Closer
-	onRelease  []func() error
-	built      bool
+	generation    uint64
+	dense         *hnsw.Index
+	denseDim      int
+	denseCount    uint64
+	sparse        *sparsevec.SparseIndex
+	sparseDim     uint32
+	sparseCount   uint64
+	colbert       *colbert.Index
+	colbertDim    int
+	colbertCount  uint64
+	colbertTokens uint64
+	text          *tin.Index
+	rangeIdx      *rangeidx.RangeIndex
+	seen          map[uint64]struct{}
+	graph         graph.Reader
+	closers       []io.Closer
+	onRelease     []func() error
+	built         bool
 }
 
 // NewBuilder allocates a corpus Builder configured according to opts.
@@ -145,10 +150,25 @@ func NewBuilder(opts BuildOptions) (*Builder, error) {
 }
 
 // Add indexes doc across every configured sub-index for which doc provides data.
-// Duplicate document IDs are rejected with ErrDuplicateDocument. All enabled
-// signals are validated before mutation, and if any sub-index insert fails,
-// earlier sub-index inserts for doc are rolled back so partial document state
-// is never left behind.
+// Duplicate document IDs are rejected with ErrDuplicateDocument. Every enabled
+// signal (dimensions, finiteness, sparse ordering/bounds, ColBERT token alignment,
+// date-range validity, and capacity limits) is validated before ANY sub-index is
+// mutated so a rejected Add never leaves partial state or orphan tombstones in
+// any sidecar.
+//
+// Ordinal alignment for FilterSet pushdown:
+//   - Dense, Sparse, and sealed v2 ColBERT sidecars assign dense uint32 ordinals
+//     in insertion order. To use FilterSet bitset pushdown across multiple vector
+//     sidecars, insert documents into those vector sidecars in matching order
+//     (providing all enabled vector signals, or appending single-signal tail
+//     documents after all shared documents).
+//   - Text-only documents (Text without vector payloads) may appear in any order
+//     and receive canonical tail ordinals automatically.
+//   - In-memory ColBERT reranks by external DocID and does not require ordinal
+//     alignment with Dense/Sparse unless sealed to v2.
+//   - If attached vector sidecars have divergent ordinal spaces, unfiltered
+//     queries continue to work while FilterSet creation/queries fail closed with
+//     ErrInvalidConfig.
 func (b *Builder) Add(doc Document) error {
 	if b == nil || b.built {
 		return ErrBuilderSealed
@@ -178,6 +198,7 @@ func (b *Builder) Add(doc Document) error {
 			rollback()
 			return fmt.Errorf("%w: dense: %w", ErrInvalidDocument, err)
 		}
+		b.denseCount++
 		wroteDense = true
 	}
 	if b.sparse != nil && (len(doc.Sparse.Indices) > 0 || len(doc.Sparse.Values) > 0) {
@@ -185,6 +206,7 @@ func (b *Builder) Add(doc Document) error {
 			rollback()
 			return fmt.Errorf("%w: sparse: %w", ErrInvalidDocument, err)
 		}
+		b.sparseCount++
 		wroteSparse = true
 	}
 	if b.colbert != nil && len(doc.ColBERTTokens) > 0 {
@@ -192,6 +214,8 @@ func (b *Builder) Add(doc Document) error {
 			rollback()
 			return fmt.Errorf("%w: colbert: %w", ErrInvalidDocument, err)
 		}
+		b.colbertCount++
+		b.colbertTokens += uint64(len(doc.ColBERTTokens) / b.colbertDim)
 		wroteColBERT = true
 	}
 	if b.text != nil && doc.Text != "" {
@@ -212,24 +236,40 @@ func (b *Builder) validateDoc(doc Document) error {
 		if len(doc.Dense) != b.denseDim {
 			return fmt.Errorf("%w: dense vector len %d != %d", ErrInvalidDocument, len(doc.Dense), b.denseDim)
 		}
+		if b.denseCount >= uint64(math.MaxUint32-1) {
+			return fmt.Errorf("%w: dense index full", ErrInvalidDocument)
+		}
 		for _, v := range doc.Dense {
 			if !isFiniteF32(v) {
 				return fmt.Errorf("%w: dense vector contains non-finite value", ErrInvalidDocument)
 			}
 		}
 	}
-	if b.sparse != nil && (len(doc.Sparse.Indices) > 0 || len(doc.Sparse.Values) > 0) {
-		if err := doc.Sparse.Validate(); err != nil {
-			return fmt.Errorf("%w: %w", ErrInvalidDocument, err)
-		}
-		if doc.Sparse.Dim != b.sparseDim {
+	if b.sparse != nil {
+		hasSparse := len(doc.Sparse.Indices) > 0 || len(doc.Sparse.Values) > 0
+		if doc.Sparse.Dim != 0 && doc.Sparse.Dim != b.sparseDim {
 			return fmt.Errorf("%w: sparse dim %d != %d", ErrInvalidDocument, doc.Sparse.Dim, b.sparseDim)
+		}
+		if hasSparse {
+			if err := doc.Sparse.Validate(); err != nil {
+				return fmt.Errorf("%w: %w", ErrInvalidDocument, err)
+			}
+			if doc.Sparse.Dim != b.sparseDim {
+				return fmt.Errorf("%w: sparse dim %d != %d", ErrInvalidDocument, doc.Sparse.Dim, b.sparseDim)
+			}
+			if b.sparseCount >= uint64(math.MaxUint32-1) {
+				return fmt.Errorf("%w: sparse index full", ErrInvalidDocument)
+			}
 		}
 	}
 	if b.colbert != nil && len(doc.ColBERTTokens) > 0 {
 		if len(doc.ColBERTTokens)%b.colbertDim != 0 {
 			return fmt.Errorf("%w: colbert token slice len %d not divisible by dim %d",
 				ErrInvalidDocument, len(doc.ColBERTTokens), b.colbertDim)
+		}
+		nTok := uint64(len(doc.ColBERTTokens) / b.colbertDim)
+		if b.colbertCount >= uint64(math.MaxUint32-1) || b.colbertTokens+nTok >= uint64(math.MaxUint32) {
+			return fmt.Errorf("%w: colbert index full", ErrInvalidDocument)
 		}
 		for _, v := range doc.ColBERTTokens {
 			if !isFiniteF32(v) {
@@ -389,14 +429,11 @@ func (b *Builder) Build() (*Snapshot, error) {
 		b.rangeIdx.Compact()
 	}
 
+	eng := hybrid.NewEngine(b.dense, b.sparse, b.text, b.colbert)
+
 	snap := newSnapshot(
 		b.generation,
-		hybrid.Engine{
-			Dense:   b.dense,
-			Sparse:  b.sparse,
-			Text:    b.text,
-			ColBERT: b.colbert,
-		},
+		eng,
 		b.rangeIdx,
 		b.graph,
 		b.closers,
@@ -410,10 +447,20 @@ func (b *Builder) Build() (*Snapshot, error) {
 
 func (b *Builder) collectSidecarClosers() []io.Closer {
 	var out []io.Closer
-	for _, v := range []any{b.dense, b.sparse, b.colbert, b.text, b.rangeIdx} {
-		if c := maybeCloser(v); c != nil {
-			out = append(out, c)
-		}
+	if c := maybePtrCloser(b.dense); c != nil {
+		out = append(out, c)
+	}
+	if c := maybePtrCloser(b.sparse); c != nil {
+		out = append(out, c)
+	}
+	if c := maybePtrCloser(b.colbert); c != nil {
+		out = append(out, c)
+	}
+	if c := maybePtrCloser(b.text); c != nil {
+		out = append(out, c)
+	}
+	if c := maybePtrCloser(b.rangeIdx); c != nil {
+		out = append(out, c)
 	}
 	return out
 }

@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"math"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/filterset"
 )
 
 // Query evaluation over span sets. Every TINQL expression denotes a set of
@@ -1311,6 +1313,23 @@ func positionsOf(p *postings, row int) []uint32 {
 // truncated to topK when topK > 0. It takes the shared read lock and reuses
 // pooled per-query scratch; a warmed call allocates only when out must grow.
 func (ix *Index) Score(q Query, topK int, out []Scored) []Scored {
+	return ix.ScoreFiltered(q, topK, nil, out)
+}
+
+// ScoreFiltered appends BM25-scored hits for q restricted to ordinals set in
+// fs (nil means unfiltered), pruning non-matching documents before BM25
+// scoring and heap insertion with 0 allocs/op on warm calls.
+func (ix *Index) ScoreFiltered(q Query, topK int, fs *filterset.FilterSet, out []Scored) []Scored {
+	return ix.ScoreFilteredWithResolver(q, topK, fs, nil, out)
+}
+
+// ScoreFilteredWithResolver appends BM25-scored hits for q restricted to
+// documents permitted by (fs, res). When res == nil, uint64(DocID) is tested
+// directly as the FilterSet ordinal (identity mode).
+func (ix *Index) ScoreFilteredWithResolver(q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored) []Scored {
+	if fs != nil && fs.Popcount() == 0 {
+		return out
+	}
 	ix.rlockSorted()
 	defer ix.mu.RUnlock()
 	sc := ix.getQueryScratch()
@@ -1318,26 +1337,32 @@ func (ix *Index) Score(q Query, topK int, out []Scored) []Scored {
 	if topK > 0 {
 		switch q.Op {
 		case OpTerm:
-			if s, ok := ix.scoreSingleTopK(sc, q.Term, q.boostOf(), topK, out); ok {
+			if s, ok := ix.scoreSingleTopKFiltered(sc, q.Term, q.boostOf(), topK, fs, res, out); ok {
 				return s
 			}
 		case OpAnd:
-			if s, ok := ix.scoreAndTopK(sc, q, topK, out); ok {
+			if s, ok := ix.scoreAndTopKFiltered(sc, q, topK, fs, res, out); ok {
 				return s
 			}
 		case OpOr:
-			if s, ok := ix.scoreOrTopKWithScratch(sc, q, topK, out); ok {
+			if s, ok := ix.scoreOrTopKFiltered(sc, q, topK, fs, res, out); ok {
 				return s
 			}
 		}
 	}
 	sc.scratchS = sc.scratchS[:0]
 	scoreIntoWithScratch(ix, sc, q, &sc.scratchS)
-	s := sc.scratchS
+	s := filterScoredByFilterSet(sc.scratchS, fs, res)
 	s = topKScored(s, topK)
 	out = append(out, s...)
 	sc.scratchS = sc.scratchS[:0]
 	return out
+}
+
+// ScoreFilteredInto implements hybrid.TextSearcher directly on *Index with
+// zero wrapper allocations.
+func (ix *Index) ScoreFilteredInto(q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver, _ *SealedReadScratch, out []Scored) ([]Scored, error) {
+	return ix.ScoreFilteredWithResolver(q, topK, fs, res, out), nil
 }
 
 // scoreInto is a convenience wrapper for tests calling scoreInto directly.

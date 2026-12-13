@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/filterset"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -214,6 +215,7 @@ type SealedIndexV2 struct {
 
 	idMapMu    sync.Mutex
 	idMapBuilt atomic.Bool
+	idMode     atomic.Uint32 // 0=unknown, 1=identity, 2=map
 	idToOrd    map[uint64]uint32
 
 	fastScratch atomic.Pointer[SearchScratch]
@@ -1258,7 +1260,7 @@ func (idx *SealedIndexV2) SearchFilteredWithScratch(query []float32, k, ef int, 
 		s.ensureQueryBuffers(idx.dim, idx.cfg.Quantization)
 	}
 
-	top, outN := idx.runSearchCore(query, k, ef, filter, nil, s)
+	top, outN := idx.runSearchCore(query, k, ef, nil, filter, nil, s)
 	if outN == 0 {
 		return dst, nil
 	}
@@ -1305,7 +1307,7 @@ func (idx *SealedIndexV2) SearchOrdinalsInto(query []float32, k, ef int, filter 
 		s.ensureQueryBuffers(idx.dim, idx.cfg.Quantization)
 	}
 
-	top, outN := idx.runSearchCore(query, k, ef, nil, filter, s)
+	top, outN := idx.runSearchCore(query, k, ef, nil, nil, filter, s)
 	if outN == 0 {
 		return dst, nil
 	}
@@ -1328,6 +1330,7 @@ func (idx *SealedIndexV2) SearchOrdinalsInto(query []float32, k, ef int, filter 
 func (idx *SealedIndexV2) runSearchCore(
 	query []float32,
 	k, ef int,
+	fs *filterset.FilterSet,
 	docFilter func(docID uint64) bool,
 	ordFilter func(ord uint32) bool,
 	s *SearchScratch,
@@ -1414,14 +1417,14 @@ func (idx *SealedIndexV2) runSearchCore(
 		currObj, currDist = idx.greedyDescentLayer(&q, currObj, currDist, lc)
 	}
 
-	if docFilter == nil && ordFilter == nil && idx.deletedCount == 0 {
+	if fs == nil && docFilter == nil && ordFilter == nil && idx.deletedCount == 0 {
 		idx.searchLayer0Fast(&q, currObj, currDist, ef, s)
 	} else {
 		resCap := rerankK
 		if resCap < k {
 			resCap = k
 		}
-		idx.searchLayer0Filtered(&q, currObj, currDist, ef, resCap, docFilter, ordFilter, s)
+		idx.searchLayer0Filtered(&q, currObj, currDist, ef, resCap, fs, docFilter, ordFilter, s)
 	}
 
 	items := s.results.items
@@ -1551,6 +1554,7 @@ func (idx *SealedIndexV2) searchLayer0Filtered(
 	ep uint32,
 	epDist float32,
 	ef, resCap int,
+	fs *filterset.FilterSet,
 	docFilter func(docID uint64) bool,
 	ordFilter func(ord uint32) bool,
 	s *SearchScratch,
@@ -1574,7 +1578,7 @@ func (idx *SealedIndexV2) searchLayer0Filtered(
 	cands.push(ep, epDist)
 	beam.push(ep, epDist)
 	epLive := !hasDeleted || (deleted[ep>>6]&(uint64(1)<<(ep&63))) == 0
-	if epLive && (ordFilter == nil || ordFilter(ep)) && (docFilter == nil || docFilter(idx.ordinals.MustExternalID(ep))) {
+	if epLive && (fs == nil || fs.Has(ep)) && (ordFilter == nil || ordFilter(ep)) && (docFilter == nil || docFilter(idx.ordinals.MustExternalID(ep))) {
 		res.push(ep, epDist)
 	}
 
@@ -1613,7 +1617,7 @@ func (idx *SealedIndexV2) searchLayer0Filtered(
 				cands.push(nb, d)
 				if needMoreRes || betterRes {
 					nbLive := !hasDeleted || (deleted[nb>>6]&(uint64(1)<<(nb&63))) == 0
-					if nbLive && (ordFilter == nil || ordFilter(nb)) && (docFilter == nil || docFilter(idx.ordinals.MustExternalID(nb))) {
+					if nbLive && (fs == nil || fs.Has(nb)) && (ordFilter == nil || ordFilter(nb)) && (docFilter == nil || docFilter(idx.ordinals.MustExternalID(nb))) {
 						if res.len() < resCap {
 							res.push(nb, d)
 						} else {
@@ -1772,14 +1776,43 @@ func sortOrdinalResults(items []OrdinalResult) {
 	if n <= 1 {
 		return
 	}
-	for i := 1; i < n; i++ {
-		cur := items[i]
-		j := i - 1
-		for j >= 0 && ordinalResultLess(cur, items[j]) {
-			items[j+1] = items[j]
-			j--
+	if n <= 24 {
+		for i := 1; i < n; i++ {
+			cur := items[i]
+			j := i - 1
+			for j >= 0 && ordinalResultLess(cur, items[j]) {
+				items[j+1] = items[j]
+				j--
+			}
+			items[j+1] = cur
 		}
-		items[j+1] = cur
+		return
+	}
+	for i := n/2 - 1; i >= 0; i-- {
+		siftDownOrdinalResultMax(items, i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		items[0], items[end] = items[end], items[0]
+		siftDownOrdinalResultMax(items, 0, end)
+	}
+}
+
+func siftDownOrdinalResultMax(items []OrdinalResult, root, n int) {
+	i := root
+	for {
+		left := (i << 1) + 1
+		if left >= n {
+			break
+		}
+		largest := left
+		if right := left + 1; right < n && ordinalResultLess(items[left], items[right]) {
+			largest = right
+		}
+		if !ordinalResultLess(items[i], items[largest]) {
+			break
+		}
+		items[i], items[largest] = items[largest], items[i]
+		i = largest
 	}
 }
 

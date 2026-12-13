@@ -48,6 +48,10 @@ var (
 	// different Snapshot (or full-text index) than the one being queried.
 	ErrTextQueryMismatch = errors.New("corpus: text query belongs to a different snapshot")
 
+	// ErrFilterSetMismatch reports passing a Snapshot-bound FilterSet created
+	// for a different Snapshot or ordinal space than the one being queried.
+	ErrFilterSetMismatch = errors.New("corpus: filter set belongs to a different snapshot")
+
 	// ErrNoTextIndex reports full-text query parsing on a Snapshot without a
 	// full-text index.
 	ErrNoTextIndex = errors.New("corpus: snapshot has no full-text index")

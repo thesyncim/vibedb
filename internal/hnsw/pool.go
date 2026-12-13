@@ -261,6 +261,9 @@ type SearchScratch struct {
 	querySQ4Even []byte
 	querySQ4Odd  []byte
 	rerankBuf    []candidate
+	exactOrds    []uint32
+	exactDists   []float32
+	exactFound   []bool
 }
 
 // NewSearchScratch pre-allocates reusable per-query scratch memory for an Index
@@ -314,6 +317,20 @@ func (s *SearchScratch) ensureQueryBuffers(dim int, quant Quantization) {
 		if len(s.querySQ4Odd) < stride {
 			s.querySQ4Odd = make([]byte, stride)
 		}
+	}
+}
+
+// ensureExactBuffers ensures s has reusable staging slices of length >= n for
+// exact-scan FilterSet batches with zero allocations on warm calls.
+func (s *SearchScratch) ensureExactBuffers(n int) {
+	if cap(s.exactOrds) < n {
+		s.exactOrds = make([]uint32, n)
+	}
+	if cap(s.exactDists) < n {
+		s.exactDists = make([]float32, n)
+	}
+	if cap(s.exactFound) < n {
+		s.exactFound = make([]bool, n)
 	}
 }
 
