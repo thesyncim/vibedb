@@ -558,7 +558,7 @@ func TestORMClusterUpsertReturningTypedParamsAndSavepointRecovery(t *testing.T) 
 	descMsgs := sqlDiagnosticProtocolMessages(t, c.conn, c.reader)
 	wireRequireOK(t, descMsgs, 'I')
 	gotParamOIDs := decodeWireParamOIDs(t, descMsgs)
-	wantParamOIDs := []int32{0, 0, 0, 16, 0, 3802, 1184, 2950, 17}
+	wantParamOIDs := []int32{0, 25, 25, 16, 0, 3802, 1184, 2950, 17}
 	if !slices.Equal(gotParamOIDs, wantParamOIDs) {
 		t.Fatalf("cluster Describe ParameterDescription = %v, want %v", gotParamOIDs, wantParamOIDs)
 	}
