@@ -115,7 +115,16 @@ func (r *statementScalar) compileScalarSubquery(
 	}
 
 	totalArgs := sub.Params + len(depIndices)
-	entry := statementScalarSubquery{
+	if childStmt.Collection() != "" || childStmt.RequiresCatalog() {
+		s.requiresCatalog = true
+	}
+	if r.subqueries == nil {
+		r.subqueries = &statementScalarSubqueries{}
+	}
+	// The entry embeds an Exec (which carries a noCopy budget), so it is
+	// built in place in the slice instead of being copied in from a local.
+	subIdx := int32(len(r.subqueries.entries))
+	r.subqueries.entries = append(r.subqueries.entries, statementScalarSubquery{
 		tree:       sub,
 		stmt:       childStmt,
 		correlated: correlated,
@@ -125,22 +134,14 @@ func (r *statementScalar) compileScalarSubquery(
 		outRepr:    outRepr,
 		depIndices: depIndices,
 		bindingPos: bindingPos,
-	}
+	})
+	entry := &r.subqueries.entries[subIdx]
 	if totalArgs > 0 {
 		entry.args = make([]any, totalArgs)
 	}
 	if len(depIndices) > 0 {
 		entry.slots = make([]scalarSubqueryArgSlot, len(depIndices))
 	}
-
-	if childStmt.Collection() != "" || childStmt.RequiresCatalog() {
-		s.requiresCatalog = true
-	}
-	if r.subqueries == nil {
-		r.subqueries = &statementScalarSubqueries{}
-	}
-	subIdx := int32(len(r.subqueries.entries))
-	r.subqueries.entries = append(r.subqueries.entries, entry)
 	r.nodes = append(r.nodes, statementScalarNode{
 		kind:          statementScalarSubqueryNode,
 		left:          -1,

@@ -1403,9 +1403,7 @@ func (c *Cluster) startNodeRuntime(nodeIdx int, activeRanges []*rangeInfo) error
 	}
 
 	peerCtx, peerCancel := context.WithCancel(context.Background())
-	rpcCtx, rpcCancel := context.WithCancel(context.Background())
 	peerDone := make(chan error, 1)
-	rpcDone := make(chan error, 1)
 
 	go func() { peerDone <- peerRuntime.Run(peerCtx) }()
 	select {
@@ -1418,6 +1416,8 @@ func (c *Cluster) startNodeRuntime(nodeIdx int, activeRanges []*rangeInfo) error
 		return errors.New("peer runtime did not start within 10s")
 	}
 
+	rpcCtx, rpcCancel := context.WithCancel(context.Background())
+	rpcDone := make(chan error, 1)
 	go func() {
 		rpcDone <- rpcSrv.ServeAuthenticated(rpcCtx, rpcLn, node.serverTLS, deadline, 64, 32)
 	}()
