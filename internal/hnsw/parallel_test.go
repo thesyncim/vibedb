@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -116,34 +117,79 @@ func TestParallelBuildOneWorkerIdenticalToSerial(t *testing.T) {
 // recallOf returns the mean recall@k of idx over queries against brute force.
 func recallOf(t testing.TB, idx *Index, metric Metric, ids []uint64, vecs, queries [][]float32, k, ef int) float64 {
 	t.Helper()
+	return recallAgainst(t, idx, queries, exactTopK(metric, ids, vecs, queries, k), k, ef)
+}
+
+// exactTopK returns the brute-force top-k of every query. A recall test
+// computes it once per data set and metric and reuses it for every index
+// built from that data, so a larger query set costs searches, not scans.
+func exactTopK(metric Metric, ids []uint64, vecs, queries [][]float32, k int) [][]SearchResult {
+	truth := make([][]SearchResult, len(queries))
+	for i, q := range queries {
+		truth[i] = slices.Clone(bruteForceTopK(metric, ids, vecs, q, k, nil))
+	}
+	return truth
+}
+
+// recallAgainst returns the mean recall@k of idx over queries against truth.
+func recallAgainst(t testing.TB, idx *Index, queries [][]float32, truth [][]SearchResult, k, ef int) float64 {
+	t.Helper()
 	var total float64
-	for _, q := range queries {
+	for i, q := range queries {
 		got, err := idx.Search(q, k, ef)
 		if err != nil {
 			t.Fatalf("Search: %v", err)
 		}
-		total += computeRecallAtK(got, bruteForceTopK(metric, ids, vecs, q, k, nil))
+		total += computeRecallAtK(got, truth[i])
 	}
 	return total / float64(len(queries))
 }
 
+// parallelRecallQueries is the size of the query set the serial-vs-parallel
+// recall comparisons use. Two graphs of the same quality built from the same
+// vectors disagree on a small query set by far more than any real defect:
+// over 100 queries, twelve serial insertion orders of the cluster-contiguous
+// 64-dim set measured recall@10 from 0.914 to 0.953, and a parallel build
+// that averages the serial mean landed at 0.902-0.915 on those 100 queries
+// while measuring 0.923-0.928 on 2,000 (serial orders: 0.920-0.935). The
+// comparison therefore uses enough queries that the measurement, not the
+// sample, decides it.
+func parallelRecallQueries() int {
+	if raceDetectorEnabled {
+		return 400
+	}
+	return 2000
+}
+
+// parallelRecallWorkers are the worker counts the recall comparisons build
+// with: fewer than, about as many as, and several times more workers than a
+// CI runner has cores. The counts are fixed rather than derived from
+// runtime.NumCPU because the size of the serially linked seed, and with it the
+// link order, depends on the worker count; with a fixed list a result does
+// not depend on how many cores the machine running the test has.
+func parallelRecallWorkers() []int {
+	if raceDetectorEnabled {
+		return []int{4, 11}
+	}
+	return []int{4, 11, 35}
+}
+
 // parallelRecallMargin is the largest recall@10 shortfall tolerated between
 // a parallel build and the serial baseline (serialRecallBaseline) of the same
-// data. HNSW recall depends on insertion order: on the 64-dim sets below,
-// serial builds of the same vectors in different orders measured recall@10
-// between 0.918 and 0.959 (a 0.04 spread), and a parallel build links in a
-// seeded pseudo-random order, so a single serial order is not a meaningful
-// reference. The baseline is therefore the worst of five serial orders. In
-// 90 parallel-vs-baseline comparisons (3 runs of both 64-dim recall tests on
-// a heavily loaded 16-core machine) the largest shortfall below that worst
-// serial order was 0.010; the margin is 1.5x that. It still catches real
-// defects: before the random link order, 4 workers on cluster-contiguous
-// input measured 0.884-0.909 against a serial minimum of 0.929.
-const parallelRecallMargin = 0.015
+// data. HNSW recall depends on insertion order, and a parallel build links in
+// a seeded pseudo-random order, so a single serial order is not a meaningful
+// reference; the baseline is the worst of five serial orders. Over the query
+// sets above, 738 parallel-vs-baseline comparisons (three runs of both recall
+// tests at GOMAXPROCS 4 and 16, and three under the race detector) fell short
+// of that worst serial order by at most 0.003; the margin is about three times
+// that. A lost-update bug is far outside it: with one in four back-links to
+// full neighbor lists dropped during a parallel build, all 27 comparisons
+// fell short by 0.15-0.26.
+const parallelRecallMargin = 0.010
 
 // serialRecallBaseline returns the lowest recall@k among serial builds of the
 // same (id, vector) pairs in input order and four seeded shuffles.
-func serialRecallBaseline(t testing.TB, cfg Config, ids []uint64, vecs, queries [][]float32, k int) float64 {
+func serialRecallBaseline(t testing.TB, cfg Config, ids []uint64, vecs, queries [][]float32, truth [][]SearchResult, k int) float64 {
 	t.Helper()
 	worst := 2.0
 	const orders = 5
@@ -161,7 +207,7 @@ func serialRecallBaseline(t testing.TB, cfg Config, ids []uint64, vecs, queries 
 		if err := idx.InsertBatch(oids, ovecs); err != nil {
 			t.Fatal(err)
 		}
-		worst = min(worst, recallOf(t, idx, cfg.Metric, ids, vecs, queries, k, k))
+		worst = min(worst, recallAgainst(t, idx, queries, truth, k, k))
 	}
 	return worst
 }
@@ -171,29 +217,34 @@ func serialRecallBaseline(t testing.TB, cfg Config, ids []uint64, vecs, queries 
 // metric and quantization mode, and checks recall@10 against brute force.
 func TestParallelBuildRecallMatchesSerial(t *testing.T) {
 	const k = 10
-	dim, n, nq := 64, 5000, 100
-	workerCounts := []int{1, 4, 2*runtime.NumCPU() + 3}
+	dim, n, nq := 64, 5000, parallelRecallQueries()
+	workerCounts := append([]int{1}, parallelRecallWorkers()...)
 	if raceDetectorEnabled {
 		// Keep -race runs bounded; one worker is covered bit-for-bit by
 		// TestParallelBuildOneWorkerIdenticalToSerial.
-		dim, n, nq = 32, 1000, 50
+		dim, n = 32, 1000
 		workerCounts = workerCounts[1:]
 	}
 	// Overlapping clusters (noise norm ~1.1 around unit centers) and a lean
 	// graph (M=8, efConstruction=40) searched at ef=k keep recall well below
 	// 1, so graph-quality differences show up instead of saturating.
 	ids, vecs, queries := makeDatasetWithQueries(n, nq, dim, 50, 1.1, 4242)
+	truth := map[Metric][][]SearchResult{}
 
 	for _, tc := range parallelTestConfigs(dim) {
 		tc.cfg.M, tc.cfg.EfConstruction = 8, 40
+		if truth[tc.cfg.Metric] == nil {
+			truth[tc.cfg.Metric] = exactTopK(tc.cfg.Metric, ids, vecs, queries, k)
+		}
+		exact := truth[tc.cfg.Metric]
 		t.Run(tc.name, func(t *testing.T) {
-			base := serialRecallBaseline(t, tc.cfg, ids, vecs, queries, k)
+			base := serialRecallBaseline(t, tc.cfg, ids, vecs, queries, exact, k)
 			for _, w := range workerCounts {
 				par := mustNew(t, tc.cfg)
 				if err := par.InsertBatchParallel(ids, vecs, w); err != nil {
 					t.Fatal(err)
 				}
-				got := recallOf(t, par, tc.cfg.Metric, ids, vecs, queries, k, k)
+				got := recallAgainst(t, par, queries, exact, k, k)
 				t.Logf("workers=%d recall@10 parallel=%.4f serial=%.4f", w, got, base)
 				if got < base-parallelRecallMargin {
 					t.Fatalf("workers=%d recall@10 %.4f < serial %.4f - %.3f", w, got, base, parallelRecallMargin)
@@ -212,9 +263,9 @@ func TestParallelBuildRecallMatchesSerial(t *testing.T) {
 // a concurrent insert cannot see are exactly its nearest neighbours.
 func TestParallelBuildRecallClusterContiguousOrder(t *testing.T) {
 	const k, clusters = 10, 50
-	dim, n, nq := 64, 5000, 100
+	dim, n, nq := 64, 5000, parallelRecallQueries()
 	if raceDetectorEnabled {
-		dim, n, nq = 32, 1000, 50
+		dim, n = 32, 1000
 	}
 	_, mixed, queries := makeDatasetWithQueries(n, nq, dim, clusters, 1.1, 4242)
 	vecs := make([][]float32, 0, n)
@@ -227,20 +278,24 @@ func TestParallelBuildRecallClusterContiguousOrder(t *testing.T) {
 	for i := range ids {
 		ids[i] = uint64(i + 1)
 	}
-	workerCounts := []int{4, 2*runtime.NumCPU() + 3}
+	truth := map[Metric][][]SearchResult{}
 	for _, tc := range parallelTestConfigs(dim) {
 		if tc.cfg.Quantization == QuantSQ4 && tc.cfg.KeepFloat32 {
 			continue // SQ4 traversal is covered by SQ4_Pure; keep runtime bounded
 		}
 		tc.cfg.M, tc.cfg.EfConstruction = 8, 40
+		if truth[tc.cfg.Metric] == nil {
+			truth[tc.cfg.Metric] = exactTopK(tc.cfg.Metric, ids, vecs, queries, k)
+		}
+		exact := truth[tc.cfg.Metric]
 		t.Run(tc.name, func(t *testing.T) {
-			base := serialRecallBaseline(t, tc.cfg, ids, vecs, queries, k)
-			for _, w := range workerCounts {
+			base := serialRecallBaseline(t, tc.cfg, ids, vecs, queries, exact, k)
+			for _, w := range parallelRecallWorkers() {
 				par := mustNew(t, tc.cfg)
 				if err := par.InsertBatchParallel(ids, vecs, w); err != nil {
 					t.Fatal(err)
 				}
-				got := recallOf(t, par, tc.cfg.Metric, ids, vecs, queries, k, k)
+				got := recallAgainst(t, par, queries, exact, k, k)
 				t.Logf("workers=%d recall@10 parallel=%.4f serial=%.4f", w, got, base)
 				if got < base-parallelRecallMargin {
 					t.Fatalf("workers=%d recall@10 %.4f < serial %.4f - %.3f", w, got, base, parallelRecallMargin)
