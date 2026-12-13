@@ -138,6 +138,60 @@ func OpenReplicatedMoveExecution(
 	return execution, true
 }
 
+// ownershipPublicationSteps bounds the steps a turn may take after an
+// ownership step: Reconcile derives at most two passive waits between the
+// ownership step and the catalog publication (a leader to observe, the target
+// to apply the step), then the publication, and one re-resolution of a
+// publication that lost its compare-and-set to another group's publication.
+const ownershipPublicationSteps = 4
+
+// ExecuteReplicatedMoveTurn is one controller turn for a move: one step, and,
+// when that step was the ownership transition, the steps Reconcile derives
+// after it up to and including the catalog publication. Between those two
+// steps every replica of the group refuses statements routed with the previous
+// command, so that window must not wait for the caller's next turn: a
+// controller pass starts the next turn only after every other move's step has
+// returned, and another group's step can wait out a read-authority promise.
+// The chain stops at the publication, at the first error or barrier, and when
+// Reconcile derives the action that just ran again (no progress); the next
+// turn resumes from the journal and a fresh observation either way.
+func ExecuteReplicatedMoveTurn(
+	ctx context.Context,
+	operation OperationID,
+	journal ReplicatedOperationJournal,
+	observer ReplicatedMoveObserver,
+	executor ReplicatedMoveActionExecutor,
+) (Action, error) {
+	action, err := ExecuteReplicatedMoveStep(ctx, operation, nil, journal, observer, executor)
+	if err != nil || action.Kind != ActionAdvanceOwnership {
+		return action, err
+	}
+	for range ownershipPublicationSteps {
+		next, err := ExecuteReplicatedMoveStep(ctx, operation, nil, journal, observer, executor)
+		switch {
+		case err == nil && next.Kind == ActionPublishCatalog:
+			return next, nil
+		case err != nil && next.Kind == ActionPublishCatalog &&
+			errors.Is(err, gateway.ErrReplicatedCatalogConflict):
+			// Another group's publication advanced the head between this
+			// turn's observation and its compare-and-set. The next step
+			// observes the new head and derives the publication from it.
+			action = next
+			continue
+		case err != nil:
+			return next, err
+		case next.Kind == action.Kind || !passiveReplicaMoveAction(next.Kind):
+			return next, nil
+		}
+		action = next
+	}
+	if action.Kind == ActionPublishCatalog {
+		return action, fmt.Errorf("rebalance: catalog publication lost %d compare-and-set races: %w",
+			ownershipPublicationSteps, gateway.ErrReplicatedCatalogConflict)
+	}
+	return action, nil
+}
+
 // ExecuteReplicatedMoveStep recovers one immutable move intent, derives exactly
 // one action from current durable evidence, journals it before execution, and
 // journals successful completion afterwards. The optional initial plan is used

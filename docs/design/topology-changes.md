@@ -220,7 +220,14 @@ open transaction and records the barrier.
 A source applies a split's or move's ownership step before the catalog
 publication that names the new route reaches every gateway. In that window
 a replica refuses a statement routed with the previous command and returns
-its applied command. When that command covers the catalog's (no generation
+its applied command. The move controller therefore never ends a move's turn
+between the two: after the ownership step it runs the steps Reconcile
+derives next (a passive wait for a leader or for the target to apply the
+step, then the publication) in the same turn, and re-derives a publication
+that lost its compare-and-set to another group's publication from the new
+head. A controller pass starts the next turn only after every move's turn
+returns, so ending the turn at the ownership step tied this window to the
+slowest step of any other group in the pass. When that command covers the catalog's (no generation
 lower, at least one higher), the gateway's catalog is behind: reads, direct
 write preparation and durable SQL planning wait for the publication whose
 route for that shard covers it, then resolve the route again. The wait

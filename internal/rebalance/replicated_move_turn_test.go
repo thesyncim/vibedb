@@ -1,0 +1,149 @@
+package rebalance
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
+)
+
+// ownershipApplyingExecutor applies an executed ownership step to the
+// observation the way the group does: the target's binding advances and the
+// leader's publication moves past the step. publishErrs fail the next catalog
+// publications in order.
+type ownershipApplyingExecutor struct {
+	*moveActionExecutor
+	observer    *fixedMoveObserver
+	apply       bool
+	publishErrs []error
+}
+
+func (executor *ownershipApplyingExecutor) ExecuteReplicaMove(
+	ctx context.Context, operation OperationID, plan *Plan, execution ReplicatedMoveExecution,
+) error {
+	if execution.Action.Kind == ActionPublishCatalog && len(executor.publishErrs) != 0 {
+		executor.moveActionExecutor.fail = executor.publishErrs[0]
+		executor.publishErrs = executor.publishErrs[1:]
+	}
+	if err := executor.moveActionExecutor.ExecuteReplicaMove(ctx, operation, plan, execution); err != nil {
+		return err
+	}
+	if execution.Action.Kind == ActionAdvanceOwnership && executor.apply {
+		cut := &executor.observer.cut
+		state := cut.TargetState
+		state.Binding.OwnershipEpoch++
+		state.Binding.RoutingVersion++
+		state.Binding.RouteGeneration++
+		state.Applied++
+		cut.TargetState = state
+		cut.Publication.Applied = state.Applied
+		cut.LeaderStatus.Applied, cut.LeaderStatus.Commit = state.Applied, state.Applied
+		cut.TargetStatus.Applied = state.Applied
+		cut.TargetProgress.Match, cut.TargetProgress.Next = state.Applied, state.Applied+1
+	}
+	return nil
+}
+
+func newOwnershipTurnFixture(t *testing.T) (*Plan, *memoryMoveJournal, *fixedMoveObserver, *ownershipApplyingExecutor) {
+	t.Helper()
+	initial, catalog := moveTestPlan(t)
+	plan := bindMoveTestPlan(initial)
+	state := plan.baseState
+	state.Applied, state.ReplicaSetVersion, state.ConfState = 9, 9, plan.voterConf
+	observer := &fixedMoveObserver{cut: ReplicatedMoveCut{Observation: Observation{
+		Catalog: catalog,
+		Publication: raftmodel.Publication{
+			Applied: 9, ReplicaSetVersion: 9, ConfState: plan.voterConf,
+		},
+		LeaderStatus:   leaderStatus(plan.TargetMember(), 9),
+		TargetStatus:   raftmember.RuntimeStatus{MemberID: plan.TargetMember(), Applied: 9},
+		TargetState:    state,
+		TargetProgress: raftmodel.MemberProgress{Match: 9, Next: 10, RecentActive: true},
+		ProgressFound:  true,
+	}, SnapshotBase: &replicatedstate.SnapshotBaseCertificate{
+		Manifest: replicatedstate.SnapshotArtifactManifest{State: plan.baseState},
+		Digest:   plan.baseDigest,
+	}}}
+	journal := &memoryMoveJournal{}
+	record, err := PrepareReplicatedMoveRecord(t.Context(), plan, observer)
+	if err != nil {
+		t.Fatalf("PrepareReplicatedMoveRecord: %v", err)
+	}
+	if err = journal.SubmitOperation(t.Context(), record); err != nil {
+		t.Fatalf("SubmitOperation: %v", err)
+	}
+	executor := &ownershipApplyingExecutor{
+		moveActionExecutor: &moveActionExecutor{journal: journal}, observer: observer, apply: true,
+	}
+	return plan, journal, observer, executor
+}
+
+func executedKinds(executor *ownershipApplyingExecutor) []ActionKind {
+	kinds := make([]ActionKind, 0, len(executor.executions))
+	for _, execution := range executor.executions {
+		kinds = append(kinds, execution.Action.Kind)
+	}
+	return kinds
+}
+
+// The ownership step fences every statement routed with the previous command
+// until the catalog publishes the new route. The controller runs one turn per
+// move per pass and starts the next pass only after every move's turn
+// returns, so a turn that stopped after the ownership step left this group's
+// writes refused for as long as any other group's step took. The turn must
+// carry the move through its publication.
+func TestReplicatedMoveTurnPublishesCatalogInOwnershipTurn(t *testing.T) {
+	plan, journal, _, executor := newOwnershipTurnFixture(t)
+	action, err := ExecuteReplicatedMoveTurn(t.Context(), plan.OperationID(), journal, executor.observer, executor)
+	kinds := executedKinds(executor)
+	if err != nil || action.Kind != ActionPublishCatalog || len(kinds) != 2 ||
+		kinds[0] != ActionAdvanceOwnership || kinds[1] != ActionPublishCatalog {
+		t.Fatalf("ownership turn action=%v executed=%v err=%v", action.Kind, kinds, err)
+	}
+	if journal.record.State != gateway.ReplicatedOperationRunning ||
+		journal.record.Cursor[3] != replicaMoveCursorApplied ||
+		ActionKind(journal.record.Cursor[0]) != ActionPublishCatalog {
+		t.Fatalf("publication did not settle in the ownership turn: record=%+v", journal.record)
+	}
+}
+
+// A publication that loses its compare-and-set to another group's publication
+// is re-derived from the new head in the same turn instead of waiting for the
+// next pass (and its failure backoff).
+func TestReplicatedMoveTurnReresolvesLostPublication(t *testing.T) {
+	plan, journal, _, executor := newOwnershipTurnFixture(t)
+	executor.publishErrs = []error{errors.Join(errors.New("head advanced"), gateway.ErrReplicatedCatalogConflict)}
+	action, err := ExecuteReplicatedMoveTurn(t.Context(), plan.OperationID(), journal, executor.observer, executor)
+	kinds := executedKinds(executor)
+	if err != nil || action.Kind != ActionPublishCatalog || len(kinds) != 3 ||
+		kinds[0] != ActionAdvanceOwnership || kinds[1] != ActionPublishCatalog || kinds[2] != ActionPublishCatalog {
+		t.Fatalf("contended publication turn action=%v executed=%v err=%v", action.Kind, kinds, err)
+	}
+	if ActionKind(journal.record.Cursor[0]) != ActionPublishCatalog || journal.record.Cursor[3] != replicaMoveCursorApplied {
+		t.Fatalf("contended publication did not settle: record=%+v", journal.record)
+	}
+}
+
+// A turn ends without spinning when the step it ran is not yet observable:
+// Reconcile derives the applied ownership step again and the next turn
+// resumes from a fresh observation. Any other publication failure surfaces.
+func TestReplicatedMoveTurnStopsWithoutProgressOrOnFailure(t *testing.T) {
+	plan, journal, _, executor := newOwnershipTurnFixture(t)
+	executor.apply = false
+	action, err := ExecuteReplicatedMoveTurn(t.Context(), plan.OperationID(), journal, executor.observer, executor)
+	if kinds := executedKinds(executor); err != nil || action.Kind != ActionAdvanceOwnership || len(kinds) != 1 {
+		t.Fatalf("unobserved ownership turn action=%v executed=%v err=%v", action.Kind, kinds, err)
+	}
+
+	plan, journal, _, executor = newOwnershipTurnFixture(t)
+	failed := errors.New("publication refused")
+	executor.publishErrs = []error{failed}
+	action, err = ExecuteReplicatedMoveTurn(t.Context(), plan.OperationID(), journal, executor.observer, executor)
+	if kinds := executedKinds(executor); !errors.Is(err, failed) || action.Kind != ActionPublishCatalog || len(kinds) != 2 {
+		t.Fatalf("failed publication turn action=%v executed=%v err=%v", action.Kind, kinds, err)
+	}
+}

@@ -554,8 +554,13 @@ func (executor *Executor) executeReceiptPublication(
 		return ErrExecutionFence
 	}
 	next, err := plan.CatalogSnapshotAtHead(cut.Catalog, phase, target, cut.Command)
-	if err != nil || next == nil || next.Generation() != execution.Action.CatalogGeneration {
+	if err != nil || next == nil {
 		return errors.Join(err, ErrExecutionFence)
+	}
+	if next.Generation() != execution.Action.CatalogGeneration {
+		// Another publication advanced the head after Reconcile derived this
+		// generation: the publication lost its compare-and-set.
+		return errors.Join(ErrExecutionFence, gateway.ErrReplicatedCatalogConflict)
 	}
 	receipt, err := publisher.PublishGroupTransition(ctx, lease, intent, phase, next, execution.TransitionReceiptDigest)
 	if errors.Is(err, gateway.ErrReplicatedCatalogPending) {
