@@ -370,6 +370,8 @@ const (
 	AlterAddConstraint
 	AlterDropConstraint
 	AlterRenameConstraint
+	AlterOwnerTo
+	AlterTriggerNoOp
 )
 
 // AlterTableOp describes one sub-action in a single- or multi-action
@@ -379,6 +381,7 @@ type AlterTableOp struct {
 	Column        ColumnDef
 	ForeignKey    *ForeignKeyDef
 	Exclude       *ExcludeConstraintDef
+	PrimaryKey    []*PathExpr
 	UniqueColumns []*PathExpr
 	OldName       string
 	NewName       string
@@ -396,9 +399,12 @@ type AlterTableOp struct {
 type AlterTableStmt struct {
 	Action        AlterTableAction
 	Table         string
+	Only          bool
 	Column        ColumnDef
 	ForeignKey    *ForeignKeyDef
 	Exclude       *ExcludeConstraintDef
+	PrimaryKey    []*PathExpr
+	UniqueColumns []*PathExpr
 	OldName       string
 	NewName       string
 	UsingExpr     *ScalarExpr

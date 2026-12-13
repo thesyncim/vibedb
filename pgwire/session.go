@@ -3820,9 +3820,43 @@ func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src strin
 		return append(dst, "ALTER SEQUENCE"...)
 	case sqlast.KindDropSequence:
 		return append(dst, "DROP SEQUENCE"...)
+	case sqlast.KindCreateExtension:
+		return append(dst, "CREATE EXTENSION"...)
+	case sqlast.KindDropExtension:
+		return append(dst, "DROP EXTENSION"...)
+	case sqlast.KindCreateFunction:
+		return append(dst, "CREATE FUNCTION"...)
+	case sqlast.KindDropFunction:
+		return append(dst, "DROP FUNCTION"...)
+	case sqlast.KindComment:
+		return append(dst, "COMMENT"...)
+	case sqlast.KindAlterOwner:
+		if isMaterializedViewAlterSQL(src) {
+			return append(dst, "ALTER MATERIALIZED VIEW"...)
+		}
+		if isViewAlterSQL(src) {
+			return append(dst, "ALTER VIEW"...)
+		}
+		return append(dst, "ALTER FUNCTION"...)
 	default:
 		return append(dst, kind.String()...)
 	}
+}
+
+func isMaterializedViewAlterSQL(src string) bool {
+	if src == "" {
+		return false
+	}
+	sc := newScanner(src, nil)
+	return strings.EqualFold(sc.word(), "ALTER") && strings.EqualFold(sc.word(), "MATERIALIZED")
+}
+
+func isViewAlterSQL(src string) bool {
+	if src == "" {
+		return false
+	}
+	sc := newScanner(src, nil)
+	return strings.EqualFold(sc.word(), "ALTER") && strings.EqualFold(sc.word(), "VIEW")
 }
 
 func isMaterializedViewSQL(src string) bool {
@@ -3901,7 +3935,10 @@ func runtimeKindIsDDL(kind sqlast.Kind) bool {
 		sqlast.KindAnalyze,
 		sqlast.KindCreateRole, sqlast.KindAlterRole, sqlast.KindDropRole,
 		sqlast.KindGrant, sqlast.KindRevoke,
-		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence:
+		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence,
+		sqlast.KindCreateExtension, sqlast.KindDropExtension,
+		sqlast.KindCreateFunction, sqlast.KindDropFunction,
+		sqlast.KindComment, sqlast.KindAlterOwner:
 		return true
 	default:
 		return false

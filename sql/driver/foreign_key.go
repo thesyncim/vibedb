@@ -44,7 +44,7 @@ func referentialActionToMeta(a sqlast.ReferentialAction) string {
 }
 
 func tablePrimaryKeyPointers(meta *tableMeta) []string {
-	if meta == nil {
+	if meta == nil || isSyntheticRowID(meta.PrimaryKey) {
 		return nil
 	}
 	if len(meta.PrimaryKeys) > 1 {

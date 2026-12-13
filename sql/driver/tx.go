@@ -1512,25 +1512,27 @@ func (t *tx) execMutationCore(
 					t.conn.pointRaw = scratch
 					return nil, err
 				}
-				var finalKey string
-				if state.incarnation != nil {
-					finalKey, err = tableDocumentKey(state.incarnation, finalDocument, limits.MaxKeyBytes)
-				} else {
-					finalKey, err = documentKey(
-						finalDocument, state.primaryKey, state.primary,
-						limits.MaxKeyBytes,
-					)
-				}
-				if err != nil {
-					t.conn.pointRaw = scratch
-					return nil, err
-				}
-				if finalKey != key {
-					t.conn.pointRaw = scratch
-					return nil, fmt.Errorf(
-						"%w: conflict replacement key %q does not match candidate key %q",
-						ErrUpdatePrimaryKey, finalKey, key,
-					)
+				if !isSyntheticRowID(state.primaryKey) {
+					var finalKey string
+					if state.incarnation != nil {
+						finalKey, err = tableDocumentKey(state.incarnation, finalDocument, limits.MaxKeyBytes)
+					} else {
+						finalKey, err = documentKey(
+							finalDocument, state.primaryKey, state.primary,
+							limits.MaxKeyBytes,
+						)
+					}
+					if err != nil {
+						t.conn.pointRaw = scratch
+						return nil, err
+					}
+					if finalKey != key {
+						t.conn.pointRaw = scratch
+						return nil, fmt.Errorf(
+							"%w: conflict replacement key %q does not match candidate key %q",
+							ErrUpdatePrimaryKey, finalKey, key,
+						)
+					}
 				}
 			} else if found {
 				t.conn.pointRaw = scratch
@@ -1657,25 +1659,27 @@ func (t *tx) execMutationCore(
 					t.conn.pointRaw = scratch
 					return nil, err
 				}
-				var newKey string
-				if state.incarnation != nil {
-					newKey, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
-				} else {
-					newKey, err = documentKey(
-						document, state.primaryKey, state.primary,
-						limits.MaxKeyBytes,
-					)
-				}
-				if err != nil {
-					t.conn.pointRaw = scratch
-					return nil, err
-				}
-				if key != newKey {
-					t.conn.pointRaw = scratch
-					return nil, fmt.Errorf(
-						"%w: replacement key %q does not match selected key %q",
-						ErrUpdatePrimaryKey, newKey, key,
-					)
+				if !isSyntheticRowID(state.primaryKey) {
+					var newKey string
+					if state.incarnation != nil {
+						newKey, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
+					} else {
+						newKey, err = documentKey(
+							document, state.primaryKey, state.primary,
+							limits.MaxKeyBytes,
+						)
+					}
+					if err != nil {
+						t.conn.pointRaw = scratch
+						return nil, err
+					}
+					if key != newKey {
+						t.conn.pointRaw = scratch
+						return nil, fmt.Errorf(
+							"%w: replacement key %q does not match selected key %q",
+							ErrUpdatePrimaryKey, newKey, key,
+						)
+					}
 				}
 				if previous := state.pending[key]; previous != nil {
 					prospectiveBytes -= len(key) + len(previous.document)
@@ -1733,21 +1737,25 @@ func (t *tx) execMutationCore(
 				return nil, err
 			}
 		}
-		var newKey string
-		if state.incarnation != nil {
-			newKey, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
-		} else {
-			newKey, err = documentKey(
-				document, state.primaryKey, state.primary, limits.MaxKeyBytes,
-			)
-		}
-		if err != nil {
-			return nil, err
+		if !isSyntheticRowID(state.primaryKey) {
+			var newKey string
+			if state.incarnation != nil {
+				newKey, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
+			} else {
+				newKey, err = documentKey(
+					document, state.primaryKey, state.primary, limits.MaxKeyBytes,
+				)
+			}
+			if err != nil {
+				return nil, err
+			}
+			for _, key := range keys {
+				if key != newKey {
+					return nil, errors.New("vibedb: UPDATE cannot change a document's primary key")
+				}
+			}
 		}
 		for _, key := range keys {
-			if key != newKey {
-				return nil, errors.New("vibedb: UPDATE cannot change a document's primary key")
-			}
 			staged = append(staged, stagedTxMutation{key: key, document: document})
 		}
 	case query.DMLDelete:

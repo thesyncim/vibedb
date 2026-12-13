@@ -215,10 +215,17 @@ func (s *Session) Tables(ctx context.Context) ([]TableInfo, error) {
 }
 
 func tableInfoFromMeta(name string, meta *tableMeta) TableInfo {
+	pk := meta.PrimaryKey
+	var pks []string
+	if isSyntheticRowID(pk) {
+		pk = ""
+	} else {
+		pks = slices.Clone(meta.PrimaryKeys)
+	}
 	info := TableInfo{
 		Name:        name,
-		PrimaryKey:  meta.PrimaryKey,
-		PrimaryKeys: slices.Clone(meta.PrimaryKeys),
+		PrimaryKey:  pk,
+		PrimaryKeys: pks,
 		Checks:      slices.Clone(meta.Checks),
 		CheckNames:  slices.Clone(meta.CheckNames),
 	}

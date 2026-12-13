@@ -542,7 +542,7 @@ func TestRejectsUnboundedCatalogDDLSyntax(t *testing.T) {
 		{"DROP INDEX cascade", `DROP INDEX by_age CASCADE`, -1, "CASCADE"},
 		{"DROP INDEX placeholder", `DROP INDEX ?`, -1, "index name"},
 		{"DROP INDEX table placeholder", `DROP INDEX by_age ON ?`, -1, "collection name"},
-		{"DROP INDEX qualified table", `DROP INDEX by_age ON public.users`, -1, "qualified collection"},
+		{"DROP INDEX qualified table", `DROP INDEX by_age ON private.users`, -1, "qualified collection"},
 		{"TRUNCATE incomplete identity option", `TRUNCATE docs RESTART`, -1, "IDENTITY"},
 	})
 }

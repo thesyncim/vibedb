@@ -1,0 +1,174 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/pgdump"
+	_ "github.com/thesyncim/vibedb/sql/driver"
+)
+
+func runImport(args []string) int {
+	return runImportIO(args, os.Stdin, os.Stdout, os.Stderr)
+}
+
+func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("import", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var (
+		dbPath           string
+		dsn              string
+		filePath         string
+		batchSize        int
+		maxBatchBytes    int
+		insertBatchRows  int
+		skipUnsupported  bool
+		showProgress     bool
+		progressInterval time.Duration
+		jsonOutput       bool
+	)
+	fs.StringVar(&dbPath, "db", "", "path to embedded VibeDB database file")
+	fs.StringVar(&dsn, "dsn", "", "PostgreSQL/pgwire connection URI (e.g. postgres://user@127.0.0.1:5432/db)")
+	fs.StringVar(&filePath, "file", "", "pg_dump SQL file to import (or '-' / omitted for stdin)")
+	fs.IntVar(&batchSize, "batch-size", pgdump.DefaultBatchSize, "maximum COPY rows committed per transaction")
+	fs.IntVar(&maxBatchBytes, "batch-bytes", pgdump.DefaultMaxBatchBytes, "maximum COPY payload bytes committed per transaction")
+	fs.IntVar(&insertBatchRows, "insert-batch", pgdump.DefaultInsertBatchRows, "rows per multi-row INSERT statement during COPY")
+	fs.BoolVar(&skipUnsupported, "skip-unsupported", false, "skip unsupported statements (e.g. CREATE POLICY, CREATE TRIGGER) instead of failing")
+	fs.BoolVar(&showProgress, "progress", false, "periodically log live import progress to stderr")
+	fs.DurationVar(&progressInterval, "progress-interval", 5*time.Second, "interval between progress lines when --progress is set")
+	fs.BoolVar(&jsonOutput, "json", false, "output final import statistics as JSON")
+
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "usage: vibedb import (--db <path> | --dsn <postgres://...>) [--file <dump.sql | ->] [--batch-size 2000] [--batch-bytes 4194304] [--skip-unsupported] [--progress] [--json] [dump.sql | -]")
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if (dbPath == "" && dsn == "") || (dbPath != "" && dsn != "") {
+		fmt.Fprintln(stderr, "vibedb import: specify exactly one of --db <path> or --dsn <postgres://...>")
+		fs.Usage()
+		return 2
+	}
+	if filePath == "" && fs.NArg() > 0 {
+		filePath = fs.Arg(0)
+	}
+	if fs.NArg() > 1 {
+		fmt.Fprintln(stderr, "vibedb import: too many positional arguments")
+		fs.Usage()
+		return 2
+	}
+
+	var reader io.Reader = stdin
+	var closer io.Closer
+	if filePath != "" && filePath != "-" {
+		f, err := os.Open(filePath)
+		if err != nil {
+			fmt.Fprintf(stderr, "vibedb import: open %s: %v\n", filePath, err)
+			return 1
+		}
+		reader = f
+		closer = f
+	}
+	if closer != nil {
+		defer closer.Close()
+	}
+
+	opts := []pgdump.Option{
+		pgdump.WithBatchSize(batchSize),
+		pgdump.WithMaxBatchBytes(maxBatchBytes),
+		pgdump.WithInsertBatchRows(insertBatchRows),
+		pgdump.WithSkipUnsupported(skipUnsupported),
+	}
+	if skipUnsupported {
+		opts = append(opts, pgdump.WithOnSkipped(func(sqlText string, err error) {
+			snippet := strings.TrimSpace(sqlText)
+			if len(snippet) > 96 {
+				snippet = snippet[:96] + "..."
+			}
+			fmt.Fprintf(stderr, "vibedb import: skipped unsupported statement (%v): %s\n", err, snippet)
+		}))
+	}
+	if showProgress {
+		if progressInterval <= 0 {
+			progressInterval = 5 * time.Second
+		}
+		opts = append(opts, pgdump.WithProgress(progressInterval, func(p pgdump.Progress) {
+			sec := p.Elapsed.Seconds()
+			if sec <= 0 {
+				sec = 1e-6
+			}
+			mb := float64(p.BytesRead) / (1024 * 1024)
+			mbps := mb / sec
+			rps := float64(p.RowsImported) / sec
+			table := p.Table
+			if table == "" {
+				table = "(sql)"
+			}
+			fmt.Fprintf(stderr,
+				"[vibedb import] elapsed=%s table=%s rows=%d bytes=%.2fMiB rate=%.2fMiB/s %.0f rows/s stmts=%d\n",
+				p.Elapsed.Round(100*time.Millisecond), table, p.RowsImported, mb, mbps, rps, p.Statements,
+			)
+		}))
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var (
+		stats pgdump.Stats
+		err   error
+	)
+	if dbPath != "" {
+		db, openErr := sql.Open("vibedb", dbPath)
+		if openErr != nil {
+			fmt.Fprintf(stderr, "vibedb import: open %s: %v\n", dbPath, openErr)
+			return 1
+		}
+		stats, err = pgdump.Import(ctx, db, reader, opts...)
+		closeErr := db.Close()
+		if err == nil && closeErr != nil {
+			err = closeErr
+		}
+	} else {
+		stats, err = pgdump.ImportPGWire(ctx, dsn, reader, opts...)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "vibedb import: %v\n", err)
+		return 1
+	}
+
+	if jsonOutput {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(stats)
+		return 0
+	}
+
+	sec := stats.Duration.Seconds()
+	if sec <= 0 {
+		sec = 1e-6
+	}
+	mb := float64(stats.BytesRead) / (1024 * 1024)
+	fmt.Fprintf(stdout,
+		"imported %d statements (%d COPY tables, %d rows, %.2f MiB) in %s (%.2f MiB/s, %.0f rows/s",
+		stats.Statements, stats.CopyTables, stats.RowsImported, mb,
+		stats.Duration.Round(time.Millisecond), mb/sec, float64(stats.RowsImported)/sec,
+	)
+	if stats.SkippedStatements > 0 {
+		fmt.Fprintf(stdout, ", %d skipped", stats.SkippedStatements)
+	}
+	fmt.Fprintln(stdout, ")")
+	return 0
+}

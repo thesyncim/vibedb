@@ -245,6 +245,8 @@ func builtinScalarFuncName(tok token) (string, bool) {
 		switch {
 		case equalFoldASCII(s, "session_user"):
 			return "session_user", true
+		case equalFoldASCII(s, "set_config"):
+			return "set_config", true
 		case equalFoldASCII(s, "setval"):
 			return "setval", true
 		case equalFoldASCII(s, "show_trgm"):
@@ -337,9 +339,12 @@ func (p *Parser) atBuiltinScalarFuncCall() bool {
 }
 
 // atPGCatalogScalarFunc peeks ahead without mutating parser state to report
-// whether the current token begins a pg_catalog.<builtin>(...) call.
+// whether the current token begins a pg_catalog.<builtin>(...) or
+// public.<func>(...) call.
 func (p *Parser) atPGCatalogScalarFunc() bool {
-	if p.tok.kind != tokIdent || !equalFoldASCII(p.tok.text, "pg_catalog") {
+	isPGCatalog := p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "pg_catalog")
+	isPublic := isPublicSchemaToken(p.tok)
+	if !isPGCatalog && !isPublic {
 		return false
 	}
 	peek := p.lx
@@ -348,22 +353,40 @@ func (p *Parser) atPGCatalogScalarFunc() bool {
 		return false
 	}
 	fnTok := peek.next()
-	if _, ok := builtinScalarFuncName(fnTok); !ok {
-		return false
+	if isPGCatalog {
+		if _, ok := builtinScalarFuncName(fnTok); !ok {
+			return false
+		}
+	} else {
+		if _, ok := p.lookupScalarFuncName(fnTok); !ok {
+			return false
+		}
 	}
 	return peek.next().kind == tokLParen
 }
 
-// tryPGCatalogScalarFunc recognizes a pg_catalog.<builtin>(...) call after the
-// caller has already consumed head (unquoted "pg_catalog") and positioned p.tok
-// on '.'. When matched, it consumes the qualified call and returns ok == true.
+// tryPGCatalogScalarFunc recognizes a pg_catalog.<builtin>(...) or
+// public.<func>(...) call after the caller has already consumed head and
+// positioned p.tok on '.'. When matched, it consumes the qualified call and
+// returns ok == true.
 func (p *Parser) tryPGCatalogScalarFunc(head token, ctx scalarExprContext) (*ScalarExpr, bool, error) {
-	if head.kind != tokIdent || !equalFoldASCII(head.text, "pg_catalog") || p.tok.kind != tokDot {
+	if p.tok.kind != tokDot {
+		return nil, false, nil
+	}
+	isPGCatalog := head.kind == tokIdent && equalFoldASCII(head.text, "pg_catalog")
+	isPublic := isPublicSchemaToken(head)
+	if !isPGCatalog && !isPublic {
 		return nil, false, nil
 	}
 	peek := p.lx
 	fnTok := peek.next()
-	fnName, ok := builtinScalarFuncName(fnTok)
+	var fnName string
+	var ok bool
+	if isPGCatalog {
+		fnName, ok = builtinScalarFuncName(fnTok)
+	} else {
+		fnName, ok = p.lookupScalarFuncName(fnTok)
+	}
 	if !ok || peek.next().kind != tokLParen {
 		return nil, false, nil
 	}

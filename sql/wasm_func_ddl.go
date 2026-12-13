@@ -268,9 +268,32 @@ func normalizeFunctionSQLType(raw string) (string, bool) {
 	}
 }
 
+func (p *Parser) lookupScalarFuncName(tok token) (string, bool) {
+	if name, ok := builtinScalarFuncName(tok); ok {
+		return name, true
+	}
+	if p.funcResolver == nil || tok.kind != tokIdent || len(tok.text) == 0 {
+		return "", false
+	}
+	if !p.funcResolver(tok.text) {
+		return "", false
+	}
+	return p.internLowerASCII(tok.text), true
+}
+
 func (p *Parser) parseFunctionTypeName() (string, error) {
 	if p.tok.kind != tokIdent {
 		return "", p.errHere("expected a SQL type name")
+	}
+	if equalFoldASCII(p.tok.text, "public") || equalFoldASCII(p.tok.text, "pg_catalog") {
+		peek := p.lx
+		if peek.next().kind == tokDot {
+			p.advance() // schema
+			p.advance() // '.'
+			if p.tok.kind != tokIdent {
+				return "", p.errHere("expected a SQL type name after '.'")
+			}
+		}
 	}
 	base := p.tok.text
 	p.advance()
@@ -528,6 +551,43 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			p.createFunc.Strict = false
 			explicitStrict = true
 
+		case p.atKeyword(kwSet):
+			// Accept optional PostgreSQL function configuration attribute:
+			// SET <param> { TO | = } <value> | SET <param> FROM CURRENT
+			p.advance() // SET
+			if p.tok.kind != tokIdent {
+				return p.errHere("expected parameter name after SET in CREATE FUNCTION")
+			}
+			p.advance()
+			if p.tok.kind == tokDot {
+				p.advance()
+				if p.tok.kind != tokIdent {
+					return p.errHere("expected parameter name after '.' in CREATE FUNCTION SET")
+				}
+				p.advance()
+			}
+			if p.atKeyword(kwFrom) {
+				p.advance()
+				if !tokenTextEqual(p.tok, "CURRENT") {
+					return p.errHere("expected CURRENT after FROM in CREATE FUNCTION SET")
+				}
+				p.advance()
+			} else if p.tok.kind == tokEq || p.atKeyword(kwTo) {
+				p.advance()
+				for {
+					if p.tok.kind != tokIdent && p.tok.kind != tokString && p.tok.kind != tokNumber && p.tok.kind != tokQuotedIdent {
+						return p.errHere("expected value in CREATE FUNCTION SET")
+					}
+					p.advance()
+					if p.tok.kind != tokComma {
+						break
+					}
+					p.advance()
+				}
+			} else {
+				return p.errHere("expected '=', TO, or FROM CURRENT after parameter name in CREATE FUNCTION SET")
+			}
+
 		default:
 			return p.errHere("unexpected token in CREATE FUNCTION")
 		}
@@ -621,10 +681,12 @@ func isSupportedConfigNamespace(s string) bool {
 	return equalFoldASCII(s, "hnsw") ||
 		equalFoldASCII(s, "pg_trgm") ||
 		equalFoldASCII(s, "ivfflat") ||
-		equalFoldASCII(s, "sparsevec")
+		equalFoldASCII(s, "sparsevec") ||
+		equalFoldASCII(s, "vibedb")
 }
 
-// parseSet dispatches SET ROLE and SET [LOCAL | SESSION] <ns>.<param> = <val>.
+// parseSet dispatches SET ROLE, SET [LOCAL | SESSION] <ns>.<param> = <val>,
+// and SET [LOCAL | SESSION] <pg_guc> (= | TO) <val>.
 func (p *Parser) parseSet(dst *Statement) error {
 	setPos := p.tok.pos
 	p.advance() // SET
@@ -651,7 +713,69 @@ func (p *Parser) parseSet(dst *Statement) error {
 			return p.parseSetHNSWConfig(setPos, local)
 		}
 	}
+	// Accept standard PostgreSQL session GUCs (e.g. pg_dump preamble SET statements).
+	if p.tok.kind == tokIdent && isSupportedSessionGUC(p.tok.text) {
+		dst.Kind, dst.SetConfig = KindSetConfig, &p.setConfig
+		return p.parseSetSessionGUC(setPos, local)
+	}
 	return p.featureNotSupportedHere("SET is only supported for ROLE")
+}
+
+func (p *Parser) parseSetSessionGUC(setPos int, local bool) error {
+	p.setConfig = SetConfigStmt{Local: local, Pos: setPos}
+	p.setConfig.Name = p.internLowerASCII(p.tok.text)
+	p.advance()
+	if p.tok.kind == tokEq || p.atKeyword(kwTo) {
+		p.advance()
+	} else {
+		return p.errHere("expected '=' or TO after configuration parameter name")
+	}
+	return p.parseSetConfigValue()
+}
+
+func (p *Parser) parseSetConfigValue() error {
+	if p.atKeyword(kwDefault) {
+		p.setConfig.Reset = true
+		p.advance()
+		return p.expectEnd()
+	}
+	var sb strings.Builder
+	count := 0
+	for {
+		var part string
+		switch p.tok.kind {
+		case tokNumber, tokString, tokIdent, tokQuotedIdent:
+			part = p.internToken(p.tok)
+			p.advance()
+		case tokMinus:
+			p.advance()
+			if p.tok.kind != tokNumber {
+				return p.errHere("expected numeric configuration value after '-'")
+			}
+			part = "-" + p.internToken(p.tok)
+			p.advance()
+		default:
+			return p.errHere("expected configuration value")
+		}
+		if count == 0 {
+			p.setConfig.Value = part
+		} else {
+			if count == 1 {
+				sb.WriteString(p.setConfig.Value)
+			}
+			sb.WriteString(", ")
+			sb.WriteString(part)
+		}
+		count++
+		if p.tok.kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+	if count > 1 {
+		p.setConfig.Value = p.internString(sb.String())
+	}
+	return p.expectEnd()
 }
 
 func (p *Parser) parseSetHNSWConfig(setPos int, local bool) error {
@@ -670,17 +794,7 @@ func (p *Parser) parseSetHNSWConfig(setPos int, local bool) error {
 	} else {
 		return p.errHere("expected '=' or TO after configuration parameter name")
 	}
-	switch {
-	case p.atKeyword(kwDefault):
-		p.setConfig.Reset = true
-		p.advance()
-	case p.tok.kind == tokNumber, p.tok.kind == tokString, p.tok.kind == tokIdent:
-		p.setConfig.Value = p.internToken(p.tok)
-		p.advance()
-	default:
-		return p.errHere("expected configuration value")
-	}
-	return p.expectEnd()
+	return p.parseSetConfigValue()
 }
 
 func (p *Parser) parseReset(dst *Statement) error {
@@ -690,6 +804,16 @@ func (p *Parser) parseReset(dst *Statement) error {
 		dst.Kind, dst.ResetRole = KindResetRole, &p.resetRole
 		p.resetRole = ResetRoleStmt{Pos: resetPos}
 		p.advance() // ROLE
+		return p.expectEnd()
+	}
+	if tokenTextEqual(p.tok, "ALL") {
+		p.advance()
+		p.setConfig = SetConfigStmt{
+			Name:  "all",
+			Reset: true,
+			Pos:   resetPos,
+		}
+		dst.Kind, dst.SetConfig = KindSetConfig, &p.setConfig
 		return p.expectEnd()
 	}
 	if p.tok.kind == tokIdent && isSupportedConfigNamespace(p.tok.text) {
@@ -711,6 +835,16 @@ func (p *Parser) parseReset(dst *Statement) error {
 			dst.Kind, dst.SetConfig = KindSetConfig, &p.setConfig
 			return p.expectEnd()
 		}
+	}
+	if p.tok.kind == tokIdent && isSupportedSessionGUC(p.tok.text) {
+		p.setConfig = SetConfigStmt{
+			Name:  p.internLowerASCII(p.tok.text),
+			Reset: true,
+			Pos:   resetPos,
+		}
+		p.advance()
+		dst.Kind, dst.SetConfig = KindSetConfig, &p.setConfig
+		return p.expectEnd()
 	}
 	return p.featureNotSupportedHere("RESET is only supported for ROLE")
 }

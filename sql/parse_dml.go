@@ -113,6 +113,9 @@ func KindOf(src string) Kind {
 			if tokenTextEqual(next, "ROLE") || tokenTextEqual(next, "USER") {
 				return KindAlterRole
 			}
+			if tokenTextEqual(next, "FUNCTION") || next.kw == kwView || next.kw == kwMaterialized {
+				return KindAlterOwner
+			}
 		}
 		return KindAlterTable
 	case tok.kw == kwDrop:
@@ -155,15 +158,17 @@ func KindOf(src string) Kind {
 		if tokenTextEqual(next, "LOCAL") || tokenTextEqual(next, "SESSION") {
 			next = lx.next()
 		}
-		if next.kind == tokIdent && isSupportedConfigNamespace(next.text) {
+		if next.kind == tokIdent && (isSupportedConfigNamespace(next.text) || isSupportedSessionGUC(next.text)) {
 			return KindSetConfig
 		}
 		return KindSetRole
 	case tokenTextEqual(tok, "RESET"):
-		if next := lx.next(); next.kind == tokIdent && isSupportedConfigNamespace(next.text) {
+		if next := lx.next(); next.kind == tokIdent && (isSupportedConfigNamespace(next.text) || isSupportedSessionGUC(next.text) || tokenTextEqual(next, "ALL")) {
 			return KindSetConfig
 		}
 		return KindResetRole
+	case tokenTextEqual(tok, "COMMENT"):
+		return KindComment
 	}
 	return KindSelect
 }
@@ -238,6 +243,8 @@ func (p *Parser) parseAnyStatement(dst *Statement) error {
 		return p.parseSet(dst)
 	case tokenTextEqual(p.tok, "RESET"):
 		return p.parseReset(dst)
+	case tokenTextEqual(p.tok, "COMMENT"):
+		return p.parseComment(dst)
 	case p.atKeyword(kwValues), p.atKeyword(kwTable):
 		dst.Kind, dst.Select = KindSelect, &p.sel
 		p.out = &p.sel
@@ -1633,10 +1640,13 @@ func (p *Parser) parseCollectionName() (string, int, error) {
 	if p.tok.text == "" {
 		return "", pos, p.errHere("a collection name may not be empty")
 	}
+	headTok := p.tok
 	name := p.internToken(p.tok)
 	p.advance()
 	if p.tok.kind == tokDot {
-		if !equalFoldASCII(name, "pg_temp") {
+		isTemp := equalFoldASCII(name, "pg_temp")
+		isPublic := isPublicSchemaToken(headTok)
+		if !isTemp && !isPublic {
 			return "", pos, p.errHere("qualified collection names (schema.table) are not supported")
 		}
 		p.advance() // '.'
@@ -1647,6 +1657,9 @@ func (p *Parser) parseCollectionName() (string, int, error) {
 			}
 		case tokQuotedIdent:
 		default:
+			if isPublic {
+				return "", pos, p.errHere("expected a collection name after public.")
+			}
 			return "", pos, p.errHere("expected a collection name after pg_temp.")
 		}
 		if p.tok.text == "" {
@@ -1656,6 +1669,9 @@ func (p *Parser) parseCollectionName() (string, int, error) {
 		p.advance()
 		if p.tok.kind == tokDot {
 			return "", pos, p.errHere("qualified collection names (schema.table) are not supported")
+		}
+		if isPublic {
+			return tbl, pos, nil
 		}
 		return "pg_temp." + tbl, pos, nil
 	}

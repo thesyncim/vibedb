@@ -88,8 +88,12 @@ const (
 	KindCreateFunction
 	// KindDropFunction is DROP FUNCTION [IF EXISTS] name.
 	KindDropFunction
-	// KindSetConfig is SET [LOCAL] hnsw.* = val / RESET hnsw.*.
+	// KindSetConfig is SET [LOCAL] <guc> = val / RESET <guc>.
 	KindSetConfig
+	// KindComment is COMMENT ON <object> IS <text|NULL>.
+	KindComment
+	// KindAlterOwner is ALTER FUNCTION|VIEW|MATERIALIZED VIEW ... OWNER TO <role>.
+	KindAlterOwner
 )
 
 // String answers the statement's leading keyword.
@@ -159,6 +163,10 @@ func (k Kind) String() string {
 		return "DROP FUNCTION"
 	case KindSetConfig:
 		return "SET"
+	case KindComment:
+		return "COMMENT"
+	case KindAlterOwner:
+		return "ALTER"
 	}
 	return "SELECT"
 }
@@ -220,6 +228,8 @@ type Statement struct {
 	CreateFunction          *CreateFunctionStmt
 	DropFunction            *DropFunctionStmt
 	SetConfig               *SetConfigStmt
+	Comment                 *CommentStmt
+	AlterOwner              *AlterOwnerStmt
 }
 
 // ReturnsRows reports whether this parsed statement must execute through a
@@ -288,7 +298,8 @@ func (s *Statement) Params() int {
 		KindCreateRole, KindAlterRole, KindDropRole, KindGrant, KindRevoke,
 		KindSetRole, KindResetRole,
 		KindCreateExtension, KindDropExtension,
-		KindCreateFunction, KindDropFunction, KindSetConfig:
+		KindCreateFunction, KindDropFunction, KindSetConfig,
+		KindComment, KindAlterOwner:
 		// A DDL statement has no placeholders. A schema is not data: a type, a
 		// path, and a table name are all compiled into the definition when the
 		// statement is prepared, so there is nothing left for a bind to supply.

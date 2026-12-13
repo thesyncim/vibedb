@@ -702,7 +702,7 @@ func (c *conn) prepareContextMode(
 		s.rbacAction = tree.Kind.String()
 		return s, nil
 	}
-	if tree.Kind == sqlast.KindSetConfig {
+	if tree.Kind == sqlast.KindSetConfig || tree.Kind == sqlast.KindComment || tree.Kind == sqlast.KindAlterOwner {
 		return s, nil
 	}
 	if tree.Kind == sqlast.KindCreateIndex && tree.CreateIndex != nil {

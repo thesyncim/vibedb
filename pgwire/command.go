@@ -87,7 +87,6 @@ const (
 var unsupportedStatements = map[string]string{
 	"REPLACE": "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE",
 
-	"COMMENT": "catalog comments are not stored by the bounded SQL catalog",
 	"VACUUM":  "storage maintenance is the owning application's, not a client's",
 	"REINDEX": "storage maintenance is the owning application's, not a client's",
 	"CLUSTER": "storage maintenance is the owning application's, not a client's",
@@ -144,6 +143,7 @@ func classifyCancelable(
 		strings.EqualFold(word, "CREATE"),
 		strings.EqualFold(word, "ALTER"), strings.EqualFold(word, "DROP"), strings.EqualFold(word, "TRUNCATE"),
 		strings.EqualFold(word, "GRANT"), strings.EqualFold(word, "REVOKE"),
+		strings.EqualFold(word, "COMMENT"),
 		strings.EqualFold(word, "REFRESH"),
 		strings.EqualFold(word, "ANALYZE"), strings.EqualFold(word, "ANALYSE"):
 		return kindCatalogSQL, "", nil
@@ -866,6 +866,16 @@ func (s *statementIterator) next() (string, bool, error) {
 					return "", false, err
 				}
 				i = end
+			case '$':
+				end, isDollar, err := skipDollarQuotedCancelable(s.src, i, s.check)
+				if err != nil {
+					return "", false, err
+				}
+				if isDollar {
+					i = end
+				} else {
+					i++
+				}
 			case '-':
 				if i+1 < len(s.src) && s.src[i+1] == '-' {
 					n, err := indexByteCancelable(s.src[i:], '\n', s.check)
@@ -1072,6 +1082,30 @@ var parameters = map[string]*parameter{
 	"client_min_messages": {
 		initial: "notice",
 		why:     "advisory client message severity threshold",
+	},
+	"check_function_bodies": {
+		initial: "on", check: requireBoolGUC,
+		why: "accepted for pg_dump compatibility; function body validation runs at CREATE FUNCTION time",
+	},
+	"xmloption": {
+		initial: "content",
+		why:     "accepted for pg_dump preamble compatibility",
+	},
+	"row_security": {
+		initial: "on", check: requireBoolGUC,
+		why: "accepted for pg_dump preamble compatibility",
+	},
+	"default_tablespace": {
+		initial: "",
+		why:     "accepted for pg_dump preamble compatibility; VibeDB stores all tables in the single database directory",
+	},
+	"default_table_access_method": {
+		initial: "heap",
+		why:     "accepted for pg_dump preamble compatibility",
+	},
+	"transaction_timeout": {
+		initial: "0", check: requireDurationGUC,
+		why: "accepted for PostgreSQL 17+ pg_dump preamble compatibility",
 	},
 	"synchronous_commit": {
 		initial: "on",
@@ -2140,6 +2174,17 @@ func rewriteNumberedParameters(
 			out = append(out, '?')
 			i++
 		case '$':
+			if end, isDollar, dqErr := skipDollarQuotedCancelable(src, i, check); dqErr != nil {
+				return "", nil, 0, dqErr
+			} else if isDollar {
+				var appendErr error
+				out, appendErr = appendStringCancelable(out, src[i:end], check)
+				if appendErr != nil {
+					return "", nil, 0, appendErr
+				}
+				i = end
+				continue
+			}
 			start := i
 			i++
 			for i < len(src) && src[i] >= '0' && src[i] <= '9' {

@@ -297,6 +297,13 @@ func (d *PrimaryExactPackDecoder) MemberCount() int {
 	}
 	return d.count
 }
+func (d *PrimaryExactPackDecoder) MemberIndexID(ordinal int) (uint32, error) {
+	if d == nil || ordinal < 0 || ordinal >= d.count {
+		return 0, ErrPrimaryExactPackBounds
+	}
+	x := d.directory[ordinal*PrimaryExactPackMemberBytes:]
+	return binary.LittleEndian.Uint32(x), nil
+}
 func (d *PrimaryExactPackDecoder) Member(ordinal int, expectedIndexID uint32) ([]byte, error) {
 	if d == nil || ordinal < 0 || ordinal >= d.count {
 		return nil, ErrPrimaryExactPackBounds

@@ -691,26 +691,41 @@ func (t *tx) stageCreateTable(
 	if err := checkCatalogTableCount(len(effTables) + 1); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w", definition.Name, err)
 	}
-	if len(definition.PrimaryKey) == 0 || len(definition.PrimaryKey) > 4 {
-		return nil, fmt.Errorf("vibedb: CREATE TABLE requires between 1 and 4 PRIMARY KEY JSON paths")
+	if len(definition.PrimaryKey) > 4 {
+		return nil, fmt.Errorf("vibedb: CREATE TABLE requires at most 4 PRIMARY KEY JSON paths")
 	}
-	pkPaths := statement.Tree().CreateTable.PrimaryKey
-	pointers := make([]string, len(pkPaths))
-	primaries := make([]vibejson.CompiledPointer, len(pkPaths))
-	for i, path := range pkPaths {
-		ptr := string(path.AppendPointer(nil))
-		pointers[i] = ptr
-		compiled, cpErr := vibejson.CompilePointer(ptr)
+	var pointers []string
+	var primaries []vibejson.CompiledPointer
+	var pointer string
+	var primary vibejson.CompiledPointer
+	if len(definition.PrimaryKey) == 0 {
+		pointer = syntheticRowIDPath
+		compiled, cpErr := vibejson.CompilePointer(pointer)
 		if cpErr != nil {
-			return nil, fmt.Errorf("vibedb: compile primary-key path %q: %w", ptr, cpErr)
+			return nil, fmt.Errorf("vibedb: compile synthetic primary-key path %q: %w", pointer, cpErr)
 		}
-		primaries[i] = compiled
-		if err := validatePrimarySchema(ptr, definition.Schema); err != nil {
-			return nil, fmt.Errorf("vibedb: CREATE TABLE %q primary key: %w", definition.Name, err)
+		primary = compiled
+		pointers = []string{pointer}
+		primaries = []vibejson.CompiledPointer{primary}
+	} else {
+		pkPaths := statement.Tree().CreateTable.PrimaryKey
+		pointers = make([]string, len(pkPaths))
+		primaries = make([]vibejson.CompiledPointer, len(pkPaths))
+		for i, path := range pkPaths {
+			ptr := string(path.AppendPointer(nil))
+			pointers[i] = ptr
+			compiled, cpErr := vibejson.CompilePointer(ptr)
+			if cpErr != nil {
+				return nil, fmt.Errorf("vibedb: compile primary-key path %q: %w", ptr, cpErr)
+			}
+			primaries[i] = compiled
+			if err := validatePrimarySchema(ptr, definition.Schema); err != nil {
+				return nil, fmt.Errorf("vibedb: CREATE TABLE %q primary key: %w", definition.Name, err)
+			}
 		}
+		pointer = pointers[0]
+		primary = primaries[0]
 	}
-	pointer := pointers[0]
-	primary := primaries[0]
 	if err := d.cluster.validatePlacementLocality(definition.Name, pointer); err != nil {
 		return nil, err
 	}
@@ -1747,6 +1762,17 @@ func (t *tx) stageAlterTable(
 		ddl.opCount++
 		return result{}, nil
 
+	case sqlast.AlterOwnerTo:
+		if alt != nil {
+			if err := t.conn.checkOwnerChangeAllowed(alt.NewName, "ALTER TABLE OWNER TO"); err != nil {
+				return nil, err
+			}
+		}
+		return result{}, nil
+
+	case sqlast.AlterTriggerNoOp:
+		return result{}, nil
+
 	default:
 		return nil, fmt.Errorf("vibedb: unsupported ALTER TABLE action %d", definition.Action)
 	}
@@ -2748,12 +2774,20 @@ func (t *tx) execSequenceDDL(
 
 	case prepared.alter != nil:
 		st := prepared.alter
-		name := st.Name
+		name := normalizeSequenceName(st.Name)
+		if st.HasOwnerTo {
+			if err := t.conn.checkOwnerChangeAllowed(st.OwnerTo, "ALTER SEQUENCE OWNER TO"); err != nil {
+				return nil, err
+			}
+		}
 		if !t.effectiveSequenceExistsLocked(name) {
 			if st.IfExists {
 				return result{}, nil
 			}
 			return nil, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
+		}
+		if st.HasOwnerTo {
+			return result{}, nil
 		}
 		var baseMeta sequenceMeta
 		var curVal int64
@@ -2903,6 +2937,15 @@ func applyAlterSequenceOptions(
 	if opts.HasCycle {
 		updated.Cycle = opts.Cycle
 	}
+	if opts.HasOwnedBy {
+		if opts.OwnedByNone {
+			updated.OwnerTable = ""
+			updated.OwnerColumn = ""
+		} else {
+			updated.OwnerTable = opts.OwnedByTable
+			updated.OwnerColumn = opts.OwnedByColumn
+		}
+	}
 	newCur := curVal
 	newCalled := curCalled
 	if opts.HasRestart {
@@ -2928,6 +2971,7 @@ func (d *txDDLState) nextShadowSequenceValue(name string) (int64, bool, error) {
 	if d == nil {
 		return 0, false, nil
 	}
+	name = normalizeSequenceName(name)
 	if d.droppedSequences[name] {
 		return 0, true, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 	}
@@ -2958,6 +3002,7 @@ func (d *txDDLState) setShadowSequenceValue(name string, value int64, isCalled b
 	if d == nil {
 		return 0, false, nil
 	}
+	name = normalizeSequenceName(name)
 	if d.droppedSequences[name] {
 		return 0, true, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 	}
@@ -2981,6 +3026,7 @@ func (d *txDDLState) shadowSequenceExists(name string) (exists bool, handled boo
 	if d == nil {
 		return false, false
 	}
+	name = normalizeSequenceName(name)
 	if d.droppedSequences[name] {
 		return false, true
 	}

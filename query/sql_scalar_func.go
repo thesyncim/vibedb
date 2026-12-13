@@ -249,6 +249,31 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, err
 		}
 		return statementScalarValue{value: arenaIntScalar(arena, v)}, nil
+	case "set_config":
+		if argc != 3 {
+			return statementScalarValue{}, fmt.Errorf("%w: set_config requires 3 arguments", ErrScalarType)
+		}
+		if r.values[argIdx[0]].isNull() {
+			return nullScalarValue(), nil
+		}
+		if _, err := requireStringArg(name, r.values[argIdx[0]]); err != nil {
+			return statementScalarValue{}, err
+		}
+		if !r.values[argIdx[2]].isNull() {
+			if _, err := requireBoolArg(name, r.values[argIdx[2]]); err != nil {
+				return statementScalarValue{}, err
+			}
+		}
+		if r.values[argIdx[1]].isNull() {
+			return nullScalarValue(), nil
+		}
+		valStr, err := requireStringArg(name, r.values[argIdx[1]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		start := len(*arena)
+		*arena = append(*arena, valStr...)
+		return arenaStringValue(arena, start), nil
 	case "json_build_array", "jsonb_build_array":
 		var need int64 = 2
 		for i, idx := range argIdx {

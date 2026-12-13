@@ -550,7 +550,16 @@ func (r *catalogMetadataRegistry) applyAlterTableLocked(at *sqlast.AlterTableStm
 			}
 		}
 	case sqlast.AlterAddConstraint:
-		if at.ForeignKey != nil {
+		if len(at.PrimaryKey) > 0 {
+			tm.PrimaryKey = pathsToColumnNames(at.PrimaryKey)
+		} else if len(at.UniqueColumns) > 0 {
+			cols := pathsToColumnNames(at.UniqueColumns)
+			name := at.NewName
+			if name == "" {
+				name = fmt.Sprintf("%s_%s_key", at.Table, strings.Join(cols, "_"))
+			}
+			tm.Uniques = append(tm.Uniques, catalogUniqueMeta{Name: name, Columns: cols})
+		} else if at.ForeignKey != nil {
 			r.addForeignKeyToTableLocked(at.Table, tm, *at.ForeignKey)
 		} else if at.Column.CheckSQL != "" {
 			name := at.NewName
@@ -642,6 +651,15 @@ func (r *catalogMetadataRegistry) applyAlterSequenceLocked(as *sqlast.AlterSeque
 	}
 	if opts.HasCycle {
 		seq.Cycle = opts.Cycle
+	}
+	if opts.HasOwnedBy {
+		if opts.OwnedByNone {
+			seq.OwnerTable = ""
+			seq.OwnerColumn = ""
+		} else {
+			seq.OwnerTable = opts.OwnedByTable
+			seq.OwnerColumn = opts.OwnedByColumn
+		}
 	}
 	if opts.HasRestart {
 		if hasProbedLast {

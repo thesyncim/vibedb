@@ -97,9 +97,17 @@ type compiledCheckConstraint struct {
 	runner compiledStmtPool
 }
 
+type compiledGenEvalCache struct {
+	sql       string
+	funcCount int
+	keys      []string
+	runner    compiledStmtPool
+}
+
 type compiledTableConstraints struct {
 	defaults []compiledDefaultField
 	checks   []compiledCheckConstraint
+	genCache atomic.Pointer[compiledGenEvalCache]
 }
 
 func (m *tableMeta) compiledConstraintsFor() *compiledTableConstraints {
@@ -138,14 +146,21 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 			if dup {
 				continue
 			}
+			seqName := f.IdentitySequence
+			isSeqDefault := seqName != "" && f.DefaultSQL == "nextval('"+escapeSQLSingleQuote(seqName)+"')"
+			if !isSeqDefault && f.Identity == "" && f.DefaultSQL != "" {
+				if extracted, ok := extractNextvalSequenceName(f.DefaultSQL); ok {
+					seqName = extracted
+					isSeqDefault = true
+				}
+			}
 			cc.defaults = append(cc.defaults, compiledDefaultField{
-				key:           key,
-				encodedKeyLen: jsonStringEncodedLen(byteview.Bytes(key)),
-				defaultSQL:    f.DefaultSQL,
-				identity:      f.Identity,
-				identitySeq:   f.IdentitySequence,
-				isIdentitySeqDefault: f.IdentitySequence != "" &&
-					f.DefaultSQL == "nextval('"+escapeSQLSingleQuote(f.IdentitySequence)+"')",
+				key:                  key,
+				encodedKeyLen:        jsonStringEncodedLen(byteview.Bytes(key)),
+				defaultSQL:           f.DefaultSQL,
+				identity:             f.Identity,
+				identitySeq:          seqName,
+				isIdentitySeqDefault: isSeqDefault,
 			})
 		}
 		for i := range cc.defaults {

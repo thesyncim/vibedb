@@ -401,6 +401,7 @@ func stepSequenceValue(name string, cur, inc, minVal, maxVal int64, cycle bool) 
 }
 
 func (d *database) nextSequenceValue(name string) (int64, error) {
+	name = normalizeSequenceName(name)
 	d.seqMu.RLock()
 	seq, ok := d.sequences[name]
 	if !ok {
@@ -486,6 +487,7 @@ func (d *database) nextSequenceValue(name string) (int64, error) {
 }
 
 func (d *database) setSequenceValue(name string, value int64, isCalled bool) (int64, error) {
+	name = normalizeSequenceName(name)
 	d.seqMu.RLock()
 	seq, ok := d.sequences[name]
 	if !ok {
@@ -517,6 +519,7 @@ func (d *database) setSequenceValue(name string, value int64, isCalled bool) (in
 }
 
 func (d *database) sequenceExists(name string) bool {
+	name = normalizeSequenceName(name)
 	d.seqMu.RLock()
 	seq, ok := d.sequences[name]
 	if !ok {
@@ -544,6 +547,7 @@ type connSeqSession struct {
 var _ query.SequenceProvider = (*connSeqSession)(nil)
 
 func (s *connSeqSession) NextVal(name string) (int64, error) {
+	name = normalizeSequenceName(name)
 	if s == nil || s.db == nil {
 		return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 	}
@@ -576,6 +580,7 @@ func (s *connSeqSession) NextVal(name string) (int64, error) {
 }
 
 func (s *connSeqSession) CurrVal(name string) (int64, error) {
+	name = normalizeSequenceName(name)
 	if s == nil || s.db == nil {
 		return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 	}
@@ -602,6 +607,7 @@ func (s *connSeqSession) CurrVal(name string) (int64, error) {
 }
 
 func (s *connSeqSession) SetVal(name string, value int64, isCalled bool) (int64, error) {
+	name = normalizeSequenceName(name)
 	if s == nil || s.db == nil {
 		return 0, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 	}

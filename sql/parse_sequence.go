@@ -40,6 +40,19 @@ func (p *Parser) parseAlterSequence() error {
 		return err
 	}
 	p.alterSeq.Name, p.alterSeq.Pos = name, pos
+	if tokenTextEqual(p.tok, "OWNER") {
+		p.advance() // OWNER
+		if err := p.expectKeyword(kwTo, "TO after OWNER"); err != nil {
+			return err
+		}
+		owner, err := p.parseOwnerRoleTarget()
+		if err != nil {
+			return err
+		}
+		p.alterSeq.HasOwnerTo = true
+		p.alterSeq.OwnerTo = owner
+		return p.expectEnd()
+	}
 	opts, err := p.parseSequenceOptions(true, false)
 	if err != nil {
 		return err
@@ -229,6 +242,36 @@ func (p *Parser) parseSequenceOptions(allowRestart bool, stopAtRParen bool) (Seq
 				opts.Cycle = false
 			default:
 				return opts, p.errHere("expected MINVALUE, MAXVALUE, or CYCLE after NO")
+			}
+
+		case !stopAtRParen && tokenTextEqual(p.tok, "OWNED"):
+			if opts.HasOwnedBy {
+				return opts, p.errHere("conflicting or redundant OWNED BY option in sequence")
+			}
+			p.advance() // OWNED
+			if err := p.expectKeyword(kwBy, "BY after OWNED"); err != nil {
+				return opts, err
+			}
+			opts.HasOwnedBy = true
+			if tokenTextEqual(p.tok, "NONE") {
+				opts.OwnedByNone = true
+				p.advance()
+				continue
+			}
+			// OWNED BY [public.]table.column
+			parts, err := p.parseDottedObjectName(2, 3, "a table.column target after OWNED BY")
+			if err != nil {
+				return opts, err
+			}
+			if len(parts) == 3 {
+				if !strings.EqualFold(parts[0], "public") {
+					return opts, p.errHere("OWNED BY schema prefix outside public is not supported")
+				}
+				opts.OwnedByTable = parts[1]
+				opts.OwnedByColumn = parts[2]
+			} else {
+				opts.OwnedByTable = parts[0]
+				opts.OwnedByColumn = parts[1]
 			}
 
 		default:
