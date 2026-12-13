@@ -138,8 +138,8 @@ func OpenReplicatedMoveExecution(
 	return execution, true
 }
 
-// ownershipPublicationSteps bounds the steps a turn may take after an
-// ownership step: Reconcile derives at most two passive waits between the
+// ownershipPublicationSteps bounds the steps a turn may take after its first
+// inside the window: Reconcile derives at most two passive waits between the
 // ownership step and the catalog publication (a leader to observe, the target
 // to apply the step), then the publication, and one re-resolution of a
 // publication that lost its compare-and-set to another group's publication.
@@ -155,9 +155,12 @@ const ownershipPublicationSteps = 4
 // A turn that starts with the window already open (the leader applied the
 // ownership step and the catalog still names the previous route: a restart,
 // a lost reply, or a previous turn that ended without progress) continues the
-// same way. The chain stops at the publication, at the first error or barrier,
-// and when Reconcile derives the action that just ran again (no progress);
-// the next turn resumes from the journal and a fresh observation either way.
+// same way, whichever step it derives first. The chain stops at the
+// publication, which closes the window: the steps Reconcile derives after it
+// belong to later turns. It also stops at the first error other than a
+// publication that lost its compare-and-set, at a barrier, and when Reconcile
+// derives the action that just ran again (no progress); the next turn resumes
+// from the journal and a fresh observation either way.
 func ExecuteReplicatedMoveTurn(
 	ctx context.Context,
 	operation OperationID,
@@ -167,7 +170,13 @@ func ExecuteReplicatedMoveTurn(
 ) (Action, error) {
 	var fenceOpen bool
 	action, err := executeReplicatedMoveStep(ctx, operation, nil, journal, observer, executor, &fenceOpen)
-	if err != nil || action.Kind != ActionAdvanceOwnership && !fenceOpen {
+	switch {
+	case action.Kind != ActionAdvanceOwnership && !fenceOpen:
+		// Outside the window a turn is exactly one step.
+		return action, err
+	case err == nil && action.Kind == ActionPublishCatalog:
+		return action, nil
+	case err != nil && !lostCatalogPublication(action, err):
 		return action, err
 	}
 	for range ownershipPublicationSteps {
@@ -175,8 +184,7 @@ func ExecuteReplicatedMoveTurn(
 		switch {
 		case err == nil && next.Kind == ActionPublishCatalog:
 			return next, nil
-		case err != nil && next.Kind == ActionPublishCatalog &&
-			errors.Is(err, gateway.ErrReplicatedCatalogConflict):
+		case lostCatalogPublication(next, err):
 			// Another group's publication advanced the head between this
 			// turn's observation and its compare-and-set. The next step
 			// observes the new head and derives the publication from it.
@@ -190,10 +198,18 @@ func ExecuteReplicatedMoveTurn(
 		action = next
 	}
 	if action.Kind == ActionPublishCatalog {
-		return action, fmt.Errorf("rebalance: catalog publication lost %d compare-and-set races: %w",
-			ownershipPublicationSteps, gateway.ErrReplicatedCatalogConflict)
+		return action, fmt.Errorf("rebalance: catalog publication kept losing its compare-and-set in one turn: %w",
+			gateway.ErrReplicatedCatalogConflict)
 	}
 	return action, nil
+}
+
+// lostCatalogPublication reports a catalog publication refused because another
+// publication advanced the head first. It changed nothing, and the next
+// observation derives the publication again from the new head.
+func lostCatalogPublication(action Action, err error) bool {
+	return err != nil && action.Kind == ActionPublishCatalog &&
+		errors.Is(err, gateway.ErrReplicatedCatalogConflict)
 }
 
 // ExecuteReplicatedMoveStep recovers one immutable move intent, derives exactly

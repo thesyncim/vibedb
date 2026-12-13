@@ -23,6 +23,9 @@ type ownershipApplyingExecutor struct {
 	// awaitApplies, when set, is the state the target reaches while a
 	// catch-up wait runs.
 	awaitApplies *replicatedstate.State
+	// published, when set, is the catalog every later observation serves once
+	// a publication succeeds, as the published head does.
+	published *gateway.Snapshot
 }
 
 func (executor *ownershipApplyingExecutor) ExecuteReplicaMove(
@@ -34,6 +37,9 @@ func (executor *ownershipApplyingExecutor) ExecuteReplicaMove(
 	}
 	if err := executor.moveActionExecutor.ExecuteReplicaMove(ctx, operation, plan, execution); err != nil {
 		return err
+	}
+	if execution.Action.Kind == ActionPublishCatalog && executor.published != nil {
+		executor.observer.cut.Catalog = executor.published
 	}
 	if execution.Action.Kind == ActionAwaitCatchUp && executor.awaitApplies != nil {
 		cut := &executor.observer.cut
@@ -186,5 +192,74 @@ func TestReplicatedMoveTurnClosesOwnershipWindowOpenedEarlier(t *testing.T) {
 	if err != nil || action.Kind != ActionPublishCatalog || len(kinds) != 2 ||
 		kinds[0] != ActionAwaitCatchUp || kinds[1] != ActionPublishCatalog {
 		t.Fatalf("turn inside the ownership window action=%v executed=%v err=%v", action.Kind, kinds, err)
+	}
+}
+
+// openOwnershipWindowAtPublication leaves a move where a restart or a refused
+// publication leaves it: the group applied the ownership step, the target
+// caught up, and the catalog still names the previous route, so the next turn
+// derives the publication first.
+func openOwnershipWindowAtPublication(
+	t *testing.T, plan *Plan, journal *memoryMoveJournal, observer *fixedMoveObserver, executor *ownershipApplyingExecutor,
+) {
+	t.Helper()
+	refused := errors.New("publication refused")
+	executor.publishErrs = []error{refused}
+	if _, err := ExecuteReplicatedMoveTurn(t.Context(), plan.OperationID(), journal, observer, executor); !errors.Is(err, refused) {
+		t.Fatalf("opening turn err=%v, want the refused publication", err)
+	}
+	observer.cut.LeaderState = observer.cut.TargetState
+	executor.executions = nil
+}
+
+// The publication closes the window, so a turn that starts at the publication
+// ends with it: the steps Reconcile derives after a publication are not part
+// of the window and belong to later turns.
+func TestReplicatedMoveTurnStartingAtPublicationEndsThere(t *testing.T) {
+	plan, journal, observer, executor := newOwnershipTurnFixture(t)
+	openOwnershipWindowAtPublication(t, plan, journal, observer, executor)
+	published, err := plan.CatalogSnapshot(observer.cut.Catalog)
+	if err != nil {
+		t.Fatalf("CatalogSnapshot: %v", err)
+	}
+	executor.published = published
+	action, err := ExecuteReplicatedMoveTurn(t.Context(), plan.OperationID(), journal, observer, executor)
+	if kinds := executedKinds(executor); err != nil || action.Kind != ActionPublishCatalog ||
+		len(kinds) != 1 || kinds[0] != ActionPublishCatalog {
+		t.Fatalf("turn starting at the publication action=%v executed=%v err=%v", action.Kind, kinds, err)
+	}
+}
+
+// A turn that starts at the publication and loses its compare-and-set is still
+// inside the window, so it re-derives the publication from the new head in the
+// same turn exactly as a publication that follows the ownership step does.
+func TestReplicatedMoveTurnReresolvesPublicationLostAtTurnStart(t *testing.T) {
+	plan, journal, observer, executor := newOwnershipTurnFixture(t)
+	openOwnershipWindowAtPublication(t, plan, journal, observer, executor)
+	executor.publishErrs = []error{errors.Join(errors.New("head advanced"), gateway.ErrReplicatedCatalogConflict)}
+	action, err := ExecuteReplicatedMoveTurn(t.Context(), plan.OperationID(), journal, observer, executor)
+	kinds := executedKinds(executor)
+	if err != nil || action.Kind != ActionPublishCatalog || len(kinds) != 2 ||
+		kinds[0] != ActionPublishCatalog || kinds[1] != ActionPublishCatalog {
+		t.Fatalf("publication lost at turn start action=%v executed=%v err=%v", action.Kind, kinds, err)
+	}
+	if ActionKind(journal.record.Cursor[0]) != ActionPublishCatalog || journal.record.Cursor[3] != replicaMoveCursorApplied {
+		t.Fatalf("publication lost at turn start did not settle: record=%+v", journal.record)
+	}
+}
+
+// A publication that keeps losing its compare-and-set ends the turn with the
+// conflict after a bounded number of attempts instead of spinning.
+func TestReplicatedMoveTurnBoundsLostPublications(t *testing.T) {
+	plan, journal, _, executor := newOwnershipTurnFixture(t)
+	for range 2 * ownershipPublicationSteps {
+		executor.publishErrs = append(executor.publishErrs,
+			errors.Join(errors.New("head advanced"), gateway.ErrReplicatedCatalogConflict))
+	}
+	action, err := ExecuteReplicatedMoveTurn(t.Context(), plan.OperationID(), journal, executor.observer, executor)
+	kinds := executedKinds(executor)
+	if !errors.Is(err, gateway.ErrReplicatedCatalogConflict) || action.Kind != ActionPublishCatalog ||
+		len(kinds) != 1+ownershipPublicationSteps {
+		t.Fatalf("contended turn action=%v executed=%d err=%v", action.Kind, len(kinds), err)
 	}
 }
