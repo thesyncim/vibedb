@@ -56,4 +56,13 @@ var (
 
 	// ErrInvalidEdgeOrdinal indicates an out-of-range CSR edge ordinal for tombstoning.
 	ErrInvalidEdgeOrdinal = errors.New("vgraph: invalid base edge ordinal")
+
+	// ErrInvalidDFA indicates a malformed WalkDFA configuration or transition table.
+	ErrInvalidDFA = errors.New("vgraph: invalid walk DFA")
+
+	// ErrInvalidSignedMasks indicates overlapping positive and negative edge masks.
+	ErrInvalidSignedMasks = errors.New("vgraph: overlapping positive and negative edge masks")
+
+	// ErrScratchTooSmall indicates a fixed-capacity scratch buffer cannot hold the requested workload.
+	ErrScratchTooSmall = errors.New("vgraph: scratch capacity too small")
 )

@@ -174,3 +174,137 @@ func TestVGraphAndDeltaHotPathsZeroAlloc(t *testing.T) {
 		}
 	})
 }
+
+func TestVGraphAndDeltaPR5PrimitivesZeroAlloc(t *testing.T) {
+	const seed uint64 = 0xfeedface12345678
+	vb := NewVGraphBuilder(1)
+	if err := vb.SetHashSeed(seed); err != nil {
+		t.Fatal(err)
+	}
+	sp0, err := vb.AddSpan(Span{DocOrd: 7, StartByte: 10, EndByte: 40, Flags: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n0, _ := vb.AddNode(NodeMeta{KeyHash: HashKey(seed, []byte("r")), Tree: TreeLink{Parent: InvalidNodeID, SubtreeEnd: 1}})
+	n1, _ := vb.AddNode(NodeMeta{KeyHash: HashKey(seed, []byte("c")), Tree: TreeLink{Parent: n0, SubtreeEnd: 1}})
+	n2, _ := vb.AddNode(NodeMeta{KeyHash: HashKey(seed, []byte("a"))})
+	n3, _ := vb.AddNode(NodeMeta{KeyHash: HashKey(seed, []byte("b"))})
+	_ = vb.AddEdge(n2, Edge{Target: n1, Span: sp0, FromDay: 100, Type: 1, Confidence: 200})
+	_ = vb.AddEdge(n1, Edge{Target: n3, Span: sp0, FromDay: 110, Type: 2, Confidence: 200, Condition: 1})
+	_ = vb.AddEdge(n3, Edge{Target: n2, Span: sp0, FromDay: 105, Type: 1, Confidence: 200})
+
+	raw, err := vb.SealBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vr, err := OpenVGraphBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vr.Close()
+
+	db, err := NewDeltaBuilder(vr, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nX, err := db.AddNode(NodeMeta{KeyHash: HashKey(seed, []byte("x"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAddedNodeBaseAncestor(nX, n0); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddEdge(n2, Edge{Target: nX, Span: sp0, FromDay: 100, Type: 1, Confidence: 200}); err != nil {
+		t.Fatal(err)
+	}
+	ov, err := db.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ov.Close()
+
+	var (
+		is  IntersectScratch
+		pps PushPPRScratch
+		ws  WalkScratch
+		ss  SignedScratch
+	)
+	is.Prepare(ov.NodeCount())
+	pps.Prepare(64)
+	ws.Prepare(64)
+	ss.Prepare(16)
+
+	nodeBuf := make([]NodeID, 0, 16)
+	scoreBuf := make([]PPRScore, 0, 16)
+	hitBuf := make([]WalkHit, 0, 16)
+	seeds := []NodeID{n2}
+	signedBase := []NodeID{n1, n2, n3}
+	signedOv := []NodeID{n1, n2, n3, nX}
+
+	var weights [256]uint32
+	weights[1] = 2
+	weights[2] = 3
+	hubTable := NewHubVectorTable([]HubVectorInput{
+		{Node: n1, Entries: []HubVectorEntry{{Node: n1, WeightQ30: PPRScale / 2}, {Node: n3, WeightQ30: PPRScale / 4}}},
+	})
+	pprCfg := PushPPRConfig{TopK: 4, Dir: DirOut, TypeWeights: &weights, HubTable: hubTable}
+	dfa := &WalkDFA{
+		NumStates:  2,
+		StartState: 0,
+		AcceptMask: 0x03,
+		MaxDepth:   3,
+		Limits:     WalkLimits{MaxVisits: 64, MaxFanoutPerState: 32},
+		Transitions: []WalkTransition{
+			{FromState: 0, ToState: 0, Dir: DirOut, EdgeTypeMask: (1 << 1) | (1 << 2), CondMask: 1, CondEq: 0},
+			{FromState: 0, ToState: 1, Dir: DirOut, EdgeTypeMask: (1 << 1) | (1 << 2), CondMask: 1, CondEq: 1, FreezeDay: true},
+			{FromState: 1, ToState: 1, Dir: DirOut, EdgeTypeMask: (1 << 1) | (1 << 2)},
+		},
+	}
+
+	assertGraphZeroAlloc(t, "VGraphReader.PR5", 200, func() {
+		scoreBuf = vr.PushPPRInto(seeds, pprCfg, &pps, scoreBuf[:0])
+		var err error
+		hitBuf, _, err = vr.TypedWalkInto(dfa, seeds, 200, &ws, hitBuf[:0])
+		if err != nil {
+			panic(err)
+		}
+		res, err := vr.SignedComponentsInto(signedBase, 1<<1, 1<<2, 200, &ss)
+		if err != nil || len(res.Nodes) == 0 || len(scoreBuf) == 0 || len(hitBuf) == 0 {
+			panic("reader pr5 failed")
+		}
+	})
+
+	assertGraphZeroAlloc(t, "DeltaOverlay.PR5", 200, func() {
+		nodeBuf = ov.SubtreeUnionIntersectInto(n2, n0, EdgeFilter{}, &is, nodeBuf[:0])
+		scoreBuf = ov.PushPPRInto(seeds, pprCfg, &pps, scoreBuf[:0])
+		var err error
+		hitBuf, _, err = ov.TypedWalkInto(dfa, seeds, 200, &ws, hitBuf[:0])
+		if err != nil {
+			panic(err)
+		}
+		res, err := ov.SignedComponentsInto(signedOv, 1<<1, 1<<2, 200, &ss)
+		if err != nil || len(res.Nodes) == 0 || len(nodeBuf) == 0 || len(scoreBuf) == 0 || len(hitBuf) == 0 {
+			panic("overlay pr5 failed")
+		}
+	})
+
+	// Cached hubBridge on graph.PushPPRScratch eliminates per-call closure allocations!
+	hubEntries := []HubVectorEntry{{Node: n1, WeightQ30: PPRScale / 2}, {Node: n3, WeightQ30: PPRScale / 4}}
+	hubLookupCfg := PushPPRConfig{
+		TopK:        4,
+		Dir:         DirOut,
+		TypeWeights: &weights,
+		HubLookup: func(node NodeID) ([]HubVectorEntry, bool) {
+			if node == n1 {
+				return hubEntries, true
+			}
+			return nil, false
+		},
+	}
+	assertGraphZeroAlloc(t, "VGraphReader.PushPPRInto(HubLookup_ZeroClosureAlloc)", 200, func() {
+		scoreBuf = vr.PushPPRInto(seeds, hubLookupCfg, &pps, scoreBuf[:0])
+		if len(scoreBuf) == 0 {
+			panic("hub lookup ppr empty")
+		}
+	})
+}

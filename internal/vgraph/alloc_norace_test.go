@@ -213,3 +213,225 @@ func TestSealedAndDeltaHotPathsZeroAlloc(t *testing.T) {
 		}
 	})
 }
+
+func TestPR5PrimitivesZeroAlloc(t *testing.T) {
+	raw := buildCanonicalFixture(t)
+	r, err := OpenBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// Build DeltaOverlay adding an overlay node X attached to root 0 (BaseAncestor = 0)
+	// plus an edge from anchor 3 -> X and an edge with a provenance span.
+	db, err := NewDeltaBuilder(r, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeX, err := db.AddNode(NodeMeta{KeyHash: 0xdeadbeef0001, Kind: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetAddedNodeBaseAncestor(nodeX, 0); err != nil {
+		t.Fatal(err)
+	}
+	spOv, err := db.AddSpan(ProvenanceSpan{DocOrd: 7, StartByte: 4, EndByte: 20, Flags: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddEdge(3, CSREdge{Target: nodeX, Span: spOv, FromDay: -1000, Type: 2, Conf: 200, Cond: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddEdge(nodeX, CSREdge{Target: 2, Span: spOv, FromDay: -1000, Type: 1, Conf: 200}); err != nil {
+		t.Fatal(err)
+	}
+	delta, err := db.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer delta.Close()
+
+	var is IntersectScratch
+	is.Prepare(delta.NodeCount())
+	var pps PushPPRScratch
+	pps.Prepare(64)
+	var ws WalkScratch
+	ws.Prepare(64)
+	var ss SignedScratch
+	ss.Prepare(16)
+
+	nodeBuf := make([]uint32, 0, 16)
+	pprBuf := make([]PPRScore, 0, 16)
+	hitBuf := make([]WalkHit, 0, 32)
+	seeds := []uint32{3}
+	signedNodes := []uint32{0, 1, 2, 3, 4}
+	signedDeltaNodes := []uint32{0, 1, 2, 3, 4, nodeX}
+
+	var weights [256]uint32
+	weights[1] = 2
+	weights[2] = 5
+
+	hubTable := NewHubVectorTable([]HubVectorInput{
+		{Node: 1, Entries: []HubVectorEntry{{Node: 1, WeightQ30: PPRScale / 2}, {Node: 2, WeightQ30: PPRScale / 4}}},
+	})
+	pushCfgUnweighted := PushPPRConfig{TopK: 4, MaxPushes: 1024, Dir: DirOut}
+	pushCfgWeighted := PushPPRConfig{TopK: 4, MaxPushes: 1024, Dir: DirBoth, TypeWeights: &weights, HubTable: hubTable}
+
+	stickyDFA := &WalkDFA{
+		NumStates:  2,
+		StartState: 0,
+		AcceptMask: 0x03,
+		MaxDepth:   4,
+		MaxHits:    16,
+		Limits:     WalkLimits{MaxVisits: 128, MaxFanoutPerState: 64},
+		Transitions: []WalkTransition{
+			{FromState: 0, ToState: 0, Dir: DirOut, EdgeTypeMask: (1 << 1) | (1 << 2), CondMask: 1, CondEq: 0},
+			{FromState: 0, ToState: 1, Dir: DirOut, EdgeTypeMask: (1 << 1) | (1 << 2), CondMask: 1, CondEq: 1, FreezeDay: true},
+			{FromState: 1, ToState: 1, Dir: DirOut, EdgeTypeMask: (1 << 1) | (1 << 2)},
+		},
+	}
+	spanDFA := &WalkDFA{
+		NumStates:  2,
+		StartState: 0,
+		AcceptMask: 1 << 1,
+		MaxDepth:   3,
+		Limits:     WalkLimits{MaxVisits: 128, MaxFanoutPerState: 64},
+		Transitions: []WalkTransition{
+			{
+				FromState:    0,
+				ToState:      1,
+				Dir:          DirIn,
+				EdgeTypeMask: (1 << 1) | (1 << 2),
+				SpanFilter: SpanFilter{
+					Active:      true,
+					MatchAnyDoc: true,
+					StartByte:   0,
+					EndByte:     100,
+				},
+			},
+			{FromState: 1, ToState: 1, Dir: DirIn, EdgeTypeMask: (1 << 1) | (1 << 2)},
+		},
+	}
+
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.SubtreeUnionIntersectInto(BaseAncestor)", 200, func() {
+		nodeBuf = delta.SubtreeUnionIntersectInto(3, 0, EdgeFilter{}, &is, nodeBuf[:0])
+		if len(nodeBuf) == 0 {
+			panic("delta base ancestor intersect empty")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.PushPPRInto(unweighted)", 200, func() {
+		pprBuf = r.PushPPRInto(seeds, pushCfgUnweighted, &pps, pprBuf[:0])
+		if len(pprBuf) == 0 {
+			panic("push ppr empty")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.PushPPRInto(TypeWeights+HubTable+DirBoth)", 200, func() {
+		pprBuf = r.PushPPRInto(seeds, pushCfgWeighted, &pps, pprBuf[:0])
+		if len(pprBuf) == 0 {
+			panic("weighted push ppr empty")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.PushPPRInto(TypeWeights+HubTable)", 200, func() {
+		pprBuf = delta.PushPPRInto(seeds, pushCfgWeighted, &pps, pprBuf[:0])
+		if len(pprBuf) == 0 {
+			panic("delta push ppr empty")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.TypedWalkInto(sticky)", 200, func() {
+		var walkErr error
+		hitBuf, _, walkErr = r.TypedWalkInto(stickyDFA, seeds, 0, &ws, hitBuf[:0])
+		if walkErr != nil || len(hitBuf) == 0 {
+			panic("reader sticky walk failed")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.TypedWalkInto(sticky)", 200, func() {
+		var walkErr error
+		hitBuf, _, walkErr = delta.TypedWalkInto(stickyDFA, seeds, 0, &ws, hitBuf[:0])
+		if walkErr != nil || len(hitBuf) == 0 {
+			panic("delta sticky walk failed")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.TypedWalkInto(span-overlap)", 200, func() {
+		var walkErr error
+		hitBuf, _, walkErr = delta.TypedWalkInto(spanDFA, []uint32{nodeX}, 0, &ws, hitBuf[:0])
+		if walkErr != nil || len(hitBuf) == 0 {
+			panic("delta span walk failed")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.SignedComponentsInto(Davis)", 200, func() {
+		res, sErr := r.SignedComponentsInto(signedNodes, 1<<1, 1<<2, 0, &ss)
+		if sErr != nil || len(res.Nodes) != len(signedNodes) {
+			panic("reader signed failed")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.SignedComponentsInto(Davis)", 200, func() {
+		res, sErr := delta.SignedComponentsInto(signedDeltaNodes, 1<<1, 1<<2, 0, &ss)
+		if sErr != nil || len(res.Nodes) != len(signedDeltaNodes) {
+			panic("delta signed failed")
+		}
+	})
+
+	// P1-8 zero-alloc verification: 200 negative edges with FixedCapacity == true
+	// after PrepareWithEdgeCap(64, 256) allocates strictly 0 B/op and 0 mallocs!
+	bNeg := NewBuilder(1)
+	negNodes := make([]uint32, 40)
+	for i := range 40 {
+		_, _ = bNeg.AddNode(NodeMeta{KeyHash: uint64(i) + 1})
+		negNodes[i] = uint32(i)
+	}
+	for i := uint32(0); i < 19; i++ {
+		_ = bNeg.AddEdge(i, CSREdge{Target: i + 1, Span: InvalidSpanID, FromDay: 100, Type: 1})
+	}
+	for s := uint32(0); s < 10; s++ {
+		for d := uint32(10); d < 30; d++ {
+			_ = bNeg.AddEdge(s, CSREdge{Target: d, Span: InvalidSpanID, FromDay: 100, Type: 2})
+		}
+	}
+	negRaw, err := bNeg.SealBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rNeg, err := OpenBytes(negRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rNeg.Close()
+
+	var fixedNegSc SignedScratch
+	fixedNegSc.PrepareWithEdgeCap(64, 256)
+	fixedNegSc.FixedCapacity = true
+	assertZeroAllocsAndMallocs(t, "Reader.SignedComponentsInto(200NegEdges_FixedCapacity)", 200, func() {
+		res, sErr := rNeg.SignedComponentsInto(negNodes, 1<<1, 1<<2, 200, &fixedNegSc)
+		if sErr != nil || len(res.Conflicts)+len(res.InternalContradictions) != 200 {
+			panic("200 neg edges signed failed")
+		}
+	})
+
+	// P0-1 zero-alloc verification: overlay-added ancestor subtree query (nodeX -> nodeY)
+	dbNested, err := DeriveDeltaBuilder(delta, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeY, err := dbNested.AddNode(NodeMeta{KeyHash: 0xdeadbeef0002, Kind: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dbNested.SetAddedNodeBaseAncestor(nodeY, nodeX); err != nil {
+		t.Fatal(err)
+	}
+	if err := dbNested.AddEdge(3, CSREdge{Target: nodeY, Span: spOv, FromDay: -1000, Type: 2, Conf: 200}); err != nil {
+		t.Fatal(err)
+	}
+	deltaNested, err := dbNested.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deltaNested.Close()
+	is.Prepare(deltaNested.NodeCount())
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.SubtreeUnionIntersectInto(OverlayAncestor)", 200, func() {
+		nodeBuf = deltaNested.SubtreeUnionIntersectInto(3, nodeX, EdgeFilter{}, &is, nodeBuf[:0])
+		if len(nodeBuf) != 2 {
+			panic("overlay ancestor intersect unexpected len")
+		}
+	})
+}

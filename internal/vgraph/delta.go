@@ -8,6 +8,16 @@ import (
 	"sync/atomic"
 )
 
+// addedAncestorEntry binds an overlay-added node to its effective base-tree
+// ancestor ordinal. Entries are sorted ascending by (baseAncestor, nodeID) at
+// Build time for O(log K) zero-allocation range queries over base pre-order
+// intervals. Incoming edges are always read via DeltaOverlay.inEdgesIntoUnpinned
+// so scan and probe paths share identical liveness and filtering semantics.
+type addedAncestorEntry struct {
+	baseAncestor uint32
+	nodeID       uint32
+}
+
 // DeltaOverlay is an immutable copy-on-write generation layered on top of a
 // sealed VGRAPH01 base Reader.
 //
@@ -50,6 +60,21 @@ type DeltaOverlay struct {
 	// Overlay node additions and metadata amendments.
 	addedNodes   []NodeMeta
 	amendedNodes map[uint32]NodeMeta
+
+	// Precomputed base-tree and overlay-parent attachments for overlay-added nodes.
+	// addedNodeBaseAnc[id-baseNodeCount] stores the effective base ancestor in
+	// [0, baseNodeCount) or InvalidNodeID; nil when no added node resolves to a
+	// sealed base ancestor.
+	// addedNodeParent[id-baseNodeCount] stores the immediate logical parent
+	// (explicit SetAddedNodeBaseAncestor taking precedence over TreeLink.Parent)
+	// whenever explicit attachments exist so overlay-rooted subtree queries walk
+	// explicit nested chains accurately.
+	// addedByBaseAnc is sorted ascending by (baseAncestor, nodeID) for O(log K)
+	// zero-allocation subtree queries.
+	addedNodeBaseAnc     []uint32
+	addedNodeParent      []uint32
+	addedByBaseAnc       []addedAncestorEntry
+	addedBaseAncExplicit map[uint32]uint32
 
 	// Added adjacency lists keyed by dense NodeID.
 	addedOut map[uint32][]CSREdge
@@ -98,6 +123,7 @@ type DeltaBuilder struct {
 
 	addedNodes    []NodeMeta
 	amendedNodes  map[uint32]NodeMeta
+	addedBaseAnc  map[uint32]uint32
 	hashEntries   map[uint64]uint32 // KeyHash -> NodeID (or InvalidNodeID for tombstone)
 	addedOut      map[uint32][]CSREdge
 	addedIn       map[uint32][]CSREdge
@@ -150,6 +176,7 @@ func newDeltaBuilderFromPinnedBase(base *Reader, sha [32]byte, generation uint64
 		inTombstones:  (&Tombstones{}).Derive(),
 		tombOutCount:  make(map[uint32]uint64),
 		amendedNodes:  make(map[uint32]NodeMeta),
+		addedBaseAnc:  make(map[uint32]uint32),
 		hashEntries:   make(map[uint64]uint32),
 		addedOut:      make(map[uint32][]CSREdge),
 		addedIn:       make(map[uint32][]CSREdge),
@@ -195,6 +222,7 @@ func DeriveDeltaBuilder(parent *DeltaOverlay, generation uint64) (*DeltaBuilder,
 		tombOutCount:  make(map[uint32]uint64, len(parent.tombOutCount)),
 		addedNodes:    append([]NodeMeta(nil), parent.addedNodes...),
 		amendedNodes:  make(map[uint32]NodeMeta, len(parent.amendedNodes)),
+		addedBaseAnc:  make(map[uint32]uint32, len(parent.addedBaseAncExplicit)),
 		hashEntries:   make(map[uint64]uint32, len(parent.hashDelta)),
 		addedOut:      make(map[uint32][]CSREdge, len(parent.addedOut)),
 		addedIn:       make(map[uint32][]CSREdge, len(parent.addedIn)),
@@ -215,6 +243,9 @@ func DeriveDeltaBuilder(parent *DeltaOverlay, generation uint64) (*DeltaBuilder,
 	}
 	for i := range parent.addedNodes {
 		b.deltaNodes[parent.baseNodeCount+uint32(i)] = struct{}{}
+	}
+	for id, anc := range parent.addedBaseAncExplicit {
+		b.addedBaseAnc[id] = anc
 	}
 	for _, sl := range parent.hashDelta {
 		if sl.KeyHash != 0 {
@@ -348,6 +379,48 @@ func (b *DeltaBuilder) AddNode(meta NodeMeta) (uint32, error) {
 	b.addedNodes = append(b.addedNodes, meta)
 	b.deltaNodes[id] = struct{}{}
 	return id, nil
+}
+
+// SetAddedNodeBaseAncestor logically attaches an overlay-added node (addedID >=
+// base.NodeCount()) under ancestorID without renumbering the sealed base tree.
+// ancestorID may be either a sealed base node (< base.NodeCount()) or another
+// overlay-added node whose logical parent chain resolves to a base node at
+// Build time.
+//
+// At Build time, every overlay-added node's parent chain (explicit
+// SetAddedNodeBaseAncestor taking precedence over TreeLink.Parent) is resolved
+// uniformly regardless of whether unrelated nodes have explicit attachments.
+// DeriveDeltaBuilder preserves all explicit attachments across copy-on-write
+// generations. Because DeltaOverlay has no standalone binary wire format,
+// callers compacting a DeltaOverlay into a fresh Builder should reconstruct
+// pre-order TreeLink hierarchies using NodeMeta(id).Tree.Parent for base nodes
+// and AddedNodeParent(id) / AddedNodeBaseAncestor(id) for overlay-added nodes.
+//
+// Passing ancestorID == InvalidNodeID clears any explicit attachment on addedID.
+func (b *DeltaBuilder) SetAddedNodeBaseAncestor(addedID, ancestorID uint32) error {
+	if !b.active() {
+		return ErrAlreadySealed
+	}
+	baseN := b.base.header.NodeCount
+	totalN := b.totalNodes()
+	if addedID < baseN || addedID >= totalN {
+		return fmt.Errorf("%w: added node %d outside overlay range [%d, %d)",
+			ErrInvalidNodeID, addedID, baseN, totalN)
+	}
+	if ancestorID == InvalidNodeID {
+		delete(b.addedBaseAnc, addedID)
+		return nil
+	}
+	if ancestorID >= totalN {
+		return fmt.Errorf("%w: ancestor %d outside node range [0, %d)",
+			ErrInvalidNodeID, ancestorID, totalN)
+	}
+	if ancestorID == addedID {
+		return fmt.Errorf("%w: added node %d cannot be its own ancestor", ErrInvalidTree, addedID)
+	}
+	b.addedBaseAnc[addedID] = ancestorID
+	b.deltaNodes[addedID] = struct{}{}
+	return nil
 }
 
 // AmendNode replaces hot metadata and TreeLink for an existing base or overlay
@@ -526,6 +599,62 @@ func (b *DeltaBuilder) AddEdge(src uint32, e CSREdge) error {
 	return nil
 }
 
+// RemoveAddedEdgeMatching removes the first overlay-added outgoing edge from
+// src equal to e along with its matching mirror entry in the overlay incoming
+// adjacency of e.Target. It only removes overlay-added edges (use
+// TombstoneBaseEdgeMatching for sealed base edges) and preserves insertion
+// order of remaining overlay edges.
+func (b *DeltaBuilder) RemoveAddedEdgeMatching(src uint32, e CSREdge) (bool, error) {
+	if !b.active() {
+		return false, ErrAlreadySealed
+	}
+	n := b.totalNodes()
+	if src >= n || e.Target >= n {
+		return false, fmt.Errorf("%w: edge (%d -> %d) nodes=%d", ErrInvalidNodeID, src, e.Target, n)
+	}
+	out := b.addedOut[src]
+	outIdx := -1
+	for i := range out {
+		if out[i] == e {
+			outIdx = i
+			break
+		}
+	}
+	if outIdx < 0 {
+		return false, nil
+	}
+	revWant := e
+	revWant.Target = src
+	in := b.addedIn[e.Target]
+	inIdx := -1
+	for i := range in {
+		if in[i] == revWant {
+			inIdx = i
+			break
+		}
+	}
+	if inIdx < 0 {
+		return false, fmt.Errorf("%w: missing mirror overlay in-edge for src=%d target=%d", ErrCorrupt, src, e.Target)
+	}
+	// Non-aliasing removal (belt-and-suspenders on top of DeriveDeltaBuilder's deep copy).
+	if len(out) == 1 {
+		delete(b.addedOut, src)
+	} else {
+		b.addedOut[src] = slices.Concat(out[:outIdx], out[outIdx+1:])
+	}
+	if len(in) == 1 {
+		delete(b.addedIn, e.Target)
+	} else {
+		b.addedIn[e.Target] = slices.Concat(in[:inIdx], in[inIdx+1:])
+	}
+	if b.addedEdgeCnt > 0 {
+		b.addedEdgeCnt--
+	}
+	b.deltaNodes[src] = struct{}{}
+	b.deltaNodes[e.Target] = struct{}{}
+	return true, nil
+}
+
 // TombstoneBaseEdge atomically tombstones base OutEdges[baseOutPos] belonging
 // to src and its exact k-th rank mirror entry in base InEdges[target] (matching
 // parallel duplicate edges by rank so DirIn order equals a compacted reseal).
@@ -684,13 +813,117 @@ func (b *DeltaBuilder) validateOverlayTreesAndDocSpans() error {
 			}
 		}
 	}
+	for addedID, ancID := range b.addedBaseAnc {
+		if addedID < baseN || addedID >= totalN {
+			return fmt.Errorf("%w: added node %d outside overlay range [%d, %d)",
+				ErrInvalidNodeID, addedID, baseN, totalN)
+		}
+		if ancID >= totalN {
+			return fmt.Errorf("%w: ancestor %d outside node range [0, %d)",
+				ErrInvalidNodeID, ancID, totalN)
+		}
+		if ancID == addedID {
+			return fmt.Errorf("%w: added node %d cannot be its own ancestor", ErrInvalidTree, addedID)
+		}
+	}
 	return nil
 }
 
-// Build validates BaseContentSHA256 binding, overlay TreeLinks, and DocSpans,
-// transfers ownership of b's base Reader pin to the returned immutable
-// DeltaOverlay, and marks b sealed. If validation fails, b is discarded and its
-// base pin is released immediately.
+// resolveAddedAncestors uniformly resolves every overlay-added node's logical
+// parent chain (explicit SetAddedNodeBaseAncestor taking precedence over
+// TreeLink.Parent) up to its nearest sealed base ancestor (< baseN), rejecting
+// cycles and dangling explicit attachments in O(len(addedNodes)) time.
+//
+// Resolution runs unconditionally whenever overlay-added nodes exist so
+// attaching an unrelated node never changes the resolved ancestor of any other
+// added node.
+func (b *DeltaBuilder) resolveAddedAncestors() (baseAnc []uint32, parentArr []uint32, hasBaseAnc bool, err error) {
+	baseN := b.base.header.NodeCount
+	totalN := b.totalNodes()
+	numAdded := len(b.addedNodes)
+	if numAdded == 0 {
+		return nil, nil, false, nil
+	}
+	resolvedArr := make([]uint32, numAdded)
+	for i := range resolvedArr {
+		resolvedArr[i] = InvalidNodeID
+	}
+	if len(b.addedBaseAnc) > 0 {
+		parentArr = make([]uint32, numAdded)
+		for i := range numAdded {
+			id := baseN + uint32(i)
+			if p, ok := b.addedBaseAnc[id]; ok {
+				parentArr[i] = p
+			} else {
+				parentArr[i] = b.addedNodes[i].Tree.Parent
+			}
+		}
+	}
+	state := make([]uint8, numAdded) // 0=unvisited, 1=visiting, 2=resolved
+	chain := make([]uint32, 0, 16)
+
+	for i := range numAdded {
+		if state[i] == 2 {
+			continue
+		}
+		chain = chain[:0]
+		cur := baseN + uint32(i)
+		resolved := InvalidNodeID
+		mustReachBase := false
+		for {
+			idx := cur - baseN
+			if state[idx] == 2 {
+				resolved = resolvedArr[idx]
+				break
+			}
+			if state[idx] == 1 {
+				return nil, nil, false, fmt.Errorf("%w: cycle in added node ancestor chain at node %d", ErrInvalidTree, cur)
+			}
+			state[idx] = 1
+			chain = append(chain, idx)
+
+			parent, hasExplicit := b.addedBaseAnc[cur]
+			if hasExplicit {
+				mustReachBase = true
+			} else {
+				parent = b.addedNodes[idx].Tree.Parent
+			}
+			if parent == InvalidNodeID {
+				resolved = InvalidNodeID
+				break
+			}
+			if parent < baseN {
+				resolved = parent
+				break
+			}
+			if parent >= totalN {
+				return nil, nil, false, fmt.Errorf("%w: added node %d ancestor %d out of range [0, %d)",
+					ErrInvalidNodeID, cur, parent, totalN)
+			}
+			cur = parent
+		}
+		if mustReachBase && resolved == InvalidNodeID {
+			return nil, nil, false, fmt.Errorf("%w: added node %d ancestor chain does not reach a base node",
+				ErrInvalidTree, baseN+uint32(i))
+		}
+		if resolved != InvalidNodeID {
+			hasBaseAnc = true
+		}
+		for _, idx := range chain {
+			resolvedArr[idx] = resolved
+			state[idx] = 2
+		}
+	}
+	if !hasBaseAnc {
+		return nil, nil, false, nil
+	}
+	return resolvedArr, parentArr, true, nil
+}
+
+// Build validates BaseContentSHA256 binding, overlay TreeLinks, ancestor
+// attachments, and DocSpans, transfers ownership of b's base Reader pin to the
+// returned immutable DeltaOverlay, and marks b sealed. If validation fails, b
+// is discarded and its base pin is released immediately.
 func (b *DeltaBuilder) Build() (*DeltaOverlay, error) {
 	if !b.active() {
 		return nil, ErrAlreadySealed
@@ -710,6 +943,12 @@ func (b *DeltaBuilder) Build() (*DeltaOverlay, error) {
 		return nil, ErrBaseMismatch
 	}
 	if err := b.validateOverlayTreesAndDocSpans(); err != nil {
+		return nil, err
+	}
+	// Resolve and validate all added-node ancestor chains before allocating
+	// hash and degree tables so invalid ancestor graphs fail fast.
+	addedNodeBaseAnc, addedNodeParent, hasBaseAnc, err := b.resolveAddedAncestors()
+	if err != nil {
 		return nil, err
 	}
 
@@ -775,34 +1014,76 @@ func (b *DeltaBuilder) Build() (*DeltaOverlay, error) {
 		liveEdges = b.addedEdgeCnt
 	}
 
+	var (
+		addedByBaseAnc       []addedAncestorEntry
+		addedBaseAncExplicit map[uint32]uint32
+	)
+	if hasBaseAnc {
+		for i, anc := range addedNodeBaseAnc {
+			if anc == InvalidNodeID {
+				continue
+			}
+			addedByBaseAnc = append(addedByBaseAnc, addedAncestorEntry{
+				baseAncestor: anc,
+				nodeID:       baseN + uint32(i),
+			})
+		}
+		if len(addedByBaseAnc) == 0 {
+			addedNodeBaseAnc = nil
+		} else {
+			slices.SortFunc(addedByBaseAnc, func(a, b addedAncestorEntry) int {
+				if a.baseAncestor != b.baseAncestor {
+					if a.baseAncestor < b.baseAncestor {
+						return -1
+					}
+					return 1
+				}
+				if a.nodeID < b.nodeID {
+					return -1
+				}
+				if a.nodeID > b.nodeID {
+					return 1
+				}
+				return 0
+			})
+		}
+	}
+	if len(b.addedBaseAnc) > 0 {
+		addedBaseAncExplicit = b.addedBaseAnc
+	}
+
 	// Atomically transfer ownership of b's base pin to the returned DeltaOverlay.
 	committed = true
 	b.built = true
 	b.basePinned = false
 	return &DeltaOverlay{
-		base:           b.base,
-		baseSHA256:     b.baseSHA256,
-		generation:     b.generation,
-		baseNodeCount:  baseN,
-		totalNodeCount: totalN,
-		edgeCount:      liveEdges,
-		onClose:        b.onClose,
-		hasDelta:       hasDelta,
-		outTombstones:  b.outTombstones,
-		inTombstones:   b.inTombstones,
-		liveOutDeg:     liveOutDeg,
-		tombOutCount:   b.tombOutCount,
-		hashDelta:      hashDelta,
-		hashDeltaMask:  hashDeltaMask,
-		addedNodes:     b.addedNodes,
-		amendedNodes:   b.amendedNodes,
-		addedOut:       b.addedOut,
-		addedIn:        b.addedIn,
-		addedSpans:     b.addedSpans,
-		addedHypers:    b.addedHypers,
-		extraDocSpans:  b.extraDocSpans,
-		overlayDocOrds: b.overlayOrds,
-		coldOverrides:  b.coldOverrides,
+		base:                 b.base,
+		baseSHA256:           b.baseSHA256,
+		generation:           b.generation,
+		baseNodeCount:        baseN,
+		totalNodeCount:       totalN,
+		edgeCount:            liveEdges,
+		onClose:              b.onClose,
+		hasDelta:             hasDelta,
+		outTombstones:        b.outTombstones,
+		inTombstones:         b.inTombstones,
+		liveOutDeg:           liveOutDeg,
+		tombOutCount:         b.tombOutCount,
+		hashDelta:            hashDelta,
+		hashDeltaMask:        hashDeltaMask,
+		addedNodes:           b.addedNodes,
+		amendedNodes:         b.amendedNodes,
+		addedNodeBaseAnc:     addedNodeBaseAnc,
+		addedNodeParent:      addedNodeParent,
+		addedByBaseAnc:       addedByBaseAnc,
+		addedBaseAncExplicit: addedBaseAncExplicit,
+		addedOut:             b.addedOut,
+		addedIn:              b.addedIn,
+		addedSpans:           b.addedSpans,
+		addedHypers:          b.addedHypers,
+		extraDocSpans:        b.extraDocSpans,
+		overlayDocOrds:       b.overlayOrds,
+		coldOverrides:        b.coldOverrides,
 	}, nil
 }
 
@@ -1053,6 +1334,17 @@ func (d *DeltaOverlay) outDegreeEstimate(id uint32) uint64 {
 	return deg
 }
 
+func (d *DeltaOverlay) inDegreeEstimate(id uint32) uint64 {
+	var deg uint64
+	if id < d.baseNodeCount && len(d.base.inOffsets) > 0 {
+		deg += d.base.inOffsets[id+1] - d.base.inOffsets[id]
+	}
+	if added := d.addedIn[id]; len(added) > 0 {
+		deg += uint64(len(added))
+	}
+	return deg
+}
+
 func (d *DeltaOverlay) nodeTreeLinkUnpinned(id uint32) (TreeLink, bool) {
 	if id >= d.totalNodeCount {
 		return TreeLink{}, false
@@ -1248,7 +1540,101 @@ func (d *DeltaOverlay) NodeTreeLink(id uint32) (TreeLink, bool) {
 	return tr, ok
 }
 
-// SubtreeContains reports in O(1) time whether node lies in ancestor's subtree.
+// AddedNodeBaseAncestor returns the effective base-tree ancestor ordinal
+// attached to an overlay-added node id, or (InvalidNodeID, false) if id is not
+// an overlay-added node or has no base ancestor attachment. Zero allocations.
+//
+// Callers compacting a DeltaOverlay into a fresh Builder should preserve both
+// immediate parent links (via AddedNodeParent) and base ancestor attachments
+// when reconstructing pre-order TreeLinks.
+func (d *DeltaOverlay) AddedNodeBaseAncestor(id uint32) (uint32, bool) {
+	if !d.Pin() {
+		return InvalidNodeID, false
+	}
+	anc := d.addedNodeBaseAncestorUnpinned(id)
+	d.Unpin()
+	if anc == InvalidNodeID {
+		return InvalidNodeID, false
+	}
+	return anc, true
+}
+
+func (d *DeltaOverlay) addedNodeBaseAncestorUnpinned(id uint32) uint32 {
+	if d == nil || id < d.baseNodeCount || id >= d.totalNodeCount {
+		return InvalidNodeID
+	}
+	idx := id - d.baseNodeCount
+	if idx >= uint32(len(d.addedNodeBaseAnc)) {
+		return InvalidNodeID
+	}
+	return d.addedNodeBaseAnc[idx]
+}
+
+// AddedNodeParent returns the immediate logical parent of an overlay-added node
+// id (explicit SetAddedNodeBaseAncestor taking precedence over TreeLink.Parent),
+// which may be a sealed base node or another overlay-added node. Returns
+// (InvalidNodeID, false) if id is not an overlay-added node or has no parent.
+// Zero allocations.
+func (d *DeltaOverlay) AddedNodeParent(id uint32) (uint32, bool) {
+	if !d.Pin() {
+		return InvalidNodeID, false
+	}
+	p := d.addedNodeParentUnpinned(id)
+	d.Unpin()
+	if p == InvalidNodeID {
+		return InvalidNodeID, false
+	}
+	return p, true
+}
+
+func (d *DeltaOverlay) addedNodeParentUnpinned(id uint32) uint32 {
+	if d == nil || id < d.baseNodeCount || id >= d.totalNodeCount {
+		return InvalidNodeID
+	}
+	idx := id - d.baseNodeCount
+	if idx < uint32(len(d.addedNodeParent)) {
+		return d.addedNodeParent[idx]
+	}
+	return d.addedNodes[idx].Tree.Parent
+}
+
+// attachedAddedInRange returns the sorted slice of overlay-added nodes whose
+// effective base ancestor lies within the inclusive base pre-order range [lo, hi].
+// Runs in O(log K) time with zero allocations.
+func (d *DeltaOverlay) attachedAddedInRange(lo, hi uint32) []addedAncestorEntry {
+	if d == nil || len(d.addedByBaseAnc) == 0 || lo > hi || lo >= d.baseNodeCount {
+		return nil
+	}
+	entries := d.addedByBaseAnc
+	l, r := 0, len(entries)
+	for l < r {
+		m := int(uint(l+r) >> 1)
+		if entries[m].baseAncestor < lo {
+			l = m + 1
+		} else {
+			r = m
+		}
+	}
+	start := l
+	if start >= len(entries) || entries[start].baseAncestor > hi {
+		return nil
+	}
+	l, r = start, len(entries)
+	for l < r {
+		m := int(uint(l+r) >> 1)
+		if entries[m].baseAncestor <= hi {
+			l = m + 1
+		} else {
+			r = m
+		}
+	}
+	return entries[start:l]
+}
+
+// SubtreeContains reports whether node lies in ancestor's subtree, including
+// overlay-added nodes logically attached under either a base ancestor (O(1))
+// or an overlay-added ancestor (walking the acyclic overlay parent chain).
+// Zero allocations.
 func (d *DeltaOverlay) SubtreeContains(ancestor, node uint32) bool {
 	if !d.Pin() {
 		return false
@@ -1256,7 +1642,7 @@ func (d *DeltaOverlay) SubtreeContains(ancestor, node uint32) bool {
 	ok := false
 	if ancestor < d.totalNodeCount && node < d.totalNodeCount {
 		if tr, found := d.nodeTreeLinkUnpinned(ancestor); found {
-			ok = ancestor <= node && node <= tr.SubtreeEnd
+			ok = nodeInSubtree(d, ancestor, tr.SubtreeEnd, node)
 		}
 	}
 	d.Unpin()
@@ -1510,6 +1896,56 @@ func (d *DeltaOverlay) PPRInto(
 	}
 	defer d.Unpin()
 	return pprInto(d.base, d, seeds, cfg, scratch, dst)
+}
+
+// PushPPRInto runs O(1/(alpha*epsilon)) sparse FIFO Forward-Push PPR over base + overlay.
+func (d *DeltaOverlay) PushPPRInto(
+	seeds []uint32,
+	cfg PushPPRConfig,
+	scratch *PushPPRScratch,
+	dst []PPRScore,
+) []PPRScore {
+	if !d.Pin() {
+		scratch.ResetStats()
+		return dst
+	}
+	defer d.Unpin()
+	return pushPPRInto(d.base, d, seeds, cfg, scratch, dst)
+}
+
+// TypedWalkInto runs a bounded multi-hop DFA traversal over base + overlay,
+// returning the extended hit slice and truncation bitmask.
+func (d *DeltaOverlay) TypedWalkInto(
+	dfa *WalkDFA,
+	seeds []uint32,
+	asOf int32,
+	scratch *WalkScratch,
+	out []WalkHit,
+) ([]WalkHit, uint32, error) {
+	if !d.Pin() {
+		if scratch != nil {
+			scratch.lastTruncated = WalkTruncatedNone
+			scratch.lastVisits = 0
+		}
+		return out, WalkTruncatedNone, ErrClosed
+	}
+	defer d.Unpin()
+	return typedWalkInto(d.base, d, dfa, seeds, asOf, scratch, out)
+}
+
+// SignedComponentsInto runs Davis clusterability decomposition over the induced
+// subgraph on nodes across base + overlay.
+func (d *DeltaOverlay) SignedComponentsInto(
+	nodes []uint32,
+	posEdgeMask, negEdgeMask uint64,
+	asOf int32,
+	scratch *SignedScratch,
+) (SignedResult, error) {
+	if !d.Pin() {
+		return SignedResult{}, ErrClosed
+	}
+	defer d.Unpin()
+	return signedComponentsInto(d.base, d, nodes, posEdgeMask, negEdgeMask, asOf, scratch)
 }
 
 // TraverseTypedInto runs bounded-hop deterministic BFS over base + overlay.
