@@ -41,6 +41,12 @@ const (
 	pinSaturated
 )
 
+var (
+	nextTextSourceID     atomic.Uint64
+	nextFilterSpaceToken atomic.Uint64
+	nilEmptyGraph        graph.View = graph.EmptyReader{}
+)
+
 // Snapshot is an immutable corpus generation handle pinning all retrieval
 // sidecars and an optional graph.Reader under a single generation boundary.
 //
@@ -58,10 +64,13 @@ type Snapshot struct {
 	state      atomic.Int64
 	ownerState atomic.Uint32
 
-	generation uint64
-	engine     hybrid.Engine
-	rangeIdx   *rangeidx.RangeIndex
-	graph      graph.Reader
+	generation       uint64
+	textSourceID     uint64
+	filterSpaceToken uint64
+	engine           hybrid.Engine
+	rangeIdx         *rangeidx.RangeIndex
+	graph            graph.Reader
+	emptyGraph       graph.View
 
 	closers        []io.Closer
 	onRelease      []func() error
@@ -107,16 +116,129 @@ func newSnapshot(
 		sidecarsCopy = make([]io.Closer, len(sidecarClosers))
 		copy(sidecarsCopy, sidecarClosers)
 	}
-	return &Snapshot{
-		generation:     generation,
-		engine:         eng,
-		rangeIdx:       rng,
-		graph:          gr,
-		closers:        closersCopy,
-		onRelease:      hooksCopy,
-		sidecarClosers: sidecarsCopy,
-		done:           make(chan struct{}),
+	if eng.Ordinals == nil {
+		eng = hybrid.NewEngine(eng.Dense, eng.Sparse, eng.Text, eng.ColBERT)
 	}
+	var textSourceID uint64
+	if eng.Text != nil {
+		textSourceID = nextTextSourceID.Add(1)
+	}
+	spaceToken := nextFilterSpaceToken.Add(1)
+	if spaceToken == 0 || spaceToken == invalidSpaceToken {
+		spaceToken = nextFilterSpaceToken.Add(1)
+	}
+	return &Snapshot{
+		generation:       generation,
+		textSourceID:     textSourceID,
+		filterSpaceToken: spaceToken,
+		engine:           eng,
+		rangeIdx:         rng,
+		graph:            gr,
+		emptyGraph:       graph.EmptyReader{Gen: generation},
+		closers:          closersCopy,
+		onRelease:        hooksCopy,
+		sidecarClosers:   sidecarsCopy,
+		done:             make(chan struct{}),
+	}
+}
+
+// OrdinalCount returns the number of dense ordinals in s's canonical ordinal
+// space (0 if s is nil, released, or has incompatible sidecar ordinal spaces).
+func (s *Snapshot) OrdinalCount() uint32 {
+	if !s.enter() {
+		return 0
+	}
+	defer s.Release()
+	return s.engine.Ordinals.Count()
+}
+
+// OrdinalOf resolves an external uint64 docID to its live canonical dense
+// uint32 ordinal in O(1) with 0 allocs/op. Returns (0, false) if s is closed,
+// docID is absent/tombstoned, or s's sidecars have incompatible ordinal spaces.
+func (s *Snapshot) OrdinalOf(docID uint64) (uint32, bool) {
+	if !s.enter() {
+		return 0, false
+	}
+	defer s.Release()
+	return s.engine.Ordinals.ResolveOrdinal(docID)
+}
+
+// NewFilterSet allocates an empty FilterSet bound to s's canonical ordinal
+// space covering [0, s.OrdinalCount()). Passing the returned FilterSet to a
+// different Snapshot fails closed with ErrFilterSetMismatch.
+//
+// Returns ErrInvalidConfig if s's attached sidecars have incompatible ordinal spaces.
+func (s *Snapshot) NewFilterSet() (*FilterSet, error) {
+	if !s.enter() {
+		return nil, ErrSnapshotClosed
+	}
+	defer s.Release()
+	if err := s.engine.Ordinals.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	f := &FilterSet{spaceToken: s.filterSpaceToken}
+	f.fs.Reset(s.engine.Ordinals.Count())
+	return f, nil
+}
+
+// NewFilterSetForDocIDs allocates a Snapshot-bound FilterSet populated with the
+// canonical ordinals of all live documents in docIDs (unknown or tombstoned IDs
+// are omitted). Works transparently for arbitrary sparse or non-identity DocIDs.
+//
+// Returns ErrInvalidConfig if s's attached sidecars have incompatible ordinal spaces.
+func (s *Snapshot) NewFilterSetForDocIDs(docIDs []uint64) (*FilterSet, error) {
+	if !s.enter() {
+		return nil, ErrSnapshotClosed
+	}
+	defer s.Release()
+	if err := s.engine.Ordinals.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	f := &FilterSet{spaceToken: s.filterSpaceToken}
+	f.fs.Reset(s.engine.Ordinals.Count())
+	for _, id := range docIDs {
+		if ord, ok := s.engine.Ordinals.ResolveOrdinal(id); ok {
+			f.fs.Set(ord)
+		}
+	}
+	return f, nil
+}
+
+// SetFilterSetDocIDs resets and re-binds dst to s's canonical ordinal space and
+// populates it with the live canonical ordinals of docIDs (0 allocs/op on warm
+// dst capacity).
+func (s *Snapshot) SetFilterSetDocIDs(dst *FilterSet, docIDs []uint64) error {
+	if dst == nil {
+		return ErrInvalidQuery
+	}
+	if !s.enter() {
+		return ErrSnapshotClosed
+	}
+	defer s.Release()
+	if err := s.engine.Ordinals.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	dst.fs.Reset(s.engine.Ordinals.Count())
+	dst.spaceToken = s.filterSpaceToken
+	for _, id := range docIDs {
+		if ord, ok := s.engine.Ordinals.ResolveOrdinal(id); ok {
+			dst.fs.Set(ord)
+		}
+	}
+	return nil
+}
+
+func (s *Snapshot) validateFilterSet(f *FilterSet) error {
+	if f == nil {
+		return nil
+	}
+	if err := s.engine.Ordinals.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if f.spaceToken != 0 && f.spaceToken != s.filterSpaceToken {
+		return ErrFilterSetMismatch
+	}
+	return nil
 }
 
 // Generation returns the immutable generation number of s.
@@ -136,10 +258,13 @@ func (s *Snapshot) Generation() uint64 {
 // non-nil graph.EmptyReader carrying s.Generation().
 func (s *Snapshot) Graph() graph.View {
 	if s == nil {
-		return graph.EmptyReader{}
+		return nilEmptyGraph
 	}
 	if s.graph == nil || s.state.Load() == closingFlag {
-		return graph.EmptyReader{Gen: s.generation}
+		if s.emptyGraph != nil {
+			return s.emptyGraph
+		}
+		return nilEmptyGraph
 	}
 	return s.graph
 }
@@ -680,13 +805,12 @@ func (e *Engine) tryFinishDrain() {
 	}
 }
 
-func maybeCloser(v any) io.Closer {
-	if v == nil {
+// maybePtrCloser nil-checks concrete pointer p BEFORE boxing into io.Closer,
+// preventing typed-nil interface traps on types that implement Close().
+func maybePtrCloser[T any](p *T) io.Closer {
+	if p == nil {
 		return nil
 	}
-	c, ok := v.(io.Closer)
-	if !ok {
-		return nil
-	}
+	c, _ := any(p).(io.Closer)
 	return c
 }

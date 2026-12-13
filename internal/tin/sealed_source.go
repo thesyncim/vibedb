@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/filterset"
 )
 
 // Streaming evaluation source: the generic evaluators over a SealedReader.
@@ -145,21 +147,93 @@ func (s *sealedSource) liveRows(rows int) int {
 	return compactLive(s.dead, s.rs.ids[:], s.rs.cnts[:], rows)
 }
 
+// OrdinalResolver maps an external document ID to its canonical dense uint32
+// ordinal in a shared snapshot ordinal space. Returning ok == false excludes
+// the document (unknown or tombstoned).
+//
+// When nil is passed to ScoreFilteredWithResolver / ScoreFilteredInto, TIN
+// treats uint64(DocID) directly as the FilterSet ordinal (identity mode),
+// enabling full block-range and NextSet leapfrog skipping.
+type OrdinalResolver interface {
+	ResolveOrdinal(docID uint64) (uint32, bool)
+}
+
+// filterAllowsDoc reports whether doc passes fs (nil allows all) under res
+// (nil treats uint64(doc) directly as the FilterSet ordinal).
+func filterAllowsDoc(fs *filterset.FilterSet, res OrdinalResolver, doc DocID) bool {
+	if fs == nil {
+		return true
+	}
+	if res == nil {
+		return fs.HasUint64(uint64(doc))
+	}
+	ord, ok := res.ResolveOrdinal(uint64(doc))
+	return ok && fs.Has(ord)
+}
+
 // compactLive compacts one decoded block's first rows (ids and counts
 // together, order kept) to the rows dead does not hold, returning their
 // count; a nil set keeps every row.
 func compactLive(dead *Tombstones, ids []DocID, cnts []uint32, rows int) int {
-	if dead == nil {
+	return compactLiveFiltered(dead, nil, nil, ids, cnts, rows)
+}
+
+// compactLiveFiltered compacts one decoded block's first rows (ids and counts
+// together, order kept) to rows not dead and allowed by (fs, res) (nil fs means
+// all), returning the surviving row count with zero allocations.
+func compactLiveFiltered(dead *Tombstones, fs *filterset.FilterSet, res OrdinalResolver, ids []DocID, cnts []uint32, rows int) int {
+	if dead == nil && fs == nil {
 		return rows
 	}
 	w := 0
-	for k := 0; k < rows; k++ {
-		if id := ids[k]; !dead.Has(id) {
+	if res == nil {
+		for k := 0; k < rows; k++ {
+			id := ids[k]
+			if dead.Has(id) || (fs != nil && !fs.HasUint64(uint64(id))) {
+				continue
+			}
 			ids[w], cnts[w] = id, cnts[k]
 			w++
 		}
+		return w
+	}
+	for k := 0; k < rows; k++ {
+		id := ids[k]
+		if dead.Has(id) || !filterAllowsDoc(fs, res, id) {
+			continue
+		}
+		ids[w], cnts[w] = id, cnts[k]
+		w++
 	}
 	return w
+}
+
+// filterScoredByFilterSet compacts s in place to documents allowed by (fs, res)
+// (no-op when fs == nil) with zero allocations.
+func filterScoredByFilterSet(s []Scored, fs *filterset.FilterSet, res OrdinalResolver) []Scored {
+	if fs == nil {
+		return s
+	}
+	if fs.Popcount() == 0 {
+		return s[:0]
+	}
+	w := 0
+	if res == nil {
+		for _, item := range s {
+			if fs.HasUint64(uint64(item.Doc)) {
+				s[w] = item
+				w++
+			}
+		}
+		return s[:w]
+	}
+	for _, item := range s {
+		if filterAllowsDoc(fs, res, item.Doc) {
+			s[w] = item
+			w++
+		}
+	}
+	return s[:w]
 }
 
 // scoreTerm mirrors Index.scoreTerm block by block: the same statistics,
@@ -667,6 +741,13 @@ func (sr *SealedReader) RefreshScoreStats(q Query, st *ScoreStats, scratch *Seal
 // scoreGeneric scores q through the shared evaluator: every shape the
 // dedicated streams do not cover.
 func (sr *SealedReader) scoreGeneric(q Query, topK int, scratch *SealedReadScratch, out []Scored) ([]Scored, StreamStats, error) {
+	return sr.scoreGenericFiltered(q, topK, nil, nil, scratch, out)
+}
+
+func (sr *SealedReader) scoreGenericFiltered(q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver, scratch *SealedReadScratch, out []Scored) ([]Scored, StreamStats, error) {
+	if fs != nil && fs.Popcount() == 0 {
+		return out, StreamStats{}, nil
+	}
 	rs, pooled := borrowScratch(scratch)
 	defer releaseScratch(rs, pooled)
 	qs := &rs.qs
@@ -674,7 +755,8 @@ func (sr *SealedReader) scoreGeneric(q Query, topK int, scratch *SealedReadScrat
 	scoreIntoWithScratch(rs.bind(sr), qs, q, &qs.scratchS)
 	stats, err := rs.unbind()
 	if err == nil {
-		out = append(out, topKScored(qs.scratchS, topK)...)
+		filtered := filterScoredByFilterSet(qs.scratchS, fs, res)
+		out = append(out, topKScored(filtered, topK)...)
 	}
 	qs.scratchS = qs.scratchS[:0]
 	stats.BlocksSkipped = stats.BlocksTotal - stats.BlocksRead

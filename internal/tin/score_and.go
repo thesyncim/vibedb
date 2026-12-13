@@ -1,5 +1,7 @@
 package tin
 
+import "github.com/thesyncim/vibedb/internal/filterset"
+
 // Selective-AND top-K scoring.
 //
 // Score's old AND pipeline scores every kid's whole list, merges, then
@@ -35,11 +37,18 @@ const andGatePre = 2
 // kids, no top-K bound, or an unselective intersection the streaming
 // pipeline serves better).
 func (ix *Index) scoreAndTopK(sc *queryScratch, q Query, topK int, out []Scored) ([]Scored, bool) {
+	return ix.scoreAndTopKFiltered(sc, q, topK, nil, nil, out)
+}
+
+func (ix *Index) scoreAndTopKFiltered(sc *queryScratch, q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored) ([]Scored, bool) {
 	kids := q.Kids
 	if topK <= 0 || len(kids) == 0 || !allTerms(kids) {
 		return out, false
 	}
-	return ix.scoreAndTopKCore(sc, kids, q.boostOf(), topK, out, ix.nDocs,
+	if fs != nil && fs.Popcount() == 0 {
+		return out, true
+	}
+	return ix.scoreAndTopKCoreFiltered(sc, kids, q.boostOf(), topK, fs, res, out, ix.nDocs,
 		float64(ix.tokens)/float64(max(ix.nDocs, 1)), func(term uint64) int {
 			if p := ix.postingsOf(term); p != nil {
 				return p.docCount()
@@ -57,6 +66,14 @@ func (ix *Index) scoreAndTopK(sc *queryScratch, q Query, topK int, out []Scored)
 // stays exact.
 func (ix *Index) scoreAndTopKCore(sc *queryScratch, kids []Query, boost float64, topK int, out []Scored,
 	nDocs int, avg float64, df func(term uint64) int) ([]Scored, bool) {
+	return ix.scoreAndTopKCoreFiltered(sc, kids, boost, topK, nil, nil, out, nDocs, avg, df)
+}
+
+func (ix *Index) scoreAndTopKCoreFiltered(sc *queryScratch, kids []Query, boost float64, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored,
+	nDocs int, avg float64, df func(term uint64) int) ([]Scored, bool) {
+	if fs != nil && fs.Popcount() == 0 {
+		return out, true
+	}
 	// Pre-gate on bare document frequencies, before paying a match.
 	lists := sc.termLists[:0]
 	total := 0
@@ -81,11 +98,11 @@ func (ix *Index) scoreAndTopKCore(sc *queryScratch, kids []Query, boost float64,
 		}
 	}
 	lists[0], lists[short] = lists[short], lists[0]
-	if lists[0].docCount()*len(lists) > total/andGatePre {
+	if fs == nil && lists[0].docCount()*len(lists) > total/andGatePre {
 		return out, false
 	}
-	keep, poss := ix.andIntersect(sc, lists)
-	if int64(len(keep))*int64(len(lists)) > int64(total) {
+	keep, poss := ix.andIntersectFiltered(sc, lists, fs, res)
+	if fs == nil && int64(len(keep))*int64(len(lists)) > int64(total) {
 		return out, false
 	}
 	if len(keep) == 0 || nDocs == 0 {
@@ -194,6 +211,10 @@ func swappedLane(ki, short int) int {
 // The keep SET matches matchTermsInto exactly (same driver, same gates,
 // same order); only the tracked positions are new.
 func (ix *Index) andIntersect(sc *queryScratch, lists []*postings) ([]DocID, [][]int) {
+	return ix.andIntersectFiltered(sc, lists, nil, nil)
+}
+
+func (ix *Index) andIntersectFiltered(sc *queryScratch, lists []*postings, fs *filterset.FilterSet, res OrdinalResolver) ([]DocID, [][]int) {
 	driver := ix.appendList(sc.andKeep[:0], lists[0])
 	sc.andKeep = driver
 	stride := len(driver)
@@ -203,8 +224,39 @@ func (ix *Index) andIntersect(sc *queryScratch, lists []*postings) ([]DocID, [][
 	pos := extendN(sc.andPos[:0], len(lists)*stride)
 	sc.andPos = pos
 	lane := func(k int) []int { return pos[k*stride : (k+1)*stride] }
-	for i := range driver {
-		lane(0)[i] = i
+	if fs == nil {
+		for i := range driver {
+			lane(0)[i] = i
+		}
+	} else {
+		w := 0
+		if res == nil {
+			for i, d := range driver {
+				if fs.HasUint64(uint64(d)) {
+					driver[w] = d
+					lane(0)[w] = i
+					w++
+				}
+			}
+		} else {
+			for i, d := range driver {
+				if filterAllowsDoc(fs, res, d) {
+					driver[w] = d
+					lane(0)[w] = i
+					w++
+				}
+			}
+		}
+		driver = driver[:w]
+		if w == 0 {
+			sc.andKeep = driver
+			poss := sc.andPoss[:0]
+			for k := range lists {
+				poss = append(poss, lane(k)[:0])
+			}
+			sc.andPoss = poss
+			return driver, poss
+		}
 	}
 	for o := 1; o < len(lists); o++ {
 		l := lists[o]

@@ -355,6 +355,26 @@ type OpenOptions struct {
 	Graph     graph.Reader
 	Closers   []io.Closer
 	OnRelease []func() error
+
+	// VerifyFullSHA256 additionally verifies the embedded full-file SHA-256
+	// digest inside sealed v2 sidecar headers (manifest SHA-256 is always verified).
+	VerifyFullSHA256 bool
+	// Prewarm issues OS page prefetch hints (MADV_WILLNEED) on sealed v2 mappings.
+	Prewarm bool
+	// Mlock attempts best-effort physical memory locking on sealed v2 mappings.
+	Mlock bool
+}
+
+// SaveOptions configures corpus directory persistence in Snapshot.SaveDirWithOptions.
+type SaveOptions struct {
+	// SealedV2 persists 64 KiB-aligned mmap-backed v2 sidecars (VHNSW002,
+	// VSPV002, VCOLB002) and streaming full-text sidecar (tinF) with manifest
+	// version 2. When false (default), SaveDir writes legacy v1 sidecars.
+	SealedV2 bool
+	// TierACount optionally records the Tier-A dense ordinal prefix [0, TierACount)
+	// in sealed v2 ordinal tables when HasTierACount is true.
+	TierACount    uint32
+	HasTierACount bool
 }
 
 // EngineOptions configures an Engine managing atomic Snapshot swaps.
@@ -530,15 +550,16 @@ type ScoringWeights struct {
 }
 
 // TextQuery is a pre-parsed full-text query bound to the Snapshot full-text
-// index that parsed it. Passing a pre-parsed TextQuery inside Query.ParsedText
-// or TextSearchQuery.Query avoids query parsing allocations on hot calls and
-// is safe for concurrent read-only reuse across goroutines against the same
-// Snapshot. Passing a TextQuery to a different Snapshot returns
-// ErrTextQueryMismatch.
+// index that parsed it via a lightweight monotonic identity token (retaining
+// no pointer to any retired Snapshot or full-text index). Passing a pre-parsed
+// TextQuery inside Query.ParsedText or TextSearchQuery.Query avoids query
+// parsing allocations on hot calls and is safe for concurrent read-only reuse
+// across goroutines against the same Snapshot. Passing a TextQuery to a
+// different Snapshot returns ErrTextQueryMismatch.
 type TextQuery struct {
-	raw    tin.Query
-	source *tin.Index
-	valid  bool
+	raw      tin.Query
+	sourceID uint64
+	valid    bool
 }
 
 // Valid reports whether q holds a parsed full-text query.
@@ -556,6 +577,9 @@ type Query struct {
 	// Dense embedding query vector (optional; used when Snapshot has a dense index).
 	Dense   []float32
 	DenseEf int
+	// DenseExactScanThreshold optionally overrides the default exact-scan band
+	// threshold (10000) when FilterSet is provided (0 uses default; < 0 forces HNSW).
+	DenseExactScanThreshold int
 
 	// Sparse lexical query vector (optional; used when Snapshot has a sparse index).
 	Sparse        SparseVector
@@ -571,11 +595,24 @@ type Query struct {
 	ParsedText *TextQuery
 	Text       string
 
+	// ExtraLists supplies optional pre-ranked external candidate lists (such as
+	// graph propagation rankings or exact key lookups) to fuse alongside Dense,
+	// Sparse, and Text in Stage-1 RRF or weighted fusion.
+	ExtraLists [][]SearchResult
+	// ExtraWeights optionally assigns per-list fusion weights for ExtraLists.
+	// Unspecified entries default to 1.0.
+	ExtraWeights []float32
+
 	// ColBERTTokens holds flat packed (nQ * dim) multi-vector query token
 	// embeddings for Stage-2 MaxSim late-interaction reranking.
 	ColBERTTokens []float32
 
+	// FilterSet optionally restricts all retrieval stages to dense 0-based
+	// ordinals set in the flat bitset via direct zero-alloc pushdown.
+	FilterSet *FilterSet
+
 	// Filter optionally restricts all retrieval stages to matching DocIDs.
+	// When both FilterSet and Filter are supplied, both are applied (logical AND).
 	Filter FilterFunc
 
 	// Per-stage candidate counts (0 selects hybrid engine defaults).
@@ -596,26 +633,30 @@ type Query struct {
 
 // DenseQuery configures one direct dense HNSW vector search.
 type DenseQuery struct {
-	Vector []float32
-	TopK   int
-	Ef     int
-	Filter FilterFunc
+	Vector             []float32
+	TopK               int
+	Ef                 int
+	ExactScanThreshold int
+	FilterSet          *FilterSet
+	Filter             FilterFunc
 }
 
 // SparseQuery configures one direct sparse Block-Max WAND search.
 type SparseQuery struct {
-	Vector  SparseVector
-	TopK    int
-	Options SparseSearchOptions
-	Filter  FilterFunc
+	Vector    SparseVector
+	TopK      int
+	Options   SparseSearchOptions
+	FilterSet *FilterSet
+	Filter    FilterFunc
 }
 
 // TextSearchQuery configures one direct BM25 full-text search using a
 // pre-parsed TextQuery bound to the queried Snapshot.
 type TextSearchQuery struct {
-	Query  TextQuery
-	TopK   int
-	Filter FilterFunc
+	Query     TextQuery
+	TopK      int
+	FilterSet *FilterSet
+	Filter    FilterFunc
 }
 
 // ColBERTQuery configures one direct ColBERT MaxSim candidate rerank request.
@@ -623,6 +664,7 @@ type ColBERTQuery struct {
 	QueryTokens     []float32
 	CandidateDocIDs []uint64
 	TopK            int
+	FilterSet       *FilterSet
 }
 
 // Stats summarizes the generation, pin state, and attached sub-indexes of a Snapshot.

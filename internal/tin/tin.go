@@ -49,18 +49,18 @@ type Index struct {
 	docs         map[DocID]docMeta
 	docTerms     []uint64
 	deadDocTerms uint64
-	postIdx  map[uint64]uint32
-	postHdrs []postings
-	postFree []uint32
-	idSlab      []DocID
-	offSlab     []uint32
-	posSlab     []uint32
-	openSlabLen int
-	nDocs    int
-	tokens   uint64
-	sorted   bool
-	foldBuf  []byte
-	spellBuf []byte
+	postIdx      map[uint64]uint32
+	postHdrs     []postings
+	postFree     []uint32
+	idSlab       []DocID
+	offSlab      []uint32
+	posSlab      []uint32
+	openSlabLen  int
+	nDocs        int
+	tokens       uint64
+	sorted       bool
+	foldBuf      []byte
+	spellBuf     []byte
 
 	// dict maps term hashes to their first-seen folded spelling span inside
 	// spellArena. spellIdx orders the same vocabulary by spelling for wildcard,
@@ -406,17 +406,17 @@ func (ix *Index) Clone() *Index {
 		docs:         make(map[DocID]docMeta, len(ix.docs)),
 		docTerms:     append([]uint64(nil), ix.docTerms...),
 		deadDocTerms: ix.deadDocTerms,
-		postIdx:    make(map[uint64]uint32, len(ix.postIdx)),
-		postHdrs:   make([]postings, 0, len(ix.postIdx)),
-		nDocs:      ix.nDocs,
-		tokens:     ix.tokens,
-		sorted:     ix.sorted,
-		dict:       make(map[uint64]spellSpan, len(ix.dict)),
-		spellIdx:   append([]spellEntry(nil), ix.spellIdx...),
-		spellArena: append([]byte(nil), ix.spellArena...),
-		maxSpell:   ix.maxSpell,
-		minDocLen:  ix.minDocLen,
-		analyzer:   ix.analyzer,
+		postIdx:      make(map[uint64]uint32, len(ix.postIdx)),
+		postHdrs:     make([]postings, 0, len(ix.postIdx)),
+		nDocs:        ix.nDocs,
+		tokens:       ix.tokens,
+		sorted:       ix.sorted,
+		dict:         make(map[uint64]spellSpan, len(ix.dict)),
+		spellIdx:     append([]spellEntry(nil), ix.spellIdx...),
+		spellArena:   append([]byte(nil), ix.spellArena...),
+		maxSpell:     ix.maxSpell,
+		minDocLen:    ix.minDocLen,
+		analyzer:     ix.analyzer,
 	}
 	for id, meta := range ix.docs {
 		cp.docs[id] = meta
@@ -737,6 +737,31 @@ func sortPostings(p *postings) {
 	}
 	off[n] = uint32(len(pos))
 	p.ids, p.pos, p.off = ids, pos, off
+}
+
+// AppendLiveDocIDs appends all live document IDs in ix in ascending order to dst.
+func (ix *Index) AppendLiveDocIDs(dst []DocID) []DocID {
+	if ix == nil {
+		return dst
+	}
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return ix.appendAllDocs(dst)
+}
+
+// ForEachLiveDocID streams every live document ID in ix to fn without
+// allocating an intermediate slice, stopping early if fn returns false.
+func (ix *Index) ForEachLiveDocID(fn func(DocID) bool) {
+	if ix == nil || fn == nil {
+		return
+	}
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	for id := range ix.docs {
+		if !fn(id) {
+			return
+		}
+	}
 }
 
 // isIdentity reports whether ord is the identity permutation.

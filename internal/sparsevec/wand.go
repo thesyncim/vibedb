@@ -3,6 +3,8 @@ package sparsevec
 import (
 	"fmt"
 	"math"
+
+	"github.com/thesyncim/vibedb/internal/filterset"
 )
 
 const (
@@ -28,15 +30,16 @@ type SearchScratch struct {
 	hits         []Hit
 }
 
-// clearSealedRefs zeroes cursor and staged postingList headers so a reused
-// SearchScratch never retains mmap-aliasing slices after a sealed search returns.
+// clearSealedRefs zeroes cursor and staged postingList headers across full
+// backing-array capacity so a reused SearchScratch never retains mmap-aliasing
+// slices after a sealed search returns.
 func (s *SearchScratch) clearSealedRefs() {
-	if len(s.cursors) > 0 {
-		clear(s.cursors)
+	if cap(s.cursors) > 0 {
+		clear(s.cursors[:cap(s.cursors)])
 		s.cursors = s.cursors[:0]
 	}
-	if len(s.sealedLists) > 0 {
-		clear(s.sealedLists)
+	if cap(s.sealedLists) > 0 {
+		clear(s.sealedLists[:cap(s.sealedLists)])
 		s.sealedLists = s.sealedLists[:0]
 	}
 }
@@ -417,6 +420,211 @@ func (c *listCursor) scatterWindowFiltered(wStart, wEnd uint32, scores []float32
 	}
 }
 
+// scatterWindowFilterSet accumulates only postings of c with docID in [wStart, wEnd)
+// whose ordinal is set in fs, skipping whole 128-doc blocks that contain zero
+// filter survivors (filter-as-lead-cursor via fs.AnyInRange + fs.NextSet) or
+// whose max contribution <= blkSkipEps, and advances c >= wEnd.
+func (c *listCursor) scatterWindowFilterSet(wStart, wEnd uint32, scores []float32, quant Quantization, blkSkipEps float32, fs *filterset.FilterSet) {
+	if c.curDoc == sentinelDoc || c.curDoc >= wEnd {
+		return
+	}
+	if c.curDoc < wStart {
+		c.advanceGE(wStart)
+		if c.curDoc == sentinelDoc || c.curDoc >= wEnd {
+			return
+		}
+	}
+	pl := c.pl
+	docIDs := pl.docIDs
+	bMaxW := pl.blockMaxW
+	numBlocks := len(pl.blockMaxDoc)
+	if pl.wF32 != nil {
+		wF32 := pl.wF32
+		for c.curDoc < wEnd {
+			if blkSkipEps > 0 && c.qVal*bMaxW[c.blkIdx] <= blkSkipEps {
+				if c.curBlockMaxDoc < wEnd {
+					c.jumpToBlock(c.blkIdx + 1)
+					continue
+				}
+				c.advanceGE(wEnd)
+				return
+			}
+			blkHi := c.curBlockMaxDoc + 1
+			if blkHi == 0 || blkHi > wEnd {
+				blkHi = wEnd
+			}
+			if !fs.AnyInRange(c.curDoc, blkHi) {
+				nextSet, ok := fs.NextSet(blkHi)
+				if !ok {
+					c.jumpToBlock(numBlocks)
+					return
+				}
+				if nextSet >= wEnd {
+					c.advanceGE(nextSet)
+					return
+				}
+				c.advanceGE(nextSet)
+				continue
+			}
+			qVal := c.qVal
+			if c.curBlockMaxDoc < wEnd {
+				ids := docIDs[c.pos:c.blkEnd]
+				ws := wF32[c.pos:c.blkEnd]
+				for i, d := range ids {
+					if fs.Has(d) {
+						scores[d-wStart] += ws[i] * qVal
+					}
+				}
+				c.jumpToBlock(c.blkIdx + 1)
+				continue
+			}
+			p := c.pos
+			end := c.blkEnd
+			for p < end {
+				d := docIDs[p]
+				if d >= wEnd {
+					break
+				}
+				if fs.Has(d) {
+					scores[d-wStart] += wF32[p] * qVal
+				}
+				p++
+			}
+			c.pos = p
+			if p < end {
+				c.curDoc = docIDs[p]
+			} else {
+				c.jumpToBlock(c.blkIdx + 1)
+			}
+			return
+		}
+		return
+	}
+	if quant == QuantU8 {
+		w8 := pl.w8
+		for c.curDoc < wEnd {
+			if blkSkipEps > 0 && c.qVal*bMaxW[c.blkIdx] <= blkSkipEps {
+				if c.curBlockMaxDoc < wEnd {
+					c.jumpToBlock(c.blkIdx + 1)
+					continue
+				}
+				c.advanceGE(wEnd)
+				return
+			}
+			blkHi := c.curBlockMaxDoc + 1
+			if blkHi == 0 || blkHi > wEnd {
+				blkHi = wEnd
+			}
+			if !fs.AnyInRange(c.curDoc, blkHi) {
+				nextSet, ok := fs.NextSet(blkHi)
+				if !ok {
+					c.jumpToBlock(numBlocks)
+					return
+				}
+				if nextSet >= wEnd {
+					c.advanceGE(nextSet)
+					return
+				}
+				c.advanceGE(nextSet)
+				continue
+			}
+			qScale := c.qVal * c.curBlockScale
+			if c.curBlockMaxDoc < wEnd {
+				ids := docIDs[c.pos:c.blkEnd]
+				ws := w8[c.pos:c.blkEnd]
+				for i, d := range ids {
+					if fs.Has(d) {
+						scores[d-wStart] += float32(ws[i]) * qScale
+					}
+				}
+				c.jumpToBlock(c.blkIdx + 1)
+				continue
+			}
+			p := c.pos
+			end := c.blkEnd
+			for p < end {
+				d := docIDs[p]
+				if d >= wEnd {
+					break
+				}
+				if fs.Has(d) {
+					scores[d-wStart] += float32(w8[p]) * qScale
+				}
+				p++
+			}
+			c.pos = p
+			if p < end {
+				c.curDoc = docIDs[p]
+			} else {
+				c.jumpToBlock(c.blkIdx + 1)
+			}
+			return
+		}
+		return
+	}
+
+	// QuantU16 (default).
+	w16 := pl.w16
+	for c.curDoc < wEnd {
+		if blkSkipEps > 0 && c.qVal*bMaxW[c.blkIdx] <= blkSkipEps {
+			if c.curBlockMaxDoc < wEnd {
+				c.jumpToBlock(c.blkIdx + 1)
+				continue
+			}
+			c.advanceGE(wEnd)
+			return
+		}
+		blkHi := c.curBlockMaxDoc + 1
+		if blkHi == 0 || blkHi > wEnd {
+			blkHi = wEnd
+		}
+		if !fs.AnyInRange(c.curDoc, blkHi) {
+			nextSet, ok := fs.NextSet(blkHi)
+			if !ok {
+				c.jumpToBlock(numBlocks)
+				return
+			}
+			if nextSet >= wEnd {
+				c.advanceGE(nextSet)
+				return
+			}
+			c.advanceGE(nextSet)
+			continue
+		}
+		qScale := c.qVal * c.curBlockScale
+		if c.curBlockMaxDoc < wEnd {
+			ids := docIDs[c.pos:c.blkEnd]
+			ws := w16[c.pos:c.blkEnd]
+			for i, d := range ids {
+				if fs.Has(d) {
+					scores[d-wStart] += float32(ws[i]) * qScale
+				}
+			}
+			c.jumpToBlock(c.blkIdx + 1)
+			continue
+		}
+		p := c.pos
+		end := c.blkEnd
+		for p < end {
+			d := docIDs[p]
+			if d >= wEnd {
+				break
+			}
+			if fs.Has(d) {
+				scores[d-wStart] += float32(w16[p]) * qScale
+			}
+			p++
+		}
+		c.pos = p
+		if p < end {
+			c.curDoc = docIDs[p]
+		} else {
+			c.jumpToBlock(c.blkIdx + 1)
+		}
+		return
+	}
+}
+
 // Search finds the top-k highest inner-product documents matching query using
 // exact SIMD Windowed Block-Max MaxScore / WAND retrieval.
 func (idx *SparseIndex) Search(query SparseVec, k int) ([]Hit, error) {
@@ -438,10 +646,74 @@ func (idx *SparseIndex) SearchInto(query SparseVec, k int, filter func(docID uin
 	return idx.SearchWithOptionsInto(query, k, filter, SearchOptions{}, scratch)
 }
 
+// ResolveOrdinal resolves an external uint64 docID to its live dense uint32
+// ordinal in O(1), returning (0, false) if absent or tombstoned.
+func (idx *SparseIndex) ResolveOrdinal(docID uint64) (uint32, bool) {
+	if idx == nil {
+		return 0, false
+	}
+	idx.mu.RLock()
+	ord, ok := idx.docIDToInternal[docID]
+	idx.mu.RUnlock()
+	return ord, ok
+}
+
+// WithOrdinalView invokes fn under a shared RLock with read-only views of the
+// index's dense external DocID table and tombstone bitset (nil when no
+// tombstones exist) without copying. Callers must not retain the slices after
+// fn returns.
+func (idx *SparseIndex) WithOrdinalView(fn func(extIDs []uint64, deleted []uint64) error) error {
+	if idx == nil || fn == nil {
+		return nil
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	var del []uint64
+	if idx.deletedCount > 0 {
+		del = idx.deleted
+	}
+	return fn(idx.docIDs, del)
+}
+
+// OrdinalSnapshot returns copies of idx's dense external DocID table and
+// tombstone bitmap under RLock for canonical ordinal-space verification.
+func (idx *SparseIndex) OrdinalSnapshot() (extIDs []uint64, deleted []uint64) {
+	if idx == nil {
+		return nil, nil
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	extIDs = make([]uint64, len(idx.docIDs))
+	copy(extIDs, idx.docIDs)
+	if idx.deletedCount > 0 && len(idx.deleted) > 0 {
+		words := (len(idx.docIDs) + 63) / 64
+		if words > len(idx.deleted) {
+			words = len(idx.deleted)
+		}
+		deleted = make([]uint64, words)
+		copy(deleted, idx.deleted[:words])
+	}
+	return extIDs, deleted
+}
+
 // SearchWithOptionsInto finds the top-k highest inner-product documents matching
 // query using SIMD Windowed Block-Max MaxScore / WAND with configurable
 // Seismic / BMW-alpha pruning options. Warm calls execute with 0 B/op, 0 allocs/op.
 func (idx *SparseIndex) SearchWithOptionsInto(query SparseVec, k int, filter func(docID uint64) bool, opts SearchOptions, scratch *SearchScratch) ([]Hit, error) {
+	return idx.SearchFilterSetWithOptionsInto(query, k, nil, filter, opts, scratch)
+}
+
+// SearchFilterSetInto finds the top-k highest inner-product documents whose
+// dense ordinals are set in fs (or all live documents when fs == nil), pushing
+// fs directly into the 4096-doc window loop and 128-doc block skipper at
+// 0 B/op, 0 allocs/op on warm calls.
+func (idx *SparseIndex) SearchFilterSetInto(query SparseVec, k int, fs *filterset.FilterSet, scratch *SearchScratch) ([]Hit, error) {
+	return idx.SearchFilterSetWithOptionsInto(query, k, fs, nil, SearchOptions{}, scratch)
+}
+
+// SearchFilterSetWithOptionsInto runs Block-Max MaxScore / WAND search pushing
+// fs into the 4096-doc window loop alongside optional legacy filter and opts.
+func (idx *SparseIndex) SearchFilterSetWithOptionsInto(query SparseVec, k int, fs *filterset.FilterSet, filter func(docID uint64) bool, opts SearchOptions, scratch *SearchScratch) ([]Hit, error) {
 	if k < 1 {
 		return nil, ErrInvalidK
 	}
@@ -460,7 +732,7 @@ func (idx *SparseIndex) SearchWithOptionsInto(query SparseVec, k int, filter fun
 
 	scratch.hits = scratch.hits[:0]
 	numDocs := uint32(len(idx.docIDs))
-	if int(numDocs)-idx.deletedCount <= 0 || len(query.Indices) == 0 {
+	if int(numDocs)-idx.deletedCount <= 0 || len(query.Indices) == 0 || (fs != nil && fs.Popcount() == 0) {
 		return scratch.hits, nil
 	}
 
@@ -502,6 +774,7 @@ func (idx *SparseIndex) SearchWithOptionsInto(query SparseVec, k int, filter fun
 		queryHasNeg,
 		totalQMass,
 		k,
+		fs,
 		filter,
 		opts,
 		scratch,
@@ -521,20 +794,21 @@ func searchCursorsInto(
 	queryHasNeg bool,
 	totalQMass float32,
 	k int,
+	fs *filterset.FilterSet,
 	filter func(docID uint64) bool,
 	opts SearchOptions,
 	scratch *SearchScratch,
 ) []Hit {
 	defer scratch.clearSealedRefs()
 	cursors := scratch.cursors
-	if len(cursors) == 0 {
+	if len(cursors) == 0 || (fs != nil && fs.Popcount() == 0) {
 		return scratch.hits
 	}
 
 	// If index or query has negative weights, upper-bound pruning is invalid;
 	// run exact DAAT accumulation with 0 allocs.
 	if hasNegative || queryHasNeg {
-		return searchExactSignedCursors(docIDs, deleted, hasDeleted, quant, k, filter, scratch)
+		return searchExactSignedCursors(docIDs, deleted, hasDeleted, quant, k, fs, filter, scratch)
 	}
 
 	// Optional Seismic-style query term pruning (QueryMassCut / MaxQueryTerms).
@@ -604,6 +878,25 @@ func searchCursorsInto(
 		if wStart == sentinelDoc {
 			break
 		}
+		if fs != nil {
+			// 4096-doc (64-word) window filter check + filter-as-lead-cursor leapfrog:
+			// find the first surviving ordinal >= wStart. If none exists, stop;
+			// if the entire window (or at least one full block) has zero survivors,
+			// advance essential cursors directly to nextSet and leapfrog.
+			nextSet, ok := fs.NextSet(wStart)
+			if !ok || nextSet >= numDocs {
+				break
+			}
+			if nextSet-wStart >= BlockSize {
+				for i := nonEss; i < T; i++ {
+					if cursors[i].curDoc < nextSet {
+						cursors[i].advanceGE(nextSet)
+					}
+				}
+				continue
+			}
+			wStart = nextSet
+		}
 		wEnd := wStart + searchWinSize
 		if wEnd < wStart || wEnd > numDocs {
 			wEnd = numDocs
@@ -649,8 +942,14 @@ func searchCursorsInto(
 				// skipped mass across all T terms <= (1-alpha)*heapRoot.
 				blkSkipEps = (1.0 - alpha) * heap[0].Score / float32(T)
 			}
-			for i := 0; i < T; i++ {
-				cursors[i].scatterWindowFiltered(wStart, wEnd, scores, quant, blkSkipEps)
+			if fs == nil {
+				for i := 0; i < T; i++ {
+					cursors[i].scatterWindowFiltered(wStart, wEnd, scores, quant, blkSkipEps)
+				}
+			} else {
+				for i := 0; i < T; i++ {
+					cursors[i].scatterWindowFilterSet(wStart, wEnd, scores, quant, blkSkipEps, fs)
+				}
 			}
 
 			// Dynamic-threshold SIMD top-K scan over L1-resident scores[0..winLen):
@@ -679,6 +978,9 @@ func searchCursorsInto(
 							}
 							doc := wStart + uint32(base+j)
 							if hasDeleted && (deleted[doc>>6]&(uint64(1)<<(doc&63))) != 0 {
+								continue
+							}
+							if fs != nil && !fs.Has(doc) {
 								continue
 							}
 							if filter != nil && !filter(docIDs[doc]) {
@@ -714,6 +1016,9 @@ func searchCursorsInto(
 				if hasDeleted && (deleted[doc>>6]&(uint64(1)<<(doc&63))) != 0 {
 					continue
 				}
+				if fs != nil && !fs.Has(doc) {
+					continue
+				}
 				if filter != nil && !filter(docIDs[doc]) {
 					continue
 				}
@@ -736,8 +1041,14 @@ func searchCursorsInto(
 			if alpha < 1.0 && pruneThresh > 0 {
 				blkSkipEps = (1.0 - alpha) * heap[0].Score / float32(T)
 			}
-			for i := winNonEss; i < T; i++ {
-				cursors[i].scatterWindowFiltered(wStart, wEnd, scores, quant, blkSkipEps)
+			if fs == nil {
+				for i := winNonEss; i < T; i++ {
+					cursors[i].scatterWindowFiltered(wStart, wEnd, scores, quant, blkSkipEps)
+				}
+			} else {
+				for i := winNonEss; i < T; i++ {
+					cursors[i].scatterWindowFilterSet(wStart, wEnd, scores, quant, blkSkipEps, fs)
+				}
 			}
 
 			essCutoff := pruneThresh - winNonEssMax
@@ -747,6 +1058,9 @@ func searchCursorsInto(
 			for ci := range cands {
 				doc := wStart + cands[ci].off
 				if hasDeleted && (deleted[doc>>6]&(uint64(1)<<(doc&63))) != 0 {
+					continue
+				}
+				if fs != nil && !fs.Has(doc) {
 					continue
 				}
 				if filter != nil && !filter(docIDs[doc]) {
@@ -810,7 +1124,7 @@ func searchCursorsInto(
 
 // searchExactSignedCursors runs exact DAAT accumulation across all matching
 // lists without upper-bound pruning when negative weights are present.
-func searchExactSignedCursors(docIDs []uint64, deleted []uint64, hasDeleted bool, quant Quantization, k int, filter func(docID uint64) bool, scratch *SearchScratch) []Hit {
+func searchExactSignedCursors(docIDs []uint64, deleted []uint64, hasDeleted bool, quant Quantization, k int, fs *filterset.FilterSet, filter func(docID uint64) bool, scratch *SearchScratch) []Hit {
 	cursors := scratch.cursors
 	T := len(cursors)
 	heap := scratch.heap[:0]
@@ -824,6 +1138,18 @@ func searchExactSignedCursors(docIDs []uint64, deleted []uint64, hasDeleted bool
 		}
 		if candDoc == sentinelDoc {
 			break
+		}
+		if fs != nil && !fs.Has(candDoc) {
+			nextSet, ok := fs.NextSet(candDoc)
+			if !ok {
+				break
+			}
+			for i := 0; i < T; i++ {
+				if cursors[i].curDoc < nextSet {
+					cursors[i].advanceGE(nextSet)
+				}
+			}
+			continue
 		}
 		var score float32
 		for i := 0; i < T; i++ {

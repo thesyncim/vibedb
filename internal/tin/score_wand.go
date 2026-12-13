@@ -1,6 +1,10 @@
 package tin
 
-import "math"
+import (
+	"math"
+
+	"github.com/thesyncim/vibedb/internal/filterset"
+)
 
 // BlockMax WAND top-K for all-term ORs.
 //
@@ -68,17 +72,34 @@ func (ix *Index) scoreOrTopK(q Query, topK int, out []Scored) ([]Scored, bool) {
 // scoreOrTopKWithScratch routes an all-term OR through WAND under the index's
 // own corpus statistics, mirroring scoreAndTopK.
 func (ix *Index) scoreOrTopKWithScratch(sc *queryScratch, q Query, topK int, out []Scored) ([]Scored, bool) {
+	return ix.scoreOrTopKFiltered(sc, q, topK, nil, nil, out)
+}
+
+func (ix *Index) scoreOrTopKFiltered(sc *queryScratch, q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored) ([]Scored, bool) {
 	kids := q.Kids
 	if topK <= 0 || len(kids) == 0 || !allTerms(kids) {
 		return out, false
 	}
-	return ix.scoreOrWandTopK(sc, kids, q.boostOf(), topK, out, ix.nDocs,
+	if fs != nil && fs.Popcount() == 0 {
+		return out, true
+	}
+	if fs != nil {
+		if q.boostOf() <= 0 {
+			return out, false
+		}
+		for _, k := range kids {
+			if k.boostOf() < 0 {
+				return out, false
+			}
+		}
+	}
+	return ix.scoreOrWandTopKImpl(sc, kids, q.boostOf(), topK, fs, res, out, ix.nDocs,
 		float64(ix.tokens)/float64(max(ix.nDocs, 1)), func(term uint64) int {
 			if p := ix.postingsOf(term); p != nil {
 				return p.docCount()
 			}
 			return 0
-		})
+		}, fs == nil)
 }
 
 // scoreOrWandTopK appends an all-term OR's best topK hits in rank order,
@@ -87,7 +108,7 @@ func (ix *Index) scoreOrTopKWithScratch(sc *queryScratch, q Query, topK int, out
 // the shared view's document frequency (global for one index).
 func (ix *Index) scoreOrWandTopK(sc *queryScratch, kids []Query, boost float64, topK int, out []Scored,
 	nDocs int, avg float64, df func(term uint64) int) ([]Scored, bool) {
-	return ix.scoreOrWandTopKImpl(sc, kids, boost, topK, out, nDocs, avg, df, true)
+	return ix.scoreOrWandTopKImpl(sc, kids, boost, topK, nil, nil, out, nDocs, avg, df, true)
 }
 
 // scoreOrWandTopKAlways runs Block-Max WAND unconditionally for all-term ORs
@@ -95,13 +116,16 @@ func (ix *Index) scoreOrWandTopK(sc *queryScratch, kids []Query, boost float64, 
 // search so no shard ever declines a valid all-term OR).
 func (ix *Index) scoreOrWandTopKAlways(sc *queryScratch, kids []Query, boost float64, topK int, out []Scored,
 	nDocs int, avg float64, df func(term uint64) int) ([]Scored, bool) {
-	return ix.scoreOrWandTopKImpl(sc, kids, boost, topK, out, nDocs, avg, df, false)
+	return ix.scoreOrWandTopKImpl(sc, kids, boost, topK, nil, nil, out, nDocs, avg, df, false)
 }
 
-func (ix *Index) scoreOrWandTopKImpl(sc *queryScratch, kids []Query, boost float64, topK int, out []Scored,
+func (ix *Index) scoreOrWandTopKImpl(sc *queryScratch, kids []Query, boost float64, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored,
 	nDocs int, avg float64, df func(term uint64) int, gate bool) ([]Scored, bool) {
 	if topK <= 0 || len(kids) == 0 || !allTerms(kids) {
 		return out, false
+	}
+	if fs != nil && fs.Popcount() == 0 {
+		return out, true
 	}
 	total, smallest, present := 0, 0, 0
 	for _, k := range kids {
@@ -201,6 +225,36 @@ func (ix *Index) scoreOrWandTopKImpl(sc *queryScratch, kids []Query, boost float
 			}
 		}
 		if curs[0].doc == pivot {
+			if fs != nil {
+				if res == nil {
+					if !fs.HasUint64(uint64(pivot)) {
+						if uint64(pivot) >= uint64(fs.MaxOrd()) {
+							break
+						}
+						nextSet, ok := fs.NextSet(uint32(pivot) + 1)
+						if !ok {
+							break
+						}
+						target := DocID(nextSet)
+						for k := range curs {
+							if curs[k].doc >= target {
+								break
+							}
+							ix.wandAdvance(sc, &curs[k], target)
+						}
+						continue
+					}
+				} else if !filterAllowsDoc(fs, res, pivot) {
+					i := 0
+					for i < len(curs) && curs[i].doc == pivot {
+						i++
+					}
+					for j := 0; j < i; j++ {
+						ix.wandAdvance(sc, &curs[j], pivot+1)
+					}
+					continue
+				}
+			}
 			// Candidate: every cursor at the pivot contributes its
 			// exact kid score; the document length probes once.
 			dl := float64(sc.docLength(ix, pivot))

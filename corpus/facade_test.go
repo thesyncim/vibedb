@@ -577,8 +577,8 @@ func TestPersistenceCorruptionPartialAndMismatchGuards(t *testing.T) {
 	wgb := graph.NewMemoryBuilder(99)
 	_ = wgb.SetOnClose(func() error { wrongGraphClosed.Add(1); return nil })
 	wrongGraph, _ := wgb.Build()
-	if _, err := corpus.OpenDir(cleanDir, corpus.OpenOptions{Graph: wrongGraph}); !errors.Is(err, corpus.ErrCorruptManifest) {
-		t.Fatalf("OpenDir mismatched graph err = %v, want ErrCorruptManifest", err)
+	if _, err := corpus.OpenDir(cleanDir, corpus.OpenOptions{Graph: wrongGraph}); !errors.Is(err, corpus.ErrInvalidConfig) {
+		t.Fatalf("OpenDir mismatched graph err = %v, want ErrInvalidConfig", err)
 	}
 	if wrongGraphClosed.Load() != 0 {
 		t.Fatal("OpenDir must not close caller's Graph on error")

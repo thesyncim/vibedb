@@ -1,5 +1,7 @@
 package hnsw
 
+import "github.com/thesyncim/vibedb/internal/filterset"
+
 // acquireScratch retrieves a reusable SearchScratch via a 1-slot lock-free
 // atomic cache (immune to GC clearing) with sync.Pool overflow for concurrent readers.
 func (idx *Index) acquireScratch(numNodes int) *SearchScratch {
@@ -50,7 +52,7 @@ func (idx *Index) SearchFiltered(query []float32, k, ef int, filter func(docID u
 // When cap(dst) >= k on a warm index and filter does not escape, SearchFilteredInto
 // executes with 0 B/op, 0 allocs/op.
 func (idx *Index) SearchFilteredInto(query []float32, k, ef int, filter func(docID uint64) bool, dst []SearchResult) ([]SearchResult, error) {
-	return idx.searchFilteredCore(query, k, ef, filter, nil, false, dst)
+	return idx.searchFilteredCore(query, k, ef, nil, filter, nil, false, dst)
 }
 
 // SearchFilteredWithScratch finds up to k approximate nearest neighbors matching
@@ -58,7 +60,7 @@ func (idx *Index) SearchFilteredInto(query []float32, k, ef int, filter func(doc
 // Using a caller-owned SearchScratch eliminates cross-goroutine pool contention
 // and runs with 0 B/op, 0 allocs/op once warmed.
 func (idx *Index) SearchFilteredWithScratch(query []float32, k, ef int, filter func(docID uint64) bool, scratch *SearchScratch, dst []SearchResult) ([]SearchResult, error) {
-	return idx.searchFilteredCore(query, k, ef, filter, scratch, false, dst)
+	return idx.searchFilteredCore(query, k, ef, nil, filter, scratch, false, dst)
 }
 
 // SearchCoarseFilteredWithScratch runs quantized HNSW graph traversal without
@@ -66,7 +68,7 @@ func (idx *Index) SearchFilteredWithScratch(query []float32, k, ef int, filter f
 // scatter-gather reranking where exact float32 scoring runs only on global winners.
 // For QuantNone indexes, behaves identically to SearchFilteredWithScratch.
 func (idx *Index) SearchCoarseFilteredWithScratch(query []float32, k, ef int, filter func(docID uint64) bool, scratch *SearchScratch, dst []SearchResult) ([]SearchResult, error) {
-	return idx.searchFilteredCore(query, k, ef, filter, scratch, true, dst)
+	return idx.searchFilteredCore(query, k, ef, nil, filter, scratch, true, dst)
 }
 
 // ScoreExactBatchWithScratch computes exact distances (using float32 when
@@ -130,7 +132,7 @@ func (idx *Index) ScoreExactBatchWithScratch(query []float32, docIDs []uint64, s
 	return nil
 }
 
-func (idx *Index) searchFilteredCore(query []float32, k, ef int, filter func(docID uint64) bool, scratch *SearchScratch, coarse bool, dst []SearchResult) ([]SearchResult, error) {
+func (idx *Index) searchFilteredCore(query []float32, k, ef int, fs *filterset.FilterSet, filter func(docID uint64) bool, scratch *SearchScratch, coarse bool, dst []SearchResult) ([]SearchResult, error) {
 	if k < 1 {
 		return nil, ErrInvalidK
 	}
@@ -143,10 +145,39 @@ func (idx *Index) searchFilteredCore(query []float32, k, ef int, filter func(doc
 
 	dst = dst[:0]
 	live := idx.store.count - idx.deletedCount
-	if live <= 0 || idx.entryPoint < 0 {
+	if live <= 0 || idx.entryPoint < 0 || (fs != nil && fs.Popcount() == 0) {
 		return dst, nil
 	}
 
+	s := scratch
+	if s == nil {
+		s = idx.acquireScratch(idx.store.count)
+		defer idx.releaseScratch(s)
+	} else {
+		s.ensureQueryBuffers(idx.dim, idx.cfg.Quantization)
+	}
+
+	top, outN := idx.runSearchCoreLocked(query, k, ef, fs, filter, coarse, s)
+	if outN == 0 {
+		return dst, nil
+	}
+	if cap(dst) < outN {
+		dst = make([]SearchResult, outN)
+	} else {
+		dst = dst[:outN]
+	}
+	docIDs := idx.docIDs
+	for i := 0; i < outN; i++ {
+		dst[i] = SearchResult{
+			ID:       docIDs[top[i].id],
+			Distance: idx.store.finalizeDistance(top[i].dist),
+		}
+	}
+	sortResults(dst)
+	return dst, nil
+}
+
+func (idx *Index) runSearchCoreLocked(query []float32, k, ef int, fs *filterset.FilterSet, filter func(docID uint64) bool, coarse bool, s *SearchScratch) ([]candidate, int) {
 	if ef <= 0 {
 		ef = idx.cfg.EfSearch
 	}
@@ -188,14 +219,6 @@ func (idx *Index) searchFilteredCore(query []float32, k, ef int, filter func(doc
 		if ef < rerankK {
 			ef = rerankK
 		}
-	}
-
-	s := scratch
-	if s == nil {
-		s = idx.acquireScratch(idx.store.count)
-		defer idx.releaseScratch(s)
-	} else {
-		s.ensureQueryBuffers(idx.dim, quant)
 	}
 
 	// Prepare query representation in scratch buffers (0 allocs).
@@ -245,20 +268,20 @@ func (idx *Index) searchFilteredCore(query []float32, k, ef int, filter func(doc
 	}
 
 	// Phase 2: Base layer (layer 0) beam search.
-	if filter == nil && idx.deletedCount == 0 {
+	if fs == nil && filter == nil && idx.deletedCount == 0 {
 		idx.searchLayer0Fast(&q, currObj, currDist, ef, s)
 	} else {
 		resCap := rerankK
 		if resCap < k {
 			resCap = k
 		}
-		idx.searchLayer0Filtered(&q, currObj, currDist, ef, resCap, filter, s)
+		idx.searchLayer0Filtered(&q, currObj, currDist, ef, resCap, fs, filter, s)
 	}
 
 	items := s.results.items
 	n := len(items)
 	if n == 0 {
-		return dst, nil
+		return nil, 0
 	}
 
 	// Phase 3: Rerank top rerankK quantized candidates using exact float32 (if kept)
@@ -296,15 +319,7 @@ func (idx *Index) searchFilteredCore(query []float32, k, ef int, filter func(doc
 		if outN > k {
 			outN = k
 		}
-		docIDs := idx.docIDs
-		for i := 0; i < outN; i++ {
-			dst = append(dst, SearchResult{
-				ID:       docIDs[top[i].id],
-				Distance: idx.store.finalizeDistance(top[i].dist),
-			})
-		}
-		sortResults(dst)
-		return dst, nil
+		return top[:outN], outN
 	}
 
 	// Standard path: shrink max-heap down to top k, then extract sorted ascending.
@@ -312,21 +327,15 @@ func (idx *Index) searchFilteredCore(query []float32, k, ef int, filter func(doc
 		s.results.pop()
 	}
 	outN := s.results.len()
-	if cap(dst) < outN {
-		dst = make([]SearchResult, outN)
+	if cap(s.rerankBuf) < outN {
+		s.rerankBuf = make([]candidate, outN)
 	} else {
-		dst = dst[:outN]
+		s.rerankBuf = s.rerankBuf[:outN]
 	}
-	docIDs := idx.docIDs
 	for i := outN - 1; i >= 0; i-- {
-		c := s.results.pop()
-		dst[i] = SearchResult{
-			ID:       docIDs[c.id],
-			Distance: idx.store.finalizeDistance(c.dist),
-		}
+		s.rerankBuf[i] = s.results.pop()
 	}
-	sortResults(dst)
-	return dst, nil
+	return s.rerankBuf[:outN], outN
 }
 
 // greedyDescentLayer walks greedily on layer lc (>= 1) until reaching a local minimum.
@@ -403,7 +412,7 @@ func (idx *Index) searchLayer0Fast(q *searchQuery, ep uint32, epDist float32, ef
 // Maintaining a separate overall navigation beam (width ef) alongside the
 // matching-result heap (capacity resCap) prevents premature local-minima
 // termination while avoiding full-graph scans on moderately selective filters.
-func (idx *Index) searchLayer0Filtered(q *searchQuery, ep uint32, epDist float32, ef, resCap int, filter func(docID uint64) bool, s *SearchScratch) {
+func (idx *Index) searchLayer0Filtered(q *searchQuery, ep uint32, epDist float32, ef, resCap int, fs *filterset.FilterSet, filter func(docID uint64) bool, s *SearchScratch) {
 	gen := s.nextVisitGen(idx.store.count)
 	visited := s.visited
 	cands := &s.candidates
@@ -424,7 +433,7 @@ func (idx *Index) searchLayer0Filtered(q *searchQuery, ep uint32, epDist float32
 	cands.push(ep, epDist)
 	beam.push(ep, epDist)
 	epLive := !hasDeleted || (deleted[ep>>6]&(uint64(1)<<(ep&63))) == 0
-	if epLive && (filter == nil || filter(docIDs[ep])) {
+	if epLive && (fs == nil || fs.Has(ep)) && (filter == nil || filter(docIDs[ep])) {
 		res.push(ep, epDist)
 	}
 
@@ -463,7 +472,7 @@ func (idx *Index) searchLayer0Filtered(q *searchQuery, ep uint32, epDist float32
 				cands.push(nb, d)
 				if needMoreRes || betterRes {
 					nbLive := !hasDeleted || (deleted[nb>>6]&(uint64(1)<<(nb&63))) == 0
-					if nbLive && (filter == nil || filter(docIDs[nb])) {
+					if nbLive && (fs == nil || fs.Has(nb)) && (filter == nil || filter(docIDs[nb])) {
 						if res.len() < resCap {
 							res.push(nb, d)
 						} else {

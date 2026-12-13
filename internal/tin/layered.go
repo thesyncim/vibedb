@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+
+	"github.com/thesyncim/vibedb/internal/filterset"
 )
 
 // Layered full-text view: an immutable on-disk base, a tombstone set over
@@ -124,6 +126,56 @@ func (l *Layered) DeadDocs() int { return l.deadDocs }
 func (l *Layered) Docs() int {
 	n, _ := l.corpus()
 	return n
+}
+
+// AppendLiveDocIDs appends all live document IDs in l (live base + delta) in
+// ascending order to dst.
+func (l *Layered) AppendLiveDocIDs(dst []DocID) []DocID {
+	if l == nil {
+		return dst
+	}
+	mark := len(dst)
+	if l.base != nil {
+		dead := l.liveDead()
+		for i := range l.base.lenVals {
+			id := l.base.docAt(i)
+			if !dead.Has(id) {
+				dst = append(dst, id)
+			}
+		}
+	}
+	if l.delta != nil && l.delta.nDocs > 0 {
+		var deltaIDs []DocID
+		deltaIDs = l.delta.AppendLiveDocIDs(deltaIDs)
+		dst = mergeDocsTail(dst, mark, deltaIDs)
+	}
+	return dst
+}
+
+// ForEachLiveDocID streams every live document ID in l (live base + delta) to
+// fn without allocating an intermediate slice, stopping early if fn returns false.
+func (l *Layered) ForEachLiveDocID(fn func(DocID) bool) {
+	if l == nil || fn == nil {
+		return
+	}
+	if l.base != nil {
+		dead := l.liveDead()
+		for i := range l.base.lenVals {
+			id := l.base.docAt(i)
+			if !dead.Has(id) {
+				if !fn(id) {
+					return
+				}
+			}
+		}
+	}
+	if l.delta != nil && l.delta.nDocs > 0 {
+		for id := range l.delta.docs {
+			if !fn(id) {
+				return
+			}
+		}
+	}
 }
 
 // HasBaseDoc reports whether the base layer holds a document under ord.
@@ -814,8 +866,25 @@ func (l *Layered) RefreshScoreStats(q Query, st *ScoreStats, scratch *SealedRead
 // the combined statistics and merge exactly; every other shape runs the
 // generic evaluator over the layered source.
 func (l *Layered) Score(q Query, topK int, scratch *SealedReadScratch, out []Scored) ([]Scored, StreamStats, error) {
+	return l.ScoreFilteredWithResolver(q, topK, nil, nil, scratch, out)
+}
+
+// ScoreFiltered appends q's BM25 ranking over the live view restricted to
+// ordinals set in fs (nil means unfiltered), pruning dead and filtered-out
+// ordinals before BM25 scoring and heap insertion with 0 allocs/op warm.
+func (l *Layered) ScoreFiltered(q Query, topK int, fs *filterset.FilterSet, scratch *SealedReadScratch, out []Scored) ([]Scored, StreamStats, error) {
+	return l.ScoreFilteredWithResolver(q, topK, fs, nil, scratch, out)
+}
+
+// ScoreFilteredWithResolver appends q's BM25 ranking over the live view
+// restricted to documents permitted by (fs, res). When res == nil, uint64(DocID)
+// is tested directly as the FilterSet ordinal (identity mode).
+func (l *Layered) ScoreFilteredWithResolver(q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver, scratch *SealedReadScratch, out []Scored) ([]Scored, StreamStats, error) {
+	if fs != nil && fs.Popcount() == 0 {
+		return out, StreamStats{}, nil
+	}
 	if l.plain() {
-		return l.base.Score(q, topK, scratch, out)
+		return l.base.ScoreFilteredWithResolver(q, topK, fs, res, scratch, out)
 	}
 	rs, pooled := borrowScratch(scratch)
 	defer releaseScratch(rs, pooled)
@@ -827,15 +896,15 @@ func (l *Layered) Score(q Query, topK int, scratch *SealedReadScratch, out []Sco
 	if topK > 0 {
 		switch q.Op {
 		case OpTerm:
-			out, kst, kerr = ls.topKTerm(q, topK, out)
+			out, kst, kerr = ls.topKTerm(q, topK, fs, res, out)
 			handled = true
 		case OpOr, OpAnd:
 			if len(q.Kids) > 0 && allTerms(q.Kids) {
-				out, kst, kerr = ls.topKTerms(q, topK, out)
+				out, kst, kerr = ls.topKTerms(q, topK, fs, res, out)
 				handled = true
 			}
 		case OpPhrase:
-			out, kst, kerr = ls.topKPhrase(q, topK, out)
+			out, kst, kerr = ls.topKPhrase(q, topK, fs, res, out)
 			handled = true
 		}
 	}
@@ -843,7 +912,8 @@ func (l *Layered) Score(q Query, topK int, scratch *SealedReadScratch, out []Sco
 		qs := &rs.qs
 		qs.scratchS = qs.scratchS[:0]
 		scoreIntoWithScratch(ls, qs, q, &qs.scratchS)
-		out = append(out, topKScored(qs.scratchS, topK)...)
+		filtered := filterScoredByFilterSet(qs.scratchS, fs, res)
+		out = append(out, topKScored(filtered, topK)...)
 		qs.scratchS = qs.scratchS[:0]
 	}
 	stats, err := rs.unbindLayered()
@@ -860,19 +930,33 @@ func (l *Layered) Score(q Query, topK int, scratch *SealedReadScratch, out []Sco
 	return out, stats, nil
 }
 
+// ScoreFilteredInto implements hybrid.TextSearcher directly on *Layered with
+// zero wrapper allocations.
+func (l *Layered) ScoreFilteredInto(q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver, scratch *SealedReadScratch, out []Scored) ([]Scored, error) {
+	scored, _, err := l.ScoreFilteredWithResolver(q, topK, fs, res, scratch, out)
+	return scored, err
+}
+
+// ParseNaturalQuery builds a BM25 OR query from free-text input using the
+// default analyzer (matching SealedReader, which always uses AnalyzerDefault).
+func (l *Layered) ParseNaturalQuery(text string) Query {
+	return parseNaturalDefault(text)
+}
+
 // deltaTopK appends the delta layer's top-K for q under the pinned
 // statistics, rank ordered, into the layered scratch.
-func (s *layeredSource) deltaTopK(q Query, topK int) []Scored {
+func (s *layeredSource) deltaTopK(q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver) []Scored {
 	lay := &s.rs.lay
 	lay.scored = lay.scored[:0]
-	if s.l.delta == nil || s.l.delta.nDocs == 0 {
+	if s.l.delta == nil || s.l.delta.nDocs == 0 || (fs != nil && fs.Popcount() == 0) {
 		return lay.scored
 	}
 	scoreIntoWithScratch(&lay.delta, &s.rs.qs, q, &lay.scored)
-	return topKScored(lay.scored, topK)
+	filtered := filterScoredByFilterSet(lay.scored, fs, res)
+	return topKScored(filtered, topK)
 }
 
-func (s *layeredSource) topKTerm(q Query, topK int, out []Scored) ([]Scored, StreamStats, error) {
+func (s *layeredSource) topKTerm(q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored) ([]Scored, StreamStats, error) {
 	var st StreamStats
 	nDocs, tokens := s.l.corpus()
 	if nDocs == 0 {
@@ -884,16 +968,16 @@ func (s *layeredSource) topKTerm(q Query, topK int, out []Scored) ([]Scored, Str
 	}
 	mark := len(out)
 	out, st, err := s.l.base.topKTermStats(q.Term, idf(nDocs, df), float64(tokens)/float64(nDocs),
-		q.boostOf(), topK, s.base.dead, s.rs, out)
+		q.boostOf(), topK, s.base.dead, fs, res, s.rs, out)
 	if err != nil {
 		return out[:mark], st, err
 	}
-	return s.rs.lay.mergeTopK(out, mark, s.deltaTopK(q, topK), topK), st, nil
+	return s.rs.lay.mergeTopK(out, mark, s.deltaTopK(q, topK, fs, res), topK), st, nil
 }
 
 // topKTerms serves all-term ORs (Block-Max WAND) and ANDs: one live
 // frequency per kid, staged before the base kernel runs.
-func (s *layeredSource) topKTerms(q Query, topK int, out []Scored) ([]Scored, StreamStats, error) {
+func (s *layeredSource) topKTerms(q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored) ([]Scored, StreamStats, error) {
 	var st StreamStats
 	nDocs, tokens := s.l.corpus()
 	if nDocs == 0 {
@@ -912,19 +996,19 @@ func (s *layeredSource) topKTerms(q Query, topK int, out []Scored) ([]Scored, St
 	mark := len(out)
 	var err error
 	if q.Op == OpOr {
-		out, st, err = s.l.base.topKOrWAND(q.Kids, q.boostOf(), topK, nDocs, avg, dfs, s.base.dead, rs, out)
+		out, st, err = s.l.base.topKOrWAND(q.Kids, q.boostOf(), topK, nDocs, avg, dfs, s.base.dead, fs, res, rs, out)
 	} else {
-		out, st, err = s.l.base.topKAnd(q.Kids, q.boostOf(), topK, nDocs, avg, dfs, s.base.dead, rs, out)
+		out, st, err = s.l.base.topKAnd(q.Kids, q.boostOf(), topK, nDocs, avg, dfs, s.base.dead, fs, res, rs, out)
 	}
 	if err != nil {
 		return out[:mark], st, err
 	}
-	return rs.lay.mergeTopK(out, mark, s.deltaTopK(q, topK), topK), st, nil
+	return rs.lay.mergeTopK(out, mark, s.deltaTopK(q, topK, fs, res), topK), st, nil
 }
 
 // topKPhrase counts both layers' live matches before scoring either: the
 // phrase idf is over the combined match count.
-func (s *layeredSource) topKPhrase(q Query, topK int, out []Scored) ([]Scored, StreamStats, error) {
+func (s *layeredSource) topKPhrase(q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored) ([]Scored, StreamStats, error) {
 	var st StreamStats
 	nDocs, tokens := s.l.corpus()
 	if len(q.Phrase) == 0 || nDocs == 0 {
@@ -950,21 +1034,44 @@ func (s *layeredSource) topKPhrase(q Query, topK int, out []Scored) ([]Scored, S
 		md, tfd, dld = d.phraseCounts(&rs.qs, q.Phrase, q.Slop, md, tfd, dld)
 	}
 	lay.docs, lay.tf, lay.dl = md[:0], tfd[:0], dld[:0]
-	if len(mb)+len(md) == 0 {
+	totalMatched := len(mb) + len(md)
+	if totalMatched == 0 {
 		return out, st, nil
 	}
-	idfV, avg, boost := idf(nDocs, len(mb)+len(md)), float64(tokens)/float64(nDocs), q.boostOf()
+	idfV, avg, boost := idf(nDocs, totalMatched), float64(tokens)/float64(nDocs), q.boostOf()
 	h := rs.heap[:0]
-	scores := bm25Scores(idfV, avg, boost, tfb, dlb, rs.sc[:0])
-	for i, doc := range mb {
-		h = append(h, Scored{Doc: doc, Score: scores[i]})
+	if fs != nil {
+		w := 0
+		for i, doc := range mb {
+			if filterAllowsDoc(fs, res, doc) {
+				mb[w], tfb[w], dlb[w] = doc, tfb[i], dlb[i]
+				w++
+			}
+		}
+		mb, tfb, dlb = mb[:w], tfb[:w], dlb[:w]
+		w = 0
+		for i, doc := range md {
+			if filterAllowsDoc(fs, res, doc) {
+				md[w], tfd[w], dld[w] = doc, tfd[i], dld[i]
+				w++
+			}
+		}
+		md, tfd, dld = md[:w], tfd[:w], dld[:w]
 	}
-	rs.sc = scores[:0]
-	scores = bm25Scores(idfV, avg, boost, tfd, dld, lay.sc[:0])
-	for i, doc := range md {
-		h = append(h, Scored{Doc: doc, Score: scores[i]})
+	if len(mb) > 0 {
+		scores := bm25Scores(idfV, avg, boost, tfb, dlb, rs.sc[:0])
+		for i, doc := range mb {
+			h = append(h, Scored{Doc: doc, Score: scores[i]})
+		}
+		rs.sc = scores[:0]
 	}
-	lay.sc = scores[:0]
+	if len(md) > 0 {
+		scores := bm25Scores(idfV, avg, boost, tfd, dld, lay.sc[:0])
+		for i, doc := range md {
+			h = append(h, Scored{Doc: doc, Score: scores[i]})
+		}
+		lay.sc = scores[:0]
+	}
 	h = topKScored(h, topK)
 	rs.heap = h[:0]
 	return append(out, h...), st, nil

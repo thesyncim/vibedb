@@ -1,5 +1,7 @@
 package tin
 
+import "github.com/thesyncim/vibedb/internal/filterset"
+
 // Single-term top-K scoring with block-max skipping.
 //
 // Score's old pipeline stages every hit (scoreTerm gathers tf/dl arrays,
@@ -34,16 +36,23 @@ package tin
 // term, empty index, or topK outside 1..nHits-1, which the old pipeline
 // serves directly).
 func (ix *Index) scoreSingleTopK(sc *queryScratch, term uint64, boost float64, topK int, out []Scored) ([]Scored, bool) {
+	return ix.scoreSingleTopKFiltered(sc, term, boost, topK, nil, nil, out)
+}
+
+func (ix *Index) scoreSingleTopKFiltered(sc *queryScratch, term uint64, boost float64, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored) ([]Scored, bool) {
 	p := ix.postingsOf(term)
 	if p == nil || ix.nDocs == 0 {
 		return out, false
 	}
+	if fs != nil && fs.Popcount() == 0 {
+		return out, true
+	}
 	n := p.docCount()
-	if topK <= 0 || topK >= n {
+	if topK <= 0 || (fs == nil && topK >= n) {
 		return out, false
 	}
-	return ix.scoreSingleTopKCore(sc, p, ix.nDocs, float64(ix.tokens)/float64(ix.nDocs), n,
-		boost, topK, out)
+	return ix.scoreSingleTopKCoreFiltered(sc, p, ix.nDocs, float64(ix.tokens)/float64(ix.nDocs), n,
+		boost, topK, fs, res, out)
 }
 
 // scoreSingleTopKCore scores one term's list into a sorted top-K run with
@@ -54,15 +63,20 @@ func (ix *Index) scoreSingleTopK(sc *queryScratch, term uint64, boost float64, t
 // needs a nonempty heap once full.
 func (ix *Index) scoreSingleTopKCore(sc *queryScratch, p *postings, nDocs int, avg float64, df int,
 	boost float64, topK int, out []Scored) ([]Scored, bool) {
-	if p == nil || nDocs == 0 {
+	return ix.scoreSingleTopKCoreFiltered(sc, p, nDocs, avg, df, boost, topK, nil, nil, out)
+}
+
+func (ix *Index) scoreSingleTopKCoreFiltered(sc *queryScratch, p *postings, nDocs int, avg float64, df int,
+	boost float64, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored) ([]Scored, bool) {
+	if p == nil || nDocs == 0 || (fs != nil && fs.Popcount() == 0) {
 		return out, true
 	}
 	idfV := idf(nDocs, df)
 	h := sc.topHeap[:0]
 	if p.sealed == nil {
-		h = ix.scoreOpenTopK(sc, p, idfV, avg, boost, topK, h)
+		h = ix.scoreOpenTopK(sc, p, idfV, avg, boost, topK, fs, res, h)
 	} else {
-		h = ix.scoreSealedTopK(sc, p.sealed, idfV, avg, boost, topK, h)
+		h = ix.scoreSealedTopK(sc, p.sealed, idfV, avg, boost, topK, fs, res, h)
 	}
 	sc.topHeap = h[:0]
 	sortScored(h)
@@ -139,7 +153,7 @@ func heapPush(h []Scored, k int, c Scored) []Scored {
 
 // scoreSealedTopK scores one sealed term into the heap, skipping blocks
 // whose exact (maxTF, minDocLen) bound already proves them threshold-cold.
-func (ix *Index) scoreSealedTopK(qsc *queryScratch, s *sealedPostings, idfV, avg, boost float64, topK int, h []Scored) []Scored {
+func (ix *Index) scoreSealedTopK(qsc *queryScratch, s *sealedPostings, idfV, avg, boost float64, topK int, fs *filterset.FilterSet, res OrdinalResolver, h []Scored) []Scored {
 	skip := boost >= 0
 	tf := qsc.scoreTF[:0]
 	dl := qsc.scoreDL[:0]
@@ -154,6 +168,19 @@ func (ix *Index) scoreSealedTopK(qsc *queryScratch, s *sealedPostings, idfV, avg
 	for b := range s.blk {
 		bl := &s.blk[b]
 		rows := int(bl.rows)
+		if fs != nil && res == nil {
+			maxOrd := uint64(fs.MaxOrd())
+			if s.first[b] >= maxOrd {
+				break
+			}
+			hi := maxOrd
+			if b+1 < len(s.blk) && s.first[b+1] < hi {
+				hi = s.first[b+1]
+			}
+			if !fs.AnyInRange(uint32(s.first[b]), uint32(hi)) {
+				continue
+			}
+		}
 		// Use exact per-block (maxTF, minDocLen) recorded at seal time.
 		minLen := bl.minDocLen
 		if minLen == 0 {
@@ -163,17 +190,15 @@ func (ix *Index) scoreSealedTopK(qsc *queryScratch, s *sealedPostings, idfV, avg
 			blockSkippable(idfV, avg, boost, float64(bl.maxTF), minLen, h[0].Score) {
 			continue
 		}
-		base := len(ids)
-		ids = extendN(ids, rows)
+		ids = extendN(ids[:0], rows)
 		tf = extendN(tf[:0], rows)
-		dl = extendN(dl[:0], rows)
 		if bl.idW == 0 {
-			fillContigDocIDs(DocID(s.first[b]), ids[base:base+rows])
+			fillContigDocIDs(DocID(s.first[b]), ids)
 		} else {
 			if rows > 1 {
 				unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
 			}
-			prefixSumDocIDsPlus1(DocID(s.first[b]), deltas[:rows-1], ids[base:base+rows])
+			prefixSumDocIDsPlus1(DocID(s.first[b]), deltas[:rows-1], ids)
 		}
 		if bl.cntW == 0 {
 			fillOnesF64(tf)
@@ -181,7 +206,34 @@ func (ix *Index) scoreSealedTopK(qsc *queryScratch, s *sealedPostings, idfV, avg
 			unpackBlock(s.cnts, bl.cntOff, bl.cntW, rows, cnts[:rows])
 			u32ToF64Plus1(cnts[:rows], tf)
 		}
-		for k, id := range ids[base : base+rows] {
+		if fs != nil {
+			w := 0
+			if res == nil {
+				for k := 0; k < rows; k++ {
+					if id := ids[k]; fs.HasUint64(uint64(id)) {
+						ids[w] = id
+						tf[w] = tf[k]
+						w++
+					}
+				}
+			} else {
+				for k := 0; k < rows; k++ {
+					if id := ids[k]; filterAllowsDoc(fs, res, id) {
+						ids[w] = id
+						tf[w] = tf[k]
+						w++
+					}
+				}
+			}
+			if w == 0 {
+				continue
+			}
+			ids = ids[:w]
+			tf = tf[:w]
+			rows = w
+		}
+		dl = extendN(dl[:0], rows)
+		for k, id := range ids {
 			key := uint32(uint64(id) >> 32)
 			slot := uint64(id) & 0xffffffff
 			if lok && key == lkey {
@@ -197,7 +249,7 @@ func (ix *Index) scoreSealedTopK(qsc *queryScratch, s *sealedPostings, idfV, avg
 			lbase = qsc.lenCacheBase
 		}
 		sc = bm25Scores(idfV, avg, boost, tf, dl, sc[:0])
-		for i, id := range ids[base:] {
+		for i, id := range ids {
 			// heapPush re-checks this first; skipping the call for
 			// rejected rows keeps the hot loop call-free.
 			c := Scored{Doc: id, Score: sc[i]}
@@ -206,7 +258,7 @@ func (ix *Index) scoreSealedTopK(qsc *queryScratch, s *sealedPostings, idfV, avg
 			}
 		}
 	}
-	qsc.decIDs = ids
+	qsc.decIDs = ids[:0]
 	qsc.scoreTF, qsc.scoreDL, qsc.scoreOut = tf[:0], dl[:0], sc[:0]
 	return h
 }
@@ -214,7 +266,7 @@ func (ix *Index) scoreSealedTopK(qsc *queryScratch, s *sealedPostings, idfV, avg
 // scoreOpenTopK scores one open term into the heap, tracking each 128-row
 // chunk's peak frequency while filling and skipping threshold-cold chunks
 // before touching lengths or the kernel.
-func (ix *Index) scoreOpenTopK(qsc *queryScratch, p *postings, idfV, avg, boost float64, topK int, h []Scored) []Scored {
+func (ix *Index) scoreOpenTopK(qsc *queryScratch, p *postings, idfV, avg, boost float64, topK int, fs *filterset.FilterSet, res OrdinalResolver, h []Scored) []Scored {
 	skip := boost >= 0
 	tf := qsc.scoreTF[:0]
 	dl := qsc.scoreDL[:0]
@@ -230,40 +282,66 @@ func (ix *Index) scoreOpenTopK(qsc *queryScratch, p *postings, idfV, avg, boost 
 		if end > n {
 			end = n
 		}
+		if fs != nil && res == nil {
+			maxOrd := uint64(fs.MaxOrd())
+			first := uint64(p.ids[base])
+			if first >= maxOrd {
+				break
+			}
+			last := uint64(p.ids[end-1])
+			hi := maxOrd
+			if last < maxOrd {
+				hi = last + 1
+			}
+			if !fs.AnyInRange(uint32(first), uint32(hi)) {
+				continue
+			}
+		}
 		rows := end - base
 		maxF := uint32(0)
 		// Stores by index into one bulk extension per chunk: the
 		// fill loop carries no append bounds checks.
 		tf = extendN(tf[:0], rows)
 		dl = extendN(dl[:0], rows)
+		w := 0
 		for i := 0; i < rows; i++ {
 			id := p.ids[base+i]
+			if fs != nil && !filterAllowsDoc(fs, res, id) {
+				continue
+			}
 			f := p.off[base+i+1] - p.off[base+i]
-			tf[i] = float64(f)
+			tf[w] = float64(f)
 			if f > maxF {
 				maxF = f
 			}
-			ids[i] = id
+			ids[w] = id
 			key := uint32(uint64(id) >> 32)
 			slot := uint64(id) & 0xffffffff
 			if lok && key == lkey {
 				if d := slot - lbase; d < uint64(len(larr)) {
-					dl[i] = float64(larr[d])
+					dl[w] = float64(larr[d])
+					w++
 					continue
 				}
 			}
-			dl[i] = float64(qsc.docLength(ix, id))
+			dl[w] = float64(qsc.docLength(ix, id))
 			lok = qsc.lenCacheOK
 			lkey = qsc.lenCacheKey
 			larr = qsc.lenCacheArr
 			lbase = qsc.lenCacheBase
+			w++
 		}
+		if w == 0 {
+			continue
+		}
+		tf = tf[:w]
+		dl = dl[:w]
 		if skip && len(h) == topK &&
 			blockSkippable(idfV, avg, boost, float64(maxF), ix.minDocLen, h[0].Score) {
 			continue
 		}
 		sc = bm25Scores(idfV, avg, boost, tf, dl, sc[:0])
-		for i := 0; i < rows; i++ {
+		for i := 0; i < w; i++ {
 			// heapPush re-checks this first; skipping the call for
 			// rejected rows keeps the hot loop call-free.
 			c := Scored{Doc: ids[i], Score: sc[i]}
