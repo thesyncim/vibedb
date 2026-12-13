@@ -925,7 +925,7 @@ func defaultApplyOptions(kr distribution.KeyRange) sqldriver.ReplicatedApplyOpti
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format:        sqldriver.ReplicatedPlacementProfileFormat,
-			ShardKey:      "/id",
+			ShardKeys:     []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         kr,
@@ -1596,7 +1596,7 @@ func (c *Cluster) buildCatalogSnapshotLocked() (*gateway.Snapshot, error) {
 		profiles = append(profiles, gateway.ReplicatedTableProfile{
 			Table:               spec.name,
 			Relation:            1,
-			PrimaryKey:          "/id",
+			PrimaryKeys:         []string{"/id"},
 			SchemaGeneration:    auth0.SchemaGeneration,
 			LogicalSchemaDigest: spec.logicalSchema,
 			MaxKeyBytes:         256,

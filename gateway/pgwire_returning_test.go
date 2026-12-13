@@ -135,16 +135,16 @@ func TestPostgresStandaloneReturningWithUniqueGlobalIndex(t *testing.T) {
 	usersProf := baseProf
 	usersProf.Table = "users"
 	usersProf.Relation = 1
-	usersProf.PrimaryKey = "/id"
+	usersProf.PrimaryKeys = []string{"/id"}
 	idxProf := baseProf
 	idxProf.Table = "users_email"
 	idxProf.Relation = 2
-	idxProf.PrimaryKey = "/email"
+	idxProf.PrimaryKeys = []string{"/email"}
 
 	indexes := []IndexDescriptor{{
 		IndexID: 1, Incarnation: 1, Table: "users", Name: "users_email_key",
 		Relation: "users_email", Paths: []string{"/email"},
-		LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+		LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
 		Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
 	}}
 	decls := []ReplicatedTableDeclaration{

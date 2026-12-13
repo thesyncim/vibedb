@@ -79,7 +79,7 @@ func TestCombineProcessManifestsRejectsInputAndAggregateAboveServingBound(t *tes
 	}
 }
 
-const processBundleTestSplitControl = `{"journal_path":"split","max_records":4096,"max_file_bytes":67108864,"grants":[],"child_registry":{"max_operations":8,"table":"docs","apply":{"shard_key":"/id"}}}`
+const processBundleTestSplitControl = `{"journal_path":"split","max_records":4096,"max_file_bytes":67108864,"grants":[],"child_registry":{"max_operations":8,"table":"docs","apply":{"shard_keys":["/id"]}}}`
 
 func processBundleTestManifest() []byte {
 	return []byte(`{"wal":{},"sql":{},"route":{},"listeners":{"peer":"one"},"tls":{},"authorization_policy":"policy","replica_control":{},"split_control":` + processBundleTestSplitControl + `,"members":[]}`)
@@ -111,7 +111,8 @@ func TestCombineProcessManifestsPreservesDistinctGroupTemplatesAndOneGlobalBound
 		group, _ := groups.Index(index)
 		registry, found := group.Get("child_registry")
 		apply, _ := registry.Get("apply")
-		pointer, _ := apply.Get("shard_key")
+		pointers, _ := apply.Get("shard_keys")
+		pointer, _ := pointers.Index(0)
 		if actual, ok := pointer.Text(); !found || !ok || actual != key {
 			t.Fatalf("group %d key=%q want=%q", index, actual, key)
 		}
@@ -123,7 +124,7 @@ func TestCombineProcessManifestsRejectsInvalidSplitControl(t *testing.T) {
 	for _, replacement := range []string{
 		`{}`, `{"max_operations":0}`, `{"max_operations":-1}`, `{"max_operations":1.5}`, `{"max_operations":65}`,
 	} {
-		bad := bytes.Replace(base, []byte(`{"max_operations":8,"table":"docs","apply":{"shard_key":"/id"}}`), []byte(replacement), 1)
+		bad := bytes.Replace(base, []byte(`{"max_operations":8,"table":"docs","apply":{"shard_keys":["/id"]}}`), []byte(replacement), 1)
 		if _, err := CombineProcessManifests(base, bad); !errors.Is(err, ErrProcessManifestBundle) {
 			t.Fatalf("invalid registry %s error=%v", replacement, err)
 		}

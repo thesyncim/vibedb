@@ -217,7 +217,7 @@ func TestRF3SchemaStartupSettlesCommittedSourceBeforeRuntimeAdoption(t *testing.
 					t.Fatal("target retained source validation profile")
 				}
 			} else {
-				if !base.Equal(member.Base) || applyID != member.ApplyIdentity {
+				if !base.Equal(member.Base) || !applyID.Equal(member.ApplyIdentity) {
 					t.Fatal("uncommitted source identity changed")
 				}
 				if _, published, err := sqldriver.ObservePublishedReplicatedSchemaTransition(member.SQLPath); err != nil || published {
@@ -243,7 +243,7 @@ func TestRF3SchemaStartupSettlesCommittedSourceBeforeRuntimeAdoption(t *testing.
 				_ = wal.Close()
 				t.Fatal(err)
 			}
-			if !againBase.Equal(base) || againID != applyID || apply.Applied() != wantApplied {
+			if !againBase.Equal(base) || !againID.Equal(applyID) || apply.Applied() != wantApplied {
 				t.Fatal("second restart changed selected schema identity or applied cut")
 			}
 			if err := errors.Join(apply.Close(), database.Close(), wal.Close()); err != nil {

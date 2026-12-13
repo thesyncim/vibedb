@@ -171,7 +171,7 @@ func TestReplicatedSchemaCaptureReclaimBoundedRestartAndNextDDL(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = claim.Close() })
 		collection = claim.database.replicatedCaptureCollection
-		if got, err := claim.Identity(); err != nil || got != identity {
+		if got, err := claim.Identity(); err != nil || !got.Equal(identity) {
 			t.Fatalf("identity changed: %v", err)
 		}
 		if !reflect.DeepEqual(claim.Published(), publication) {

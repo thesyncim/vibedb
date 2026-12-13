@@ -247,7 +247,7 @@ func TestDevPhysicalPlannedPlacementAndCapacity(t *testing.T) {
 			var inventory devTableInventory
 			seen := map[string]bool{}
 			for ordinal := range 3 {
-				table, err := planDevPhysicalTable(cluster, devTableProvision{Table: fmt.Sprintf("table_%d", ordinal), PrimaryKey: "/id", CreateTable: fmt.Sprintf("CREATE TABLE table_%d (PRIMARY KEY (id))", ordinal)}, uint64(ordinal))
+				table, err := planDevPhysicalTable(cluster, devTableProvision{Table: fmt.Sprintf("table_%d", ordinal), PrimaryKeys: []string{"/id"}, CreateTable: fmt.Sprintf("CREATE TABLE table_%d (PRIMARY KEY (id))", ordinal)}, uint64(ordinal))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -295,7 +295,7 @@ func TestDevPhysicalPlannedPlacementAndCapacity(t *testing.T) {
 				}
 			}
 			before, _ := vibejson.Marshal(&cluster)
-			if _, err := planDevPhysicalTable(cluster, devTableProvision{Table: "full", PrimaryKey: "/id", CreateTable: "CREATE TABLE full (PRIMARY KEY (id))"}, inventory.NextPlacement); err == nil {
+			if _, err := planDevPhysicalTable(cluster, devTableProvision{Table: "full", PrimaryKeys: []string{"/id"}, CreateTable: "CREATE TABLE full (PRIMARY KEY (id))"}, inventory.NextPlacement); err == nil {
 				t.Fatal("accepted group above per-node capacity")
 			}
 			after, _ := vibejson.Marshal(&cluster)

@@ -1203,6 +1203,7 @@ type persistedPlacement struct {
 	Table         string   `json:"table"`
 	Distribution  string   `json:"distribution"`
 	Columns       []string `json:"columns"`
+	Colocated     bool     `json:"colocated,omitempty"`
 	TenantPath    string   `json:"tenant_path,omitempty"`
 	AffinityGroup string   `json:"affinity_group,omitempty"`
 }
@@ -1215,7 +1216,7 @@ type persistedIndex struct {
 	Relation     string         `json:"relation,omitempty"`
 	Paths        []string       `json:"paths"`
 	LocatorPaths []string       `json:"locator_paths,omitempty"`
-	PrimaryPath  string         `json:"primary_path,omitempty"`
+	PrimaryPaths []string       `json:"primary_paths,omitempty"`
 	Flags        IndexFlags     `json:"flags"`
 	Lifecycle    IndexLifecycle `json:"lifecycle"`
 }
@@ -1269,7 +1270,7 @@ func toPersisted(s *Snapshot) persistedCatalog {
 	for _, p := range s.config.Placements {
 		pc.Placements = append(pc.Placements, persistedPlacement{
 			Table: p.Table, Distribution: string(p.Distribution), Columns: p.Columns,
-			TenantPath: p.TenantPath, AffinityGroup: p.AffinityGroup,
+			Colocated: p.Colocated, TenantPath: p.TenantPath, AffinityGroup: p.AffinityGroup,
 		})
 	}
 	for tableOrdinal := range s.plannerIndexSpans {
@@ -1283,16 +1284,16 @@ func toPersisted(s *Snapshot) persistedCatalog {
 			locators := make([]string, metadata.LocatorCount)
 			copy(locators, metadata.LocatorPaths[:metadata.LocatorCount])
 			relation := ""
-			primaryPath := ""
+			var primaryPaths []string
 			if metadata.Global() {
 				relation = metadata.Relation
 				program, _ := s.globalIndexPointerProgram(ordinal)
-				primaryPath = metadata.LocatorPaths[program.primary]
+				primaryPaths = program.primaryPaths(metadata.LocatorPaths[:metadata.LocatorCount])
 			}
 			pc.Indexes = append(pc.Indexes, persistedIndex{
 				IndexID: metadata.IndexID, Incarnation: metadata.Incarnation,
 				Table: metadata.Table, Name: metadata.Name, Relation: relation,
-				Paths: paths, LocatorPaths: locators, PrimaryPath: primaryPath,
+				Paths: paths, LocatorPaths: locators, PrimaryPaths: primaryPaths,
 				Flags: metadata.Flags, Lifecycle: metadata.Lifecycle,
 			})
 		}
@@ -1873,6 +1874,7 @@ func (pc persistedCatalog) toConfig() (distribution.ClusterConfig, map[distribut
 			Table:         p.Table,
 			Distribution:  distribution.DistributionName(p.Distribution),
 			Columns:       slices.Clone(p.Columns),
+			Colocated:     p.Colocated,
 			TenantPath:    p.TenantPath,
 			AffinityGroup: p.AffinityGroup,
 		})
@@ -1913,8 +1915,8 @@ func (pc persistedCatalog) toConfig() (distribution.ClusterConfig, map[distribut
 			IndexID: index.IndexID, Incarnation: index.Incarnation,
 			Table: index.Table, Name: index.Name, Relation: index.Relation,
 			Paths: slices.Clone(index.Paths), LocatorPaths: slices.Clone(index.LocatorPaths),
-			PrimaryPath: index.PrimaryPath,
-			Flags:       index.Flags, Lifecycle: index.Lifecycle,
+			PrimaryPaths: slices.Clone(index.PrimaryPaths),
+			Flags:        index.Flags, Lifecycle: index.Lifecycle,
 		}
 	}
 	return config, endpoints, indexes, slices.Clone(pc.Statistics), nil

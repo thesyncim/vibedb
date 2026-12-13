@@ -485,7 +485,7 @@ func testReplicatedSQLPointCall(
 func TestReplicatedSQLSinglePointReadRefusalsSkipDataSnapshot(t *testing.T) {
 	primary := PrimaryKeyReadRequest{
 		Relation: 1, MaxDocumentBytes: 1024,
-		PrimaryPath: []byte("/id"), Keys: [][]byte{[]byte("k")},
+		PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{[]byte("k")},
 	}
 	for _, test := range []struct {
 		name string
@@ -527,7 +527,7 @@ func TestReplicatedSQLSinglePointReadRefusalsSkipDataSnapshot(t *testing.T) {
 func TestReplicatedSQLFusedPointRefusalEnvelopeUsesWitness(t *testing.T) {
 	primary := PrimaryKeyReadRequest{
 		Relation: 1, MaxDocumentBytes: 1024,
-		PrimaryPath: []byte("/id"), Keys: [][]byte{[]byte("k")},
+		PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{[]byte("k")},
 	}
 	baseState := testReplicatedServingState()
 	baseState.Identity.Distribution, baseState.Identity.Shard = "data", "all"
@@ -615,7 +615,7 @@ func TestReplicatedSQLPointAdmissionChargesTheTierNotTheDocumentBound(t *testing
 	state.Identity.Distribution, state.Identity.Shard = "data", "all"
 	request, inner := testReplicatedSQLPointCall(state, PrimaryKeyReadRequest{
 		Relation: 1, MaxDocumentBytes: 3 << 20,
-		PrimaryPath: []byte("/id"), Keys: [][]byte{[]byte("k")},
+		PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{[]byte("k")},
 	})
 	owner := &replicatedSQLPointPathOwner{
 		fakeReplicatedOwner: &fakeReplicatedOwner{state: state},
@@ -683,7 +683,7 @@ func TestReplicatedSQLUnsupportedPrimaryCandidatesRetainSnapshotPath(t *testing.
 	state := testReplicatedServingState()
 	state.Identity.Distribution, state.Identity.Shard = "data", "all"
 	base := PrimaryKeyReadRequest{
-		PrimaryPath: []byte("/id"), Keys: [][]byte{[]byte("k")},
+		PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{[]byte("k")},
 	}
 	variants := []struct {
 		name    string
@@ -693,7 +693,7 @@ func TestReplicatedSQLUnsupportedPrimaryCandidatesRetainSnapshotPath(t *testing.
 		{name: "legacy single key", primary: base},
 		{name: "multiple keys", primary: PrimaryKeyReadRequest{
 			Relation: 1, MaxDocumentBytes: 1024,
-			PrimaryPath: []byte("/id"), Keys: [][]byte{[]byte("a"), []byte("b")},
+			PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{[]byte("a"), []byte("b")},
 		}},
 	}
 	for _, test := range variants {

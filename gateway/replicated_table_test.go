@@ -42,7 +42,7 @@ func TestReplicatedTableProfileRoundTripAndAllocationFreeResolution(t *testing.T
 		resolved, found := candidate.ResolveReplicatedTableKey(
 			[]byte(profile.Table), key, scalarScratch[:0], replicas[:0],
 		)
-		if !found || resolved.Profile != profile || resolved.Route.Group != descriptor.Group ||
+		if !found || !resolved.Profile.Equal(profile) || resolved.Route.Group != descriptor.Group ||
 			resolved.Route.AllocationGeneration != uint64(descriptor.AllocationGeneration) ||
 			resolved.Route.Command != descriptor.Command ||
 			len(resolved.Route.Replicas) != ServingReplicaCount ||
@@ -101,7 +101,7 @@ func TestReplicatedTableProfileRoundTripAndAllocationFreeResolution(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(document, []byte(`"replicated_tables":[{"logical_schema_digest":"0a00000000000000000000000000000000000000000000000000000000000000","max_document_bytes":4194304,"max_key_bytes":256,"primary_key":"/id","relation":1`)) {
+	if !bytes.Contains(document, []byte(`"replicated_tables":[{"logical_schema_digest":"0a00000000000000000000000000000000000000000000000000000000000000","max_document_bytes":4194304,"max_key_bytes":256,"primary_keys":["/id"],"relation":1`)) {
 		t.Fatalf("replicated_tables is absent or noncanonical: %s", document)
 	}
 	opened, err := OpenSnapshotDocument(document)
@@ -124,7 +124,7 @@ func TestReplicatedTableProfileRejectsIncompleteOrMismatchedCatalog(t *testing.T
 			p.Relation = replication.MaxRelationID + 1
 		}},
 		{"primary", func(_ *distribution.ClusterConfig, _ *ReplicatedShardDescriptor, p *ReplicatedTableProfile) {
-			p.PrimaryKey = "/other"
+			p.PrimaryKeys = []string{"/other"}
 		}},
 		{"schema", func(_ *distribution.ClusterConfig, _ *ReplicatedShardDescriptor, p *ReplicatedTableProfile) {
 			p.SchemaGeneration++
@@ -208,7 +208,7 @@ func TestReplicatedTableProfilesShareOneBundleWithDistinctRelations(t *testing.T
 	})
 	accounts := messages
 	accounts.Table = "accounts"
-	accounts.PrimaryKey = "/account_id"
+	accounts.PrimaryKeys = []string{"/account_id"}
 	accounts.Relation = 2
 	snapshot, err := NewSnapshotWithReplicatedTableMetadata(
 		config, endpoints, 5, nil, nil,
@@ -393,7 +393,7 @@ func testReplicatedTableInput(
 		},
 	}
 	profile := ReplicatedTableProfile{
-		Table: "messages", Relation: 1, PrimaryKey: "/id", SchemaGeneration: 8,
+		Table: "messages", Relation: 1, PrimaryKeys: []string{"/id"}, SchemaGeneration: 8,
 		LogicalSchemaDigest: replication.Digest{10}, MaxKeyBytes: 256,
 		MaxDocumentBytes: 4 << 20,
 	}

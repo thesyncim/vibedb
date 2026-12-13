@@ -1,0 +1,377 @@
+package durable
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/columnbatch"
+)
+
+func columnarBatchTestCols() []columnbatch.ColSpec {
+	return []columnbatch.ColSpec{
+		{Name: "id", Type: columnbatch.TypeBytes},
+		{Name: "seq", Type: columnbatch.TypeInt64},
+		{Name: "score", Type: columnbatch.TypeFloat64},
+		{Name: "active", Type: columnbatch.TypeBool},
+		{Name: "meta", Type: columnbatch.TypeDynamic},
+	}
+}
+
+func TestColumnarBatchWriteBatchSplitsReadsAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "columnar.vjc")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{
+		Durability:        DurabilitySync,
+		MaxKeyBytes:       256,
+		MaxDocumentBytes:  64 << 10,
+		MaxBatchDocuments: 64,
+		MaxBatchBytes:     1 << 20,
+		ColumnarCols:      columnarBatchTestCols(),
+	}
+	col, err := Create(f, opts)
+	if err != nil {
+		_ = f.Close()
+		t.Fatalf("Create columnar: %v", err)
+	}
+	if !col.IsColumnar() {
+		t.Fatal("IsColumnar() = false, want true")
+	}
+
+	// Insert enough rows in batches to force multiple VCSB leaf splits.
+	const totalRows = 180
+	expected := make(map[string]string, totalRows)
+	for base := 0; base < totalRows; base += 30 {
+		if err := col.Update(func(b *WriteBatch) error {
+			for i := base; i < base+30; i++ {
+				k := fmt.Sprintf("k-%04d", i)
+				var doc string
+				if i%5 == 0 {
+					doc = fmt.Sprintf(`{"id":%q,"seq":%d,"score":null,"active":%t,"meta":null}`, k, i, i%2 == 0)
+				} else {
+					doc = fmt.Sprintf(`{"id":%q,"seq":%d,"score":%.2f,"active":%t,"meta":{"tags":["t%d"]}}`, k, i, float64(i)*1.5, i%2 == 0, i%7)
+				}
+				expected[k] = doc
+				if err := b.Put([]byte(k), []byte(doc)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("Update(%d): %v", base, err)
+		}
+	}
+
+	// Overwrite every 3rd row and delete every 7th row in chunked Update batches.
+	type mut struct {
+		del bool
+		key string
+		doc string
+	}
+	var mutations []mut
+	for i := 0; i < totalRows; i++ {
+		k := fmt.Sprintf("k-%04d", i)
+		switch {
+		case i%7 == 0:
+			delete(expected, k)
+			mutations = append(mutations, mut{del: true, key: k})
+		case i%3 == 0:
+			doc := fmt.Sprintf(`{"id":%q,"seq":%d,"score":%.2f,"active":true,"meta":"updated"}`, k, i*10, float64(i)+0.25)
+			expected[k] = doc
+			mutations = append(mutations, mut{key: k, doc: doc})
+		}
+	}
+	for start := 0; start < len(mutations); start += 50 {
+		end := min(start+50, len(mutations))
+		if err := col.Update(func(b *WriteBatch) error {
+			for _, m := range mutations[start:end] {
+				if m.del {
+					if err := b.Delete([]byte(m.key)); err != nil {
+						return err
+					}
+				} else {
+					if err := b.Put([]byte(m.key), []byte(m.doc)); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("update/delete Update(%d..%d): %v", start, end, err)
+		}
+	}
+
+	verify := func(t *testing.T, c *Collection) {
+		t.Helper()
+		if !c.IsColumnar() {
+			t.Fatal("IsColumnar() = false after open")
+		}
+		for i := 0; i < totalRows; i++ {
+			k := fmt.Sprintf("k-%04d", i)
+			want, shouldExist := expected[k]
+			exists, err := c.ContainsKey([]byte(k))
+			if err != nil {
+				t.Fatalf("ContainsKey(%q): %v", k, err)
+			}
+			if exists != shouldExist {
+				t.Fatalf("ContainsKey(%q) = %v, want %v", k, exists, shouldExist)
+			}
+			raw, found, err := c.AppendRaw(nil, []byte(k))
+			if err != nil {
+				t.Fatalf("AppendRaw(%q): %v", k, err)
+			}
+			if found != shouldExist {
+				t.Fatalf("AppendRaw(%q) found=%v, want %v", k, found, shouldExist)
+			}
+			if shouldExist && !jsonEqualBytes(t, raw, []byte(want)) {
+				t.Fatalf("AppendRaw(%q) = %s, want %s", k, raw, want)
+			}
+		}
+
+		// Verify Snapshot RangeRaw yields exact sorted expected keys.
+		snap, err := c.Snapshot()
+		if err != nil {
+			t.Fatalf("Snapshot: %v", err)
+		}
+		defer snap.Close()
+		seen := 0
+		var prev []byte
+		if err := snap.RangeRaw(func(key, value []byte) error {
+			if len(prev) > 0 && bytes.Compare(prev, key) >= 0 {
+				return fmt.Errorf("out of order key %q after %q", key, prev)
+			}
+			prev = append(prev[:0], key...)
+			want, ok := expected[string(key)]
+			if !ok {
+				return fmt.Errorf("unexpected key %q in RangeRaw", key)
+			}
+			if !jsonEqualBytes(t, value, []byte(want)) {
+				return fmt.Errorf("RangeRaw(%q) = %s, want %s", key, value, want)
+			}
+			seen++
+			return nil
+		}); err != nil {
+			t.Fatalf("RangeRaw: %v", err)
+		}
+		if seen != len(expected) {
+			t.Fatalf("RangeRaw count = %d, want %d", seen, len(expected))
+		}
+	}
+
+	verify(t, col)
+	if err := col.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen from disk and verify every VCSB leaf decodes cleanly.
+	f2, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	reopened, err := Open(f2, opts)
+	if err != nil {
+		t.Fatalf("reopen columnar: %v", err)
+	}
+	defer reopened.Close()
+	verify(t, reopened)
+}
+
+func TestColumnarBatchCheckpointGroupAtomicCommitAndReopen(t *testing.T) {
+	for _, walBacked := range []bool{false, true} {
+		name := "legacy"
+		if walBacked {
+			name = "wal_backed"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			sysPath := filepath.Join(dir, "system.vjc")
+			userPath := filepath.Join(dir, "user.vjc")
+
+			openCol := func(path string, opaque bool, cols []columnbatch.ColSpec, create bool) (*os.File, *Collection) {
+				flags := os.O_RDWR
+				if create {
+					flags |= os.O_CREATE | os.O_EXCL
+				}
+				f, err := os.OpenFile(path, flags, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				opts := Options{
+					Durability:        DurabilitySync,
+					OpaqueValues:      opaque,
+					MaxKeyBytes:       256,
+					MaxDocumentBytes:  64 << 10,
+					MaxBatchDocuments: 64,
+					MaxBatchBytes:     1 << 20,
+					ColumnarCols:      cols,
+				}
+				if walBacked {
+					opts.Durability = DurabilityBufferedVisible
+				}
+				var c *Collection
+				if create {
+					c, err = Create(f, opts)
+				} else {
+					c, err = Open(f, opts)
+				}
+				if err != nil {
+					_ = f.Close()
+					t.Fatalf("open(%s, create=%t): %v", path, create, err)
+				}
+				return f, c
+			}
+
+			sysF, sysCol := openCol(sysPath, true, nil, true)
+			userF, userCol := openCol(userPath, false, columnarBatchTestCols(), true)
+			log, err := NewTxnLog(dir, TxnLogOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			members := []NamedCollection{
+				{Name: "system", Collection: sysCol},
+				{Name: "user", Collection: userCol},
+			}
+			group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{
+				CheckpointEvery: 4,
+				WALBacked:       walBacked,
+			})
+			if err != nil {
+				t.Fatalf("NewCheckpointGroup: %v", err)
+			}
+
+			limits := TxnLimits{MaxCollections: 4, MaxDocuments: 128, MaxBytes: 4 << 20}
+			for i := uint64(1); i <= 10; i++ {
+				k := fmt.Sprintf("row-%02d", i)
+				doc := fmt.Sprintf(`{"id":%q,"seq":%d,"score":%.1f,"active":true,"meta":{"step":%d}}`, k, i, float64(i)*2.5, i)
+				if err := group.UpdateConsecutive(i, i, members, limits, func(db *DatabaseBatch) error {
+					sb, err := db.CollectionHandle(sysCol)
+					if err != nil {
+						return err
+					}
+					ub, err := db.CollectionHandle(userCol)
+					if err != nil {
+						return err
+					}
+					if err := sb.Put([]byte("applied"), []byte(fmt.Sprintf("%d", i))); err != nil {
+						return err
+					}
+					return ub.Put([]byte(k), []byte(doc))
+				}); err != nil {
+					t.Fatalf("group.UpdateConsecutive(%d): %v", i, err)
+				}
+			}
+
+			if err := group.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := userCol.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := sysCol.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_ = userF.Close()
+			_ = sysF.Close()
+			if err := log.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Reopen CheckpointGroup and verify all 10 columnar rows + system state survived.
+			sysF2, err := os.OpenFile(sysPath, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sysF2.Close()
+			userF2, err := os.OpenFile(userPath, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer userF2.Close()
+			sysOpts := Options{
+				Durability:        DurabilitySync,
+				OpaqueValues:      true,
+				MaxKeyBytes:       256,
+				MaxDocumentBytes:  64 << 10,
+				MaxBatchDocuments: 64,
+				MaxBatchBytes:     1 << 20,
+			}
+			userOpts := Options{
+				Durability:        DurabilitySync,
+				MaxKeyBytes:       256,
+				MaxDocumentBytes:  64 << 10,
+				MaxBatchDocuments: 64,
+				MaxBatchBytes:     1 << 20,
+				ColumnarCols:      columnarBatchTestCols(),
+			}
+			if walBacked {
+				sysOpts.Durability = DurabilityBufferedVisible
+				userOpts.Durability = DurabilityBufferedVisible
+			}
+			reqs := []TransactionCollectionOpen{
+				{File: sysF2, Options: sysOpts},
+				{File: userF2, Options: userOpts},
+			}
+			names := []string{"system", "user"}
+			var cols []*Collection
+			var log2 *TxnLog
+			var group2 *CheckpointGroup
+			if walBacked {
+				cols, log2, group2, err = OpenCollectionsWithWALBackedCheckpointGroup(dir, TxnLogOptions{}, reqs, names, CheckpointGroupOptions{CheckpointEvery: 4})
+			} else {
+				cols, log2, group2, err = OpenCollectionsWithCheckpointGroup(dir, TxnLogOptions{}, reqs, names, CheckpointGroupOptions{CheckpointEvery: 4})
+			}
+			if err != nil {
+				t.Fatalf("reopen CheckpointGroup: %v", err)
+			}
+			defer func() {
+				_ = group2.Close()
+				for _, c := range cols {
+					_ = c.Close()
+				}
+				_ = log2.Close()
+			}()
+			sysCol2, userCol2 := cols[0], cols[1]
+			if !userCol2.IsColumnar() {
+				t.Fatal("reopened user collection lost IsColumnar()")
+			}
+
+			applied, found, err := sysCol2.AppendRaw(nil, []byte("applied"))
+			if err != nil || !found || string(applied) != "10" {
+				t.Fatalf("reopened applied = %q found=%t err=%v, want 10", applied, found, err)
+			}
+			for i := 1; i <= 10; i++ {
+				k := fmt.Sprintf("row-%02d", i)
+				want := fmt.Sprintf(`{"id":%q,"seq":%d,"score":%.1f,"active":true,"meta":{"step":%d}}`, k, i, float64(i)*2.5, i)
+				raw, found, err := userCol2.AppendRaw(nil, []byte(k))
+				if err != nil || !found || !jsonEqualBytes(t, raw, []byte(want)) {
+					t.Fatalf("reopened %s = %s found=%t err=%v, want %s", k, raw, found, err, want)
+				}
+			}
+		})
+	}
+}
+
+func jsonEqualBytes(t *testing.T, a, b []byte) bool {
+	t.Helper()
+	var va, vb any
+	if err := json.Unmarshal(a, &va); err != nil {
+		t.Fatalf("unmarshal a=%s: %v", a, err)
+	}
+	if err := json.Unmarshal(b, &vb); err != nil {
+		t.Fatalf("unmarshal b=%s: %v", b, err)
+	}
+	na, _ := json.Marshal(va)
+	nb, _ := json.Marshal(vb)
+	return bytes.Equal(na, nb)
+}

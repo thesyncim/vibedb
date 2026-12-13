@@ -10,11 +10,19 @@ import (
 	"github.com/thesyncim/vibedb/query"
 )
 
+func primaryPathsBytes(paths []string) [][]byte {
+	out := make([][]byte, len(paths))
+	for i := range paths {
+		out[i] = []byte(paths[i])
+	}
+	return out
+}
+
 func TestReplicatedPointIntoZeroAllocationAndLiveIdentity(t *testing.T) {
 	f := newReplicatedReadReuseFixture(t)
 	ctx := context.Background()
 	options := replicatedReadReuseOptions()
-	path := []byte(f.base.UserPrimaryKey)
+	path := primaryPathsBytes(f.base.UserPrimaryKeys)
 	key := testReplicatedApplyKey(t, f.database, f.rows[0].doc)
 	args := []any{f.rows[0].id}
 	keys := [][]byte{key}

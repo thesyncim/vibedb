@@ -68,7 +68,7 @@ func prepareReservedReplicatedBundle(t *testing.T) (string, *Database, Replicate
 	}
 	expected := ReplicatedShardStoreIdentity{
 		Format: ReplicatedShardStoreFormat, Binding: binding, LogID: local.LogID,
-		UserTable: "docs", UserPrimaryKey: "/id", UserStorage: strings.Repeat("a1", 32),
+		UserTable: "docs", UserPrimaryKeys: []string{"/id"}, UserStorage: strings.Repeat("a1", 32),
 		Sidecars: canonicalReplicatedShardStoreSidecars(), RelationCount: 3,
 		RelationSchemaGeneration: binding.Authority.SchemaGeneration,
 		Relations:                make([]ReplicatedShardRelationIdentity, 3),
@@ -217,7 +217,7 @@ func TestBindReplicatedShardStoreBundleIdentityRejectsBeforeMaterialization(t *t
 		{"foreign_shard", func(i *ReplicatedShardStoreIdentity, _ []ReplicatedGlobalIndexRelation) {
 			i.Binding.Shard += "-foreign"
 		}},
-		{"primary_key", func(i *ReplicatedShardStoreIdentity, _ []ReplicatedGlobalIndexRelation) { i.UserPrimaryKey = "/other" }},
+		{"primary_key", func(i *ReplicatedShardStoreIdentity, _ []ReplicatedGlobalIndexRelation) { i.UserPrimaryKeys = []string{"/other"} }},
 		{"local_index", func(i *ReplicatedShardStoreIdentity, _ []ReplicatedGlobalIndexRelation) {
 			i.Relations[0].LocalIndexDigest[0] ^= 1
 		}},

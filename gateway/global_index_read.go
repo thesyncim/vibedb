@@ -625,9 +625,12 @@ func globalIndexBaseCalls(
 				program.baseManifest, call.target, call.req.BucketBits,
 			)
 		}
-		call.req.PrimaryKeyRead.PrimaryPath = byteview.Bytes(
-			program.metadata.LocatorPaths[program.primary],
-		)
+		call.req.PrimaryKeyRead.PrimaryPaths = make([][]byte, program.primaryCount)
+		for pi := uint8(0); pi < program.primaryCount; pi++ {
+			call.req.PrimaryKeyRead.PrimaryPaths[pi] = byteview.Bytes(
+				program.metadata.LocatorPaths[program.primaryOrdinals[pi]],
+			)
+		}
 		call.req.PrimaryKeyRead.Keys = make([][]byte, len(group.ends))
 		start := 0
 		for key := range group.ends {

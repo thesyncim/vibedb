@@ -168,7 +168,7 @@ func startLiveRF3BundleShardGroup(
 				TxnLimits: durable.TxnLimits{MaxCollections: 8, MaxDocuments: 2048, MaxBytes: 64 << 20},
 				Placement: sqldriver.ReplicatedPlacementProfile{
 					Format:        sqldriver.ReplicatedPlacementProfileFormat,
-					ShardKey:      base.UserPrimaryKey,
+					ShardKeys:     base.UserPrimaryKeys,
 					TupleVersion:  distribution.CurrentTupleVersion,
 					MapperVersion: distribution.NativeMapperVersion,
 					Range:         spec.keyRange,
@@ -523,7 +523,7 @@ func startLiveRF3BundleShardGroup(
 	g.profile = ReplicatedTableProfile{
 		Table:               spec.baseTable,
 		Relation:            1,
-		PrimaryKey:          g.bases[0].UserPrimaryKey,
+		PrimaryKeys:         g.bases[0].UserPrimaryKeys,
 		SchemaGeneration:    auth0.SchemaGeneration,
 		LogicalSchemaDigest: replication.Digest{10},
 		MaxKeyBytes:         256,
@@ -696,7 +696,7 @@ func newLiveRF3ParityHarness(t *testing.T) *liveRF3ParityHarness {
 	emailIdxProfile := usersLeft.profile
 	emailIdxProfile.Table = "users__users_email_key"
 	emailIdxProfile.Relation = 2
-	emailIdxProfile.PrimaryKey = "/email"
+	emailIdxProfile.PrimaryKeys = []string{"/email"}
 
 	indexes := []IndexDescriptor{{
 		IndexID:      1,
@@ -706,7 +706,7 @@ func newLiveRF3ParityHarness(t *testing.T) *liveRF3ParityHarness {
 		Relation:     "users__users_email_key",
 		Paths:        []string{"/email"},
 		LocatorPaths: []string{"/id"},
-		PrimaryPath:  "/id",
+		PrimaryPaths: []string{"/id"},
 		Flags:        IndexGlobal | IndexUnique | IndexOrdered,
 		Lifecycle:    IndexReady,
 	}}

@@ -20,7 +20,7 @@ func TestRF3GroupChildRegistrySelectionBindsExactGroupProfileAndPaths(t *testing
 			Route: rf3ManifestGroupRoute{Distribution: table},
 			ChildRegistry: rf3ManifestSplitChildRegistry{
 				Root: filepath.Join(t.TempDir(), "split-children"), MaxOperations: 2, Table: table,
-				Apply: rf3ManifestSplitChildApply{ShardKey: "/" + table},
+				Apply: rf3ManifestSplitChildApply{ShardKeys: []string{"/" + table}},
 			},
 		})
 	}
@@ -43,7 +43,7 @@ func TestRF3GroupChildRegistrySelectionBindsExactGroupProfileAndPaths(t *testing
 				Binding:   sqldriver.ReplicatedShardStoreBinding{Distribution: group.Route.Distribution},
 			},
 			Apply: sqldriver.ReplicatedApplyIdentity{
-				Placement: sqldriver.ReplicatedPlacementProfile{ShardKey: group.ChildRegistry.Apply.ShardKey},
+				Placement: sqldriver.ReplicatedPlacementProfile{ShardKeys: group.ChildRegistry.Apply.ShardKeys},
 			},
 		}
 		selected, registry, ok := rf3SplitChildRegistryForTarget(manifest, operation, 1, target)
@@ -52,7 +52,7 @@ func TestRF3GroupChildRegistrySelectionBindsExactGroupProfileAndPaths(t *testing
 		}
 		for name, change := range map[string]func(*splitcontroller.ChildReplicaTarget){
 			"table":        func(target *splitcontroller.ChildReplicaTarget) { target.SQL.UserTable = "other" },
-			"placement":    func(target *splitcontroller.ChildReplicaTarget) { target.Apply.Placement.ShardKey = "/other" },
+			"placement":    func(target *splitcontroller.ChildReplicaTarget) { target.Apply.Placement.ShardKeys = []string{"/other"} },
 			"distribution": func(target *splitcontroller.ChildReplicaTarget) { target.SQL.Binding.Distribution = "other" },
 			"runtime path": func(target *splitcontroller.ChildReplicaTarget) { target.RuntimeRoot += "-other" },
 			"wal path":     func(target *splitcontroller.ChildReplicaTarget) { target.WALPath += "-other" },

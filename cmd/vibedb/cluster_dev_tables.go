@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
@@ -35,10 +36,10 @@ func validDevProvisionBundleFormat(format uint16) bool {
 }
 
 type devTableProvision struct {
-	Table        string `json:"table"`
-	Distribution string `json:"distribution,omitempty"`
-	PrimaryKey   string `json:"primary_key"`
-	CreateTable  string `json:"create_table"`
+	Table        string   `json:"table"`
+	Distribution string   `json:"distribution,omitempty"`
+	PrimaryKeys  []string `json:"primary_keys"`
+	CreateTable  string   `json:"create_table"`
 	// Indexes are the creation-time CREATE [UNIQUE] INDEX statements in
 	// declaration order; GlobalIndexes names the non-unique ones the operator
 	// placed as global relations. Everything else is derived on each start.
@@ -124,7 +125,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 		if len(declared.Indexes) != 0 {
 			return fmt.Errorf("%w: table %q: creation-time indexes require physical-node RF3", errDevCluster, declared.Table)
 		}
-		name, primary, ddl := declared.Table, declared.PrimaryKey, declared.CreateTable
+		name, primaries, ddl := declared.Table, declared.PrimaryKeys, declared.CreateTable
 		found := false
 		for _, table := range inventory.Tables {
 			if table.Table == name {
@@ -138,7 +139,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 			if len(inventory.Tables) >= 63 {
 				return fmt.Errorf("%w: data-node group limit", errDevCluster)
 			}
-			table := devTableProvision{Table: name, PrimaryKey: primary, CreateTable: ddl,
+			table := devTableProvision{Table: name, PrimaryKeys: slices.Clone(primaries), CreateTable: ddl,
 				ProvisionBundleFormat: gateway.ReplicatedTableProvisionBundleFormat}
 			table.GroupID, err = devRandomIdentity()
 			if err != nil {
@@ -191,9 +192,9 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 	}
 	seen := make(map[string]bool, len(inventory.Tables))
 	for tableIndex, table := range inventory.Tables {
-		name, primary, err := parseDevTableDDL(table.CreateTable)
+		name, primaries, err := parseDevTableDDL(table.CreateTable)
 		if err != nil || len(table.Indexes) != 0 || len(table.GlobalIndexes) != 0 ||
-			!validDevProvisionBundleFormat(table.ProvisionBundleFormat) || name != table.Table || primary != table.PrimaryKey || seen[name] ||
+			!validDevProvisionBundleFormat(table.ProvisionBundleFormat) || name != table.Table || !slices.Equal(primaries, table.PrimaryKeys) || seen[name] ||
 			table.Distribution != "" && table.Distribution != "table-"+table.Table+"-"+table.GroupID[:min(12, len(table.GroupID))] {
 			return errors.Join(errDevCluster, err)
 		}
@@ -314,7 +315,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 		dist := distribution.DistributionName(table.distribution())
 		// Endpoint names identify physical nodes, not tables. Reuse the data
 		// nodes' provisioned capacity and topology identity for every group.
-		route, err := inspectDevPreparedRoute(endpoints, "data", dist, "all", name, primary, group, replication.Digest{}, true, members)
+		route, err := inspectDevPreparedRoute(endpoints, "data", dist, "all", name, primaries, group, replication.Digest{}, true, members)
 		if err != nil {
 			return err
 		}
@@ -324,8 +325,8 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 		}
 		rangeID, lineage, forwarding := deriveDevLogicalRangeAuthority(group, dist, "all", route.digest)
 		addition, err := gateway.NewSnapshotWithReplicatedTableMetadata(distribution.ClusterConfig{
-			Distributions: []distribution.DistributionSpec{{Name: dist, Arity: 1, MapperVersion: distribution.NativeMapperVersion}},
-			Placements:    []distribution.TablePlacement{{Table: name, Distribution: dist, Columns: []string{primary}}},
+			Distributions: []distribution.DistributionSpec{{Name: dist, Arity: len(primaries), MapperVersion: distribution.NativeMapperVersion}},
+			Placements:    []distribution.TablePlacement{{Table: name, Distribution: dist, Columns: slices.Clone(primaries)}},
 			Manifests:     []*distribution.Manifest{manifest},
 		}, endpoints, 1, nil, nil, []gateway.ReplicatedShardDescriptor{{Distribution: dist, Shard: "all", Group: group, AllocationGeneration: 1,
 			Command:             raftservice.CommandFence{ReplicaSetVersion: 1, ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: route.schemaGeneration, RelationManifestDigest: route.digest, RoutingVersion: 1, RouteGeneration: 1},
@@ -519,7 +520,7 @@ func prepareDevTable(root, binary string, cluster devClusterManifest, table devT
 		}
 		group = raftmember.GroupKey{ClusterID: clusterID, ClusterIncarnation: incarnation, TopologyRecoveryEpoch: prepare.TopologyRecoveryEpoch, GroupID: groupID, ShardIncarnation: shardID}
 		prepare.Root = filepath.Join(root, fmt.Sprintf("%s-member-%d", table.artifactStem(), i+1))
-		prepare.Table, prepare.CreateTable, prepare.Apply.ShardKey = table.Table, table.CreateTable, table.PrimaryKey
+		prepare.Table, prepare.CreateTable, prepare.Apply.ShardKeys = table.Table, table.CreateTable, slices.Clone(table.PrimaryKeys)
 		prepare.Distribution, prepare.Shard = table.distribution(), "all"
 		prepare.GroupID, prepare.ShardIncarnation, prepare.StoreID = table.GroupID, table.ShardIncarnation, table.Stores[i]
 		if _, err := decodeDev16(prepare.StoreID); err != nil {

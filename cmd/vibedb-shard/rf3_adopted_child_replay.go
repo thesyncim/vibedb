@@ -62,7 +62,7 @@ func (executor *rf3AdoptedChildReplay) observe(ctx context.Context) (*splitcontr
 		return nil, err
 	}
 	replica := executor.target
-	exact := replica.Member == identity.MemberID && replica.StoreID == identity.StoreID && replica.SQL.Binding == profile.Binding && replica.Apply == applyIdentity
+	exact := replica.Member == identity.MemberID && replica.StoreID == identity.StoreID && replica.SQL.Binding == profile.Binding && replica.Apply.Equal(applyIdentity)
 	if !exact || !profile.Initialized || identity.RelationManifestDigest != profile.RelationManifestDigest {
 		return nil, splitcontroller.ErrTopologyConflict
 	}

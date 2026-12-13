@@ -44,7 +44,7 @@ func TestReplicatedSchemaManifestSeparatesSourceChildAndLocalIdentities(t *testi
 			}
 			if !shape.global {
 				initial, _, err := InitialReplicatedRelationManifest(source.Binding, placement, InitialReplicatedRelationSchema{
-					Table: source.UserTable, PrimaryKey: source.UserPrimaryKey, Limits: source.UserLimits, LocalIndexes: indexes})
+					Table: source.UserTable, PrimaryKeys: source.UserPrimaryKeys, Limits: source.UserLimits, LocalIndexes: indexes})
 				if err != nil || initial != digest {
 					t.Fatalf("existing singleton manifest differs: %v", err)
 				}
@@ -180,7 +180,7 @@ func TestReplicatedSchemaManifestPointValidationGuards(t *testing.T) {
 				t.Fatalf("live-manifest test did not preserve valid apply identity: %v", validationErr)
 			}
 			reader, err := claim.NewPointReadSession(context.Background(), 1, fixture.key, true, fixture.raw,
-				[]byte(fixture.base.UserPrimaryKey), query.ExecOptions{})
+				primaryPathsBytes(fixture.base.UserPrimaryKeys), query.ExecOptions{})
 			if reader != nil {
 				_ = reader.Close()
 			}
@@ -235,7 +235,7 @@ func TestReplicatedSchemaManifestCarriesTinMethod(t *testing.T) {
 	source, _, _ := childSchemaIdentity(t, false, false)
 	placement := testReplicatedApplyOptions().Placement
 	schema := InitialReplicatedRelationSchema{
-		Table: source.UserTable, PrimaryKey: source.UserPrimaryKey,
+		Table: source.UserTable, PrimaryKeys: source.UserPrimaryKeys,
 		Limits: source.UserLimits, LocalIndexes: []store.IndexDefinition{tin},
 	}
 	tinDigest, _, err := InitialReplicatedRelationManifest(source.Binding, placement, schema)

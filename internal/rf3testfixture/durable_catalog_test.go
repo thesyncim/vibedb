@@ -78,7 +78,7 @@ func TestDurableCatalogBindsTwoDataGroupsLedgerAndSharedAckAuthority(t *testing.
 		Indexes: []gateway.IndexDescriptor{{
 			IndexID: 41, Incarnation: 7, Table: "orders", Name: "by_email",
 			Relation: "orders_email", Paths: []string{"/email"},
-			LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+			LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
 			Flags:     gateway.IndexGlobal | gateway.IndexUnique | gateway.IndexOrdered,
 			Lifecycle: gateway.IndexReady,
 		}},

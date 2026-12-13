@@ -26,7 +26,7 @@ func testApplyOptions() sqldriver.ReplicatedApplyOptions {
 			MaxBytes:       384 << 20,
 		},
 		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: "/id",
+			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		},
@@ -248,10 +248,10 @@ func TestOpenBoundSQLWithApplyForSettlementPropagatesPlacement(t *testing.T) {
 		_ = reopenedClaim.Close()
 		_ = reopened.Close()
 	}()
-	if settled != identity || settled.Placement != options.Placement {
+	if !settled.Equal(identity) || !settled.Placement.Equal(options.Placement) {
 		t.Fatalf("settled apply identity = %+v, want %+v", settled, identity)
 	}
-	if actual, err := reopenedClaim.Identity(); err != nil || actual != identity {
+	if actual, err := reopenedClaim.Identity(); err != nil || !actual.Equal(identity) {
 		t.Fatalf("settled claim identity = %+v,%v, want %+v", actual, err, identity)
 	}
 }

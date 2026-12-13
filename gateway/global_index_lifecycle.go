@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -300,8 +301,8 @@ func ExecuteReplicatedGlobalIndexBackfill(
 	if !ok || indexProfile.Relation == 0 {
 		return ErrReplicatedSQLWriteUnavailable
 	}
-	pkCol := tablePrimaryKeyColumn(baseProfile.PrimaryKey)
-	if pkCol == "" {
+	pkCols := tablePrimaryKeyColumns(baseProfile.PrimaryKeys)
+	if len(pkCols) == 0 {
 		return ErrIndexBackfillTask
 	}
 	profile = profile.withDefaults()
@@ -347,14 +348,7 @@ func ExecuteReplicatedGlobalIndexBackfill(
 		}
 	}
 
-	firstPageSQL := fmt.Sprintf(
-		`SELECT %s, "$doc" FROM %s ORDER BY %s ASC LIMIT %d`,
-		quoteSQLIdentifier(pkCol), quoteSQLIdentifier(table), quoteSQLIdentifier(pkCol), pageRows,
-	)
-	nextPageSQL := fmt.Sprintf(
-		`SELECT %s, "$doc" FROM %s WHERE %s > ? ORDER BY %s ASC LIMIT %d`,
-		quoteSQLIdentifier(pkCol), quoteSQLIdentifier(table), quoteSQLIdentifier(pkCol), quoteSQLIdentifier(pkCol), pageRows,
-	)
+	firstPageSQL, nextPageSQL := buildCompositeKeysetPageSQL(table, pkCols, pageRows)
 
 	var workspace GlobalIndexWorkspace
 	unique := program.metadata.Flags&IndexUnique != 0
@@ -370,13 +364,13 @@ func ExecuteReplicatedGlobalIndexBackfill(
 		if !ok {
 			return ErrReplicatedRoute
 		}
-		var afterParam *shardservice.Param
+		var afterParams []shardservice.Param
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			var pageResp *shardservice.ShardResponse
-			var nextCursor *shardservice.Param
+			var nextCursor []shardservice.Param
 			committed := false
 			for attempt := 0; attempt < maxOnlineBackfillPageRetries; attempt++ {
 				scanReq := &shardservice.ShardRequest{
@@ -392,9 +386,9 @@ func ExecuteReplicatedGlobalIndexBackfill(
 					MaxResultBytes:       pageBytes,
 					SQL:                  firstPageSQL,
 				}
-				if afterParam != nil {
+				if len(afterParams) > 0 {
 					scanReq.SQL = nextPageSQL
-					scanReq.Params = []shardservice.Param{*afterParam}
+					scanReq.Params = expandKeysetCursorParams(afterParams)
 				}
 				resp, queryErr := replicatedExec.QuerySQL(ctx, baseRoute, scanReq)
 				if queryErr != nil {
@@ -417,7 +411,7 @@ func ExecuteReplicatedGlobalIndexBackfill(
 					committed = true
 					break
 				}
-				groups, groupErr := buildReplicatedBackfillGroups(program, baseRoute.Shard, resp.Rows, unique, &workspace)
+				groups, groupErr := buildReplicatedBackfillGroups(program, baseRoute.Shard, len(pkCols), resp.Rows, unique, &workspace)
 				if groupErr != nil {
 					return groupErr
 				}
@@ -468,14 +462,21 @@ func ExecuteReplicatedGlobalIndexBackfill(
 					continue
 				}
 				lastRow := resp.Rows[len(resp.Rows)-1]
-				if len(lastRow) < 1 || lastRow[0].Null || len(lastRow[0].Bytes) == 0 {
+				if len(lastRow) < len(pkCols) {
 					return ErrIndexBackfillTask
 				}
-				cursorParam, paramErr := backfillCursorParam(lastRow[0].Bytes)
-				if paramErr != nil {
-					return paramErr
+				cursorParams := make([]shardservice.Param, len(pkCols))
+				for ci := range pkCols {
+					if lastRow[ci].Null || len(lastRow[ci].Bytes) == 0 {
+						return ErrIndexBackfillTask
+					}
+					cursorParam, paramErr := backfillCursorParam(lastRow[ci].Bytes)
+					if paramErr != nil {
+						return paramErr
+					}
+					cursorParams[ci] = cursorParam
 				}
-				nextCursor = &cursorParam
+				nextCursor = cursorParams
 				committed = true
 				break
 			}
@@ -485,7 +486,7 @@ func ExecuteReplicatedGlobalIndexBackfill(
 			if pageResp == nil || uint64(len(pageResp.Rows)) < pageRows {
 				break
 			}
-			afterParam = nextCursor
+			afterParams = nextCursor
 		}
 	}
 	return nil
@@ -518,9 +519,73 @@ func backfillCursorParam(cellBytes []byte) (shardservice.Param, error) {
 	}
 }
 
+func buildCompositeKeysetPageSQL(table string, pkCols []string, pageRows uint64) (firstPageSQL, nextPageSQL string) {
+	var selectCols, orderCols strings.Builder
+	for i, col := range pkCols {
+		if i > 0 {
+			selectCols.WriteString(", ")
+			orderCols.WriteString(", ")
+		}
+		quoted := quoteSQLIdentifier(col)
+		selectCols.WriteString(quoted)
+		orderCols.WriteString(quoted)
+		orderCols.WriteString(" ASC")
+	}
+	qTable := quoteSQLIdentifier(table)
+	firstPageSQL = fmt.Sprintf(
+		`SELECT %s, "$doc" FROM %s ORDER BY %s LIMIT %d`,
+		selectCols.String(), qTable, orderCols.String(), pageRows,
+	)
+	var where strings.Builder
+	for i := range pkCols {
+		if i > 0 {
+			where.WriteString(" OR ")
+		}
+		where.WriteByte('(')
+		for j := 0; j < i; j++ {
+			where.WriteString(quoteSQLIdentifier(pkCols[j]))
+			where.WriteString(" = ? AND ")
+		}
+		where.WriteString(quoteSQLIdentifier(pkCols[i]))
+		where.WriteString(" > ?)")
+	}
+	nextPageSQL = fmt.Sprintf(
+		`SELECT %s, "$doc" FROM %s WHERE %s ORDER BY %s LIMIT %d`,
+		selectCols.String(), qTable, where.String(), orderCols.String(), pageRows,
+	)
+	return firstPageSQL, nextPageSQL
+}
+
+func expandKeysetCursorParams(pkParams []shardservice.Param) []shardservice.Param {
+	n := len(pkParams)
+	out := make([]shardservice.Param, 0, n*(n+1)/2)
+	for i := 0; i < n; i++ {
+		for j := 0; j <= i; j++ {
+			out = append(out, pkParams[j])
+		}
+	}
+	return out
+}
+
+func tablePrimaryKeyColumns(pkPointers []string) []string {
+	if len(pkPointers) == 0 {
+		return nil
+	}
+	cols := make([]string, 0, len(pkPointers))
+	for _, ptr := range pkPointers {
+		col := tablePrimaryKeyColumn(ptr)
+		if col == "" {
+			return nil
+		}
+		cols = append(cols, col)
+	}
+	return cols
+}
+
 func buildReplicatedBackfillGroups(
 	program GlobalIndexProgram,
 	baseShard distribution.ShardID,
+	pkCount int,
 	rows [][]shardservice.Cell,
 	unique bool,
 	workspace *GlobalIndexWorkspace,
@@ -533,10 +598,15 @@ func buildReplicatedBackfillGroups(
 	}
 	for i := range rows {
 		row := rows[i]
-		if len(row) != 2 || row[0].Null || row[1].Null || len(row[1].Bytes) == 0 {
+		if len(row) != pkCount+1 || row[pkCount].Null || len(row[pkCount].Bytes) == 0 {
 			return nil, ErrIndexBackfillTask
 		}
-		doc := row[1].Bytes
+		for ci := 0; ci < pkCount; ci++ {
+			if row[ci].Null {
+				return nil, ErrIndexBackfillTask
+			}
+		}
+		doc := row[pkCount].Bytes
 		route, present, err := program.RouteDocumentOptional(doc, workspace)
 		if err != nil {
 			return nil, err

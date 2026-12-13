@@ -35,10 +35,10 @@ func TestRestoreCatalogPreparingAuthorityIsNarrowAndRestoreOnly(t *testing.T) {
 	// Resolve the actual engine schema defaults instead of inventing a small
 	// fixture relation that conceals the pre-lookup response admission contract.
 	_, base.UserLimits, err = sqldriver.InitialReplicatedRelationManifest(base.Binding,
-		sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: "/id",
+		sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}},
-		sqldriver.InitialReplicatedRelationSchema{Table: gateway.ReplicatedCatalogTable, PrimaryKey: "/id"})
+		sqldriver.InitialReplicatedRelationSchema{Table: gateway.ReplicatedCatalogTable, PrimaryKeys: []string{"/id"}})
 	if err != nil || base.UserLimits.MaxDocumentBytes <= 1024 || base.UserLimits.MaxDocumentBytes > gateway.RestoreCatalogReadAdmissionBytes {
 		t.Fatalf("actual catalog schema limits=%+v err=%v", base.UserLimits, err)
 	}

@@ -53,7 +53,7 @@ func TestReplicatedSQLPointAdmissionSelectsSafeBoundPredicate(t *testing.T) {
 	state.Identity.Distribution, state.Identity.Shard = "data", "all"
 	request, inner := testReplicatedSQLPointCall(state, PrimaryKeyReadRequest{
 		Relation: 1, MaxDocumentBytes: 1024,
-		PrimaryPath: []byte("/id"), Keys: [][]byte{[]byte("key")},
+		PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{[]byte("key")},
 	})
 	owner := &replicatedSQLPointPathOwner{
 		fakeReplicatedOwner: &fakeReplicatedOwner{state: state},

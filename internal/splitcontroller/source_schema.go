@@ -26,6 +26,7 @@ func cloneSplitLocalIndexes(indexes []store.IndexDefinition) []store.IndexDefini
 
 func clonePlanSourceSchema(schema PlanSourceSchema) PlanSourceSchema {
 	schema.SQL = schema.SQL.Clone()
+	schema.Placement = schema.Placement.Clone()
 	schema.LocalIndexes = cloneSplitLocalIndexes(schema.LocalIndexes)
 	return schema
 }
@@ -45,7 +46,7 @@ func sameSplitLocalIndexes(left, right []store.IndexDefinition) bool {
 
 func samePlanSourceAuthority(left, right PlanSourceAuthority) bool {
 	return left.Group == right.Group && left.Command == right.Command && left.LogicalSchemaDigest == right.LogicalSchemaDigest && left.Schema.SQL.Equal(right.Schema.SQL) &&
-		left.Schema.Placement == right.Schema.Placement && sameSplitLocalIndexes(left.Schema.LocalIndexes, right.Schema.LocalIndexes)
+		left.Schema.Placement.Equal(right.Schema.Placement) && sameSplitLocalIndexes(left.Schema.LocalIndexes, right.Schema.LocalIndexes)
 }
 
 func (p *Plan) validateReplicatedSourceSchema() error {
@@ -90,7 +91,7 @@ func (p *Plan) validateReplicatedChildSchema(target ChildTarget) error {
 		}
 		logical, err := sqldriver.ReplicatedRelationManifestDigest(replica.SQL)
 		if err != nil || logical != sourceDigest || replica.Apply.Placement.Format != source.Placement.Format ||
-			replica.Apply.Placement.ShardKey != source.Placement.ShardKey || replica.Apply.Placement.TupleVersion != source.Placement.TupleVersion ||
+			!slices.Equal(replica.Apply.Placement.ShardKeys, source.Placement.ShardKeys) || replica.Apply.Placement.TupleVersion != source.Placement.TupleVersion ||
 			replica.Apply.Placement.MapperVersion != source.Placement.MapperVersion {
 			return errors.Join(ErrInvalidPlan, err)
 		}

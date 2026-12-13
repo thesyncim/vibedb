@@ -58,7 +58,7 @@ func ValidateReplicatedConflictAction(info TableInfo, action *sqlast.InsertConfl
 	if !ReplicatedConflictProgram(action) {
 		return errReplicatedConflictProgram
 	}
-	meta := &tableMeta{PrimaryKey: info.PrimaryKey, Schema: &schemaMeta{}}
+	meta := &tableMeta{PrimaryKey: info.PrimaryKey, PrimaryKeys: cloneStringSlice(info.PrimaryKeys), Schema: &schemaMeta{}}
 	for _, column := range info.Columns {
 		meta.Schema.Fields = append(meta.Schema.Fields, schemaFieldMeta{
 			Path:          column.Path,

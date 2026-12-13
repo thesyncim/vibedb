@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
@@ -55,7 +56,7 @@ type ReplicatedReadReuseSource interface {
 		bool, query.ExecOptions,
 	) (*ReplicatedReadLease, error)
 	AcquireReplicatedPointRead(
-		context.Context, replication.RelationID, []byte, bool, []byte, []byte,
+		context.Context, replication.RelationID, []byte, bool, []byte, [][]byte,
 		string, []ParamType, bool, query.ExecOptions,
 	) (*ReplicatedReadLease, error)
 }
@@ -84,7 +85,7 @@ func (l *ReplicatedReadLease) QueryInto(
 func (l *ReplicatedReadLease) QueryCandidateKeysInto(
 	ctx context.Context,
 	values []any,
-	primaryPath []byte,
+	primaryPaths [][]byte,
 	keys [][]byte,
 	dst *Cursor,
 ) error {
@@ -92,7 +93,7 @@ func (l *ReplicatedReadLease) QueryCandidateKeysInto(
 		return err
 	}
 	return l.slot.prepared.QueryCandidateKeysInto(
-		ctx, values, primaryPath, keys, dst,
+		ctx, values, primaryPaths, keys, dst,
 	)
 }
 
@@ -154,7 +155,8 @@ type replicatedReadReuseKey struct {
 	sql              string
 	paramTypes       []ParamType
 	relation         replication.RelationID
-	primaryPath      string
+	primaryPaths     [distribution.KeyspaceWidth]string
+	primaryPathCount uint8
 	schemaGeneration uint64
 	allocationGen    uint64
 	layoutToken      *catalogLayoutIdentity
@@ -163,14 +165,17 @@ type replicatedReadReuseKey struct {
 
 func (k replicatedReadReuseKey) owned() replicatedReadReuseKey {
 	k.sql = strings.Clone(k.sql)
-	k.primaryPath = strings.Clone(k.primaryPath)
+	for i := uint8(0); i < k.primaryPathCount; i++ {
+		k.primaryPaths[i] = strings.Clone(k.primaryPaths[i])
+	}
 	k.paramTypes = append([]ParamType(nil), k.paramTypes...)
 	return k
 }
 
 func (k replicatedReadReuseKey) equal(other replicatedReadReuseKey) bool {
 	if k.sql != other.sql || k.relation != other.relation ||
-		k.primaryPath != other.primaryPath || k.schemaGeneration != other.schemaGeneration ||
+		k.primaryPathCount != other.primaryPathCount || k.primaryPaths != other.primaryPaths ||
+		k.schemaGeneration != other.schemaGeneration ||
 		k.allocationGen != other.allocationGen ||
 		k.layoutToken != other.layoutToken ||
 		k.manifestDigest != other.manifestDigest ||
@@ -455,13 +460,13 @@ func (a *ReplicatedApply) AcquireReplicatedPointRead(
 	keyBytes []byte,
 	found bool,
 	raw []byte,
-	primaryPath []byte,
+	primaryPaths [][]byte,
 	text string,
 	parameterTypes []ParamType,
 	partialAggregate bool,
 	options query.ExecOptions,
 ) (*ReplicatedReadLease, error) {
-	return a.acquireReplicatedPointRead(ctx, relation, keyBytes, found, raw, primaryPath,
+	return a.acquireReplicatedPointRead(ctx, relation, keyBytes, found, raw, primaryPaths,
 		text, parameterTypes, partialAggregate, options, nil, false, [32]byte{}, false)
 }
 
@@ -469,14 +474,14 @@ func (a *ReplicatedApply) AcquireReplicatedPointRead(
 // zero or finished, must not be copied while active, and must remain alive until
 // Finish. The allocating API remains available for independently retained handles.
 func (a *ReplicatedApply) AcquireReplicatedPointReadInto(ctx context.Context,
-	relation replication.RelationID, keyBytes []byte, found bool, raw, primaryPath []byte,
+	relation replication.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
 	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
 	dst *ReplicatedReadLease,
 ) error {
 	if dst == nil || dst.cache != nil || dst.slot != nil {
 		return ErrReplicatedReadLeaseClosed
 	}
-	_, err := a.acquireReplicatedPointRead(ctx, relation, keyBytes, found, raw, primaryPath,
+	_, err := a.acquireReplicatedPointRead(ctx, relation, keyBytes, found, raw, primaryPaths,
 		text, parameterTypes, partialAggregate, options, dst, false, [32]byte{}, false)
 	return err
 }
@@ -487,7 +492,7 @@ func (a *ReplicatedApply) AcquireReplicatedPointReadInto(ctx context.Context,
 // and read a validated stored document, verifying the fence's manifest digest
 // avoids re-parsing and re-validating the JSON payload before query execution.
 func (a *ReplicatedApply) AcquireReplicatedTrustedPointReadInto(ctx context.Context,
-	relation replication.RelationID, keyBytes []byte, point replicatedstate.PointReadResult, primaryPath []byte,
+	relation replication.RelationID, keyBytes []byte, point replicatedstate.PointReadResult, primaryPaths [][]byte,
 	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
 	dst *ReplicatedReadLease,
 ) error {
@@ -504,27 +509,32 @@ func (a *ReplicatedApply) AcquireReplicatedTrustedPointReadInto(ctx context.Cont
 	if point.Fence.RelationManifestDigest != manifest {
 		return ErrReplicatedApplyMismatch
 	}
-	_, err = a.acquireReplicatedPointRead(ctx, relation, keyBytes, point.Found, point.Value, primaryPath,
+	_, err = a.acquireReplicatedPointRead(ctx, relation, keyBytes, point.Found, point.Value, primaryPaths,
 		text, parameterTypes, partialAggregate, options, dst, true, manifest, true)
 	return err
 }
 
 func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
-	relation replication.RelationID, keyBytes []byte, found bool, raw, primaryPath []byte,
+	relation replication.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
 	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
 	dst *ReplicatedReadLease, trustedPoint bool, knownManifest [32]byte, hasManifest bool,
 ) (*ReplicatedReadLease, error) {
 	if partialAggregate || !replicatedReadReuseTextBound(text) ||
 		!replicatedReadReuseParamTypesBound(parameterTypes) ||
-		len(primaryPath) > replicatedReadReuseMaxPath {
+		len(primaryPaths) == 0 || len(primaryPaths) > distribution.KeyspaceWidth {
 		return nil, ErrReplicatedReadReuseUnsupported
+	}
+	for _, p := range primaryPaths {
+		if len(p) == 0 || len(p) > replicatedReadReuseMaxPath {
+			return nil, ErrReplicatedReadReuseUnsupported
+		}
 	}
 	var manifest [32]byte
 	if hasManifest {
 		manifest = knownManifest
 	}
 	key, err := a.readReuseKey(
-		relation, byteview.String(primaryPath), text, parameterTypes, manifest,
+		relation, primaryPaths, text, parameterTypes, manifest,
 	)
 	if err != nil {
 		return nil, err
@@ -540,7 +550,7 @@ func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
 	if lease != nil {
 		if bindErr := a.bindWarmPointReadSlot(
 			ctx, cache, slot, lease, relation, keyBytes, found,
-			raw, primaryPath, key, options, trustedPoint,
+			raw, primaryPaths, key, options, trustedPoint,
 		); bindErr != nil {
 			_ = cache.finish(lease, bindErr)
 			return nil, bindErr
@@ -549,7 +559,7 @@ func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
 	}
 	return a.acquireReplicatedPointReadCold(
 		ctx, cache, slot, relation, keyBytes, found, raw,
-		primaryPath, text, parameterTypes, key, options, dst,
+		primaryPaths, text, parameterTypes, key, options, dst,
 	)
 }
 
@@ -561,14 +571,15 @@ func (a *ReplicatedApply) bindWarmPointReadSlot(
 	relation replication.RelationID,
 	keyBytes []byte,
 	found bool,
-	raw, primaryPath []byte,
+	raw []byte,
+	primaryPaths [][]byte,
 	key replicatedReadReuseKey,
 	options query.ExecOptions,
 	trustedPoint bool,
 ) error {
 	defer retireReplicatedReadLeaseOnPanic(cache, slot, lease)
 	if constructErr := a.bindPointExecutionChecked(
-		ctx, relation, keyBytes, found, raw, primaryPath,
+		ctx, relation, keyBytes, found, raw, primaryPaths,
 		options, slot.reader, trustedPoint,
 	); constructErr != nil {
 		return constructErr
@@ -586,7 +597,8 @@ func (a *ReplicatedApply) acquireReplicatedPointReadCold(
 	relation replication.RelationID,
 	keyBytes []byte,
 	found bool,
-	raw, primaryPath []byte,
+	raw []byte,
+	primaryPaths [][]byte,
 	text string,
 	parameterTypes []ParamType,
 	key replicatedReadReuseKey,
@@ -606,7 +618,7 @@ func (a *ReplicatedApply) acquireReplicatedPointReadCold(
 	}()
 
 	reader, err := a.newPointReadSessionInto(
-		ctx, relation, keyBytes, found, raw, primaryPath, options, nil,
+		ctx, relation, keyBytes, found, raw, primaryPaths, options, nil,
 	)
 	if err != nil {
 		cache.cancelReservation(slot)
@@ -980,8 +992,13 @@ func retainedReplicatedReadSlotBytes(
 	if !addRetainedBytes(&retained, int64(cap(slot.reader.conn.args))*int64(unsafe.Sizeof(any(nil)))) {
 		return 0, false
 	}
-	if !addRetainedBytes(&retained, int64(len(slot.key.sql))) || !addRetainedBytes(&retained, int64(len(slot.key.primaryPath))) {
+	if !addRetainedBytes(&retained, int64(len(slot.key.sql))) {
 		return 0, false
+	}
+	for i := uint8(0); i < slot.key.primaryPathCount; i++ {
+		if !addRetainedBytes(&retained, int64(len(slot.key.primaryPaths[i]))) {
+			return 0, false
+		}
 	}
 	if !addRetainedCapacityBytes(&retained, cap(slot.key.paramTypes), unsafe.Sizeof(ParamType(0))) {
 		return 0, false
@@ -1084,7 +1101,8 @@ func (c *replicatedReadReuseCache) shutdown() {
 
 func (a *ReplicatedApply) readReuseKey(
 	relation replication.RelationID,
-	primaryPath, text string,
+	primaryPaths [][]byte,
+	text string,
 	parameterTypes []ParamType,
 	manifest [32]byte,
 ) (replicatedReadReuseKey, error) {
@@ -1118,7 +1136,7 @@ func (a *ReplicatedApply) readReuseKey(
 			return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
 		}
 		table = a.database.tables[base.Relations[int(relation)-1].Table]
-		if table == nil || table.meta == nil || table.meta.PrimaryKey != primaryPath {
+		if table == nil || table.meta == nil || !primaryPathsMatchTable(primaryPaths, table.meta.PrimaryKey, table.meta.PrimaryKeys) {
 			return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
 		}
 	}
@@ -1129,14 +1147,18 @@ func (a *ReplicatedApply) readReuseKey(
 			return replicatedReadReuseKey{}, err
 		}
 	}
-	return replicatedReadReuseKey{
+	key := replicatedReadReuseKey{
 		sql: text, paramTypes: parameterTypes,
-		relation: relation, primaryPath: primaryPath,
+		relation: relation, primaryPathCount: uint8(len(primaryPaths)),
 		schemaGeneration: uint64(base.Binding.Authority.SchemaGeneration),
 		allocationGen:    uint64(base.Binding.AllocationGeneration),
 		layoutToken:      layoutIdentityToken(a.database.layoutEpoch.Load()),
 		manifestDigest:   manifest,
-	}, nil
+	}
+	for i := range primaryPaths {
+		key.primaryPaths[i] = byteview.String(primaryPaths[i])
+	}
+	return key, nil
 }
 
 func (a *ReplicatedApply) readReuseDataKey(
@@ -1155,17 +1177,20 @@ func (a *ReplicatedApply) readReuseDataKey(
 		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
 	}
 	var relation replication.RelationID
-	var primaryPath string
+	var keyPaths [distribution.KeyspaceWidth]string
+	var keyPathCount uint8
 	for ordinal := range base.Relations {
 		if base.Relations[ordinal].Table == base.UserTable {
 			relation = replication.RelationID(ordinal + 1)
 			if table := a.database.tables[base.UserTable]; table != nil && table.meta != nil {
-				primaryPath = table.meta.PrimaryKey
+				pks := tableMetaPrimaryKeys(table.meta)
+				keyPathCount = uint8(len(pks))
+				copy(keyPaths[:], pks)
 			}
 			break
 		}
 	}
-	if relation == 0 || primaryPath == "" {
+	if relation == 0 || keyPathCount == 0 {
 		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
 	}
 	if manifest == ([32]byte{}) {
@@ -1177,7 +1202,7 @@ func (a *ReplicatedApply) readReuseDataKey(
 	}
 	return replicatedReadReuseKey{
 		sql: text, paramTypes: parameterTypes,
-		relation: relation, primaryPath: primaryPath,
+		relation: relation, primaryPaths: keyPaths, primaryPathCount: keyPathCount,
 		schemaGeneration: uint64(base.Binding.Authority.SchemaGeneration),
 		allocationGen:    uint64(base.Binding.AllocationGeneration),
 		layoutToken:      layoutIdentityToken(a.database.layoutEpoch.Load()),
@@ -1219,13 +1244,32 @@ func (a *ReplicatedApply) bindReplicatedReadReuseKey(
 		key.relation == 0 || int(key.relation) > len(base.Relations) ||
 		base.Relations[int(key.relation)-1].Table != base.UserTable ||
 		prepared.statement.query.Collection() != base.UserTable ||
-		preparedReadPrimaryPath(prepared.statement) != key.primaryPath {
+		!preparedReadPrimaryKeyMatches(prepared.statement, key) {
 		return key, ErrReplicatedReadReuseUnsupported
 	}
 	// Never relabel an old preparation with a newly published epoch. Both the
 	// attached transaction and the currently published layout must match the
 	// identity captured before preparation/lookup.
 	return key, nil
+}
+
+func preparedReadPrimaryKeyMatches(statement *stmt, key replicatedReadReuseKey) bool {
+	if statement == nil || key.primaryPathCount == 0 {
+		return false
+	}
+	if key.primaryPathCount == 1 {
+		return preparedReadPrimaryPath(statement) == key.primaryPaths[0]
+	}
+	if statement.primaryRange != nil && statement.primaryRange.exactPoint &&
+		int(key.primaryPathCount) == len(statement.primaryRange.paths) {
+		for i := uint8(0); i < key.primaryPathCount; i++ {
+			if statement.primaryRange.paths[i] != key.primaryPaths[i] {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func preparedReadPrimaryPath(statement *stmt) string {
@@ -1308,7 +1352,7 @@ func (s *stmt) replicatedReadReuseEligible() bool {
 			return false
 		}
 	}
-	if s.primaryPoint {
+	if s.primaryPoint || (s.primaryRange != nil && s.primaryRange.exactPoint) {
 		// A point source has at most one row and therefore does not need a
 		// literal LIMIT. Parameterized limits remain unsupported below.
 	} else if s.primaryRange == nil || !s.primaryRange.coversPredicate {
@@ -1322,7 +1366,7 @@ func (s *stmt) replicatedReadReuseEligible() bool {
 		if err != nil || limit < 0 || limit > replicatedReadReuseMaxLimit {
 			return false
 		}
-	} else if !s.primaryPoint {
+	} else if !s.primaryPoint && (s.primaryRange == nil || !s.primaryRange.exactPoint) {
 		return false
 	}
 	return true
@@ -1349,6 +1393,9 @@ func (s *stmt) resetReadForReuse() error {
 		// The program originally borrows a catalog primary-path string. Its
 		// idle copy must own only these bytes, not a larger catalog source.
 		s.primaryRange.path = strings.Clone(s.primaryRange.path)
+		if len(s.primaryRange.paths) != 0 {
+			s.primaryRange.paths = cloneStringSlice(s.primaryRange.paths)
+		}
 		s.primaryRangePathOwned = true
 	}
 	s.reuseRetainedBytes = queryBytes

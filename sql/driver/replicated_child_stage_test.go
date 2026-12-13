@@ -26,7 +26,7 @@ import (
 func TestReplicatedChildStageArtifactProfileBindsExactSQLTarget(t *testing.T) {
 	fixture := newReplicatedChildSourceFixture(t)
 	identity := ReplicatedShardStoreIdentity{
-		Binding: testReplicatedBinding(71), UserTable: "docs", UserPrimaryKey: "/id",
+		Binding: testReplicatedBinding(71), UserTable: "docs", UserPrimaryKeys: []string{"/id"},
 		RelationCount: 1,
 	}
 	identity.Binding.Distribution = "accounts"
@@ -206,12 +206,12 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		(rangesplit.CutoverCertificate{}), fixture.targetBootstrap,
 		replicatedstate.SnapshotArtifactOptions{},
 	); !errors.Is(err, ErrReplicatedChildStageProof) || result.Apply != nil ||
-		result.ApplyIdentity != (ReplicatedApplyIdentity{}) || result.SnapshotBase != nil {
+		!result.ApplyIdentity.IsZero() || result.SnapshotBase != nil {
 		t.Fatalf("wrong certificate activation = %+v, %v", result, err)
 	}
 	invalid := replicatedstate.SnapshotArtifactOptions{TargetChunkBytes: 1}
 	if result, err := stage.Activate(certificate, fixture.targetBootstrap, invalid); err == nil ||
-		result.Apply != nil || result.ApplyIdentity != (ReplicatedApplyIdentity{}) ||
+		result.Apply != nil || !result.ApplyIdentity.IsZero() ||
 		result.SnapshotBase != nil || result.ArtifactManifest.Digest != ([32]byte{}) {
 		t.Fatalf("invalid artifact options activation = %+v, %v", result, err)
 	}
@@ -236,7 +236,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		certificate, fixture.targetBootstrap,
 		replicatedstate.SnapshotArtifactOptions{}, publication,
 	)
-	if unknown.ApplyIdentity != reservedApply || (unknownPublication &&
+	if !unknown.ApplyIdentity.Equal(reservedApply) || (unknownPublication &&
 		(unknown.Apply != nil || !errors.Is(err, durable.ErrCommitOutcomeUnknown))) ||
 		(!unknownPublication && (unknown.Apply == nil || err != nil)) {
 		t.Fatalf("unknown descriptor publication = %+v, %v", unknown, err)
@@ -276,7 +276,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	resumed, resumedIdentity, err := OpenReplicatedShardStoreForChildStageResume(
 		path, base, applyOptions,
 	)
-	if err != nil || resumedIdentity != unknown.ApplyIdentity {
+	if err != nil || !resumedIdentity.Equal(unknown.ApplyIdentity) {
 		t.Fatalf("child-stage resume open = %+v, %v", resumedIdentity, err)
 	}
 	db = resumed
@@ -307,7 +307,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		replicatedstate.SnapshotArtifactOptions{},
 	)
 	restoreSeedFault()
-	if settledSeed.Apply == nil || settledSeed.ApplyIdentity != unknown.ApplyIdentity ||
+	if settledSeed.Apply == nil || !settledSeed.ApplyIdentity.Equal(unknown.ApplyIdentity) ||
 		settledSeed.SnapshotBase == nil || err != nil {
 		t.Fatalf("settled initial seed certificate = %+v, %v", settledSeed, err)
 	}
@@ -334,7 +334,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	resumed, resumedIdentity, err = OpenReplicatedShardStoreForChildStageResume(
 		path, base, applyOptions,
 	)
-	if err != nil || resumedIdentity != unknown.ApplyIdentity {
+	if err != nil || !resumedIdentity.Equal(unknown.ApplyIdentity) {
 		t.Fatalf("initial-certificate child resume = %+v, %v", resumedIdentity, err)
 	}
 	db = resumed
@@ -357,7 +357,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	if err != nil {
 		t.Fatal(err)
 	}
-	if activated.Apply == nil || activated.ApplyIdentity != unknown.ApplyIdentity ||
+	if activated.Apply == nil || !activated.ApplyIdentity.Equal(unknown.ApplyIdentity) ||
 		activated.SnapshotBase == nil || activated.ArtifactManifest.UserRows != 1 ||
 		activated.ArtifactManifest.State.Applied != certificate.SourceCut().Applied {
 		t.Fatalf("activation = %+v", activated)
@@ -425,7 +425,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	resumed, resumedIdentity, err = OpenReplicatedShardStoreForChildStageResume(
 		path, base, applyOptions,
 	)
-	if err != nil || resumedIdentity != activated.ApplyIdentity {
+	if err != nil || !resumedIdentity.Equal(activated.ApplyIdentity) {
 		t.Fatalf("final-certificate child resume = %+v, %v", resumedIdentity, err)
 	}
 	db = resumed
@@ -444,7 +444,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		certificate, fixture.targetBootstrap,
 		replicatedstate.SnapshotArtifactOptions{},
 	)
-	if err != nil || retried.ApplyIdentity != activated.ApplyIdentity ||
+	if err != nil || !retried.ApplyIdentity.Equal(activated.ApplyIdentity) ||
 		retried.ArtifactManifest.Digest != activated.ArtifactManifest.Digest {
 		t.Fatalf("retry after final seed certificate = %+v, %v", retried, err)
 	}
@@ -485,7 +485,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	reopenedApply, reopenedIdentity, err := reopened.OpenReplicatedApply(
 		base, fixture.targetBootstrap, applyOptions,
 	)
-	if err != nil || reopenedIdentity != activated.ApplyIdentity ||
+	if err != nil || !reopenedIdentity.Equal(activated.ApplyIdentity) ||
 		reopenedApply.Published().Applied != certificate.SourceCut().Applied {
 		t.Fatalf("reopened child apply = %+v, %+v, %v", reopenedApply, reopenedIdentity, err)
 	}

@@ -115,7 +115,7 @@ const canonicalRF3Manifest = `{
 		"request_ledger_range_end": "",
 		"request_ledger_range_identity": "",
         "format": 0,
-        "shard_key": "id",
+        "shard_keys": ["id"],
         "tuple_version": 1,
         "mapper_version": 1
       },
@@ -198,7 +198,7 @@ func TestLoadRF3ManifestCanonical(t *testing.T) {
 		registry.StageCheckpointBytes != 33554432 || registry.Table != "docs" ||
 		registry.StaticBootstrapPath != "/srv/vibedb/split-children/static-bootstrap.pb" ||
 		registry.ReplicaSetVersion != 1 || registry.MemberCount != rf3ManifestMembers ||
-		registry.WAL.KeyID != "production-key-1" || registry.Apply.ShardKey != "id" {
+		registry.WAL.KeyID != "production-key-1" || len(registry.Apply.ShardKeys) != 1 || registry.Apply.ShardKeys[0] != "id" {
 		t.Fatalf("split child registry = %+v", registry)
 	}
 	control := manifest.ReplicaControl
@@ -690,7 +690,7 @@ func TestRF3ManifestAcceptsMoreThan64Groups(t *testing.T) {
 					"request_ledger_range_end": "",
 					"request_ledger_range_identity": "",
 					"format": 0,
-					"shard_key": "id",
+					"shard_keys": ["id"],
 					"tuple_version": 1,
 					"mapper_version": 1
 				},

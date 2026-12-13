@@ -346,7 +346,7 @@ func (s *stmt) queryRows(ctx context.Context, args []any) (*rows, error) {
 func (s *stmt) queryRowsCandidates(
 	ctx context.Context,
 	args []any,
-	primaryPath []byte,
+	primaryPaths [][]byte,
 	candidateKeys [][]byte,
 ) (*rows, error) {
 	defer clear(args)
@@ -373,7 +373,7 @@ func (s *stmt) queryRowsCandidates(
 		return nil, err
 	}
 	if s.conn.pointRead != nil {
-		return s.queryPointExecution(ctx, args, primaryPath, candidateKeys)
+		return s.queryPointExecution(ctx, args, primaryPaths, candidateKeys)
 	}
 	if s.tempOp || s.hasTempDep {
 		if candidateRead {
@@ -581,7 +581,7 @@ func (s *stmt) queryRowsCandidates(
 				ErrMaterializedViewNotPopulated, s.query.Collection(),
 			)
 		}
-		if candidateRead && !bytes.Equal(primaryPath, byteview.Bytes(state.primaryKey)) {
+		if candidateRead && !primaryPathsMatchTable(primaryPaths, state.primaryKey, state.primaryKeys) {
 			return nil, errors.New("vibedb: candidate primary path does not match the live table")
 		}
 		var source query.Source
@@ -801,7 +801,7 @@ func (s *stmt) queryRowsCandidates(
 			ErrMaterializedViewNotPopulated, s.query.Collection(),
 		)
 	}
-	if candidateRead && !bytes.Equal(primaryPath, byteview.Bytes(t.meta.PrimaryKey)) {
+	if candidateRead && !primaryPathsMatchTable(primaryPaths, t.meta.PrimaryKey, t.meta.PrimaryKeys) {
 		s.conn.db.mu.RUnlock()
 		return nil, errors.New("vibedb: candidate primary path does not match the live table")
 	}

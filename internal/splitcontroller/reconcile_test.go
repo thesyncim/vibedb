@@ -564,7 +564,7 @@ func testChildTarget(
 				CaptureStorage:   "capture-" + strconv.Itoa(index+1),
 				ValidationDigest: sha256.Sum256([]byte("apply-validation-" + strconv.Itoa(index+1))),
 				MaxSessions:      1, RetryWindow: 1,
-				Placement: sqldriver.ReplicatedPlacementProfile{ShardKey: "/id", Range: child.Range},
+				Placement: sqldriver.ReplicatedPlacementProfile{ShardKeys: []string{"/id"}, Range: child.Range},
 			},
 			CertificateDigest: sha256.Sum256([]byte("replica-certificate-" + strconv.Itoa(index+1))),
 		}

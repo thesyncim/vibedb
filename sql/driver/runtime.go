@@ -897,20 +897,20 @@ func (p *Prepared) QueryInto(
 func (p *Prepared) QueryCandidateKeysInto(
 	ctx context.Context,
 	values []any,
-	primaryPath []byte,
+	primaryPaths [][]byte,
 	keys [][]byte,
 	dst *Cursor,
 ) error {
-	if len(primaryPath) == 0 || len(keys) == 0 {
+	if len(primaryPaths) == 0 || len(keys) == 0 {
 		return p.fail(errors.New("vibedb: candidate-key query requires at least one key"))
 	}
-	return p.queryInto(ctx, values, primaryPath, keys, dst)
+	return p.queryInto(ctx, values, primaryPaths, keys, dst)
 }
 
 func (p *Prepared) queryInto(
 	ctx context.Context,
 	values []any,
-	primaryPath []byte,
+	primaryPaths [][]byte,
 	keys [][]byte,
 	dst *Cursor,
 ) error {
@@ -952,7 +952,7 @@ func (p *Prepared) queryInto(
 		}
 	}()
 	p.session.conn.argsRawValidated = true
-	rowset, err := p.statement.queryRowsCandidates(ctx, args, primaryPath, keys)
+	rowset, err := p.statement.queryRowsCandidates(ctx, args, primaryPaths, keys)
 	p.session.conn.argsRawValidated = false
 	finished = true
 	err = scope.finish(err)

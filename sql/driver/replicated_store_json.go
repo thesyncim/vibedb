@@ -44,11 +44,11 @@ var (
 		"relation", "kind", "table", "storage", "limits", "local_index_digest",
 		"index_id", "incarnation", "locator_count", "unique", "key_encoding",
 		"key_arity", "tuple_version", "mapper_version", "bucket_bits",
-		"schema_digest",
+		"schema_digest", "columnar",
 	)
 	replicatedStoreFields = vibejson.MakeFieldSet(
 		"format", "binding", "log_id", "user_table", "user_storage",
-		"user_primary_key", "user_limits", "sidecars",
+		"user_primary_keys", "user_limits", "sidecars",
 		"relation_schema_generation", "relation_manifest_digest", "relations",
 	)
 )
@@ -70,7 +70,7 @@ var (
 	}
 	replicatedStoreFieldNames = [...]string{
 		"format", "binding", "log_id", "user_table", "user_storage",
-		"user_primary_key", "user_limits", "sidecars",
+		"user_primary_keys", "user_limits", "sidecars",
 		"relation_schema_generation", "relation_manifest_digest", "relations",
 	}
 )
@@ -99,7 +99,7 @@ func validateReplicatedRelationGrammar(r ReplicatedShardRelationIdentity) error 
 			return fmt.Errorf("%w: invalid JSON relation identity", ErrReplicatedShardStoreProfile)
 		}
 	case ReplicatedShardRelationGlobalIndex:
-		if r.LocalIndexDigest != ([sha256.Size]byte{}) || r.SchemaDigest != ([sha256.Size]byte{}) || r.IndexID == 0 ||
+		if r.LocalIndexDigest != ([sha256.Size]byte{}) || r.SchemaDigest != ([sha256.Size]byte{}) || r.Columnar || r.IndexID == 0 ||
 			r.Incarnation == 0 || r.LocatorCount == 0 || r.LocatorCount > 8 ||
 			!validReplicatedGlobalIndexPlacement(
 				r.KeyEncoding, r.KeyArity, r.TupleVersion, r.MapperVersion, r.BucketBits,
@@ -239,7 +239,8 @@ func (i *replicatedStoreIdentityVibe) MarshalVibeJSON(
 	w = appendReplicatedHexString(w, identity.LogID[:])
 	w = w.RawUnchecked(`,"user_table":`).String(identity.UserTable)
 	w = w.RawUnchecked(`,"user_storage":`).String(identity.UserStorage)
-	w = w.RawUnchecked(`,"user_primary_key":`).String(identity.UserPrimaryKey)
+	w = w.RawUnchecked(`,"user_primary_keys":`)
+	w = appendReplicatedStringArray(w, identity.UserPrimaryKeys)
 	w = w.RawUnchecked(`,"user_limits":`)
 	w = appendReplicatedLimits(w, identity.UserLimits)
 	w = w.RawUnchecked(`,"sidecars":`)
@@ -320,6 +321,9 @@ func appendReplicatedRelation(
 	if r.SchemaDigest != ([sha256.Size]byte{}) {
 		w = w.RawUnchecked(`,"schema_digest":`)
 		w = appendReplicatedHexString(w, r.SchemaDigest[:])
+	}
+	if r.Columnar {
+		w = w.RawUnchecked(`,"columnar":true`)
 	}
 	return w.RawByteUnchecked('}')
 }
@@ -611,6 +615,8 @@ func decodeReplicatedRelationVibe(
 			err = decodeReplicatedLowerHex(c, decoded.SchemaDigest[:],
 				"vibedb: replicated schema_digest must be lowercase SHA-256 hexadecimal",
 				"vibedb: replicated schema_digest")
+		case 16:
+			err = c.Bool(&decoded.Columnar)
 		}
 		if err != nil {
 			return err
@@ -670,7 +676,10 @@ func decodeReplicatedStoreIdentityVibe(
 		case 4:
 			err = c.String(&decoded.UserStorage)
 		case 5:
-			err = c.String(&decoded.UserPrimaryKey)
+			err = decodeReplicatedPointerArray(
+				c, "replicated user_primary_keys", distribution.KeyspaceWidth,
+				&decoded.UserPrimaryKeys,
+			)
 		case 6:
 			err = checkReplicatedValueByteBound(
 				c, maxReplicatedLimitsJSONBytes,

@@ -130,7 +130,7 @@ func TestReplicatedApplyRetriesRetainedCandidateDetachBeforeReplacement(t *testi
 			return false, injected
 		},
 	)
-	if claim != nil || identity != (ReplicatedApplyIdentity{}) ||
+	if claim != nil || !identity.IsZero() ||
 		!errors.Is(err, injected) {
 		t.Fatalf("blocked activation = %p,%+v,%v", claim, identity, err)
 	}
@@ -185,7 +185,7 @@ func TestReplicatedApplyRetriesRetainedCandidateDetachBeforeReplacement(t *testi
 	reopenedClaim, reopenedIdentity, err := reopened.OpenReplicatedApply(
 		base, bootstrap, options,
 	)
-	if err != nil || reopenedClaim == nil || reopenedIdentity != identity {
+	if err != nil || reopenedClaim == nil || !reopenedIdentity.Equal(identity) {
 		t.Fatalf("reacquire activation after detach retry = %p,%+v,%v",
 			reopenedClaim, reopenedIdentity, err)
 	}

@@ -212,12 +212,13 @@ func TestStatementContextConcurrentValueAndCancelRace(t *testing.T) {
 
 func TestCachedScanSQLZeroAlloc(t *testing.T) {
 	store := &ReplicatedShardParticipantStore{}
+	pkCols := []string{"id"}
 	// Warm cache entry.
-	if got := store.cachedScanSQL("users", "id"); got != "SELECT id FROM users" {
+	if got := store.cachedScanSQL("users", pkCols); got != "SELECT id FROM users" {
 		t.Fatalf("cachedScanSQL = %q", got)
 	}
 	allocs := testing.AllocsPerRun(500, func() {
-		if got := store.cachedScanSQL("users", "id"); got != "SELECT id FROM users" {
+		if got := store.cachedScanSQL("users", pkCols); got != "SELECT id FROM users" {
 			t.Fatalf("cachedScanSQL = %q", got)
 		}
 	})

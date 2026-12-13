@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -186,7 +187,7 @@ func (s *ReplicatedShardParticipantStore) encodeRowLockKeys(
 ) ([]shardservice.ReplicatedRowLockKey, error) {
 	out := make([]shardservice.ReplicatedRowLockKey, len(keys))
 	for i, key := range keys {
-		table, pk, ok := DecodeDistributedKey(key)
+		table, raw, isOrdered, ok := DecodeDistributedKeyAny(key)
 		if !ok {
 			return nil, fmt.Errorf("gateway: invalid distributed row-lock key %q", key)
 		}
@@ -194,6 +195,14 @@ func (s *ReplicatedShardParticipantStore) encodeRowLockKeys(
 		if err != nil {
 			return nil, err
 		}
+		if isOrdered {
+			out[i] = shardservice.ReplicatedRowLockKey{
+				Relation: profile.Relation,
+				Key:      bytes.Clone(raw),
+			}
+			continue
+		}
+		pk := string(raw)
 		var hint replicatedKeyKind
 		g.mu.RLock()
 		if obs, hasObs := g.txnReadLocked(txnID, key); hasObs {
@@ -213,7 +222,7 @@ func (s *ReplicatedShardParticipantStore) encodeRowLockKeys(
 		scalar := primary
 		if fallback != nil {
 			// Disambiguate numeric-looking PK against actual shard storage once and cache scalarKind.
-			_, discovered, readErr := s.readPointFromShard(authCtx, groupID, table, pk, hint)
+			_, discovered, readErr := s.readPointFromShard(authCtx, groupID, table, pk, nil, hint)
 			if readErr == nil && discovered != replicatedKeyKindUnknown {
 				g.mu.Lock()
 				ks := g.getOrCreateKey(key)

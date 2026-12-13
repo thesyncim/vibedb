@@ -157,23 +157,23 @@ func newRF3DMLCluster(t *testing.T) (*rf3DMLCluster, [2]string) {
 
 	profiles := []ReplicatedTableProfile{
 		{
-			Table: "accounts", Relation: 1, PrimaryKey: "/id", SchemaGeneration: 8,
+			Table: "accounts", Relation: 1, PrimaryKeys: []string{"/id"}, SchemaGeneration: 8,
 			LogicalSchemaDigest: replication.Digest{10}, MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20,
 		},
 		{
-			Table: "archive", Relation: 2, PrimaryKey: "/id", SchemaGeneration: 8,
+			Table: "archive", Relation: 2, PrimaryKeys: []string{"/id"}, SchemaGeneration: 8,
 			LogicalSchemaDigest: replication.Digest{10}, MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20,
 		},
 		{
-			Table: "archive_noidx", Relation: 3, PrimaryKey: "/id", SchemaGeneration: 8,
+			Table: "archive_noidx", Relation: 3, PrimaryKeys: []string{"/id"}, SchemaGeneration: 8,
 			LogicalSchemaDigest: replication.Digest{10}, MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20,
 		},
 		{
-			Table: "accounts_email", Relation: 4, PrimaryKey: "/email", SchemaGeneration: 8,
+			Table: "accounts_email", Relation: 4, PrimaryKeys: []string{"/email"}, SchemaGeneration: 8,
 			LogicalSchemaDigest: replication.Digest{10}, MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20,
 		},
 		{
-			Table: "archive_email", Relation: 5, PrimaryKey: "/email", SchemaGeneration: 8,
+			Table: "archive_email", Relation: 5, PrimaryKeys: []string{"/email"}, SchemaGeneration: 8,
 			LogicalSchemaDigest: replication.Digest{10}, MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20,
 		},
 	}
@@ -182,13 +182,13 @@ func newRF3DMLCluster(t *testing.T) (*rf3DMLCluster, [2]string) {
 		{
 			IndexID: 19, Incarnation: 1, Table: "accounts", Name: "idx_accounts_email",
 			Relation: "accounts_email", Paths: []string{"/email"},
-			LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+			LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
 			Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
 		},
 		{
 			IndexID: 20, Incarnation: 1, Table: "archive", Name: "idx_archive_email",
 			Relation: "archive_email", Paths: []string{"/email"},
-			LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+			LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
 			Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
 		},
 	}

@@ -62,9 +62,9 @@ type IndexDescriptor struct {
 	Paths    []string
 	// LocatorPaths identify the base row carried by a global entry. They must
 	// include every base placement path so locators can be grouped by owner and
-	// PrimaryPath so the owner can use its native primary-key point lane.
+	// PrimaryPaths so the owner can use its native primary-key point lane.
 	LocatorPaths []string
-	PrimaryPath  string
+	PrimaryPaths []string
 	Flags        IndexFlags
 	Lifecycle    IndexLifecycle
 }
@@ -358,12 +358,36 @@ type plannerIndexBuild struct {
 }
 
 type plannerGlobalIndexProgram struct {
-	ordinal      uint32
-	pointerBase  uint32
-	keyCount     uint8
-	locatorCount uint8
-	primary      uint8
-	_            uint8
+	ordinal       uint32
+	pointerBase   uint32
+	keyCount      uint8
+	locatorCount  uint8
+	primaryPacked uint16
+}
+
+func packGlobalIndexPrimaryOrdinals(ordinals []uint8) uint16 {
+	packed := uint16(len(ordinals) - 1)
+	for i, ord := range ordinals {
+		packed |= uint16(ord&0x7) << (2 + 3*i)
+	}
+	return packed
+}
+
+func (p plannerGlobalIndexProgram) primaryCount() uint8 {
+	return uint8(p.primaryPacked&0x3) + 1
+}
+
+func (p plannerGlobalIndexProgram) primaryOrdinal(i uint8) uint8 {
+	return uint8((p.primaryPacked >> (2 + 3*i)) & 0x7)
+}
+
+func (p plannerGlobalIndexProgram) primaryPaths(locators []string) []string {
+	n := p.primaryCount()
+	out := make([]string, n)
+	for i := uint8(0); i < n; i++ {
+		out[i] = locators[p.primaryOrdinal(i)]
+	}
+	return out
 }
 
 const plannerGlobalIndexProgramBytes = unsafe.Sizeof(plannerGlobalIndexProgram{})
@@ -465,9 +489,9 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 				return plannerIndexBuild{}, indexCatalogError(d,
 					"local index must not carry base locator paths")
 			}
-			if d.PrimaryPath != "" {
+			if len(d.PrimaryPaths) != 0 {
 				return plannerIndexBuild{}, indexCatalogError(d,
-					"local index must not name a base primary-key path")
+					"local index must not name base primary-key paths")
 			}
 		} else {
 			if err := validateIndexCatalogName("relation", d.Relation); err != nil {
@@ -507,9 +531,21 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 						fmt.Sprintf("global locator does not contain base shard-key path %q", shardPath))
 				}
 			}
-			if d.PrimaryPath == "" || !slices.Contains(d.LocatorPaths, d.PrimaryPath) {
+			if len(d.PrimaryPaths) < 1 || len(d.PrimaryPaths) > distribution.KeyspaceWidth {
 				return plannerIndexBuild{}, indexCatalogError(d,
-					"global locator does not contain its primary-key path")
+					"global locator must carry 1 to 4 primary-key paths")
+			}
+			for pi, primaryPath := range d.PrimaryPaths {
+				if primaryPath == "" || !slices.Contains(d.LocatorPaths, primaryPath) {
+					return plannerIndexBuild{}, indexCatalogError(d,
+						"global locator does not contain its primary-key path")
+				}
+				for prev := 0; prev < pi; prev++ {
+					if d.PrimaryPaths[prev] == primaryPath {
+						return plannerIndexBuild{}, indexCatalogError(d,
+							"global primary-key paths must be unique")
+					}
+				}
 			}
 		}
 		pathCount += uint64(len(d.Paths) + len(d.LocatorPaths))
@@ -630,12 +666,15 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 		}
 		build.indexes[i] = entry
 		if d.Flags&IndexGlobal != 0 {
-			primary := slices.Index(d.LocatorPaths, d.PrimaryPath)
+			var primaryOrds [distribution.KeyspaceWidth]uint8
+			for pi, pp := range d.PrimaryPaths {
+				primaryOrds[pi] = uint8(slices.Index(d.LocatorPaths, pp))
+			}
 			build.relations[i] = placementOrdinals[d.Relation]
 			build.globalPrograms = append(build.globalPrograms, plannerGlobalIndexProgram{
 				ordinal: uint32(i), pointerBase: uint32(len(build.globalPointerRefs)),
 				keyCount: uint8(len(d.Paths)), locatorCount: uint8(len(d.LocatorPaths)),
-				primary: uint8(primary),
+				primaryPacked: packGlobalIndexPrimaryOrdinals(primaryOrds[:len(d.PrimaryPaths)]),
 			})
 			build.globalPointerRefs = append(
 				build.globalPointerRefs, build.paths[entry.pathBase:pathBase]...,

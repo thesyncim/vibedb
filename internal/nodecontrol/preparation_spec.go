@@ -57,7 +57,7 @@ type PreparationApplyProfile struct {
 	MaxCollections                   int      `json:"max_collections"`
 	MaxDocuments                     int      `json:"max_documents"`
 	MaxBytes                         int64    `json:"max_bytes"`
-	ShardKey                         string   `json:"shard_key"`
+	ShardKeys                        []string `json:"shard_keys"`
 	RequestLedgerCapacityBytes       uint64   `json:"request_ledger_capacity_bytes"`
 	RequestLedgerCleanupReserveBytes uint64   `json:"request_ledger_cleanup_reserve_bytes"`
 	RequestLedgerRangeStart          [32]byte `json:"request_ledger_range_start"`
@@ -136,7 +136,7 @@ func (spec PreparationSpec) ValidateAgainst(intent gateway.GroupEnrollmentIntent
 		spec.LogicalSchemaDigest == (replication.Digest{}) || spec.Target.PeerEndpoint != intent.Target.Endpoint ||
 		spec.Target.NativeEndpoint != intent.Target.NativeEndpoint ||
 		spec.Target.ControlEndpoint != intent.Target.ControlEndpoint ||
-		spec.Table == "" || spec.CreateTable == "" || spec.Apply.ShardKey == "" {
+		spec.Table == "" || spec.CreateTable == "" || len(spec.Apply.ShardKeys) == 0 {
 		return ErrStale
 	}
 	if len(spec.SourceBootstrap) > MaxSourceBootstrapBytes ||
@@ -240,7 +240,7 @@ func (spec PreparationSpec) ValidateShape() error {
 		spec.LogicalSchemaDigest == (replication.Digest{}) || spec.TargetStoreID == ([16]byte{}) ||
 		spec.TargetNodeIncarnation == 0 || spec.Table == "" || spec.CreateTable == "" ||
 		spec.Apply.MaxSessions == 0 || spec.Apply.RetryWindow == 0 || spec.Apply.MaxCollections <= 0 ||
-		spec.Apply.MaxDocuments <= 0 || spec.Apply.MaxBytes <= 0 || spec.Apply.ShardKey == "" ||
+		spec.Apply.MaxDocuments <= 0 || spec.Apply.MaxBytes <= 0 || len(spec.Apply.ShardKeys) == 0 ||
 		len(spec.SchemaStatements) > 256 || len(spec.GlobalIndexes) > 255 || spec.Log.MaxFileBytes <= 0 ||
 		spec.Log.MaxRecordBytes <= 0 || spec.Log.MaxRecords == 0 || spec.Log.MaxEntries == 0 || spec.Log.MaxLiveBytes <= 0 {
 		return ErrControl

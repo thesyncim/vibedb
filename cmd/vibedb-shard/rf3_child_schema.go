@@ -52,8 +52,19 @@ func rf3ReferentialActionSQL(action string) string {
 	}
 }
 
+func rf3TablePrimaryKeys(table sqldriver.TableInfo) []string {
+	if len(table.PrimaryKeys) > 0 {
+		return table.PrimaryKeys
+	}
+	if table.PrimaryKey != "" {
+		return []string{table.PrimaryKey}
+	}
+	return nil
+}
+
 func rf3RenderRetainedCreateTable(table sqldriver.TableInfo) (string, error) {
-	if table.Name == "" || table.PrimaryKey == "" || len(table.Columns) == 0 {
+	pkPtrs := rf3TablePrimaryKeys(table)
+	if table.Name == "" || len(pkPtrs) == 0 || len(table.Columns) == 0 {
 		return "", errRF3Serving
 	}
 	var b strings.Builder
@@ -106,12 +117,16 @@ func rf3RenderRetainedCreateTable(table sqldriver.TableInfo) (string, error) {
 			}
 		}
 	}
-	primary, err := rf3IndexPath(table.PrimaryKey)
-	if err != nil {
-		return "", err
+	pkRendered := make([]string, len(pkPtrs))
+	for i, pkPtr := range pkPtrs {
+		primary, err := rf3IndexPath(pkPtr)
+		if err != nil {
+			return "", err
+		}
+		pkRendered[i] = primary
 	}
 	b.WriteString(", PRIMARY KEY (")
-	b.WriteString(primary)
+	b.WriteString(strings.Join(pkRendered, ", "))
 	b.WriteByte(')')
 	for i, chk := range table.Checks {
 		if trimmed := strings.TrimSpace(chk); trimmed != "" {
@@ -171,6 +186,9 @@ func rf3RenderRetainedCreateTable(table sqldriver.TableInfo) (string, error) {
 		}
 	}
 	b.WriteByte(')')
+	if table.Columnar {
+		b.WriteString(" USING columnar")
+	}
 	return b.String(), nil
 }
 
@@ -210,11 +228,18 @@ func rf3RetainedCreateTableMatches(text string, table sqldriver.TableInfo) bool 
 	if err != nil || statement.CreateTable == nil || statement.CreateTable.Table != table.Name {
 		return false
 	}
-	primary := ""
-	if len(statement.CreateTable.PrimaryKey) == 1 {
-		primary = string(statement.CreateTable.PrimaryKey[0].AppendPointer(nil))
+	gotPKs := make([]string, 0, len(statement.CreateTable.PrimaryKey))
+	for _, p := range statement.CreateTable.PrimaryKey {
+		if p != nil {
+			gotPKs = append(gotPKs, string(p.AppendPointer(nil)))
+		}
 	}
-	if primary != table.PrimaryKey || len(statement.CreateTable.Columns) != len(table.Columns) {
+	wantPKs := rf3TablePrimaryKeys(table)
+	if len(gotPKs) == 0 || !slices.Equal(gotPKs, wantPKs) || len(statement.CreateTable.Columns) != len(table.Columns) {
+		return false
+	}
+	gotColumnar := strings.EqualFold(strings.TrimSpace(statement.CreateTable.AccessMethod), "columnar")
+	if gotColumnar != table.Columnar {
 		return false
 	}
 	type colEntry struct {

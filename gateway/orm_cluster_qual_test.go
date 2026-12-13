@@ -183,7 +183,7 @@ func newLiveRF3ORMHarness(t *testing.T) *liveRF3ORMHarness {
 	emailIdxProfile := accountsGroup.profile
 	emailIdxProfile.Table = "accounts__uq_email"
 	emailIdxProfile.Relation = 2
-	emailIdxProfile.PrimaryKey = "/email"
+	emailIdxProfile.PrimaryKeys = []string{"/email"}
 
 	indexes := []IndexDescriptor{{
 		IndexID:      1,
@@ -193,7 +193,7 @@ func newLiveRF3ORMHarness(t *testing.T) *liveRF3ORMHarness {
 		Relation:     "accounts__uq_email",
 		Paths:        []string{"/email"},
 		LocatorPaths: []string{"/id"},
-		PrimaryPath:  "/id",
+		PrimaryPaths: []string{"/id"},
 		Flags:        IndexGlobal | IndexUnique | IndexOrdered,
 		Lifecycle:    IndexReady,
 	}}

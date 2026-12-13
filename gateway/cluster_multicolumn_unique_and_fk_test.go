@@ -212,11 +212,11 @@ func TestLiveRF3MultiColumnUniqueConstraintOnConflictAndIndexedRead(t *testing.T
 	uqTEProfile := left.profile
 	uqTEProfile.Table = "accounts__uq_tenant_email"
 	uqTEProfile.Relation = 2
-	uqTEProfile.PrimaryKey = "/tenant_id"
+	uqTEProfile.PrimaryKeys = []string{"/tenant_id"}
 	uqABCProfile := left.profile
 	uqABCProfile.Table = "accounts__uq_abc"
 	uqABCProfile.Relation = 3
-	uqABCProfile.PrimaryKey = "/a"
+	uqABCProfile.PrimaryKeys = []string{"/a"}
 
 	indexes := []IndexDescriptor{
 		{
@@ -227,7 +227,7 @@ func TestLiveRF3MultiColumnUniqueConstraintOnConflictAndIndexedRead(t *testing.T
 			Relation:     "accounts__uq_tenant_email",
 			Paths:        []string{"/tenant_id", "/email"},
 			LocatorPaths: []string{"/id"},
-			PrimaryPath:  "/id",
+			PrimaryPaths: []string{"/id"},
 			Flags:        IndexGlobal | IndexUnique | IndexOrdered,
 			Lifecycle:    IndexReady,
 		},
@@ -239,7 +239,7 @@ func TestLiveRF3MultiColumnUniqueConstraintOnConflictAndIndexedRead(t *testing.T
 			Relation:     "accounts__uq_abc",
 			Paths:        []string{"/a", "/b", "/c"},
 			LocatorPaths: []string{"/id"},
-			PrimaryPath:  "/id",
+			PrimaryPaths: []string{"/id"},
 			Flags:        IndexGlobal | IndexUnique | IndexOrdered,
 			Lifecycle:    IndexReady,
 		},
@@ -507,7 +507,7 @@ func TestLiveRF3OnlineCreateMultiColumnUniqueIndexBackfillAndRollback(t *testing
 		idxProfile := left.profile
 		idxProfile.Table = "items__idx_ab"
 		idxProfile.Relation = 2
-		idxProfile.PrimaryKey = "/a"
+		idxProfile.PrimaryKeys = []string{"/a"}
 
 		// Pre-index snapshot (before Stage 1) to populate historical base rows without index entries.
 		preCfg := distribution.ClusterConfig{
@@ -568,7 +568,7 @@ func TestLiveRF3OnlineCreateMultiColumnUniqueIndexBackfillAndRollback(t *testing
 			Relation:     "items__idx_ab",
 			Paths:        []string{"/a", "/b"},
 			LocatorPaths: []string{"/id"},
-			PrimaryPath:  "/id",
+			PrimaryPaths: []string{"/id"},
 			Flags:        IndexGlobal | IndexUnique | IndexOrdered,
 			Lifecycle:    IndexBuilding,
 		}
@@ -714,7 +714,7 @@ func TestMultiColumnUniqueOnlineDDLPlanBuildAlterAndDropDependencies(t *testing.
 			MaxSessions: 96, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
 			Placement: sqldriver.ReplicatedPlacementProfile{
-				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: "/id",
+				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: shard.Range,
 			},
@@ -732,7 +732,7 @@ func TestMultiColumnUniqueOnlineDDLPlanBuildAlterAndDropDependencies(t *testing.
 				t.Fatal(err)
 			}
 			manifestDigest, err := sqldriver.ReplicatedSchemaManifest(base, sqldriver.ReplicatedPlacementProfile{
-				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: "/id",
+				Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: shard.Range,
 			}, nil)
@@ -1017,23 +1017,23 @@ func TestLiveRF3MultiColumnForeignKeyReferencingMultiColumnUnique(t *testing.T) 
 	pIdxProf := pLeft.profile
 	pIdxProf.Table = "parents__uq_tenant_code"
 	pIdxProf.Relation = 2
-	pIdxProf.PrimaryKey = "/tenant_id"
+	pIdxProf.PrimaryKeys = []string{"/tenant_id"}
 	casIdxProf := casAll.profile
 	casIdxProf.Table = "cascade_children__uq_tenant_user"
 	casIdxProf.Relation = 2
-	casIdxProf.PrimaryKey = "/tenant_id"
+	casIdxProf.PrimaryKeys = []string{"/tenant_id"}
 
 	indexes := []IndexDescriptor{
 		{
 			IndexID: 301, Incarnation: 1, Table: "parents", Name: "uq_tenant_code",
 			Relation: "parents__uq_tenant_code", Paths: []string{"/tenant_id", "/code"},
-			LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+			LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
 			Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
 		},
 		{
 			IndexID: 302, Incarnation: 1, Table: "cascade_children", Name: "uq_tenant_user",
 			Relation: "cascade_children__uq_tenant_user", Paths: []string{"/tenant_id", "/user_code"},
-			LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+			LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
 			Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
 		},
 	}

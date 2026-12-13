@@ -1,0 +1,925 @@
+package durable
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+
+	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/document"
+)
+
+// IsColumnar reports whether this collection encodes its primary leaves using
+// the native "VCSB" typed columnar leaf format.
+func (c *Collection) IsColumnar() bool {
+	return c.isColumnar()
+}
+
+func (c *Collection) isColumnar() bool {
+	return c != nil && len(c.options.ColumnarCols) > 0
+}
+
+func appendColumnarNull(col *columnbatch.Column) {
+	if col.Type == columnbatch.TypeDynamic {
+		col.AppendDynamicNull()
+		return
+	}
+	col.AppendNull()
+}
+
+func appendColumnarNode(col *columnbatch.Column, node vibejson.Node, textBuf []byte) ([]byte, error) {
+	if node.Kind() == document.Null {
+		appendColumnarNull(col)
+		return textBuf, nil
+	}
+	switch col.Type {
+	case columnbatch.TypeInt64:
+		if node.Kind() != document.Number {
+			return textBuf, fmt.Errorf("vibedb: columnar int64 column %q got non-number", col.Name)
+		}
+		v, ok := node.Int64()
+		if !ok {
+			return textBuf, fmt.Errorf("vibedb: columnar int64 column %q value out of int64 range", col.Name)
+		}
+		col.AppendInt64(v)
+	case columnbatch.TypeFloat64:
+		if node.Kind() != document.Number {
+			return textBuf, fmt.Errorf("vibedb: columnar float64 column %q got non-number", col.Name)
+		}
+		f, ok := node.Float64()
+		if !ok {
+			return textBuf, fmt.Errorf("vibedb: columnar float64 column %q value out of float64 range", col.Name)
+		}
+		col.AppendFloat64(f)
+	case columnbatch.TypeBool:
+		if node.Kind() != document.Bool {
+			return textBuf, fmt.Errorf("vibedb: columnar bool column %q got non-bool", col.Name)
+		}
+		b, ok := node.Bool()
+		if !ok {
+			return textBuf, fmt.Errorf("vibedb: columnar bool column %q invalid bool", col.Name)
+		}
+		col.AppendBool(b)
+	case columnbatch.TypeBytes:
+		if node.Kind() != document.String {
+			return textBuf, fmt.Errorf("vibedb: columnar string column %q got non-string", col.Name)
+		}
+		if raw, clean := node.StringBytes(); clean {
+			if len(raw) > columnbatch.MaxCellLen {
+				return textBuf, fmt.Errorf(
+					"vibedb: columnar string column %q value of %d bytes exceeds the %d-byte cell limit: %w",
+					col.Name, len(raw), columnbatch.MaxCellLen, ErrDocumentTooLarge,
+				)
+			}
+			col.AppendBytes(raw)
+			return textBuf, nil
+		}
+		var ok bool
+		textBuf, ok = node.AppendText(textBuf[:0])
+		if !ok {
+			return textBuf, fmt.Errorf("vibedb: columnar string column %q decode failed", col.Name)
+		}
+		if len(textBuf) > columnbatch.MaxCellLen {
+			return textBuf, fmt.Errorf(
+				"vibedb: columnar string column %q value of %d bytes exceeds the %d-byte cell limit: %w",
+				col.Name, len(textBuf), columnbatch.MaxCellLen, ErrDocumentTooLarge,
+			)
+		}
+		col.AppendBytes(textBuf)
+	case columnbatch.TypeDynamic:
+		raw := node.Raw().Src
+		if len(raw) > columnbatch.MaxCellLen {
+			return textBuf, fmt.Errorf(
+				"vibedb: columnar dynamic column %q value of %d bytes exceeds the %d-byte cell limit: %w",
+				col.Name, len(raw), columnbatch.MaxCellLen, ErrDocumentTooLarge,
+			)
+		}
+		col.AppendDynamicJSON(raw)
+	default:
+		return textBuf, fmt.Errorf("vibedb: unsupported columnar type %v", col.Type)
+	}
+	return textBuf, nil
+}
+
+func appendJSONDocumentToColumnarBatch(
+	batch *columnbatch.Batch,
+	cols []columnbatch.ColSpec,
+	doc []byte,
+	textBuf []byte,
+) ([]byte, error) {
+	parsed, err := vibejson.ParseOptions(doc, vibejson.Options{ZeroCopy: true})
+	if err != nil {
+		return textBuf, fmt.Errorf("vibedb: parse columnar row: %w", err)
+	}
+	root := parsed.Node()
+	if root.Kind() != document.Object {
+		return textBuf, errors.New("vibedb: columnar row must be a JSON object")
+	}
+	for ci, spec := range cols {
+		col := &batch.Cols[ci]
+		field, ok := root.Get(spec.Name)
+		if !ok || field.Kind() == document.Null {
+			appendColumnarNull(col)
+			continue
+		}
+		textBuf, err = appendColumnarNode(col, field, textBuf)
+		if err != nil {
+			return textBuf, err
+		}
+	}
+	batch.Rows++
+	return textBuf, nil
+}
+
+func appendColumnarJSONStringBytes(dst []byte, raw []byte) []byte {
+	dst = append(dst, '"')
+	for _, c := range raw {
+		switch c {
+		case '"':
+			dst = append(dst, '\\', '"')
+		case '\\':
+			dst = append(dst, '\\', '\\')
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			if c < 0x20 {
+				const hex = "0123456789abcdef"
+				dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
+			} else {
+				dst = append(dst, c)
+			}
+		}
+	}
+	dst = append(dst, '"')
+	return dst
+}
+
+func appendColumnarJSONStringName(dst []byte, name string) []byte {
+	dst = append(dst, '"')
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch c {
+		case '"':
+			dst = append(dst, '\\', '"')
+		case '\\':
+			dst = append(dst, '\\', '\\')
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			if c < 0x20 {
+				const hex = "0123456789abcdef"
+				dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
+			} else {
+				dst = append(dst, c)
+			}
+		}
+	}
+	dst = append(dst, '"')
+	return dst
+}
+
+func appendColumnarFloat64JSON(dst []byte, f float64) []byte {
+	start := len(dst)
+	dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
+	for i := start; i < len(dst); i++ {
+		if dst[i] == '.' || dst[i] == 'e' || dst[i] == 'E' {
+			return dst
+		}
+	}
+	return append(dst, '.', '0')
+}
+
+func appendColumnarScaledInt64(dst []byte, v int64, scale int) []byte {
+	if scale <= 0 {
+		return strconv.AppendInt(dst, v, 10)
+	}
+	if v < 0 {
+		dst = append(dst, '-')
+		v = -v
+	}
+	var digits [24]byte
+	s := strconv.AppendUint(digits[:0], uint64(v), 10)
+	if len(s) <= scale {
+		dst = append(dst, '0', '.')
+		for i := 0; i < scale-len(s); i++ {
+			dst = append(dst, '0')
+		}
+		return append(dst, s...)
+	}
+	split := len(s) - scale
+	dst = append(dst, s[:split]...)
+	dst = append(dst, '.')
+	return append(dst, s[split:]...)
+}
+
+func appendColumnarBatchRowJSON(dst []byte, b *columnbatch.Batch, row int) []byte {
+	dst = append(dst, '{')
+	for ci := range b.Cols {
+		col := &b.Cols[ci]
+		if ci > 0 {
+			dst = append(dst, ',')
+		}
+		dst = appendColumnarJSONStringName(dst, col.Name)
+		dst = append(dst, ':')
+		if col.IsNull(row) {
+			dst = append(dst, "null"...)
+			continue
+		}
+		switch col.Type {
+		case columnbatch.TypeInt64:
+			dst = strconv.AppendInt(dst, col.I64[row], 10)
+		case columnbatch.TypeFloat64:
+			f := col.F64[row]
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				dst = append(dst, "null"...)
+			} else {
+				dst = appendColumnarFloat64JSON(dst, f)
+			}
+		case columnbatch.TypeBool:
+			if col.Bool(row) {
+				dst = append(dst, "true"...)
+			} else {
+				dst = append(dst, "false"...)
+			}
+		case columnbatch.TypeDecimal:
+			dst = appendColumnarScaledInt64(dst, col.I64[row], int(col.Scale))
+		case columnbatch.TypeBytes:
+			dst = appendColumnarJSONStringBytes(dst, col.Bytes(row))
+		case columnbatch.TypeDynamic:
+			kind := columnbatch.DynamicKind(col.Kinds[row])
+			word := col.Words[row]
+			switch kind {
+			case columnbatch.DynNull:
+				dst = append(dst, "null"...)
+			case columnbatch.DynBool:
+				if word != 0 {
+					dst = append(dst, "true"...)
+				} else {
+					dst = append(dst, "false"...)
+				}
+			case columnbatch.DynInt64:
+				dst = strconv.AppendInt(dst, int64(word), 10)
+			case columnbatch.DynFloat64:
+				f := math.Float64frombits(word)
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					dst = append(dst, "null"...)
+				} else {
+					dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
+				}
+			case columnbatch.DynBytes:
+				off, length := columnbatch.UnpackRef(word)
+				dst = appendColumnarJSONStringBytes(dst, col.Arena[off:off+length])
+			case columnbatch.DynJSON:
+				off, length := columnbatch.UnpackRef(word)
+				raw := col.Arena[off : off+length]
+				if len(raw) == 0 {
+					dst = append(dst, "null"...)
+				} else {
+					dst = append(dst, raw...)
+				}
+			default:
+				dst = append(dst, "null"...)
+			}
+		default:
+			dst = append(dst, "null"...)
+		}
+	}
+	dst = append(dst, '}')
+	return dst
+}
+
+func (c *Collection) appendColumnarLeafValue(
+	dst []byte,
+	lease *storeio.PageLease,
+	storeID [16]byte,
+	bucket storeio.BucketID,
+	keyBytes []byte,
+	admission ReadAdmission,
+) ([]byte, bool, error) {
+	view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
+		lease.Header(), lease.Payload(), storeID, bucket,
+	)
+	if !ok {
+		return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	rowIdx, found := view.FindKey(keyBytes)
+	if !found {
+		return dst, false, nil
+	}
+	batch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(batch)
+	if err := view.DecodeRowProjectedInto(batch, rowIdx, nil); err != nil {
+		return dst, false, err
+	}
+	if admission != nil {
+		var scratch [ReadAdmissionScratchBytes]byte
+		encoded := appendColumnarBatchRowJSON(scratch[:0], batch, 0)
+		if !admission.AdmitRead(len(encoded)) {
+			return dst, false, ErrReadNotAdmitted
+		}
+		return append(dst, encoded...), true, nil
+	}
+	return appendColumnarBatchRowJSON(dst, batch, 0), true, nil
+}
+
+func columnarLeafContains(
+	lease *storeio.PageLease,
+	storeID [16]byte,
+	bucket storeio.BucketID,
+	key []byte,
+) (bool, error) {
+	view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
+		lease.Header(), lease.Payload(), storeID, bucket,
+	)
+	if !ok {
+		return false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	_, found := view.FindKey(key)
+	return found, nil
+}
+
+func (c *Collection) decodeColumnarLeafRecords(
+	lease *storeio.PageLease,
+	bucket storeio.BucketID,
+) ([]storeio.CommonPrimaryLeafRecord, error) {
+	cls := storeio.PrimaryLeafClassPayload(lease.Payload())
+	switch cls {
+	case storeio.CommonPrimaryLeafCompact:
+		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+			lease.Header(), lease.Payload(), c.storeID, bucket,
+		)
+		if !ok {
+			return nil, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if stripe.Len() != 0 {
+			return nil, ErrColumnarLeafMismatch
+		}
+		return nil, nil
+	case storeio.CommonPrimaryLeafColumnar:
+		view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
+			lease.Header(), lease.Payload(), c.storeID, bucket,
+		)
+		if !ok {
+			return nil, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if view.Len() == 0 {
+			return nil, nil
+		}
+		keys, _, kOK := view.DecodeKeysInto(nil, nil)
+		if !kOK {
+			return nil, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		batch := columnbatch.GetBatch()
+		defer columnbatch.PutBatch(batch)
+		if err := view.DecodeInto(batch); err != nil {
+			return nil, err
+		}
+		records := make([]storeio.CommonPrimaryLeafRecord, len(keys))
+		var valArena []byte
+		starts := make([]int, len(keys))
+		ends := make([]int, len(keys))
+		for i := range keys {
+			starts[i] = len(valArena)
+			valArena = appendColumnarBatchRowJSON(valArena, batch, i)
+			ends[i] = len(valArena)
+		}
+		for i := range keys {
+			records[i] = storeio.CommonPrimaryLeafRecord{
+				Key:   keys[i],
+				Value: storeio.CommonPrimaryLeafValue{Inline: valArena[starts[i]:ends[i]:ends[i]]},
+			}
+		}
+		return records, nil
+	default:
+		return nil, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+}
+
+func (c *Collection) buildColumnarPrimaryBatchLeaf(
+	baseGen uint64,
+	leaf *primaryBatchLeaf,
+	leafLease *storeio.PageLease,
+) ([]byte, error) {
+	leaf.tailAppendOnly = false
+	leaf.stableSlots = false
+
+	var (
+		existingKeys  [][]byte
+		existingArena []byte
+	)
+	existingBatch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(existingBatch)
+	mergedBatch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(mergedBatch)
+
+	cls := storeio.PrimaryLeafClassPayload(leafLease.Payload())
+	switch cls {
+	case storeio.CommonPrimaryLeafCompact:
+		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+			leafLease.Header(), leafLease.Payload(), c.storeID, leaf.resident.Bucket,
+		)
+		if !ok {
+			return nil, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if stripe.Len() != 0 {
+			return nil, ErrColumnarLeafMismatch
+		}
+	case storeio.CommonPrimaryLeafColumnar:
+		view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
+			leafLease.Header(), leafLease.Payload(), c.storeID, leaf.resident.Bucket,
+		)
+		if !ok {
+			return nil, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if view.Len() > 0 {
+			var kOK bool
+			existingKeys, existingArena, kOK = view.DecodeKeysInto(existingKeys[:0], existingArena[:0])
+			if !kOK {
+				return nil, storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			if err := view.DecodeInto(existingBatch); err != nil {
+				return nil, err
+			}
+		}
+	default:
+		return nil, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+
+	cols := c.options.ColumnarCols
+	mergedBatch.ResetSchema(cols...)
+	mergedKeys := make([][]byte, 0, len(existingKeys)+(leaf.mutationEnd-leaf.mutationAt))
+
+	var textBuf []byte
+	applied := 0
+	ei := 0
+	mi := leaf.mutationAt
+	for ei < len(existingKeys) || mi < leaf.mutationEnd {
+		if mi >= leaf.mutationEnd {
+			mergedKeys = append(mergedKeys, existingKeys[ei])
+			if err := mergedBatch.AppendRowFrom(existingBatch, ei); err != nil {
+				return nil, err
+			}
+			ei++
+			continue
+		}
+		mut := &c.batchPrimaryMutations[mi]
+		if ei >= len(existingKeys) {
+			mut.found = false
+			if !mut.remove {
+				applied++
+				mergedKeys = append(mergedKeys, mut.key)
+				var encErr error
+				textBuf, encErr = appendJSONDocumentToColumnarBatch(mergedBatch, cols, mut.value, textBuf)
+				if encErr != nil {
+					return nil, encErr
+				}
+			}
+			mi++
+			continue
+		}
+		cmp := bytes.Compare(existingKeys[ei], mut.key)
+		switch {
+		case cmp < 0:
+			mergedKeys = append(mergedKeys, existingKeys[ei])
+			if err := mergedBatch.AppendRowFrom(existingBatch, ei); err != nil {
+				return nil, err
+			}
+			ei++
+		case cmp == 0:
+			mut.found = true
+			applied++
+			if !mut.remove {
+				mergedKeys = append(mergedKeys, mut.key)
+				var encErr error
+				textBuf, encErr = appendJSONDocumentToColumnarBatch(mergedBatch, cols, mut.value, textBuf)
+				if encErr != nil {
+					return nil, encErr
+				}
+			}
+			ei++
+			mi++
+		default:
+			mut.found = false
+			if !mut.remove {
+				applied++
+				mergedKeys = append(mergedKeys, mut.key)
+				var encErr error
+				textBuf, encErr = appendJSONDocumentToColumnarBatch(mergedBatch, cols, mut.value, textBuf)
+				if encErr != nil {
+					return nil, encErr
+				}
+			}
+			mi++
+		}
+	}
+
+	leaf.initialLen = len(existingKeys)
+	leaf.applied = applied
+	if applied == 0 {
+		leaf.skip = true
+		return nil, nil
+	}
+	leaf.docDelta = len(mergedKeys) - len(existingKeys)
+	leaf.finalLen = len(mergedKeys)
+	if len(mergedKeys) > storeio.ColumnarPrimaryLeafMaxRows {
+		c.primaryLeafSplitRequired.Add(1)
+		return append([]byte(nil), mergedKeys[len(mergedKeys)/2]...), errors.Join(
+			ErrPrimaryLeafSplitRequired, storeio.ErrCommonPrimaryLeafFull,
+		)
+	}
+
+	leaf.frameGen = baseGen + 1
+	var builder storeio.ColumnarPrimaryLeafBuilder
+	image, err := storeio.EncodeBestColumnarPrimaryLeaf(
+		c.primaryLeafScratch,
+		storeio.CommonPrimaryLeafHeader{
+			StoreID: c.storeID, Generation: leaf.frameGen, Bucket: leaf.resident.Bucket,
+		},
+		mergedKeys, mergedBatch, &builder,
+	)
+	if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
+		if len(mergedKeys) < 2 {
+			return nil, ErrDocumentTooLarge
+		}
+		c.primaryLeafSplitRequired.Add(1)
+		return append([]byte(nil), mergedKeys[len(mergedKeys)/2]...), errors.Join(
+			ErrPrimaryLeafSplitRequired, err,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	leaf.imageOffset = len(c.batchPrimaryLeafArena)
+	c.batchPrimaryLeafArena = append(c.batchPrimaryLeafArena, image...)
+	leaf.imageLength = len(c.batchPrimaryLeafArena) - leaf.imageOffset
+	return nil, nil
+}
+
+func (c *Collection) fitColumnarStructuralLeaf(
+	generation uint64,
+	bucket storeio.BucketID,
+	rows []storeio.CommonPrimaryLeafRecord,
+) (int, error) {
+	if len(rows) > storeio.ColumnarPrimaryLeafMaxRows {
+		return 0, errors.Join(ErrPrimaryLeafSplitRequired, storeio.ErrCommonPrimaryLeafFull)
+	}
+	cols := c.options.ColumnarCols
+	batch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(batch)
+	batch.ResetSchema(cols...)
+	keys := make([][]byte, len(rows))
+	var textBuf []byte
+	for i := range rows {
+		keys[i] = rows[i].Key
+		var err error
+		textBuf, err = appendJSONDocumentToColumnarBatch(batch, cols, rows[i].Value.Inline, textBuf)
+		if err != nil {
+			return 0, err
+		}
+	}
+	var builder storeio.ColumnarPrimaryLeafBuilder
+	image, err := storeio.EncodeBestColumnarPrimaryLeaf(
+		c.primaryLeafScratch,
+		storeio.CommonPrimaryLeafHeader{
+			StoreID: c.storeID, Generation: generation, Bucket: bucket,
+		},
+		keys, batch, &builder,
+	)
+	if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
+		return 0, errors.Join(ErrPrimaryLeafSplitRequired, storeio.ErrCommonPrimaryLeafFull)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return len(image), nil
+}
+
+func (c *Collection) planColumnarPrimaryBatchTopologyCuts(
+	baseRows, prospective []storeio.CommonPrimaryLeafRecord,
+) ([][]byte, [][]byte, error) {
+	unionKeys := make([][]byte, 0, len(baseRows)+len(prospective))
+	bi, pi := 0, 0
+	for bi < len(baseRows) || pi < len(prospective) {
+		if pi >= len(prospective) {
+			unionKeys = append(unionKeys, baseRows[bi].Key)
+			bi++
+			continue
+		}
+		if bi >= len(baseRows) {
+			unionKeys = append(unionKeys, prospective[pi].Key)
+			pi++
+			continue
+		}
+		cmp := bytes.Compare(baseRows[bi].Key, prospective[pi].Key)
+		switch {
+		case cmp < 0:
+			unionKeys = append(unionKeys, baseRows[bi].Key)
+			bi++
+		case cmp == 0:
+			unionKeys = append(unionKeys, baseRows[bi].Key)
+			bi++
+			pi++
+		default:
+			unionKeys = append(unionKeys, prospective[pi].Key)
+			pi++
+		}
+	}
+	if len(prospective) < 2 {
+		return nil, unionKeys, nil
+	}
+
+	cols := c.options.ColumnarCols
+	batch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(batch)
+	var builder storeio.ColumnarPrimaryLeafBuilder
+	scratch := make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
+	var textBuf []byte
+
+	fits := func(chunk []storeio.CommonPrimaryLeafRecord) (bool, error) {
+		if len(chunk) > storeio.ColumnarPrimaryLeafMaxRows {
+			return false, nil
+		}
+		batch.ResetSchema(cols...)
+		keys := make([][]byte, len(chunk))
+		for i := range chunk {
+			keys[i] = chunk[i].Key
+			var err error
+			textBuf, err = appendJSONDocumentToColumnarBatch(batch, cols, chunk[i].Value.Inline, textBuf)
+			if err != nil {
+				return false, err
+			}
+		}
+		_, err := storeio.EncodeBestColumnarPrimaryLeaf(
+			scratch,
+			storeio.CommonPrimaryLeafHeader{StoreID: c.storeID, Generation: 1, Bucket: 0},
+			keys, batch, &builder,
+		)
+		if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	var cuts [][]byte
+	var partition func(chunk []storeio.CommonPrimaryLeafRecord) error
+	partition = func(chunk []storeio.CommonPrimaryLeafRecord) error {
+		ok, err := fits(chunk)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
+		}
+		if len(chunk) < 2 {
+			return ErrDocumentTooLarge
+		}
+		mid := len(chunk) / 2
+		if err := partition(chunk[:mid]); err != nil {
+			return err
+		}
+		cuts = append(cuts, chunk[mid].Key)
+		return partition(chunk[mid:])
+	}
+
+	mid := len(prospective) / 2
+	if err := partition(prospective[:mid]); err != nil {
+		if errors.Is(err, ErrDocumentTooLarge) {
+			return nil, unionKeys, nil
+		}
+		return nil, nil, err
+	}
+	cuts = append(cuts, prospective[mid].Key)
+	if err := partition(prospective[mid:]); err != nil {
+		if errors.Is(err, ErrDocumentTooLarge) {
+			return nil, unionKeys, nil
+		}
+		return nil, nil, err
+	}
+	return cuts, unionKeys, nil
+}
+
+func columnarPrefixUpperBound(prefix []byte) ([]byte, bool) {
+	for i := len(prefix) - 1; i >= 0; i-- {
+		if prefix[i] != 0xff {
+			out := make([]byte, i+1)
+			copy(out, prefix[:i+1])
+			out[i]++
+			return out, true
+		}
+	}
+	return nil, false
+}
+
+func (c *Collection) rangeColumnarPrimaryGraphBuffer(
+	state *fileStoreState,
+	generation uint64,
+	lower, upper, prefix, scratch []byte,
+	fn func(key, value []byte) error,
+) ([]byte, error) {
+	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) || fn == nil {
+		return scratch, nil
+	}
+	if generation == 0 {
+		generation = state.root.Generation
+	}
+	effLower := lower
+	effUpper := upper
+	if len(prefix) != 0 {
+		if len(effLower) == 0 || bytes.Compare(prefix, effLower) > 0 {
+			effLower = prefix
+		}
+		if pUpper, ok := columnarPrefixUpperBound(prefix); ok {
+			if len(effUpper) == 0 || bytes.Compare(pUpper, effUpper) < 0 {
+				effUpper = pUpper
+			}
+		}
+	}
+	if len(effLower) != 0 && len(effUpper) != 0 && bytes.Compare(effLower, effUpper) >= 0 {
+		return scratch, nil
+	}
+
+	batch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(batch)
+	var (
+		keys     [][]byte
+		keyArena []byte
+	)
+	stopErr := errors.New("columnar range stop")
+
+	visitLeafLease := func(lease *storeio.PageLease, bucket storeio.BucketID) error {
+		payload := lease.Payload()
+		cls := storeio.PrimaryLeafClassPayload(payload)
+		if cls == storeio.CommonPrimaryLeafCompact {
+			stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+				lease.Header(), payload, c.storeID, bucket,
+			)
+			if !ok {
+				return storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			if stripe.Len() == 0 {
+				return nil
+			}
+			return ErrColumnarLeafMismatch
+		}
+		if cls != storeio.CommonPrimaryLeafColumnar {
+			return storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
+			lease.Header(), payload, c.storeID, bucket,
+		)
+		if !ok {
+			return storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if view.Len() == 0 {
+			return nil
+		}
+		var kOK bool
+		keys, keyArena, kOK = view.DecodeKeysInto(keys[:0], keyArena[:0])
+		if !kOK {
+			return storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		start := 0
+		if len(effLower) != 0 {
+			start = sort.Search(len(keys), func(i int) bool {
+				return bytes.Compare(keys[i], effLower) >= 0
+			})
+		}
+		if start >= len(keys) {
+			return nil
+		}
+		if len(effUpper) != 0 && bytes.Compare(keys[start], effUpper) >= 0 {
+			return stopErr
+		}
+		if err := view.DecodeInto(batch); err != nil {
+			return err
+		}
+		for i := start; i < len(keys); i++ {
+			k := keys[i]
+			if len(effUpper) != 0 && bytes.Compare(k, effUpper) >= 0 {
+				return stopErr
+			}
+			if len(prefix) != 0 && !bytes.HasPrefix(k, prefix) {
+				return stopErr
+			}
+			scratch = appendColumnarBatchRowJSON(scratch[:0], batch, i)
+			if err := fn(k, scratch); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	catBounds := storeio.GlobalTabletCatalogBounds{
+		StoreID:                c.storeID,
+		SelectedRootGeneration: state.root.PrimaryRoot.Generation,
+		FileEnd:                state.fileEnd,
+		NextLogicalID:          state.root.NextLogicalID,
+	}
+
+	if router := c.primaryRouter.Load(); router != nil && router.Generation() == generation && router.Len() > 0 {
+		n := router.Len()
+		startRank := 0
+		if len(effLower) != 0 {
+			for rank := 0; rank < n; rank++ {
+				if rank+1 < n {
+					nextRoute, ok := router.RouteAtRank(rank + 1)
+					if !ok {
+						return scratch, storeio.ErrSegmentedTabletRouterCorrupt
+					}
+					_, nextFloor, floorOK := router.ResolveBucketFloor(nextRoute.Bucket)
+					if floorOK && len(nextFloor) > 0 && bytes.Compare(nextFloor, effLower) <= 0 {
+						continue
+					}
+				}
+				startRank = rank
+				break
+			}
+		}
+		for rank := startRank; rank < n; rank++ {
+			route, ok := router.RouteAtRank(rank)
+			if !ok {
+				return scratch, storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			if len(effUpper) != 0 {
+				_, floor, floorOK := router.ResolveBucketFloor(route.Bucket)
+				if floorOK && len(floor) > 0 && bytes.Compare(floor, effUpper) >= 0 {
+					break
+				}
+			}
+			if route.Ref.Generation <= generation {
+				lease, err := router.AcquireLeaf(c.cache, route)
+				if err != nil {
+					return scratch, err
+				}
+				visitErr := visitLeafLease(&lease, route.Bucket)
+				lease.Release()
+				if errors.Is(visitErr, stopErr) {
+					return scratch, nil
+				}
+				if visitErr != nil {
+					return scratch, visitErr
+				}
+				continue
+			}
+			_, floor, floorOK := router.ResolveBucketFloor(route.Bucket)
+			if !floorOK {
+				return scratch, storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			rootedRoute, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, floor)
+			if err != nil {
+				return scratch, err
+			}
+			lease, err := c.cache.Acquire(rootedRoute.Ref)
+			if err != nil {
+				return scratch, err
+			}
+			visitErr := visitLeafLease(&lease, rootedRoute.Bucket)
+			lease.Release()
+			if errors.Is(visitErr, stopErr) {
+				return scratch, nil
+			}
+			if visitErr != nil {
+				return scratch, visitErr
+			}
+		}
+		return scratch, nil
+	}
+
+	err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+		lease, err := c.cache.Acquire(route.Ref)
+		if err != nil {
+			return err
+		}
+		visitErr := visitLeafLease(&lease, route.Bucket)
+		lease.Release()
+		return visitErr
+	})
+	if errors.Is(err, stopErr) {
+		return scratch, nil
+	}
+	return scratch, err
+}

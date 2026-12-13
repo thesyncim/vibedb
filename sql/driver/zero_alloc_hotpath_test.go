@@ -525,7 +525,7 @@ func TestZeroAllocReplicatedDataReadIntoAndTrustedPointLongKey(t *testing.T) {
 	pointSQL := `SELECT id, score FROM docs WHERE id = ?`
 	pointArgs := []any{longID}
 	pointKeys := [][]byte{longKey}
-	path := []byte(f.base.UserPrimaryKey)
+	path := primaryPathsBytes(f.base.UserPrimaryKeys)
 
 	runTrustedPoint := func() {
 		if err := f.claim.AcquireReplicatedTrustedPointReadInto(
@@ -693,7 +693,7 @@ func TestZeroAllocConcurrentSelectAndReplicatedReadReuse(t *testing.T) {
 	point.Fence.RelationManifestDigest = manifest
 	params := []ParamType{ParamTypeText, ParamTypeText}
 	options := replicatedReadReuseOptions()
-	path := []byte(f.base.UserPrimaryKey)
+	path := primaryPathsBytes(f.base.UserPrimaryKeys)
 	pointSQL := `SELECT id, score FROM docs WHERE id = ?`
 
 	rf3ErrCh := make(chan error, 16)

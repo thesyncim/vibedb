@@ -135,6 +135,7 @@ type ReplicatedShardRelationIdentity struct {
 	// SchemaDigest commits declared field types and requiredness. Zero retains
 	// the original schema-free descriptor and on-disk encoding.
 	SchemaDigest  [sha256.Size]byte
+	Columnar      bool
 	IndexID       uint64
 	Incarnation   uint64
 	LocatorCount  uint8
@@ -185,10 +186,10 @@ type ReplicatedShardStoreIdentity struct {
 	Format         uint16
 	Binding        ReplicatedShardStoreBinding
 	LogID          [16]byte
-	UserTable      string
-	UserStorage    string
-	UserPrimaryKey string
-	UserLimits     ReplicatedShardStoreLimits
+	UserTable       string
+	UserStorage     string
+	UserPrimaryKeys []string
+	UserLimits      ReplicatedShardStoreLimits
 	Sidecars       ReplicatedShardStoreSidecarProfile
 
 	// Every store carries the same dense relation manifest. Relations is an
@@ -205,7 +206,7 @@ type ReplicatedShardStoreIdentity struct {
 func (i ReplicatedShardStoreIdentity) Equal(other ReplicatedShardStoreIdentity) bool {
 	return i.Format == other.Format && i.Binding == other.Binding && i.LogID == other.LogID &&
 		i.UserTable == other.UserTable && i.UserStorage == other.UserStorage &&
-		i.UserPrimaryKey == other.UserPrimaryKey && i.UserLimits == other.UserLimits &&
+		slices.Equal(i.UserPrimaryKeys, other.UserPrimaryKeys) && i.UserLimits == other.UserLimits &&
 		i.Sidecars == other.Sidecars && i.RelationCount == other.RelationCount &&
 		i.RelationSchemaGeneration == other.RelationSchemaGeneration &&
 		i.RelationManifestDigest == other.RelationManifestDigest &&
@@ -223,7 +224,7 @@ func (i ReplicatedShardStoreIdentity) Clone() ReplicatedShardStoreIdentity {
 	i.Binding = ownedReplicatedShardStoreBinding(i.Binding)
 	i.UserTable = strings.Clone(i.UserTable)
 	i.UserStorage = strings.Clone(i.UserStorage)
-	i.UserPrimaryKey = strings.Clone(i.UserPrimaryKey)
+	i.UserPrimaryKeys = cloneStringSlice(i.UserPrimaryKeys)
 	if len(i.Relations) == 0 {
 		i.Relations = nil
 		return i
@@ -546,6 +547,7 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 		meta.SealedRecoveryJournalBytes = sidecars.UserRecoveryJournalBytes
 		candidate := &table{
 			meta: meta, schema: pending[i].original.schema, primary: pending[i].original.primary,
+			primaries: pending[i].original.primaries,
 		}
 		pending[i].candidate = candidate
 		if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
@@ -591,6 +593,7 @@ func (d *Database) bindReplicatedShardStoreBundleExact(
 			relation.Kind = ReplicatedShardRelationJSON
 			relation.LocalIndexDigest = replicatedLocalIndexDigest(candidate.meta.Indexes)
 			relation.SchemaDigest = replicatedSchemaDigest(candidate.meta.Schema)
+			relation.Columnar = candidate.meta.Columnar
 		} else {
 			relation.Kind = ReplicatedShardRelationGlobalIndex
 			relation.IndexID = pending[i].global.IndexID
@@ -679,7 +682,7 @@ func (d *database) validateReservedReplicatedBundleLocked(
 	logID [16]byte,
 ) error {
 	if expected.LogID != logID || expected.Sidecars != sidecars ||
-		expected.UserPrimaryKey != d.tables[expected.UserTable].meta.PrimaryKey {
+		!slices.Equal(expected.UserPrimaryKeys, tableMetaPrimaryKeys(d.tables[expected.UserTable].meta)) {
 		return ErrReplicatedShardStoreIdentityMismatch
 	}
 	for i, relation := range expected.Relations {
@@ -698,6 +701,7 @@ func (d *database) validateReservedReplicatedBundleLocked(
 			MaxBatchDocuments: normalized.MaxBatchDocuments, MaxBatchBytes: normalized.MaxBatchBytes,
 		}
 		if relation.Limits != limits || relation.SchemaDigest != replicatedSchemaDigest(t.meta.Schema) ||
+			relation.Columnar != t.meta.Columnar ||
 			i == 0 && relation.LocalIndexDigest != replicatedLocalIndexDigest(t.meta.Indexes) {
 			return ErrReplicatedShardStoreIdentityMismatch
 		}
@@ -910,7 +914,7 @@ func (d *Database) bindReplicatedShardStoreExact(
 	meta.Storage = storage
 	meta.Materialized = false
 	meta.SealedRecoveryJournalBytes = sidecars.UserRecoveryJournalBytes
-	candidate := &table{meta: meta, schema: t.schema, primary: t.primary}
+	candidate := &table{meta: meta, schema: t.schema, primary: t.primary, primaries: t.primaries}
 	rollbackProfile := func(cause error) error {
 		return errors.Join(cause, core.txnLog.ReconfigureUnminted(previousTxnOptions))
 	}
@@ -1041,8 +1045,7 @@ func validateReplicatedTableCatalogProfile(name string, t *table) error {
 			ErrReplicatedShardStoreProfile, name,
 		)
 	}
-	primary, err := vibejson.CompilePointer(t.meta.PrimaryKey)
-	if err != nil || len(primary.Tokens) == 0 {
+	if err := validateReplicatedPrimaryKeyPointers(tableMetaPrimaryKeys(t.meta)); err != nil {
 		return fmt.Errorf(
 			"%w: table %q has an invalid primary key", ErrReplicatedShardStoreProfile, name,
 		)
@@ -1226,7 +1229,7 @@ func replicatedIdentityForTable(
 		LogID:                    logID,
 		UserTable:                strings.Clone(name),
 		UserStorage:              strings.Clone(t.meta.Storage),
-		UserPrimaryKey:           strings.Clone(t.meta.PrimaryKey),
+		UserPrimaryKeys:          cloneStringSlice(tableMetaPrimaryKeys(t.meta)),
 		UserLimits:               limits,
 		Sidecars:                 sidecars,
 		RelationCount:            1,
@@ -1238,6 +1241,7 @@ func replicatedIdentityForTable(
 		Table: identity.UserTable, Storage: identity.UserStorage, Limits: identity.UserLimits,
 		LocalIndexDigest: replicatedLocalIndexDigest(t.meta.Indexes),
 		SchemaDigest:     replicatedSchemaDigest(t.meta.Schema),
+		Columnar:         t.meta.Columnar,
 	}
 	identity.RelationManifestDigest = replicatedRelationManifestDigest(identity)
 	if err := validateReplicatedShardStoreIdentity(identity); err != nil {
@@ -1297,7 +1301,7 @@ func validateReplicatedCatalog(catalog catalogFile) error {
 			)
 		}
 		if relation.Kind == ReplicatedShardRelationJSON &&
-			(meta.PrimaryKey != r.UserPrimaryKey ||
+			(!slices.Equal(tableMetaPrimaryKeys(meta), r.UserPrimaryKeys) ||
 				replicatedLocalIndexDigest(meta.Indexes) != relation.LocalIndexDigest) {
 			return fmt.Errorf("%w: durable base relation metadata differs", ErrReplicatedShardStoreProfile)
 		}
@@ -1412,6 +1416,8 @@ func openedReplicatedRelationMatches(
 	if t == nil || t.meta == nil || t.collection == nil || !replicatedTableSchemaMatches(t) ||
 		t.collection.HasSchema() != (t.schema != nil) ||
 		replicatedSchemaDigest(t.meta.Schema) != relation.SchemaDigest ||
+		t.meta.Columnar != relation.Columnar ||
+		t.collection.IsColumnar() != t.meta.Columnar ||
 		!t.collection.HasSynchronousDurability() || !t.collection.SupportsUpdate() ||
 		t.collection.SealedRecoveryJournalBytes() != sidecars.UserRecoveryJournalBytes ||
 		!t.meta.Materialized || t.meta.Storage != relation.Storage ||
@@ -1505,9 +1511,8 @@ func validateReplicatedShardStoreIdentity(i ReplicatedShardStoreIdentity) error 
 	if err := validateStorageIdentity(i.UserStorage); err != nil {
 		return fmt.Errorf("%w: user storage identity: %v", ErrReplicatedShardStoreProfile, err)
 	}
-	primary, err := vibejson.CompilePointer(i.UserPrimaryKey)
-	if err != nil || len(primary.Tokens) == 0 || primary.String() != i.UserPrimaryKey {
-		return fmt.Errorf("%w: invalid user primary key", ErrReplicatedShardStoreProfile)
+	if err := validateReplicatedPrimaryKeyPointers(i.UserPrimaryKeys); err != nil {
+		return err
 	}
 	if err := validateReplicatedShardStoreLimits(i.UserLimits); err != nil {
 		return err
@@ -1649,6 +1654,11 @@ func writeReplicatedRelationDescriptors(
 			_, _ = h.Write(fixed[:2])
 			_, _ = h.Write(relation.SchemaDigest[:])
 		}
+		if relation.Columnar {
+			_, _ = h.Write([]byte("vibedb/sql/columnar-storage/v1\x00"))
+			binary.LittleEndian.PutUint16(fixed[:2], relation.Relation)
+			_, _ = h.Write(fixed[:2])
+		}
 	}
 }
 
@@ -1766,4 +1776,52 @@ func ownedReplicatedShardStoreBinding(b ReplicatedShardStoreBinding) ReplicatedS
 
 func ownedReplicatedShardStoreIdentity(i ReplicatedShardStoreIdentity) ReplicatedShardStoreIdentity {
 	return i.Clone()
+}
+
+func tableMetaPrimaryKeys(meta *tableMeta) []string {
+	if meta == nil {
+		return nil
+	}
+	if len(meta.PrimaryKeys) > 1 {
+		return meta.PrimaryKeys
+	}
+	if meta.PrimaryKey != "" {
+		return []string{meta.PrimaryKey}
+	}
+	return nil
+}
+
+func validateReplicatedPrimaryKeyPointers(keys []string) error {
+	if len(keys) < 1 || len(keys) > distribution.KeyspaceWidth {
+		return fmt.Errorf(
+			"%w: invalid user primary keys", ErrReplicatedShardStoreProfile,
+		)
+	}
+	for i, key := range keys {
+		primary, err := vibejson.CompilePointer(key)
+		if err != nil || len(primary.Tokens) == 0 || primary.String() != key {
+			return fmt.Errorf(
+				"%w: invalid user primary key", ErrReplicatedShardStoreProfile,
+			)
+		}
+		for j := 0; j < i; j++ {
+			if keys[j] == key {
+				return fmt.Errorf(
+					"%w: duplicate user primary key", ErrReplicatedShardStoreProfile,
+				)
+			}
+		}
+	}
+	return nil
+}
+
+func cloneStringSlice(src []string) []string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]string, len(src))
+	for i := range src {
+		dst[i] = strings.Clone(src[i])
+	}
+	return dst
 }

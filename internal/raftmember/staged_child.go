@@ -67,14 +67,14 @@ func CreateStagedChildWAL(
 		return nil, ErrBindingMismatch
 	}
 	if activation.Apply == nil || activation.SnapshotBase == nil ||
-		activation.ApplyIdentity == (sqldriver.ReplicatedApplyIdentity{}) {
+		activation.ApplyIdentity.IsZero() {
 		return nil, ErrBindingMismatch
 	}
 	applyIdentity, identityErr := activation.Apply.Identity()
 	profile, profileErr := activation.Apply.CapacityQualificationProfile()
 	opened, err := replicatedstate.OpenSnapshotBase(activation.SnapshotBase)
 	if identityErr != nil || profileErr != nil || err != nil ||
-		applyIdentity != activation.ApplyIdentity || profile.Binding != planned ||
+		!applyIdentity.Equal(activation.ApplyIdentity) || profile.Binding != planned ||
 		!profile.Initialized || profile.Applied != opened.Manifest.State.Applied ||
 		opened.Manifest.Digest != activation.ArtifactManifest.Digest ||
 		!stateBindingMatchesSQL(opened.Manifest.State.Binding, planned) {

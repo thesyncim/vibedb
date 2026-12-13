@@ -164,7 +164,7 @@ func targetMatchesPreparedReplica(target ChildTarget, replica ChildReplicaTarget
 			prepared.WAL == replica.WAL &&
 			prepared.WALPath == replica.WALPath && prepared.SQLPath == replica.SQLPath &&
 			prepared.RuntimeRoot == replica.RuntimeRoot && prepared.SQL.Equal(replica.SQL) &&
-			prepared.Apply == replica.Apply && prepared.CertificateDigest == replica.CertificateDigest {
+			prepared.Apply.Equal(replica.Apply) && prepared.CertificateDigest == replica.CertificateDigest {
 			return true
 		}
 	}

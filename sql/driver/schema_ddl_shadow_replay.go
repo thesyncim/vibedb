@@ -83,6 +83,9 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 		if err != nil {
 			return nil, err
 		}
+		if err := candidate.initColumnarLayout(); err != nil {
+			return nil, err
+		}
 		file, err := openSchemaDDLRegular(targetRoot, relation.Storage+".vjc", os.O_RDWR)
 		if err != nil {
 			return nil, err
@@ -121,6 +124,18 @@ func (a *ReplicatedApply) ReplayReplicatedSchemaDDLShadow(ctx context.Context, o
 		parsed.Kind == sqlast.KindAlterTable && parsed.AlterTable != nil {
 		alt := parsed.AlterTable
 		switch alt.Action {
+		case sqlast.AlterAddColumn:
+			if alt.Column.Path != nil && alt.Column.HasDefault && strings.TrimSpace(alt.Column.DefaultSQL) != "" {
+				addCol := strings.TrimPrefix(string(alt.Column.Path.AppendPointer(nil)), "/")
+				if !strings.Contains(addCol, "/") {
+					defaultVal, evalErr := evalClusterAddedColumnDefault(&alt.Column, catalog.ReplicatedShardStore.UserLimits.MaxDocumentBytes)
+					if evalErr != nil {
+						return result, evalErr
+					}
+					rowTransform.addDefaultKey = addCol
+					rowTransform.addDefaultVal = defaultVal
+				}
+			}
 		case sqlast.AlterRenameColumn:
 			if alt.Column.Path != nil {
 				rowTransform.renameOldKey = strings.TrimPrefix(string(alt.Column.Path.AppendPointer(nil)), "/")
@@ -326,8 +341,9 @@ func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collecti
 	var value []byte
 	renaming := transform != nil && transform.renameOldKey != "" && transform.renameNewKey != ""
 	dropping := transform != nil && transform.dropKey != ""
+	addingDefault := transform != nil && transform.addDefaultKey != ""
 	converting := transform != nil && transform.typeConv != nil
-	nonInvertible := dropping || converting
+	nonInvertible := dropping || addingDefault || converting
 	for _, mutation := range mutations {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -339,6 +355,8 @@ func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Collecti
 				after, err = rewriteJSONDocumentRenameColumn(mutation.After, transform.renameOldKey, transform.renameNewKey, maxDocBytes)
 			case dropping:
 				after, err = RewriteJSONDocumentDropColumn(mutation.After, transform.dropKey, maxDocBytes)
+			case addingDefault:
+				after, err = RewriteJSONDocumentAddDefaultColumn(mutation.After, transform.addDefaultKey, transform.addDefaultVal, maxDocBytes)
 			case converting:
 				after, err = transform.typeConv.ConvertDocument(mutation.After, maxDocBytes)
 			}

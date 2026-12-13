@@ -812,7 +812,7 @@ func computeDirectReturningLosesRows(statement *sqlast.Statement, snapshot *Snap
 			return false
 		}
 		profile, ok := snapshot.replicatedTableProfileAt(entry)
-		return ok && replicatedSQLExactPrimaryFilter(statement.Update.Filter, profile.PrimaryKey)
+		return ok && replicatedSQLExactPrimaryFilter(statement.Update.Filter, profile.PrimaryKeys)
 	}
 	return false
 }

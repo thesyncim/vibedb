@@ -117,7 +117,7 @@ func (installer GroupInstaller) Install(
 		if replica == 0 {
 			commonBinding, commonOptions = portable, root.ApplyOptions
 			commonBootstrap = proto.Clone(root.Bootstrap).(*pb.Snapshot)
-		} else if portable != commonBinding || root.ApplyOptions != commonOptions ||
+		} else if portable != commonBinding || !root.ApplyOptions.Equal(commonOptions) ||
 			!proto.Equal(root.Bootstrap, commonBootstrap) {
 			return clusterrestore.RootWitness{}, ErrInstaller
 		}

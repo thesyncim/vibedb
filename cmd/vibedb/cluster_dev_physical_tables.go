@@ -198,7 +198,7 @@ func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, s
 
 func planDevPhysicalTable(cluster devClusterManifest, declared devTableProvision, ordinal uint64) (devTableProvision, error) {
 	name := declared.Table
-	table := devTableProvision{Table: name, PrimaryKey: declared.PrimaryKey, CreateTable: declared.CreateTable,
+	table := devTableProvision{Table: name, PrimaryKeys: slices.Clone(declared.PrimaryKeys), CreateTable: declared.CreateTable,
 		Indexes: declared.Indexes, GlobalIndexes: declared.GlobalIndexes, PlacementOrdinal: ordinal,
 		ProvisionBundleFormat: gateway.ReplicatedTableProvisionBundleFormat}
 	if ordinal >= uint64(cluster.PhysicalNodes)*devPhysicalMaxGroups/devClusterRF3 {
@@ -251,7 +251,7 @@ func reserveDevPhysicalTablePlans(cluster *devClusterManifest, inventory devTabl
 	for tableIndex, table := range inventory.Tables {
 		declared, err := declareDevTable(table.CreateTable, table.Indexes, table.GlobalIndexes)
 		name := declared.Table
-		if err != nil || !sameDevTableDeclaration(declared, table) || declared.PrimaryKey != table.PrimaryKey || seenNames[name] ||
+		if err != nil || !sameDevTableDeclaration(declared, table) || !slices.Equal(declared.PrimaryKeys, table.PrimaryKeys) || seenNames[name] ||
 			table.PlacementOrdinal >= inventory.NextPlacement || tableIndex > 0 && table.PlacementOrdinal <= priorOrdinal ||
 			len(table.GroupID) != 32 || table.Distribution != "table-"+name+"-"+table.GroupID[:12] {
 			return errors.Join(errDevCluster, err)
@@ -375,12 +375,12 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 		}
 		prepare.Root, prepare.MemberID, prepare.StoreID = member.GroupRoot, member.Member, member.Store
 		prepare.Table, prepare.CreateTable = table.Table, table.CreateTable
-		prepare.SchemaStatements, prepare.GlobalIndexes = schema.statements, schema.globalRelations()
+		prepare.SchemaStatements, prepare.GlobalIndexes = schema.statements, schema.globalRelations(len(table.PrimaryKeys))
 		prepare.Distribution, prepare.Shard = table.Distribution, "all"
 		prepare.GroupID, prepare.ShardIncarnation = table.GroupID, table.ShardIncarnation
 		// The template may be a ledger-only node. Never inherit its ledger
 		// home identity or key profile into an ordinary user table.
-		prepare.Apply = devPrepareApplyProfile(table.PrimaryKey, replication.Digest{})
+		prepare.Apply = devPrepareApplyProfile(table.PrimaryKeys, replication.Digest{})
 		prepare.Members = make([]devPrepareMember, len(members))
 		prepare.ReadAuthority = cloneDevReadAuthority(cluster.ReadAuthority)
 		for peerIndex, peer := range members {
@@ -464,11 +464,11 @@ func devPhysicalTableMembersAt(cluster devClusterManifest, table devTableProvisi
 		if err != nil || binding.ClusterID != group.ClusterID || binding.ClusterIncarnation != group.ClusterIncarnation ||
 			binding.TopologyRecoveryEpoch != group.TopologyRecoveryEpoch || binding.GroupID != group.GroupID || binding.ShardIncarnation != group.ShardIncarnation ||
 			binding.Distribution != table.Distribution || binding.Shard != "all" || binding.AllocationGeneration != 1 ||
-			binding.MemberID != member.Member || binding.StoreID != storeID || identity.UserTable != table.Table || identity.UserPrimaryKey != table.PrimaryKey {
+			binding.MemberID != member.Member || binding.StoreID != storeID || identity.UserTable != table.Table || !slices.Equal(identity.UserPrimaryKeys, table.PrimaryKeys) {
 			return nil, group, errors.Join(errDevCluster, err)
 		}
 		if initialSchema {
-			if err := sqldriver.ValidateReplicatedChildSchema(identity, table.CreateTable, schema.statements, schema.globalRelations()); err != nil {
+			if err := sqldriver.ValidateReplicatedChildSchema(identity, table.CreateTable, schema.statements, schema.globalRelations(len(table.PrimaryKeys))); err != nil {
 				return nil, group, err
 			}
 		} else {
@@ -498,7 +498,7 @@ func buildDevPhysicalTableProvision(table devTableProvision, members []devCluste
 	if completed {
 		route, err = plannedDevPhysicalTableRoute(endpoints, table, schema, members, group)
 	} else {
-		route, err = inspectDevPreparedBundleRoute(endpoints, table.artifactStem(), name, "all", table.Table, table.PrimaryKey, group, replication.Digest{}, true, schema.globals, members)
+		route, err = inspectDevPreparedBundleRoute(endpoints, table.artifactStem(), name, "all", table.Table, table.PrimaryKeys, group, replication.Digest{}, true, schema.globals, members)
 	}
 	if err != nil {
 		return nil, err
@@ -510,13 +510,13 @@ func buildDevPhysicalTableProvision(table devTableProvision, members []devCluste
 	// Each global relation is placed by its index key in the base table's own
 	// distribution, so the one group owns base rows and index entries alike
 	// until a split partitions both by their own key points.
-	placements := []distribution.TablePlacement{{Table: table.Table, Distribution: name, Columns: []string{table.PrimaryKey}}}
+	placements := []distribution.TablePlacement{{Table: table.Table, Distribution: name, Columns: slices.Clone(table.PrimaryKeys)}}
 	for _, global := range schema.globals {
-		placements = append(placements, distribution.TablePlacement{Table: global.Relation, Distribution: name, Columns: []string{global.Paths[0]}})
+		placements = append(placements, distribution.TablePlacement{Table: global.Relation, Distribution: name, Columns: slices.Clone(global.Paths), Colocated: true})
 	}
 	rangeID, lineage, forwarding := deriveDevLogicalRangeAuthority(group, name, "all", route.digest)
 	addition, err := gateway.NewSnapshotWithReplicatedTableMetadata(distribution.ClusterConfig{
-		Distributions: []distribution.DistributionSpec{{Name: name, Arity: 1, MapperVersion: distribution.NativeMapperVersion}},
+		Distributions: []distribution.DistributionSpec{{Name: name, Arity: len(table.PrimaryKeys), MapperVersion: distribution.NativeMapperVersion}},
 		Placements:    placements, Manifests: []*distribution.Manifest{manifest},
 	}, endpoints, 1, schema.indexDescriptors(table), nil, []gateway.ReplicatedShardDescriptor{{Distribution: name, Shard: "all", Group: group, AllocationGeneration: 1,
 		Command:             raftservice.CommandFence{ReplicaSetVersion: 1, ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: route.schemaGeneration, RelationManifestDigest: route.digest, RoutingVersion: 1, RouteGeneration: 1},
@@ -551,14 +551,14 @@ func buildDevPhysicalTableSplitSource(root string, table devTableProvision, memb
 		if physical {
 			role = table.artifactStem()
 		}
-		route, err = inspectDevPreparedBundleRoute(endpoints, role, distribution.DistributionName(table.distribution()), "all", table.Table, table.PrimaryKey, group, replication.Digest{}, true, schema.globals, members)
+		route, err = inspectDevPreparedBundleRoute(endpoints, role, distribution.DistributionName(table.distribution()), "all", table.Table, table.PrimaryKeys, group, replication.Digest{}, true, schema.globals, members)
 	}
 	if err != nil {
 		return nil, err
 	}
-	globals := schema.globalRelations()
+	globals := schema.globalRelations(len(table.PrimaryKeys))
 	placement := sqldriver.ReplicatedPlacementProfile{
-		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: table.PrimaryKey,
+		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: slices.Clone(table.PrimaryKeys),
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 	}
@@ -579,7 +579,7 @@ func buildDevPhysicalTableSplitSource(root string, table devTableProvision, memb
 			!slices.Equal(prepare.SchemaStatements, schema.statements) || !slices.Equal(prepare.GlobalIndexes, globals) ||
 			prepare.Distribution != table.distribution() || prepare.Shard != "all" || prepare.AllocationGeneration != 1 ||
 			prepare.GroupID != table.GroupID || prepare.ShardIncarnation != table.ShardIncarnation ||
-			prepare.Apply.ShardKey != table.PrimaryKey || len(prepare.Members) != devClusterRF3 {
+			!slices.Equal(prepare.Apply.ShardKeys, table.PrimaryKeys) || len(prepare.Members) != devClusterRF3 {
 			return nil, errors.Join(errDevCluster, err)
 		}
 		clusterID, clusterErr := decodeDev16(prepare.ClusterID)
@@ -593,7 +593,7 @@ func buildDevPhysicalTableSplitSource(root string, table devTableProvision, memb
 			prepare.TopologyRecoveryEpoch != group.TopologyRecoveryEpoch {
 			return nil, errors.Join(errDevCluster, clusterErr, incarnationErr, shardErr, groupErr, storeErr)
 		}
-		if index != 0 && prepare.Apply != apply {
+		if index != 0 && !prepare.Apply.equal(apply) {
 			return nil, errDevCluster
 		}
 		if index == 0 {
@@ -618,7 +618,7 @@ func buildDevPhysicalTableSplitSource(root string, table devTableProvision, memb
 				ProtectionEpoch: prepare.Authority.ProtectionEpoch, OwnershipEpoch: prepare.Authority.OwnershipEpoch,
 				SchemaGeneration: prepare.Authority.SchemaGeneration, RoutingVersion: prepare.Authority.RoutingVersion,
 				RouteGeneration: prepare.Authority.RouteGeneration},
-		}) || identity.UserTable != table.Table || identity.UserPrimaryKey != table.PrimaryKey || int(identity.RelationCount) != 1+len(globals) {
+		}) || identity.UserTable != table.Table || !slices.Equal(identity.UserPrimaryKeys, table.PrimaryKeys) || int(identity.RelationCount) != 1+len(globals) {
 			return nil, errors.Join(errDevCluster, err)
 		}
 		// The retained statement list authenticates the local-index digest and
@@ -651,12 +651,12 @@ func buildDevPhysicalTableSplitSource(root string, table devTableProvision, memb
 	if nested {
 		source.DescendantRoots = "nested"
 	}
-	source.Placement = devReplicaSplitPlacement{Format: placement.Format, ShardKey: placement.ShardKey,
+	source.Placement = devReplicaSplitPlacement{Format: placement.Format, ShardKeys: slices.Clone(placement.ShardKeys),
 		TupleVersion: uint16(placement.TupleVersion), MapperVersion: uint16(placement.MapperVersion),
 		RangeStart: placement.Range.Start, RangeEnd: placement.Range.End.Point, RangeEndMax: placement.Range.End.Max}
 	source.Template = devReplicaSplitTemplate{MaxSessions: apply.MaxSessions, RetryWindow: apply.RetryWindow,
 		TxnLimits: durable.TxnLimits{MaxCollections: apply.MaxCollections, MaxDocuments: apply.MaxDocuments, MaxBytes: apply.MaxBytes},
-		Format:    placement.Format, ShardKey: placement.ShardKey, TupleVersion: uint16(placement.TupleVersion), MapperVersion: uint16(placement.MapperVersion),
+		Format:    placement.Format, ShardKeys: slices.Clone(placement.ShardKeys), TupleVersion: uint16(placement.TupleVersion), MapperVersion: uint16(placement.MapperVersion),
 		MaxBatchDocuments: source.SQL.UserLimits.MaxBatchDocuments, MaxBatchBytes: source.SQL.UserLimits.MaxBatchBytes}
 	for _, member := range members {
 		source.Replicas = append(source.Replicas, devReplicaSplitSourceReplica{Node: member.Node,
@@ -671,7 +671,7 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 	if err != nil {
 		return err
 	}
-	globals := schema.globalRelations()
+	globals := schema.globalRelations(len(table.PrimaryKeys))
 	descendants := ""
 	if nested {
 		descendants = "nested"
@@ -696,7 +696,7 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 		source.SQL.Binding.ClusterID != group.ClusterID || source.SQL.Binding.ClusterIncarnation != group.ClusterIncarnation ||
 		source.SQL.Binding.TopologyRecoveryEpoch != group.TopologyRecoveryEpoch || source.SQL.Binding.Distribution != table.distribution() ||
 		source.SQL.Binding.Shard != "all" || source.SQL.Binding.AllocationGeneration != 1 || source.SQL.Binding.ShardIncarnation != group.ShardIncarnation ||
-		source.SQL.Binding.GroupID != group.GroupID || source.SQL.UserTable != table.Table || source.SQL.UserPrimaryKey != table.PrimaryKey ||
+		source.SQL.Binding.GroupID != group.GroupID || source.SQL.UserTable != table.Table || !slices.Equal(source.SQL.UserPrimaryKeys, table.PrimaryKeys) ||
 		int(source.SQL.RelationCount) != 1+len(globals) || source.SQL.RelationSchemaGeneration != source.SchemaGeneration ||
 		source.SQL.Binding.Authority.SchemaGeneration != source.SchemaGeneration ||
 		!slices.EqualFunc(source.LocalIndexes, schema.splitIndexes(), func(a, b devReplicaSplitIndex) bool {
@@ -707,12 +707,12 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 	if err := sqldriver.ValidateReplicatedChildSchema(source.SQL, table.CreateTable, schema.statements, globals); err != nil {
 		return err
 	}
-	placement := sqldriver.ReplicatedPlacementProfile{Format: source.Placement.Format, ShardKey: source.Placement.ShardKey,
+	placement := sqldriver.ReplicatedPlacementProfile{Format: source.Placement.Format, ShardKeys: slices.Clone(source.Placement.ShardKeys),
 		TupleVersion: distribution.TupleVersion(source.Placement.TupleVersion), MapperVersion: distribution.MapperVersion(source.Placement.MapperVersion),
 		Range: distribution.KeyRange{Start: source.Placement.RangeStart, End: distribution.KeyspaceEnd{Point: source.Placement.RangeEnd, Max: source.Placement.RangeEndMax}}}
 	if placement.Format != sqldriver.ReplicatedPlacementProfileFormat ||
 		placement.TupleVersion != distribution.CurrentTupleVersion || placement.MapperVersion != distribution.NativeMapperVersion ||
-		placement.ShardKey != table.PrimaryKey || placement.Range.Start != ([8]byte{}) || !placement.Range.End.Max {
+		!slices.Equal(placement.ShardKeys, table.PrimaryKeys) || placement.Range.Start != ([8]byte{}) || !placement.Range.End.Max {
 		return errDevCluster
 	}
 	var apply devPrepareApply
@@ -733,20 +733,20 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 			prepare.Table != table.Table || prepare.CreateTable != table.CreateTable || prepare.Distribution != table.distribution() ||
 			!slices.Equal(prepare.SchemaStatements, schema.statements) || !slices.Equal(prepare.GlobalIndexes, globals) ||
 			prepare.Shard != "all" || prepare.AllocationGeneration != 1 || prepare.GroupID != table.GroupID ||
-			prepare.ShardIncarnation != table.ShardIncarnation || prepare.Apply.ShardKey != table.PrimaryKey ||
+			prepare.ShardIncarnation != table.ShardIncarnation || !slices.Equal(prepare.Apply.ShardKeys, table.PrimaryKeys) ||
 			len(prepare.Members) != devClusterRF3 {
 			return errors.Join(errDevCluster, marshalErr)
 		}
 		if index == 0 {
 			apply = prepare.Apply
 			preparedAuthority = prepare.Authority
-		} else if prepare.Apply != apply {
+		} else if !prepare.Apply.equal(apply) {
 			return errDevCluster
 		}
 	}
 	if source.Template.MaxSessions != apply.MaxSessions || source.Template.RetryWindow != apply.RetryWindow ||
 		source.Template.TxnLimits.MaxCollections != apply.MaxCollections || source.Template.TxnLimits.MaxDocuments != apply.MaxDocuments ||
-		source.Template.TxnLimits.MaxBytes != apply.MaxBytes || source.Template.ShardKey != apply.ShardKey ||
+		source.Template.TxnLimits.MaxBytes != apply.MaxBytes || !slices.Equal(source.Template.ShardKeys, apply.ShardKeys) ||
 		source.Template.Format != source.Placement.Format || source.Template.TupleVersion != source.Placement.TupleVersion ||
 		source.Template.MapperVersion != source.Placement.MapperVersion ||
 		source.Template.MaxBatchDocuments != source.SQL.UserLimits.MaxBatchDocuments ||
@@ -771,12 +771,12 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 	}
 	descriptors, profiles := addition.ReplicatedShardDescriptors(), addition.ReplicatedTableProfiles()
 	base := slices.IndexFunc(profiles, func(profile gateway.ReplicatedTableProfile) bool { return profile.Table == table.Table })
-	relations, relationErr := devGlobalRelationProfiles(source.SQL, schema.globals, source.SchemaGeneration, replication.Digest(logical))
+	relations, relationErr := devGlobalRelationProfiles(source.SQL, schema.globals, len(table.PrimaryKeys), source.SchemaGeneration, replication.Digest(logical))
 	if base < 0 || relationErr != nil || len(profiles) != 1+len(relations) {
 		return errors.Join(errDevCluster, relationErr)
 	}
 	for _, relation := range relations {
-		if !slices.Contains(profiles, relation) {
+		if !slices.ContainsFunc(profiles, func(p gateway.ReplicatedTableProfile) bool { return p.Equal(relation) }) {
 			return fmt.Errorf("%w: catalog profile for global relation %q differs from the retained source", errDevCluster, relation.Table)
 		}
 	}
@@ -791,7 +791,7 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 		descriptors[0].Command.SchemaGeneration != source.SQL.Binding.Authority.SchemaGeneration ||
 		descriptors[0].Command.RoutingVersion != source.SQL.Binding.Authority.RoutingVersion ||
 		descriptors[0].Command.RouteGeneration != source.SQL.Binding.Authority.RouteGeneration ||
-		profiles[0].Table != table.Table || profiles[0].PrimaryKey != table.PrimaryKey || profiles[0].SchemaGeneration != source.SchemaGeneration ||
+		profiles[0].Table != table.Table || !slices.Equal(profiles[0].PrimaryKeys, table.PrimaryKeys) || profiles[0].SchemaGeneration != source.SchemaGeneration ||
 		profiles[0].LogicalSchemaDigest != replication.Digest(logical) {
 		return errDevCluster
 	}
@@ -844,11 +844,11 @@ func plannedDevPhysicalTableRoute(endpoints map[distribution.EndpointID]string, 
 		schemaGeneration: 1,
 	}
 	placement := sqldriver.ReplicatedPlacementProfile{
-		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: table.PrimaryKey,
+		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: slices.Clone(table.PrimaryKeys),
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 	}
-	schema := sqldriver.InitialReplicatedRelationSchema{Table: table.Table, PrimaryKey: table.PrimaryKey,
+	schema := sqldriver.InitialReplicatedRelationSchema{Table: table.Table, PrimaryKeys: slices.Clone(table.PrimaryKeys),
 		LocalIndexes: tableSchema.locals, Schema: definition.Schema}
 	for index, member := range members {
 		node, nodeErr := decodeDev16(member.Node)
@@ -878,12 +878,12 @@ func plannedDevPhysicalTableRoute(endpoints map[distribution.EndpointID]string, 
 			return devPreparedRoute{}, err
 		}
 		profile := gateway.ReplicatedTableProfile{
-			Table: table.Table, Relation: 1, PrimaryKey: table.PrimaryKey, SchemaGeneration: 1,
+			Table: table.Table, Relation: 1, PrimaryKeys: slices.Clone(table.PrimaryKeys), SchemaGeneration: 1,
 			LogicalSchemaDigest: logical, MaxKeyBytes: uint16(limits.MaxKeyBytes), MaxDocumentBytes: uint32(limits.MaxDocumentBytes),
 		}
 		if index == 0 {
 			result.digest, result.table, result.relations = digest, profile, relations
-		} else if result.digest != digest || result.table != profile || !slices.Equal(result.relations, relations) {
+		} else if result.digest != digest || !result.table.Equal(profile) || !slices.EqualFunc(result.relations, relations, func(a, b gateway.ReplicatedTableProfile) bool { return a.Equal(b) }) {
 			return devPreparedRoute{}, errDevCluster
 		}
 		prefix := fmt.Sprintf("%s-member-%d", table.artifactStem(), index+1)
@@ -911,11 +911,11 @@ func sealedDevPhysicalBundleRoute(member devClusterMember, table devTableProvisi
 	}
 	var identity sqldriver.ReplicatedShardStoreIdentity
 	if err := identity.UnmarshalJSON(raw); err != nil || identity.Binding != binding ||
-		identity.UserTable != table.Table || identity.UserPrimaryKey != table.PrimaryKey ||
+		identity.UserTable != table.Table || !slices.Equal(identity.UserPrimaryKeys, table.PrimaryKeys) ||
 		identity.RelationSchemaGeneration != binding.Authority.SchemaGeneration {
 		return fail(errors.Join(errDevCluster, err))
 	}
-	if err := sqldriver.ValidateReplicatedChildSchema(identity, table.CreateTable, schema.statements, schema.globalRelations()); err != nil {
+	if err := sqldriver.ValidateReplicatedChildSchema(identity, table.CreateTable, schema.statements, schema.globalRelations(len(table.PrimaryKeys))); err != nil {
 		return fail(err)
 	}
 	digest, err := sqldriver.ReplicatedSchemaManifest(identity, placement, schema.locals)
@@ -926,7 +926,7 @@ func sealedDevPhysicalBundleRoute(member devClusterMember, table devTableProvisi
 	if err != nil {
 		return fail(err)
 	}
-	relations, err := devGlobalRelationProfiles(identity, schema.globals, binding.Authority.SchemaGeneration, replication.Digest(logical))
+	relations, err := devGlobalRelationProfiles(identity, schema.globals, len(table.PrimaryKeys), binding.Authority.SchemaGeneration, replication.Digest(logical))
 	if err != nil {
 		return fail(err)
 	}

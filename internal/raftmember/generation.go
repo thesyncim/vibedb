@@ -104,7 +104,7 @@ func OpenBoundSQLWithApplyForGenerationActivation(
 		Placement:   expectedApply.Placement,
 	}
 	claim, actual, err := database.OpenReplicatedApply(expectedSQL, bootstrap, options)
-	if err != nil || actual != expectedApply {
+	if err != nil || !actual.Equal(expectedApply) {
 		if claim != nil {
 			_ = claim.Close()
 		}

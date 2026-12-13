@@ -230,7 +230,7 @@ func (resources *rf3DynamicChildResources) sourceTemplate(state *rf3SchemaGenera
 		RequestLedgerCapacityBytes: apply.RequestLedgerCapacityBytes, RequestLedgerCleanupReserveBytes: apply.RequestLedgerCleanupReserveBytes,
 		RequestLedgerRangeStart: apply.RequestLedgerRangeStart, RequestLedgerRangeEnd: apply.RequestLedgerRangeEnd,
 		RequestLedgerRangeIdentity: apply.RequestLedgerRangeIdentity, Format: apply.Placement.Format,
-		ShardKey: apply.Placement.ShardKey, TupleVersion: apply.Placement.TupleVersion, MapperVersion: apply.Placement.MapperVersion,
+		ShardKeys: slices.Clone(apply.Placement.ShardKeys), TupleVersion: apply.Placement.TupleVersion, MapperVersion: apply.Placement.MapperVersion,
 	}
 	template.ReplicaSetVersion, template.MemberCount = 1, gateway.ServingReplicaCount
 	peers := make([]rafttransport.PhysicalPeer, gateway.ServingReplicaCount)

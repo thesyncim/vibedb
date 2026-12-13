@@ -142,7 +142,7 @@ func computePreparedDirectUpdateExactPK(snapshot *Snapshot, statement *sqlast.St
 	if !ok {
 		return false
 	}
-	return replicatedSQLExactPrimaryFilter(statement.Update.Filter, profile.PrimaryKey)
+	return replicatedSQLExactPrimaryFilter(statement.Update.Filter, profile.PrimaryKeys)
 }
 
 func directSQLMutationEligibleWithPlan(

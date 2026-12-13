@@ -42,7 +42,7 @@ func TestRF3RecoveryTwoGroupsShareNodeLog(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !base.Equal(bases[i]) || id != applies[i] || claim.Published().Applied != 1 {
+		if !base.Equal(bases[i]) || !id.Equal(applies[i]) || claim.Published().Applied != 1 {
 			t.Fatal("recovery changed group identity/publication")
 		}
 		if err = errors.Join(claim.Close(), db.Close()); err != nil {
@@ -151,7 +151,7 @@ func newRF3NodeRecoveryFixtureWithLearnerAndCreateTable(
 		}
 		applyOptions := sqldriver.ReplicatedApplyOptions{MaxSessions: 128, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-			Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: "/id", TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}},
+			Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}},
 		}
 		fixture.applyOptions = applyOptions
 		claim, id, err := raftmember.OpenPreparedNodeApply(group, db, authority, bases[i], applyOptions)

@@ -104,7 +104,7 @@ func adoptRestoredRF3Member(input prepareRF3Manifest) error {
 	database, actualApply, err := driver.OpenReplicatedShardStoreWithApplyForSettlement(
 		paths["sql"], state.Identity, applyOptions,
 	)
-	if err != nil || actualApply != state.Apply {
+	if err != nil || !actualApply.Equal(state.Apply) {
 		if database != nil {
 			_ = database.Close()
 		}
@@ -149,7 +149,7 @@ func adoptRestoredRF3Member(input prepareRF3Manifest) error {
 			activation.Apply, activation.ApplyIdentity, err = database.OpenReplicatedApply(
 				state.Identity, restoredStatic, applyOptions,
 			)
-			if err == nil && activation.ApplyIdentity != state.Apply {
+			if err == nil && !activation.ApplyIdentity.Equal(state.Apply) {
 				err = errPrepareRF3
 			}
 			if err == nil {
@@ -254,7 +254,7 @@ func restoredBindingMatchesPrepare(binding driver.ReplicatedShardStoreBinding, i
 
 func restoredApplyMatchesPrepare(identity driver.ReplicatedApplyIdentity, options driver.ReplicatedApplyOptions) bool {
 	return identity.MaxSessions == options.MaxSessions && identity.RetryWindow == options.RetryWindow &&
-		identity.TxnLimits == options.TxnLimits && identity.Placement == options.Placement &&
+		identity.TxnLimits == options.TxnLimits && identity.Placement.Equal(options.Placement) &&
 		identity.RequestLedgerCapacityBytes == options.RequestLedgerCapacityBytes &&
 		identity.RequestLedgerCleanupReserveBytes == options.RequestLedgerCleanupReserveBytes &&
 		bytes.Equal(identity.RequestLedgerRangeStart[:], options.RequestLedgerRangeStart[:]) &&

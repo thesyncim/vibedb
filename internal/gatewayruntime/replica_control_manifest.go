@@ -72,7 +72,7 @@ type persistedGatewaySplitTemplate struct {
 	RetryWindow       uint16            `json:"retry_window"`
 	TxnLimits         durable.TxnLimits `json:"txn_limits"`
 	Format            uint16            `json:"format"`
-	ShardKey          string            `json:"shard_key"`
+	ShardKeys         []string          `json:"shard_keys"`
 	MaxBatchDocuments int               `json:"max_batch_documents"`
 	MaxBatchBytes     int               `json:"max_batch_bytes"`
 	TupleVersion      uint16            `json:"tuple_version"`
@@ -229,11 +229,23 @@ func validGatewaySplitRoot(root string) bool {
 }
 
 func validGatewaySplitTemplate(template persistedGatewaySplitTemplate) bool {
-	pointer, err := vibejson.CompilePointer(template.ShardKey)
+	if len(template.ShardKeys) < 1 || len(template.ShardKeys) > distribution.KeyspaceWidth {
+		return false
+	}
+	for i, key := range template.ShardKeys {
+		pointer, err := vibejson.CompilePointer(key)
+		if err != nil || len(pointer.Tokens) != 1 || pointer.String() != key {
+			return false
+		}
+		for j := 0; j < i; j++ {
+			if template.ShardKeys[j] == key {
+				return false
+			}
+		}
+	}
 	return template.MaxSessions != 0 && template.RetryWindow != 0 &&
 		template.TxnLimits.MaxCollections > 0 && template.TxnLimits.MaxDocuments > 0 &&
-		template.TxnLimits.MaxBytes > 0 && err == nil && len(pointer.Tokens) == 1 &&
-		pointer.String() == template.ShardKey &&
+		template.TxnLimits.MaxBytes > 0 &&
 		template.MaxBatchDocuments > 0 && template.MaxBatchDocuments <= gatewayMaxSplitBatchDocuments &&
 		template.MaxBatchBytes > 0 && template.MaxBatchBytes <= gatewayMaxSplitBatchBytes &&
 		template.TupleVersion == uint16(distribution.CurrentTupleVersion) &&

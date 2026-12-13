@@ -1021,12 +1021,12 @@ func TestCoordinatorJoinPlanPopulatesUniqueKeysAndIndexes(t *testing.T) {
 	)
 	ordersProf.Table = "orders"
 	ordersProf.Relation = 1
-	ordersProf.PrimaryKey = "/id"
+	ordersProf.PrimaryKeys = []string{"/id"}
 
 	custProf := ordersProf
 	custProf.Table = "customers"
 	custProf.Relation = 2
-	custProf.PrimaryKey = "/id"
+	custProf.PrimaryKeys = []string{"/id"}
 
 	emailIdx := IndexDescriptor{
 		IndexID:      1,
@@ -1036,7 +1036,7 @@ func TestCoordinatorJoinPlanPopulatesUniqueKeysAndIndexes(t *testing.T) {
 		Relation:     "customers_by_email",
 		Paths:        []string{"/email"},
 		LocatorPaths: []string{"/id"},
-		PrimaryPath:  "/id",
+		PrimaryPaths: []string{"/id"},
 		Flags:        IndexGlobal | IndexUnique,
 		Lifecycle:    IndexReady,
 	}

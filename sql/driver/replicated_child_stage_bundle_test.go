@@ -412,7 +412,7 @@ func testReplicatedChildStageBundleMovesIndexRelationRows(t *testing.T, unknownP
 	resumed, resumedIdentity, err := OpenReplicatedShardStoreForChildStageResume(
 		path, childBase, applyOptions,
 	)
-	if err != nil || resumedIdentity != reservedApply {
+	if err != nil || !resumedIdentity.Equal(reservedApply) {
 		t.Fatalf("bundle child-stage resume = %+v, %v", resumedIdentity, err)
 	}
 	db = resumed
@@ -425,7 +425,7 @@ func testReplicatedChildStageBundleMovesIndexRelationRows(t *testing.T, unknownP
 	activated, err := stage.Activate(
 		certificate, targetBootstrap, replicatedstate.SnapshotArtifactOptions{},
 	)
-	if err != nil || activated.Apply == nil || activated.ApplyIdentity != reservedApply ||
+	if err != nil || activated.Apply == nil || !activated.ApplyIdentity.Equal(reservedApply) ||
 		!activated.ArtifactManifest.Bundle || len(activated.ArtifactManifest.Relations) != 2 ||
 		activated.ArtifactManifest.State.Applied != certificate.SourceCut().Applied {
 		t.Fatalf("resumed bundle activation = %+v, %v", activated, err)

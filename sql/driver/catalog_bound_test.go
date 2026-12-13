@@ -134,9 +134,9 @@ func TestCatalogSizePreflightAccountsForPlacementShardKey(t *testing.T) {
 		t.Fatalf("base catalog bound: %v", err)
 	}
 	primary := "/" + strings.Repeat("x", 4096)
-	catalog.ReplicatedShardStore.UserPrimaryKey = primary
+	catalog.ReplicatedShardStore.UserPrimaryKeys = []string{primary}
 	catalog.Tables[catalog.ReplicatedShardStore.UserTable].PrimaryKey = primary
-	catalog.ReplicatedApply.Placement.ShardKey = primary
+	catalog.ReplicatedApply.Placement.ShardKeys = []string{primary}
 	catalog.ReplicatedApply.ValidationDigest = replicatedApplyProfileDigest(
 		*catalog.ReplicatedShardStore, catalog.ReplicatedApply.Placement,
 	)

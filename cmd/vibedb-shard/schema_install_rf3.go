@@ -830,10 +830,10 @@ func (a *rf3SchemaActivator) activate(
 		// recovery path must validate the full target, never manufacture proof.
 		apply, got, err = database.OpenReplicatedApply(targetBase, bootstrap, replicatedApplyOptions(targetApply))
 	}
-	if err != nil || got != targetApply {
+	if err != nil || !got.Equal(targetApply) {
 		_ = database.Close()
 		return fmt.Errorf("schema activation open target apply identity-match=%t: %w",
-			got == targetApply, errors.Join(err, schemainstall.ErrOutcomeUnknown))
+			got.Equal(targetApply), errors.Join(err, schemainstall.ErrOutcomeUnknown))
 	}
 	if err = a.owners.InstallSchemaGeneration(
 		ctx, request.Group, database, apply, targetBase, targetApply,

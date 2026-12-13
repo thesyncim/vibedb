@@ -82,7 +82,7 @@ type persistedSQLIdentity struct {
 	LogID                    [16]byte            `json:"log_id"`
 	UserTable                string              `json:"user_table"`
 	UserStorage              string              `json:"user_storage"`
-	UserPrimaryKey           string              `json:"user_primary_key"`
+	UserPrimaryKeys          []string            `json:"user_primary_keys"`
 	UserLimits               persistedLimits     `json:"user_limits"`
 	Sidecars                 persistedSidecars   `json:"sidecars"`
 	RelationCount            uint16              `json:"relation_count"`
@@ -428,7 +428,7 @@ func persistSQLIdentity(identity sqldriver.ReplicatedShardStoreIdentity) persist
 	return persistedSQLIdentity{
 		Format: identity.Format, Binding: persistedBinding(identity.Binding), LogID: identity.LogID,
 		UserTable: identity.UserTable, UserStorage: identity.UserStorage,
-		UserPrimaryKey: identity.UserPrimaryKey, UserLimits: persistedLimits(identity.UserLimits),
+		UserPrimaryKeys: slices.Clone(identity.UserPrimaryKeys), UserLimits: persistedLimits(identity.UserLimits),
 		Sidecars: persistedSidecars(identity.Sidecars), RelationCount: identity.RelationCount,
 		RelationSchemaGeneration: identity.RelationSchemaGeneration,
 		RelationManifestDigest:   identity.RelationManifestDigest, Relations: relations,
@@ -443,7 +443,7 @@ func openPersistedSQLIdentity(identity persistedSQLIdentity) sqldriver.Replicate
 	return sqldriver.ReplicatedShardStoreIdentity{
 		Format: identity.Format, Binding: sqldriver.ReplicatedShardStoreBinding(identity.Binding),
 		LogID: identity.LogID, UserTable: identity.UserTable, UserStorage: identity.UserStorage,
-		UserPrimaryKey:           identity.UserPrimaryKey,
+		UserPrimaryKeys:          slices.Clone(identity.UserPrimaryKeys),
 		UserLimits:               sqldriver.ReplicatedShardStoreLimits(identity.UserLimits),
 		Sidecars:                 sqldriver.ReplicatedShardStoreSidecarProfile(identity.Sidecars),
 		RelationCount:            identity.RelationCount,

@@ -23,12 +23,12 @@ const (
 )
 
 type lockedTableRef struct {
-	fromIdx   int
-	tableName string
-	alias     string
-	pkPointer string
-	pkCol     string
-	pos       int
+	fromIdx    int
+	tableName  string
+	alias      string
+	pkPointers []string
+	pkCols     []string
+	pos        int
 }
 
 type lockedKeyRef struct {
@@ -183,14 +183,14 @@ func resolveLockedTableRefs(snap *Snapshot, s *DistributedTxSession, tree *sqlas
 			}
 			continue
 		}
-		pkPointer, pkCol, _ := s.tableMeta(snap, ref.Name)
+		pkPointers, pkCols, _ := s.tableMeta(snap, ref.Name)
 		refs = append(refs, lockedTableRef{
-			fromIdx:   i,
-			tableName: ref.Name,
-			alias:     ref.Alias,
-			pkPointer: pkPointer,
-			pkCol:     pkCol,
-			pos:       ref.Pos,
+			fromIdx:    i,
+			tableName:  ref.Name,
+			alias:      ref.Alias,
+			pkPointers: pkPointers,
+			pkCols:     pkCols,
+			pos:        ref.Pos,
 		})
 	}
 	if len(ofSet) > 0 && len(matchedOF) < len(ofSet) {
@@ -345,25 +345,28 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		rowMap := make(map[string]distributedCandidateRow)
 		scannedRows[table] = rowMap
 
-		pkPointer, pkCol, _ := s.tableMeta(snap, table)
+		pkPointers, pkCols, _ := s.tableMeta(snap, table)
 		if len(tables) == 1 && tree.With == nil && tree.Set == nil &&
 			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationCollection &&
-			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointer) {
-			if scalar, pkStr, ok := extractExactPKFromExpr(tree.Where, pkCol, args); ok {
-				groupID, _, routeErr := s.routeTableScalar(snap, table, scalar)
+			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
+			if scalars, orderedKey, _, ok := extractExactPKTupleFromExpr(tree.Where, pkCols, args); ok {
+				groupID, _, routeErr := s.routeTableTuple(snap, table, scalars)
 				if routeErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
 				touchedGroups[groupID] = struct{}{}
 				pointLookup = true
-				key := EncodeDistributedKey(table, pkStr)
+				key, pkKey, keyErr := encodeTableDistributedKey(table, scalars, orderedKey)
+				if keyErr != nil {
+					return query.Cursor{}, nil, distributedTxQueryStats{}, keyErr
+				}
 				doc, found, readErr := s.txn.Read(ctx, groupID, key)
 				if readErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, wrapDistributedTxError(readErr)
 				}
 				if found {
-					r := distributedCandidateRow{groupID: groupID, key: key, pk: pkStr, doc: doc}
-					rowMap[pkStr] = r
+					r := distributedCandidateRow{groupID: groupID, key: key, pk: pkKey, doc: doc}
+					rowMap[pkKey] = r
 					if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
 						return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
 					}
@@ -446,11 +449,11 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					// NULL-padded side of an OUTER JOIN has no base row to lock.
 					continue
 				}
-				scalar, pkStr, pkErr := extractDistributedPrimaryKey(doc, lr.pkPointer)
+				scalars, orderedKey, pkKey, pkErr := extractDistributedPrimaryTuple(doc, lr.pkPointers)
 				if pkErr != nil {
 					return nil, pkErr
 				}
-				row, hasRow := scannedRows[lr.tableName][pkStr]
+				row, hasRow := scannedRows[lr.tableName][pkKey]
 				var groupID uint64
 				var key []byte
 				var preDoc []byte
@@ -460,18 +463,22 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					preDoc = row.doc
 				} else {
 					var routeErr error
-					groupID, _, routeErr = s.routeTableScalar(snap, lr.tableName, scalar)
+					groupID, _, routeErr = s.routeTableTuple(snap, lr.tableName, scalars)
 					if routeErr != nil {
 						return nil, routeErr
 					}
-					key = EncodeDistributedKey(lr.tableName, pkStr)
+					var keyErr error
+					key, _, keyErr = encodeTableDistributedKey(lr.tableName, scalars, orderedKey)
+					if keyErr != nil {
+						return nil, keyErr
+					}
 					preDoc = bytes.Clone(doc)
 				}
 				tuple = append(tuple, lockedKeyRef{
 					tableIdx: i,
 					table:    lr.tableName,
 					groupID:  groupID,
-					pk:       pkStr,
+					pk:       pkKey,
 					key:      key,
 					preDoc:   preDoc,
 				})

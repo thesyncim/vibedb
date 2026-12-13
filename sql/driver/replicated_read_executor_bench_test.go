@@ -38,7 +38,7 @@ type replicatedReadExecutorBenchFixture struct {
 	cut         replicatedstate.DataReadCut
 	ctx         context.Context
 	options     query.ExecOptions
-	primaryPath []byte
+	primaryPath [][]byte
 
 	pointHitIDs   []string
 	pointHitKeys  [][]byte
@@ -145,7 +145,7 @@ func newReplicatedReadExecutorBenchFixture(b *testing.B) *replicatedReadExecutor
 			ResultBytes:       512 << 10,
 			IntermediateBytes: 8 << 20,
 		},
-		primaryPath:   []byte(base.UserPrimaryKey),
+		primaryPath:   primaryPathsBytes(base.UserPrimaryKeys),
 		pointHitIDs:   pointHitIDs,
 		pointHitKeys:  pointHitKeys,
 		pointHitRaws:  pointHitRaws,
@@ -625,7 +625,7 @@ func primeReplicatedReadExecutorPoint(
 	b testing.TB,
 	reader *ReplicatedReadSession,
 	prepared *Prepared,
-	primaryPath []byte,
+	primaryPath [][]byte,
 	args []any,
 	keys [][]byte,
 	want []replicatedReadExecutorExpectedRow,

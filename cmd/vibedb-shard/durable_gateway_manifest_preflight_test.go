@@ -77,7 +77,7 @@ func TestDurableGatewayFourRoleManifestPreflight(t *testing.T) {
 			RequestLedgerRangeIdentity:       apply.RequestLedgerRangeIdentity,
 		}
 		base := sqldriver.ReplicatedShardStoreIdentity{UserTable: profile.Table,
-			UserPrimaryKey: profile.Apply.Placement.ShardKey}
+			UserPrimaryKeys: profile.Apply.Placement.ShardKeys}
 		if !rf3SplitChildTemplateMatchesRetained(registry, base, retained) {
 			t.Fatalf("group %d template does not match exact shared retained profile", group)
 		}

@@ -400,13 +400,13 @@ type devReplicaSplitSource struct {
 }
 
 type devReplicaSplitPlacement struct {
-	Format        uint16  `json:"format"`
-	ShardKey      string  `json:"shard_key"`
-	TupleVersion  uint16  `json:"tuple_version"`
-	MapperVersion uint16  `json:"mapper_version"`
-	RangeStart    [8]byte `json:"range_start"`
-	RangeEnd      [8]byte `json:"range_end"`
-	RangeEndMax   bool    `json:"range_end_max"`
+	Format        uint16   `json:"format"`
+	ShardKeys     []string `json:"shard_keys"`
+	TupleVersion  uint16   `json:"tuple_version"`
+	MapperVersion uint16   `json:"mapper_version"`
+	RangeStart    [8]byte  `json:"range_start"`
+	RangeEnd      [8]byte  `json:"range_end"`
+	RangeEndMax   bool     `json:"range_end_max"`
 }
 
 type devReplicaSplitIndex struct {
@@ -439,7 +439,7 @@ type devReplicaSplitTemplate struct {
 	RetryWindow       uint16            `json:"retry_window"`
 	TxnLimits         durable.TxnLimits `json:"txn_limits"`
 	Format            uint16            `json:"format"`
-	ShardKey          string            `json:"shard_key"`
+	ShardKeys         []string          `json:"shard_keys"`
 	MaxBatchDocuments int               `json:"max_batch_documents"`
 	MaxBatchBytes     int               `json:"max_batch_bytes"`
 	TupleVersion      uint16            `json:"tuple_version"`
@@ -506,17 +506,31 @@ type devPrepareWAL struct {
 	MaxLiveBytes    int64  `json:"max_live_bytes"`
 }
 type devPrepareApply struct {
-	MaxSessions                      uint64 `json:"max_sessions"`
-	RetryWindow                      uint16 `json:"retry_window"`
-	MaxCollections                   int    `json:"max_collections"`
-	MaxDocuments                     int    `json:"max_documents"`
-	MaxBytes                         int64  `json:"max_bytes"`
-	ShardKey                         string `json:"shard_key"`
-	RequestLedgerCapacityBytes       uint64 `json:"request_ledger_capacity_bytes"`
-	RequestLedgerCleanupReserveBytes uint64 `json:"request_ledger_cleanup_reserve_bytes"`
-	RequestLedgerRangeStart          string `json:"request_ledger_range_start"`
-	RequestLedgerRangeEnd            string `json:"request_ledger_range_end"`
-	RequestLedgerRangeIdentity       string `json:"request_ledger_range_identity"`
+	MaxSessions                      uint64   `json:"max_sessions"`
+	RetryWindow                      uint16   `json:"retry_window"`
+	MaxCollections                   int      `json:"max_collections"`
+	MaxDocuments                     int      `json:"max_documents"`
+	MaxBytes                         int64    `json:"max_bytes"`
+	ShardKeys                        []string `json:"shard_keys"`
+	RequestLedgerCapacityBytes       uint64   `json:"request_ledger_capacity_bytes"`
+	RequestLedgerCleanupReserveBytes uint64   `json:"request_ledger_cleanup_reserve_bytes"`
+	RequestLedgerRangeStart          string   `json:"request_ledger_range_start"`
+	RequestLedgerRangeEnd            string   `json:"request_ledger_range_end"`
+	RequestLedgerRangeIdentity       string   `json:"request_ledger_range_identity"`
+}
+
+func (a devPrepareApply) equal(other devPrepareApply) bool {
+	return a.MaxSessions == other.MaxSessions &&
+		a.RetryWindow == other.RetryWindow &&
+		a.MaxCollections == other.MaxCollections &&
+		a.MaxDocuments == other.MaxDocuments &&
+		a.MaxBytes == other.MaxBytes &&
+		slices.Equal(a.ShardKeys, other.ShardKeys) &&
+		a.RequestLedgerCapacityBytes == other.RequestLedgerCapacityBytes &&
+		a.RequestLedgerCleanupReserveBytes == other.RequestLedgerCleanupReserveBytes &&
+		a.RequestLedgerRangeStart == other.RequestLedgerRangeStart &&
+		a.RequestLedgerRangeEnd == other.RequestLedgerRangeEnd &&
+		a.RequestLedgerRangeIdentity == other.RequestLedgerRangeIdentity
 }
 type devPrepareListeners struct {
 	Peer     string `json:"peer"`
@@ -921,9 +935,9 @@ func initializeDevCluster(options devClusterOptions, manifestPath string) (devCl
 		{"ledger", string(devLedgerDistribution), string(devLedgerShard), devLedgerTable, "CREATE TABLE request_ledger (PRIMARY KEY (id))", devLedgerPrimaryKey, ledgerShardIncarnation, ledgerGroupID, ledgerPrepareMembers, &m.LedgerMembers, true},
 		{"data", string(devDataDistribution), string(devDataShard), devDataTable, "CREATE TABLE documents (PRIMARY KEY (id))", devDataPrimaryKey, dataShardIncarnation, dataGroupID, dataPrepareMembers, &m.DataMembers, false},
 	} {
-		apply := devPrepareApplyProfile(role.shardKey, replication.Digest{})
+		apply := devPrepareApplyProfile([]string{role.shardKey}, replication.Digest{})
 		if role.requestLedger {
-			apply = devPrepareApplyProfile(role.shardKey, ledgerHomeIdentity)
+			apply = devPrepareApplyProfile([]string{role.shardKey}, ledgerHomeIdentity)
 		}
 		splitControl := devPrepareSplitControlProfile(role.prepareMembers, m.GatewayNode)
 		for i := 0; i < options.replicas; i++ {
@@ -975,12 +989,12 @@ func initializeDevCluster(options devClusterOptions, manifestPath string) (devCl
 }
 
 func devPrepareApplyProfile(
-	shardKey string,
+	shardKeys []string,
 	requestLedgerIdentity replication.Digest,
 ) devPrepareApply {
 	result := devPrepareApply{
 		MaxSessions: 128, RetryWindow: 8, MaxCollections: 16,
-		MaxDocuments: 4096, MaxBytes: 384 << 20, ShardKey: shardKey,
+		MaxDocuments: 4096, MaxBytes: 384 << 20, ShardKeys: slices.Clone(shardKeys),
 	}
 	if requestLedgerIdentity == (replication.Digest{}) {
 		return result
@@ -1151,7 +1165,7 @@ func validateExistingDevCatalog(
 	catalogRoute, err := inspectDevPreparedRoute(
 		nil, "catalog", gateway.ReplicatedCatalogDistribution,
 		gateway.ReplicatedCatalogShard, gateway.ReplicatedCatalogTable,
-		gateway.ReplicatedCatalogPrimaryKey, catalogGroup, replication.Digest{},
+		[]string{gateway.ReplicatedCatalogPrimaryKey}, catalogGroup, replication.Digest{},
 		false, manifest.Members,
 	)
 	if err != nil {
@@ -1160,7 +1174,7 @@ func validateExistingDevCatalog(
 	ledgerHomeIdentity := deriveDevLedgerHomeIdentity(ledgerGroup)
 	ledgerRoute, err := inspectDevPreparedRoute(
 		nil, "ledger", devLedgerDistribution, devLedgerShard, devLedgerTable,
-		devLedgerPrimaryKey, ledgerGroup, ledgerHomeIdentity, false,
+		[]string{devLedgerPrimaryKey}, ledgerGroup, ledgerHomeIdentity, false,
 		manifest.LedgerMembers,
 	)
 	if err != nil {
@@ -1168,7 +1182,7 @@ func validateExistingDevCatalog(
 	}
 	dataRoute, err := inspectDevPreparedRoute(
 		nil, "data", devDataDistribution, devDataShard, devDataTable,
-		devDataPrimaryKey, dataGroup, replication.Digest{}, true,
+		[]string{devDataPrimaryKey}, dataGroup, replication.Digest{}, true,
 		manifest.DataMembers,
 	)
 	if err != nil {
@@ -1187,9 +1201,9 @@ func validateExistingDevCatalog(
 	resolved, ok := snapshot.ResolveReplicatedTableKey(
 		[]byte(devDataTable), key, scalarScratch[:0], replicaScratch[:0],
 	)
-	if !ok || resolved.Profile != dataRoute.table ||
+	if !ok || !resolved.Profile.Equal(dataRoute.table) ||
 		resolved.Profile.Table != devDataTable ||
-		resolved.Profile.PrimaryKey != devDataPrimaryKey || resolved.Profile.Relation != 1 ||
+		!slices.Equal(resolved.Profile.PrimaryKeys, []string{devDataPrimaryKey}) || resolved.Profile.Relation != 1 ||
 		len(resolved.Route.Replicas) != gateway.ServingReplicaCount ||
 		resolved.Route.Group != dataGroup ||
 		resolved.Profile.SchemaGeneration != resolved.Route.Command.SchemaGeneration ||
@@ -1279,13 +1293,13 @@ func inspectDevPreparedRoute(
 	distributionName distribution.DistributionName,
 	shard distribution.ShardID,
 	table string,
-	primaryKey string,
+	primaryKeys []string,
 	group raftmember.GroupKey,
 	requestLedgerIdentity replication.Digest,
 	publishTable bool,
 	members []devClusterMember,
 ) (devPreparedRoute, error) {
-	return inspectDevPreparedBundleRoute(endpoints, role, distributionName, shard, table, primaryKey, group,
+	return inspectDevPreparedBundleRoute(endpoints, role, distributionName, shard, table, primaryKeys, group,
 		requestLedgerIdentity, publishTable, nil, members)
 }
 
@@ -1297,7 +1311,7 @@ func inspectDevPreparedBundleRoute(
 	distributionName distribution.DistributionName,
 	shard distribution.ShardID,
 	table string,
-	primaryKey string,
+	primaryKeys []string,
 	group raftmember.GroupKey,
 	requestLedgerIdentity replication.Digest,
 	publishTable bool,
@@ -1346,7 +1360,7 @@ func inspectDevPreparedBundleRoute(
 			return devPreparedRoute{}, errors.Join(errDevCluster, imageErr)
 		}
 		profile, relations, machineDigest, profileErr := readDevReplicatedBundleProfile(
-			member, distributionName, shard, table, primaryKey, group,
+			member, distributionName, shard, table, primaryKeys, group,
 			requestLedgerIdentity, globals, image, opening,
 		)
 		if profileErr != nil {
@@ -1366,7 +1380,7 @@ func inspectDevPreparedBundleRoute(
 			result.applyDigest != image.ApplyProfileDigest ||
 			result.schemaGeneration != image.SchemaGeneration ||
 			result.logicalSchemaDigest != profile.LogicalSchemaDigest ||
-			publishTable && (result.table != profile || !slices.Equal(result.relations, relations)) {
+			publishTable && (!result.table.Equal(profile) || !slices.EqualFunc(result.relations, relations, func(a, b gateway.ReplicatedTableProfile) bool { return a.Equal(b) })) {
 			return devPreparedRoute{}, errDevCluster
 		}
 	}
@@ -1388,7 +1402,7 @@ func writeDevCatalog(
 	ledgerHomeIdentity := deriveDevLedgerHomeIdentity(ledgerGroup)
 	catalogRoute, err := inspectDevPreparedRoute(endpoints,
 		"catalog", gateway.ReplicatedCatalogDistribution, gateway.ReplicatedCatalogShard,
-		gateway.ReplicatedCatalogTable, gateway.ReplicatedCatalogPrimaryKey,
+		gateway.ReplicatedCatalogTable, []string{gateway.ReplicatedCatalogPrimaryKey},
 		catalogGroup, replication.Digest{}, false, m.Members,
 	)
 	if err != nil {
@@ -1396,13 +1410,13 @@ func writeDevCatalog(
 	}
 	ledgerRoute, err := inspectDevPreparedRoute(endpoints,
 		"ledger", devLedgerDistribution, devLedgerShard, devLedgerTable,
-		devLedgerPrimaryKey, ledgerGroup, ledgerHomeIdentity, false, m.LedgerMembers,
+		[]string{devLedgerPrimaryKey}, ledgerGroup, ledgerHomeIdentity, false, m.LedgerMembers,
 	)
 	if err != nil {
 		return err
 	}
 	dataRoute, err := inspectDevPreparedRoute(endpoints,
-		"data", devDataDistribution, devDataShard, devDataTable, devDataPrimaryKey,
+		"data", devDataDistribution, devDataShard, devDataTable, []string{devDataPrimaryKey},
 		dataGroup, replication.Digest{}, true, m.DataMembers,
 	)
 	if err != nil {
@@ -1470,13 +1484,13 @@ func readDevReplicatedTableProfile(
 	member devClusterMember,
 	distributionName distribution.DistributionName,
 	shard distribution.ShardID,
-	table, primaryKey string,
+	table string, primaryKeys []string,
 	group raftmember.GroupKey,
 	requestLedgerIdentity replication.Digest,
 	image sqldriver.ReplicatedSchemaCatalogImage,
 	opening ...sqldriver.ReplicatedOpenOptions,
 ) (gateway.ReplicatedTableProfile, [32]byte, error) {
-	profile, _, digest, err := readDevReplicatedBundleProfile(member, distributionName, shard, table, primaryKey,
+	profile, _, digest, err := readDevReplicatedBundleProfile(member, distributionName, shard, table, primaryKeys,
 		group, requestLedgerIdentity, nil, image, opening...)
 	return profile, digest, err
 }
@@ -1488,7 +1502,7 @@ func readDevReplicatedBundleProfile(
 	member devClusterMember,
 	distributionName distribution.DistributionName,
 	shard distribution.ShardID,
-	table, primaryKey string,
+	table string, primaryKeys []string,
 	group raftmember.GroupKey,
 	requestLedgerIdentity replication.Digest,
 	globals []devTableGlobalIndex,
@@ -1531,7 +1545,7 @@ func readDevReplicatedBundleProfile(
 		},
 	}
 	expectedPlacement := sqldriver.ReplicatedPlacementProfile{
-		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: primaryKey,
+		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: slices.Clone(primaryKeys),
 		TupleVersion:  distribution.CurrentTupleVersion,
 		MapperVersion: distribution.NativeMapperVersion,
 		Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -1549,13 +1563,13 @@ func readDevReplicatedBundleProfile(
 			apply.RequestLedgerRangeIdentity == [sha256.Size]byte(requestLedgerIdentity)
 	}
 	if identity.Binding != expectedBinding || identity.UserTable != table ||
-		identity.UserPrimaryKey != primaryKey || int(identity.RelationCount) != 1+len(globals) ||
+		!slices.Equal(identity.UserPrimaryKeys, primaryKeys) || int(identity.RelationCount) != 1+len(globals) ||
 		len(identity.Relations) != 1+len(globals) || identity.RelationSchemaGeneration != image.SchemaGeneration ||
 		identity.RelationManifestDigest != image.LocalRelationManifestDigest ||
 		apply.ValidationDigest != image.ApplyProfileDigest || apply.MaxSessions != 128 ||
 		apply.RetryWindow != 8 || apply.TxnLimits.MaxCollections != 16 ||
 		apply.TxnLimits.MaxDocuments != 4096 || apply.TxnLimits.MaxBytes != 384<<20 ||
-		apply.Placement != expectedPlacement ||
+		!apply.Placement.Equal(expectedPlacement) ||
 		!ledgerMatches {
 		return fail(errDevCluster)
 	}
@@ -1582,13 +1596,13 @@ func readDevReplicatedBundleProfile(
 	if err != nil {
 		return fail(errors.Join(errDevCluster, err))
 	}
-	relations, err := devGlobalRelationProfiles(identity, globals, image.SchemaGeneration, replication.Digest(logicalDigest))
+	relations, err := devGlobalRelationProfiles(identity, globals, len(primaryKeys), image.SchemaGeneration, replication.Digest(logicalDigest))
 	if err != nil {
 		return fail(err)
 	}
 	return gateway.ReplicatedTableProfile{
 		Table: table, Relation: replication.RelationID(relation.Relation),
-		PrimaryKey: primaryKey, SchemaGeneration: image.SchemaGeneration,
+		PrimaryKeys: slices.Clone(primaryKeys), SchemaGeneration: image.SchemaGeneration,
 		LogicalSchemaDigest: replication.Digest(logicalDigest),
 		MaxKeyBytes:         uint16(identity.UserLimits.MaxKeyBytes),
 		MaxDocumentBytes:    uint32(identity.UserLimits.MaxDocumentBytes),
@@ -1599,14 +1613,14 @@ func readDevReplicatedBundleProfile(
 // declared index before publishing it. The profile key is the index path: the
 // relation is placed by the index key in the base table's own distribution.
 func devGlobalRelationProfiles(identity sqldriver.ReplicatedShardStoreIdentity, globals []devTableGlobalIndex,
-	schemaGeneration uint64, logical replication.Digest,
+	locatorCount int, schemaGeneration uint64, logical replication.Digest,
 ) ([]gateway.ReplicatedTableProfile, error) {
 	if len(identity.Relations) != 1+len(globals) {
 		return nil, errDevCluster
 	}
 	var profiles []gateway.ReplicatedTableProfile
 	for i, global := range globals {
-		relation, want := identity.Relations[i+1], devTableRelationSQL(global)
+		relation, want := identity.Relations[i+1], devTableRelationSQL(global, locatorCount)
 		if relation.Relation != uint16(i+2) || relation.Kind != sqldriver.ReplicatedShardRelationGlobalIndex ||
 			relation.Table != want.Table || relation.IndexID != want.IndexID || relation.Incarnation != want.Incarnation ||
 			relation.LocatorCount != want.LocatorCount || relation.Unique != want.Unique || relation.KeyEncoding != want.KeyEncoding ||
@@ -1617,7 +1631,7 @@ func devGlobalRelationProfiles(identity sqldriver.ReplicatedShardStoreIdentity, 
 			return nil, fmt.Errorf("%w: global relation slot %d differs from index %q", errDevCluster, i+2, global.Name)
 		}
 		profiles = append(profiles, gateway.ReplicatedTableProfile{
-			Table: global.Relation, Relation: replication.RelationID(relation.Relation), PrimaryKey: global.Paths[0],
+			Table: global.Relation, Relation: replication.RelationID(relation.Relation), PrimaryKeys: slices.Clone(global.Paths),
 			SchemaGeneration: schemaGeneration, LogicalSchemaDigest: logical,
 			MaxKeyBytes: uint16(relation.Limits.MaxKeyBytes), MaxDocumentBytes: uint32(relation.Limits.MaxDocumentBytes),
 		})
@@ -2505,14 +2519,14 @@ func devReplicaSplitSourceForCluster(cluster devClusterManifest) (devReplicaSpli
 		return devReplicaSplitSource{}, errors.Join(errDevCluster, err)
 	}
 	if entry.SQL.Binding != binding || entry.SQL.UserTable != prepare.Table ||
-		entry.SQL.UserPrimaryKey != devDataPrimaryKey || entry.SQL.RelationCount != 1 {
+		!slices.Equal(entry.SQL.UserPrimaryKeys, []string{devDataPrimaryKey}) || entry.SQL.RelationCount != 1 {
 		return devReplicaSplitSource{}, errDevCluster
 	}
 	placement := sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
-		ShardKey: prepare.Apply.ShardKey, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
+		ShardKeys: slices.Clone(prepare.Apply.ShardKeys), TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}
 	digest, limits, err := sqldriver.InitialReplicatedRelationManifest(binding, placement,
-		sqldriver.InitialReplicatedRelationSchema{Table: prepare.Table, PrimaryKey: devDataPrimaryKey})
+		sqldriver.InitialReplicatedRelationSchema{Table: prepare.Table, PrimaryKeys: []string{devDataPrimaryKey}})
 	if err != nil {
 		return devReplicaSplitSource{}, err
 	}
@@ -2522,14 +2536,14 @@ func devReplicaSplitSourceForCluster(cluster devClusterManifest) (devReplicaSpli
 	}
 	entry.RelationManifestDigest = digest
 	entry.Placement = devReplicaSplitPlacement{
-		Format: placement.Format, ShardKey: placement.ShardKey,
+		Format: placement.Format, ShardKeys: slices.Clone(placement.ShardKeys),
 		TupleVersion: uint16(placement.TupleVersion), MapperVersion: uint16(placement.MapperVersion),
 		RangeStart: [8]byte(placement.Range.Start), RangeEnd: [8]byte(placement.Range.End.Point),
 		RangeEndMax: placement.Range.End.Max,
 	}
 	entry.Template = devReplicaSplitTemplate{MaxSessions: prepare.Apply.MaxSessions, RetryWindow: prepare.Apply.RetryWindow,
 		TxnLimits: durable.TxnLimits{MaxCollections: prepare.Apply.MaxCollections, MaxDocuments: prepare.Apply.MaxDocuments, MaxBytes: prepare.Apply.MaxBytes},
-		Format:    placement.Format, ShardKey: placement.ShardKey, TupleVersion: uint16(placement.TupleVersion), MapperVersion: uint16(placement.MapperVersion),
+		Format:    placement.Format, ShardKeys: slices.Clone(placement.ShardKeys), TupleVersion: uint16(placement.TupleVersion), MapperVersion: uint16(placement.MapperVersion),
 		MaxBatchDocuments: limits.MaxBatchDocuments, MaxBatchBytes: limits.MaxBatchBytes}
 	for _, member := range cluster.DataMembers {
 		entry.Replicas = append(entry.Replicas, devReplicaSplitSourceReplica{Node: member.Node,

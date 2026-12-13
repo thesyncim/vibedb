@@ -132,7 +132,7 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 		} else if !sameSchemaDDLRelationTopology(finalRelations, description.Store.Relations) {
 			return nil, nil, ErrSchemaRollout
 		}
-		expected, ok := declaredTableInfoFromDeclarations(declarations, targetTable, sourceProfile.PrimaryKey)
+		expected, ok := declaredTableInfoFromDeclarations(declarations, targetTable, sourceProfile.PrimaryKeys)
 		if !ok {
 			return nil, nil, ErrSchemaRollout
 		}
@@ -311,7 +311,7 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 		} else if !sameSchemaDDLRelationTopology(finalRelations, description.Store.Relations) {
 			return nil, true, ErrSchemaRolloutConflict
 		}
-		expected, ok := declaredTableInfoFromDeclarations(declarations, targetTable, sourceProfile.PrimaryKey)
+		expected, ok := declaredTableInfoFromDeclarations(declarations, targetTable, sourceProfile.PrimaryKeys)
 		if !ok {
 			return nil, true, ErrSchemaRollout
 		}
@@ -707,12 +707,13 @@ func applySchemaDDLGlobalIndexTopology(
 		config.Placements = append(config.Placements, distribution.TablePlacement{
 			Table:        relName,
 			Distribution: placement.Distribution,
-			Columns:      []string{idx.Paths[0]},
+			Columns:      slices.Clone(idx.Paths),
+			Colocated:    true,
 		})
 		profiles = append(profiles, ReplicatedTableProfile{
 			Table:               relName,
 			Relation:            replication.RelationID(rel.Relation),
-			PrimaryKey:          idx.Paths[0],
+			PrimaryKeys:         slices.Clone(idx.Paths),
 			SchemaGeneration:    sourceProfile.SchemaGeneration + 1,
 			LogicalSchemaDigest: logical,
 			MaxKeyBytes:         uint16(rel.Limits.MaxKeyBytes),
@@ -785,7 +786,8 @@ func reconcileSchemaDDLGlobalIndexTopology(
 			config.Placements = append(config.Placements, distribution.TablePlacement{
 				Table:        relName,
 				Distribution: placement.Distribution,
-				Columns:      []string{idx.Paths[0]},
+				Columns:      slices.Clone(idx.Paths),
+				Colocated:    true,
 			})
 		}
 		hasProfile := false
@@ -799,7 +801,7 @@ func reconcileSchemaDDLGlobalIndexTopology(
 			profiles = append(profiles, ReplicatedTableProfile{
 				Table:               relName,
 				Relation:            replication.RelationID(rel.Relation),
-				PrimaryKey:          idx.Paths[0],
+				PrimaryKeys:         slices.Clone(idx.Paths),
 				SchemaGeneration:    sourceProfile.SchemaGeneration,
 				LogicalSchemaDigest: logical,
 				MaxKeyBytes:         uint16(rel.Limits.MaxKeyBytes),
@@ -818,7 +820,7 @@ func validateSchemaDDLDescription(current *Snapshot, descriptor ReplicatedShardD
 		b.Distribution != string(descriptor.Distribution) || b.Shard != string(descriptor.Shard) || b.MemberID != member || b.AllocationGeneration != uint64(descriptor.AllocationGeneration) ||
 		b.Authority.SchemaGeneration != want.SchemaGeneration+1 || b.Authority.ActivePolicyGeneration != want.ActivePolicyGeneration ||
 		b.Authority.ProtectionEpoch != want.ProtectionEpoch || b.Authority.OwnershipEpoch != want.OwnershipEpoch || b.Authority.RoutingVersion != want.RoutingVersion || b.Authority.RouteGeneration != want.RouteGeneration ||
-		d.Store.UserTable != profile.Table || d.Store.UserPrimaryKey != profile.PrimaryKey || d.Store.UserLimits.MaxKeyBytes != int(profile.MaxKeyBytes) || d.Store.UserLimits.MaxDocumentBytes != int(profile.MaxDocumentBytes) {
+		d.Store.UserTable != profile.Table || !slices.Equal(d.Store.UserPrimaryKeys, profile.PrimaryKeys) || d.Store.UserLimits.MaxKeyBytes != int(profile.MaxKeyBytes) || d.Store.UserLimits.MaxDocumentBytes != int(profile.MaxDocumentBytes) {
 		return ErrSchemaRollout
 	}
 	for _, replica := range descriptor.Replicas {
@@ -831,7 +833,7 @@ func validateSchemaDDLDescription(current *Snapshot, descriptor ReplicatedShardD
 		return ErrSchemaRollout
 	}
 	_, shard := manifestShardOrdinal(manifest, descriptor.Shard)
-	if d.Placement.Range != shard.Range || d.Placement.ShardKey != profile.PrimaryKey {
+	if d.Placement.Range != shard.Range || !slices.Equal(d.Placement.ShardKeys, profile.PrimaryKeys) {
 		return ErrSchemaRollout
 	}
 	if !replicatedSchemaColumnsMatch(declared.Columns, d.Table.Columns) {
@@ -936,7 +938,7 @@ func replicatedSchemaChecksMatch(declared, actual []string) bool {
 	return slices.Equal(left, right)
 }
 
-func declaredTableInfoFromDeclarations(declarations []ReplicatedTableDeclaration, table, primaryKey string) (sqldriver.TableInfo, bool) {
+func declaredTableInfoFromDeclarations(declarations []ReplicatedTableDeclaration, table string, primaryKeys []string) (sqldriver.TableInfo, bool) {
 	for _, declaration := range declarations {
 		if declaration.Table != table {
 			continue
@@ -945,7 +947,11 @@ func declaredTableInfoFromDeclarations(declarations []ReplicatedTableDeclaration
 		if err != nil || tree.CreateTable == nil {
 			return sqldriver.TableInfo{}, false
 		}
-		info := sqldriver.TableInfo{Name: table, PrimaryKey: primaryKey}
+		pk := ""
+		if len(primaryKeys) > 0 {
+			pk = primaryKeys[0]
+		}
+		info := sqldriver.TableInfo{Name: table, PrimaryKey: pk, PrimaryKeys: slices.Clone(primaryKeys)}
 		for _, column := range tree.CreateTable.Columns {
 			info.Columns = append(info.Columns, sqldriver.ColumnInfo{
 				Path:          string(column.Path.AppendPointer(nil)),
@@ -994,9 +1000,11 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 			return nil, false, errors.Join(err, ErrSchemaRollout)
 		}
 		ct := created.CreateTable
-		pkPath := ""
-		if len(ct.PrimaryKey) == 1 && ct.PrimaryKey[0] != nil {
-			pkPath = string(ct.PrimaryKey[0].AppendPointer(nil))
+		var pkPaths []string
+		for _, p := range ct.PrimaryKey {
+			if p != nil {
+				pkPaths = append(pkPaths, string(p.AppendPointer(nil)))
+			}
 		}
 		findCol := func(ptr string) int {
 			for j := range ct.Columns {
@@ -1056,7 +1064,7 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 		case sqlast.AlterDropColumn:
 			ptr := string(alt.Column.Path.AppendPointer(nil))
 			colName := strings.TrimPrefix(ptr, "/")
-			if ptr == pkPath {
+			if slices.Contains(pkPaths, ptr) {
 				return nil, false, fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", sqldriver.ErrDependentObjects, ptr)
 			}
 			idx := findCol(ptr)
@@ -1198,7 +1206,7 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 			oldCol := strings.TrimPrefix(oldPtr, "/")
 			newCol := alt.NewName
 			newPtr := "/" + newCol
-			if oldPtr == pkPath {
+			if slices.Contains(pkPaths, oldPtr) {
 				return nil, false, sqlast.NewFeatureNotSupportedError(text, alt.Pos,
 					fmt.Sprintf("ALTER TABLE cannot rename primary key column %q on a cluster table", oldCol))
 			}
@@ -1289,7 +1297,7 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 			ct.Columns[idx].Type &^= sqlast.TypeNull
 		case sqlast.AlterDropNotNull:
 			ptr := string(alt.Column.Path.AppendPointer(nil))
-			if ptr == pkPath {
+			if slices.Contains(pkPaths, ptr) {
 				return nil, false, fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", sqldriver.ErrInvalidTableDefinition, ptr)
 			}
 			idx := findCol(ptr)
@@ -1312,7 +1320,7 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 			oldKind := col.Type &^ sqlast.TypeNull
 			newKind := alt.Column.Type &^ sqlast.TypeNull
 			usingSQL := strings.TrimSpace(alt.UsingSQL)
-			if ptr == pkPath && (oldKind != newKind || usingSQL != "") {
+			if slices.Contains(pkPaths, ptr) && (oldKind != newKind || usingSQL != "") {
 				return nil, false, sqlast.NewFeatureNotSupportedError(text, alt.Pos,
 					fmt.Sprintf("ALTER TABLE cannot change data type of primary key column %q on a cluster table", colName))
 			}
@@ -1759,6 +1767,9 @@ func renderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
 		appendRenderedForeignKeyInline(&b, fk)
 	}
 	b.WriteByte(')')
+	if strings.EqualFold(table.AccessMethod, "columnar") {
+		b.WriteString(" USING columnar")
+	}
 	return b.String()
 }
 
@@ -1951,10 +1962,10 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 			if _, exists := current.Placement(relName); exists {
 				return nil, false, ErrSchemaRollout
 			}
-			primaryPath := placement.Columns[0]
+			primaryPaths := slices.Clone(placement.Columns)
 			for _, profile := range current.replicatedTableProfiles() {
 				if profile.Table == table {
-					primaryPath = profile.PrimaryKey
+					primaryPaths = slices.Clone(profile.PrimaryKeys)
 					break
 				}
 			}
@@ -1966,7 +1977,7 @@ func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescript
 				Relation:     relName,
 				Paths:        slices.Clone(index.Definition.Paths),
 				LocatorPaths: slices.Clone(placement.Columns),
-				PrimaryPath:  primaryPath,
+				PrimaryPaths: primaryPaths,
 				Flags:        IndexGlobal | IndexUnique | IndexOrdered,
 				Lifecycle:    IndexBuilding,
 			})

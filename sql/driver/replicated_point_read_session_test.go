@@ -62,7 +62,7 @@ func TestReplicatedPointReadSessionCandidatePreservesQuerySemantics(t *testing.T
 	ctx := context.Background()
 	session, err := fixture.claim.NewPointReadSession(
 		ctx, 1, fixture.key, true, fixture.raw,
-		[]byte(fixture.base.UserPrimaryKey), query.ExecOptions{},
+		primaryPathsBytes(fixture.base.UserPrimaryKeys), query.ExecOptions{},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +78,7 @@ func TestReplicatedPointReadSessionCandidatePreservesQuerySemantics(t *testing.T
 	defer prepared.Close()
 	var cursor Cursor
 	if err := prepared.QueryCandidateKeysInto(
-		ctx, nil, []byte("/id"), [][]byte{fixture.key}, &cursor,
+		ctx, nil, [][]byte{[]byte("/id")}, [][]byte{fixture.key}, &cursor,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestReplicatedPointReadSessionCandidatePreservesQuerySemantics(t *testing.T
 	defer residual.Close()
 	cursor = Cursor{}
 	if err := residual.QueryCandidateKeysInto(
-		ctx, nil, []byte("/id"), [][]byte{fixture.key}, &cursor,
+		ctx, nil, [][]byte{[]byte("/id")}, [][]byte{fixture.key}, &cursor,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestReplicatedPointReadSessionMissAndWrongKeyAreBounded(t *testing.T) {
 	ctx := context.Background()
 	miss, err := fixture.claim.NewPointReadSession(
 		ctx, 1, fixture.key, false, nil,
-		[]byte(fixture.base.UserPrimaryKey), query.ExecOptions{},
+		primaryPathsBytes(fixture.base.UserPrimaryKeys), query.ExecOptions{},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -136,7 +136,7 @@ func TestReplicatedPointReadSessionMissAndWrongKeyAreBounded(t *testing.T) {
 	defer prepared.Close()
 	var cursor Cursor
 	if err := prepared.QueryCandidateKeysInto(
-		ctx, nil, []byte("/id"), [][]byte{fixture.key}, &cursor,
+		ctx, nil, [][]byte{[]byte("/id")}, [][]byte{fixture.key}, &cursor,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestReplicatedPointReadSessionMissAndWrongKeyAreBounded(t *testing.T) {
 	wrongKey[len(wrongKey)-1]++
 	wrong, err := fixture.claim.NewPointReadSession(
 		ctx, 1, wrongKey, true, fixture.raw,
-		[]byte(fixture.base.UserPrimaryKey), query.ExecOptions{},
+		primaryPathsBytes(fixture.base.UserPrimaryKeys), query.ExecOptions{},
 	)
 	if err == nil || !errors.Is(err, ErrReplicatedApplyMismatch) {
 		t.Fatalf("wrong key constructor = %v, want mismatch", err)
@@ -164,7 +164,7 @@ func TestReplicatedPointReadSessionRejectsStaleIdentityAndPath(t *testing.T) {
 	ctx := context.Background()
 	if _, err := fixture.claim.NewPointReadSession(
 		ctx, 1, fixture.key, true, fixture.raw,
-		[]byte("/other"), query.ExecOptions{},
+		[][]byte{[]byte("/other")}, query.ExecOptions{},
 	); !errors.Is(err, ErrReplicatedApplyMismatch) {
 		t.Fatalf("wrong path = %v, want mismatch", err)
 	}
@@ -176,7 +176,7 @@ func TestReplicatedPointReadSessionRejectsStaleIdentityAndPath(t *testing.T) {
 	core.mu.Unlock()
 	_, err := fixture.claim.NewPointReadSession(
 		ctx, 1, fixture.key, true, fixture.raw,
-		[]byte(fixture.base.UserPrimaryKey), query.ExecOptions{},
+		primaryPathsBytes(fixture.base.UserPrimaryKeys), query.ExecOptions{},
 	)
 	core.mu.Lock()
 	core.catalog.ReplicatedShardStore.RelationSchemaGeneration = prior
@@ -188,7 +188,7 @@ func TestReplicatedPointReadSessionRejectsStaleIdentityAndPath(t *testing.T) {
 	mutated := append([]byte(nil), fixture.raw...)
 	session, err := fixture.claim.NewPointReadSession(
 		ctx, 1, fixture.key, true, mutated,
-		[]byte(fixture.base.UserPrimaryKey), query.ExecOptions{},
+		primaryPathsBytes(fixture.base.UserPrimaryKeys), query.ExecOptions{},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -202,7 +202,7 @@ func TestReplicatedPointReadSessionRejectsStaleIdentityAndPath(t *testing.T) {
 	defer prepared.Close()
 	cursor := Cursor{}
 	if err := prepared.QueryCandidateKeysInto(
-		ctx, nil, []byte("/id"), [][]byte{fixture.key}, &cursor,
+		ctx, nil, [][]byte{[]byte("/id")}, [][]byte{fixture.key}, &cursor,
 	); err != nil {
 		t.Fatal(err)
 	}

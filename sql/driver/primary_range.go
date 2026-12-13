@@ -14,8 +14,12 @@ import (
 // query after the seek.
 type primaryRangeProgram struct {
 	path            string
+	paths           []string
+	prefixEq        []sqlast.Operand
+	rangeCol        int
 	terms           []primaryRangeTerm
 	coversPredicate bool
+	exactPoint      bool
 }
 
 type primaryRangeTerm struct {
@@ -96,6 +100,103 @@ func compilePrimaryRangeProgram(
 	return program
 }
 
+// compileCompositePrimaryRangeProgram extracts leading-prefix equalities and
+// optional range bounds on the next primary-key column of a composite PK.
+// The returned program always leaves coversPredicate=false so query still
+// evaluates the complete SQL predicate after the bounded B-tree seek.
+func compileCompositePrimaryRangeProgram(
+	where *sqlast.Expr,
+	primaryKeys []string,
+) *primaryRangeProgram {
+	if where == nil || len(primaryKeys) <= 1 || containsRuntimeSQLPathComparison(where) {
+		return nil
+	}
+	n := len(primaryKeys)
+	hasEq := make([]bool, n)
+	eqOps := make([]sqlast.Operand, n)
+	colTerms := make([][]primaryRangeTerm, n)
+	var collect func(*sqlast.Expr)
+	collect = func(expr *sqlast.Expr) {
+		if expr == nil {
+			return
+		}
+		if expr.Kind == sqlast.ExprAnd {
+			for i := range expr.Kids {
+				collect(expr.Kids[i])
+			}
+			return
+		}
+		if expr.Path == nil || expr.Agg != sqlast.AggNone {
+			return
+		}
+		ptr := string(expr.Path.AppendPointer(nil))
+		colIdx := -1
+		for i, pk := range primaryKeys {
+			if pk == ptr {
+				colIdx = i
+				break
+			}
+		}
+		if colIdx < 0 {
+			return
+		}
+		switch expr.Kind {
+		case sqlast.ExprCompare:
+			if expr.Subquery != nil || expr.RightPath != nil {
+				return
+			}
+			switch expr.Op {
+			case sqlast.OpEq:
+				if !hasEq[colIdx] {
+					hasEq[colIdx] = true
+					eqOps[colIdx] = expr.Value
+				}
+			case sqlast.OpGt:
+				colTerms[colIdx] = append(colTerms[colIdx], primaryRangeTerm{operand: expr.Value, lower: true})
+			case sqlast.OpGe:
+				colTerms[colIdx] = append(colTerms[colIdx], primaryRangeTerm{operand: expr.Value, lower: true, inclusive: true})
+			case sqlast.OpLt:
+				colTerms[colIdx] = append(colTerms[colIdx], primaryRangeTerm{operand: expr.Value})
+			case sqlast.OpLe:
+				colTerms[colIdx] = append(colTerms[colIdx], primaryRangeTerm{operand: expr.Value, inclusive: true})
+			}
+		case sqlast.ExprBetween:
+			if expr.Negated || len(expr.List) != 2 {
+				return
+			}
+			colTerms[colIdx] = append(colTerms[colIdx],
+				primaryRangeTerm{operand: expr.List[0], lower: true, inclusive: true},
+				primaryRangeTerm{operand: expr.List[1], inclusive: true},
+			)
+		}
+	}
+	collect(where)
+	prefixLen := 0
+	for prefixLen < n && hasEq[prefixLen] {
+		prefixLen++
+	}
+	if prefixLen == n {
+		return &primaryRangeProgram{
+			path:       primaryKeys[0],
+			paths:      cloneStringSlice(primaryKeys),
+			prefixEq:   eqOps[:n],
+			rangeCol:   n,
+			exactPoint: true,
+		}
+	}
+	terms := colTerms[prefixLen]
+	if prefixLen == 0 && len(terms) == 0 {
+		return nil
+	}
+	return &primaryRangeProgram{
+		path:     primaryKeys[0],
+		paths:    cloneStringSlice(primaryKeys),
+		prefixEq: eqOps[:prefixLen],
+		rangeCol: prefixLen,
+		terms:    terms,
+	}
+}
+
 // bindPrimaryRangeProgram intersects every prepared bound in native ordered-key
 // space. eligible is false only when a legal operand is too large to encode
 // under this collection's storage-key ceiling; that case falls back to the full
@@ -106,7 +207,13 @@ func (c *conn) bindPrimaryRangeProgram(
 	args []any,
 	maxKeyBytes int,
 ) (binding primaryRangeBinding, eligible, empty bool, err error) {
-	if program == nil || len(program.terms) == 0 {
+	if program == nil {
+		return primaryRangeBinding{}, false, false, nil
+	}
+	if len(program.paths) > 1 {
+		return c.bindCompositePrimaryRangeProgram(program, args, maxKeyBytes)
+	}
+	if len(program.terms) == 0 {
 		return primaryRangeBinding{}, false, false, nil
 	}
 	c.pointKeyRaw = c.pointKeyRaw[:0]
@@ -183,6 +290,158 @@ func (c *conn) bindPrimaryRangeProgram(
 		binding.upper = c.pointKeyRaw[upperStart:upperEnd:upperEnd]
 	}
 	binding.lowerExclusive = lowerExclusive
+	return binding, true, false, nil
+}
+
+func (c *conn) bindCompositePrimaryRangeProgram(
+	program *primaryRangeProgram,
+	args []any,
+	maxKeyBytes int,
+) (binding primaryRangeBinding, eligible, empty bool, err error) {
+	c.pointKeyRaw = c.pointKeyRaw[:0]
+	for i := range program.prefixEq {
+		remaining := maxKeyBytes - len(c.pointKeyRaw)
+		if remaining <= 0 {
+			return primaryRangeBinding{}, false, false, nil
+		}
+		var matchable, null bool
+		c.pointKeyRaw, matchable, null, err = appendPrimaryRangeOperand(
+			c.pointKeyRaw, program.prefixEq[i], args, remaining,
+		)
+		if err != nil {
+			return primaryRangeBinding{}, false, false,
+				fmt.Errorf("vibedb: primary key range: %w", err)
+		}
+		if null {
+			return primaryRangeBinding{}, true, true, nil
+		}
+		if !matchable {
+			return primaryRangeBinding{}, false, false, nil
+		}
+	}
+	prefixEnd := len(c.pointKeyRaw)
+	if len(program.terms) == 0 {
+		if prefixEnd == 0 {
+			return primaryRangeBinding{}, false, false, nil
+		}
+		upperStart := len(c.pointKeyRaw)
+		c.pointKeyRaw = append(c.pointKeyRaw, c.pointKeyRaw[:prefixEnd]...)
+		if program.exactPoint {
+			c.pointKeyRaw = append(c.pointKeyRaw, 0x00)
+		} else {
+			c.pointKeyRaw = append(c.pointKeyRaw, 0xff)
+		}
+		upperEnd := len(c.pointKeyRaw)
+		binding.lower = c.pointKeyRaw[0:prefixEnd:prefixEnd]
+		binding.upper = c.pointKeyRaw[upperStart:upperEnd:upperEnd]
+		return binding, true, false, nil
+	}
+	remaining := maxKeyBytes - prefixEnd
+	if remaining <= 0 {
+		return primaryRangeBinding{}, false, false, nil
+	}
+	lowerStart, lowerEnd := -1, -1
+	upperStart, upperEnd := -1, -1
+	lowerExclusive, upperExclusive := false, false
+	for i := range program.terms {
+		term := program.terms[i]
+		start := len(c.pointKeyRaw)
+		var matchable, null bool
+		c.pointKeyRaw, matchable, null, err = appendPrimaryRangeOperand(
+			c.pointKeyRaw, term.operand, args, remaining,
+		)
+		if err != nil {
+			return primaryRangeBinding{}, false, false,
+				fmt.Errorf("vibedb: primary key range: %w", err)
+		}
+		if null {
+			return primaryRangeBinding{}, true, true, nil
+		}
+		if !matchable {
+			return primaryRangeBinding{}, false, false, nil
+		}
+		end := len(c.pointKeyRaw)
+		candidate := c.pointKeyRaw[start:end]
+		if term.lower {
+			cmp := 1
+			if lowerStart >= 0 {
+				cmp = bytes.Compare(candidate, c.pointKeyRaw[lowerStart:lowerEnd])
+			}
+			if lowerStart < 0 || cmp > 0 {
+				lowerStart, lowerEnd = start, end
+				lowerExclusive = !term.inclusive
+			} else if cmp == 0 && !term.inclusive {
+				lowerExclusive = true
+			}
+			continue
+		}
+		cmp := -1
+		if upperStart >= 0 {
+			cmp = bytes.Compare(candidate, c.pointKeyRaw[upperStart:upperEnd])
+		}
+		if upperStart < 0 || cmp < 0 {
+			upperStart, upperEnd = start, end
+			upperExclusive = !term.inclusive
+		} else if cmp == 0 && !term.inclusive {
+			upperExclusive = true
+		}
+	}
+	if lowerStart >= 0 && upperStart >= 0 {
+		cmp := bytes.Compare(
+			c.pointKeyRaw[lowerStart:lowerEnd], c.pointKeyRaw[upperStart:upperEnd],
+		)
+		if cmp > 0 || cmp == 0 && (lowerExclusive || upperExclusive) {
+			return primaryRangeBinding{}, true, true, nil
+		}
+	}
+	isLastCol := program.rangeCol == len(program.paths)-1
+	finalLowerStart, finalLowerEnd := -1, -1
+	finalLowerExclusive := false
+	if lowerStart >= 0 {
+		finalLowerStart = len(c.pointKeyRaw)
+		if prefixEnd > 0 {
+			c.pointKeyRaw = append(c.pointKeyRaw, c.pointKeyRaw[:prefixEnd]...)
+		}
+		c.pointKeyRaw = append(c.pointKeyRaw, c.pointKeyRaw[lowerStart:lowerEnd]...)
+		if lowerExclusive {
+			if isLastCol {
+				finalLowerExclusive = true
+			} else {
+				c.pointKeyRaw = append(c.pointKeyRaw, 0xff)
+			}
+		}
+		finalLowerEnd = len(c.pointKeyRaw)
+	} else if prefixEnd > 0 {
+		finalLowerStart, finalLowerEnd = 0, prefixEnd
+	}
+	finalUpperStart, finalUpperEnd := -1, -1
+	if upperStart >= 0 {
+		finalUpperStart = len(c.pointKeyRaw)
+		if prefixEnd > 0 {
+			c.pointKeyRaw = append(c.pointKeyRaw, c.pointKeyRaw[:prefixEnd]...)
+		}
+		c.pointKeyRaw = append(c.pointKeyRaw, c.pointKeyRaw[upperStart:upperEnd]...)
+		if !upperExclusive {
+			if isLastCol {
+				c.pointKeyRaw = append(c.pointKeyRaw, 0x00)
+			} else {
+				c.pointKeyRaw = append(c.pointKeyRaw, 0xff)
+			}
+		}
+		finalUpperEnd = len(c.pointKeyRaw)
+	} else if prefixEnd > 0 {
+		finalUpperStart = len(c.pointKeyRaw)
+		c.pointKeyRaw = append(c.pointKeyRaw, c.pointKeyRaw[:prefixEnd]...)
+		c.pointKeyRaw = append(c.pointKeyRaw, 0xff)
+		finalUpperEnd = len(c.pointKeyRaw)
+	}
+	if finalLowerStart >= 0 {
+		binding.lower = c.pointKeyRaw[finalLowerStart:finalLowerEnd:finalLowerEnd]
+	}
+	if finalUpperStart >= 0 {
+		binding.upper = c.pointKeyRaw[finalUpperStart:finalUpperEnd:finalUpperEnd]
+	}
+	binding.lowerExclusive = finalLowerExclusive
 	return binding, true, false, nil
 }
 

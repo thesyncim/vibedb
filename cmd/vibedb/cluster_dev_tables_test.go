@@ -23,7 +23,7 @@ import (
 
 func TestDevTableDDLHasRealColumnsAndRejectsUnsafeInputs(t *testing.T) {
 	name, primary, err := parseDevTableDDL(`CREATE TABLE employees (id TEXT PRIMARY KEY, name TEXT NOT NULL, score INTEGER NOT NULL)`)
-	if err != nil || name != "employees" || primary != "/id" {
+	if err != nil || name != "employees" || len(primary) != 1 || primary[0] != "/id" {
 		t.Fatalf("declaration: %s %s %v", name, primary, err)
 	}
 	for _, source := range []string{
@@ -52,7 +52,7 @@ func TestEnsureDevTablesThreadsNodeLogNestedDescendantRoots(t *testing.T) {
 			identity := func(seed byte) string { return hex.EncodeToString(bytes.Repeat([]byte{seed}, 16)) }
 			table := devTableProvision{
 				Table:                 "events",
-				PrimaryKey:            "/id",
+				PrimaryKeys:           []string{"/id"},
 				CreateTable:           `CREATE TABLE events (id TEXT PRIMARY KEY, body TEXT)`,
 				ProvisionBundleFormat: gateway.ReplicatedTableProvisionBundleFormat,
 				GroupID:               identity(0x71),
@@ -114,7 +114,7 @@ func TestEnsureDevTablesThreadsNodeLogNestedDescendantRoots(t *testing.T) {
 						ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1,
 						SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1,
 					},
-					Apply: devPrepareApplyProfile("/id", [32]byte{}),
+					Apply: devPrepareApplyProfile([]string{"/id"}, [32]byte{}),
 				}
 				for _, peer := range cluster.DataMembers {
 					basePrep.Members = append(basePrep.Members, devPrepareMember{MemberID: peer.Member, NodeID: peer.Node, PeerAddress: peer.Peer})
@@ -155,7 +155,7 @@ func TestEnsureDevTablesThreadsNodeLogNestedDescendantRoots(t *testing.T) {
 						MaxSessions: 128, RetryWindow: 8,
 						TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 4096, MaxBytes: 384 << 20},
 						Placement: sqldriver.ReplicatedPlacementProfile{
-							Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: table.PrimaryKey,
+							Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: table.PrimaryKeys,
 							TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 							Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 						},

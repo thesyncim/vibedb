@@ -122,7 +122,7 @@ func dynamicSchemaSpec(t *testing.T, f *rf3NodeRecoveryFixture, owner *dynamicSc
 		Log: nodecontrol.PreparationLogProfile{MaxFileBytes: 1 << 20, MaxRecordBytes: 1 << 16, MaxRecords: 64, MaxEntries: 64, MaxLiveBytes: 1 << 20},
 		Apply: nodecontrol.PreparationApplyProfile{MaxSessions: f.applyOptions.MaxSessions, RetryWindow: f.applyOptions.RetryWindow,
 			MaxCollections: f.applyOptions.TxnLimits.MaxCollections, MaxDocuments: f.applyOptions.TxnLimits.MaxDocuments,
-			MaxBytes: f.applyOptions.TxnLimits.MaxBytes, ShardKey: "/id"}}
+			MaxBytes: f.applyOptions.TxnLimits.MaxBytes, ShardKeys: []string{"/id"}}}
 }
 
 func TestRF3DynamicSchemaBuildActivateAndRecover(t *testing.T) {
@@ -256,7 +256,7 @@ func TestRF3DynamicSchemaBuildActivateAndRecover(t *testing.T) {
 		t.Fatalf("register recovered successor from original reservation: %v", err)
 	}
 	state = activator.groups[identity.Group]
-	if !state.base.Equal(base) || state.applyID != applyID || state.base.Binding.Authority.SchemaGeneration != 2 {
+	if !state.base.Equal(base) || !state.applyID.Equal(applyID) || state.base.Binding.Authority.SchemaGeneration != 2 {
 		t.Fatal("recovery registered the original reservation schema")
 	}
 }

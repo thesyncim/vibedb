@@ -25,11 +25,22 @@ import (
 type ReplicatedTableProfile struct {
 	Table               string
 	Relation            replication.RelationID
-	PrimaryKey          string
+	PrimaryKeys         []string
 	SchemaGeneration    uint64
 	LogicalSchemaDigest replication.Digest
 	MaxKeyBytes         uint16
 	MaxDocumentBytes    uint32
+}
+
+// Equal compares two table profiles by logical value.
+func (p ReplicatedTableProfile) Equal(other ReplicatedTableProfile) bool {
+	return p.Table == other.Table &&
+		p.Relation == other.Relation &&
+		slices.Equal(p.PrimaryKeys, other.PrimaryKeys) &&
+		p.SchemaGeneration == other.SchemaGeneration &&
+		p.LogicalSchemaDigest == other.LogicalSchemaDigest &&
+		p.MaxKeyBytes == other.MaxKeyBytes &&
+		p.MaxDocumentBytes == other.MaxDocumentBytes
 }
 
 // ResolvedReplicatedTableKey is one exact, fenced base-table destination.
@@ -87,12 +98,30 @@ func (snapshot *Snapshot) attachReplicatedTableProfiles(
 		}
 		entry := snapshot.planner[plannerOrdinal]
 		placement := snapshot.config.Placements[entry.placement]
-		primary, err := vibejson.CompilePointer(profile.PrimaryKey)
+		validKeys := len(profile.PrimaryKeys) >= 1 && len(profile.PrimaryKeys) <= distribution.KeyspaceWidth &&
+			slices.Equal(placement.Columns, profile.PrimaryKeys)
+		if validKeys {
+			for i, pk := range profile.PrimaryKeys {
+				primary, err := vibejson.CompilePointer(pk)
+				if len(pk) == 0 || len(pk) > replication.MaxIdentityBytes ||
+					err != nil || len(primary.Tokens) == 0 || primary.String() != pk {
+					validKeys = false
+					break
+				}
+				for j := 0; j < i; j++ {
+					if profile.PrimaryKeys[j] == pk {
+						validKeys = false
+						break
+					}
+				}
+				if !validKeys {
+					break
+				}
+			}
+		}
 		if !collectionname.Valid(profile.Table) || strings.IndexByte(profile.Table, 0) >= 0 ||
 			profile.Relation == 0 || profile.Relation > replication.MaxRelationID ||
-			len(profile.PrimaryKey) == 0 || len(profile.PrimaryKey) > replication.MaxIdentityBytes ||
-			err != nil || len(primary.Tokens) == 0 || primary.String() != profile.PrimaryKey ||
-			len(placement.Columns) != 1 || placement.Columns[0] != profile.PrimaryKey ||
+			!validKeys ||
 			profile.SchemaGeneration == 0 ||
 			profile.LogicalSchemaDigest == (replication.Digest{}) ||
 			profile.MaxKeyBytes == 0 || int(profile.MaxKeyBytes) > replication.MaxMutationKeyBytes ||
@@ -150,11 +179,12 @@ func (snapshot *Snapshot) attachReplicatedTableProfiles(
 		profile := unresolved[ordinal].profile
 		planner := snapshot.planner[unresolved[ordinal].planner]
 		spec := snapshot.config.Distributions[planner.spec]
+		placement := snapshot.config.Placements[planner.placement]
 		tables[ordinal] = replicatedCatalogTable{
 			digest: profile.LogicalSchemaDigest, schema: profile.SchemaGeneration,
 			planner: unresolved[ordinal].planner, maxDocument: profile.MaxDocumentBytes,
 			maxKey: profile.MaxKeyBytes, relation: profile.Relation,
-			mapper: distribution.NewNativeMapperWithBucketBits(1, spec.EffectiveBucketBits()),
+			mapper: distribution.NewNativeMapperWithBucketBits(len(placement.Columns), spec.EffectiveBucketBits()),
 		}
 	}
 	snapshot.replicatedTables = tables
@@ -172,11 +202,11 @@ func (snapshot *Snapshot) replicatedTableProfileAt(
 		return ReplicatedTableProfile{}, false
 	}
 	placement := snapshot.config.Placements[planner.placement]
-	if len(placement.Columns) != 1 {
+	if len(placement.Columns) < 1 || len(placement.Columns) > distribution.KeyspaceWidth {
 		return ReplicatedTableProfile{}, false
 	}
 	return ReplicatedTableProfile{
-		Table: placement.Table, Relation: entry.relation, PrimaryKey: placement.Columns[0],
+		Table: placement.Table, Relation: entry.relation, PrimaryKeys: placement.Columns,
 		SchemaGeneration: entry.schema, LogicalSchemaDigest: entry.digest,
 		MaxKeyBytes: entry.maxKey, MaxDocumentBytes: entry.maxDocument,
 	}, true
@@ -302,7 +332,7 @@ func (snapshot *Snapshot) replicatedTableResolvePrepFor(
 	planner := snapshot.planner[entry.planner]
 	spec := snapshot.config.Distributions[planner.spec]
 	manifest := snapshot.config.Manifests[planner.manifest]
-	if entry.mapper == nil || entry.mapper.Arity() != 1 ||
+	if entry.mapper == nil || entry.mapper.Arity() != len(profile.PrimaryKeys) ||
 		entry.mapper.Version() != spec.MapperVersion ||
 		entry.mapper.VirtualBucketBits() != spec.EffectiveBucketBits() {
 		return replicatedTableResolvePrep{}, false
@@ -339,35 +369,49 @@ func (snapshot *Snapshot) resolveReplicatedTableKeyPrepared(
 	if cap(scalarScratch) < len(orderedKey)+16 {
 		return ResolvedReplicatedTableKey{}, false
 	}
-	component, decoded, next, err := orderedkey.DecodeComponent(
-		scalarScratch[:0], orderedKey, 0,
-	)
-	if err != nil || component.Descending || next != len(orderedKey) {
+	arity := prep.mapper.Arity()
+	if arity < 1 || arity > distribution.KeyspaceWidth {
 		return ResolvedReplicatedTableKey{}, false
 	}
-	payload := decoded[component.PayloadStart:component.PayloadEnd]
-	var scalar distribution.Scalar
+	var values [distribution.KeyspaceWidth]distribution.Scalar
 	var canonicalStorage [replication.MaxMutationKeyBytes]byte
 	canonical := canonicalStorage[:0]
-	ok := false
-	switch component.Kind {
-	case orderedkey.KindString:
-		scalar = distribution.NewString(byteview.String(payload))
-		canonical, ok = orderedkey.AppendString(canonical, payload, orderedkey.Ascending)
-	case orderedkey.KindNumber:
-		scalar, err = distribution.NewNumber(byteview.String(payload))
-		if err == nil {
-			canonical, ok = orderedkey.AppendNumber(canonical, payload, orderedkey.Ascending)
+	decoded := scalarScratch[:0]
+	offset := 0
+	for i := 0; i < arity; i++ {
+		if offset >= len(orderedKey) {
+			return ResolvedReplicatedTableKey{}, false
 		}
-	default:
+		component, nextDecoded, next, err := orderedkey.DecodeComponent(
+			decoded, orderedKey, offset,
+		)
+		decoded = nextDecoded
+		if err != nil || component.Descending {
+			return ResolvedReplicatedTableKey{}, false
+		}
+		payload := decoded[component.PayloadStart:component.PayloadEnd]
+		ok := false
+		switch component.Kind {
+		case orderedkey.KindString:
+			values[i] = distribution.NewString(byteview.String(payload))
+			canonical, ok = orderedkey.AppendString(canonical, payload, orderedkey.Ascending)
+		case orderedkey.KindNumber:
+			values[i], err = distribution.NewNumber(byteview.String(payload))
+			if err == nil {
+				canonical, ok = orderedkey.AppendNumber(canonical, payload, orderedkey.Ascending)
+			}
+		default:
+			return ResolvedReplicatedTableKey{}, false
+		}
+		if err != nil || !ok {
+			return ResolvedReplicatedTableKey{}, false
+		}
+		offset = next
+	}
+	if offset != len(orderedKey) || !bytes.Equal(canonical, orderedKey) {
 		return ResolvedReplicatedTableKey{}, false
 	}
-	if err != nil || !ok || !bytes.Equal(canonical, orderedKey) {
-		return ResolvedReplicatedTableKey{}, false
-	}
-	var values [1]distribution.Scalar
-	values[0] = scalar
-	point, err := prep.mapper.PointFor(values[:])
+	point, err := prep.mapper.PointFor(values[:arity])
 	if err != nil {
 		return ResolvedReplicatedTableKey{}, false
 	}
@@ -428,6 +472,7 @@ func (snapshot *Snapshot) replicatedTableProfiles() []ReplicatedTableProfile {
 		if !ok {
 			return nil
 		}
+		profile.PrimaryKeys = slices.Clone(profile.PrimaryKeys)
 		profiles[ordinal] = profile
 	}
 	return profiles
@@ -499,7 +544,7 @@ func validateReplicatedTableTransition(current, next *Snapshot) error {
 			}
 		}
 		sameGenerationChanged := candidate.SchemaGeneration == old.SchemaGeneration &&
-			(candidate.Relation != old.Relation || candidate.PrimaryKey != old.PrimaryKey ||
+			(candidate.Relation != old.Relation || !slices.Equal(candidate.PrimaryKeys, old.PrimaryKeys) ||
 				candidate.MaxKeyBytes != old.MaxKeyBytes ||
 				candidate.MaxDocumentBytes != old.MaxDocumentBytes ||
 				candidate.LogicalSchemaDigest != old.LogicalSchemaDigest)
@@ -516,14 +561,14 @@ func validateReplicatedTableTransition(current, next *Snapshot) error {
 }
 
 type persistedReplicatedTable struct {
-	CreateTable         string `json:"create_table,omitempty"`
-	Table               string `json:"table"`
-	Relation            uint16 `json:"relation"`
-	PrimaryKey          string `json:"primary_key"`
-	SchemaGeneration    uint64 `json:"schema_generation"`
-	LogicalSchemaDigest string `json:"logical_schema_digest"`
-	MaxKeyBytes         uint16 `json:"max_key_bytes"`
-	MaxDocumentBytes    uint32 `json:"max_document_bytes"`
+	CreateTable         string   `json:"create_table,omitempty"`
+	Table               string   `json:"table"`
+	Relation            uint16   `json:"relation"`
+	PrimaryKeys         []string `json:"primary_keys"`
+	SchemaGeneration    uint64   `json:"schema_generation"`
+	LogicalSchemaDigest string   `json:"logical_schema_digest"`
+	MaxKeyBytes         uint16   `json:"max_key_bytes"`
+	MaxDocumentBytes    uint32   `json:"max_document_bytes"`
 }
 
 func (catalog persistedCatalog) replicatedTableDeclarations() []ReplicatedTableDeclaration {
@@ -546,7 +591,7 @@ func persistedReplicatedTableProfiles(
 	for ordinal, profile := range profiles {
 		persisted[ordinal] = persistedReplicatedTable{
 			Table: profile.Table, Relation: uint16(profile.Relation),
-			PrimaryKey: profile.PrimaryKey, SchemaGeneration: profile.SchemaGeneration,
+			PrimaryKeys: slices.Clone(profile.PrimaryKeys), SchemaGeneration: profile.SchemaGeneration,
 			LogicalSchemaDigest: hex.EncodeToString(profile.LogicalSchemaDigest[:]),
 			MaxKeyBytes:         profile.MaxKeyBytes, MaxDocumentBytes: profile.MaxDocumentBytes,
 		}
@@ -566,7 +611,7 @@ func (catalog persistedCatalog) replicatedTableProfiles() ([]ReplicatedTableProf
 		}
 		profiles[ordinal] = ReplicatedTableProfile{
 			Table: persisted.Table, Relation: replication.RelationID(persisted.Relation),
-			PrimaryKey: persisted.PrimaryKey, SchemaGeneration: persisted.SchemaGeneration,
+			PrimaryKeys: slices.Clone(persisted.PrimaryKeys), SchemaGeneration: persisted.SchemaGeneration,
 			LogicalSchemaDigest: digest, MaxKeyBytes: persisted.MaxKeyBytes,
 			MaxDocumentBytes: persisted.MaxDocumentBytes,
 		}

@@ -311,7 +311,7 @@ func TestReplicatedReadReusePointAlternatesHitsMissesAndUpdates(t *testing.T) {
 	ctx := context.Background()
 	paramTypes := []ParamType{ParamTypeText}
 	options := replicatedReadReuseOptions()
-	primaryPath := []byte(f.base.UserPrimaryKey)
+	primaryPath := primaryPathsBytes(f.base.UserPrimaryKeys)
 	var resultBacking *query.ResultColumn
 	for iteration, row := range []int{0, 1, 0, 1} {
 		document := f.rows[row].doc

@@ -51,7 +51,7 @@ func TestGatewaySplitSourceCanonicalBounds(t *testing.T) {
 		"zero digest":                func(s *persistedGatewaySplitSource) { s.RelationManifestDigest = [32]byte{} },
 		"missing placement":          func(s *persistedGatewaySplitSource) { s.Placement = persistedGatewaySplitPlacement{} },
 		"rebound narrower placement": func(s *persistedGatewaySplitSource) { s.Placement.RangeEndMax = false; s.Placement.RangeEnd[0] = 0x80 },
-		"foreign placement shape":    func(s *persistedGatewaySplitSource) { s.Placement.ShardKey = "/other" },
+		"foreign placement shape":    func(s *persistedGatewaySplitSource) { s.Placement.ShardKeys = []string{"/other"} },
 		"invalid root":               func(s *persistedGatewaySplitSource) { s.Replicas[0].ChildRoot = "/" },
 		"unlisted node":              func(s *persistedGatewaySplitSource) { s.Replicas[0].Node = hex.EncodeToString(make([]byte, 16)) },
 		"duplicate node":             func(s *persistedGatewaySplitSource) { s.Replicas[1].Node = s.Replicas[0].Node },
@@ -167,7 +167,7 @@ func TestGatewaySplitSourceRestartPreservesOriginalPlacementAfterRetainedCut(t *
 		t.Fatal(err)
 	}
 	sources, err := gatewayHotSplitSources(manifest, next)
-	if err != nil || sources[source.Group].Placement != entry.Placement {
+	if err != nil || !sources[source.Group].Placement.Equal(entry.Placement) {
 		t.Fatalf("restart rebound immutable source: %v", err)
 	}
 	if !gatewaySplitSourceRetainedRangeMatches(entry, left, narrow) {
@@ -206,7 +206,7 @@ func TestGatewaySplitSourceRejectsWrongRoleSchemaAndDescendant(t *testing.T) {
 		"wrong role":         func(s *gatewaySplitSource) { s.Table = "catalog" },
 		"wrong generation":   func(s *gatewaySplitSource) { s.SchemaGeneration++ },
 		"wrong digest":       func(s *gatewaySplitSource) { s.RelationManifestDigest[0]++ },
-		"wrong placement":    func(s *gatewaySplitSource) { s.Template.ShardKey = "/tenant" },
+		"wrong placement":    func(s *gatewaySplitSource) { s.Template.ShardKeys = []string{"/tenant"} },
 		"wrong group":        func(s *gatewaySplitSource) { s.Group.GroupID[0]++ },
 		"wrong node":         func(s *gatewaySplitSource) { s.Replicas[0].Node[0]++ },
 		"missing SQL":        func(s *gatewaySplitSource) { s.SQL.Relations = nil },
@@ -284,7 +284,7 @@ func TestGatewaySplitSourceProfileInventoryMatchesCanonicalSlots(t *testing.T) {
 		t.Fatal("base rejected")
 	}
 	indexProfile := profile
-	indexProfile.Relation, indexProfile.Table, indexProfile.PrimaryKey = 2, "emails", "/key"
+	indexProfile.Relation, indexProfile.Table, indexProfile.PrimaryKeys = 2, "emails", []string{"/key"}
 	if gatewaySplitSourceProfilesMatch(entry, []gateway.ReplicatedTableProfile{profile, indexProfile}) {
 		t.Fatal("public relation absent from exact SQL bundle accepted")
 	}

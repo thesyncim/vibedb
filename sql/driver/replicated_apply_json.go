@@ -28,7 +28,7 @@ var (
 		"request_ledger_range_end", "request_ledger_range_identity", "placement", "sidecars",
 	)
 	replicatedPlacementFields = vibejson.MakeFieldSet(
-		"format", "shard_key", "tuple_version", "mapper_version",
+		"format", "shard_keys", "tuple_version", "mapper_version",
 		"range_start", "range_end", "range_end_max",
 	)
 	replicatedLimitsFields = vibejson.MakeFieldSet(
@@ -48,7 +48,7 @@ var (
 		"request_ledger_range_end", "request_ledger_range_identity", "placement", "sidecars",
 	}
 	replicatedPlacementFieldNames = [...]string{
-		"format", "shard_key", "tuple_version", "mapper_version",
+		"format", "shard_keys", "tuple_version", "mapper_version",
 		"range_start", "range_end", "range_end_max",
 	}
 	replicatedLimitsFieldNames = [...]string{
@@ -143,7 +143,8 @@ func appendReplicatedPlacement(
 	profile ReplicatedPlacementProfile,
 ) vibejson.TrustedAppender {
 	w = w.RawUnchecked(`{"format":`).Uint(uint64(profile.Format))
-	w = w.RawUnchecked(`,"shard_key":`).String(profile.ShardKey)
+	w = w.RawUnchecked(`,"shard_keys":`)
+	w = appendReplicatedStringArray(w, profile.ShardKeys)
 	w = w.RawUnchecked(`,"tuple_version":`).Uint(uint64(profile.TupleVersion))
 	w = w.RawUnchecked(`,"mapper_version":`).Uint(uint64(profile.MapperVersion))
 	w = w.RawUnchecked(`,"range_start":`)
@@ -410,7 +411,10 @@ func decodeReplicatedPlacementVibe(
 				return err
 			}
 		case 1:
-			if err := c.String(&decoded.ShardKey); err != nil {
+			if err := decodeReplicatedPointerArray(
+				c, "replicated placement shard_keys", distribution.KeyspaceWidth,
+				&decoded.ShardKeys,
+			); err != nil {
 				return err
 			}
 		case 2:
@@ -628,4 +632,51 @@ func containsUpperASCII(value []byte) bool {
 		}
 	}
 	return false
+}
+
+func appendReplicatedStringArray(w vibejson.TrustedAppender, values []string) vibejson.TrustedAppender {
+	w = w.RawByteUnchecked('[')
+	for i, v := range values {
+		if i != 0 {
+			w = w.RawByteUnchecked(',')
+		}
+		w = w.String(v)
+	}
+	return w.RawByteUnchecked(']')
+}
+
+func decodeReplicatedPointerArray(
+	c *vibejson.DecodeCursor,
+	label string,
+	maxCount int,
+	dst *[]string,
+) error {
+	if err := c.BeginArray(label); err != nil {
+		return fmt.Errorf("vibedb: %s must be a JSON array", label)
+	}
+	var items [distribution.KeyspaceWidth]string
+	count := 0
+	for first := true; ; first = false {
+		more, err := c.NextElement(first)
+		if err != nil {
+			return err
+		}
+		if !more {
+			break
+		}
+		if count >= maxCount || count >= len(items) {
+			return fmt.Errorf("vibedb: %s exceeds %d entries", label, maxCount)
+		}
+		if err := c.String(&items[count]); err != nil {
+			return err
+		}
+		count++
+	}
+	if count == 0 {
+		return fmt.Errorf("vibedb: %s must not be empty", label)
+	}
+	out := make([]string, count)
+	copy(out, items[:count])
+	*dst = out
+	return nil
 }

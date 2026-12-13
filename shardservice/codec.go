@@ -981,9 +981,15 @@ func ValidateRequest(req *ShardRequest) error {
 		return errBadMutationCapture
 	}
 	mutationCapture := req.mutationCapturePresent()
-	primaryReadBytes := uint64(1 + 4 + len(req.PrimaryKeyRead.PrimaryPath) + 4)
+	primaryReadBytes := uint64(1 + 4 + 4)
 	if req.PrimaryKeyRead.Relation != 0 || req.PrimaryKeyRead.MaxDocumentBytes != 0 {
 		primaryReadBytes += 1 + 4
+	}
+	for i := range req.PrimaryKeyRead.PrimaryPaths {
+		primaryReadBytes += uint64(4 + len(req.PrimaryKeyRead.PrimaryPaths[i]))
+		if primaryReadBytes > maxFrameBody {
+			return errFieldTooLarge
+		}
 	}
 	for i := range req.PrimaryKeyRead.Keys {
 		primaryReadBytes += uint64(4 + len(req.PrimaryKeyRead.Keys[i]))
@@ -1149,15 +1155,17 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 		}
 	}
 	if req.PrimaryKeyRead.present() {
-		primaryKeyReadBytes := 1 + 4
+		primaryKeyReadBytes := 1 + 4 + 4
 		if req.PrimaryKeyRead.Relation != 0 || req.PrimaryKeyRead.MaxDocumentBytes != 0 {
 			primaryKeyReadBytes += 1 + 4
 		}
 		if err := add(primaryKeyReadBytes); err != nil {
 			return 0, err
 		}
-		if err := addBytes(req.PrimaryKeyRead.PrimaryPath); err != nil {
-			return 0, err
+		for _, path := range req.PrimaryKeyRead.PrimaryPaths {
+			if err := addBytes(path); err != nil {
+				return 0, err
+			}
 		}
 		for _, key := range req.PrimaryKeyRead.Keys {
 			if err := addBytes(key); err != nil {
@@ -1836,7 +1844,10 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 		} else {
 			e.u8(primaryKeyReadMarker)
 		}
-		e.bytes(req.PrimaryKeyRead.PrimaryPath)
+		e.u32(uint32(len(req.PrimaryKeyRead.PrimaryPaths)))
+		for i := range req.PrimaryKeyRead.PrimaryPaths {
+			e.bytes(req.PrimaryKeyRead.PrimaryPaths[i])
+		}
 		e.u32(uint32(len(req.PrimaryKeyRead.Keys)))
 		for i := range req.PrimaryKeyRead.Keys {
 			e.bytes(req.PrimaryKeyRead.Keys[i])
@@ -2086,7 +2097,22 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 			req.PrimaryKeyRead.Relation = replication.RelationID(d.u8())
 			req.PrimaryKeyRead.MaxDocumentBytes = d.u32()
 		}
-		req.PrimaryKeyRead.PrimaryPath = d.slice()
+		pathCount := d.count(4, MaxPrimaryKeyPaths)
+		if pathCount != 0 {
+			if cap(req.PrimaryKeyRead.PrimaryPaths) >= pathCount {
+				req.PrimaryKeyRead.PrimaryPaths = req.PrimaryKeyRead.PrimaryPaths[:pathCount]
+			} else {
+				req.PrimaryKeyRead.PrimaryPaths = make([][]byte, pathCount)
+			}
+			for i := range req.PrimaryKeyRead.PrimaryPaths {
+				req.PrimaryKeyRead.PrimaryPaths[i] = d.slice()
+				if len(req.PrimaryKeyRead.PrimaryPaths[i]) == 0 {
+					return errBadPrimaryKeyRead
+				}
+			}
+		} else {
+			req.PrimaryKeyRead.PrimaryPaths = nil
+		}
 		count := d.count(4, maxParams)
 		if count != 0 {
 			if cap(req.PrimaryKeyRead.Keys) >= count {
@@ -2107,6 +2133,7 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 			return errBadPrimaryKeyRead
 		}
 	} else {
+		req.PrimaryKeyRead.PrimaryPaths = nil
 		req.PrimaryKeyRead.Keys = nil
 	}
 	if len(d.b) != 0 && d.b[0] == mutationCaptureMarker {

@@ -47,7 +47,7 @@ func TestDevColdValidationWaitsForRetainedKernelCollectionLock(t *testing.T) {
 	}
 	defer unix.Flock(int(owner.Fd()), unix.LOCK_UN)
 	if _, _, err := readDevReplicatedTableProfile(member, devDataDistribution, devDataShard,
-		devDataTable, devDataPrimaryKey, group, replication.Digest{}, image); !errors.Is(err, storeio.ErrWriterLocked) {
+		devDataTable, []string{devDataPrimaryKey}, group, replication.Digest{}, image); !errors.Is(err, storeio.ErrWriterLocked) {
 		t.Fatalf("ordinary open bypassed nonblocking writer admission: %v", err)
 	}
 	type result struct {
@@ -57,7 +57,7 @@ func TestDevColdValidationWaitsForRetainedKernelCollectionLock(t *testing.T) {
 	done := make(chan result, 1)
 	go func() {
 		route, err := inspectDevPreparedRoute(nil, "data", devDataDistribution, devDataShard,
-			devDataTable, devDataPrimaryKey, group, replication.Digest{}, true, []devClusterMember{member})
+			devDataTable, []string{devDataPrimaryKey}, group, replication.Digest{}, true, []devClusterMember{member})
 		done <- result{route, err}
 	}()
 	select {

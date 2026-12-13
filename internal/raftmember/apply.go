@@ -140,7 +140,7 @@ func openBoundNodeSQLWithApply(
 	claim, actual, err := database.OpenReplicatedApply(
 		expectedSQL, bootstrap, replicatedApplyOptions(expectedApply),
 	)
-	if err != nil || actual != expectedApply {
+	if err != nil || !actual.Equal(expectedApply) {
 		if claim != nil {
 			_ = claim.Close()
 		}
@@ -194,7 +194,7 @@ func openBoundSQLWithApply(
 	claim, actual, err := database.OpenReplicatedApply(
 		expectedSQL, bootstrap, replicatedApplyOptions(expectedApply),
 	)
-	if err != nil || actual != expectedApply {
+	if err != nil || !actual.Equal(expectedApply) {
 		if claim != nil {
 			_ = claim.Close()
 		}
@@ -238,7 +238,7 @@ func OpenBoundSQLWithApplyForSettlement(
 		return nil, nil, sqldriver.ReplicatedApplyIdentity{}, err
 	}
 	claim, actual, err := database.OpenReplicatedApply(expectedSQL, bootstrap, options)
-	if err != nil || actual != identity {
+	if err != nil || !actual.Equal(identity) {
 		if claim != nil {
 			_ = claim.Close()
 		}

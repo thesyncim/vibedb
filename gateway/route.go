@@ -44,8 +44,9 @@ type shardCall struct {
 // deep-clones keys before executing, so pooled bytes never escape the
 // gateway.
 type pkPointScratch struct {
-	key  [replication.MaxMutationKeyBytes]byte
-	keys [1][]byte
+	key   [replication.MaxMutationKeyBytes]byte
+	keys  [1][]byte
+	paths [distribution.KeyspaceWidth][]byte
 }
 
 var pkPointScratchPool = sync.Pool{New: func() any { return &pkPointScratch{} }}
@@ -344,7 +345,8 @@ func populateReplicatedPrimaryKeyRead(
 ) {
 	if snap == nil || bound == nil || len(calls) != 1 || len(route.Targets) != 1 ||
 		route.Kind != distribution.RouteSingle || bound.generation != snap.Generation() ||
-		len(bound.tables) != 1 || bound.tables[0] != bound.table || bound.spec.Arity != 1 ||
+		len(bound.tables) != 1 || bound.tables[0] != bound.table ||
+		bound.spec.Arity < 1 || bound.spec.Arity > distribution.KeyspaceWidth ||
 		bound.manifest == nil || mapper == nil || route.Distribution != bound.distribution ||
 		route.RoutingVersion != bound.manifest.Version() {
 		return
@@ -352,7 +354,7 @@ func populateReplicatedPrimaryKeyRead(
 	placement, spec, manifest, placed := snap.plannerTableFor(bound.table)
 	if !placed || manifest == nil || manifest != bound.manifest ||
 		placement.Distribution != bound.distribution || spec != bound.spec ||
-		spec.Arity != 1 || len(placement.Columns) != 1 {
+		len(placement.Columns) != spec.Arity {
 		return
 	}
 	entry, replicated := snap.replicatedTableAtBytes(byteview.Bytes(bound.table))
@@ -361,19 +363,17 @@ func populateReplicatedPrimaryKeyRead(
 	}
 	profile, ok := snap.replicatedTableProfileAt(entry)
 	if !ok || profile.Table != bound.table || profile.Relation == 0 ||
-		profile.Relation > replication.MaxRelationID || profile.PrimaryKey == "" ||
-		placement.Columns[0] != profile.PrimaryKey || profile.MaxKeyBytes == 0 ||
+		profile.Relation > replication.MaxRelationID || len(profile.PrimaryKeys) != spec.Arity ||
+		!slices.Equal(placement.Columns, profile.PrimaryKeys) || profile.MaxKeyBytes == 0 ||
 		profile.MaxDocumentBytes == 0 ||
 		profile.MaxDocumentBytes > replication.MaxMutationValueBytes {
 		return
 	}
-	scalar, ok := replicatedSQLExactConstraint(bound.constraints)
+	tuple, ok := replicatedSQLExactConstraint(bound.constraints, spec.Arity)
 	if !ok {
 		return
 	}
-	var values [1]distribution.Scalar
-	values[0] = scalar
-	point, err := mapper.PointFor(values[:])
+	point, err := mapper.PointFor(tuple.slice())
 	if err != nil {
 		return
 	}
@@ -391,17 +391,20 @@ func populateReplicatedPrimaryKeyRead(
 	// non-inlined scalar encoder, so the pooled buffer is what makes the
 	// escaping key bytes allocation-free on the point-read path.
 	scratch := pkPointScratchPool.Get().(*pkPointScratch)
-	key, ok := appendReplicatedSQLScalarKey(scratch.key[:0], scalar)
+	key, ok := appendReplicatedSQLTupleKey(scratch.key[:0], tuple.slice())
 	if !ok || len(key) == 0 || len(key) > int(profile.MaxKeyBytes) {
 		pkPointScratchPool.Put(scratch)
 		return
 	}
 	scratch.keys[0] = key
+	for i, pk := range profile.PrimaryKeys {
+		scratch.paths[i] = byteview.Bytes(pk)
+	}
 	calls[0].pkScratch = scratch
 	calls[0].req.PrimaryKeyRead = shardservice.PrimaryKeyReadRequest{
 		Relation:         profile.Relation,
 		MaxDocumentBytes: profile.MaxDocumentBytes,
-		PrimaryPath:      byteview.Bytes(profile.PrimaryKey),
+		PrimaryPaths:     scratch.paths[:len(profile.PrimaryKeys)],
 		Keys:             scratch.keys[:],
 	}
 }

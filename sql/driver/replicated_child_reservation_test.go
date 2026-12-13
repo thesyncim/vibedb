@@ -25,7 +25,7 @@ func childReservationCatalogFixture(t testing.TB) (catalogFile, ReplicatedApplyI
 	}
 	base := ReplicatedShardStoreIdentity{
 		Format: ReplicatedShardStoreFormat, Binding: binding, LogID: [16]byte{0xa1},
-		UserTable: "docs", UserStorage: meta.Storage, UserPrimaryKey: meta.PrimaryKey,
+		UserTable: "docs", UserStorage: meta.Storage, UserPrimaryKeys: []string{meta.PrimaryKey},
 		UserLimits: ReplicatedShardStoreLimits{MaxKeyBytes: options.MaxKeyBytes, MaxDocumentBytes: options.MaxDocumentBytes,
 			MaxBatchDocuments: options.MaxBatchDocuments, MaxBatchBytes: options.MaxBatchBytes},
 		Sidecars: canonicalReplicatedShardStoreSidecars(), RelationCount: 1,
@@ -59,7 +59,7 @@ func TestReplicatedChildReservationCatalogCodec(t *testing.T) {
 	if err := decodeCatalogJSON(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded.ReplicatedChildApply == nil || decoded.ReplicatedChildApply.identity() != reserved || decoded.ReplicatedApply != nil {
+	if decoded.ReplicatedChildApply == nil || !decoded.ReplicatedChildApply.identity().Equal(reserved) || decoded.ReplicatedApply != nil {
 		t.Fatalf("reservation changed on roundtrip: %+v", decoded.ReplicatedChildApply)
 	}
 	again, err := appendCatalogJSON(nil, catalogFile(decoded))
@@ -94,7 +94,7 @@ func TestReplicatedChildReservationCatalogCodec(t *testing.T) {
 	}
 	// Decoded reservations must not retain the caller's catalog byte storage.
 	clear(raw)
-	if retained.identity() != reserved {
+	if !retained.identity().Equal(reserved) {
 		t.Fatal("reservation aliases caller bytes")
 	}
 }
@@ -191,7 +191,7 @@ func TestReplicatedChildApplyReservationPersistsExactIdentity(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = database.Close() })
 	recovered, present, err := database.ReplicatedChildApplyReservation(base)
-	if err != nil || !present || recovered != reserved {
+	if err != nil || !present || !recovered.Equal(reserved) {
 		t.Fatalf("recovered=%+v present=%v err=%v", recovered, present, err)
 	}
 }

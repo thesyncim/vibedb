@@ -29,16 +29,16 @@ func TestDevPreparedSchemaWitnessUsesMachineNotLogicalDigest(t *testing.T) {
 				Distribution: string(role.distribution), Shard: string(role.shard), AllocationGeneration: 1, MemberID: 1, StoreID: [16]byte{5},
 				Authority: sqldriver.ReplicatedAuthorityProfile{ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: 1, RoutingVersion: 1, RouteGeneration: 1}}
 			placement := sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
-				ShardKey: role.primaryKey, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
+				ShardKeys: []string{role.primaryKey}, TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}
 			machine, limits, err := sqldriver.InitialReplicatedRelationManifest(binding, placement,
-				sqldriver.InitialReplicatedRelationSchema{Table: role.table, PrimaryKey: role.primaryKey})
+				sqldriver.InitialReplicatedRelationSchema{Table: role.table, PrimaryKeys: []string{role.primaryKey}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			identity, err := sqldriver.NewReplicatedChildShardStoreIdentity(sqldriver.ShardStoreIdentity{
 				Distribution: role.distribution, Shard: role.shard, AllocationGeneration: 1, LogID: [16]byte{6}},
-				binding, role.table, strings.Repeat("a", 64), role.primaryKey, limits)
+				binding, role.table, strings.Repeat("a", 64), []string{role.primaryKey}, limits)
 			if err != nil {
 				t.Fatal(err)
 			}

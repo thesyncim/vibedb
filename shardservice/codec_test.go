@@ -203,7 +203,7 @@ func TestRequestRoundTrip(t *testing.T) {
 				ReadFenceID: testTransactionID(52),
 				PrimaryKeyRead: PrimaryKeyReadRequest{
 					Relation: 1, MaxDocumentBytes: 4 << 20,
-					PrimaryPath: []byte("/id"), Keys: [][]byte{{1, 'a'}, {1, 'b'}},
+					PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{{1, 'a'}, {1, 'b'}},
 				},
 			},
 		},
@@ -448,9 +448,14 @@ func TestRequestRoundTrip(t *testing.T) {
 			}
 			if got.PrimaryKeyRead.Relation != tc.req.PrimaryKeyRead.Relation ||
 				got.PrimaryKeyRead.MaxDocumentBytes != tc.req.PrimaryKeyRead.MaxDocumentBytes ||
-				!bytes.Equal(got.PrimaryKeyRead.PrimaryPath, tc.req.PrimaryKeyRead.PrimaryPath) ||
+				len(got.PrimaryKeyRead.PrimaryPaths) != len(tc.req.PrimaryKeyRead.PrimaryPaths) ||
 				len(got.PrimaryKeyRead.Keys) != len(tc.req.PrimaryKeyRead.Keys) {
 				t.Fatalf("PrimaryKeyRead = %+v, want %+v", got.PrimaryKeyRead, tc.req.PrimaryKeyRead)
+			}
+			for i := range got.PrimaryKeyRead.PrimaryPaths {
+				if !bytes.Equal(got.PrimaryKeyRead.PrimaryPaths[i], tc.req.PrimaryKeyRead.PrimaryPaths[i]) {
+					t.Errorf("PrimaryKeyRead.PrimaryPaths[%d] = %x, want %x", i, got.PrimaryKeyRead.PrimaryPaths[i], tc.req.PrimaryKeyRead.PrimaryPaths[i])
+				}
 			}
 			for i := range got.PrimaryKeyRead.Keys {
 				if !bytes.Equal(got.PrimaryKeyRead.Keys[i], tc.req.PrimaryKeyRead.Keys[i]) {
@@ -472,13 +477,16 @@ func TestPrimaryKeyReadWireCompatibilityAndExtendedBounds(t *testing.T) {
 	legacy := &ShardRequest{
 		SQL: `SELECT id FROM messages WHERE id = ?`,
 		PrimaryKeyRead: PrimaryKeyReadRequest{
-			PrimaryPath: []byte("/id"), Keys: [][]byte{{1, 'a'}, {1, 'b'}},
+			PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{{1, 'a'}, {1, 'b'}},
 		},
 	}
 	legacyWire := encodeRequest(t, legacy)
 	legacySuffix := []byte{primaryKeyReadMarker}
-	legacySuffix = binary.BigEndian.AppendUint32(legacySuffix, uint32(len(legacy.PrimaryKeyRead.PrimaryPath)))
-	legacySuffix = append(legacySuffix, legacy.PrimaryKeyRead.PrimaryPath...)
+	legacySuffix = binary.BigEndian.AppendUint32(legacySuffix, uint32(len(legacy.PrimaryKeyRead.PrimaryPaths)))
+	for _, path := range legacy.PrimaryKeyRead.PrimaryPaths {
+		legacySuffix = binary.BigEndian.AppendUint32(legacySuffix, uint32(len(path)))
+		legacySuffix = append(legacySuffix, path...)
+	}
 	legacySuffix = binary.BigEndian.AppendUint32(legacySuffix, uint32(len(legacy.PrimaryKeyRead.Keys)))
 	for _, key := range legacy.PrimaryKeyRead.Keys {
 		legacySuffix = binary.BigEndian.AppendUint32(legacySuffix, uint32(len(key)))
@@ -1242,7 +1250,7 @@ func TestEncodeRejectsInvalid(t *testing.T) {
 			enc: func() error {
 				return EncodeRequest(io.Discard, &ShardRequest{
 					PrimaryKeyRead: PrimaryKeyReadRequest{
-						PrimaryPath: []byte("/id"), Keys: [][]byte{{1, 'a'}},
+						PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{{1, 'a'}},
 					},
 				})
 			},
@@ -1254,7 +1262,7 @@ func TestEncodeRejectsInvalid(t *testing.T) {
 				return EncodeRequest(io.Discard, &ShardRequest{
 					SQL: `SELECT id FROM messages`,
 					PrimaryKeyRead: PrimaryKeyReadRequest{
-						PrimaryPath: []byte("/id"), Keys: [][]byte{{1, 'b'}, {1, 'a'}},
+						PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{{1, 'b'}, {1, 'a'}},
 					},
 				})
 			},
@@ -1266,7 +1274,7 @@ func TestEncodeRejectsInvalid(t *testing.T) {
 				return EncodeRequest(io.Discard, &ShardRequest{
 					SQL: `SELECT id FROM messages`,
 					PrimaryKeyRead: PrimaryKeyReadRequest{
-						Relation: 1, PrimaryPath: []byte("/id"), Keys: [][]byte{{1, 'a'}},
+						Relation: 1, PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{{1, 'a'}},
 					},
 				})
 			},
@@ -1278,7 +1286,7 @@ func TestEncodeRejectsInvalid(t *testing.T) {
 				return EncodeRequest(io.Discard, &ShardRequest{
 					SQL: `SELECT id FROM messages`,
 					PrimaryKeyRead: PrimaryKeyReadRequest{
-						MaxDocumentBytes: 1, PrimaryPath: []byte("/id"), Keys: [][]byte{{1, 'a'}},
+						MaxDocumentBytes: 1, PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{{1, 'a'}},
 					},
 				})
 			},
@@ -1291,7 +1299,7 @@ func TestEncodeRejectsInvalid(t *testing.T) {
 					SQL: `SELECT id FROM messages`,
 					PrimaryKeyRead: PrimaryKeyReadRequest{
 						Relation: replication.MaxRelationID + 1, MaxDocumentBytes: 1,
-						PrimaryPath: []byte("/id"), Keys: [][]byte{{1, 'a'}},
+						PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{{1, 'a'}},
 					},
 				})
 			},
@@ -1304,7 +1312,7 @@ func TestEncodeRejectsInvalid(t *testing.T) {
 					SQL: `SELECT id FROM messages`,
 					PrimaryKeyRead: PrimaryKeyReadRequest{
 						Relation: 1, MaxDocumentBytes: replication.MaxMutationValueBytes + 1,
-						PrimaryPath: []byte("/id"), Keys: [][]byte{{1, 'a'}},
+						PrimaryPaths: [][]byte{[]byte("/id")}, Keys: [][]byte{{1, 'a'}},
 					},
 				})
 			},
@@ -1559,13 +1567,13 @@ func TestEncodeRequestBytesMatchesStreamingEncoder(t *testing.T) {
 		},
 		"pkread": func(request *ShardRequest) {
 			request.PrimaryKeyRead = PrimaryKeyReadRequest{
-				PrimaryPath: []byte("id"), Keys: [][]byte{{1}, {2}},
+				PrimaryPaths: [][]byte{[]byte("id")}, Keys: [][]byte{{1}, {2}},
 			}
 		},
 		"pkread-extended": func(request *ShardRequest) {
 			request.PrimaryKeyRead = PrimaryKeyReadRequest{
 				Relation: 2, MaxDocumentBytes: 512,
-				PrimaryPath: []byte("id"), Keys: [][]byte{{1}},
+				PrimaryPaths: [][]byte{[]byte("id")}, Keys: [][]byte{{1}},
 			}
 		},
 		"capture": func(request *ShardRequest) {

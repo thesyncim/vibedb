@@ -228,7 +228,7 @@ func (s *Snapshot) indexDescriptors() []IndexDescriptor {
 			if metadata.Global() {
 				descriptor.Relation = metadata.Relation
 				program, _ := s.globalIndexPointerProgram(ordinal)
-				descriptor.PrimaryPath = metadata.LocatorPaths[program.primary]
+				descriptor.PrimaryPaths = program.primaryPaths(metadata.LocatorPaths[:metadata.LocatorCount])
 			}
 			descriptors = append(descriptors, descriptor)
 		}
@@ -377,7 +377,7 @@ func samePlannerIndexDefinitionWithRename(
 	if a.flags()&IndexGlobal != 0 {
 		aProgram, aOK := aSnapshot.globalIndexPointerProgram(aOrdinal)
 		bProgram, bOK := bSnapshot.globalIndexPointerProgram(bOrdinal)
-		if !aOK || !bOK || aProgram.primary != bProgram.primary {
+		if !aOK || !bOK || aProgram.primaryPacked != bProgram.primaryPacked {
 			return false
 		}
 	}
@@ -852,7 +852,7 @@ func detectReplicatedTableRename(current, next *Snapshot) (string, string, bool)
 		oldProf.Table == ReplicatedCatalogTable ||
 		newProf.Table == ReplicatedCatalogTable ||
 		oldProf.Relation != 1 || newProf.Relation != 1 ||
-		oldProf.PrimaryKey != newProf.PrimaryKey ||
+		!slices.Equal(oldProf.PrimaryKeys, newProf.PrimaryKeys) ||
 		oldProf.MaxKeyBytes != newProf.MaxKeyBytes ||
 		oldProf.MaxDocumentBytes != newProf.MaxDocumentBytes ||
 		newProf.SchemaGeneration != oldProf.SchemaGeneration+1 ||

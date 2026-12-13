@@ -656,7 +656,7 @@ func rf3ReadAuthorityCatalogSnapshot(
 	}
 	profile := gateway.ReplicatedTableProfile{
 		Table: gateway.ReplicatedCatalogTable, Relation: 1,
-		PrimaryKey: gateway.ReplicatedCatalogPrimaryKey, SchemaGeneration: command.SchemaGeneration,
+		PrimaryKeys: []string{gateway.ReplicatedCatalogPrimaryKey}, SchemaGeneration: command.SchemaGeneration,
 		LogicalSchemaDigest: replication.Digest(logicalSchema), MaxKeyBytes: 256,
 		MaxDocumentBytes: 4 << 20,
 	}
@@ -902,7 +902,9 @@ func rf3ReadAuthoritySQLRequest(
 	}
 	if decoded.PrimaryKeyRead.Relation != primaryKeyRead.Relation ||
 		decoded.PrimaryKeyRead.MaxDocumentBytes != primaryKeyRead.MaxDocumentBytes ||
-		!bytes.Equal(decoded.PrimaryKeyRead.PrimaryPath, primaryKeyRead.PrimaryPath) ||
+		len(decoded.PrimaryKeyRead.PrimaryPaths) != len(primaryKeyRead.PrimaryPaths) ||
+		len(decoded.PrimaryKeyRead.PrimaryPaths) != 1 ||
+		!bytes.Equal(decoded.PrimaryKeyRead.PrimaryPaths[0], primaryKeyRead.PrimaryPaths[0]) ||
 		len(decoded.PrimaryKeyRead.Keys) != 1 ||
 		!bytes.Equal(decoded.PrimaryKeyRead.Keys[0], primaryKeyRead.Keys[0]) {
 		t.Fatalf("live authority SQL point metadata changed across wire round trip: got=%+v want=%+v", decoded.PrimaryKeyRead, primaryKeyRead)
@@ -950,7 +952,7 @@ func rf3ReadAuthorityPrimaryKeyRead(
 		relation = candidate
 	}
 	if relation == nil || relation.Relation == 0 ||
-		identity.UserPrimaryKey == "" || relation.Limits.MaxDocumentBytes <= 0 ||
+		len(identity.UserPrimaryKeys) == 0 || relation.Limits.MaxDocumentBytes <= 0 ||
 		relation.Limits.MaxDocumentBytes > replication.MaxMutationValueBytes ||
 		relation.Limits.MaxKeyBytes <= 0 {
 		t.Fatalf("live authority SQL identity has no valid docs_live base relation: user=%+v relations=%+v", identity, identity.Relations)
@@ -959,10 +961,14 @@ func rf3ReadAuthorityPrimaryKeyRead(
 	if !ok || len(key) > relation.Limits.MaxKeyBytes {
 		t.Fatalf("live authority SQL key does not fit prepared MaxKeyBytes=%d: encoded=%d", relation.Limits.MaxKeyBytes, len(key))
 	}
+	primaryPaths := make([][]byte, len(identity.UserPrimaryKeys))
+	for i, pk := range identity.UserPrimaryKeys {
+		primaryPaths[i] = []byte(pk)
+	}
 	return shardservice.PrimaryKeyReadRequest{
 		Relation:         replication.RelationID(relation.Relation),
 		MaxDocumentBytes: uint32(relation.Limits.MaxDocumentBytes),
-		PrimaryPath:      []byte(identity.UserPrimaryKey),
+		PrimaryPaths:     primaryPaths,
 		Keys:             [][]byte{key},
 	}
 }

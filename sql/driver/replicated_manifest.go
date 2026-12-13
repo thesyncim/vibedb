@@ -25,7 +25,8 @@ func ReplicatedRelationManifestDigest(
 // relation. Zero Limits selects the engine's initial replicated limits.
 type InitialReplicatedRelationSchema struct {
 	Table        string
-	PrimaryKey   string
+	PrimaryKeys  []string
+	Columnar     bool
 	Limits       ReplicatedShardStoreLimits
 	LocalIndexes []store.IndexDefinition
 	Schema       *store.Schema
@@ -98,12 +99,13 @@ func initialReplicatedSchemaIdentity(binding ReplicatedShardStoreBinding,
 	// This value is only a hashing input. It deliberately has no fabricated
 	// log/storage IDs and is never passed off as a bound durable identity.
 	identity := ReplicatedShardStoreIdentity{
-		Binding: binding, UserTable: schema.Table, UserPrimaryKey: schema.PrimaryKey,
+		Binding: binding, UserTable: schema.Table, UserPrimaryKeys: cloneStringSlice(schema.PrimaryKeys),
 		UserLimits: limits, RelationCount: 1, RelationSchemaGeneration: binding.Authority.SchemaGeneration,
 		Relations: []ReplicatedShardRelationIdentity{{
 			Relation: 1, Kind: ReplicatedShardRelationJSON, Table: schema.Table, Limits: limits,
 			LocalIndexDigest: replicatedLocalIndexDigest(indexes),
 			SchemaDigest:     replicatedSchemaDigest(schemaMetaFrom(schema.Schema)),
+			Columnar:         schema.Columnar,
 		}},
 	}
 	if err := validateReplicatedPlacementProfile(placement, identity); err != nil {

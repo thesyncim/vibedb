@@ -109,7 +109,7 @@ func TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary(t *test
 		MaxSessions: 8, RetryWindow: 4,
 		TxnLimits: durable.TxnLimits{MaxCollections: 2, MaxDocuments: 1024, MaxBytes: 32 << 20},
 		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: "/id",
+			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		},

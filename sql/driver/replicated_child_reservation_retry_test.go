@@ -65,7 +65,7 @@ func TestChildReservationRetrySettlesCatalogBeforeAcknowledging(t *testing.T) {
 				t.Fatal("acknowledged pending publication")
 			}
 			got, found, err := db.ReplicatedChildApplyReservation(base)
-			if err != nil || !found || got != reserved {
+			if err != nil || !found || !got.Equal(reserved) {
 				t.Fatalf("settled reservation: %+v %t %v", got, found, err)
 			}
 			raw, exists, err := readCatalogFile(core.path)
@@ -76,7 +76,7 @@ func TestChildReservationRetrySettlesCatalogBeforeAcknowledging(t *testing.T) {
 			if err := decodeCatalogJSON(raw, &reopened); err != nil {
 				t.Fatal(err)
 			}
-			if reopened.ReplicatedChildApply == nil || reopened.ReplicatedChildApply.identity() != reserved {
+			if reopened.ReplicatedChildApply == nil || !reopened.ReplicatedChildApply.identity().Equal(reserved) {
 				t.Fatal("acknowledged reservation missing from persisted catalog")
 			}
 			before := fences

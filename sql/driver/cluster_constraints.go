@@ -575,9 +575,6 @@ func validateClusterForeignKeyDef(text string, fk *vibesql.ForeignKeyDef) error 
 	if len(fk.Columns) > 4 || len(fk.RefColumns) > 4 {
 		return refuse("FOREIGN KEY constraints on the cluster endpoint support at most 4 columns")
 	}
-	if len(fk.Columns) > 1 && len(fk.RefColumns) == 0 {
-		return fmt.Errorf("%w: composite FOREIGN KEY referencing table %q must specify referenced columns", ErrInvalidForeignKey, fk.RefTable)
-	}
 	if len(fk.RefColumns) > 0 && len(fk.Columns) > 0 && len(fk.Columns) != len(fk.RefColumns) {
 		return fmt.Errorf("%w: number of referencing (%d) and referenced (%d) columns do not match", ErrInvalidForeignKey, len(fk.Columns), len(fk.RefColumns))
 	}

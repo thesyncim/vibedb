@@ -100,13 +100,13 @@ func TestDistributedSchemaDDLRejectsUnsupportedUniqueIndexAtEveryAdmissionBounda
 func TestReplicatedChildSchemaRejectsLocalUniqueIndexButKeepsGlobalUniqueDescriptor(t *testing.T) {
 	const createTable = `CREATE TABLE messages (PRIMARY KEY (tenant_id))`
 	if err := sqldriver.ValidateReplicatedChildSchemaDefinition(
-		"messages", "/tenant_id", createTable,
+		"messages", []string{"/tenant_id"}, createTable,
 		[]string{`CREATE UNIQUE INDEX by_email ON messages (email)`}, nil,
 	); !errors.Is(err, sqldriver.ErrReplicatedShardStoreProfile) {
 		t.Fatalf("local unique child index error = %v, want ErrReplicatedShardStoreProfile", err)
 	}
 	if err := sqldriver.ValidateReplicatedChildSchemaDefinition(
-		"messages", "/tenant_id", createTable,
+		"messages", []string{"/tenant_id"}, createTable,
 		[]string{`CREATE INDEX by_email ON messages (email)`}, nil,
 	); err != nil {
 		t.Fatalf("ordinary local child index rejected: %v", err)
@@ -120,7 +120,7 @@ func TestReplicatedChildSchemaRejectsLocalUniqueIndexButKeepsGlobalUniqueDescrip
 		t.Fatal(err)
 	}
 	tables := replicatedTableInfos(snapshot, []ReplicatedTableProfile{{
-		Table: "messages", PrimaryKey: "/tenant_id",
+		Table: "messages", PrimaryKeys: []string{"/tenant_id"},
 	}})
 	if len(tables) != 1 || len(tables[0].Indexes) != 1 ||
 		tables[0].Indexes[0].Name != "by_email" || !tables[0].Indexes[0].Unique {

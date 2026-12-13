@@ -1131,12 +1131,12 @@ func replicatedSQLTransactionFixture(
 	}
 	profiles := []ReplicatedTableProfile{
 		{
-			Table: "accounts", Relation: 1, PrimaryKey: "/id", SchemaGeneration: 8,
+			Table: "accounts", Relation: 1, PrimaryKeys: []string{"/id"}, SchemaGeneration: 8,
 			LogicalSchemaDigest: replication.Digest{10}, MaxKeyBytes: 256,
 			MaxDocumentBytes: 4 << 20,
 		},
 		{
-			Table: "messages", Relation: 2, PrimaryKey: "/id", SchemaGeneration: 8,
+			Table: "messages", Relation: 2, PrimaryKeys: []string{"/id"}, SchemaGeneration: 8,
 			LogicalSchemaDigest: replication.Digest{10}, MaxKeyBytes: 256,
 			MaxDocumentBytes: 4 << 20,
 		},
@@ -1160,7 +1160,7 @@ func replicatedSQLTransactionFixture(
 		Table: "logs", Distribution: "logs-data", Columns: []string{"/id"},
 	})
 	profiles = append(profiles, ReplicatedTableProfile{
-		Table: "logs", Relation: 1, PrimaryKey: "/id", SchemaGeneration: 8,
+		Table: "logs", Relation: 1, PrimaryKeys: []string{"/id"}, SchemaGeneration: 8,
 		LogicalSchemaDigest: replication.Digest{10}, MaxKeyBytes: 256,
 		MaxDocumentBytes: 4 << 20,
 	})
@@ -1209,7 +1209,7 @@ func replicatedSQLTransactionFixture(
 		indexes = []IndexDescriptor{{
 			IndexID: 19, Incarnation: 1, Table: "messages", Name: "by_email",
 			Relation: "messages_email", Paths: []string{"/email"},
-			LocatorPaths: locatorPaths, PrimaryPath: "/id",
+			LocatorPaths: locatorPaths, PrimaryPaths: []string{"/id"},
 			Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
 		}}
 		indexDescriptor := descriptor
@@ -1234,7 +1234,7 @@ func replicatedSQLTransactionFixture(
 		}
 		descriptors = append(descriptors, indexDescriptor)
 		profiles = append(profiles, ReplicatedTableProfile{
-			Table: "messages_email", Relation: 1, PrimaryKey: "/email",
+			Table: "messages_email", Relation: 1, PrimaryKeys: []string{"/email"},
 			SchemaGeneration: 8, LogicalSchemaDigest: replication.Digest{10},
 			MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20,
 		})
@@ -1271,7 +1271,7 @@ func replicatedSQLTransactionFixture(
 			indexes = append(indexes, IndexDescriptor{
 				IndexID: 20, Incarnation: 1, Table: "messages", Name: "by_region",
 				Relation: "messages_region", Paths: []string{"/region"},
-				LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+				LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
 				Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
 			})
 			regionDescriptor := descriptor
@@ -1296,7 +1296,7 @@ func replicatedSQLTransactionFixture(
 			}
 			descriptors = append(descriptors, regionDescriptor)
 			profiles = append(profiles, ReplicatedTableProfile{
-				Table: "messages_region", Relation: 1, PrimaryKey: "/region",
+				Table: "messages_region", Relation: 1, PrimaryKeys: []string{"/region"},
 				SchemaGeneration: 8, LogicalSchemaDigest: replication.Digest{10},
 				MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20,
 			})
@@ -1353,7 +1353,7 @@ func bigSerialUniqueTransactionFixture(t testing.TB, createTableSQL string) (*Sn
 	t.Helper()
 	config, endpoints, descriptor, profile := testReplicatedTableInput(t)
 	profile.Table = "gorm_users"
-	profile.PrimaryKey = "/id"
+	profile.PrimaryKeys = []string{"/id"}
 	config.Placements[0].Table = "gorm_users"
 	config.Placements[0].Columns = []string{"/id"}
 
@@ -1403,13 +1403,13 @@ func bigSerialUniqueTransactionFixture(t testing.TB, createTableSQL string) (*Sn
 	indexes := []IndexDescriptor{{
 		IndexID: 21, Incarnation: 1, Table: "gorm_users", Name: "uq_email",
 		Relation: "gorm_users__uq_email", Paths: []string{"/email"},
-		LocatorPaths: []string{"/id"}, PrimaryPath: "/id",
+		LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"},
 		Flags: IndexGlobal | IndexUnique | IndexOrdered, Lifecycle: IndexReady,
 	}}
 	profiles := []ReplicatedTableProfile{
 		profile,
 		{
-			Table: "gorm_users__uq_email", Relation: 1, PrimaryKey: "/email",
+			Table: "gorm_users__uq_email", Relation: 1, PrimaryKeys: []string{"/email"},
 			SchemaGeneration: profile.SchemaGeneration, LogicalSchemaDigest: profile.LogicalSchemaDigest,
 			MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20,
 		},

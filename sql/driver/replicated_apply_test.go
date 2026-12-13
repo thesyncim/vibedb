@@ -38,7 +38,7 @@ func testReplicatedApplyOptions() ReplicatedApplyOptions {
 		RetryWindow: 8,
 		TxnLimits:   limits,
 		Placement: ReplicatedPlacementProfile{
-			Format: ReplicatedPlacementProfileFormat, ShardKey: "/id",
+			Format: ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		},
@@ -393,7 +393,7 @@ func TestReplicatedApplyAuthenticatesAndMaintainsNativeExactIndexes(t *testing.T
 		t.Fatal(err)
 	}
 	reopenedClaim, reopenedIdentity, err := reopened.OpenReplicatedApply(base, bootstrap, options)
-	if err != nil || reopenedIdentity != identity || reopenedClaim.Applied() != 3 {
+	if err != nil || !reopenedIdentity.Equal(identity) || reopenedClaim.Applied() != 3 {
 		t.Fatalf("indexed replicated reopen = %+v, %v", reopenedIdentity, err)
 	}
 	if err := reopenedClaim.Close(); err != nil {
@@ -706,7 +706,7 @@ func TestReplicatedApplyServesAuthenticatedBaseAndGlobalRelationBundle(t *testin
 		t.Fatal(err)
 	}
 	reopenedClaim, reopenedIdentity, err := reopened.OpenReplicatedApply(base, bootstrap, options)
-	if err != nil || reopenedIdentity != applyIdentity || reopenedClaim.Applied() != 4 {
+	if err != nil || !reopenedIdentity.Equal(applyIdentity) || reopenedClaim.Applied() != 4 {
 		t.Fatalf("bundle reopen = %+v,%v", reopenedIdentity, err)
 	}
 	reopenedCore := reopened.connector.db
@@ -909,7 +909,7 @@ func TestReplicatedApplyOwnershipTransitionReopensThroughWriteOnceBinding(t *tes
 		t.Fatal(err)
 	}
 	reopenedClaim, reopenedIdentity, err := reopened.OpenReplicatedApply(base, bootstrap, options)
-	if err != nil || reopenedIdentity != identity {
+	if err != nil || !reopenedIdentity.Equal(identity) {
 		t.Fatalf("reopen transitioned claim = %+v, %v", reopenedIdentity, err)
 	}
 	cut, err = reopenedClaim.SnapshotArtifactCut()
@@ -1157,7 +1157,7 @@ func TestReplicatedApplyMaximumRetryWindowCreatesAndReopens(t *testing.T) {
 		t.Fatalf("validate maximum retry-window storage: %v", err)
 	}
 	reopenedClaim, reopenedIdentity, err := reopened.OpenReplicatedApply(base, bootstrap, options)
-	if err != nil || reopenedIdentity != identity || reopenedClaim.Applied() != 2 {
+	if err != nil || !reopenedIdentity.Equal(identity) || reopenedClaim.Applied() != 2 {
 		t.Fatalf("reopen maximum retry-window apply = %+v, %+v, %v", reopenedClaim, reopenedIdentity, err)
 	}
 	if err := reopenedClaim.Close(); err != nil {
@@ -1178,14 +1178,14 @@ func TestReplicatedApplyActivateValidateAndExactReopen(t *testing.T) {
 		t.Fatalf("OpenReplicatedApply: %v", err)
 	}
 	if identity.Format != ReplicatedApplyFormat || identity.Storage == "" ||
-		identity.ValidationDigest == ([32]byte{}) || identity.Placement != options.Placement ||
+		identity.ValidationDigest == ([32]byte{}) || !identity.Placement.Equal(options.Placement) ||
 		identity.ValidationProfile != uint8(replicatedstate.ValidationDeterministicMutation) ||
 		identity.TxnLimits != options.TxnLimits || identity.MaxSessions != options.MaxSessions ||
 		identity.RetryWindow != options.RetryWindow ||
 		identity.Sidecars != canonicalReplicatedApplySidecarsForLimits(identity.SystemLimits) {
 		t.Fatalf("apply identity = %+v", identity)
 	}
-	if got, err := claim.Identity(); err != nil || got != identity {
+	if got, err := claim.Identity(); err != nil || !got.Equal(identity) {
 		t.Fatalf("claim.Identity = %+v,%v; want %+v", got, err, identity)
 	}
 	core := database.connector.db
@@ -1371,7 +1371,7 @@ func TestReplicatedApplyActivateValidateAndExactReopen(t *testing.T) {
 		t.Fatalf("exact activated open: %v", err)
 	}
 	reopenedClaim, reopenedIdentity, err := reopened.OpenReplicatedApply(base, bootstrap, options)
-	if err != nil || reopenedIdentity != identity {
+	if err != nil || !reopenedIdentity.Equal(identity) {
 		t.Fatalf("reopen claim = %+v,%v; want %+v", reopenedIdentity, err, identity)
 	}
 	if reopenedClaim.Applied() != finalApplied {
@@ -1605,7 +1605,7 @@ func TestReplicatedSQLPlacementValidatorScratchIsConcurrentAndAllocationFree(t *
 	identity := ReplicatedShardStoreIdentity{
 		Binding:        ReplicatedShardStoreBinding{Distribution: "test"},
 		UserTable:      "docs",
-		UserPrimaryKey: "/id",
+		UserPrimaryKeys: []string{"/id"},
 		UserLimits:     ReplicatedShardStoreLimits{MaxKeyBytes: 256},
 	}
 	validator := newReplicatedSQLMutationValidator(
@@ -1704,7 +1704,7 @@ func TestReplicatedApplySettlementAndStrictIdentity(t *testing.T) {
 	}
 
 	settled, got, err := OpenReplicatedShardStoreWithApplyForSettlement(path, base, options)
-	if err != nil || got != identity {
+	if err != nil || !got.Equal(identity) {
 		t.Fatalf("settlement = %+v,%v; want %+v", got, err, identity)
 	}
 	if err := settled.Close(); err != nil {
@@ -1762,7 +1762,7 @@ func TestReplicatedApplySettlementAndStrictIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	var roundTrip ReplicatedApplyIdentity
-	if err := json.Unmarshal(raw, &roundTrip); err != nil || roundTrip != identity {
+	if err := json.Unmarshal(raw, &roundTrip); err != nil || !roundTrip.Equal(identity) {
 		t.Fatalf("identity JSON roundtrip = %+v,%v", roundTrip, err)
 	}
 	var object map[string]json.RawMessage
@@ -1834,7 +1834,7 @@ func TestReplicatedApplyActivationPublicationSettlement(t *testing.T) {
 				return false, errors.New("injected definite catalog failure")
 			},
 		)
-		if claim != nil || identity != (ReplicatedApplyIdentity{}) || err == nil {
+		if claim != nil || !identity.IsZero() || err == nil {
 			t.Fatalf("definite activation = %p,%+v,%v", claim, identity, err)
 		}
 		core := db.connector.db
@@ -1894,14 +1894,14 @@ func TestReplicatedApplyActivationPublicationSettlement(t *testing.T) {
 				return false, durable.ErrCommitOutcomeUnknown
 			},
 		)
-		if claim != nil || identity == (ReplicatedApplyIdentity{}) ||
+		if claim != nil || identity.IsZero() ||
 			!errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 			t.Fatalf("unknown activation = %p,%+v,%v", claim, identity, err)
 		}
 		claim, retried, err := db.OpenReplicatedApply(
 			base, testReplicatedApplyBootstrap(), options,
 		)
-		if err != nil || claim == nil || retried != identity {
+		if err != nil || claim == nil || !retried.Equal(identity) {
 			t.Fatalf("exact retry = %p,%+v,%v; want %+v", claim, retried, err, identity)
 		}
 		if err := claim.Close(); err != nil {
@@ -1932,7 +1932,7 @@ func TestReplicatedApplyTwoStorePublicationFencesFailClosed(t *testing.T) {
 			claim, identity, err := db.OpenReplicatedApply(
 				base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
 			)
-			if claim != nil || identity != (ReplicatedApplyIdentity{}) ||
+			if claim != nil || !identity.IsZero() ||
 				!errors.Is(err, durable.ErrCommitOutcomeUnknown) || !errors.Is(err, fault) {
 				t.Fatalf("faulted two-store activation = %p,%+v,%v", claim, identity, err)
 			}
@@ -1971,7 +1971,7 @@ func TestReplicatedApplySecondAdoptionFailureDetachesAndRecovers(t *testing.T) {
 	claim, identity, err := database.OpenReplicatedApply(
 		base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
 	)
-	if claim != nil || identity != (ReplicatedApplyIdentity{}) || !errors.Is(err, adoptFault) {
+	if claim != nil || !identity.IsZero() || !errors.Is(err, adoptFault) {
 		t.Fatalf("failed adoption = %p,%+v,%v", claim, identity, err)
 	}
 	core.mu.RLock()
@@ -2111,7 +2111,7 @@ func TestReplicatedApplyPreflightAndPreRecoveryFences(t *testing.T) {
 		claim, identity, err := database.OpenReplicatedApply(
 			reserved, testReplicatedApplyBootstrap(), testReplicatedApplyOptions(),
 		)
-		if claim != nil || identity != (ReplicatedApplyIdentity{}) ||
+		if claim != nil || !identity.IsZero() ||
 			!errors.Is(err, ErrReplicatedApplyMismatch) {
 			t.Fatalf("reserved activation = %p,%+v,%v", claim, identity, err)
 		}
@@ -2178,7 +2178,7 @@ func TestReplicatedApplyPreflightAndPreRecoveryFences(t *testing.T) {
 				apply.Placement.MapperVersion++
 			}},
 			{"shard key", func(apply *ReplicatedApplyIdentity, _ *ReplicatedShardStoreIdentity) {
-				apply.Placement.ShardKey += "/other"
+				apply.Placement.ShardKeys = []string{apply.Placement.ShardKeys[0] + "/other"}
 			}},
 			{"placement range", func(apply *ReplicatedApplyIdentity, _ *ReplicatedShardStoreIdentity) {
 				apply.Placement.Range.Start[0] = 1
@@ -2429,7 +2429,7 @@ func TestReplicatedApplyIdentityStrictGrammar(t *testing.T) {
 	}{
 		{"nested_missing", func(values map[string]json.RawMessage) { delete(values, "mapper_version") }},
 		{"profile_format", func(values map[string]json.RawMessage) { values["format"] = []byte("2") }},
-		{"profile_shard_key", func(values map[string]json.RawMessage) { values["shard_key"] = []byte(`"id"`) }},
+		{"profile_shard_key", func(values map[string]json.RawMessage) { values["shard_keys"] = []byte(`["id"]`) }},
 		{"profile_tuple_version", func(values map[string]json.RawMessage) { values["tuple_version"] = []byte("2") }},
 		{"profile_mapper_version", func(values map[string]json.RawMessage) { values["mapper_version"] = []byte("2") }},
 		{"uppercase_start", func(values map[string]json.RawMessage) {
@@ -2818,7 +2818,7 @@ func TestReplicatedApplyProfileDigestGoldenAndBindings(t *testing.T) {
 			},
 		},
 		LogID: [16]byte{21}, UserTable: "docs", UserStorage: "local-storage",
-		UserPrimaryKey: "/id",
+		UserPrimaryKeys: []string{"/id"},
 		UserLimits: ReplicatedShardStoreLimits{
 			MaxKeyBytes: 123, MaxDocumentBytes: 456,
 			MaxBatchDocuments: 7, MaxBatchBytes: 890,
@@ -2834,7 +2834,7 @@ func TestReplicatedApplyProfileDigestGoldenAndBindings(t *testing.T) {
 	}
 	identity.RelationManifestDigest = replicatedRelationManifestDigest(identity)
 	placement := ReplicatedPlacementProfile{
-		Format: ReplicatedPlacementProfileFormat, ShardKey: "/id",
+		Format: ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		Range: distribution.KeyRange{
 			Start: distribution.KeyspacePoint{0x10},
@@ -2842,7 +2842,7 @@ func TestReplicatedApplyProfileDigestGoldenAndBindings(t *testing.T) {
 		},
 	}
 	got := replicatedApplyProfileDigest(identity, placement)
-	const wantDigest = "ca838c6ab9ecf4f0b7115bf7504c973cce9d6b2a666d43d8f4ea39267c9e5fcc"
+	const wantDigest = "9c0c6047eda1fc1595913fe13f53b4712a9b42491015631828933c1f8f5be448"
 	if gotHex := hex.EncodeToString(got[:]); gotHex != wantDigest {
 		t.Fatalf("profile digest = %s, want %s", gotHex, wantDigest)
 	}
@@ -2858,7 +2858,7 @@ func TestReplicatedApplyProfileDigestGoldenAndBindings(t *testing.T) {
 			i.Relations[0].LocalIndexDigest[0]++
 		},
 		func(_ *ReplicatedShardStoreIdentity, p *ReplicatedPlacementProfile) { p.Format++ },
-		func(_ *ReplicatedShardStoreIdentity, p *ReplicatedPlacementProfile) { p.ShardKey += "x" },
+		func(_ *ReplicatedShardStoreIdentity, p *ReplicatedPlacementProfile) { p.ShardKeys = []string{p.ShardKeys[0] + "x"} },
 		func(_ *ReplicatedShardStoreIdentity, p *ReplicatedPlacementProfile) { p.TupleVersion++ },
 		func(_ *ReplicatedShardStoreIdentity, p *ReplicatedPlacementProfile) { p.MapperVersion++ },
 		func(_ *ReplicatedShardStoreIdentity, p *ReplicatedPlacementProfile) { p.Range.Start[7]++ },
@@ -2908,7 +2908,7 @@ func TestReplicatedApplyIdentityJSONGolden(t *testing.T) {
 		RetryWindow: 8,
 		TxnLimits:   durable.TxnLimits{MaxCollections: 6, MaxDocuments: 7, MaxBytes: 8},
 		Placement: ReplicatedPlacementProfile{
-			Format: ReplicatedPlacementProfileFormat, ShardKey: "/id",
+			Format: ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range: distribution.KeyRange{
@@ -2922,7 +2922,7 @@ func TestReplicatedApplyIdentityJSONGolden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const want = `{"format":0,"storage":"storage","capture_storage":"capture","validation_profile":2,"validation_digest":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","system_limits":{"max_key_bytes":49,"max_document_bytes":2048,"max_batch_documents":27,"max_batch_bytes":5151},"capture_limits":{"max_key_bytes":8,"max_document_bytes":4096,"max_batch_documents":1,"max_batch_bytes":4104},"max_sessions":5,"retry_window":8,"txn_max_collections":6,"txn_max_documents":7,"txn_max_bytes":8,"request_ledger_capacity_bytes":0,"request_ledger_cleanup_reserve_bytes":0,"request_ledger_range_start":"0000000000000000000000000000000000000000000000000000000000000000","request_ledger_range_end":"0000000000000000000000000000000000000000000000000000000000000000","request_ledger_range_identity":"0000000000000000000000000000000000000000000000000000000000000000","placement":{"format":0,"shard_key":"/id","tuple_version":1,"mapper_version":1,"range_start":"1000000000000000","range_end":"9000000000000000","range_end_max":false},"sidecars":{"system_recovery_journal_bytes":2097152}}`
+	const want = `{"format":0,"storage":"storage","capture_storage":"capture","validation_profile":2,"validation_digest":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","system_limits":{"max_key_bytes":49,"max_document_bytes":2048,"max_batch_documents":27,"max_batch_bytes":5151},"capture_limits":{"max_key_bytes":8,"max_document_bytes":4096,"max_batch_documents":1,"max_batch_bytes":4104},"max_sessions":5,"retry_window":8,"txn_max_collections":6,"txn_max_documents":7,"txn_max_bytes":8,"request_ledger_capacity_bytes":0,"request_ledger_cleanup_reserve_bytes":0,"request_ledger_range_start":"0000000000000000000000000000000000000000000000000000000000000000","request_ledger_range_end":"0000000000000000000000000000000000000000000000000000000000000000","request_ledger_range_identity":"0000000000000000000000000000000000000000000000000000000000000000","placement":{"format":0,"shard_keys":["/id"],"tuple_version":1,"mapper_version":1,"range_start":"1000000000000000","range_end":"9000000000000000","range_end_max":false},"sidecars":{"system_recovery_journal_bytes":2097152}}`
 	if string(encoded) != want {
 		t.Fatalf("identity JSON = %s, want %s", encoded, want)
 	}
@@ -2931,7 +2931,7 @@ func TestReplicatedApplyIdentityJSONGolden(t *testing.T) {
 		t.Fatalf("catalog meta JSON = %s,%v, want %s", metaEncoded, err, want)
 	}
 	var decoded ReplicatedApplyIdentity
-	if err := json.Unmarshal(encoded, &decoded); err != nil || decoded != identity {
+	if err := json.Unmarshal(encoded, &decoded); err != nil || !decoded.Equal(identity) {
 		t.Fatalf("identity round trip = %+v,%v", decoded, err)
 	}
 	maximum := identity
@@ -2941,7 +2941,7 @@ func TestReplicatedApplyIdentityJSONGolden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(maximumEncoded, &decoded); err != nil || decoded != maximum {
+	if err := json.Unmarshal(maximumEncoded, &decoded); err != nil || !decoded.Equal(maximum) {
 		t.Fatalf("maximum retry-window round trip = %+v,%v", decoded, err)
 	}
 	invalidMaximum := bytes.Replace(
@@ -3049,7 +3049,7 @@ func TestReplicatedApplyCaptureTargetCommitsAndRecoversWithCheckpointGroup(t *te
 	claim, reopenedIdentity, err := database.OpenReplicatedApply(
 		base, testReplicatedApplyBootstrap(), options,
 	)
-	if err != nil || reopenedIdentity != identity {
+	if err != nil || !reopenedIdentity.Equal(identity) {
 		t.Fatalf("header-only reopen identity=%+v err=%v", reopenedIdentity, err)
 	}
 	capture, err = claim.BeginRangeSplitCapture(partitioner)
@@ -3082,7 +3082,7 @@ func TestReplicatedApplyCaptureTargetCommitsAndRecoversWithCheckpointGroup(t *te
 	reopenedClaim, reopenedIdentity, err := reopened.OpenReplicatedApply(
 		base, testReplicatedApplyBootstrap(), options,
 	)
-	if err != nil || reopenedIdentity != identity {
+	if err != nil || !reopenedIdentity.Equal(identity) {
 		t.Fatalf("reopen identity=%+v err=%v", reopenedIdentity, err)
 	}
 	defer reopenedClaim.Close()
@@ -3200,7 +3200,7 @@ func TestReplicatedApplyTransactionByteFloorIsMandatoryAndExact(t *testing.T) {
 	base := ReplicatedShardStoreIdentity{
 		Format: ReplicatedShardStoreFormat, Binding: binding, LogID: local.LogID,
 		UserTable: "docs", UserStorage: table.meta.Storage,
-		UserPrimaryKey: table.meta.PrimaryKey,
+		UserPrimaryKeys: []string{table.meta.PrimaryKey},
 		UserLimits: ReplicatedShardStoreLimits{
 			MaxKeyBytes:       table.collection.MaxKeyBytes(),
 			MaxDocumentBytes:  table.collection.MaxDocumentBytes(),
@@ -3280,7 +3280,7 @@ func TestReplicatedApplyPlacementOptionsFailClosed(t *testing.T) {
 	}{
 		{"zero", func(p *ReplicatedPlacementProfile) { *p = ReplicatedPlacementProfile{} }},
 		{"format", func(p *ReplicatedPlacementProfile) { p.Format++ }},
-		{"shard key", func(p *ReplicatedPlacementProfile) { p.ShardKey += "x" }},
+		{"shard key", func(p *ReplicatedPlacementProfile) { p.ShardKeys = []string{p.ShardKeys[0] + "x"} }},
 		{"tuple version", func(p *ReplicatedPlacementProfile) { p.TupleVersion++ }},
 		{"mapper version", func(p *ReplicatedPlacementProfile) { p.MapperVersion++ }},
 		{"empty range", func(p *ReplicatedPlacementProfile) {

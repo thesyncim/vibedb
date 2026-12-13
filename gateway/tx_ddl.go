@@ -50,7 +50,7 @@ type deferredClusterWrite struct {
 
 type ephemeralClusterTable struct {
 	name              string
-	primaryKey        string
+	primaryKeys       []string
 	createSQL         string
 	info              driver.TableInfo
 	constraints       *driver.ClusterTableConstraints
@@ -67,7 +67,7 @@ func (e *ephemeralClusterTable) clone() *ephemeralClusterTable {
 	}
 	out := &ephemeralClusterTable{
 		name:        e.name,
-		primaryKey:  e.primaryKey,
+		primaryKeys: slices.Clone(e.primaryKeys),
 		createSQL:   e.createSQL,
 		info:        cloneTableInfo(e.info),
 		constraints: e.constraints,
@@ -95,11 +95,12 @@ func (e *ephemeralClusterTable) clone() *ephemeralClusterTable {
 
 func cloneTableInfo(in driver.TableInfo) driver.TableInfo {
 	out := driver.TableInfo{
-		Name:       in.Name,
-		PrimaryKey: in.PrimaryKey,
-		Columns:    slices.Clone(in.Columns),
-		Checks:     slices.Clone(in.Checks),
-		CheckNames: slices.Clone(in.CheckNames),
+		Name:        in.Name,
+		PrimaryKey:  in.PrimaryKey,
+		PrimaryKeys: slices.Clone(in.PrimaryKeys),
+		Columns:     slices.Clone(in.Columns),
+		Checks:      slices.Clone(in.Checks),
+		CheckNames:  slices.Clone(in.CheckNames),
 	}
 	if len(in.Indexes) > 0 {
 		out.Indexes = make([]driver.IndexInfo, len(in.Indexes))
@@ -437,10 +438,14 @@ func (s *postgresSession) ensureTxDDLState() *sessionDDLState {
 					info, ok := snap.declaredTableInfo(pl.Table)
 					if !ok {
 						pk := "/id"
+						var pks []string
 						if len(pl.Columns) > 0 && pl.Columns[0] != "" {
 							pk = pl.Columns[0]
+							pks = slices.Clone(pl.Columns)
+						} else {
+							pks = []string{pk}
 						}
-						info = driver.TableInfo{Name: pl.Table, PrimaryKey: pk}
+						info = driver.TableInfo{Name: pl.Table, PrimaryKey: pk, PrimaryKeys: pks}
 					}
 					st.shadowTables[pl.Table] = info
 					st.baseTableExisted[pl.Table] = true
@@ -562,13 +567,20 @@ func buildShadowTableInfoAndConstraints(
 	if err != nil {
 		return driver.TableInfo{}, nil, nil, err
 	}
+	pkPtrs := make([]string, 0, len(ct.PrimaryKey))
+	for _, p := range ct.PrimaryKey {
+		if p != nil {
+			pkPtrs = append(pkPtrs, string(p.AppendPointer(nil)))
+		}
+	}
 	pkPtr := ""
-	if len(ct.PrimaryKey) == 1 && ct.PrimaryKey[0] != nil {
-		pkPtr = string(ct.PrimaryKey[0].AppendPointer(nil))
+	if len(pkPtrs) > 0 {
+		pkPtr = pkPtrs[0]
 	}
 	info := driver.TableInfo{
-		Name:       strings.Clone(ct.Table),
-		PrimaryKey: pkPtr,
+		Name:        strings.Clone(ct.Table),
+		PrimaryKey:  pkPtr,
+		PrimaryKeys: pkPtrs,
 	}
 	var checkNames []string
 	addCheck := func(name, sqlText string) {
@@ -803,7 +815,7 @@ func (s *postgresSession) stageClusterCreateTable(
 	work.createdTables[name] = true
 	work.newTables[name] = &ephemeralClusterTable{
 		name:              name,
-		primaryKey:        info.PrimaryKey,
+		primaryKeys:       tableInfoPrimaryKeys(info),
 		createSQL:         canonicalSQL,
 		info:              cloneTableInfo(info),
 		constraints:       constraints,
@@ -819,6 +831,16 @@ func (s *postgresSession) stageClusterCreateTable(
 	return driver.Result{}, nil
 }
 
+func tableInfoPrimaryKeys(info driver.TableInfo) []string {
+	if len(info.PrimaryKeys) > 0 {
+		return slices.Clone(info.PrimaryKeys)
+	}
+	if info.PrimaryKey != "" {
+		return []string{info.PrimaryKey}
+	}
+	return nil
+}
+
 func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.CreateTableStmt) error {
 	if create == nil {
 		return nil
@@ -830,10 +852,19 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 		}
 	}
 	selfUniqueSets := make([][]string, 0, 1+len(create.UniqueConstraints))
-	var selfPKPtr string
-	if len(create.PrimaryKey) == 1 && create.PrimaryKey[0] != nil {
-		selfPKPtr = string(create.PrimaryKey[0].AppendPointer(nil))
-		selfUniqueSets = append(selfUniqueSets, []string{selfPKPtr})
+	var selfPKPtrs []string
+	if len(create.PrimaryKey) > 0 {
+		selfPKPtrs = make([]string, 0, len(create.PrimaryKey))
+		for _, p := range create.PrimaryKey {
+			if p != nil {
+				selfPKPtrs = append(selfPKPtrs, string(p.AppendPointer(nil)))
+			}
+		}
+		if len(selfPKPtrs) == len(create.PrimaryKey) {
+			selfUniqueSets = append(selfUniqueSets, selfPKPtrs)
+		} else {
+			selfPKPtrs = nil
+		}
 	}
 	for i := range create.Columns {
 		if create.Columns[i].Unique && create.Columns[i].Path != nil {
@@ -871,10 +902,10 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 		if strings.EqualFold(refTable, create.Table) {
 			targetPtrs := refPtrs
 			if len(targetPtrs) == 0 {
-				if selfPKPtr == "" || len(childPtrs) != 1 {
+				if len(selfPKPtrs) == 0 || len(childPtrs) != len(selfPKPtrs) {
 					return fmt.Errorf("%w: referenced table %q has no matching primary key", driver.ErrInvalidForeignKey, refTable)
 				}
-				targetPtrs = []string{selfPKPtr}
+				targetPtrs = selfPKPtrs
 			}
 			for _, uq := range selfUniqueSets {
 				if matchPointerSets(uq, targetPtrs) {
@@ -888,15 +919,16 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 		if !hasParent {
 			return nil
 		}
+		parentPKs := tableInfoPrimaryKeys(parentInfo)
 		targetPtrs := refPtrs
 		if len(targetPtrs) == 0 {
-			if len(childPtrs) != 1 || parentInfo.PrimaryKey == "" {
-				return fmt.Errorf("%w: composite FOREIGN KEY referencing table %q must specify referenced columns",
-					driver.ErrInvalidForeignKey, refTable)
+			if len(parentPKs) == 0 || len(childPtrs) != len(parentPKs) {
+				return fmt.Errorf("%w: number of referencing (%d) and referenced (%d) columns do not match for table %q",
+					driver.ErrInvalidForeignKey, len(childPtrs), len(parentPKs), refTable)
 			}
-			targetPtrs = []string{parentInfo.PrimaryKey}
+			targetPtrs = parentPKs
 		}
-		if len(targetPtrs) == 1 && targetPtrs[0] == parentInfo.PrimaryKey {
+		if len(parentPKs) > 0 && matchPointerSets(parentPKs, targetPtrs) {
 			return nil
 		}
 		for _, idx := range work.shadowIndexes[refTable] {
@@ -1035,9 +1067,13 @@ func (s *postgresSession) stageClusterAlterTable(
 		return driver.Result{}, fmt.Errorf("gateway: parse shadow declaration for %q: %w", table, err)
 	}
 	ct := createdStmt.CreateTable
-	pkPath := tblInfo.PrimaryKey
-	if pkPath == "" && len(ct.PrimaryKey) == 1 && ct.PrimaryKey[0] != nil {
-		pkPath = string(ct.PrimaryKey[0].AppendPointer(nil))
+	pkPaths := tableInfoPrimaryKeys(tblInfo)
+	if len(pkPaths) == 0 && len(ct.PrimaryKey) > 0 {
+		for _, p := range ct.PrimaryKey {
+			if p != nil {
+				pkPaths = append(pkPaths, string(p.AppendPointer(nil)))
+			}
+		}
 	}
 	findCol := func(ptr string) int {
 		for j := range ct.Columns {
@@ -1062,7 +1098,7 @@ func (s *postgresSession) stageClusterAlterTable(
 	case sqlast.AlterDropColumn:
 		ptr := string(alt.Column.Path.AppendPointer(nil))
 		colName := strings.TrimPrefix(ptr, "/")
-		if ptr == pkPath {
+		if slices.Contains(pkPaths, ptr) {
 			return driver.Result{}, fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", driver.ErrDependentObjects, ptr)
 		}
 		idx := findCol(ptr)
@@ -1093,7 +1129,7 @@ func (s *postgresSession) stageClusterAlterTable(
 
 	case sqlast.AlterDropNotNull:
 		ptr := string(alt.Column.Path.AppendPointer(nil))
-		if ptr == pkPath {
+		if slices.Contains(pkPaths, ptr) {
 			return driver.Result{}, fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", driver.ErrInvalidTableDefinition, ptr)
 		}
 		idx := findCol(ptr)
@@ -1114,7 +1150,7 @@ func (s *postgresSession) stageClusterAlterTable(
 		oldKind := col.Type &^ sqlast.TypeNull
 		newKind := alt.Column.Type &^ sqlast.TypeNull
 		usingSQL := strings.TrimSpace(alt.UsingSQL)
-		if ptr == pkPath && (oldKind != newKind || usingSQL != "") {
+		if slices.Contains(pkPaths, ptr) && (oldKind != newKind || usingSQL != "") {
 			return driver.Result{}, sqlast.NewFeatureNotSupportedError(text, alt.Pos,
 				fmt.Sprintf("ALTER TABLE cannot change data type of primary key column %q on a cluster table", colName))
 		}
@@ -1232,7 +1268,7 @@ func (s *postgresSession) stageClusterAlterTable(
 		oldCol := strings.TrimPrefix(oldPtr, "/")
 		newCol := alt.NewName
 		newPtr := "/" + newCol
-		if oldPtr == pkPath {
+		if slices.Contains(pkPaths, oldPtr) {
 			return driver.Result{}, sqlast.NewFeatureNotSupportedError(text, alt.Pos,
 				fmt.Sprintf("ALTER TABLE cannot rename primary key column %q on a cluster table", oldCol))
 		}
@@ -1323,8 +1359,17 @@ func (s *postgresSession) stageClusterAlterTable(
 
 	// If table was created inside this tx, validate existing ephemeral rows against new constraints.
 	if nt := work.newTables[table]; nt != nil {
+		backfillDefault := alt.Action == sqlast.AlterAddColumn && alt.Column.HasDefault && constraints.HasDefaults()
 		for _, k := range nt.order {
 			doc := nt.rows[k]
+			if backfillDefault {
+				updated, err := constraints.ApplyDefaults(doc, defaultClusterEphemeralDocBytes)
+				if err != nil {
+					return driver.Result{}, err
+				}
+				doc = updated
+				nt.rows[k] = doc
+			}
 			if constraints.HasSchema() {
 				if err := constraints.ValidateSchema(doc, defaultClusterEphemeralDocBytes); err != nil {
 					return driver.Result{}, err
@@ -1361,13 +1406,33 @@ func synthesizeCreateTableSQLFromInfo(info driver.TableInfo) string {
 	b.WriteString("CREATE TABLE ")
 	b.WriteString(quoteSQLIdentifier(info.Name))
 	b.WriteString(" (")
+	pkPaths := tableInfoPrimaryKeys(info)
 	if len(info.Columns) == 0 {
-		pk := strings.TrimPrefix(info.PrimaryKey, "/")
-		if pk == "" {
-			pk = "id"
+		if len(pkPaths) == 0 {
+			pkPaths = []string{"/id"}
 		}
-		b.WriteString(quoteSQLIdentifier(pk))
-		b.WriteString(" TEXT PRIMARY KEY")
+		for i, p := range pkPaths {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(quoteSQLIdentifier(strings.TrimPrefix(p, "/")))
+			b.WriteString(" TEXT")
+			if len(pkPaths) == 1 {
+				b.WriteString(" PRIMARY KEY")
+			} else {
+				b.WriteString(" NOT NULL")
+			}
+		}
+		if len(pkPaths) > 1 {
+			b.WriteString(", PRIMARY KEY (")
+			for i, p := range pkPaths {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(quoteSQLIdentifier(strings.TrimPrefix(p, "/")))
+			}
+			b.WriteByte(')')
+		}
 	} else {
 		for i, col := range info.Columns {
 			if i > 0 {
@@ -1377,11 +1442,21 @@ func synthesizeCreateTableSQLFromInfo(info driver.TableInfo) string {
 			b.WriteString(quoteSQLIdentifier(colName))
 			b.WriteByte(' ')
 			b.WriteString(columnSQLTypeFromInfo(col))
-			if col.Path == info.PrimaryKey {
+			if len(pkPaths) == 1 && col.Path == pkPaths[0] {
 				b.WriteString(" PRIMARY KEY")
-			} else if col.Required {
+			} else if col.Required || slices.Contains(pkPaths, col.Path) {
 				b.WriteString(" NOT NULL")
 			}
+		}
+		if len(pkPaths) > 1 {
+			b.WriteString(", PRIMARY KEY (")
+			for i, p := range pkPaths {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(quoteSQLIdentifier(strings.TrimPrefix(p, "/")))
+			}
+			b.WriteByte(')')
 		}
 	}
 	b.WriteByte(')')
@@ -1567,7 +1642,7 @@ func (s *postgresSession) stageClusterTruncate(
 			info := work.shadowTables[tbl]
 			work.alteredOverlays[tbl] = &ephemeralClusterTable{
 				name:        tbl,
-				primaryKey:  info.PrimaryKey,
+				primaryKeys: tableInfoPrimaryKeys(info),
 				info:        cloneTableInfo(info),
 				constraints: work.shadowConstraints[tbl],
 				rows:        make(map[string][]byte),
@@ -2048,11 +2123,11 @@ func (s *postgresSession) queryTxDDLLocalInto(
 			return err
 		}
 		ov := s.txDDL.alteredOverlays[name]
-		pkPtr := s.txDDL.shadowTables[name].PrimaryKey
+		pkPtrs := tableInfoPrimaryKeys(s.txDDL.shadowTables[name])
 		for i, doc := range committedDocs {
 			pk := strconv.Itoa(i)
-			if pkPtr != "" {
-				if _, extracted, pkErr := extractDistributedPrimaryKey(doc, pkPtr); pkErr == nil {
+			if len(pkPtrs) > 0 {
+				if _, _, extracted, pkErr := extractDistributedPrimaryTuple(doc, pkPtrs); pkErr == nil {
 					pk = extracted
 				}
 			}
@@ -2187,7 +2262,7 @@ func (s *postgresSession) execTxDDLWrite(
 			info := s.txDDL.shadowTables[table]
 			target = &ephemeralClusterTable{
 				name:        table,
-				primaryKey:  info.PrimaryKey,
+				primaryKeys: tableInfoPrimaryKeys(info),
 				info:        cloneTableInfo(info),
 				constraints: s.txDDL.shadowConstraints[table],
 				rows:        make(map[string][]byte),
@@ -2337,7 +2412,7 @@ func (s *postgresSession) execEphemeralInsert(
 		if len(stage.rows) >= maxClusterTxEphemeralRows {
 			return nil, fmt.Errorf("%w: ephemeral table %q exceeds %d rows", driver.ErrTransactionTooLarge, target.name, maxClusterTxEphemeralRows)
 		}
-		_, pk, pkErr := extractDistributedPrimaryKey(doc, stage.primaryKey)
+		_, _, pk, pkErr := extractDistributedPrimaryTuple(doc, stage.primaryKeys)
 		if pkErr != nil {
 			return nil, pkErr
 		}
@@ -2405,7 +2480,7 @@ func (s *postgresSession) execEphemeralUpdate(
 			return nil, err
 		}
 		for _, doc := range committedDocs {
-			_, pk, pkErr := extractDistributedPrimaryKey(doc, target.primaryKey)
+			_, _, pk, pkErr := extractDistributedPrimaryTuple(doc, target.primaryKeys)
 			if pkErr != nil {
 				continue
 			}
@@ -2470,7 +2545,7 @@ func (s *postgresSession) execEphemeralUpdate(
 		if cErr != nil {
 			return nil, cErr
 		}
-		_, newPK, pkErr := extractDistributedPrimaryKey(newDoc, stage.primaryKey)
+		_, _, newPK, pkErr := extractDistributedPrimaryTuple(newDoc, stage.primaryKeys)
 		if pkErr != nil {
 			return nil, pkErr
 		}
@@ -2533,7 +2608,7 @@ func (s *postgresSession) execEphemeralDelete(
 			return nil, err
 		}
 		for _, doc := range committedDocs {
-			_, pk, pkErr := extractDistributedPrimaryKey(doc, target.primaryKey)
+			_, _, pk, pkErr := extractDistributedPrimaryTuple(doc, target.primaryKeys)
 			if pkErr != nil {
 				continue
 			}

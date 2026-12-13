@@ -148,7 +148,7 @@ func newSequentialSchemaFixture(t *testing.T) *sequentialSchemaFixture {
 		TxnLimits:   limits,
 		Placement: sqldriver.ReplicatedPlacementProfile{
 			Format:        sqldriver.ReplicatedPlacementProfileFormat,
-			ShardKey:      "/id",
+			ShardKeys:     []string{"/id"},
 			TupleVersion:  distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion,
 			Range:         distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
@@ -381,7 +381,7 @@ func newSequentialSchemaFixture(t *testing.T) *sequentialSchemaFixture {
 	profile := gateway.ReplicatedTableProfile{
 		Table:               tableName,
 		Relation:            1,
-		PrimaryKey:          f.replicas[0].base.UserPrimaryKey,
+		PrimaryKeys:         f.replicas[0].base.UserPrimaryKeys,
 		SchemaGeneration:    1,
 		LogicalSchemaDigest: logicalDigest,
 		MaxKeyBytes:         uint16(f.replicas[0].base.UserLimits.MaxKeyBytes),
@@ -1123,7 +1123,7 @@ func (rep *sequentialSchemaReplica) Activate(ctx context.Context, request schema
 		return err
 	}
 	nextApply, gotApplyID, err := nextDB.OpenReplicatedApply(targetBase, rep.bootstrap, rep.applyOpts)
-	if err != nil || gotApplyID != targetApply {
+	if err != nil || !gotApplyID.Equal(targetApply) {
 		_ = nextDB.Close()
 		return errors.Join(err, schemainstall.ErrOutcomeUnknown)
 	}

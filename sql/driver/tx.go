@@ -67,6 +67,7 @@ type txTable struct {
 	pointDocument      []byte
 	pointFound         bool
 	primaryKey         string
+	primaryKeys        []string
 	primary            vibejson.CompiledPointer
 	schema             *store.Schema
 	uniqueIndexes      []indexMeta
@@ -358,6 +359,7 @@ func resetTableState(
 		name:             name,
 		incarnation:      layout.incarnation,
 		primaryKey:       layout.primaryKey,
+		primaryKeys:      layout.primaryKeys,
 		primary:          layout.primary,
 		schema:           layout.schema,
 		uniqueIndexes:    layout.uniqueIndexes,
@@ -399,6 +401,7 @@ func (t *tx) tableLayoutAtBegin(
 		return transactionTableLayout{
 			incarnation:   state.incarnation,
 			primaryKey:    state.primaryKey,
+			primaryKeys:   state.primaryKeys,
 			primary:       state.primary,
 			schema:        state.schema,
 			uniqueIndexes: state.uniqueIndexes,
@@ -1079,20 +1082,20 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 			ErrTableNotFound, tableName)
 	}
 	if state.snapshot != nil && !state.truncated {
-		if state.incarnation.isColumnar() {
-			if len(state.pending) == 0 {
-				return query.FromFileColumnar(state.snapshot, state.incarnation.columnarSchema), nil
-			}
-			if err := materializeColumnarOverlayInto(&state.emptyDocs, state); err != nil {
-				return query.Source{}, err
-			}
-			return query.FromSegment(&state.emptyDocs), nil
-		}
 		if state.readCut != nil && !state.readCut.FullOwnership() {
 			if len(state.pending) == 0 {
 				return query.FromFileFiltered(state.snapshot, &state.filterSource), nil
 			}
 			if err := materializeFilteredOverlayInto(&state.emptyDocs, state); err != nil {
+				return query.Source{}, err
+			}
+			return query.FromSegment(&state.emptyDocs), nil
+		}
+		if state.incarnation.isColumnar() {
+			if len(state.pending) == 0 {
+				return query.FromFileColumnar(state.snapshot, state.incarnation.columnarSchema), nil
+			}
+			if err := materializeColumnarOverlayInto(&state.emptyDocs, state); err != nil {
 				return query.Source{}, err
 			}
 			return query.FromSegment(&state.emptyDocs), nil
@@ -2030,10 +2033,17 @@ func (t *tx) stageInsertSelect(
 		keyStart := len(c.insertKeyRaw)
 		var key string
 		var keyCharge int64
-		c.insertKeyRaw, key, keyCharge, err = appendDocumentKeyBudgeted(
-			c.insertKeyRaw, document, state.primaryKey,
-			state.primary, state.limits.MaxKeyBytes, &intermediate,
-		)
+		if state.incarnation != nil && len(state.incarnation.primaries) > 1 {
+			c.insertKeyRaw, key, keyCharge, err = appendTableDocumentKeyBudgeted(
+				c.insertKeyRaw, document, state.incarnation,
+				state.limits.MaxKeyBytes, &intermediate,
+			)
+		} else {
+			c.insertKeyRaw, key, keyCharge, err = appendDocumentKeyBudgeted(
+				c.insertKeyRaw, document, state.primaryKey,
+				state.primary, state.limits.MaxKeyBytes, &intermediate,
+			)
+		}
 		if err != nil {
 			c.pointRaw = scratch
 			return dst, err

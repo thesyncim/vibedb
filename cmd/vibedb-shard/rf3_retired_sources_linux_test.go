@@ -108,7 +108,7 @@ func TestRF3RetiredFirstGroupPreservesSurvivorLogIdentity(t *testing.T) {
 		survivor := &recovered.groups[0]
 		descriptor, err := survivor.nodeLog.Descriptor()
 		if err != nil || descriptor != descriptors[1] || !survivor.base.Equal(set.groups[1].base) ||
-			survivor.applyIdentity != set.groups[1].applyIdentity || survivor.manifest.SQL.Path != manifest.Groups[1].SQL.Path {
+			!survivor.applyIdentity.Equal(set.groups[1].applyIdentity) || survivor.manifest.SQL.Path != manifest.Groups[1].SQL.Path {
 			t.Fatalf("restart %d renumbered or rebound survivor: descriptor=%+v want=%+v err=%v", restart, descriptor, descriptors[1], err)
 		}
 		runtime, err := survivor.adoptRuntime()

@@ -203,9 +203,10 @@ func TestRoutePopulatesReplicatedPrimaryKeyCandidate(t *testing.T) {
 	}
 	if request.PrimaryKeyRead.Relation != profile.Relation ||
 		request.PrimaryKeyRead.MaxDocumentBytes != profile.MaxDocumentBytes ||
-		string(request.PrimaryKeyRead.PrimaryPath) != profile.PrimaryKey {
-		t.Fatalf("PrimaryKeyRead metadata = %+v, want relation=%d max_document_bytes=%d path=%q",
-			request.PrimaryKeyRead, profile.Relation, profile.MaxDocumentBytes, profile.PrimaryKey)
+		len(request.PrimaryKeyRead.PrimaryPaths) != len(profile.PrimaryKeys) ||
+		string(request.PrimaryKeyRead.PrimaryPaths[0]) != profile.PrimaryKeys[0] {
+		t.Fatalf("PrimaryKeyRead metadata = %+v, want relation=%d max_document_bytes=%d paths=%q",
+			request.PrimaryKeyRead, profile.Relation, profile.MaxDocumentBytes, profile.PrimaryKeys)
 	}
 	wantKey, ok := appendReplicatedSQLScalarKey(nil, distribution.NewString("a"))
 	if !ok || len(request.PrimaryKeyRead.Keys) != 1 ||
@@ -236,7 +237,7 @@ func TestRouteLeavesReplicatedPrimaryKeyCandidateAbsentWhenNotExact(t *testing.T
 			if len(pl.calls) != 1 {
 				t.Fatalf("calls = %d, want 1", len(pl.calls))
 			}
-			if len(pl.calls[0].req.PrimaryKeyRead.PrimaryPath) != 0 ||
+			if len(pl.calls[0].req.PrimaryKeyRead.PrimaryPaths) != 0 ||
 				len(pl.calls[0].req.PrimaryKeyRead.Keys) != 0 {
 				t.Fatalf("PrimaryKeyRead = %+v, want absent", pl.calls[0].req.PrimaryKeyRead)
 			}

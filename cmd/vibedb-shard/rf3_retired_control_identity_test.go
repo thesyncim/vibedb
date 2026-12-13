@@ -33,7 +33,7 @@ func rf3RetiredManifestFixture(t *testing.T, count int) (rf3Manifest, []replicaa
 		base, err := sqldriver.NewReplicatedChildShardStoreIdentity(sqldriver.ShardStoreIdentity{
 			Distribution: intent.Distribution, Shard: intent.Shard, AllocationGeneration: intent.AllocationGeneration,
 			LogID: [16]byte{byte(index + 1)},
-		}, binding, "docs", strings.Repeat("a", 64), "/id", sqldriver.ReplicatedShardStoreLimits{
+		}, binding, "docs", strings.Repeat("a", 64), []string{"/id"}, sqldriver.ReplicatedShardStoreLimits{
 			MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20, MaxBatchDocuments: replicatedstate.MaxDistinctMutations,
 			MaxBatchBytes: replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*replication.MaxMutationKeyBytes,
 		})

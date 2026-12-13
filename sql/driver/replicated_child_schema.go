@@ -2,6 +2,7 @@ package driver
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
@@ -22,20 +23,20 @@ func ValidateReplicatedChildSchema(expected ReplicatedShardStoreIdentity, create
 	if validateReplicatedShardStoreIdentity(expected) != nil || !replicatedBundleProvisioningMatches(expected, globals) {
 		return ErrReplicatedShardStoreProfile
 	}
-	return validateReplicatedChildSchemaDefinition(expected.UserTable, expected.UserPrimaryKey,
+	return validateReplicatedChildSchemaDefinition(expected.UserTable, expected.UserPrimaryKeys,
 		createTable, statements, globals, &expected.Relations[0])
 }
 
 // ValidateReplicatedChildSchemaDefinition checks an initial schema before any
 // filesystem effects. It grants no retained identity or topology authority;
 // child preparation must additionally call ValidateReplicatedChildSchema.
-func ValidateReplicatedChildSchemaDefinition(table, primaryKey, createTable string,
+func ValidateReplicatedChildSchemaDefinition(table string, primaryKeys []string, createTable string,
 	statements []string, globals []ReplicatedGlobalIndexRelation,
 ) error {
-	return validateReplicatedChildSchemaDefinition(table, primaryKey, createTable, statements, globals, nil)
+	return validateReplicatedChildSchemaDefinition(table, primaryKeys, createTable, statements, globals, nil)
 }
 
-func validateReplicatedChildSchemaDefinition(table, primaryKey, createTable string,
+func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string, createTable string,
 	statements []string, globals []ReplicatedGlobalIndexRelation, expected *ReplicatedShardRelationIdentity,
 ) error {
 	fail := func() error {
@@ -69,7 +70,7 @@ func validateReplicatedChildSchemaDefinition(table, primaryKey, createTable stri
 		}
 	}
 	base, err := vibesql.ParseStatement(createTable)
-	if err != nil || !replicatedChildTableMatches(base, table, primaryKey) {
+	if err != nil || !replicatedChildTableMatches(base, table, primaryKeys) {
 		return fail()
 	}
 	if err := ValidateClusterSchemaStatement(createTable, base, ClusterSchemaProvisioning); err != nil {
@@ -89,10 +90,16 @@ func validateReplicatedChildSchemaDefinition(table, primaryKey, createTable stri
 	}
 	definition, err := prepared.LowerTable()
 	prepared.Release()
-	if err != nil || validatePrimarySchema(primaryKey, definition.Schema) != nil {
+	if err != nil {
 		return fail()
 	}
-	if expected != nil && replicatedSchemaDigest(schemaMetaFrom(definition.Schema)) != expected.SchemaDigest {
+	for _, pk := range primaryKeys {
+		if validatePrimarySchema(pk, definition.Schema) != nil {
+			return fail()
+		}
+	}
+	if expected != nil && (replicatedSchemaDigest(schemaMetaFrom(definition.Schema)) != expected.SchemaDigest ||
+		(strings.EqualFold(base.CreateTable.AccessMethod, "columnar") != expected.Columnar)) {
 		return fail()
 	}
 	created := make([]bool, len(globals))
@@ -110,7 +117,7 @@ func validateReplicatedChildSchemaDefinition(table, primaryKey, createTable stri
 				if statement.CreateTable.Table != global.Table {
 					continue
 				}
-				if created[i] || len(statement.CreateTable.Columns) != 0 || !replicatedChildTableMatches(statement, global.Table, "/key") {
+				if created[i] || len(statement.CreateTable.Columns) != 0 || !replicatedChildTableMatches(statement, global.Table, []string{"/key"}) {
 					return fail()
 				}
 				created[i], found = true, true
@@ -156,11 +163,18 @@ func validateReplicatedChildSchemaDefinition(table, primaryKey, createTable stri
 	return nil
 }
 
-func replicatedChildTableMatches(statement *vibesql.Statement, table, primaryKey string) bool {
+func replicatedChildTableMatches(statement *vibesql.Statement, table string, primaryKeys []string) bool {
 	if statement == nil || statement.CreateTable == nil {
 		return false
 	}
 	definition := statement.CreateTable
-	return definition.Table == table && !definition.IfNotExists &&
-		len(definition.PrimaryKey) == 1 && string(definition.PrimaryKey[0].AppendPointer(nil)) == primaryKey
+	if definition.Table != table || definition.IfNotExists || len(definition.PrimaryKey) != len(primaryKeys) || len(primaryKeys) == 0 {
+		return false
+	}
+	for i, pk := range primaryKeys {
+		if definition.PrimaryKey[i] == nil || string(definition.PrimaryKey[i].AppendPointer(nil)) != pk {
+			return false
+		}
+	}
+	return true
 }

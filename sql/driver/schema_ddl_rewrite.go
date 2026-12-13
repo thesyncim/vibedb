@@ -225,6 +225,102 @@ func RewriteJSONDocumentDropColumn(document []byte, dropKey string, maxBytes int
 	return out, nil
 }
 
+// evalClusterAddedColumnDefault evaluates the constant DEFAULT expression of an
+// ALTER TABLE ... ADD COLUMN ... DEFAULT clause to canonical JSON bytes.
+func evalClusterAddedColumnDefault(column *sqlast.ColumnDef, maxBytes int) ([]byte, error) {
+	if column == nil || !column.HasDefault {
+		return nil, nil
+	}
+	defaultSQL := strings.TrimSpace(column.DefaultSQL)
+	if defaultSQL == "" {
+		return nil, fmt.Errorf("%w: empty column DEFAULT on ALTER TABLE ADD COLUMN", ErrInvalidTableDefinition)
+	}
+	if err := ValidateAlterTypeDefaultCompatibility(defaultSQL, column.Type); err != nil {
+		return nil, err
+	}
+	if staticVal, ok := parseStaticDefaultLiteralJSON(defaultSQL); ok {
+		return staticVal, nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = 64 * 1024
+	}
+	return evalDefaultExpressionJSON(defaultSQL, maxBytes, nil)
+}
+
+// RewriteJSONDocumentAddDefaultColumn injects top-level key colKey with raw
+// JSON value defaultJSON into document if colKey is absent. Existing members
+// and exact scalar representations are preserved verbatim.
+func RewriteJSONDocumentAddDefaultColumn(document []byte, colKey string, defaultJSON []byte, maxBytes int) ([]byte, error) {
+	if colKey == "" || len(defaultJSON) == 0 {
+		return append([]byte(nil), document...), nil
+	}
+	parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
+	if err != nil {
+		return nil, fmt.Errorf("vibedb: ADD COLUMN DEFAULT requires an object document: %w", err)
+	}
+	root := parsed.Node()
+	iter, ok := root.ObjectIter()
+	if !ok {
+		return nil, errors.New("vibedb: ADD COLUMN DEFAULT requires an object document")
+	}
+	var keyScratch [64]byte
+	keyText := keyScratch[:0]
+	memberCount := 0
+	for {
+		key, _, ok := iter.NextRaw()
+		if !ok {
+			break
+		}
+		memberCount++
+		var keyBytes []byte
+		if raw, clean := key.StringBytes(); clean {
+			keyBytes = raw
+		} else {
+			var textErr error
+			keyText, _, textErr = key.AppendText(keyText[:0])
+			if textErr != nil {
+				return nil, fmt.Errorf("vibedb: decode document key: %w", textErr)
+			}
+			keyBytes = keyText
+		}
+		if string(keyBytes) == colKey {
+			return append([]byte(nil), document...), nil
+		}
+	}
+	encodedKey := appendJSONString(make([]byte, 0, len(colKey)+2), colKey)
+	out := make([]byte, 0, len(document)+len(encodedKey)+len(defaultJSON)+2)
+	out = append(out, '{')
+	wrote := 0
+	iter, _ = root.ObjectIter()
+	for i := 0; i < memberCount; i++ {
+		key, value, ok := iter.NextRaw()
+		if !ok {
+			break
+		}
+		if wrote != 0 {
+			out = append(out, ',')
+		}
+		out = append(out, key.Bytes()...)
+		out = append(out, ':')
+		out = append(out, value.Bytes()...)
+		wrote++
+		if maxBytes > 0 && len(out)+1 > maxBytes {
+			return nil, durable.ErrDocumentTooLarge
+		}
+	}
+	if wrote != 0 {
+		out = append(out, ',')
+	}
+	out = append(out, encodedKey...)
+	out = append(out, ':')
+	out = append(out, defaultJSON...)
+	out = append(out, '}')
+	if maxBytes > 0 && len(out) > maxBytes {
+		return nil, durable.ErrDocumentTooLarge
+	}
+	return out, nil
+}
+
 func validateAlterTypeUsingExpr(text string, pos int, expr *sqlast.ScalarExpr, usingSQL string) error {
 	trimmed := strings.TrimSpace(usingSQL)
 	if trimmed == "" {

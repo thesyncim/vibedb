@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -185,7 +186,7 @@ func (d *Database) ValidateReplicatedSchemaCatalogTarget(
 	if next.Binding != wantBinding || next.LogID != current.LogID ||
 		next.RelationSchemaGeneration != current.RelationSchemaGeneration+1 ||
 		ValidateReplicatedUserTableName(next.UserTable) != nil ||
-		next.UserPrimaryKey != current.UserPrimaryKey ||
+		!slices.Equal(next.UserPrimaryKeys, current.UserPrimaryKeys) ||
 		target.ShardStore == nil || core.catalog.ShardStore == nil ||
 		*target.ShardStore != *core.catalog.ShardStore {
 		return ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage

@@ -301,7 +301,7 @@ func newRestoredRF3ProcessFixture(t *testing.T) ([2]*rf3FaultFixture, gateway.Re
 	if err != nil {
 		t.Fatal(err)
 	}
-	apply := prepareRF3Apply{MaxSessions: 32, RetryWindow: 8, MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKey: "/id"}
+	apply := prepareRF3Apply{MaxSessions: 32, RetryWindow: 8, MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20, ShardKeys: []string{"/id"}}
 	schemas := [2]restoreRF3Schema{
 		{1, string(gateway.ReplicatedCatalogDistribution), string(gateway.ReplicatedCatalogShard), 23, gateway.ReplicatedCatalogTable, []string{"CREATE TABLE controlplane (PRIMARY KEY (id))"}, nil, apply},
 		{1, "items", "items-0", 23, "items", []string{"CREATE TABLE items (PRIMARY KEY (id))", "CREATE INDEX by_email ON items (email)", "CREATE TABLE email_claims (PRIMARY KEY (key))"},
@@ -604,7 +604,7 @@ func restoreRF3SourceArtifact(t *testing.T, root, label string, ordinal int, sch
 			MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes}, Bootstrap: bootstrap,
 		Authority: rf3CommandAuthority(), Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
-			Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: "/id",
+			Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 				TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 				Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}})
 	if err != nil {
@@ -806,15 +806,15 @@ func restoreRF3TargetSnapshot(t *testing.T, fixtures [2]*rf3FaultFixture, target
 		if ordinal == 0 {
 			descriptors[ordinal].RequestLedgerRanges = []gateway.DurableRequestLedgerRangeDescriptor{{Identity: sha256.Sum256(append([]byte("restored/request-ledger/"), fixture.group.GroupID[:]...))}}
 		}
-		profiles = append(profiles, gateway.ReplicatedTableProfile{Table: schema.BaseTable, Relation: 1, PrimaryKey: "/id", SchemaGeneration: 13, LogicalSchemaDigest: logicalSchemas[ordinal], MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20})
+		profiles = append(profiles, gateway.ReplicatedTableProfile{Table: schema.BaseTable, Relation: 1, PrimaryKeys: []string{"/id"}, SchemaGeneration: 13, LogicalSchemaDigest: logicalSchemas[ordinal], MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20})
 		for _, global := range schema.GlobalIndexes {
-			profiles = append(profiles, gateway.ReplicatedTableProfile{Table: global.Table, Relation: replication.RelationID(global.Relation), PrimaryKey: "/email", SchemaGeneration: 13, LogicalSchemaDigest: logicalSchemas[ordinal], MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20})
+			profiles = append(profiles, gateway.ReplicatedTableProfile{Table: global.Table, Relation: replication.RelationID(global.Relation), PrimaryKeys: []string{"/email"}, SchemaGeneration: 13, LogicalSchemaDigest: logicalSchemas[ordinal], MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20})
 			flags := gateway.IndexGlobal | gateway.IndexOrdered
 			if global.Unique {
 				flags |= gateway.IndexUnique
 			}
 			indexes = append(indexes, gateway.IndexDescriptor{IndexID: global.IndexID, Incarnation: global.Incarnation, Table: schema.BaseTable, Name: "by_email_global",
-				Relation: global.Table, Paths: []string{"/email"}, LocatorPaths: []string{"/id"}, PrimaryPath: "/id", Flags: flags, Lifecycle: gateway.IndexReady})
+				Relation: global.Table, Paths: []string{"/email"}, LocatorPaths: []string{"/id"}, PrimaryPaths: []string{"/id"}, Flags: flags, Lifecycle: gateway.IndexReady})
 		}
 	}
 	snapshot, err := gateway.NewSnapshotWithReplicatedTableMetadata(config, endpoints, 1, indexes, nil, descriptors, profiles)

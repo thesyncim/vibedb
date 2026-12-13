@@ -20,7 +20,7 @@ func TestInitialReplicatedRelationManifestMatchesServingIdentity(t *testing.T) {
 				defer database.Close()
 				binding.MemberID = member
 				binding.StoreID[0] += byte(member)
-				schema := InitialReplicatedRelationSchema{Table: "docs", PrimaryKey: "/id"}
+				schema := InitialReplicatedRelationSchema{Table: "docs", PrimaryKeys: []string{"/id"}}
 				if indexed {
 					session, err := database.NewSession(context.Background())
 					if err != nil {
@@ -69,7 +69,7 @@ func TestInitialReplicatedRelationManifestMatchesServingIdentity(t *testing.T) {
 func TestInitialReplicatedRelationManifestPureContract(t *testing.T) {
 	binding := testReplicatedBinding(31)
 	placement := testReplicatedApplyOptions().Placement
-	schema := InitialReplicatedRelationSchema{Table: "docs", PrimaryKey: "/id"}
+	schema := InitialReplicatedRelationSchema{Table: "docs", PrimaryKeys: []string{"/id"}}
 	digest, limits, err := InitialReplicatedRelationManifest(binding, placement, schema)
 	if err != nil || digest == ([sha256.Size]byte{}) {
 		t.Fatalf("initial schema: %x %v", digest, err)
@@ -122,8 +122,8 @@ func TestInitialReplicatedRelationManifestPureContract(t *testing.T) {
 			s.Table = "other"
 		}},
 		{"primary", false, func(_ *ReplicatedShardStoreBinding, p *ReplicatedPlacementProfile, s *InitialReplicatedRelationSchema) {
-			p.ShardKey = "/home"
-			s.PrimaryKey = "/home"
+			p.ShardKeys = []string{"/home"}
+			s.PrimaryKeys = []string{"/home"}
 		}},
 		{"range", false, func(_ *ReplicatedShardStoreBinding, p *ReplicatedPlacementProfile, _ *InitialReplicatedRelationSchema) {
 			p.Range.Start[0] = 1
@@ -151,11 +151,11 @@ func TestInitialReplicatedRelationManifestPureContract(t *testing.T) {
 			s.Table = strings.Repeat("x", 1<<20)
 		}},
 		{"wrong_primary", true, func(_ *ReplicatedShardStoreBinding, _ *ReplicatedPlacementProfile, s *InitialReplicatedRelationSchema) {
-			s.PrimaryKey = "/home"
+			s.PrimaryKeys = []string{"/home"}
 		}},
 		{"noncanonical_pointer", true, func(_ *ReplicatedShardStoreBinding, p *ReplicatedPlacementProfile, s *InitialReplicatedRelationSchema) {
-			p.ShardKey = "id"
-			s.PrimaryKey = "id"
+			p.ShardKeys = []string{"id"}
+			s.PrimaryKeys = []string{"id"}
 		}},
 		{"partial_limits", true, func(_ *ReplicatedShardStoreBinding, _ *ReplicatedPlacementProfile, s *InitialReplicatedRelationSchema) {
 			s.Limits.MaxKeyBytes = 1
@@ -184,7 +184,7 @@ func TestInitialReplicatedManifestsRejectLocalUniqueIndex(t *testing.T) {
 	binding := testReplicatedBinding(31)
 	placement := testReplicatedApplyOptions().Placement
 	schema := InitialReplicatedRelationSchema{
-		Table: "docs", PrimaryKey: "/id",
+		Table: "docs", PrimaryKeys: []string{"/id"},
 		LocalIndexes: []store.IndexDefinition{{
 			Name: "by_email", Paths: []string{"/email"}, Unique: true,
 		}},

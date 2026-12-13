@@ -184,8 +184,8 @@ func validateReplicatedAlterTypeData(
 	if !ok || baseProfile.Relation == 0 {
 		return ErrReplicatedSQLWriteUnavailable
 	}
-	pkCol := tablePrimaryKeyColumn(baseProfile.PrimaryKey)
-	if pkCol == "" {
+	pkCols := tablePrimaryKeyColumns(baseProfile.PrimaryKeys)
+	if len(pkCols) == 0 {
 		return ErrSchemaRollout
 	}
 	_, spec, manifest, ok := snapshot.plannerTableFor(table)
@@ -199,14 +199,7 @@ func validateReplicatedAlterTypeData(
 		pageRows = schemaDDLPreflightPageRows
 	}
 	pageBytes := max(profile.PerShardBytes, uint64(defaultOnlineBackfillPageBytes))
-	firstPageSQL := fmt.Sprintf(
-		`SELECT %s, "$doc" FROM %s ORDER BY %s ASC LIMIT %d`,
-		quoteSQLIdentifier(pkCol), quoteSQLIdentifier(table), quoteSQLIdentifier(pkCol), pageRows,
-	)
-	nextPageSQL := fmt.Sprintf(
-		`SELECT %s, "$doc" FROM %s WHERE %s > ? ORDER BY %s ASC LIMIT %d`,
-		quoteSQLIdentifier(pkCol), quoteSQLIdentifier(table), quoteSQLIdentifier(pkCol), quoteSQLIdentifier(pkCol), pageRows,
-	)
+	firstPageSQL, nextPageSQL := buildCompositeKeysetPageSQL(table, pkCols, pageRows)
 
 	for shardIdx := 0; shardIdx < manifest.ShardCount(); shardIdx++ {
 		shardMeta, ok := manifest.ShardMetadataAt(shardIdx)
@@ -218,13 +211,13 @@ func validateReplicatedAlterTypeData(
 		if !ok {
 			return ErrReplicatedRoute
 		}
-		var afterParam *shardservice.Param
+		var afterParams []shardservice.Param
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			var pageResp *shardservice.ShardResponse
-			var nextCursor *shardservice.Param
+			var nextCursor []shardservice.Param
 			scanned := false
 			for attempt := 0; attempt < maxOnlineBackfillPageRetries; attempt++ {
 				req := &shardservice.ShardRequest{
@@ -240,9 +233,9 @@ func validateReplicatedAlterTypeData(
 					MaxResultBytes:       pageBytes,
 					SQL:                  firstPageSQL,
 				}
-				if afterParam != nil {
+				if len(afterParams) > 0 {
 					req.SQL = nextPageSQL
-					req.Params = []shardservice.Param{*afterParam}
+					req.Params = expandKeysetCursorParams(afterParams)
 				}
 				resp, queryErr := replicatedExec.QuerySQL(ctx, route, req)
 				if queryErr != nil {
@@ -261,11 +254,12 @@ func validateReplicatedAlterTypeData(
 					return shardError(resp)
 				}
 				pageResp = resp
+				docIdx := len(pkCols)
 				for _, row := range resp.Rows {
-					if len(row) < 2 || row[1].Null || len(row[1].Bytes) == 0 {
+					if len(row) < docIdx+1 || row[docIdx].Null || len(row[docIdx].Bytes) == 0 {
 						return ErrSchemaRollout
 					}
-					converted, convErr := conv.ConvertDocument(row[1].Bytes, int(baseProfile.MaxDocumentBytes))
+					converted, convErr := conv.ConvertDocument(row[docIdx].Bytes, int(baseProfile.MaxDocumentBytes))
 					if convErr != nil {
 						return convErr
 					}
@@ -277,14 +271,21 @@ func validateReplicatedAlterTypeData(
 				}
 				if len(resp.Rows) > 0 {
 					lastRow := resp.Rows[len(resp.Rows)-1]
-					if len(lastRow) < 1 || lastRow[0].Null || len(lastRow[0].Bytes) == 0 {
+					if len(lastRow) < len(pkCols) {
 						return ErrSchemaRollout
 					}
-					cursorParam, paramErr := backfillCursorParam(lastRow[0].Bytes)
-					if paramErr != nil {
-						return paramErr
+					cursorParams := make([]shardservice.Param, len(pkCols))
+					for ci := range pkCols {
+						if lastRow[ci].Null || len(lastRow[ci].Bytes) == 0 {
+							return ErrSchemaRollout
+						}
+						cursorParam, paramErr := backfillCursorParam(lastRow[ci].Bytes)
+						if paramErr != nil {
+							return paramErr
+						}
+						cursorParams[ci] = cursorParam
 					}
-					nextCursor = &cursorParam
+					nextCursor = cursorParams
 				}
 				scanned = true
 				break
@@ -295,7 +296,7 @@ func validateReplicatedAlterTypeData(
 			if pageResp == nil || uint64(len(pageResp.Rows)) < pageRows {
 				break
 			}
-			afterParam = nextCursor
+			afterParams = nextCursor
 		}
 	}
 	return nil

@@ -333,7 +333,7 @@ func (e *Executor) commitBackfillGroup(
 			BucketBits:     group.baseBits, AccessScopes: group.baseScopes,
 		},
 	}
-	primaryPath := []byte(program.metadata.LocatorPaths[program.primary])
+	primaryPath := encodePrimaryPathBytes(program.primaryPaths())
 	targets, err := appendTransactionStatement(nil, baseCall, shardservice.MutationStatement{
 		Kind:     shardservice.MutationPrimaryCheck,
 		Relation: program.metadata.Table, PrimaryPath: primaryPath,

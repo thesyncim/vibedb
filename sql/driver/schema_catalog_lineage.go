@@ -287,7 +287,7 @@ func RetainedReplicatedSchemaLineageIdentity(path string, retained ReplicatedSha
 		return retained, retainedApply, false, err
 	}
 	first, _, err := openReplicatedSchemaCatalogImage(origin)
-	if err != nil || !first.ReplicatedShardStore.Equal(retained) || first.ReplicatedApply.identity() != retainedApply {
+	if err != nil || !first.ReplicatedShardStore.Equal(retained) || !first.ReplicatedApply.identity().Equal(retainedApply) {
 		return retained, retainedApply, false, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	selected, _, err := openReplicatedSchemaCatalogImage(lineage.catalog)

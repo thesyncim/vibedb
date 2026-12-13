@@ -55,7 +55,7 @@ func runReplicatedPointRawCase(
 ) (replicatedPointRawRows, int, error) {
 	t.Helper()
 	ctx := context.Background()
-	primaryPath := []byte(fixture.base.UserPrimaryKey)
+	primaryPath := primaryPathsBytes(fixture.base.UserPrimaryKeys)
 	if !found {
 		raw = nil // A point miss is required to carry no value.
 	}
@@ -333,7 +333,7 @@ func TestReplicatedPointRawWrapperClearsAcrossHitMissAndError(t *testing.T) {
 	options := query.ExecOptions{Workers: 1, ResultRows: -1, ResultBytes: -1}
 	session, err := fixture.claim.NewPointReadSession(
 		ctx, 1, fixture.key, true, fixture.raw,
-		[]byte(fixture.base.UserPrimaryKey), options,
+		primaryPathsBytes(fixture.base.UserPrimaryKeys), options,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -345,7 +345,7 @@ func TestReplicatedPointRawWrapperClearsAcrossHitMissAndError(t *testing.T) {
 	}
 	var cursor Cursor
 	if err := prepared.QueryCandidateKeysInto(
-		ctx, nil, []byte(fixture.base.UserPrimaryKey), [][]byte{fixture.key}, &cursor,
+		ctx, nil, primaryPathsBytes(fixture.base.UserPrimaryKeys), [][]byte{fixture.key}, &cursor,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func TestReplicatedPointRawWrapperClearsAcrossHitMissAndError(t *testing.T) {
 	)
 	cursor = Cursor{}
 	if err := prepared.QueryCandidateKeysInto(
-		ctx, nil, []byte(fixture.base.UserPrimaryKey), [][]byte{wrongKey}, &cursor,
+		ctx, nil, primaryPathsBytes(fixture.base.UserPrimaryKeys), [][]byte{wrongKey}, &cursor,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +379,7 @@ func TestReplicatedPointRawWrapperClearsAcrossHitMissAndError(t *testing.T) {
 	state.pointDocument = []byte("{")
 	cursor = Cursor{}
 	if err := prepared.QueryCandidateKeysInto(
-		ctx, nil, []byte(fixture.base.UserPrimaryKey), [][]byte{fixture.key}, &cursor,
+		ctx, nil, primaryPathsBytes(fixture.base.UserPrimaryKeys), [][]byte{fixture.key}, &cursor,
 	); err == nil {
 		_ = cursor.Close()
 		t.Fatal("malformed borrowed point document unexpectedly succeeded")
@@ -390,7 +390,7 @@ func TestReplicatedPointRawWrapperClearsAcrossHitMissAndError(t *testing.T) {
 	// still be able to execute the same SQL against a fresh document owner.
 	fresh, err := fixture.claim.NewPointReadSession(
 		ctx, 1, fixture.key, true, fixture.raw,
-		[]byte(fixture.base.UserPrimaryKey), options,
+		primaryPathsBytes(fixture.base.UserPrimaryKeys), options,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -402,7 +402,7 @@ func TestReplicatedPointRawWrapperClearsAcrossHitMissAndError(t *testing.T) {
 	}
 	cursor = Cursor{}
 	if err := freshPrepared.QueryCandidateKeysInto(
-		ctx, nil, []byte(fixture.base.UserPrimaryKey), [][]byte{fixture.key}, &cursor,
+		ctx, nil, primaryPathsBytes(fixture.base.UserPrimaryKeys), [][]byte{fixture.key}, &cursor,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +434,7 @@ func TestReplicatedPointRawPanicClearsBorrowedWrapper(t *testing.T) {
 	fixture := newReplicatedPointSessionFixture(t, `{"id":"a","name":"alpha"}`)
 	session, err := fixture.claim.NewPointReadSession(
 		context.Background(), 1, fixture.key, true, fixture.raw,
-		[]byte(fixture.base.UserPrimaryKey), query.ExecOptions{Workers: 1},
+		primaryPathsBytes(fixture.base.UserPrimaryKeys), query.ExecOptions{Workers: 1},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -453,7 +453,7 @@ func TestReplicatedPointRawPanicClearsBorrowedWrapper(t *testing.T) {
 		}()
 		var cursor Cursor
 		_ = prepared.QueryCandidateKeysInto(
-			ctx, nil, []byte(fixture.base.UserPrimaryKey), [][]byte{fixture.key}, &cursor,
+			ctx, nil, primaryPathsBytes(fixture.base.UserPrimaryKeys), [][]byte{fixture.key}, &cursor,
 		)
 	}()
 	if !ctx.panicked || session.conn.pointDocs.Len() != 0 {

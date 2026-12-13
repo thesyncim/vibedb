@@ -154,7 +154,7 @@ func TestServeRF3ProcessRoutesTwoEnrolledGroups(t *testing.T) {
 	apply := sqldriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
 		TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
 		Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
-			ShardKey: gateway.ReplicatedCatalogPrimaryKey, TupleVersion: distribution.CurrentTupleVersion,
+			ShardKeys: []string{gateway.ReplicatedCatalogPrimaryKey}, TupleVersion: distribution.CurrentTupleVersion,
 			MapperVersion: distribution.NativeMapperVersion, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}}
 	identity1, identity2 := rf3EnrolledGroupIdentities()
 	targetAddresses := rf3CommandUnusedAddresses(t, 4)
@@ -539,7 +539,7 @@ func TestCombineRF3ProcessGroupsPreflightWithNestedMemberRoster(t *testing.T) {
 		Apply: sqldriver.ReplicatedApplyOptions{MaxSessions: 32, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
 			Placement: sqldriver.ReplicatedPlacementProfile{Format: sqldriver.ReplicatedPlacementProfileFormat,
-				ShardKey: gateway.ReplicatedCatalogPrimaryKey, TupleVersion: distribution.CurrentTupleVersion,
+				ShardKeys: []string{gateway.ReplicatedCatalogPrimaryKey}, TupleVersion: distribution.CurrentTupleVersion,
 				MapperVersion: distribution.NativeMapperVersion, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}},
 		Listeners: rf3testfixture.ProcessListeners{Peer: "127.0.0.1:21001", Native: "127.0.0.1:22001",
 			Snapshot: "127.0.0.1:23001", Control: "127.0.0.1:24001"},

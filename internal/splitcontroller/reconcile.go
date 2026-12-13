@@ -1256,13 +1256,13 @@ func replicatedChildAction(target ChildTarget, status ChildObservation, certific
 			}
 		}
 		if replica == nil || member.Phase < ChildPhaseActivated || member.Phase > ChildPhaseRuntimeAdopted ||
-			member.ApplyIdentity != replica.Apply || member.ApplyProfile.Binding != replica.SQL.Binding ||
+			!member.ApplyIdentity.Equal(replica.Apply) || member.ApplyProfile.Binding != replica.SQL.Binding ||
 			member.ApplyProfile.RelationManifestDigest != target.RelationManifestDigest ||
 			!member.ApplyProfile.Initialized || member.ApplyProfile.Applied < certificate.SourceCut().Applied ||
 			member.ApplyProfile.SessionEpochHighWater != certificate.SourceCut().Applied ||
 			member.ApplyProfile.MaxSessions != member.ApplyIdentity.MaxSessions || member.ApplyProfile.RetryWindow != member.ApplyIdentity.RetryWindow {
 			if replica != nil {
-				return Action{}, false, fmt.Errorf("%w: child member=%d phase=%d applied=%d epoch=%d cut=%d identity=%t binding=%t digest=%t sessions=%d/%d retry=%d/%d", ErrTopologyConflict, member.Member, member.Phase, member.ApplyProfile.Applied, member.ApplyProfile.SessionEpochHighWater, certificate.SourceCut().Applied, member.ApplyIdentity == replica.Apply, member.ApplyProfile.Binding == replica.SQL.Binding, member.ApplyProfile.RelationManifestDigest == target.RelationManifestDigest, member.ApplyProfile.MaxSessions, member.ApplyIdentity.MaxSessions, member.ApplyProfile.RetryWindow, member.ApplyIdentity.RetryWindow)
+				return Action{}, false, fmt.Errorf("%w: child member=%d phase=%d applied=%d epoch=%d cut=%d identity=%t binding=%t digest=%t sessions=%d/%d retry=%d/%d", ErrTopologyConflict, member.Member, member.Phase, member.ApplyProfile.Applied, member.ApplyProfile.SessionEpochHighWater, certificate.SourceCut().Applied, member.ApplyIdentity.Equal(replica.Apply), member.ApplyProfile.Binding == replica.SQL.Binding, member.ApplyProfile.RelationManifestDigest == target.RelationManifestDigest, member.ApplyProfile.MaxSessions, member.ApplyIdentity.MaxSessions, member.ApplyProfile.RetryWindow, member.ApplyIdentity.RetryWindow)
 			}
 			return Action{}, false, ErrTopologyConflict
 		}
@@ -1466,7 +1466,7 @@ func cloneChildTarget(target ChildTarget) ChildTarget {
 		replica.SQL = replica.SQL.Clone()
 		replica.Apply.Storage = strings.Clone(replica.Apply.Storage)
 		replica.Apply.CaptureStorage = strings.Clone(replica.Apply.CaptureStorage)
-		replica.Apply.Placement.ShardKey = strings.Clone(replica.Apply.Placement.ShardKey)
+		replica.Apply.Placement = replica.Apply.Placement.Clone()
 	}
 	target.WAL.Distribution = strings.Clone(target.WAL.Distribution)
 	target.WAL.Shard = strings.Clone(target.WAL.Shard)

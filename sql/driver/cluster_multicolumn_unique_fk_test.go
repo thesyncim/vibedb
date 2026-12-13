@@ -21,6 +21,11 @@ func TestValidateClusterSchemaMultiColumnUniqueAndFK(t *testing.T) {
 		`CREATE TABLE c (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES p (x, y) ON DELETE CASCADE ON UPDATE CASCADE)`,
 		`CREATE TABLE c (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES p (x, y) ON DELETE SET NULL ON UPDATE SET NULL)`,
 		`CREATE TABLE c (id TEXT PRIMARY KEY, a TEXT, b TEXT, c TEXT, FOREIGN KEY (a, b, c) REFERENCES p (x, y, z) ON DELETE RESTRICT)`,
+		`CREATE TABLE c (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES p)`,
+		`CREATE TABLE t (a TEXT, b TEXT, PRIMARY KEY (a, b))`,
+		`CREATE TABLE t (a TEXT, b INTEGER, c BIGINT, d TEXT, PRIMARY KEY (a, b, c, d))`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, v DOUBLE PRECISION) USING columnar`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, v DOUBLE PRECISION) USING row`,
 	}
 	for _, sqlText := range accepted {
 		stmt, err := vibesql.ParseStatement(sqlText)
@@ -34,7 +39,7 @@ func TestValidateClusterSchemaMultiColumnUniqueAndFK(t *testing.T) {
 		}
 	}
 
-	// Refused with 0A000 (FeatureNotSupportedError): composite PK, >4-col UNIQUE/FK, partial/INCLUDE/method unique, SET DEFAULT.
+	// Refused with 0A000 (FeatureNotSupportedError): >4-col PK/UNIQUE/FK, BOOLEAN PK, unknown USING, partial/INCLUDE/method unique, SET DEFAULT.
 	pathOf := func(col string) *vibesql.PathExpr {
 		return &vibesql.PathExpr{Segments: []vibesql.Segment{{Key: col}}}
 	}
@@ -47,8 +52,23 @@ func TestValidateClusterSchemaMultiColumnUniqueAndFK(t *testing.T) {
 		stmt *vibesql.Statement
 	}{
 		{
-			name: "composite-pk",
-			sql:  `CREATE TABLE t (a TEXT, b TEXT, PRIMARY KEY (a, b))`,
+			name: "five-col-pk",
+			sql:  `CREATE TABLE t (a TEXT, b TEXT, c TEXT, d TEXT, e TEXT, PRIMARY KEY (a, b, c, d, e))`,
+			stmt: &vibesql.Statement{
+				Kind: vibesql.KindCreateTable,
+				CreateTable: &vibesql.CreateTableStmt{
+					Table:      "t",
+					PrimaryKey: fivePaths,
+				},
+			},
+		},
+		{
+			name: "boolean-pk",
+			sql:  `CREATE TABLE t (a TEXT, flag BOOLEAN, PRIMARY KEY (a, flag))`,
+		},
+		{
+			name: "unknown-using",
+			sql:  `CREATE TABLE t (id TEXT PRIMARY KEY) USING unknown_engine`,
 		},
 		{
 			name: "five-col-unique-constraint",
@@ -123,7 +143,6 @@ func TestValidateClusterSchemaMultiColumnUniqueAndFK(t *testing.T) {
 
 	// Invalid composite FK definitions fail with ErrInvalidForeignKey (42830).
 	invalidFKs := []string{
-		`CREATE TABLE c (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES p)`,
 		`CREATE TABLE c (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES p (x))`,
 		`CREATE TABLE c (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, a) REFERENCES p (x, y))`,
 		`CREATE TABLE c (id TEXT PRIMARY KEY, a TEXT, b TEXT, FOREIGN KEY (a, b) REFERENCES p (x, x))`,
@@ -195,7 +214,7 @@ func TestLowerReplicatedSchemaDDLMultiColumnUniqueIndexKeyArity(t *testing.T) {
 				},
 				ReplicatedShardStore: &ReplicatedShardStoreIdentity{
 					UserTable:      "items",
-					UserPrimaryKey: "/id",
+					UserPrimaryKeys: []string{"/id"},
 					RelationCount:  1,
 					Relations: []ReplicatedShardRelationIdentity{{
 						Relation: 1,

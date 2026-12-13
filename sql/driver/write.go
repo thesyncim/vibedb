@@ -656,7 +656,7 @@ func (d *database) createTableLockedContext(
 		pointer = pointers[0]
 		primary = primaries[0]
 	}
-	if err := d.cluster.validatePlacementLocality(definition.Name, pointer); err != nil {
+	if err := d.cluster.validatePlacementLocality(definition.Name, pointers); err != nil {
 		return nil, err
 	}
 	storage, err := d.newStorageIdentityLocked()
@@ -666,7 +666,7 @@ func (d *database) createTableLockedContext(
 	var uniqueIndexes []indexMeta
 	if ct := statement.Tree().CreateTable; ct != nil {
 		addUnique := func(paths []string) {
-			if len(paths) == 0 || (len(paths) == 1 && paths[0] == pointer) {
+			if len(paths) == 0 || slices.Equal(paths, pointers) {
 				return
 			}
 			colNames := make([]string, len(paths))
@@ -869,11 +869,8 @@ func (d *database) createTableLockedContext(
 	if ct := statement.Tree().CreateTable; ct != nil && ct.AccessMethod != "" {
 		switch ct.AccessMethod {
 		case "columnar":
-			if d.checkpointGroup != nil {
-				return nil, errors.New("vibedb: USING columnar is not supported on replicated checkpoint-group tables")
-			}
 			columnar = true
-		case "heap", "document":
+		case "row", "heap", "document":
 		default:
 			return nil, fmt.Errorf("vibedb: unsupported table access method %q", ct.AccessMethod)
 		}

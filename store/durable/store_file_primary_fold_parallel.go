@@ -209,7 +209,7 @@ func (c *Collection) stopPrimaryNativeFoldWorkers(count int) {
 }
 
 func (c *Collection) primaryNativeFoldActiveContexts(pending int) int {
-	if pending <= 0 || !c.primaryNativeFoldEligible() {
+	if pending <= 0 || c.isColumnar() || !c.primaryNativeFoldEligible() {
 		return 0
 	}
 	return min(
@@ -282,7 +282,11 @@ func (c *Collection) preparePrimaryNativeFold(
 		return
 	}
 	defer lease.Release()
-	if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
+	leafClass := storeio.PrimaryLeafClassPayload(lease.Payload())
+	if leafClass == storeio.CommonPrimaryLeafColumnar {
+		return
+	}
+	if leafClass != storeio.CommonPrimaryLeafCompact {
 		context.err = storeio.ErrCommonPrimaryLeafCorrupt
 		return
 	}

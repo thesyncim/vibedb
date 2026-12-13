@@ -241,7 +241,7 @@ func verifyRF3PreparedChildSQL(
 	}
 	reservation, present, reservationErr := database.ReplicatedChildApplyReservation(target.SQL)
 	return errors.Join(func() error {
-		if reservationErr != nil || !present || reservation != target.Apply {
+		if reservationErr != nil || !present || !reservation.Equal(target.Apply) {
 			return errors.Join(splitcontroller.ErrChildPreparation, reservationErr)
 		}
 		return nil

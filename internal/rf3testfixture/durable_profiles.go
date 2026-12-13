@@ -27,7 +27,7 @@ func DurableGatewayMemberProfiles() [DurableGatewayGroups]MemberOptions {
 	apply := sqldriver.ReplicatedApplyOptions{MaxSessions: 96, RetryWindow: 16,
 		TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 2048, MaxBytes: 256 << 20},
 		Placement: sqldriver.ReplicatedPlacementProfile{
-			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: "/id",
+			Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{"/id"},
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		}}
@@ -60,7 +60,7 @@ func DurableGatewayMemberProfiles() [DurableGatewayGroups]MemberOptions {
 		profiles[group].Apply = apply
 	}
 	ledger := &profiles[DurableGatewayLedgerGroup].Apply
-	ledger.Placement.ShardKey = "/home"
+	ledger.Placement.ShardKeys = []string{"/home"}
 	ledger.RequestLedgerCapacityBytes = 64 << 20
 	ledger.RequestLedgerCleanupReserveBytes = 8 << 20
 	ledger.RequestLedgerRangeIdentity = sha256.Sum256([]byte("vibedb/external-process/request-ledger/range\x00"))

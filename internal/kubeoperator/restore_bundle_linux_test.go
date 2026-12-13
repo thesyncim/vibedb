@@ -25,7 +25,7 @@ func TestRestoreReplicaFactoryBindsExactBundle(t *testing.T) {
 	template := validRestoreTestTemplate()
 	template.Apply.MaxSessions, template.Apply.RetryWindow = 128, 8
 	template.Apply.MaxCollections, template.Apply.MaxDocuments, template.Apply.MaxBytes = 16, 4*replicatedstate.MaxDistinctMutations, 384<<20
-	template.Apply.ShardKey = "/id"
+	template.Apply.ShardKeys = []string{"/id"}
 	template.DDL = append(template.DDL,
 		"CREATE INDEX by_email ON items (email)",
 		"CREATE TABLE email_claims (PRIMARY KEY (key))",

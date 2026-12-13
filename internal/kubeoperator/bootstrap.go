@@ -201,10 +201,10 @@ type bootstrapApply struct {
 	MaxSessions                      uint64 `json:"max_sessions"`
 	RetryWindow                      uint16 `json:"retry_window"`
 	MaxCollections                   int    `json:"max_collections"`
-	MaxDocuments                     int    `json:"max_documents"`
-	MaxBytes                         int64  `json:"max_bytes"`
-	ShardKey                         string `json:"shard_key"`
-	RequestLedgerCapacityBytes       uint64 `json:"request_ledger_capacity_bytes"`
+	MaxDocuments                     int      `json:"max_documents"`
+	MaxBytes                         int64    `json:"max_bytes"`
+	ShardKeys                        []string `json:"shard_keys"`
+	RequestLedgerCapacityBytes       uint64   `json:"request_ledger_capacity_bytes"`
 	RequestLedgerCleanupReserveBytes uint64 `json:"request_ledger_cleanup_reserve_bytes"`
 	RequestLedgerRangeStart          string `json:"request_ledger_range_start"`
 	RequestLedgerRangeEnd            string `json:"request_ledger_range_end"`
@@ -621,7 +621,7 @@ func buildBootstrap(c BootstrapConfig, random io.Reader) ([]byte, bootstrapState
 			prefix := roles[ri].name + "-" + fmt.Sprint(mi)
 			certName, keyName := prefix+"-cert.pem", prefix+"-key.pem"
 			shardSecret[certName], shardSecret[keyName] = certs[ri*3+mi].cert, certs[ri*3+mi].key
-			apply := bootstrapApply{MaxSessions: 128, RetryWindow: 8, MaxCollections: 16, MaxDocuments: 4096, MaxBytes: 384 << 20, ShardKey: roles[ri].primary}
+			apply := bootstrapApply{MaxSessions: 128, RetryWindow: 8, MaxCollections: 16, MaxDocuments: 4096, MaxBytes: 384 << 20, ShardKeys: []string{roles[ri].primary}}
 			if ri == 1 {
 				z := strings.Repeat("0", 64)
 				apply.RequestLedgerCapacityBytes = 64 << 20
@@ -865,11 +865,11 @@ func probeBootstrapRole(role bootstrapRole) (replication.Digest, replication.Dig
 		},
 	}
 	placement := sqldriver.ReplicatedPlacementProfile{
-		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKey: role.primary,
+		Format: sqldriver.ReplicatedPlacementProfileFormat, ShardKeys: []string{role.primary},
 		TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 		Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 	}
-	schema := sqldriver.InitialReplicatedRelationSchema{Table: role.table, PrimaryKey: role.primary}
+	schema := sqldriver.InitialReplicatedRelationSchema{Table: role.table, PrimaryKeys: []string{role.primary}}
 	digest, limits, err := sqldriver.InitialReplicatedRelationManifest(binding, placement, schema)
 	if err != nil {
 		return replication.Digest{}, replication.Digest{}, limits, err
@@ -954,7 +954,7 @@ func bootstrapCatalog(root string, roles [3]bootstrapRole) ([]byte, error) {
 		descriptors[ri] = desc
 	}
 	config := distribution.ClusterConfig{Distributions: []distribution.DistributionSpec{{Name: roles[0].distribution, Arity: 1, MapperVersion: distribution.NativeMapperVersion}, {Name: roles[1].distribution, Arity: 1, MapperVersion: distribution.NativeMapperVersion}, {Name: roles[2].distribution, Arity: 1, MapperVersion: distribution.NativeMapperVersion}}, Placements: []distribution.TablePlacement{{Table: roles[0].table, Distribution: roles[0].distribution, Columns: []string{roles[0].primary}}, {Table: roles[1].table, Distribution: roles[1].distribution, Columns: []string{roles[1].primary}}, {Table: roles[2].table, Distribution: roles[2].distribution, Columns: []string{roles[2].primary}}}, Manifests: manifests}
-	profile := gateway.ReplicatedTableProfile{Table: roles[2].table, Relation: 1, PrimaryKey: roles[2].primary, SchemaGeneration: 1, LogicalSchemaDigest: roles[2].logicalSchema, MaxKeyBytes: uint16(roles[2].limits.MaxKeyBytes), MaxDocumentBytes: uint32(roles[2].limits.MaxDocumentBytes)}
+	profile := gateway.ReplicatedTableProfile{Table: roles[2].table, Relation: 1, PrimaryKeys: []string{roles[2].primary}, SchemaGeneration: 1, LogicalSchemaDigest: roles[2].logicalSchema, MaxKeyBytes: uint16(roles[2].limits.MaxKeyBytes), MaxDocumentBytes: uint32(roles[2].limits.MaxDocumentBytes)}
 	snapshot, e := gateway.NewSnapshotWithReplicatedTableMetadata(config, endpoints, 1, nil, nil, descriptors, []gateway.ReplicatedTableProfile{profile})
 	if e != nil {
 		return nil, e
