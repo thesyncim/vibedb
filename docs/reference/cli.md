@@ -77,10 +77,18 @@ embedded store) with a power-safe journal sync (`F_FULLFSYNC` on macOS).
   importer writes and fences `<db>.bulkload` beside the catalog.
 - Table files are written without fsync; `ALTER TABLE ... ADD PRIMARY KEY`
   rebuilds and `CREATE INDEX` leaf splits skip their checkpoint barriers too.
-- At the end every table is checkpointed and fenced at power-safe strength, the
-  catalog and table directories are fenced, and only then is the marker removed.
-  The command reports success after that, so a successful `--bulk` import is as
-  durable as an ordinary one.
+- Tables also write nothing that exists only for crash recovery: no
+  recovery-journal record (a record only replays a write after a crash, and
+  after a crash the marker refuses the database), so the journal neither grows
+  nor forces a checkpoint each time it fills, and no hole punch releases file
+  space a checkpoint freed (the load reuses that space). A table checkpoints
+  when its dirty pages would pass a quarter of its page cache (64 MiB by
+  default).
+- At the end every table folds the loaded rows into a checkpoint before its
+  journal accepts another record, is fenced at power-safe strength, the catalog
+  and table directories are fenced, and only then is the marker removed. The
+  command reports success after that, so a successful `--bulk` import is as
+  durable as an ordinary one, and writes made after it are journaled as usual.
 - If the import fails, is cancelled, or the process or machine dies before the
   end, the marker stays and every later open of the database fails with
   `database was left by an interrupted bulk load`. Delete `<db>`, `<db>.tables`,
@@ -209,6 +217,26 @@ the end) that its few COPY batches do not repay.
 A CPU profile of a `--bulk` import shows the remaining per-row cost: most COPY
 CPU, and most of the `ADD PRIMARY KEY` rebuild, re-renders and re-encodes the
 target compact primary leaf for every 64-row batch.
+
+`--bulk` on a synthetic dump of one 12,000-row table (226.99 MiB, about 19 KB
+of text per row, a generated `tsvector` column), before and after `--bulk`
+stopped writing recovery records and hole punches and checkpoints stopped
+re-compressing out-of-line values, back to back on the loaded machine (load
+average 26-53):
+
+| | before | after |
+|---|---|---|
+| CPU profile samples | 13.30 s | 10.29 s |
+| of which checkpoints | 2.18 s | 0.17 s |
+| of which LZ4 compression | 3.91 s | 1.79 s |
+| journal appends / grows / recycles (3,000-row prefix) | 78 / 48 / 97 | 3 / 2 / 9 |
+| hole punches (3,000-row prefix) | 97 | 6 |
+| user CPU of the whole command, two runs | 14.6 s / 13.0 s | 9.8 s / 10.8 s |
+| peak RSS | 147 MB / 145 MB | 139 MB / 139 MB |
+| database size on disk | 278 MB | 279 MB |
+
+Wall time on that machine varied from 13 s to 60 s for the same binary, so it
+is not reported. Generated columns are now 56% of the remaining CPU.
 
 ### `cluster doctor`
 
