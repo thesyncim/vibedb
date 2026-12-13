@@ -650,7 +650,9 @@ func (p *Parser) parseScalarTypecasts(left *ScalarExpr, ctx scalarExprContext) (
 		pos := p.tok.pos
 		p.advance()
 		targetPos := p.tok.pos
-		if p.tok.kind != tokIdent {
+		// "char" is PostgreSQL's one-byte internal type; pg_dump always quotes
+		// it (setweight(..., 'A'::"char")). It is the only quoted target.
+		if p.tok.kind != tokIdent && !(p.tok.kind == tokQuotedIdent && p.tok.text == "char") {
 			return nil, newFeatureNotSupportedError(
 				p.lx.src, targetPos,
 				":: requires one supported unquoted target: TEXT, BOOLEAN, NUMERIC, DECIMAL, or JSON",
@@ -687,7 +689,7 @@ func (p *Parser) parseScalarTypecasts(left *ScalarExpr, ctx scalarExprContext) (
 				"cast target "+p.tok.text+" is not supported; use TEXT, BOOLEAN, NUMERIC, DECIMAL, or JSON",
 			)
 		}
-		p.advance()
+		p.advanceCastTargetName()
 		if target == ScalarCastVector && p.tok.kind == tokLParen {
 			p.advance() // '('
 			if p.tok.kind != tokNumber {
@@ -1140,7 +1142,7 @@ func (p *Parser) parseScalarCast(ctx scalarExprContext) (*ScalarExpr, error) {
 			"CAST target "+p.tok.text+" is not supported; use TEXT, BOOLEAN, NUMERIC, DECIMAL, or JSON",
 		)
 	}
-	p.advance()
+	p.advanceCastTargetName()
 	if target == ScalarCastVector && p.tok.kind == tokLParen {
 		p.advance()
 		if p.tok.kind != tokNumber {
@@ -1179,6 +1181,44 @@ func (p *Parser) parseScalarCast(ctx scalarExprContext) (*ScalarExpr, error) {
 	node := p.newScalar(ScalarCast, pos)
 	node.Cast, node.Left, node.TargetPos = target, child, targetPos
 	return node, nil
+}
+
+// advanceCastTargetName consumes a recognized cast target name, including the
+// SQL-standard multi-word spellings pg_dump emits: DOUBLE PRECISION,
+// CHARACTER VARYING, and TIME/TIMESTAMP WITH[OUT] TIME ZONE. The first word
+// already selected the target domain; the remaining words do not change it.
+func (p *Parser) advanceCastTargetName() {
+	first := p.tok.text
+	p.advance()
+	next := func(word string) bool {
+		if p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, word) {
+			p.advance()
+			return true
+		}
+		return false
+	}
+	switch {
+	case equalFoldASCII(first, "double"):
+		next("precision")
+	case equalFoldASCII(first, "character"):
+		next("varying")
+	case equalFoldASCII(first, "time"), equalFoldASCII(first, "timestamp"):
+		if p.tok.kind != tokIdent || !(equalFoldASCII(p.tok.text, "with") || equalFoldASCII(p.tok.text, "without")) {
+			return
+		}
+		// Commit only when the full "WITH[OUT] TIME ZONE" tail is present, so
+		// a following WITH that belongs to the statement is left alone.
+		peek := p.lx
+		if t := peek.next(); t.kind != tokIdent || !equalFoldASCII(t.text, "time") {
+			return
+		}
+		if z := peek.next(); z.kind != tokIdent || !equalFoldASCII(z.text, "zone") {
+			return
+		}
+		p.advance()
+		p.advance()
+		p.advance()
+	}
 }
 
 func scalarCastTargetOf(text string) (ScalarCastTarget, bool) {
