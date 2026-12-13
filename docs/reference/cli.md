@@ -91,10 +91,13 @@ Independently of `--bulk`, the replacement table built by a post-data
 publication instead of once per 64-row batch, and duplicate keys are detected
 from the replacement's row count instead of an in-memory set of every key.
 
-Measured on an Apple M4 Max (macOS, APFS) with the machine under heavy
-unrelated load (load average 60-100), two runs each, on a synthetic dump of one
-200,000-row table (18.19 MiB) with a post-data `ADD PRIMARY KEY` and two
-`CREATE INDEX`:
+Measurements below were taken on an Apple M4 Max (macOS, APFS) while the
+machine ran heavy unrelated work (load average 60-113 on 16 cores), so they are
+noisy and understate what an idle machine does; treat the ratios, not the
+absolute rates, as the result.
+
+`vibedb import` CLI, synthetic dump of one 200,000-row table (18.19 MiB) with a
+post-data `ADD PRIMARY KEY` and two `CREATE INDEX`, two runs each:
 
 | Build | rows/s | MiB/s | wall | user CPU |
 |---|---|---|---|---|
@@ -102,11 +105,19 @@ unrelated load (load average 60-100), two runs each, on a synthetic dump of one
 | ordinary import | 1,260 / 1,530 | 0.11 / 0.14 | 159 s / 131 s | 41.3 s / 41.3 s |
 | `--bulk` | 1,681 / 2,280 | 0.15 / 0.21 | 119 s / 88 s | 41.3 s / 41.1 s |
 
-User CPU is the same in all three, so on this input the remaining cost is CPU,
-not fsync: most of it re-encodes the target compact primary leaf for every
-64-row batch (during COPY and during the `ADD PRIMARY KEY` rebuild). On the
-1,905-row LexSimplex benchmark dump all three take 6-11 s, dominated by
-per-statement DDL cost, and `--bulk` shows no measurable difference.
+`BenchmarkImportPGDumpShape` (`internal/pgdump`, 200,000 events, 20,001 accounts, 4
+`--inserts` rows, a materialized view, and post-data PK/UNIQUE/FK/indexes), three interleaved runs, best
+run: ordinary 1,538 rows/s, `--bulk` 2,191 rows/s.
+
+On the 1,905-row LexSimplex benchmark dump (`BenchmarkLexSimplex_PGDumpImport`
+and `...ImportBulk`) `--bulk` was slower in every run (for example 428 vs 308
+rows/s): the dump is dominated by per-statement DDL cost, and `--bulk` adds a
+fixed cost (the marker plus one checkpoint and power-safe fence per table at
+the end) that its few COPY batches do not repay.
+
+A CPU profile of a `--bulk` import shows the remaining per-row cost: most COPY
+CPU, and most of the `ADD PRIMARY KEY` rebuild, re-renders and re-encodes the
+target compact primary leaf for every 64-row batch.
 
 ### `cluster doctor`
 

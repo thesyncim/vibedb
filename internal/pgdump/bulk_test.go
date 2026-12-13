@@ -67,6 +67,22 @@ CREATE INDEX idx_events_account ON public.events USING btree (account_id);
 CREATE INDEX idx_events_kind ON public.events USING btree (kind);
 ALTER TABLE ONLY public.events
     ADD CONSTRAINT events_account_fk FOREIGN KEY (account_id) REFERENCES public.accounts(id);
+
+CREATE TABLE public.notes (
+    id bigint NOT NULL,
+    body text
+);
+INSERT INTO public.notes (id, body) VALUES (1, 'first');
+INSERT INTO public.notes (id, body) VALUES (2, 'second');
+INSERT INTO public.notes (id, body) VALUES (3, 'third');
+INSERT INTO public.notes (id, body) VALUES (4, NULL);
+ALTER TABLE ONLY public.notes
+    ADD CONSTRAINT notes_pkey PRIMARY KEY (id);
+
+CREATE MATERIALIZED VIEW kind_totals AS
+ SELECT kind, count(*) AS n FROM public.events GROUP BY kind
+  WITH NO DATA;
+REFRESH MATERIALIZED VIEW kind_totals;
 `)
 	return b.String()
 }
@@ -135,7 +151,7 @@ func TestImportBulkMatchesOrdinaryImport(t *testing.T) {
 	bulkPath := filepath.Join(dir, "bulk.vdb")
 	plainStats := importDumpFile(t, plainPath, dump)
 	bulkStats := importDumpFile(t, bulkPath, dump, pgdump.WithBulk(true))
-	if plainStats.RowsImported != bulkStats.RowsImported || bulkStats.RowsImported != rows+rows/10+1 {
+	if plainStats.RowsImported != bulkStats.RowsImported || bulkStats.RowsImported != rows+rows/10+1+4 {
 		t.Fatalf("rows plain=%d bulk=%d", plainStats.RowsImported, bulkStats.RowsImported)
 	}
 	if _, err := os.Stat(bulkPath + ".bulkload"); !os.IsNotExist(err) {
@@ -160,6 +176,8 @@ func TestImportBulkMatchesOrdinaryImport(t *testing.T) {
 		`SELECT COUNT(*) FROM events WHERE kind = 'fee'`,
 		`SELECT id FROM accounts WHERE email = 'user42@example.com'`,
 		`SELECT kind, COUNT(*) FROM events GROUP BY kind ORDER BY kind`,
+		`SELECT id, body FROM notes ORDER BY id`,
+		`SELECT kind, n FROM kind_totals ORDER BY kind`,
 	} {
 		want := queryText(t, plain, q)
 		got := queryText(t, bulk, q)
@@ -281,5 +299,46 @@ func TestImportBulkRejectedOverPGWire(t *testing.T) {
 	}
 	if conn.Len() != 0 {
 		t.Fatalf("bulk rejection wrote %d bytes to the server", conn.Len())
+	}
+}
+
+// BenchmarkImportPGDumpShape imports a 200,000-event pg_dump-shaped script
+// (PK-less pre-data tables, COPY, post-data PRIMARY KEY/UNIQUE/FOREIGN KEY and
+// two CREATE INDEX) into a fresh embedded database per iteration, ordinary
+// and with WithBulk(true). Run with -benchtime=1x.
+func BenchmarkImportPGDumpShape(b *testing.B) {
+	const rows = 200000
+	dump := bulkTestDump(rows)
+	for _, mode := range []struct {
+		name string
+		opts []pgdump.Option
+	}{
+		{"ordinary", nil},
+		{"bulk", []pgdump.Option{pgdump.WithBulk(true)}},
+	} {
+		b.Run(mode.name, func(b *testing.B) {
+			b.SetBytes(int64(len(dump)))
+			var imported int64
+			for b.Loop() {
+				b.StopTimer()
+				dbPath := filepath.Join(b.TempDir(), "bench.vdb")
+				db, err := sql.Open("vibedb", dbPath)
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.StartTimer()
+				stats, err := pgdump.Import(context.Background(), db, strings.NewReader(dump), mode.opts...)
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.StopTimer()
+				if err := db.Close(); err != nil {
+					b.Fatal(err)
+				}
+				imported += stats.RowsImported
+				b.StartTimer()
+			}
+			b.ReportMetric(float64(imported)/b.Elapsed().Seconds(), "rows/s")
+		})
 	}
 }

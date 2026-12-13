@@ -20,6 +20,7 @@ import (
 type SyncDeferral struct {
 	deferred atomic.Bool
 	skipped  atomic.Uint64
+	fences   atomic.Uint64
 }
 
 // SetDeferred switches barrier deferral on or off. Switching it off restores
@@ -54,9 +55,26 @@ func (d *SyncDeferral) skip() bool {
 	return true
 }
 
+// Fences reports how many owner fences Fence has issued.
+func (d *SyncDeferral) Fences() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.fences.Load()
+}
+
+// Fence issues the platform's power-safe data barrier on file (F_FULLFSYNC on
+// Darwin, fsync elsewhere) and counts it. It is the fence a SyncDeferral owner
+// uses to make a deferred load durable.
+func (d *SyncDeferral) Fence(file *os.File) error {
+	if d != nil {
+		d.fences.Add(1)
+	}
+	return dataSync(file)
+}
+
 // DataSync issues the platform's power-safe data barrier on file: F_FULLFSYNC
-// on Darwin and fsync elsewhere. It is the fence a SyncDeferral owner uses to
-// make a deferred load durable.
+// on Darwin and fsync elsewhere.
 func DataSync(file *os.File) error {
 	return dataSync(file)
 }

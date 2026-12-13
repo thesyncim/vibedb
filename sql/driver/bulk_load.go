@@ -114,11 +114,10 @@ func (d *database) beginBulkLoadLocked() error {
 		)
 	}
 	d.bulkLoad = true
+	d.bulkDeferred = d.bulkDeferred[:0]
 	for _, t := range d.tables {
 		if t != nil && t.collection != nil {
-			if err := t.collection.DeferSyncs(); err != nil {
-				return err
-			}
+			d.deferPublishedSyncsLocked(t.collection)
 		}
 	}
 	return nil
@@ -144,6 +143,10 @@ func (d *database) endBulkLoadLocked() error {
 	if !d.bulkLoad {
 		return fmt.Errorf("%w: no bulk load active", ErrBulkLoadState)
 	}
+	// Every live table first, by name, then any other collection deferred
+	// since BeginBulkLoad (hidden storage, or a table incarnation that DDL has
+	// since replaced). A collection whose Close has completed was discarded or
+	// superseded and is no longer part of the database.
 	names := make([]string, 0, len(d.tables))
 	for name, t := range d.tables {
 		if t != nil && t.collection != nil {
@@ -156,6 +159,15 @@ func (d *database) endBulkLoadLocked() error {
 			return fmt.Errorf("vibedb: bulk load: make table %q durable: %w", name, err)
 		}
 	}
+	for _, collection := range d.bulkDeferred {
+		if !collection.SyncsDeferred() || collection.CloseCompleted() {
+			continue
+		}
+		if err := collection.ResumeSyncs(); err != nil && !errors.Is(err, durable.ErrClosed) {
+			return fmt.Errorf("vibedb: bulk load: make storage durable: %w", err)
+		}
+	}
+	d.bulkDeferred = nil
 	if err := d.settleCatalogLocked(); err != nil {
 		return err
 	}
@@ -181,7 +193,7 @@ func (d *database) endBulkLoadLocked() error {
 // that DDL has just published as a table's storage. DeferSyncs fails only for
 // a closed collection, which a fresh publication never is.
 func (d *database) deferPublishedSyncsLocked(collection *durable.Collection) {
-	if d.bulkLoad {
-		_ = collection.DeferSyncs()
+	if d.bulkLoad && collection.DeferSyncs() == nil {
+		d.bulkDeferred = append(d.bulkDeferred, collection)
 	}
 }

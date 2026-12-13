@@ -56,8 +56,13 @@ func TestDeferSyncsSkipsBarriersAndResumeFences(t *testing.T) {
 	if coll.DeferredSyncsSkipped() < batches {
 		t.Fatalf("DeferredSyncsSkipped = %d, want >= %d", coll.DeferredSyncsSkipped(), batches)
 	}
+	journalBefore := coll.Stats().JournalRecordSyncs
 	if err := coll.ResumeSyncs(); err != nil {
 		t.Fatalf("ResumeSyncs: %v", err)
+	}
+	if coll.ResumeFences() != 1 || coll.Stats().JournalRecordSyncs == journalBefore {
+		t.Fatalf("ResumeSyncs fences: store=%d journal syncs %d -> %d",
+			coll.ResumeFences(), journalBefore, coll.Stats().JournalRecordSyncs)
 	}
 	if coll.SyncsDeferred() {
 		t.Fatal("SyncsDeferred = true after ResumeSyncs")

@@ -424,6 +424,7 @@ type database struct {
 	catalogFencePending  bool
 	tableDirFencePending bool
 	bulkLoad             bool // see beginBulkLoadLocked
+	bulkDeferred         []*durable.Collection
 	closed               bool
 	closedAtomic         atomic.Bool
 	closeDone            bool

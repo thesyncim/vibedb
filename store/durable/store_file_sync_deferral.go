@@ -1,10 +1,11 @@
 package durable
 
-import "github.com/thesyncim/vibedb/internal/storeio"
-
-// DeferSyncs suspends every durability barrier the collection's Device and
-// recovery journal issue — per-mutation journal syncs, checkpoint data
-// barriers, root syncs, and journal header syncs — until ResumeSyncs. Writes
+// DeferSyncs suspends the durability barriers the collection's Device and
+// recovery journal issue on the mutation and checkpoint paths — per-mutation
+// journal syncs, checkpoint data barriers, root syncs, and journal header
+// syncs — until ResumeSyncs. In-place materialization commits (enabled only by
+// MaterializationDamageGranule) and database transaction decision logs keep
+// their barriers. Writes
 // still reach the operating system in their ordinary order and readers are
 // unaffected, but an acknowledged mutation is no longer durable: after a crash
 // while deferred the file set may hold any mixture of old and new pages, and it
@@ -46,12 +47,21 @@ func (c *Collection) ResumeSyncs() error {
 			return err
 		}
 	}
-	return storeio.DataSync(c.file)
+	return c.syncDeferral.Fence(c.file)
 }
 
 // SyncsDeferred reports whether DeferSyncs is in effect.
 func (c *Collection) SyncsDeferred() bool {
 	return c != nil && c.syncDeferral.Deferred()
+}
+
+// ResumeFences reports how many final store-file fences ResumeSyncs has
+// issued since the collection was opened.
+func (c *Collection) ResumeFences() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.syncDeferral.Fences()
 }
 
 // DeferredSyncsSkipped reports how many barriers the collection omitted while

@@ -112,8 +112,26 @@ func TestBulkLoadDefersBarriersUntilEnd(t *testing.T) {
 	if _, err := db.Exec(`CREATE INDEX items_v ON items (v)`); err != nil {
 		t.Fatal(err)
 	}
+	// At every directory fence End issues, each live table must already be
+	// fenced; the marker must still exist until the fence before its removal.
+	var dirSyncs, markerPresentSyncs int
+	d.mu.Lock()
+	d.syncDir = func(dir string) error {
+		dirSyncs++
+		if c := d.tables["items"].collection; c.SyncsDeferred() || c.ResumeFences() == 0 {
+			t.Errorf("directory %s fenced before table items was fenced", dir)
+		}
+		if _, err := os.Stat(path + bulkLoadMarkerSuffix); err == nil {
+			markerPresentSyncs++
+		}
+		return syncDirectory(dir)
+	}
+	d.mu.Unlock()
 	if err := d.endBulkLoad(ctx); err != nil {
 		t.Fatalf("endBulkLoad: %v", err)
+	}
+	if dirSyncs < 2 || markerPresentSyncs != dirSyncs-1 {
+		t.Fatalf("directory fences=%d with marker present=%d, want marker present for all but the last", dirSyncs, markerPresentSyncs)
 	}
 	if rekeyed.SyncsDeferred() {
 		t.Fatal("table still deferred after endBulkLoad")
