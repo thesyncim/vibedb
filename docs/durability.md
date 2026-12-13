@@ -90,12 +90,26 @@ reconstructs it), and **physically rooted** (primary root points to it).
   committer has already been handed, then retries once, so a slow device
   delays the write instead of failing it. The buffered and journal-backed
   lanes persist only at a checkpoint and never wait here; their pressure is
-  resolved by the collection's checkpoint. The refusal that remains,
-  `no clean unpinned Store page-cache extent is available`, means the
-  transaction's own pages, open leases, and frames awaiting a checkpoint
-  leave no contiguous run, and it reports each of those shares and the free
-  bytes. An extent occupies one run inside a `MaxPageSize` zone, so free bytes
-  scattered across zones do not add up to room for a large extent.
+  resolved by the collection's checkpoint. Those lanes keep every buffered
+  leaf and out-of-line value page dirty until a checkpoint copies it, and the
+  originals stay dirty until that copy publishes, so admission is by
+  placement, not bytes: an extent occupies one run inside a `MaxPageSize`
+  zone, and free bytes scattered across zones do not add up to room for a
+  large extent. A single-quantum dirty page takes a slot in a zone that
+  already holds dirty frames before it takes a zone of its own. Before a
+  write adds to the buffered window, the collection checks that the zones
+  holding no dirty frame cover the write and the fold after it: one zone per
+  extent, except value and free-log pages of one quantum, which share zones.
+  If they do not, it checkpoints the window first through the same path as
+  its other pressure checkpoints, so a checkpoint-group member whose group
+  has not certified its visible transactions returns
+  `ErrCheckpointGroupPressure` to the group instead. The row overlay grows on
+  top of a pending window under the same check, a fold that meets published
+  but unflushed cuts flushes them and retries once, and a columnar import
+  halves a chunk the cache cannot place. The refusal that remains, `no clean unpinned Store page-cache extent is
+  available`, means the transaction's own pages, open leases, and frames
+  awaiting a checkpoint leave no contiguous run; it reports how many zones are
+  free of dirty frames, each of those shares, and the free bytes.
 - **Platform barriers:** "Power-safe" uses the strongest barrier exposed by the
   OS (including Darwin full-sync); it cannot certify disk firmware, volatile
   controller caches, or hypervisors.
@@ -111,6 +125,6 @@ reconstructs it), and **physically rooted** (primary root points to it).
 ## Source map
 
 - Profiles & modes: [vibedb.go](../vibedb.go), [store/durable/store_file_options.go](../store/durable/store_file_options.go), [store_file_durability.go](../store/durable/store_file_durability.go)
-- Page-cache admission: [internal/storeio/write_transaction.go](../internal/storeio/write_transaction.go), [page_cache.go](../internal/storeio/page_cache.go), [write_transaction_dirty_fence_test.go](../internal/storeio/write_transaction_dirty_fence_test.go)
+- Page-cache admission: [internal/storeio/write_transaction.go](../internal/storeio/write_transaction.go), [page_cache.go](../internal/storeio/page_cache.go), [write_transaction_dirty_fence_test.go](../internal/storeio/write_transaction_dirty_fence_test.go), [page_cache_dirty_zones.go](../internal/storeio/page_cache_dirty_zones.go), [page_cache_dirty_zones_test.go](../internal/storeio/page_cache_dirty_zones_test.go), [store/durable/store_file_fold_placement.go](../store/durable/store_file_fold_placement.go), [store_file_fold_placement_test.go](../store/durable/store_file_fold_placement_test.go)
 - Journal, lifecycle & crash tests: [store/durable/store_file_journal.go](../store/durable/store_file_journal.go), [store_file_lifecycle.go](../store/durable/store_file_lifecycle.go), [store_file_journal_crash_test.go](../store/durable/store_file_journal_crash_test.go)
 - Checkpoint-group reads: [store/durable/checkpoint_group.go](../store/durable/checkpoint_group.go) (`checkpointGroupPhysicalFence`), [store_file_scan.go](../store/durable/store_file_scan.go), [checkpoint_group_read_fence_test.go](../store/durable/checkpoint_group_read_fence_test.go), [checkpoint_group_read_fence_crash_test.go](../store/durable/checkpoint_group_read_fence_crash_test.go), [checkpoint_group_uncertified_read_test.go](../store/durable/checkpoint_group_uncertified_read_test.go)

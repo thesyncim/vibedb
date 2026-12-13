@@ -481,7 +481,17 @@ func (c *Collection) publishConcurrentPrimaryMutations(
 	// every allocation-free publication in this fold window.
 	documentDelta := latestView.delta
 	replacements := uint64(0)
+	// While a buffered window is pending, its fold also renders every overlay
+	// bucket. The publisher holds writer shared and is the only goroutine that
+	// runs this check, so the writer-owned window is stable here.
+	foldFits := c.primaryOverlayFoldFitsLocked(len(requests))
 	for index, request := range requests {
+		if !foldFits {
+			for pending := index; pending < len(requests); pending++ {
+				results[pending].err = errConcurrentPrimaryPressure
+			}
+			break
+		}
 		// A group can begin below the on-disk generation ceiling but reach it
 		// before every member is assigned. Stop at the largest representable
 		// prefix and let the untouched suffix take the established path, which

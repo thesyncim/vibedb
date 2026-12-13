@@ -2332,6 +2332,9 @@ func (c *Collection) tryPrimaryUnifiedOverlayPut(
 		return false, false, false, err
 	}
 	generation := state.root.Generation + 1
+	if !c.primaryOverlayFoldFitsLocked(1) {
+		return false, false, overlay.hasPending(), nil
+	}
 	prepared, err := overlay.prepare(
 		route.Bucket, route.Hash, generation, key, canonical,
 		rawDelta, countDelta, primaryUnifiedOverlayPut, stableSlot,
@@ -2484,6 +2487,9 @@ func (c *Collection) tryPrimaryUnifiedOverlayDelete(
 		return false, false, false, storeio.ErrGenerationOrder
 	}
 	generation := state.root.Generation + 1
+	if !c.primaryOverlayFoldFitsLocked(1) {
+		return false, false, overlay.hasPending(), nil
+	}
 	prepared, err := overlay.prepare(
 		route.Bucket, route.Hash, generation, key, nil,
 		rawDelta, -1, primaryUnifiedOverlayDelete, stableSlot,

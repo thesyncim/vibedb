@@ -597,22 +597,20 @@ func (c *Collection) ensureBufferedPrimaryMutationCapacity(
 	if _, err := c.ensureSyncJournalMutationRoomLocked(valueLen); err != nil {
 		return err
 	}
-	// A buffered overflow value holds its whole out-of-line chain as volatile dirty
-	// frames until checkpoint, so a run of large values would fill the cache with
-	// unflushable frames. Keep at least half the cache free for one of them: the
-	// checkpoint that folds the pending volatile chains into durable pages must
-	// stage the re-materialization, and that staging needs as much room as the
-	// resident volatile frames it supersedes. Both deferred-canonical lanes fold
-	// through checkpointBufferedLocked, so this covers buffered and sync-journal.
-	if valueLen > c.options.InlineValueBytes && len(c.primaryPendingParents) != 0 {
-		cacheCapacity := uint64(c.options.BufferCount) *
-			uint64(c.options.PageSize)
-		if c.cache.DirtyCapacityAvailable() < cacheCapacity*3/4 {
-			if err := c.checkpointBufferedLocked(); err != nil {
-				return err
-			}
-			c.automaticCheckpoints.Add(1)
-		}
+	// The mutation adds one leaf image and, for an out-of-line value, its chain
+	// pages to the buffered window. The checkpoint that folds the window copies
+	// every buffered extent while the originals stay dirty, so the window after
+	// this mutation must still fit that fold extent by extent (see
+	// store_file_fold_placement.go).
+	// The leaf is charged as new to the window, with its own parents and no
+	// superseded frame: a few zones of slack instead of another walk of the
+	// pending parents on every mutation.
+	write := primaryFoldWrite{place: 1, unroutedLeaves: 1}
+	if !c.primaryOverflowValueIsInline(valueLen) {
+		write.place += c.primaryOverflowPageCount(valueLen)
+	}
+	if _, err := c.ensurePrimaryFoldPlacementLocked(write, true); err != nil {
+		return err
 	}
 	return c.ensureDirtyCapacityFor(
 		0,
@@ -2133,17 +2131,29 @@ func (c *Collection) materializePrimaryParentsLocked(
 		}()
 	}
 	err = c.materializePrimaryParentsOnceLocked()
-	if !c.deferredCanonicalLane() ||
-		!errors.Is(err, storeio.ErrCheckpointRequired) {
+	if !c.deferredCanonicalLane() {
+		return err
+	}
+	switch {
+	case errors.Is(err, storeio.ErrCheckpointRequired):
+	case errors.Is(err, storeio.ErrPageCachePinned) &&
+		c.committer.PublishedGeneration() > c.committer.DurableGeneration():
+		// A device-silent cut (an overlay-pressure, snapshot or barrier fold)
+		// keeps its pages dirty at its generation until a flush, and those
+		// frames can hold the zones this fold needs. Flushing them is the one
+		// relief that does not change the window.
+	default:
 		return err
 	}
 	// A deferred cut is intentionally device-silent, but each published cut
-	// still occupies one entry in the fixed committer. Snapshot-heavy workloads
-	// and long repacks can exhaust those entries before an application Flush.
-	// The failed materialization has published nothing and its transaction has
-	// already unwound here, so drain the previously published cuts and retry the
-	// unchanged VCS1 overlay against the newly durable base. The internal
-	// sentinel is bounded backpressure, not a user-visible mutation failure.
+	// still occupies one entry in the fixed committer and keeps its frames
+	// dirty. Snapshot-heavy workloads and long repacks can exhaust those
+	// entries, or the cache zones the next fold needs, before an application
+	// Flush. The failed materialization has published nothing and its
+	// transaction has already unwound here, so drain the previously published
+	// cuts and retry the unchanged VCS1 overlay against the newly durable base.
+	// The internal sentinel is bounded backpressure, not a user-visible
+	// mutation failure.
 	if err := c.flushBufferedPublishedLocked(); err != nil {
 		return err
 	}

@@ -979,6 +979,11 @@ type normalizedFileStoreOptions struct {
 	primaryUnifiedOverlayBuckets     int
 	primaryUnifiedOverlayDirtyBytes  uint64
 	primaryUnifiedOverlayParentBytes uint32
+
+	// exactIndexPages is the most exact-index pages one checkpoint fold stages:
+	// the dirty-leaf allowance plus one catalog per index and the root. Zero
+	// for an unindexed collection.
+	exactIndexPages int
 }
 
 const (
@@ -1703,6 +1708,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		singleDocumentTransactionPhysicalBytes: singleDocumentTransactionPhysicalBytes,
 		singleDocumentFreeFoldLimit:            singleDocumentFreeFoldLimit,
 		freeFoldLimit:                          freeFoldLimit,
+		exactIndexPages:                        exactIndexPages,
 		pageCatalog:                            pageCatalog,
 		indexes:                                compiled,
 		tinIndexes:                             tinDefinitions,
