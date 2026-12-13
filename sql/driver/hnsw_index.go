@@ -494,8 +494,11 @@ func (d *database) hnswRegistryLocked() (*hnswRegistry, error) {
 			}
 		}
 		if !loaded {
-			// Crash-consistency auto-reconciliation: rebuild deterministically from
-			// the authoritative durable table collection and save atomically.
+			// Crash-consistency auto-reconciliation: rebuild from the authoritative
+			// durable table collection and save atomically. The rebuilt graph has
+			// the same nodes, levels and docIDs every time, but its links depend on
+			// worker scheduling, so two rebuilds of one table are equivalent in
+			// recall rather than byte-identical.
 			if err := d.rebuildHNSWEntryLocked(entry, t); err != nil {
 				return nil, fmt.Errorf("vibedb: rebuild HNSW index %q on open: %w", meta.Name, err)
 			}
