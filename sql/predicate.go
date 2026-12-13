@@ -3306,16 +3306,22 @@ func (p *Parser) parseContainsTail(agg AggKind, path *PathExpr, pos int) (*Expr,
 		default:
 			return nil, p.errHere("expected a JSON document after '@>'")
 		}
-		isDateRange, err := p.consumeOptionalContainsTypecast()
+		cast, err := p.consumeOptionalContainsTypecast()
 		if err != nil {
 			return nil, err
 		}
-		if isDateRange {
+		if cast != containsCastJSON {
 			rhsVal := val
 			if rhsVal.Kind == OperandJSON {
 				rhsVal.Kind = OperandString
 			}
-			return p.buildDateRangeContainsPredicate("daterange_contains_range", path, rhsVal, pos, opPos), nil
+			fnName := "daterange_contains_range"
+			if cast == containsCastDate {
+				// range @> element: '2020-01-01'::date and $1::date spell the
+				// same operand as DATE '2020-01-01'.
+				fnName = "daterange_contains_date"
+			}
+			return p.buildDateRangeContainsPredicate(fnName, path, rhsVal, pos, opPos), nil
 		}
 		e := p.exprs.one()
 		*e = Expr{
@@ -3471,34 +3477,47 @@ func appendJSONQuotedString(dst []byte, s string) []byte {
 	return append(dst, '"')
 }
 
-// consumeOptionalContainsTypecast consumes an optional ::json, ::jsonb, or
-// ::daterange (with optional pg_catalog. qualification) following a '@>' operand.
-func (p *Parser) consumeOptionalContainsTypecast() (bool, error) {
-	isDateRange := false
+// containsCast is the type a '@>' operand was cast to.
+type containsCast uint8
+
+const (
+	// containsCastJSON is no cast, or a cast to JSON or JSONB.
+	containsCastJSON containsCast = iota
+	containsCastDateRange
+	containsCastDate
+)
+
+// consumeOptionalContainsTypecast consumes optional ::json, ::jsonb,
+// ::daterange, or ::date casts (with optional pg_catalog. qualification)
+// following a '@>' operand and reports the last one.
+func (p *Parser) consumeOptionalContainsTypecast() (containsCast, error) {
+	cast := containsCastJSON
 	for p.tok.kind == tokDoubleColon {
 		p.advance() // '::'
 		if p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "pg_catalog") {
 			p.advance()
 			if err := p.expect(tokDot, "'.' after pg_catalog"); err != nil {
-				return false, err
+				return cast, err
 			}
 		}
 		if p.tok.kind != tokIdent {
-			return false, p.errHere("expected JSON, JSONB, or DATERANGE type name after '::'")
+			return cast, p.errHere("expected JSON, JSONB, DATERANGE, or DATE type name after '::'")
 		}
-		if equalFoldASCII(p.tok.text, "daterange") {
-			isDateRange = true
-			p.advance()
-			continue
+		switch {
+		case equalFoldASCII(p.tok.text, "daterange"):
+			cast = containsCastDateRange
+		case equalFoldASCII(p.tok.text, "date"):
+			cast = containsCastDate
+		default:
+			target, ok := scalarCastTargetOf(p.tok.text)
+			if !ok || target != ScalarCastJSON {
+				return cast, p.errfHere("containment '@>' operand cast must be JSON, JSONB, DATERANGE, or DATE, not %q", p.tok.text)
+			}
+			cast = containsCastJSON
 		}
-		target, ok := scalarCastTargetOf(p.tok.text)
-		if !ok || target != ScalarCastJSON {
-			return false, p.errfHere("containment '@>' operand cast must be JSON, JSONB, or DATERANGE, not %q", p.tok.text)
-		}
-		isDateRange = false
 		p.advance()
 	}
-	return isDateRange, nil
+	return cast, nil
 }
 
 func comparisonOp(k tokenKind) (CmpOp, bool) {
