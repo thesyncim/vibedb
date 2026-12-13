@@ -408,7 +408,11 @@ func TestParallelBuildPersistRoundTrip(t *testing.T) {
 	if raceDetectorEnabled {
 		n = 800
 	}
-	ids, vecs, queries := makeDatasetWithQueries(n, 20, dim, 16, 0.4, 2718)
+	// Upserts get fresh vectors: reusing indexed vectors would create exact
+	// distance ties, whose order at the k boundary legitimately depends on
+	// traversal order (which reloading changes by sorting neighbor lists).
+	ids, all, queries := makeDatasetWithQueries(n+n/10, 20, dim, 16, 0.4, 2718)
+	ids, vecs, upVecs := ids[:n], all[:n], all[n:]
 	dir := t.TempDir()
 	for _, tc := range parallelTestConfigs(dim) {
 		t.Run(tc.name, func(t *testing.T) {
@@ -417,14 +421,14 @@ func TestParallelBuildPersistRoundTrip(t *testing.T) {
 			if err := b.InsertBatch(ids, vecs); err != nil {
 				t.Fatal(err)
 			}
-			if err := b.InsertBatch(ids[:n/10], vecs[n/2:n/2+n/10]); err != nil { // upserts
+			if err := b.InsertBatch(ids[:n/10], upVecs); err != nil { // upserts
 				t.Fatal(err)
 			}
 			serial := mustNew(t, tc.cfg)
 			if err := serial.InsertBatch(ids, vecs); err != nil {
 				t.Fatal(err)
 			}
-			if err := serial.InsertBatch(ids[:n/10], vecs[n/2:n/2+n/10]); err != nil {
+			if err := serial.InsertBatch(ids[:n/10], upVecs); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(serial.nodeLevels, par.nodeLevels) || serial.rngState != par.rngState {
