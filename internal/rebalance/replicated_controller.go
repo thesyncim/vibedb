@@ -212,6 +212,43 @@ func lostCatalogPublication(action Action, err error) bool {
 		errors.Is(err, gateway.ErrReplicatedCatalogConflict)
 }
 
+// settleReplicaMoveLeaderTransfer decides a leader transfer from the leadership
+// observed after it, not from the executor's reply alone. While the retiring
+// member still leads, the transfer did not take effect, whatever the reply
+// said: the step waits on BarrierLeaderTransferNotEffective with its record
+// still executing, and the next turn dispatches the same transfer again from a
+// fresh observation. Once another member leads, the transfer took effect even
+// when its reply was lost. With no leader observed, the executor's reply
+// decides: a completed transfer means the retiring member left the leadership
+// of the term the transfer was admitted in.
+func settleReplicaMoveLeaderTransfer(
+	ctx context.Context,
+	operation OperationID,
+	record gateway.ReplicatedOperationRecord,
+	plan *Plan,
+	observer ReplicatedMoveObserver,
+	executeErr error,
+) error {
+	cut, observeErr := observer.ObserveReplicaMove(ctx, operation, record, plan)
+	if observeErr != nil {
+		return fmt.Errorf("rebalance: observe leadership after %s for group %x: %w",
+			ActionTransferLeader, plan.Group().GroupID, errors.Join(executeErr, observeErr))
+	}
+	leader := cut.LeaderStatus
+	switch {
+	case isLeaderObservation(leader) && leader.MemberID == plan.request.RetiringMember:
+		cause := fmt.Errorf("member %d still leads term %d", leader.MemberID, leader.Term)
+		if executeErr != nil {
+			cause = fmt.Errorf("member %d still leads term %d: %w", leader.MemberID, leader.Term, executeErr)
+		}
+		return &BarrierError{Reason: BarrierLeaderTransferNotEffective, Cause: cause}
+	case isLeaderObservation(leader):
+		return nil
+	default:
+		return executeErr
+	}
+}
+
 // ExecuteReplicatedMoveStep recovers one immutable move intent, derives exactly
 // one action from current durable evidence, journals it before execution, and
 // journals successful completion afterwards. The optional initial plan is used
@@ -536,7 +573,14 @@ func executeReplicatedMoveStep(
 	if baseReplaced {
 		execution.BaseReplacement = true
 	}
-	if err = executor.ExecuteReplicaMove(ctx, operation, plan, execution); err != nil {
+	err = executor.ExecuteReplicaMove(ctx, operation, plan, execution)
+	if action.Kind == ActionTransferLeader {
+		err = settleReplicaMoveLeaderTransfer(ctx, operation, record, plan, observer, err)
+		if err != nil {
+			return action, err
+		}
+	}
+	if err != nil {
 		return action, fmt.Errorf("rebalance: execute %s for group %x: %w", action.Kind, plan.Group().GroupID, err)
 	}
 	if action.Kind == ActionCreateSnapshotBase && !plan.baseBound {

@@ -982,6 +982,11 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	progressMetrics.ProposalFailure = func(group raftmember.GroupKey, reason raftservice.ProposalFailureReason) {
 		fmt.Fprintf(os.Stderr, "RF3 proposal admission refused group=%x reason=%s\n", group.GroupID, reason)
 	}
+	progressMetrics.LeaderTransferSettled = func(report raftservice.LeaderTransferReport) {
+		fmt.Fprintf(os.Stderr, "RF3 leader transfer group=%x from=%d to=%d term=%d result=%s pending_ticks=%d admission=%s settlement=%s\n",
+			report.Group.GroupID, report.From, report.To, report.Term, report.Result, report.PendingTicks,
+			report.Admission, report.Settlement)
+	}
 	if len(identities) != 0 {
 		if err := progressMetrics.ConfigureGroups(identities); err != nil {
 			return errors.Join(err, lanes.Close(), servingRegistry.Close())

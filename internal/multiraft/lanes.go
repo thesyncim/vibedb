@@ -779,6 +779,14 @@ func (lane *ExecutionLane) CancelLeaderTransfer(
 	}
 	return lane.set.CancelLeaderTransfer(key, guard)
 }
+func (lane *ExecutionLane) LeaderTransferOutcome(
+	key raftmember.GroupKey, guard raftmember.LeaderTransferGuard,
+) (raftmember.LeaderTransferOutcome, bool, error) {
+	if err := lane.accepts(key); err != nil {
+		return raftmember.LeaderTransferOutcome{}, false, err
+	}
+	return lane.set.LeaderTransferOutcome(key, guard)
+}
 func (lane *ExecutionLane) RequestTick(key raftmember.GroupKey) error {
 	if err := lane.accepts(key); err != nil {
 		return err
@@ -1528,6 +1536,20 @@ func (set *ExecutionLanes) CancelLeaderTransfer(
 	key raftmember.GroupKey, guard raftmember.LeaderTransferGuard,
 ) error {
 	return set.withGroup(key, func(host *Host) error { return host.CancelLeaderTransfer(key, guard) })
+}
+func (set *ExecutionLanes) LeaderTransferOutcome(
+	key raftmember.GroupKey, guard raftmember.LeaderTransferGuard,
+) (raftmember.LeaderTransferOutcome, bool, error) {
+	var (
+		outcome raftmember.LeaderTransferOutcome
+		settled bool
+	)
+	err := set.withGroup(key, func(host *Host) error {
+		var err error
+		outcome, settled, err = host.LeaderTransferOutcome(key, guard)
+		return err
+	})
+	return outcome, settled, err
 }
 
 func (set *ExecutionLanes) RequestTick(key raftmember.GroupKey) error {

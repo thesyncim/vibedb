@@ -729,7 +729,7 @@ func (runtime *Runtime) StartReadAuthorityRound() error {
 	if err := runtime.checkUsable(); err != nil {
 		return err
 	}
-	if runtime.transferPending() {
+	if runtime.transferPending() || runtime.transferRoundsHeld() {
 		return ErrAuthorityTransferPending
 	}
 	if err := runtime.requireEmptyInputWindow(); err != nil {
@@ -852,7 +852,7 @@ func (runtime *Runtime) EnsureReadAuthorityRound() error {
 	if err := runtime.checkUsable(); err != nil {
 		return err
 	}
-	if runtime.transferPending() {
+	if runtime.transferPending() || runtime.transferRoundsHeld() {
 		return ErrAuthorityTransferPending
 	}
 	if err := runtime.requireEmptyInputWindow(); err != nil {
@@ -900,6 +900,7 @@ func (runtime *Runtime) DrainAuthorityOutbound() (OutboundMessage, bool) {
 	message := runtime.authority.outbound[0]
 	runtime.authority.outbound[0] = OutboundMessage{}
 	runtime.authority.outbound = runtime.authority.outbound[1:]
+	runtime.observeTransferAuthorityRequest(message)
 	return message, true
 }
 
@@ -1196,6 +1197,13 @@ func (runtime *Runtime) StepAuthorityMessageFrom(
 		return OutboundMessage{}, false, err
 	}
 	state := runtime.authority
+	if state != nil && message != nil && message.Kind == raftauthority.MessageGrant &&
+		message.Request.Group == authorityGroupKey(runtime.identity.Group) {
+		// A grant is transfer evidence even when the policy has since been
+		// disabled or no round accepts it any more: the voter holds the
+		// promise either way.
+		runtime.observeTransferAuthorityGrant(source, message)
+	}
 	if state == nil || state.disabled {
 		return OutboundMessage{}, false, raftauthority.ErrPolicyDisabled
 	}

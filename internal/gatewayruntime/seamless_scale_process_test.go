@@ -2409,6 +2409,11 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 	live := []*seamlessScaleNodeProcess{physical.nodes[0], physical.nodes[survivorIndex], targetProcesses[len(targetProcesses)-1]}
 	physical.requireNoLeaderProposalAborts(t, ctx, "before the cold catalog restart", -1)
 	t.Logf("scale leader watch: %s", physical.leaderWatchTotals())
+	transfers := seamlessScaleLeaderTransfers(append(append([]*seamlessScaleNodeProcess(nil), physical.nodes...), targetProcesses...))
+	t.Logf("scale leader transfers: %d settled", len(transfers))
+	for _, transfer := range transfers {
+		t.Logf("scale leader transfer: %s", transfer)
+	}
 	for _, process := range live {
 		if err := process.StopContext(ctx); err != nil {
 			t.Fatalf("stop all catalog voters for cold recovery: %v", err)
@@ -3913,6 +3918,28 @@ func seamlessScaleProcessDirectOutcomes(processes []*seamlessScaleNodeProcess) [
 		}
 	}
 	return outcomes
+}
+
+// seamlessScaleLeaderTransfers returns every settled leadership transfer the
+// processes' current lifetimes reported, one line each.
+func seamlessScaleLeaderTransfers(processes []*seamlessScaleNodeProcess) []string {
+	var transfers []string
+	for _, process := range processes {
+		command, _, diagnostic := process.runtimeSnapshot()
+		if diagnostic == nil {
+			continue
+		}
+		pid := 0
+		if command != nil && command.Process != nil {
+			pid = command.Process.Pid
+		}
+		for _, line := range strings.Split(diagnostic.String(), "\n") {
+			if strings.Contains(line, "RF3 leader transfer ") {
+				transfers = append(transfers, fmt.Sprintf("pid=%d %s", pid, line))
+			}
+		}
+	}
+	return transfers
 }
 
 type seamlessScalePhysicalCluster struct {

@@ -266,6 +266,21 @@ type applyGatedRuntime interface {
 	ApplyGated() bool
 }
 
+// leaderTransferHoldRuntime reports an admitted leadership transfer that
+// RawNode has not settled. RawNode drops every proposal in that window, so the
+// Host keeps them queued instead of turning them into refusals. The Runtime
+// bounds the window (raftmember.LeaderTransferAbortTicks); the tick that
+// aborts it, or the message that ends this leadership, wakes the group, and
+// the held proposals then enter Raft or are answered as not-leader.
+type leaderTransferHoldRuntime interface {
+	LeaderTransferHoldsProposals() bool
+}
+
+// leaderTransferOutcomeRuntime reports how an admitted transfer settled.
+type leaderTransferOutcomeRuntime interface {
+	LeaderTransferOutcomeFor(raftmember.LeaderTransferGuard) (raftmember.LeaderTransferOutcome, bool, error)
+}
+
 type readAuthoritySnapshotRuntime interface {
 	ReadAuthoritySnapshot() (raftmember.ReadAuthoritySnapshot, bool)
 }
@@ -1816,7 +1831,7 @@ func (host *Host) CheckLeaderTransferReady(
 
 // TransferLeader synchronously consumes a prepared guard at the RawNode
 // admission boundary. A nil result means only that the local core accepted
-// the request; the owner must observe the later Raft status for completion.
+// the request; LeaderTransferOutcome reports how it settles.
 func (host *Host) TransferLeader(
 	key raftmember.GroupKey, guard raftmember.LeaderTransferGuard,
 ) error {
@@ -1837,6 +1852,35 @@ func (host *Host) TransferLeader(
 		host.observeTrackedLeadership(group)
 	}
 	return err
+}
+
+// LeaderTransferOutcome reports how the transfer that TransferLeader admitted
+// under guard settled. settled is false while RawNode still holds it; the
+// Runtime settles it within raftmember.LeaderTransferAbortTicks leader ticks.
+// A Runtime without a RawNode handoff window settles at admission.
+func (host *Host) LeaderTransferOutcome(
+	key raftmember.GroupKey, guard raftmember.LeaderTransferGuard,
+) (raftmember.LeaderTransferOutcome, bool, error) {
+	group, err := host.lookup(key)
+	if err != nil {
+		return raftmember.LeaderTransferOutcome{}, false, err
+	}
+	runtime, ok := group.runtime.(leaderTransferOutcomeRuntime)
+	if !ok {
+		return raftmember.LeaderTransferOutcome{Result: raftmember.LeaderTransferCompleted}, true, nil
+	}
+	outcome, settled, err := runtime.LeaderTransferOutcomeFor(guard)
+	if err != nil {
+		// Purges a failed Runtime. A plain poll does not wake the group: the
+		// owner polls on its own turns.
+		host.finishDirectControl(group, err)
+		return raftmember.LeaderTransferOutcome{}, false, err
+	}
+	if settled && outcome.Result == raftmember.LeaderTransferNotEffective {
+		// The abort reopened proposal admission; held proposals may run.
+		host.wake(group)
+	}
+	return outcome, settled, nil
 }
 
 // CancelLeaderTransfer releases one matching pre-admission guard. It does not
@@ -2563,6 +2607,9 @@ func (host *Host) runInputBounded(
 				continue
 			}
 			if gated, ok := group.runtime.(applyGatedRuntime); ok && gated.ApplyGated() {
+				continue
+			}
+			if held, ok := group.runtime.(leaderTransferHoldRuntime); ok && held.LeaderTransferHoldsProposals() {
 				continue
 			}
 			// Adaptive write coalescing: while this group already has an

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -36,7 +37,12 @@ type ProgressMetrics struct {
 	// Calls for different reasons may be concurrent. No command or raw error
 	// is exposed. The callback runs synchronously on an owner lane and should
 	// perform only bounded local diagnostic work, not remote I/O.
-	ProposalFailure                 func(raftmember.GroupKey, ProposalFailureReason)
+	ProposalFailure func(raftmember.GroupKey, ProposalFailureReason)
+	// LeaderTransferSettled is optional and must be set before the owner
+	// starts. It receives one callback per transfer RawNode admitted, when the
+	// owner answers it. It runs synchronously on the owner lane under the same
+	// bounded-local-work rule as ProposalFailure.
+	LeaderTransferSettled           func(LeaderTransferReport)
 	proposalFailureSeen             atomic.Uint64
 	proposalBatches                 atomic.Uint64
 	proposalCommands                atomic.Uint64
@@ -192,6 +198,28 @@ func (counters *progressMetricsSchedulerCounters) snapshot(snapshot *ProgressMet
 	}
 	for index := range counters.proposalBytesReady {
 		snapshot.ProposalBytesPerReady[index] = counters.proposalBytesReady[index].Load()
+	}
+}
+
+// LeaderTransferReport describes one admitted leadership transfer when its
+// owner answered it. Admission is the time from the owner receiving the
+// request to RawNode admitting it (the target proof and readiness waits);
+// Settlement is the time from admission until the owner read the outcome, an
+// upper bound on how long the transfer held the group's proposals before it
+// settled.
+type LeaderTransferReport struct {
+	Group        raftmember.GroupKey
+	From, To     uint64
+	Term         uint64
+	Result       raftmember.LeaderTransferResult
+	PendingTicks uint32
+	Admission    time.Duration
+	Settlement   time.Duration
+}
+
+func (metrics *ProgressMetrics) observeLeaderTransfer(report LeaderTransferReport) {
+	if metrics != nil && metrics.LeaderTransferSettled != nil {
+		metrics.LeaderTransferSettled(report)
 	}
 }
 

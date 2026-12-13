@@ -21,13 +21,18 @@ const (
 	// group's leader holds an open distributed transaction, which an
 	// ownership transition refuses.
 	BarrierSourceTransactionsActive
+	// BarrierLeaderTransferNotEffective: the move's leader transfer was
+	// dispatched and the retiring member still leads, because the transfer
+	// was refused or aborted. The next pass dispatches it again.
+	BarrierLeaderTransferNotEffective
 	// BarrierReasonCount bounds the reason values.
 	BarrierReasonCount
 )
 
 var barrierReasonNames = [BarrierReasonCount]string{
-	BarrierNone:                     "none",
-	BarrierSourceTransactionsActive: "source_transactions_active",
+	BarrierNone:                       "none",
+	BarrierSourceTransactionsActive:   "source_transactions_active",
+	BarrierLeaderTransferNotEffective: "leader_transfer_not_effective",
 }
 
 func (reason BarrierReason) String() string {

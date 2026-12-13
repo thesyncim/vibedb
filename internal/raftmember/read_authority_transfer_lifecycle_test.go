@@ -143,6 +143,26 @@ func TestRuntimeLeaderTransferTimeoutAllowsFreshAuthorityInSameTerm(t *testing.T
 		t.Fatal("transfer guard remained pending after RawNode cleared LeadTransferee")
 	}
 
+	// A MsgTimeoutNow still in flight may yet start the peer's election, so no
+	// round starts for one election timeout; the peer's heartbeat responses
+	// keep this leader's quorum active meanwhile.
+	if err := runtime.StartReadAuthorityRound(); !errors.Is(err, ErrAuthorityTransferPending) {
+		t.Fatalf("round right after the transfer timed out = %v, want ErrAuthorityTransferPending", err)
+	}
+	for range raftmodel.ElectionTick {
+		term := settled.Term
+		if err := runtime.StepMessage(&raftpb.Message{
+			Type: raftpb.MsgHeartbeatResp.Enum(), From: runtimeUint64Ptr(fixture.peer),
+			To: runtimeUint64Ptr(fixture.local), Term: &term,
+		}); err != nil {
+			t.Fatalf("peer heartbeat response: %v", err)
+		}
+		if err := runtime.Tick(); err != nil {
+			t.Fatalf("holdoff tick: %v", err)
+		}
+		drainRuntime(t, runtime, nil)
+	}
+
 	fresh := startReadAuthorityRoundWithQuorum(t, fixture)
 	if fresh.Term != before.Term || fresh.Holder != fixture.local {
 		t.Fatalf("fresh authority crossed transfer timeout boundary: %+v", fresh)
