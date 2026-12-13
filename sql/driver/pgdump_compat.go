@@ -228,8 +228,8 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 	if !isSyntheticRowID(old.meta.PrimaryKey) {
 		return fmt.Errorf("%w: multiple primary keys for table %q are not allowed", ErrInvalidTableDefinition, name)
 	}
-	if len(pkPaths) == 0 || len(pkPaths) > 4 {
-		return fmt.Errorf("%w: PRIMARY KEY requires between 1 and 4 columns", ErrInvalidTableDefinition)
+	if len(pkPaths) == 0 || len(pkPaths) > maxPrimaryKeyColumns {
+		return fmt.Errorf("%w: PRIMARY KEY requires between 1 and %d columns", ErrInvalidTableDefinition, maxPrimaryKeyColumns)
 	}
 	pointers := make([]string, len(pkPaths))
 	primaries := make([]vibejson.CompiledPointer, len(pkPaths))

@@ -48,6 +48,18 @@ const (
 // runs, sockets, and the embedding process's own files.
 const maxCatalogTables = 128
 
+// maxPrimaryKeyColumns bounds a composite PRIMARY KEY on an embedded database.
+// The primary key is an ordered list of compiled pointers with no fixed-width
+// encoding; the bound is the width the SQL grammar accepts in one key list.
+// The cluster endpoint keeps its own narrower limit
+// (maxClusterPrimaryKeyColumns), because a cluster primary key is also the
+// shard routing key.
+const maxPrimaryKeyColumns = 8
+
+// maxClusterPrimaryKeyColumns is the composite PRIMARY KEY width the cluster
+// endpoint's routing profiles carry.
+const maxClusterPrimaryKeyColumns = 4
+
 // maxCatalogBytes bounds both untrusted catalog reads and prospective catalog
 // rewrites. DDL is cold, so persistCatalogLocked computes a conservative
 // allocation-free upper bound before allocating the canonical image.
@@ -552,7 +564,7 @@ func openDatabaseWithShardStorePolicy(
 	d := &database{
 		path: absolute, dataDir: absolute + ".tables", lockFile: lockFile,
 		catalog: catalogFile{Version: catalogVersion, Tables: make(map[string]*tableMeta)},
-		tables:                     make(map[string]*table), syncDir: syncDir,
+		tables:  make(map[string]*table), syncDir: syncDir,
 		txnLimits:                  defaultDriverTxnLimits(),
 		replicatedSeedRecovery:     shardPolicy.mode == shardStoreOpenReplicatedChildStageResume || shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget,
 		replicatedSeedPending:      shardPolicy.mode == shardStoreOpenReplicatedChildStageResume || shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget,

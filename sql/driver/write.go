@@ -618,8 +618,8 @@ func (d *database) createTableLockedContext(
 		return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w",
 			definition.Name, err)
 	}
-	if len(definition.PrimaryKey) > 4 {
-		return nil, fmt.Errorf("vibedb: CREATE TABLE requires at most 4 PRIMARY KEY JSON paths")
+	if len(definition.PrimaryKey) > maxPrimaryKeyColumns {
+		return nil, fmt.Errorf("vibedb: CREATE TABLE requires at most %d PRIMARY KEY JSON paths", maxPrimaryKeyColumns)
 	}
 	var pointers []string
 	var primaries []vibejson.CompiledPointer
