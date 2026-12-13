@@ -57,3 +57,35 @@ func Reserve() (string, error) {
 	address := listener.Addr().String()
 	return address, listener.Close()
 }
+
+// ReserveN returns count mutually distinct persistent loopback addresses in
+// [Low, High) that were simultaneously free when probed. Every listener is held
+// open until all count ports are chosen so no two returned addresses can ever
+// collide with one another.
+func ReserveN(count int) (addresses []string, err error) {
+	if count < 0 {
+		return nil, fmt.Errorf("loopbackport: invalid port count %d", count)
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	listeners := make([]net.Listener, 0, count)
+	defer func() {
+		for index := len(listeners) - 1; index >= 0; index-- {
+			err = errors.Join(err, listeners[index].Close())
+		}
+		if err != nil {
+			addresses = nil
+		}
+	}()
+	addresses = make([]string, count)
+	for index := range addresses {
+		listener, listenErr := Listen(net.Listen)
+		if listenErr != nil {
+			return nil, listenErr
+		}
+		listeners = append(listeners, listener)
+		addresses[index] = listener.Addr().String()
+	}
+	return addresses, nil
+}

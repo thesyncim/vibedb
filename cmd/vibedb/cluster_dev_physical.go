@@ -104,15 +104,19 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 		return devClusterManifest{}, fmt.Errorf("%w: cluster root is too long for the PostgreSQL DDL Unix socket", errDevCluster)
 	}
 	// Each process owns four shard listeners, one embedded frontend listener,
-	// and a separate gateway-control listener. Reserve requested PG bindings
-	// before assigning those ports, and fail before writing durable identities
-	// when a caller's requested endpoint is unavailable.
+	// and a separate gateway-control listener. Reserve requested PG and
+	// observability HTTP bindings before assigning those ports, and fail before
+	// writing durable identities when a caller's requested endpoint is
+	// unavailable or overlaps another requested endpoint.
 	physical := options.physicalNodes
-	pgAddresses := options.pgListens
-	if len(pgAddresses) == 0 && options.pgListen != "" {
-		pgAddresses = []string{options.pgListen}
+	reserved := make([]string, 0, len(options.pgListens)+len(options.metricsHTTPListens)+1)
+	if len(options.pgListens) != 0 {
+		reserved = append(reserved, options.pgListens...)
+	} else if options.pgListen != "" {
+		reserved = append(reserved, options.pgListen)
 	}
-	ports, err := reserveDevPorts(1+physical*6, pgAddresses...)
+	reserved = append(reserved, options.metricsHTTPListens...)
+	ports, err := reserveDevPorts(1+physical*6, reserved...)
 	if err != nil {
 		return devClusterManifest{}, err
 	}

@@ -204,6 +204,91 @@ func TestInitializeDevPhysicalClusterRejectsBusyPGBeforeWritingIdentity(t *testi
 	}
 }
 
+func TestInitializeDevPhysicalClusterReservesMetricsListens(t *testing.T) {
+	t.Run("rejects_busy_metrics_before_writing_identity", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		free, err := loopbackport.ReserveN(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.MkdirTemp("", "dev-metrics-busy-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(root) })
+		_, err = initializeDevPhysicalCluster(devClusterOptions{
+			root:               root,
+			replicas:           3,
+			physicalNodes:      3,
+			metricsHTTPListens: []string{listener.Addr().String(), free[0], free[1]},
+		}, filepath.Join(root, "cluster.vibejson"))
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("busy metrics endpoint error=%v, want EADDRINUSE", err)
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("busy metrics endpoint left durable initialization behind: entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("rejects_metrics_overlapping_pg_before_writing_identity", func(t *testing.T) {
+		addrs, err := loopbackport.ReserveN(3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.MkdirTemp("", "dev-metrics-dup-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(root) })
+		_, err = initializeDevPhysicalCluster(devClusterOptions{
+			root:               root,
+			replicas:           3,
+			physicalNodes:      3,
+			pgListen:           addrs[0],
+			metricsHTTPListens: addrs,
+		}, filepath.Join(root, "cluster.vibejson"))
+		if !errors.Is(err, errDevCluster) {
+			t.Fatalf("overlapping PG/metrics endpoint error=%v, want errDevCluster", err)
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("overlapping endpoint left durable initialization behind: entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("holds_metrics_during_internal_allocation", func(t *testing.T) {
+		addrs, err := loopbackport.ReserveN(4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requested := append([]string(nil), addrs...)
+		ports, err := reserveDevPortsUsing(1+3*6, requested, func(network, address string) (net.Listener, error) {
+			if !slices.Contains(requested, address) {
+				for _, held := range requested {
+					probe, probeErr := net.Listen(network, held)
+					if probeErr == nil {
+						probe.Close()
+						t.Fatalf("requested endpoint %q unreserved during internal port allocation", held)
+					}
+					if !errors.Is(probeErr, syscall.EADDRINUSE) {
+						t.Fatalf("reservation probe %q: %v", held, probeErr)
+					}
+				}
+			}
+			return net.Listen(network, address)
+		})
+		if err != nil || len(ports) != 1+3*6 {
+			t.Fatalf("ports=%v err=%v", ports, err)
+		}
+		assertDevPortsCanBindTogether(t, append(requested, ports...))
+	})
+}
+
 type devPortCloseProbe struct {
 	net.Listener
 	failure error

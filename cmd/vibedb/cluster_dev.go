@@ -532,6 +532,7 @@ func (a devPrepareApply) equal(other devPrepareApply) bool {
 		a.RequestLedgerRangeEnd == other.RequestLedgerRangeEnd &&
 		a.RequestLedgerRangeIdentity == other.RequestLedgerRangeIdentity
 }
+
 type devPrepareListeners struct {
 	Peer     string `json:"peer"`
 	Native   string `json:"native"`
@@ -578,6 +579,7 @@ type devClusterOptions struct {
 	physicalNodes                    int
 	pgListen                         string
 	pgListens                        []string
+	metricsHTTPListens               []string
 	tlsCACertificate                 string
 	tlsCAKey                         string
 	readAuthority                    bool
@@ -712,7 +714,7 @@ func runClusterDev(args []string) int {
 		return 1
 	}
 	defer unlock()
-	manifest, err := ensureDevCluster(devClusterOptions{root: abs, replicas: *replicas, shardBinary: shard, gatewayBinary: gw, nodeLog: *nodeLog, physicalNodes: *physicalNodes, pgListen: *pgListen, pgListens: listeners, tlsCACertificate: *tlsCACertificate, tlsCAKey: *tlsCAKey, readAuthority: *readAuthority, readAuthoritySet: readAuthoritySet})
+	manifest, err := ensureDevCluster(devClusterOptions{root: abs, replicas: *replicas, shardBinary: shard, gatewayBinary: gw, nodeLog: *nodeLog, physicalNodes: *physicalNodes, pgListen: *pgListen, pgListens: listeners, metricsHTTPListens: metricsListeners, tlsCACertificate: *tlsCACertificate, tlsCAKey: *tlsCAKey, readAuthority: *readAuthority, readAuthoritySet: readAuthoritySet})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cluster dev: %v\n", err)
 		return 1
@@ -2148,21 +2150,21 @@ func (d *devDiagnostics) String() string {
 	return tail.String()
 }
 
-func reserveDevPorts(count int, pgAddresses ...string) ([]string, error) {
-	return reserveDevPortsUsing(count, pgAddresses, net.Listen)
+func reserveDevPorts(count int, reservedAddresses ...string) ([]string, error) {
+	return reserveDevPortsUsing(count, reservedAddresses, net.Listen)
 }
 
-func reserveDevPortsUsing(count int, pgAddresses []string, listen func(string, string) (net.Listener, error)) (addresses []string, err error) {
+func reserveDevPortsUsing(count int, reservedAddresses []string, listen func(string, string) (net.Listener, error)) (addresses []string, err error) {
 	if count < 0 {
 		return nil, errDevCluster
 	}
-	seen := make(map[string]bool, len(pgAddresses))
-	for _, address := range pgAddresses {
+	seen := make(map[string]bool, len(reservedAddresses))
+	for _, address := range reservedAddresses {
 		if address == "" {
 			continue
 		}
 		if !validDevPGAddress(address) || seen[address] {
-			return nil, fmt.Errorf("%w: PostgreSQL endpoints must be distinct literal loopback addresses", errDevCluster)
+			return nil, fmt.Errorf("%w: requested listener endpoints must be distinct literal loopback addresses", errDevCluster)
 		}
 		seen[address] = true
 	}
@@ -2175,16 +2177,17 @@ func reserveDevPortsUsing(count int, pgAddresses []string, listen func(string, s
 			addresses = nil
 		}
 	}()
-	// Hold the requested PG bindings while the kernel assigns every internal
-	// ephemeral port. Binding the actual addresses also handles address-family
+	// Hold every caller-requested binding (PostgreSQL and observability HTTP)
+	// while choosing internal ports so no shard or gateway listener collides
+	// with them. Binding the actual addresses also handles address-family
 	// aliases according to the same socket rules used by the child processes.
-	for _, address := range pgAddresses {
+	for _, address := range reservedAddresses {
 		if address == "" {
 			continue
 		}
 		listener, listenErr := listen("tcp", address)
 		if listenErr != nil {
-			return nil, fmt.Errorf("reserve PostgreSQL listener %q: %w", address, listenErr)
+			return nil, fmt.Errorf("reserve requested listener %q: %w", address, listenErr)
 		}
 		listeners = append(listeners, listener)
 	}

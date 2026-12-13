@@ -77,14 +77,12 @@ func newPreparedWriteDDLFixture(t *testing.T) *preparedWriteDDLFixture {
 	if err := os.Mkdir(f.fault, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if f.pgListen, err = loopbackport.Reserve(); err != nil {
+	reservedPorts, err := loopbackport.ReserveN(1 + len(f.metrics))
+	if err != nil {
 		t.Fatal(err)
 	}
-	for index := range f.metrics {
-		if f.metrics[index], err = loopbackport.Reserve(); err != nil {
-			t.Fatal(err)
-		}
-	}
+	f.pgListen = reservedPorts[0]
+	copy(f.metrics, reservedPorts[1:])
 	state := filepath.Join(root, "state")
 	process := &rf3testfixture.ExternalProcess{Binary: filepath.Join(bin, "vibedb"),
 		Args: []string{"cluster", "dev", "--root", state, "--pg-listen", f.pgListen,
