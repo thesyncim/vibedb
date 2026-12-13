@@ -1499,6 +1499,32 @@ func (n *Node) TransferLeader(transferee uint64) error {
 	return nil
 }
 
+// AbortLeaderTransfer ends this leader's pending handoff so it proposes
+// again. RawNode drops every proposal while a transfer is pending and aborts
+// one on its own only after a full election timeout; the caller bounds the
+// wait instead. A MsgTransferLeader naming the leader itself aborts the
+// pending transfer and is then ignored as a transfer to self. It returns false,
+// without input, when this Node is not a leader with a pending transfer.
+func (n *Node) AbortLeaderTransfer() (bool, error) {
+	if n == nil || n.raw == nil {
+		return false, ErrNotLeader
+	}
+	status := n.raw.BasicStatus()
+	if status.RaftState != raft.StateLeader || status.LeadTransferee == raft.None {
+		return false, nil
+	}
+	if err := n.admitProtocolInput("AbortLeaderTransfer", 1, 0); err != nil {
+		return false, err
+	}
+	n.raw.TransferLeader(n.id)
+	n.observeCommitAdvancement()
+	n.recordProtocolInput(1, 0)
+	if n.raw.BasicStatus().LeadTransferee != raft.None {
+		return false, ErrLeaderTransferPending
+	}
+	return true, nil
+}
+
 // Propose submits a normal entry. The payload is copied, behind the leader's
 // entry stamp, before the core can retain it. An empty payload stays an empty,
 // unstamped entry.

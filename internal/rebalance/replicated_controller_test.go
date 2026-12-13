@@ -198,6 +198,9 @@ type moveActionExecutor struct {
 	// target, when set, is the observer whose target installs the snapshot
 	// base a completed snapshot step creates, as a real target does.
 	target *fixedMoveObserver
+	// leadership, when set, is the observer whose leader a completed leader
+	// transfer replaces with the transferee at the next term.
+	leadership *fixedMoveObserver
 }
 
 func (executor *moveActionExecutor) ExecuteReplicaMove(
@@ -218,6 +221,12 @@ func (executor *moveActionExecutor) ExecuteReplicaMove(
 	}
 	if action.Kind == ActionCreateSnapshotBase && executor.target != nil {
 		installMoveTestBase(&executor.target.cut, plan)
+	}
+	if action.Kind == ActionTransferLeader && executor.leadership != nil {
+		cut := &executor.leadership.cut
+		next := leaderStatus(action.Member, cut.LeaderStatus.Commit)
+		next.Term = cut.LeaderStatus.Term + 1
+		cut.LeaderStatus = next
 	}
 	return nil
 }
@@ -389,7 +398,7 @@ func TestReplicatedMoveControllerRecoversBoundIntentAfterPromotion(t *testing.T)
 			Digest:   bound.baseDigest,
 		},
 	}}
-	executor := &moveActionExecutor{journal: journal}
+	executor := &moveActionExecutor{journal: journal, leadership: observer}
 	action, err := ExecuteReplicatedMoveStep(
 		context.Background(), plan.OperationID(), nil, journal, observer, executor,
 	)

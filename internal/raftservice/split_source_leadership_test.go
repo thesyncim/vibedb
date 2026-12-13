@@ -37,6 +37,11 @@ func (*splitLeadershipHost) TransferLeader(raftmember.GroupKey, raftmember.Leade
 func (*splitLeadershipHost) CancelLeaderTransfer(raftmember.GroupKey, raftmember.LeaderTransferGuard) error {
 	return nil
 }
+func (*splitLeadershipHost) LeaderTransferOutcome(
+	raftmember.GroupKey, raftmember.LeaderTransferGuard,
+) (raftmember.LeaderTransferOutcome, bool, error) {
+	return raftmember.LeaderTransferOutcome{Result: raftmember.LeaderTransferCompleted}, true, nil
+}
 
 func TestSplitSourceLeadershipRequiresExactLeaderAndExistingVoter(t *testing.T) {
 	fence := ServingFence{Group: peerServerTestGroup(), AllocationGeneration: 1,

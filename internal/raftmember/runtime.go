@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/nodemem"
@@ -524,6 +525,12 @@ const (
 type leaderTransferState struct {
 	guard LeaderTransferGuard
 	phase leaderTransferPhase
+	// pendingTicks counts leader ticks since RawNode admitted the transfer.
+	pendingTicks uint32
+	// authorityRefused records that readiness was refused at least once by
+	// a live read-authority promise or an unproven target; see
+	// holdRoundsForCanceledTransfer.
+	authorityRefused bool
 }
 
 // Progressed reports whether DriveReady performed one lifecycle operation.
@@ -560,8 +567,19 @@ type Runtime struct {
 	authority              *runtimeAuthority
 	leaderTransfer         *leaderTransferState
 	leaderTransferSequence uint64
+	leaderTransferOutcome  LeaderTransferOutcome
+	leaderTransferStats    LeaderTransferStats
+	leaderTransferHandoff  leaderTransferHandoff
+	transferEvidence       transferEvidence
 	failure                error
 	state                  runtimeLifecycleState
+
+	// transferRoundHoldoff (authority clock, in transferRoundHoldoffTerm) and
+	// transferRoundHoldoffTicks keep read-authority rounds from starting after
+	// a canceled or an aborted transfer; see transferRoundsHeld.
+	transferRoundHoldoff      time.Duration
+	transferRoundHoldoffTerm  uint64
+	transferRoundHoldoffTicks uint32
 
 	// applyGate excludes the lane from the SQL apply owner while a WAL
 	// maintenance worker holds (or is about to take) its lock. Only the lane
@@ -1691,7 +1709,17 @@ func (runtime *Runtime) CheckLeaderTransferReady(guard LeaderTransferGuard) erro
 		status.Lead != guard.memberID || status.RaftState != raft.StateLeader {
 		return ErrLeaderTransferGuard
 	}
-	return runtime.node.CheckLeaderTransferReady(guard.target)
+	err := runtime.node.CheckLeaderTransferReady(guard.target)
+	if err == nil {
+		err = runtime.proveLeaderTransferTarget(guard.target)
+	}
+	// Sticky for the preparation: a later poll refused for another reason
+	// does not mean authority stopped holding the transfer back. (A Ready
+	// window refusal returns above and leaves the flag as it was.)
+	if errors.Is(err, ErrAuthorityElectionBlocked) || errors.Is(err, ErrLeaderTransferTargetUnproven) {
+		state.authorityRefused = true
+	}
+	return err
 }
 
 // TransferLeader consumes a matching prepared guard at the synchronous
@@ -1715,13 +1743,21 @@ func (runtime *Runtime) TransferLeader(guard LeaderTransferGuard) error {
 	if err := runtime.node.CheckLeaderTransferReady(guard.target); err != nil {
 		return err
 	}
+	// The proof is part of the guard: it is checked here, at admission, not
+	// only where the transfer was planned.
+	if err := runtime.proveLeaderTransferTarget(guard.target); err != nil {
+		return err
+	}
 	if err := runtime.node.TransferLeader(guard.target); err != nil {
 		return err
 	}
 	// Keep the same guard until RawNode's status proves that the transfer has
-	// either changed term/role or genuinely timed out with this leader still in
-	// place. A caller cannot cancel or replay a consumed guard.
+	// changed term/role, or until this Runtime aborts it at
+	// LeaderTransferAbortTicks. A caller cannot cancel or replay a consumed
+	// guard; LeaderTransferOutcomeFor reports how it settled.
 	state.phase = leaderTransferRaftPending
+	state.pendingTicks = 0
+	runtime.leaderTransferStats.Admitted++
 	runtime.refreshAuthority()
 	return nil
 }
@@ -1743,6 +1779,9 @@ func (runtime *Runtime) CancelLeaderTransfer(guard LeaderTransferGuard) error {
 		return ErrLeaderTransferInProgress
 	}
 	runtime.leaderTransfer = nil
+	if state.authorityRefused {
+		runtime.holdRoundsForCanceledTransfer()
+	}
 	return nil
 }
 
@@ -1778,12 +1817,11 @@ func (runtime *Runtime) refreshLeaderTransfer() {
 	}
 	state := runtime.leaderTransfer
 	status := runtime.node.Status()
-	if status.GetTerm() != state.guard.term || status.ID != state.guard.memberID ||
-		status.Lead != state.guard.memberID || status.RaftState != raft.StateLeader {
-		runtime.leaderTransfer = nil
+	if runtime.refreshLeaderTransferOutcome(state, status) {
 		return
 	}
-	if state.phase == leaderTransferRaftPending && status.LeadTransferee == raft.None {
+	if status.GetTerm() != state.guard.term || status.ID != state.guard.memberID ||
+		status.Lead != state.guard.memberID || status.RaftState != raft.StateLeader {
 		runtime.leaderTransfer = nil
 	}
 }
@@ -1816,6 +1854,12 @@ func (runtime *Runtime) stepMessage(message *pb.Message, owned bool) error {
 		}
 		return err
 	}
+	// A pre-vote message carries a term its sender has not adopted, so it is
+	// no evidence that the sender has left an earlier term.
+	from, term := message.GetFrom(), message.GetTerm()
+	if kind := message.GetType(); kind == pb.MsgPreVote || kind == pb.MsgPreVoteResp {
+		from = 0
+	}
 	var err error
 	if owned {
 		err = runtime.node.StepOwned(message)
@@ -1824,6 +1868,7 @@ func (runtime *Runtime) stepMessage(message *pb.Message, owned bool) error {
 	}
 	runtime.refreshAuthority()
 	if err == nil {
+		runtime.observeTransferPeer(from, term)
 		runtime.tracePeerStage("receive", message)
 	}
 	return err
@@ -1847,6 +1892,11 @@ func (runtime *Runtime) Tick() error {
 	runtime.tickWALGeneration()
 	err := runtime.node.Tick()
 	runtime.refreshAuthority()
+	// The transfer bound counts every Host tick, including one the election
+	// gate refused, so a gated tick cannot extend it.
+	if transferErr := runtime.tickLeaderTransfer(); transferErr != nil {
+		return errors.Join(err, transferErr)
+	}
 	return err
 }
 

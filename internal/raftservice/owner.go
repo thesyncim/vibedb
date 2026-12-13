@@ -1068,6 +1068,7 @@ type ownerHost interface {
 	CheckLeaderTransferReady(raftmember.GroupKey, raftmember.LeaderTransferGuard) error
 	TransferLeader(raftmember.GroupKey, raftmember.LeaderTransferGuard) error
 	CancelLeaderTransfer(raftmember.GroupKey, raftmember.LeaderTransferGuard) error
+	LeaderTransferOutcome(raftmember.GroupKey, raftmember.LeaderTransferGuard) (raftmember.LeaderTransferOutcome, bool, error)
 	RequestTick(raftmember.GroupKey) error
 	RequestCampaign(raftmember.GroupKey) error
 	Publication(raftmember.GroupKey) (raftmodel.Publication, error)
@@ -1217,6 +1218,12 @@ type pendingLeaderTransfer struct {
 	request  ownerRequest
 	guard    raftmember.LeaderTransferGuard
 	prepared bool
+	// admitted: RawNode accepted the transfer. The request is answered only
+	// once the Runtime settles it (raftmember.LeaderTransferAbortTicks bounds
+	// that), so a nil reply means this leader left the guard's term.
+	admitted bool
+	// received and admittedAt time the transfer for LeaderTransferReport.
+	received, admittedAt time.Time
 }
 
 // One accepted ownership proposal per command fence and leadership term is
@@ -4132,6 +4139,7 @@ func (owner *Owner) beginLeaderTransfer(request ownerRequest) error {
 func (owner *Owner) retainPendingLeaderTransfer(
 	key raftmember.GroupKey, pending *pendingLeaderTransfer,
 ) {
+	pending.received = time.Now()
 	owner.pendingTransfers[key] = pending
 	owner.pendingTransferOrder = append(owner.pendingTransferOrder, key)
 	if owner.pendingTransferSweep > 0 {
@@ -4200,6 +4208,7 @@ func (owner *Owner) prepareLeaderTransferRequest(
 func leaderTransferRetryable(err error) bool {
 	return errors.Is(err, raftmodel.ErrReadyPending) ||
 		errors.Is(err, raftmember.ErrAuthorityElectionBlocked) ||
+		errors.Is(err, raftmember.ErrLeaderTransferTargetUnproven) ||
 		errors.Is(err, ErrMembershipNotCaughtUp) ||
 		errors.Is(err, raftmember.ErrResultSettlementPending)
 }
@@ -4257,6 +4266,10 @@ func (owner *Owner) advancePendingLeaderTransfers() error {
 		if pending == nil {
 			delete(owner.pendingTransfers, key)
 			owner.untrackPendingLeaderTransfer(key)
+			continue
+		}
+		if pending.admitted {
+			owner.settleAdmittedLeaderTransfer(key, pending)
 			continue
 		}
 		delivery := pending.request.transferDelivery
@@ -4333,9 +4346,14 @@ func (owner *Owner) advancePendingLeaderTransfers() error {
 			continue
 		}
 		err := owner.host.TransferLeader(key, pending.guard)
-		if err != nil {
-			_ = owner.host.CancelLeaderTransfer(key, pending.guard)
+		if err == nil {
+			// Answer once the Runtime settles the admitted transfer. The
+			// owner turns that run its ticks and peer messages poll it.
+			pending.admitted, pending.admittedAt = true, time.Now()
+			owner.settleAdmittedLeaderTransfer(key, pending)
+			continue
 		}
+		_ = owner.host.CancelLeaderTransfer(key, pending.guard)
 		if delivery != nil {
 			delivery.state.Store(transferDeliveryCompleted)
 		}
@@ -4349,6 +4367,33 @@ func (owner *Owner) advancePendingLeaderTransfers() error {
 		owner.notifyTransfer()
 	}
 	return nil
+}
+
+// settleAdmittedLeaderTransfer answers an admitted transfer once its Runtime
+// settled it: nil when this leader left the guard's term, and
+// raftmember.ErrLeaderTransferNotEffective when the transfer was aborted with
+// this leader still in place. Dispatching is one-way, so a caller that
+// canceled after admission also waits for this bounded outcome.
+func (owner *Owner) settleAdmittedLeaderTransfer(key raftmember.GroupKey, pending *pendingLeaderTransfer) {
+	outcome, settled, err := owner.host.LeaderTransferOutcome(key, pending.guard)
+	if err != nil {
+		owner.settlePendingLeaderTransfer(key, pending, err)
+		return
+	}
+	if !settled {
+		return
+	}
+	owner.metrics.observeLeaderTransfer(LeaderTransferReport{
+		Group: key, From: pending.guard.Member(), To: pending.guard.Target(), Term: pending.guard.Term(),
+		Result: outcome.Result, PendingTicks: outcome.Ticks,
+		Admission:  pending.admittedAt.Sub(pending.received),
+		Settlement: time.Since(pending.admittedAt),
+	})
+	if outcome.Result == raftmember.LeaderTransferCompleted {
+		owner.settlePendingLeaderTransfer(key, pending, nil)
+		return
+	}
+	owner.settlePendingLeaderTransfer(key, pending, raftmember.ErrLeaderTransferNotEffective)
 }
 
 func (owner *Owner) finishPendingLeaderTransfers(cause error) {
@@ -5332,7 +5377,8 @@ func (owner *Owner) enqueue(ctx context.Context, request ownerRequest) (ownerRep
 					return ownerReply{}, errors.Join(errOwnerTransferCanceled, cause)
 				}
 				// Dispatching is one-way. The owner completes the synchronous
-				// Host admission before publishing this buffered result.
+				// Host admission and the transfer's bounded outcome before
+				// publishing this buffered result.
 				reply := request.reply.recv()
 				if pooled {
 					owner.releaseReplySlot(request.reply)

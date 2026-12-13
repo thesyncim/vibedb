@@ -229,6 +229,31 @@ sequenceDiagram
   macOS/non-Linux platforms stay on `ReadIndex`.
 - **Tradeoff:** Leader crash failover waits up to `D` for voter promises to
   expire before electing a replacement.
+- **Planned leadership transfer:** preparing a transfer stops new rounds, and
+  the leader admits it only once its own promises have lapsed and it can
+  prove, on its own clock, that the target and enough voters to elect it hold
+  none either. A voter's promise to an earlier leader predates the first
+  message the leader heard from it in this term, pre-vote traffic aside,
+  since a pre-vote carries a term its sender has not entered; a promise to
+  this leader predates the grant's arrival, or, for a request whose grant
+  never arrived, one quarantine after the request left. Each bound is
+  extended by one quarantine. A voter that still held a promise would drop the target's
+  `MsgTimeoutNow` or its vote request, and the transfer would hold the
+  group's proposals without moving leadership. The bound for an unanswered
+  request assumes it was delivered within one quarantine; past that, the
+  transfer's tick bound ([topology changes](topology-changes.md#leader-transfer))
+  ends it. The proof also applies after a roster change has disabled the
+  authority: no new promise is granted, but those granted under the old
+  roster still refuse election traffic until they lapse.
+- **After a transfer that did not happen:** when a prepared transfer is
+  canceled before admission while a promise or the proof was holding it back,
+  typically because its caller's deadline passed first, the leader starts no
+  round until one quarantine after every voter is proven, and at most two
+  quarantines after the cancel. Otherwise fresh grants would restart the wait
+  for the caller's retry. After an admitted transfer was aborted, the
+  leader starts no round for one election timeout: a `MsgTimeoutNow` still
+  in flight would start an election that newly granted promises would
+  refuse. Reads use `ReadIndex` meanwhile.
 - **Idle quiescence:** a leader never extends its lease while
   [quiesced](replication.md#idle-quiescence). Quiescing leaves the current
   round alone, so lease reads are served from it with the group still asleep

@@ -240,6 +240,17 @@ func newReadAuthorityLeaderFixture(t testing.TB, seed byte) readAuthorityFollowe
 	if err != nil || status.RaftState != raft.StateLeader || status.LeaderID != identity.MemberID {
 		t.Fatalf("leader status = %+v err=%v", status, err)
 	}
+	// A leader transfer needs evidence that the peer holds no promise: a
+	// message from it in this term, at least one quarantine ago.
+	term := status.Term
+	if err := fixture.runtime.StepMessage(&pb.Message{
+		Type: pb.MsgHeartbeatResp.Enum(), From: runtimeUint64Ptr(peer),
+		To: runtimeUint64Ptr(identity.MemberID), Term: &term,
+	}); err != nil {
+		t.Fatalf("peer heartbeat response: %v", err)
+	}
+	drainRuntime(t, fixture.runtime, nil)
+	state.clock.now += quarantine
 	return state
 }
 

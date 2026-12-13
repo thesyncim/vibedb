@@ -215,6 +215,56 @@ controller as an unnamed execution failure, because the replica-action
 control stream returns no reason, and is retried; the next pass reads the
 open transaction and records the barrier.
 
+### Leader transfer
+
+A move's leader transfer is decided by the leadership observed after it. The
+controller dispatches the transfer to the group's leader and then observes the
+group again. While the retiring member still leads, the step waits on barrier
+`leader_transfer_not_effective` (`vibedb_move_barriers_total`), the record
+stays at the transfer, and the next pass dispatches it again. That covers a
+transfer that was refused, one that was aborted, and one still waiting for
+admission when its request's deadline passed. Once another member leads, the
+step is applied, including when the transfer's reply was lost. A barrier is
+not a failure, so the retry takes no failure backoff.
+
+On the leader, the transfer admits only a target that can take over at once.
+The target must be replicating, recently active, without a pending snapshot,
+and hold every committed entry. RawNode sends it the uncommitted tail with
+`MsgTimeoutNow`. The target and enough voters to elect it must also hold no
+read-authority promise
+([reads and time](reads-and-time.md#read-authority)). The node checks this
+proof again at admission, not only when it chooses the target. Until it
+holds, the transfer waits unadmitted and the group keeps proposing.
+
+RawNode drops every proposal while an admitted transfer is pending and
+abandons the transfer only after an election timeout. The node holds those
+proposals in its queue instead, and ends the transfer within
+`LeaderTransferAbortTicks`: five heartbeat ticks, half the election timeout,
+250 ms at the 50 ms tick. Each transfer has one of two outcomes, and the node
+answers the transfer request only with that outcome:
+
+- **Completed:** the leader left its term. The held proposals stay queued
+  until this member learns the new leader, within the same tick bound. They
+  are then refused as not leader before entering Raft. The shard answers the
+  refusal as an unknown outcome with its state re-read after the refusal,
+  which names the new leader. The gateway sends the same command bytes to
+  that leader next, without the failover backoff it takes when no leader is
+  named. A proposal this member admitted before the transfer is in the log
+  the target received before `MsgTimeoutNow`, and the new leader commits it.
+  Its waiter is answered as an unknown outcome, and the gateway resends the
+  same bytes, with the same session sequence. Session deduplication on the
+  new leader then returns the stored result instead of applying it again.
+- **Not effective:** the bound aborted the transfer with this member still
+  leading the same term. The held proposals enter Raft in that term, and the
+  request is answered with `ErrLeaderTransferNotEffective`.
+
+Every settled transfer writes one stderr line on the leader's node:
+`RF3 leader transfer group=… from=… to=… term=… result=completed|not_effective
+pending_ticks=… admission=… settlement=…`. `admission` is the proof and
+readiness wait before RawNode admitted the transfer. `settlement` is the time
+from admission until the owner read the outcome, an upper bound on how long
+the transfer held the group's proposals before it settled.
+
 ### Gateways behind an applied step
 
 A source applies a split's or move's ownership step before the catalog

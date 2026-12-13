@@ -56,6 +56,9 @@ type ownerTransferHost struct {
 	readyCalls          map[raftmember.GroupKey]int
 	cancelCalls         map[raftmember.GroupKey]int
 	transferCalls       map[raftmember.GroupKey]int
+	outcomeCalls        map[raftmember.GroupKey]int
+	outcomes            map[raftmember.GroupKey][]raftmember.LeaderTransferOutcome
+	outcomeSeen         chan raftmember.GroupKey
 	readyChecksSinceRun int
 	maxReadyChecksTurn  int
 }
@@ -81,6 +84,8 @@ func newOwnerTransferHost() *ownerTransferHost {
 		readyCalls:     make(map[raftmember.GroupKey]int),
 		cancelCalls:    make(map[raftmember.GroupKey]int),
 		transferCalls:  make(map[raftmember.GroupKey]int),
+		outcomeCalls:   make(map[raftmember.GroupKey]int),
+		outcomes:       make(map[raftmember.GroupKey][]raftmember.LeaderTransferOutcome),
 	}
 }
 
@@ -182,6 +187,23 @@ func (host *ownerTransferHost) CancelLeaderTransfer(
 	host.mu.Unlock()
 	signalOwnerTransferGroup(host.cancelSeen, group)
 	return nil
+}
+
+// LeaderTransferOutcome settles an admitted transfer as completed unless the
+// test set outcomes for the group; an outcome is consumed once reported.
+func (host *ownerTransferHost) LeaderTransferOutcome(
+	group raftmember.GroupKey, _ raftmember.LeaderTransferGuard,
+) (raftmember.LeaderTransferOutcome, bool, error) {
+	host.mu.Lock()
+	host.outcomeCalls[group]++
+	next := raftmember.LeaderTransferOutcome{Result: raftmember.LeaderTransferCompleted}
+	if pending, ok := host.outcomes[group]; ok && len(pending) != 0 {
+		next = pending[0]
+		host.outcomes[group] = pending[1:]
+	}
+	host.mu.Unlock()
+	signalOwnerTransferGroup(host.outcomeSeen, group)
+	return next, next.Result != 0, nil
 }
 
 func (host *ownerTransferHost) AdoptMessage(raftmember.GroupKey, *pb.Message) error {
@@ -964,6 +986,52 @@ func TestOwnerLeaderTransferFairnessRetainsReadsTicksAndInbound(t *testing.T) {
 		}
 	}
 	assertOwnerTransferIngressEmpty(t, fixture.owner)
+}
+
+// An admitted transfer is answered only when its Runtime settles it, and an
+// aborted transfer is answered with its typed outcome, not with success.
+func TestOwnerLeaderTransferAnswersOnSettledOutcome(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		outcome raftmember.LeaderTransferResult
+		want    error
+	}{
+		{name: "completed", outcome: raftmember.LeaderTransferCompleted},
+		{name: "not effective", outcome: raftmember.LeaderTransferNotEffective,
+			want: raftmember.ErrLeaderTransferNotEffective},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newOwnerTransferFixture(1, false)
+			fixture.host.readyErr = nil
+			fixture.host.outcomeSeen = make(chan raftmember.GroupKey, 8)
+			group := fixture.groups[0]
+			fixture.host.outcomes[group] = []raftmember.LeaderTransferOutcome{
+				{}, {Result: test.outcome, Ticks: raftmember.LeaderTransferAbortTicks},
+			}
+			startOwnerTransferFixture(t, fixture)
+			result := make(chan error, 1)
+			go func() {
+				result <- fixture.owner.TransferSplitSourceLeadership(
+					context.Background(), fixture.fences[0], 2,
+				)
+			}()
+			waitOwnerTransfer(t, fixture.host.transferSeen)
+			waitOwnerTransfer(t, fixture.host.outcomeSeen)
+			select {
+			case err := <-result:
+				t.Fatalf("unsettled admitted transfer was answered: %v", err)
+			default:
+			}
+			fixture.pulse <- struct{}{}
+			if err := waitOwnerTransfer(t, result); !errors.Is(err, test.want) || (test.want == nil) != (err == nil) {
+				t.Fatalf("settled transfer result = %v, want %v", err, test.want)
+			}
+			if len(fixture.host.cancelSeen) != 0 {
+				t.Fatal("admitted transfer was canceled")
+			}
+			assertOwnerTransferIngressEmpty(t, fixture.owner)
+		})
+	}
 }
 
 func TestOwnerLeaderTransferRetainsPendingSettlementUntilAdmission(t *testing.T) {
