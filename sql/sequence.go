@@ -29,6 +29,11 @@ type SequenceOptions struct {
 
 	HasCycle bool
 	Cycle    bool
+
+	HasOwnedBy    bool
+	OwnedByNone   bool
+	OwnedByTable  string
+	OwnedByColumn string
 }
 
 // CreateSequenceStmt is one parsed CREATE SEQUENCE statement.
@@ -41,10 +46,12 @@ type CreateSequenceStmt struct {
 
 // AlterSequenceStmt is one parsed ALTER SEQUENCE statement.
 type AlterSequenceStmt struct {
-	Name     string
-	IfExists bool
-	Options  SequenceOptions
-	Pos      int
+	Name       string
+	IfExists   bool
+	Options    SequenceOptions
+	HasOwnerTo bool
+	OwnerTo    string
+	Pos        int
 }
 
 // DropSequenceStmt is one parsed DROP SEQUENCE statement.

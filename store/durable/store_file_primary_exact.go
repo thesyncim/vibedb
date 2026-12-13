@@ -203,7 +203,17 @@ func (c *Collection) hydratePrimaryExactLeaves(
 				}
 				packLease, held, current = lease, true, entry.Leaf
 			}
-			raw, err := decoder.Member(int(entry.Member), indexID)
+			// Online CREATE INDEX reuses existing immutable pack pages without
+			// rewriting them even when a new index sorts before an existing one,
+			// shifting the existing index's canonical ordinal upward (birthID <= indexID).
+			memberID, idErr := decoder.MemberIndexID(int(entry.Member))
+			if idErr != nil {
+				return nil, idErr
+			}
+			if memberID > indexID {
+				return nil, storeio.ErrPrimaryExactPackIndex
+			}
+			raw, err := decoder.Member(int(entry.Member), memberID)
 			if err != nil {
 				return nil, err
 			}

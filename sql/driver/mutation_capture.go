@@ -317,7 +317,7 @@ func (s *stmt) captureMutationInto(
 	if err != nil {
 		return err
 	}
-	if s.mutation.Kind() == query.DMLUpdate && len(assignments) == 0 {
+	if s.mutation.Kind() == query.DMLUpdate && len(assignments) == 0 && !isSyntheticRowID(t.meta.PrimaryKey) {
 		document, documentErr := operandDocument(
 			s.mutation, s.mutation.Tree().Update.Doc, args,
 		)
@@ -387,18 +387,20 @@ func (s *stmt) captureMutationInto(
 			if err != nil {
 				return err
 			}
-			newKey, err := documentKey(
-				replacement, t.meta.PrimaryKey, t.primary,
-				limits.MaxKeyBytes,
-			)
-			if err != nil {
-				return err
-			}
-			if key != newKey {
-				return fmt.Errorf(
-					"%w: replacement key %q does not match selected key %q",
-					ErrUpdatePrimaryKey, newKey, key,
+			if !isSyntheticRowID(t.meta.PrimaryKey) {
+				newKey, err := documentKey(
+					replacement, t.meta.PrimaryKey, t.primary,
+					limits.MaxKeyBytes,
 				)
+				if err != nil {
+					return err
+				}
+				if key != newKey {
+					return fmt.Errorf(
+						"%w: replacement key %q does not match selected key %q",
+						ErrUpdatePrimaryKey, newKey, key,
+					)
+				}
 			}
 			if len(key) > limits.MaxBatchBytes-stagedBytes ||
 				len(replacement) > limits.MaxBatchBytes-stagedBytes-len(key) {
@@ -548,7 +550,7 @@ func (s *stmt) captureMutationImagesInto(
 		return err
 	}
 	var wholeDocumentKey string
-	if s.mutation.Kind() == query.DMLUpdate && len(assignments) == 0 {
+	if s.mutation.Kind() == query.DMLUpdate && len(assignments) == 0 && !isSyntheticRowID(t.meta.PrimaryKey) {
 		wholeDocumentKey, err = documentKey(
 			document, t.meta.PrimaryKey, t.primary,
 			limits.MaxKeyBytes,
@@ -667,18 +669,20 @@ func (s *stmt) captureMutationImagesInto(
 				if err != nil {
 					return err
 				}
-				newKey, keyErr := documentKey(
-					replacement, t.meta.PrimaryKey, t.primary,
-					limits.MaxKeyBytes,
-				)
-				if keyErr != nil {
-					return keyErr
-				}
-				if key != newKey {
-					return fmt.Errorf(
-						"%w: replacement key %q does not match selected key %q",
-						ErrUpdatePrimaryKey, newKey, key,
+				if !isSyntheticRowID(t.meta.PrimaryKey) {
+					newKey, keyErr := documentKey(
+						replacement, t.meta.PrimaryKey, t.primary,
+						limits.MaxKeyBytes,
 					)
+					if keyErr != nil {
+						return keyErr
+					}
+					if key != newKey {
+						return fmt.Errorf(
+							"%w: replacement key %q does not match selected key %q",
+							ErrUpdatePrimaryKey, newKey, key,
+						)
+					}
 				}
 				if len(key) > limits.MaxBatchBytes-stagedBytes ||
 					len(replacement) > limits.MaxBatchBytes-stagedBytes-len(key) {
@@ -1068,18 +1072,20 @@ func (s *stmt) captureInsertConflictImagesLocked(
 		if err := c.checkUpsertShardKeyImmutable(tree.Table, scratch, finalDoc); err != nil {
 			return err
 		}
-		newKey, err := documentKey(finalDoc, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
-		if err == nil && len(t.primaries) > 1 {
-			newKey, err = tableDocumentKey(t, finalDoc, limits.MaxKeyBytes)
-		}
-		if err != nil {
-			return err
-		}
-		if newKey != cand.key {
-			return fmt.Errorf(
-				"%w: replacement key %q does not match selected key %q",
-				ErrUpdatePrimaryKey, newKey, cand.key,
-			)
+		if !isSyntheticRowID(t.meta.PrimaryKey) {
+			newKey, err := documentKey(finalDoc, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
+			if err == nil && len(t.primaries) > 1 {
+				newKey, err = tableDocumentKey(t, finalDoc, limits.MaxKeyBytes)
+			}
+			if err != nil {
+				return err
+			}
+			if newKey != cand.key {
+				return fmt.Errorf(
+					"%w: replacement key %q does not match selected key %q",
+					ErrUpdatePrimaryKey, newKey, cand.key,
+				)
+			}
 		}
 		canonAfter, err := canonicalMutationCapturePostimage(finalDoc, limits.MaxDocumentBytes)
 		if err != nil {

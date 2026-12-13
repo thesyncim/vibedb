@@ -339,6 +339,12 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if alt == nil || t.meta == nil {
 			return nil
 		}
+		if len(alt.PrimaryKey) > 0 {
+			return d.replaceTablePrimaryKeyLockedContext(ctx, definition.Table, alt.PrimaryKey)
+		}
+		if len(alt.UniqueColumns) > 0 {
+			return d.addUniqueConstraintLockedContext(ctx, definition.Table, alt.NewName, alt.UniqueColumns)
+		}
 		if alt.ForeignKey != nil {
 			fk, fkErr := d.buildForeignKeyMetaLocked(definition.Table, t.meta, *alt.ForeignKey, t.meta.ForeignKeys)
 			if fkErr != nil {
@@ -524,6 +530,10 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		t.schemaRev = d.nextTableSchemaRevLocked()
 		d.advanceLayoutEpochLocked()
+		return nil
+	case sqlast.AlterOwnerTo, sqlast.AlterTriggerNoOp:
+		// Ownership transfer (validated at the connection RBAC boundary) and
+		// ENABLE/DISABLE TRIGGER (pg_dump --disable-triggers) are safe no-ops.
 		return nil
 	default:
 		return fmt.Errorf("vibedb: unsupported ALTER TABLE action %d", definition.Action)

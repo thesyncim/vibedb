@@ -1243,6 +1243,55 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 		return result{}, nil
 	case "pg_trgm.word_similarity_threshold", "ivfflat.probes":
 		return result{}, nil
+	case "client_encoding":
+		if !stmt.Reset {
+			v := strings.ToUpper(strings.TrimSpace(stmt.Value))
+			if v != "" && v != "UTF8" && v != "UTF-8" && v != "UNICODE" && v != "DEFAULT" {
+				return nil, fmt.Errorf("vibedb: unsupported client_encoding %q (expected UTF8)", stmt.Value)
+			}
+		}
+		return result{}, nil
+	case "standard_conforming_strings":
+		if !stmt.Reset {
+			v := strings.ToLower(strings.TrimSpace(stmt.Value))
+			if v != "" && v != "on" && v != "true" && v != "1" && v != "yes" && v != "default" {
+				return nil, fmt.Errorf("vibedb: standard_conforming_strings must be on (got %q)", stmt.Value)
+			}
+		}
+		return result{}, nil
+	case "search_path":
+		if !stmt.Reset {
+			for _, part := range strings.Split(stmt.Value, ",") {
+				p := strings.Trim(strings.TrimSpace(part), `"`)
+				if p == "" || strings.EqualFold(p, "public") || strings.EqualFold(p, "pg_catalog") || strings.EqualFold(p, "$user") || strings.EqualFold(p, "default") {
+					continue
+				}
+				return nil, fmt.Errorf("vibedb: unsupported search_path schema %q", p)
+			}
+		}
+		return result{}, nil
+	case "statement_timeout",
+		"lock_timeout",
+		"idle_in_transaction_session_timeout",
+		"idle_session_timeout",
+		"check_function_bodies",
+		"xmloption",
+		"client_min_messages",
+		"row_security",
+		"default_tablespace",
+		"default_table_access_method",
+		"default_transaction_isolation",
+		"default_transaction_read_only",
+		"application_name",
+		"bytea_output",
+		"datestyle",
+		"extra_float_digits",
+		"intervalstyle",
+		"synchronous_commit",
+		"timezone",
+		"transaction_timeout",
+		"all":
+		return result{}, nil
 	default:
 		return nil, fmt.Errorf("vibedb: unrecognized configuration parameter %q", stmt.Name)
 	}

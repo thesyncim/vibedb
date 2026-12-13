@@ -1522,6 +1522,9 @@ func schemaMetaFrom(schema *store.Schema) *schemaMeta {
 }
 
 func validatePrimarySchema(primaryKey string, schema *store.Schema) error {
+	if isSyntheticRowID(primaryKey) {
+		return nil
+	}
 	if schema == nil {
 		// Schema-free JSON tables still have a driver-owned physical primary
 		// key. documentKey validates that the pointer exists and resolves to a

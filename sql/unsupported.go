@@ -43,7 +43,6 @@ var unsupportedStatements = map[string]string{
 	"REPLACE": "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE",
 	"COPY":    "COPY is not a SQL statement here: database/sql has no copy channel; the PostgreSQL wire endpoint implements COPY FROM STDIN and COPY TO STDOUT",
 
-	"COMMENT": "catalog comments are not stored by the bounded SQL catalog",
 	"VACUUM":  "storage maintenance is the owning application's, not a client's",
 	"REINDEX": "storage maintenance is the owning application's, not a client's",
 	"CLUSTER": "storage maintenance is the owning application's, not a client's",

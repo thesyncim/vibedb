@@ -355,6 +355,11 @@ func (c *conn) execMutationCoreContext(
 	case query.DDLCreateTable:
 		return d.createTableLockedContext(ctx, statement)
 	case query.DDLAlterTable:
+		if alt := statement.Tree().AlterTable; alt != nil && alt.Action == sqlast.AlterOwnerTo {
+			if err := c.checkOwnerChangeAllowed(alt.NewName, "ALTER TABLE OWNER TO"); err != nil {
+				return nil, err
+			}
+		}
 		if err := d.alterTableAddColumnStorageLockedContext(ctx, statement); err != nil {
 			return nil, err
 		}
@@ -613,29 +618,44 @@ func (d *database) createTableLockedContext(
 		return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w",
 			definition.Name, err)
 	}
-	if len(definition.PrimaryKey) == 0 || len(definition.PrimaryKey) > 4 {
-		return nil, fmt.Errorf("vibedb: CREATE TABLE requires between 1 and 4 PRIMARY KEY JSON paths")
+	if len(definition.PrimaryKey) > 4 {
+		return nil, fmt.Errorf("vibedb: CREATE TABLE requires at most 4 PRIMARY KEY JSON paths")
 	}
-	pkPaths := statement.Tree().CreateTable.PrimaryKey
-	pointers := make([]string, len(pkPaths))
-	primaries := make([]vibejson.CompiledPointer, len(pkPaths))
-	for i, path := range pkPaths {
-		ptr := string(path.AppendPointer(nil))
-		pointers[i] = ptr
-		compiled, cpErr := vibejson.CompilePointer(ptr)
+	var pointers []string
+	var primaries []vibejson.CompiledPointer
+	var pointer string
+	var primary vibejson.CompiledPointer
+	if len(definition.PrimaryKey) == 0 {
+		pointer = syntheticRowIDPath
+		compiled, cpErr := vibejson.CompilePointer(pointer)
 		if cpErr != nil {
-			return nil, fmt.Errorf("vibedb: compile primary-key path %q: %w", ptr, cpErr)
+			return nil, fmt.Errorf("vibedb: compile synthetic primary-key path %q: %w", pointer, cpErr)
 		}
-		primaries[i] = compiled
-		if err := validatePrimarySchema(ptr, definition.Schema); err != nil {
-			return nil, fmt.Errorf(
-				"vibedb: CREATE TABLE %q primary key: %w",
-				definition.Name, err,
-			)
+		primary = compiled
+		pointers = []string{pointer}
+		primaries = []vibejson.CompiledPointer{primary}
+	} else {
+		pkPaths := statement.Tree().CreateTable.PrimaryKey
+		pointers = make([]string, len(pkPaths))
+		primaries = make([]vibejson.CompiledPointer, len(pkPaths))
+		for i, path := range pkPaths {
+			ptr := string(path.AppendPointer(nil))
+			pointers[i] = ptr
+			compiled, cpErr := vibejson.CompilePointer(ptr)
+			if cpErr != nil {
+				return nil, fmt.Errorf("vibedb: compile primary-key path %q: %w", ptr, cpErr)
+			}
+			primaries[i] = compiled
+			if err := validatePrimarySchema(ptr, definition.Schema); err != nil {
+				return nil, fmt.Errorf(
+					"vibedb: CREATE TABLE %q primary key: %w",
+					definition.Name, err,
+				)
+			}
 		}
+		pointer = pointers[0]
+		primary = primaries[0]
 	}
-	pointer := pointers[0]
-	primary := primaries[0]
 	if err := d.cluster.validatePlacementLocality(definition.Name, pointer); err != nil {
 		return nil, err
 	}
@@ -1636,15 +1656,17 @@ func (c *conn) insertLocked(
 				); err != nil {
 					return nil, err
 				}
-				finalKey, err := tableDocumentKey(t, finalDocument, limits.MaxKeyBytes)
-				if err != nil {
-					return nil, err
-				}
-				if finalKey != candidate.key {
-					return nil, fmt.Errorf(
-						"%w: conflict replacement key %q does not match candidate key %q",
-						ErrUpdatePrimaryKey, finalKey, candidate.key,
-					)
+				if !isSyntheticRowID(t.meta.PrimaryKey) {
+					finalKey, err := tableDocumentKey(t, finalDocument, limits.MaxKeyBytes)
+					if err != nil {
+						return nil, err
+					}
+					if finalKey != candidate.key {
+						return nil, fmt.Errorf(
+							"%w: conflict replacement key %q does not match candidate key %q",
+							ErrUpdatePrimaryKey, finalKey, candidate.key,
+						)
+					}
 				}
 			}
 			if len(candidate.key) > limits.MaxBatchBytes-stagedBytes ||
@@ -3154,6 +3176,14 @@ func appendDocumentKey(
 	primary vibejson.CompiledPointer,
 	maxKeyBytes int,
 ) ([]byte, string, error) {
+	if isSyntheticRowID(pointer) {
+		if maxKeyBytes < syntheticRowIDKeyBytes {
+			return dst, "", durable.ErrKeyTooLarge
+		}
+		var key string
+		dst, key = appendSyntheticRowIDKey(dst)
+		return dst, key, nil
+	}
 	value, found, err := primary.GetRaw(document)
 	if err != nil {
 		return dst, "", fmt.Errorf("vibedb: invalid JSON document: %w", err)
@@ -3230,6 +3260,21 @@ func appendDocumentKeyBudgetedPart(
 	budget *insertSelectIntermediateBudget,
 	includeMapOverhead bool,
 ) ([]byte, string, int64, error) {
+	if isSyntheticRowID(pointer) {
+		if syntheticRowIDKeyBytes > maxKeyBytes {
+			return dst, "", 0, durable.ErrKeyTooLarge
+		}
+		charge := int64(syntheticRowIDKeyBytes)
+		if includeMapOverhead {
+			charge = insertSelectSeenKeyBytesLen(syntheticRowIDKeyBytes)
+		}
+		if err := budget.admit(charge); err != nil {
+			return dst, "", 0, err
+		}
+		var key string
+		dst, key = appendSyntheticRowIDKey(dst)
+		return dst, key, charge, nil
+	}
 	value, found, err := primary.GetRaw(document)
 	if err != nil {
 		return dst, "", 0, fmt.Errorf("vibedb: invalid JSON document: %w", err)
@@ -3413,25 +3458,27 @@ func (c *conn) updateLockedReturning(
 	if err != nil {
 		return nil, err
 	}
-	var newKey string
-	if len(t.primaries) <= 1 {
-		c.insertKeyRaw = c.insertKeyRaw[:0]
-		defer c.resetInsertKeyRaw()
-		c.insertKeyRaw, newKey, err = appendDocumentKey(
-			c.insertKeyRaw, document, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes,
-		)
-	} else {
-		newKey, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
-	}
-	if err != nil {
-		return nil, err
-	}
-	for _, key := range keys {
-		if key != newKey {
-			return nil, fmt.Errorf(
-				"%w: replacement key %q does not match selected key %q",
-				ErrUpdatePrimaryKey, newKey, key,
+	if !isSyntheticRowID(t.meta.PrimaryKey) {
+		var newKey string
+		if len(t.primaries) <= 1 {
+			c.insertKeyRaw = c.insertKeyRaw[:0]
+			defer c.resetInsertKeyRaw()
+			c.insertKeyRaw, newKey, err = appendDocumentKey(
+				c.insertKeyRaw, document, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes,
 			)
+		} else {
+			newKey, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range keys {
+			if key != newKey {
+				return nil, fmt.Errorf(
+					"%w: replacement key %q does not match selected key %q",
+					ErrUpdatePrimaryKey, newKey, key,
+				)
+			}
 		}
 	}
 	seedsBuilt := false
@@ -3639,22 +3686,24 @@ func (c *conn) updateColumnsLockedReturning(
 			if err := c.routeUpdate(statement, args, document); err != nil {
 				return nil, err
 			}
-			var newKey string
-			if len(t.primaries) <= 1 {
-				c.insertKeyRaw, newKey, err = appendDocumentKey(
-					c.insertKeyRaw[:0], document, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes,
-				)
-			} else {
-				newKey, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
-			}
-			if err != nil {
-				return nil, err
-			}
-			if key != newKey {
-				return nil, fmt.Errorf(
-					"%w: replacement key %q does not match selected key %q",
-					ErrUpdatePrimaryKey, newKey, key,
-				)
+			if !isSyntheticRowID(t.meta.PrimaryKey) {
+				var newKey string
+				if len(t.primaries) <= 1 {
+					c.insertKeyRaw, newKey, err = appendDocumentKey(
+						c.insertKeyRaw[:0], document, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes,
+					)
+				} else {
+					newKey, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
+				}
+				if err != nil {
+					return nil, err
+				}
+				if key != newKey {
+					return nil, fmt.Errorf(
+						"%w: replacement key %q does not match selected key %q",
+						ErrUpdatePrimaryKey, newKey, key,
+					)
+				}
 			}
 			if len(key) > limits.MaxBatchBytes-stagedBytes ||
 				len(document) > limits.MaxBatchBytes-stagedBytes-len(key) {

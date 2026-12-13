@@ -884,10 +884,22 @@ func populateStatementRBAC(s *stmt, tree *sqlast.Statement) {
 				s.rbacChecks = addRBACRequirement(s.rbacChecks, tree.Truncate.Table, sqlast.PrivTruncate)
 			}
 		}
-	case sqlast.KindCreateTable, sqlast.KindAlterTable, sqlast.KindDropTable,
+	case sqlast.KindAlterTable:
+		if tree.AlterTable != nil && tree.AlterTable.Action == sqlast.AlterOwnerTo {
+			return
+		}
+		s.rbacSuperuser = true
+		s.rbacAction = tree.Kind.String()
+	case sqlast.KindAlterSequence:
+		if tree.AlterSequence != nil && tree.AlterSequence.HasOwnerTo {
+			return
+		}
+		s.rbacSuperuser = true
+		s.rbacAction = tree.Kind.String()
+	case sqlast.KindCreateTable, sqlast.KindDropTable,
 		sqlast.KindCreateIndex, sqlast.KindDropIndex,
 		sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView,
-		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence,
+		sqlast.KindCreateSequence, sqlast.KindDropSequence,
 		sqlast.KindAnalyze,
 		sqlast.KindCreateRole, sqlast.KindAlterRole, sqlast.KindDropRole,
 		sqlast.KindGrant, sqlast.KindRevoke:

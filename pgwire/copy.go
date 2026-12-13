@@ -609,9 +609,12 @@ func (s *session) resolveCopyColumns(cmd *copyCommand) ([]string, map[string]sql
 		return nil, nil, newError(sqlstateSyntaxError,
 			fmt.Sprintf("COPY on schemaless table %q requires an explicit column list", cmd.table))
 	}
-	cols := make([]string, len(tableInfo.Columns))
-	for i, c := range tableInfo.Columns {
-		cols[i] = strings.TrimPrefix(c.Path, "/")
+	cols := make([]string, 0, len(tableInfo.Columns))
+	for _, c := range tableInfo.Columns {
+		if c.GeneratedExpr != "" {
+			continue
+		}
+		cols = append(cols, strings.TrimPrefix(c.Path, "/"))
 	}
 	return cols, colMap, nil
 }
@@ -636,6 +639,7 @@ type copyValueSlot struct {
 	f64     float64
 	boolean bool
 	str     string
+	buf     []byte
 }
 
 const (
@@ -1656,6 +1660,14 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 		return trimmed, nil
 	case sqlast.TypeArray:
 		trimmed := (vibejson.RawValue{Src: raw}).TrimSpace()
+		if len(trimmed.Src) >= 2 && trimmed.Src[0] == '{' && trimmed.Src[len(trimmed.Src)-1] == '}' {
+			converted, ok := appendCopyPGArrayToJSON(slot.buf[:0], trimmed.Src)
+			if !ok {
+				return nil, fmt.Errorf("invalid input syntax for type array")
+			}
+			slot.buf = converted
+			return vibejson.RawValue{Src: slot.buf}, nil
+		}
 		if len(trimmed.Src) == 0 || trimmed.Src[0] != '[' || vibejson.Validate(trimmed.Src) != nil {
 			return nil, fmt.Errorf("invalid input syntax for type json array")
 		}
@@ -1676,6 +1688,200 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 	default:
 		slot.str = byteview.String(raw)
 		return &slot.str, nil
+	}
+}
+
+// appendCopyPGArrayToJSON converts a PostgreSQL text array literal (`{}`,
+// `{a,b}`, `{"direito civil","art. 1.º, \"caput\""}`, `{NULL,a}`) into a
+// canonical JSON array appended into dst with zero allocations once dst is warm.
+func appendCopyPGArrayToJSON(dst, src []byte) ([]byte, bool) {
+	if len(src) < 2 || src[0] != '{' || src[len(src)-1] != '}' {
+		return dst, false
+	}
+	start := len(dst)
+	dst = append(dst, '[')
+	inner := src[1 : len(src)-1]
+	allSpace := true
+	for _, b := range inner {
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			allSpace = false
+			break
+		}
+	}
+	if allSpace {
+		return append(dst, ']'), true
+	}
+	first := true
+	for i := 0; i < len(inner); {
+		if !first {
+			dst = append(dst, ',')
+		}
+		first = false
+		for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\r' || inner[i] == '\n') {
+			i++
+		}
+		if i >= len(inner) {
+			return dst[:start], false
+		}
+		if inner[i] == '{' {
+			depth := 0
+			inQuote := false
+			subStart := i
+			for i < len(inner) {
+				c := inner[i]
+				if inQuote {
+					if c == '\\' && i+1 < len(inner) {
+						i += 2
+						continue
+					}
+					if c == '"' {
+						inQuote = false
+					}
+					i++
+					continue
+				}
+				if c == '"' {
+					inQuote = true
+				} else if c == '{' {
+					depth++
+				} else if c == '}' {
+					depth--
+					if depth == 0 {
+						i++
+						break
+					}
+				}
+				i++
+			}
+			if depth != 0 {
+				return dst[:start], false
+			}
+			var ok bool
+			dst, ok = appendCopyPGArrayToJSON(dst, inner[subStart:i])
+			if !ok {
+				return dst[:start], false
+			}
+			for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\r' || inner[i] == '\n') {
+				i++
+			}
+			if i < len(inner) {
+				if inner[i] != ',' {
+					return dst[:start], false
+				}
+				i++
+				if i == len(inner) {
+					return dst[:start], false
+				}
+			}
+			continue
+		}
+		if inner[i] == '"' {
+			i++
+			dst = append(dst, '"')
+			closed := false
+			for i < len(inner) {
+				c := inner[i]
+				if c == '\\' && i+1 < len(inner) {
+					i++
+					dst = appendCopyJSONEscapedByte(dst, inner[i])
+					i++
+					continue
+				}
+				if c == '"' {
+					if i+1 < len(inner) && inner[i+1] == '"' {
+						dst = appendCopyJSONEscapedByte(dst, '"')
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				dst = appendCopyJSONEscapedByte(dst, c)
+				i++
+			}
+			if !closed {
+				return dst[:start], false
+			}
+			dst = append(dst, '"')
+			for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\r' || inner[i] == '\n') {
+				i++
+			}
+			if i < len(inner) {
+				if inner[i] != ',' {
+					return dst[:start], false
+				}
+				i++
+				if i == len(inner) {
+					return dst[:start], false
+				}
+			}
+			continue
+		}
+		elemStart := i
+		for i < len(inner) && inner[i] != ',' {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				i += 2
+				continue
+			}
+			i++
+		}
+		rawElem := inner[elemStart:i]
+		for len(rawElem) > 0 && (rawElem[0] == ' ' || rawElem[0] == '\t' || rawElem[0] == '\r' || rawElem[0] == '\n') {
+			rawElem = rawElem[1:]
+		}
+		for len(rawElem) > 0 && (rawElem[len(rawElem)-1] == ' ' || rawElem[len(rawElem)-1] == '\t' || rawElem[len(rawElem)-1] == '\r' || rawElem[len(rawElem)-1] == '\n') {
+			rawElem = rawElem[:len(rawElem)-1]
+		}
+		if i < len(inner) && inner[i] == ',' {
+			i++
+			if i == len(inner) {
+				return dst[:start], false
+			}
+		}
+		if len(rawElem) == 0 {
+			return dst[:start], false
+		}
+		if len(rawElem) == 4 &&
+			(rawElem[0]|0x20) == 'n' && (rawElem[1]|0x20) == 'u' &&
+			(rawElem[2]|0x20) == 'l' && (rawElem[3]|0x20) == 'l' {
+			dst = append(dst, "null"...)
+			continue
+		}
+		dst = append(dst, '"')
+		for j := 0; j < len(rawElem); j++ {
+			if rawElem[j] == '\\' && j+1 < len(rawElem) {
+				j++
+			}
+			dst = appendCopyJSONEscapedByte(dst, rawElem[j])
+		}
+		dst = append(dst, '"')
+	}
+	return append(dst, ']'), true
+}
+
+func appendCopyJSONEscapedByte(dst []byte, c byte) []byte {
+	switch c {
+	case '"':
+		return append(dst, '\\', '"')
+	case '\\':
+		return append(dst, '\\', '\\')
+	case '\b':
+		return append(dst, '\\', 'b')
+	case '\f':
+		return append(dst, '\\', 'f')
+	case '\n':
+		return append(dst, '\\', 'n')
+	case '\r':
+		return append(dst, '\\', 'r')
+	case '\t':
+		return append(dst, '\\', 't')
+	default:
+		if c < 0x20 {
+			const hexDigits = "0123456789abcdef"
+			return append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0x0f])
+		}
+		return append(dst, c)
 	}
 }
 

@@ -75,6 +75,11 @@ func (c *conn) execSequenceDDL(
 	case prepared.create != nil:
 		return c.db.createSequenceLocked(ctx, prepared.create)
 	case prepared.alter != nil:
+		if prepared.alter.HasOwnerTo {
+			if err := c.checkOwnerChangeAllowed(prepared.alter.OwnerTo, "ALTER SEQUENCE OWNER TO"); err != nil {
+				return nil, err
+			}
+		}
 		return c.db.alterSequenceLocked(ctx, prepared.alter)
 	case prepared.drop != nil:
 		return c.db.dropSequenceLocked(ctx, prepared.drop)
@@ -241,13 +246,19 @@ func (d *database) alterSequenceLocked(
 	ctx context.Context,
 	stmt *sqlast.AlterSequenceStmt,
 ) (sqldriver.Result, error) {
-	name := stmt.Name
+	name := normalizeSequenceName(stmt.Name)
 	oldMeta, exists := d.catalog.Sequences[name]
 	if !exists {
 		if stmt.IfExists {
 			return result{}, nil
 		}
 		return nil, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
+	}
+	if stmt.HasOwnerTo {
+		// Ownership transfer is validated at the connection RBAC boundary;
+		// once authorized, PostgreSQL pg_dump's ALTER SEQUENCE ... OWNER TO is
+		// a clean no-op in VibeDB's single-owner catalog.
+		return result{}, nil
 	}
 
 	d.seqMu.RLock()
@@ -334,6 +345,32 @@ func (d *database) alterSequenceLocked(
 	}
 	if opts.HasCycle {
 		updated.Cycle = opts.Cycle
+	}
+	if opts.HasOwnedBy {
+		if opts.OwnedByNone {
+			updated.OwnerTable = ""
+			updated.OwnerColumn = ""
+		} else {
+			tbl, ok := d.tables[opts.OwnedByTable]
+			if !ok {
+				return nil, fmt.Errorf("%w: %q", ErrTableNotFound, opts.OwnedByTable)
+			}
+			if tbl.meta != nil && tbl.meta.Schema != nil {
+				colPtr := "/" + opts.OwnedByColumn
+				foundCol := false
+				for i := range tbl.meta.Schema.Fields {
+					if tbl.meta.Schema.Fields[i].Path == colPtr {
+						foundCol = true
+						break
+					}
+				}
+				if !foundCol {
+					return nil, fmt.Errorf("%w: column %q of relation %q does not exist", ErrInvalidSequenceDefinition, opts.OwnedByColumn, opts.OwnedByTable)
+				}
+			}
+			updated.OwnerTable = opts.OwnedByTable
+			updated.OwnerColumn = opts.OwnedByColumn
+		}
 	}
 
 	newCur := rt.curValue

@@ -474,6 +474,13 @@ func applyGeneratedColumnsWithRuntime(
 			return nil, err
 		}
 	}
+	if hasArrayColumns(meta) {
+		var err error
+		document, err = coerceArrayColumns(document, meta, maxDocumentBytes)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if !hasGeneratedColumns(meta) {
 		return document, nil
 	}
@@ -539,40 +546,31 @@ func applyGeneratedColumnsWithRuntime(
 		}
 	}
 
-	// Evaluate all generated expressions in a single SELECT against document.
-	var sb strings.Builder
-	sb.WriteString("SELECT ")
-	for i := range slots {
-		if i > 0 {
-			sb.WriteString(", ")
-		}
-		sb.WriteByte('(')
-		sb.WriteString(slots[i].exprSQL)
-		sb.WriteByte(')')
-	}
-	sb.WriteString(" FROM _gen")
-
+	// Evaluate all generated expressions in a single SELECT against document,
+	// reusing the compiled query.Statement and warm query.Exec cached on
+	// meta.compiledConstraintsFor() across rows.
+	funcCount := 0
 	var funcResolver func(string) bool
 	if customFuncs != nil && customFuncs.Count() > 0 {
+		funcCount = customFuncs.Count()
 		funcResolver = customFuncs.HasFunc
 	}
-	stmt, err := prepareGeneratedEvalStmt(sb.String(), funcResolver)
+	runner, genCache, err := acquireGeneratedEvalRunner(meta, slots, funcCount, funcResolver)
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: compile generated column expressions: %w", err)
 	}
-	defer stmt.Release()
+	defer releaseGeneratedEvalRunner(genCache, runner)
 
-	var rawSrc query.ValidatedRawSource
-	rawSrc.Bind(document)
-	src := query.FromValidatedRaw(&rawSrc)
-	var exec query.Exec
-	exec.Options.Extensions = extMgr
+	runner.rawSrc.Bind(document)
+	src := query.FromValidatedRaw(&runner.rawSrc)
+	runner.exec.Options.Extensions = extMgr
 	if customFuncs != nil {
-		exec.Options.CustomFuncs = customFuncs
+		runner.exec.Options.CustomFuncs = customFuncs
+	} else {
+		runner.exec.Options.CustomFuncs = nil
 	}
-	defer exec.Release()
 
-	cur, err := stmt.RunInto(&exec, src, nil)
+	cur, err := runner.stmt.RunInto(&runner.exec, src, nil)
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: evaluate generated columns: %w", err)
 	}
@@ -598,8 +596,85 @@ func applyGeneratedColumnsWithRuntime(
 			slots[i].value = cp
 		}
 	}
+	runner.exec.Options.Extensions = nil
+	runner.exec.Options.CustomFuncs = nil
 
 	return rewriteJSONObjectWithGeneratedSlots(root, slots, maxDocumentBytes)
+}
+
+func acquireGeneratedEvalRunner(
+	meta *tableMeta,
+	slots []genColSlot,
+	funcCount int,
+	funcResolver func(string) bool,
+) (*compiledStmtRunner, *compiledGenEvalCache, error) {
+	cc := meta.compiledConstraintsFor()
+	if cc != nil {
+		if cached := cc.genCache.Load(); cached != nil && cached.funcCount == funcCount && len(cached.keys) == len(slots) {
+			r, err := acquireGenPoolRunner(&cached.runner, funcResolver)
+			if err == nil {
+				return r, cached, nil
+			}
+		}
+	}
+	var sb strings.Builder
+	sb.WriteString("SELECT ")
+	keys := make([]string, len(slots))
+	for i := range slots {
+		keys[i] = slots[i].key
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteByte('(')
+		sb.WriteString(slots[i].exprSQL)
+		sb.WriteByte(')')
+	}
+	sb.WriteString(" FROM _gen")
+	sqlText := sb.String()
+	stmt, err := prepareGeneratedEvalStmt(sqlText, funcResolver)
+	if err != nil {
+		return nil, nil, err
+	}
+	runner := &compiledStmtRunner{stmt: stmt}
+	if cc != nil {
+		cache := &compiledGenEvalCache{
+			sql:       sqlText,
+			funcCount: funcCount,
+			keys:      keys,
+		}
+		cache.runner.sql = sqlText
+		cc.genCache.Store(cache)
+		return runner, cache, nil
+	}
+	return runner, nil, nil
+}
+
+func acquireGenPoolRunner(p *compiledStmtPool, funcResolver func(string) bool) (*compiledStmtRunner, error) {
+	if r := p.hot.Swap(nil); r != nil {
+		return r, nil
+	}
+	if v := p.pool.Get(); v != nil {
+		return v.(*compiledStmtRunner), nil
+	}
+	stmt, err := prepareGeneratedEvalStmt(p.sql, funcResolver)
+	if err != nil {
+		return nil, err
+	}
+	return &compiledStmtRunner{stmt: stmt}, nil
+}
+
+func releaseGeneratedEvalRunner(cache *compiledGenEvalCache, r *compiledStmtRunner) {
+	if r == nil {
+		return
+	}
+	if cache == nil {
+		r.exec.Release()
+		if r.stmt != nil {
+			r.stmt.Release()
+		}
+		return
+	}
+	cache.runner.release(r)
 }
 
 func rewriteJSONObjectWithGeneratedSlots(

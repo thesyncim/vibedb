@@ -188,7 +188,7 @@ func (s *stmt) preflightExec(got int) error {
 	if s.closed {
 		return errors.New("vibedb: statement is closed")
 	}
-	if s.tree != nil && (isSavepointKind(s.tree.Kind) || isRBACStatementKind(s.tree.Kind) || s.tree.Kind == sqlast.KindSetConfig) {
+	if s.tree != nil && (isSavepointKind(s.tree.Kind) || isRBACStatementKind(s.tree.Kind) || s.tree.Kind == sqlast.KindSetConfig || s.tree.Kind == sqlast.KindComment || s.tree.Kind == sqlast.KindAlterOwner) {
 		return s.checkArgumentCount(got)
 	}
 	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil && s.extDDL == nil && s.funcDDL == nil && s.hnswDDL == nil && (s.sidecar == nil || s.sidecar.ddl == nil) {
@@ -1582,6 +1582,12 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 	}
 	if s.tree != nil && s.tree.Kind == sqlast.KindSetConfig {
 		return s.conn.execSetConfig(s.tree.SetConfig)
+	}
+	if s.tree != nil && s.tree.Kind == sqlast.KindComment {
+		return s.conn.execComment(ctx, s.tree.Comment)
+	}
+	if s.tree != nil && s.tree.Kind == sqlast.KindAlterOwner {
+		return s.conn.execAlterOwner(ctx, s.tree.AlterOwner)
 	}
 	if err := s.checkRBAC(); err != nil {
 		return nil, err

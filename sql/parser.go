@@ -166,6 +166,8 @@ type Parser struct {
 	createFunc            CreateFunctionStmt
 	dropFunc              DropFunctionStmt
 	setConfig             SetConfigStmt
+	comment               CommentStmt
+	alterOwner            AlterOwnerStmt
 	funcResolver          func(name string) bool
 	allowTrailingWithData bool
 	trailingWithDataPos   int
@@ -2881,11 +2883,13 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 	if p.tok.text == "" {
 		return ref, p.errHere("a collection name may not be empty")
 	}
+	headTok := p.tok
 	ref.Name = p.internToken(p.tok)
 	p.advance()
 	defaultAlias := ref.Name
 	if p.tok.kind == tokDot {
 		var schemaPrefix string
+		isPublic := false
 		switch {
 		case equalFoldASCII(ref.Name, "pg_catalog"):
 			schemaPrefix = "pg_catalog"
@@ -2893,6 +2897,8 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 			schemaPrefix = "information_schema"
 		case equalFoldASCII(ref.Name, "pg_temp"):
 			schemaPrefix = "pg_temp"
+		case isPublicSchemaToken(headTok):
+			isPublic = true
 		default:
 			return ref, p.errHere("qualified collection names (schema.table) are not supported: a dotted name here would be indistinguishable from a range variable and a field")
 		}
@@ -2904,6 +2910,9 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 			}
 		case tokQuotedIdent:
 		default:
+			if isPublic {
+				return ref, p.errHere("expected a collection name after public.")
+			}
 			return ref, p.errHere("expected a catalog table name after " + schemaPrefix + ".")
 		}
 		if p.tok.text == "" {
@@ -2911,7 +2920,11 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 		}
 		tableName := p.internToken(p.tok)
 		p.advance()
-		ref.Name = qualifySchemaCollection(schemaPrefix, tableName)
+		if isPublic {
+			ref.Name = tableName
+		} else {
+			ref.Name = qualifySchemaCollection(schemaPrefix, tableName)
+		}
 		defaultAlias = tableName
 	}
 	alias, err := p.parseTableAlias()

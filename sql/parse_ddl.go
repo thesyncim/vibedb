@@ -168,8 +168,20 @@ func (p *Parser) parseAlter(dst *Statement) error {
 	case tokenTextEqual(p.tok, "ROLE"), tokenTextEqual(p.tok, "USER"):
 		dst.Kind, dst.AlterRole = KindAlterRole, &p.alterRole
 		return p.parseAlterRole()
+	case tokenTextEqual(p.tok, "FUNCTION"):
+		p.advance()
+		return p.parseAlterOwner(dst, "FUNCTION")
+	case p.atKeyword(kwView):
+		p.advance()
+		return p.parseAlterOwner(dst, "VIEW")
+	case p.atKeyword(kwMaterialized):
+		p.advance()
+		if err := p.expectKeyword(kwView, "VIEW after MATERIALIZED"); err != nil {
+			return err
+		}
+		return p.parseAlterOwner(dst, "MATERIALIZED VIEW")
 	default:
-		return p.featureNotSupportedHere("ALTER supports TABLE, SEQUENCE, and ROLE in the bounded catalog subset")
+		return p.featureNotSupportedHere("ALTER supports TABLE, SEQUENCE, ROLE, FUNCTION, and VIEW in the bounded catalog subset")
 	}
 }
 
@@ -181,6 +193,10 @@ func (p *Parser) parseAlterTableBody() error {
 		}
 		p.alter.TableIfExists = true
 		p.alter.IfExists = true
+	}
+	if tokenTextEqual(p.tok, "ONLY") {
+		p.alter.Only = true
+		p.advance()
 	}
 	name, pos, err := p.parseCollectionName()
 	if err != nil {
@@ -247,6 +263,8 @@ func (p *Parser) mirrorPrimaryAlterOp(op AlterTableOp) {
 	p.alter.Column = op.Column
 	p.alter.ForeignKey = op.ForeignKey
 	p.alter.Exclude = op.Exclude
+	p.alter.PrimaryKey = op.PrimaryKey
+	p.alter.UniqueColumns = op.UniqueColumns
 	p.alter.OldName = op.OldName
 	p.alter.NewName = op.NewName
 	p.alter.UsingExpr = op.UsingExpr
@@ -322,7 +340,7 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 			}
 			return p.parseAlterAddConstraintOp(op.Pos, cname)
 		}
-		if p.atKeyword(kwUnique) || tokenTextEqual(p.tok, "CHECK") || tokenTextEqual(p.tok, "FOREIGN") || tokenTextEqual(p.tok, "EXCLUDE") {
+		if p.atKeyword(kwPrimary) || p.atKeyword(kwUnique) || tokenTextEqual(p.tok, "CHECK") || tokenTextEqual(p.tok, "FOREIGN") || tokenTextEqual(p.tok, "EXCLUDE") {
 			return p.parseAlterAddConstraintOp(op.Pos, "")
 		}
 		if tokenTextEqual(p.tok, "COLUMN") {
@@ -472,8 +490,40 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 		}
 		return op, nil
 
+	case tokenTextEqual(p.tok, "OWNER"):
+		p.advance() // OWNER
+		if err := p.expectKeyword(kwTo, "TO after OWNER"); err != nil {
+			return op, err
+		}
+		owner, err := p.parseOwnerRoleTarget()
+		if err != nil {
+			return op, err
+		}
+		op.Action = AlterOwnerTo
+		op.NewName = owner
+		return op, nil
+
+	case tokenTextEqual(p.tok, "ENABLE"), tokenTextEqual(p.tok, "DISABLE"):
+		p.advance() // ENABLE / DISABLE
+		if tokenTextEqual(p.tok, "REPLICA") || tokenTextEqual(p.tok, "ALWAYS") {
+			p.advance()
+		}
+		if !tokenTextEqual(p.tok, "TRIGGER") {
+			return op, p.featureNotSupportedHere("ALTER TABLE ENABLE/DISABLE supports TRIGGER")
+		}
+		p.advance() // TRIGGER
+		if p.atKeyword(kwAll) || tokenTextEqual(p.tok, "USER") {
+			p.advance()
+		} else {
+			if _, err := p.parseAliasName("trigger name"); err != nil {
+				return op, err
+			}
+		}
+		op.Action = AlterTriggerNoOp
+		return op, nil
+
 	default:
-		return op, p.featureNotSupportedHere("ALTER TABLE supports ADD, DROP, ALTER COLUMN, and RENAME")
+		return op, p.featureNotSupportedHere("ALTER TABLE supports ADD, DROP, ALTER COLUMN, RENAME, and OWNER TO")
 	}
 }
 
@@ -502,6 +552,12 @@ func (p *Parser) parseAlterAddConstraintOp(pos int, constraintName string) (Alte
 		Pos:     pos,
 	}
 	switch {
+	case p.atKeyword(kwPrimary):
+		pkPaths, err := p.parsePrimaryKeyList(nil)
+		if err != nil {
+			return op, err
+		}
+		op.PrimaryKey = pkPaths
 	case p.atKeyword(kwUnique):
 		uPaths, err := p.parseColumnPathList("UNIQUE")
 		if err != nil {
@@ -528,7 +584,7 @@ func (p *Parser) parseAlterAddConstraintOp(pos int, constraintName string) (Alte
 		}
 		op.Exclude = &ex
 	default:
-		return op, p.errHere("expected UNIQUE, CHECK, or FOREIGN KEY in ADD CONSTRAINT")
+		return op, p.errHere("expected PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY, or EXCLUDE in ADD CONSTRAINT")
 	}
 	return op, nil
 }
@@ -781,8 +837,17 @@ func (p *Parser) parseExcludeConstraint(constraintName string) (ExcludeConstrain
 		}
 		var opClass string
 		if p.tok.kind == tokIdent && !p.atKeyword(kwWith) && p.tok.kw == kwNone {
-			opClass = p.internString(p.tok.text)
-			p.advance()
+			if isPublicSchemaToken(p.tok) {
+				peek := p.lx
+				if peek.next().kind == tokDot {
+					p.advance() // public
+					p.advance() // '.'
+				}
+			}
+			if p.tok.kind == tokIdent && !p.atKeyword(kwWith) && p.tok.kw == kwNone {
+				opClass = p.internString(p.tok.text)
+				p.advance()
+			}
 		}
 		if !p.acceptKeyword(kwWith) {
 			return ExcludeConstraintDef{}, p.errHere("expected WITH <operator> in EXCLUDE element")
@@ -1291,6 +1356,18 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 	if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
 		return 0, SerialNone, false, "", 0, p.errHere("expected a column type: one of NULL, BOOL, NUMBER, INTEGER, STRING, ARRAY, OBJECT, or ANY")
 	}
+	// Strip optional pg_catalog. or public. schema prefix emitted by pg_dump
+	// (e.g. public.vector(1024), public.sparsevec(250002), pg_catalog.text).
+	if isPublicSchemaToken(p.tok) || (p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "pg_catalog")) {
+		peek := p.lx
+		if peek.next().kind == tokDot {
+			p.advance() // schema
+			p.advance() // '.'
+			if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
+				return 0, SerialNone, false, "", 0, p.errHere("expected a column type after '.'")
+			}
+		}
+	}
 	var fold [maxTypeNameLen]byte
 	name := foldASCII(&fold, p.tok.text)
 	pos := p.tok.pos
@@ -1565,20 +1642,37 @@ func (p *Parser) parseCreateIndex(unique bool) error {
 	p.idx = CreateIndexStmt{Unique: unique}
 	p.out = &p.sel
 	*p.out = SelectStmt{}
+	if tokenTextEqual(p.tok, "CONCURRENTLY") {
+		p.advance()
+	}
 	exists, err := p.parseIfNotExists()
 	if err != nil {
 		return err
 	}
 	p.idx.IfNotExists = exists
 	if !p.atKeyword(kwOn) {
+		headTok := p.tok
 		name, err := p.parseAliasName("an index name or ON")
 		if err != nil {
 			return err
+		}
+		if p.tok.kind == tokDot {
+			if !isPublicSchemaToken(headTok) {
+				return p.errHere("qualified index names outside public are not supported")
+			}
+			p.advance() // '.'
+			name, err = p.parseAliasName("an index name after public.")
+			if err != nil {
+				return err
+			}
 		}
 		p.idx.Name, p.idx.HasName = name, true
 	}
 	if err := p.expectKeyword(kwOn, "ON"); err != nil {
 		return err
+	}
+	if tokenTextEqual(p.tok, "ONLY") {
+		p.advance()
 	}
 	name, pos, err := p.parseCollectionName()
 	if err != nil {
@@ -1832,8 +1926,17 @@ func (p *Parser) parseIndexPath() (*PathExpr, string, error) {
 	}
 	var opClass string
 	if p.tok.kind == tokIdent && p.tok.kw == kwNone {
-		opClass = p.internString(p.tok.text)
-		p.advance()
+		if isPublicSchemaToken(p.tok) {
+			peek := p.lx
+			if peek.next().kind == tokDot {
+				p.advance() // public
+				p.advance() // '.'
+			}
+		}
+		if p.tok.kind == tokIdent && p.tok.kw == kwNone {
+			opClass = p.internString(p.tok.text)
+			p.advance()
+		}
 	}
 	if p.atKeyword(kwAsc) || p.atKeyword(kwDesc) {
 		p.advance()

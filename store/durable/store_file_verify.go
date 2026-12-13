@@ -432,7 +432,18 @@ func (w *verifyWalker) walkExactCatalogPage(
 				state.packRef = entry.Leaf
 				state.packPage = page
 			}
-			raw, err := w.exactPackDecoder.Member(int(entry.Member), state.indexID)
+			memberID, idErr := w.exactPackDecoder.MemberIndexID(int(entry.Member))
+			if idErr != nil {
+				w.fail(kind, entry.Leaf.Offset, entry.Leaf.LogicalID,
+					"pack member %d: %v", entry.Member, idErr)
+				return nil
+			}
+			if memberID > state.indexID {
+				w.fail(kind, entry.Leaf.Offset, entry.Leaf.LogicalID,
+					"pack member %d: %v", entry.Member, storeio.ErrPrimaryExactPackIndex)
+				return nil
+			}
+			raw, err := w.exactPackDecoder.Member(int(entry.Member), memberID)
 			if err != nil {
 				w.fail(kind, entry.Leaf.Offset, entry.Leaf.LogicalID,
 					"pack member %d: %v", entry.Member, err)

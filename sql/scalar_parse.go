@@ -669,6 +669,16 @@ func (p *Parser) parseScalarTypecasts(left *ScalarExpr, ctx scalarExprContext) (
 					)
 				}
 			}
+		} else if equalFoldASCII(p.tok.text, "public") {
+			peek := p.lx
+			if peek.next().kind == tokDot {
+				afterDot := peek.next()
+				if afterDot.kind == tokIdent && (equalFoldASCII(afterDot.text, "vector") || equalFoldASCII(afterDot.text, "sparsevec")) {
+					p.advance() // public
+					p.advance() // '.'
+					targetPos = p.tok.pos
+				}
+			}
 		}
 		target, ok := scalarCastTargetOf(p.tok.text)
 		if !ok {
@@ -773,6 +783,13 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 	}
 	if fnName, ok := p.resolveScalarFuncName(p.tok); ok {
 		return p.parseBuiltinScalarFunc(fnName, ctx)
+	}
+	if p.atPGCatalogScalarFunc() {
+		head := p.tok
+		p.advance()
+		if node, matched, err := p.tryPGCatalogScalarFunc(head, ctx); matched {
+			return node, err
+		}
 	}
 	if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "ARRAY") {
 		head := p.tok
