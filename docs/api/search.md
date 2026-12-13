@@ -199,7 +199,7 @@ SQL execution and persisted in crash-safe sidecars:
 | BGE-M3 sparse lexical search | `internal/sparsevec` (`.vspv`) | Zero-alloc SIMD `SPARSEVEC` inverted index with Block-Max WAND top-K pruning |
 | ColBERT late-interaction reranking | `internal/colbert` (`.vcolb`) | Zero-alloc SIMD `MaxSim` multi-vector token reranking |
 | 4-signal hybrid retrieval | `internal/hybrid` | Composes Dense HNSW + Sparse BGE-M3 + BM25 `tin` + ColBERT `MaxSim` via Reciprocal Rank Fusion (`RRF`) or weighted linear blending in reusable scratch buffers |
-| PostgreSQL FTS bridge | `internal/pgfts` (`.vfts`) | Zero-alloc `to_tsvector`, `to_tsquery` / `plainto_tsquery` / `phraseto_tsquery` / `websearch_to_tsquery`, `ts_rank` / `ts_rank_cd`, `@@`, `setweight`, and `strip`, bridged to `tin` with `simple`, `english`, and Portuguese (`internal/tin/portuguese.go`) analyzers |
+| PostgreSQL FTS bridge | `internal/pgfts` (`.vfts`) | Zero-alloc `to_tsvector`, `to_tsquery` / `plainto_tsquery` / `phraseto_tsquery` / `websearch_to_tsquery`, `ts_rank` / `ts_rank_cd`, `@@`, `setweight`, `strip`, and `tsvector_to_array`, bridged to `tin` with `simple`, `english`, and Portuguese (`internal/tin/portuguese.go`) analyzers |
 | Trigram fuzzy search | `internal/trgm` (`.vtrgm`) | Zero-alloc SIMD `pg_trgm` engine with BP128-compressed postings accelerating `ILIKE`, `%`, `<->`, `similarity()`, and `word_similarity()` |
 | Bi-temporal range & exclusion | `internal/rangeidx` (`.vrng`) | Zero-alloc SIMD `DATERANGE` interval index enforcing non-overlapping `EXCLUDE USING gist` constraints with PostgreSQL SQLSTATE `23P01` |
 

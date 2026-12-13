@@ -92,8 +92,8 @@ CREATE INDEX accounts_bio_tin ON accounts(profile.bio) USING tin;
   `SCORE()` (max 64 per collection; `UNIQUE` refused; incremental `.tin`
   sidecar; SIMD AVX2/NEON, Block-Max WAND Top-K & JOIN pushdown; distributed
   `==>`/`SCORE()` with exact global BM25 in RF3 gateway), plus PostgreSQL FTS
-  (`to_tsvector`, `ts_rank_cd`, `@@`, `.vfts` Portuguese `TIN`). See
-  [search](../api/search.md).
+  (`to_tsvector`, `ts_rank_cd`, `tsvector_to_array`, `@@`, `.vfts` Portuguese
+  `TIN`). See [search](../api/search.md).
 - **Views, materialized views, and `ANALYZE`:** Durable read-only
   `CREATE [OR REPLACE] VIEW` (no params; expansion cap: depth 32, 1,024 refs,
   16 MiB), durable `CREATE`/`REFRESH`/`DROP MATERIALIZED VIEW`, and `ANALYZE`
@@ -158,7 +158,8 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 
 - **Paths & JSON:** Dotted/bracket paths (`profile.name`, `items[0]`,
   `"$doc"`), `->`/`->>`, JSONB `?`/`?|`/`?&`/`jsonb_set`, `ARRAY[...]`/`ANY`/
-  `ALL`, row-value comparisons.
+  `ALL` (over a placeholder, a literal, a path, or a computed array such as
+  `string_to_array(...)` or `tsvector_to_array(...)`), row-value comparisons.
 - **`unnest`:** `unnest(array_expr [, ...]) [WITH ORDINALITY] [AS a [(c, ...)]]`
   as a FROM item reads earlier FROM items (implicitly `LATERAL`; also
   `CROSS JOIN LATERAL` and `LEFT JOIN LATERAL ... ON true`), placeholders such

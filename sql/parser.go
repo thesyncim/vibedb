@@ -3327,6 +3327,16 @@ func (p *Parser) unnestArgsAreLiteralArrays() bool {
 	}
 }
 
+// atFunctionCall reports whether an unquoted identifier followed by '(' is
+// next.
+func (p *Parser) atFunctionCall() bool {
+	if p.tok.kind != tokIdent {
+		return false
+	}
+	peek := p.lx
+	return peek.next().kind == tokLParen
+}
+
 func (p *Parser) atArrayConstructor() bool {
 	if p.tok.kind != tokIdent || !tokenTextEqual(p.tok, "ARRAY") {
 		return false

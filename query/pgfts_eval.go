@@ -38,7 +38,7 @@ func isPGFTSFuncName(name string) bool {
 	switch name {
 	case "to_tsvector", "setweight", "strip",
 		"to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery",
-		"ts_rank", "ts_rank_cd", "ts_headline":
+		"ts_rank", "ts_rank_cd", "ts_headline", "tsvector_to_array":
 		return true
 	default:
 		return false
@@ -53,6 +53,9 @@ func pgftsScalarFuncValueType(name string) (ValueType, bool) {
 		return TypeString, true
 	case "ts_rank", "ts_rank_cd":
 		return TypeNumber, true
+	case "tsvector_to_array":
+		// text[] is a JSON array, typed like string_to_array.
+		return TypeAny, true
 	default:
 		return TypeAny, false
 	}
@@ -149,6 +152,26 @@ func (r *statementScalar) evalPGFTSFunc(
 		start := len(*arena)
 		*arena = pgfts.FormatTSVectorAppend(*arena, &sc.tsvOut)
 		return arenaStringValue(arena, start), nil
+
+	case "tsvector_to_array":
+		// The lexemes in the tsvector's sorted order, without positions or
+		// weights.
+		if argc != 1 {
+			return statementScalarValue{}, fmt.Errorf("%w: tsvector_to_array expects 1 argument, got %d", ErrScalarType, argc)
+		}
+		if err := parseTSVectorOrTextInto(&sc.tsvA, scalarValueToExtArg(r.values[argIdx[0]]).Bytes); err != nil {
+			return statementScalarValue{}, err
+		}
+		start := len(*arena)
+		*arena = append(*arena, '[')
+		for i := 0; i < sc.tsvA.Len(); i++ {
+			if i > 0 {
+				*arena = append(*arena, ',')
+			}
+			*arena = appendJSONString(*arena, byteview.String(sc.tsvA.LexemeBytes(i)))
+		}
+		*arena = append(*arena, ']')
+		return arenaJSONValue(arena, start), nil
 
 	case "to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery":
 		cfg := pgfts.ConfigEnglish

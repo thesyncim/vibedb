@@ -711,9 +711,24 @@ func (c *scalarSubqueryCloner) cloneExpr(e *sqlast.Expr) (*sqlast.Expr, error) {
 			return res, nil
 		}
 	case sqlast.ExprArrayQuant:
-		if leftCorr && e.ScalarLeft == nil && e.ScalarRight != nil {
+		if leftCorr && e.ScalarRight != nil {
 			out.Path = nil
 			out.ScalarLeft = c.paramScalar(leftBinding, e.Path.Pos)
+			return &out, nil
+		}
+		if leftCorr && e.ScalarRight == nil {
+			// x = ANY(outer.array): the outer array arrives as a parameter,
+			// which is the scalar-operand form ANY(?) already evaluates.
+			out.Path = nil
+			out.ScalarRight = c.paramScalar(leftBinding, e.Path.Pos)
+			if out.ScalarLeft == nil {
+				lhs := &sqlast.ScalarExpr{Kind: sqlast.ScalarLiteral, Value: e.Value, Pos: e.Value.Pos}
+				if e.Value.Kind == sqlast.OperandNull {
+					lhs.Kind = sqlast.ScalarNull
+				}
+				out.ScalarLeft = lhs
+				out.Value = sqlast.Operand{}
+			}
 			return &out, nil
 		}
 	}
@@ -736,7 +751,9 @@ func reverseSQLCmpOp(op sqlast.CmpOp) sqlast.CmpOp {
 }
 
 // correlationContainerBindings marks each correlation binding of sub whose
-// every reference is a path inside a FROM function argument of sub itself.
+// every reference reads it as a whole array: a path inside a FROM function
+// argument, or the array operand of ANY/ALL(path). Such a binding may carry
+// an array value into the child as its JSON text.
 func correlationContainerBindings(sub *sqlast.SelectStmt) []bool {
 	if sub == nil || sub.Correlation == nil {
 		return nil
@@ -748,7 +765,12 @@ func correlationContainerBindings(sub *sqlast.SelectStmt) []bool {
 				inArgs = appendScalarPaths(inArgs, arg)
 			}
 		}
+		if on := sub.From[i].On; on != nil {
+			inArgs = appendArrayQuantPaths(inArgs, on.Expr)
+		}
 	}
+	inArgs = appendArrayQuantPaths(inArgs, sub.Where)
+	inArgs = appendArrayQuantPaths(inArgs, sub.Having)
 	if len(inArgs) == 0 {
 		return nil
 	}
@@ -790,6 +812,21 @@ func appendScalarPaths(dst []*sqlast.PathExpr, expr *sqlast.ScalarExpr) []*sqlas
 	for i := range expr.Whens {
 		dst = appendScalarPaths(dst, expr.Whens[i].Match)
 		dst = appendScalarPaths(dst, expr.Whens[i].Result)
+	}
+	return dst
+}
+
+// appendArrayQuantPaths appends the array operand path of every ANY/ALL(path)
+// in expr's boolean tree.
+func appendArrayQuantPaths(dst []*sqlast.PathExpr, expr *sqlast.Expr) []*sqlast.PathExpr {
+	if expr == nil {
+		return dst
+	}
+	if expr.Kind == sqlast.ExprArrayQuant && expr.ScalarRight == nil && expr.Path != nil {
+		dst = append(dst, expr.Path)
+	}
+	for _, kid := range expr.Kids {
+		dst = appendArrayQuantPaths(dst, kid)
 	}
 	return dst
 }

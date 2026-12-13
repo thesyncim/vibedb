@@ -1707,6 +1707,28 @@ func (p *Parser) parseScalarArrayQuantTail(
 		}
 		return e, nil
 	}
+	if p.atFunctionCall() {
+		// ANY(f(...)): the array is a computed scalar such as
+		// string_to_array(...) or tsvector_to_array(...).
+		arr, err := p.parseScalarExpression(scalarCtx)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expect(tokRParen, "')' after ANY/ALL array"); err != nil {
+			return nil, err
+		}
+		e := p.exprs.one()
+		*e = Expr{
+			Kind:        ExprArrayQuant,
+			Op:          op,
+			Insensitive: isAll,
+			Column:      -1,
+			ScalarLeft:  left,
+			ScalarRight: arr,
+			Pos:         pos,
+		}
+		return e, nil
+	}
 	arrPath, err := p.parsePath(false)
 	if err != nil {
 		return nil, err
@@ -1935,6 +1957,26 @@ func (p *Parser) parsePathArrayQuantTail(
 			Column:      -1,
 			Path:        path,
 			ScalarRight: rhs,
+			Pos:         pos,
+		}
+		return e, nil
+	}
+	if p.atFunctionCall() {
+		arr, err := p.parseScalarExpression(scalarContextForPredicate(ctx))
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expect(tokRParen, "')' after ANY/ALL(...)"); err != nil {
+			return nil, err
+		}
+		e := p.exprs.one()
+		*e = Expr{
+			Kind:        ExprArrayQuant,
+			Op:          op,
+			Insensitive: isAll,
+			Column:      -1,
+			ScalarLeft:  p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos}),
+			ScalarRight: arr,
 			Pos:         pos,
 		}
 		return e, nil

@@ -951,7 +951,9 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 			if err != nil {
 				return 0, err
 			}
-			r.nodes[rhsIdx].arrayParam = true
+			// A literal or placeholder is bound once as an element list; a
+			// computed array (a function result) is read per row as JSON.
+			r.nodes[rhsIdx].arrayParam = r.nodes[rhsIdx].kind == statementScalarLiteral
 			node.right = rhsIdx
 		} else {
 			rhsIdx, err := r.compileDependency(s, expr.Path, sqlast.AggNone, expr.Pos)
