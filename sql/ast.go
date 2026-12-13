@@ -622,6 +622,23 @@ const (
 	WindowNullsLast
 )
 
+// NullsFirst reports whether NULL sorts before every non-NULL value in a key
+// sorted descending when desc is true. An explicit NULLS FIRST or NULLS LAST
+// decides; the default is PostgreSQL's, which orders NULL as larger than every
+// value: NULLS LAST for ASC and NULLS FIRST for DESC. Every ORDER BY consumer
+// asks this one method, so a sort, a Top-K, a merge of shard streams, and an
+// index scan that claims an order cannot disagree about where NULL goes.
+func (n WindowNullOrder) NullsFirst(desc bool) bool {
+	switch n {
+	case WindowNullsFirst:
+		return true
+	case WindowNullsLast:
+		return false
+	default:
+		return desc
+	}
+}
+
 // WindowOrderTerm is one ORDER BY key inside OVER (...).
 type WindowOrderTerm struct {
 	Path   *PathExpr
@@ -766,7 +783,8 @@ type OrderTerm struct {
 	Scalar *ScalarExpr
 	// Desc sorts descending.
 	Desc bool
-	// Nulls explicitly overrides the legacy null placement when nonzero.
+	// Nulls records an explicit NULLS FIRST or NULLS LAST; the zero value is
+	// PostgreSQL's default placement (see [WindowNullOrder.NullsFirst]).
 	Nulls WindowNullOrder
 	Pos   int
 }

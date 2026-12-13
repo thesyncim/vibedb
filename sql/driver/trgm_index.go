@@ -644,7 +644,8 @@ func compileTrgmQueryPlan(_ string, sel *sqlast.SelectStmt) *trgmQueryPlan {
 	}
 	tableName := sel.From[0].Name
 	// 1. Check ORDER BY col <-> $query [ASC] LIMIT K (only when no WHERE, or let WHERE be checked via similarity/substring).
-	if sel.Where == nil && sel.Limit != nil && len(sel.OrderBy) > 0 && !sel.OrderBy[0].Desc {
+	if sel.Where == nil && sel.Limit != nil && len(sel.OrderBy) > 0 && !sel.OrderBy[0].Desc &&
+		!sel.OrderBy[0].Nulls.NullsFirst(false) {
 		if expr := unwrapScalarCast(sel.OrderBy[0].Scalar); expr != nil &&
 			expr.Kind == sqlast.ScalarBinary && expr.Op == sqlast.ScalarVecL2Dist {
 			l, r := unwrapScalarCast(expr.Left), unwrapScalarCast(expr.Right)

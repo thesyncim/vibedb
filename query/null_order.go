@@ -2,17 +2,29 @@ package query
 
 import sqlast "github.com/thesyncim/vibedb/sql"
 
+// sqlOrderDirection maps one SQL ORDER BY key to the engine's direction. SQL
+// follows PostgreSQL: without an explicit NULLS modifier, NULL sorts last
+// ascending and first descending ([sqlast.WindowNullOrder.NullsFirst]). The
+// engine's plain Asc and Desc keep NULL low, so they are what an explicit
+// ASC NULLS FIRST or DESC NULLS LAST lowers to.
 func sqlOrderDirection(desc bool, nulls sqlast.WindowNullOrder) Direction {
-	if desc {
-		if nulls == sqlast.WindowNullsFirst {
-			return DescNullsFirst
-		}
+	nullsFirst := nulls.NullsFirst(desc)
+	switch {
+	case desc && nullsFirst:
+		return DescNullsFirst
+	case desc:
 		return Desc
-	}
-	if nulls == sqlast.WindowNullsLast {
+	case nullsFirst:
+		return Asc
+	default:
 		return AscNullsLast
 	}
-	return Asc
+}
+
+// ascending reports whether d sorts non-NULL values in ascending order,
+// whichever side NULL takes.
+func (d Direction) ascending() bool {
+	return d == Asc || d == AscNullsLast
 }
 
 func compareOrderedScalar(a, b scalar, direction Direction) int {

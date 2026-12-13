@@ -338,15 +338,16 @@ func (p *plan) explainJSONAnalysis(
 		if order.value < 0 || order.value >= len(p.valuePaths) {
 			continue
 		}
+		// PostgreSQL's spelling: NULLS appears only when it is not the
+		// direction's default (NULLS LAST ascending, NULLS FIRST descending).
 		direction := "ASC"
-		if order.dir == Desc || order.dir == DescNullsFirst {
+		switch order.dir {
+		case Asc:
+			direction = "ASC NULLS FIRST"
+		case Desc:
+			direction = "DESC NULLS LAST"
+		case DescNullsFirst:
 			direction = "DESC"
-		}
-		if order.dir == AscNullsLast {
-			direction += " NULLS LAST"
-		}
-		if order.dir == DescNullsFirst {
-			direction += " NULLS FIRST"
 		}
 		plan.OrderBy = append(plan.OrderBy,
 			p.valuePaths[order.value].spec+" "+direction)
@@ -620,12 +621,9 @@ func (w *statementWindow) explain(analyze bool) []explainWindow {
 			}
 			if term.Desc {
 				order.Direction = "desc"
-				order.Nulls = "first"
 			}
-			if term.Nulls == sqlast.WindowNullsFirst {
+			if term.Nulls.NullsFirst(term.Desc) {
 				order.Nulls = "first"
-			} else if term.Nulls == sqlast.WindowNullsLast {
-				order.Nulls = "last"
 			}
 			explained.OrderBy = append(explained.OrderBy, order)
 		}

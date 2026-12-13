@@ -994,12 +994,7 @@ func prepareExtendedAggregateStatement(
 				} else {
 					continue
 				}
-				nullsFirst := oterm.Desc
-				if oterm.Nulls == sqlast.WindowNullsFirst {
-					nullsFirst = true
-				} else if oterm.Nulls == sqlast.WindowNullsLast {
-					nullsFirst = false
-				}
+				nullsFirst := oterm.Nulls.NullsFirst(oterm.Desc)
 				spec.orderCols = append(spec.orderCols, extAggOrderSpec{
 					colIdx:     oColIdx,
 					desc:       oterm.Desc,
@@ -1107,12 +1102,7 @@ func prepareExtendedAggregateStatement(
 			return nil, sqlast.NewFeatureNotSupportedError(src, pos,
 				"ORDER BY in a query grouped by computed expressions must name a SELECT-list output")
 		}
-		nullsFirst := term.Desc
-		if term.Nulls == sqlast.WindowNullsFirst {
-			nullsFirst = true
-		} else if term.Nulls == sqlast.WindowNullsLast {
-			nullsFirst = false
-		}
+		nullsFirst := term.Nulls.NullsFirst(term.Desc)
 		ext.orderBy = append(ext.orderBy, extAggOrderSpec{
 			colIdx:     colIdx,
 			desc:       term.Desc,

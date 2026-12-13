@@ -68,7 +68,7 @@ func (p *plan) fileProjectionBase(
 		!p.hasLimit || p.limit <= 0 ||
 		p.grouped || p.hasAggregate || len(p.joins) != 0 ||
 		len(p.marks) != 0 || p.requiresSQLDomainScan() ||
-		len(p.order) != 1 || p.order[0].dir != Asc ||
+		len(p.order) != 1 || !p.order[0].dir.ascending() ||
 		p.order[0].value < 0 || p.order[0].value >= len(p.valuePaths) ||
 		p.valuePaths[p.order[0].value].indexPath() != span.orderedPath {
 		return false, false

@@ -914,12 +914,13 @@ func (p *plan) runFileOverlayInto(e *Exec, snapshot *durable.Snapshot, overlay F
 
 // A unique primary key supplies the entire ordering. Restrict this proof to
 // plain projections: joins can multiply rows and aggregate LIMIT applies only
-// after the complete input has been reduced.
+// after the complete input has been reduced. A primary key is never NULL, so
+// ASC and ASC NULLS FIRST both match the key order.
 func (p *plan) primaryOrderedLimit(source *FileRangeSource) bool {
 	return source != nil && source.orderedPath != "" && p.hasLimit &&
 		p.limit > 0 && !p.grouped && !p.hasAggregate &&
 		len(p.joins) == 0 && len(p.marks) == 0 && !p.requiresSQLDomainScan() &&
-		len(p.order) == 1 && p.order[0].dir == Asc &&
+		len(p.order) == 1 && p.order[0].dir.ascending() &&
 		p.valuePaths[p.order[0].value].pointer.String() == source.orderedPath
 }
 

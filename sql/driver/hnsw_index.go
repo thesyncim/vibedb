@@ -1724,9 +1724,10 @@ func extractHNSWDistanceOrder(sel *sqlast.SelectStmt) (colPath string, metric hn
 		return "", 0, nil, false
 	}
 	term := sel.OrderBy[0]
-	if term.Nulls == sqlast.WindowNullsFirst {
-		return "", 0, nil, false
-	}
+	// The index returns only rows that have a vector, so it cannot produce
+	// the NULL distances a NULLS FIRST key (DESC's default) puts first unless
+	// the WHERE clause already drops rows without one.
+	nullsFirst := term.Nulls.NullsFirst(term.Desc)
 	expr := term.Scalar
 	if term.Output > 0 && term.Output <= len(sel.Columns) {
 		expr = sel.Columns[term.Output-1].Scalar
@@ -1827,7 +1828,33 @@ func extractHNSWDistanceOrder(sel *sqlast.SelectStmt) (colPath string, metric hn
 	if qExpr.Kind != sqlast.ScalarLiteral {
 		return "", 0, nil, false
 	}
+	if nullsFirst && !whereRequiresNotNull(sel.Where, pathExpr) {
+		return "", 0, nil, false
+	}
 	return string(pathExpr.AppendPointer(nil)), metric, qExpr, true
+}
+
+// whereRequiresNotNull reports whether where is a conjunction that holds
+// path IS NOT NULL, so no row it keeps has a NULL value at path.
+func whereRequiresNotNull(where *sqlast.Expr, path *sqlast.PathExpr) bool {
+	if where == nil || path == nil {
+		return false
+	}
+	switch where.Kind {
+	case sqlast.ExprAnd:
+		for _, kid := range where.Kids {
+			if whereRequiresNotNull(kid, path) {
+				return true
+			}
+		}
+		return false
+	case sqlast.ExprIsNull:
+		return where.Negated && where.Path != nil &&
+			where.Path.Source == path.Source &&
+			slices.Equal(where.Path.Segments, path.Segments)
+	default:
+		return false
+	}
 }
 
 func compileHNSWQueryPlan(src string, sel *sqlast.SelectStmt) *hnswQueryPlan {

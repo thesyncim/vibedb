@@ -246,8 +246,7 @@ func (s *Statement) prepareWindow(
 		for j := range stage.spec.OrderBy {
 			term := &stage.spec.OrderBy[j]
 			nulls := windowNullsLast
-			if term.Nulls == sqlast.WindowNullsFirst ||
-				term.Nulls == sqlast.WindowNullsDefault && term.Desc {
+			if term.Nulls.NullsFirst(term.Desc) {
 				nulls = windowNullsFirst
 			}
 			col := w.inputOrdinal(term.Path)

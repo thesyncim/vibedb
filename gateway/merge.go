@@ -329,11 +329,11 @@ func compareHeads(a, b *shardRun, order []OrderKey) int {
 }
 
 func compareOrderedCellPtrs(a, b *cellValue, order OrderKey) int {
-	if order.Nulls != sqlast.WindowNullsDefault && (a.kind == ckNull || b.kind == ckNull) {
+	if a.kind == ckNull || b.kind == ckNull {
 		if a.kind == b.kind {
 			return 0
 		}
-		if (a.kind == ckNull) == (order.Nulls == sqlast.WindowNullsFirst) {
+		if (a.kind == ckNull) == order.Nulls.NullsFirst(order.Desc) {
 			return -1
 		}
 		return 1
