@@ -475,7 +475,10 @@ func RenderSoakReportMarkdown(w io.Writer, report *SoakReport) error {
 	fmt.Fprintf(&b, "|---|---:|---:|---:|---:|---|---:|---:|---|\n")
 	for _, chk := range report.InvariantChecks {
 		status := "PASS"
-		if !chk.Passed {
+		switch {
+		case chk.Unobserved:
+			status = "UNOBSERVED: " + chk.Summary
+		case !chk.Passed:
 			status = "FAIL: " + chk.Summary
 		}
 		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d / %d | %d | %d | %s |\n",
