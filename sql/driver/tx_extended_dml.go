@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"strconv"
+	"strings"
 
+	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -60,7 +63,7 @@ func (t *tx) tryExecExtendedMutationCore(
 		res, err := t.execTxJoinMutationContext(ctx, prepared, args, returning, returned)
 		return res, true, err
 	}
-	if statement.Kind() == query.DMLInsert && prepared.insertSource == nil {
+	if statement.Kind() == query.DMLInsert {
 		tree := statement.Tree().Insert
 		if tree != nil && (tree.ConflictTarget != nil || len(tree.ConflictTargets) != 0) {
 			if t.isSecondaryUniqueConflictTarget(statement.SQL(), tree) {
@@ -361,49 +364,171 @@ func (t *tx) execTxInsertUniqueConflictContext(
 		return nil, err
 	}
 
-	candidates := make([]seedDocument, 0, len(tree.Rows))
-	var seenPK map[string]struct{}
-	if len(tree.Rows) > 1 {
-		seenPK = make(map[string]struct{}, len(tree.Rows))
-	}
-	candidateBytes := 0
-	for i := range tree.Rows {
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, err
+	var candidates []seedDocument
+	if prepared.insertSource != nil {
+		cursor, sourceRetained, srcErr := t.runInsertSource(ctx, prepared.insertSource, args)
+		if srcErr != nil {
+			return nil, srcErr
 		}
-		document, key, err := resolveInsertRow(
-			statement, tree, &tree.Rows[i], args,
-			txMeta, state.primary, limits, &t.conn.seqSession,
-		)
-		if err == nil && state.incarnation != nil && len(state.incarnation.primaries) > 1 {
-			key, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
+		intermediate, budgetErr := newInsertSelectIntermediateBudget(t.conn.exec.Options, sourceRetained)
+		if budgetErr != nil {
+			return nil, budgetErr
 		}
-		if err != nil {
-			return nil, err
+		var extMgr *ext.Manager
+		var customFuncs *wasmFuncRegistry
+		if t.conn.db != nil {
+			extMgr = t.conn.db.extensions
+			customFuncs = t.conn.db.wasmFuncs
 		}
-		if err := validateDocument(
-			state.schema, document, limits.MaxDocumentBytes, &state.validationTape,
-		); err != nil {
-			return nil, err
+		var colKeyJSON [][]byte
+		var rowDocBuf []byte
+		if len(tree.Columns) > 0 {
+			colKeyJSON = make([][]byte, len(tree.Columns))
+			for i, col := range tree.Columns {
+				colKeyJSON[i] = strconv.AppendQuote(nil, col.Spec())
+			}
 		}
-		if err := validateCheckConstraints(txMeta, document); err != nil {
-			return nil, err
-		}
-		if _, dupPK := seenPK[key]; dupPK {
-			return nil, fmt.Errorf("%w: %q appears twice in one VALUES batch", ErrDuplicatePrimaryKey, key)
-		}
-		if seenPK != nil {
-			seenPK[key] = struct{}{}
-		}
-		if len(key) > limits.MaxBatchBytes-candidateBytes ||
-			len(document) > limits.MaxBatchBytes-candidateBytes-len(key) {
-			return nil, fmt.Errorf(
-				"vibedb: INSERT exceeds the %d-byte durable batch limit: %w",
-				limits.MaxBatchBytes, durable.ErrBatchTooLarge,
+		seenPK := make(map[string]struct{})
+		candidateBytes := 0
+		row := 0
+		for {
+			next, nextErr := cursor.NextWithCancel(t.conn.exec.Options.Cancel)
+			if nextErr != nil {
+				return nil, nextErr
+			}
+			if !next {
+				break
+			}
+			if err := contextCheckpoint(ctx); err != nil {
+				return nil, err
+			}
+			var document []byte
+			if len(colKeyJSON) > 0 {
+				rowDocBuf = append(rowDocBuf[:0], '{')
+				for ci, keyBytes := range colKeyJSON {
+					if ci > 0 {
+						rowDocBuf = append(rowDocBuf, ',')
+					}
+					rowDocBuf = append(rowDocBuf, keyBytes...)
+					rowDocBuf = append(rowDocBuf, ':')
+					cell := cursor.Cell(ci)
+					if cell.IsNull() {
+						rowDocBuf = append(rowDocBuf, "null"...)
+					} else {
+						rowDocBuf = cell.AppendJSON(rowDocBuf)
+					}
+				}
+				rowDocBuf = append(rowDocBuf, '}')
+				document = bytes.Clone(rowDocBuf)
+			} else {
+				cell := cursor.Cell(0)
+				if cell.Kind() != query.TypeJSON {
+					return nil, &query.InsertSelectShapeError{
+						Pos: insertSelectOutputPosition(tree), Columns: 1,
+						Type: cell.Kind(), Row: row,
+					}
+				}
+				document = bytes.Clone(cell.Payload())
+			}
+			document, err = applyColumnDefaultsAndIdentityOnly(
+				document, txMeta, limits.MaxDocumentBytes, tree.Overriding, &t.conn.seqSession,
 			)
+			if err != nil {
+				return nil, err
+			}
+			document, err = applyGeneratedColumnsWithRuntime(
+				document, txMeta, limits.MaxDocumentBytes, true, extMgr, customFuncs,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if err := validateDocumentWithIntermediateBudget(
+				state.schema, document, limits.MaxDocumentBytes, &state.validationTape, &intermediate,
+			); err != nil {
+				return nil, err
+			}
+			if txMeta != nil {
+				if err := validateCheckConstraints(txMeta, document); err != nil {
+					return nil, err
+				}
+			}
+			var key string
+			if state.incarnation != nil && len(state.incarnation.primaries) > 1 {
+				key, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
+			} else {
+				key, err = documentKey(document, state.primaryKey, state.primary, limits.MaxKeyBytes)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !isSyntheticRowID(state.primaryKey) {
+				if _, dupPK := seenPK[key]; dupPK {
+					return nil, fmt.Errorf("%w: %q appears twice in one SELECT source", ErrDuplicatePrimaryKey, key)
+				}
+				seenPK[key] = struct{}{}
+			}
+			if len(candidates) >= limits.MaxBatchDocuments {
+				return nil, fmt.Errorf(
+					"vibedb: INSERT SELECT admits more than %d documents: %w",
+					limits.MaxBatchDocuments, durable.ErrBatchTooLarge,
+				)
+			}
+			if len(key) > limits.MaxBatchBytes-candidateBytes ||
+				len(document) > limits.MaxBatchBytes-candidateBytes-len(key) {
+				return nil, fmt.Errorf(
+					"vibedb: INSERT exceeds the %d-byte durable batch limit: %w",
+					limits.MaxBatchBytes, durable.ErrBatchTooLarge,
+				)
+			}
+			candidateBytes += len(key) + len(document)
+			candidates = append(candidates, seedDocument{key: strings.Clone(key), document: document})
+			row++
 		}
-		candidateBytes += len(key) + len(document)
-		candidates = append(candidates, seedDocument{key: key, document: document})
+	} else {
+		candidates = make([]seedDocument, 0, len(tree.Rows))
+		var seenPK map[string]struct{}
+		if len(tree.Rows) > 1 {
+			seenPK = make(map[string]struct{}, len(tree.Rows))
+		}
+		candidateBytes := 0
+		for i := range tree.Rows {
+			if err := contextCheckpoint(ctx); err != nil {
+				return nil, err
+			}
+			document, key, err := resolveInsertRow(
+				statement, tree, &tree.Rows[i], args,
+				txMeta, state.primary, limits, &t.conn.seqSession,
+			)
+			if err == nil && state.incarnation != nil && len(state.incarnation.primaries) > 1 {
+				key, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if err := validateDocument(
+				state.schema, document, limits.MaxDocumentBytes, &state.validationTape,
+			); err != nil {
+				return nil, err
+			}
+			if err := validateCheckConstraints(txMeta, document); err != nil {
+				return nil, err
+			}
+			if _, dupPK := seenPK[key]; dupPK {
+				return nil, fmt.Errorf("%w: %q appears twice in one VALUES batch", ErrDuplicatePrimaryKey, key)
+			}
+			if seenPK != nil {
+				seenPK[key] = struct{}{}
+			}
+			if len(key) > limits.MaxBatchBytes-candidateBytes ||
+				len(document) > limits.MaxBatchBytes-candidateBytes-len(key) {
+				return nil, fmt.Errorf(
+					"vibedb: INSERT exceeds the %d-byte durable batch limit: %w",
+					limits.MaxBatchBytes, durable.ErrBatchTooLarge,
+				)
+			}
+			candidateBytes += len(key) + len(document)
+			candidates = append(candidates, seedDocument{key: key, document: document})
+		}
 	}
 	if err := t.conn.routeInsertSeeds(tableName, candidates); err != nil {
 		return nil, err
@@ -482,40 +607,21 @@ func (t *tx) execTxInsertUniqueConflictContext(
 			if tree.OnConflictDoNothing {
 				continue
 			}
-			finalDoc, matched, matErr := materializeConflictUpdateWithMeta(
-				statement, &t.conn.exec, scratch, cand.document, args,
-				limits.MaxDocumentBytes, txMeta, &t.conn.seqSession,
+			var extractKey func([]byte) (string, error)
+			if !isSyntheticRowID(state.primaryKey) {
+				extractKey = func(doc []byte) (string, error) {
+					return txTableDocumentKey(state, doc, limits.MaxKeyBytes)
+				}
+			}
+			finalDoc, matched, matErr := t.conn.resolveConflictUpdateDocument(
+				statement, tableName, existingKey, scratch, cand.document, args,
+				state.schema, txMeta, limits, &state.validationTape, extractKey,
 			)
 			if matErr != nil {
 				return nil, matErr
 			}
 			if !matched {
 				continue
-			}
-			finalDoc, err = applyGeneratedColumns(finalDoc, txMeta, limits.MaxDocumentBytes, false)
-			if err != nil {
-				return nil, err
-			}
-			if err := validateDocument(
-				state.schema, finalDoc, limits.MaxDocumentBytes, &state.validationTape,
-			); err != nil {
-				return nil, err
-			}
-			if err := validateCheckConstraints(txMeta, finalDoc); err != nil {
-				return nil, err
-			}
-			if err := t.conn.checkUpsertShardKeyImmutable(tableName, scratch, finalDoc); err != nil {
-				return nil, err
-			}
-			finalKey, err := txTableDocumentKey(state, finalDoc, limits.MaxKeyBytes)
-			if err != nil {
-				return nil, err
-			}
-			if finalKey != existingKey {
-				return nil, fmt.Errorf(
-					"%w: conflict replacement key %q does not match existing key %q",
-					ErrUpdatePrimaryKey, finalKey, existingKey,
-				)
 			}
 			staged = append(staged, stagedTxMutation{key: existingKey, document: finalDoc})
 			continue

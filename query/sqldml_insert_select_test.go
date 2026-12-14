@@ -4,8 +4,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-
-	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 func TestPrepareDMLCompilesInsertSelectSeparately(t *testing.T) {
@@ -45,16 +43,16 @@ func TestPrepareDMLRejectsInsertSelectWidthAndStaticScalar(t *testing.T) {
 	}
 }
 
-func TestPrepareDMLRejectsInsertSelectConflictUpdate(t *testing.T) {
+func TestPrepareDMLCompilesInsertSelectConflictUpdate(t *testing.T) {
 	const source = `INSERT INTO dst SELECT * FROM src ` +
 		`ON CONFLICT DO UPDATE SET "$doc" = EXCLUDED."$doc"`
-	_, err := PrepareDML(source)
-	var unsupported *sqlast.FeatureNotSupportedError
-	if !errors.As(err, &unsupported) {
-		t.Fatalf("PrepareDML = %T %v, want FeatureNotSupportedError", err, err)
+	dml, err := PrepareDML(source)
+	if err != nil {
+		t.Fatalf("PrepareDML = %T %v, want success", err, err)
 	}
-	if unsupported.Pos != strings.Index(source, "UPDATE") {
-		t.Fatalf("position = %d, want %d", unsupported.Pos, strings.Index(source, "UPDATE"))
+	defer dml.Release()
+	if dml.InsertSource() == nil || dml.Tree().Insert.OnConflictUpdate == nil {
+		t.Fatalf("expected both InsertSource and OnConflictUpdate to be prepared")
 	}
 }
 

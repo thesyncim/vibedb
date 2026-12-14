@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -149,7 +150,7 @@ func (r *statementScalar) evalFunc(
 		return arenaStringValue(arena, start), nil
 	case "now", "current_timestamp", "clock_timestamp", "statement_timestamp":
 		start := len(*arena)
-		*arena = time.Now().UTC().AppendFormat(*arena, time.RFC3339Nano)
+		*arena = appendCanonicalTimestampUTC(*arena, time.Now())
 		return arenaStringValue(arena, start), nil
 	case "current_date":
 		start := len(*arena)
@@ -1261,7 +1262,44 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: unsupported date_trunc field %q", ErrScalarInvalidText, field)
 		}
 		start := len(*arena)
-		*arena = trunc.AppendFormat(*arena, time.RFC3339)
+		*arena = appendCanonicalTimestampUTC(*arena, trunc)
+		return arenaStringValue(arena, start), nil
+	case "to_timestamp":
+		if argc != 1 {
+			return statementScalarValue{}, fmt.Errorf("%w: to_timestamp requires 1 argument", ErrScalarType)
+		}
+		const (
+			minEpochSec = -62135596800 // 0001-01-01T00:00:00Z
+			maxEpochSec = 253402300799 // 9999-12-31T23:59:59Z
+		)
+		var sec, nsec int64
+		arg0 := r.values[argIdx[0]]
+		if arg0.value.kind == kindNumber && arg0.value.isInt {
+			sec = arg0.value.ival
+			if sec < minEpochSec || sec > maxEpochSec {
+				return statementScalarValue{}, ErrScalarNumericRange
+			}
+		} else {
+			epoch, err := requireNumberArg(name, arg0)
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+			if math.IsNaN(epoch) || math.IsInf(epoch, 0) || epoch < float64(minEpochSec) || epoch > float64(maxEpochSec) {
+				return statementScalarValue{}, ErrScalarNumericRange
+			}
+			whole := math.Floor(epoch)
+			frac := epoch - whole
+			sec = int64(whole)
+			usec := int64(math.Round(frac * 1e6))
+			if usec >= 1_000_000 {
+				sec++
+				usec -= 1_000_000
+			}
+			nsec = usec * 1_000
+		}
+		tm := time.Unix(sec, nsec).UTC()
+		start := len(*arena)
+		*arena = appendCanonicalTimestampUTC(*arena, tm)
 		return arenaStringValue(arena, start), nil
 	case "extract":
 		if argc != 2 {
@@ -3123,29 +3161,63 @@ func roundOrTruncScale(n, scale float64, doRound bool) (float64, error) {
 	return res, nil
 }
 
-var arithTimestampLayouts = [...]string{
-	time.RFC3339Nano,
-	time.RFC3339,
-	"2006-01-02 15:04:05.999999999Z07:00",
-	"2006-01-02 15:04:05Z07:00",
-	"2006-01-02 15:04:05.999999999",
-	"2006-01-02 15:04:05",
-	"2006-01-02T15:04:05.999999999",
-	"2006-01-02T15:04:05",
+// canonicalTimestampLayout uses fixed-width 6-digit UTC microseconds so
+// string-ordered comparisons, range scans, and ORDER BY agree with temporal
+// ordering (unlike RFC3339Nano, where "...00Z" sorts after "...00.5Z").
+func appendCanonicalTimestampUTC(dst []byte, tm time.Time) []byte {
+	return sqlast.AppendCanonicalTimestamptzUTC(dst, tm)
 }
 
-var flexibleTimestampLayouts = [...]string{
-	time.RFC3339Nano,
-	time.RFC3339,
-	"2006-01-02 15:04:05.999999999Z07:00",
-	"2006-01-02 15:04:05.999999999",
-	"2006-01-02 15:04:05",
-	"2006-01-02",
+// addPGInterval adds years, months, days, and sub-day duration to ts using
+// PostgreSQL's month-end clamping semantics (e.g. Jan 31 + 1 month = Feb 28
+// rather than Go's time.AddDate overflow to Mar 3).
+func addPGInterval(ts time.Time, years, months, days int, dur time.Duration) time.Time {
+	if years != 0 || months != 0 {
+		y := ts.Year() + years
+		m := int(ts.Month()) - 1 + months
+		q := m / 12
+		r := m % 12
+		if r < 0 {
+			r += 12
+			q--
+		}
+		y += q
+		targetMonth := time.Month(r + 1)
+		lastDay := time.Date(y, targetMonth+1, 0, 0, 0, 0, 0, time.UTC).Day()
+		d := ts.Day()
+		if d > lastDay {
+			d = lastDay
+		}
+		ts = time.Date(y, targetMonth, d, ts.Hour(), ts.Minute(), ts.Second(), ts.Nanosecond(), ts.Location())
+	}
+	if days != 0 {
+		ts = ts.AddDate(0, 0, days)
+	}
+	if dur != 0 {
+		ts = ts.Add(dur)
+	}
+	return ts
 }
 
 func evalTimestampIntervalArith(arena *[]byte, tsStr, intervalStr string, subtract bool) (scalar, bool) {
 	ts, hasTime, ok := parseTimestampForArith(tsStr)
 	if !ok {
+		if !subtract {
+			// Support commutative INTERVAL + TIMESTAMP addition.
+			if ts2, hasTime2, ok2 := parseTimestampForArith(intervalStr); ok2 {
+				years, months, days, dur, iok := parsePGInterval(tsStr)
+				if iok {
+					res := addPGInterval(ts2, years, months, days, dur)
+					start := len(*arena)
+					if !hasTime2 && dur == 0 {
+						*arena = res.AppendFormat(*arena, "2006-01-02")
+					} else {
+						*arena = appendCanonicalTimestampUTC(*arena, res)
+					}
+					return scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}, true
+				}
+			}
+		}
 		return scalar{}, false
 	}
 	years, months, days, dur, ok := parsePGInterval(intervalStr)
@@ -3155,22 +3227,20 @@ func evalTimestampIntervalArith(arena *[]byte, tsStr, intervalStr string, subtra
 	if subtract {
 		years, months, days, dur = -years, -months, -days, -dur
 	}
-	res := ts.AddDate(years, months, days).Add(dur)
+	res := addPGInterval(ts, years, months, days, dur)
 	start := len(*arena)
 	if !hasTime && dur == 0 {
 		*arena = res.AppendFormat(*arena, "2006-01-02")
 	} else {
-		*arena = res.UTC().AppendFormat(*arena, time.RFC3339Nano)
+		*arena = appendCanonicalTimestampUTC(*arena, res)
 	}
 	return scalar{kind: kindString, sval: byteview.String((*arena)[start:len(*arena):len(*arena)])}, true
 }
 
 func parseTimestampForArith(s string) (time.Time, bool, bool) {
 	s = strings.TrimSpace(s)
-	for i := range arithTimestampLayouts {
-		if t, err := time.Parse(arithTimestampLayouts[i], s); err == nil {
-			return t, true, true
-		}
+	if t, ok := sqlast.ParseTimestampWithTime(s); ok {
+		return t, true, true
 	}
 	if t, err := time.Parse("2006-01-02", s); err == nil {
 		return t, false, true
@@ -3931,10 +4001,8 @@ func timestampFromEpochSeconds(secs float64) (time.Time, error) {
 }
 
 func parseFlexibleTimestamp(s string) (time.Time, error) {
-	for i := range flexibleTimestampLayouts {
-		if t, err := time.Parse(flexibleTimestampLayouts[i], s); err == nil {
-			return t, nil
-		}
+	if t, ok := sqlast.ParseTimestamp(s); ok {
+		return t, nil
 	}
 	return time.Time{}, fmt.Errorf("cannot parse timestamp %q", s)
 }

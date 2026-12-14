@@ -300,6 +300,7 @@ type conn struct {
 	db               *database
 	exec             query.Exec
 	args             []any
+	runtimeArgs      []any
 	pointDocs        store.Segment
 	pointSource      query.ValidatedRawSource
 	pointRead        *replicatedPointExecution
@@ -399,6 +400,9 @@ func (c *conn) CheckNamedValue(value *sqldriver.NamedValue) error {
 		return checkSQLParameterBytes(len(number))
 	case []byte:
 		return checkSQLParameterBytes(len(number))
+	case time.Time:
+		value.Value = formatCanonicalTimestampUTC(number)
+		return nil
 	case nil, bool, int64:
 		return nil
 	default:
@@ -410,15 +414,17 @@ func (c *conn) CheckNamedValue(value *sqldriver.NamedValue) error {
 			(math.IsNaN(number) || math.IsInf(number, 0)) {
 			return errors.New("vibedb: numeric parameters must be finite JSON numbers")
 		}
-		switch converted := converted.(type) {
+		switch convertedVal := converted.(type) {
 		case string:
-			if err := checkSQLParameterBytes(len(converted)); err != nil {
+			if err := checkSQLParameterBytes(len(convertedVal)); err != nil {
 				return err
 			}
 		case []byte:
-			if err := checkSQLParameterBytes(len(converted)); err != nil {
+			if err := checkSQLParameterBytes(len(convertedVal)); err != nil {
 				return err
 			}
+		case time.Time:
+			converted = formatCanonicalTimestampUTC(convertedVal)
 		}
 		value.Value = converted
 		return nil
@@ -443,6 +449,8 @@ func sqlArgumentBytes(value any) int {
 		return len(value)
 	case query.Number:
 		return len(value)
+	case time.Time:
+		return len(time.RFC3339Nano)
 	case vibejson.RawValue:
 		return len(value.Bytes())
 	case nil:
@@ -585,16 +593,33 @@ func queryParameterTypes(
 
 func (c *conn) prepareContextMode(
 	ctx context.Context,
-	src string,
+	origSrc string,
 	partialAggregate bool,
 	parameterTypes []ParamType,
 ) (*stmt, error) {
 	if err := c.usable(ctx); err != nil {
 		return nil, err
 	}
+	src, paramOrder, paramInputs, rewriteErr := rewriteDriverNumberedParameters(origSrc)
+	if rewriteErr != nil {
+		return nil, rewriteErr
+	}
+	if len(paramOrder) > 0 && len(parameterTypes) > 0 {
+		mapped := make([]ParamType, len(paramOrder))
+		for i, paramNum := range paramOrder {
+			if paramNum >= 1 && paramNum <= len(parameterTypes) {
+				mapped[i] = parameterTypes[paramNum-1]
+			}
+		}
+		parameterTypes = mapped
+	}
 	var tree *sqlast.Statement
 	var parser *sqlast.Parser
 	var ownedText string
+	var origText string
+	if len(paramOrder) > 0 {
+		origText = strings.Clone(origSrc)
+	}
 	var err error
 	cancel := c.exec.Options.Cancel
 	hasCustomFuncs := c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() > 0
@@ -644,16 +669,56 @@ func (c *conn) prepareContextMode(
 		tree.Select.Limit = nil
 		tree.Select.Offset = nil
 	}
+	isMutationCTE := tree.Kind == sqlast.KindSelect && hasMutationCTE(tree.Select)
+	totalParams := tree.Params()
+	var mutCTESubTrees []*sqlast.Statement
+	if isMutationCTE && tree.Select != nil && tree.Select.With != nil {
+		mutCTESubTrees = make([]*sqlast.Statement, len(tree.Select.With.CTEs))
+		for i := range tree.Select.With.CTEs {
+			cte := &tree.Select.With.CTEs[i]
+			if cte.MutationSQL == "" {
+				continue
+			}
+			var subParser sqlast.Parser
+			if hasCustomFuncs {
+				subParser.SetFuncResolver(c.db.wasmFuncs.HasFunc)
+			}
+			setReadPreparationCancellation(&subParser, ctx, cancel)
+			subTree := new(sqlast.Statement)
+			if subErr := subParser.ParseStatement(subTree, cte.MutationSQL); subErr != nil {
+				return nil, subErr
+			}
+			mutCTESubTrees[i] = subTree
+			totalParams += subTree.Params()
+		}
+	}
+	if len(paramOrder) > 0 && len(paramOrder) != totalParams {
+		return nil, fmt.Errorf(
+			"vibedb: numbered parameter count %d does not match parsed placeholder count %d",
+			len(paramOrder), totalParams,
+		)
+	}
+	var paramKinds []ParamKind
+	var paramPositions []int
+	if isMutationCTE {
+		paramKinds, paramPositions = mutationCTEParamKindsAndPositions(tree, mutCTESubTrees, totalParams)
+	} else {
+		paramKinds = statementParamKinds(tree)
+		paramPositions = statementDocumentParamPositions(tree, paramKinds)
+	}
 	s := &stmt{
-		conn:       c,
-		text:       ownedText,
-		parser:     parser,
-		tree:       tree,
-		params:     tree.Params(),
-		paramKinds: statementParamKinds(tree),
+		conn:           c,
+		text:           ownedText,
+		origText:       origText,
+		parser:         parser,
+		tree:           tree,
+		params:         totalParams,
+		paramOrder:     paramOrder,
+		paramInputs:    paramInputs,
+		paramKinds:     paramKinds,
+		paramPositions: paramPositions,
 	}
 	populateStatementRBAC(s, tree)
-	s.paramPositions = statementDocumentParamPositions(tree, s.paramKinds)
 	queryParameterTypes, err := queryParameterTypes(parameterTypes, s.paramKinds)
 	if err != nil {
 		return nil, err
@@ -729,8 +794,16 @@ func (c *conn) prepareContextMode(
 		return s, nil
 	}
 	if tree.Kind == sqlast.KindSelect && hasMutationCTE(tree.Select) {
+		if err := s.buildInputParamMetadata(); err != nil {
+			_ = s.Close()
+			return nil, err
+		}
 		s.text = strings.Clone(src)
 		s.mutationCTE = true
+		if err := c.populateMutationCTEPreparedSchema(ctx, s); err != nil {
+			_ = s.Close()
+			return nil, err
+		}
 		return s, nil
 	}
 	s.tempOp, s.hasTempDep = c.classifyTempStatement(tree)
@@ -789,6 +862,10 @@ func (c *conn) prepareContextMode(
 					}
 				}
 			}
+		}
+		if err := c.canonicalizeStatementTimestampPredicates(ctx, tree, s); err != nil {
+			_ = s.Close()
+			return nil, err
 		}
 		s.query, err = query.PrepareParsedStatementWithParameterTypes(
 			src, tree.Select, queryParameterTypes,
@@ -920,6 +997,9 @@ func (c *conn) prepareContextMode(
 			err = c.validateSQLPathComparisonDomains(ctx, src, domainTree)
 		}
 		if err == nil {
+			err = c.canonicalizeStatementTimestampPredicates(ctx, tree, s)
+		}
+		if err == nil {
 			s.mutation, err = query.PrepareParsedDMLWithParameterTypes(
 				src, tree, queryParameterTypes,
 			)
@@ -990,6 +1070,9 @@ func (c *conn) prepareContextMode(
 	if err == nil && !tree.Kind.IsQuery() {
 		err = s.applyPreparedParamTypes(s.mutation, 0)
 	}
+	if err == nil {
+		err = s.buildInputParamMetadata()
+	}
 	if err != nil {
 		_ = s.Close()
 		return nil, err
@@ -997,6 +1080,14 @@ func (c *conn) prepareContextMode(
 	if err := s.validatePreparedViewDependencies(ctx); err != nil {
 		_ = s.Close()
 		return nil, err
+	}
+	if s.query != nil && !s.explain {
+		tsCols, tsErr := c.resolveStatementTimestampCols(ctx, s.query)
+		if tsErr != nil {
+			_ = s.Close()
+			return nil, tsErr
+		}
+		s.timestampCols = tsCols
 	}
 	return s, nil
 }
@@ -1085,6 +1176,7 @@ func (c *conn) Close() error {
 	c.owner = nil
 	c.exec = query.Exec{}
 	c.args = nil
+	c.runtimeArgs = nil
 	c.pointDocs = store.Segment{}
 	c.pointRaw = nil
 	c.pointKeyRaw = nil
@@ -1149,7 +1241,7 @@ func (c *conn) values(args []sqldriver.NamedValue) ([]any, error) {
 			return nil, errors.New(
 				"vibedb: argument ordinals must be contiguous and ordered from one")
 		}
-		c.args[arg.Ordinal-1] = arg.Value
+		c.args[arg.Ordinal-1] = normalizeDriverParamValue(arg.Value)
 	}
 	return c.args, nil
 }
@@ -1162,7 +1254,7 @@ func (c *conn) positionalValues(args []sqldriver.Value) []any {
 	}
 	c.args = c.args[:len(args)]
 	for i := range args {
-		c.args[i] = args[i]
+		c.args[i] = normalizeDriverParamValue(args[i])
 	}
 	return c.args
 }

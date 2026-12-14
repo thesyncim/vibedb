@@ -1,13 +1,17 @@
 package driver
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
+	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
@@ -188,6 +192,96 @@ func materializeConflictUpdateWithMeta(
 	return value, true, err
 }
 
+// resolveConflictUpdateDocument is the shared per-candidate conflict-update
+// pipeline used by autocommit VALUES, autocommit INSERT...SELECT, transaction
+// VALUES, transaction INSERT...SELECT, and secondary-UNIQUE conflict paths.
+//
+// It evaluates the conflict SET/WHERE clause, applies UPDATE DEFAULT
+// assignments and generated columns (with the active extension/WASM runtime),
+// validates schema, CHECK constraints, shard-key immutability, and primary-key
+// immutability, and always returns an independently owned document copy so
+// callers cannot alias connection or executor scratch across rows.
+func (c *conn) resolveConflictUpdateDocument(
+	statement *query.DMLStatement,
+	tableName string,
+	existingKey string,
+	existingDoc []byte,
+	candidateDoc []byte,
+	args []any,
+	schema *store.Schema,
+	meta *tableMeta,
+	limits durable.Options,
+	tape *[]vibejson.IndexEntry,
+	extractKey func(doc []byte) (string, error),
+) ([]byte, bool, error) {
+	finalDoc, matched, err := materializeConflictUpdateWithMeta(
+		statement, &c.exec, existingDoc, candidateDoc, args,
+		limits.MaxDocumentBytes, meta, &c.seqSession,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	if !matched {
+		return nil, false, nil
+	}
+	if meta != nil {
+		var extensions *ext.Manager
+		var wasmFuncs *wasmFuncRegistry
+		if c.db != nil {
+			extensions = c.db.extensions
+			wasmFuncs = c.db.wasmFuncs
+		}
+		finalDoc, err = applyGeneratedColumnsWithRuntime(
+			finalDoc, meta, limits.MaxDocumentBytes, false,
+			extensions, wasmFuncs,
+		)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	if err := validateDocument(schema, finalDoc, limits.MaxDocumentBytes, tape); err != nil {
+		return nil, false, err
+	}
+	if meta != nil {
+		if err := validateCheckConstraints(meta, finalDoc); err != nil {
+			return nil, false, err
+		}
+	}
+	if err := c.checkUpsertShardKeyImmutable(tableName, existingDoc, finalDoc); err != nil {
+		return nil, false, err
+	}
+	if extractKey != nil {
+		finalKey, keyErr := extractKey(finalDoc)
+		if keyErr != nil {
+			return nil, false, keyErr
+		}
+		if finalKey != existingKey {
+			return nil, false, fmt.Errorf(
+				"%w: conflict replacement key %q does not match existing key %q",
+				ErrUpdatePrimaryKey, finalKey, existingKey,
+			)
+		}
+	}
+	return bytes.Clone(finalDoc), true, nil
+}
+
+func lookupJSONContainerColumn(meta *tableMeta, colName string) (allowed bool, declared bool) {
+	if meta == nil || meta.Schema == nil || colName == "" {
+		return false, false
+	}
+	ptr := string(appendUpdateColumnPointer(nil, colName))
+	for i := range meta.Schema.Fields {
+		f := &meta.Schema.Fields[i]
+		if f.Path == ptr {
+			if strings.EqualFold(f.SQLType, "JSON") || strings.EqualFold(f.SQLType, "JSONB") {
+				return true, true
+			}
+			return f.Types&(uint16(store.SchemaObject)|uint16(store.SchemaArray)) != 0, true
+		}
+	}
+	return false, false
+}
+
 // ApplyColumnAssignmentsWithExcluded materializes the conflict branch of an
 // INSERT ... ON CONFLICT DO UPDATE. Ordinary operands are bound exactly as they
 // are for UPDATE; OperandExcluded copies the effective top-level value from
@@ -276,14 +370,19 @@ func applyColumnAssignments(
 				}
 			}
 			kind := (vibejson.RawValue{Src: value}).Kind()
-			if (kind == jsondoc.Object || kind == jsondoc.Array) &&
-				assignments[i].Expr.Kind != sqlast.ScalarFunc &&
-				assignments[i].Expr.Kind != sqlast.ScalarCast {
-				return nil, &query.ScalarTypeError{
-					Pos:       assignments[i].Expr.Pos,
-					Operation: "UPDATE SET",
-					Left:      cell.Kind(),
-					Right:     query.TypeAny,
+			if kind == jsondoc.Object || kind == jsondoc.Array {
+				allowed, declared := lookupJSONContainerColumn(meta, assignments[i].Column)
+				if !declared {
+					allowed = assignments[i].Expr.Kind == sqlast.ScalarFunc ||
+						assignments[i].Expr.Kind == sqlast.ScalarCast
+				}
+				if !allowed {
+					return nil, &query.ScalarTypeError{
+						Pos:       assignments[i].Expr.Pos,
+						Operation: "UPDATE SET",
+						Left:      cell.Kind(),
+						Right:     query.TypeAny,
+					}
 				}
 			}
 		} else if assignments[i].Value.Kind == sqlast.OperandExcluded {

@@ -1,12 +1,14 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -1475,67 +1477,26 @@ func (t *tx) execMutationCore(
 			}
 			finalDocument := document
 			if found && conflictUpdate != nil {
+				var extractKey func([]byte) (string, error)
+				if !isSyntheticRowID(state.primaryKey) {
+					extractKey = func(doc []byte) (string, error) {
+						if state.incarnation != nil {
+							return tableDocumentKey(state.incarnation, doc, limits.MaxKeyBytes)
+						}
+						return documentKey(doc, state.primaryKey, state.primary, limits.MaxKeyBytes)
+					}
+				}
 				var matched bool
-				finalDocument, matched, err = materializeConflictUpdate(statement, &t.conn.exec, scratch, document, args, limits.MaxDocumentBytes)
+				finalDocument, matched, err = t.conn.resolveConflictUpdateDocument(
+					statement, tableName, key, scratch, document, args,
+					state.schema, txTableMeta, limits, &state.validationTape, extractKey,
+				)
 				if err != nil {
 					t.conn.pointRaw = scratch
 					return nil, err
 				}
 				if !matched {
 					continue
-				}
-				if state.incarnation != nil && state.incarnation.meta != nil {
-					finalDocument, err = applyUpdateAssignmentDefaults(finalDocument, conflictUpdate.Assignments, state.incarnation.meta, limits.MaxDocumentBytes, &t.conn.seqSession)
-					if err != nil {
-						t.conn.pointRaw = scratch
-						return nil, err
-					}
-					finalDocument, err = applyGeneratedColumns(finalDocument, state.incarnation.meta, limits.MaxDocumentBytes, false)
-					if err != nil {
-						t.conn.pointRaw = scratch
-						return nil, err
-					}
-				}
-				if err := validateDocument(
-					state.schema, finalDocument, limits.MaxDocumentBytes,
-					&state.validationTape,
-				); err != nil {
-					t.conn.pointRaw = scratch
-					return nil, err
-				}
-				if state.incarnation != nil && state.incarnation.meta != nil {
-					if err := validateCheckConstraints(state.incarnation.meta, finalDocument); err != nil {
-						t.conn.pointRaw = scratch
-						return nil, err
-					}
-				}
-				if err := t.conn.checkUpsertShardKeyImmutable(
-					tableName, scratch, finalDocument,
-				); err != nil {
-					t.conn.pointRaw = scratch
-					return nil, err
-				}
-				if !isSyntheticRowID(state.primaryKey) {
-					var finalKey string
-					if state.incarnation != nil {
-						finalKey, err = tableDocumentKey(state.incarnation, finalDocument, limits.MaxKeyBytes)
-					} else {
-						finalKey, err = documentKey(
-							finalDocument, state.primaryKey, state.primary,
-							limits.MaxKeyBytes,
-						)
-					}
-					if err != nil {
-						t.conn.pointRaw = scratch
-						return nil, err
-					}
-					if finalKey != key {
-						t.conn.pointRaw = scratch
-						return nil, fmt.Errorf(
-							"%w: conflict replacement key %q does not match candidate key %q",
-							ErrUpdatePrimaryKey, finalKey, key,
-						)
-					}
 				}
 			} else if found {
 				t.conn.pointRaw = scratch
@@ -1625,21 +1586,24 @@ func (t *tx) execMutationCore(
 					t.conn.pointRaw = scratch
 					return nil, ErrTransactionConflict
 				}
-				document, err := materializeColumnAssignments(
+				var updateMeta *tableMeta
+				if state.incarnation != nil {
+					updateMeta = state.incarnation.meta
+				}
+				document, err := materializeColumnAssignmentsWithMeta(
 					statement, &t.conn.exec, scratch, assignments, args,
-					limits.MaxDocumentBytes,
+					limits.MaxDocumentBytes, updateMeta, &t.conn.seqSession,
 				)
 				if err != nil {
 					t.conn.pointRaw = scratch
 					return nil, err
 				}
-				if state.incarnation != nil && state.incarnation.meta != nil {
-					document, err = applyUpdateAssignmentDefaults(document, assignments, state.incarnation.meta, limits.MaxDocumentBytes, &t.conn.seqSession)
-					if err != nil {
-						t.conn.pointRaw = scratch
-						return nil, err
+				if updateMeta != nil {
+					if t.conn.db != nil {
+						document, err = applyGeneratedColumnsWithRuntime(document, updateMeta, limits.MaxDocumentBytes, false, t.conn.db.extensions, t.conn.db.wasmFuncs)
+					} else {
+						document, err = applyGeneratedColumns(document, updateMeta, limits.MaxDocumentBytes, false)
 					}
-					document, err = applyGeneratedColumns(document, state.incarnation.meta, limits.MaxDocumentBytes, false)
 					if err != nil {
 						t.conn.pointRaw = scratch
 						return nil, err
@@ -1717,6 +1681,16 @@ func (t *tx) execMutationCore(
 			statement, statement.Tree().Update.Doc, args)
 		if err != nil {
 			return nil, err
+		}
+		if state.incarnation != nil && state.incarnation.meta != nil {
+			if t.conn.db != nil {
+				document, err = applyGeneratedColumnsWithRuntime(document, state.incarnation.meta, limits.MaxDocumentBytes, false, t.conn.db.extensions, t.conn.db.wasmFuncs)
+			} else {
+				document, err = applyGeneratedColumns(document, state.incarnation.meta, limits.MaxDocumentBytes, false)
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 		if len(document) > limits.MaxDocumentBytes {
 			return nil, durable.ErrDocumentTooLarge
@@ -1955,12 +1929,21 @@ func (t *tx) stageInsertSelect(
 	prospectiveDistinct := len(state.order)
 	prospectiveBytes := state.stagedBytes
 	insert := statement.Tree().Insert
+	conflictUpdate := insert.OnConflictUpdate
 	placement := c.clusterBinding(insert.Table)
 	var txTableMeta *tableMeta
 	if state.incarnation != nil {
 		txTableMeta = state.incarnation.meta
 	} else if tbl := c.db.tables[insert.Table]; tbl != nil {
 		txTableMeta = tbl.meta
+	}
+	if targetUniqueIdx, targetErr := resolveInsertConflictTarget(statement.SQL(), insert, txTableMeta); targetErr != nil {
+		return dst, targetErr
+	} else if targetUniqueIdx != nil {
+		return dst, sqlast.NewFeatureNotSupportedError(
+			statement.SQL(), insert.Pos,
+			"non-primary-key ON CONFLICT target must execute through the unique-index conflict path",
+		)
 	}
 	var colKeyJSON [][]byte
 	var rowDocBuf []byte
@@ -1970,6 +1953,7 @@ func (t *tx) stageInsertSelect(
 			colKeyJSON[i] = strconv.AppendQuote(nil, col.Spec())
 		}
 	}
+	var conflictCandidates []seedDocument
 	cancellable := ctx.Done() != nil
 	row := 0
 	for {
@@ -2023,6 +2007,12 @@ func (t *tx) stageInsertSelect(
 			c.pointRaw = scratch
 			return dst, err
 		}
+		if txTableMeta != nil {
+			if err := validateCheckConstraints(txTableMeta, document); err != nil {
+				c.pointRaw = scratch
+				return dst, err
+			}
+		}
 		if err := validateDocumentWithIntermediateBudget(
 			state.schema, document, state.limits.MaxDocumentBytes,
 			&state.validationTape, &intermediate,
@@ -2055,6 +2045,13 @@ func (t *tx) stageInsertSelect(
 				row++
 				continue
 			}
+			if conflictUpdate != nil {
+				c.pointRaw = scratch
+				return dst, fmt.Errorf(
+					"%w: candidate key %q appears twice in one SELECT source",
+					ErrUpsertCardinality, key,
+				)
+			}
 			c.pointRaw = scratch
 			return dst, fmt.Errorf(
 				"%w: %q appears twice in one SELECT source",
@@ -2062,6 +2059,20 @@ func (t *tx) stageInsertSelect(
 			)
 		}
 		c.insertSeen[key] = struct{}{}
+		if conflictUpdate != nil {
+			if err := intermediate.admit(insertSelectStagedRowBytesFor(
+				document, key, state.validationTape,
+				int64(unsafe.Sizeof(seedDocument{})),
+			)); err != nil {
+				c.pointRaw = scratch
+				return dst, err
+			}
+			conflictCandidates = append(conflictCandidates, seedDocument{
+				key: strings.Clone(key), document: bytes.Clone(document),
+			})
+			row++
+			continue
+		}
 		var found bool
 		found, err = state.contains(key)
 		if err != nil {
@@ -2119,6 +2130,82 @@ func (t *tx) stageInsertSelect(
 		prospectiveBytes = nextBytes + len(key) + len(document)
 		row++
 	}
+	if conflictUpdate != nil {
+		var extractKey func([]byte) (string, error)
+		if !isSyntheticRowID(state.primaryKey) {
+			extractKey = func(doc []byte) (string, error) {
+				if state.incarnation != nil {
+					return tableDocumentKey(state.incarnation, doc, state.limits.MaxKeyBytes)
+				}
+				return documentKey(doc, state.primaryKey, state.primary, state.limits.MaxKeyBytes)
+			}
+		}
+		for i := range conflictCandidates {
+			if cancellable {
+				if err := contextCheckpoint(ctx); err != nil {
+					c.pointRaw = scratch
+					return dst, err
+				}
+			}
+			cand := conflictCandidates[i]
+			t.trackSerializablePointRead(state, cand.key)
+			var found bool
+			scratch, found, err = state.appendRaw(scratch[:0], cand.key)
+			if err != nil {
+				c.pointRaw = scratch
+				return dst, err
+			}
+			finalDocument := cand.document
+			if found {
+				var matched bool
+				finalDocument, matched, err = c.resolveConflictUpdateDocument(
+					statement, insert.Table, cand.key, scratch, cand.document, args,
+					state.schema, txTableMeta, state.limits, &state.validationTape, extractKey,
+				)
+				if err != nil {
+					c.pointRaw = scratch
+					return dst, err
+				}
+				if !matched {
+					continue
+				}
+			}
+			nextDistinct := prospectiveDistinct
+			nextBytes := prospectiveBytes
+			if previous, present := state.pending[cand.key]; present {
+				nextBytes -= len(cand.key) + len(previous.document)
+			} else {
+				nextDistinct++
+			}
+			if nextDistinct > state.limits.MaxBatchDocuments {
+				c.pointRaw = scratch
+				return dst, fmt.Errorf(
+					"%w: INSERT SELECT would bring table %q above %d transaction keys: %w",
+					ErrTransactionTooLarge, insert.Table,
+					state.limits.MaxBatchDocuments, durable.ErrBatchTooLarge,
+				)
+			}
+			if len(cand.key) > state.limits.MaxBatchBytes-nextBytes ||
+				len(finalDocument) > state.limits.MaxBatchBytes-nextBytes-len(cand.key) {
+				c.pointRaw = scratch
+				return dst, fmt.Errorf(
+					"%w: INSERT SELECT exceeds the %d-byte transaction batch limit for table %q: %w",
+					ErrTransactionTooLarge, state.limits.MaxBatchBytes,
+					insert.Table, durable.ErrBatchTooLarge,
+				)
+			}
+			ordinal, appendErr := c.pointDocs.Append(finalDocument)
+			if appendErr != nil {
+				c.pointRaw = scratch
+				return dst, appendErr
+			}
+			dst = append(dst, stagedTxMutation{
+				key: cand.key, document: c.pointDocs.DocAt(ordinal).Src,
+			})
+			prospectiveDistinct = nextDistinct
+			prospectiveBytes = nextBytes + len(cand.key) + len(finalDocument)
+		}
+	}
 	c.pointRaw = scratch
 	if err := c.routeInsertStagedWithBinding(placement, dst); err != nil {
 		return dst, err
@@ -2140,6 +2227,9 @@ func (t *tx) runInsertSource(
 		)
 	}
 	statement := plan.statement
+	if n := statement.NumParams(); len(args) > n {
+		args = args[:n]
+	}
 	if sourceIndependentStatement(statement) {
 		return statement.RunIntermediateInto(&t.conn.exec, query.Source{}, args)
 	}

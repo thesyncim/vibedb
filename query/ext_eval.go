@@ -62,25 +62,25 @@ type BatchCustomFunc interface {
 // extEvalState owns reusable per-statement scratch storage for ext/ and WASM
 // function evaluation so warm executions achieve 0 B/op, 0 allocs/op.
 type extEvalState struct {
-	extensions  *ext.Manager
-	customFuncs CustomFuncProvider
-	args        [8]ext.Arg
-	argsSlice   []ext.Arg
-	scratch     []byte
-	inI64       []int64
-	inI64B      []int64
-	outI64      []int64
-	inF64       []float64
-	outF64      []float64
-	inF32       []float32
-	outF32      []float32
-	inBytes     []byte
-	inOffsets   []uint32
-	dstBytes    []byte
-	dstOffsets  []uint32
-	nulls       []bool
-	staged      []Cell
-	vecBufA     []float32
+	extensions       *ext.Manager
+	customFuncs      CustomFuncProvider
+	args             [8]ext.Arg
+	argsSlice        []ext.Arg
+	scratch          []byte
+	inI64            []int64
+	inI64B           []int64
+	outI64           []int64
+	inF64            []float64
+	outF64           []float64
+	inF32            []float32
+	outF32           []float32
+	inBytes          []byte
+	inOffsets        []uint32
+	dstBytes         []byte
+	dstOffsets       []uint32
+	nulls            []bool
+	staged           []Cell
+	vecBufA          []float32
 	vecCacheRaw      []byte
 	vecCacheF32      []float32
 	pgfts            *pgftsEvalScratch

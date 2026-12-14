@@ -640,11 +640,37 @@ func hasPhysicalSource(sel *sqlast.SelectStmt, dmlTable string, depth int) bool 
 }
 
 func hasEnrichableSource(sel *sqlast.SelectStmt, dmlTable string, includeVirtual bool, depth int) bool {
+	return hasEnrichableSourceMemo(sel, dmlTable, includeVirtual, depth, nil)
+}
+
+func hasEnrichableSourceMemo(
+	sel *sqlast.SelectStmt,
+	dmlTable string,
+	includeVirtual bool,
+	depth int,
+	memo map[*sqlast.SelectStmt]bool,
+) bool {
 	if dmlTable != "" {
 		return !hasVirtualCatalogPrefix(dmlTable)
 	}
 	if sel == nil || depth > maxRowDescSubqueryDepth {
 		return false
+	}
+	if memo != nil {
+		if cached, ok := memo[sel]; ok {
+			return cached
+		}
+		memo[sel] = false
+	}
+	if sel.With != nil {
+		for i := range sel.With.CTEs {
+			if sel.With.CTEs[i].MutationSQL != "" {
+				if memo != nil {
+					memo[sel] = true
+				}
+				return true
+			}
+		}
 	}
 	for i := range sel.From {
 		ref := &sel.From[i]
@@ -652,19 +678,32 @@ func hasEnrichableSource(sel *sqlast.SelectStmt, dmlTable string, includeVirtual
 		case sqlast.RelationCollection:
 			if ref.Name != "" {
 				if !hasVirtualCatalogPrefix(ref.Name) {
+					if memo != nil {
+						memo[sel] = true
+					}
 					return true
 				}
 				if includeVirtual {
 					if _, ok := canonicalVirtualCatalogName(ref.Name); ok {
+						if memo != nil {
+							memo[sel] = true
+						}
 						return true
 					}
 				}
 			}
-		case sqlast.RelationDerived:
+		case sqlast.RelationDerived, sqlast.RelationCTE:
 			if ref.Query != nil {
 				sub := unwrapSingleSelect(ref.Query)
-				if sub != nil && hasEnrichableSource(sub, "", includeVirtual, depth+1) {
-					return true
+				if sub != nil {
+					if memo == nil {
+						memo = make(map[*sqlast.SelectStmt]bool)
+						memo[sel] = false
+					}
+					if hasEnrichableSourceMemo(sub, "", includeVirtual, depth+1, memo) {
+						memo[sel] = true
+						return true
+					}
 				}
 			}
 		}
@@ -850,7 +889,39 @@ func (s *session) hasViewLister() bool {
 	return ok
 }
 
+func collectCTEDefs(cteDefs map[*sqlast.SelectStmt]*sqlast.CommonTableExpr, sel *sqlast.SelectStmt) map[*sqlast.SelectStmt]*sqlast.CommonTableExpr {
+	if sel == nil || sel.With == nil || len(sel.With.CTEs) == 0 {
+		return cteDefs
+	}
+	if cteDefs == nil {
+		cteDefs = make(map[*sqlast.SelectStmt]*sqlast.CommonTableExpr, len(sel.With.CTEs))
+	}
+	for i := range sel.With.CTEs {
+		cte := &sel.With.CTEs[i]
+		if cte.Query != nil {
+			cteDefs[cte.Query] = cte
+		}
+	}
+	return cteDefs
+}
+
+type cteOutputMemoEntry struct {
+	cols []colOrigin
+	ok   bool
+}
+
 func (c *rowDescCatalog) buildSources(dst []sourceRelation, sel *sqlast.SelectStmt, dmlTable string, depth int) ([]sourceRelation, bool) {
+	return c.buildSourcesWithCTEs(dst, sel, dmlTable, nil, nil, depth)
+}
+
+func (c *rowDescCatalog) buildSourcesWithCTEs(
+	dst []sourceRelation,
+	sel *sqlast.SelectStmt,
+	dmlTable string,
+	cteDefs map[*sqlast.SelectStmt]*sqlast.CommonTableExpr,
+	cteMemo map[*sqlast.SelectStmt]cteOutputMemoEntry,
+	depth int,
+) ([]sourceRelation, bool) {
 	if dmlTable != "" {
 		idx, ok := c.findTable(dmlTable)
 		if !ok {
@@ -863,9 +934,10 @@ func (c *rowDescCatalog) buildSources(dst []sourceRelation, sel *sqlast.SelectSt
 		})
 		return dst, true
 	}
-	if len(sel.From) == 0 {
+	if sel == nil || len(sel.From) == 0 {
 		return nil, false
 	}
+	cteDefs = collectCTEDefs(cteDefs, sel)
 	var sources []sourceRelation
 	if len(sel.From) <= cap(dst) {
 		sources = dst[:len(sel.From)]
@@ -901,7 +973,20 @@ func (c *rowDescCatalog) buildSources(dst []sourceRelation, sel *sqlast.SelectSt
 			}
 		case sqlast.RelationDerived:
 			if ref.Query != nil && depth < maxRowDescSubqueryDepth {
-				if derived, ok := c.resolveDerivedOutputs(ref.Query, depth+1); ok {
+				if derived, ok := c.resolveDerivedOutputsWithCTEs(ref.Query, "", cteDefs, cteMemo, depth+1); ok {
+					sources[i] = sourceRelation{
+						kind:    sourceRelDerived,
+						derived: derived,
+					}
+					any = true
+				}
+			}
+		case sqlast.RelationCTE:
+			if ref.Query != nil && depth < maxRowDescSubqueryDepth {
+				if cteMemo == nil {
+					cteMemo = make(map[*sqlast.SelectStmt]cteOutputMemoEntry)
+				}
+				if derived, ok := c.resolveCTEOutputs(ref.Query, cteDefs, cteMemo, depth+1); ok {
 					sources[i] = sourceRelation{
 						kind:    sourceRelDerived,
 						derived: derived,
@@ -914,10 +999,87 @@ func (c *rowDescCatalog) buildSources(dst []sourceRelation, sel *sqlast.SelectSt
 	return sources, any
 }
 
-func (c *rowDescCatalog) resolveDerivedOutputs(q *sqlast.SelectStmt, depth int) ([]colOrigin, bool) {
+func (c *rowDescCatalog) resolveCTEOutputs(
+	q *sqlast.SelectStmt,
+	cteDefs map[*sqlast.SelectStmt]*sqlast.CommonTableExpr,
+	cteMemo map[*sqlast.SelectStmt]cteOutputMemoEntry,
+	depth int,
+) ([]colOrigin, bool) {
 	if q == nil || depth > maxRowDescSubqueryDepth {
 		return nil, false
 	}
+	if cteMemo != nil {
+		if cached, ok := cteMemo[q]; ok {
+			return cached.cols, cached.ok
+		}
+		// Mark in-progress to guard against recursive CTE cycles.
+		cteMemo[q] = cteOutputMemoEntry{}
+	}
+	def := cteDefs[q]
+	var out []colOrigin
+	var ok bool
+	if def != nil && def.MutationSQL != "" {
+		var p sqlast.Parser
+		var sub sqlast.Statement
+		if err := p.ParseStatement(&sub, def.MutationSQL); err != nil {
+			return nil, false
+		}
+		var retSel *sqlast.SelectStmt
+		var tbl string
+		switch sub.Kind {
+		case sqlast.KindInsert:
+			if sub.Insert != nil {
+				retSel, tbl = sub.Insert.Returning, sub.Insert.Table
+			}
+		case sqlast.KindUpdate:
+			if sub.Update != nil {
+				retSel, tbl = sub.Update.Returning, sub.Update.Table
+			}
+		case sqlast.KindDelete:
+			if sub.Delete != nil {
+				retSel, tbl = sub.Delete.Returning, sub.Delete.Table
+			}
+		}
+		if retSel == nil {
+			return nil, false
+		}
+		out, ok = c.resolveDerivedOutputsWithCTEs(retSel, tbl, cteDefs, cteMemo, depth)
+	} else {
+		out, ok = c.resolveDerivedOutputsWithCTEs(q, "", cteDefs, cteMemo, depth)
+	}
+	if !ok {
+		return nil, false
+	}
+	// CTE outputs report TableOID=0 and AttrNum=0 per PostgreSQL wire spec,
+	// while retaining column type info (colInfo / virtualType) for typed results.
+	for i := range out {
+		out[i].tableOID = 0
+		out[i].attrNum = 0
+		if def != nil && i < len(def.Columns) && def.Columns[i] != "" {
+			out[i].name = def.Columns[i]
+		}
+	}
+	if cteMemo != nil {
+		cteMemo[q] = cteOutputMemoEntry{cols: out, ok: true}
+	}
+	return out, true
+}
+
+func (c *rowDescCatalog) resolveDerivedOutputs(q *sqlast.SelectStmt, depth int) ([]colOrigin, bool) {
+	return c.resolveDerivedOutputsWithCTEs(q, "", nil, nil, depth)
+}
+
+func (c *rowDescCatalog) resolveDerivedOutputsWithCTEs(
+	q *sqlast.SelectStmt,
+	dmlTable string,
+	cteDefs map[*sqlast.SelectStmt]*sqlast.CommonTableExpr,
+	cteMemo map[*sqlast.SelectStmt]cteOutputMemoEntry,
+	depth int,
+) ([]colOrigin, bool) {
+	if q == nil || depth > maxRowDescSubqueryDepth {
+		return nil, false
+	}
+	cteDefs = collectCTEDefs(cteDefs, q)
 	single := unwrapSingleSelect(q)
 	if single == nil {
 		// Binary set operation or VALUES inside a derived table: no single
@@ -936,7 +1098,7 @@ func (c *rowDescCatalog) resolveDerivedOutputs(q *sqlast.SelectStmt, depth int) 
 		return nil, false
 	}
 	var sourcesInline [4]sourceRelation
-	sources, _ := c.buildSources(sourcesInline[:0], single, "", depth)
+	sources, _ := c.buildSourcesWithCTEs(sourcesInline[:0], single, dmlTable, cteDefs, cteMemo, depth)
 	out := make([]colOrigin, 0, len(single.Columns))
 	for i := range single.Columns {
 		field := &single.Columns[i]
@@ -1086,12 +1248,14 @@ func applyColOrigin(col *column, origin colOrigin, allowOID, applyTyped bool) {
 		col.tableOID = origin.tableOID
 		col.attrNum = origin.attrNum
 	}
-	if applyTyped && col.typ == typeJSON {
+	if applyTyped && (col.typ == typeJSON || col.typ == typeText) {
 		if origin.hasColInfo {
 			if ct, ok := nativeColumnTypeForColumn(origin.colInfo); ok {
-				col.typ = ct
+				if col.typ == typeJSON || ct == typeTimestamp || ct == typeTimestamptz {
+					col.typ = ct
+				}
 			}
-		} else if origin.hasVirtualType {
+		} else if col.typ == typeJSON && origin.hasVirtualType {
 			col.typ = origin.virtualType
 		}
 	}
@@ -1449,77 +1613,134 @@ func (s *session) inferColumnParamOIDs(p *prepared, sqlText string) {
 		return 0
 	}
 
-	switch stmt.Kind {
-	case sqlast.KindInsert:
-		ins := stmt.Insert
-		if ins == nil {
-			return
+	offsetRecord := func(base int, inner func(int, int32, bool)) func(int, int32, bool) {
+		if base == 0 {
+			return inner
 		}
-		tblIdx, hasTable := cat.findTable(ins.Table)
-		if len(ins.Columns) > 0 {
-			for ri := range ins.Rows {
-				row := &ins.Rows[ri]
-				for ci, op := range row.Values {
-					if ci >= len(ins.Columns) || ins.Columns[ci] == nil || len(ins.Columns[ci].Segments) != 1 || ins.Columns[ci].Segments[0].IsIndex {
-						continue
-					}
-					colName := ins.Columns[ci].Segments[0].Key
-					colOID := lookupTableColOID(tblIdx, hasTable, colName, true)
-					if op.Kind == sqlast.OperandParam {
-						record(op.Ordinal, colOID, true)
-					} else if ci < len(row.Exprs) && row.Exprs[ci] != nil {
-						walkDMLAssignedScalar(row.Exprs[ci], colOID, record)
-					}
-				}
-			}
-		}
-		if ins.OnConflictUpdate != nil {
-			for ai := range ins.OnConflictUpdate.Assignments {
-				a := &ins.OnConflictUpdate.Assignments[ai]
-				colOID := lookupTableColOID(tblIdx, hasTable, a.Column, true)
-				if a.Value.Kind == sqlast.OperandParam {
-					record(a.Value.Ordinal, colOID, true)
-				}
-				if a.Expr != nil {
-					walkDMLAssignedScalar(a.Expr, colOID, record)
-				}
-			}
-			if ins.OnConflictUpdate.Where != nil && hasTable {
-				singleSrc := []sourceRelation{{kind: sourceRelTable, oid: cat.tableOID(tblIdx), tableIdx: tblIdx}}
-				cat.walkExprForParamOIDs(nil, singleSrc, ins.OnConflictUpdate.Where, record, 0)
-			}
-		}
-		if ins.Source != nil {
-			cat.walkSelectForParamOIDs(ins.Source, record, 0)
-		}
-	case sqlast.KindUpdate:
-		upd := stmt.Update
-		if upd == nil {
-			return
-		}
-		tblIdx, hasTable := cat.findTable(upd.Table)
-		for ai := range upd.Assignments {
-			a := &upd.Assignments[ai]
-			colOID := lookupTableColOID(tblIdx, hasTable, a.Column, true)
-			if a.Value.Kind == sqlast.OperandParam {
-				record(a.Value.Ordinal, colOID, true)
-			}
-			if a.Expr != nil {
-				walkDMLAssignedScalar(a.Expr, colOID, record)
-			}
-		}
-		if upd.Filter != nil {
-			cat.walkSelectForParamOIDs(upd.Filter, record, 0)
-		}
-	case sqlast.KindDelete:
-		if stmt.Delete != nil && stmt.Delete.Filter != nil {
-			cat.walkSelectForParamOIDs(stmt.Delete.Filter, record, 0)
-		}
-	case sqlast.KindSelect:
-		if stmt.Select != nil {
-			cat.walkSelectForParamOIDs(stmt.Select, record, 0)
+		return func(occurrence int, oid int32, dmlValue bool) {
+			inner(base+occurrence, oid, dmlValue)
 		}
 	}
+
+	var walkStatement func(st *sqlast.Statement, rec func(int, int32, bool))
+	walkStatement = func(st *sqlast.Statement, rec func(int, int32, bool)) {
+		if st == nil {
+			return
+		}
+		switch st.Kind {
+		case sqlast.KindInsert:
+			ins := st.Insert
+			if ins == nil {
+				return
+			}
+			tblIdx, hasTable := cat.findTable(ins.Table)
+			if len(ins.Columns) > 0 {
+				for ri := range ins.Rows {
+					row := &ins.Rows[ri]
+					for ci, op := range row.Values {
+						if ci >= len(ins.Columns) || ins.Columns[ci] == nil || len(ins.Columns[ci].Segments) != 1 || ins.Columns[ci].Segments[0].IsIndex {
+							continue
+						}
+						colName := ins.Columns[ci].Segments[0].Key
+						colOID := lookupTableColOID(tblIdx, hasTable, colName, true)
+						if op.Kind == sqlast.OperandParam {
+							rec(op.Ordinal, colOID, true)
+						} else if ci < len(row.Exprs) && row.Exprs[ci] != nil {
+							walkDMLAssignedScalar(row.Exprs[ci], colOID, rec)
+						}
+					}
+				}
+			}
+			if ins.OnConflictUpdate != nil {
+				for ai := range ins.OnConflictUpdate.Assignments {
+					a := &ins.OnConflictUpdate.Assignments[ai]
+					colOID := lookupTableColOID(tblIdx, hasTable, a.Column, true)
+					if a.Value.Kind == sqlast.OperandParam {
+						rec(a.Value.Ordinal, colOID, true)
+					}
+					if a.Expr != nil {
+						walkDMLAssignedScalar(a.Expr, colOID, rec)
+					}
+				}
+				if ins.OnConflictUpdate.Where != nil && hasTable {
+					singleSrc := []sourceRelation{{kind: sourceRelTable, oid: cat.tableOID(tblIdx), tableIdx: tblIdx}}
+					cat.walkExprForParamOIDs(nil, singleSrc, ins.OnConflictUpdate.Where, rec, 0)
+				}
+			}
+			if ins.Source != nil {
+				cat.walkSelectForParamOIDs(ins.Source, offsetRecord(ins.Source.ParamBase, rec), 0)
+			}
+		case sqlast.KindUpdate:
+			upd := st.Update
+			if upd == nil {
+				return
+			}
+			tblIdx, hasTable := cat.findTable(upd.Table)
+			for ai := range upd.Assignments {
+				a := &upd.Assignments[ai]
+				colOID := lookupTableColOID(tblIdx, hasTable, a.Column, true)
+				if a.Value.Kind == sqlast.OperandParam {
+					rec(a.Value.Ordinal, colOID, true)
+				}
+				if a.Expr != nil {
+					walkDMLAssignedScalar(a.Expr, colOID, rec)
+				}
+			}
+			if upd.Filter != nil {
+				cat.walkSelectForParamOIDs(upd.Filter, offsetRecord(upd.Filter.ParamBase, rec), 0)
+			}
+		case sqlast.KindDelete:
+			if st.Delete != nil && st.Delete.Filter != nil {
+				cat.walkSelectForParamOIDs(st.Delete.Filter, offsetRecord(st.Delete.Filter.ParamBase, rec), 0)
+			}
+		case sqlast.KindSelect:
+			if st.Select == nil {
+				return
+			}
+			if st.Select.With != nil {
+				hasMut := false
+				for i := range st.Select.With.CTEs {
+					if st.Select.With.CTEs[i].MutationSQL != "" {
+						hasMut = true
+						break
+					}
+				}
+				if hasMut {
+					mutShift := 0
+					for i := range st.Select.With.CTEs {
+						cte := &st.Select.With.CTEs[i]
+						if cte.MutationSQL != "" {
+							var subParser sqlast.Parser
+							var subStmt sqlast.Statement
+							if err := subParser.ParseStatement(&subStmt, cte.MutationSQL); err != nil {
+								return
+							}
+							// Non-mutation CTEs before this point have already
+							// contributed to sel's own parameter count; track the
+							// exact lexical position by summing prior CTE params.
+							subBase := mutShift
+							for prev := 0; prev < i; prev++ {
+								if st.Select.With.CTEs[prev].MutationSQL == "" && st.Select.With.CTEs[prev].Query != nil {
+									subBase += st.Select.With.CTEs[prev].Query.Params
+								}
+							}
+							walkStatement(&subStmt, offsetRecord(subBase, rec))
+							mutShift += subStmt.Params()
+						} else if cte.Query != nil {
+							cat.walkSelectForParamOIDs(cte.Query, offsetRecord(mutShift+cte.Query.ParamBase, rec), 1)
+						}
+					}
+					// Walk the outer SELECT (skipping CTEs already walked above)
+					// shifted by the total placeholder count of all mutation CTEs.
+					cat.walkSelectBodyForParamOIDs(st.Select, offsetRecord(mutShift, rec), 0)
+					return
+				}
+			}
+			cat.walkSelectForParamOIDs(st.Select, rec, 0)
+		}
+	}
+
+	walkStatement(&stmt, record)
 
 	if colOIDs != nil {
 		any := false
@@ -1555,16 +1776,32 @@ func walkDMLAssignedScalar(expr *sqlast.ScalarExpr, colOID int32, record func(in
 	}
 }
 
+func shiftParamOIDRecord(base int, record func(int, int32, bool)) func(int, int32, bool) {
+	if base == 0 {
+		return record
+	}
+	return func(occurrence int, oid int32, dmlValue bool) {
+		record(base+occurrence, oid, dmlValue)
+	}
+}
+
 func (c *rowDescCatalog) walkSelectForParamOIDs(sel *sqlast.SelectStmt, record func(int, int32, bool), depth int) {
 	if sel == nil || depth > maxRowDescSubqueryDepth {
 		return
 	}
 	if sel.With != nil {
 		for i := range sel.With.CTEs {
-			if sel.With.CTEs[i].Query != nil {
-				c.walkSelectForParamOIDs(sel.With.CTEs[i].Query, record, depth+1)
+			if q := sel.With.CTEs[i].Query; q != nil {
+				c.walkSelectForParamOIDs(q, shiftParamOIDRecord(q.ParamBase, record), depth+1)
 			}
 		}
+	}
+	c.walkSelectBodyForParamOIDs(sel, record, depth)
+}
+
+func (c *rowDescCatalog) walkSelectBodyForParamOIDs(sel *sqlast.SelectStmt, record func(int, int32, bool), depth int) {
+	if sel == nil || depth > maxRowDescSubqueryDepth {
+		return
 	}
 	if sel.Set != nil && sel.Set.Root != nil {
 		c.walkSetExprForParamOIDs(sel.Set.Root, record, depth+1)
@@ -1575,7 +1812,7 @@ func (c *rowDescCatalog) walkSelectForParamOIDs(sel *sqlast.SelectStmt, record f
 	for i := range sel.From {
 		ref := &sel.From[i]
 		if ref.Kind == sqlast.RelationDerived && ref.Query != nil {
-			c.walkSelectForParamOIDs(ref.Query, record, depth+1)
+			c.walkSelectForParamOIDs(ref.Query, shiftParamOIDRecord(ref.Query.ParamBase, record), depth+1)
 		}
 		if ref.On != nil && ref.On.Expr != nil {
 			c.walkExprForParamOIDs(sel, sources, ref.On.Expr, record, depth+1)
@@ -1682,7 +1919,7 @@ func (c *rowDescCatalog) walkScalarForParamOIDs(
 		return
 	case sqlast.ScalarSubquery:
 		if sub := expr.Subquery(); sub != nil {
-			c.walkSelectForParamOIDs(sub, record, depth+1)
+			c.walkSelectForParamOIDs(sub, shiftParamOIDRecord(sub.ParamBase, record), depth+1)
 		}
 		return
 	case sqlast.ScalarCase:
@@ -1719,7 +1956,7 @@ func (c *rowDescCatalog) walkSetExprForParamOIDs(node *sqlast.SetExpr, record fu
 	switch node.Kind {
 	case sqlast.SetSelectExpr, sqlast.SetTableExpr:
 		if node.Select != nil {
-			c.walkSelectForParamOIDs(node.Select, record, depth+1)
+			c.walkSelectForParamOIDs(node.Select, shiftParamOIDRecord(node.Select.ParamBase, record), depth+1)
 		}
 	case sqlast.SetGroupExpr:
 		c.walkSetExprForParamOIDs(node.Child, record, depth+1)
@@ -1763,7 +2000,7 @@ func (c *rowDescCatalog) walkExprForParamOIDs(
 		return
 	}
 	if expr.Subquery != nil {
-		c.walkSelectForParamOIDs(expr.Subquery, record, depth+1)
+		c.walkSelectForParamOIDs(expr.Subquery, shiftParamOIDRecord(expr.Subquery.ParamBase, record), depth+1)
 	}
 	switch expr.Kind {
 	case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:

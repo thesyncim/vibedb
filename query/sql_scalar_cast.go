@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -41,7 +42,22 @@ func (r *statementScalar) evalCast(
 	}
 	switch node.cast {
 	case sqlast.ScalarCastText, sqlast.ScalarCastVector:
-		return castScalarText(left), nil
+		out := castScalarText(left)
+		if node.isTimestamp && out.value.kind == kindString {
+			var parsed time.Time
+			var ok bool
+			if node.timestampKind == sqlast.TimestampTypeNoTZ {
+				parsed, ok = sqlast.ParseTimestampNoTZ(out.value.sval)
+			} else {
+				parsed, ok = sqlast.ParseTimestamp(out.value.sval)
+			}
+			if ok {
+				start := len(*arena)
+				*arena = sqlast.AppendCanonicalTimestamptzUTC(*arena, parsed)
+				return arenaStringValue(arena, start), nil
+			}
+		}
+		return out, nil
 	case sqlast.ScalarCastBoolean:
 		return castScalarBoolean(node.pos, left)
 	case sqlast.ScalarCastNumeric:

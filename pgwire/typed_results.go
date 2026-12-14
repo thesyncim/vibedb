@@ -29,15 +29,17 @@ func parseBoolGUC(v string) bool {
 }
 
 func nativeColumnTypeForColumn(col sqldriver.ColumnInfo) (columnType, bool) {
+	switch sqlast.ClassifyTimestampSQLType(col.SQLType) {
+	case sqlast.TimestampTypeNoTZ:
+		return typeTimestamp, true
+	case sqlast.TimestampTypeWithTZ:
+		return typeTimestamptz, true
+	}
 	switch strings.ToUpper(col.SQLType) {
 	case "DATE":
 		return typeDate, true
 	case "TIME":
 		return typeTime, true
-	case "TIMESTAMP":
-		return typeTimestamp, true
-	case "TIMESTAMPTZ":
-		return typeTimestamptz, true
 	case "UUID":
 		return typeUUID, true
 	case "BYTEA":
@@ -873,6 +875,12 @@ func appendPGNumericBinary[S ~[]byte | ~string](dst []byte, raw S) ([]byte, erro
 // can encode Go structs/maps/[]byte/time.Time/uuid/bool directly. Plain STRING
 // and INTEGER columns return 0 to preserve schemaless compatibility.
 func inferredColumnParamOID(col sqldriver.ColumnInfo, allowJSON bool) int32 {
+	switch sqlast.ClassifyTimestampSQLType(col.SQLType) {
+	case sqlast.TimestampTypeNoTZ:
+		return oidTimestamp
+	case sqlast.TimestampTypeWithTZ:
+		return oidTimestamptz
+	}
 	switch strings.ToUpper(col.SQLType) {
 	case "JSONB":
 		if allowJSON {
@@ -892,10 +900,6 @@ func inferredColumnParamOID(col sqldriver.ColumnInfo, allowJSON bool) int32 {
 		return oidDate
 	case "TIME":
 		return oidTime
-	case "TIMESTAMP":
-		return oidTimestamp
-	case "TIMESTAMPTZ":
-		return oidTimestamptz
 	case "NUMERIC":
 		return oidNumeric
 	}

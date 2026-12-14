@@ -2218,11 +2218,9 @@ func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options) e
 		if err != nil {
 			return err
 		}
-		if hasGeneratedColumns(tbl.meta) {
-			doc, err = applyGeneratedColumns(doc, tbl.meta, limits.MaxDocumentBytes, false)
-			if err != nil {
-				return err
-			}
+		doc, err = applyGeneratedColumns(doc, tbl.meta, limits.MaxDocumentBytes, false)
+		if err != nil {
+			return err
 		}
 		if err := validateDocument(tbl.schema, doc, limits.MaxDocumentBytes, &tape); err != nil {
 			return err
@@ -2334,6 +2332,12 @@ func (c *conn) execInsertTemp(
 		return nil, sqlast.NewFeatureNotSupportedError(s.mutation.SQL(), 0, "ON CONFLICT target requires a PRIMARY KEY on the temporary table")
 	}
 	conflictUpdate := tree.OnConflictUpdate
+	if s.insertSource != nil && conflictUpdate != nil {
+		return nil, sqlast.NewFeatureNotSupportedError(
+			s.mutation.SQL(), tree.Pos,
+			"INSERT ... SELECT ... ON CONFLICT DO UPDATE is not supported for temporary tables",
+		)
+	}
 	if conflictUpdate != nil {
 		if err := validateUpsertConflictAction(
 			tbl.name, mutationTargetRelation(tree.Table, tree.Alias), tbl.meta, conflictUpdate,
@@ -2367,7 +2371,11 @@ func (c *conn) execInsertTemp(
 		if len(deps) > 0 {
 			source = query.FromDatabase(memDB.Snapshot(), driving)
 		}
-		srcCur, err := s.insertSource.statement.RunInto(&c.exec, source, args)
+		srcArgs := args
+		if n := s.insertSource.statement.NumParams(); len(srcArgs) > n {
+			srcArgs = srcArgs[:n]
+		}
+		srcCur, err := s.insertSource.statement.RunInto(&c.exec, source, srcArgs)
 		if err != nil {
 			return nil, err
 		}
@@ -2495,11 +2503,9 @@ func (c *conn) execInsertTemp(
 				if err != nil {
 					return nil, err
 				}
-				if hasGeneratedColumns(staged.meta) {
-					updatedDoc, err = applyGeneratedColumns(updatedDoc, staged.meta, limits.MaxDocumentBytes, false)
-					if err != nil {
-						return nil, err
-					}
+				updatedDoc, err = applyGeneratedColumns(updatedDoc, staged.meta, limits.MaxDocumentBytes, false)
+				if err != nil {
+					return nil, err
 				}
 				if err := validateDocument(staged.schema, updatedDoc, limits.MaxDocumentBytes, &tape); err != nil {
 					return nil, err
@@ -2717,12 +2723,10 @@ func (c *conn) execUpdateTemp(
 	for i := range candidates {
 		cand := &candidates[i]
 		doc := cand.newDoc
-		if hasGeneratedColumns(staged.meta) {
-			var gErr error
-			doc, gErr = applyGeneratedColumns(doc, staged.meta, limits.MaxDocumentBytes, false)
-			if gErr != nil {
-				return nil, gErr
-			}
+		var gErr error
+		doc, gErr = applyGeneratedColumns(doc, staged.meta, limits.MaxDocumentBytes, false)
+		if gErr != nil {
+			return nil, gErr
 		}
 		if err := validateDocument(staged.schema, doc, limits.MaxDocumentBytes, &tape); err != nil {
 			return nil, err
@@ -2945,6 +2949,12 @@ func (c *conn) execInsertPermFromTemp(
 		return nil, err
 	}
 	tree := s.tree.Insert
+	if tree.OnConflictUpdate != nil {
+		return nil, sqlast.NewFeatureNotSupportedError(
+			s.mutation.SQL(), tree.Pos,
+			"INSERT ... SELECT ... ON CONFLICT DO UPDATE from temporary tables is not supported",
+		)
+	}
 	if s.insertSource == nil {
 		return nil, errors.New("vibedb: expected INSERT ... SELECT source")
 	}
@@ -2964,7 +2974,11 @@ func (c *conn) execInsertPermFromTemp(
 	if len(deps) > 0 {
 		src = query.FromDatabase(memDB.Snapshot(), driving)
 	}
-	srcCur, err := s.insertSource.statement.RunInto(&c.exec, src, args)
+	srcArgs := args
+	if n := s.insertSource.statement.NumParams(); len(srcArgs) > n {
+		srcArgs = srcArgs[:n]
+	}
+	srcCur, err := s.insertSource.statement.RunInto(&c.exec, src, srcArgs)
 	if err != nil {
 		return nil, err
 	}

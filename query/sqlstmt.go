@@ -1056,12 +1056,351 @@ func applyDirectRelationColumnSchema(
 	schema []OutputColumn,
 	ordinal int,
 ) {
-	if output == nil || ordinal < 0 || ordinal >= len(schema) ||
-		schema[ordinal].Representation == OutputJSON {
+	if output == nil || ordinal < 0 || ordinal >= len(schema) {
+		return
+	}
+	if schema[ordinal].IsTimestamp {
+		output.IsTimestamp = true
+		output.TimestampKind = schema[ordinal].TimestampKind
+		if output.TimestampKind == sqlast.TimestampTypeNone {
+			output.TimestampKind = sqlast.TimestampTypeWithTZ
+		}
+	}
+	if schema[ordinal].Representation == OutputJSON {
 		return
 	}
 	output.Type = schema[ordinal].Type
 	output.Representation = schema[ordinal].Representation
+}
+
+// ResolveTimestampOutputs returns a per-output-column boolean slice aligned
+// with Columns() / AppendSchema() indicating which planned outputs produce
+// timestamp values.
+//
+// Returns nil when no output column is a timestamp (zero-allocation fast path).
+func (s *Statement) ResolveTimestampOutputs(
+	isTableTimestampCol func(tableName, jsonPtr string) bool,
+) []bool {
+	var kindFn func(tableName, jsonPtr string) sqlast.TimestampTypeKind
+	if isTableTimestampCol != nil {
+		kindFn = func(tableName, jsonPtr string) sqlast.TimestampTypeKind {
+			if isTableTimestampCol(tableName, jsonPtr) {
+				return sqlast.TimestampTypeWithTZ
+			}
+			return sqlast.TimestampTypeNone
+		}
+	}
+	kinds := s.ResolveTimestampKinds(kindFn)
+	if len(kinds) == 0 {
+		return nil
+	}
+	out := make([]bool, len(kinds))
+	for i, k := range kinds {
+		out[i] = k != sqlast.TimestampTypeNone
+	}
+	return out
+}
+
+// ResolveTimestampKinds returns a per-output-column TimestampTypeKind slice
+// aligned with Columns() / AppendSchema() distinguishing TIMESTAMP WITHOUT
+// TIME ZONE from TIMESTAMPTZ across expressions, base tables, derived tables,
+// and CTEs. Returns nil when no output column is a timestamp.
+func (s *Statement) ResolveTimestampKinds(
+	tableTimestampKind func(tableName, jsonPtr string) sqlast.TimestampTypeKind,
+) []sqlast.TimestampTypeKind {
+	if s == nil {
+		return nil
+	}
+	memo := make(map[*Statement][]sqlast.TimestampTypeKind)
+	return s.resolveTimestampKindsMemo(tableTimestampKind, memo)
+}
+
+func mergeTimestampTypeKind(a, b sqlast.TimestampTypeKind) sqlast.TimestampTypeKind {
+	if a == sqlast.TimestampTypeWithTZ || b == sqlast.TimestampTypeWithTZ {
+		return sqlast.TimestampTypeWithTZ
+	}
+	if a != sqlast.TimestampTypeNone {
+		return a
+	}
+	return b
+}
+
+func (s *Statement) resolveTimestampKindsMemo(
+	tableTimestampKind func(tableName, jsonPtr string) sqlast.TimestampTypeKind,
+	memo map[*Statement][]sqlast.TimestampTypeKind,
+) []sqlast.TimestampTypeKind {
+	if s == nil {
+		return nil
+	}
+	if cached, ok := memo[s]; ok {
+		return cached
+	}
+	// Mark in-progress to guard against accidental cycles.
+	memo[s] = nil
+	if s.distinctOn != nil {
+		inner := s.distinctOn.input.resolveTimestampKindsMemo(tableTimestampKind, memo)
+		if inner == nil {
+			return nil
+		}
+		if len(inner) > s.distinctOn.visibleCount {
+			inner = inner[:s.distinctOn.visibleCount]
+		}
+		memo[s] = inner
+		return inner
+	}
+	schema := s.AppendSchema(nil)
+	if len(schema) == 0 {
+		return nil
+	}
+	var cols []sqlast.TimestampTypeKind
+	mark := func(idx int, kind sqlast.TimestampTypeKind) {
+		if idx < 0 || idx >= len(schema) || kind == sqlast.TimestampTypeNone {
+			return
+		}
+		if cols == nil {
+			cols = make([]sqlast.TimestampTypeKind, len(schema))
+		}
+		cols[idx] = mergeTimestampTypeKind(cols[idx], kind)
+	}
+	for i := range schema {
+		if schema[i].IsTimestamp {
+			k := schema[i].TimestampKind
+			if k == sqlast.TimestampTypeNone {
+				k = sqlast.TimestampTypeWithTZ
+			}
+			mark(i, k)
+		}
+	}
+	if s.tree == nil || s.setSQL() != nil || s.extAgg != nil {
+		memo[s] = cols
+		return cols
+	}
+
+	childStmtForSource := func(st *Statement, source int) *Statement {
+		if st == nil {
+			return nil
+		}
+		if join := st.relationJoin(); join != nil && source >= 0 && source < len(join.operands) {
+			op := &join.operands[source]
+			if op.cte != nil && op.cte.def != nil && op.cte.def.stmt != nil {
+				return op.cte.def.stmt
+			}
+			return op.stmt
+		}
+		if source == 0 {
+			if ref := st.cteReference(); ref != nil && ref.def != nil && ref.def.stmt != nil {
+				return ref.def.stmt
+			}
+			if d := st.derived(); d != nil && d.stmt != nil {
+				return d.stmt
+			}
+		}
+		return nil
+	}
+
+	// Resolve bound CTE / derived-table sources without falling through to any
+	// shadowed catalog table of the same name.
+	var bindingTS map[int][]sqlast.TimestampTypeKind
+	bindingCols := func(source int) (relationBinding, []sqlast.TimestampTypeKind, bool) {
+		if !s.hasRelationBinding() {
+			return relationBinding{}, nil, false
+		}
+		binding := s.relationBindingForSource(source)
+		if len(binding.names) == 0 {
+			return relationBinding{}, nil, false
+		}
+		if bindingTS == nil {
+			bindingTS = make(map[int][]sqlast.TimestampTypeKind)
+		}
+		if cached, ok := bindingTS[source]; ok {
+			return binding, cached, true
+		}
+		var resolved []sqlast.TimestampTypeKind
+		if child := childStmtForSource(s, source); child != nil {
+			resolved = child.resolveTimestampKindsMemo(tableTimestampKind, memo)
+		}
+		if len(binding.schema) > 0 {
+			for i := range binding.schema {
+				if binding.schema[i].IsTimestamp {
+					k := binding.schema[i].TimestampKind
+					if k == sqlast.TimestampTypeNone {
+						k = sqlast.TimestampTypeWithTZ
+					}
+					if resolved == nil {
+						resolved = make([]sqlast.TimestampTypeKind, len(binding.schema))
+					} else if i >= len(resolved) {
+						grown := make([]sqlast.TimestampTypeKind, len(binding.schema))
+						copy(grown, resolved)
+						resolved = grown
+					} else if resolved[i] == sqlast.TimestampTypeNone {
+						cp := append([]sqlast.TimestampTypeKind(nil), resolved...)
+						resolved = cp
+					}
+					if i < len(resolved) {
+						resolved[i] = mergeTimestampTypeKind(resolved[i], k)
+					}
+				}
+			}
+		}
+		bindingTS[source] = resolved
+		return binding, resolved, true
+	}
+
+	var ptrBuf []byte
+	resolveDocFieldTS := func(child *Statement, path *sqlast.PathExpr) sqlast.TimestampTypeKind {
+		cur := child
+		for depth := 0; depth < 64 && cur != nil && cur.tree != nil; depth++ {
+			if len(cur.tree.Columns) != 1 {
+				return sqlast.TimestampTypeNone
+			}
+			col := &cur.tree.Columns[0]
+			if col.Scalar != nil || col.Window != nil || col.Agg != sqlast.AggNone || col.Path == nil || len(col.Path.Segments) != 0 {
+				return sqlast.TimestampTypeNone
+			}
+			srcIdx := col.Path.Source
+			if cur.hasRelationBinding() {
+				b := cur.relationBindingForSource(srcIdx)
+				if len(b.names) == 1 && (b.names[0] == "*" || b.names[0] == "$doc") {
+					cur = childStmtForSource(cur, srcIdx)
+					continue
+				}
+				return sqlast.TimestampTypeNone
+			}
+			if tableTimestampKind == nil || srcIdx < 0 || srcIdx >= len(cur.tree.From) {
+				return sqlast.TimestampTypeNone
+			}
+			ptrBuf = path.AppendPointer(ptrBuf[:0])
+			return tableTimestampKind(cur.tree.From[srcIdx].Name, string(ptrBuf))
+		}
+		return sqlast.TimestampTypeNone
+	}
+
+	isPathTS := func(path *sqlast.PathExpr) sqlast.TimestampTypeKind {
+		if path == nil || len(path.Segments) != 1 || path.Segments[0].IsIndex {
+			return sqlast.TimestampTypeNone
+		}
+		if binding, resolved, isBound := bindingCols(path.Source); isBound {
+			ordinal, err := s.resolveRelationColumnAt(path.Source, path.Segments[0].Key)
+			if err != nil {
+				return sqlast.TimestampTypeNone
+			}
+			localIdx := ordinal - binding.offset
+			if localIdx >= 0 && localIdx < len(resolved) && resolved[localIdx] != sqlast.TimestampTypeNone {
+				return resolved[localIdx]
+			}
+			if len(binding.names) == 1 && (binding.names[0] == "*" || binding.names[0] == "$doc") &&
+				path.Segments[0].Key != binding.names[0] {
+				if child := childStmtForSource(s, path.Source); child != nil {
+					return resolveDocFieldTS(child, path)
+				}
+			}
+			return sqlast.TimestampTypeNone
+		}
+		if tableTimestampKind == nil {
+			return sqlast.TimestampTypeNone
+		}
+		if path.Source < 0 || path.Source >= len(s.tree.From) {
+			return sqlast.TimestampTypeNone
+		}
+		tblName := s.tree.From[path.Source].Name
+		ptrBuf = path.AppendPointer(ptrBuf[:0])
+		return tableTimestampKind(tblName, string(ptrBuf))
+	}
+
+	var isExprTS func(expr *sqlast.ScalarExpr) sqlast.TimestampTypeKind
+	isExprTS = func(expr *sqlast.ScalarExpr) sqlast.TimestampTypeKind {
+		if expr == nil {
+			return sqlast.TimestampTypeNone
+		}
+		switch expr.Kind {
+		case sqlast.ScalarPath:
+			return isPathTS(expr.Path)
+		case sqlast.ScalarAggregate:
+			if expr.Agg == sqlast.AggMin || expr.Agg == sqlast.AggMax {
+				return isPathTS(expr.Path)
+			}
+			return sqlast.TimestampTypeNone
+		case sqlast.ScalarCast:
+			return expr.CastHint.TimestampTypeKind()
+		case sqlast.ScalarFunc:
+			if expr.Value.Text == "date_trunc" {
+				if len(expr.Whens) >= 2 {
+					if k := isExprTS(expr.Whens[1].Result); k != sqlast.TimestampTypeNone {
+						return k
+					}
+				}
+				return sqlast.TimestampTypeWithTZ
+			}
+			return timestampReturningFuncKind(expr.Value.Text)
+		case sqlast.ScalarBinary:
+			switch expr.Op {
+			case sqlast.ScalarAdd:
+				return mergeTimestampTypeKind(isExprTS(expr.Left), isExprTS(expr.Right))
+			case sqlast.ScalarSubtract:
+				leftKind := isExprTS(expr.Left)
+				if leftKind != sqlast.TimestampTypeNone && isExprTS(expr.Right) == sqlast.TimestampTypeNone {
+					return leftKind
+				}
+				return sqlast.TimestampTypeNone
+			case sqlast.ScalarCoalesce, sqlast.ScalarGreatest, sqlast.ScalarLeast, sqlast.ScalarNullIf:
+				return mergeTimestampTypeKind(isExprTS(expr.Left), isExprTS(expr.Right))
+			}
+		case sqlast.ScalarCase:
+			res := sqlast.TimestampTypeNone
+			for i := range expr.Whens {
+				res = mergeTimestampTypeKind(res, isExprTS(expr.Whens[i].Result))
+			}
+			return mergeTimestampTypeKind(res, isExprTS(expr.Else))
+		}
+		return sqlast.TimestampTypeNone
+	}
+
+	output := 0
+	for i := range s.tree.Columns {
+		if output >= len(schema) {
+			break
+		}
+		col := &s.tree.Columns[i]
+		if col.Scalar != nil {
+			if k := isExprTS(col.Scalar); k != sqlast.TimestampTypeNone {
+				mark(output, k)
+			}
+			output++
+			continue
+		}
+		if col.Window != nil {
+			output++
+			continue
+		}
+		if col.Path == nil {
+			output++
+			continue
+		}
+		if len(col.Path.Segments) == 0 {
+			if binding, resolved, isBound := bindingCols(col.Path.Source); isBound {
+				for ord := range binding.names {
+					if output >= len(schema) {
+						break
+					}
+					if ord < len(resolved) && resolved[ord] != sqlast.TimestampTypeNone {
+						mark(output, resolved[ord])
+					}
+					output++
+				}
+			} else {
+				output++
+			}
+			continue
+		}
+		if col.Agg == sqlast.AggNone || col.Agg == sqlast.AggMin || col.Agg == sqlast.AggMax {
+			if k := isPathTS(col.Path); k != sqlast.TimestampTypeNone {
+				mark(output, k)
+			}
+		}
+		output++
+	}
+	memo[s] = cols
+	return cols
 }
 
 // Release drops every buffer s retains, invalidating its plan. A Statement is
@@ -2068,6 +2407,11 @@ func (s *Statement) unshadow(start int) []byte {
 	return buf
 }
 
+// maxSelectOutputColumns mirrors PostgreSQL's MaxTupleAttributeNumber (1664)
+// so nested duplicate-wildcard queries (SELECT *, *, * FROM (...)) fail fast
+// instead of expanding exponentially during prepare.
+const maxSelectOutputColumns = 1664
+
 // describe computes the output schema and the parts of the statement that do
 // not depend on a binding. It runs once, at prepare.
 func (s *Statement) describe() error {
@@ -2081,10 +2425,16 @@ func (s *Statement) describe() error {
 			capacity += len(s.relationBindingForSource(source).names)
 		}
 	}
+	if capacity > maxSelectOutputColumns {
+		capacity = maxSelectOutputColumns
+	}
 	s.names = reserve(s.names[:0], capacity)
 	for i := range s.tree.Columns {
 		column := &s.tree.Columns[i]
 		if column.Scalar != nil {
+			if s.outputs+1 > maxSelectOutputColumns {
+				return fmt.Errorf("query: target list can have at most %d entries", maxSelectOutputColumns)
+			}
 			s.names = append(s.names, s.columnName(column))
 			s.outputs++
 			continue
@@ -2098,9 +2448,15 @@ func (s *Statement) describe() error {
 					len(relation.names), column.Alias,
 				)
 			}
+			if s.outputs+len(relation.names) > maxSelectOutputColumns {
+				return fmt.Errorf("query: target list can have at most %d entries", maxSelectOutputColumns)
+			}
 			s.names = append(s.names, relation.names...)
 			s.outputs += len(relation.names)
 			continue
+		}
+		if s.outputs+1 > maxSelectOutputColumns {
+			return fmt.Errorf("query: target list can have at most %d entries", maxSelectOutputColumns)
 		}
 		s.names = append(s.names, s.columnName(column))
 		s.outputs++

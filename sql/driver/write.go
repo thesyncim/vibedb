@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"errors"
@@ -1623,47 +1624,22 @@ func (c *conn) insertLocked(
 			}
 			finalDocument := candidate.document
 			if found && conflictUpdate != nil {
+				var extractKey func([]byte) (string, error)
+				if !isSyntheticRowID(t.meta.PrimaryKey) {
+					extractKey = func(doc []byte) (string, error) {
+						return tableDocumentKey(t, doc, limits.MaxKeyBytes)
+					}
+				}
 				var matched bool
-				finalDocument, matched, err = materializeConflictUpdateWithMeta(statement, &c.exec, c.pointRaw, candidate.document, args, limits.MaxDocumentBytes, t.meta, &c.seqSession)
+				finalDocument, matched, err = c.resolveConflictUpdateDocument(
+					statement, tree.Table, candidate.key, c.pointRaw, candidate.document,
+					args, t.schema, t.meta, limits, &c.insertTape, extractKey,
+				)
 				if err != nil {
 					return nil, err
 				}
 				if !matched {
 					continue
-				}
-				finalDocument, err = applyGeneratedColumnsWithRuntime(finalDocument, t.meta, limits.MaxDocumentBytes, false, c.db.extensions, c.db.wasmFuncs)
-				if err != nil {
-					return nil, err
-				}
-				if err := validateDocument(
-					t.schema, finalDocument, limits.MaxDocumentBytes,
-					&c.insertTape,
-				); err != nil {
-					return nil, err
-				}
-				if err := validateCheckConstraints(t.meta, finalDocument); err != nil {
-					return nil, err
-				}
-				// Keep UPDATE's shard-move error precedence even though primary-key
-				// locality currently makes an unchanged key sufficient in placed
-				// tables. The explicit check preserves that invariant if placement
-				// grows beyond the present single-path key contract.
-				if err := c.checkUpsertShardKeyImmutable(
-					tree.Table, c.pointRaw, finalDocument,
-				); err != nil {
-					return nil, err
-				}
-				if !isSyntheticRowID(t.meta.PrimaryKey) {
-					finalKey, err := tableDocumentKey(t, finalDocument, limits.MaxKeyBytes)
-					if err != nil {
-						return nil, err
-					}
-					if finalKey != candidate.key {
-						return nil, fmt.Errorf(
-							"%w: conflict replacement key %q does not match candidate key %q",
-							ErrUpdatePrimaryKey, finalKey, candidate.key,
-						)
-					}
 				}
 			}
 			if len(candidate.key) > limits.MaxBatchBytes-stagedBytes ||
@@ -1776,6 +1752,28 @@ func (c *conn) insertSelectLocked(
 	returning *query.Statement,
 	returned *query.Cursor,
 ) (sqldriver.Result, error) {
+	tree := statement.Tree().Insert
+	conflictUpdate := tree.OnConflictUpdate
+	if conflictUpdate != nil {
+		if err := validateUpsertConflictAction(
+			tree.Table, mutationTargetRelation(tree.Table, tree.Alias),
+			t.meta, conflictUpdate,
+		); err != nil {
+			return nil, err
+		}
+		if err := validateColumnAssignmentBindings(
+			conflictUpdate.Assignments, args,
+		); err != nil {
+			return nil, err
+		}
+		if err := statement.ValidateConflictUpdateExpressionBindings(args); err != nil {
+			return nil, err
+		}
+	}
+	targetUniqueIdx, err := resolveInsertConflictTarget(statement.SQL(), tree, t.meta)
+	if err != nil {
+		return nil, err
+	}
 	cursor, sourceRetained, err := c.runInsertSourceLocked(ctx, source, args)
 	if err != nil {
 		return nil, err
@@ -1787,11 +1785,6 @@ func (c *conn) insertSelectLocked(
 		return nil, err
 	}
 	sourceRootBytes := c.exec.Result.RetainedBytes()
-	tree := statement.Tree().Insert
-	targetUniqueIdx, err := resolveInsertConflictTarget(statement.SQL(), tree, t.meta)
-	if err != nil {
-		return nil, err
-	}
 	uniqueMatcher, err := newUniqueInsertSelectMatcher(t, targetUniqueIdx)
 	if err != nil {
 		return nil, err
@@ -1884,6 +1877,10 @@ func (c *conn) insertSelectLocked(
 			c.pointRaw = conflictScratch
 			return nil, err
 		}
+		if err := validateCheckConstraints(t.meta, document); err != nil {
+			c.pointRaw = conflictScratch
+			return nil, err
+		}
 		if err := validateDocumentWithIntermediateBudget(
 			t.schema, document, limits.MaxDocumentBytes, &c.insertTape,
 			&intermediate,
@@ -1907,6 +1904,13 @@ func (c *conn) insertSelectLocked(
 			if tree.OnConflictDoNothing && uniqueMatcher == nil {
 				row++
 				continue
+			}
+			if conflictUpdate != nil && targetUniqueIdx == nil {
+				c.pointRaw = conflictScratch
+				return nil, fmt.Errorf(
+					"%w: candidate key %q appears twice in one SELECT source",
+					ErrUpsertCardinality, key,
+				)
 			}
 			c.pointRaw = conflictScratch
 			return nil, fmt.Errorf(
@@ -1978,13 +1982,107 @@ func (c *conn) insertSelectLocked(
 		row++
 	}
 	c.pointRaw = conflictScratch
-	if (!tree.OnConflictDoNothing || uniqueMatcher != nil) && t.collection != nil {
-		if err := c.rejectExistingSeedsForTable(ctx, t, seeds); err != nil {
+	if conflictUpdate != nil {
+		if err := c.routeInsertSeedsWithBinding(placement, seeds); err != nil {
 			return nil, err
 		}
-	}
-	if err := c.routeInsertSeedsWithBinding(placement, seeds); err != nil {
-		return nil, err
+		if targetUniqueIdx != nil {
+			seeds, err = c.resolveUniqueConflictCandidatesLocked(
+				ctx, statement, args, t, targetUniqueIdx, seeds, limits,
+			)
+			if err != nil {
+				return nil, err
+			}
+		} else if t.collection != nil {
+			resolved, resolveErr := func() ([]seedDocument, error) {
+				if snapshotErr := t.collection.SnapshotInto(&c.insertSnapshot); snapshotErr != nil {
+					return nil, snapshotErr
+				}
+				defer c.insertSnapshot.Close()
+				candidates := seeds
+				out := make([]seedDocument, 0, len(candidates))
+				c.pointRaw = c.pointRaw[:0]
+				defer c.resetPointRaw()
+				conflictBytes := 0
+				var extractKey func([]byte) (string, error)
+				if !isSyntheticRowID(t.meta.PrimaryKey) {
+					extractKey = func(doc []byte) (string, error) {
+						return tableDocumentKey(t, doc, limits.MaxKeyBytes)
+					}
+				}
+				for i := range candidates {
+					if cancellable {
+						if err := contextCheckpoint(ctx); err != nil {
+							return nil, err
+						}
+					}
+					candidate := candidates[i]
+					var found bool
+					var snapErr error
+					c.pointRaw, found, snapErr = snapshotAppendRawForTable(
+						t, &c.insertSnapshot, c.pointRaw[:0], byteview.Bytes(candidate.key),
+					)
+					if snapErr != nil {
+						return nil, snapErr
+					}
+					var finalDocument []byte
+					if found {
+						var matched bool
+						finalDocument, matched, snapErr = c.resolveConflictUpdateDocument(
+							statement, tree.Table, candidate.key, c.pointRaw, candidate.document,
+							args, t.schema, t.meta, limits, &c.insertTape, extractKey,
+						)
+						if snapErr != nil {
+							return nil, snapErr
+						}
+						if !matched {
+							continue
+						}
+					} else {
+						// Clone independently of c.pointDocs, which RETURNING resets below.
+						finalDocument = bytes.Clone(candidate.document)
+					}
+					if len(candidate.key) > limits.MaxBatchBytes-conflictBytes ||
+						len(finalDocument) > limits.MaxBatchBytes-conflictBytes-len(candidate.key) {
+						return nil, fmt.Errorf(
+							"vibedb: INSERT conflict action exceeds the %d-byte mutation batch limit for table %q: %w",
+							limits.MaxBatchBytes, tree.Table, durable.ErrBatchTooLarge,
+						)
+					}
+					out = append(out, seedDocument{
+						key: candidate.key, document: finalDocument,
+					})
+					conflictBytes += len(candidate.key) + len(finalDocument)
+				}
+				return out, nil
+			}()
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
+			seeds = resolved
+		} else {
+			// Unmaterialized table: detach documents from c.pointDocs before RETURNING reset.
+			for i := range seeds {
+				seeds[i].document = bytes.Clone(seeds[i].document)
+			}
+		}
+		if returning != nil {
+			c.pointDocs.Reset()
+			for i := range seeds {
+				if _, err := c.pointDocs.Append(seeds[i].document); err != nil {
+					return nil, err
+				}
+			}
+		}
+	} else {
+		if (!tree.OnConflictDoNothing || uniqueMatcher != nil) && t.collection != nil {
+			if err := c.rejectExistingSeedsForTable(ctx, t, seeds); err != nil {
+				return nil, err
+			}
+		}
+		if err := c.routeInsertSeedsWithBinding(placement, seeds); err != nil {
+			return nil, err
+		}
 	}
 	if err := validateTableUniquePostimages(ctx, t, seeds, nil); err != nil {
 		return nil, err
@@ -1992,9 +2090,13 @@ func (c *conn) insertSelectLocked(
 	if err := c.db.validateExcludeConstraintsLocked(tree.Table, seeds, nil, tree.HasConflictAction()); err != nil {
 		return nil, err
 	}
+	// Always validate outgoing foreign keys for all resulting seeds (both brand-new
+	// inserts and conflict-updated rows), even when incoming FK cascade propagation
+	// runs below or returns handled == false.
 	if err := c.db.validateInsertForeignKeysAutocommitLocked(ctx, tree.Table, t, seeds); err != nil {
 		return nil, err
 	}
+	fkUpsertCascade := conflictUpdate != nil && c.db.hasReferencingForeignKeysLocked(tree.Table)
 	if returning != nil {
 		if returned == nil {
 			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
@@ -2013,6 +2115,14 @@ func (c *conn) insertSelectLocked(
 	}
 	if len(seeds) == 0 {
 		return result{}, nil
+	}
+	if fkUpsertCascade {
+		if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, tree.Table, t, seeds); handled {
+			if fkErr != nil {
+				return nil, fkErr
+			}
+			return result{affected: int64(len(seeds))}, nil
+		}
 	}
 	if t.collection == nil {
 		_, err := c.db.materializeLocked(tree.Table, seeds)
@@ -2060,6 +2170,9 @@ func (c *conn) runInsertSourceLocked(
 		)
 	}
 	statement := plan.statement
+	if n := statement.NumParams(); len(args) > n {
+		args = args[:n]
+	}
 	if sourceIndependentStatement(statement) {
 		return statement.RunIntermediateInto(&c.exec, query.Source{}, args)
 	}
@@ -3444,6 +3557,10 @@ func (c *conn) updateLockedReturning(
 	if err != nil {
 		return nil, err
 	}
+	document, err = applyGeneratedColumnsWithRuntime(document, t.meta, limits.MaxDocumentBytes, false, c.db.extensions, c.db.wasmFuncs)
+	if err != nil {
+		return nil, err
+	}
 	if len(document) > limits.MaxDocumentBytes {
 		return nil, durable.ErrDocumentTooLarge
 	}
@@ -3657,14 +3774,10 @@ func (c *conn) updateColumnsLockedReturning(
 			if !found {
 				return nil, ErrTransactionConflict
 			}
-			document, err := materializeColumnAssignments(
+			document, err := materializeColumnAssignmentsWithMeta(
 				statement, &c.exec, c.pointRaw, assignments, args,
-				limits.MaxDocumentBytes,
+				limits.MaxDocumentBytes, t.meta, &c.seqSession,
 			)
-			if err != nil {
-				return nil, err
-			}
-			document, err = applyUpdateAssignmentDefaults(document, assignments, t.meta, limits.MaxDocumentBytes, &c.seqSession)
 			if err != nil {
 				return nil, err
 			}

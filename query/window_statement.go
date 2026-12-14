@@ -351,6 +351,9 @@ func (s *Statement) prepareWindow(
 			visible++
 		}
 	}
+	if len(w.outputs) > maxSelectOutputColumns {
+		return fmt.Errorf("query: target list can have at most %d entries", maxSelectOutputColumns)
+	}
 	s.names = reserve(s.names[:0], len(w.outputs))
 	for i := range w.outputs {
 		s.names = append(s.names, w.outputs[i].name)

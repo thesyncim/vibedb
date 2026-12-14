@@ -405,6 +405,39 @@ func (p *Parser) rejectQualifiedTypedStringPath(head token, path *PathExpr) erro
 	)
 }
 
+// consumeTypedHeadTimestampQualifier consumes an optional "WITH TIME ZONE" or
+// "WITHOUT TIME ZONE" qualifier between a TIMESTAMP typed-constant head and its
+// string literal, updating head.text to "timestamptz" when WITH TIME ZONE was
+// specified so typedStringOperand and newTypedStringCast record
+// ScalarCastHintTimestamptz.
+func (p *Parser) consumeTypedHeadTimestampQualifier(head *token) {
+	if head == nil || head.kind != tokIdent || !equalFoldASCII(head.text, "timestamp") {
+		return
+	}
+	if p.tok.kind != tokIdent || !(equalFoldASCII(p.tok.text, "with") || equalFoldASCII(p.tok.text, "without")) {
+		return
+	}
+	withTZ := equalFoldASCII(p.tok.text, "with")
+	peek := p.lx
+	t := peek.next()
+	if t.kind != tokIdent || !equalFoldASCII(t.text, "time") {
+		return
+	}
+	z := peek.next()
+	if z.kind != tokIdent || !equalFoldASCII(z.text, "zone") {
+		return
+	}
+	if peek.next().kind != tokString {
+		return
+	}
+	p.advance()
+	p.advance()
+	p.advance()
+	if withTZ {
+		head.text = "timestamptz"
+	}
+}
+
 // parseTypedStringAfterHead consumes the string token after an already
 // consumed type head. Each token is lexed once, so large literals retain the
 // parser's bounded cancellation behavior.
@@ -439,6 +472,16 @@ func (p *Parser) typedStringOperand(
 	literalPos := literal.pos
 	text := p.internToken(literal)
 	if target == ScalarCastText {
+		switch scalarCastHintOf(head.text) {
+		case ScalarCastHintTimestamptz:
+			if canonical, ok := CanonicalizeTimestamptzUTC(text); ok {
+				text = canonical
+			}
+		case ScalarCastHintTimestamp:
+			if canonical, ok := CanonicalizeTimestampNoTZ(text); ok {
+				text = canonical
+			}
+		}
 		return Operand{Kind: OperandString, Text: text, Pos: literalPos}, nil
 	}
 	value, ok := pginput.Boolean(text)
@@ -718,14 +761,18 @@ func (p *Parser) parseScalarTypecasts(left *ScalarExpr, ctx scalarExprContext) (
 				}
 			}
 		}
-		target, ok := scalarCastTargetOf(p.tok.text)
+		castTypeText := p.tok.text
+		target, ok := scalarCastTargetOf(castTypeText)
 		if !ok {
 			return nil, newFeatureNotSupportedError(
 				p.lx.src, targetPos,
 				"cast target "+p.tok.text+" is not supported; use TEXT, BOOLEAN, NUMERIC, DECIMAL, or JSON",
 			)
 		}
-		p.advanceCastTargetName()
+		castHint := scalarCastHintOf(castTypeText)
+		if p.advanceCastTargetName() && castHint == ScalarCastHintTimestamp {
+			castHint = ScalarCastHintTimestamptz
+		}
 		if target == ScalarCastVector && p.tok.kind == tokLParen {
 			p.advance() // '('
 			if p.tok.kind != tokNumber {
@@ -762,6 +809,9 @@ func (p *Parser) parseScalarTypecasts(left *ScalarExpr, ctx scalarExprContext) (
 		}
 		node := p.newScalar(ScalarCast, pos)
 		node.Cast, node.Left, node.TargetPos = target, left, targetPos
+		if target == ScalarCastText {
+			node.CastHint = castHint
+		}
 		left = node
 	}
 	return left, nil
@@ -868,17 +918,13 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 		if node, matched, err := p.tryPGCatalogScalarFunc(head, ctx); matched {
 			return node, err
 		}
+		p.consumeTypedHeadTimestampQualifier(&head)
 		if p.tok.kind == tokString {
 			value, err := p.parseTypedStringAfterHead(head, target, supported)
 			if err != nil {
 				return nil, err
 			}
-			literal := p.newScalar(ScalarLiteral, value.Pos)
-			literal.Value = value
-			node := p.newScalar(ScalarCast, value.Pos)
-			node.Cast, node.Left, node.TargetPos = target, literal, head.pos
-			node.TypedConstant = true
-			return node, nil
+			return p.newTypedStringCast(head, target, value), nil
 		}
 		if err := p.rejectUnsupportedTypedStringSuffix(head); err != nil {
 			return nil, err
@@ -1176,14 +1222,18 @@ func (p *Parser) parseScalarCast(ctx scalarExprContext) (*ScalarExpr, error) {
 			}
 		}
 	}
-	target, ok := scalarCastTargetOf(p.tok.text)
+	castTypeText := p.tok.text
+	target, ok := scalarCastTargetOf(castTypeText)
 	if !ok {
 		return nil, newFeatureNotSupportedError(
 			p.lx.src, targetPos,
 			"CAST target "+p.tok.text+" is not supported; use TEXT, BOOLEAN, NUMERIC, DECIMAL, or JSON",
 		)
 	}
-	p.advanceCastTargetName()
+	castHint := scalarCastHintOf(castTypeText)
+	if p.advanceCastTargetName() && castHint == ScalarCastHintTimestamp {
+		castHint = ScalarCastHintTimestamptz
+	}
 	if target == ScalarCastVector && p.tok.kind == tokLParen {
 		p.advance()
 		if p.tok.kind != tokNumber {
@@ -1221,14 +1271,18 @@ func (p *Parser) parseScalarCast(ctx scalarExprContext) (*ScalarExpr, error) {
 	}
 	node := p.newScalar(ScalarCast, pos)
 	node.Cast, node.Left, node.TargetPos = target, child, targetPos
+	if target == ScalarCastText {
+		node.CastHint = castHint
+	}
 	return node, nil
 }
 
 // advanceCastTargetName consumes a recognized cast target name, including the
 // SQL-standard multi-word spellings pg_dump emits: DOUBLE PRECISION,
-// CHARACTER VARYING, and TIME/TIMESTAMP WITH[OUT] TIME ZONE. The first word
-// already selected the target domain; the remaining words do not change it.
-func (p *Parser) advanceCastTargetName() {
+// CHARACTER VARYING, and TIME/TIMESTAMP WITH[OUT] TIME ZONE. It reports true
+// when "WITH TIME ZONE" was consumed so TIMESTAMP WITH TIME ZONE acquires
+// ScalarCastHintTimestamptz.
+func (p *Parser) advanceCastTargetName() bool {
 	first := p.tok.text
 	p.advance()
 	next := func(word string) bool {
@@ -1245,21 +1299,24 @@ func (p *Parser) advanceCastTargetName() {
 		next("varying")
 	case equalFoldASCII(first, "time"), equalFoldASCII(first, "timestamp"):
 		if p.tok.kind != tokIdent || !(equalFoldASCII(p.tok.text, "with") || equalFoldASCII(p.tok.text, "without")) {
-			return
+			return false
 		}
+		withTZ := equalFoldASCII(p.tok.text, "with")
 		// Commit only when the full "WITH[OUT] TIME ZONE" tail is present, so
 		// a following WITH that belongs to the statement is left alone.
 		peek := p.lx
 		if t := peek.next(); t.kind != tokIdent || !equalFoldASCII(t.text, "time") {
-			return
+			return false
 		}
 		if z := peek.next(); z.kind != tokIdent || !equalFoldASCII(z.text, "zone") {
-			return
+			return false
 		}
 		p.advance()
 		p.advance()
 		p.advance()
+		return withTZ
 	}
+	return false
 }
 
 func scalarCastTargetOf(text string) (ScalarCastTarget, bool) {
@@ -1276,6 +1333,7 @@ func scalarCastTargetOf(text string) (ScalarCastTarget, bool) {
 		equalFoldASCII(text, "time"),
 		equalFoldASCII(text, "timestamp"),
 		equalFoldASCII(text, "timestamptz"),
+		equalFoldASCII(text, "interval"),
 		equalFoldASCII(text, "daterange"),
 		equalFoldASCII(text, "tsvector"),
 		equalFoldASCII(text, "tsquery"),
@@ -1305,6 +1363,31 @@ func scalarCastTargetOf(text string) (ScalarCastTarget, bool) {
 		return ScalarCastVector, true
 	default:
 		return 0, false
+	}
+}
+
+func (p *Parser) newTypedStringCast(head token, target ScalarCastTarget, value Operand) *ScalarExpr {
+	literal := p.newScalar(ScalarLiteral, value.Pos)
+	literal.Value = value
+	node := p.newScalar(ScalarCast, value.Pos)
+	node.Cast, node.Left, node.TargetPos = target, literal, head.pos
+	node.TypedConstant = true
+	if target == ScalarCastText {
+		node.CastHint = scalarCastHintOf(head.text)
+	}
+	return node
+}
+
+func scalarCastHintOf(text string) ScalarCastHint {
+	switch {
+	case equalFoldASCII(text, "interval"):
+		return ScalarCastHintInterval
+	case equalFoldASCII(text, "timestamp"):
+		return ScalarCastHintTimestamp
+	case equalFoldASCII(text, "timestamptz"):
+		return ScalarCastHintTimestamptz
+	default:
+		return ScalarCastHintNone
 	}
 }
 
