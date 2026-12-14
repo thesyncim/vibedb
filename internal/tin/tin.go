@@ -17,6 +17,8 @@
 package tin
 
 import (
+	"cmp"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -679,13 +681,14 @@ func (ix *Index) ensureSorted() {
 	if ix.sorted {
 		return
 	}
+	var ordScratch []int
 	for _, idx := range ix.postIdx {
 		p := &ix.postHdrs[idx]
 		// Sealed lists are sorted by construction; mutators unseal.
 		if p.sealed != nil || len(p.ids) < 2 {
 			continue
 		}
-		sortPostings(p)
+		ordScratch = sortPostings(p, ordScratch)
 	}
 	ix.sorted = true
 }
@@ -721,42 +724,54 @@ func openBytesOf(p *postings) uint64 {
 	return 8*uint64(len(p.ids)) + 4*uint64(len(p.off)) + 4*uint64(len(p.pos))
 }
 
-// sortPostings orders one posting list by document. Adds usually arrive in
-// document order already, so insertion sort is effectively linear; the
-// general case stays quadratic but runs only on the amortized sort path,
-// never per query.
-func sortPostings(p *postings) {
+// sortPostings orders one posting list by ascending DocID. Already-sorted lists
+// return in O(n) with zero allocations; unsorted lists use O(n log n) sorting
+// with a caller-owned scratch buffer to avoid quadratic worst-case stalls on
+// multi-tier or out-of-order bulk ingestion.
+func sortPostings(p *postings, ordBuf []int) []int {
 	n := len(p.ids)
-	ord := make([]int, n)
-	for i := range ord {
-		ord[i] = i
+	if n <= 1 {
+		return ordBuf
 	}
+	sorted := true
 	for i := 1; i < n; i++ {
-		j := i
-		for j > 0 && p.ids[ord[j-1]] > p.ids[ord[j]] {
-			ord[j-1], ord[j] = ord[j], ord[j-1]
-			j--
+		if p.ids[i-1] > p.ids[i] {
+			sorted = false
+			break
 		}
 	}
-	if isIdentity(ord) {
-		return
+	if sorted {
+		return ordBuf
 	}
+	if cap(ordBuf) < n {
+		ordBuf = make([]int, n)
+	} else {
+		ordBuf = ordBuf[:n]
+	}
+	for i := range ordBuf {
+		ordBuf[i] = i
+	}
+	slices.SortFunc(ordBuf, func(a, b int) int {
+		if c := cmp.Compare(p.ids[a], p.ids[b]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
 	ids := make([]DocID, n)
-	widths := make([]uint32, n)
-	total := uint32(0)
-	for i, o := range ord {
+	total := uint64(0)
+	for i, o := range ordBuf {
 		ids[i] = p.ids[o]
-		widths[i] = p.off[o+1] - p.off[o]
-		total += widths[i]
+		total += uint64(p.off[o+1] - p.off[o])
 	}
 	pos := make([]uint32, 0, total)
 	off := make([]uint32, n+1)
-	for i, o := range ord {
+	for i, o := range ordBuf {
 		off[i] = uint32(len(pos))
 		pos = append(pos, p.pos[p.off[o]:p.off[o+1]]...)
 	}
 	off[n] = uint32(len(pos))
 	p.ids, p.pos, p.off = ids, pos, off
+	return ordBuf
 }
 
 // AppendLiveDocIDs appends all live document IDs in ix in ascending order to dst.
@@ -782,14 +797,4 @@ func (ix *Index) ForEachLiveDocID(fn func(DocID) bool) {
 			return
 		}
 	}
-}
-
-// isIdentity reports whether ord is the identity permutation.
-func isIdentity(ord []int) bool {
-	for i, o := range ord {
-		if o != i {
-			return false
-		}
-	}
-	return true
 }
