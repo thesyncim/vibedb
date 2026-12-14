@@ -470,34 +470,76 @@ func (s *SignedScratch) Prepare(expectedNodes int) {
 	s.Grow(expectedNodes)
 }
 
-// SubtreeContains reports whether node lies inside ancestor's pre-order subtree
-// on any View implementation, including overlay-added nodes logically attached
-// under either a base or overlay-added ancestor via SetAddedNodeBaseAncestor.
-func SubtreeContains(v View, ancestor, node NodeID) bool {
-	if v == nil {
-		return false
+// ShortestPathScratch holds reusable epoch-stamped working memory for
+// ShortestPathInto: per-node labels for both search directions, BFS queues,
+// Dijkstra heaps, and a path buffer. Labels are epoch-stamped, so a query
+// never clears per-node state. Heap and buffer capacity grows to the largest
+// query's high-water mark and is reused, after which queries allocate 0 B/op.
+// A non-nil weight callback is passed through a method value cached on the
+// scratch, so weighted queries allocate no closure.
+//
+// A scratch is per-goroutine working memory: never share one between
+// concurrent calls.
+type ShortestPathScratch struct {
+	inner        vgraph.ShortestPathScratch
+	pathBuf      []uint32
+	weight       func(Edge) uint64
+	weightBridge func(vgraph.CSREdge) uint64
+}
+
+// Prepare pre-sizes the per-node arrays for graphs up to nodeCount nodes and
+// caches the weight bridge; heaps, edge and path buffers then grow to the
+// largest query's high-water mark and are reused (see Analyzer).
+func (s *ShortestPathScratch) Prepare(nodeCount uint32) {
+	s.inner.Prepare(nodeCount)
+	if cap(s.pathBuf) < 64 {
+		s.pathBuf = make([]uint32, 0, 64)
 	}
-	for {
-		h, ok := v.(*Handle)
-		if !ok {
-			break
-		}
-		v = h.View()
-		if v == nil {
-			return false
-		}
+	if s.weightBridge == nil {
+		s.weightBridge = s.bridgeWeight
 	}
-	switch g := v.(type) {
-	case *DeltaOverlay:
-		return g.SubtreeContains(ancestor, node)
-	case *VGraphReader:
-		return g.SubtreeContains(ancestor, node)
+}
+
+func (s *ShortestPathScratch) bridgeWeight(e vgraph.CSREdge) uint64 {
+	return s.weight(fromVGraphEdge(e))
+}
+
+// bindWeight returns the internal weight callback for weight (nil for unit
+// steps), routing through the cached bridge method value.
+func (s *ShortestPathScratch) bindWeight(weight func(Edge) uint64) func(vgraph.CSREdge) uint64 {
+	s.weight = weight
+	if weight == nil {
+		return nil
 	}
-	meta, ok := v.NodeMeta(ancestor)
-	if !ok {
-		return false
+	if s.weightBridge == nil {
+		s.weightBridge = s.bridgeWeight
 	}
-	return ancestor <= node && node <= meta.Tree.SubtreeEnd
+	return s.weightBridge
+}
+
+func (s *ShortestPathScratch) clearWeight() {
+	s.weight = nil
+}
+
+// ComponentScratch holds reusable working memory for
+// StronglyConnectedComponentsInto and WeaklyConnectedComponentsInto. Both
+// algorithms visit every node, so each call re-initialises O(N) scratch state
+// within its own O(N + E) bound.
+//
+// A scratch is per-goroutine working memory: never share one between
+// concurrent calls.
+type ComponentScratch struct {
+	inner     vgraph.ComponentScratch
+	memberBuf []uint32
+}
+
+// Prepare pre-sizes scratch buffers for graphs up to nodeCount nodes so the
+// first call on such a graph already runs without allocating.
+func (s *ComponentScratch) Prepare(nodeCount uint32) {
+	s.inner.Prepare(nodeCount)
+	if cap(s.memberBuf) < int(nodeCount) {
+		s.memberBuf = make([]uint32, 0, int(nodeCount))
+	}
 }
 
 // SubtreeUnionIntersectInto runs SubtreeUnionIntersectInto on r with zero allocations
@@ -695,39 +737,88 @@ func (r *VGraphReader) TraverseTypedInto(
 	return dst
 }
 
-// ShortestPath computes the deterministic shortest path from src to dst on r.
-// When weightFn is nil, unweighted BFS is used; otherwise weighted Dijkstra is used.
-func (r *VGraphReader) ShortestPath(
+// ShortestPathInto appends a deterministic minimum-cost path from src to dst
+// on r; see Analyzer.ShortestPathInto for the cost model and tie-break rule.
+// Once scratch has reached the high-water mark of the queries it serves and
+// path has spare capacity, it allocates 0 B/op, including when weight is
+// non-nil.
+func (r *VGraphReader) ShortestPathInto(
 	src, dst NodeID,
 	dir Direction,
 	filter EdgeFilter,
-	weightFn func(Edge) uint64,
+	weight func(Edge) uint64,
+	scratch *ShortestPathScratch,
+	path []NodeID,
 ) ([]NodeID, uint64, bool) {
 	if r == nil || r.inner == nil {
-		return nil, 0, false
+		return path, 0, false
 	}
-	var vw func(vgraph.CSREdge) uint64
-	if weightFn != nil {
-		vw = func(e vgraph.CSREdge) uint64 { return weightFn(fromVGraphEdge(e)) }
+	if scratch == nil {
+		scratch = &ShortestPathScratch{}
 	}
-	raw, cost, ok := r.inner.ShortestPath(uint32(src), uint32(dst), vgraph.Direction(dir), toVGraphEdgeFilter(filter), vw)
+	wf := scratch.bindWeight(weight)
+	if weight != nil {
+		defer scratch.clearWeight()
+	}
+	var cost uint64
+	var ok bool
+	scratch.pathBuf, cost, ok = r.inner.ShortestPathInto(
+		uint32(src), uint32(dst), vgraph.Direction(dir), toVGraphEdgeFilter(filter), wf, &scratch.inner, scratch.pathBuf[:0],
+	)
 	if !ok {
-		return nil, 0, false
+		return path, 0, false
 	}
-	path := make([]NodeID, len(raw))
-	for i, id := range raw {
-		path[i] = NodeID(id)
-	}
-	return path, cost, true
+	return appendNodeIDs(path, scratch.pathBuf), cost, true
 }
 
-// StronglyConnectedComponents computes Tarjan SCCs on r.
-func (r *VGraphReader) StronglyConnectedComponents(filter EdgeFilter) [][]NodeID {
+// StronglyConnectedComponentsInto partitions r's nodes into strongly connected
+// components; see Analyzer.StronglyConnectedComponentsInto for the output
+// shape and ordering. Edges are filtered inline. With a prepared or reused
+// scratch and output slices with spare capacity it allocates 0 B/op.
+func (r *VGraphReader) StronglyConnectedComponentsInto(
+	filter EdgeFilter,
+	scratch *ComponentScratch,
+	members []NodeID,
+	offsets []uint32,
+) ([]NodeID, []uint32) {
 	if r == nil || r.inner == nil {
-		return nil
+		return members, append(offsets, 0)
 	}
-	raw := r.inner.StronglyConnectedComponents(toVGraphEdgeFilter(filter))
-	return convertSCCs(raw)
+	if scratch == nil {
+		scratch = &ComponentScratch{}
+	}
+	scratch.memberBuf, offsets = r.inner.StronglyConnectedComponentsInto(
+		toVGraphEdgeFilter(filter), &scratch.inner, scratch.memberBuf[:0], offsets,
+	)
+	return appendNodeIDs(members, scratch.memberBuf), offsets
+}
+
+// WeaklyConnectedComponentsInto partitions r's nodes into weakly connected
+// components; see Analyzer.WeaklyConnectedComponentsInto. With a prepared or
+// reused scratch and output slices with spare capacity it allocates 0 B/op.
+func (r *VGraphReader) WeaklyConnectedComponentsInto(
+	filter EdgeFilter,
+	scratch *ComponentScratch,
+	members []NodeID,
+	offsets []uint32,
+) ([]NodeID, []uint32) {
+	if r == nil || r.inner == nil {
+		return members, append(offsets, 0)
+	}
+	if scratch == nil {
+		scratch = &ComponentScratch{}
+	}
+	scratch.memberBuf, offsets = r.inner.WeaklyConnectedComponentsInto(
+		toVGraphEdgeFilter(filter), &scratch.inner, scratch.memberBuf[:0], offsets,
+	)
+	return appendNodeIDs(members, scratch.memberBuf), offsets
+}
+
+func appendNodeIDs(dst []NodeID, ids []uint32) []NodeID {
+	for _, id := range ids {
+		dst = append(dst, NodeID(id))
+	}
+	return dst
 }
 
 func toVGraphPPRConfig(cfg PPRConfig) vgraph.PPRConfig {
@@ -904,19 +995,4 @@ func copySignedResultIntoScratch(raw vgraph.SignedResult, scratch *SignedScratch
 		InternalContradictions: outContradictions[:len(outContradictions):len(outContradictions)],
 		ContradictoryCount:     raw.ContradictoryCount,
 	}, nil
-}
-
-func convertSCCs(raw [][]uint32) [][]NodeID {
-	if len(raw) == 0 {
-		return nil
-	}
-	out := make([][]NodeID, len(raw))
-	for i, comp := range raw {
-		c := make([]NodeID, len(comp))
-		for j, id := range comp {
-			c[j] = NodeID(id)
-		}
-		out[i] = c
-	}
-	return out
 }

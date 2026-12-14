@@ -209,10 +209,10 @@ func TestMmapProtNoneGuardPages(t *testing.T) {
 	if len(gotTrav) == 0 {
 		t.Fatal("TraverseTypedInto under guard pages returned empty")
 	}
-	if path, _, ok := r.ShortestPath(3, 2, DirOut, EdgeFilter{}, nil); !ok || len(path) != 3 {
-		t.Fatalf("ShortestPath(3->2) = (%v, %v), want len 3", path, ok)
+	if path, _, ok := r.ShortestPathInto(3, 2, DirOut, EdgeFilter{}, nil, nil, nil); !ok || len(path) != 3 {
+		t.Fatalf("ShortestPathInto(3->2) = (%v, %v), want len 3", path, ok)
 	}
-	if sccs := r.StronglyConnectedComponents(EdgeFilter{}); len(sccs) != int(n) {
-		t.Fatalf("SCC count = %d, want %d", len(sccs), n)
+	if _, offsets := r.StronglyConnectedComponentsInto(EdgeFilter{}, nil, nil, nil); len(offsets)-1 != int(n) {
+		t.Fatalf("SCC count = %d, want %d", len(offsets)-1, n)
 	}
 }

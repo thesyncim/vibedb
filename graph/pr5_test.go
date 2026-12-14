@@ -109,33 +109,39 @@ func TestPublicGraphPR5Primitives(t *testing.T) {
 	if p, ok := ov.AddedNodeParent(nodeY); !ok || p != nodeX {
 		t.Fatalf("AddedNodeParent(nodeY) = (%d, %v), want (%d, true)", p, ok, nodeX)
 	}
-	if !SubtreeContains(ov, 0, nodeY) {
-		t.Fatal("graph.SubtreeContains(ov, 0, nodeY) = false, want true")
+	if !ov.SubtreeContains(0, nodeY) {
+		t.Fatal("ov.SubtreeContains(0, nodeY) = false, want true")
 	}
 	// P0-1: overlay-added ancestor nodeX must contain explicit child nodeY!
-	if !SubtreeContains(ov, nodeX, nodeY) {
-		t.Fatal("graph.SubtreeContains(ov, nodeX, nodeY) = false, want true")
+	if !ov.SubtreeContains(nodeX, nodeY) {
+		t.Fatal("ov.SubtreeContains(nodeX, nodeY) = false, want true")
 	}
-	if SubtreeContains(ov, nodeY, nodeX) {
-		t.Fatal("graph.SubtreeContains(ov, nodeY, nodeX) = true, want false")
+	if ov.SubtreeContains(nodeY, nodeX) {
+		t.Fatal("ov.SubtreeContains(nodeY, nodeX) = true, want false")
 	}
 	h := NewHandle(ov)
-	if !SubtreeContains(h, 0, nodeY) || !SubtreeContains(h, nodeX, nodeY) {
-		t.Fatal("graph.SubtreeContains(handle(ov)) failed for nested overlay ancestor")
+	if !h.SubtreeContains(0, nodeY) || !h.SubtreeContains(nodeX, nodeY) {
+		t.Fatal("Handle(ov).SubtreeContains failed for nested overlay ancestor")
 	}
-	if !SubtreeContains(NewHandle(h), nodeX, nodeY) {
-		t.Fatal("graph.SubtreeContains(nested handle) = false, want true")
+	nested := NewHandle(h)
+	if !nested.SubtreeContains(nodeX, nodeY) {
+		t.Fatal("nested Handle.SubtreeContains = false, want true")
+	}
+	if a, ok := AnalyzerOf(nested); !ok || a != Analyzer(ov) {
+		t.Fatalf("AnalyzerOf(nested handle) = (%T, %v), want the overlay", a, ok)
 	}
 	// P1-5: nil views / nil handles / typed nils must NEVER panic.
 	var nilHandle *Handle
 	var nilOverlay *DeltaOverlay
 	var nilReader *VGraphReader
-	if SubtreeContains(nil, 0, 0) ||
-		SubtreeContains(nilHandle, 0, 0) ||
-		SubtreeContains(&Handle{}, 0, 0) ||
-		SubtreeContains(NewHandle(nil), 0, 0) ||
-		SubtreeContains(NewHandle(nilOverlay), 0, 0) ||
-		SubtreeContains(NewHandle(nilReader), 0, 0) {
+	if a, ok := AnalyzerOf(nil); ok || a != nil {
+		t.Fatalf("AnalyzerOf(nil) = (%v, %v), want (nil, false)", a, ok)
+	}
+	if nilHandle.SubtreeContains(0, 0) ||
+		(&Handle{}).SubtreeContains(0, 0) ||
+		NewHandle(nil).SubtreeContains(0, 0) ||
+		NewHandle(nilOverlay).SubtreeContains(0, 0) ||
+		NewHandle(nilReader).SubtreeContains(0, 0) {
 		t.Fatal("nil/empty SubtreeContains must return false without panicking")
 	}
 	var is IntersectScratch

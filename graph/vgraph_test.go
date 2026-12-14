@@ -145,7 +145,7 @@ func TestVGraphAndDeltaParityWithMemoryReader(t *testing.T) {
 				t.Fatalf("LookupByHash(%x) mismatch: vr=(%d,%v) mr=(%d,%v)", mm.KeyHash, vID, vOK, mID, mOK)
 			}
 		}
-		if SubtreeContains(mr, 0, id) != vr.SubtreeContains(0, id) {
+		if mr.SubtreeContains(0, id) != vr.SubtreeContains(0, id) {
 			t.Fatalf("SubtreeContains(0, %d) mismatch", id)
 		}
 		for _, f := range []EdgeFilter{
@@ -195,11 +195,11 @@ func TestVGraphAndDeltaParityWithMemoryReader(t *testing.T) {
 	if !slices.Equal(trav, []NodeID{3, 1, 4, 2}) {
 		t.Fatalf("VGraphReader.TraverseTypedInto = %v, want [3 1 4 2]", trav)
 	}
-	if p, cost, ok := vr.ShortestPath(3, 2, DirOut, EdgeFilter{}, nil); !ok || cost != 2 || !slices.Equal(p, []NodeID{3, 4, 2}) {
-		t.Fatalf("ShortestPath(3->2) = (%v, %d, %v)", p, cost, ok)
+	if p, cost, ok := vr.ShortestPathInto(3, 2, DirOut, EdgeFilter{}, nil, nil, nil); !ok || cost != 2 || !slices.Equal(p, []NodeID{3, 4, 2}) {
+		t.Fatalf("ShortestPathInto(3->2) = (%v, %d, %v)", p, cost, ok)
 	}
-	if sccs := vr.StronglyConnectedComponents(EdgeFilter{}); len(sccs) != 5 {
-		t.Fatalf("SCC len = %d, want 5", len(sccs))
+	if _, offsets := vr.StronglyConnectedComponentsInto(EdgeFilter{}, nil, nil, nil); len(offsets)-1 != 5 {
+		t.Fatalf("SCC count = %d, want 5", len(offsets)-1)
 	}
 
 	// Verify DeltaOverlay implements Reader and integrates with Handle.

@@ -1,7 +1,7 @@
 // Package corpus provides VibeDB's public, domain-agnostic embedded facade for
 // multi-signal retrieval (dense HNSW vectors, sparse Block-Max WAND vectors,
 // BM25 full-text TIN, ColBERT MaxSim late-interaction reranking, and discrete
-// date-range indexes) atomically paired with a graph.View inside an immutable,
+// date-range indexes) atomically paired with a graph.Analyzer inside an immutable,
 // lock-free reference-counted Snapshot.
 //
 // Callers build or open a corpus generation in-process with zero TCP and zero

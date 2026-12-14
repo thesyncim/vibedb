@@ -341,6 +341,21 @@ func validatePreOrderRange(startID, endID uint32, treeAt func(uint32) TreeLink, 
 	return nil
 }
 
+// ValidateTreeLinks applies the TreeLink rules Builder enforces at seal time to
+// nodeCount nodes whose links treeAt returns: a strict pre-order forest (each
+// Parent is the nearest enclosing ancestor or InvalidNodeID for a root, and
+// each SubtreeEnd nests within its parent's) plus DocSpanStart/DocSpanCount
+// bounds against a document-ordinal table of docSpanTotal entries (0 means no
+// table, so spans are implicit ordinals capped at MaxImplicitDocSpanCount).
+// Errors wrap ErrInvalidTree. Runs in O(nodeCount) time.
+func ValidateTreeLinks(nodeCount uint32, treeAt func(uint32) TreeLink, docSpanTotal uint64) error {
+	return validatePreOrderRange(0, nodeCount, treeAt, docSpanTotal)
+}
+
+// MaxKeyedNodes is the largest number of nodes with a non-zero KeyHash that one
+// sealed image can index; sealing more fails with ErrTooLarge.
+const MaxKeyedNodes = 1 << 29
+
 func (b *Builder) validate() error {
 	n := uint32(len(b.nodes))
 	docSpanTotal := uint64(len(b.docSpans))

@@ -341,14 +341,19 @@ type View interface {
 	ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool)
 }
 
-// Reader is an owned View whose lifecycle ends when Close is called.
-// Implementations must make Close idempotent (subsequent calls are no-ops).
+// Reader is an owned Analyzer (a View plus the graph algorithms) whose
+// lifecycle ends when Close is called. Implementations must make Close
+// idempotent (subsequent calls are no-ops).
 type Reader interface {
-	View
+	Analyzer
 	io.Closer
 }
 
-// EmptyReader is a zero-allocation Reader representing an empty graph generation.
+// EmptyReader is a zero-allocation Reader representing an empty graph
+// generation. Its algorithms return empty results; TypedWalkInto and
+// SignedComponentsInto still validate their arguments exactly like a
+// VGraphReader with no nodes (against a process-wide zero-node image opened
+// once, on first use).
 type EmptyReader struct {
 	Gen uint64
 }
@@ -430,7 +435,11 @@ func NewHandle(r Reader, onClose ...func() error) *Handle {
 	}
 }
 
-func (h *Handle) effective() View {
+// effective returns the wrapped Reader (EmptyReader when h is nil or empty).
+// It returns Reader rather than a narrower interface so delegating calls
+// dispatch through the stored itab with no interface-to-interface conversion
+// on the hot path.
+func (h *Handle) effective() Reader {
 	if h == nil || h.reader == nil {
 		return EmptyReader{}
 	}

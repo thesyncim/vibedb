@@ -4,9 +4,16 @@ package graph
 
 import (
 	"runtime"
+	"runtime/debug"
 	"testing"
 )
 
+// assertGraphZeroAlloc requires fn to allocate nothing: 0 allocs/op from
+// testing.AllocsPerRun, then a window of runs calls with zero process-wide heap
+// mallocs. The window runs on one P with GC disabled, and is retried up to
+// three times, because the runtime itself occasionally mallocs outside fn (for
+// example when it starts an OS thread); an fn that allocates on any call can
+// never produce a clean window.
 func assertGraphZeroAlloc(t *testing.T, name string, runs int, fn func()) {
 	t.Helper()
 	fn()
@@ -16,15 +23,24 @@ func assertGraphZeroAlloc(t *testing.T, name string, runs int, fn func()) {
 		t.Fatalf("%s allocated %v allocs/op, want 0", name, allocs)
 	}
 
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for range runs {
-		fn()
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+	var delta uint64
+	for range 3 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range runs {
+			fn()
+		}
+		runtime.ReadMemStats(&after)
+		if delta = after.Mallocs - before.Mallocs; delta == 0 {
+			return
+		}
+		runtime.Gosched()
 	}
-	runtime.ReadMemStats(&after)
-	if delta := after.Mallocs - before.Mallocs; delta != 0 {
-		t.Fatalf("%s caused %d total heap mallocs across %d runs, want 0", name, delta, runs)
-	}
+	t.Fatalf("%s caused %d total heap mallocs across %d runs, want 0", name, delta, runs)
 }
 
 func TestVGraphAndDeltaHotPathsZeroAlloc(t *testing.T) {
@@ -495,4 +511,62 @@ func TestGraphEdgePayloadHotPathsZeroAlloc(t *testing.T) {
 		}
 	})
 	_ = sink
+}
+
+func TestAnalyzerShortestPathAndComponentsZeroAlloc(t *testing.T) {
+	f := buildAnalyzerFixture(t, 3, 500, 2000)
+	n := f.sealed.NodeCount()
+	weight := func(e Edge) uint64 { return uint64(e.Condition) }
+	filter := EdgeFilter{MinConfidence: 30}
+	pathBuf := make([]NodeID, 0, 1024)
+	members := make([]NodeID, 0, n)
+	offsets := make([]uint32, 0, n+1)
+
+	for _, g := range []struct {
+		name string
+		a    Analyzer
+	}{
+		{"VGraphReader", f.sealed},
+		{"DeltaOverlay", f.overlay},
+		{"MemoryReader", f.memory},
+		{"Handle(DeltaOverlay)", NewHandle(f.overlay)},
+	} {
+		var sp ShortestPathScratch
+		sp.Prepare(n)
+		var cs ComponentScratch
+		cs.Prepare(n)
+
+		var dst NodeID
+		for d := NodeID(n - 1); d > 0; d-- {
+			if p, _, ok := g.a.ShortestPathInto(0, d, DirBoth, filter, weight, &sp, pathBuf[:0]); ok && len(p) >= 4 {
+				dst = d
+				break
+			}
+		}
+		if dst == 0 {
+			t.Fatalf("%s: no reachable target with a 3+ hop path", g.name)
+		}
+		for _, dir := range []Direction{DirOut, DirBoth} {
+			assertGraphZeroAlloc(t, g.name+".ShortestPathInto(BFS)", 200, func() {
+				pathBuf, _, _ = g.a.ShortestPathInto(0, dst, dir, filter, nil, &sp, pathBuf[:0])
+			})
+			assertGraphZeroAlloc(t, g.name+".ShortestPathInto(Dijkstra)", 200, func() {
+				pathBuf, _, _ = g.a.ShortestPathInto(0, dst, dir, filter, weight, &sp, pathBuf[:0])
+			})
+		}
+		for _, ef := range []EdgeFilter{{}, filter} {
+			assertGraphZeroAlloc(t, g.name+".StronglyConnectedComponentsInto", 50, func() {
+				members, offsets = g.a.StronglyConnectedComponentsInto(ef, &cs, members[:0], offsets[:0])
+				if len(members) != int(n) {
+					panic("scc lost nodes")
+				}
+			})
+			assertGraphZeroAlloc(t, g.name+".WeaklyConnectedComponentsInto", 50, func() {
+				members, offsets = g.a.WeaklyConnectedComponentsInto(ef, &cs, members[:0], offsets[:0])
+				if len(members) != int(n) {
+					panic("wcc lost nodes")
+				}
+			})
+		}
+	}
 }

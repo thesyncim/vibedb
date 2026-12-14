@@ -2384,29 +2384,53 @@ func (d *DeltaOverlay) TraverseTypedInto(
 	return traverseTypedInto(d.base, d, seeds, maxHops, dir, filter, scratch, dst)
 }
 
-// ShortestPath computes deterministic shortest path over base + overlay.
-// Allocates bounded O(N) traversal scratch (outside the hot-path 0 B/op contract).
-func (d *DeltaOverlay) ShortestPath(
+// ShortestPathInto runs Reader.ShortestPathInto over base + overlay live edges
+// with the same cost model, tie-break rule, and allocation contract. Because
+// the tie-break depends only on the logical edge set, the result equals that
+// of a sealed graph holding the same live edges.
+func (d *DeltaOverlay) ShortestPathInto(
 	src, dst uint32,
 	dir Direction,
 	filter EdgeFilter,
 	weightFn func(CSREdge) uint64,
+	scratch *ShortestPathScratch,
+	path []uint32,
 ) ([]uint32, uint64, bool) {
 	if !d.Pin() {
-		return nil, 0, false
+		return path, 0, false
 	}
 	defer d.Unpin()
-	return shortestPath(d.base, d, src, dst, dir, filter, weightFn)
+	return shortestPathInto(d.base, d, src, dst, dir, filter, weightFn, scratch, path)
 }
 
-// StronglyConnectedComponents computes Tarjan SCCs over base + overlay.
-// Allocates bounded O(N) traversal scratch (outside the hot-path 0 B/op contract).
-func (d *DeltaOverlay) StronglyConnectedComponents(filter EdgeFilter) [][]uint32 {
+// StronglyConnectedComponentsInto runs Reader.StronglyConnectedComponentsInto
+// over base + overlay live edges (sealed edges in CSR order minus tombstones,
+// then overlay-added edges), filtering inline without copying adjacency.
+func (d *DeltaOverlay) StronglyConnectedComponentsInto(
+	filter EdgeFilter,
+	scratch *ComponentScratch,
+	members, offsets []uint32,
+) ([]uint32, []uint32) {
 	if !d.Pin() {
-		return nil
+		return members, append(offsets, 0)
 	}
 	defer d.Unpin()
-	return stronglyConnectedComponents(d.base, d, filter)
+	return stronglyConnectedComponentsInto(d.base, d, filter, scratch, members, offsets)
+}
+
+// WeaklyConnectedComponentsInto runs Reader.WeaklyConnectedComponentsInto over
+// base + overlay live edges; the canonical output is independent of adjacency
+// order.
+func (d *DeltaOverlay) WeaklyConnectedComponentsInto(
+	filter EdgeFilter,
+	scratch *ComponentScratch,
+	members, offsets []uint32,
+) ([]uint32, []uint32) {
+	if !d.Pin() {
+		return members, append(offsets, 0)
+	}
+	defer d.Unpin()
+	return weaklyConnectedComponentsInto(d.base, d, filter, scratch, members, offsets)
 }
 
 // Closed reports whether Close has been initiated on d.

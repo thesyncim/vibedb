@@ -3,10 +3,18 @@
 package vgraph
 
 import (
+	"math/rand/v2"
 	"runtime"
+	"runtime/debug"
 	"testing"
 )
 
+// assertZeroAllocsAndMallocs requires fn to allocate nothing: 0 allocs/op
+// from testing.AllocsPerRun, then a window of runs calls with zero
+// process-wide heap mallocs. The window runs on one P with GC disabled, and is
+// retried up to three times, because the runtime itself occasionally mallocs
+// outside fn (for example when it starts an OS thread); an fn that allocates
+// on any call can never produce a clean window.
 func assertZeroAllocsAndMallocs(t *testing.T, name string, runs int, fn func()) {
 	t.Helper()
 	// Warm up once before measuring.
@@ -17,15 +25,24 @@ func assertZeroAllocsAndMallocs(t *testing.T, name string, runs int, fn func()) 
 		t.Fatalf("%s allocated %v allocs/op, want 0", name, allocs)
 	}
 
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for range runs {
-		fn()
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+	prevGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGC)
+	var delta uint64
+	for range 3 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range runs {
+			fn()
+		}
+		runtime.ReadMemStats(&after)
+		if delta = after.Mallocs - before.Mallocs; delta == 0 {
+			return
+		}
+		runtime.Gosched()
 	}
-	runtime.ReadMemStats(&after)
-	if delta := after.Mallocs - before.Mallocs; delta != 0 {
-		t.Fatalf("%s caused %d total heap mallocs across %d runs, want 0", name, delta, runs)
-	}
+	t.Fatalf("%s caused %d total heap mallocs across %d runs, want 0", name, delta, runs)
 }
 
 func TestSealedAndDeltaHotPathsZeroAlloc(t *testing.T) {
@@ -653,4 +670,73 @@ func TestEdgePayloadHotPathsZeroAlloc(t *testing.T) {
 		}
 	})
 	_ = sinkByte
+}
+
+func TestShortestPathAndComponentsZeroAlloc(t *testing.T) {
+	rng := rand.New(rand.NewPCG(42, 7))
+	r := randomAlgoReader(t, rng, 600, 2400)
+	delta := randomAlgoOverlay(t, rng, r)
+
+	weight := func(e CSREdge) uint64 { return uint64(e.Cond) }
+	filter := EdgeFilter{MinConfidence: 30}
+	pathBuf := make([]uint32, 0, 1024)
+	members := make([]uint32, 0, delta.NodeCount())
+	offsets := make([]uint32, 0, delta.NodeCount()+1)
+
+	for _, g := range []struct {
+		name string
+		sp   func(src, dst uint32, dir Direction, w func(CSREdge) uint64, s *ShortestPathScratch, path []uint32) ([]uint32, uint64, bool)
+		scc  func(EdgeFilter, *ComponentScratch, []uint32, []uint32) ([]uint32, []uint32)
+		wcc  func(EdgeFilter, *ComponentScratch, []uint32, []uint32) ([]uint32, []uint32)
+		n    uint32
+	}{
+		{"Reader", func(src, dst uint32, dir Direction, w func(CSREdge) uint64, s *ShortestPathScratch, path []uint32) ([]uint32, uint64, bool) {
+			return r.ShortestPathInto(src, dst, dir, filter, w, s, path)
+		}, r.StronglyConnectedComponentsInto, r.WeaklyConnectedComponentsInto, r.NodeCount()},
+		{"DeltaOverlay", func(src, dst uint32, dir Direction, w func(CSREdge) uint64, s *ShortestPathScratch, path []uint32) ([]uint32, uint64, bool) {
+			return delta.ShortestPathInto(src, dst, dir, filter, w, s, path)
+		}, delta.StronglyConnectedComponentsInto, delta.WeaklyConnectedComponentsInto, delta.NodeCount()},
+	} {
+		var sp ShortestPathScratch
+		sp.Prepare(g.n)
+		var cs ComponentScratch
+		cs.Prepare(g.n)
+
+		// Pick a far reachable target so both search frontiers do real work.
+		var dst uint32
+		for d := g.n - 1; d > 0; d-- {
+			if p, _, ok := g.sp(0, d, DirBoth, weight, &sp, pathBuf[:0]); ok && len(p) >= 4 {
+				dst = d
+				break
+			}
+		}
+		if dst == 0 {
+			t.Fatalf("%s: no reachable target with a 3+ hop path", g.name)
+		}
+		for _, dir := range []Direction{DirOut, DirBoth} {
+			assertZeroAllocsAndMallocs(t, g.name+".ShortestPathInto(BFS)", 200, func() {
+				pathBuf, _, _ = g.sp(0, dst, dir, nil, &sp, pathBuf[:0])
+			})
+			assertZeroAllocsAndMallocs(t, g.name+".ShortestPathInto(Dijkstra)", 200, func() {
+				pathBuf, _, _ = g.sp(0, dst, dir, weight, &sp, pathBuf[:0])
+			})
+		}
+		if p, _, ok := g.sp(0, dst, DirBoth, weight, &sp, pathBuf[:0]); !ok || len(p) < 2 {
+			t.Fatalf("%s: measured path vanished", g.name)
+		}
+		for _, f := range []EdgeFilter{{}, filter} {
+			assertZeroAllocsAndMallocs(t, g.name+".StronglyConnectedComponentsInto", 50, func() {
+				members, offsets = g.scc(f, &cs, members[:0], offsets[:0])
+				if len(members) != int(g.n) {
+					panic("scc lost nodes")
+				}
+			})
+			assertZeroAllocsAndMallocs(t, g.name+".WeaklyConnectedComponentsInto", 50, func() {
+				members, offsets = g.wcc(f, &cs, members[:0], offsets[:0])
+				if len(members) != int(g.n) {
+					panic("wcc lost nodes")
+				}
+			})
+		}
+	}
 }
