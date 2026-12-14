@@ -50,6 +50,11 @@ type BuilderConfig struct {
 	// QuantKind selects the Section 4 vector encoding (QuantNone, QuantFloat32,
 	// or QuantSQ8).
 	QuantKind QuantKind
+	// ExplicitOrdinals makes every DeltaDocInput.GlobalOrdinal literal,
+	// including 0, instead of treating 0 as "auto-assign". Segment rewriters
+	// (compaction and rebase) set it so a document that already owns global
+	// ordinal 0 keeps it.
+	ExplicitOrdinals bool
 }
 
 // Validate checks that c defines a valid VDELTA01 builder configuration.
@@ -58,6 +63,15 @@ func (c BuilderConfig) Validate() error {
 		return err
 	}
 	return validateVectorConfig(c.VectorDim, c.QuantKind, ErrInvalidConfig)
+}
+
+// SQ8Vector is an already-quantized QuantSQ8 vector: VectorDim unsigned 8-bit
+// codes plus the per-vector affine parameters that reconstruct coordinate j as
+// float32(float64(MinVal) + float64(Scale)*float64(Codes[j])).
+type SQ8Vector struct {
+	Codes  []byte
+	MinVal float32
+	Scale  float32
 }
 
 // TermFreq pairs a non-empty valid UTF-8 term with its term frequency (>= 1)
@@ -95,6 +109,15 @@ type DeltaDocInput struct {
 	// len(Vector) must be either 0 (no vector; VectorIndex == -1) or exact
 	// VectorDim with all finite coordinates (no NaN or Inf).
 	Vector []float32
+	// SQ8 optionally supplies an already-quantized vector that is stored
+	// verbatim (codes and affine parameters byte for byte) instead of being
+	// quantized from Vector. Valid only when QuantKind == QuantSQ8 and Vector
+	// is empty; len(SQ8.Codes) must equal VectorDim. Re-quantizing a
+	// dequantized vector does not reproduce its codes, so segment rewriters use
+	// this field to carry vector codes across a rewrite unchanged. The
+	// segment-level global summary parameters are then derived from the
+	// supplied affine parameters.
+	SQ8 *SQ8Vector
 }
 
 // DeltaSummary reports exact metadata and manifest-compatible digests for a
@@ -283,7 +306,13 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 	localOrd := uint32(len(b.docs))
 	var globalOrd uint32
 	var nextMode uint8
-	if doc.GlobalOrdinal == 0 {
+	if b.cfg.ExplicitOrdinals {
+		if b.cfg.MinOrdinal > 0 && doc.GlobalOrdinal < b.cfg.MinOrdinal {
+			return fmt.Errorf("%w: global ordinal %d < configured min ordinal %d", ErrInvalidInput, doc.GlobalOrdinal, b.cfg.MinOrdinal)
+		}
+		globalOrd = doc.GlobalOrdinal
+		nextMode = ordinalModeExplicit
+	} else if doc.GlobalOrdinal == 0 {
 		if b.ordinalMode == ordinalModeExplicit {
 			return fmt.Errorf("%w: cannot mix auto-assigned (0) and explicit global ordinals within one delta", ErrInvalidInput)
 		}
@@ -330,7 +359,34 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 		sq8RawMin float64
 		sq8RawMax float64
 	)
-	if b.cfg.QuantKind == QuantNone {
+	if doc.SQ8 != nil {
+		if hasVec {
+			return fmt.Errorf("%w: both Vector and SQ8 provided", ErrInvalidInput)
+		}
+		if b.cfg.QuantKind != QuantSQ8 {
+			return fmt.Errorf("%w: %w: SQ8 codes provided when QuantKind is %s", ErrInvalidInput, ErrVectorDimMismatch, b.cfg.QuantKind)
+		}
+		if len(doc.SQ8.Codes) != int(b.cfg.VectorDim) {
+			return fmt.Errorf("%w: %w: got %d SQ8 codes, want %d", ErrInvalidInput, ErrVectorDimMismatch, len(doc.SQ8.Codes), b.cfg.VectorDim)
+		}
+		if len(b.vecToLocal) >= math.MaxInt32 {
+			return fmt.Errorf("%w: vector count exceeds int32", ErrTooLarge)
+		}
+		minVal, scale := doc.SQ8.MinVal, doc.SQ8.Scale
+		upper := float64(minVal) + float64(scale)*255.0
+		if !isFiniteFloat32(minVal) || !isFiniteFloat32(scale) || scale < 0 ||
+			isNegZeroFloat32(minVal) || isNegZeroFloat32(scale) || !isFiniteFloat32(float32(upper)) {
+			return fmt.Errorf("%w: %w: invalid SQ8 affine parameters (min=%v scale=%v)", ErrInvalidInput, ErrNonFiniteFloat, minVal, scale)
+		}
+		if scale == 0 && !isAllZero(doc.SQ8.Codes) {
+			return fmt.Errorf("%w: SQ8 codes must be all zero when scale is zero", ErrInvalidInput)
+		}
+		hasVec = true
+		sq8Codes = slices.Clone(doc.SQ8.Codes)
+		sq8Meta = builderSQ8Meta{minVal: minVal, scale: scale}
+		sq8RawMin = float64(minVal)
+		sq8RawMax = upper
+	} else if b.cfg.QuantKind == QuantNone {
 		if hasVec {
 			return fmt.Errorf("%w: %w: vector provided when QuantKind is QuantNone", ErrInvalidInput, ErrVectorDimMismatch)
 		}
