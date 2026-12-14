@@ -141,6 +141,10 @@ var (
 	_ [unsafe.Offsetof(PayloadHeader{}.Reserved1) - 432]byte
 	_ [payloadHeaderCRC32COff - unsafe.Offsetof(PayloadHeader{}.PayloadHeaderCRC32C)]byte
 	_ [unsafe.Offsetof(PayloadHeader{}.PayloadHeaderCRC32C) - payloadHeaderCRC32COff]byte
+
+	// 64-bit atomic lifetime fields must be 8-byte aligned on 32-bit (386) targets.
+	_ [0 - (unsafe.Offsetof(Reader{}.pinState) % 8)]byte
+	_ [0 - (unsafe.Offsetof(DeltaOverlay{}.pinState) % 8)]byte
 )
 
 var hostLittleEndian = func() bool {

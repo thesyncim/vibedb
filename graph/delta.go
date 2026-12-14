@@ -486,38 +486,20 @@ func (d *DeltaOverlay) PayloadWidth(edgeType EdgeType) uint8 {
 	return d.inner.PayloadWidth(uint8(edgeType))
 }
 
-// OutEdgePayload returns a zero-copy 3-index (cap == len == width) read-only
-// slice of the payload attached to sealed base outgoing CSR edge edgeIdx, or
-// (nil, false) if closed, tombstoned, out of range, or width == 0.
-func (d *DeltaOverlay) OutEdgePayload(edgeIdx uint32) ([]byte, bool) {
-	if d == nil || d.inner == nil {
-		return nil, false
-	}
-	return d.inner.OutEdgePayload(edgeIdx)
-}
-
 // OutEdgePayloadCopy copies the fixed-width payload of sealed base outgoing CSR
-// edge edgeIdx into dst[:width] while pinned and returns true. Zero allocations.
-func (d *DeltaOverlay) OutEdgePayloadCopy(edgeIdx uint32, dst []byte) bool {
+// edge edgeIdx into dst[:width] while pinned and returns true. Copied bytes
+// remain safely valid after Close. Zero allocations.
+func (d *DeltaOverlay) OutEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
 	if d == nil || d.inner == nil {
 		return false
 	}
 	return d.inner.OutEdgePayloadCopy(edgeIdx, dst)
 }
 
-// InEdgePayload returns a zero-copy 3-index (cap == len == width) read-only
-// slice of the payload attached to sealed base incoming CSR edge edgeIdx, or
-// (nil, false) if closed, tombstoned, out of range, or width == 0.
-func (d *DeltaOverlay) InEdgePayload(edgeIdx uint32) ([]byte, bool) {
-	if d == nil || d.inner == nil {
-		return nil, false
-	}
-	return d.inner.InEdgePayload(edgeIdx)
-}
-
 // InEdgePayloadCopy copies the fixed-width payload of sealed base incoming CSR
-// edge edgeIdx into dst[:width] while pinned and returns true. Zero allocations.
-func (d *DeltaOverlay) InEdgePayloadCopy(edgeIdx uint32, dst []byte) bool {
+// edge edgeIdx into dst[:width] while pinned and returns true. Copied bytes
+// remain safely valid after Close. Zero allocations.
+func (d *DeltaOverlay) InEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
 	if d == nil || d.inner == nil {
 		return false
 	}
@@ -534,12 +516,12 @@ func forEachGraphAddedWithPayload(
 	if len(added) == 0 {
 		return
 	}
-	filterType := !mask.IsZero()
+	allTypes := mask.IsAll()
 	filterDay := asOf != UnknownDay
 	asOfRaw := int32(asOf)
 	for i := range added {
 		e := added[i]
-		if filterType && !mask.Has(EdgeType(e.Type)) {
+		if !allTypes && !mask.Has(EdgeType(e.Type)) {
 			continue
 		}
 		if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
@@ -557,13 +539,14 @@ func forEachGraphAddedWithPayload(
 
 // ForEachOutWithPayload implements View with zero allocations under a single
 // lock-free pin. Unmodified nodes execute on the sealed base fast path.
+// Empty masks fail closed and visit zero edges.
 func (d *DeltaOverlay) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
-	if d == nil || d.inner == nil || fn == nil || !d.inner.Pin() {
+	if d == nil || d.inner == nil || fn == nil || mask.IsZero() || !d.inner.Pin() {
 		return
 	}
 	defer d.inner.Unpin()
 	uid := uint32(node)
-	filterType := !mask.IsZero()
+	allTypes := mask.IsAll()
 	filterDay := asOf != UnknownDay
 	asOfRaw := int32(asOf)
 	base := d.inner.Base()
@@ -576,7 +559,7 @@ func (d *DeltaOverlay) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asO
 				continue
 			}
 			e := raw[i]
-			if filterType && !mask.Has(EdgeType(e.Type)) {
+			if !allTypes && !mask.Has(EdgeType(e.Type)) {
 				continue
 			}
 			if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
@@ -595,13 +578,14 @@ func (d *DeltaOverlay) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asO
 
 // ForEachInWithPayload implements View with zero allocations under a single
 // lock-free pin. Unmodified nodes execute on the sealed base fast path.
+// Empty masks fail closed and visit zero edges.
 func (d *DeltaOverlay) ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
-	if d == nil || d.inner == nil || fn == nil || !d.inner.Pin() {
+	if d == nil || d.inner == nil || fn == nil || mask.IsZero() || !d.inner.Pin() {
 		return
 	}
 	defer d.inner.Unpin()
 	uid := uint32(node)
-	filterType := !mask.IsZero()
+	allTypes := mask.IsAll()
 	filterDay := asOf != UnknownDay
 	asOfRaw := int32(asOf)
 	base := d.inner.Base()
@@ -614,7 +598,7 @@ func (d *DeltaOverlay) ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf
 				continue
 			}
 			e := raw[i]
-			if filterType && !mask.Has(EdgeType(e.Type)) {
+			if !allTypes && !mask.Has(EdgeType(e.Type)) {
 				continue
 			}
 			if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {

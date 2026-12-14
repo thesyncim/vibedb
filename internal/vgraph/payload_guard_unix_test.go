@@ -75,31 +75,37 @@ func TestMmapProtNoneGuardPagesV2Payloads(t *testing.T) {
 
 	// Exercise all edge indices and append safety on returned 3-index views.
 	var cbuf [MaxEdgePayloadWidth]byte
-	for idx := uint32(0); idx < uint32(r.EdgeCount()); idx++ {
-		if p, ok := r.OutEdgePayload(idx); ok {
-			assertCapEqLen("OutEdgePayload", len(p), cap(p))
+	if !r.Pin() {
+		t.Fatal("r.Pin failed")
+	}
+	for idx := uint64(0); idx < r.EdgeCount(); idx++ {
+		if p, ok := r.RawOutEdgePayload(idx); ok {
+			assertCapEqLen("RawOutEdgePayload", len(p), cap(p))
 			_ = append(p, 0xff)
 			if !r.OutEdgePayloadCopy(idx, cbuf[:]) {
+				r.Unpin()
 				t.Fatalf("OutEdgePayloadCopy(%d) failed", idx)
 			}
 		}
-		if p, ok := r.InEdgePayload(idx); ok {
-			assertCapEqLen("InEdgePayload", len(p), cap(p))
+		if p, ok := r.RawInEdgePayload(idx); ok {
+			assertCapEqLen("RawInEdgePayload", len(p), cap(p))
 			_ = append(p, 0xff)
 			if !r.InEdgePayloadCopy(idx, cbuf[:]) {
+				r.Unpin()
 				t.Fatalf("InEdgePayloadCopy(%d) failed", idx)
 			}
 		}
 	}
+	r.Unpin()
 	for id := uint32(0); id < r.NodeCount(); id++ {
-		r.ForEachOutWithPayload(id, EdgeTypeMask{}, UnknownDay, func(e CSREdge, p []byte) bool {
+		r.ForEachOutWithPayload(id, AllEdgeTypesMask(), UnknownDay, func(e CSREdge, p []byte) bool {
 			if p != nil {
 				assertCapEqLen("ForEachOutWithPayload", len(p), cap(p))
 				_ = append(p, 0xaa)
 			}
 			return true
 		})
-		r.ForEachInWithPayload(id, EdgeTypeMask{}, UnknownDay, func(e CSREdge, p []byte) bool {
+		r.ForEachInWithPayload(id, AllEdgeTypesMask(), UnknownDay, func(e CSREdge, p []byte) bool {
 			if p != nil {
 				assertCapEqLen("ForEachInWithPayload", len(p), cap(p))
 				_ = append(p, 0xbb)
@@ -113,7 +119,7 @@ func TestMmapProtNoneGuardPagesV2Payloads(t *testing.T) {
 	memBase, memEnd := sliceAddrRange(mem)
 	var sink byte
 	faultErr := withFaultGuard(memBase, memEnd, func() error {
-		r.ForEachOutWithPayload(0, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, _ []byte) bool {
+		r.ForEachOutWithPayload(0, AllEdgeTypesMask(), UnknownDay, func(_ CSREdge, _ []byte) bool {
 			sink = mem[0] // trigger PROT_NONE fault while Reader pin is active
 			return true
 		})
@@ -139,7 +145,7 @@ func TestMmapProtNoneGuardPagesV2Payloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	faultErr = withFaultGuard(memBase, memEnd, func() error {
-		ov.ForEachOutWithPayload(0, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, _ []byte) bool {
+		ov.ForEachOutWithPayload(0, AllEdgeTypesMask(), UnknownDay, func(_ CSREdge, _ []byte) bool {
 			sink = mem[pageSize+len(raw)] // trigger trailing PROT_NONE fault while overlay pin is active
 			return true
 		})

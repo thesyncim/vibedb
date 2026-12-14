@@ -117,11 +117,18 @@ const (
 )
 
 // EdgeTypeMask is a 256-bit bitmask over all possible uint8 edge types [0, 255].
-// The zero value matches all edge types; use EdgeTypeMaskOf or With to match a
-// specific subset without heap allocations.
+// The zero value (and EdgeTypeMaskOf() with no arguments) matches ZERO edge
+// types (fail-closed); use AllEdgeTypesMask() to match every edge type, or
+// EdgeTypeMaskOf / With to select specific types without heap allocations.
 type EdgeTypeMask [4]uint64
 
+// AllEdgeTypesMask returns an EdgeTypeMask with all 256 edge-type bits set.
+func AllEdgeTypesMask() EdgeTypeMask {
+	return EdgeTypeMask{math.MaxUint64, math.MaxUint64, math.MaxUint64, math.MaxUint64}
+}
+
 // EdgeTypeMaskOf builds an EdgeTypeMask selecting the provided edge types.
+// Calling EdgeTypeMaskOf() with no arguments returns the empty (match-none) mask.
 func EdgeTypeMaskOf(types ...uint8) EdgeTypeMask {
 	var m EdgeTypeMask
 	for _, t := range types {
@@ -130,9 +137,14 @@ func EdgeTypeMaskOf(types ...uint8) EdgeTypeMask {
 	return m
 }
 
-// IsZero reports whether m imposes no edge-type filter (matching all types).
+// IsZero reports whether m has no edge-type bits set (matches zero edge types).
 func (m EdgeTypeMask) IsZero() bool {
 	return (m[0] | m[1] | m[2] | m[3]) == 0
+}
+
+// IsAll reports whether all 256 edge-type bits are set in m.
+func (m EdgeTypeMask) IsAll() bool {
+	return (m[0] & m[1] & m[2] & m[3]) == math.MaxUint64
 }
 
 // With returns a copy of m with edge type t enabled.
@@ -147,14 +159,15 @@ func (m EdgeTypeMask) Without(t uint8) EdgeTypeMask {
 	return m
 }
 
-// Has reports whether bit t is explicitly set in m.
+// Has reports whether bit t is set in m.
 func (m EdgeTypeMask) Has(t uint8) bool {
 	return (m[t>>6] & (uint64(1) << (t & 63))) != 0
 }
 
-// Matches reports whether edge type t passes m (true when m is zero or Has(t)).
+// Matches reports whether edge type t passes m (equivalent to Has(t); empty
+// masks fail closed and match no edge types).
 func (m EdgeTypeMask) Matches(t uint8) bool {
-	return m.IsZero() || m.Has(t)
+	return m.Has(t)
 }
 
 // PayloadRankBlock is the exact 16-byte rank directory entry covering 64

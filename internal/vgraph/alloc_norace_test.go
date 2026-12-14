@@ -496,12 +496,17 @@ func TestEdgePayloadHotPathsZeroAlloc(t *testing.T) {
 			panic("width mismatch")
 		}
 	})
-	assertZeroAllocsAndMallocs(t, "Reader.OutEdgePayload", 200, func() {
-		p, ok := r.OutEdgePayload(0)
+	assertZeroAllocsAndMallocs(t, "Reader.RawOutEdgePayload(pinned)", 200, func() {
+		if !r.Pin() {
+			panic("pin")
+		}
+		p, ok := r.RawOutEdgePayload(0)
 		if !ok || len(p) != 8 {
+			r.Unpin()
 			panic("out payload")
 		}
 		sinkByte ^= p[0]
+		r.Unpin()
 	})
 	assertZeroAllocsAndMallocs(t, "Reader.OutEdgePayloadCopy", 200, func() {
 		if !r.OutEdgePayloadCopy(1, dstBuf[:]) {
@@ -509,12 +514,17 @@ func TestEdgePayloadHotPathsZeroAlloc(t *testing.T) {
 		}
 		sinkByte ^= dstBuf[0]
 	})
-	assertZeroAllocsAndMallocs(t, "Reader.InEdgePayload", 200, func() {
-		p, ok := r.InEdgePayload(0)
+	assertZeroAllocsAndMallocs(t, "Reader.RawInEdgePayload(pinned)", 200, func() {
+		if !r.Pin() {
+			panic("pin")
+		}
+		p, ok := r.RawInEdgePayload(0)
 		if !ok || len(p) != 8 {
+			r.Unpin()
 			panic("in payload")
 		}
 		sinkByte ^= p[0]
+		r.Unpin()
 	})
 	assertZeroAllocsAndMallocs(t, "Reader.InEdgePayloadCopy", 200, func() {
 		if !r.InEdgePayloadCopy(1, dstBuf[:]) {
@@ -554,12 +564,17 @@ func TestEdgePayloadHotPathsZeroAlloc(t *testing.T) {
 			panic("delta width")
 		}
 	})
-	assertZeroAllocsAndMallocs(t, "DeltaOverlay.OutEdgePayload", 200, func() {
-		p, ok := delta.OutEdgePayload(0)
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.RawOutEdgePayload(pinned)", 200, func() {
+		if !delta.Pin() {
+			panic("delta pin")
+		}
+		p, ok := delta.RawOutEdgePayload(0)
 		if !ok || len(p) != 8 {
+			delta.Unpin()
 			panic("delta out payload")
 		}
 		sinkByte ^= p[0]
+		delta.Unpin()
 	})
 	assertZeroAllocsAndMallocs(t, "DeltaOverlay.OutEdgePayloadCopy", 200, func() {
 		if !delta.OutEdgePayloadCopy(1, dstBuf[:]) {
@@ -567,12 +582,17 @@ func TestEdgePayloadHotPathsZeroAlloc(t *testing.T) {
 		}
 		sinkByte ^= dstBuf[0]
 	})
-	assertZeroAllocsAndMallocs(t, "DeltaOverlay.InEdgePayload", 200, func() {
-		p, ok := delta.InEdgePayload(0)
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.RawInEdgePayload(pinned)", 200, func() {
+		if !delta.Pin() {
+			panic("delta pin")
+		}
+		p, ok := delta.RawInEdgePayload(0)
 		if !ok || len(p) != 8 {
+			delta.Unpin()
 			panic("delta in payload")
 		}
 		sinkByte ^= p[0]
+		delta.Unpin()
 	})
 	assertZeroAllocsAndMallocs(t, "DeltaOverlay.InEdgePayloadCopy", 200, func() {
 		if !delta.InEdgePayloadCopy(1, dstBuf[:]) {

@@ -751,10 +751,11 @@ func FuzzOpenBytes(f *testing.F) {
 			_ = r.DocOrdsInto(0, nil)
 			_ = r.SubtreeContains(0, n-1)
 			_ = r.PayloadWidth(0)
-			_, _ = r.OutEdgePayload(0)
-			_, _ = r.InEdgePayload(0)
-			r.ForEachOutWithPayload(0, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, _ []byte) bool { return false })
-			r.ForEachInWithPayload(0, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, _ []byte) bool { return false })
+			var pBuf [MaxEdgePayloadWidth]byte
+			_ = r.OutEdgePayloadCopy(0, pBuf[:])
+			_ = r.InEdgePayloadCopy(0, pBuf[:])
+			r.ForEachOutWithPayload(0, AllEdgeTypesMask(), UnknownDay, func(_ CSREdge, _ []byte) bool { return false })
+			r.ForEachInWithPayload(0, AllEdgeTypesMask(), UnknownDay, func(_ CSREdge, _ []byte) bool { return false })
 			var is IntersectScratch
 			_ = r.SubtreeUnionIntersectInto(0, 0, EdgeFilter{}, &is, nil)
 			var ps PPRScratch

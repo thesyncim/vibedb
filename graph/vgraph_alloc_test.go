@@ -378,21 +378,19 @@ func TestGraphEdgePayloadHotPathsZeroAlloc(t *testing.T) {
 		if vr.PayloadWidth(128) != 32 {
 			panic("width")
 		}
-		p, ok := vr.OutEdgePayload(0)
-		if !ok || len(p) != 8 {
-			panic("out")
+		if !vr.OutEdgePayloadCopy(0, dstBuf[:]) {
+			panic("out copy 0")
 		}
-		sink ^= p[0]
+		sink ^= dstBuf[0]
 		if !vr.OutEdgePayloadCopy(1, dstBuf[:]) {
-			panic("out copy")
+			panic("out copy 1")
 		}
-		p2, ok := vr.InEdgePayload(0)
-		if !ok || len(p2) != 8 {
-			panic("in")
+		if !vr.InEdgePayloadCopy(0, dstBuf[:]) {
+			panic("in copy 0")
 		}
-		sink ^= p2[0]
+		sink ^= dstBuf[0]
 		if !vr.InEdgePayloadCopy(1, dstBuf[:]) {
-			panic("in copy")
+			panic("in copy 1")
 		}
 		cnt := 0
 		vr.ForEachOutWithPayload(0, mask, 20, func(_ Edge, pay []byte) bool {
@@ -418,19 +416,18 @@ func TestGraphEdgePayloadHotPathsZeroAlloc(t *testing.T) {
 		if ov.PayloadWidth(1) != 8 {
 			panic("delta width")
 		}
-		p, ok := ov.OutEdgePayload(0)
-		if !ok || len(p) != 8 {
-			panic("delta out")
+		if !ov.OutEdgePayloadCopy(0, dstBuf[:]) {
+			panic("delta out copy 0")
 		}
-		sink ^= p[0]
+		sink ^= dstBuf[0]
 		if !ov.OutEdgePayloadCopy(1, dstBuf[:]) {
-			panic("delta out copy")
+			panic("delta out copy 1")
 		}
-		if _, ok := ov.InEdgePayload(0); !ok {
-			panic("delta in")
+		if !ov.InEdgePayloadCopy(0, dstBuf[:]) {
+			panic("delta in copy 0")
 		}
 		if !ov.InEdgePayloadCopy(1, dstBuf[:]) {
-			panic("delta in copy")
+			panic("delta in copy 1")
 		}
 		cnt := 0
 		ov.ForEachOutWithPayload(0, mask, 20, func(_ Edge, pay []byte) bool {
@@ -459,7 +456,7 @@ func TestGraphEdgePayloadHotPathsZeroAlloc(t *testing.T) {
 		}
 	})
 
-	assertGraphZeroAlloc(t, "MemoryReader+Handle.ForEachWithPayload", 200, func() {
+	assertGraphZeroAlloc(t, "MemoryReader.ForEachWithPayload", 200, func() {
 		cnt := 0
 		mr.ForEachOutWithPayload(0, mask, 20, func(_ Edge, pay []byte) bool {
 			cnt++
@@ -468,15 +465,33 @@ func TestGraphEdgePayloadHotPathsZeroAlloc(t *testing.T) {
 			}
 			return true
 		})
-		h.ForEachOutWithPayload(0, mask, 20, func(_ Edge, pay []byte) bool {
+		mr.ForEachInWithPayload(1, mask, 20, func(_ Edge, pay []byte) bool {
 			cnt++
 			if len(pay) > 0 {
 				sink ^= pay[0]
 			}
 			return true
 		})
-		if cnt != 3 {
-			panic("mem/handle count")
+		if cnt != 2 {
+			panic("mem count")
+		}
+	})
+
+	// Reusable callback across Handle's interface-delegated View dispatch allocates 0 B/op.
+	var handleCnt int
+	handleCB := func(_ Edge, pay []byte) bool {
+		handleCnt++
+		if len(pay) > 0 {
+			sink ^= pay[0]
+		}
+		return true
+	}
+	assertGraphZeroAlloc(t, "Handle.ForEachWithPayload", 200, func() {
+		handleCnt = 0
+		h.ForEachOutWithPayload(0, mask, 20, handleCB)
+		h.ForEachInWithPayload(1, mask, 20, handleCB)
+		if handleCnt != 3 {
+			panic("handle count")
 		}
 	})
 	_ = sink

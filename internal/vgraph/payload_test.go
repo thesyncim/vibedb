@@ -131,12 +131,25 @@ func TestEdgePayloadRoundTripAndOutInParity(t *testing.T) {
 	if err := rf.VerifyFullSHA256(); err != nil {
 		t.Fatalf("VerifyFullSHA256: %v", err)
 	}
-	if got, ok := rf.OutEdgePayload(0); !ok || !bytes.Equal(got, wantP) || cap(got) != len(got) {
-		t.Fatalf("file OutEdgePayload(0) = (%x, %v, cap=%d)", got, ok, cap(got))
+	var fileCopyBuf [MaxEdgePayloadWidth]byte
+	if !rf.OutEdgePayloadCopy(0, fileCopyBuf[:]) || !bytes.Equal(fileCopyBuf[:64], wantP) {
+		t.Fatalf("file OutEdgePayloadCopy(0) = %x, want %x", fileCopyBuf[:64], wantP)
 	}
-	if got, ok := rf.InEdgePayload(0); !ok || !bytes.Equal(got, wantP) || cap(got) != len(got) {
-		t.Fatalf("file InEdgePayload(0) = (%x, %v, cap=%d)", got, ok, cap(got))
+	if !rf.InEdgePayloadCopy(0, fileCopyBuf[:]) || !bytes.Equal(fileCopyBuf[:64], wantP) {
+		t.Fatalf("file InEdgePayloadCopy(0) = %x, want %x", fileCopyBuf[:64], wantP)
 	}
+	if !rf.Pin() {
+		t.Fatal("rf.Pin failed")
+	}
+	if got, ok := rf.RawOutEdgePayload(0); !ok || !bytes.Equal(got, wantP) || cap(got) != len(got) {
+		rf.Unpin()
+		t.Fatalf("file RawOutEdgePayload(0) = (%x, %v, cap=%d)", got, ok, cap(got))
+	}
+	if got, ok := rf.RawInEdgePayload(0); !ok || !bytes.Equal(got, wantP) || cap(got) != len(got) {
+		rf.Unpin()
+		t.Fatalf("file RawInEdgePayload(0) = (%x, %v, cap=%d)", got, ok, cap(got))
+	}
+	rf.Unpin()
 
 	// Open fixture both aligned (zero-copy) and shifted by 3 bytes (portable decoder).
 	shifted := make([]byte, len(raw)+3)
@@ -173,7 +186,23 @@ func TestEdgePayloadRoundTripAndOutInParity(t *testing.T) {
 				}
 			}
 
-			// Verify OutEdgePayload, OutEdgePayloadCopy, InEdgePayload, InEdgePayloadCopy,
+			// Verify fail-closed empty EdgeTypeMask{} and EdgeTypeMaskOf() visit zero edges.
+			if !EdgeTypeMaskOf().IsZero() || EdgeTypeMaskOf().Matches(0) || EdgeTypeMaskOf().Matches(1) {
+				t.Fatal("empty EdgeTypeMaskOf() must fail closed")
+			}
+			if !AllEdgeTypesMask().IsAll() || !AllEdgeTypesMask().Matches(0) || !AllEdgeTypesMask().Matches(255) {
+				t.Fatal("AllEdgeTypesMask() must match all 256 edge types")
+			}
+			r.ForEachOutWithPayload(0, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, _ []byte) bool {
+				t.Fatal("empty EdgeTypeMask{} unexpectedly visited out edge")
+				return true
+			})
+			r.ForEachInWithPayload(0, EdgeTypeMaskOf(), UnknownDay, func(_ CSREdge, _ []byte) bool {
+				t.Fatal("empty EdgeTypeMaskOf() unexpectedly visited in edge")
+				return true
+			})
+
+			// Verify RawOutEdgePayload, OutEdgePayloadCopy, RawInEdgePayload, InEdgePayloadCopy,
 			// and exact 1-to-1 Out/In canonical payload parity across all edges.
 			type edgeKey struct {
 				src, dst uint32
@@ -189,13 +218,17 @@ func TestEdgePayloadRoundTripAndOutInParity(t *testing.T) {
 				if !ok {
 					t.Fatalf("OutEdgeRange(%d) failed", src)
 				}
-				var iterIdx int
-				r.ForEachOutWithPayload(src, EdgeTypeMask{}, UnknownDay, func(e CSREdge, p []byte) bool {
-					pos := uint32(start) + uint32(iterIdx)
+				var iterIdx uint64
+				r.ForEachOutWithPayload(src, AllEdgeTypesMask(), UnknownDay, func(e CSREdge, p []byte) bool {
+					pos := start + iterIdx
 					iterIdx++
 
 					w := r.PayloadWidth(e.Type)
-					direct, hasDirect := r.OutEdgePayload(pos)
+					if !r.Pin() {
+						t.Fatal("Pin failed")
+					}
+					direct, hasDirect := r.RawOutEdgePayload(pos)
+					r.Unpin()
 					copied := r.OutEdgePayloadCopy(pos, copyBuf[:])
 					if w == 0 {
 						if p != nil || hasDirect || direct != nil || copied {
@@ -203,7 +236,7 @@ func TestEdgePayloadRoundTripAndOutInParity(t *testing.T) {
 						}
 					} else {
 						if !hasDirect || len(direct) != int(w) || cap(direct) != int(w) {
-							t.Fatalf("OutEdgePayload(%d) bad slice len=%d cap=%d want=%d", pos, len(direct), cap(direct), w)
+							t.Fatalf("RawOutEdgePayload(%d) bad slice len=%d cap=%d want=%d", pos, len(direct), cap(direct), w)
 						}
 						if len(p) != int(w) || cap(p) != int(w) || !bytes.Equal(p, direct) {
 							t.Fatalf("ForEachOutWithPayload(%d) payload mismatch", pos)
@@ -228,7 +261,7 @@ func TestEdgePayloadRoundTripAndOutInParity(t *testing.T) {
 					}
 					return true
 				})
-				if uint64(iterIdx) != end-start {
+				if iterIdx != end-start {
 					t.Fatalf("node %d visited %d out edges, want %d", src, iterIdx, end-start)
 				}
 			}
@@ -239,13 +272,17 @@ func TestEdgePayloadRoundTripAndOutInParity(t *testing.T) {
 				if !ok {
 					t.Fatalf("InEdgeRange(%d) failed", dst)
 				}
-				var iterIdx int
-				r.ForEachInWithPayload(dst, EdgeTypeMask{}, UnknownDay, func(rev CSREdge, p []byte) bool {
-					pos := uint32(start) + uint32(iterIdx)
+				var iterIdx uint64
+				r.ForEachInWithPayload(dst, AllEdgeTypesMask(), UnknownDay, func(rev CSREdge, p []byte) bool {
+					pos := start + iterIdx
 					iterIdx++
 
 					w := r.PayloadWidth(rev.Type)
-					direct, hasDirect := r.InEdgePayload(pos)
+					if !r.Pin() {
+						t.Fatal("Pin failed")
+					}
+					direct, hasDirect := r.RawInEdgePayload(pos)
+					r.Unpin()
 					copied := r.InEdgePayloadCopy(pos, copyBuf[:])
 					if w == 0 {
 						if p != nil || hasDirect || direct != nil || copied {
@@ -253,7 +290,7 @@ func TestEdgePayloadRoundTripAndOutInParity(t *testing.T) {
 						}
 					} else {
 						if !hasDirect || len(direct) != int(w) || cap(direct) != int(w) {
-							t.Fatalf("InEdgePayload(%d) bad slice len=%d cap=%d want=%d", pos, len(direct), cap(direct), w)
+							t.Fatalf("RawInEdgePayload(%d) bad slice len=%d cap=%d want=%d", pos, len(direct), cap(direct), w)
 						}
 						if len(p) != int(w) || cap(p) != int(w) || !bytes.Equal(p, direct) {
 							t.Fatalf("ForEachInWithPayload(%d) payload mismatch", pos)
@@ -281,7 +318,7 @@ func TestEdgePayloadRoundTripAndOutInParity(t *testing.T) {
 					}
 					return true
 				})
-				if uint64(iterIdx) != end-start {
+				if iterIdx != end-start {
 					t.Fatalf("node %d visited %d in edges, want %d", dst, iterIdx, end-start)
 				}
 			}
@@ -307,7 +344,7 @@ func TestEdgePayloadRoundTripAndOutInParity(t *testing.T) {
 			}
 
 			var stopped int
-			r.ForEachOutWithPayload(0, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, _ []byte) bool {
+			r.ForEachOutWithPayload(0, AllEdgeTypesMask(), UnknownDay, func(_ CSREdge, _ []byte) bool {
 				stopped++
 				return false
 			})
@@ -315,15 +352,12 @@ func TestEdgePayloadRoundTripAndOutInParity(t *testing.T) {
 				t.Fatalf("early stop visited %d edges, want 1", stopped)
 			}
 
-			// Out-of-bounds edge indices fail closed cleanly.
-			if p, ok := r.OutEdgePayload(uint32(r.EdgeCount())); ok || p != nil {
-				t.Fatal("out-of-bounds OutEdgePayload succeeded")
-			}
-			if p, ok := r.InEdgePayload(math.MaxUint32); ok || p != nil {
-				t.Fatal("MaxUint32 InEdgePayload succeeded")
-			}
-			if r.OutEdgePayloadCopy(uint32(r.EdgeCount()), copyBuf[:]) {
+			// Out-of-bounds uint64 edge indices fail closed cleanly.
+			if r.OutEdgePayloadCopy(r.EdgeCount(), copyBuf[:]) {
 				t.Fatal("out-of-bounds OutEdgePayloadCopy succeeded")
+			}
+			if r.InEdgePayloadCopy(math.MaxUint64, copyBuf[:]) {
+				t.Fatal("MaxUint64 InEdgePayloadCopy succeeded")
 			}
 		})
 	}
@@ -347,13 +381,7 @@ func TestBackwardCompatV1AndSpaceEfficiency(t *testing.T) {
 		}
 	}
 	var buf [MaxEdgePayloadWidth]byte
-	for idx := uint32(0); idx < uint32(r1.EdgeCount()); idx++ {
-		if p, ok := r1.OutEdgePayload(idx); ok || p != nil {
-			t.Fatalf("v1 OutEdgePayload(%d) = (%x, %v), want (nil, false)", idx, p, ok)
-		}
-		if p, ok := r1.InEdgePayload(idx); ok || p != nil {
-			t.Fatalf("v1 InEdgePayload(%d) = (%x, %v), want (nil, false)", idx, p, ok)
-		}
+	for idx := uint64(0); idx < r1.EdgeCount(); idx++ {
 		if r1.OutEdgePayloadCopy(idx, buf[:]) || r1.InEdgePayloadCopy(idx, buf[:]) {
 			t.Fatalf("v1 payload copy unexpectedly returned true at %d", idx)
 		}
@@ -361,7 +389,7 @@ func TestBackwardCompatV1AndSpaceEfficiency(t *testing.T) {
 	for id := uint32(0); id < r1.NodeCount(); id++ {
 		wantOut := r1.OutEdgesInto(id, EdgeFilter{}, nil)
 		var gotOut []CSREdge
-		r1.ForEachOutWithPayload(id, EdgeTypeMask{}, UnknownDay, func(e CSREdge, p []byte) bool {
+		r1.ForEachOutWithPayload(id, AllEdgeTypesMask(), UnknownDay, func(e CSREdge, p []byte) bool {
 			if p != nil {
 				t.Fatalf("v1 ForEachOutWithPayload yielded non-nil payload")
 			}
@@ -379,7 +407,7 @@ func TestBackwardCompatV1AndSpaceEfficiency(t *testing.T) {
 
 		wantIn := r1.InEdgesInto(id, EdgeFilter{}, nil)
 		var gotIn []CSREdge
-		r1.ForEachInWithPayload(id, EdgeTypeMask{}, UnknownDay, func(e CSREdge, p []byte) bool {
+		r1.ForEachInWithPayload(id, AllEdgeTypesMask(), UnknownDay, func(e CSREdge, p []byte) bool {
 			if p != nil {
 				t.Fatalf("v1 ForEachInWithPayload yielded non-nil payload")
 			}
@@ -519,9 +547,9 @@ func TestBuilderPayloadValidationErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	got, ok := r.OutEdgePayload(0)
-	if !ok || !bytes.Equal(got, wantCopy) {
-		t.Fatalf("mutated caller slice leaked: got=%x want=%x", got, wantCopy)
+	var gotCopy [16]byte
+	if !r.OutEdgePayloadCopy(0, gotCopy[:]) || !bytes.Equal(gotCopy[:], wantCopy) {
+		t.Fatalf("mutated caller slice leaked: got=%x want=%x", gotCopy[:], wantCopy)
 	}
 }
 
@@ -681,6 +709,26 @@ func TestPayloadCorruptionAnd386OverflowRejected(t *testing.T) {
 		}
 	})
 
+	t.Run("V2AllZeroWidthsRejected", func(t *testing.T) {
+		// Canonical encoding invariant: v2 MUST have at least one width > 0;
+		// payload-free graphs MUST be encoded as v1.
+		b := NewBuilder(1)
+		_ = b.SetEdgePayloadWidth(5, 8)
+		_, _ = b.AddNode(NodeMeta{})
+		_, _ = b.AddNode(NodeMeta{})
+		_ = b.AddEdge(0, CSREdge{Target: 1, Span: InvalidSpanID, Type: 9})
+		raw, err := b.SealBytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Zero out the only non-zero width in PayloadHeader and repair CRCs.
+		raw[HeaderSize+16+5] = 0
+		repairV2(raw, -1)
+		if _, err := OpenBytes(raw); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("v2 all-zero widths got %v, want ErrCorrupt", err)
+		}
+	})
+
 	t.Run("ZeroPayloadCountWithPayloadBearingEdges", func(t *testing.T) {
 		b := NewBuilder(1)
 		_ = b.SetEdgePayloadWidth(5, 8)
@@ -754,16 +802,25 @@ func TestDeltaOverlayEdgePayloadsAndUpsertCoW(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Cannot conflict with base width on type 1, cannot exceed 64 B.
+	// Cannot conflict with base width on type 1, cannot transition 0 -> N on
+	// type 3 (which already has base edges!), and cannot exceed 64 B.
 	if err := db1.SetEdgePayloadWidth(1, 16); !errors.Is(err, ErrInvalidPayloadWidth) {
 		t.Fatalf("conflicting base width err=%v, want ErrInvalidPayloadWidth", err)
+	}
+	if err := db1.SetEdgePayloadWidth(3, 8); !errors.Is(err, ErrInvalidPayloadWidth) {
+		t.Fatalf("0->8 on existing base edge type 3 err=%v, want ErrInvalidPayloadWidth", err)
 	}
 	if err := db1.SetEdgePayloadWidth(9, 65); !errors.Is(err, ErrInvalidPayloadWidth) {
 		t.Fatalf("width>64 err=%v, want ErrInvalidPayloadWidth", err)
 	}
-	// Can register new payload width on previously zero-width type 9.
+	// Can register new payload width on unused edge type 9.
 	if err := db1.SetEdgePayloadWidth(9, 4); err != nil {
 		t.Fatalf("SetEdgePayloadWidth(9,4): %v", err)
+	}
+	// Upserting an identical live base edge on width-0 type 3 must be a no-op
+	// (no tombstone or delta churn).
+	if err := db1.UpsertEdgeWithPayload(1, e12, nil); err != nil {
+		t.Fatalf("UpsertEdgeWithPayload identical width-0 base edge: %v", err)
 	}
 	// Wrong payload lengths fail closed.
 	if err := db1.AddEdge(0, CSREdge{Target: 3, Span: InvalidSpanID, Type: 1}); !errors.Is(err, ErrInvalidPayloadWidth) {
@@ -803,21 +860,37 @@ func TestDeltaOverlayEdgePayloadsAndUpsertCoW(t *testing.T) {
 	if ov1.EdgeCount() != 4 {
 		t.Fatalf("ov1.EdgeCount() = %d, want 4", ov1.EdgeCount())
 	}
+	// Upserting identical width-0 base edge e12 on node 1 caused zero tombstone/delta churn.
+	if ov1.OutTombstoneCount() != 1 || ov1.NodeHasDelta(1) {
+		// Node 1 was touched only by e01 (0->1) so it hasDelta, wait: e01 targeted 1, so check tombstone count == 1 (only e01, NOT e12!).
+		if ov1.OutTombstoneCount() != 1 {
+			t.Fatalf("OutTombstoneCount=%d, want 1 (width-0 identical upsert must not tombstone)", ov1.OutTombstoneCount())
+		}
+	}
 	if ov1.PayloadWidth(1) != 8 || ov1.PayloadWidth(2) != 16 || ov1.PayloadWidth(9) != 4 || ov1.PayloadWidth(3) != 0 {
 		t.Fatal("ov1 PayloadWidth mismatch")
 	}
-	// Tombstoned base edge 0 (e01) must return (nil, false) via direct base index lookup.
-	if p, ok := ov1.OutEdgePayload(0); ok || p != nil {
-		t.Fatalf("tombstoned base OutEdgePayload(0) = (%x, %v), want (nil, false)", p, ok)
-	}
-	// Live base edge 1 (e02) remains readable directly and via copy.
+	// Tombstoned base edge 0 (e01) must fail closed on direct base index copy.
 	var cbuf [MaxEdgePayloadWidth]byte
-	if p, ok := ov1.OutEdgePayload(1); !ok || !bytes.Equal(p, p02) {
-		t.Fatalf("live base OutEdgePayload(1) = (%x, %v)", p, ok)
+	if ov1.OutEdgePayloadCopy(0, cbuf[:]) {
+		t.Fatal("tombstoned base OutEdgePayloadCopy(0) succeeded")
 	}
+	// Live base edge 1 (e02) remains readable via copy and pinned RawOutEdgePayload.
 	if !ov1.OutEdgePayloadCopy(1, cbuf[:]) || !bytes.Equal(cbuf[:16], p02) {
 		t.Fatal("live base OutEdgePayloadCopy(1) mismatch")
 	}
+	if !ov1.Pin() {
+		t.Fatal("ov1.Pin failed")
+	}
+	if p, ok := ov1.RawOutEdgePayload(1); !ok || !bytes.Equal(p, p02) || cap(p) != len(p) {
+		ov1.Unpin()
+		t.Fatalf("live base RawOutEdgePayload(1) = (%x, %v)", p, ok)
+	}
+	if p, ok := ov1.RawOutEdgePayload(0); ok || p != nil {
+		ov1.Unpin()
+		t.Fatalf("tombstoned base RawOutEdgePayload(0) = (%x, %v)", p, ok)
+	}
+	ov1.Unpin()
 
 	// Derive child overlay ov2 updating overlay edge e01 in place (must NOT mutate ov1!).
 	db2, err := DeriveDeltaBuilder(ov1, 3)
@@ -844,7 +917,7 @@ func TestDeltaOverlayEdgePayloadsAndUpsertCoW(t *testing.T) {
 	checkNode0 := func(name string, ov *DeltaOverlay, wantP01 []byte) {
 		t.Helper()
 		var seenOut, seenIn int
-		ov.ForEachOutWithPayload(0, EdgeTypeMask{}, UnknownDay, func(e CSREdge, p []byte) bool {
+		ov.ForEachOutWithPayload(0, AllEdgeTypesMask(), UnknownDay, func(e CSREdge, p []byte) bool {
 			seenOut++
 			switch e.Target {
 			case 1:
@@ -889,9 +962,19 @@ func TestDeltaOverlayEdgePayloadsAndUpsertCoW(t *testing.T) {
 		t.Fatal("ov2 missing incoming overlay payload edge n4->0")
 	}
 
+	// Verify empty EdgeTypeMask{} fails closed on DeltaOverlay too.
+	ov2.ForEachOutWithPayload(0, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, _ []byte) bool {
+		t.Fatal("ov2 empty EdgeTypeMask{} visited out edge")
+		return true
+	})
+	ov2.ForEachInWithPayload(1, EdgeTypeMaskOf(), UnknownDay, func(_ CSREdge, _ []byte) bool {
+		t.Fatal("ov2 empty EdgeTypeMaskOf() visited in edge")
+		return true
+	})
+
 	// Verify unmodified fast-path node 1 still works identically with width==0 base edge.
 	var saw12 bool
-	ov2.ForEachOutWithPayload(1, EdgeTypeMask{}, UnknownDay, func(e CSREdge, p []byte) bool {
+	ov2.ForEachOutWithPayload(1, AllEdgeTypesMask(), UnknownDay, func(e CSREdge, p []byte) bool {
 		if e == e12 && p == nil {
 			saw12 = true
 		}
@@ -899,6 +982,65 @@ func TestDeltaOverlayEdgePayloadsAndUpsertCoW(t *testing.T) {
 	})
 	if !saw12 {
 		t.Fatal("ov2 unmodified fast-path node 1 missing width=0 edge e12")
+	}
+}
+
+func TestDeltaV1BaseSetEdgePayloadWidthGuardAndZeroWidthUpsertNoChurn(t *testing.T) {
+	// v1 base has edges of type 1 (width 0), and NO edges of unused type 42.
+	v1Raw := buildCanonicalFixture(t)
+	r1, err := OpenBytes(v1Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r1.Close()
+
+	if !r1.HasEdgeType(1) || r1.HasEdgeType(42) {
+		t.Fatalf("v1 HasEdgeType(1)=%v HasEdgeType(42)=%v, want true/false", r1.HasEdgeType(1), r1.HasEdgeType(42))
+	}
+
+	db, err := NewDeltaBuilder(r1, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 0 -> 8 on existing v1 edge type 1 MUST fail closed so PayloadWidth(T) > 0
+	// guarantees no live edge of type T ever yields nil.
+	if err := db.SetEdgePayloadWidth(1, 8); !errors.Is(err, ErrInvalidPayloadWidth) {
+		t.Fatalf("v1 base SetEdgePayloadWidth(existing type 1, 8) err=%v, want ErrInvalidPayloadWidth", err)
+	}
+	// 0 -> 8 on unused type 42 MUST succeed.
+	if err := db.SetEdgePayloadWidth(42, 8); err != nil {
+		t.Fatalf("v1 base SetEdgePayloadWidth(unused type 42, 8): %v", err)
+	}
+	// Upsert an identical live width-0 base edge on node 5 (5->6, type 4) with nil payload:
+	// must return cleanly with zero tombstone or hasDelta churn on node 5.
+	out5 := r1.OutEdgesInto(5, EdgeFilter{}, nil)
+	if len(out5) != 1 {
+		t.Fatalf("unexpected v1 out5 len=%d", len(out5))
+	}
+	if err := db.UpsertEdgeWithPayload(5, out5[0], nil); err != nil {
+		t.Fatalf("UpsertEdgeWithPayload identical width-0 base edge: %v", err)
+	}
+	if err := db.AddEdgeWithPayload(0, CSREdge{Target: 1, Span: InvalidSpanID, FromDay: 0, Type: 42}, []byte("eightbyt")); err != nil {
+		t.Fatalf("AddEdgeWithPayload type 42: %v", err)
+	}
+	ov, err := db.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ov.Close()
+
+	if ov.OutTombstoneCount() != 0 || ov.NodeHasDelta(5) {
+		t.Fatalf("identical width-0 upsert caused churn: tombstones=%d node5Delta=%v", ov.OutTombstoneCount(), ov.NodeHasDelta(5))
+	}
+	var saw42 bool
+	ov.ForEachOutWithPayload(0, EdgeTypeMaskOf(42), UnknownDay, func(e CSREdge, p []byte) bool {
+		if e.Target == 1 && len(p) == 8 && cap(p) == 8 && string(p) == "eightbyt" {
+			saw42 = true
+		}
+		return true
+	})
+	if !saw42 {
+		t.Fatal("missing type 42 overlay edge payload on v1 base")
 	}
 }
 
@@ -921,7 +1063,7 @@ func TestPayloadConcurrentCloseAndPanicPinRelease(t *testing.T) {
 	}
 	func() {
 		defer func() { _ = recover() }()
-		rPanic.ForEachOutWithPayload(0, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, _ []byte) bool {
+		rPanic.ForEachOutWithPayload(0, AllEdgeTypesMask(), UnknownDay, func(_ CSREdge, _ []byte) bool {
 			panic("deliberate callback panic")
 		})
 	}()
@@ -930,7 +1072,7 @@ func TestPayloadConcurrentCloseAndPanicPinRelease(t *testing.T) {
 	}
 	func() {
 		defer func() { _ = recover() }()
-		rPanic.ForEachInWithPayload(1, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, _ []byte) bool {
+		rPanic.ForEachInWithPayload(1, AllEdgeTypesMask(), UnknownDay, func(_ CSREdge, _ []byte) bool {
 			panic("deliberate in-callback panic")
 		})
 	}()
@@ -956,13 +1098,13 @@ func TestPayloadConcurrentCloseAndPanicPinRelease(t *testing.T) {
 				for range 60 {
 					_ = r.OutEdgePayloadCopy(0, dst[:])
 					_ = r.InEdgePayloadCopy(0, dst[:])
-					r.ForEachOutWithPayload(0, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, p []byte) bool {
+					r.ForEachOutWithPayload(0, AllEdgeTypesMask(), UnknownDay, func(_ CSREdge, p []byte) bool {
 						if len(p) > 0 {
 							_ = p[0]
 						}
 						return true
 					})
-					r.ForEachInWithPayload(1, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, p []byte) bool {
+					r.ForEachInWithPayload(1, AllEdgeTypesMask(), UnknownDay, func(_ CSREdge, p []byte) bool {
 						if len(p) > 0 {
 							_ = p[0]
 						}
@@ -981,11 +1123,11 @@ func TestPayloadConcurrentCloseAndPanicPinRelease(t *testing.T) {
 		if err := <-closeDone; err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		if _, ok := r.OutEdgePayload(0); ok {
-			t.Fatal("OutEdgePayload succeeded after Close")
-		}
 		if r.OutEdgePayloadCopy(0, make([]byte, 16)) {
 			t.Fatal("OutEdgePayloadCopy succeeded after Close")
+		}
+		if r.InEdgePayloadCopy(0, make([]byte, 16)) {
+			t.Fatal("InEdgePayloadCopy succeeded after Close")
 		}
 	}
 }

@@ -88,7 +88,7 @@ func TestPublicGraphEdgePayloadParityAndDelta(t *testing.T) {
 	if er.PayloadWidth(1) != 0 {
 		t.Fatal("EmptyReader.PayloadWidth != 0")
 	}
-	er.ForEachOutWithPayload(0, EdgeTypeMask{}, UnknownDay, func(Edge, []byte) bool {
+	er.ForEachOutWithPayload(0, AllEdgeTypesMask(), UnknownDay, func(Edge, []byte) bool {
 		t.Fatal("EmptyReader should not yield edges")
 		return true
 	})
@@ -119,7 +119,20 @@ func TestPublicGraphEdgePayloadParityAndDelta(t *testing.T) {
 		return res
 	}
 
-	masks := []EdgeTypeMask{{}, EdgeTypeMaskOf(1), EdgeTypeMaskOf(200, 5), EdgeTypeMaskOf(1).With(5).Without(1)}
+	// Empty EdgeTypeMask{} and EdgeTypeMaskOf() fail closed (zero edges).
+	if len(collect(mr, true, 0, EdgeTypeMask{}, UnknownDay)) != 0 ||
+		len(collect(vr, true, 0, EdgeTypeMaskOf(), UnknownDay)) != 0 ||
+		len(collect(h, true, 0, EdgeTypeMask{}, UnknownDay)) != 0 {
+		t.Fatal("empty EdgeTypeMask must match zero edges")
+	}
+
+	masks := []EdgeTypeMask{
+		AllEdgeTypesMask(),
+		EdgeTypeMask{},
+		EdgeTypeMaskOf(1),
+		EdgeTypeMaskOf(200, 5),
+		EdgeTypeMaskOf(1).With(5).Without(1),
+	}
 	days := []Day{UnknownDay, -50, 0, 100}
 	for _, m := range masks {
 		for _, d := range days {
@@ -150,7 +163,16 @@ func TestPublicGraphEdgePayloadParityAndDelta(t *testing.T) {
 		}
 	}
 
-	// Verify direct CSR index payload reads & copies on VGraphReader.
+	// Closed MemoryReader must yield zero edges.
+	if err := mr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(collect(mr, true, 0, AllEdgeTypesMask(), UnknownDay)) != 0 ||
+		len(collect(mr, false, 1, AllEdgeTypesMask(), UnknownDay)) != 0 {
+		t.Fatal("closed MemoryReader unexpectedly yielded edges")
+	}
+
+	// Verify direct CSR uint64 index payload copies on VGraphReader.
 	outStart, outEnd, ok := vr.OutEdgeRange(0)
 	if !ok || outEnd-outStart != 3 {
 		t.Fatalf("OutEdgeRange(0) = (%d, %d, %v)", outStart, outEnd, ok)
@@ -160,24 +182,26 @@ func TestPublicGraphEdgePayloadParityAndDelta(t *testing.T) {
 		t.Fatalf("InEdgeRange(2) = (%d, %d, %v)", inStart, inEnd, ok)
 	}
 	var cbuf [MaxEdgePayloadWidth]byte
-	if p, ok := vr.OutEdgePayload(uint32(outStart)); !ok || !bytes.Equal(p, p8) {
-		t.Fatalf("OutEdgePayload(0) = (%q, %v)", p, ok)
+	if !vr.OutEdgePayloadCopy(outStart, cbuf[:]) || !bytes.Equal(cbuf[:8], p8) {
+		t.Fatal("OutEdgePayloadCopy(0) failed")
 	}
-	if !vr.OutEdgePayloadCopy(uint32(outStart+1), cbuf[:]) || !bytes.Equal(cbuf[:24], p24) {
+	if !vr.OutEdgePayloadCopy(outStart+1, cbuf[:]) || !bytes.Equal(cbuf[:24], p24) {
 		t.Fatal("OutEdgePayloadCopy(1) failed")
 	}
-	if p, ok := vr.InEdgePayload(uint32(inStart)); !ok || !bytes.Equal(p, p24) {
-		t.Fatalf("InEdgePayload(inStart) = (%q, %v)", p, ok)
-	}
-	if !vr.InEdgePayloadCopy(uint32(inStart), cbuf[:]) || !bytes.Equal(cbuf[:24], p24) {
+	if !vr.InEdgePayloadCopy(inStart, cbuf[:]) || !bytes.Equal(cbuf[:24], p24) {
 		t.Fatal("InEdgePayloadCopy(inStart) failed")
 	}
 
-	// Verify public DeltaBuilder / DeltaOverlay payload upsert & survival after base.Close().
+	// Verify public DeltaBuilder / DeltaOverlay payload guard, upsert & survival after base.Close().
 	db, err := NewDeltaBuilder(vr, 11)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Edge type 5 already exists in base with width 0 -> 0->8 must fail closed.
+	if err := db.SetEdgePayloadWidth(5, 8); !errors.Is(err, ErrInvalidPayloadWidth) {
+		t.Fatalf("DeltaBuilder.SetEdgePayloadWidth(existing type 5, 8) err=%v, want ErrInvalidPayloadWidth", err)
+	}
+	// Unused edge type 77 succeeds.
 	if err := db.SetEdgePayloadWidth(77, 6); err != nil {
 		t.Fatal(err)
 	}
@@ -203,13 +227,13 @@ func TestPublicGraphEdgePayloadParityAndDelta(t *testing.T) {
 	if ov.PayloadWidth(1) != 8 || ov.PayloadWidth(200) != 24 || ov.PayloadWidth(77) != 6 {
 		t.Fatal("DeltaOverlay.PayloadWidth mismatch")
 	}
-	if _, ok := ov.OutEdgePayload(uint32(outStart)); ok {
-		t.Fatal("tombstoned base edge still returned OutEdgePayload")
+	if ov.OutEdgePayloadCopy(outStart, cbuf[:]) {
+		t.Fatal("tombstoned base edge still succeeded OutEdgePayloadCopy")
 	}
-	if !ov.OutEdgePayloadCopy(uint32(outStart+1), cbuf[:]) || !bytes.Equal(cbuf[:24], p24) {
+	if !ov.OutEdgePayloadCopy(outStart+1, cbuf[:]) || !bytes.Equal(cbuf[:24], p24) {
 		t.Fatal("live base OutEdgePayloadCopy failed after base.Close()")
 	}
-	if !ov.InEdgePayloadCopy(uint32(inStart), cbuf[:]) || !bytes.Equal(cbuf[:24], p24) {
+	if !ov.InEdgePayloadCopy(inStart, cbuf[:]) || !bytes.Equal(cbuf[:24], p24) {
 		t.Fatal("live base InEdgePayloadCopy failed after base.Close()")
 	}
 

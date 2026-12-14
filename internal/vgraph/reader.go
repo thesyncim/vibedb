@@ -40,6 +40,13 @@ const (
 // carry strict 3-index cap == len bounds so appending can never write into
 // read-only virtual memory.
 type Reader struct {
+	// Keep 64-bit atomic lifetime state at offset 0 (guaranteed 8-byte aligned
+	// on 32-bit 386 targets) and isolated on its own 64-byte cache line to
+	// prevent false sharing with hot immutable slice headers during reads.
+	pinState    atomic.Int64
+	shaVerified atomic.Bool
+	_           [55]byte
+
 	header FileHeader
 	raw    []byte
 	unmap  func() error
@@ -69,8 +76,10 @@ type Reader struct {
 	coldOffsets  []uint64
 	coldBlob     []byte
 
-	// FormatVersion2 per-EdgeType fixed-width edge payload views.
+	// Exact bitset of edge types present in the sealed CSR (populated on Open)
+	// plus FormatVersion2 per-EdgeType fixed-width edge payload views.
 	// Zero-overhead on FormatVersion (v1) images (hasPayloads == false).
+	edgeTypeMask     EdgeTypeMask
 	payloadHeader    PayloadHeader
 	hasPayloads      bool
 	payloadWidths    [256]uint8
@@ -80,13 +89,6 @@ type Reader struct {
 	payloadOffsets   []uint64
 	inPayloadMap     []uint32
 	payloadBlob      []byte
-
-	// Isolate mutable atomic lifetime state on its own cache line to prevent
-	// false sharing with hot immutable slice headers during concurrent reads.
-	_           [56]byte
-	pinState    atomic.Int64
-	shaVerified atomic.Bool
-	_           [56]byte
 }
 
 type faultAddrError interface {
@@ -247,11 +249,18 @@ func parseAndValidate(data []byte, unmap func() error, f *os.File, mapped bool) 
 		if payHdr.Flags != 0 || payHdr.Reserved0 != 0 || payHdr.Reserved1 != ([76]byte{}) {
 			return nil, fmt.Errorf("%w: non-zero reserved payload header fields", ErrCorrupt)
 		}
+		hasNonZeroWidth := false
 		for et, w := range payHdr.Widths {
 			if w > MaxEdgePayloadWidth {
 				return nil, fmt.Errorf("%w: edge type %d payload width %d > %d",
 					ErrCorrupt, et, w, MaxEdgePayloadWidth)
 			}
+			if w > 0 {
+				hasNonZeroWidth = true
+			}
+		}
+		if !hasNonZeroWidth {
+			return nil, fmt.Errorf("%w: v2 image has all-zero payload width table (must encode as v1)", ErrCorrupt)
 		}
 		if !isAllZero(data[HeaderSize+PayloadHeaderSize : FileAlign]) {
 			return nil, fmt.Errorf("%w: non-zero header padding bytes in [%d, %d)",
@@ -930,6 +939,7 @@ func (r *Reader) validateStructure() error {
 				if r.inEdges[c] != wantIn {
 					return fmt.Errorf("%w: out/in CSR mirror mismatch at src=%d dst=%d", ErrCorrupt, src, dst)
 				}
+				r.edgeTypeMask[e.Type>>6] |= uint64(1) << (e.Type & 63)
 				if r.hasPayloads {
 					w := r.payloadWidths[e.Type]
 					if r.payloadEdgeCount == 0 {
@@ -1555,6 +1565,15 @@ func (r *Reader) PayloadWidth(edgeType uint8) uint8 {
 	return r.payloadWidths[edgeType]
 }
 
+// HasEdgeType reports in O(1) time whether the sealed graph contains at least
+// one edge of edgeType. Zero allocations.
+func (r *Reader) HasEdgeType(edgeType uint8) bool {
+	if r == nil {
+		return false
+	}
+	return r.edgeTypeMask.Has(edgeType)
+}
+
 func (r *Reader) payloadSliceAt(pIdx uint64, w uint8) []byte {
 	if pIdx >= uint64(len(r.payloadOffsets)) {
 		return nil
@@ -1626,29 +1645,16 @@ func (r *Reader) RawInEdgePayload(pos uint64) ([]byte, bool) {
 	return p, true
 }
 
-// OutEdgePayload returns a zero-copy 3-index (cap == len == width) read-only
-// slice of the payload attached to outgoing CSR edge edgeIdx, or (nil, false)
-// if closed, out of range, or the edge's type has PayloadWidth == 0.
-// Callers racing with Close should either retain r.Pin() around slice access or
-// use OutEdgePayloadCopy / ForEachOutWithPayload. Zero allocations.
-func (r *Reader) OutEdgePayload(edgeIdx uint32) ([]byte, bool) {
-	if !r.Pin() {
-		return nil, false
-	}
-	defer r.Unpin()
-	return r.RawOutEdgePayload(uint64(edgeIdx))
-}
-
 // OutEdgePayloadCopy copies the fixed-width payload of outgoing CSR edge edgeIdx
 // into dst[:width] while pinned and returns true. Returns false if r is closed,
 // edgeIdx is out of range, the edge type has PayloadWidth == 0, or len(dst) < width.
 // Copied bytes remain safe after Close. Zero allocations.
-func (r *Reader) OutEdgePayloadCopy(edgeIdx uint32, dst []byte) bool {
+func (r *Reader) OutEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
 	if !r.Pin() {
 		return false
 	}
 	defer r.Unpin()
-	p, ok := r.RawOutEdgePayload(uint64(edgeIdx))
+	p, ok := r.RawOutEdgePayload(edgeIdx)
 	if !ok || len(dst) < len(p) {
 		return false
 	}
@@ -1656,29 +1662,16 @@ func (r *Reader) OutEdgePayloadCopy(edgeIdx uint32, dst []byte) bool {
 	return true
 }
 
-// InEdgePayload returns a zero-copy 3-index (cap == len == width) read-only
-// slice of the payload attached to incoming CSR edge edgeIdx, or (nil, false)
-// if closed, out of range, or the edge's type has PayloadWidth == 0.
-// Callers racing with Close should either retain r.Pin() around slice access or
-// use InEdgePayloadCopy / ForEachInWithPayload. Zero allocations.
-func (r *Reader) InEdgePayload(edgeIdx uint32) ([]byte, bool) {
-	if !r.Pin() {
-		return nil, false
-	}
-	defer r.Unpin()
-	return r.RawInEdgePayload(uint64(edgeIdx))
-}
-
 // InEdgePayloadCopy copies the fixed-width payload of incoming CSR edge edgeIdx
 // into dst[:width] while pinned and returns true. Returns false if r is closed,
 // edgeIdx is out of range, the edge type has PayloadWidth == 0, or len(dst) < width.
 // Copied bytes remain safe after Close. Zero allocations.
-func (r *Reader) InEdgePayloadCopy(edgeIdx uint32, dst []byte) bool {
+func (r *Reader) InEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
 	if !r.Pin() {
 		return false
 	}
 	defer r.Unpin()
-	p, ok := r.RawInEdgePayload(uint64(edgeIdx))
+	p, ok := r.RawInEdgePayload(edgeIdx)
 	if !ok || len(dst) < len(p) {
 		return false
 	}
@@ -1687,14 +1680,15 @@ func (r *Reader) InEdgePayloadCopy(edgeIdx uint32, dst []byte) bool {
 }
 
 // ForEachOutWithPayload invokes fn for each outgoing edge from node matching
-// mask (zero mask matches all types) and asOfDay (UnknownDay disables temporal
-// filtering; otherwise edges with known FromDay > asOfDay are skipped).
+// mask (empty mask matches zero types; use AllEdgeTypesMask() to visit all
+// types) and asOfDay (UnknownDay disables temporal filtering; otherwise edges
+// with known FromDay > asOfDay are skipped).
 // For edge types with PayloadWidth == 0, payload is nil; for width > 0, payload
 // is a pinned zero-copy 3-index (cap == len == width) read-only slice valid for
 // the duration of fn. Iteration stops immediately when fn returns false.
 // Zero allocations.
 func (r *Reader) ForEachOutWithPayload(node uint32, mask EdgeTypeMask, asOfDay int32, fn func(e CSREdge, payload []byte) bool) {
-	if fn == nil || !r.Pin() {
+	if fn == nil || mask.IsZero() || !r.Pin() {
 		return
 	}
 	defer r.Unpin()
@@ -1702,7 +1696,7 @@ func (r *Reader) ForEachOutWithPayload(node uint32, mask EdgeTypeMask, asOfDay i
 }
 
 func (r *Reader) forEachOutWithPayloadUnpinned(node uint32, mask EdgeTypeMask, asOfDay int32, fn func(e CSREdge, payload []byte) bool) {
-	if r == nil || node >= r.header.NodeCount || len(r.outOffsets) == 0 {
+	if r == nil || mask.IsZero() || node >= r.header.NodeCount || len(r.outOffsets) == 0 {
 		return
 	}
 	start := r.outOffsets[node]
@@ -1710,12 +1704,12 @@ func (r *Reader) forEachOutWithPayloadUnpinned(node uint32, mask EdgeTypeMask, a
 	if start == end {
 		return
 	}
-	filterType := !mask.IsZero()
+	allTypes := mask.IsAll()
 	filterDay := asOfDay != UnknownDay
 	hasPay := r.hasPayloads && r.payloadEdgeCount > 0
 	for pos := start; pos < end; pos++ {
 		e := r.outEdges[pos]
-		if filterType && !mask.Has(e.Type) {
+		if !allTypes && !mask.Has(e.Type) {
 			continue
 		}
 		if filterDay && e.FromDay != UnknownDay && e.FromDay > asOfDay {
@@ -1734,11 +1728,12 @@ func (r *Reader) forEachOutWithPayloadUnpinned(node uint32, mask EdgeTypeMask, a
 }
 
 // ForEachInWithPayload invokes fn for each incoming edge targeting node
-// matching mask and asOfDay, passing nil for width == 0 edge types and a pinned
+// matching mask (empty mask matches zero types; use AllEdgeTypesMask() for all
+// types) and asOfDay, passing nil for width == 0 edge types and a pinned
 // zero-copy 3-index (cap == len == width) read-only slice for width > 0 edge
 // types. Iteration stops immediately when fn returns false. Zero allocations.
 func (r *Reader) ForEachInWithPayload(node uint32, mask EdgeTypeMask, asOfDay int32, fn func(e CSREdge, payload []byte) bool) {
-	if fn == nil || !r.Pin() {
+	if fn == nil || mask.IsZero() || !r.Pin() {
 		return
 	}
 	defer r.Unpin()
@@ -1746,7 +1741,7 @@ func (r *Reader) ForEachInWithPayload(node uint32, mask EdgeTypeMask, asOfDay in
 }
 
 func (r *Reader) forEachInWithPayloadUnpinned(node uint32, mask EdgeTypeMask, asOfDay int32, fn func(e CSREdge, payload []byte) bool) {
-	if r == nil || node >= r.header.NodeCount || len(r.inOffsets) == 0 {
+	if r == nil || mask.IsZero() || node >= r.header.NodeCount || len(r.inOffsets) == 0 {
 		return
 	}
 	start := r.inOffsets[node]
@@ -1754,12 +1749,12 @@ func (r *Reader) forEachInWithPayloadUnpinned(node uint32, mask EdgeTypeMask, as
 	if start == end {
 		return
 	}
-	filterType := !mask.IsZero()
+	allTypes := mask.IsAll()
 	filterDay := asOfDay != UnknownDay
 	hasPay := r.hasPayloads && r.payloadEdgeCount > 0
 	for pos := start; pos < end; pos++ {
 		e := r.inEdges[pos]
-		if filterType && !mask.Has(e.Type) {
+		if !allTypes && !mask.Has(e.Type) {
 			continue
 		}
 		if filterDay && e.FromDay != UnknownDay && e.FromDay > asOfDay {

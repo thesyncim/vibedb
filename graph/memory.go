@@ -414,11 +414,11 @@ func (r *MemoryReader) PayloadWidth(edgeType EdgeType) uint8 {
 }
 
 func forEachMemEdgesWithPayload(edges []Edge, payloads [][]byte, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
-	filterType := !mask.IsZero()
+	allTypes := mask.IsAll()
 	filterDay := asOf != UnknownDay
 	for i := range edges {
 		e := edges[i]
-		if filterType && !mask.Has(e.Type) {
+		if !allTypes && !mask.Has(e.Type) {
 			continue
 		}
 		if filterDay && e.FromDay != UnknownDay && e.FromDay > asOf {
@@ -436,7 +436,7 @@ func forEachMemEdgesWithPayload(edges []Edge, payloads [][]byte, mask EdgeTypeMa
 
 // ForEachOutWithPayload implements View with zero allocations.
 func (r *MemoryReader) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
-	if r == nil || fn == nil || uint32(node) >= uint32(len(r.outEdges)) {
+	if r == nil || r.closed.Load() || fn == nil || mask.IsZero() || uint32(node) >= uint32(len(r.outEdges)) {
 		return
 	}
 	var payloads [][]byte
@@ -448,7 +448,7 @@ func (r *MemoryReader) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asO
 
 // ForEachInWithPayload implements View with zero allocations.
 func (r *MemoryReader) ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
-	if r == nil || fn == nil || uint32(node) >= uint32(len(r.inEdges)) {
+	if r == nil || r.closed.Load() || fn == nil || mask.IsZero() || uint32(node) >= uint32(len(r.inEdges)) {
 		return
 	}
 	var payloads [][]byte

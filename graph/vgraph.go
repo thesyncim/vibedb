@@ -390,38 +390,20 @@ func (r *VGraphReader) PayloadWidth(edgeType EdgeType) uint8 {
 	return r.inner.PayloadWidth(uint8(edgeType))
 }
 
-// OutEdgePayload returns a zero-copy 3-index (cap == len == width) read-only
-// slice of the payload attached to outgoing CSR edge edgeIdx, or (nil, false)
-// if closed, out of range, or width == 0. Zero allocations.
-func (r *VGraphReader) OutEdgePayload(edgeIdx uint32) ([]byte, bool) {
-	if r == nil || r.inner == nil {
-		return nil, false
-	}
-	return r.inner.OutEdgePayload(edgeIdx)
-}
-
 // OutEdgePayloadCopy copies the fixed-width payload of outgoing CSR edge
-// edgeIdx into dst[:width] while pinned and returns true. Zero allocations.
-func (r *VGraphReader) OutEdgePayloadCopy(edgeIdx uint32, dst []byte) bool {
+// edgeIdx into dst[:width] while pinned and returns true. Copied bytes remain
+// safely valid after Close. Zero allocations.
+func (r *VGraphReader) OutEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
 	if r == nil || r.inner == nil {
 		return false
 	}
 	return r.inner.OutEdgePayloadCopy(edgeIdx, dst)
 }
 
-// InEdgePayload returns a zero-copy 3-index (cap == len == width) read-only
-// slice of the payload attached to incoming CSR edge edgeIdx, or (nil, false)
-// if closed, out of range, or width == 0. Zero allocations.
-func (r *VGraphReader) InEdgePayload(edgeIdx uint32) ([]byte, bool) {
-	if r == nil || r.inner == nil {
-		return nil, false
-	}
-	return r.inner.InEdgePayload(edgeIdx)
-}
-
 // InEdgePayloadCopy copies the fixed-width payload of incoming CSR edge
-// edgeIdx into dst[:width] while pinned and returns true. Zero allocations.
-func (r *VGraphReader) InEdgePayloadCopy(edgeIdx uint32, dst []byte) bool {
+// edgeIdx into dst[:width] while pinned and returns true. Copied bytes remain
+// safely valid after Close. Zero allocations.
+func (r *VGraphReader) InEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
 	if r == nil || r.inner == nil {
 		return false
 	}
@@ -429,9 +411,9 @@ func (r *VGraphReader) InEdgePayloadCopy(edgeIdx uint32, dst []byte) bool {
 }
 
 // ForEachOutWithPayload implements View with zero allocations under a single
-// lock-free mapping pin.
+// lock-free mapping pin. Empty masks fail closed and visit zero edges.
 func (r *VGraphReader) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
-	if r == nil || r.inner == nil || fn == nil || !r.inner.Pin() {
+	if r == nil || r.inner == nil || fn == nil || mask.IsZero() || !r.inner.Pin() {
 		return
 	}
 	defer r.inner.Unpin()
@@ -441,12 +423,12 @@ func (r *VGraphReader) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asO
 		return
 	}
 	raw := r.inner.RawOutEdges(uid)
-	filterType := !mask.IsZero()
+	allTypes := mask.IsAll()
 	filterDay := asOf != UnknownDay
 	asOfRaw := int32(asOf)
 	for i := range raw {
 		e := raw[i]
-		if filterType && !mask.Has(EdgeType(e.Type)) {
+		if !allTypes && !mask.Has(EdgeType(e.Type)) {
 			continue
 		}
 		if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
@@ -460,9 +442,9 @@ func (r *VGraphReader) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asO
 }
 
 // ForEachInWithPayload implements View with zero allocations under a single
-// lock-free mapping pin.
+// lock-free mapping pin. Empty masks fail closed and visit zero edges.
 func (r *VGraphReader) ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
-	if r == nil || r.inner == nil || fn == nil || !r.inner.Pin() {
+	if r == nil || r.inner == nil || fn == nil || mask.IsZero() || !r.inner.Pin() {
 		return
 	}
 	defer r.inner.Unpin()
@@ -472,12 +454,12 @@ func (r *VGraphReader) ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf
 		return
 	}
 	raw := r.inner.RawInEdges(uid)
-	filterType := !mask.IsZero()
+	allTypes := mask.IsAll()
 	filterDay := asOf != UnknownDay
 	asOfRaw := int32(asOf)
 	for i := range raw {
 		e := raw[i]
-		if filterType && !mask.Has(EdgeType(e.Type)) {
+		if !allTypes && !mask.Has(EdgeType(e.Type)) {
 			continue
 		}
 		if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
