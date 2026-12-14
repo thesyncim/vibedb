@@ -89,6 +89,11 @@ var (
 	ErrInvalidDeltaSeq = errors.New("delta: non-monotonic delta sequence")
 
 	// ErrSourceTagMismatch indicates that a segment's SourceTag does not match
-	// the caller's expected SourceTag.
+	// the caller's expected SourceTag or another segment in a DeltaStack.
 	ErrSourceTagMismatch = errors.New("delta: source tag mismatch")
+
+	// ErrDurabilityUnknown indicates that a segment file was atomically linked
+	// to its target path, but the trailing parent directory fsync failed so
+	// crash durability of the directory entry could not be confirmed.
+	ErrDurabilityUnknown = errors.New("delta: file published, but parent directory fsync failed")
 )

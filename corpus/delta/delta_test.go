@@ -77,11 +77,10 @@ func makeRichFloat32Delta(t *testing.T, baseGen, deltaSeq uint64) ([]byte, Delta
 			Vector: []float32{0.5, -1.25, 3.75, 0.0},
 		},
 		{
-			ExternalID:    202,
-			GlobalOrdinal: 1050,
-			Flags:         0x02,
-			TokenCount:    8,
-			Payload:       nil, // empty payload
+			ExternalID: 202,
+			Flags:      0x02,
+			TokenCount: 8,
+			Payload:    nil, // empty payload
 			Terms: []TermFreq{
 				{Term: "beta", TF: 4},
 				{Term: "delta", TF: 1},
@@ -209,7 +208,7 @@ func TestFullSegmentFloat32RoundTripAndManifestCompat(t *testing.T) {
 			Vector: []float32{0.5, -1.25, 3.75, 0.0},
 		},
 		{
-			ExternalID: 202, GlobalOrdinal: 1050, Flags: 0x02, TokenCount: 8,
+			ExternalID: 202, Flags: 0x02, TokenCount: 8,
 			Terms: []TermFreq{{Term: "beta", TF: 4}, {Term: "delta", TF: 1}},
 		},
 		{
@@ -331,7 +330,7 @@ func TestFullSegmentFloat32RoundTripAndManifestCompat(t *testing.T) {
 		t.Fatalf("Doc(0) = %+v, %v", d0, ok)
 	}
 	d1, ok := seg.Doc(1)
-	if !ok || d1.ExternalID != 202 || d1.GlobalOrdinal != 1050 || d1.VectorIndex != -1 || d1.PayloadLen != 0 {
+	if !ok || d1.ExternalID != 202 || d1.GlobalOrdinal != 1001 || d1.VectorIndex != -1 || d1.PayloadLen != 0 {
 		t.Fatalf("Doc(1) = %+v, %v", d1, ok)
 	}
 	d2, ok := seg.Doc(2)
@@ -674,10 +673,67 @@ func TestBuilderValidationAndAtomicity(t *testing.T) {
 	if err := b.AddDoc(DeltaDocInput{ExternalID: 11, Terms: []TermFreq{{Term: "ok", TF: 0}}}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("zero TF err = %v, want ErrInvalidInput", err)
 	}
-	// GlobalOrdinal < MinOrdinal rejected.
-	if err := b.AddDoc(DeltaDocInput{ExternalID: 11, GlobalOrdinal: 50}); !errors.Is(err, ErrInvalidInput) {
+	// GlobalOrdinal < MinOrdinal rejected (on fresh explicit-mode builder).
+	bExp, _ := NewBuilder(1, 1, BuilderConfig{MinOrdinal: 100})
+	if err := bExp.AddDoc(DeltaDocInput{ExternalID: 11, GlobalOrdinal: 50}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("global ordinal < min err = %v, want ErrInvalidInput", err)
 	}
+	// Mixing auto and explicit ordinals rejected in both directions.
+	if err := b.AddDoc(DeltaDocInput{ExternalID: 11, GlobalOrdinal: 200}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("auto->explicit mix err = %v, want ErrInvalidInput", err)
+	}
+	if err := bExp.AddDoc(DeltaDocInput{ExternalID: 11, GlobalOrdinal: 101}); err != nil {
+		t.Fatalf("explicit AddDoc: %v", err)
+	}
+	if err := bExp.AddDoc(DeltaDocInput{ExternalID: 12, GlobalOrdinal: 0}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("explicit->auto mix err = %v, want ErrInvalidInput", err)
+	}
+	if err := bExp.AddDoc(DeltaDocInput{ExternalID: 12, GlobalOrdinal: 101}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("duplicate explicit GlobalOrdinal err = %v, want ErrInvalidInput", err)
+	}
+	// ShadowBaseOrdinal colliding with doc GlobalOrdinal rejected in both orders.
+	if err := bExp.ShadowBaseOrdinal(101); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("ShadowBaseOrdinal colliding with doc ordinal err = %v, want ErrInvalidInput", err)
+	}
+	if err := bExp.ShadowBaseOrdinal(105); err != nil {
+		t.Fatalf("ShadowBaseOrdinal(105): %v", err)
+	}
+	if err := bExp.AddDoc(DeltaDocInput{ExternalID: 13, GlobalOrdinal: 105}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("AddDoc colliding with shadowed base ordinal err = %v, want ErrInvalidInput", err)
+	}
+	// Same-delta TombstoneExternalID + AddDoc rejected in both orders (P2-9).
+	if err := bExp.TombstoneExternalID(11); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("TombstoneExternalID colliding with existing doc err = %v, want ErrInvalidInput", err)
+	}
+	if err := bExp.TombstoneExternalID(999); err != nil {
+		t.Fatalf("TombstoneExternalID(999): %v", err)
+	}
+	if err := bExp.AddDoc(DeltaDocInput{ExternalID: 999, GlobalOrdinal: 106}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("AddDoc colliding with tombstoned ExternalID err = %v, want ErrInvalidInput", err)
+	}
+	// MinOrdinal=0 auto-assign assigns unique sequential 0, 1, 2 (never duplicate 0s).
+	bZero, _ := NewBuilder(1, 1, BuilderConfig{})
+	for i := uint64(1); i <= 3; i++ {
+		if err := bZero.AddDoc(DeltaDocInput{ExternalID: i}); err != nil {
+			t.Fatalf("bZero AddDoc %d: %v", i, err)
+		}
+	}
+	rawZero, _, err := bZero.BuildBytes()
+	if err != nil {
+		t.Fatalf("bZero BuildBytes: %v", err)
+	}
+	segZero, err := OpenBytes(rawZero)
+	if err != nil {
+		t.Fatalf("OpenBytes bZero: %v", err)
+	}
+	for i := uint32(0); i < 3; i++ {
+		d, ok := segZero.Doc(i)
+		if !ok || d.GlobalOrdinal != i {
+			t.Fatalf("bZero Doc(%d) GlobalOrdinal=%d ok=%v, want %d", i, d.GlobalOrdinal, ok, i)
+		}
+	}
+	_ = segZero.Close()
+
 	// Invalid UTF-8 / empty term in RecordShadowedTermDF rejected.
 	if err := b.RecordShadowedTermDF("", 1); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("empty shadowed term err = %v", err)
@@ -896,10 +952,75 @@ func TestCorruptDeltaFailClosedMatrix(t *testing.T) {
 		})
 	}
 
-	// Simulate 32-bit platform limit check.
+	// Simulate 32-bit platform limit check AND P2-1 auth-before-size check.
 	t.Run("platform-386-limit", func(t *testing.T) {
 		if _, err := decodeHeaderWithLimit(valid[:HeaderSize], uint64(len(valid)-1)); !errors.Is(err, ErrTooLarge) {
 			t.Fatalf("decodeHeaderWithLimit err = %v, want ErrTooLarge", err)
+		}
+	})
+
+	t.Run("p2-1-unauthenticated-filesize-flip-is-checksum-mismatch", func(t *testing.T) {
+		buf := clone()
+		// Corrupt FileSize to math.MaxUint64 WITHOUT re-signing HeaderXXH64.
+		binary.LittleEndian.PutUint64(buf[64:72], math.MaxUint64-63)
+		if _, err := OpenBytes(buf); !errors.Is(err, ErrCorruptDelta) || !errors.Is(err, ErrChecksumMismatch) || errors.Is(err, ErrTooLarge) {
+			t.Fatalf("unauthenticated FileSize bit-flip err = %v, want ErrCorruptDelta+ErrChecksumMismatch (not ErrTooLarge)", err)
+		}
+	})
+
+	t.Run("p1-3-and-p2-5-and-p2-9-resigned-corruptions", func(t *testing.T) {
+		// Duplicate GlobalOrdinal in Section 2.
+		bufDupOrd := clone()
+		doc0Off := int(hdr.Sections[SectionDocs].Offset + docsSubHeaderSize)
+		doc1Off := doc0Off + int(DeltaDocRecordSize)
+		binary.LittleEndian.PutUint32(bufDupOrd[doc1Off+8:doc1Off+12], 1000) // matches doc 0
+		resignImage(bufDupOrd)
+		if _, err := OpenBytes(bufDupOrd); !errors.Is(err, ErrCorruptDelta) {
+			t.Fatalf("duplicate GlobalOrdinal err = %v, want ErrCorruptDelta", err)
+		}
+
+		// Section 5 DF exceeding max possible bound (shadowBase + extTomb + docCount).
+		bufBigDF := clone()
+		sec5EntryOff := int(hdr.Sections[SectionShadowedDF].Offset + shadowedDFSubHeaderSize)
+		binary.LittleEndian.PutUint32(bufBigDF[sec5EntryOff+8:sec5EntryOff+12], 999)
+		resignImage(bufBigDF)
+		if _, err := OpenBytes(bufBigDF); !errors.Is(err, ErrCorruptDelta) {
+			t.Fatalf("unbounded Section 5 DF err = %v, want ErrCorruptDelta", err)
+		}
+
+		// SQ8 canonical corruptions: -0.0 scale, non-zero codes with scale==0, and overflow upper bound.
+		bSQ8, _ := NewBuilder(1, 1, BuilderConfig{VectorDim: 3, QuantKind: QuantSQ8})
+		_ = bSQ8.AddDoc(DeltaDocInput{ExternalID: 1, Vector: []float32{2.0, 2.0, 2.0}})
+		sq8Raw, _, _ := bSQ8.BuildBytes()
+		sq8Hdr, _ := DecodeHeader(sq8Raw)
+		sec4Off := int(sq8Hdr.Sections[SectionVectors].Offset)
+		mapAligned, _ := align8(4)
+		metaOff := sec4Off + int(vectorsSubHeaderSize+mapAligned)
+		dataOff := metaOff + int(sq8MetaEntrySize)
+
+		// Non-zero code with scale == 0.
+		sq8BadCode := append([]byte(nil), sq8Raw...)
+		sq8BadCode[dataOff] = 1
+		resignImage(sq8BadCode)
+		if _, err := OpenBytes(sq8BadCode); !errors.Is(err, ErrCorruptDelta) {
+			t.Fatalf("SQ8 non-zero code with scale=0 err = %v, want ErrCorruptDelta", err)
+		}
+
+		// Negative zero in per-vector scale.
+		sq8NegZero := append([]byte(nil), sq8Raw...)
+		binary.LittleEndian.PutUint32(sq8NegZero[metaOff+4:metaOff+8], 0x80000000)
+		resignImage(sq8NegZero)
+		if _, err := OpenBytes(sq8NegZero); !errors.Is(err, ErrCorruptDelta) {
+			t.Fatalf("SQ8 -0.0 scale err = %v, want ErrCorruptDelta", err)
+		}
+
+		// Dequantization upper bound overflow (minVal=MaxFloat32, scale=1e36).
+		sq8Overflow := append([]byte(nil), sq8Raw...)
+		binary.LittleEndian.PutUint32(sq8Overflow[metaOff:metaOff+4], math.Float32bits(math.MaxFloat32))
+		binary.LittleEndian.PutUint32(sq8Overflow[metaOff+4:metaOff+8], math.Float32bits(1e36))
+		resignImage(sq8Overflow)
+		if _, err := OpenBytes(sq8Overflow); !errors.Is(err, ErrCorruptDelta) {
+			t.Fatalf("SQ8 upper-bound overflow err = %v, want ErrCorruptDelta", err)
 		}
 	})
 }
@@ -951,14 +1072,13 @@ func TestDeltaStackLifecycleAndLatestWins(t *testing.T) {
 	}
 
 	// D1 (seq=2):
-	//   shadow base: {10, 20} (10 overlaps with D0 -> union={5,10,20}, count=3)
+	//   shadow base: {20} (disjoint from D0's {5, 10} -> union={5,10,20}, count=3)
 	//   tombstone ext: {1002, 9999} (shadows D0 local 1, plus base-only ext 9999)
 	//   shadowedDF: alpha:2
 	//   docs:
 	//     local 0: ext=1001 (supersedes D0 local 0!), tokens=12, terms={beta:4, delta:1}, payload="d1-1001"
 	p1 := filepath.Join(dir, "d1.vdelta")
 	b1, _ := NewBuilder(100, 2, BuilderConfig{SourceTag: "daily", MinOrdinal: 2000})
-	_ = b1.ShadowBaseOrdinal(10)
 	_ = b1.ShadowBaseOrdinal(20)
 	_ = b1.TombstoneExternalID(1002)
 	_ = b1.TombstoneExternalID(9999)
@@ -970,13 +1090,11 @@ func TestDeltaStackLifecycleAndLatestWins(t *testing.T) {
 
 	// D2 (seq=3):
 	//   tombstone ext: {1003} (shadows D0 local 2!)
-	//   also same-delta tombstone + insert for ext=1004 (shadows any base 1004, keeps D2 local 0 live)
 	//   docs:
 	//     local 0: ext=1004, tokens=40, terms={alpha:5}, payload="d2-1004"
 	p2 := filepath.Join(dir, "d2.vdelta")
 	b2, _ := NewBuilder(100, 3, BuilderConfig{SourceTag: "daily", MinOrdinal: 3000})
 	_ = b2.TombstoneExternalID(1003)
-	_ = b2.TombstoneExternalID(1004)
 	_ = b2.AddDoc(DeltaDocInput{ExternalID: 1004, TokenCount: 40, Payload: []byte("d2-1004"), Terms: []TermFreq{{Term: "alpha", TF: 5}}})
 	if _, err := b2.WriteFile(p2); err != nil {
 		t.Fatalf("write d2: %v", err)
@@ -1133,7 +1251,7 @@ func TestConcurrentReadsAndCloseRaceFree(t *testing.T) {
 	p0 := filepath.Join(dir, "race0.vdelta")
 	p1 := filepath.Join(dir, "race1.vdelta")
 
-	b0, _ := NewBuilder(1, 1, BuilderConfig{VectorDim: 4, QuantKind: QuantSQ8})
+	b0, _ := NewBuilder(1, 1, BuilderConfig{MinOrdinal: 1000, VectorDim: 4, QuantKind: QuantSQ8})
 	for i := uint32(0); i < 64; i++ {
 		_ = b0.ShadowBaseOrdinal(i * 3)
 		_ = b0.AddDoc(DeltaDocInput{
@@ -1148,7 +1266,7 @@ func TestConcurrentReadsAndCloseRaceFree(t *testing.T) {
 		t.Fatalf("write p0: %v", err)
 	}
 
-	b1, _ := NewBuilder(1, 2, BuilderConfig{VectorDim: 4, QuantKind: QuantSQ8})
+	b1, _ := NewBuilder(1, 2, BuilderConfig{MinOrdinal: 2000, VectorDim: 4, QuantKind: QuantSQ8})
 	for i := uint32(0); i < 16; i++ {
 		_ = b1.AddDoc(DeltaDocInput{
 			ExternalID: uint64(i + 1), // overwrite first 16 docs
@@ -1335,8 +1453,62 @@ func TestAccessorsOptionsNilAndPostCloseSafety(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStackBytes valid: %v", err)
 	}
-	if st.Closed() || st.Segment(0) == nil || st.Segment(-1) != nil || st.Segment(1) != nil {
-		t.Fatal("DeltaStack.Segment bounds/state unexpected")
+	if st.Closed() {
+		t.Fatal("DeltaStack unexpectedly closed")
+	}
+	sv, ok := st.Segment(0)
+	if !ok || !sv.Valid() || sv.BaseGen() != 42 || sv.DeltaSeq() != 10 || sv.SourceTag() != "feed-primary" ||
+		sv.MinOrdinal() != 1000 || sv.DocCount() != 3 || sv.TombstoneCount() != 9 ||
+		sv.ShadowedBaseCount() != 6 || sv.TombstonedExternalIDCount() != 3 || sv.TotalTokens() != 45 ||
+		sv.TermCount() != 5 || sv.ShadowedTermDFCount() != 2 || sv.VectorCount() != 2 ||
+		sv.Header().BaseGen != 42 || sv.VectorBlockInfo().VectorDim != 4 ||
+		!sv.IsShadowed(12) || !sv.IsExternalIDShadowed(0xdeadbeef0001) ||
+		sv.TermDF("alpha") != 2 || sv.ShadowedTermDF("alpha") != 3 {
+		t.Fatal("SegmentView read methods returned unexpected values")
+	}
+	if err := sv.VerifyIntegrity(); err != nil {
+		t.Fatalf("SegmentView.VerifyIntegrity: %v", err)
+	}
+	if err := sv.WithFaultGuard(func() error {
+		if _, ok := sv.Doc(0); !ok {
+			return errors.New("doc 0 miss")
+		}
+		if _, ok := sv.LookupExternalID(101); !ok {
+			return errors.New("ext 101 miss")
+		}
+		if _, ok := sv.DocPayloadInto(0, nil); !ok {
+			return errors.New("payload into miss")
+		}
+		if _, ok := sv.DocPayloadSlice(0); !ok {
+			return errors.New("payload slice miss")
+		}
+		if _, _, ok := sv.TermEntry(0); !ok {
+			return errors.New("term entry miss")
+		}
+		if _, _, ok := sv.ShadowedTermDFEntry(0); !ok {
+			return errors.New("shadowed df entry miss")
+		}
+		if _, ok := sv.VectorOwnerLocalOrd(0); !ok {
+			return errors.New("vec owner miss")
+		}
+		if _, ok := sv.VectorRawBytes(0); !ok {
+			return errors.New("vec raw miss")
+		}
+		if _, ok := sv.VectorFloat32Into(0, nil); !ok {
+			return errors.New("vec f32 miss")
+		}
+		sv.ForEachTerm(func([]byte, uint32) bool { return false })
+		sv.ForEachPosting("alpha", func(uint32, uint32) bool { return false })
+		sv.ForEachShadowedTermDF(func([]byte, uint32) bool { return false })
+		return nil
+	}); err != nil {
+		t.Fatalf("SegmentView.WithFaultGuard: %v", err)
+	}
+	if _, ok := st.Segment(-1); ok {
+		t.Fatal("DeltaStack.Segment(-1) unexpectedly succeeded")
+	}
+	if _, ok := st.Segment(1); ok {
+		t.Fatal("DeltaStack.Segment(1) unexpectedly succeeded")
 	}
 	if d, ok := st.Doc(0, 0); !ok || d.ExternalID != 101 {
 		t.Fatalf("DeltaStack.Doc(0,0) = %+v, %v", d, ok)
@@ -1360,8 +1532,14 @@ func TestAccessorsOptionsNilAndPostCloseSafety(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("st.Close: %v", err)
 	}
-	if !st.Closed() || st.Segment(0) != nil || st.IsBaseShadowed(12) || st.IsDeltaDocShadowed(0, 0) {
+	if !st.Closed() || st.IsBaseShadowed(12) || st.IsDeltaDocShadowed(0, 0) {
 		t.Fatal("post-close DeltaStack unexpectedly active")
+	}
+	if _, ok := st.Segment(0); ok {
+		t.Fatal("post-close DeltaStack.Segment(0) unexpectedly succeeded")
+	}
+	if err := st.WithFaultGuard(func() error { return nil }); !errors.Is(err, ErrClosed) {
+		t.Fatalf("post-close DeltaStack.WithFaultGuard = %v, want ErrClosed", err)
 	}
 	if _, _, ok := st.LookupExternalID(101); ok {
 		t.Fatal("post-close DeltaStack.LookupExternalID unexpectedly hit")
@@ -1376,4 +1554,279 @@ func TestAccessorsOptionsNilAndPostCloseSafety(t *testing.T) {
 		nilSt.LiveDeltaDocCount() != 0 || nilSt.LiveTotalTokens() != 0 || nilSt.ShadowedBaseCount() != 0 {
 		t.Fatal("nil DeltaStack accessors returned unexpected values")
 	}
+}
+
+func TestFableR1RegressionMatrix(t *testing.T) {
+	// P0-1: Duplicate shadowed base ordinal across deltas MUST fail with ErrInvalidStack.
+	t.Run("p0-1-duplicate-base-ordinal-rejected", func(t *testing.T) {
+		b0, _ := NewBuilder(10, 1, BuilderConfig{SourceTag: "s", MinOrdinal: 1000})
+		_ = b0.ShadowBaseOrdinal(5)
+		_ = b0.RecordShadowedTermDF("alpha", 1)
+		_ = b0.AddDoc(DeltaDocInput{ExternalID: 1, Terms: []TermFreq{{Term: "alpha", TF: 1}}})
+		r0, _, err := b0.BuildBytes()
+		if err != nil {
+			t.Fatalf("b0: %v", err)
+		}
+
+		b1, _ := NewBuilder(10, 2, BuilderConfig{SourceTag: "s", MinOrdinal: 2000})
+		_ = b1.ShadowBaseOrdinal(5) // duplicates D0's shadow of base ordinal 5
+		_ = b1.RecordShadowedTermDF("alpha", 1)
+		_ = b1.AddDoc(DeltaDocInput{ExternalID: 1, Terms: []TermFreq{{Term: "alpha", TF: 1}}})
+		r1, _, err := b1.BuildBytes()
+		if err != nil {
+			t.Fatalf("b1: %v", err)
+		}
+
+		if _, err := OpenStackBytes([][]byte{r0, r1}); !errors.Is(err, ErrInvalidStack) {
+			t.Fatalf("duplicate base ordinal shadow err = %v, want ErrInvalidStack", err)
+		}
+	})
+
+	// P0-1: Redundant re-tombstone without intervening resurrection MUST fail with ErrInvalidStack,
+	// whereas valid tombstone -> resurrect -> re-tombstone succeeds with exact TermDFDelta.
+	t.Run("p0-1-redundant-tombstone-vs-resurrect-retombstone", func(t *testing.T) {
+		b0, _ := NewBuilder(10, 1, BuilderConfig{SourceTag: "s", MinOrdinal: 1000})
+		_ = b0.AddDoc(DeltaDocInput{ExternalID: 42, Terms: []TermFreq{{Term: "alpha", TF: 1}}})
+		r0, _, _ := b0.BuildBytes()
+
+		b1, _ := NewBuilder(10, 2, BuilderConfig{SourceTag: "s", MinOrdinal: 2000})
+		_ = b1.TombstoneExternalID(42)
+		r1, _, _ := b1.BuildBytes()
+
+		b2Dup, _ := NewBuilder(10, 3, BuilderConfig{SourceTag: "s", MinOrdinal: 3000})
+		_ = b2Dup.TombstoneExternalID(42) // redundant without resurrection!
+		r2Dup, _, _ := b2Dup.BuildBytes()
+
+		if _, err := OpenStackBytes([][]byte{r0, r1, r2Dup}); !errors.Is(err, ErrInvalidStack) {
+			t.Fatalf("redundant re-tombstone err = %v, want ErrInvalidStack", err)
+		}
+
+		// Valid: add (D0) -> tombstone (D1) -> resurrect (D2) -> re-tombstone (D3).
+		b2Res, _ := NewBuilder(10, 3, BuilderConfig{SourceTag: "s", MinOrdinal: 3000})
+		_ = b2Res.AddDoc(DeltaDocInput{ExternalID: 42, Terms: []TermFreq{{Term: "alpha", TF: 2}, {Term: "beta", TF: 1}}})
+		r2Res, _, _ := b2Res.BuildBytes()
+
+		b3Retomb, _ := NewBuilder(10, 4, BuilderConfig{SourceTag: "s", MinOrdinal: 4000})
+		_ = b3Retomb.TombstoneExternalID(42)
+		r3Retomb, _, _ := b3Retomb.BuildBytes()
+
+		st, err := OpenStackBytes([][]byte{r0, r1, r2Res, r3Retomb})
+		if err != nil {
+			t.Fatalf("valid resurrect -> re-tombstone failed: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		if st.LiveDeltaDocCount() != 0 {
+			t.Fatalf("LiveDeltaDocCount = %d, want 0", st.LiveDeltaDocCount())
+		}
+		if !st.IsExternalIDTombstoned(42) {
+			t.Fatal("expected ExternalID 42 tombstoned after D3")
+		}
+		if added, shadowed := st.TermDFDelta("alpha"); added != 0 || shadowed != 0 {
+			t.Fatalf("TermDFDelta(alpha) = (%d,%d), want (0,0)", added, shadowed)
+		}
+		if added, shadowed := st.TermDFDelta("beta"); added != 0 || shadowed != 0 {
+			t.Fatalf("TermDFDelta(beta) = (%d,%d), want (0,0)", added, shadowed)
+		}
+	})
+
+	// P1-3: Cross-delta GlobalOrdinal collision and base-shadow collision rejected in DeltaStack.
+	t.Run("p1-3-stack-global-ordinal-uniqueness-and-base-disjointness", func(t *testing.T) {
+		b0, _ := NewBuilder(10, 1, BuilderConfig{SourceTag: "s", MinOrdinal: 1000})
+		_ = b0.ShadowBaseOrdinal(50)
+		_ = b0.AddDoc(DeltaDocInput{ExternalID: 1}) // GlobalOrdinal=1000
+		r0, _, _ := b0.BuildBytes()
+
+		// Colliding live GlobalOrdinal=1000 with different ExternalID=2.
+		b1Dup, _ := NewBuilder(10, 2, BuilderConfig{SourceTag: "s", MinOrdinal: 1000})
+		_ = b1Dup.AddDoc(DeltaDocInput{ExternalID: 2}) // GlobalOrdinal=1000!
+		r1Dup, _, _ := b1Dup.BuildBytes()
+		if _, err := OpenStackBytes([][]byte{r0, r1Dup}); !errors.Is(err, ErrInvalidStack) {
+			t.Fatalf("duplicate live GlobalOrdinal err = %v, want ErrInvalidStack", err)
+		}
+
+		// Live delta doc GlobalOrdinal=50 colliding with D0's ShadowBaseOrdinal(50).
+		b1BaseCol, _ := NewBuilder(10, 2, BuilderConfig{SourceTag: "s", MinOrdinal: 50})
+		_ = b1BaseCol.AddDoc(DeltaDocInput{ExternalID: 2}) // GlobalOrdinal=50!
+		r1BaseCol, _, _ := b1BaseCol.BuildBytes()
+		if _, err := OpenStackBytes([][]byte{r0, r1BaseCol}); !errors.Is(err, ErrInvalidStack) {
+			t.Fatalf("live GlobalOrdinal colliding with base shadow err = %v, want ErrInvalidStack", err)
+		}
+	})
+
+	// P1-4: SQ8 extreme span > MaxFloat32 rejected; max finite span [0, MaxFloat32] dequantizes finitely in float64; -0.0 normalized.
+	t.Run("p1-4-sq8-span-guard-and-float64-dequant", func(t *testing.T) {
+		b, _ := NewBuilder(1, 1, BuilderConfig{VectorDim: 2, QuantKind: QuantSQ8})
+		if err := b.AddDoc(DeltaDocInput{
+			ExternalID: 1,
+			Vector:     []float32{-math.MaxFloat32, math.MaxFloat32},
+		}); !errors.Is(err, ErrNonFiniteFloat) || !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("SQ8 span > MaxFloat32 err = %v, want ErrNonFiniteFloat+ErrInvalidInput", err)
+		}
+
+		// Max valid span [0, MaxFloat32] + negative zero input must succeed and dequantize finitely.
+		negZero := float32(math.Copysign(0, -1))
+		if err := b.AddDoc(DeltaDocInput{
+			ExternalID: 2,
+			Vector:     []float32{negZero, math.MaxFloat32},
+		}); err != nil {
+			t.Fatalf("SQ8 valid max span AddDoc: %v", err)
+		}
+		if err := b.AddDoc(DeltaDocInput{
+			ExternalID: 3,
+			Vector:     []float32{negZero, negZero},
+		}); err != nil {
+			t.Fatalf("SQ8 -0.0 constant AddDoc: %v", err)
+		}
+		raw, _, err := b.BuildBytes()
+		if err != nil {
+			t.Fatalf("BuildBytes SQ8: %v", err)
+		}
+		seg, err := OpenBytes(raw)
+		if err != nil {
+			t.Fatalf("OpenBytes SQ8: %v", err)
+		}
+		defer func() { _ = seg.Close() }()
+
+		dst := make([]float32, 2)
+		v0, ok := seg.VectorFloat32Into(0, dst)
+		if !ok || !isFiniteFloat32(v0[0]) || !isFiniteFloat32(v0[1]) {
+			t.Fatalf("VectorFloat32Into(0) non-finite: %v (ok=%v)", v0, ok)
+		}
+		_, min1, scale1, ok := seg.VectorSQ8(1)
+		if !ok || isNegZeroFloat32(min1) || isNegZeroFloat32(scale1) {
+			t.Fatalf("SQ8 -0.0 not normalized: min=%08x scale=%08x", math.Float32bits(min1), math.Float32bits(scale1))
+		}
+	})
+
+	// P2-2, P2-3, P2-4: WriteFile no-clobber (os.ErrExist), ErrDurabilityUnknown, and SweepOrphanTemps.
+	t.Run("p2-2-p2-3-p2-4-immutable-publish-durability-and-sweep", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "immutable.vdelta")
+
+		b1, _ := NewBuilder(1, 1, BuilderConfig{})
+		sum1, err := b1.WriteFile(path)
+		if err != nil {
+			t.Fatalf("first WriteFile: %v", err)
+		}
+		origBytes, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile orig: %v", err)
+		}
+
+		// Second WriteFile to the same path MUST fail with os.ErrExist without clobbering.
+		b2, _ := NewBuilder(1, 2, BuilderConfig{})
+		_ = b2.AddDoc(DeltaDocInput{ExternalID: 777, Payload: []byte("clobber-attempt")})
+		if _, err := b2.WriteFile(path); !errors.Is(err, os.ErrExist) {
+			t.Fatalf("second WriteFile err = %v, want os.ErrExist", err)
+		}
+		afterBytes, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(origBytes, afterBytes) {
+			t.Fatal("immutable target file was modified on failed duplicate WriteFile")
+		}
+		_ = sum1
+
+		// Simulated syncDir failure wraps ErrDurabilityUnknown and returns valid summary.
+		origSync := syncDirFunc
+		syncDirFunc = func(string) error { return errors.New("injected fsync failure") }
+		defer func() { syncDirFunc = origSync }()
+
+		path2 := filepath.Join(dir, "durability.vdelta")
+		sum2, err := b2.WriteFile(path2)
+		if !errors.Is(err, ErrDurabilityUnknown) {
+			t.Fatalf("WriteFile with failed syncDir err = %v, want ErrDurabilityUnknown", err)
+		}
+		if sum2.DocCount != 1 || sum2.SizeBytes <= 0 || sum2.SHA256 == "" {
+			t.Fatalf("expected valid summary alongside ErrDurabilityUnknown, got %+v", sum2)
+		}
+		if _, statErr := os.Stat(path2); statErr != nil {
+			t.Fatalf("expected published file to exist after ErrDurabilityUnknown: %v", statErr)
+		}
+		syncDirFunc = origSync
+
+		// SweepOrphanTemps removes regular TempPrefix files, keeps real files & subdirectories.
+		orphan1 := filepath.Join(dir, TempPrefix+"deadbeef1")
+		orphan2 := filepath.Join(dir, TempPrefix+"deadbeef2")
+		subDir := filepath.Join(dir, TempPrefix+"subdir")
+		if err := os.WriteFile(orphan1, []byte("partial"), 0o600); err != nil {
+			t.Fatalf("write orphan1: %v", err)
+		}
+		if err := os.WriteFile(orphan2, []byte("partial"), 0o600); err != nil {
+			t.Fatalf("write orphan2: %v", err)
+		}
+		if err := os.Mkdir(subDir, 0o700); err != nil {
+			t.Fatalf("mkdir subdir: %v", err)
+		}
+		removed, err := SweepOrphanTemps(dir)
+		if err != nil || removed != 2 {
+			t.Fatalf("SweepOrphanTemps = (%d, %v), want (2, nil)", removed, err)
+		}
+		if _, err := os.Stat(orphan1); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("orphan1 was not removed")
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal("real segment was erroneously removed by sweep")
+		}
+		if _, err := os.Stat(subDir); err != nil {
+			t.Fatal("temp-prefixed directory was erroneously removed by sweep")
+		}
+		if _, err := SweepOrphanTemps(""); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("SweepOrphanTemps empty dir = %v, want ErrInvalidConfig", err)
+		}
+	})
+
+	// P2-5: Builder enforces Section 5 DF bound.
+	t.Run("p2-5-builder-section5-bound", func(t *testing.T) {
+		bEmpty, _ := NewBuilder(1, 1, BuilderConfig{})
+		_ = bEmpty.RecordShadowedTermDF("alpha", 1)
+		if _, _, err := bEmpty.BuildBytes(); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Section 5 on empty delta err = %v, want ErrInvalidInput", err)
+		}
+		_ = bEmpty.ShadowBaseOrdinal(1)
+		_ = bEmpty.RecordShadowedTermDF("alpha", 5) // total 6 > maxPossible 1
+		if _, _, err := bEmpty.BuildBytes(); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("Section 5 exceeding maxPossible err = %v, want ErrInvalidInput", err)
+		}
+	})
+
+	// P2-7 & P2-8: Random process hash seed and cross-segment QuantKind / VectorDim / SourceTag consistency.
+	t.Run("p2-7-p2-8-seed-and-stack-consistency", func(t *testing.T) {
+		if processHashSeed == 0 {
+			t.Fatal("expected non-zero processHashSeed")
+		}
+
+		bA, _ := NewBuilder(5, 1, BuilderConfig{SourceTag: "src-a", MinOrdinal: 100, VectorDim: 4, QuantKind: QuantFloat32})
+		_ = bA.AddDoc(DeltaDocInput{ExternalID: 1, Vector: []float32{1, 2, 3, 4}})
+		rawA, _, _ := bA.BuildBytes()
+
+		// Mismatched SourceTag rejected by default, allowed with WithAllowMixedSourceTags(true).
+		bTagB, _ := NewBuilder(5, 2, BuilderConfig{SourceTag: "src-b", MinOrdinal: 200, VectorDim: 4, QuantKind: QuantFloat32})
+		_ = bTagB.AddDoc(DeltaDocInput{ExternalID: 2, Vector: []float32{1, 2, 3, 4}})
+		rawTagB, _, _ := bTagB.BuildBytes()
+
+		if _, err := OpenStackBytes([][]byte{rawA, rawTagB}); !errors.Is(err, ErrInvalidStack) || !errors.Is(err, ErrSourceTagMismatch) {
+			t.Fatalf("mixed SourceTag default err = %v, want ErrInvalidStack+ErrSourceTagMismatch", err)
+		}
+		stMixed, err := OpenStackBytes([][]byte{rawA, rawTagB}, WithAllowMixedSourceTags(true))
+		if err != nil {
+			t.Fatalf("WithAllowMixedSourceTags(true) failed: %v", err)
+		}
+		_ = stMixed.Close()
+
+		// Mismatched VectorDim rejected.
+		bDim8, _ := NewBuilder(5, 2, BuilderConfig{SourceTag: "src-a", MinOrdinal: 200, VectorDim: 8, QuantKind: QuantFloat32})
+		_ = bDim8.AddDoc(DeltaDocInput{ExternalID: 2, Vector: []float32{1, 2, 3, 4, 5, 6, 7, 8}})
+		rawDim8, _, _ := bDim8.BuildBytes()
+		if _, err := OpenStackBytes([][]byte{rawA, rawDim8}); !errors.Is(err, ErrInvalidStack) || !errors.Is(err, ErrVectorDimMismatch) {
+			t.Fatalf("mismatched VectorDim err = %v, want ErrInvalidStack+ErrVectorDimMismatch", err)
+		}
+
+		// Mismatched QuantKind rejected.
+		bSQ8, _ := NewBuilder(5, 2, BuilderConfig{SourceTag: "src-a", MinOrdinal: 200, VectorDim: 4, QuantKind: QuantSQ8})
+		_ = bSQ8.AddDoc(DeltaDocInput{ExternalID: 2, Vector: []float32{1, 2, 3, 4}})
+		rawSQ8, _, _ := bSQ8.BuildBytes()
+		if _, err := OpenStackBytes([][]byte{rawA, rawSQ8}); !errors.Is(err, ErrInvalidStack) {
+			t.Fatalf("mismatched QuantKind err = %v, want ErrInvalidStack", err)
+		}
+	})
 }

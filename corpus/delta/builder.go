@@ -14,7 +14,22 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"unicode/utf8"
+)
+
+// TempPrefix marks temporary staging files created by Builder.WriteFile prior
+// to atomic publication and swept by SweepOrphanTemps.
+const TempPrefix = ".tmp-vdelta-"
+
+// syncDirFunc defaults to syncDir and is overridden only in white-box tests to
+// exercise ErrDurabilityUnknown error paths deterministically.
+var syncDirFunc = syncDir
+
+const (
+	ordinalModeUnset uint8 = iota
+	ordinalModeAuto
+	ordinalModeExplicit
 )
 
 // BuilderConfig configures an immutable VDELTA01 segment built by Builder.
@@ -23,9 +38,11 @@ type BuilderConfig struct {
 	// no control characters) stored in the header.
 	SourceTag string
 	// MinOrdinal is an optional starting global ordinal for documents added to
-	// this delta. When non-zero, documents with GlobalOrdinal == 0 are assigned
-	// MinOrdinal + localOrd sequentially, and documents with a non-zero
-	// GlobalOrdinal < MinOrdinal are rejected.
+	// this delta. When documents leave GlobalOrdinal == 0 (auto-assign mode),
+	// Builder assigns MinOrdinal + localOrd sequentially. When documents specify
+	// explicit non-zero GlobalOrdinals, every ordinal must be unique and
+	// >= MinOrdinal. Mixing auto-assigned (0) and explicit non-zero ordinals
+	// within the same delta is rejected.
 	MinOrdinal uint32
 	// VectorDim is the fixed vector dimension for Section 4. Must be 0 when
 	// QuantKind == QuantNone and > 0 otherwise.
@@ -55,8 +72,10 @@ type DeltaDocInput struct {
 	// ExternalID is the caller's unique 64-bit external document hash/ID.
 	// Duplicate ExternalIDs within the same delta segment are rejected.
 	ExternalID uint64
-	// GlobalOrdinal is the document's global ordinal. When 0 and
-	// BuilderConfig.MinOrdinal > 0, Builder assigns MinOrdinal + localOrd.
+	// GlobalOrdinal is the document's unique global ordinal. Either leave
+	// GlobalOrdinal == 0 for every document in the delta (auto-assigned as
+	// MinOrdinal + localOrd) or supply an explicit unique non-zero ordinal for
+	// every document. Mixing auto and explicit modes within one delta fails.
 	GlobalOrdinal uint32
 	// Flags stores caller-defined per-document flags.
 	Flags uint32
@@ -135,6 +154,8 @@ type Builder struct {
 	shadowedTermDF  map[string]uint32
 
 	seenExtIDs   map[uint64]struct{}
+	seenOrdinals map[uint32]struct{}
+	ordinalMode  uint8
 	docs         []builderDoc
 	payloadBlob  []byte
 	totalTokens  uint64
@@ -162,15 +183,20 @@ func NewBuilder(baseGen, deltaSeq uint64, cfg BuilderConfig) (*Builder, error) {
 		tombstoneExtSet: make(map[uint64]struct{}),
 		shadowedTermDF:  make(map[string]uint32),
 		seenExtIDs:      make(map[uint64]struct{}),
+		seenOrdinals:    make(map[uint32]struct{}),
 		postings:        make(map[string][]builderPosting),
 	}, nil
 }
 
 // ShadowBaseOrdinal marks baseOrdinal as shadowed (deleted or superseded) in
 // the base corpus segment. Repeated calls with the same ordinal are idempotent.
+// Fails with ErrInvalidInput if ord collides with a delta document's GlobalOrdinal.
 func (b *Builder) ShadowBaseOrdinal(ord uint32) error {
 	if b == nil {
 		return fmt.Errorf("%w: nil builder", ErrInvalidConfig)
+	}
+	if _, collides := b.seenOrdinals[ord]; collides {
+		return fmt.Errorf("%w: shadowed base ordinal %d collides with delta document global ordinal", ErrInvalidInput, ord)
 	}
 	if _, exists := b.shadowBaseSet[ord]; exists {
 		return nil
@@ -184,10 +210,16 @@ func (b *Builder) ShadowBaseOrdinal(ord uint32) error {
 
 // TombstoneExternalID records extHash in Section 1's TombstonedExternalIDs
 // table to shadow a base or earlier delta document carrying ExternalID extHash.
-// Repeated calls with the same extHash are idempotent.
+// Repeated calls with the same extHash are idempotent. Fails with
+// ErrInvalidInput if a document with the same ExternalID was already added to
+// this delta (a single delta cannot simultaneously insert and tombstone the
+// same ExternalID).
 func (b *Builder) TombstoneExternalID(extHash uint64) error {
 	if b == nil {
 		return fmt.Errorf("%w: nil builder", ErrInvalidConfig)
+	}
+	if _, dupDoc := b.seenExtIDs[extHash]; dupDoc {
+		return fmt.Errorf("%w: cannot tombstone external ID 0x%016x already added in this delta", ErrInvalidInput, extHash)
 	}
 	if _, exists := b.tombstoneExtSet[extHash]; exists {
 		return nil
@@ -202,6 +234,13 @@ func (b *Builder) TombstoneExternalID(extHash uint64) error {
 // RecordShadowedTermDF records that count newly shadowed base documents in this
 // delta contained term. Repeated calls for the same term accumulate counts.
 // A zero count is ignored after validating that term is non-empty valid UTF-8.
+//
+// Contract: Section 5 stores strictly newly-shadowed base document DF
+// contributions for this delta so DeltaStack.TermDFDelta does not double-count
+// base documents across stacked deltas. Callers whose base handles can overlap
+// across deltas (for example ordinal in one delta and external ID in another)
+// should compute exact shadowed base DF against the base segment using the
+// stack's merged shadow mask.
 func (b *Builder) RecordShadowedTermDF(term string, count uint32) error {
 	if b == nil {
 		return fmt.Errorf("%w: nil builder", ErrInvalidConfig)
@@ -237,19 +276,38 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 	if _, dup := b.seenExtIDs[doc.ExternalID]; dup {
 		return fmt.Errorf("%w: 0x%016x", ErrDuplicateExternalID, doc.ExternalID)
 	}
+	if _, tomb := b.tombstoneExtSet[doc.ExternalID]; tomb {
+		return fmt.Errorf("%w: cannot add external ID 0x%016x already tombstoned in this delta", ErrInvalidInput, doc.ExternalID)
+	}
 
 	localOrd := uint32(len(b.docs))
-	globalOrd := doc.GlobalOrdinal
-	if globalOrd == 0 {
-		if b.cfg.MinOrdinal > 0 {
-			g := uint64(b.cfg.MinOrdinal) + uint64(localOrd)
-			if g > math.MaxUint32 {
-				return fmt.Errorf("%w: auto-assigned global ordinal %d overflows uint32", ErrTooLarge, g)
-			}
-			globalOrd = uint32(g)
+	var globalOrd uint32
+	var nextMode uint8
+	if doc.GlobalOrdinal == 0 {
+		if b.ordinalMode == ordinalModeExplicit {
+			return fmt.Errorf("%w: cannot mix auto-assigned (0) and explicit global ordinals within one delta", ErrInvalidInput)
 		}
-	} else if b.cfg.MinOrdinal > 0 && globalOrd < b.cfg.MinOrdinal {
-		return fmt.Errorf("%w: global ordinal %d < configured min ordinal %d", ErrInvalidInput, globalOrd, b.cfg.MinOrdinal)
+		g := uint64(b.cfg.MinOrdinal) + uint64(localOrd)
+		if g > math.MaxUint32 {
+			return fmt.Errorf("%w: auto-assigned global ordinal %d overflows uint32", ErrTooLarge, g)
+		}
+		globalOrd = uint32(g)
+		nextMode = ordinalModeAuto
+	} else {
+		if b.ordinalMode == ordinalModeAuto {
+			return fmt.Errorf("%w: cannot mix auto-assigned (0) and explicit global ordinals within one delta", ErrInvalidInput)
+		}
+		if b.cfg.MinOrdinal > 0 && doc.GlobalOrdinal < b.cfg.MinOrdinal {
+			return fmt.Errorf("%w: global ordinal %d < configured min ordinal %d", ErrInvalidInput, doc.GlobalOrdinal, b.cfg.MinOrdinal)
+		}
+		globalOrd = doc.GlobalOrdinal
+		nextMode = ordinalModeExplicit
+	}
+	if _, dupOrd := b.seenOrdinals[globalOrd]; dupOrd {
+		return fmt.Errorf("%w: duplicate global ordinal %d within delta", ErrInvalidInput, globalOrd)
+	}
+	if _, collidesBase := b.shadowBaseSet[globalOrd]; collidesBase {
+		return fmt.Errorf("%w: global ordinal %d collides with shadowed base ordinal", ErrInvalidInput, globalOrd)
 	}
 
 	if uint64(len(doc.Payload)) > math.MaxUint32 {
@@ -264,8 +322,14 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 		return fmt.Errorf("%w: total token count overflows uint64", ErrTooLarge)
 	}
 
-	// Validate vector before mutating builder state.
+	// Validate vector (including SQ8 span/finiteness) before mutating builder state.
 	hasVec := len(doc.Vector) > 0
+	var (
+		sq8Codes  []byte
+		sq8Meta   builderSQ8Meta
+		sq8RawMin float64
+		sq8RawMax float64
+	)
 	if b.cfg.QuantKind == QuantNone {
 		if hasVec {
 			return fmt.Errorf("%w: %w: vector provided when QuantKind is QuantNone", ErrInvalidInput, ErrVectorDimMismatch)
@@ -281,6 +345,16 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 			if !isFiniteFloat32(v) {
 				return fmt.Errorf("%w: %w: coordinate %d is %v", ErrInvalidInput, ErrNonFiniteFloat, i, v)
 			}
+		}
+		if b.cfg.QuantKind == QuantSQ8 {
+			sq8Codes = make([]byte, int(b.cfg.VectorDim))
+			minVal, scale, rawMin, rawMax, qErr := quantizeSQ8Vector(doc.Vector, sq8Codes)
+			if qErr != nil {
+				return qErr
+			}
+			sq8Meta = builderSQ8Meta{minVal: minVal, scale: scale}
+			sq8RawMin = rawMin
+			sq8RawMax = rawMax
 		}
 	}
 
@@ -322,27 +396,26 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 		case QuantFloat32:
 			b.vecF32Data = append(b.vecF32Data, doc.Vector...)
 		case QuantSQ8:
-			dim := int(b.cfg.VectorDim)
-			start := len(b.vecSQ8Data)
-			b.vecSQ8Data = append(b.vecSQ8Data, make([]byte, dim)...)
-			minVal, scale, rawMin, rawMax := quantizeSQ8Vector(doc.Vector, b.vecSQ8Data[start:start+dim])
-			b.vecSQ8Meta = append(b.vecSQ8Meta, builderSQ8Meta{minVal: minVal, scale: scale})
+			b.vecSQ8Data = append(b.vecSQ8Data, sq8Codes...)
+			b.vecSQ8Meta = append(b.vecSQ8Meta, sq8Meta)
 			if !b.hasVecBounds {
-				b.vecGlobalMin = rawMin
-				b.vecGlobalMax = rawMax
+				b.vecGlobalMin = sq8RawMin
+				b.vecGlobalMax = sq8RawMax
 				b.hasVecBounds = true
 			} else {
-				if rawMin < b.vecGlobalMin {
-					b.vecGlobalMin = rawMin
+				if sq8RawMin < b.vecGlobalMin {
+					b.vecGlobalMin = sq8RawMin
 				}
-				if rawMax > b.vecGlobalMax {
-					b.vecGlobalMax = rawMax
+				if sq8RawMax > b.vecGlobalMax {
+					b.vecGlobalMax = sq8RawMax
 				}
 			}
 		}
 	}
 
+	b.ordinalMode = nextMode
 	b.seenExtIDs[doc.ExternalID] = struct{}{}
+	b.seenOrdinals[globalOrd] = struct{}{}
 	b.docs = append(b.docs, builderDoc{
 		externalID:    doc.ExternalID,
 		globalOrdinal: globalOrd,
@@ -364,11 +437,13 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 }
 
 // quantizeSQ8Vector encodes src into unsigned 8-bit codes in dst using
-// per-vector affine scaling v_hat[i] = minVal + scale*dst[i].
-func quantizeSQ8Vector(src []float32, dst []byte) (minVal, scale float32, rawMin, rawMax float64) {
+// per-vector affine scaling v_hat[i] = float32(float64(minVal) + float64(scale)*float64(dst[i])).
+// Rejects vector spans exceeding math.MaxFloat32 so dequantization is
+// guaranteed finite and identical across architectures.
+func quantizeSQ8Vector(src []float32, dst []byte) (minVal, scale float32, rawMin, rawMax float64, err error) {
 	n := len(src)
 	if n == 0 {
-		return 0, 0, 0, 0
+		return 0, 0, 0, 0, nil
 	}
 	minV := float64(src[0])
 	maxV := minV
@@ -382,11 +457,23 @@ func quantizeSQ8Vector(src []float32, dst []byte) (minVal, scale float32, rawMin
 		}
 	}
 	span := maxV - minV
-	if span <= 0 || math.IsNaN(span) || math.IsInf(span, 0) {
+	if math.IsNaN(span) || math.IsInf(span, 0) || span > math.MaxFloat32 {
+		return 0, 0, 0, 0, fmt.Errorf("%w: %w: SQ8 vector span %g exceeds max float32", ErrInvalidInput, ErrNonFiniteFloat, span)
+	}
+	if span <= 0 {
 		clear(dst[:n])
-		return float32(minV), 0, minV, maxV
+		return normalizeFloat32Zero(float32(minV)), 0, minV, maxV, nil
 	}
 	scale64 := span / 255.0
+	minF := normalizeFloat32Zero(float32(minV))
+	scaleF := normalizeFloat32Zero(float32(scale64))
+	if scaleF == 0 {
+		clear(dst[:n])
+		return minF, 0, minV, maxV, nil
+	}
+	if !isFiniteFloat32(float32(float64(minF) + float64(scaleF)*255.0)) {
+		return 0, 0, 0, 0, fmt.Errorf("%w: %w: SQ8 dequantization upper bound overflows float32", ErrInvalidInput, ErrNonFiniteFloat)
+	}
 	invScale := 255.0 / span
 	for i := 0; i < n; i++ {
 		qf := math.Round((float64(src[i]) - minV) * invScale)
@@ -397,7 +484,7 @@ func quantizeSQ8Vector(src []float32, dst []byte) (minVal, scale float32, rawMin
 		}
 		dst[i] = uint8(qf)
 	}
-	return float32(minV), float32(scale64), minV, maxV
+	return minF, scaleF, minV, maxV, nil
 }
 
 // BuildBytes serializes the accumulated delta segment into a canonical
@@ -411,13 +498,17 @@ func (b *Builder) BuildBytes() ([]byte, DeltaSummary, error) {
 	return b.encodeWithLimit(uint64(math.MaxInt))
 }
 
-// WriteFile atomically writes the canonical VDELTA01 delta segment to path
-// using an exclusive temporary file (O_CREATE|O_EXCL, 0600), fsync, os.Rename,
-// and parent directory fsync, returning a manifest.DeltaRef-compatible
-// DeltaSummary (exact SizeBytes and lowercase 64-hex SHA256).
+// WriteFile atomically publishes the canonical VDELTA01 delta segment to path
+// using an exclusive temporary file (O_CREATE|O_EXCL, 0600), fsync, hard-link
+// publication (os.Link, failing closed with os.ErrExist rather than clobbering
+// an existing immutable segment), temp unlink, and parent directory fsync,
+// returning a manifest.DeltaRef-compatible DeltaSummary (exact SizeBytes and
+// lowercase 64-hex SHA256).
 //
-// Any failure prior to os.Rename removes the temporary file without leaving
-// partial output at path.
+// Any failure prior to os.Link removes the temporary file without leaving
+// partial output at path. If the trailing parent directory fsync fails after
+// publication succeeds, WriteFile returns the populated summary along with an
+// error wrapping ErrDurabilityUnknown.
 func (b *Builder) WriteFile(path string) (DeltaSummary, error) {
 	if b == nil {
 		return DeltaSummary{}, fmt.Errorf("%w: nil builder", ErrInvalidConfig)
@@ -437,14 +528,11 @@ func (b *Builder) WriteFile(path string) (DeltaSummary, error) {
 		return DeltaSummary{}, err
 	}
 	tmpClosed := false
-	keepTmp := false
 	defer func() {
 		if !tmpClosed {
 			_ = tmp.Close()
 		}
-		if !keepTmp {
-			_ = os.Remove(tmpPath)
-		}
+		_ = os.Remove(tmpPath)
 	}()
 
 	if err := writeAll(tmp, raw); err != nil {
@@ -458,15 +546,60 @@ func (b *Builder) WriteFile(path string) (DeltaSummary, error) {
 		return DeltaSummary{}, fmt.Errorf("delta: close temp file %q: %w", tmpPath, err)
 	}
 
-	if err := os.Rename(tmpPath, path); err != nil {
-		return DeltaSummary{}, fmt.Errorf("delta: atomic rename %q -> %q: %w", tmpPath, path, err)
+	if err := os.Link(tmpPath, path); err != nil {
+		return DeltaSummary{}, fmt.Errorf("delta: publish immutable segment %q: %w", path, err)
 	}
-	keepTmp = true
+	_ = os.Remove(tmpPath)
 
-	if err := syncDir(dir); err != nil {
-		return summary, fmt.Errorf("delta: renamed to %q, but fsync parent directory failed: %w", path, err)
+	if err := syncDirFunc(dir); err != nil {
+		return summary, fmt.Errorf("%w: %q: %w", ErrDurabilityUnknown, path, err)
 	}
 	return summary, nil
+}
+
+// SweepOrphanTemps removes orphaned regular temporary staging files matching
+// TempPrefix inside dir (left behind by a crash prior to publication) without
+// following symlinks or touching directories, then fsyncs dir if any files
+// were removed.
+func SweepOrphanTemps(dir string) (int, error) {
+	if dir == "" {
+		return 0, fmt.Errorf("%w: empty directory", ErrInvalidConfig)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, fmt.Errorf("delta: read dir %q for orphan sweep: %w", dir, err)
+	}
+	removed := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, TempPrefix) {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		info, lerr := os.Lstat(full)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return removed, fmt.Errorf("delta: lstat temp file %q: %w", full, lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		if err := os.Remove(full); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return removed, fmt.Errorf("delta: remove orphaned temp %q: %w", full, err)
+		}
+		removed++
+	}
+	if removed > 0 {
+		if err := syncDirFunc(dir); err != nil {
+			return removed, fmt.Errorf("delta: fsync dir %q after orphan sweep: %w", dir, err)
+		}
+	}
+	return removed, nil
 }
 
 func (b *Builder) encodeWithLimit(maxBytes uint64) ([]byte, DeltaSummary, error) {
@@ -858,10 +991,10 @@ func (b *Builder) buildSection4(maxBytes uint64) ([]byte, error) {
 		strideBytes = uint32(dim)
 		metaStrideBytes = sq8MetaEntrySize
 		if b.hasVecBounds {
-			globalMin = float32(b.vecGlobalMin)
+			globalMin = normalizeFloat32Zero(float32(b.vecGlobalMin))
 			span := b.vecGlobalMax - b.vecGlobalMin
 			if span > 0 {
-				globalScale = float32(span / 255.0)
+				globalScale = normalizeFloat32Zero(float32(span / 255.0))
 			}
 		}
 	default:
@@ -924,13 +1057,20 @@ func (b *Builder) buildSection5(maxBytes uint64) ([]byte, uint32, error) {
 	if nTerms == 0 {
 		return nil, 0, nil
 	}
+	maxPossible := uint64(len(b.shadowBaseSet)) + uint64(len(b.tombstoneExtSet)) + uint64(len(b.docs))
+	if maxPossible == 0 {
+		return nil, 0, fmt.Errorf("%w: shadowed term DF entries require at least one shadowed base ordinal, tombstone, or document", ErrInvalidInput)
+	}
 	if uint64(nTerms) > math.MaxUint32 {
 		return nil, 0, fmt.Errorf("%w: shadowed term DF count exceeds uint32", ErrTooLarge)
 	}
 
 	terms := make([]string, 0, nTerms)
 	var termBytesLen uint64
-	for term := range b.shadowedTermDF {
+	for term, df := range b.shadowedTermDF {
+		if uint64(df) > maxPossible {
+			return nil, 0, fmt.Errorf("%w: shadowed term DF %d for %q exceeds max bound %d", ErrInvalidInput, df, term, maxPossible)
+		}
 		terms = append(terms, term)
 		termBytesLen += uint64(len(term))
 	}
@@ -975,7 +1115,7 @@ func createExclusiveTemp(dir string) (string, *os.File, error) {
 		if _, err := rand.Read(rnd[:]); err != nil {
 			return "", nil, fmt.Errorf("delta: generate temp suffix: %w", err)
 		}
-		name := ".tmp-vdelta-" + hex.EncodeToString(rnd[:])
+		name := TempPrefix + hex.EncodeToString(rnd[:])
 		tmpPath := filepath.Join(dir, name)
 		f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {

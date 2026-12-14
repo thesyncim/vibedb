@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -16,11 +17,12 @@ import (
 type OpenOption func(*openConfig)
 
 type openConfig struct {
-	checkBaseGen      bool
-	expectedBaseGen   uint64
-	checkSourceTag    bool
-	expectedSourceTag string
-	panicOnFault      bool
+	checkBaseGen         bool
+	expectedBaseGen      uint64
+	checkSourceTag       bool
+	expectedSourceTag    string
+	allowMixedSourceTags bool
+	panicOnFault         bool
 }
 
 func defaultOpenConfig() openConfig {
@@ -53,6 +55,15 @@ func WithExpectedSourceTag(tag string) OpenOption {
 func WithPanicOnFault(enable bool) OpenOption {
 	return func(c *openConfig) {
 		c.panicOnFault = enable
+	}
+}
+
+// WithAllowMixedSourceTags permits OpenStack and OpenStackBytes to stack
+// segments with differing Header().SourceTag() values (default false, which
+// enforces identical SourceTag across all segments in a stack).
+func WithAllowMixedSourceTags(allow bool) OpenOption {
+	return func(c *openConfig) {
+		c.allowMixedSourceTags = allow
 	}
 }
 
@@ -422,6 +433,7 @@ func (s *Segment) parseSection2(sec []byte) (uint32, error) {
 	var totalTokens uint64
 	var payloadCursor uint64
 	var vecDocs uint32
+	globalOrds := make([]uint32, docCount)
 	for i := uint32(0); i < docCount; i++ {
 		off := int(i) * int(DeltaDocRecordSize)
 		d, reserved := decodeDeltaDocRaw(docTable[off : off+int(DeltaDocRecordSize)])
@@ -432,6 +444,15 @@ func (s *Segment) parseSection2(sec []byte) (uint32, error) {
 			return 0, fmt.Errorf("%w: section 2 doc %d global_ordinal %d < min_ordinal %d",
 				ErrCorruptDelta, i, d.GlobalOrdinal, s.header.MinOrdinal)
 		}
+		if s.isShadowedPinned(d.GlobalOrdinal) {
+			return 0, fmt.Errorf("%w: section 2 doc %d global_ordinal %d collides with section 1 shadowed base ordinal",
+				ErrCorruptDelta, i, d.GlobalOrdinal)
+		}
+		if s.isExternalIDShadowedPinned(d.ExternalID) {
+			return 0, fmt.Errorf("%w: section 2 doc %d external_id 0x%016x is simultaneously tombstoned in section 1",
+				ErrCorruptDelta, i, d.ExternalID)
+		}
+		globalOrds[i] = d.GlobalOrdinal
 		var tokCarry uint64
 		totalTokens, tokCarry = bits.Add64(totalTokens, uint64(d.TokenCount), 0)
 		if tokCarry != 0 {
@@ -460,6 +481,12 @@ func (s *Segment) parseSection2(sec []byte) (uint32, error) {
 					ErrCorruptDelta, i, d.VectorIndex, s.header.VectorCount)
 			}
 			vecDocs++
+		}
+	}
+	slices.Sort(globalOrds)
+	for i := 1; i < len(globalOrds); i++ {
+		if globalOrds[i] == globalOrds[i-1] {
+			return 0, fmt.Errorf("%w: section 2 duplicate global_ordinal %d", ErrCorruptDelta, globalOrds[i])
 		}
 	}
 	if payloadCursor != payloadLen {
@@ -686,8 +713,9 @@ func (s *Segment) parseSection4(sec []byte, vecDocCount uint32) error {
 	if dim != s.header.VectorDim || qKind != s.header.QuantKind || qKind == QuantNone || dim == 0 {
 		return fmt.Errorf("%w: section 4 vector config mismatch (dim=%d quant=%d)", ErrCorruptDelta, dim, qKind)
 	}
-	if !isFiniteFloat32(globalMin) || !isFiniteFloat32(globalScale) || globalScale < 0 {
-		return fmt.Errorf("%w: section 4 non-finite or negative global quantization params", ErrCorruptDelta)
+	if !isFiniteFloat32(globalMin) || !isFiniteFloat32(globalScale) || globalScale < 0 ||
+		isNegZeroFloat32(globalMin) || isNegZeroFloat32(globalScale) {
+		return fmt.Errorf("%w: section 4 invalid global quantization params", ErrCorruptDelta)
 	}
 
 	switch qKind {
@@ -761,12 +789,23 @@ func (s *Segment) parseSection4(sec []byte, vecDocCount uint32) error {
 			}
 		}
 	case QuantSQ8:
+		dimInt := int(dim)
 		for v := uint32(0); v < vecCount; v++ {
 			off := int(v) * int(sq8MetaEntrySize)
 			minVal := math.Float32frombits(binary.LittleEndian.Uint32(metaSlice[off : off+4]))
 			scale := math.Float32frombits(binary.LittleEndian.Uint32(metaSlice[off+4 : off+8]))
-			if !isFiniteFloat32(minVal) || !isFiniteFloat32(scale) || scale < 0 {
+			if !isFiniteFloat32(minVal) || !isFiniteFloat32(scale) || scale < 0 ||
+				isNegZeroFloat32(minVal) || isNegZeroFloat32(scale) {
 				return fmt.Errorf("%w: section 4 invalid SQ8 meta for vector %d", ErrCorruptDelta, v)
+			}
+			if !isFiniteFloat32(float32(float64(minVal) + float64(scale)*255.0)) {
+				return fmt.Errorf("%w: section 4 SQ8 vector %d dequantization upper bound overflows float32", ErrCorruptDelta, v)
+			}
+			if scale == 0 {
+				dOff := int(v) * dimInt
+				if !isAllZero(dataSlice[dOff : dOff+dimInt]) {
+					return fmt.Errorf("%w: section 4 SQ8 vector %d has non-zero codes with zero scale", ErrCorruptDelta, v)
+				}
 			}
 		}
 	}
@@ -801,6 +840,10 @@ func (s *Segment) parseSection5(sec []byte) error {
 	}
 	if termCount == 0 {
 		return fmt.Errorf("%w: section 5 present with zero term_count", ErrCorruptDelta)
+	}
+	maxPossibleDF := uint64(s.shadowBaseCount) + uint64(s.extTombstoneCount) + uint64(s.header.DocCount)
+	if maxPossibleDF == 0 {
+		return fmt.Errorf("%w: section 5 present with zero shadowed base ordinals, tombstones, or docs", ErrCorruptDelta)
 	}
 	if entrySize != shadowedDFEntrySize {
 		return fmt.Errorf("%w: section 5 entry_size %d != %d", ErrCorruptDelta, entrySize, shadowedDFEntrySize)
@@ -847,8 +890,8 @@ func (s *Segment) parseSection5(sec []byte) error {
 			return fmt.Errorf("%w: section 5 terms not strictly sorted at %d", ErrCorruptDelta, i)
 		}
 		prevTerm = term
-		if df == 0 {
-			return fmt.Errorf("%w: section 5 entry %d has zero shadowed DF", ErrCorruptDelta, i)
+		if df == 0 || uint64(df) > maxPossibleDF {
+			return fmt.Errorf("%w: section 5 entry %d shadowed DF %d outside [1, %d]", ErrCorruptDelta, i, df, maxPossibleDF)
 		}
 	}
 	if termCursor != termBytesLen {
@@ -1142,7 +1185,9 @@ func (s *Segment) TombstonedExternalIDAt(idx uint32) (uint64, bool) {
 }
 
 // ForEachShadowedBaseOrdinal iterates all shadowed base ordinals in strictly
-// increasing order until exhausted or fn returns false. Zero allocations.
+// increasing order until exhausted or fn returns false. Callers must not
+// invoke Close synchronously inside fn (doing so deadlocks waiting for the
+// active reader pin to drain). Zero allocations.
 func (s *Segment) ForEachShadowedBaseOrdinal(fn func(baseOrd uint32) bool) {
 	if fn == nil || s == nil || s.region == nil || s.shadowBaseCount == 0 {
 		return
@@ -1160,7 +1205,9 @@ func (s *Segment) ForEachShadowedBaseOrdinal(fn func(baseOrd uint32) bool) {
 }
 
 // ForEachTombstonedExternalID iterates all tombstoned external IDs in strictly
-// increasing order until exhausted or fn returns false. Zero allocations.
+// increasing order until exhausted or fn returns false. Callers must not
+// invoke Close synchronously inside fn (doing so deadlocks waiting for the
+// active reader pin to drain). Zero allocations.
 func (s *Segment) ForEachTombstonedExternalID(fn func(extHash uint64) bool) {
 	if fn == nil || s == nil || s.region == nil || s.extTombstoneCount == 0 {
 		return
@@ -1381,7 +1428,8 @@ func (s *Segment) termEntryPinned(idx uint32) ([]byte, uint32) {
 }
 
 // ForEachTerm iterates all terms in lexicographic order until exhausted or fn
-// returns false. Callers must not retain the term slice after fn returns.
+// returns false. Callers must not retain the term slice after fn returns and
+// must not invoke Close synchronously inside fn (deadlock hazard).
 // Zero allocations.
 func (s *Segment) ForEachTerm(fn func(term []byte, df uint32) bool) {
 	if fn == nil || s == nil || s.region == nil || s.termCount == 0 {
@@ -1401,7 +1449,8 @@ func (s *Segment) ForEachTerm(fn func(term []byte, df uint32) bool) {
 
 // ForEachPosting decodes and iterates all (localOrd, tf) postings for term in
 // strictly increasing localOrd order until exhausted or fn returns false.
-// Zero allocations.
+// Callers must not invoke Close synchronously inside fn (doing so deadlocks
+// waiting for the active reader pin to drain). Zero allocations.
 func (s *Segment) ForEachPosting(term string, fn func(localOrd uint32, tf uint32) bool) {
 	if fn == nil || s == nil || s.region == nil || s.termCount == 0 || term == "" {
 		return
@@ -1523,12 +1572,12 @@ func (s *Segment) VectorFloat32Into(vecIdx uint32, dst []float32) ([]float32, bo
 		return out, true
 	case QuantSQ8:
 		mOff := int(vecIdx) * int(sq8MetaEntrySize)
-		minVal := math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff : mOff+4]))
-		scale := math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff+4 : mOff+8]))
+		min64 := float64(math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff : mOff+4])))
+		scale64 := float64(math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff+4 : mOff+8])))
 		dOff := int(vecIdx) * dim
 		codes := s.vecDataRaw[dOff : dOff+dim]
 		for i := 0; i < dim; i++ {
-			out[i] = minVal + scale*float32(codes[i])
+			out[i] = float32(min64 + scale64*float64(codes[i]))
 		}
 		return out, true
 	default:
@@ -1599,7 +1648,9 @@ func (s *Segment) ShadowedTermDFEntry(idx uint32) (term []byte, shadowedDF uint3
 }
 
 // ForEachShadowedTermDF iterates all Section 5 entries in lexicographic order
-// until exhausted or fn returns false. Zero allocations.
+// until exhausted or fn returns false. Callers must not invoke Close
+// synchronously inside fn (doing so deadlocks waiting for the active reader
+// pin to drain). Zero allocations.
 func (s *Segment) ForEachShadowedTermDF(fn func(term []byte, shadowedDF uint32) bool) {
 	if fn == nil || s == nil || s.region == nil || s.shadowedDFCount == 0 {
 		return

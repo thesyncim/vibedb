@@ -1,6 +1,7 @@
 package delta
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -9,9 +10,26 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 const stackClosedBit int64 = 1 << 62
+
+// processHashSeed is initialized once per process from crypto/rand so the
+// open-addressed live ExternalID lookup table cannot be attacked with
+// predictable collision chains derived from BaseGen or DeltaSeq.
+var processHashSeed = initProcessHashSeed()
+
+func initProcessHashSeed() uint64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		if s := binary.LittleEndian.Uint64(b[:]); s != 0 {
+			return s
+		}
+	}
+	return 0x517cc1b727220a95
+}
 
 type liveExtSlot struct {
 	extID         uint64
@@ -25,19 +43,157 @@ type overwrittenTermEntry struct {
 	count  uint32
 }
 
+// SegmentView provides non-closable, read-only access to one immutable delta
+// segment owned by a DeltaStack. Segment lifecycle is controlled exclusively by
+// the owning DeltaStack so callers cannot close an individual segment out from
+// under an active stack.
+type SegmentView struct {
+	seg *Segment
+}
+
+// Valid reports whether v references a non-nil open segment.
+func (v SegmentView) Valid() bool { return v.seg != nil && !v.seg.Closed() }
+
+// Header returns a copy of the segment's validated VDELTA01 header.
+func (v SegmentView) Header() Header { return v.seg.Header() }
+
+// BaseGen returns the segment's base generation.
+func (v SegmentView) BaseGen() uint64 { return v.seg.BaseGen() }
+
+// DeltaSeq returns the segment's delta sequence number.
+func (v SegmentView) DeltaSeq() uint64 { return v.seg.DeltaSeq() }
+
+// SourceTag returns the segment's logical source tag.
+func (v SegmentView) SourceTag() string { return v.seg.SourceTag() }
+
+// MinOrdinal returns the segment's minimum global ordinal.
+func (v SegmentView) MinOrdinal() uint32 { return v.seg.MinOrdinal() }
+
+// DocCount returns the number of documents in Section 2.
+func (v SegmentView) DocCount() uint32 { return v.seg.DocCount() }
+
+// TombstoneCount returns the total tombstone count in Section 1.
+func (v SegmentView) TombstoneCount() uint32 { return v.seg.TombstoneCount() }
+
+// ShadowedBaseCount returns the shadowed base ordinal count in Section 1.
+func (v SegmentView) ShadowedBaseCount() uint32 { return v.seg.ShadowedBaseCount() }
+
+// TombstonedExternalIDCount returns the tombstoned ExternalID count in Section 1.
+func (v SegmentView) TombstonedExternalIDCount() uint32 { return v.seg.TombstonedExternalIDCount() }
+
+// TotalTokens returns the sum of TokenCount across Section 2 documents.
+func (v SegmentView) TotalTokens() uint64 { return v.seg.TotalTokens() }
+
+// TermCount returns the number of unique terms in Section 3.
+func (v SegmentView) TermCount() uint32 { return v.seg.TermCount() }
+
+// ShadowedTermDFCount returns the number of unique terms in Section 5.
+func (v SegmentView) ShadowedTermDFCount() uint32 { return v.seg.ShadowedTermDFCount() }
+
+// VectorCount returns the number of vectors in Section 4.
+func (v SegmentView) VectorCount() uint32 { return v.seg.VectorCount() }
+
+// VectorBlockInfo returns Section 4's vector geometry and quantization header.
+func (v SegmentView) VectorBlockInfo() VectorBlockInfo { return v.seg.VectorBlockInfo() }
+
+// VerifyIntegrity recomputes HeaderXXH64 and BodyXXH64 under fault protection.
+func (v SegmentView) VerifyIntegrity() error { return v.seg.VerifyIntegrity() }
+
+// WithFaultGuard runs fn under a region-scoped SetPanicOnFault guard for this segment.
+func (v SegmentView) WithFaultGuard(fn func() error) error { return v.seg.WithFaultGuard(fn) }
+
+// IsShadowed reports whether baseOrdinal is shadowed in Section 1. Zero allocations.
+func (v SegmentView) IsShadowed(baseOrdinal uint32) bool { return v.seg.IsShadowed(baseOrdinal) }
+
+// IsExternalIDShadowed reports whether extHash is tombstoned in Section 1. Zero allocations.
+func (v SegmentView) IsExternalIDShadowed(extHash uint64) bool {
+	return v.seg.IsExternalIDShadowed(extHash)
+}
+
+// Doc returns the DeltaDoc record at localOrd. Zero allocations.
+func (v SegmentView) Doc(localOrd uint32) (DeltaDoc, bool) { return v.seg.Doc(localOrd) }
+
+// LookupExternalID resolves extHash within this segment. Zero allocations.
+func (v SegmentView) LookupExternalID(extHash uint64) (uint32, bool) {
+	return v.seg.LookupExternalID(extHash)
+}
+
+// DocPayloadInto copies localOrd's payload into dst. Zero allocations when cap(dst) suffices.
+func (v SegmentView) DocPayloadInto(localOrd uint32, dst []byte) ([]byte, bool) {
+	return v.seg.DocPayloadInto(localOrd, dst)
+}
+
+// DocPayloadSlice returns a zero-copy 3-index read-only slice of localOrd's payload.
+func (v SegmentView) DocPayloadSlice(localOrd uint32) ([]byte, bool) {
+	return v.seg.DocPayloadSlice(localOrd)
+}
+
+// TermDF returns the document frequency of term in this segment. Zero allocations.
+func (v SegmentView) TermDF(term string) uint32 { return v.seg.TermDF(term) }
+
+// TermEntry returns the idx-th sorted term slice and its DF. Zero allocations.
+func (v SegmentView) TermEntry(idx uint32) ([]byte, uint32, bool) { return v.seg.TermEntry(idx) }
+
+// ForEachTerm iterates all terms in lexicographic order. Zero allocations.
+func (v SegmentView) ForEachTerm(fn func(term []byte, df uint32) bool) { v.seg.ForEachTerm(fn) }
+
+// ForEachPosting iterates postings for term in ascending localOrd order. Zero allocations.
+func (v SegmentView) ForEachPosting(term string, fn func(localOrd uint32, tf uint32) bool) {
+	v.seg.ForEachPosting(term, fn)
+}
+
+// VectorOwnerLocalOrd returns the localOrd owning vector vecIdx. Zero allocations.
+func (v SegmentView) VectorOwnerLocalOrd(vecIdx uint32) (uint32, bool) {
+	return v.seg.VectorOwnerLocalOrd(vecIdx)
+}
+
+// VectorRawBytes returns a zero-copy 3-index slice of raw vector bytes at vecIdx.
+func (v SegmentView) VectorRawBytes(vecIdx uint32) ([]byte, bool) {
+	return v.seg.VectorRawBytes(vecIdx)
+}
+
+// VectorSQ8 returns zero-copy SQ8 codes and affine parameters for vecIdx.
+func (v SegmentView) VectorSQ8(vecIdx uint32) ([]uint8, float32, float32, bool) {
+	return v.seg.VectorSQ8(vecIdx)
+}
+
+// VectorFloat32Into decodes or dequantizes vecIdx into dst. Zero allocations when cap(dst) suffices.
+func (v SegmentView) VectorFloat32Into(vecIdx uint32, dst []float32) ([]float32, bool) {
+	return v.seg.VectorFloat32Into(vecIdx, dst)
+}
+
+// ShadowedTermDF returns Section 5's shadowed base DF for term. Zero allocations.
+func (v SegmentView) ShadowedTermDF(term string) uint32 { return v.seg.ShadowedTermDF(term) }
+
+// ShadowedTermDFEntry returns the idx-th sorted Section 5 entry. Zero allocations.
+func (v SegmentView) ShadowedTermDFEntry(idx uint32) ([]byte, uint32, bool) {
+	return v.seg.ShadowedTermDFEntry(idx)
+}
+
+// ForEachShadowedTermDF iterates Section 5 entries in lexicographic order. Zero allocations.
+func (v SegmentView) ForEachShadowedTermDF(fn func(term []byte, shadowedDF uint32) bool) {
+	v.seg.ForEachShadowedTermDF(fn)
+}
+
 // DeltaStack presents a unified, read-only stacked view over 0..N immutable
 // VDELTA01 segments belonging to the same BaseGen in strictly ascending
 // DeltaSeq order.
 //
 // Semantics:
-//   - Base shadow mask is the exact deduplicated union of shadowed base
-//     ordinals across all stacked deltas.
+//   - Base shadow ordinals must be disjoint across stacked deltas (shadowing
+//     the same base ordinal in two deltas fails with ErrInvalidStack so
+//     Section 5 shadowed-DF deltas cannot double-subtract).
 //   - Latest delta wins for ExternalID resolution: a newer delta adding or
 //     tombstoning an ExternalID shadows any earlier delta document carrying
-//     the same ExternalID. A still-newer delta re-adding that ExternalID
-//     resurrects it as live in the newest delta.
+//     the same ExternalID. Redundant re-tombstoning without an intervening
+//     resurrection fails with ErrInvalidStack.
+//   - Live delta documents have globally unique GlobalOrdinals disjoint from
+//     the merged base shadow mask.
 //   - Every query method runs with 0 allocs/op and pins the stack lock-free so
 //     concurrent Close drains in-flight readers cleanly before closing segments.
+//   - Direct unguarded query methods do not install debug.SetPanicOnFault; wrap
+//     reads in DeltaStack.WithFaultGuard to convert post-open OS memory faults
+//     (SIGBUS on externally truncated mappings) into ErrFault.
 type DeltaStack struct {
 	mu       sync.Mutex
 	pinState atomic.Int64
@@ -73,8 +229,9 @@ type DeltaStack struct {
 }
 
 // OpenStack opens 0..N VDELTA01 delta segment files in ascending DeltaSeq
-// order, enforces matching BaseGen and strictly monotonic DeltaSeq across the
-// stack, and builds the unified merged shadow mask and lookup indices.
+// order, enforces matching BaseGen, strictly monotonic DeltaSeq, cross-segment
+// vector schema and SourceTag consistency, disjoint base ordinal shadows, and
+// builds the unified merged shadow mask and lookup indices.
 //
 // If opening or validation fails at any segment, all previously opened segments
 // are closed before returning the error.
@@ -110,7 +267,7 @@ func OpenStack(paths []string, opts ...OpenOption) (*DeltaStack, error) {
 		segs = append(segs, seg)
 	}
 
-	st, err := buildStack(segs)
+	st, err := buildStack(segs, cfg)
 	if err != nil {
 		closeAll()
 		return nil, err
@@ -119,7 +276,7 @@ func OpenStack(paths []string, opts ...OpenOption) (*DeltaStack, error) {
 }
 
 // OpenStackBytes opens 0..N in-memory VDELTA01 delta images in ascending
-// DeltaSeq order, enforcing matching BaseGen and strictly monotonic DeltaSeq.
+// DeltaSeq order, enforcing the same invariants as OpenStack.
 func OpenStackBytes(blobs [][]byte, opts ...OpenOption) (*DeltaStack, error) {
 	cfg := defaultOpenConfig()
 	for _, opt := range opts {
@@ -152,7 +309,7 @@ func OpenStackBytes(blobs [][]byte, opts ...OpenOption) (*DeltaStack, error) {
 		segs = append(segs, seg)
 	}
 
-	st, err := buildStack(segs)
+	st, err := buildStack(segs, cfg)
 	if err != nil {
 		closeAll()
 		return nil, err
@@ -167,7 +324,7 @@ func newEmptyStack(baseGen uint64) *DeltaStack {
 	}
 }
 
-func buildStack(segs []*Segment) (*DeltaStack, error) {
+func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 	if len(segs) == 0 {
 		return newEmptyStack(0), nil
 	}
@@ -177,17 +334,77 @@ func buildStack(segs []*Segment) (*DeltaStack, error) {
 
 	baseGen := segs[0].BaseGen()
 	prevSeq := segs[0].DeltaSeq()
-	for i := 1; i < len(segs); i++ {
-		if segs[i].BaseGen() != baseGen {
-			return nil, fmt.Errorf("%w: %w: segment[%d] base_gen %d != segment[0] base_gen %d",
-				ErrInvalidStack, ErrBaseGenMismatch, i, segs[i].BaseGen(), baseGen)
+	firstTag := segs[0].SourceTag()
+
+	var (
+		hasVecSchema  bool
+		wantQuantKind QuantKind
+		wantVecDim    uint16
+		totalRawDocs  uint64
+		sumMaxShadDF  uint64
+	)
+
+	for i, seg := range segs {
+		if i > 0 {
+			if seg.BaseGen() != baseGen {
+				return nil, fmt.Errorf("%w: %w: segment[%d] base_gen %d != segment[0] base_gen %d",
+					ErrInvalidStack, ErrBaseGenMismatch, i, seg.BaseGen(), baseGen)
+			}
+			curSeq := seg.DeltaSeq()
+			if curSeq <= prevSeq {
+				return nil, fmt.Errorf("%w: %w: segment[%d] delta_seq %d <= previous %d",
+					ErrInvalidStack, ErrInvalidDeltaSeq, i, curSeq, prevSeq)
+			}
+			prevSeq = curSeq
+			if !cfg.allowMixedSourceTags && seg.SourceTag() != firstTag {
+				return nil, fmt.Errorf("%w: %w: segment[%d] source_tag %q != segment[0] source_tag %q",
+					ErrInvalidStack, ErrSourceTagMismatch, i, seg.SourceTag(), firstTag)
+			}
 		}
-		curSeq := segs[i].DeltaSeq()
-		if curSeq <= prevSeq {
-			return nil, fmt.Errorf("%w: %w: segment[%d] delta_seq %d <= previous %d",
-				ErrInvalidStack, ErrInvalidDeltaSeq, i, curSeq, prevSeq)
+
+		// Cross-segment vector schema consistency for segments that configure vectors.
+		hdr := seg.Header()
+		if hdr.QuantKind != QuantNone {
+			if !hasVecSchema {
+				hasVecSchema = true
+				wantQuantKind = hdr.QuantKind
+				wantVecDim = hdr.VectorDim
+			} else {
+				if hdr.VectorDim != wantVecDim {
+					return nil, fmt.Errorf("%w: %w: segment[%d] vector_dim %d != %d",
+						ErrInvalidStack, ErrVectorDimMismatch, i, hdr.VectorDim, wantVecDim)
+				}
+				if hdr.QuantKind != wantQuantKind {
+					return nil, fmt.Errorf("%w: segment[%d] quant_kind %s != %s",
+						ErrInvalidStack, i, hdr.QuantKind, wantQuantKind)
+				}
+			}
 		}
-		prevSeq = curSeq
+
+		// Pre-verify TermDFDelta cannot overflow uint32 across stacked deltas.
+		totalRawDocs += uint64(hdr.DocCount)
+		if totalRawDocs > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: stacked document count %d exceeds uint32", ErrTooLarge, totalRawDocs)
+		}
+		if seg.ShadowedTermDFCount() > 0 {
+			var segMaxDF uint32
+			if err := seg.runGuarded(func() error {
+				for k := uint32(0); k < seg.shadowedDFCount; k++ {
+					off := int(k) * int(shadowedDFEntrySize)
+					df := binary.LittleEndian.Uint32(seg.shadowedDFTable[off+8 : off+12])
+					if df > segMaxDF {
+						segMaxDF = df
+					}
+				}
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+			sumMaxShadDF += uint64(segMaxDF)
+			if sumMaxShadDF > math.MaxUint32 {
+				return nil, fmt.Errorf("%w: stacked shadowed term DF sum exceeds uint32", ErrTooLarge)
+			}
+		}
 	}
 
 	st := &DeltaStack{
@@ -197,7 +414,9 @@ func buildStack(segs []*Segment) (*DeltaStack, error) {
 		deltaShadowMasks: make([][]uint64, len(segs)),
 	}
 
-	// 1. Build unified merged base shadow mask (deduplicated union across all deltas).
+	// 1. Build unified merged base shadow mask and reject duplicate shadowing
+	// of the same base ordinal across deltas so Section 5 shadowed DF cannot
+	// double-subtract base document frequencies.
 	var totalBaseHint uint64
 	for _, seg := range segs {
 		totalBaseHint += uint64(seg.ShadowedBaseCount())
@@ -219,32 +438,36 @@ func buildStack(segs []*Segment) (*DeltaStack, error) {
 			}
 		}
 		slices.Sort(allBase)
-		allBase = slices.Compact(allBase)
+		for i := 1; i < len(allBase); i++ {
+			if allBase[i] == allBase[i-1] {
+				return nil, fmt.Errorf("%w: base ordinal %d shadowed by more than one delta", ErrInvalidStack, allBase[i])
+			}
+		}
 		st.shadowedBaseCount = uint64(len(allBase))
 
-		if len(allBase) > 0 {
-			minW := allBase[0] >> 6
-			maxW := allBase[len(allBase)-1] >> 6
-			spanWords := uint64(maxW) - uint64(minW) + 1
-			if spanWords <= maxDenseBitsetWords {
-				words := make([]uint64, int(spanWords))
-				for _, ord := range allBase {
-					words[int((ord>>6)-minW)] |= uint64(1) << (ord & 63)
-				}
-				st.baseMaskBaseWord = minW
-				st.baseMaskWords = words
-			} else {
-				st.baseMaskSparse = allBase
+		minW := allBase[0] >> 6
+		maxW := allBase[len(allBase)-1] >> 6
+		spanWords := uint64(maxW) - uint64(minW) + 1
+		if spanWords <= maxDenseBitsetWords {
+			words := make([]uint64, int(spanWords))
+			for _, ord := range allBase {
+				words[int((ord>>6)-minW)] |= uint64(1) << (ord & 63)
 			}
+			st.baseMaskBaseWord = minW
+			st.baseMaskWords = words
+		} else {
+			st.baseMaskSparse = allBase
 		}
 	}
 
 	// 2. Fold ExternalIDs oldest-to-newest: latest delta wins for both updates
-	// and tombstones, shadowing superseded earlier-delta documents.
+	// and tombstones, shadowing superseded earlier-delta documents. Reject
+	// redundant re-tombstoning without an intervening resurrection.
 	type liveRef struct {
-		deltaIdx   uint32
-		localOrd   uint32
-		tokenCount uint32
+		deltaIdx      uint32
+		localOrd      uint32
+		globalOrdinal uint32
+		tokenCount    uint32
 	}
 	liveMap := make(map[uint64]liveRef)
 	tombstonedSet := make(map[uint64]struct{})
@@ -271,6 +494,10 @@ func buildStack(segs []*Segment) (*DeltaStack, error) {
 			for i := uint32(0); i < seg.extTombstoneCount; i++ {
 				off := int(i) * 8
 				extID := binary.LittleEndian.Uint64(seg.extTombBytes[off : off+8])
+				if _, alreadyTomb := tombstonedSet[extID]; alreadyTomb {
+					return fmt.Errorf("%w: segment[%d] redundantly tombstones already-tombstoned external ID 0x%016x without intervening resurrection",
+						ErrInvalidStack, deltaIdx, extID)
+				}
 				if prev, exists := liveMap[extID]; exists {
 					markDeltaShadowed(prev.deltaIdx, prev.localOrd)
 					st.liveDocCount--
@@ -292,9 +519,10 @@ func buildStack(segs []*Segment) (*DeltaStack, error) {
 				}
 				delete(tombstonedSet, d.ExternalID)
 				liveMap[d.ExternalID] = liveRef{
-					deltaIdx:   uint32(deltaIdx),
-					localOrd:   localOrd,
-					tokenCount: d.TokenCount,
+					deltaIdx:      uint32(deltaIdx),
+					localOrd:      localOrd,
+					globalOrdinal: d.GlobalOrdinal,
+					tokenCount:    d.TokenCount,
 				}
 				st.liveDocCount++
 				newTokens, carry := bits.Add64(st.liveTokens, uint64(d.TokenCount), 0)
@@ -309,7 +537,23 @@ func buildStack(segs []*Segment) (*DeltaStack, error) {
 		}
 	}
 
-	// 3. Freeze flat zero-pointer open-addressed hash table for live ExternalIDs.
+	// Verify GlobalOrdinal uniqueness across all live delta documents and
+	// disjointness against the merged base shadow mask.
+	if len(liveMap) > 0 {
+		liveGlobalOrds := make(map[uint32]struct{}, len(liveMap))
+		for _, ref := range liveMap {
+			if _, dup := liveGlobalOrds[ref.globalOrdinal]; dup {
+				return nil, fmt.Errorf("%w: duplicate live global ordinal %d across stacked deltas", ErrInvalidStack, ref.globalOrdinal)
+			}
+			liveGlobalOrds[ref.globalOrdinal] = struct{}{}
+			if st.isBaseShadowedUnpinned(ref.globalOrdinal) {
+				return nil, fmt.Errorf("%w: live delta global ordinal %d collides with shadowed base ordinal", ErrInvalidStack, ref.globalOrdinal)
+			}
+		}
+	}
+
+	// 3. Freeze flat zero-pointer open-addressed hash table for live ExternalIDs
+	// seeded with a per-process cryptographic random seed.
 	if len(liveMap) > 0 {
 		capSlots := nextPowerOfTwo64(uint64(len(liveMap)) * 2)
 		if capSlots < 8 {
@@ -320,7 +564,7 @@ func buildStack(segs []*Segment) (*DeltaStack, error) {
 		}
 		tbl := make([]liveExtSlot, int(capSlots))
 		mask := capSlots - 1
-		seed := baseGen ^ (prevSeq * 0x9e3779b97f4a7c15) ^ 0x517cc1b727220a95
+		seed := processHashSeed ^ fmix64(baseGen) ^ fmix64(prevSeq^0x9e3779b97f4a7c15)
 		for extID, ref := range liveMap {
 			slot := fmix64(extID^seed) & mask
 			for tbl[slot].deltaIdxPlus1 != 0 {
@@ -390,7 +634,11 @@ func buildStack(segs []*Segment) (*DeltaStack, error) {
 						}
 					}
 					if shadowedInTerm > 0 {
-						overwritten[string(termBytes)] += shadowedInTerm
+						nextCount := overwritten[string(termBytes)] + shadowedInTerm
+						if nextCount > math.MaxUint32 {
+							return fmt.Errorf("%w: overwritten term DF overflow for %q", ErrTooLarge, string(termBytes))
+						}
+						overwritten[string(termBytes)] = nextCount
 					}
 				}
 				return nil
@@ -412,14 +660,10 @@ func buildStack(segs []*Segment) (*DeltaStack, error) {
 			entries := make([]overwrittenTermEntry, len(terms))
 			blob := make([]byte, 0, int(totalBytes))
 			for i, t := range terms {
-				c := overwritten[t]
-				if c > math.MaxUint32 {
-					c = math.MaxUint32
-				}
 				entries[i] = overwrittenTermEntry{
 					off:    uint32(len(blob)),
 					length: uint32(len(t)),
-					count:  uint32(c),
+					count:  uint32(overwritten[t]),
 				}
 				blob = append(blob, t...)
 			}
@@ -463,6 +707,41 @@ func (st *DeltaStack) unpin() {
 			return
 		}
 	}
+}
+
+// WithFaultGuard pins st and nests region-scoped debug.SetPanicOnFault(true)
+// guards over every segment's mapped region, converting any OS memory fault
+// (such as SIGBUS on an externally truncated delta file) inside any owned
+// segment mapping into ErrFault while re-panicking out-of-region faults and
+// ordinary Go panics untouched.
+//
+// Callers must not invoke Close synchronously inside fn (deadlock hazard).
+// All non-fault DeltaStack read calls executed inside fn retain 0 allocs/op.
+func (st *DeltaStack) WithFaultGuard(fn func() error) error {
+	if !st.pin() {
+		return ErrClosed
+	}
+	defer st.unpin()
+	if fn == nil {
+		return nil
+	}
+	if len(st.segments) == 0 {
+		return fn()
+	}
+	return st.runFaultGuarded(0, fn)
+}
+
+func (st *DeltaStack) runFaultGuarded(idx int, fn func() error) error {
+	seg := st.segments[idx]
+	if seg == nil || seg.region == nil {
+		return ErrClosed
+	}
+	if idx+1 == len(st.segments) {
+		return mapStoreIOErr(storeio.WithPanicOnFaultRegion(seg.region, fn))
+	}
+	return mapStoreIOErr(storeio.WithPanicOnFaultRegion(seg.region, func() error {
+		return st.runFaultGuarded(idx+1, fn)
+	}))
 }
 
 // Close marks st closed, waits for all in-flight pinned readers to finish, and
@@ -535,13 +814,14 @@ func (st *DeltaStack) BaseGen() uint64 {
 	return st.baseGen
 }
 
-// Segment returns the deltaIdx-th underlying immutable Segment, or nil if
-// deltaIdx is out of bounds or st is closed.
-func (st *DeltaStack) Segment(deltaIdx int) *Segment {
+// Segment returns a non-closable read-only SegmentView for the deltaIdx-th
+// stacked delta segment, or (SegmentView{}, false) if deltaIdx is out of
+// bounds or st is closed. Zero allocations.
+func (st *DeltaStack) Segment(deltaIdx int) (SegmentView, bool) {
 	if st == nil || st.Closed() || deltaIdx < 0 || deltaIdx >= len(st.segments) {
-		return nil
+		return SegmentView{}, false
 	}
-	return st.segments[deltaIdx]
+	return SegmentView{seg: st.segments[deltaIdx]}, true
 }
 
 // LiveDeltaDocCount returns the exact number of non-shadowed documents across
@@ -562,8 +842,8 @@ func (st *DeltaStack) LiveTotalTokens() uint64 {
 	return st.liveTokens
 }
 
-// ShadowedBaseCount returns the exact deduplicated number of base segment
-// ordinals shadowed across all stacked deltas.
+// ShadowedBaseCount returns the exact number of disjoint base segment ordinals
+// shadowed across all stacked deltas.
 func (st *DeltaStack) ShadowedBaseCount() uint64 {
 	if st == nil {
 		return 0
@@ -579,6 +859,10 @@ func (st *DeltaStack) IsBaseShadowed(baseOrd uint32) bool {
 		return false
 	}
 	defer st.unpin()
+	return st.isBaseShadowedUnpinned(baseOrd)
+}
+
+func (st *DeltaStack) isBaseShadowedUnpinned(baseOrd uint32) bool {
 	if st.shadowedBaseCount == 0 {
 		return false
 	}
@@ -663,8 +947,8 @@ func (st *DeltaStack) lookupExternalIDPinned(extHash uint64) (int, uint32, bool)
 }
 
 // IsExternalIDTombstoned reports whether extHash is currently tombstoned in the
-// stack (tombstoned in some delta and not resurrected by that delta or a newer
-// delta). Zero allocations.
+// stack (tombstoned in some delta and not resurrected by a newer delta).
+// Zero allocations.
 func (st *DeltaStack) IsExternalIDTombstoned(extHash uint64) bool {
 	if !st.pin() {
 		return false
@@ -705,6 +989,7 @@ func (st *DeltaStack) IsBaseExternalIDShadowed(extHash uint64) bool {
 }
 
 // Doc returns the DeltaDoc record for (deltaIdx, localOrd). Zero allocations.
+// Wrap in DeltaStack.WithFaultGuard to recover OS memory faults as ErrFault.
 func (st *DeltaStack) Doc(deltaIdx int, localOrd uint32) (DeltaDoc, bool) {
 	if !st.pin() {
 		return DeltaDoc{}, false
@@ -718,6 +1003,7 @@ func (st *DeltaStack) Doc(deltaIdx int, localOrd uint32) (DeltaDoc, bool) {
 
 // DocPayloadInto copies the opaque payload bytes of (deltaIdx, localOrd) into
 // dst, reusing dst's backing array with 0 allocs/op whenever cap(dst) >= PayloadLen.
+// Wrap in DeltaStack.WithFaultGuard to recover OS memory faults as ErrFault.
 func (st *DeltaStack) DocPayloadInto(deltaIdx int, localOrd uint32, dst []byte) ([]byte, bool) {
 	if !st.pin() {
 		return nil, false
@@ -731,7 +1017,8 @@ func (st *DeltaStack) DocPayloadInto(deltaIdx int, localOrd uint32, dst []byte) 
 
 // DocPayloadSlice returns a zero-copy, read-only 3-index subslice (cap == len)
 // of (deltaIdx, localOrd)'s payload bytes. Valid only while st remains open.
-// Zero allocations.
+// Zero allocations. Wrap in DeltaStack.WithFaultGuard to recover OS memory
+// faults as ErrFault.
 func (st *DeltaStack) DocPayloadSlice(deltaIdx int, localOrd uint32) ([]byte, bool) {
 	if !st.pin() {
 		return nil, false
@@ -746,6 +1033,10 @@ func (st *DeltaStack) DocPayloadSlice(deltaIdx int, localOrd uint32) ([]byte, bo
 // ForEachLivePosting iterates all live (non-shadowed) (deltaIdx, localOrd, tf)
 // postings for term across all stacked deltas in ascending (deltaIdx, localOrd)
 // order until exhausted or fn returns false. Runs with 0 allocs/op.
+//
+// Callers must not invoke Close synchronously inside fn (doing so deadlocks
+// waiting for the active reader pin to drain). Wrap in DeltaStack.WithFaultGuard
+// to recover OS memory faults as ErrFault.
 func (st *DeltaStack) ForEachLivePosting(term string, fn func(deltaIdx int, localOrd uint32, tf uint32) bool) {
 	if fn == nil || term == "" || !st.pin() {
 		return
@@ -807,10 +1098,19 @@ func (st *DeltaStack) visitSegmentLivePostings(deltaIdx int, seg *Segment, term 
 // TermDFDelta returns:
 //   - added: the exact count of live (non-shadowed) delta documents across the
 //     stack containing term (matching the count yielded by ForEachLivePosting),
-//   - shadowed: the sum of Section 5 ShadowedTermDF adjustments across all
-//     deltas in the stack for term (recording shadowed base documents).
+//   - shadowed: the exact sum of Section 5 newly-shadowed base DF adjustments
+//     across all deltas in the stack for term.
 //
-// Runs in O(N log V) with 0 allocs/op.
+// Because OpenStack enforces disjoint shadowed base ordinals, rejects
+// redundant re-tombstones without intervening resurrection, and validates
+// uint32 summation bounds at open time, TermDFDelta never overflows or
+// silently clamps. Callers whose base handles can overlap across deltas (for
+// example base ordinal in one delta and external ID in another) may also
+// recompute exact shadowed base DF directly against the base segment using the
+// stack's merged base shadow mask.
+//
+// Runs in O(N log V) with 0 allocs/op. Wrap in DeltaStack.WithFaultGuard to
+// recover OS memory faults as ErrFault.
 func (st *DeltaStack) TermDFDelta(term string) (added uint32, shadowed uint32) {
 	if term == "" || !st.pin() {
 		return 0, 0
@@ -827,12 +1127,6 @@ func (st *DeltaStack) TermDFDelta(term string) (added uint32, shadowed uint32) {
 		rawAdded -= overwritten
 	} else {
 		rawAdded = 0
-	}
-	if rawAdded > math.MaxUint32 {
-		rawAdded = math.MaxUint32
-	}
-	if sumShadowed > math.MaxUint32 {
-		sumShadowed = math.MaxUint32
 	}
 	return uint32(rawAdded), uint32(sumShadowed)
 }
@@ -863,9 +1157,10 @@ func (st *DeltaStack) lookupOverwrittenTermDF(term string) uint32 {
 	return e.count
 }
 
-// ForEachShadowedBaseOrdinal iterates the deduplicated union of all shadowed
-// base ordinals in strictly increasing order until exhausted or fn returns
-// false. Zero allocations.
+// ForEachShadowedBaseOrdinal iterates all shadowed base ordinals across the
+// stack in strictly increasing order until exhausted or fn returns false.
+// Callers must not invoke Close synchronously inside fn (deadlock hazard).
+// Zero allocations.
 func (st *DeltaStack) ForEachShadowedBaseOrdinal(fn func(baseOrd uint32) bool) {
 	if fn == nil || !st.pin() {
 		return

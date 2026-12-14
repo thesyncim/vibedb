@@ -44,10 +44,10 @@ func TestHotPathsZeroAlloc(t *testing.T) {
 	pSQ8 := filepath.Join(dir, "sq8.vdelta")
 	pSparse := filepath.Join(dir, "sparse.vdelta")
 
-	// Delta 0 (Float32 vectors, base shadows, ext tombstones, payloads, postings, shadowed DF).
+	// Delta 0 (Float32 vectors, base shadows in [0..1536), delta ordinals starting at 10000).
 	b0, err := NewBuilder(7, 1, BuilderConfig{
 		SourceTag:  "stream-a",
-		MinOrdinal: 1000,
+		MinOrdinal: 10000,
 		VectorDim:  8,
 		QuantKind:  QuantFloat32,
 	})
@@ -91,10 +91,10 @@ func TestHotPathsZeroAlloc(t *testing.T) {
 	}
 
 	// Delta 1 overwrites 32 docs from Delta 0, tombstones 16 docs from Delta 0,
-	// adds 64 fresh docs, and shadows additional base ordinals + term DFs.
+	// adds 64 fresh docs, and shadows disjoint base ordinals [2000..2640) + term DFs.
 	b1, err := NewBuilder(7, 2, BuilderConfig{
 		SourceTag:  "stream-a",
-		MinOrdinal: 2000,
+		MinOrdinal: 20000,
 		VectorDim:  8,
 		QuantKind:  QuantFloat32,
 	})
@@ -353,6 +353,57 @@ func TestHotPathsZeroAlloc(t *testing.T) {
 		}
 		sinkU64 += uint64(out[0])
 	})
+	assertZeroAllocsExact(t, "DeltaStack.SegmentView", 1000, func() {
+		sv, ok := stack.Segment(0)
+		if !ok || sv.DocCount() != 256 {
+			panic("SegmentView mismatch")
+		}
+		sinkU64 += uint64(sv.DocCount())
+	})
+
+	// Verify non-fault reads executed inside DeltaStack.WithFaultGuard remain strictly 0 allocs/op.
+	if err := stack.WithFaultGuard(func() error {
+		assertZeroAllocsExact(t, "Guarded.DeltaStack.IsBaseShadowed", 1000, func() {
+			if !stack.IsBaseShadowed(2005) {
+				panic("guarded IsBaseShadowed miss")
+			}
+		})
+		assertZeroAllocsExact(t, "Guarded.DeltaStack.LookupExternalID", 1000, func() {
+			di, lo, ok := stack.LookupExternalID(1020)
+			if !ok || di != 1 || lo != 4 {
+				panic("guarded LookupExternalID mismatch")
+			}
+			sinkU64 += uint64(di) + uint64(lo)
+		})
+		assertZeroAllocsExact(t, "Guarded.DeltaStack.ForEachLivePosting", 200, func() {
+			var count uint32
+			stack.ForEachLivePosting("alpha", func(deltaIdx int, localOrd, tf uint32) bool {
+				sinkU64 += uint64(deltaIdx) + uint64(localOrd) + uint64(tf)
+				count++
+				return true
+			})
+			if count != 304 {
+				panic("guarded ForEachLivePosting count mismatch")
+			}
+		})
+		assertZeroAllocsExact(t, "Guarded.DeltaStack.TermDFDelta", 1000, func() {
+			added, shadowed := stack.TermDFDelta("alpha")
+			if added != 304 || shadowed != 15 {
+				panic("guarded TermDFDelta mismatch")
+			}
+			sinkU64 += uint64(added) + uint64(shadowed)
+		})
+		assertZeroAllocsExact(t, "Guarded.DeltaStack.DocPayloadInto", 1000, func() {
+			out, ok := stack.DocPayloadInto(1, 10, payloadBuf)
+			if !ok || len(out) == 0 {
+				panic("guarded DocPayloadInto miss")
+			}
+			sinkU64 += uint64(out[0])
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("DeltaStack.WithFaultGuard failed: %v", err)
+	}
 
 	_ = sinkU64
 	_ = sinkF32

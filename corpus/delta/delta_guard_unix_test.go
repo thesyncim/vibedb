@@ -35,7 +35,7 @@ func TestMmapProtNoneGuardPagesAndFaultRecovery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "guarded.vdelta")
 	b, err := NewBuilder(11, 1, BuilderConfig{
 		SourceTag:  "guard-test",
-		MinOrdinal: 100,
+		MinOrdinal: 10000,
 		VectorDim:  4,
 		QuantKind:  QuantSQ8,
 	})
@@ -167,5 +167,178 @@ func TestMmapProtNoneGuardPagesAndFaultRecovery(t *testing.T) {
 	}
 	if _, err := openRegion(faultRegion, WithPanicOnFault(true)); !errors.Is(err, ErrFault) {
 		t.Fatalf("openRegion on faulted page = %v, want ErrFault", err)
+	}
+}
+
+func assertStackCloseDoesNotHang(t *testing.T, st *DeltaStack) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		done <- st.Close()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("DeltaStack.Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DeltaStack.Close hung after fault (pin leak)")
+	}
+}
+
+func TestDeltaStackProtNoneGuardPagesAndFaultRecovery(t *testing.T) {
+	// Build two valid stacked segments and map each between PROT_NONE guard pages.
+	b0, _ := NewBuilder(21, 1, BuilderConfig{SourceTag: "stack-guard", MinOrdinal: 10000})
+	_ = b0.ShadowBaseOrdinal(1)
+	_ = b0.RecordShadowedTermDF("alpha", 1)
+	_ = b0.AddDoc(DeltaDocInput{
+		ExternalID: 1001,
+		TokenCount: 10,
+		Payload:    []byte("seg0-payload"),
+		Terms:      []TermFreq{{Term: "alpha", TF: 2}},
+	})
+	raw0, _, err := b0.BuildBytes()
+	if err != nil {
+		t.Fatalf("b0.BuildBytes: %v", err)
+	}
+
+	b1, _ := NewBuilder(21, 2, BuilderConfig{SourceTag: "stack-guard", MinOrdinal: 20000})
+	_ = b1.ShadowBaseOrdinal(2)
+	_ = b1.RecordShadowedTermDF("alpha", 1)
+	_ = b1.AddDoc(DeltaDocInput{
+		ExternalID: 1002,
+		TokenCount: 12,
+		Payload:    []byte("seg1-payload"),
+		Terms:      []TermFreq{{Term: "alpha", TF: 3}},
+	})
+	raw1, _, err := b1.BuildBytes()
+	if err != nil {
+		t.Fatalf("b1.BuildBytes: %v", err)
+	}
+
+	pageSize := os.Getpagesize()
+	mapGuarded := func(raw []byte) (fullBuf []byte, dataStart, dataEnd int, seg *Segment) {
+		dataPages := ((len(raw) + pageSize - 1) / pageSize) * pageSize
+		total := pageSize + dataPages + pageSize
+		buf, mErr := unix.Mmap(-1, 0, total, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+		if mErr != nil {
+			t.Fatalf("Mmap: %v", mErr)
+		}
+		end := pageSize + dataPages
+		start := end - len(raw)
+		copy(buf[start:end], raw)
+		if err := unix.Mprotect(buf[:pageSize], unix.PROT_NONE); err != nil {
+			t.Fatalf("Mprotect lead: %v", err)
+		}
+		if err := unix.Mprotect(buf[pageSize:end], unix.PROT_READ); err != nil {
+			t.Fatalf("Mprotect body: %v", err)
+		}
+		if err := unix.Mprotect(buf[end:total], unix.PROT_NONE); err != nil {
+			t.Fatalf("Mprotect trail: %v", err)
+		}
+		reg, rErr := storeio.NewReadOnlyRegionFromBytes(buf[start:end:end])
+		if rErr != nil {
+			t.Fatalf("NewReadOnlyRegionFromBytes: %v", rErr)
+		}
+		s, oErr := openRegion(reg, WithPanicOnFault(true))
+		if oErr != nil {
+			t.Fatalf("openRegion: %v", oErr)
+		}
+		return buf, pageSize, end, s
+	}
+
+	buf0, body0Start, body0End, seg0 := mapGuarded(raw0)
+	defer func() { _ = unix.Munmap(buf0) }()
+	buf1, body1Start, body1End, seg1 := mapGuarded(raw1)
+	defer func() { _ = unix.Munmap(buf1) }()
+
+	st, err := buildStack([]*Segment{seg0, seg1}, defaultOpenConfig())
+	if err != nil {
+		t.Fatalf("buildStack: %v", err)
+	}
+
+	// Non-fault guarded reads across both segments succeed.
+	dst := make([]byte, 32)
+	if err := st.WithFaultGuard(func() error {
+		added, shadowed := st.TermDFDelta("alpha")
+		if added != 2 || shadowed != 2 {
+			t.Fatalf("TermDFDelta = (%d,%d), want (2,2)", added, shadowed)
+		}
+		if p, ok := st.DocPayloadInto(1, 0, dst); !ok || string(p) != "seg1-payload" {
+			t.Fatalf("DocPayloadInto(1,0) = %q, %v", p, ok)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithFaultGuard non-fault: %v", err)
+	}
+
+	// Out-of-region fault MUST re-panic (never swallowed by nested guards).
+	func() {
+		defer func() {
+			if rec := recover(); rec == nil {
+				t.Fatal("expected out-of-region fault inside DeltaStack.WithFaultGuard to re-panic")
+			}
+		}()
+		_ = st.WithFaultGuard(func() error {
+			deltaGuardFaultSink = buf1[body1End]
+			return nil
+		})
+	}()
+
+	// Fault on segment 1 (inner nested guard) recovers as ErrFault.
+	if err := unix.Mprotect(buf1[body1Start:body1End], unix.PROT_NONE); err != nil {
+		t.Fatalf("Mprotect seg1 PROT_NONE: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"seg1-ForEachLivePosting", func() error {
+			st.ForEachLivePosting("alpha", func(int, uint32, uint32) bool { return true })
+			return nil
+		}},
+		{"seg1-TermDFDelta", func() error { _, _ = st.TermDFDelta("alpha"); return nil }},
+		{"seg1-Doc", func() error { _, _ = st.Doc(1, 0); return nil }},
+		{"seg1-DocPayloadInto", func() error { _, _ = st.DocPayloadInto(1, 0, dst); return nil }},
+	} {
+		if err := st.WithFaultGuard(tc.fn); !errors.Is(err, ErrFault) {
+			t.Fatalf("%s under DeltaStack.WithFaultGuard = %v, want ErrFault", tc.name, err)
+		}
+	}
+
+	// Fault on segment 0 (outer nested guard) ALSO recovers as ErrFault (inner guard re-panics to outer).
+	if err := unix.Mprotect(buf0[body0Start:body0End], unix.PROT_NONE); err != nil {
+		t.Fatalf("Mprotect seg0 PROT_NONE: %v", err)
+	}
+	if err := st.WithFaultGuard(func() error {
+		_, _ = st.DocPayloadInto(0, 0, dst)
+		return nil
+	}); !errors.Is(err, ErrFault) {
+		t.Fatalf("seg0-DocPayloadInto under DeltaStack.WithFaultGuard = %v, want ErrFault", err)
+	}
+
+	// Verify zero pin leaks across nested guards: Close completes promptly.
+	assertStackCloseDoesNotHang(t, st)
+}
+
+func TestSweepOrphanTempsIgnoresSymlinksUnix(t *testing.T) {
+	dir := t.TempDir()
+	realFile := filepath.Join(dir, "keep.vdelta")
+	if err := os.WriteFile(realFile, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write real: %v", err)
+	}
+	linkPath := filepath.Join(dir, TempPrefix+"symlink")
+	if err := os.Symlink(realFile, linkPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	removed, err := SweepOrphanTemps(dir)
+	if err != nil || removed != 0 {
+		t.Fatalf("SweepOrphanTemps = (%d, %v), want (0, nil)", removed, err)
+	}
+	if _, err := os.Lstat(linkPath); err != nil {
+		t.Fatalf("symlink unexpectedly removed: %v", err)
+	}
+	if _, err := os.Stat(realFile); err != nil {
+		t.Fatalf("target file unexpectedly removed: %v", err)
 	}
 }

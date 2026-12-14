@@ -339,13 +339,22 @@ func decodeHeaderWithLimit(src []byte, maxBytes uint64) (Header, error) {
 		return Header{}, fmt.Errorf("%w: header length %d smaller than %d", ErrCorruptDelta, len(src), HeaderSize)
 	}
 	h := decodeHeaderRaw(src[:HeaderSize])
-	if err := validateHeaderFields(h, maxBytes); err != nil {
-		return Header{}, err
+	// Verify magic, format version, and HeaderXXH64 BEFORE inspecting any
+	// unauthenticated size or section fields so bit-flips in FileSize fail as
+	// ErrCorruptDelta (ErrChecksumMismatch) rather than bare ErrTooLarge.
+	if h.Magic != magicBytes {
+		return Header{}, fmt.Errorf("%w: %w: got %q, want %q", ErrCorruptDelta, ErrBadMagic, h.Magic, Magic)
+	}
+	if h.Version != FormatVersion {
+		return Header{}, fmt.Errorf("%w: %w: got %d, want %d", ErrCorruptDelta, ErrUnsupportedVersion, h.Version, FormatVersion)
 	}
 	gotHash := computeHeaderXXH64(src[:HeaderSize])
 	if gotHash != h.HeaderXXH64 {
 		return Header{}, fmt.Errorf("%w: %w: header xxh64 got 0x%016x, want 0x%016x",
 			ErrCorruptDelta, ErrChecksumMismatch, gotHash, h.HeaderXXH64)
+	}
+	if err := validateHeaderFields(h, maxBytes); err != nil {
+		return Header{}, err
 	}
 	return h, nil
 }
@@ -464,6 +473,17 @@ func isAllZero(b []byte) bool {
 func isFiniteFloat32(v float32) bool {
 	f := float64(v)
 	return !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
+func isNegZeroFloat32(v float32) bool {
+	return math.Float32bits(v) == 0x80000000
+}
+
+func normalizeFloat32Zero(v float32) float32 {
+	if v == 0 {
+		return 0
+	}
+	return v
 }
 
 func decodeDeltaDocRaw(b []byte) (DeltaDoc, uint32) {
