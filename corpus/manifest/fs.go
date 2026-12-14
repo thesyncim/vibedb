@@ -147,7 +147,7 @@ func writeFileAtomic(
 	if err := writeAll(tmp, data); err != nil {
 		return false, fmt.Errorf("manifest: write temp %q: %w", tmpName, err)
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := fullSyncFile(tmp); err != nil {
 		return false, fmt.Errorf("manifest: fsync temp %q: %w", tmpName, err)
 	}
 	tmpClosed = true
@@ -233,6 +233,7 @@ func parseCurrentPointer(data []byte) (uint64, error) {
 
 func isOwnedControlTempName(name string) bool {
 	return strings.HasPrefix(name, TempPrefix+CurrentFilename+"-") ||
+		strings.HasPrefix(name, TempPrefix+GenHWMFilename+"-") ||
 		strings.HasPrefix(name, TempPrefix+ManifestPrefix)
 }
 

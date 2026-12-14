@@ -21,15 +21,24 @@ import (
 type OpenOption func(*openConfig)
 
 type openConfig struct {
-	clock            func() time.Time
-	maxManifestBytes int64
+	clock              func() time.Time
+	maxManifestBytes   int64
+	stagingGracePeriod time.Duration
 }
 
 func defaultOpenConfig() openConfig {
 	return openConfig{
-		clock:            time.Now,
-		maxManifestBytes: DefaultMaxManifestBytes,
+		clock:              time.Now,
+		maxManifestBytes:   DefaultMaxManifestBytes,
+		stagingGracePeriod: DefaultStagingGracePeriod,
 	}
+}
+
+// WithStagingGracePeriod sets how long a staged candidate manifest keeps its
+// referenced artifacts rooted against garbage collection (must be > 0, default
+// DefaultStagingGracePeriod).
+func WithStagingGracePeriod(d time.Duration) OpenOption {
+	return func(c *openConfig) { c.stagingGracePeriod = d }
 }
 
 // WithClock overrides the clock used to populate PublishedAtUnix when Publish
@@ -48,6 +57,7 @@ func WithMaxManifestBytes(limit int64) OpenOption {
 // Stats reports point-in-time operational and recovery counters for a Manager.
 type Stats struct {
 	CurrentGen                    uint64
+	GenHWM                        uint64
 	LiveGenerations               int
 	TotalActivePins               int64
 	RecoveredTempFiles            int
@@ -74,6 +84,7 @@ type testHooks struct {
 	afterManifestCommit  func(gen uint64) error
 	beforeCurrentRename  func(gen uint64, tmpName string) error
 	beforeManifestRemove func(gen uint64) error
+	beforeHWMAdvance     func(gen uint64) error
 	onDirSync            func(label string) error
 }
 
@@ -89,6 +100,7 @@ type testHooks struct {
 type Manager struct {
 	totalPins atomic.Int64
 	latestGen atomic.Uint64
+	genHWM    atomic.Uint64
 	closed    atomic.Bool
 	poison    atomic.Pointer[error]
 
@@ -98,6 +110,7 @@ type Manager struct {
 	lockFile             *os.File
 	clock                func() time.Time
 	maxManifestBytes     int64
+	stagingGracePeriod   time.Duration
 	recoveredTemps       int
 	recoveredUncommitted int
 
@@ -122,7 +135,8 @@ type Manager struct {
 // exclusive directory lock, cleans orphaned .tmp-* files and uncommitted
 // next-generation crash residue (including gen 1 on a fresh directory), and
 // verifies CURRENT along with every live manifest's canonical SHA-256 and
-// pinned artifact sizes and digests.
+// pinned artifact sizes and digests. Open fails with ErrGenerationRegressed
+// when CURRENT is behind GEN_HWM, and never touches staging/ or pins/.
 //
 // Open fails closed on any missing, corrupt, tampered, or symlinked manifest
 // or referenced artifact.
@@ -142,6 +156,10 @@ func Open(dir string, opts ...OpenOption) (*Manager, error) {
 	if cfg.maxManifestBytes <= 0 || cfg.maxManifestBytes > MaxAllowedManifestBytes {
 		return nil, fmt.Errorf("%w: maxManifestBytes must be in [1, %d], got %d",
 			ErrInvalidConfig, MaxAllowedManifestBytes, cfg.maxManifestBytes)
+	}
+	if cfg.stagingGracePeriod <= 0 {
+		return nil, fmt.Errorf("%w: staging grace period must be > 0, got %s",
+			ErrInvalidConfig, cfg.stagingGracePeriod)
 	}
 
 	cleanDir := filepath.Clean(dir)
@@ -205,14 +223,15 @@ func Open(dir string, opts ...OpenOption) (*Manager, error) {
 	}
 
 	m := &Manager{
-		dir:              cleanDir,
-		root:             root,
-		dirFile:          dirFile,
-		lockFile:         lockFile,
-		clock:            cfg.clock,
-		maxManifestBytes: cfg.maxManifestBytes,
-		gens:             make(map[uint64]*genSlot),
-		pendingGCPaths:   make(map[string]struct{}),
+		dir:                cleanDir,
+		root:               root,
+		dirFile:            dirFile,
+		lockFile:           lockFile,
+		clock:              cfg.clock,
+		maxManifestBytes:   cfg.maxManifestBytes,
+		stagingGracePeriod: cfg.stagingGracePeriod,
+		gens:               make(map[uint64]*genSlot),
+		pendingGCPaths:     make(map[string]struct{}),
 	}
 	if err := m.recover(); err != nil {
 		_ = m.Close()
@@ -244,6 +263,16 @@ func (m *Manager) recover() error {
 		}
 		hasCurrent = true
 		currentGen = gen
+	}
+
+	// Generation numbers are never reused: fail closed when CURRENT is behind
+	// the high-water mark instead of treating newer manifests as crash residue.
+	hwm, hwmPresent, err := readGenHWM(m.root, m.dirFile)
+	if err != nil {
+		return err
+	}
+	if err := checkNotRegressed(hasCurrent, currentGen, hwmPresent, hwm); err != nil {
+		return err
 	}
 
 	// Pass 1: Discover all manifest files before mutating anything.
@@ -330,8 +359,17 @@ func (m *Manager) recover() error {
 		m.gens[gen] = newGenSlot(parsed, pathInfos)
 	}
 
+	// CURRENT is advanced before GEN_HWM, so a crash between the two leaves the
+	// mark one generation behind (or absent after the first publication).
+	if !hwmPresent || hwm < currentGen {
+		if err := writeGenHWM(m.root, m.dirFile, currentGen); err != nil {
+			return err
+		}
+	}
+
 	m.currentGen = currentGen
 	m.latestGen.Store(currentGen)
+	m.genHWM.Store(currentGen)
 	return nil
 }
 
@@ -492,7 +530,10 @@ func (m *Manager) Close() error {
 // MANIFEST-<gen>.json atomically, fsyncs the directory, and atomically
 // updates CURRENT to point to <gen>.
 //
-// in.Gen must strictly equal CurrentGen()+1. If in.SchemaVersion is 0, it
+// in.Gen must strictly equal CurrentGen()+1; once CURRENT durably names in.Gen,
+// GEN_HWM is advanced to it so the number can never be published again. A
+// manifest carrying RollbackMeta must reference the exact closure of the live
+// generation it names. If in.SchemaVersion is 0, it
 // defaults to SchemaVersion (1). If in.PublishedAtUnix is 0, it defaults to
 // the Manager's clock Unix timestamp. If in.ManifestSHA256 is empty, it is
 // computed canonically; if non-empty, it must match the computed digest.
@@ -537,6 +578,9 @@ func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 	}
 
 	if err := cand.validateBody(); err != nil {
+		return nil, err
+	}
+	if err := m.checkRollbackTarget(cand); err != nil {
 		return nil, err
 	}
 	cand.normalizeCollections()
@@ -694,6 +738,22 @@ func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 		return nil, err
 	}
 
+	// CURRENT now durably names cand.Gen, so the number is consumed forever.
+	// Failing to record that leaves the directory correct (Open repairs a mark
+	// that is behind CURRENT) but this Manager can no longer vouch for it.
+	var hwmErr error
+	if m.hooks != nil && m.hooks.beforeHWMAdvance != nil {
+		hwmErr = m.hooks.beforeHWMAdvance(cand.Gen)
+	}
+	if hwmErr == nil {
+		hwmErr = writeGenHWM(m.root, m.dirFile, cand.Gen)
+	}
+	if hwmErr != nil {
+		m.setPoison(hwmErr)
+		return nil, fmt.Errorf("%w: %w", ErrManagerPoisoned, hwmErr)
+	}
+	m.genHWM.Store(cand.Gen)
+
 	m.installPublished(cand, pathInfos)
 	return cand.Clone(), nil
 }
@@ -819,6 +879,7 @@ func (m *Manager) Stats() Stats {
 	m.mu.RLock()
 	st := Stats{
 		CurrentGen:                    m.currentGen,
+		GenHWM:                        m.genHWM.Load(),
 		LiveGenerations:               len(m.gens),
 		TotalActivePins:               m.totalPins.Load(),
 		RecoveredTempFiles:            m.recoveredTemps,

@@ -24,6 +24,22 @@
 // outside the retention window and deletes only artifacts unreferenced by the
 // union of all remaining live and pinned generations (checked by both path and
 // underlying file identity via os.SameFile).
+//
+// Generation numbers are never reused: GEN_HWM records the highest generation
+// ever made visible through CURRENT, Open and OpenReader fail closed when
+// CURRENT is behind it, and rollback is roll-forward only (PlanRollback builds
+// generation G+1 referencing the closure of an earlier generation).
+//
+// A second process serves reads through OpenReader, which never takes the
+// writer lock and never runs recovery. Its pins are files under pins/ kept
+// under a shared advisory lock for the pin lifetime; CollectGarbage takes the
+// pin registry lock exclusively, treats locked pin files as pinned generations,
+// and removes pin files whose owner is gone.
+//
+// Candidate manifests awaiting a promotion decision are staged under
+// staging/<manifest_sha256>/ by StageCandidate. Crash recovery never touches
+// that directory, and every artifact referenced by a staged candidate younger
+// than the staging grace period is a garbage-collection root.
 package manifest
 
 import "errors"
@@ -117,4 +133,24 @@ var (
 	// corrupt CURRENT pointer, filename/generation mismatch, or unexpected
 	// manifest state on Open.
 	ErrCorruptManifest = errors.New("manifest: corrupt manifest state")
+
+	// ErrGenerationRegressed reports that CURRENT points behind the GEN_HWM
+	// generation high-water mark (or is missing while GEN_HWM records published
+	// generations). Generation numbers are never reused and CURRENT never moves
+	// backward; use PlanRollback to republish an earlier generation's closure
+	// under a fresh generation number instead.
+	ErrGenerationRegressed = errors.New("manifest: CURRENT is behind the generation high-water mark")
+
+	// ErrInvalidRollback reports rollback metadata that does not name an
+	// earlier live generation, whose target digest does not match, or whose
+	// artifact closure differs from the rollback target's closure.
+	ErrInvalidRollback = errors.New("manifest: invalid rollback")
+
+	// ErrStagedCandidateNotFound reports loading, publishing, or discarding a
+	// staged candidate manifest that does not exist under staging/.
+	ErrStagedCandidateNotFound = errors.New("manifest: staged candidate not found")
+
+	// ErrReaderUnsupported reports requesting a cross-process reader pin on a
+	// platform without advisory whole-file locks.
+	ErrReaderUnsupported = errors.New("manifest: cross-process reader pins are unsupported on this platform")
 )
