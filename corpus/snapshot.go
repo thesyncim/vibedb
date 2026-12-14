@@ -44,7 +44,7 @@ const (
 var (
 	nextTextSourceID     atomic.Uint64
 	nextFilterSpaceToken atomic.Uint64
-	nilEmptyGraph        graph.View = graph.EmptyReader{}
+	nilEmptyGraph        graph.Analyzer = graph.EmptyReader{}
 )
 
 // Snapshot is an immutable corpus generation handle pinning all retrieval
@@ -70,7 +70,8 @@ type Snapshot struct {
 	engine           hybrid.Engine
 	rangeIdx         *rangeidx.RangeIndex
 	graph            graph.Reader
-	emptyGraph       graph.View
+	graphAnalyzer    graph.Analyzer // graph as an Analyzer, converted once
+	emptyGraph       graph.Analyzer
 
 	closers        []io.Closer
 	onRelease      []func() error
@@ -134,6 +135,7 @@ func newSnapshot(
 		engine:           eng,
 		rangeIdx:         rng,
 		graph:            gr,
+		graphAnalyzer:    gr,
 		emptyGraph:       graph.EmptyReader{Gen: generation},
 		closers:          closersCopy,
 		onRelease:        hooksCopy,
@@ -249,14 +251,16 @@ func (s *Snapshot) Generation() uint64 {
 	return s.generation
 }
 
-// Graph returns a read-only graph.View for s's generation. It intentionally
-// omits Close so borrowed readers cannot tear down a shared graph underneath
-// other active pins. Callers must hold an active pin (via Engine.Acquire or
-// Snapshot.Pin) while querying the returned View.
+// Graph returns a read-only graph.Analyzer (point lookups, edge iteration, and
+// the graph algorithms) for s's generation. It intentionally omits Close so
+// borrowed readers cannot tear down a shared graph underneath other active pins.
+// Callers must hold an active pin (via Engine.Acquire or Snapshot.Pin) while
+// querying the returned Analyzer, and must give each goroutine its own
+// algorithm scratch.
 //
 // If s is nil, already released, or has no attached graph, Graph returns a
 // non-nil graph.EmptyReader carrying s.Generation().
-func (s *Snapshot) Graph() graph.View {
+func (s *Snapshot) Graph() graph.Analyzer {
 	if s == nil {
 		return nilEmptyGraph
 	}
@@ -266,7 +270,7 @@ func (s *Snapshot) Graph() graph.View {
 		}
 		return nilEmptyGraph
 	}
-	return s.graph
+	return s.graphAnalyzer
 }
 
 // Pin attempts to acquire one active reader pin on s using a lock-free CAS loop.

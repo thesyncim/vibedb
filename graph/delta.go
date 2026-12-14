@@ -853,37 +853,83 @@ func (d *DeltaOverlay) TraverseTypedInto(
 	return dst
 }
 
-// ShortestPath computes deterministic shortest path over base + overlay.
-func (d *DeltaOverlay) ShortestPath(
+// ShortestPathInto appends a deterministic minimum-cost path from src to dst
+// over base + overlay; see Analyzer.ShortestPathInto for the cost model and
+// tie-break rule, which depend only on the live edge set (never on tombstone
+// or add order). With a prepared or reused scratch and a path slice with spare
+// capacity it allocates 0 B/op, including when weight is non-nil.
+func (d *DeltaOverlay) ShortestPathInto(
 	src, dst NodeID,
 	dir Direction,
 	filter EdgeFilter,
-	weightFn func(Edge) uint64,
+	weight func(Edge) uint64,
+	scratch *ShortestPathScratch,
+	path []NodeID,
 ) ([]NodeID, uint64, bool) {
 	if d == nil || d.inner == nil {
-		return nil, 0, false
+		return path, 0, false
 	}
-	var vw func(vgraph.CSREdge) uint64
-	if weightFn != nil {
-		vw = func(e vgraph.CSREdge) uint64 { return weightFn(fromVGraphEdge(e)) }
+	if scratch == nil {
+		scratch = &ShortestPathScratch{}
 	}
-	raw, cost, ok := d.inner.ShortestPath(uint32(src), uint32(dst), vgraph.Direction(dir), toVGraphEdgeFilter(filter), vw)
+	wf := scratch.bindWeight(weight)
+	if weight != nil {
+		defer scratch.clearWeight()
+	}
+	var cost uint64
+	var ok bool
+	scratch.pathBuf, cost, ok = d.inner.ShortestPathInto(
+		uint32(src), uint32(dst), vgraph.Direction(dir), toVGraphEdgeFilter(filter), wf, &scratch.inner, scratch.pathBuf[:0],
+	)
 	if !ok {
-		return nil, 0, false
+		return path, 0, false
 	}
-	path := make([]NodeID, len(raw))
-	for i, id := range raw {
-		path[i] = NodeID(id)
-	}
-	return path, cost, true
+	return appendNodeIDs(path, scratch.pathBuf), cost, true
 }
 
-// StronglyConnectedComponents computes Tarjan SCCs over base + overlay.
-func (d *DeltaOverlay) StronglyConnectedComponents(filter EdgeFilter) [][]NodeID {
+// StronglyConnectedComponentsInto partitions base + overlay nodes into
+// strongly connected components over live edges; see
+// Analyzer.StronglyConnectedComponentsInto. Edges are filtered inline. With a
+// prepared or reused scratch and output slices with spare capacity it
+// allocates 0 B/op.
+func (d *DeltaOverlay) StronglyConnectedComponentsInto(
+	filter EdgeFilter,
+	scratch *ComponentScratch,
+	members []NodeID,
+	offsets []uint32,
+) ([]NodeID, []uint32) {
 	if d == nil || d.inner == nil {
-		return nil
+		return members, append(offsets, 0)
 	}
-	return convertSCCs(d.inner.StronglyConnectedComponents(toVGraphEdgeFilter(filter)))
+	if scratch == nil {
+		scratch = &ComponentScratch{}
+	}
+	scratch.memberBuf, offsets = d.inner.StronglyConnectedComponentsInto(
+		toVGraphEdgeFilter(filter), &scratch.inner, scratch.memberBuf[:0], offsets,
+	)
+	return appendNodeIDs(members, scratch.memberBuf), offsets
+}
+
+// WeaklyConnectedComponentsInto partitions base + overlay nodes into weakly
+// connected components over live edges; see
+// Analyzer.WeaklyConnectedComponentsInto. With a prepared or reused scratch
+// and output slices with spare capacity it allocates 0 B/op.
+func (d *DeltaOverlay) WeaklyConnectedComponentsInto(
+	filter EdgeFilter,
+	scratch *ComponentScratch,
+	members []NodeID,
+	offsets []uint32,
+) ([]NodeID, []uint32) {
+	if d == nil || d.inner == nil {
+		return members, append(offsets, 0)
+	}
+	if scratch == nil {
+		scratch = &ComponentScratch{}
+	}
+	scratch.memberBuf, offsets = d.inner.WeaklyConnectedComponentsInto(
+		toVGraphEdgeFilter(filter), &scratch.inner, scratch.memberBuf[:0], offsets,
+	)
+	return appendNodeIDs(members, scratch.memberBuf), offsets
 }
 
 // Closed reports whether Close has already been initiated on d.

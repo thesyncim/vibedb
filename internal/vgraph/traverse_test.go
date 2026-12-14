@@ -485,32 +485,37 @@ func TestTraverseTypedShortestPathAndTarjanSCC(t *testing.T) {
 		}
 	}
 
-	// ShortestPath unweighted BFS vs weighted Dijkstra.
-	bfsPath, bfsCost, ok := r.ShortestPath(0, 5, DirOut, EdgeFilter{}, nil)
+	// ShortestPathInto: unweighted bidirectional BFS vs weighted bidirectional Dijkstra.
+	var sp ShortestPathScratch
+	sp.Prepare(r.NodeCount())
+	bfsPath, bfsCost, ok := r.ShortestPathInto(0, 5, DirOut, EdgeFilter{}, nil, &sp, nil)
 	if !ok || bfsCost != 3 || !slices.Equal(bfsPath, []uint32{0, 3, 4, 5}) {
-		t.Fatalf("unweighted ShortestPath(0->5) = (%v, %d, %v)", bfsPath, bfsCost, ok)
+		t.Fatalf("unweighted ShortestPathInto(0->5) = (%v, %d, %v)", bfsPath, bfsCost, ok)
 	}
-	dijkPath, dijkCost, ok := r.ShortestPath(0, 5, DirOut, EdgeFilter{HasType: true, Type: 1}, func(e CSREdge) uint64 {
-		return uint64(e.Cond)
-	})
+	condWeight := func(e CSREdge) uint64 { return uint64(e.Cond) }
+	dijkPath, dijkCost, ok := r.ShortestPathInto(0, 5, DirOut, EdgeFilter{HasType: true, Type: 1}, condWeight, &sp, nil)
 	if !ok || dijkCost != 16 || !slices.Equal(dijkPath, []uint32{0, 1, 2, 3, 4, 5}) {
-		t.Fatalf("weighted ShortestPath Type=1(0->5) = (%v, %d, %v), want ([0 1 2 3 4 5], 16, true)", dijkPath, dijkCost, ok)
+		t.Fatalf("weighted ShortestPathInto Type=1(0->5) = (%v, %d, %v), want ([0 1 2 3 4 5], 16, true)", dijkPath, dijkCost, ok)
 	}
-	if _, _, ok := r.ShortestPath(5, 0, DirOut, EdgeFilter{}, nil); ok {
-		t.Fatal("expected no path 5->0")
+	if p, _, ok := r.ShortestPathInto(5, 0, DirOut, EdgeFilter{}, nil, &sp, []uint32{42}); ok || !slices.Equal(p, []uint32{42}) {
+		t.Fatalf("expected no path 5->0 and untouched dst, got (%v, %v)", p, ok)
 	}
 
-	// StronglyConnectedComponents (Tarjan).
-	sccs := r.StronglyConnectedComponents(EdgeFilter{})
-	// Reverse topological order: {5}, {3,4}, {0,1,2}.
-	wantSCCs := [][]uint32{{5}, {3, 4}, {0, 1, 2}}
-	if len(sccs) != len(wantSCCs) {
-		t.Fatalf("SCCs = %v, want %v", sccs, wantSCCs)
+	// StronglyConnectedComponentsInto (Tarjan) in reverse topological order.
+	var cs ComponentScratch
+	cs.Prepare(r.NodeCount())
+	members, offsets := r.StronglyConnectedComponentsInto(EdgeFilter{}, &cs, nil, nil)
+	if !slices.Equal(members, []uint32{5, 3, 4, 0, 1, 2}) || !slices.Equal(offsets, []uint32{0, 1, 3, 6}) {
+		t.Fatalf("SCCs = (%v, %v), want ([5 3 4 0 1 2], [0 1 3 6])", members, offsets)
 	}
-	for i := range wantSCCs {
-		if !slices.Equal(sccs[i], wantSCCs[i]) {
-			t.Fatalf("SCC[%d] = %v, want %v", i, sccs[i], wantSCCs[i])
-		}
+	// Type=2 keeps only 0->3, so every node is its own component.
+	members, offsets = r.StronglyConnectedComponentsInto(EdgeFilter{HasType: true, Type: 2}, &cs, members[:0], offsets[:0])
+	if len(offsets) != 7 || len(members) != 6 {
+		t.Fatalf("Type=2 SCCs = (%v, %v), want 6 singletons", members, offsets)
+	}
+	members, offsets = r.WeaklyConnectedComponentsInto(EdgeFilter{HasType: true, Type: 2}, &cs, members[:0], offsets[:0])
+	if !slices.Equal(members, []uint32{0, 3, 1, 2, 4, 5}) || !slices.Equal(offsets, []uint32{0, 2, 3, 4, 5, 6}) {
+		t.Fatalf("Type=2 WCCs = (%v, %v), want ([0 3 1 2 4 5], [0 2 3 4 5 6])", members, offsets)
 	}
 
 	// Verify zero-weight cycle Dijkstra termination (exact Fable repro:
@@ -544,25 +549,24 @@ func TestTraverseTypedShortestPathAndTarjanSCC(t *testing.T) {
 		}
 		defer rz.Close()
 
-		p, cost, ok := rz.ShortestPath(5, 0, DirOut, EdgeFilter{}, func(e CSREdge) uint64 {
-			return uint64(e.Cond)
-		})
+		var zs ShortestPathScratch
+		p, cost, ok := rz.ShortestPathInto(5, 0, DirOut, EdgeFilter{}, condWeight, &zs, nil)
 		if !ok || cost != 2 || !slices.Equal(p, []uint32{5, 3, 1, 0}) {
-			t.Fatalf("zero-weight cycle ShortestPath(5->0) = (%v, %d, %v), want ([5 3 1 0], 2, true)", p, cost, ok)
-		}
-
-		// Verify reconstructPath bounded-step guard rejects synthetic cycles.
-		cycParent := []uint32{1, 0}
-		if _, ok := reconstructPath(cycParent, 99, 0); ok {
-			t.Fatal("reconstructPath unexpectedly succeeded on cyclic parent table")
+			t.Fatalf("zero-weight cycle ShortestPathInto(5->0) = (%v, %d, %v), want ([5 3 1 0], 2, true)", p, cost, ok)
 		}
 
 		// P2-2: Exact MaxUint64 weight edge must be skipped rather than colliding
-		// with the infinity sentinel and mutating parent[v] without pushing.
-		if _, _, ok := rz.ShortestPath(5, 0, DirOut, EdgeFilter{}, func(CSREdge) uint64 {
+		// with the infinity sentinel.
+		if _, _, ok := rz.ShortestPathInto(5, 0, DirOut, EdgeFilter{}, func(CSREdge) uint64 {
 			return math.MaxUint64
-		}); ok {
+		}, &zs, nil); ok {
 			t.Fatal("expected MaxUint64-weight path to be treated as unreachable/overflow")
+		}
+		// Weights summing past MaxUint64 are unrepresentable, so the path is absent.
+		if _, _, ok := rz.ShortestPathInto(5, 0, DirOut, EdgeFilter{}, func(CSREdge) uint64 {
+			return math.MaxUint64 / 2
+		}, &zs, nil); ok {
+			t.Fatal("expected overflowing path weight sum to be treated as unreachable")
 		}
 	})
 
@@ -591,9 +595,9 @@ func TestTraverseTypedShortestPathAndTarjanSCC(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rDeep.Close()
-	deepSCCs := rDeep.StronglyConnectedComponents(EdgeFilter{})
-	if len(deepSCCs) != 1 || len(deepSCCs[0]) != chainLen {
-		t.Fatalf("deep cycle SCC count=%d len=%d, want 1/%d", len(deepSCCs), len(deepSCCs[0]), chainLen)
+	deepMembers, deepOffsets := rDeep.StronglyConnectedComponentsInto(EdgeFilter{}, nil, nil, nil)
+	if len(deepOffsets) != 2 || deepOffsets[1] != chainLen || len(deepMembers) != chainLen {
+		t.Fatalf("deep cycle SCC offsets=%v members=%d, want [0 %d]/%d", deepOffsets, len(deepMembers), chainLen, chainLen)
 	}
 }
 
@@ -786,5 +790,111 @@ func BenchmarkPPR_DeltaHub_100k_500k(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		dst = ov.PPRInto(seeds, cfg, &sc, dst[:0])
+	}
+}
+
+// benchmarkPathPairs returns deterministic (src, dst) query pairs over the
+// 100k-node benchmark graph.
+func benchmarkPathPairs(n uint32) [][2]uint32 {
+	pairs := make([][2]uint32, 64)
+	rng := uint64(0xbadc0ffee0ddf00d)
+	for i := range pairs {
+		rng = mix64(rng + 0x9e3779b97f4a7c15)
+		pairs[i] = [2]uint32{uint32(rng % uint64(n)), uint32((rng >> 32) % uint64(n))}
+	}
+	return pairs
+}
+
+// BenchmarkShortestPath_100k_500k compares the bidirectional searches behind
+// ShortestPathInto against the test-only unidirectional oracle (same cost
+// model and tie-break rule) on random src/dst pairs; each op is one query.
+func BenchmarkShortestPath_100k_500k(b *testing.B) {
+	r := buildLargeBenchmarkGraph(b)
+	pairs := benchmarkPathPairs(r.NodeCount())
+	typeWeight := func(e CSREdge) uint64 { return uint64(e.Type) }
+	for _, mode := range []struct {
+		name   string
+		weight func(CSREdge) uint64
+	}{{"BFS", nil}, {"Dijkstra", typeWeight}} {
+		var sp ShortestPathScratch
+		sp.Prepare(r.NodeCount())
+		var os oraclePathScratch
+		path := make([]uint32, 0, 256)
+		want := make([]uint32, 0, 256)
+		for _, p := range pairs {
+			var gc, wc uint64
+			var gok, wok bool
+			path, gc, gok = r.ShortestPathInto(p[0], p[1], DirOut, EdgeFilter{}, mode.weight, &sp, path[:0])
+			want, wc, wok = oracleShortestPath(r, nil, p[0], p[1], DirOut, EdgeFilter{}, mode.weight, &os, want[:0])
+			if gok != wok || gc != wc || !slices.Equal(path, want) {
+				b.Fatalf("%s %d->%d: bidirectional (%v, %d, %v) != oracle (%v, %d, %v)", mode.name, p[0], p[1], path, gc, gok, want, wc, wok)
+			}
+		}
+		// edges/op (adjacency entries fetched per query, all phases) is a
+		// load-independent work measure alongside wall time.
+		b.Run(mode.name+"/bidirectional", func(b *testing.B) {
+			var scanned uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				p := pairs[i%len(pairs)]
+				path, _, _ = r.ShortestPathInto(p[0], p[1], DirOut, EdgeFilter{}, mode.weight, &sp, path[:0])
+				scanned += sp.scanned
+			}
+			b.ReportMetric(float64(scanned)/float64(b.N), "edges/op")
+		})
+		b.Run(mode.name+"/unidirectional-oracle", func(b *testing.B) {
+			var scanned uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				p := pairs[i%len(pairs)]
+				want, _, _ = oracleShortestPath(r, nil, p[0], p[1], DirOut, EdgeFilter{}, mode.weight, &os, want[:0])
+				scanned += os.scanned
+			}
+			b.ReportMetric(float64(scanned)/float64(b.N), "edges/op")
+		})
+	}
+}
+
+func BenchmarkStronglyConnectedComponents_100k_500k(b *testing.B) {
+	r := buildLargeBenchmarkGraph(b)
+	var cs ComponentScratch
+	cs.Prepare(r.NodeCount())
+	members := make([]uint32, 0, r.NodeCount())
+	offsets := make([]uint32, 0, r.NodeCount()+1)
+	for _, bc := range []struct {
+		name   string
+		filter EdgeFilter
+	}{{"all", EdgeFilter{}}, {"type=1", EdgeFilter{HasType: true, Type: 1}}} {
+		b.Run(bc.name, func(b *testing.B) {
+			members, offsets = r.StronglyConnectedComponentsInto(bc.filter, &cs, members[:0], offsets[:0])
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				members, offsets = r.StronglyConnectedComponentsInto(bc.filter, &cs, members[:0], offsets[:0])
+			}
+		})
+	}
+}
+
+func BenchmarkWeaklyConnectedComponents_100k_500k(b *testing.B) {
+	r := buildLargeBenchmarkGraph(b)
+	var cs ComponentScratch
+	cs.Prepare(r.NodeCount())
+	members := make([]uint32, 0, r.NodeCount())
+	offsets := make([]uint32, 0, r.NodeCount()+1)
+	for _, bc := range []struct {
+		name   string
+		filter EdgeFilter
+	}{{"all", EdgeFilter{}}, {"type=1", EdgeFilter{HasType: true, Type: 1}}} {
+		b.Run(bc.name, func(b *testing.B) {
+			members, offsets = r.WeaklyConnectedComponentsInto(bc.filter, &cs, members[:0], offsets[:0])
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				members, offsets = r.WeaklyConnectedComponentsInto(bc.filter, &cs, members[:0], offsets[:0])
+			}
+		})
 	}
 }
