@@ -183,10 +183,25 @@ func (p *Parser) compareWithScalarRight(
 		return e
 	}
 	// 'x'::text is the string itself: a text-domain cast applied directly to
-	// a string literal converts nothing.
+	// a string literal converts nothing; for ordered/equality comparison
+	// operators (OpEq..OpGe), timestamp casts canonicalize their literal so
+	// index-pushable ExprCompare matches canonical stored values.
 	if right.Kind == ScalarCast && right.Cast == ScalarCastText && right.Left != nil &&
 		right.Left.Kind == ScalarLiteral && right.Left.Value.Kind == OperandString {
-		*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: right.Left.Value, Pos: pos}
+		val := right.Left.Value
+		if op >= OpEq && op <= OpGe {
+			switch right.CastHint {
+			case ScalarCastHintTimestamptz:
+				if canon, ok := CanonicalizeTimestamptzUTC(val.Text); ok {
+					val.Text = canon
+				}
+			case ScalarCastHintTimestamp:
+				if canon, ok := CanonicalizeTimestampNoTZ(val.Text); ok {
+					val.Text = canon
+				}
+			}
+		}
+		*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: val, Pos: pos}
 		return e
 	}
 	*e = Expr{
@@ -450,16 +465,13 @@ func (p *Parser) parseTypedHeadPrimary(ctx exprContext) (*Expr, error) {
 		}
 		return p.parseScalarCondition(ctx, fnNode, leafPos)
 	}
+	p.consumeTypedHeadTimestampQualifier(&head)
 	if p.tok.kind == tokString {
 		value, err := p.parseTypedStringAfterHead(head, target, supported)
 		if err != nil {
 			return nil, err
 		}
-		literal := p.newScalar(ScalarLiteral, value.Pos)
-		literal.Value = value
-		cast := p.newScalar(ScalarCast, value.Pos)
-		cast.Cast, cast.Left, cast.TargetPos = target, literal, head.pos
-		cast.TypedConstant = true
+		cast := p.newTypedStringCast(head, target, value)
 		return p.parseScalarCondition(ctx, cast, leafPos)
 	}
 	if err := p.rejectUnsupportedTypedStringSuffix(head); err != nil {
@@ -900,16 +912,13 @@ func (p *Parser) parseLeafTail(
 			}
 			return e, nil
 		}
+		p.consumeTypedHeadTimestampQualifier(&head)
 		if p.tok.kind == tokString {
 			value, err := p.parseTypedStringAfterHead(head, target, supported)
 			if err != nil {
 				return nil, err
 			}
-			literal := p.newScalar(ScalarLiteral, value.Pos)
-			literal.Value = value
-			right := p.newScalar(ScalarCast, value.Pos)
-			right.Cast, right.Left, right.TargetPos = target, literal, head.pos
-			right.TypedConstant = true
+			right := p.newTypedStringCast(head, target, value)
 			right, err = p.parseScalarTypecasts(right, scalarWhere)
 			if err != nil {
 				return nil, err
@@ -950,6 +959,16 @@ func (p *Parser) parseLeafTail(
 		if !pathComparison {
 			return nil, p.errHere("expected a literal or '?' on the right side of the comparison")
 		}
+		if scalarContinues(p.tok) {
+			rightScalar, err := p.continueScalarExpression(
+				p.scalarFromColumn(ResultColumn{Path: right, Pos: right.Pos}),
+				scalarContextForPredicate(ctx),
+			)
+			if err != nil {
+				return nil, err
+			}
+			return p.compareWithScalarRight(op, agg, path, rightScalar, operatorPos, pos), nil
+		}
 		e := p.exprs.one()
 		*e = Expr{
 			Kind: ExprCompare, Op: op, Agg: agg, Column: -1,
@@ -967,6 +986,16 @@ func (p *Parser) parseLeafTail(
 		right, err := p.parsePath(false)
 		if err != nil {
 			return nil, err
+		}
+		if scalarContinues(p.tok) {
+			rightScalar, err := p.continueScalarExpression(
+				p.scalarFromColumn(ResultColumn{Path: right, Pos: right.Pos}),
+				scalarContextForPredicate(ctx),
+			)
+			if err != nil {
+				return nil, err
+			}
+			return p.compareWithScalarRight(op, agg, path, rightScalar, operatorPos, pos), nil
 		}
 		e := p.exprs.one()
 		*e = Expr{
@@ -2531,6 +2560,17 @@ func (p *Parser) atSimpleInOperand() bool {
 		if next.kind == tokString || (equalFoldASCII(p.tok.text, "pg_catalog") && next.kind == tokDot) {
 			return true
 		}
+		if equalFoldASCII(p.tok.text, "timestamp") && next.kind == tokIdent &&
+			(equalFoldASCII(next.text, "with") || equalFoldASCII(next.text, "without")) {
+			t := peek.next()
+			z := peek.next()
+			lit := peek.next()
+			if t.kind == tokIdent && equalFoldASCII(t.text, "time") &&
+				z.kind == tokIdent && equalFoldASCII(z.text, "zone") &&
+				lit.kind == tokString {
+				return true
+			}
+		}
 		return false
 	}
 	switch p.tok.kind {
@@ -3626,6 +3666,7 @@ func (p *Parser) parseOperand() (Operand, error) {
 	if target, supported, known := scalarTypedStringHead(p.tok); known {
 		head := p.tok
 		p.advance()
+		p.consumeTypedHeadTimestampQualifier(&head)
 		if p.tok.kind != tokString && head.kind == tokIdent &&
 			equalFoldASCII(head.text, "pg_catalog") && p.tok.kind == tokDot {
 			path, err := p.continuePath(head, false)
@@ -3686,11 +3727,7 @@ func (p *Parser) parseTypedOperandAfterHead(
 		return value, err
 	}
 	castPos := p.tok.pos
-	literal := p.newScalar(ScalarLiteral, value.Pos)
-	literal.Value = value
-	expr := p.newScalar(ScalarCast, value.Pos)
-	expr.Cast, expr.Left, expr.TargetPos = target, literal, head.pos
-	expr.TypedConstant = true
+	expr := p.newTypedStringCast(head, target, value)
 	expr, err = p.parseScalarTypecasts(expr, scalarWhere)
 	if err != nil {
 		return Operand{}, err

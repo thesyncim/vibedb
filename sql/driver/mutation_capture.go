@@ -148,7 +148,7 @@ func (p *Prepared) CaptureMutationInto(
 	if err := p.statement.checkArgumentCount(len(values)); err != nil {
 		return p.fail(err)
 	}
-	args, err := p.session.conn.runtimeValues(p.statement.paramKinds, values)
+	args, err := p.session.conn.runtimeValuesOrdered(p.statement.paramKinds, p.statement.paramOrder, p.statement.NumInput(), values)
 	if err != nil {
 		return p.fail(err)
 	}
@@ -208,8 +208,8 @@ func (p *Prepared) CaptureMutationImagesInto(
 	if err := p.statement.checkArgumentCount(len(values)); err != nil {
 		return p.fail(err)
 	}
-	args, err := p.session.conn.runtimeValues(
-		p.statement.paramKinds, values,
+	args, err := p.session.conn.runtimeValuesOrdered(
+		p.statement.paramKinds, p.statement.paramOrder, p.statement.NumInput(), values,
 	)
 	if err != nil {
 		return p.fail(err)
@@ -233,6 +233,7 @@ func (s *stmt) captureMutationInto(
 	visit func(key, document []byte) error,
 ) error {
 	defer clear(args)
+	s.canonicalizeTimestampArgs(args)
 	ctx = withCooperativeCancellation(ctx, s.conn.exec.Options.Cancel)
 	d := s.conn.db
 	if err := lockContext(ctx, &d.mu); err != nil {
@@ -282,6 +283,10 @@ func (s *stmt) captureMutationInto(
 			document, documentErr := operandDocument(
 				s.mutation, s.mutation.Tree().Update.Doc, args,
 			)
+			if documentErr != nil {
+				return documentErr
+			}
+			document, documentErr = applyGeneratedColumns(document, t.meta, limits.MaxDocumentBytes, false)
 			if documentErr != nil {
 				return documentErr
 			}
@@ -373,6 +378,10 @@ func (s *stmt) captureMutationInto(
 			if err != nil {
 				return err
 			}
+			replacement, err = applyGeneratedColumns(replacement, t.meta, limits.MaxDocumentBytes, false)
+			if err != nil {
+				return err
+			}
 			if err := validateDocument(
 				t.schema, replacement, limits.MaxDocumentBytes,
 				&s.conn.insertTape,
@@ -435,6 +444,7 @@ func (s *stmt) captureMutationImagesInto(
 	visit func(key, before, after []byte) error,
 ) error {
 	defer clear(args)
+	s.canonicalizeTimestampArgs(args)
 	ctx = withCooperativeCancellation(ctx, s.conn.exec.Options.Cancel)
 	d := s.conn.db
 	if err := lockContext(ctx, &d.mu); err != nil {
@@ -510,6 +520,9 @@ func (s *stmt) captureMutationImagesInto(
 			document, err = operandDocument(
 				s.mutation, s.mutation.Tree().Update.Doc, args,
 			)
+			if err == nil {
+				document, err = applyGeneratedColumns(document, t.meta, limits.MaxDocumentBytes, false)
+			}
 			if err == nil {
 				document, err = canonicalMutationCapturePostimage(
 					document, limits.MaxDocumentBytes,
@@ -621,15 +634,9 @@ func (s *stmt) captureMutationImagesInto(
 				if !found {
 					return ErrTransactionConflict
 				}
-				replacement, materializeErr := materializeColumnAssignments(
+				replacement, materializeErr := materializeColumnAssignmentsWithMeta(
 					s.mutation, &s.conn.exec, scratch, assignments, args,
-					limits.MaxDocumentBytes,
-				)
-				if materializeErr != nil {
-					return materializeErr
-				}
-				replacement, materializeErr = applyUpdateAssignmentDefaults(
-					replacement, assignments, t.meta, limits.MaxDocumentBytes, &s.conn.seqSession,
+					limits.MaxDocumentBytes, t.meta, &s.conn.seqSession,
 				)
 				if materializeErr != nil {
 					return materializeErr
@@ -900,6 +907,12 @@ func (s *stmt) captureInsertConflictImagesLocked(
 	tree := statement.Tree().Insert
 	if tree == nil || !tree.HasConflictAction() {
 		return errors.New("vibedb: mutation image capture requires INSERT ON CONFLICT")
+	}
+	if tree.Source != nil {
+		return sqlast.NewFeatureNotSupportedError(
+			statement.SQL(), tree.SourcePos,
+			"mutation image capture does not support INSERT ... SELECT with ON CONFLICT",
+		)
 	}
 	c := s.conn
 	targetUniqueIdx, err := resolveInsertConflictTarget(statement.SQL(), tree, t.meta)

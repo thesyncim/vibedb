@@ -1506,6 +1506,7 @@ func (p *Parser) parseTypedHeadResultColumn(col ResultColumn) (ResultColumn, err
 		}
 		return col, nil
 	}
+	p.consumeTypedHeadTimestampQualifier(&head)
 	if p.tok.kind != tokString {
 		if err := p.rejectUnsupportedTypedStringSuffix(head); err != nil {
 			return col, err
@@ -1550,11 +1551,7 @@ func (p *Parser) parseTypedHeadResultColumn(col ResultColumn) (ResultColumn, err
 	if err != nil {
 		return col, err
 	}
-	literal := p.newScalar(ScalarLiteral, value.Pos)
-	literal.Value = value
-	cast := p.newScalar(ScalarCast, value.Pos)
-	cast.Cast, cast.Left, cast.TargetPos = target, literal, head.pos
-	cast.TypedConstant = true
+	cast := p.newTypedStringCast(head, target, value)
 	expr, err := p.continueScalarExpression(cast, scalarSelect)
 	if err != nil {
 		return col, err

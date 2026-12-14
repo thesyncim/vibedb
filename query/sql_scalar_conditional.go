@@ -36,6 +36,32 @@ func (r *statementScalar) compileConditional(s *Statement, expr *sqlast.ScalarEx
 	}
 	r.conditionals[index] = statementScalarConditional{left: left, right: right, domain: domain}
 	r.nodes[root].skip = int32(len(r.nodes))
+	r.nodes[root].isJSON = domain == caseDomainJSON
+	if !expr.Op.NullSafeComparison() {
+		lInt := left.root >= 0 && int(left.root) < len(r.nodes) && r.nodes[left.root].isInterval
+		rInt := right.root >= 0 && int(right.root) < len(r.nodes) && r.nodes[right.root].isInterval
+		lTS := sqlast.TimestampTypeNone
+		if left.root >= 0 && int(left.root) < len(r.nodes) && r.nodes[left.root].isTimestamp {
+			lTS = r.nodes[left.root].timestampKind
+			if lTS == sqlast.TimestampTypeNone {
+				lTS = sqlast.TimestampTypeWithTZ
+			}
+		}
+		rTS := sqlast.TimestampTypeNone
+		if right.root >= 0 && int(right.root) < len(r.nodes) && r.nodes[right.root].isTimestamp {
+			rTS = r.nodes[right.root].timestampKind
+			if rTS == sqlast.TimestampTypeNone {
+				rTS = sqlast.TimestampTypeWithTZ
+			}
+		}
+		mergedTS := lTS
+		if rTS == sqlast.TimestampTypeWithTZ || mergedTS == sqlast.TimestampTypeNone {
+			mergedTS = rTS
+		}
+		r.nodes[root].isInterval = lInt || rInt
+		r.nodes[root].isTimestamp = mergedTS != sqlast.TimestampTypeNone
+		r.nodes[root].timestampKind = mergedTS
+	}
 	return root, nil
 }
 

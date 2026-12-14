@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -446,8 +445,8 @@ func TestDeclaredColumnUpdatePreflight(t *testing.T) {
 		t.Fatalf("unknown assignment prepare error = %#v / %v", columnErr, err)
 	}
 	if _, err := db.Exec(
-		`UPDATE docs SET state = ? WHERE id = ?`, time.Unix(0, 0), "missing",
-	); err == nil || !strings.Contains(err.Error(), "not a JSON scalar") {
+		`UPDATE docs SET state = ? WHERE id = ?`, query.Number("not-a-number"), "missing",
+	); err == nil || !strings.Contains(err.Error(), "invalid numeric parameter") {
 		t.Fatalf("zero-row assignment bind error = %v", err)
 	}
 	if _, err := db.Exec(

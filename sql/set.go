@@ -566,6 +566,23 @@ func (s *setExpressionParser) parseSetValue() (SetValue, error) {
 	if target, supported, known := scalarTypedStringHead(s.tok); known {
 		head := s.tok
 		s.advance()
+		if head.kind == tokIdent && equalFoldASCII(head.text, "timestamp") &&
+			s.tok.kind == tokIdent && (equalFoldASCII(s.tok.text, "with") || equalFoldASCII(s.tok.text, "without")) {
+			withTZ := equalFoldASCII(s.tok.text, "with")
+			peek := s.lx
+			t := peek.next()
+			z := peek.next()
+			if t.kind == tokIdent && equalFoldASCII(t.text, "time") &&
+				z.kind == tokIdent && equalFoldASCII(z.text, "zone") &&
+				peek.next().kind == tokString {
+				s.advance()
+				s.advance()
+				s.advance()
+				if withTZ {
+					head.text = "timestamptz"
+				}
+			}
+		}
 		if s.tok.kind != tokString {
 			return SetValue{}, newFeatureNotSupportedError(
 				s.owner.lx.src, pos,

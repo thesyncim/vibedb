@@ -101,6 +101,37 @@ const (
 	ScalarCastVector
 )
 
+// ScalarCastHint preserves specialized PostgreSQL type tags (INTERVAL,
+// TIMESTAMP/TIMESTAMPTZ) that share the underlying ScalarCastText storage
+// domain so runtime operators (such as number * INTERVAL) and driver result
+// scanning can distinguish them from arbitrary text without extra allocations.
+type ScalarCastHint uint8
+
+const (
+	ScalarCastHintNone ScalarCastHint = iota
+	ScalarCastHintInterval
+	ScalarCastHintTimestamp
+	ScalarCastHintTimestamptz
+)
+
+// IsTimestamp reports whether h tags a TIMESTAMP or TIMESTAMPTZ cast.
+func (h ScalarCastHint) IsTimestamp() bool {
+	return h == ScalarCastHintTimestamp || h == ScalarCastHintTimestamptz
+}
+
+// TimestampTypeKind maps a timestamp cast hint to TimestampTypeNoTZ or
+// TimestampTypeWithTZ, returning TimestampTypeNone for non-timestamp hints.
+func (h ScalarCastHint) TimestampTypeKind() TimestampTypeKind {
+	switch h {
+	case ScalarCastHintTimestamp:
+		return TimestampTypeNoTZ
+	case ScalarCastHintTimestamptz:
+		return TimestampTypeWithTZ
+	default:
+		return TimestampTypeNone
+	}
+}
+
 // ScalarExpr is a lossless, parser-owned scalar expression tree. Path and
 // Aggregate nodes identify values the prepared query must materialize;
 // Literal and Null are source-independent; Unary and Binary retain authored
@@ -117,6 +148,7 @@ type ScalarExpr struct {
 	// compiler to perform typinput once at prepare and the output-name resolver
 	// to mirror PostgreSQL without confusing an ordinary CAST over a path.
 	TypedConstant bool
+	CastHint      ScalarCastHint
 	Left          *ScalarExpr
 	Right         *ScalarExpr
 	Pos           int

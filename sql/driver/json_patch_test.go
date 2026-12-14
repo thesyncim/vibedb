@@ -484,8 +484,17 @@ func TestSQLLiteralForCTEValue(t *testing.T) {
 	if got := sqlLiteralForCTEValue(int64(42)); got != "42" {
 		t.Fatalf("int64 = %q", got)
 	}
-	if got := sqlLiteralForCTEValue(ts); got != `'"2026-11-27T22:03:00Z"'` {
-		t.Fatalf("time.Time = %q", got)
+	if got := sqlLiteralForCTEValue(ts); got != `TIMESTAMPTZ '2026-11-27T22:03:00.000000Z'` {
+		t.Fatalf("time.Time (default/timestamptz) = %q", got)
+	}
+	if got := sqlLiteralForCTEValueTyped(ts, sqlast.TimestampTypeNoTZ); got != `TIMESTAMP '2026-11-27T22:03:00.000000Z'` {
+		t.Fatalf("time.Time (timestamp no-tz) = %q", got)
+	}
+	if got := sqlLiteralForCTEValueTyped(nil, sqlast.TimestampTypeWithTZ); got != `CAST(NULL AS TIMESTAMPTZ)` {
+		t.Fatalf("nil (timestamptz) = %q", got)
+	}
+	if got := sqlLiteralForCTEValueTyped(nil, sqlast.TimestampTypeNoTZ); got != `CAST(NULL AS TIMESTAMP)` {
+		t.Fatalf("nil (timestamp no-tz) = %q", got)
 	}
 	if got := sqlLiteralForCTEValue(map[string]int{"a": 1}); got != `'{"a":1}'` {
 		t.Fatalf("map = %q", got)

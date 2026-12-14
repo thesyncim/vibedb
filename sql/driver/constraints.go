@@ -132,8 +132,8 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 			if f.DefaultSQL == "" && f.Identity == "" {
 				continue
 			}
-			key := strings.TrimPrefix(f.Path, "/")
-			if key == "" || strings.Contains(key, "/") {
+			key, ok := unescapeTopLevelPointerKey(f.Path)
+			if !ok {
 				continue
 			}
 			dup := false
