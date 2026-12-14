@@ -656,6 +656,9 @@ func (c *conn) prepareContextMode(
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
+	if err := sqlast.RefusePropertyGraphDDL(src, tree); err != nil {
+		return nil, err
+	}
 	if partialAggregate {
 		if tree.Kind != sqlast.KindSelect || tree.Select == nil ||
 			len(tree.Select.GroupBy) == 0 ||

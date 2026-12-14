@@ -380,6 +380,8 @@ func PrepareParsedDMLWithParameterTypes(
 		d.kind = DDLDropIndex
 	case sqlast.KindMerge:
 		d.kind = DMLMerge
+	case sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph:
+		return nil, sqlast.RefusePropertyGraphDDL(src, tree)
 	default:
 		return nil, fmt.Errorf(
 			"query: PrepareParsedDML was given unsupported statement kind %d",

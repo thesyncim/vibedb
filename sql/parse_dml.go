@@ -96,6 +96,9 @@ func KindOf(src string) Kind {
 			if tokenTextEqual(next, "FUNCTION") {
 				return KindCreateFunction
 			}
+			if tokenTextEqual(next, "PROPERTY") {
+				return KindCreatePropertyGraph
+			}
 			if next.kw == kwOr {
 				if rep := lx.next(); tokenTextEqual(rep, "REPLACE") {
 					if obj := lx.next(); tokenTextEqual(obj, "FUNCTION") {
@@ -134,6 +137,9 @@ func KindOf(src string) Kind {
 			}
 			if tokenTextEqual(next, "FUNCTION") {
 				return KindDropFunction
+			}
+			if tokenTextEqual(next, "PROPERTY") {
+				return KindDropPropertyGraph
 			}
 		}
 		return KindDropTable

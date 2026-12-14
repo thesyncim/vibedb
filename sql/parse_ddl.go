@@ -64,6 +64,9 @@ func (p *Parser) parseCreate(dst *Statement) error {
 	case tokenTextEqual(p.tok, "FUNCTION"):
 		dst.Kind, dst.CreateFunction = KindCreateFunction, &p.createFunc
 		return p.parseCreateFunction(false)
+	case tokenTextEqual(p.tok, "PROPERTY"):
+		dst.Kind, dst.CreatePropertyGraph = KindCreatePropertyGraph, &p.createGraph
+		return p.parseCreatePropertyGraph()
 	case p.atKeyword(kwMaterialized):
 		position := p.tok.pos
 		p.advance()
@@ -1808,18 +1811,32 @@ func (p *Parser) parseIndexWithParams() error {
 	if len(p.idx.WithParams) != 0 {
 		return p.errHere("duplicate WITH clause in CREATE INDEX")
 	}
-	p.advance() // WITH
-	if err := p.expect(tokLParen, "'(' after WITH"); err != nil {
+	params, err := p.parseWithParams()
+	if err != nil {
 		return err
 	}
-	if p.tok.kind == tokRParen {
-		return p.errHere("WITH (...) storage parameter list may not be empty")
+	p.idx.WithParams = params
+	return nil
+}
+
+// parseWithParams parses WITH (k = v, ...) into parameters in source order,
+// with names lowercased and a bare k meaning k = on. CREATE INDEX storage
+// parameters and CREATE PROPERTY GRAPH options share it. The current token is
+// WITH.
+func (p *Parser) parseWithParams() ([]IndexStorageParam, error) {
+	p.advance() // WITH
+	if err := p.expect(tokLParen, "'(' after WITH"); err != nil {
+		return nil, err
 	}
+	if p.tok.kind == tokRParen {
+		return nil, p.errHere("WITH (...) storage parameter list may not be empty")
+	}
+	var params []IndexStorageParam
 	for {
 		paramPos := p.tok.pos
 		rawName, err := p.parseAliasName("a storage parameter name")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		p.tmp = p.tmp[:0]
 		for i := 0; i < len(rawName); i++ {
@@ -1844,23 +1861,26 @@ func (p *Parser) parseIndexWithParams() error {
 				paramValue = p.internString(p.tok.text)
 				p.advance()
 			default:
-				return p.errHere("expected a storage parameter value after '='")
+				return nil, p.errHere("expected a storage parameter value after '='")
 			}
 		}
-		p.idx.WithParams = append(p.idx.WithParams, IndexStorageParam{
+		params = append(params, IndexStorageParam{
 			Name:  paramName,
 			Value: paramValue,
 			Pos:   paramPos,
 		})
-		if len(p.idx.WithParams) > maxClauseItems {
-			return p.errfAt(paramPos, "WITH clause may declare at most %d parameters", maxClauseItems)
+		if len(params) > maxClauseItems {
+			return nil, p.errfAt(paramPos, "WITH clause may declare at most %d parameters", maxClauseItems)
 		}
 		if p.tok.kind != tokComma {
 			break
 		}
 		p.advance()
 	}
-	return p.expect(tokRParen, "')' after WITH (...)")
+	if err := p.expect(tokRParen, "')' after WITH (...)"); err != nil {
+		return nil, err
+	}
+	return params, nil
 }
 
 // parseIndexMethod reads the access method after USING. USING btree is accepted
