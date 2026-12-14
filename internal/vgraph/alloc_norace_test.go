@@ -435,3 +435,202 @@ func TestPR5PrimitivesZeroAlloc(t *testing.T) {
 		}
 	})
 }
+
+func TestEdgePayloadHotPathsZeroAlloc(t *testing.T) {
+	b := NewBuilder(100)
+	if err := b.SetEdgePayloadWidth(1, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetEdgePayloadWidth(64, 32); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 6 {
+		if _, err := b.AddNode(NodeMeta{KeyHash: uint64(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p8 := []byte("01234567")
+	p32 := []byte("0123456789abcdef0123456789abcdef")
+	if err := b.AddEdgeWithPayload(0, CSREdge{Target: 1, Span: InvalidSpanID, FromDay: -100, Type: 1, Conf: 200}, p8); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddEdgeWithPayload(0, CSREdge{Target: 2, Span: InvalidSpanID, FromDay: 0, Type: 64, Conf: 200}, p32); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddEdge(0, CSREdge{Target: 3, Span: InvalidSpanID, FromDay: 0, Type: 2, Conf: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AddEdgeWithPayload(4, CSREdge{Target: 5, Span: InvalidSpanID, FromDay: -50, Type: 1, Conf: 200}, p8); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := b.SealBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := OpenBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	// Build a DeltaOverlay mutating node 0/1 while leaving node 4/5 on sealed fast path.
+	db, err := NewDeltaBuilder(r, 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddEdgeWithPayload(0, CSREdge{Target: 1, Span: InvalidSpanID, FromDay: 10, Type: 1, Conf: 220}, []byte("abcdefgh")); err != nil {
+		t.Fatal(err)
+	}
+	delta, err := db.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer delta.Close()
+
+	var dstBuf [MaxEdgePayloadWidth]byte
+	mask := EdgeTypeMaskOf(1, 2, 64)
+	var sinkByte byte
+
+	assertZeroAllocsAndMallocs(t, "Reader.PayloadWidth", 200, func() {
+		if r.PayloadWidth(64) != 32 || r.PayloadWidth(2) != 0 {
+			panic("width mismatch")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.OutEdgePayload", 200, func() {
+		p, ok := r.OutEdgePayload(0)
+		if !ok || len(p) != 8 {
+			panic("out payload")
+		}
+		sinkByte ^= p[0]
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.OutEdgePayloadCopy", 200, func() {
+		if !r.OutEdgePayloadCopy(1, dstBuf[:]) {
+			panic("out payload copy")
+		}
+		sinkByte ^= dstBuf[0]
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.InEdgePayload", 200, func() {
+		p, ok := r.InEdgePayload(0)
+		if !ok || len(p) != 8 {
+			panic("in payload")
+		}
+		sinkByte ^= p[0]
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.InEdgePayloadCopy", 200, func() {
+		if !r.InEdgePayloadCopy(1, dstBuf[:]) {
+			panic("in payload copy")
+		}
+		sinkByte ^= dstBuf[0]
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.ForEachOutWithPayload", 200, func() {
+		cnt := 0
+		r.ForEachOutWithPayload(0, mask, 50, func(_ CSREdge, p []byte) bool {
+			cnt++
+			if len(p) > 0 {
+				sinkByte ^= p[0]
+			}
+			return true
+		})
+		if cnt != 3 {
+			panic("forEach out count")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "Reader.ForEachInWithPayload", 200, func() {
+		cnt := 0
+		r.ForEachInWithPayload(1, mask, 50, func(_ CSREdge, p []byte) bool {
+			cnt++
+			if len(p) > 0 {
+				sinkByte ^= p[0]
+			}
+			return true
+		})
+		if cnt != 1 {
+			panic("forEach in count")
+		}
+	})
+
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.PayloadWidth", 200, func() {
+		if delta.PayloadWidth(1) != 8 || delta.PayloadWidth(64) != 32 {
+			panic("delta width")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.OutEdgePayload", 200, func() {
+		p, ok := delta.OutEdgePayload(0)
+		if !ok || len(p) != 8 {
+			panic("delta out payload")
+		}
+		sinkByte ^= p[0]
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.OutEdgePayloadCopy", 200, func() {
+		if !delta.OutEdgePayloadCopy(1, dstBuf[:]) {
+			panic("delta out copy")
+		}
+		sinkByte ^= dstBuf[0]
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.InEdgePayload", 200, func() {
+		p, ok := delta.InEdgePayload(0)
+		if !ok || len(p) != 8 {
+			panic("delta in payload")
+		}
+		sinkByte ^= p[0]
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.InEdgePayloadCopy", 200, func() {
+		if !delta.InEdgePayloadCopy(1, dstBuf[:]) {
+			panic("delta in copy")
+		}
+		sinkByte ^= dstBuf[0]
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.ForEachOutWithPayload(fast)", 200, func() {
+		cnt := 0
+		delta.ForEachOutWithPayload(4, mask, 50, func(_ CSREdge, p []byte) bool {
+			cnt++
+			if len(p) > 0 {
+				sinkByte ^= p[0]
+			}
+			return true
+		})
+		if cnt != 1 {
+			panic("delta fast out count")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.ForEachOutWithPayload(delta)", 200, func() {
+		cnt := 0
+		delta.ForEachOutWithPayload(0, mask, 50, func(_ CSREdge, p []byte) bool {
+			cnt++
+			if len(p) > 0 {
+				sinkByte ^= p[0]
+			}
+			return true
+		})
+		if cnt != 4 {
+			panic("delta mutated out count")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.ForEachInWithPayload(fast)", 200, func() {
+		cnt := 0
+		delta.ForEachInWithPayload(5, mask, 50, func(_ CSREdge, p []byte) bool {
+			cnt++
+			if len(p) > 0 {
+				sinkByte ^= p[0]
+			}
+			return true
+		})
+		if cnt != 1 {
+			panic("delta fast in count")
+		}
+	})
+	assertZeroAllocsAndMallocs(t, "DeltaOverlay.ForEachInWithPayload(delta)", 200, func() {
+		cnt := 0
+		delta.ForEachInWithPayload(1, mask, 50, func(_ CSREdge, p []byte) bool {
+			cnt++
+			if len(p) > 0 {
+				sinkByte ^= p[0]
+			}
+			return true
+		})
+		if cnt != 2 {
+			panic("delta mutated in count")
+		}
+	})
+	_ = sinkByte
+}

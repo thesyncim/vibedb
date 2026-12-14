@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
+	"math/bits"
 	"os"
 	"runtime/debug"
 	"slices"
@@ -67,6 +68,18 @@ type Reader struct {
 	docSpans     []uint32
 	coldOffsets  []uint64
 	coldBlob     []byte
+
+	// FormatVersion2 per-EdgeType fixed-width edge payload views.
+	// Zero-overhead on FormatVersion (v1) images (hasPayloads == false).
+	payloadHeader    PayloadHeader
+	hasPayloads      bool
+	payloadWidths    [256]uint8
+	payloadEdgeCount uint64
+	outPayloadRank   []PayloadRankBlock
+	inPayloadRank    []PayloadRankBlock
+	payloadOffsets   []uint64
+	inPayloadMap     []uint32
+	payloadBlob      []byte
 
 	// Isolate mutable atomic lifetime state on its own cache line to prevent
 	// false sharing with hot immutable slice headers during concurrent reads.
@@ -199,11 +212,22 @@ func parseAndValidate(data []byte, unmap func() error, f *os.File, mapped bool) 
 	}
 
 	hdr := decodeHeader(data[:HeaderSize])
-	if hdr.Version != FormatVersion {
+	var (
+		hasPayloads bool
+		payHdr      PayloadHeader
+	)
+	switch hdr.Version {
+	case FormatVersion:
+		if hdr.HeaderFlags != 0 || hdr.Reserved0 != 0 || hdr.Reserved1 != ([12]byte{}) {
+			return nil, fmt.Errorf("%w: non-zero reserved header fields", ErrCorrupt)
+		}
+	case FormatVersion2:
+		if hdr.HeaderFlags != HeaderFlagEdgePayloads || hdr.Reserved0 != 0 || hdr.Reserved1 != ([12]byte{}) {
+			return nil, fmt.Errorf("%w: invalid v2 header flags or reserved fields", ErrCorrupt)
+		}
+		hasPayloads = true
+	default:
 		return nil, fmt.Errorf("%w: version %d", ErrUnsupportedVersion, hdr.Version)
-	}
-	if hdr.HeaderFlags != 0 || hdr.Reserved0 != 0 || hdr.Reserved1 != ([12]byte{}) {
-		return nil, fmt.Errorf("%w: non-zero reserved header fields", ErrCorrupt)
 	}
 
 	gotHdrCRC := crc32.Checksum(data[:headerCRC32COff], crc32cTable)
@@ -212,9 +236,32 @@ func parseAndValidate(data []byte, unmap func() error, f *os.File, mapped bool) 
 			ErrChecksumMismatch, gotHdrCRC, hdr.HeaderCRC32C)
 	}
 
-	// Authenticate header tail padding [HeaderSize, FileAlign) as strictly zero.
-	if !isAllZero(data[HeaderSize:FileAlign]) {
-		return nil, fmt.Errorf("%w: non-zero header padding bytes in [%d, %d)", ErrCorrupt, HeaderSize, FileAlign)
+	if hasPayloads {
+		payBuf := data[HeaderSize : HeaderSize+PayloadHeaderSize]
+		payHdr = decodePayloadHeader(payBuf)
+		gotPayCRC := crc32.Checksum(payBuf[:payloadHeaderCRC32COff], crc32cTable)
+		if gotPayCRC != payHdr.PayloadHeaderCRC32C {
+			return nil, fmt.Errorf("%w: payload header CRC32C got=0x%08x want=0x%08x",
+				ErrChecksumMismatch, gotPayCRC, payHdr.PayloadHeaderCRC32C)
+		}
+		if payHdr.Flags != 0 || payHdr.Reserved0 != 0 || payHdr.Reserved1 != ([76]byte{}) {
+			return nil, fmt.Errorf("%w: non-zero reserved payload header fields", ErrCorrupt)
+		}
+		for et, w := range payHdr.Widths {
+			if w > MaxEdgePayloadWidth {
+				return nil, fmt.Errorf("%w: edge type %d payload width %d > %d",
+					ErrCorrupt, et, w, MaxEdgePayloadWidth)
+			}
+		}
+		if !isAllZero(data[HeaderSize+PayloadHeaderSize : FileAlign]) {
+			return nil, fmt.Errorf("%w: non-zero header padding bytes in [%d, %d)",
+				ErrCorrupt, HeaderSize+PayloadHeaderSize, FileAlign)
+		}
+	} else {
+		// Authenticate header tail padding [HeaderSize, FileAlign) as strictly zero.
+		if !isAllZero(data[HeaderSize:FileAlign]) {
+			return nil, fmt.Errorf("%w: non-zero header padding bytes in [%d, %d)", ErrCorrupt, HeaderSize, FileAlign)
+		}
 	}
 
 	fileSize := uint64(len(data))
@@ -307,56 +354,57 @@ func parseAndValidate(data []byte, unmap func() error, f *os.File, mapped bool) 
 		expected[SecColdBlob] = 0
 	}
 
-	type spanInterval struct {
-		start uint64
-		end   uint64
-	}
-	var placed [SectionCount]spanInterval
+	var placed [SectionCount + PayloadSectionCount]sectionSpanInterval
 	placedCount := 0
 
 	for i := range SectionCount {
-		s := hdr.Sections[i]
-		if s.Flags != 0 {
-			return nil, fmt.Errorf("%w: section %d has non-zero flags", ErrCorrupt, i)
+		inRandom := i <= SecTreeLinks
+		iv, has, err := validateSectionDesc(data, fileSize, hdr.Sections[i], expected[i], i, "section",
+			inRandom, hdr.RandomRegionOff, hdr.RandomRegionLen, hdr.SeqRegionOff, hdr.SeqRegionLen)
+		if err != nil {
+			return nil, err
 		}
-		if s.Length != expected[i] {
-			return nil, fmt.Errorf("%w: section %d length=%d want=%d", ErrCorrupt, i, s.Length, expected[i])
+		if has {
+			placed[placedCount] = iv
+			placedCount++
 		}
-		if s.Length == 0 {
-			if s.Offset != 0 || s.CRC32C != 0 || s.XXH64 != 0 {
-				return nil, fmt.Errorf("%w: empty section %d has non-zero metadata", ErrCorrupt, i)
-			}
-			continue
-		}
-		if s.Offset < FileAlign || s.Offset%ArrayAlign != 0 {
-			return nil, fmt.Errorf("%w: section %d offset=%d misaligned", ErrBadAlignment, i, s.Offset)
-		}
-		if s.Offset > fileSize || s.Length > fileSize-s.Offset {
-			return nil, fmt.Errorf("%w: section %d out of bounds", ErrCorrupt, i)
-		}
-		if i <= SecTreeLinks {
-			if hdr.RandomRegionLen == 0 || s.Offset < hdr.RandomRegionOff || s.Offset+s.Length > hdr.RandomRegionOff+hdr.RandomRegionLen {
-				return nil, fmt.Errorf("%w: section %d outside random region", ErrCorrupt, i)
-			}
-		} else {
-			if hdr.SeqRegionLen == 0 || s.Offset < hdr.SeqRegionOff || s.Offset+s.Length > hdr.SeqRegionOff+hdr.SeqRegionLen {
-				return nil, fmt.Errorf("%w: section %d outside sequential region", ErrCorrupt, i)
-			}
-		}
-		placed[placedCount] = spanInterval{start: s.Offset, end: s.Offset + s.Length}
-		placedCount++
+	}
 
-		secBytes := data[s.Offset : s.Offset+s.Length : s.Offset+s.Length]
-		gotCRC, gotXXH := sectionChecksums(secBytes)
-		if gotCRC != s.CRC32C || gotXXH != s.XXH64 {
-			return nil, fmt.Errorf("%w: section %d checksum mismatch", ErrChecksumMismatch, i)
+	if hasPayloads {
+		if err := checkPayloadLayoutLimits(
+			hdr.OutEdgeCount,
+			payHdr.PayloadEdgeCount,
+			payHdr.Sections[PayloadSecBlob].Length,
+			uint64(math.MaxInt),
+		); err != nil {
+			return nil, err
+		}
+		var expectedPayload [PayloadSectionCount]uint64
+		if payHdr.PayloadEdgeCount > 0 {
+			rb := rankBlockCount(hdr.OutEdgeCount)
+			expectedPayload[PayloadSecOutRank] = rb * 16
+			expectedPayload[PayloadSecInRank] = rb * 16
+			expectedPayload[PayloadSecOffsets] = (payHdr.PayloadEdgeCount + 1) * 8
+			expectedPayload[PayloadSecInMap] = payHdr.PayloadEdgeCount * 4
+			expectedPayload[PayloadSecBlob] = payHdr.Sections[PayloadSecBlob].Length
+		}
+		for i := range PayloadSectionCount {
+			iv, has, err := validateSectionDesc(data, fileSize, payHdr.Sections[i], expectedPayload[i], i, "payload section",
+				false, hdr.RandomRegionOff, hdr.RandomRegionLen, hdr.SeqRegionOff, hdr.SeqRegionLen)
+			if err != nil {
+				return nil, err
+			}
+			if has {
+				placed[placedCount] = iv
+				placedCount++
+			}
 		}
 	}
 
 	// Sort placed sections by offset, verify strict non-overlap, and assert every
 	// byte outside declared sections in [FileAlign, FileSize) is zero.
 	activePlaced := placed[:placedCount]
-	slices.SortFunc(activePlaced, func(a, b spanInterval) int {
+	slices.SortFunc(activePlaced, func(a, b sectionSpanInterval) int {
 		if a.start < b.start {
 			return -1
 		}
@@ -380,11 +428,15 @@ func parseAndValidate(data []byte, unmap func() error, f *os.File, mapped bool) 
 	}
 
 	r := &Reader{
-		header: hdr,
-		raw:    data[:len(data):len(data)],
-		unmap:  unmap,
-		file:   f,
-		mapped: mapped,
+		header:           hdr,
+		raw:              data[:len(data):len(data)],
+		unmap:            unmap,
+		file:             f,
+		mapped:           mapped,
+		payloadHeader:    payHdr,
+		hasPayloads:      hasPayloads,
+		payloadWidths:    payHdr.Widths,
+		payloadEdgeCount: payHdr.PayloadEdgeCount,
 	}
 
 	if err := r.bindSections(); err != nil {
@@ -404,6 +456,54 @@ func parseAndValidate(data []byte, unmap func() error, f *os.File, mapped bool) 
 	return r, nil
 }
 
+type sectionSpanInterval struct {
+	start uint64
+	end   uint64
+}
+
+func validateSectionDesc(
+	data []byte,
+	fileSize uint64,
+	s SectionDesc,
+	wantLen uint64,
+	idx int,
+	label string,
+	inRandom bool,
+	randOff, randLen, seqOff, seqLen uint64,
+) (sectionSpanInterval, bool, error) {
+	if s.Flags != 0 {
+		return sectionSpanInterval{}, false, fmt.Errorf("%w: %s %d has non-zero flags", ErrCorrupt, label, idx)
+	}
+	if s.Length != wantLen {
+		return sectionSpanInterval{}, false, fmt.Errorf("%w: %s %d length=%d want=%d", ErrCorrupt, label, idx, s.Length, wantLen)
+	}
+	if s.Length == 0 {
+		if s.Offset != 0 || s.CRC32C != 0 || s.XXH64 != 0 {
+			return sectionSpanInterval{}, false, fmt.Errorf("%w: empty %s %d has non-zero metadata", ErrCorrupt, label, idx)
+		}
+		return sectionSpanInterval{}, false, nil
+	}
+	if s.Offset < FileAlign || s.Offset%ArrayAlign != 0 {
+		return sectionSpanInterval{}, false, fmt.Errorf("%w: %s %d offset=%d misaligned", ErrBadAlignment, label, idx, s.Offset)
+	}
+	if s.Offset > fileSize || s.Length > fileSize-s.Offset {
+		return sectionSpanInterval{}, false, fmt.Errorf("%w: %s %d out of bounds", ErrCorrupt, label, idx)
+	}
+	if inRandom {
+		if randLen == 0 || s.Offset < randOff || s.Offset+s.Length > randOff+randLen {
+			return sectionSpanInterval{}, false, fmt.Errorf("%w: %s %d outside random region", ErrCorrupt, label, idx)
+		}
+	} else if seqLen == 0 || s.Offset < seqOff || s.Offset+s.Length > seqOff+seqLen {
+		return sectionSpanInterval{}, false, fmt.Errorf("%w: %s %d outside sequential region", ErrCorrupt, label, idx)
+	}
+	secBytes := data[s.Offset : s.Offset+s.Length : s.Offset+s.Length]
+	gotCRC, gotXXH := sectionChecksums(secBytes)
+	if gotCRC != s.CRC32C || gotXXH != s.XXH64 {
+		return sectionSpanInterval{}, false, fmt.Errorf("%w: %s %d checksum mismatch", ErrChecksumMismatch, label, idx)
+	}
+	return sectionSpanInterval{start: s.Offset, end: s.Offset + s.Length}, true, nil
+}
+
 func validateRegion(off, length, fileSize uint64) error {
 	if length == 0 {
 		if off != 0 {
@@ -420,16 +520,6 @@ func validateRegion(off, length, fileSize uint64) error {
 	return nil
 }
 
-func mulUint64(a, b uint64) (uint64, bool) {
-	if a == 0 || b == 0 {
-		return 0, true
-	}
-	if a > math.MaxUint64/b {
-		return 0, false
-	}
-	return a * b, true
-}
-
 func (r *Reader) sectionBytes(idx int) []byte {
 	s := r.header.Sections[idx]
 	if s.Length == 0 {
@@ -438,8 +528,27 @@ func (r *Reader) sectionBytes(idx int) []byte {
 	return r.raw[s.Offset : s.Offset+s.Length : s.Offset+s.Length]
 }
 
+func (r *Reader) payloadSectionBytes(idx int) []byte {
+	s := r.payloadHeader.Sections[idx]
+	if s.Length == 0 {
+		return nil
+	}
+	return r.raw[s.Offset : s.Offset+s.Length : s.Offset+s.Length]
+}
+
 func (r *Reader) bindSections() error {
 	zeroCopy := hostLittleEndian && bytesAligned(r.raw, uintptr(ArrayAlign))
+
+	if r.header.OutEdgeCount > uint64(math.MaxInt) {
+		return ErrTooLarge
+	}
+	var rankBlocks uint64
+	if r.hasPayloads && r.payloadEdgeCount > 0 {
+		rankBlocks = rankBlockCount(r.header.OutEdgeCount)
+		if rankBlocks > uint64(math.MaxInt) || r.payloadEdgeCount >= uint64(math.MaxInt) {
+			return ErrTooLarge
+		}
+	}
 
 	n := int(r.header.NodeCount)
 	var err error
@@ -477,9 +586,6 @@ func (r *Reader) bindSections() error {
 				return err
 			}
 		}
-		if r.header.OutEdgeCount > uint64(math.MaxInt) {
-			return ErrTooLarge
-		}
 		if r.outEdges, err = unsafeSlice3[CSREdge](r.sectionBytes(SecOutEdges), int(r.header.OutEdgeCount)); err != nil {
 			return err
 		}
@@ -505,6 +611,23 @@ func (r *Reader) bindSections() error {
 				return err
 			}
 			r.coldBlob = r.sectionBytes(SecColdBlob)
+		}
+		if r.hasPayloads && r.payloadEdgeCount > 0 {
+			rb := int(rankBlocks)
+			pc := int(r.payloadEdgeCount)
+			if r.outPayloadRank, err = unsafeSlice3[PayloadRankBlock](r.payloadSectionBytes(PayloadSecOutRank), rb); err != nil {
+				return err
+			}
+			if r.inPayloadRank, err = unsafeSlice3[PayloadRankBlock](r.payloadSectionBytes(PayloadSecInRank), rb); err != nil {
+				return err
+			}
+			if r.payloadOffsets, err = unsafeSlice3[uint64](r.payloadSectionBytes(PayloadSecOffsets), pc+1); err != nil {
+				return err
+			}
+			if r.inPayloadMap, err = unsafeSlice3[uint32](r.payloadSectionBytes(PayloadSecInMap), pc); err != nil {
+				return err
+			}
+			r.payloadBlob = r.payloadSectionBytes(PayloadSecBlob)
 		}
 	} else {
 		r.decodeSectionsPortable()
@@ -599,6 +722,27 @@ func (r *Reader) decodeSectionsPortable() {
 		r.coldOffsets = decodeUint64Slice(r.sectionBytes(SecColdOffsets), n+1)
 		r.coldBlob = r.sectionBytes(SecColdBlob)
 	}
+	if r.hasPayloads && r.payloadEdgeCount > 0 {
+		rb := int(rankBlockCount(r.header.OutEdgeCount))
+		pc := int(r.payloadEdgeCount)
+		r.outPayloadRank = decodePayloadRankBlocks(r.payloadSectionBytes(PayloadSecOutRank), rb)
+		r.inPayloadRank = decodePayloadRankBlocks(r.payloadSectionBytes(PayloadSecInRank), rb)
+		r.payloadOffsets = decodeUint64Slice(r.payloadSectionBytes(PayloadSecOffsets), pc+1)
+		r.inPayloadMap = decodeUint32Slice(r.payloadSectionBytes(PayloadSecInMap), pc)
+		r.payloadBlob = r.payloadSectionBytes(PayloadSecBlob)
+	}
+}
+
+func decodePayloadRankBlocks(src []byte, n int) []PayloadRankBlock {
+	out := make([]PayloadRankBlock, n)
+	for i := range n {
+		o := i * 16
+		out[i] = PayloadRankBlock{
+			Mask: binary.LittleEndian.Uint64(src[o : o+8]),
+			Base: binary.LittleEndian.Uint64(src[o+8 : o+16]),
+		}
+	}
+	return out[:n:n]
 }
 
 func decodeUint16Slice(src []byte, n int) []uint16 {
@@ -747,11 +891,24 @@ func (r *Reader) validateStructure() error {
 			return err
 		}
 	}
+	if r.hasPayloads && r.payloadEdgeCount > 0 {
+		if err := validatePayloadRankBlocks(r.outPayloadRank, r.header.OutEdgeCount, r.payloadEdgeCount); err != nil {
+			return err
+		}
+		if err := validatePayloadRankBlocks(r.inPayloadRank, r.header.InEdgeCount, r.payloadEdgeCount); err != nil {
+			return err
+		}
+		if err := validateOffsets(r.payloadOffsets, uint64(len(r.payloadBlob))); err != nil {
+			return err
+		}
+	}
 
-	// 5. Validate OutEdges / InEdges bounds, spans, and canonical 1-to-1 mirror bijection in O(N + E).
+	// 5. Validate OutEdges / InEdges bounds, spans, canonical 1-to-1 mirror bijection,
+	//    and (for FormatVersion2) exact edge-payload rank, width, and Out/In index parity in O(N + E).
 	if n > 0 && r.header.OutEdgeCount > 0 {
 		inCursor := make([]uint64, n)
 		copy(inCursor, r.inOffsets[:n])
+		var outPayloadOrd uint64
 		for src := uint32(0); src < n; src++ {
 			start := r.outOffsets[src]
 			end := r.outOffsets[src+1]
@@ -773,6 +930,39 @@ func (r *Reader) validateStructure() error {
 				if r.inEdges[c] != wantIn {
 					return fmt.Errorf("%w: out/in CSR mirror mismatch at src=%d dst=%d", ErrCorrupt, src, dst)
 				}
+				if r.hasPayloads {
+					w := r.payloadWidths[e.Type]
+					if r.payloadEdgeCount == 0 {
+						if w > 0 {
+							return fmt.Errorf("%w: out edge %d type %d has width %d but payload_edge_count=0",
+								ErrCorrupt, pos, e.Type, w)
+						}
+					} else {
+						outBit := (r.outPayloadRank[pos>>6].Mask & (uint64(1) << (pos & 63))) != 0
+						inBit := (r.inPayloadRank[c>>6].Mask & (uint64(1) << (c & 63))) != 0
+						if w == 0 {
+							if outBit || inBit {
+								return fmt.Errorf("%w: zero-width edge %d marked in payload rank", ErrCorrupt, pos)
+							}
+						} else {
+							if !outBit || !inBit {
+								return fmt.Errorf("%w: payload edge %d missing from payload rank", ErrCorrupt, pos)
+							}
+							if outPayloadOrd >= r.payloadEdgeCount {
+								return fmt.Errorf("%w: payload ordinal overflow at edge %d", ErrCorrupt, pos)
+							}
+							if r.payloadOffsets[outPayloadOrd+1]-r.payloadOffsets[outPayloadOrd] != uint64(w) {
+								return fmt.Errorf("%w: edge %d payload span length != width %d", ErrCorrupt, pos, w)
+							}
+							inBlk := r.inPayloadRank[c>>6]
+							inOrd := inBlk.Base + uint64(bits.OnesCount64(inBlk.Mask&((uint64(1)<<(c&63))-1)))
+							if inOrd >= r.payloadEdgeCount || uint64(r.inPayloadMap[inOrd]) != outPayloadOrd {
+								return fmt.Errorf("%w: in-edge %d payload map mismatch", ErrCorrupt, c)
+							}
+							outPayloadOrd++
+						}
+					}
+				}
 				inCursor[dst] = c + 1
 			}
 		}
@@ -780,6 +970,9 @@ func (r *Reader) validateStructure() error {
 			if inCursor[dst] != r.inOffsets[dst+1] {
 				return fmt.Errorf("%w: unmirrored in-edges at dst=%d", ErrCorrupt, dst)
 			}
+		}
+		if r.hasPayloads && outPayloadOrd != r.payloadEdgeCount {
+			return fmt.Errorf("%w: matched payload edges=%d != header %d", ErrCorrupt, outPayloadOrd, r.payloadEdgeCount)
 		}
 	}
 
@@ -825,6 +1018,28 @@ func validateOffsets(offsets []uint64, exactTotal uint64) error {
 	}
 	if prev != exactTotal {
 		return fmt.Errorf("%w: CSR final offset=%d want=%d", ErrCorrupt, prev, exactTotal)
+	}
+	return nil
+}
+
+func validatePayloadRankBlocks(blocks []PayloadRankBlock, edgeCount, payloadEdgeCount uint64) error {
+	wantBlocks := rankBlockCount(edgeCount)
+	if uint64(len(blocks)) != wantBlocks {
+		return fmt.Errorf("%w: payload rank blocks=%d want=%d", ErrCorrupt, len(blocks), wantBlocks)
+	}
+	var running uint64
+	rem := edgeCount & 63
+	for i, blk := range blocks {
+		if blk.Base != running {
+			return fmt.Errorf("%w: payload rank block %d base=%d want=%d", ErrCorrupt, i, blk.Base, running)
+		}
+		if i == len(blocks)-1 && rem != 0 && (blk.Mask>>rem) != 0 {
+			return fmt.Errorf("%w: payload rank tail block has bits past edge_count=%d", ErrCorrupt, edgeCount)
+		}
+		running += uint64(bits.OnesCount64(blk.Mask))
+	}
+	if running != payloadEdgeCount {
+		return fmt.Errorf("%w: payload rank total=%d want=%d", ErrCorrupt, running, payloadEdgeCount)
 	}
 	return nil
 }
@@ -1328,6 +1543,238 @@ func (r *Reader) RawHypers(contextID uint32) []HyperTuple {
 		return nil
 	}
 	return r.hyperTuples[start:end:end]
+}
+
+// PayloadWidth returns the fixed opaque payload byte width configured for
+// edgeType in [0, MaxEdgePayloadWidth]. Always returns 0 on FormatVersion (v1)
+// images and nil readers. Zero allocations.
+func (r *Reader) PayloadWidth(edgeType uint8) uint8 {
+	if r == nil || !r.hasPayloads {
+		return 0
+	}
+	return r.payloadWidths[edgeType]
+}
+
+func (r *Reader) payloadSliceAt(pIdx uint64, w uint8) []byte {
+	if pIdx >= uint64(len(r.payloadOffsets)) {
+		return nil
+	}
+	start := r.payloadOffsets[pIdx]
+	end := start + uint64(w)
+	if end > uint64(len(r.payloadBlob)) {
+		return nil
+	}
+	return r.payloadBlob[start:end:end]
+}
+
+func (r *Reader) outEdgePayloadAtKnownWidth(pos uint64, w uint8) []byte {
+	blkIdx := pos >> 6
+	if blkIdx >= uint64(len(r.outPayloadRank)) {
+		return nil
+	}
+	blk := r.outPayloadRank[blkIdx]
+	pIdx := blk.Base + uint64(bits.OnesCount64(blk.Mask&((uint64(1)<<(pos&63))-1)))
+	return r.payloadSliceAt(pIdx, w)
+}
+
+func (r *Reader) inEdgePayloadAtKnownWidth(pos uint64, w uint8) []byte {
+	blkIdx := pos >> 6
+	if blkIdx >= uint64(len(r.inPayloadRank)) {
+		return nil
+	}
+	blk := r.inPayloadRank[blkIdx]
+	inOrd := blk.Base + uint64(bits.OnesCount64(blk.Mask&((uint64(1)<<(pos&63))-1)))
+	if inOrd >= uint64(len(r.inPayloadMap)) {
+		return nil
+	}
+	return r.payloadSliceAt(uint64(r.inPayloadMap[inOrd]), w)
+}
+
+// RawOutEdgePayload returns a zero-copy 3-index (cap == len == width) read-only
+// slice of the payload attached to outgoing CSR edge pos. Caller MUST retain an
+// active Pin on r for the entire lifetime of the returned slice. Zero allocations.
+func (r *Reader) RawOutEdgePayload(pos uint64) ([]byte, bool) {
+	if r == nil || !r.hasPayloads || r.payloadEdgeCount == 0 || pos >= r.header.OutEdgeCount {
+		return nil, false
+	}
+	w := r.payloadWidths[r.outEdges[pos].Type]
+	if w == 0 {
+		return nil, false
+	}
+	p := r.outEdgePayloadAtKnownWidth(pos, w)
+	if len(p) == 0 {
+		return nil, false
+	}
+	return p, true
+}
+
+// RawInEdgePayload returns a zero-copy 3-index (cap == len == width) read-only
+// slice of the payload attached to incoming CSR edge pos. Caller MUST retain an
+// active Pin on r for the entire lifetime of the returned slice. Zero allocations.
+func (r *Reader) RawInEdgePayload(pos uint64) ([]byte, bool) {
+	if r == nil || !r.hasPayloads || r.payloadEdgeCount == 0 || pos >= r.header.InEdgeCount {
+		return nil, false
+	}
+	w := r.payloadWidths[r.inEdges[pos].Type]
+	if w == 0 {
+		return nil, false
+	}
+	p := r.inEdgePayloadAtKnownWidth(pos, w)
+	if len(p) == 0 {
+		return nil, false
+	}
+	return p, true
+}
+
+// OutEdgePayload returns a zero-copy 3-index (cap == len == width) read-only
+// slice of the payload attached to outgoing CSR edge edgeIdx, or (nil, false)
+// if closed, out of range, or the edge's type has PayloadWidth == 0.
+// Callers racing with Close should either retain r.Pin() around slice access or
+// use OutEdgePayloadCopy / ForEachOutWithPayload. Zero allocations.
+func (r *Reader) OutEdgePayload(edgeIdx uint32) ([]byte, bool) {
+	if !r.Pin() {
+		return nil, false
+	}
+	defer r.Unpin()
+	return r.RawOutEdgePayload(uint64(edgeIdx))
+}
+
+// OutEdgePayloadCopy copies the fixed-width payload of outgoing CSR edge edgeIdx
+// into dst[:width] while pinned and returns true. Returns false if r is closed,
+// edgeIdx is out of range, the edge type has PayloadWidth == 0, or len(dst) < width.
+// Copied bytes remain safe after Close. Zero allocations.
+func (r *Reader) OutEdgePayloadCopy(edgeIdx uint32, dst []byte) bool {
+	if !r.Pin() {
+		return false
+	}
+	defer r.Unpin()
+	p, ok := r.RawOutEdgePayload(uint64(edgeIdx))
+	if !ok || len(dst) < len(p) {
+		return false
+	}
+	copy(dst[:len(p)], p)
+	return true
+}
+
+// InEdgePayload returns a zero-copy 3-index (cap == len == width) read-only
+// slice of the payload attached to incoming CSR edge edgeIdx, or (nil, false)
+// if closed, out of range, or the edge's type has PayloadWidth == 0.
+// Callers racing with Close should either retain r.Pin() around slice access or
+// use InEdgePayloadCopy / ForEachInWithPayload. Zero allocations.
+func (r *Reader) InEdgePayload(edgeIdx uint32) ([]byte, bool) {
+	if !r.Pin() {
+		return nil, false
+	}
+	defer r.Unpin()
+	return r.RawInEdgePayload(uint64(edgeIdx))
+}
+
+// InEdgePayloadCopy copies the fixed-width payload of incoming CSR edge edgeIdx
+// into dst[:width] while pinned and returns true. Returns false if r is closed,
+// edgeIdx is out of range, the edge type has PayloadWidth == 0, or len(dst) < width.
+// Copied bytes remain safe after Close. Zero allocations.
+func (r *Reader) InEdgePayloadCopy(edgeIdx uint32, dst []byte) bool {
+	if !r.Pin() {
+		return false
+	}
+	defer r.Unpin()
+	p, ok := r.RawInEdgePayload(uint64(edgeIdx))
+	if !ok || len(dst) < len(p) {
+		return false
+	}
+	copy(dst[:len(p)], p)
+	return true
+}
+
+// ForEachOutWithPayload invokes fn for each outgoing edge from node matching
+// mask (zero mask matches all types) and asOfDay (UnknownDay disables temporal
+// filtering; otherwise edges with known FromDay > asOfDay are skipped).
+// For edge types with PayloadWidth == 0, payload is nil; for width > 0, payload
+// is a pinned zero-copy 3-index (cap == len == width) read-only slice valid for
+// the duration of fn. Iteration stops immediately when fn returns false.
+// Zero allocations.
+func (r *Reader) ForEachOutWithPayload(node uint32, mask EdgeTypeMask, asOfDay int32, fn func(e CSREdge, payload []byte) bool) {
+	if fn == nil || !r.Pin() {
+		return
+	}
+	defer r.Unpin()
+	r.forEachOutWithPayloadUnpinned(node, mask, asOfDay, fn)
+}
+
+func (r *Reader) forEachOutWithPayloadUnpinned(node uint32, mask EdgeTypeMask, asOfDay int32, fn func(e CSREdge, payload []byte) bool) {
+	if r == nil || node >= r.header.NodeCount || len(r.outOffsets) == 0 {
+		return
+	}
+	start := r.outOffsets[node]
+	end := r.outOffsets[node+1]
+	if start == end {
+		return
+	}
+	filterType := !mask.IsZero()
+	filterDay := asOfDay != UnknownDay
+	hasPay := r.hasPayloads && r.payloadEdgeCount > 0
+	for pos := start; pos < end; pos++ {
+		e := r.outEdges[pos]
+		if filterType && !mask.Has(e.Type) {
+			continue
+		}
+		if filterDay && e.FromDay != UnknownDay && e.FromDay > asOfDay {
+			continue
+		}
+		var payload []byte
+		if hasPay {
+			if w := r.payloadWidths[e.Type]; w > 0 {
+				payload = r.outEdgePayloadAtKnownWidth(pos, w)
+			}
+		}
+		if !fn(e, payload) {
+			return
+		}
+	}
+}
+
+// ForEachInWithPayload invokes fn for each incoming edge targeting node
+// matching mask and asOfDay, passing nil for width == 0 edge types and a pinned
+// zero-copy 3-index (cap == len == width) read-only slice for width > 0 edge
+// types. Iteration stops immediately when fn returns false. Zero allocations.
+func (r *Reader) ForEachInWithPayload(node uint32, mask EdgeTypeMask, asOfDay int32, fn func(e CSREdge, payload []byte) bool) {
+	if fn == nil || !r.Pin() {
+		return
+	}
+	defer r.Unpin()
+	r.forEachInWithPayloadUnpinned(node, mask, asOfDay, fn)
+}
+
+func (r *Reader) forEachInWithPayloadUnpinned(node uint32, mask EdgeTypeMask, asOfDay int32, fn func(e CSREdge, payload []byte) bool) {
+	if r == nil || node >= r.header.NodeCount || len(r.inOffsets) == 0 {
+		return
+	}
+	start := r.inOffsets[node]
+	end := r.inOffsets[node+1]
+	if start == end {
+		return
+	}
+	filterType := !mask.IsZero()
+	filterDay := asOfDay != UnknownDay
+	hasPay := r.hasPayloads && r.payloadEdgeCount > 0
+	for pos := start; pos < end; pos++ {
+		e := r.inEdges[pos]
+		if filterType && !mask.Has(e.Type) {
+			continue
+		}
+		if filterDay && e.FromDay != UnknownDay && e.FromDay > asOfDay {
+			continue
+		}
+		var payload []byte
+		if hasPay {
+			if w := r.payloadWidths[e.Type]; w > 0 {
+				payload = r.inEdgePayloadAtKnownWidth(pos, w)
+			}
+		}
+		if !fn(e, payload) {
+			return
+		}
+	}
 }
 
 // Span returns the provenance span record for spanID with zero allocations.

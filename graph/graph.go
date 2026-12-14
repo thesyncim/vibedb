@@ -35,6 +35,52 @@ type NodeKind uint16
 // EdgeType is an application-defined directed edge kind identifier.
 type EdgeType uint8
 
+// MaxEdgePayloadWidth is the maximum fixed opaque payload width in bytes
+// supported for any EdgeType (0 disables payloads; 1..64 enables fixed-width
+// opaque edge payloads).
+const MaxEdgePayloadWidth uint8 = 64
+
+// EdgeTypeMask is a 256-bit bitmask over all EdgeType values [0, 255].
+// The zero value matches all edge types; use EdgeTypeMaskOf or With to match
+// a specific subset without heap allocations.
+type EdgeTypeMask [4]uint64
+
+// EdgeTypeMaskOf constructs an EdgeTypeMask selecting the given edge types.
+func EdgeTypeMaskOf(types ...EdgeType) EdgeTypeMask {
+	var m EdgeTypeMask
+	for _, t := range types {
+		m[t>>6] |= uint64(1) << (t & 63)
+	}
+	return m
+}
+
+// IsZero reports whether m imposes no edge-type filter (matching all types).
+func (m EdgeTypeMask) IsZero() bool {
+	return (m[0] | m[1] | m[2] | m[3]) == 0
+}
+
+// With returns a copy of m with edge type t enabled.
+func (m EdgeTypeMask) With(t EdgeType) EdgeTypeMask {
+	m[t>>6] |= uint64(1) << (t & 63)
+	return m
+}
+
+// Without returns a copy of m with edge type t cleared.
+func (m EdgeTypeMask) Without(t EdgeType) EdgeTypeMask {
+	m[t>>6] &^= uint64(1) << (t & 63)
+	return m
+}
+
+// Has reports whether bit t is explicitly set in m.
+func (m EdgeTypeMask) Has(t EdgeType) bool {
+	return (m[t>>6] & (uint64(1) << (t & 63))) != 0
+}
+
+// Matches reports whether edge type t passes m (true when m is zero or Has(t)).
+func (m EdgeTypeMask) Matches(t EdgeType) bool {
+	return m.IsZero() || m.Has(t)
+}
+
 // Day is a signed calendar day offset relative to the Unix epoch (1970-01-01 = 0).
 // Negative values represent dates prior to 1970-01-01 (for example, -30000
 // corresponds to 1887-11-12). UnknownDay (math.MinInt32) is the sentinel
@@ -259,6 +305,25 @@ type View interface {
 	// pre-sized dst, this performs zero heap allocations and the copied bytes
 	// remain safe after Close.
 	ColdRecordInto(id NodeID, dst []byte) ([]byte, bool)
+
+	// PayloadWidth returns the fixed opaque payload byte width [0, MaxEdgePayloadWidth]
+	// configured for edgeType. Width 0 indicates no payload bytes are stored.
+	PayloadWidth(edgeType EdgeType) uint8
+
+	// ForEachOutWithPayload visits each outgoing edge from node matching mask
+	// (zero mask matches all types) and asOf (UnknownDay disables temporal
+	// filtering; otherwise edges with known FromDay > asOf are skipped).
+	// For edge types with PayloadWidth == 0, payload is nil; for width > 0,
+	// payload is a 3-index (cap == len == width) read-only slice pinned for
+	// the duration of fn. Stops immediately when fn returns false.
+	ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool)
+
+	// ForEachInWithPayload visits each incoming edge targeting node matching
+	// mask and asOf. In each visited Edge, Target holds the source node of the
+	// incoming edge. Passes nil for width == 0 edge types and a 3-index
+	// (cap == len == width) read-only payload slice for width > 0 edge types.
+	// Stops immediately when fn returns false.
+	ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool)
 }
 
 // Reader is an owned View whose lifecycle ends when Close is called.
@@ -308,6 +373,15 @@ func (r EmptyReader) HyperByContextInto(_ NodeID, _ HyperFilter, dst []HyperTupl
 func (r EmptyReader) ColdRecordInto(_ NodeID, dst []byte) ([]byte, bool) {
 	return dst, false
 }
+
+// PayloadWidth always returns 0.
+func (r EmptyReader) PayloadWidth(EdgeType) uint8 { return 0 }
+
+// ForEachOutWithPayload is a no-op.
+func (r EmptyReader) ForEachOutWithPayload(NodeID, EdgeTypeMask, Day, func(Edge, []byte) bool) {}
+
+// ForEachInWithPayload is a no-op.
+func (r EmptyReader) ForEachInWithPayload(NodeID, EdgeTypeMask, Day, func(Edge, []byte) bool) {}
 
 // Close is a no-op returning nil.
 func (r EmptyReader) Close() error { return nil }
@@ -395,6 +469,55 @@ func (h *Handle) HyperByContextInto(contextID NodeID, filter HyperFilter, dst []
 // ColdRecordInto implements View.
 func (h *Handle) ColdRecordInto(id NodeID, dst []byte) ([]byte, bool) {
 	return h.effective().ColdRecordInto(id, dst)
+}
+
+// PayloadWidth implements View.
+func (h *Handle) PayloadWidth(edgeType EdgeType) uint8 {
+	return h.effective().PayloadWidth(edgeType)
+}
+
+// ForEachOutWithPayload implements View with zero closure allocations by
+// dispatching directly to the sealed concrete Reader implementation.
+func (h *Handle) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
+	for h != nil && h.reader != nil {
+		switch r := h.reader.(type) {
+		case *VGraphReader:
+			r.ForEachOutWithPayload(node, mask, asOf, fn)
+			return
+		case *DeltaOverlay:
+			r.ForEachOutWithPayload(node, mask, asOf, fn)
+			return
+		case *MemoryReader:
+			r.ForEachOutWithPayload(node, mask, asOf, fn)
+			return
+		case *Handle:
+			h = r
+		default:
+			return
+		}
+	}
+}
+
+// ForEachInWithPayload implements View with zero closure allocations by
+// dispatching directly to the sealed concrete Reader implementation.
+func (h *Handle) ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
+	for h != nil && h.reader != nil {
+		switch r := h.reader.(type) {
+		case *VGraphReader:
+			r.ForEachInWithPayload(node, mask, asOf, fn)
+			return
+		case *DeltaOverlay:
+			r.ForEachInWithPayload(node, mask, asOf, fn)
+			return
+		case *MemoryReader:
+			r.ForEachInWithPayload(node, mask, asOf, fn)
+			return
+		case *Handle:
+			h = r
+		default:
+			return
+		}
+	}
 }
 
 // Closed reports whether Close has already been invoked on h.

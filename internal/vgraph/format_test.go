@@ -721,6 +721,8 @@ func TestConcurrentCloseVsReadsNoRace(t *testing.T) {
 func FuzzOpenBytes(f *testing.F) {
 	valid := buildCanonicalFixture(f)
 	f.Add(valid)
+	validV2, _ := buildPayloadFixture(f)
+	f.Add(validV2)
 	emptyB := NewBuilder(0)
 	if emptyImg, err := emptyB.SealBytes(); err == nil {
 		f.Add(emptyImg)
@@ -748,6 +750,11 @@ func FuzzOpenBytes(f *testing.F) {
 			_, _ = r.ColdRecord(0)
 			_ = r.DocOrdsInto(0, nil)
 			_ = r.SubtreeContains(0, n-1)
+			_ = r.PayloadWidth(0)
+			_, _ = r.OutEdgePayload(0)
+			_, _ = r.InEdgePayload(0)
+			r.ForEachOutWithPayload(0, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, _ []byte) bool { return false })
+			r.ForEachInWithPayload(0, EdgeTypeMask{}, UnknownDay, func(_ CSREdge, _ []byte) bool { return false })
 			var is IntersectScratch
 			_ = r.SubtreeUnionIntersectInto(0, 0, EdgeFilter{}, &is, nil)
 			var ps PPRScratch

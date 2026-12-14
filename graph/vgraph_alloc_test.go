@@ -308,3 +308,176 @@ func TestVGraphAndDeltaPR5PrimitivesZeroAlloc(t *testing.T) {
 		}
 	})
 }
+
+func TestGraphEdgePayloadHotPathsZeroAlloc(t *testing.T) {
+	vb := NewVGraphBuilder(1)
+	if err := vb.SetEdgePayloadWidth(1, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := vb.SetEdgePayloadWidth(128, 32); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		if _, err := vb.AddNode(NodeMeta{KeyHash: uint64(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p8 := []byte("01234567")
+	p32 := []byte("0123456789abcdef0123456789abcdef")
+	if err := vb.AddEdgeWithPayload(0, Edge{Target: 1, Span: InvalidSpanID, FromDay: -10, Type: 1, Confidence: 200}, p8); err != nil {
+		t.Fatal(err)
+	}
+	if err := vb.AddEdgeWithPayload(0, Edge{Target: 2, Span: InvalidSpanID, FromDay: 0, Type: 128, Confidence: 200}, p32); err != nil {
+		t.Fatal(err)
+	}
+	if err := vb.AddEdge(2, Edge{Target: 3, Span: InvalidSpanID, FromDay: 0, Type: 5, Confidence: 200}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := vb.SealBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vr, err := OpenVGraphBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vr.Close()
+
+	db, err := NewDeltaBuilder(vr, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddEdgeWithPayload(0, Edge{Target: 1, Span: InvalidSpanID, FromDay: 5, Type: 1, Confidence: 220}, []byte("abcdefgh")); err != nil {
+		t.Fatal(err)
+	}
+	ov, err := db.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ov.Close()
+
+	mb := NewMemoryBuilder(1)
+	_ = mb.SetEdgePayloadWidth(1, 8)
+	_, _ = mb.AddNode(NodeMeta{})
+	_, _ = mb.AddNode(NodeMeta{})
+	_ = mb.AddEdgeWithPayload(0, Edge{Target: 1, Span: InvalidSpanID, Type: 1}, p8)
+	mr, err := mb.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mr.Close()
+
+	h := NewHandle(vr)
+	defer h.Close()
+
+	var dstBuf [MaxEdgePayloadWidth]byte
+	mask := EdgeTypeMaskOf(1, 5, 128)
+	var sink byte
+
+	assertGraphZeroAlloc(t, "VGraphReader.EdgePayloads", 200, func() {
+		if vr.PayloadWidth(128) != 32 {
+			panic("width")
+		}
+		p, ok := vr.OutEdgePayload(0)
+		if !ok || len(p) != 8 {
+			panic("out")
+		}
+		sink ^= p[0]
+		if !vr.OutEdgePayloadCopy(1, dstBuf[:]) {
+			panic("out copy")
+		}
+		p2, ok := vr.InEdgePayload(0)
+		if !ok || len(p2) != 8 {
+			panic("in")
+		}
+		sink ^= p2[0]
+		if !vr.InEdgePayloadCopy(1, dstBuf[:]) {
+			panic("in copy")
+		}
+		cnt := 0
+		vr.ForEachOutWithPayload(0, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		vr.ForEachInWithPayload(1, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		if cnt != 3 {
+			panic("count")
+		}
+	})
+
+	assertGraphZeroAlloc(t, "DeltaOverlay.EdgePayloads", 200, func() {
+		if ov.PayloadWidth(1) != 8 {
+			panic("delta width")
+		}
+		p, ok := ov.OutEdgePayload(0)
+		if !ok || len(p) != 8 {
+			panic("delta out")
+		}
+		sink ^= p[0]
+		if !ov.OutEdgePayloadCopy(1, dstBuf[:]) {
+			panic("delta out copy")
+		}
+		if _, ok := ov.InEdgePayload(0); !ok {
+			panic("delta in")
+		}
+		if !ov.InEdgePayloadCopy(1, dstBuf[:]) {
+			panic("delta in copy")
+		}
+		cnt := 0
+		ov.ForEachOutWithPayload(0, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		ov.ForEachOutWithPayload(2, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		ov.ForEachInWithPayload(1, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		if cnt != 6 {
+			panic("delta count")
+		}
+	})
+
+	assertGraphZeroAlloc(t, "MemoryReader+Handle.ForEachWithPayload", 200, func() {
+		cnt := 0
+		mr.ForEachOutWithPayload(0, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		h.ForEachOutWithPayload(0, mask, 20, func(_ Edge, pay []byte) bool {
+			cnt++
+			if len(pay) > 0 {
+				sink ^= pay[0]
+			}
+			return true
+		})
+		if cnt != 3 {
+			panic("mem/handle count")
+		}
+	})
+	_ = sink
+}
