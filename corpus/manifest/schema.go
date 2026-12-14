@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -26,7 +27,7 @@ const (
 
 	// CurrentFilename is the atomic generation pointer file inside the manifest
 	// directory. Its content is the canonical base-10 generation number followed
-	// by a newline.
+	// by a single newline ("\n").
 	CurrentFilename = "CURRENT"
 
 	// ManifestPrefix and ManifestSuffix delimit committed generation manifest
@@ -44,6 +45,10 @@ const (
 	// DefaultMaxManifestBytes bounds manifest JSON reads during Open and Verify
 	// so corrupt or oversized files cannot exhaust process memory.
 	DefaultMaxManifestBytes int64 = 16 << 20
+
+	// MaxAllowedManifestBytes is the maximum permitted WithMaxManifestBytes
+	// limit, avoiding int64 arithmetic overflow on bounded reads.
+	MaxAllowedManifestBytes int64 = 64 << 20
 
 	maxCurrentFileBytes int64 = 128
 	sha256HexLen              = sha256.Size * 2
@@ -195,9 +200,9 @@ func (m *GenerationManifest) Clone() *GenerationManifest {
 	return &cp
 }
 
-// Validate verifies all structural, path-safety, delta-ordering, lexical-stat,
-// freshness, and ManifestSHA256 invariants of m without accessing the
-// filesystem.
+// Validate verifies all structural, UTF-8, path-safety, delta-ordering,
+// internal artifact consistency, lexical-stat, freshness, and ManifestSHA256
+// invariants of m without accessing the filesystem.
 func (m *GenerationManifest) Validate() error {
 	if err := m.validateBody(); err != nil {
 		return err
@@ -267,6 +272,27 @@ func (m *GenerationManifest) validateBody() error {
 		}
 	}
 
+	// Enforce internal path consistency and reject case-folding collisions within the manifest.
+	refs := m.allFileRefs()
+	byPath := make(map[string]fileRef, len(refs))
+	byFold := make(map[string]string, len(refs))
+	for _, r := range refs {
+		if prev, ok := byPath[r.path]; ok {
+			if prev.sizeBytes != r.sizeBytes || prev.sha256 != r.sha256 {
+				return fmt.Errorf("%w: conflicting refs for path %q within generation %d",
+					ErrImmutableArtifactConflict, r.path, m.Gen)
+			}
+		} else {
+			byPath[r.path] = r
+		}
+		folded := strings.ToLower(r.path)
+		if prevPath, ok := byFold[folded]; ok && prevPath != r.path {
+			return fmt.Errorf("%w: case-folding path collision between %q and %q",
+				ErrInvalidManifest, prevPath, r.path)
+		}
+		byFold[folded] = r.path
+	}
+
 	if err := m.LexStats.Validate(); err != nil {
 		return fmt.Errorf("lexstats: %w", err)
 	}
@@ -321,10 +347,13 @@ func (d DeltaRef) Validate() error {
 }
 
 // Validate checks a SidecarRef's Name, path, SHA-256 hex format, byte size, and
-// SchemaTag control-character hygiene.
+// SchemaTag UTF-8 and control-character hygiene.
 func (s SidecarRef) Validate() error {
 	if err := validateFileMeta("sidecar name", s.Name, s.Path, s.SHA256, s.SizeBytes); err != nil {
 		return err
+	}
+	if !utf8.ValidString(s.SchemaTag) {
+		return fmt.Errorf("%w: schema_tag contains invalid UTF-8", ErrInvalidManifest)
 	}
 	if hasControlChar(s.SchemaTag) {
 		return fmt.Errorf("%w: schema_tag contains control characters", ErrInvalidManifest)
@@ -401,12 +430,19 @@ func (m *GenerationManifest) MarshalCanonical() ([]byte, error) {
 }
 
 // ParseManifestJSON strictly decodes a GenerationManifest from JSON, rejecting
-// unknown fields, trailing data, invalid schema fields, or a mismatched
-// ManifestSHA256 digest.
+// duplicate keys, case-variant schema keys, unknown fields, trailing data,
+// invalid schema fields, or a mismatched ManifestSHA256 digest.
 func ParseManifestJSON(data []byte) (*GenerationManifest, error) {
 	if len(data) == 0 {
 		return nil, fmt.Errorf("%w: empty manifest json", ErrCorruptManifest)
 	}
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("%w: manifest json contains invalid UTF-8", ErrCorruptManifest)
+	}
+	if err := validateStrictManifestJSON(data); err != nil {
+		return nil, err
+	}
+
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 
@@ -425,6 +461,214 @@ func ParseManifestJSON(data []byte) (*GenerationManifest, error) {
 	return &m, nil
 }
 
+// Strict exact-case field allowlists for manifest JSON objects. Go's stdlib
+// encoding/json matches struct fields case-insensitively and overwrites
+// duplicate keys; this token pass enforces exact canonical keys and uniqueness.
+var (
+	topManifestFields = map[string]string{
+		"schema_version":    "scalar",
+		"gen":               "scalar",
+		"published_at_unix": "scalar",
+		"base":              "artifact",
+		"deltas":            "deltas",
+		"sidecars":          "sidecars",
+		"shadow_bitmap":     "artifact_opt",
+		"lexstats":          "lexstats",
+		"freshness":         "freshness",
+		"manifest_sha256":   "scalar",
+	}
+	artifactFields = map[string]struct{}{
+		"id": {}, "path": {}, "sha256": {}, "size_bytes": {},
+	}
+	deltaFields = map[string]struct{}{
+		"id": {}, "path": {}, "sha256": {}, "size_bytes": {},
+		"source_tag": {}, "seq_from": {}, "seq_to": {},
+	}
+	sidecarFields = map[string]struct{}{
+		"name": {}, "path": {}, "sha256": {}, "size_bytes": {}, "schema_tag": {},
+	}
+	lexStatsFields = map[string]struct{}{
+		"doc_count": {}, "total_tokens": {}, "avg_doc_len": {}, "vocab_size": {},
+	}
+)
+
+func validateStrictManifestJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: tokenize manifest json: %w", ErrCorruptManifest, err)
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return fmt.Errorf("%w: manifest json must be an object", ErrCorruptManifest)
+	}
+	seen := make(map[string]struct{}, len(topManifestFields))
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("%w: read manifest field key: %w", ErrCorruptManifest, err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return fmt.Errorf("%w: non-string json key", ErrCorruptManifest)
+		}
+		kind, allowed := topManifestFields[key]
+		if !allowed {
+			return fmt.Errorf("%w: unknown or non-canonical manifest field %q", ErrCorruptManifest, key)
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("%w: duplicate manifest field %q", ErrCorruptManifest, key)
+		}
+		seen[key] = struct{}{}
+
+		switch kind {
+		case "scalar":
+			if err := skipScalarToken(dec, key); err != nil {
+				return err
+			}
+		case "artifact":
+			if err := validateStrictObject(dec, key, artifactFields, false); err != nil {
+				return err
+			}
+		case "artifact_opt":
+			if err := validateStrictObject(dec, key, artifactFields, true); err != nil {
+				return err
+			}
+		case "lexstats":
+			if err := validateStrictObject(dec, key, lexStatsFields, false); err != nil {
+				return err
+			}
+		case "deltas":
+			if err := validateStrictObjectArray(dec, key, deltaFields); err != nil {
+				return err
+			}
+		case "sidecars":
+			if err := validateStrictObjectArray(dec, key, sidecarFields); err != nil {
+				return err
+			}
+		case "freshness":
+			if err := validateStrictMapObject(dec, key); err != nil {
+				return err
+			}
+		}
+	}
+	if endTok, err := dec.Token(); err != nil {
+		return fmt.Errorf("%w: close manifest object: %w", ErrCorruptManifest, err)
+	} else if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return fmt.Errorf("%w: expected closing brace", ErrCorruptManifest)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: unexpected trailing data after manifest json", ErrCorruptManifest)
+	}
+	return nil
+}
+
+func skipScalarToken(dec *json.Decoder, field string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: read %s: %w", ErrCorruptManifest, field, err)
+	}
+	if _, isDelim := tok.(json.Delim); isDelim {
+		return fmt.Errorf("%w: unexpected container for scalar field %q", ErrCorruptManifest, field)
+	}
+	return nil
+}
+
+func validateStrictObject(dec *json.Decoder, field string, allow map[string]struct{}, allowNull bool) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: read %s: %w", ErrCorruptManifest, field, err)
+	}
+	if tok == nil && allowNull {
+		return nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return fmt.Errorf("%w: field %q must be an object", ErrCorruptManifest, field)
+	}
+	seen := make(map[string]struct{}, len(allow))
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("%w: read %s key: %w", ErrCorruptManifest, field, err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return fmt.Errorf("%w: non-string key in %s", ErrCorruptManifest, field)
+		}
+		if _, allowed := allow[key]; !allowed {
+			return fmt.Errorf("%w: unknown or non-canonical field %s.%s", ErrCorruptManifest, field, key)
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("%w: duplicate field %s.%s", ErrCorruptManifest, field, key)
+		}
+		seen[key] = struct{}{}
+		if err := skipScalarToken(dec, field+"."+key); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return fmt.Errorf("%w: close %s: %w", ErrCorruptManifest, field, err)
+	}
+	return nil
+}
+
+func validateStrictObjectArray(dec *json.Decoder, field string, allow map[string]struct{}) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: read %s: %w", ErrCorruptManifest, field, err)
+	}
+	if tok == nil {
+		return nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		return fmt.Errorf("%w: field %q must be an array", ErrCorruptManifest, field)
+	}
+	for dec.More() {
+		if err := validateStrictObject(dec, field+"[]", allow, false); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return fmt.Errorf("%w: close %s array: %w", ErrCorruptManifest, field, err)
+	}
+	return nil
+}
+
+func validateStrictMapObject(dec *json.Decoder, field string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: read %s: %w", ErrCorruptManifest, field, err)
+	}
+	if tok == nil {
+		return nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return fmt.Errorf("%w: field %q must be an object", ErrCorruptManifest, field)
+	}
+	seen := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("%w: read %s key: %w", ErrCorruptManifest, field, err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return fmt.Errorf("%w: non-string key in %s", ErrCorruptManifest, field)
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("%w: duplicate key %q in %s", ErrCorruptManifest, key, field)
+		}
+		seen[key] = struct{}{}
+		if err := skipScalarToken(dec, field+"."+key); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return fmt.Errorf("%w: close %s: %w", ErrCorruptManifest, field, err)
+	}
+	return nil
+}
+
 func (m *GenerationManifest) normalizeCollections() {
 	if m.Deltas == nil {
 		m.Deltas = []DeltaRef{}
@@ -438,6 +682,43 @@ func (m *GenerationManifest) normalizeCollections() {
 	if m.LexStats.AvgDocLen == 0 {
 		m.LexStats.AvgDocLen = 0
 	}
+}
+
+func manifestsEqual(a, b *GenerationManifest) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.SchemaVersion != b.SchemaVersion ||
+		a.Gen != b.Gen ||
+		a.PublishedAtUnix != b.PublishedAtUnix ||
+		a.Base != b.Base ||
+		a.LexStats != b.LexStats ||
+		a.ManifestSHA256 != b.ManifestSHA256 {
+		return false
+	}
+	if (a.ShadowBitmap == nil) != (b.ShadowBitmap == nil) {
+		return false
+	}
+	if a.ShadowBitmap != nil && *a.ShadowBitmap != *b.ShadowBitmap {
+		return false
+	}
+	if len(a.Deltas) != len(b.Deltas) {
+		return false
+	}
+	for i := range a.Deltas {
+		if a.Deltas[i] != b.Deltas[i] {
+			return false
+		}
+	}
+	if len(a.Sidecars) != len(b.Sidecars) {
+		return false
+	}
+	for i := range a.Sidecars {
+		if a.Sidecars[i] != b.Sidecars[i] {
+			return false
+		}
+	}
+	return maps.Equal(a.Freshness, b.Freshness)
 }
 
 // ValidateSHA256 verifies that digest is a lowercase 64-character hex string.
@@ -455,13 +736,16 @@ func ValidateSHA256(digest string) error {
 }
 
 // ValidateRelativePath verifies that p is a clean, portable relative file path
-// strictly inside the manifest directory: no absolute paths, no "..", no ".",
-// no backslashes, no drive/volume specifiers, no control characters, no hidden
-// dotfiles/temp names, no reserved manifest control filenames, and no Windows
-// reserved device names.
+// strictly inside the manifest directory: valid UTF-8, no absolute paths, no
+// "..", no ".", no backslashes, no drive/volume specifiers, no control
+// characters, no hidden dotfiles/temp names, no reserved manifest control
+// filenames, and no Windows reserved device names.
 func ValidateRelativePath(p string) error {
 	if p == "" {
 		return fmt.Errorf("%w: empty path", ErrUnsafePath)
+	}
+	if !utf8.ValidString(p) {
+		return fmt.Errorf("%w: path contains invalid UTF-8", ErrUnsafePath)
 	}
 	if hasControlChar(p) {
 		return fmt.Errorf("%w: path %q contains control characters", ErrUnsafePath, p)
@@ -498,6 +782,9 @@ func ValidateRelativePath(p string) error {
 }
 
 func validateIdentifier(field, value string) error {
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("%w: %s contains invalid UTF-8", ErrInvalidManifest, field)
+	}
 	if strings.TrimSpace(value) == "" {
 		return fmt.Errorf("%w: %s must be non-empty", ErrInvalidManifest, field)
 	}
@@ -601,12 +888,7 @@ func NewArtifactRef(dir, id, relPath string) (ArtifactRef, error) {
 	if err != nil {
 		return ArtifactRef{}, err
 	}
-	ref := ArtifactRef{
-		ID:        id,
-		Path:      relPath,
-		SHA256:    digest,
-		SizeBytes: size,
-	}
+	ref := ArtifactRef{ID: id, Path: relPath, SHA256: digest, SizeBytes: size}
 	if err := ref.Validate(); err != nil {
 		return ArtifactRef{}, err
 	}
@@ -642,13 +924,7 @@ func NewSidecarRef(dir, name, relPath, schemaTag string) (SidecarRef, error) {
 	if err != nil {
 		return SidecarRef{}, err
 	}
-	ref := SidecarRef{
-		Name:      name,
-		Path:      relPath,
-		SHA256:    digest,
-		SizeBytes: size,
-		SchemaTag: schemaTag,
-	}
+	ref := SidecarRef{Name: name, Path: relPath, SHA256: digest, SizeBytes: size, SchemaTag: schemaTag}
 	if err := ref.Validate(); err != nil {
 		return SidecarRef{}, err
 	}
@@ -693,6 +969,12 @@ func openExistingRoot(dir string) (*os.Root, *os.File, error) {
 	if err != nil {
 		_ = root.Close()
 		return nil, nil, fmt.Errorf("manifest: open root dir %q: %w", dir, err)
+	}
+	openedInfo, err := dirFile.Stat()
+	if err != nil || !openedInfo.IsDir() || !os.SameFile(info, openedInfo) {
+		_ = dirFile.Close()
+		_ = root.Close()
+		return nil, nil, fmt.Errorf("%w: directory %q changed during open", ErrUnsafePath, dir)
 	}
 	return root, dirFile, nil
 }

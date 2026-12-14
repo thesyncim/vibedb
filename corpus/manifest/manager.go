@@ -39,7 +39,8 @@ func WithClock(fn func() time.Time) OpenOption {
 }
 
 // WithMaxManifestBytes sets the upper bound in bytes for reading a single
-// MANIFEST-<gen>.json file during Open and Verify (default DefaultMaxManifestBytes).
+// MANIFEST-<gen>.json file during Open and Verify (1..MaxAllowedManifestBytes,
+// default DefaultMaxManifestBytes).
 func WithMaxManifestBytes(limit int64) OpenOption {
 	return func(c *openConfig) { c.maxManifestBytes = limit }
 }
@@ -51,6 +52,7 @@ type Stats struct {
 	TotalActivePins               int64
 	RecoveredTempFiles            int
 	RecoveredUncommittedManifests int
+	Poisoned                      bool
 	Closed                        bool
 }
 
@@ -60,10 +62,19 @@ type verifiedArtifactKey struct {
 	sha256    string
 }
 
+type liveArtifactMeta struct {
+	gen       uint64
+	sizeBytes int64
+	sha256    string
+	info      os.FileInfo
+}
+
 type testHooks struct {
 	beforeManifestRename func(gen uint64, tmpName string) error
 	afterManifestCommit  func(gen uint64) error
 	beforeCurrentRename  func(gen uint64, tmpName string) error
+	beforeManifestRemove func(gen uint64) error
+	onDirSync            func(label string) error
 }
 
 // Manager coordinates crash-safe atomic generation publication, lock-free
@@ -72,11 +83,14 @@ type testHooks struct {
 //
 // An open Manager acquires an exclusive OS and in-process directory lock on
 // .manifest.lock, ensuring single-publisher ownership across goroutines and
-// processes. Close releases the lock and closes all directory descriptors.
+// processes. Close refuses to release the lock while active reader pins exist
+// (returning ErrPinsActive) so no reopened Manager can reclaim artifacts under
+// active readers.
 type Manager struct {
 	totalPins atomic.Int64
 	latestGen atomic.Uint64
 	closed    atomic.Bool
+	poison    atomic.Pointer[error]
 
 	dir                  string
 	root                 *os.Root
@@ -87,19 +101,28 @@ type Manager struct {
 	recoveredTemps       int
 	recoveredUncommitted int
 
-	// Lock ordering: pubMu (outer) -> mu (inner). Never invert this order.
-	pubMu      sync.Mutex
-	mu         sync.RWMutex
-	currentGen uint64
-	gens       map[uint64]*genSlot
+	// Lock hierarchy:
+	//   - pubMu serializes Publish, CollectGarbage, and Close.
+	//   - mu guards in-memory generation map/currentGen/pendingGCPaths; NEVER
+	//     acquired across disk I/O so Verify never stalls Pin/PinLatest readers.
+	//   - ioMu guards root/dirFile liveness against Close; Verify and
+	//     OpenArtifact take ioMu.RLock() while Close takes ioMu.Lock() after
+	//     releasing mu. Never acquire mu while owning ioMu.
+	pubMu          sync.Mutex
+	mu             sync.RWMutex
+	ioMu           sync.RWMutex
+	currentGen     uint64
+	gens           map[uint64]*genSlot
+	pendingGCPaths map[string]struct{}
 
 	hooks *testHooks
 }
 
 // Open opens or initializes a generation manifest directory, acquires the
 // exclusive directory lock, cleans orphaned .tmp-* files and uncommitted
-// next-generation crash residue, and verifies CURRENT along with every live
-// manifest's canonical SHA-256 and pinned artifact sizes and digests.
+// next-generation crash residue (including gen 1 on a fresh directory), and
+// verifies CURRENT along with every live manifest's canonical SHA-256 and
+// pinned artifact sizes and digests.
 //
 // Open fails closed on any missing, corrupt, tampered, or symlinked manifest
 // or referenced artifact.
@@ -116,53 +139,69 @@ func Open(dir string, opts ...OpenOption) (*Manager, error) {
 	if cfg.clock == nil {
 		return nil, fmt.Errorf("%w: nil clock function", ErrInvalidConfig)
 	}
-	if cfg.maxManifestBytes <= 0 {
-		return nil, fmt.Errorf("%w: maxManifestBytes must be > 0, got %d", ErrInvalidConfig, cfg.maxManifestBytes)
+	if cfg.maxManifestBytes <= 0 || cfg.maxManifestBytes > MaxAllowedManifestBytes {
+		return nil, fmt.Errorf("%w: maxManifestBytes must be in [1, %d], got %d",
+			ErrInvalidConfig, MaxAllowedManifestBytes, cfg.maxManifestBytes)
 	}
 
 	cleanDir := filepath.Clean(dir)
+	createdDir := false
 	if preInfo, preErr := os.Lstat(cleanDir); preErr == nil {
 		if preInfo.Mode()&os.ModeSymlink != 0 || !preInfo.IsDir() {
 			return nil, fmt.Errorf("%w: %q is not a real directory", ErrUnsafePath, cleanDir)
 		}
-	} else if !errors.Is(preErr, os.ErrNotExist) {
+	} else if errors.Is(preErr, os.ErrNotExist) {
+		createdDir = true
+	} else {
 		return nil, fmt.Errorf("manifest: lstat directory %q: %w", cleanDir, preErr)
 	}
+
 	if err := os.MkdirAll(cleanDir, 0o750); err != nil {
 		return nil, fmt.Errorf("manifest: create directory %q: %w", cleanDir, err)
 	}
-	info, err := os.Lstat(cleanDir)
+	lstatInfo, err := os.Lstat(cleanDir)
 	if err != nil {
 		return nil, fmt.Errorf("manifest: lstat directory %q: %w", cleanDir, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.IsDir() {
 		return nil, fmt.Errorf("%w: %q is not a real directory", ErrUnsafePath, cleanDir)
+	}
+	if createdDir {
+		if err := syncPathDir(filepath.Dir(cleanDir)); err != nil {
+			return nil, err
+		}
 	}
 
 	root, err := os.OpenRoot(cleanDir)
 	if err != nil {
 		return nil, fmt.Errorf("manifest: open root %q: %w", cleanDir, err)
 	}
-	lockFile, err := openRegularLockFile(root, LockFilename)
+	dirFile, err := root.Open(".")
 	if err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("manifest: open directory descriptor %q: %w", cleanDir, err)
+	}
+	openedInfo, err := dirFile.Stat()
+	if err != nil || !openedInfo.IsDir() || !os.SameFile(lstatInfo, openedInfo) {
+		_ = dirFile.Close()
+		_ = root.Close()
+		return nil, fmt.Errorf("%w: directory %q changed during open", ErrUnsafePath, cleanDir)
+	}
+
+	lockFile, err := openRegularLockFile(root, dirFile, LockFilename)
+	if err != nil {
+		_ = dirFile.Close()
 		_ = root.Close()
 		return nil, err
 	}
 	if err := storeio.LockWriter(lockFile); err != nil {
 		_ = lockFile.Close()
+		_ = dirFile.Close()
 		_ = root.Close()
 		if errors.Is(err, storeio.ErrWriterLocked) {
 			return nil, fmt.Errorf("%w: %w", ErrDirectoryLocked, err)
 		}
 		return nil, fmt.Errorf("manifest: lock directory %q: %w", cleanDir, err)
-	}
-
-	dirFile, err := root.Open(".")
-	if err != nil {
-		_ = storeio.UnlockWriter(lockFile)
-		_ = lockFile.Close()
-		_ = root.Close()
-		return nil, fmt.Errorf("manifest: open directory descriptor %q: %w", cleanDir, err)
 	}
 
 	m := &Manager{
@@ -173,6 +212,7 @@ func Open(dir string, opts ...OpenOption) (*Manager, error) {
 		clock:            cfg.clock,
 		maxManifestBytes: cfg.maxManifestBytes,
 		gens:             make(map[uint64]*genSlot),
+		pendingGCPaths:   make(map[string]struct{}),
 	}
 	if err := m.recover(); err != nil {
 		_ = m.Close()
@@ -182,7 +222,7 @@ func Open(dir string, opts ...OpenOption) (*Manager, error) {
 }
 
 func (m *Manager) recover() error {
-	cleanedTemps, err := cleanOrphanTempFiles(m.root, m.dirFile)
+	cleanedTemps, err := cleanOrphanTempFiles(m.root, m.dirFile, nil)
 	if err != nil {
 		return err
 	}
@@ -206,72 +246,88 @@ func (m *Manager) recover() error {
 		currentGen = gen
 	}
 
+	// Pass 1: Discover all manifest files before mutating anything.
 	entries, err := fs.ReadDir(m.root.FS(), ".")
 	if err != nil {
 		return fmt.Errorf("manifest: list directory: %w", err)
 	}
-
-	var (
-		committedGens      []uint64
-		uncommittedCleaned int
-	)
+	var foundGens []uint64
 	for _, entry := range entries {
 		name := entry.Name()
-		if !strings.HasPrefix(strings.ToUpper(name), ManifestPrefix) {
+		upper := strings.ToUpper(name)
+		if !strings.HasPrefix(upper, ManifestPrefix) || !strings.HasSuffix(upper, ".JSON") {
 			continue
 		}
 		gen, ok := ParseManifestFilename(name)
 		if !ok {
 			return fmt.Errorf("%w: malformed manifest filename %q", ErrCorruptManifest, name)
 		}
-		if !hasCurrent {
-			return fmt.Errorf("%w: missing %s pointer while %s exists", ErrCorruptManifest, CurrentFilename, name)
-		}
-		if currentGen < math.MaxUint64 && gen == currentGen+1 {
-			info, lerr := m.root.Lstat(name)
-			if lerr != nil {
-				return fmt.Errorf("manifest: lstat uncommitted %q: %w", name, lerr)
-			}
-			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-				return fmt.Errorf("%w: uncommitted manifest %q is not a regular file", ErrUnsafePath, name)
-			}
-			if err := m.root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("manifest: remove uncommitted %q: %w", name, err)
-			}
-			uncommittedCleaned++
-			continue
-		}
-		if gen > currentGen {
-			return fmt.Errorf("%w: unexpected future manifest %s ahead of %s=%d",
-				ErrCorruptManifest, name, CurrentFilename, currentGen)
-		}
-		committedGens = append(committedGens, gen)
+		foundGens = append(foundGens, gen)
 	}
+	slices.Sort(foundGens)
 
-	if uncommittedCleaned > 0 {
-		if err := syncDirFile(m.dirFile); err != nil {
-			return fmt.Errorf("manifest: fsync directory after uncommitted manifest cleanup: %w", err)
-		}
-		m.recoveredUncommitted = uncommittedCleaned
-	}
-
+	// Pass 2: Decide committed vs uncommitted crash residue.
 	if !hasCurrent {
-		return nil
+		if len(foundGens) == 0 {
+			return nil
+		}
+		// A crash during the first Publish(1) between MANIFEST-1.json rename
+		// and CURRENT rename leaves only MANIFEST-1.json with no CURRENT.
+		if len(foundGens) == 1 && foundGens[0] == 1 {
+			if err := m.removeUncommittedManifest(1); err != nil {
+				return err
+			}
+			m.recoveredUncommitted = 1
+			return nil
+		}
+		return fmt.Errorf("%w: missing %s pointer while manifests %v exist",
+			ErrCorruptManifest, CurrentFilename, foundGens)
 	}
 
-	slices.Sort(committedGens)
+	var (
+		committedGens []uint64
+		hasNext       bool
+	)
+	for _, gen := range foundGens {
+		switch {
+		case gen <= currentGen:
+			committedGens = append(committedGens, gen)
+		case currentGen < math.MaxUint64 && gen == currentGen+1:
+			hasNext = true
+		default:
+			return fmt.Errorf("%w: unexpected future manifest %s ahead of %s=%d",
+				ErrCorruptManifest, ManifestFilename(gen), CurrentFilename, currentGen)
+		}
+	}
+
 	if !slices.Contains(committedGens, currentGen) {
 		return fmt.Errorf("%w: %s points to missing %s",
 			ErrCorruptManifest, CurrentFilename, ManifestFilename(currentGen))
 	}
 
-	verified := make(map[verifiedArtifactKey]struct{})
+	if hasNext {
+		if err := m.removeUncommittedManifest(currentGen + 1); err != nil {
+			return err
+		}
+		m.recoveredUncommitted = 1
+	}
+
+	verified := make(map[verifiedArtifactKey]os.FileInfo)
+	liveByPath := make(map[string]verifiedArtifactKey)
 	for _, gen := range committedGens {
-		parsed, err := m.loadAndVerifyManifestLocked(gen, verified)
+		parsed, pathInfos, err := m.loadAndVerifyManifest(gen, verified)
 		if err != nil {
 			return err
 		}
-		m.gens[gen] = newGenSlot(parsed)
+		for _, ref := range parsed.allFileRefs() {
+			k := verifiedArtifactKey{path: ref.path, sizeBytes: ref.sizeBytes, sha256: ref.sha256}
+			if prev, exists := liveByPath[ref.path]; exists && prev != k {
+				return fmt.Errorf("%w: conflicting artifact metadata for %q across generations",
+					ErrImmutableArtifactConflict, ref.path)
+			}
+			liveByPath[ref.path] = k
+		}
+		m.gens[gen] = newGenSlot(parsed, pathInfos)
 	}
 
 	m.currentGen = currentGen
@@ -279,37 +335,87 @@ func (m *Manager) recover() error {
 	return nil
 }
 
-func (m *Manager) loadAndVerifyManifestLocked(gen uint64, verified map[verifiedArtifactKey]struct{}) (*GenerationManifest, error) {
+func (m *Manager) removeUncommittedManifest(gen uint64) error {
+	name := ManifestFilename(gen)
+	info, lerr := m.root.Lstat(name)
+	if lerr != nil {
+		return fmt.Errorf("manifest: lstat uncommitted %q: %w", name, lerr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: uncommitted manifest %q is not a regular file", ErrUnsafePath, name)
+	}
+	if err := m.root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("manifest: remove uncommitted %q: %w", name, err)
+	}
+	if err := syncDirFile(m.dirFile, "recover-uncommitted", nil); err != nil {
+		return fmt.Errorf("manifest: fsync directory after uncommitted manifest cleanup: %w", err)
+	}
+	return nil
+}
+
+func (m *Manager) loadAndVerifyManifest(
+	gen uint64,
+	verified map[verifiedArtifactKey]os.FileInfo,
+) (*GenerationManifest, map[string]os.FileInfo, error) {
 	name := ManifestFilename(gen)
 	raw, err := readBoundedRegularFile(m.root, m.dirFile, name, m.maxManifestBytes)
 	if err != nil {
 		if errors.Is(err, ErrMissingArtifact) {
-			return nil, fmt.Errorf("%w: %s missing", ErrCorruptManifest, name)
+			return nil, nil, fmt.Errorf("%w: %s missing", ErrCorruptManifest, name)
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	parsed, err := ParseManifestJSON(raw)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", name, err)
+		return nil, nil, fmt.Errorf("%s: %w", name, err)
 	}
 	if parsed.Gen != gen {
-		return nil, fmt.Errorf("%w: %s declares gen %d (want %d)", ErrCorruptManifest, name, parsed.Gen, gen)
+		return nil, nil, fmt.Errorf("%w: %s declares gen %d (want %d)", ErrCorruptManifest, name, parsed.Gen, gen)
 	}
-	for _, ref := range parsed.allFileRefs() {
+	refs := parsed.allFileRefs()
+	pathInfos := make(map[string]os.FileInfo, len(refs))
+	for _, ref := range refs {
 		key := verifiedArtifactKey{path: ref.path, sizeBytes: ref.sizeBytes, sha256: ref.sha256}
 		if verified != nil {
-			if _, ok := verified[key]; ok {
+			if cached, ok := verified[key]; ok {
+				pathInfos[ref.path] = cached
 				continue
 			}
 		}
-		if err := verifyFileRefInRoot(m.root, m.dirFile, ref); err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
+		info, err := verifyFileRefInRoot(m.root, m.dirFile, ref, false)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", name, err)
 		}
+		pathInfos[ref.path] = info
 		if verified != nil {
-			verified[key] = struct{}{}
+			verified[key] = info
 		}
 	}
-	return parsed, nil
+	return parsed, pathInfos, nil
+}
+
+func (m *Manager) setPoison(err error) {
+	if err == nil {
+		return
+	}
+	e := err
+	m.poison.CompareAndSwap(nil, &e)
+}
+
+func (m *Manager) checkPoisoned() error {
+	if p := m.poison.Load(); p != nil {
+		return fmt.Errorf("%w: %w", ErrManagerPoisoned, *p)
+	}
+	return nil
+}
+
+// Poisoned returns the underlying durability error if m has been poisoned by a
+// post-rename fsync failure, or nil if m is healthy.
+func (m *Manager) Poisoned() error {
+	if m == nil {
+		return nil
+	}
+	return m.checkPoisoned()
 }
 
 // Dir returns the clean directory path managed by m.
@@ -330,8 +436,9 @@ func (m *Manager) CurrentGen() uint64 {
 }
 
 // Close releases the exclusive directory lock and closes underlying directory
-// handles. Close is idempotent. Previously acquired PinnedGeneration handles
-// remain safe to Release after Close.
+// handles. Close returns ErrPinsActive (leaving m open and locked) if any
+// PinnedGeneration handles remain unreleased. Once all pins are released,
+// Close succeeds and subsequent Close calls are idempotent no-ops.
 func (m *Manager) Close() error {
 	if m == nil {
 		return nil
@@ -339,14 +446,22 @@ func (m *Manager) Close() error {
 	m.pubMu.Lock()
 	defer m.pubMu.Unlock()
 
-	if m.closed.Swap(true) {
+	m.mu.Lock()
+	if m.closed.Load() {
+		m.mu.Unlock()
 		return nil
 	}
+	if active := m.totalPins.Load(); active > 0 {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: %d active pins", ErrPinsActive, active)
+	}
+	m.closed.Store(true)
+	m.mu.Unlock()
 
-	m.mu.Lock()
+	m.ioMu.Lock()
 	dirFile, lockFile, root := m.dirFile, m.lockFile, m.root
 	m.dirFile, m.lockFile, m.root = nil, nil, nil
-	m.mu.Unlock()
+	m.ioMu.Unlock()
 
 	var errs []error
 	if dirFile != nil {
@@ -370,8 +485,10 @@ func (m *Manager) Close() error {
 	return errors.Join(errs...)
 }
 
-// Publish validates in, verifies every referenced relative artifact file on
-// disk (via O_NOFOLLOW, exact SizeBytes, and exact SHA-256), writes
+// Publish validates in, enforces cross-generation immutability and case-fold
+// path safety, verifies and fsyncs every newly staged relative artifact file
+// and its parent directory chain (via O_NOFOLLOW, exact SizeBytes, and exact
+// SHA-256), round-trip verifies canonical JSON encoding, writes
 // MANIFEST-<gen>.json atomically, fsyncs the directory, and atomically
 // updates CURRENT to point to <gen>.
 //
@@ -380,8 +497,8 @@ func (m *Manager) Close() error {
 // the Manager's clock Unix timestamp. If in.ManifestSHA256 is empty, it is
 // computed canonically; if non-empty, it must match the computed digest.
 //
-// On any validation or artifact verification error, Publish returns without
-// writing any manifest or modifying CURRENT.
+// Any post-rename directory fsync failure poisons the Manager with
+// ErrManagerPoisoned until Close and Open run crash recovery.
 func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 	if m == nil {
 		return nil, ErrClosed
@@ -391,6 +508,9 @@ func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 
 	if m.closed.Load() {
 		return nil, ErrClosed
+	}
+	if perr := m.checkPoisoned(); perr != nil {
+		return nil, perr
 	}
 
 	cand := in.Clone()
@@ -436,8 +556,73 @@ func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 		cand.ManifestSHA256 = computedSHA
 	}
 
-	for _, ref := range cand.allFileRefs() {
-		if err := verifyFileRefInRoot(m.root, m.dirFile, ref); err != nil {
+	// Snapshot live artifact immutability and case-folding index.
+	liveByPath, liveByFold := m.snapshotLiveArtifacts()
+
+	refs := cand.allFileRefs()
+	for _, ref := range refs {
+		if existing, ok := liveByPath[ref.path]; ok {
+			if existing.sizeBytes != ref.sizeBytes || existing.sha256 != ref.sha256 {
+				return nil, fmt.Errorf("%w: path %q already pinned by generation %d with different size or sha256",
+					ErrImmutableArtifactConflict, ref.path, existing.gen)
+			}
+		}
+		folded := strings.ToLower(ref.path)
+		if existingExact, ok := liveByFold[folded]; ok && existingExact != ref.path {
+			return nil, fmt.Errorf("%w: path %q collides case-insensitively with live path %q",
+				ErrInvalidManifest, ref.path, existingExact)
+		}
+	}
+
+	var syncHook func(string) error
+	if m.hooks != nil {
+		syncHook = m.hooks.onDirSync
+	}
+
+	// Verify every referenced artifact on disk and fsync any artifact not
+	// already durable in a live generation.
+	pathInfos := make(map[string]os.FileInfo, len(refs))
+	var newlyDurablePaths []string
+	verifiedThisPublish := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		if _, alreadyDone := verifiedThisPublish[ref.path]; alreadyDone {
+			continue
+		}
+		existing, alreadyDurable := liveByPath[ref.path]
+		needSync := !alreadyDurable
+		info, err := verifyFileRefInRoot(m.root, m.dirFile, ref, needSync)
+		if err != nil {
+			return nil, err
+		}
+		// Guard against NFC/NFD or filesystem-level aliases to a differently
+		// spelled live artifact path (for example on macOS APFS).
+		for livePath, meta := range liveByPath {
+			if livePath != ref.path && meta.info != nil && os.SameFile(info, meta.info) {
+				return nil, fmt.Errorf("%w: path %q aliases live artifact %q",
+					ErrInvalidManifest, ref.path, livePath)
+			}
+		}
+		for seenPath, seenInfo := range pathInfos {
+			if seenPath != ref.path && seenInfo != nil && os.SameFile(info, seenInfo) {
+				return nil, fmt.Errorf("%w: path %q aliases artifact %q within generation %d",
+					ErrInvalidManifest, ref.path, seenPath, cand.Gen)
+			}
+		}
+		if alreadyDurable && existing.info != nil && !os.SameFile(info, existing.info) {
+			// Same path replaced by a new inode with identical verified bytes:
+			// fsync the new inode and its parent directory chain to be safe.
+			if err := verifyAndSyncExisting(m.root, m.dirFile, ref); err != nil {
+				return nil, err
+			}
+			newlyDurablePaths = append(newlyDurablePaths, ref.path)
+		} else if needSync {
+			newlyDurablePaths = append(newlyDurablePaths, ref.path)
+		}
+		pathInfos[ref.path] = info
+		verifiedThisPublish[ref.path] = struct{}{}
+	}
+	if len(newlyDurablePaths) > 0 {
+		if err := syncSubdirChain(m.root, m.dirFile, newlyDurablePaths, syncHook); err != nil {
 			return nil, err
 		}
 	}
@@ -445,6 +630,13 @@ func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 	rawJSON, err := cand.MarshalCanonical()
 	if err != nil {
 		return nil, err
+	}
+	roundTripped, err := ParseManifestJSON(rawJSON)
+	if err != nil || !manifestsEqual(roundTripped, cand) {
+		if err != nil {
+			return nil, fmt.Errorf("%w: canonical round-trip check failed: %w", ErrInvalidManifest, err)
+		}
+		return nil, fmt.Errorf("%w: canonical round-trip changed manifest content", ErrInvalidManifest)
 	}
 
 	manifestName := ManifestFilename(cand.Gen)
@@ -464,7 +656,12 @@ func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 		beforeCurrentRename = func(tmp string) error { return fn(gen, tmp) }
 	}
 
-	if _, err := writeFileAtomic(m.root, m.dirFile, manifestName, rawJSON, beforeManifestRename); err != nil {
+	renamedManifest, err := writeFileAtomic(m.root, m.dirFile, manifestName, rawJSON, beforeManifestRename, syncHook)
+	if err != nil {
+		if renamedManifest {
+			m.setPoison(err)
+			return nil, fmt.Errorf("%w: %w", ErrManagerPoisoned, err)
+		}
 		return nil, err
 	}
 	if m.hooks != nil && m.hooks.afterManifestCommit != nil {
@@ -473,28 +670,72 @@ func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 		}
 	}
 
-	renamedCurrent, err := writeFileAtomic(m.root, m.dirFile, CurrentFilename, formatCurrentPointer(cand.Gen), beforeCurrentRename)
+	renamedCurrent, err := writeFileAtomic(m.root, m.dirFile, CurrentFilename, formatCurrentPointer(cand.Gen), beforeCurrentRename, syncHook)
 	if err != nil {
-		if !renamedCurrent && !errors.Is(err, errSimulatedCrash) {
-			_ = m.root.Remove(manifestName)
-			_ = syncDirFile(m.dirFile)
-		}
 		if renamedCurrent {
-			m.installPublished(cand)
+			// CURRENT was renamed on disk but dir fsync failed: poison the
+			// manager instead of installing in memory or deleting manifestName.
+			m.setPoison(err)
+			return nil, fmt.Errorf("%w: %w", ErrManagerPoisoned, err)
+		}
+		if !errors.Is(err, errSimulatedCrash) {
+			rmErr := m.root.Remove(manifestName)
+			if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				rbErr := fmt.Errorf("manifest: rollback remove %s: %w", manifestName, rmErr)
+				m.setPoison(rbErr)
+				return nil, errors.Join(err, fmt.Errorf("%w: %w", ErrManagerPoisoned, rbErr))
+			}
+			if syncErr := syncDirFile(m.dirFile, "rollback:"+manifestName, syncHook); syncErr != nil {
+				rbErr := fmt.Errorf("manifest: rollback fsync after removing %s: %w", manifestName, syncErr)
+				m.setPoison(rbErr)
+				return nil, errors.Join(err, fmt.Errorf("%w: %w", ErrManagerPoisoned, rbErr))
+			}
 		}
 		return nil, err
 	}
 
-	m.installPublished(cand)
+	m.installPublished(cand, pathInfos)
 	return cand.Clone(), nil
 }
 
-func (m *Manager) installPublished(cand *GenerationManifest) {
-	slot := newGenSlot(cand)
+func verifyAndSyncExisting(root *os.Root, dirFile *os.File, ref fileRef) error {
+	_, err := verifyFileRefInRoot(root, dirFile, ref, true)
+	return err
+}
+
+func (m *Manager) snapshotLiveArtifacts() (map[string]liveArtifactMeta, map[string]string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	byPath := make(map[string]liveArtifactMeta)
+	byFold := make(map[string]string)
+	for gen, slot := range m.gens {
+		for _, ref := range slot.manifest.allFileRefs() {
+			if _, exists := byPath[ref.path]; !exists {
+				byPath[ref.path] = liveArtifactMeta{
+					gen:       gen,
+					sizeBytes: ref.sizeBytes,
+					sha256:    ref.sha256,
+					info:      slot.pathInfos[ref.path],
+				}
+			}
+			folded := strings.ToLower(ref.path)
+			if _, exists := byFold[folded]; !exists {
+				byFold[folded] = ref.path
+			}
+		}
+	}
+	return byPath, byFold
+}
+
+func (m *Manager) installPublished(cand *GenerationManifest, pathInfos map[string]os.FileInfo) {
+	slot := newGenSlot(cand, pathInfos)
 	m.mu.Lock()
 	m.gens[cand.Gen] = slot
 	m.currentGen = cand.Gen
 	m.latestGen.Store(cand.Gen)
+	for _, p := range slot.paths {
+		delete(m.pendingGCPaths, p)
+	}
 	m.mu.Unlock()
 }
 
@@ -582,27 +823,32 @@ func (m *Manager) Stats() Stats {
 		TotalActivePins:               m.totalPins.Load(),
 		RecoveredTempFiles:            m.recoveredTemps,
 		RecoveredUncommittedManifests: m.recoveredUncommitted,
+		Poisoned:                      m.poison.Load() != nil,
 		Closed:                        m.closed.Load(),
 	}
 	m.mu.RUnlock()
 	return st
 }
 
-// Verify re-reads MANIFEST-<gen>.json from disk and verifies its canonical
-// ManifestSHA256 along with every referenced artifact's on-disk byte size and
-// SHA-256 digest without following symlinks.
+// Verify pins generation gen internally, releases m.mu, and re-reads
+// MANIFEST-<gen>.json along with every referenced artifact from disk to verify
+// its canonical ManifestSHA256, exact SizeBytes, and SHA-256 digest without
+// following symlinks or stalling concurrent Pin/PinLatest readers.
 func (m *Manager) Verify(gen uint64) error {
 	if m == nil || m.closed.Load() {
 		return ErrClosed
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	pin, err := m.Pin(gen)
+	if err != nil {
+		return err
+	}
+	defer pin.Release()
+
+	m.ioMu.RLock()
+	defer m.ioMu.RUnlock()
 	if m.closed.Load() {
 		return ErrClosed
 	}
-	if _, ok := m.gens[gen]; !ok {
-		return fmt.Errorf("%w: generation %d", ErrGenerationNotFound, gen)
-	}
-	_, err := m.loadAndVerifyManifestLocked(gen, nil)
+	_, _, err = m.loadAndVerifyManifest(gen, nil)
 	return err
 }

@@ -9,17 +9,21 @@
 // an optional shadow deletion bitmap, aggregate lexical statistics, and opaque
 // per-source freshness timestamps.
 //
-// Publication follows a strict two-phase crash-safe protocol under an exclusive
-// directory lock: every referenced relative file is verified against its exact
-// byte size and SHA-256 digest without following symlinks, MANIFEST-<gen>.json
-// is written via an exclusive 0600 temporary file, fsynced, atomically renamed,
-// and directory-fsynced, and CURRENT is then atomically updated and fsynced to
-// point to <gen>.
+// Publication follows a strict crash-safe durability protocol under an
+// exclusive directory lock: every referenced relative file is verified against
+// its exact byte size and SHA-256 digest without following symlinks, newly
+// staged artifacts and their parent directory chains are fsynced, the manifest
+// JSON is round-trip verified before writing, MANIFEST-<gen>.json is written
+// via an exclusive 0600 temporary file, fsynced, atomically renamed, and
+// directory-fsynced, and CURRENT is then atomically updated and fsynced to
+// point to <gen>. Any post-rename fsync failure poisons the Manager until
+// Close and Open recover the directory.
 //
 // Active readers pin generations via PinLatest or Pin and release them
 // idempotently via Release. CollectGarbage removes only unpinned generations
 // outside the retention window and deletes only artifacts unreferenced by the
-// union of all remaining live and pinned generations.
+// union of all remaining live and pinned generations (checked by both path and
+// underlying file identity via os.SameFile).
 package manifest
 
 import "errors"
@@ -31,9 +35,21 @@ var (
 	// ErrClosed reports an operation on a closed or nil Manager.
 	ErrClosed = errors.New("manifest: manager is closed")
 
+	// ErrManagerPoisoned reports that a post-rename durability failure (such as
+	// a directory fsync failure after renaming MANIFEST-<gen>.json, CURRENT, or
+	// removing retired manifests) left on-disk durability uncertain. All further
+	// mutations fail closed with ErrManagerPoisoned until the Manager is closed
+	// and reopened to run crash recovery.
+	ErrManagerPoisoned = errors.New("manifest: manager poisoned by durability failure; close and reopen to recover")
+
 	// ErrDirectoryLocked reports opening a manifest directory already owned by
 	// another live Manager in this process or another OS process.
 	ErrDirectoryLocked = errors.New("manifest: directory is already locked by another manager")
+
+	// ErrPinsActive reports Manager.Close while one or more PinnedGeneration
+	// handles remain unreleased. Release all pins before closing so another
+	// Manager cannot reclaim artifacts under active readers.
+	ErrPinsActive = errors.New("manifest: active generation pins remain open")
 
 	// ErrNoGeneration reports reading or pinning the latest generation when no
 	// generation has been published yet.
@@ -56,9 +72,15 @@ var (
 	ErrInvalidConfig = errors.New("manifest: invalid configuration")
 
 	// ErrInvalidManifest reports structurally malformed manifest metadata such
-	// as empty identifiers, duplicate sidecar names or delta IDs, negative byte
-	// sizes or timestamps, or non-finite lexical statistics.
+	// as empty or invalid-UTF-8 identifiers, duplicate sidecar names or delta
+	// IDs, case-folding path collisions, negative byte sizes or timestamps, or
+	// non-finite lexical statistics.
 	ErrInvalidManifest = errors.New("manifest: invalid generation manifest")
+
+	// ErrImmutableArtifactConflict reports publishing an artifact path that is
+	// already referenced by a live generation (or earlier entry in the same
+	// manifest) with a different byte size or SHA-256 digest.
+	ErrImmutableArtifactConflict = errors.New("manifest: artifact path conflicts with an existing live generation")
 
 	// ErrUnsupportedVersion reports a manifest whose SchemaVersion is not
 	// supported by this package.
@@ -90,8 +112,9 @@ var (
 	// artifact or on the manifest's canonical ManifestSHA256 digest.
 	ErrChecksumMismatch = errors.New("manifest: sha256 checksum mismatch")
 
-	// ErrCorruptManifest reports malformed manifest JSON, unknown fields,
-	// trailing data, missing or corrupt CURRENT pointer, filename/generation
-	// mismatch, or unexpected uncommitted manifest state on Open.
+	// ErrCorruptManifest reports malformed manifest JSON, duplicate or
+	// non-canonical JSON keys, unknown fields, trailing data, missing or
+	// corrupt CURRENT pointer, filename/generation mismatch, or unexpected
+	// manifest state on Open.
 	ErrCorruptManifest = errors.New("manifest: corrupt manifest state")
 )

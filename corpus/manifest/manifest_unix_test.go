@@ -80,7 +80,7 @@ func TestUnixSymlinkRejectionEverywhere(t *testing.T) {
 		}
 	})
 
-	t.Run("symlinked manifest root dir rejected on Open", func(t *testing.T) {
+	t.Run("symlinked manifest root dir (live and dangling) rejected on Open", func(t *testing.T) {
 		realDir := t.TempDir()
 		linkDir := filepath.Join(t.TempDir(), "linked-root")
 		if err := os.Symlink(realDir, linkDir); err != nil {
@@ -146,25 +146,37 @@ func TestUnixSymlinkRejectionEverywhere(t *testing.T) {
 		}
 	})
 
-	t.Run("symlinked lock file rejected on Open", func(t *testing.T) {
+	t.Run("symlinked lock file (live and dangling) rejected without creating target", func(t *testing.T) {
 		dir := t.TempDir()
 		stageFile(t, dir, "other.dat", []byte("x"))
 		if err := os.Symlink("other.dat", filepath.Join(dir, LockFilename)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Open(dir); !errors.Is(err, ErrUnsafePath) {
-			t.Fatalf("Open symlinked lock = %v, want ErrUnsafePath", err)
+			t.Fatalf("Open live symlinked lock = %v, want ErrUnsafePath", err)
+		}
+
+		// Dangling symlink must NOT cause O_CREAT to materialize the target file!
+		dir2 := t.TempDir()
+		if err := os.Symlink("must-not-exist", filepath.Join(dir2, LockFilename)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(dir2); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("Open dangling symlinked lock = %v, want ErrUnsafePath", err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir2, "must-not-exist")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("dangling lock symlink materialized target file: %v", err)
 		}
 	})
 
-	t.Run("symlinked orphan temp file rejected on Open", func(t *testing.T) {
+	t.Run("symlinked owned control temp file rejected on Open", func(t *testing.T) {
 		dir := t.TempDir()
 		stageFile(t, dir, "target.dat", []byte("x"))
-		if err := os.Symlink("target.dat", filepath.Join(dir, TempPrefix+"evil")); err != nil {
+		if err := os.Symlink("target.dat", filepath.Join(dir, TempPrefix+"CURRENT-deadbeef")); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Open(dir); !errors.Is(err, ErrUnsafePath) {
-			t.Fatalf("Open symlinked .tmp-* = %v, want ErrUnsafePath", err)
+			t.Fatalf("Open symlinked owned temp = %v, want ErrUnsafePath", err)
 		}
 	})
 
@@ -200,7 +212,6 @@ func TestUnixSymlinkRejectionEverywhere(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Swap b1.bin to an intra-directory symlink pointing to a copy with identical bytes!
 		stageFile(t, dir, "b1-copy.bin", []byte("gen1 payload"))
 		if err := os.Remove(filepath.Join(dir, "b1.bin")); err != nil {
 			t.Fatal(err)
@@ -221,12 +232,42 @@ func TestUnixSymlinkRejectionEverywhere(t *testing.T) {
 		}
 		pin.Release()
 
-		// GC must refuse to delete the symlink and must NOT delete b1-copy.bin.
 		if _, err := m.CollectGarbage(1); !errors.Is(err, ErrUnsafePath) {
 			t.Fatalf("CollectGarbage on swapped symlink = %v, want ErrUnsafePath", err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, "b1-copy.bin")); err != nil {
 			t.Fatalf("symlink target b1-copy.bin must remain untouched: %v", err)
+		}
+	})
+
+	t.Run("parent subdir swapped to symlink before GC unlinkat fails safely", func(t *testing.T) {
+		dir := t.TempDir()
+		m := mustOpen(t, dir)
+		defer func() { _ = m.Close() }()
+
+		b1 := stageBase(t, dir, "b1", "sub1/old.bin", []byte("gen1 sub payload"))
+		if _, err := m.Publish(GenerationManifest{Gen: 1, Base: b1}); err != nil {
+			t.Fatal(err)
+		}
+		b2 := stageBase(t, dir, "b2", "sub2/old.bin", []byte("gen2 keep payload"))
+		if _, err := m.Publish(GenerationManifest{Gen: 2, Base: b2}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Replace sub1 directory with an in-root symlink pointing to sub2!
+		if err := os.RemoveAll(filepath.Join(dir, "sub1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("sub2", filepath.Join(dir, "sub1")); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := m.CollectGarbage(1); !errors.Is(err, ErrUnsafePath) {
+			t.Fatalf("CollectGarbage with symlinked parent dir = %v, want ErrUnsafePath", err)
+		}
+		// sub2/old.bin MUST remain completely intact!
+		if err := m.Verify(2); err != nil {
+			t.Fatalf("sub2/old.bin damaged by symlinked parent GC: %v", err)
 		}
 	})
 }

@@ -17,27 +17,31 @@ type genSlot struct {
 	manifest  *GenerationManifest
 	paths     []string
 	pathSet   map[string]struct{}
-	pathSizes map[string]int64
+	pathInfos map[string]os.FileInfo
 }
 
-func newGenSlot(m *GenerationManifest) *genSlot {
+func newGenSlot(m *GenerationManifest, infos map[string]os.FileInfo) *genSlot {
 	cp := m.Clone()
 	refs := cp.allFileRefs()
 	paths := make([]string, 0, len(refs))
 	pathSet := make(map[string]struct{}, len(refs))
-	pathSizes := make(map[string]int64, len(refs))
+	pathInfos := make(map[string]os.FileInfo, len(refs))
 	for _, r := range refs {
 		if _, exists := pathSet[r.path]; !exists {
 			pathSet[r.path] = struct{}{}
 			paths = append(paths, r.path)
-			pathSizes[r.path] = r.sizeBytes
+			if infos != nil {
+				if fi, ok := infos[r.path]; ok {
+					pathInfos[r.path] = fi
+				}
+			}
 		}
 	}
 	return &genSlot{
 		manifest:  cp,
 		paths:     paths,
 		pathSet:   pathSet,
-		pathSizes: pathSizes,
+		pathInfos: pathInfos,
 	}
 }
 
@@ -97,6 +101,9 @@ func (m *Manager) PinLatest() (*PinnedGeneration, error) {
 		return nil, ErrNoGeneration
 	}
 	attempt := slot.tryPin()
+	if attempt == pinOK {
+		m.totalPins.Add(1)
+	}
 	m.mu.RUnlock()
 	return m.finishPin(slot, attempt)
 }
@@ -122,6 +129,9 @@ func (m *Manager) Pin(gen uint64) (*PinnedGeneration, error) {
 		return nil, fmt.Errorf("%w: generation %d", ErrGenerationNotFound, gen)
 	}
 	attempt := slot.tryPin()
+	if attempt == pinOK {
+		m.totalPins.Add(1)
+	}
 	m.mu.RUnlock()
 	return m.finishPin(slot, attempt)
 }
@@ -129,7 +139,6 @@ func (m *Manager) Pin(gen uint64) (*PinnedGeneration, error) {
 func (m *Manager) finishPin(slot *genSlot, attempt pinAttempt) (*PinnedGeneration, error) {
 	switch attempt {
 	case pinOK:
-		m.totalPins.Add(1)
 		return &PinnedGeneration{mgr: m, slot: slot}, nil
 	case pinSaturated:
 		return nil, ErrPinLimitExceeded
@@ -141,6 +150,7 @@ func (m *Manager) finishPin(slot *genSlot, attempt pinAttempt) (*PinnedGeneratio
 // PinnedGeneration is an active reader lease pinning a specific immutable
 // generation and all of its referenced artifacts against garbage collection.
 // Call Release when finished; Release is idempotent and never underflows.
+// Manager.Close refuses to release the directory lock while active pins remain.
 type PinnedGeneration struct {
 	mgr      *Manager
 	slot     *genSlot
@@ -198,7 +208,7 @@ func (p *PinnedGeneration) DeltasForSource(sourceTag string) []DeltaRef {
 // OpenArtifact opens a read-only descriptor for relPath using O_NOFOLLOW inside
 // the manifest directory. Only artifact paths explicitly pinned by this
 // generation may be opened; calling OpenArtifact after Release returns
-// ErrPinReleased and calling it after Manager.Close returns ErrClosed.
+// ErrPinReleased and calling it on a closed Manager returns ErrClosed.
 func (p *PinnedGeneration) OpenArtifact(relPath string) (*os.File, error) {
 	if p == nil || p.slot == nil || p.released.Load() {
 		return nil, ErrPinReleased
@@ -212,8 +222,8 @@ func (p *PinnedGeneration) OpenArtifact(relPath string) (*os.File, error) {
 	}
 
 	m := p.mgr
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.ioMu.RLock()
+	defer m.ioMu.RUnlock()
 	if m.closed.Load() {
 		return nil, ErrClosed
 	}
