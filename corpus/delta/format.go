@@ -86,7 +86,8 @@ const (
 	// QuantFloat32 stores raw little-endian IEEE-754 float32 coordinates.
 	QuantFloat32 QuantKind = 1
 	// QuantSQ8 stores unsigned 8-bit affine quantized codes in [0, 255] with
-	// per-vector (minVal, scale) float32 metadata: v_hat[j] = minVal + scale*code[j].
+	// per-vector (minVal, scale) float32 metadata reconstructed identically
+	// across architectures as float32(float64(minVal) + float64(scale)*float64(code[j])).
 	QuantSQ8 QuantKind = 2
 )
 

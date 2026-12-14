@@ -1500,9 +1500,34 @@ func TestAccessorsOptionsNilAndPostCloseSafety(t *testing.T) {
 		sv.ForEachTerm(func([]byte, uint32) bool { return false })
 		sv.ForEachPosting("alpha", func(uint32, uint32) bool { return false })
 		sv.ForEachShadowedTermDF(func([]byte, uint32) bool { return false })
+		if ord, ok := sv.ShadowedBaseOrdinalAt(0); !ok || ord != 12 {
+			return errors.New("ShadowedBaseOrdinalAt mismatch")
+		}
+		if ext, ok := sv.TombstonedExternalIDAt(0); !ok || ext != 0xdeadbeef0001 {
+			return errors.New("TombstonedExternalIDAt mismatch")
+		}
+		var baseCnt, tombCnt int
+		sv.ForEachShadowedBaseOrdinal(func(uint32) bool { baseCnt++; return true })
+		sv.ForEachTombstonedExternalID(func(uint64) bool { tombCnt++; return true })
+		if baseCnt != 6 || tombCnt != 3 {
+			return fmt.Errorf("SegmentView enumerator counts = (%d,%d), want (6,3)", baseCnt, tombCnt)
+		}
 		return nil
 	}); err != nil {
 		t.Fatalf("SegmentView.WithFaultGuard: %v", err)
+	}
+	var stackTombs []uint64
+	st.ForEachTombstonedExternalID(func(extHash uint64) bool {
+		stackTombs = append(stackTombs, extHash)
+		return true
+	})
+	if fmt.Sprint(stackTombs) != fmt.Sprint([]uint64{0xdeadbeef0001, 0xdeadbeef0002, 0xdeadbeef0009}) {
+		t.Fatalf("DeltaStack.ForEachTombstonedExternalID = %v", stackTombs)
+	}
+	tombStop := 0
+	st.ForEachTombstonedExternalID(func(uint64) bool { tombStop++; return false })
+	if tombStop != 1 {
+		t.Fatalf("ForEachTombstonedExternalID early stop = %d, want 1", tombStop)
 	}
 	if _, ok := st.Segment(-1); ok {
 		t.Fatal("DeltaStack.Segment(-1) unexpectedly succeeded")

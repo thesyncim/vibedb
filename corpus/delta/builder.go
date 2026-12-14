@@ -561,6 +561,11 @@ func (b *Builder) WriteFile(path string) (DeltaSummary, error) {
 // TempPrefix inside dir (left behind by a crash prior to publication) without
 // following symlinks or touching directories, then fsyncs dir if any files
 // were removed.
+//
+// Concurrency: SweepOrphanTemps is intended for startup crash recovery or
+// single-writer coordination. Callers must not invoke it concurrently with an
+// active Builder.WriteFile targeting dir, as in-flight staging files also use
+// TempPrefix.
 func SweepOrphanTemps(dir string) (int, error) {
 	if dir == "" {
 		return 0, fmt.Errorf("%w: empty directory", ErrInvalidConfig)

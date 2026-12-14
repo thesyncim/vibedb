@@ -1523,7 +1523,8 @@ func (s *Segment) VectorRawBytes(vecIdx uint32) ([]byte, bool) {
 
 // VectorSQ8 returns the zero-copy 3-index unsigned 8-bit quantized code slice
 // and per-vector affine parameters (minVal, scale) for vecIdx in a QuantSQ8
-// block. Reconstructs coordinates as v_hat[j] = minVal + scale*float32(codes[j]).
+// block. Reconstructs coordinates identically across architectures as
+// float32(float64(minVal) + float64(scale)*float64(codes[j])).
 // Valid only while s remains open. Zero allocations.
 func (s *Segment) VectorSQ8(vecIdx uint32) (codes []uint8, minVal, scale float32, ok bool) {
 	if s == nil || s.region == nil || s.vecInfo.QuantKind != QuantSQ8 || vecIdx >= s.vecInfo.VectorCount {
@@ -1674,6 +1675,10 @@ func (s *Segment) ForEachShadowedTermDF(fn func(term []byte, shadowedDF uint32) 
 func mapStoreIOErr(err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, ErrFault) || errors.Is(err, ErrClosed) ||
+		errors.Is(err, ErrTooLarge) || errors.Is(err, ErrCorruptDelta) {
+		return err
 	}
 	switch {
 	case errors.Is(err, storeio.ErrTooLarge):

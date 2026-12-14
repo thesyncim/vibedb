@@ -360,6 +360,28 @@ func TestHotPathsZeroAlloc(t *testing.T) {
 		}
 		sinkU64 += uint64(sv.DocCount())
 	})
+	assertZeroAllocsExact(t, "DeltaStack.ForEachTombstonedExternalID", 500, func() {
+		var count uint64
+		stack.ForEachTombstonedExternalID(func(extHash uint64) bool {
+			sinkU64 += extHash
+			count++
+			return true
+		})
+		if count != 80 { // 64 from D0 + 16 from D1
+			panic("ForEachTombstonedExternalID count mismatch")
+		}
+	})
+
+	// Measure DeltaStack.WithFaultGuard itself on a 2-segment stack (must be 0 allocs/op!).
+	assertZeroAllocsExact(t, "DeltaStack.WithFaultGuard_2Seg", 1000, func() {
+		if err := stack.WithFaultGuard(func() error {
+			added, shadowed := stack.TermDFDelta("alpha")
+			sinkU64 += uint64(added) + uint64(shadowed)
+			return nil
+		}); err != nil {
+			panic(err)
+		}
+	})
 
 	// Verify non-fault reads executed inside DeltaStack.WithFaultGuard remain strictly 0 allocs/op.
 	if err := stack.WithFaultGuard(func() error {

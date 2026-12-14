@@ -99,7 +99,9 @@ func (v SegmentView) VectorBlockInfo() VectorBlockInfo { return v.seg.VectorBloc
 // VerifyIntegrity recomputes HeaderXXH64 and BodyXXH64 under fault protection.
 func (v SegmentView) VerifyIntegrity() error { return v.seg.VerifyIntegrity() }
 
-// WithFaultGuard runs fn under a region-scoped SetPanicOnFault guard for this segment.
+// WithFaultGuard runs fn under a region-scoped SetPanicOnFault guard for this
+// segment. Callers must not invoke Close on the owning DeltaStack synchronously
+// inside fn (deadlock hazard).
 func (v SegmentView) WithFaultGuard(fn func() error) error { return v.seg.WithFaultGuard(fn) }
 
 // IsShadowed reports whether baseOrdinal is shadowed in Section 1. Zero allocations.
@@ -108,6 +110,34 @@ func (v SegmentView) IsShadowed(baseOrdinal uint32) bool { return v.seg.IsShadow
 // IsExternalIDShadowed reports whether extHash is tombstoned in Section 1. Zero allocations.
 func (v SegmentView) IsExternalIDShadowed(extHash uint64) bool {
 	return v.seg.IsExternalIDShadowed(extHash)
+}
+
+// ShadowedBaseOrdinalAt returns the idx-th sorted shadowed base ordinal in
+// Section 1. Zero allocations.
+func (v SegmentView) ShadowedBaseOrdinalAt(idx uint32) (uint32, bool) {
+	return v.seg.ShadowedBaseOrdinalAt(idx)
+}
+
+// TombstonedExternalIDAt returns the idx-th sorted tombstoned external ID in
+// Section 1. Zero allocations.
+func (v SegmentView) TombstonedExternalIDAt(idx uint32) (uint64, bool) {
+	return v.seg.TombstonedExternalIDAt(idx)
+}
+
+// ForEachShadowedBaseOrdinal iterates all shadowed base ordinals in strictly
+// increasing order until exhausted or fn returns false. Callers must not invoke
+// Close on the owning DeltaStack synchronously inside fn (deadlock hazard).
+// Zero allocations.
+func (v SegmentView) ForEachShadowedBaseOrdinal(fn func(baseOrd uint32) bool) {
+	v.seg.ForEachShadowedBaseOrdinal(fn)
+}
+
+// ForEachTombstonedExternalID iterates all tombstoned external IDs in strictly
+// increasing order until exhausted or fn returns false. Callers must not invoke
+// Close on the owning DeltaStack synchronously inside fn (deadlock hazard).
+// Zero allocations.
+func (v SegmentView) ForEachTombstonedExternalID(fn func(extHash uint64) bool) {
+	v.seg.ForEachTombstonedExternalID(fn)
 }
 
 // Doc returns the DeltaDoc record at localOrd. Zero allocations.
@@ -134,10 +164,14 @@ func (v SegmentView) TermDF(term string) uint32 { return v.seg.TermDF(term) }
 // TermEntry returns the idx-th sorted term slice and its DF. Zero allocations.
 func (v SegmentView) TermEntry(idx uint32) ([]byte, uint32, bool) { return v.seg.TermEntry(idx) }
 
-// ForEachTerm iterates all terms in lexicographic order. Zero allocations.
+// ForEachTerm iterates all terms in lexicographic order. Callers must not
+// retain term or invoke Close on the owning DeltaStack synchronously inside fn
+// (deadlock hazard). Zero allocations.
 func (v SegmentView) ForEachTerm(fn func(term []byte, df uint32) bool) { v.seg.ForEachTerm(fn) }
 
-// ForEachPosting iterates postings for term in ascending localOrd order. Zero allocations.
+// ForEachPosting iterates postings for term in ascending localOrd order.
+// Callers must not invoke Close on the owning DeltaStack synchronously inside
+// fn (deadlock hazard). Zero allocations.
 func (v SegmentView) ForEachPosting(term string, fn func(localOrd uint32, tf uint32) bool) {
 	v.seg.ForEachPosting(term, fn)
 }
@@ -170,7 +204,9 @@ func (v SegmentView) ShadowedTermDFEntry(idx uint32) ([]byte, uint32, bool) {
 	return v.seg.ShadowedTermDFEntry(idx)
 }
 
-// ForEachShadowedTermDF iterates Section 5 entries in lexicographic order. Zero allocations.
+// ForEachShadowedTermDF iterates Section 5 entries in lexicographic order.
+// Callers must not invoke Close on the owning DeltaStack synchronously inside
+// fn (deadlock hazard). Zero allocations.
 func (v SegmentView) ForEachShadowedTermDF(fn func(term []byte, shadowedDF uint32) bool) {
 	v.seg.ForEachShadowedTermDF(fn)
 }
@@ -716,7 +752,9 @@ func (st *DeltaStack) unpin() {
 // ordinary Go panics untouched.
 //
 // Callers must not invoke Close synchronously inside fn (deadlock hazard).
-// All non-fault DeltaStack read calls executed inside fn retain 0 allocs/op.
+// All non-fault DeltaStack read calls executed inside fn retain 0 allocs/op,
+// and WithFaultGuard itself runs at 0 allocs/op for stacks up to 4 segments
+// (falling back to recursive nesting for larger stacks).
 func (st *DeltaStack) WithFaultGuard(fn func() error) error {
 	if !st.pin() {
 		return ErrClosed
@@ -725,10 +763,49 @@ func (st *DeltaStack) WithFaultGuard(fn func() error) error {
 	if fn == nil {
 		return nil
 	}
-	if len(st.segments) == 0 {
+	segs := st.segments
+	switch len(segs) {
+	case 0:
 		return fn()
+	case 1:
+		r0 := segs[0].region
+		if r0 == nil {
+			return ErrClosed
+		}
+		return mapStoreIOErr(storeio.WithPanicOnFaultRegion(r0, fn))
+	case 2:
+		r0, r1 := segs[0].region, segs[1].region
+		if r0 == nil || r1 == nil {
+			return ErrClosed
+		}
+		return mapStoreIOErr(storeio.WithPanicOnFaultRegion(r0, func() error {
+			return storeio.WithPanicOnFaultRegion(r1, fn)
+		}))
+	case 3:
+		r0, r1, r2 := segs[0].region, segs[1].region, segs[2].region
+		if r0 == nil || r1 == nil || r2 == nil {
+			return ErrClosed
+		}
+		return mapStoreIOErr(storeio.WithPanicOnFaultRegion(r0, func() error {
+			return storeio.WithPanicOnFaultRegion(r1, func() error {
+				return storeio.WithPanicOnFaultRegion(r2, fn)
+			})
+		}))
+	case 4:
+		r0, r1, r2, r3 := segs[0].region, segs[1].region, segs[2].region, segs[3].region
+		if r0 == nil || r1 == nil || r2 == nil || r3 == nil {
+			return ErrClosed
+		}
+		return mapStoreIOErr(storeio.WithPanicOnFaultRegion(r0, func() error {
+			return storeio.WithPanicOnFaultRegion(r1, func() error {
+				return storeio.WithPanicOnFaultRegion(r2, func() error {
+					return storeio.WithPanicOnFaultRegion(r3, fn)
+				})
+			})
+		}))
+	default:
+		return st.runFaultGuarded(0, fn)
 	}
-	return st.runFaultGuarded(0, fn)
 }
 
 func (st *DeltaStack) runFaultGuarded(idx int, fn func() error) error {
@@ -1185,6 +1262,22 @@ func (st *DeltaStack) ForEachShadowedBaseOrdinal(fn func(baseOrd uint32) bool) {
 	}
 	for _, ord := range st.baseMaskSparse {
 		if !fn(ord) {
+			return
+		}
+	}
+}
+
+// ForEachTombstonedExternalID iterates all currently tombstoned ExternalIDs
+// across the stack (tombstoned and not resurrected by a newer delta) in strictly
+// increasing order until exhausted or fn returns false. Callers must not invoke
+// Close synchronously inside fn (deadlock hazard). Zero allocations.
+func (st *DeltaStack) ForEachTombstonedExternalID(fn func(extHash uint64) bool) {
+	if fn == nil || !st.pin() {
+		return
+	}
+	defer st.unpin()
+	for _, id := range st.tombstonedExtIDs {
+		if !fn(id) {
 			return
 		}
 	}

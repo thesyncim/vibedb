@@ -187,7 +187,8 @@ func assertStackCloseDoesNotHang(t *testing.T, st *DeltaStack) {
 }
 
 func TestDeltaStackProtNoneGuardPagesAndFaultRecovery(t *testing.T) {
-	// Build two valid stacked segments and map each between PROT_NONE guard pages.
+	// Build three valid stacked segments and map each between PROT_NONE guard pages
+	// to verify outermost (seg0), middle (seg1), and innermost (seg2) fault recovery.
 	b0, _ := NewBuilder(21, 1, BuilderConfig{SourceTag: "stack-guard", MinOrdinal: 10000})
 	_ = b0.ShadowBaseOrdinal(1)
 	_ = b0.RecordShadowedTermDF("alpha", 1)
@@ -214,6 +215,20 @@ func TestDeltaStackProtNoneGuardPagesAndFaultRecovery(t *testing.T) {
 	raw1, _, err := b1.BuildBytes()
 	if err != nil {
 		t.Fatalf("b1.BuildBytes: %v", err)
+	}
+
+	b2, _ := NewBuilder(21, 3, BuilderConfig{SourceTag: "stack-guard", MinOrdinal: 30000})
+	_ = b2.ShadowBaseOrdinal(3)
+	_ = b2.RecordShadowedTermDF("alpha", 1)
+	_ = b2.AddDoc(DeltaDocInput{
+		ExternalID: 1003,
+		TokenCount: 14,
+		Payload:    []byte("seg2-payload"),
+		Terms:      []TermFreq{{Term: "alpha", TF: 4}},
+	})
+	raw2, _, err := b2.BuildBytes()
+	if err != nil {
+		t.Fatalf("b2.BuildBytes: %v", err)
 	}
 
 	pageSize := os.Getpagesize()
@@ -251,21 +266,29 @@ func TestDeltaStackProtNoneGuardPagesAndFaultRecovery(t *testing.T) {
 	defer func() { _ = unix.Munmap(buf0) }()
 	buf1, body1Start, body1End, seg1 := mapGuarded(raw1)
 	defer func() { _ = unix.Munmap(buf1) }()
+	buf2, body2Start, body2End, seg2 := mapGuarded(raw2)
+	defer func() { _ = unix.Munmap(buf2) }()
 
-	st, err := buildStack([]*Segment{seg0, seg1}, defaultOpenConfig())
+	st, err := buildStack([]*Segment{seg0, seg1, seg2}, defaultOpenConfig())
 	if err != nil {
 		t.Fatalf("buildStack: %v", err)
 	}
 
-	// Non-fault guarded reads across both segments succeed.
+	// Non-fault guarded reads across all 3 segments succeed.
 	dst := make([]byte, 32)
 	if err := st.WithFaultGuard(func() error {
 		added, shadowed := st.TermDFDelta("alpha")
-		if added != 2 || shadowed != 2 {
-			t.Fatalf("TermDFDelta = (%d,%d), want (2,2)", added, shadowed)
+		if added != 3 || shadowed != 3 {
+			t.Fatalf("TermDFDelta = (%d,%d), want (3,3)", added, shadowed)
+		}
+		if p, ok := st.DocPayloadInto(0, 0, dst); !ok || string(p) != "seg0-payload" {
+			t.Fatalf("DocPayloadInto(0,0) = %q, %v", p, ok)
 		}
 		if p, ok := st.DocPayloadInto(1, 0, dst); !ok || string(p) != "seg1-payload" {
 			t.Fatalf("DocPayloadInto(1,0) = %q, %v", p, ok)
+		}
+		if p, ok := st.DocPayloadInto(2, 0, dst); !ok || string(p) != "seg2-payload" {
+			t.Fatalf("DocPayloadInto(2,0) = %q, %v", p, ok)
 		}
 		return nil
 	}); err != nil {
@@ -280,12 +303,44 @@ func TestDeltaStackProtNoneGuardPagesAndFaultRecovery(t *testing.T) {
 			}
 		}()
 		_ = st.WithFaultGuard(func() error {
-			deltaGuardFaultSink = buf1[body1End]
+			deltaGuardFaultSink = buf2[body2End]
 			return nil
 		})
 	}()
 
-	// Fault on segment 1 (inner nested guard) recovers as ErrFault.
+	checkSingleWrappedErrFault := func(label string, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrFault) {
+			t.Fatalf("%s under DeltaStack.WithFaultGuard = %v, want ErrFault", label, err)
+		}
+		// Verify ErrFault is not double-wrapped across nested regions.
+		msg := err.Error()
+		first := len(ErrFault.Error())
+		if len(msg) > first && errors.Is(errors.Unwrap(err), ErrFault) {
+			t.Fatalf("%s double-wrapped ErrFault: %v", label, err)
+		}
+	}
+
+	// 1. Fault on segment 2 (innermost guard) recovers as ErrFault.
+	if err := unix.Mprotect(buf2[body2Start:body2End], unix.PROT_NONE); err != nil {
+		t.Fatalf("Mprotect seg2 PROT_NONE: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"seg2-ForEachLivePosting", func() error {
+			st.ForEachLivePosting("alpha", func(int, uint32, uint32) bool { return true })
+			return nil
+		}},
+		{"seg2-TermDFDelta", func() error { _, _ = st.TermDFDelta("alpha"); return nil }},
+		{"seg2-Doc", func() error { _, _ = st.Doc(2, 0); return nil }},
+		{"seg2-DocPayloadInto", func() error { _, _ = st.DocPayloadInto(2, 0, dst); return nil }},
+	} {
+		checkSingleWrappedErrFault(tc.name, st.WithFaultGuard(tc.fn))
+	}
+
+	// 2. Fault on segment 1 (middle guard) recovers as ErrFault (innermost re-panics to middle).
 	if err := unix.Mprotect(buf1[body1Start:body1End], unix.PROT_NONE); err != nil {
 		t.Fatalf("Mprotect seg1 PROT_NONE: %v", err)
 	}
@@ -293,31 +348,32 @@ func TestDeltaStackProtNoneGuardPagesAndFaultRecovery(t *testing.T) {
 		name string
 		fn   func() error
 	}{
+		{"seg1-Doc", func() error { _, _ = st.Doc(1, 0); return nil }},
+		{"seg1-DocPayloadInto", func() error { _, _ = st.DocPayloadInto(1, 0, dst); return nil }},
 		{"seg1-ForEachLivePosting", func() error {
 			st.ForEachLivePosting("alpha", func(int, uint32, uint32) bool { return true })
 			return nil
 		}},
-		{"seg1-TermDFDelta", func() error { _, _ = st.TermDFDelta("alpha"); return nil }},
-		{"seg1-Doc", func() error { _, _ = st.Doc(1, 0); return nil }},
-		{"seg1-DocPayloadInto", func() error { _, _ = st.DocPayloadInto(1, 0, dst); return nil }},
 	} {
-		if err := st.WithFaultGuard(tc.fn); !errors.Is(err, ErrFault) {
-			t.Fatalf("%s under DeltaStack.WithFaultGuard = %v, want ErrFault", tc.name, err)
-		}
+		checkSingleWrappedErrFault(tc.name, st.WithFaultGuard(tc.fn))
 	}
 
-	// Fault on segment 0 (outer nested guard) ALSO recovers as ErrFault (inner guard re-panics to outer).
+	// 3. Fault on segment 0 (outermost guard) recovers as ErrFault (inner & middle re-panic to outermost).
 	if err := unix.Mprotect(buf0[body0Start:body0End], unix.PROT_NONE); err != nil {
 		t.Fatalf("Mprotect seg0 PROT_NONE: %v", err)
 	}
-	if err := st.WithFaultGuard(func() error {
-		_, _ = st.DocPayloadInto(0, 0, dst)
-		return nil
-	}); !errors.Is(err, ErrFault) {
-		t.Fatalf("seg0-DocPayloadInto under DeltaStack.WithFaultGuard = %v, want ErrFault", err)
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"seg0-Doc", func() error { _, _ = st.Doc(0, 0); return nil }},
+		{"seg0-DocPayloadInto", func() error { _, _ = st.DocPayloadInto(0, 0, dst); return nil }},
+		{"seg0-TermDFDelta", func() error { _, _ = st.TermDFDelta("alpha"); return nil }},
+	} {
+		checkSingleWrappedErrFault(tc.name, st.WithFaultGuard(tc.fn))
 	}
 
-	// Verify zero pin leaks across nested guards: Close completes promptly.
+	// Verify zero pin leaks across all 3 nested guards: Close completes promptly.
 	assertStackCloseDoesNotHang(t, st)
 }
 
