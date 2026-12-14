@@ -1225,7 +1225,7 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, err
 		}
 		start := len(*arena)
-		*arena = tm.AppendFormat(*arena, time.RFC3339Nano)
+		*arena = appendCanonicalTimestampUTC(*arena, tm)
 		return arenaStringValue(arena, start), nil
 	case "date_trunc":
 		if argc != 2 {
@@ -1263,43 +1263,6 @@ func (r *statementScalar) evalFunc(
 		}
 		start := len(*arena)
 		*arena = appendCanonicalTimestampUTC(*arena, trunc)
-		return arenaStringValue(arena, start), nil
-	case "to_timestamp":
-		if argc != 1 {
-			return statementScalarValue{}, fmt.Errorf("%w: to_timestamp requires 1 argument", ErrScalarType)
-		}
-		const (
-			minEpochSec = -62135596800 // 0001-01-01T00:00:00Z
-			maxEpochSec = 253402300799 // 9999-12-31T23:59:59Z
-		)
-		var sec, nsec int64
-		arg0 := r.values[argIdx[0]]
-		if arg0.value.kind == kindNumber && arg0.value.isInt {
-			sec = arg0.value.ival
-			if sec < minEpochSec || sec > maxEpochSec {
-				return statementScalarValue{}, ErrScalarNumericRange
-			}
-		} else {
-			epoch, err := requireNumberArg(name, arg0)
-			if err != nil {
-				return statementScalarValue{}, err
-			}
-			if math.IsNaN(epoch) || math.IsInf(epoch, 0) || epoch < float64(minEpochSec) || epoch > float64(maxEpochSec) {
-				return statementScalarValue{}, ErrScalarNumericRange
-			}
-			whole := math.Floor(epoch)
-			frac := epoch - whole
-			sec = int64(whole)
-			usec := int64(math.Round(frac * 1e6))
-			if usec >= 1_000_000 {
-				sec++
-				usec -= 1_000_000
-			}
-			nsec = usec * 1_000
-		}
-		tm := time.Unix(sec, nsec).UTC()
-		start := len(*arena)
-		*arena = appendCanonicalTimestampUTC(*arena, tm)
 		return arenaStringValue(arena, start), nil
 	case "extract":
 		if argc != 2 {
