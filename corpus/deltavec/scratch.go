@@ -35,7 +35,7 @@ type dedupSlot struct {
 	gen        uint32
 	isBaseOnly bool
 	key        uint64
-	entryIdx   int32
+	entryIdx   int // >= 0 index into mergeBuf, or -1 tombstone for shadowed/superseded BaseOrdinal
 }
 
 type mergeEntry struct {
@@ -51,7 +51,8 @@ type mergeEntry struct {
 // A SearchScratch is not safe for concurrent use; retain one per worker or pool
 // via sync.Pool. SearchInto and MergeBaseAndDeltaTopKInto clear borrowed query
 // slice references before returning so a pooled scratch never pins caller
-// memory.
+// memory. Call Reset to release oversized backing buffers when returning a
+// scratch after an unusually large query.
 type SearchScratch struct {
 	pq       preparedQuery
 	qNorm    []float32
@@ -69,13 +70,21 @@ type SearchScratch struct {
 
 // NewSearchScratch allocates a reusable SearchScratch pre-sized for vectors of
 // dimension dim and result lists up to topK. Passing 0 for dim or topK creates
-// a valid scratch that grows lazily on first use.
+// a valid scratch that grows lazily on first use. Pre-allocation hints larger
+// than DefaultMaxLiveVectors are clamped so callers passing e.g. math.MaxInt
+// never panic or OOM.
 func NewSearchScratch(dim, topK int) *SearchScratch {
 	if dim < 0 {
 		dim = 0
 	}
+	if dim > math.MaxUint16 {
+		dim = math.MaxUint16
+	}
 	if topK < 0 {
 		topK = 0
+	}
+	if topK > DefaultMaxLiveVectors {
+		topK = DefaultMaxLiveVectors
 	}
 	sc := &SearchScratch{}
 	if dim > 0 {
@@ -86,16 +95,32 @@ func NewSearchScratch(dim, topK int) *SearchScratch {
 		sc.heap = make([]DeltaHit, 0, topK)
 		sc.out = make([]DeltaHit, 0, topK)
 		sc.mergedOut = make([]MergedHit, 0, topK)
-		mergeCap := topK * 2
+		mergeCap := topK
+		if mergeCap <= math.MaxInt/2 {
+			mergeCap *= 2
+		}
 		if mergeCap < 16 {
 			mergeCap = 16
 		}
 		sc.mergeBuf = make([]mergeEntry, 0, mergeCap)
-		if tblCap, ok := nextPow2Int(mergeCap * 2); ok {
-			sc.dedupTable = make([]dedupSlot, tblCap)
+		if mergeCap <= math.MaxInt/4 {
+			if tblCap, ok := nextPow2Int(mergeCap * 2); ok {
+				sc.dedupTable = make([]dedupSlot, tblCap)
+			}
 		}
 	}
 	return sc
+}
+
+// Reset releases all backing slices retained by sc so callers returning a
+// SearchScratch to a pool after an unusually large query can reclaim peak
+// memory. Subsequent SearchInto / MergeBaseAndDeltaTopKInto calls re-grow
+// buffers lazily on demand.
+func (sc *SearchScratch) Reset() {
+	if sc == nil {
+		return
+	}
+	*sc = SearchScratch{}
 }
 
 func (sc *SearchScratch) resetTransient() {
@@ -134,13 +159,13 @@ func (sc *SearchScratch) ensureTopK(topK int) {
 	}
 }
 
-func (sc *SearchScratch) ensureMergeTable(totalRaw int) bool {
-	need := totalRaw * 2
+func (sc *SearchScratch) ensureMergeTable(maxEntries int) bool {
+	if maxEntries < 0 || maxEntries > math.MaxInt/4 {
+		return false
+	}
+	need := maxEntries * 2
 	if need < 16 {
 		need = 16
-	}
-	if totalRaw > math.MaxInt/4 {
-		return false
 	}
 	tblCap, ok := nextPow2Int(need)
 	if !ok {
@@ -162,9 +187,6 @@ func (sc *SearchScratch) ensureMergeTable(totalRaw int) bool {
 func nextPow2Int(n int) (int, bool) {
 	if n <= 1 {
 		return 1, true
-	}
-	if uint64(n) > uint64(math.MaxInt) {
-		return 0, false
 	}
 	shift := bits.Len64(uint64(n - 1))
 	if shift >= bits.UintSize-1 {
@@ -256,7 +278,7 @@ func heapPopDelta(h []DeltaHit, higherIsBetter bool) (DeltaHit, []DeltaHit) {
 	return top, h
 }
 
-// --- Zero-alloc deterministic sort for mergeEntry ----------------------------
+// --- Zero-alloc deterministic top-K selection & sort for mergeEntry ----------
 
 func mergedHitBetter(a, b MergedHit, higherIsBetter bool) bool {
 	if a.Score != b.Score {
@@ -272,6 +294,41 @@ func mergedHitBetter(a, b MergedHit, higherIsBetter bool) bool {
 		return a.Ordinal < b.Ordinal
 	}
 	return a.FromDelta && !b.FromDelta
+}
+
+// selectTopKMergeEntries places the top min(len(items), k) entries into
+// items[:outN] in deterministic best-to-worst order with 0 allocs/op.
+// Uses an O(N log K) in-place bounded heap when N > 2*K and N > 24, and
+// insertion/heapsort otherwise.
+func selectTopKMergeEntries(items []mergeEntry, k int, higherIsBetter bool) int {
+	n := len(items)
+	if n == 0 || k <= 0 {
+		return 0
+	}
+	outN := n
+	if outN > k {
+		outN = k
+	}
+	if n <= 24 || outN >= n/2 {
+		sortMergeEntries(items, higherIsBetter)
+		return outN
+	}
+	// Build worst-at-root heap over items[:outN], scan items[outN:] in O(N log K),
+	// then extract sorted best-to-worst into items[:outN] in O(K log K).
+	for i := outN/2 - 1; i >= 0; i-- {
+		siftDownMergeWorst(items, i, outN, higherIsBetter)
+	}
+	for i := outN; i < n; i++ {
+		if mergedHitBetter(items[i].hit, items[0].hit, higherIsBetter) {
+			items[0] = items[i]
+			siftDownMergeWorst(items, 0, outN, higherIsBetter)
+		}
+	}
+	for end := outN - 1; end > 0; end-- {
+		items[0], items[end] = items[end], items[0]
+		siftDownMergeWorst(items, 0, end, higherIsBetter)
+	}
+	return outN
 }
 
 // sortMergeEntries sorts items in deterministic best-to-worst order with 0

@@ -3,25 +3,38 @@ package deltavec
 import (
 	"fmt"
 	"math"
+	"reflect"
 
 	"github.com/thesyncim/vibedb/corpus/delta"
 )
+
+// isNilOrdinalFilter reports whether f is either a nil interface or wraps a
+// typed-nil pointer/slice/map/func/chan/interface so callers passing a typed
+// nil (such as (*corpus.FilterSet)(nil)) never panic or silently match 0 docs.
+func isNilOrdinalFilter(f OrdinalFilter) bool {
+	if f == nil {
+		return true
+	}
+	v := reflect.ValueOf(f)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan, reflect.Interface:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
 
 // Search executes an exact flat vector scan over all live (non-shadowed,
 // non-tombstoned) vectors in stack under DeltaStack.WithFaultGuard protection
 // and returns an owned slice of up to q.TopK deterministically ranked hits.
 //
+// Validation runs before any scratch allocation, heap capacity is clamped to
+// min(q.TopK, totalRawVectors, maxLive), and merge buffers are never allocated.
 // For zero-allocation hot-path execution, retain a per-worker SearchScratch
 // and call SearchInto instead.
 func Search(stack *delta.DeltaStack, q *Query) ([]DeltaHit, error) {
-	dim := 0
-	topK := 0
-	if q != nil {
-		dim = len(q.Vector)
-		topK = q.TopK
-	}
-	sc := NewSearchScratch(dim, topK)
-	hits, err := SearchInto(stack, q, sc)
+	var sc SearchScratch
+	hits, err := SearchInto(stack, q, &sc)
 	if err != nil {
 		return nil, err
 	}
@@ -44,12 +57,21 @@ func Search(stack *delta.DeltaStack, q *Query) ([]DeltaHit, error) {
 //     zero-norm query vectors under MetricCosine / MetricCosineSimilarity.
 //   - Enforces the live vector cap (q.MaxLiveVectors, or DefaultMaxLiveVectors
 //     = 50,000 when 0), failing closed with ErrDeltaVecTooLarge to trigger
-//     compaction if exceeded.
+//     compaction if exceeded. When raw vectors exceed the cap, live vectors are
+//     counted cheaply before scoring any vector.
+//   - Clamps top-K heap capacity to min(TopK, totalRawVectors, maxLive) so
+//     large TopK values (including math.MaxInt) never panic or OOM.
 //   - Evaluates shadowing and optional FilterSet / Filter predicates BEFORE
-//     decoding vectors or computing distances.
+//     decoding vectors or computing distances. Per VDELTA01 DeltaStack
+//     invariants, !stack.IsDeltaDocShadowed(segIdx, localOrd) holds if and only
+//     if the document is live (neither superseded nor tombstoned) in
+//     stack.LookupExternalID.
 //   - Wraps all mmap-backed DeltaStack reads in DeltaStack.WithFaultGuard so
 //     OS memory faults (SIGBUS on truncated segment files) return
-//     delta.ErrFault cleanly with zero pin leaks.
+//     delta.ErrFault cleanly with zero pin leaks. Ordinary panics and
+//     out-of-region faults inside caller filters re-panic untouched.
+//   - Rejects any non-finite computed score fail-closed with
+//     delta.ErrCorruptDelta so NaN can never enter or corrupt the top-K heap.
 //   - The returned slice aliases scratch.out. On warm calls over stacks up to
 //     4 segments with non-escaping filters, SearchInto runs with 0 B/op,
 //     0 allocs/op and MemStats.Mallocs == 0.
@@ -97,7 +119,7 @@ func SearchInto(stack *delta.DeltaStack, q *Query, scratch *SearchScratch) ([]De
 	}
 
 	// Inspect stack vector schema from cached in-memory segment headers before
-	// touching any mmap bytes.
+	// touching any mmap bytes or allocating scratch buffers.
 	nSegs := stack.Len()
 	var (
 		hasSchema       bool
@@ -131,25 +153,43 @@ func SearchInto(stack *delta.DeltaStack, q *Query, scratch *SearchScratch) ([]De
 		return nil, fmt.Errorf("%w: %w: got %d, want %d", ErrInvalidQuery, ErrDimMismatch, len(q.Vector), vecDim)
 	}
 
-	if scratch == nil {
-		scratch = NewSearchScratch(len(q.Vector), q.TopK)
-	}
-	scratch.ensureTopK(q.TopK)
-	defer scratch.resetTransient()
-
 	if totalRawVectors == 0 {
-		return scratch.out, nil
+		if scratch != nil {
+			scratch.out = scratch.out[:0]
+			return scratch.out, nil
+		}
+		return nil, nil
+	}
+
+	// Normalize typed-nil OrdinalFilter to nil once outside the scan loop.
+	var filterSet OrdinalFilter
+	if !isNilOrdinalFilter(q.FilterSet) {
+		filterSet = q.FilterSet
 	}
 
 	// Fast empty FilterSet short-circuit while preserving live-vector cap enforcement.
-	if q.FilterSet != nil && q.FilterSet.Popcount() == 0 {
+	if filterSet != nil && filterSet.Popcount() == 0 {
 		if totalRawVectors > maxLive {
 			if err := checkLiveVectorCapGuarded(stack, maxLive, scratch); err != nil {
 				return nil, err
 			}
 		}
-		return scratch.out, nil
+		if scratch != nil {
+			scratch.out = scratch.out[:0]
+			return scratch.out, nil
+		}
+		return nil, nil
 	}
+
+	// Clamp top-K heap capacity to min(TopK, totalRawVectors, maxLive, popcount)
+	// so large TopK values (including math.MaxInt) never panic or OOM.
+	effTopK := clampSearchTopK(q.TopK, totalRawVectors, maxLive, filterSet)
+
+	if scratch == nil {
+		scratch = &SearchScratch{}
+	}
+	scratch.ensureTopK(effTopK)
+	defer scratch.resetTransient()
 
 	// Prepare query representation in scratch buffers (0 allocs on warm scratch).
 	scratch.pq = preparedQuery{
@@ -178,8 +218,15 @@ func SearchInto(stack *delta.DeltaStack, q *Query, scratch *SearchScratch) ([]De
 	}
 
 	// Execute all mmap-backed DeltaStack reads under DeltaStack.WithFaultGuard.
+	// When totalRawVectors > maxLive, count live vectors cheaply first so
+	// over-cap stacks fail fast without paying for a full vector scan.
 	if err := stack.WithFaultGuard(func() error {
-		return scanStackGuarded(stack, q, quantKind, maxLive, scratch)
+		if totalRawVectors > maxLive {
+			if _, err := countLiveVectorsGuarded(stack, maxLive); err != nil {
+				return err
+			}
+		}
+		return scanStackGuarded(stack, q, filterSet, vecDim, quantKind, effTopK, maxLive, scratch)
 	}); err != nil {
 		scratch.out = scratch.out[:0]
 		return nil, err
@@ -201,6 +248,25 @@ func SearchInto(stack *delta.DeltaStack, q *Query, scratch *SearchScratch) ([]De
 	scratch.heap = heap
 	scratch.out = out
 	return scratch.out, nil
+}
+
+func clampSearchTopK(topK int, totalRawVectors, maxLive uint64, filterSet OrdinalFilter) int {
+	limit := totalRawVectors
+	if maxLive < limit {
+		limit = maxLive
+	}
+	if filterSet != nil {
+		if pop := filterSet.Popcount(); pop >= 0 && uint64(pop) < limit {
+			limit = uint64(pop)
+		}
+	}
+	if limit > uint64(math.MaxInt) {
+		limit = uint64(math.MaxInt)
+	}
+	if uint64(topK) > limit {
+		return int(limit)
+	}
+	return topK
 }
 
 // LiveVectorCount returns the exact number of live (non-shadowed,
@@ -231,9 +297,18 @@ func checkLiveVectorCapGuarded(stack *delta.DeltaStack, maxLive uint64, scratch 
 		if err != nil {
 			return err
 		}
-		scratch.liveVecs = c
+		if scratch != nil {
+			scratch.liveVecs = c
+		}
 		return nil
 	})
+}
+
+func errClosedOrCorrupt(stack *delta.DeltaStack, msg string) error {
+	if stack == nil || stack.Closed() {
+		return delta.ErrClosed
+	}
+	return fmt.Errorf("%w: %s", delta.ErrCorruptDelta, msg)
 }
 
 func countLiveVectorsGuarded(stack *delta.DeltaStack, maxLive uint64) (uint64, error) {
@@ -242,7 +317,7 @@ func countLiveVectorsGuarded(stack *delta.DeltaStack, maxLive uint64) (uint64, e
 	for segIdx := 0; segIdx < nSegs; segIdx++ {
 		sv, ok := stack.Segment(segIdx)
 		if !ok {
-			return 0, delta.ErrClosed
+			return 0, errClosedOrCorrupt(stack, "segment view unavailable")
 		}
 		vecCount := sv.VectorCount()
 		if vecCount == 0 {
@@ -256,7 +331,7 @@ func countLiveVectorsGuarded(stack *delta.DeltaStack, maxLive uint64) (uint64, e
 				}
 				doc, ok := sv.Doc(localOrd)
 				if !ok {
-					return 0, delta.ErrClosed
+					return 0, errClosedOrCorrupt(stack, "doc lookup out of range")
 				}
 				if doc.VectorIndex < 0 {
 					continue
@@ -270,7 +345,7 @@ func countLiveVectorsGuarded(stack *delta.DeltaStack, maxLive uint64) (uint64, e
 			for vecIdx := uint32(0); vecIdx < vecCount; vecIdx++ {
 				localOrd, ok := sv.VectorOwnerLocalOrd(vecIdx)
 				if !ok {
-					return 0, delta.ErrClosed
+					return 0, errClosedOrCorrupt(stack, "vector owner lookup out of range")
 				}
 				if stack.IsDeltaDocShadowed(segIdx, localOrd) {
 					continue
@@ -288,14 +363,15 @@ func countLiveVectorsGuarded(stack *delta.DeltaStack, maxLive uint64) (uint64, e
 func scanStackGuarded(
 	stack *delta.DeltaStack,
 	q *Query,
+	filterSet OrdinalFilter,
+	vecDim int,
 	quantKind delta.QuantKind,
+	topK int,
 	maxLive uint64,
 	scratch *SearchScratch,
 ) error {
 	pq := &scratch.pq
-	topK := q.TopK
 	higherIsBetter := q.Metric.HigherIsBetter()
-	filterSet := q.FilterSet
 	filterFn := q.Filter
 	heap := scratch.heap[:0]
 	vecBuf := scratch.vecBuf
@@ -305,7 +381,7 @@ func scanStackGuarded(
 	for segIdx := 0; segIdx < nSegs; segIdx++ {
 		sv, ok := stack.Segment(segIdx)
 		if !ok {
-			return delta.ErrClosed
+			return errClosedOrCorrupt(stack, "segment view unavailable")
 		}
 		vecCount := sv.VectorCount()
 		if vecCount == 0 {
@@ -324,7 +400,7 @@ func scanStackGuarded(
 				}
 				doc, ok := sv.Doc(localOrd)
 				if !ok {
-					return delta.ErrClosed
+					return errClosedOrCorrupt(stack, "doc lookup out of range")
 				}
 				if doc.VectorIndex < 0 {
 					continue
@@ -346,15 +422,24 @@ func scanStackGuarded(
 				if quantKind == delta.QuantSQ8 {
 					codes, minVal, scale, ok := sv.VectorSQ8(vecIdx)
 					if !ok {
-						return delta.ErrClosed
+						return errClosedOrCorrupt(stack, "sq8 vector index out of range")
+					}
+					if len(codes) != vecDim {
+						return fmt.Errorf("%w: sq8 code length %d != dim %d", delta.ErrCorruptDelta, len(codes), vecDim)
 					}
 					score = scoreSQ8(pq, codes, minVal, scale)
 				} else {
 					vec, ok := sv.VectorFloat32Into(vecIdx, vecBuf)
 					if !ok {
-						return delta.ErrClosed
+						return errClosedOrCorrupt(stack, "float32 vector index out of range")
+					}
+					if len(vec) != vecDim {
+						return fmt.Errorf("%w: float32 vector length %d != dim %d", delta.ErrCorruptDelta, len(vec), vecDim)
 					}
 					score = scoreFloat32(pq, vec)
+				}
+				if !isFiniteF32(score) {
+					return fmt.Errorf("%w: non-finite score for delta segment %d local ordinal %d", delta.ErrCorruptDelta, segIdx, localOrd)
 				}
 
 				cand := DeltaHit{
@@ -376,7 +461,7 @@ func scanStackGuarded(
 			for vecIdx := uint32(0); vecIdx < vecCount; vecIdx++ {
 				localOrd, ok := sv.VectorOwnerLocalOrd(vecIdx)
 				if !ok {
-					return delta.ErrClosed
+					return errClosedOrCorrupt(stack, "vector owner lookup out of range")
 				}
 				if stack.IsDeltaDocShadowed(segIdx, localOrd) {
 					continue
@@ -388,7 +473,7 @@ func scanStackGuarded(
 				}
 				doc, ok := sv.Doc(localOrd)
 				if !ok {
-					return delta.ErrClosed
+					return errClosedOrCorrupt(stack, "doc lookup out of range")
 				}
 				if filterSet != nil && !filterSet.Has(doc.GlobalOrdinal) {
 					continue
@@ -401,15 +486,24 @@ func scanStackGuarded(
 				if quantKind == delta.QuantSQ8 {
 					codes, minVal, scale, ok := sv.VectorSQ8(vecIdx)
 					if !ok {
-						return delta.ErrClosed
+						return errClosedOrCorrupt(stack, "sq8 vector index out of range")
+					}
+					if len(codes) != vecDim {
+						return fmt.Errorf("%w: sq8 code length %d != dim %d", delta.ErrCorruptDelta, len(codes), vecDim)
 					}
 					score = scoreSQ8(pq, codes, minVal, scale)
 				} else {
 					vec, ok := sv.VectorFloat32Into(vecIdx, vecBuf)
 					if !ok {
-						return delta.ErrClosed
+						return errClosedOrCorrupt(stack, "float32 vector index out of range")
+					}
+					if len(vec) != vecDim {
+						return fmt.Errorf("%w: float32 vector length %d != dim %d", delta.ErrCorruptDelta, len(vec), vecDim)
 					}
 					score = scoreFloat32(pq, vec)
+				}
+				if !isFiniteF32(score) {
+					return fmt.Errorf("%w: non-finite score for delta segment %d local ordinal %d", delta.ErrCorruptDelta, segIdx, localOrd)
 				}
 
 				cand := DeltaHit{

@@ -12,7 +12,13 @@ var (
 	dotF32U8Impl         = dotF32U8Scalar
 	dotAndStatsF32U8Impl = dotAndStatsF32U8Scalar
 	l2SqF32U8Impl        = l2SqF32U8Scalar
+	simdBackendName      = "scalar"
 )
+
+// simdBackend reports the active SQ8 SIMD kernel backend ("neon", "avx2", or "scalar").
+func simdBackend() string {
+	return simdBackendName
+}
 
 func isFiniteF32(v float32) bool {
 	b := math.Float32bits(v)
@@ -30,7 +36,13 @@ func normalizeF32Zero(v float32) float32 {
 	return v
 }
 
+// clampF32Finite clamps +/-Inf overflow from finite float64 arithmetic to
+// +/-math.MaxFloat32 while preserving NaN untouched so the caller's final
+// isFiniteF32 gate fails closed on corrupt non-finite inputs.
 func clampF32Finite(v float64) float32 {
+	if math.IsNaN(v) {
+		return float32(math.NaN())
+	}
 	f := float32(v)
 	if math.IsInf(float64(f), 1) {
 		return math.MaxFloat32
@@ -69,10 +81,11 @@ func dotAndStatsF32U8(q []float32, codes []uint8) (dot float64, sumC, sumC2 uint
 	return dotAndStatsF32U8Impl(q, codes)
 }
 
-// l2SqF32U8 computes sum((q[i] - (minVal + scale*float32(codes[i])))^2) directly
-// against unsigned 8-bit SQ8 codes without an intermediate dequantization
-// buffer and without quadratic cancellation on near-identical vectors.
-// Runs with 0 allocs/op.
+// l2SqF32U8 computes sum((q[i] - v_hat[i])^2) where
+// v_hat[i] = float32(float64(minVal) + float64(scale)*float64(codes[i])),
+// directly against unsigned 8-bit SQ8 codes without an intermediate
+// dequantization buffer and without quadratic cancellation on near-identical
+// vectors. Runs with 0 allocs/op.
 func l2SqF32U8(q []float32, codes []uint8, minVal, scale float32) float64 {
 	return l2SqF32U8Impl(q, codes, minVal, scale)
 }
@@ -134,6 +147,10 @@ func dotAndStatsF32U8Scalar(q []float32, codes []uint8) (dot float64, sumC, sumC
 	return dot, sumC, sumC2
 }
 
+// l2SqF32U8Scalar uses the exact canonical reconstructed coordinate
+// float32(float64(minVal) + float64(scale)*float64(codes[i])) so scalar, SIMD
+// body (FMA), SIMD tail, and ExactF64 all agree on the exact same v_hat[i]
+// (giving L2(v_hat, v_hat) == 0 everywhere).
 func l2SqF32U8Scalar(q []float32, codes []uint8, minVal, scale float32) float64 {
 	n := len(q)
 	if len(codes) < n {
@@ -143,10 +160,14 @@ func l2SqF32U8Scalar(q []float32, codes []uint8, minVal, scale float32) float64 
 	var s0, s1, s2, s3 float64
 	i := 0
 	for ; i+4 <= n; i += 4 {
-		d0 := float64(q[i]) - (m64 + sc64*float64(codes[i]))
-		d1 := float64(q[i+1]) - (m64 + sc64*float64(codes[i+1]))
-		d2 := float64(q[i+2]) - (m64 + sc64*float64(codes[i+2]))
-		d3 := float64(q[i+3]) - (m64 + sc64*float64(codes[i+3]))
+		v0 := float64(float32(m64 + sc64*float64(codes[i])))
+		v1 := float64(float32(m64 + sc64*float64(codes[i+1])))
+		v2 := float64(float32(m64 + sc64*float64(codes[i+2])))
+		v3 := float64(float32(m64 + sc64*float64(codes[i+3])))
+		d0 := float64(q[i]) - v0
+		d1 := float64(q[i+1]) - v1
+		d2 := float64(q[i+2]) - v2
+		d3 := float64(q[i+3]) - v3
 		s0 += d0 * d0
 		s1 += d1 * d1
 		s2 += d2 * d2
@@ -154,7 +175,8 @@ func l2SqF32U8Scalar(q []float32, codes []uint8, minVal, scale float32) float64 
 	}
 	sum := (s0 + s1) + (s2 + s3)
 	for ; i < n; i++ {
-		d := float64(q[i]) - (m64 + sc64*float64(codes[i]))
+		v := float64(float32(m64 + sc64*float64(codes[i])))
+		d := float64(q[i]) - v
 		sum += d * d
 	}
 	return sum
@@ -165,7 +187,12 @@ func l2SqF32U8Scalar(q []float32, codes []uint8, minVal, scale float32) float64 
 func dotF32ExactF64(a, b []float32) float64 {
 	var sum float64
 	for i := range a {
-		sum += float64(a[i]) * float64(b[i])
+		fa := float64(a[i])
+		fb := float64(b[i])
+		if !isFiniteF64(fa) || !isFiniteF64(fb) {
+			return math.NaN()
+		}
+		sum += fa * fb
 	}
 	return sum
 }
@@ -173,7 +200,12 @@ func dotF32ExactF64(a, b []float32) float64 {
 func l2SqF32ExactF64(a, b []float32) float64 {
 	var sum float64
 	for i := range a {
-		d := float64(a[i]) - float64(b[i])
+		fa := float64(a[i])
+		fb := float64(b[i])
+		if !isFiniteF64(fa) || !isFiniteF64(fb) {
+			return math.NaN()
+		}
+		d := fa - fb
 		sum += d * d
 	}
 	return sum
@@ -183,13 +215,22 @@ func cosineF32ExactF64(qNorm, v []float32, qNormNormSq float64) (cos float64, ze
 	var dot, nb float64
 	for i := range qNorm {
 		fv := float64(v[i])
+		if !isFiniteF64(fv) {
+			return math.NaN(), false
+		}
 		dot += float64(qNorm[i]) * fv
 		nb += fv * fv
+	}
+	if math.IsNaN(dot) || math.IsNaN(nb) {
+		return math.NaN(), false
 	}
 	if nb <= 0 {
 		return 0, true
 	}
 	c := dot / math.Sqrt(qNormNormSq*nb)
+	if !isFiniteF64(c) {
+		return math.NaN(), false
+	}
 	if c > 1 {
 		c = 1
 	} else if c < -1 {
@@ -199,20 +240,32 @@ func cosineF32ExactF64(qNorm, v []float32, qNormNormSq float64) (cos float64, ze
 }
 
 func dotF32U8ExactF64(q []float32, codes []uint8, minVal, scale float32) float64 {
+	if !isFiniteF32(minVal) || !isFiniteF32(scale) || scale < 0 {
+		return math.NaN()
+	}
 	m64, s64 := float64(minVal), float64(scale)
 	var sum float64
 	for i := range q {
 		v := float64(float32(m64 + s64*float64(codes[i])))
+		if !isFiniteF64(v) {
+			return math.NaN()
+		}
 		sum += float64(q[i]) * v
 	}
 	return sum
 }
 
 func l2SqF32U8ExactF64(q []float32, codes []uint8, minVal, scale float32) float64 {
+	if !isFiniteF32(minVal) || !isFiniteF32(scale) || scale < 0 {
+		return math.NaN()
+	}
 	m64, s64 := float64(minVal), float64(scale)
 	var sum float64
 	for i := range q {
 		v := float64(float32(m64 + s64*float64(codes[i])))
+		if !isFiniteF64(v) {
+			return math.NaN()
+		}
 		d := float64(q[i]) - v
 		sum += d * d
 	}
@@ -220,17 +273,29 @@ func l2SqF32U8ExactF64(q []float32, codes []uint8, minVal, scale float32) float6
 }
 
 func cosineF32U8ExactF64(qNorm []float32, codes []uint8, minVal, scale float32, qNormNormSq float64) (cos float64, zeroVec bool) {
+	if !isFiniteF32(minVal) || !isFiniteF32(scale) || scale < 0 {
+		return math.NaN(), false
+	}
 	m64, s64 := float64(minVal), float64(scale)
 	var dot, nb float64
 	for i := range qNorm {
 		v := float64(float32(m64 + s64*float64(codes[i])))
+		if !isFiniteF64(v) {
+			return math.NaN(), false
+		}
 		dot += float64(qNorm[i]) * v
 		nb += v * v
+	}
+	if math.IsNaN(dot) || math.IsNaN(nb) {
+		return math.NaN(), false
 	}
 	if nb <= 0 {
 		return 0, true
 	}
 	c := dot / math.Sqrt(qNormNormSq*nb)
+	if !isFiniteF64(c) {
+		return math.NaN(), false
+	}
 	if c > 1 {
 		c = 1
 	} else if c < -1 {
@@ -242,45 +307,46 @@ func cosineF32U8ExactF64(qNorm []float32, codes []uint8, minVal, scale float32, 
 // --- Unified float32 and SQ8 scoring dispatchers -----------------------------
 
 // scoreFloat32 scores a decoded float32 delta vector against pq, reusing
-// VibeDB's internal/hnsw SIMD float32 distance kernels with overflow-safe
-// float64 fallback so non-finite scores can never enter the top-K heap.
+// VibeDB's internal/hnsw SIMD float32 distance kernels with symmetric
+// overflow/underflow float64 fallback. Any corrupt non-finite stored vector
+// yields NaN so the caller's final isFiniteF32 gate fails closed.
 func scoreFloat32(pq *preparedQuery, v []float32) float32 {
 	switch pq.metric {
-	case MetricCosine:
-		d := hnsw.CosineF32(pq.qNorm, v)
-		if !isFiniteF32(d) {
-			cos, zeroVec := cosineF32ExactF64(pq.qNorm, v, pq.qNormNormSq)
+	case MetricCosine, MetricCosineSimilarity:
+		dot := hnsw.DotF32(pq.qNorm, v)
+		nb := hnsw.NormSqF32(v)
+		var cos float64
+		var zeroVec bool
+		if !isFiniteF32(dot) || !isFiniteF32(nb) || (nb == 0 && !isAllZeroF32(v)) {
+			cos, zeroVec = cosineF32ExactF64(pq.qNorm, v, pq.qNormNormSq)
+		} else if nb <= 0 {
+			zeroVec = true
+		} else {
+			cos = float64(dot) / math.Sqrt(pq.qNormNormSq*float64(nb))
+			if cos > 1 {
+				cos = 1
+			} else if cos < -1 {
+				cos = -1
+			}
+		}
+		if math.IsNaN(cos) {
+			return float32(math.NaN())
+		}
+		if pq.metric == MetricCosine {
 			if zeroVec {
 				return 1
 			}
-			d = float32(1.0 - cos)
-		}
-		if d < 0 {
-			return 0
-		}
-		if d > 2 {
-			return 2
-		}
-		return normalizeF32Zero(d)
-
-	case MetricCosineSimilarity:
-		dot := hnsw.DotF32(pq.qNorm, v)
-		nb := hnsw.NormSqF32(v)
-		if !isFiniteF32(dot) || !isFiniteF32(nb) || (nb == 0 && !isAllZeroF32(v)) {
-			cos, zeroVec := cosineF32ExactF64(pq.qNorm, v, pq.qNormNormSq)
-			if zeroVec {
+			d := float32(1.0 - cos)
+			if d < 0 {
 				return 0
 			}
-			return normalizeF32Zero(float32(cos))
+			if d > 2 {
+				return 2
+			}
+			return normalizeF32Zero(d)
 		}
-		if nb <= 0 {
+		if zeroVec {
 			return 0
-		}
-		cos := float64(dot) / math.Sqrt(pq.qNormNormSq*float64(nb))
-		if cos > 1 {
-			cos = 1
-		} else if cos < -1 {
-			cos = -1
 		}
 		return normalizeF32Zero(float32(cos))
 
@@ -288,6 +354,9 @@ func scoreFloat32(pq *preparedQuery, v []float32) float32 {
 		l2Sq := hnsw.L2SqF32(pq.raw, v)
 		if !isFiniteF32(l2Sq) {
 			l2Sq64 := l2SqF32ExactF64(pq.raw, v)
+			if math.IsNaN(l2Sq64) {
+				return float32(math.NaN())
+			}
 			if l2Sq64 <= 0 {
 				return 0
 			}
@@ -301,19 +370,27 @@ func scoreFloat32(pq *preparedQuery, v []float32) float32 {
 	case MetricInnerProduct:
 		dot := hnsw.DotF32(pq.raw, v)
 		if !isFiniteF32(dot) {
-			return clampF32Finite(-dotF32ExactF64(pq.raw, v))
+			exact := dotF32ExactF64(pq.raw, v)
+			if math.IsNaN(exact) {
+				return float32(math.NaN())
+			}
+			return clampF32Finite(-exact)
 		}
 		return normalizeF32Zero(-dot)
 
 	case MetricDot:
 		dot := hnsw.DotF32(pq.raw, v)
 		if !isFiniteF32(dot) {
-			return clampF32Finite(dotF32ExactF64(pq.raw, v))
+			exact := dotF32ExactF64(pq.raw, v)
+			if math.IsNaN(exact) {
+				return float32(math.NaN())
+			}
+			return clampF32Finite(exact)
 		}
 		return normalizeF32Zero(dot)
 
 	default:
-		return 0
+		return float32(math.NaN())
 	}
 }
 
@@ -329,7 +406,12 @@ func isAllZeroF32(v []float32) bool {
 // scoreSQ8 scores an unsigned 8-bit affine quantized delta vector
 // v_hat[j] = float32(float64(minVal) + float64(scale)*float64(codes[j]))
 // directly from zero-copy mmap bytes without dequantizing into a float32 slab.
+// Any corrupt non-finite metadata yields NaN so the caller's final isFiniteF32
+// gate fails closed.
 func scoreSQ8(pq *preparedQuery, codes []uint8, minVal, scale float32) float32 {
+	if !isFiniteF32(minVal) || !isFiniteF32(scale) || scale < 0 {
+		return float32(math.NaN())
+	}
 	dim := len(codes)
 	m64 := float64(minVal)
 	s64 := float64(scale)
@@ -354,13 +436,16 @@ func scoreSQ8(pq *preparedQuery, codes []uint8, minVal, scale float32) float32 {
 		} else {
 			p, sumC, sumC2 := dotAndStatsF32U8(pq.qNorm, codes)
 			d64 := float64(dim)
-			dot := m64*pq.sumQNorm + s64*p
+			t1 := m64 * pq.sumQNorm
+			t2 := s64 * p
+			dot := t1 + t2
+			dotScale := math.Abs(t1) + math.Abs(t2)
 			normSq := d64*m64*m64 + 2.0*m64*s64*float64(sumC) + s64*s64*float64(sumC2)
 			energy := d64*m64*m64 + s64*s64*float64(sumC2)
-			if !isFiniteF64(dot) || !isFiniteF64(normSq) || normSq <= 1e-6*energy {
+			if !isFiniteF64(dot) || !isFiniteF64(normSq) ||
+				normSq <= 1e-6*energy ||
+				(dotScale > 0 && math.Abs(dot) <= 1e-4*dotScale) {
 				cos, zeroVec = cosineF32U8ExactF64(pq.qNorm, codes, minVal, scale, pq.qNormNormSq)
-			} else if normSq <= 0 {
-				zeroVec = true
 			} else {
 				cos = dot / math.Sqrt(pq.qNormNormSq*normSq)
 				if cos > 1 {
@@ -369,6 +454,9 @@ func scoreSQ8(pq *preparedQuery, codes []uint8, minVal, scale float32) float32 {
 					cos = -1
 				}
 			}
+		}
+		if math.IsNaN(cos) {
+			return float32(math.NaN())
 		}
 		if pq.metric == MetricCosine {
 			if zeroVec {
@@ -392,39 +480,38 @@ func scoreSQ8(pq *preparedQuery, codes []uint8, minVal, scale float32) float32 {
 		l2Sq := l2SqF32U8(pq.raw, codes, minVal, scale)
 		if !isFiniteF64(l2Sq) {
 			l2Sq = l2SqF32U8ExactF64(pq.raw, codes, minVal, scale)
+			if math.IsNaN(l2Sq) {
+				return float32(math.NaN())
+			}
 		}
 		if l2Sq <= 0 {
 			return 0
 		}
 		return clampF32Finite(math.Sqrt(l2Sq))
 
-	case MetricInnerProduct:
+	case MetricInnerProduct, MetricDot:
 		var dot float64
 		if scale == 0 {
 			dot = m64 * pq.sumQ
 		} else {
 			p := dotF32U8(pq.raw, codes)
-			dot = m64*pq.sumQ + s64*p
-			if !isFiniteF64(dot) {
+			t1 := m64 * pq.sumQ
+			t2 := s64 * p
+			dot = t1 + t2
+			dotScale := math.Abs(t1) + math.Abs(t2)
+			if !isFiniteF64(dot) || (dotScale > 0 && math.Abs(dot) <= 1e-4*dotScale) {
 				dot = dotF32U8ExactF64(pq.raw, codes, minVal, scale)
+				if math.IsNaN(dot) {
+					return float32(math.NaN())
+				}
 			}
 		}
-		return clampF32Finite(-dot)
-
-	case MetricDot:
-		var dot float64
-		if scale == 0 {
-			dot = m64 * pq.sumQ
-		} else {
-			p := dotF32U8(pq.raw, codes)
-			dot = m64*pq.sumQ + s64*p
-			if !isFiniteF64(dot) {
-				dot = dotF32U8ExactF64(pq.raw, codes, minVal, scale)
-			}
+		if pq.metric == MetricInnerProduct {
+			return clampF32Finite(-dot)
 		}
 		return clampF32Finite(dot)
 
 	default:
-		return 0
+		return float32(math.NaN())
 	}
 }

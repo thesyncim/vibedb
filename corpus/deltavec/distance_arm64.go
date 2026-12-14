@@ -4,10 +4,13 @@ package deltavec
 
 import "simd/archsimd"
 
+const neonBlockSize = 4096
+
 func init() {
 	dotF32U8Impl = dotF32U8NEON
 	dotAndStatsF32U8Impl = dotAndStatsF32U8NEON
 	l2SqF32U8Impl = l2SqF32U8NEON
+	simdBackendName = "neon"
 }
 
 func sumF32x4ToF64(v archsimd.Float32x4) float64 {
@@ -23,29 +26,37 @@ func dotF32U8NEON(q []float32, codes []uint8) float64 {
 	if n < 16 {
 		return dotF32U8Scalar(q, codes)
 	}
-	acc0 := archsimd.BroadcastFloat32x4(0)
-	acc1 := archsimd.BroadcastFloat32x4(0)
-	acc2 := archsimd.BroadcastFloat32x4(0)
-	acc3 := archsimd.BroadcastFloat32x4(0)
-	i := 0
-	for ; i+16 <= n; i += 16 {
-		vb := archsimd.LoadUint8x16(codes[i : i+16])
-		lo16 := vb.ExtendLo8ToUint16()
-		hi16 := vb.HiToLo().ExtendLo8ToUint16()
+	var sum float64
+	for off := 0; off < n; {
+		end := off + neonBlockSize
+		if end > n {
+			end = n
+		}
+		acc0 := archsimd.BroadcastFloat32x4(0)
+		acc1 := archsimd.BroadcastFloat32x4(0)
+		acc2 := archsimd.BroadcastFloat32x4(0)
+		acc3 := archsimd.BroadcastFloat32x4(0)
+		i := off
+		for ; i+16 <= end; i += 16 {
+			vb := archsimd.LoadUint8x16(codes[i : i+16])
+			lo16 := vb.ExtendLo8ToUint16()
+			hi16 := vb.HiToLo().ExtendLo8ToUint16()
 
-		f0 := lo16.ExtendLo4ToUint32().ConvertToFloat32()
-		f1 := lo16.HiToLo().ExtendLo4ToUint32().ConvertToFloat32()
-		f2 := hi16.ExtendLo4ToUint32().ConvertToFloat32()
-		f3 := hi16.HiToLo().ExtendLo4ToUint32().ConvertToFloat32()
+			f0 := lo16.ExtendLo4ToUint32().ConvertToFloat32()
+			f1 := lo16.HiToLo().ExtendLo4ToUint32().ConvertToFloat32()
+			f2 := hi16.ExtendLo4ToUint32().ConvertToFloat32()
+			f3 := hi16.HiToLo().ExtendLo4ToUint32().ConvertToFloat32()
 
-		acc0 = archsimd.LoadFloat32x4(q[i:i+4]).MulAdd(f0, acc0)
-		acc1 = archsimd.LoadFloat32x4(q[i+4:i+8]).MulAdd(f1, acc1)
-		acc2 = archsimd.LoadFloat32x4(q[i+8:i+12]).MulAdd(f2, acc2)
-		acc3 = archsimd.LoadFloat32x4(q[i+12:i+16]).MulAdd(f3, acc3)
-	}
-	sum := sumF32x4ToF64(acc0.Add(acc1).Add(acc2.Add(acc3)))
-	for ; i < n; i++ {
-		sum += float64(q[i]) * float64(codes[i])
+			acc0 = archsimd.LoadFloat32x4(q[i:i+4]).MulAdd(f0, acc0)
+			acc1 = archsimd.LoadFloat32x4(q[i+4:i+8]).MulAdd(f1, acc1)
+			acc2 = archsimd.LoadFloat32x4(q[i+8:i+12]).MulAdd(f2, acc2)
+			acc3 = archsimd.LoadFloat32x4(q[i+12:i+16]).MulAdd(f3, acc3)
+		}
+		sum += sumF32x4ToF64(acc0.Add(acc1).Add(acc2.Add(acc3)))
+		for ; i < end; i++ {
+			sum += float64(q[i]) * float64(codes[i])
+		}
+		off = end
 	}
 	return sum
 }
@@ -62,9 +73,8 @@ func dotAndStatsF32U8NEON(q []float32, codes []uint8) (dot float64, sumC, sumC2 
 	// Process in blocks of at most 4096 elements so both float32 FMA lanes
 	// (max 256 terms/lane) and uint32 horizontal sums stay tightly accurate and
 	// overflow-free for any slice length.
-	const blockSize = 4096
 	for off := 0; off < n; {
-		end := off + blockSize
+		end := off + neonBlockSize
 		if end > n {
 			end = n
 		}
@@ -138,36 +148,45 @@ func l2SqF32U8NEON(q []float32, codes []uint8, minVal, scale float32) float64 {
 	}
 	vMin := archsimd.BroadcastFloat32x4(minVal)
 	vScale := archsimd.BroadcastFloat32x4(scale)
-	acc0 := archsimd.BroadcastFloat32x4(0)
-	acc1 := archsimd.BroadcastFloat32x4(0)
-	acc2 := archsimd.BroadcastFloat32x4(0)
-	acc3 := archsimd.BroadcastFloat32x4(0)
-	i := 0
-	for ; i+16 <= n; i += 16 {
-		vb := archsimd.LoadUint8x16(codes[i : i+16])
-		lo16 := vb.ExtendLo8ToUint16()
-		hi16 := vb.HiToLo().ExtendLo8ToUint16()
-
-		r0 := lo16.ExtendLo4ToUint32().ConvertToFloat32().MulAdd(vScale, vMin)
-		r1 := lo16.HiToLo().ExtendLo4ToUint32().ConvertToFloat32().MulAdd(vScale, vMin)
-		r2 := hi16.ExtendLo4ToUint32().ConvertToFloat32().MulAdd(vScale, vMin)
-		r3 := hi16.HiToLo().ExtendLo4ToUint32().ConvertToFloat32().MulAdd(vScale, vMin)
-
-		d0 := archsimd.LoadFloat32x4(q[i : i+4]).Sub(r0)
-		d1 := archsimd.LoadFloat32x4(q[i+4 : i+8]).Sub(r1)
-		d2 := archsimd.LoadFloat32x4(q[i+8 : i+12]).Sub(r2)
-		d3 := archsimd.LoadFloat32x4(q[i+12 : i+16]).Sub(r3)
-
-		acc0 = d0.MulAdd(d0, acc0)
-		acc1 = d1.MulAdd(d1, acc1)
-		acc2 = d2.MulAdd(d2, acc2)
-		acc3 = d3.MulAdd(d3, acc3)
-	}
-	sum := sumF32x4ToF64(acc0.Add(acc1).Add(acc2.Add(acc3)))
 	m64, s64 := float64(minVal), float64(scale)
-	for ; i < n; i++ {
-		d := float64(q[i]) - (m64 + s64*float64(codes[i]))
-		sum += d * d
+	var sum float64
+	for off := 0; off < n; {
+		end := off + neonBlockSize
+		if end > n {
+			end = n
+		}
+		acc0 := archsimd.BroadcastFloat32x4(0)
+		acc1 := archsimd.BroadcastFloat32x4(0)
+		acc2 := archsimd.BroadcastFloat32x4(0)
+		acc3 := archsimd.BroadcastFloat32x4(0)
+		i := off
+		for ; i+16 <= end; i += 16 {
+			vb := archsimd.LoadUint8x16(codes[i : i+16])
+			lo16 := vb.ExtendLo8ToUint16()
+			hi16 := vb.HiToLo().ExtendLo8ToUint16()
+
+			r0 := lo16.ExtendLo4ToUint32().ConvertToFloat32().MulAdd(vScale, vMin)
+			r1 := lo16.HiToLo().ExtendLo4ToUint32().ConvertToFloat32().MulAdd(vScale, vMin)
+			r2 := hi16.ExtendLo4ToUint32().ConvertToFloat32().MulAdd(vScale, vMin)
+			r3 := hi16.HiToLo().ExtendLo4ToUint32().ConvertToFloat32().MulAdd(vScale, vMin)
+
+			d0 := archsimd.LoadFloat32x4(q[i : i+4]).Sub(r0)
+			d1 := archsimd.LoadFloat32x4(q[i+4 : i+8]).Sub(r1)
+			d2 := archsimd.LoadFloat32x4(q[i+8 : i+12]).Sub(r2)
+			d3 := archsimd.LoadFloat32x4(q[i+12 : i+16]).Sub(r3)
+
+			acc0 = d0.MulAdd(d0, acc0)
+			acc1 = d1.MulAdd(d1, acc1)
+			acc2 = d2.MulAdd(d2, acc2)
+			acc3 = d3.MulAdd(d3, acc3)
+		}
+		sum += sumF32x4ToF64(acc0.Add(acc1).Add(acc2.Add(acc3)))
+		for ; i < end; i++ {
+			v := float64(float32(m64 + s64*float64(codes[i])))
+			d := float64(q[i]) - v
+			sum += d * d
+		}
+		off = end
 	}
 	return sum
 }

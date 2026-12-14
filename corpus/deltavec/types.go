@@ -80,8 +80,13 @@ func (m Metric) isCosine() bool {
 //
 // Both *corpus.FilterSet and *internal/filterset.FilterSet satisfy
 // OrdinalFilter directly with zero wrapper allocations. A nil OrdinalFilter
-// accepts all live delta documents; a non-nil OrdinalFilter with
-// Popcount() == 0 matches zero documents and short-circuits scoring.
+// (including a typed-nil pointer wrapped in the interface) accepts all live
+// delta documents; a non-nil OrdinalFilter with Popcount() == 0 matches zero
+// documents and short-circuits scoring.
+//
+// Execution contract: Has is invoked inside DeltaStack.WithFaultGuard; callers
+// must not call Close synchronously on the queried DeltaStack inside Has.
+// Ordinary Go panics and out-of-region faults inside Has re-panic untouched.
 type OrdinalFilter interface {
 	Has(ord uint32) bool
 	Popcount() int
@@ -89,6 +94,10 @@ type OrdinalFilter interface {
 
 // FilterFunc restricts delta vector search to matching live delta documents
 // before any vector decode or distance computation runs.
+//
+// Execution contract: FilterFunc is invoked inside DeltaStack.WithFaultGuard;
+// callers must not call Close synchronously on the queried DeltaStack inside
+// the callback. Ordinary Go panics and out-of-region faults re-panic untouched.
 type FilterFunc func(globalOrd uint32, extID uint64) bool
 
 // Query configures one exact flat vector search over a delta.DeltaStack.
@@ -98,6 +107,8 @@ type Query struct {
 	Vector []float32
 
 	// TopK is the maximum number of ranked DeltaHits returned (required, >= 1).
+	// Values larger than the live vector count are clamped automatically without
+	// allocating unbounded scratch capacity.
 	TopK int
 
 	// Metric selects the distance or similarity function and sort polarity
@@ -120,6 +131,10 @@ type Query struct {
 }
 
 // DeltaHit is one live vector match returned by scanning a delta.DeltaStack.
+//
+// Per the VDELTA01 contract, every document stored in a delta segment carries a
+// unique 64-bit ExternalID (including ExternalID == 0, which is a valid unique
+// document key and may appear at most once per segment).
 type DeltaHit struct {
 	GlobalOrdinal uint32
 	ExternalID    uint64

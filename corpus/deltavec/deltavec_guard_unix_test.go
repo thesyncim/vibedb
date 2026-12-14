@@ -195,12 +195,21 @@ func TestSearchProtNoneGuardPagesNoOverreadAndFaultRecovery(t *testing.T) {
 	_, err = SearchInto(st, &Query{Vector: qVec, TopK: 10, Metric: MetricDot}, sc)
 	checkErrFault("seg1-SearchInto-Dot", err)
 
-	// Revoke seg0 -> SearchInto returns delta.ErrFault.
+	// Revoke seg0 -> SearchInto returns delta.ErrFault; MergeBaseAndDeltaTopKInto
+	// runs inside DeltaStack.WithFaultGuard without SIGBUS or pin leaks.
 	if err := unix.Mprotect(gm0.fullBuf[gm0.bodyStart:gm0.bodyEnd], unix.PROT_NONE); err != nil {
 		t.Fatalf("Mprotect seg0: %v", err)
 	}
 	_, err = SearchInto(st, &Query{Vector: qVec, TopK: 10, Metric: MetricInnerProduct}, sc)
 	checkErrFault("seg0-SearchInto-IP", err)
+
+	baseHits := []BaseHit{{BaseOrdinal: 1, ExternalID: 999, Score: 0.25}}
+	deltaHits := []DeltaHit{{GlobalOrdinal: 3000, ExternalID: 300, Score: 0.10, DeltaIndex: 2, LocalOrdinal: 0, DeltaSeq: 3, HasLocation: true}}
+	if merged, mErr := MergeBaseAndDeltaTopKInto(st, baseHits, deltaHits, MetricCosine, 5, sc); mErr != nil && !errors.Is(mErr, delta.ErrFault) {
+		t.Fatalf("MergeBaseAndDeltaTopKInto on PROT_NONE stack returned unexpected error: %v", mErr)
+	} else if mErr == nil && len(merged) != 2 {
+		t.Fatalf("MergeBaseAndDeltaTopKInto on PROT_NONE stack returned %d hits, want 2", len(merged))
+	}
 
 	// Zero pin leaks across all nested fault guards: Close completes promptly.
 	assertStackCloseDoesNotHang(t, st)
@@ -310,6 +319,19 @@ func TestSearchTruncatedMmapFileFaultRecovery(t *testing.T) {
 	if _, err := SearchInto(st, &Query{Vector: qVec, TopK: 5, Metric: MetricCosine}, sc); !errors.Is(err, delta.ErrFault) {
 		assertStackCloseDoesNotHang(t, st)
 		t.Fatalf("truncated mmap SearchInto err = %v, want delta.ErrFault", err)
+	}
+	// MergeBaseAndDeltaTopKInto runs inside DeltaStack.WithFaultGuard against the
+	// truncated mapping without crashing (SIGBUS) or leaking pins.
+	if _, mErr := MergeBaseAndDeltaTopKInto(
+		st,
+		[]BaseHit{{BaseOrdinal: 0, ExternalID: 500, Score: 0.5}},
+		[]DeltaHit{{GlobalOrdinal: 10, ExternalID: 1, Score: 0.1, DeltaIndex: 0, LocalOrdinal: 0, DeltaSeq: 1, HasLocation: true}},
+		MetricCosine,
+		5,
+		sc,
+	); mErr != nil && !errors.Is(mErr, delta.ErrFault) {
+		assertStackCloseDoesNotHang(t, st)
+		t.Fatalf("truncated mmap MergeBaseAndDeltaTopKInto err = %v", mErr)
 	}
 	assertStackCloseDoesNotHang(t, st)
 }
