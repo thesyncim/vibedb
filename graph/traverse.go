@@ -473,8 +473,10 @@ func (s *SignedScratch) Prepare(expectedNodes int) {
 // ShortestPathScratch holds reusable epoch-stamped working memory for
 // ShortestPathInto: per-node labels for both search directions, BFS queues,
 // Dijkstra heaps, and a path buffer. Labels are epoch-stamped, so a query
-// never clears per-node state. A non-nil weight callback is passed through a
-// method value cached on the scratch, so weighted queries allocate no closure.
+// never clears per-node state. Heap and buffer capacity grows to the largest
+// query's high-water mark and is reused, after which queries allocate 0 B/op.
+// A non-nil weight callback is passed through a method value cached on the
+// scratch, so weighted queries allocate no closure.
 //
 // A scratch is per-goroutine working memory: never share one between
 // concurrent calls.
@@ -485,8 +487,9 @@ type ShortestPathScratch struct {
 	weightBridge func(vgraph.CSREdge) uint64
 }
 
-// Prepare pre-sizes scratch buffers for graphs up to nodeCount nodes so the
-// first query on such a graph already runs without allocating.
+// Prepare pre-sizes the per-node arrays for graphs up to nodeCount nodes and
+// caches the weight bridge; heaps, edge and path buffers then grow to the
+// largest query's high-water mark and are reused (see Analyzer).
 func (s *ShortestPathScratch) Prepare(nodeCount uint32) {
 	s.inner.Prepare(nodeCount)
 	if cap(s.pathBuf) < 64 {
@@ -736,8 +739,9 @@ func (r *VGraphReader) TraverseTypedInto(
 
 // ShortestPathInto appends a deterministic minimum-cost path from src to dst
 // on r; see Analyzer.ShortestPathInto for the cost model and tie-break rule.
-// With a prepared or reused scratch and a path slice with spare capacity it
-// allocates 0 B/op, including when weight is non-nil.
+// Once scratch has reached the high-water mark of the queries it serves and
+// path has spare capacity, it allocates 0 B/op, including when weight is
+// non-nil.
 func (r *VGraphReader) ShortestPathInto(
 	src, dst NodeID,
 	dir Direction,

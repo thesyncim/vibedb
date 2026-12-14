@@ -835,3 +835,146 @@ func defaultVGraphHashSeed(t *testing.T) uint64 {
 	defer r.Close()
 	return r.HashSeed()
 }
+
+// TestMemoryReaderSealCarriesFullContent seals a MemoryReader that uses every
+// builder feature (payload-width edges, spans referenced by edges and
+// hyperedges, hyperedges, cold records, doc spans, a hash seed, a nested tree)
+// and requires the sealed image to equal a VGraphReader built by the same calls.
+func TestMemoryReaderSealCarriesFullContent(t *testing.T) {
+	type builder interface {
+		SetHashSeed(uint64) error
+		SetEdgePayloadWidth(EdgeType, uint8) error
+		AddNode(NodeMeta) (NodeID, error)
+		SetColdRecord(NodeID, []byte) error
+		AddSpan(Span) (SpanID, error)
+		AddEdgeWithPayload(NodeID, Edge, []byte) error
+		AddHyper(HyperTuple) error
+		SetDocSpans([]uint32) error
+	}
+	populate := func(b builder) {
+		t.Helper()
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		must(b.SetHashSeed(0xabcdef))
+		must(b.SetEdgePayloadWidth(2, 4))
+		must(b.SetDocSpans([]uint32{10, 11, 12, 13, 14}))
+		trees := []TreeLink{
+			{Parent: InvalidNodeID, SubtreeEnd: 3, DocSpanStart: 0, DocSpanCount: 4},
+			{Parent: 0, SubtreeEnd: 2, DocSpanStart: 1, DocSpanCount: 2},
+			{Parent: 1, SubtreeEnd: 2},
+			{Parent: 0, SubtreeEnd: 3, DocSpanStart: 3, DocSpanCount: 1},
+			{Parent: InvalidNodeID, SubtreeEnd: 4},
+		}
+		for i, tr := range trees {
+			_, err := b.AddNode(NodeMeta{KeyHash: uint64(100 + i), Kind: NodeKind(i), FromDay: Day(i * 3), ToDay: UnknownDay, Tree: tr})
+			must(err)
+		}
+		must(b.SetColdRecord(1, []byte("cold-1")))
+		must(b.SetColdRecord(4, []byte("cold-4")))
+		s0, err := b.AddSpan(Span{DocOrd: 1, StartByte: 0, EndByte: 9})
+		must(err)
+		s1, err := b.AddSpan(Span{DocOrd: 2, StartByte: 4, EndByte: 4})
+		must(err)
+		edges := []struct {
+			src     NodeID
+			e       Edge
+			payload []byte
+		}{
+			{0, Edge{Target: 1, Span: s0, Type: 1, Confidence: 9}, nil},
+			{1, Edge{Target: 2, Span: InvalidSpanID, Type: 2, Confidence: 200}, []byte{1, 2, 3, 4}},
+			{2, Edge{Target: 0, Span: s1, Type: 2, Confidence: 50}, []byte{5, 6, 7, 8}},
+			{2, Edge{Target: 3, Span: InvalidSpanID, Type: 1}, nil},
+			{3, Edge{Target: 3, Span: InvalidSpanID, Type: 3}, nil},
+			{4, Edge{Target: 0, Span: s0, Type: 2, FromDay: -4}, []byte{9, 9, 9, 9}},
+		}
+		for _, ed := range edges {
+			must(b.AddEdgeWithPayload(ed.src, ed.e, ed.payload))
+		}
+		must(b.AddHyper(HyperTuple{Context: 0, Subject: 1, Object: 2, Span: s1}))
+		must(b.AddHyper(HyperTuple{Context: 3, Subject: 4, Object: 0, Span: InvalidSpanID}))
+	}
+	mb := NewMemoryBuilder(9)
+	populate(mb)
+	mr, err := mb.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mr.Close()
+	vb := NewVGraphBuilder(9)
+	populate(vb)
+	raw, err := vb.SealBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vr, err := OpenVGraphBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vr.Close()
+
+	var cs ComponentScratch
+	gotM, gotO := mr.StronglyConnectedComponentsInto(EdgeFilter{}, &cs, nil, nil)
+	if mr.sealErr != nil || mr.sealed == nil {
+		t.Fatalf("seal failed: %v", mr.sealErr)
+	}
+	wantM, wantO := vr.StronglyConnectedComponentsInto(EdgeFilter{}, &cs, nil, nil)
+	if !slices.Equal(gotM, wantM) || !slices.Equal(gotO, wantO) {
+		t.Fatalf("SCC: memory (%v, %v), sealed (%v, %v)", gotM, gotO, wantM, wantO)
+	}
+	sealed := mr.sealed
+	if sealed.HashSeed() != vr.HashSeed() || sealed.Generation() != vr.Generation() ||
+		sealed.NodeCount() != vr.NodeCount() || sealed.EdgeCount() != vr.EdgeCount() {
+		t.Fatal("sealed image header differs from the VGraphReader")
+	}
+	type payloadEdge struct {
+		E Edge
+		P string
+	}
+	collect := func(r *VGraphReader, node NodeID, out bool) []payloadEdge {
+		var got []payloadEdge
+		fn := func(e Edge, p []byte) bool {
+			got = append(got, payloadEdge{e, string(p)})
+			return true
+		}
+		if out {
+			r.ForEachOutWithPayload(node, AllEdgeTypesMask(), UnknownDay, fn)
+		} else {
+			r.ForEachInWithPayload(node, AllEdgeTypesMask(), UnknownDay, fn)
+		}
+		return got
+	}
+	for id := range NodeID(vr.NodeCount()) {
+		for _, out := range []bool{true, false} {
+			if got, want := collect(sealed, id, out), collect(vr, id, out); !reflect.DeepEqual(got, want) {
+				t.Fatalf("node %d out=%v payload edges: sealed %v, want %v", id, out, got, want)
+			}
+		}
+		gm, _ := sealed.NodeMeta(id)
+		wm, _ := vr.NodeMeta(id)
+		if gm != wm {
+			t.Fatalf("node %d meta: sealed %+v, want %+v", id, gm, wm)
+		}
+		gc, _ := sealed.ColdRecordInto(id, nil)
+		wc, _ := vr.ColdRecordInto(id, nil)
+		if string(gc) != string(wc) {
+			t.Fatalf("node %d cold: sealed %q, want %q", id, gc, wc)
+		}
+		if got, want := sealed.HyperByContextInto(id, HyperFilter{}, nil), vr.HyperByContextInto(id, HyperFilter{}, nil); !slices.Equal(got, want) {
+			t.Fatalf("node %d hypers: sealed %v, want %v", id, got, want)
+		}
+		if got, want := sealed.DocOrdsInto(id, nil), vr.DocOrdsInto(id, nil); !slices.Equal(got, want) {
+			t.Fatalf("node %d doc ords: sealed %v, want %v", id, got, want)
+		}
+	}
+	for sp := range SpanID(3) {
+		gs, gok := sealed.Span(sp)
+		ws, wok := vr.Span(sp)
+		if gs != ws || gok != wok {
+			t.Fatalf("span %d: sealed (%+v, %v), want (%+v, %v)", sp, gs, gok, ws, wok)
+		}
+	}
+}

@@ -12,18 +12,28 @@ import (
 // Handle, EmptyReader) is an Analyzer, and Reader embeds it, so algorithms are
 // reachable from any graph a corpus.Snapshot pins without type assertions.
 //
-// For one logical graph (same nodes, same live edges in the same per-node
-// outgoing order) every implementation returns identical results. Algorithms
-// that walk incoming adjacency observe the sealed canonical incoming order
-// (source NodeID ascending, then outgoing position); ShortestPathInto and
-// WeaklyConnectedComponentsInto are independent of adjacency order altogether.
+// Adjacency order. ShortestPathInto, WeaklyConnectedComponentsInto, and
+// SubtreeContains depend only on the logical graph. The other algorithms visit
+// edges in each implementation's adjacency order, so their output (visit
+// order, tie order, component order) can depend on it. Outgoing edges keep
+// insertion order everywhere (on a DeltaOverlay: live base edges, then added
+// edges in add order). Incoming edges are in sealed canonical order (source
+// NodeID ascending, then outgoing position) on VGraphReader and MemoryReader,
+// but on a DeltaOverlay they are live base in-edges followed by added in-edges
+// in add order, which matches the canonical order of the compacted graph only
+// when every added edge into a base node comes from a source at or after that
+// node's last live base source and edges are added in source order. With equal
+// adjacency order, every implementation returns identical results.
 //
 // Every method is safe for concurrent use by multiple goroutines provided each
 // goroutine passes its own scratch: scratch values are per-goroutine working
-// memory and must never be shared by concurrent calls. With a prepared (or
-// reused) scratch and output slices with spare capacity, the Into methods
-// allocate 0 B/op on VGraphReader and DeltaOverlay; a MemoryReader allocates
-// once, on its first algorithm call, to seal its contents (see MemoryReader).
+// memory and must never be shared by concurrent calls. On VGraphReader and
+// DeltaOverlay the Into methods allocate 0 B/op once the scratch and the
+// output slices have reached the high-water mark of the queries they serve
+// (Prepare pre-sizes the per-node arrays; queue, heap, and output capacity
+// grows to the largest query seen and is then reused). A MemoryReader
+// additionally allocates once, on its first algorithm call, to seal its
+// contents (see MemoryReader).
 //
 // Analyzer is sealed to this package like View.
 type Analyzer interface {

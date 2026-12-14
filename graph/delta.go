@@ -856,8 +856,9 @@ func (d *DeltaOverlay) TraverseTypedInto(
 // ShortestPathInto appends a deterministic minimum-cost path from src to dst
 // over base + overlay; see Analyzer.ShortestPathInto for the cost model and
 // tie-break rule, which depend only on the live edge set (never on tombstone
-// or add order). With a prepared or reused scratch and a path slice with spare
-// capacity it allocates 0 B/op, including when weight is non-nil.
+// or add order). Once scratch has reached the high-water mark of the queries it
+// serves and path has spare capacity, it allocates 0 B/op, including when
+// weight is non-nil.
 func (d *DeltaOverlay) ShortestPathInto(
 	src, dst NodeID,
 	dir Direction,

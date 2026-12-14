@@ -11,10 +11,13 @@ import (
 const pathEpochStride = 3
 
 // ShortestPathScratch holds reusable epoch-stamped working memory for
-// ShortestPathInto. After Prepare(nodeCount) (or one warm-up call on a graph of
-// that size) repeated queries allocate 0 B/op apart from growth of the caller's
-// path slice. Reset cost per query is O(1): labels are epoch-stamped, so no
-// per-node array is cleared between calls.
+// ShortestPathInto. Prepare(nodeCount) sizes the per-node label arrays and BFS
+// queues; the Dijkstra heaps (lazy deletion, so up to one entry per improving
+// relaxation) and the overlay edge buffer start small and grow to the largest
+// query's high-water mark, after which queries allocate 0 B/op. Reset cost per
+// query is O(1): labels are epoch-stamped, so no per-node array is cleared
+// between calls (except a full clear once per ~1.4 billion queries, on epoch
+// wraparound).
 //
 // A scratch is not safe for concurrent use; give each goroutine its own.
 type ShortestPathScratch struct {
@@ -42,8 +45,10 @@ type pathHeapEntry struct {
 	node uint32
 }
 
-// Prepare sizes every buffer for graphs of up to nodeCount nodes so the first
-// ShortestPathInto call on such a graph already runs without allocating.
+// Prepare sizes the per-node arrays for graphs of up to nodeCount nodes and
+// gives the heaps and edge buffer an initial capacity, so unweighted queries
+// on such a graph run without allocating and weighted queries allocate only
+// while a heap grows past its previous high-water mark.
 func (s *ShortestPathScratch) Prepare(nodeCount uint32) {
 	s.grow(int(nodeCount))
 	if cap(s.fHeap) < 256 {
@@ -163,8 +168,9 @@ func (s *ComponentScratch) grow(n int) {
 // for small-world graphs is typically far smaller than the region a one-sided
 // search explores.
 //
-// Allocation contract: with a prepared or reused scratch and a path slice with
-// spare capacity for the result, ShortestPathInto allocates 0 B/op.
+// Allocation contract: once the scratch has reached the high-water mark of the
+// queries it serves (see ShortestPathScratch) and path has spare capacity for
+// the result, ShortestPathInto allocates 0 B/op.
 func (r *Reader) ShortestPathInto(
 	src, dst uint32,
 	dir Direction,
