@@ -2313,3 +2313,123 @@ func TestCrossPackageTinBitExactParity(t *testing.T) {
 		}
 	}
 }
+
+func TestFableR2_B2ResidualExternalIDAbsentFromShadowBaseOrdinal(t *testing.T) {
+	baseDocLens := []uint32{10, 10, 10, 10}
+	baseDocTerms := map[uint32][]string{
+		0: {"common", "alpha"},
+		1: {"common", "beta"},
+		2: {"common", "gamma"},
+		3: {"common"},
+	}
+	extToBase := map[uint64]uint32{100: 0, 101: 1, 102: 2, 103: 3}
+	baseStats := BaseCorpusStats{
+		BaseGen:     91,
+		DocCount:    4,
+		TotalDocLen: 40,
+		Terms: []BaseTermStats{
+			{Term: "common", DF: 4},
+			{Term: "alpha", DF: 1},
+			{Term: "beta", DF: 1},
+			{Term: "gamma", DF: 1},
+		},
+		DocLens: baseDocLens,
+		ResolveExternalID: func(extID uint64) (uint32, bool) {
+			ord, ok := extToBase[extID]
+			return ord, ok
+		},
+		BaseDocTermsFn: func(baseOrd uint32, fn func(term string) bool) {
+			for _, term := range baseDocTerms[baseOrd] {
+				if !fn(term) {
+					return
+				}
+			}
+		},
+	}
+	pureBase, err := BuildCombined(baseStats, nil)
+	if err != nil {
+		t.Fatalf("BuildCombined pureBase: %v", err)
+	}
+	defer func() { _ = pureBase.Close() }()
+
+	// Single delta segment shadows ord 0 explicitly (and populates Section 5 for ord 0),
+	// PLUS tombstones ExternalID 101 (base ord 1) WITHOUT listing ord 1 in ShadowBaseOrdinal.
+	t.Run("tombstone_external_id_absent_from_shadow_base_ordinal", func(t *testing.T) {
+		d, err := delta.NewBuilder(91, 1, delta.BuilderConfig{MinOrdinal: 100})
+		if err != nil {
+			t.Fatalf("NewBuilder: %v", err)
+		}
+		_ = d.ShadowBaseOrdinal(0)
+		_ = d.RecordShadowedTermDF("common", 1)
+		_ = d.RecordShadowedTermDF("alpha", 1)
+		_ = d.TombstoneExternalID(101)
+		raw, _, err := d.BuildBytes()
+		if err != nil {
+			t.Fatalf("BuildBytes: %v", err)
+		}
+		st, err := delta.OpenStackBytes([][]byte{raw})
+		if err != nil {
+			t.Fatalf("OpenStackBytes: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		noDocTerms := baseStats
+		noDocTerms.BaseDocTermsFn = nil
+		if _, err := Reconcile(noDocTerms, st); !errors.Is(err, ErrInvalidStats) {
+			t.Fatalf("Reconcile without BaseDocTermsFn = %v, want ErrInvalidStats", err)
+		}
+		if _, err := NewOverlay(pureBase, st, OverlayOptions{
+			DocLens:           baseDocLens,
+			ResolveExternalID: baseStats.ResolveExternalID,
+		}); !errors.Is(err, ErrInvalidStats) {
+			t.Fatalf("NewOverlay without BaseDocTermsFn = %v, want ErrInvalidStats", err)
+		}
+
+		// With BaseDocTermsFn supplied: succeeds with exact deduplicated DF!
+		ov, err := NewOverlay(pureBase, st, OverlayOptions{
+			DocLens:           baseDocLens,
+			ResolveExternalID: baseStats.ResolveExternalID,
+			BaseDocTermsFn:    baseStats.BaseDocTermsFn,
+		})
+		if err != nil {
+			t.Fatalf("NewOverlay with BaseDocTermsFn: %v", err)
+		}
+		defer func() { _ = ov.Close() }()
+		if got := ov.LiveDocCount(); got != 2 {
+			t.Fatalf("LiveDocCount = %d, want 2", got)
+		}
+		if got := ov.DFByTerm("beta"); got != 0 {
+			t.Fatalf("DFByTerm(beta) = %d, want 0", got)
+		}
+		if got := ov.DFByTerm("common"); got != 2 {
+			t.Fatalf("DFByTerm(common) = %d, want 2", got)
+		}
+	})
+
+	// Single delta segment upserts ExternalID 102 (base ord 2) WITHOUT listing ord 2 in ShadowBaseOrdinal.
+	t.Run("upsert_external_id_absent_from_shadow_base_ordinal", func(t *testing.T) {
+		d, err := delta.NewBuilder(91, 1, delta.BuilderConfig{MinOrdinal: 100})
+		if err != nil {
+			t.Fatalf("NewBuilder: %v", err)
+		}
+		_ = d.ShadowBaseOrdinal(0)
+		_ = d.RecordShadowedTermDF("common", 1)
+		_ = d.RecordShadowedTermDF("alpha", 1)
+		_ = d.AddDoc(delta.DeltaDocInput{ExternalID: 102, TokenCount: 8, Terms: []delta.TermFreq{{Term: "fresh", TF: 1}}})
+		raw, _, err := d.BuildBytes()
+		if err != nil {
+			t.Fatalf("BuildBytes: %v", err)
+		}
+		st, err := delta.OpenStackBytes([][]byte{raw})
+		if err != nil {
+			t.Fatalf("OpenStackBytes: %v", err)
+		}
+		defer func() { _ = st.Close() }()
+
+		noDocTerms := baseStats
+		noDocTerms.BaseDocTermsFn = nil
+		if _, err := Reconcile(noDocTerms, st); !errors.Is(err, ErrInvalidStats) {
+			t.Fatalf("Reconcile upsert without BaseDocTermsFn = %v, want ErrInvalidStats", err)
+		}
+	})
+}

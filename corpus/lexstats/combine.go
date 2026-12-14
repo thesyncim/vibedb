@@ -302,19 +302,38 @@ func computeDeltaReconciliation(
 	shadowingSegCount := 0
 
 	for di, ex := range extracts {
+		var segExplicitOrds map[uint32]struct{}
+		if baseDocTermsFn == nil && baseHasVocab && resolveExtID != nil && (len(ex.extTombIDs) > 0 || len(ex.docExtIDs) > 0) {
+			segExplicitOrds = make(map[uint32]struct{}, len(ex.shadowBaseOrds))
+		}
 		for _, ord := range ex.shadowBaseOrds {
 			shadowedBaseSet[ord] = struct{}{}
 			segShadowsBase[di] = true
+			if segExplicitOrds != nil {
+				segExplicitOrds[ord] = struct{}{}
+			}
 		}
 		if resolveExtID != nil {
 			for _, extID := range ex.extTombIDs {
 				if ord, ok := resolveExtID(extID); ok {
+					if segExplicitOrds != nil {
+						if _, listed := segExplicitOrds[ord]; !listed {
+							return deltaReconcileResult{}, fmt.Errorf("%w: delta segment[%d] external ID tombstone %d resolves to base ordinal %d absent from ShadowBaseOrdinal without BaseDocTermsFn; supply BaseDocTermsFn or list ordinal in ShadowBaseOrdinal",
+								ErrInvalidStats, di, extID, ord)
+						}
+					}
 					shadowedBaseSet[ord] = struct{}{}
 					segShadowsBase[di] = true
 				}
 			}
 			for _, extID := range ex.docExtIDs {
 				if ord, ok := resolveExtID(extID); ok {
+					if segExplicitOrds != nil {
+						if _, listed := segExplicitOrds[ord]; !listed {
+							return deltaReconcileResult{}, fmt.Errorf("%w: delta segment[%d] doc external ID %d resolves to base ordinal %d absent from ShadowBaseOrdinal without BaseDocTermsFn; supply BaseDocTermsFn or list ordinal in ShadowBaseOrdinal",
+								ErrInvalidStats, di, extID, ord)
+						}
+					}
 					shadowedBaseSet[ord] = struct{}{}
 					segShadowsBase[di] = true
 				}

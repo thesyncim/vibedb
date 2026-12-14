@@ -233,8 +233,8 @@ func bm25ScaledTermFactor(f, norm, k1 float64) (float64, bool) {
 	// f*(1 + 1/k1) / (f/k1 + norm).
 	if k1 > 0 {
 		invK1 := 1.0 / k1
-		num := f * (1.0 + invK1)
-		den := f*invK1 + norm
+		num := float64(f) * float64(1.0+invK1)
+		den := float64(f*invK1) + norm
 		v := num / den
 		if !math.IsInf(v, 0) && !math.IsNaN(v) {
 			return v, true
