@@ -424,6 +424,10 @@ func (s *StatsFile) Close() error {
 	}
 	s.closed = true
 	var errs []error
+	// storeio.MmapRegion.Close unconditionally sets pinClosedBit and blocks on
+	// drainCh until every in-flight pinned reader calls Unpin before returning
+	// (and does not call munmap on NewReadOnlyRegionFromBytes regions). Only
+	// after Close drains all active readers do we invoke s.unmap.
 	if s.region != nil {
 		if err := s.region.Close(); err != nil {
 			errs = append(errs, err)
@@ -517,6 +521,17 @@ func (s *StatsFile) HasTermDict() bool {
 // IsDenseTermIDs reports whether Section 0 TermIDs are strictly dense [0..VocabSize).
 func (s *StatsFile) IsDenseTermIDs() bool {
 	return s != nil && s.denseTermIDs
+}
+
+// IsPureBase reports whether s represents an unreconciled base corpus snapshot
+// (DeltaSeq == 0, ShadowedBaseDocCount == 0, LiveDeltaDocCount == 0, and
+// BaseDocCount == LiveDocCount). NewOverlay requires a pure base StatsFile.
+func (s *StatsFile) IsPureBase() bool {
+	return s != nil &&
+		s.header.DeltaSeq == 0 &&
+		s.header.ShadowedBaseDocCount == 0 &&
+		s.header.LiveDeltaDocCount == 0 &&
+		s.header.BaseDocCount == s.header.LiveDocCount
 }
 
 // WithFaultGuard runs fn under a region-scoped debug.SetPanicOnFault guard for
@@ -793,6 +808,13 @@ func (s *StatsFile) TermStatAt(idx uint32) (termID uint32, df uint64, ok bool) {
 		return 0, 0, false
 	}
 	defer s.region.Unpin()
+	return s.termStatAtPinned(idx)
+}
+
+func (s *StatsFile) termStatAtPinned(idx uint32) (termID uint32, df uint64, ok bool) {
+	if idx >= s.termCount {
+		return 0, 0, false
+	}
 	off := int(idx) * int(TermStatRecordSize)
 	return binary.LittleEndian.Uint32(s.termStats[off : off+4]),
 		binary.LittleEndian.Uint64(s.termStats[off+8 : off+16]),
@@ -833,6 +855,10 @@ func (s *StatsFile) ForEachTermStat(fn func(termID uint32, df uint64) bool) {
 		return
 	}
 	defer s.region.Unpin()
+	s.forEachTermStatPinned(fn)
+}
+
+func (s *StatsFile) forEachTermStatPinned(fn func(termID uint32, df uint64) bool) {
 	for i := uint32(0); i < s.termCount; i++ {
 		off := int(i) * int(TermStatRecordSize)
 		id := binary.LittleEndian.Uint32(s.termStats[off : off+4])
@@ -855,6 +881,13 @@ func (s *StatsFile) ForEachTerm(fn func(term []byte, termID uint32, df uint64) b
 		return
 	}
 	defer s.region.Unpin()
+	s.forEachTermPinned(fn)
+}
+
+func (s *StatsFile) forEachTermPinned(fn func(term []byte, termID uint32, df uint64) bool) {
+	if !s.hasTermDict {
+		return
+	}
 	for i := uint32(0); i < s.termCount; i++ {
 		off := int(i) * int(termDictEntrySize)
 		tOff := int(binary.LittleEndian.Uint32(s.termDict[off : off+4]))

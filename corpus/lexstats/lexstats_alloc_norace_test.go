@@ -325,6 +325,25 @@ func TestHotPathsZeroAlloc(t *testing.T) {
 	assertZeroAllocsExact(t, "StatsOverlay.BM25ScoreByTerm", 1000, func() {
 		sinkF64 += ov.BM25ScoreByTerm(3, 25, "z_fresh_term", DefaultBM25K1, DefaultBM25B)
 	})
+	assertZeroAllocsExact(t, "StatsOverlay.CheckOpen", 1000, func() {
+		if err := ov.CheckOpen(); err != nil {
+			panic(err)
+		}
+	})
+	assertZeroAllocsExact(t, "StatsOverlay.DFChecked_BaseFallthrough", 1000, func() {
+		df, err := ov.DFChecked(100)
+		if err != nil {
+			panic(err)
+		}
+		sinkU64 += df
+	})
+	assertZeroAllocsExact(t, "StatsOverlay.DFByTermChecked_OverrideHit", 1000, func() {
+		df, err := ov.DFByTermChecked("z_fresh_term")
+		if err != nil || df != 1 {
+			panic("DFByTermChecked mismatch")
+		}
+		sinkU64 += df
+	})
 	assertZeroAllocsExact(t, "StatsOverlay.WithFaultGuard", 1000, func() {
 		if err := ov.WithFaultGuard(func() error {
 			sinkF64 += ov.BM25Score(3, 25, 100, DefaultBM25K1, DefaultBM25B)

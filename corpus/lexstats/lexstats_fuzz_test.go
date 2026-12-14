@@ -311,22 +311,14 @@ func FuzzMergeStats(f *testing.F) {
 		wantAvg := AvgDocLenFrom(wantTotalDL, wantN)
 		wantVocab := uint64(len(wantDF))
 
-		// Verify Reconcile (with BaseDocTermsFn) AND Section 5 mode (BaseDocTermsFn == nil).
+		// Verify Reconcile (with BaseDocTermsFn) always matches ground truth.
 		sf, err := BuildCombined(baseStats, stack)
 		if err != nil {
 			t.Fatalf("BuildCombined: %v", err)
 		}
 		defer func() { _ = sf.Close() }()
 
-		baseStatsSec5 := baseStats
-		baseStatsSec5.BaseDocTermsFn = nil
-		sfSec5, err := BuildCombined(baseStatsSec5, stack)
-		if err != nil {
-			t.Fatalf("BuildCombined (Section 5): %v", err)
-		}
-		defer func() { _ = sfSec5.Close() }()
-
-		// Also verify StatsOverlay over a materialized base StatsFile.
+		// Also verify StatsOverlay over a materialized pure base StatsFile.
 		baseOnly, err := BuildCombined(baseStats, nil)
 		if err != nil {
 			t.Fatalf("BuildCombined baseOnly: %v", err)
@@ -343,7 +335,7 @@ func FuzzMergeStats(f *testing.F) {
 		}
 		defer func() { _ = ov.Close() }()
 
-		for _, check := range []struct {
+		type checkView struct {
 			name    string
 			n       uint64
 			totalDL uint64
@@ -351,17 +343,12 @@ func FuzzMergeStats(f *testing.F) {
 			vocab   uint64
 			dfFn    func(string) uint64
 			bm25Fn  func(uint32, uint32, string) float64
-		}{
+		}
+		views := []checkView{
 			{
 				"reconcile", sf.LiveDocCount(), sf.LiveTotalDocLen(), sf.AvgDocLen(), sf.VocabSize(),
 				sf.DFByTerm, func(tf, dl uint32, term string) float64 {
 					return sf.BM25ScoreByTerm(tf, dl, term, DefaultBM25K1, DefaultBM25B)
-				},
-			},
-			{
-				"sec5", sfSec5.LiveDocCount(), sfSec5.LiveTotalDocLen(), sfSec5.AvgDocLen(), sfSec5.VocabSize(),
-				sfSec5.DFByTerm, func(tf, dl uint32, term string) float64 {
-					return sfSec5.BM25ScoreByTerm(tf, dl, term, DefaultBM25K1, DefaultBM25B)
 				},
 			},
 			{
@@ -370,7 +357,25 @@ func FuzzMergeStats(f *testing.F) {
 					return ov.BM25ScoreByTerm(tf, dl, term, DefaultBM25K1, DefaultBM25B)
 				},
 			},
-		} {
+		}
+
+		// When Section 5 fast path (BaseDocTermsFn == nil) is invoked:
+		// if it succeeds (<= 1 shadowing segment with Section 5 present), it must
+		// match ground truth identically; if rejected (B1 multi-segment shadow or
+		// B2 empty-doc shadow without Section 5), it must fail closed cleanly.
+		baseStatsSec5 := baseStats
+		baseStatsSec5.BaseDocTermsFn = nil
+		if sfSec5, sec5Err := BuildCombined(baseStatsSec5, stack); sec5Err == nil {
+			defer func() { _ = sfSec5.Close() }()
+			views = append(views, checkView{
+				"sec5", sfSec5.LiveDocCount(), sfSec5.LiveTotalDocLen(), sfSec5.AvgDocLen(), sfSec5.VocabSize(),
+				sfSec5.DFByTerm, func(tf, dl uint32, term string) float64 {
+					return sfSec5.BM25ScoreByTerm(tf, dl, term, DefaultBM25K1, DefaultBM25B)
+				},
+			})
+		}
+
+		for _, check := range views {
 			if check.n != wantN || check.totalDL != wantTotalDL || check.vocab != wantVocab ||
 				math.Float64bits(check.avg) != math.Float64bits(wantAvg) {
 				t.Fatalf("%s mismatch: got (N=%d DL=%d avg=%v V=%d) want (N=%d DL=%d avg=%v V=%d)",

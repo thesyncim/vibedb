@@ -260,3 +260,61 @@ func TestSweepOrphanTempsIgnoresSymlinksUnix(t *testing.T) {
 		t.Fatalf("target file unexpectedly removed: %v", err)
 	}
 }
+
+func TestWriteFileAndSweepWithSymlinkedParentDirUnix(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real-volume")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatalf("Mkdir realDir: %v", err)
+	}
+	linkDir := filepath.Join(root, "link-volume")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatalf("Symlink parent dir: %v", err)
+	}
+
+	b, err := NewBuilder(BuilderConfig{BaseGen: 7, LiveDocCount: 4, LiveTotalDocLen: 40})
+	if err != nil {
+		t.Fatalf("NewBuilder: %v", err)
+	}
+	_ = b.AddTerm("alpha", 2)
+
+	// WriteFile through a symlinked parent directory (e.g. /tmp -> /private/tmp)
+	// must publish and fsync the directory cleanly without ErrDurabilityUnknown.
+	target := filepath.Join(linkDir, "stats.vlxs")
+	sum, err := b.WriteFile(target)
+	if err != nil {
+		t.Fatalf("WriteFile via symlinked parent dir = %v, want nil", err)
+	}
+	if sum.VocabSize != 1 || sum.DocCount != 4 {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+
+	// Open through symlinked parent dir succeeds because leaf file is regular.
+	sf, err := Open(target, WithExpectedBaseGen(7))
+	if err != nil {
+		t.Fatalf("Open via symlinked parent dir = %v, want nil", err)
+	}
+	if sf.DFByTerm("alpha") != 2 {
+		t.Fatalf("DFByTerm(alpha) = %d, want 2", sf.DFByTerm("alpha"))
+	}
+	_ = sf.Close()
+
+	// Leaf symlink inside the symlinked parent dir is STILL rejected via O_NOFOLLOW.
+	leafLink := filepath.Join(linkDir, "leaf-link.vlxs")
+	if err := os.Symlink(target, leafLink); err != nil {
+		t.Fatalf("Symlink leaf: %v", err)
+	}
+	if _, err := Open(leafLink); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("Open leaf symlink = %v, want ErrSymlink", err)
+	}
+
+	// SweepOrphanTemps through a symlinked parent dir removes orphan temps and fsyncs cleanly.
+	orphan := filepath.Join(linkDir, TempPrefix+"orphan1")
+	if err := os.WriteFile(orphan, []byte("partial"), 0o600); err != nil {
+		t.Fatalf("WriteFile orphan: %v", err)
+	}
+	removed, err := SweepOrphanTemps(linkDir)
+	if err != nil || removed != 1 {
+		t.Fatalf("SweepOrphanTemps(linkDir) = (%d, %v), want (1, nil)", removed, err)
+	}
+}

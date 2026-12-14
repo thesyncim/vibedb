@@ -15,16 +15,17 @@ import (
 
 const overlayClosedBit int64 = 1 << 62
 
-// BaseTermStats describes one live term and its base document frequency in a
+// BaseTermStats describes one term and its base document frequency in a
 // base corpus prior to applying a DeltaStack.
 type BaseTermStats struct {
 	// TermID is the optional base term identifier (honored when
-	// BaseCorpusStats.PreserveBaseTermIDs is true).
+	// BaseCorpusStats.PreserveBaseTermIDs is true, including for DF == 0
+	// entries so retired base TermIDs are never recycled to new delta terms).
 	TermID uint32
 	// Term is the non-empty valid UTF-8 term string.
 	Term string
 	// DF is the exact base document frequency for Term (<= BaseCorpusStats.DocCount).
-	// Entries with DF == 0 are treated as absent.
+	// Entries with DF == 0 represent retired/empty base vocabulary entries.
 	DF uint64
 }
 
@@ -33,9 +34,10 @@ type BaseTermStats struct {
 // *delta.DeltaStack.
 type BaseCorpusStats struct {
 	// BaseGen is the base corpus generation (must match stack.BaseGen() when
-	// stack is non-empty).
+	// stack is non-empty, or when an empty stack specifies a non-zero BaseGen).
 	BaseGen uint64
 	// DocCount is the total number of live documents in the base corpus.
+	// Base ordinals must lie in [0, DocCount).
 	DocCount uint64
 	// TotalDocLen is the sum of document token lengths across all base documents.
 	TotalDocLen uint64
@@ -43,18 +45,26 @@ type BaseCorpusStats struct {
 	Terms []BaseTermStats
 
 	// DocLens optionally provides dense per-base-ordinal document lengths
-	// indexed by baseOrd. If DocLenFn is also non-nil, DocLenFn takes precedence.
+	// indexed by baseOrd in [0, DocCount). If DocLenFn is also non-nil,
+	// DocLenFn takes precedence.
 	DocLens []uint32
-	// DocLenFn optionally returns the token length of base document baseOrd.
-	// Required whenever any base document is shadowed and DocLens does not cover it.
+	// DocLenFn optionally returns the token length of base document baseOrd
+	// (where baseOrd < DocCount). Required whenever any base document is
+	// shadowed and DocLens does not cover it.
 	DocLenFn func(baseOrd uint32) (docLen uint32, ok bool)
 
-	// ResolveExternalID optionally resolves a 64-bit ExternalID to its base
-	// ordinal. When provided, reconciliation computes the exact deduplicated
-	// union of shadowed base ordinals across ShadowBaseOrdinal, live delta docs'
-	// ExternalIDs, and tombstoned ExternalIDs — guaranteeing zero double-counting
-	// even if a base document is shadowed by ordinal in one delta and by
-	// ExternalID in another.
+	// ResolveExternalID optionally resolves a 64-bit ExternalID (the shared
+	// DeltaDoc.ExternalID / TombstonedExternalID key space) to its base ordinal.
+	//
+	// When provided, reconciliation forms the exact deduplicated union of
+	// shadowed base ordinals across ShadowBaseOrdinal, TombstonedExternalID, and
+	// delta document ExternalIDs — guaranteeing zero double-counting even if a
+	// base document is shadowed by ordinal in one delta and by ExternalID in
+	// another.
+	//
+	// When nil and DocCount > 0, reconciliation requires that every base-document
+	// update carries an explicit ShadowBaseOrdinal and fails closed with
+	// ErrInvalidStats if any delta segment contains TombstonedExternalID entries.
 	ResolveExternalID func(extID uint64) (baseOrd uint32, ok bool)
 
 	// BaseDocTermsFn optionally enumerates the terms present in base document
@@ -62,35 +72,43 @@ type BaseCorpusStats struct {
 	// document are deduplicated automatically).
 	//
 	// When non-nil, shadowed base term DFs are computed directly from the
-	// deduplicated shadowed base ordinal set — exact even if VDELTA01 Section 5
-	// ShadowedTermDF was omitted or overlapped across handles.
-	// When nil, reconciliation uses DeltaStack's Section 5 shadowed DF counts,
-	// validating against shadowedBaseDocCount and baseDF to fail closed on any
-	// underflow or inconsistency.
+	// deduplicated shadowed base ordinal set — exact across arbitrary multi-delta
+	// stacks even when VDELTA01 Section 5 is omitted or overlaps across handles.
+	//
+	// When nil, reconciliation uses VDELTA01 Section 5 (via DeltaStack.TermDFDelta)
+	// ONLY when at most one delta segment shadows base documents AND that segment
+	// carries Section 5 entries (whenever base vocabulary is non-empty). Multi-
+	// segment base shadowing or omitted Section 5 fails closed with ErrInvalidStats.
 	BaseDocTermsFn func(baseOrd uint32, fn func(term string) bool)
 
-	// PreserveBaseTermIDs preserves each base BaseTermStats.TermID in the
-	// reconciled output and assigns new delta-only terms sequential IDs starting
-	// at max(base TermID)+1 in lexicographic order. When false (default), all
-	// surviving terms receive canonical dense TermIDs [0..VocabSize) in
-	// lexicographic order for O(1) DF/IDF lookup.
+	// PreserveBaseTermIDs preserves each base BaseTermStats.TermID (including
+	// entries with DF == 0 so retired IDs are never recycled) and assigns new
+	// delta-only terms sequential IDs starting at max(base TermID)+1 in
+	// lexicographic order. When false (default), all surviving terms receive
+	// canonical dense TermIDs [0..VocabSize) in lexicographic order for O(1)
+	// DF/IDF lookup.
 	PreserveBaseTermIDs bool
 }
 
 // OverlayOptions supplies base document length, external-ID resolution, and
 // optional base term enumeration hooks when constructing an O(|touched|)
-// StatsOverlay over an existing *StatsFile and *delta.DeltaStack.
+// StatsOverlay over a pure base *StatsFile and *delta.DeltaStack.
 type OverlayOptions struct {
 	// DocLens optionally provides dense per-base-ordinal document lengths
-	// indexed by baseOrd. If DocLenFn is also non-nil, DocLenFn takes precedence.
+	// indexed by baseOrd in [0, base.LiveDocCount()). If DocLenFn is also
+	// non-nil, DocLenFn takes precedence.
 	DocLens []uint32
-	// DocLenFn optionally returns the token length of base document baseOrd.
+	// DocLenFn optionally returns the token length of base document baseOrd
+	// (where baseOrd < base.LiveDocCount()).
 	DocLenFn func(baseOrd uint32) (docLen uint32, ok bool)
-	// ResolveExternalID optionally maps an ExternalID to its base ordinal so
-	// base shadowing via ordinal and ExternalID are deduplicated into one set.
+	// ResolveExternalID optionally maps a 64-bit ExternalID to its base ordinal.
+	// Required if base.LiveDocCount() > 0 and any delta segment contains
+	// TombstonedExternalID entries.
 	ResolveExternalID func(extID uint64) (baseOrd uint32, ok bool)
 	// BaseDocTermsFn optionally enumerates terms in base document baseOrd to
 	// derive exact shadowed base term DFs directly from the deduplicated set.
+	// Required when 2+ delta segments shadow base documents or when a shadowing
+	// delta segment omits Section 5.
 	BaseDocTermsFn func(baseOrd uint32, fn func(term string) bool)
 }
 
@@ -107,10 +125,18 @@ type deltaReconcileResult struct {
 	touchedTerms         []string
 }
 
+type segExtract struct {
+	shadowBaseOrds []uint32
+	extTombIDs     []uint64
+	docExtIDs      []uint64
+	sec5Count      uint32
+}
+
 func computeDeltaReconciliation(
 	baseGen uint64,
 	baseDocCount uint64,
 	baseTotalDocLen uint64,
+	baseHasVocab bool,
 	docLens []uint32,
 	docLenFn func(baseOrd uint32) (uint32, bool),
 	resolveExtID func(extID uint64) (uint32, bool),
@@ -118,8 +144,8 @@ func computeDeltaReconciliation(
 	stack *delta.DeltaStack,
 ) (deltaReconcileResult, error) {
 	if baseDocCount == 0 && baseTotalDocLen != 0 {
-		return deltaReconcileResult{}, fmt.Errorf("%w: %w: non-zero base_total_doc_len %d with zero base_doc_count",
-			ErrInvalidStats, ErrCorruptStats, baseTotalDocLen)
+		return deltaReconcileResult{}, fmt.Errorf("%w: non-zero base_total_doc_len %d with zero base_doc_count",
+			ErrInvalidStats, baseTotalDocLen)
 	}
 	if stack == nil {
 		return deltaReconcileResult{
@@ -131,6 +157,7 @@ func computeDeltaReconciliation(
 		return deltaReconcileResult{}, ErrClosed
 	}
 	if stack.Len() == 0 {
+		// An empty DeltaStack created without WithExpectedBaseGen has BaseGen == 0.
 		if stack.BaseGen() != 0 && stack.BaseGen() != baseGen {
 			return deltaReconcileResult{}, fmt.Errorf("%w: stack base_gen %d != base %d",
 				ErrBaseGenMismatch, stack.BaseGen(), baseGen)
@@ -145,95 +172,180 @@ func computeDeltaReconciliation(
 			ErrBaseGenMismatch, stack.BaseGen(), baseGen)
 	}
 
-	shadowedBaseSet := make(map[uint32]struct{})
-	shadowedBaseDF := make(map[string]uint64)
-	deltaTermSet := make(map[string]struct{})
-	deltaLiveDF := make(map[string]uint64)
-
 	var (
-		maxDeltaSeq uint64
-		liveDeltaN  uint64
-		liveDeltaDL uint64
+		maxDeltaSeq        uint64
+		liveDeltaN         uint64
+		liveDeltaDL        uint64
+		totalExtTombstones uint64
+		extracts           []segExtract
+		deltaLiveDF        = make(map[string]uint64)
+		sec5ShadowedDF     = make(map[string]uint64)
 	)
 
+	// Extract all delta segment facts inside stack.WithFaultGuard without
+	// invoking any caller-supplied callbacks while the stack is pinned (avoids
+	// deadlock if a callback touches stack lifecycle). Verify stack remains open
+	// at closure exit so a concurrent Close cannot return truncated scans.
 	err := stack.WithFaultGuard(func() error {
 		nSegs := stack.Len()
+		if nSegs == 0 {
+			return nil
+		}
+		extracts = make([]segExtract, nSegs)
+		deltaTermSet := make(map[string]struct{})
+		sec5TermSet := make(map[string]struct{})
+
 		if sv, ok := stack.Segment(nSegs - 1); ok {
 			maxDeltaSeq = sv.DeltaSeq()
+		} else {
+			return ErrClosed
 		}
 		liveDeltaN = stack.LiveDeltaDocCount()
 		liveDeltaDL = stack.LiveTotalTokens()
 
-		// 1. Collect all explicitly shadowed base ordinals into deduplicated set.
-		stack.ForEachShadowedBaseOrdinal(func(baseOrd uint32) bool {
-			shadowedBaseSet[baseOrd] = struct{}{}
-			return true
-		})
-
-		// 2. If ExternalID -> baseOrd resolution is provided, also union every
-		// tombstoned ExternalID and every live delta doc's ExternalID that maps
-		// to a base document so overlapping ordinal/ExternalID shadows across
-		// stacked deltas are NEVER double-counted.
-		if resolveExtID != nil {
-			stack.ForEachTombstonedExternalID(func(extHash uint64) bool {
-				if ord, ok := resolveExtID(extHash); ok {
-					shadowedBaseSet[ord] = struct{}{}
-				}
-				return true
-			})
-			for di := 0; di < nSegs; di++ {
-				sv, ok := stack.Segment(di)
-				if !ok {
-					return ErrClosed
-				}
-				docCount := sv.DocCount()
-				for lo := uint32(0); lo < docCount; lo++ {
-					if stack.IsDeltaDocShadowed(di, lo) {
-						continue
-					}
-					d, dok := sv.Doc(lo)
-					if !dok {
-						return ErrClosed
-					}
-					if ord, ok := resolveExtID(d.ExternalID); ok {
-						shadowedBaseSet[ord] = struct{}{}
-					}
-				}
-			}
-		}
-
-		// 3. Collect all terms appearing in any delta segment and query exact
-		// non-shadowed live delta DF via DeltaStack.TermDFDelta (which already
-		// subtracts earlier-delta postings superseded or tombstoned by newer
-		// deltas).
 		for di := 0; di < nSegs; di++ {
 			sv, ok := stack.Segment(di)
 			if !ok {
 				return ErrClosed
 			}
+			var ex segExtract
+			ex.sec5Count = sv.ShadowedTermDFCount()
+			if sbCount := sv.ShadowedBaseCount(); sbCount > 0 {
+				ex.shadowBaseOrds = make([]uint32, 0, int(sbCount))
+				sv.ForEachShadowedBaseOrdinal(func(baseOrd uint32) bool {
+					ex.shadowBaseOrds = append(ex.shadowBaseOrds, baseOrd)
+					return true
+				})
+			}
+			if etCount := sv.TombstonedExternalIDCount(); etCount > 0 {
+				totalExtTombstones += uint64(etCount)
+				if resolveExtID != nil {
+					ex.extTombIDs = make([]uint64, 0, int(etCount))
+					sv.ForEachTombstonedExternalID(func(extID uint64) bool {
+						ex.extTombIDs = append(ex.extTombIDs, extID)
+						return true
+					})
+				}
+			}
+			if resolveExtID != nil {
+				if docCount := sv.DocCount(); docCount > 0 {
+					ex.docExtIDs = make([]uint64, 0, int(docCount))
+					for lo := uint32(0); lo < docCount; lo++ {
+						d, dok := sv.Doc(lo)
+						if !dok {
+							return ErrClosed
+						}
+						ex.docExtIDs = append(ex.docExtIDs, d.ExternalID)
+					}
+				}
+			}
 			sv.ForEachTerm(func(term []byte, _ uint32) bool {
 				deltaTermSet[string(term)] = struct{}{}
 				return true
 			})
-			if baseDocTermsFn == nil {
+			if baseDocTermsFn == nil && ex.sec5Count > 0 {
 				sv.ForEachShadowedTermDF(func(term []byte, df uint32) bool {
 					if df > 0 {
-						shadowedBaseDF[string(term)] += uint64(df)
+						sec5TermSet[string(term)] = struct{}{}
 					}
 					return true
 				})
 			}
+			extracts[di] = ex
 		}
+
+		// Query DeltaStack.TermDFDelta for exact live delta DF (subtracting
+		// shadowed earlier-delta docs) and Section 5 shadowed DF across all
+		// touched terms.
 		for term := range deltaTermSet {
-			added, _ := stack.TermDFDelta(term)
+			added, shadowed := stack.TermDFDelta(term)
 			if added > 0 {
 				deltaLiveDF[term] = uint64(added)
 			}
+			if baseDocTermsFn == nil && shadowed > 0 {
+				sec5ShadowedDF[term] = uint64(shadowed)
+			}
+		}
+		if baseDocTermsFn == nil {
+			for term := range sec5TermSet {
+				if _, already := deltaTermSet[term]; already {
+					continue
+				}
+				_, shadowed := stack.TermDFDelta(term)
+				if shadowed > 0 {
+					sec5ShadowedDF[term] = uint64(shadowed)
+				}
+			}
+		}
+
+		if stack.Closed() {
+			return ErrClosed
 		}
 		return nil
 	})
 	if err != nil {
 		return deltaReconcileResult{}, mapDeltaErr(err)
+	}
+
+	// B3: Fail closed when the stack carries ExternalID tombstones against a
+	// non-empty base corpus and no ResolveExternalID hook was supplied.
+	if baseDocCount > 0 && resolveExtID == nil && totalExtTombstones > 0 {
+		return deltaReconcileResult{}, fmt.Errorf("%w: delta stack has %d external ID tombstone(s) against non-empty base corpus without ResolveExternalID",
+			ErrInvalidStats, totalExtTombstones)
+	}
+
+	// Build exact deduplicated set of shadowed base ordinals and per-segment
+	// base-shadowing flags outside stack.WithFaultGuard.
+	shadowedBaseSet := make(map[uint32]struct{})
+	segShadowsBase := make([]bool, len(extracts))
+	segHasSec5 := make([]bool, len(extracts))
+	shadowingSegCount := 0
+
+	for di, ex := range extracts {
+		for _, ord := range ex.shadowBaseOrds {
+			shadowedBaseSet[ord] = struct{}{}
+			segShadowsBase[di] = true
+		}
+		if resolveExtID != nil {
+			for _, extID := range ex.extTombIDs {
+				if ord, ok := resolveExtID(extID); ok {
+					shadowedBaseSet[ord] = struct{}{}
+					segShadowsBase[di] = true
+				}
+			}
+			for _, extID := range ex.docExtIDs {
+				if ord, ok := resolveExtID(extID); ok {
+					shadowedBaseSet[ord] = struct{}{}
+					segShadowsBase[di] = true
+				}
+			}
+		}
+		segHasSec5[di] = ex.sec5Count > 0
+		if segShadowsBase[di] || segHasSec5[di] {
+			shadowingSegCount++
+		}
+	}
+
+	// B1 & B2: When BaseDocTermsFn is nil, Section 5 is only provably exact and
+	// overlap-free when at most one delta segment shadows base documents AND
+	// every shadowing segment populated Section 5 (when base has vocabulary).
+	shadowedBaseDF := make(map[string]uint64)
+	if baseDocTermsFn == nil {
+		if shadowingSegCount >= 2 {
+			return deltaReconcileResult{}, fmt.Errorf("%w: %d delta segments shadow base documents without BaseDocTermsFn (cross-segment Section 5 counts may overlap); supply BaseDocTermsFn",
+				ErrInvalidStats, shadowingSegCount)
+		}
+		for di := range extracts {
+			if baseHasVocab && segShadowsBase[di] && !segHasSec5[di] {
+				return deltaReconcileResult{}, fmt.Errorf("%w: delta segment[%d] shadows base documents without Section 5 shadowed term-DF adjustments; supply BaseDocTermsFn or populate Section 5",
+					ErrInvalidStats, di)
+			}
+			if segHasSec5[di] && !segShadowsBase[di] {
+				return deltaReconcileResult{}, fmt.Errorf("%w: %w: delta segment[%d] has Section 5 shadowed term-DF adjustments without shadowing any base document",
+					ErrInvalidStats, ErrCorruptStats, di)
+			}
+		}
+		shadowedBaseDF = sec5ShadowedDF
 	}
 
 	shadowedBaseCount := uint64(len(shadowedBaseSet))
@@ -246,7 +358,6 @@ func computeDeltaReconciliation(
 	// provided) exact shadowed base term DFs over the deduplicated shadowed set.
 	var shadowedBaseDocLen uint64
 	if shadowedBaseCount > 0 {
-		// Sort shadowed base ordinals for deterministic validation and locality.
 		sortedShadowOrds := make([]uint32, 0, len(shadowedBaseSet))
 		for ord := range shadowedBaseSet {
 			sortedShadowOrds = append(sortedShadowOrds, ord)
@@ -264,8 +375,8 @@ func computeDeltaReconciliation(
 				return deltaReconcileResult{}, lookupErr
 			}
 			if !ok {
-				return deltaReconcileResult{}, fmt.Errorf("%w: %w: shadowed base ordinal %d missing from base document length table",
-					ErrInvalidStats, ErrCorruptStats, ord)
+				return deltaReconcileResult{}, fmt.Errorf("%w: %w: shadowed base ordinal %d out of range or missing from base document length table (base_doc_count=%d)",
+					ErrInvalidStats, ErrCorruptStats, ord, baseDocCount)
 			}
 			nextLen, carry := bits.Add64(shadowedBaseDocLen, uint64(dl), 0)
 			if carry != 0 {
@@ -299,7 +410,6 @@ func computeDeltaReconciliation(
 			ErrInvalidStats, ErrCorruptStats, shadowedBaseDocLen, baseTotalDocLen)
 	}
 
-	// Validate Section 5 shadowed term DFs do not exceed shadowedBaseCount.
 	for term, sDF := range shadowedBaseDF {
 		if sDF > shadowedBaseCount {
 			return deltaReconcileResult{}, fmt.Errorf("%w: %w: shadowed df %d for term %q exceeds shadowed base doc count %d",
@@ -357,20 +467,20 @@ func lookupBaseDocLen(
 	docLens []uint32,
 	docLenFn func(baseOrd uint32) (uint32, bool),
 ) (uint32, bool, error) {
+	if uint64(ord) >= baseDocCount {
+		return 0, false, nil
+	}
 	if docLenFn != nil {
 		dl, ok := docLenFn(ord)
 		return dl, ok, nil
 	}
 	if len(docLens) > 0 {
-		if uint64(ord) >= baseDocCount || uint64(ord) >= uint64(len(docLens)) {
+		if uint64(ord) >= uint64(len(docLens)) {
 			return 0, false, nil
 		}
 		return docLens[ord], true, nil
 	}
 	if baseTotalDocLen == 0 {
-		if uint64(ord) >= baseDocCount {
-			return 0, false, nil
-		}
 		return 0, true, nil
 	}
 	return 0, false, fmt.Errorf("%w: shadowed base ordinal %d requires DocLens or DocLenFn when base_total_doc_len > 0",
@@ -413,11 +523,13 @@ func mapDeltaErr(err error) error {
 //     freshly compacted single-segment corpus exactly.
 func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) {
 	if base.DocCount == 0 && base.TotalDocLen != 0 {
-		return nil, fmt.Errorf("%w: %w: non-zero base_total_doc_len %d with zero base_doc_count",
-			ErrInvalidStats, ErrCorruptStats, base.TotalDocLen)
+		return nil, fmt.Errorf("%w: non-zero base_total_doc_len %d with zero base_doc_count",
+			ErrInvalidStats, base.TotalDocLen)
 	}
 
-	// Validate base terms up front.
+	// Validate ALL base terms up front (including DF == 0 entries so duplicate
+	// terms are always caught and PreserveBaseTermIDs reserves retired IDs).
+	seenBaseTerms := make(map[string]struct{}, len(base.Terms))
 	baseDF := make(map[string]uint64, len(base.Terms))
 	var (
 		baseTermID  map[string]uint32
@@ -434,16 +546,13 @@ func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) 
 			return nil, fmt.Errorf("%w: base term[%d] must be non-empty valid UTF-8", ErrInvalidStats, i)
 		}
 		if bt.DF > base.DocCount {
-			return nil, fmt.Errorf("%w: %w: base term %q df %d exceeds base_doc_count %d",
-				ErrInvalidStats, ErrCorruptStats, bt.Term, bt.DF, base.DocCount)
+			return nil, fmt.Errorf("%w: base term %q df %d exceeds base_doc_count %d",
+				ErrInvalidStats, bt.Term, bt.DF, base.DocCount)
 		}
-		if _, dup := baseDF[bt.Term]; dup {
+		if _, dup := seenBaseTerms[bt.Term]; dup {
 			return nil, fmt.Errorf("%w: duplicate base term %q", ErrInvalidStats, bt.Term)
 		}
-		if bt.DF == 0 {
-			continue
-		}
-		baseDF[bt.Term] = bt.DF
+		seenBaseTerms[bt.Term] = struct{}{}
 		if base.PreserveBaseTermIDs {
 			if _, dupID := seenBaseIDs[bt.TermID]; dupID {
 				return nil, fmt.Errorf("%w: duplicate base term_id %d", ErrInvalidStats, bt.TermID)
@@ -455,12 +564,16 @@ func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) 
 				hasBaseID = true
 			}
 		}
+		if bt.DF > 0 {
+			baseDF[bt.Term] = bt.DF
+		}
 	}
 
 	rec, err := computeDeltaReconciliation(
 		base.BaseGen,
 		base.DocCount,
 		base.TotalDocLen,
+		len(baseDF) > 0,
 		base.DocLens,
 		base.DocLenFn,
 		base.ResolveExternalID,
@@ -567,18 +680,21 @@ type overlayTermEntry struct {
 }
 
 // StatsOverlay is an immutable, concurrency-safe O(|touched|) lexical statistics
-// snapshot layered over an immutable base *StatsFile and a *delta.DeltaStack.
+// snapshot layered over a pure base *StatsFile and a *delta.DeltaStack.
 //
 // Unlike Reconcile/BuildCombined (which materialize the full post-delta
 // vocabulary), NewOverlay stores ONLY terms whose DF changed (including base
 // terms whose live DF dropped to 0) plus brand-new delta terms, while keeping
-// all existing base TermIDs intact. Every query method (DF, IDF, BM25Score,
+// all existing base TermIDs intact. Every hot query method (DF, IDF, BM25Score,
 // BM25ScoreBatch, DFByTerm, IDFByTerm, BM25ScoreByTerm, LookupTermID,
-// LiveDocCount, AvgDocLen) runs with 0 allocs/op and MemStats.Mallocs == 0.
+// LiveDocCount, AvgDocLen, CheckOpen, DFChecked, DFByTermChecked) runs with
+// 0 allocs/op and MemStats.Mallocs == 0.
 //
-// Ownership: StatsOverlay borrows base and does NOT close base on Close().
-// Callers must keep base open for the lifetime of StatsOverlay; closing base
-// early causes untouched-term lookups to fail closed safely without crashing.
+// Ownership and closed-base behavior:
+//   - StatsOverlay borrows base and does NOT close base on Close().
+//   - Callers must keep base open for the lifetime of StatsOverlay. If base is
+//     closed early, Closed() becomes true, CheckOpen()/DFChecked()/WithFaultGuard
+//     return ErrClosed, and non-error hot accessors uniformly return 0 / false.
 type StatsOverlay struct {
 	closeMu  sync.Mutex
 	pinState atomic.Int64
@@ -601,8 +717,12 @@ type StatsOverlay struct {
 	overrideTermBlob []byte
 }
 
-// NewOverlay builds an immutable O(|touched|) StatsOverlay over an open base
-// *StatsFile and a *delta.DeltaStack.
+// NewOverlay builds an immutable O(|touched|) StatsOverlay over an open, pure
+// base *StatsFile (IsPureBase() == true) and a *delta.DeltaStack.
+//
+// Rejects already-reconciled StatsFiles (DeltaSeq != 0, ShadowedBaseDocCount != 0,
+// or LiveDeltaDocCount != 0) with ErrInvalidStats so deltas can never be applied
+// twice or against a shifted ordinal space.
 //
 // If base has VocabSize > 0, base must include Section 1 (HasTermDict == true)
 // because VDELTA01 indexes UTF-8 term strings. Brand-new delta terms not present
@@ -615,6 +735,11 @@ func NewOverlay(base *StatsFile, stack *delta.DeltaStack, opts OverlayOptions) (
 	if base.Closed() {
 		return nil, ErrClosed
 	}
+	// B5: Reject non-pure / already-reconciled StatsFile as overlay base.
+	if !base.IsPureBase() {
+		return nil, fmt.Errorf("%w: NewOverlay requires a pure base StatsFile (DeltaSeq==0, ShadowedBaseDocCount==0, LiveDeltaDocCount==0), got delta_seq=%d shadowed_base=%d live_delta=%d",
+			ErrInvalidStats, base.DeltaSeq(), base.Header().ShadowedBaseDocCount, base.Header().LiveDeltaDocCount)
+	}
 	if base.VocabSize() > 0 && !base.HasTermDict() {
 		return nil, fmt.Errorf("%w: base StatsFile with vocab_size %d requires term dictionary for delta overlay",
 			ErrInvalidStats, base.VocabSize())
@@ -624,6 +749,7 @@ func NewOverlay(base *StatsFile, stack *delta.DeltaStack, opts OverlayOptions) (
 		base.BaseGen(),
 		base.LiveDocCount(),
 		base.LiveTotalDocLen(),
+		base.VocabSize() > 0,
 		opts.DocLens,
 		opts.DocLenFn,
 		opts.ResolveExternalID,
@@ -642,11 +768,14 @@ func NewOverlay(base *StatsFile, stack *delta.DeltaStack, opts OverlayOptions) (
 		termBlob   []byte
 	)
 
+	// Use pinned internal base accessors inside base.WithFaultGuard so a
+	// concurrent base.Close() cannot cause nested re-pins to return empty/0
+	// results mid-build; verify base remains open before exiting.
 	if err := base.WithFaultGuard(func() error {
 		if base.VocabSize() > 0 {
-			maxID, _, ok := base.TermStatAt(uint32(base.VocabSize() - 1))
+			maxID, _, ok := base.termStatAtPinned(uint32(base.VocabSize() - 1))
 			if !ok {
-				return ErrClosed
+				return ErrCorruptStats
 			}
 			nextTermID = uint64(maxID) + 1
 		}
@@ -655,10 +784,10 @@ func NewOverlay(base *StatsFile, stack *delta.DeltaStack, opts OverlayOptions) (
 		// deterministic TermID assignment for brand-new delta-only terms.
 		var totalTermBytes uint64
 		for _, term := range rec.touchedTerms {
-			baseID, inBase := base.LookupTermID(term)
+			baseID, _, inBase := base.lookupTermPinned(term)
 			var baseDF uint64
 			if inBase {
-				baseDF = base.DF(baseID)
+				baseDF = base.dfPinned(baseID)
 			}
 			sDF := rec.shadowedBaseDF[term]
 			if sDF > baseDF {
@@ -728,20 +857,46 @@ func NewOverlay(base *StatsFile, stack *delta.DeltaStack, opts OverlayOptions) (
 			termBlob = append(termBlob, term...)
 			totalTermBytes = nextBytes
 		}
+
+		slices.SortFunc(byID, func(a, c overlayIDEntry) int {
+			if a.termID < c.termID {
+				return -1
+			}
+			if a.termID > c.termID {
+				return 1
+			}
+			return 0
+		})
+
+		// B2 safety check: if base.MaxDF() > rec.liveDocCount, verify that NO
+		// untouched base term retains df > liveDocCount (for example due to an
+		// incomplete Section 5 table).
+		if base.MaxDF() > rec.liveDocCount {
+			var staleErr error
+			base.forEachTermStatPinned(func(termID uint32, baseDF uint64) bool {
+				if baseDF <= rec.liveDocCount {
+					return true
+				}
+				// Must be present in byID (and byID already verified <= rec.liveDocCount).
+				if _, hit := lookupOverlayIDSlice(byID, termID); !hit {
+					staleErr = fmt.Errorf("%w: %w: untouched base term_id %d has df %d exceeding live_doc_count %d",
+						ErrInvalidStats, ErrCorruptStats, termID, baseDF, rec.liveDocCount)
+					return false
+				}
+				return true
+			})
+			if staleErr != nil {
+				return staleErr
+			}
+		}
+
+		if base.Closed() {
+			return ErrClosed
+		}
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-
-	slices.SortFunc(byID, func(a, c overlayIDEntry) int {
-		if a.termID < c.termID {
-			return -1
-		}
-		if a.termID > c.termID {
-			return 1
-		}
-		return 0
-	})
 
 	return &StatsOverlay{
 		drainCh:              make(chan struct{}),
@@ -761,8 +916,24 @@ func NewOverlay(base *StatsFile, stack *delta.DeltaStack, opts OverlayOptions) (
 	}, nil
 }
 
+func lookupOverlayIDSlice(entries []overlayIDEntry, termID uint32) (uint64, bool) {
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if entries[mid].termID < termID {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(entries) && entries[lo].termID == termID {
+		return entries[lo].df, true
+	}
+	return 0, false
+}
+
 func (o *StatsOverlay) pin() bool {
-	if o == nil {
+	if o == nil || o.drainCh == nil {
 		return false
 	}
 	for {
@@ -777,7 +948,7 @@ func (o *StatsOverlay) pin() bool {
 }
 
 func (o *StatsOverlay) unpin() {
-	if o == nil {
+	if o == nil || o.drainCh == nil {
 		return
 	}
 	for {
@@ -834,9 +1005,22 @@ func (o *StatsOverlay) Close() error {
 	return nil
 }
 
-// Closed reports whether o is nil or has been closed.
+// Closed reports whether o is nil, zero-value, closed, or its borrowed base
+// *StatsFile has been closed. Zero allocations.
 func (o *StatsOverlay) Closed() bool {
-	return o == nil || (o.pinState.Load()&overlayClosedBit) != 0
+	if o == nil || o.drainCh == nil || (o.pinState.Load()&overlayClosedBit) != 0 {
+		return true
+	}
+	return o.base != nil && o.base.Closed()
+}
+
+// CheckOpen returns ErrClosed if o or its borrowed base *StatsFile is closed,
+// or nil otherwise. Zero allocations.
+func (o *StatsOverlay) CheckOpen() error {
+	if o.Closed() {
+		return ErrClosed
+	}
+	return nil
 }
 
 // WithFaultGuard pins o and wraps fn in base.WithFaultGuard (when base != nil)
@@ -943,20 +1127,7 @@ func (o *StatsOverlay) OverrideCount() int {
 }
 
 func (o *StatsOverlay) lookupOverrideID(termID uint32) (uint64, bool) {
-	entries := o.overrideByID
-	lo, hi := 0, len(entries)
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		if entries[mid].termID < termID {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo < len(entries) && entries[lo].termID == termID {
-		return entries[lo].df, true
-	}
-	return 0, false
+	return lookupOverlayIDSlice(o.overrideByID, termID)
 }
 
 func (o *StatsOverlay) lookupOverrideTerm(term string) (termID uint32, df uint64, found bool) {
@@ -982,21 +1153,75 @@ func (o *StatsOverlay) lookupOverrideTerm(term string) (termID uint32, df uint64
 	return e.termID, e.df, true
 }
 
-// DF returns the exact combined document frequency of termID (0 if absent, dead,
-// or closed). Checks the compact override table first (O(log K)), falling back
-// to base.DF (O(1) dense / O(log V) sparse). Zero allocations.
-func (o *StatsOverlay) DF(termID uint32) uint64 {
+// DFChecked returns the exact combined document frequency of termID, or
+// ErrClosed if o or its borrowed base *StatsFile has been closed. Zero allocations.
+func (o *StatsOverlay) DFChecked(termID uint32) (uint64, error) {
 	if !o.pin() {
-		return 0
+		return 0, ErrClosed
 	}
 	defer o.unpin()
-	if df, hit := o.lookupOverrideID(termID); hit {
-		return df
-	}
 	if o.base != nil {
-		return o.base.DF(termID)
+		if o.base.region == nil || !o.base.region.Pin() {
+			return 0, ErrClosed
+		}
+		defer o.base.region.Unpin()
+		if df, hit := o.lookupOverrideID(termID); hit {
+			return df, nil
+		}
+		return o.base.dfPinned(termID), nil
 	}
-	return 0
+	if df, hit := o.lookupOverrideID(termID); hit {
+		return df, nil
+	}
+	return 0, nil
+}
+
+// DFByTermChecked returns the exact combined document frequency of UTF-8 term
+// string, or ErrClosed if o or its borrowed base *StatsFile has been closed.
+// Zero allocations.
+func (o *StatsOverlay) DFByTermChecked(term string) (uint64, error) {
+	if !o.pin() {
+		return 0, ErrClosed
+	}
+	defer o.unpin()
+	if o.base != nil {
+		if o.base.region == nil || !o.base.region.Pin() {
+			return 0, ErrClosed
+		}
+		defer o.base.region.Unpin()
+		if term == "" {
+			return 0, nil
+		}
+		if _, df, hit := o.lookupOverrideTerm(term); hit {
+			return df, nil
+		}
+		if !o.base.hasTermDict {
+			return 0, nil
+		}
+		_, entryIdx, ok := o.base.lookupTermPinned(term)
+		if !ok {
+			return 0, nil
+		}
+		_, df, _ := o.base.termStatAtPinned(entryIdx)
+		return df, nil
+	}
+	if term == "" {
+		return 0, nil
+	}
+	if _, df, hit := o.lookupOverrideTerm(term); hit {
+		return df, nil
+	}
+	return 0, nil
+}
+
+// DF returns the exact combined document frequency of termID (0 if absent, dead,
+// or if o or its borrowed base is closed). Checks the compact override table
+// first (O(log K)), falling back to base (O(1) dense / O(log V) sparse).
+// Callers requiring explicit closed-state errors may use DFChecked or CheckOpen.
+// Zero allocations.
+func (o *StatsOverlay) DF(termID uint32) uint64 {
+	df, _ := o.DFChecked(termID)
+	return df
 }
 
 // IDF returns the exact combined smoothed Lucene/BM25 IDF of termID.
@@ -1063,39 +1288,41 @@ func (o *StatsOverlay) BM25PlusScoreBatch(tfs, docLens []uint32, termID uint32, 
 }
 
 // LookupTermID resolves a live UTF-8 term string to its TermID in the combined
-// view. Returns (0, false) if the term is absent, dead (live DF == 0), or o is
-// closed. Zero allocations.
+// view. Returns (0, false) if the term is absent, dead (live DF == 0), or if o
+// or its borrowed base is closed. Zero allocations.
 func (o *StatsOverlay) LookupTermID(term string) (uint32, bool) {
 	if term == "" || !o.pin() {
 		return 0, false
 	}
 	defer o.unpin()
+	if o.base != nil {
+		if o.base.region == nil || !o.base.region.Pin() {
+			return 0, false
+		}
+		defer o.base.region.Unpin()
+		if id, df, hit := o.lookupOverrideTerm(term); hit {
+			if df == 0 {
+				return 0, false
+			}
+			return id, true
+		}
+		id, _, ok := o.base.lookupTermPinned(term)
+		return id, ok
+	}
 	if id, df, hit := o.lookupOverrideTerm(term); hit {
 		if df == 0 {
 			return 0, false
 		}
 		return id, true
 	}
-	if o.base != nil {
-		return o.base.LookupTermID(term)
-	}
 	return 0, false
 }
 
-// DFByTerm returns the exact combined document frequency of UTF-8 term string.
-// Zero allocations.
+// DFByTerm returns the exact combined document frequency of UTF-8 term string
+// (0 if absent, dead, or if o or its borrowed base is closed). Zero allocations.
 func (o *StatsOverlay) DFByTerm(term string) uint64 {
-	if term == "" || !o.pin() {
-		return 0
-	}
-	defer o.unpin()
-	if _, df, hit := o.lookupOverrideTerm(term); hit {
-		return df
-	}
-	if o.base != nil {
-		return o.base.DFByTerm(term)
-	}
-	return 0
+	df, _ := o.DFByTermChecked(term)
+	return df
 }
 
 // IDFByTerm returns the exact combined smoothed Lucene/BM25 IDF of term.
@@ -1156,13 +1383,12 @@ func (o *StatsOverlay) toBuilder() (*Builder, error) {
 		return nil, err
 	}
 
-	// Collect all surviving base terms (with overridden DFs applied and dead
-	// terms omitted), plus brand-new delta-only terms, producing canonical
-	// dense lexicographic TermIDs.
-	var addErr error
+	// Collect all surviving base terms using pinned internal accessors inside
+	// base.WithFaultGuard so concurrent base.Close() can never truncate output.
 	if o.base != nil && o.base.VocabSize() > 0 {
+		var addErr error
 		if err := o.base.WithFaultGuard(func() error {
-			o.base.ForEachTerm(func(termBytes []byte, termID uint32, baseDF uint64) bool {
+			o.base.forEachTermPinned(func(termBytes []byte, termID uint32, baseDF uint64) bool {
 				df := baseDF
 				if ovDF, hit := o.lookupOverrideID(termID); hit {
 					df = ovDF
@@ -1176,7 +1402,13 @@ func (o *StatsOverlay) toBuilder() (*Builder, error) {
 				}
 				return true
 			})
-			return addErr
+			if addErr != nil {
+				return addErr
+			}
+			if o.base.Closed() {
+				return ErrClosed
+			}
+			return nil
 		}); err != nil {
 			return nil, err
 		}
@@ -1194,6 +1426,10 @@ func (o *StatsOverlay) toBuilder() (*Builder, error) {
 		if err := b.AddTerm(termStr, e.df); err != nil {
 			return nil, err
 		}
+	}
+	if b.VocabSize() != o.vocabSize {
+		return nil, fmt.Errorf("%w: materialized vocab_size %d != overlay vocab_size %d",
+			ErrCorruptStats, b.VocabSize(), o.vocabSize)
 	}
 	return b, nil
 }

@@ -56,19 +56,19 @@ type BuilderConfig struct {
 // Validate checks that c defines consistent corpus-level lexical statistics.
 func (c BuilderConfig) Validate() error {
 	if c.LiveDocCount == 0 && c.LiveTotalDocLen != 0 {
-		return fmt.Errorf("%w: %w: non-zero live_total_doc_len %d with zero live_doc_count",
-			ErrInvalidStats, ErrCorruptStats, c.LiveTotalDocLen)
+		return fmt.Errorf("%w: non-zero live_total_doc_len %d with zero live_doc_count",
+			ErrInvalidStats, c.LiveTotalDocLen)
 	}
 	baseDocs, shadowedBase, liveDelta := c.resolvedProvenance()
 	if shadowedBase > baseDocs {
-		return fmt.Errorf("%w: %w: shadowed_base_doc_count %d exceeds base_doc_count %d",
-			ErrInvalidStats, ErrCorruptStats, shadowedBase, baseDocs)
+		return fmt.Errorf("%w: shadowed_base_doc_count %d exceeds base_doc_count %d",
+			ErrInvalidStats, shadowedBase, baseDocs)
 	}
 	surviving := baseDocs - shadowedBase
 	gotLive, carry := bits.Add64(surviving, liveDelta, 0)
 	if carry != 0 || gotLive != c.LiveDocCount {
-		return fmt.Errorf("%w: %w: provenance (%d - %d + %d) != live_doc_count %d",
-			ErrInvalidStats, ErrCorruptStats, baseDocs, shadowedBase, liveDelta, c.LiveDocCount)
+		return fmt.Errorf("%w: provenance (%d - %d + %d) != live_doc_count %d",
+			ErrInvalidStats, baseDocs, shadowedBase, liveDelta, c.LiveDocCount)
 	}
 	return nil
 }
@@ -234,11 +234,11 @@ func (b *Builder) validateDF(df uint64, term string) error {
 	}
 	if df > b.cfg.LiveDocCount {
 		if term != "" {
-			return fmt.Errorf("%w: %w: term %q df %d exceeds live_doc_count %d",
-				ErrInvalidStats, ErrCorruptStats, term, df, b.cfg.LiveDocCount)
+			return fmt.Errorf("%w: term %q df %d exceeds live_doc_count %d",
+				ErrInvalidStats, term, df, b.cfg.LiveDocCount)
 		}
-		return fmt.Errorf("%w: %w: term df %d exceeds live_doc_count %d",
-			ErrInvalidStats, ErrCorruptStats, df, b.cfg.LiveDocCount)
+		return fmt.Errorf("%w: term df %d exceeds live_doc_count %d",
+			ErrInvalidStats, df, b.cfg.LiveDocCount)
 	}
 	return nil
 }

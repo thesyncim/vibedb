@@ -11,15 +11,35 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func openUnixRetry(path string, flags int, mode uint32) (int, error) {
+	for {
+		fd, err := unix.Open(path, flags, mode)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return fd, err
+	}
+}
+
+func fsyncUnixRetry(fd int) error {
+	for {
+		err := unix.Fsync(fd)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return err
+	}
+}
+
 // openMmapNoFollow opens path read-only with O_NOFOLLOW|O_NOCTTY|O_NONBLOCK so
-// symbolic links and special device nodes are rejected atomically, verifies the
-// descriptor refers to a regular file, memory-maps it read-only, and wraps the
-// mapping in a storeio.MmapRegion with an explicit munmap callback invoked only
-// after MmapRegion.Close drains every active reader pin.
+// symbolic links at the leaf and special device nodes are rejected atomically,
+// verifies the descriptor refers to a regular file, memory-maps it read-only,
+// and wraps the mapping in a storeio.MmapRegion with an explicit munmap
+// callback invoked only after MmapRegion.Close drains every active reader pin.
 func openMmapNoFollow(path string) (*storeio.MmapRegion, func() error, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
+	fd, err := openUnixRetry(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
 	if err != nil {
-		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EMLINK) {
+		if isSymlinkOpenErr(err) {
 			return nil, nil, fmt.Errorf("%w: %q: %w", ErrSymlink, path, err)
 		}
 		return nil, nil, &os.PathError{Op: "open", Path: path, Err: err}
@@ -68,12 +88,17 @@ func madviseRandom(data []byte) {
 	}
 }
 
+// syncDir fsyncs the parent directory dir so newly linked sidecars and orphan
+// sweeps are durable across power loss. Intentionally omits O_NOFOLLOW so
+// symlinked parent directories (such as /tmp -> /private/tmp on macOS or
+// symlinked data volume mounts) succeed cleanly while O_NOFOLLOW remains
+// enforced on regular sidecar files.
 func syncDir(dir string) error {
-	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
+	fd, err := openUnixRetry(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
 	if err != nil {
 		return &os.PathError{Op: "open", Path: dir, Err: err}
 	}
-	syncErr := unix.Fsync(fd)
+	syncErr := fsyncUnixRetry(fd)
 	closeErr := unix.Close(fd)
 	if syncErr != nil {
 		return syncErr
