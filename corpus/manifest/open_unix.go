@@ -185,7 +185,7 @@ func walkParentDirFD(rootFD int, parts []string, root *os.Root, fullPath string)
 
 // syncRegularArtifact fsyncs an already-opened regular file descriptor on Unix.
 func syncRegularArtifact(_ *os.Root, _ *os.File, f *os.File, relPath string, _ os.FileInfo) error {
-	if err := f.Sync(); err != nil {
+	if err := fullSyncFile(f); err != nil {
 		return fmt.Errorf("manifest: fsync artifact %q: %w", relPath, err)
 	}
 	return nil
@@ -392,7 +392,13 @@ func openatRetry(dirfd int, name string, flags int, mode uint32) (int, error) {
 	}
 }
 
+// fsyncRetry durably flushes a raw descriptor (a directory or artifact) using
+// the platform's strongest flush primitive.
 func fsyncRetry(fd int) error {
+	return fullSyncFD(fd)
+}
+
+func plainFsyncRetry(fd int) error {
 	for {
 		err := unix.Fsync(fd)
 		if errors.Is(err, unix.EINTR) {
@@ -400,6 +406,22 @@ func fsyncRetry(fd int) error {
 		}
 		return err
 	}
+}
+
+// fullSyncFile durably flushes f using the platform's strongest flush
+// primitive (fcntl(F_FULLFSYNC) on darwin, fsync(2) elsewhere).
+func fullSyncFile(f *os.File) error {
+	rawConn, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var syncErr error
+	if ctrlErr := rawConn.Control(func(fd uintptr) {
+		syncErr = fullSyncFD(int(fd))
+	}); ctrlErr != nil {
+		return ctrlErr
+	}
+	return syncErr
 }
 
 func classifyUnixOpenErr(root *os.Root, checkPath, fullPath string, err error, expectDir bool) error {
@@ -444,7 +466,7 @@ func syncDirFile(dirFile *os.File, label string, syncHook func(label string) err
 	if dirFile == nil {
 		return nil
 	}
-	return dirFile.Sync()
+	return fullSyncFile(dirFile)
 }
 
 func syncPathDir(dirPath string) error {

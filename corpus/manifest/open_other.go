@@ -244,6 +244,11 @@ func verifyNoSymlinkParentsOther(root *os.Root, relPath string) error {
 	return nil
 }
 
+// fullSyncFile flushes f to durable storage.
+func fullSyncFile(f *os.File) error {
+	return f.Sync()
+}
+
 func syncDirFile(dirFile *os.File, label string, syncHook func(label string) error) error {
 	if syncHook != nil {
 		if err := syncHook(label); err != nil {

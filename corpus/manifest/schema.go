@@ -38,6 +38,20 @@ const (
 	// LockFilename is the exclusive directory lock file managed by Manager.
 	LockFilename = ".manifest.lock"
 
+	// GenHWMFilename is the generation high-water-mark file. Its content uses
+	// the CURRENT pointer format and records the highest generation number ever
+	// made visible through CURRENT, so a generation number is never reused and
+	// CURRENT is never accepted behind it.
+	GenHWMFilename = "GEN_HWM"
+
+	// StagingDirname is the reserved subdirectory containing staged candidate
+	// manifests awaiting a promotion decision. Crash recovery never touches it.
+	StagingDirname = "staging"
+
+	// PinsDirname is the reserved subdirectory containing cross-process reader
+	// pin files and the pin registry lock.
+	PinsDirname = "pins"
+
 	// TempPrefix marks temporary staging files written prior to atomic rename
 	// and swept during Open crash recovery.
 	TempPrefix = ".tmp-"
@@ -109,7 +123,21 @@ type GenerationManifest struct {
 	ShadowBitmap    *ArtifactRef     `json:"shadow_bitmap,omitempty"`
 	LexStats        LexStats         `json:"lexstats"`
 	Freshness       map[string]int64 `json:"freshness"`
+	Rollback        *RollbackMeta    `json:"rollback,omitempty"`
 	ManifestSHA256  string           `json:"manifest_sha256"`
+}
+
+// RollbackMeta marks a generation as a roll-forward republication of an earlier
+// generation's immutable closure. Rollback never moves CURRENT backward: the
+// rolled-back content is published under a fresh generation number that
+// references the same base, deltas, sidecars, and shadow bitmap as RollbackOf.
+type RollbackMeta struct {
+	// RollbackOf is the earlier generation whose closure is republished
+	// (1 <= RollbackOf < Gen).
+	RollbackOf uint64 `json:"rollback_of"`
+	// TargetManifestSHA256 is the canonical ManifestSHA256 of generation
+	// RollbackOf at the time the rollback was planned.
+	TargetManifestSHA256 string `json:"target_manifest_sha256"`
 }
 
 // manifestBody mirrors GenerationManifest without ManifestSHA256 so the
@@ -124,6 +152,7 @@ type manifestBody struct {
 	ShadowBitmap    *ArtifactRef     `json:"shadow_bitmap,omitempty"`
 	LexStats        LexStats         `json:"lexstats"`
 	Freshness       map[string]int64 `json:"freshness"`
+	Rollback        *RollbackMeta    `json:"rollback,omitempty"`
 }
 
 // ManifestFilename returns the canonical filename for generation gen
@@ -196,6 +225,10 @@ func (m *GenerationManifest) Clone() *GenerationManifest {
 	if m.Freshness != nil {
 		cp.Freshness = make(map[string]int64, len(m.Freshness))
 		maps.Copy(cp.Freshness, m.Freshness)
+	}
+	if m.Rollback != nil {
+		rb := *m.Rollback
+		cp.Rollback = &rb
 	}
 	return &cp
 }
@@ -305,6 +338,15 @@ func (m *GenerationManifest) validateBody() error {
 			return fmt.Errorf("%w: freshness[%q] must be >= 0, got %d", ErrInvalidManifest, src, ts)
 		}
 	}
+
+	if rb := m.Rollback; rb != nil {
+		if rb.RollbackOf == 0 || rb.RollbackOf >= m.Gen {
+			return fmt.Errorf("%w: rollback_of %d must be in [1, %d)", ErrInvalidRollback, rb.RollbackOf, m.Gen)
+		}
+		if err := ValidateSHA256(rb.TargetManifestSHA256); err != nil {
+			return fmt.Errorf("%w: target_manifest_sha256: %w", ErrInvalidRollback, err)
+		}
+	}
 	return nil
 }
 
@@ -393,6 +435,7 @@ func (m *GenerationManifest) canonicalBody() manifestBody {
 		ShadowBitmap:    norm.ShadowBitmap,
 		LexStats:        norm.LexStats,
 		Freshness:       norm.Freshness,
+		Rollback:        norm.Rollback,
 	}
 }
 
@@ -475,6 +518,7 @@ var (
 		"shadow_bitmap":     "artifact_opt",
 		"lexstats":          "lexstats",
 		"freshness":         "freshness",
+		"rollback":          "rollback_opt",
 		"manifest_sha256":   "scalar",
 	}
 	artifactFields = map[string]struct{}{
@@ -489,6 +533,9 @@ var (
 	}
 	lexStatsFields = map[string]struct{}{
 		"doc_count": {}, "total_tokens": {}, "avg_doc_len": {}, "vocab_size": {},
+	}
+	rollbackFields = map[string]struct{}{
+		"rollback_of": {}, "target_manifest_sha256": {},
 	}
 )
 
@@ -548,6 +595,10 @@ func validateStrictManifestJSON(data []byte) error {
 			}
 		case "freshness":
 			if err := validateStrictMapObject(dec, key); err != nil {
+				return err
+			}
+		case "rollback_opt":
+			if err := validateStrictObject(dec, key, rollbackFields, true); err != nil {
 				return err
 			}
 		}
@@ -702,6 +753,12 @@ func manifestsEqual(a, b *GenerationManifest) bool {
 	if a.ShadowBitmap != nil && *a.ShadowBitmap != *b.ShadowBitmap {
 		return false
 	}
+	if (a.Rollback == nil) != (b.Rollback == nil) {
+		return false
+	}
+	if a.Rollback != nil && *a.Rollback != *b.Rollback {
+		return false
+	}
 	if len(a.Deltas) != len(b.Deltas) {
 		return false
 	}
@@ -739,7 +796,8 @@ func ValidateSHA256(digest string) error {
 // strictly inside the manifest directory: valid UTF-8, no absolute paths, no
 // "..", no ".", no backslashes, no drive/volume specifiers, no control
 // characters, no hidden dotfiles/temp names, no reserved manifest control
-// filenames, and no Windows reserved device names.
+// filenames or reserved staging/pin subdirectories, and no Windows reserved
+// device names.
 func ValidateRelativePath(p string) error {
 	if p == "" {
 		return fmt.Errorf("%w: empty path", ErrUnsafePath)
@@ -805,7 +863,8 @@ func hasControlChar(s string) bool {
 
 func isReservedControlName(name string) bool {
 	upper := strings.ToUpper(name)
-	if upper == CurrentFilename || upper == strings.ToUpper(LockFilename) {
+	if upper == CurrentFilename || upper == strings.ToUpper(LockFilename) || upper == GenHWMFilename ||
+		upper == strings.ToUpper(StagingDirname) || upper == strings.ToUpper(PinsDirname) {
 		return true
 	}
 	if strings.HasPrefix(upper, ManifestPrefix) {

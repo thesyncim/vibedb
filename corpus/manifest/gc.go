@@ -15,6 +15,15 @@ type GCReport struct {
 	SkippedPinned       []uint64
 	RetainedGenerations []uint64
 	ReclaimedBytes      int64
+	// StalePinsRemoved counts cross-process pin files removed because the
+	// reader that created them is gone.
+	StalePinsRemoved int
+	// StagedRootArtifacts counts artifact paths kept alive only because a
+	// staged candidate inside the staging grace period references them.
+	StagedRootArtifacts int
+	// ExpiredStagedCandidates lists staged candidates removed because they
+	// outlived the staging grace period.
+	ExpiredStagedCandidates []string
 }
 
 // CollectGarbage removes unpinned generations (refcount == 0) older than the
@@ -27,6 +36,15 @@ type GCReport struct {
 // artifact, GC checks both the live path set and os.SameFile against every
 // live artifact's os.FileInfo to guard against case-insensitive and NFC/NFD
 // aliasing on macOS and Windows filesystems.
+//
+// A generation pinned by a cross-process Reader (a locked file under pins/) is
+// retained exactly like an in-process pin: CollectGarbage owns the pin registry
+// lock exclusively from its pin scan until artifact removal finishes, so a
+// Reader can never pin a generation that is concurrently being collected.
+//
+// Every artifact referenced by a staged candidate manifest younger than the
+// staging grace period is a root. Candidates past the grace period are removed
+// and the artifacts only they referenced become reclaimable.
 //
 // The current generation is always protected regardless of keepLastN (keepLastN
 // == 0 behaves identically to keepLastN == 1, retaining only the latest
@@ -63,10 +81,27 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 		pendingRetry  []string
 	)
 
+	if m.latestGen.Load() == 0 {
+		return GCReport{}, nil
+	}
+
+	// Roots held outside this process's memory: cross-process reader pins and
+	// staged candidates. Both are read before any generation is reaped, and a
+	// failure to read either aborts the pass with nothing deleted.
+	ext, err := m.lockExternalPins()
+	if err != nil {
+		return GCReport{}, err
+	}
+	defer ext.release()
+	staged, err := m.scanStaging(m.clock())
+	if err != nil {
+		return GCReport{StalePinsRemoved: ext.staleRemoved}, err
+	}
+
 	m.mu.Lock()
 	if m.currentGen == 0 {
 		m.mu.Unlock()
-		return GCReport{}, nil
+		return GCReport{StalePinsRemoved: ext.staleRemoved}, nil
 	}
 	effectiveKeep := max(uint64(keepLastN), 1)
 	var minKeepGen uint64 = 1
@@ -83,6 +118,11 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 	for _, gen := range allGens {
 		slot := m.gens[gen]
 		if gen >= minKeepGen || gen == m.currentGen {
+			retained = append(retained, gen)
+			continue
+		}
+		if ext.pinned[gen] > 0 {
+			skippedPinned = append(skippedPinned, gen)
 			retained = append(retained, gen)
 			continue
 		}
@@ -115,10 +155,21 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 	}
 	m.mu.Unlock()
 
-	if len(reaped) == 0 && len(pendingRetry) == 0 {
+	stagedRootArtifacts := 0
+	for p := range staged.rootPaths {
+		if _, seen := livePaths[p]; !seen {
+			livePaths[p] = struct{}{}
+			stagedRootArtifacts++
+		}
+	}
+	liveInfos = append(liveInfos, staged.rootInfos...)
+
+	if len(reaped) == 0 && len(pendingRetry) == 0 && len(staged.expiredIDs) == 0 {
 		return GCReport{
 			SkippedPinned:       skippedPinned,
 			RetainedGenerations: retained,
+			StalePinsRemoved:    ext.staleRemoved,
+			StagedRootArtifacts: stagedRootArtifacts,
 		}, nil
 	}
 
@@ -133,6 +184,7 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 	for _, p := range pendingRetry {
 		candidatePaths[p] = struct{}{}
 	}
+	var expiredStaged []string
 
 	var syncHook func(string) error
 	if m.hooks != nil {
@@ -193,7 +245,26 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 				RemovedGenerations:  removedGens,
 				SkippedPinned:       skippedPinned,
 				RetainedGenerations: retained,
+				StalePinsRemoved:    ext.staleRemoved,
+				StagedRootArtifacts: stagedRootArtifacts,
 			}, errors.Join(errs...)
+		}
+	}
+
+	// Remove candidates past the grace period. The artifacts they referenced
+	// become reclaimable only once the candidate itself is durably gone.
+	expiredRemoved := make(map[string]struct{}, len(staged.expiredIDs))
+	for _, id := range staged.expiredIDs {
+		if err := m.removeStagedDir(id); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		expiredStaged = append(expiredStaged, id)
+		expiredRemoved[id] = struct{}{}
+	}
+	if len(expiredRemoved) == len(staged.expiredIDs) {
+		for _, p := range staged.expiredPaths {
+			candidatePaths[p] = struct{}{}
 		}
 	}
 
@@ -253,6 +324,10 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 		SkippedPinned:       skippedPinned,
 		RetainedGenerations: retained,
 		ReclaimedBytes:      reclaimedBytes,
+
+		StalePinsRemoved:        ext.staleRemoved,
+		StagedRootArtifacts:     stagedRootArtifacts,
+		ExpiredStagedCandidates: expiredStaged,
 	}, errors.Join(errs...)
 }
 
