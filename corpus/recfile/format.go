@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+
+	"github.com/cespare/xxhash/v2"
 )
 
 // VREC0001 binary format constants.
@@ -17,6 +19,9 @@ const (
 
 	// MaxRecordSize is the maximum permitted fixed record width in bytes (64 KiB).
 	MaxRecordSize uint32 = 65536
+
+	headerChecksumOff = 32
+	headerChecksumEnd = 40
 )
 
 // Header flag bits and key ordering modes stored in Header.Flags (bytes 40..44).
@@ -53,7 +58,8 @@ var magicBytes = [8]byte{'V', 'R', 'E', 'C', '0', '0', '0', '1'}
 //	[14..16) KeyLen       uint16    sort-key length in bytes (0 = ordinal-only)
 //	[16..24) Count        uint64    number of fixed-width records
 //	[24..32) SchemaTag    uint64    opaque caller-defined schema tag
-//	[32..40) BodyChecksum uint64    XXH64 checksum of the Count*RecordSize body bytes
+//	[32..40) BodyChecksum uint64    XXH64 digest over all body bytes followed by
+//	                                the canonical 64-byte header with bytes [32..40) zeroed
 //	[40..44) Flags        uint32    key-order mode (bits 0..7) and option flags
 //	[44..64) Reserved     [20]byte  must be all zero
 type Header struct {
@@ -269,4 +275,22 @@ func validateLayoutLimit(hdr Header, actualFileSize, maxBytes uint64) (bodyBytes
 			ErrCorrupt, expectedSize, hdr.Count, hdr.RecordSize, actualFileSize)
 	}
 	return bodyBytes, nil
+}
+
+// computeFileChecksum computes the VREC0001 XXH64 integrity digest over all
+// body bytes followed by the canonical 64-byte header with bytes [32..40)
+// zeroed. Hashing the body first lets Writer stream records in a single pass
+// and finalize the header (including final Count) without re-reading the file,
+// while authenticating every header metadata field and every body byte.
+func computeFileChecksum(hdrBytes, body []byte) uint64 {
+	var d xxhash.Digest
+	d.Reset()
+	if len(body) > 0 {
+		_, _ = d.Write(body)
+	}
+	var hdrZeroed [HeaderSize]byte
+	copy(hdrZeroed[:], hdrBytes[:HeaderSize])
+	clear(hdrZeroed[headerChecksumOff:headerChecksumEnd])
+	_, _ = d.Write(hdrZeroed[:])
+	return d.Sum64()
 }

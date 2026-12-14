@@ -3,10 +3,12 @@
 package recfile
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"golang.org/x/sys/unix"
@@ -151,4 +153,188 @@ func TestMmapProtNoneGuardPagesAndFaultRecovery(t *testing.T) {
 	if _, err := openRegion(faultRegion, WithPanicOnFault(true)); !errors.Is(err, ErrFault) {
 		t.Fatalf("openRegion on faulted page = %v, want ErrFault", err)
 	}
+}
+
+func assertCloseDoesNotHang(t *testing.T, r *Reader) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		done <- r.Close()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Reader.Close hung after fault (pin leak)")
+	}
+}
+
+func TestFaultInsidePinnedLookupsDoesNotLeakPin(t *testing.T) {
+	pageSize := os.Getpagesize()
+
+	// 1. KeyOrderUint32LE: fault inside At, FindUint32, RangeUint32, FindBytes,
+	// RangeBytes, and ForEachRangeUint32 under WithFaultGuard, then verify Close
+	// returns promptly without hanging.
+	t.Run("uint32-and-bytes-lookups", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "u32_fault.vrec")
+		const recSize, keyOff = 32, 0
+		const n = 64
+		cfg := Config{
+			RecordSize: recSize,
+			KeyOffset:  keyOff,
+			KeyLen:     4,
+			SchemaTag:  0xFA01,
+			Flags:      KeyOrderUint32LE | FlagAllowDuplicateKeys,
+		}
+		if err := WriteFile(path, cfg, func(w *Writer) error {
+			for i := range n {
+				if err := w.Append(makeUint32Record(recSize, keyOff, uint32(i/2), uint32(i))); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+
+		dataPages := ((len(raw) + pageSize - 1) / pageSize) * pageSize
+		buf, err := unix.Mmap(-1, 0, dataPages, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+		if err != nil {
+			t.Fatalf("Mmap: %v", err)
+		}
+		defer func() { _ = unix.Munmap(buf) }()
+		copy(buf[:len(raw)], raw)
+		if err := unix.Mprotect(buf, unix.PROT_READ); err != nil {
+			t.Fatalf("Mprotect PROT_READ: %v", err)
+		}
+
+		region, err := storeio.NewReadOnlyRegionFromBytes(buf[:len(raw):len(raw)])
+		if err != nil {
+			t.Fatalf("NewReadOnlyRegionFromBytes: %v", err)
+		}
+		r, err := openRegion(region, WithPanicOnFault(true))
+		if err != nil {
+			t.Fatalf("openRegion: %v", err)
+		}
+
+		// Revoke read permissions across the entire mapped file to simulate an
+		// abrupt backing-file truncation (SIGBUS on any subsequent body read).
+		if err := unix.Mprotect(buf, unix.PROT_NONE); err != nil {
+			t.Fatalf("Mprotect PROT_NONE: %v", err)
+		}
+
+		dst := make([]byte, recSize)
+		var kb [4]byte
+		binary.LittleEndian.PutUint32(kb[:], 10)
+
+		lookups := []struct {
+			name string
+			fn   func() error
+		}{
+			{"At", func() error {
+				_ = r.At(0, dst)
+				return nil
+			}},
+			{"FindUint32", func() error {
+				_ = r.FindUint32(10, dst)
+				return nil
+			}},
+			{"RangeUint32", func() error {
+				_, _ = r.RangeUint32(10)
+				return nil
+			}},
+			{"FindBytes", func() error {
+				_ = r.FindBytes(kb[:], dst)
+				return nil
+			}},
+			{"RangeBytes", func() error {
+				_, _ = r.RangeBytes(kb[:])
+				return nil
+			}},
+			{"ForEachRangeUint32", func() error {
+				r.ForEachRangeUint32(10, func([]byte) bool { return true })
+				return nil
+			}},
+		}
+		for _, tc := range lookups {
+			err := r.WithFaultGuard(tc.fn)
+			if !errors.Is(err, ErrFault) {
+				t.Fatalf("%s under WithFaultGuard err = %v, want ErrFault", tc.name, err)
+			}
+		}
+
+		assertCloseDoesNotHang(t, r)
+	})
+
+	// 2. KeyOrderUint64LE: fault inside FindUint64, RangeUint64, ForEachRangeUint64.
+	t.Run("uint64-lookups", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "u64_fault.vrec")
+		const recSize, keyOff = 32, 0
+		cfg := Config{
+			RecordSize: recSize,
+			KeyOffset:  keyOff,
+			KeyLen:     8,
+			SchemaTag:  0xFA02,
+			Flags:      KeyOrderUint64LE,
+		}
+		if err := WriteFile(path, cfg, func(w *Writer) error {
+			for i := uint64(0); i < 32; i++ {
+				if err := w.Append(makeUint64Record(recSize, keyOff, i*10, uint32(i))); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+
+		dataPages := ((len(raw) + pageSize - 1) / pageSize) * pageSize
+		buf, err := unix.Mmap(-1, 0, dataPages, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)
+		if err != nil {
+			t.Fatalf("Mmap: %v", err)
+		}
+		defer func() { _ = unix.Munmap(buf) }()
+		copy(buf[:len(raw)], raw)
+		if err := unix.Mprotect(buf, unix.PROT_READ); err != nil {
+			t.Fatalf("Mprotect PROT_READ: %v", err)
+		}
+
+		region, err := storeio.NewReadOnlyRegionFromBytes(buf[:len(raw):len(raw)])
+		if err != nil {
+			t.Fatalf("NewReadOnlyRegionFromBytes: %v", err)
+		}
+		r, err := openRegion(region, WithPanicOnFault(true))
+		if err != nil {
+			t.Fatalf("openRegion: %v", err)
+		}
+		if err := unix.Mprotect(buf, unix.PROT_NONE); err != nil {
+			t.Fatalf("Mprotect PROT_NONE: %v", err)
+		}
+
+		dst := make([]byte, recSize)
+		for _, tc := range []struct {
+			name string
+			fn   func() error
+		}{
+			{"FindUint64", func() error { _ = r.FindUint64(50, dst); return nil }},
+			{"RangeUint64", func() error { _, _ = r.RangeUint64(50); return nil }},
+			{"ForEachRangeUint64", func() error { r.ForEachRangeUint64(50, func([]byte) bool { return true }); return nil }},
+		} {
+			if err := r.WithFaultGuard(tc.fn); !errors.Is(err, ErrFault) {
+				t.Fatalf("%s under WithFaultGuard err = %v, want ErrFault", tc.name, err)
+			}
+		}
+
+		assertCloseDoesNotHang(t, r)
+	})
 }

@@ -22,8 +22,8 @@ var (
 	// reserved bytes, truncation, trailing bytes, or count/size overflow.
 	ErrCorrupt = errors.New("recfile: corrupt record file")
 
-	// ErrChecksumMismatch indicates a body XXH64 checksum mismatch.
-	ErrChecksumMismatch = errors.New("recfile: body checksum mismatch")
+	// ErrChecksumMismatch indicates a file (header + body) XXH64 checksum mismatch.
+	ErrChecksumMismatch = errors.New("recfile: file checksum mismatch")
 
 	// ErrSchemaMismatch indicates that the file's SchemaTag does not match the
 	// caller's expected non-zero schema tag.

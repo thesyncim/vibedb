@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"testing"
-
-	"github.com/cespare/xxhash/v2"
 )
 
 func buildFuzzSeed(cfg Config, recs [][]byte) []byte {
@@ -14,18 +12,19 @@ func buildFuzzSeed(cfg Config, recs [][]byte) []byte {
 		body = append(body, r...)
 	}
 	hdr := Header{
-		Magic:        magicBytes,
-		RecordSize:   cfg.RecordSize,
-		KeyOffset:    cfg.KeyOffset,
-		KeyLen:       cfg.KeyLen,
-		Count:        uint64(len(recs)),
-		SchemaTag:    cfg.SchemaTag,
-		BodyChecksum: xxhash.Sum64(body),
-		Flags:        cfg.Flags,
+		Magic:      magicBytes,
+		RecordSize: cfg.RecordSize,
+		KeyOffset:  cfg.KeyOffset,
+		KeyLen:     cfg.KeyLen,
+		Count:      uint64(len(recs)),
+		SchemaTag:  cfg.SchemaTag,
+		Flags:      cfg.Flags,
 	}
 	out := make([]byte, HeaderSize+len(body))
 	encodeHeaderUnchecked(out[:HeaderSize], hdr)
 	copy(out[HeaderSize:], body)
+	sum := computeFileChecksum(out[:HeaderSize], body)
+	binary.LittleEndian.PutUint64(out[headerChecksumOff:headerChecksumEnd], sum)
 	return out
 }
 

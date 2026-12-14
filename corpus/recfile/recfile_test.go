@@ -10,7 +10,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -121,8 +120,11 @@ func TestEmptyRecfileAllModes(t *testing.T) {
 			if r.RecordSize() != tc.cfg.RecordSize {
 				t.Fatalf("RecordSize = %d, want %d", r.RecordSize(), tc.cfg.RecordSize)
 			}
-			if h.BodyChecksum != xxhash.Sum64(nil) {
-				t.Fatalf("BodyChecksum = 0x%x, want empty xxhash 0x%x", h.BodyChecksum, xxhash.Sum64(nil))
+			var hdrBuf [HeaderSize]byte
+			encodeHeaderUnchecked(hdrBuf[:], h)
+			wantEmptyChecksum := computeFileChecksum(hdrBuf[:], nil)
+			if h.BodyChecksum != wantEmptyChecksum {
+				t.Fatalf("BodyChecksum = 0x%x, want 0x%x", h.BodyChecksum, wantEmptyChecksum)
 			}
 			if err := r.VerifyChecksum(); err != nil {
 				t.Fatalf("VerifyChecksum: %v", err)
@@ -764,16 +766,19 @@ func TestCorruptionTruncationOverflowAnd386Guards(t *testing.T) {
 		t.Fatalf("Open dir err = %v, want ErrCorrupt", err)
 	}
 
-	// 3. Empty 0-byte file and short header return ErrCorrupt.
+	// 3. Empty 0-byte file and short header return ErrCorrupt (never ErrClosed).
 	emptyPath := filepath.Join(dir, "empty.vrec")
 	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(emptyPath); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("Open 0-byte err = %v, want ErrCorrupt", err)
+	if _, err := Open(emptyPath); !errors.Is(err, ErrCorrupt) || errors.Is(err, ErrClosed) {
+		t.Fatalf("Open 0-byte err = %v, want ErrCorrupt (not ErrClosed)", err)
 	}
-	if _, err := OpenBytes(nil); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("OpenBytes(nil) err = %v, want ErrCorrupt", err)
+	if _, err := OpenBytes(nil); !errors.Is(err, ErrCorrupt) || errors.Is(err, ErrClosed) {
+		t.Fatalf("OpenBytes(nil) err = %v, want ErrCorrupt (not ErrClosed)", err)
+	}
+	if _, err := OpenBytes([]byte{}); !errors.Is(err, ErrCorrupt) || errors.Is(err, ErrClosed) {
+		t.Fatalf("OpenBytes(empty) err = %v, want ErrCorrupt (not ErrClosed)", err)
 	}
 	if _, err := OpenBytes(goodBytes[:HeaderSize-1]); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("OpenBytes short header err = %v, want ErrCorrupt", err)
@@ -843,6 +848,43 @@ func TestCorruptionTruncationOverflowAnd386Guards(t *testing.T) {
 	flippedCsum[32] ^= 0x80
 	if _, err := OpenBytes(flippedCsum); !errors.Is(err, ErrChecksumMismatch) {
 		t.Fatalf("flipped header checksum err = %v, want ErrChecksumMismatch", err)
+	}
+
+	// 9b. Geometrically valid bit-flips in header metadata MUST be caught as ErrChecksumMismatch.
+	flippedKeyOff := clone()
+	binary.LittleEndian.PutUint16(flippedKeyOff[12:14], 4) // 4+4 <= 16, still geometrically valid
+	if _, err := OpenBytes(flippedKeyOff); !errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("flipped KeyOffset err = %v, want ErrChecksumMismatch", err)
+	}
+
+	flippedSchema := clone()
+	flippedSchema[24] ^= 0x01 // SchemaTag bit-flip without WithExpectedSchemaTag
+	if _, err := OpenBytes(flippedSchema); !errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("flipped SchemaTag err = %v, want ErrChecksumMismatch", err)
+	}
+
+	flippedFlags := clone()
+	binary.LittleEndian.PutUint32(flippedFlags[40:44], KeyOrderUint32LE|FlagAllowDuplicateKeys)
+	if _, err := OpenBytes(flippedFlags); !errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("flipped Flags err = %v, want ErrChecksumMismatch", err)
+	}
+
+	// RecordSize*Count preserved (4 * 32 == 8 * 16 == 128 body bytes), still caught by checksum.
+	flippedGeom := clone()
+	binary.LittleEndian.PutUint32(flippedGeom[8:12], 32)
+	binary.LittleEndian.PutUint64(flippedGeom[16:24], 4)
+	if _, err := OpenBytes(flippedGeom); !errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("flipped RecordSize+Count err = %v, want ErrChecksumMismatch", err)
+	}
+
+	// KeyLen flip on a KeyOrderBytes file (4 -> 5, still <= RecordSize).
+	bytesRec := buildFuzzSeed(
+		Config{RecordSize: 16, KeyOffset: 0, KeyLen: 4, Flags: KeyOrderBytes},
+		[][]byte{makeBytesRecord(16, 0, []byte("aaaa"), 1)},
+	)
+	binary.LittleEndian.PutUint16(bytesRec[14:16], 5)
+	if _, err := OpenBytes(bytesRec); !errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("flipped KeyLen err = %v, want ErrChecksumMismatch", err)
 	}
 
 	// 10. Truncated body & trailing bytes -> ErrCorrupt.
@@ -926,7 +968,7 @@ func TestCorruptionTruncationOverflowAnd386Guards(t *testing.T) {
 	copy(tmpRec, unsorted[HeaderSize:HeaderSize+16])
 	copy(unsorted[HeaderSize:HeaderSize+16], unsorted[HeaderSize+16:HeaderSize+32])
 	copy(unsorted[HeaderSize+16:HeaderSize+32], tmpRec)
-	binary.LittleEndian.PutUint64(unsorted[32:40], xxhash.Sum64(unsorted[HeaderSize:]))
+	binary.LittleEndian.PutUint64(unsorted[headerChecksumOff:headerChecksumEnd], computeFileChecksum(unsorted[:HeaderSize], unsorted[HeaderSize:]))
 	rUnsorted, err := OpenBytes(unsorted)
 	if err != nil {
 		t.Fatalf("OpenBytes unsorted valid checksum: %v", err)

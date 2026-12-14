@@ -100,8 +100,10 @@ func NewWriter(path string, cfg Config) (*Writer, error) {
 }
 
 // WriteFile is a convenience helper that opens a Writer, invokes fn to stream
-// records (if fn != nil), and atomically finalizes path. Any error returned by
-// fn or Finalize aborts and removes the temporary file.
+// records (if fn != nil), and atomically finalizes path. Any error before
+// os.Rename aborts and removes the temporary file; if the subsequent parent
+// directory fsync fails after os.Rename succeeds, the published file may
+// already exist at path.
 func WriteFile(path string, cfg Config, fn func(w *Writer) error) error {
 	w, err := NewWriter(path, cfg)
 	if err != nil {
@@ -218,9 +220,15 @@ func (w *Writer) Append(rec []byte) error {
 	return nil
 }
 
-// Finalize flushes buffered records, writes the finalized 64-byte header at
-// offset 0, fsyncs the temporary file, atomically renames it to the target
-// path, and fsyncs the parent directory.
+// Finalize flushes buffered records, folds the canonical header into the
+// streaming XXH64 digest, writes the finalized 64-byte header at offset 0,
+// fsyncs the temporary file, atomically renames it to the target path, and
+// fsyncs the parent directory.
+//
+// Any error prior to os.Rename removes the temporary file without modifying
+// the target path. If the trailing parent-directory fsync fails after
+// os.Rename completes, the file is already published at the target path and
+// is not removed.
 func (w *Writer) Finalize() error {
 	if w == nil || w.closed {
 		return ErrWriterClosed
@@ -248,17 +256,21 @@ func (w *Writer) Finalize() error {
 	}
 
 	hdr := Header{
-		Magic:        magicBytes,
-		RecordSize:   w.cfg.RecordSize,
-		KeyOffset:    w.cfg.KeyOffset,
-		KeyLen:       w.cfg.KeyLen,
-		Count:        w.count,
-		SchemaTag:    w.cfg.SchemaTag,
-		BodyChecksum: w.hasher.Sum64(),
-		Flags:        w.cfg.Flags,
+		Magic:      magicBytes,
+		RecordSize: w.cfg.RecordSize,
+		KeyOffset:  w.cfg.KeyOffset,
+		KeyLen:     w.cfg.KeyLen,
+		Count:      w.count,
+		SchemaTag:  w.cfg.SchemaTag,
+		Flags:      w.cfg.Flags,
 	}
 	var hdrBuf [HeaderSize]byte
+	// Encode with bytes [32..40) zeroed, fold canonical header into the
+	// streaming digest, then populate the finalized checksum slot.
 	encodeHeaderUnchecked(hdrBuf[:], hdr)
+	_, _ = w.hasher.Write(hdrBuf[:])
+	hdr.BodyChecksum = w.hasher.Sum64()
+	binary.LittleEndian.PutUint64(hdrBuf[headerChecksumOff:headerChecksumEnd], hdr.BodyChecksum)
 
 	n, err := w.tmp.WriteAt(hdrBuf[:], 0)
 	if err != nil || n != HeaderSize {
@@ -286,7 +298,7 @@ func (w *Writer) Finalize() error {
 	w.tmpPath = ""
 
 	if err := syncDir(filepath.Dir(w.path)); err != nil {
-		return fmt.Errorf("recfile: fsync parent directory: %w", err)
+		return fmt.Errorf("recfile: renamed to %q, but fsync parent directory failed: %w", w.path, err)
 	}
 	return nil
 }

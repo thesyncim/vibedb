@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -61,6 +60,7 @@ func WithPanicOnFault(enable bool) OpenOption {
 //     ForEachRange*.
 type Reader struct {
 	region       *storeio.MmapRegion
+	raw          []byte
 	body         []byte
 	header       Header
 	count        uint64
@@ -86,6 +86,9 @@ func Open(path string, opts ...OpenOption) (*Reader, error) {
 // OpenBytes opens a VREC0001 image backed by an immutable in-memory byte slice.
 // The caller must keep data immutable for the lifetime of the returned Reader.
 func OpenBytes(data []byte, opts ...OpenOption) (*Reader, error) {
+	if len(data) < HeaderSize {
+		return nil, fmt.Errorf("%w: file size %d smaller than header size %d", ErrCorrupt, len(data), HeaderSize)
+	}
 	region, err := storeio.NewReadOnlyRegionFromBytes(data)
 	if err != nil {
 		return nil, mapStoreIOErr(err)
@@ -97,6 +100,10 @@ func openRegion(region *storeio.MmapRegion, opts ...OpenOption) (*Reader, error)
 	if region == nil || region.Closed() {
 		return nil, ErrClosed
 	}
+	if region.Size() < HeaderSize {
+		_ = region.Close()
+		return nil, fmt.Errorf("%w: file size %d smaller than header size %d", ErrCorrupt, region.Size(), HeaderSize)
+	}
 	cfg := defaultOpenConfig()
 	for _, opt := range opts {
 		if opt != nil {
@@ -107,9 +114,6 @@ func openRegion(region *storeio.MmapRegion, opts ...OpenOption) (*Reader, error)
 	var out *Reader
 	validate := func() error {
 		data := region.Bytes()
-		if data == nil {
-			return ErrClosed
-		}
 		actualSize := uint64(len(data))
 		if actualSize < HeaderSize {
 			return fmt.Errorf("%w: file size %d smaller than header size %d", ErrCorrupt, actualSize, HeaderSize)
@@ -133,7 +137,7 @@ func openRegion(region *storeio.MmapRegion, opts ...OpenOption) (*Reader, error)
 			if bodyBytes > 0 {
 				_ = region.MadviseSequential()
 			}
-			got := xxhash.Sum64(body)
+			got := computeFileChecksum(data[:HeaderSize], body)
 			if got != hdr.BodyChecksum {
 				return fmt.Errorf("%w: got 0x%016x, want 0x%016x", ErrChecksumMismatch, got, hdr.BodyChecksum)
 			}
@@ -141,6 +145,7 @@ func openRegion(region *storeio.MmapRegion, opts ...OpenOption) (*Reader, error)
 
 		out = &Reader{
 			region:       region,
+			raw:          data[:actualSize:actualSize],
 			body:         body,
 			header:       hdr,
 			count:        hdr.Count,
@@ -158,12 +163,13 @@ func openRegion(region *storeio.MmapRegion, opts ...OpenOption) (*Reader, error)
 	if cfg.panicOnFault {
 		err = mapStoreIOErr(storeio.WithPanicOnFaultRegion(region, validate))
 	} else {
-		if !region.Pin() {
-			err = ErrClosed
-		} else {
-			err = validate()
-			region.Unpin()
-		}
+		err = func() error {
+			if !region.Pin() {
+				return ErrClosed
+			}
+			defer region.Unpin()
+			return validate()
+		}()
 	}
 	if err != nil {
 		_ = region.Close()
@@ -213,11 +219,12 @@ func (r *Reader) RecordSize() uint32 {
 	return r.recSize
 }
 
-// VerifyChecksum recomputes the XXH64 checksum across all body bytes and
-// compares it against Header().BodyChecksum.
+// VerifyChecksum recomputes the XXH64 checksum across all body bytes and the
+// canonical 64-byte header (bytes [32..40) zeroed) and compares it against
+// Header().BodyChecksum.
 func (r *Reader) VerifyChecksum() error {
 	return r.runGuarded(func() error {
-		got := xxhash.Sum64(r.body)
+		got := computeFileChecksum(r.raw[:HeaderSize], r.body)
 		if got != r.header.BodyChecksum {
 			return fmt.Errorf("%w: got 0x%016x, want 0x%016x", ErrChecksumMismatch, got, r.header.BodyChecksum)
 		}
@@ -328,10 +335,10 @@ func (r *Reader) At(index uint64, dst []byte) bool {
 	if !r.region.Pin() {
 		return false
 	}
+	defer r.region.Unpin()
 	recSize := int(r.recSize)
 	off := int(index) * recSize
 	copy(dst[:recSize], r.body[off:off+recSize])
-	r.region.Unpin()
 	return true
 }
 
@@ -348,12 +355,11 @@ func (r *Reader) AtSlice(index uint64) ([]byte, bool) {
 	if !r.region.Pin() {
 		return nil, false
 	}
+	defer r.region.Unpin()
 	recSize := int(r.recSize)
 	off := int(index) * recSize
 	end := off + recSize
-	rec := r.body[off:end:end]
-	r.region.Unpin()
-	return rec, true
+	return r.body[off:end:end], true
 }
 
 // FindUint32 binary-searches a KeyOrderUint32LE file for key, copies the first
@@ -367,15 +373,14 @@ func (r *Reader) FindUint32(key uint32, dst []byte) bool {
 	if !r.region.Pin() {
 		return false
 	}
+	defer r.region.Unpin()
 	idx, ok := r.lowerBoundUint32Pinned(key)
 	if !ok {
-		r.region.Unpin()
 		return false
 	}
 	recSize := int(r.recSize)
 	off := int(idx) * recSize
 	copy(dst[:recSize], r.body[off:off+recSize])
-	r.region.Unpin()
 	return true
 }
 
@@ -389,9 +394,8 @@ func (r *Reader) RangeUint32(key uint32) (start, end uint64) {
 	if !r.region.Pin() {
 		return 0, 0
 	}
-	start, end = r.rangeUint32Pinned(key)
-	r.region.Unpin()
-	return start, end
+	defer r.region.Unpin()
+	return r.rangeUint32Pinned(key)
 }
 
 // FindUint64 binary-searches a KeyOrderUint64LE file for key, copies the first
@@ -405,15 +409,14 @@ func (r *Reader) FindUint64(key uint64, dst []byte) bool {
 	if !r.region.Pin() {
 		return false
 	}
+	defer r.region.Unpin()
 	idx, ok := r.lowerBoundUint64Pinned(key)
 	if !ok {
-		r.region.Unpin()
 		return false
 	}
 	recSize := int(r.recSize)
 	off := int(idx) * recSize
 	copy(dst[:recSize], r.body[off:off+recSize])
-	r.region.Unpin()
 	return true
 }
 
@@ -427,9 +430,8 @@ func (r *Reader) RangeUint64(key uint64) (start, end uint64) {
 	if !r.region.Pin() {
 		return 0, 0
 	}
-	start, end = r.rangeUint64Pinned(key)
-	r.region.Unpin()
-	return start, end
+	defer r.region.Unpin()
+	return r.rangeUint64Pinned(key)
 }
 
 // FindBytes binary-searches any keyed file (KeyOrderBytes, KeyOrderUint32LE,
@@ -443,15 +445,14 @@ func (r *Reader) FindBytes(key []byte, dst []byte) bool {
 	if !r.region.Pin() {
 		return false
 	}
+	defer r.region.Unpin()
 	idx, ok := r.lowerBoundBytesPinned(key)
 	if !ok {
-		r.region.Unpin()
 		return false
 	}
 	recSize := int(r.recSize)
 	off := int(idx) * recSize
 	copy(dst[:recSize], r.body[off:off+recSize])
-	r.region.Unpin()
 	return true
 }
 
@@ -465,9 +466,8 @@ func (r *Reader) RangeBytes(key []byte) (start, end uint64) {
 	if !r.region.Pin() {
 		return 0, 0
 	}
-	start, end = r.rangeBytesPinned(key)
-	r.region.Unpin()
-	return start, end
+	defer r.region.Unpin()
+	return r.rangeBytesPinned(key)
 }
 
 // ForEachRangeUint32 pins r once and invokes fn with a read-only 3-index slice
