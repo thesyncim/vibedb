@@ -4,6 +4,12 @@ import (
 	"github.com/thesyncim/vibedb/internal/vgraph"
 )
 
+// ErrInvalidPayloadWidth reports an edge payload width exceeding
+// MaxEdgePayloadWidth, a payload slice whose length disagrees with its
+// EdgeType's configured width, or an incompatible width change after edges
+// of that type already exist.
+var ErrInvalidPayloadWidth = vgraph.ErrInvalidPayloadWidth
+
 // DocSpanSource explicitly identifies the backing namespace of a DocSpanRange.
 type DocSpanSource uint8
 
@@ -75,12 +81,31 @@ func (b *VGraphBuilder) SetColdRecord(id NodeID, payload []byte) error {
 	return b.inner.SetColdRecord(uint32(id), payload)
 }
 
+// SetEdgePayloadWidth configures the fixed opaque payload byte width
+// [0, MaxEdgePayloadWidth] for edgeType. Width 0 disables payloads.
+func (b *VGraphBuilder) SetEdgePayloadWidth(edgeType EdgeType, width uint8) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.SetEdgePayloadWidth(uint8(edgeType), width)
+}
+
 // AddEdge records a directed edge (src -> e.Target) and indexes its reverse incoming edge.
+// Fails closed with ErrInvalidPayloadWidth if e.Type has a non-zero configured payload width.
 func (b *VGraphBuilder) AddEdge(src NodeID, e Edge) error {
 	if b == nil || b.inner == nil {
 		return vgraph.ErrClosed
 	}
 	return b.inner.AddEdge(uint32(src), toVGraphEdge(e))
+}
+
+// AddEdgeWithPayload records a directed edge (src -> e.Target) along with its
+// fixed-width opaque payload and mirrors both into incoming adjacency.
+func (b *VGraphBuilder) AddEdgeWithPayload(src NodeID, e Edge, payload []byte) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.AddEdgeWithPayload(uint32(src), toVGraphEdge(e), payload)
 }
 
 // AddSpan appends a provenance span and returns its dense SpanID.
@@ -337,6 +362,114 @@ func (r *VGraphReader) InEdgesInto(id NodeID, filter EdgeFilter, dst []Edge) []E
 		}
 	}
 	return dst
+}
+
+// OutEdgeRange returns the CSR edge index range [start, end) of outgoing edges
+// for id. Zero allocations.
+func (r *VGraphReader) OutEdgeRange(id NodeID) (uint64, uint64, bool) {
+	if r == nil || r.inner == nil {
+		return 0, 0, false
+	}
+	return r.inner.OutEdgeRange(uint32(id))
+}
+
+// InEdgeRange returns the CSR edge index range [start, end) of incoming edges
+// for id. Zero allocations.
+func (r *VGraphReader) InEdgeRange(id NodeID) (uint64, uint64, bool) {
+	if r == nil || r.inner == nil {
+		return 0, 0, false
+	}
+	return r.inner.InEdgeRange(uint32(id))
+}
+
+// PayloadWidth implements View with zero allocations.
+func (r *VGraphReader) PayloadWidth(edgeType EdgeType) uint8 {
+	if r == nil || r.inner == nil {
+		return 0
+	}
+	return r.inner.PayloadWidth(uint8(edgeType))
+}
+
+// OutEdgePayloadCopy copies the fixed-width payload of outgoing CSR edge
+// edgeIdx into dst[:width] while pinned and returns true. Copied bytes remain
+// safely valid after Close. Zero allocations.
+func (r *VGraphReader) OutEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
+	if r == nil || r.inner == nil {
+		return false
+	}
+	return r.inner.OutEdgePayloadCopy(edgeIdx, dst)
+}
+
+// InEdgePayloadCopy copies the fixed-width payload of incoming CSR edge
+// edgeIdx into dst[:width] while pinned and returns true. Copied bytes remain
+// safely valid after Close. Zero allocations.
+func (r *VGraphReader) InEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
+	if r == nil || r.inner == nil {
+		return false
+	}
+	return r.inner.InEdgePayloadCopy(edgeIdx, dst)
+}
+
+// ForEachOutWithPayload implements View with zero allocations under a single
+// lock-free mapping pin. Empty masks fail closed and visit zero edges.
+func (r *VGraphReader) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
+	if r == nil || r.inner == nil || fn == nil || mask.IsZero() || !r.inner.Pin() {
+		return
+	}
+	defer r.inner.Unpin()
+	uid := uint32(node)
+	start, end, ok := r.inner.OutEdgeRangeUnpinned(uid)
+	if !ok || start == end {
+		return
+	}
+	raw := r.inner.RawOutEdges(uid)
+	allTypes := mask.IsAll()
+	filterDay := asOf != UnknownDay
+	asOfRaw := int32(asOf)
+	for i := range raw {
+		e := raw[i]
+		if !allTypes && !mask.Has(EdgeType(e.Type)) {
+			continue
+		}
+		if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
+			continue
+		}
+		payload, _ := r.inner.RawOutEdgePayload(start + uint64(i))
+		if !fn(fromVGraphEdge(e), payload) {
+			return
+		}
+	}
+}
+
+// ForEachInWithPayload implements View with zero allocations under a single
+// lock-free mapping pin. Empty masks fail closed and visit zero edges.
+func (r *VGraphReader) ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
+	if r == nil || r.inner == nil || fn == nil || mask.IsZero() || !r.inner.Pin() {
+		return
+	}
+	defer r.inner.Unpin()
+	uid := uint32(node)
+	start, end, ok := r.inner.InEdgeRangeUnpinned(uid)
+	if !ok || start == end {
+		return
+	}
+	raw := r.inner.RawInEdges(uid)
+	allTypes := mask.IsAll()
+	filterDay := asOf != UnknownDay
+	asOfRaw := int32(asOf)
+	for i := range raw {
+		e := raw[i]
+		if !allTypes && !mask.Has(EdgeType(e.Type)) {
+			continue
+		}
+		if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
+			continue
+		}
+		payload, _ := r.inner.RawInEdgePayload(start + uint64(i))
+		if !fn(fromVGraphEdge(e), payload) {
+			return
+		}
+	}
 }
 
 // Span implements View with zero allocations.

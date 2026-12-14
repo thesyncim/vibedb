@@ -35,6 +35,15 @@ type Builder struct {
 	edgeCount  uint64
 	hyperCount uint64
 
+	// Per-EdgeType fixed-width opaque edge payload configuration and storage.
+	// outPayloads is lazily allocated only when a payload-bearing edge is added.
+	payloadWidths    [256]uint8
+	hasPayloadWidths bool
+	edgeTypeSeen     [256]bool
+	outPayloads      [][][]byte
+	payloadEdgeCount uint64
+	payloadBlobLen   uint64
+
 	sealed bool
 }
 
@@ -62,6 +71,37 @@ func (b *Builder) SetNormalizerHash(h [32]byte) error {
 		return ErrAlreadySealed
 	}
 	b.normalizerHash = h
+	return nil
+}
+
+// SetEdgePayloadWidth configures the fixed opaque payload byte width [0, MaxEdgePayloadWidth]
+// for edgeType. Width 0 disables payloads for edgeType (0 bytes stored).
+// Changing the width after edges of edgeType have already been added fails
+// closed with ErrInvalidPayloadWidth.
+func (b *Builder) SetEdgePayloadWidth(edgeType uint8, width uint8) error {
+	if b.sealed {
+		return ErrAlreadySealed
+	}
+	if width > MaxEdgePayloadWidth {
+		return fmt.Errorf("%w: edge type %d width %d > %d",
+			ErrInvalidPayloadWidth, edgeType, width, MaxEdgePayloadWidth)
+	}
+	if b.payloadWidths[edgeType] == width {
+		return nil
+	}
+	if b.edgeTypeSeen[edgeType] {
+		return fmt.Errorf("%w: edge type %d already has edges with width %d",
+			ErrInvalidPayloadWidth, edgeType, b.payloadWidths[edgeType])
+	}
+	b.payloadWidths[edgeType] = width
+	hasAny := false
+	for _, w := range b.payloadWidths {
+		if w > 0 {
+			hasAny = true
+			break
+		}
+	}
+	b.hasPayloadWidths = hasAny
 	return nil
 }
 
@@ -94,6 +134,9 @@ func (b *Builder) AddNode(meta NodeMeta) (uint32, error) {
 	b.inDegrees = append(b.inDegrees, 0)
 	b.hypers = append(b.hypers, nil)
 	b.cold = append(b.cold, nil)
+	if b.outPayloads != nil {
+		b.outPayloads = append(b.outPayloads, nil)
+	}
 	return id, nil
 }
 
@@ -119,7 +162,17 @@ func (b *Builder) SetColdRecord(id uint32, payload []byte) error {
 // AddEdge appends a directed edge from src to e.Target. At Seal time, incoming
 // CSR adjacency is emitted in canonical order (source NodeID ascending, then
 // outgoing edge index ascending) so Out and In CSRs are exact 1-to-1 mirrors.
+// Fails closed with ErrInvalidPayloadWidth if e.Type has a non-zero configured
+// payload width; use AddEdgeWithPayload for payload-bearing edge types.
 func (b *Builder) AddEdge(src uint32, e CSREdge) error {
+	return b.AddEdgeWithPayload(src, e, nil)
+}
+
+// AddEdgeWithPayload appends a directed edge from src to e.Target along with
+// its fixed-width opaque payload. len(payload) must strictly match the width
+// configured for e.Type via SetEdgePayloadWidth (0 by default); mismatches fail
+// closed with ErrInvalidPayloadWidth.
+func (b *Builder) AddEdgeWithPayload(src uint32, e CSREdge, payload []byte) error {
 	if b.sealed {
 		return ErrAlreadySealed
 	}
@@ -127,6 +180,36 @@ func (b *Builder) AddEdge(src uint32, e CSREdge) error {
 	if src >= n || e.Target >= n {
 		return fmt.Errorf("%w: src=%d target=%d nodes=%d", ErrInvalidNodeID, src, e.Target, n)
 	}
+	want := int(b.payloadWidths[e.Type])
+	if len(payload) != want {
+		return fmt.Errorf("%w: edge type %d payload length %d != configured width %d",
+			ErrInvalidPayloadWidth, e.Type, len(payload), want)
+	}
+	if want > 0 {
+		if b.payloadEdgeCount >= uint64(math.MaxUint32) {
+			return ErrTooLarge
+		}
+		nextBlobLen, ok := addUint64(b.payloadBlobLen, uint64(want))
+		if !ok {
+			return ErrTooLarge
+		}
+		cp := make([]byte, want)
+		copy(cp, payload)
+		if b.outPayloads == nil {
+			b.outPayloads = make([][][]byte, len(b.nodes))
+		}
+		if curLen, needLen := len(b.outPayloads[src]), len(b.outEdges[src]); curLen < needLen {
+			padded := make([][]byte, needLen, needLen+1)
+			copy(padded, b.outPayloads[src])
+			b.outPayloads[src] = padded
+		}
+		b.outPayloads[src] = append(b.outPayloads[src], cp)
+		b.payloadEdgeCount++
+		b.payloadBlobLen = nextBlobLen
+	} else if b.outPayloads != nil && b.outPayloads[src] != nil {
+		b.outPayloads[src] = append(b.outPayloads[src], nil)
+	}
+	b.edgeTypeSeen[e.Type] = true
 	b.outEdges[src] = append(b.outEdges[src], e)
 	b.inDegrees[e.Target]++
 	b.edgeCount++
@@ -373,9 +456,33 @@ func (b *Builder) buildImage() ([]byte, error) {
 		secLens[SecColdBlob] = coldBlobLen
 	}
 
+	// Compute FormatVersion2 payload section lengths when any EdgeType has width > 0.
+	var payloadSecLens [PayloadSectionCount]uint64
+	var payHdr PayloadHeader
+	if b.hasPayloadWidths {
+		if err := checkPayloadLayoutLimits(b.edgeCount, b.payloadEdgeCount, b.payloadBlobLen, uint64(math.MaxInt)); err != nil {
+			return nil, err
+		}
+		payHdr.PayloadEdgeCount = b.payloadEdgeCount
+		payHdr.Widths = b.payloadWidths
+		if b.payloadEdgeCount > 0 {
+			rb := rankBlockCount(b.edgeCount)
+			payloadSecLens[PayloadSecOutRank] = rb * 16
+			payloadSecLens[PayloadSecInRank] = rb * 16
+			payloadSecLens[PayloadSecOffsets] = (b.payloadEdgeCount + 1) * 8
+			payloadSecLens[PayloadSecInMap] = b.payloadEdgeCount * 4
+			payloadSecLens[PayloadSecBlob] = b.payloadBlobLen
+		}
+	}
+
 	var hdr FileHeader
 	copy(hdr.Magic[:], Magic)
-	hdr.Version = FormatVersion
+	if b.hasPayloadWidths {
+		hdr.Version = FormatVersion2
+		hdr.HeaderFlags = HeaderFlagEdgePayloads
+	} else {
+		hdr.Version = FormatVersion
+	}
 	hdr.Generation = b.generation
 	hdr.HashSeed = b.hashSeed
 	hdr.OutEdgeCount = b.edgeCount
@@ -396,18 +503,27 @@ func (b *Builder) buildImage() ([]byte, error) {
 			continue
 		}
 		randomHasData = true
-		cursor = alignUp(cursor, ArrayAlign)
+		var ok bool
+		if cursor, ok = alignUpChecked(cursor, ArrayAlign); !ok {
+			return nil, ErrTooLarge
+		}
 		hdr.Sections[i].Offset = cursor
 		hdr.Sections[i].Length = secLens[i]
-		cursor += secLens[i]
+		if cursor, ok = addUint64(cursor, secLens[i]); !ok {
+			return nil, ErrTooLarge
+		}
 	}
 	if randomHasData {
-		cursor = alignUp(cursor, FileAlign)
+		var ok bool
+		if cursor, ok = alignUpChecked(cursor, FileAlign); !ok {
+			return nil, ErrTooLarge
+		}
 		hdr.RandomRegionOff = randomStart
 		hdr.RandomRegionLen = cursor - randomStart
 	}
 
-	// Lay out Sequential/CSR region [SecOutOffsets..SecColdBlob] contiguously.
+	// Lay out Sequential/CSR region [SecOutOffsets..SecColdBlob] plus optional
+	// FormatVersion2 payload sections [PayloadSecOutRank..PayloadSecBlob].
 	seqStart := cursor
 	seqHasData := false
 	for i := SecOutOffsets; i <= SecColdBlob; i++ {
@@ -415,13 +531,38 @@ func (b *Builder) buildImage() ([]byte, error) {
 			continue
 		}
 		seqHasData = true
-		cursor = alignUp(cursor, ArrayAlign)
+		var ok bool
+		if cursor, ok = alignUpChecked(cursor, ArrayAlign); !ok {
+			return nil, ErrTooLarge
+		}
 		hdr.Sections[i].Offset = cursor
 		hdr.Sections[i].Length = secLens[i]
-		cursor += secLens[i]
+		if cursor, ok = addUint64(cursor, secLens[i]); !ok {
+			return nil, ErrTooLarge
+		}
+	}
+	if b.hasPayloadWidths && b.payloadEdgeCount > 0 {
+		for i := range PayloadSectionCount {
+			if payloadSecLens[i] == 0 {
+				continue
+			}
+			seqHasData = true
+			var ok bool
+			if cursor, ok = alignUpChecked(cursor, ArrayAlign); !ok {
+				return nil, ErrTooLarge
+			}
+			payHdr.Sections[i].Offset = cursor
+			payHdr.Sections[i].Length = payloadSecLens[i]
+			if cursor, ok = addUint64(cursor, payloadSecLens[i]); !ok {
+				return nil, ErrTooLarge
+			}
+		}
 	}
 	if seqHasData {
-		cursor = alignUp(cursor, FileAlign)
+		var ok bool
+		if cursor, ok = alignUpChecked(cursor, FileAlign); !ok {
+			return nil, ErrTooLarge
+		}
 		hdr.SeqRegionOff = seqStart
 		hdr.SeqRegionLen = cursor - seqStart
 	}
@@ -503,21 +644,85 @@ func (b *Builder) buildImage() ([]byte, error) {
 			outEdgeDst = buf[hdr.Sections[SecOutEdges].Offset:]
 			inEdgeDst = buf[hdr.Sections[SecInEdges].Offset:]
 		}
+
+		type inPayloadRef struct {
+			inPos  uint64
+			outOrd uint32
+		}
+		emitPayloads := b.hasPayloadWidths && b.payloadEdgeCount > 0
+		var (
+			outRank    []PayloadRankBlock
+			inRank     []PayloadRankBlock
+			inRefs     []inPayloadRef
+			payOffDst  []byte
+			payMapDst  []byte
+			payBlobDst []byte
+			outPayOrd  uint64
+			payBlobPos uint64
+		)
+		if emitPayloads {
+			rb := int(rankBlockCount(b.edgeCount))
+			outRank = make([]PayloadRankBlock, rb)
+			inRank = make([]PayloadRankBlock, rb)
+			inRefs = make([]inPayloadRef, 0, int(b.payloadEdgeCount))
+			payOffDst = buf[payHdr.Sections[PayloadSecOffsets].Offset:]
+			payMapDst = buf[payHdr.Sections[PayloadSecInMap].Offset:]
+			payBlobDst = buf[payHdr.Sections[PayloadSecBlob].Offset:]
+		}
+
 		var outPos uint64
 		for src := uint32(0); src < uint32(nodeCount); src++ {
 			binary.LittleEndian.PutUint64(outOffDst[uint64(src)*8:uint64(src)*8+8], outPos)
-			for _, e := range b.outEdges[src] {
+			for edgeIdx, e := range b.outEdges[src] {
 				encodeCSREdge(outEdgeDst[outPos*16:outPos*16+16], e)
-				outPos++
 
 				rev := e
 				rev.Target = src
 				c := inCursor[e.Target]
 				encodeCSREdge(inEdgeDst[c*16:c*16+16], rev)
 				inCursor[e.Target] = c + 1
+
+				if emitPayloads {
+					if w := b.payloadWidths[e.Type]; w > 0 {
+						outRank[outPos>>6].Mask |= uint64(1) << (outPos & 63)
+						inRank[c>>6].Mask |= uint64(1) << (c & 63)
+						binary.LittleEndian.PutUint64(payOffDst[outPayOrd*8:outPayOrd*8+8], payBlobPos)
+						p := b.outPayloads[src][edgeIdx]
+						copy(payBlobDst[payBlobPos:payBlobPos+uint64(w)], p)
+						payBlobPos += uint64(w)
+						inRefs = append(inRefs, inPayloadRef{inPos: c, outOrd: uint32(outPayOrd)})
+						outPayOrd++
+					}
+				}
+				outPos++
 			}
 		}
 		binary.LittleEndian.PutUint64(outOffDst[nodeCount*8:nodeCount*8+8], outPos)
+
+		if emitPayloads {
+			binary.LittleEndian.PutUint64(payOffDst[outPayOrd*8:outPayOrd*8+8], payBlobPos)
+
+			var outPrefix, inPrefix uint64
+			outRankDst := buf[payHdr.Sections[PayloadSecOutRank].Offset:]
+			inRankDst := buf[payHdr.Sections[PayloadSecInRank].Offset:]
+			for i := range outRank {
+				outRank[i].Base = outPrefix
+				outPrefix += uint64(bits.OnesCount64(outRank[i].Mask))
+				o := i * 16
+				binary.LittleEndian.PutUint64(outRankDst[o:o+8], outRank[i].Mask)
+				binary.LittleEndian.PutUint64(outRankDst[o+8:o+16], outRank[i].Base)
+
+				inRank[i].Base = inPrefix
+				inPrefix += uint64(bits.OnesCount64(inRank[i].Mask))
+				binary.LittleEndian.PutUint64(inRankDst[o:o+8], inRank[i].Mask)
+				binary.LittleEndian.PutUint64(inRankDst[o+8:o+16], inRank[i].Base)
+			}
+			for _, ref := range inRefs {
+				blk := inRank[ref.inPos>>6]
+				inOrd := blk.Base + uint64(bits.OnesCount64(blk.Mask&((uint64(1)<<(ref.inPos&63))-1)))
+				binary.LittleEndian.PutUint32(payMapDst[inOrd*4:inOrd*4+4], ref.outOrd)
+			}
+		}
 	}
 
 	// Populate ProvenanceSpans.
@@ -587,6 +792,23 @@ func (b *Builder) buildImage() ([]byte, error) {
 		}
 		secBytes := buf[s.Offset : s.Offset+s.Length]
 		s.CRC32C, s.XXH64 = sectionChecksums(secBytes)
+	}
+
+	// Finalize FormatVersion2 PayloadHeader checksums and serialize at HeaderSize
+	// BEFORE computing BaseContentSHA256 so the full-file digest covers it.
+	if b.hasPayloadWidths {
+		for i := range PayloadSectionCount {
+			s := &payHdr.Sections[i]
+			if s.Length == 0 {
+				continue
+			}
+			secBytes := buf[s.Offset : s.Offset+s.Length]
+			s.CRC32C, s.XXH64 = sectionChecksums(secBytes)
+		}
+		payBuf := buf[HeaderSize : HeaderSize+PayloadHeaderSize]
+		encodePayloadHeader(payBuf, &payHdr)
+		payHdr.PayloadHeaderCRC32C = crc32.Checksum(payBuf[:payloadHeaderCRC32COff], crc32cTable)
+		binary.LittleEndian.PutUint32(payBuf[payloadHeaderCRC32COff:PayloadHeaderSize], payHdr.PayloadHeaderCRC32C)
 	}
 
 	// Encode header with zero BaseContentSHA256 & HeaderCRC32C, compute full SHA-256

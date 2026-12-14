@@ -123,12 +123,41 @@ func (b *DeltaBuilder) AddSpan(sp Span) (SpanID, error) {
 	return SpanID(id), err
 }
 
+// SetEdgePayloadWidth configures the fixed opaque payload byte width
+// [0, MaxEdgePayloadWidth] for edgeType in the overlay generation.
+func (b *DeltaBuilder) SetEdgePayloadWidth(edgeType EdgeType, width uint8) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.SetEdgePayloadWidth(uint8(edgeType), width)
+}
+
 // AddEdge records a directed edge and its reverse incoming edge in the overlay.
+// Fails closed with ErrInvalidPayloadWidth if e.Type has a non-zero configured payload width.
 func (b *DeltaBuilder) AddEdge(src NodeID, e Edge) error {
 	if b == nil || b.inner == nil {
 		return vgraph.ErrClosed
 	}
 	return b.inner.AddEdge(uint32(src), toVGraphEdge(e))
+}
+
+// AddEdgeWithPayload records a directed edge along with its fixed-width opaque
+// payload and mirrors both into incoming adjacency in the overlay.
+func (b *DeltaBuilder) AddEdgeWithPayload(src NodeID, e Edge, payload []byte) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.AddEdgeWithPayload(uint32(src), toVGraphEdge(e), payload)
+}
+
+// UpsertEdgeWithPayload replaces the payload of the first live edge matching
+// (src, e) across overlay and sealed base, or appends a new overlay edge if
+// none exists.
+func (b *DeltaBuilder) UpsertEdgeWithPayload(src NodeID, e Edge, payload []byte) error {
+	if b == nil || b.inner == nil {
+		return vgraph.ErrClosed
+	}
+	return b.inner.UpsertEdgeWithPayload(uint32(src), toVGraphEdge(e), payload)
 }
 
 // RemoveAddedEdgeMatching removes the first overlay-added outgoing edge from
@@ -447,6 +476,143 @@ func (d *DeltaOverlay) InEdgesInto(id NodeID, filter EdgeFilter, dst []Edge) []E
 		}
 	}
 	return dst
+}
+
+// PayloadWidth implements View with zero allocations.
+func (d *DeltaOverlay) PayloadWidth(edgeType EdgeType) uint8 {
+	if d == nil || d.inner == nil {
+		return 0
+	}
+	return d.inner.PayloadWidth(uint8(edgeType))
+}
+
+// OutEdgePayloadCopy copies the fixed-width payload of sealed base outgoing CSR
+// edge edgeIdx into dst[:width] while pinned and returns true. Copied bytes
+// remain safely valid after Close. Zero allocations.
+func (d *DeltaOverlay) OutEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
+	if d == nil || d.inner == nil {
+		return false
+	}
+	return d.inner.OutEdgePayloadCopy(edgeIdx, dst)
+}
+
+// InEdgePayloadCopy copies the fixed-width payload of sealed base incoming CSR
+// edge edgeIdx into dst[:width] while pinned and returns true. Copied bytes
+// remain safely valid after Close. Zero allocations.
+func (d *DeltaOverlay) InEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
+	if d == nil || d.inner == nil {
+		return false
+	}
+	return d.inner.InEdgePayloadCopy(edgeIdx, dst)
+}
+
+func forEachGraphAddedWithPayload(
+	added []vgraph.CSREdge,
+	payloads [][]byte,
+	mask EdgeTypeMask,
+	asOf Day,
+	fn func(e Edge, payload []byte) bool,
+) {
+	if len(added) == 0 {
+		return
+	}
+	allTypes := mask.IsAll()
+	filterDay := asOf != UnknownDay
+	asOfRaw := int32(asOf)
+	for i := range added {
+		e := added[i]
+		if !allTypes && !mask.Has(EdgeType(e.Type)) {
+			continue
+		}
+		if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
+			continue
+		}
+		var payload []byte
+		if i < len(payloads) {
+			payload = payloads[i]
+		}
+		if !fn(fromVGraphEdge(e), payload) {
+			return
+		}
+	}
+}
+
+// ForEachOutWithPayload implements View with zero allocations under a single
+// lock-free pin. Unmodified nodes execute on the sealed base fast path.
+// Empty masks fail closed and visit zero edges.
+func (d *DeltaOverlay) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
+	if d == nil || d.inner == nil || fn == nil || mask.IsZero() || !d.inner.Pin() {
+		return
+	}
+	defer d.inner.Unpin()
+	uid := uint32(node)
+	allTypes := mask.IsAll()
+	filterDay := asOf != UnknownDay
+	asOfRaw := int32(asOf)
+	base := d.inner.Base()
+	hasDelta := d.inner.NodeHasDelta(uid)
+	if start, end, ok := base.OutEdgeRangeUnpinned(uid); ok && start < end {
+		raw := base.RawOutEdges(uid)
+		for i := range raw {
+			pos := start + uint64(i)
+			if hasDelta && d.inner.OutTombstoned(pos) {
+				continue
+			}
+			e := raw[i]
+			if !allTypes && !mask.Has(EdgeType(e.Type)) {
+				continue
+			}
+			if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
+				continue
+			}
+			payload, _ := base.RawOutEdgePayload(pos)
+			if !fn(fromVGraphEdge(e), payload) {
+				return
+			}
+		}
+	}
+	if hasDelta {
+		forEachGraphAddedWithPayload(d.inner.AddedOutEdges(uid), d.inner.AddedOutEdgePayloads(uid), mask, asOf, fn)
+	}
+}
+
+// ForEachInWithPayload implements View with zero allocations under a single
+// lock-free pin. Unmodified nodes execute on the sealed base fast path.
+// Empty masks fail closed and visit zero edges.
+func (d *DeltaOverlay) ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
+	if d == nil || d.inner == nil || fn == nil || mask.IsZero() || !d.inner.Pin() {
+		return
+	}
+	defer d.inner.Unpin()
+	uid := uint32(node)
+	allTypes := mask.IsAll()
+	filterDay := asOf != UnknownDay
+	asOfRaw := int32(asOf)
+	base := d.inner.Base()
+	hasDelta := d.inner.NodeHasDelta(uid)
+	if start, end, ok := base.InEdgeRangeUnpinned(uid); ok && start < end {
+		raw := base.RawInEdges(uid)
+		for i := range raw {
+			pos := start + uint64(i)
+			if hasDelta && d.inner.InTombstoned(pos) {
+				continue
+			}
+			e := raw[i]
+			if !allTypes && !mask.Has(EdgeType(e.Type)) {
+				continue
+			}
+			if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
+				continue
+			}
+			payload, _ := base.RawInEdgePayload(pos)
+			if !fn(fromVGraphEdge(e), payload) {
+				return
+			}
+		}
+	}
+	if hasDelta {
+		forEachGraphAddedWithPayload(d.inner.AddedInEdges(uid), d.inner.AddedInEdgePayloads(uid), mask, asOf, fn)
+	}
 }
 
 // Span implements View with zero allocations.

@@ -115,6 +115,36 @@ var (
 	_ [unsafe.Offsetof(FileHeader{}.Sections) - headerBaseSHAEnd]byte
 	_ [headerCRC32COff - unsafe.Offsetof(FileHeader{}.HeaderCRC32C)]byte
 	_ [unsafe.Offsetof(FileHeader{}.HeaderCRC32C) - headerCRC32COff]byte
+
+	// PayloadRankBlock: exact 16 bytes.
+	_ [16 - unsafe.Sizeof(PayloadRankBlock{})]byte
+	_ [unsafe.Sizeof(PayloadRankBlock{}) - 16]byte
+	_ [0 - unsafe.Offsetof(PayloadRankBlock{}.Mask)]byte
+	_ [unsafe.Offsetof(PayloadRankBlock{}.Mask) - 0]byte
+	_ [8 - unsafe.Offsetof(PayloadRankBlock{}.Base)]byte
+	_ [unsafe.Offsetof(PayloadRankBlock{}.Base) - 8]byte
+
+	// PayloadHeader: exact 512 bytes with verified field offsets.
+	_ [uintptr(PayloadHeaderSize) - unsafe.Sizeof(PayloadHeader{})]byte
+	_ [unsafe.Sizeof(PayloadHeader{}) - uintptr(PayloadHeaderSize)]byte
+	_ [0 - unsafe.Offsetof(PayloadHeader{}.PayloadEdgeCount)]byte
+	_ [unsafe.Offsetof(PayloadHeader{}.PayloadEdgeCount) - 0]byte
+	_ [8 - unsafe.Offsetof(PayloadHeader{}.Flags)]byte
+	_ [unsafe.Offsetof(PayloadHeader{}.Flags) - 8]byte
+	_ [12 - unsafe.Offsetof(PayloadHeader{}.Reserved0)]byte
+	_ [unsafe.Offsetof(PayloadHeader{}.Reserved0) - 12]byte
+	_ [16 - unsafe.Offsetof(PayloadHeader{}.Widths)]byte
+	_ [unsafe.Offsetof(PayloadHeader{}.Widths) - 16]byte
+	_ [272 - unsafe.Offsetof(PayloadHeader{}.Sections)]byte
+	_ [unsafe.Offsetof(PayloadHeader{}.Sections) - 272]byte
+	_ [432 - unsafe.Offsetof(PayloadHeader{}.Reserved1)]byte
+	_ [unsafe.Offsetof(PayloadHeader{}.Reserved1) - 432]byte
+	_ [payloadHeaderCRC32COff - unsafe.Offsetof(PayloadHeader{}.PayloadHeaderCRC32C)]byte
+	_ [unsafe.Offsetof(PayloadHeader{}.PayloadHeaderCRC32C) - payloadHeaderCRC32COff]byte
+
+	// 64-bit atomic lifetime fields must be 8-byte aligned on 32-bit (386) targets.
+	_ [0 - (unsafe.Offsetof(Reader{}.pinState) % 8)]byte
+	_ [0 - (unsafe.Offsetof(DeltaOverlay{}.pinState) % 8)]byte
 )
 
 var hostLittleEndian = func() bool {
