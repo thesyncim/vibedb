@@ -48,6 +48,8 @@ func TestSQLCapabilityRequiresCompleteParsedSemantics(t *testing.T) {
 		"DROP INDEX docs_by_id",
 		"DROP VIEW visible_docs",
 		"TRUNCATE TABLE docs",
+		"CREATE PROPERTY GRAPH docs_graph VERTEX TABLES (docs)",
+		"DROP PROPERTY GRAPH docs_graph",
 	}
 	for _, sql := range schema {
 		if got := SQLCapability(sql); got != CapabilitySchema {

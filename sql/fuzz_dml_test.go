@@ -76,6 +76,11 @@ func FuzzParseStatement(f *testing.F) {
 		`SELECT DISTINCT ALL a FROM t`,
 		`SELECT a FROM t WHERE b = ?`,
 		`MERGE INTO t`,
+		`CREATE PROPERTY GRAPH g VERTEX TABLES (people)`,
+		`CREATE PROPERTY GRAPH IF NOT EXISTS g NODE TABLES (people AS p KEY (id) LABEL person PROPERTIES (name AS full_name), accounts DEFAULT LABEL NO PROPERTIES) RELATIONSHIP TABLES (transfers KEY (id) SOURCE KEY (from_id) REFERENCES p (id) DESTINATION KEY (to_id) REFERENCES accounts LABEL sent PROPERTIES ARE ALL COLUMNS EXCEPT (memo) LABEL moved NO PROPERTIES)`,
+		`CREATE PROPERTY GRAPH g VERTEX TABLES (people, accounts) EDGE TABLES (links AS follows WHERE src_kind = 'person' AND dst_kind = 'person' SOURCE KEY (src_id) REFERENCES people (id) DESTINATION KEY (dst_id) REFERENCES people (id) VALID FROM since LABEL COLUMN kind) WITH (fanout = 16, directed)`,
+		`CREATE PROPERTY GRAPH g VERTEX TABLES (people) EDGE TABLES (links SOURCE KEY (a) REFERENCES missing DESTINATION KEY (b) REFERENCES people)`,
+		`DROP PROPERTY GRAPH IF EXISTS g CASCADE`,
 		"\x00\x80\xff",
 	}
 	for _, seed := range seeds {
@@ -167,6 +172,7 @@ func checkAnyStatement(t *testing.T, s *Statement) {
 		s.CreateTable != nil, s.CreateIndex != nil, s.DropTable != nil,
 		s.Truncate != nil, s.DropIndex != nil, s.CreateView != nil,
 		s.DropView != nil, s.RefreshMaterializedView != nil, s.AnalyzeStmt != nil,
+		s.CreatePropertyGraph != nil, s.DropPropertyGraph != nil,
 	} {
 		if present {
 			bodies++
@@ -243,6 +249,16 @@ func checkAnyStatement(t *testing.T, s *Statement) {
 	case KindAnalyze:
 		if s.AnalyzeStmt == nil {
 			t.Fatal("KindAnalyze with no AnalyzeStmt")
+		}
+	case KindCreatePropertyGraph:
+		if s.CreatePropertyGraph == nil {
+			t.Fatal("KindCreatePropertyGraph with no CreatePropertyGraphStmt")
+		}
+		checkCreatePropertyGraph(t, s.CreatePropertyGraph)
+	case KindDropPropertyGraph:
+		if s.DropPropertyGraph == nil || s.DropPropertyGraph.Name == "" ||
+			s.DropPropertyGraph.Cascade && s.DropPropertyGraph.Restrict {
+			t.Fatal("KindDropPropertyGraph has an invalid body")
 		}
 	default:
 		t.Fatalf("unknown statement kind %d", s.Kind)

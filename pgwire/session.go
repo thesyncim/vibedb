@@ -3938,7 +3938,8 @@ func runtimeKindIsDDL(kind sqlast.Kind) bool {
 		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence,
 		sqlast.KindCreateExtension, sqlast.KindDropExtension,
 		sqlast.KindCreateFunction, sqlast.KindDropFunction,
-		sqlast.KindComment, sqlast.KindAlterOwner:
+		sqlast.KindComment, sqlast.KindAlterOwner,
+		sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph:
 		return true
 	default:
 		return false

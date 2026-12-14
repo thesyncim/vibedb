@@ -168,6 +168,8 @@ type Parser struct {
 	setConfig             SetConfigStmt
 	comment               CommentStmt
 	alterOwner            AlterOwnerStmt
+	createGraph           CreatePropertyGraphStmt
+	dropGraph             DropPropertyGraphStmt
 	funcResolver          func(name string) bool
 	allowTrailingWithData bool
 	trailingWithDataPos   int

@@ -21,7 +21,8 @@ func postgresDDLKind(kind sqlast.Kind) bool {
 		sqlast.KindDropIndex, sqlast.KindTruncate, sqlast.KindCreateView, sqlast.KindDropView,
 		sqlast.KindRefreshMaterializedView,
 		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence,
-		sqlast.KindCreateExtension, sqlast.KindDropExtension:
+		sqlast.KindCreateExtension, sqlast.KindDropExtension,
+		sqlast.KindCreatePropertyGraph, sqlast.KindDropPropertyGraph:
 		return true
 	}
 	return false

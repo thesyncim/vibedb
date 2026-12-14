@@ -220,8 +220,14 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   SQL cursors (`DECLARE`/`FETCH`/`MOVE`), stored procedures, triggers, and
   collations (`LISTEN`/`UNLISTEN`/`NOTIFY` are `pgwire`-only and refused in
   embedded `database/sql`).
+- **Property graphs:** `CREATE PROPERTY GRAPH` and `DROP PROPERTY GRAPH` parse
+  (SQL:2023 SQL/PGQ element tables with `KEY`, `SOURCE`/`DESTINATION KEY ...
+  REFERENCES`, `LABEL`, `DEFAULT LABEL` and `PROPERTIES`, plus a per-element
+  `WHERE` filter, `LABEL COLUMN`, edge `VALID FROM`, and a trailing
+  `WITH (...)`), and execution is refused with `0A000` in embedded
+  `database/sql`, `pgwire`, and the cluster endpoint.
 
 ## Source map
 
-- Parser: [sql/parser.go](../../sql/parser.go), [sql/lexer.go](../../sql/lexer.go), [sql/parse_dml.go](../../sql/parse_dml.go), [sql/parse_ddl.go](../../sql/parse_ddl.go), [sql/merge.go](../../sql/merge.go), [sql/parse_sequence.go](../../sql/parse_sequence.go), [sql/parse_rbac.go](../../sql/parse_rbac.go)
+- Parser: [sql/parser.go](../../sql/parser.go), [sql/lexer.go](../../sql/lexer.go), [sql/parse_dml.go](../../sql/parse_dml.go), [sql/parse_ddl.go](../../sql/parse_ddl.go), [sql/merge.go](../../sql/merge.go), [sql/parse_sequence.go](../../sql/parse_sequence.go), [sql/parse_rbac.go](../../sql/parse_rbac.go), [sql/property_graph.go](../../sql/property_graph.go)
 - Execution & RF3: [sql/driver/write.go](../../sql/driver/write.go), [sql/driver/tx.go](../../sql/driver/tx.go), [sql/driver/foreign_key.go](../../sql/driver/foreign_key.go), [sql/driver/matview.go](../../sql/driver/matview.go), [sql/driver/analyze.go](../../sql/driver/analyze.go), [sql/driver/rbac.go](../../sql/driver/rbac.go), [gateway/replicated_sql_dml.go](../../gateway/replicated_sql_dml.go), [gateway/replicated_sql_transaction.go](../../gateway/replicated_sql_transaction.go)

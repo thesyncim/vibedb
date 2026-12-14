@@ -31,6 +31,9 @@ func (p *Parser) parseDrop(dst *Statement) error {
 	case tokenTextEqual(p.tok, "FUNCTION"):
 		dst.Kind, dst.DropFunction = KindDropFunction, &p.dropFunc
 		return p.parseDropFunction()
+	case tokenTextEqual(p.tok, "PROPERTY"):
+		dst.Kind, dst.DropPropertyGraph = KindDropPropertyGraph, &p.dropGraph
+		return p.parseDropPropertyGraph()
 	case p.atKeyword(kwMaterialized):
 		p.advance()
 		if err := p.expectKeyword(kwView, "VIEW after MATERIALIZED"); err != nil {
