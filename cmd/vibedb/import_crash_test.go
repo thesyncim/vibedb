@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/pgdump"
+	"github.com/thesyncim/vibedb/internal/storeio"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -233,6 +234,24 @@ func TestBulkImportThenInsertSurvivesKill(t *testing.T) {
 
 	if _, err := os.Stat(path + ".bulkload"); !os.IsNotExist(err) {
 		t.Fatalf("bulk marker after a completed load: %v", err)
+	}
+	// Linux can retain a registered io_uring file (and its flock) past
+	// waitpid. Wait for the table lease before attempting recovery once.
+	// Opening the database itself must still fail immediately on contention.
+	tables, err := filepath.Glob(path + ".tables/*.vjc")
+	if err != nil || len(tables) != 1 {
+		t.Fatalf("expected one imported table file, got %v: %v", tables, err)
+	}
+	table, err := os.OpenFile(tables[0], os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeio.LockWriterUntil(table, t.Context(), time.Now().Add(2*time.Second)); err != nil {
+		_ = table.Close()
+		t.Fatalf("table writer lease after kill: %v", err)
+	}
+	if err := errors.Join(storeio.UnlockWriter(table), table.Close()); err != nil {
+		t.Fatal(err)
 	}
 	db, err := sql.Open("vibedb", path)
 	if err != nil {
