@@ -156,9 +156,9 @@ type ScalarExpr struct {
 	// distinct from Pos lets unsupported target diagnostics point at the type
 	// while runtime conversion failures point at the authored CAST.
 	TargetPos int
-	// Whens is populated only for ScalarCase. Left is the simple-CASE selector
-	// and is nil for searched CASE; Else is nil when ELSE was omitted. A WHEN
-	// owns exactly one of Predicate (searched) and Match (simple).
+	// For CASE, Left is the optional selector and each arm owns either
+	// Predicate (searched) or Match (simple). Other kinds reuse Whens for
+	// function arguments, aggregate ordering and predicate/subquery holders.
 	Whens []ScalarWhen
 	Else  *ScalarExpr
 }

@@ -572,6 +572,14 @@ func dumpScalar(b *strings.Builder, e *ScalarExpr) {
 		b.WriteString("pred(")
 		dumpExpr(b, e.Predicate())
 		b.WriteByte(')')
+	case ScalarSubquery:
+		if e.IsExists() {
+			b.WriteString("exists(")
+		} else {
+			b.WriteString("subquery(")
+		}
+		b.WriteString(dumpStmt(e.Subquery()))
+		b.WriteByte(')')
 	default:
 		fmt.Fprintf(b, "scalar-kind(%d)", e.Kind)
 	}
