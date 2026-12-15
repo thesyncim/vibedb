@@ -44,7 +44,7 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 		base, _, _ := strings.Cut(typ, "(")
 		switch strings.TrimRight(base, pgSpace) {
 		case "bool", "text", "varchar", "name", "uuid", "json", "int2vector",
-			"int2", "int4", "int8", "bpchar":
+			"int2", "int4", "int8", "bpchar", "numeric", "float4", "float8":
 			target = typ
 		default:
 			return false, unsupportedInputType{}
@@ -87,6 +87,12 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 	// Count Unicode characters, not the byte length of the UTF-8 input.
 	base, mod, hasMod := strings.Cut(target, "(")
 	switch strings.TrimRight(base, pgSpace) {
+	case "numeric", "decimal", "dec", "float4", "float8", "float", "real", "double precision":
+		var check func() error
+		if cancel != nil {
+			check = func() error { return cancellationError(cancel) }
+		}
+		return validNumberInput(text, strings.TrimRight(base, pgSpace), mod, hasMod, check)
 	case "char", "character", "varchar", "character varying", "bpchar":
 		if !hasMod || !strings.HasSuffix(mod, ")") {
 			return false, unsupportedInputType{}
@@ -147,4 +153,75 @@ func validInt2Vector(text string, cancel *CancelFlag) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// validNumberInput parses the numeric type modifiers separately from the
+// input value so an unknown target never masquerades as an invalid number.
+func validNumberInput(text, base, mod string, hasMod bool, check func() error) (bool, error) {
+	precision, scale := 0, 0
+	if hasMod {
+		if !strings.HasSuffix(mod, ")") {
+			return false, unsupportedInputType{}
+		}
+		p, s, hasScale := strings.Cut(mod[:len(mod)-1], ",")
+		precision = numberModifier(p)
+		if precision <= 0 {
+			return false, unsupportedInputType{}
+		}
+		if hasScale {
+			if base == "float" {
+				return false, unsupportedInputType{}
+			}
+			s = strings.Trim(s, pgSpace)
+			negative := strings.HasPrefix(s, "-")
+			if negative {
+				s = s[1:]
+			}
+			scale = numberModifier(s)
+			if scale < 0 {
+				return false, unsupportedInputType{}
+			}
+			if negative {
+				scale = -scale
+			}
+		}
+	}
+	switch base {
+	case "numeric", "decimal", "dec":
+		return pginput.Numeric(text, precision, scale, check)
+	case "float":
+		if precision > 53 {
+			return false, unsupportedInputType{}
+		}
+		if precision > 0 && precision <= 24 {
+			return pginput.Float(text, 32, check)
+		}
+	default:
+		if hasMod {
+			return false, unsupportedInputType{}
+		}
+		if base == "real" || base == "float4" {
+			return pginput.Float(text, 32, check)
+		}
+	}
+	return pginput.Float(text, 64, check)
+}
+
+// Precision and absolute scale are bounded by 1000 in PostgreSQL 18.
+func numberModifier(s string) int {
+	s = strings.Trim(s, pgSpace)
+	if s == "" {
+		return -1
+	}
+	n := 0
+	for i := range s {
+		if s[i] < '0' || s[i] > '9' {
+			return -1
+		}
+		n = n*10 + int(s[i]-'0')
+		if n > 1000 {
+			return -1
+		}
+	}
+	return n
 }

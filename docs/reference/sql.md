@@ -170,8 +170,13 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   A SQL null in either argument returns null. Supported targets include
   `bool`, the integer types above, `int2vector`, `text`, `name`, `varchar`,
   `char(n)`, `varchar(n)`, `json` and `uuid`. Bare `char` means `char(1)`.
-  Character limits count Unicode
-  characters and allow extra trailing spaces. Unsupported targets, including
+  Character limits count Unicode characters and allow extra trailing spaces.
+  Numeric targets include `numeric`, `decimal`, `numeric(p,s)`, `float4`
+  (`real`), `float8` (`double precision`) and `float(p)`. For `numeric(p,s)`,
+  PostgreSQL rounds to the declared scale before checking the precision.
+  For example, `99.994` fits `numeric(4,2)` and `99.995` rounds to 100 and
+  fails. Precision ranges from 1 to 1000 and scale from −1000 to 1000.
+  These checks validate input only. Unsupported targets, including
   user-defined domains and `jsonb`, raise `0A000`. The function uses a
   built-in list and never executes SQL supplied in `type_name`.
 - **Paths & JSON:** Dotted/bracket paths (`profile.name`, `items[0]`,
