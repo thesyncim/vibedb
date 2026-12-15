@@ -2,9 +2,12 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Node failure
 
-Each RF3 group commits via a majority (2 of 3 voters). When a physical node
-fails, check which groups retain at least 2 reachable voters before taking
-action.
+For each affected group, count reachable voters. Exclude learners. Check
+the catalog and request ledger as well as the data groups. Losing quorum in
+one can block an operation even when the other groups are healthy.
+
+Keep the failed node’s storage intact. Decide whether you can restart the
+original replica or need a new identity before touching membership.
 
 ## Quorum impact
 

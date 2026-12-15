@@ -2,14 +2,17 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Backup and restore
 
-Export a running RF3 cluster as a certified **vector of per-group Raft cuts**
-(not a global point-in-time snapshot), and restore it into a fresh cluster with
-brand-new identities. Same-build only: every backup certificate records the
-writing build's wire and disk grammar identities (`internal/buildgate`), and
-restore compares both with the running build before it reads any artifact,
-refusing a mismatch with `clusterbackup: backup was written by a different
-build` followed by both identities. See
-[backup internals](../design/backup-restore.md) for protocol design.
+Decide what you need to recover before taking a backup.
+
+| Goal | Use | Check |
+| --- | --- | --- |
+| Recover the cluster at a shared time | `cluster backup create --consistent` | Certificate metadata includes the requested consistency mode and snapshot timestamp. |
+| Save each group independently | `cluster backup create` | A transaction spanning groups can appear in only some of the restored groups. |
+| Replay archived entries for one group | [Archive restore](#raft-log-archiving-and-wal-export) | Inspect the final group index and any gaps. |
+
+Restore into fresh identities with the original build. Restore checks both
+wire and disk grammar identities before reading artifacts. See the
+[backup protocol](../design/backup-restore.md) for the publication rules.
 
 ## Configure live backup
 
@@ -28,6 +31,28 @@ vibedb-gateway serve <replicated-catalog-and-TLS-options> \
 ```
 
 ## Start and inspect a backup
+
+Use an operator profile with the `backup` capability. Set `profile` to the
+profile path and `id` to a fresh 64-digit hexadecimal operation ID. Save
+the ID before sending the request so you can reuse it after a timeout.
+
+```sh
+vibedb cluster backup create --profile "$profile" --backup-id "$id" --consistent --json
+vibedb cluster backup status --profile "$profile" --backup-id "$id" --json
+vibedb cluster backup list --profile "$profile" --json
+```
+
+Check the backup ID, proof, group count, `consistent` flag and timestamp.
+By default the coordinator selects the time for a consistent backup.
+To specify it, pass `--snapshot-timestamp` in Unix nanoseconds and optionally
+`--snapshot-logical` for the hybrid logical clock (HLC) tick.
+
+If a shard has already changed rows after the requested time, the
+[backup reader](../design/as-of-reads.md#backup-at-a-timestamp) can refuse
+the snapshot. Verify the operation status before attempting a new backup.
+Do not silently switch to independent cuts.
+
+### Default per-group backup over the gateway protocol
 
 Send canonical newline-delimited JSON over the gateway mTLS listener with a
 `backup`-capable principal (`backup_id` is a 64-hex idempotency key; always
@@ -157,13 +182,25 @@ group the node hosts when `-pitr-archive-dir` or `-pitr-s3-bucket` is set.
 (`store_file.go`) or an S3-compatible bucket signed with SigV4 (`store_s3.go`).
 Legacy `vibedb-shard serve` has no Raft log and refuses these flags.
 
-The archive holds raw Raft entry bytes keyed by group and index. It is **not**
-a database backup. Its only base is a metadata-only genesis manifest, so data
-written before archiving began is absent, and no code replays entries into a
-store. `vibedb cluster pitr export` writes verified records to a directory
-(`wal_export.vpit`, `export_manifest.vibejson`, `base/`); it cannot rebuild a
-database. Use the live backup above to recover data
-([CLI](../reference/cli.md#pki-policy-and-version)).
+Run `status` first. Pick a group and an index inside a continuous range.
+Set `out` to a fresh output directory. Use `export` to inspect archived
+entries or `restore` to replay them.
+
+```sh
+vibedb cluster pitr status --archive "$archive" --json
+vibedb cluster pitr restore --archive "$archive" --group-id "$group" \
+  --until-index "$index" --output-dir "$out" --json
+```
+
+Inspect `restore_manifest.vibejson` for `group`, `final_index`, `applied_count`
+and `stopped_before_gap`. Check the restored data before using it. The
+[replay code](../../internal/pitr/replay.go) writes results for one group.
+This command cannot activate a replacement cluster or supply data that
+predates the archive without a suitable base.
+
+For time selection, use `--until-time` with an RFC3339 timestamp. Archive
+time measures when the node observed the committed entry. It can lag the
+commit, especially after an outage.
 
 - **One prefix per node.** An archiver claims its directory or S3 prefix for
   the identity `cluster-<id>/node-<id>` from its peer certificate. A second
@@ -212,15 +249,10 @@ database. Use the live backup above to recover data
 ## Rules and limitations
 
 - A learner snapshot or live filesystem copy is **not** a backup.
-- Group cuts are taken one after another, so a multi-group transaction that
-  commits during a backup can be present in some groups and missing from
-  others after restore. Restore refuses that state only when it breaks a
-  global index.
-- Copying live RF3 backups off-host, scheduling, and target plan assembly remain
-  operator-provided. No RPO/RTO or cross-build restore is provided.
-- Point-in-time database restore does not exist. It would need base snapshots
-  taken at known archive positions and a replay of archived entries into a
-  store; the Raft log archive provides neither.
+- Default backups can split a multi-group transaction. The restore audit
+  detects a broken global index but cannot detect every partial transaction.
+- Keep a verified copy off the source host. Rehearse restore and measure
+  recovery time with your own data.
 
 ## Source map
 

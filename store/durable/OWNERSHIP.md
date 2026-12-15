@@ -2,13 +2,16 @@
 
 [Storage guide](../../docs/store.md)
 
-Contributor ownership contract for `store/durable`.
+A collection borrows its primary file. Once `Close` starts it rejects new
+work, but cleanup can still be incomplete. Release outstanding snapshots,
+retry an incomplete close and check the returned error. Close the file
+yourself only when `col.CloseCompleted()` returns true.
 
 ## Ownership matrix
 
 | Resource | Owner | Release point |
 | --- | --- | --- |
-| Primary `*os.File` passed to `Create`/`Open` | Caller (exclusive borrow) | Only after `CloseCompleted(col.Close())` is true |
+| Primary `*os.File` passed to `Create`/`Open` | Caller (exclusive borrow) | Only after `col.CloseCompleted()` is true |
 | Files opened by `OpenDatabase` | `Database` | Terminal `Database.Close()` |
 | Published generation | Engine | Retired once all snapshot leases close |
 | `Snapshot` / `DatabaseSnapshot` | Caller (single-consumer) | `Close()` (unclosed leases pin retired extents and block writes) |

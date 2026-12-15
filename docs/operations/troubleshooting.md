@@ -2,8 +2,16 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Troubleshooting
 
-Identify the failed phase before touching persistent files. Preserve the exact
-build, original directories, operation/request IDs, and logs.
+Record the first error, affected node, build and operation ID. Preserve
+logs and data directories before a restart. Choose the next check by what
+the client observed.
+
+- **No connection.** Check [process health and readiness](observability.md)
+  and confirm the [listener protocol](../reference/protocols.md).
+- **Connected but unable to commit.** Count [reachable voters](node-failure.md)
+  and inspect admission errors.
+- **No reply after sending a write.** [Resolve the outcome](#resolve-an-uncertain-write)
+  before repeating the statement.
 
 ## Common failures
 
@@ -27,9 +35,9 @@ build, original directories, operation/request IDs, and logs.
 | `durable request has no terminal proof` | A coordinated request stopped; the joined sentinel names why | Read the `reason` in `vibedb_durable_request_stalls_total` ([reasons](observability.md#durable-request-stall-reasons)); re-drive the same identity |
 | Admission / watermark errors | Frame, result, or `ResourceGuard` memory/disk cap hit | Check `/metrics`, [limits](../reference/limits.md), and release open handles |
 | Slow replica moves | Migration budget or foreground pressure throttle | Check `vibedb cluster status --json` (`budget` object) |
-| `snapshottransfer: source is at its snapshot admission bound` in a target node's `RF3 control request failed` line | The snapshot source declined a chunk request at a group's connection ceiling or an inflight-byte ceiling (both sized by `replica_control.max_source_concurrent`); other transfers from that source hold it. A transfer's own finished chunks do not count against these ceilings | Nothing is lost: received chunks are durable and the transfer resumes at the next offset when the move's bootstrap step is retried. If it persists, look for concurrent moves reading from the same source |
-| `snapshottransfer: source refused the snapshot descriptor` | The source does not currently serve that artifact to that target: a membership, incarnation, schema, replica-set, or lineage fence differs, or the chunk size exceeds the source's | Not a capacity problem: the same descriptor is refused until the source's fence matches it. The source node's `RF3 snapshot request failed` line names the cause |
-| `snapshottransfer: source stream failed: <phase> at offset <n>: <cause>` | The stream to the source broke without a refusal header. `<phase>` is `request`, `response header`, `chunk body`, or `stream end`; a closed stream at `request` or `response header` means the source ended it before answering (node-wide stream ceiling, which sends no refusal header, shutdown, or crash) | Check the source node's liveness and its `RF3 snapshot request failed` line; the transfer resumes from the durable offset when the bootstrap step is retried |
+| `source is at its snapshot admission bound` | Concurrent transfers exhausted source capacity | Check other moves from this source. Retry bootstrap to resume at the durable offset. |
+| `source refused the snapshot descriptor` | Target identity, membership, schema, lineage or chunk size differs | Inspect the source’s `RF3 snapshot request failed` message before retrying. |
+| `source stream failed` | Connection ended without a refusal | Record the phase and offset. Check source health and connection limits, then resume bootstrap. |
 
 ## Resolve an uncertain write
 

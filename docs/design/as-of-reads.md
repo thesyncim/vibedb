@@ -2,14 +2,20 @@
 
 [Documentation](../README.md) / [Design](README.md) / As-of reads
 
-A read at timestamp `T`, served by a replica whose published closed timestamp
-is at or above `T`, must return exactly the rows committed at or below `T`.
-The closed timestamp alone does not give that: a replica that applied a later
-transaction while an earlier one stayed prepared holds rows above its closure
-([bounded-staleness follower reads](reads-and-time.md#bounded-staleness-follower-reads)).
-This page describes the in-memory before-image window that removes that limit
-at the state-machine level. Today it serves point reads inside
-`internal/replicatedstate`; no wire, gateway or SQL path uses it yet.
+Suppose a row changes from A to B after time `T`. A replica has applied
+both writes. Its closed timestamp proves that no update through `T` is
+missing, but a normal lookup now returns B. An as-of read needs the old
+value A.
+
+```sql
+SELECT id, name FROM employees AS OF SYSTEM TIME '-2s';
+```
+
+The [gateway](../../gateway/as_of.go) resolves the relative time once and
+sends the same timestamp to each target. Each replica must still have
+enough history. The [shard SQL path](../../shardservice/replicated_query_as_of.go)
+accepts read-only execution and rejects incompatible operations such as
+repartitioning and global index lookup.
 
 ## What a read at T needs
 
@@ -123,21 +129,16 @@ generation" store capability that does not exist).
    the pool.
 3. **Serve the first read of a cold group** below the commit clock at the time
    it arms.
-4. **Scan.** This step serves point reads; range and scan undo, the wire and
-   gateway path (`ReadStale` answered as of `T`, the refusal carrying the
-   floor, one `T` across legs), and index lookups through SQL come next.
-
 ## Backup at a timestamp
 
-A consistent backup at `T` across groups (step 6, not built) pins, per
-group, a data cut at an index whose closure is at or above `T` and, at the
-same moment, copies the window's undo records above `T` for every key. The
-backup then streams each group's cut with that undo set applied. Window
-eviction during the copy cannot affect it, so the window does not need to
-span the copy, only the instant every group pins its cut. A restore to `T`
-replays the archived log up to the first index whose closure is at or above
-`T`, with the same window code recording without a budget, then undoes above
-`T`.
+The [backup reader](../../cmd/vibedb-shard/rf3_backup_consistent.go)
+makes a stricter check. If the commit clock has advanced past the requested
+time, it uses the window to prove that no user rows changed after the cut.
+Missing history or a later mutation causes a refusal. The reader does not
+rewrite a newer export to undo those changes.
+
+See [backup and restore](../operations/backup-restore.md) for the CLI and
+[the join test](../../gateway/as_of_test.go) for timestamp propagation.
 
 ## Source map
 

@@ -1,8 +1,10 @@
 # Checksum and alignment diagnostics
 
-These frozen research inputs are copied into a temporary directory on a
-diagnostic workflow runner. They are never added to a production package and
-they do not change the benchmark source used by the ordinary comparison.
+[Benchmark methods](../../../README.md)
+
+Use these fixtures to isolate the effect of loop alignment on a checksum
+measurement. The diagnostic workflow copies the frozen sources to a
+temporary directory. The regular comparison keeps its original source.
 
 The control assembly contains two noescape functions with the same 16-byte
 byte-XOR loop. `PCALIGN $64` followed by explicit padding puts one loop at
@@ -22,7 +24,7 @@ Its seven packed cases are the high-cardinality point read plus workers 1 and
 100,000-row high-cardinality partitioned scans. Replacement and batch-write
 cases remain separate post-timing profiles.
 
-Files:
+## Inputs
 
 - [control Go declarations](checksum_alignment_control.go.txt)
 - [control oracle and benchmark](checksum_alignment_control_test.go.txt)

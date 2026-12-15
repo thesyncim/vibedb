@@ -2,6 +2,10 @@
 
 [Documentation](README.md) · [Stability](status.md)
 
+Check [go.mod](../go.mod) for linked dependencies and the algorithm table
+below for implementations derived from other projects. Nested modules have
+their own dependency lists.
+
 ## License status
 
 No root `LICENSE` file is published for VibeDB as a whole. Third-party notices
@@ -21,6 +25,7 @@ Authoritative versions live in [`go.mod`](../go.mod). Direct root dependencies:
 
 - `github.com/cespare/xxhash/v2` — placement hashing and planner statistics.
 - `github.com/pierrec/lz4/v4` — exact primary pack compression (BSD; no root `LICENSE-LZ4` yet).
+- `github.com/tetratelabs/wazero` — WebAssembly runtime for [guest functions](../sdk/wasmext/README.md).
 - `github.com/thesyncim/vibejson` — JSON parsing, canonical cells, `x/jsoncmp`, `x/keyhash` (ships its own `LICENSE-GO` / `LICENSE-SIMDJSON`).
 - `go.etcd.io/raft/v3` — Raft consensus core via `internal/raftmodel`.
 - `golang.org/x/sys` — OS syscalls.

@@ -2,10 +2,10 @@
 
 [Documentation](../README.md) / [Design](README.md) / Reads and time
 
-Every single-group RF3 read observes a cut of one Raft group. Default
-non-transactional multi-group reads return independent per-group cuts, while
-interactive multi-shard transactions (`internal/distributedtxn`) coordinate a
-global MVCC `ReadCut` using a lock-free Hybrid Logical Clock (`internal/hlc`).
+Choose the read guarantee before choosing a replica. A leader barrier
+establishes how far a follower must apply. A closed timestamp establishes
+which earlier writes it must already have. Reconstructing the exact value
+at a timestamp also requires [retained history](as-of-reads.md).
 
 ## Read modes
 
@@ -17,7 +17,8 @@ global MVCC `ReadCut` using a lock-free Hybrid Logical Clock (`internal/hlc`).
 | Follower read | Serving fence + local applied index ≥ caller floor | Caller floor only (**not linearizable**, no staleness bound) |
 | Bounded-staleness follower read (`ReadStale`) | Closed timestamp the replica published at its applied index ≥ the gateway's cut (now − staleness); no leader contact | No write at or below the cut is missing; within staleness + max clock offset; **not a snapshot** at the cut |
 | Follower read with leader barrier (`ReadFollower`) | Leader `ReplicatedReadBarrier` returns an applied floor ≥ the commit index at invocation; any replica serves once its applied index reaches it | Linearizable per group, no clock assumption |
-| `read_batch` / SQL `SELECT` | Per-group leader cuts (`read_batch` returns explicit sorted cut vector) | Independent per-group cuts |
+| SQL `AS OF SYSTEM TIME` | Shared timestamp and sufficient history on each target | Reconstruct the requested version or refuse |
+| `read_batch` / ordinary SQL `SELECT` | Per-group leader cuts (`read_batch` returns explicit sorted cut vector) | Independent per-group cuts |
 
 Leadership or incarnation loss before apply fails the read closed. Active
 transaction intents fail reads closed rather than blocking.
@@ -110,12 +111,10 @@ them per profile. See [PostgreSQL wire adapter](../api/pgwire.md).
 - **Guarantee.** The replica serves its applied state once its closure has
   reached the cut: no write at or below the cut is missing, and the result is
   at least as fresh as the cut, within staleness plus the maximum clock offset.
-  It is not a snapshot at the cut: it can include writes above the cut, and a
-  multi-group read takes an independent cut per group. A snapshot at the cut
-  needs the before-image window of the
-  [snapshot-read model](snapshot-history-checker.md); the replicated state
-  machine has it for point reads ([as-of reads](as-of-reads.md)), but no read
-  path uses it yet.
+Newer writes can also appear. For an exact timestamp see
+  [as-of reads](as-of-reads.md). The [model](snapshot-history-checker.md)
+  shows how independently timed reads can split a transaction.
+
 - **Clock skew.** The closure needs no clock assumption to be safe, but it
   rides the commit clock, which absorbs leader stamps without a maximum-offset
   refusal. A leader whose clock runs ahead raises the closure ahead of real
@@ -272,9 +271,8 @@ participant. Execution-pin leases expire on it
 clock at its cut, and pin apply admits a takeover only once the applying
 entry's clock reaches the expiry. Each group closes timestamps from its commit
 clock (see
-[bounded-staleness follower reads](#bounded-staleness-follower-reads)). No read
-is a snapshot at a timestamp yet, and a multi-group read still takes one cut
-per group.
+[bounded-staleness follower reads](#bounded-staleness-follower-reads)). The default multi-group read takes independent cuts. An explicit
+as-of query pins one timestamp across groups.
 
 - **Stamp:** before each append the leader's HLC absorbs the group's commit
   clock without any maximum-offset refusal, so a stamp exceeds the commit clock

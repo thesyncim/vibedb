@@ -2,15 +2,14 @@
 
 [Documentation](../README.md) / Developer guide · [Contributing](../../CONTRIBUTING.md)
 
-Engineering reference for modifying, testing, and debugging VibeDB.
-
-| Guide | Covers |
-| --- | --- |
-| [Repository map](repository-map.md) | Package ownership, commands, internal layers, and nested modules |
-| [Build and test](build-and-test.md) | Make targets, CI shards, race/SIMD lanes, Linux-only gates, Docker from macOS |
-| [Testing strategy](testing-strategy.md) | Unit, differential, fuzz, crash-point, `raftsim`, `synctest`, and process gates |
-| [Debugging distributed failures](debugging.md) | CI evidence, `go test -json`, `SIGUSR1` diagnostics, retaining failed state |
-| [Coding conventions](conventions.md) | Error sentinels, bounded admission, exact-once retries, allocations, `unsafe` |
+1. Find the [package](repository-map.md) that owns the behavior. Check
+   whether it belongs to a nested module before running tests.
+2. [Build the package](build-and-test.md) and reproduce the issue with a
+   focused test. For a CI failure, [keep the logs and seed](debugging.md).
+3. Review the [coding conventions](conventions.md) for resource ownership,
+   retry behavior and platform support.
+4. Choose the [tests](testing-strategy.md) that cross the boundary you
+   changed. For documentation, [check the examples and links](../STYLE.md).
 
 ## Ground rules
 

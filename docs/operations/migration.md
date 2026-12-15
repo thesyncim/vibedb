@@ -2,10 +2,13 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Replica migration
 
-Replica moves (triggered by [scaling](scaling.md) and
-[hot-shard splits](hot-shard-splits.md)) stream certified snapshot artifacts
-while foreground traffic continues. All groups on a physical node share one
-`migrationbudget.Budget`.
+A [rebalance](scaling.md) or [split](hot-shard-splits.md) copies data while
+the source still serves requests. All groups on a node share one migration
+budget. Two simultaneous moves can therefore slow each other down.
+
+When progress slows, compare the transfer rate with the configured budget
+and check foreground pressure before increasing concurrency. Preserve the
+operation ID while investigating.
 
 ## Node budget defaults
 

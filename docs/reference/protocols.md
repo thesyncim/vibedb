@@ -2,9 +2,12 @@
 
 [Documentation](../README.md) / [Reference](README.md) · [Stability](../status.md)
 
-Every network protocol below is an exact-build development surface (except the
-HTTP `/metrics`, `/healthz`, `/readyz` observability endpoint). Do not probe a
-listener with a different protocol.
+Select the listener before opening a connection. PostgreSQL clients,
+native clients and replica traffic each use a different handshake and
+message format. A healthy HTTP probe only checks the monitoring endpoint.
+
+For PostgreSQL authentication use the [client guide](../api/pgwire.md).
+For internal TLS identities and permissions see the [security model](../design/security.md).
 
 ## Protocol map
 

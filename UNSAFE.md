@@ -1,8 +1,10 @@
 # Unsafe-code boundary
 
-VibeDB uses `unsafe` for pointer-free external storage, mapped byte views,
-word/SIMD loads, and platform I/O. Unsafe code does not bypass validation: each
-use must prove bounds, alignment, ownership, and lifetime.
+[Contributor guide](CONTRIBUTING.md) · [Storage ownership](store/durable/OWNERSHIP.md)
+
+Before adding a typed view over mapped bytes, identify the backing owner,
+which checks establish the valid byte range and what invalidates the view.
+A reference to a slice cannot keep a mapping open.
 
 ## Review contract
 
@@ -20,7 +22,7 @@ or I/O lifetime documented by the owning API.
 
 Regenerate the inventory after a production `unsafe` import changes:
 
-```bash
+```sh
 go test ./internal/unsafeaudit -run TestUnsafeFileListMatchesSource -update
 ```
 

@@ -2,11 +2,14 @@
 
 [Benchmark methods](README.md)
 
-`scripts/bench/run-crdb-sql-comparison.py` compares VibeDB RF3 against
-CockroachDB v26.3.1 (pinned by digest) inside a single 12-CPU / 24 GiB Linux
-Docker container on the same native volume with loopback SQL and inter-node TLS
-enabled. The run manifest's method string says no durability setting is
-disabled; the script records that, it does not check it.
+Run the same SQL workload against VibeDB RF3 and CockroachDB on a shared
+native volume. The script pins the CockroachDB image by digest. Both runs
+use loopback SQL and inter-node TLS inside a Linux container with 12 CPUs
+and 24 GiB of memory.
+
+Inspect the launch arguments and sync settings before reporting a durability
+comparison. The manifest records the intended settings without verifying
+the effective configuration.
 
 ## Run
 

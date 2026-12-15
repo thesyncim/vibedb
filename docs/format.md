@@ -2,9 +2,16 @@
 
 [Documentation](README.md) · [Stability](status.md)
 
-Format 0 is the current development disk grammar; reopen files only with the
-build that wrote them. Codecs in `internal/storeio`, `store/durable`, and
-`internal/raftstore` are authoritative.
+Start with the files needed to reopen a collection. The primary stores
+pages, the journal stores recent changes and the decision log ties
+multi-collection commits together. A copy of the primary alone can omit
+acknowledged writes.
+
+This page describes the development Format 0 layout. Use the
+[backup procedure](operations/embedded-backup.md) for a copy and the
+[golden images](../internal/storeio/testdata/format0/README.md) to check a
+codec change. See [corpus persistence](../corpus/persist.go) for the
+separate search snapshot format.
 
 ## Recovery unit
 

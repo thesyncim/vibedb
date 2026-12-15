@@ -1,17 +1,17 @@
 # Security policy
 
-> [!CAUTION]
-> VibeDB is unreleased development software with no support window. Do not
-> expose it to untrusted networks or store irreplaceable data. See
-> [stability](docs/status.md).
+Keep evaluation deployments isolated and retain an independent copy of
+your data. VibeDB has no release support window. Fixes land on `main`.
+Check [compatibility](docs/status.md) before changing builds.
 
 ## Supported versions and reporting
 
-Security fixes land on `main` only; commits may be wire- and disk-incompatible.
-This repository has no verified private reporting channel yet—do **not** post
-exploits, credentials, or reproducers in public issues or PRs. Open a public
-issue requesting a private channel first, and wait before sharing confidential
-details (include commit, Go/OS/FS details, minimal reproducer, and impact).
+1. Request a private reporting channel in a public issue. Omit the
+   vulnerability details, credentials and reproducer.
+2. Wait for a private channel. Include the commit, Go version, operating
+   system, filesystem, impact and a minimal example there.
+3. Remove credentials, customer records and private keys from attachments.
+   A development cluster directory contains secrets.
 
 ## Trust boundaries
 

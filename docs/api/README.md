@@ -2,32 +2,26 @@
 
 [Documentation](../README.md) · [Stability](../status.md)
 
-VibeDB offers five application surfaces over the same JSON document model and
-storage engine. Native collections (`vibedb.Open`) and SQL catalogs
-(`sql/driver`) use separate on-disk layouts.
+Choose the storage layout first. Use a native directory for keyed JSON or
+a SQL catalog for tables. To publish a searchable dataset together with
+its graph, use a corpus snapshot.
 
 | Interface | Choose it when | Primary boundary |
 | --- | --- | --- |
 | [`vibedb`](native.md) | Embedded JSON CRUD, exact indexes, typed queries, serializable transactions | Recommended default; builder queries only (no SQL text) |
-| [Full-text search](search.md) | BM25-ranked TINQL search over one string path (`==>`, `SCORE()`) | Incremental with `.tin` sidecar; active index must fit in RAM |
+| [Corpus and graph](corpus.md) | Search and traverse one generation | Release every acquired snapshot |
+| [Full-text search](search.md) | BM25-ranked TINQL search over one string path (`==>`, `SCORE()`) | One string path per index |
 | [`query`](query.md) | Reusable compiled plans, SQL `SELECT` over custom sources, explicit snapshot control | Caller manages snapshots, `Exec`, and result lifetimes |
 | [`database/sql`](sql.md) | Embedded SQL tables, DDL, savepoints, Go connection pooling | VibeDB SQL dialect; fixed synchronous durability profile |
 | [`pgwire`](pgwire.md) | Connecting `psql`, `pgx`, `lib/pq`, or JDBC | PostgreSQL v3 protocol adapter, not full PostgreSQL compatibility |
 | `store` / `store/durable` | Explicit page geometry, I/O modes, or recovery primitives | Expert API; read [storage engines](../store.md) first |
 
-## Shared rules
+## Moving between interfaces
 
-- **Null vs missing:** Absent paths and explicit JSON `null` stay distinct
-  (`Exists` in `query`, `IS MISSING` in SQL); projections render both as NULL.
-- **Exact decimals:** Numbers compare and aggregate by exact decimal value,
-  never rounding through `float64`.
-- **Rechecked indexes:** Exact-index candidates are rechecked against
-  documents, so indexes change cost, never results.
-- **Fail-closed budgets:** Exhausting a workspace or result budget returns a
-  typed error rather than partial rows.
-- **Unknown outcomes:** On a persistence or transport error, close/reopen and
-  reconcile by application identity before retrying.
+A missing field and a field containing JSON `null` can both display as SQL
+NULL. Test existence with `query.Exists` or `IS MISSING` when the distinction
+matters. The [data model](../data-model.md) also explains numeric comparison.
 
-See the generated [embedded capability matrix](../capabilities.md) for
-per-profile contract coverage, and [protocols](../reference/protocols.md) for
-internal distributed gateway interfaces.
+Use the [capability matrix](../capabilities.md) to check a particular
+operation. For network clients, check the [protocol](../reference/protocols.md)
+and [retry rules](../design/exactly-once-writes.md) separately.

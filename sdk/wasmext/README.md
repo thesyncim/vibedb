@@ -1,18 +1,18 @@
-# VibeDB TinyGo WASM Extension SDK (`sdk/wasmext`)
+# Write a TinyGo WebAssembly function
 
-`sdk/wasmext` provides a zero-allocation, zero-`unsafe` Go guest library for
-writing sandboxed, batched columnar WebAssembly 2.0 + 128-bit SIMD extensions
-executed by VibeDB's `internal/wasmext` runtime (powered by `wazero`'s native
-`arm64` NEON / `amd64` SSE-AVX2 machine-code JIT compiler + Go 1.27
-`simd/archsimd` host vector intrinsics).
+[Embedded SQL](../../docs/api/sql.md#extending-sql) · [Host runtime](../../internal/wasmext/)
 
-## Canonical Columnar Batch ABI
+Import `sdk/wasmext` in the guest and export a batch kernel. The host
+passes columns through a scratch area in the guest’s linear memory.
+The kernel processes a batch in one call. Use the offsets and lengths
+below to locate the input values and write the output.
 
-VibeDB transfers contiguous columnar buffers directly into a guest-owned static
-scratch window via zero-copy linear memory slices and invokes one batch kernel
-per 1,024–16,384 rows at `0 B/op, 0 allocs/op`.
+## Columnar batch layout
 
-### Scratch Handshake Exports (provided automatically by importing `sdk/wasmext`)
+The SDK supplies the scratch exports. Your module supplies the kernel
+for the input and result types it accepts.
+
+### Scratch space
 
 | Export | Signature | Purpose |
 |---|---|---|
@@ -20,7 +20,7 @@ per 1,024–16,384 rows at `0 B/op, 0 allocs/op`.
 | `vibedb_scratch_cap` | `() -> i32` | Byte capacity of the static scratch buffer (default 256 KiB) |
 | `vibedb_set_scratch_base` | `(base i32) -> ()` | Optional handshake so zero-`unsafe` TinyGo guests resolve scratch offsets |
 
-### Batch Kernel Exports (implement any subset)
+### Kernel exports
 
 | Export | Signature | Layout |
 |---|---|---|

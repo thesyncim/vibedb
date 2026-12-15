@@ -2,8 +2,9 @@
 
 [Documentation](../README.md) / [Reference](README.md) · [Stability](../status.md)
 
-Executable SQL dialect shared by `sql/driver` and `pgwire`. Syntax not listed
-here is unsupported.
+Examples use the Go driver's `?` parameters. With a PostgreSQL client use
+`$1`, `$2` and so on. Check [cluster restrictions](../api/pgwire.md) before
+running embedded migrations on RF3.
 
 ## Lexical rules and statements
 
@@ -78,25 +79,19 @@ CREATE INDEX accounts_bio_tin ON accounts(profile.bio) USING tin;
   `DESC`/`NULLS` and wires specialized SIMD index engines (`USING tin`, HNSW
   `.vhnsw`, BGE-M3 `SPARSEVEC` `.vspv`, PG FTS `.vfts`, `pg_trgm` `.vtrgm`,
   and `DATERANGE` `.vrng`). Locale collations are unsupported.
-- **Extensions & functions:** Compile-time zero-alloc `CREATE`/`DROP EXTENSION`
-  (`ext/`: `uuid-ossp`, `pgcrypto`, `citext`, `pg_trgm`, `pg_stat_statements`,
-  `vector`, `unaccent`, `fuzzystrmatch`, `btree_gist`, `plpgsql`), zero-alloc
-  `LANGUAGE sql` / `LANGUAGE plpgsql` stored functions (`internal/sqlfunc`), and
-  zero-alloc batched columnar TinyGo WASM 2.0 + SIMD JIT UDFs
-  (`internal/wasmext`, `sdk/wasmext`).
+- Use `CREATE EXTENSION` for a name in the [registry](../../ext/registry.go).
+  For functions, see [embedded SQL](../api/sql.md#extending-sql).
+
 - **Sequences:** Durable `CREATE`/`ALTER`/`DROP SEQUENCE` with `nextval()`,
   `currval()`, `setval()`, and `lastval()`, backing `SMALLSERIAL`/`SERIAL`/
   `BIGSERIAL` and `GENERATED ... AS IDENTITY` columns.
-- **Exact indexes:** 1–8 scalar paths (`store.MaxIndexColumns = 8`), supporting
-  composite leftmost-prefix scans, multi-probe `IN` index scans, and zero-alloc
-  INLJ streaming joins (indexes null; omits missing paths and containers; unique
-  rejects duplicate tuples that contain no null).
-- **Full-text (`USING tin` & PG FTS):** Single string path for `==>` and
-  `SCORE()` (max 64 per collection; `UNIQUE` refused; incremental `.tin`
-  sidecar; SIMD AVX2/NEON, Block-Max WAND Top-K & JOIN pushdown; distributed
-  `==>`/`SCORE()` with exact global BM25 in RF3 gateway), plus PostgreSQL FTS
-  (`to_tsvector`, `ts_rank_cd`, `tsvector_to_array`, `@@`, `.vfts` Portuguese
-  `TIN`). See [search](../api/search.md).
+- Exact indexes cover one to eight scalar paths. They include JSON null
+  and omit missing fields and containers. A unique index rejects duplicate
+  tuples when every component is non-null.
+- Use `USING tin` for a single string path with `==>` and `SCORE()`.
+  PostgreSQL-style queries use `to_tsvector` and `@@`. See the
+  [search guide](../api/search.md).
+
 - **Views, materialized views, and `ANALYZE`:** Durable read-only
   `CREATE [OR REPLACE] VIEW` (no params; expansion cap: depth 32, 1,024 refs,
   16 MiB), durable `CREATE`/`REFRESH`/`DROP MATERIALIZED VIEW`, and `ANALYZE`
@@ -116,9 +111,10 @@ ON CONFLICT (id) DO UPDATE SET balance = t.balance + EXCLUDED.balance
 RETURNING id, balance;
 ```
 
-- Supports `ON CONFLICT DO NOTHING` and `DO UPDATE` (including `WHERE`
-  predicates and composite PK targets in embedded SQL; branch-aware
-  `ON CONFLICT DO NOTHING/UPDATE` with global indexes in RF3 SQL).
+Use `DO NOTHING` to skip a conflict or `DO UPDATE` to change the existing
+row. The target must identify a suitable key. See the
+[unique email example](../compatibility/sql-workload.md#check-conflict-targets).
+
 - Qualify current-row fields with the table name/alias and incoming fields with
   `EXCLUDED`. `INSERT ... SELECT`, `INSERT ... DEFAULT VALUES`, and
   `OVERRIDING {SYSTEM | USER} VALUE` (for identity columns) are supported in
@@ -140,16 +136,14 @@ RETURNING t.id, t.balance;
   PostgreSQL 15+ `MERGE INTO` (`WHEN [NOT] MATCHED [AND ...] THEN UPDATE |
   DELETE | INSERT | DO NOTHING`), data-modifying CTEs, `ORDER BY ... LIMIT`,
   and `RETURNING`. Primary keys cannot be modified in place.
-- **RF3 gateway boundary:** Standalone SQL writes support `INSERT VALUES`
-  (including branch-aware `ON CONFLICT`), `INSERT ... SELECT`, and exact-PK or
-  non-PK `UPDATE`/`DELETE` guarded by old-length + SHA-256 CAS fencing;
-  `ORDER BY`/`LIMIT` and nested targets remain fenced on RF3 mutations.
-  `RETURNING` and `BEGIN`…`COMMIT` blocks follow
-  [PostgreSQL wire](../api/pgwire.md).
-  Interactive multi-shard transactions with HLC global MVCC live in
-  `internal/distributedtxn`.
+The gateway also supports ordered and limited updates and deletes on
+non-primary-key predicates. See the [RF3 tests](../../gateway/replicated_sql_dml_test.go)
+and [cluster transaction limits](../api/pgwire.md#writes-on-the-cluster-endpoint).
 
 ## SELECT, expressions, and predicates
+
+For a historical read on RF3, see [`AS OF SYSTEM TIME`](../design/as-of-reads.md).
+The timestamp must fall inside the history retained by each target.
 
 ```sql
 WITH [RECURSIVE] ...
@@ -225,7 +219,8 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   REFERENCES`, `LABEL`, `DEFAULT LABEL` and `PROPERTIES`, plus a per-element
   `WHERE` filter, `LABEL COLUMN`, edge `VALID FROM`, and a trailing
   `WITH (...)`), and execution is refused with `0A000` in embedded
-  `database/sql`, `pgwire`, and the cluster endpoint.
+  `database/sql`, `pgwire`, and the cluster endpoint. Use the
+  [Go graph API](../api/corpus.md) for traversal.
 
 ## Source map
 

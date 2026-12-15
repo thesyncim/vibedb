@@ -2,11 +2,14 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Scaling
 
-Add an empty physical node, rebalance replicas, and decommission a node online
-without stopping traffic using `vibedb cluster`. Qualified on Linux via
-`seamless-scale-in-out.yml` (3 → 4 → 3 cycles under open-loop traffic). See
-[topology changes](../design/topology-changes.md#online-scale-out-scale-in-and-frontend-drain)
-for internals.
+Join an empty node, rebalance replicas, then retire a node only after
+confirming that its groups can move. Use a surviving frontend for every
+command so the control connection stays available while the old node drains.
+
+Record each request ID before sending it. If the connection breaks,
+[check the operation](#retry-and-exit-rules) before starting another.
+The [Linux test](../benchmarks/seamless-scale-in-out-method.md) exercises
+a three-to-four-to-three node cycle under load.
 
 ## Prerequisites: bootstrap operator and node credentials
 
@@ -85,10 +88,14 @@ leave, so a decommission with no admissible target stays blocked.
 
 ## Rebalance
 
+Generate the ID once and record it. For a retry, reuse the saved value.
+
 ```sh
+rebalance_id=$(openssl rand -hex 32)
+printf '%s\n' "$rebalance_id"
 vibedb cluster rebalance --profile /abs/operator/operator-profile.vibejson \
   --desired-node-count 4 --max-moves 32 --max-migration-bytes 67108864 \
-  --request-id "$(openssl rand -hex 32)" --wait 10m --json
+  --request-id "$rebalance_id" --wait 10m --json
 ```
 
 Flags: `--desired-node-count` (≤4096), `--max-moves` (default 4096),
@@ -97,10 +104,14 @@ and byte budgets apply across the entire durable operation (including restarts).
 
 ## Decommission a node
 
+Generate the ID once and record it. For a retry, reuse the saved value.
+
 ```sh
+decommission_id=$(openssl rand -hex 32)
+printf '%s\n' "$decommission_id"
 vibedb cluster decommission --profile /abs/operator/operator-profile.vibejson \
   --node <32-hex-id> --incarnation <n> \
-  --request-id "$(openssl rand -hex 32)" --wait 10m --json
+  --request-id "$decommission_id" --wait 10m --json
 ```
 
 Poll `cluster status --operation <id> --json` until `safe_to_stop=true`,

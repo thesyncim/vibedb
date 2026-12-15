@@ -2,11 +2,13 @@
 
 [Benchmark methods](README.md) · [Qualification workflows](../qualification/README.md)
 
-Qualifies `TestSeamlessScaleInOutProcessQualification` on Linux
-(`.github/workflows/seamless-scale-in-out.yml`, `VIBEDB_SEAMLESS_SCALE_E2E=1`)
-through three 3 → 4 → 3 physical-node scaling waves under open-loop SQL/native
-traffic while restarting both the controller and target mid-migration and
-retrying identical operation IDs.
+The Linux test `TestSeamlessScaleInOutProcessQualification` keeps SQL
+and native clients active while a cluster grows from three nodes to four
+and returns to three. It repeats that cycle three times, restarts the
+controller and target during migration and reuses operation IDs on retry.
+
+Use `VIBEDB_SEAMLESS_SCALE_E2E=1` to enable the test. Record the selected
+profile before interpreting latency or continuity results.
 
 ## Workload and conservation
 

@@ -2,41 +2,39 @@
 
 [Documentation](README.md) / Contributing
 
-Write concise, decision-oriented documentation grounded in the source beside it.
-Update code and its guide in the same change.
+Write for someone trying to complete one task. Open with the result they
+can expect. Name the interface before describing its behavior. A statement
+can parse, run in the embedded driver and still fail on a cluster.
 
-## Information architecture
+## Where a change belongs
 
-| Content | Home | Shape |
-| --- | --- | --- |
-| Project overview | [README.md](../README.md) | What VibeDB is, one quickstart, interface table, boundaries |
-| Tutorials | `getting-started.md`, `operations/local-cluster.md` | Prerequisites, numbered steps, expected output, reopen check |
-| API guides | `docs/api/` | Usage, ownership, errors, runnable examples |
-| Architecture & design | `docs/architecture.md`, `docs/design/` | Components, data flow, invariants, tradeoffs, source map |
-| Operations | `docs/operations/` | Preconditions, exact commands, success checks, recovery |
-| Reference | `docs/reference/` | Exact syntax, flags, wire grammar, defaults, limits |
-| Verification | `docs/qualification/`, `docs/benchmarks/` | CI workflows, benchmark harnesses, reproducible methods |
+| Reader’s question | Update |
+| --- | --- |
+| What can I try in five minutes? | [Project overview](../README.md) or [first run](getting-started.md) |
+| Who owns this result and when can I release it? | [API guides](api/README.md) |
+| What happens after a crash? | [Design](design/README.md) for the invariant, [operations](operations/README.md) for recovery |
+| Which flag, syntax or limit applies? | [Reference](reference/README.md) |
+| What test supports the claim? | [Qualification](qualification/README.md) or [benchmarks](benchmarks/README.md) |
 
-Do not commit raw benchmark dumps, `.pprof` files, task logs, or superseded
-work plans into `docs/`. Keep [stability](status.md) as the single home for
-shared development disclaimers; repeat a warning only beside the command or
-decision it affects.
+Keep the detailed answer in one place. Link to it from the other guides.
+Put a safety warning immediately before the action that needs it.
 
-## Writing and formatting
+## Review a page
 
-- Start every authored page with one H1, a breadcrumb link, and a 1–2 sentence
-  summary. Use sentence case for headings.
-- Use `sh`, `go`, `sql`, `json`, `text`, or `mermaid` on fenced code blocks.
-- Keep Mermaid diagrams small and explicitly scoped (one collection, one group,
-  one node, or the cluster).
-- Put key implementation files and decisive tests in a short **Source map** at
-  the end of technical pages using relative links without brittle line numbers.
-- State exact behavior: **development** for changeable interfaces,
-  **experimental** for incomplete ones, **qualification** for named CI gates.
+- Give the page one title and a link back to its section. Keep existing
+  anchors when other pages refer to them.
+- Use language tags on code fences. Run examples with a fresh directory
+  and show the expected result. If a command changes data, explain how to
+  check the outcome before retrying.
+- Link to the implementation and a test using relative paths. Avoid line
+  numbers and counts that change whenever someone adds a test.
+- For a performance result, identify the build, machine and workload.
+  Keep raw evidence in the benchmark artifacts.
 
 ## Generated documents
 
-Never hand-edit generated pages; regenerate them from source:
+Edit the generator or manifest for generated content. The capability and
+unsafe inventories have marker comments around the generated blocks.
 
 | Page | Regenerate command |
 | --- | --- |
@@ -52,6 +50,7 @@ Run the link and structure checker (also enforced by `.github/workflows/docs.yml
 ```sh
 python3 -m venv /tmp/vibedb-docs-venv
 /tmp/vibedb-docs-venv/bin/python -m pip install -r scripts/docs/requirements.txt
+/tmp/vibedb-docs-venv/bin/python -m unittest discover -s scripts/docs -p 'test_*.py'
 make docs-check PYTHON=/tmp/vibedb-docs-venv/bin/python
 git diff --check
 ```

@@ -2,8 +2,9 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-A **tin index** provides BM25-ranked TINQL full-text search over one JSON
-string path across three interfaces:
+Choose `TinSearch` when you want the best matches first. Choose `Match`
+when text is one condition in a larger query, for example when sorting
+matching articles by title. Both need an index on the string field.
 
 | Interface | Declare | Search |
 | --- | --- | --- |
@@ -20,20 +21,35 @@ into memory (see [layered builds](#layered-builds)).
 
 ```go
 articles := db.Collection("articles")
-_, _ = articles.Put("a1", []byte(`{"title":"Vintage watches","body":"Collecting vintage watches at auction"}`))
-_, _ = articles.Put("a2", []byte(`{"title":"Café guide","body":"The best CAFÉS for watching the harbour"}`))
-_ = articles.CreateTinIndex("articles_body", "/body")
-
-// Ranked BM25 top-K search
+for key, doc := range map[string]string{
+	"a1": `{"title":"Vintage watches","body":"Collecting vintage watches at auction"}`,
+	"a2": `{"title":"Café guide","body":"The best CAFÉS for watching the harbour"}`,
+} {
+	if _, err := articles.Put(key, []byte(doc)); err != nil {
+		return err
+	}
+}
+if err := articles.CreateTinIndex("articles_body", "/body"); err != nil {
+	return err
+}
 hits, err := articles.TinSearch("/body", `vintage AND watch*`, 10)
+if err != nil {
+	return err
+}
+fmt.Println(hits)
 
-// Filter inside a typed query (Latin-1 folding matches "cafes" -> "CAFÉS")
 q := query.Select(query.Path("title")).
 	Where(query.Match("body", "cafes")).
 	OrderBy("title", query.Asc)
 res, err := articles.Run(q)
+if err != nil {
+	return err
+}
 defer res.Release()
 ```
+
+The prefix search finds `a1`. The title query matches `a2` because the
+default analyzer folds case and accents.
 
 - `CreateTinIndex(name, path)` takes one RFC 6901 JSON Pointer and materializes
   a lazy collection (`store.ErrIndexExists` on duplicate; `UNIQUE` unsupported).
@@ -139,9 +155,12 @@ flowchart LR
   shards, `gateway` and `shardservice` execute distributed `==>` and `SCORE()`
   with exact global BM25 statistics (`gateway/distributed_fts.go`,
   `shardservice/fts.go`, `internal/tin/distributed.go`).
-- **Transactions:** `==>` / `query.Match` is **refused** on any collection or
-  table with staged writes in an active transaction (commit/rollback first),
-  and on `FromSegment` / `FromValidatedRaw` sources.
+### Search inside a transaction
+
+The embedded SQL driver includes staged inserts and updates in full-text
+results and suppresses staged deletes. The [transaction test](../../sql/driver/tin_fulltext_test.go)
+checks prefix matches against newly inserted terms. Bare segments and
+validated raw sources lack the index needed for `query.Match`.
 
 ## Layered builds
 
@@ -190,18 +209,18 @@ documents before any heap push (`TestLayeredDeadSkippedBeforePush`).
 
 ## Vector, hybrid, PostgreSQL FTS, trigram, and range engines
 
-Alongside `.tin`, VibeDB provides zero-allocation SIMD index engines wired into
-SQL execution and persisted in crash-safe sidecars:
-
-| Engine | Package & sidecar | Capabilities |
+| Goal | Engine | What to provide |
 | --- | --- | --- |
-| Dense HNSW vector search | `internal/hnsw` (`.vhnsw`) | Zero-alloc SIMD AVX2/NEON HNSW with `F32`, 8-bit `SQ8`, and 4-bit `SQ4` quantization plus zero-alloc distributed multi-shard scatter-gather (`DistributedIndex`, qualified across 8+ shards); `CREATE INDEX ... USING hnsw` and rebuilds extract vectors and link the graph on `GOMAXPROCS` workers (`ParallelBuilder`: per-node striped locks, serial level assignment, same `.vhnsw` format; searches wait for each bulk batch) |
-| BGE-M3 sparse lexical search | `internal/sparsevec` (`.vspv`) | Zero-alloc SIMD `SPARSEVEC` inverted index with Block-Max WAND top-K pruning |
-| ColBERT late-interaction reranking | `internal/colbert` (`.vcolb`) | Zero-alloc SIMD `MaxSim` multi-vector token reranking |
-| 4-signal hybrid retrieval | `internal/hybrid` | Composes Dense HNSW + Sparse BGE-M3 + BM25 `tin` + ColBERT `MaxSim` via Reciprocal Rank Fusion (`RRF`) or weighted linear blending in reusable scratch buffers |
-| PostgreSQL FTS bridge | `internal/pgfts` (`.vfts`) | Zero-alloc `to_tsvector`, `to_tsquery` / `plainto_tsquery` / `phraseto_tsquery` / `websearch_to_tsquery`, `ts_rank` / `ts_rank_cd`, `@@`, `setweight`, `strip`, and `tsvector_to_array`, bridged to `tin` with `simple`, `english`, and Portuguese (`internal/tin/portuguese.go`) analyzers |
-| Trigram fuzzy search | `internal/trgm` (`.vtrgm`) | Zero-alloc SIMD `pg_trgm` engine with BP128-compressed postings accelerating `ILIKE`, `%`, `<->`, `similarity()`, and `word_similarity()` |
-| Bi-temporal range & exclusion | `internal/rangeidx` (`.vrng`) | Zero-alloc SIMD `DATERANGE` interval index enforcing non-overlapping `EXCLUDE USING gist` constraints with PostgreSQL SQLSTATE `23P01` |
+| Nearest neighbors | HNSW (`.vhnsw`) | Dense vectors stored as `F32`, `SQ8` or `SQ4` |
+| Sparse retrieval | `SPARSEVEC` (`.vspv`) | Weighted terms |
+| Rerank a shortlist | ColBERT (`.vcolb`) | Token vectors for MaxSim scoring |
+| Combine rankings | Hybrid retrieval | Ranked lists for reciprocal rank fusion or weighted scores |
+| PostgreSQL text operators | `pgfts` (`.vfts`) | `to_tsvector`, a text query and `@@` |
+| Approximate spelling | `pg_trgm` (`.vtrgm`) | Text for similarity or pattern matching |
+| Prevent overlapping dates | Range index (`.vrng`) | `DATERANGE` exclusion constraint |
+
+For an application combining several rankings with graph traversal,
+use a [corpus snapshot](corpus.md).
 
 ## Limitations
 

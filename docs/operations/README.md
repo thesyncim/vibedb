@@ -2,8 +2,14 @@
 
 [Documentation](../README.md) / Operations · [Stability](../status.md)
 
-Run, observe, scale, back up, and recover VibeDB clusters and embedded
-databases. All procedures assume every process runs the exact same build.
+For a local database, start with the [closed-copy procedure](embedded-backup.md).
+For a cluster, record the build, topology and operation IDs before making a
+change. Keep the same binaries across nodes except during a
+[compatible upgrade](upgrades.md).
+
+If an incident is in progress, check [quorum](node-failure.md) first.
+For a lost write response, [reconcile the outcome](troubleshooting.md#resolve-an-uncertain-write)
+before sending another request.
 
 ## Plan and deploy
 
@@ -33,14 +39,11 @@ databases. All procedures assume every process runs the exact same build.
 | Task | Guide |
 | --- | --- |
 | Back up and restore a closed embedded database | [Embedded backup](embedded-backup.md) |
-| Export and restore live RF3 per-group cuts | [RF3 backup and restore](backup-restore.md) |
+| Choose a backup mode, restore a cluster or replay a group | [RF3 backup and restore](backup-restore.md) |
 | Offline verify, salvage, repack, or online compact | [Verification and repair](verification.md) |
 
-## Golden operator rules
+## Preserve recovery options
 
-- **Keep every operation/request ID:** On timeout or disconnect, retry with the
-  **same** ID—never assume rollback.
-- **Preserve original state before recovery:** Never delete journals, copy
-  identities across nodes, or hand-edit manifests to bypass a refusal.
-- **Recover at the failed layer:** File verification never grants Raft
-  membership or serving authority.
+Work from copies of closed files. Keep journals, manifests and keys with
+their original owners. A successful file check cannot grant membership
+to a replica or make a restored cluster ready for traffic.

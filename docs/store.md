@@ -2,9 +2,14 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-Use the root `vibedb` package for normal applications. Use `store` or
-`store/durable` directly only when you need explicit control over snapshots,
-file descriptors, page geometry, `OpaqueValues`, or I/O backends.
+Choose the lowest layer that gives you the control you need. The
+[native API](api/native.md) manages collection files and writer locks.
+Use `store` for in-memory collections and `store/durable` when you need
+direct access to files, snapshots or opaque bytes.
+
+A snapshot can outlive a write. Release it promptly so the engine can
+reuse retired space. The [ownership table](../store/durable/OWNERSHIP.md)
+lists who releases each resource.
 
 ## Ownership layers
 
@@ -31,7 +36,8 @@ file descriptors, page geometry, `OpaqueValues`, or I/O backends.
 
 - `durable.Create` (empty regular file) and `durable.Open` acquire an exclusive
   writer lease. Keep the `*os.File` and path untouched until
-  `CloseCompleted(col.Close())` is true; then the caller closes the descriptor.
+  `col.Close()` has run and `col.CloseCompleted()` returns true. The caller
+  can then close the descriptor.
 - `durable.OpenDatabase(dir, opts)` manages hex-encoded `.vjc` primaries,
   `.rjournal` siblings, and `txn.vtm`.
 - **Defaults (`durable.Options{}`):** `PageSize: 4096` (fixed), `MaxPageSize:

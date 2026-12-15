@@ -2,9 +2,13 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Capacity planning
 
-VibeDB enforces explicit admission bounds on queues, caches, frames, and
-watermarks, but publishes no universal throughput or sizing model. Measure on
-your target workload and set OS-level RSS, disk, and file-descriptor limits.
+Size the busiest node first. Measure normal traffic, then repeat while
+a replica is moving or a backup is running. Record peak resident memory,
+free disk, open descriptors and rejected requests alongside latency.
+
+Use the [limits table](../reference/limits.md) to identify what rejected
+a request. Raising a query budget also increases the memory a concurrent
+workload can consume. Repeat the test at the intended concurrency.
 
 ## Admission watermarks (`ResourceGuard`)
 
