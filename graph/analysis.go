@@ -38,6 +38,7 @@ var ErrAnalysisCapacity = errors.New("graph: analysis exceeds workspace capacity
 const blockRows = 64
 
 type analysisPage struct {
+	dir        Direction
 	first      NodeID
 	rows       int
 	skip, next uint64
@@ -107,7 +108,7 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 	}
 	block := u / blockRows
 	p := &r.s.pages[block%NodeID(len(r.s.pages))]
-	if p.skip == skip && u >= p.first && u-p.first < NodeID(p.rows) {
+	if p.dir == r.s.query.Direction && p.skip == skip && u >= p.first && u-p.first < NodeID(p.rows) {
 		i := u - p.first
 		return p.page.IDs[p.ends[i] : p.ends[i+1]-1], p.next, nil
 	}
@@ -141,7 +142,7 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 		if len(ids) > expansionPage+int(n) {
 			return nil, 0, ErrExpansion
 		}
-		p.first, p.skip, p.next = first, skip, 0
+		p.first, p.skip, p.next, p.dir = first, skip, 0, q.Direction
 		for i := 0; i < len(ids); {
 			if p.rows == int(n) {
 				return nil, 0, ErrExpansion

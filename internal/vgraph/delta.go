@@ -2330,7 +2330,7 @@ func (d *DeltaOverlay) PushPPRInto(
 		return dst
 	}
 	defer d.Unpin()
-	return pushPPRInto(d.base, d, seeds, cfg, scratch, dst)
+	return pushPPRInto(d.base, d, seeds, cfg, scratch, dst, nil, nil)
 }
 
 // TypedWalkInto runs a bounded multi-hop DFA traversal over base + overlay,
@@ -2350,7 +2350,7 @@ func (d *DeltaOverlay) TypedWalkInto(
 		return out, WalkTruncatedNone, ErrClosed
 	}
 	defer d.Unpin()
-	return typedWalkInto(d.base, d, dfa, seeds, asOf, scratch, out)
+	return typedWalkInto(d.base, d, dfa, seeds, asOf, scratch, out, nil)
 }
 
 // SignedComponentsInto runs Davis clusterability decomposition over the induced
@@ -2365,7 +2365,7 @@ func (d *DeltaOverlay) SignedComponentsInto(
 		return SignedResult{}, ErrClosed
 	}
 	defer d.Unpin()
-	return signedComponentsInto(d.base, d, nodes, posEdgeMask, negEdgeMask, asOf, scratch)
+	return signedComponentsInto(d.base, d, nodes, posEdgeMask, negEdgeMask, asOf, scratch, nil)
 }
 
 // TraverseTypedInto runs bounded-hop deterministic BFS over base + overlay.

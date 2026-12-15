@@ -112,3 +112,16 @@ func TestAnalysisNetworkZeroAlloc(t *testing.T) {
 		})
 	}
 }
+
+func TestPagedNetworkAllocations(t *testing.T) {
+	v := richView(t)
+	d := fullRoutes(t, v, true)
+	for _, op := range pageOps {
+		t.Run(op, func(t *testing.T) {
+			run := pagedOperation(t, d, op)
+			if a := testing.AllocsPerRun(30, run); a != 0 {
+				t.Fatalf("%g allocations per call", a)
+			}
+		})
+	}
+}

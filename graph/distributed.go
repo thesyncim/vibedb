@@ -14,8 +14,9 @@ type TraversalRoute struct {
 
 // DistributedTraversal routes graph queries to a gap-free set of shards.
 type DistributedTraversal struct {
-	routes []TraversalRoute
-	count  NodeID
+	routes     []TraversalRoute
+	count      NodeID
+	generation uint64
 }
 
 // NewDistributedTraversal requires ranges in ascending order covering
@@ -31,7 +32,7 @@ func NewDistributedTraversal(generation uint64, nodeCount uint32, routes []Trave
 	if uint32(next) != nodeCount {
 		return nil, ErrTraversalRange
 	}
-	return &DistributedTraversal{slices.Clone(routes), next}, nil
+	return &DistributedTraversal{slices.Clone(routes), next, generation}, nil
 }
 
 func (d *DistributedTraversal) owner(id NodeID) int {

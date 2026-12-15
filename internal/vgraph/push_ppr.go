@@ -387,7 +387,7 @@ func (r *Reader) PushPPRInto(
 		return dst
 	}
 	defer r.Unpin()
-	return pushPPRInto(r, nil, seeds, cfg, scratch, dst)
+	return pushPPRInto(r, nil, seeds, cfg, scratch, dst, nil, nil)
 }
 
 func pushPPRInto(
@@ -397,8 +397,13 @@ func pushPPRInto(
 	cfg PushPPRConfig,
 	scratch *PushPPRScratch,
 	dst []PPRScore,
+	src PageSource,
+	pageErr *error,
 ) []PPRScore {
 	n := graphNodeCount(base, delta)
+	if src != nil {
+		n = src.NodeCount()
+	}
 	if n == 0 || len(seeds) == 0 {
 		scratch.ResetStats()
 		return dst
@@ -1098,7 +1103,7 @@ func pushPPRInto(
 		}
 
 		// Fast path 1: pure sealed CSR single-direction (DirOut or DirIn) without EdgeFilter.
-		if filterZero && (dir == DirOut || dir == DirIn) && (delta == nil || !delta.nodeHasDelta(u)) {
+		if src == nil && filterZero && (dir == DirOut || dir == DirIn) && (delta == nil || !delta.nodeHasDelta(u)) {
 			var edges []CSREdge
 			if u < baseNodeCount {
 				if dir == DirOut && len(outOffsets) > 0 {
@@ -1369,42 +1374,76 @@ func pushPPRInto(
 		weights := scratch.weightBuf[:0]
 		var totalW, maxW uint64
 
-		if dir&DirOut != 0 {
-			if delta == nil || !delta.nodeHasDelta(u) {
-				if u < baseNodeCount && len(outOffsets) > 0 {
-					neigh, weights, totalW, maxW = appendPushPPREdges(
-						outEdges[outOffsets[u]:outOffsets[u+1]],
-						filter, filterZero, typeWeights, neigh, weights, totalW, maxW,
-					)
+		var remoteDegree uint64
+		if src != nil {
+			var skip uint64
+			for {
+				edges, next, err := src.Page(u, dir, skip)
+				if err != nil {
+					*pageErr = err
+					scratch.slots = slots
+					scratch.touchedSlots = touched
+					scratch.clearTouched()
+					scratch.ResetStats()
+					return dst
 				}
-			} else {
-				scratch.edgeBuf = delta.outEdgesIntoUnpinned(u, filter, scratch.edgeBuf[:0])
-				neigh, weights, totalW, maxW = appendPushPPREdges(
-					scratch.edgeBuf,
-					EdgeFilter{}, true, typeWeights, neigh, weights, totalW, maxW,
-				)
+				for _, e := range edges {
+					if !filter.Matches(e) {
+						continue
+					}
+					if typeWeights != nil {
+						w := uint64(typeWeights[e.Type])
+						if w == 0 {
+							continue
+						}
+						totalW += w
+						maxW = max(maxW, w)
+					}
+					remoteDegree++
+				}
+				if next == 0 {
+					break
+				}
+				skip = next
 			}
-		}
-		if dir&DirIn != 0 {
-			if delta == nil || !delta.nodeHasDelta(u) {
-				if u < baseNodeCount && len(inOffsets) > 0 {
+		} else {
+			if dir&DirOut != 0 {
+				if delta == nil || !delta.nodeHasDelta(u) {
+					if u < baseNodeCount && len(outOffsets) > 0 {
+						neigh, weights, totalW, maxW = appendPushPPREdges(
+							outEdges[outOffsets[u]:outOffsets[u+1]],
+							filter, filterZero, typeWeights, neigh, weights, totalW, maxW,
+						)
+					}
+				} else {
+					scratch.edgeBuf = delta.outEdgesIntoUnpinned(u, filter, scratch.edgeBuf[:0])
 					neigh, weights, totalW, maxW = appendPushPPREdges(
-						inEdges[inOffsets[u]:inOffsets[u+1]],
-						filter, filterZero, typeWeights, neigh, weights, totalW, maxW,
+						scratch.edgeBuf,
+						EdgeFilter{}, true, typeWeights, neigh, weights, totalW, maxW,
 					)
 				}
-			} else {
-				scratch.edgeBuf = delta.inEdgesIntoUnpinned(u, filter, scratch.edgeBuf[:0])
-				neigh, weights, totalW, maxW = appendPushPPREdges(
-					scratch.edgeBuf,
-					EdgeFilter{}, true, typeWeights, neigh, weights, totalW, maxW,
-				)
+			}
+			if dir&DirIn != 0 {
+				if delta == nil || !delta.nodeHasDelta(u) {
+					if u < baseNodeCount && len(inOffsets) > 0 {
+						neigh, weights, totalW, maxW = appendPushPPREdges(
+							inEdges[inOffsets[u]:inOffsets[u+1]],
+							filter, filterZero, typeWeights, neigh, weights, totalW, maxW,
+						)
+					}
+				} else {
+					scratch.edgeBuf = delta.inEdgesIntoUnpinned(u, filter, scratch.edgeBuf[:0])
+					neigh, weights, totalW, maxW = appendPushPPREdges(
+						scratch.edgeBuf,
+						EdgeFilter{}, true, typeWeights, neigh, weights, totalW, maxW,
+					)
+				}
 			}
 		}
 		scratch.neighBuf = neigh
 		scratch.weightBuf = weights
 
-		deg := uint64(len(neigh))
+		deg := uint64(len(neigh)) + remoteDegree
 		if deg <= pprMaxDegStor {
 			df = (df &^ pprDegMask) | (uint32(deg) + 1)
 			sl.degFlags = df
@@ -1462,63 +1501,83 @@ func pushPPRInto(
 
 		var distributed uint64
 		var selfHit bool
-		for i, v := range neigh {
-			var share uint64
-			if typeWeights == nil {
-				share = rem / deg
-			} else {
-				share = (rem * uint64(weights[i])) / totalW
-			}
-			if share == 0 || v >= n {
-				continue
-			}
-			distributed += share
-			sh32 := uint32(share)
-			vKey := v + 1
-			h := ((v ^ (v >> 16)) * 0x7feb352d) >> shift
-			for {
-				ck := slots[h].nodePlusOne
-				if ck == 0 {
-					if len(touched) >= growLimit {
-						slots, touched, shift, uIdx = growPushPPRSlots(slots, touched, queue, qHead, qCount, qMask, uIdx)
-						mask = uint32(len(slots) - 1)
-						growLimit = len(slots) >> 1
-						h = ((v ^ (v >> 16)) * 0x7feb352d) >> shift
-						for slots[h].nodePlusOne != 0 {
-							h = (h + 1) & mask
-						}
-					}
-					slots[h] = pushPPRSlot{nodePlusOne: vKey, r: sh32}
-					touched = append(touched, h)
-					touches++
-					if sh32 >= eps32 {
-						enqueue(h)
-					}
-					break
+		var cursor uint64
+		for {
+			if src != nil {
+				edges, next, err := src.Page(u, dir, cursor)
+				if err != nil {
+					*pageErr = err
+					scratch.slots = slots
+					scratch.touchedSlots = touched
+					scratch.clearTouched()
+					scratch.ResetStats()
+					return dst
 				}
-				if ck == vKey {
-					vsl := &slots[h]
-					nr := vsl.r + sh32
-					vsl.r = nr
-					touches++
-					if h == uIdx {
-						selfHit = true
-					} else if nr >= eps32 && vsl.degFlags&pprFlagQueued == 0 {
-						vdf := vsl.degFlags
-						if vdf&pprFlagHub != 0 {
-							enqueue(h)
-						} else if vd1 := vdf & pprDegMask; vd1 == 0 {
-							enqueue(h)
-						} else {
-							vd := uint64(vd1 - 1)
-							if vd == 0 || (maxHubDeg > 0 && vd > maxHubDeg) || uint64(nr) >= vd*eps {
-								enqueue(h)
+				cursor = next
+				neigh, weights, _, _ = appendPushPPREdges(edges, filter, filterZero, typeWeights, neigh[:0], weights[:0], 0, 0)
+				scratch.neighBuf, scratch.weightBuf = neigh, weights
+			}
+			for i, v := range neigh {
+				var share uint64
+				if typeWeights == nil {
+					share = rem / deg
+				} else {
+					share = (rem * uint64(weights[i])) / totalW
+				}
+				if share == 0 || v >= n {
+					continue
+				}
+				distributed += share
+				sh32 := uint32(share)
+				vKey := v + 1
+				h := ((v ^ (v >> 16)) * 0x7feb352d) >> shift
+				for {
+					ck := slots[h].nodePlusOne
+					if ck == 0 {
+						if len(touched) >= growLimit {
+							slots, touched, shift, uIdx = growPushPPRSlots(slots, touched, queue, qHead, qCount, qMask, uIdx)
+							mask = uint32(len(slots) - 1)
+							growLimit = len(slots) >> 1
+							h = ((v ^ (v >> 16)) * 0x7feb352d) >> shift
+							for slots[h].nodePlusOne != 0 {
+								h = (h + 1) & mask
 							}
 						}
+						slots[h] = pushPPRSlot{nodePlusOne: vKey, r: sh32}
+						touched = append(touched, h)
+						touches++
+						if sh32 >= eps32 {
+							enqueue(h)
+						}
+						break
 					}
-					break
+					if ck == vKey {
+						vsl := &slots[h]
+						nr := vsl.r + sh32
+						vsl.r = nr
+						touches++
+						if h == uIdx {
+							selfHit = true
+						} else if nr >= eps32 && vsl.degFlags&pprFlagQueued == 0 {
+							vdf := vsl.degFlags
+							if vdf&pprFlagHub != 0 {
+								enqueue(h)
+							} else if vd1 := vdf & pprDegMask; vd1 == 0 {
+								enqueue(h)
+							} else {
+								vd := uint64(vd1 - 1)
+								if vd == 0 || (maxHubDeg > 0 && vd > maxHubDeg) || uint64(nr) >= vd*eps {
+									enqueue(h)
+								}
+							}
+						}
+						break
+					}
+					h = (h + 1) & mask
 				}
-				h = (h + 1) & mask
+			}
+			if cursor == 0 {
+				break
 			}
 		}
 		if leftover := rem - distributed; leftover > 0 {

@@ -24,6 +24,8 @@ type Expansion struct {
 	// Details encodes each target as four words: target, span, day and
 	// packed type (low byte), confidence and condition (upper 16 bits).
 	Details bool
+	// Operation defaults to adjacency expansion.
+	Operation ReadOperation
 }
 
 // ExpansionPage carries matching target IDs in adjacency order. InvalidNodeID
@@ -32,6 +34,7 @@ type Expansion struct {
 type ExpansionPage struct {
 	IDs  []NodeID
 	Next uint64
+	aux  *pageAux
 }
 
 // Expander serves one immutable range. Expand must not retain either argument.
@@ -57,6 +60,7 @@ type TraversalShard struct {
 	offsets []uint64 // outgoing start, incoming start, next outgoing start
 	edges   []vgraph.CSREdge
 	reader  *VGraphReader
+	view    Analyzer
 }
 
 // NewReaderTraversalShard serves a range directly from a sealed reader.
@@ -66,7 +70,7 @@ func NewReaderTraversalShard(v *VGraphReader, start, end NodeID) (*TraversalShar
 	if v == nil || v.inner == nil || v.Closed() || start >= end || uint32(end) > v.NodeCount() {
 		return nil, ErrTraversalRange
 	}
-	return &TraversalShard{owned: TraversalRange{v.Generation(), start, end}, reader: v}, nil
+	return &TraversalShard{owned: TraversalRange{v.Generation(), start, end}, reader: v, view: v}, nil
 }
 
 // TraversalSource provides adjacency rows in global ID order within a
@@ -134,6 +138,9 @@ func (s *TraversalShard) Expand(q *Expansion, p *ExpansionPage) error {
 	}
 	p.IDs = p.IDs[:0]
 	p.Next = 0
+	if q.Operation != 0 {
+		return s.read(q, p)
+	}
 	if s.reader != nil {
 		if !s.reader.inner.Pin() {
 			return ErrTraversalRange

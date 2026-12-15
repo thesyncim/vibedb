@@ -34,6 +34,7 @@ const (
 	requestHeader  = 40
 	responseHeader = 16
 	staleRange     = 0xffffffff
+	missingView    = 0xfffffffe
 )
 
 func writeIDs(w io.Writer, buf []byte, header int, ids []NodeID) error {
@@ -61,6 +62,9 @@ func readIDs(r io.Reader, buf []byte, header int, dst []NodeID, maxIDs int) ([]N
 		return dst, ErrExpansion
 	}
 	n := binary.LittleEndian.Uint32(buf[4:])
+	if n == missingView && header == responseHeader {
+		return dst, ErrMissingView
+	}
 	if n == staleRange && header == responseHeader {
 		return dst, ErrTraversalRange
 	}
@@ -83,7 +87,7 @@ func readIDs(r io.Reader, buf []byte, header int, dst []NodeID, maxIDs int) ([]N
 
 // Expand implements Expander. No buffer is shared with the caller after return.
 func (c *TraversalClient) Expand(q *Expansion, p *ExpansionPage) error {
-	if len(q.Sources) == 0 || len(q.Sources) > expansionBatch {
+	if q.Operation > readPayload || len(q.Sources) == 0 || len(q.Sources) > expansionBatch {
 		return ErrExpansion
 	}
 	c.mu.Lock()
@@ -98,7 +102,7 @@ func (c *TraversalClient) Expand(q *Expansion, p *ExpansionPage) error {
 	le.PutUint32(b[20:], uint32(q.Range.End))
 	le.PutUint64(b[24:], q.Skip)
 	le.PutUint32(b[32:], uint32(q.Filter.MaxFromDay))
-	b[36], b[37], b[38], b[39] = byte(q.Direction), 0, byte(q.Filter.Type), q.Filter.MinConfidence
+	b[36], b[37], b[38], b[39] = byte(q.Direction), byte(q.Operation)<<3, byte(q.Filter.Type), q.Filter.MinConfidence
 	if q.Details {
 		b[37] |= 4
 	}
@@ -113,6 +117,10 @@ func (c *TraversalClient) Expand(q *Expansion, p *ExpansionPage) error {
 		return err
 	}
 	p.IDs, c.failed = readIDs(c.reader, b, responseHeader, p.IDs, expansionPage+len(q.Sources))
+	if c.failed == ErrMissingView {
+		c.failed = nil
+		return ErrMissingView
+	}
 	if c.failed != nil {
 		return c.failed
 	}
@@ -137,7 +145,8 @@ func (s *TraversalShard) ServeTraversal(stream io.ReadWriter) error {
 			return err
 		}
 		q.Details = b[37]&4 != 0
-		if b[37]&^7 != 0 {
+		q.Operation = ReadOperation(b[37] >> 3)
+		if q.Operation > readPayload {
 			return ErrExpansion
 		}
 		q.Range = TraversalRange{le.Uint64(b[8:]), NodeID(le.Uint32(b[16:])), NodeID(le.Uint32(b[20:]))}
@@ -145,6 +154,14 @@ func (s *TraversalShard) ServeTraversal(stream io.ReadWriter) error {
 		q.Direction = Direction(b[36])
 		q.Filter = EdgeFilter{HasType: b[37]&1 != 0, HasMaxFromDay: b[37]&2 != 0, MaxFromDay: Day(le.Uint32(b[32:])), Type: EdgeType(b[38]), MinConfidence: b[39]}
 		if err := s.Expand(&q, &p); err != nil {
+			if err == ErrMissingView {
+				le.PutUint32(b[4:], missingView)
+				clear(b[8:responseHeader])
+				if _, err := writer.Write(b[:responseHeader]); err != nil {
+					return err
+				}
+				continue
+			}
 			if err == ErrTraversalRange {
 				le.PutUint32(b[4:], staleRange)
 				clear(b[8:responseHeader])
