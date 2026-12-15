@@ -74,3 +74,42 @@ func TestPGFetchFirstOffsetRowsIsUnknownAndLikeEscape(t *testing.T) {
 		t.Fatalf("LIMIT ALL count = %d, want 4", allCount)
 	}
 }
+
+func TestSetPaginationExecution(t *testing.T) {
+	db, err := sql.Open("vibedb", filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, stmt := range []string{"CREATE TABLE nums (id INTEGER PRIMARY KEY)", "INSERT INTO nums (id) VALUES (1),(2),(3),(4)"} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const source = "SELECT id FROM nums WHERE id < 3 UNION ALL SELECT id FROM nums WHERE id >= 3 ORDER BY id "
+	for _, tc := range []struct {
+		tail string
+		args []any
+		want string
+	}{{"OFFSET ? ROWS FETCH NEXT ? ROWS ONLY", []any{1, 2}, "23"}, {"FETCH FIRST ROW ONLY", nil, "1"}, {"LIMIT ALL OFFSET 2 ROWS", nil, "34"}} {
+		rows, err := db.Query(source+tc.tail, tc.args...)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.tail, err)
+		}
+		var got string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			got += id
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+		if got != tc.want {
+			t.Fatalf("%s: %s want %s", tc.tail, got, tc.want)
+		}
+	}
+}

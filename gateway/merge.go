@@ -17,17 +17,14 @@ import (
 // The shard-result merge: a single-shard route streams through unchanged; a
 // multi-shard route without an ORDER BY concatenates the shard row sets under
 // the aggregate cap; a multi-shard route with an ORDER BY runs a k-way merge
-// over the shards' already-ordered rows, mirroring the query engine's rowHeap
-// shape (container/heap plus a comparator). Each shard ran the full SQL,
-// including its own ORDER BY and LIMIT, so merging the per-shard heads yields the
-// correct global order, and the global LIMIT is a trim after the merge.
+// over the shards' already-ordered rows. Skip OFFSET while advancing the
+// cursors and retain only the global result window.
 //
 // The wire carries each cell as opaque JSON bytes with one type OID, so the
 // cross-shard sort comparator decodes the JSON of each sort-key column and
 // compares under the same total order the local executor sorts by: null < bool
 // < number < string < container, numbers by exact decimal value, strings by
-// decoded content, containers by raw source bytes. OFFSET and HAVING have no
-// cross-shard merge here and are out of scope; a caller must not rely on them.
+// decoded content, containers by raw source bytes.
 
 // OrderKey names one sort-key column of the shard result and its direction. The
 // merge decodes only these columns. Null placement matches the local executor,
@@ -99,14 +96,13 @@ func classifyCellInto(c shardservice.Cell, text *[]byte) cellValue {
 		return cellValue{kind: ckNull, valid: true}
 	}
 	b := c.Bytes
-	if len(b) == 0 {
-		return cellValue{kind: ckNull, valid: true}
+	// Only the four JSON whitespace bytes may surround a token. Empty
+	// non-null cells are malformed and cannot stand in for SQL NULL.
+	if len(b) != 0 && (b[0] <= ' ' || b[len(b)-1] <= ' ') {
+		b = bytes.Trim(b, " \t\r\n")
 	}
-	if b[0] <= ' ' || b[len(b)-1] <= ' ' {
-		b = bytes.TrimSpace(b)
-		if len(b) == 0 {
-			return cellValue{kind: ckNull, valid: true}
-		}
+	if len(b) == 0 || b[0] <= ' ' || b[len(b)-1] <= ' ' {
+		return cellValue{}
 	}
 	// Single-pass fast paths for the dominant canonical wire tokens: signed
 	// JSON integers fitting in int64, unescaped ASCII strings, null, and
@@ -277,11 +273,12 @@ func compareNumberSpelling(a, b []byte) int {
 	return queryengine.CompareValidatedJSONNumbers(a, b)
 }
 
-// shardRun is one shard's already-ordered rows plus the decoded sort keys of
-// each row and a cursor. idx breaks ties deterministically by shard position.
+// A shardRun keeps only its current head decoded. Escaped keys borrow
+// text until the next advance of this shard. idx breaks ties by shard.
 type shardRun struct {
 	rows [][]shardservice.Cell
-	keys []cellValue // flat row-major slab: row r, key k at keys[r*width+k]
+	keys []cellValue
+	text []byte
 	pos  int
 	idx  int
 }
@@ -316,9 +313,7 @@ func mergeHeapSiftDown(runs []*shardRun, order []OrderKey, i int) {
 // compareHeads compares the current head rows of two runs across the sort keys,
 // negating each descending key, and returns the first non-zero sign.
 func compareHeads(a, b *shardRun, order []OrderKey) int {
-	width := len(order)
-	ka := a.keys[a.pos*width : (a.pos+1)*width]
-	kb := b.keys[b.pos*width : (b.pos+1)*width]
+	ka, kb := a.keys, b.keys
 	for k := range order {
 		c := compareOrderedCellPtrs(&ka[k], &kb[k], order[k])
 		if c != 0 {
@@ -662,22 +657,49 @@ func mergeRowsWindow(results []*shardservice.ShardResponse, order []OrderKey, of
 	if err != nil {
 		return nil, nil, err
 	}
+	if offset < 0 || limit < 0 {
+		return nil, nil, ErrMergeAggregate
+	}
 	if hasLimit && limit == 0 {
 		return columns, nil, nil
 	}
-	if len(order) == 0 {
-		rows := concatRows(results, 0)
-		return columns, sliceGroupedWindow(rows, offset, limit, hasLimit), nil
+	total := 0
+	for _, resp := range results {
+		if len(resp.Rows) > int(^uint(0)>>1)-total {
+			return nil, nil, ErrMergeSchema
+		}
+		total += len(resp.Rows)
 	}
-	window := 0
+	size := total - min(total, offset)
 	if hasLimit {
-		window = offset + limit
+		size = min(size, limit)
 	}
-	rows, err := kwayMerge(results, order, window)
+	if len(order) == 0 {
+		out := make([][]shardservice.Cell, 0, size)
+		for _, resp := range results {
+			if len(out) == size {
+				break
+			}
+			if offset >= len(resp.Rows) {
+				offset -= len(resp.Rows)
+				continue
+			}
+			part := resp.Rows[offset:]
+			offset = 0
+			out = append(out, part[:min(len(part), size-len(out))]...)
+		}
+		return columns, out, nil
+	}
+	for _, key := range order {
+		if key.Column < 0 || key.Column >= len(columns) {
+			return nil, nil, ErrMergeColumn
+		}
+	}
+	rows, err := kwayMerge(results, order, offset, size)
 	if err != nil {
 		return nil, nil, err
 	}
-	return columns, sliceGroupedWindow(rows, offset, limit, hasLimit), nil
+	return columns, rows, nil
 }
 
 func validateRowResults(results []*shardservice.ShardResponse) ([]shardservice.Column, error) {
@@ -845,61 +867,78 @@ func concatRows(results []*shardservice.ShardResponse, limit int) [][]shardservi
 	return out
 }
 
-// kwayMerge merges the shards' already-ordered rows into one globally ordered
-// stream, decoding each row's sort-key columns once, and trims at a positive
-// limit.
-func kwayMerge(results []*shardservice.ShardResponse, order []OrderKey, limit int) ([][]shardservice.Cell, error) {
-	runs := make([]*shardRun, 0, len(results))
-	width := len(order)
-	total := 0
-	for idx, resp := range results {
+func (run *shardRun) decode(order []OrderKey) error {
+	row := run.rows[run.pos]
+	run.text = run.text[:0]
+	for i, key := range order {
+		value := classifyCellInto(row[key.Column], &run.text)
+		if !value.valid {
+			return fmt.Errorf("%w: shard %d row %d column %d", ErrMergeValue, run.idx, run.pos, key.Column)
+		}
+		run.keys[i] = value
+	}
+	return nil
+}
+
+// kwayMerge keeps one decoded tuple per nonempty shard. Even after LIMIT,
+// validate all remaining keys so malformed data cannot be silently ignored.
+func kwayMerge(results []*shardservice.ShardResponse, order []OrderKey, offset, size int) ([][]shardservice.Cell, error) {
+	count := 0
+	for _, resp := range results {
+		if len(resp.Rows) > 0 {
+			count++
+		}
+	}
+	if count > int(^uint(0)>>1)/len(order) {
+		return nil, ErrMergeColumn
+	}
+	runs := make([]*shardRun, 0, count)
+	state := make([]shardRun, count)
+	keys := make([]cellValue, count*len(order))
+	for i, resp := range results {
 		if len(resp.Rows) == 0 {
 			continue
 		}
-		keySlab := make([]cellValue, len(resp.Rows)*width)
-		var text []byte
-		for r, row := range resp.Rows {
-			base := r * width
-			for k := range order {
-				col := order[k].Column
-				if col < 0 || col >= len(row) {
-					return nil, ErrMergeColumn
-				}
-				kv := classifyCellInto(row[col], &text)
-				if !kv.valid {
-					return nil, fmt.Errorf("%w: shard %d row %d column %d", ErrMergeValue, idx, r, col)
-				}
-				keySlab[base+k] = kv
-			}
+		run := &state[len(runs)]
+		run.idx, run.rows, run.keys = i, resp.Rows, keys[:len(order)]
+		keys = keys[len(order):]
+		if err := run.decode(order); err != nil {
+			return nil, err
 		}
-		runs = append(runs, &shardRun{rows: resp.Rows, keys: keySlab, idx: idx})
-		total += len(resp.Rows)
+		runs = append(runs, run)
 	}
 	for i := len(runs)/2 - 1; i >= 0; i-- {
 		mergeHeapSiftDown(runs, order, i)
 	}
-
-	capacity := total
-	if limit > 0 && limit < capacity {
-		capacity = limit
-	}
-	out := make([][]shardservice.Cell, 0, capacity)
-	for len(runs) > 0 {
+	out := make([][]shardservice.Cell, 0, size)
+	for len(out) < size {
 		top := runs[0]
-		out = append(out, top.rows[top.pos])
-		if limit > 0 && len(out) >= limit {
+		if offset > 0 {
+			offset--
+		} else {
+			out = append(out, top.rows[top.pos])
+		}
+		if len(out) == size {
 			break
 		}
 		top.pos++
 		if top.pos < len(top.rows) {
-			mergeHeapSiftDown(runs, order, 0)
+			if err := top.decode(order); err != nil {
+				return nil, err
+			}
 		} else {
 			last := len(runs) - 1
 			runs[0] = runs[last]
-			runs[last] = nil
 			runs = runs[:last]
-			if len(runs) > 1 {
-				mergeHeapSiftDown(runs, order, 0)
+		}
+		if len(runs) > 1 {
+			mergeHeapSiftDown(runs, order, 0)
+		}
+	}
+	for _, run := range runs {
+		for run.pos++; run.pos < len(run.rows); run.pos++ {
+			if err := run.decode(order); err != nil {
+				return nil, err
 			}
 		}
 	}

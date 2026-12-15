@@ -922,13 +922,19 @@ func (s *setExpressionParser) parseTail(first *SelectStmt) (*SetTail, error) {
 			return nil, err
 		}
 	}
+	seenLimit := false
 	for s.tok.kind == tokIdent {
 		switch s.tok.kw {
 		case kwLimit:
-			if tail.Limit != nil {
+			if seenLimit {
 				return nil, s.errHere("LIMIT is given twice")
 			}
+			seenLimit = true
 			s.advance()
+			if s.tok.kind == tokIdent && s.tok.kw == kwAll {
+				s.advance()
+				continue
+			}
 			operand, err := s.parseRowCount("LIMIT")
 			if err != nil {
 				return nil, err
@@ -944,8 +950,19 @@ func (s *setExpressionParser) parseTail(first *SelectStmt) (*SetTail, error) {
 				return nil, err
 			}
 			tail.Offset = operand
+			if tokenTextEqual(s.tok, "ROW") || tokenTextEqual(s.tok, "ROWS") {
+				s.advance()
+			}
 		case kwFetch:
-			return nil, s.errHere("FETCH FIRST is not supported; write LIMIT")
+			if seenLimit {
+				return nil, s.errHere("LIMIT/FETCH is given twice")
+			}
+			seenLimit = true
+			operand, err := s.owner.parseFetch(&s.tok, s.advance, s.parseRowCount)
+			if err != nil {
+				return nil, err
+			}
+			tail.Limit = operand
 		default:
 			tail.Params = s.params - tail.ParamBase
 			return tail, nil

@@ -4439,12 +4439,14 @@ func (p *Parser) parseLockingClause() error {
 }
 
 func (p *Parser) parseLimitOffset() error {
+	seenLimit := p.out.Limit != nil
 	for i := 0; i < 2; i++ {
 		switch {
 		case p.atKeyword(kwLimit):
-			if p.out.Limit != nil {
+			if seenLimit {
 				return p.errHere("LIMIT is given twice")
 			}
+			seenLimit = true
 			p.advance()
 			if p.acceptKeyword(kwAll) {
 				// PostgreSQL LIMIT ALL means unbounded.
@@ -4469,37 +4471,50 @@ func (p *Parser) parseLimitOffset() error {
 				p.advance()
 			}
 		case p.atKeyword(kwFetch):
-			if p.out.Limit != nil {
+			if seenLimit {
 				return p.errHere("LIMIT/FETCH is given twice")
 			}
-			p.advance() // FETCH
-			if !tokenTextEqual(p.tok, "FIRST") && !tokenTextEqual(p.tok, "NEXT") {
-				return p.errHere("expected FIRST or NEXT after FETCH")
+			seenLimit = true
+			op, err := p.parseFetch(&p.tok, p.advance, p.parseRowCount)
+			if err != nil {
+				return err
 			}
-			p.advance()
-			if tokenTextEqual(p.tok, "ROW") || tokenTextEqual(p.tok, "ROWS") {
-				p.out.Limit = &Operand{Kind: OperandNumber, Text: "1", Pos: p.tok.pos}
-				p.advance()
-			} else {
-				op, err := p.parseRowCount("FETCH")
-				if err != nil {
-					return err
-				}
-				p.out.Limit = op
-				if !tokenTextEqual(p.tok, "ROW") && !tokenTextEqual(p.tok, "ROWS") {
-					return p.errHere("expected ROW or ROWS in FETCH clause")
-				}
-				p.advance()
-			}
-			if !tokenTextEqual(p.tok, "ONLY") {
-				return p.errHere("expected ONLY after FETCH ... ROWS (WITH TIES is not supported)")
-			}
-			p.advance()
+			p.out.Limit = op
 		default:
 			return nil
 		}
 	}
 	return nil
+}
+
+// parseFetch shares the FETCH grammar between ordinary SELECT and set
+// expressions. The active cursor owns parameter numbering and lexer state.
+func (p *Parser) parseFetch(tok *token, advance func(), count func(string) (*Operand, error)) (*Operand, error) {
+	advance()
+	if !tokenTextEqual(*tok, "FIRST") && !tokenTextEqual(*tok, "NEXT") {
+		return nil, p.errfAt(tok.pos, "expected FIRST or NEXT after FETCH")
+	}
+	advance()
+	var op *Operand
+	if tokenTextEqual(*tok, "ROW") || tokenTextEqual(*tok, "ROWS") {
+		op = p.ops.one()
+		*op = Operand{Kind: OperandNumber, Text: "1", Pos: tok.pos}
+	} else {
+		var err error
+		op, err = count("FETCH")
+		if err != nil {
+			return nil, err
+		}
+		if !tokenTextEqual(*tok, "ROW") && !tokenTextEqual(*tok, "ROWS") {
+			return nil, p.errfAt(tok.pos, "expected ROW or ROWS in FETCH clause")
+		}
+	}
+	advance()
+	if !tokenTextEqual(*tok, "ONLY") {
+		return nil, p.errfAt(tok.pos, "expected ONLY after FETCH ... ROWS (WITH TIES is not supported)")
+	}
+	advance()
+	return op, nil
 }
 
 // parseRowCount parses a LIMIT or OFFSET count: a non-negative integer literal

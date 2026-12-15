@@ -150,9 +150,14 @@ WITH [RECURSIVE] ...
 SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
 [FROM relation] [WHERE predicate] [GROUP BY ...] [HAVING predicate]
 [WINDOW name AS (...)] [ORDER BY key [ASC|DESC] [NULLS FIRST|LAST]]
-[LIMIT n] [OFFSET n] [FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF table, ...] [NOWAIT | SKIP LOCKED]];
+[LIMIT {n | ALL}] [OFFSET n [ROW | ROWS]]
+[FOR {UPDATE | NO KEY UPDATE | SHARE | KEY SHARE} [OF table, ...] [NOWAIT | SKIP LOCKED]];
 ```
 
+- For both `SELECT` and the combined result of `UNION`, `INTERSECT` or
+  `EXCEPT`, you can use `OFFSET n ROWS FETCH NEXT m ROWS ONLY`.
+  `FETCH FIRST ROW ONLY` returns at most one row. Use either `LIMIT` or
+  `FETCH` for the same result. `WITH TIES` is unsupported.
 - **Paths & JSON:** Dotted/bracket paths (`profile.name`, `items[0]`,
   `"$doc"`), `->`/`->>`, JSONB `?`/`?|`/`?&`/`jsonb_set`, `ARRAY[...]`/`ANY`/
   `ALL` (over a placeholder, a literal, a path, or a computed array such as
