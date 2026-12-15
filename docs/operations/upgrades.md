@@ -2,18 +2,14 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Upgrades
 
-VibeDB defines an explicit compatibility window
-(`[MinReadableFormatVersion, CurrentFormatVersion]`, `1.0..1.1` in
-`internal/clusterversion`) with forward catalog migration on open and
-fail-closed refusal of unknown future versions. Mixed-version rolling upgrade
-coordination (leader drain, quorum-safe sequencing, feature-gate fencing,
-mid-roll crash recovery, and Kubernetes `VibeDBCluster` operator rollouts) is
-qualified in E2E suites (`internal/clusterversion/qualification_test.go`,
-`internal/gatewayruntime/rolling_upgrade_e2e_test.go`,
-`internal/kubeoperator/operator_upgrade_e2e_test.go`). Outside a compatible
-wire/disk grammar window—and for RF3 backup restores, which require matching
-wire and disk grammar identities—reopening or restoring fails closed. Always
-take a verified backup before upgrading.
+Keep the old binaries and a verified [backup](backup-restore.md). Test
+reopening a copy before upgrading the only working installation. Catalog
+migration can change files on open.
+
+For a rolling change, check the version window, wire compatibility and
+disk compatibility separately. If the builds cannot communicate, use
+[logical migration](#moving-data-to-a-new-build). A backup that works with
+the old binary can still fail the new binary’s grammar checks.
 
 ## Build checks and pre-flight verification
 

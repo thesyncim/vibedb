@@ -2,40 +2,61 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-VibeDB provides embedded SQL over JSON document tables through two Go surfaces:
-
-- **`database/sql`** (driver `"vibedb"`): standard Go pooling and scanning.
-- **`sql/driver` typed runtime**: explicit sessions, typed `Cell`s, and cursor reuse (warm reused-cursor and point-read shapes allocate nothing in `sql/driver` allocation tests).
-
-See the [SQL reference](../reference/sql.md) for dialect syntax and
-[pgwire](pgwire.md) for network access.
+Use Go’s `database/sql` for pooling and scanning. The [typed runtime](#typed-runtime-sqldriver)
+gives you direct control over sessions and cursors. Both open a SQL catalog.
 
 ## `database/sql` quick start
 
-The DSN is the catalog path. Opening `<path>` owns `<path>`, `<path>.lock`, and
-`<path>.tables/` (one primary + `.rjournal` per table); back up all three
-together while closed.
+Run this program in a [Go module with VibeDB installed](../getting-started.md).
+Use a fresh catalog path. The program creates one counter and prints `2`.
 
 ```go
-connector, err := (vibedriver.Driver{}).OpenConnector(path)
-db := sql.OpenDB(connector)
-defer db.Close()
+package main
 
-_, err = db.ExecContext(ctx, `CREATE TABLE counters (id STRING PRIMARY KEY, value INTEGER NOT NULL)`)
-_, err = db.ExecContext(ctx, `INSERT INTO counters (id, value) VALUES (?, ?)`, "requests", 1)
-_, err = db.ExecContext(ctx, `UPDATE counters SET value = value + 1 WHERE id = ?`, "requests")
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
 
-var value int64
-err = db.QueryRowContext(ctx, `SELECT value FROM counters WHERE id = ?`, "requests").Scan(&value)
-// value == 2
+	_ "github.com/thesyncim/vibedb/sql/driver"
+)
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() (err error) {
+	db, err := sql.Open("vibedb", "counters.vdb")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	if _, err := db.Exec("CREATE TABLE counters (id STRING PRIMARY KEY, n INTEGER NOT NULL)"); err != nil {
+		return err
+	}
+	if _, err := db.Exec("INSERT INTO counters (id, n) VALUES (?, ?)", "requests", 1); err != nil {
+		return err
+	}
+	if _, err := db.Exec("UPDATE counters SET n = n + 1 WHERE id = ?", "requests"); err != nil {
+		return err
+	}
+	var n int64
+	if err := db.QueryRow("SELECT n FROM counters WHERE id = ?", "requests").Scan(&n); err != nil {
+		return err
+	}
+	fmt.Println(n)
+	return nil
+}
 ```
 
-`sql.Open("vibedb", path)` also works with `_ "github.com/thesyncim/vibedb/sql/driver"`.
-
-- Placeholders are `?` (named args and `$1` are rejected; `pgwire` rewrites
-  `$1`).
-- One statement per call. Use `Query` for `SELECT`, `EXPLAIN`, and `RETURNING`;
-  use `Exec` for DDL and non-`RETURNING` DML. `LastInsertId` is unsupported.
+- Send one statement per call. Bind values with `?`. The [wire adapter](pgwire.md)
+  translates PostgreSQL placeholders such as `$1`.
+- Use `Query` or `QueryRow` for `RETURNING`. The driver rejects `LastInsertId`.
+- Close the catalog before copying `counters.vdb`, `counters.vdb.lock` and
+  `counters.vdb.tables/` together.
 
 ## Whole documents, upserts, and null vs missing
 
@@ -74,17 +95,29 @@ is rejected.
 
 ## Typed runtime (`sql/driver`)
 
-Do not open the same catalog concurrently with `database/sql` (single-process
-writer lock):
+Close the `database/sql` pool before opening `counters.vdb` again. Here
+`vibedriver` names the `github.com/thesyncim/vibedb/sql/driver` import.
 
 ```go
 database, err := vibedriver.Open(path)
+if err != nil {
+	return err
+}
 defer database.Close()
 session, err := database.NewSession(ctx)
+if err != nil {
+	return err
+}
 defer session.Close()
-prep, err := session.Prepare(ctx, `SELECT id, value FROM counters WHERE id = ?`)
+prep, err := session.Prepare(ctx, `SELECT id, n FROM counters WHERE id = ?`)
+if err != nil {
+	return err
+}
 defer prep.Close()
 cur, err := prep.Query(ctx, []any{"requests"})
+if err != nil {
+	return err
+}
 defer cur.Close()
 if cur.Next() {
 	v, _ := cur.Cell(1).Int64()
@@ -109,53 +142,20 @@ if cur.Next() {
   tables / 256 docs / ~64 MiB total; clause items ≤ 1,024; defaults 100,000
   rows / 64 MiB result / 64 MiB intermediates.
 
-## Extensions, UDFs, SIMD search/vector engines, and `pg_dump` import
+## Extending SQL
 
-- **Extensions (`ext/`):** Compile-time zero-alloc registry supporting
-  `CREATE EXTENSION [IF NOT EXISTS]` / `DROP EXTENSION`: `uuid-ossp`,
-  `pgcrypto`, `citext`, `pg_trgm`, `pg_stat_statements`, `vector`, `unaccent`,
-  `fuzzystrmatch`, `btree_gist`, and `plpgsql` (plus `daterange` and
-  `pg_compat_format`).
-- **Stored functions & TinyGo WASM UDFs:** `CREATE [OR REPLACE] FUNCTION`
-  supports zero-alloc `LANGUAGE sql` and `LANGUAGE plpgsql` (`internal/sqlfunc`)
-  as well as sandboxed, zero-alloc batched columnar WebAssembly 2.0 + SIMD JIT
-  UDFs built with TinyGo (`internal/wasmext`, `sdk/wasmext`).
-- **SIMD search, vector, trigram, and range indexes:** Embedded SQL wires live
-  SIMD sidecar engines alongside `.tin`: HNSW vector search (`internal/hnsw`:
-  `F32`/`SQ8`/`SQ4`, `.vhnsw`, distributed scatter-gather), BGE-M3 `SPARSEVEC`
-  (`.vspv` WAND) + ColBERT `MaxSim` (`.vcolb`) + 4-signal `RRF`
-  (`internal/hybrid`), PostgreSQL FTS (`to_tsvector`/`ts_rank_cd`/`@@` + `.vfts`
-  Portuguese `TIN`, `internal/pgfts`), `pg_trgm` BP128 (`.vtrgm`
-  `ILIKE`/`%`/`<->`, `internal/trgm`), and bi-temporal `DATERANGE`
-  `EXCLUDE USING gist` (`.vrng`, SQLSTATE `23P01`, `internal/rangeidx`).
-- **Query acceleration & `pg_dump` import:** Zero-alloc INLJ streaming joins,
-  composite leftmost-prefix (up to 8 columns) and multi-probe `IN` index scans,
-  SQL `TIN ==>` Top-K and JOIN pushdown, `information_schema` & `pg_catalog`,
-  and PG16 `pg_dump` compatibility with the zero-alloc streaming `vibedb import`
-  CLI (`internal/pgdump`).
+Check the [extension registry](../../ext/registry.go) before using
+`CREATE EXTENSION`. For stored functions, see the [SQL reference](../reference/sql.md)
+and [TinyGo WebAssembly SDK](../../sdk/wasmext/README.md). For ranking,
+start with the [search examples](search.md).
 
 ## Distributed RF3 differences
 
-RF3 SQL via the gateway runs a standalone write as one durable statement
-(`INSERT VALUES`, branch-aware `ON CONFLICT DO NOTHING/UPDATE`,
-`INSERT ... SELECT`, and exact-PK or non-PK `UPDATE`/`DELETE` without
-`ORDER BY`/`LIMIT`, nested targets, or PK moves); `RETURNING` and
-`BEGIN`…`COMMIT` blocks follow [PostgreSQL wire](pgwire.md). Computed top-level `UPDATE` assignments and non-PK
-mutations evaluate against a committed preimage with old-length + SHA-256 CAS
-fencing for idempotent replay. Interactive multi-shard transactions with HLC
-global MVCC live in `internal/distributedtxn`. See
-[SQL reference](../reference/sql.md#update-delete-and-merge).
-
-## Limitations
-
-- Single-process catalog lock; fixed synchronous durability (no buffered mode).
-- Triggers and locale collations are unsupported (composite primary keys and
-  exact indexes up to 8 columns, `DEFAULT`, `CHECK`, `FOREIGN KEY`,
-  `EXCLUDE USING gist` on `DATERANGE`, sequences/`SERIAL`/identity,
-  `GENERATED ... STORED`, views, materialized views, `ANALYZE`, `MERGE INTO`,
-  transactional DDL, extensions, `LANGUAGE sql`/`plpgsql`/WASM functions,
-  session temp tables, and SQL roles/RBAC are supported; see
-  [SQL reference](../reference/sql.md)).
+The embedded driver holds a single-process catalog lock and uses synchronous
+durability. For multiple processes, use the [cluster endpoint](pgwire.md).
+Check [statement restrictions](../reference/sql.md#update-delete-and-merge)
+and [write recovery](../design/exactly-once-writes.md) before porting a
+transaction. Test your migrations with the [workload checks](../compatibility/sql-workload.md).
 
 ## Source map
 

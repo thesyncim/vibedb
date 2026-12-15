@@ -2,9 +2,10 @@
 
 [Documentation](../README.md) / [Design](README.md) / Query execution
 
-VibeDB compiles typed queries and SQL statements into plans over pinned
-collection sources. Access paths narrow candidates; operators enforce exact
-JSON value semantics within explicit memory and row budgets.
+Consider a query that selects ten active users ordered by name. An index
+on `active` can narrow the candidates. The executor still checks the predicate
+and must establish the order before it can return the first ten rows.
+[Explain the query](../api/query.md) to see which work an index saves.
 
 ## Execution pipeline
 

@@ -43,24 +43,21 @@ unset, each node derives its bound from a cgroup limit.
 -metrics-http-listen`). It needs exactly one distinct literal loopback address
 per physical node and is not retained across restarts.
 
-`--table-schema` takes one `CREATE TABLE` followed by zero or more
-`CREATE [UNIQUE] INDEX name ON table (cols);` statements. A non-unique index
-is local; `UNIQUE` is a global unique index; a non-unique index named by
-`--global-index` is a global non-unique index. A global index has exactly one
-column, which is not the primary key; its hidden relation is
-`<table>__<index>` in the table's own distribution. Each index needs an
-explicit lowercase name, `USING tin` is not accepted, and creation-time
-indexes need physical-node RF3. Indexes are created with the empty table, so
-no uniqueness build runs; online `CREATE UNIQUE INDEX` stays refused, a table
-with a global index cannot be dropped, and a duplicate unique value is
-reported as a transaction conflict (`40001`). SQL lookups by an indexed column
-are still scatter reads: the replicated read path has no global-index plan.
+`--table-schema` reads a startup file with one `CREATE TABLE` and optional
+named indexes. Declare unique indexes to make them global. Use
+`--global-index` to select a named non-unique index for global placement.
+The supervisor retains the declaration in `tables.vibejson`.
+
+The startup loader and [online DDL](../api/pgwire.md) use different
+validation paths. Test an online index build on a populated table through
+SQL. See the [gateway tests](../../gateway/cluster_multicolumn_unique_and_fk_test.go)
+for composite keys, duplicate rejection and rollback.
 
 ### `import` (`pg_dump` streaming loader)
 
-Streams PG16 `pg_dump` SQL dumps (including `COPY ... FROM stdin` and
-`--inserts`) into an embedded database or live `pgwire` server in O(1) RAM with
-zero-alloc TSV decoding (`internal/pgdump`):
+Load a PostgreSQL 16 plain SQL dump into an embedded catalog or a live
+wire endpoint. The importer accepts `COPY ... FROM stdin` and `--inserts`.
+Use a fresh destination and check the import report before switching over.
 
 ```sh
 vibedb import (--db <path> | --dsn <postgres://...>) \
@@ -293,6 +290,18 @@ vibedb cluster pitr export --archive <path|s3://...> (--to-timestamp <RFC3339> |
 # strings you supply against it and does not query running nodes
 vibedb cluster version [--check-peers 1.0,1.1] [--active 1.0] [--json]
 ```
+
+### Backup and archive replay
+
+```sh
+vibedb cluster backup create --profile <file> [--backup-id <hex>] [--consistent] [--json]
+vibedb cluster backup status --profile <file> --backup-id <hex> [--json]
+vibedb cluster backup list --profile <file> [--json]
+vibedb cluster pitr restore --archive <path> --output-dir <dir> [--group-id <group>] [--until-index <n>] [--until-time <RFC3339>] [--json]
+```
+
+Use [backup and restore](../operations/backup-restore.md) to choose between
+a coordinated snapshot, independent group backups and a single group replay.
 
 ### Online cluster scaling
 

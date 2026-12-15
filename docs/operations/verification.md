@@ -2,9 +2,14 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Verification
 
-Offline inspection, salvage, and compaction tools for `store/durable` files
-(`cmd/vibedb-verify`, built from the exact writer revision). These operate on
-embedded store files only, not RF3 node logs or Raft state.
+Build `vibedb-verify` from the revision that wrote the files. Stop the
+writer and [copy the database](embedded-backup.md). Verify the copy before
+choosing a repair.
+
+Use salvage when the primary is damaged and repack when a healthy file
+needs less space. Both need a separate destination. For a running
+collection see the online compaction API below. For an RF3 replica use
+[node recovery](node-failure.md).
 
 ## Operations
 

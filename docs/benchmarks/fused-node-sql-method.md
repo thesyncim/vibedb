@@ -2,19 +2,19 @@
 
 [Benchmark methods](README.md)
 
-`scripts/bench/run-fused-node-comparison.py` compares a parent revision
-(`--parent-ref`, default a pinned commit) vs a candidate revision
-(`--candidate-ref`, physical-node RF3 with 3 or 6 nodes) and CockroachDB
-v26.3.1 (pinned by digest, RF3, inter-node TLS, 512 MiB cache + 512 MiB SQL
-memory/node) in isolated Docker containers (12 CPUs, 24 GiB RAM, swap off).
-Both VibeDB revisions run `vibedb cluster dev --replicas 3 --node-log` (the
-candidate also with `--physical-nodes`); the script passes no cache, memory,
-or sync flag and no `GOMEMLIMIT`, so each process runs with its default
-memory admission and Go soft limit, which derive from the container's cgroup
-limit ([limits](../reference/limits.md#process-memory-and-file-descriptors));
-`--parent-arg`/`--candidate-arg` append extra flags, and each report's
-`server_argv` records the exact command. The script changes one CockroachDB cluster setting (host-based
-authentication) and no storage or sync setting.
+Compare `--parent-ref` and `--candidate-ref` with the same workload.
+The script also runs a pinned CockroachDB image. Inspect `server_argv`
+in each report before attributing a difference to the code change.
+
+| Setting | Configuration |
+| --- | --- |
+| Containers | Separate runs with 12 CPUs, 24 GiB of RAM and swap disabled |
+| VibeDB | Three replicas and a shared node log. The candidate selects three or six physical nodes. |
+| Memory | VibeDB derives defaults from the [cgroup limit](../reference/limits.md). CockroachDB gets 512 MiB each for cache and SQL memory per node. |
+| Overrides | `--parent-arg` and `--candidate-arg` append flags to the corresponding command. |
+
+The script changes CockroachDB host authentication and leaves storage
+and sync settings at their defaults.
 
 ## Run
 

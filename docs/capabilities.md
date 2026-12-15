@@ -2,22 +2,16 @@
 
 [Documentation](README.md) / [Stability](status.md) / Embedded capabilities
 
-> [!CAUTION]
-> This is generated evidence for one unreleased commit. APIs, commands, and
-> wire/disk formats may break at any commit. Use matching docs/binaries and
-> disposable or recoverable data. This matrix is not a release, compatibility
-> promise, distributed-gateway contract, or production claim.
+Find the interface first, then match the index configuration and transaction
+scope. A row marked as a documented error passes only when the operation
+fails in the expected way. A successful single call says nothing about the
+atomicity of a sequence of calls.
 
-The matrix is generated from `internal/conformance.Cases`. The native,
-`database/sql`, and embedded pgwire test suites consume the same case IDs. It
-answers whether one exact operation shape succeeds, fails with a documented
-error, and rolls back its rejected sibling.
-
-The matrix covers mutation publication and transaction atomicity. It does not
-list read features: see [search](api/search.md) for tin indexes and their
-transaction refusals, [query execution](design/query-execution.md) for access
-paths, and the [distributed ledger](distributed-feature-state.md) for the RF3
-runtime. [Stability](status.md) lists current limitations.
+The native, Go SQL and embedded PostgreSQL tests share case IDs from
+[the manifest](../internal/conformance/capability_matrix.go). The table
+covers writes. For reads see [query execution](design/query-execution.md)
+and [search](api/search.md). For cluster behavior use the
+[distributed ledger](distributed-feature-state.md).
 
 ## Read the matrix
 

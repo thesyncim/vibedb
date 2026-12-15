@@ -1,18 +1,16 @@
-# Kubernetes RF3 qualification lane and reconciling operator
+# Test VibeDB on Kubernetes
 
 [Documentation](../README.md) / [Operations](README.md) / Kubernetes
 
-VibeDB ships both a disposable Kind qualification lane
-(`deploy/kubernetes/qualify-kind.sh`, 4-node Kind cluster with pinned K8s
-`v1.34.8`) and a Kubernetes reconciling controller (`vibedb-operator reconcile`,
-`internal/kubeoperator`) for `VibeDBCluster` custom resources. One-shot
-subcommands (`bootstrap`, `render`, `validate`, `prepare`, `prepare-gateway`,
-`restore-group`, `adopt-restore`) produce test PKI, deterministic manifests,
-per-ordinal volume state, and restored roots; `reconcile` runs a full watch
-loop with leader election, quorum-safe rolling upgrades (wired to
-`UpgradeControlClient`), safe scaling, TLS certificate expiry checks, and
-scheduled backup/restore convergence. Raft and the replicated catalog retain
-consensus and topology authority.
+Use the Kind script below to test a disposable deployment. It creates a
+four-node Kubernetes cluster and exercises a fixed database topology.
+Keep the generated test credentials inside that environment.
+
+For a `VibeDBCluster` resource, `vibedb-operator reconcile` watches desired
+state and coordinates changes such as scaling and rolling upgrades.
+Raft and the replicated catalog determine membership. Inspect the
+[operator implementation](../../internal/kubeoperator/) before applying
+a change outside the Kind test.
 
 ## Topology and checks
 
@@ -35,6 +33,7 @@ Requires Linux, Go 1.27+, Docker, `kind` (`v0.32.0`), `kubectl`, `timeout`, and
 
 ```sh
 go install sigs.k8s.io/kind@v0.32.0
+mkdir -p .artifacts
 evidence_dir="$(mktemp -d "$PWD/.artifacts/kubernetes-rf3.XXXXXXXX")"
 VIBEDB_KUBE_EVIDENCE_DIR="$evidence_dir" ./deploy/kubernetes/qualify-kind.sh
 ```
@@ -45,6 +44,8 @@ directory containing disposable 7-day test PKI after inspection.
 To render and validate manifests without Docker/Kind:
 
 ```sh
+mkdir -p bin
+go build -o ./bin/vibedb-operator ./cmd/vibedb-operator
 state_dir="$(mktemp -d)" && chmod 0700 "$state_dir"
 ./bin/vibedb-operator bootstrap -namespace vibedb-test -state-dir "$state_dir" > bootstrap.yaml
 ./bin/vibedb-operator render -namespace vibedb-test -image vibedb:kube-qualification \

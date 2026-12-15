@@ -2,14 +2,15 @@
 
 [Documentation](../README.md) · [Stability](../status.md)
 
-Exact lookup references for VibeDB's current build.
+Use the reference for the revision you built. Start with the interface
+that received the request, then check downstream limits if it was refused.
 
-| Reference | Covers |
+| Question | Reference |
 | --- | --- |
-| [SQL dialect](sql.md) | Executable syntax, expressions, joins, windows, DDL, DML, and RF3 bounds |
-| [Command-line tools](cli.md) | `vibedb`, `vibedb-shard`, `vibedb-gateway`, `vibedb-verify`, `vibedb-operator`, `vibedb-kube-qualify` |
-| [Protocols](protocols.md) | Placement tuple codec, gateway NDJSON, static/RF3 native frames, pgwire, mTLS build gate |
-| [Defaults and limits](limits.md) | Source-defined defaults and hard bounds by subsystem |
-| [On-disk format](../format.md) | Format 0 page layout, journals, Raft WAL, hidden state |
-| [Embedded capabilities](../capabilities.md) | Generated conformance matrix across native, SQL, and embedded pgwire |
-| [Distributed feature ledger](../distributed-feature-state.md) | Generated RF3 implementation and qualification matrix |
+| Which statement or placeholder can I use? | [SQL dialect](sql.md) |
+| Which executable owns a flag? | [Commands](cli.md) |
+| Which listener accepts this client? | [Protocols](protocols.md) |
+| What controls memory, rows or request size? | [Defaults and limits](limits.md) |
+| Which files belong together? | [On-disk format](../format.md) |
+| Which writes have atomicity tests? | [Embedded capabilities](../capabilities.md) |
+| Which cluster behaviors have process tests? | [Distributed feature ledger](../distributed-feature-state.md) |

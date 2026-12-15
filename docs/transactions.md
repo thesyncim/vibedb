@@ -2,9 +2,20 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-The native `vibedb` package provides optimistic **serializable** transactions
-across collections. For SQL isolation levels (Read Committed, Repeatable Read,
-Serializable) and savepoints, see [SQL API](api/sql.md#transactions-and-savepoints).
+Use `View` when two reads must agree, and `Update` when the second operation
+depends on the first. For example, read a reservation and mark a seat taken
+in the same update. Only send the confirmation after the commit succeeds.
+
+| Outcome | What the application should do |
+| --- | --- |
+| Success | Act on the committed values. |
+| `ErrTxConflict` | Repeat the whole transaction against fresh data with backoff. |
+| `ErrCommitOutcomeUnknown` | Stop writing, reopen the complete database and check the reservation by key. |
+| `ErrTxTooLarge` | Reduce the write set or review the [limits](#default-limits) before retrying. |
+
+These rules describe the native Go API. See [SQL isolation and savepoints](api/sql.md#transactions-and-savepoints)
+for the driver and [distributed transactions](design/distributed-transactions.md)
+for RF3.
 
 ## Transaction APIs
 
@@ -34,12 +45,14 @@ Serializable) and savepoints, see [SQL API](api/sql.md#transactions-and-savepoin
 - **Locking:** Commit locks all read/written collections in name order.
   Single-collection transactions commit in parallel across different collections;
   multi-collection transactions take a database-wide commit lock.
-- **Profile support:** `Durable` supports crash-atomic multi-collection commits
-  (single-collection `Update` provides logical failure-atomic publication, while
-  topology preparation may publish a content-equivalent topology generation so
-  `Generation may advance` on failure); `Memory` is visibility-atomic;
-  `Buffered` rejects multi-collection writes with `ErrTxUnsupportedLane`.
-- **Durable multi-collection commit (`K ≥ 2` dirty collections):**
+`Memory` publishes changes together in process. `Buffered` rejects writes
+to multiple collections with `ErrTxUnsupportedLane`. `Durable` provides
+logical failure-atomic publication. Preparing a collection can publish a
+content-equivalent topology generation, so `Generation may advance` on
+failure even though the documents did not change.
+
+For a durable commit with K dirty collections, K ≥ 2, the decision record
+links all the prepared writes.
 
 ```mermaid
 sequenceDiagram
@@ -74,7 +87,7 @@ Configure whole-transaction write limits via `AdvancedOptions.TxnLimits`.
   the native facade.
 - Optimistic validation provides no opacity before commit; heavy churn or long
   transactions trigger conservative conflicts.
-- `==>` / `query.Match` is refused on a collection with staged writes.
+- Check [full-text index requirements](api/search.md) before using ranked search in a transaction.
 
 ## Source map
 

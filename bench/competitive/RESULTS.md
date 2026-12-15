@@ -1,26 +1,15 @@
 # Competitive results
 
-> **Development status:** VibeDB and this evidence format can change or break at
-> any commit. Never carry a result forward to a different revision without a new
-> run and review.
+[Harness](README.md) · [Methods](../../docs/benchmarks/README.md)
 
 ## Registry status: no endorsed entries
 
-**There are zero endorsed competitive results.**
+No comparison has an approved publication bundle. The [coverage table](COVERAGE.md)
+lists available measurements. Pull request artifacts help diagnose regressions
+and expire with CI retention. Neither supplies a result for a new revision.
 
-This registry has no admitted publication bundle. The
-[benchmark methods](../../docs/benchmarks/README.md) describe comparison
-protocols, not admitted results.
-
-For this harness:
-
-- the generated 38-cell coverage reference records harness source shapes, not
-  measurements;
-- pull-request qualification artifacts are transient, claim-free regression
-  evidence retained by CI for 30 days; and
-- an allocation-gate pass is not a latency or throughput result.
-
-Do not restore historical numbers here without rerunning the current harness.
+Rerun the comparison on the revision you intend to describe. Keep the raw
+files with the validation receipt so a reviewer can trace each number.
 
 ## Admission contract for a future result
 

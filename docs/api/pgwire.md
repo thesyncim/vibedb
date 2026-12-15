@@ -2,11 +2,10 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-`pgwire` implements the PostgreSQL v3 **wire protocol** over a VibeDB SQL
-catalog or RF3 gateway. It reports server version `16.0` for client handshake
-compatibility, **not** PostgreSQL SQL, catalog, extension, or ORM parity
-(`integration/pgcompat/approved-tests.txt` currently has zero approved upstream
-regression tests).
+Connect a PostgreSQL v3 client to an embedded SQL catalog or an RF3 gateway.
+The server reports `16.0` during startup. Check your queries against the
+[SQL dialect](../reference/sql.md) and test client type conversions.
+For a running example, [start a local cluster](../operations/local-cluster.md).
 
 ## Start a server
 
@@ -15,9 +14,15 @@ Authentication is explicit (`Trust` is for loopback/Unix sockets only; use
 
 ```go
 database, err := driver.Open("app.vdb")
+if err != nil {
+	return err
+}
 defer database.Close()
 
 verifier, err := pgwire.NewVerifier("correct horse battery staple") // printable ASCII
+if err != nil {
+	return err
+}
 server, err := pgwire.NewServer(database, pgwire.Options{
 	Database:   "app",
 	TLSConfig:  tlsConfig,
@@ -26,10 +31,16 @@ server, err := pgwire.NewServer(database, pgwire.Options{
 		return verifier, user == "app"
 	}),
 })
+if err != nil {
+	return err
+}
 defer server.Close() // close server before database
+return server.Serve(listener)
 ```
 
-For loopback testing with `pgwire.Trust()`:
+The example expects a configured `tlsConfig` and an open `net.Listener`.
+For a separate loopback server configured with `pgwire.Trust()`, replace
+`PORT` with its listening port and run this check.
 
 ```sh
 psql 'postgresql://app@127.0.0.1:PORT/app?sslmode=disable' -c 'SELECT 1'
@@ -69,160 +80,74 @@ SELECT pg_terminate_backend(12345);
 SELECT pg_stat_statements_reset();
 ```
 
-- **Cluster endpoint (RF3 gateway backend):** Standalone writes support
-  `INSERT VALUES`, `INSERT ... SELECT` (optionally `ON CONFLICT DO NOTHING`),
-  `ON CONFLICT DO NOTHING/UPDATE` (including `RETURNING`), exact-PK or non-PK
-  `UPDATE`/`DELETE` (including `UPDATE ... FROM`, `DELETE ... USING`,
-  subqueries, CTEs, `ORDER BY`/`LIMIT`) with CAS fencing, and
-  `MERGE INTO ... RETURNING`, with global `UNIQUE` index maintenance.
-  With the replicated catalog, `BEGIN`…`COMMIT` (with `SAVEPOINT`,
-  `ROLLBACK TO`, `RELEASE`) runs as an interactive multi-shard transaction
-  (`internal/distributedtxn`) with HLC global MVCC and atomic shard-side SSI
-  read-set validation under `ISOLATION LEVEL SERIALIZABLE`
-  (`IsolationSerializable`). Inside a block, the gateway stages `INSERT VALUES`,
-  `INSERT ... SELECT` (optionally `ON CONFLICT DO NOTHING`),
-  `ON CONFLICT DO NOTHING/UPDATE` (including `RETURNING`), `UPDATE`/`DELETE`
-  (including `UPDATE ... FROM`, `DELETE ... USING`, subqueries, CTEs,
-  `ORDER BY`/`LIMIT`), `MERGE INTO ... RETURNING`, `COPY ... FROM STDIN`, and
-  `EXPLAIN ANALYZE SELECT`, performing statement-time schema/constraint
-  validation (`23502`/`23514`) and global `UNIQUE` index maintenance; nothing in
-  a block ever commits on its own. `INSERT ... SELECT ... ON CONFLICT DO UPDATE`
-  is refused with `0A000` (standalone and inside a block). Interactive
-  transactions are bounded by coordinator idle and lifetime reaping
-  (`DistributedTxnIdleTimeout` default `5m`, `DistributedTxnMaxLifetime`
-  default `30m`), surfacing expired transactions as SQLSTATE `25P03`. A block
-  commits at most 256 written rows per table per shard group
-  (`replicatedstate.MaxDistinctMutations`); past that, `COMMIT` fails with
-  `40001`. Cluster distributed pessimistic row locking supports
-  `SELECT ... FOR UPDATE / FOR NO KEY UPDATE / FOR SHARE / FOR KEY SHARE`
-  (including `OF <tables>`, `NOWAIT`, and `SKIP LOCKED`) via shard-leader
-  linearizable locks (native wire Op-18), Wait-Die deadlock detection (`40P01`),
-  `lock_timeout` (`55P03`), savepoint lock release, and post-lock digest-CAS
-  fencing across Raft failover. Default autocommit `COPY ... FROM STDIN` is
-  one atomic transaction of at most 256 rows (`54000` past it with nothing
-  written); `SET vibedb.copy_chunk_rows = N` enables streaming multi-chunk
-  `COPY FROM` past the 256-row cap. A gateway without the replicated catalog
-  rejects explicit multi-statement write transactions and `COPY FROM`.
-- **Cluster DDL, RBAC, temp tables & extensions:** `CREATE TABLE` with exactly
-  one single-column `PRIMARY KEY`, column types, `NOT NULL`, literal/expression
-  `DEFAULT` (including `DEFAULT nextval(...)`), column/table `CHECK`,
-  single-column `UNIQUE` (lowered to colocated global unique indexes),
-  single-column `REFERENCES`/`FOREIGN KEY` (`RESTRICT`/`NO ACTION`/`CASCADE`/
-  `SET NULL`), `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`,
-  `GENERATED ALWAYS/BY DEFAULT AS IDENTITY`, and
-  `GENERATED ALWAYS AS (...) STORED`; online single-column
-  `CREATE UNIQUE INDEX` on populated tables (with SQL-standard multiple
-  `NULL`s and online backfill) as well as non-unique `CREATE INDEX` and
-  `DROP INDEX`; full `ALTER TABLE` (`ADD COLUMN` of a nullable, unconstrained
-  column — an existing column is `42701`, `DROP COLUMN`, `RENAME TO`,
-  `RENAME COLUMN`, `RENAME CONSTRAINT`, `ADD CONSTRAINT` (`CHECK`),
-  `DROP CONSTRAINT`, `ALTER COLUMN SET/DROP DEFAULT`, `SET/DROP NOT NULL`, and
-  `ALTER COLUMN TYPE [USING ...]`); standalone distributed sequences
-  (`CREATE`/`ALTER`/`DROP SEQUENCE`, `nextval`/`currval`/`lastval`/`setval`,
-  `DEFAULT nextval(...)`, `pg_sequences`); views (with transparent single-table
-  view inlining for shard pruning and pushdown) and distributed materialized
-  views (`CREATE`/`REFRESH [CONCURRENTLY]`/`DROP MATERIALIZED VIEW`,
-  `pg_matviews`); `DROP TABLE`; `TRUNCATE`; `CREATE TABLE ... AS SELECT`;
-  distributed `ANALYZE [table [(cols)]]`; cross-gateway distributed
-  `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`; cluster-wide durable CAS RBAC
-  (`CREATE`/`ALTER`/`DROP ROLE`, `GRANT`/`REVOKE`, SCRAM login, `pg_roles`,
-  `\du`); session-scoped temporary tables (`CREATE TEMP TABLE ... ON COMMIT
-  PRESERVE ROWS | DELETE ROWS | DROP`); `CREATE`/`DROP EXTENSION` (`ext/`); and
-  transactional DDL (`BEGIN ... COMMIT`/`ROLLBACK`/`SAVEPOINT`) staged in a
-  session shadow catalog with savepoint restore and zero-RPC rollback. Refused
-  with `0A000`: composite or missing primary keys, multi-column
-  `UNIQUE`/`FOREIGN KEY`, multi-column or partial/`INCLUDE`
-  `CREATE UNIQUE INDEX`, `CREATE TABLE ... USING`,
-  `ALTER TABLE ADD CONSTRAINT FOREIGN KEY`, and `ALTER TABLE ADD COLUMN` with
-  `NOT NULL`/defaults/constraints. A schema
-  DDL or `DROP TABLE` returns only after every transaction prepared on the
-  table's groups has settled; while it drains a group, a write that would
-  prepare or apply there fails with `40001`. Such a write, if it coordinates
-  from that group, still delays the DDL until its abort is settled there.
-  A schema rollout issued concurrently with writes or another rollout on the
-  same table can fail with retryable `40001` (`schemainstall.ErrConflict`) and
-  succeeds when retried ([exactly-once writes](../design/exactly-once-writes.md)).
-- **Read policy:** `SET vibedb.read_policy = 'strong' | 'follower' | 'stale'`
-  (case-insensitive, default `strong`; also `SHOW`, `RESET`, `RESET ALL`,
-  `DISCARD ALL`, and the startup packet). `follower` serves the session's
-  read-only `SELECT`s outside explicit transaction blocks as
-  [linearizable follower reads](../design/reads-and-time.md#linearizable-follower-reads);
-  `stale` serves them as
-  [bounded-staleness reads](../design/reads-and-time.md#bounded-staleness-follower-reads)
-  at a cut of now − `vibedb.read_staleness`. Under either, writes, DDL, the
-  reads a write issues, and every statement inside
-  `BEGIN`…`COMMIT` stay on the leader. Any other value is `22023`; changing
-  it inside a transaction block is `25001` (`RESET ALL` only when it would
-  change the value); a backend that cannot serve replica reads (embedded,
-  single-copy, or distributed-snapshot reads) refuses `follower` and `stale`
-  with `0A000`. A `follower` read, or a `stale` read whose cut no replica has
-  closed, needs a leader barrier; while its group has no reachable leader it
-  fails with `40001` (`gateway: replicated shard has no reachable leader`),
-  never with a read-cut-not-closed error.
-- **Read staleness:** `SET vibedb.read_staleness = '3s'` is the bound `stale`
-  reads use (default `3s`, minimum `700ms`). The syntax is
-  `statement_timeout`'s: an integer with an optional `ms`, `s`, `min`, `h`,
-  or `d` unit, milliseconds when bare, echoed by `SHOW` as given. It may be
-  set under any policy and takes effect once the policy is `stale`; the
-  backend validates it when it is set. Zero, negative, unparseable, and
-  below-minimum values are `22023` (the message states the minimum); it
-  follows `vibedb.read_policy` for `25001`, `RESET`, `RESET ALL`,
-  `DISCARD ALL`, and the startup packet. The embedded backend, which has no
-  replica reads, accepts only the default and refuses any other bound with
-  `0A000`.
-  No other dotted name is accepted.
-- **Errors & SQLSTATEs:** `42601` syntax, `42P01` unknown table (on the
-  cluster endpoint too, for every statement kind and at Parse when the
-  statement names the table), `0A000` unsupported, `23502`
-  `NOT NULL` violation, `23503` foreign key violation, `23505` unique, `23514`
-  check constraint or a value of the wrong column type, `23P01` exclusion
-  constraint violation (bi-temporal `DATERANGE` `EXCLUDE USING gist`), `40001`
-  serialization, `40P01` deadlock detected (Wait-Die row lock conflict), `55P03`
-  lock not available (`NOWAIT` / `lock_timeout`), `54000` resource cap, `53200` node memory (a share
-  refusal, a shed statement, a tripped memory watermark at the gateway or
-  an RF3 shard, a shard whose in-flight frame budget could not hold the
-  request, a shard read whose bounded read admission stayed full
-  through the gateway's retries, or a cluster write that could not reserve
-  its request execution memory before its deadline, in which case nothing
-  was written; retry later), `53100` free-disk watermark (retry later),
-  `57014` cancellation/timeout, `08P01`
-  protocol violation, `40003` unknown outcome (reconnect and reconcile; never
-  blind-retry). On the cluster endpoint, data refusals report the same codes
-  both at statement execution time inside interactive blocks and on shard
-  apply: a duplicate primary key or unique index value is `23505` (the message
-  names the index when the table has one), a missing or null `NOT NULL` column
-  `23502`, a foreign key violation `23503`, and a `CHECK` violation or value of
-  the wrong type `23514`. Such a write fails identically on
-  every retry and is never retried by the gateway. `40001` stays the code for
-  concurrency: a block that lost a write-write race, a row held by another
-  transaction's intent, or a failed compare-and-set. When a replica group
-  stays unavailable through the gateway's own retries (no reachable leader,
-  a stale serving fence, or a replica below the requested applied index),
-  the class states what is proven: `40001` means proven not applied, so the
-  same statement can be retried unchanged; `40003` means it may have
-  applied. A read is always `40001`, since a read applies nothing; inside a
-  transaction block that buffers its writes the block's writes are only sent
-  at `COMMIT`, so the `40001` aborts the block with nothing applied and the
-  whole block can be retried. An autocommit write is `40001` only when every
-  execution of its one durable request reported it was never admitted
-  (including a request lane that could not be opened); the endpoint's write
-  outbox then holds nothing of the statement, so a retry is the only
-  application. A write whose request may have been admitted (one that lost
-  its group after the request was sent), a read-then-write rewrite, and a
-  block's `COMMIT` are `40003`; the outbox keeps such a request and settles
-  it exactly once before the next write. A statement whose route a split,
-  move or catalog step changed under it (its shard now resolves to another
-  group or allocation, or its request's target route no longer matches)
-  follows the same rule: `40001` when nothing was admitted or for a read,
-  `40003` for a write that may have applied, and `40001` too for a request
-  refused before admission because its catalog generation differs from the
-  request ledger's topology. A statement planned while its shard's replicas have applied a
-  split or move step that this gateway's catalog does not publish yet waits
-  for that publication and is planned again; if it does not arrive before
-  the gateway's request deadline the statement is `40001`, never admitted.
-  A statement whose own `statement_timeout` or cancellation fired
-  keeps `57014`, except a write that may have applied, which is `40003`.
-  A statement whose execution budget elapsed on a shard is `57014` as well.
+### Writes on the cluster endpoint
+
+With a replicated catalog, a standalone statement commits as a unit.
+Use `BEGIN` and `COMMIT` to group statements across shards. The gateway
+stages writes and validates constraints before commit. Use `SAVEPOINT`,
+`ROLLBACK TO` and `RELEASE` to manage work inside the block.
+
+| Operation | Behavior to account for |
+| --- | --- |
+| `INSERT ... VALUES` | Supports `ON CONFLICT DO NOTHING` or `DO UPDATE` and `RETURNING`. |
+| `INSERT ... SELECT` | Supports `DO NOTHING`. Combining it with `DO UPDATE` returns `0A000`. |
+| `UPDATE`, `DELETE`, `MERGE` | The gateway maintains global indexes. [Mutation tests](../../gateway/replicated_sql_dml_test.go) cover ordered, limited updates and deletes. |
+| Row locks | Use `NOWAIT` to fail immediately or `SKIP LOCKED` to omit locked rows. |
+| `COPY FROM STDIN` | Default autocommit accepts up to 256 rows atomically. Larger inputs fail with `54000`. Set `vibedb.copy_chunk_rows` to stream chunks and account for partial progress. |
+
+A block can write up to 256 rows per table per shard group. Exceeding
+that limit can fail `COMMIT` with `40001`. Reduce the batch before retrying.
+The coordinator defaults to five minutes idle and thirty minutes total
+lifetime. An expired transaction reports `25P03`. A gateway without the
+replicated catalog rejects multi-statement write transactions and `COPY FROM`.
+
+### Cluster schema changes
+
+Use the SQL connection to test migrations. The startup schema file has
+[separate rules](../reference/cli.md#cluster-dev).
+
+| Operation | What to check |
+| --- | --- |
+| Create a table | Start with a single primary key. Test defaults, checks, identity columns and generated expressions with representative inserts. |
+| Enforce uniqueness | Online builds backfill existing rows. Duplicate keys can abort the build. [Gateway tests](../../gateway/cluster_multicolumn_unique_and_fk_test.go) cover multi-column unique indexes and composite foreign keys. |
+| Change a table | Wait for prepared transactions to settle. Concurrent writes or another rollout can cause `40001`. Check the [retry rules](../design/exactly-once-writes.md) before resubmitting. |
+| Group changes | Transactional DDL uses a session catalog. Exercise `SAVEPOINT`, rollback and commit in the same session. |
+| Share a pool | Temporary tables, `SET ROLE` and `LISTEN` depend on session state. Keep a connection for the duration of that work. |
+
+### Read policies and error codes
+
+```sql
+SHOW vibedb.read_policy;
+SET vibedb.read_policy = 'follower';
+SET vibedb.read_staleness = '3s';
+SET vibedb.read_policy = 'stale';
+RESET vibedb.read_policy;
+```
+
+The default is `strong`. For read-only queries outside a transaction,
+`follower` uses a leader barrier and `stale` requests a freshness bound.
+The default bound is 3 seconds and the minimum is 700 milliseconds.
+A stale read may include newer changes. For an explicit time use
+[AS OF SYSTEM TIME](../design/as-of-reads.md).
+
+Writes, DDL and statements inside a transaction stay on the leader.
+Change policy outside a block. Unsupported backends reject replica
+policies with `0A000`.
+
+| SQLSTATE | Meaning and response |
+| --- | --- |
+| `40003` | A write may have committed. [Reconcile](../operations/troubleshooting.md#resolve-an-uncertain-write) before retrying. |
+| `40001` | Serialization failure or refusal before application. Retry the whole failed transaction after resolving the cause. |
+| `40P01`, `55P03` | Deadlock or unavailable lock. Check lock order and timeout. |
+| `23502`, `23503`, `23505`, `23514`, `23P01` | Null, foreign key, unique, check/type or exclusion violation. Correct the data. |
+| `42601`, `42P01`, `0A000` | Check syntax, table name or feature support. |
+| `22023`, `25001` | Invalid setting or attempt to change policy inside a transaction. |
+| `54000`, `53000`, `53100`, `53200` | Check statement size, ledger capacity, disk space or memory pressure respectively. |
+| `57014`, `08P01` | Cancellation or timeout, or a protocol error. |
+
+A disconnected PostgreSQL client cannot replay the gateway’s internal
+request ID. The [autocommit journal](../design/exactly-once-writes.md#postgresql-autocommit-writes)
+explains why a lost response needs special handling.
 
 ## Parameters, results, and default bounds
 
@@ -262,29 +187,13 @@ SELECT pg_stat_statements_reset();
 
 ## Limitations
 
-- Not full upstream PostgreSQL: no file-path `COPY`, logical replication, large
-  objects, holdable cursors, or arbitrary `pg_catalog` joins. Both the embedded
-  server and the cluster endpoint support `LISTEN`/`UNLISTEN`/`NOTIFY`/
-  `pg_notify`, views and materialized views, sequences, foreign keys, generated
-  columns, `MERGE INTO`, `ANALYZE`, built-in `ext/` extensions, session
-  temporary tables (`ON COMMIT`), transactional DDL, distributed pessimistic row
-  locks (`FOR UPDATE`/`SKIP LOCKED`/`NOWAIT`), durable SQL roles & RBAC, and
-  PG16 `pg_dump` import (`vibedb import`).
-- `pg_catalog` & `information_schema`: both the embedded engine and the cluster
-  endpoint expose SQL-queryable `pg_catalog.*` (`pg_class`, `pg_namespace`,
-  `pg_attribute`, `pg_index`, `pg_constraint`, `pg_type`, `pg_roles`,
-  `pg_tables`, `pg_views`, `pg_matviews`, `pg_sequences`, `pg_extension`) and
-  `information_schema.*` virtual tables alongside the captured `psql` discovery
-  shims.
-- Native wire OIDs & streaming `COPY`: `SET vibedb.typed_results = on` emits
-  native PostgreSQL text and binary wire OIDs (`text`, `int8`, `float8`, `bool`,
-  `date`, `time`, `timestamp`, `timestamptz`, `uuid`, `bytea`, `numeric`), and
-  `SET vibedb.copy_chunk_rows = N` enables streaming multi-chunk `COPY FROM`
-  past the 256-row atomic cap on cluster endpoints.
-- CI runs `pgx` v5, `lib/pq`, and `psql` 18.4 against the embedded server, and
-  `pgx` v5 against the cluster endpoint started by `vibedb cluster dev
-  --pg-listen` (`integration/pgclient`). The JDBC 42.7.3 probe in
-  `integration/jdbc` is run by hand.
+- File-path `COPY`, logical replication, large objects and holdable
+  cursors are unsupported. Test catalog discovery against your client.
+- Plain projections can arrive as JSON. Try `SET vibedb.typed_results = on`
+  for native PostgreSQL types. Test both text and binary bindings.
+- See the [Go client tests](../../integration/pgclient/), [JDBC probes](../../integration/jdbc/README.md)
+  and [upstream regression suite](../../integration/pgcompat/README.md)
+  for client-specific coverage.
 
 ## Source map
 

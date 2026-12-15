@@ -2,8 +2,11 @@
 
 [Documentation](../README.md) / [Developer guide](README.md)
 
-Package ownership across the root module and nested modules. Regenerate the
-raw list with `GOEXPERIMENT=simd go list -f '{{.ImportPath}}: {{.Doc}}' ./...`.
+Follow the request from its entry point. Go collections start in
+[the root package](../../vibedb.go), PostgreSQL connections in
+[pgwire](../../pgwire/) and replicated SQL in the [gateway](../../gateway/).
+For an index and graph published together, start with
+[corpus snapshots](../../corpus/snapshot.go).
 
 ## Layer dependencies
 
@@ -25,11 +28,11 @@ flowchart TD
 
 ## Binaries (`cmd/` & `bench/`)
 
-- `cmd/vibedb` — Local RF3 launcher (`cluster dev`) and cluster control / PKI / policy / version CLI.
+- `cmd/vibedb` — Local launcher, dump import, diagnostics, backup, archive replay and cluster administration.
 - `cmd/vibedb-shard` — Physical-node (`serve-node`), RF3 member (`serve-rf3`), and static shard server.
 - `cmd/vibedb-gateway` — Standalone gateway, `schema-rollout`, and `restore-activate`.
 - `cmd/vibedb-verify` — Offline `verify`, `salvage`, and `repack`.
-- `cmd/vibedb-operator` / `cmd/vibedb-kube-qualify` — Kind qualification manifest renderer and probe.
+- `cmd/vibedb-operator` / `cmd/vibedb-kube-qualify` — Kubernetes reconciliation, manifest rendering and Kind probes.
 - `cmd/vibedb-sql-audit` — Static SQL dialect audit tool.
 - `bench/gate` / `bench/rf3chaos` — Allocation regression gate and external RF3 fault harness.
 
@@ -39,6 +42,7 @@ flowchart TD
 | --- | --- |
 | `vibedb` (root) | Embedded JSON database facade, profiles, indexes, serializable transactions |
 | `store`, `store/durable` | Heap reference engine and file-backed durable collection/database engine |
+| [`corpus`](../../corpus/), [`graph`](../../graph/) | Hybrid search, snapshot publication, graph traversal and analysis |
 | `query`, `planner` | Typed query engine, SQL `SELECT` executor, and bounded memo optimizer |
 | `sql`, `sql/driver`, `pgwire` | SQL parser, `database/sql` + typed runtime, PostgreSQL v3 wire server |
 | `distribution`, `autosplit` | Placement tuple codec, virtual buckets, manifests, and SABLE hot-shard sketches |

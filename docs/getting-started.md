@@ -2,18 +2,13 @@
 
 [Documentation](README.md) · [Stability](status.md)
 
-Create a durable embedded database in Go, write JSON documents, read them back,
-and verify persistence across close and reopen. No external server is required.
+Use two processes to check persistence. The first writes a user and exits.
+The second reads the same key without calling `Put`.
 
-## Prerequisites
+## 1. Create a Go module
 
-- Go 1.27+ (as declared in [`go.mod`](../go.mod))
-- macOS or Linux with a writable working directory
-
-## 1. Initialize a module
-
-Pin the exact revision you are evaluating (data formats can change across
-commits):
+Use Go 1.27 or later in a writable directory. These commands resolve the
+current main branch once. Keep `go.mod` and `go.sum` to reuse that revision.
 
 ```sh
 mkdir vibedb-start && cd vibedb-start
@@ -54,17 +49,12 @@ func run() (err error) {
 
 	users := db.Collection("users")
 	if *seed {
-		for key, doc := range map[string]string{
-			"user:1": `{"name":"Ada","active":true}`,
-			"user:2": `{"name":"Linus","active":false}`,
-		} {
-			if _, err := users.Put(key, []byte(doc)); err != nil {
-				return err
-			}
+		if _, err := users.Put("u1", []byte(`{"name":"Ada","active":true}`)); err != nil {
+			return err
 		}
 	}
 
-	doc, found, err := users.Get("user:1")
+	doc, found, err := users.Get("u1")
 	if err != nil {
 		return err
 	}
@@ -75,57 +65,34 @@ func run() (err error) {
 
 ## 3. Run and verify reopen
 
-Seed once, then run a read-only pass to confirm durability across restart:
+Run both commands from the same directory.
 
 ```sh
 go run . -seed
 go run .
 ```
 
-Both commands print:
+Both runs should print the same line.
 
 ```text
 found=true document={"active":true,"name":"Ada"}
 ```
 
-VibeDB canonicalizes JSON on write (sorted object keys, no extra whitespace).
+The keys appear in alphabetical order because VibeDB stores
+[canonical JSON](data-model.md#canonical-json). If the second run prints
+`found=false`, check the working directory. The path `./data` is relative
+to the process that opens it.
 
-Inspect `./data`:
+## Inspect the saved data
 
-```sh
-ls data
-# c-7573657273.vjc
-# c-7573657273.vjc.rjournal
-```
+Run `ls data`. The file `c-7573657273.vjc` contains pages for `users`
+(the name is hex encoded). Keep the recovery journal and other files
+together when you [copy the database](operations/embedded-backup.md).
 
-Collections are created on first write: `c-<hex-name>.vjc` holds pages and
-`.rjournal` is the recovery journal. Back up the closed directory as a single
-unit ([embedded backup](operations/embedded-backup.md)).
-
-## Durability profiles and defaults
-
-Default limits: keys ≤ 256 B (nonempty), JSON documents ≤ 4 MiB, collection
-names ≤ 120 B UTF-8 without NUL. One process owns a data directory at a time.
-
-Choose a durability profile via `vibedb.WithDurability(...)`:
-
-| Profile | Visibility / crash contract | Persistence action |
-| --- | --- | --- |
-| `Durable` (default) | Synced with platform barrier before returning | Close cleanly when done |
-| `Buffered` | Visible in-process; may lose un-flushed writes on crash | Call `Flush()` or `Close()` to persist |
-| `Memory` | In-process only; path ignored | None |
-
-## Closing safely
-
-`Close` blocks new work on its first call. Release all query results, sessions,
-and transactions before closing:
-
-1. Call `Close()` and inspect any returned error.
-2. If `db.CloseCompleted()` is false, teardown hit a retryable error (open
-   handles remain); call `Close()` again. Once it is true, `Close()` keeps
-   returning the same terminal error.
-3. After a persistence error, reopen and inspect state before assuming whether
-   a write committed.
+The example uses [durable writes](durability.md) and returns close errors.
+For a long-running service, release transactions and query handles before
+closing. If `db.CloseCompleted()` is false, finish releasing handles and
+retry `Close`. A completed close can still report a persistence error.
 
 ## Next steps
 

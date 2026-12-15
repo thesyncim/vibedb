@@ -2,9 +2,12 @@
 
 [Performance guide](../../docs/performance.md) · [Evidence levels](../competitive/README.md#evidence-levels)
 
-Runs the 3-process `vibedb-shard serve-rf3` fault harness repeatedly and writes
-canonical TSV rows. Requires Linux (`/proc` RSS/IO, `SIGSTOP`/`SIGCONT`/
-`SIGKILL`, and WAL allocation support; skips on Darwin fail closed).
+Run this Linux harness to check recovery across process faults. Each
+repetition starts a fresh process with the same hashed binary and writes
+a TSV record. Keep the build identity and records together.
+
+The harness uses Linux `/proc` counters, process signals and WAL allocation
+support. A skipped run on another platform supplies no fault evidence.
 
 ## Run
 

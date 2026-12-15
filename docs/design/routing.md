@@ -2,9 +2,13 @@
 
 [Documentation](../README.md) / [Design](README.md) / Request routing
 
-A frontend (gateway) translates client requests into fenced commands for
-specific Raft groups. It pins one immutable catalog generation, attaches exact
-fences, and lets each replica reject stale metadata before Raft admission.
+A gateway plans against one catalog generation. A split can change the
+owner of a key before that plan reaches a replica. The command carries the
+versions the gateway relied on, so the replica can refuse stale work before
+Raft admission.
+
+Trace the catalog lookup first. If a route changed during a write, follow
+the [retry protocol](exactly-once-writes.md) before changing request IDs.
 
 ## Frontend topologies
 

@@ -2,7 +2,10 @@
 
 [Documentation](../README.md) / [Developer guide](README.md)
 
-Patterns enforced by tests and code review across VibeDB.
+For each exported operation, document what the caller owns, what can
+change on failure and which errors permit a retry. A useful review case
+is a write that succeeds just before the client loses its connection.
+Check whether the caller can identify that attempt after reconnecting.
 
 ## Errors and identity
 

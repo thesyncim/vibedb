@@ -2,11 +2,13 @@
 
 [Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
 
-VibeDB uses Go 1.27 experimental SIMD (`go1.27 && !go1.28 && goexperiment.simd`)
-on ARM64 (NEON) and AMD64 (AVX2 with runtime feature check; no AVX-512) for
-contiguous typed kernels where exact scalar parity holds. `make` enables
-`GOEXPERIMENT=simd`; raw Go builds and other Go versions/architectures fall
-back to identical scalar code.
+Compare the same query with `GOEXPERIMENT=simd` and `GOEXPERIMENT=nosimd`.
+The Makefile enables the experiment by default. Eligible Go 1.27 builds
+use NEON on arm64 or AVX2 on supported amd64 CPUs. A query can still take
+a scalar path when the data layout does not match the kernel.
+
+Check result equality first, including short inputs and the final partial
+vector. Then measure the specific path on the target machine.
 
 ## Vectorized paths
 

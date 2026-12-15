@@ -2,12 +2,16 @@
 
 [Documentation](../README.md) / [Design](README.md) / Topology changes
 
-Replica replacement, node scale-out/scale-in, and hot-shard splits run online
-as durable, CAS-fenced catalog operations driven by active-standby controllers
-(`internal/controllerlease`). Authority always lives in replicated state, never
-controller memory. For commands, see [scaling](../operations/scaling.md),
-[node failure](../operations/node-failure.md), and
-[hot-shard splits](../operations/hot-shard-splits.md).
+A controller can fail between copying data and changing the owner. Its
+successor reads the operation record in the replicated catalog, checks what
+the replicas applied and resumes from that point. A complete copy alone
+cannot authorize a new replica to serve traffic.
+
+| Change | What must remain true | Procedure |
+| --- | --- | --- |
+| Replace a replica | A majority can still commit. | [Node failure](../operations/node-failure.md) |
+| Remove a node | Replicas move and the frontend drains. | [Scaling](../operations/scaling.md) |
+| Divide a range | Each key has one serving owner at cutover. | [Splits](../operations/hot-shard-splits.md) |
 
 ## Core mechanisms
 

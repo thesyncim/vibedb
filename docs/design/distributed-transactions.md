@@ -2,10 +2,12 @@
 
 [Documentation](../README.md) / [Design](README.md) / Distributed transactions
 
-Multi-group RF3 writes (cross-shard mutations or base table + independently
-placed global indexes) commit atomically through a fused participant protocol
-driven by the [request ledger](exactly-once-writes.md). For embedded
-serializable transactions, see [transactions](../transactions.md).
+One SQL insert can touch two Raft groups when the table and a unique
+index live on different shards. The coordinator records one decision for
+both. Otherwise a crash could leave a row without an index entry.
+
+Use this guide to trace that decision. See the [request ledger](exactly-once-writes.md)
+for retries and [embedded transactions](../transactions.md) for local writes.
 
 ## Scope and roles
 

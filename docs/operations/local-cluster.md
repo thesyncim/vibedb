@@ -2,10 +2,9 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Local cluster
 
-Launch a 3-node RF3 cluster on one host with `vibedb cluster dev`, connect via
-`psql`, and verify persistence across restart. This is a development
-supervisor (shared host, loopback trust SQL, exits all nodes if any child
-stops).
+Run three processes on one machine, insert a row through `psql` and read it
+after a restart. Keep the listener on loopback. It trusts local clients.
+If one child exits, the supervisor stops the others.
 
 ## Prerequisites
 
@@ -18,20 +17,23 @@ stops).
 
 ```sh
 mkdir -p ./bin
-GOEXPERIMENT=simd go build -o ./bin/vibedb ./cmd/vibedb
-GOEXPERIMENT=simd go build -o ./bin/vibedb-shard ./cmd/vibedb-shard
+go build -o ./bin/vibedb ./cmd/vibedb
+go build -o ./bin/vibedb-shard ./cmd/vibedb-shard
 ```
 
-Use `GOEXPERIMENT=nosimd` for portable builds. `vibedb-shard serve-node`
-embeds its gateway, so `vibedb-gateway` is not required here.
+Keep both executables in the same directory. Each node includes a gateway.
 
 ## 2. Start the cluster
 
+Create an empty root in the first terminal. Write logs elsewhere and
+leave the shell open so you can reuse the path on restart.
+
 ```sh
+root=$(mktemp -d /tmp/vdb.XXXXXX)
 ./bin/vibedb cluster dev \
   --replicas 3 \
   --physical-nodes 3 \
-  --root /tmp/vibedb-dev \
+  --root "$root" \
   --pg-listen 127.0.0.1:7432
 ```
 
@@ -54,6 +56,8 @@ Override on first start with `--read-authority=false` or `--read-authority=true`
 
 ## 3. Write and read via `psql`
 
+In a second terminal, connect and run the SQL once.
+
 ```sh
 psql 'postgresql://local@127.0.0.1:7432/vibedb?sslmode=disable'
 ```
@@ -71,32 +75,29 @@ VALUES ('employee-0001', 'Ada', 'Platform', 1, true);
 SELECT id, name, team, score, active FROM employees WHERE id = 'employee-0001';
 ```
 
-A standalone RF3 SQL write is one durable statement; `RETURNING` and
-`BEGIN`…`COMMIT` blocks are supported with the limits in
-[PostgreSQL wire](../api/pgwire.md) (`TestPGXClusterEndpoint` in
-`integration/pgclient` drives both through `cluster dev`). To pre-create a table, pass
-`--table-schema <file>`; the root's `tables.vibejson` inventory retains it, so
-a restart does not need the flag again. The file holds one `CREATE TABLE`,
-optionally followed by named `CREATE INDEX` statements, and passes the same
-validator as cluster DDL: `DEFAULT`, `CHECK`, `UNIQUE` columns or constraints,
-foreign keys, `SERIAL`/identity/generated columns and composite primary keys
-are refused by name before anything is provisioned. Beyond online DDL it
-accepts a single-column `CREATE UNIQUE INDEX` without `USING`, `WHERE` or
-`INCLUDE`, which is stored as a unique global index that every write checks
-(`23505` on a duplicate). A root whose retained declaration the validator now
-refuses does not start; recreate it.
+The default wire format returns JSON values. With `psql -At` the row looks
+like this.
+
+```text
+"employee-0001"|"Ada"|"Platform"|1|true
+```
 
 ## 4. Stop and verify restart
 
-Exit `psql` (`\q`), stop the launcher with `Ctrl-C`, then restart:
+Exit `psql` with `\q`. Press Ctrl-C in the first terminal and wait for the
+supervisor to exit. Restart with the saved root and the same binaries.
 
 ```sh
-./bin/vibedb cluster dev --root /tmp/vibedb-dev
+./bin/vibedb cluster dev --replicas 3 --physical-nodes 3 \
+  --root "$root" --pg-listen 127.0.0.1:7432
 ```
 
-Reconnect with `psql` and run only the `SELECT`—the row must still be present.
-Keep `--replicas`, `--physical-nodes`, and the build identical on restart; add
-`--diagnostics-on-exit` if debugging a startup/shutdown failure.
+Wait for readiness, reconnect from the second terminal and repeat only
+the `SELECT`. Check that the same row comes back. For startup failures,
+add `--diagnostics-on-exit` and check the [troubleshooting guide](troubleshooting.md).
+
+To provision an empty table at startup, see [`--table-schema`](../reference/cli.md#cluster-dev).
+Use the [wire endpoint](../api/pgwire.md) to test application migrations.
 
 ## Root layout and limitations
 

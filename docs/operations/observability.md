@@ -2,8 +2,13 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Observability
 
-VibeDB exposes six observation surfaces. All counters are process-local and
-reset on restart; derive rates and alerting externally.
+Start with the individual node. Check liveness and readiness separately,
+then compare counters across the affected nodes. A restart resets process
+counters, so calculate rates per process before aggregating.
+
+For a slow statement, check active sessions and the slow query log. For a
+write that stopped progressing, inspect [stall reasons](#durable-request-stall-reasons)
+and [recovery](#transaction-recovery) before retrying.
 
 ## Observation surfaces
 
