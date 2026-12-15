@@ -176,8 +176,16 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   PostgreSQL rounds to the declared scale before checking the precision.
   For example, `99.994` fits `numeric(4,2)` and `99.995` rounds to 100 and
   fails. Precision ranges from 1 to 1000 and scale from −1000 to 1000.
-  These checks validate input only. Unsupported targets, including
-  user-defined domains and `jsonb`, raise `0A000`. The function uses a
+  Binary inputs include `bytea` with hex pairs or octal escapes. Bare `bit`
+  requires one bit. Use `bit(n)` for exactly n bits and `bit varying(n)`
+  or `varbit(n)` for up to n bits. Each hex digit in an `X`-prefixed value
+  counts as four bits. The catalog type `pg_catalog.bit` has no default
+  length limit.
+  Both `json` and `jsonb` check JSON syntax. For `jsonb`, numbers must
+  also fit `numeric`, and strings and keys must have paired Unicode
+  surrogates and no `\u0000` escapes.
+  These checks validate input only. Unsupported targets such as
+  user-defined domains raise `0A000`. The function uses a
   built-in list and never executes SQL supplied in `type_name`.
 - **Paths & JSON:** Dotted/bracket paths (`profile.name`, `items[0]`,
   `"$doc"`), `->`/`->>`, JSONB `?`/`?|`/`?&`/`jsonb_set`, `ARRAY[...]`/`ANY`/

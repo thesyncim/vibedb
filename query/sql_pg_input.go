@@ -40,15 +40,20 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 	// SQL aliases are recognized only without a schema. In particular,
 	// CHAR defaults to CHARACTER(1), while pg_catalog.char is a distinct
 	// internal type. Keep qualified names limited to known catalog entries.
-	if typ, qualified := strings.CutPrefix(target, "pg_catalog."); qualified {
+	typ, qualified := strings.CutPrefix(target, "pg_catalog.")
+	if qualified {
 		base, _, _ := strings.Cut(typ, "(")
 		switch strings.TrimRight(base, pgSpace) {
-		case "bool", "text", "varchar", "name", "uuid", "json", "int2vector",
+		case "bool", "text", "varchar", "name", "uuid", "json", "jsonb", "bytea", "bit", "varbit", "int2vector",
 			"int2", "int4", "int8", "bpchar", "numeric", "float4", "float8":
 			target = typ
 		default:
 			return false, unsupportedInputType{}
 		}
+	}
+	var check func() error
+	if cancel != nil {
+		check = func() error { return cancellationError(cancel) }
 	}
 	switch target {
 	case "bool", "boolean":
@@ -61,6 +66,13 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 	case "uuid":
 		var id [16]byte
 		return pginput.UUID(text, &id), nil
+	case "bytea":
+		return pginput.Bytea(text, check)
+	case "jsonb":
+		if !vibejson.Valid(byteview.Bytes(text)) {
+			return false, nil
+		}
+		return pginput.JSONBScalars(text, check)
 	case "json":
 		return vibejson.Valid(byteview.Bytes(text)), nil
 	case "int2vector":
@@ -73,10 +85,6 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 		case "int8", "bigint":
 			bits = 64
 		}
-		var check func() error
-		if cancel != nil {
-			check = func() error { return cancellationError(cancel) }
-		}
 		_, err := pginput.Integer(text, bits, check)
 		if err == pginput.ErrIntegerSyntax || err == pginput.ErrIntegerRange {
 			return false, nil
@@ -86,14 +94,23 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 	// PostgreSQL permits excess trailing spaces beyond the character limit.
 	// Count Unicode characters, not the byte length of the UTF-8 input.
 	base, mod, hasMod := strings.Cut(target, "(")
-	switch strings.TrimRight(base, pgSpace) {
+	base = strings.TrimRight(base, pgSpace)
+	switch base {
 	case "numeric", "decimal", "dec", "float4", "float8", "float", "real", "double precision":
-		var check func() error
-		if cancel != nil {
-			check = func() error { return cancellationError(cancel) }
+		return validNumberInput(text, base, mod, hasMod, check)
+	case "bit", "bit varying", "varbit", "char", "character", "varchar", "character varying", "bpchar":
+		bitString := base == "bit" || base == "varbit" || base == "bit varying"
+		limit := 10 * 1024 * 1024
+		if bitString {
+			limit *= 8
+			if !hasMod {
+				width := 0
+				if base == "bit" && !qualified {
+					width = 1
+				}
+				return pginput.BitString(text, width, base != "bit", check)
+			}
 		}
-		return validNumberInput(text, strings.TrimRight(base, pgSpace), mod, hasMod, check)
-	case "char", "character", "varchar", "character varying", "bpchar":
 		if !hasMod || !strings.HasSuffix(mod, ")") {
 			return false, unsupportedInputType{}
 		}
@@ -104,12 +121,15 @@ func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
 				return false, unsupportedInputType{}
 			}
 			width = width*10 + int(mod[i]-'0')
-			if width > 10*1024*1024 { // PostgreSQL MaxAttrSize
+			if width > limit {
 				return false, unsupportedInputType{}
 			}
 		}
 		if width == 0 {
 			return false, unsupportedInputType{}
+		}
+		if bitString {
+			return pginput.BitString(text, width, base != "bit", check)
 		}
 		return utf8.RuneCountInString(strings.TrimRight(text, " ")) <= width, nil
 	}

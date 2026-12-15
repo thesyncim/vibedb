@@ -1,0 +1,76 @@
+package pginput
+
+import "strings"
+
+// JSONBScalars checks the additional restrictions imposed by PostgreSQL
+// jsonb on an already syntactically valid JSON document in a UTF-8 database.
+// Inspect string escapes without unescaping keys or allocating a parse tree.
+func JSONBScalars(s string, check func() error) (bool, error) {
+	quoted := false
+	for i, checkpoint := 0, 0; i < len(s); {
+		if check != nil && i >= checkpoint {
+			if err := check(); err != nil {
+				return false, err
+			}
+			checkpoint = i + 4096
+		}
+		c := s[i]
+		i++
+		switch {
+		case c == '"':
+			quoted = !quoted
+		case quoted && c == '\\':
+			if i == len(s) {
+				return false, nil
+			}
+			if s[i] != 'u' {
+				i++
+				continue
+			}
+			value := unicodeEscape(s[i:])
+			if value <= 0 || value >= 0xdc00 && value <= 0xdfff {
+				return false, nil
+			}
+			i += 5
+			if value >= 0xd800 && value <= 0xdbff {
+				if !strings.HasPrefix(s[i:], `\u`) {
+					return false, nil
+				}
+				low := unicodeEscape(s[i+1:])
+				if low < 0xdc00 || low > 0xdfff {
+					return false, nil
+				}
+				i += 6
+			}
+		case !quoted && (c == '-' || c-'0' <= 9):
+			start := i - 1
+			for i < len(s) && (s[i]-'0' <= 9 || s[i] == '.' || s[i] == '-' || s[i] == '+' || s[i] == 'E' || s[i] == 'e') {
+				if check != nil && i%4096 == 0 {
+					if err := check(); err != nil {
+						return false, err
+					}
+				}
+				i++
+			}
+			if ok, err := Numeric(s[start:i], 0, 0, check); !ok || err != nil {
+				return false, err
+			}
+		}
+	}
+	return true, nil
+}
+
+func unicodeEscape(s string) int {
+	if len(s) < 5 {
+		return -1
+	}
+	n := 0
+	for i := 1; i <= 4; i++ {
+		d := hexValue[s[i]]
+		if d == 0 {
+			return -1
+		}
+		n = n*16 + int(d-1)
+	}
+	return n
+}

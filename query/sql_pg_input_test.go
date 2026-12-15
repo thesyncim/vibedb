@@ -15,6 +15,10 @@ func BenchmarkPGInputValidation(b *testing.B) {
 		{"roundOverflow", "pg_input_is_valid", "99.995", "numeric(4,2)", false},
 		{"radix", "pg_input_is_valid", "0x184ac", "numeric(2,-3)", false},
 		{"float", "pg_input_is_valid", "1e4000", "float8", false},
+		{"bytea", "pg_input_is_valid", `\x00 FF a1 2b`, "bytea", true},
+		{"varbit", "pg_input_is_valid", "XfF", "varbit(8)", true},
+		{"jsonb", "pg_input_is_valid", `{"value":[1.25,2e40,"\ud800\udc00"]}`, "jsonb", true},
+		{"jsonbOverflow", "pg_input_is_valid", `{"value":1e131072}`, "jsonb", false},
 		{"json", "pg_input_is_valid", `{"value":1}`, "json", true},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
@@ -86,6 +90,39 @@ func TestPGNumericTypeModifiers(t *testing.T) {
 	}
 	for _, target := range []string{"numeric()", "numeric(0)", "numeric(1001)", "numeric(3,1001)", "numeric(2,-1001)", "numeric(3,4,5)", "numeric(2,)", "numeric(4,2) junk", "float(0)", "float(54)", "float(4,2)", "float4(1)", "pg_catalog.real", "pg_catalog.decimal"} {
 		if _, err := pgInputIsValid("10", target, nil); err == nil {
+			t.Errorf("%s: accepted invalid type", target)
+		}
+	}
+}
+
+func TestPGBinaryInputValidation(t *testing.T) {
+	for _, tc := range []struct {
+		target, text string
+		valid        bool
+	}{
+		{"bytea", `\x`, true}, {"pg_catalog.bytea", `\x00 1A ff`, true},
+		{"bytea", `\x0 1`, false}, {"bytea", `\xF`, false}, {"bytea", `\xfg`, false},
+		{"bytea", `text\\\000\377`, true}, {"bytea", `\400`, false}, {"bytea", `\078`, false},
+		{"bytea", `\`, false}, {"bytea", `\Xff`, false}, {"bytea", `\001\xAB`, false},
+		{"bit", "B1", true}, {"bit", "11", false}, {"pg_catalog.bit", "11", true},
+		{"bit(4)", "xF", true}, {"bit(4)", "001", false}, {"bit varying(4)", "001", true},
+		{"varbit(4)", "X10", false}, {"pg_catalog.varbit(8)", "Xf0", true},
+		{"varbit", "b", true}, {"varbit", "0x01", false}, {"varbit", "10 ", false},
+		{"bit varying(83886080)", "B11", true}, {"bit(1)", "2", false},
+		{"jsonb", `{"value":}`, false}, {"jsonb", `{"key":[0,1e400,1e-16383]}`, true},
+		{"jsonb", `[1e-16384]`, false}, {"pg_catalog.jsonb", `1e131072`, false},
+		{"jsonb", `{"1e131072":"1e-16384"}`, true}, {"jsonb", `"\\u0000"`, true},
+		{"json", `"\u0000"`, true}, {"jsonb", `"\u0000"`, false},
+		{"jsonb", `{"\ud800":1}`, false}, {"jsonb", `"\udc00"`, false},
+		{"jsonb", `"\ud800\ud800"`, false}, {"jsonb", `"\ud800\uDC00"`, true},
+	} {
+		got, err := pgInputIsValid(tc.text, tc.target, nil)
+		if err != nil || got != tc.valid {
+			t.Errorf("%s %q: %v %v", tc.target, tc.text, got, err)
+		}
+	}
+	for _, target := range []string{"bit(0)", "varbit(83886081)", "bit varying()", "bit(2,1)", "bytea(1)", "jsonb(1)", "pg_catalog.bit varying"} {
+		if _, err := pgInputIsValid("0", target, nil); err == nil {
 			t.Errorf("%s: accepted invalid type", target)
 		}
 	}

@@ -299,3 +299,27 @@ func TestPGNumericInputWire(t *testing.T) {
 		t.Fatalf("bound rows %q", rows)
 	}
 }
+
+func TestPGBinaryInputWire(t *testing.T) {
+	c := connect(t)
+	msg := c.query(`SELECT pg_input_is_valid('xF','bit(4)'), pg_input_is_valid('01','bit'),
+ pg_catalog.pg_input_is_valid('01','pg_catalog.bit'), pg_input_is_valid('Xff','varbit(7)'),
+ pg_input_is_valid('{"x":1e131072}', 'jsonb'), pg_input_is_valid('{"x":1e131072}', 'json')`)
+	rows := rowsOf(t, msg)
+	if len(rows) != 1 || len(rows[0]) != 6 {
+		t.Fatalf("rows %q", rows)
+	}
+	for i, want := range []string{"t", "f", "t", "f", "f", "t"} {
+		if string(rows[0][i]) != want {
+			t.Fatalf("rows %q", rows)
+		}
+	}
+	for _, tc := range []struct{ value, target, want string }{
+		{`\x00 FF`, "bytea", "t"}, {`\x0`, "bytea", "f"}, {`"\u0000"`, "jsonb", "f"}, {`"\ud800\udfff"`, "jsonb", "t"},
+	} {
+		rows := rowsOf(t, extendedSQL(c, "SELECT pg_input_is_valid($1,$2)", [][]byte{[]byte(tc.value), []byte(tc.target)}))
+		if len(rows) != 1 || len(rows[0]) != 1 || string(rows[0][0]) != tc.want {
+			t.Fatalf("%+v rows %q", tc, rows)
+		}
+	}
+}
