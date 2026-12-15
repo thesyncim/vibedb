@@ -11,7 +11,10 @@ import (
 type AnalysisScratch struct {
 	// BulkPages trades additional page storage for fewer remote requests.
 	// Enable only when every shard understands ReadBulkEdges.
-	BulkPages     bool
+	BulkPages bool
+	// ScanPages uses 16 larger slots instead of 64 bulk slots for dense
+	// graphs. It takes precedence over BulkPages. Upgrade all peers first.
+	ScanPages     bool
 	bulkNeighbors []NodeID
 	work          []byte
 	fixed         bool
@@ -28,16 +31,31 @@ type AnalysisScratch struct {
 // This is optional. Sequential algorithms such as global PageRank use only
 // one slot, so a warm-up call uses less memory for those workloads.
 func (s *AnalysisScratch) ReservePages() {
-	words := expansionPage
-	if s.BulkPages {
-		words = bulkPage
-	}
-	for i := range s.pages {
+	q := Expansion{Operation: s.edgeOperation()}
+	words := q.pageWords()
+	for i := range s.pageSlots() {
 		p := &s.pages[i].page
 		if cap(p.IDs) < words+blockRows {
 			p.IDs = make([]NodeID, 0, words+blockRows)
 		}
 	}
+}
+
+func (s *AnalysisScratch) edgeOperation() ReadOperation {
+	if s.ScanPages {
+		return ReadScanEdges
+	}
+	if s.BulkPages {
+		return ReadBulkEdges
+	}
+	return readEdges
+}
+
+func (s *AnalysisScratch) pageSlots() []analysisPage {
+	if s.ScanPages {
+		return s.pages[:len(s.pages)*bulkPage/scanPage]
+	}
+	return s.pages[:]
 }
 
 // ReleasePages drops cached page buffers without discarding the worker's
@@ -69,7 +87,7 @@ type analysisPage struct {
 	first      NodeID
 	rows       int
 	skip, next uint64
-	ends       [blockRows + 1]uint16
+	ends       [blockRows + 1]uint32
 	page       ExpansionPage
 }
 
@@ -117,9 +135,7 @@ func (d *DistributedTraversal) begin(ctx context.Context, s *AnalysisScratch, di
 		s.pages[i].rows = 0
 	}
 	s.query = Expansion{Direction: dir, Filter: f, Details: details}
-	if s.BulkPages {
-		s.query.Operation = ReadBulkEdges
-	}
+	s.query.Operation = s.edgeOperation()
 	stride := 1
 	if details {
 		stride = 4
@@ -169,10 +185,11 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 		// An odd step visits every slot before wrapping on a power-of-two cache.
 		home += NodeID(skip*uint64(r.stride)/uint64(pageWords)) * 17
 	}
-	p := &r.s.pages[home%NodeID(len(r.s.pages))]
+	slots := r.s.pageSlots()
+	p := &slots[home%NodeID(len(slots))]
 	startAtSource := r.access == sequentialPages
 	for probe := range probes {
-		slot := &r.s.pages[(home+probe)%NodeID(len(r.s.pages))]
+		slot := &slots[(home+probe)%NodeID(len(slots))]
 		if slot.rows == 0 {
 			p = slot
 			break
@@ -225,7 +242,7 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 			if ids[i] == InvalidNodeID {
 				i++
 				p.rows++
-				p.ends[p.rows] = uint16(i)
+				p.ends[p.rows] = uint32(i)
 			} else {
 				if ids[i] >= r.d.count || i+r.stride > len(ids) {
 					return nil, 0, ErrExpansion
@@ -246,14 +263,14 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 				return nil, 0, ErrExpansion
 			}
 			if p.rows == 0 && first == u {
-				p.rows, p.ends[1], p.next = 1, uint16(len(ids)+1), next
+				p.rows, p.ends[1], p.next = 1, uint32(len(ids)+1), next
 				return ids, next, nil
 			}
 		}
 		// When several complete rows fill a bulk page, use the largest
 		// power-of-two block that fits them. This avoids refetching a
 		// split block on out-of-order heap pops. Ignore isolated hubs.
-		if pageWords == bulkPage && r.bulkWidth == 0 && n == blockRows && p.rows > 1 && p.rows < int(n) && (r.access == weightedPages || r.access == randomPages) {
+		if pageWords >= bulkPage && r.bulkWidth == 0 && n == blockRows && p.rows > 1 && p.rows < int(n) && (r.access == weightedPages || r.access == randomPages) {
 			r.bulkWidth = blockRows
 			for r.bulkWidth > NodeID(p.rows) {
 				r.bulkWidth /= 2

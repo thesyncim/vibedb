@@ -5,6 +5,9 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"unsafe"
+
+	"github.com/pierrec/lz4/v4"
 )
 
 // TraversalClient serializes page requests on a dedicated, authenticated
@@ -38,14 +41,46 @@ const (
 	missingView    = 0xfffffffe
 )
 
+// nodeBytes aliases pointer-free uint32 IDs for the duration of a copy
+// or block codec call. The wire order is always little endian.
+func nodeBytes(ids []NodeID) []byte {
+	return unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(ids))), len(ids)*4)
+}
+
+const compressedIDs uint32 = 1 << 31
+
+// Scan responses may set the high bit of the count and prefix the block
+// with its encoded byte length. Never transmit a larger frame than raw.
+func writeScan(w io.Writer, b []byte, ids []NodeID, c *lz4.Compressor) error {
+	if len(ids) >= 256 && binary.NativeEndian.Uint16([]byte{1, 0}) == 1 {
+		src := nodeBytes(ids)
+		n, err := c.CompressBlock(src, b[responseHeader+4:])
+		if err == nil && n > 0 && n+4 < len(src) {
+			binary.LittleEndian.PutUint32(b, traversalMagic)
+			binary.LittleEndian.PutUint32(b[4:], compressedIDs|uint32(len(ids)))
+			binary.LittleEndian.PutUint32(b[responseHeader:], uint32(n))
+			return writeFrame(w, b[:responseHeader+4+n])
+		}
+	}
+	return writeIDs(w, b, responseHeader, ids)
+}
+
 func writeIDs(w io.Writer, buf []byte, header int, ids []NodeID) error {
 	binary.LittleEndian.PutUint32(buf, traversalMagic)
 	binary.LittleEndian.PutUint32(buf[4:], uint32(len(ids)))
-	for i, id := range ids {
-		binary.LittleEndian.PutUint32(buf[header+i*4:], uint32(id))
+	if binary.NativeEndian.Uint16([]byte{1, 0}) == 1 {
+		copy(buf[header:], nodeBytes(ids))
+	} else {
+		for i, id := range ids {
+			binary.LittleEndian.PutUint32(buf[header+i*4:], uint32(id))
+		}
 	}
-	n := header + len(ids)*4
-	count, err := w.Write(buf[:n])
+	return writeFrame(w, buf[:header+len(ids)*4])
+}
+
+func writeFrame(w io.Writer, buf []byte) error {
+	n := len(buf)
+	count, err := w.Write(buf)
 	if err == nil && count != n {
 		return io.ErrShortWrite
 	}
@@ -69,6 +104,38 @@ func readIDs(r io.Reader, buf []byte, header int, dst []NodeID, maxIDs int) ([]N
 	if n == staleRange && header == responseHeader {
 		return dst, ErrTraversalRange
 	}
+	if n&compressedIDs != 0 && header == responseHeader && maxIDs > bulkPage+expansionBatch {
+		n &^= compressedIDs
+		if n < 2 || n > uint32(maxIDs) {
+			return dst, ErrExpansion
+		}
+		if got < header+4 {
+			if _, err := io.ReadFull(r, buf[got:header+4]); err != nil {
+				return dst, err
+			}
+			got = header + 4
+		}
+		size := binary.LittleEndian.Uint32(buf[header:])
+		if size == 0 || size >= n*4-4 {
+			return dst, ErrExpansion
+		}
+		end := header + 4 + int(size)
+		if got > end {
+			return dst, ErrExpansion
+		}
+		if _, err := io.ReadFull(r, buf[got:end]); err != nil {
+			return dst, err
+		}
+		dst = slices.Grow(dst[:0], int(n))[:n]
+		body := nodeBytes(dst)
+		if decoded, err := lz4.UncompressBlock(buf[header+4:end], body); err != nil || decoded != len(body) {
+			return dst, ErrExpansion
+		}
+		if binary.NativeEndian.Uint16([]byte{1, 0}) != 1 {
+			decodeIDs(dst, body)
+		}
+		return dst, nil
+	}
 	if n > uint32(maxIDs) {
 		return dst, ErrExpansion
 	}
@@ -80,15 +147,23 @@ func readIDs(r io.Reader, buf []byte, header int, dst []NodeID, maxIDs int) ([]N
 		return dst, err
 	}
 	dst = slices.Grow(dst[:0], int(n))[:n]
-	for i := range dst {
-		dst[i] = NodeID(binary.LittleEndian.Uint32(body[i*4:]))
+	if binary.NativeEndian.Uint16([]byte{1, 0}) == 1 {
+		copy(nodeBytes(dst), body)
+	} else {
+		decodeIDs(dst, body)
 	}
 	return dst, nil
 }
 
+func decodeIDs(dst []NodeID, body []byte) {
+	for i := range dst {
+		dst[i] = NodeID(binary.LittleEndian.Uint32(body[i*4:]))
+	}
+}
+
 // Expand implements Expander. No buffer is shared with the caller after return.
 func (c *TraversalClient) Expand(q *Expansion, p *ExpansionPage) error {
-	if q.Operation > ReadBulkEdges || len(q.Sources) == 0 || len(q.Sources) > expansionBatch {
+	if q.Operation > ReadScanEdges || len(q.Sources) == 0 || len(q.Sources) > expansionBatch {
 		return ErrExpansion
 	}
 	c.mu.Lock()
@@ -97,9 +172,10 @@ func (c *TraversalClient) Expand(q *Expansion, p *ExpansionPage) error {
 		return c.failed
 	}
 	b := c.buf[:]
-	if q.Operation == ReadBulkEdges {
-		if c.bulk == nil {
-			c.bulk = make([]byte, responseHeader+4*(bulkPage+expansionBatch))
+	if q.pageWords() > expansionPage {
+		size := responseHeader + 4*(q.pageWords()+expansionBatch)
+		if len(c.bulk) < size {
+			c.bulk = make([]byte, size)
 		}
 		b = c.bulk
 	}
@@ -144,6 +220,7 @@ func (s *TraversalShard) ServeTraversal(stream io.ReadWriter) error {
 
 func serveTraversal(s Expander, stream io.ReadWriter) error {
 	b := make([]byte, responseHeader+4*(expansionPage+expansionBatch))
+	var compressor *lz4.Compressor
 	var reader io.Reader = stream
 	var writer io.Writer = stream
 	q := Expansion{Sources: make([]NodeID, 0, expansionBatch)}
@@ -157,14 +234,14 @@ func serveTraversal(s Expander, stream io.ReadWriter) error {
 		}
 		q.Details = b[37]&4 != 0
 		q.Operation = ReadOperation(b[37] >> 3)
-		if q.Operation > ReadBulkEdges {
+		if q.Operation > ReadScanEdges {
 			return ErrExpansion
 		}
-		if q.Operation == ReadBulkEdges && len(b) < responseHeader+4*(bulkPage+expansionBatch) {
-			large := make([]byte, responseHeader+4*(bulkPage+expansionBatch))
+		if size := responseHeader + 4*(q.pageWords()+expansionBatch); len(b) < size {
+			large := make([]byte, size)
 			copy(large, b[:requestHeader])
 			b = large
-			p.IDs = make([]NodeID, 0, bulkPage+expansionBatch)
+			p.IDs = make([]NodeID, 0, q.pageWords()+expansionBatch)
 		}
 		q.Range = TraversalRange{le.Uint64(b[8:]), NodeID(le.Uint32(b[16:])), NodeID(le.Uint32(b[20:]))}
 		q.Skip = le.Uint64(b[24:])
@@ -189,7 +266,15 @@ func serveTraversal(s Expander, stream io.ReadWriter) error {
 			return err
 		}
 		le.PutUint64(b[8:], p.Next)
-		if err := writeIDs(writer, b, responseHeader, p.IDs); err != nil {
+		if q.Operation == ReadScanEdges {
+			if compressor == nil {
+				compressor = new(lz4.Compressor)
+			}
+			err = writeScan(writer, b, p.IDs, compressor)
+		} else {
+			err = writeIDs(writer, b, responseHeader, p.IDs)
+		}
+		if err != nil {
 			return err
 		}
 	}

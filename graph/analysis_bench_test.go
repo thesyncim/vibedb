@@ -42,10 +42,10 @@ func BenchmarkGraphAnalysis(b *testing.B) { benchmarkGraphSize(b, 2048) }
 func BenchmarkLargeGraphAnalysis(b *testing.B) { benchmarkGraphSize(b, 65540) }
 
 func benchmarkGraphSize(b *testing.B, nodes int) {
-	for _, mode := range []string{"direct", "tcp", "tcpFile", "tcpDiskShard", "tcpDiskBulk"} {
+	for _, mode := range []string{"direct", "tcp", "tcpFile", "tcpDiskShard", "tcpDiskBulk", "tcpDiskScan"} {
 		b.Run(mode, func(b *testing.B) {
 			v, d := mappedGraph(b, nodes)
-			if mode == "tcpDiskShard" || mode == "tcpDiskBulk" {
+			if mode == "tcpDiskShard" || mode == "tcpDiskBulk" || mode == "tcpDiskScan" {
 				d = diskRoutes(b, v)
 			}
 			if mode != "direct" {
@@ -61,10 +61,11 @@ func benchmarkGraphSize(b *testing.B, nodes int) {
 			for _, op := range analysisCases {
 				b.Run(op, func(b *testing.B) {
 					w := &FileWorkspace{Nodes: make([]NodeID, 0, v.NodeCount()), Offsets: make([]uint32, 0, v.NodeCount()+1)}
-					if mode == "tcpFile" || mode == "tcpDiskShard" || mode == "tcpDiskBulk" {
+					if mode == "tcpFile" || mode == "tcpDiskShard" || mode == "tcpDiskBulk" || mode == "tcpDiskScan" {
 						w = fileWork(b, v.NodeCount())
 					}
 					w.Analysis.BulkPages = mode == "tcpDiskBulk"
+					w.Analysis.ScanPages = mode == "tcpDiskScan"
 					run := analysisCase(b, d, op, w)
 					run()
 					requests = 0

@@ -5,6 +5,11 @@ cd "$(dirname "$0")/../.."
 nodes=${VIBEDB_CLUSTER_NODES:-65536}
 memory=${GRAPH_MEMORY:-128m}
 image=${GRAPH_BENCH_IMAGE:-busybox:1.37}
+mode=${GRAPH_PAGE_MODE:-scan}
+if [[ "$mode" != scan && "$mode" != bulk ]]; then
+    echo "Expected GRAPH_PAGE_MODE=scan or bulk." >&2
+    exit 1
+fi
 if ! [[ "$nodes" =~ ^[1-9][0-9]{0,9}$ ]] || (( nodes < 4096 || nodes > 2147483647 || nodes % 2048 )); then
     echo "Expected a multiple of 2048 in [4096, 2147483647]." >&2
     exit 1
@@ -49,7 +54,7 @@ for i in 0 1 2 3; do
         sleep 2
     done
 done
-docker run --rm "${args[@]}" --env VIBEDB_CLUSTER_CLIENT=1 "$image" \
+docker run --rm "${args[@]}" --env VIBEDB_CLUSTER_CLIENT=1 --env GRAPH_PAGE_MODE="$mode" "$image" \
     -test.run '^$' -test.bench '^BenchmarkGraphCluster$' -test.benchtime=1x -test.benchmem -test.v -test.timeout=60m
 for id in "${containers[@]}"; do
     status=$(docker wait "$id")
