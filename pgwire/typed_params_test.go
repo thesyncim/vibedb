@@ -471,6 +471,7 @@ func TestTypedParametersTextVariants(t *testing.T) {
 		{name: "timestamptz pgx space Z", oid: oidTimestamptz, raw: "2026-05-01 14:30:15.500000Z", want: "2026-05-01T14:30:15.5Z"},
 		{name: "uuid lowercase", oid: oidUUID, raw: "550e8400-e29b-41d4-a716-446655440000", want: "550e8400-e29b-41d4-a716-446655440000"},
 		{name: "uuid compact", oid: oidUUID, raw: "550E8400E29B41D4A716446655440000", want: "550e8400-e29b-41d4-a716-446655440000"},
+		{name: "uuid optional group separators", oid: oidUUID, raw: "550e-8400e29b-41d4-a716-4466-5544-0000", want: "550e8400-e29b-41d4-a716-446655440000"},
 		{name: "uuid braced whitespace", oid: oidUUID, raw: "  {550e8400-e29b-41d4-a716-446655440000}  ", want: "550e8400-e29b-41d4-a716-446655440000"},
 		{name: "bytea empty hex", oid: oidBytea, raw: `\x`, want: `\x`},
 		{name: "bytea canonical hex", oid: oidBytea, raw: `\xdeadbeef`, want: `\xdeadbeef`},
@@ -730,4 +731,15 @@ func FuzzBindTypedParameters(f *testing.F) {
 			t.Fatalf("oid=%d fmt=%d produced unexpected value type %T", oid, format, val)
 		}
 	})
+}
+
+func BenchmarkPostgresUUIDInput(b *testing.B) {
+	raw := []byte("{550e8400-e29b-41d4-a716-446655440000}")
+	var dst [16]byte
+	b.ReportAllocs()
+	for b.Loop() {
+		if !parsePGUUIDText(raw, &dst) {
+			b.Fatal("invalid UUID")
+		}
+	}
 }

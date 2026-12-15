@@ -248,3 +248,31 @@ func TestPostgreSQLIntegerConstantsWire(t *testing.T) {
 		t.Fatalf("VALUES rows=%q", rows)
 	}
 }
+
+func TestPGInputIsValidWire(t *testing.T) {
+	c := connect(t)
+	msg := c.query(`SELECT pg_input_is_valid('50000','int2'), pg_catalog.pg_input_is_valid('0X_FFFF','bigint'), pg_input_is_valid(NULL,'bool'), pg_input_is_valid('foo',NULL)`)
+	if has(msg, msgErrorResponse) {
+		t.Fatalf("validation failed: %s", tags(msg))
+	}
+	desc := decodeRowDescription(t, find(t, msg, msgRowDescription).body)
+	for _, column := range desc {
+		if column.name != "pg_input_is_valid" || column.oid != oidBool {
+			t.Fatalf("metadata %+v", desc)
+		}
+	}
+	rows := rowsOf(t, msg)
+	if len(rows) != 1 || len(rows[0]) != 4 || string(rows[0][0]) != "f" || string(rows[0][1]) != "t" || rows[0][2] != nil || rows[0][3] != nil {
+		t.Fatalf("rows %q", rows)
+	}
+	bound := extendedSQL(c, `SELECT pg_input_is_valid($1,$2)`, [][]byte{[]byte("-32768"), []byte("SMALLINT")})
+	rows = rowsOf(t, bound)
+	if len(rows) != 1 || string(rows[0][0]) != "t" {
+		t.Fatalf("bound rows %q", rows)
+	}
+	expectError(t, c.query("SELECT pg_input_is_valid('1','my_domain')"), sqlstateFeatureNotSupported)
+	rows = rowsOf(t, c.query("SELECT id FROM users WHERE pg_input_is_valid('true', 'bool') AND id = 1"))
+	if len(rows) != 1 || string(rows[0][0]) != "1" {
+		t.Fatalf("predicate rows %q", rows)
+	}
+}

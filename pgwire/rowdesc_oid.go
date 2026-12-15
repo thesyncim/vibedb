@@ -1846,7 +1846,7 @@ func builtinTextArgument(name string, arg, argc int) bool {
 	switch name {
 	case "upper", "lower", "initcap", "length", "char_length", "character_length",
 		"octet_length", "md5", "ascii", "reverse", "ltrim", "rtrim", "trim", "btrim",
-		"starts_with", "strpos", "translate", "replace", "string_to_array",
+		"pg_input_is_valid", "starts_with", "strpos", "translate", "replace", "string_to_array",
 		"regexp_like", "regexp_count", "regexp_substr", "regexp_replace",
 		"regexp_match", "regexp_matches", "regexp_split_to_array",
 		"unaccent", "similarity", "word_similarity", "strict_word_similarity",

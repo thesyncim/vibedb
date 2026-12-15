@@ -165,6 +165,15 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   Parsing checks the signed 16-, 32- or 64-bit range. Invalid syntax reports
   `22P02` and overflow reports `22003`. Subsequent arithmetic and result
   metadata use VibeDB's exact numeric type. The width applies only to input.
+- Use `pg_input_is_valid(value, type_name)` to check text before conversion.
+  For example, `SELECT pg_input_is_valid('50000', 'int2')` returns false.
+  A SQL null in either argument returns null. Supported targets include
+  `bool`, the integer types above, `int2vector`, `text`, `name`, `varchar`,
+  `char(n)`, `varchar(n)`, `json` and `uuid`. Bare `char` means `char(1)`.
+  Character limits count Unicode
+  characters and allow extra trailing spaces. Unsupported targets, including
+  user-defined domains and `jsonb`, raise `0A000`. The function uses a
+  built-in list and never executes SQL supplied in `type_name`.
 - **Paths & JSON:** Dotted/bracket paths (`profile.name`, `items[0]`,
   `"$doc"`), `->`/`->>`, JSONB `?`/`?|`/`?&`/`jsonb_set`, `ARRAY[...]`/`ANY`/
   `ALL` (over a placeholder, a literal, a path, or a computed array such as

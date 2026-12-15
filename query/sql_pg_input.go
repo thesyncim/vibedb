@@ -1,0 +1,150 @@
+package query
+
+import (
+	"strings"
+	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+type unsupportedInputType struct{}
+
+func (unsupportedInputType) Error() string {
+	return "pg_input_is_valid does not support this target type"
+}
+func (unsupportedInputType) SQLState() string { return "0A000" }
+
+const pgSpace = " \t\r\n\v\f"
+
+// pgInputIsValid uses a closed built-in type list. An unavailable type is an
+// error, distinct from a supported input function rejecting a value.
+func pgInputIsValid(text, target string, cancel *CancelFlag) (bool, error) {
+	if err := cancellationError(cancel); err != nil {
+		return false, err
+	}
+	target = strings.Trim(target, pgSpace)
+	var name [64]byte
+	if len(target) > len(name) {
+		return false, unsupportedInputType{}
+	}
+	for i := 0; i < len(target); i++ {
+		c := target[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		name[i] = c
+	}
+	target = byteview.String(name[:len(target)])
+	// SQL aliases are recognized only without a schema. In particular,
+	// CHAR defaults to CHARACTER(1), while pg_catalog.char is a distinct
+	// internal type. Keep qualified names limited to known catalog entries.
+	if typ, qualified := strings.CutPrefix(target, "pg_catalog."); qualified {
+		base, _, _ := strings.Cut(typ, "(")
+		switch strings.TrimRight(base, pgSpace) {
+		case "bool", "text", "varchar", "name", "uuid", "json", "int2vector",
+			"int2", "int4", "int8", "bpchar":
+			target = typ
+		default:
+			return false, unsupportedInputType{}
+		}
+	}
+	switch target {
+	case "bool", "boolean":
+		_, ok := pginput.Boolean(text)
+		return ok, nil
+	case "char", "character":
+		return utf8.RuneCountInString(strings.TrimRight(text, " ")) <= 1, nil
+	case "text", "varchar", "character varying", "name", "bpchar":
+		return true, nil
+	case "uuid":
+		var id [16]byte
+		return pginput.UUID(text, &id), nil
+	case "json":
+		return vibejson.Valid(byteview.Bytes(text)), nil
+	case "int2vector":
+		return validInt2Vector(text, cancel)
+	case "int2", "smallint", "int4", "int", "integer", "int8", "bigint":
+		bits := 32
+		switch target {
+		case "int2", "smallint":
+			bits = 16
+		case "int8", "bigint":
+			bits = 64
+		}
+		var check func() error
+		if cancel != nil {
+			check = func() error { return cancellationError(cancel) }
+		}
+		_, err := pginput.Integer(text, bits, check)
+		if err == pginput.ErrIntegerSyntax || err == pginput.ErrIntegerRange {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	// PostgreSQL permits excess trailing spaces beyond the character limit.
+	// Count Unicode characters, not the byte length of the UTF-8 input.
+	base, mod, hasMod := strings.Cut(target, "(")
+	switch strings.TrimRight(base, pgSpace) {
+	case "char", "character", "varchar", "character varying", "bpchar":
+		if !hasMod || !strings.HasSuffix(mod, ")") {
+			return false, unsupportedInputType{}
+		}
+		mod = strings.Trim(mod[:len(mod)-1], pgSpace)
+		width := 0
+		for i := 0; i < len(mod); i++ {
+			if mod[i] < '0' || mod[i] > '9' {
+				return false, unsupportedInputType{}
+			}
+			width = width*10 + int(mod[i]-'0')
+			if width > 10*1024*1024 { // PostgreSQL MaxAttrSize
+				return false, unsupportedInputType{}
+			}
+		}
+		if width == 0 {
+			return false, unsupportedInputType{}
+		}
+		return utf8.RuneCountInString(strings.TrimRight(text, " ")) <= width, nil
+	}
+	return false, unsupportedInputType{}
+}
+
+// Unlike int2, int2vector takes only signed decimal elements. A separator
+// starts with a literal space, then can contain further SQL whitespace.
+func validInt2Vector(text string, cancel *CancelFlag) (bool, error) {
+	for i := 0; i < len(text); {
+		for i < len(text) && strings.IndexByte(pgSpace, text[i]) >= 0 {
+			if err := cancellationCheckpoint(cancel, i); err != nil {
+				return false, err
+			}
+			i++
+		}
+		if i == len(text) {
+			break
+		}
+		limit := 32767
+		if text[i] == '-' || text[i] == '+' {
+			if text[i] == '-' {
+				limit++
+			}
+			i++
+		}
+		start := i
+		n := 0
+		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
+			if err := cancellationCheckpoint(cancel, i); err != nil {
+				return false, err
+			}
+			n = n*10 + int(text[i]-'0')
+			if n > limit {
+				return false, nil
+			}
+			i++
+		}
+		if i == start || i < len(text) && text[i] != ' ' {
+			return false, nil
+		}
+	}
+	return true, nil
+}
