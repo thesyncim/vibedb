@@ -15,6 +15,10 @@ func BenchmarkPGInputValidation(b *testing.B) {
 		{"roundOverflow", "pg_input_is_valid", "99.995", "numeric(4,2)", false},
 		{"radix", "pg_input_is_valid", "0x184ac", "numeric(2,-3)", false},
 		{"float", "pg_input_is_valid", "1e4000", "float8", false},
+		{"inet4", "pg_input_is_valid", "192.0.2.10/24", "inet", true},
+		{"inet6", "pg_input_is_valid", "2001:db8:0:1::1/64", "inet", true},
+		{"cidr", "pg_input_is_valid", "2001:db8::/32", "pg_catalog.cidr", true},
+		{"cidrHost", "pg_input_is_valid", "192.0.2.4/24", "cidr", false},
 		{"bytea", "pg_input_is_valid", `\x00 FF a1 2b`, "bytea", true},
 		{"varbit", "pg_input_is_valid", "XfF", "varbit(8)", true},
 		{"jsonb", "pg_input_is_valid", `{"value":[1.25,2e40,"\ud800\udc00"]}`, "jsonb", true},
@@ -41,6 +45,8 @@ func TestPGInputValidation(t *testing.T) {
 		target, text string
 		valid        bool
 	}{
+		{"pg_catalog.inet", "10.0.0.1/8", true}, {"CIDR", "10.0.0.1/8", false},
+		{"pg_catalog.cidr", "0xC00002/24", true}, {"inet", "::ffff:192.0.2.1/129", false},
 		{"bool", "of", true}, {"boolean", "o", false},
 		{"int2", "-0x8000", true}, {"SMALLINT", "32768", false},
 		{"pg_catalog.int4", "0b_101", true}, {" int ", "-2147483649", false},
@@ -60,7 +66,7 @@ func TestPGInputValidation(t *testing.T) {
 			t.Errorf("%s %q: %v %v", tc.target, tc.text, got, err)
 		}
 	}
-	for _, target := range []string{"pg_catalog.integer", "pg_catalog.boolean", "pg_catalog.char", "my_domain", "int4[]", "varchar(0)", "char(10485761)", "char()", "char(+1)", "varchar(2) junk", "text; SELECT 1"} {
+	for _, target := range []string{"inet(4)", "cidr(24)", "pg_catalog.integer", "pg_catalog.boolean", "pg_catalog.char", "my_domain", "int4[]", "varchar(0)", "char(10485761)", "char()", "char(+1)", "varchar(2) junk", "text; SELECT 1"} {
 		if _, err := pgInputIsValid("x", target, nil); err == nil {
 			t.Errorf("%s: unsupported target accepted", target)
 		}
