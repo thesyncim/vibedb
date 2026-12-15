@@ -51,16 +51,18 @@ ordinal within a generation. Rebuild filters from document IDs with
 
 ## Traverse a graph split across machines
 
-Use `graph.DistributedTraversal` for breadth-first search, shortest paths,
-personalized PageRank, and weak or strong components. Shards filter and
-page through adjacency rows. The coordinator runs the algorithm and
-keeps up to 64 pages per analysis worker. It requests pages sequentially,
-so network latency matters when the working set exceeds the cache.
+Use `graph.DistributedTraversal` to run the same graph reads and algorithms
+in process or across machines. Remote methods accept a context and return
+errors so a failed read cannot look like an empty result. The coordinator
+requests one page at a time and caches up to 64 pages per analysis worker.
+Network latency matters when a query repeatedly evicts pages.
 
-1. Choose one immutable generation. Divide its global node IDs into contiguous
-   ranges. On each owner, call `graph.NewTraversalShard(source, start, end)`.
-   The source can expose only the owned rows. Include incoming and outgoing
-   edges that cross the boundary, with global IDs in both directions.
+1. Choose one immutable generation and split its global node IDs into
+   contiguous ranges. For all operations, give every owner a complete
+   analyzer for that generation and call
+   `graph.NewViewTraversalShard(view, start, end)`. Keep it open until
+   serving stops. A sealed reader serves rows directly. Other views copy
+   the owned adjacency rows and borrow metadata from the view.
 2. Serve each shard with `shard.ServeTraversal(conn)` on a dedicated,
    authenticated stream. Close the connection when the method returns.
    The application supplies authentication, connection deadlines and routing.
@@ -91,9 +93,30 @@ rows. Cancellation takes effect between pages. Set a deadline to interrupt
 a blocked read. On a stream failure, discard the connection and client.
 The walk returns the original output prefix and an error.
 
+### Read nodes, edges and provenance
+
+Use `graph.ReadScratch` for `NodeMeta`, `OutEdgesInto`, `InEdgesInto`,
+`HyperByContextInto`, `ColdRecordInto`, `ForEachOutWithPayload` and
+`ForEachInWithPayload`. Payload bytes are borrowed only during the callback.
+Use separate scratch for nested calls. An error on a later page cannot undo
+callbacks that already ran.
+
+`Generation()` and `NodeCount()` come from the routing table. The first
+shard answers generation-wide `EdgeCount`, `LookupByHash`, `Span` and
+`PayloadWidth` requests. Each complete view must agree on node ordinals,
+provenance IDs, edge order and payload widths. Upgrade both ends of a
+connection before using metadata operations.
+
+If a partition only exposes adjacency, use `NewTraversalShard`. Supply both
+incoming and outgoing edges with global target IDs. That constructor copies
+the rows without retaining their source. It supports edge reads, BFS,
+shortest paths, both PageRank variants, signed and unsigned components,
+and typed walks without active span filters. Reads that require missing
+metadata return `graph.ErrMissingView`. The stream remains usable.
+
 ### Choose an algorithm
 
-Pass a separate `graph.AnalysisScratch` per concurrent worker. Its zero value
+Use `graph.AnalysisScratch` for paths, dense PageRank and unsigned components. Its zero value
 grows to fit the largest operation. Reuse output slices across calls. The
 table gives the size of the main working arrays per node, excluding outputs,
 page buffers and transport storage.
@@ -111,6 +134,23 @@ Paths use the [local tie rules](../../graph/analyzer.go). The weighted path
 requests edge metadata from each shard. Use the same protocol version on
 both ends. Set a positive `PPRConfig.TopK` to limit the number of scores.
 Use `scratch.LastStats()` to inspect PageRank pushes and residual mass.
+
+The following operations accept the same per-worker scratch types as the
+local analyzer. Reuse them to retain buffers between calls.
+
+| Method | Scratch | Behavior |
+| --- | --- | --- |
+| `SubtreeContains` | `ReadScratch` | Ask the root owner, including overlay attachments |
+| `SubtreeUnionIntersectInto` | `IntersectScratch` | Deduplicate neighbors, then test direct and optional one-hop membership |
+| `PushPPRInto` | `PushPPRScratch` | Sparse PageRank with type weights, hub substitution and degree limits |
+| `TypedWalkInto` | `WalkScratch` | Apply DFA transitions, provenance filters and visit limits in local order |
+| `SignedComponentsInto` | `SignedScratch` | Classify conflicts and contradictions within a supplied node set |
+
+Sparse PageRank makes two passes over a high-degree row to avoid storing
+it in full. Walk storage grows with visited states. Signed decomposition
+retains the supplied nodes and matching negative edges. Use fixed capacity
+to reject an oversized signed query. See the [parity tests](../../graph/paged_test.go)
+and [direct and TCP benchmarks](../../graph/paged_bench_test.go).
 
 ### Work with graphs larger than RAM
 
@@ -150,7 +190,9 @@ Budget `36*n + 8*ceil(n/64) + 4` bytes of temporary disk space per worker
 for `n` nodes. Creation writes the file before mapping it. Use a disk-backed
 directory and a 64-bit process for large images. The OS controls resident
 pages. Random walks can cause disk reads under pressure. The workspace is
-temporary and holds no durable graph data. Do not copy it or retain slices
+temporary and holds no durable graph data. Use `&work.Intersection` for
+subtree intersection. It shares the BFS bitmap and analysis arrays, so run
+one query at a time per workspace. Do not copy it or retain slices
 after closing it. Unsupported systems return `errors.ErrUnsupported`.
 
 See the [multi-shard tests](../../graph/distributed_test.go) and

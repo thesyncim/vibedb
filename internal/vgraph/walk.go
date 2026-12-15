@@ -435,14 +435,23 @@ func graphSpanUnpinned(base *Reader, delta *DeltaOverlay, spanID uint32) (Proven
 	return ProvenanceSpan{}, false
 }
 
-func spanMatchesEdgeUnpinned(base *Reader, delta *DeltaOverlay, spanID uint32, sf SpanFilter) bool {
+func spanMatchesEdgeUnpinned(base *Reader, delta *DeltaOverlay, spanID uint32, sf SpanFilter, src PageSource, failure *error) bool {
 	if !sf.Active {
 		return true
 	}
 	if spanID == InvalidSpanID {
 		return sf.AllowMissingSpan
 	}
-	sp, ok := graphSpanUnpinned(base, delta, spanID)
+	var sp ProvenanceSpan
+	var ok bool
+	if src != nil {
+		sp, ok, *failure = src.Span(spanID)
+		if *failure != nil {
+			return false
+		}
+	} else {
+		sp, ok = graphSpanUnpinned(base, delta, spanID)
+	}
 	if !ok {
 		return sf.AllowMissingSpan
 	}
@@ -456,7 +465,7 @@ func walkTransitionMatchesEdge(
 	typeClass *[256]uint8,
 	dfaSpan SpanFilter,
 	stepDir Direction,
-	e CSREdge,
+	e CSREdge, src PageSource, failure *error,
 ) bool {
 	if tr.Dir&stepDir == 0 {
 		return false
@@ -477,12 +486,12 @@ func walkTransitionMatchesEdge(
 		return false
 	}
 	if dfaSpan.Active && !tr.SkipDFASpanFilter {
-		if !spanMatchesEdgeUnpinned(base, delta, e.Span, dfaSpan) {
+		if !spanMatchesEdgeUnpinned(base, delta, e.Span, dfaSpan, src, failure) {
 			return false
 		}
 	}
 	if tr.SpanFilter.Active {
-		if !spanMatchesEdgeUnpinned(base, delta, e.Span, tr.SpanFilter) {
+		if !spanMatchesEdgeUnpinned(base, delta, e.Span, tr.SpanFilter, src, failure) {
 			return false
 		}
 	}
@@ -515,7 +524,7 @@ func (r *Reader) TypedWalkInto(
 		return out, WalkTruncatedNone, ErrClosed
 	}
 	defer r.Unpin()
-	return typedWalkInto(r, nil, dfa, seeds, asOf, scratch, out)
+	return typedWalkInto(r, nil, dfa, seeds, asOf, scratch, out, nil)
 }
 
 func typedWalkInto(
@@ -526,6 +535,7 @@ func typedWalkInto(
 	asOf int32,
 	scratch *WalkScratch,
 	out []WalkHit,
+	src PageSource,
 ) ([]WalkHit, uint32, error) {
 	if err := validateWalkDFA(dfa); err != nil {
 		if scratch != nil {
@@ -535,6 +545,9 @@ func typedWalkInto(
 		return out, WalkTruncatedNone, err
 	}
 	n := graphNodeCount(base, delta)
+	if src != nil {
+		n = src.NodeCount()
+	}
 	if n == 0 || len(seeds) == 0 {
 		if scratch != nil {
 			scratch.lastTruncated = WalkTruncatedNone
@@ -681,162 +694,118 @@ func typedWalkInto(
 			tEnd := scratch.stateOff[state+1]
 			stateTrans := transBuf[tStart:tEnd]
 
-			if dirMask&DirOut != 0 {
-				var edges []CSREdge
-				if delta == nil || !delta.nodeHasDelta(u) {
-					if u < baseNodeCount && len(outOffsets) > 0 {
-						edges = outEdges[outOffsets[u]:outOffsets[u+1]]
-					}
-				} else {
-					scratch.edgeBuf = delta.outEdgesIntoUnpinned(u, EdgeFilter{}, scratch.edgeBuf[:0])
-					edges = scratch.edgeBuf
+			var spanErr error
+			for _, stepDir := range [2]Direction{DirOut, DirIn} {
+				if dirMask&stepDir == 0 {
+					continue
 				}
-				var scannedOut uint32
-				for i := range edges {
-					if scannedOut >= maxFanout {
-						truncated |= WalkTruncatedMaxFanout
-						break
-					}
-					scannedOut++
-					e := edges[i]
-					if e.Target >= n {
-						continue
-					}
-					if effDay != UnknownDay && e.FromDay != UnknownDay && e.FromDay > effDay {
-						continue
-					}
-					for j := range stateTrans {
-						tr := &stateTrans[j]
-						if !walkTransitionMatchesEdge(base, delta, tr, typeClass, dfaSpan, DirOut, e) {
-							continue
+				var skip uint64
+				var scanned uint32
+				for {
+					var edges []CSREdge
+					if src != nil {
+						var err error
+						edges, skip, err = src.Page(u, stepDir, skip)
+						if err != nil {
+							scratch.clearTouched()
+							scratch.ResetStats()
+							return out[:startOutLen], 0, err
 						}
-						nextDay := effDay
-						if tr.FreezeDay && e.FromDay != UnknownDay {
-							nextDay = e.FromDay
-						}
-						res, vIdx := scratch.markVisited(e.Target, tr.ToState, nextDay, visits, maxVisits)
-						switch res {
-						case walkVisitSkip:
-							continue
-						case walkVisitCapped:
-							truncated |= WalkTruncatedMaxVisits
-							goto done
-						}
-						visits++
-						if (acceptMask & (uint16(1) << tr.ToState)) != 0 {
-							hit := WalkHit{
-								Node:         e.Target,
-								Parent:       u,
-								Span:         e.Span,
-								Depth:        nextDepth,
-								EffectiveDay: nextDay,
-								EdgeFromDay:  e.FromDay,
-								EdgeCond:     e.Cond,
-								EdgeType:     e.Type,
-								EdgeConf:     e.Conf,
-								State:        tr.ToState,
-								Dir:          DirOut,
+					} else if delta == nil || !delta.nodeHasDelta(u) {
+						if u < baseNodeCount {
+							if stepDir == DirOut && len(outOffsets) > 0 {
+								edges = outEdges[outOffsets[u]:outOffsets[u+1]]
 							}
-							if hp := scratch.visited[vIdx].hitPos; hp != walkNoHit {
-								out[startOutLen+int(hp)] = hit
-							} else {
-								scratch.visited[vIdx].hitPos = uint32(len(out) - startOutLen)
-								out = append(out, hit)
-								emitted++
-								if maxHits > 0 && emitted >= maxHits {
-									truncated |= WalkTruncatedMaxHits
-									goto done
+							if stepDir == DirIn && len(inOffsets) > 0 {
+								edges = inEdges[inOffsets[u]:inOffsets[u+1]]
+							}
+						}
+					} else {
+						if stepDir == DirOut {
+							scratch.edgeBuf = delta.outEdgesIntoUnpinned(u, EdgeFilter{}, scratch.edgeBuf[:0])
+						} else {
+							scratch.edgeBuf = delta.inEdgesIntoUnpinned(u, EdgeFilter{}, scratch.edgeBuf[:0])
+						}
+						edges = scratch.edgeBuf
+					}
+					for i := range edges {
+						if scanned >= maxFanout {
+							truncated |= WalkTruncatedMaxFanout
+							break
+						}
+						scanned++
+						e := edges[i]
+						if e.Target >= n {
+							continue
+						}
+						if effDay != UnknownDay && e.FromDay != UnknownDay && e.FromDay > effDay {
+							continue
+						}
+						for j := range stateTrans {
+							tr := &stateTrans[j]
+							if !walkTransitionMatchesEdge(base, delta, tr, typeClass, dfaSpan, stepDir, e, src, &spanErr) {
+								if spanErr != nil {
+									scratch.clearTouched()
+									scratch.ResetStats()
+									return out[:startOutLen], 0, spanErr
+								}
+								continue
+							}
+							nextDay := effDay
+							if tr.FreezeDay && e.FromDay != UnknownDay {
+								nextDay = e.FromDay
+							}
+							res, vIdx := scratch.markVisited(e.Target, tr.ToState, nextDay, visits, maxVisits)
+							switch res {
+							case walkVisitSkip:
+								continue
+							case walkVisitCapped:
+								truncated |= WalkTruncatedMaxVisits
+								goto done
+							}
+							visits++
+							if (acceptMask & (uint16(1) << tr.ToState)) != 0 {
+								hit := WalkHit{
+									Node:         e.Target,
+									Parent:       u,
+									Span:         e.Span,
+									Depth:        nextDepth,
+									EffectiveDay: nextDay,
+									EdgeFromDay:  e.FromDay,
+									EdgeCond:     e.Cond,
+									EdgeType:     e.Type,
+									EdgeConf:     e.Conf,
+									State:        tr.ToState,
+									Dir:          stepDir,
+								}
+								if hp := scratch.visited[vIdx].hitPos; hp != walkNoHit {
+									out[startOutLen+int(hp)] = hit
+								} else {
+									scratch.visited[vIdx].hitPos = uint32(len(out) - startOutLen)
+									out = append(out, hit)
+									emitted++
+									if maxHits > 0 && emitted >= maxHits {
+										truncated |= WalkTruncatedMaxHits
+										goto done
+									}
 								}
 							}
-						}
-						if nextDepth < maxDepth {
-							scratch.queue = append(scratch.queue, walkQueueItem{
-								node:   e.Target,
-								depth:  nextDepth,
-								effDay: nextDay,
-								state:  tr.ToState,
-							})
+							if nextDepth < maxDepth {
+								scratch.queue = append(scratch.queue, walkQueueItem{
+									node:   e.Target,
+									depth:  nextDepth,
+									effDay: nextDay,
+									state:  tr.ToState,
+								})
+							}
 						}
 					}
-				}
-			}
-
-			if dirMask&DirIn != 0 {
-				var edges []CSREdge
-				if delta == nil || !delta.nodeHasDelta(u) {
-					if u < baseNodeCount && len(inOffsets) > 0 {
-						edges = inEdges[inOffsets[u]:inOffsets[u+1]]
-					}
-				} else {
-					scratch.edgeBuf = delta.inEdgesIntoUnpinned(u, EdgeFilter{}, scratch.edgeBuf[:0])
-					edges = scratch.edgeBuf
-				}
-				var scannedIn uint32
-				for i := range edges {
-					if scannedIn >= maxFanout {
-						truncated |= WalkTruncatedMaxFanout
+					if skip == 0 {
 						break
 					}
-					scannedIn++
-					e := edges[i]
-					if e.Target >= n {
-						continue
-					}
-					if effDay != UnknownDay && e.FromDay != UnknownDay && e.FromDay > effDay {
-						continue
-					}
-					for j := range stateTrans {
-						tr := &stateTrans[j]
-						if !walkTransitionMatchesEdge(base, delta, tr, typeClass, dfaSpan, DirIn, e) {
-							continue
-						}
-						nextDay := effDay
-						if tr.FreezeDay && e.FromDay != UnknownDay {
-							nextDay = e.FromDay
-						}
-						res, vIdx := scratch.markVisited(e.Target, tr.ToState, nextDay, visits, maxVisits)
-						switch res {
-						case walkVisitSkip:
-							continue
-						case walkVisitCapped:
-							truncated |= WalkTruncatedMaxVisits
-							goto done
-						}
-						visits++
-						if (acceptMask & (uint16(1) << tr.ToState)) != 0 {
-							hit := WalkHit{
-								Node:         e.Target,
-								Parent:       u,
-								Span:         e.Span,
-								Depth:        nextDepth,
-								EffectiveDay: nextDay,
-								EdgeFromDay:  e.FromDay,
-								EdgeCond:     e.Cond,
-								EdgeType:     e.Type,
-								EdgeConf:     e.Conf,
-								State:        tr.ToState,
-								Dir:          DirIn,
-							}
-							if hp := scratch.visited[vIdx].hitPos; hp != walkNoHit {
-								out[startOutLen+int(hp)] = hit
-							} else {
-								scratch.visited[vIdx].hitPos = uint32(len(out) - startOutLen)
-								out = append(out, hit)
-								emitted++
-								if maxHits > 0 && emitted >= maxHits {
-									truncated |= WalkTruncatedMaxHits
-									goto done
-								}
-							}
-						}
-						if nextDepth < maxDepth {
-							scratch.queue = append(scratch.queue, walkQueueItem{
-								node:   e.Target,
-								depth:  nextDepth,
-								effDay: nextDay,
-								state:  tr.ToState,
-							})
-						}
+					if scanned >= maxFanout {
+						truncated |= WalkTruncatedMaxFanout
+						break
 					}
 				}
 			}

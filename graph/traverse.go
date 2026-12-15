@@ -44,6 +44,7 @@ type PPRStats = vgraph.PPRStats
 // IntersectScratch holds reusable zero-allocation scratch state for
 // SubtreeUnionIntersectInto.
 type IntersectScratch struct {
+	remote     *graphPages
 	Dir        Direction
 	DirectOnly bool
 	inner      vgraph.IntersectScratch
@@ -179,6 +180,7 @@ type PushPPRConfig struct {
 // PushPPRInto. Reset clears only touched hash buckets (never O(N)), ensuring
 // 0 B/op and 0 allocs/op after warmup independent of total node count N.
 type PushPPRScratch struct {
+	remote    *graphPages
 	inner     vgraph.PushPPRScratch
 	seedBuf   []uint32
 	resBuf    []vgraph.PPRScore
@@ -299,6 +301,7 @@ type WalkHit struct {
 
 // WalkScratch holds reusable sparse working memory for TypedWalkInto.
 type WalkScratch struct {
+	remote   *graphPages
 	inner    vgraph.WalkScratch
 	innerDFA vgraph.WalkDFA
 	transBuf []vgraph.WalkTransition
@@ -392,6 +395,7 @@ func (r SignedResult) Clusterable() bool {
 // When FixedCapacity is true, exceeding any pre-sized node or negative-edge
 // buffer capacity returns ErrScratchTooSmall instead of growing dynamically.
 type SignedScratch struct {
+	remote        *graphPages
 	FixedCapacity bool
 
 	// TypeClass optionally maps every uint8 EdgeType (0..255) to a class bit
