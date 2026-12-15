@@ -677,10 +677,13 @@ func checkScalarInvariants(t *testing.T, s *SelectStmt, e *ScalarExpr, outer *La
 		if e.Left == nil || e.Right != nil || e.Path != nil || e.Cast > ScalarCastVector {
 			t.Fatalf("scalar CAST has invalid payload: %+v", e)
 		}
-		if e.TypedConstant && (e.Left.Kind != ScalarLiteral ||
-			(e.Cast != ScalarCastText && e.Cast != ScalarCastBoolean) ||
-			(e.Left.Value.Kind != OperandString && e.Left.Value.Kind != OperandBool)) {
-			t.Fatalf("typed-string constant has invalid payload: %+v", e)
+		if e.TypedConstant {
+			valid := e.Cast == ScalarCastText && e.Left.Value.Kind == OperandString ||
+				e.Cast == ScalarCastBoolean && e.Left.Value.Kind == OperandBool ||
+				e.Cast == ScalarCastNumeric && e.Left.Value.Kind == OperandNumber
+			if e.Left.Kind != ScalarLiteral || !valid {
+				t.Fatalf("typed-string constant has invalid payload: %+v", e)
+			}
 		}
 		return checkScalarInvariants(t, s, e.Left, outer)
 	case ScalarCase:

@@ -1617,6 +1617,14 @@ func typedConstantOutputName(expr *ScalarExpr) string {
 	case ScalarCastBoolean:
 		return "bool"
 	case ScalarCastNumeric:
+		switch expr.CastHint {
+		case ScalarCastHintInt2:
+			return "int2"
+		case ScalarCastHintInt4:
+			return "int4"
+		case ScalarCastHintInt8:
+			return "int8"
+		}
 		return "numeric"
 	case ScalarCastJSON:
 		return "json"

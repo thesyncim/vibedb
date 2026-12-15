@@ -275,6 +275,8 @@ func scalarStarts(tok token) bool {
 func scalarTypedStringHead(tok token) (ScalarCastTarget, bool, bool) {
 	if tok.kind == tokQuotedIdent && !tok.esc {
 		switch tok.text {
+		case "int2", "int4", "int8":
+			return ScalarCastNumeric, true, true
 		case "text":
 			return ScalarCastText, true, true
 		case "bool":
@@ -299,10 +301,12 @@ func scalarTypedStringHead(tok token) (ScalarCastTarget, bool, bool) {
 		return ScalarCastText, true, true
 	case equalFoldASCII(tok.text, "boolean"), equalFoldASCII(tok.text, "bool"):
 		return ScalarCastBoolean, true, true
+	case equalFoldASCII(tok.text, "int2"), equalFoldASCII(tok.text, "int4"), equalFoldASCII(tok.text, "int8"),
+		equalFoldASCII(tok.text, "int"), equalFoldASCII(tok.text, "integer"), equalFoldASCII(tok.text, "smallint"), equalFoldASCII(tok.text, "bigint"):
+		return ScalarCastNumeric, true, true
 	case equalFoldASCII(tok.text, "numeric"), equalFoldASCII(tok.text, "decimal"),
 		equalFoldASCII(tok.text, "json"), equalFoldASCII(tok.text, "jsonb"),
-		equalFoldASCII(tok.text, "int2"), equalFoldASCII(tok.text, "int4"),
-		equalFoldASCII(tok.text, "int8"), equalFoldASCII(tok.text, "varchar"),
+		equalFoldASCII(tok.text, "varchar"),
 		equalFoldASCII(tok.text, "char"), equalFoldASCII(tok.text, "character"),
 		equalFoldASCII(tok.text, "pg_catalog"):
 		return 0, false, true
@@ -466,8 +470,11 @@ func (p *Parser) typedStringOperand(
 	if !supported {
 		return Operand{}, newFeatureNotSupportedError(
 			p.lx.src, head.pos,
-			"this PostgreSQL typed-string constant is not supported; use unqualified BOOL, BOOLEAN, or TEXT without type modifiers",
+			"this PostgreSQL typed-string constant is not supported",
 		)
+	}
+	if target == ScalarCastNumeric {
+		return p.integerConstant(head, literal)
 	}
 	literalPos := literal.pos
 	text := p.internToken(literal)
@@ -1372,6 +1379,9 @@ func (p *Parser) newTypedStringCast(head token, target ScalarCastTarget, value O
 	node := p.newScalar(ScalarCast, value.Pos)
 	node.Cast, node.Left, node.TargetPos = target, literal, head.pos
 	node.TypedConstant = true
+	if target == ScalarCastNumeric {
+		_, _, node.CastHint = integerType(head.text)
+	}
 	if target == ScalarCastText {
 		node.CastHint = scalarCastHintOf(head.text)
 	}

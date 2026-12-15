@@ -813,6 +813,11 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 		if expr.Cast > sqlast.ScalarCastVector {
 			return 0, fmt.Errorf("query: invalid scalar CAST target %d", expr.Cast)
 		}
+		if expr.TypedConstant && expr.Cast == sqlast.ScalarCastNumeric && expr.Left != nil && expr.Left.Kind == sqlast.ScalarLiteral && expr.Left.Value.Kind == sqlast.OperandNumber {
+			// The parser already validated width and normalized the integer.
+			r.nodes = append(r.nodes, statementScalarNode{kind: statementScalarLiteral, cast: expr.Cast, operand: expr.Left.Value, pos: expr.Pos, representation: OutputSQLNumber})
+			break
+		}
 		castTSKind := expr.CastHint.TimestampTypeKind()
 		if operand, typed, ok, err := foldTextBooleanConstant(expr); err != nil {
 			return 0, err

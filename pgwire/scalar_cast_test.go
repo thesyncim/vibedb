@@ -208,3 +208,43 @@ func TestPostgreSQLTypedStringConstantsWireMetadataValuesAndErrors(t *testing.T)
 		}
 	}
 }
+
+func TestPostgreSQLIntegerConstantsWire(t *testing.T) {
+	c := connect(t)
+	msg := c.query(`SELECT int2 '-0x8000', int4 '0b_10_0101', int8 '9223372036854775807' FROM users WHERE id=int4 '01'`)
+	desc := decodeRowDescription(t, find(t, msg, msgRowDescription).body)
+	rows := rowsOf(t, msg)
+	if len(desc) != 3 || len(rows) != 1 {
+		t.Fatalf("columns=%v rows=%q", desc, rows)
+	}
+	for i, want := range []string{"-32768", "37", "9223372036854775807"} {
+		if string(rows[0][i]) != want || desc[i].name != []string{"int2", "int4", "int8"}[i] {
+			t.Fatalf("columns=%v rows=%q", desc, rows)
+		}
+	}
+	for _, tc := range []struct{ source, state string }{
+		{"SELECT int2 '32768'", sqlstateNumericValueOutOfRange},
+		{"SELECT int4 '1__2'", sqlstateInvalidTextRepresentation},
+		{"SELECT int8 '-9223372036854775809' WHERE FALSE", sqlstateNumericValueOutOfRange},
+	} {
+		fields := expectError(t, c.query(tc.source), tc.state)
+		if fields['P'] != "13" {
+			t.Fatalf("%s: %v", tc.source, fields)
+		}
+	}
+	rows = rowsOf(t, c.query("SELECT int4 '012' + int2 '-2', int8 '0xff' * 2"))
+	if len(rows) != 1 || len(rows[0]) != 2 {
+		t.Fatalf("arithmetic rows=%q", rows)
+	}
+	// Computed NUMERIC values can use scientific notation on the wire.
+	for i, want := range []float64{10, 510} {
+		got, err := strconv.ParseFloat(string(rows[0][i]), 64)
+		if err != nil || got != want {
+			t.Fatalf("arithmetic rows=%q", rows)
+		}
+	}
+	rows = rowsOf(t, c.query("VALUES (int2 '0o273'), (int8 '-12')"))
+	if len(rows) != 2 || string(rows[0][0]) != "187" || string(rows[1][0]) != "-12" {
+		t.Fatalf("VALUES rows=%q", rows)
+	}
+}

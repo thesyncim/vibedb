@@ -101,10 +101,8 @@ const (
 	ScalarCastVector
 )
 
-// ScalarCastHint preserves specialized PostgreSQL type tags (INTERVAL,
-// TIMESTAMP/TIMESTAMPTZ) that share the underlying ScalarCastText storage
-// domain so runtime operators (such as number * INTERVAL) and driver result
-// scanning can distinguish them from arbitrary text without extra allocations.
+// ScalarCastHint distinguishes temporal values stored as text and preserves
+// the PostgreSQL column label for integer constants stored as numbers.
 type ScalarCastHint uint8
 
 const (
@@ -112,6 +110,9 @@ const (
 	ScalarCastHintInterval
 	ScalarCastHintTimestamp
 	ScalarCastHintTimestamptz
+	ScalarCastHintInt2
+	ScalarCastHintInt4
+	ScalarCastHintInt8
 )
 
 // IsTimestamp reports whether h tags a TIMESTAMP or TIMESTAMPTZ cast.
