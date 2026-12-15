@@ -515,9 +515,13 @@ func (r *statementScalar) evalFunc(
 		return r.evalExtOrCustomFunc(name, argIdx, arena)
 	}
 
-	// Strict functions: any NULL argument yields NULL.
-	for _, idx := range argIdx {
+	// Array conversions accept a NULL marker, and a NULL split delimiter
+	// selects character splitting. Other arguments are strict.
+	for i, idx := range argIdx {
 		if r.values[idx].isNull() {
+			if (name == "string_to_array" && i > 0) || (name == "array_to_string" && i == 2) {
+				continue
+			}
 			return nullScalarValue(), nil
 		}
 	}
@@ -1366,7 +1370,7 @@ func (r *statementScalar) evalFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		hasNullStr := argc == 3
+		hasNullStr := argc == 3 && !r.values[argIdx[2]].isNull()
 		nullStr := ""
 		if hasNullStr {
 			nullStr, err = requireStringArg(name, r.values[argIdx[2]])
@@ -1437,76 +1441,68 @@ func (r *statementScalar) evalFunc(
 		}
 		return arenaStringValue(arena, start), nil
 	case "string_to_array":
-		if argc != 2 {
-			return statementScalarValue{}, fmt.Errorf("%w: string_to_array requires 2 arguments", ErrScalarType)
+		if argc < 2 || argc > 3 {
+			return statementScalarValue{}, fmt.Errorf("%w: string_to_array takes 2 or 3 arguments", ErrScalarType)
 		}
 		s, err := requireStringArg(name, r.values[argIdx[0]])
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		delim, err := requireStringArg(name, r.values[argIdx[1]])
-		if err != nil {
-			return statementScalarValue{}, err
+		byRune := r.values[argIdx[1]].isNull()
+		hasMarker := argc == 3 && !r.values[argIdx[2]].isNull()
+		var delim, marker string
+		if !byRune {
+			delim, err = requireStringArg(name, r.values[argIdx[1]])
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+		}
+		if hasMarker {
+			marker, err = requireStringArg(name, r.values[argIdx[2]])
+			if err != nil {
+				return statementScalarValue{}, err
+			}
 		}
 		if err := reserveScalarArena(intermediate, intermediateCharge, arena, 2, "scalar string_to_array workspace"); err != nil {
 			return statementScalarValue{}, err
 		}
 		start := len(*arena)
 		*arena = append(*arena, '[')
-		if delim == "" {
-			first := true
-			iter := 0
-			for i := 0; i < len(s); {
-				if err := cancellationCheckpoint(cancel, iter); err != nil {
-					return statementScalarValue{}, err
-				}
-				iter++
-				_, size := utf8.DecodeRuneInString(s[i:])
-				part := s[i : i+size]
-				add := jsonStringEncodedLen(part)
-				if !first {
-					add = saturatedBytes(add, 1)
-				}
-				if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar string_to_array workspace"); err != nil {
-					return statementScalarValue{}, err
-				}
-				if !first {
-					*arena = append(*arena, ',')
-				}
-				*arena = appendJSONString(*arena, part)
-				first = false
-				i += size
+		// Empty input has no fields. A trailing delimiter adds an empty field.
+		rem := s
+		for iter, more := 0, s != ""; more; iter++ {
+			if err := cancellationCheckpoint(cancel, iter); err != nil {
+				return statementScalarValue{}, err
 			}
-		} else {
-			rem := s
-			first := true
-			iter := 0
-			for {
-				if err := cancellationCheckpoint(cancel, iter); err != nil {
-					return statementScalarValue{}, err
-				}
-				iter++
-				idx := strings.Index(rem, delim)
-				part := rem
-				if idx >= 0 {
-					part = rem[:idx]
-				}
-				add := jsonStringEncodedLen(part)
-				if !first {
-					add = saturatedBytes(add, 1)
-				}
-				if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar string_to_array workspace"); err != nil {
-					return statementScalarValue{}, err
-				}
-				if !first {
-					*arena = append(*arena, ',')
-				}
-				first = false
+			var part string
+			switch {
+			case byRune:
+				_, size := utf8.DecodeRuneInString(rem)
+				part, rem = rem[:size], rem[size:]
+				more = rem != ""
+			case delim == "":
+				part, more = rem, false
+			default:
+				part, rem, more = strings.Cut(rem, delim)
+			}
+			isNull := hasMarker && part == marker
+			add := int64(4)
+			if !isNull {
+				add = jsonStringEncodedLen(part)
+			}
+			if iter != 0 {
+				add = saturatedBytes(add, 1)
+			}
+			if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar string_to_array workspace"); err != nil {
+				return statementScalarValue{}, err
+			}
+			if iter != 0 {
+				*arena = append(*arena, ',')
+			}
+			if isNull {
+				*arena = append(*arena, "null"...)
+			} else {
 				*arena = appendJSONString(*arena, part)
-				if idx < 0 {
-					break
-				}
-				rem = rem[idx+len(delim):]
 			}
 		}
 		*arena = append(*arena, ']')

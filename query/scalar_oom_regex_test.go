@@ -139,6 +139,12 @@ func TestScalarEvalArenaOOMBombs(t *testing.T) {
 			maxAllocDelta:     4 << 20,
 		},
 		{
+			name:              "string_to_array_null_marker_expansion",
+			sql:               `SELECT STRING_TO_ARRAY(REPEAT('x', 200000), NULL, 'x')`,
+			intermediateBytes: 512 << 10,
+			maxAllocDelta:     4 << 20,
+		},
+		{
 			name:              "array_to_string_delim_bomb",
 			sql:               `SELECT ARRAY_TO_STRING(arr, REPEAT('x', 50000)) FROM docs`,
 			intermediateBytes: 512 << 10,
