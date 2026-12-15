@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
@@ -55,6 +56,10 @@ type Analyzer interface {
 	// at most maxHops hops from seeds along dir over edges matching filter, in
 	// BFS order (seeds first), each node once.
 	TraverseTypedInto(seeds []NodeID, maxHops int, dir Direction, filter EdgeFilter, scratch *TraverseScratch, dst []NodeID) []NodeID
+
+	// PageRank computes global scores in node ID order. Scores borrow scratch
+	// until its next use or the backing workspace closes.
+	PageRank(context.Context, PageRankConfig, *AnalysisScratch) ([]float64, PageRankStats, error)
 
 	// PPRInto appends the top-K nodes by deterministic fixed-point
 	// forward-push Personalized PageRank from seeds.

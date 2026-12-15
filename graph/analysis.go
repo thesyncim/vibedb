@@ -9,15 +9,42 @@ import (
 // AnalysisScratch belongs to one worker. The zero value grows on demand.
 // Pages are invalidated between queries, including after transport errors.
 type AnalysisScratch struct {
-	work        []byte
-	fixed       bool
-	limit       NodeID
-	initialized []uint64
-	pages       [64]analysisPage
-	query       Expansion
-	sources     [blockRows]NodeID
-	neighbors   [expansionPage]NodeID
-	stats       PPRStats
+	// BulkPages trades additional page storage for fewer remote requests.
+	// Enable only when every shard understands ReadBulkEdges.
+	BulkPages     bool
+	bulkNeighbors []NodeID
+	work          []byte
+	fixed         bool
+	limit         NodeID
+	initialized   []uint64
+	pages         [64]analysisPage
+	query         Expansion
+	sources       [blockRows]NodeID
+	neighbors     [expansionPage]NodeID
+	stats         PPRStats
+}
+
+// ReservePages provisions all cache slots at the current page size.
+// This is optional. Sequential algorithms such as global PageRank use only
+// one slot, so a warm-up call uses less memory for those workloads.
+func (s *AnalysisScratch) ReservePages() {
+	words := expansionPage
+	if s.BulkPages {
+		words = bulkPage
+	}
+	for i := range s.pages {
+		p := &s.pages[i].page
+		if cap(p.IDs) < words+blockRows {
+			p.IDs = make([]NodeID, 0, words+blockRows)
+		}
+	}
+}
+
+// ReleasePages drops cached page buffers without discarding the worker's
+// node arrays or invalidating a borrowed PageRank vector.
+func (s *AnalysisScratch) ReleasePages() {
+	s.pages = [64]analysisPage{}
+	s.bulkNeighbors = nil
 }
 
 // LastStats reports mass accounting for the most recent distributed PPR run.
@@ -26,7 +53,7 @@ func (s *AnalysisScratch) LastStats() PPRStats { return s.stats }
 // WorkingBytes counts retained algorithm arrays and page payloads, excluding
 // caller outputs, fixed headers and transport buffers.
 func (s *AnalysisScratch) WorkingBytes() int {
-	n := cap(s.work) + 8*cap(s.initialized)
+	n := cap(s.work) + 8*cap(s.initialized) + 4*cap(s.bulkNeighbors)
 	for i := range s.pages {
 		n += 4 * cap(s.pages[i].page.IDs)
 	}
@@ -57,12 +84,13 @@ const (
 )
 
 type analysisRun struct {
-	d      *DistributedTraversal
-	s      *AnalysisScratch
-	ctx    context.Context
-	data   []byte
-	stride int
-	access pageAccess
+	d         DistributedTraversal
+	s         *AnalysisScratch
+	ctx       context.Context
+	data      []byte
+	stride    int
+	access    pageAccess
+	bulkWidth NodeID
 }
 
 func (d *DistributedTraversal) begin(ctx context.Context, s *AnalysisScratch, dir Direction, f EdgeFilter, details bool, width int) (analysisRun, error) {
@@ -89,16 +117,19 @@ func (d *DistributedTraversal) begin(ctx context.Context, s *AnalysisScratch, di
 		s.pages[i].rows = 0
 	}
 	s.query = Expansion{Direction: dir, Filter: f, Details: details}
+	if s.BulkPages {
+		s.query.Operation = ReadBulkEdges
+	}
 	stride := 1
 	if details {
 		stride = 4
 	}
-	return analysisRun{d: d, s: s, ctx: ctx, data: s.work[:size], stride: stride, access: randomPages}, nil
+	return analysisRun{d: *d, s: s, ctx: ctx, data: s.work[:size], stride: stride, access: randomPages}, nil
 }
 
 // Take pointer-free arrays from the same aligned heap or mapped byte region.
 // Each algorithm takes its 64-bit arrays first, followed by 32-bit arrays.
-func takeArray[T ~uint32 | ~uint64](r *analysisRun) []T {
+func takeArray[T ~uint32 | ~uint64 | ~float64](r *analysisRun) []T {
 	n := int(r.d.count)
 	if n == 0 {
 		return nil
@@ -117,7 +148,11 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 	if err := r.ctx.Err(); err != nil {
 		return nil, 0, err
 	}
+	pageWords := r.s.query.pageWords()
 	width := NodeID(blockRows)
+	if r.bulkWidth != 0 {
+		width = r.bulkWidth
+	}
 	if r.access == narrowWeightedPages {
 		width /= 2
 	}
@@ -132,7 +167,7 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 	} else if r.access == replayPages {
 		probes = 4
 		// An odd step visits every slot before wrapping on a power-of-two cache.
-		home += NodeID(skip*uint64(r.stride)/expansionPage) * 17
+		home += NodeID(skip*uint64(r.stride)/uint64(pageWords)) * 17
 	}
 	p := &r.s.pages[home%NodeID(len(r.s.pages))]
 	startAtSource := r.access == sequentialPages
@@ -179,7 +214,7 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 			return nil, 0, err
 		}
 		ids := p.page.IDs
-		if len(ids) > expansionPage+int(n) {
+		if len(ids) > pageWords+int(n) {
 			return nil, 0, ErrExpansion
 		}
 		p.first, p.skip, p.next, p.dir = first, skip, 0, q.Direction
@@ -199,7 +234,7 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 			}
 		}
 		next := p.page.Next
-		if len(ids)-p.rows > expansionPage {
+		if len(ids)-p.rows > pageWords {
 			return nil, 0, ErrExpansion
 		}
 		if next == 0 {
@@ -207,7 +242,7 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 				return nil, 0, ErrExpansion
 			}
 		} else {
-			if p.rows == int(n) || next <= skip || next-skip > uint64(expansionPage/r.stride) {
+			if p.rows == int(n) || next <= skip || next-skip > uint64(pageWords/r.stride) {
 				return nil, 0, ErrExpansion
 			}
 			if p.rows == 0 && first == u {
@@ -215,11 +250,15 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 				return ids, next, nil
 			}
 		}
-		// Detailed edges cost four words. If a batch fills before
-		// its end, halve subsequent blocks so out-of-order heap pops
-		// do not repeatedly evict the opposite end of the same block.
-		// A single hub alone is not evidence of dense surrounding rows.
-		if r.access == weightedPages && p.rows >= blockRows/2 && p.rows < int(n) {
+		// When several complete rows fill a bulk page, use the largest
+		// power-of-two block that fits them. This avoids refetching a
+		// split block on out-of-order heap pops. Ignore isolated hubs.
+		if pageWords == bulkPage && r.bulkWidth == 0 && n == blockRows && p.rows > 1 && p.rows < int(n) && (r.access == weightedPages || r.access == randomPages) {
+			r.bulkWidth = blockRows
+			for r.bulkWidth > NodeID(p.rows) {
+				r.bulkWidth /= 2
+			}
+		} else if pageWords == expansionPage && r.access == weightedPages && p.rows >= blockRows/2 && p.rows < int(n) {
 			r.access = narrowWeightedPages
 		}
 		if i := u - first; i < NodeID(p.rows) {

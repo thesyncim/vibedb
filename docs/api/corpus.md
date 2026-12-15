@@ -110,7 +110,7 @@ connection before using metadata operations.
 If a partition only exposes adjacency, use `NewTraversalShard`. Supply both
 incoming and outgoing edges with global target IDs. That constructor copies
 the rows without retaining their source. It supports edge reads, BFS,
-shortest paths, both PageRank variants, signed and unsigned components,
+shortest paths, all three PageRank variants, signed and unsigned components,
 and typed walks without active span filters. Reads that require missing
 metadata return `graph.ErrMissingView`. The stream remains usable.
 
@@ -126,6 +126,7 @@ page buffers and transport storage.
 | `TraverseTypedInto` | BFS order, using `DistributedScratch` | 1 bit |
 | `ShortestPathInto` | Fewest hops with a nil weight | 8 |
 | `ShortestPathInto` | Minimum cost with a pure edge weight function | 24 |
+| `PageRank` | Global scores indexed by node ID, including the result vector | 16 |
 | `PPRInto` | Fixed-point personalized scores in descending order | 20 |
 | `WeaklyConnectedComponentsInto` | Components ordered by smallest member | 8 |
 | `StronglyConnectedComponentsInto` | Components in reverse topological order | 24 |
@@ -134,6 +135,26 @@ Paths use the [local tie rules](../../graph/analyzer.go). The weighted path
 requests edge metadata from each shard. Use the same protocol version on
 both ends. Set a positive `PPRConfig.TopK` to limit the number of scores.
 Use `scratch.LastStats()` to inspect PageRank pushes and residual mass.
+
+For a whole-graph ranking, call `scores, stats, err := d.PageRank(ctx, graph.PageRankConfig{}, scratch)`.
+The defaults are 0.85 damping, an L1 tolerance of 1e-10 and at most 100
+iterations. Each iteration distributes mass across matching outgoing
+edges. Parallel edges count separately. Teleportation and mass from
+nodes with no matching edges are uniform. Check `stats.Converged` and
+`stats.Delta` before using a result at the iteration limit. Copy the
+scores if you need them after reusing scratch or closing its workspace.
+
+Local analyzers support the same call on sealed readers, memory readers,
+overlays and handles. They scan live edges directly under a single pin.
+Distributed ranking uses one page and two score vectors. It counts and
+replays rows that span multiple pages. On high-degree graphs, set
+`scratch.BulkPages = true` **after upgrading every shard**. This raises
+the payload budget from 1,024 to 16,384 words. Each connection retains
+a larger frame after first use. Call `scratch.ReservePages()` before
+timing random access if you want to provision all 64 slots up front
+(about 4 MiB in bulk mode). Dense personalized ranking may also copy
+one page during degree lookups. `scratch.ReleasePages()` releases these
+scratch buffers while preserving node arrays and the global scores.
 
 The following operations accept the same per-worker scratch types as the
 local analyzer. Reuse them to retain buffers between calls.
@@ -147,7 +168,7 @@ local analyzer. Reuse them to retain buffers between calls.
 | `SignedComponentsInto` | `SignedScratch` | Classify conflicts and contradictions within a supplied node set |
 
 Sparse PageRank makes two passes over a high-degree row to avoid storing
-it in full. Both PageRank variants reuse cached pages between degree
+it in full. Both personalized variants reuse cached pages between degree
 counting and score distribution. A worker can retain more pages within
 the same 64-page limit. Evicted pages are fetched again, and each new
 query starts with an empty cache.
@@ -214,6 +235,13 @@ subtree intersection. It shares the BFS bitmap and analysis arrays, so run
 one query at a time per workspace. Do not copy it or retain slices
 after closing it. Unsupported systems return `errors.ErrUnsupported`.
 
+For workers dedicated to global PageRank, `graph.NewPageRankWorkspace(dir, nodes)`
+reserves just `16*n` bytes on disk. Pass `&work.Analysis` to `PageRank`.
+To keep only the highest scores after closing the mapping, call
+`graph.TopPageRankInto(ctx, scores, k, dst)` first. It uses the appended
+output as a heap of at most `k` entries. Scores sort highest first with
+lower node IDs first on ties.
+
 See the [multi-shard tests](../../graph/distributed_test.go) and
 [TCP and mapped examples](../../graph/analysis_test.go).
 
@@ -240,6 +268,30 @@ Check `memory.max`, `memory.swap.max`, `memory.peak` and `memory.events` on
 cgroup v2. A memory peak near the cap includes the kernel's file cache.
 Use `BenchmarkFileShardBuild` for construction allocations and the
 `tcpDiskShard` cases of `BenchmarkGraphAnalysis` for other algorithms.
+
+### Benchmark shortest paths and global PageRank across processes
+
+[Run the cluster benchmark](../../scripts/bench/run-graph-cluster.sh) on
+a Linux Docker engine with cgroup v2. Each of four shard containers and
+one coordinator gets its own memory limit with swap disabled. The script
+builds one disk partition at a time to limit write pressure, then serves
+all four over an isolated TCP network on the same host.
+
+```sh
+# About 2 GiB of disk, 128 MiB per process container.
+scripts/bench/run-graph-cluster.sh
+# Allow at least 67 GiB of free disk in Docker.
+GRAPH_MEMORY=1g VIBEDB_CLUSTER_NODES=2162688 scripts/bench/run-graph-cluster.sh
+```
+
+The [fixture](../../graph/cluster_bench_test.go) has 1,024 directed edges
+per vertex, including higher-cost parallel edges to even targets. Disk
+size includes both directions and the index. Each timed query checks
+its result and contacts all four shards. The ring has a known shortest
+path cost and two distinct PageRank scores that converge in two passes.
+Use the reported request counts alongside timings, which depend on disk
+cache and network speed. Allocation counts exclude setup and warmup.
+Server counters cover the whole process after its first request.
 
 ## Check the implementation
 

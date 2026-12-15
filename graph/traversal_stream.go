@@ -15,6 +15,7 @@ type TraversalClient struct {
 	reader io.Reader
 	writer io.Writer
 	buf    [responseHeader + 4*(expansionPage+expansionBatch)]byte
+	bulk   []byte
 	failed error
 }
 
@@ -87,7 +88,7 @@ func readIDs(r io.Reader, buf []byte, header int, dst []NodeID, maxIDs int) ([]N
 
 // Expand implements Expander. No buffer is shared with the caller after return.
 func (c *TraversalClient) Expand(q *Expansion, p *ExpansionPage) error {
-	if q.Operation > readPayload || len(q.Sources) == 0 || len(q.Sources) > expansionBatch {
+	if q.Operation > ReadBulkEdges || len(q.Sources) == 0 || len(q.Sources) > expansionBatch {
 		return ErrExpansion
 	}
 	c.mu.Lock()
@@ -96,6 +97,12 @@ func (c *TraversalClient) Expand(q *Expansion, p *ExpansionPage) error {
 		return c.failed
 	}
 	b := c.buf[:]
+	if q.Operation == ReadBulkEdges {
+		if c.bulk == nil {
+			c.bulk = make([]byte, responseHeader+4*(bulkPage+expansionBatch))
+		}
+		b = c.bulk
+	}
 	le := binary.LittleEndian
 	le.PutUint64(b[8:], q.Range.Generation)
 	le.PutUint32(b[16:], uint32(q.Range.Start))
@@ -116,7 +123,7 @@ func (c *TraversalClient) Expand(q *Expansion, p *ExpansionPage) error {
 		c.failed = err
 		return err
 	}
-	p.IDs, c.failed = readIDs(c.reader, b, responseHeader, p.IDs, expansionPage+len(q.Sources))
+	p.IDs, c.failed = readIDs(c.reader, b, responseHeader, p.IDs, q.pageWords()+len(q.Sources))
 	if c.failed == ErrMissingView {
 		c.failed = nil
 		return ErrMissingView
@@ -150,8 +157,14 @@ func serveTraversal(s Expander, stream io.ReadWriter) error {
 		}
 		q.Details = b[37]&4 != 0
 		q.Operation = ReadOperation(b[37] >> 3)
-		if q.Operation > readPayload {
+		if q.Operation > ReadBulkEdges {
 			return ErrExpansion
+		}
+		if q.Operation == ReadBulkEdges && len(b) < responseHeader+4*(bulkPage+expansionBatch) {
+			large := make([]byte, responseHeader+4*(bulkPage+expansionBatch))
+			copy(large, b[:requestHeader])
+			b = large
+			p.IDs = make([]NodeID, 0, bulkPage+expansionBatch)
 		}
 		q.Range = TraversalRange{le.Uint64(b[8:]), NodeID(le.Uint32(b[16:])), NodeID(le.Uint32(b[20:]))}
 		q.Skip = le.Uint64(b[24:])
