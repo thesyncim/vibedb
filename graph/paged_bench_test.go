@@ -2,11 +2,12 @@ package graph
 
 import "testing"
 
-var pageOps = []string{"Contains", "Intersect", "SparseRank", "TypedWalk", "Signed", "OutEdges", "InEdges", "Node", "Hash", "Count", "Span", "Hyper", "Cold", "PayloadWidth", "OutPayload", "InPayload"}
+var pageOps = []string{"Contains", "Intersect", "SparseRank", "WeightedSparseRank", "TypedWalk", "Signed", "OutEdges", "InEdges", "Node", "Hash", "Count", "Span", "Hyper", "Cold", "PayloadWidth", "OutPayload", "InPayload"}
 
 func pagedOperation(t testing.TB, d *DistributedTraversal, op string) func() {
 	ctx := t.Context()
 	var push PushPPRScratch
+	weights := &[256]uint32{2: 3}
 	var walk WalkScratch
 	var signed SignedScratch
 	var intersect IntersectScratch
@@ -30,6 +31,8 @@ func pagedOperation(t testing.TB, d *DistributedTraversal, op string) func() {
 			_, err = d.SubtreeUnionIntersectInto(ctx, 0, 5, EdgeFilter{}, &intersect, ids)
 		case "SparseRank":
 			_, err = d.PushPPRInto(ctx, seeds, PushPPRConfig{}, &push, scores)
+		case "WeightedSparseRank":
+			_, err = d.PushPPRInto(ctx, seeds, PushPPRConfig{TypeWeights: weights}, &push, scores)
 		case "TypedWalk":
 			_, _, err = d.TypedWalkInto(ctx, dfa, seeds, UnknownDay, &walk, hits)
 		case "Signed":

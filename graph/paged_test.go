@@ -252,3 +252,29 @@ func TestPagedUnweightedPushFilter(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestWeightedPushReusesHubPages(t *testing.T) {
+	v := richView(t)
+	d := fullRoutes(t, v, false)
+	shard := d.routes[0].Client
+	requests := 0
+	d.routes[0].Client = expandFunc(func(q *Expansion, p *ExpansionPage) error {
+		requests++
+		return shard.Expand(q, p)
+	})
+	seeds := []NodeID{0}
+	cfg := PushPPRConfig{TypeWeights: &[256]uint32{2: 3}}
+	want := v.PushPPRInto(seeds, cfg, nil, nil)
+	var scratch PushPPRScratch
+	for query := 1; query <= 2; query++ {
+		got, err := d.PushPPRInto(t.Context(), seeds, cfg, &scratch, nil)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("got %v, %v, want %v", got, err, want)
+		}
+		// 513 detailed edges occupy three pages. Fetch each once per
+		// query, including when a previous query reused the same scratch.
+		if requests != 3*query {
+			t.Fatalf("after %d queries fetched %d hub pages", query, requests)
+		}
+	}
+}

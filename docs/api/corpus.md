@@ -147,7 +147,12 @@ local analyzer. Reuse them to retain buffers between calls.
 | `SignedComponentsInto` | `SignedScratch` | Classify conflicts and contradictions within a supplied node set |
 
 Sparse PageRank makes two passes over a high-degree row to avoid storing
-it in full. Walk storage grows with visited states. Signed decomposition
+it in full. Both PageRank variants reuse cached pages between degree
+counting and score distribution. A worker can retain more pages within
+the same 64-page limit. Evicted pages are fetched again, and each new
+query starts with an empty cache.
+
+Walk storage grows with visited states. Signed decomposition
 retains the supplied nodes and matching negative edges. Use fixed capacity
 to reject an oversized signed query. See the [parity tests](../../graph/paged_test.go)
 and [direct and TCP benchmarks](../../graph/paged_bench_test.go).

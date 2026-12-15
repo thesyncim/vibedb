@@ -19,6 +19,7 @@ func (d *DistributedTraversal) PPRInto(ctx context.Context, seeds []NodeID, cfg 
 	if err != nil {
 		return dst, err
 	}
+	r.replay = true
 	p, residual, degree := takeArray[uint32](&r), takeArray[uint32](&r), takeArray[uint32](&r)
 	touched, queue := takeArray[NodeID](&r)[:0], takeArray[NodeID](&r)
 	const queued = uint32(1 << 31)
