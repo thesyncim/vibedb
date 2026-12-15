@@ -213,6 +213,8 @@ func builtinScalarFuncName(tok token) (string, bool) {
 			return "pg_get_indexdef", true
 		case equalFoldASCII(s, "pg_get_serial_sequence"):
 			return "pg_get_serial_sequence", true
+		case equalFoldASCII(s, "pg_input_is_valid"):
+			return "pg_input_is_valid", true
 		case equalFoldASCII(s, "pg_table_is_visible"):
 			return "pg_table_is_visible", true
 		case equalFoldASCII(s, "pi"):
@@ -425,26 +427,33 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 		return node, nil
 	}
 	p.advance() // '('
-	var args []ScalarWhen
+	// Nested calls share a stack of pointers. Copy each finished argument
+	// list into the parser arena before restoring the parent frame.
+	state := p.scalarState()
+	start := len(state.arguments)
+	defer func() {
+		clear(state.arguments[start:])
+		state.arguments = state.arguments[:start]
+	}()
 	if p.tok.kind != tokRParen {
 		for {
-			if len(args) == 1024 {
+			if len(state.arguments)-start == 1024 {
 				return nil, p.errHere("a scalar function accepts at most 1024 arguments")
 			}
 			// Support PostgreSQL EXTRACT(field FROM expr) syntax.
-			if name == "extract" && len(args) == 0 && p.tok.kind == tokIdent {
+			if name == "extract" && len(state.arguments) == start && p.tok.kind == tokIdent {
 				fieldTok := p.tok
 				p.advance()
 				if p.atKeyword(kwFrom) {
 					p.advance()
 					lit := p.newScalar(ScalarLiteral, fieldTok.pos)
 					lit.Value = Operand{Kind: OperandString, Text: fieldTok.text, Pos: fieldTok.pos}
-					args = append(args, ScalarWhen{Result: lit, Pos: fieldTok.pos})
+					state.arguments = append(state.arguments, lit)
 					arg, err := p.parseScalarExpression(ctx)
 					if err != nil {
 						return nil, err
 					}
-					args = append(args, ScalarWhen{Result: arg, Pos: arg.Pos})
+					state.arguments = append(state.arguments, arg)
 					break
 				}
 				path, err := p.continuePath(fieldTok, ctx == scalarSelect)
@@ -453,13 +462,13 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 				}
 				arg := p.newScalar(ScalarPath, fieldTok.pos)
 				arg.Path = path
-				args = append(args, ScalarWhen{Result: arg, Pos: arg.Pos})
+				state.arguments = append(state.arguments, arg)
 			} else {
 				arg, err := p.parseScalarExpression(ctx)
 				if err != nil {
 					return nil, err
 				}
-				args = append(args, ScalarWhen{Result: arg, Pos: arg.Pos})
+				state.arguments = append(state.arguments, arg)
 			}
 			if p.tok.kind != tokComma {
 				break
@@ -472,6 +481,13 @@ func (p *Parser) parseBuiltinScalarFunc(name string, ctx scalarExprContext) (*Sc
 	}
 	node := p.newScalar(ScalarFunc, head.pos)
 	node.Value = Operand{Kind: OperandString, Text: name, Pos: head.pos}
-	node.Whens = args
+	args := state.arguments[start:]
+	if name == "pg_input_is_valid" && len(args) != 2 {
+		return nil, p.errAt(head.pos, "pg_input_is_valid requires 2 arguments")
+	}
+	node.Whens = state.whenRuns.allocDirty(len(args))
+	for i, arg := range args {
+		node.Whens[i] = ScalarWhen{Result: arg, Pos: arg.Pos}
+	}
 	return node, nil
 }

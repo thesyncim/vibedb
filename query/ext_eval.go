@@ -129,7 +129,7 @@ func maybeExtOrCustomFuncName(name string) bool {
 		"jsonb_extract_path", "jsonb_extract_path_text", "jsonb_pretty", "jsonb_set", "jsonb_strip_nulls", "jsonb_typeof",
 		"lastval", "left", "length", "ln", "log", "log10", "lower", "lpad", "ltrim",
 		"md5", "mod", "nextval", "now", "obj_description", "octet_length",
-		"pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence", "pg_table_is_visible",
+		"pg_get_constraintdef", "pg_get_expr", "pg_get_indexdef", "pg_get_serial_sequence", "pg_input_is_valid", "pg_table_is_visible",
 		"pi", "pow", "power",
 		"regexp_count", "regexp_like", "regexp_replace", "regexp_substr",
 		"repeat", "replace", "reverse", "right", "round", "rpad", "rtrim",

@@ -30,7 +30,7 @@ func builtinScalarFuncValueType(name string) ValueType {
 		"array_length", "cardinality", "regexp_count",
 		"nextval", "currval", "setval", "lastval":
 		return TypeNumber
-	case "starts_with", "regexp_like", "pg_table_is_visible":
+	case "starts_with", "regexp_like", "pg_table_is_visible", "pg_input_is_valid":
 		return TypeBool
 	case "json_build_object", "jsonb_build_object", "json_build_array", "jsonb_build_array",
 		"to_json", "to_jsonb", "json_extract_path", "jsonb_extract_path",
@@ -978,6 +978,23 @@ func (r *statementScalar) evalFunc(
 		start := len(*arena)
 		*arena = utf8.AppendRune(*arena, ch)
 		return arenaStringValue(arena, start), nil
+	case "pg_input_is_valid":
+		if argc != 2 {
+			return statementScalarValue{}, fmt.Errorf("%w: pg_input_is_valid requires 2 arguments", ErrScalarType)
+		}
+		text, err := requireStringArg(name, r.values[argIdx[0]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		target, err := requireStringArg(name, r.values[argIdx[1]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		valid, err := pgInputIsValid(text, target, cancel)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		return statementScalarValue{value: scalar{kind: kindBool, bval: valid}}, nil
 	case "starts_with":
 		if argc != 2 {
 			return statementScalarValue{}, fmt.Errorf("%w: starts_with requires 2 arguments", ErrScalarType)
