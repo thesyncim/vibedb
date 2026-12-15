@@ -2381,7 +2381,7 @@ func (d *DeltaOverlay) TraverseTypedInto(
 		return dst
 	}
 	defer d.Unpin()
-	return traverseTypedInto(d.base, d, seeds, maxHops, dir, filter, scratch, dst)
+	return TraversePinnedInto(nil, d, seeds, maxHops, dir, filter, scratch, dst)
 }
 
 // ShortestPathInto runs Reader.ShortestPathInto over base + overlay live edges

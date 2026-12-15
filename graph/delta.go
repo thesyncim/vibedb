@@ -843,14 +843,11 @@ func (d *DeltaOverlay) TraverseTypedInto(
 	for _, s := range seeds {
 		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
 	}
-	scratch.outBuf = d.inner.TraverseTypedInto(
-		scratch.seedBuf, maxHops, vgraph.Direction(dir),
-		toVGraphEdgeFilter(filter), &scratch.inner, scratch.outBuf[:0],
-	)
-	for _, id := range scratch.outBuf {
-		dst = append(dst, NodeID(id))
+	if !d.inner.Pin() {
+		return dst
 	}
-	return dst
+	defer d.inner.Unpin()
+	return vgraph.TraversePinnedInto(nil, d.inner, scratch.seedBuf, maxHops, vgraph.Direction(dir), toVGraphEdgeFilter(filter), &scratch.inner, dst)
 }
 
 // ShortestPathInto appends a deterministic minimum-cost path from src to dst
