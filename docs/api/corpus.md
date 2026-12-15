@@ -51,9 +51,11 @@ ordinal within a generation. Rebuild filters from document IDs with
 
 ## Traverse a graph split across machines
 
-Use `graph.DistributedTraversal` for bounded breadth-first searches. It
-preserves the local visit order for the same adjacency rows, seeds, direction
-and edge filter. Other algorithms still run on a local analyzer.
+Use `graph.DistributedTraversal` for breadth-first search, shortest paths,
+personalized PageRank, and weak or strong components. Shards filter and
+page through adjacency rows. The coordinator runs the algorithm and
+keeps up to 64 pages per analysis worker. It requests pages sequentially,
+so network latency matters when the working set exceeds the cache.
 
 1. Choose one immutable generation. Divide its global node IDs into contiguous
    ranges. On each owner, call `graph.NewTraversalShard(source, start, end)`.
@@ -89,8 +91,70 @@ rows. Cancellation takes effect between pages. Set a deadline to interrupt
 a blocked read. On a stream failure, discard the connection and client.
 The walk returns the original output prefix and an error.
 
-See the [multi-shard tests](../../graph/distributed_test.go) for a complete
-setup using connected Go streams.
+### Choose an algorithm
+
+Pass a separate `graph.AnalysisScratch` per concurrent worker. Its zero value
+grows to fit the largest operation. Reuse output slices across calls. The
+table gives the size of the main working arrays per node, excluding outputs,
+page buffers and transport storage.
+
+| Method | Result | Bytes per node |
+| --- | --- | ---: |
+| `TraverseTypedInto` | BFS order, using `DistributedScratch` | 1 bit |
+| `ShortestPathInto` | Fewest hops with a nil weight | 12 |
+| `ShortestPathInto` | Minimum cost with a pure edge weight function | 24 |
+| `PPRInto` | Fixed-point personalized scores in descending order | 20 |
+| `WeaklyConnectedComponentsInto` | Components ordered by smallest member | 12 |
+| `StronglyConnectedComponentsInto` | Components in reverse topological order | 28 |
+
+Paths use the [local tie rules](../../graph/analyzer.go). The weighted path
+requests edge metadata from each shard. Use the same protocol version on
+both ends. Set a positive `PPRConfig.TopK` to limit the number of scores.
+Use `scratch.LastStats()` to inspect PageRank pushes and residual mass.
+
+### Work with graphs larger than RAM
+
+Open an immutable image with `graph.OpenVGraph(path)`. Use
+`graph.NewReaderTraversalShard(reader, start, end)` to serve an interval
+directly from the mapping. Each owner needs access to the complete image.
+Keep it open and immutable while serving. By contrast, `NewTraversalShard`
+can read a partition alone and copies its rows into memory.
+
+On supported Unix systems, opening a mapped graph with edges and more
+than 1,048,576 nodes needs eight temporary disk bytes per node for mirror
+validation. Set `TMPDIR` to a disk-backed directory with enough free space.
+Byte-slice readers and systems without this mapping support use heap memory
+for validation.
+
+Use a file workspace to put the coordinator arrays and node outputs on disk.
+The example uses a previously constructed traversal and consumes the result
+before releasing the mapping.
+
+```go
+work, err := graph.NewFileWorkspace(dir, nodes)
+if err != nil {
+    return err
+}
+defer work.Close()
+members, offsets, err := walk.StronglyConnectedComponentsInto(
+    ctx, graph.EdgeFilter{}, &work.Analysis, work.Nodes, work.Offsets)
+if err != nil {
+    return err
+}
+for i := 1; i < len(offsets); i++ {
+    visit(members[offsets[i-1]:offsets[i]])
+}
+```
+
+Budget `36*n + 8*ceil(n/64) + 4` bytes of temporary disk space per worker
+for `n` nodes. Creation writes the file before mapping it. Use a disk-backed
+directory and a 64-bit process for large images. The OS controls resident
+pages. Random walks can cause disk reads under pressure. The workspace is
+temporary and holds no durable graph data. Do not copy it or retain slices
+after closing it. Unsupported systems return `errors.ErrUnsupported`.
+
+See the [multi-shard tests](../../graph/distributed_test.go) and
+[TCP and mapped examples](../../graph/analysis_test.go).
 
 ## Check the implementation
 

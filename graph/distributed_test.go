@@ -195,3 +195,55 @@ func TestTraversalSharedStreams(t *testing.T) {
 		})
 	}
 }
+
+type shortRead struct{ io.Reader }
+
+func (s shortRead) Read(b []byte) (int, error) { return s.Reader.Read(b[:min(3, len(b))]) }
+
+func TestTraversalFragmentedFrames(t *testing.T) {
+	var buf bytes.Buffer
+	scratch := make([]byte, 256)
+	ids := []NodeID{1, 2, InvalidNodeID, 5}
+	if err := writeIDs(&buf, scratch, responseHeader, ids); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readIDs(shortRead{&buf}, scratch, responseHeader, nil, 16)
+	if err != nil || !slices.Equal(got, ids) {
+		t.Fatal(got, err)
+	}
+}
+
+func TestTraversalChainRequests(t *testing.T) {
+	const n = 4096
+	calls := 0
+	client := expandFunc(func(q *Expansion, p *ExpansionPage) error {
+		calls++
+		for _, u := range q.Sources {
+			if u+1 < n {
+				p.IDs = append(p.IDs, u+1)
+			}
+			p.IDs = append(p.IDs, InvalidNodeID)
+		}
+		return nil
+	})
+	d, err := NewDistributedTraversal(7, n, []TraversalRoute{{TraversalRange{7, 0, n}, client}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s DistributedScratch
+	for _, hops := range []int{n, 13, n} {
+		calls = 0
+		got, err := d.TraverseTypedInto(t.Context(), []NodeID{0}, hops, DirOut, EdgeFilter{}, &s, nil)
+		if err != nil || len(got) != min(n, hops+1) {
+			t.Fatal(len(got), err)
+		}
+		for i, id := range got {
+			if int(id) != i {
+				t.Fatalf("node %d at %d", id, i)
+			}
+		}
+		if calls > 1+(len(got)+blockRows-1)/blockRows {
+			t.Fatalf("%d calls for %d nodes", calls, len(got))
+		}
+	}
+}

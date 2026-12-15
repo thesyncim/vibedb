@@ -3,6 +3,7 @@ package graph
 import (
 	"encoding/binary"
 	"io"
+	"slices"
 	"sync"
 )
 
@@ -11,14 +12,17 @@ import (
 // Replace the client and connection after any protocol or I/O error.
 type TraversalClient struct {
 	mu     sync.Mutex
-	stream io.ReadWriter
+	reader io.Reader
+	writer io.Writer
 	buf    [responseHeader + 4*(expansionPage+expansionBatch)]byte
 	failed error
 }
 
 // NewTraversalClient binds one connection to one remote shard.
 func NewTraversalClient(stream io.ReadWriter) *TraversalClient {
-	return &TraversalClient{stream: stream}
+	// Convert interfaces once. Repeating io.ReadWriter to io.Reader and
+	// io.Writer assertions on each frame can allocate runtime cache entries.
+	return &TraversalClient{reader: stream, writer: stream}
 }
 
 // All integers are little endian. Requests carry magic/version, source count,
@@ -47,7 +51,10 @@ func writeIDs(w io.Writer, buf []byte, header int, ids []NodeID) error {
 }
 
 func readIDs(r io.Reader, buf []byte, header int, dst []NodeID, maxIDs int) ([]NodeID, error) {
-	if _, err := io.ReadFull(r, buf[:header]); err != nil {
+	// The stream is lockstep: neither peer can send another frame before
+	// this one is answered. Read the common single-write frame in one call.
+	got, err := io.ReadAtLeast(r, buf, header)
+	if err != nil {
 		return dst, err
 	}
 	if binary.LittleEndian.Uint32(buf) != traversalMagic {
@@ -61,12 +68,15 @@ func readIDs(r io.Reader, buf []byte, header int, dst []NodeID, maxIDs int) ([]N
 		return dst, ErrExpansion
 	}
 	body := buf[header : header+int(n)*4]
-	if _, err := io.ReadFull(r, body); err != nil {
+	if got > header+len(body) {
+		return dst, ErrExpansion
+	}
+	if _, err := io.ReadFull(r, body[got-header:]); err != nil {
 		return dst, err
 	}
-	dst = dst[:0]
-	for i := range int(n) {
-		dst = append(dst, NodeID(binary.LittleEndian.Uint32(body[i*4:])))
+	dst = slices.Grow(dst[:0], int(n))[:n]
+	for i := range dst {
+		dst[i] = NodeID(binary.LittleEndian.Uint32(body[i*4:]))
 	}
 	return dst, nil
 }
@@ -89,17 +99,20 @@ func (c *TraversalClient) Expand(q *Expansion, p *ExpansionPage) error {
 	le.PutUint64(b[24:], q.Skip)
 	le.PutUint32(b[32:], uint32(q.Filter.MaxFromDay))
 	b[36], b[37], b[38], b[39] = byte(q.Direction), 0, byte(q.Filter.Type), q.Filter.MinConfidence
+	if q.Details {
+		b[37] |= 4
+	}
 	if q.Filter.HasType {
 		b[37] |= 1
 	}
 	if q.Filter.HasMaxFromDay {
 		b[37] |= 2
 	}
-	if err := writeIDs(c.stream, b, requestHeader, q.Sources); err != nil {
+	if err := writeIDs(c.writer, b, requestHeader, q.Sources); err != nil {
 		c.failed = err
 		return err
 	}
-	p.IDs, c.failed = readIDs(c.stream, b, responseHeader, p.IDs, expansionPage+len(q.Sources))
+	p.IDs, c.failed = readIDs(c.reader, b, responseHeader, p.IDs, expansionPage+len(q.Sources))
 	if c.failed != nil {
 		return c.failed
 	}
@@ -112,16 +125,19 @@ func (c *TraversalClient) Expand(q *Expansion, p *ExpansionPage) error {
 // connection when this returns. Each connection owns its buffers.
 func (s *TraversalShard) ServeTraversal(stream io.ReadWriter) error {
 	b := make([]byte, responseHeader+4*(expansionPage+expansionBatch))
-	var q Expansion
-	var p ExpansionPage
+	var reader io.Reader = stream
+	var writer io.Writer = stream
+	q := Expansion{Sources: make([]NodeID, 0, expansionBatch)}
+	p := ExpansionPage{IDs: make([]NodeID, 0, expansionPage+expansionBatch)}
 	le := binary.LittleEndian
 	for {
 		var err error
-		q.Sources, err = readIDs(stream, b, requestHeader, q.Sources, expansionBatch)
+		q.Sources, err = readIDs(reader, b, requestHeader, q.Sources, expansionBatch)
 		if err != nil {
 			return err
 		}
-		if b[37]&^3 != 0 {
+		q.Details = b[37]&4 != 0
+		if b[37]&^7 != 0 {
 			return ErrExpansion
 		}
 		q.Range = TraversalRange{le.Uint64(b[8:]), NodeID(le.Uint32(b[16:])), NodeID(le.Uint32(b[20:]))}
@@ -139,7 +155,7 @@ func (s *TraversalShard) ServeTraversal(stream io.ReadWriter) error {
 			return err
 		}
 		le.PutUint64(b[8:], p.Next)
-		if err := writeIDs(stream, b, responseHeader, p.IDs); err != nil {
+		if err := writeIDs(writer, b, responseHeader, p.IDs); err != nil {
 			return err
 		}
 	}

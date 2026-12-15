@@ -12,7 +12,7 @@ type TraversalRoute struct {
 	Client Expander
 }
 
-// DistributedTraversal routes typed BFS to a gap-free set of shards.
+// DistributedTraversal routes graph queries to a gap-free set of shards.
 type DistributedTraversal struct {
 	routes []TraversalRoute
 	count  NodeID
@@ -50,8 +50,11 @@ func (d *DistributedTraversal) owner(id NodeID) int {
 // DistributedScratch is private to one concurrent walk. It reuses one
 // visited bit per node and a bounded request and page per contacted shard.
 type DistributedScratch struct {
+	fixed   bool
+	limit   NodeID
 	visited []uint64
 	batches []adjacencyBatch
+	chain   *AnalysisScratch
 	owners  [expansionBatch]int
 	seeds   []NodeID
 }
@@ -90,8 +93,14 @@ func (d *DistributedTraversal) TraverseTypedInto(ctx context.Context, seeds []No
 	if s == nil {
 		s = &DistributedScratch{}
 	}
+	if s.fixed && s.limit < d.count {
+		return dst, ErrAnalysisCapacity
+	}
 	n := int((uint64(d.count) + 63) / 64)
 	if len(s.visited) < n {
+		if s.fixed {
+			return dst, ErrAnalysisCapacity
+		}
 		s.visited = make([]uint64, n)
 	}
 	if len(s.batches) < len(d.routes) {
@@ -111,8 +120,50 @@ func (d *DistributedTraversal) TraverseTypedInto(ctx context.Context, seeds []No
 			dst = append(dst, id)
 		}
 	}
+	var chain analysisRun
+	previous := InvalidNodeID
 	for hop := 0; hop < maxHops && head < len(dst); hop++ {
 		end := len(dst)
+		// A single-source frontier cannot batch across peers. If it is
+		// walking consecutive ordinals, prefetch adjacent rows on this owner.
+		// Consume only the requested row and preserve hop limits and BFS order.
+		if end-head == 1 {
+			u := dst[head]
+			sequential := previous != InvalidNodeID && u == previous+1
+			previous = u
+			if sequential {
+				if chain.s == nil {
+					if s.chain == nil {
+						s.chain = &AnalysisScratch{}
+					}
+					var err error
+					chain, err = d.begin(ctx, s.chain, dir, filter, false, 0)
+					if err != nil {
+						return prefix, err
+					}
+				}
+				var skip uint64
+				for {
+					ids, next, err := chain.row(u, skip)
+					if err != nil {
+						return prefix, err
+					}
+					for _, v := range ids {
+						if s.visit(v) {
+							dst = append(dst, v)
+						}
+					}
+					if next == 0 {
+						break
+					}
+					skip = next
+				}
+				head++
+				continue
+			}
+		} else {
+			previous = InvalidNodeID
+		}
 		for head < end {
 			limit := head + min(expansionBatch, end-head)
 			for i, id := range dst[head:limit] {

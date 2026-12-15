@@ -98,3 +98,17 @@ func TestDistributedTraversalZeroAlloc(t *testing.T) {
 		t.Fatalf("got %g allocs per traversal", n)
 	}
 }
+
+func TestAnalysisNetworkZeroAlloc(t *testing.T) {
+	v, d := mappedGraph(t, 257)
+	tcpTraversal(t, d)
+	w := fileWork(t, v.NodeCount())
+	for _, op := range analysisCases {
+		t.Run(op, func(t *testing.T) {
+			run := analysisCase(t, d, op, w)
+			if n := testing.AllocsPerRun(10, run); n != 0 {
+				t.Fatalf("%s: %g allocations per TCP call", op, n)
+			}
+		})
+	}
+}

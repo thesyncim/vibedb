@@ -1,6 +1,10 @@
 package graph
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/thesyncim/vibedb/internal/vgraph"
+)
 
 // A TraversalRange owns [Start, End) in one dense graph generation.
 // Both directions retain global target IDs, including cross-shard edges.
@@ -17,6 +21,9 @@ type Expansion struct {
 	Direction Direction
 	Filter    EdgeFilter
 	Skip      uint64
+	// Details encodes each target as four words: target, span, day and
+	// packed type (low byte), confidence and condition (upper 16 bits).
+	Details bool
 }
 
 // ExpansionPage carries matching target IDs in adjacency order. InvalidNodeID
@@ -43,19 +50,23 @@ var (
 	ErrExpansion      = errors.New("graph: invalid adjacency batch or page")
 )
 
-// TraversalShard holds the two adjacency indexes needed for typed BFS.
-// It does not retain the source view, node metadata, spans or payloads.
+// TraversalShard serves incoming and outgoing rows from either a private
+// adjacency copy or a borrowed immutable VGraphReader.
 type TraversalShard struct {
 	owned   TraversalRange
 	offsets []uint64 // outgoing start, incoming start, next outgoing start
-	edges   []traversalEdge
+	edges   []vgraph.CSREdge
+	reader  *VGraphReader
 }
 
-type traversalEdge struct {
-	target     NodeID
-	day        Day
-	kind       EdgeType
-	confidence uint8
+// NewReaderTraversalShard serves a range directly from a sealed reader.
+// OpenVGraph uses a file mapping on supported systems. Keep the reader open
+// until serving stops. Every expansion pins it independently.
+func NewReaderTraversalShard(v *VGraphReader, start, end NodeID) (*TraversalShard, error) {
+	if v == nil || v.inner == nil || v.Closed() || start >= end || uint32(end) > v.NodeCount() {
+		return nil, ErrTraversalRange
+	}
+	return &TraversalShard{owned: TraversalRange{v.Generation(), start, end}, reader: v}, nil
 }
 
 // TraversalSource provides adjacency rows in global ID order within a
@@ -75,6 +86,10 @@ func NewTraversalShard(v TraversalSource, start, end NodeID) (*TraversalShard, e
 	if v == nil || start >= end || uint32(end) > v.NodeCount() || uint64(end-start)*2+1 > uint64(^uint(0)>>1) {
 		return nil, ErrTraversalRange
 	}
+	closed, _ := v.(interface{ Closed() bool })
+	if closed != nil && closed.Closed() {
+		return nil, ErrTraversalRange
+	}
 	s := &TraversalShard{owned: TraversalRange{v.Generation(), start, end}, offsets: make([]uint64, 1, 2*int(end-start)+1)}
 	count := v.NodeCount()
 	var buf []Edge
@@ -88,6 +103,9 @@ func NewTraversalShard(v TraversalSource, start, end NodeID) (*TraversalShard, e
 			return nil, err
 		}
 	}
+	if closed != nil && closed.Closed() || v.Generation() != s.owned.Generation || v.NodeCount() != count {
+		return nil, ErrTraversalRange
+	}
 	return s, nil
 }
 
@@ -96,7 +114,7 @@ func (s *TraversalShard) appendRow(row []Edge, count uint32) error {
 		if uint32(e.Target) >= count {
 			return ErrInvalidNodeID
 		}
-		s.edges = append(s.edges, traversalEdge{e.Target, e.FromDay, e.Type, e.Confidence})
+		s.edges = append(s.edges, toVGraphEdge(e))
 	}
 	s.offsets = append(s.offsets, uint64(len(s.edges)))
 	return nil
@@ -116,43 +134,84 @@ func (s *TraversalShard) Expand(q *Expansion, p *ExpansionPage) error {
 	}
 	p.IDs = p.IDs[:0]
 	p.Next = 0
+	if s.reader != nil {
+		if !s.reader.inner.Pin() {
+			return ErrTraversalRange
+		}
+		defer s.reader.inner.Unpin()
+	}
 	budget := expansionPage
+	if q.Details {
+		budget /= 4
+	}
 	skip := q.Skip
 	for _, id := range q.Sources {
 		if id < s.owned.Start || id >= s.owned.End {
 			return ErrTraversalRange
 		}
-		i := 2 * int(id-s.owned.Start)
-		lo, hi := s.offsets[i], s.offsets[i+2]
-		switch q.Direction {
-		case 0, DirOut:
-			hi = s.offsets[i+1]
-		case DirIn:
-			lo = s.offsets[i+1]
-		}
-		if skip > hi-lo {
-			return ErrExpansion
-		}
-		row := s.edges[lo+skip : hi]
-		take := min(len(row), budget)
-		if q.Filter == (EdgeFilter{}) {
-			for _, e := range row[:take] {
-				p.IDs = append(p.IDs, e.target)
+		var out, in []vgraph.CSREdge
+		if s.reader != nil {
+			if q.Direction != DirIn {
+				out = s.reader.inner.RawOutEdges(uint32(id))
+			}
+			if q.Direction&DirIn != 0 {
+				in = s.reader.inner.RawInEdges(uint32(id))
 			}
 		} else {
-			for _, e := range row[:take] {
-				if q.Filter.Matches(Edge{Type: e.kind, Confidence: e.confidence, FromDay: e.day}) {
-					p.IDs = append(p.IDs, e.target)
-				}
+			i := 2 * int(id-s.owned.Start)
+			out = s.edges[s.offsets[i]:s.offsets[i+1]]
+			in = s.edges[s.offsets[i+1]:s.offsets[i+2]]
+			if q.Direction == DirIn {
+				out = nil
+			}
+			if q.Direction&DirIn == 0 {
+				in = nil
 			}
 		}
-		if take < len(row) {
-			p.Next = skip + uint64(take)
-			return nil
+		if skip > uint64(len(out))+uint64(len(in)) {
+			return ErrExpansion
+		}
+		scanned := skip
+		row := out
+		for side := 0; side < 2; side++ {
+			if side == 1 {
+				row = in
+			}
+			if skip >= uint64(len(row)) {
+				skip -= uint64(len(row))
+				continue
+			}
+			row = row[skip:]
+			skip = 0
+			take := min(len(row), budget)
+			if !q.Details && q.Filter == (EdgeFilter{}) {
+				if take >= 32 {
+					p.IDs = appendTargets(p.IDs, row[:take])
+				} else {
+					for _, e := range row[:take] {
+						p.IDs = append(p.IDs, NodeID(e.Target))
+					}
+				}
+			} else {
+				for _, e := range row[:take] {
+					if !q.Filter.Matches(fromVGraphEdge(e)) {
+						continue
+					}
+					p.IDs = append(p.IDs, NodeID(e.Target))
+					if q.Details {
+						p.IDs = append(p.IDs, NodeID(e.Span), NodeID(e.FromDay), NodeID(e.Type)|NodeID(e.Conf)<<8|NodeID(e.Cond)<<16)
+					}
+				}
+			}
+			scanned += uint64(take)
+			budget -= take
+			if take < len(row) {
+				p.Next = scanned
+				return nil
+			}
 		}
 		p.IDs = append(p.IDs, InvalidNodeID)
 		skip = 0
-		budget -= take
 		if budget == 0 {
 			break
 		}

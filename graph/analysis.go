@@ -1,0 +1,214 @@
+package graph
+
+import (
+	"context"
+	"errors"
+	"unsafe"
+)
+
+// AnalysisScratch belongs to one worker. The zero value grows on demand.
+// Pages are invalidated between queries, including after transport errors.
+type AnalysisScratch struct {
+	work        []byte
+	fixed       bool
+	limit       NodeID
+	initialized []uint64
+	pages       [64]analysisPage
+	query       Expansion
+	sources     [blockRows]NodeID
+	neighbors   [expansionPage]NodeID
+	stats       PPRStats
+}
+
+// LastStats reports mass accounting for the most recent distributed PPR run.
+func (s *AnalysisScratch) LastStats() PPRStats { return s.stats }
+
+// WorkingBytes counts retained algorithm arrays and page payloads, excluding
+// caller outputs, fixed headers and transport buffers.
+func (s *AnalysisScratch) WorkingBytes() int {
+	n := cap(s.work) + 8*cap(s.initialized)
+	for i := range s.pages {
+		n += 4 * cap(s.pages[i].page.IDs)
+	}
+	return n
+}
+
+var ErrAnalysisCapacity = errors.New("graph: analysis exceeds workspace capacity")
+
+const blockRows = 64
+
+type analysisPage struct {
+	first      NodeID
+	rows       int
+	skip, next uint64
+	ends       [blockRows + 1]uint16
+	page       ExpansionPage
+}
+
+type analysisRun struct {
+	d      *DistributedTraversal
+	s      *AnalysisScratch
+	ctx    context.Context
+	data   []byte
+	stride int
+}
+
+func (d *DistributedTraversal) begin(ctx context.Context, s *AnalysisScratch, dir Direction, f EdgeFilter, details bool, width int) (analysisRun, error) {
+	if err := ctx.Err(); err != nil {
+		return analysisRun{}, err
+	}
+	if dir == 0 {
+		dir = DirOut
+	}
+	if dir & ^DirBoth != 0 {
+		return analysisRun{}, ErrExpansion
+	}
+	if s == nil {
+		s = &AnalysisScratch{}
+	}
+	size := uint64(d.count) * uint64(width)
+	if size > uint64(^uint(0)>>1) || s.fixed && (d.count > s.limit || size > uint64(len(s.work))) {
+		return analysisRun{}, ErrAnalysisCapacity
+	}
+	if len(s.work) < int(size) {
+		s.work = make([]byte, size)
+	}
+	for i := range s.pages {
+		s.pages[i].rows = 0
+	}
+	s.query = Expansion{Direction: dir, Filter: f, Details: details}
+	stride := 1
+	if details {
+		stride = 4
+	}
+	return analysisRun{d, s, ctx, s.work[:size], stride}, nil
+}
+
+// Take pointer-free arrays from the same aligned heap or mapped byte region.
+// Each algorithm takes its 64-bit arrays first, followed by 32-bit arrays.
+func takeArray[T ~uint32 | ~uint64](r *analysisRun) []T {
+	n := int(r.d.count)
+	if n == 0 {
+		return nil
+	}
+	var v T
+	size := n * int(unsafe.Sizeof(v))
+	a := unsafe.Slice((*T)(unsafe.Pointer(&r.data[0])), n)
+	r.data = r.data[size:]
+	return a
+}
+
+// row fetches contiguous rows together. A row split by a batch boundary
+// is refetched on its own so a DFS cursor can always replay the same page
+// after eviction. Only the first row can have a continuation.
+func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	block := u / blockRows
+	p := &r.s.pages[block%NodeID(len(r.s.pages))]
+	if p.skip == skip && u >= p.first && u-p.first < NodeID(p.rows) {
+		i := u - p.first
+		return p.page.IDs[p.ends[i] : p.ends[i+1]-1], p.next, nil
+	}
+	route := r.d.routes[r.d.owner(u)]
+	first := max(route.Range.Start, block*blockRows)
+	// Do not repeatedly fetch a hub at the start of this block when
+	// scanning the smaller rows after it.
+	if p.rows != 0 && p.first >= first && p.first < u {
+		first = u
+	}
+	n := min(NodeID(blockRows), route.Range.End-first, blockRows-(first%blockRows))
+	if skip != 0 {
+		first = u
+		n = 1
+	}
+	for {
+		p.rows = 0
+		q := &r.s.query
+		q.Range, q.Skip, q.Sources = route.Range, skip, r.s.sources[:n]
+		for i := range q.Sources {
+			q.Sources[i] = first + NodeID(i)
+		}
+		p.page.IDs, p.page.Next = p.page.IDs[:0], 0
+		if err := route.Client.Expand(q, &p.page); err != nil {
+			return nil, 0, err
+		}
+		if err := r.ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		ids := p.page.IDs
+		if len(ids) > expansionPage+int(n) {
+			return nil, 0, ErrExpansion
+		}
+		p.first, p.skip, p.next = first, skip, 0
+		for i := 0; i < len(ids); {
+			if p.rows == int(n) {
+				return nil, 0, ErrExpansion
+			}
+			if ids[i] == InvalidNodeID {
+				i++
+				p.rows++
+				p.ends[p.rows] = uint16(i)
+			} else {
+				if ids[i] >= r.d.count || i+r.stride > len(ids) {
+					return nil, 0, ErrExpansion
+				}
+				i += r.stride
+			}
+		}
+		next := p.page.Next
+		if len(ids)-p.rows > expansionPage {
+			return nil, 0, ErrExpansion
+		}
+		if next == 0 {
+			if p.rows == 0 || int(p.ends[p.rows]) != len(ids) {
+				return nil, 0, ErrExpansion
+			}
+		} else {
+			if p.rows == int(n) || next <= skip || next-skip > uint64(expansionPage/r.stride) {
+				return nil, 0, ErrExpansion
+			}
+			if p.rows == 0 && first == u {
+				p.rows, p.ends[1], p.next = 1, uint16(len(ids)+1), next
+				return ids, next, nil
+			}
+		}
+		if i := u - first; i < NodeID(p.rows) {
+			return ids[p.ends[i] : p.ends[i+1]-1], 0, nil
+		}
+		if n == 1 {
+			return nil, 0, ErrExpansion
+		}
+		n -= u - first
+		first = u
+	}
+}
+
+// lazyZero initializes 4 KiB runs only on first access. A small search over
+// a large mapping should not dirty four bytes per node before its first hop.
+type lazyZero struct {
+	values []uint32
+	bits   []uint64
+}
+
+func (r *analysisRun) lazy(values []uint32) lazyZero {
+	n := int((uint64(len(values)) + 65535) / 65536)
+	if len(r.s.initialized) < n {
+		r.s.initialized = make([]uint64, n)
+	} else {
+		clear(r.s.initialized[:n])
+	}
+	return lazyZero{values, r.s.initialized[:n]}
+}
+
+func (z lazyZero) ensure(id NodeID) {
+	word := &z.bits[id>>16]
+	bit := uint64(1) << ((id >> 10) & 63)
+	if *word&bit != 0 {
+		return
+	}
+	*word |= bit
+	start := int(id) &^ 1023
+	clear(z.values[start:][:min(1024, len(z.values)-start)])
+}
