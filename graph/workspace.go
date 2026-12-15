@@ -69,3 +69,42 @@ func (w *FileWorkspace) Close() error {
 	*w = FileWorkspace{Analysis: AnalysisScratch{fixed: true}, Traversal: DistributedScratch{fixed: true}, Intersection: IntersectScratch{remote: w.Intersection.remote}}
 	return release()
 }
+
+// PageRankWorkspace reserves just the two global score vectors on disk.
+// Use one per worker. Do not copy it or retain score slices after Close.
+type PageRankWorkspace struct {
+	Analysis AnalysisScratch
+	release  func() error
+}
+
+// NewPageRankWorkspace reserves 16 bytes per node for local or distributed
+// PageRank. Use NewFileWorkspace for a worker that also needs path outputs.
+func NewPageRankWorkspace(dir string, nodeCount uint32) (*PageRankWorkspace, error) {
+	size := uint64(nodeCount) * 16
+	if size > uint64(^uint(0)>>1) {
+		return nil, ErrAnalysisCapacity
+	}
+	w := &PageRankWorkspace{Analysis: AnalysisScratch{fixed: true, limit: NodeID(nodeCount)}}
+	if size == 0 {
+		return w, nil
+	}
+	b, release, err := vgraph.MapGraphWork(dir, int(size))
+	if err != nil {
+		return nil, err
+	}
+	w.Analysis.work, w.release = b, release
+	return w, nil
+}
+
+// Close releases both vectors. Finish all reads before calling it.
+func (w *PageRankWorkspace) Close() error {
+	if w == nil {
+		return nil
+	}
+	release := w.release
+	*w = PageRankWorkspace{Analysis: AnalysisScratch{fixed: true}}
+	if release == nil {
+		return nil
+	}
+	return release()
+}

@@ -181,7 +181,7 @@ func (d *DistributedTraversal) SubtreeContains(ctx context.Context, root, node N
 func (g *graphPages) intersects(root NodeID, ids []NodeID) (bool, error) {
 	for len(ids) > 0 {
 		n := min(len(ids), expansionBatch-1)
-		result, err := g.meta.read(g.run.ctx, g.run.d, readContains, root, 0, 0, ids[:n])
+		result, err := g.meta.read(g.run.ctx, &g.run.d, readContains, root, 0, 0, ids[:n])
 		if err != nil {
 			return false, err
 		}

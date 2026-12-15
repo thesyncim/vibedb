@@ -46,6 +46,7 @@ type Expander interface {
 const (
 	expansionBatch = 512
 	expansionPage  = 1024
+	bulkPage       = 16 * expansionPage
 )
 
 var (
@@ -138,7 +139,7 @@ func (s *TraversalShard) Expand(q *Expansion, p *ExpansionPage) error {
 	}
 	p.IDs = p.IDs[:0]
 	p.Next = 0
-	if q.Operation != 0 {
+	if q.Operation != readEdges && q.Operation != ReadBulkEdges {
 		return s.read(q, p)
 	}
 	if s.reader != nil {
@@ -147,7 +148,7 @@ func (s *TraversalShard) Expand(q *Expansion, p *ExpansionPage) error {
 		}
 		defer s.reader.inner.Unpin()
 	}
-	budget := expansionPage
+	budget := q.pageWords()
 	if q.Details {
 		budget /= 4
 	}
@@ -224,4 +225,11 @@ func (s *TraversalShard) Expand(q *Expansion, p *ExpansionPage) error {
 		}
 	}
 	return nil
+}
+
+func (q *Expansion) pageWords() int {
+	if q.Operation == ReadBulkEdges {
+		return bulkPage
+	}
+	return expansionPage
 }

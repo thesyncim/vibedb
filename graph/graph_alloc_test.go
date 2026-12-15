@@ -113,6 +113,33 @@ func TestAnalysisNetworkZeroAlloc(t *testing.T) {
 	}
 }
 
+func TestBulkNetworkZeroAlloc(t *testing.T) {
+	v, d := splitHub(t)
+	w := fileWork(t, v.NodeCount())
+	w.Analysis.BulkPages = true
+	w.Analysis.ReservePages()
+	for _, op := range []string{"Weighted", "GlobalRank10", "PageRank"} {
+		t.Run(op, func(t *testing.T) {
+			run := analysisCase(t, d, op, w)
+			if op == "PageRank" {
+				seed := []NodeID{0}
+				dst := make([]PPRScore, 0, v.NodeCount())
+				run = func() {
+					if _, err := d.PPRInto(t.Context(), seed, PPRConfig{Epsilon: 1, MaxPushes: 4}, &w.Analysis, dst); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if a := testing.AllocsPerRun(5, run); a != 0 {
+				t.Fatalf("%g allocations per call", a)
+			}
+		})
+	}
+	if len(w.Analysis.bulkNeighbors) <= expansionPage {
+		t.Fatal("missing bulk PPR replay")
+	}
+}
+
 func TestPagedNetworkAllocations(t *testing.T) {
 	v := richView(t)
 	d := fullRoutes(t, v, true)
@@ -139,4 +166,15 @@ func TestFileShardAnalysisZeroAlloc(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLocalPageRankZeroAlloc(t *testing.T) {
+	v, _ := mappedGraph(t, 149)
+	var s AnalysisScratch
+	ctx := t.Context()
+	assertGraphZeroAlloc(t, "local PageRank", 20, func() {
+		if _, _, err := v.PageRank(ctx, PageRankConfig{MaxIterations: 5}, &s); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

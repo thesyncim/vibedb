@@ -173,7 +173,12 @@ func (d *DistributedTraversal) PPRInto(ctx context.Context, seeds []NodeID, cfg 
 				return dst, err
 			}
 			if early {
-				ids = append(r.s.neighbors[:0], ids...)
+				if len(ids) > len(r.s.neighbors) {
+					r.s.bulkNeighbors = append(r.s.bulkNeighbors[:0], ids...)
+					ids = r.s.bulkNeighbors
+				} else {
+					ids = append(r.s.neighbors[:0], ids...)
+				}
 			}
 			for _, v := range ids {
 				if err := add(v, share); err != nil {
@@ -198,39 +203,7 @@ func (d *DistributedTraversal) PPRInto(ctx context.Context, seeds []NodeID, cfg 
 			continue
 		}
 		score := PPRScore{Node: v, Score: uint64(p[v])}
-		if cfg.TopK <= 0 {
-			dst = append(dst, score)
-			continue
-		}
-		h := dst[base:]
-		if len(h) < cfg.TopK {
-			dst = append(dst, score)
-			h = dst[base:]
-			i := len(h) - 1
-			for i > 0 {
-				j := (i - 1) / 2
-				if rankOrder(h[j], score) >= 0 {
-					break
-				}
-				h[i] = h[j]
-				i = j
-			}
-			h[i] = score
-		} else if rankOrder(score, h[0]) < 0 {
-			i := 0
-			for i < len(h)/2 {
-				j := 2*i + 1
-				if j+1 < len(h) && rankOrder(h[j], h[j+1]) < 0 {
-					j++
-				}
-				if rankOrder(h[j], score) <= 0 {
-					break
-				}
-				h[i] = h[j]
-				i = j
-			}
-			h[i] = score
-		}
+		dst = appendTopRank(dst, base, cfg.TopK, score, rankOrder)
 	}
 	slices.SortFunc(dst[base:], rankOrder)
 	r.s.stats = stats
@@ -245,4 +218,42 @@ func rankOrder(a, b PPRScore) int {
 		return 0
 	}
 	return 1
+}
+
+// Keep the lowest-priority score at the root. The prefix belongs to the
+// caller and does not participate in selection.
+func appendTopRank[T any](dst []T, base, k int, score T, order func(T, T) int) []T {
+	if k <= 0 {
+		return append(dst, score)
+	}
+	h := dst[base:]
+	if len(h) < k {
+		dst = append(dst, score)
+		h = dst[base:]
+		i := len(h) - 1
+		for i > 0 {
+			j := (i - 1) / 2
+			if order(h[j], score) >= 0 {
+				break
+			}
+			h[i] = h[j]
+			i = j
+		}
+		h[i] = score
+	} else if order(score, h[0]) < 0 {
+		i := 0
+		for i < len(h)/2 {
+			j := 2*i + 1
+			if j+1 < len(h) && order(h[j], h[j+1]) < 0 {
+				j++
+			}
+			if order(h[j], score) <= 0 {
+				break
+			}
+			h[i] = h[j]
+			i = j
+		}
+		h[i] = score
+	}
+	return dst
 }
