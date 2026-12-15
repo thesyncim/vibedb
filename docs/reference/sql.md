@@ -158,6 +158,13 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   `EXCEPT`, you can use `OFFSET n ROWS FETCH NEXT m ROWS ONLY`.
   `FETCH FIRST ROW ONLY` returns at most one row. Use either `LIMIT` or
   `FETCH` for the same result. `WITH TIES` is unsupported.
+- Integer constants accept a signed string after `INT2` (`SMALLINT`), `INT4`
+  (`INTEGER`, `INT`) or `INT8` (`BIGINT`). For example, `INT2 '-0x8000'`
+  gives −32768 and `INT4 '1_000'` gives 1000. Use `0b`, `0o` or `0x` for
+  binary, octal or hex. A leading zero alone keeps the number decimal.
+  Parsing checks the signed 16-, 32- or 64-bit range. Invalid syntax reports
+  `22P02` and overflow reports `22003`. Subsequent arithmetic and result
+  metadata use VibeDB's exact numeric type. The width applies only to input.
 - **Paths & JSON:** Dotted/bracket paths (`profile.name`, `items[0]`,
   `"$doc"`), `->`/`->>`, JSONB `?`/`?|`/`?&`/`jsonb_set`, `ARRAY[...]`/`ANY`/
   `ALL` (over a placeholder, a literal, a path, or a computed array such as

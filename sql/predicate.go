@@ -684,7 +684,7 @@ func directTypedConstantOperand(expr *ScalarExpr) (Operand, bool) {
 	return value, typed && ok
 }
 
-// foldTypedConstantOperand recognizes only source-independent BOOL/TEXT cast
+// foldTypedConstantOperand recognizes typed integers and source-independent BOOL/TEXT cast
 // chains. Successful allocation-free conversions can retain the native
 // path/literal predicate lane. Bad input on a valid outer cast deliberately
 // returns ok=false so execution remains lazy, including in dead CASE arms.
@@ -697,6 +697,9 @@ func foldTypedConstantOperand(expr *ScalarExpr) (Operand, bool, bool) {
 			return Operand{}, false, false
 		}
 		return expr.Value, false, true
+	}
+	if expr.Kind == ScalarCast && expr.TypedConstant && expr.Cast == ScalarCastNumeric && expr.Left != nil && expr.Left.Kind == ScalarLiteral && expr.Left.Value.Kind == OperandNumber {
+		return expr.Left.Value, true, true
 	}
 	if expr.Kind != ScalarCast ||
 		(expr.Cast != ScalarCastText && expr.Cast != ScalarCastBoolean) {
