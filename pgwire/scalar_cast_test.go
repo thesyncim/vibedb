@@ -276,3 +276,26 @@ func TestPGInputIsValidWire(t *testing.T) {
 		t.Fatalf("predicate rows %q", rows)
 	}
 }
+
+func TestPGNumericInputWire(t *testing.T) {
+	c := connect(t)
+	msgs := c.query(`SELECT pg_input_is_valid('1234.567','numeric(8,4)'),
+  pg_catalog.pg_input_is_valid('1234.567','numeric(7,4)'),
+  pg_input_is_valid('1e400000','numeric'),pg_input_is_valid('34xyz','decimal'),
+  pg_input_is_valid('34.5','numeric'),pg_input_is_valid('1e400','float4'),
+  pg_input_is_valid('1e4000','float8')`)
+	rows := rowsOf(t, msgs)
+	if len(rows) != 1 || len(rows[0]) != 7 {
+		t.Fatalf("rows %q", rows)
+	}
+	for i, want := range []string{"t", "f", "f", "f", "t", "f", "f"} {
+		if string(rows[0][i]) != want {
+			t.Fatalf("rows %q", rows)
+		}
+	}
+	bound := extendedSQL(c, "SELECT pg_input_is_valid($1,$2)", [][]byte{[]byte("-99500"), []byte("numeric(2,-3)")})
+	rows = rowsOf(t, bound)
+	if len(rows) != 1 || string(rows[0][0]) != "f" {
+		t.Fatalf("bound rows %q", rows)
+	}
+}
