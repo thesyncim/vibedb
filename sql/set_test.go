@@ -542,3 +542,29 @@ func statementTextForPositions() string {
 	return `SELECT l.id AS key, r.id FROM left_side l JOIN right_side r ON l.id = r.id ` +
 		`UNION ALL SELECT a, b FROM fallback ORDER BY key, "r.id" DESC`
 }
+
+func TestSetPaginationSyntax(t *testing.T) {
+	for _, op := range []string{"UNION ALL", "INTERSECT", "EXCEPT"} {
+		source := "SELECT id FROM a " + op + " SELECT id FROM b "
+		st := parseSetForTest(t, source+"ORDER BY id OFFSET ? ROWS FETCH NEXT ? ROWS ONLY")
+		tail := st.Set.Tail
+		if tail == nil || tail.Params != 2 || tail.Offset.Ordinal != 0 || tail.Limit.Ordinal != 1 {
+			t.Fatalf("%s tail: %+v", op, tail)
+		}
+		st = parseSetForTest(t, source+"FETCH FIRST ROW ONLY")
+		if st.Set.Tail.Limit.Text != "1" {
+			t.Fatal("missing implicit FETCH count")
+		}
+		st = parseSetForTest(t, source+"LIMIT ALL OFFSET 2 ROW")
+		if st.Set.Tail.Limit != nil || st.Set.Tail.Offset.Text != "2" {
+			t.Fatal("unexpected LIMIT ALL semantics")
+		}
+	}
+	for _, prefix := range []string{"SELECT id FROM a ", "SELECT id FROM a UNION SELECT id FROM b "} {
+		for _, suffix := range []string{"LIMIT ALL LIMIT 3", "LIMIT ALL FETCH FIRST ROW ONLY", "FETCH FIRST 2 ROWS WITH TIES", "FETCH NEXT ? ROWS ONLY LIMIT ALL"} {
+			if _, err := Parse(prefix + suffix); err == nil {
+				t.Errorf("accepted %q", prefix+suffix)
+			}
+		}
+	}
+}
