@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -294,5 +295,50 @@ func TestLeaderDiscoverySweepSkipsOnlyAMissedMemberOfALeaderlessMajority(t *test
 				t.Fatalf("sweep returned after %s although followers name the silent member", elapsed)
 			}
 		})
+	}
+}
+
+type blockingLeaderProbe struct {
+	*leaderHedgeTestTransport
+	started  chan struct{}
+	finished chan uint64
+}
+
+func (c *blockingLeaderProbe) ProbeReplicated(ctx context.Context, route ReplicatedRoute, _ ReplicatedEndpoint, _ serviceauthz.Capability) (*shardservice.ReplicatedResponse, error) {
+	c.started <- struct{}{}
+	<-ctx.Done()
+	c.finished <- route.Replicas[0].Member
+	return nil, ctx.Err()
+}
+
+// A direct SQL route can point into storage reused by the next statement.
+func TestLeaderWatchDrainsBeforeRouteReuse(t *testing.T) {
+	executor, client := newLeaderHedgeTestExecutor(t, 5*time.Second)
+	_, hinted, _ := executor.leaderHints.lookup(client.route)
+	n := len(client.route.Replicas) - 1
+	probe := &blockingLeaderProbe{client, make(chan struct{}, n), make(chan uint64, n)}
+	executor.client = probe
+	_, watch := executor.watchLeaderCall(followerReadContext(t), client.route, hinted, 0, leaderCallRead)
+	deadline := time.After(3 * time.Second)
+	for range n {
+		select {
+		case <-probe.started:
+		case <-deadline:
+			watch.finish(true)
+			t.Fatal("leader probes did not start")
+		}
+	}
+	want := client.route.Replicas[0].Member
+	watch.finish(true)
+	clear(client.route.Replicas)
+	for range n {
+		select {
+		case got := <-probe.finished:
+			if got != want {
+				t.Fatalf("probe observed reused route: got %d, want %d", got, want)
+			}
+		default:
+			t.Fatal("probe survived statement completion")
+		}
 	}
 }
