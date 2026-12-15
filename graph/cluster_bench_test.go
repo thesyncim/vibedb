@@ -126,6 +126,17 @@ func TestGraphShardNode(t *testing.T) {
 	clusterMemory(t)
 }
 
+type countedConn struct {
+	net.Conn
+	received *uint64
+}
+
+func (c *countedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	*c.received += uint64(n)
+	return n, err
+}
+
 func clusterWeight(e Edge) uint64 { return 1 + uint64(e.Type) }
 func BenchmarkGraphCluster(b *testing.B) {
 	if os.Getenv("VIBEDB_CLUSTER_CLIENT") != "1" {
@@ -134,6 +145,7 @@ func BenchmarkGraphCluster(b *testing.B) {
 	n := clusterSize(b)
 	var routes []TraversalRoute
 	var calls [4]uint64
+	var received uint64
 	for i := range 4 {
 		addr := fmt.Sprintf("shard%d:9746", i)
 		deadline := time.Now().Add(20 * time.Minute)
@@ -153,7 +165,7 @@ func BenchmarkGraphCluster(b *testing.B) {
 		if err := conn.SetDeadline(time.Now().Add(time.Hour)); err != nil {
 			b.Fatal(err)
 		}
-		client := NewTraversalClient(conn)
+		client := NewTraversalClient(&countedConn{conn, &received})
 		routes = append(routes, TraversalRoute{TraversalRange{1, NodeID(i) * (n / 4), NodeID(i+1) * (n / 4)}, expandFunc(func(q *Expansion, p *ExpansionPage) error {
 			calls[i]++
 			return client.Expand(q, p)
@@ -165,6 +177,7 @@ func BenchmarkGraphCluster(b *testing.B) {
 	}
 	w := fileWork(b, uint32(n))
 	w.Analysis.BulkPages = true
+	w.Analysis.ScanPages = os.Getenv("GRAPH_PAGE_MODE") == "scan"
 	b.Logf("nodes=%d directed_edges=%d shard_bytes=%d", n, uint64(n)*1024, uint64(n)*32784+32)
 	for _, op := range []string{"Shortest", "Weighted", "PageRank"} {
 		b.Run(op, func(b *testing.B) {
@@ -183,6 +196,10 @@ func BenchmarkGraphCluster(b *testing.B) {
 			}
 			w.Analysis.ReservePages()
 			clear(calls[:])
+			received = 0
+			var before, after runtime.MemStats
+			threads, _ := runtime.ThreadCreateProfile(nil)
+			runtime.ReadMemStats(&before)
 			b.ReportAllocs()
 			for b.Loop() {
 				if op == "PageRank" {
@@ -211,6 +228,21 @@ func BenchmarkGraphCluster(b *testing.B) {
 					}
 				}
 			}
+			runtime.ReadMemStats(&after)
+			endThreads, _ := runtime.ThreadCreateProfile(nil)
+			b.ReportMetric(float64(endThreads-threads), "thread-delta")
+			b.ReportMetric(float64(received)/float64(b.N), "response-bytes/op")
+			b.ReportMetric(float64(after.NumGC-before.NumGC), "gc-cycles")
+			// Integer allocs/op truncates rare events on repeated runs.
+			b.ReportMetric(float64(after.Mallocs-before.Mallocs), "total-allocs")
+			if after.Mallocs != before.Mallocs {
+				b.Logf("interval bytes=%d", after.TotalAlloc-before.TotalAlloc)
+				for i, c := range after.BySize {
+					if n := c.Mallocs - before.BySize[i].Mallocs; n > 0 {
+						b.Logf("size class=%d allocations=%d", c.Size, n)
+					}
+				}
+			}
 			var total uint64
 			for _, count := range calls {
 				if count == 0 {
@@ -223,4 +255,62 @@ func BenchmarkGraphCluster(b *testing.B) {
 		})
 	}
 	clusterMemory(b)
+}
+
+// Compare both page modes on the same files and streams. This smaller
+// fixture fits in cache, separating transport cost from disk pressure.
+func BenchmarkDenseTCP(b *testing.B) {
+	const n = 4096
+	var routes []TraversalRoute
+	for i := range 4 {
+		shard := fileShard(b, b.TempDir(), clusterRing(n), NodeID(i*n/4), NodeID((i+1)*n/4))
+		routes = append(routes, TraversalRoute{shard.Range(), shard})
+	}
+	d, err := NewDistributedTraversal(1, n, routes)
+	if err != nil {
+		b.Fatal(err)
+	}
+	tcpTraversal(b, d)
+	var calls uint64
+	for i, route := range d.routes {
+		d.routes[i].Client = expandFunc(func(q *Expansion, p *ExpansionPage) error {
+			calls++
+			return route.Client.Expand(q, p)
+		})
+	}
+	for _, op := range []string{"Shortest", "Weighted", "PageRank"} {
+		for _, mode := range []string{"bulk", "scan"} {
+			b.Run(op+"/"+mode, func(b *testing.B) {
+				ctx := b.Context()
+				w := fileWork(b, n)
+				w.Analysis.BulkPages = true
+				w.Analysis.ScanPages = mode == "scan"
+				var weight func(Edge) uint64
+				if op == "Weighted" {
+					weight = clusterWeight
+				}
+				run := func() {
+					if op == "PageRank" {
+						_, stats, err := d.PageRank(ctx, PageRankConfig{}, &w.Analysis)
+						if err != nil || stats.Iterations != 2 || !stats.Converged {
+							b.Fatal(stats, err)
+						}
+					} else {
+						_, cost, ok, err := d.ShortestPathInto(ctx, 0, n-1, DirOut, EdgeFilter{}, weight, &w.Analysis, w.Nodes)
+						if err != nil || !ok || cost != n/clusterReach {
+							b.Fatal(cost, err)
+						}
+					}
+				}
+				run()
+				calls = 0
+				b.ReportAllocs()
+				for b.Loop() {
+					run()
+				}
+				b.ReportMetric(float64(calls)/float64(b.N), "requests/op")
+				b.ReportMetric(float64(w.Analysis.WorkingBytes()), "array-bytes")
+			})
+		}
+	}
 }

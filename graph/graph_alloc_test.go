@@ -113,10 +113,13 @@ func TestAnalysisNetworkZeroAlloc(t *testing.T) {
 	}
 }
 
-func TestBulkNetworkZeroAlloc(t *testing.T) {
+func TestBulkNetworkZeroAlloc(t *testing.T) { testBigPageAlloc(t, false) }
+func TestScanNetworkZeroAlloc(t *testing.T) { testBigPageAlloc(t, true) }
+func testBigPageAlloc(t *testing.T, scan bool) {
 	v, d := splitHub(t)
 	w := fileWork(t, v.NodeCount())
 	w.Analysis.BulkPages = true
+	w.Analysis.ScanPages = scan
 	w.Analysis.ReservePages()
 	for _, op := range []string{"Weighted", "GlobalRank10", "PageRank"} {
 		t.Run(op, func(t *testing.T) {

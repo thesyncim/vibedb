@@ -39,7 +39,18 @@ func (d *DistributedTraversal) ShortestPathInto(ctx context.Context, src, dst No
 	parent[src] = src
 	queue[0] = src
 	cost[src], at[src] = 0, 0
-	less := func(a, b NodeID) bool { return cost[a] < cost[b] || cost[a] == cost[b] && hops[a] < hops[b] }
+	// Group equal-distance, equal-hop visits by ID on wide scans. This
+	// keeps neighboring rows on the same page while the heap drains.
+	scan := r.s.ScanPages
+	less := func(a, b NodeID) bool {
+		if cost[a] != cost[b] {
+			return cost[a] < cost[b]
+		}
+		if hops[a] != hops[b] {
+			return hops[a] < hops[b]
+		}
+		return scan && a < b
+	}
 	put := func(i int, v NodeID) { queue[i] = v; at[v] = uint32(i) }
 	tail := 1
 	for tail > 0 {
@@ -72,6 +83,7 @@ func (d *DistributedTraversal) ShortestPathInto(ctx context.Context, src, dst No
 			}
 			put(i, last)
 		}
+		h, base := hops[u]+1, cost[u]
 		var skip uint64
 		for {
 			ids, next, err := r.row(u, skip)
@@ -81,13 +93,17 @@ func (d *DistributedTraversal) ShortestPathInto(ctx context.Context, src, dst No
 			for i := 0; i < len(ids); i += r.stride {
 				v := ids[i]
 				seen.ensure(v)
-				h := hops[u] + 1
-				meta := ids[i+3]
-				w := weight(Edge{Target: v, Span: SpanID(ids[i+1]), FromDay: Day(ids[i+2]), Type: EdgeType(meta), Confidence: uint8(meta >> 8), Condition: uint16(meta >> 16)})
-				if w >= math.MaxUint64-cost[u] {
+				// Even a zero-weight edge cannot improve a lower distance or
+				// an equal distance reached in fewer hops.
+				if hops[v] != 0 && (cost[v] < base || cost[v] == base && hops[v] < h) {
 					continue
 				}
-				c := cost[u] + w
+				meta := ids[i+3]
+				w := weight(Edge{Target: v, Span: SpanID(ids[i+1]), FromDay: Day(ids[i+2]), Type: EdgeType(meta), Confidence: uint8(meta >> 8), Condition: uint16(meta >> 16)})
+				if w >= math.MaxUint64-base {
+					continue
+				}
+				c := base + w
 				slot := tail
 				if hops[v] != 0 {
 					if c > cost[v] || c == cost[v] && h >= hops[v] {

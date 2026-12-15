@@ -130,9 +130,9 @@ func splitHub(t *testing.T) (*MemoryReader, *DistributedTraversal) {
 			t.Fatal(err)
 		}
 	}
-	for i := range bulkPage + 7 {
+	for i := range scanPage + 7 {
 		e := Edge{Target: NodeID(1 + i%3), Span: InvalidSpanID}
-		if i >= bulkPage {
+		if i >= scanPage {
 			e.Type = 1
 		}
 		if err := b.AddEdge(0, e); err != nil {
@@ -153,8 +153,9 @@ func TestBulkRankSplitRows(t *testing.T) {
 	v, d := splitHub(t)
 	n := int(v.NodeCount())
 	var s AnalysisScratch
-	for _, bulk := range []bool{false, true, false} {
-		s.BulkPages = bulk
+	for _, mode := range []ReadOperation{readEdges, ReadBulkEdges, ReadScanEdges, readEdges} {
+		s.BulkPages = mode == ReadBulkEdges
+		s.ScanPages = mode == ReadScanEdges
 		for _, f := range []EdgeFilter{{}, {HasType: true, Type: 1}, {HasType: true, Type: 2}} {
 			cfg := PageRankConfig{Damping: .85, Filter: f, MaxIterations: 4}
 			scores, stats, err := d.PageRank(t.Context(), cfg, &s)

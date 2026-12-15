@@ -156,6 +156,17 @@ timing random access if you want to provision all 64 slots up front
 one page during degree lookups. `scratch.ReleasePages()` releases these
 scratch buffers while preserving node arrays and the global scores.
 
+For dense scans across a network, set `scratch.ScanPages = true` only
+after upgrading every peer to support `ReadScanEdges`. This takes precedence
+over `BulkPages`. The coordinator can request 65,536 words at once. The
+server uses LZ4 when compression shrinks a large response. Each worker
+uses up to 16 scan slots, keeping the reserved page payload near 4 MiB.
+A sequential PageRank pass needs only one slot. Each connection retains
+a frame of about 258 KiB at each end, plus server-side response IDs and
+a compressor. Call `ReleasePages` when switching page sizes to drop old
+scratch buffers. For sparse or random queries, benchmark the smaller
+frames first. Fewer slots can increase cache misses.
+
 The following operations accept the same per-worker scratch types as the
 local analyzer. Reuse them to retain buffers between calls.
 
@@ -280,6 +291,8 @@ all four over an isolated TCP network on the same host.
 ```sh
 # About 2 GiB of disk, 128 MiB per process container.
 scripts/bench/run-graph-cluster.sh
+# Compare with the previous 16,384-word bulk frames.
+GRAPH_PAGE_MODE=bulk scripts/bench/run-graph-cluster.sh
 # Allow at least 67 GiB of free disk in Docker.
 GRAPH_MEMORY=1g VIBEDB_CLUSTER_NODES=2162688 scripts/bench/run-graph-cluster.sh
 ```
@@ -292,6 +305,12 @@ path cost and two distinct PageRank scores that converge in two passes.
 Use the reported request counts alongside timings, which depend on disk
 cache and network speed. Allocation counts exclude setup and warmup.
 Server counters cover the whole process after its first request.
+The script defaults to scan pages. Compare `response-bytes/op` and
+`requests/op` alongside elapsed time. The coordinator reports total
+allocations, GC cycles, thread count changes and nonzero allocation size
+classes over the measurement interval. Process counters include runtime
+work. Use an allocation profile to attribute events to call sites.
+`BenchmarkDenseTCP` compares both modes on the same four local files.
 
 ## Check the implementation
 

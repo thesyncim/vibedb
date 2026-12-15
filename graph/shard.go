@@ -47,6 +47,7 @@ const (
 	expansionBatch = 512
 	expansionPage  = 1024
 	bulkPage       = 16 * expansionPage
+	scanPage       = 4 * bulkPage
 )
 
 var (
@@ -139,7 +140,7 @@ func (s *TraversalShard) Expand(q *Expansion, p *ExpansionPage) error {
 	}
 	p.IDs = p.IDs[:0]
 	p.Next = 0
-	if q.Operation != readEdges && q.Operation != ReadBulkEdges {
+	if q.Operation != readEdges && q.Operation != ReadBulkEdges && q.Operation != ReadScanEdges {
 		return s.read(q, p)
 	}
 	if s.reader != nil {
@@ -228,6 +229,9 @@ func (s *TraversalShard) Expand(q *Expansion, p *ExpansionPage) error {
 }
 
 func (q *Expansion) pageWords() int {
+	if q.Operation == ReadScanEdges {
+		return scanPage
+	}
 	if q.Operation == ReadBulkEdges {
 		return bulkPage
 	}

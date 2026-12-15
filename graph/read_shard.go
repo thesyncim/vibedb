@@ -19,6 +19,8 @@ const (
 	readPayload
 	// ReadBulkEdges requests up to 16,384 adjacency words on upgraded peers.
 	ReadBulkEdges
+	// ReadScanEdges permits a larger, optionally compressed response.
+	ReadScanEdges
 )
 
 // ErrMissingView means that an adjacency-only shard cannot answer a
