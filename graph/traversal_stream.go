@@ -132,6 +132,10 @@ func (c *TraversalClient) Expand(q *Expansion, p *ExpansionPage) error {
 // The caller must authenticate the peer, enforce deadlines and close the
 // connection when this returns. Each connection owns its buffers.
 func (s *TraversalShard) ServeTraversal(stream io.ReadWriter) error {
+	return serveTraversal(s, stream)
+}
+
+func serveTraversal(s Expander, stream io.ReadWriter) error {
 	b := make([]byte, responseHeader+4*(expansionPage+expansionBatch))
 	var reader io.Reader = stream
 	var writer io.Writer = stream

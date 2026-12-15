@@ -40,9 +40,12 @@ func BenchmarkGraphAnalysis(b *testing.B) { benchmarkGraphSize(b, 2048) }
 func BenchmarkLargeGraphAnalysis(b *testing.B) { benchmarkGraphSize(b, 65540) }
 
 func benchmarkGraphSize(b *testing.B, nodes int) {
-	for _, mode := range []string{"direct", "tcp", "tcpFile"} {
+	for _, mode := range []string{"direct", "tcp", "tcpFile", "tcpDiskShard"} {
 		b.Run(mode, func(b *testing.B) {
 			v, d := mappedGraph(b, nodes)
+			if mode == "tcpDiskShard" {
+				d = diskRoutes(b, v)
+			}
 			if mode != "direct" {
 				tcpTraversal(b, d)
 			}
@@ -56,7 +59,7 @@ func benchmarkGraphSize(b *testing.B, nodes int) {
 			for _, op := range analysisCases {
 				b.Run(op, func(b *testing.B) {
 					w := &FileWorkspace{Nodes: make([]NodeID, 0, v.NodeCount()), Offsets: make([]uint32, 0, v.NodeCount()+1)}
-					if mode == "tcpFile" {
+					if mode == "tcpFile" || mode == "tcpDiskShard" {
 						w = fileWork(b, v.NodeCount())
 					}
 					run := analysisCase(b, d, op, w)
