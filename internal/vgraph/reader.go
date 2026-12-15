@@ -915,74 +915,8 @@ func (r *Reader) validateStructure() error {
 	// 5. Validate OutEdges / InEdges bounds, spans, canonical 1-to-1 mirror bijection,
 	//    and (for FormatVersion2) exact edge-payload rank, width, and Out/In index parity in O(N + E).
 	if n > 0 && r.header.OutEdgeCount > 0 {
-		inCursor := make([]uint64, n)
-		copy(inCursor, r.inOffsets[:n])
-		var outPayloadOrd uint64
-		for src := uint32(0); src < n; src++ {
-			start := r.outOffsets[src]
-			end := r.outOffsets[src+1]
-			for pos := start; pos < end; pos++ {
-				e := r.outEdges[pos]
-				dst := e.Target
-				if dst >= n {
-					return fmt.Errorf("%w: out edge %d target %d >= %d", ErrCorrupt, pos, dst, n)
-				}
-				if e.Span != InvalidSpanID && e.Span >= nSpans {
-					return fmt.Errorf("%w: out edge %d span %d >= %d", ErrInvalidSpanID, pos, e.Span, nSpans)
-				}
-				c := inCursor[dst]
-				if c >= r.inOffsets[dst+1] {
-					return fmt.Errorf("%w: out/in CSR mirror degree overflow at dst=%d", ErrCorrupt, dst)
-				}
-				wantIn := e
-				wantIn.Target = src
-				if r.inEdges[c] != wantIn {
-					return fmt.Errorf("%w: out/in CSR mirror mismatch at src=%d dst=%d", ErrCorrupt, src, dst)
-				}
-				r.edgeTypeMask[e.Type>>6] |= uint64(1) << (e.Type & 63)
-				if r.hasPayloads {
-					w := r.payloadWidths[e.Type]
-					if r.payloadEdgeCount == 0 {
-						if w > 0 {
-							return fmt.Errorf("%w: out edge %d type %d has width %d but payload_edge_count=0",
-								ErrCorrupt, pos, e.Type, w)
-						}
-					} else {
-						outBit := (r.outPayloadRank[pos>>6].Mask & (uint64(1) << (pos & 63))) != 0
-						inBit := (r.inPayloadRank[c>>6].Mask & (uint64(1) << (c & 63))) != 0
-						if w == 0 {
-							if outBit || inBit {
-								return fmt.Errorf("%w: zero-width edge %d marked in payload rank", ErrCorrupt, pos)
-							}
-						} else {
-							if !outBit || !inBit {
-								return fmt.Errorf("%w: payload edge %d missing from payload rank", ErrCorrupt, pos)
-							}
-							if outPayloadOrd >= r.payloadEdgeCount {
-								return fmt.Errorf("%w: payload ordinal overflow at edge %d", ErrCorrupt, pos)
-							}
-							if r.payloadOffsets[outPayloadOrd+1]-r.payloadOffsets[outPayloadOrd] != uint64(w) {
-								return fmt.Errorf("%w: edge %d payload span length != width %d", ErrCorrupt, pos, w)
-							}
-							inBlk := r.inPayloadRank[c>>6]
-							inOrd := inBlk.Base + uint64(bits.OnesCount64(inBlk.Mask&((uint64(1)<<(c&63))-1)))
-							if inOrd >= r.payloadEdgeCount || uint64(r.inPayloadMap[inOrd]) != outPayloadOrd {
-								return fmt.Errorf("%w: in-edge %d payload map mismatch", ErrCorrupt, c)
-							}
-							outPayloadOrd++
-						}
-					}
-				}
-				inCursor[dst] = c + 1
-			}
-		}
-		for dst := uint32(0); dst < n; dst++ {
-			if inCursor[dst] != r.inOffsets[dst+1] {
-				return fmt.Errorf("%w: unmirrored in-edges at dst=%d", ErrCorrupt, dst)
-			}
-		}
-		if r.hasPayloads && outPayloadOrd != r.payloadEdgeCount {
-			return fmt.Errorf("%w: matched payload edges=%d != header %d", ErrCorrupt, outPayloadOrd, r.payloadEdgeCount)
+		if err := r.checkMirrors(r.inOffsets[:n]); err != nil {
+			return err
 		}
 	}
 
@@ -1004,6 +938,80 @@ func (r *Reader) validateStructure() error {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// validateMirrors consumes one position per destination as outgoing edges
+// are visited in source order. The cursor must start at the incoming offsets.
+func (r *Reader) validateMirrors(inCursor []uint64) error {
+	n, nSpans := r.header.NodeCount, r.header.SpanCount
+	var outPayloadOrd uint64
+	for src := uint32(0); src < n; src++ {
+		start := r.outOffsets[src]
+		end := r.outOffsets[src+1]
+		for pos := start; pos < end; pos++ {
+			e := r.outEdges[pos]
+			dst := e.Target
+			if dst >= n {
+				return fmt.Errorf("%w: out edge %d target %d >= %d", ErrCorrupt, pos, dst, n)
+			}
+			if e.Span != InvalidSpanID && e.Span >= nSpans {
+				return fmt.Errorf("%w: out edge %d span %d >= %d", ErrInvalidSpanID, pos, e.Span, nSpans)
+			}
+			c := inCursor[dst]
+			if c >= r.inOffsets[dst+1] {
+				return fmt.Errorf("%w: out/in CSR mirror degree overflow at dst=%d", ErrCorrupt, dst)
+			}
+			wantIn := e
+			wantIn.Target = src
+			if r.inEdges[c] != wantIn {
+				return fmt.Errorf("%w: out/in CSR mirror mismatch at src=%d dst=%d", ErrCorrupt, src, dst)
+			}
+			r.edgeTypeMask[e.Type>>6] |= uint64(1) << (e.Type & 63)
+			if r.hasPayloads {
+				w := r.payloadWidths[e.Type]
+				if r.payloadEdgeCount == 0 {
+					if w > 0 {
+						return fmt.Errorf("%w: out edge %d type %d has width %d but payload_edge_count=0",
+							ErrCorrupt, pos, e.Type, w)
+					}
+				} else {
+					outBit := (r.outPayloadRank[pos>>6].Mask & (uint64(1) << (pos & 63))) != 0
+					inBit := (r.inPayloadRank[c>>6].Mask & (uint64(1) << (c & 63))) != 0
+					if w == 0 {
+						if outBit || inBit {
+							return fmt.Errorf("%w: zero-width edge %d marked in payload rank", ErrCorrupt, pos)
+						}
+					} else {
+						if !outBit || !inBit {
+							return fmt.Errorf("%w: payload edge %d missing from payload rank", ErrCorrupt, pos)
+						}
+						if outPayloadOrd >= r.payloadEdgeCount {
+							return fmt.Errorf("%w: payload ordinal overflow at edge %d", ErrCorrupt, pos)
+						}
+						if r.payloadOffsets[outPayloadOrd+1]-r.payloadOffsets[outPayloadOrd] != uint64(w) {
+							return fmt.Errorf("%w: edge %d payload span length != width %d", ErrCorrupt, pos, w)
+						}
+						inBlk := r.inPayloadRank[c>>6]
+						inOrd := inBlk.Base + uint64(bits.OnesCount64(inBlk.Mask&((uint64(1)<<(c&63))-1)))
+						if inOrd >= r.payloadEdgeCount || uint64(r.inPayloadMap[inOrd]) != outPayloadOrd {
+							return fmt.Errorf("%w: in-edge %d payload map mismatch", ErrCorrupt, c)
+						}
+						outPayloadOrd++
+					}
+				}
+			}
+			inCursor[dst] = c + 1
+		}
+	}
+	for dst := uint32(0); dst < n; dst++ {
+		if inCursor[dst] != r.inOffsets[dst+1] {
+			return fmt.Errorf("%w: unmirrored in-edges at dst=%d", ErrCorrupt, dst)
+		}
+	}
+	if r.hasPayloads && outPayloadOrd != r.payloadEdgeCount {
+		return fmt.Errorf("%w: matched payload edges=%d != header %d", ErrCorrupt, outPayloadOrd, r.payloadEdgeCount)
 	}
 	return nil
 }
