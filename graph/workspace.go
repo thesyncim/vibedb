@@ -25,7 +25,7 @@ type FileWorkspace struct {
 func NewFileWorkspace(dir string, nodeCount uint32) (*FileWorkspace, error) {
 	n := uint64(nodeCount)
 	words := (n + 63) / 64
-	size := 36*n + 4 + 8*words
+	size := 32*n + 4 + 8*words
 	if size > uint64(^uint(0)>>1) {
 		return nil, ErrAnalysisCapacity
 	}
@@ -40,7 +40,7 @@ func NewFileWorkspace(dir string, nodeCount uint32) (*FileWorkspace, error) {
 	w.Traversal.fixed = true
 	w.Traversal.limit, w.Analysis.limit = NodeID(nodeCount), NodeID(nodeCount)
 	b = b[8*words:]
-	w.Analysis.work = b[: 28*n : 28*n]
+	w.Analysis.work = b[: 24*n : 24*n]
 	w.Analysis.fixed = true
 	// Intersection and BFS share the visited bitmap. The candidate list
 	// borrows analysis space. Only one operation may use this workspace.
@@ -50,7 +50,7 @@ func NewFileWorkspace(dir string, nodeCount uint32) (*FileWorkspace, error) {
 		g.candidates = unsafe.Slice((*NodeID)(unsafe.Pointer(&b[0])), int(n))[:0]
 	}
 	w.Intersection.remote = g
-	b = b[28*n:]
+	b = b[24*n:]
 	w.Nodes = unsafe.Slice((*NodeID)(unsafe.Pointer(&b[0])), int(n))[:0]
 	w.Offsets = unsafe.Slice((*uint32)(unsafe.Pointer(&b[4*n])), int(n)+1)[:0]
 	return w, nil

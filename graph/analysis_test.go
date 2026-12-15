@@ -262,3 +262,120 @@ func TestDenseRankReusesFilteredContinuations(t *testing.T) {
 		t.Fatalf("got %v, %v, want %v and two continuations, saw %d", got, err, want, continuations)
 	}
 }
+
+func TestCompactAnalysisBuffers(t *testing.T) {
+	const n = 8193
+	v, d := mappedGraph(t, n)
+	ctx := t.Context()
+	prefix := []NodeID{42}
+	for _, strong := range []bool{false, true} {
+		fn, local, width := d.WeaklyConnectedComponentsInto, v.WeaklyConnectedComponentsInto, 8
+		if strong {
+			fn, local, width = d.StronglyConnectedComponentsInto, v.StronglyConnectedComponentsInto, 24
+		}
+		s := &AnalysisScratch{}
+		members := make([]NodeID, 1, n+1)
+		members[0] = 42
+		for _, f := range []EdgeFilter{{}, {HasType: true, Type: 99}} {
+			m, o, err := fn(ctx, f, s, members, []uint32{7})
+			wm, wo := local(f, nil, slices.Clone(prefix), []uint32{7})
+			if err != nil || !slices.Equal(m, wm) || !slices.Equal(o, wo) || &members[0] != &m[0] || len(s.work) != width*n {
+				t.Fatalf("strong=%v filter=%v bytes=%d error=%v", strong, f, len(s.work), err)
+			}
+			if !strong {
+				for i := 1; i < len(s.pages); i++ {
+					if cap(s.pages[i].page.IDs) != 0 {
+						t.Fatal("weak scan retained more than one page")
+					}
+				}
+			}
+		}
+	}
+	w := fileWork(t, n)
+	if len(w.Analysis.work) != 24*n {
+		t.Fatal(len(w.Analysis.work))
+	}
+}
+
+func TestShortestHopsLayerTies(t *testing.T) {
+	// Discover 5 before 3, then encounter the smaller predecessor last.
+	// An edge back to the previous layer must not change its parent.
+	b := NewMemoryBuilder(1)
+	for range 7 {
+		if _, err := b.AddNode(NodeMeta{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, pair := range [][2]NodeID{{0, 1}, {0, 2}, {1, 5}, {2, 3}, {5, 6}, {3, 6}, {3, 1}, {0, 0}} {
+		if err := b.AddEdge(pair[0], Edge{Target: pair[1], Span: InvalidSpanID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	d := fullRoutes(t, v, true)
+	var s AnalysisScratch
+	for _, dst := range []NodeID{6, 4, 1, 6} {
+		got, cost, ok, err := d.ShortestPathInto(t.Context(), 0, dst, DirOut, EdgeFilter{}, nil, &s, []NodeID{9})
+		want, wc, wok := v.ShortestPathInto(0, dst, DirOut, EdgeFilter{}, nil, nil, []NodeID{9})
+		if err != nil || ok != wok || wc != cost || !slices.Equal(got, want) || len(s.work) != 7*8 {
+			t.Fatalf("dst=%d got %v %d %v %v want %v %d %v", dst, got, cost, ok, err, want, wc, wok)
+		}
+	}
+}
+
+func sparseChain(t testing.TB, n int) *DistributedTraversal {
+	t.Helper()
+	b := NewMemoryBuilder(1)
+	for range n {
+		if _, err := b.AddNode(NodeMeta{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i < n; i++ {
+		if err := b.AddEdge(NodeID(i-1), Edge{Target: NodeID(i), Span: InvalidSpanID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { v.Close() })
+	return splitTraversal(t, v, 1, false)
+}
+
+func TestWeightedBatchRequests(t *testing.T) {
+	const n = 2048
+	v, d := mappedGraph(t, n)
+	for _, tc := range []struct {
+		d           *DistributedTraversal
+		maxRequests int
+	}{
+		{sparseChain(t, n), n / blockRows},
+		{d, 3 * n / blockRows},
+	} {
+		calls := 0
+		for i, route := range tc.d.routes {
+			tc.d.routes[i].Client = expandFunc(func(q *Expansion, p *ExpansionPage) error {
+				calls++
+				return route.Client.Expand(q, p)
+			})
+		}
+		path, cost, ok, err := tc.d.ShortestPathInto(t.Context(), 0, n-1, DirOut, EdgeFilter{}, graphWeight, nil, nil)
+		if !ok || err != nil || calls > tc.maxRequests {
+			t.Fatalf("%v %v %d requests, budget %d", err, ok, calls, tc.maxRequests)
+		}
+		if tc.d == d {
+			want, wc, _ := v.ShortestPathInto(0, n-1, DirOut, EdgeFilter{}, graphWeight, nil, nil)
+			if cost != wc || !slices.Equal(path, want) {
+				t.Fatalf("path mismatch: %v vs %v", path, want)
+			}
+		} else if len(path) != n {
+			t.Fatal(len(path))
+		}
+	}
+}
