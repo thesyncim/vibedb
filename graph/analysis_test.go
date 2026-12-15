@@ -242,3 +242,23 @@ func TestAnalysisInvalidPages(t *testing.T) {
 	d.routes[0].Client = original
 	checkAnalysis(t, v, d, &s)
 }
+
+func TestDenseRankReusesFilteredContinuations(t *testing.T) {
+	v, d := mappedGraph(t, 128)
+	client := d.routes[0].Client
+	continuations := 0
+	d.routes[0].Client = expandFunc(func(q *Expansion, p *ExpansionPage) error {
+		if q.Skip != 0 {
+			continuations++
+		}
+		return client.Expand(q, p)
+	})
+	// Filtered pages may be empty even when there is another raw page.
+	cfg := PPRConfig{MaxPushes: 1, Filter: EdgeFilter{MinConfidence: 1}}
+	seeds := []NodeID{1}
+	want := v.PPRInto(seeds, cfg, nil, nil)
+	got, err := d.PPRInto(t.Context(), seeds, cfg, nil, nil)
+	if err != nil || !slices.Equal(got, want) || continuations != 2 {
+		t.Fatalf("got %v, %v, want %v and two continuations, saw %d", got, err, want, continuations)
+	}
+}

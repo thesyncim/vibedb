@@ -52,6 +52,7 @@ type analysisRun struct {
 	ctx    context.Context
 	data   []byte
 	stride int
+	replay bool
 }
 
 func (d *DistributedTraversal) begin(ctx context.Context, s *AnalysisScratch, dir Direction, f EdgeFilter, details bool, width int) (analysisRun, error) {
@@ -82,7 +83,7 @@ func (d *DistributedTraversal) begin(ctx context.Context, s *AnalysisScratch, di
 	if details {
 		stride = 4
 	}
-	return analysisRun{d, s, ctx, s.work[:size], stride}, nil
+	return analysisRun{d: d, s: s, ctx: ctx, data: s.work[:size], stride: stride}, nil
 }
 
 // Take pointer-free arrays from the same aligned heap or mapped byte region.
@@ -107,16 +108,39 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 		return nil, 0, err
 	}
 	block := u / blockRows
-	p := &r.s.pages[block%NodeID(len(r.s.pages))]
-	if p.dir == r.s.query.Direction && p.skip == skip && u >= p.first && u-p.first < NodeID(p.rows) {
-		i := u - p.first
-		return p.page.IDs[p.ends[i] : p.ends[i+1]-1], p.next, nil
+	// Spread a hub's continuation pages across the existing cache so a
+	// second pass can replay them. Adjacent shards can also share a block.
+	// Probe at most four slots, evicting the home slot if all are busy.
+	home := block
+	probes := NodeID(1)
+	if r.replay {
+		probes = 4
+		// An odd step visits every slot before wrapping on a power-of-two cache.
+		home += NodeID(skip*uint64(r.stride)/expansionPage) * 17
+	}
+	p := &r.s.pages[home%NodeID(len(r.s.pages))]
+	startAtSource := false
+	for probe := range probes {
+		slot := &r.s.pages[(home+probe)%NodeID(len(r.s.pages))]
+		if slot.rows == 0 {
+			p = slot
+			break
+		}
+		if slot.dir == r.s.query.Direction && slot.skip == skip && u >= slot.first {
+			i := u - slot.first
+			if i < NodeID(slot.rows) {
+				return slot.page.IDs[slot.ends[i] : slot.ends[i+1]-1], slot.next, nil
+			}
+			if slot.first/blockRows == block {
+				startAtSource = true
+			}
+		}
 	}
 	route := r.d.routes[r.d.owner(u)]
 	first := max(route.Range.Start, block*blockRows)
 	// Do not repeatedly fetch a hub at the start of this block when
 	// scanning the smaller rows after it.
-	if p.rows != 0 && p.first >= first && p.first < u {
+	if startAtSource {
 		first = u
 	}
 	n := min(NodeID(blockRows), route.Range.End-first, blockRows-(first%blockRows))
