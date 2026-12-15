@@ -8,16 +8,18 @@ import (
 // WeaklyConnectedComponentsInto unions matching outgoing edges. Components
 // and their members are ordered by smallest ordinal as in Analyzer.
 func (d *DistributedTraversal) WeaklyConnectedComponentsInto(ctx context.Context, f EdgeFilter, s *AnalysisScratch, members []NodeID, offsets []uint32) ([]NodeID, []uint32, error) {
-	r, err := d.begin(ctx, s, DirOut, f, false, 12)
+	r, err := d.begin(ctx, s, DirOut, f, false, 8)
 	if err != nil {
 		return members, offsets, err
 	}
-	parent, size, smallest := takeArray[NodeID](&r), takeArray[uint32](&r), takeArray[NodeID](&r)
+	// This scan never revisits a completed page.
+	r.access = sequentialPages
+	parent, size := takeArray[NodeID](&r), takeArray[uint32](&r)
 	for u := range d.count {
 		if u&4095 == 0 && ctx.Err() != nil {
 			return members, offsets, ctx.Err()
 		}
-		parent[u], size[u], smallest[u] = u, 1, u
+		parent[u], size[u] = u, 1
 	}
 	find := func(x NodeID) NodeID {
 		for parent[x] != x {
@@ -27,6 +29,7 @@ func (d *DistributedTraversal) WeaklyConnectedComponentsInto(ctx context.Context
 		return x
 	}
 	for u := range d.count {
+		a := find(u)
 		var skip uint64
 		for {
 			ids, next, err := r.row(u, skip)
@@ -34,7 +37,7 @@ func (d *DistributedTraversal) WeaklyConnectedComponentsInto(ctx context.Context
 				return members, offsets, err
 			}
 			for _, v := range ids {
-				a, b := find(u), find(v)
+				b := find(v)
 				if a == b {
 					continue
 				}
@@ -43,7 +46,6 @@ func (d *DistributedTraversal) WeaklyConnectedComponentsInto(ctx context.Context
 				}
 				parent[b] = a
 				size[a] += size[b]
-				smallest[a] = min(smallest[a], smallest[b])
 			}
 			if next == 0 {
 				break
@@ -59,8 +61,18 @@ func (d *DistributedTraversal) WeaklyConnectedComponentsInto(ctx context.Context
 		if u&4095 == 0 && ctx.Err() != nil {
 			return members[:base], offsets[:original], ctx.Err()
 		}
-		root := find(u)
-		if smallest[root] == u {
+		// Nodes arrive in ordinal order. The first visit to a root is
+		// therefore its smallest member. Mark the root and reuse its
+		// size as the output cursor for subsequent visits.
+		root := u
+		for parent[root] != root && parent[root] != InvalidNodeID {
+			root = parent[root]
+		}
+		if root != u {
+			parent[u] = root
+		}
+		if parent[root] == root {
+			parent[root] = InvalidNodeID
 			length := size[root]
 			size[root] = cursor
 			cursor += length
@@ -76,21 +88,26 @@ func (d *DistributedTraversal) WeaklyConnectedComponentsInto(ctx context.Context
 // order as Analyzer. Each suspended frame retains a page offset and index,
 // never a reference to an evictable page.
 func (d *DistributedTraversal) StronglyConnectedComponentsInto(ctx context.Context, f EdgeFilter, s *AnalysisScratch, members []NodeID, offsets []uint32) ([]NodeID, []uint32, error) {
-	r, err := d.begin(ctx, s, DirOut, f, false, 28)
+	r, err := d.begin(ctx, s, DirOut, f, false, 24)
 	if err != nil {
 		return members, offsets, err
 	}
 	skips := takeArray[uint64](&r)
 	index, low := takeArray[uint32](&r), takeArray[uint32](&r)
-	stack, frames, pos := takeArray[NodeID](&r), takeArray[NodeID](&r), takeArray[uint32](&r)
+	frames, pos := takeArray[NodeID](&r), takeArray[uint32](&r)
+	// Every vertex is either pending, emitted or unseen. Grow Tarjan's
+	// stack backwards from the unused end of the output. Pop before
+	// appending so a full stack can safely meet the output cursor.
+	members = slices.Grow(members, int(d.count))
+	stack := members[len(members) : len(members)+int(d.count)]
 	clear(index)
-	depth, sp := 0, 0
+	depth, sp := 0, len(stack)
 	var serial uint32
 	push := func(u NodeID) {
 		serial++
 		index[u], low[u] = serial, serial
+		sp--
 		stack[sp] = u
-		sp++
 		frames[depth], skips[depth], pos[depth] = u, 0, 0
 		depth++
 	}
@@ -142,8 +159,8 @@ func (d *DistributedTraversal) StronglyConnectedComponentsInto(ctx context.Conte
 			if low[u] == index[u] {
 				start := len(members)
 				for {
-					sp--
 					v := stack[sp]
+					sp++
 					index[v] = ^uint32(0)
 					members = append(members, v)
 					if v == u {

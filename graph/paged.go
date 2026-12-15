@@ -86,7 +86,7 @@ func (d *DistributedTraversal) PushPPRInto(ctx context.Context, seeds []NodeID, 
 		return dst, err
 	}
 	defer g.release()
-	g.run.replay = true
+	g.run.access = replayPages
 	s.seedBuf = s.seedBuf[:0]
 	for _, v := range seeds {
 		s.seedBuf = append(s.seedBuf, uint32(v))

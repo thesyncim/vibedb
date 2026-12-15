@@ -124,11 +124,11 @@ page buffers and transport storage.
 | Method | Result | Bytes per node |
 | --- | --- | ---: |
 | `TraverseTypedInto` | BFS order, using `DistributedScratch` | 1 bit |
-| `ShortestPathInto` | Fewest hops with a nil weight | 12 |
+| `ShortestPathInto` | Fewest hops with a nil weight | 8 |
 | `ShortestPathInto` | Minimum cost with a pure edge weight function | 24 |
 | `PPRInto` | Fixed-point personalized scores in descending order | 20 |
-| `WeaklyConnectedComponentsInto` | Components ordered by smallest member | 12 |
-| `StronglyConnectedComponentsInto` | Components in reverse topological order | 28 |
+| `WeaklyConnectedComponentsInto` | Components ordered by smallest member | 8 |
+| `StronglyConnectedComponentsInto` | Components in reverse topological order | 24 |
 
 Paths use the [local tie rules](../../graph/analyzer.go). The weighted path
 requests edge metadata from each shard. Use the same protocol version on
@@ -191,7 +191,7 @@ for i := 1; i < len(offsets); i++ {
 }
 ```
 
-Budget `36*n + 8*ceil(n/64) + 4` bytes of temporary disk space per worker
+Budget `32*n + 8*ceil(n/64) + 4` bytes of temporary disk space per worker
 for `n` nodes. Creation writes the file before mapping it. Use a disk-backed
 directory and a 64-bit process for large images. The OS controls resident
 pages. Random walks can cause disk reads under pressure. The workspace is

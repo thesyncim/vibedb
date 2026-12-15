@@ -34,12 +34,24 @@ func analysisCase(t testing.TB, d *DistributedTraversal, op string, w *FileWorks
 		}
 	}
 }
-func BenchmarkGraphAnalysis(b *testing.B) {
+func BenchmarkGraphAnalysis(b *testing.B) { benchmarkGraphSize(b, 2048) }
+
+// Cross the page-cache capacity and lazy bitmap boundary on four shards.
+func BenchmarkLargeGraphAnalysis(b *testing.B) { benchmarkGraphSize(b, 65540) }
+
+func benchmarkGraphSize(b *testing.B, nodes int) {
 	for _, mode := range []string{"direct", "tcp", "tcpFile"} {
 		b.Run(mode, func(b *testing.B) {
-			v, d := mappedGraph(b, 2048)
+			v, d := mappedGraph(b, nodes)
 			if mode != "direct" {
 				tcpTraversal(b, d)
+			}
+			var requests uint64
+			for i, route := range d.routes {
+				d.routes[i].Client = expandFunc(func(q *Expansion, p *ExpansionPage) error {
+					requests++
+					return route.Client.Expand(q, p)
+				})
 			}
 			for _, op := range analysisCases {
 				b.Run(op, func(b *testing.B) {
@@ -49,13 +61,29 @@ func BenchmarkGraphAnalysis(b *testing.B) {
 					}
 					run := analysisCase(b, d, op, w)
 					run()
+					requests = 0
 					b.ReportAllocs()
 					for b.Loop() {
 						run()
 					}
+					b.ReportMetric(float64(requests)/float64(b.N), "requests/op")
 					b.ReportMetric(float64(w.Analysis.WorkingBytes()+8*cap(w.Traversal.visited)), "array-bytes")
 				})
 			}
 		})
 	}
+}
+
+func BenchmarkWeightedSparseChain(b *testing.B) {
+	const n = 2048
+	d := sparseChain(b, n)
+	tcpTraversal(b, d)
+	w := &FileWorkspace{Nodes: make([]NodeID, 0, n)}
+	run := analysisCase(b, d, "Weighted", w)
+	run()
+	b.ReportAllocs()
+	for b.Loop() {
+		run()
+	}
+	b.ReportMetric(float64(w.Analysis.WorkingBytes()), "array-bytes")
 }

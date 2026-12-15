@@ -22,35 +22,28 @@ func (d *DistributedTraversal) ShortestPathInto(ctx context.Context, src, dst No
 	if src == dst {
 		return append(path, src), 0, true, nil
 	}
-	width := 12
-	if weight != nil {
-		width = 24
+	if weight == nil {
+		return d.shortestHops(ctx, src, dst, dir, f, s, path)
 	}
-	r, err := d.begin(ctx, s, dir, f, weight != nil, width)
+	r, err := d.begin(ctx, s, dir, f, true, 24)
 	if err != nil {
 		return path, 0, false, err
 	}
-	var cost []uint64
-	var at []uint32
-	if weight != nil {
-		cost = takeArray[uint64](&r)
-		at = takeArray[uint32](&r)
-	}
+	r.access = weightedPages
+	cost := takeArray[uint64](&r)
+	at := takeArray[uint32](&r)
 	parent, hops, queue := takeArray[NodeID](&r), takeArray[uint32](&r), takeArray[NodeID](&r)
 	seen := r.lazy(hops) // distance in hops plus one, zero means unseen
 	seen.ensure(src)
 	hops[src] = 1
 	parent[src] = src
 	queue[0] = src
-	if weight != nil {
-		cost[src] = 0
-		at[src] = 0
-	}
+	cost[src], at[src] = 0, 0
 	less := func(a, b NodeID) bool { return cost[a] < cost[b] || cost[a] == cost[b] && hops[a] < hops[b] }
 	put := func(i int, v NodeID) { queue[i] = v; at[v] = uint32(i) }
-	head, tail := 0, 1
-	for head < tail {
-		u := queue[head]
+	tail := 1
+	for tail > 0 {
+		u := queue[0]
 		if u == dst {
 			start := len(path)
 			for v := dst; ; v = parent[v] {
@@ -60,32 +53,24 @@ func (d *DistributedTraversal) ShortestPathInto(ctx context.Context, src, dst No
 				}
 			}
 			slices.Reverse(path[start:])
-			length := uint64(hops[u] - 1)
-			if weight != nil {
-				length = cost[u]
-			}
-			return path, length, true, nil
+			return path, cost[u], true, nil
 		}
-		if weight == nil {
-			head++
-		} else {
-			tail--
-			if tail > 0 {
-				last := queue[tail]
-				i := 0
-				for i < tail/2 {
-					j := i*2 + 1
-					if j+1 < tail && less(queue[j+1], queue[j]) {
-						j++
-					}
-					if !less(queue[j], last) {
-						break
-					}
-					put(i, queue[j])
-					i = j
+		tail--
+		if tail > 0 {
+			last := queue[tail]
+			i := 0
+			for i < tail/2 {
+				j := i*2 + 1
+				if j+1 < tail && less(queue[j+1], queue[j]) {
+					j++
 				}
-				put(i, last)
+				if !less(queue[j], last) {
+					break
+				}
+				put(i, queue[j])
+				i = j
 			}
+			put(i, last)
 		}
 		var skip uint64
 		for {
@@ -97,15 +82,6 @@ func (d *DistributedTraversal) ShortestPathInto(ctx context.Context, src, dst No
 				v := ids[i]
 				seen.ensure(v)
 				h := hops[u] + 1
-				if weight == nil {
-					if hops[v] == 0 {
-						parent[v], hops[v], queue[tail] = u, h, v
-						tail++
-					} else if hops[v] == h {
-						parent[v] = min(parent[v], u)
-					}
-					continue
-				}
 				meta := ids[i+3]
 				w := weight(Edge{Target: v, Span: SpanID(ids[i+1]), FromDay: Day(ids[i+2]), Type: EdgeType(meta), Confidence: uint8(meta >> 8), Condition: uint16(meta >> 16)})
 				if w >= math.MaxUint64-cost[u] {
@@ -140,6 +116,60 @@ func (d *DistributedTraversal) ShortestPathInto(ctx context.Context, src, dst No
 			}
 			skip = next
 		}
+	}
+	return path, 0, false, nil
+}
+
+// shortestHops stores a one-based predecessor queue position. It doubles
+// as the visited mark and tells us which layer discovered a vertex, so we
+// need neither a hop array nor a second pass over edges to break ties.
+func (d *DistributedTraversal) shortestHops(ctx context.Context, src, dst NodeID, dir Direction, f EdgeFilter, s *AnalysisScratch, path []NodeID) ([]NodeID, uint64, bool, error) {
+	r, err := d.begin(ctx, s, dir, f, false, 8)
+	if err != nil {
+		return path, 0, false, err
+	}
+	parent, queue := takeArray[uint32](&r), takeArray[NodeID](&r)
+	seen := r.lazy(parent)
+	seen.ensure(src)
+	seen.ensure(dst)
+	parent[src], queue[0] = 1, src
+	tail := 1
+	for start := 0; start < tail; {
+		end := tail
+		for head := start; head < end; head++ {
+			u := queue[head]
+			var skip uint64
+			for {
+				ids, next, err := r.row(u, skip)
+				if err != nil {
+					return path, 0, false, err
+				}
+				for _, v := range ids {
+					seen.ensure(v)
+					if pos := parent[v]; pos == 0 {
+						parent[v], queue[tail] = uint32(head+1), v
+						tail++
+					} else if pos > uint32(start) && u < queue[pos-1] {
+						parent[v] = uint32(head + 1)
+					}
+				}
+				if next == 0 {
+					break
+				}
+				skip = next
+			}
+		}
+		// All possible equal-length predecessors have now been seen.
+		if parent[dst] != 0 {
+			base := len(path)
+			for v := dst; v != src; v = queue[parent[v]-1] {
+				path = append(path, v)
+			}
+			path = append(path, src)
+			slices.Reverse(path[base:])
+			return path, uint64(len(path) - base - 1), true, nil
+		}
+		start = end
 	}
 	return path, 0, false, nil
 }

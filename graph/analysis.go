@@ -46,13 +46,23 @@ type analysisPage struct {
 	page       ExpansionPage
 }
 
+type pageAccess uint8
+
+const (
+	randomPages pageAccess = iota
+	replayPages
+	sequentialPages
+	weightedPages
+	narrowWeightedPages
+)
+
 type analysisRun struct {
 	d      *DistributedTraversal
 	s      *AnalysisScratch
 	ctx    context.Context
 	data   []byte
 	stride int
-	replay bool
+	access pageAccess
 }
 
 func (d *DistributedTraversal) begin(ctx context.Context, s *AnalysisScratch, dir Direction, f EdgeFilter, details bool, width int) (analysisRun, error) {
@@ -83,7 +93,7 @@ func (d *DistributedTraversal) begin(ctx context.Context, s *AnalysisScratch, di
 	if details {
 		stride = 4
 	}
-	return analysisRun{d: d, s: s, ctx: ctx, data: s.work[:size], stride: stride}, nil
+	return analysisRun{d: d, s: s, ctx: ctx, data: s.work[:size], stride: stride, access: randomPages}, nil
 }
 
 // Take pointer-free arrays from the same aligned heap or mapped byte region.
@@ -107,19 +117,25 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 	if err := r.ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	block := u / blockRows
+	width := NodeID(blockRows)
+	if r.access == narrowWeightedPages {
+		width /= 2
+	}
+	block := u / width
 	// Spread a hub's continuation pages across the existing cache so a
 	// second pass can replay them. Adjacent shards can also share a block.
 	// Probe at most four slots, evicting the home slot if all are busy.
 	home := block
 	probes := NodeID(1)
-	if r.replay {
+	if r.access == sequentialPages {
+		home = 0
+	} else if r.access == replayPages {
 		probes = 4
 		// An odd step visits every slot before wrapping on a power-of-two cache.
 		home += NodeID(skip*uint64(r.stride)/expansionPage) * 17
 	}
 	p := &r.s.pages[home%NodeID(len(r.s.pages))]
-	startAtSource := false
+	startAtSource := r.access == sequentialPages
 	for probe := range probes {
 		slot := &r.s.pages[(home+probe)%NodeID(len(r.s.pages))]
 		if slot.rows == 0 {
@@ -131,19 +147,19 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 			if i < NodeID(slot.rows) {
 				return slot.page.IDs[slot.ends[i] : slot.ends[i+1]-1], slot.next, nil
 			}
-			if slot.first/blockRows == block {
+			if slot.first/width == block {
 				startAtSource = true
 			}
 		}
 	}
 	route := r.d.routes[r.d.owner(u)]
-	first := max(route.Range.Start, block*blockRows)
+	first := max(route.Range.Start, block*width)
 	// Do not repeatedly fetch a hub at the start of this block when
 	// scanning the smaller rows after it.
 	if startAtSource {
 		first = u
 	}
-	n := min(NodeID(blockRows), route.Range.End-first, blockRows-(first%blockRows))
+	n := min(width, route.Range.End-first, width-(first%width))
 	if skip != 0 {
 		first = u
 		n = 1
@@ -198,6 +214,13 @@ func (r *analysisRun) row(u NodeID, skip uint64) ([]NodeID, uint64, error) {
 				p.rows, p.ends[1], p.next = 1, uint16(len(ids)+1), next
 				return ids, next, nil
 			}
+		}
+		// Detailed edges cost four words. If a batch fills before
+		// its end, halve subsequent blocks so out-of-order heap pops
+		// do not repeatedly evict the opposite end of the same block.
+		// A single hub alone is not evidence of dense surrounding rows.
+		if r.access == weightedPages && p.rows >= blockRows/2 && p.rows < int(n) {
+			r.access = narrowWeightedPages
 		}
 		if i := u - first; i < NodeID(p.rows) {
 			return ids[p.ends[i] : p.ends[i+1]-1], 0, nil
