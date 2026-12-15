@@ -270,11 +270,6 @@ func (b *Builder) SetDocSpans(docOrds []uint32) error {
 	return nil
 }
 
-type treeStackEntry struct {
-	id         uint32
-	subtreeEnd uint32
-}
-
 // validateTreeDocSpan checks DocSpanStart / DocSpanCount bounds for one node.
 func validateTreeDocSpan(id uint32, tr TreeLink, docSpanTotal uint64) error {
 	if tr.DocSpanCount == 0 {
@@ -296,47 +291,39 @@ func validateTreeDocSpan(id uint32, tr TreeLink, docSpanTotal uint64) error {
 	return nil
 }
 
-// validatePreOrderRange performs strict O(n) stack validation of pre-order
-// forest invariants over dense node ordinals [startID, endID).
-//
-// For every i in [startID, endID):
-//   - i <= tr.SubtreeEnd < endID
-//   - Pop stack while top.subtreeEnd < i
-//   - If stack is empty: tr.Parent MUST equal InvalidNodeID (root)
-//   - If stack is non-empty: tr.Parent MUST equal stack[top].id and
-//     tr.SubtreeEnd <= stack[top].subtreeEnd
-//   - DocSpanStart / DocSpanCount satisfy bounds checks
+// validatePreOrderRange uses already validated parent links as the ancestor
+// stack. Each node enters once and is popped at most once, even on a chain
+// spanning the entire generation. Validation uses O(n) time and O(1) space.
 func validatePreOrderRange(startID, endID uint32, treeAt func(uint32) TreeLink, docSpanTotal uint64) error {
-	var stack []treeStackEntry
+	ancestor := InvalidNodeID
+	var top TreeLink
 	for i := startID; i < endID; i++ {
 		tr := treeAt(i)
 		if tr.SubtreeEnd < i || tr.SubtreeEnd >= endID {
 			return fmt.Errorf("%w: node %d subtree_end %d out of [%d, %d)",
 				ErrInvalidTree, i, tr.SubtreeEnd, i, endID)
 		}
-		for len(stack) > 0 && stack[len(stack)-1].subtreeEnd < i {
-			stack = stack[:len(stack)-1]
+		for ancestor != InvalidNodeID && top.SubtreeEnd < i {
+			// Public callers supply treeAt. Don't follow an invalid link if
+			// the callback returned inconsistent data on a second lookup.
+			if top.Parent != InvalidNodeID && (top.Parent >= ancestor || top.Parent < startID) {
+				return fmt.Errorf("%w: invalid parent %d of node %d", ErrInvalidTree, top.Parent, ancestor)
+			}
+			ancestor = top.Parent
+			if ancestor != InvalidNodeID {
+				top = treeAt(ancestor)
+			}
 		}
-		if len(stack) == 0 {
-			if tr.Parent != InvalidNodeID {
-				return fmt.Errorf("%w: root node %d has parent %d, want InvalidNodeID",
-					ErrInvalidTree, i, tr.Parent)
-			}
-		} else {
-			top := stack[len(stack)-1]
-			if tr.Parent != top.id {
-				return fmt.Errorf("%w: node %d has parent %d, want enclosing ancestor %d",
-					ErrInvalidTree, i, tr.Parent, top.id)
-			}
-			if tr.SubtreeEnd > top.subtreeEnd {
-				return fmt.Errorf("%w: node %d subtree_end %d exceeds parent %d subtree_end %d",
-					ErrInvalidTree, i, tr.SubtreeEnd, top.id, top.subtreeEnd)
-			}
+		if tr.Parent != ancestor {
+			return fmt.Errorf("%w: node %d has parent %d, want %d", ErrInvalidTree, i, tr.Parent, ancestor)
+		}
+		if ancestor != InvalidNodeID && tr.SubtreeEnd > top.SubtreeEnd {
+			return fmt.Errorf("%w: node %d subtree_end %d exceeds parent %d subtree_end %d", ErrInvalidTree, i, tr.SubtreeEnd, ancestor, top.SubtreeEnd)
 		}
 		if err := validateTreeDocSpan(i, tr, docSpanTotal); err != nil {
 			return err
 		}
-		stack = append(stack, treeStackEntry{id: i, subtreeEnd: tr.SubtreeEnd})
+		ancestor, top = i, tr
 	}
 	return nil
 }

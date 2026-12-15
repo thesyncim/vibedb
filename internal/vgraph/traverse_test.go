@@ -353,7 +353,7 @@ func TestSubtreeUnionIntersectAdaptiveBranchParity(t *testing.T) {
 
 func TestEpochWraparoundFullSliceClearAcrossGraphSizes(t *testing.T) {
 	// Reuse scratch across larger graph (20 nodes) -> smaller graph (4 nodes)
-	// across math.MaxUint32 wraparound -> back to larger graph (20 nodes).
+	// across epoch wraparound -> back to larger graph (20 nodes).
 	buildChain := func(n uint32) *Reader {
 		b := NewBuilder(1)
 		for i := uint32(0); i < n; i++ {
@@ -387,12 +387,12 @@ func TestEpochWraparoundFullSliceClearAcrossGraphSizes(t *testing.T) {
 	var ts TraverseScratch
 	var is IntersectScratch
 
-	// Run on big at MaxUint32 so tail indices [4..19] get stamped with MaxUint32.
+	// Stamp tail indices [4..19] with the last epoch before wraparound.
 	ps.Prepare(20)
 	ts.Prepare(20)
 	is.Prepare(20)
 	ps.epoch = math.MaxUint32 - 1
-	ts.epoch = math.MaxUint32 - 1
+	ts.epoch = math.MaxUint16 - 1
 	is.epoch = math.MaxUint32 - 1
 
 	wantPPR := big.PPRInto([]uint32{0}, PPRConfig{Epsilon: 1024, MaxPushes: 2048}, &ps, nil)
@@ -404,7 +404,7 @@ func TestEpochWraparoundFullSliceClearAcrossGraphSizes(t *testing.T) {
 	_ = small.TraverseTypedInto([]uint32{0}, 4, DirOut, EdgeFilter{}, &ts, nil)
 	_ = small.SubtreeUnionIntersectInto(0, 0, EdgeFilter{}, &is, nil)
 
-	// Run again on BIG graph: if wraparound only cleared [:4], tail indices would still hold MaxUint32.
+	// Run again on BIG graph: if wraparound only cleared [:4], tail indices would still hold stale epochs.
 	gotPPR := big.PPRInto([]uint32{0}, PPRConfig{Epsilon: 1024, MaxPushes: 2048}, &ps, nil)
 	gotTrav := big.TraverseTypedInto([]uint32{0}, 20, DirOut, EdgeFilter{}, &ts, nil)
 	gotInter := big.SubtreeUnionIntersectInto(0, 0, EdgeFilter{}, &is, nil)
@@ -477,7 +477,7 @@ func TestTraverseTypedShortestPathAndTarjanSCC(t *testing.T) {
 	if !slices.Equal(hop2, []uint32{0, 1, 3, 2, 4}) {
 		t.Fatalf("maxHops=2 got %v, want [0 1 3 2 4]", hop2)
 	}
-	ts.epoch = math.MaxUint32 - 1
+	ts.epoch = math.MaxUint16 - 1
 	for iter := range 3 {
 		got := r.TraverseTypedInto([]uint32{0}, 2, DirOut, EdgeFilter{}, &ts, nil)
 		if !slices.Equal(got, hop2) {

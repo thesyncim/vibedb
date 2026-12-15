@@ -63,7 +63,6 @@ func (s *IntersectScratch) Prepare(nodeCount uint32) {
 type TraverseScratch struct {
 	inner   vgraph.TraverseScratch
 	seedBuf []uint32
-	outBuf  []uint32
 }
 
 // Prepare pre-sizes scratch buffers for graphs up to nodeCount nodes.
@@ -71,9 +70,6 @@ func (s *TraverseScratch) Prepare(nodeCount uint32) {
 	s.inner.Prepare(nodeCount)
 	if cap(s.seedBuf) < 64 {
 		s.seedBuf = make([]uint32, 0, 64)
-	}
-	if cap(s.outBuf) < int(nodeCount) {
-		s.outBuf = make([]uint32, 0, int(nodeCount))
 	}
 }
 
@@ -727,14 +723,11 @@ func (r *VGraphReader) TraverseTypedInto(
 	for _, s := range seeds {
 		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
 	}
-	scratch.outBuf = r.inner.TraverseTypedInto(
-		scratch.seedBuf, maxHops, vgraph.Direction(dir),
-		toVGraphEdgeFilter(filter), &scratch.inner, scratch.outBuf[:0],
-	)
-	for _, id := range scratch.outBuf {
-		dst = append(dst, NodeID(id))
+	if !r.inner.Pin() {
+		return dst
 	}
-	return dst
+	defer r.inner.Unpin()
+	return vgraph.TraversePinnedInto(r.inner, nil, scratch.seedBuf, maxHops, vgraph.Direction(dir), toVGraphEdgeFilter(filter), &scratch.inner, dst)
 }
 
 // ShortestPathInto appends a deterministic minimum-cost path from src to dst
