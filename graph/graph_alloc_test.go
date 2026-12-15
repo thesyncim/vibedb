@@ -82,3 +82,19 @@ func TestMemoryReaderHotPathsZeroAlloc(t *testing.T) {
 		t.Fatalf("graph.View hot-path queries caused %d total mallocs across 200 runs, want 0", delta)
 	}
 }
+
+func TestDistributedTraversalZeroAlloc(t *testing.T) {
+	v := buildAnalyzerFixture(t, 55, 400, 4000).sealed
+	d := splitTraversal(t, v, 4, false)
+	var s DistributedScratch
+	seeds := []NodeID{9, 300, 1}
+	dst := make([]NodeID, 0, v.NodeCount())
+	if n := testing.AllocsPerRun(100, func() {
+		got, err := d.TraverseTypedInto(t.Context(), seeds, 5, DirBoth, EdgeFilter{}, &s, dst)
+		if err != nil || len(got) < 10 {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("got %g allocs per traversal", n)
+	}
+}

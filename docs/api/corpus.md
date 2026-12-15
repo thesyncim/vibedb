@@ -49,6 +49,49 @@ ordinal within a generation. Rebuild filters from document IDs with
   overlay is compacted. See the [algorithm contracts](../../graph/analyzer.go)
   before relying on tie order.
 
+## Traverse a graph split across machines
+
+Use `graph.DistributedTraversal` for bounded breadth-first searches. It
+preserves the local visit order for the same adjacency rows, seeds, direction
+and edge filter. Other algorithms still run on a local analyzer.
+
+1. Choose one immutable generation. Divide its global node IDs into contiguous
+   ranges. On each owner, call `graph.NewTraversalShard(source, start, end)`.
+   The source can expose only the owned rows. Include incoming and outgoing
+   edges that cross the boundary, with global IDs in both directions.
+2. Serve each shard with `shard.ServeTraversal(conn)` on a dedicated,
+   authenticated stream. Close the connection when the method returns.
+   The application supplies authentication, connection deadlines and routing.
+3. Build a `graph.TraversalRoute` for each range in ascending order. Use
+   `graph.NewTraversalClient(conn)` for a remote owner or the shard itself
+   for a local owner. Publish all routes together when changing generations.
+
+```go
+walk, err := graph.NewDistributedTraversal(generation, nodes, routes)
+if err != nil {
+    return err
+}
+var scratch graph.DistributedScratch
+var dst []graph.NodeID
+for _, seeds := range queries {
+    dst, err = walk.TraverseTypedInto(ctx, seeds, 3, graph.DirOut,
+        graph.EdgeFilter{MinConfidence: 100}, &scratch, dst[:0])
+    if err != nil {
+        return err
+    }
+    visit(dst) // copy any IDs you need after the next walk
+}
+```
+
+Reuse the traversal across queries and give each worker its own scratch.
+The coordinator uses one visited bit per node and pages through high-degree
+rows. Cancellation takes effect between pages. Set a deadline to interrupt
+a blocked read. On a stream failure, discard the connection and client.
+The walk returns the original output prefix and an error.
+
+See the [multi-shard tests](../../graph/distributed_test.go) for a complete
+setup using connected Go streams.
+
 ## Check the implementation
 
 The [end-to-end test](../../corpus/facade_test.go) builds a corpus and swaps
