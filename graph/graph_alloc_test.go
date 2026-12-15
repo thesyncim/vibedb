@@ -125,3 +125,18 @@ func TestPagedNetworkAllocations(t *testing.T) {
 		})
 	}
 }
+
+func TestFileShardAnalysisZeroAlloc(t *testing.T) {
+	v, _ := mappedGraph(t, 257)
+	d := diskRoutes(t, v)
+	tcpTraversal(t, d)
+	w := fileWork(t, v.NodeCount())
+	for _, op := range analysisCases {
+		t.Run(op, func(t *testing.T) {
+			run := analysisCase(t, d, op, w)
+			if a := testing.AllocsPerRun(10, run); a != 0 {
+				t.Fatalf("%g allocations per call", a)
+			}
+		})
+	}
+}

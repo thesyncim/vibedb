@@ -162,8 +162,22 @@ and [direct and TCP benchmarks](../../graph/paged_bench_test.go).
 Open an immutable image with `graph.OpenVGraph(path)`. Use
 `graph.NewReaderTraversalShard(reader, start, end)` to serve an interval
 directly from the mapping. Each owner needs access to the complete image.
-Keep it open and immutable while serving. By contrast, `NewTraversalShard`
-can read a partition alone and copies its rows into memory.
+Keep it open and immutable while serving.
+
+For adjacency-only queries, each owner can instead build its own partition
+from a `TraversalSource` that supplies just its rows. Use
+`graph.NewTraversalShard` to copy those rows into RAM or
+`graph.NewFileTraversalShard(ctx, dir, source, start, end)` to stream them
+to a temporary file and map it read-only. The latter needs space for the
+largest row plus fixed write buffers in memory. Reserve 16 bytes on disk
+per stored edge record, counting both directions, plus 16 bytes per owned
+node and 8 bytes per shard. Keep global node IDs in both directions.
+
+The source must stay immutable during construction and can close afterward.
+Call `shard.Close()` when finished. The file is unlinked at creation and
+cannot serve as a durable copy. Keep the original data for rebuilding.
+Mapped shards require a supported Unix system and use the same TCP
+protocol and metadata restrictions as the in-memory adjacency copy.
 
 On supported Unix systems, opening a mapped graph with edges and more
 than 1,048,576 nodes needs eight temporary disk bytes per node for mirror
@@ -202,6 +216,30 @@ after closing it. Unsupported systems return `errors.ErrUnsupported`.
 
 See the [multi-shard tests](../../graph/distributed_test.go) and
 [TCP and mapped examples](../../graph/analysis_test.go).
+
+### Benchmark under a memory limit
+
+Run [the Docker benchmark](../../scripts/bench/run-graph-memory.sh) from
+the repository root with a local Linux Docker engine and disk-backed
+container storage. Four shards and the coordinator share a single memory
+limit with swap disabled. The default uses about 1 GiB of disk and a
+128 MiB memory limit.
+
+```sh
+scripts/bench/run-graph-memory.sh
+# Allow at least 67 GiB of free disk before this larger run.
+GRAPH_MEMORY=1g VIBEDB_DISK_GRAPH_NODES=2162688 scripts/bench/run-graph-memory.sh
+```
+
+The [fixture](../../graph/shard_file_bench_test.go) connects each node to
+its next 1,024 neighbors on a ring. The graph size includes both directions
+and the index. The timed scan reads outgoing edges over loopback TCP,
+computes weak components and verifies the returned membership. It primes
+one page per connection before timing. Build time is reported separately.
+Check `memory.max`, `memory.swap.max`, `memory.peak` and `memory.events` on
+cgroup v2. A memory peak near the cap includes the kernel's file cache.
+Use `BenchmarkFileShardBuild` for construction allocations and the
+`tcpDiskShard` cases of `BenchmarkGraphAnalysis` for other algorithms.
 
 ## Check the implementation
 

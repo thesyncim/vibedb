@@ -3,6 +3,7 @@ package graph
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"slices"
@@ -97,7 +98,8 @@ func tcpTraversal(t testing.TB, d *DistributedTraversal) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		go func() { defer a.Close(); _ = route.Client.(*TraversalShard).ServeTraversal(a) }()
+		server := route.Client.(interface{ ServeTraversal(io.ReadWriter) error })
+		go func() { defer a.Close(); _ = server.ServeTraversal(a) }()
 		d.routes[i].Client = NewTraversalClient(c)
 	}
 }
