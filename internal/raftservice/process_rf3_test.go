@@ -16,6 +16,7 @@ import (
 	"encoding/asn1"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +54,7 @@ import (
 )
 
 const (
+	processRestartEnvironment  = "VIBEDB_RF3_RESTART"
 	processHelperEnvironment   = "VIBEDB_RF3_PROCESS_HELPER"
 	processMemberEnvironment   = "VIBEDB_RF3_PROCESS_MEMBER"
 	processRootEnvironment     = "VIBEDB_RF3_PROCESS_ROOT"
@@ -544,33 +547,9 @@ func startProcessRF3ClusterForRole(
 		material[index] = byte(index + 1)
 	}
 	for index := 0; index < processVoters; index++ {
-		peerFile, fileErr := peerListeners[index].File()
-		if fileErr != nil {
-			return nil, fileErr
-		}
-		nativeFile, fileErr := nativeListeners[index].File()
-		if fileErr != nil {
-			_ = peerFile.Close()
-			return nil, fileErr
-		}
-		controlRead, controlWrite, fileErr := os.Pipe()
-		if fileErr != nil {
-			_ = peerFile.Close()
-			_ = nativeFile.Close()
-			return nil, fileErr
-		}
-		statusRead, statusWrite, fileErr := os.Pipe()
-		if fileErr != nil {
-			_ = peerFile.Close()
-			_ = nativeFile.Close()
-			_ = controlRead.Close()
-			_ = controlWrite.Close()
-			return nil, fileErr
-		}
-
 		member := uint64(index + 1)
 		command := exec.Command(executable, "-test.run=^TestRF3NativeServingProcessHelper$", "-test.v")
-		command.ExtraFiles = []*os.File{peerFile, nativeFile, controlRead, statusWrite}
+
 		// The helper receives only this gate's explicit authority and keying
 		// material. It cannot accidentally inherit a developer's production
 		// credentials or satisfy a missing test input from the parent process.
@@ -589,78 +568,22 @@ func startProcessRF3ClusterForRole(
 			processWrappedEnvironment + "=" + hex.EncodeToString([]byte("explicit-test-wrapped-key")),
 			processMaterialEnvironment + "=" + hex.EncodeToString(material),
 		}
-		diagnostic := newBoundedProcessDiagnostic(64 << 10)
-		command.Stdout = diagnostic
-		command.Stderr = diagnostic
 		if err := os.MkdirAll(filepath.Join(root, fmt.Sprintf("member-%d", member)), 0o700); err != nil {
 			return nil, err
 		}
-		if err := command.Start(); err != nil {
+		child, err := startRF3Child(member, command, peerListeners[index], nativeListeners[index])
+		if err != nil {
 			return nil, err
 		}
-		_ = peerFile.Close()
-		_ = nativeFile.Close()
-		_ = controlRead.Close()
-		_ = statusWrite.Close()
-		_ = peerListeners[index].Close()
-		peerListeners[index] = nil
-		_ = nativeListeners[index].Close()
-		nativeListeners[index] = nil
-
-		child := &processChild{
-			member: member, command: command, control: controlWrite,
-			statusFile: statusRead, status: bufio.NewReader(statusRead),
-			exited: make(chan struct{}), diagnostic: diagnostic,
-		}
 		cluster.children[index] = child
-		go func() {
-			err := command.Wait()
-			child.mu.Lock()
-			child.waitErr = err
-			child.mu.Unlock()
-			close(child.exited)
-		}()
+		peerListeners[index].Close()
+		peerListeners[index] = nil
+		nativeListeners[index].Close()
+		nativeListeners[index] = nil
 	}
-
 	for _, child := range cluster.children {
-		line, err := child.readStatus(30 * time.Second)
-		if err != nil {
-			return cluster, fmt.Errorf(
-				"member %d readiness: %w%s", child.member, err, child.exitedDiagnostic(),
-			)
-		}
-		switch {
-		case strings.HasPrefix(line, "R "):
-			encoded := line[2:]
-			var digest [32]byte
-			if len(encoded) != hex.EncodedLen(len(digest)) {
-				return cluster, fmt.Errorf(
-					"member %d readiness manifest length = %d", child.member, len(encoded),
-				)
-			}
-			decoded, decodeErr := hex.Decode(digest[:], []byte(encoded))
-			if decodeErr != nil {
-				return cluster, fmt.Errorf(
-					"member %d readiness manifest: %w", child.member, decodeErr,
-				)
-			}
-			if decoded != len(digest) || digest == ([32]byte{}) {
-				return cluster, fmt.Errorf(
-					"member %d readiness manifest is incomplete", child.member,
-				)
-			}
-			fence := processCommandFence(digest)
-			if cluster.commandFence == (raftservice.CommandFence{}) {
-				cluster.commandFence = fence
-			} else if cluster.commandFence != fence {
-				return cluster, fmt.Errorf(
-					"member %d advertised another portable relation manifest", child.member,
-				)
-			}
-		case strings.HasPrefix(line, "S "):
-			return cluster, fmt.Errorf("%w: %s", errProcessStrictAllocation, line[2:])
-		default:
-			return cluster, fmt.Errorf("member %d readiness: %s", child.member, line)
+		if err := cluster.ready(child); err != nil {
+			return cluster, err
 		}
 	}
 	cluster.routeValue, err = processRoleRoute(role, cluster.nativeAddresses, cluster.commandFence)
@@ -668,6 +591,133 @@ func startProcessRF3ClusterForRole(
 		return cluster, err
 	}
 	return cluster, nil
+}
+
+func startRF3Child(member uint64, command *exec.Cmd, peer, native *net.TCPListener) (*processChild, error) {
+	peerFile, err := peer.File()
+	if err != nil {
+		return nil, err
+	}
+	defer peerFile.Close()
+	nativeFile, err := native.File()
+	if err != nil {
+		return nil, err
+	}
+	defer nativeFile.Close()
+	controlRead, controlWrite, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer controlRead.Close()
+	statusRead, statusWrite, err := os.Pipe()
+	if err != nil {
+		controlWrite.Close()
+		return nil, err
+	}
+	defer statusWrite.Close()
+	command.ExtraFiles = []*os.File{peerFile, nativeFile, controlRead, statusWrite}
+	diagnostic := newBoundedProcessDiagnostic(64 << 10)
+	command.Stdout = diagnostic
+	command.Stderr = diagnostic
+	if err := command.Start(); err != nil {
+		controlWrite.Close()
+		statusRead.Close()
+		return nil, err
+	}
+	child := &processChild{
+		member: member, command: command, control: controlWrite,
+		statusFile: statusRead, status: bufio.NewReader(statusRead),
+		exited: make(chan struct{}), diagnostic: diagnostic,
+	}
+
+	go func() {
+		err := command.Wait()
+		child.mu.Lock()
+		child.waitErr = err
+		child.mu.Unlock()
+		close(child.exited)
+	}()
+	return child, nil
+}
+
+func (cluster *processRF3Cluster) ready(child *processChild) error {
+	line, err := child.readStatus(30 * time.Second)
+	if err != nil {
+		return fmt.Errorf(
+			"member %d readiness: %w%s", child.member, err, child.exitedDiagnostic(),
+		)
+	}
+	switch {
+	case strings.HasPrefix(line, "R "):
+		encoded := line[2:]
+		var digest [32]byte
+		if len(encoded) != hex.EncodedLen(len(digest)) {
+			return fmt.Errorf(
+				"member %d readiness manifest length = %d", child.member, len(encoded),
+			)
+		}
+		decoded, decodeErr := hex.Decode(digest[:], []byte(encoded))
+		if decodeErr != nil {
+			return fmt.Errorf(
+				"member %d readiness manifest: %w", child.member, decodeErr,
+			)
+		}
+		if decoded != len(digest) || digest == ([32]byte{}) {
+			return fmt.Errorf(
+				"member %d readiness manifest is incomplete", child.member,
+			)
+		}
+		fence := processCommandFence(digest)
+		if cluster.commandFence == (raftservice.CommandFence{}) {
+			cluster.commandFence = fence
+		} else if cluster.commandFence != fence {
+			return fmt.Errorf(
+				"member %d advertised another portable relation manifest", child.member,
+			)
+		}
+	case strings.HasPrefix(line, "S "):
+		return fmt.Errorf("%w: %s", errProcessStrictAllocation, line[2:])
+	default:
+		return fmt.Errorf("member %d readiness: %s", child.member, line)
+	}
+	return nil
+}
+
+// Restart only a reaped child with its original test credentials, addresses
+// and data directory. No bootstrap files are recreated on this path.
+func (cluster *processRF3Cluster) restart(t testing.TB, member uint64) {
+	t.Helper()
+	old := cluster.child(member)
+	if old == nil || !old.hasExited() {
+		t.Fatal("restart requires an exited member")
+	}
+	old.control.Close()
+	old.statusFile.Close()
+	rebind := func(address string) *net.TCPListener {
+		addr, err := net.ResolveTCPAddr("tcp", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.ListenTCP("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ln
+	}
+	peer := rebind(cluster.peerAddresses[member-1])
+	defer peer.Close()
+	native := rebind(cluster.nativeAddresses[member-1])
+	defer native.Close()
+	cmd := exec.Command(old.command.Path, old.command.Args[1:]...)
+	cmd.Env = append(slices.Clone(old.command.Env), processRestartEnvironment+"=1")
+	child, err := startRF3Child(member, cmd, peer, native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster.children[member-1] = child
+	if err := cluster.ready(child); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (cluster *processRF3Cluster) route() gateway.ReplicatedRoute {
@@ -1409,6 +1459,36 @@ func buildProcessRuntimeForRole(
 	if err != nil {
 		return nil, sqldriver.ReplicatedShardStoreIdentity{}, nil, err
 	}
+	options := raftstore.Options{
+		MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes,
+		MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes,
+	}
+	// Test fixture only. Retain the expected identities independently of
+	// the SQL state and require an exact match when reopening the pair.
+	var expected struct {
+		Base  sqldriver.ReplicatedShardStoreIdentity
+		Apply sqldriver.ReplicatedApplyIdentity
+	}
+	identities := filepath.Join(root, "restart.json")
+	if os.Getenv(processRestartEnvironment) == "1" {
+		data, err := os.ReadFile(identities)
+		if err != nil {
+			return nil, expected.Base, nil, err
+		}
+		if err := json.Unmarshal(data, &expected); err != nil {
+			return nil, expected.Base, nil, err
+		}
+		wal, err := raftstore.Open(filepath.Join(root, "member.wal"), identity, 3, key, options)
+		if err != nil {
+			return nil, expected.Base, nil, err
+		}
+		db, apply, err := raftmember.OpenBoundSQLWithApply(filepath.Join(root, "member.vdb"), wal, processAuthority(), expected.Base, expected.Apply)
+		if err != nil {
+			return nil, expected.Base, nil, errors.Join(err, wal.Close())
+		}
+		runtime, err := raftmember.AdoptRuntime(wal, db, apply)
+		return runtime, expected.Base, apply, err
+	}
 	baseIndex, baseTerm := uint64(1), uint64(1)
 	wal, err := raftstore.Create(
 		filepath.Join(root, "member.wal"), identity, key,
@@ -1417,10 +1497,7 @@ func buildProcessRuntimeForRole(
 			Metadata: &pb.SnapshotMetadata{Index: &baseIndex, Term: &baseTerm,
 				ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}}},
 		}},
-		raftstore.Options{
-			MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes,
-			MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes,
-		},
+		options,
 	)
 	if err != nil {
 		return nil, sqldriver.ReplicatedShardStoreIdentity{}, nil, err
@@ -1465,7 +1542,7 @@ func buildProcessRuntimeForRole(
 	if err != nil {
 		return closeBoth(err)
 	}
-	apply, _, err := raftmember.OpenPreparedApply(
+	apply, applyID, err := raftmember.OpenPreparedApply(
 		wal, database, authority, base, sqldriver.ReplicatedApplyOptions{
 			MaxSessions: 32, RetryWindow: 8,
 			TxnLimits: durable.TxnLimits{MaxCollections: 16, MaxDocuments: 1024, MaxBytes: 384 << 20},
@@ -1478,6 +1555,15 @@ func buildProcessRuntimeForRole(
 		},
 	)
 	if err != nil {
+		return closeBoth(err)
+	}
+	expected.Base, expected.Apply = base, applyID
+	encoded, err := json.Marshal(expected)
+	if err == nil {
+		err = os.WriteFile(identities, encoded, 0600)
+	}
+	if err != nil {
+		_ = apply.Close()
 		return closeBoth(err)
 	}
 	bootstrap, err := wal.Snapshot()
@@ -2019,4 +2105,131 @@ func processCredentialPins(t testing.TB, credentials []processCredential) string
 		pins[index] = hex.EncodeToString(digest[:])
 	}
 	return strings.Join(pins, ",")
+}
+
+// restartProcessClient exposes the same discovery hook as the authenticated
+// gateway client on the fixture's private loopback endpoints. The executor
+// validates the observation before using a newer incarnation. Ordinary RPCs
+// still require an exact match.
+type restartProcessClient struct{ *faultProcessClient }
+
+func (client restartProcessClient) ProbeReplicated(ctx context.Context, route gateway.ReplicatedRoute, endpoint gateway.ReplicatedEndpoint, capability serviceauthz.Capability) (*shardservice.ReplicatedResponse, error) {
+	authority, ok := serviceauthz.FromContext(ctx)
+	if !ok || !authority.Valid() || client.memberAt(endpoint.Address) != endpoint.Member {
+		return nil, gateway.ErrReplicatedRoute
+	}
+	return client.base.DoReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
+		Operation: shardservice.ReplicatedProbe, Authority: authority, Capability: capability,
+		Fence: shardservice.ReplicatedFence{Group: route.Group, AllocationGeneration: route.AllocationGeneration, Command: route.Command},
+	})
+}
+
+// TestRF3NaturalFailoverAndQuorumRecovery exercises the real tick path.
+// Only initial bootstrap uses a campaign. The second and third writes
+// compare raw values so losing an acknowledged write cannot look like
+// a successful idempotent delete.
+func TestRF3NaturalFailoverAndQuorumRecovery(t *testing.T) {
+	if os.Getenv(processHelperEnvironment) != "" {
+		return
+	}
+	cluster, err := startProcessRF3Cluster(t)
+	if errors.Is(err, errProcessStrictAllocation) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cluster.close(t); cluster.logDiagnostics(t) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	ctx = processAuthorizedContext(t, ctx)
+	leader := cluster.elect(t, ctx, 1)
+	client := newFaultProcessClient(t, cluster)
+	client.executor, err = gateway.NewReplicatedExecutor(restartProcessClient{client}, 8, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := newProcessNativeSession(t, cluster.route(), client, 0x93, serviceauthz.CapabilityDataWrite)
+	if _, err := session.Open(ctx, 2_000_000_000_000_000_000); err != nil {
+		t.Fatal(err)
+	}
+	key := processOrderedKey(t, `"quorum"`)
+	first := []byte(`{"id":"quorum","value":1}`)
+	second := []byte(`{"id":"quorum","value":2}`)
+	third := []byte(`{"id":"quorum","value":3}`)
+	ack, err := session.Put(ctx, key, first)
+	if err != nil || ack.Completion.ResultCode != replicatedstate.ResultApplied {
+		t.Fatalf("first write: %+v %v", ack, err)
+	}
+	start := time.Now()
+	cluster.kill(t, leader)
+	replacement := cluster.waitLeader(t, ctx)
+	if replacement == leader {
+		t.Fatal("dead leader returned")
+	}
+	t.Logf("natural election %d -> %d in %v", leader, replacement, time.Since(start))
+	next, err := session.ComparePut(ctx, key, second, uint64(len(first)), sha256.Sum256(first))
+	if err != nil || next.Completion.ResultCode != replicatedstate.ResultApplied || next.Outcome.AppliedIndex <= ack.Outcome.AppliedIndex {
+		t.Fatalf("replacement lost ack: %+v %v", next, err)
+	}
+	// Voters have fixed IDs 1, 2 and 3. Pause the only other live voter.
+	follower := uint64(1)
+	for follower == leader || follower == replacement {
+		follower++
+	}
+	cluster.waitCommittedApplied(t, ctx, follower, next.Outcome.AppliedIndex, 0)
+	cluster.signal(t, follower, syscall.SIGSTOP)
+	client.resetAttempts()
+	cut, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
+	_, err = session.ComparePut(cut, key, third, uint64(len(second)), sha256.Sum256(second))
+	stop()
+	if err == nil || !session.Status().Pending {
+		t.Fatalf("minority write: error=%v status=%+v", err, session.Status())
+	}
+	pending := bytes.Clone(session.PendingCommand())
+	attempts, _ := client.snapshot()
+	if len(attempts) == 0 || len(pending) == 0 || !bytes.Equal(attempts[0], pending) {
+		t.Fatal("lost the exact pending proposal")
+	}
+	cluster.signal(t, follower, syscall.SIGCONT)
+	cluster.waitLeader(t, ctx)
+	recovered, err := session.RetryPending(ctx)
+	if err != nil || session.Status().Pending || recovered.Completion.ResultCode != replicatedstate.ResultApplied || recovered.Outcome.AppliedIndex <= next.Outcome.AppliedIndex {
+		t.Fatalf("recovered write: %+v %v", recovered, err)
+	}
+	retries, _ := client.snapshot()
+	if len(retries) <= len(attempts) {
+		t.Fatal("no retry after quorum recovery")
+	}
+	for _, cmd := range retries {
+		if !bytes.Equal(cmd, pending) {
+			t.Fatal("retry changed pending proposal")
+		}
+	}
+	for _, id := range []uint64{replacement, follower} {
+		cluster.waitCommittedApplied(t, ctx, id, recovered.Outcome.AppliedIndex, 0)
+	}
+
+	cluster.restart(t, leader)
+	cluster.waitCommittedApplied(t, ctx, leader, recovered.Outcome.AppliedIndex, 0)
+	cluster.waitStableLeader(t, ctx)
+
+	// Remove every in-memory copy before recovering the same three stores.
+	// No graceful close, manual campaign or fresh client session is allowed.
+	for id := uint64(1); id <= processVoters; id++ {
+		cluster.kill(t, id)
+	}
+	restartStart := time.Now()
+	for id := uint64(1); id <= processVoters; id++ {
+		cluster.restart(t, id)
+	}
+	newLeader := cluster.waitLeader(t, ctx)
+	t.Logf("cold restart elected member %d in %v", newLeader, time.Since(restartStart))
+	final, err := session.ComparePut(ctx, key, []byte(`{"id":"quorum","value":4}`), uint64(len(third)), sha256.Sum256(third))
+	if err != nil || final.Completion.ResultCode != replicatedstate.ResultApplied || final.Outcome.AppliedIndex <= recovered.Outcome.AppliedIndex {
+		t.Fatalf("cold restart result %v: %v", final.Completion.ResultCode, err)
+	}
+	for id := uint64(1); id <= processVoters; id++ {
+		cluster.waitCommittedApplied(t, ctx, id, final.Outcome.AppliedIndex, 0)
+	}
 }

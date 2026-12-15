@@ -50,6 +50,25 @@ request ID ([troubleshooting](troubleshooting.md#resolve-an-uncertain-write)).
   yet end-to-end qualified).
 - Torn-slot WAL quarantines require node replacement rather than local repair.
 
+## Verify restart behavior locally
+
+On macOS or Linux, run the [three-process test](../../internal/raftservice/process_rf3_test.go)
+on a filesystem that supports strict allocation.
+
+```sh
+GOEXPERIMENT=simd go test ./internal/raftservice -run '^TestRF3NaturalFailoverAndQuorumRecovery$' -count=1 -v
+```
+
+The test kills a leader after an acknowledged write, waits for a natural
+election, then pauses another voter. The minority must leave the next
+write pending. Once quorum returns, the client retries the original
+command bytes. The old leader catches up from its own files. Finally,
+all three processes are killed and restarted with their original stores.
+A conditional write in the same client session verifies the previous
+value, and every voter must apply the new write. This covers process
+failure with intact storage on one host. It does not simulate power loss
+or disk replacement.
+
 ## Source map
 
 - [cmd/vibedb/cluster_dev.go](../../cmd/vibedb/cluster_dev.go) · [internal/membershipgrant/grant.go](../../internal/membershipgrant/grant.go) · [internal/gatewayruntime/scaling_controller.go](../../internal/gatewayruntime/scaling_controller.go)
