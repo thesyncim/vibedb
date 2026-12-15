@@ -69,6 +69,26 @@ value, and every voter must apply the new write. This covers process
 failure with intact storage on one host. It does not simulate power loss
 or disk replacement.
 
+## Verify peer isolation and WAL recovery
+
+```sh
+GOEXPERIMENT=simd go test ./internal/raftservice -run '^TestRF3PeerPartition$' -count=1 -v
+GOEXPERIMENT=simd go test ./internal/raftstore -run '^TestWALProcessCrash$' -count=1 -v
+```
+
+The partition test cuts incoming and outgoing Raft connections on the
+leader while clients can still reach it. The majority must elect a leader
+and apply a conditional write. The isolated voter must refuse a read
+barrier and catch up after the connections reopen. All three voters run
+on one host over loopback.
+
+The WAL test kills a writer during a partial append, before sync, after
+sync and after acknowledgement. A complete unsynced record may survive
+a process kill. A partial record must be discarded and synced records
+must survive. Each case checks a new write and a second reopen. The OS
+page cache survives the kill, so this test cannot establish power-loss
+durability.
+
 ## Source map
 
 - [cmd/vibedb/cluster_dev.go](../../cmd/vibedb/cluster_dev.go) · [internal/membershipgrant/grant.go](../../internal/membershipgrant/grant.go) · [internal/gatewayruntime/scaling_controller.go](../../internal/gatewayruntime/scaling_controller.go)

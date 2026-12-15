@@ -49,6 +49,9 @@ run_gate foreground_suspend ./internal/raftservice TestRF3NativeServingThreeProc
 
 run_gate quorum_restart ./internal/raftservice TestRF3NaturalFailoverAndQuorumRecovery 4m
 
+run_gate peer_partition ./internal/raftservice TestRF3PeerPartition 4m
+run_gate wal_process_crash ./internal/raftstore TestWALProcessCrash 2m
+
 qualification="${evidence_dir}/shipped-rf3-qualification.tsv"
 VIBEDB_RF3_QUALIFICATION_PATH="${qualification}" \
   run_gate shipped_suspend ./cmd/vibedb-shard TestServeRF3ShippedFaultHarness 6m
@@ -64,6 +67,8 @@ fault	logical_pulse_stall_restart	one_replicated_recovery_outcome
 fault	leader_isolation_reelection	exact_transaction_retry
 fault	process_suspend_resume	follower_catchup_and_progress
 fault	quorum_loss_and_cold_restart	exact_retry_and_session_continuity
+fault	peer_partition	majority_progress_and_minority_read_refusal
+fault	wal_process_crash	committed_prefix_survives_restart
 fault	former_leader_resume	linearizable_read_refused
 fault	foreground_failover_latency	bounded_by_test_contract
 contract	global_timestamp	not_offered

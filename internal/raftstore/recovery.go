@@ -107,6 +107,35 @@ type generationRecovery struct {
 	seal    generationSeal
 }
 
+// Each sequential scan owns its crypto state and at most one record buffer.
+// Decoders must detach any bytes that survive the next read.
+type recoveryScanner struct {
+	prefix [recordPrefixBytes]byte
+	data   []byte
+	decode recordDecodeWorkspace
+}
+
+func (s *recoveryScanner) clear() {
+	clear(s.prefix[:])
+	clear(s.data[:cap(s.data)])
+	clear(s.decode.aad[:cap(s.decode.aad)])
+	clear(s.decode.plaintext[:cap(s.decode.plaintext)])
+	clear(s.decode.tagContext[:])
+	clear(s.decode.crypto.sequence[:])
+	clear(s.decode.crypto.sum[:])
+}
+
+// Authenticate exactly the prefix we inspected, even on a short final read.
+func (s *recoveryScanner) readBody(file *os.File, offset int64, size int) error {
+	if cap(s.data) < size {
+		s.data = make([]byte, size)
+	}
+	s.data = s.data[:size]
+	copy(s.data, s.prefix[:])
+	_, err := file.ReadAt(s.data[recordPrefixBytes:], offset+recordPrefixBytes)
+	return err
+}
+
 func recoverRecords(file *os.File, header *headerState, current currentState, options normalizedOptions) (logImage, generationRecovery, error) {
 	if header == nil {
 		return logImage{}, generationRecovery{}, fmt.Errorf("%w: nil header", ErrCorrupt)
@@ -121,12 +150,14 @@ func recoverRecords(file *os.File, header *headerState, current currentState, op
 	var retainedIncarnation uint64
 	var retainedCount uint64
 	var retainedBytes uint64
+	scan := recoveryScanner{decode: newRecordDecodeWorkspace(*header)}
+	defer scan.clear()
+	prefix := scan.prefix[:]
 	for sequence := uint64(1); sequence <= current.recordSequence; sequence++ {
-		prefix := make([]byte, recordPrefixBytes)
 		if _, err := file.ReadAt(prefix, offset); err != nil {
 			return logImage{}, generationRecovery{}, fmt.Errorf("%w: read record %d prefix: %v", ErrCorrupt, sequence, err)
 		}
-		envelope, err := inspectRecordPrefix(prefix, *header, options)
+		envelope, err := inspectRecordPrefixWithWorkspace(prefix, *header, options, &scan.decode)
 		if err != nil {
 			return logImage{}, generationRecovery{}, fmt.Errorf("record %d: %w", sequence, err)
 		}
@@ -134,11 +165,10 @@ func recoverRecords(file *os.File, header *headerState, current currentState, op
 		if !ok || end > current.walEnd {
 			return logImage{}, generationRecovery{}, fmt.Errorf("%w: record %d exceeds selected WAL end", ErrCorrupt, sequence)
 		}
-		data := make([]byte, envelope.total)
-		if _, err := file.ReadAt(data, offset); err != nil && !errors.Is(err, io.EOF) {
+		if err := scan.readBody(file, offset, envelope.total); err != nil {
 			return logImage{}, generationRecovery{}, fmt.Errorf("%w: read record %d: %v", ErrCorrupt, sequence, err)
 		}
-		record, err := unmarshalRecord(data, *header, options)
+		record, err := unmarshalInspectedRecord(scan.data, envelope, *header, &scan.decode)
 		if err != nil {
 			return logImage{}, generationRecovery{}, fmt.Errorf("record %d: %w", sequence, err)
 		}
@@ -301,8 +331,10 @@ func recoverReadyTail(
 	if stat, statErr := file.Stat(); statErr == nil && stat.Size() < fileEnd {
 		fileEnd = stat.Size()
 	}
+	scan := recoveryScanner{decode: newRecordDecodeWorkspace(header)}
+	defer scan.clear()
+	prefix := scan.prefix[:]
 	for sequence := current.recordSequence + 1; sequence <= options.maxRecords; sequence++ {
-		prefix := make([]byte, recordPrefixBytes)
 		if _, err := file.ReadAt(prefix, offset); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
@@ -321,7 +353,7 @@ func recoverReadyTail(
 			}
 			break
 		}
-		envelope, err := inspectRecordPrefix(prefix, header, options)
+		envelope, err := inspectRecordPrefixWithWorkspace(prefix, header, options, &scan.decode)
 		if err != nil {
 			subsequent, subErr := hasSubsequentReadyRecord(file, offset+recordDamageGranule, fileEnd, sequence, current.currentIncarnation, header, options)
 			if subErr != nil {
@@ -362,14 +394,13 @@ func recoverReadyTail(
 			}
 			break
 		}
-		data := make([]byte, envelope.total)
-		if _, err = file.ReadAt(data, offset); err != nil {
+		if err = scan.readBody(file, offset, envelope.total); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
 			return currentState{}, logImage{}, fmt.Errorf("%w: read Ready tail record: %v", ErrCorrupt, err)
 		}
-		record, err := unmarshalRecord(data, header, options)
+		record, err := unmarshalInspectedRecord(scan.data, envelope, header, &scan.decode)
 		if err != nil {
 			// A crash can leave only one incomplete final record because the
 			// writer does not begin its successor until this record's sync has

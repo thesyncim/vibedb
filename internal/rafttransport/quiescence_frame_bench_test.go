@@ -43,4 +43,15 @@ func BenchmarkMarkedHeartbeatFrame(b *testing.B) {
 			}
 		}
 	})
+	b.Run("DecodeInto", func(b *testing.B) {
+		var slab InboundDecodeSlab
+		b.ReportAllocs()
+		b.SetBytes(int64(len(frame)))
+		for b.Loop() {
+			allocationInboundSink, err = receiver.DecodeInboundInto(identity, frame, &slab)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
