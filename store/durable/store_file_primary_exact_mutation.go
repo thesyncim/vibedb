@@ -633,7 +633,7 @@ func (d exactDiffCost) fitsDrainedExactWindow(epoch *primaryExactEpoch) bool {
 		d.tileRecords <= epoch.tileRecordCap() &&
 		d.terms <= epoch.termEntryCap() &&
 		d.tiles <= epoch.tileEntryCap() &&
-		d.termBytes <= epoch.termBytesCap()
+		d.termBytes <= primaryExactOverlayTermBytesCap
 }
 
 // exactWindowRoom returns the current overlay window's remaining record,
@@ -653,7 +653,7 @@ func exactWindowRoom(epoch *primaryExactEpoch) exactDiffCost {
 		tileRecords: epoch.tileRecordCap() - epoch.tileRecordN,
 		terms:       epoch.termEntryCap() - epoch.termEntryN,
 		tiles:       epoch.tileEntryCap() - epoch.tileEntryN,
-		termBytes:   epoch.termBytesCap() - epoch.termBytesN,
+		termBytes:   primaryExactOverlayTermBytesCap - epoch.termBytesN,
 	}
 	if room.termRecords < 0 {
 		room.termRecords = 0

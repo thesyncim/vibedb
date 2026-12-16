@@ -363,7 +363,7 @@ func TestPrimaryEpochPoolCapsSlabRetention(t *testing.T) {
 	}
 	for i := primaryEpochPoolMaxSlabRetained; i < len(epochs); i++ {
 		if epochs[i].overlayAllocated() {
-			t.Fatalf("excess retired epoch %d retained 1.57 MiB overlay slabs", i)
+			t.Fatalf("excess retired epoch %d retained overlay slabs", i)
 		}
 	}
 }

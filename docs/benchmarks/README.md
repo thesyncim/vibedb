@@ -41,6 +41,25 @@ small, unchanged input. A write invalidates the retained scan snapshot.
 Run `go test . ./sql/driver -run 'Test(Memory|SessionQueryInto|EmbeddedJSON|EmbeddedRecompile).*ZeroAlloc'` without the race
 detector to check the warm allocation guarantees independently of timing.
 
+## Native SQL storage and point operations
+
+```sh
+GOEXPERIMENT=simd go test -run '^$' -bench '^BenchmarkNativeSQLRows$' -cpu=1 -count=1 -benchmem -benchtime=250ms .
+```
+
+The benchmark loads 16,384 and 65,536 integer keys, scores and four repeating
+team names, with and without a secondary index on the team. Prepared point
+reads and score updates rotate through keys. File runs reopen before timing.
+Each update commits separately.
+
+Run in isolation. `heap-B/row` and `scan-B/row` measure changes in live Go heap
+and scannable heap after GC between the empty schema and the loaded table.
+They exclude the empty session's fixed cost and memory outside the Go heap.
+`file-B/row` sums file lengths after a clean close, including indexes, catalog
+and journal. Repeated values compress well. Test your own data before sizing
+a deployment. `mallocs/update` shows fractional allocations that `allocs/op`
+rounds down.
+
 ## Comparison methods
 
 | Method | Covers |

@@ -62,12 +62,12 @@ import (
 // ≈ 32 B × record-emitting mutations per window). Slot-stable indexed
 // Updates now stay on the overlay path across folds, so the window can
 // cover a useful burst (~4,000 record-emitting mutations) before a
-// foreground fold. Intern bytes stay 1 MiB so 256-byte compound terms
+// foreground fold. The intern limit stays 1 MiB so 256-byte compound terms
 // hit the entry/record caps first. A single mutation that cannot fit
 // even an empty overlay escalates to a resident fold instead — correctness
 // never depends on these sizes. Tables stay 4× their entry caps so reader
 // probes stay ~1 slot at the worst admitted load factor (1/4). Never
-// resize under readers.
+// resize the lookup tables under readers.
 const (
 	primaryExactOverlayTermRecordCap  = 8192
 	primaryExactOverlayTileRecordCap  = 4096
@@ -76,9 +76,10 @@ const (
 	primaryExactOverlayTermTableSlots = 16384
 	primaryExactOverlayTileTableSlots = 8192
 	primaryExactOverlayTermBytesCap   = 1 << 20
+	primaryExactInitialTermBytes      = 16 << 10
 
 	// primaryEpochPoolMaxSlabRetained bounds how many retired epochs retain
-	// their 1.57 MiB overlay slabs in primaryEpochPool. Two warm epochs cover
+	// their overlay slabs (up to 1.57 MiB each). Two warm epochs cover
 	// steady-state ping-pong folds at 0 allocs/fold without allowing a burst of
 	// snapshot-pinned epochs to pin unbounded overlay RAM.
 	primaryEpochPoolMaxSlabRetained = 2
@@ -365,7 +366,10 @@ type primaryExactEpoch struct {
 	tileEntries []primaryExactTileEntry
 	termRecords []primaryExactTermRecord
 	tileRecords []primaryExactTileRecord
-	termBytes   []byte
+	// Grow the byte arena independently of the fixed lookup tables.
+	// An entry's offset never changes. Readers pin the old or the new
+	// immutable prefix by loading one published slice header.
+	termBytes atomic.Pointer[[]byte]
 
 	termEntryN  int
 	tileEntryN  int
@@ -411,11 +415,11 @@ func (e *primaryExactEpoch) overlayAllocated() bool {
 	return e != nil && len(e.termTable) != 0
 }
 
-// ensureOverlayLocked materializes the 7 flat overlay slabs on demand on the
+// ensureOverlayLocked materializes the six fixed overlay slabs on demand on the
 // first overlay write under c.writer. Readers short-circuit when
 // termRecordCount.Load() == 0 && tileRecordCount.Load() == 0, and every
 // publication executes an atomic Add on those counters strictly after this
-// method populates all 7 slice headers.
+// method populates the slice headers. Term bytes grow on first use.
 func (e *primaryExactEpoch) ensureOverlayLocked() {
 	if len(e.termTable) != 0 {
 		return
@@ -426,7 +430,6 @@ func (e *primaryExactEpoch) ensureOverlayLocked() {
 	e.tileEntries = make([]primaryExactTileEntry, primaryExactOverlayTileEntryCap)
 	e.termRecords = make([]primaryExactTermRecord, primaryExactOverlayTermRecordCap)
 	e.tileRecords = make([]primaryExactTileRecord, primaryExactOverlayTileRecordCap)
-	e.termBytes = make([]byte, primaryExactOverlayTermBytesCap)
 }
 
 func (e *primaryExactEpoch) dropOverlaySlabs() {
@@ -436,7 +439,7 @@ func (e *primaryExactEpoch) dropOverlaySlabs() {
 	e.tileEntries = nil
 	e.termRecords = nil
 	e.tileRecords = nil
-	e.termBytes = nil
+	e.termBytes.Store(nil)
 	e.termEntryN, e.tileEntryN = 0, 0
 	e.termRecordN, e.tileRecordN = 0, 0
 	e.termBytesN = 0
@@ -487,11 +490,27 @@ func (e *primaryExactEpoch) tileTableCap() int {
 	return primaryExactOverlayTileTableSlots
 }
 
-func (e *primaryExactEpoch) termBytesCap() int {
-	if e != nil && len(e.termBytes) != 0 {
-		return len(e.termBytes)
+// The single writer publishes a complete prefix before linking a new
+// entry. Existing readers can finish using the previous allocation. A reset
+// keeps the high-water capacity for subsequent folds.
+func (e *primaryExactEpoch) internTerm(term []byte) {
+	end := e.termBytesN + len(term)
+	buf := e.termBytes.Load()
+	if buf == nil || end > len(*buf) {
+		size := primaryExactInitialTermBytes
+		for size < end {
+			size *= 2
+		}
+		grown := make([]byte, size)
+		if buf != nil {
+			copy(grown, (*buf)[:e.termBytesN])
+		}
+		copy(grown[e.termBytesN:], term)
+		e.termBytes.Store(&grown)
+	} else {
+		copy((*buf)[e.termBytesN:], term)
 	}
-	return primaryExactOverlayTermBytesCap
+	e.termBytesN = end
 }
 
 // reset prepares a retired epoch for reuse once the reclaim floor has passed
@@ -534,7 +553,8 @@ func (e *primaryExactEpoch) overlayEmpty() bool {
 func (e *primaryExactEpoch) termBytesFor(
 	entry *primaryExactTermEntry,
 ) []byte {
-	return e.termBytes[entry.termOff : entry.termOff+entry.termLen]
+	end := entry.termOff + entry.termLen
+	return (*e.termBytes.Load())[entry.termOff:end:end]
 }
 
 // lookupTermEntry is the reader-safe (index, term) probe: atomic loads,
@@ -595,15 +615,14 @@ func (e *primaryExactEpoch) reserveTermEntry(
 	}
 	if e.termEntryN >= len(e.termEntries) ||
 		e.termEntryN >= len(e.termTable)/4 ||
-		e.termBytesN+len(term) > len(e.termBytes) {
+		len(term) > primaryExactOverlayTermBytesCap-e.termBytesN {
 		return primaryExactNilIdx, false
 	}
 	entryIdx = uint32(e.termEntryN + 1)
 	entry := &e.termEntries[e.termEntryN]
 	e.termEntryN++
 	off := e.termBytesN
-	copy(e.termBytes[off:], term)
-	e.termBytesN += len(term)
+	e.internTerm(term)
 	*entry = primaryExactTermEntry{
 		hash: hash, termOff: uint32(off),
 		termLen: uint32(len(term)), indexID: indexID,

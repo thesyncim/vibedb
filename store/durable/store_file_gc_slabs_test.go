@@ -62,7 +62,6 @@ func TestGCInvisibleSlabPointerAudit(t *testing.T) {
 		"termTable", "tileTable",
 		"termEntries", "tileEntries",
 		"termRecords", "tileRecords",
-		"termBytes",
 	}
 	for _, fieldName := range slabFields {
 		field, ok := epochType.FieldByName(fieldName)
@@ -77,6 +76,11 @@ func TestGCInvisibleSlabPointerAudit(t *testing.T) {
 				fieldName, field.Type.Elem())
 		}
 	}
+
+	// The term arena publishes a pointer to one immutable []byte header.
+	// Its payload must remain a byte slab, independent of the term count.
+	var epoch primaryExactEpoch
+	var _ *atomic.Pointer[[]byte] = &epoch.termBytes
 
 	// Verify memory footprint savings of primaryLiveTableSlot vs legacy 512 B
 	// *[64]uint64 per live tile.
@@ -510,5 +514,69 @@ func BenchmarkPrimaryLiveTableWordAndPatch(b *testing.B) {
 	}
 	if sink == 0xdeadbeefdeadbeef {
 		b.Fatal("unreachable")
+	}
+}
+
+func TestExactTermArenaGrowth(t *testing.T) {
+	epoch := newPrimaryExactEpoch(1)
+	epoch.ensureOverlayLocked()
+	if epoch.termBytes.Load() != nil {
+		t.Fatal("allocated term arena before first term")
+	}
+	const width = 1024
+	var term [width]byte
+	term[0] = 1
+	id, ok := epoch.reserveTermEntry(1, 1, term[:])
+	if !ok || len(*epoch.termBytes.Load()) != primaryExactInitialTermBytes {
+		t.Fatal("first term did not use the small slab")
+	}
+	pinned := epoch.termBytesFor(&epoch.termEntries[id-1])
+	var stop atomic.Bool
+	started := make(chan struct{})
+	var readers sync.WaitGroup
+	readers.Add(1)
+	go func(first [width]byte) {
+		defer readers.Done()
+		close(started)
+		for !stop.Load() {
+			if epoch.lookupTermEntry(1, 1, first[:]) != id || pinned[0] != 1 {
+				t.Error("growth changed a published key")
+				return
+			}
+		}
+	}(term)
+	<-started
+	for i := 2; i <= primaryExactOverlayTermBytesCap/width; i++ {
+		term[0], term[1] = byte(i), byte(i>>8)
+		if _, ok := epoch.reserveTermEntry(uint64(i), 1, term[:]); !ok {
+			t.Errorf("premature pressure after %d terms", i)
+			break
+		}
+	}
+	stop.Store(true)
+	readers.Wait()
+	buf := epoch.termBytes.Load()
+	if len(*buf) != primaryExactOverlayTermBytesCap || exactWindowRoom(epoch).termBytes != 0 {
+		t.Fatal("changed the logical term budget")
+	}
+	if _, ok := epoch.reserveTermEntry(0, 1, []byte{7}); ok {
+		t.Fatal("accepted a byte beyond the limit")
+	}
+	if pinned[0] != 1 || pinned[1] != 0 {
+		t.Fatal("overwrote a borrowed key")
+	}
+	for i := 1; i <= primaryExactOverlayTermBytesCap/width; i++ {
+		term[0], term[1] = byte(i), byte(i>>8)
+		if epoch.lookupTermEntry(uint64(i), 1, term[:]) != uint32(i) {
+			t.Fatalf("lost term %d during growth", i)
+		}
+	}
+	epoch.reset()
+	if _, ok := epoch.reserveTermEntry(2, 1, term[:]); !ok || epoch.termBytes.Load() != buf {
+		t.Fatal("reset discarded warm storage")
+	}
+	epoch.dropOverlaySlabs()
+	if epoch.termBytes.Load() != nil {
+		t.Fatal("retained dropped term storage")
 	}
 }
