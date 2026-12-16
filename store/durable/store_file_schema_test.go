@@ -96,3 +96,74 @@ func TestFileStoreSchemaMutationAndRecovery(t *testing.T) {
 		t.Fatal("Open accepted a mismatched schema")
 	}
 }
+
+func TestSyncReplacementSnapshotAndFold(t *testing.T) {
+	opts := testFileStoreOptions()
+	opts.Table.Schema = testDurableStoreSchema(t)
+	opts.MaxSnapshotGenerationLag = 2
+	file, err := os.CreateTemp(t.TempDir(), "sync-cut-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	c, err := Create(file, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	key := []byte("key")
+	old := []byte(`{"id":1,"profile":{"name":"Ada"}}`)
+	next := []byte(`{"id":1,"profile":{"name":"Lin"}}`)
+	if created, err := c.Put(key, old); err != nil || !created {
+		t.Fatalf("create: %t %v", created, err)
+	}
+	snap, err := c.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	base := c.Generation()
+	for i, doc := range [][]byte{next, old, next} {
+		if created, err := c.Put(key, doc); err != nil || created {
+			t.Fatalf("update %d: %t %v", i, created, err)
+		}
+		if got, ok, err := c.AppendRaw(nil, key); err != nil || !ok || !bytes.Equal(got, doc) {
+			t.Fatalf("live %d: %q %v", i, got, err)
+		}
+		if got, ok, err := snap.AppendRaw(nil, key); err != nil || !ok || !bytes.Equal(got, old) {
+			t.Fatalf("snapshot %d: %q %v", i, got, err)
+		}
+		if c.Generation() != base+uint64(i+1) || c.Len() != 1 || c.SnapshotLagExceeded() != (i == 2) {
+			t.Fatalf("publication %d: %+v", i, c.StateMetrics())
+		}
+	}
+	if !c.packedLogicalCutPending() {
+		t.Fatal("expected journaled replacements above the physical root")
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if c.SnapshotLagExceeded() {
+		t.Fatal("lag after snapshot release")
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Generation() != base+3 || c.packedLogicalCutPending() {
+		t.Fatalf("fold: %+v", c.StateMetrics())
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if o := c.primaryUnifiedOverlay; o != nil && o.block != nil {
+		t.Fatal("write buffer mapping still live after close")
+	}
+	c, err = Open(file, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if got, ok, err := c.AppendRaw(nil, key); err != nil || !ok || !bytes.Equal(got, next) {
+		t.Fatalf("reopened %q %v", got, err)
+	}
+}

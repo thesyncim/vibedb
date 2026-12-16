@@ -441,6 +441,11 @@ func (c *Table) closeResourcesLocked() (bool, error) {
 		c.closePhase = closePhaseFiles
 	}
 	if c.closePhase < closePhaseBlocks {
+		if o := c.primaryUnifiedOverlay; o != nil && o.block != nil {
+			block := o.block
+			o.records, o.heads, o.arena, o.block = nil, nil, nil, nil
+			c.rememberCloseError(block.Close())
+		}
 		reusableBlock := c.reusableBlock
 		c.reclaimer = nil
 		c.reusableBlock = nil

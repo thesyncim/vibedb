@@ -313,6 +313,7 @@ type conn struct {
 	pointSource      query.ValidatedRawSource
 	pointRead        *replicatedPointExecution
 	pointRaw         []byte
+	pointUpdate      *columnUpdateScratch
 	pointKeyRaw      []byte
 	pointKeyEnds     []int
 	pointKeys        []string
@@ -1286,6 +1287,7 @@ func (c *conn) Close() error {
 	c.runtimeArgs = nil
 	c.pointDocs = store.Segment{}
 	c.pointRaw = nil
+	c.pointUpdate = nil
 	c.pointKeyRaw = nil
 	c.pointKeyEnds = nil
 	c.pointKeys = nil

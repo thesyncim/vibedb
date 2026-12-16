@@ -259,13 +259,12 @@ func bindPrimaryPredicateKeys(
 	return keys, nil
 }
 
-// bindPointPredicateKeys is the query-only, borrowed counterpart to
+// bindPointPredicateKeys is the borrowed counterpart to
 // bindPrimaryPredicateKeys. It builds all encoded keys in one connection-owned
 // arena, then creates zero-copy string views only after the arena is stable.
 //
-// Point reads consume the keys synchronously and never retain them. The
-// owning-string binder remains mandatory for DML because transactional maps
-// can retain those keys beyond the call.
+// Point reads and single-row autocommit updates consume keys synchronously.
+// Transactional maps and sidecars that retain keys need the owning binder.
 func (c *conn) bindPointPredicateKeys(
 	where *sqlast.Expr,
 	args []any,

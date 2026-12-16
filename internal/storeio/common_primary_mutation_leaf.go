@@ -19,19 +19,33 @@ func NewPrimaryLeafMutationScratch(maxExtent int) *PrimaryLeafMutationScratch {
 	if maxExtent < CommonPrimaryLeafWideBytes {
 		maxExtent = CommonPrimaryLeafWideBytes
 	}
-	return &PrimaryLeafMutationScratch{
-		records:      make([]CommonPrimaryLeafRecord, 0, CompactPrimaryStripeMaxRows),
-		heap:         make([]byte, 0, maxExtent),
-		spans:        make([][2]int, CompactPrimaryStripeMaxRows),
-		overflowRefs: make([]PageRef, CompactPrimaryStripeMaxRows),
-		page:         make([]byte, maxExtent),
+	// Only the largest stripes need the full row budget. Keep a wide leaf
+	// ready and grow to the high-water mark of the stripes actually edited.
+	s := &PrimaryLeafMutationScratch{
+		heap: make([]byte, 0, maxExtent),
+		page: make([]byte, maxExtent),
 	}
+	s.grow(CommonPrimaryLeafWideSlots)
+	return s
+}
+
+func (s *PrimaryLeafMutationScratch) grow(size int) {
+	// A checkpoint merges up to one posting window of pending inserts
+	// into the rendered base in place, even on an unindexed 256-row stripe.
+	rows := min(CompactPrimaryStripeMaxRows, size+CommonPrimaryLeafWideSlots)
+	s.records = make([]CommonPrimaryLeafRecord, 0, rows)
+	s.spans = make([][2]int, size)
+	s.overflowRefs = make([]PageRef, size)
 }
 
 func (s *PrimaryLeafMutationScratch) reset(count int) bool {
-	if s == nil || count < 0 || count > cap(s.records) ||
-		count > len(s.spans) || count > len(s.overflowRefs) {
+	if s == nil || count < 0 || count > CompactPrimaryStripeMaxRows {
 		return false
+	}
+	if count > len(s.spans) {
+		s.grow(min(CompactPrimaryStripeMaxRows, max(count, 2*len(s.spans))))
+	} else if count < len(s.records) {
+		clear(s.records[count:])
 	}
 	s.records = s.records[:0]
 	s.heap = s.heap[:0]

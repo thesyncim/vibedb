@@ -100,7 +100,7 @@ func (c *Table) setupPrimaryNativeFoldContexts() error {
 	residentWorkers := int(c.options.ResidentBytes /
 		primaryNativeFoldResidentBytesPerWorker)
 	workers = min(workers, max(1, residentWorkers))
-	workers = min(workers, cap(c.primaryPendingParents))
+	workers = min(workers, max(c.primaryParentBudget, cap(c.primaryPendingParents)))
 	if c.options.RecoveryJournal {
 		// Per-mutation durability is device-bound and serialized. Keep its native
 		// fold acceleration footprint to the coordinator that borrows the writer's

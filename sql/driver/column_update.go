@@ -7,6 +7,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/query"
@@ -312,7 +313,7 @@ func applyColumnAssignments(
 
 // A non-nil scratch borrows the result until the next point update.
 func applyColumnAssignmentsInto(
-	scratch *memoryUpdateScratch,
+	scratch *columnUpdateScratch,
 	document []byte,
 	excluded []byte,
 	assignments []sqlast.UpdateAssignment,
@@ -1137,7 +1138,10 @@ func encodeAssignmentScalarInto(buf []byte, operand sqlast.Operand, args []any, 
 			if v == nil {
 				return jsonNullBytes, nil
 			}
-			value = *v
+			if !utf8.ValidString(*v) {
+				return nil, errors.New("vibedb: column string must be valid UTF-8")
+			}
+			return appendJSONString(buf, *v), nil
 		case *query.Number:
 			if v == nil {
 				return jsonNullBytes, nil

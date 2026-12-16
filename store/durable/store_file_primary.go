@@ -869,9 +869,15 @@ func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
 	// zero overflow-scratch RAM.
 	if c.buffered() || c.synchronous() {
 		pendingCapacity := filePrimaryPendingCapacity(c.options)
-		c.primaryPendingParents = make(
-			[]filePrimaryPendingParent, 0, pendingCapacity,
-		)
+		initial := pendingCapacity
+		if c.syncReplacementCuts {
+			// A point replacement only needs a parent when the journal folds.
+			// Keep the full admission budget without scanning hundreds of
+			// unused pointers into the resident router on every GC.
+			c.primaryParentBudget = pendingCapacity
+			initial = min(initial, 8)
+		}
+		c.primaryPendingParents = make([]filePrimaryPendingParent, 0, initial)
 		c.primaryVolatileRetired = make([]storeio.PageRef, 0, pendingCapacity)
 	}
 	if err := c.setupPrimaryNativeFoldContexts(); err != nil {

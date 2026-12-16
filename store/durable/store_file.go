@@ -72,10 +72,12 @@ const (
 // a checksummed double root. Reads use explicit Snapshot leases and caller-owned
 // copy-out buffers.
 type Table struct {
-	file         *os.File
-	writerLocked bool
-	options      normalizedFileStoreOptions
-	storeID      [16]byte
+	// Set at construction, before any readers can observe the first root.
+	syncReplacementCuts bool
+	file                *os.File
+	writerLocked        bool
+	options             normalizedFileStoreOptions
+	storeID             [16]byte
 	// physicalHighWater is the complete page-aligned main-file prefix whose
 	// physical allocation has been strictly proved and synced. It is writer
 	// protected and remains zero for elastic tables.
@@ -261,12 +263,7 @@ type Table struct {
 	// infallible link at publish).
 	exactTermLinkScratch []primaryExactTermLink
 	exactTileLinkScratch []primaryExactTileLink
-	// exactPackEncoder is the writer-owned pack workspace reused across
-	// checkpoints and bulk-equivalent folds so Prepare does not grow a fresh
-	// 64 KiB LZ4 frame on every index. exactPackWire is the matching sealed
-	// pack payload buffer.
-	exactPackEncoder storeio.PrimaryExactPackEncoder
-	exactPackWire    []byte
+	exactPackWire        []byte
 	// fold* slices are the streamed checkpoint fold's writer-owned scratch:
 	// the resolved changed-tile set, per-index entry ordering, per-term
 	// overlay tiles, the flat term/posting builder inputs, and the base-key
@@ -547,6 +544,7 @@ type Table struct {
 	primaryUnifiedCanonicalWS  storeio.CanonicalWorkspace
 	primaryRootScratch         []byte
 	primaryPendingParents      []filePrimaryPendingParent
+	primaryParentBudget        int
 	primaryTailSplit           *primaryTailSplitLineage
 	// primaryTailRetiredRouterBytes tracks immutable resident-router roots that
 	// an already admitted reader may still hold. The existing reader fence clears
@@ -782,6 +780,10 @@ type Table struct {
 	// batchPrimaryOverflowQuanta counts the batch's overflow pages that are
 	// one allocation quantum long, for fold placement admission.
 	batchPrimaryOverflowQuanta int
+
+	// The writer reuses this workspace across exact index folds. Keep the
+	// pointer-free LZ4 compressor outside the GC scan prefix.
+	exactPackEncoder storeio.PrimaryExactPackEncoder
 }
 
 // Stats is a point-in-time resource and I/O accounting snapshot.
