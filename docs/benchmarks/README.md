@@ -71,6 +71,9 @@ optional primary-format comparison job is triggered manually.
 ```sh
 go test ./gateway -run '^$' -bench '^Benchmark(UnifiedSQLSession|NamedSQLGraph)$' -benchmem -benchtime=10000x
 go test . -run '^$' -bench '^Benchmark(RailGraph|MemoryForeignKey|MemoryUpdatePoint)$' -benchmem -benchtime=10000x -count=3
+go test ./gateway -run '^$' -bench '^BenchmarkLiveRF3Graph$' -benchmem -benchtime=250x
+go test ./sql/driver ./shardservice -run '^$' -bench '^Benchmark(ReplicatedGraphProbe|GraphProbeWire)$' -benchmem
+GOEXPERIMENT=simd go test ./internal/graphwalk ./graph -run 'TestPacked|TestExpansionTails' -bench '^Benchmark(GraphPacked|ShardExpand)$' -benchmem
 go test ./graph/sqlgraph -run '^$' -bench '^BenchmarkExportRange$' -benchmem -benchtime=10x
 go test . -run '^$' -bench '^BenchmarkEmbeddedGraph$' -benchmem -benchtime=10000x
 go test . -run '^$' -bench '^Benchmark(PreparedInsert|RemoteTCP)$' -benchmem -benchtime=2000x -count=3
@@ -81,6 +84,15 @@ VIBEDB_CLUSTER_NODES=20480 GRAPH_MEMORY=128m bash scripts/bench/run-graph-cluste
 `MemoryForeignKey` separates storage growth on insert from moving an
 existing child between two populated parents. `MemoryUpdatePoint` changes
 two equal-width values in alternation on a plain table.
+
+`LiveRF3Graph` measures a prepared two-hop query across a vertex group
+and two edge groups. All nine members, their WALs, TLS, quorum reads and
+background Raft activity share the benchmark process. Setup and writes
+are outside the timer. `ReplicatedGraphProbe` isolates indexed expansion
+at an already acquired read cut. `GraphProbeWire` measures request
+encoding and decoding plus packed response framing. `GraphPacked` compares
+scalar and CPU-dispatched target checks on the same unaligned buffers.
+Only the end-to-end benchmark includes consensus.
 
 `UnifiedSQLSession` and `NamedSQLGraph` use the same two-hop query in memory,
 on disk, at the gateway and through the gateway to three exported graph

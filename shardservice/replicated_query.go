@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -18,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // RF3 SQL uses the existing SQL codec and executor, with finite per-request
@@ -45,12 +45,13 @@ const (
 )
 
 type replicatedSQLLease struct {
-	budget     *replicatedFrameByteBudget
-	bytes      int64
-	directSQL  *DirectSQLTarget
-	point      sqldriver.ReplicatedReadLease
-	cursor     sqldriver.Cursor
-	cancel     query.CancelFlag
+	budget    *replicatedFrameByteBudget
+	bytes     int64
+	directSQL *DirectSQLTarget
+	graph     *sqldriver.ReplicatedGraphProbe
+	point     sqldriver.ReplicatedReadLease
+	cursor    sqldriver.Cursor
+	cancel    query.CancelFlag
 	// memory is the attempt's reservation against the node query share.
 	memory nodemem.Reservation
 	// pointValue is the part of bytes charged for the located point value.
@@ -1301,6 +1302,9 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 	}
 	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
 	defer func() { err = endReplicatedSQLMemory(&frame.memory, flag, err) }()
+	if req.GraphRead.Present() {
+		return executeGraphProbe(ctx, source, cut, req, frame, maxBytes, budget.workingBytes, semanticDirect)
+	}
 	if globalLookup {
 		session, sessErr := source.NewDataReadSession(ctx, cut, options)
 		if sessErr != nil {

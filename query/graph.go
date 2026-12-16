@@ -82,7 +82,19 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte) (
 		return statementScalarValue{}, fmt.Errorf("%w: %s requires a bound graph", ErrScalarType, name)
 	}
 	if want == 0 {
-		v := arenaIntScalar(arena, int64(reader.NodeCount()))
+		var count uint32
+		if live, ok := reader.(interface {
+			NodeCountContext(context.Context) (uint32, error)
+		}); ok {
+			var err error
+			count, err = live.NodeCountContext(g.Context)
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+		} else {
+			count = reader.NodeCount()
+		}
+		v := arenaIntScalar(arena, int64(count))
 		return statementScalarValue{value: v, cell: cellFromScalar(v), exact: true}, nil
 	}
 	var ids [2]uint32

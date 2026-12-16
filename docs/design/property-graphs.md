@@ -1,12 +1,13 @@
 # A graph over ordinary tables
 
 **Implementation status.** [Session graphs](../api/sql.md#query-a-graph-over-tables)
-read indexed tables in memory and on disk, including through native TCP.
+read indexed tables in memory, on disk and through a replicated gateway,
+including over native TCP.
 [Shard export](../api/sql.md#export-a-graph-to-shards) streams dense vertex
 ranges to a new, immutable distributed generation. The [working example](../../examples/rail/main.go)
 uses ordinary inserts, updates and deletes. The sections below propose the
 remaining storage and replication work, including persistent graph names,
-string keys and transactionally maintained distributed adjacency.
+string keys and more compact adjacency storage.
 
 ## Performance contract
 
@@ -170,9 +171,29 @@ invalidates that step. Report the conflict instead of retrying indefinitely.
 Empty or fragmented pages are a measurable space tradeoff. Report occupancy
 after churn and the temporary space needed for an explicit repack.
 
-### Execute at the shard owner
+### Read replicated indexes today
 
-Run the local adjacency loop directly. On a cluster, group each BFS level by
+The [live RF3 path](../api/sql.md#read-live-replicated-edges) uses the local
+source index maintained by the same replicated apply as the edge row.
+The gateway pins the routing catalog for one statement. It sends canonical
+column ordinals with a schema hash. Shards reject mismatches and reuse the
+schema's compiled field accessors. No background job copies edges.
+
+The last successful probe defines the common read point. Every probe of a
+group must observe the same applied index. After that last probe, every
+other group must confirm the same index with a quorum read barrier. This
+conservative check can conflict on unrelated writes. A failed check
+discards the entire scalar result.
+
+The gateway owns the sparse BFS queue. Edge placement by primary key
+requires probing each edge shard for every batch. Wide batches test the
+destination using NEON or AVX2 when supported by the build and CPU. A hit
+avoids inserting that batch into the visited set. Index lookup, row decoding
+and quorum waits are separate costs.
+
+### Next steps for shard execution
+
+Group each BFS level by
 owning shard and deduplicate candidates at the destination owner. Keep
 visited sets and predecessors partitioned. A distance-only query needs no
 predecessor map. Send bounded frontier batches with backpressure. Choose

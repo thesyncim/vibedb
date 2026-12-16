@@ -132,10 +132,12 @@ func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, r
 			continue
 		}
 		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityDataRead, leaderCallBarrier)
-		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
-			Operation: operation, Capability: serviceauthz.CapabilityDataRead,
-			Fence: state.Fence,
-		})
+		// Keep the envelope and the reply in the same reusable transport
+		// workspace as the SQL read that this barrier validates.
+		call := getReplicatedCall()
+		call.Request = shardservice.ReplicatedRequest{Operation: operation, Capability: serviceauthz.CapabilityDataRead, Fence: state.Fence}
+		reply, err := executor.doReplicatedCall(callCtx, endpoint, call)
+		putReplicatedCall(call)
 		watch.finish(err == nil)
 		if err != nil {
 			executor.leaderHints.invalidate(route, endpoint, state)
@@ -143,6 +145,10 @@ func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, r
 			preferred = 0
 			continue
 		}
+		if reply == nil {
+			return 0, ErrReplicatedRoute
+		}
+		response := &reply.Response
 		if validReplicatedTerminalWithoutState(response) {
 			return 0, &ReplicatedRefusalError{Code: response.Refusal}
 		}

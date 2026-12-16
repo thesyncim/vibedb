@@ -1,0 +1,232 @@
+package driver
+
+import (
+	"context"
+	"encoding/binary"
+	"math"
+	"strconv"
+	"unsafe"
+
+	"github.com/thesyncim/vibedb/internal/graphwalk"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
+)
+
+// SessionGraphDefinition uses the same canonical paths as TableInfo.
+type SessionGraphDefinition struct {
+	Vertices, Edges, VertexKey, EdgeKey, Source, Target string
+}
+
+// DescribeSessionGraph applies the same SQL shape restrictions at both ends.
+func DescribeSessionGraph(d *sqlast.CreatePropertyGraphStmt) (SessionGraphDefinition, error) {
+	p, err := newPropertyGraph(d)
+	if err != nil {
+		return SessionGraphDefinition{}, err
+	}
+	return SessionGraphDefinition{p.vertices, p.edges, p.vertexKey, p.edgeKey, p.source, p.target}, nil
+}
+
+// ReplicatedGraphProbe is single-owner workspace for one leased data cut.
+// Only bounded scratch survives a call, never a snapshot or schema.
+type ReplicatedGraphProbe struct {
+	index         durable.IndexWorkspace
+	masks         []store.Mask
+	entry         [1]vibejson.IndexEntry
+	number        [10]byte
+	key           [64]byte
+	schema        *store.Schema
+	target        int
+	visit         func([]byte, []byte) error
+	row, out      []byte
+	ctx           context.Context
+	cut           *replicatedstate.DataReadCut
+	relation      replication.RelationID
+	limit, probes int
+	count         uint32
+	counting      bool
+}
+
+func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
+	p.probes++
+	if p.probes > graphwalk.MaxProbes {
+		return ErrGraphLimit
+	}
+	if p.probes&127 == 0 {
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if !p.cut.FullOwnership() && !p.cut.OwnsKey(p.relation, key) {
+		return nil
+	}
+	if p.counting {
+		p.count++
+		return nil
+	}
+	if len(p.out)+4 > p.limit {
+		return query.ErrResultBudget
+	}
+	raw, ok, err := p.schema.RawField(p.target, doc)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrInvalidForeignKey
+	}
+	id, err := parseGraphID(raw)
+	if err != nil {
+		return err
+	}
+	p.out = binary.LittleEndian.AppendUint32(p.out, id)
+	return nil
+}
+
+// ReadGraphInto reads only the pinned publication. Vertex membership is a
+// primary-key lookup. Adjacency has no table-scan fallback. Range transitions
+// can leave physical rows behind, so ownership is tested against this cut.
+func (a *ReplicatedApply) ReadGraphInto(ctx context.Context, cut *replicatedstate.DataReadCut, g graphwalk.Probe, p *ReplicatedGraphProbe, dst []byte, limit int, work int64) ([]byte, error) {
+	if a == nil || a.database == nil || p == nil || ctx == nil || !g.Valid() || limit < 4 {
+		return nil, ErrReplicatedApplyMismatch
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	id := replication.RelationID(g.Relation)
+	snap, ok := cut.Relation(id)
+	if !ok || snap == nil || !a.machine.OwnsDataReadCut(cut) {
+		return nil, ErrReplicatedApplyMismatch
+	}
+	index, schema, err := a.graphIndex(cut, id, g)
+	if err != nil {
+		return nil, err
+	}
+	p.schema, p.target = schema, int(g.Target)-1
+	p.ctx, p.cut, p.relation, p.limit = ctx, cut, id, limit
+	p.counting, p.count, p.probes, p.out = len(g.IDs) == 0, 0, 0, dst[:0]
+	if p.visit == nil {
+		p.visit = p.accept
+	}
+	defer func() {
+		p.ctx, p.cut, p.out, p.schema = nil, nil, nil, nil
+		if cap(p.row) > 64<<10 {
+			p.row = nil
+		}
+		if cap(p.masks) > 1024 {
+			p.masks = nil
+		}
+	}()
+	if p.counting {
+		if cut.FullOwnership() {
+			if uint64(snap.Len()) > math.MaxUint32 {
+				return nil, ErrGraphLimit
+			}
+			p.count = uint32(snap.Len())
+		} else {
+			if snap.Len() > graphwalk.MaxProbes {
+				return nil, ErrGraphLimit
+			}
+			p.row, err = snap.RangeRawBuffer(p.row, p.visit)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return binary.LittleEndian.AppendUint32(p.out, p.count), nil
+	}
+	if index != "" {
+		bound, err := snap.IndexProbeMemoryBound()
+		if err != nil {
+			return nil, err
+		}
+		if bound.ExactSingleWorkspaceBytes > work || bound.MaskCount > uint64(work-bound.ExactSingleWorkspaceBytes)/uint64(unsafe.Sizeof(store.Mask{})) {
+			return nil, query.ErrWorkBudget
+		}
+		if bound.ExactSingleWorkspaceBytes > 64<<10 {
+			defer p.index.Release()
+		}
+	}
+	for ids := g.IDs; len(ids) > 0; ids = ids[4:] {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n := binary.LittleEndian.Uint32(ids)
+		raw := strconv.AppendUint(p.number[:0], uint64(n), 10)
+		if index == "" {
+			key, valid := appendOrderedScalarFromRaw(p.key[:0], raw)
+			if !valid {
+				return nil, errGraphID
+			}
+			if !cut.FullOwnership() && !cut.OwnsKey(id, key) {
+				continue
+			}
+			exists, err := snap.ContainsKey(key)
+			if err != nil {
+				return nil, err
+			}
+			if exists {
+				if len(p.out)+4 > limit {
+					return nil, query.ErrResultBudget
+				}
+				p.out = binary.LittleEndian.AppendUint32(p.out, n)
+			}
+			continue
+		}
+		probe, err := vibejson.BuildIndex(raw, p.entry[:])
+		if err != nil {
+			return nil, err
+		}
+		p.masks, err = snap.AppendIndexMasksInto(p.masks[:0], &p.index, index, probe)
+		if err != nil {
+			return nil, err
+		}
+		if len(p.masks) > 0 {
+			p.row, err = snap.RangeMasksRawBuffer(p.masks, p.row, p.visit)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return p.out, nil
+}
+
+func (a *ReplicatedApply) graphIndex(cut *replicatedstate.DataReadCut, id replication.RelationID, g graphwalk.Probe) (string, *store.Schema, error) {
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return "", nil, err
+	}
+	if err := a.checkActivationBaseLocked(); err != nil {
+		return "", nil, err
+	}
+	base := a.database.catalog.ReplicatedShardStore
+	if base == nil || uint16(id) > base.RelationCount || cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
+		return "", nil, ErrReplicatedApplyMismatch
+	}
+	t := a.database.tables[base.Relations[id-1].Table]
+	if t == nil || t.isColumnar() || t.meta == nil {
+		return "", nil, ErrReplicatedApplyMismatch
+	}
+	if t.schema == nil || t.schema.Hash != g.SchemaHash {
+		return "", nil, ErrReplicatedApplyMismatch
+	}
+	if g.Source == 0 {
+		if len(tablePrimaryKeyPointers(t.meta)) != 1 || !graphInteger(t.meta, t.meta.PrimaryKey) {
+			return "", nil, ErrReplicatedApplyMismatch
+		}
+		return "", t.schema, nil
+	}
+	from, ok := t.schema.FieldAt(int(g.Source) - 1)
+	to, found := t.schema.FieldAt(int(g.Target) - 1)
+	if ok && found && from.Required && to.Required && from.Types == store.SchemaInteger && to.Types == store.SchemaInteger {
+		for _, idx := range t.meta.Indexes {
+			if idx.Method == "" && len(idx.Paths) == 1 && idx.Paths[0] == from.Path && idx.Name != "" {
+				return idx.Name, t.schema, nil
+			}
+		}
+	}
+	return "", nil, ErrReplicatedApplyMismatch
+}

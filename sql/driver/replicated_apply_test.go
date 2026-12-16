@@ -164,7 +164,7 @@ func testReplicatedApplySessionOpenValue(identity ReplicatedShardStoreIdentity) 
 }
 
 func applyReplicatedApplySessionOpen(
-	t *testing.T,
+	t testing.TB,
 	claim *ReplicatedApply,
 	identity ReplicatedShardStoreIdentity,
 	index uint64,
@@ -173,7 +173,7 @@ func applyReplicatedApplySessionOpen(
 	return applyReplicatedApplySessionOpenCommand(t, claim, testReplicatedApplySessionOpen(identity), index)
 }
 
-func applyReplicatedApplySessionOpenCommand(t *testing.T, claim *ReplicatedApply, command []byte, index uint64) uint64 {
+func applyReplicatedApplySessionOpenCommand(t testing.TB, claim *ReplicatedApply, command []byte, index uint64) uint64 {
 	t.Helper()
 	if err := claim.AdmitCommand(command); err != nil {
 		t.Fatalf("AdmitCommand session open at %d: %v", index, err)
@@ -199,7 +199,7 @@ func testReplicatedApplyMeta(index uint64) raftmodel.ApplyMeta {
 	return raftmodel.ApplyMeta{Index: index, Term: 2, Type: pb.EntryNormal}
 }
 
-func testReplicatedApplyKey(t *testing.T, database *Database, document []byte) []byte {
+func testReplicatedApplyKey(t testing.TB, database *Database, document []byte) []byte {
 	t.Helper()
 	core := database.connector.db
 	core.mu.RLock()
