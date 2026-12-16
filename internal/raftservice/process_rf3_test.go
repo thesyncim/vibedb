@@ -330,7 +330,8 @@ func TestRF3NativeServingProcessHelper(t *testing.T) {
 		t.Fatal(buildErr)
 	}
 
-	peer, pulse, err := buildProcessPeer(runtime, base, readSource, peerListener, member)
+	links := &processPeerLinks{Listener: peerListener, live: make(map[*processPeerConn]struct{})}
+	peer, pulse, err := buildProcessPeer(runtime, base, readSource, links, member)
 	if err != nil {
 		_ = runtime.Close()
 		_ = nativeListener.Close()
@@ -377,6 +378,9 @@ func TestRF3NativeServingProcessHelper(t *testing.T) {
 		select {
 		case command := <-commands:
 			switch command {
+			case 'P', 'H':
+				links.partition(command == 'P')
+				sendStatus("%c", command)
 			case 'C':
 				campaignCtx, campaignCancel := context.WithTimeout(ctx, 10*time.Second)
 				err := peer.Owner().Campaign(campaignCtx, runtime.Identity().Group)
@@ -749,6 +753,11 @@ func (cluster *processRF3Cluster) campaign(t testing.TB, member uint64) {
 
 func (cluster *processRF3Cluster) waitLeader(t testing.TB, ctx context.Context) uint64 {
 	t.Helper()
+	return cluster.waitLeaderExcept(t, ctx, 0)
+}
+
+func (cluster *processRF3Cluster) waitLeaderExcept(t testing.TB, ctx context.Context, isolated uint64) uint64 {
+	t.Helper()
 	var observed [processVoters]string
 	for ctx.Err() == nil {
 		leader := uint64(0)
@@ -756,7 +765,7 @@ func (cluster *processRF3Cluster) waitLeader(t testing.TB, ctx context.Context) 
 		alive := 0
 		for member := uint64(1); member <= processVoters; member++ {
 			child := cluster.child(member)
-			if child == nil || child.hasExited() || child.isPaused() {
+			if member == isolated || child == nil || child.hasExited() || child.isPaused() {
 				continue
 			}
 			alive++
@@ -782,7 +791,7 @@ func (cluster *processRF3Cluster) waitLeader(t testing.TB, ctx context.Context) 
 				break
 			}
 		}
-		if consistent && alive >= 2 && leader != 0 {
+		if consistent && alive >= 2 && leader != 0 && leader != isolated {
 			leaderChild := cluster.child(leader)
 			if leaderChild != nil && !leaderChild.hasExited() {
 				probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1586,7 +1595,7 @@ func buildProcessPeer(
 	runtime *raftmember.Runtime,
 	base sqldriver.ReplicatedShardStoreIdentity,
 	readSource raftservice.ReadSource,
-	listener net.Listener,
+	listener *processPeerLinks,
 	member uint64,
 ) (*raftservice.AuthenticatedPeerRuntime, chan struct{}, error) {
 	addresses := strings.Split(os.Getenv(processPeersEnvironment), ",")
@@ -1657,7 +1666,7 @@ func buildProcessPeer(
 	dial := func(ctx context.Context, node rafttransport.NodeID) (net.Conn, error) {
 		for index, candidate := range nodes {
 			if candidate == node {
-				return (&net.Dialer{}).DialContext(ctx, "tcp", addresses[index])
+				return listener.dial(ctx, addresses[index])
 			}
 		}
 		return nil, rafttransport.ErrNodeNotFound
