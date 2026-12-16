@@ -336,7 +336,10 @@ func appendFixedShardActionTarget(dst []byte, target ShardActionTarget) []byte {
 // ShardActionRuntimeDispatcher is the concrete exact-operation runtime. It
 // performs an allocation-free grant lookup, obtains a fresh coherent cut, and
 // dispatches only a granted action to the pre-bound local capability.
-type ShardActionRuntimeDispatcher struct{ grants shardActionGrantResolver }
+type ShardActionRuntimeDispatcher struct {
+	grants shardActionGrantResolver
+	local  sourceServingProbe
+}
 
 func NewShardActionRuntimeDispatcher(
 	grants shardActionGrantResolver,
@@ -383,6 +386,17 @@ func (runtime *ShardActionRuntimeDispatcher) ExecuteWitnessedAction(
 ) error {
 	if runtime == nil || ctx == nil {
 		return ErrRemoteExecution
+	}
+	// An unpinned source action must reach the current leader. A follower's
+	// refusal leaves the wave replayable and writes no local intent.
+	if runtime.local != nil && payload.Target.Member == 0 {
+		state, err := runtime.local.Probe(ctx, payload.Target.Group)
+		if err != nil {
+			return err
+		}
+		if state.Status.MemberID == 0 || state.Status.LeaderID != state.Status.MemberID {
+			return ErrShardControlNotLeader
+		}
 	}
 	operation := OperationID(request.Operation)
 	grant, ok := runtime.grants.resolve(operation, request.PlanDigest, payload.Target)
@@ -459,18 +473,30 @@ func (runtime *ShardActionRuntimeDispatcher) ExecuteWitnessedAction(
 		CatalogGeneration: payload.Catalog, CatalogDigest: payload.CatalogDigest,
 		Sequence: payload.Sequence, PredecessorDigest: payload.PredecessorDigest, Step: request.Step,
 	}
-	if err := BeginActionWitness(grant.Leases, witness); err != nil {
-		return err
-	}
 	executor, ok := grant.Executor.(AuthorizedShardActionExecutor)
 	if !ok {
 		return ErrRemoteExecution
 	}
-	ctx = context.WithValue(ctx, sourceTopologyStepKey{}, SourceTopologyStep{Operation: operation, PlanDigest: request.PlanDigest, Step: request.Step, ExecutionRevision: payload.ExecutionRevision})
-	if err := executor.ExecuteAuthorizedSplitAction(ctx, grant.Plan, observed, action); err != nil {
-		return fmt.Errorf("splitcontroller: execute authorized action %d: %w", action.Kind, err)
+	if err := BeginActionWitness(grant.Leases, witness); err != nil {
+		return err
 	}
-	return SettleActionWitness(grant.Leases, witness)
+	var outcome error
+	if witnessTermPassed(ctx, runtime.local, payload.Target.Group, observed.SourceServing) {
+		outcome = ErrActionWitnessStale
+	} else {
+		ctx = context.WithValue(ctx, sourceTopologyStepKey{}, SourceTopologyStep{Operation: operation, PlanDigest: request.PlanDigest, Step: request.Step, ExecutionRevision: payload.ExecutionRevision})
+		outcome = executor.ExecuteAuthorizedSplitAction(ctx, grant.Plan, observed, action)
+		if outcome != nil && !errors.Is(outcome, ErrActionWitnessStale) {
+			return fmt.Errorf("splitcontroller: execute authorized action %d: %w", action.Kind, outcome)
+		}
+	}
+	// Acceptance and a definite refusal both let catalog Raft move to a new
+	// wave. If settlement fails, return only that error so ExecuteAction
+	// cannot journal a stale conflict while the local intent remains open.
+	if err := SettleActionWitness(grant.Leases, witness); err != nil {
+		return err
+	}
+	return outcome
 }
 
 func sha256Sum(value []byte) [32]byte { return sha256.Sum256(value) }

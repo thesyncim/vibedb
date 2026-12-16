@@ -124,10 +124,13 @@ controller loop does not count it as progress. Before an action is journaled,
 every destination's shard-control route is resolved; an action that cannot
 reach a destination is the `action_unroutable` barrier. A row that retains an
 outcome-unknown wave replays that wave before observing; a replay that does not
-settle is the `pending_wave` barrier. A destination answers a request that can
-never take effect (a seal whose witness the source has applied past) with a
-journaled Conflict; the wave then settles and the next pass decides from a new
-observation. A row already Complete is deleted without admission or
+settle is the `pending_wave` barrier. A destination settles the exact local
+witness before journaling acceptance or a terminal conflict. A source
+refuses a seal if it has advanced past the requested cut without sealing.
+It also refuses a request fenced by an earlier term on that source member.
+Once the conflict is durable, the controller can decide from a fresh
+observation. An uncertain outcome or a failed local settlement keeps later
+waves blocked. A row already Complete is deleted without admission or
 observation.
 
 Source progress (capture descriptor, artifacts, tail, certificate, prune
