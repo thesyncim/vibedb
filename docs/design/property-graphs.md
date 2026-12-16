@@ -6,6 +6,18 @@ and [query a bound snapshot](../api/sql.md#graph-queries). VibeDB already
 [Execution rejects them](../../sql/driver/property_graph_ddl_test.go).
 The named graph queries below describe the proposed API.
 
+## Performance contract
+
+**No background graph compaction.** A lookup never builds, repairs or
+rewrites an index. A write pays for the entries it changes within declared
+limits. There is no periodic merge, growing delta chain or full-graph
+rewrite behind a single row update. In-memory sessions run the same
+algorithm without disk or network work.
+
+Bound work by pages, bytes, edges and messages. CPU scheduling, cache
+misses, storage flushes and quorum delays still affect elapsed time.
+Expose those waits separately from work performed by the database.
+
 ## Why this model
 
 [Neo4j](https://neo4j.com/docs/cypher-manual/current/clauses/) gives the
@@ -108,38 +120,73 @@ return rows with explicit memory and execution budgets.
 
 ## Storage and execution
 
-1. **Start with a reference plan.** Traverse a covering index ordered by
-   origin, destination and service key. Reuse an equivalent existing index.
-   Keep the edge key for parallel services and deterministic path selection.
-   Use bounded batches of lookups. This plan is the correctness oracle for
-   compact adjacency and remains usable during backfill.
-2. **Compress hot adjacency.** Use immutable blocks ordered by target with
-   small sorted changes per source. Translate application keys to local
-   ordinals at the boundary. Keep labels and properties in their tables.
-   Include only fields required by the plan. Split high-degree rows into
-   independently readable blocks. Measure packed deltas against fixed-width
-   targets before selecting a codec. Build reverse adjacency only for
-   workloads that use it, or reuse a destination index when available.
-3. **Keep one commit decision.** Stage the row and its derived index changes
-   together. Retain the prior version for pinned readers. Rebuild derived
-   blocks from a consistent cut plus subsequent committed changes. Publish
-   only after catching up. If an index trails the requested snapshot, merge
-   the missing changes or use the reference plan. A lagging index cannot
-   establish absence. Recovery must tolerate a crash on either side of
-   publication.
-4. **Keep work near its owner.** Run the local adjacency loop directly.
-   On a cluster, group each BFS level by owning shard and deduplicate
-   candidates at the destination owner. Keep visited sets and predecessors
-   partitioned. A distance-only query needs no predecessor map. Batch
-   cross-shard frontiers with bounded in-flight bytes and backpressure.
-   Choose sparse IDs or bitmaps by encoded size. Pin a consistent read cut
-   and routing epoch across the traversal. Restart a level safely or fail
-   if ownership changes.
-5. **Bound memory.** Grow scratch on demand and cap retained buffers.
-   Spill to disk or return a resource error when a budget is exhausted.
-   Track mapped resident pages as well as heap usage. Never allocate a
-   cluster-sized visited array per client. Prevent hot vertices from
-   forcing a whole adjacency list into one message.
+### Store one ordered adjacency index per requested direction
+
+For outgoing edges the order is `(origin, destination, service_id)`.
+Reuse an equivalent covering index. Use an ordinary ordered implementation
+as the correctness and performance baseline. Test compact leaf encoding
+in the same access path. Avoid maintaining two complete copies to accelerate
+different query shapes.
+
+Split a high-degree vertex across fixed-size leaves. Each leaf has a restart
+key and independently decodable target groups. Compare fixed-width lanes
+and packed deltas on the same adjacency. Pick a format by a fixed rule at
+page creation. SIMD decoding must have a scalar equivalent with identical
+bounds and results. A reverse index is an explicit schema choice. Use an
+existing destination index where possible. Require a bounded lookup for
+each foreign key before enabling deletion checks.
+
+### Bound foreground updates
+
+Reserve page, log, memory and participant budgets before the commit
+decision. A change to an indexed endpoint deletes one entry and adds one
+per affected direction. Check both endpoints at the same transaction cut.
+Publish rows and index roots under one decision. Retain prior pages for
+readers that already pinned them.
+
+For a concrete candidate, cap tree height at `H` pages and page size at
+`P` bytes. Copy only the affected root-to-leaf path. Allow at most one split
+per level plus a new root. A single-key insertion can write at most
+`(2H + 1) × P` bytes of new tree pages per index under this rule. Reserve
+separately for the row, key map, allocation metadata, journal and replicas.
+Reject an operation before publication if its projected height or reservation
+exceeds the limit. Test the bound by forcing a split at every level.
+
+| Event | Bounded action |
+| --- | --- |
+| Insert into a full leaf | Split that leaf and propagate within the reserved path. Never repack all neighbors of the vertex |
+| Delete an edge | Remove it from the affected leaf. Unlink empty pages. Leave partially filled pages reusable |
+| A reader pins retired pages | Reclaim at most a fixed number of eligible pages per write from an epoch queue. Apply backpressure at the retention limit |
+| Reclaimable space runs low | Return a capacity error before committing. Expose pinned bytes, oldest pin and free space |
+| Create an index on a populated table or repack sparse leaves | Run only on explicit request, in resumable page-limited steps. Persist progress and allow cancellation |
+| Crash during a build | Recover the last committed roots. Leave the unfinished build paused until explicitly resumed or discarded |
+
+A maintenance step must reserve its own budget and validate the source
+version before publishing a replacement range. A concurrent change
+invalidates that step. Report the conflict instead of retrying indefinitely.
+Empty or fragmented pages are a measurable space tradeoff. Report occupancy
+after churn and the temporary space needed for an explicit repack.
+
+### Execute at the shard owner
+
+Run the local adjacency loop directly. On a cluster, group each BFS level by
+owning shard and deduplicate candidates at the destination owner. Keep
+visited sets and predecessors partitioned. A distance-only query needs no
+predecessor map. Send bounded frontier batches with backpressure. Choose
+sparse IDs or bitmaps by encoded size. Pin a consistent read cut and routing
+epoch. Cap retries and charge repeated work to the original budget.
+
+A prepared plan records the required indexes and directions. Revalidate it
+on schema change. An unavailable index or incomplete shard response yields
+an explicit error. Never silently substitute a full table scan or return
+a partial distance. Break equal-length path ties by stable application keys
+independently of RPC completion order.
+
+Choose memory or file-backed scratch before traversal. Reserve the permitted
+working set and cap retained buffers. Keep per-query limits on examined
+edges, pages, frontier bytes and RPCs. Stop with a resource error on
+exhaustion. Account for mapped resident pages as well as heap usage. Never
+allocate a cluster-sized visited array per client.
 
 ## A concrete space budget
 
@@ -149,7 +196,8 @@ A simple outgoing-only projection with 32-bit dense targets and 64-bit row
 offsets needs about 480 MB for those arrays. Adding a 32-bit edge ordinal
 costs another 400 MB. Keeping both directions doubles those arrays. This
 estimate excludes key translation, properties, version history, block
-metadata, alignment and the source tables. Measure the full on-disk footprint before claiming a compression gain.
+metadata, alignment and the source tables. Measure the full on-disk
+footprint before claiming a compression gain.
 
 Use narrow ordinals within a block only when its range fits. Check for
 overflow before encoding, and widen or split a block explicitly. Graphs
@@ -179,6 +227,10 @@ retained versions, journals and replication.
   frontier bytes and requests per level. Report fractional allocations.
 - Compare local prepared reads with the direct kernel and ordinary SQL
   without a graph. Require zero steady-state heap allocations in bounded
-  traversal loops. Charge storage growth and compaction to writes.
+  traversal loops. Measure storage growth separately from execution scratch.
+- Report p99.9 and maximum work for forced splits, churn, long-lived
+  snapshots, full budgets and stalled shards. Reject a release if any
+  operation exceeds its configured work bound. Verify that idle time
+  performs no graph compaction and that an explicit repack can be paused.
 - Repeat under partition, leader loss, interrupted backfill and WAL replay.
   Compare results with the reference plan at the same committed snapshot.
