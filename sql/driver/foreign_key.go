@@ -859,6 +859,7 @@ type fkMatchedRow struct {
 // tables in memory, validates all constraints, and then commits atomically
 // (via single-table Update, multi-table durable.UpdateTables, or tx staging).
 type fkMutationPlan struct {
+	memory      *tempCatalog
 	db          *database
 	tx          *tx // nil in autocommit
 	seqProvider query.SequenceProvider
@@ -979,6 +980,10 @@ func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, erro
 			return m.document, true, nil
 		}
 	}
+	if p.memory != nil {
+		doc, ok := p.memory.tables[tableName].docs[key]
+		return doc, ok, nil
+	}
 	snap, err := p.getSnapshot(tableName)
 	if err != nil || snap == nil {
 		return nil, false, err
@@ -1065,6 +1070,9 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 				return !m.remove, nil
 			}
 		}
+		if p.memory != nil {
+			return p.memory.tables[parentName].docs[keyStr] != nil, nil
+		}
 		snap, err := p.getSnapshot(parentName)
 		if err != nil || snap == nil {
 			return false, err
@@ -1133,6 +1141,18 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 				return true, nil
 			}
 		}
+	}
+	if p.memory != nil {
+		parent := p.memory.tables[parentName]
+		for _, k := range parent.order {
+			if p.isKeyShadowed(parentName, k) {
+				continue
+			}
+			if found, err := docMatches(parent.docs[k]); err != nil || found {
+				return found, err
+			}
+		}
+		return false, nil
 	}
 	// 3. Probe parent snapshot unique index, skipping shadowed keys.
 	snap, err := p.getSnapshot(parentName)
@@ -1239,6 +1259,12 @@ func (p *fkMutationPlan) findReferencingChildren(
 		return ok && bytes.Equal(tk, targetTuple), nil
 	}
 
+	if p.memory != nil {
+		matched, err = p.memoryChildren(ctx, childName, fk, targetTuple)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// 1. Check committed snapshot (via exact index if available, else full scan).
 	snap, err := p.getSnapshot(childName)
 	if err != nil {
@@ -1611,7 +1637,10 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			if err := validateCheckConstraints(childTable.meta, patched); err != nil {
 				return err
 			}
-			newKey, err := tableDocumentKey(childTable, patched, limits.MaxKeyBytes)
+			newKey := child.key
+			if p.memory == nil || !p.memory.tables[childName].syntheticPK {
+				newKey, err = tableDocumentKey(childTable, patched, limits.MaxKeyBytes)
+			}
 			if err != nil {
 				return err
 			}

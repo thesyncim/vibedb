@@ -1,0 +1,308 @@
+package driver
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+// Each FK owns a reverse lookup in declaration order. A slot links one
+// non-null child key into its parent's list. Moving an edge never copies a
+// high-degree list. Slot zero is the end marker. Retired slots are reused.
+type memoryFK struct {
+	paths           []vibejson.CompiledPointer
+	primary         bool
+	heads, children map[string]int
+	pages           []*[linksPerPage]memoryLink
+	used, free      int
+	scratch         []byte
+}
+
+// Grow by fixed pages. A high-degree insert never copies existing links.
+const linksPerPage = 64
+
+func (f *memoryFK) slot(i int) *memoryLink {
+	return &f.pages[(i-1)/linksPerPage][(i-1)%linksPerPage]
+}
+
+type memoryLink struct {
+	parent, child string
+	prev, next    int
+}
+
+func (f *memoryFK) reset() {
+	f.heads = make(map[string]int)
+	f.children = make(map[string]int)
+	f.pages = nil
+	f.used = 0
+	f.free = 0
+	f.scratch = nil
+}
+
+func cloneMemoryFKs(src []memoryFK) []memoryFK {
+	out := slices.Clone(src)
+	for i := range out {
+		f := &out[i]
+		f.heads = maps.Clone(f.heads)
+		f.children = maps.Clone(f.children)
+		f.pages = slices.Clone(f.pages)
+		for j, page := range f.pages {
+			f.pages[j] = new([linksPerPage]memoryLink)
+			*f.pages[j] = *page
+		}
+		f.scratch = nil
+	}
+	return out
+}
+
+func (f *memoryFK) unlink(child string) {
+	i := f.children[child]
+	if i == 0 {
+		return
+	}
+	s := *f.slot(i)
+	if s.prev != 0 {
+		f.slot(s.prev).next = s.next
+	} else if s.next == 0 {
+		delete(f.heads, s.parent)
+	} else {
+		f.heads[s.parent] = s.next
+	}
+	if s.next != 0 {
+		f.slot(s.next).prev = s.prev
+	}
+	delete(f.children, child)
+	*f.slot(i) = memoryLink{next: f.free}
+	f.free = i
+}
+
+func (f *memoryFK) link(child, parent string) {
+	if i := f.children[child]; i != 0 {
+		if f.slot(i).parent == parent {
+			return
+		}
+		f.unlink(child)
+	}
+	if parent == "" {
+		return
+	}
+	h := f.heads[parent]
+	if h == 0 {
+		parent = strings.Clone(parent)
+	} else {
+		parent = f.slot(h).parent
+	}
+	i := f.free
+	if i == 0 {
+		if f.used%linksPerPage == 0 {
+			f.pages = append(f.pages, new([linksPerPage]memoryLink))
+		}
+		f.used++
+		i = f.used
+	} else {
+		f.free = f.slot(i).next
+	}
+	*f.slot(i) = memoryLink{child: child, parent: parent, next: h}
+	if h != 0 {
+		f.slot(h).prev = i
+	}
+	f.heads[parent] = i
+	f.children[child] = i
+}
+
+func (f *memoryFK) encode(doc []byte) error {
+	var raw [store.MaxIndexColumns][]byte
+	if cap(f.scratch) > maxRetainedFlatInsertBuf {
+		f.scratch = nil
+	}
+	f.scratch = f.scratch[:0]
+	values, null, err := extractFKRawValues(doc, f.paths, raw[:0])
+	if err != nil || null {
+		return err
+	}
+	var ok bool
+	f.scratch, ok = appendOrderedTupleFromRaw(f.scratch, values, nil)
+	if !ok {
+		return ErrForeignKeyViolation
+	}
+	return nil
+}
+
+// The shared FK planner needs only table descriptors. Do not construct it
+// for a plain statement or a single insert referencing primary keys.
+func (tc *tempCatalog) fkSchema() *database {
+	d := &database{tables: make(map[string]*table, len(tc.tables))}
+	for name, t := range tc.tables {
+		d.tables[name] = t.asTableWrapper()
+	}
+	return d
+}
+
+func (tc *tempCatalog) prepareFKs(name string, meta *tableMeta, ct *sqlast.CreateTableStmt) ([]memoryFK, error) {
+	defs := collectCreateTableForeignKeys(ct)
+	if len(defs) == 0 {
+		return nil, nil
+	}
+	fks, err := tc.fkSchema().buildForeignKeysMetaLocked(name, meta, defs)
+	if err != nil {
+		return nil, err
+	}
+	indexes := make([]memoryFK, len(fks))
+	for i, fk := range fks {
+		parent := meta
+		if fk.RefTable != name {
+			t := tc.tables[fk.RefTable]
+			if t.materialization != nil || t.onCommit == sqlast.OnCommitDrop || t.onCommit == sqlast.OnCommitDeleteRows {
+				return nil, fmt.Errorf("%w: unstable parent %q", ErrInvalidForeignKey, fk.RefTable)
+			}
+			parent = t.meta
+		}
+		f := &indexes[i]
+		f.primary = slices.Equal(fk.RefColumns, tablePrimaryKeyPointers(parent))
+		f.paths, err = compileFKPointers(fk.Columns)
+		if err != nil {
+			return nil, err
+		}
+		f.reset()
+	}
+	meta.ForeignKeys = fks
+	return indexes, nil
+}
+
+func (t *tempTable) directFKs() bool {
+	for i := range t.fks {
+		if !t.fks[i].primary || t.meta.ForeignKeys[i].RefTable == t.name {
+			return false
+		}
+	}
+	return true
+}
+
+func (tc *tempCatalog) checkDirectFKs(t *tempTable, doc []byte) error {
+	for i := range t.fks {
+		f := &t.fks[i]
+		if err := f.encode(doc); err != nil {
+			f.scratch = nil
+			return err
+		}
+		ref := t.meta.ForeignKeys[i]
+		if len(f.scratch) > 0 && tc.tables[ref.RefTable].docs[string(f.scratch)] == nil {
+			f.scratch = nil
+			return fkViolationError(t.name, ref.Name, ref.RefTable)
+		}
+	}
+	return nil
+}
+
+func (t *tempTable) publishFKs(key string) {
+	for i := range t.fks {
+		f := &t.fks[i]
+		f.link(key, byteview.String(f.scratch))
+		if cap(f.scratch) > maxRetainedFlatInsertBuf {
+			f.scratch = nil
+		}
+	}
+}
+
+func (c *conn) memoryFKPlan() *fkMutationPlan {
+	p := newFKMutationPlan(c.temps.fkSchema(), nil, c.activeSeqProvider())
+	p.memory = c.temps
+	return p
+}
+
+// Validate every final tuple before publishing any cascade. Plans include
+// statement-local changes, so forward self references and multi-row deletes
+// are checked against the final statement state.
+func (p *fkMutationPlan) commitMemory(ctx context.Context) error {
+	if err := p.validateAllFinalOutgoingFKs(ctx); err != nil {
+		return err
+	}
+	for _, name := range p.dirtyTables {
+		t := p.memory.tables[name]
+		if !tableHasUniqueIndexes(p.db.tables[name]) {
+			continue
+		}
+		docs := maps.Clone(t.docs)
+		for _, key := range p.editOrder[name] {
+			ed := p.edits[name][key]
+			if ed.remove {
+				delete(docs, key)
+			} else {
+				docs[key] = ed.newDoc
+			}
+		}
+		if err := validateTempUniqueIndexOverDocs(t, t.meta.Indexes, docs); err != nil {
+			return err
+		}
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return err
+	}
+	for _, name := range p.dirtyTables {
+		t := p.memory.tables[name]
+		deleted := false
+		for _, key := range p.editOrder[name] {
+			ed := p.edits[name][key]
+			if ed.remove {
+				for i := range t.fks {
+					t.fks[i].unlink(key)
+				}
+				delete(t.docs, key)
+				deleted = true
+				continue
+			}
+			t.appendDoc(key, ed.newDoc)
+			for i := range t.fks {
+				// validateAllFinalOutgoingFKs already checked these exact bytes.
+				_ = t.fks[i].encode(ed.newDoc)
+			}
+			t.publishFKs(key)
+		}
+		if deleted {
+			t.order = slices.DeleteFunc(t.order, func(k string) bool { return t.docs[k] == nil })
+		}
+	}
+	return nil
+}
+
+func (p *fkMutationPlan) memoryChildren(ctx context.Context, name string, fk foreignKeyMeta, tuple []byte) ([]fkMatchedRow, error) {
+	t := p.memory.tables[name]
+	for i := range t.fks {
+		if t.meta.ForeignKeys[i].Name != fk.Name {
+			continue
+		}
+		f := &t.fks[i]
+		var rows []fkMatchedRow
+		for slot := f.heads[string(tuple)]; slot != 0; slot = f.slot(slot).next {
+			if err := contextCheckpoint(ctx); err != nil {
+				return nil, err
+			}
+			key := f.slot(slot).child
+			if !p.isKeyShadowed(name, key) {
+				rows = append(rows, fkMatchedRow{key: key, doc: t.docs[key]})
+				if (fk.OnDelete == fkActionNoAction || fk.OnDelete == fkActionRestrict) &&
+					(fk.OnUpdate == fkActionNoAction || fk.OnUpdate == fkActionRestrict) {
+					break
+				}
+			}
+		}
+		return rows, nil
+	}
+	return nil, ErrInvalidForeignKey
+}
+
+func (p *fkMutationPlan) stageMemoryRows(ctx context.Context, t *tempTable, updates []fkRowUpdate) error {
+	if len(updates) > 0 && t.incoming > 0 {
+		if err := p.propagateUpdateBatch(ctx, t.name, updates, 0); err != nil {
+			return err
+		}
+	}
+	return p.commitMemory(ctx)
+}

@@ -47,6 +47,8 @@ func (s *tempSeqState) clone() *tempSeqState {
 
 // tempTable holds one session-scoped in-memory temporary table.
 type tempTable struct {
+	fks             []memoryFK
+	incoming        int
 	materialization *viewMeta
 	name            string
 	meta            *tableMeta
@@ -62,11 +64,22 @@ type tempTable struct {
 }
 
 func (t *tempTable) clone() *tempTable {
+	cp := t.cloneRows()
+	if cp != nil {
+		cp.fks = cloneMemoryFKs(t.fks)
+	}
+	return cp
+}
+
+// Statement staging only touches rows. The FK planner updates the live
+// reverse lookups once, after all checks pass.
+func (t *tempTable) cloneRows() *tempTable {
 	if t == nil {
 		return nil
 	}
 	cp := &tempTable{
 		materialization: t.materialization,
+		incoming:        t.incoming,
 		name:            t.name,
 		meta:            cloneTableMeta(t.meta),
 		schema:          t.schema,
@@ -155,6 +168,9 @@ func (t *tempTable) liveOrder() []string {
 
 func (t *tempTable) truncateRows() {
 	t.rowTail = nil
+	for i := range t.fks {
+		t.fks[i].reset()
+	}
 	clear(t.docs)
 	clear(t.order)
 	t.order = t.order[:0]
@@ -393,6 +409,13 @@ func (tc *tempCatalog) applyOnCommit() {
 }
 
 func (tc *tempCatalog) dropTableMetadata(name string) {
+	if t := tc.tables[name]; t != nil && t.meta != nil {
+		for _, fk := range t.meta.ForeignKeys {
+			if parent := tc.tables[fk.RefTable]; parent != nil {
+				parent.incoming--
+			}
+		}
+	}
 	delete(tc.tables, name)
 	for seqName, seq := range tc.sequences {
 		if seq != nil && seq.meta.OwnerTable == name {
@@ -1654,10 +1677,18 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 		}
 	}
 
+	var fks []memoryFK
+	if c.memory != nil {
+		fks, err = tc.prepareFKs(name, meta, ct)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for seqName, seqState := range createdSeqs {
 		tc.sequences[seqName] = seqState
 	}
 	tc.tables[name] = &tempTable{
+		fks:         fks,
 		name:        name,
 		meta:        meta,
 		schema:      definition.Schema,
@@ -1666,6 +1697,9 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 		syntheticPK: syntheticPK,
 		onCommit:    ct.OnCommit,
 		docs:        make(map[string][]byte),
+	}
+	for _, fk := range meta.ForeignKeys {
+		tc.tables[fk.RefTable].incoming++
 	}
 	tc.epoch++
 	if !c.inActiveTx() {
@@ -1829,6 +1863,11 @@ func (c *conn) execDropTempTable(ctx context.Context, drop *sqlast.DropTableStmt
 	if err := c.temps.checkViewDependents(bare, false); err != nil {
 		return nil, err
 	}
+	if tbl.incoming > 0 {
+		if child, fk := c.temps.fkSchema().firstReferencingForeignKeyLocked(bare, true); child != "" {
+			return nil, fmt.Errorf("%w: %q is referenced by %s.%s", ErrDependentObjects, bare, child, fk)
+		}
+	}
 	c.temps.dropTableMetadata(bare)
 	if !c.inActiveTx() {
 		c.temps.applyOnCommit()
@@ -1862,6 +1901,15 @@ func (c *conn) execTruncateTempTables(ctx context.Context, trunc *sqlast.Truncat
 		}
 		targets = append(targets, tbl)
 		bareNames = append(bareNames, bare)
+	}
+	for _, tbl := range targets {
+		if tbl.incoming > 0 {
+			for _, ref := range c.temps.fkSchema().referencingForeignKeysLocked(tbl.name) {
+				if !slices.Contains(bareNames, ref.childTable) {
+					return nil, fkReferencingError(tbl.name, ref.fk.Name, ref.childTable)
+				}
+			}
+		}
 	}
 	for i, tbl := range targets {
 		tbl.truncateRows()
@@ -1971,6 +2019,13 @@ func (c *conn) execDropTempIndex(ctx context.Context, drop *sqlast.DropIndexStmt
 		}
 		return nil, fmt.Errorf("%w: %q", ErrIndexNotFound, drop.Name)
 	}
+	if target.incoming != 0 {
+		for _, ref := range c.temps.fkSchema().referencingForeignKeysLocked(target.name) {
+			if _, name, _, ok := matchUniqueBacking(target.meta, ref.fk.RefColumns); ok && name == drop.Name {
+				return nil, ErrDependentObjects
+			}
+		}
+	}
 	found := false
 	next := target.meta.Indexes[:0]
 	for _, idx := range target.meta.Indexes {
@@ -2010,8 +2065,14 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, def.Table)
 	}
 	alt := s.tree.AlterTable
+	if c.memory != nil && alt != nil && (alt.ForeignKey != nil || alt.Column.ForeignKey != nil || alt.Column.References != "") {
+		return nil, sqlast.NewFeatureNotSupportedError(s.text, 0, "adding a foreign key with ALTER TABLE requires a file catalog")
+	}
 	switch def.Action {
 	case sqlast.AlterRenameTable, sqlast.AlterRenameColumn, sqlast.AlterDropColumn, sqlast.AlterSetType:
+		if tbl.incoming > 0 || len(tbl.fks) > 0 {
+			return nil, fmt.Errorf("%w: ALTER would invalidate memory foreign keys", ErrDependentObjects)
+		}
 		if err := c.temps.checkViewDependents(bare, false); err != nil {
 			return nil, err
 		}
@@ -2645,8 +2706,13 @@ func (c *conn) execInsertTemp(
 	// A single explicit key with no secondary checks or RETURNING has
 	// no fallible work after appendDoc. Other statements need rollback.
 	staged := tbl
-	if len(candidateDocs) != 1 || tbl.syntheticPK || len(tbl.meta.Indexes) != 0 || returning != nil {
-		staged = tbl.clone()
+	var fkKeys []string
+	hasUnique := len(tbl.meta.Indexes) != 0 && tableHasUniqueIndexes(tbl.asTableWrapper())
+	stageRows := len(candidateDocs) != 1 || tbl.syntheticPK || hasUnique || returning != nil
+	plannedFK := len(tbl.fks) != 0 && (stageRows || conflictUpdate != nil || !tbl.directFKs()) ||
+		tbl.incoming != 0 && conflictUpdate != nil
+	if plannedFK || stageRows {
+		staged = tbl.cloneRows()
 	}
 	var returningDocs [][]byte
 	batchSeen := make(map[string]struct{}, len(candidateDocs))
@@ -2734,12 +2800,15 @@ func (c *conn) execInsertTemp(
 				}
 				doc = append([]byte(nil), updatedDoc...)
 				staged.appendDoc(key, doc)
-				if len(staged.meta.Indexes) > 0 {
+				if hasUnique {
 					if err := validateTempUniqueIndexOverDocs(staged, staged.meta.Indexes, staged.docs); err != nil {
 						return nil, err
 					}
 				}
 				batchSeen[key] = struct{}{}
+				if plannedFK {
+					fkKeys = append(fkKeys, key)
+				}
 				affected++
 				if returning != nil {
 					returningDocs = append(returningDocs, doc)
@@ -2750,6 +2819,11 @@ func (c *conn) execInsertTemp(
 		}
 
 		// Secondary UNIQUE index check on ON CONFLICT DO NOTHING vs error.
+		if !plannedFK && len(tbl.fks) > 0 {
+			if err := c.temps.checkDirectFKs(tbl, doc); err != nil {
+				return nil, err
+			}
+		}
 		var docCopy []byte
 		if borrowInsertKey {
 			key, docCopy = staged.ownRow(key, doc)
@@ -2765,6 +2839,11 @@ func (c *conn) execInsertTemp(
 				}
 				return nil, uqErr
 			}
+		}
+		if plannedFK {
+			fkKeys = append(fkKeys, key)
+		} else if len(tbl.fks) > 0 {
+			tbl.publishFKs(key)
 		}
 		batchSeen[key] = struct{}{}
 		affected++
@@ -2790,7 +2869,24 @@ func (c *conn) execInsertTemp(
 		*returned = cursor
 	}
 
-	c.temps.tables[tbl.name] = staged
+	if plannedFK {
+		plan := c.memoryFKPlan()
+		var updates []fkRowUpdate
+		for _, k := range fkKeys {
+			old := tbl.docs[k]
+			doc := staged.docs[k]
+			plan.recordEdit(tbl.name, k, old, doc, false, old != nil)
+			if old != nil {
+				updates = append(updates, fkRowUpdate{oldDoc: old, newDoc: doc})
+			}
+		}
+		if err := plan.stageMemoryRows(ctx, tbl, updates); err != nil {
+			return nil, err
+		}
+		tbl.nextRowID = staged.nextRowID
+	} else {
+		c.temps.tables[tbl.name] = staged
+	}
 	if !c.inActiveTx() {
 		c.temps.applyOnCommit()
 	}
@@ -2827,8 +2923,8 @@ func (c *conn) execUpdateTemp(
 		}
 	}
 
-	if c.memory != nil && s.pointCandidate && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath &&
-		tree.Filter.Where.Kind == sqlast.ExprCompare && len(assignments) > 0 && s.mutation.JoinFilter() == nil && len(tbl.meta.Indexes) == 0 {
+	if c.memory != nil && s.pointCandidate && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == s.pointPath && tbl.incoming == 0 && tbl.directFKs() &&
+		tree.Filter.Where.Kind == sqlast.ExprCompare && len(assignments) > 0 && s.mutation.JoinFilter() == nil && (len(tbl.meta.Indexes) == 0 || !tableHasUniqueIndexes(tbl.asTableWrapper())) {
 		return c.updateMemoryPoint(ctx, s, tbl, args, returning, returned)
 	}
 
@@ -2945,7 +3041,12 @@ func (c *conn) execUpdateTemp(
 		}
 	}
 
-	staged := tbl.clone()
+	var plan *fkMutationPlan
+	var updates []fkRowUpdate
+	if tbl.incoming > 0 || len(tbl.fks) != 0 {
+		plan = c.memoryFKPlan()
+	}
+	staged := tbl.cloneRows()
 	var returningDocs [][]byte
 	for i := range candidates {
 		cand := &candidates[i]
@@ -2962,6 +3063,7 @@ func (c *conn) execUpdateTemp(
 			return nil, err
 		}
 		docCopy := append([]byte(nil), doc...)
+		changedKey := cand.oldKey
 		if staged.syntheticPK {
 			staged.docs[cand.oldKey] = docCopy
 		} else {
@@ -2977,10 +3079,19 @@ func (c *conn) execUpdateTemp(
 				if _, dup := staged.docs[newKey]; dup {
 					return nil, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, newKey)
 				}
+				changedKey = newKey
 				staged.appendDoc(newKey, docCopy)
 			} else {
 				staged.docs[cand.oldKey] = docCopy
 			}
+		}
+		if plan != nil {
+			old := tbl.docs[cand.oldKey]
+			if changedKey != cand.oldKey {
+				plan.recordEdit(tbl.name, cand.oldKey, old, nil, true, true)
+			}
+			plan.recordEdit(tbl.name, changedKey, tbl.docs[changedKey], docCopy, false, tbl.docs[changedKey] != nil)
+			updates = append(updates, fkRowUpdate{oldDoc: old, newDoc: docCopy})
 		}
 		if returning != nil {
 			returningDocs = append(returningDocs, docCopy)
@@ -3008,7 +3119,13 @@ func (c *conn) execUpdateTemp(
 		*returned = cursor
 	}
 
-	c.temps.tables[tbl.name] = staged
+	if plan != nil {
+		if err := plan.stageMemoryRows(ctx, tbl, updates); err != nil {
+			return nil, err
+		}
+	} else {
+		c.temps.tables[tbl.name] = staged
+	}
 	if !c.inActiveTx() {
 		c.temps.applyOnCommit()
 	}
@@ -3101,7 +3218,28 @@ func (c *conn) execDeleteTemp(
 	}
 
 	before := len(tbl.docs)
+	if tbl.incoming != 0 && len(keys) > 0 {
+		plan := c.memoryFKPlan()
+		for _, k := range keys {
+			plan.recordEdit(tbl.name, k, tbl.docs[k], nil, true, true)
+		}
+		for _, k := range keys {
+			if err := plan.propagateDelete(ctx, tbl.name, tbl.docs[k], 0); err != nil {
+				return nil, err
+			}
+		}
+		if err := plan.commitMemory(ctx); err != nil {
+			return nil, err
+		}
+		if !c.inActiveTx() {
+			c.temps.applyOnCommit()
+		}
+		return result{affected: int64(len(keys))}, nil
+	}
 	for _, k := range keys {
+		for i := range tbl.fks {
+			tbl.fks[i].unlink(k)
+		}
 		delete(tbl.docs, k)
 	}
 	deleted := int64(before - len(tbl.docs))
