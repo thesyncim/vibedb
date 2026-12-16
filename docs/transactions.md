@@ -38,8 +38,10 @@ func transfer(ctx context.Context, db vibedb.DB, from, to, amount int64) error {
 Choose an [isolation level](api/sql.md#transactions-and-savepoints) supported
 by the target deployment. A gateway needs a configured [distributed
 transaction coordinator](design/distributed-transactions.md) for multi-shard
-writes. A bound graph is a separately pinned snapshot. Writing SQL tables
-does not change the graph.
+writes. A [session graph](api/sql.md#query-a-graph-over-tables) reads the
+transaction's versions of the vertex and edge tables. Rolling back a route
+change restores the previous path. A sealed graph or exported shard keeps
+its published generation until the application switches readers.
 
 ## Commit and retry
 

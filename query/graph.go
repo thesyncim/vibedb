@@ -13,9 +13,30 @@ type GraphReader interface {
 	Distance(context.Context, uint32, uint32) (uint32, bool, error)
 }
 
+// GraphCatalog resolves a literal name within the current session. A returned
+// reader must stay pinned until this statement finishes.
+type GraphCatalog interface {
+	LookupGraph(context.Context, string) (GraphReader, error)
+}
+
+// NamedGraph grants access to one immutable graph by name and as the default.
+// Use it with BindGraph or GraphForSession on the serving side.
+type NamedGraph struct {
+	Name string
+	GraphReader
+}
+
+func (g NamedGraph) LookupGraph(_ context.Context, name string) (GraphReader, error) {
+	if name == g.Name {
+		return g.GraphReader, nil
+	}
+	return nil, nil
+}
+
 // GraphBinding borrows a reader and the current statement context.
 type GraphBinding struct {
 	Reader  GraphReader
+	Catalog GraphCatalog
 	Context context.Context
 }
 
@@ -24,18 +45,44 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte) (
 	if name == "graph_node_count" {
 		want = 0
 	}
-	if len(args) != want {
+	if len(args) != want && len(args) != want+1 {
 		return statementScalarValue{}, fmt.Errorf("%w: %s requires %d arguments", ErrScalarType, name, want)
 	}
 	var g *GraphBinding
 	if r.extState != nil {
 		g = r.extState.graph
 	}
-	if g == nil || g.Reader == nil || g.Context == nil {
+	if g == nil || g.Context == nil {
+		return statementScalarValue{}, fmt.Errorf("%w: %s requires a bound graph", ErrScalarType, name)
+	}
+	reader := g.Reader
+	if len(args) == want+1 {
+		graphName, err := requireStringArg(name, r.values[args[0]])
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		args = args[1:]
+		reader = nil
+		if g.Catalog != nil {
+			reader, err = g.Catalog.LookupGraph(g.Context, graphName)
+		}
+		if err == nil && reader == nil {
+			if catalog, ok := g.Reader.(GraphCatalog); ok {
+				reader, err = catalog.LookupGraph(g.Context, graphName)
+			}
+		}
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		if reader == nil {
+			return statementScalarValue{}, fmt.Errorf("%w: unknown graph %q", ErrScalarType, graphName)
+		}
+	}
+	if reader == nil {
 		return statementScalarValue{}, fmt.Errorf("%w: %s requires a bound graph", ErrScalarType, name)
 	}
 	if want == 0 {
-		v := arenaIntScalar(arena, int64(g.Reader.NodeCount()))
+		v := arenaIntScalar(arena, int64(reader.NodeCount()))
 		return statementScalarValue{value: v, cell: cellFromScalar(v), exact: true}, nil
 	}
 	var ids [2]uint32
@@ -53,7 +100,7 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte) (
 		}
 		ids[i] = uint32(n)
 	}
-	d, ok, err := g.Reader.Distance(g.Context, ids[0], ids[1])
+	d, ok, err := reader.Distance(g.Context, ids[0], ids[1])
 	if err != nil {
 		return statementScalarValue{}, err
 	}

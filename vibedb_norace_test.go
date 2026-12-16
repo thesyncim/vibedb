@@ -130,3 +130,105 @@ func TestEmbeddedGraphZeroAlloc(t *testing.T) {
 		})
 	}
 }
+
+func TestPreparedRailZeroAlloc(t *testing.T) {
+	for _, mode := range []string{"memory", "file"} {
+		t.Run(mode, func(t *testing.T) {
+			db := openRail(t, mode)
+			ctx := t.Context()
+			p, err := db.Prepare(ctx, railDistance)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			var rows vibedb.Cursor
+			args := []any{10, 30}
+			run := func() {
+				if err := p.QueryInto(ctx, args, &rows); err != nil {
+					t.Fatal(err)
+				}
+				if !rows.Next() {
+					t.Fatal("no row")
+				}
+				if n, ok := rows.Cell(0).Int64(); !ok || n != 2 {
+					t.Fatal(n, ok)
+				}
+				if err := rows.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run()
+			if got := testing.AllocsPerRun(1000, run); got != 0 {
+				t.Fatalf("prepared graph = %v allocations", got)
+			}
+		})
+	}
+}
+
+func TestMemoryPointAssignmentsZeroAlloc(t *testing.T) {
+	db := vibedb.OpenMemory()
+	defer db.Close()
+	ctx := t.Context()
+	for _, q := range []string{"CREATE TABLE scores (id INTEGER PRIMARY KEY, score INTEGER, rank INTEGER)", "INSERT INTO scores (id,score,rank) VALUES (1,400,700)"} {
+		if _, err := db.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := db.Prepare(ctx, "UPDATE scores SET score=?,rank=? WHERE id=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	score, rank := int64(400), int64(700)
+	args := []any{&score, &rank}
+	run := func() {
+		score ^= 1
+		rank ^= 1
+		if r, err := p.Exec(ctx, args); err != nil || r.RowsAffected != 1 {
+			t.Fatal(r, err)
+		}
+	}
+	if got := testing.AllocsPerRun(1000, run); got != 0 {
+		t.Fatalf("prepared point update = %v allocations", got)
+	}
+	c, err := db.Query(ctx, "SELECT score,rank FROM scores WHERE id=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if !c.Next() {
+		t.Fatal("missing row")
+	}
+	for i, want := range []int64{score, rank} {
+		if got, ok := c.Cell(i).Int64(); !ok || got != want {
+			t.Fatal(i, got, want)
+		}
+	}
+}
+
+func TestPreparedRailMoveZeroAlloc(t *testing.T) {
+	db := openRail(t, "memory")
+	ctx := t.Context()
+	p, err := db.Prepare(ctx, "UPDATE services SET destination=? WHERE id=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if _, err := db.Exec(ctx, "INSERT INTO cities (id,name) VALUES (40,'Braga')"); err != nil {
+		t.Fatal(err)
+	}
+	// Both values are singleton parents. Moving the only child should
+	// recycle the old bucket's key as well as the link.
+	var target int64 = 20
+	args := []any{&target}
+	run := func() {
+		target = 60 - target
+		if r, err := p.Exec(ctx, args); err != nil || r.RowsAffected != 1 {
+			t.Fatal(r, err)
+		}
+	}
+	run()
+	if got := testing.AllocsPerRun(1000, run); got != 0 {
+		t.Fatalf("moving the only child = %v allocations", got)
+	}
+}

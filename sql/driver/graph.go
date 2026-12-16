@@ -23,9 +23,12 @@ func (c *conn) bindGraph(reader query.GraphReader) error {
 	if c.open {
 		return ErrCursorOpen
 	}
-	c.exec.Options.Graph = nil
-	if reader != nil {
+	if g := c.exec.Options.Graph; g != nil && g.Catalog != nil {
+		g.Reader = reader
+	} else if reader != nil {
 		c.exec.Options.Graph = &query.GraphBinding{Reader: reader}
+	} else {
+		c.exec.Options.Graph = nil
 	}
 	return nil
 }

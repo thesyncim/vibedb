@@ -55,6 +55,7 @@ var (
 		driver.ErrReadOnlyTransaction, driver.ErrTableNotFound, driver.ErrTableExists,
 		driver.ErrSavepointNotFound, driver.ErrUnsupportedIsolation, driver.ErrTransactionTooLarge,
 		driver.ErrDDLInTransaction, driver.ErrTransactionUnsupportedLane, ErrRemoteOutcomeUnknown,
+		driver.ErrGraphLimit, driver.ErrGraphVertex,
 	}
 )
 

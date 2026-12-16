@@ -69,16 +69,25 @@ optional primary-format comparison job is triggered manually.
 ## SQL graph distance and typed inserts
 
 ```sh
-go test ./gateway -run '^$' -bench '^BenchmarkUnifiedSQLSession$' -benchmem -benchtime=10000x
+go test ./gateway -run '^$' -bench '^Benchmark(UnifiedSQLSession|NamedSQLGraph)$' -benchmem -benchtime=10000x
+go test . -run '^$' -bench '^Benchmark(RailGraph|MemoryForeignKey|MemoryUpdatePoint)$' -benchmem -benchtime=10000x -count=3
+go test ./graph/sqlgraph -run '^$' -bench '^BenchmarkExportRange$' -benchmem -benchtime=10x
 go test . -run '^$' -bench '^BenchmarkEmbeddedGraph$' -benchmem -benchtime=10000x
 go test . -run '^$' -bench '^Benchmark(PreparedInsert|RemoteTCP)$' -benchmem -benchtime=2000x -count=3
 VIBEDB_CLUSTER_NODES=20480 GRAPH_MEMORY=128m bash scripts/bench/run-graph-cluster.sh
 ```
 
-The unified benchmark passes a `vibedb.DB` to the same two-hop query in
-memory, on disk, at the gateway and through the gateway to three graph
+`RailGraph` measures a two-hop prepared query over current table rows.
+`MemoryForeignKey` separates storage growth on insert from moving an
+existing child between two populated parents. `MemoryUpdatePoint` changes
+two equal-width values in alternation on a plain table.
+
+`UnifiedSQLSession` and `NamedSQLGraph` use the same two-hop query in memory,
+on disk, at the gateway and through the gateway to three exported graph
 shards over in-process pipes. The network case adds a native protocol hop
-over another pipe. It measures both implicit and explicit reuse.
+over another pipe. Both benchmarks exclude export. `ExportRange` measures
+the one-time build and close of a mapped 4,096-vertex chain. It reports
+the calculated file size per vertex separately from heap allocations.
 
 `RemoteTCP` uses loopback TCP with an in-process server, so the counters
 include both ends. It excludes connection setup, TLS and preparation.

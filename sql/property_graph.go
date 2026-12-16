@@ -56,6 +56,8 @@ import "strings"
 
 // CreatePropertyGraphStmt is one parsed CREATE PROPERTY GRAPH statement.
 type CreatePropertyGraphStmt struct {
+	// Temporary requests a session-scoped binding over existing tables.
+	Temporary bool
 	// Name is the property graph's name. Qualified names are refused.
 	Name string
 	// IfNotExists records IF NOT EXISTS.
@@ -234,10 +236,8 @@ type DropPropertyGraphStmt struct {
 
 // RefusePropertyGraphDDL returns the typed refusal for a parsed CREATE or DROP
 // PROPERTY GRAPH statement, positioned at the graph name in src, and nil for
-// every other statement. The parser accepts property graph DDL, but no
-// execution layer runs it; each one reports this one
-// [FeatureNotSupportedError] (SQLSTATE 0A000 over pgwire) so the refusal is
-// the same everywhere.
+// every other statement. Execution paths that cannot serve a declaration
+// use the same [FeatureNotSupportedError] (SQLSTATE 0A000 over pgwire).
 func RefusePropertyGraphDDL(src string, s *Statement) error {
 	if s == nil {
 		return nil

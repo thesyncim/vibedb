@@ -120,26 +120,37 @@ that vary between rows.
 
 ## Add and change graph edges
 
-Run the [route example](examples/graph/main.go) to create three cities,
-link Porto to Lisbon via Coimbra, then replace the first leg with a direct
-service. One prepared SQL query reads both snapshots.
-
-```sh
-go run ./examples/graph
-```
-
-```text
-Generation 1, Porto to Lisbon, hops = 2
-Generation 2, Porto to Lisbon, hops = 1
-```
-
-[Bind a graph](docs/api/sql.md#graph-queries) to query an in-process view
-or remote graph shards. Today a graph edit creates a new snapshot. SQL
-writes update tables independently.
+A city is a row. A service connects two cities. Run the
+[rail example](examples/rail/main.go) with `go run ./examples/rail` to see
+one prepared distance query follow an insert, a reroute and a deletion.
 
 ```sql
-SELECT graph_distance(0, 7), graph_reachable(7, 0);
+CREATE TABLE cities (id INTEGER PRIMARY KEY, name STRING NOT NULL);
+CREATE TABLE services (
+    id INTEGER PRIMARY KEY,
+    origin INTEGER NOT NULL REFERENCES cities(id),
+    destination INTEGER NOT NULL REFERENCES cities(id)
+);
+CREATE INDEX outgoing ON services(origin);
+CREATE TEMP PROPERTY GRAPH rail
+    VERTEX TABLES (cities)
+    EDGE TABLES (services SOURCE KEY (origin) REFERENCES cities
+                          DESTINATION KEY (destination) REFERENCES cities);
+
+INSERT INTO cities (id, name) VALUES (10, 'Porto'), (20, 'Coimbra'), (30, 'Lisbon');
+INSERT INTO services (id, origin, destination) VALUES (1, 10, 20), (2, 20, 30);
+SELECT graph_distance('rail', 10, 30);  -- 2
+UPDATE services SET destination = 30 WHERE id = 1;
+SELECT graph_distance('rail', 10, 30);  -- 1
+DELETE FROM services WHERE id = 1;
+SELECT graph_distance('rail', 10, 30);  -- NULL
 ```
+
+The graph name lasts for the session. Memory and file sessions, including
+native TCP clients of either, read current rows. For distributed traversal,
+[export indexed ranges](docs/api/sql.md#export-a-graph-to-shards) and query
+the published snapshot by name. The [builder example](examples/graph/main.go)
+shows how to edit a sealed graph directly in Go.
 
 ## Switch between memory, disk and a cluster
 

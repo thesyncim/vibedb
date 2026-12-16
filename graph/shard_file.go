@@ -88,6 +88,9 @@ func writeShardRows(ctx context.Context, f *os.File, src TraversalSource, owned 
 	var count uint64
 	const stride = uint64(unsafe.Sizeof(vgraph.CSREdge{}))
 	maxEdges := (uint64(^uint(0)>>1) - indexBytes) / stride
+	// An indexed source can encounter I/O or budget errors partway
+	// through a row. Never publish a truncated adjacency list.
+	fallible, _ := src.(interface{ Err() error })
 	var row []Edge
 	var block [4096]vgraph.CSREdge
 	for u := owned.Start; u < owned.End; u++ {
@@ -99,6 +102,11 @@ func writeShardRows(ctx context.Context, f *os.File, src TraversalSource, owned 
 				row = src.OutEdgesInto(u, EdgeFilter{}, row[:0])
 			} else {
 				row = src.InEdgesInto(u, EdgeFilter{}, row[:0])
+			}
+			if fallible != nil {
+				if err := fallible.Err(); err != nil {
+					return 0, err
+				}
 			}
 			if uint64(len(row)) > maxEdges-count {
 				return 0, ErrAnalysisCapacity

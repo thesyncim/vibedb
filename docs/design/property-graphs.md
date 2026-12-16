@@ -1,10 +1,12 @@
 # A graph over ordinary tables
 
-**Design proposal.** Today you can [build and edit a graph in Go](../../examples/graph/main.go)
-and [query a bound snapshot](../api/sql.md#graph-queries). VibeDB already
-[parses property graph declarations](../../sql/property_graph_test.go).
-[Execution rejects them](../../sql/driver/property_graph_ddl_test.go).
-The named graph queries below describe the proposed API.
+**Implementation status.** [Session graphs](../api/sql.md#query-a-graph-over-tables)
+read indexed tables in memory and on disk, including through native TCP.
+[Shard export](../api/sql.md#export-a-graph-to-shards) streams dense vertex
+ranges to a new, immutable distributed generation. The [working example](../../examples/rail/main.go)
+uses ordinary inserts, updates and deletes. The sections below propose the
+remaining storage and replication work, including persistent graph names,
+string keys and transactionally maintained distributed adjacency.
 
 ## Performance contract
 
@@ -49,7 +51,8 @@ CREATE TABLE services (
     minutes INTEGER NOT NULL
 );
 
-CREATE PROPERTY GRAPH rail
+CREATE INDEX outgoing ON services(origin);
+CREATE TEMP PROPERTY GRAPH rail
     VERTEX TABLES (cities KEY (id))
     EDGE TABLES (services KEY (id)
         SOURCE KEY (origin) REFERENCES cities (id)
@@ -207,11 +210,11 @@ support. Measure narrow and wide variants separately.
 
 ## What would justify shipping it?
 
-First enforce the same endpoint constraints in every mode. A local probe
-against the native SQL branch found that memory sessions, including remote
-sessions backed by memory, accepted both an orphan service and deletion of
-a referenced city. File sessions rejected both. Test both endpoints,
-updates, rollback and concurrent deletion before enabling graph DDL.
+[Endpoint tests](../../memory_fk_test.go) cover orphan rows, restricted
+deletes and rollback in memory, on disk and through TCP. [Route tests](../../property_graph_test.go)
+check the prepared result after edits and savepoint rollback. Run the
+[benchmarks](../benchmarks/README.md#sql-graph-distance-and-typed-inserts)
+before extending the same guarantees to live distributed adjacency.
 
 Compare the covering index, packed blocks and [existing graph kernels](../api/corpus.md#work-with-graphs-larger-than-ram)
 on the same data. The current temporary traversal format stores 16 bytes

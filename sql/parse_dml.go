@@ -96,6 +96,12 @@ func KindOf(src string) Kind {
 			if tokenTextEqual(next, "FUNCTION") {
 				return KindCreateFunction
 			}
+			if tokenTextEqual(next, "LOCAL") || tokenTextEqual(next, "GLOBAL") {
+				next = lx.next()
+			}
+			if tokenTextEqual(next, "TEMP") || tokenTextEqual(next, "TEMPORARY") {
+				next = lx.next()
+			}
 			if tokenTextEqual(next, "PROPERTY") {
 				return KindCreatePropertyGraph
 			}
