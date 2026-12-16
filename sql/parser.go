@@ -127,49 +127,16 @@ type Parser struct {
 	// rule every other thing a Parser returns already carries. sel doubles as
 	// the synthetic SELECT an UPDATE or a DELETE selects its rows with; see
 	// parse_dml.go.
-	sel                   SelectStmt
-	selectExt             SelectExtensions
-	with                  WithClause
-	returning             SelectStmt
-	ins                   InsertStmt
-	conflict              InsertConflictUpdate
-	upd                   UpdateStmt
-	del                   DeleteStmt
-	merge                 MergeStmt
-	tbl                   CreateTableStmt
-	idx                   CreateIndexStmt
-	alter                 AlterTableStmt
-	drop                  DropTableStmt
-	truncate              TruncateStmt
-	truncateTables        []string
-	truncatePositions     []int
-	dropIndex             DropIndexStmt
-	view                  CreateViewStmt
-	dropView              DropViewStmt
-	refreshMatView        RefreshMaterializedViewStmt
-	analyze               AnalyzeStmt
-	savepoint             SavepointStmt
-	releaseSavepoint      SavepointStmt
-	rollbackTo            SavepointStmt
-	createSeq             CreateSequenceStmt
-	alterSeq              AlterSequenceStmt
-	dropSeq               DropSequenceStmt
-	createRole            CreateRoleStmt
-	alterRole             AlterRoleStmt
-	dropRole              DropRoleStmt
-	grant                 GrantStmt
-	revoke                RevokeStmt
-	setRole               SetRoleStmt
-	resetRole             ResetRoleStmt
-	createExt             CreateExtensionStmt
-	dropExt               DropExtensionStmt
-	createFunc            CreateFunctionStmt
-	dropFunc              DropFunctionStmt
-	setConfig             SetConfigStmt
-	comment               CommentStmt
-	alterOwner            AlterOwnerStmt
-	createGraph           CreatePropertyGraphStmt
-	dropGraph             DropPropertyGraphStmt
+	sel       SelectStmt
+	selectExt SelectExtensions
+	with      WithClause
+	returning SelectStmt
+	ins       InsertStmt
+	conflict  InsertConflictUpdate
+	upd       UpdateStmt
+	del       DeleteStmt
+	merge     MergeStmt
+	*commandParserState
 	funcResolver          func(name string) bool
 	allowTrailingWithData bool
 	trailingWithDataPos   int
@@ -250,7 +217,67 @@ type Parser struct {
 	hiddenMutationAlias string
 
 	params int
-	sized  bool
+	start  *parseStorage
+}
+
+// parseStorage packs the first runs of the common AST and its scratch into
+// one typed allocation. Arena heads never move. Whole-clause slices can
+// grow independently without moving any pointers into these runs.
+type parseStorage struct {
+	paths      [8]PathExpr
+	segs       [16]Segment
+	columns    [2]ResultColumn
+	from       [1]TableRef
+	segScratch [2]Segment
+	pending    [6]pendingPath
+	kidStack   [4]*Expr
+	text       [96]byte
+}
+
+// commandParserState holds bodies used only by schema, session and
+// administrative commands. A SELECT, DML or nested query never needs this
+// space. Dispatch allocates it once and Release drops it with the arenas.
+type commandParserState struct {
+	tbl               CreateTableStmt
+	idx               CreateIndexStmt
+	alter             AlterTableStmt
+	drop              DropTableStmt
+	truncate          TruncateStmt
+	truncateTables    []string
+	truncatePositions []int
+	dropIndex         DropIndexStmt
+	view              CreateViewStmt
+	dropView          DropViewStmt
+	refreshMatView    RefreshMaterializedViewStmt
+	analyze           AnalyzeStmt
+	savepoint         SavepointStmt
+	releaseSavepoint  SavepointStmt
+	rollbackTo        SavepointStmt
+	createSeq         CreateSequenceStmt
+	alterSeq          AlterSequenceStmt
+	dropSeq           DropSequenceStmt
+	createRole        CreateRoleStmt
+	alterRole         AlterRoleStmt
+	dropRole          DropRoleStmt
+	grant             GrantStmt
+	revoke            RevokeStmt
+	setRole           SetRoleStmt
+	resetRole         ResetRoleStmt
+	createExt         CreateExtensionStmt
+	dropExt           DropExtensionStmt
+	createFunc        CreateFunctionStmt
+	dropFunc          DropFunctionStmt
+	setConfig         SetConfigStmt
+	comment           CommentStmt
+	alterOwner        AlterOwnerStmt
+	createGraph       CreatePropertyGraphStmt
+	dropGraph         DropPropertyGraphStmt
+}
+
+func (p *Parser) initCommand() {
+	if p.commandParserState == nil {
+		p.commandParserState = new(commandParserState)
+	}
 }
 
 // A cteScope is parse-time-only lexical state. Relation nodes retain the
@@ -643,21 +670,20 @@ func Parse(src string) (*SelectStmt, error) {
 // reset returns every arena and scratch buffer to empty while keeping the
 // storage behind it, and loads the first token.
 func (p *Parser) reset(src string) {
-	if !p.sized {
-		// Sized once for a statement of ordinary shape, so the common case
-		// fills one chunk per arena rather than three.
-		p.text.first = 256
-		p.exprs.first = 8
-		p.kids.first = 8
-		p.ops.first = 8
-		p.paths.first = 8
-		p.segs.first = 16
+	if p.start == nil {
+		buf := new(parseStorage)
+		p.start = buf
+		p.text.head = buf.text[:]
+		p.paths.head = buf.paths[:]
+		p.segs.head = buf.segs[:]
+		p.columns = buf.columns[:0]
+		p.from = buf.from[:0]
+		p.segScratch = buf.segScratch[:0]
+		p.pending = buf.pending[:0]
+		p.kidStack = buf.kidStack[:0]
+		p.exprs.first = 4
 		p.conds.first = 4
-		p.keys.first = 8
 		p.ctes.first = 4
-		p.names.first = 8
-		p.ints.first = 8
-		p.sized = true
 	}
 	p.text.rewind()
 	p.exprs.rewind()
@@ -2117,9 +2143,8 @@ func (p *Parser) parseWindowOver(
 // argument, PARTITION BY, or window ORDER BY clause. Plain paths take the
 // zero-allocation path fast lane without touching the scalar arena.
 func (p *Parser) parseWindowScalarOrPath(reason string) (*PathExpr, *ScalarExpr, error) {
-	_, isBuiltin := p.resolveScalarFuncName(p.tok)
 	_, _, isTyped := scalarTypedStringHead(p.tok)
-	if p.scalarStarts(p.tok) || isBuiltin || isTyped {
+	if p.scalarStarts(p.tok) || isTyped {
 		expr, err := p.parseScalarExpression(scalarOrder)
 		if err != nil {
 			return nil, nil, err
@@ -4786,7 +4811,7 @@ func (p *Parser) checkNameable(want string) error {
 
 // newPath records a path for resolution and returns it.
 func (p *Parser) newPath(pos int, segs []Segment, eligible, star bool) *PathExpr {
-	path := p.paths.one()
+	path := &p.paths.allocDirty(1)[0]
 	stored := p.segs.allocDirty(len(segs))
 	copy(stored, segs)
 	*path = PathExpr{Source: -1, Segments: stored, Pos: pos}

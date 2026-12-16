@@ -68,9 +68,9 @@ const (
 type token struct {
 	kind tokenKind
 	kw   keyword
+	esc  bool
 	text string
 	pos  int
-	esc  bool
 }
 
 // A keyword identifies a reserved word. Keywords are matched case-insensitively
@@ -203,269 +203,160 @@ const (
 	kwScore
 )
 
-// maxKeywordLen is the longest keyword above. It bounds the stack buffer
-// keywordOf folds into, so keyword recognition needs no map and no heap.
 const maxKeywordLen = 12 // MATERIALIZED
 
-// keywordOf recognizes s case-insensitively, or answers kwNone.
-//
-// The fold-into-an-array-then-switch shape is chosen over a package-level
-// map[string]keyword because the map form requires an uppercased key, and
-// strings.ToUpper allocates one string per identifier in every statement — a
-// per-token heap allocation to save a comparison the compiler turns into a
-// jump table anyway. `switch string(buf[:n])` is recognized by the compiler and
-// does not copy the array.
+// The table indexes immutable spellings by token. Bucket heads and links
+// contain only keyword IDs. Hashing touches three bytes regardless of key
+// length, and a collision always requires an exact ASCII-folded comparison.
+var keywordText = [...]string{
+	kwAll:          "ALL",
+	kwAnalyze:      "ANALYZE",
+	kwAnd:          "AND",
+	kwAs:           "AS",
+	kwAsc:          "ASC",
+	kwAvg:          "AVG",
+	kwBetween:      "BETWEEN",
+	kwBy:           "BY",
+	kwCase:         "CASE",
+	kwCast:         "CAST",
+	kwAlter:        "ALTER",
+	kwCollate:      "COLLATE",
+	kwConflict:     "CONFLICT",
+	kwCount:        "COUNT",
+	kwCreate:       "CREATE",
+	kwCross:        "CROSS",
+	kwCumeDist:     "CUME_DIST",
+	kwCurrent:      "CURRENT",
+	kwDefault:      "DEFAULT",
+	kwDenseRank:    "DENSE_RANK",
+	kwDelete:       "DELETE",
+	kwDesc:         "DESC",
+	kwDistinct:     "DISTINCT",
+	kwDo:           "DO",
+	kwDrop:         "DROP",
+	kwElse:         "ELSE",
+	kwEnd:          "END",
+	kwEscape:       "ESCAPE",
+	kwExcept:       "EXCEPT",
+	kwExclude:      "EXCLUDE",
+	kwExplain:      "EXPLAIN",
+	kwExists:       "EXISTS",
+	kwFalse:        "FALSE",
+	kwFetch:        "FETCH",
+	kwFirst:        "FIRST",
+	kwFirstValue:   "FIRST_VALUE",
+	kwFollowing:    "FOLLOWING",
+	kwFrom:         "FROM",
+	kwFull:         "FULL",
+	kwGroup:        "GROUP",
+	kwGroups:       "GROUPS",
+	kwHaving:       "HAVING",
+	kwIf:           "IF",
+	kwIlike:        "ILIKE",
+	kwIn:           "IN",
+	kwIndex:        "INDEX",
+	kwInner:        "INNER",
+	kwInsert:       "INSERT",
+	kwIntersect:    "INTERSECT",
+	kwInto:         "INTO",
+	kwIs:           "IS",
+	kwJoin:         "JOIN",
+	kwKey:          "KEY",
+	kwLast:         "LAST",
+	kwLastValue:    "LAST_VALUE",
+	kwLateral:      "LATERAL",
+	kwLag:          "LAG",
+	kwLeft:         "LEFT",
+	kwLead:         "LEAD",
+	kwLike:         "LIKE",
+	kwLimit:        "LIMIT",
+	kwMaterialized: "MATERIALIZED",
+	kwMax:          "MAX",
+	kwMerge:        "MERGE",
+	kwMin:          "MIN",
+	kwMissing:      "MISSING",
+	kwNatural:      "NATURAL",
+	kwNot:          "NOT",
+	kwNthValue:     "NTH_VALUE",
+	kwNtile:        "NTILE",
+	kwNo:           "NO",
+	kwNull:         "NULL",
+	kwNulls:        "NULLS",
+	kwNothing:      "NOTHING",
+	kwOffset:       "OFFSET",
+	kwOn:           "ON",
+	kwOr:           "OR",
+	kwOrder:        "ORDER",
+	kwOthers:       "OTHERS",
+	kwOuter:        "OUTER",
+	kwOver:         "OVER",
+	kwPartition:    "PARTITION",
+	kwPercentRank:  "PERCENT_RANK",
+	kwPrimary:      "PRIMARY",
+	kwPreceding:    "PRECEDING",
+	kwRange:        "RANGE",
+	kwRank:         "RANK",
+	kwReplace:      "REPLACE",
+	kwRecursive:    "RECURSIVE",
+	kwRelease:      "RELEASE",
+	kwReturning:    "RETURNING",
+	kwRight:        "RIGHT",
+	kwRollback:     "ROLLBACK",
+	kwRow:          "ROW",
+	kwRows:         "ROWS",
+	kwRowNumber:    "ROW_NUMBER",
+	kwSavepoint:    "SAVEPOINT",
+	kwScore:        "SCORE",
+	kwSelect:       "SELECT",
+	kwSet:          "SET",
+	kwSimilar:      "SIMILAR",
+	kwSum:          "SUM",
+	kwTable:        "TABLE",
+	kwThen:         "THEN",
+	kwTies:         "TIES",
+	kwTo:           "TO",
+	kwTruncate:     "TRUNCATE",
+	kwTrue:         "TRUE",
+	kwUnion:        "UNION",
+	kwUnbounded:    "UNBOUNDED",
+	kwUnique:       "UNIQUE",
+	kwUpdate:       "UPDATE",
+	kwUsing:        "USING",
+	kwValues:       "VALUES",
+	kwWhen:         "WHEN",
+	kwWhere:        "WHERE",
+	kwView:         "VIEW",
+	kwWindow:       "WINDOW",
+	kwWith:         "WITH",
+}
+
+type keywordIndex struct {
+	head [256]keyword
+	next [len(keywordText)]keyword
+}
+
+var keywords = func() keywordIndex {
+	var index keywordIndex
+	for i := 1; i < len(keywordText); i++ {
+		bucket := keywordBucket(keywordText[i])
+		index.next[i] = index.head[bucket]
+		index.head[bucket] = keyword(i)
+	}
+	return index
+}()
+
+func keywordBucket(s string) byte {
+	return byte(len(s))*31 + (s[0]|0x20)*17 + (s[1]|0x20)*7 + (s[len(s)-1] | 0x20)
+}
+
 func keywordOf(s string) keyword {
-	if len(s) == 0 || len(s) > maxKeywordLen {
+	if len(s) < 2 || len(s) > maxKeywordLen {
 		return kwNone
 	}
-	var buf [maxKeywordLen]byte
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'a' && c <= 'z' {
-			c -= 'a' - 'A'
+	for kw := keywords.head[keywordBucket(s)]; kw != kwNone; kw = keywords.next[kw] {
+		if equalFoldASCII(s, keywordText[kw]) {
+			return kw
 		}
-		buf[i] = c
-	}
-	switch string(buf[:len(s)]) {
-	case "ALL":
-		return kwAll
-	case "ANALYZE":
-		return kwAnalyze
-	case "AND":
-		return kwAnd
-	case "AS":
-		return kwAs
-	case "ASC":
-		return kwAsc
-	case "AVG":
-		return kwAvg
-	case "BETWEEN":
-		return kwBetween
-	case "BY":
-		return kwBy
-	case "CASE":
-		return kwCase
-	case "CAST":
-		return kwCast
-	case "ALTER":
-		return kwAlter
-	case "COLLATE":
-		return kwCollate
-	case "CONFLICT":
-		return kwConflict
-	case "COUNT":
-		return kwCount
-	case "CREATE":
-		return kwCreate
-	case "CROSS":
-		return kwCross
-	case "CUME_DIST":
-		return kwCumeDist
-	case "CURRENT":
-		return kwCurrent
-	case "DEFAULT":
-		return kwDefault
-	case "DENSE_RANK":
-		return kwDenseRank
-	case "DELETE":
-		return kwDelete
-	case "DESC":
-		return kwDesc
-	case "DISTINCT":
-		return kwDistinct
-	case "DO":
-		return kwDo
-	case "DROP":
-		return kwDrop
-	case "ELSE":
-		return kwElse
-	case "END":
-		return kwEnd
-	case "ESCAPE":
-		return kwEscape
-	case "EXCEPT":
-		return kwExcept
-	case "EXCLUDE":
-		return kwExclude
-	case "EXPLAIN":
-		return kwExplain
-	case "EXISTS":
-		return kwExists
-	case "FALSE":
-		return kwFalse
-	case "FETCH":
-		return kwFetch
-	case "FIRST":
-		return kwFirst
-	case "FIRST_VALUE":
-		return kwFirstValue
-	case "FOLLOWING":
-		return kwFollowing
-	case "FROM":
-		return kwFrom
-	case "FULL":
-		return kwFull
-	case "GROUP":
-		return kwGroup
-	case "GROUPS":
-		return kwGroups
-	case "HAVING":
-		return kwHaving
-	case "IF":
-		return kwIf
-	case "ILIKE":
-		return kwIlike
-	case "IN":
-		return kwIn
-	case "INDEX":
-		return kwIndex
-	case "INNER":
-		return kwInner
-	case "INSERT":
-		return kwInsert
-	case "INTERSECT":
-		return kwIntersect
-	case "INTO":
-		return kwInto
-	case "IS":
-		return kwIs
-	case "JOIN":
-		return kwJoin
-	case "KEY":
-		return kwKey
-	case "LAST":
-		return kwLast
-	case "LAST_VALUE":
-		return kwLastValue
-	case "LATERAL":
-		return kwLateral
-	case "LAG":
-		return kwLag
-	case "LEFT":
-		return kwLeft
-	case "LEAD":
-		return kwLead
-	case "LIKE":
-		return kwLike
-	case "LIMIT":
-		return kwLimit
-	case "MATERIALIZED":
-		return kwMaterialized
-	case "MAX":
-		return kwMax
-	case "MERGE":
-		return kwMerge
-	case "MIN":
-		return kwMin
-	case "MISSING":
-		return kwMissing
-	case "NATURAL":
-		return kwNatural
-	case "NOT":
-		return kwNot
-	case "NTH_VALUE":
-		return kwNthValue
-	case "NTILE":
-		return kwNtile
-	case "NO":
-		return kwNo
-	case "NULL":
-		return kwNull
-	case "NULLS":
-		return kwNulls
-	case "NOTHING":
-		return kwNothing
-	case "OFFSET":
-		return kwOffset
-	case "ON":
-		return kwOn
-	case "OR":
-		return kwOr
-	case "ORDER":
-		return kwOrder
-	case "OTHERS":
-		return kwOthers
-	case "OUTER":
-		return kwOuter
-	case "OVER":
-		return kwOver
-	case "PARTITION":
-		return kwPartition
-	case "PERCENT_RANK":
-		return kwPercentRank
-	case "PRIMARY":
-		return kwPrimary
-	case "PRECEDING":
-		return kwPreceding
-	case "RANGE":
-		return kwRange
-	case "RANK":
-		return kwRank
-	case "REPLACE":
-		return kwReplace
-	case "RECURSIVE":
-		return kwRecursive
-	case "RELEASE":
-		return kwRelease
-	case "RETURNING":
-		return kwReturning
-	case "RIGHT":
-		return kwRight
-	case "ROLLBACK":
-		return kwRollback
-	case "ROW":
-		return kwRow
-	case "ROWS":
-		return kwRows
-	case "ROW_NUMBER":
-		return kwRowNumber
-	case "SAVEPOINT":
-		return kwSavepoint
-	case "SCORE":
-		return kwScore
-	case "SELECT":
-		return kwSelect
-	case "SET":
-		return kwSet
-	case "SIMILAR":
-		return kwSimilar
-	case "SUM":
-		return kwSum
-	case "TABLE":
-		return kwTable
-	case "THEN":
-		return kwThen
-	case "TIES":
-		return kwTies
-	case "TO":
-		return kwTo
-	case "TRUNCATE":
-		return kwTruncate
-	case "TRUE":
-		return kwTrue
-	case "UNION":
-		return kwUnion
-	case "UNBOUNDED":
-		return kwUnbounded
-	case "UNIQUE":
-		return kwUnique
-	case "UPDATE":
-		return kwUpdate
-	case "USING":
-		return kwUsing
-	case "VALUES":
-		return kwValues
-	case "WHEN":
-		return kwWhen
-	case "WHERE":
-		return kwWhere
-	case "VIEW":
-		return kwView
-	case "WINDOW":
-		return kwWindow
-	case "WITH":
-		return kwWith
 	}
 	return kwNone
 }

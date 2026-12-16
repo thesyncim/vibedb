@@ -1,6 +1,10 @@
 package sql
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/thesyncim/vibejson/x/byteview"
+)
 
 // FunctionParam describes one formal argument of CREATE FUNCTION.
 type FunctionParam struct {
@@ -76,18 +80,7 @@ func (p *Parser) resolveScalarFuncName(tok token) (string, bool) {
 }
 
 func (p *Parser) internLowerASCII(s string) string {
-	hasUpper := false
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 'A' && s[i] <= 'Z' {
-			hasUpper = true
-			break
-		}
-	}
 	dst := p.text.allocDirty(len(s))
-	if !hasUpper {
-		copy(dst, s)
-		return string(dst)
-	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 'A' && c <= 'Z' {
@@ -95,12 +88,17 @@ func (p *Parser) internLowerASCII(s string) string {
 		}
 		dst[i] = c
 	}
-	return string(dst)
+	return byteview.String(dst)
 }
 
 func (p *Parser) scalarStarts(tok token) bool {
 	if scalarStarts(tok) {
 		return true
+	}
+	// Unquoted built-ins were checked above. A quoted function name or
+	// a dynamically registered function still needs name resolution.
+	if tok.kind != tokQuotedIdent && p.funcResolver == nil {
+		return false
 	}
 	_, ok := p.resolveScalarFuncName(tok)
 	return ok
