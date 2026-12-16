@@ -324,6 +324,21 @@ func TestPGBinaryInputWire(t *testing.T) {
 	}
 }
 
+func TestPGIdentifierInputWire(t *testing.T) {
+	c := connect(t)
+	for _, tc := range []struct{ value, target, want string }{
+		{"0xffffffff", "pg_catalog.oid", "t"}, {"4294967296", "oid", "f"},
+		{"20 23 25", "oidvector", "t"}, {"1,2", "pg_catalog.oidvector", "f"},
+		{"(24,1)", "pg_catalog.tid", "t"}, {"(24,65536)", "tid", "f"},
+		{"16/B374D848", "pg_catalog.pg_lsn", "t"}, {"16/zz", "pg_lsn", "f"},
+	} {
+		rows := rowsOf(t, extendedSQL(c, "SELECT pg_catalog.pg_input_is_valid($1,$2)", [][]byte{[]byte(tc.value), []byte(tc.target)}))
+		if len(rows) != 1 || len(rows[0]) != 1 || string(rows[0][0]) != tc.want {
+			t.Fatalf("%+v rows %q", tc, rows)
+		}
+	}
+}
+
 func TestPGNetworkInputWire(t *testing.T) {
 	c := connect(t)
 	for _, tc := range []struct{ value, target, want string }{
