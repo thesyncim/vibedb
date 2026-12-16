@@ -1326,7 +1326,7 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: unsupported extract field %q", ErrScalarInvalidText, field)
 		}
 		return statementScalarValue{value: arenaFloatScalar(arena, out)}, nil
-	case "json_array_length", "jsonb_array_length", "cardinality":
+	case "json_array_length", "jsonb_array_length":
 		if argc != 1 {
 			return statementScalarValue{}, fmt.Errorf("%w: %s requires 1 argument", ErrScalarType, name)
 		}
@@ -1339,27 +1339,37 @@ func (r *statementScalar) evalFunc(
 			return statementScalarValue{}, fmt.Errorf("%w: %s expects a JSON array", ErrScalarType, name)
 		}
 		return statementScalarValue{value: arenaIntScalar(arena, count)}, nil
-	case "array_length":
-		if argc != 2 {
-			return statementScalarValue{}, fmt.Errorf("%w: array_length requires 2 arguments", ErrScalarType)
+	case "array_length", "cardinality":
+		var shape sqlArrayShape
+		var dim int
+		if name == "array_length" {
+			if argc != 2 {
+				return statementScalarValue{}, fmt.Errorf("%w: array_length requires 2 arguments", ErrScalarType)
+			}
+			d, err := requireNumberArg(name, r.values[argIdx[1]])
+			if err != nil {
+				return statementScalarValue{}, err
+			}
+			dim = int(d)
+			if dim < 1 || dim > len(shape.lengths) {
+				return nullScalarValue(), nil
+			}
+		} else if argc != 1 {
+			return statementScalarValue{}, fmt.Errorf("%w: cardinality requires 1 argument", ErrScalarType)
 		}
-		dim, err := requireNumberArg(name, r.values[argIdx[1]])
+		raw, err := scalarJSONBytesBounded(r.values[argIdx[0]], arena, intermediate, intermediateCharge, "scalar array workspace")
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		if int(dim) != 1 {
-			return nullScalarValue(), nil
+		if err := shape.walk(raw, 0, cancel, nil); err != nil {
+			return statementScalarValue{}, err
 		}
-		raw := scalarJSONBytes(r.values[argIdx[0]], arena)
-		var count int64
-		if err := vibejson.EachArray(raw, func(_ int, _ vibejson.RawValue) error {
-			count++
-			return nil
-		}); err != nil {
-			return statementScalarValue{}, fmt.Errorf("%w: array_length expects a JSON array", ErrScalarType)
-		}
-		if count == 0 {
-			return nullScalarValue(), nil
+		count := shape.cardinality
+		if dim != 0 {
+			if count == 0 || dim > shape.rank {
+				return nullScalarValue(), nil
+			}
+			count = shape.lengths[dim-1]
 		}
 		return statementScalarValue{value: arenaIntScalar(arena, count)}, nil
 	case "array_to_string":
@@ -1384,12 +1394,8 @@ func (r *statementScalar) evalFunc(
 		}
 		start := len(*arena)
 		wrote := false
-		var opErr error
-		if err := vibejson.EachArray(raw, func(i int, elem vibejson.RawValue) error {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
-				opErr = err
-				return err
-			}
+		var shape sqlArrayShape
+		if err := shape.walk(raw, 0, cancel, func(elem vibejson.RawValue) error {
 			if elem.IsNull() {
 				if !hasNullStr {
 					return nil
@@ -1399,7 +1405,6 @@ func (r *statementScalar) evalFunc(
 					add = saturatedBytes(add, int64(len(delim)))
 				}
 				if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
-					opErr = err
 					return err
 				}
 				if wrote {
@@ -1415,7 +1420,6 @@ func (r *statementScalar) evalFunc(
 				add = saturatedBytes(add, int64(len(delim)))
 			}
 			if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
-				opErr = err
 				return err
 			}
 			if wrote {
@@ -1434,10 +1438,7 @@ func (r *statementScalar) evalFunc(
 			wrote = true
 			return nil
 		}); err != nil {
-			if opErr != nil {
-				return statementScalarValue{}, opErr
-			}
-			return statementScalarValue{}, fmt.Errorf("%w: array_to_string expects an array", ErrScalarType)
+			return statementScalarValue{}, err
 		}
 		return arenaStringValue(arena, start), nil
 	case "string_to_array":
