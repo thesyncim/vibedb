@@ -4,20 +4,25 @@ package graphwalk
 
 import "errors"
 
-const (
-	MaxVertices = 1 << 16
-	MaxProbes   = 1 << 20
-	Batch       = 64
-)
+const Batch = 64
 
-var ErrLimit = errors.New("vibedb: session graph traversal limit exceeded")
+var ErrLimit = errors.New("vibedb: graph workspace exceeds the statement memory budget")
 
 type Frontier struct {
 	Queue []uint32
 	seen  []uint32
+	// Limit covers the queue and offset table including growth. A negative
+	// value opts out. Charge is optional admission by the owning session.
+	Limit  int64
+	Charge func(int64) error
 }
 
+func (w *Frontier) Bytes() int64 { return 4 * (int64(cap(w.Queue)) + int64(len(w.seen))) }
+
 func (w *Frontier) Reset() {
+	if w.Limit >= 0 && w.Bytes() > w.Limit {
+		w.Queue, w.seen = nil, nil
+	}
 	w.Queue = w.Queue[:0]
 	clear(w.seen)
 }
@@ -40,21 +45,45 @@ func (w *Frontier) bucket(id uint32) uint32 {
 	}
 }
 
-func (w *Frontier) Enqueue(id uint32) error {
-	if len(w.seen) == 0 {
-		w.seen = make([]uint32, 16)
-	}
-	i := w.bucket(id)
-	if w.seen[i] != 0 {
-		return nil
-	}
-	if len(w.Queue) >= MaxVertices {
+// Grow both arrays at once. The queue stays at half the hash capacity.
+// This makes peak memory predictable and keeps duplicate visits free even
+// at the budget boundary.
+func (w *Frontier) grow() error {
+	old := len(w.Queue)
+	if uint64(old) >= 1<<31 || old > int(^uint(0)>>1)/6 {
 		return ErrLimit
 	}
-	if len(w.Queue)*2 >= len(w.seen) {
-		w.seen = make([]uint32, len(w.seen)*2)
-		for j, node := range w.Queue {
-			w.seen[w.bucket(node)] = uint32(j + 1)
+	n := max(8, old*2)
+	peak := w.Bytes() + 12*int64(n)
+	if w.Limit >= 0 && peak > w.Limit {
+		return ErrLimit
+	}
+	if w.Charge != nil {
+		if err := w.Charge(peak); err != nil {
+			return err
+		}
+	}
+	block := make([]uint32, 3*n)
+	copy(block, w.Queue)
+	w.Queue = block[:old:n]
+	w.seen = block[n:]
+	for i, id := range w.Queue {
+		w.seen[w.bucket(id)] = uint32(i + 1)
+	}
+	return nil
+}
+
+func (w *Frontier) Enqueue(id uint32) error {
+	var i uint32
+	if len(w.seen) > 0 {
+		i = w.bucket(id)
+		if w.seen[i] != 0 {
+			return nil
+		}
+	}
+	if len(w.Queue) == cap(w.Queue) {
+		if err := w.grow(); err != nil {
+			return err
 		}
 		i = w.bucket(id)
 	}

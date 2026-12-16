@@ -6,6 +6,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -36,16 +37,16 @@ func (g *GraphReadResult) Trim() {
 	}
 }
 
-// GraphIDs validates the entire packed response before the caller can use it.
-func (r *ShardResponse) GraphIDs() ([]byte, error) {
-	if r == nil || r.Kind != ResponseRows || len(r.Columns) != 1 || r.Columns[0].Name != graphColumn || r.Columns[0].TypeOID != graphOID || len(r.Rows) != 1 || len(r.Rows[0]) != 1 || r.Rows[0][0].Null || len(r.Rows[0][0].Bytes)%4 != 0 {
-		return nil, errBadGraphRead
+// GraphPage validates the entire packed response before the caller can use it.
+func (r *ShardResponse) GraphPage() (graphwalk.Page, error) {
+	if r == nil || r.Kind != ResponseRows || len(r.Columns) != 1 || r.Columns[0].Name != graphColumn || r.Columns[0].TypeOID != graphOID || len(r.Rows) != 1 || len(r.Rows[0]) != 1 || r.Rows[0][0].Null {
+		return graphwalk.Page{}, errBadGraphRead
 	}
-	return r.Rows[0][0].Bytes, nil
+	return graphwalk.DecodePage(r.Rows[0][0].Bytes)
 }
 
 type graphProbeSource interface {
-	ReadGraphInto(context.Context, *replicatedstate.DataReadCut, graphwalk.Probe, *sqldriver.ReplicatedGraphProbe, []byte, int, int64) ([]byte, error)
+	ReadGraphPageInto(context.Context, *replicatedstate.DataReadCut, graphwalk.Probe, *sqldriver.ReplicatedGraphProbe, []byte, int, int64) (graphwalk.Page, error)
 }
 
 func executeGraphProbe(ctx context.Context, source any, cut *replicatedstate.DataReadCut, req *ShardRequest, frame *replicatedSQLLease, limit int, work int64, direct bool) (fencedSQLResult, error) {
@@ -69,10 +70,18 @@ func executeGraphProbe(ctx context.Context, source any, cut *replicatedstate.Dat
 	} else {
 		dst = frame.pointBuf
 	}
-	data, err := reader.ReadGraphInto(ctx, cut, req.GraphRead, frame.graph, dst, limit-64, work)
+	payload := limit - 64
+	if req.GraphRead.Source != 0 {
+		payload -= replication.MaxMutationKeyBytes
+	}
+	if payload < 4 {
+		return fencedSQLResult{}, errSQLReadFrameBound
+	}
+	page, err := reader.ReadGraphPageInto(ctx, cut, req.GraphRead, frame.graph, dst, payload, work)
 	if err != nil {
 		return fencedSQLResult{}, err
 	}
+	data := page.Finish()
 	if direct {
 		return fencedSQLResult{semantic: result.set(data)}, nil
 	}

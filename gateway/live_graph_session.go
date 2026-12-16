@@ -110,7 +110,7 @@ func (p *liveGraphStatement) Exec(ctx context.Context, args []any) (driver.Resul
 	if err := g.check(ctx, d); err != nil {
 		return r, err
 	}
-	plan, err := planLiveGraph(s.backend.Executor.catalog.Current(), d)
+	plan, err := planLiveGraph(s.backend.Executor.catalog.Current(), d, s.graphBudget())
 	if err != nil {
 		return r, err
 	}

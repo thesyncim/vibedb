@@ -67,7 +67,7 @@ func (r *GraphRows) AppendNeighbors(dst []uint32, id uint32, incoming bool) ([]u
 		return dst, ErrGraphVertex
 	}
 	w.incoming, w.probes = incoming, 0
-	w.export, w.exporting = dst, true
+	w.export, w.exporting, w.exportStart = dst, true, len(dst)
 	err := w.expand(id)
 	dst = w.export
 	w.export, w.exporting = nil, false

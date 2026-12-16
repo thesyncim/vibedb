@@ -89,9 +89,11 @@ two equal-width values in alternation on a plain table.
 and two edge groups. All nine members, their WALs, TLS, quorum reads and
 background Raft activity share the benchmark process. Setup and writes
 are outside the timer. `DescribeSessionGraph` measures taking ownership of
-the names and paths in a parsed declaration. `ReplicatedGraphProbe` isolates indexed expansion
-at an already acquired read cut. `GraphProbeWire` measures request
-encoding and decoding plus packed response framing. `GraphPacked` compares
+the names and paths in a parsed declaration. `ReplicatedGraphProbe` isolates
+indexed expansion at an already acquired read cut. Compare `1` and `paged`
+for the same 64 targets in one reply and four replies respectively.
+`GraphProbeWire` measures request encoding and decoding plus packed response
+framing. `GraphPacked` compares
 scalar and CPU-dispatched target checks on the same unaligned buffers.
 Only the end-to-end benchmark includes consensus.
 

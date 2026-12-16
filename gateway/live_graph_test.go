@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -100,6 +101,7 @@ type graphFault struct {
 	ReplicatedRoundTripper
 	beforeBarrier func()
 	missing       distribution.ShardID
+	continuations int
 }
 
 func (f *graphFault) DoReplicated(ctx context.Context, ep ReplicatedEndpoint, r *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
@@ -108,10 +110,13 @@ func (f *graphFault) DoReplicated(ctx context.Context, ep ReplicatedEndpoint, r 
 		f.beforeBarrier = nil
 		run()
 	}
-	if r.Operation == shardservice.ReplicatedQueryLeader && f.missing != "" {
+	if r.Operation == shardservice.ReplicatedQueryLeader {
 		inner, err := shardservice.DecodeRequest(bytes.NewReader(r.Query))
 		if err != nil {
 			return nil, err
+		}
+		if len(inner.GraphRead.Start) > 0 {
+			f.continuations++
 		}
 		if inner.Shard == f.missing {
 			return nil, ErrReplicatedDial
@@ -231,7 +236,7 @@ func TestLiveRF3Graph(t *testing.T) {
 		t.Fatal(yes, ok)
 	}
 	rows.Close()
-	if err := other.QueryInto(ctx, liveDistance, []any{2, 4294967295}, &rows); err == nil {
+	if err := other.QueryInto(ctx, liveDistance, []any{2, int64(4294967295)}, &rows); err == nil {
 		t.Fatal("session graph leaked")
 	}
 	// Reuse the native wire client against the same three live groups.
@@ -244,7 +249,7 @@ func TestLiveRF3Graph(t *testing.T) {
 	}
 	defer remote.Close()
 	liveExec(t, remote, liveRail)
-	if err := remote.QueryInto(ctx, liveDistance, []any{2, 4294967295}, &rows); err != nil {
+	if err := remote.QueryInto(ctx, liveDistance, []any{2, int64(4294967295)}, &rows); err != nil {
 		t.Fatal(err)
 	}
 	if !rows.Next() {
@@ -258,6 +263,53 @@ func TestLiveRF3Graph(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	// Force a continuation across TLS. The only useful edge follows 48
+	// parallel self loops on the same owner. The first page fills exactly.
+	var batch strings.Builder
+	batch.WriteString("INSERT INTO services (id,origin,destination) VALUES ")
+	for id, n := 400, 0; n < 49 && id < 2000; id++ {
+		v, err := distribution.NewNumber(strconv.Itoa(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		point, err := g.plan.edge.mapper.PointFor([]distribution.Scalar{v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, ok := g.plan.edge.manifest.ResolvePointTarget(point)
+		if !ok {
+			t.Fatal("owner")
+		}
+		if owner.Shard != "left" {
+			continue
+		}
+		if n != 0 {
+			batch.WriteByte(',')
+		}
+		dst := int64(8)
+		if n == 48 {
+			dst = 4294967295
+		}
+		fmt.Fprintf(&batch, "(%d,8,%d)", id, dst)
+		n++
+	}
+	liveExec(t, db, batch.String())
+	fault.missing = ""
+	g.data, err = NewReplicatedExecutor(fault, 1, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetIntermediateLimit(g.plan.routeBytes + 1024); err != nil {
+		t.Fatal(err)
+	}
+	check(8, 4294967295, 1)
+	if fault.continuations == 0 {
+		t.Fatal("no resume request")
+	}
+	if err := db.SetIntermediateLimit(0); err != nil {
+		t.Fatal(err)
+	}
+	g.data = original
 	liveExec(t, db, "DROP PROPERTY GRAPH rail")
 	if err := p.QueryInto(ctx, []any{0, 3}, &rows); err == nil {
 		t.Fatal("dropped graph is still accessible")

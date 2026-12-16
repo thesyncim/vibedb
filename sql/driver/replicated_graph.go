@@ -3,9 +3,9 @@ package driver
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
 	"strconv"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -23,7 +23,8 @@ type ReplicatedGraphProbe struct {
 	masks         []store.Mask
 	entry         [1]vibejson.IndexEntry
 	number        [10]byte
-	key           [64]byte
+	key           [replication.MaxMutationKeyBytes]byte
+	nextLen       int
 	schema        *store.Schema
 	target        int
 	visit         func([]byte, []byte) error
@@ -36,11 +37,10 @@ type ReplicatedGraphProbe struct {
 	counting      bool
 }
 
+var errPageFull = errors.New("vibedb: graph page full")
+
 func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 	p.probes++
-	if p.probes > graphwalk.MaxProbes {
-		return ErrGraphLimit
-	}
 	if p.probes&127 == 0 {
 		if err := p.ctx.Err(); err != nil {
 			return err
@@ -50,11 +50,20 @@ func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 		return nil
 	}
 	if p.counting {
+		if p.count == math.MaxUint32 {
+			return ErrGraphLimit
+		}
 		p.count++
 		return nil
 	}
 	if len(p.out)+4 > p.limit {
-		return query.ErrResultBudget
+		// Resume at the first unread key, inclusive. The storage iterator
+		// lends the key only until the callback returns.
+		if len(key) == 0 || len(key) > len(p.key) {
+			return ErrReplicatedApplyMismatch
+		}
+		p.nextLen = copy(p.key[:], key)
+		return errPageFull
 	}
 	raw, ok, err := p.schema.RawField(p.target, doc)
 	if err != nil {
@@ -71,24 +80,24 @@ func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 	return nil
 }
 
-// ReadGraphInto reads only the pinned publication. Vertex membership is a
+// ReadGraphPageInto reads only the pinned publication. Vertex membership is a
 // primary-key lookup. Adjacency has no table-scan fallback. Range transitions
 // can leave physical rows behind, so ownership is tested against this cut.
-func (a *ReplicatedApply) ReadGraphInto(ctx context.Context, cut *replicatedstate.DataReadCut, g graphwalk.Probe, p *ReplicatedGraphProbe, dst []byte, limit int, work int64) ([]byte, error) {
+func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicatedstate.DataReadCut, g graphwalk.Probe, p *ReplicatedGraphProbe, dst []byte, limit int, work int64) (graphwalk.Page, error) {
 	if a == nil || a.database == nil || p == nil || ctx == nil || !g.Valid() || limit < 4 {
-		return nil, ErrReplicatedApplyMismatch
+		return graphwalk.Page{}, ErrReplicatedApplyMismatch
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return graphwalk.Page{}, err
 	}
 	id := replication.RelationID(g.Relation)
 	snap, ok := cut.Relation(id)
 	if !ok || snap == nil || !a.machine.OwnsDataReadCut(cut) {
-		return nil, ErrReplicatedApplyMismatch
+		return graphwalk.Page{}, ErrReplicatedApplyMismatch
 	}
 	index, schema, err := a.graphIndex(cut, id, g)
 	if err != nil {
-		return nil, err
+		return graphwalk.Page{}, err
 	}
 	p.schema, p.target = schema, int(g.Target)-1
 	p.ctx, p.cut, p.relation, p.limit = ctx, cut, id, limit
@@ -108,27 +117,24 @@ func (a *ReplicatedApply) ReadGraphInto(ctx context.Context, cut *replicatedstat
 	if p.counting {
 		if cut.FullOwnership() {
 			if uint64(snap.Len()) > math.MaxUint32 {
-				return nil, ErrGraphLimit
+				return graphwalk.Page{}, ErrGraphLimit
 			}
 			p.count = uint32(snap.Len())
 		} else {
-			if snap.Len() > graphwalk.MaxProbes {
-				return nil, ErrGraphLimit
-			}
 			p.row, err = snap.RangeRawBuffer(p.row, p.visit)
 			if err != nil {
-				return nil, err
+				return graphwalk.Page{}, err
 			}
 		}
-		return binary.LittleEndian.AppendUint32(p.out, p.count), nil
+		return graphwalk.Page{IDs: binary.LittleEndian.AppendUint32(p.out, p.count)}, nil
 	}
 	if index != "" {
 		bound, err := snap.IndexProbeMemoryBound()
 		if err != nil {
-			return nil, err
+			return graphwalk.Page{}, err
 		}
-		if bound.ExactSingleWorkspaceBytes > work || bound.MaskCount > uint64(work-bound.ExactSingleWorkspaceBytes)/uint64(unsafe.Sizeof(store.Mask{})) {
-			return nil, query.ErrWorkBudget
+		if bound.ExactSingleWithMasksBytes() > work {
+			return graphwalk.Page{}, query.ErrWorkBudget
 		}
 		if bound.ExactSingleWorkspaceBytes > 64<<10 {
 			defer p.index.Release()
@@ -136,25 +142,25 @@ func (a *ReplicatedApply) ReadGraphInto(ctx context.Context, cut *replicatedstat
 	}
 	for ids := g.IDs; len(ids) > 0; ids = ids[4:] {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return graphwalk.Page{}, err
 		}
 		n := binary.LittleEndian.Uint32(ids)
 		raw := strconv.AppendUint(p.number[:0], uint64(n), 10)
 		if index == "" {
 			key, valid := appendOrderedScalarFromRaw(p.key[:0], raw)
 			if !valid {
-				return nil, errGraphID
+				return graphwalk.Page{}, errGraphID
 			}
 			if !cut.FullOwnership() && !cut.OwnsKey(id, key) {
 				continue
 			}
 			exists, err := snap.ContainsKey(key)
 			if err != nil {
-				return nil, err
+				return graphwalk.Page{}, err
 			}
 			if exists {
 				if len(p.out)+4 > limit {
-					return nil, query.ErrResultBudget
+					return graphwalk.Page{}, query.ErrResultBudget
 				}
 				p.out = binary.LittleEndian.AppendUint32(p.out, n)
 			}
@@ -162,20 +168,24 @@ func (a *ReplicatedApply) ReadGraphInto(ctx context.Context, cut *replicatedstat
 		}
 		probe, err := vibejson.BuildIndex(raw, p.entry[:])
 		if err != nil {
-			return nil, err
+			return graphwalk.Page{}, err
 		}
 		p.masks, err = snap.AppendIndexMasksInto(p.masks[:0], &p.index, index, probe)
 		if err != nil {
-			return nil, err
+			return graphwalk.Page{}, err
 		}
 		if len(p.masks) > 0 {
-			p.row, err = snap.RangeMasksRawBuffer(p.masks, p.row, p.visit)
+			p.row, err = snap.RangeMasksBoundsRawBuffer(p.masks, g.Start, nil, p.row, false, p.visit)
+			if err == errPageFull {
+				return graphwalk.Page{IDs: p.out, Next: p.key[:p.nextLen], Skip: uint16((len(g.IDs) - len(ids)) / 4)}, nil
+			}
 			if err != nil {
-				return nil, err
+				return graphwalk.Page{}, err
 			}
 		}
+		g.Start = nil
 	}
-	return p.out, nil
+	return graphwalk.Page{IDs: p.out}, nil
 }
 
 func (a *ReplicatedApply) graphIndex(cut *replicatedstate.DataReadCut, id replication.RelationID, g graphwalk.Probe) (string, *store.Schema, error) {

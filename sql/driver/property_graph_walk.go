@@ -12,14 +12,9 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// ErrGraphLimit means the traversal could not finish within its work budget.
+// ErrGraphLimit means the traversal could not finish within its byte budget.
 // Never turn an incomplete search into a negative answer.
 var ErrGraphLimit = graphwalk.ErrLimit
-
-const (
-	maxGraphProbes     = graphwalk.MaxProbes
-	maxGraphIndexBytes = 16 << 20
-)
 
 type graphWalk struct {
 	graph           *propertyGraph
@@ -29,6 +24,8 @@ type graphWalk struct {
 	incoming        bool
 	export          []uint32
 	exporting       bool
+	exportStart     int
+	budget          int64
 
 	vertexSnapshot, edgeSnapshot durable.Snapshot
 	vsnap, esnap                 *durable.Snapshot
@@ -93,9 +90,6 @@ func parseGraphID(raw []byte) (uint32, error) {
 }
 
 func (w *graphWalk) step() error {
-	if w.probes >= maxGraphProbes {
-		return ErrGraphLimit
-	}
 	w.probes++
 	if w.probes&127 == 0 {
 		return w.ctx.Err()
@@ -113,6 +107,9 @@ func (w *graphWalk) accept(doc []byte) error {
 		return err
 	}
 	if w.exporting {
+		if w.Limit >= 0 && int64(len(w.export)-w.exportStart) >= w.Limit/4 {
+			return ErrGraphLimit
+		}
 		w.export = append(w.export, id)
 		return nil
 	}
@@ -235,15 +232,17 @@ func (w *graphWalk) Distance(ctx context.Context, src, dst uint32) (uint32, bool
 }
 
 func (w *graphWalk) checkIndexBudget() error {
-	if w.esnap != nil {
+	w.Limit = w.budget
+	if w.esnap != nil && w.Limit >= 0 {
 		b, err := w.esnap.IndexProbeMemoryBound()
 		if err != nil {
 			return err
 		}
-		if b.ExactSingleWorkspaceBytes > maxGraphIndexBytes {
+		need := b.ExactSingleWithMasksBytes()
+		if need > w.Limit {
 			return ErrGraphLimit
 		}
+		w.Limit -= need
 	}
-
 	return nil
 }

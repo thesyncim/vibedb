@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -270,6 +271,12 @@ func (g *sessionGraphs) finish() {
 		w.row = nil
 	}
 	w.graph = nil
+	if cap(w.masks) > 1024 {
+		w.masks = nil
+	}
+	if w.Bytes() > 1<<20 {
+		w.Frontier = graphwalk.Frontier{}
+	}
 	w.ctx = nil
 }
 
@@ -277,6 +284,13 @@ func (g *sessionGraphs) finish() {
 // and pending rows. An autocommit read holds the catalog lock only while pinning.
 func (g *sessionGraphs) pin(ctx context.Context, p *propertyGraph, read bool) error {
 	c, w := g.conn, &g.work
+	w.budget = c.exec.Options.IntermediateBytes
+	if w.budget == 0 {
+		w.budget = query.DefaultIntermediateBytes
+	}
+	if n := c.exec.Options.MemoryBytes; n > 0 && (w.budget < 0 || n < w.budget) {
+		w.budget = n
+	}
 	if c.memory != nil {
 		v, e := c.temps.tables[p.Vertices], c.temps.tables[p.Edges]
 		if v == nil || e == nil {

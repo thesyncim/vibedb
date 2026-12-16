@@ -10,7 +10,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -72,8 +71,9 @@ func TestReplicatedGraphProbe(t *testing.T) {
 	var buf [128]byte
 	ctx := t.Context()
 	run := func() {
-		data, err := a.ReadGraphInto(ctx, cut, probe, &work, buf[:0], len(buf), 8<<20)
-		if err != nil || len(data) != 32 {
+		page, err := a.ReadGraphPageInto(ctx, cut, probe, &work, buf[:0], len(buf), 8<<20)
+		data := page.IDs
+		if err != nil || len(page.Next) != 0 || len(data) != 32 {
 			t.Fatal(len(data), err)
 		}
 		var mask uint32
@@ -90,20 +90,48 @@ func TestReplicatedGraphProbe(t *testing.T) {
 	}
 	bad := probe
 	bad.SchemaHash++
-	if _, err := a.ReadGraphInto(ctx, cut, bad, &work, nil, 128, 8<<20); !errors.Is(err, ErrReplicatedApplyMismatch) {
+	if _, err := a.ReadGraphPageInto(ctx, cut, bad, &work, nil, 128, 8<<20); !errors.Is(err, ErrReplicatedApplyMismatch) {
 		t.Fatal(err)
 	}
 	bad = probe
 	bad.Source = bad.Target
-	if _, err := a.ReadGraphInto(ctx, cut, bad, &work, nil, 128, 8<<20); !errors.Is(err, ErrReplicatedApplyMismatch) {
+	if _, err := a.ReadGraphPageInto(ctx, cut, bad, &work, nil, 128, 8<<20); !errors.Is(err, ErrReplicatedApplyMismatch) {
 		t.Fatal("unindexed probe", err)
 	}
-	if data, err := a.ReadGraphInto(ctx, cut, probe, &work, nil, 4, 8<<20); !errors.Is(err, query.ErrResultBudget) || data != nil {
-		t.Fatal(data, err)
+	// Exercise pages both inside a source and at a source boundary.
+	for _, limit := range []int{4, 12, 32, 36} {
+		req := probe
+		req.IDs = binary.LittleEndian.AppendUint32(req.IDs, 1)
+		var next [replication.MaxMutationKeyBytes]byte
+		var seen uint32
+		for pages := 0; ; pages++ {
+			if pages > 16 {
+				t.Fatal("no progress")
+			}
+			page, err := a.ReadGraphPageInto(ctx, cut, req, &work, buf[:0], limit, 8<<20)
+			if err != nil || len(page.IDs) > limit {
+				t.Fatalf("page %d: %v", pages, err)
+			}
+			for data := page.IDs; len(data) > 0; data = data[4:] {
+				bit := uint32(1) << (binary.LittleEndian.Uint32(data) - 1)
+				if seen&bit != 0 {
+					t.Fatal("repeated edge")
+				}
+				seen |= bit
+			}
+			if len(page.Next) == 0 {
+				break
+			}
+			req.Start = append(next[:0], page.Next...)
+			req.IDs = req.IDs[4*int(page.Skip):]
+		}
+		if seen != 0x33333333 {
+			t.Fatalf("lost edge: %08x", seen)
+		}
 	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := a.ReadGraphInto(canceled, cut, probe, &work, nil, 128, 8<<20); !errors.Is(err, context.Canceled) {
+	if _, err := a.ReadGraphPageInto(canceled, cut, probe, &work, nil, 128, 8<<20); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	run()
@@ -122,13 +150,37 @@ func BenchmarkReplicatedGraphProbe(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				data, err := a.ReadGraphInto(ctx, cut, probe, &work, buf[:0], len(buf), 8<<20)
-				if err != nil || len(data) != 256*n {
+				page, err := a.ReadGraphPageInto(ctx, cut, probe, &work, buf[:0], len(buf), 8<<20)
+				data := page.IDs
+				if err != nil || len(page.Next) != 0 || len(data) != 256*n {
 					b.Fatal(len(data), err)
 				}
 			}
 		})
 	}
+	b.Run("paged", func(b *testing.B) {
+		probe.IDs = binary.LittleEndian.AppendUint32(probe.IDs[:0], 0)
+		var resume [replication.MaxMutationKeyBytes]byte
+		b.ReportAllocs()
+		for b.Loop() {
+			req := probe
+			total := 0
+			for {
+				page, err := a.ReadGraphPageInto(ctx, cut, req, &work, buf[:0], 64, 8<<20)
+				if err != nil {
+					b.Fatal(err)
+				}
+				total += len(page.IDs)
+				if len(page.Next) == 0 {
+					break
+				}
+				req.Start = append(resume[:0], page.Next...)
+			}
+			if total != 256 {
+				b.Fatal(total)
+			}
+		}
+	})
 }
 
 func TestSessionGraphDefinitionOwnsNames(t *testing.T) {

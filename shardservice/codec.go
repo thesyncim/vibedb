@@ -1119,7 +1119,7 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 		return add(4 + len(s))
 	}
 	if g := req.GraphRead; g.Present() {
-		if err := add(1 + 4 + 4 + 8 + 4 + len(g.IDs)); err != nil {
+		if err := add(1 + 4 + 4 + 8 + 4 + len(g.IDs) + 4 + len(g.Start)); err != nil {
 			return 0, err
 		}
 	}
@@ -1964,6 +1964,7 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 		e.u32(uint32(g.Source)<<16 | uint32(g.Target))
 		e.u64(g.SchemaHash)
 		e.bytes(g.IDs)
+		e.bytes(g.Start)
 	}
 	return e.err
 }
@@ -2316,6 +2317,7 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		g.Source, g.Target = uint16(fields>>16), uint16(fields)
 		g.SchemaHash = d.u64()
 		g.IDs = d.slice()
+		g.Start = d.slice()
 		if d.bad() || uint32(g.Relation) != id || !validGraphRead(req) {
 			return errBadGraphRead
 		}

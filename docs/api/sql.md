@@ -164,11 +164,17 @@ rollback restores the old routes. Memory uses the outgoing foreign-key
 lookup. File sessions require a single-column exact index on the source
 and return an error if it disappears. No lookup builds an index.
 
-Breadth-first search keeps a queue and a set of visited IDs. A search can
-enqueue 65,536 vertices and inspect 1,048,576 adjacency or pending entries.
-For a file the exact-index workspace estimate must fit 16 MiB. A transaction
-checks pending edges on each expansion. Reaching a bound returns
-`driver.ErrGraphLimit`. An interrupted search never reports a missing route.
+Breadth-first search stores the IDs it has reached. The queue and lookup
+table use 12 bytes per slot, with extra space during growth. File reads
+also budget for the exact-index lookup and its output masks. A transaction
+checks pending edges on each expansion.
+
+Use `SetIntermediateLimit(bytes)` on a `vibedb.Session` or
+`gateway.SQLSession` before a walk. Zero restores the 64 MiB default and
+`-1` disables this limit. A positive `SetMemoryLimit` on an embedded session
+can lower the traversal budget further. Exceeding the graph workspace
+returns `driver.ErrGraphLimit`. An interrupted search never reports a
+missing route. Use a context deadline to bound elapsed time.
 
 ### Read live replicated edges
 
@@ -188,13 +194,16 @@ conflict, even if it touched an unrelated route in the same group. Retry the
 whole statement. A lost shard, a changed schema or a limit error cannot
 produce an unreachable result.
 
-A statement can touch up to 256 groups, send 4,096 probe batches and receive
-1,048,576 IDs. Each reply must fit 256 KiB including framing. A single
-high-degree origin can exceed that limit. The visited set holds at most
-65,536 vertices. A vertex count uses table metadata for a full key range.
-A split range checks ownership of at most 1,048,576 physical rows. The
-[replicated test](../../gateway/live_graph_test.go) changes a route, drops
-an edge and exercises a concurrent write and an unavailable owner.
+The gateway budgets for shard routes, a reusable reply of up to 64 KiB
+and the visited IDs. A busy origin can span many replies. Each continuation
+starts at the first unread edge key and must see the same applied index.
+The gateway keeps one page at a time. Each shard's index lookup must fit
+its own work budget. A full-range vertex count uses table metadata. A split
+range checks ownership as it scans the physical rows.
+
+The [replicated test](../../gateway/live_graph_test.go) changes a route,
+drops an edge, follows a continuation across TLS and exercises a concurrent
+write and an unavailable owner.
 
 ### Export a graph to shards
 
@@ -218,8 +227,8 @@ Import `github.com/thesyncim/vibedb/graph/sqlgraph`. Choose a disk-backed
 directory and an authenticated stream. The export writes a temporary mapping
 with both directions, one adjacency row at a time. It preserves parallel
 edges and supplies unweighted topology. The files live until the shard closes.
-A range with a missing vertex fails. Each row has the same probe budget as
-a local traversal. Publish a complete set of routes for the new generation
+A range with a missing vertex fails. Each row uses the local traversal
+workspace budget. Publish a complete set of routes for the new generation
 only after every range succeeds. Later edits need another explicit export.
 
 At the gateway, return `query.NamedGraph{Name: "rail", GraphReader: reader}`

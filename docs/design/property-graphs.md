@@ -185,8 +185,19 @@ other group must confirm the same index with a quorum read barrier. This
 conservative check can conflict on unrelated writes. A failed check
 discards the entire scalar result.
 
-The gateway owns the sparse BFS queue. Edge placement by primary key
-requires probing each edge shard for every batch. Wide batches test the
+The gateway owns the sparse BFS queue. A single allocation holds the
+queue and a hash table with two offsets per queue slot. Growth charges
+both the old and new storage to the traversal budget. At statement end,
+the session releases queues larger than 1 MiB.
+
+Edge placement by primary key requires probing each edge shard for every
+batch of up to 64 source IDs. Each reply contains packed targets and a
+trailer. If more edges remain, the trailer gives the number of completed
+sources and the primary key of the first unread edge. The gateway copies
+only that key before reusing the reply buffer. A resumed probe must pass
+the same read-point checks as the first page.
+
+Wide batches test the
 destination using NEON or AVX2 when supported by the build and CPU. A hit
 avoids inserting that batch into the visited set. Index lookup, row decoding
 and quorum waits are separate costs.

@@ -7,9 +7,11 @@ import (
 	"errors"
 	"math"
 	"strconv"
+	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/graphwalk"
+	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -18,11 +20,15 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-const (
-	maxGraphGroups     = 256
-	maxGraphBatches    = 4096
-	maxGraphBatchBytes = 256 << 10
-)
+// A page bounds one reply, regardless of vertex degree.
+const graphPageBytes = 64 << 10
+
+func (s *postgresSession) graphBudget() int64 {
+	if s.intermediate == 0 {
+		return query.DefaultIntermediateBytes
+	}
+	return s.intermediate
+}
 
 type liveGraphPlan struct {
 	definition      driver.SessionGraphDefinition
@@ -31,31 +37,34 @@ type liveGraphPlan struct {
 	vertex, edge    replicatedTableResolvePrep
 	groups          []ReplicatedRoute
 	edgeBase        int
+	routeBytes      int64
 }
 
 // One workspace per interested session, shared across statements and names.
 // The cached plan contains routes and column paths only. No data snapshot or
 // adjacency survives the statement.
 type liveGraphCatalog struct {
-	s                     *postgresSession
-	data                  *ReplicatedExecutor
-	names                 map[string]driver.SessionGraphDefinition
-	plan                  liveGraphPlan
-	lease                 catalogLease
-	active                string
-	applied               []uint64
-	last, batches, probes int
-	count                 uint32
-	counted               bool
-	frontier              graphwalk.Frontier
-	memoryMark            int64
-	cached                bool
-	src, dst, hops        uint32
-	found                 bool
-	req                   shardservice.ShardRequest
-	ids                   [graphwalk.Batch * 4]byte
-	direct                shardservice.DirectSQLTarget
-	result                shardservice.GraphReadResult
+	s              *postgresSession
+	data           *ReplicatedExecutor
+	names          map[string]driver.SessionGraphDefinition
+	plan           liveGraphPlan
+	lease          catalogLease
+	active         string
+	applied        []uint64
+	last           int
+	pageBytes      int64
+	resume         [replication.MaxMutationKeyBytes]byte
+	count          uint32
+	counted        bool
+	frontier       graphwalk.Frontier
+	memoryMark     int64
+	cached         bool
+	src, dst, hops uint32
+	found          bool
+	req            shardservice.ShardRequest
+	ids            [graphwalk.Batch * 4]byte
+	direct         shardservice.DirectSQLTarget
+	result         shardservice.GraphReadResult
 }
 
 func (g *liveGraphCatalog) check(ctx context.Context, d driver.SessionGraphDefinition) error {
@@ -77,7 +86,7 @@ func graphColumn(t driver.TableInfo, path string) bool {
 	return false
 }
 
-func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition) (liveGraphPlan, error) {
+func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition, budget int64) (liveGraphPlan, error) {
 	var p liveGraphPlan
 	if snap == nil {
 		return p, ErrNoCatalog
@@ -127,6 +136,19 @@ func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition) (liveGraphPl
 	p.vertices = graphwalk.Probe{Relation: uint16(p.vertex.profile.Relation), SchemaHash: vSchema.Hash}
 	p.edges = graphwalk.Probe{Relation: uint16(p.edge.profile.Relation), SchemaHash: eSchema.Hash, Source: uint16(source + 1), Target: uint16(target + 1)}
 	p.definition, p.generation = d, snap.Generation()
+	if p.vertex.manifest == nil || p.edge.manifest == nil {
+		return p, ErrReplicatedRoute
+	}
+	n := p.vertex.manifest.ShardCount()
+	if p.edge.specName != p.vertex.specName {
+		n += p.edge.manifest.ShardCount()
+	}
+	const groupBytes = int64(unsafe.Sizeof(ReplicatedRoute{}) + ServingReplicaCount*unsafe.Sizeof(ReplicatedEndpoint{}) + 8)
+	p.routeBytes = int64(n) * groupBytes
+	if budget >= 0 && p.routeBytes >= budget {
+		return p, driver.ErrGraphLimit
+	}
+	p.groups = make([]ReplicatedRoute, 0, n)
 	for i, prep := range []*replicatedTableResolvePrep{&p.vertex, &p.edge} {
 		if i == 1 {
 			if prep.specName == p.vertex.specName {
@@ -136,9 +158,6 @@ func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition) (liveGraphPl
 		}
 		if prep.manifest == nil || prep.manifest.ShardCount() == 0 {
 			return p, ErrReplicatedRoute
-		}
-		if prep.manifest.ShardCount() > maxGraphGroups-len(p.groups) {
-			return p, driver.ErrGraphLimit
 		}
 		for j := 0; j < prep.manifest.ShardCount(); j++ {
 			m, ok := prep.manifest.ShardMetadataAt(j)
@@ -175,7 +194,7 @@ func (g *liveGraphCatalog) LookupGraph(ctx context.Context, name string) (query.
 		return nil, ErrNoCatalog
 	}
 	if g.plan.generation != snap.Generation() || g.plan.definition != d {
-		p, err := planLiveGraph(snap, d)
+		p, err := planLiveGraph(snap, d, g.s.graphBudget())
 		if err != nil {
 			return nil, err
 		}
@@ -186,10 +205,31 @@ func (g *liveGraphCatalog) LookupGraph(ctx context.Context, name string) (query.
 	}
 	g.applied = g.applied[:len(g.plan.groups)]
 	clear(g.applied)
-	g.last, g.batches, g.probes, g.counted = -1, 0, 0, false
+	g.last, g.counted = -1, false
+	g.pageBytes = graphPageBytes
+	g.frontier.Limit = -1
+	if limit := g.s.graphBudget(); limit >= 0 {
+		available := limit - g.plan.routeBytes
+		if available < 1024 {
+			return nil, driver.ErrGraphLimit
+		}
+		g.pageBytes = min(g.pageBytes, available/2)
+		g.frontier.Limit = available - g.pageBytes
+	}
+	if g.frontier.Limit >= 0 && g.frontier.Bytes() > g.frontier.Limit {
+		g.frontier.Reset()
+	}
+	if g.frontier.Charge == nil {
+		g.frontier.Charge = g.charge
+	}
+
 	g.cached, g.count, g.memoryMark = false, 0, 0
 	g.active = name
 	return g, nil
+}
+
+func (g *liveGraphCatalog) charge(frontier int64) error {
+	return g.s.statementMemory().RaiseOwned(&g.memoryMark, g.plan.routeBytes+g.pageBytes+frontier)
 }
 
 func (g *liveGraphCatalog) finish() {
@@ -197,7 +237,7 @@ func (g *liveGraphCatalog) finish() {
 	g.lease = catalogLease{}
 	g.active = ""
 	g.result.Trim()
-	if cap(g.frontier.Queue) > 4096 {
+	if g.frontier.Bytes() > 1<<20 {
 		g.frontier = graphwalk.Frontier{}
 	}
 }
@@ -212,7 +252,7 @@ func (g *liveGraphCatalog) validate(ctx context.Context) error {
 		if old == 0 || i == g.last {
 			continue
 		}
-		now, err := g.data.replicatedReadBarrier(ctx, g.plan.groups[i], false)
+		now, err := g.data.replicatedReadBarrier(ctx, g.plan.groups[i], g.req.Authority, false)
 		if err != nil {
 			return err
 		}
@@ -226,14 +266,13 @@ func (g *liveGraphCatalog) validate(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphwalk.Probe) ([]byte, error) {
+func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphwalk.Probe) (graphwalk.Page, error) {
 	if g.s.flag.Canceled() {
-		return nil, query.ErrCanceled
+		return graphwalk.Page{}, query.ErrCanceled
 	}
-	if g.batches >= maxGraphBatches {
-		return nil, driver.ErrGraphLimit
+	if err := ctx.Err(); err != nil {
+		return graphwalk.Page{}, err
 	}
-	g.batches++
 	route := g.plan.groups[i]
 	req := &g.req
 	req.Authority = g.s.authority
@@ -243,41 +282,37 @@ func (g *liveGraphCatalog) read(ctx context.Context, i int, probe graphwalk.Prob
 	req.RoutingVersion = distribution.RoutingVersion(route.Command.RoutingVersion)
 	req.OwnershipEpoch = distribution.OwnershipEpoch(route.Command.OwnershipEpoch)
 	req.ExecutionMode, req.ReadPolicy = shardservice.ExecutionReadOnly, shardservice.ReadStrong
-	// The shard can grow to this bound but never returns a truncated batch.
-	// Vertex membership and counts need at most two words.
-	limit := int64(maxGraphBatchBytes)
+	limit := g.pageBytes
 	if probe.Source == 0 {
 		limit = 128
 	}
-	if g.s.intermediate > 0 {
-		limit = min(limit, g.s.intermediate)
-	}
-	if limit < 128 {
-		return nil, query.ErrIntermediateBudget
-	}
-	if err := g.s.statementMemory().RaiseOwned(&g.memoryMark, limit); err != nil {
-		return nil, err
+	if err := g.charge(g.frontier.Bytes()); err != nil {
+		return graphwalk.Page{}, err
 	}
 	req.MaxRows, req.MaxResultBytes = 1, uint64(limit)
 	g.direct.Graph = &g.result
 	var applied uint64
 	resp, _, err := g.data.querySQLDirect(ctx, route, req, &g.direct, &applied)
 	if err != nil {
-		return nil, err
+		return graphwalk.Page{}, err
 	}
 	if applied == 0 || g.applied[i] != 0 && g.applied[i] != applied {
-		return nil, driver.ErrTransactionConflict
+		return graphwalk.Page{}, driver.ErrTransactionConflict
 	}
 	g.applied[i], g.last = applied, i
-	ids, err := resp.GraphIDs()
+	page, err := resp.GraphPage()
 	if err != nil {
-		return nil, err
+		return graphwalk.Page{}, err
 	}
-	if len(ids) > int(limit)-64 || len(ids)/4 > graphwalk.MaxProbes-g.probes {
-		return nil, driver.ErrGraphLimit
+	if len(page.IDs)+len(page.Next) > int(limit)-64 {
+		return graphwalk.Page{}, graphwalk.ErrPage
 	}
-	g.probes += len(ids) / 4
-	return ids, nil
+	if len(page.Next) > 0 {
+		if probe.Source == 0 || 4*int(page.Skip) >= len(probe.IDs) || page.Skip == 0 && bytes.Compare(page.Next, probe.Start) <= 0 {
+			return graphwalk.Page{}, graphwalk.ErrPage
+		}
+	}
+	return page, nil
 }
 
 func (g *liveGraphCatalog) NodeCount() uint32 { return g.count }
@@ -286,7 +321,8 @@ func (g *liveGraphCatalog) NodeCountContext(ctx context.Context) (uint32, error)
 	if !g.counted {
 		var n uint64
 		for i := 0; i < g.plan.vertex.manifest.ShardCount(); i++ {
-			ids, err := g.read(ctx, i, g.plan.vertices)
+			page, err := g.read(ctx, i, g.plan.vertices)
+			ids := page.IDs
 			if err != nil {
 				return 0, err
 			}
@@ -350,7 +386,8 @@ func (g *liveGraphCatalog) endpoints(ctx context.Context, a, b uint32) (bool, er
 		}
 		probe := g.plan.vertices
 		probe.IDs = ids[:n]
-		got, err := g.read(ctx, first, probe)
+		page, err := g.read(ctx, first, probe)
+		got := page.IDs
 		if err != nil {
 			return false, err
 		}
@@ -404,30 +441,40 @@ func (g *liveGraphCatalog) walk(ctx context.Context, src, dst uint32) (uint32, b
 			}
 			head = stop
 			for i := g.plan.edgeBase; i < len(g.plan.groups); i++ {
-				ids, err := g.read(ctx, i, probe)
+				found, err := g.expand(ctx, i, probe, dst)
 				if err != nil {
 					return 0, false, err
 				}
-				if graphwalk.Contains(ids, dst) {
+				if found {
 					return depth, true, nil
-				}
-				// Charge before growing the queue and its offset table. During a
-				// rehash the old and new storage can briefly coexist.
-				used := int64(len(ids)) + 32*int64(min(graphwalk.MaxVertices, len(w.Queue)+len(ids)/4))
-				if g.s.intermediate > 0 && used > g.s.intermediate {
-					return 0, false, query.ErrIntermediateBudget
-				}
-				if err := g.s.statementMemory().RaiseOwned(&g.memoryMark, used); err != nil {
-					return 0, false, err
-				}
-				for ; len(ids) != 0; ids = ids[4:] {
-					id := binary.LittleEndian.Uint32(ids)
-					if err := w.Enqueue(id); err != nil {
-						return 0, false, err
-					}
 				}
 			}
 		}
 	}
 	return 0, false, nil
+}
+
+// A continuation is scoped to one owner and its applied index. The next
+// request can overwrite its predecessor's receive arena, so retain just the
+// bounded primary key and advance the slice of input IDs in place.
+func (g *liveGraphCatalog) expand(ctx context.Context, i int, probe graphwalk.Probe, dst uint32) (bool, error) {
+	for {
+		page, err := g.read(ctx, i, probe)
+		if err != nil {
+			return false, err
+		}
+		if graphwalk.Contains(page.IDs, dst) {
+			return true, nil
+		}
+		for ids := page.IDs; len(ids) > 0; ids = ids[4:] {
+			if err := g.frontier.Enqueue(binary.LittleEndian.Uint32(ids)); err != nil {
+				return false, err
+			}
+		}
+		if len(page.Next) == 0 {
+			return false, nil
+		}
+		probe.Start = append(g.resume[:0], page.Next...)
+		probe.IDs = probe.IDs[4*int(page.Skip):]
+	}
 }

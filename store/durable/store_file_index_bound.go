@@ -30,6 +30,13 @@ type IndexProbeMemoryBound struct {
 	ExactCompoundWorkspaceBytes int64
 }
 
+// ExactSingleWithMasksBytes bounds one exact lookup including its output
+// mask buffer. A sequence of lookups may reuse both buffers.
+func (b IndexProbeMemoryBound) ExactSingleWithMasksBytes() int64 {
+	return indexBoundSum(b.ExactSingleWorkspaceBytes,
+		retainedIndexSliceBytes(b.MaskCount, uint64(unsafe.Sizeof(store.Mask{}))))
+}
+
 // IndexProbeMemoryBound returns a conservative retained-capacity bound without
 // reading an index page or growing caller storage. It uses this snapshot's
 // immutable catalog geometry, not observed selectivity: a tuple hash may
