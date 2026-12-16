@@ -376,14 +376,14 @@ func (client LiveClient) ProbeClock(ctx context.Context, request LiveRequest) (C
 	}
 	defer connection.Close()
 	if err = connection.SetWriteDeadline(client.WriteDeadline()); err != nil {
-		return ClockProbeResult{}, err
+		return ClockProbeResult{}, errors.Join(ErrLiveBackup, err)
 	}
 	raw := AppendClockProbeRequest(request)
 	if err = writeFull(connection, raw[:]); err != nil {
 		return ClockProbeResult{}, errors.Join(ErrLiveBackup, err)
 	}
 	if err = connection.SetReadDeadline(client.ReadDeadline()); err != nil {
-		return ClockProbeResult{}, err
+		return ClockProbeResult{}, errors.Join(ErrLiveBackup, err)
 	}
 	var magic [8]byte
 	if _, err = io.ReadFull(connection, magic[:]); err != nil {

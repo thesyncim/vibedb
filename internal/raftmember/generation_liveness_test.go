@@ -430,7 +430,15 @@ func TestWALMaintenanceDiscardsCandidateWhenAuthorityMoves(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cluster.drain(leader)
+	// The seal can block before the successor has acknowledged the latest
+	// commit. Deliver pending responses until the transfer proof is current.
+	for range raftmodel.ElectionTick {
+		cluster.drain(leader)
+		if !errors.Is(leader.runtime.CheckLeaderTransferReady(guard), ErrLeaderTransferTargetUnproven) {
+			break
+		}
+		cluster.round()
+	}
 	if err := leader.runtime.TransferLeader(guard); err != nil {
 		t.Fatalf("leader transfer while the seal is blocked: %v", err)
 	}

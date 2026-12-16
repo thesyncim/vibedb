@@ -33,3 +33,32 @@ jobs:
           path: ${{ runner.temp }}/clock-fault-evidence
           if-no-files-found: error
           retention-days: 30
+
+  guest-partition:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+      - name: Boot three Linux voters and partition the leader at the bridge
+        env:
+          VIBEDB_RF3_VM_RUNNER: ${{ runner.temp }}/rf3-vm.sh
+          CGO_ENABLED: '0'
+        run: |
+          install -m 0755 scripts/ci/rf3-vm.sh "$VIBEDB_RF3_VM_RUNNER"
+          "$VIBEDB_RF3_VM_RUNNER" setup
+          go test -c ./internal/raftservice -o "$RUNNER_TEMP/rf3.test"
+          "$RUNNER_TEMP/rf3.test" -test.run='^$' -test.bench='^BenchmarkRF3PeerPartition$' -test.benchtime=1x -test.v | tee "$RUNNER_TEMP/partition.log"
+          grep 'ms/failover' "$RUNNER_TEMP/partition.log"
+          grep -h '^voter .* boot ' "$RUNNER_TEMP"/voter-*/guest.log | awk '{print $4}' | sort -u > "$RUNNER_TEMP/boots"
+          test "$(wc -l < "$RUNNER_TEMP/boots")" -eq 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guest-partition-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/partition.log
+            ${{ runner.temp }}/voter-*/guest.log
+          retention-days: 7

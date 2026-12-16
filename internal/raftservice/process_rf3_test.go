@@ -533,6 +533,11 @@ func startProcessRF3ClusterForRole(
 		}
 	}()
 	for index := 0; index < processVoters; index++ {
+		if os.Getenv("VIBEDB_RF3_VM_RUNNER") != "" {
+			cluster.peerAddresses[index] = fmt.Sprintf("192.0.2.%d:8100", index+2)
+			cluster.nativeAddresses[index] = fmt.Sprintf("192.0.2.%d:8200", index+2)
+			continue
+		}
 		peerListeners[index], err = net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1")})
 		if err != nil {
 			return nil, err
@@ -575,11 +580,19 @@ func startProcessRF3ClusterForRole(
 		if err := os.MkdirAll(filepath.Join(root, fmt.Sprintf("member-%d", member)), 0o700); err != nil {
 			return nil, err
 		}
+		if runner := os.Getenv("VIBEDB_RF3_VM_RUNNER"); runner != "" {
+			vm := exec.Command(runner, "boot", executable)
+			vm.Env = command.Env
+			command = vm
+		}
 		child, err := startRF3Child(member, command, peerListeners[index], nativeListeners[index])
 		if err != nil {
 			return nil, err
 		}
 		cluster.children[index] = child
+		if peerListeners[index] == nil {
+			continue
+		}
 		peerListeners[index].Close()
 		peerListeners[index] = nil
 		nativeListeners[index].Close()
@@ -598,16 +611,19 @@ func startProcessRF3ClusterForRole(
 }
 
 func startRF3Child(member uint64, command *exec.Cmd, peer, native *net.TCPListener) (*processChild, error) {
-	peerFile, err := peer.File()
-	if err != nil {
-		return nil, err
+	if peer != nil {
+		peerFile, err := peer.File()
+		if err != nil {
+			return nil, err
+		}
+		defer peerFile.Close()
+		nativeFile, err := native.File()
+		if err != nil {
+			return nil, err
+		}
+		defer nativeFile.Close()
+		command.ExtraFiles = []*os.File{peerFile, nativeFile}
 	}
-	defer peerFile.Close()
-	nativeFile, err := native.File()
-	if err != nil {
-		return nil, err
-	}
-	defer nativeFile.Close()
 	controlRead, controlWrite, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -619,7 +635,7 @@ func startRF3Child(member uint64, command *exec.Cmd, peer, native *net.TCPListen
 		return nil, err
 	}
 	defer statusWrite.Close()
-	command.ExtraFiles = []*os.File{peerFile, nativeFile, controlRead, statusWrite}
+	command.ExtraFiles = append(command.ExtraFiles, controlRead, statusWrite)
 	diagnostic := newBoundedProcessDiagnostic(64 << 10)
 	command.Stdout = diagnostic
 	command.Stderr = diagnostic
@@ -1401,6 +1417,12 @@ func processOrderedKey(t testing.TB, source string) []byte {
 }
 
 func inheritedProcessListener(descriptor uintptr, name string) (net.Listener, error) {
+	if os.Getenv("VIBEDB_RF3_GUEST") == "1" {
+		if descriptor == processPeerListenerFD {
+			return net.Listen("tcp4", ":8100")
+		}
+		return net.Listen("tcp4", ":8200")
+	}
 	file := os.NewFile(descriptor, name)
 	if file == nil {
 		return nil, errors.New("missing inherited listener")

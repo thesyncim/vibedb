@@ -8,6 +8,9 @@ import (
 	"crypto/sha256"
 	"errors"
 	"net"
+	"os"
+	"os/exec"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -92,6 +95,18 @@ func (l *processPeerLinks) dial(ctx context.Context, address string) (net.Conn, 
 
 func (cluster *processRF3Cluster) partition(t testing.TB, id uint64, blocked bool) {
 	t.Helper()
+	// The VM runner filters forwarded packets outside the guests. No in-process
+	// disconnect or synthetic Raft notification participates in this case.
+	if runner := os.Getenv("VIBEDB_RF3_VM_RUNNER"); runner != "" {
+		action := "heal"
+		if blocked {
+			action = "cut"
+		}
+		if out, err := exec.CommandContext(t.Context(), runner, action, strconv.FormatUint(id, 10)).CombinedOutput(); err != nil {
+			t.Fatalf("VM %s: %v %s", action, err, out)
+		}
+		return
+	}
 	cmd := byte('H')
 	if blocked {
 		cmd = 'P'
