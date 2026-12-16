@@ -64,6 +64,15 @@ func (p *Parser) SessionReadRetainedBytes() (int64, bool) {
 			ok = add(n)
 		}
 	}
+	// The initial block remains live after a whole-clause slice grows.
+	// Arena heads are already charged by readReuseChunkArenaBytes.
+	if buf := p.start; buf != nil {
+		addSlice(detachedSliceBytes(p.columns, buf.columns[:]))
+		addSlice(detachedSliceBytes(p.from, buf.from[:]))
+		addSlice(detachedSliceBytes(p.segScratch, buf.segScratch[:]))
+		addSlice(detachedSliceBytes(p.pending, buf.pending[:]))
+		addSlice(detachedSliceBytes(p.kidStack, buf.kidStack[:]))
+	}
 	addSlice(readReuseSliceBytes(p.columns))
 	addSlice(readReuseSliceBytes(p.from))
 	addSlice(readReuseSliceBytes(p.groupBy))
@@ -74,8 +83,6 @@ func (p *Parser) SessionReadRetainedBytes() (int64, bool) {
 	addSlice(readReuseSliceBytes(p.cols))
 	addSlice(readReuseSliceBytes(p.keyPaths))
 	addSlice(readReuseSliceBytes(p.idxPaths))
-	addSlice(readReuseSliceBytes(p.truncateTables))
-	addSlice(readReuseSliceBytes(p.truncatePositions))
 	addSlice(readReuseSliceBytes(p.cteScratch))
 	addSlice(readReuseSliceBytes(p.cteNameScratch))
 	addSlice(readReuseSliceBytes(p.cteAliasPosScratch))
@@ -113,6 +120,7 @@ func readReuseParserShape(p *Parser) bool {
 	return p.cancel == nil &&
 		p.lx.cancel == nil &&
 		p.lx.cancelErr == nil &&
+		p.commandParserState == nil &&
 		p.nested == nil &&
 		p.window == nil &&
 		p.correlation == nil &&
@@ -125,6 +133,13 @@ func readReuseParserShape(p *Parser) bool {
 		cap(p.activeCTEs.defs) == 0
 }
 
+func detachedSliceBytes[T any](active, initial []T) int64 {
+	if cap(active) > 0 && &active[:1][0] == &initial[0] {
+		return 0
+	}
+	return readReuseSliceBytes(initial)
+}
+
 func readReuseSliceBytes[T any](slice []T) int64 {
 	return readReuseProduct(cap(slice), unsafe.Sizeof(*new(T)))
 }
@@ -133,7 +148,7 @@ func readReuseChunkArenaBytes[T any](arena *chunkArena[T]) int64 {
 	if arena == nil {
 		return 0
 	}
-	total := readReuseProduct(cap(arena.chunks), unsafe.Sizeof([]T{}))
+	total := readReuseAdd(readReuseSliceBytes(arena.head), readReuseSliceBytes(arena.chunks))
 	for _, chunk := range arena.chunks {
 		total = readReuseAdd(total, readReuseProduct(cap(chunk), unsafe.Sizeof(*new(T))))
 	}

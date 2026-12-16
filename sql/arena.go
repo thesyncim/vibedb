@@ -22,34 +22,17 @@ package sql
 // at a time would be strictly worse than filling a chunk. One strategy is
 // therefore enough, and one strategy is one thing to get right.
 
-// defaultFirstChunk is the element count of an arena's first chunk when its
-// owner did not size it. Later chunks double, so the chunk count stays
-// logarithmic in statement size and allocDirty's linear scan over chunks stays
-// trivial.
-//
-// The count is per element rather than derived from a byte budget through
-// unsafe.Sizeof, which is how query's arenas size themselves. This package has
-// six arenas over known element types, so its owner can simply say how many of
-// each a statement needs (see newParser); reaching for unsafe to recompute what
-// the author already knows would add an entry to the repository's audited
-// unsafe inventory to save six numbers.
 const defaultFirstChunk = 8
 
-// A chunkArena hands out sub-slices of T that stay valid as the arena grows.
-// The zero value is ready to use; set first to size the initial chunk.
+// The first chunk has a direct slice header. Ordinary statements use it
+// without allocating or indexing a chunk directory. Later chunks double and
+// stay in the directory for subsequent parses.
 type chunkArena[T any] struct {
-	chunks [][]T
-	at     int // index of the chunk being carved from
-	used   int // elements carved from chunks[at]
-	first  int // elements in the first chunk, or 0 for defaultFirstChunk
-}
-
-// firstChunk is the element count of this arena's first chunk.
-func (a *chunkArena[T]) firstChunk() int {
-	if a.first > 0 {
-		return a.first
-	}
-	return defaultFirstChunk
+	head   []T
+	chunks [][]T // overflow only
+	at     int   // zero for head, otherwise one-based index in chunks
+	used   int
+	first  int // initial capacity when head is not preallocated
 }
 
 // alloc reserves n zeroed elements. Zeroing matters: chunk storage is reused
@@ -68,23 +51,42 @@ func (a *chunkArena[T]) allocDirty(n int) []T {
 	if n <= 0 {
 		return nil
 	}
-	for a.at < len(a.chunks) {
-		chunk := a.chunks[a.at]
-		if a.used+n <= len(chunk) {
-			out := chunk[a.used : a.used+n : a.used+n]
-			a.used += n
-			return out
+	if a.at == 0 && n <= len(a.head)-a.used {
+		start := a.used
+		a.used += n
+		return a.head[start:a.used:a.used]
+	}
+	return a.reserve(n)
+}
+
+func (a *chunkArena[T]) reserve(n int) []T {
+	if a.head == nil {
+		size := a.first
+		if size == 0 {
+			size = defaultFirstChunk
 		}
-		// The tail of this chunk is too small. Skip to the next rather than
-		// growing this one, because growing it would move storage earlier
-		// reservations still point at. The skip is deterministic, so a
-		// repeated parse of the same statement skips identically and the
-		// steady state still allocates nothing.
+		for size < n {
+			size *= 2
+		}
+		a.head = make([]T, size)
+		a.used = n
+		return a.head[:n:n]
+	}
+	if a.at == 0 {
+		a.at, a.used = 1, 0
+	}
+	for a.at <= len(a.chunks) {
+		chunk := a.chunks[a.at-1]
+		if n <= len(chunk)-a.used {
+			start := a.used
+			a.used += n
+			return chunk[start:a.used:a.used]
+		}
 		a.at++
 		a.used = 0
 	}
-	size := a.firstChunk()
-	if len(a.chunks) > 0 {
+	size := len(a.head) * 2
+	if len(a.chunks) != 0 {
 		size = len(a.chunks[len(a.chunks)-1]) * 2
 	}
 	for size < n {
@@ -92,9 +94,8 @@ func (a *chunkArena[T]) allocDirty(n int) []T {
 	}
 	chunk := make([]T, size)
 	a.chunks = append(a.chunks, chunk)
-	a.at = len(a.chunks) - 1
 	a.used = n
-	return chunk[0:n:n]
+	return chunk[:n:n]
 }
 
 // one reserves a single zeroed element and returns a pointer to it.

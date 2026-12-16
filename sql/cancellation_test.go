@@ -14,6 +14,16 @@ func TestParserCancellationIsBoundedAcrossLargeLexicalRuns(t *testing.T) {
 		extraChecks int
 	}{
 		{
+			name:        "unquoted identifier",
+			src:         "SELECT " + strings.Repeat("x", payloadBytes) + " FROM users",
+			extraChecks: 2,
+		},
+		{
+			name:        "whitespace",
+			src:         "SELECT" + strings.Repeat(" ", payloadBytes) + "id FROM users",
+			extraChecks: 2,
+		},
+		{
 			name: "block comment",
 			src:  "SELECT * FROM users /*" + strings.Repeat("x", payloadBytes) + "*/",
 			// One token checkpoint follows admission; the next callback is the

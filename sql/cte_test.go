@@ -329,10 +329,10 @@ func TestCTEAbsentLeavesNoFrontendState(t *testing.T) {
 		t.Fatal(err)
 	}
 	if stmt.With != nil || parser.with.CTEs != nil || parser.activeCTEs.defs != nil ||
-		len(parser.ctes.chunks) != 0 || len(parser.names.chunks) != 0 || len(parser.ints.chunks) != 0 ||
+		len(parser.ctes.head) != 0 || len(parser.names.head) != 0 || len(parser.ints.head) != 0 ||
 		parser.nested != nil {
 		t.Fatalf("plain SELECT initialized CTE state: with=%+v scope=%+v arenas=%d/%d/%d nested=%v",
-			stmt.With, parser.activeCTEs, len(parser.ctes.chunks), len(parser.names.chunks), len(parser.ints.chunks), parser.nested != nil)
+			stmt.With, parser.activeCTEs, len(parser.ctes.head), len(parser.names.head), len(parser.ints.head), parser.nested != nil)
 	}
 }
 

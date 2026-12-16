@@ -190,6 +190,11 @@ func KindOf(src string) Kind {
 // syntax parser.
 func (p *Parser) parseAnyStatement(dst *Statement) error {
 	switch {
+	case p.atKeyword(kwSelect), p.atKeyword(kwWith), p.atKeyword(kwValues), p.atKeyword(kwTable), p.tok.kind == tokLParen:
+		dst.Kind, dst.Select = KindSelect, &p.sel
+		p.out = &p.sel
+		*p.out = SelectStmt{}
+		return p.parseStatement()
 	case p.atKeyword(kwExplain):
 		p.advance()
 		analyze := p.atKeyword(kwAnalyze)
@@ -222,46 +227,55 @@ func (p *Parser) parseAnyStatement(dst *Statement) error {
 		dst.Kind, dst.Merge = KindMerge, &p.merge
 		return p.parseMerge()
 	case p.atKeyword(kwCreate):
+		p.initCommand()
 		return p.parseCreate(dst)
 	case tokenTextEqual(p.tok, "ALTER"):
+		p.initCommand()
 		return p.parseAlter(dst)
 	case p.atKeyword(kwDrop):
+		p.initCommand()
 		return p.parseDrop(dst)
 	case p.atKeyword(kwTruncate):
+		p.initCommand()
 		dst.Kind, dst.Truncate = KindTruncate, &p.truncate
 		return p.parseTruncate()
 	case p.atKeyword(kwSavepoint):
+		p.initCommand()
 		dst.Kind, dst.Savepoint = KindSavepoint, &p.savepoint
 		return p.parseSavepoint()
 	case p.atKeyword(kwRelease):
+		p.initCommand()
 		dst.Kind, dst.ReleaseSavepoint = KindReleaseSavepoint, &p.releaseSavepoint
 		return p.parseReleaseSavepoint()
 	case p.atKeyword(kwRollback):
+		p.initCommand()
 		dst.Kind, dst.RollbackToSavepoint = KindRollbackToSavepoint, &p.rollbackTo
 		return p.parseRollbackToSavepoint()
 	case tokenTextEqual(p.tok, "REFRESH"):
+		p.initCommand()
 		dst.Kind, dst.RefreshMaterializedView = KindRefreshMaterializedView, &p.refreshMatView
 		return p.parseRefreshMaterializedView()
 	case p.atKeyword(kwAnalyze) || tokenTextEqual(p.tok, "ANALYSE"):
+		p.initCommand()
 		dst.Kind, dst.AnalyzeStmt = KindAnalyze, &p.analyze
 		return p.parseAnalyze()
 	case tokenTextEqual(p.tok, "GRANT"):
+		p.initCommand()
 		dst.Kind, dst.Grant = KindGrant, &p.grant
 		return p.parseGrant()
 	case tokenTextEqual(p.tok, "REVOKE"):
+		p.initCommand()
 		dst.Kind, dst.Revoke = KindRevoke, &p.revoke
 		return p.parseRevoke()
 	case p.atKeyword(kwSet):
+		p.initCommand()
 		return p.parseSet(dst)
 	case tokenTextEqual(p.tok, "RESET"):
+		p.initCommand()
 		return p.parseReset(dst)
 	case tokenTextEqual(p.tok, "COMMENT"):
+		p.initCommand()
 		return p.parseComment(dst)
-	case p.atKeyword(kwValues), p.atKeyword(kwTable):
-		dst.Kind, dst.Select = KindSelect, &p.sel
-		p.out = &p.sel
-		*p.out = SelectStmt{}
-		return p.parseStatement()
 	}
 	if reason, unsupported := unsupportedStatementReason(p.tok); unsupported {
 		return p.featureNotSupportedHere(reason)

@@ -68,7 +68,13 @@ func (lx *lexer) next() token {
 		return lx.canceledToken()
 	}
 	for {
-		if !lx.skipSpace() {
+		if lx.cancel == nil {
+			i := lx.pos
+			for i < len(lx.src) && byteClass[lx.src[i]] == spaceByte {
+				i++
+			}
+			lx.pos = i
+		} else if !lx.skipSpace() {
 			return lx.canceledToken()
 		}
 		if lx.pos >= len(lx.src) {
@@ -248,12 +254,10 @@ func (lx *lexer) skipSpace() bool {
 		if lx.cancelAtByte() {
 			return false
 		}
-		switch lx.src[lx.pos] {
-		case ' ', '\t', '\n', '\r', '\v', '\f':
-			lx.pos++
-		default:
-			return true
+		if byteClass[lx.src[lx.pos]] != spaceByte {
+			break
 		}
+		lx.pos++
 	}
 	return true
 }
@@ -374,11 +378,19 @@ func (lx *lexer) accept(c byte) bool {
 
 func (lx *lexer) lexIdent() token {
 	start := lx.pos
-	for lx.pos < len(lx.src) && isIdentPart(lx.src[lx.pos]) {
-		if lx.cancelAtByte() {
-			return lx.canceledToken()
+	if lx.cancel == nil {
+		i := start + 1
+		for i < len(lx.src) && isIdentPart(lx.src[i]) {
+			i++
 		}
-		lx.pos++
+		lx.pos = i
+	} else {
+		for lx.pos < len(lx.src) && isIdentPart(lx.src[lx.pos]) {
+			if lx.cancelAtByte() {
+				return lx.canceledToken()
+			}
+			lx.pos++
+		}
 	}
 	text := lx.src[start:lx.pos]
 	return token{kind: tokIdent, kw: keywordOf(text), text: text, pos: start}
@@ -487,18 +499,30 @@ func errfToken(pos int, format string, args ...any) token {
 	return token{kind: tokError, text: fmt.Sprintf(format, args...), pos: pos}
 }
 
-// isIdentStart accepts ASCII letters, '_', and every byte above ASCII.
-//
-// Admitting the high bytes is deliberate. An identifier here is a JSON object
-// key, and JSON keys are arbitrary UTF-8; requiring `"café"` to be quoted only
-// because of its accent would make the common case of non-English data uglier
-// than the SQL it replaces. Parser admission has already validated the whole
-// statement as UTF-8, so treating every byte of a multibyte rune as an
-// identifier byte cannot admit a malformed string into the AST.
-func isIdentStart(c byte) bool {
-	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80
-}
+const (
+	spaceByte = 1 << iota
+	identStartByte
+	identPartByte
+)
 
-func isIdentPart(c byte) bool { return isIdentStart(c) || isDigit(c) }
+// Admission validates UTF-8 before lexing. All bytes of a multibyte rune
+// therefore belong to the same unquoted identifier.
+var byteClass = func() [256]byte {
+	var table [256]byte
+	for i := range table {
+		c := byte(i)
+		switch {
+		case c == ' ' || c >= '\t' && c <= '\r':
+			table[i] = spaceByte
+		case c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= 0x80:
+			table[i] = identStartByte | identPartByte
+		case isDigit(c):
+			table[i] = identPartByte
+		}
+	}
+	return table
+}()
 
-func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+func isIdentStart(c byte) bool { return byteClass[c]&identStartByte != 0 }
+func isIdentPart(c byte) bool  { return byteClass[c]&identPartByte != 0 }
+func isDigit(c byte) bool      { return c >= '0' && c <= '9' }
