@@ -53,6 +53,7 @@ EOF
     for mod in virtio_net virtio_blk ext4; do
       modprobe -S "${kernel#/boot/vmlinuz-}" --show-depends "$mod" >>modules
     done
+    touch root/load
     awk '$1=="insmod" && !seen[$2]++ {print $2}' modules | while read -r path; do
       name=$(basename "$path" | sed 's/\.ko.*/.ko/')
       case "$path" in
