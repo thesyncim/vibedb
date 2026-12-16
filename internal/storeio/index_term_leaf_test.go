@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -16,6 +18,37 @@ type indexTermLeafFixture struct {
 }
 
 var indexTermLeafTestSink uint64
+
+func TestIndexTermLeafBuilderReuse(t *testing.T) {
+	assertPointerFree(t, reflect.TypeFor[indexTermLeafDerivedPosting]())
+	fixture := makeIndexTermLeafFixture(t, 48, 1)
+	id := indexTermLeafTestStoreID()
+	want, err := AppendIndexTermLeaf(nil, id, fixture.terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var builder IndexTermLeafBuilder
+	dst, err := builder.Append(nil, id, fixture.terms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := fixture.terms[len(fixture.terms)-1].Key
+	fixture.terms[len(fixture.terms)-1].Key.RouteHash++
+	if _, err := builder.Append(dst[:0], id, fixture.terms); err == nil {
+		t.Fatal("builder accepted a bad route hash")
+	}
+	fixture.terms[len(fixture.terms)-1].Key = bad
+	runtime.GC()
+	runtime.GC()
+	if got := testing.AllocsPerRun(25, func() {
+		dst, err = builder.Append(dst[:0], id, fixture.terms)
+		if err != nil || !bytes.Equal(dst, want) {
+			t.Fatalf("reused builder produced different bytes, error %v", err)
+		}
+	}); got != 0 {
+		t.Fatalf("reused builder allocated %g times per leaf", got)
+	}
+}
 
 func TestIndexTermLeafExactRangeAndAdaptivePostings(t *testing.T) {
 	fixture := makeIndexTermLeafFixture(t, 48, 1)

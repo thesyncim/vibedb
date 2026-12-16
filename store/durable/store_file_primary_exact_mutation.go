@@ -235,6 +235,18 @@ func (c *Table) installPrimaryExactResidentLocked(
 		old := c.primaryEpoch
 		c.primaryEpoch = prepared.epoch
 		if old != nil {
+			// A singleton replaced outright cannot be carried into the new
+			// epoch. Retain its private image for the old epoch's next use.
+			// A carried image, a split or a multi-index build can still
+			// share bytes, so leave ownership with the immutable leaves.
+			if len(old.exact) == 1 && len(prepared.epoch.exact) == 1 &&
+				len(old.exact[0].leaves) == 1 && len(prepared.epoch.exact[0].leaves) == 1 {
+				prev := old.exact[0].leaves[0].encoded
+				next := prepared.epoch.exact[0].leaves[0].encoded
+				if len(prev) != 0 && len(next) != 0 && &prev[0] != &next[0] {
+					old.spareLeaf = prev[:0]
+				}
+			}
 			// The generation-keyed pending list: a Snapshot pinned below
 			// prepared.gen still resolves through the old epoch; it recycles
 			// once the reclaim floor passes (invariant 6).
@@ -1515,7 +1527,12 @@ func (c *Table) stagePrimaryExactPagesLocked(
 		}
 	}
 
-	rootEntries := make([]storeio.PrimaryExactRootEntry, len(exact))
+	var localRoots [8]storeio.PrimaryExactRootEntry
+	rootEntries := localRoots[:0]
+	if len(exact) > cap(rootEntries) {
+		rootEntries = make([]storeio.PrimaryExactRootEntry, len(exact))
+	}
+	rootEntries = rootEntries[:len(exact)]
 	stagedScratch := make([]primaryExactStagedLeaf, 0, 16)
 	for indexID := range exact {
 		resident := &exact[indexID]
@@ -1564,18 +1581,30 @@ func (c *Table) stagePrimaryExactPagesLocked(
 // remain immutable and may be shared; leaf refs and catalog slices must not be
 // shared because staging replaces them before publication can still fail.
 func clonePrimaryExactResidentsForStaging(
-	src []primaryExactResident,
+	dst, src []primaryExactResident,
 ) []primaryExactResident {
-	out := make([]primaryExactResident, len(src))
+	out := slices.Grow(dst[:0], len(src))[:len(src)]
 	for indexID := range src {
-		out[indexID].leaves = append(
-			out[indexID].leaves, src[indexID].leaves...,
-		)
-		out[indexID].catalog = append(
-			out[indexID].catalog, src[indexID].catalog...,
-		)
+		resident := &out[indexID]
+		resident.leaves = append(resident.leaves[:0], src[indexID].leaves...)
+		resident.catalog = append(resident.catalog[:0], src[indexID].catalog...)
 	}
 	return out
+}
+
+// Keep the small checkpoint workspace, but never pin borrowed images, live
+// lookup closures or an unbounded copy of a large resident routing table.
+func (c *Table) releaseQuietExactScratch(work []primaryExactResident) {
+	for i := range work {
+		if cap(work[i].leaves) > 16 {
+			work[i] = primaryExactResident{}
+			continue
+		}
+		clear(work[i].leaves)
+		work[i].leaves = work[i].leaves[:0]
+		work[i].catalog = work[i].catalog[:0]
+	}
+	c.quietExactScratch = work[:0]
 }
 
 // installPrimaryExactDurableMetadata copies page identities from a successfully

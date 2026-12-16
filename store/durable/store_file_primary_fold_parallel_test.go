@@ -575,7 +575,7 @@ func TestFilePrimaryNativeFoldPrecomputeMatchesSerial(t *testing.T) {
 	pending := &collection.primaryPendingParents[pendingIndex]
 	worker := &collection.primaryNativeFoldContexts[0]
 	collection.preparePrimaryNativeFold(
-		worker, pending, base, state, state.root.Generation,
+		worker, pending, base, state.root.Generation,
 	)
 	if worker.err != nil || !worker.native || !worker.inspected ||
 		!worker.allPuts || !worker.sourceSafe {
@@ -650,7 +650,7 @@ func TestFilePrimaryNativeFoldPrecomputeMatchesSerial(t *testing.T) {
 	}
 	pending = &collection.primaryPendingParents[pendingIndex]
 	collection.preparePrimaryNativeFold(
-		worker, pending, base, state, state.root.Generation,
+		worker, pending, base, state.root.Generation,
 	)
 	if worker.err != nil || worker.native || !worker.inspected ||
 		worker.allPuts || worker.sourceSafe {

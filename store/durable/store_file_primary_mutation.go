@@ -2454,7 +2454,7 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 					waveWidth, len(c.primaryPendingParents)-index,
 				)
 				c.preparePrimaryNativeFoldWave(
-					index, waveCount, base, visible, generation,
+					index, waveCount, base, generation,
 				)
 			}
 			pending := &c.primaryPendingParents[index]
@@ -2467,7 +2467,7 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 					// transient parallel cache pin cannot select a different extent
 					// or force the expensive full planner nondeterministically.
 					c.preparePrimaryNativeFold(
-						prepared, pending, base, visible, generation,
+						prepared, pending, base, generation,
 					)
 				}
 				if prepared.err != nil {
@@ -3183,7 +3183,8 @@ stageCheckpointExactAndState:
 			// Staging assigns fresh root/catalog identities. Keep those writes
 			// off the installed epoch until the transaction publishes: a later
 			// free-log or state-root failure must leave retry metadata intact.
-			quietExact = clonePrimaryExactResidentsForStaging(staged)
+			quietExact = clonePrimaryExactResidentsForStaging(c.quietExactScratch, staged)
+			defer c.releaseQuietExactScratch(quietExact)
 			staged = quietExact
 		}
 		exactRoot, err = c.stagePrimaryExactPagesLocked(
@@ -3690,10 +3691,7 @@ func (c *Table) stagePrimaryState(
 	if c.journalID != ([16]byte{}) {
 		root.JournalID = c.journalID
 	}
-	return &fileStoreState{
-		root: root, fileEnd: tx.FileEnd(),
-		freeHead: freeHead,
-	}, *inlineFree, nil
+	return c.nextFileState(root, tx.FileEnd(), freeHead), *inlineFree, nil
 }
 
 func (c *Table) publishStagedPrimaryMutation(

@@ -8,8 +8,6 @@ import (
 )
 
 type packPendingLeaf struct {
-	leaf      *primaryExactLeaf
-	encoded   []byte
 	firstKey  []byte
 	firstTile uint32
 	piece     bool
@@ -32,28 +30,15 @@ type primaryExactPackBuilder struct {
 
 func newPrimaryExactPackBuilder(
 	sink storeio.PrimaryGraphBuildSink, pageSize, maxPageSize, indexID uint32,
-	reuse *storeio.PrimaryExactPackEncoder,
-	wire []byte,
 ) (*primaryExactPackBuilder, error) {
 	maxLeaf := storeio.IndexTermLeafPackCutBudget(maxPageSize)
 	if sink == nil || pageSize == 0 || maxPageSize < pageSize || maxLeaf < 1 {
 		return nil, storeio.ErrInvalidWrite
 	}
-	if cap(wire) < storeio.PrimaryExactPackMaxPayloadBytes {
-		wire = make([]byte, 0, storeio.PrimaryExactPackMaxPayloadBytes)
-	} else {
-		wire = wire[:0]
-	}
 	builder := &primaryExactPackBuilder{
 		sink: sink, pageSize: pageSize, maxPageSize: maxPageSize, indexID: indexID,
-		wire: wire,
-	}
-	if reuse != nil {
-		builder.encoder = reuse
-	} else {
-		// The encoder contains the compressor table. A resident writer
-		// already owns that table and should never allocate a second one.
-		builder.encoder = new(storeio.PrimaryExactPackEncoder)
+		wire:    make([]byte, 0, storeio.PrimaryExactPackMaxPayloadBytes),
+		encoder: new(storeio.PrimaryExactPackEncoder),
 	}
 	if err := builder.encoder.Prepare(storeio.PrimaryExactPackMaxMembers, maxLeaf); err != nil {
 		return nil, err
@@ -61,21 +46,8 @@ func newPrimaryExactPackBuilder(
 	return builder, nil
 }
 
-func (b *primaryExactPackBuilder) AddLeaf(leaf *primaryExactLeaf) error {
-	if b == nil || leaf == nil {
-		return storeio.ErrInvalidWrite
-	}
-	return b.add(leaf, leaf.encoded, leaf.firstKey, leaf.firstTile, leaf.piece, leaf.runCut)
-}
-
 func (b *primaryExactPackBuilder) AddEncoded(
 	encoded, firstKey []byte, firstTile uint32, piece, runCut bool,
-) error {
-	return b.add(nil, encoded, firstKey, firstTile, piece, runCut)
-}
-
-func (b *primaryExactPackBuilder) add(
-	leaf *primaryExactLeaf, encoded, firstKey []byte, firstTile uint32, piece, runCut bool,
 ) error {
 	if b == nil || len(encoded) == 0 || len(firstKey) == 0 {
 		return storeio.ErrInvalidWrite
@@ -91,13 +63,8 @@ func (b *primaryExactPackBuilder) add(
 			return err
 		}
 	}
-	key := firstKey
-	if leaf == nil {
-		key = append([]byte(nil), firstKey...)
-	}
 	b.pending = append(b.pending, packPendingLeaf{
-		leaf: leaf, encoded: encoded,
-		firstKey:  key,
+		firstKey:  append([]byte(nil), firstKey...),
 		firstTile: firstTile, piece: piece, runCut: runCut,
 	})
 	return nil
@@ -110,49 +77,16 @@ func (b *primaryExactPackBuilder) Finish() error {
 	return b.flush()
 }
 
-func (b *primaryExactPackBuilder) appendStagedTo(dst []primaryExactStagedLeaf) []primaryExactStagedLeaf {
-	if b == nil || len(b.staged) == 0 {
-		return dst
-	}
-	dst = append(dst, b.staged...)
-	b.staged = b.staged[:0]
-	return dst
-}
-
 func (b *primaryExactPackBuilder) flush() error {
 	if len(b.pending) == 0 {
 		return nil
 	}
-	b.wire = slices.Grow(b.wire[:0], storeio.PrimaryExactPackMaxPayloadBytes)
-	wire, err := b.encoder.Encode(b.wire[:0], int(b.pageSize))
+	ref, err := b.writePack()
 	if err != nil {
 		return err
 	}
-	b.wire = wire
-	extent, ok := primaryExactPackExtent(len(wire), b.pageSize, b.maxPageSize)
-	if !ok {
-		return fmt.Errorf("%w: exact pack extent", storeio.ErrPrimaryExactIndexCorrupt)
-	}
-	page, err := b.sink.AllocatePage(storeio.PagePrimaryExactPack, extent, 0)
-	if err != nil {
-		return err
-	}
-	if _, err := storeio.EncodePrimaryExactPackPage(
-		page.Bytes(), b.sink.StoreIdentity(), b.sink.BuildGeneration(),
-		page.Ref().LogicalID, wire,
-	); err != nil {
-		return err
-	}
-	if err := page.Stage(); err != nil {
-		return err
-	}
-	ref := page.Ref()
 	for i := range b.pending {
 		member := uint16(i)
-		if b.pending[i].leaf != nil {
-			b.pending[i].leaf.ref = ref
-			b.pending[i].leaf.member = member
-		}
 		b.staged = append(b.staged, primaryExactStagedLeaf{
 			ref: ref, member: member, firstKey: b.pending[i].firstKey,
 			firstTile: b.pending[i].firstTile, piece: b.pending[i].piece,
@@ -182,9 +116,52 @@ func drainExactPackStaged(
 	return nil
 }
 
-// stagePackedExactLeaves persists dirty leaves as dense per-index packs and
-// carries already-durable members unchanged. Catalog order stays term order;
-// pack member order is the dirty-leaf encounter order and need not match.
+// stageExactPage keeps transaction pages as values. The general graph sink
+// returns an interface, which would allocate a page wrapper on every stage.
+func stageExactPage(
+	sink storeio.PrimaryGraphBuildSink, kind storeio.PageKind, extent uint32,
+	fill func([]byte, uint64) ([]byte, error),
+) (storeio.PageRef, error) {
+	if tx, ok := sink.(*storeio.WriteTransaction); ok {
+		page, err := tx.Allocate(kind, extent, 0)
+		if err != nil {
+			return storeio.PageRef{}, err
+		}
+		if _, err := fill(page.Bytes(), page.Ref().LogicalID); err != nil {
+			return storeio.PageRef{}, err
+		}
+		return page.Ref(), page.Stage()
+	}
+	page, err := sink.AllocatePage(kind, extent, 0)
+	if err != nil {
+		return storeio.PageRef{}, err
+	}
+	if _, err := fill(page.Bytes(), page.Ref().LogicalID); err != nil {
+		return storeio.PageRef{}, err
+	}
+	return page.Ref(), page.Stage()
+}
+
+func (b *primaryExactPackBuilder) writePack() (storeio.PageRef, error) {
+	wire, err := b.encoder.Encode(b.wire[:0], int(b.pageSize))
+	if err != nil {
+		return storeio.PageRef{}, err
+	}
+	extent, ok := primaryExactPackExtent(len(wire), b.pageSize, b.maxPageSize)
+	if !ok {
+		return storeio.PageRef{}, fmt.Errorf("%w: exact pack extent", storeio.ErrPrimaryExactIndexCorrupt)
+	}
+	return stageExactPage(b.sink, storeio.PagePrimaryExactPack, extent,
+		func(dst []byte, logicalID uint64) ([]byte, error) {
+			return storeio.EncodePrimaryExactPackPage(
+				dst, b.sink.StoreIdentity(), b.sink.BuildGeneration(), logicalID, wire,
+			)
+		})
+}
+
+// stagePackedExactLeaves preserves catalog order, including carried leaves
+// between dirty members of the same pack. The resident slice itself acts as
+// the pending list. Only a successful stage can assign new pack references.
 func stagePackedExactLeaves(
 	sink storeio.PrimaryGraphBuildSink,
 	pageSize, maxPageSize, indexID uint32,
@@ -193,34 +170,79 @@ func stagePackedExactLeaves(
 	reuse *storeio.PrimaryExactPackEncoder,
 	wire *[]byte,
 ) ([]primaryExactStagedLeaf, error) {
-	// A non-indexed column update can carry every member. Leave both
-	// compression scratch buffers untouched until the first dirty leaf.
-	var pack *primaryExactPackBuilder
-	for at := range leaves {
-		if leaves[at].ref != (storeio.PageRef{}) {
-			continue
-		}
-		if pack == nil {
-			var reuseWire []byte
-			if wire != nil {
-				reuseWire = *wire
-			}
-			var err error
-			pack, err = newPrimaryExactPackBuilder(sink, pageSize, maxPageSize, indexID, reuse, reuseWire)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if err := pack.AddLeaf(&leaves[at]); err != nil {
-			return nil, err
+	count, size := 0, 0
+	limit := storeio.IndexTermLeafPackCutBudget(maxPageSize)
+	for i := range leaves {
+		if leaves[i].ref == (storeio.PageRef{}) {
+			count++
+			size = min(limit, size+len(leaves[i].encoded))
 		}
 	}
-	if pack != nil {
-		if err := pack.Finish(); err != nil {
+	if count != 0 {
+		if sink == nil || pageSize == 0 || maxPageSize < pageSize || limit < 1 {
+			return nil, storeio.ErrInvalidWrite
+		}
+		if reuse == nil {
+			reuse = new(storeio.PrimaryExactPackEncoder)
+		}
+		// Round up to absorb small changes in the next fold. Both bounds
+		// cover the entire dirty set or the format ceiling, whichever is less.
+		members := min(storeio.PrimaryExactPackMaxMembers, max(count, 8))
+		size = min(limit, (size+4095)&^4095)
+		if err := reuse.Prepare(members, size); err != nil {
 			return nil, err
 		}
+		pack := primaryExactPackBuilder{sink: sink, pageSize: pageSize, maxPageSize: maxPageSize, encoder: reuse}
+		if wire != nil {
+			pack.wire = *wire
+		}
+		need := min(storeio.PrimaryExactPackMaxPayloadBytes,
+			storeio.PrimaryExactPackHeaderBytes+members*storeio.PrimaryExactPackMemberBytes+size)
+		pack.wire = slices.Grow(pack.wire[:0], need)
 		if wire != nil {
 			*wire = pack.wire
+		}
+		start := -1
+		flush := func(end int) error {
+			ref, err := pack.writePack()
+			if err != nil {
+				return err
+			}
+			var ordinal uint16
+			for i := start; i < end; i++ {
+				if leaves[i].ref == (storeio.PageRef{}) {
+					leaves[i].ref, leaves[i].member = ref, ordinal
+					ordinal++
+				}
+			}
+			reuse.Reset()
+			return nil
+		}
+		for i := range leaves {
+			leaf := &leaves[i]
+			if leaf.ref != (storeio.PageRef{}) {
+				continue
+			}
+			if len(leaf.firstKey) == 0 || len(leaf.encoded) == 0 {
+				return nil, storeio.ErrInvalidWrite
+			}
+			if err := reuse.Append(indexID, leaf.encoded); err != nil {
+				if start < 0 {
+					return nil, err
+				}
+				if err := flush(i); err != nil {
+					return nil, err
+				}
+				if err := reuse.Append(indexID, leaf.encoded); err != nil {
+					return nil, err
+				}
+				start = i
+			} else if start < 0 {
+				start = i
+			}
+		}
+		if err := flush(len(leaves)); err != nil {
+			return nil, err
 		}
 	}
 	if cap(staged) < len(leaves) {

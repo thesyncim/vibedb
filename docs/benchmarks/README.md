@@ -102,8 +102,19 @@ measures its change from the empty table. `stack-scan-B` is the runtime's
 estimate of stack bytes scanned at the last GC. All three are process totals.
 `file-B/row` sums file lengths after a clean close, including indexes, catalog
 and journal. Repeated values compress well. Test your own data before sizing
-a deployment. `mallocs/update` shows fractional allocations that `allocs/op`
-rounds down. Run `go test . -run '^TestDurablePointCommit'` to check a
+a deployment.
+
+Use a fixed update count to include occasional checkpoint work. For example,
+the following command changes an indexed value on each commit.
+
+```sh
+GOEXPERIMENT=simd go test . -run '^$' -bench '^BenchmarkNativeSQLRows$/^file$/^mutate$/^16384$/^update$' -cpu=1 -count=1 -benchmem -benchtime=8192x
+```
+
+`total-mallocs` and `total-alloc-B` count heap allocations and allocated bytes
+across the update loop after one warm-up write. `mallocs/update` shows the
+fractional average that `allocs/op` rounds down. These counters cover the whole
+Go process. Run `go test . -run '^TestDurablePointCommit'` to check a
 warmed block of 32 synchronous replacements and journal replay after process
 exit. Setup, scratch growth, checkpoints and queries that need a full snapshot
 can allocate. The write buffer reserves address space on demand and releases

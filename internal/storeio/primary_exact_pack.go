@@ -55,7 +55,11 @@ func (e *PrimaryExactPackEncoder) Prepare(memberCapacity, leafCapacity int) erro
 	}
 	e.members = slices.Grow(e.members[:0], memberCapacity)
 	e.leaves = slices.Grow(e.leaves[:0], leafCapacity)
-	maxBody := PrimaryExactPackMaxPayloadBytes - PrimaryExactPackHeaderBytes
+	// Even a full directory cannot consume more than the configured
+	// member count and the combined leaf budget. Small folds should not
+	// retain two maximum-sized frames.
+	maxBody := min(PrimaryExactPackMaxPayloadBytes-PrimaryExactPackHeaderBytes,
+		memberCapacity*PrimaryExactPackMemberBytes+leafCapacity)
 	e.frame = slices.Grow(e.frame[:0], maxBody)
 	e.compressed = slices.Grow(e.compressed[:0], lz4.CompressBlockBound(maxBody))
 	e.memberCap, e.leafCap = memberCapacity, leafCapacity

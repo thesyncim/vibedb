@@ -170,7 +170,7 @@ func CutIndexTermLeaves(
 	budget int,
 	emit func(leaf []IndexTermLeafTerm, piece bool) error,
 ) error {
-	var pieceBuf [1]IndexTermLeafTerm
+	var pieceBuf *[1]IndexTermLeafTerm
 	start := -1
 	termCount, termBytes := 0, 0
 	flush := func(end int) error {
@@ -193,8 +193,11 @@ func CutIndexTermLeaves(
 			if err := flush(i); err != nil {
 				return err
 			}
+			if pieceBuf == nil {
+				pieceBuf = new([1]IndexTermLeafTerm)
+			}
 			if err := cutGiantIndexTerm(
-				term, budget, &pieceBuf, emit,
+				term, budget, pieceBuf, emit,
 			); err != nil {
 				return err
 			}

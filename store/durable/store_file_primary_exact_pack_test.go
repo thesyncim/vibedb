@@ -69,9 +69,13 @@ func TestStagePackedExactLeavesPacksNonadjacentDirty(t *testing.T) {
 		},
 		{encoded: bytes.Repeat([]byte("leaf-c/"), 40), firstKey: []byte("c")},
 	}
+	var wire []byte
 	staged, err := stagePackedExactLeaves(
-		sink, 4096, 64<<10, 1, leaves, nil, nil, nil,
+		sink, 4096, 64<<10, 1, leaves, nil, nil, &wire,
 	)
+	if cap(wire) > 8192 {
+		t.Fatalf("small fold retained %d wire bytes", cap(wire))
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,5 +135,32 @@ func TestStagePackedExactLeavesAllCarriedWritesNothing(t *testing.T) {
 	}
 	if len(staged) != 2 || staged[0].ref != ref || staged[1].member != 1 {
 		t.Fatalf("carried catalog = %+v", staged)
+	}
+}
+
+func TestStagePackedExactLeavesCrossesPackBoundary(t *testing.T) {
+	sink := &recordingExactPackSink{storeID: [16]byte{1}, gen: 4, offset: 64 << 10, nextID: storeio.PrimaryFirstDynamicLogicalID}
+	carried := storeio.PageRef{Offset: 8 << 20, LogicalID: 9, Generation: 3, Length: 4096, Kind: storeio.PagePrimaryExactPack}
+	var leaves []primaryExactLeaf
+	for i := range 6 {
+		leaf := primaryExactLeaf{firstKey: []byte{byte('a' + i)}, encoded: bytes.Repeat([]byte{byte(i)}, 31<<10)}
+		if i == 1 || i == 3 {
+			leaf.ref = carried
+			leaf.member = uint16(i)
+		}
+		leaves = append(leaves, leaf)
+	}
+	staged, err := stagePackedExactLeaves(sink, 4096, 64<<10, 1, leaves, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sink.packs != 2 || len(staged) != len(leaves) || staged[0].ref == staged[4].ref {
+		t.Fatalf("expected two new packs, got %d", sink.packs)
+	}
+	for i, ref := range []storeio.PageRef{staged[0].ref, carried, staged[0].ref, carried, staged[4].ref, staged[4].ref} {
+		want := []uint16{0, 1, 1, 3, 0, 1}[i]
+		if staged[i].ref != ref || staged[i].member != want || !bytes.Equal(staged[i].firstKey, leaves[i].firstKey) {
+			t.Fatalf("wrong leaf %d, got %+v", i, staged[i])
+		}
 	}
 }

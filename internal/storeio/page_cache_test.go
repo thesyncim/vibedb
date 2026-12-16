@@ -1332,8 +1332,8 @@ func TestPageCachePacksMetadataAndVariableExtentByQuantum(t *testing.T) {
 	}
 }
 
-func TestPageCacheFrameControlIsPointerFree(t *testing.T) {
-	frameType := reflect.TypeFor[pageCacheFrame]()
+func assertPointerFree(t *testing.T, typ reflect.Type) {
+	t.Helper()
 	var visit func(reflect.Type) bool
 	visit = func(typ reflect.Type) bool {
 		switch typ.Kind() {
@@ -1353,9 +1353,14 @@ func TestPageCacheFrameControlIsPointerFree(t *testing.T) {
 			return true
 		}
 	}
-	if !visit(frameType) {
-		t.Fatalf("pageCacheFrame contains GC-visible pointer-bearing state: %v", frameType)
+	if !visit(typ) {
+		t.Fatalf("%v contains GC-visible pointer-bearing state", typ)
 	}
+}
+
+func TestPageCacheFrameControlIsPointerFree(t *testing.T) {
+	frameType := reflect.TypeFor[pageCacheFrame]()
+	assertPointerFree(t, frameType)
 	// Two lines: the lock-free pin discipline needs epoch plus a full-key
 	// shadow (40 bytes) that no single-line layout can absorb beside the
 	// 32-byte key. The first line carries the entire fast path
@@ -1364,14 +1369,9 @@ func TestPageCacheFrameControlIsPointerFree(t *testing.T) {
 	if frameType.Size() > 128 {
 		t.Fatalf("pageCacheFrame is %d bytes, want at most two cache lines", frameType.Size())
 	}
-	loadType := reflect.TypeFor[pageCacheRingLoad]()
-	if !visit(loadType) {
-		t.Fatalf("pageCacheRingLoad contains GC-visible pointer-bearing state: %v", loadType)
-	}
+	assertPointerFree(t, reflect.TypeFor[pageCacheRingLoad]())
 	linkType := reflect.TypeFor[pageCacheBlockLink]()
-	if !visit(linkType) {
-		t.Fatalf("pageCacheBlockLink contains GC-visible pointer-bearing state: %v", linkType)
-	}
+	assertPointerFree(t, linkType)
 	if linkType.Size() != 12 {
 		t.Fatalf("pageCacheBlockLink is %d bytes, want 12", linkType.Size())
 	}

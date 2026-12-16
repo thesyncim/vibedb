@@ -1611,7 +1611,12 @@ func stagePrimaryExactCatalog(
 	staged []primaryExactStagedLeaf,
 	pages []storeio.PageRef,
 ) (storeio.PageRef, []storeio.PageRef, error) {
-	entries := make([]storeio.PrimaryExactCatalogEntry, len(staged))
+	var local [8]storeio.PrimaryExactCatalogEntry
+	entries := local[:0]
+	if len(staged) > cap(entries) {
+		entries = make([]storeio.PrimaryExactCatalogEntry, len(staged))
+	}
+	entries = entries[:len(staged)]
 	budget := int(maxPageSize) - storeio.PageHeaderSize - storeio.PageTrailerSize
 	entryBytes := 0
 	for i := range staged {
@@ -1643,17 +1648,7 @@ func stagePrimaryExactCatalog(
 		if !ok {
 			return storeio.PageRef{}, storeio.ErrPrimaryExactIndexCorrupt
 		}
-		page, err := sink.AllocatePage(storeio.PagePrimaryExactCatalog, extent, 0)
-		if err != nil {
-			return storeio.PageRef{}, err
-		}
-		if _, err := fill(page.Bytes(), page.Ref().LogicalID); err != nil {
-			return storeio.PageRef{}, err
-		}
-		if err := page.Stage(); err != nil {
-			return storeio.PageRef{}, err
-		}
-		return page.Ref(), nil
+		return stageExactPage(sink, storeio.PagePrimaryExactCatalog, extent, fill)
 	}
 	single := primaryExactCatalogHeaderReserve + entryBytes
 	if single+storeio.PageHeaderSize+storeio.PageTrailerSize <= int(maxPageSize) {
@@ -2198,7 +2193,7 @@ func buildPrimaryExactIndexes(
 			continue
 		}
 		pack, packErr := newPrimaryExactPackBuilder(
-			sink, pageSize, maxPageSize, uint32(indexID), nil, nil,
+			sink, pageSize, maxPageSize, uint32(indexID),
 		)
 		if packErr != nil {
 			return storeio.PageRef{}, packErr
@@ -2228,7 +2223,7 @@ func buildPrimaryExactIndexes(
 		if err := pack.Finish(); err != nil {
 			return storeio.PageRef{}, err
 		}
-		staged := pack.appendStagedTo(nil)
+		staged := pack.staged
 		catalogRef, pages, err := stagePrimaryExactCatalog(
 			sink, pageSize, maxPageSize, staged, catalogPages,
 		)

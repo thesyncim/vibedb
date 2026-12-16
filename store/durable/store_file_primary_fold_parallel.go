@@ -53,7 +53,6 @@ type primaryNativeFoldContext struct {
 type primaryNativeFoldJob struct {
 	pending    *filePrimaryPendingParent
 	base       *fileStoreState
-	visible    *fileStoreState
 	generation uint64
 }
 
@@ -185,7 +184,7 @@ func (c *Table) runPrimaryNativeFoldWorker(
 			return
 		}
 		c.preparePrimaryNativeFold(
-			context, job.pending, job.base, job.visible, job.generation,
+			context, job.pending, job.base, job.generation,
 		)
 		context.done <- struct{}{}
 	}
@@ -224,20 +223,19 @@ func (c *Table) primaryNativeFoldActiveContexts(pending int) int {
 // duration. Cache leases are independently pinned by each context.
 func (c *Table) preparePrimaryNativeFoldWave(
 	first, count int,
-	base, visible *fileStoreState,
+	base *fileStoreState,
 	generation uint64,
 ) {
 	for offset := 1; offset < count; offset++ {
 		c.primaryNativeFoldContexts[offset].jobs <- primaryNativeFoldJob{
 			pending:    &c.primaryPendingParents[first+offset],
 			base:       base,
-			visible:    visible,
 			generation: generation,
 		}
 	}
 	c.preparePrimaryNativeFold(
 		&c.primaryNativeFoldContexts[0],
-		&c.primaryPendingParents[first], base, visible, generation,
+		&c.primaryPendingParents[first], base, generation,
 	)
 	for offset := 1; offset < count; offset++ {
 		<-c.primaryNativeFoldContexts[offset].done
@@ -252,7 +250,7 @@ func (c *Table) preparePrimaryNativeFoldWave(
 func (c *Table) preparePrimaryNativeFold(
 	context *primaryNativeFoldContext,
 	pending *filePrimaryPendingParent,
-	base, visible *fileStoreState,
+	base *fileStoreState,
 	generation uint64,
 ) {
 	if context == nil {
@@ -260,7 +258,7 @@ func (c *Table) preparePrimaryNativeFold(
 	}
 	context.resetResult()
 	if c == nil || pending == nil || base == nil ||
-		visible == nil || c.primaryUnifiedOverlay == nil {
+		c.primaryUnifiedOverlay == nil {
 		return
 	}
 	var lease storeio.PageLease
