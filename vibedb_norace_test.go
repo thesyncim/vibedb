@@ -45,3 +45,15 @@ func TestSessionQueryIntoZeroAlloc(t *testing.T) {
 		}
 	}
 }
+
+func TestEmbeddedJSONZeroAlloc(t *testing.T) {
+	for _, mode := range []string{"memory", "file"} {
+		t.Run(mode, func(t *testing.T) {
+			run := mixedRead(t, mode)
+			run()
+			if got := testing.AllocsPerRun(1000, run); got != 0 {
+				t.Fatalf("warm typed and nested JSON lookup allocated %g objects", got)
+			}
+		})
+	}
+}

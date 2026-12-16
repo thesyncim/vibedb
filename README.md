@@ -72,6 +72,9 @@ allocate. [Measure the Go APIs](docs/benchmarks/README.md#embedded-sql-allocatio
 Keep IDs and scores in typed columns. Add a JSON column for details that
 vary by player. The [runnable example](examples/embedded/main.go) binds
 a JSON value as bytes and reads a nested field alongside the score.
+This lookup also runs without heap allocations after warmup in memory
+and on disk. The measurement includes reading both cells and closing
+the cursor. Printing the result is outside the measurement.
 
 ```sql
 SELECT score, profile.team FROM scores WHERE id = ?;
