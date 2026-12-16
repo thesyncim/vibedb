@@ -148,36 +148,38 @@ func newLiveRF3ORMHarness(t *testing.T) *liveRF3ORMHarness {
 		},
 	}
 
+	// Keep placeholder addresses distinct from the native listeners on
+	// 127.0.0.1 even when the OS assigns one of these ephemeral ports.
 	endpoints := map[distribution.EndpointID]string{
-		"acc-a":         "127.0.0.1:37001",
-		"acc-b":         "127.0.0.1:37002",
-		"acc-c":         "127.0.0.1:37003",
+		"acc-a":         "127.0.0.2:37001",
+		"acc-b":         "127.0.0.2:37002",
+		"acc-c":         "127.0.0.2:37003",
 		"acc-native-a":  accountsGroup.rpcAddrs[0],
 		"acc-native-b":  accountsGroup.rpcAddrs[1],
 		"acc-native-c":  accountsGroup.rpcAddrs[2],
-		"acc-control-a": "127.0.0.1:37201",
-		"acc-control-b": "127.0.0.1:37202",
-		"acc-control-c": "127.0.0.1:37203",
+		"acc-control-a": "127.0.0.2:37201",
+		"acc-control-b": "127.0.0.2:37202",
+		"acc-control-c": "127.0.0.2:37203",
 
-		"ord-a":         "127.0.0.1:38001",
-		"ord-b":         "127.0.0.1:38002",
-		"ord-c":         "127.0.0.1:38003",
+		"ord-a":         "127.0.0.2:38001",
+		"ord-b":         "127.0.0.2:38002",
+		"ord-c":         "127.0.0.2:38003",
 		"ord-native-a":  ordersGroup.rpcAddrs[0],
 		"ord-native-b":  ordersGroup.rpcAddrs[1],
 		"ord-native-c":  ordersGroup.rpcAddrs[2],
-		"ord-control-a": "127.0.0.1:38201",
-		"ord-control-b": "127.0.0.1:38202",
-		"ord-control-c": "127.0.0.1:38203",
+		"ord-control-a": "127.0.0.2:38201",
+		"ord-control-b": "127.0.0.2:38202",
+		"ord-control-c": "127.0.0.2:38203",
 
-		"aud-a":         "127.0.0.1:39001",
-		"aud-b":         "127.0.0.1:39002",
-		"aud-c":         "127.0.0.1:39003",
+		"aud-a":         "127.0.0.2:39001",
+		"aud-b":         "127.0.0.2:39002",
+		"aud-c":         "127.0.0.2:39003",
 		"aud-native-a":  auditGroup.rpcAddrs[0],
 		"aud-native-b":  auditGroup.rpcAddrs[1],
 		"aud-native-c":  auditGroup.rpcAddrs[2],
-		"aud-control-a": "127.0.0.1:39201",
-		"aud-control-b": "127.0.0.1:39202",
-		"aud-control-c": "127.0.0.1:39203",
+		"aud-control-a": "127.0.0.2:39201",
+		"aud-control-b": "127.0.0.2:39202",
+		"aud-control-c": "127.0.0.2:39203",
 	}
 
 	emailIdxProfile := accountsGroup.profile
