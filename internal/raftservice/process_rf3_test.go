@@ -350,7 +350,13 @@ func TestRF3NativeServingProcessHelper(t *testing.T) {
 	peerDone := make(chan error, 1)
 	nativeDone := make(chan error, 1)
 	go func() { peerDone <- peer.Run(ctx) }()
-	go func() { nativeDone <- server.ServeLoopbackDevelopment(ctx, nativeListener, 64) }()
+	go func() {
+		if os.Getenv("VIBEDB_RF3_GUEST") == "1" {
+			nativeDone <- serveGuestCoordinator(ctx, server, nativeListener)
+			return
+		}
+		nativeDone <- server.ServeLoopbackDevelopment(ctx, nativeListener, 64)
+	}()
 	select {
 	case <-peer.Started():
 	case <-time.After(15 * time.Second):
